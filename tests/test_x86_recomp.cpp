@@ -208,6 +208,511 @@ std::vector<uint8_t> BuildCfgX87Pe32() {
     return pe;
 }
 
+constexpr uint32_t kBase = 0x00400000u;
+constexpr uint32_t kText = 0x00401000u;
+constexpr uint32_t kIat = 0x00403060u; // IAT slot of import i: kIat + 4 * i
+
+/**
+ * Generic PE32: .text at VA 0x00401000 (0x600 bytes, rest filled with int3) and, when imports are
+ * given, .idata at RVA 0x3000 with KERNEL32.dll imports (same layout as BuildSyntheticPe32).
+ */
+std::vector<uint8_t> BuildPe32(const std::vector<uint8_t>& text, const std::vector<std::string>& imports = {}) {
+    assert(text.size() <= 0x600 && imports.size() <= 7);
+    std::vector<uint8_t> pe(0xA00, 0);
+    WriteU16(pe, 0x00, 0x5A4Du);
+    WriteU32(pe, 0x3C, 0x80u);
+    WriteU32(pe, 0x80, 0x00004550u);
+    WriteU16(pe, 0x84, 0x014Cu);
+    WriteU16(pe, 0x86, imports.empty() ? 1u : 2u);
+    WriteU16(pe, 0x94, 0xE0u);
+    WriteU16(pe, 0x98, 0x010Bu);
+    WriteU32(pe, 0x98 + 16, 0x1000u);
+    WriteU32(pe, 0x98 + 28, kBase);
+    WriteU32(pe, 0x98 + 56, 0x4000u);
+    WriteU32(pe, 0x98 + 92, 16u);
+    auto write_sec = [&](size_t idx, const char* name, uint32_t vsize, uint32_t va, uint32_t rsize, uint32_t roff, uint32_t chars) {
+        const size_t off = 0x178 + idx * 40;
+        std::memcpy(pe.data() + off, name, std::strlen(name));
+        WriteU32(pe, off + 8, vsize);
+        WriteU32(pe, off + 12, va);
+        WriteU32(pe, off + 16, rsize);
+        WriteU32(pe, off + 20, roff);
+        WriteU32(pe, off + 36, chars);
+    };
+    write_sec(0, ".text", 0x600, 0x1000, 0x600, 0x200, 0x60000020u);
+    std::memset(pe.data() + 0x200, 0xCC, 0x600);
+    std::memcpy(pe.data() + 0x200, text.data(), text.size());
+    if (!imports.empty()) {
+        write_sec(1, ".idata", 0x200, 0x3000, 0x200, 0x800, 0xC0000040u);
+        WriteU32(pe, 0x98 + 104, 0x3000u);
+        WriteU32(pe, 0x98 + 108, 40u);
+        WriteU32(pe, 0x800 + 0, 0x3040u);
+        WriteU32(pe, 0x800 + 12, 0x3080u);
+        WriteU32(pe, 0x800 + 16, 0x3060u);
+        for (size_t i = 0; i < imports.size(); ++i) {
+            const uint32_t hint_rva = 0x3090u + static_cast<uint32_t>(i) * 0x10u;
+            WriteU32(pe, 0x840 + i * 4, hint_rva);
+            WriteU32(pe, 0x860 + i * 4, hint_rva);
+            assert(imports[i].size() < 14);
+            std::memcpy(pe.data() + 0x800 + (hint_rva - 0x3000u) + 2, imports[i].c_str(), imports[i].size() + 1);
+        }
+        std::memcpy(pe.data() + 0x880, "KERNEL32.dll", 13);
+    }
+    return pe;
+}
+
+/** Tiny assembler buffer: bytes placed at explicit VAs inside .text. */
+struct Asm {
+    std::vector<uint8_t> b;
+    uint32_t at = kText;
+    void Org(uint32_t va) {
+        assert(va >= kText);
+        if (b.size() < va - kText) b.resize(va - kText, 0xCC);
+        at = va;
+    }
+    void Put(std::initializer_list<int> bytes) {
+        for (int v : bytes) {
+            const size_t off = at - kText;
+            if (b.size() <= off) b.resize(off + 1, 0xCC);
+            b[off] = static_cast<uint8_t>(v);
+            ++at;
+        }
+    }
+    void U32(uint32_t v) { Put({int(v & 0xFF), int((v >> 8) & 0xFF), int((v >> 16) & 0xFF), int(v >> 24)}); }
+    void Call(uint32_t target) { Put({0xE8}); U32(target - (at + 4)); }
+};
+
+/** Writes `source` + `harness` to dir/name.cpp, compiles it warning-free with clang++ and runs it. */
+bool CompileAndRun(const fs::path& dir, const std::string& name, const std::string& source, const std::string& harness,
+                   bool with_vfs = false) {
+    const fs::path cpp = dir / (name + ".cpp");
+    {
+        std::ofstream out(cpp);
+        out << source << "\n" << harness;
+    }
+    const fs::path bin = dir / (name + "_bin");
+    std::string cmd = "clang++ -std=c++17 -O2 -Wall -Wextra -Werror -I\"" + std::string(MACKY_SOURCE_DIR) + "/include\" \"" + cpp.string() + "\" ";
+    if (with_vfs) cmd += "\"" + std::string(MACKY_SOURCE_DIR) + "/src/win32_shims/win32_vfs.cpp\" ";
+    cmd += "-o \"" + bin.string() + "\" && \"" + bin.string() + "\"";
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0) std::cerr << "[test_x86_recomp] " << name << " failed (rc=" << rc << "), source kept at " << cpp << "\n";
+    return rc == 0;
+}
+
+void MarkRange(macky::CoverageMap& cov, uint32_t from, uint32_t to) {
+    for (uint32_t va = from; va < to; ++va) cov.MarkExecuted(va);
+}
+
+void TestCoverageMap(const fs::path& dir) {
+    macky::CoverageMap cov;
+    assert(!cov.HasExecBits());
+    cov.Reset(kBase, 0x4000u);
+    assert(cov.HasExecBits() && cov.ExecutedInstructionCount() == 0);
+    cov.MarkExecuted(kText);
+    cov.MarkExecuted(kText + 7);
+    cov.MarkExecuted(kText + 7);       // idempotent
+    cov.MarkExecuted(kBase + 0x4000u); // past SizeOfImage: ignored
+    cov.MarkExecuted(kBase - 1u);      // below ImageBase: ignored
+    assert(cov.IsExecuted(kText) && cov.IsExecuted(kText + 7) && !cov.IsExecuted(kText + 1));
+    assert(!cov.IsExecuted(kBase + 0x4000u));
+    assert(cov.ExecutedInstructionCount() == 2);
+
+    std::string err;
+    assert(!cov.SetExecBits(std::vector<uint8_t>(10, 0), kBase, 0x4000u, &err));
+    assert(err.find("expected 2048") != std::string::npos);
+    assert(cov.IsExecuted(kText)); // a rejected exec.bin leaves the map untouched
+
+    const std::string edges =
+        "call 401000 401040\n"
+        "icall 401010 401080\n"
+        "icall 401010 401090\n"
+        "icall 401010 401080\n" // duplicate
+        "ijmp 401020 4010a0\r\n"
+        "bogus 1 2\n"
+        "\n"
+        "ret 401050 0x40100f\n"
+        "br 401060 401070\n";
+    assert(cov.ParseEdges(edges, &err));
+    assert(cov.Edges().size() == 6);
+    assert(cov.SkippedEdgeLines() == 1);
+    assert((cov.IndirectTargets(0x401010u) == std::vector<uint32_t>{0x401080u, 0x401090u}));
+    assert((cov.IndirectTargets(0x401020u) == std::vector<uint32_t>{0x4010A0u}));
+    assert(cov.IndirectTargets(0x401000u).empty()); // direct calls are not indirect sites
+    assert((cov.CalledFunctions() == std::set<uint32_t>{0x401040u, 0x401080u, 0x401090u}));
+    cov.AddEdge(macky::CoverageEdgeKind::IndirectJump, 0x401020u, 0x4010B0u);
+    cov.AddEdge(macky::CoverageEdgeKind::IndirectJump, 0x401020u, 0x4010B0u); // dedup
+    assert(cov.Edges().size() == 7);
+    assert((cov.IndirectTargets(0x401020u) == std::vector<uint32_t>{0x4010A0u, 0x4010B0u}));
+    assert(!cov.ParseEdges("call zz 401000\n", &err));
+    assert(err.find("line 1") != std::string::npos);
+    assert(cov.Edges().size() == 7); // malformed text applies nothing
+
+    // Recorder files on disk (exec.bin + edges.txt), as MACKY_COVERAGE writes them.
+    const fs::path cdir = dir / "coverage";
+    fs::create_directories(cdir);
+    {
+        std::vector<uint8_t> bits(0x800, 0);
+        bits[0x1000 >> 3] = 0x05; // kText and kText + 2
+        std::ofstream b(cdir / "exec.bin", std::ios::binary);
+        b.write(reinterpret_cast<const char*>(bits.data()), static_cast<std::streamsize>(bits.size()));
+        std::ofstream e(cdir / "edges.txt");
+        e << "icall 401002 401040\nret 401040 401004\n";
+    }
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32({0xC3})));
+    macky::CoverageMap loaded;
+    assert(loaded.LoadFromDirectory(cdir.string(), pe, &err));
+    assert(loaded.ImageBase() == kBase && loaded.SizeOfImage() == 0x4000u);
+    assert(loaded.ExecutedInstructionCount() == 2 && loaded.IsExecuted(kText + 2));
+    assert(loaded.Edges().size() == 2);
+    assert((loaded.IndirectTargets(0x401002u) == std::vector<uint32_t>{0x401040u}));
+    fs::remove(cdir / "edges.txt"); // edges.txt is optional
+    assert(loaded.LoadFromDirectory(cdir.string(), pe, &err) && loaded.Edges().empty());
+    assert(!loaded.LoadFromDirectory((dir / "missing").string(), pe, &err));
+    assert(err.find("exec.bin") != std::string::npos);
+    assert(loaded.ExecutedInstructionCount() == 2); // failed load keeps the previous contents
+    std::cout << "[test_x86_recomp] CoverageMap OK\n";
+}
+
+void TestBuildCfg() {
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildCfgX87Pe32()));
+    macky::X86StaticLifter lifter;
+
+    // Static walk only.
+    macky::X86ProgramCfg cfg = lifter.BuildCfg(pe, {pe.EntryPointVa()});
+    assert(cfg.success && cfg.error.empty());
+    assert(cfg.root_va == 0x00401000u);
+    assert(cfg.functions.size() == 2);
+    const auto& entry = cfg.functions.at(0x00401000u);
+    assert(entry.covered && entry.fallback_blocks == 0);
+    assert((entry.direct_callees == std::set<uint32_t>{0x00401040u}));
+    assert(entry.blocks.size() == 3);
+    const auto& b0 = entry.blocks.at(0x00401000u);
+    assert(b0.end == macky::X86BlockEnd::CondJump && b0.end_va == 0x00401014u && b0.instruction_count == 6);
+    assert((b0.successors == std::vector<uint32_t>{0x00401016u, 0x00401014u}));
+    assert(entry.blocks.at(0x00401014u).end == macky::X86BlockEnd::FallThrough);
+    assert(entry.blocks.at(0x00401016u).end == macky::X86BlockEnd::Return);
+    const auto& helper = cfg.functions.at(0x00401040u);
+    assert(helper.blocks.size() == 3);
+    assert(helper.blocks.at(0x00401040u).end == macky::X86BlockEnd::FallThrough);
+    assert(helper.blocks.at(0x00401044u).end == macky::X86BlockEnd::CondJump);
+    assert(helper.blocks.at(0x00401050u).end == macky::X86BlockEnd::Return);
+    assert(helper.instruction_count == 13);
+
+    // Coverage: the xor at 0x401014 never ran and the helper was never entered.
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, 0x00401000u, 0x00401014u);
+    cov.MarkExecuted(0x00401016u);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    cfg = lifter.BuildCfg(pe, {pe.EntryPointVa()}, opts);
+    assert(cfg.success);
+    const auto& e2 = cfg.functions.at(0x00401000u);
+    assert(e2.blocks.size() == 3 && e2.fallback_blocks == 1);
+    const auto& stub = e2.blocks.at(0x00401014u);
+    assert(stub.end == macky::X86BlockEnd::Fallback && stub.end_va == stub.start_va);
+    assert(stub.fallback_reason == macky::X86FallbackReason::Uncovered && !stub.covered);
+    const auto& h2 = cfg.functions.at(0x00401040u);
+    assert(!h2.covered && h2.blocks.size() == 1 && h2.instruction_count == 0);
+    assert(h2.blocks.at(0x00401040u).fallback_reason == macky::X86FallbackReason::Uncovered);
+
+    // A root outside every executable section becomes a stub, not an error.
+    cfg = lifter.BuildCfg(pe, {0x00500000u});
+    assert(cfg.success && cfg.functions.at(0x00500000u).blocks.at(0x00500000u).fallback_reason == macky::X86FallbackReason::OutsideImage);
+    assert(!lifter.BuildCfg(pe, {}).success);
+    std::cout << "[test_x86_recomp] BuildCfg OK\n";
+}
+
+/**
+ * Entry: icall through eax (observed -> 0x401040), direct call into a function that hits an
+ * unsupported opcode (aaa at 0x401065 -> interpreter), a jg to code that never ran (stub) and a
+ * jmp ecx (observed -> 0x401080, a local block). Expected result: ((7 + (5 + 100)) * 3) = 336.
+ */
+std::vector<uint8_t> BuildDispatchText() {
+    Asm a;
+    a.Put({0xB8}); a.U32(0x00401040u);       // 401000 mov eax, 0x401040
+    a.Put({0xFF, 0xD0});                     // 401005 call eax
+    a.Put({0x89, 0xC3});                     // 401007 mov ebx, eax
+    a.Call(0x00401060u);                     // 401009 call f2
+    a.Put({0x01, 0xD8});                     // 40100E add eax, ebx
+    a.Put({0x3D}); a.U32(0x1000u);           // 401010 cmp eax, 0x1000
+    a.Put({0x7F, 0x07});                     // 401015 jg 0x40101E
+    a.Put({0xB9}); a.U32(0x00401080u);       // 401017 mov ecx, 0x401080
+    a.Put({0xFF, 0xE1});                     // 40101C jmp ecx
+    a.Put({0xB8}); a.U32(1u);                // 40101E mov eax, 1 (never ran)
+    a.Put({0xC3});                           // 401023 ret
+    a.Org(0x00401040u);
+    a.Put({0xB8}); a.U32(7u); a.Put({0xC3}); // f1: mov eax, 7; ret
+    a.Org(0x00401060u);
+    a.Put({0xB8}); a.U32(5u);                // f2: mov eax, 5
+    a.Put({0x37, 0xC3});                     // 401065 aaa; ret
+    a.Org(0x00401080u);
+    a.Put({0x6B, 0xC0, 0x03, 0xC3});         // imul eax, eax, 3; ret
+    return a.b;
+}
+
+void TestDispatchAndFallback(const fs::path& dir) {
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(BuildDispatchText())));
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, 0x00401000u, 0x0040101Eu);
+    MarkRange(cov, 0x00401040u, 0x00401046u);
+    MarkRange(cov, 0x00401060u, 0x00401067u);
+    MarkRange(cov, 0x00401080u, 0x00401084u);
+    assert(cov.ParseEdges("icall 401005 401040\ncall 401009 401060\nijmp 40101c 401080\nret 401045 401007\n"));
+
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    macky::X86StaticLifter lifter;
+
+    macky::X86ProgramCfg cfg = lifter.BuildCfg(pe, {pe.EntryPointVa()}, opts);
+    assert(cfg.success);
+    assert(cfg.functions.size() == 3); // entry, icall target (from coverage), direct callee
+    const auto& entry = cfg.functions.at(0x00401000u);
+    assert((entry.indirect_call_sites == std::set<uint32_t>{0x00401005u}));
+    assert((entry.indirect_jump_sites == std::set<uint32_t>{0x0040101Cu}));
+    assert(entry.blocks.at(0x00401017u).end == macky::X86BlockEnd::IndirectJump);
+    assert((entry.blocks.at(0x00401017u).successors == std::vector<uint32_t>{0x00401080u}));
+    assert(entry.blocks.at(0x0040101Eu).fallback_reason == macky::X86FallbackReason::Uncovered);
+    assert(entry.blocks.at(0x00401080u).end == macky::X86BlockEnd::Return);
+    const auto& f2 = cfg.functions.at(0x00401060u);
+    assert(f2.blocks.at(0x00401060u).end == macky::X86BlockEnd::FallThrough);
+    assert(f2.blocks.at(0x00401065u).fallback_reason == macky::X86FallbackReason::Unsupported);
+    assert(cfg.unsupported_opcodes.at("37") == 1);
+
+    macky::LiftResult lifted = lifter.LiftProgram(pe, "recompiled_dispatch", opts);
+    assert(lifted.success);
+    assert(lifted.functions_lifted == 3);
+    assert(lifted.fallback_stubs == 2);
+    assert(lifted.indirect_dispatch_sites == 2);
+    assert(lifted.unsupported_opcodes.at("37") == 1);
+    const std::string& src = lifted.cpp_source;
+    assert(src.find("s.interp(s, 0x00401065u, frame_esp);") != std::string::npos);
+    assert(src.find("s.interp(s, 0x0040101eu, frame_esp);") != std::string::npos);
+    assert(src.find("case 0x00401040u: sub_00401040(s); break;") != std::string::npos);
+    assert(src.find("case 0x00401080u: goto label_0x00401080;") != std::string::npos);
+    assert(src.find("win32_vfs.hpp") == std::string::npos);
+
+    const std::string harness = R"(
+#include <cassert>
+#include <vector>
+static int g_interp_calls = 0;
+static uint32_t g_interp_eip = 0;
+// Stands in for the hybrid interpreter running `aaa; ret` at 0x401065 (eax 5 -> 105 here).
+static void FakeInterp(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp) {
+    ++g_interp_calls;
+    g_interp_eip = eip;
+    s.eax += 100u;
+    s.esp = frame_esp;
+    s.eip = s.pop32();
+}
+int main() {
+    std::vector<uint8_t> mem(0x00500000u, 0);
+    macky_lifted::X86State s;
+    s.guest_mem = mem.data();
+    s.esp = 0x00100000u;
+    s.interp = &FakeInterp;
+    const uint32_t r = recompiled_dispatch_with_state(&s);
+    assert(r == 336u);
+    assert(g_interp_calls == 1 && g_interp_eip == 0x00401065u);
+    assert(s.esp == 0x00100000u && s.eip == 0u);
+    assert(s.icount > 10u);
+    s.push32(0xDEADu);
+    assert(recompiled_dispatch_call(&s, 0x00401040u));
+    assert(s.eax == 7u && s.eip == 0xDEADu && s.esp == 0x00100000u);
+    assert(!recompiled_dispatch_call(&s, 0x12345678u));
+    return 0;
+}
+)";
+    assert(CompileAndRun(dir, "lifted_dispatch", src, harness));
+
+    // fallback_on_unsupported = false keeps the old strict behavior.
+    opts.fallback_on_unsupported = false;
+    macky::LiftResult strict = lifter.LiftProgram(pe, "strict", opts);
+    assert(!strict.success);
+    assert(strict.error.find("Unsupported x86 opcode 37 at VA 0x00401065u") != std::string::npos);
+    std::cout << "[test_x86_recomp] dispatch + interpreter fallback OK\n";
+}
+
+void TestImportHook(const fs::path& dir) {
+    Asm a;
+    a.Put({0x6A, 0x07, 0x6A, 0x09});                 // push 7; push 9
+    a.Put({0xFF, 0x15}); a.U32(kIat);                // call [MackyAdd]
+    a.Put({0x89, 0xC3});                             // mov ebx, eax
+    a.Put({0x6A, 0x02, 0x6A, 0x03});                 // push 2; push 3
+    a.Call(0x00401020u);                             // call thunk
+    a.Put({0x01, 0xD8, 0xC3});                       // add eax, ebx; ret
+    a.Org(0x00401020u);
+    a.Put({0xFF, 0x25}); a.U32(kIat);                // thunk: jmp [MackyAdd]
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"MackyAdd"})));
+    assert(pe.FindImportByIatVa(kIat) != nullptr);
+
+    macky::X86StaticLifter lifter;
+    macky::X86ProgramCfg cfg = lifter.BuildCfg(pe, {pe.EntryPointVa()});
+    assert(cfg.functions.at(0x00401020u).blocks.at(0x00401020u).end == macky::X86BlockEnd::ImportJump);
+
+    macky::LiftResult lifted = lifter.LiftEntryFunction(pe, "recompiled_imports");
+    assert(lifted.success && lifted.wrapped_calls_resolved == 2 && lifted.fallback_stubs == 0);
+    assert(lifted.cpp_source.find("s.import_call(s, 0x00403060u, \"KERNEL32.dll!MackyAdd\");") != std::string::npos);
+    const std::string harness = R"(
+#include <cassert>
+#include <cstring>
+#include <vector>
+static int g_calls = 0;
+static void FakeImport(macky_lifted::X86State& s, uint32_t iat_va, const char* name) {
+    assert(iat_va == 0x00403060u && std::strcmp(name, "KERNEL32.dll!MackyAdd") == 0);
+    ++g_calls;
+    (void)s.pop32(); // return address
+    const uint32_t a = s.pop32(), b = s.pop32(); // stdcall
+    s.eax = a + b;
+}
+int main() {
+    std::vector<uint8_t> mem(0x00200000u, 0);
+    macky_lifted::X86State s;
+    s.guest_mem = mem.data();
+    s.esp = 0x00100000u;
+    s.import_call = &FakeImport;
+    assert(recompiled_imports_with_state(&s) == 21u);
+    assert(g_calls == 2 && s.esp == 0x00100000u);
+    return 0;
+}
+)";
+    assert(CompileAndRun(dir, "lifted_imports", lifted.cpp_source, harness));
+    std::cout << "[test_x86_recomp] import hook (call [IAT] + jmp [IAT] thunk) OK\n";
+}
+
+/** ALU flags, shifts, mul/div, string ops, movzx/movsx, lea, x87, SSE/SSE2, loop, stdcall frames. */
+std::vector<uint8_t> BuildSemanticsText() {
+    Asm a;
+    auto store_eax = [&](uint32_t addr) { a.Put({0xA3}); a.U32(addr); };
+    a.Put({0xB8}); a.U32(0xFFFFFFFFu);                    // mov eax, -1
+    a.Put({0x83, 0xC0, 0x01});                            // add eax, 1  -> CF=1 ZF=1
+    a.Put({0x0F, 0x92, 0xC3});                            // setc bl
+    a.Put({0x0F, 0x94, 0xC7});                            // setz bh
+    a.Put({0x89, 0x1D}); a.U32(0x3000u);                  // mov [0x3000], ebx
+    a.Put({0xB9}); a.U32(0x80000000u);                    // mov ecx, 0x80000000
+    a.Put({0xC1, 0xE9, 0x1F});                            // shr ecx, 31
+    a.Put({0x89, 0x0D}); a.U32(0x3004u);                  // mov [0x3004], ecx
+    a.Put({0xB8}); a.U32(0xFFFFFFF0u);                    // mov eax, -16
+    a.Put({0xC1, 0xF8, 0x02});                            // sar eax, 2
+    store_eax(0x3008u);
+    a.Put({0xB8}); a.U32(6u);                             // mov eax, 6
+    a.Put({0xB9}); a.U32(0xFFFFFFF9u);                    // mov ecx, -7
+    a.Put({0xF7, 0xE9});                                  // imul ecx
+    store_eax(0x300Cu);
+    a.Put({0x89, 0x15}); a.U32(0x3030u);                  // mov [0x3030], edx
+    a.Put({0xB8}); a.U32(100u);                           // mov eax, 100
+    a.Put({0x31, 0xD2});                                  // xor edx, edx
+    a.Put({0xB9}); a.U32(7u);                             // mov ecx, 7
+    a.Put({0xF7, 0xF1});                                  // div ecx
+    store_eax(0x3010u);
+    a.Put({0x89, 0x15}); a.U32(0x3014u);                  // mov [0x3014], edx
+    a.Put({0xBF}); a.U32(0x3100u);                        // mov edi, 0x3100
+    a.Put({0xB8}); a.U32(0x11223344u);                    // mov eax, 0x11223344
+    a.Put({0xB9}); a.U32(4u);                             // mov ecx, 4
+    a.Put({0xFC, 0xF3, 0xAB});                            // cld; rep stosd
+    a.Put({0xBE}); a.U32(0x3100u);                        // mov esi, 0x3100
+    a.Put({0xBF}); a.U32(0x3200u);                        // mov edi, 0x3200
+    a.Put({0xB9}); a.U32(16u);                            // mov ecx, 16
+    a.Put({0xF3, 0xA4});                                  // rep movsb
+    a.Put({0x0F, 0xB6, 0x05}); a.U32(0x3201u);            // movzx eax, byte [0x3201]
+    store_eax(0x3018u);
+    a.Put({0xC6, 0x05}); a.U32(0x3300u); a.Put({0x80});   // mov byte [0x3300], 0x80
+    a.Put({0x0F, 0xBE, 0x05}); a.U32(0x3300u);            // movsx eax, byte [0x3300]
+    store_eax(0x301Cu);
+    a.Put({0x8D, 0x44, 0x8B, 0x08});                      // lea eax, [ebx + ecx*4 + 8]
+    store_eax(0x3020u);
+    a.Put({0xC7, 0x05}); a.U32(0x3400u); a.U32(0x40400000u); // mov dword [0x3400], 3.0f
+    a.Put({0xF3, 0x0F, 0x10, 0x05}); a.U32(0x3400u);      // movss xmm0, [0x3400]
+    a.Put({0xF3, 0x0F, 0x58, 0xC0});                      // addss xmm0, xmm0
+    a.Put({0xF3, 0x0F, 0x2C, 0xC0});                      // cvttss2si eax, xmm0
+    store_eax(0x3024u);
+    a.Put({0xDB, 0x05}); a.U32(0x3024u);                  // fild dword [0x3024]
+    a.Put({0xD8, 0xC8});                                  // fmul st0, st0
+    a.Put({0xDB, 0x1D}); a.U32(0x3028u);                  // fistp dword [0x3028]
+    a.Put({0xB8}); a.U32(0xFFFFFFFFu);                    // mov eax, -1
+    a.Put({0x83, 0xF8, 0x01});                            // cmp eax, 1
+    a.Put({0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0});          // setl al; movzx eax, al
+    store_eax(0x302Cu);
+    a.Put({0xB8}); a.U32(0x80000001u);                    // mov eax, 0x80000001
+    a.Put({0xD1, 0xC0});                                  // rol eax, 1 -> 3
+    a.Put({0xB9}); a.U32(1u);                             // mov ecx, 1
+    a.Put({0x0F, 0xA3, 0xC8});                            // bt eax, ecx -> CF=1
+    a.Put({0x0F, 0x92, 0xC2});                            // setc dl
+    a.Put({0x88, 0x15}); a.U32(0x3034u);                  // mov [0x3034], dl
+    a.Put({0x0F, 0xBD, 0xC0});                            // bsr eax, eax -> 1
+    store_eax(0x3038u);
+    a.Put({0x31, 0xC0});                                  // xor eax, eax
+    a.Put({0xB9}); a.U32(5u);                             // mov ecx, 5
+    a.Put({0x01, 0xC8, 0xE2, 0xFC});                      // top: add eax, ecx; loop top
+    store_eax(0x303Cu);
+    a.Put({0xB8}); a.U32(7u);                             // mov eax, 7
+    a.Put({0xF2, 0x0F, 0x2A, 0xC0});                      // cvtsi2sd xmm0, eax
+    a.Put({0xF2, 0x0F, 0x59, 0xC0});                      // mulsd xmm0, xmm0
+    a.Put({0xF2, 0x0F, 0x2C, 0xC0});                      // cvttsd2si eax, xmm0
+    store_eax(0x3040u);
+    a.Put({0xB8}); a.U32(0xFFFF0001u);                    // mov eax, 0xFFFF0001
+    a.Put({0x66, 0x05, 0xFF, 0xFF});                      // add ax, 0xFFFF -> ax = 0
+    store_eax(0x3044u);
+    a.Put({0xB8}); a.U32(0x12341200u);                    // mov eax, 0x12341200
+    a.Put({0x80, 0xC4, 0x01});                            // add ah, 1
+    store_eax(0x3048u);
+    a.Put({0xD9, 0xE8, 0xD9, 0xEE});                      // fld1; fldz
+    a.Put({0xDE, 0xD9});                                  // fcompp (0 < 1 -> C0)
+    a.Put({0xDF, 0xE0, 0x9E});                            // fnstsw ax; sahf -> CF = C0
+    a.Put({0x0F, 0x92, 0xC0, 0x0F, 0xB6, 0xC0});          // setc al; movzx eax, al
+    store_eax(0x304Cu);
+    a.Put({0x6A, 0x05, 0x6A, 0x03});                      // push 5; push 3
+    a.Call(0x00401300u);                                  // call f (stdcall, ret 8)
+    store_eax(0x3050u);
+    a.Put({0xC3});                                        // ret
+    a.Org(0x00401300u);
+    a.Put({0x8B, 0x44, 0x24, 0x08});                      // f: mov eax, [esp+8]
+    a.Put({0x2B, 0x44, 0x24, 0x04});                      //    sub eax, [esp+4]
+    a.Put({0xC2, 0x08, 0x00});                            //    ret 8
+    return a.b;
+}
+
+void TestSemantics(const fs::path& dir) {
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(BuildSemanticsText())));
+    macky::X86StaticLifter lifter;
+    macky::LiftResult lifted = lifter.LiftEntryFunction(pe, "recompiled_semantics");
+    if (!lifted.success) std::cerr << lifted.error << "\n";
+    assert(lifted.success);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    assert(lifted.functions_lifted == 2);
+    const std::string harness = R"(
+#include <cassert>
+#include <cstdio>
+#include <vector>
+int main() {
+    std::vector<uint8_t> mem(0x00200000u, 0);
+    const uint32_t r = recompiled_semantics(mem.data(), 0x00100000u);
+    auto rd = [&](uint32_t a) { uint32_t v; std::memcpy(&v, mem.data() + a, 4); return v; };
+    const uint32_t expect[][2] = {
+        {0x3000u, 0x0101u}, {0x3004u, 1u}, {0x3008u, 0xFFFFFFFCu}, {0x300Cu, 0xFFFFFFD6u}, {0x3030u, 0xFFFFFFFFu},
+        {0x3010u, 14u}, {0x3014u, 2u}, {0x3018u, 0x33u}, {0x301Cu, 0xFFFFFF80u}, {0x3020u, 0x109u},
+        {0x3024u, 6u}, {0x3028u, 36u}, {0x302Cu, 1u}, {0x3034u, 1u}, {0x3038u, 1u}, {0x303Cu, 15u},
+        {0x3040u, 49u}, {0x3044u, 0xFFFF0000u}, {0x3048u, 0x12341300u}, {0x304Cu, 1u}, {0x3050u, 2u},
+        {0x320Cu, 0x11223344u}};
+    int bad = 0;
+    for (const auto& e : expect) {
+        if (rd(e[0]) != e[1]) { std::fprintf(stderr, "[0x%04x] = 0x%08x, expected 0x%08x\n", e[0], rd(e[0]), e[1]); ++bad; }
+    }
+    assert(bad == 0);
+    assert(r == 2u);
+    return 0;
+}
+)";
+    assert(CompileAndRun(dir, "lifted_semantics", lifted.cpp_source, harness));
+    std::cout << "[test_x86_recomp] instruction semantics (ALU/flags/shifts/mul/div/strings/x87/SSE2) OK\n";
+}
+
 } // namespace
 
 int main() {
@@ -300,6 +805,13 @@ int main() {
         const int cfg_rc = std::system(cfg_cmd.c_str());
         assert(cfg_rc == 0);
     }
+
+    // Phases 2-3: coverage-driven CFG, interpreter fallback, indirect dispatch, imports, semantics.
+    TestCoverageMap(temp_dir);
+    TestBuildCfg();
+    TestDispatchAndFallback(temp_dir);
+    TestImportHook(temp_dir);
+    TestSemantics(temp_dir);
 
     fs::remove_all(temp_dir);
     std::cout << "[test_x86_recomp] Lifted " << lifted.instructions_lifted
