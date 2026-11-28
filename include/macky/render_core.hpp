@@ -10,8 +10,109 @@ struct SDL_Window;
 
 namespace macky {
 
+// ---- D3D9 -> Metal draw description (Phase 2 GPU path) ---------------------------------
+//
+// One layer: the bridge fills these with D3D9 values (D3DBLEND, D3DCMPFUNC, D3DCULL,
+// D3DTEXTUREOP, D3DTA_*, D3DTADDRESS, D3DTEXF) and the backend maps them straight to Metal
+// state objects (cached), so nothing is re-encoded per draw beyond the uniforms.
+
+enum class GpuVertexFormat : uint8_t {
+    Invalid,
+    Float1, Float2, Float3, Float4,
+    ColorBGRA8, // D3DDECLTYPE_D3DCOLOR (bytes B, G, R, A -> shader rgba)
+    UByte4N,    // D3DDECLTYPE_UBYTE4N
+    Short2N, Short4N, UShort2N, UShort4N,
+    Half2, Half4,
+};
+
+// Fixed-function attribute slots (FF vertex shader in basic.metal).
+enum GpuAttrSlot : uint32_t {
+    kGpuAttrPosition = 0, // POSITION / POSITIONT (index 0)
+    kGpuAttrColor0 = 1,   // COLOR0 (diffuse)
+    kGpuAttrColor1 = 2,   // COLOR1 (specular)
+    kGpuAttrTex0 = 3,     // TEXCOORD0..3 -> slots 3..6
+    kGpuAttrCount = 7,
+};
+constexpr uint32_t kGpuMaxStreams = 16;
+constexpr uint32_t kGpuMaxStages = 4;
+
+enum class GpuPrimitive : uint8_t { Lines, LineStrip, Triangles, TriangleStrip };
+
+enum class GpuTextureFormat : uint8_t {
+    BGRA8, // D3DFMT_A8R8G8B8 bytes / decoded 0xAARRGGBB pixels
+    BGRX8, // D3DFMT_X8R8G8B8: alpha reads as 1
+    BC1,   // DXT1
+    BC2,   // DXT2 / DXT3
+    BC3,   // DXT4 / DXT5
+};
+
+struct GpuVertexAttribute {
+    GpuVertexFormat format = GpuVertexFormat::Invalid; // Invalid = absent
+    uint32_t stream = 0;
+    uint32_t offset = 0;
+};
+
+struct GpuVertexStream {
+    uint64_t buffer = 0;          // persistent buffer (CreateBuffer); 0 = use `data`
+    const void* data = nullptr;   // transient bytes (DrawPrimitiveUP / locked buffers)
+    size_t size = 0;
+    uint32_t offset = 0;          // stream offset in bytes
+    uint32_t stride = 0;
+};
+
+struct GpuTextureStage {
+    // D3DTSS_* values as the game set them.
+    uint32_t color_op = 1, color_arg1 = 2, color_arg2 = 1, color_arg0 = 1;
+    uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
+    uint32_t result_arg = 1, texcoord_index = 0;
+    uint64_t texture = 0;         // 0 = no texture (samples as white)
+    // D3DSAMP_* values.
+    uint32_t address_u = 1, address_v = 1, mag_filter = 1, min_filter = 1;
+};
+
+struct GpuDrawDesc {
+    uint64_t target = 0; // CreateRenderTarget handle
+    GpuPrimitive primitive = GpuPrimitive::Triangles;
+    GpuVertexAttribute attrs[kGpuAttrCount];
+    GpuVertexStream streams[kGpuMaxStreams];
+
+    // Vertex range: non-indexed draws use vertex_start/count; indexed draws read `count`
+    // indices from index_buffer (or index_data) at index_offset bytes, plus base_vertex.
+    uint32_t vertex_start = 0, count = 0;
+    bool indexed = false, index32 = false;
+    uint64_t index_buffer = 0;
+    const void* index_data = nullptr;
+    size_t index_size = 0;
+    uint32_t index_offset = 0;
+    int32_t base_vertex = 0;
+
+    bool pretransformed = false; // POSITIONT (XYZRHW): screen-space input
+    float wvp[16]{};             // world * view * proj, row-major D3DMATRIX
+    uint32_t default_diffuse = 0xFFFFFFFFu; // used when COLOR0 is absent (0xAARRGGBB)
+    float viewport[6]{};         // X, Y, Width, Height, MinZ, MaxZ
+    bool scissor_enable = false;
+    int32_t scissor[4]{};        // left, top, right, bottom
+
+    uint32_t cull = 1;           // D3DCULL
+    bool depth_test = false, depth_write = false;
+    uint32_t depth_func = 4;     // D3DCMPFUNC
+    bool blend = false, separate_alpha = false;
+    uint32_t src_blend = 2, dst_blend = 1, blend_op = 1;
+    uint32_t src_blend_alpha = 2, dst_blend_alpha = 1, blend_op_alpha = 1;
+    uint32_t blend_factor = 0xFFFFFFFFu;
+    uint32_t write_mask = 0xF;   // D3DCOLORWRITEENABLE bits (R=1, G=2, B=4, A=8)
+    bool alpha_test = false;
+    uint32_t alpha_func = 8, alpha_ref = 0;
+    uint32_t texture_factor = 0xFFFFFFFFu;
+    GpuTextureStage stages[kGpuMaxStages];
+    uint32_t stage_count = 0;    // stages before the first D3DTOP_DISABLE
+};
+
 /**
  * Pure C++17 interface to the Objective-C++ Metal backend (MTLDevice, CAMetalLayer, MTLRenderPipelineState).
+ *
+ * Two modes: Initialize() presents to an SDL window (CAMetalLayer); InitializeHeadless()
+ * renders only offscreen (render targets + readback), which is what the x86 D3D9 bridge uses.
  */
 class MetalBackend {
 public:
@@ -22,6 +123,9 @@ public:
     MetalBackend& operator=(const MetalBackend&) = delete;
 
     bool Initialize(SDL_Window* window, uint32_t width, uint32_t height, const std::string& metallib_path);
+    // Offscreen only. metallib: the app bundle's macky_basic.metallib, else $MACKY_METALLIB, else `metallib_path`.
+    bool InitializeHeadless(const std::string& metallib_path);
+    bool IsReady() const;
     void Shutdown();
 
     void BeginFrame(float clear_r, float clear_g, float clear_b, float clear_a);
@@ -31,6 +135,33 @@ public:
     void BindTexture2D(uint32_t stage, uint64_t handle);
     void DrawVertices(const void* data, size_t byte_size, uint32_t vertex_count);
     void EndFrameAndPresent();
+
+    // ---- Offscreen D3D9 path -------------------------------------------------------------
+    bool SupportsBCTextures() const;
+    // Texture with a given format; BC formats require SupportsBCTextures(). Level 0 only.
+    uint64_t CreateTexture(uint32_t width, uint32_t height, GpuTextureFormat format);
+    // Uploads level 0: `pitch` bytes per row (per block row for BC formats).
+    void UploadTexture(uint64_t handle, const void* data, uint32_t pitch);
+
+    uint64_t CreateBuffer(size_t bytes);
+    void UpdateBuffer(uint64_t handle, const void* data, size_t bytes);
+    void DestroyBuffer(uint64_t handle);
+
+    // BGRA8 colour + Depth32Float target, cleared to opaque black / depth 1. The handle is
+    // also a texture handle (sampling the colour, e.g. for render-to-texture).
+    uint64_t CreateRenderTarget(uint32_t width, uint32_t height);
+    void DestroyRenderTarget(uint64_t handle);
+    // D3D9 Clear: flags D3DCLEAR_TARGET (1) / ZBUFFER (2); rects (left, top, right, bottom)
+    // in pixels, none = whole target. Colour is 0xAARRGGBB.
+    void ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects, uint32_t rect_count);
+    // False when the draw cannot be expressed (unsupported format / missing data).
+    bool Draw(const GpuDrawDesc& desc);
+    // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB; depth optional).
+    bool ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth);
+    // Replaces the target contents (depth optional).
+    bool WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth);
+    // Submits the pending work without waiting (end of a frame).
+    void Flush();
 
     std::string DeviceName() const;
     uint64_t RecommendedVramBytes() const;

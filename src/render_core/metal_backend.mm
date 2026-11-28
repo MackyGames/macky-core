@@ -6,11 +6,38 @@
 #include "macky/win32_system.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace macky {
+
+struct GpuRenderTarget {
+    id<MTLTexture> color = nil;
+    id<MTLTexture> depth = nil;
+    id<MTLBuffer> readback = nil; // colour then depth, CPU-visible (ReadRenderTarget)
+    uint32_t width = 0, height = 0;
+    // Pending load-action clears (applied when the next pass on this target begins).
+    bool clear_color = true, clear_depth = true;
+    MTLClearColor clear_rgba = MTLClearColorMake(0, 0, 0, 1);
+    double clear_z = 1.0;
+};
+
+// Transient upload chunks (DrawPrimitiveUP data, locked buffers, target writes). A chunk is
+// owned by the command buffer that used it and returns to the pool when that buffer completes.
+constexpr size_t kTransientChunkBytes = 4u << 20;
+constexpr size_t kTransientPoolMax = 16;
+
+struct TransientPool {
+    std::mutex mu;
+    std::vector<id<MTLBuffer>> free;
+};
 
 struct MetalBackend::Impl {
     id<MTLDevice> device = nil;
@@ -28,7 +55,282 @@ struct MetalBackend::Impl {
     uint64_t next_tex_id = 1;
     std::unordered_map<uint64_t, id<MTLTexture>> textures;
     uint64_t bound_textures[8]{};
+
+    // ---- Offscreen D3D9 path
+    id<MTLLibrary> library = nil;
+    std::unordered_map<uint64_t, id<MTLBuffer>> buffers;
+    std::unordered_map<uint64_t, GpuRenderTarget> targets;
+    std::unordered_map<uint32_t, id<MTLFunction>> ff_vertex_fns; // function-constant bits -> function
+    id<MTLFunction> ff_fragment_fn = nil;
+    std::unordered_map<std::string, id<MTLRenderPipelineState>> pipelines;
+    std::unordered_map<uint32_t, id<MTLDepthStencilState>> depth_states;
+    std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
+    id<MTLRenderPipelineState> clear_pipelines[2] = {nil, nil}; // [writes colour]
+    id<MTLDepthStencilState> clear_depth_states[2] = {nil, nil}; // [writes depth]
+    id<MTLCommandBuffer> off_cmd = nil;
+    id<MTLRenderCommandEncoder> off_encoder = nil;
+    uint64_t off_target = 0;
+
+    // Resource hazards: a texture/buffer last used by command buffer `serial` is rewritten in
+    // place only once that buffer completed; otherwise it is renamed (fresh storage, like
+    // D3DLOCK_DISCARD) so earlier draws keep the contents they were recorded with.
+    std::unordered_map<uint64_t, GpuTextureFormat> tex_formats;
+    std::unordered_map<uint64_t, uint64_t> last_use;
+    uint64_t cmd_serial = 0, next_serial = 1;
+    std::shared_ptr<std::atomic<uint64_t>> completed = std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<TransientPool> pool = std::make_shared<TransientPool>();
+    std::vector<id<MTLBuffer>> chunks_in_use;
+    id<MTLBuffer> chunk = nil;
+    size_t chunk_used = 0;
+
+    uint64_t NewHandle() { return next_tex_id++; }
+
+    void EndOffscreenEncoder() {
+        if (off_encoder) {
+            [off_encoder endEncoding];
+            off_encoder = nil;
+        }
+        off_target = 0;
+    }
+
+    id<MTLCommandBuffer> OffscreenCommands() {
+        if (!off_cmd) {
+            off_cmd = [command_queue commandBuffer];
+            cmd_serial = next_serial++;
+        }
+        return off_cmd;
+    }
+
+    void MarkUse(uint64_t handle) {
+        if (handle) last_use[handle] = cmd_serial;
+    }
+
+    bool Busy(uint64_t handle) const {
+        auto it = last_use.find(handle);
+        return it != last_use.end() && it->second > completed->load();
+    }
+
+    // Copies `bytes` into GPU-visible memory owned by the open command buffer.
+    bool Transient(const void* src, size_t bytes, id<MTLBuffer>* out, NSUInteger* offset) {
+        if (!src || bytes == 0) return false;
+        OffscreenCommands();
+        const size_t aligned = (bytes + 255u) & ~size_t{255u};
+        if (aligned > kTransientChunkBytes) {
+            id<MTLBuffer> big = [device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
+            if (!big) return false;
+            chunks_in_use.push_back(big);
+            *out = big;
+            *offset = 0;
+            return true;
+        }
+        if (!chunk || chunk_used + aligned > kTransientChunkBytes) {
+            chunk = nil;
+            {
+                std::lock_guard<std::mutex> lock(pool->mu);
+                if (!pool->free.empty()) {
+                    chunk = pool->free.back();
+                    pool->free.pop_back();
+                }
+            }
+            if (!chunk) chunk = [device newBufferWithLength:kTransientChunkBytes options:MTLResourceStorageModeShared];
+            if (!chunk) return false;
+            chunks_in_use.push_back(chunk);
+            chunk_used = 0;
+        }
+        std::memcpy(static_cast<uint8_t*>(chunk.contents) + chunk_used, src, bytes);
+        *out = chunk;
+        *offset = chunk_used;
+        chunk_used += aligned;
+        return true;
+    }
+
+    // Ends the open pass and submits the offscreen command buffer (optionally waiting).
+    void Commit(bool wait) {
+        EndOffscreenEncoder();
+        if (!off_cmd) return;
+        const uint64_t serial = cmd_serial;
+        std::shared_ptr<std::atomic<uint64_t>> done = completed;
+        std::shared_ptr<TransientPool> pool_ref = pool;
+        std::vector<id<MTLBuffer>> used;
+        used.swap(chunks_in_use);
+        chunk = nil;
+        chunk_used = 0;
+        [off_cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+            uint64_t prev = done->load();
+            while (prev < serial && !done->compare_exchange_weak(prev, serial)) {}
+            std::lock_guard<std::mutex> lock(pool_ref->mu);
+            for (id<MTLBuffer> b : used) {
+                if (b.length == kTransientChunkBytes && pool_ref->free.size() < kTransientPoolMax) pool_ref->free.push_back(b);
+            }
+        }];
+        [off_cmd commit];
+        if (wait) {
+            [off_cmd waitUntilCompleted];
+            uint64_t prev = completed->load();
+            while (prev < serial && !completed->compare_exchange_weak(prev, serial)) {}
+            if (off_cmd.status == MTLCommandBufferStatusError) {
+                std::cerr << "[macky-core] Metal command buffer failed: "
+                          << (off_cmd.error ? off_cmd.error.localizedDescription.UTF8String : "unknown") << "\n";
+            }
+        }
+        off_cmd = nil;
+        cmd_serial = 0;
+    }
+
+    // Render pass on `handle`, reusing the open one unless a load-action clear is pending.
+    id<MTLRenderCommandEncoder> BeginPass(uint64_t handle) {
+        auto it = targets.find(handle);
+        if (it == targets.end()) return nil;
+        GpuRenderTarget& rt = it->second;
+        if (off_encoder && off_target == handle && !rt.clear_color && !rt.clear_depth) return off_encoder;
+        EndOffscreenEncoder();
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = rt.color;
+        pass.colorAttachments[0].loadAction = rt.clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.colorAttachments[0].clearColor = rt.clear_rgba;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.depthAttachment.texture = rt.depth;
+        pass.depthAttachment.loadAction = rt.clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.depthAttachment.clearDepth = rt.clear_z;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        rt.clear_color = rt.clear_depth = false;
+        off_encoder = [OffscreenCommands() renderCommandEncoderWithDescriptor:pass];
+        off_target = handle;
+        return off_encoder;
+    }
+
+    // Ends the open pass and applies any pending clear on `handle` (before a blit touches it).
+    void ResolvePending(uint64_t handle) {
+        auto it = targets.find(handle);
+        if (it != targets.end() && (it->second.clear_color || it->second.clear_depth)) BeginPass(handle);
+        EndOffscreenEncoder();
+    }
+
+    id<MTLTexture> TextureFor(uint64_t handle) {
+        if (handle == 0) return fallback_white_tex;
+        auto it = textures.find(handle);
+        return it == textures.end() ? fallback_white_tex : it->second;
+    }
 };
+
+namespace {
+
+id<MTLLibrary> LoadLibrary(id<MTLDevice> device, const std::string& metallib_path) {
+    NSString* bundle_metallib = [[NSBundle mainBundle] pathForResource:@"macky_basic" ofType:@"metallib"];
+    NSString* path = bundle_metallib;
+    if (!path) {
+        const char* env = std::getenv("MACKY_METALLIB");
+        const std::string p = (env && *env) ? std::string(env) : metallib_path;
+        if (p.empty()) return nil;
+        path = [NSString stringWithUTF8String:p.c_str()];
+    }
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    if (!library) {
+        std::cerr << "[macky-core] Failed to load metallib (" << path.UTF8String << "): "
+                  << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+    }
+    return library;
+}
+
+id<MTLTexture> MakeWhiteTexture(id<MTLDevice> device) {
+    MTLTextureDescriptor* white_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:1
+                                                                                        height:1
+                                                                                     mipmapped:NO];
+    id<MTLTexture> tex = [device newTextureWithDescriptor:white_desc];
+    const uint8_t white_px[4] = {255, 255, 255, 255};
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:white_px bytesPerRow:4];
+    return tex;
+}
+
+MTLVertexFormat ToMtl(GpuVertexFormat f) {
+    switch (f) {
+        case GpuVertexFormat::Float1: return MTLVertexFormatFloat;
+        case GpuVertexFormat::Float2: return MTLVertexFormatFloat2;
+        case GpuVertexFormat::Float3: return MTLVertexFormatFloat3;
+        case GpuVertexFormat::Float4: return MTLVertexFormatFloat4;
+        case GpuVertexFormat::ColorBGRA8: return MTLVertexFormatUChar4Normalized_BGRA;
+        case GpuVertexFormat::UByte4N: return MTLVertexFormatUChar4Normalized;
+        case GpuVertexFormat::Short2N: return MTLVertexFormatShort2Normalized;
+        case GpuVertexFormat::Short4N: return MTLVertexFormatShort4Normalized;
+        case GpuVertexFormat::UShort2N: return MTLVertexFormatUShort2Normalized;
+        case GpuVertexFormat::UShort4N: return MTLVertexFormatUShort4Normalized;
+        case GpuVertexFormat::Half2: return MTLVertexFormatHalf2;
+        case GpuVertexFormat::Half4: return MTLVertexFormatHalf4;
+        default: return MTLVertexFormatInvalid;
+    }
+}
+
+// D3DBLEND -> MTLBlendFactor (BOTHSRCALPHA / BOTHINVSRCALPHA are resolved by the caller).
+MTLBlendFactor ToMtlBlend(uint32_t b) {
+    switch (b) {
+        case 1: return MTLBlendFactorZero;
+        case 3: return MTLBlendFactorSourceColor;
+        case 4: return MTLBlendFactorOneMinusSourceColor;
+        case 5: return MTLBlendFactorSourceAlpha;
+        case 6: return MTLBlendFactorOneMinusSourceAlpha;
+        case 7: return MTLBlendFactorDestinationAlpha;
+        case 8: return MTLBlendFactorOneMinusDestinationAlpha;
+        case 9: return MTLBlendFactorDestinationColor;
+        case 10: return MTLBlendFactorOneMinusDestinationColor;
+        case 11: return MTLBlendFactorSourceAlphaSaturated;
+        case 14: return MTLBlendFactorBlendColor;
+        case 15: return MTLBlendFactorOneMinusBlendColor;
+        default: return MTLBlendFactorOne;
+    }
+}
+
+MTLBlendOperation ToMtlBlendOp(uint32_t op) {
+    switch (op) {
+        case 2: return MTLBlendOperationSubtract;
+        case 3: return MTLBlendOperationReverseSubtract;
+        case 4: return MTLBlendOperationMin;
+        case 5: return MTLBlendOperationMax;
+        default: return MTLBlendOperationAdd;
+    }
+}
+
+MTLCompareFunction ToMtlCompare(uint32_t f) {
+    switch (f) {
+        case 1: return MTLCompareFunctionNever;
+        case 2: return MTLCompareFunctionLess;
+        case 3: return MTLCompareFunctionEqual;
+        case 4: return MTLCompareFunctionLessEqual;
+        case 5: return MTLCompareFunctionGreater;
+        case 6: return MTLCompareFunctionNotEqual;
+        case 7: return MTLCompareFunctionGreaterEqual;
+        default: return MTLCompareFunctionAlways;
+    }
+}
+
+MTLSamplerAddressMode ToMtlAddress(uint32_t a) {
+    switch (a) {
+        case 2: return MTLSamplerAddressModeMirrorRepeat;
+        case 3: return MTLSamplerAddressModeClampToEdge;
+        case 4: return MTLSamplerAddressModeClampToEdge; // BORDER: clamps like the reference rasterizer (border colour pending)
+        case 5: return MTLSamplerAddressModeMirrorClampToEdge;
+        default: return MTLSamplerAddressModeRepeat;
+    }
+}
+
+MTLColorWriteMask ToMtlWriteMask(uint32_t d3d) {
+    MTLColorWriteMask m = MTLColorWriteMaskNone;
+    if (d3d & 1u) m |= MTLColorWriteMaskRed;
+    if (d3d & 2u) m |= MTLColorWriteMaskGreen;
+    if (d3d & 4u) m |= MTLColorWriteMaskBlue;
+    if (d3d & 8u) m |= MTLColorWriteMaskAlpha;
+    return m;
+}
+
+struct Rgba { float r, g, b, a; };
+Rgba Unpack(uint32_t argb) {
+    return {((argb >> 16) & 0xFFu) / 255.0f, ((argb >> 8) & 0xFFu) / 255.0f, (argb & 0xFFu) / 255.0f, ((argb >> 24) & 0xFFu) / 255.0f};
+}
+
+void Append(std::string& key, uint32_t v) { key.append(reinterpret_cast<const char*>(&v), sizeof(v)); }
+
+} // namespace
 
 MetalBackend::MetalBackend() : impl_(new Impl()) {}
 
@@ -68,15 +370,11 @@ bool MetalBackend::Initialize(SDL_Window* window, uint32_t width, uint32_t heigh
         impl_->metal_layer.drawableSize = CGSizeMake(width, height);
 
         NSError* error = nil;
-        NSString* bundle_metallib = [[NSBundle mainBundle] pathForResource:@"macky_basic" ofType:@"metallib"];
-        NSString* path = bundle_metallib ? bundle_metallib : [NSString stringWithUTF8String:metallib_path.c_str()];
-        NSURL* url = [NSURL fileURLWithPath:path];
-        id<MTLLibrary> library = [impl_->device newLibraryWithURL:url error:&error];
+        id<MTLLibrary> library = LoadLibrary(impl_->device, metallib_path);
         if (!library) {
-            std::cerr << "[macky-core] Failed to load metallib (" << metallib_path << "): "
-                      << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
             return false;
         }
+        impl_->library = library;
 
         id<MTLFunction> vert_fn = [library newFunctionWithName:@"vertex_main"];
         id<MTLFunction> frag_fn = [library newFunctionWithName:@"fragment_main"];
@@ -118,19 +416,60 @@ bool MetalBackend::Initialize(SDL_Window* window, uint32_t width, uint32_t heigh
         smp_desc.tAddressMode = MTLSamplerAddressModeRepeat;
         impl_->sampler = [impl_->device newSamplerStateWithDescriptor:smp_desc];
 
-        MTLTextureDescriptor* white_desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                             width:1
-                                                                                            height:1
-                                                                                         mipmapped:NO];
-        impl_->fallback_white_tex = [impl_->device newTextureWithDescriptor:white_desc];
-        const uint8_t white_px[4] = {255, 255, 255, 255};
-        [impl_->fallback_white_tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
-                                     mipmapLevel:0
-                                       withBytes:white_px
-                                     bytesPerRow:4];
+        impl_->fallback_white_tex = MakeWhiteTexture(impl_->device);
     }
 
     return true;
+}
+
+bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
+    @autoreleasepool {
+        impl_->device = MTLCreateSystemDefaultDevice();
+        if (!impl_->device) {
+            return false;
+        }
+        impl_->command_queue = [impl_->device newCommandQueue];
+        impl_->library = LoadLibrary(impl_->device, metallib_path);
+        if (!impl_->command_queue || !impl_->library) {
+            impl_->device = nil;
+            return false;
+        }
+        impl_->ff_fragment_fn = [impl_->library newFunctionWithName:@"ff_fragment"];
+        id<MTLFunction> clear_vs = [impl_->library newFunctionWithName:@"clear_vertex"];
+        id<MTLFunction> clear_fs = [impl_->library newFunctionWithName:@"clear_fragment"];
+        if (!impl_->ff_fragment_fn || !clear_vs || !clear_fs) {
+            std::cerr << "[macky-core] metallib lacks ff_fragment / clear_vertex / clear_fragment\n";
+            impl_->device = nil;
+            return false;
+        }
+        for (int writes_color = 0; writes_color < 2; ++writes_color) {
+            MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+            d.vertexFunction = clear_vs;
+            d.fragmentFunction = clear_fs;
+            d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            d.colorAttachments[0].writeMask = writes_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            NSError* error = nil;
+            impl_->clear_pipelines[writes_color] = [impl_->device newRenderPipelineStateWithDescriptor:d error:&error];
+            if (!impl_->clear_pipelines[writes_color]) {
+                std::cerr << "[macky-core] clear pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                impl_->device = nil;
+                return false;
+            }
+        }
+        for (int writes_depth = 0; writes_depth < 2; ++writes_depth) {
+            MTLDepthStencilDescriptor* ds = [[MTLDepthStencilDescriptor alloc] init];
+            ds.depthCompareFunction = MTLCompareFunctionAlways;
+            ds.depthWriteEnabled = writes_depth ? YES : NO;
+            impl_->clear_depth_states[writes_depth] = [impl_->device newDepthStencilStateWithDescriptor:ds];
+        }
+        impl_->fallback_white_tex = MakeWhiteTexture(impl_->device);
+    }
+    return true;
+}
+
+bool MetalBackend::IsReady() const {
+    return impl_ && impl_->device && impl_->library;
 }
 
 void MetalBackend::Shutdown() {
@@ -139,6 +478,24 @@ void MetalBackend::Shutdown() {
     }
 
     @autoreleasepool {
+        if (impl_->off_cmd) {
+            impl_->Commit(true);
+        }
+        impl_->EndOffscreenEncoder();
+        impl_->tex_formats.clear();
+        impl_->last_use.clear();
+        impl_->chunks_in_use.clear();
+        impl_->chunk = nil;
+        impl_->clear_depth_states[0] = impl_->clear_depth_states[1] = nil;
+        impl_->targets.clear();
+        impl_->buffers.clear();
+        impl_->pipelines.clear();
+        impl_->depth_states.clear();
+        impl_->samplers.clear();
+        impl_->ff_vertex_fns.clear();
+        impl_->ff_fragment_fn = nil;
+        impl_->clear_pipelines[0] = impl_->clear_pipelines[1] = nil;
+        impl_->library = nil;
         impl_->textures.clear();
         impl_->fallback_white_tex = nil;
         impl_->sampler = nil;
@@ -265,6 +622,590 @@ void MetalBackend::EndFrameAndPresent() {
         impl_->current_encoder = nil;
         impl_->current_cmd_buffer = nil;
         impl_->current_drawable = nil;
+    }
+}
+
+// ---- Offscreen D3D9 path ------------------------------------------------------------------
+
+namespace {
+
+MTLPixelFormat ToMtlTextureFormat(GpuTextureFormat f) {
+    switch (f) {
+        case GpuTextureFormat::BC1: return MTLPixelFormatBC1_RGBA;
+        case GpuTextureFormat::BC2: return MTLPixelFormatBC2_RGBA;
+        case GpuTextureFormat::BC3: return MTLPixelFormatBC3_RGBA;
+        default: return MTLPixelFormatBGRA8Unorm;
+    }
+}
+
+bool IsBC(GpuTextureFormat f) {
+    return f == GpuTextureFormat::BC1 || f == GpuTextureFormat::BC2 || f == GpuTextureFormat::BC3;
+}
+
+id<MTLTexture> MakeSampledTexture(id<MTLDevice> device, uint32_t width, uint32_t height, GpuTextureFormat format) {
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ToMtlTextureFormat(format)
+                                                                                   width:width
+                                                                                  height:height
+                                                                               mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    if (format == GpuTextureFormat::BGRX8) {
+        // D3DFMT_X8R8G8B8: the X byte is undefined, alpha samples as 1.
+        desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                                     MTLTextureSwizzleOne);
+    }
+    return [device newTextureWithDescriptor:desc];
+}
+
+// D3DBLEND_BOTHSRCALPHA (12) / BOTHINVSRCALPHA (13) set both factors from the source one.
+void ResolveBothBlend(uint32_t& src, uint32_t& dst) {
+    if (src == 12) { src = 5; dst = 6; }
+    else if (src == 13) { src = 6; dst = 5; }
+}
+
+MTLPrimitiveType ToMtlPrimitive(GpuPrimitive p) {
+    switch (p) {
+        case GpuPrimitive::Lines: return MTLPrimitiveTypeLine;
+        case GpuPrimitive::LineStrip: return MTLPrimitiveTypeLineStrip;
+        case GpuPrimitive::TriangleStrip: return MTLPrimitiveTypeTriangleStrip;
+        default: return MTLPrimitiveTypeTriangle;
+    }
+}
+
+// Mirrors FFVertexUniforms / FFFragmentUniforms in basic.metal.
+struct FFVertexUniformsCpu {
+    float wvp[16];
+    float target_size[4];
+    float viewport_size[4];
+    float default_diffuse[4];
+};
+
+struct FFStageCpu {
+    uint32_t color[4];
+    uint32_t alpha[4];
+    uint32_t misc[4];
+};
+
+struct FFFragmentUniformsCpu {
+    FFStageCpu stages[4];
+    float tfactor[4];
+    uint32_t alpha_test[4];
+};
+
+struct ClearUniformsCpu {
+    float color[4];
+    float depth[4];
+};
+
+static_assert(sizeof(FFVertexUniformsCpu) == 112, "FFVertexUniforms layout");
+static_assert(sizeof(FFFragmentUniformsCpu) == 224, "FFFragmentUniforms layout");
+
+void StoreRgba(float* out, uint32_t argb) {
+    const Rgba c = Unpack(argb);
+    out[0] = c.r; out[1] = c.g; out[2] = c.b; out[3] = c.a;
+}
+
+} // namespace
+
+bool MetalBackend::SupportsBCTextures() const {
+    if (!impl_ || !impl_->device) return false;
+    if (@available(macOS 11.0, *)) {
+        return impl_->device.supportsBCTextureCompression;
+    }
+    return true; // every Mac GPU before Apple silicon decodes BC1-3
+}
+
+uint64_t MetalBackend::CreateTexture(uint32_t width, uint32_t height, GpuTextureFormat format) {
+    if (!impl_ || !impl_->device || width == 0 || height == 0) return 0;
+    if (IsBC(format) && !SupportsBCTextures()) return 0;
+    @autoreleasepool {
+        id<MTLTexture> tex = MakeSampledTexture(impl_->device, width, height, format);
+        if (!tex) return 0;
+        const uint64_t handle = impl_->NewHandle();
+        impl_->textures[handle] = tex;
+        impl_->tex_formats[handle] = format;
+        return handle;
+    }
+}
+
+void MetalBackend::UploadTexture(uint64_t handle, const void* data, uint32_t pitch) {
+    if (!impl_ || !impl_->device || !data || pitch == 0) return;
+    auto it = impl_->textures.find(handle);
+    auto ft = impl_->tex_formats.find(handle);
+    if (it == impl_->textures.end() || ft == impl_->tex_formats.end() || impl_->targets.count(handle)) return;
+    @autoreleasepool {
+        id<MTLTexture> tex = it->second;
+        if (impl_->Busy(handle)) {
+            // Still read by recorded draws: give the new contents fresh storage.
+            id<MTLTexture> fresh = MakeSampledTexture(impl_->device, static_cast<uint32_t>(tex.width),
+                                                      static_cast<uint32_t>(tex.height), ft->second);
+            if (!fresh) return;
+            it->second = fresh;
+            tex = fresh;
+            impl_->last_use.erase(handle);
+        }
+        [tex replaceRegion:MTLRegionMake2D(0, 0, tex.width, tex.height) mipmapLevel:0 withBytes:data bytesPerRow:pitch];
+    }
+}
+
+uint64_t MetalBackend::CreateBuffer(size_t bytes) {
+    if (!impl_ || !impl_->device) return 0;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [impl_->device newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
+        if (!buf) return 0;
+        const uint64_t handle = impl_->NewHandle();
+        impl_->buffers[handle] = buf;
+        return handle;
+    }
+}
+
+void MetalBackend::UpdateBuffer(uint64_t handle, const void* data, size_t bytes) {
+    if (!impl_ || !impl_->device || !data || bytes == 0) return;
+    auto it = impl_->buffers.find(handle);
+    if (it == impl_->buffers.end()) return;
+    @autoreleasepool {
+        if (impl_->Busy(handle) || it->second.length < bytes) {
+            const size_t len = std::max<size_t>(bytes, it->second.length);
+            id<MTLBuffer> fresh = [impl_->device newBufferWithLength:len options:MTLResourceStorageModeShared];
+            if (!fresh) return;
+            it->second = fresh;
+            impl_->last_use.erase(handle);
+        }
+        std::memcpy(it->second.contents, data, bytes);
+    }
+}
+
+void MetalBackend::DestroyBuffer(uint64_t handle) {
+    if (!impl_) return;
+    impl_->buffers.erase(handle);
+    impl_->last_use.erase(handle);
+}
+
+uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height) {
+    if (!impl_ || !impl_->device || width == 0 || height == 0) return 0;
+    @autoreleasepool {
+        MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:NO];
+        cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        cd.storageMode = MTLStorageModePrivate;
+        MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        GpuRenderTarget rt;
+        rt.color = [impl_->device newTextureWithDescriptor:cd];
+        rt.depth = [impl_->device newTextureWithDescriptor:dd];
+        if (!rt.color || !rt.depth) return 0;
+        rt.width = width;
+        rt.height = height;
+        const uint64_t handle = impl_->NewHandle();
+        impl_->textures[handle] = rt.color; // render-to-texture: sampled through the same handle
+        impl_->tex_formats[handle] = GpuTextureFormat::BGRA8;
+        impl_->targets[handle] = rt;
+        return handle;
+    }
+}
+
+void MetalBackend::DestroyRenderTarget(uint64_t handle) {
+    if (!impl_) return;
+    if (impl_->off_target == handle) impl_->EndOffscreenEncoder();
+    impl_->targets.erase(handle);
+    impl_->textures.erase(handle);
+    impl_->tex_formats.erase(handle);
+    impl_->last_use.erase(handle);
+}
+
+void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects, uint32_t rect_count) {
+    if (!impl_ || !impl_->device) return;
+    auto it = impl_->targets.find(handle);
+    if (it == impl_->targets.end()) return;
+    flags &= 3u; // stencil: no stencil attachment yet
+    if (!flags) return;
+    GpuRenderTarget& rt = it->second;
+    const int32_t w = static_cast<int32_t>(rt.width), h = static_cast<int32_t>(rt.height);
+    const Rgba c = Unpack(argb);
+    const float zc = std::clamp(z, 0.0f, 1.0f);
+    bool full = rects == nullptr || rect_count == 0;
+    for (uint32_t i = 0; !full && i < rect_count; ++i) {
+        const int32_t* r = rects + i * 4;
+        full = r[0] <= 0 && r[1] <= 0 && r[2] >= w && r[3] >= h;
+    }
+    @autoreleasepool {
+        if (full) {
+            // Whole target: a load-action clear on the next pass (no draw, no extra bandwidth).
+            if (impl_->off_target == handle) impl_->EndOffscreenEncoder();
+            if (flags & 1u) { rt.clear_color = true; rt.clear_rgba = MTLClearColorMake(c.r, c.g, c.b, c.a); }
+            if (flags & 2u) { rt.clear_depth = true; rt.clear_z = zc; }
+            return;
+        }
+        id<MTLRenderCommandEncoder> enc = impl_->BeginPass(handle);
+        if (!enc) return;
+        impl_->MarkUse(handle);
+        [enc setRenderPipelineState:impl_->clear_pipelines[(flags & 1u) ? 1 : 0]];
+        [enc setDepthStencilState:impl_->clear_depth_states[(flags & 2u) ? 1 : 0]];
+        [enc setCullMode:MTLCullModeNone];
+        [enc setViewport:(MTLViewport){0.0, 0.0, static_cast<double>(w), static_cast<double>(h), 0.0, 1.0}];
+        ClearUniformsCpu u{{c.r, c.g, c.b, c.a}, {zc, 0.0f, 0.0f, 0.0f}};
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        for (uint32_t i = 0; i < rect_count; ++i) {
+            const int32_t* r = rects + i * 4;
+            const int32_t l = std::clamp(r[0], 0, w), t = std::clamp(r[1], 0, h);
+            const int32_t rr = std::clamp(r[2], 0, w), bb = std::clamp(r[3], 0, h);
+            if (rr <= l || bb <= t) continue;
+            [enc setScissorRect:(MTLScissorRect){static_cast<NSUInteger>(l), static_cast<NSUInteger>(t),
+                                                 static_cast<NSUInteger>(rr - l), static_cast<NSUInteger>(bb - t)}];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [enc setScissorRect:(MTLScissorRect){0, 0, rt.width, rt.height}];
+    }
+}
+
+bool MetalBackend::Draw(const GpuDrawDesc& d) {
+    if (!impl_ || !impl_->device || !impl_->ff_fragment_fn) return false;
+    auto tit = impl_->targets.find(d.target);
+    if (tit == impl_->targets.end()) return false;
+    if (d.count == 0) return true;
+    const GpuVertexAttribute& pos = d.attrs[kGpuAttrPosition];
+    if (pos.format == GpuVertexFormat::Invalid) return false;
+    const uint32_t stage_count = std::min<uint32_t>(d.stage_count, kGpuMaxStages);
+    for (uint32_t s = 0; s < stage_count; ++s) {
+        if (d.stages[s].texture == d.target) return false; // sampling the target being drawn: feedback loop
+    }
+
+    @autoreleasepool {
+        Impl& m = *impl_;
+        const uint32_t tw = tit->second.width, th = tit->second.height;
+
+        // ---- Vertex layout + function constants (validated before any encoding)
+        uint32_t bits = d.pretransformed ? 1u : 0u;
+        for (uint32_t slot = 1; slot < kGpuAttrCount; ++slot) {
+            if (d.attrs[slot].format != GpuVertexFormat::Invalid) bits |= 1u << slot;
+        }
+        bool stream_used[kGpuMaxStreams]{};
+        MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
+        std::string key;
+        Append(key, bits);
+        for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
+            const GpuVertexAttribute& a = d.attrs[slot];
+            if (a.format == GpuVertexFormat::Invalid) continue;
+            const MTLVertexFormat f = ToMtl(a.format);
+            if (f == MTLVertexFormatInvalid || a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
+            const GpuVertexStream& st = d.streams[a.stream];
+            if (!st.buffer && !st.data) return false;
+            if (st.stride & 3u) return false;
+            vd.attributes[slot].format = f;
+            vd.attributes[slot].offset = a.offset;
+            vd.attributes[slot].bufferIndex = a.stream;
+            stream_used[a.stream] = true;
+            Append(key, static_cast<uint32_t>(a.format) | (a.stream << 8));
+            Append(key, a.offset);
+        }
+        for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+            if (!stream_used[s]) continue;
+            const uint32_t stride = d.streams[s].stride;
+            if (stride == 0) {
+                // D3D9 stride 0: every vertex reads the same element.
+                vd.layouts[s].stepFunction = MTLVertexStepFunctionConstant;
+                vd.layouts[s].stepRate = 0;
+                vd.layouts[s].stride = 16;
+            } else {
+                vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
+                vd.layouts[s].stride = stride;
+            }
+            Append(key, s | (stride << 8));
+        }
+
+        uint32_t src = d.src_blend, dst = d.dst_blend, src_a = d.src_blend_alpha, dst_a = d.dst_blend_alpha;
+        ResolveBothBlend(src, dst);
+        ResolveBothBlend(src_a, dst_a);
+        if (!d.separate_alpha) { src_a = src; dst_a = dst; }
+        const uint32_t op_a = d.separate_alpha ? d.blend_op_alpha : d.blend_op;
+        Append(key, d.blend ? 1u : 0u);
+        if (d.blend) {
+            Append(key, src | (dst << 8) | (d.blend_op << 16));
+            Append(key, src_a | (dst_a << 8) | (op_a << 16));
+        }
+        Append(key, d.write_mask & 0xFu);
+
+        // ---- Pipeline (cached by layout + blend + write mask)
+        id<MTLRenderPipelineState> pipeline = nil;
+        auto pit = m.pipelines.find(key);
+        if (pit != m.pipelines.end()) {
+            pipeline = pit->second;
+        } else {
+            id<MTLFunction> vfn = nil;
+            auto fit = m.ff_vertex_fns.find(bits);
+            if (fit != m.ff_vertex_fns.end()) {
+                vfn = fit->second;
+            } else {
+                MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+                for (uint32_t i = 0; i < kGpuAttrCount; ++i) {
+                    bool v = (bits >> i) & 1u;
+                    [cv setConstantValue:&v type:MTLDataTypeBool atIndex:i];
+                }
+                NSError* error = nil;
+                vfn = [m.library newFunctionWithName:@"ff_vertex" constantValues:cv error:&error];
+                if (!vfn) {
+                    std::cerr << "[macky-core] ff_vertex specialization failed: "
+                              << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                    return false;
+                }
+                m.ff_vertex_fns[bits] = vfn;
+            }
+            MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = vfn;
+            pd.fragmentFunction = m.ff_fragment_fn;
+            pd.vertexDescriptor = vd;
+            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
+            ca.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            ca.writeMask = ToMtlWriteMask(d.write_mask);
+            ca.blendingEnabled = d.blend ? YES : NO;
+            if (d.blend) {
+                ca.sourceRGBBlendFactor = ToMtlBlend(src);
+                ca.destinationRGBBlendFactor = ToMtlBlend(dst);
+                ca.rgbBlendOperation = ToMtlBlendOp(d.blend_op);
+                ca.sourceAlphaBlendFactor = ToMtlBlend(src_a);
+                ca.destinationAlphaBlendFactor = ToMtlBlend(dst_a);
+                ca.alphaBlendOperation = ToMtlBlendOp(op_a);
+            }
+            NSError* error = nil;
+            pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if (!pipeline) {
+                std::cerr << "[macky-core] D3D9 FF pipeline failed: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                return false;
+            }
+            m.pipelines[key] = pipeline;
+        }
+
+        // ---- Depth state (cached)
+        const uint32_t dkey = (d.depth_test ? (d.depth_func & 0xFu) : 8u) | ((d.depth_test && d.depth_write) ? 0x10u : 0u);
+        id<MTLDepthStencilState> depth_state = nil;
+        auto dit = m.depth_states.find(dkey);
+        if (dit != m.depth_states.end()) {
+            depth_state = dit->second;
+        } else {
+            MTLDepthStencilDescriptor* ds = [[MTLDepthStencilDescriptor alloc] init];
+            ds.depthCompareFunction = d.depth_test ? ToMtlCompare(d.depth_func) : MTLCompareFunctionAlways;
+            ds.depthWriteEnabled = (dkey & 0x10u) ? YES : NO;
+            depth_state = [m.device newDepthStencilStateWithDescriptor:ds];
+            m.depth_states[dkey] = depth_state;
+        }
+
+        // ---- Samplers (cached by D3DSAMP address/filter)
+        id<MTLSamplerState> samplers[kGpuMaxStages];
+        for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+            const GpuTextureStage& st = d.stages[s];
+            const uint32_t skey = (st.address_u & 0xFu) | ((st.address_v & 0xFu) << 4) | ((st.mag_filter & 0xFu) << 8) |
+                                  ((st.min_filter & 0xFu) << 12);
+            auto sit = m.samplers.find(skey);
+            if (sit != m.samplers.end()) {
+                samplers[s] = sit->second;
+                continue;
+            }
+            MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+            // D3DTEXF_POINT = 1; LINEAR (2) and above (ANISOTROPIC, ...) filter linearly. Level 0 only.
+            sd.magFilter = st.mag_filter >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+            sd.minFilter = st.min_filter >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+            sd.sAddressMode = ToMtlAddress(st.address_u);
+            sd.tAddressMode = ToMtlAddress(st.address_v);
+            samplers[s] = [m.device newSamplerStateWithDescriptor:sd];
+            m.samplers[skey] = samplers[s];
+        }
+
+        // ---- Scissor (empty = nothing to draw)
+        MTLScissorRect scissor = {0, 0, tw, th};
+        if (d.scissor_enable) {
+            const int32_t l = std::clamp(d.scissor[0], 0, static_cast<int32_t>(tw));
+            const int32_t t = std::clamp(d.scissor[1], 0, static_cast<int32_t>(th));
+            const int32_t r = std::clamp(d.scissor[2], 0, static_cast<int32_t>(tw));
+            const int32_t b = std::clamp(d.scissor[3], 0, static_cast<int32_t>(th));
+            if (r <= l || b <= t) return true;
+            scissor = {static_cast<NSUInteger>(l), static_cast<NSUInteger>(t), static_cast<NSUInteger>(r - l), static_cast<NSUInteger>(b - t)};
+        }
+
+        // ---- Resolve buffers before opening the pass
+        id<MTLBuffer> index_buf = nil;
+        NSUInteger index_off = 0;
+        const uint32_t isz = d.index32 ? 4u : 2u;
+        if (d.indexed) {
+            const size_t need = static_cast<size_t>(d.count) * isz;
+            if (d.index_buffer) {
+                auto bit = m.buffers.find(d.index_buffer);
+                if (bit == m.buffers.end() || d.index_offset + need > bit->second.length) return false;
+                index_buf = bit->second;
+                index_off = d.index_offset;
+            } else if (!d.index_data || d.index_offset + need > d.index_size) {
+                return false;
+            }
+        }
+        for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+            if (!stream_used[s]) continue;
+            const GpuVertexStream& st = d.streams[s];
+            if (st.buffer ? (!m.buffers.count(st.buffer) || (st.offset & 3u)) : (st.offset >= st.size)) return false;
+        }
+
+        id<MTLRenderCommandEncoder> enc = m.BeginPass(d.target);
+        if (!enc) return false;
+        m.MarkUse(d.target);
+
+        for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+            if (!stream_used[s]) continue;
+            const GpuVertexStream& st = d.streams[s];
+            if (st.buffer) {
+                [enc setVertexBuffer:m.buffers[st.buffer] offset:st.offset atIndex:s];
+                m.MarkUse(st.buffer);
+            } else {
+                id<MTLBuffer> buf = nil;
+                NSUInteger off = 0;
+                if (!m.Transient(static_cast<const uint8_t*>(st.data) + st.offset, st.size - st.offset, &buf, &off)) return false;
+                [enc setVertexBuffer:buf offset:off atIndex:s];
+            }
+        }
+        if (d.indexed) {
+            const size_t need = static_cast<size_t>(d.count) * isz;
+            if (!index_buf || (index_off & 3u)) {
+                // Transient indices, or an offset Metal cannot bind (index offsets are 4-byte aligned).
+                const uint8_t* src_idx = index_buf ? static_cast<const uint8_t*>(index_buf.contents) + index_off
+                                                   : static_cast<const uint8_t*>(d.index_data) + d.index_offset;
+                if (!m.Transient(src_idx, need, &index_buf, &index_off)) return false;
+            } else {
+                m.MarkUse(d.index_buffer);
+            }
+        }
+
+        [enc setRenderPipelineState:pipeline];
+        [enc setDepthStencilState:depth_state];
+        [enc setFrontFacingWinding:MTLWindingClockwise];
+        // D3DCULL_CW (2) culls clockwise (front in Metal's winding), D3DCULL_CCW (3) counter-clockwise.
+        [enc setCullMode:d.cull == 2 ? MTLCullModeFront : (d.cull == 3 ? MTLCullModeBack : MTLCullModeNone)];
+
+        double vx = d.viewport[0], vy = d.viewport[1], vw = d.viewport[2], vh = d.viewport[3];
+        double vzn = d.viewport[4], vzf = d.viewport[5];
+        if (d.pretransformed || vw <= 0 || vh <= 0) {
+            // POSITIONT is already in target pixels (ff_vertex maps it over the whole target).
+            vx = 0; vy = 0; vw = tw; vh = th;
+            if (d.pretransformed) { vzn = 0; vzf = 1; }
+        }
+        [enc setViewport:(MTLViewport){vx, vy, vw, vh, vzn, vzf}];
+        [enc setScissorRect:scissor];
+        const Rgba bf = Unpack(d.blend_factor);
+        [enc setBlendColorRed:bf.r green:bf.g blue:bf.b alpha:bf.a];
+
+        FFVertexUniformsCpu vu{};
+        std::memcpy(vu.wvp, d.wvp, sizeof(vu.wvp)); // row-major D3DMATRIX bytes = transposed float4x4 (row-vector maths)
+        vu.target_size[0] = static_cast<float>(tw); vu.target_size[1] = static_cast<float>(th);
+        vu.target_size[2] = 1.0f / static_cast<float>(tw); vu.target_size[3] = 1.0f / static_cast<float>(th);
+        vu.viewport_size[0] = static_cast<float>(vw); vu.viewport_size[1] = static_cast<float>(vh);
+        vu.viewport_size[2] = 1.0f / static_cast<float>(vw); vu.viewport_size[3] = 1.0f / static_cast<float>(vh);
+        StoreRgba(vu.default_diffuse, d.default_diffuse);
+        [enc setVertexBytes:&vu length:sizeof(vu) atIndex:20];
+
+        FFFragmentUniformsCpu fu{};
+        for (uint32_t s = 0; s < stage_count; ++s) {
+            const GpuTextureStage& st = d.stages[s];
+            fu.stages[s].color[0] = st.color_op; fu.stages[s].color[1] = st.color_arg1;
+            fu.stages[s].color[2] = st.color_arg2; fu.stages[s].color[3] = st.color_arg0;
+            fu.stages[s].alpha[0] = st.alpha_op; fu.stages[s].alpha[1] = st.alpha_arg1;
+            fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
+            fu.stages[s].misc[0] = st.result_arg;
+            fu.stages[s].misc[1] = st.texcoord_index;
+            fu.stages[s].misc[2] = st.texture ? 1u : 0u;
+        }
+        StoreRgba(fu.tfactor, d.texture_factor);
+        fu.alpha_test[0] = d.alpha_test ? 1u : 0u;
+        fu.alpha_test[1] = d.alpha_func;
+        fu.alpha_test[2] = d.alpha_ref & 0xFFu;
+        fu.alpha_test[3] = stage_count;
+        [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:20];
+
+        for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+            const uint64_t th_handle = s < stage_count ? d.stages[s].texture : 0;
+            [enc setFragmentTexture:m.TextureFor(th_handle) atIndex:s];
+            [enc setFragmentSamplerState:samplers[s] atIndex:s];
+            m.MarkUse(th_handle);
+        }
+
+        const MTLPrimitiveType prim = ToMtlPrimitive(d.primitive);
+        if (d.indexed) {
+            [enc drawIndexedPrimitives:prim
+                            indexCount:d.count
+                             indexType:d.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                           indexBuffer:index_buf
+                     indexBufferOffset:index_off
+                         instanceCount:1
+                            baseVertex:d.base_vertex
+                          baseInstance:0];
+        } else {
+            [enc drawPrimitives:prim vertexStart:d.vertex_start vertexCount:d.count];
+        }
+    }
+    return true;
+}
+
+bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth) {
+    if (!impl_ || !impl_->device || !argb) return false;
+    auto it = impl_->targets.find(handle);
+    if (it == impl_->targets.end()) return false;
+    @autoreleasepool {
+        Impl& m = *impl_;
+        m.ResolvePending(handle);
+        GpuRenderTarget& rt = m.targets[handle];
+        const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u;
+        if (!rt.readback) rt.readback = [m.device newBufferWithLength:plane * 2u options:MTLResourceStorageModeShared];
+        if (!rt.readback) return false;
+        id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+        [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                     toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * 4u destinationBytesPerImage:plane];
+        if (depth) {
+            [blit copyFromTexture:rt.depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rt.readback destinationOffset:plane destinationBytesPerRow:w * 4u destinationBytesPerImage:plane];
+        }
+        [blit endEncoding];
+        m.Commit(true);
+        // BGRA8 bytes read as little-endian uint32 are 0xAARRGGBB.
+        std::memcpy(argb, rt.readback.contents, plane);
+        if (depth) std::memcpy(depth, static_cast<const uint8_t*>(rt.readback.contents) + plane, plane);
+    }
+    return true;
+}
+
+bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth) {
+    if (!impl_ || !impl_->device || !argb) return false;
+    auto it = impl_->targets.find(handle);
+    if (it == impl_->targets.end()) return false;
+    @autoreleasepool {
+        Impl& m = *impl_;
+        GpuRenderTarget& rt = it->second;
+        // The new contents replace any pending clear of the planes being written.
+        rt.clear_color = false;
+        if (depth) rt.clear_depth = false;
+        m.ResolvePending(handle);
+        const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u;
+        id<MTLBuffer> cbuf = nil, dbuf = nil;
+        NSUInteger coff = 0, doff = 0;
+        if (!m.Transient(argb, plane, &cbuf, &coff)) return false;
+        if (depth && !m.Transient(depth, plane, &dbuf, &doff)) return false;
+        id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+        [blit copyFromBuffer:cbuf sourceOffset:coff sourceBytesPerRow:w * 4u sourceBytesPerImage:plane sourceSize:MTLSizeMake(w, h, 1)
+                   toTexture:rt.color destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        if (depth) {
+            [blit copyFromBuffer:dbuf sourceOffset:doff sourceBytesPerRow:w * 4u sourceBytesPerImage:plane sourceSize:MTLSizeMake(w, h, 1)
+                       toTexture:rt.depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [blit endEncoding];
+        m.MarkUse(handle);
+    }
+    return true;
+}
+
+void MetalBackend::Flush() {
+    if (!impl_ || !impl_->device) return;
+    @autoreleasepool {
+        impl_->Commit(false);
     }
 }
 

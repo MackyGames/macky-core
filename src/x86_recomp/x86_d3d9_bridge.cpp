@@ -7,6 +7,7 @@
 #include "x86_d3d9_bridge.hpp"
 
 #include "macky/d3d9_softraster.hpp"
+#include "macky/render_core.hpp"
 #include "macky/win32_system.hpp"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace macky {
@@ -123,6 +125,7 @@ struct Res {
     uint32_t priority = 0, lod = 0;
     uint64_t vram_bytes = 0; // charged against Bridge::kVramBudget (D3DPOOL_DEFAULT)
     uint32_t dbg_locks = 0, dbg_updates = 0; // capture diagnostics: how the contents arrived
+    uint64_t gen = 1; // bumped whenever `host` changes: GPU copies re-upload when stale
 };
 
 struct DeviceState {
@@ -178,6 +181,30 @@ struct Bridge {
     bool live_capturing = false;
     std::chrono::steady_clock::time_point last_live_present{};
     std::unordered_map<uint32_t, softraster::Target> targets; // render target surface -> pixels
+
+    // Metal GPU path (Phase 2): fixed-function draws go straight to Metal offscreen targets;
+    // programmable shaders and unsupported states fall back to the reference rasterizer.
+    // Each GPU target keeps `targets[surface]` as its CPU mirror; the flags say which side is newer.
+    struct GpuTex { uint64_t handle = 0, gen = 0; uint32_t w = 0, h = 0; GpuTextureFormat fmt = GpuTextureFormat::BGRA8; };
+    struct GpuBuf { uint64_t handle = 0, gen = 0; size_t size = 0; };
+    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false; };
+    std::unique_ptr<MetalBackend> gpu;
+    bool dump_gpu = false;  // MACKY_DUMP_GPU: dump frames come from the GPU instead of the reference rasterizer
+    bool frame_cpu = false; // this frame is drawn by the reference rasterizer (a dump frame)
+    std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture object -> level 0
+    std::unordered_map<uint32_t, GpuBuf> gpu_buffers;   // vertex / index buffer object
+    std::unordered_map<uint32_t, GpuTarget> gpu_targets; // render target surface
+    std::unordered_set<uint32_t> cpu_frame_targets;      // fell back this frame: CPU until Present
+    uint64_t gpu_draws = 0, cpu_draws = 0, gpu_fallbacks = 0;
+
+    void ReleaseGpu(uint32_t obj) {
+        targets.erase(obj);
+        if (!gpu) return;
+        if (auto it = gpu_textures.find(obj); it != gpu_textures.end()) { gpu->DestroyTexture2D(it->second.handle); gpu_textures.erase(it); }
+        if (auto it = gpu_buffers.find(obj); it != gpu_buffers.end()) { gpu->DestroyBuffer(it->second.handle); gpu_buffers.erase(it); }
+        if (auto it = gpu_targets.find(obj); it != gpu_targets.end()) { gpu->DestroyRenderTarget(it->second.handle); gpu_targets.erase(it); }
+        cpu_frame_targets.erase(obj);
+    }
 
     uint32_t AllocMem(uint32_t bytes) {
         bytes = (std::max(bytes, 16u) + 15u) & ~15u;
@@ -242,8 +269,9 @@ struct Bridge {
         if (!r || r->kind == Kind::Device) return;
         // Children (surface levels) die with their container; the device keeps its own.
         for (uint32_t c : r->children) {
-            if (c) res.erase(c);
+            if (c) { ReleaseGpu(c); res.erase(c); }
         }
+        ReleaseGpu(obj);
         vram_used -= std::min(vram_used, r->vram_bytes);
         if (r->container == 0) {
             for (size_t i = 0; i < r->mem.size(); ++i) FreeMem(r->mem[i], SubresourceBytes(*r, static_cast<uint32_t>(i)));
@@ -307,6 +335,7 @@ struct Bridge {
         auto& h = r.host[sub];
         h.resize(bytes);
         exec->ReadGuestBytes(r.mem[sub], h.data(), bytes);
+        ++r.gen;
         static int trace_unlocks = std::getenv("MACKY_TRACE_UNLOCK") ? std::atoi(std::getenv("MACKY_TRACE_UNLOCK")) : 0;
         if (trace_unlocks > 0 && r.kind == Kind::Texture) {
             --trace_unlocks;
@@ -402,6 +431,16 @@ void FillSmallSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b) {
     FillUnknownSlots(s, b);
 }
 
+// A surface's pixels live in its container's subresource (texture level) or in the surface itself.
+struct SubRef {
+    Res* owner = nullptr;
+    uint32_t sub = 0, width = 0, height = 0, format = 0, surface = 0;
+};
+
+SubRef SurfaceSub(Bridge& b, uint32_t surface);
+std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s);
+void SubCommit(Bridge& b, const SubRef& s);
+
 uint32_t LockRectAt(X86HybridExecutor& e, Bridge& b, Res& r, uint32_t sub, uint32_t locked_va, uint32_t rect_va, uint32_t flags) {
     if (!locked_va) return kInvalidCall;
     static int trace_locks = std::getenv("MACKY_TRACE_UNLOCK") ? std::atoi(std::getenv("MACKY_TRACE_UNLOCK")) : 0;
@@ -473,6 +512,7 @@ void BuildSurfaceVtable(const std::shared_ptr<Bridge>& b) {
     s[13] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
         if (!r) return kInvalidCall;
+        if (b->targets.count(a[0])) SubHost(*b, SurfaceSub(*b, a[0])); // render target: lock sees the rendered pixels
         if (r->container) {
             Res* t = b->Find(r->container);
             if (!t) return kInvalidCall;
@@ -488,6 +528,10 @@ void BuildSurfaceVtable(const std::shared_ptr<Bridge>& b) {
             if (t) b->UnlockSub(*t, r->face * t->levels + r->level);
         } else {
             b->UnlockSub(*r, 0);
+        }
+        if (b->targets.count(a[0])) { // render target: later draws start from what the game wrote
+            const SubRef sr = SurfaceSub(*b, a[0]);
+            if (sr.owner && sr.sub < sr.owner->host.size()) SubCommit(*b, sr);
         }
         return kOk;
     });
@@ -743,11 +787,13 @@ void BuildStateBlockVtable(const std::shared_ptr<Bridge>& b) {
 }
 
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
+void SyncToCpu(Bridge& b, uint32_t surface);
 
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
     const auto now = std::chrono::steady_clock::now();
     if (b.capturing && b.dev.backbuffer) {
+        SyncToCpu(b, b.dev.backbuffer); // GPU-drawn frame: read the back buffer back (no-op otherwise)
         const softraster::Target& t = TargetFor(b, b.dev.backbuffer);
         if (b.dump_capturing) {
             char name[64];
@@ -767,11 +813,18 @@ uint32_t PresentFrame(Bridge& b) {
                             std::chrono::duration_cast<std::chrono::milliseconds>(now - b.last_live_present).count() >= 33);
     b.live_capturing = want_live;
     b.capturing = b.dump_capturing || b.live_capturing;
+    // Next frame: a reference dump frame is drawn entirely on the CPU (unless MACKY_DUMP_GPU).
+    b.frame_cpu = b.gpu && b.dump_capturing && !b.dump_gpu;
+    b.cpu_frame_targets.clear();
+    if (b.gpu) b.gpu->Flush();
     if (b.dev.frames <= 3 || (b.dev.frames % 300) == 0) {
-        std::fprintf(stderr, "[x86 D3D9 Present #%llu] draws=%llu t=%.3fs\n", static_cast<unsigned long long>(b.dev.frames),
-                     static_cast<unsigned long long>(b.dev.draws), static_cast<double>(b.exec->PeekVirtualMicros()) / 1e6);
+        std::fprintf(stderr, "[x86 D3D9 Present #%llu] draws=%llu gpu=%llu cpu=%llu fallbacks=%llu t=%.3fs\n",
+                     static_cast<unsigned long long>(b.dev.frames), static_cast<unsigned long long>(b.dev.draws),
+                     static_cast<unsigned long long>(b.gpu_draws), static_cast<unsigned long long>(b.cpu_draws),
+                     static_cast<unsigned long long>(b.gpu_fallbacks), static_cast<double>(b.exec->PeekVirtualMicros()) / 1e6);
     }
     b.dev.draws = 0;
+    b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
     b.exec->RequestYield();
     return kOk;
 }
@@ -840,11 +893,6 @@ std::vector<uint8_t> ReadVertexDecl(X86HybridExecutor& e, uint32_t va) {
 
 // ---- Surface copies (UpdateSurface / UpdateTexture / StretchRect / GetRenderTargetData / ColorFill)
 
-// A surface's pixels live in its container's subresource (texture level) or in the surface itself.
-struct SubRef {
-    Res* owner = nullptr;
-    uint32_t sub = 0, width = 0, height = 0, format = 0, surface = 0;
-};
 
 SubRef SurfaceSub(Bridge& b, uint32_t surface) {
     SubRef s;
@@ -865,11 +913,15 @@ SubRef SurfaceSub(Bridge& b, uint32_t surface) {
 }
 
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
+void SyncToCpu(Bridge& b, uint32_t surface);
+void MarkCpuWrite(Bridge& b, uint32_t surface);
 
 // Host bytes of a subresource, brought up to date with a pending lock and with the software
-// render target (when the surface was rendered to by the capture rasterizer).
+// render target (when the surface was rendered to by the capture rasterizer or the GPU).
 std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s) {
+    if (s.surface) SyncToCpu(b, s.surface);
     Res& r = *s.owner;
+    ++r.gen; // callers write through the returned reference
     if (s.sub >= r.host.size()) { r.host.resize(s.sub + 1u); r.mem.resize(std::max<size_t>(r.mem.size(), s.sub + 1u), 0u); }
     auto& h = r.host[s.sub];
     const uint32_t bytes = b.SubresourceBytes(r, s.sub);
@@ -885,9 +937,12 @@ void SubCommit(Bridge& b, const SubRef& s) {
     Res& r = *s.owner;
     auto& h = r.host[s.sub];
     if (s.sub < r.mem.size() && r.mem[s.sub]) b.exec->WriteGuestBytes(r.mem[s.sub], h.data(), h.size());
+    ++r.gen;
     auto t = b.targets.find(s.surface);
-    if (t != b.targets.end() && (s.format == 21u || s.format == 22u) && t->second.color.size() * 4u == h.size())
+    if (t != b.targets.end() && (s.format == 21u || s.format == 22u) && t->second.color.size() * 4u == h.size()) {
         std::memcpy(t->second.color.data(), h.data(), h.size());
+        MarkCpuWrite(b, s.surface);
+    }
 }
 
 // Copies a w x h pixel rectangle between two subresources of the same format (block-aware).
@@ -952,6 +1007,435 @@ void WriteBackTarget(Bridge& b, uint32_t surface, const softraster::Target& t) {
     auto& h = tex->host[sub];
     h.resize(t.color.size() * 4u);
     std::memcpy(h.data(), t.color.data(), h.size());
+    ++tex->gen;
+}
+
+// ---- Metal GPU path (Phase 2) --------------------------------------------------------------
+//
+// Fixed-function draws are translated once into a GpuDrawDesc and recorded on Metal offscreen
+// targets every frame. The reference rasterizer still draws what the GPU path cannot express
+// (vertex/pixel shaders, stencil, wireframe, points) on capture frames, and every draw of a
+// MACKY_DUMP_FRAMES frame (unless MACKY_DUMP_GPU). Pixels move between both sides only when a
+// side that is behind needs them (ReadRenderTarget / WriteRenderTarget).
+
+uint32_t VerticesFor(uint32_t prim_type, uint32_t prims);
+
+uint32_t RsOr(const DeviceState& d, uint32_t state, uint32_t def) {
+    auto it = d.render_states.find(state);
+    return it == d.render_states.end() ? def : it->second;
+}
+
+// GPU target for a render target surface; created (with the CPU contents) on first use.
+Bridge::GpuTarget* GpuTargetFor(Bridge& b, uint32_t surface) {
+    Res* r = b.Find(surface);
+    if (!b.gpu || !r || !r->width || !r->height) return nullptr;
+    auto it = b.gpu_targets.find(surface);
+    if (it != b.gpu_targets.end() && (it->second.w != r->width || it->second.h != r->height)) { // Reset resized it
+        b.gpu->DestroyRenderTarget(it->second.handle);
+        b.gpu_targets.erase(it);
+        it = b.gpu_targets.end();
+    }
+    if (it != b.gpu_targets.end()) return &it->second;
+    Bridge::GpuTarget g;
+    g.handle = b.gpu->CreateRenderTarget(r->width, r->height);
+    if (!g.handle) return nullptr;
+    g.w = r->width;
+    g.h = r->height;
+    // Start from what the CPU side holds: the reference target, or bytes the game wrote.
+    const bool had_mirror = b.targets.count(surface) != 0;
+    softraster::Target& t = TargetFor(b, surface);
+    if (!had_mirror) {
+        const SubRef sr = SurfaceSub(b, surface);
+        if (sr.owner && (sr.format == 21u || sr.format == 22u) && sr.sub < sr.owner->host.size() &&
+            sr.owner->host[sr.sub].size() == t.color.size() * 4u) {
+            std::memcpy(t.color.data(), sr.owner->host[sr.sub].data(), sr.owner->host[sr.sub].size());
+        }
+    }
+    g.cpu_newer = true;
+    return &b.gpu_targets.emplace(surface, g).first->second;
+}
+
+// GPU target brought up to date with the CPU mirror (before a GPU draw / clear / sample).
+Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface) {
+    Bridge::GpuTarget* g = GpuTargetFor(b, surface);
+    if (!g || !g->cpu_newer) return g;
+    softraster::Target& t = TargetFor(b, surface);
+    if (t.color.size() != static_cast<size_t>(g->w) * g->h) return nullptr;
+    const bool depth = t.depth.size() == t.color.size();
+    if (!b.gpu->WriteRenderTarget(g->handle, t.color.data(), depth ? t.depth.data() : nullptr)) return nullptr;
+    g->cpu_newer = false;
+    return g;
+}
+
+// CPU mirror (and the texture level it belongs to) brought up to date with the GPU.
+void SyncToCpu(Bridge& b, uint32_t surface) {
+    auto it = b.gpu_targets.find(surface);
+    if (!b.gpu || it == b.gpu_targets.end() || !it->second.gpu_newer) return;
+    softraster::Target& t = TargetFor(b, surface);
+    if (t.color.size() != static_cast<size_t>(it->second.w) * it->second.h) return;
+    const bool depth = t.depth.size() == t.color.size();
+    if (!b.gpu->ReadRenderTarget(it->second.handle, t.color.data(), depth ? t.depth.data() : nullptr)) return;
+    it->second.gpu_newer = false;
+    WriteBackTarget(b, surface, t);
+}
+
+void MarkCpuWrite(Bridge& b, uint32_t surface) {
+    auto it = b.gpu_targets.find(surface);
+    if (it == b.gpu_targets.end()) return;
+    it->second.cpu_newer = true;
+    it->second.gpu_newer = false;
+}
+
+// Level 0 of a texture on the GPU (0 = none: the stage samples white, like the reference rasterizer).
+uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
+    Res* tex = tex_obj ? b.Find(tex_obj) : nullptr;
+    if (!tex || tex->kind != Kind::Texture) return 0;
+    // Render-to-texture: a level 0 drawn on the GPU is sampled in place (no copy).
+    if (!tex->children.empty() && tex->children[0] && b.gpu_targets.count(tex->children[0])) {
+        Bridge::GpuTarget* g = SyncToGpu(b, tex->children[0]);
+        return g ? g->handle : 0;
+    }
+    const bool locked = !tex->mem.empty() && tex->mem[0];
+    Bridge::GpuTex& g = b.gpu_textures[tex_obj];
+    if (g.handle && g.gen == tex->gen && !locked) return g.handle;
+    std::vector<std::vector<uint8_t>> keep;
+    const std::vector<uint8_t>* data = SubData(b, *tex, 0, keep);
+    if (!data) return 0;
+    const uint32_t w = tex->width, h = tex->height, fmt = tex->format;
+    const SurfaceLayout l = Layout(fmt, w, h);
+    if (data->size() < l.bytes) return 0;
+    GpuTextureFormat gf = GpuTextureFormat::BGRA8;
+    const uint8_t* bytes = data->data();
+    uint32_t pitch = l.pitch;
+    std::vector<uint32_t> decoded;
+    const bool bc = b.gpu->SupportsBCTextures();
+    if (fmt == 21u) gf = GpuTextureFormat::BGRA8;
+    else if (fmt == 22u) gf = GpuTextureFormat::BGRX8;
+    else if (bc && fmt == FourCC('D', 'X', 'T', '1')) gf = GpuTextureFormat::BC1;
+    else if (bc && (fmt == FourCC('D', 'X', 'T', '2') || fmt == FourCC('D', 'X', 'T', '3'))) gf = GpuTextureFormat::BC2;
+    else if (bc && (fmt == FourCC('D', 'X', 'T', '4') || fmt == FourCC('D', 'X', 'T', '5'))) gf = GpuTextureFormat::BC3;
+    else {
+        // Other formats (16-bit, luminance, A8...): decoded once per change, as the reference rasterizer reads them.
+        const softraster::Texture st{w, h, fmt, data->data(), data->size()};
+        if (!softraster::DecodeTexture(st, decoded) || decoded.size() < static_cast<size_t>(w) * h) return 0;
+        bytes = reinterpret_cast<const uint8_t*>(decoded.data());
+        pitch = w * 4u;
+    }
+    if (!g.handle || g.w != w || g.h != h || g.fmt != gf) {
+        if (g.handle) b.gpu->DestroyTexture2D(g.handle);
+        g = Bridge::GpuTex{};
+        g.handle = b.gpu->CreateTexture(w, h, gf);
+        if (!g.handle) return 0;
+        g.w = w; g.h = h; g.fmt = gf;
+    }
+    b.gpu->UploadTexture(g.handle, bytes, pitch);
+    g.gen = tex->gen;
+    return g.handle;
+}
+
+// A vertex/index buffer for the GPU: persistent copy (re-uploaded when the game changed it),
+// or the staging bytes while the game still holds a lock.
+bool GpuBufferFor(Bridge& b, uint32_t obj, std::vector<std::vector<uint8_t>>& keep, uint64_t& handle, const void*& data, size_t& size) {
+    Res* r = obj ? b.Find(obj) : nullptr;
+    if (!r) return false;
+    handle = 0; data = nullptr; size = 0;
+    if (!r->mem.empty() && r->mem[0]) {
+        const std::vector<uint8_t>* d = SubData(b, *r, 0, keep);
+        if (!d) return false;
+        data = d->data();
+        size = d->size();
+        return true;
+    }
+    if (r->host.empty() || r->host[0].empty()) return false;
+    const std::vector<uint8_t>& h = r->host[0];
+    Bridge::GpuBuf& g = b.gpu_buffers[obj];
+    if (!g.handle || g.size < h.size()) {
+        if (g.handle) b.gpu->DestroyBuffer(g.handle);
+        g = Bridge::GpuBuf{};
+        g.handle = b.gpu->CreateBuffer(h.size());
+        if (!g.handle) return false;
+        g.size = h.size();
+    }
+    if (g.gen != r->gen) {
+        b.gpu->UpdateBuffer(g.handle, h.data(), h.size());
+        g.gen = r->gen;
+    }
+    handle = g.handle;
+    size = h.size();
+    return true;
+}
+
+GpuVertexFormat GpuFormatFromDecl(uint32_t type) {
+    switch (type) { // D3DDECLTYPE
+        case 0: return GpuVertexFormat::Float1;
+        case 1: return GpuVertexFormat::Float2;
+        case 2: return GpuVertexFormat::Float3;
+        case 3: return GpuVertexFormat::Float4;
+        case 4: return GpuVertexFormat::ColorBGRA8;
+        case 8: return GpuVertexFormat::UByte4N;
+        case 9: return GpuVertexFormat::Short2N;
+        case 10: return GpuVertexFormat::Short4N;
+        case 11: return GpuVertexFormat::UShort2N;
+        case 12: return GpuVertexFormat::UShort4N;
+        case 15: return GpuVertexFormat::Half2;
+        case 16: return GpuVertexFormat::Half4;
+        default: return GpuVertexFormat::Invalid; // UBYTE4 / SHORT2 / SHORT4 (integer), UDEC3, DEC3N
+    }
+}
+
+// Vertex elements of the current FVF or declaration (same reading as the reference rasterizer).
+struct VertexElement { uint32_t stream, offset, type, usage, index; };
+
+std::vector<VertexElement> CurrentElements(Bridge& b) {
+    const DeviceState& d = b.dev;
+    std::vector<VertexElement> out;
+    if (!(d.use_fvf || !d.vdecl)) {
+        if (const Res* decl = b.Find(d.vdecl)) {
+            for (size_t i = 0; i + 8 <= decl->blob.size(); i += 8) {
+                const uint8_t* e = decl->blob.data() + i;
+                const uint32_t stream = e[0] | (e[1] << 8);
+                if (stream == 0xFF || stream == 0xFFFF) break;
+                out.push_back({stream, static_cast<uint32_t>(e[2] | (e[3] << 8)), e[4], e[6], e[7]});
+            }
+        }
+        return out;
+    }
+    const uint32_t f = d.fvf;
+    uint32_t off = 0;
+    const uint32_t pos = f & 0x400Eu;
+    if (pos == 0x2u) { out.push_back({0, off, 2, 0, 0}); off += 12; }                // XYZ
+    else if (pos == 0x4u) { out.push_back({0, off, 3, 9, 0}); off += 16; }           // XYZRHW -> POSITIONT
+    else if (pos == 0x4002u) { out.push_back({0, off, 3, 0, 0}); off += 16; }        // XYZW
+    else if (pos >= 0x6u && pos <= 0xEu) { out.push_back({0, off, 2, 0, 0}); off += 12 + ((pos - 4u) / 2u) * 4u; } // XYZBn
+    if (f & 0x10u) { out.push_back({0, off, 2, 3, 0}); off += 12; } // NORMAL
+    if (f & 0x20u) { out.push_back({0, off, 0, 4, 0}); off += 4; }  // PSIZE
+    if (f & 0x40u) { out.push_back({0, off, 4, 10, 0}); off += 4; } // DIFFUSE
+    if (f & 0x80u) { out.push_back({0, off, 4, 10, 1}); off += 4; } // SPECULAR
+    const uint32_t ntex = (f >> 8) & 0xFu;
+    for (uint32_t t = 0; t < ntex; ++t) {
+        const uint32_t fmt = (f >> (16 + t * 2)) & 3u; // 0: 2 floats, 1: 3, 2: 4, 3: 1
+        const uint32_t n = fmt == 0 ? 2u : fmt == 1 ? 3u : fmt == 2 ? 4u : 1u;
+        out.push_back({0, off, n - 1u, 5, t});
+        off += n * 4u;
+    }
+    return out;
+}
+
+void MatMul4(const float* a, const float* m, float* out) { // row-major: out = a * m
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            float s = 0;
+            for (int k = 0; k < 4; ++k) s += a[r * 4 + k] * m[k * 4 + c];
+            out[r * 4 + c] = s;
+        }
+}
+
+// Translates the current draw into `g`. Returns the reason it cannot run on the GPU, or nullptr.
+// kind: 0 DP, 1 DIP, 2 DPUP, 3 DIPUP (args as the method got them).
+const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g, std::vector<std::vector<uint8_t>>& keep,
+                         std::vector<uint32_t>& fan) {
+    DeviceState& d = b.dev;
+    if (d.vs || d.ps) return "programmable shader";
+    if (RsOr(d, 52, 0)) return "stencil";                 // D3DRS_STENCILENABLE
+    if (RsOr(d, 8, 3) != 3) return "fill mode";           // D3DRS_FILLMODE != SOLID
+    const uint32_t type = a[1];
+    switch (type) {
+        case 2: g.primitive = GpuPrimitive::Lines; break;
+        case 3: g.primitive = GpuPrimitive::LineStrip; break;
+        case 4: case 6: g.primitive = GpuPrimitive::Triangles; break;
+        case 5: g.primitive = GpuPrimitive::TriangleStrip; break;
+        default: return "points";
+    }
+
+    // ---- Texture stages (stops at the first COLOROP DISABLE, like the reference rasterizer)
+    uint32_t stages = 0;
+    while (stages < 8 && d.tss[stages][1] > 1u) ++stages;
+    if (stages > kGpuMaxStages) return "more than 4 texture stages";
+    g.stage_count = stages;
+    for (uint32_t s = 0; s < stages; ++s) {
+        const auto& t = d.tss[s];
+        GpuTextureStage& st = g.stages[s];
+        st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
+        st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
+        st.result_arg = t[28];
+        st.texcoord_index = t[11] & 0xFFFFu;
+        if (st.texcoord_index > 3) return "texcoord index > 3";
+        st.address_u = d.sampler[s][1]; st.address_v = d.sampler[s][2];
+        st.mag_filter = d.sampler[s][5]; st.min_filter = d.sampler[s][6];
+    }
+
+    // ---- Vertex layout
+    for (const VertexElement& e : CurrentElements(b)) {
+        int slot = -1;
+        if ((e.usage == 0 || e.usage == 9) && e.index == 0) { slot = kGpuAttrPosition; if (e.usage == 9) g.pretransformed = true; }
+        else if (e.usage == 10 && e.index < 2) slot = static_cast<int>(kGpuAttrColor0 + e.index);
+        else if (e.usage == 5 && e.index < 4) slot = static_cast<int>(kGpuAttrTex0 + e.index);
+        if (slot < 0) continue; // normals, blend weights, point size: not used by the FF path yet
+        const GpuVertexFormat f = GpuFormatFromDecl(e.type);
+        if (f == GpuVertexFormat::Invalid) return "vertex element type";
+        if (e.stream >= kGpuMaxStreams) return "vertex stream";
+        g.attrs[slot] = {f, e.stream, e.offset};
+    }
+    if (g.attrs[kGpuAttrPosition].format == GpuVertexFormat::Invalid) return "no position";
+
+    // ---- Streams, indices, range
+    auto stream_used = [&](uint32_t s) {
+        for (const GpuVertexAttribute& at : g.attrs) if (at.format != GpuVertexFormat::Invalid && at.stream == s) return true;
+        return false;
+    };
+    const uint8_t* idx_src = nullptr; // index bytes for fan expansion
+    size_t idx_src_size = 0;
+    uint32_t prims = 0, first_index = 0;
+    if (kind == 0 || kind == 1) {
+        for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+            if (!stream_used(s)) continue;
+            GpuVertexStream& vs = g.streams[s];
+            if (!GpuBufferFor(b, d.streams[s][0], keep, vs.buffer, vs.data, vs.size)) return "vertex buffer";
+            vs.offset = d.streams[s][1];
+            vs.stride = d.streams[s][2];
+        }
+    }
+    switch (kind) {
+        case 0: // DrawPrimitive(Type, StartVertex, PrimitiveCount)
+            prims = a[3];
+            g.vertex_start = a[2];
+            break;
+        case 1: { // DrawIndexedPrimitive(Type, BaseVertexIndex, MinIndex, NumVertices, StartIndex, PrimCount)
+            prims = a[6];
+            Res* ib = b.Find(d.indices);
+            if (!ib) return "index buffer";
+            g.indexed = true;
+            g.index32 = ib->format == 102u; // D3DFMT_INDEX32
+            g.base_vertex = static_cast<int32_t>(a[2]);
+            first_index = a[5];
+            g.index_offset = a[5] * (g.index32 ? 4u : 2u);
+            if (!GpuBufferFor(b, d.indices, keep, g.index_buffer, g.index_data, g.index_size)) return "index buffer";
+            if (type == 6) {
+                if (g.index_buffer) { idx_src = ib->host[0].data(); idx_src_size = ib->host[0].size(); }
+                else { idx_src = static_cast<const uint8_t*>(g.index_data); idx_src_size = g.index_size; }
+            }
+            break;
+        }
+        case 2: { // DrawPrimitiveUP(Type, PrimitiveCount, pData, Stride)
+            prims = a[2];
+            for (uint32_t s = 1; s < kGpuMaxStreams; ++s) if (stream_used(s)) return "UP draw on stream > 0";
+            keep.emplace_back(static_cast<size_t>(VerticesFor(type, prims)) * a[4]);
+            if (!b.exec->ReadGuestBytes(a[3], keep.back().data(), keep.back().size())) return "vertex data";
+            g.streams[0] = {0, keep.back().data(), keep.back().size(), 0u, a[4]};
+            break;
+        }
+        case 3: { // DrawIndexedPrimitiveUP(Type, MinIndex, NumVertices, PrimCount, pIndex, IndexFmt, pData, Stride)
+            prims = a[4];
+            for (uint32_t s = 1; s < kGpuMaxStreams; ++s) if (stream_used(s)) return "UP draw on stream > 0";
+            const uint32_t isz = a[6] == 102u ? 4u : 2u;
+            keep.emplace_back(static_cast<size_t>(VerticesFor(type, prims)) * isz);
+            if (!b.exec->ReadGuestBytes(a[5], keep.back().data(), keep.back().size())) return "index data";
+            g.indexed = true; g.index32 = isz == 4u;
+            g.index_data = keep.back().data(); g.index_size = keep.back().size();
+            idx_src = keep.back().data(); idx_src_size = keep.back().size();
+            keep.emplace_back(static_cast<size_t>(a[2] + a[3]) * a[8]);
+            if (!b.exec->ReadGuestBytes(a[7], keep.back().data(), keep.back().size())) return "vertex data";
+            g.streams[0] = {0, keep.back().data(), keep.back().size(), 0u, a[8]};
+            break;
+        }
+        default: return "draw kind";
+    }
+    if (prims == 0) { g.count = 0; return nullptr; }
+    g.count = VerticesFor(type, prims);
+    if (type == 6) {
+        // Triangle fan (no Metal primitive): expanded to a list of (0, p+1, p+2).
+        auto vertex_of = [&](uint32_t i) -> uint32_t {
+            if (!g.indexed) return g.vertex_start + i;
+            const size_t at = static_cast<size_t>(first_index) + i;
+            uint32_t v = 0;
+            if (g.index32) { if ((at + 1) * 4u <= idx_src_size) std::memcpy(&v, idx_src + at * 4u, 4); }
+            else { uint16_t s = 0; if ((at + 1) * 2u <= idx_src_size) std::memcpy(&s, idx_src + at * 2u, 2); v = s; }
+            return v;
+        };
+        if (g.indexed && !idx_src) return "fan indices";
+        fan.clear();
+        fan.reserve(static_cast<size_t>(prims) * 3u);
+        for (uint32_t p = 0; p < prims; ++p) { fan.push_back(vertex_of(0)); fan.push_back(vertex_of(p + 1)); fan.push_back(vertex_of(p + 2)); }
+        if (!g.indexed) g.base_vertex = 0;
+        g.indexed = true; g.index32 = true;
+        g.index_buffer = 0; g.index_data = fan.data(); g.index_size = fan.size() * 4u; g.index_offset = 0;
+        g.count = static_cast<uint32_t>(fan.size());
+    }
+
+    // ---- Transforms, viewport, render states
+    float wv[16];
+    MatMul4(Transform(d, 256).data(), Transform(d, 2).data(), wv); // WORLD * VIEW
+    MatMul4(wv, Transform(d, 3).data(), g.wvp);                    // * PROJECTION
+    float diffuse[4];
+    std::memcpy(diffuse, d.material, 16);
+    auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+    g.default_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+    for (int i = 0; i < 4; ++i) g.viewport[i] = static_cast<float>(d.viewport[i]);
+    std::memcpy(&g.viewport[4], &d.viewport[4], 8); // MinZ, MaxZ (floats)
+    g.scissor_enable = RsOr(d, 174, 0) != 0;
+    for (int i = 0; i < 4; ++i) g.scissor[i] = static_cast<int32_t>(d.scissor[i]);
+    g.cull = RsOr(d, 22, 3);
+    g.depth_test = RsOr(d, 7, 0) != 0 && d.depth_stencil != 0;
+    g.depth_write = RsOr(d, 14, 1) != 0;
+    g.depth_func = RsOr(d, 23, 4);
+    g.blend = RsOr(d, 27, 0) != 0;
+    g.src_blend = RsOr(d, 19, 2); g.dst_blend = RsOr(d, 20, 1); g.blend_op = RsOr(d, 171, 1);
+    g.separate_alpha = RsOr(d, 206, 0) != 0;
+    g.src_blend_alpha = RsOr(d, 207, 2); g.dst_blend_alpha = RsOr(d, 208, 1); g.blend_op_alpha = RsOr(d, 209, 1);
+    g.blend_factor = RsOr(d, 193, 0xFFFFFFFFu);
+    g.write_mask = RsOr(d, 168, 0xFu);
+    g.alpha_test = RsOr(d, 15, 0) != 0;
+    g.alpha_func = RsOr(d, 25, 8);
+    g.alpha_ref = RsOr(d, 24, 0) & 0xFFu;
+    g.texture_factor = RsOr(d, 60, 0xFFFFFFFFu);
+    return nullptr;
+}
+
+// Records the draw on the GPU; false = the caller falls back to the reference rasterizer.
+bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
+    const uint32_t rt = b.dev.render_targets[0];
+    GpuDrawDesc g;
+    std::vector<std::vector<uint8_t>> keep;
+    std::vector<uint32_t> fan;
+    const char* why = BuildGpuDraw(b, kind, a, g, keep, fan);
+    if (!why) {
+        Bridge::GpuTarget* t = SyncToGpu(b, rt);
+        if (!t) {
+            why = "render target";
+        } else {
+            g.target = t->handle;
+            for (uint32_t s = 0; s < g.stage_count; ++s) g.stages[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+            if (g.count == 0) return true;
+            if (b.gpu->Draw(g)) {
+                t->gpu_newer = true;
+                ++b.gpu_draws;
+                return true;
+            }
+            why = "backend rejected the draw";
+        }
+    }
+    static int logged = 0;
+    if (logged < 24) {
+        ++logged;
+        std::fprintf(stderr, "[x86 D3D9 GPU] fallback to reference rasterizer: %s (frame %llu)\n", why,
+                     static_cast<unsigned long long>(b.dev.frames + 1));
+    }
+    ++b.gpu_fallbacks;
+    return false;
+}
+
+bool GpuOwnsTarget(const Bridge& b, uint32_t rt) {
+    return b.gpu && rt && !b.frame_cpu && !b.cpu_frame_targets.count(rt);
+}
+
+// Before the reference rasterizer touches `rt`: the target and any GPU-drawn texture it samples.
+void PrepareCpuDraw(Bridge& b, uint32_t rt) {
+    if (!b.gpu) return;
+    SyncToCpu(b, rt);
+    for (uint32_t s = 0; s < 16; ++s) {
+        Res* tex = b.dev.textures[s] ? b.Find(b.dev.textures[s]) : nullptr;
+        if (tex && tex->kind == Kind::Texture && !tex->children.empty() && tex->children[0]) SyncToCpu(b, tex->children[0]);
+    }
 }
 
 std::vector<uint32_t> Tokens(Bridge& b, uint32_t shader) {
@@ -1089,19 +1573,92 @@ void CaptureDraw(Bridge& b, int kind, const uint32_t* a) {
     WriteBackTarget(b, rt, t);
 }
 
-void CaptureClear(Bridge& b, const uint32_t* a) { // Clear(Count, pRects, Flags, Color, Z, Stencil)
-    const uint32_t rt = b.dev.render_targets[0];
-    if (!rt) return;
-    std::vector<int32_t> rects;
-    if (a[1] && a[2] && a[1] < 4096) {
-        rects.resize(a[1] * 4u);
-        b.exec->ReadGuestBytes(a[2], rects.data(), rects.size() * 4u);
+// Clear(Count, pRects, Flags, Color, Z, Stencil) rectangles. D3D9 clips them to the viewport
+// ("Coordinates are clipped to the bounds of the viewport rectangle"; no rects = the whole
+// viewport), IDirect3DDevice9::Clear documentation.
+std::vector<int32_t> ClearRects(Bridge& b, const uint32_t* a) {
+    const DeviceState& d = b.dev;
+    const Res* r = b.Find(d.render_targets[0]);
+    int32_t vl = static_cast<int32_t>(d.viewport[0]), vt = static_cast<int32_t>(d.viewport[1]);
+    int32_t vr = vl + static_cast<int32_t>(d.viewport[2]), vb = vt + static_cast<int32_t>(d.viewport[3]);
+    if (d.viewport[2] == 0 || d.viewport[3] == 0) { // no viewport set yet: the whole target
+        vl = vt = 0;
+        vr = r ? static_cast<int32_t>(r->width) : 0;
+        vb = r ? static_cast<int32_t>(r->height) : 0;
     }
+    std::vector<int32_t> in;
+    if (a[1] && a[2] && a[1] < 4096) {
+        in.resize(a[1] * 4u);
+        b.exec->ReadGuestBytes(a[2], in.data(), in.size() * 4u);
+    } else {
+        in = {vl, vt, vr, vb};
+    }
+    std::vector<int32_t> out;
+    for (size_t i = 0; i + 4 <= in.size(); i += 4) {
+        const int32_t l = std::max(in[i], vl), t = std::max(in[i + 1], vt);
+        const int32_t rr = std::min(in[i + 2], vr), bb = std::min(in[i + 3], vb);
+        if (rr > l && bb > t) out.insert(out.end(), {l, t, rr, bb});
+    }
+    return out;
+}
+
+void CaptureClear(Bridge& b, const uint32_t* a, const std::vector<int32_t>& rects) {
+    const uint32_t rt = b.dev.render_targets[0];
+    if (!rt || rects.empty()) return;
     float z = 1.0f;
     std::memcpy(&z, &a[5], 4);
     softraster::Target& t = TargetFor(b, rt);
     softraster::Clear(t, a[3], a[4], z, rects);
     WriteBackTarget(b, rt, t);
+}
+
+void DeviceClear(Bridge& b, const uint32_t* a) {
+    const uint32_t rt = b.dev.render_targets[0];
+    if (!rt || !(b.capturing || GpuOwnsTarget(b, rt))) return;
+    const std::vector<int32_t> rects = ClearRects(b, a);
+    if (rects.empty()) return;
+    float z = 1.0f;
+    std::memcpy(&z, &a[5], 4);
+    if (GpuOwnsTarget(b, rt)) {
+        const Res* r = b.Find(rt);
+        const bool whole = r && rects.size() == 4 && rects[0] <= 0 && rects[1] <= 0 &&
+                           rects[2] >= static_cast<int32_t>(r->width) && rects[3] >= static_cast<int32_t>(r->height);
+        Bridge::GpuTarget* g = GpuTargetFor(b, rt);
+        // A whole-target clear of colour and depth replaces everything: no need to upload the CPU side first.
+        if (g && whole && (a[3] & 3u) == 3u) g->cpu_newer = false;
+        g = SyncToGpu(b, rt);
+        if (g) {
+            b.gpu->ClearRenderTarget(g->handle, a[3], a[4], z, rects.data(), static_cast<uint32_t>(rects.size() / 4));
+            g->gpu_newer = true;
+            return;
+        }
+    }
+    if (!b.capturing) return;
+    PrepareCpuDraw(b, rt);
+    CaptureClear(b, a, rects);
+    MarkCpuWrite(b, rt);
+}
+
+void DeviceDraw(Bridge& b, int kind, const uint32_t* a) {
+    const uint32_t rt = b.dev.render_targets[0];
+    if (!rt) return;
+    if (a[1] == 1u) { // D3DPT_POINTLIST: neither path draws points yet (open), so no CPU fallback either
+        static bool logged = false;
+        if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] point lists are not drawn yet\n"); }
+        return;
+    }
+    if (GpuOwnsTarget(b, rt)) {
+        if (GpuDraw(b, kind, a)) return;
+        // Nothing observes this frame: skip it, as the reference rasterizer path always did.
+        if (!b.capturing) return;
+        // From here to Present this target is drawn by the reference rasterizer (one readback).
+        b.cpu_frame_targets.insert(rt);
+    }
+    if (!b.capturing) return;
+    PrepareCpuDraw(b, rt);
+    CaptureDraw(b, kind, a);
+    ++b.cpu_draws;
+    MarkCpuWrite(b, rt);
 }
 
 void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
@@ -1167,7 +1724,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             e.ReadGuestBytes(a[1], pp, sizeof(pp));
             if (pp[0]) b->dev.init.pp[0] = pp[0];
             if (pp[1]) b->dev.init.pp[1] = pp[1];
-            if (Res* bb = b->Find(b->dev.backbuffer)) { b->UnlockSub(*bb, 0); bb->width = b->dev.init.pp[0]; bb->height = b->dev.init.pp[1]; bb->host.clear(); }
+            if (Res* bb = b->Find(b->dev.backbuffer)) { b->UnlockSub(*bb, 0); bb->width = b->dev.init.pp[0]; bb->height = b->dev.init.pp[1]; bb->host.clear(); ++bb->gen; }
             std::printf("[x86 D3D9 Reset] %ux%u windowed=%u\n", b->dev.init.pp[0], b->dev.init.pp[1], pp[8]);
         }
         return kOk;
@@ -1368,7 +1925,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[43] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) { // Clear(Count, pRects, Flags, Color, Z, Stencil)
-        if (b->capturing) CaptureClear(*b, a);
+        DeviceClear(*b, a);
         return kOk;
     });
     s[44] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // SetTransform(State, pMatrix)
@@ -1537,10 +2094,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
                      shader_version(d.vs), shader_version(d.ps), d.fvf, decl.c_str(), d.streams[0][0], d.streams[0][1],
                      d.streams[0][2], d.indices, tw, th, tf, d.render_targets[0]);
     };
-    s[81] = Method(4, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DP", a, 4); if (b->capturing) CaptureDraw(*b, 0, a); return kOk; });
-    s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); if (b->capturing) CaptureDraw(*b, 1, a); return kOk; });
-    s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); if (b->capturing) CaptureDraw(*b, 2, a); return kOk; });
-    s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); if (b->capturing) CaptureDraw(*b, 3, a); return kOk; });
+    s[81] = Method(4, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DP", a, 4); DeviceDraw(*b, 0, a); return kOk; });
+    s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); DeviceDraw(*b, 1, a); return kOk; });
+    s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); DeviceDraw(*b, 2, a); return kOk; });
+    s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); DeviceDraw(*b, 3, a); return kOk; });
     s[85] = Ret(7, kOk);            // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
     s[86] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // CreateVertexDeclaration(pElements, pp)
         if (!a[1] || !a[2]) return kInvalidCall;
@@ -1743,6 +2300,23 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     }
     b->live_capturing = b->exec->HasPresentFrameCallback();
     b->capturing = b->dump_capturing || b->live_capturing;
+
+    // Metal GPU path unless MACKY_USE_SOFTRASTER (or no Metal device / metallib): then the
+    // reference rasterizer draws capture frames only, as before.
+    const char* soft = std::getenv("MACKY_USE_SOFTRASTER");
+    if (!(soft && *soft && std::strcmp(soft, "0") != 0)) {
+#ifdef MACKY_METALLIB_PATH
+        const std::string metallib = MACKY_METALLIB_PATH;
+#else
+        const std::string metallib;
+#endif
+        auto gpu = std::make_unique<MetalBackend>();
+        if (gpu->InitializeHeadless(metallib)) b->gpu = std::move(gpu);
+    }
+    const char* dump_gpu = std::getenv("MACKY_DUMP_GPU");
+    b->dump_gpu = dump_gpu && *dump_gpu && std::strcmp(dump_gpu, "0") != 0;
+    b->frame_cpu = b->gpu && b->dump_capturing && !b->dump_gpu;
+    std::printf("[x86 D3D9 bridge] renderer: %s\n", b->gpu ? ("Metal GPU (" + b->gpu->DeviceName() + ")").c_str() : "reference rasterizer");
 
     // The bridge lives as long as its trampolines (they hold the shared_ptr).
     std::printf("[x86 D3D9 bridge] device=0x%08x backbuffer=%ux%u fmt=%u depth=%u\n", dev, w, h, bb.format, init.pp[10]);
