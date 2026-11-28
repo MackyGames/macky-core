@@ -1,0 +1,1332 @@
+#include "macky/x86_hybrid.hpp"
+#include "macky/win32_system.hpp"
+#include "x86_d3d9_bridge.hpp"
+#include "macky/d3d9.hpp"
+#include "macky/dsound.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace macky {
+
+namespace {
+
+constexpr uint32_t kErrNoInterface = 0x80004002u;
+constexpr uint32_t kD3dErrInvalidCall = static_cast<uint32_t>(D3DERR_INVALIDCALL);
+constexpr uint32_t kD3dErrNotAvailable = 0x8876086Au;
+
+struct LockedSoundBuffer {
+    void* host_p1 = nullptr;
+    uint32_t guest_p1 = 0;
+    uint32_t bytes1 = 0;
+    void* host_p2 = nullptr;
+    uint32_t guest_p2 = 0;
+    uint32_t bytes2 = 0;
+    uint32_t staging_va = 0;
+    uint32_t staging_cap = 0;
+};
+
+struct DirectXBridgeState {
+    uint32_t dsound_vtable_va = 0;
+    uint32_t dsb_vtable_va = 0;
+    uint32_t dsb3d_vtable_va = 0;
+    uint32_t ds3dl_vtable_va = 0;
+    uint32_t d3d9_vtable_va = 0;
+    uint32_t shader_validator_vtable_va = 0;
+    uint32_t ds_create_count = 0;
+
+    std::unordered_map<uint32_t, IDirectSound*> ds_map;
+    std::unordered_map<uint32_t, IDirectSoundBuffer*> dsb_map;
+    std::unordered_map<uint32_t, IDirectSound3DBuffer*> dsb3d_map;
+    std::unordered_map<uint32_t, IDirectSound3DListener*> ds3dl_map;
+    std::unordered_map<uint32_t, LockedSoundBuffer> dsb_locks;
+    std::unordered_map<uint32_t, WAVEFORMATEX> dsb_formats;
+    std::unordered_map<uint32_t, DWORD> dsb_sizes;
+    // Guest-visible play cursor driven by the executor's virtual clock, so audio threads that
+    // poll GetCurrentPosition behave the same on every run (CoreAudio's real position is not).
+    struct VirtualCursor {
+        bool playing = false;
+        bool looping = false;
+        uint64_t start_us = 0;
+        uint32_t base = 0;
+    };
+    std::unordered_map<uint32_t, VirtualCursor> dsb_cursors;
+
+    uint32_t CursorBytesPerSec(uint32_t self) const {
+        auto f = dsb_formats.find(self);
+        return (f != dsb_formats.end() && f->second.nAvgBytesPerSec) ? f->second.nAvgBytesPerSec : 176400u;
+    }
+
+    uint32_t CursorPosition(X86HybridExecutor& e, uint32_t self) {
+        auto& c = dsb_cursors[self];
+        auto sz_it = dsb_sizes.find(self);
+        const uint32_t size = (sz_it != dsb_sizes.end()) ? sz_it->second : 0u;
+        if (!c.playing || size == 0) return size ? c.base % size : 0u;
+        const uint64_t now = e.VirtualMicros();
+        const uint64_t advanced = (now - c.start_us) * CursorBytesPerSec(self) / 1000000ull;
+        const uint64_t pos = c.base + advanced;
+        if (c.looping) return static_cast<uint32_t>(pos % size);
+        if (pos >= size) { c.playing = false; c.base = 0; return 0u; }
+        return static_cast<uint32_t>(pos);
+    }
+    std::unordered_map<uint32_t, IDirect3D9*> d3d9_map;
+
+    uint32_t AllocComObject(X86HybridExecutor& exec, uint32_t vtable_va) {
+        const uint32_t obj_va = exec.GuestAlloc(16u);
+        if (obj_va) {
+            exec.WriteGuestU32(obj_va, vtable_va);
+            exec.WriteGuestU32(obj_va + 4u, 1u); // refcount
+        }
+        return obj_va;
+    }
+};
+
+float U32ToFloat(uint32_t bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+uint32_t FloatToU32(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+uint32_t BuildVtable(X86HybridExecutor& exec,
+                     const std::string& prefix,
+                     const std::vector<X86HybridExecutor::ImportHandler>& slots) {
+    const uint32_t table_va = exec.GuestAlloc(static_cast<uint32_t>(slots.size() * 4u));
+    if (!table_va) {
+        return 0;
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const std::string name = prefix + "::slot" + std::to_string(i);
+        const uint32_t tramp_va = exec.RegisterSyntheticTrampoline(name, slots[i]);
+        exec.WriteGuestU32(table_va + static_cast<uint32_t>(i * 4u), tramp_va);
+    }
+    return table_va;
+}
+
+bool PopArgs(HybridCpuState& cpu, X86HybridExecutor& exec, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t tmp = 0;
+        if (!exec.Pop32(cpu, tmp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t EnsureDs3dListenerVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXBridgeState>& st) {
+    if (st->ds3dl_vtable_va) {
+        return st->ds3dl_vtable_va;
+    }
+    std::vector<X86HybridExecutor::ImportHandler> slots(18);
+    // 0: QueryInterface(this, riid, ppv)
+    slots[0] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, riid = 0, ppv = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, riid) || !e.Pop32(cpu, ppv)) return false;
+        (void)self; (void)riid;
+        if (ppv) e.WriteGuestU32(ppv, 0u);
+        cpu.regs[0] = kErrNoInterface;
+        return true;
+    };
+    // 1: AddRef
+    slots[1] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        (void)self;
+        cpu.regs[0] = 2u;
+        return true;
+    };
+    // 2: Release
+    slots[2] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        (void)self;
+        cpu.regs[0] = 1u;
+        return true;
+    };
+    // Generic getters: slots 3,4,5,7,8,9 (2 args), slot 6 GetOrientation (3 args)
+    for (size_t idx : {size_t{3}, size_t{4}, size_t{5}, size_t{7}, size_t{8}, size_t{9}}) {
+        slots[idx] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            if (!PopArgs(cpu, e, 2)) return false;
+            cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+            return true;
+        };
+    }
+    slots[6] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 10: SetAllParameters (3 args)
+    slots[10] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 11: SetDistanceFactor(this, dist, apply)
+    slots[11] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, dist_bits = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, dist_bits) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->ds3dl_map.find(self);
+        cpu.regs[0] = (it != st->ds3dl_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetDistanceFactor(U32ToFloat(dist_bits), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 12: SetDopplerFactor (3 args)
+    slots[12] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 13: SetOrientation(this, xf, yf, zf, xt, yt, zt, apply)
+    slots[13] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, xf = 0, yf = 0, zf = 0, xt = 0, yt = 0, zt = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, xf) || !e.Pop32(cpu, yf) || !e.Pop32(cpu, zf) ||
+            !e.Pop32(cpu, xt) || !e.Pop32(cpu, yt) || !e.Pop32(cpu, zt) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->ds3dl_map.find(self);
+        cpu.regs[0] = (it != st->ds3dl_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetOrientation(
+                                U32ToFloat(xf), U32ToFloat(yf), U32ToFloat(zf),
+                                U32ToFloat(xt), U32ToFloat(yt), U32ToFloat(zt), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 14: SetPosition(this, x, y, z, apply)
+    slots[14] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, x = 0, y = 0, z = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, x) || !e.Pop32(cpu, y) ||
+            !e.Pop32(cpu, z) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->ds3dl_map.find(self);
+        cpu.regs[0] = (it != st->ds3dl_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetPosition(U32ToFloat(x), U32ToFloat(y), U32ToFloat(z), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 15: SetRolloffFactor(this, rolloff, apply)
+    slots[15] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, rf = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, rf) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->ds3dl_map.find(self);
+        cpu.regs[0] = (it != st->ds3dl_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetRolloffFactor(U32ToFloat(rf), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 16: SetVelocity(this, x, y, z, apply)
+    slots[16] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, x = 0, y = 0, z = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, x) || !e.Pop32(cpu, y) ||
+            !e.Pop32(cpu, z) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->ds3dl_map.find(self);
+        cpu.regs[0] = (it != st->ds3dl_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetVelocity(U32ToFloat(x), U32ToFloat(y), U32ToFloat(z), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 17: CommitDeferredSettings(this)
+    slots[17] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        auto it = st->ds3dl_map.find(self);
+        cpu.regs[0] = (it != st->ds3dl_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->CommitDeferredSettings())
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    st->ds3dl_vtable_va = BuildVtable(exec, "IDirectSound3DListener", slots);
+    return st->ds3dl_vtable_va;
+}
+
+uint32_t EnsureDs3dBufferVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXBridgeState>& st) {
+    if (st->dsb3d_vtable_va) {
+        return st->dsb3d_vtable_va;
+    }
+    std::vector<X86HybridExecutor::ImportHandler> slots(21);
+    slots[0] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, riid = 0, ppv = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, riid) || !e.Pop32(cpu, ppv)) return false;
+        (void)self; (void)riid;
+        if (ppv) e.WriteGuestU32(ppv, 0u);
+        cpu.regs[0] = kErrNoInterface;
+        return true;
+    };
+    slots[1] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 1)) return false;
+        cpu.regs[0] = 2u;
+        return true;
+    };
+    slots[2] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 1)) return false;
+        cpu.regs[0] = 1u;
+        return true;
+    };
+    for (size_t idx : {size_t{3}, size_t{5}, size_t{6}, size_t{7}, size_t{8}, size_t{9}, size_t{10}, size_t{11}}) {
+        slots[idx] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            if (!PopArgs(cpu, e, 2)) return false;
+            cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+            return true;
+        };
+    }
+    slots[4] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    slots[12] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    slots[13] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 4)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    slots[14] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 5)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    slots[15] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 16: SetMaxDistance(this, dist, apply)
+    slots[16] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, dist = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, dist) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->dsb3d_map.find(self);
+        cpu.regs[0] = (it != st->dsb3d_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetMaxDistance(U32ToFloat(dist), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 17: SetMinDistance(this, dist, apply)
+    slots[17] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, dist = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, dist) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->dsb3d_map.find(self);
+        cpu.regs[0] = (it != st->dsb3d_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetMinDistance(U32ToFloat(dist), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 18: SetMode(this, mode, apply)
+    slots[18] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, mode = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, mode) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->dsb3d_map.find(self);
+        cpu.regs[0] = (it != st->dsb3d_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetMode(mode, apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 19: SetPosition(this, x, y, z, apply)
+    slots[19] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, x = 0, y = 0, z = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, x) || !e.Pop32(cpu, y) ||
+            !e.Pop32(cpu, z) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->dsb3d_map.find(self);
+        cpu.regs[0] = (it != st->dsb3d_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetPosition(U32ToFloat(x), U32ToFloat(y), U32ToFloat(z), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 20: SetVelocity(this, x, y, z, apply)
+    slots[20] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, x = 0, y = 0, z = 0, apply = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, x) || !e.Pop32(cpu, y) ||
+            !e.Pop32(cpu, z) || !e.Pop32(cpu, apply)) return false;
+        auto it = st->dsb3d_map.find(self);
+        cpu.regs[0] = (it != st->dsb3d_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetVelocity(U32ToFloat(x), U32ToFloat(y), U32ToFloat(z), apply))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    st->dsb3d_vtable_va = BuildVtable(exec, "IDirectSound3DBuffer", slots);
+    return st->dsb3d_vtable_va;
+}
+
+uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXBridgeState>& st) {
+    if (st->dsb_vtable_va) {
+        return st->dsb_vtable_va;
+    }
+    std::vector<X86HybridExecutor::ImportHandler> slots(21);
+    // 0: QueryInterface(this, riid, ppv)
+    slots[0] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, riid = 0, ppv = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, riid) || !e.Pop32(cpu, ppv)) return false;
+        uint32_t d1 = 0;
+        if (riid) e.ReadGuestU32(riid, d1);
+        auto it = st->dsb_map.find(self);
+        if (it != st->dsb_map.end() && it->second && ppv) {
+            if (d1 == 0x279AFA86u) { // IID_IDirectSound3DBuffer
+                IDirectSound3DBuffer* b3d = it->second->As3DBuffer();
+                const uint32_t vt = EnsureDs3dBufferVtable(e, st);
+                const uint32_t obj = st->AllocComObject(e, vt);
+                if (b3d && obj) {
+                    st->dsb3d_map[obj] = b3d;
+                    e.WriteGuestU32(ppv, obj);
+                    cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+                    return true;
+                }
+            } else if (d1 == 0x279AFA84u) { // IID_IDirectSound3DListener
+                IDirectSound3DListener* l3d = it->second->As3DListener();
+                const uint32_t vt = EnsureDs3dListenerVtable(e, st);
+                const uint32_t obj = st->AllocComObject(e, vt);
+                if (l3d && obj) {
+                    st->ds3dl_map[obj] = l3d;
+                    e.WriteGuestU32(ppv, obj);
+                    cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+                    return true;
+                }
+            } else if (d1 == 0x00000000u || d1 == 0x279AFA85u) {
+                e.WriteGuestU32(ppv, self);
+                cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+                return true;
+            }
+        }
+        if (ppv) e.WriteGuestU32(ppv, 0u);
+        cpu.regs[0] = kErrNoInterface;
+        return true;
+    };
+    // 1: AddRef
+    slots[1] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        ++rc;
+        e.WriteGuestU32(self + 4u, rc);
+        cpu.regs[0] = rc;
+        return true;
+    };
+    // 2: Release
+    slots[2] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        rc = (rc > 0) ? (rc - 1u) : 0u;
+        e.WriteGuestU32(self + 4u, rc);
+        if (rc == 0) {
+            auto it = st->dsb_map.find(self);
+            if (it != st->dsb_map.end() && it->second) {
+                it->second->Release();
+                st->dsb_map.erase(it);
+            }
+            st->dsb_locks.erase(self);
+        }
+        cpu.regs[0] = rc;
+        return true;
+    };
+    // 3: GetCaps(this, pDSBCaps)
+    slots[3] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, caps_va = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, caps_va)) return false;
+        if (caps_va) {
+            uint32_t sz = 0;
+            e.ReadGuestU32(caps_va, sz);
+            if (sz >= 20u) {
+                e.WriteGuestU32(caps_va + 4u, DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY);
+                auto sit = st->dsb_sizes.find(self);
+                e.WriteGuestU32(caps_va + 8u, (sit != st->dsb_sizes.end()) ? sit->second : 0u);
+                e.WriteGuestU32(caps_va + 12u, 0u);
+                e.WriteGuestU32(caps_va + 16u, 0u);
+            }
+        }
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 4: GetCurrentPosition(this, pPlay, pWrite)
+    slots[4] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, pplay = 0, pwrite = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pplay) || !e.Pop32(cpu, pwrite)) return false;
+        DWORD play_c = 0, write_c = 0;
+        HRESULT hr = DSERR_INVALIDPARAM;
+        auto it = st->dsb_map.find(self);
+        if (it != st->dsb_map.end() && it->second) {
+            play_c = st->CursorPosition(e, self);
+            auto sz_it = st->dsb_sizes.find(self);
+            const uint32_t size = (sz_it != st->dsb_sizes.end()) ? sz_it->second : 0u;
+            // The write cursor runs ~15 ms ahead of the play cursor, as on real hardware.
+            const uint32_t lead = st->CursorBytesPerSec(self) * 15u / 1000u;
+            write_c = size ? (play_c + lead) % size : 0u;
+            hr = DS_OK;
+        }
+        if (pplay) e.WriteGuestU32(pplay, play_c);
+        if (pwrite) e.WriteGuestU32(pwrite, write_c);
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 5: GetFormat(this, pwfx, sizeAlloc, pSizeWritten)
+    slots[5] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, pwfx = 0, alloc_sz = 0, pwritten = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pwfx) || !e.Pop32(cpu, alloc_sz) || !e.Pop32(cpu, pwritten)) {
+            return false;
+        }
+        WAVEFORMATEX fmt{};
+        fmt.wFormatTag = 1;
+        fmt.nChannels = 2;
+        fmt.nSamplesPerSec = 44100;
+        fmt.wBitsPerSample = 16;
+        fmt.nBlockAlign = 4;
+        fmt.nAvgBytesPerSec = 176400;
+        auto it = st->dsb_formats.find(self);
+        if (it != st->dsb_formats.end()) {
+            fmt = it->second;
+        }
+        const uint32_t kWfxSize = 18u;
+        if (pwfx && alloc_sz > 0) {
+            e.WriteGuestBytes(pwfx, &fmt, std::min<uint32_t>(alloc_sz, kWfxSize));
+        }
+        if (pwritten) e.WriteGuestU32(pwritten, kWfxSize);
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 6..8: GetVolume / GetPan / GetFrequency
+    for (size_t idx : {size_t{6}, size_t{7}, size_t{8}}) {
+        slots[idx] = [idx](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t self = 0, out_va = 0;
+            if (!e.Pop32(cpu, self) || !e.Pop32(cpu, out_va)) return false;
+            (void)self;
+            if (out_va) e.WriteGuestU32(out_va, (idx == 8) ? 44100u : 0u);
+            cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+            return true;
+        };
+    }
+    // 9: GetStatus(this, pStatus)
+    slots[9] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, pstatus = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pstatus)) return false;
+        DWORD status = 0;
+        HRESULT hr = DSERR_INVALIDPARAM;
+        auto it = st->dsb_map.find(self);
+        if (it != st->dsb_map.end() && it->second) {
+            hr = it->second->GetStatus(&status);
+        }
+        if (pstatus) e.WriteGuestU32(pstatus, status);
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 10: Initialize(this, pDS, pDesc)
+    slots[10] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 3)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 11: Lock(this, offset, bytes, pp1, pb1, pp2, pb2, flags)
+    slots[11] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, offset = 0, bytes = 0, pp1 = 0, pb1 = 0, pp2 = 0, pb2 = 0, flags = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, offset) || !e.Pop32(cpu, bytes) ||
+            !e.Pop32(cpu, pp1) || !e.Pop32(cpu, pb1) || !e.Pop32(cpu, pp2) ||
+            !e.Pop32(cpu, pb2) || !e.Pop32(cpu, flags)) {
+            return false;
+        }
+        auto it = st->dsb_map.find(self);
+        if (it == st->dsb_map.end() || !it->second) {
+            cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
+            return true;
+        }
+        void* hp1 = nullptr;
+        void* hp2 = nullptr;
+        DWORD hb1 = 0, hb2 = 0;
+        const HRESULT hr = it->second->Lock(offset, bytes, &hp1, &hb1, pp2 ? &hp2 : nullptr, pb2 ? &hb2 : nullptr, flags);
+        if (hr != DS_OK) {
+            cpu.regs[0] = static_cast<uint32_t>(hr);
+            return true;
+        }
+        auto& lk = st->dsb_locks[self];
+        const uint32_t total = hb1 + hb2;
+        if (total > lk.staging_cap) {
+            lk.staging_va = e.GuestAlloc(std::max(total, 64u));
+            lk.staging_cap = lk.staging_va ? std::max(total, 64u) : 0u;
+        }
+        if (!lk.staging_va) {
+            cpu.regs[0] = static_cast<uint32_t>(DSERR_GENERIC);
+            return true;
+        }
+        lk.host_p1 = hp1;
+        lk.bytes1 = hb1;
+        lk.guest_p1 = lk.staging_va;
+        if (hp1 && hb1 > 0) {
+            e.WriteGuestBytes(lk.guest_p1, hp1, hb1);
+        }
+        lk.host_p2 = hp2;
+        lk.bytes2 = hb2;
+        lk.guest_p2 = (hp2 && hb2 > 0) ? (lk.staging_va + hb1) : 0u;
+        if (hp2 && hb2 > 0) {
+            e.WriteGuestBytes(lk.guest_p2, hp2, hb2);
+        }
+        if (pp1) e.WriteGuestU32(pp1, lk.guest_p1);
+        if (pb1) e.WriteGuestU32(pb1, hb1);
+        if (pp2) e.WriteGuestU32(pp2, lk.guest_p2);
+        if (pb2) e.WriteGuestU32(pb2, hb2);
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 12: Play(this, res1, priority, flags)
+    slots[12] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, res1 = 0, prio = 0, flags = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, res1) || !e.Pop32(cpu, prio) || !e.Pop32(cpu, flags)) return false;
+        auto it = st->dsb_map.find(self);
+        const HRESULT hr = (it != st->dsb_map.end() && it->second)
+                               ? it->second->Play(res1, prio, flags)
+                               : DSERR_INVALIDPARAM;
+        if (hr == DS_OK) {
+            const uint32_t pos = st->CursorPosition(e, self);
+            auto& c = st->dsb_cursors[self];
+            c.base = pos;
+            c.start_us = e.VirtualMicros();
+            c.playing = true;
+            c.looping = (flags & 1u) != 0; // DSBPLAY_LOOPING
+        }
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 13: SetCurrentPosition(this, pos)
+    slots[13] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, pos = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pos)) return false;
+        auto it = st->dsb_map.find(self);
+        cpu.regs[0] = (it != st->dsb_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetCurrentPosition(pos))
+                          : static_cast<uint32_t>(DSERR_INVALIDPARAM);
+        auto& c = st->dsb_cursors[self];
+        c.base = pos;
+        c.start_us = e.VirtualMicros();
+        return true;
+    };
+    // 14: SetFormat(this, pWfx)
+    slots[14] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, pwfx = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pwfx)) return false;
+        if (pwfx) {
+            WAVEFORMATEX fmt{};
+            e.ReadGuestBytes(pwfx, &fmt, 18u);
+            st->dsb_formats[self] = fmt;
+        }
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 15: SetVolume(this, vol)
+    slots[15] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, vol = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, vol)) return false;
+        auto it = st->dsb_map.find(self);
+        cpu.regs[0] = (it != st->dsb_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetVolume(static_cast<int32_t>(vol)))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 16: SetPan(this, pan)
+    slots[16] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, pan = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pan)) return false;
+        auto it = st->dsb_map.find(self);
+        cpu.regs[0] = (it != st->dsb_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetPan(static_cast<int32_t>(pan)))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 17: SetFrequency(this, freq)
+    slots[17] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, freq = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, freq)) return false;
+        auto it = st->dsb_map.find(self);
+        cpu.regs[0] = (it != st->dsb_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetFrequency(freq))
+                          : static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 18: Stop(this)
+    slots[18] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        auto it = st->dsb_map.find(self);
+        cpu.regs[0] = (it != st->dsb_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->Stop())
+                          : static_cast<uint32_t>(DS_OK);
+        {
+            const uint32_t pos = st->CursorPosition(e, self);
+            auto& c = st->dsb_cursors[self];
+            c.base = pos;
+            c.playing = false;
+        }
+        return true;
+    };
+    // 19: Unlock(this, p1, b1, p2, b2)
+    slots[19] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, gp1 = 0, gb1 = 0, gp2 = 0, gb2 = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, gp1) || !e.Pop32(cpu, gb1) ||
+            !e.Pop32(cpu, gp2) || !e.Pop32(cpu, gb2)) return false;
+        auto it = st->dsb_map.find(self);
+        if (it == st->dsb_map.end() || !it->second) {
+            cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
+            return true;
+        }
+        auto lkit = st->dsb_locks.find(self);
+        void* hp1 = nullptr;
+        void* hp2 = nullptr;
+        if (lkit != st->dsb_locks.end()) {
+            const auto& lk = lkit->second;
+            if (gp1 == lk.guest_p1 && lk.host_p1 && gb1 > 0) {
+                const uint32_t n1 = std::min(gb1, lk.bytes1);
+                e.ReadGuestBytes(gp1, lk.host_p1, n1);
+                hp1 = lk.host_p1;
+            }
+            if (gp2 == lk.guest_p2 && lk.host_p2 && gb2 > 0) {
+                const uint32_t n2 = std::min(gb2, lk.bytes2);
+                e.ReadGuestBytes(gp2, lk.host_p2, n2);
+                hp2 = lk.host_p2;
+            }
+        }
+        cpu.regs[0] = static_cast<uint32_t>(it->second->Unlock(hp1, gb1, hp2, gb2));
+        return true;
+    };
+    // 20: Restore(this)
+    slots[20] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 1)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+
+    st->dsb_vtable_va = BuildVtable(exec, "IDirectSoundBuffer", slots);
+    return st->dsb_vtable_va;
+}
+
+uint32_t EnsureDsoundVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXBridgeState>& st) {
+    if (st->dsound_vtable_va) {
+        return st->dsound_vtable_va;
+    }
+    std::vector<X86HybridExecutor::ImportHandler> slots(11);
+    // 0: QueryInterface(this, riid, ppv)
+    slots[0] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, riid = 0, ppv = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, riid) || !e.Pop32(cpu, ppv)) return false;
+        uint32_t d1 = 0;
+        if (riid) e.ReadGuestU32(riid, d1);
+        (void)d1;
+        if (ppv) e.WriteGuestU32(ppv, self);
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 1: AddRef
+    slots[1] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        ++rc;
+        e.WriteGuestU32(self + 4u, rc);
+        cpu.regs[0] = rc;
+        return true;
+    };
+    // 2: Release
+    slots[2] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        rc = (rc > 0) ? (rc - 1u) : 0u;
+        e.WriteGuestU32(self + 4u, rc);
+        if (rc == 0) {
+            auto it = st->ds_map.find(self);
+            if (it != st->ds_map.end() && it->second) {
+                it->second->Release();
+                st->ds_map.erase(it);
+            }
+        }
+        cpu.regs[0] = rc;
+        return true;
+    };
+    // 3: CreateSoundBuffer(this, pcDSBufferDesc, ppDSBuffer, pUnkOuter)
+    slots[3] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, desc_va = 0, pp_dsb = 0, unk = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, desc_va) || !e.Pop32(cpu, pp_dsb) || !e.Pop32(cpu, unk)) {
+            return false;
+        }
+        (void)unk;
+        auto it = st->ds_map.find(self);
+        if (it == st->ds_map.end() || !it->second || !desc_va || !pp_dsb) {
+            if (pp_dsb) e.WriteGuestU32(pp_dsb, 0u);
+            cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
+            return true;
+        }
+        DSBUFFERDESC desc{};
+        WAVEFORMATEX wfx{};
+        uint32_t wfx_va = 0;
+        e.ReadGuestU32(desc_va + 0u, desc.dwSize);
+        e.ReadGuestU32(desc_va + 4u, desc.dwFlags);
+        e.ReadGuestU32(desc_va + 8u, desc.dwBufferBytes);
+        e.ReadGuestU32(desc_va + 12u, desc.dwReserved);
+        e.ReadGuestU32(desc_va + 16u, wfx_va);
+        if (wfx_va) {
+            e.ReadGuestBytes(wfx_va, &wfx, 18u);
+            desc.lpwfxFormat = &wfx;
+        }
+        IDirectSoundBuffer* native_dsb = nullptr;
+        const HRESULT hr = it->second->CreateSoundBuffer(&desc, &native_dsb, nullptr);
+        if (hr != DS_OK || !native_dsb) {
+            e.WriteGuestU32(pp_dsb, 0u);
+            cpu.regs[0] = static_cast<uint32_t>(hr);
+            return true;
+        }
+        const uint32_t vt = EnsureDsbVtable(e, st);
+        const uint32_t obj_va = st->AllocComObject(e, vt);
+        st->dsb_map[obj_va] = native_dsb;
+        st->dsb_sizes[obj_va] = desc.dwBufferBytes;
+        if (wfx_va) {
+            st->dsb_formats[obj_va] = wfx;
+        }
+        e.WriteGuestU32(pp_dsb, obj_va);
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 4: GetCaps(this, pDSCaps)
+    slots[4] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, caps_va = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, caps_va)) return false;
+        auto it = st->ds_map.find(self);
+        if (it == st->ds_map.end() || !it->second || !caps_va) {
+            cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
+            return true;
+        }
+        DSCAPS caps{};
+        caps.dwSize = sizeof(DSCAPS);
+        const HRESULT hr = it->second->GetCaps(&caps);
+        if (hr == DS_OK) {
+            uint32_t guest_sz = 0;
+            e.ReadGuestU32(caps_va, guest_sz);
+            if (guest_sz >= 28u) {
+                e.WriteGuestU32(caps_va + 4u, caps.dwFlags);
+                e.WriteGuestU32(caps_va + 8u, caps.dwMinSecondarySampleRate);
+                e.WriteGuestU32(caps_va + 12u, caps.dwMaxSecondarySampleRate);
+                e.WriteGuestU32(caps_va + 16u, caps.dwPrimaryBuffers);
+                e.WriteGuestU32(caps_va + 20u, caps.dwMaxHwMixingAllBuffers);
+                e.WriteGuestU32(caps_va + 24u, caps.dwFreeHwMixingAllBuffers);
+            }
+        }
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 5: DuplicateSoundBuffer(this, orig, dup)
+    slots[5] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, orig = 0, dup = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, orig) || !e.Pop32(cpu, dup)) return false;
+        (void)self;
+        if (dup) e.WriteGuestU32(dup, orig);
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 6: SetCooperativeLevel(this, hwnd, level)
+    slots[6] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, hwnd = 0, level = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, hwnd) || !e.Pop32(cpu, level)) return false;
+        (void)hwnd;
+        auto it = st->ds_map.find(self);
+        const HRESULT hr = (it != st->ds_map.end() && it->second)
+                               ? it->second->SetCooperativeLevel(nullptr, level)
+                               : DSERR_INVALIDPARAM;
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 7: Compact(this)
+    slots[7] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 1)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    // 8: GetSpeakerConfig(this, pdwConfig)
+    slots[8] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, out_va = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, out_va)) return false;
+        auto it = st->ds_map.find(self);
+        DWORD cfg = DSSPEAKER_STEREO;
+        const HRESULT hr = (it != st->ds_map.end() && it->second)
+                               ? it->second->GetSpeakerConfig(&cfg)
+                               : DSERR_INVALIDPARAM;
+        if (out_va) e.WriteGuestU32(out_va, cfg);
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 9: SetSpeakerConfig(this, dwConfig)
+    slots[9] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, cfg = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, cfg)) return false;
+        auto it = st->ds_map.find(self);
+        cpu.regs[0] = (it != st->ds_map.end() && it->second)
+                          ? static_cast<uint32_t>(it->second->SetSpeakerConfig(cfg))
+                          : static_cast<uint32_t>(DSERR_INVALIDPARAM);
+        return true;
+    };
+    // 10: Initialize(this, guid)
+    slots[10] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 2)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    };
+    st->dsound_vtable_va = BuildVtable(exec, "IDirectSound", slots);
+    return st->dsound_vtable_va;
+}
+
+struct DisplayModeEntry {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh;
+    uint32_t format;
+};
+
+constexpr std::array<DisplayModeEntry, 8> kSupportedDisplayModes{{
+    {800, 600, 60, D3DFMT_X8R8G8B8},
+    {1024, 768, 60, D3DFMT_X8R8G8B8},
+    {1280, 720, 60, D3DFMT_X8R8G8B8},
+    {1280, 800, 60, D3DFMT_X8R8G8B8},
+    {1280, 1024, 60, D3DFMT_X8R8G8B8},
+    {1440, 900, 60, D3DFMT_X8R8G8B8},
+    {1600, 900, 60, D3DFMT_X8R8G8B8},
+    {1920, 1080, 60, D3DFMT_X8R8G8B8},
+}};
+
+void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9& host_caps) {
+    std::array<uint32_t, 76> w{};
+    w[0] = static_cast<uint32_t>(host_caps.DeviceType);
+    w[1] = host_caps.AdapterOrdinal;
+    w[2] = 0x00020000u;                                  // Caps: D3DCAPS_READ_SCANLINE
+    w[3] = 0x60020000u;                                  // Caps2: FULLSCREENGAMMA | DYNAMICTEXTURES | CANAUTOGENMIPMAP
+    w[4] = 0x000003A0u;                                  // Caps3
+    w[5] = 0x8000000Fu;                                  // PresentationIntervals
+    w[6] = 0x00000001u;                                  // CursorCaps
+    w[7] = 0x001BBEF0u;                                  // DevCaps
+    w[8] = 0x000FCEF2u;                                  // PrimitiveMiscCaps
+    w[9] = 0x07732191u;                                  // RasterCaps
+    w[10] = 0x000000FFu;                                 // ZCmpCaps
+    w[11] = 0x00003FFFu;                                 // SrcBlendCaps
+    w[12] = 0x00003FFFu;                                 // DestBlendCaps
+    w[13] = 0x000000FFu;                                 // AlphaCmpCaps
+    w[14] = 0x00084208u;                                 // ShadeCaps
+    w[15] = 0x0001EC45u;                                 // TextureCaps
+    w[16] = 0x07030700u;                                 // TextureFilterCaps
+    w[17] = 0x03030300u;                                 // CubeTextureFilterCaps
+    w[18] = 0x03030300u;                                 // VolumeTextureFilterCaps
+    w[19] = 0x0000003Fu;                                 // TextureAddressCaps
+    w[20] = 0x0000003Fu;                                 // VolumeTextureAddressCaps
+    w[21] = 0x0000001Fu;                                 // LineCaps
+    w[22] = host_caps.MaxTextureWidth;                   // MaxTextureWidth
+    w[23] = host_caps.MaxTextureHeight;                  // MaxTextureHeight
+    w[24] = 512u;                                        // MaxVolumeExtent
+    w[25] = 8192u;                                       // MaxTextureRepeat
+    w[26] = 4096u;                                       // MaxTextureAspectRatio
+    w[27] = 16u;                                         // MaxAnisotropy
+    w[28] = FloatToU32(1e10f);                           // MaxVertexW
+    w[29] = FloatToU32(-8192.0f);                        // GuardBandLeft
+    w[30] = FloatToU32(-8192.0f);                        // GuardBandTop
+    w[31] = FloatToU32(8192.0f);                         // GuardBandRight
+    w[32] = FloatToU32(8192.0f);                         // GuardBandBottom
+    w[33] = FloatToU32(0.0f);                            // ExtentsAdjust
+    w[34] = 0x000001FFu;                                 // StencilCaps
+    w[35] = 0x00100008u;                                 // FVFCaps
+    w[36] = 0x03FFFFFFu;                                 // TextureOpCaps
+    w[37] = 8u;                                          // MaxTextureBlendStages
+    w[38] = 8u;                                          // MaxSimultaneousTextures
+    w[39] = 0x0000013Bu;                                 // VertexProcessingCaps
+    w[40] = 8u;                                          // MaxActiveLights
+    w[41] = 6u;                                          // MaxUserClipPlanes
+    w[42] = host_caps.MaxVertexBlendMatrices;            // MaxVertexBlendMatrices
+    w[43] = 255u;                                        // MaxVertexBlendMatrixIndex
+    w[44] = FloatToU32(64.0f);                           // MaxPointSize
+    w[45] = 0x00555555u;                                 // MaxPrimitiveCount
+    w[46] = 0x00FFFFFFu;                                 // MaxVertexIndex
+    w[47] = 16u;                                         // MaxStreams
+    w[48] = 255u;                                        // MaxStreamStride
+    w[49] = host_caps.VertexShaderVersion;               // VertexShaderVersion
+    w[50] = host_caps.MaxVertexShaderConst;              // MaxVertexShaderConst
+    w[51] = host_caps.PixelShaderVersion;                // PixelShaderVersion
+    w[52] = FloatToU32(host_caps.MaxPixelShaderValue);   // PixelShader1xMaxValue
+    w[53] = 0x00000051u;                                 // DevCaps2
+    w[54] = FloatToU32(1.0f);                            // MaxNpatchTessellationLevel
+    w[55] = 0u;                                          // Reserved5
+    w[56] = 0u;                                          // MasterAdapterOrdinal
+    w[57] = 0u;                                          // AdapterOrdinalInGroup
+    w[58] = 1u;                                          // NumberOfAdaptersInGroup
+    w[59] = 0x000003FFu;                                 // DeclTypes
+    w[60] = 4u;                                          // NumSimultaneousRTs
+    w[61] = 0x03000300u;                                 // StretchRectFilterCaps
+    w[62] = 1u;                                          // VS20Caps.Caps
+    w[63] = 24u;                                         // VS20Caps.DynamicFlowControlDepth
+    w[64] = 32u;                                         // VS20Caps.NumTemps
+    w[65] = 4u;                                          // VS20Caps.StaticFlowControlDepth
+    w[66] = 1u;                                          // PS20Caps.Caps
+    w[67] = 24u;                                         // PS20Caps.DynamicFlowControlDepth
+    w[68] = 32u;                                         // PS20Caps.NumTemps
+    w[69] = 4u;                                          // PS20Caps.StaticFlowControlDepth
+    w[70] = 512u;                                        // PS20Caps.NumInstructionSlots
+    w[71] = 0x03030300u;                                 // VertexTextureFilterCaps
+    w[72] = 65535u;                                      // MaxVShaderInstructionsExecuted
+    w[73] = 65535u;                                      // MaxPShaderInstructionsExecuted
+    w[74] = 512u;                                        // MaxVertexShader30InstructionSlots
+    w[75] = 512u;                                        // MaxPixelShader30InstructionSlots
+    exec.WriteGuestBytes(dst_va, w.data(), w.size() * sizeof(uint32_t));
+}
+
+uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXBridgeState>& st) {
+    if (st->d3d9_vtable_va) {
+        return st->d3d9_vtable_va;
+    }
+    std::vector<X86HybridExecutor::ImportHandler> slots(17);
+    // 0: QueryInterface(this, riid, ppv)
+    slots[0] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, riid = 0, ppv = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, riid) || !e.Pop32(cpu, ppv)) return false;
+        (void)riid;
+        if (ppv) e.WriteGuestU32(ppv, self);
+        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        return true;
+    };
+    // 1: AddRef
+    slots[1] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        ++rc;
+        e.WriteGuestU32(self + 4u, rc);
+        cpu.regs[0] = rc;
+        return true;
+    };
+    // 2: Release
+    slots[2] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        rc = (rc > 0) ? (rc - 1u) : 0u;
+        e.WriteGuestU32(self + 4u, rc);
+        if (rc == 0) {
+            auto it = st->d3d9_map.find(self);
+            if (it != st->d3d9_map.end() && it->second) {
+                it->second->Release();
+                st->d3d9_map.erase(it);
+            }
+        }
+        cpu.regs[0] = rc;
+        return true;
+    };
+    // 3: RegisterSoftwareDevice(this, pInit)
+    slots[3] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 2)) return false;
+        cpu.regs[0] = kD3dErrInvalidCall;
+        return true;
+    };
+    // 4: GetAdapterCount(this)
+    slots[4] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 1)) return false;
+        cpu.regs[0] = 1u;
+        return true;
+    };
+    // 5: GetAdapterIdentifier(this, Adapter, Flags, pIdentifier)
+    slots[5] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, flags = 0, ident_va = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, flags) || !e.Pop32(cpu, ident_va)) {
+            return false;
+        }
+        auto it = st->d3d9_map.find(self);
+        if (it == st->d3d9_map.end() || !it->second || !ident_va) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+            return true;
+        }
+        D3DADAPTER_IDENTIFIER9 ident{};
+        const HRESULT hr = it->second->GetAdapterIdentifier(adapter, flags, &ident);
+        if (hr == D3D_OK) {
+            std::vector<uint8_t> buf(1100u, 0);
+            std::memcpy(buf.data() + 0u, ident.Driver, 512u);
+            std::memcpy(buf.data() + 512u, ident.Description, 512u);
+            std::memcpy(buf.data() + 1024u, ident.DeviceName, 32u);
+            std::memcpy(buf.data() + 1056u, &ident.DriverVersion, 8u);
+            std::memcpy(buf.data() + 1064u, &ident.VendorId, 4u);
+            std::memcpy(buf.data() + 1068u, &ident.DeviceId, 4u);
+            std::memcpy(buf.data() + 1072u, &ident.SubSysId, 4u);
+            std::memcpy(buf.data() + 1076u, &ident.Revision, 4u);
+            std::memcpy(buf.data() + 1080u, ident.DeviceIdentifier, 16u);
+            std::memcpy(buf.data() + 1096u, &ident.WHQLLevel, 4u);
+            e.WriteGuestBytes(ident_va, buf.data(), buf.size());
+        }
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 6: GetAdapterModeCount(this, Adapter, Format)
+    slots[6] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, format = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, format)) return false;
+        (void)self;
+        if (adapter == 0 && (format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8R8G8B8)) {
+            cpu.regs[0] = static_cast<uint32_t>(kSupportedDisplayModes.size());
+        } else {
+            cpu.regs[0] = 0u;
+        }
+        return true;
+    };
+    // 7: EnumAdapterModes(this, Adapter, Format, Mode, pMode)
+    slots[7] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, format = 0, mode = 0, pmode = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, format) ||
+            !e.Pop32(cpu, mode) || !e.Pop32(cpu, pmode)) {
+            return false;
+        }
+        (void)self;
+        if (adapter != 0 || (format != D3DFMT_X8R8G8B8 && format != D3DFMT_A8R8G8B8) ||
+            mode >= kSupportedDisplayModes.size() || !pmode) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+            return true;
+        }
+        const auto& m = kSupportedDisplayModes[mode];
+        e.WriteGuestU32(pmode + 0u, m.width);
+        e.WriteGuestU32(pmode + 4u, m.height);
+        e.WriteGuestU32(pmode + 8u, m.refresh);
+        e.WriteGuestU32(pmode + 12u, format);
+        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        return true;
+    };
+    // 8: GetAdapterDisplayMode(this, Adapter, pMode)
+    slots[8] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, pmode = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, pmode)) return false;
+        (void)self;
+        if (adapter != 0 || !pmode) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+            return true;
+        }
+        e.WriteGuestU32(pmode + 0u, kDesktopWidth);
+        e.WriteGuestU32(pmode + 4u, kDesktopHeight);
+        e.WriteGuestU32(pmode + 8u, 60u);
+        e.WriteGuestU32(pmode + 12u, D3DFMT_X8R8G8B8);
+        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        return true;
+    };
+    // 9: CheckDeviceType(this, Adapter, DevType, AdapterFmt, BackBufferFmt, Windowed)
+    slots[9] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, dev_type = 0, afmt = 0, bfmt = 0, windowed = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
+            !e.Pop32(cpu, afmt) || !e.Pop32(cpu, bfmt) || !e.Pop32(cpu, windowed)) {
+            return false;
+        }
+        (void)self; (void)afmt; (void)bfmt; (void)windowed;
+        cpu.regs[0] = (adapter == 0 && dev_type == 1u) ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
+        return true;
+    };
+    // 10: CheckDeviceFormat(this, Adapter, DevType, AdapterFmt, Usage, RType, CheckFmt)
+    slots[10] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, dev_type = 0, afmt = 0, usage = 0, rtype = 0, check_fmt = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
+            !e.Pop32(cpu, afmt) || !e.Pop32(cpu, usage) || !e.Pop32(cpu, rtype) || !e.Pop32(cpu, check_fmt)) {
+            return false;
+        }
+        (void)self; (void)afmt; (void)usage; (void)rtype;
+        if (adapter != 0 || dev_type != 1u) {
+            cpu.regs[0] = kD3dErrNotAvailable;
+            return true;
+        }
+        // Reject proprietary vendor depth/null FourCC hacks (INTZ/RAWZ/NULL/RESZ/ATI1/ATI2) while accepting standard D3D9 formats
+        const bool unsupported_fourcc = (check_fmt == 0x5A544E49u || check_fmt == 0x5A574152u ||
+                                         check_fmt == 0x4C4C554Eu || check_fmt == 0x5A534552u);
+        cpu.regs[0] = unsupported_fourcc ? kD3dErrNotAvailable : static_cast<uint32_t>(D3D_OK);
+        return true;
+    };
+    // 11: CheckDeviceMultiSampleType(this, Adapter, DevType, SurfFmt, Windowed, MultiSampleType, pQualityLevels)
+    slots[11] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, dev_type = 0, sfmt = 0, windowed = 0, ms = 0, pqual = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
+            !e.Pop32(cpu, sfmt) || !e.Pop32(cpu, windowed) || !e.Pop32(cpu, ms) || !e.Pop32(cpu, pqual)) {
+            return false;
+        }
+        (void)self; (void)sfmt; (void)windowed;
+        if (adapter == 0 && dev_type == 1u && ms == 0u) {
+            if (pqual) e.WriteGuestU32(pqual, 1u);
+            cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        } else {
+            if (pqual) e.WriteGuestU32(pqual, 0u);
+            cpu.regs[0] = kD3dErrNotAvailable;
+        }
+        return true;
+    };
+    // 12: CheckDepthStencilMatch(this, Adapter, DevType, AdapterFmt, RTFmt, DSFmt)
+    slots[12] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 6)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        return true;
+    };
+    // 13: CheckDeviceFormatConversion(this, Adapter, DevType, SrcFmt, DstFmt)
+    slots[13] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        if (!PopArgs(cpu, e, 5)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        return true;
+    };
+    // 14: GetDeviceCaps(this, Adapter, DevType, pCaps)
+    slots[14] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, dev_type = 0, caps_va = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) || !e.Pop32(cpu, caps_va)) {
+            return false;
+        }
+        auto it = st->d3d9_map.find(self);
+        if (it == st->d3d9_map.end() || !it->second || !caps_va) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+            return true;
+        }
+        D3DCAPS9 host_caps{};
+        const HRESULT hr = it->second->GetDeviceCaps(adapter, static_cast<D3DDEVTYPE>(dev_type), &host_caps);
+        if (hr == D3D_OK) {
+            WriteWin32D3dCaps9(e, caps_va, host_caps);
+        }
+        cpu.regs[0] = static_cast<uint32_t>(hr);
+        return true;
+    };
+    // 15: GetAdapterMonitor(this, Adapter)
+    slots[15] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter)) return false;
+        (void)self;
+        cpu.regs[0] = (adapter == 0) ? 0x00010001u : 0u;
+        return true;
+    };
+    // 16: CreateDevice(this, Adapter, DevType, hFocusWindow, BehaviorFlags, pPresentParams, ppReturnedDevice)
+    slots[16] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0, adapter = 0, dev_type = 0, hwnd = 0, flags = 0, pp_va = 0, out_dev = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
+            !e.Pop32(cpu, hwnd) || !e.Pop32(cpu, flags) || !e.Pop32(cpu, pp_va) || !e.Pop32(cpu, out_dev)) {
+            return false;
+        }
+        if (!pp_va || !out_dev) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+            return true;
+        }
+        GuestD3d9DeviceInit init;
+        init.d3d9_self = self;
+        init.adapter = adapter;
+        init.dev_type = dev_type;
+        init.focus_hwnd = hwnd;
+        init.behavior_flags = flags;
+        e.ReadGuestBytes(pp_va, init.pp, sizeof(init.pp));
+        // D3D9 fills in defaults and writes them back to the caller's struct.
+        if (init.pp[0] == 0) init.pp[0] = 800u;               // BackBufferWidth (windowed: client area)
+        if (init.pp[1] == 0) init.pp[1] = 600u;               // BackBufferHeight
+        if (init.pp[2] == 0) init.pp[2] = D3DFMT_X8R8G8B8;    // BackBufferFormat UNKNOWN
+        if (init.pp[3] == 0) init.pp[3] = 1u;                 // BackBufferCount
+        e.WriteGuestBytes(pp_va, init.pp, sizeof(init.pp));
+        std::printf("[x86 IDirect3D9::CreateDevice] adapter=%u type=%u hwnd=0x%08x flags=0x%x size=%ux%u fmt=%u windowed=%u\n",
+                    adapter, dev_type, hwnd, flags, init.pp[0], init.pp[1], init.pp[2], init.pp[8]);
+        init.write_caps = [st, self, adapter, dev_type](X86HybridExecutor& ex, uint32_t caps_va) {
+            auto it = st->d3d9_map.find(self);
+            D3DCAPS9 host_caps{};
+            if (it != st->d3d9_map.end() && it->second &&
+                it->second->GetDeviceCaps(adapter, static_cast<D3DDEVTYPE>(dev_type), &host_caps) == D3D_OK) {
+                WriteWin32D3dCaps9(ex, caps_va, host_caps);
+            }
+        };
+        const uint32_t dev = CreateGuestD3d9Device(e, init);
+        e.WriteGuestU32(out_dev, dev);
+        cpu.regs[0] = dev ? static_cast<uint32_t>(D3D_OK) : 0x8876017Cu; // D3DERR_OUTOFVIDEOMEMORY
+        return true;
+    };
+
+    st->d3d9_vtable_va = BuildVtable(exec, "IDirect3D9", slots);
+    return st->d3d9_vtable_va;
+}
+
+} // namespace
+
+void X86HybridExecutor::RegisterDirectXShims() {
+    auto state = std::make_shared<DirectXBridgeState>();
+
+    // d3d9.dll!Direct3DShaderValidatorCreate9(): undocumented IDirect3DShaderValidator9 that the
+    // static D3DX uses after assembling a shader. Layout per Wine: IUnknown, Begin(cb, ctx, arg),
+    // Instruction(file, line, tokens, count), End(). Every shader is accepted (S_OK).
+    RegisterImportHandler("Direct3DShaderValidatorCreate9", [state](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        if (!state->shader_validator_vtable_va) {
+            std::vector<X86HybridExecutor::ImportHandler> slots(6);
+            auto ret_after = [](size_t nargs, uint32_t value) {
+                return [nargs, value](HybridCpuState& c, X86HybridExecutor& e) -> bool {
+                    if (!PopArgs(c, e, nargs)) return false;
+                    c.regs[0] = value;
+                    return true;
+                };
+            };
+            slots[0] = [](HybridCpuState& c, X86HybridExecutor& e) -> bool { // QueryInterface(this, riid, ppv)
+                uint32_t self = 0, riid = 0, ppv = 0;
+                if (!e.Pop32(c, self) || !e.Pop32(c, riid) || !e.Pop32(c, ppv)) return false;
+                (void)riid;
+                if (ppv) e.WriteGuestU32(ppv, self);
+                c.regs[0] = 0u;
+                return true;
+            };
+            slots[1] = ret_after(1, 1u); // AddRef
+            slots[2] = ret_after(1, 0u); // Release
+            slots[3] = ret_after(4, 0u); // Begin(this, callback, context, arg)
+            slots[4] = ret_after(5, 0u); // Instruction(this, file, line, tokens, token_count)
+            slots[5] = ret_after(1, 0u); // End(this)
+            state->shader_validator_vtable_va = BuildVtable(exec, "IDirect3DShaderValidator9", slots);
+        }
+        cpu.regs[0] = state->AllocComObject(exec, state->shader_validator_vtable_va);
+        return true;
+    });
+
+    RegisterImportHandler("DirectSoundCreate", [state](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t guid_va = 0, pp_ds = 0, unk = 0;
+        if (!exec.Pop32(cpu, guid_va) || !exec.Pop32(cpu, pp_ds) || !exec.Pop32(cpu, unk)) {
+            return false;
+        }
+        (void)guid_va; (void)unk;
+        if (!pp_ds) {
+            cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
+            return true;
+        }
+        IDirectSound* native_ds = nullptr;
+        const HRESULT hr = DirectSoundCreate(nullptr, &native_ds, nullptr);
+        if (hr != DS_OK || !native_ds) {
+            exec.WriteGuestU32(pp_ds, 0u);
+            cpu.regs[0] = static_cast<uint32_t>(hr);
+            return true;
+        }
+        const uint32_t vt = EnsureDsoundVtable(exec, state);
+        const uint32_t obj_va = state->AllocComObject(exec, vt);
+        state->ds_map[obj_va] = native_ds;
+        exec.WriteGuestU32(pp_ds, obj_va);
+        ++state->ds_create_count;
+        if (state->ds_create_count <= 2) {
+            std::printf("[x86 DirectSoundCreate #%u] -> guest=0x%08x\n", state->ds_create_count, obj_va);
+        }
+        cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+        return true;
+    });
+
+    RegisterImportHandler("Direct3DCreate9", [state](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t sdk_ver = 0;
+        if (!exec.Pop32(cpu, sdk_ver)) {
+            return false;
+        }
+        IDirect3D9* native_d3d9 = Direct3DCreate9(sdk_ver);
+        if (!native_d3d9) {
+            std::printf("[x86 Direct3DCreate9] sdk=%u -> NULL\n", sdk_ver);
+            cpu.regs[0] = 0u;
+            return true;
+        }
+        const uint32_t vt = EnsureD3d9Vtable(exec, state);
+        const uint32_t obj_va = state->AllocComObject(exec, vt);
+        state->d3d9_map[obj_va] = native_d3d9;
+        std::printf("[x86 Direct3DCreate9] sdk=%u -> guest=0x%08x\n", sdk_ver, obj_va);
+        cpu.regs[0] = obj_va;
+        return true;
+    });
+}
+
+} // namespace macky

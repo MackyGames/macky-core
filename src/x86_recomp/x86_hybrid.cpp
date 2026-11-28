@@ -1,0 +1,3927 @@
+#include "macky/x86_hybrid.hpp"
+#include "macky/win32_system.hpp"
+#include "macky/win32_vfs.hpp"
+#include "macky/x86_lifter.hpp"
+#include "x86_shims_sync.hpp"
+#include "x86_shims_win32_wnd.hpp"
+#include "x86_shims_kernel_misc.hpp"
+#include "x86_shims_winmm_mmio.hpp"
+#include "x86_shims_dxdiag.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_set>
+
+#include <sys/mman.h>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <tuple>
+#include <set>
+#include <unordered_map>
+#include <limits>
+#include <type_traits>
+#include <sstream>
+
+namespace fs = std::filesystem;
+
+namespace macky {
+
+GuestMemory::~GuestMemory() {
+    if (data_) munmap(data_, size_);
+}
+
+bool GuestMemory::Reset(size_t size) {
+    if (data_) munmap(data_, size_);
+    data_ = nullptr;
+    size_ = 0;
+    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return false;
+    data_ = static_cast<uint8_t*>(p);
+    size_ = size;
+    return true;
+}
+
+namespace {
+
+constexpr uint32_t kStackTopOffset = 0x01F00000u;
+constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
+
+
+// ---- MMX packed integer ops (0F xx without prefix). a = destination mm, b = source. ----
+namespace mmx {
+template <typename T> void Load(uint64_t v, T (&o)[8 / sizeof(T)]) { std::memcpy(o, &v, 8); }
+template <typename T> uint64_t Store(const T (&o)[8 / sizeof(T)]) { uint64_t v = 0; std::memcpy(&v, o, 8); return v; }
+template <typename T, typename F> uint64_t Lanes(uint64_t a, uint64_t b, F f) {
+    T x[8 / sizeof(T)], y[8 / sizeof(T)];
+    Load(a, x); Load(b, y);
+    for (size_t i = 0; i < 8 / sizeof(T); ++i) x[i] = static_cast<T>(f(x[i], y[i]));
+    return Store(x);
+}
+template <typename T> T Sat(int64_t v) {
+    if (v < static_cast<int64_t>(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
+    if (v > static_cast<int64_t>(std::numeric_limits<T>::max())) return std::numeric_limits<T>::max();
+    return static_cast<T>(v);
+}
+// Interleave the low (hi=false) or high halves of a and b, lanes of type T.
+template <typename T> uint64_t Unpack(uint64_t a, uint64_t b, bool hi) {
+    constexpr size_t n = 8 / sizeof(T);
+    T x[n], y[n], o[n];
+    Load(a, x); Load(b, y);
+    const size_t base = hi ? n / 2 : 0;
+    for (size_t i = 0; i < n / 2; ++i) { o[2 * i] = x[base + i]; o[2 * i + 1] = y[base + i]; }
+    return Store(o);
+}
+// Narrow a's lanes then b's lanes from S to D with saturation.
+template <typename S, typename D> uint64_t Pack(uint64_t a, uint64_t b) {
+    constexpr size_t n = 8 / sizeof(S);
+    S x[n], y[n];
+    D o[2 * n];
+    Load(a, x); Load(b, y);
+    for (size_t i = 0; i < n; ++i) { o[i] = Sat<D>(x[i]); o[n + i] = Sat<D>(y[i]); }
+    uint64_t v = 0; std::memcpy(&v, o, 8); return v;
+}
+template <typename T> uint64_t ShiftLeft(uint64_t a, uint64_t cnt) {
+    constexpr unsigned bits = sizeof(T) * 8;
+    if (cnt >= bits) return 0;
+    return Lanes<T>(a, 0, [&](T x, T) { return static_cast<T>(x << cnt); });
+}
+template <typename T> uint64_t ShiftRightLogical(uint64_t a, uint64_t cnt) {
+    constexpr unsigned bits = sizeof(T) * 8;
+    if (cnt >= bits) return 0;
+    return Lanes<T>(a, 0, [&](T x, T) { return static_cast<T>(x >> cnt); });
+}
+template <typename T> uint64_t ShiftRightArith(uint64_t a, uint64_t cnt) {
+    using S = std::make_signed_t<T>;
+    constexpr unsigned bits = sizeof(T) * 8;
+    const unsigned c = cnt >= bits ? bits - 1 : static_cast<unsigned>(cnt);
+    return Lanes<S>(a, 0, [&](S x, S) { return static_cast<S>(x >> c); });
+}
+
+// Two-operand ops. Returns false for an opcode that is not one of them.
+inline bool Binary(uint8_t op, uint64_t a, uint64_t b, uint64_t& out) {
+    switch (op) {
+    case 0x60: out = Unpack<uint8_t>(a, b, false); return true;   // punpcklbw
+    case 0x61: out = Unpack<uint16_t>(a, b, false); return true;  // punpcklwd
+    case 0x62: out = Unpack<uint32_t>(a, b, false); return true;  // punpckldq
+    case 0x63: out = Pack<int16_t, int8_t>(a, b); return true;    // packsswb
+    case 0x64: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return x > y ? -1 : 0; }); return true;    // pcmpgtb
+    case 0x65: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return x > y ? -1 : 0; }); return true; // pcmpgtw
+    case 0x66: out = Lanes<int32_t>(a, b, [](int32_t x, int32_t y) { return x > y ? -1 : 0; }); return true; // pcmpgtd
+    case 0x67: out = Pack<int16_t, uint8_t>(a, b); return true;   // packuswb
+    case 0x68: out = Unpack<uint8_t>(a, b, true); return true;    // punpckhbw
+    case 0x69: out = Unpack<uint16_t>(a, b, true); return true;   // punpckhwd
+    case 0x6A: out = Unpack<uint32_t>(a, b, true); return true;   // punpckhdq
+    case 0x6B: out = Pack<int32_t, int16_t>(a, b); return true;   // packssdw
+    case 0x74: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x == y ? 0xFF : 0; }); return true;        // pcmpeqb
+    case 0x75: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x == y ? 0xFFFF : 0; }); return true;   // pcmpeqw
+    case 0x76: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x == y ? 0xFFFFFFFFu : 0u; }); return true; // pcmpeqd
+    case 0xD1: out = ShiftRightLogical<uint16_t>(a, b); return true; // psrlw
+    case 0xD2: out = ShiftRightLogical<uint32_t>(a, b); return true; // psrld
+    case 0xD3: out = ShiftRightLogical<uint64_t>(a, b); return true; // psrlq
+    case 0xD4: out = a + b; return true;                              // paddq
+    case 0xD5: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return static_cast<int16_t>(x * y); }); return true; // pmullw
+    case 0xD8: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return Sat<uint8_t>(int64_t(x) - y); }); return true;   // psubusb
+    case 0xD9: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return Sat<uint16_t>(int64_t(x) - y); }); return true; // psubusw
+    case 0xDA: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return std::min(x, y); }); return true; // pminub
+    case 0xDB: out = a & b; return true;                                                                      // pand
+    case 0xDC: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return Sat<uint8_t>(int64_t(x) + y); }); return true;   // paddusb
+    case 0xDD: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return Sat<uint16_t>(int64_t(x) + y); }); return true; // paddusw
+    case 0xDE: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return std::max(x, y); }); return true; // pmaxub
+    case 0xDF: out = ~a & b; return true;                                                                     // pandn
+    case 0xE0: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return (unsigned(x) + y + 1) >> 1; }); return true;  // pavgb
+    case 0xE1: out = ShiftRightArith<uint16_t>(a, b); return true; // psraw
+    case 0xE2: out = ShiftRightArith<uint32_t>(a, b); return true; // psrad
+    case 0xE3: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return (unsigned(x) + y + 1) >> 1; }); return true; // pavgw
+    case 0xE4: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return (uint32_t(x) * y) >> 16; }); return true;   // pmulhuw
+    case 0xE5: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return static_cast<int16_t>((int32_t(x) * y) >> 16); }); return true; // pmulhw
+    case 0xE8: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return Sat<int8_t>(int64_t(x) - y); }); return true;    // psubsb
+    case 0xE9: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return Sat<int16_t>(int64_t(x) - y); }); return true; // psubsw
+    case 0xEA: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return std::min(x, y); }); return true; // pminsw
+    case 0xEB: out = a | b; return true;                                                                      // por
+    case 0xEC: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return Sat<int8_t>(int64_t(x) + y); }); return true;    // paddsb
+    case 0xED: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return Sat<int16_t>(int64_t(x) + y); }); return true; // paddsw
+    case 0xEE: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return std::max(x, y); }); return true; // pmaxsw
+    case 0xEF: out = a ^ b; return true;                                                                      // pxor
+    case 0xF1: out = ShiftLeft<uint16_t>(a, b); return true; // psllw
+    case 0xF2: out = ShiftLeft<uint32_t>(a, b); return true; // pslld
+    case 0xF3: out = ShiftLeft<uint64_t>(a, b); return true; // psllq
+    case 0xF4: out = uint64_t(uint32_t(a)) * uint32_t(b); return true; // pmuludq
+    case 0xF5: { // pmaddwd
+        int16_t x[4], y[4]; int32_t o[2];
+        Load(a, x); Load(b, y);
+        o[0] = int32_t(x[0]) * y[0] + int32_t(x[1]) * y[1];
+        o[1] = int32_t(x[2]) * y[2] + int32_t(x[3]) * y[3];
+        out = Store(o); return true;
+    }
+    case 0xF6: { // psadbw
+        uint8_t x[8], y[8]; Load(a, x); Load(b, y);
+        uint32_t sum = 0;
+        for (int i = 0; i < 8; ++i) sum += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i];
+        out = sum; return true;
+    }
+    case 0xF8: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x - y; }); return true;   // psubb
+    case 0xF9: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x - y; }); return true; // psubw
+    case 0xFA: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x - y; }); return true; // psubd
+    case 0xFB: out = a - b; return true;                                                               // psubq
+    case 0xFC: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x + y; }); return true;   // paddb
+    case 0xFD: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x + y; }); return true; // paddw
+    case 0xFE: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x + y; }); return true; // paddd
+    default: return false;
+    }
+}
+} // namespace mmx
+
+// PF: set when the low byte of a result has an even number of 1 bits.
+// SSE arithmetic with x86 NaN rules: a NaN operand propagates (first source first, quieted);
+// an invalid operation (0/0, sqrt(-1), inf-inf) gives the negative "QNaN indefinite";
+// MIN/MAX return the second operand when either is NaN (they are a<b?a:b / a>b?a:b).
+template <typename T>
+T SseArith(uint8_t op, T a, T b) {
+    auto quiet = [](T v) {
+        if constexpr (sizeof(T) == 4) { uint32_t u; std::memcpy(&u, &v, 4); u |= 0x00400000u; std::memcpy(&v, &u, 4); }
+        else { uint64_t u; std::memcpy(&u, &v, 8); u |= 0x0008000000000000ull; std::memcpy(&v, &u, 8); }
+        return v;
+    };
+    auto indefinite = []() {
+        T v;
+        if constexpr (sizeof(T) == 4) { const uint32_t u = 0xFFC00000u; std::memcpy(&v, &u, 4); }
+        else { const uint64_t u = 0xFFF8000000000000ull; std::memcpy(&v, &u, 8); }
+        return v;
+    };
+    if (op == 0x5D) return (a < b) ? a : b;
+    if (op == 0x5F) return (a > b) ? a : b;
+    T r;
+    switch (op) {
+        case 0x51: r = std::sqrt(b); if (std::isnan(b)) return quiet(b); return std::isnan(r) ? indefinite() : r;
+        case 0x58: r = a + b; break;
+        case 0x59: r = a * b; break;
+        case 0x5C: r = a - b; break;
+        case 0x5E: r = a / b; break;
+        default: return a;
+    }
+    if (!std::isnan(r)) return r;
+    if (std::isnan(a)) return quiet(a);
+    if (std::isnan(b)) return quiet(b);
+    return indefinite();
+}
+
+inline bool EvenParity(uint32_t v) { return (__builtin_popcount(v & 0xFFu) & 1) == 0; }
+
+bool EvalJcc(uint8_t cc, const HybridCpuState& s) {
+    switch (cc & 0x0Fu) {
+    case 0x0: return s.of;                        // JO
+    case 0x1: return !s.of;                       // JNO
+    case 0x2: return s.cf;                        // JB / JC
+    case 0x3: return !s.cf;                       // JAE / JNC
+    case 0x4: return s.zf;                        // JE / JZ
+    case 0x5: return !s.zf;                       // JNE / JNZ
+    case 0x6: return s.cf || s.zf;                // JBE
+    case 0x7: return !s.cf && !s.zf;              // JA
+    case 0x8: return s.sf;                        // JS
+    case 0x9: return !s.sf;                       // JNS
+    case 0xA: return s.pf;                        // JP / JPE
+    case 0xB: return !s.pf;                       // JNP / JPO
+    case 0xC: return s.sf != s.of;                // JL
+    case 0xD: return s.sf == s.of;                // JGE
+    case 0xE: return s.zf || (s.sf != s.of);      // JLE
+    case 0xF: return !s.zf && (s.sf == s.of);     // JG
+    default: return false;
+    }
+}
+
+void UpdateFlagsSub32(HybridCpuState& s, uint32_t a, uint32_t b, uint32_t res) {
+    s.zf = (res == 0); s.pf = EvenParity(res);
+    s.sf = (res & 0x80000000u) != 0;
+    s.cf = (a < b);
+    s.of = (((a ^ b) & (a ^ res)) & 0x80000000u) != 0;
+    s.af = ((a ^ b ^ res) & 0x10u) != 0;
+}
+
+void UpdateFlagsLogic32(HybridCpuState& s, uint32_t res) {
+    s.zf = (res == 0); s.pf = EvenParity(res);
+    s.sf = (res & 0x80000000u) != 0;
+    s.cf = false;
+    s.of = false;
+    s.af = false;
+}
+
+// Flags shared by the arithmetic group (ADD OR ADC SBB AND SUB XOR CMP, subop 0..7) at 8, 16 or
+// 32 bits; returns the result (CMP returns the difference, the caller does not store it).
+uint32_t Alu(HybridCpuState& s, uint32_t subop, uint32_t a, uint32_t b, uint32_t width) {
+    const uint32_t mask = width == 32 ? 0xFFFFFFFFu : ((1u << width) - 1u), msb = 1u << (width - 1);
+    a &= mask; b &= mask;
+    uint64_t r = 0;
+    const uint32_t cin = s.cf ? 1u : 0u;
+    switch (subop) {
+        case 0: r = static_cast<uint64_t>(a) + b; break;
+        case 2: r = static_cast<uint64_t>(a) + b + cin; break;
+        case 3: r = static_cast<uint64_t>(a) - b - cin; break;
+        case 5: case 7: r = static_cast<uint64_t>(a) - b; break;
+        case 1: r = a | b; break;
+        case 4: r = a & b; break;
+        case 6: r = a ^ b; break;
+        default: break;
+    }
+    const uint32_t res = static_cast<uint32_t>(r) & mask;
+    s.zf = res == 0; s.sf = (res & msb) != 0; s.pf = EvenParity(res);
+    s.af = (subop == 1 || subop == 4 || subop == 6) ? false : ((a ^ b ^ res) & 0x10u) != 0;
+    switch (subop) {
+        case 0: case 2: s.cf = (r >> width) & 1u; s.of = ((~(a ^ b) & (a ^ res)) & msb) != 0; break;
+        case 3: s.cf = (static_cast<uint64_t>(a) < static_cast<uint64_t>(b) + cin); s.of = (((a ^ b) & (a ^ res)) & msb) != 0; break;
+        case 5: case 7: s.cf = a < b; s.of = (((a ^ b) & (a ^ res)) & msb) != 0; break;
+        default: s.cf = false; s.of = false; break;
+    }
+    return res;
+}
+
+// Shift/rotate group 2 (ROL ROR RCL RCR SHL SHR SAL SAR = subop 0..7) on a width-bit value, with
+// the flags Intel defines; a masked count of 0 changes nothing.
+uint32_t Group2(HybridCpuState& s, uint32_t subop, uint32_t v, uint32_t count, uint32_t width) {
+    const uint32_t mask = width == 32 ? 0xFFFFFFFFu : ((1u << width) - 1u), msb = 1u << (width - 1);
+    v &= mask;
+    const uint32_t c = count & 0x1Fu;
+    if (c == 0) return v;
+    auto szp = [&](uint32_t r) { s.zf = r == 0; s.sf = (r & msb) != 0; s.pf = EvenParity(r); };
+    uint32_t r = v;
+    switch (subop) {
+        case 0: { // ROL
+            const uint32_t k = c % width;
+            r = k ? (((v << k) | (v >> (width - k))) & mask) : v;
+            s.cf = (r & 1u) != 0;
+            s.of = ((r & msb) != 0) != s.cf;
+            return r;
+        }
+        case 1: { // ROR
+            const uint32_t k = c % width;
+            r = k ? (((v >> k) | (v << (width - k))) & mask) : v;
+            s.cf = (r & msb) != 0;
+            s.of = ((r & msb) != 0) != ((r & (msb >> 1)) != 0);
+            return r;
+        }
+        case 2: { // RCL
+            const uint32_t k = c % (width + 1);
+            bool cf = s.cf;
+            for (uint32_t i = 0; i < k; ++i) { const bool out = (r & msb) != 0; r = ((r << 1) | (cf ? 1u : 0u)) & mask; cf = out; }
+            s.cf = cf;
+            if (k == 1) s.of = ((r & msb) != 0) != s.cf; // hardware also sets it when the effective count is 1
+            return r;
+        }
+        case 3: { // RCR
+            const uint32_t k = c % (width + 1);
+            if (k == 1) s.of = ((v & msb) != 0) != s.cf;
+            bool cf = s.cf;
+            for (uint32_t i = 0; i < k; ++i) { const bool out = (r & 1u) != 0; r = (r >> 1) | (cf ? msb : 0u); cf = out; }
+            s.cf = cf;
+            return r;
+        }
+        case 4: case 6: // SHL / SAL
+            s.cf = c <= width ? ((v >> (width - c)) & 1u) != 0 : false;
+            r = c >= width ? 0u : (v << c) & mask;
+            s.of = ((r & msb) != 0) != s.cf;
+            szp(r);
+            return r;
+        case 5: // SHR
+            s.cf = c <= width ? ((v >> (c - 1)) & 1u) != 0 : false;
+            r = c >= width ? 0u : v >> c;
+            s.of = (v & msb) != 0;
+            szp(r);
+            return r;
+        default: { // SAR
+            const int32_t sv = (v & msb) ? static_cast<int32_t>(v | ~mask) : static_cast<int32_t>(v);
+            const uint32_t k = c >= width ? width - 1 : c;
+            s.cf = c >= width ? sv < 0 : ((sv >> (c - 1)) & 1) != 0;
+            r = static_cast<uint32_t>(sv >> k) & mask;
+            s.of = false;
+            szp(r);
+            return r;
+        }
+    }
+}
+
+uint8_t ReadReg8(const HybridCpuState& s, uint8_t idx) {
+    if (idx < 4) return static_cast<uint8_t>(s.regs[idx] & 0xFFu);
+    return static_cast<uint8_t>((s.regs[idx - 4] >> 8) & 0xFFu);
+}
+
+void WriteReg8(HybridCpuState& s, uint8_t idx, uint8_t val) {
+    if (idx < 4) {
+        s.regs[idx] = (s.regs[idx] & 0xFFFFFF00u) | val;
+    } else {
+        uint32_t r = idx - 4;
+        s.regs[r] = (s.regs[r] & 0xFFFF00FFu) | (static_cast<uint32_t>(val) << 8);
+    }
+}
+
+struct DecodedModRm {
+    bool ok = false;
+    bool is_reg = false;
+    uint8_t reg = 0;
+    uint8_t rm_reg = 0;
+    uint32_t ea = 0;
+    uint32_t insn_len = 0; // bytes consumed starting from modrm byte
+};
+
+template <typename ReadFn>
+DecodedModRm DecodeModRm(uint32_t modrm_va, const HybridCpuState& cpu, ReadFn&& read_bytes) {
+    DecodedModRm d;
+    uint8_t modrm = 0;
+    if (!read_bytes(modrm_va, &modrm, 1)) return d;
+    const uint8_t mod = (modrm >> 6) & 3u;
+    d.reg = (modrm >> 3) & 7u;
+    const uint8_t rm = modrm & 7u;
+    d.insn_len = 1;
+
+    if (mod == 3u) {
+        d.is_reg = true;
+        d.rm_reg = rm;
+        d.ok = true;
+        return d;
+    }
+
+    uint32_t base = 0;
+    bool has_base = true;
+    uint32_t index_val = 0;
+
+    if (rm == 4u) { // SIB byte
+        uint8_t sib = 0;
+        if (!read_bytes(modrm_va + d.insn_len, &sib, 1)) return d;
+        d.insn_len += 1;
+        const uint8_t scale = 1u << ((sib >> 6) & 3u);
+        const uint8_t idx = (sib >> 3) & 7u;
+        const uint8_t base_reg = sib & 7u;
+        if (idx != 4u) {
+            index_val = cpu.regs[idx] * scale;
+        }
+        if (base_reg == 5u && mod == 0u) {
+            has_base = false;
+        } else {
+            base = cpu.regs[base_reg];
+        }
+    } else if (rm == 5u && mod == 0u) {
+        has_base = false;
+    } else {
+        base = cpu.regs[rm];
+    }
+
+    int32_t disp = 0;
+    if (mod == 1u) {
+        int8_t d8 = 0;
+        if (!read_bytes(modrm_va + d.insn_len, &d8, 1)) return d;
+        disp = d8;
+        d.insn_len += 1;
+    } else if (mod == 2u || (!has_base && mod == 0u)) {
+        if (!read_bytes(modrm_va + d.insn_len, &disp, 4)) return d;
+        d.insn_len += 4;
+    }
+
+    d.ea = static_cast<uint32_t>(static_cast<int64_t>(base) + static_cast<int64_t>(index_val) + disp);
+    d.ok = true;
+    return d;
+}
+
+} // namespace
+
+bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
+    pe_ = &pe;
+    image_base_ = pe.ImageBase();
+    const uint32_t low_base_pad = (image_base_ >= 0x00400000u && image_base_ <= 0x10000000u) ? image_base_ : 0u;
+    const uint32_t min_mem = low_base_pad + pe.SizeOfImage() + 0x04000000u;
+    if (memory_size < min_mem) {
+        memory_size = min_mem;
+    }
+    // Place guest memory window at 0x00000000 if image_base is low, or image_base - 0x00400000
+    guest_base_ = (image_base_ >= 0x00400000u && image_base_ + pe.SizeOfImage() <= memory_size)
+                      ? 0u
+                      : (image_base_ > 0x00400000u ? image_base_ - 0x00400000u : 0u);
+
+    if (!memory_.Reset(memory_size)) return false;
+    dynamic_regions_.clear();
+    heap_live_.clear();
+    heap_free_small_.clear();
+    heap_free_large_.clear();
+    trampoline_to_func_.clear();
+    next_synth_tramp_ = kTrampolineBase + 0x10000u;
+    text_modified_ = false;
+    text_va_start_ = 0;
+    text_va_end_ = 0;
+    const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
+    heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
+    heap_limit_ = guest_base_ + memory_size - 0x00200000u; // leave 2 MB at top for stack
+
+    // Map PE headers (up to first section or 0x1000 bytes) at ImageBase
+    if (!pe.RawBytes().empty()) {
+        size_t hdr_bytes = std::min<size_t>(pe.RawBytes().size(), 0x1000u);
+        if (!pe.Sections().empty() && pe.Sections()[0].virtual_address > 0) {
+            hdr_bytes = std::min<size_t>(hdr_bytes, pe.Sections()[0].virtual_address);
+        }
+        WriteGuestBytes(image_base_, pe.RawBytes().data(), hdr_bytes);
+    }
+
+    for (const auto& sec : pe.Sections()) {
+        const uint32_t sec_va = image_base_ + sec.virtual_address;
+        if (sec.name == ".text") {
+            text_va_start_ = sec_va;
+            text_va_end_ = sec_va + std::max(sec.virtual_size, sec.raw_size);
+        }
+        if (sec.raw_size > 0) {
+            const uint8_t* raw_ptr = pe.DataAtVa(sec_va, sec.raw_size);
+            if (!raw_ptr || !WriteGuestBytes(sec_va, raw_ptr, sec.raw_size)) {
+                return false;
+            }
+        }
+    }
+    text_modified_ = false; // reset after initial load
+
+    // Populate IAT slots with synthetic trampoline VAs
+    uint32_t next_tramp = kTrampolineBase;
+    for (const auto& imp : pe.Imports()) {
+        trampoline_to_func_[next_tramp] = imp.function_name;
+        WriteGuestU32(imp.iat_va, next_tramp);
+        next_tramp += 4u;
+    }
+
+    // Initialize minimal 32-bit Windows TEB/PEB at 0x7FFDE000..0x7FFE2000 for fs:[0x30] etc.
+    teb_peb_mem_.assign(kTebSize, 0);
+    WriteGuestU32(kTebBase + 0x00u, 0xFFFFFFFFu);        // TEB.NtTib.ExceptionList
+    WriteGuestU32(kTebBase + 0x18u, kTebBase);           // TEB.NtTib.Self
+    WriteGuestU32(kTebBase + 0x20u, 1000u);              // TEB.ClientId.UniqueProcess
+    WriteGuestU32(kTebBase + 0x24u, 1001u);              // TEB.ClientId.UniqueThread
+    WriteGuestU32(kTebBase + 0x30u, kTebBase + 0x1000u); // TEB.ProcessEnvironmentBlock (PEB)
+    WriteGuestU32(kTebBase + 0x1008u, image_base_);      // PEB.ImageBaseAddress
+    WriteGuestU32(kTebBase + 0x100Cu, kTebBase + 0x2000u); // PEB.Ldr
+    WriteGuestU32(kTebBase + 0x1010u, kTebBase + 0x2400u); // PEB.ProcessParameters
+    WriteGuestU32(kTebBase + 0x2400u, 0x400u);             // RTL_USER_PROCESS_PARAMETERS.MaximumLength
+    WriteGuestU32(kTebBase + 0x2404u, 0x400u);             // Length
+    WriteGuestU32(kTebBase + 0x2408u, 1u);                 // Flags (NORMALIZED)
+    WriteGuestU32(kTebBase + 0x2418u, 0x16u);              // StandardInput
+    WriteGuestU32(kTebBase + 0x241Cu, 0x15u);              // StandardOutput
+    WriteGuestU32(kTebBase + 0x2420u, 0x14u);              // StandardError
+    WriteGuestU32(kTebBase + 0x1018u, 0x7D000000u);        // PEB.ProcessHeap
+    WriteGuestU32(kTebBase + 0x10A0u, kTebBase + 0x2100u); // PEB.LoaderLock
+    WriteGuestU32(kTebBase + 0x2104u, 0xFFFFFFFFu);      // LoaderLock.LockCount = -1 (unlocked)
+    WriteGuestU32(kTebBase + 0x10A4u, kTebBase + 0x2140u); // PEB.FastPebLock
+    WriteGuestU32(kTebBase + 0x2144u, 0xFFFFFFFFu);      // FastPebLock.LockCount = -1
+
+    // Initialize implicit PE TLS array (TEB.ThreadLocalStoragePointer at +0x2C)
+    tls_template_.clear();
+    tls_block_size_ = 4096u;
+    uint32_t tls_block_va = GuestAlloc(4096u);
+    uint32_t lfanew = 0;
+    if (ReadGuestU32(image_base_ + 0x3Cu, lfanew) && lfanew < 0x1000u) {
+        uint32_t num_dirs = 0;
+        ReadGuestU32(image_base_ + lfanew + 24u + 92u, num_dirs);
+        if (num_dirs > 9u) {
+            uint32_t tls_dir_rva = 0, tls_dir_sz = 0;
+            ReadGuestU32(image_base_ + lfanew + 24u + 96u + 9u * 8u, tls_dir_rva);
+            ReadGuestU32(image_base_ + lfanew + 24u + 96u + 9u * 8u + 4u, tls_dir_sz);
+            if (tls_dir_rva != 0 && tls_dir_sz >= 16u) {
+                const uint32_t tls_va = image_base_ + tls_dir_rva;
+                uint32_t start_raw = 0, end_raw = 0, idx_va = 0, cb_va = 0, zero_fill = 0;
+                ReadGuestU32(tls_va + 0u, start_raw);
+                ReadGuestU32(tls_va + 4u, end_raw);
+                ReadGuestU32(tls_va + 8u, idx_va);
+                ReadGuestU32(tls_va + 12u, cb_va);
+                ReadGuestU32(tls_va + 16u, zero_fill);
+                (void)cb_va;
+                const uint32_t raw_sz = (end_raw > start_raw) ? (end_raw - start_raw) : 0u;
+                const uint32_t total_tls = std::max(4096u, raw_sz + zero_fill + 64u);
+                tls_block_size_ = total_tls;
+                tls_template_.assign(raw_sz, 0);
+                if (raw_sz > 0) ReadGuestBytes(start_raw, tls_template_.data(), raw_sz);
+                if (uint32_t alloc_tls = GuestAlloc(total_tls)) {
+                    tls_block_va = alloc_tls;
+                    if (raw_sz > 0) WriteGuestBytes(tls_block_va, tls_template_.data(), raw_sz);
+                }
+                if (idx_va != 0) WriteGuestU32(idx_va, 0u); // _tls_index = 0
+            }
+        }
+    }
+    WriteGuestU32(kTebBase + 0x2200u, tls_block_va);      // tls_slots[0]
+    WriteGuestU32(kTebBase + 0x002Cu, kTebBase + 0x2200u); // TEB.ThreadLocalStoragePointer
+    // Empty circular doubly-linked lists in PEB_LDR_DATA so list walks terminate cleanly
+    for (uint32_t list_off : {0x200Cu, 0x2014u, 0x201Cu}) {
+        WriteGuestU32(kTebBase + list_off, kTebBase + list_off);
+        WriteGuestU32(kTebBase + list_off + 4u, kTebBase + list_off);
+    }
+
+    RegisterBuiltinShims();
+    return true;
+}
+
+void X86HybridExecutor::SetCacheDirectory(const std::string& dir_path) {
+    cache_dir_ = dir_path;
+}
+
+void X86HybridExecutor::SetGuestModulePath(const std::string& win_path) {
+    guest_module_path_ = win_path;
+}
+
+void X86HybridExecutor::RegisterImportHandler(const std::string& function_name, ImportHandler handler) {
+    import_handlers_[function_name] = std::move(handler);
+}
+
+uint32_t X86HybridExecutor::RegisterSyntheticTrampoline(const std::string& name, ImportHandler handler) {
+    const uint32_t va = next_synth_tramp_;
+    next_synth_tramp_ += 4u;
+    import_handlers_[name] = std::move(handler);
+    trampoline_to_func_[va] = name;
+    return va;
+}
+
+bool X86HybridExecutor::ReadGuestBytes(uint32_t va, void* dst, size_t size) const {
+    if (va >= kTebBase && va + size <= kTebBase + kTebSize && teb_peb_mem_.size() == kTebSize) {
+        std::memcpy(dst, teb_peb_mem_.data() + (va - kTebBase), size);
+        return true;
+    }
+    for (const auto& reg : dynamic_regions_) {
+        if (va >= reg.base && static_cast<uint64_t>(va - reg.base) + size <= reg.data.size()) {
+            std::memcpy(dst, reg.data.data() + (va - reg.base), size);
+            return true;
+        }
+    }
+    // Windows never maps the first 64 KB: a NULL (or NULL + small offset) access must fault,
+    // not silently land in guest memory and run on into the image at 0x400000.
+    if (va < guest_base_ || va < kNullGuardEnd) return false;
+    const uint64_t off = static_cast<uint64_t>(va - guest_base_);
+    if (off + size > memory_.size()) return false;
+    std::memcpy(dst, memory_.data() + off, size);
+    return true;
+}
+
+bool X86HybridExecutor::WriteGuestBytes(uint32_t va, const void* src, size_t size) {
+    if (va >= kTebBase && va + size <= kTebBase + kTebSize && teb_peb_mem_.size() == kTebSize) {
+        std::memcpy(teb_peb_mem_.data() + (va - kTebBase), src, size);
+        return true;
+    }
+    for (auto& reg : dynamic_regions_) {
+        if (va >= reg.base && static_cast<uint64_t>(va - reg.base) + size <= reg.data.size()) {
+            std::memcpy(reg.data.data() + (va - reg.base), src, size);
+            return true;
+        }
+    }
+    if (va < guest_base_ || va < kNullGuardEnd) return false;
+    const uint64_t off = static_cast<uint64_t>(va - guest_base_);
+    if (off + size > memory_.size()) return false;
+    std::memcpy(memory_.data() + off, src, size);
+    if (watch_write_va_ && va <= watch_write_va_ && watch_write_va_ < va + size && watch_write_hits_ < 200) {
+        ++watch_write_hits_;
+        uint32_t first = 0;
+        std::memcpy(&first, src, std::min<size_t>(size, 4));
+        const uint32_t weip = recent_eips_[(recent_idx_ - 1) & 15u];
+        auto tf = trampoline_to_func_.find(weip);
+        std::fprintf(stderr, "[watch] write va=0x%08x size=%zu value=0x%08x eip=0x%08x%s%s prev=0x%08x 0x%08x\n", va, size, first, weip,
+                     tf != trampoline_to_func_.end() ? " import=" : "", tf != trampoline_to_func_.end() ? tf->second.c_str() : "",
+                     recent_eips_[(recent_idx_ - 2) & 15u], recent_eips_[(recent_idx_ - 3) & 15u]);
+        if (active_cpu_) {
+            uint32_t r0 = 0;
+            ReadGuestU32(active_cpu_->regs[4], r0);
+            std::fprintf(stderr, "  [watch] eax=%08x ecx=%08x edx=%08x [esp]=%08x frames:", active_cpu_->regs[0], active_cpu_->regs[1],
+                         active_cpu_->regs[2], r0);
+            uint32_t fp = active_cpu_->regs[5];
+            for (int f = 0; f < 8 && fp; ++f) {
+                uint32_t next = 0, ret = 0;
+                if (!ReadGuestU32(fp, next) || !ReadGuestU32(fp + 4u, ret)) break;
+                std::fprintf(stderr, " 0x%08x", ret);
+                if (next <= fp) break;
+                fp = next;
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+    if (text_va_end_ > text_va_start_ && va + size > text_va_start_ && va < text_va_end_) {
+        text_modified_ = true;
+    }
+    return true;
+}
+
+bool X86HybridExecutor::ReadGuestU32(uint32_t va, uint32_t& out) const {
+    return ReadGuestBytes(va, &out, 4);
+}
+
+bool X86HybridExecutor::WriteGuestU32(uint32_t va, uint32_t val) {
+    return WriteGuestBytes(va, &val, 4);
+}
+
+std::string X86HybridExecutor::ReadGuestCString(uint32_t va, size_t max_len) const {
+    std::string out;
+    for (size_t i = 0; i < max_len; ++i) {
+        uint8_t c = 0;
+        if (!ReadGuestBytes(va + static_cast<uint32_t>(i), &c, 1) || c == 0) {
+            break;
+        }
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool X86HybridExecutor::Push32(HybridCpuState& cpu, uint32_t val) {
+    cpu.regs[4] -= 4;
+    return WriteGuestU32(cpu.regs[4], val);
+}
+
+bool X86HybridExecutor::Pop32(HybridCpuState& cpu, uint32_t& out) {
+    if (!ReadGuestU32(cpu.regs[4], out)) return false;
+    cpu.regs[4] += 4;
+    return true;
+}
+
+uint32_t X86HybridExecutor::GuestAlloc(uint32_t size_bytes) {
+    const uint32_t aligned = (std::max(size_bytes, 4u) + 15u) & ~15u;
+    if (heap_cursor_ + aligned > heap_limit_) {
+        return 0;
+    }
+    const uint32_t addr = heap_cursor_;
+    heap_cursor_ += aligned;
+    return addr;
+}
+
+bool X86HybridExecutor::FillGuest(uint32_t va, uint8_t value, size_t size) {
+    static const std::vector<uint8_t> zeros(65536, 0);
+    std::vector<uint8_t> pattern;
+    const uint8_t* src = zeros.data();
+    if (value != 0) {
+        pattern.assign(std::min<size_t>(size, 65536), value);
+        src = pattern.data();
+    }
+    size_t done = 0;
+    while (done < size) {
+        const size_t n = std::min<size_t>(size - done, 65536);
+        if (!WriteGuestBytes(va + static_cast<uint32_t>(done), src, n)) return false;
+        done += n;
+    }
+    return true;
+}
+
+uint32_t X86HybridExecutor::HeapAllocBlock(uint32_t size, bool zero) {
+    const uint32_t cap = (std::max(size, 1u) + 15u) & ~15u;
+    uint32_t va = 0;
+    uint32_t got_cap = cap;
+    if (cap <= 0x10000u) {
+        auto it = heap_free_small_.find(cap);
+        if (it != heap_free_small_.end() && !it->second.empty()) {
+            va = it->second.back();
+            it->second.pop_back();
+        }
+    } else {
+        auto it = heap_free_large_.lower_bound(cap);
+        // Best fit, but do not burn a block more than twice the size on a small request.
+        if (it != heap_free_large_.end() && it->first <= cap * 2u) {
+            va = it->second;
+            got_cap = it->first;
+            heap_free_large_.erase(it);
+        }
+    }
+    const bool reused = (va != 0);
+    if (!va) va = GuestAlloc(cap);
+    if (!va) return 0;
+    // Fresh bump memory is already zero; reused blocks are cleared so no stale data leaks in.
+    if (reused || zero) FillGuest(va, 0, got_cap);
+    heap_live_[va] = HeapBlock{size, got_cap};
+    if (watch_write_va_ && va <= watch_write_va_ && watch_write_va_ < va + got_cap) {
+        watch_write_hits_ = 0; // a reused block starts a new life: report its writes again
+        std::fprintf(stderr, "[watch] HeapAlloc va=0x%08x size=%u cap=%u reused=%d eip=0x%08x\n", va, size, got_cap, reused ? 1 : 0,
+                     recent_eips_[(recent_idx_ - 1) & 15u]);
+    }
+    return va;
+}
+
+bool X86HybridExecutor::HeapFreeBlock(uint32_t va) {
+    auto it = heap_live_.find(va);
+    if (it == heap_live_.end()) return false;
+    const uint32_t cap = it->second.capacity;
+    if (watch_write_va_ && va <= watch_write_va_ && watch_write_va_ < va + cap) {
+        std::fprintf(stderr, "[watch] HeapFree va=0x%08x cap=%u eip=0x%08x\n", va, cap, recent_eips_[(recent_idx_ - 1) & 15u]);
+    }
+    heap_live_.erase(it);
+    if (cap <= 0x10000u) heap_free_small_[cap].push_back(va);
+    else heap_free_large_.emplace(cap, va);
+    return true;
+}
+
+uint32_t X86HybridExecutor::HeapBlockSize(uint32_t va) const {
+    auto it = heap_live_.find(va);
+    return it == heap_live_.end() ? 0xFFFFFFFFu : it->second.requested;
+}
+
+uint32_t X86HybridExecutor::HeapReAllocBlock(uint32_t va, uint32_t size, bool in_place_only, bool zero_growth) {
+    if (!va) return in_place_only ? 0u : HeapAllocBlock(size, zero_growth);
+    auto it = heap_live_.find(va);
+    if (it == heap_live_.end()) {
+        // Not ours (e.g. a static buffer): best effort, copy what the new size asks for.
+        if (in_place_only) return 0u;
+        const uint32_t np = HeapAllocBlock(size, zero_growth);
+        if (np && size) {
+            std::vector<uint8_t> tmp(size, 0);
+            ReadGuestBytes(va, tmp.data(), size);
+            WriteGuestBytes(np, tmp.data(), size);
+        }
+        return np;
+    }
+    const uint32_t old_req = it->second.requested;
+    if (size <= it->second.capacity) {
+        if (zero_growth && size > old_req) FillGuest(va + old_req, 0, size - old_req);
+        it->second.requested = size;
+        return va;
+    }
+    if (in_place_only) return 0u; // HEAP_REALLOC_IN_PLACE_ONLY: callers expect failure, not a move
+    const uint32_t np = HeapAllocBlock(size, zero_growth);
+    if (!np) return 0u;
+    if (old_req) {
+        std::vector<uint8_t> tmp(old_req, 0);
+        ReadGuestBytes(va, tmp.data(), old_req);
+        WriteGuestBytes(np, tmp.data(), old_req);
+    }
+    HeapFreeBlock(va);
+    return np;
+}
+
+namespace {
+bool TraceThreads() {
+    static const bool on = std::getenv("MACKY_TRACE_THREADS") != nullptr;
+    return on;
+}
+
+// MACKY_PROFILE=1: every 2^18 steps record the running thread, its EIP and up to four return
+// addresses from the EBP chain; at process exit print the hottest EIPs and call chains.
+// A leaf without a frame (strlen) shows its caller's caller first.
+struct SamplingProfiler {
+    bool on = std::getenv("MACKY_PROFILE") != nullptr;
+    uint64_t total = 0;
+    std::unordered_map<uint64_t, uint64_t> by_tid;      // tid -> samples
+    std::unordered_map<std::string, uint64_t> imports;  // import name -> calls (every call, not sampled)
+    std::unordered_map<uint64_t, uint64_t> by_eip;      // (tid << 32 | eip) -> samples
+    std::unordered_map<std::string, uint64_t> by_chain; // "tid eip <- ret <- ret ..." -> samples
+    ~SamplingProfiler() {
+        if (!on || (total == 0 && imports.empty())) return;
+        auto top = [](const auto& m, size_t n) {
+            std::vector<std::pair<typename std::decay_t<decltype(m)>::key_type, uint64_t>> v(m.begin(), m.end());
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            if (v.size() > n) v.resize(n);
+            return v;
+        };
+        std::fprintf(stderr, "[profile] %llu samples\n", static_cast<unsigned long long>(total));
+        for (const auto& [k, c] : top(imports, 60))
+            std::fprintf(stderr, "[profile] import %-32s %llu calls\n", k.c_str(), static_cast<unsigned long long>(c));
+        for (const auto& [k, c] : top(by_tid, 16))
+            std::fprintf(stderr, "[profile] %5.1f%% tid=%u (thread total)\n", 100.0 * c / total, static_cast<uint32_t>(k));
+        for (const auto& [k, c] : top(by_eip, 30))
+            std::fprintf(stderr, "[profile] %5.1f%% tid=%u eip=0x%08x\n", 100.0 * c / total, static_cast<uint32_t>(k >> 32), static_cast<uint32_t>(k));
+        for (const auto& [k, c] : top(by_chain, 40))
+            std::fprintf(stderr, "[profile] %5.1f%% %s\n", 100.0 * c / total, k.c_str());
+    }
+};
+SamplingProfiler& Profiler() {
+    static SamplingProfiler p;
+    return p;
+}
+} // namespace
+
+void X86HybridExecutor::RegisterBuiltinShims() {
+    RegisterKernelShims();
+    RegisterWin32UiShims();
+    RegisterWindowShims(*this);
+    RegisterKernelMiscShims(*this);
+    RegisterMmioShims(*this);
+    RegisterDxDiagShims(*this);
+    RegisterDirectXShims();
+    RegisterSyncShims(*this);
+    // A CallGuest target returns here: restore the caller's stack, run the continuation and
+    // make the interrupted import return (or chain the next guest call).
+    guest_call_tramp_ = RegisterSyntheticTrampoline("__macky_guest_call_return", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        if (exec.current_thread_idx_ >= exec.threads_.size()) return false;
+        auto& frames = exec.threads_[exec.current_thread_idx_].guest_calls;
+        if (frames.empty()) return false;
+        GuestThread::GuestCallFrame frame = std::move(frames.back());
+        frames.pop_back();
+        cpu.regs[4] = frame.esp;
+        if (frame.done) frame.done(cpu, exec);
+        exec.override_return_va_ = frame.return_va;
+        return true;
+    });
+}
+
+bool X86HybridExecutor::QueueGuestApc(uint32_t thread_handle, uint32_t pfn, uint32_t data) {
+    if (thread_handle == 0xFFFFFFFEu) thread_handle = CurrentThreadHandle();
+    for (auto& t : threads_) {
+        if (t.handle != thread_handle) continue;
+        if (t.finished || !pfn) return false;
+        t.apcs.emplace_back(pfn, data);
+        if (TraceThreads()) std::fprintf(stderr, "[thread] apc queued tid=%u pfn=0x%08x data=0x%08x pending=%zu by tid=%u\n", t.tid, pfn, data, t.apcs.size(), CurrentThreadId());
+        return true;
+    }
+    return false;
+}
+
+bool X86HybridExecutor::HasPendingApc() const {
+    return current_thread_idx_ < threads_.size() && !threads_[current_thread_idx_].apcs.empty();
+}
+
+void X86HybridExecutor::CallGuest(uint32_t fn, std::vector<uint32_t> args, GuestCallDone done) {
+    pending_call_.requested = true;
+    pending_call_.fn = fn;
+    pending_call_.args = std::move(args);
+    pending_call_.done = std::move(done);
+}
+
+void X86HybridExecutor::DeliverPendingApcs() {
+    if (current_thread_idx_ >= threads_.size()) return;
+    auto& q = threads_[current_thread_idx_].apcs;
+    if (q.empty()) return;
+    const auto [pfn, data] = q.front();
+    q.pop_front();
+    if (TraceThreads()) std::fprintf(stderr, "[thread] apc run tid=%u pfn=0x%08x data=0x%08x\n", CurrentThreadId(), pfn, data);
+    CallGuest(pfn, {data}, [](HybridCpuState& cpu, X86HybridExecutor& exec) {
+        cpu.regs[0] = 0xC0u; // WAIT_IO_COMPLETION once the last APC ran
+        if (exec.HasPendingApc()) exec.DeliverPendingApcs();
+    });
+}
+
+void X86HybridExecutor::FinishImportReturn(HybridCpuState& cpu, uint32_t return_va) {
+    if (override_return_va_) {
+        return_va = override_return_va_;
+        override_return_va_ = 0;
+    }
+    if (!pending_call_.requested || current_thread_idx_ >= threads_.size()) {
+        pending_call_.requested = false;
+        cpu.eip = return_va;
+        return;
+    }
+    PendingGuestCall call = std::move(pending_call_);
+    pending_call_ = PendingGuestCall{};
+    GuestThread::GuestCallFrame frame;
+    frame.return_va = return_va;
+    frame.esp = cpu.regs[4];
+    frame.done = std::move(call.done);
+    threads_[current_thread_idx_].guest_calls.push_back(std::move(frame));
+    for (auto it = call.args.rbegin(); it != call.args.rend(); ++it) Push32(cpu, *it);
+    Push32(cpu, guest_call_tramp_);
+    cpu.eip = call.fn;
+}
+
+// Guest CPU speed as the game perceives it: ~1000 instructions per microsecond, a 2008-era
+// PC. It must not be the interpreter's speed (~50/us): at that rate real-time work such as
+// audio mixing needs more than 100% of the virtual CPU and starves every other thread.
+constexpr uint64_t kStepsPerMicro = 1000;
+
+uint64_t X86HybridExecutor::PeekVirtualMicros() const {
+    return std::max(current_step_ / kStepsPerMicro + clock_offset_us_, last_clock_us_);
+}
+
+void X86HybridExecutor::SleepCurrentThread(uint64_t micros) {
+    if (current_thread_idx_ < threads_.size() && micros > 0) {
+        const uint64_t now = PeekVirtualMicros();
+        threads_[current_thread_idx_].wake_us = (micros >= UINT64_MAX - now) ? UINT64_MAX : now + micros;
+        threads_[current_thread_idx_].block_deadline_us = UINT64_MAX;
+    }
+    RequestYield();
+}
+
+uint64_t X86HybridExecutor::VirtualMicros() {
+    uint64_t us = current_step_ / kStepsPerMicro + clock_offset_us_;
+    if (us <= last_clock_us_) us = last_clock_us_ + 1; // strictly increasing: callers divide by deltas
+    last_clock_us_ = us;
+    return us;
+}
+
+bool X86HybridExecutor::DispatchWrappedImport(const std::string& func_name, HybridCpuState& cpu) {
+    auto it = import_handlers_.find(func_name);
+    if (it == import_handlers_.end()) {
+        return false;
+    }
+    if (Profiler().on) ++Profiler().imports[func_name];
+    return it->second(cpu, *this);
+}
+
+bool X86HybridExecutor::WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result) {
+    if (cache_dir_.empty() || text_va_end_ <= text_va_start_) {
+        return false;
+    }
+
+    // Build a temporary PeImage copy with decrypted .text bytes in RAM?
+    // Even simpler: save the decrypted .text binary blob + lifted C++ source to cache_dir_
+    std::error_code ec;
+    fs::create_directories(cache_dir_, ec);
+
+    std::ostringstream fname;
+    fname << "cache_0x" << std::hex << std::setw(8) << std::setfill('0') << pe.ImageBase() << ".bin";
+    const fs::path bin_path = fs::path(cache_dir_) / fname.str();
+
+    const size_t text_sz = text_va_end_ - text_va_start_;
+    std::vector<uint8_t> decrypted_text(text_sz);
+    if (!ReadGuestBytes(text_va_start_, decrypted_text.data(), text_sz)) {
+        return false;
+    }
+
+    std::ofstream out(bin_path, std::ios::binary);
+    if (!out) {
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(decrypted_text.data()), static_cast<std::streamsize>(decrypted_text.size()));
+    result.cache_file_path = bin_path.string();
+    return true;
+}
+
+uint32_t X86HybridExecutor::SpawnThread(uint32_t start_va, uint32_t param, uint32_t creation_flags, uint32_t& out_tid) {
+    const uint32_t stack_sz = 64u * 1024u;
+    const uint32_t stack_base = GuestAlloc(stack_sz);
+    if (stack_base == 0) {
+        return 0u;
+    }
+    GuestThread t;
+    t.tid = next_tid_++;
+    t.handle = 0x320u + ((t.tid - 1002u) % 0xC0u);
+    t.suspend_count = (creation_flags & 0x00000004u) != 0 ? 1u : 0u; // CREATE_SUSPENDED
+    t.suspended = t.suspend_count > 0;
+    t.cpu.eip = start_va;
+    t.cpu.regs[4] = stack_base + stack_sz - 16u;
+    Push32(t.cpu, param);
+    Push32(t.cpu, kReturnSentinel);
+    // Its own TEB: copy of the creator's, then the per-thread fields reset.
+    t.teb_page.assign(teb_peb_mem_.begin(), teb_peb_mem_.begin() + kTebPageSize);
+    auto put = [&](uint32_t off, uint32_t v) { std::memcpy(t.teb_page.data() + off, &v, 4); };
+    put(0x00u, 0xFFFFFFFFu);           // NtTib.ExceptionList: no SEH frame yet
+    put(0x04u, stack_base + stack_sz); // NtTib.StackBase
+    put(0x08u, stack_base);            // NtTib.StackLimit
+    put(0x24u, t.tid);                 // ClientId.UniqueThread
+    put(0x34u, 0u);                    // LastErrorValue
+    std::memset(t.teb_page.data() + kTebTlsSlots, 0, 64u * 4u);
+    // Implicit TLS: a fresh copy of the template block behind a one-entry pointer array.
+    const uint32_t tls_array = GuestAlloc(16u);
+    const uint32_t tls_block = GuestAlloc(tls_block_size_);
+    if (tls_array && tls_block) {
+        if (!tls_template_.empty()) WriteGuestBytes(tls_block, tls_template_.data(), tls_template_.size());
+        WriteGuestU32(tls_array, tls_block);
+        put(0x2Cu, tls_array);         // ThreadLocalStoragePointer
+    }
+    if (TraceThreads()) std::fprintf(stderr, "[thread] create tid=%u start=0x%08x param=0x%08x flags=0x%x by tid=%u\n", t.tid, start_va, param, creation_flags, CurrentThreadId());
+    threads_.push_back(t);
+    out_tid = t.tid;
+    return t.handle;
+}
+
+uint32_t X86HybridExecutor::ResumeGuestThread(uint32_t handle) {
+    if (handle == 0xFFFFFFFEu) handle = CurrentThreadHandle();
+    for (auto& t : threads_) {
+        if (t.handle == handle) {
+            const uint32_t prev = t.suspend_count;
+            if (t.suspend_count > 0) --t.suspend_count;
+            t.suspended = t.suspend_count > 0;
+            if (TraceThreads()) std::fprintf(stderr, "[thread] resume tid=%u count=%u->%u\n", t.tid, prev, t.suspend_count);
+            return prev;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+uint32_t X86HybridExecutor::SuspendGuestThread(uint32_t handle) {
+    if (handle == 0xFFFFFFFEu) handle = CurrentThreadHandle();
+    for (auto& t : threads_) {
+        if (t.handle == handle) {
+            const uint32_t prev = t.suspend_count;
+            if (!t.finished) ++t.suspend_count;
+            t.suspended = t.suspend_count > 0;
+            if (TraceThreads()) std::fprintf(stderr, "[thread] suspend tid=%u count=%u->%u\n", t.tid, prev, t.suspend_count);
+            // Suspending yourself takes effect at once.
+            if (&t == &threads_[current_thread_idx_] && t.suspended) RequestYield();
+            return prev;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+bool X86HybridExecutor::TerminateGuestThread(uint32_t handle, uint32_t exit_code) {
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        GuestThread& t = threads_[i];
+        if (t.handle != handle) continue;
+        if (TraceThreads()) std::fprintf(stderr, "[thread] terminate tid=%u code=%u by tid=%u\n", t.tid, exit_code, CurrentThreadId());
+        if (!t.finished) {
+            t.finished = true;
+            t.exit_code = exit_code;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint32_t X86HybridExecutor::CurrentThreadHandle() const {
+    return (current_thread_idx_ < threads_.size()) ? threads_[current_thread_idx_].handle : 0x31Fu;
+}
+
+uint32_t X86HybridExecutor::ThreadExitCode(uint32_t handle) const {
+    for (const auto& t : threads_) {
+        if (t.handle == handle) return t.exit_code;
+    }
+    return 0;
+}
+
+int X86HybridExecutor::ThreadHandleState(uint32_t handle) const {
+    for (const auto& t : threads_) {
+        if (t.handle == handle) return t.finished ? 1 : 0;
+    }
+    return -1;
+}
+
+void X86HybridExecutor::RequestYield() {
+    yield_requested_ = true;
+}
+
+uint32_t X86HybridExecutor::CurrentThreadId() const {
+    return (current_thread_idx_ < threads_.size()) ? threads_[current_thread_idx_].tid : 1001u;
+}
+
+HybridRunResult X86HybridExecutor::RunFromEntry(uint64_t max_steps) {
+    HybridRunResult res = RunFromEntryImpl(max_steps);
+    // Every failure reports where execution came from: a fault at a bad EIP usually means
+    // the previous instruction (a jump, call or ret) went to the wrong place.
+    if (!res.error.empty() && res.error.find("last EIPs") == std::string::npos && recent_idx_ > 0) {
+        std::ostringstream oss;
+        oss << " [last EIPs:";
+        for (size_t i = 0; i < 8 && i < recent_idx_; ++i) {
+            const size_t k = (recent_idx_ - 1 - i) & 15u;
+            oss << " 0x" << std::hex << recent_eips_[k] << "(eax=" << recent_eax_[k] << ")";
+        }
+        oss << "]";
+        res.error += oss.str();
+    }
+    return res;
+}
+
+HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
+    HybridRunResult res;
+    if (!pe_) {
+        res.error = "No PE loaded";
+        return res;
+    }
+
+    threads_.clear();
+    current_thread_idx_ = 0;
+    yield_requested_ = false;
+    next_tid_ = 1002u;
+
+    GuestThread main_thread;
+    main_thread.tid = 1001u;
+    main_thread.handle = 0x31Fu;
+    main_thread.cpu.eip = pe_->EntryPointVa();
+    main_thread.cpu.regs[4] = guest_base_ + static_cast<uint32_t>(memory_.size()) - 0x00100000u; // esp
+    Push32(main_thread.cpu, kReturnSentinel);
+    threads_.push_back(main_thread);
+
+    HybridCpuState cpu = threads_[0].cpu;
+
+    // Cooperative scheduler on the virtual clock. Sleeping threads (wake_us in the future) are
+    // skipped. Time advances with executed steps; it jumps only when no live thread can make
+    // progress (all asleep, or a full round of slices that only retried blocked waits), and then
+    // to the earliest wake-up or wait timeout, as an idle Windows CPU would.
+    auto switch_to_next_thread = [&](uint64_t step) {
+        yield_requested_ = false;
+        current_step_ = step;
+        const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
+        if (!slice_blocked_ && current_thread_idx_ < threads_.size())
+            threads_[current_thread_idx_].block_deadline_us = UINT64_MAX; // not waiting any more
+        slice_blocked_ = false;
+        idle_slices_ = did_work ? 0 : idle_slices_ + 1;
+        const size_t n = threads_.size();
+        auto live = [&](size_t i) { return !threads_[i].finished && !threads_[i].suspended; };
+        uint64_t now = PeekVirtualMicros();
+        size_t awake = 0;
+        bool just_woke = false; // a sleeper whose time came has not run yet
+        uint64_t next_event = UINT64_MAX;
+        for (size_t i = 0; i < n; ++i) {
+            if (!live(i)) continue;
+            if (threads_[i].wake_us > now) next_event = std::min(next_event, threads_[i].wake_us);
+            else {
+                ++awake;
+                if (threads_[i].wake_us != 0) just_woke = true;
+                next_event = std::min(next_event, threads_[i].block_deadline_us);
+            }
+        }
+        if (!just_woke && (awake == 0 || idle_slices_ >= awake)) { // the virtual CPU is idle
+            if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
+            if (next_event > now) clock_offset_us_ += next_event - now;
+            now = PeekVirtualMicros();
+            idle_slices_ = 0;
+        }
+        for (size_t offset = 1; offset <= n; ++offset) {
+            const size_t idx = (current_thread_idx_ + offset) % n;
+            if (!live(idx) || threads_[idx].wake_us > now) continue;
+            threads_[idx].wake_us = 0;
+            if (idx != current_thread_idx_) {
+                GuestThread& from = threads_[current_thread_idx_];
+                from.cpu = cpu;
+                from.teb_page.assign(teb_peb_mem_.begin(), teb_peb_mem_.begin() + kTebPageSize);
+                from.last_error = GetLastError();
+                current_thread_idx_ = idx;
+                GuestThread& to = threads_[idx];
+                cpu = to.cpu;
+                if (to.teb_page.size() == kTebPageSize) {
+                    std::memcpy(teb_peb_mem_.data(), to.teb_page.data(), kTebPageSize);
+                }
+                WriteGuestU32(kTebBase + 0x24u, to.tid);
+                SetLastError(to.last_error);
+            }
+            slice_start_step_ = step;
+            return;
+        }
+        slice_start_step_ = step;
+    };
+
+    auto read8 = [&](uint32_t va, uint8_t& out) -> bool { return ReadGuestBytes(va, &out, 1); };
+    auto read32 = [&](uint32_t va, uint32_t& out) -> bool { return ReadGuestU32(va, out); };
+
+    recent_idx_ = 0;
+    current_step_ = 0;
+    active_cpu_ = &cpu;
+    clock_offset_us_ = 0;
+    last_clock_us_ = 0;
+    if (const char* ww = std::getenv("MACKY_WATCH_WRITE")) watch_write_va_ = static_cast<uint32_t>(std::strtoul(ww, nullptr, 0));
+    std::vector<std::string> recent_imports;
+
+    auto record_import = [&](const std::string& fn, uint32_t ret_eax) {
+        std::ostringstream s;
+        s << fn << "=0x" << std::hex << ret_eax;
+        recent_imports.push_back(s.str());
+        if (recent_imports.size() > 8) {
+            recent_imports.erase(recent_imports.begin());
+        }
+    };
+
+    // MACKY_TRACE_EIP=0xADDR[,0xADDR...] prints registers and the top of the stack each
+    // time execution reaches one of those guest addresses (debugging aid, off by default).
+    std::unordered_set<uint32_t> trace_eips;
+    // MACKY_TRACE_FROM=step MACKY_TRACE_COUNT=n prints every instruction (registers and code bytes)
+    // in that step window, to follow short paths whose addresses are not known in advance.
+    uint64_t trace_from = 0, trace_count = 0;
+    if (const char* tf = std::getenv("MACKY_TRACE_FROM")) trace_from = std::strtoull(tf, nullptr, 0);
+    if (const char* tc = std::getenv("MACKY_TRACE_COUNT")) trace_count = std::strtoull(tc, nullptr, 0);
+    if (const char* te = std::getenv("MACKY_TRACE_EIP")) {
+        std::string list(te);
+        size_t pos = 0;
+        while (pos < list.size()) {
+            size_t comma = list.find(',', pos);
+            if (comma == std::string::npos) comma = list.size();
+            trace_eips.insert(static_cast<uint32_t>(std::strtoul(list.substr(pos, comma - pos).c_str(), nullptr, 0)));
+            pos = comma + 1;
+        }
+    }
+
+    // MACKY_OPSTAT=lo:hi counts the opcodes executed with EIP in [lo, hi) and prints them at exit
+    // (prefixes kept, plus the ModRM reg field for group opcodes), to see what a code region uses.
+    struct OpStat {
+        uint32_t lo = 0, hi = 0;
+        std::map<std::string, uint64_t> counts;
+        ~OpStat() {
+            if (!hi) return;
+            std::vector<std::pair<uint64_t, std::string>> v;
+            for (auto& [k, n] : counts) v.push_back({n, k});
+            std::sort(v.rbegin(), v.rend());
+            std::fprintf(stderr, "[opstat] %zu distinct opcodes in [0x%x, 0x%x)\n", v.size(), lo, hi);
+            for (auto& [n, k] : v) std::fprintf(stderr, "[opstat] %-14s %llu\n", k.c_str(), static_cast<unsigned long long>(n));
+        }
+    };
+    static OpStat opstat;
+    if (const char* os = std::getenv("MACKY_OPSTAT"); os && !opstat.hi) {
+        opstat.lo = static_cast<uint32_t>(std::strtoul(os, nullptr, 0));
+        if (const char* c = std::strchr(os, ':')) opstat.hi = static_cast<uint32_t>(std::strtoul(c + 1, nullptr, 0));
+    }
+
+    // MACKY_COVERAGE=dir records which code the game really runs, for the ARM64 recompiler:
+    //   dir/exec.bin   one bit per image byte, set where an instruction started (OR-merged across runs)
+    //   dir/edges.txt  "kind from to" for every non-sequential arrival: call, icall (indirect call),
+    //                  ijmp (indirect jump), ret, br (direct jump / jcc). Indirect targets are what
+    //                  static analysis cannot find on its own.
+    struct Coverage {
+        std::string dir;
+        uint32_t base = 0, size = 0;
+        std::vector<uint8_t> bits;
+        std::set<std::tuple<uint8_t, uint32_t, uint32_t>> edges;
+        std::unordered_map<uint32_t, uint32_t> prev_eip; // per thread
+        static const char* Kind(uint8_t k) {
+            static const char* n[] = {"br", "call", "icall", "ijmp", "ret"};
+            return n[k < 5 ? k : 0];
+        }
+        void Load() {
+            std::ifstream in(fs::path(dir) / "exec.bin", std::ios::binary);
+            std::vector<uint8_t> old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (old.size() == bits.size()) bits = std::move(old);
+            std::ifstream e(fs::path(dir) / "edges.txt");
+            std::string k; uint32_t f = 0, to = 0;
+            while (e >> k >> std::hex >> f >> to >> std::dec) {
+                for (uint8_t i = 0; i < 5; ++i) if (k == Kind(i)) edges.insert({i, f, to});
+            }
+        }
+        ~Coverage() {
+            if (dir.empty()) return;
+            std::error_code ec;
+            fs::create_directories(dir, ec);
+            std::ofstream b(fs::path(dir) / "exec.bin", std::ios::binary);
+            b.write(reinterpret_cast<const char*>(bits.data()), static_cast<std::streamsize>(bits.size()));
+            std::ofstream e(fs::path(dir) / "edges.txt");
+            for (auto& [k, f, to] : edges) e << Kind(k) << std::hex << " " << f << " " << to << std::dec << "\n";
+            uint64_t n = 0;
+            for (uint8_t v : bits) n += static_cast<uint64_t>(__builtin_popcount(v));
+            std::fprintf(stderr, "[coverage] %llu instruction addresses, %zu edges -> %s\n", static_cast<unsigned long long>(n), edges.size(), dir.c_str());
+        }
+    };
+    static Coverage coverage;
+    if (const char* cd = std::getenv("MACKY_COVERAGE"); cd && coverage.dir.empty() && pe_) {
+        coverage.dir = cd;
+        coverage.base = pe_->ImageBase();
+        coverage.size = pe_->SizeOfImage();
+        coverage.bits.assign((coverage.size + 7u) / 8u, 0);
+        coverage.Load();
+    }
+
+    for (uint64_t step = 0; step < max_steps; ++step) {
+        if (!coverage.dir.empty()) {
+            const uint32_t off = cpu.eip - coverage.base;
+            const uint32_t tid = CurrentThreadId();
+            uint32_t& prev = coverage.prev_eip[tid];
+            if (off < coverage.size) {
+                coverage.bits[off >> 3] |= static_cast<uint8_t>(1u << (off & 7u));
+                const uint32_t poff = prev - coverage.base;
+                if (poff < coverage.size && (cpu.eip <= prev || cpu.eip - prev > 15u)) {
+                    uint8_t pb[3]{};
+                    ReadGuestBytes(prev, pb, sizeof(pb));
+                    size_t i = (pb[0] == 0x3E || pb[0] == 0x2E || pb[0] == 0xF2 || pb[0] == 0xF3) ? 1 : 0;
+                    uint8_t kind = 0;
+                    if (pb[i] == 0xE8) kind = 1;
+                    else if (pb[i] == 0xFF) {
+                        const uint8_t r = (pb[i + 1] >> 3) & 7u;
+                        kind = (r == 2 || r == 3) ? 2 : (r == 4 || r == 5) ? 3 : 0;
+                    } else if (pb[i] == 0xC3 || pb[i] == 0xC2) kind = 4;
+                    coverage.edges.insert({kind, prev, cpu.eip});
+                }
+            }
+            prev = cpu.eip;
+        }
+        if (opstat.hi && cpu.eip >= opstat.lo && cpu.eip < opstat.hi) {
+            uint8_t b[6]{};
+            ReadGuestBytes(cpu.eip, b, sizeof(b));
+            std::string key;
+            char hex[8];
+            size_t i = 0;
+            while (i < 4 && (b[i] == 0x66 || b[i] == 0x67 || b[i] == 0xF2 || b[i] == 0xF3 || b[i] == 0xF0 ||
+                             b[i] == 0x2E || b[i] == 0x36 || b[i] == 0x3E || b[i] == 0x26 || b[i] == 0x64 || b[i] == 0x65)) {
+                std::snprintf(hex, sizeof(hex), "%02x ", b[i]); key += hex; ++i;
+            }
+            std::snprintf(hex, sizeof(hex), "%02x", b[i]); key += hex;
+            uint8_t op = b[i];
+            if (op == 0x0F && i + 1 < sizeof(b)) { std::snprintf(hex, sizeof(hex), " %02x", b[i + 1]); key += hex; op = b[i + 1]; ++i; }
+            const bool group = key.find("0f") == std::string::npos &&
+                (op == 0x80 || op == 0x81 || op == 0x83 || op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 ||
+                 op == 0xD3 || op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF || (op >= 0xD8 && op <= 0xDF));
+            const bool group0f = key.find("0f") != std::string::npos && (op == 0xBA || op == 0xC7 || op == 0x71 || op == 0x72 || op == 0x73);
+            if ((group || group0f) && i + 1 < sizeof(b)) { std::snprintf(hex, sizeof(hex), "/%u", (b[i + 1] >> 3) & 7); key += hex; }
+            ++opstat.counts[key];
+        }
+        if (trace_count && step >= trace_from && step < trace_from + trace_count) {
+            uint8_t cb[8] = {};
+            ReadGuestBytes(cpu.eip, cb, sizeof(cb));
+            std::fprintf(stderr, "[step] %llu eip=%08x eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x | %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                         static_cast<unsigned long long>(step), cpu.eip, cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3], cpu.regs[4],
+                         cpu.regs[5], cpu.regs[6], cpu.regs[7], cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]);
+        }
+        if (!trace_eips.empty() && trace_eips.count(cpu.eip)) {
+            uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            ReadGuestU32(cpu.regs[4], s0); ReadGuestU32(cpu.regs[4] + 4, s1); ReadGuestU32(cpu.regs[4] + 8, s2); ReadGuestU32(cpu.regs[4] + 12, s3);
+            std::fprintf(stderr, "[trace] tid=%u step=%llu ", CurrentThreadId(), static_cast<unsigned long long>(step));
+            std::fprintf(stderr, "[trace] eip=0x%08x eax=%08x ecx=%08x edx=%08x ebx=%08x esp=%08x ebp=%08x esi=%08x edi=%08x zf=%d cf=%d sf=%d of=%d [esp]=%08x %08x %08x %08x\n",
+                         cpu.eip, cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3], cpu.regs[4], cpu.regs[5], cpu.regs[6], cpu.regs[7],
+                         cpu.zf, cpu.cf, cpu.sf, cpu.of, s0, s1, s2, s3);
+            uint8_t code[8]{};
+            ReadGuestBytes(cpu.eip, code, sizeof(code));
+            std::fprintf(stderr, "  [code] %02x %02x %02x %02x %02x %02x %02x %02x\n", code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
+            {
+                std::fprintf(stderr, "  [args]");
+                for (uint32_t k = 1; k <= 8; ++k) {
+                    uint32_t a = 0;
+                    ReadGuestU32(cpu.regs[4] + k * 4u, a);
+                    std::fprintf(stderr, " %08x", a);
+                }
+                std::fprintf(stderr, "\n");
+                for (uint32_t k = 1; k <= 8; ++k) {
+                    uint32_t a = 0;
+                    uint8_t bytes[16];
+                    if (!ReadGuestU32(cpu.regs[4] + k * 4u, a) || a < kNullGuardEnd || !ReadGuestBytes(a, bytes, 16)) continue;
+                    std::fprintf(stderr, "  [arg%u*]", k);
+                    for (uint8_t bb : bytes) std::fprintf(stderr, " %02x", bb);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            if (const char* fl = std::getenv("MACKY_TRACE_LOCALS")) { // N: dump the N dwords below ebp
+                const uint32_t n = std::min<uint32_t>(64u, static_cast<uint32_t>(std::strtoul(fl, nullptr, 0)));
+                std::fprintf(stderr, "  [locals]");
+                for (uint32_t k = n; k >= 1; --k) {
+                    uint32_t v = 0; ReadGuestU32(cpu.regs[5] - 4u * k, v);
+                    std::fprintf(stderr, " -%x=%08x", 4u * k, v);
+                }
+                std::fprintf(stderr, "\n");
+            }
+            if (const char* nz = std::getenv("MACKY_TRACE_NZ")) { // "k:bytes": count non-zero bytes at argument k
+                const uint32_t k = static_cast<uint32_t>(std::strtoul(nz, nullptr, 0));
+                const char* colon = std::strchr(nz, ':');
+                const uint32_t n = colon ? static_cast<uint32_t>(std::strtoul(colon + 1, nullptr, 0)) : 0;
+                uint32_t a = 0;
+                if (ReadGuestU32(cpu.regs[4] + k * 4u, a) && n && n < (64u << 20)) {
+                    std::vector<uint8_t> buf(n);
+                    if (ReadGuestBytes(a, buf.data(), n)) {
+                        size_t cnt = 0, first = n;
+                        for (size_t i = 0; i < n; ++i) if (buf[i]) { ++cnt; if (first == n) first = i; }
+                        std::fprintf(stderr, "  [nz] arg%u=0x%08x %zu/%u non-zero, first at %zu\n", k, a, cnt, n, first);
+                        // MACKY_TRACE_DUMP_DIR: also write those bytes to <dir>/trace_<step>.bin.
+                        if (const char* dir = std::getenv("MACKY_TRACE_DUMP_DIR")) {
+                            const std::string path = std::string(dir) + "/trace_" + std::to_string(step) + ".bin";
+                            if (FILE* out = std::fopen(path.c_str(), "wb")) {
+                                std::fwrite(buf.data(), 1, n, out);
+                                std::fclose(out);
+                            }
+                        }
+                    }
+                }
+            }
+            {
+                std::fprintf(stderr, "  [frames]");
+                uint32_t fp = cpu.regs[5];
+                for (int f = 0; f < 10 && fp; ++f) {
+                    uint32_t next = 0, ret = 0;
+                    if (!ReadGuestU32(fp, next) || !ReadGuestU32(fp + 4u, ret)) break;
+                    std::fprintf(stderr, " 0x%08x", ret);
+                    if (next <= fp) break;
+                    fp = next;
+                }
+                std::fprintf(stderr, "\n");
+            }
+            // Stack arguments that point at text, directly or through one pointer (string views).
+            for (uint32_t arg : {s1, s2, s3}) {
+                for (int depth = 0; depth < 2 && arg >= kNullGuardEnd; ++depth) {
+                    const std::string str = ReadGuestCString(arg, 96);
+                    const bool printable = str.size() >= 3 && std::all_of(str.begin(), str.end(), [](char c) { return c >= 0x20 && c < 0x7f; });
+                    if (printable) { std::fprintf(stderr, "  [str] 0x%08x%s \"%s\"\n", arg, depth ? " (via ptr)" : "", str.c_str()); break; }
+                    if (!ReadGuestU32(arg, arg)) break;
+                }
+            }
+        }
+        if ((step & 0x3FFFFull) == 0 && Profiler().on) {
+            SamplingProfiler& prof = Profiler();
+            const uint32_t tid = CurrentThreadId();
+            ++prof.total;
+            ++prof.by_tid[tid];
+            ++prof.by_eip[(static_cast<uint64_t>(tid) << 32) | cpu.eip];
+            char buf[160];
+            uint32_t top_of_stack = 0;
+            ReadGuestU32(cpu.regs[4], top_of_stack); // the return address inside a frameless leaf
+            int len = std::snprintf(buf, sizeof(buf), "tid=%u 0x%08x [esp]=0x%08x", tid, cpu.eip, top_of_stack);
+            uint32_t fp = cpu.regs[5];
+            for (int f = 0; f < 3 && fp != 0 && len < 140; ++f) {
+                uint32_t next_fp = 0, ret_va = 0;
+                if (!ReadGuestU32(fp, next_fp) || !ReadGuestU32(fp + 4u, ret_va)) break;
+                len += std::snprintf(buf + len, sizeof(buf) - len, " <- 0x%08x", ret_va);
+                if (next_fp <= fp) break;
+                fp = next_fp;
+            }
+            ++prof.by_chain[buf];
+        }
+        if (step > 0 && (step & 0x1FFFFFFull) == 0) {
+            std::fprintf(stderr, "[x86 progress] step=%.1fM t=%.3fs tid=%u eip=0x%08x last_import=%s\n",
+                         static_cast<double>(step) / 1000000.0, static_cast<double>(PeekVirtualMicros()) / 1e6,
+                         CurrentThreadId(),
+                         cpu.eip,
+                         recent_imports.empty() ? "-" : recent_imports.back().c_str());
+        }
+        if (cpu.eip == kReturnSentinel) {
+            if (current_thread_idx_ == 0) {
+                res.halted_cleanly = true;
+                res.exit_eax = cpu.regs[0];
+                res.steps_executed = step;
+                res.decrypted_code_detected = text_modified_;
+                if (text_modified_) {
+                    res.cache_written = WriteStaticCacheIfDecrypted(*pe_, res);
+                }
+                return res;
+            }
+            threads_[current_thread_idx_].finished = true;
+            threads_[current_thread_idx_].exit_code = cpu.regs[0]; // start routine's return value / ExitThread code
+            if (TraceThreads()) std::fprintf(stderr, "[thread] exit tid=%u code=%u\n", threads_[current_thread_idx_].tid, cpu.regs[0]);
+            switch_to_next_thread(step);
+            continue;
+        }
+
+        if (yield_requested_ || (step > 0 && (step & 4095u) == 0)) {
+            switch_to_next_thread(step);
+        }
+
+        recent_eips_[recent_idx_ & 15u] = cpu.eip;
+        recent_eax_[recent_idx_ & 15u] = cpu.regs[0];
+        ++recent_idx_;
+
+        // Check if jumped to a wrapped IAT trampoline directly (tail-call jmp [iat])
+        auto tramp_it = trampoline_to_func_.find(cpu.eip);
+        if (tramp_it != trampoline_to_func_.end()) {
+            uint32_t ret_va = 0;
+            current_step_ = step;
+            const uint32_t esp_before = cpu.regs[4];
+            if (!Pop32(cpu, ret_va) || (import_return_va_ = ret_va, !DispatchWrappedImport(tramp_it->second, cpu))) {
+                res.steps_executed = step;
+                res.error = "Failed wrapped import dispatch: " + tramp_it->second;
+                return res;
+            }
+            if (import_retry_requested_) { // blocked: undo the call, stay on the trampoline
+                import_retry_requested_ = false;
+                cpu.regs[4] = esp_before;
+                continue;
+            }
+            record_import(tramp_it->second, cpu.regs[0]);
+            if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, ret_va);
+            continue;
+        }
+
+        uint8_t op = 0;
+        if (!read8(cpu.eip, op)) {
+            std::ostringstream oss;
+            oss << "Invalid EIP read at 0x" << std::hex << cpu.eip << " [bt:";
+            uint32_t fp = cpu.regs[5];
+            for (int f = 0; f < 6 && fp != 0; ++f) {
+                uint32_t next_fp = 0, ret_va = 0;
+                if (!ReadGuestU32(fp, next_fp) || !ReadGuestU32(fp + 4u, ret_va)) break;
+                oss << (f == 0 ? " 0x" : ", 0x") << ret_va;
+                if (next_fp <= fp) break;
+                fp = next_fp;
+            }
+            oss << "]";
+            res.steps_executed = step;
+            res.error = oss.str();
+            return res;
+        }
+
+        uint32_t seg_base = 0;
+        while (op == 0x64 || op == 0xF0 || op == 0x3E || op == 0x2E || op == 0x26 || op == 0x36 || op == 0x65) {
+            if (op == 0x64) seg_base = kTebBase;
+            cpu.eip += 1;
+            if (!read8(cpu.eip, op)) {
+                res.steps_executed = step;
+                res.error = "Invalid EIP after prefix";
+                return res;
+            }
+        }
+
+        if (op == 0xA1) { // MOV eax, [moffs32] (e.g. fs:[0x30])
+            uint32_t addr = 0;
+            read32(cpu.eip + 1, addr);
+            if (!ReadGuestU32(seg_base + addr, cpu.regs[0])) {
+                res.steps_executed = step;
+                res.error = "Read fault in MOV eax, [moffs32]";
+                return res;
+            }
+            cpu.eip += 5;
+            continue;
+        } else if (op == 0xA0) { // MOV al, [moffs32]
+            uint32_t addr = 0;
+            read32(cpu.eip + 1, addr);
+            uint8_t b = 0;
+            if (!ReadGuestBytes(seg_base + addr, &b, 1)) {
+                res.steps_executed = step;
+                std::ostringstream oss;
+                oss << "Read fault in MOV al, [moffs32] at EIP=0x" << std::hex << cpu.eip << " EA=0x" << (seg_base + addr)
+                    << " seg_base=0x" << seg_base;
+                res.error = oss.str();
+                return res;
+            }
+            cpu.regs[0] = (cpu.regs[0] & 0xFFFFFF00u) | b;
+            cpu.eip += 5;
+            continue;
+        } else if (op == 0xA2) { // MOV [moffs32], al
+            uint32_t addr = 0;
+            read32(cpu.eip + 1, addr);
+            uint8_t b = static_cast<uint8_t>(cpu.regs[0] & 0xFFu);
+            WriteGuestBytes(seg_base + addr, &b, 1);
+            cpu.eip += 5;
+            continue;
+        } else if (op == 0xA3) { // MOV [moffs32], eax
+            uint32_t addr = 0;
+            read32(cpu.eip + 1, addr);
+            WriteGuestU32(seg_base + addr, cpu.regs[0]);
+            cpu.eip += 5;
+            continue;
+        }
+
+        if (false) {
+        } else if (op == 0x90) { // NOP
+            cpu.eip += 1;
+        } else if (op == 0xFC) { // CLD
+            cpu.df = false;
+            cpu.eip += 1;
+        } else if (op == 0xFD) { // STD
+            cpu.df = true;
+            cpu.eip += 1;
+        } else if (op == 0xF8) { // CLC
+            cpu.cf = false;
+            cpu.eip += 1;
+        } else if (op == 0xF9) { // STC
+            cpu.cf = true;
+            cpu.eip += 1;
+        } else if (op == 0xF5) { // CMC
+            cpu.cf = !cpu.cf;
+            cpu.eip += 1;
+        } else if (op == 0x06 || op == 0x0E || op == 0x16 || op == 0x1E) { // PUSH ES/CS/SS/DS
+            Push32(cpu, (op == 0x0E) ? 0x1Bu : 0x23u);
+            cpu.eip += 1;
+        } else if (op == 0x07 || op == 0x17 || op == 0x1F) { // POP ES/SS/DS
+            uint32_t seg_val = 0;
+            if (!Pop32(cpu, seg_val)) { res.steps_executed = step; res.error = "Stack underflow on POP seg"; return res; }
+            cpu.eip += 1;
+        } else if (op >= 0x91 && op <= 0x97) { // XCHG eax, r32
+            std::swap(cpu.regs[0], cpu.regs[op - 0x90]);
+            cpu.eip += 1;
+        } else if (op == 0x98) { // CWDE
+            cpu.regs[0] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(cpu.regs[0] & 0xFFFFu)));
+            cpu.eip += 1;
+        } else if (op == 0x99) { // CDQ
+            cpu.regs[2] = (cpu.regs[0] & 0x80000000u) ? 0xFFFFFFFFu : 0u;
+            cpu.eip += 1;
+        } else if (op == 0x86 || op == 0x87) { // XCHG r/m, r
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed XCHG"; return res; }
+            if (op == 0x87) {
+                uint32_t rm_v = 0;
+                if (m.is_reg) rm_v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(seg_base + m.ea, rm_v)) { res.steps_executed = step; res.error = "Read fault 0x87"; return res; }
+                uint32_t r_v = cpu.regs[m.reg];
+                cpu.regs[m.reg] = rm_v;
+                if (m.is_reg) cpu.regs[m.rm_reg] = r_v; else WriteGuestU32(seg_base + m.ea, r_v);
+            } else {
+                uint8_t rm_v = 0;
+                if (m.is_reg) rm_v = ReadReg8(cpu, m.rm_reg);
+                else if (!ReadGuestBytes(seg_base + m.ea, &rm_v, 1)) { res.steps_executed = step; res.error = "Read fault 0x86"; return res; }
+                uint8_t r_v = ReadReg8(cpu, m.reg);
+                WriteReg8(cpu, m.reg, rm_v);
+                if (m.is_reg) WriteReg8(cpu, m.rm_reg, r_v); else WriteGuestBytes(seg_base + m.ea, &r_v, 1);
+            }
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0xF3 || op == 0xF2) { // REP / REPE / REPNE prefix
+            const bool is_repne = (op == 0xF2);
+            uint8_t op2 = 0;
+            read8(cpu.eip + 1, op2);
+            uint32_t count = cpu.regs[1]; // ecx
+            const int32_t dir = cpu.df ? -1 : 1;
+            if (op2 == 0xA4) { // rep movsb
+                while (count > 0) {
+                    uint8_t b = 0;
+                    if (!ReadGuestBytes(cpu.regs[6], &b, 1)) break;
+                    WriteGuestBytes(cpu.regs[7], &b, 1);
+                    cpu.regs[6] += dir; cpu.regs[7] += dir; --count;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xA5) { // rep movsd
+                while (count > 0) {
+                    uint32_t d = 0;
+                    if (!ReadGuestU32(cpu.regs[6], d)) break;
+                    WriteGuestU32(cpu.regs[7], d);
+                    cpu.regs[6] += dir * 4; cpu.regs[7] += dir * 4; --count;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xAA) { // rep stosb
+                uint8_t al = static_cast<uint8_t>(cpu.regs[0] & 0xFFu);
+                while (count > 0) {
+                    WriteGuestBytes(cpu.regs[7], &al, 1);
+                    cpu.regs[7] += dir; --count;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xAB) { // rep stosd
+                while (count > 0) {
+                    WriteGuestU32(cpu.regs[7], cpu.regs[0]);
+                    cpu.regs[7] += dir * 4; --count;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xAE) { // repe/repne scasb
+                uint8_t al = static_cast<uint8_t>(cpu.regs[0] & 0xFFu);
+                while (count > 0) {
+                    uint8_t mem_b = 0;
+                    if (!ReadGuestBytes(cpu.regs[7], &mem_b, 1)) break;
+                    cpu.regs[7] += dir; --count;
+                    uint8_t r = static_cast<uint8_t>(al - mem_b);
+                    cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x80u) != 0; cpu.cf = (al < mem_b);
+                    if (is_repne ? cpu.zf : !cpu.zf) break;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xAF) { // repe/repne scasd
+                while (count > 0) {
+                    uint32_t mem_d = 0;
+                    if (!ReadGuestU32(cpu.regs[7], mem_d)) break;
+                    cpu.regs[7] += dir * 4; --count;
+                    UpdateFlagsSub32(cpu, cpu.regs[0], mem_d, cpu.regs[0] - mem_d);
+                    if (is_repne ? cpu.zf : !cpu.zf) break;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xA6) { // repe/repne cmpsb
+                while (count > 0) {
+                    uint8_t a = 0, b = 0;
+                    if (!ReadGuestBytes(cpu.regs[6], &a, 1) || !ReadGuestBytes(cpu.regs[7], &b, 1)) break;
+                    cpu.regs[6] += dir; cpu.regs[7] += dir; --count;
+                    uint8_t r = static_cast<uint8_t>(a - b);
+                    cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x80u) != 0; cpu.cf = (a < b);
+                    cpu.of = (((a ^ b) & (a ^ r)) & 0x80u) != 0;
+                    cpu.af = ((a ^ b ^ r) & 0x10u) != 0;
+                    if (is_repne ? cpu.zf : !cpu.zf) break;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0xA7) { // repe/repne cmpsd
+                while (count > 0) {
+                    uint32_t a = 0, b = 0;
+                    if (!ReadGuestU32(cpu.regs[6], a) || !ReadGuestU32(cpu.regs[7], b)) break;
+                    cpu.regs[6] += dir * 4; cpu.regs[7] += dir * 4; --count;
+                    UpdateFlagsSub32(cpu, a, b, a - b);
+                    if (is_repne ? cpu.zf : !cpu.zf) break;
+                }
+                cpu.regs[1] = count; cpu.eip += 2;
+            } else if (op2 == 0x90) { // pause (F3 90)
+                cpu.eip += 2;
+            } else if (!is_repne && op2 == 0x0F) { // F3 0F SSE/SSE2 (movdqu, movss, movq)
+                uint8_t op3 = 0;
+                read8(cpu.eip + 2, op3);
+                auto m = DecodeModRm(cpu.eip + 3, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0xF3 0x0F"; return res; }
+                if (op3 == 0x6F) { // movdqu xmm, xmm/m128
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x7F) { // movdqu xmm/m128, xmm
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 16);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x10) { // movss xmm, xmm/m32
+                    if (m.is_reg) {
+                        std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 4);
+                    } else {
+                        std::memset(cpu.xmm[m.reg], 0, 16);
+                        ReadGuestBytes(m.ea, cpu.xmm[m.reg], 4);
+                    }
+                } else if (op3 == 0x11) { // movss xmm/m32, xmm
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 4);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 4);
+                } else if (op3 == 0x7E) { // movq xmm, xmm/m64
+                    uint8_t tmp[8]{};
+                    if (m.is_reg) std::memcpy(tmp, cpu.xmm[m.rm_reg], 8);
+                    else ReadGuestBytes(m.ea, tmp, 8);
+                    std::memset(cpu.xmm[m.reg], 0, 16);
+                    std::memcpy(cpu.xmm[m.reg], tmp, 8);
+                } else if (op3 == 0x2A || op3 == 0x2C || op3 == 0x2D || op3 == 0x51 ||
+                           op3 == 0x58 || op3 == 0x59 || op3 == 0x5A || op3 == 0x5C || op3 == 0x5D || op3 == 0x5E || op3 == 0x5F) {
+                    if (op3 == 0x2A) { // cvtsi2ss xmm, r/m32
+                        uint32_t iv = 0;
+                        if (m.is_reg) iv = cpu.regs[m.rm_reg]; else ReadGuestU32(m.ea, iv);
+                        float f = static_cast<float>(static_cast<int32_t>(iv));
+                        std::memcpy(cpu.xmm[m.reg], &f, 4);
+                    } else if (op3 == 0x2C || op3 == 0x2D) { // cvttss2si / cvtss2si r32, xmm/m32
+                        float f = 0.0f;
+                        if (m.is_reg) std::memcpy(&f, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(m.ea, &f, 4);
+                        cpu.regs[m.reg] = static_cast<uint32_t>(op3 == 0x2C ? static_cast<int32_t>(std::trunc(f)) : static_cast<int32_t>(std::llrint(f)));
+                    } else if (op3 == 0x5A) { // cvtss2sd xmm, xmm/m32
+                        float f = 0.0f;
+                        if (m.is_reg) std::memcpy(&f, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(m.ea, &f, 4);
+                        double d = static_cast<double>(f);
+                        std::memcpy(cpu.xmm[m.reg], &d, 8);
+                    } else {
+                        float a = 0.0f, b = 0.0f;
+                        std::memcpy(&a, cpu.xmm[m.reg], 4);
+                        if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(m.ea, &b, 4);
+                        a = SseArith<float>(op3, a, b);
+                        std::memcpy(cpu.xmm[m.reg], &a, 4);
+                    }
+                } else if (op3 == 0xE6) { // cvtdq2pd xmm, xmm/m64
+                    int32_t iv[2]{};
+                    if (m.is_reg) std::memcpy(iv, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, iv, 8);
+                    double d[2] = {static_cast<double>(iv[0]), static_cast<double>(iv[1])};
+                    std::memcpy(cpu.xmm[m.reg], d, 16);
+                } else if (op3 == 0x70) { // pshufhw xmm, xmm/m128, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    uint16_t src[8]{}, dst[8]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 4; ++i) {
+                        dst[i] = src[i];
+                        dst[4 + i] = src[4 + ((imm >> (i * 2)) & 3u)];
+                    }
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else {
+                    std::ostringstream oss;
+                    oss << "Unsupported 0xF3 0x0F 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+                cpu.eip += 3 + m.insn_len;
+            } else if (is_repne && op2 == 0x0F) { // F2 0F SSE2 scalar double
+                uint8_t op3 = 0;
+                read8(cpu.eip + 2, op3);
+                auto m = DecodeModRm(cpu.eip + 3, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0xF2 0x0F"; return res; }
+                if (op3 == 0x10) { // movsd xmm, xmm/m64
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 8);
+                    else { std::memset(cpu.xmm[m.reg], 0, 16); ReadGuestBytes(m.ea, cpu.xmm[m.reg], 8); }
+                } else if (op3 == 0x11) { // movsd xmm/m64, xmm
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 8);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 8);
+                } else if (op3 == 0xF0) { // lddqu xmm, m128
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x2A) { // cvtsi2sd xmm, r/m32
+                    uint32_t iv = 0;
+                    if (m.is_reg) iv = cpu.regs[m.rm_reg]; else ReadGuestU32(m.ea, iv);
+                    double d = static_cast<double>(static_cast<int32_t>(iv));
+                    std::memcpy(cpu.xmm[m.reg], &d, 8);
+                } else if (op3 == 0x2C || op3 == 0x2D) { // cvttsd2si / cvtsd2si r32, xmm/m64
+                    double d = 0.0;
+                    if (m.is_reg) std::memcpy(&d, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &d, 8);
+                    cpu.regs[m.reg] = static_cast<uint32_t>(op3 == 0x2C ? static_cast<int32_t>(std::trunc(d)) : static_cast<int32_t>(std::llrint(d)));
+                } else if (op3 == 0x5A) { // cvtsd2ss xmm, xmm/m64
+                    double d = 0.0;
+                    if (m.is_reg) std::memcpy(&d, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &d, 8);
+                    float f = static_cast<float>(d);
+                    std::memcpy(cpu.xmm[m.reg], &f, 4);
+                } else if (op3 == 0x2E || op3 == 0x2F) { // ucomisd / comisd
+                    double a = 0.0, b = 0.0;
+                    std::memcpy(&a, cpu.xmm[m.reg], 8);
+                    if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &b, 8);
+                    if (std::isnan(a) || std::isnan(b)) { cpu.zf = true; cpu.cf = true; cpu.pf = true; }
+                    else if (a < b) { cpu.zf = false; cpu.cf = true; cpu.pf = false; }
+                    else if (a > b) { cpu.zf = false; cpu.cf = false; cpu.pf = false; }
+                    else { cpu.zf = true; cpu.cf = false; cpu.pf = false; }
+                    cpu.of = false;
+                } else if (op3 == 0x51 || op3 == 0x58 || op3 == 0x59 || op3 == 0x5C || op3 == 0x5D || op3 == 0x5E || op3 == 0x5F) {
+                    double a = 0.0, b = 0.0;
+                    std::memcpy(&a, cpu.xmm[m.reg], 8);
+                    if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &b, 8);
+                    a = SseArith<double>(op3, a, b);
+                    std::memcpy(cpu.xmm[m.reg], &a, 8);
+                } else if (op3 == 0xE6) { // cvtpd2dq xmm, xmm/m128
+                    double d[2]{};
+                    if (m.is_reg) std::memcpy(d, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, d, 16);
+                    int32_t iv[4] = {static_cast<int32_t>(std::llrint(d[0])), static_cast<int32_t>(std::llrint(d[1])), 0, 0};
+                    std::memcpy(cpu.xmm[m.reg], iv, 16);
+                } else if (op3 == 0x70) { // pshuflw xmm, xmm/m128, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    uint16_t src[8]{}, dst[8]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 4; ++i) {
+                        dst[i] = src[(imm >> (i * 2)) & 3u];
+                        dst[4 + i] = src[4 + i];
+                    }
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else {
+                    std::ostringstream oss;
+                    oss << "Unsupported 0xF2 0x0F 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+                cpu.eip += 3 + m.insn_len;
+            } else {
+                std::ostringstream oss;
+                oss << "Unsupported REP 0x" << std::hex << static_cast<int>(op) << " 0x" << static_cast<int>(op2) << " at 0x" << cpu.eip;
+                res.steps_executed = step; res.error = oss.str(); return res;
+            }
+        } else if (op == 0xA4) { // movsb
+            const int32_t dir = cpu.df ? -1 : 1;
+            uint8_t b = 0;
+            ReadGuestBytes(cpu.regs[6], &b, 1);
+            WriteGuestBytes(cpu.regs[7], &b, 1);
+            cpu.regs[6] += dir; cpu.regs[7] += dir; cpu.eip += 1;
+        } else if (op == 0xA5) { // movsd
+            const int32_t dir = cpu.df ? -1 : 1;
+            uint32_t d = 0;
+            ReadGuestU32(cpu.regs[6], d);
+            WriteGuestU32(cpu.regs[7], d);
+            cpu.regs[6] += dir * 4; cpu.regs[7] += dir * 4; cpu.eip += 1;
+        } else if (op == 0xAA) { // stosb
+            const int32_t dir = cpu.df ? -1 : 1;
+            uint8_t al = static_cast<uint8_t>(cpu.regs[0] & 0xFFu);
+            WriteGuestBytes(cpu.regs[7], &al, 1);
+            cpu.regs[7] += dir; cpu.eip += 1;
+        } else if (op == 0xAB) { // stosd
+            const int32_t dir = cpu.df ? -1 : 1;
+            WriteGuestU32(cpu.regs[7], cpu.regs[0]);
+            cpu.regs[7] += dir * 4; cpu.eip += 1;
+        } else if (op == 0xAC) { // lodsb
+            const int32_t dir = cpu.df ? -1 : 1;
+            uint8_t b = 0;
+            ReadGuestBytes(cpu.regs[6], &b, 1);
+            cpu.regs[0] = (cpu.regs[0] & 0xFFFFFF00u) | b;
+            cpu.regs[6] += dir; cpu.eip += 1;
+        } else if (op == 0xAD) { // lodsd
+            const int32_t dir = cpu.df ? -1 : 1;
+            uint32_t d = 0;
+            ReadGuestU32(cpu.regs[6], d);
+            cpu.regs[0] = d;
+            cpu.regs[6] += dir * 4; cpu.eip += 1;
+        } else if (op == 0xC3) { // RET
+            uint32_t ret_va = 0;
+            if (!Pop32(cpu, ret_va)) {
+                res.error = "Stack underflow on RET";
+                return res;
+            }
+            cpu.eip = ret_va;
+        } else if (op >= 0x50 && op <= 0x57) { // PUSH r32
+            Push32(cpu, cpu.regs[op - 0x50]);
+            cpu.eip += 1;
+        } else if (op >= 0x58 && op <= 0x5F) { // POP r32
+            uint32_t v = 0;
+            Pop32(cpu, v);
+            cpu.regs[op - 0x58] = v;
+            cpu.eip += 1;
+        } else if (op == 0x66) { // 16-bit operand-size prefix (MOV/CMP/ADD/SUB)
+            uint8_t op2 = 0;
+            read8(cpu.eip + 1, op2);
+            if (op2 == 0x66) {
+                cpu.eip += 1;
+                continue;
+            } else if (op2 == 0x89 || op2 == 0x8B) {
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66"; return res; }
+                if (op2 == 0x89) {
+                    uint16_t v = static_cast<uint16_t>(cpu.regs[m.reg] & 0xFFFFu);
+                    if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | v;
+                    else if (!WriteGuestBytes(m.ea, &v, 2)) { res.steps_executed = step; res.error = "Write fault 0x66 0x89"; return res; }
+                } else {
+                    uint16_t v = 0;
+                    if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                    else if (!ReadGuestBytes(m.ea, &v, 2)) { res.steps_executed = step; res.error = "Read fault 0x66 0x8B"; return res; }
+                    cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | v;
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xC7) {
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || m.reg != 0) { res.steps_executed = step; res.error = "Unsupported 0x66 0xC7"; return res; }
+                uint16_t imm16 = 0;
+                ReadGuestBytes(cpu.eip + 2 + m.insn_len, &imm16, 2);
+                if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | imm16;
+                else WriteGuestBytes(m.ea, &imm16, 2);
+                cpu.eip += 2 + m.insn_len + 2;
+            } else if (op2 == 0x39 || op2 == 0x3B) {
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 cmp"; return res; }
+                uint16_t rm_v = 0;
+                if (m.is_reg) rm_v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                else ReadGuestBytes(m.ea, &rm_v, 2);
+                uint16_t r_v = static_cast<uint16_t>(cpu.regs[m.reg] & 0xFFFFu);
+                uint16_t a = (op2 == 0x3B) ? r_v : rm_v;
+                uint16_t b = (op2 == 0x3B) ? rm_v : r_v;
+                uint16_t r = static_cast<uint16_t>(a - b);
+                cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x8000u) != 0; cpu.cf = (a < b);
+                cpu.of = (((a ^ b) & (a ^ r)) & 0x8000u) != 0;
+                cpu.af = ((a ^ b ^ r) & 0x10u) != 0;
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x83 || op2 == 0x81) { // 16-bit ADD/OR/AND/SUB/XOR/CMP r/m16, imm8/imm16
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 0x81/83"; return res; }
+                uint16_t imm = 0;
+                uint32_t imm_sz = (op2 == 0x83) ? 1u : 2u;
+                if (op2 == 0x83) { uint8_t i8 = 0; read8(cpu.eip + 2 + m.insn_len, i8); imm = static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(i8))); }
+                else { ReadGuestBytes(cpu.eip + 2 + m.insn_len, &imm, 2); }
+                uint16_t a = 0;
+                if (m.is_reg) a = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                else ReadGuestBytes(seg_base + m.ea, &a, 2);
+                const uint16_t out_v = static_cast<uint16_t>(Alu(cpu, m.reg, a, imm, 16));
+                const bool wb = m.reg != 7;
+                if (wb) {
+                    if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | out_v;
+                    else WriteGuestBytes(seg_base + m.ea, &out_v, 2);
+                }
+                cpu.eip += 2 + m.insn_len + imm_sz;
+            } else if (op2 == 0xC1 || op2 == 0xD1 || op2 == 0xD3) { // 16-bit group 2
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 shift"; return res; }
+                uint8_t cnt = 1;
+                uint32_t extra = 0;
+                if (op2 == 0xC1) { read8(cpu.eip + 2 + m.insn_len, cnt); extra = 1; }
+                else if (op2 == 0xD3) cnt = static_cast<uint8_t>(cpu.regs[1] & 0xFFu);
+                uint16_t v = 0;
+                if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                else ReadGuestBytes(seg_base + m.ea, &v, 2);
+                const uint16_t out_v = static_cast<uint16_t>(Group2(cpu, m.reg, v, cnt, 16));
+                if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | out_v;
+                else WriteGuestBytes(seg_base + m.ea, &out_v, 2);
+                cpu.eip += 2 + m.insn_len + extra;
+            } else if (op2 < 0x40 && ((op2 & 7u) == 1u || (op2 & 7u) == 3u || (op2 & 7u) == 5u) &&
+                       ((op2 >> 3) == 2u || (op2 >> 3) == 3u)) { // 16-bit ADC/SBB (r/m16,r16 | r16,r/m16 | ax,imm16)
+                const uint32_t sub = op2 >> 3;
+                if ((op2 & 7u) == 5u) {
+                    uint16_t imm = 0;
+                    ReadGuestBytes(cpu.eip + 2, &imm, 2);
+                    const uint32_t r = Alu(cpu, sub, cpu.regs[0], imm, 16);
+                    cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | r;
+                    cpu.eip += 4;
+                } else {
+                    auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                    if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 adc/sbb"; return res; }
+                    uint16_t rm_v = 0;
+                    if (m.is_reg) rm_v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                    else ReadGuestBytes(seg_base + m.ea, &rm_v, 2);
+                    const uint16_t r_v = static_cast<uint16_t>(cpu.regs[m.reg] & 0xFFFFu);
+                    if ((op2 & 7u) == 1u) {
+                        const uint16_t r = static_cast<uint16_t>(Alu(cpu, sub, rm_v, r_v, 16));
+                        if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | r;
+                        else WriteGuestBytes(seg_base + m.ea, &r, 2);
+                    } else {
+                        const uint32_t r = Alu(cpu, sub, r_v, rm_v, 16);
+                        cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | r;
+                    }
+                    cpu.eip += 2 + m.insn_len;
+                }
+            } else if (op2 == 0x0F) { // 0x66 0x0F SSE2 (pxor 0xEF, movdqa 0x6F/0x7F)
+                uint8_t op3 = 0;
+                read8(cpu.eip + 2, op3);
+                auto m = DecodeModRm(cpu.eip + 3, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 0x0F"; return res; }
+                if (op3 == 0xEF) { // pxor xmm, xmm/m128
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 16; ++i) cpu.xmm[m.reg][i] ^= src[i];
+                } else if (op3 == 0x6F) { // movdqa xmm, xmm/m128
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x7F) { // movdqa xmm/m128, xmm
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 16);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x12) { // movlpd xmm, m64
+                    ReadGuestBytes(m.ea, cpu.xmm[m.reg], 8);
+                } else if (op3 == 0x13 || op3 == 0xD6) { // movlpd m64, xmm | movq m64/xmm, xmm
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 8);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 8);
+                } else if (op3 == 0x6E) { // movd xmm, r/m32
+                    uint32_t v = 0;
+                    if (m.is_reg) v = cpu.regs[m.rm_reg];
+                    else ReadGuestU32(m.ea, v);
+                    std::memset(cpu.xmm[m.reg], 0, 16);
+                    std::memcpy(cpu.xmm[m.reg], &v, 4);
+                } else if (op3 == 0x7E) { // movd r/m32, xmm
+                    uint32_t v = 0;
+                    std::memcpy(&v, cpu.xmm[m.reg], 4);
+                    if (m.is_reg) cpu.regs[m.rm_reg] = v;
+                    else WriteGuestU32(m.ea, v);
+                } else if (op3 == 0x70) { // pshufd xmm1, xmm2/m128, imm8
+                    uint8_t src[16] = {};
+                    if (m.is_reg) {
+                        std::memcpy(src, cpu.xmm[m.rm_reg], 16);
+                    } else {
+                        ReadGuestBytes(m.ea, src, 16);
+                    }
+                    uint8_t imm = 0;
+                    read8(cpu.eip + 3 + m.insn_len, imm);
+                    uint8_t dst[16] = {};
+                    for (int i = 0; i < 4; ++i) {
+                        uint8_t sel = (imm >> (i * 2)) & 0x03;
+                        std::memcpy(dst + i * 4, src + sel * 4, 4);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0x2E || op3 == 0x2F) { // ucomisd / comisd
+                    double a = 0.0, b = 0.0;
+                    std::memcpy(&a, cpu.xmm[m.reg], 8);
+                    if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &b, 8);
+                    if (std::isnan(a) || std::isnan(b)) { cpu.zf = true; cpu.cf = true; cpu.pf = true; }
+                    else if (a < b) { cpu.zf = false; cpu.cf = true; cpu.pf = false; }
+                    else if (a > b) { cpu.zf = false; cpu.cf = false; cpu.pf = false; }
+                    else { cpu.zf = true; cpu.cf = false; cpu.pf = false; }
+                    cpu.of = false;
+                } else if (op3 >= 0x54 && op3 <= 0x57) { // andpd / andnpd / orpd / xorpd
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 16; ++i) {
+                        if (op3 == 0x54) cpu.xmm[m.reg][i] &= src[i];
+                        else if (op3 == 0x55) cpu.xmm[m.reg][i] = static_cast<uint8_t>(~cpu.xmm[m.reg][i] & src[i]);
+                        else if (op3 == 0x56) cpu.xmm[m.reg][i] |= src[i];
+                        else cpu.xmm[m.reg][i] ^= src[i];
+                    }
+                } else if (op3 == 0x28 || op3 == 0x10) { // movapd / movupd load
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x29 || op3 == 0x11) { // movapd / movupd store
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 16);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x18 || op3 == 0x1F) { // multi-byte NOP / prefetch
+                    // no-op
+                } else if (op3 == 0x5A) { // cvtpd2ps xmm, xmm/m128
+                    double d[2]{};
+                    if (m.is_reg) std::memcpy(d, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, d, 16);
+                    float f[4] = {static_cast<float>(d[0]), static_cast<float>(d[1]), 0.0f, 0.0f};
+                    std::memcpy(cpu.xmm[m.reg], f, 16);
+                } else if (op3 == 0xE6) { // cvttpd2dq xmm, xmm/m128
+                    double d[2]{};
+                    if (m.is_reg) std::memcpy(d, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, d, 16);
+                    int32_t iv[4] = {static_cast<int32_t>(std::trunc(d[0])), static_cast<int32_t>(std::trunc(d[1])), 0, 0};
+                    std::memcpy(cpu.xmm[m.reg], iv, 16);
+                } else if (op3 == 0x51 || op3 == 0x58 || op3 == 0x59 || op3 == 0x5C || op3 == 0x5D || op3 == 0x5E || op3 == 0x5F) {
+                    double a[2]{}, b[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                    for (int i = 0; i < 2; ++i) {
+                        a[i] = SseArith<double>(op3, a[i], b[i]);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], a, 16);
+                } else if (op3 == 0x74 || op3 == 0x75 || op3 == 0x76) { // pcmpeqb/w/d
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    if (op3 == 0x74) {
+                        for (int i = 0; i < 16; ++i) cpu.xmm[m.reg][i] = (cpu.xmm[m.reg][i] == src[i]) ? 0xFFu : 0x00u;
+                    } else if (op3 == 0x75) {
+                        uint16_t a[8]{}, b[8]{};
+                        std::memcpy(a, cpu.xmm[m.reg], 16); std::memcpy(b, src, 16);
+                        for (int i = 0; i < 8; ++i) a[i] = (a[i] == b[i]) ? 0xFFFFu : 0x0000u;
+                        std::memcpy(cpu.xmm[m.reg], a, 16);
+                    } else {
+                        uint32_t a[4]{}, b[4]{};
+                        std::memcpy(a, cpu.xmm[m.reg], 16); std::memcpy(b, src, 16);
+                        for (int i = 0; i < 4; ++i) a[i] = (a[i] == b[i]) ? 0xFFFFFFFFu : 0x00000000u;
+                        std::memcpy(cpu.xmm[m.reg], a, 16);
+                    }
+                } else if (op3 == 0xD7) { // pmovmskb r32, xmm
+                    uint32_t mask = 0;
+                    for (int i = 0; i < 16; ++i) {
+                        if (cpu.xmm[m.rm_reg][i] & 0x80u) mask |= (1u << i);
+                    }
+                    cpu.regs[m.reg] = mask;
+                } else if (op3 == 0xDB || op3 == 0xDF || op3 == 0xEB) { // pand / pandn / por
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 16; ++i) {
+                        if (op3 == 0xDB) cpu.xmm[m.reg][i] &= src[i];
+                        else if (op3 == 0xDF) cpu.xmm[m.reg][i] = static_cast<uint8_t>(~cpu.xmm[m.reg][i] & src[i]);
+                        else cpu.xmm[m.reg][i] |= src[i];
+                    }
+                } else if (op3 == 0x60 || op3 == 0x61 || op3 == 0x62 || op3 == 0x68 || op3 == 0x69 || op3 == 0x6A) { // punpck*
+                    uint8_t src[16]{}, dst[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    if (op3 == 0x60 || op3 == 0x68) {
+                        int off = (op3 == 0x68) ? 8 : 0;
+                        for (int i = 0; i < 8; ++i) { dst[i * 2] = cpu.xmm[m.reg][off + i]; dst[i * 2 + 1] = src[off + i]; }
+                    } else if (op3 == 0x61 || op3 == 0x69) {
+                        int off = (op3 == 0x69) ? 8 : 0;
+                        for (int i = 0; i < 4; ++i) {
+                            std::memcpy(dst + i * 4, cpu.xmm[m.reg] + off + i * 2, 2);
+                            std::memcpy(dst + i * 4 + 2, src + off + i * 2, 2);
+                        }
+                    } else {
+                        int off = (op3 == 0x6A) ? 8 : 0;
+                        for (int i = 0; i < 2; ++i) {
+                            std::memcpy(dst + i * 8, cpu.xmm[m.reg] + off + i * 4, 4);
+                            std::memcpy(dst + i * 8 + 4, src + off + i * 4, 4);
+                        }
+                    }
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                } else if (op3 == 0x73) { // psrlq/psllq/psrldq/pslldq xmm, imm8
+                    uint8_t imm = 0;
+                    read8(cpu.eip + 3 + m.insn_len, imm);
+                    if (m.reg == 3) { // psrldq
+                        uint8_t dst[16]{};
+                        if (imm < 16) std::memcpy(dst, cpu.xmm[m.rm_reg] + imm, 16 - imm);
+                        std::memcpy(cpu.xmm[m.rm_reg], dst, 16);
+                    } else if (m.reg == 7) { // pslldq
+                        uint8_t dst[16]{};
+                        if (imm < 16) std::memcpy(dst + imm, cpu.xmm[m.rm_reg], 16 - imm);
+                        std::memcpy(cpu.xmm[m.rm_reg], dst, 16);
+                    } else if (m.reg == 2 || m.reg == 6) { // psrlq / psllq
+                        uint64_t q[2]{};
+                        std::memcpy(q, cpu.xmm[m.rm_reg], 16);
+                        if (imm >= 64) { q[0] = 0; q[1] = 0; }
+                        else if (m.reg == 2) { q[0] >>= imm; q[1] >>= imm; }
+                        else { q[0] <<= imm; q[1] <<= imm; }
+                        std::memcpy(cpu.xmm[m.rm_reg], q, 16);
+                    }
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0x1F || op3 == 0x18) { // 66 0F 1F multi-byte NOP / prefetch
+                } else if (op3 == 0x70) { // pshufd xmm, xmm/m128, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    uint32_t src[4]{}, dst[4]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 4; ++i) dst[i] = src[(imm >> (i * 2)) & 3u];
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0x71 || op3 == 0x72) { // psrl/psra/psll w/d xmm, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    if (op3 == 0x71) {
+                        uint16_t v[8]{}; std::memcpy(v, cpu.xmm[m.rm_reg], 16);
+                        for (int i = 0; i < 8; ++i) {
+                            if (m.reg == 2) v[i] = (imm >= 16) ? 0 : static_cast<uint16_t>(v[i] >> imm);
+                            else if (m.reg == 4) v[i] = static_cast<uint16_t>(static_cast<int16_t>(v[i]) >> std::min<uint8_t>(imm, 15));
+                            else if (m.reg == 6) v[i] = (imm >= 16) ? 0 : static_cast<uint16_t>(v[i] << imm);
+                        }
+                        std::memcpy(cpu.xmm[m.rm_reg], v, 16);
+                    } else {
+                        uint32_t v[4]{}; std::memcpy(v, cpu.xmm[m.rm_reg], 16);
+                        for (int i = 0; i < 4; ++i) {
+                            if (m.reg == 2) v[i] = (imm >= 32) ? 0 : (v[i] >> imm);
+                            else if (m.reg == 4) v[i] = static_cast<uint32_t>(static_cast<int32_t>(v[i]) >> std::min<uint8_t>(imm, 31));
+                            else if (m.reg == 6) v[i] = (imm >= 32) ? 0 : (v[i] << imm);
+                        }
+                        std::memcpy(cpu.xmm[m.rm_reg], v, 16);
+                    }
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0xFC || op3 == 0xF8) { // paddb / psubb
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 16; ++i) {
+                        cpu.xmm[m.reg][i] = (op3 == 0xFC) ? static_cast<uint8_t>(cpu.xmm[m.reg][i] + src[i])
+                                                          : static_cast<uint8_t>(cpu.xmm[m.reg][i] - src[i]);
+                    }
+                } else if (op3 == 0xFD || op3 == 0xF9 || op3 == 0xD5) { // paddw / psubw / pmullw
+                    uint16_t a[8]{}, b[8]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                    for (int i = 0; i < 8; ++i) {
+                        if (op3 == 0xFD) a[i] = static_cast<uint16_t>(a[i] + b[i]);
+                        else if (op3 == 0xF9) a[i] = static_cast<uint16_t>(a[i] - b[i]);
+                        else a[i] = static_cast<uint16_t>(a[i] * b[i]);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], a, 16);
+                } else if (op3 == 0xFE || op3 == 0xFA) { // paddd / psubd
+                    uint32_t a[4]{}, b[4]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                    for (int i = 0; i < 4; ++i) a[i] = (op3 == 0xFE) ? (a[i] + b[i]) : (a[i] - b[i]);
+                    std::memcpy(cpu.xmm[m.reg], a, 16);
+                } else if (op3 == 0xD4 || op3 == 0xFB || op3 == 0xF4) { // paddq / psubq / pmuludq
+                    uint64_t a[2]{}, b[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                    if (op3 == 0xF4) {
+                        uint32_t a32[4]{}, b32[4]{};
+                        std::memcpy(a32, a, 16); std::memcpy(b32, b, 16);
+                        a[0] = static_cast<uint64_t>(a32[0]) * b32[0];
+                        a[1] = static_cast<uint64_t>(a32[2]) * b32[2];
+                    } else {
+                        for (int i = 0; i < 2; ++i) a[i] = (op3 == 0xD4) ? (a[i] + b[i]) : (a[i] - b[i]);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], a, 16);
+                } else if (op3 == 0x64 || op3 == 0x65 || op3 == 0x66) { // pcmpgtb/w/d
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    if (op3 == 0x64) {
+                        for (int i = 0; i < 16; ++i)
+                            cpu.xmm[m.reg][i] = (static_cast<int8_t>(cpu.xmm[m.reg][i]) > static_cast<int8_t>(src[i])) ? 0xFFu : 0x00u;
+                    } else if (op3 == 0x65) {
+                        int16_t a[8]{}, b[8]{}; std::memcpy(a, cpu.xmm[m.reg], 16); std::memcpy(b, src, 16);
+                        for (int i = 0; i < 8; ++i) a[i] = (a[i] > b[i]) ? -1 : 0;
+                        std::memcpy(cpu.xmm[m.reg], a, 16);
+                    } else {
+                        int32_t a[4]{}, b[4]{}; std::memcpy(a, cpu.xmm[m.reg], 16); std::memcpy(b, src, 16);
+                        for (int i = 0; i < 4; ++i) a[i] = (a[i] > b[i]) ? -1 : 0;
+                        std::memcpy(cpu.xmm[m.reg], a, 16);
+                    }
+                } else if (op3 == 0xD1 || op3 == 0xE1 || op3 == 0xF1 ||
+                           op3 == 0xD2 || op3 == 0xE2 || op3 == 0xF2 ||
+                           op3 == 0xD3 || op3 == 0xF3) { // psrl/psra/psll w/d/q xmm, xmm/m128
+                    uint64_t cnt = 0;
+                    if (m.is_reg) std::memcpy(&cnt, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &cnt, 8);
+                    if (op3 == 0xD1 || op3 == 0xE1 || op3 == 0xF1) {
+                        uint16_t v[8]{}; std::memcpy(v, cpu.xmm[m.reg], 16);
+                        for (int i = 0; i < 8; ++i) {
+                            if (op3 == 0xD1) v[i] = (cnt >= 16) ? 0 : static_cast<uint16_t>(v[i] >> cnt);
+                            else if (op3 == 0xE1) v[i] = static_cast<uint16_t>(static_cast<int16_t>(v[i]) >> std::min<uint64_t>(cnt, 15));
+                            else v[i] = (cnt >= 16) ? 0 : static_cast<uint16_t>(v[i] << cnt);
+                        }
+                        std::memcpy(cpu.xmm[m.reg], v, 16);
+                    } else if (op3 == 0xD2 || op3 == 0xE2 || op3 == 0xF2) {
+                        uint32_t v[4]{}; std::memcpy(v, cpu.xmm[m.reg], 16);
+                        for (int i = 0; i < 4; ++i) {
+                            if (op3 == 0xD2) v[i] = (cnt >= 32) ? 0 : (v[i] >> cnt);
+                            else if (op3 == 0xE2) v[i] = static_cast<uint32_t>(static_cast<int32_t>(v[i]) >> std::min<uint64_t>(cnt, 31));
+                            else v[i] = (cnt >= 32) ? 0 : (v[i] << cnt);
+                        }
+                        std::memcpy(cpu.xmm[m.reg], v, 16);
+                    } else {
+                        uint64_t v[2]{}; std::memcpy(v, cpu.xmm[m.reg], 16);
+                        for (int i = 0; i < 2; ++i) {
+                            if (cnt >= 64) v[i] = 0;
+                            else if (op3 == 0xD3) v[i] >>= cnt;
+                            else v[i] <<= cnt;
+                        }
+                        std::memcpy(cpu.xmm[m.reg], v, 16);
+                    }
+                } else if (op3 == 0x63 || op3 == 0x67 || op3 == 0x6B) { // packsswb / packuswb / packssdw
+                    uint8_t src[16]{}, dst[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    if (op3 == 0x63 || op3 == 0x67) {
+                        int16_t a[8]{}, b[8]{};
+                        std::memcpy(a, cpu.xmm[m.reg], 16); std::memcpy(b, src, 16);
+                        for (int i = 0; i < 8; ++i) {
+                            if (op3 == 0x63) {
+                                dst[i] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp<int16_t>(a[i], -128, 127)));
+                                dst[8 + i] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp<int16_t>(b[i], -128, 127)));
+                            } else {
+                                dst[i] = static_cast<uint8_t>(std::clamp<int16_t>(a[i], 0, 255));
+                                dst[8 + i] = static_cast<uint8_t>(std::clamp<int16_t>(b[i], 0, 255));
+                            }
+                        }
+                    } else {
+                        int32_t a[4]{}, b[4]{};
+                        int16_t out16[8]{};
+                        std::memcpy(a, cpu.xmm[m.reg], 16); std::memcpy(b, src, 16);
+                        for (int i = 0; i < 4; ++i) {
+                            out16[i] = static_cast<int16_t>(std::clamp<int32_t>(a[i], -32768, 32767));
+                            out16[4 + i] = static_cast<int16_t>(std::clamp<int32_t>(b[i], -32768, 32767));
+                        }
+                        std::memcpy(dst, out16, 16);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                } else if (op3 == 0x6C || op3 == 0x6D) { // punpcklqdq / punpckhqdq
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, src, 16);
+                    if (op3 == 0x6C) {
+                        std::memcpy(cpu.xmm[m.reg] + 8, src, 8);
+                    } else {
+                        std::memmove(cpu.xmm[m.reg], cpu.xmm[m.reg] + 8, 8);
+                        std::memcpy(cpu.xmm[m.reg] + 8, src + 8, 8);
+                    }
+                } else if (op3 == 0xC4 || op3 == 0xC5) { // pinsrw / pextrw
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    if (op3 == 0xC4) {
+                        uint16_t w = 0;
+                        if (m.is_reg) w = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                        else ReadGuestBytes(m.ea, &w, 2);
+                        std::memcpy(cpu.xmm[m.reg] + (imm & 7u) * 2u, &w, 2);
+                    } else {
+                        uint16_t w = 0;
+                        std::memcpy(&w, cpu.xmm[m.rm_reg] + (imm & 7u) * 2u, 2);
+                        cpu.regs[m.reg] = static_cast<uint32_t>(w);
+                    }
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0xB6 || op3 == 0xBE) { // movzx / movsx r16, r/m8
+                    uint8_t v = 0;
+                    if (m.is_reg) v = ReadReg8(cpu, m.rm_reg);
+                    else if (!ReadGuestBytes(seg_base + m.ea, &v, 1)) { res.steps_executed = step; res.error = "Read fault 0x66 0x0F B6/BE"; return res; }
+                    uint16_t w = (op3 == 0xBE) ? static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(v))) : static_cast<uint16_t>(v);
+                    cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | w;
+                } else if (op3 == 0xAF) { // imul r16, r/m16
+                    uint16_t rhs = 0;
+                    if (m.is_reg) rhs = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                    else ReadGuestBytes(seg_base + m.ea, &rhs, 2);
+                    int32_t prod = static_cast<int32_t>(static_cast<int16_t>(cpu.regs[m.reg] & 0xFFFFu)) * static_cast<int32_t>(static_cast<int16_t>(rhs));
+                    uint16_t out16 = static_cast<uint16_t>(prod & 0xFFFF);
+                    cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | out16;
+                    cpu.cf = cpu.of = (prod != static_cast<int32_t>(static_cast<int16_t>(out16)));
+                } else if (op3 >= 0x40 && op3 <= 0x4F) { // cmovcc r16, r/m16
+                    uint16_t v = 0;
+                    if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                    else ReadGuestBytes(seg_base + m.ea, &v, 2);
+                    if (EvalJcc(op3, cpu)) cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | v;
+                } else {
+                    std::ostringstream oss;
+                    oss << "Unsupported 0x66 0x0F 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+                cpu.eip += 3 + m.insn_len;
+            } else if (op2 == 0xA1) { // MOV ax, [moffs32]
+                uint32_t addr = 0; read32(cpu.eip + 2, addr);
+                uint16_t v = 0; ReadGuestBytes(seg_base + addr, &v, 2);
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | v;
+                cpu.eip += 6;
+            } else if (op2 == 0xA3) { // MOV [moffs32], ax
+                uint32_t addr = 0; read32(cpu.eip + 2, addr);
+                uint16_t v = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                WriteGuestBytes(seg_base + addr, &v, 2);
+                cpu.eip += 6;
+            } else if (op2 == 0xA5) { // MOVSW
+                const int32_t dir = cpu.df ? -1 : 1;
+                uint16_t v = 0; ReadGuestBytes(cpu.regs[6], &v, 2);
+                WriteGuestBytes(cpu.regs[7], &v, 2);
+                cpu.regs[6] += dir * 2; cpu.regs[7] += dir * 2; cpu.eip += 2;
+            } else if (op2 == 0xAB) { // STOSW
+                const int32_t dir = cpu.df ? -1 : 1;
+                uint16_t v = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                WriteGuestBytes(cpu.regs[7], &v, 2);
+                cpu.regs[7] += dir * 2; cpu.eip += 2;
+            } else if (op2 == 0x90) { // 2-byte NOP (66 90)
+                cpu.eip += 2;
+            } else if (op2 == 0x98) { // CBW
+                int16_t v = static_cast<int16_t>(static_cast<int8_t>(cpu.regs[0] & 0xFFu));
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | static_cast<uint16_t>(v);
+                cpu.eip += 2;
+            } else if (op2 == 0x99) { // CWD
+                uint16_t dx = (cpu.regs[0] & 0x8000u) ? 0xFFFFu : 0u;
+                cpu.regs[2] = (cpu.regs[2] & 0xFFFF0000u) | dx;
+                cpu.eip += 2;
+            } else if (op2 == 0xF3) { // 0x66 0xF3 REP 16-bit string op
+                uint8_t op3 = 0;
+                read8(cpu.eip + 2, op3);
+                uint32_t count = cpu.regs[1];
+                const int32_t dir = cpu.df ? -1 : 1;
+                if (op3 == 0xA5) { // rep movsw
+                    while (count > 0) {
+                        uint16_t w = 0;
+                        if (!ReadGuestBytes(cpu.regs[6], &w, 2)) break;
+                        WriteGuestBytes(cpu.regs[7], &w, 2);
+                        cpu.regs[6] += dir * 2; cpu.regs[7] += dir * 2; --count;
+                    }
+                    cpu.regs[1] = count; cpu.eip += 3;
+                } else if (op3 == 0xAB) { // rep stosw
+                    uint16_t ax = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                    while (count > 0) {
+                        WriteGuestBytes(cpu.regs[7], &ax, 2);
+                        cpu.regs[7] += dir * 2; --count;
+                    }
+                    cpu.regs[1] = count; cpu.eip += 3;
+                } else if (op3 == 0xA4) { // rep movsb
+                    while (count > 0) {
+                        uint8_t b = 0;
+                        if (!ReadGuestBytes(cpu.regs[6], &b, 1)) break;
+                        WriteGuestBytes(cpu.regs[7], &b, 1);
+                        cpu.regs[6] += dir; cpu.regs[7] += dir; --count;
+                    }
+                    cpu.regs[1] = count; cpu.eip += 3;
+                } else if (op3 == 0xAA) { // rep stosb
+                    uint8_t al = static_cast<uint8_t>(cpu.regs[0] & 0xFFu);
+                    while (count > 0) {
+                        WriteGuestBytes(cpu.regs[7], &al, 1);
+                        cpu.regs[7] += dir; --count;
+                    }
+                    cpu.regs[1] = count; cpu.eip += 3;
+                } else if (op3 == 0xA7 || op3 == 0xAF) { // repe cmpsw / repe scasw
+                    const uint16_t ax = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                    while (count > 0) {
+                        uint16_t a = ax, b = 0;
+                        if (op3 == 0xA7 && !ReadGuestBytes(cpu.regs[6], &a, 2)) break;
+                        if (!ReadGuestBytes(cpu.regs[7], &b, 2)) break;
+                        if (op3 == 0xA7) cpu.regs[6] += dir * 2;
+                        cpu.regs[7] += dir * 2; --count;
+                        const uint16_t r = static_cast<uint16_t>(a - b);
+                        cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x8000u) != 0; cpu.cf = (a < b);
+                        cpu.of = (((a ^ b) & (a ^ r)) & 0x8000u) != 0;
+                        cpu.af = ((a ^ b ^ r) & 0x10u) != 0;
+                        if (!cpu.zf) break;
+                    }
+                    cpu.regs[1] = count; cpu.eip += 3;
+                } else if (op3 == 0x90) { // pause
+                    cpu.eip += 3;
+                } else {
+                    std::ostringstream oss;
+                    oss << "Unsupported 0x66 0xF3 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+            } else if (op2 == 0x05 || op2 == 0x0D || op2 == 0x25 || op2 == 0x2D || op2 == 0x35 || op2 == 0x3D || op2 == 0xA9) { // ALU/TEST ax, imm16
+                uint16_t imm16 = 0;
+                ReadGuestBytes(cpu.eip + 2, &imm16, 2);
+                const uint16_t a = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                uint16_t out_v = a;
+                bool wb = true;
+                if (op2 == 0xA9) { const uint16_t t = a & imm16; cpu.zf = (t == 0); cpu.pf = EvenParity(t); cpu.sf = (t & 0x8000u) != 0; cpu.cf = false; cpu.of = false; wb = false; }
+                else { out_v = static_cast<uint16_t>(Alu(cpu, static_cast<uint32_t>(op2 >> 3), a, imm16, 16)); wb = op2 != 0x3D; }
+                if (wb) cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | out_v;
+                cpu.eip += 4;
+            } else if (op2 == 0x01 || op2 == 0x03 || op2 == 0x09 || op2 == 0x0B || op2 == 0x21 || op2 == 0x23 ||
+                       op2 == 0x29 || op2 == 0x2B || op2 == 0x31 || op2 == 0x33 || op2 == 0x39 || op2 == 0x3B || op2 == 0x85) {
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 ALU"; return res; }
+                uint16_t rm_v = 0;
+                if (m.is_reg) rm_v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                else ReadGuestBytes(seg_base + m.ea, &rm_v, 2);
+                uint16_t r_v = static_cast<uint16_t>(cpu.regs[m.reg] & 0xFFFFu);
+                const bool to_reg = (op2 == 0x03 || op2 == 0x0B || op2 == 0x23 || op2 == 0x2B || op2 == 0x33 || op2 == 0x3B);
+                uint16_t a = to_reg ? r_v : rm_v;
+                uint16_t b = to_reg ? rm_v : r_v;
+                uint16_t out_v = 0;
+                bool wb = true;
+                if (op2 == 0x85) {
+                    uint16_t t = rm_v & r_v;
+                    cpu.zf = (t == 0); cpu.pf = EvenParity(t); cpu.sf = (t & 0x8000u) != 0; cpu.cf = false; cpu.of = false; wb = false;
+                } else if (op2 == 0x01 || op2 == 0x03) {
+                    uint32_t s = static_cast<uint32_t>(a) + b;
+                    out_v = static_cast<uint16_t>(s);
+                    cpu.cf = (s >> 16) != 0; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x8000u) != 0;
+                    cpu.of = (((a ^ out_v) & (b ^ out_v)) & 0x8000u) != 0;
+                    cpu.af = ((a ^ b ^ out_v) & 0x10u) != 0;
+                } else if (op2 == 0x09 || op2 == 0x0B) {
+                    out_v = a | b; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x8000u) != 0; cpu.cf = false; cpu.of = false;
+                } else if (op2 == 0x21 || op2 == 0x23) {
+                    out_v = a & b; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x8000u) != 0; cpu.cf = false; cpu.of = false;
+                } else if (op2 == 0x31 || op2 == 0x33) {
+                    out_v = a ^ b; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x8000u) != 0; cpu.cf = false; cpu.of = false;
+                } else {
+                    out_v = static_cast<uint16_t>(a - b);
+                    cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x8000u) != 0; cpu.cf = (a < b);
+                    cpu.of = (((a ^ b) & (a ^ out_v)) & 0x8000u) != 0;
+                    cpu.af = ((a ^ b ^ out_v) & 0x10u) != 0;
+                    if (op2 == 0x39 || op2 == 0x3B) wb = false;
+                }
+                if (wb) {
+                    if (to_reg) cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | out_v;
+                    else if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | out_v;
+                    else WriteGuestBytes(seg_base + m.ea, &out_v, 2);
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 >= 0x40 && op2 <= 0x4F) { // 16-bit INC/DEC r16
+                uint8_t r = static_cast<uint8_t>(op2 & 7u);
+                uint16_t v = static_cast<uint16_t>(cpu.regs[r] & 0xFFFFu);
+                bool is_inc = (op2 < 0x48);
+                uint16_t out_v = is_inc ? static_cast<uint16_t>(v + 1u) : static_cast<uint16_t>(v - 1u);
+                cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x8000u) != 0;
+                cpu.of = is_inc ? (v == 0x7FFFu) : (v == 0x8000u);
+                cpu.af = ((v ^ out_v) & 0x10u) != 0;
+                cpu.regs[r] = (cpu.regs[r] & 0xFFFF0000u) | out_v;
+                cpu.eip += 2;
+            } else if (op2 == 0xFF) { // 16-bit INC /0, DEC /1, PUSH /6
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 0xFF"; return res; }
+                uint16_t v = 0;
+                if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                else if (!ReadGuestBytes(seg_base + m.ea, &v, 2)) { res.steps_executed = step; res.error = "Read fault 0x66 0xFF"; return res; }
+                if (m.reg == 0 || m.reg == 1) {
+                    uint16_t r = (m.reg == 0) ? static_cast<uint16_t>(v + 1u) : static_cast<uint16_t>(v - 1u);
+                    cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x8000u) != 0;
+                    cpu.of = (m.reg == 0) ? (v == 0x7FFFu) : (v == 0x8000u);
+                    cpu.af = ((v ^ r) & 0x10u) != 0;
+                    if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | r;
+                    else WriteGuestBytes(seg_base + m.ea, &r, 2);
+                } else if (m.reg == 6) {
+                    cpu.regs[4] -= 2u;
+                    WriteGuestBytes(cpu.regs[4], &v, 2);
+                } else {
+                    res.steps_executed = step; res.error = "Unsupported 0x66 0xFF subop"; return res;
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x9C) { // PUSHF (16-bit)
+                const uint16_t fl = static_cast<uint16_t>(0x0002u | (cpu.cf ? 1u : 0u) | (cpu.pf ? 4u : 0u) | (cpu.zf ? 0x40u : 0u) |
+                                                          (cpu.sf ? 0x80u : 0u) | (cpu.df ? 0x400u : 0u) | (cpu.of ? 0x800u : 0u) | 0x200u |
+                                                          (cpu.af ? 0x10u : 0u));
+                cpu.regs[4] -= 2;
+                if (!WriteGuestBytes(cpu.regs[4], &fl, 2)) { res.steps_executed = step; res.error = "Write fault 0x66 0x9C"; return res; }
+                cpu.eip += 2;
+            } else if (op2 == 0x9D) { // POPF (16-bit)
+                uint16_t fl = 0;
+                if (!ReadGuestBytes(cpu.regs[4], &fl, 2)) { res.steps_executed = step; res.error = "Read fault 0x66 0x9D"; return res; }
+                cpu.regs[4] += 2;
+                cpu.cf = (fl & 1u) != 0; cpu.pf = (fl & 4u) != 0; cpu.zf = (fl & 0x40u) != 0; cpu.sf = (fl & 0x80u) != 0;
+                cpu.df = (fl & 0x400u) != 0; cpu.of = (fl & 0x800u) != 0; cpu.af = (fl & 0x10u) != 0;
+                cpu.eip += 2;
+            } else if (op2 >= 0xB8 && op2 <= 0xBF) { // MOV r16, imm16
+                uint16_t imm16 = 0;
+                if (!ReadGuestBytes(cpu.eip + 2, &imm16, 2)) { res.steps_executed = step; res.error = "Read fault 0x66 0xB8"; return res; }
+                const uint8_t reg = static_cast<uint8_t>(op2 - 0xB8u);
+                cpu.regs[reg] = (cpu.regs[reg] & 0xFFFF0000u) | imm16;
+                cpu.eip += 4;
+            } else if (op2 >= 0x50 && op2 <= 0x57) { // PUSH r16
+                const uint16_t v = static_cast<uint16_t>(cpu.regs[op2 - 0x50u] & 0xFFFFu);
+                cpu.regs[4] -= 2;
+                if (!WriteGuestBytes(cpu.regs[4], &v, 2)) { res.steps_executed = step; res.error = "Write fault 0x66 PUSH r16"; return res; }
+                cpu.eip += 2;
+            } else if (op2 >= 0x58 && op2 <= 0x5F) { // POP r16
+                uint16_t v = 0;
+                if (!ReadGuestBytes(cpu.regs[4], &v, 2)) { res.steps_executed = step; res.error = "Read fault 0x66 POP r16"; return res; }
+                cpu.regs[4] += 2;
+                const uint8_t reg = static_cast<uint8_t>(op2 - 0x58u);
+                cpu.regs[reg] = (cpu.regs[reg] & 0xFFFF0000u) | v;
+                cpu.eip += 2;
+            } else if (op2 >= 0x91 && op2 <= 0x97) { // XCHG ax, r16
+                const uint8_t reg = static_cast<uint8_t>(op2 - 0x90u);
+                const uint16_t ax = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                const uint16_t r16 = static_cast<uint16_t>(cpu.regs[reg] & 0xFFFFu);
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | r16;
+                cpu.regs[reg] = (cpu.regs[reg] & 0xFFFF0000u) | ax;
+                cpu.eip += 2;
+            } else if (op2 == 0xF7) { // Group 3 16-bit TEST/NOT/NEG/MUL/IMUL/DIV/IDIV
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x66 0xF7"; return res; }
+                uint16_t v = 0;
+                if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                else if (!ReadGuestBytes(seg_base + m.ea, &v, 2)) { res.steps_executed = step; res.error = "Read fault 0x66 0xF7"; return res; }
+                uint32_t extra = 0;
+                if (m.reg == 0 || m.reg == 1) {
+                    uint16_t imm16 = 0; ReadGuestBytes(cpu.eip + 2 + m.insn_len, &imm16, 2);
+                    const uint16_t r = v & imm16;
+                    cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x8000u) != 0; cpu.cf = false; cpu.of = false;
+                    extra = 2;
+                } else if (m.reg == 2) {
+                    const uint16_t r = static_cast<uint16_t>(~v);
+                    if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | r;
+                    else WriteGuestBytes(seg_base + m.ea, &r, 2);
+                } else if (m.reg == 3) {
+                    cpu.cf = (v != 0);
+                    cpu.of = (v == 0x8000u);
+                    const uint16_t r = static_cast<uint16_t>(0u - v);
+                    cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x8000u) != 0;
+                    if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | r;
+                    else WriteGuestBytes(seg_base + m.ea, &r, 2);
+                } else if (m.reg == 4) {
+                    const uint32_t prod = static_cast<uint32_t>(cpu.regs[0] & 0xFFFFu) * v;
+                    cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | (prod & 0xFFFFu);
+                    cpu.regs[2] = (cpu.regs[2] & 0xFFFF0000u) | ((prod >> 16) & 0xFFFFu);
+                    cpu.cf = cpu.of = ((prod >> 16) != 0);
+                } else if (m.reg == 5) {
+                    const int32_t prod = static_cast<int32_t>(static_cast<int16_t>(cpu.regs[0] & 0xFFFFu)) * static_cast<int16_t>(v);
+                    const uint16_t lo = static_cast<uint16_t>(prod & 0xFFFF);
+                    const uint16_t hi = static_cast<uint16_t>((prod >> 16) & 0xFFFF);
+                    cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | lo;
+                    cpu.regs[2] = (cpu.regs[2] & 0xFFFF0000u) | hi;
+                    cpu.cf = cpu.of = (static_cast<int32_t>(static_cast<int16_t>(lo)) != prod);
+                } else if (m.reg == 6 && v != 0) {
+                    const uint32_t dvd = ((cpu.regs[2] & 0xFFFFu) << 16) | (cpu.regs[0] & 0xFFFFu);
+                    cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | ((dvd / v) & 0xFFFFu);
+                    cpu.regs[2] = (cpu.regs[2] & 0xFFFF0000u) | ((dvd % v) & 0xFFFFu);
+                } else if (m.reg == 7 && v != 0) {
+                    const int32_t dvd = static_cast<int32_t>(((cpu.regs[2] & 0xFFFFu) << 16) | (cpu.regs[0] & 0xFFFFu));
+                    const int16_t dv = static_cast<int16_t>(v);
+                    cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | (static_cast<uint16_t>(dvd / dv));
+                    cpu.regs[2] = (cpu.regs[2] & 0xFFFF0000u) | (static_cast<uint16_t>(dvd % dv));
+                }
+                cpu.eip += 2 + m.insn_len + extra;
+            } else {
+                std::ostringstream oss;
+                oss << "Unsupported 0x66 0x" << std::hex << static_cast<int>(op2) << " at 0x" << cpu.eip;
+                res.steps_executed = step; res.error = oss.str(); return res;
+            }
+        } else if (op == 0x69 || op == 0x6B) { // IMUL r32, r/m32, imm32/imm8
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed IMUL"; return res; }
+            uint32_t v = 0;
+            if (m.is_reg) v = cpu.regs[m.rm_reg];
+            else if (!ReadGuestU32(seg_base + m.ea, v)) { res.steps_executed = step; res.error = "Read fault IMUL"; return res; }
+            int32_t imm = 0;
+            uint32_t imm_sz = (op == 0x6B) ? 1u : 4u;
+            if (op == 0x6B) { uint8_t i8 = 0; read8(cpu.eip + 1 + m.insn_len, i8); imm = static_cast<int8_t>(i8); }
+            else { ReadGuestBytes(cpu.eip + 1 + m.insn_len, &imm, 4); }
+            int64_t prod = static_cast<int64_t>(static_cast<int32_t>(v)) * static_cast<int64_t>(imm);
+            cpu.regs[m.reg] = static_cast<uint32_t>(prod & 0xFFFFFFFFll);
+            cpu.cf = cpu.of = prod != static_cast<int32_t>(prod);
+            cpu.eip += 1 + m.insn_len + imm_sz;
+        } else if (op == 0x6A) { // PUSH imm8
+            uint8_t imm8 = 0;
+            read8(cpu.eip + 1, imm8);
+            Push32(cpu, static_cast<uint32_t>(static_cast<int8_t>(imm8)));
+            cpu.eip += 2;
+        } else if (op == 0x68) { // PUSH imm32
+            uint32_t imm32 = 0;
+            read32(cpu.eip + 1, imm32);
+            Push32(cpu, imm32);
+            cpu.eip += 5;
+        } else if (op >= 0xB0 && op <= 0xB7) { // MOV r8, imm8
+            uint8_t imm8 = 0;
+            read8(cpu.eip + 1, imm8);
+            WriteReg8(cpu, op - 0xB0, imm8);
+            cpu.eip += 2;
+        } else if (op == 0xC6) { // MOV r/m8, imm8
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok || m.reg != 0) { res.steps_executed = step; res.error = "Unsupported 0xC6"; return res; }
+            uint8_t imm8 = 0;
+            read8(cpu.eip + 1 + m.insn_len, imm8);
+            if (m.is_reg) WriteReg8(cpu, m.rm_reg, imm8);
+            else if (!WriteGuestBytes(m.ea, &imm8, 1)) { res.steps_executed = step; res.error = "Write fault 0xC6"; return res; }
+            cpu.eip += 1 + m.insn_len + 1;
+        } else if (op == 0x00 || op == 0x02 || op == 0x08 || op == 0x0A || op == 0x10 || op == 0x12 ||
+                   op == 0x18 || op == 0x1A || op == 0x20 || op == 0x22 ||
+                   op == 0x28 || op == 0x2A || op == 0x30 || op == 0x32 || op == 0x38 || op == 0x3A || op == 0x84) { // 8-bit ALU
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 8-bit ALU"; return res; }
+            uint8_t rm_v = 0;
+            if (m.is_reg) rm_v = ReadReg8(cpu, m.rm_reg);
+            else if (!ReadGuestBytes(seg_base + m.ea, &rm_v, 1)) {
+                std::ostringstream oss;
+                oss << "Read fault 8-bit ALU at EIP=0x" << std::hex << cpu.eip << " EA=0x" << (seg_base + m.ea) << " [calls:";
+                for (const auto& ci : recent_imports) oss << " " << ci;
+                oss << "]";
+                res.steps_executed = step; res.error = oss.str(); return res;
+            }
+            uint8_t r_v = ReadReg8(cpu, m.reg);
+            const bool to_reg = (op == 0x02 || op == 0x0A || op == 0x12 || op == 0x1A || op == 0x22 || op == 0x2A || op == 0x32 || op == 0x3A);
+            uint8_t a = to_reg ? r_v : rm_v;
+            uint8_t b = to_reg ? rm_v : r_v;
+            uint8_t out_v = 0;
+            bool write_back = true;
+            if (op == 0x84) {
+                cpu.zf = ((rm_v & r_v) == 0); cpu.pf = EvenParity(rm_v & r_v);
+                cpu.sf = ((rm_v & r_v) & 0x80u) != 0;
+                cpu.cf = false; cpu.of = false;
+                write_back = false;
+            } else if (op == 0x00 || op == 0x02 || op == 0x10 || op == 0x12) {
+                uint16_t carry = (op == 0x10 || op == 0x12) && cpu.cf ? 1u : 0u;
+                uint16_t sum = static_cast<uint16_t>(a) + b + carry;
+                out_v = static_cast<uint8_t>(sum);
+                cpu.cf = (sum >> 8) != 0; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0;
+                cpu.of = (((a ^ out_v) & (b ^ out_v)) & 0x80u) != 0;
+                cpu.af = ((a ^ b ^ out_v) & 0x10u) != 0;
+            } else if (op == 0x08 || op == 0x0A) {
+                out_v = a | b;
+                cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else if (op == 0x20 || op == 0x22) {
+                out_v = a & b;
+                cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else if (op == 0x30 || op == 0x32) {
+                out_v = a ^ b;
+                cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else { // 0x18/0x1A SBB, 0x28/0x2A SUB, 0x38/0x3A CMP
+                uint16_t borrow = (op == 0x18 || op == 0x1A) && cpu.cf ? 1u : 0u;
+                out_v = static_cast<uint8_t>(static_cast<uint16_t>(a) - b - borrow);
+                cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0;
+                cpu.cf = (static_cast<uint16_t>(a) < static_cast<uint16_t>(b) + borrow);
+                cpu.of = (((a ^ b) & (a ^ out_v)) & 0x80u) != 0;
+                cpu.af = ((a ^ b ^ out_v) & 0x10u) != 0;
+                if (op == 0x38 || op == 0x3A) write_back = false;
+            }
+            if (write_back) {
+                if (to_reg) WriteReg8(cpu, m.reg, out_v);
+                else if (m.is_reg) WriteReg8(cpu, m.rm_reg, out_v);
+                else WriteGuestBytes(seg_base + m.ea, &out_v, 1);
+            }
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0x04 || op == 0x0C || op == 0x14 || op == 0x1C || op == 0x24 || op == 0x2C || op == 0x34 || op == 0x3C || op == 0xA8) { // ALU/TEST al, imm8
+            uint8_t imm8 = 0;
+            read8(cpu.eip + 1, imm8);
+            uint8_t al = static_cast<uint8_t>(cpu.regs[0] & 0xFFu);
+            uint8_t out_v = al;
+            bool wb = true;
+            if (op == 0xA8) {
+                uint8_t r = al & imm8;
+                cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x80u) != 0; cpu.cf = false; cpu.of = false; wb = false;
+            } else if (op == 0x04 || op == 0x14) {
+                uint16_t carry = (op == 0x14 && cpu.cf) ? 1u : 0u;
+                uint16_t s = static_cast<uint16_t>(al) + imm8 + carry;
+                out_v = static_cast<uint8_t>(s);
+                cpu.cf = (s >> 8) != 0; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0;
+                cpu.of = (((al ^ out_v) & (imm8 ^ out_v)) & 0x80u) != 0;
+                cpu.af = ((al ^ imm8 ^ out_v) & 0x10u) != 0;
+            } else if (op == 0x0C) {
+                out_v = al | imm8; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else if (op == 0x24) {
+                out_v = al & imm8; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else if (op == 0x34) {
+                out_v = al ^ imm8; cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else { // 0x1C SBB, 0x2C SUB, 0x3C CMP
+                uint16_t borrow = (op == 0x1C && cpu.cf) ? 1u : 0u;
+                out_v = static_cast<uint8_t>(static_cast<uint16_t>(al) - imm8 - borrow);
+                cpu.zf = (out_v == 0); cpu.pf = EvenParity(out_v); cpu.sf = (out_v & 0x80u) != 0;
+                cpu.cf = (static_cast<uint16_t>(al) < static_cast<uint16_t>(imm8) + borrow);
+                cpu.of = (((al ^ imm8) & (al ^ out_v)) & 0x80u) != 0;
+                cpu.af = ((al ^ imm8 ^ out_v) & 0x10u) != 0;
+                if (op == 0x3C) wb = false;
+            }
+            if (wb) cpu.regs[0] = (cpu.regs[0] & 0xFFFFFF00u) | out_v;
+            cpu.eip += 2;
+        } else if (op >= 0xB8 && op <= 0xBF) { // MOV r32, imm32
+            uint32_t imm32 = 0;
+            read32(cpu.eip + 1, imm32);
+            cpu.regs[op - 0xB8] = imm32;
+            cpu.eip += 5;
+        } else if (op >= 0x40 && op <= 0x47) { // INC r32
+            const uint32_t r = op - 0x40;
+            const bool old_cf = cpu.cf; // INC leaves CF alone
+            cpu.regs[r] = Alu(cpu, 0, cpu.regs[r], 1, 32);
+            cpu.cf = old_cf;
+            cpu.eip += 1;
+        } else if (op >= 0x48 && op <= 0x4F) { // DEC r32
+            const uint32_t r = op - 0x48;
+            const bool old_cf = cpu.cf; // DEC leaves CF alone
+            cpu.regs[r] = Alu(cpu, 5, cpu.regs[r], 1, 32);
+            cpu.cf = old_cf;
+            cpu.eip += 1;
+        } else if (op == 0x88 || op == 0x8A) { // MOV r/m8, r8 | MOV r8, r/m8
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x88/0x8A"; return res; }
+            if (op == 0x88) {
+                uint8_t v = ReadReg8(cpu, m.reg);
+                if (m.is_reg) WriteReg8(cpu, m.rm_reg, v);
+                else if (!WriteGuestBytes(m.ea, &v, 1)) {
+                    std::ostringstream oss;
+                    oss << "Write fault 0x88 at EIP=0x" << std::hex << cpu.eip << " EA=0x" << m.ea;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+            } else {
+                uint8_t v = 0;
+                if (m.is_reg) v = ReadReg8(cpu, m.rm_reg);
+                else if (!ReadGuestBytes(m.ea, &v, 1)) {
+                    std::ostringstream oss;
+                    oss << "Read fault 0x8A at EIP=0x" << std::hex << cpu.eip << " EA=0x" << m.ea;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+                WriteReg8(cpu, m.reg, v);
+            }
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0xC1 || op == 0xD3 || op == 0xD1) { // group 2 r/m32, imm8/cl/1
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed shift"; return res; }
+            uint8_t cnt = 1;
+            uint32_t extra = 0;
+            if (op == 0xC1) { read8(cpu.eip + 1 + m.insn_len, cnt); extra = 1; }
+            else if (op == 0xD3) { cnt = static_cast<uint8_t>(cpu.regs[1] & 0xFFu); }
+            uint32_t v = 0;
+            if (m.is_reg) v = cpu.regs[m.rm_reg];
+            else if (!ReadGuestU32(seg_base + m.ea, v)) { res.steps_executed = step; res.error = "Read fault shift"; return res; }
+            const uint32_t out_v = Group2(cpu, m.reg, v, cnt, 32);
+            if (m.is_reg) cpu.regs[m.rm_reg] = out_v;
+            else WriteGuestU32(seg_base + m.ea, out_v);
+            cpu.eip += 1 + m.insn_len + extra;
+        } else if (op == 0xC0 || op == 0xD2 || op == 0xD0) { // group 2 r/m8, imm8/cl/1
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed shift8"; return res; }
+            uint8_t cnt = 1;
+            uint32_t extra = 0;
+            if (op == 0xC0) { read8(cpu.eip + 1 + m.insn_len, cnt); extra = 1; }
+            else if (op == 0xD2) { cnt = static_cast<uint8_t>(cpu.regs[1] & 0xFFu); }
+            uint8_t v = 0;
+            if (m.is_reg) v = ReadReg8(cpu, m.rm_reg);
+            else if (!ReadGuestBytes(seg_base + m.ea, &v, 1)) { res.steps_executed = step; res.error = "Read fault shift8"; return res; }
+            const uint8_t out_v = static_cast<uint8_t>(Group2(cpu, m.reg, v, cnt, 8));
+            if (m.is_reg) WriteReg8(cpu, m.rm_reg, out_v);
+            else WriteGuestBytes(seg_base + m.ea, &out_v, 1);
+            cpu.eip += 1 + m.insn_len + extra;
+        } else if (op == 0xF6) { // TEST/NOT/NEG/MUL/IMUL/DIV/IDIV r/m8
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0xF6"; return res; }
+            uint8_t v = 0;
+            if (m.is_reg) v = ReadReg8(cpu, m.rm_reg);
+            else if (!ReadGuestBytes(m.ea, &v, 1)) { res.steps_executed = step; res.error = "Read fault 0xF6"; return res; }
+            uint32_t extra = 0;
+            if (m.reg == 0 || m.reg == 1) {
+                uint8_t imm8 = 0;
+                read8(cpu.eip + 1 + m.insn_len, imm8);
+                extra = 1;
+                uint8_t r = v & imm8;
+                cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x80u) != 0; cpu.cf = false; cpu.of = false;
+            } else if (m.reg == 2) {
+                uint8_t nv = static_cast<uint8_t>(~v);
+                if (m.is_reg) WriteReg8(cpu, m.rm_reg, nv); else WriteGuestBytes(m.ea, &nv, 1);
+            } else if (m.reg == 3) {
+                uint8_t nv = static_cast<uint8_t>(-static_cast<int8_t>(v));
+                cpu.cf = (v != 0); cpu.zf = (nv == 0); cpu.pf = EvenParity(nv); cpu.sf = (nv & 0x80u) != 0; cpu.of = (v == 0x80u);
+                if (m.is_reg) WriteReg8(cpu, m.rm_reg, nv); else WriteGuestBytes(m.ea, &nv, 1);
+            } else if (m.reg == 4) {
+                uint16_t p = static_cast<uint16_t>(cpu.regs[0] & 0xFFu) * static_cast<uint16_t>(v);
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | p;
+                cpu.cf = cpu.of = ((p >> 8) != 0);
+            } else if (m.reg == 5) {
+                int16_t p = static_cast<int16_t>(static_cast<int8_t>(cpu.regs[0] & 0xFFu)) * static_cast<int16_t>(static_cast<int8_t>(v));
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | static_cast<uint16_t>(p);
+                cpu.cf = cpu.of = (p != static_cast<int8_t>(p));
+            } else if (m.reg == 6 && v != 0) {
+                uint16_t ax = static_cast<uint16_t>(cpu.regs[0] & 0xFFFFu);
+                uint8_t q = static_cast<uint8_t>(ax / v), r = static_cast<uint8_t>(ax % v);
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | (static_cast<uint16_t>(r) << 8) | q;
+            } else if (m.reg == 7 && v != 0) {
+                int16_t ax = static_cast<int16_t>(cpu.regs[0] & 0xFFFFu);
+                int8_t sv = static_cast<int8_t>(v);
+                uint8_t q = static_cast<uint8_t>(static_cast<int8_t>(ax / sv));
+                uint8_t r = static_cast<uint8_t>(static_cast<int8_t>(ax % sv));
+                cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | (static_cast<uint16_t>(r) << 8) | q;
+            } else {
+                res.steps_executed = step; res.error = "Unsupported 0xF6 subop"; return res;
+            }
+            cpu.eip += 1 + m.insn_len + extra;
+        } else if (op == 0xF7) { // TEST/NOT/NEG/MUL/DIV r/m32
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0xF7"; return res; }
+            uint32_t v = 0;
+            if (m.is_reg) v = cpu.regs[m.rm_reg];
+            else if (!ReadGuestU32(m.ea, v)) { res.steps_executed = step; res.error = "Read fault 0xF7"; return res; }
+            uint32_t extra = 0;
+            if (m.reg == 0 || m.reg == 1) {
+                uint32_t imm32 = 0;
+                read32(cpu.eip + 1 + m.insn_len, imm32);
+                extra = 4;
+                UpdateFlagsLogic32(cpu, v & imm32);
+            } else if (m.reg == 2) {
+                uint32_t nv = ~v;
+                if (m.is_reg) cpu.regs[m.rm_reg] = nv; else WriteGuestU32(m.ea, nv);
+            } else if (m.reg == 3) {
+                uint32_t nv = static_cast<uint32_t>(-static_cast<int32_t>(v));
+                UpdateFlagsSub32(cpu, 0, v, nv);
+                if (m.is_reg) cpu.regs[m.rm_reg] = nv; else WriteGuestU32(m.ea, nv);
+            } else if (m.reg == 4) {
+                uint64_t p = static_cast<uint64_t>(cpu.regs[0]) * static_cast<uint64_t>(v);
+                cpu.regs[0] = static_cast<uint32_t>(p & 0xFFFFFFFFu);
+                cpu.regs[2] = static_cast<uint32_t>(p >> 32);
+                cpu.cf = cpu.of = cpu.regs[2] != 0;
+            } else if (m.reg == 5) {
+                int64_t p = static_cast<int64_t>(static_cast<int32_t>(cpu.regs[0])) * static_cast<int64_t>(static_cast<int32_t>(v));
+                cpu.regs[0] = static_cast<uint32_t>(static_cast<uint64_t>(p) & 0xFFFFFFFFu);
+                cpu.regs[2] = static_cast<uint32_t>(static_cast<uint64_t>(p) >> 32);
+                cpu.cf = cpu.of = p != static_cast<int32_t>(p);
+            } else if (m.reg == 6 && v != 0) {
+                uint64_t num = (static_cast<uint64_t>(cpu.regs[2]) << 32) | cpu.regs[0];
+                cpu.regs[0] = static_cast<uint32_t>(num / v);
+                cpu.regs[2] = static_cast<uint32_t>(num % v);
+            } else if (m.reg == 7 && v != 0) {
+                int64_t num = (static_cast<int64_t>(static_cast<int32_t>(cpu.regs[2])) << 32) | cpu.regs[0];
+                int32_t sv = static_cast<int32_t>(v);
+                cpu.regs[0] = static_cast<uint32_t>(static_cast<int32_t>(num / sv));
+                cpu.regs[2] = static_cast<uint32_t>(static_cast<int32_t>(num % sv));
+            } else {
+                res.steps_executed = step; res.error = "Unsupported 0xF7 subop"; return res;
+            }
+            cpu.eip += 1 + m.insn_len + extra;
+        } else if (op == 0x8F) { // POP r/m32 (/0)
+            uint32_t v = 0;
+            if (!Pop32(cpu, v)) { res.steps_executed = step; res.error = "Stack underflow on 0x8F"; return res; }
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok || m.reg != 0) { res.steps_executed = step; res.error = "ModRM decode failed 0x8F"; return res; }
+            if (m.is_reg) cpu.regs[m.rm_reg] = v;
+            else WriteGuestU32(seg_base + m.ea, v);
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0x89 || op == 0x8B || op == 0x8D) { // MOV r/m32,r32 | MOV r32,r/m32 | LEA r32,m
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.error = "ModRM decode failed"; return res; }
+            if (op == 0x89) {
+                if (m.is_reg) cpu.regs[m.rm_reg] = cpu.regs[m.reg];
+                else if (!WriteGuestU32(seg_base + m.ea, cpu.regs[m.reg])) {
+                    std::ostringstream oss;
+                    oss << "Write fault in MOV 0x89 EIP=0x" << std::hex << cpu.eip << " EA=0x" << (seg_base + m.ea) << " imp=";
+                    for (const auto& ri : recent_imports) oss << ri << ",";
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+            } else if (op == 0x8B) {
+                if (m.is_reg) cpu.regs[m.reg] = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(seg_base + m.ea, cpu.regs[m.reg])) {
+                    std::ostringstream oss;
+                    oss << "Read fault in MOV 0x8B EIP=0x" << std::hex << cpu.eip << " EA=0x" << (seg_base + m.ea)
+                        << " eax=0x" << cpu.regs[0] << " ecx=0x" << cpu.regs[1] << " edx=0x" << cpu.regs[2]
+                        << " ebx=0x" << cpu.regs[3] << " esp=0x" << cpu.regs[4] << " ebp=0x" << cpu.regs[5]
+                        << " esi=0x" << cpu.regs[6] << " edi=0x" << cpu.regs[7] << " imp=";
+                    for (const auto& ri : recent_imports) oss << ri << ",";
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+            } else { // 0x8D LEA
+                if (m.is_reg) { res.error = "Invalid LEA reg"; return res; }
+                cpu.regs[m.reg] = m.ea;
+            }
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0xC7) { // MOV r/m32, imm32
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok || m.reg != 0) { res.error = "Unsupported 0xC7"; return res; }
+            uint32_t imm32 = 0;
+            if (!read32(cpu.eip + 1 + m.insn_len, imm32)) { res.error = "Read fault 0xC7"; return res; }
+            if (m.is_reg) cpu.regs[m.rm_reg] = imm32;
+            else if (!WriteGuestU32(m.ea, imm32)) { res.error = "Write fault 0xC7"; return res; }
+            cpu.eip += 1 + m.insn_len + 4;
+        } else if (op == 0xC9) { // LEAVE
+            cpu.regs[4] = cpu.regs[5];
+            Pop32(cpu, cpu.regs[5]);
+            cpu.eip += 1;
+        } else if (op == 0xC2) { // RET imm16
+            uint16_t imm16 = 0;
+            ReadGuestBytes(cpu.eip + 1, &imm16, 2);
+            uint32_t ret_va = 0;
+            if (!Pop32(cpu, ret_va)) { res.error = "Stack underflow on RET imm16"; return res; }
+            cpu.regs[4] += imm16;
+            cpu.eip = ret_va;
+        } else if (op == 0x80) { // ADD/OR/AND/SUB/XOR/CMP byte [r/m8], imm8
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x80"; return res; }
+            uint8_t imm = 0, a = 0;
+            read8(cpu.eip + 1 + m.insn_len, imm);
+            if (m.is_reg) a = ReadReg8(cpu, m.rm_reg);
+            else if (!ReadGuestBytes(seg_base + m.ea, &a, 1)) { res.steps_executed = step; res.error = "Read fault 0x80"; return res; }
+            const uint8_t out_v = static_cast<uint8_t>(Alu(cpu, m.reg, a, imm, 8));
+            const bool wb = m.reg != 7;
+            if (wb) {
+                if (m.is_reg) WriteReg8(cpu, m.rm_reg, out_v);
+                else WriteGuestBytes(seg_base + m.ea, &out_v, 1);
+            }
+            cpu.eip += 1 + m.insn_len + 1;
+        } else if (op == 0x05 || op == 0x0D || op == 0x15 || op == 0x1D || op == 0x25 || op == 0x2D || op == 0x35 || op == 0x3D || op == 0xA9) { // ALU/TEST eax, imm32
+            uint32_t imm32 = 0;
+            read32(cpu.eip + 1, imm32);
+            if (op == 0xA9) UpdateFlagsLogic32(cpu, cpu.regs[0] & imm32);
+            else {
+                const uint32_t r = Alu(cpu, static_cast<uint32_t>(op >> 3), cpu.regs[0], imm32, 32);
+                if (op != 0x3D) cpu.regs[0] = r;
+            }
+            cpu.eip += 5;
+        } else if (op == 0x31 || op == 0x33 || op == 0x29 || op == 0x2B || op == 0x11 || op == 0x13 || op == 0x19 || op == 0x1B || op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0B || op == 0x21 || op == 0x23 || op == 0x39 || op == 0x3B || op == 0x85) {
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed ALU"; return res; }
+            uint32_t rm_val = 0;
+            if (m.is_reg) rm_val = cpu.regs[m.rm_reg];
+            else if (!ReadGuestU32(seg_base + m.ea, rm_val)) {
+                std::ostringstream oss;
+                oss << "Read fault ALU at 0x" << std::hex << cpu.eip << " ea=0x" << (seg_base + m.ea) << " [bt:";
+                uint32_t fp = cpu.regs[5];
+                for (int f = 0; f < 6 && fp != 0; ++f) {
+                    uint32_t next_fp = 0, ret_va = 0;
+                    if (!ReadGuestU32(fp, next_fp) || !ReadGuestU32(fp + 4u, ret_va)) break;
+                    oss << (f == 0 ? " 0x" : ", 0x") << ret_va;
+                    if (next_fp <= fp) break;
+                    fp = next_fp;
+                }
+                oss << "]";
+                res.steps_executed = step;
+                res.error = oss.str();
+                return res;
+            }
+            const uint32_t reg_val = cpu.regs[m.reg];
+            uint32_t out_val = 0;
+            bool write_back = true;
+            bool to_reg = (op == 0x33 || op == 0x2B || op == 0x13 || op == 0x1B || op == 0x03 || op == 0x0B || op == 0x23 || op == 0x3B);
+            if (op == 0x31 || op == 0x33) { out_val = rm_val ^ reg_val; UpdateFlagsLogic32(cpu, out_val); }
+            else if (op == 0x01 || op == 0x03) {
+                const uint64_t sum = static_cast<uint64_t>(rm_val) + reg_val;
+                out_val = static_cast<uint32_t>(sum);
+                cpu.cf = (sum >> 32) != 0;
+                cpu.zf = (out_val == 0); cpu.pf = EvenParity(out_val);
+                cpu.sf = (out_val & 0x80000000u) != 0;
+                cpu.of = (((rm_val ^ out_val) & (reg_val ^ out_val)) >> 31) != 0;
+                cpu.af = ((rm_val ^ reg_val ^ out_val) & 0x10u) != 0;
+            }
+            else if (op == 0x11 || op == 0x13) {
+                uint32_t a = to_reg ? reg_val : rm_val, b = to_reg ? rm_val : reg_val;
+                uint64_t sum = static_cast<uint64_t>(a) + b + (cpu.cf ? 1ull : 0ull);
+                out_val = static_cast<uint32_t>(sum);
+                cpu.cf = (sum >> 32) != 0; cpu.zf = (out_val == 0); cpu.pf = EvenParity(out_val); cpu.sf = (out_val & 0x80000000u) != 0;
+                cpu.of = (((a ^ out_val) & (b ^ out_val)) >> 31) != 0;
+                cpu.af = ((a ^ b ^ out_val) & 0x10u) != 0;
+            }
+            else if (op == 0x19 || op == 0x1B) {
+                uint32_t a = to_reg ? reg_val : rm_val, b = to_reg ? rm_val : reg_val;
+                uint64_t borrow = cpu.cf ? 1ull : 0ull;
+                out_val = static_cast<uint32_t>(static_cast<uint64_t>(a) - b - borrow);
+                cpu.cf = (static_cast<uint64_t>(a) < static_cast<uint64_t>(b) + borrow);
+                cpu.zf = (out_val == 0); cpu.pf = EvenParity(out_val); cpu.sf = (out_val & 0x80000000u) != 0;
+                cpu.of = (((a ^ b) & (a ^ out_val)) >> 31) != 0;
+                cpu.af = ((a ^ b ^ out_val) & 0x10u) != 0;
+            }
+            else if (op == 0x09 || op == 0x0B) { out_val = rm_val | reg_val; UpdateFlagsLogic32(cpu, out_val); }
+            else if (op == 0x21 || op == 0x23) { out_val = rm_val & reg_val; UpdateFlagsLogic32(cpu, out_val); }
+            else if (op == 0x29 || op == 0x2B) {
+                uint32_t a = to_reg ? reg_val : rm_val, b = to_reg ? rm_val : reg_val;
+                out_val = a - b; UpdateFlagsSub32(cpu, a, b, out_val);
+            } else if (op == 0x39 || op == 0x3B) {
+                uint32_t a = to_reg ? reg_val : rm_val, b = to_reg ? rm_val : reg_val;
+                UpdateFlagsSub32(cpu, a, b, a - b); write_back = false;
+            } else { // 0x85 TEST
+                UpdateFlagsLogic32(cpu, rm_val & reg_val); write_back = false;
+            }
+            if (write_back) {
+                if (to_reg) cpu.regs[m.reg] = out_val;
+                else if (m.is_reg) cpu.regs[m.rm_reg] = out_val;
+                else WriteGuestU32(seg_base + m.ea, out_val);
+            }
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0x83 || op == 0x81) { // ADD/OR/AND/SUB/XOR/CMP r/m32, imm8/imm32
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.error = "ModRM decode failed 0x81/0x83"; return res; }
+            uint32_t imm = 0;
+            uint32_t imm_sz = (op == 0x83) ? 1u : 4u;
+            if (op == 0x83) { uint8_t i8 = 0; read8(cpu.eip + 1 + m.insn_len, i8); imm = static_cast<uint32_t>(static_cast<int8_t>(i8)); }
+            else { read32(cpu.eip + 1 + m.insn_len, imm); }
+            uint32_t a = 0;
+            if (m.is_reg) a = cpu.regs[m.rm_reg];
+            else if (!ReadGuestU32(seg_base + m.ea, a)) { res.error = "Read fault 0x81/0x83"; return res; }
+            const uint32_t out_val = Alu(cpu, m.reg, a, imm, 32);
+            if (m.reg != 7) {
+                if (m.is_reg) cpu.regs[m.rm_reg] = out_val;
+                else WriteGuestU32(seg_base + m.ea, out_val);
+            }
+            cpu.eip += 1 + m.insn_len + imm_sz;
+        } else if (op == 0x0F) { // Two-byte opcodes: Jcc rel32 (0x80..0x8F), MOVZX (0xB6/0xB7)
+            uint8_t op2 = 0;
+            read8(cpu.eip + 1, op2);
+            if (op2 >= 0x80 && op2 <= 0x8F) {
+                uint32_t rel32 = 0;
+                read32(cpu.eip + 2, rel32);
+                if (EvalJcc(op2, cpu)) {
+                    cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 6) + static_cast<int32_t>(rel32));
+                } else {
+                    cpu.eip += 6;
+                }
+            } else if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed MOVZX/MOVSX"; return res; }
+                if (op2 == 0xB6 || op2 == 0xBE) {
+                    uint8_t v = 0;
+                    if (m.is_reg) v = ReadReg8(cpu, m.rm_reg);
+                    else if (!ReadGuestBytes(m.ea, &v, 1)) { res.steps_executed = step; res.error = "Read fault MOVZX/SX8"; return res; }
+                    cpu.regs[m.reg] = (op2 == 0xBE) ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v))) : static_cast<uint32_t>(v);
+                } else {
+                    uint16_t v = 0;
+                    if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
+                    else if (!ReadGuestBytes(m.ea, &v, 2)) { res.steps_executed = step; res.error = "Read fault MOVZX/SX16"; return res; }
+                    cpu.regs[m.reg] = (op2 == 0xBF) ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v))) : static_cast<uint32_t>(v);
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xBA || op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB) { // BT/BTS/BTR/BTC
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed BT"; return res; }
+                uint32_t bit = 0;
+                uint32_t extra = 0;
+                uint32_t mode = m.reg;
+                uint32_t bt_ea = seg_base + m.ea;
+                if (op2 == 0xBA) {
+                    uint8_t b = 0; read8(cpu.eip + 2 + m.insn_len, b);
+                    bit = b & 31u; extra = 1;
+                } else {
+                    const uint32_t off = cpu.regs[m.reg];
+                    bit = off & 31u;
+                    // Memory form with a register bit offset addresses a bit string: the
+                    // signed offset selects the dword (EA + 4*(off>>5)). MSVC strspn/strcspn
+                    // build a 256-bit char map with BTS/BT, so 'i' (0x69) aliased '\t' without this.
+                    if (!m.is_reg) bt_ea += static_cast<uint32_t>((static_cast<int32_t>(off) >> 5) * 4);
+                    mode = (op2 == 0xA3) ? 4u : (op2 == 0xAB ? 5u : (op2 == 0xB3 ? 6u : 7u));
+                }
+                uint32_t v = 0;
+                if (m.is_reg) v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(bt_ea, v)) { res.steps_executed = step; res.error = "Read fault BT"; return res; }
+                cpu.cf = ((v >> bit) & 1u) != 0;
+                if (mode == 5) v |= (1u << bit);
+                else if (mode == 6) v &= ~(1u << bit);
+                else if (mode == 7) v ^= (1u << bit);
+                if (mode >= 5) {
+                    if (m.is_reg) cpu.regs[m.rm_reg] = v; else WriteGuestU32(bt_ea, v);
+                }
+                cpu.eip += 2 + m.insn_len + extra;
+            } else if (op2 == 0xAF) { // IMUL r32, r/m32
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed IMUL2"; return res; }
+                uint32_t v = 0;
+                if (m.is_reg) v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(seg_base + m.ea, v)) { res.steps_executed = step; res.error = "Read fault IMUL2"; return res; }
+                int64_t prod = static_cast<int64_t>(static_cast<int32_t>(cpu.regs[m.reg])) * static_cast<int64_t>(static_cast<int32_t>(v));
+                cpu.regs[m.reg] = static_cast<uint32_t>(prod & 0xFFFFFFFFll);
+                cpu.cf = cpu.of = prod != static_cast<int32_t>(prod);
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 >= 0xC8 && op2 <= 0xCF) { // BSWAP r32
+                uint32_t& r = cpu.regs[op2 - 0xC8];
+                r = ((r & 0x000000FFu) << 24) | ((r & 0x0000FF00u) << 8) | ((r & 0x00FF0000u) >> 8) | ((r & 0xFF000000u) >> 24);
+                cpu.eip += 2;
+            } else if (op2 == 0xBC || op2 == 0xBD) { // BSF / BSR r32, r/m32
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed BSF/BSR"; return res; }
+                uint32_t v = 0;
+                if (m.is_reg) v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(seg_base + m.ea, v)) { res.steps_executed = step; res.error = "Read fault BSF/BSR"; return res; }
+                cpu.zf = (v == 0); cpu.pf = EvenParity(v);
+                if (v != 0) {
+                    cpu.regs[m.reg] = (op2 == 0xBC) ? static_cast<uint32_t>(__builtin_ctz(v)) : static_cast<uint32_t>(31 - __builtin_clz(v));
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xC1 || op2 == 0xB1) { // XADD / CMPXCHG r/m32, r32
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed XADD/CMPXCHG"; return res; }
+                uint32_t rm_v = 0;
+                if (m.is_reg) rm_v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(seg_base + m.ea, rm_v)) { res.steps_executed = step; res.error = "Read fault XADD/CMPXCHG"; return res; }
+                if (op2 == 0xC1) {
+                    const uint32_t sum = Alu(cpu, 0, rm_v, cpu.regs[m.reg], 32);
+                    cpu.regs[m.reg] = rm_v;
+                    if (m.is_reg) cpu.regs[m.rm_reg] = sum; else WriteGuestU32(seg_base + m.ea, sum);
+                } else {
+                    UpdateFlagsSub32(cpu, cpu.regs[0], rm_v, cpu.regs[0] - rm_v);
+                    if (cpu.regs[0] == rm_v) {
+                        if (m.is_reg) cpu.regs[m.rm_reg] = cpu.regs[m.reg]; else WriteGuestU32(seg_base + m.ea, cpu.regs[m.reg]);
+                    } else {
+                        cpu.regs[0] = rm_v;
+                    }
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC || op2 == 0xAD) { // SHLD / SHRD r/m32, r32, imm8/CL
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed SHLD/SHRD"; return res; }
+                uint8_t cnt = 0;
+                uint32_t extra = 0;
+                if (op2 == 0xA4 || op2 == 0xAC) { read8(cpu.eip + 2 + m.insn_len, cnt); extra = 1; }
+                else { cnt = static_cast<uint8_t>(cpu.regs[1] & 0x1Fu); }
+                cnt &= 0x1Fu;
+                uint32_t dst_v = 0;
+                if (m.is_reg) dst_v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(seg_base + m.ea, dst_v)) { res.steps_executed = step; res.error = "Read fault SHLD/SHRD"; return res; }
+                if (cnt > 0) {
+                    const uint32_t src_v = cpu.regs[m.reg];
+                    bool new_cf = false;
+                    uint32_t out_v = dst_v;
+                    if (op2 == 0xA4 || op2 == 0xA5) { // SHLD
+                        new_cf = ((dst_v >> (32 - cnt)) & 1u) != 0;
+                        out_v = (dst_v << cnt) | (src_v >> (32 - cnt));
+                    } else { // SHRD
+                        new_cf = ((dst_v >> (cnt - 1)) & 1u) != 0;
+                        out_v = (dst_v >> cnt) | (src_v << (32 - cnt));
+                    }
+                    UpdateFlagsLogic32(cpu, out_v);
+                    cpu.cf = new_cf;
+                    cpu.of = ((out_v ^ dst_v) & 0x80000000u) != 0; // sign change (defined for a count of 1)
+                    if (m.is_reg) cpu.regs[m.rm_reg] = out_v;
+                    else WriteGuestU32(seg_base + m.ea, out_v);
+                }
+                cpu.eip += 2 + m.insn_len + extra;
+            } else if (op2 == 0xA2) { // CPUID
+                const uint32_t leaf = cpu.regs[0];
+                if (leaf == 0) {
+                    cpu.regs[0] = 1; // max basic leaf
+                    cpu.regs[3] = 0x756e6547u; // "Genu" (ebx)
+                    cpu.regs[2] = 0x49656e69u; // "ineI" (edx)
+                    cpu.regs[1] = 0x6c65746eu; // "ntel" (ecx)
+                } else if (leaf == 1) {
+                    cpu.regs[0] = 0x000006F2u;
+                    cpu.regs[3] = 0x00010800u;
+                    cpu.regs[1] = 0x00000001u; // SSE3
+                    cpu.regs[2] = 0x07808001u; // FPU + CMOV + MMX + SSE + SSE2
+                    static const bool no_sse = std::getenv("MACKY_CPUID_NO_SSE") != nullptr; // diagnostics: force x87/MMX paths
+                    if (no_sse) { cpu.regs[1] = 0; cpu.regs[2] &= ~0x06000000u; }
+                    static const bool no_simd = std::getenv("MACKY_CPUID_NO_SIMD") != nullptr; // also hide MMX
+                    if (no_simd) { cpu.regs[1] = 0; cpu.regs[2] &= ~0x06800000u; }
+                } else {
+                    cpu.regs[0] = 0; cpu.regs[1] = 0; cpu.regs[2] = 0; cpu.regs[3] = 0;
+                }
+                cpu.eip += 2;
+            } else if (op2 == 0x31) { // RDTSC
+                static uint64_t tsc = 1000000000ull;
+                tsc += 100ull;
+                cpu.regs[0] = static_cast<uint32_t>(tsc & 0xFFFFFFFFu);
+                cpu.regs[2] = static_cast<uint32_t>(tsc >> 32);
+                cpu.eip += 2;
+            } else if (op2 >= 0x40 && op2 <= 0x4F) { // CMOVcc
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed CMOVcc"; return res; }
+                uint32_t v = 0;
+                if (m.is_reg) v = cpu.regs[m.rm_reg];
+                else if (!ReadGuestU32(m.ea, v)) { res.steps_executed = step; res.error = "Read fault CMOVcc"; return res; }
+                if (EvalJcc(op2, cpu)) cpu.regs[m.reg] = v;
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 >= 0x90 && op2 <= 0x9F) { // SETcc
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed SETcc"; return res; }
+                uint8_t b = EvalJcc(op2, cpu) ? 1u : 0u;
+                if (m.is_reg) WriteReg8(cpu, m.rm_reg, b);
+                else WriteGuestBytes(m.ea, &b, 1);
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x54 || op2 == 0x55 || op2 == 0x56 || op2 == 0x57 || op2 == 0x28 || op2 == 0x29 ||
+                       op2 == 0x10 || op2 == 0x11 || op2 == 0x12 || op2 == 0x13 || op2 == 0x14 || op2 == 0x15 ||
+                       op2 == 0x16 || op2 == 0x17 || op2 == 0x2E || op2 == 0x2F || op2 == 0x51 ||
+                       op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5C || op2 == 0x5D ||
+                       op2 == 0x5E || op2 == 0x5F) {
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed SSE"; return res; }
+                if (op2 >= 0x54 && op2 <= 0x57) { // andps / andnps / orps / xorps
+                    uint8_t src[16]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, src, 16);
+                    for (int i = 0; i < 16; ++i) {
+                        if (op2 == 0x54) cpu.xmm[m.reg][i] &= src[i];
+                        else if (op2 == 0x55) cpu.xmm[m.reg][i] = static_cast<uint8_t>(~cpu.xmm[m.reg][i] & src[i]);
+                        else if (op2 == 0x56) cpu.xmm[m.reg][i] |= src[i];
+                        else cpu.xmm[m.reg][i] ^= src[i];
+                    }
+                } else if (op2 == 0x12) { // movhlps / movlps load
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg] + 8, 8);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg], 8);
+                } else if (op2 == 0x13) { // movlps store
+                    if (!m.is_reg) WriteGuestBytes(m.ea, cpu.xmm[m.reg], 8);
+                } else if (op2 == 0x16) { // movlhps / movhps load
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg] + 8, cpu.xmm[m.rm_reg], 8);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg] + 8, 8);
+                } else if (op2 == 0x17) { // movhps store
+                    if (!m.is_reg) WriteGuestBytes(m.ea, cpu.xmm[m.reg] + 8, 8);
+                } else if (op2 == 0x14 || op2 == 0x15) { // unpcklps / unpckhps
+                    uint32_t a[4]{}, b[4]{}, dst[4]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                    int off = (op2 == 0x15) ? 2 : 0;
+                    dst[0] = a[off]; dst[1] = b[off]; dst[2] = a[off + 1]; dst[3] = b[off + 1];
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                } else if (op2 == 0x5A) { // cvtps2pd xmm, xmm/m64
+                    float f[2]{};
+                    if (m.is_reg) std::memcpy(f, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, f, 8);
+                    double d[2] = {static_cast<double>(f[0]), static_cast<double>(f[1])};
+                    std::memcpy(cpu.xmm[m.reg], d, 16);
+                } else if (op2 == 0x2E || op2 == 0x2F) { // ucomiss / comiss
+                    float a = 0.0f, b = 0.0f;
+                    std::memcpy(&a, cpu.xmm[m.reg], 4);
+                    if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(m.ea, &b, 4);
+                    if (std::isnan(a) || std::isnan(b)) { cpu.zf = true; cpu.cf = true; cpu.pf = true; }
+                    else if (a < b) { cpu.zf = false; cpu.cf = true; cpu.pf = false; }
+                    else if (a > b) { cpu.zf = false; cpu.cf = false; cpu.pf = false; }
+                    else { cpu.zf = true; cpu.cf = false; cpu.pf = false; }
+                    cpu.of = false;
+                } else if (op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F) {
+                    float a[4]{}, b[4]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                    for (int i = 0; i < 4; ++i) {
+                        a[i] = SseArith<float>(op2, a[i], b[i]);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], a, 16);
+                } else if (op2 == 0x28 || op2 == 0x10) { // movaps / movups load
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.reg], cpu.xmm[m.rm_reg], 16);
+                    else ReadGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                } else { // movaps / movups store
+                    if (m.is_reg) std::memcpy(cpu.xmm[m.rm_reg], cpu.xmm[m.reg], 16);
+                    else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 16);
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x2A) { // CVTPI2PS xmm, mm/m64: two int32 -> two floats (upper half kept)
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0x2A"; return res; }
+                int32_t iv[2]{};
+                if (m.is_reg) std::memcpy(iv, &cpu.mm[m.rm_reg], 8);
+                else if (!ReadGuestBytes(seg_base + m.ea, iv, 8)) { res.steps_executed = step; res.error = "Read fault CVTPI2PS"; return res; }
+                const float f[2] = {static_cast<float>(iv[0]), static_cast<float>(iv[1])};
+                std::memcpy(cpu.xmm[m.reg], f, 8);
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x2C || op2 == 0x2D) { // CVTTPS2PI / CVTPS2PI mm, xmm/m64
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0x2C/2D"; return res; }
+                float f[2]{};
+                if (m.is_reg) std::memcpy(f, cpu.xmm[m.rm_reg], 8);
+                else if (!ReadGuestBytes(seg_base + m.ea, f, 8)) { res.steps_executed = step; res.error = "Read fault CVTPS2PI"; return res; }
+                int32_t iv[2];
+                for (int i = 0; i < 2; ++i) {
+                    const double v = (op2 == 0x2C) ? std::trunc(f[i]) : std::nearbyint(f[i]);
+                    iv[i] = (v >= -2147483648.0 && v < 2147483648.0) ? static_cast<int32_t>(v) : INT32_MIN; // integer indefinite
+                }
+                std::memcpy(&cpu.mm[m.reg], iv, 8);
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x6E || op2 == 0x7E) { // MOVD mm, r/m32 | MOVD r/m32, mm
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed MOVD mm"; return res; }
+                if (op2 == 0x6E) {
+                    uint32_t v = 0;
+                    if (m.is_reg) v = cpu.regs[m.rm_reg];
+                    else if (!ReadGuestU32(seg_base + m.ea, v)) { res.steps_executed = step; res.error = "Read fault MOVD mm"; return res; }
+                    cpu.mm[m.reg] = v;
+                } else {
+                    const uint32_t v = static_cast<uint32_t>(cpu.mm[m.reg]);
+                    if (m.is_reg) cpu.regs[m.rm_reg] = v;
+                    else if (!WriteGuestU32(seg_base + m.ea, v)) { res.steps_executed = step; res.error = "Write fault MOVD mm"; return res; }
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x6F || op2 == 0x7F) { // MOVQ mm, mm/m64 | MOVQ mm/m64, mm
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed MOVQ mm"; return res; }
+                if (op2 == 0x6F) {
+                    if (m.is_reg) cpu.mm[m.reg] = cpu.mm[m.rm_reg];
+                    else if (!ReadGuestBytes(seg_base + m.ea, &cpu.mm[m.reg], 8)) { res.steps_executed = step; res.error = "Read fault MOVQ mm"; return res; }
+                } else {
+                    if (m.is_reg) cpu.mm[m.rm_reg] = cpu.mm[m.reg];
+                    else if (!WriteGuestBytes(seg_base + m.ea, &cpu.mm[m.reg], 8)) { res.steps_executed = step; res.error = "Write fault MOVQ mm"; return res; }
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xC6) { // SHUFPS xmm1, xmm2/m128, imm8
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0xC6"; return res; }
+                float a[4]{}, b[4]{}, dst[4]{};
+                std::memcpy(a, cpu.xmm[m.reg], 16);
+                if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, b, 16);
+                uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
+                dst[0] = a[imm & 3];
+                dst[1] = a[(imm >> 2) & 3];
+                dst[2] = b[(imm >> 4) & 3];
+                dst[3] = b[(imm >> 6) & 3];
+                std::memcpy(cpu.xmm[m.reg], dst, 16);
+                cpu.eip += 2 + m.insn_len + 1;
+            } else if (op2 == 0xC7) { // CMPXCHG8B m64 (/1)
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || m.is_reg) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0xC7"; return res; }
+                uint32_t lo = 0, hi = 0;
+                ReadGuestU32(seg_base + m.ea, lo);
+                ReadGuestU32(seg_base + m.ea + 4, hi);
+                if (lo == cpu.regs[0] && hi == cpu.regs[2]) {
+                    cpu.zf = true;
+                    WriteGuestU32(seg_base + m.ea, cpu.regs[3]);     // ebx
+                    WriteGuestU32(seg_base + m.ea + 4, cpu.regs[1]); // ecx
+                } else {
+                    cpu.zf = false;
+                    cpu.regs[0] = lo;
+                    cpu.regs[2] = hi;
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x18 || op2 == 0x1F) { // PREFETCH / Multi-byte NOP
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0x1F"; return res; }
+                cpu.eip += 2 + m.insn_len;
+            } else if ((op2 >= 0x60 && op2 <= 0x6B) || (op2 >= 0x74 && op2 <= 0x76) || (op2 >= 0xD1 && op2 <= 0xFE &&
+                       op2 != 0xD6 && op2 != 0xD7 && op2 != 0xE6 && op2 != 0xE7 && op2 != 0xF0 && op2 != 0xF7 && op2 != 0xFF)) {
+                // MMX packed integer op: mm, mm/m64
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed MMX"; return res; }
+                uint64_t src = 0;
+                if (m.is_reg) src = cpu.mm[m.rm_reg];
+                else if (!ReadGuestBytes(seg_base + m.ea, &src, 8)) { res.steps_executed = step; res.error = "Read fault MMX"; return res; }
+                uint64_t out = 0;
+                if (!mmx::Binary(op2, cpu.mm[m.reg], src, out)) {
+                    std::ostringstream oss; oss << "Unsupported MMX 0x0F 0x" << std::hex << int(op2) << " at 0x" << cpu.eip;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+                cpu.mm[m.reg] = out;
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 >= 0x71 && op2 <= 0x73) { // PSxx mm, imm8 (/2 srl, /4 sra, /6 sll; 0x73 only /2 /6)
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || !m.is_reg) { res.steps_executed = step; res.error = "ModRM decode failed MMX shift imm"; return res; }
+                uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
+                uint64_t& r = cpu.mm[m.rm_reg];
+                const uint8_t sub = static_cast<uint8_t>(m.reg);
+                bool ok = true;
+                if (op2 == 0x71) { if (sub == 2) r = mmx::ShiftRightLogical<uint16_t>(r, imm); else if (sub == 4) r = mmx::ShiftRightArith<uint16_t>(r, imm); else if (sub == 6) r = mmx::ShiftLeft<uint16_t>(r, imm); else ok = false; }
+                else if (op2 == 0x72) { if (sub == 2) r = mmx::ShiftRightLogical<uint32_t>(r, imm); else if (sub == 4) r = mmx::ShiftRightArith<uint32_t>(r, imm); else if (sub == 6) r = mmx::ShiftLeft<uint32_t>(r, imm); else ok = false; }
+                else { if (sub == 2) r = mmx::ShiftRightLogical<uint64_t>(r, imm); else if (sub == 6) r = mmx::ShiftLeft<uint64_t>(r, imm); else ok = false; }
+                if (!ok) { res.steps_executed = step; res.error = "Unsupported MMX shift /" + std::to_string(sub); return res; }
+                cpu.eip += 2 + m.insn_len + 1;
+            } else if (op2 == 0x70) { // PSHUFW mm, mm/m64, imm8
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed PSHUFW"; return res; }
+                uint64_t src = 0;
+                if (m.is_reg) src = cpu.mm[m.rm_reg];
+                else if (!ReadGuestBytes(seg_base + m.ea, &src, 8)) { res.steps_executed = step; res.error = "Read fault PSHUFW"; return res; }
+                uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
+                uint16_t w[4], o[4]; std::memcpy(w, &src, 8);
+                for (int i = 0; i < 4; ++i) o[i] = w[(imm >> (2 * i)) & 3];
+                std::memcpy(&cpu.mm[m.reg], o, 8);
+                cpu.eip += 2 + m.insn_len + 1;
+            } else if (op2 == 0xC4) { // PINSRW mm, r32/m16, imm8
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed PINSRW mm"; return res; }
+                uint16_t v = 0;
+                if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg]);
+                else if (!ReadGuestBytes(seg_base + m.ea, &v, 2)) { res.steps_executed = step; res.error = "Read fault PINSRW mm"; return res; }
+                uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
+                const unsigned sh = (imm & 3u) * 16u;
+                cpu.mm[m.reg] = (cpu.mm[m.reg] & ~(0xFFFFull << sh)) | (uint64_t(v) << sh);
+                cpu.eip += 2 + m.insn_len + 1;
+            } else if (op2 == 0xC5) { // PEXTRW r32, mm, imm8
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || !m.is_reg) { res.steps_executed = step; res.error = "ModRM decode failed PEXTRW mm"; return res; }
+                uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
+                cpu.regs[m.reg] = static_cast<uint32_t>((cpu.mm[m.rm_reg] >> ((imm & 3u) * 16u)) & 0xFFFFu);
+                cpu.eip += 2 + m.insn_len + 1;
+            } else if (op2 == 0xD7) { // PMOVMSKB r32, mm
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || !m.is_reg) { res.steps_executed = step; res.error = "ModRM decode failed PMOVMSKB mm"; return res; }
+                uint32_t mask = 0;
+                for (int i = 0; i < 8; ++i) if ((cpu.mm[m.rm_reg] >> (8 * i + 7)) & 1u) mask |= 1u << i;
+                cpu.regs[m.reg] = mask;
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xE7) { // MOVNTQ m64, mm
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || m.is_reg) { res.steps_executed = step; res.error = "ModRM decode failed MOVNTQ"; return res; }
+                if (!WriteGuestBytes(seg_base + m.ea, &cpu.mm[m.reg], 8)) { res.steps_executed = step; res.error = "Write fault MOVNTQ"; return res; }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0xF7) { // MASKMOVQ mm1, mm2: bytes of mm1 where mm2's top bit is set, to ds:[edi]
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok || !m.is_reg) { res.steps_executed = step; res.error = "ModRM decode failed MASKMOVQ"; return res; }
+                for (int i = 0; i < 8; ++i) {
+                    if ((cpu.mm[m.rm_reg] >> (8 * i + 7)) & 1u) {
+                        const uint8_t b = static_cast<uint8_t>(cpu.mm[m.reg] >> (8 * i));
+                        WriteGuestBytes(seg_base + cpu.regs[7] + i, &b, 1);
+                    }
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x77) { // EMMS
+                cpu.eip += 2;
+            } else if (op2 == 0xAE) { // LDMXCSR / STMXCSR / fences
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0xAE"; return res; }
+                if (!m.is_reg && m.reg == 3) { // STMXCSR m32
+                    WriteGuestU32(seg_base + m.ea, 0x1F80u);
+                }
+                cpu.eip += 2 + m.insn_len;
+            } else {
+                std::ostringstream oss;
+                oss << "Unsupported 0x0F 0x" << std::hex << static_cast<int>(op2) << " at 0x" << cpu.eip;
+                res.steps_executed = step;
+                res.error = oss.str();
+                return res;
+            }
+        } else if (op >= 0xD8 && op <= 0xDF) { // x87 FPU
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed x87"; return res; }
+            auto st = [&](int idx) -> double& { return cpu.st[(cpu.top + idx) & 7]; };
+            auto fpu_push = [&](double v) {
+                cpu.top = (cpu.top - 1) & 7;
+                cpu.st[cpu.top] = v;
+                cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x3800u) | ((cpu.top & 7) << 11));
+            };
+            auto fpu_pop = [&]() {
+                cpu.top = (cpu.top + 1) & 7;
+                cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x3800u) | ((cpu.top & 7) << 11));
+            };
+            // Rounding by the control word's RC field (FIST/FISTP/FRNDINT): 0 nearest-even,
+            // 1 down, 2 up, 3 toward zero. MSVC's x87 (int)f sets RC=3 with FLDCW around FISTP.
+            auto fpu_round = [&](double v) -> double {
+                switch ((cpu.fpu_cw >> 10) & 3u) {
+                    case 1: return std::floor(v);
+                    case 2: return std::ceil(v);
+                    case 3: return std::trunc(v);
+                    default: return std::nearbyint(v);
+                }
+            };
+            // Integer store with the x87 "integer indefinite" for NaN or out-of-range values.
+            auto fpu_to_int = [&](double v, int bits) -> int64_t {
+                const double r = fpu_round(v);
+                const double lim = std::ldexp(1.0, bits - 1);
+                if (std::isnan(r) || r >= lim || r < -lim) return bits == 64 ? INT64_MIN : -(int64_t{1} << (bits - 1));
+                return static_cast<int64_t>(r);
+            };
+            auto fpu_trunc_int = [&](double v, int bits) -> int64_t { // FISTTP: always toward zero
+                const double r = std::trunc(v);
+                const double lim = std::ldexp(1.0, bits - 1);
+                if (std::isnan(r) || r >= lim || r < -lim) return bits == 64 ? INT64_MIN : -(int64_t{1} << (bits - 1));
+                return static_cast<int64_t>(r);
+            };
+            auto fpu_cmp = [&](double a, double b, bool eflags) {
+                if (std::isnan(a) || std::isnan(b)) {
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x4500u) | 0x4500u);
+                    if (eflags) { cpu.zf = true; cpu.cf = true; cpu.pf = true; }
+                } else if (a < b) {
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x4500u) | 0x0100u);
+                    if (eflags) { cpu.zf = false; cpu.cf = true; cpu.pf = false; }
+                } else if (a > b) {
+                    cpu.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x4500u);
+                    if (eflags) { cpu.zf = false; cpu.cf = false; cpu.pf = false; }
+                } else {
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x4500u) | 0x4000u);
+                    if (eflags) { cpu.zf = true; cpu.cf = false; cpu.pf = false; }
+                }
+            };
+            auto read_f32 = [&](uint32_t ea) { float f = 0.0f; ReadGuestBytes(ea, &f, 4); return static_cast<double>(f); };
+            auto read_f64 = [&](uint32_t ea) { double d = 0.0; ReadGuestBytes(ea, &d, 8); return d; };
+            auto read_f80 = [&](uint32_t ea) -> double {
+                uint8_t b[10]{};
+                ReadGuestBytes(ea, b, 10);
+                uint64_t mant = 0;
+                std::memcpy(&mant, b, 8);
+                uint16_t se = static_cast<uint16_t>(b[8]) | (static_cast<uint16_t>(b[9]) << 8);
+                int sign = (se & 0x8000u) ? -1 : 1;
+                int exp = se & 0x7FFFu;
+                if (exp == 0 && mant == 0) return sign < 0 ? -0.0 : 0.0;
+                if (exp == 0x7FFFu) return std::numeric_limits<double>::quiet_NaN();
+                double val = std::ldexp(static_cast<double>(mant), (exp == 0 ? 1 : exp) - 16383 - 63);
+                return sign * val;
+            };
+            auto write_f80 = [&](uint32_t ea, double d) {
+                uint8_t b[10]{};
+                if (d != 0.0) {
+                    bool neg = std::signbit(d);
+                    double ad = std::fabs(d);
+                    int exp = 0;
+                    double frac = std::frexp(ad, &exp);
+                    uint64_t mant = static_cast<uint64_t>(frac * (1ULL << 63) * 2.0);
+                    uint16_t se = static_cast<uint16_t>((neg ? 0x8000u : 0u) | static_cast<uint16_t>(exp + 16382));
+                    std::memcpy(b, &mant, 8);
+                    b[8] = static_cast<uint8_t>(se & 0xFFu);
+                    b[9] = static_cast<uint8_t>(se >> 8);
+                }
+                WriteGuestBytes(ea, b, 10);
+            };
+            const uint8_t modrm_byte = [&]() { uint8_t x = 0; read8(cpu.eip + 1, x); return x; }();
+            const int rm_i = modrm_byte & 7;
+
+            if (op == 0xD8) {
+                double rhs = m.is_reg ? st(rm_i) : read_f32(seg_base + m.ea);
+                switch (m.reg) {
+                    case 0: st(0) += rhs; break;
+                    case 1: st(0) *= rhs; break;
+                    case 2: fpu_cmp(st(0), rhs, false); break;
+                    case 3: fpu_cmp(st(0), rhs, false); fpu_pop(); break;
+                    case 4: st(0) -= rhs; break;
+                    case 5: st(0) = rhs - st(0); break;
+                    case 6: st(0) /= rhs; break;
+                    case 7: st(0) = rhs / st(0); break;
+                }
+            } else if (op == 0xD9) {
+                if (!m.is_reg) {
+                    switch (m.reg) {
+                        case 0: fpu_push(read_f32(seg_base + m.ea)); break;
+                        case 2: { float f = static_cast<float>(st(0)); WriteGuestBytes(seg_base + m.ea, &f, 4); break; }
+                        case 3: { float f = static_cast<float>(st(0)); WriteGuestBytes(seg_base + m.ea, &f, 4); fpu_pop(); break; }
+                        case 5: ReadGuestBytes(seg_base + m.ea, &cpu.fpu_cw, 2); break;
+                        case 7: WriteGuestBytes(seg_base + m.ea, &cpu.fpu_cw, 2); break;
+                        default: { std::ostringstream oss; oss << "Unsupported x87 0xD9 mem /" << m.reg << " at 0x" << std::hex << cpu.eip; res.steps_executed = step; res.error = oss.str(); return res; }
+                    }
+                } else if (modrm_byte >= 0xC0 && modrm_byte <= 0xC7) {
+                    fpu_push(st(rm_i));
+                } else if (modrm_byte >= 0xC8 && modrm_byte <= 0xCF) {
+                    std::swap(st(0), st(rm_i));
+                } else if (modrm_byte == 0xD0) {
+                    // fnop
+                } else if (modrm_byte == 0xE0) { st(0) = -st(0);
+                } else if (modrm_byte == 0xE1) { st(0) = std::fabs(st(0));
+                } else if (modrm_byte == 0xE4) { fpu_cmp(st(0), 0.0, false);
+                } else if (modrm_byte == 0xE8) { fpu_push(1.0);
+                } else if (modrm_byte == 0xE9) { fpu_push(std::log2(10.0));
+                } else if (modrm_byte == 0xEA) { fpu_push(std::log2(std::exp(1.0)));
+                } else if (modrm_byte == 0xEB) { fpu_push(3.14159265358979323846);
+                } else if (modrm_byte == 0xEC) { fpu_push(std::log10(2.0));
+                } else if (modrm_byte == 0xED) { fpu_push(std::log(2.0));
+                } else if (modrm_byte == 0xEE) { fpu_push(0.0);
+                } else if (modrm_byte == 0xFA) { st(0) = (st(0) < 0) ? -std::numeric_limits<double>::quiet_NaN() : std::sqrt(st(0));
+                } else if (modrm_byte == 0xFB) { double a = st(0); st(0) = std::sin(a); fpu_push(std::cos(a));
+                } else if (modrm_byte == 0xFC) { st(0) = fpu_round(st(0));
+                } else if (modrm_byte == 0xFD) { st(0) = std::ldexp(st(0), static_cast<int>(st(1)));
+                } else if (modrm_byte == 0xFE) { st(0) = std::sin(st(0));
+                } else if (modrm_byte == 0xFF) { st(0) = std::cos(st(0));
+                } else if (modrm_byte == 0xF0) { st(0) = std::exp2(st(0)) - 1.0;
+                } else if (modrm_byte == 0xF1) { double r = st(1) * std::log2(st(0)); fpu_pop(); st(0) = r;
+                } else if (modrm_byte == 0xF2) { st(0) = std::tan(st(0)); fpu_push(1.0);
+                } else if (modrm_byte == 0xF3) { double r = std::atan2(st(1), st(0)); fpu_pop(); st(0) = r;
+                } else {
+                    std::ostringstream oss; oss << "Unsupported x87 0xD9 0x" << std::hex << static_cast<int>(modrm_byte) << " at 0x" << cpu.eip;
+                    res.steps_executed = step; res.error = oss.str(); return res;
+                }
+            } else if (op == 0xDA) {
+                if (!m.is_reg) {
+                    int32_t iv = 0; ReadGuestBytes(seg_base + m.ea, &iv, 4);
+                    double rhs = static_cast<double>(iv);
+                    switch (m.reg) {
+                        case 0: st(0) += rhs; break;
+                        case 1: st(0) *= rhs; break;
+                        case 2: fpu_cmp(st(0), rhs, false); break;
+                        case 3: fpu_cmp(st(0), rhs, false); fpu_pop(); break;
+                        case 4: st(0) -= rhs; break;
+                        case 5: st(0) = rhs - st(0); break;
+                        case 6: st(0) /= rhs; break;
+                        case 7: st(0) = rhs / st(0); break;
+                    }
+                } else if (modrm_byte == 0xE9) {
+                    fpu_cmp(st(0), st(1), false); fpu_pop(); fpu_pop();
+                } else {
+                    bool cond = false;
+                    if (m.reg == 0) cond = cpu.cf;
+                    else if (m.reg == 1) cond = cpu.zf;
+                    else if (m.reg == 2) cond = cpu.cf || cpu.zf;
+                    if (cond) st(0) = st(rm_i);
+                }
+            } else if (op == 0xDB) {
+                if (!m.is_reg) {
+                    switch (m.reg) {
+                        case 0: { int32_t iv = 0; ReadGuestBytes(seg_base + m.ea, &iv, 4); fpu_push(static_cast<double>(iv)); break; }
+                        case 1: { int32_t iv = static_cast<int32_t>(fpu_trunc_int(st(0), 32)); WriteGuestBytes(seg_base + m.ea, &iv, 4); fpu_pop(); break; }
+                        case 2: { int32_t iv = static_cast<int32_t>(fpu_to_int(st(0), 32)); WriteGuestBytes(seg_base + m.ea, &iv, 4); break; }
+                        case 3: { int32_t iv = static_cast<int32_t>(fpu_to_int(st(0), 32)); WriteGuestBytes(seg_base + m.ea, &iv, 4); fpu_pop(); break; }
+                        case 5: fpu_push(read_f80(seg_base + m.ea)); break;
+                        case 7: write_f80(seg_base + m.ea, st(0)); fpu_pop(); break;
+                        default: { std::ostringstream oss; oss << "Unsupported x87 0xDB mem /" << m.reg << " at 0x" << std::hex << cpu.eip; res.steps_executed = step; res.error = oss.str(); return res; }
+                    }
+                } else if (modrm_byte == 0xE3) {
+                    cpu.top = 0; cpu.fpu_cw = 0x037Fu; cpu.fpu_sw = 0;
+                    for (int i = 0; i < 8; ++i) cpu.st[i] = 0.0;
+                } else if (modrm_byte == 0xE2) {
+                    cpu.fpu_sw &= 0x7F00u;
+                } else if (modrm_byte >= 0xE8 && modrm_byte <= 0xF7) {
+                    fpu_cmp(st(0), st(rm_i), true);
+                } else {
+                    bool cond = false;
+                    if (m.reg == 0) cond = !cpu.cf;
+                    else if (m.reg == 1) cond = !cpu.zf;
+                    else if (m.reg == 2) cond = !cpu.cf && !cpu.zf;
+                    if (cond) st(0) = st(rm_i);
+                }
+            } else if (op == 0xDC) {
+                if (!m.is_reg) {
+                    double rhs = read_f64(seg_base + m.ea);
+                    switch (m.reg) {
+                        case 0: st(0) += rhs; break;
+                        case 1: st(0) *= rhs; break;
+                        case 2: fpu_cmp(st(0), rhs, false); break;
+                        case 3: fpu_cmp(st(0), rhs, false); fpu_pop(); break;
+                        case 4: st(0) -= rhs; break;
+                        case 5: st(0) = rhs - st(0); break;
+                        case 6: st(0) /= rhs; break;
+                        case 7: st(0) = rhs / st(0); break;
+                    }
+                } else {
+                    switch (m.reg) {
+                        case 0: st(rm_i) += st(0); break;
+                        case 1: st(rm_i) *= st(0); break;
+                        case 4: st(rm_i) = st(0) - st(rm_i); break;
+                        case 5: st(rm_i) -= st(0); break;
+                        case 6: st(rm_i) = st(0) / st(rm_i); break;
+                        case 7: st(rm_i) /= st(0); break;
+                    }
+                }
+            } else if (op == 0xDD) {
+                if (!m.is_reg) {
+                    switch (m.reg) {
+                        case 0: fpu_push(read_f64(seg_base + m.ea)); break;
+                        case 1: { int64_t iv = fpu_trunc_int(st(0), 64); WriteGuestBytes(seg_base + m.ea, &iv, 8); fpu_pop(); break; }
+                        case 2: { double d = st(0); WriteGuestBytes(seg_base + m.ea, &d, 8); break; }
+                        case 3: { double d = st(0); WriteGuestBytes(seg_base + m.ea, &d, 8); fpu_pop(); break; }
+                        case 7: WriteGuestBytes(seg_base + m.ea, &cpu.fpu_sw, 2); break;
+                        default: { std::ostringstream oss; oss << "Unsupported x87 0xDD mem /" << m.reg << " at 0x" << std::hex << cpu.eip; res.steps_executed = step; res.error = oss.str(); return res; }
+                    }
+                } else {
+                    if (m.reg == 2) st(rm_i) = st(0);
+                    else if (m.reg == 3) { st(rm_i) = st(0); fpu_pop(); }
+                    else if (m.reg == 4) fpu_cmp(st(0), st(rm_i), false);
+                    else if (m.reg == 5) { fpu_cmp(st(0), st(rm_i), false); fpu_pop(); }
+                }
+            } else if (op == 0xDE) {
+                if (!m.is_reg) {
+                    int16_t iv = 0; ReadGuestBytes(seg_base + m.ea, &iv, 2);
+                    double rhs = static_cast<double>(iv);
+                    switch (m.reg) {
+                        case 0: st(0) += rhs; break;
+                        case 1: st(0) *= rhs; break;
+                        case 2: fpu_cmp(st(0), rhs, false); break;
+                        case 3: fpu_cmp(st(0), rhs, false); fpu_pop(); break;
+                        case 4: st(0) -= rhs; break;
+                        case 5: st(0) = rhs - st(0); break;
+                        case 6: st(0) /= rhs; break;
+                        case 7: st(0) = rhs / st(0); break;
+                    }
+                } else if (modrm_byte == 0xD9) {
+                    fpu_cmp(st(0), st(1), false); fpu_pop(); fpu_pop();
+                } else {
+                    switch (m.reg) {
+                        case 0: st(rm_i) += st(0); fpu_pop(); break;
+                        case 1: st(rm_i) *= st(0); fpu_pop(); break;
+                        case 4: st(rm_i) = st(0) - st(rm_i); fpu_pop(); break;
+                        case 5: st(rm_i) -= st(0); fpu_pop(); break;
+                        case 6: st(rm_i) = st(0) / st(rm_i); fpu_pop(); break;
+                        case 7: st(rm_i) /= st(0); fpu_pop(); break;
+                    }
+                }
+            } else if (op == 0xDF) {
+                if (!m.is_reg) {
+                    switch (m.reg) {
+                        case 0: { int16_t iv = 0; ReadGuestBytes(seg_base + m.ea, &iv, 2); fpu_push(static_cast<double>(iv)); break; }
+                        case 2: { int16_t iv = static_cast<int16_t>(fpu_to_int(st(0), 16)); WriteGuestBytes(seg_base + m.ea, &iv, 2); break; }
+                        case 3: { int16_t iv = static_cast<int16_t>(fpu_to_int(st(0), 16)); WriteGuestBytes(seg_base + m.ea, &iv, 2); fpu_pop(); break; }
+                        case 5: { int64_t iv = 0; ReadGuestBytes(seg_base + m.ea, &iv, 8); fpu_push(static_cast<double>(iv)); break; }
+                        case 7: { int64_t iv = fpu_to_int(st(0), 64); WriteGuestBytes(seg_base + m.ea, &iv, 8); fpu_pop(); break; }
+                        default: { std::ostringstream oss; oss << "Unsupported x87 0xDF mem /" << m.reg << " at 0x" << std::hex << cpu.eip; res.steps_executed = step; res.error = oss.str(); return res; }
+                    }
+                } else if (modrm_byte == 0xE0) {
+                    cpu.regs[0] = (cpu.regs[0] & 0xFFFF0000u) | cpu.fpu_sw;
+                } else if (modrm_byte >= 0xE8 && modrm_byte <= 0xF7) {
+                    fpu_cmp(st(0), st(rm_i), true); fpu_pop();
+                }
+            }
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0x9B) { // WAIT / FWAIT
+            cpu.eip += 1;
+        } else if (op == 0x9C) { // PUSHFD
+            uint32_t eflags = 0x00000202u | (cpu.cf ? 1u : 0u) | (cpu.pf ? 4u : 0u) | (cpu.zf ? 0x40u : 0u) |
+                              (cpu.sf ? 0x80u : 0u) | (cpu.df ? 0x400u : 0u) | (cpu.of ? 0x800u : 0u) |
+                              (cpu.af ? 0x10u : 0u) | cpu.eflags_extra;
+            Push32(cpu, eflags);
+            cpu.eip += 1;
+        } else if (op == 0x9D) { // POPFD
+            uint32_t eflags = 0;
+            if (!Pop32(cpu, eflags)) { res.error = "Stack underflow on POPFD"; return res; }
+            cpu.cf = (eflags & 1u) != 0;
+            cpu.pf = (eflags & 4u) != 0;
+            cpu.zf = (eflags & 0x40u) != 0;
+            cpu.sf = (eflags & 0x80u) != 0;
+            cpu.df = (eflags & 0x400u) != 0;
+            cpu.of = (eflags & 0x800u) != 0;
+            cpu.af = (eflags & 0x10u) != 0;
+            cpu.eflags_extra = eflags & 0x00240000u;
+            cpu.eip += 1;
+        } else if (op == 0x60) { // PUSHAD
+            uint32_t orig_esp = cpu.regs[4];
+            Push32(cpu, cpu.regs[0]);
+            Push32(cpu, cpu.regs[1]);
+            Push32(cpu, cpu.regs[2]);
+            Push32(cpu, cpu.regs[3]);
+            Push32(cpu, orig_esp);
+            Push32(cpu, cpu.regs[5]);
+            Push32(cpu, cpu.regs[6]);
+            Push32(cpu, cpu.regs[7]);
+            cpu.eip += 1;
+        } else if (op == 0x61) { // POPAD
+            uint32_t dummy_esp = 0;
+            Pop32(cpu, cpu.regs[7]);
+            Pop32(cpu, cpu.regs[6]);
+            Pop32(cpu, cpu.regs[5]);
+            Pop32(cpu, dummy_esp);
+            Pop32(cpu, cpu.regs[3]);
+            Pop32(cpu, cpu.regs[2]);
+            Pop32(cpu, cpu.regs[1]);
+            Pop32(cpu, cpu.regs[0]);
+            cpu.eip += 1;
+        } else if (op == 0x9E) { // SAHF
+            uint8_t ah = static_cast<uint8_t>((cpu.regs[0] >> 8) & 0xFFu);
+            cpu.sf = (ah & 0x80u) != 0;
+            cpu.zf = (ah & 0x40u) != 0;
+            cpu.pf = (ah & 0x04u) != 0;
+            cpu.af = (ah & 0x10u) != 0;
+            cpu.cf = (ah & 0x01u) != 0;
+            cpu.eip += 1;
+        } else if (op == 0x9F) { // LAHF
+            uint8_t ah = 0x02u | (cpu.sf ? 0x80u : 0u) | (cpu.zf ? 0x40u : 0u) | (cpu.pf ? 0x04u : 0u) | (cpu.cf ? 0x01u : 0u) |
+                         (cpu.af ? 0x10u : 0u);
+            cpu.regs[0] = (cpu.regs[0] & 0xFFFF00FFu) | (static_cast<uint32_t>(ah) << 8);
+            cpu.eip += 1;
+        } else if (op == 0xE3) { // JECXZ rel8
+            uint8_t rel8 = 0;
+            read8(cpu.eip + 1, rel8);
+            if (cpu.regs[1] == 0u) {
+                cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 2) + static_cast<int8_t>(rel8));
+            } else {
+                cpu.eip += 2;
+            }
+        } else if (op >= 0xE0 && op <= 0xE2) { // LOOPNZ/LOOPZ/LOOP rel8
+            uint8_t rel8 = 0;
+            read8(cpu.eip + 1, rel8);
+            cpu.regs[1] -= 1u;
+            const bool take = (cpu.regs[1] != 0u) && (op == 0xE2 || (op == 0xE1 && cpu.zf) || (op == 0xE0 && !cpu.zf));
+            if (take) {
+                cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 2) + static_cast<int8_t>(rel8));
+            } else {
+                cpu.eip += 2;
+            }
+        } else if (op == 0xEB) { // JMP rel8
+            uint8_t rel8 = 0;
+            read8(cpu.eip + 1, rel8);
+            cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 2) + static_cast<int8_t>(rel8));
+        } else if (op == 0xE9) { // JMP rel32
+            uint32_t rel32 = 0;
+            read32(cpu.eip + 1, rel32);
+            cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 5) + static_cast<int32_t>(rel32));
+        } else if (op >= 0x70 && op <= 0x7F) { // Jcc rel8
+            uint8_t rel8 = 0;
+            read8(cpu.eip + 1, rel8);
+            if (EvalJcc(op, cpu)) {
+                cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 2) + static_cast<int8_t>(rel8));
+            } else {
+                cpu.eip += 2;
+            }
+        } else if (op == 0xE8) { // CALL rel32
+            uint32_t rel32 = 0;
+            read32(cpu.eip + 1, rel32);
+            Push32(cpu, cpu.eip + 5);
+            cpu.eip = static_cast<uint32_t>(static_cast<int32_t>(cpu.eip + 5) + static_cast<int32_t>(rel32));
+        } else if (op == 0xFE) { // INC /0, DEC /1 r/m8
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok || (m.reg != 0 && m.reg != 1)) {
+                res.steps_executed = step; res.error = "Unsupported 0xFE subop /" + std::to_string(m.reg); return res;
+            }
+            const uint32_t eff_ea = seg_base + m.ea;
+            uint8_t v = 0;
+            if (m.is_reg) v = ReadReg8(cpu, m.rm_reg);
+            else if (!ReadGuestBytes(eff_ea, &v, 1)) { res.steps_executed = step; res.error = "Read fault 0xFE"; return res; }
+            uint8_t r = (m.reg == 0) ? static_cast<uint8_t>(v + 1u) : static_cast<uint8_t>(v - 1u);
+            cpu.zf = (r == 0); cpu.pf = EvenParity(r);
+            cpu.sf = (r & 0x80u) != 0;
+            cpu.of = (m.reg == 0) ? (v == 0x7Fu) : (v == 0x80u);
+            cpu.af = ((v ^ r) & 0x10u) != 0;
+            if (m.is_reg) WriteReg8(cpu, m.rm_reg, r);
+            else WriteGuestBytes(eff_ea, &r, 1);
+            cpu.eip += 1 + m.insn_len;
+        } else if (op == 0xFF) { // INC /0, DEC /1, CALL /2, JMP /4, PUSH /6
+            auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+            if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0xFF"; return res; }
+            uint32_t val = 0;
+            const uint32_t eff_ea = seg_base + m.ea;
+            if (m.is_reg) val = cpu.regs[m.rm_reg];
+            else if (!ReadGuestU32(eff_ea, val)) {
+                std::ostringstream oss;
+                oss << "Read fault 0xFF at EIP=0x" << std::hex << cpu.eip << " EA=0x" << eff_ea << " ctx=";
+                for (int b = -24; b < 12; ++b) {
+                    uint8_t xb = 0; ReadGuestBytes(cpu.eip + b, &xb, 1);
+                    oss << std::setw(2) << std::setfill('0') << static_cast<int>(xb);
+                }
+                oss << " eax=" << cpu.regs[0] << " ecx=" << cpu.regs[1] << " [calls:";
+                for (const auto& ci : recent_imports) oss << " " << ci;
+                oss << "]";
+                res.steps_executed = step; res.error = oss.str(); return res;
+            }
+            const uint32_t next_eip = cpu.eip + 1 + m.insn_len;
+
+            if (m.reg == 0) { // INC r/m32
+                const bool old_cf = cpu.cf;
+                val += 1;
+                UpdateFlagsLogic32(cpu, val);
+                cpu.cf = old_cf;
+                cpu.of = (val == 0x80000000u);
+                cpu.af = ((val ^ (val - 1u)) & 0x10u) != 0;
+                if (m.is_reg) cpu.regs[m.rm_reg] = val; else WriteGuestU32(eff_ea, val);
+                cpu.eip = next_eip;
+            } else if (m.reg == 1) { // DEC r/m32
+                const bool old_cf = cpu.cf;
+                uint32_t old = val;
+                val -= 1;
+                UpdateFlagsSub32(cpu, old, 1, val);
+                cpu.cf = old_cf;
+                cpu.of = (old == 0x80000000u);
+                if (m.is_reg) cpu.regs[m.rm_reg] = val; else WriteGuestU32(eff_ea, val);
+                cpu.eip = next_eip;
+            } else if (m.reg == 2) { // CALL r/m32
+                auto it = trampoline_to_func_.find(val);
+                if (it != trampoline_to_func_.end()) {
+                    current_step_ = step;
+                    const uint32_t esp_before = cpu.regs[4];
+                    import_return_va_ = next_eip;
+                    if (!DispatchWrappedImport(it->second, cpu)) {
+                        res.steps_executed = step;
+                        res.error = "Unsupported wrapped import: " + it->second;
+                        return res;
+                    }
+                    if (import_retry_requested_) { // blocked: undo, re-execute this CALL later
+                        import_retry_requested_ = false;
+                        cpu.regs[4] = esp_before;
+                        continue;
+                    }
+                    record_import(it->second, cpu.regs[0]);
+                    if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, next_eip);
+                } else {
+                    Push32(cpu, next_eip);
+                    cpu.eip = val;
+                }
+            } else if (m.reg == 4) { // JMP r/m32
+                cpu.eip = val;
+            } else if (m.reg == 6) { // PUSH r/m32
+                Push32(cpu, val);
+                cpu.eip = next_eip;
+            } else {
+                res.steps_executed = step;
+                res.error = "Unsupported 0xFF subop /" + std::to_string(m.reg);
+                return res;
+            }
+        } else {
+            std::ostringstream oss;
+            oss << "Unsupported x86 opcode 0x" << std::hex << static_cast<int>(op) << " at 0x" << cpu.eip;
+            uint32_t fp = cpu.regs[5];
+            oss << " [bt:";
+            for (int f = 0; f < 6 && fp != 0; ++f) {
+                uint32_t next_fp = 0, ret_va = 0;
+                if (!ReadGuestU32(fp, next_fp) || !ReadGuestU32(fp + 4u, ret_va)) break;
+                oss << (f == 0 ? " 0x" : ", 0x") << ret_va;
+                if (next_fp <= fp) break;
+                fp = next_fp;
+            }
+            oss << "]";
+            res.steps_executed = step;
+            res.error = oss.str();
+            return res;
+        }
+    }
+
+    res.steps_executed = max_steps;
+    res.decrypted_code_detected = text_modified_;
+    if (text_modified_) {
+        res.cache_written = WriteStaticCacheIfDecrypted(*pe_, res);
+    }
+    std::ostringstream oss;
+    oss << "Exceeded max hybrid execution steps (last EIPs:";
+    for (size_t i = 0; i < 4; ++i) {
+        oss << " 0x" << std::hex << recent_eips_[(recent_idx_ - 1 - i) & 15u];
+    }
+    oss << ") [bt:";
+    uint32_t fp = cpu.regs[5];
+    for (int f = 0; f < 6 && fp != 0; ++f) {
+        uint32_t next_fp = 0, ret_va = 0;
+        if (!ReadGuestU32(fp, next_fp) || !ReadGuestU32(fp + 4u, ret_va)) break;
+        oss << (f == 0 ? " 0x" : ", 0x") << ret_va;
+        if (next_fp <= fp) break;
+        fp = next_fp;
+    }
+    oss << "] [threads:";
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        const HybridCpuState& tc = (i == current_thread_idx_) ? cpu : threads_[i].cpu;
+        uint32_t ret0 = 0;
+        ReadGuestU32(tc.regs[4], ret0);
+        oss << " " << std::dec << threads_[i].tid << "@0x" << std::hex << tc.eip << "(ret 0x" << ret0 << ")"
+            << (threads_[i].finished ? "F" : "") << (threads_[i].suspended ? "S" : "");
+    }
+    oss << "] [imports:";
+    for (size_t i = 0; i < recent_imports.size(); ++i) {
+        oss << (i == 0 ? " " : ", ") << recent_imports[i];
+    }
+    oss << "]";
+    res.error = oss.str();
+    return res;
+}
+
+} // namespace macky

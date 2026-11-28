@@ -1,0 +1,88 @@
+# MackyGames: reglas para agentes
+
+Este archivo es la fuente única de reglas de MackyGames. Vive en `macky-core` porque todos los juegos dependen de este repo. Cada carpeta (la raíz del org, cada juego y cada módulo) tiene un `AGENTS.md` corto que apunta aquí y agrega solo lo suyo. Lo leen Claude Code (por medio de `CLAUDE.md`, que lo importa) y Antigravity (directo).
+
+## Qué es MackyGames
+
+Ports nativos de juegos clásicos de PC para Apple Silicon (macOS ARM64), sin Wine y sin Rosetta. Siempre se entrega un `.app` autónomo que respeta la experiencia original.
+
+| Carpeta | Qué es |
+|---|---|
+| `macky-core` | Runtime C++17: shims de Win32 (`kernel32`, `user32`, `dsound`, `dinput`) y DirectX (DDraw, D3D8, D3D9) sobre Metal con `metal-cpp` |
+| `macky-store` | App Swift/SwiftUI: biblioteca, importación de medios y resoluciones |
+| `steam-bridge` | Puente con el cliente Steam de macOS para validar propiedad |
+| `xbox-bridge` | Cuenta de Microsoft y servicios de Xbox para los juegos de Microsoft, incluido el reemplazo de Edge WebView2 sobre WKWebView |
+| `<juego>-mac` | Un repo por juego. Cada uno decide su stack. `sims1-engine-arm` (pausado) es la excepción: reimplementa el motor de *The Sims 1* en C#/MonoGame y no usa `macky-core` |
+
+## Por dónde empezar
+
+| Tarea | Lee primero |
+|---|---|
+| Un crash, cuelgue, excepción o imagen mal dibujada | [docs/sintomas.md](docs/sintomas.md): busca el texto del log o lo que ves |
+| Trabajo en un juego | el `AGENTS.md` del juego (estado, cómo correrlo, qué está abierto) y su `PLAN.md` |
+| Qué falta o qué sigue | el `KANBAN.md` del juego |
+| Implementar o cambiar cualquier comportamiento del juego | [Regla principal: fidelidad al original](#regla-principal-fidelidad-al-original) |
+| Un juego nuevo | este archivo, luego [Juego nuevo](#juego-nuevo) |
+| Analizar el ejecutable de un juego | [docs/plantilla-analisis.md](docs/plantilla-analisis.md), y al terminar el paso 4 de [Juego nuevo](#juego-nuevo) |
+| La capa Win32 / DirectX, la traducción de CPU o los shaders | [PLAN.md](PLAN.md) de `macky-core` |
+| Rendimiento | [Regla de rendimiento](#regla-de-rendimiento-la-traducción-no-cuesta-de-más) |
+
+## Regla principal: fidelidad al original
+
+Queremos la experiencia de juego más fiel posible. Cuando reescribimos o reimplementamos el engine, **todo comportamiento se revisa contra el ejecutable original. No se inventa nada.**
+
+- **Antes de implementar un comportamiento, búscalo en el original:** el ejecutable desensamblado (solo lectura), sus datos o la app original corriendo. Eso incluye valores, tiempos, coordenadas, textos, sonidos, teclas, orden de eventos y casos de error.
+- **Una reimplementación abierta (Simitone, FreeSO, etc.) puede ser la base de código** sobre la que construimos el comportamiento original. Se parte de ella y se corrige donde se aparta del ejecutable.
+- **Para decidir cómo se comporta algo, el orden de autoridad es:** ejecutable original, luego sus archivos de datos, luego el manual, luego la reimplementación y por último una suposición. Si chocan, gana el de más arriba.
+- **Deja la prueba.** Anota la dirección (`0x…`), el archivo o la captura que respalda el comportamiento, en el comentario del código o en el commit.
+- **Si no encuentras cómo lo hace el original, no lo rellenes.** Márcalo como pendiente o desconectado y pregúntale a Esteban. Un valor razonable sin respaldo cuenta como invento.
+- **Las únicas adaptaciones permitidas son las que exige el Mac:** rutas, firma del bundle, Retina, atajos que macOS reserva. Cada una se documenta como desviación, con su porqué, en el `AGENTS.md` del juego o en su `docs/`.
+- **Excepción: los mods.** Mejoras, contenido nuevo o cambios de diseño solo se hacen cuando el port fiel ya está terminado y Esteban lo pide explícitamente. Van separados y apagables, nunca mezclados con el comportamiento original.
+
+## Regla de rendimiento: la traducción no cuesta de más
+
+El detalle está en [PLAN.md](PLAN.md). Lo que no se negocia:
+
+- **CPU:** recompilación estática a ARM64 primero. Si falla y no se encuentra solución, híbrida (estática con traducción de respaldo que se guarda en disco). **Nunca JIT pura. Nunca Rosetta 2.**
+- **Gráficos:** directo a Metal en una sola capa, estado en caché y cero copias.
+- **Shaders:** todo se traduce al instalar, con una pantalla de "Preparando shaders" como en Steam Deck. En partida no debería compilarse nada.
+- **Al repo solo va el manifiesto** (hashes de shaders y estados). Nunca shaders traducidos ni código recompilado: salen del juego.
+- **La vara es ganarle a Sikarugir y a CrossOver** en el mismo Mac: más frames, menos CPU, memoria y energía, cero tirones. Si no les gana, el port no está terminado. Sin medición no se dice que algo rinde ([Cómo se mide](PLAN.md#-cómo-se-mide)).
+
+## Reglas de base
+
+- **Archivos del juego, nunca en git.** Assets, ejecutables originales, discos, instaladores y cualquier cosa extraída de ellos se quedan fuera del repo y de los commits. Vienen de la copia del usuario. El repo solo lleva código, scripts y documentación.
+- **Mide, después cambia.** Cada arreglo sale de una observación concreta: un stack, un log, una captura, un archivo que se corrompe. La evidencia queda en el comentario del código o en el commit.
+- **Causa raíz, no parche.** Un crash queda resuelto cuando se arregla donde nace, no cuando deja de verse. Un `try/catch`, un `null` check o un reintento que solo esconde el síntoma se deja únicamente si la causa no se puede arreglar, y se anota como abierto.
+- **Las partidas del usuario son sagradas.** Todo guardado es atómico (escribir en `.tmp`, forzar a disco, reemplazar y dejar `.bak`). Un cambio que toque guardados necesita una prueba que lo reproduzca.
+- **No escribas dentro del `.app`.** Escribir en el bundle rompe la firma. Todas las partidas guardadas y datos de usuario van en `~/Documents/Games/<Juego>/` (con la carpeta marcada como **"Keep Downloaded"** en iCloud Drive para evitar que macOS libere espacio y convierta los guardados en stubs `.icloud`). Configuraciones internas/cachés van en `~/Library/Application Support/`.
+- **Prueba donde corre.** No digas que algo funciona sin correrlo en la app empaquetada. Si solo se probó por script o simulación, dilo.
+- **Idioma.** Documentación, commits y mensajes al usuario en español. Comentarios de código en el idioma que ya use ese archivo.
+
+## Dónde va cada hallazgo (una sola vez)
+
+1. **Un mecanismo que le puede pasar a otro juego** (rutas de Windows, codificaciones viejas, firma del bundle, teclado de Mac, formatos de archivo): una fila en [docs/sintomas.md](docs/sintomas.md) con síntoma, causa, arreglo y dónde salió.
+2. **Un dato de un solo juego** (una dirección, un formato propio, una medida): la sección **Hallazgos** del `AGENTS.md` de ese juego.
+3. **Lo que falta hacer**: el `KANBAN.md` del juego. El Kanban dice qué sigue; los síntomas dicen qué aprendimos.
+
+Enlaza a un hallazgo en vez de repetirlo.
+
+## Juego nuevo
+
+1. Crea `<juego>-mac/` con `PLAN.md` (objetivo y fases), `KANBAN.md` y `.gitignore` (que deje fuera los archivos del juego).
+2. Copia el `AGENTS.md` de un juego existente y deja solo sus secciones vacías. Agrega un `CLAUDE.md` con la línea `@AGENTS.md`.
+3. **Fase 0, análisis del original.** Antes de escribir código o escoger stack, llena `<juego>-mac/docs/analisis.md` a partir de [docs/plantilla-analisis.md](docs/plantilla-analisis.md). Cada dato lleva su evidencia.
+4. **Actualiza el pipeline con lo que salió del análisis.** El análisis no termina hasta que cada dependencia que encontró tiene dueño:
+   - Lo que traduce Windows o DirectX (una DLL, una API gráfica, COM) se agrega a [PLAN.md](PLAN.md) de `macky-core` como componente, con el juego que lo pide.
+   - Lo que es de una plataforma (Steam, cuenta de Microsoft, Xbox) se agrega al `PLAN.md` de `steam-bridge` o `xbox-bridge`, en "Juegos que lo usan" y en el paso que lo cubre.
+   - Lo que no encaja en ningún módulo se anota como decisión abierta en el `AGENTS.md` del juego.
+   - Lo que ya existe en un módulo se marca como reutilizado, sin duplicarlo.
+5. Revisa [docs/sintomas.md](docs/sintomas.md) antes de escribir código: muchos problemas de un port ya salieron en otro.
+6. Agrega el juego al `README.md` del org.
+
+## Archivos de agentes en cada carpeta
+
+- `AGENTS.md`: las reglas. Lo lee Antigravity.
+- `CLAUDE.md`: una sola línea, `@AGENTS.md`. Claude Code no lee `AGENTS.md` por su cuenta y esta línea lo importa.
+- No uses `GEMINI.md`: Antigravity le da prioridad sobre `AGENTS.md` y tendrías dos fuentes.
+- Las rutas a `macky-core` asumen que todos los repos están lado a lado dentro de `MackyGames/`.

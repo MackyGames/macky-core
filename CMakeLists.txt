@@ -1,0 +1,203 @@
+cmake_minimum_required(VERSION 3.20)
+project(macky_core LANGUAGES CXX OBJCXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Find SDL2 (Homebrew sdl2-compat / sdl2)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+
+# Compile Metal shaders to .metallib at build time via xcrun
+set(MSL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/basic.metal")
+set(AIR_FILE "${CMAKE_CURRENT_BINARY_DIR}/basic.air")
+set(METALLIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/macky_basic.metallib")
+
+add_custom_command(
+    OUTPUT "${AIR_FILE}"
+    COMMAND xcrun -sdk macosx metal -c "${MSL_SOURCE}" -o "${AIR_FILE}"
+    DEPENDS "${MSL_SOURCE}"
+    COMMENT "Compiling Metal shader basic.metal"
+)
+
+add_custom_command(
+    OUTPUT "${METALLIB_FILE}"
+    COMMAND xcrun -sdk macosx metallib "${AIR_FILE}" -o "${METALLIB_FILE}"
+    DEPENDS "${AIR_FILE}"
+    COMMENT "Linking macky_basic.metallib"
+)
+
+add_custom_target(macky_shaders ALL DEPENDS "${METALLIB_FILE}")
+
+add_library(macky_core STATIC
+    src/render_core/metal_backend.mm
+    src/render_core/d3d9_device.cpp
+    src/render_core/d3d9_shader_translator.cpp
+    src/render_core/d3d9_softraster.cpp
+    src/win32_shims/win32_vfs.cpp
+    src/win32_shims/win32_system.cpp
+    src/win32_shims/dsound_coreaudio.cpp
+    src/win32_shims/winmm.cpp
+    src/x86_recomp/pe_loader.cpp
+    src/x86_recomp/x86_lifter.cpp
+    src/x86_recomp/x86_hybrid.cpp
+    src/x86_recomp/x86_shims_kernel.cpp
+    src/x86_recomp/x86_shims_win32_ui.cpp
+    src/x86_recomp/x86_shims_dx.cpp
+    src/x86_recomp/x86_d3d9_bridge.cpp
+    src/x86_recomp/x86_shims_sync.cpp
+    src/x86_recomp/x86_shims_win32_wnd.cpp
+    src/x86_recomp/x86_shims_kernel_misc.cpp
+    src/x86_recomp/x86_shims_winmm_mmio.cpp
+    src/x86_recomp/x86_shims_dxdiag.cpp
+)
+
+set_source_files_properties(src/render_core/metal_backend.mm PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+)
+
+add_dependencies(macky_core macky_shaders)
+
+target_include_directories(macky_core
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_compile_definitions(macky_core
+    PRIVATE
+        MACKY_METALLIB_PATH="${METALLIB_FILE}"
+)
+
+target_link_libraries(macky_core
+    PUBLIC
+        PkgConfig::SDL2
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework Cocoa"
+        "-framework AudioToolbox"
+        "-framework CoreAudio"
+)
+
+add_executable(hello_d3d9_triangle
+    examples/hello_d3d9_triangle.cpp
+)
+
+target_link_libraries(hello_d3d9_triangle
+    PRIVATE
+        macky_core
+)
+
+add_executable(analyze_pe
+    tools/analyze_pe.cpp
+)
+
+target_link_libraries(analyze_pe
+    PRIVATE
+        macky_core
+)
+
+add_executable(lift_probe
+    tools/lift_probe.cpp
+)
+
+target_link_libraries(lift_probe
+    PRIVATE
+        macky_core
+)
+
+enable_testing()
+
+add_executable(test_win32_vfs
+    tests/test_win32_vfs.cpp
+)
+
+target_link_libraries(test_win32_vfs
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME win32_vfs COMMAND test_win32_vfs)
+
+add_executable(test_x86_recomp
+    tests/test_x86_recomp.cpp
+)
+
+target_compile_definitions(test_x86_recomp
+    PRIVATE
+        MACKY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+target_link_libraries(test_x86_recomp
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME x86_recomp COMMAND test_x86_recomp)
+
+add_executable(test_shader_translator
+    tests/test_shader_translator.cpp
+)
+
+target_link_libraries(test_shader_translator
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME shader_translator COMMAND test_shader_translator)
+
+add_executable(test_audio_winmm
+    tests/test_audio_winmm.cpp
+)
+
+target_link_libraries(test_audio_winmm
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME audio_winmm COMMAND test_audio_winmm)
+
+add_executable(test_win32_system
+    tests/test_win32_system.cpp
+)
+
+target_link_libraries(test_win32_system
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME win32_system COMMAND test_win32_system)
+
+add_executable(test_x86_hybrid
+    tests/test_x86_hybrid.cpp
+)
+
+target_link_libraries(test_x86_hybrid
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
+
+# Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
+# checks, and the calls inside them, away and every test would pass without running).
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid)
+    target_compile_options(${macky_test} PRIVATE -UNDEBUG)
+endforeach()
+
+add_executable(test_softraster
+    tests/test_softraster.cpp
+)
+
+target_link_libraries(test_softraster
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME softraster COMMAND test_softraster)
+
+# Differential test of the x86 interpreter against Rosetta (see tools/x86_difftest.cpp).
+add_executable(x86_difftest tools/x86_difftest.cpp)
+target_link_libraries(x86_difftest PRIVATE macky_core)
+add_executable(x86_difftest_fp tools/x86_difftest_fp.cpp)
+target_link_libraries(x86_difftest_fp PRIVATE macky_core)

@@ -1,0 +1,141 @@
+#pragma once
+
+#include "macky/win32_types.hpp"
+
+#include <cstdint>
+
+namespace macky {
+
+using HRESULT = int32_t;
+inline constexpr HRESULT DS_OK = 0;
+inline constexpr HRESULT DSERR_GENERIC = static_cast<HRESULT>(0x80004005u);
+inline constexpr HRESULT DSERR_INVALIDPARAM = static_cast<HRESULT>(0x80070057u);
+
+// Cooperative levels
+inline constexpr DWORD DSSCL_NORMAL = 1;
+inline constexpr DWORD DSSCL_PRIORITY = 2;
+inline constexpr DWORD DSSCL_EXCLUSIVE = 3;
+inline constexpr DWORD DSSCL_WRITEPRIMARY = 4;
+
+// Buffer caps
+inline constexpr DWORD DSBCAPS_PRIMARYBUFFER = 0x00000001u;
+inline constexpr DWORD DSBCAPS_CTRL3D = 0x00000010u;
+inline constexpr DWORD DSBCAPS_CTRLFREQUENCY = 0x00000020u;
+inline constexpr DWORD DSBCAPS_CTRLPAN = 0x00000040u;
+inline constexpr DWORD DSBCAPS_CTRLVOLUME = 0x00000080u;
+inline constexpr DWORD DSBCAPS_GLOBALFOCUS = 0x00008000u;
+
+// Speaker configs
+inline constexpr DWORD DSSPEAKER_HEADPHONE = 0x00000001u;
+inline constexpr DWORD DSSPEAKER_MONO = 0x00000002u;
+inline constexpr DWORD DSSPEAKER_QUAD = 0x00000003u;
+inline constexpr DWORD DSSPEAKER_STEREO = 0x00000004u;
+inline constexpr DWORD DSSPEAKER_SURROUND = 0x00000005u;
+inline constexpr DWORD DSSPEAKER_5POINT1 = 0x00000006u;
+inline constexpr DWORD DSSPEAKER_7POINT1 = 0x00000007u;
+
+// 3D modes
+inline constexpr DWORD DS3DMODE_NORMAL = 0x00000000u;
+inline constexpr DWORD DS3DMODE_HEADRELATIVE = 0x00000001u;
+inline constexpr DWORD DS3DMODE_DISABLE = 0x00000002u;
+inline constexpr DWORD DS3D_IMMEDIATE = 0x00000000u;
+inline constexpr DWORD DS3D_DEFERRED = 0x00000001u;
+
+// Play / Status flags
+inline constexpr DWORD DSBPLAY_LOOPING = 0x00000001u;
+inline constexpr DWORD DSBSTATUS_PLAYING = 0x00000001u;
+inline constexpr DWORD DSBSTATUS_LOOPING = 0x00000004u;
+
+struct WAVEFORMATEX {
+    uint16_t wFormatTag;      // 1 = PCM
+    uint16_t nChannels;
+    uint32_t nSamplesPerSec;
+    uint32_t nAvgBytesPerSec;
+    uint16_t nBlockAlign;
+    uint16_t wBitsPerSample;
+    uint16_t cbSize;
+};
+
+struct DSBUFFERDESC {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwBufferBytes;
+    DWORD dwReserved;
+    WAVEFORMATEX* lpwfxFormat;
+};
+
+struct DSCAPS {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwMinSecondarySampleRate;
+    DWORD dwMaxSecondarySampleRate;
+    DWORD dwPrimaryBuffers;
+    DWORD dwMaxHwMixingAllBuffers;
+    DWORD dwFreeHwMixingAllBuffers;
+};
+
+struct D3DVECTOR {
+    float x;
+    float y;
+    float z;
+};
+
+class IDirectSound3DListener {
+public:
+    virtual ~IDirectSound3DListener() = default;
+
+    virtual HRESULT SetPosition(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT SetVelocity(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT SetOrientation(float x_front, float y_front, float z_front, float x_top, float y_top, float z_top, DWORD apply) = 0;
+    virtual HRESULT SetDistanceFactor(float distance_factor, DWORD apply) = 0;
+    virtual HRESULT SetRolloffFactor(float rolloff_factor, DWORD apply) = 0;
+    virtual HRESULT CommitDeferredSettings() = 0;
+    virtual void Release() = 0;
+};
+
+class IDirectSound3DBuffer {
+public:
+    virtual ~IDirectSound3DBuffer() = default;
+
+    virtual HRESULT SetPosition(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT SetVelocity(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT SetMinDistance(float min_distance, DWORD apply) = 0;
+    virtual HRESULT SetMaxDistance(float max_distance, DWORD apply) = 0;
+    virtual HRESULT SetMode(DWORD mode, DWORD apply) = 0;
+    virtual void Release() = 0;
+};
+
+class IDirectSoundBuffer {
+public:
+    virtual ~IDirectSoundBuffer() = default;
+
+    virtual HRESULT Lock(DWORD offset, DWORD bytes, void** audio_ptr1, DWORD* audio_bytes1, void** audio_ptr2, DWORD* audio_bytes2, DWORD flags) = 0;
+    virtual HRESULT Unlock(void* audio_ptr1, DWORD audio_bytes1, void* audio_ptr2, DWORD audio_bytes2) = 0;
+    virtual HRESULT Play(DWORD reserved1, DWORD priority, DWORD flags) = 0;
+    virtual HRESULT Stop() = 0;
+    virtual HRESULT SetVolume(LONG volume_hundredths_db) = 0;
+    virtual HRESULT SetPan(LONG pan_hundredths_db) = 0;
+    virtual HRESULT SetFrequency(DWORD frequency) = 0;
+    virtual HRESULT SetCurrentPosition(DWORD new_position) = 0;
+    virtual HRESULT GetCurrentPosition(DWORD* current_play_cursor, DWORD* current_write_cursor) = 0;
+    virtual HRESULT GetStatus(DWORD* status) = 0;
+    virtual IDirectSound3DBuffer* As3DBuffer() = 0;
+    virtual IDirectSound3DListener* As3DListener() = 0;
+    virtual void Release() = 0;
+};
+
+class IDirectSound {
+public:
+    virtual ~IDirectSound() = default;
+
+    virtual HRESULT SetCooperativeLevel(void* hwnd, DWORD level) = 0;
+    virtual HRESULT CreateSoundBuffer(const DSBUFFERDESC* desc, IDirectSoundBuffer** pp_dsb, void* unk_outer) = 0;
+    virtual HRESULT SetSpeakerConfig(DWORD speaker_config) = 0;
+    virtual HRESULT GetSpeakerConfig(DWORD* speaker_config) = 0;
+    virtual HRESULT GetCaps(DSCAPS* caps) = 0;
+    virtual void Release() = 0;
+};
+
+HRESULT DirectSoundCreate(const void* guid_device, IDirectSound** pp_ds, void* unk_outer);
+
+} // namespace macky

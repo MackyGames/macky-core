@@ -1,0 +1,266 @@
+#pragma once
+
+#include "macky/pe_loader.hpp"
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace macky {
+
+/**
+ * Guest address space backing store. Anonymous mmap: pages are zero and only take host RAM
+ * once touched, so a 32-bit process can get its full ~2 GB without the host paying for it.
+ */
+class GuestMemory {
+public:
+    GuestMemory() = default;
+    ~GuestMemory();
+    GuestMemory(const GuestMemory&) = delete;
+    GuestMemory& operator=(const GuestMemory&) = delete;
+
+    bool Reset(size_t size); // all zero
+    uint8_t* data() { return data_; }
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+
+private:
+    uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+};
+
+struct HybridCpuState {
+    uint32_t regs[8]{}; // eax, ecx, edx, ebx, esp, ebp, esi, edi
+    uint32_t eip = 0;
+    bool zf = false;
+    bool sf = false;
+    bool cf = false;
+    bool of = false;
+    bool pf = false; // parity of the low result byte (JP/JNP after FNSTSW+TEST, UCOMISS)
+    bool df = false;
+    bool af = false; // auxiliary carry (bit 3 -> 4); only visible through PUSHF/LAHF, but VMs round-trip it
+    uint32_t eflags_extra = 0; // AC (0x40000) / ID (0x200000): CPU detection toggles them
+    double st[8]{};
+    int top = 0;
+    uint16_t fpu_cw = 0x037Fu;
+    uint16_t fpu_sw = 0;
+    uint8_t xmm[8][16]{};
+    uint64_t mm[8]{}; // MMX registers (kept apart from the x87 stack; EMMS is a no-op)
+};
+
+struct HybridRunResult {
+    bool halted_cleanly = false;
+    uint32_t exit_eax = 0;
+    uint64_t steps_executed = 0;
+    bool decrypted_code_detected = false;
+    bool cache_written = false;
+    std::string cache_file_path;
+    std::string error;
+};
+
+/**
+ * Hybrid x86 executor (100% native ARM64 C++, zero Rosetta/Wine):
+ * - Maps a PE32 into 32-bit virtual guest memory with wrapped IAT trampolines.
+ * - Executes startup/decryption stubs (.bind, .ooa, etc.) in native C++.
+ * - Detects writes to executable sections, captures decrypted .text in RAM,
+ *   lifts it via X86StaticLifter, and caches the static output to disk.
+ */
+class X86HybridExecutor {
+public:
+    using ImportHandler = std::function<bool(HybridCpuState& cpu, X86HybridExecutor& exec)>;
+
+    bool LoadPe(const PeImage& pe, uint32_t memory_size = 0x02000000u);
+    void SetCacheDirectory(const std::string& dir_path);
+    void SetGuestModulePath(const std::string& win_path);
+    const std::string& GuestModulePath() const { return guest_module_path_; }
+    void RegisterImportHandler(const std::string& function_name, ImportHandler handler);
+    uint32_t RegisterSyntheticTrampoline(const std::string& name, ImportHandler handler);
+
+    HybridRunResult RunFromEntry(uint64_t max_steps = 1000000);
+
+    // Guest memory helpers
+    bool ReadGuestBytes(uint32_t va, void* dst, size_t size) const;
+    bool WriteGuestBytes(uint32_t va, const void* src, size_t size);
+    bool ReadGuestU32(uint32_t va, uint32_t& out) const;
+    bool WriteGuestU32(uint32_t va, uint32_t val);
+    std::string ReadGuestCString(uint32_t va, size_t max_len = 512) const;
+
+    bool Push32(HybridCpuState& cpu, uint32_t val);
+    bool Pop32(HybridCpuState& cpu, uint32_t& out);
+    uint32_t GuestAlloc(uint32_t size_bytes);
+    bool FillGuest(uint32_t va, uint8_t value, size_t size);
+
+    // Guest heap (HeapAlloc/malloc/GlobalAlloc/LocalAlloc): reusable blocks with exact sizes.
+    // HeapBlockSize returns the requested size, or 0xFFFFFFFF for a pointer it did not hand out.
+    uint32_t HeapAllocBlock(uint32_t size, bool zero);
+    bool HeapFreeBlock(uint32_t va);
+    uint32_t HeapBlockSize(uint32_t va) const;
+    uint32_t HeapReAllocBlock(uint32_t va, uint32_t size, bool in_place_only, bool zero_growth);
+
+    // Cooperative guest threading
+    uint32_t SpawnThread(uint32_t start_va, uint32_t param, uint32_t creation_flags, uint32_t& out_tid);
+    // Suspend/Resume return the previous suspend count, or 0xFFFFFFFF for an unknown handle.
+    uint32_t ResumeGuestThread(uint32_t handle);
+    uint32_t SuspendGuestThread(uint32_t handle);
+    // Ends another guest thread (TerminateThread). The calling thread ends itself by
+    // returning to kReturnSentinel instead. False for an unknown handle.
+    bool TerminateGuestThread(uint32_t handle, uint32_t exit_code);
+    uint32_t CurrentThreadHandle() const;
+    // Exit code of a finished thread (ExitThread/TerminateThread/return value of its start routine).
+    uint32_t ThreadExitCode(uint32_t handle) const;
+    // User APCs (QueueUserAPC): queued per thread, run only inside that thread's alertable waits.
+    // QueueGuestApc is false for an unknown or finished thread.
+    bool QueueGuestApc(uint32_t thread_handle, uint32_t pfn, uint32_t data);
+    bool HasPendingApc() const; // for the current thread
+    // From an alertable wait handler that has already popped its arguments: instead of
+    // returning to the caller, the guest runs every pending APC of this thread (pfn(data),
+    // stdcall) and then returns to the caller with EAX = WAIT_IO_COMPLETION (0xC0).
+    void DeliverPendingApcs();
+
+    // Synchronous call into guest code from an import handler (window procedures, timer and
+    // APC callbacks). The handler pops its own arguments, calls CallGuest and returns; the
+    // guest then runs fn(args...) (stdcall or cdecl: the stack is restored either way) and,
+    // when fn returns, `done` runs with EAX = fn's result. `done` sets the import's final EAX
+    // or chains another CallGuest; only after the last one does the import return to its caller.
+    using GuestCallDone = std::function<void(HybridCpuState& cpu, X86HybridExecutor& exec)>;
+    void CallGuest(uint32_t fn, std::vector<uint32_t> args, GuestCallDone done = {});
+    void RequestYield();
+    // Where the import being dispatched returns to (the guest call site): diagnostics.
+    uint32_t ImportReturnAddress() const { return import_return_va_; }
+    // Called from an import handler that must wait (e.g. a critical section owned by another
+    // thread): the call is undone (stack restored, EIP back on the call) and retried after
+    // the other threads run. The handler must not have side effects when it blocks.
+    // deadline_us is when the wait times out on the virtual clock (UINT64_MAX: never); when
+    // every live thread is asleep or blocked the clock jumps to the earliest such event.
+    void BlockAndRetryImport(uint64_t deadline_us = UINT64_MAX) {
+        import_retry_requested_ = true;
+        yield_requested_ = true;
+        slice_blocked_ = true;
+        if (current_thread_idx_ < threads_.size()) threads_[current_thread_idx_].block_deadline_us = deadline_us;
+    }
+    // Sleep(): only the calling thread stops until the virtual clock reaches now + micros; the
+    // others keep running. The clock itself never jumps here (see BlockAndRetryImport).
+    void SleepCurrentThread(uint64_t micros);
+    uint32_t CurrentThreadId() const;
+    // -1: not a guest thread handle, 0: running (or suspended), 1: finished.
+    int ThreadHandleState(uint32_t handle) const;
+
+    // Virtual clock: guest time advances with executed instructions (1000 per microsecond, a
+    // 2008-era CPU) plus explicit Sleep()s. Deterministic, so runs are reproducible, and
+    // every timer API (timeGetTime, GetTickCount, QueryPerformanceCounter) agrees with the others.
+    uint64_t VirtualMicros();
+    // Current virtual time without the strictly-increasing bump VirtualMicros() applies.
+    uint64_t PeekVirtualMicros() const;
+    void AdvanceVirtualClock(uint64_t micros) { clock_offset_us_ += micros; }
+
+    uint32_t ImageBase() const { return image_base_; }
+    uint32_t GuestBase() const { return guest_base_; }
+
+private:
+    HybridRunResult RunFromEntryImpl(uint64_t max_steps);
+    void RegisterBuiltinShims();
+    void RegisterKernelShims();
+    void RegisterWin32UiShims();
+    void RegisterDirectXShims();
+    bool DispatchWrappedImport(const std::string& func_name, HybridCpuState& cpu);
+    bool WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result);
+
+    const PeImage* pe_ = nullptr;
+    uint32_t guest_base_ = 0;
+    uint32_t image_base_ = 0;
+    GuestMemory memory_;
+    std::string cache_dir_;
+    std::string guest_module_path_ = "C:\\Program Files\\The Sims 2\\EP9\\TSBin\\Sims2EP9.exe";
+
+    uint32_t text_va_start_ = 0;
+    uint32_t text_va_end_ = 0;
+    bool text_modified_ = false;
+    uint32_t heap_cursor_ = 0;
+    uint32_t heap_limit_ = 0;
+    struct HeapBlock {
+        uint32_t requested = 0;
+        uint32_t capacity = 0;
+    };
+    std::unordered_map<uint32_t, HeapBlock> heap_live_;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> heap_free_small_; // capacity <= 64 KB -> blocks
+    std::multimap<uint32_t, uint32_t> heap_free_large_;                   // capacity -> block
+
+    static constexpr uint32_t kNullGuardEnd = 0x00010000u; // unmapped NULL page range, as on Windows
+    static constexpr uint32_t kTebBase = 0x7FFDE000u;
+    static constexpr uint32_t kTebSize = 0x4000u;
+    static constexpr uint32_t kTebPageSize = 0x1000u; // the TEB proper; PEB and loader data follow
+    static constexpr uint32_t kTebTlsSlots = 0xE10u;  // TEB.TlsSlots[64]
+    std::vector<uint8_t> teb_peb_mem_;
+
+    struct DynamicRegion {
+        uint32_t base = 0;
+        std::vector<uint8_t> data;
+    };
+    std::vector<DynamicRegion> dynamic_regions_;
+
+    static constexpr uint32_t kTrampolineBase = 0x7F000000u;
+    uint32_t next_synth_tramp_ = kTrampolineBase + 0x10000u;
+    std::unordered_map<uint32_t, std::string> trampoline_to_func_;
+    std::unordered_map<std::string, ImportHandler> import_handlers_;
+
+    struct GuestThread {
+        uint32_t tid = 1001u;
+        uint32_t handle = 0x31Fu;
+        HybridCpuState cpu{};
+        bool finished = false;
+        bool suspended = false;   // suspend_count > 0
+        uint32_t suspend_count = 0;
+        uint32_t exit_code = 0;
+        std::deque<std::pair<uint32_t, uint32_t>> apcs; // pending user APCs: (pfn, data)
+        struct GuestCallFrame {
+            uint32_t return_va = 0;  // where the interrupted import returns
+            uint32_t esp = 0;        // the caller's ESP after that import
+            GuestCallDone done;
+        };
+        std::vector<GuestCallFrame> guest_calls; // nested CallGuest frames (LIFO)
+        uint64_t wake_us = 0;                 // Sleep(): not runnable before this virtual time
+        uint64_t block_deadline_us = UINT64_MAX; // timeout of its latest blocked wait
+        // Per-thread TEB page (SEH chain, stack bounds, ClientId, TLS slots, TLS pointer),
+        // swapped into kTebBase when the thread runs; empty = the live page is already its own.
+        std::vector<uint8_t> teb_page;
+        uint32_t last_error = 0;
+    };
+    std::vector<GuestThread> threads_;
+    size_t current_thread_idx_ = 0;
+    bool yield_requested_ = false;
+    bool import_retry_requested_ = false;
+    struct PendingGuestCall {
+        bool requested = false;
+        uint32_t fn = 0;
+        std::vector<uint32_t> args;
+        GuestCallDone done;
+    } pending_call_;
+    uint32_t guest_call_tramp_ = 0;      // where a CallGuest target returns
+    uint32_t import_return_va_ = 0;
+    uint32_t override_return_va_ = 0;    // set by that trampoline: the import's real return address
+    // Idle detection for the virtual clock: a slice that only retried a blocked wait did no work.
+    bool slice_blocked_ = false;
+    uint64_t slice_start_step_ = 0;
+    size_t idle_slices_ = 0;
+    // After an import handler: resolve where it returns (return_va, or the address the guest
+    // call trampoline restored) and start a requested CallGuest. Sets cpu.eip either way.
+    void FinishImportReturn(HybridCpuState& cpu, uint32_t return_va);
+    uint32_t recent_eips_[16]{}; // ring of the last executed instruction addresses (diagnostics)
+    uint32_t recent_eax_[16]{};  // EAX when each of those instructions started
+    size_t recent_idx_ = 0;
+    uint64_t current_step_ = 0;
+    uint64_t clock_offset_us_ = 0;
+    uint64_t last_clock_us_ = 0;
+    uint32_t watch_write_va_ = 0; // MACKY_WATCH_WRITE: report writes that touch this guest address
+    uint32_t watch_write_hits_ = 0;
+    const HybridCpuState* active_cpu_ = nullptr; // running thread's registers (diagnostics)
+    uint32_t next_tid_ = 1002u;
+    std::vector<uint8_t> tls_template_; // implicit TLS (__declspec(thread)) initial data
+    uint32_t tls_block_size_ = 4096u;
+};
+
+} // namespace macky
