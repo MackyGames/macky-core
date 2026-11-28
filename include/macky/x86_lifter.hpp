@@ -137,6 +137,12 @@ struct LiftOptions {
     std::vector<uint32_t> extra_roots;
     /** false: an unsupported opcode is an error (old behavior) instead of an interpreter stub. */
     bool fallback_on_unsupported = true;
+    /**
+     * true: a few imports (CreateFileA, ReadFile, CloseHandle) call macky:: directly (standalone
+     * modules). false: every import goes through s.import_call, so a module run under
+     * X86HybridExecutor shares the interpreter's shims and handle table.
+     */
+    bool native_import_bindings = true;
     size_t max_functions = 200000;
     size_t max_instructions_per_function = 200000;
 };

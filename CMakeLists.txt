@@ -30,6 +30,18 @@ add_custom_command(
 
 add_custom_target(macky_shaders ALL DEPENDS "${METALLIB_FILE}")
 
+# macky_lifted::X86State for the host side of the lifted-code bridge (x86_hybrid.cpp): the same
+# RuntimePrelude() text every lifted module embeds, extracted from x86_lifter.cpp at build time.
+set(LIFTED_RUNTIME_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/macky/x86_lifted_runtime.hpp")
+add_custom_command(
+    OUTPUT "${LIFTED_RUNTIME_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -DSRC="${CMAKE_CURRENT_SOURCE_DIR}/src/x86_recomp/x86_lifter.cpp"
+            -DOUT="${LIFTED_RUNTIME_HEADER}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/extract_lifted_runtime.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/x86_recomp/x86_lifter.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/extract_lifted_runtime.cmake"
+    COMMENT "Extracting macky_lifted runtime prelude"
+)
+
 add_library(macky_core STATIC
     src/render_core/metal_backend.mm
     src/render_core/d3d9_device.cpp
@@ -51,6 +63,7 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_kernel_misc.cpp
     src/x86_recomp/x86_shims_winmm_mmio.cpp
     src/x86_recomp/x86_shims_dxdiag.cpp
+    "${LIFTED_RUNTIME_HEADER}"
 )
 
 set_source_files_properties(src/render_core/metal_backend.mm PROPERTIES
@@ -62,6 +75,8 @@ add_dependencies(macky_core macky_shaders)
 target_include_directories(macky_core
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 target_compile_definitions(macky_core

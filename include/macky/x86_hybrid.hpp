@@ -12,6 +12,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace macky_lifted {
+struct X86State; // X86StaticLifter::RuntimePrelude()
+}
+
 namespace macky {
 
 /**
@@ -62,6 +66,7 @@ struct HybridRunResult {
     bool cache_written = false;
     std::string cache_file_path;
     std::string error;
+    HybridCpuState final_cpu{}; // registers of the running thread when the run ended
 };
 
 /**
@@ -193,8 +198,44 @@ public:
     void RequestStop() { stop_requested_.store(true, std::memory_order_relaxed); }
     bool StopRequested() const { return stop_requested_.load(std::memory_order_relaxed); }
 
+    // ---- Lifted ARM64 modules (X86StaticLifter output compiled ahead of time) ----
+    // `NAME_call` exported by a lifted module: runs the lifted function at va as if CALLed
+    // (return address already on the guest stack); false if the module does not have it.
+    using LiftedCallFn = bool (*)(macky_lifted::X86State* state, uint32_t va);
+    // From now on, whenever execution reaches one of `entries` (CALL, JMP, entry point, a guest
+    // callback) the lifted function runs natively instead of being interpreted. Code it cannot
+    // run comes back to the interpreter through s.interp, and imports through s.import_call.
+    // A VA registered again keeps the newest module. With nothing registered the interpreter
+    // pays one branch per instruction. Lift with LiftOptions::native_import_bindings = false.
+    void RegisterLiftedFunctions(LiftedCallFn call, const std::vector<uint32_t>& entries);
+    void ClearLiftedFunctions() { lifted_fns_.clear(); }
+    size_t LiftedFunctionCount() const { return lifted_fns_.size(); }
+    struct LiftedStats {
+        uint64_t native_calls = 0;    // lifted functions entered from the interpreter
+        uint64_t interp_handoffs = 0; // s.interp: lifted code handed a frame to the interpreter
+        uint64_t import_calls = 0;    // s.import_call: imports dispatched to the shims
+    };
+    const LiftedStats& GetLiftedStats() const { return lifted_stats_; } // since the last RunFromEntry
+    // Registers, flags, x87 and SSE between the interpreter and lifted code. MMX is not
+    // modelled by lifted code (it stays in cpu); MXCSR is not modelled by the interpreter.
+    static void SyncToLifted(const HybridCpuState& cpu, macky_lifted::X86State& s);
+    static void SyncFromLifted(const macky_lifted::X86State& s, HybridCpuState& cpu);
+    // Points s at this executor: flat guest memory, fs: base and the interp / import_call hooks.
+    // The hooks only work while RunFromEntry is executing a lifted function.
+    void BindLiftedState(macky_lifted::X86State& s);
+
 private:
     HybridRunResult RunFromEntryImpl(uint64_t max_steps);
+    // The interpreter loop. stop_eip != 0: nested run for lifted code (s.interp / s.import_call);
+    // returns with *stopped = true when EIP reaches stop_eip. Threads do not switch while nested.
+    HybridRunResult RunLoop(HybridCpuState& cpu, uint64_t first_step, uint32_t stop_eip, bool* stopped);
+    // Runs the lifted function at cpu.eip; false (cpu untouched) if the module does not have it.
+    bool CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCallFn fn);
+    // Interprets from cpu.eip until EIP == stop (a fresh return sentinel); returns the steps run.
+    uint64_t RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop);
+    uint32_t NextNativeReturnSentinel() const;
+    static void LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp);
+    static void LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name);
     void RegisterBuiltinShims();
     void RegisterKernelShims();
     void RegisterWin32UiShims();
@@ -299,6 +340,18 @@ private:
     std::vector<HostWindowEvent> host_events_;
     std::atomic<bool> has_host_events_{false};
     std::atomic<bool> stop_requested_{false};
+
+    std::unordered_map<uint32_t, LiftedCallFn> lifted_fns_;
+    struct LiftedFrame {
+        HybridCpuState* cpu = nullptr; // interpreter registers, scratch while native code runs
+        uint64_t step_base = 0;        // virtual step when the native call started
+        LiftedCallFn fn = nullptr;     // module running it
+        uint32_t handoff_va = 0;       // where its latest s.interp started (0: none / an import)
+    };
+    std::vector<LiftedFrame> lifted_frames_; // native calls in progress, innermost last
+    uint32_t nested_depth_ = 0;              // nested interpreter loops in progress
+    uint64_t run_max_steps_ = 0;
+    LiftedStats lifted_stats_;
 };
 
 } // namespace macky

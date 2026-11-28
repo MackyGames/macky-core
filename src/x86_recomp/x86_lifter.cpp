@@ -2009,6 +2009,7 @@ private:
                 return false;
             }
             Insn in = Decoder(pe_, va).Run();
+            if (!opt_.native_import_bindings) in.native.clear(); // every import goes through s.import_call
             if (in.fallback != X86FallbackReason::None) {
                 if (!opt_.fallback_on_unsupported) {
                     cfg.error = (in.fallback == X86FallbackReason::OutsideImage ? "Truncated x86 instruction" : "Unsupported x86 opcode " + in.opcode_key) + " at VA " + H(va);

@@ -7,6 +7,7 @@
 #include "x86_shims_kernel_misc.hpp"
 #include "x86_shims_winmm_mmio.hpp"
 #include "x86_shims_dxdiag.hpp"
+#include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
 #include <algorithm>
 #include <climits>
@@ -51,6 +52,16 @@ namespace {
 
 constexpr uint32_t kStackTopOffset = 0x01F00000u;
 constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
+// Return addresses planted while lifted code hands a frame to the interpreter: base + 4 * depth.
+constexpr uint32_t kNativeReturnBase = 0xDEAE0000u;
+
+// Leaves a chain of lifted native calls (host stack frames) for the outermost one, which then
+// returns `result` from RunFromEntry, or resumes the interpreter (thread / process exit).
+struct LiftedUnwind {
+    HybridRunResult result;
+    HybridCpuState cpu;
+    bool resume = false;
+};
 
 
 // ---- MMX packed integer ops (0F xx without prefix). a = destination mm, b = source. ----
@@ -1075,6 +1086,181 @@ uint32_t X86HybridExecutor::CurrentThreadId() const {
     return (current_thread_idx_ < threads_.size()) ? threads_[current_thread_idx_].tid : 1001u;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Lifted ARM64 modules: native calls, s.interp and s.import_call
+// ---------------------------------------------------------------------------------------------
+
+void X86HybridExecutor::RegisterLiftedFunctions(LiftedCallFn call, const std::vector<uint32_t>& entries) {
+    if (!call) return;
+    for (uint32_t va : entries) lifted_fns_[va] = call;
+}
+
+void X86HybridExecutor::SyncToLifted(const HybridCpuState& cpu, macky_lifted::X86State& s) {
+    s.eax = cpu.regs[0]; s.ecx = cpu.regs[1]; s.edx = cpu.regs[2]; s.ebx = cpu.regs[3];
+    s.esp = cpu.regs[4]; s.ebp = cpu.regs[5]; s.esi = cpu.regs[6]; s.edi = cpu.regs[7];
+    s.eip = cpu.eip;
+    s.cf = cpu.cf; s.zf = cpu.zf; s.sf = cpu.sf; s.of = cpu.of; s.af = cpu.af; s.df = cpu.df;
+    s.set_pf(cpu.pf);
+    s.eflags_extra = cpu.eflags_extra;
+    std::memcpy(s.st, cpu.st, sizeof(s.st));
+    s.top = cpu.top & 7;
+    s.fpu_cw = cpu.fpu_cw;
+    s.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x3800u); // TOP lives in s.top
+    static_assert(sizeof(macky_lifted::X86State::xmm) == sizeof(HybridCpuState::xmm), "XMM layout");
+    std::memcpy(s.xmm, cpu.xmm, sizeof(s.xmm));
+}
+
+void X86HybridExecutor::SyncFromLifted(const macky_lifted::X86State& s, HybridCpuState& cpu) {
+    cpu.regs[0] = s.eax; cpu.regs[1] = s.ecx; cpu.regs[2] = s.edx; cpu.regs[3] = s.ebx;
+    cpu.regs[4] = s.esp; cpu.regs[5] = s.ebp; cpu.regs[6] = s.esi; cpu.regs[7] = s.edi;
+    cpu.eip = s.eip;
+    cpu.cf = s.cf; cpu.zf = s.zf; cpu.sf = s.sf; cpu.of = s.of; cpu.af = s.af; cpu.df = s.df;
+    cpu.pf = s.pf();
+    cpu.eflags_extra = s.eflags_extra;
+    std::memcpy(cpu.st, s.st, sizeof(cpu.st));
+    cpu.top = s.top & 7;
+    cpu.fpu_cw = s.fpu_cw;
+    cpu.fpu_sw = s.fpu_status();
+    std::memcpy(cpu.xmm, s.xmm, sizeof(cpu.xmm));
+}
+
+void X86HybridExecutor::BindLiftedState(macky_lifted::X86State& s) {
+    // Lifted code addresses guest memory as guest_mem + va; the window starts at guest_base_.
+    s.guest_mem = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(memory_.data()) - guest_base_);
+    s.fs_base = kTebBase;
+    s.interp = &X86HybridExecutor::LiftedInterpHook;
+    s.import_call = &X86HybridExecutor::LiftedImportHook;
+    s.host = this;
+}
+
+bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCallFn fn) {
+    macky_lifted::X86State s;
+    BindLiftedState(s);
+    SyncToLifted(cpu, s);
+    lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0});
+    struct PopFrame {
+        std::vector<LiftedFrame>& frames;
+        ~PopFrame() { frames.pop_back(); }
+    } pop{lifted_frames_};
+    if (!fn(&s, cpu.eip)) return false;
+    ++lifted_stats_.native_calls;
+    SyncFromLifted(s, cpu); // eip = the return address its RET popped
+    step += s.icount;
+    current_step_ = step;
+    return true;
+}
+
+uint32_t X86HybridExecutor::NextNativeReturnSentinel() const {
+    return kNativeReturnBase + 4u * (nested_depth_ + 1u);
+}
+
+uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop) {
+    if (nested_depth_ >= 0x3FFEu) {
+        HybridRunResult r;
+        r.error = "Too many nested lifted / interpreter frames";
+        r.steps_executed = first_step;
+        throw LiftedUnwind{std::move(r), cpu, false};
+    }
+    struct Depth {
+        uint32_t& d;
+        explicit Depth(uint32_t& v) : d(v) { ++d; }
+        ~Depth() { --d; }
+    } depth(nested_depth_);
+    bool stopped = false;
+    HybridRunResult r = RunLoop(cpu, first_step, stop, &stopped);
+    if (!stopped) {
+        const bool resume = r.error.empty() && !r.halted_cleanly && cpu.eip == kReturnSentinel;
+        throw LiftedUnwind{std::move(r), cpu, resume};
+    }
+    return r.steps_executed - first_step;
+}
+
+void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp) {
+    auto& ex = *static_cast<X86HybridExecutor*>(s.host);
+    if (ex.lifted_frames_.empty()) {
+        std::fprintf(stderr, "[x86 hybrid] s.interp outside a lifted call: eip=0x%08x\n", eip);
+        std::abort();
+    }
+    const LiftedFrame frame = ex.lifted_frames_.back();
+    HybridCpuState& cpu = *frame.cpu;
+    SyncFromLifted(s, cpu);
+    const uint64_t first = frame.step_base + s.icount;
+    // The frame's return address is swapped for a sentinel: the RET that pops it (or a copy of
+    // it, as _EH_prolog3 does) ends the nested run, wherever ESP is then.
+    const uint32_t stop = ex.NextNativeReturnSentinel();
+    uint32_t ret = 0;
+    if (!ex.ReadGuestU32(frame_esp, ret) || !ex.WriteGuestU32(frame_esp, stop)) {
+        HybridRunResult r;
+        std::ostringstream oss;
+        oss << "s.interp: frame_esp 0x" << std::hex << frame_esp << " outside guest memory (eip 0x" << eip << ")";
+        r.error = oss.str();
+        r.steps_executed = first;
+        throw LiftedUnwind{std::move(r), cpu, false};
+    }
+    cpu.eip = eip;
+    ++ex.lifted_stats_.interp_handoffs;
+    ex.lifted_frames_.back().handoff_va = eip;
+    const uint64_t ran = ex.RunNested(cpu, first, stop);
+    uint32_t slot = 0;
+    if (ex.ReadGuestU32(frame_esp, slot) && slot == stop) ex.WriteGuestU32(frame_esp, ret); // memory as the RET left it
+    cpu.eip = ret;
+    SyncToLifted(cpu, s);
+    s.icount += ran;
+}
+
+void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name) {
+    auto& ex = *static_cast<X86HybridExecutor*>(s.host);
+    if (ex.lifted_frames_.empty()) {
+        std::fprintf(stderr, "[x86 hybrid] s.import_call outside a lifted call: %s\n", name);
+        std::abort();
+    }
+    // The IAT slot decides, as for the interpreter's CALL [IAT]: the game may have patched it.
+    uint32_t target = 0;
+    ex.ReadGuestU32(iat_va, target);
+    auto it = ex.trampoline_to_func_.find(target);
+    if (it == ex.trampoline_to_func_.end()) {
+        LiftedInterpHook(s, target, s.esp); // guest code (patched slot, delay-load stub)
+        return;
+    }
+    const LiftedFrame frame = ex.lifted_frames_.back();
+    HybridCpuState& cpu = *frame.cpu;
+    SyncFromLifted(s, cpu);
+    const uint64_t now = frame.step_base + s.icount;
+    auto fail = [&](const std::string& msg) {
+        HybridRunResult r;
+        r.error = msg;
+        r.steps_executed = now;
+        throw LiftedUnwind{std::move(r), cpu, false};
+    };
+    ex.current_step_ = now;
+    const uint32_t esp_before = cpu.regs[4];
+    uint32_t ret_va = 0;
+    if (!ex.Pop32(cpu, ret_va)) fail(std::string("s.import_call: bad stack for ") + name);
+    ex.import_return_va_ = ret_va;
+    cpu.eip = target;
+    if (!ex.DispatchWrappedImport(it->second, cpu)) fail("Unsupported wrapped import: " + it->second);
+    if (ex.import_retry_requested_) {
+        ex.import_retry_requested_ = false;
+        cpu.regs[4] = esp_before;
+        fail("Blocking import under lifted code (threads cannot switch): " + it->second);
+    }
+    if (cpu.eip == kReturnSentinel) { // ExitThread / ExitProcess
+        HybridRunResult r;
+        r.steps_executed = now;
+        throw LiftedUnwind{std::move(r), cpu, true};
+    }
+    // A handler that called CallGuest (window procedure, callback) returns through guest code
+    // first: it ends at the sentinel instead of the real return address.
+    ++ex.lifted_stats_.import_calls;
+    const uint32_t stop = ex.NextNativeReturnSentinel();
+    ex.FinishImportReturn(cpu, stop);
+    ex.lifted_frames_.back().handoff_va = 0;
+    const uint64_t ran = cpu.eip != stop ? ex.RunNested(cpu, now, stop) : 0;
+    cpu.eip = ret_va;
+    SyncToLifted(cpu, s);
+    s.icount += ran;
+}
+
 HybridRunResult X86HybridExecutor::RunFromEntry(uint64_t max_steps) {
     HybridRunResult res = RunFromEntryImpl(max_steps);
     // Every failure reports where execution came from: a fault at a bad EIP usually means
@@ -1113,6 +1299,25 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     threads_.push_back(main_thread);
 
     HybridCpuState cpu = threads_[0].cpu;
+    recent_idx_ = 0;
+    current_step_ = 0;
+    active_cpu_ = &cpu;
+    clock_offset_us_ = 0;
+    last_clock_us_ = 0;
+    if (const char* ww = std::getenv("MACKY_WATCH_WRITE")) watch_write_va_ = static_cast<uint32_t>(std::strtoul(ww, nullptr, 0));
+    run_max_steps_ = max_steps;
+    lifted_frames_.clear();
+    nested_depth_ = 0;
+    lifted_stats_ = LiftedStats{};
+    res = RunLoop(cpu, 0, 0, nullptr);
+    res.final_cpu = cpu;
+    return res;
+}
+
+HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_step, uint32_t stop_eip, bool* stopped) {
+    HybridRunResult res;
+    const uint64_t max_steps = run_max_steps_;
+    const bool nested = stop_eip != 0;
 
     // Cooperative scheduler on the virtual clock. Sleeping threads (wake_us in the future) are
     // skipped. Time advances with executed steps; it jumps only when no live thread can make
@@ -1174,12 +1379,6 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     auto read8 = [&](uint32_t va, uint8_t& out) -> bool { return ReadGuestBytes(va, &out, 1); };
     auto read32 = [&](uint32_t va, uint32_t& out) -> bool { return ReadGuestU32(va, out); };
 
-    recent_idx_ = 0;
-    current_step_ = 0;
-    active_cpu_ = &cpu;
-    clock_offset_us_ = 0;
-    last_clock_us_ = 0;
-    if (const char* ww = std::getenv("MACKY_WATCH_WRITE")) watch_write_va_ = static_cast<uint32_t>(std::strtoul(ww, nullptr, 0));
     std::vector<std::string> recent_imports;
 
     auto record_import = [&](const std::string& fn, uint32_t ret_eax) {
@@ -1277,7 +1476,18 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
         coverage.Load();
     }
 
-    for (uint64_t step = 0; step < max_steps; ++step) {
+    for (uint64_t step = first_step; step < max_steps; ++step) {
+        if (nested && (cpu.eip & 0xFFFF0000u) == kNativeReturnBase) {
+            if (cpu.eip == stop_eip) { // the RET that leaves the frame lifted code handed over
+                *stopped = true;
+                res.halted_cleanly = true;
+                res.steps_executed = step;
+                return res;
+            }
+            res.steps_executed = step;
+            res.error = "Guest returned past a lifted native frame (longjmp / SEH unwind across lifted code)";
+            return res;
+        }
         if ((step & 4095u) == 0 && stop_requested_.load(std::memory_order_relaxed)) {
             res.halted_cleanly = true;
             res.steps_executed = step;
@@ -1440,6 +1650,10 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
                          recent_imports.empty() ? "-" : recent_imports.back().c_str());
         }
         if (cpu.eip == kReturnSentinel) {
+            if (nested) { // thread or process exit under lifted code: the outermost native call resumes it
+                res.steps_executed = step;
+                return res;
+            }
             if (current_thread_idx_ == 0) {
                 res.halted_cleanly = true;
                 res.exit_eax = cpu.regs[0];
@@ -1457,13 +1671,36 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
             continue;
         }
 
-        if (yield_requested_ || (step > 0 && (step & 4095u) == 0)) {
+        // Native frames live on this host thread's stack: no thread switch until they return.
+        if (!nested && (yield_requested_ || (step > 0 && (step & 4095u) == 0))) {
             switch_to_next_thread(step);
         }
 
         recent_eips_[recent_idx_ & 15u] = cpu.eip;
         recent_eax_[recent_idx_ & 15u] = cpu.regs[0];
         ++recent_idx_;
+
+        // Lifted ARM64 code for this address. A nested run does not hand the address it was given
+        // straight back to the module that gave it (an interpreter stub for a whole function).
+        if (!lifted_fns_.empty()) {
+            auto lf = lifted_fns_.find(cpu.eip);
+            if (lf != lifted_fns_.end() &&
+                !(nested && step == first_step && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&
+                  lifted_frames_.back().fn == lf->second)) {
+                if (nested) {
+                    if (CallLifted(cpu, step, lf->second)) continue; // failures unwind to the outermost call
+                } else {
+                    try {
+                        if (CallLifted(cpu, step, lf->second)) continue;
+                    } catch (LiftedUnwind& u) {
+                        cpu = u.cpu;
+                        step = u.result.steps_executed;
+                        if (u.resume) continue; // thread / process exit: handled at the top of the loop
+                        return u.result;
+                    }
+                }
+            }
+        }
 
         // Check if jumped to a wrapped IAT trampoline directly (tail-call jmp [iat])
         auto tramp_it = trampoline_to_func_.find(cpu.eip);
@@ -1479,6 +1716,11 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
             if (import_retry_requested_) { // blocked: undo the call, stay on the trampoline
                 import_retry_requested_ = false;
                 cpu.regs[4] = esp_before;
+                if (nested) {
+                    res.steps_executed = step;
+                    res.error = "Blocking import under lifted code (threads cannot switch): " + tramp_it->second;
+                    return res;
+                }
                 continue;
             }
             record_import(tramp_it->second, cpu.regs[0]);
@@ -3856,6 +4098,11 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
                     if (import_retry_requested_) { // blocked: undo, re-execute this CALL later
                         import_retry_requested_ = false;
                         cpu.regs[4] = esp_before;
+                        if (nested) {
+                            res.steps_executed = step;
+                            res.error = "Blocking import under lifted code (threads cannot switch): " + it->second;
+                            return res;
+                        }
                         continue;
                     }
                     record_import(it->second, cpu.regs[0]);

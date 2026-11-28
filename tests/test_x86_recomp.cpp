@@ -1,12 +1,16 @@
 #include "macky/pe_loader.hpp"
 #include "macky/win32_vfs.hpp"
+#include "macky/x86_hybrid.hpp"
 #include "macky/x86_lifter.hpp"
+
+#include <dlfcn.h>
 
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <vector>
 
@@ -713,6 +717,317 @@ int main() {
     std::cout << "[test_x86_recomp] instruction semantics (ALU/flags/shifts/mul/div/strings/x87/SSE2) OK\n";
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Phases 4-5: lifted ARM64 modules running under X86HybridExecutor, differential vs interpreter
+// ---------------------------------------------------------------------------------------------
+
+constexpr uint32_t kData = 0x00300000u; // guest data both runs inspect (zeroed, outside the image)
+
+using LiftedCall = macky::X86HybridExecutor::LiftedCallFn;
+
+/** Compiles a lifted module to dir/libNAME.dylib (clang++ -O2, warning-free), dlopens it, returns NAME_call. */
+LiftedCall LoadLiftedModule(const fs::path& dir, const std::string& name, const std::string& source) {
+    const fs::path cpp = dir / (name + ".cpp");
+    {
+        std::ofstream out(cpp);
+        out << source;
+    }
+    const fs::path lib = dir / ("lib" + name + ".dylib");
+    const std::string cmd = "clang++ -std=c++17 -O2 -Wall -Wextra -Werror -shared -fPIC -I\"" + std::string(MACKY_SOURCE_DIR) +
+                            "/include\" \"" + cpp.string() + "\" -o \"" + lib.string() + "\"";
+    if (std::system(cmd.c_str()) != 0) {
+        std::cerr << "[test_x86_recomp] " << name << " did not compile, source kept at " << cpp << "\n";
+        return nullptr;
+    }
+    void* handle = dlopen(lib.c_str(), RTLD_NOW | RTLD_LOCAL); // stays loaded for the whole test
+    if (!handle) {
+        std::cerr << "[test_x86_recomp] dlopen: " << dlerror() << "\n";
+        return nullptr;
+    }
+    return reinterpret_cast<LiftedCall>(dlsym(handle, (name + "_call").c_str()));
+}
+
+/** Lifts for the hybrid runtime (every import through s.import_call); entries = every function. */
+macky::LiftResult LiftForHybrid(const macky::PeImage& pe, const std::string& name, macky::LiftOptions opts,
+                                std::vector<uint32_t>& entries) {
+    opts.native_import_bindings = false;
+    macky::X86StaticLifter lifter;
+    std::vector<uint32_t> roots{pe.EntryPointVa()};
+    roots.insert(roots.end(), opts.extra_roots.begin(), opts.extra_roots.end());
+    const macky::X86ProgramCfg cfg = lifter.BuildCfg(pe, roots, opts);
+    assert(cfg.success);
+    entries.clear();
+    for (const auto& [va, fn] : cfg.functions) entries.push_back(va);
+    macky::LiftResult r = lifter.LiftProgram(pe, name, opts);
+    if (!r.success) std::cerr << r.error << "\n";
+    assert(r.success);
+    assert(r.cpp_source.find("win32_vfs.hpp") == std::string::npos);
+    return r;
+}
+
+struct HybridRun {
+    macky::HybridRunResult res;
+    macky::X86HybridExecutor::LiftedStats stats;
+    std::vector<uint8_t> data;  // kData .. kData + 0x400
+    std::vector<uint8_t> stack; // [esp - below, esp + 0x10) at the end
+};
+
+/** RunFromEntry with the PE's entry point; `call` == nullptr is the pure interpreter. */
+HybridRun RunHybrid(const macky::PeImage& pe, LiftedCall call, const std::vector<uint32_t>& entries, uint32_t below_esp,
+                    const std::function<void(macky::X86HybridExecutor&)>& setup = {}) {
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    if (setup) setup(exec);
+    if (call) exec.RegisterLiftedFunctions(call, entries);
+    assert(exec.LiftedFunctionCount() == (call ? entries.size() : 0u));
+    HybridRun run;
+    run.res = exec.RunFromEntry(200000);
+    if (!run.res.error.empty()) std::cerr << "[test_x86_recomp] run failed: " << run.res.error << "\n";
+    assert(run.res.halted_cleanly && run.res.error.empty());
+    run.stats = exec.GetLiftedStats();
+    run.data.resize(0x400);
+    assert(exec.ReadGuestBytes(kData, run.data.data(), run.data.size()));
+    run.stack.resize(below_esp + 0x10u);
+    assert(exec.ReadGuestBytes(run.res.final_cpu.regs[4] - below_esp, run.stack.data(), run.stack.size()));
+    return run;
+}
+
+/** Bit-exact registers, flags, x87, SSE, MMX and memory. */
+void AssertSameState(const HybridRun& a, const HybridRun& b, const char* what) {
+    const macky::HybridCpuState& x = a.res.final_cpu;
+    const macky::HybridCpuState& y = b.res.final_cpu;
+    int bad = 0;
+    auto chk = [&](bool same, const char* field, uint64_t vx = 0, uint64_t vy = 0) {
+        if (same) return;
+        std::fprintf(stderr, "[diff %s] %s: interpreter 0x%llx, native 0x%llx\n", what, field, static_cast<unsigned long long>(vx),
+                     static_cast<unsigned long long>(vy));
+        ++bad;
+    };
+    static const char* kRegs[8] = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"};
+    for (int i = 0; i < 8; ++i) chk(x.regs[i] == y.regs[i], kRegs[i], x.regs[i], y.regs[i]);
+    chk(x.eip == y.eip, "eip", x.eip, y.eip);
+    chk(x.cf == y.cf, "CF", x.cf, y.cf);
+    chk(x.pf == y.pf, "PF", x.pf, y.pf);
+    chk(x.af == y.af, "AF", x.af, y.af);
+    chk(x.zf == y.zf, "ZF", x.zf, y.zf);
+    chk(x.sf == y.sf, "SF", x.sf, y.sf);
+    chk(x.df == y.df, "DF", x.df, y.df);
+    chk(x.of == y.of, "OF", x.of, y.of);
+    chk(x.eflags_extra == y.eflags_extra, "eflags AC/ID", x.eflags_extra, y.eflags_extra);
+    for (int i = 0; i < 8; ++i) {
+        uint64_t bx = 0, by = 0;
+        std::memcpy(&bx, &x.st[i], 8);
+        std::memcpy(&by, &y.st[i], 8);
+        chk(bx == by, "x87 st (physical)", bx, by);
+    }
+    chk(x.top == y.top, "x87 TOP", static_cast<uint64_t>(x.top), static_cast<uint64_t>(y.top));
+    chk(x.fpu_cw == y.fpu_cw, "FPU control word", x.fpu_cw, y.fpu_cw);
+    chk(x.fpu_sw == y.fpu_sw, "FPU status word", x.fpu_sw, y.fpu_sw);
+    chk(std::memcmp(x.xmm, y.xmm, sizeof(x.xmm)) == 0, "xmm0-7");
+    chk(std::memcmp(x.mm, y.mm, sizeof(x.mm)) == 0, "mm0-7");
+    for (size_t i = 0; i < a.data.size(); ++i) {
+        if (a.data[i] != b.data[i]) { chk(false, "data byte (offset in value 1)", i, (uint64_t(a.data[i]) << 8) | b.data[i]); break; }
+    }
+    chk(a.stack == b.stack, "stack window");
+    assert(bad == 0);
+}
+
+/**
+ * ALU and flags (incl. PUSHFD), shifts, adc/sbb/neg, mul/div, movsx, rep stosd, x87 and SSE2,
+ * then a counted loop over memory and a final cmp whose flags stay live. Data at kData.
+ * Returns the VA of the loop head (`*loop_va`) and of the code after the loop (`*after_va`).
+ */
+std::vector<uint8_t> BuildDifferentialText(uint32_t* loop_va, uint32_t* after_va) {
+    Asm a;
+    a.Put({0xBE}); a.U32(kData);                                  // mov esi, kData
+    a.Put({0xB8}); a.U32(0x7FFFFFFFu);                            // mov eax, 0x7FFFFFFF
+    a.Put({0x83, 0xC0, 0x01});                                    // add eax, 1 -> OF SF AF
+    a.Put({0x9C, 0x59});                                          // pushfd; pop ecx
+    a.Put({0x89, 0x0E});                                          // mov [esi], ecx
+    a.Put({0xB8}); a.U32(0x12345678u);                            // mov eax, 0x12345678
+    a.Put({0xBA}); a.U32(0x0F0F0F0Fu);                            // mov edx, 0x0F0F0F0F
+    a.Put({0x21, 0xD0});                                          // and eax, edx
+    a.Put({0x0D}); a.U32(0x100u);                                 // or eax, 0x100
+    a.Put({0x35}); a.U32(0xFFu);                                  // xor eax, 0xFF
+    a.Put({0x89, 0x46, 0x04});                                    // mov [esi+4], eax
+    a.Put({0xB9}); a.U32(3u);                                     // mov ecx, 3
+    a.Put({0xD3, 0xE0});                                          // shl eax, cl
+    a.Put({0x89, 0x46, 0x08});                                    // mov [esi+8], eax
+    a.Put({0xC1, 0xF8, 0x05});                                    // sar eax, 5
+    a.Put({0x83, 0xD0, 0x11});                                    // adc eax, 0x11
+    a.Put({0x83, 0xD8, 0x03});                                    // sbb eax, 3
+    a.Put({0x89, 0x46, 0x0C});                                    // mov [esi+12], eax
+    a.Put({0xF7, 0xD8});                                          // neg eax
+    a.Put({0x89, 0x46, 0x10});                                    // mov [esi+16], eax
+    a.Put({0xB8}); a.U32(0x89ABCDEFu);                            // mov eax, 0x89ABCDEF
+    a.Put({0xB9}); a.U32(0x1234u);                                // mov ecx, 0x1234
+    a.Put({0xF7, 0xE1});                                          // mul ecx
+    a.Put({0x89, 0x46, 0x14, 0x89, 0x56, 0x18});                  // mov [esi+20], eax; mov [esi+24], edx
+    a.Put({0xB9}); a.U32(0x77u);                                  // mov ecx, 0x77
+    a.Put({0x31, 0xD2, 0xF7, 0xF1});                              // xor edx, edx; div ecx
+    a.Put({0x89, 0x46, 0x1C, 0x89, 0x56, 0x20});                  // mov [esi+28], eax; mov [esi+32], edx
+    a.Put({0x0F, 0xBE, 0x56, 0x04});                              // movsx edx, byte [esi+4]
+    a.Put({0x89, 0x96}); a.U32(0x80u);                            // mov [esi+0x80], edx
+    a.Put({0x8D, 0xBE}); a.U32(0x100u);                           // lea edi, [esi+0x100]
+    a.Put({0xB9}); a.U32(8u);                                     // mov ecx, 8
+    a.Put({0xB8}); a.U32(0xA5A5A5A5u);                            // mov eax, 0xA5A5A5A5
+    a.Put({0xFC, 0xF3, 0xAB});                                    // cld; rep stosd
+    a.Put({0xD9, 0xE8, 0xD9, 0xEB});                              // fld1; fldpi
+    a.Put({0xD8, 0xC9});                                          // fmul st0, st1
+    a.Put({0xDB, 0x46, 0x1C});                                    // fild dword [esi+28]
+    a.Put({0xDE, 0xC1});                                          // faddp st1, st0
+    a.Put({0xDD, 0x9E}); a.U32(0x140u);                           // fstp qword [esi+0x140]
+    a.Put({0xDD, 0x86}); a.U32(0x140u);                           // fld qword [esi+0x140]
+    a.Put({0xD9, 0xFA});                                          // fsqrt
+    a.Put({0xDB, 0x96}); a.U32(0x148u);                           // fist dword [esi+0x148]
+    a.Put({0xD8, 0xD1});                                          // fcom st1
+    a.Put({0xDF, 0xE0});                                          // fnstsw ax
+    a.Put({0x89, 0x86}); a.U32(0x14Cu);                           // mov [esi+0x14C], eax
+    a.Put({0xB8}); a.U32(3u);                                     // mov eax, 3
+    a.Put({0xF2, 0x0F, 0x2A, 0xC0});                              // cvtsi2sd xmm0, eax
+    a.Put({0xB8}); a.U32(7u);                                     // mov eax, 7
+    a.Put({0xF2, 0x0F, 0x2A, 0xC8});                              // cvtsi2sd xmm1, eax
+    a.Put({0xF2, 0x0F, 0x5E, 0xC1});                              // divsd xmm0, xmm1
+    a.Put({0xF2, 0x0F, 0x11, 0x86}); a.U32(0x160u);               // movsd [esi+0x160], xmm0
+    a.Put({0xF2, 0x0F, 0x58, 0xC8});                              // addsd xmm1, xmm0
+    a.Put({0xF2, 0x0F, 0x59, 0xC9});                              // mulsd xmm1, xmm1
+    a.Put({0xF2, 0x0F, 0x2C, 0xC1});                              // cvttsd2si eax, xmm1
+    a.Put({0x89, 0x86}); a.U32(0x168u);                           // mov [esi+0x168], eax
+    a.Put({0x0F, 0x28, 0xD1});                                    // movaps xmm2, xmm1
+    a.Put({0x0F, 0x57, 0xD0});                                    // xorps xmm2, xmm0
+    a.Put({0x0F, 0x11, 0x96}); a.U32(0x170u);                     // movups [esi+0x170], xmm2
+    a.Put({0x31, 0xC0});                                          // xor eax, eax
+    a.Put({0xB9}); a.U32(10u);                                    // mov ecx, 10
+    *loop_va = a.at;
+    a.Put({0x01, 0xC8});                                          // top: add eax, ecx
+    a.Put({0x89, 0x44, 0x8E, 0x40});                              //      mov [esi+ecx*4+0x40], eax
+    a.Put({0x49, 0x75, 0xF7});                                    //      dec ecx; jnz top
+    *after_va = a.at;
+    a.Put({0x89, 0x46, 0x24});                                    // mov [esi+36], eax
+    a.Put({0x83, 0xF8, 0x50});                                    // cmp eax, 0x50 (flags stay live)
+    a.Put({0xC3});                                                // ret
+    return a.b;
+}
+
+void TestDifferentialNative(const fs::path& dir) {
+    uint32_t loop_va = 0, after_va = 0;
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(BuildDifferentialText(&loop_va, &after_va))));
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x40u);
+    uint32_t loop_sum = 0, sse = 0;
+    std::memcpy(&loop_sum, interp.data.data() + 36, 4);
+    std::memcpy(&sse, interp.data.data() + 0x168, 4);
+    assert(loop_sum == 55u && sse == 55u); // (7 + 3/7)^2 truncated
+    assert(interp.res.final_cpu.regs[0] == 55u && interp.res.final_cpu.sf && interp.res.final_cpu.cf);
+
+    // A: the whole function native.
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "diff_native", {}, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    LiftedCall call = LoadLiftedModule(dir, "diff_native", lifted.cpp_source);
+    assert(call);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x40u);
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0);
+    AssertSameState(interp, native, "native");
+
+    // B: the loop never ran according to coverage, so the lifted function hands its frame to the
+    // interpreter mid-way, with live flags, x87 stack and XMM registers.
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, loop_va);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    macky::LiftResult partial = LiftForHybrid(pe, "diff_partial", opts, entries);
+    assert(partial.fallback_stubs >= 1);
+    assert(partial.cpp_source.find("s.interp(s, " + [&] {
+        char b[16];
+        std::snprintf(b, sizeof(b), "0x%08xu", loop_va);
+        return std::string(b);
+    }() + ", frame_esp);") != std::string::npos);
+    LiftedCall call_partial = LoadLiftedModule(dir, "diff_partial", partial.cpp_source);
+    assert(call_partial);
+    const HybridRun mixed = RunHybrid(pe, call_partial, entries, 0x40u);
+    assert(mixed.stats.native_calls == 1 && mixed.stats.interp_handoffs == 1);
+    AssertSameState(interp, mixed, "native + interpreter tail");
+    (void)after_va;
+    std::cout << "[test_x86_recomp] differential interpreter vs ARM64 module (ALU/flags/x87/SSE2/memory, full + mid-function handoff) OK\n";
+}
+
+/**
+ * Entry (lifted) calls an import, then f2, which coverage says never ran (interpreter via
+ * s.interp); f2 calls f3, which is lifted again, so the interpreter re-enters native code.
+ *   MackyMix(7, 9) = 7 * 10 + 9 = 79;  f2(5) = 5 * 3 + f3(5) = 15 + 26 = 41;  result 120.
+ */
+void TestHybridEndToEnd(const fs::path& dir) {
+    constexpr uint32_t kF2 = 0x00401060u, kF3 = 0x00401080u;
+    Asm a;
+    a.Put({0x6A, 0x09, 0x6A, 0x07});                    // push 9; push 7
+    a.Put({0xFF, 0x15}); a.U32(kIat);                   // call [MackyMix]
+    a.Put({0x89, 0xC3});                                // mov ebx, eax
+    a.Put({0x6A, 0x05});                                // push 5
+    a.Call(kF2);                                        // call f2 (cdecl)
+    a.Put({0x83, 0xC4, 0x04});                          // add esp, 4
+    a.Put({0x01, 0xD8});                                // add eax, ebx
+    a.Put({0xA3}); a.U32(kData);                        // mov [kData], eax
+    const uint32_t entry_end = a.at + 1;
+    a.Put({0xC3});                                      // ret
+    a.Org(kF2);
+    a.Put({0x8B, 0x44, 0x24, 0x04});                    // f2: mov eax, [esp+4]
+    a.Put({0x8D, 0x0C, 0x40});                          //     lea ecx, [eax+eax*2]
+    a.Put({0x51, 0x50});                                //     push ecx; push eax
+    a.Call(kF3);                                        //     call f3 (stdcall)
+    a.Put({0x59, 0x01, 0xC8, 0xC3});                    //     pop ecx; add eax, ecx; ret
+    a.Org(kF3);
+    a.Put({0x8B, 0x44, 0x24, 0x04});                    // f3: mov eax, [esp+4]
+    a.Put({0x0F, 0xAF, 0xC0, 0x40});                    //     imul eax, eax; inc eax
+    const uint32_t f3_end = a.at + 3;
+    a.Put({0xC2, 0x04, 0x00});                          //     ret 4
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"MackyMix"})));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, entry_end);
+    MarkRange(cov, kF3, f3_end);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    opts.extra_roots = {kF3};
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "hybrid_e2e", opts, entries);
+    assert((entries == std::vector<uint32_t>{kText, kF2, kF3}));
+    assert(lifted.cpp_source.find("s.import_call(s, 0x00403060u, \"KERNEL32.dll!MackyMix\");") != std::string::npos);
+    assert(lifted.cpp_source.find("s.interp(s, 0x00401060u, frame_esp); // uncovered") != std::string::npos);
+    LiftedCall call = LoadLiftedModule(dir, "hybrid_e2e", lifted.cpp_source);
+    assert(call);
+
+    int shim_calls = 0;
+    auto setup = [&](macky::X86HybridExecutor& exec) {
+        exec.RegisterImportHandler("MackyMix", [&](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            uint32_t x = 0, y = 0;
+            if (!ex.Pop32(cpu, x) || !ex.Pop32(cpu, y)) return false; // stdcall
+            cpu.regs[0] = x * 10u + y;
+            ++shim_calls;
+            return true;
+        });
+    };
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0u, setup);
+    const HybridRun native = RunHybrid(pe, call, entries, 0u, setup);
+    assert(shim_calls == 2);
+    const macky::HybridCpuState& c = native.res.final_cpu;
+    uint32_t stored = 0;
+    std::memcpy(&stored, native.data.data(), 4);
+    assert(c.regs[0] == 120u && c.regs[3] == 79u && c.regs[1] == 15u && stored == 120u);
+    assert(c.eip == 0xDEAD0000u); // the main thread returned to the run's sentinel
+    assert(native.stats.native_calls == 2);    // entry, then f3 from inside the interpreted f2
+    assert(native.stats.interp_handoffs == 1); // f2
+    assert(native.stats.import_calls == 1);
+    // The interpreter's CALL [IAT] never stores its return address; lifted code does (as a real
+    // CPU would), so only memory at and above the final ESP is compared here.
+    AssertSameState(interp, native, "end-to-end");
+    std::cout << "[test_x86_recomp] hybrid end-to-end (dlopen module, s.import_call -> shim, s.interp -> interpreter -> native) OK\n";
+}
+
 } // namespace
 
 int main() {
@@ -812,6 +1127,10 @@ int main() {
     TestDispatchAndFallback(temp_dir);
     TestImportHook(temp_dir);
     TestSemantics(temp_dir);
+
+    // Phases 4-5: hybrid native/interpreter execution and differential testing.
+    TestHybridEndToEnd(temp_dir);
+    TestDifferentialNative(temp_dir);
 
     fs::remove_all(temp_dir);
     std::cout << "[test_x86_recomp] Lifted " << lifted.instructions_lifted
