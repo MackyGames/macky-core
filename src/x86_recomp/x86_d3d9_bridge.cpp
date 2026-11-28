@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -173,6 +174,9 @@ struct Bridge {
     uint64_t dump_every = 0;
     std::string dump_dir;
     bool capturing = false;
+    bool dump_capturing = false;
+    bool live_capturing = false;
+    std::chrono::steady_clock::time_point last_live_present{};
     std::unordered_map<uint32_t, softraster::Target> targets; // render target surface -> pixels
 
     uint32_t AllocMem(uint32_t bytes) {
@@ -742,15 +746,27 @@ softraster::Target& TargetFor(Bridge& b, uint32_t surface);
 
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
+    const auto now = std::chrono::steady_clock::now();
     if (b.capturing && b.dev.backbuffer) {
         const softraster::Target& t = TargetFor(b, b.dev.backbuffer);
-        char name[64];
-        std::snprintf(name, sizeof(name), "/frame_%06llu.png", static_cast<unsigned long long>(b.dev.frames));
-        const std::string path = b.dump_dir + name;
-        if (softraster::WritePng(path, t.width, t.height, t.color.data()))
-            std::fprintf(stderr, "[x86 D3D9 capture] %s (draws=%llu)\n", path.c_str(), static_cast<unsigned long long>(b.dev.draws));
+        if (b.dump_capturing) {
+            char name[64];
+            std::snprintf(name, sizeof(name), "/frame_%06llu.png", static_cast<unsigned long long>(b.dev.frames));
+            const std::string path = b.dump_dir + name;
+            if (softraster::WritePng(path, t.width, t.height, t.color.data()))
+                std::fprintf(stderr, "[x86 D3D9 capture] %s (draws=%llu)\n", path.c_str(), static_cast<unsigned long long>(b.dev.draws));
+        }
+        if (b.live_capturing && b.dev.draws > 0) {
+            b.exec->NotifyPresentFrame(t.width, t.height, t.color.data());
+            b.last_live_present = now;
+        }
     }
-    b.capturing = b.dump_every && ((b.dev.frames + 1) % b.dump_every == 0);
+    b.dump_capturing = b.dump_every && ((b.dev.frames + 1) % b.dump_every == 0);
+    const bool want_live = b.exec->HasPresentFrameCallback() &&
+                           (b.last_live_present.time_since_epoch().count() == 0 ||
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - b.last_live_present).count() >= 33);
+    b.live_capturing = want_live;
+    b.capturing = b.dump_capturing || b.live_capturing;
     if (b.dev.frames <= 3 || (b.dev.frames % 300) == 0) {
         std::fprintf(stderr, "[x86 D3D9 Present #%llu] draws=%llu t=%.3fs\n", static_cast<unsigned long long>(b.dev.frames),
                      static_cast<unsigned long long>(b.dev.draws), static_cast<double>(b.exec->PeekVirtualMicros()) / 1e6);
@@ -1723,8 +1739,10 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
         b->dump_every = std::max<uint64_t>(1, std::strtoull(every, nullptr, 0));
         const char* dir = std::getenv("MACKY_DUMP_DIR");
         b->dump_dir = dir ? dir : ".";
-        b->capturing = b->dump_every == 1;
+        b->dump_capturing = b->dump_every == 1;
     }
+    b->live_capturing = b->exec->HasPresentFrameCallback();
+    b->capturing = b->dump_capturing || b->live_capturing;
 
     // The bridge lives as long as its trampolines (they hold the shared_ptr).
     std::printf("[x86 D3D9 bridge] device=0x%08x backbuffer=%ux%u fmt=%u depth=%u\n", dev, w, h, bb.format, init.pp[10]);

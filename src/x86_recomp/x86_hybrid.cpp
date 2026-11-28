@@ -1278,6 +1278,11 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     }
 
     for (uint64_t step = 0; step < max_steps; ++step) {
+        if ((step & 4095u) == 0 && stop_requested_.load(std::memory_order_relaxed)) {
+            res.halted_cleanly = true;
+            res.steps_executed = step;
+            return res;
+        }
         if (!coverage.dir.empty()) {
             const uint32_t off = cpu.eip - coverage.base;
             const uint32_t tid = CurrentThreadId();

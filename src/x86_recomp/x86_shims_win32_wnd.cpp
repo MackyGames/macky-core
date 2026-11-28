@@ -160,6 +160,24 @@ bool MatchesFilter(const Msg& m, uint32_t hwnd_filter, uint32_t lo, uint32_t hi)
 // the window is validated (BeginPaint/ValidateRect/DefWindowProc).
 bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t hwnd_filter, uint32_t lo, uint32_t hi,
                  bool remove, Msg& out) {
+    // Route any pending host SDL input events to the first visible window owned by `tid`.
+    uint32_t target_hwnd = 0;
+    for (const auto& [h, w] : wm.windows) {
+        if (!w.destroyed && w.owner_tid == tid && w.visible) {
+            target_hwnd = h;
+            break;
+        }
+    }
+    if (target_hwnd != 0) {
+        std::vector<X86HybridExecutor::HostWindowEvent> host_ev;
+        e.DrainHostWindowEvents(host_ev);
+        if (!host_ev.empty()) {
+            auto& q_in = wm.posted[tid];
+            for (const auto& ev : host_ev) {
+                q_in.push_back(Msg{target_hwnd, ev.message, ev.wparam, ev.lparam});
+            }
+        }
+    }
     auto& q = wm.posted[tid];
     for (size_t i = 0; i < q.size(); ++i) {
         if (!MatchesFilter(q[i], hwnd_filter, lo, hi)) continue;

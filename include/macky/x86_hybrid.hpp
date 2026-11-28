@@ -2,10 +2,12 @@
 
 #include "macky/pe_loader.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -160,6 +162,37 @@ public:
     uint32_t ImageBase() const { return image_base_; }
     uint32_t GuestBase() const { return guest_base_; }
 
+    // Live presentation & host input bridge (thread-safe across SDL main thread <-> guest worker)
+    using PresentFrameCallback = std::function<void(uint32_t width, uint32_t height, const uint32_t* bgra_pixels)>;
+    void SetPresentFrameCallback(PresentFrameCallback cb) { present_cb_ = std::move(cb); }
+    bool HasPresentFrameCallback() const { return static_cast<bool>(present_cb_); }
+    void NotifyPresentFrame(uint32_t width, uint32_t height, const uint32_t* bgra_pixels) {
+        if (present_cb_ && bgra_pixels && width > 0 && height > 0) {
+            present_cb_(width, height, bgra_pixels);
+        }
+    }
+
+    struct HostWindowEvent {
+        uint32_t message = 0;
+        uint32_t wparam = 0;
+        uint32_t lparam = 0;
+    };
+    void PostHostWindowEvent(uint32_t message, uint32_t wparam, uint32_t lparam) {
+        std::lock_guard<std::mutex> lock(host_events_mutex_);
+        host_events_.push_back(HostWindowEvent{message, wparam, lparam});
+        has_host_events_.store(true, std::memory_order_release);
+    }
+    void DrainHostWindowEvents(std::vector<HostWindowEvent>& out) {
+        if (!has_host_events_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(host_events_mutex_);
+        out.insert(out.end(), host_events_.begin(), host_events_.end());
+        host_events_.clear();
+        has_host_events_.store(false, std::memory_order_release);
+    }
+
+    void RequestStop() { stop_requested_.store(true, std::memory_order_relaxed); }
+    bool StopRequested() const { return stop_requested_.load(std::memory_order_relaxed); }
+
 private:
     HybridRunResult RunFromEntryImpl(uint64_t max_steps);
     void RegisterBuiltinShims();
@@ -261,6 +294,11 @@ private:
     uint32_t next_tid_ = 1002u;
     std::vector<uint8_t> tls_template_; // implicit TLS (__declspec(thread)) initial data
     uint32_t tls_block_size_ = 4096u;
+    PresentFrameCallback present_cb_;
+    std::mutex host_events_mutex_;
+    std::vector<HostWindowEvent> host_events_;
+    std::atomic<bool> has_host_events_{false};
+    std::atomic<bool> stop_requested_{false};
 };
 
 } // namespace macky
