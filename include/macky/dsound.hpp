@@ -46,6 +46,19 @@ inline constexpr DWORD DSBPLAY_LOOPING = 0x00000001u;
 inline constexpr DWORD DSBSTATUS_PLAYING = 0x00000001u;
 inline constexpr DWORD DSBSTATUS_LOOPING = 0x00000004u;
 
+// Lock flags
+inline constexpr DWORD DSBLOCK_FROMWRITECURSOR = 0x00000001u;
+inline constexpr DWORD DSBLOCK_ENTIREBUFFER = 0x00000002u;
+
+// Volume / pan (hundredths of a decibel) and frequency limits
+inline constexpr LONG DSBVOLUME_MIN = -10000;
+inline constexpr LONG DSBVOLUME_MAX = 0;
+inline constexpr LONG DSBPAN_LEFT = -10000;
+inline constexpr LONG DSBPAN_RIGHT = 10000;
+inline constexpr DWORD DSBFREQUENCY_ORIGINAL = 0;
+inline constexpr DWORD DSBFREQUENCY_MIN = 100;
+inline constexpr DWORD DSBFREQUENCY_MAX = 200000;
+
 struct WAVEFORMATEX {
     uint16_t wFormatTag;      // 1 = PCM
     uint16_t nChannels;
@@ -116,6 +129,9 @@ public:
     virtual HRESULT SetVolume(LONG volume_hundredths_db) = 0;
     virtual HRESULT SetPan(LONG pan_hundredths_db) = 0;
     virtual HRESULT SetFrequency(DWORD frequency) = 0;
+    virtual HRESULT GetVolume(LONG* volume_hundredths_db) = 0;
+    virtual HRESULT GetPan(LONG* pan_hundredths_db) = 0;
+    virtual HRESULT GetFrequency(DWORD* frequency) = 0;
     virtual HRESULT SetCurrentPosition(DWORD new_position) = 0;
     virtual HRESULT GetCurrentPosition(DWORD* current_play_cursor, DWORD* current_write_cursor) = 0;
     virtual HRESULT GetStatus(DWORD* status) = 0;
@@ -134,6 +150,19 @@ public:
     virtual HRESULT GetSpeakerConfig(DWORD* speaker_config) = 0;
     virtual HRESULT GetCaps(DSCAPS* caps) = 0;
     virtual void Release() = 0;
+
+    // Guest-clocked output (x86 bridge). After UseExternalClock() the CoreAudio callback no
+    // longer reads the buffers on its own: cursors only move through AdvanceClock(), which
+    // mixes that many output frames into a lock-free FIFO the device drains. The caller's
+    // clock (the executor's virtual clock) stays the only time source, and the caller never
+    // waits on the audio thread.
+    virtual void UseExternalClock() = 0;
+    virtual void AdvanceClock(uint32_t output_frames) = 0;
+    virtual uint32_t OutputSampleRate() const = 0;
+    virtual uint32_t OutputChannels() const = 0;
+    // Headless only (MACKY_NO_AUDIO=1 or no device): pops mixed interleaved float frames
+    // (OutputChannels() per frame) from the FIFO. Returns 0 while a live device consumes it.
+    virtual uint32_t ReadMixedOutput(float* out, uint32_t frames) = 0;
 };
 
 HRESULT DirectSoundCreate(const void* guid_device, IDirectSound** pp_ds, void* unk_outer);

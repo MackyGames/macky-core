@@ -7,7 +7,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -88,23 +90,49 @@ float DotVec(D3DVECTOR a, D3DVECTOR b) {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
+// DirectSound levels are attenuations in hundredths of a decibel; DSBVOLUME_MIN and a fully
+// panned side are silence, not -100 dB.
+float AttenuationToGain(LONG hundredths_db) {
+    if (hundredths_db <= DSBVOLUME_MIN) return 0.0f;
+    if (hundredths_db >= 0) return 1.0f;
+    return std::pow(10.0f, static_cast<float>(hundredths_db) / 2000.0f);
+}
+
+// Pan attenuates only the opposite side: +N mutes the left by N/100 dB, -N the right.
+void PanToGains(LONG pan, float& left, float& right) {
+    left = AttenuationToGain(pan > 0 ? -pan : 0);
+    right = AttenuationToGain(pan < 0 ? pan : 0);
+}
+
+bool AudioDisabledByEnv() {
+    const char* v = std::getenv("MACKY_NO_AUDIO");
+    return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
 class CoreAudioMixer;
 
 class DirectSoundBufferImpl final : public IDirectSoundBuffer, public IDirectSound3DBuffer, public IDirectSound3DListener {
 public:
-    DirectSoundBufferImpl(CoreAudioMixer* mixer, const WAVEFORMATEX& fmt, DWORD size_bytes, bool primary, bool ctrl3d)
-        : mixer_(mixer), format_(fmt), buffer_(size_bytes, 0), is_primary_(primary) {
+    DirectSoundBufferImpl(std::shared_ptr<CoreAudioMixer> mixer, const WAVEFORMATEX& fmt, DWORD size_bytes, bool primary, bool ctrl3d)
+        : mixer_(std::move(mixer)), format_(fmt), original_rate_(fmt.nSamplesPerSec), buffer_(size_bytes, 0), is_primary_(primary) {
         src3d_.enabled = ctrl3d;
     }
 
     ~DirectSoundBufferImpl() override;
 
-    HRESULT Lock(DWORD offset, DWORD bytes, void** audio_ptr1, DWORD* audio_bytes1, void** audio_ptr2, DWORD* audio_bytes2, DWORD /*flags*/) override {
+    HRESULT Lock(DWORD offset, DWORD bytes, void** audio_ptr1, DWORD* audio_bytes1, void** audio_ptr2, DWORD* audio_bytes2, DWORD flags) override {
         if (buffer_.empty() || !audio_ptr1 || !audio_bytes1) {
             return DSERR_INVALIDPARAM;
         }
         std::lock_guard<std::mutex> lock(mutex_);
         const DWORD total = static_cast<DWORD>(buffer_.size());
+        if (flags & DSBLOCK_FROMWRITECURSOR) {
+            DWORD play = 0;
+            CursorsLocked(&play, &offset);
+        }
+        if (flags & DSBLOCK_ENTIREBUFFER) {
+            bytes = total;
+        }
         const DWORD off = offset % total;
         const DWORD len = std::min(bytes, total);
         const DWORD first = std::min(len, total - off);
@@ -146,18 +174,31 @@ public:
     }
 
     HRESULT SetVolume(LONG volume_hundredths_db) override {
-        const float db = static_cast<float>(std::clamp<LONG>(volume_hundredths_db, -10000, 0)) / 100.0f;
-        gain_.store(db <= -99.0f ? 0.0f : std::pow(10.0f, db / 20.0f));
+        if (volume_hundredths_db < DSBVOLUME_MIN || volume_hundredths_db > DSBVOLUME_MAX) {
+            return DSERR_INVALIDPARAM;
+        }
+        volume_.store(volume_hundredths_db);
+        gain_.store(AttenuationToGain(volume_hundredths_db));
         return DS_OK;
     }
 
     HRESULT SetPan(LONG pan_hundredths_db) override {
-        pan_.store(std::clamp(static_cast<float>(pan_hundredths_db) / 10000.0f, -1.0f, 1.0f));
+        if (pan_hundredths_db < DSBPAN_LEFT || pan_hundredths_db > DSBPAN_RIGHT) {
+            return DSERR_INVALIDPARAM;
+        }
+        float l = 1.0f, r = 1.0f;
+        PanToGains(pan_hundredths_db, l, r);
+        pan_.store(pan_hundredths_db);
+        pan_left_.store(l);
+        pan_right_.store(r);
         return DS_OK;
     }
 
     HRESULT SetFrequency(DWORD frequency) override {
-        if (frequency == 0) {
+        if (frequency == DSBFREQUENCY_ORIGINAL) {
+            frequency = original_rate_;
+        }
+        if (frequency < DSBFREQUENCY_MIN || frequency > DSBFREQUENCY_MAX) {
             return DSERR_INVALIDPARAM;
         }
         std::lock_guard<std::mutex> lock(mutex_);
@@ -165,11 +206,30 @@ public:
         return DS_OK;
     }
 
+    HRESULT GetVolume(LONG* volume_hundredths_db) override {
+        if (!volume_hundredths_db) return DSERR_INVALIDPARAM;
+        *volume_hundredths_db = volume_.load();
+        return DS_OK;
+    }
+
+    HRESULT GetPan(LONG* pan_hundredths_db) override {
+        if (!pan_hundredths_db) return DSERR_INVALIDPARAM;
+        *pan_hundredths_db = pan_.load();
+        return DS_OK;
+    }
+
+    HRESULT GetFrequency(DWORD* frequency) override {
+        if (!frequency) return DSERR_INVALIDPARAM;
+        std::lock_guard<std::mutex> lock(mutex_);
+        *frequency = format_.nSamplesPerSec;
+        return DS_OK;
+    }
+
     HRESULT SetCurrentPosition(DWORD new_position) override {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!buffer_.empty()) {
-            play_byte_pos_ = new_position % buffer_.size();
             const uint32_t align = format_.nBlockAlign ? format_.nBlockAlign : 4u;
+            play_byte_pos_ = ((new_position % buffer_.size()) / align) * align;
             play_frame_pos_ = static_cast<double>(play_byte_pos_ / align);
             play_start_byte_ = play_byte_pos_;
             play_start_time_ = std::chrono::steady_clock::now();
@@ -179,30 +239,7 @@ public:
 
     HRESULT GetCurrentPosition(DWORD* current_play_cursor, DWORD* current_write_cursor) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        size_t pos = play_byte_pos_;
-        const size_t total = buffer_.size();
-        const uint32_t align = format_.nBlockAlign ? format_.nBlockAlign : 4u;
-        const uint32_t bps = format_.nAvgBytesPerSec ? format_.nAvgBytesPerSec : 176400u;
-        if (playing_.load() && total > 0) {
-            const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - play_start_time_).count();
-            if (elapsed_ns > 0) {
-                const uint64_t adv_bytes = ((static_cast<uint64_t>(elapsed_ns) * bps) / 1000000000ull / align) * align;
-                const uint64_t wall_pos = play_start_byte_ + adv_bytes;
-                const size_t wrapped = looping_.load() ? static_cast<size_t>(wall_pos % total)
-                                                       : static_cast<size_t>(std::min<uint64_t>(wall_pos, total));
-                if (wrapped > pos || looping_.load()) {
-                    pos = wrapped;
-                }
-            }
-        }
-        size_t write_pos = pos;
-        if (total > 0) {
-            const size_t lead = std::min<size_t>(total / 4u, ((bps / 50u) / align) * align);
-            write_pos = (pos + (lead > 0 ? lead : align)) % total;
-        }
-        if (current_play_cursor) *current_play_cursor = static_cast<DWORD>(pos);
-        if (current_write_cursor) *current_write_cursor = static_cast<DWORD>(write_pos);
+        CursorsLocked(current_play_cursor, current_write_cursor);
         return DS_OK;
     }
 
@@ -249,17 +286,36 @@ public:
         delete this;
     }
 
-    // Mixes into 8-channel 7.1 surround: [0]=FL, [1]=FR, [2]=C, [3]=LFE, [4]=Ls, [5]=Rs, [6]=Lb, [7]=Rb
+    // Mixes into 8-channel 7.1 surround: [0]=FL, [1]=FR, [2]=C, [3]=LFE, [4]=Ls, [5]=Rs, [6]=Lb, [7]=Rb.
+    // out_8ch == nullptr only advances the play position (output the FIFO had no room for).
     void MixIntoSurround8(float* out_8ch, uint32_t frame_count, uint32_t output_rate, const ListenerState& listener) {
         if (is_primary_ || !playing_.load() || buffer_.empty() || format_.nBlockAlign == 0) {
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        const float base_gain = gain_.load();
-        const float pan = pan_.load();
+        const size_t total_frames = buffer_.size() / format_.nBlockAlign;
+        if (total_frames == 0) return;
+        const double total = static_cast<double>(total_frames);
+        const double step = static_cast<double>(format_.nSamplesPerSec) / static_cast<double>(output_rate);
+        const bool looping = looping_.load();
 
+        if (!out_8ch) {
+            play_frame_pos_ += step * frame_count;
+            if (play_frame_pos_ >= total) {
+                if (!looping) {
+                    StopAtEndLocked();
+                    return;
+                }
+                play_frame_pos_ = std::fmod(play_frame_pos_, total);
+            }
+            SyncBytePosLocked(total_frames);
+            return;
+        }
+
+        const float base_gain = gain_.load();
         float ch_gain[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (src3d_.enabled && src3d_.mode != DS3DMODE_DISABLE) {
+        const bool spatial = src3d_.enabled && src3d_.mode != DS3DMODE_DISABLE;
+        if (spatial) {
             D3DVECTOR rel = src3d_.pos;
             if (src3d_.mode == DS3DMODE_NORMAL) {
                 rel.x -= listener.pos.x;
@@ -297,46 +353,31 @@ public:
             ch_gain[6] = total_g * back_w * left_w;
             ch_gain[7] = total_g * back_w * right_w;
         } else {
-            ch_gain[0] = base_gain * (pan > 0.0f ? (1.0f - pan) : 1.0f);
-            ch_gain[1] = base_gain * (pan < 0.0f ? (1.0f + pan) : 1.0f);
+            ch_gain[0] = base_gain * pan_left_.load();
+            ch_gain[1] = base_gain * pan_right_.load();
         }
 
-        const double step = static_cast<double>(format_.nSamplesPerSec) / static_cast<double>(output_rate);
-        const size_t total_frames = buffer_.size() / format_.nBlockAlign;
-        if (total_frames == 0) return;
-
         for (uint32_t i = 0; i < frame_count; ++i) {
-            const size_t frame_idx = static_cast<size_t>(play_frame_pos_);
-            if (frame_idx >= total_frames) {
-                if (looping_.load()) {
-                    play_frame_pos_ = std::fmod(play_frame_pos_, static_cast<double>(total_frames));
-                } else {
-                    playing_.store(false);
-                    break;
+            if (play_frame_pos_ >= total) {
+                if (!looping) {
+                    StopAtEndLocked();
+                    return;
                 }
+                play_frame_pos_ = std::fmod(play_frame_pos_, total);
             }
 
-            const size_t idx = static_cast<size_t>(play_frame_pos_) % total_frames;
-            const uint8_t* sample_ptr = buffer_.data() + idx * format_.nBlockAlign;
+            // Linear interpolation between neighbouring source frames (22050 -> 44100, etc.).
+            const size_t idx = static_cast<size_t>(play_frame_pos_);
+            const float frac = static_cast<float>(play_frame_pos_ - static_cast<double>(idx));
+            const size_t next = (idx + 1 < total_frames) ? idx + 1 : (looping ? 0 : idx);
+            float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
+            DecodeFrameLocked(idx, l0, r0);
+            DecodeFrameLocked(next, l1, r1);
+            const float l = l0 + (l1 - l0) * frac;
+            const float r = r0 + (r1 - r0) * frac;
 
-            float l = 0.0f, r = 0.0f;
-            if (format_.wBitsPerSample == 16) {
-                int16_t s0 = 0, s1 = 0;
-                std::memcpy(&s0, sample_ptr, 2);
-                l = static_cast<float>(s0) / 32768.0f;
-                if (format_.nChannels >= 2) {
-                    std::memcpy(&s1, sample_ptr + 2, 2);
-                    r = static_cast<float>(s1) / 32768.0f;
-                } else {
-                    r = l;
-                }
-            } else if (format_.wBitsPerSample == 8) {
-                l = (static_cast<float>(sample_ptr[0]) - 128.0f) / 128.0f;
-                r = (format_.nChannels >= 2) ? ((static_cast<float>(sample_ptr[1]) - 128.0f) / 128.0f) : l;
-            }
-
-            const float mono = 0.5f * (l + r);
-            if (src3d_.enabled && src3d_.mode != DS3DMODE_DISABLE) {
+            if (spatial) {
+                const float mono = 0.5f * (l + r);
                 for (int c = 0; c < 8; ++c) {
                     out_8ch[i * 8 + c] += mono * ch_gain[c];
                 }
@@ -344,21 +385,65 @@ public:
                 out_8ch[i * 8 + 0] += l * ch_gain[0];
                 out_8ch[i * 8 + 1] += r * ch_gain[1];
             }
-
             play_frame_pos_ += step;
-            play_byte_pos_ = (static_cast<size_t>(play_frame_pos_) % total_frames) * format_.nBlockAlign;
         }
+        if (play_frame_pos_ >= total) {
+            if (!looping) {
+                StopAtEndLocked();
+                return;
+            }
+            play_frame_pos_ = std::fmod(play_frame_pos_, total);
+        }
+        SyncBytePosLocked(total_frames);
     }
 
 private:
-    CoreAudioMixer* mixer_ = nullptr;
+    void DecodeFrameLocked(size_t idx, float& l, float& r) const {
+        const uint8_t* p = buffer_.data() + idx * format_.nBlockAlign;
+        if (format_.wBitsPerSample == 16) {
+            int16_t s0 = 0, s1 = 0;
+            std::memcpy(&s0, p, 2);
+            l = static_cast<float>(s0) / 32768.0f;
+            if (format_.nChannels >= 2) {
+                std::memcpy(&s1, p + 2, 2);
+                r = static_cast<float>(s1) / 32768.0f;
+            } else {
+                r = l;
+            }
+        } else if (format_.wBitsPerSample == 8) {
+            l = (static_cast<float>(p[0]) - 128.0f) / 128.0f;
+            r = (format_.nChannels >= 2) ? ((static_cast<float>(p[1]) - 128.0f) / 128.0f) : l;
+        } else {
+            l = r = 0.0f;
+        }
+    }
+
+    void SyncBytePosLocked(size_t total_frames) {
+        play_byte_pos_ = (static_cast<size_t>(play_frame_pos_) % total_frames) * format_.nBlockAlign;
+    }
+
+    // A one-shot buffer stops after its last sample and rewinds to 0, so the next Play() starts over.
+    void StopAtEndLocked() {
+        playing_.store(false);
+        play_frame_pos_ = 0.0;
+        play_byte_pos_ = 0;
+        play_start_byte_ = 0;
+    }
+
+    void CursorsLocked(DWORD* current_play_cursor, DWORD* current_write_cursor);
+
+    std::shared_ptr<CoreAudioMixer> mixer_;
     WAVEFORMATEX format_{};
+    DWORD original_rate_ = 0;
     std::vector<uint8_t> buffer_;
     bool is_primary_ = false;
     std::atomic<bool> playing_{false};
     std::atomic<bool> looping_{false};
     std::atomic<float> gain_{1.0f};
-    std::atomic<float> pan_{0.0f};
+    std::atomic<float> pan_left_{1.0f};
+    std::atomic<float> pan_right_{1.0f};
+    std::atomic<LONG> volume_{0};
+    std::atomic<LONG> pan_{0};
     Source3DState src3d_;
     double play_frame_pos_ = 0.0;
     size_t play_byte_pos_ = 0;
@@ -370,8 +455,20 @@ private:
 class CoreAudioMixer {
 public:
     static constexpr uint32_t kSampleRate = 44100;
+    static constexpr uint32_t kQueueFrames = 2048;
+    // External-clock FIFO: ~186 ms ceiling on latency; ~50 ms refill after an underrun.
+    static constexpr uint32_t kFifoFrames = 8192;
+    static constexpr uint32_t kPrebufferFrames = 2205;
+    static constexpr uint32_t kMixChunkFrames = 512;
 
-    CoreAudioMixer() : output_channels_(QueryDefaultOutputChannels()) {
+    CoreAudioMixer()
+        : headless_(AudioDisabledByEnv()),
+          output_channels_(headless_ ? 2u : QueryDefaultOutputChannels()),
+          callback_scratch_(kQueueFrames * 8u, 0.0f),
+          fifo_(kFifoFrames * output_channels_, 0.0f) {
+        if (headless_) {
+            return;
+        }
         AudioStreamBasicDescription desc{};
         desc.mSampleRate = kSampleRate;
         desc.mFormatID = kAudioFormatLinearPCM;
@@ -383,24 +480,29 @@ public:
         desc.mBytesPerPacket = output_channels_ * 4;
 
         OSStatus st = AudioQueueNewOutput(&desc, AudioQueueCallback, this, nullptr, nullptr, 0, &queue_);
-        if (st == noErr && queue_) {
-            if (output_channels_ == 8 || output_channels_ == 6) {
-                AudioChannelLayout layout{};
-                layout.mChannelLayoutTag = (output_channels_ == 8)
-                    ? kAudioChannelLayoutTag_MPEG_7_1_A
-                    : kAudioChannelLayoutTag_MPEG_5_1_A;
-                AudioQueueSetProperty(queue_, kAudioQueueProperty_ChannelLayout, &layout, sizeof(layout));
+        if (st != noErr || !queue_) {
+            queue_ = nullptr; // no output device (CI): stay silent, FIFO readable headless
+            return;
+        }
+        if (output_channels_ == 8 || output_channels_ == 6) {
+            AudioChannelLayout layout{};
+            layout.mChannelLayoutTag = (output_channels_ == 8)
+                ? kAudioChannelLayoutTag_MPEG_7_1_A
+                : kAudioChannelLayoutTag_MPEG_5_1_A;
+            AudioQueueSetProperty(queue_, kAudioQueueProperty_ChannelLayout, &layout, sizeof(layout));
+        }
+        const uint32_t byte_sz = kQueueFrames * desc.mBytesPerFrame;
+        for (int i = 0; i < 3; ++i) {
+            AudioQueueBufferRef buf = nullptr;
+            if (AudioQueueAllocateBuffer(queue_, byte_sz, &buf) == noErr && buf) {
+                buf->mAudioDataByteSize = byte_sz;
+                std::memset(buf->mAudioData, 0, byte_sz);
+                AudioQueueEnqueueBuffer(queue_, buf, 0, nullptr);
             }
-            const uint32_t byte_sz = 2048 * desc.mBytesPerFrame;
-            for (int i = 0; i < 3; ++i) {
-                AudioQueueBufferRef buf = nullptr;
-                if (AudioQueueAllocateBuffer(queue_, byte_sz, &buf) == noErr && buf) {
-                    buf->mAudioDataByteSize = byte_sz;
-                    std::memset(buf->mAudioData, 0, byte_sz);
-                    AudioQueueEnqueueBuffer(queue_, buf, 0, nullptr);
-                }
-            }
-            AudioQueueStart(queue_, nullptr);
+        }
+        if (AudioQueueStart(queue_, nullptr) != noErr) {
+            AudioQueueDispose(queue_, true);
+            queue_ = nullptr;
         }
     }
 
@@ -434,28 +536,69 @@ public:
         return listener_;
     }
 
-private:
-    static void AudioQueueCallback(void* user_data, AudioQueueRef queue, AudioQueueBufferRef buffer) {
-        auto* self = static_cast<CoreAudioMixer*>(user_data);
-        const uint32_t frame_bytes = self->output_channels_ * 4;
-        const uint32_t frames = buffer->mAudioDataBytesCapacity / frame_bytes;
-        auto* out = static_cast<float*>(buffer->mAudioData);
+    bool External() const { return external_.load(std::memory_order_acquire); }
+    void SetExternal() { external_.store(true, std::memory_order_release); }
 
-        std::vector<float> surround8(frames * 8, 0.0f);
-        const ListenerState listener = self->GetListener();
+    // Producer side (caller's thread). Mixes as much as the FIFO can take; the rest only
+    // advances the buffers, as a real device would keep playing while nobody listens.
+    void Advance(uint32_t frames) {
+        const ListenerState listener = GetListener();
+        std::lock_guard<std::mutex> lock(list_mutex_); // never taken by the callback in external mode
+        const uint64_t w = fifo_write_.load(std::memory_order_relaxed);
+        const uint64_t r = fifo_read_.load(std::memory_order_acquire);
+        const uint32_t room = kFifoFrames - static_cast<uint32_t>(w - r);
+        const uint32_t mix_frames = std::min(frames, room);
 
-        {
-            std::lock_guard<std::mutex> lock(self->list_mutex_);
-            for (auto* b : self->buffers_) {
-                b->MixIntoSurround8(surround8.data(), frames, kSampleRate, listener);
+        mix_scratch_.resize(kMixChunkFrames * 8u);
+        out_scratch_.resize(kMixChunkFrames * output_channels_);
+        uint64_t pos = w;
+        for (uint32_t done = 0; done < mix_frames;) {
+            const uint32_t n = std::min(kMixChunkFrames, mix_frames - done);
+            std::fill(mix_scratch_.begin(), mix_scratch_.begin() + n * 8u, 0.0f);
+            for (auto* b : buffers_) {
+                b->MixIntoSurround8(mix_scratch_.data(), n, kSampleRate, listener);
+            }
+            Downmix(mix_scratch_.data(), out_scratch_.data(), n, output_channels_);
+            for (uint32_t i = 0; i < n; ++i, ++pos) {
+                std::memcpy(&fifo_[(pos % kFifoFrames) * output_channels_],
+                            &out_scratch_[i * output_channels_], output_channels_ * sizeof(float));
+            }
+            done += n;
+        }
+        fifo_write_.store(pos, std::memory_order_release);
+
+        if (frames > mix_frames) {
+            for (auto* b : buffers_) {
+                b->MixIntoSurround8(nullptr, frames - mix_frames, kSampleRate, listener);
             }
         }
+    }
 
-        if (self->output_channels_ == 8) {
+    uint32_t ReadHeadless(float* out, uint32_t frames) {
+        if (queue_ || !out) return 0;
+        return PopFifo(out, frames);
+    }
+
+private:
+    // Consumer side: copies up to `frames` FIFO frames into `out`, returns how many.
+    uint32_t PopFifo(float* out, uint32_t frames) {
+        const uint64_t r = fifo_read_.load(std::memory_order_relaxed);
+        const uint64_t w = fifo_write_.load(std::memory_order_acquire);
+        const uint32_t n = std::min<uint32_t>(frames, static_cast<uint32_t>(w - r));
+        for (uint32_t i = 0; i < n; ++i) {
+            std::memcpy(&out[i * output_channels_], &fifo_[((r + i) % kFifoFrames) * output_channels_],
+                        output_channels_ * sizeof(float));
+        }
+        fifo_read_.store(r + n, std::memory_order_release);
+        return n;
+    }
+
+    static void Downmix(const float* surround8, float* out, uint32_t frames, uint32_t channels) {
+        if (channels == 8) {
             for (uint32_t i = 0; i < frames * 8; ++i) {
                 out[i] = std::clamp(surround8[i], -1.0f, 1.0f);
             }
-        } else if (self->output_channels_ == 6) {
+        } else if (channels == 6) {
             // Downmix 7.1 -> 5.1 (fold Lb/Rb into Ls/Rs)
             for (uint32_t i = 0; i < frames; ++i) {
                 const float* s = &surround8[i * 8];
@@ -476,13 +619,55 @@ private:
                 out[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
             }
         }
+    }
+
+    static void AudioQueueCallback(void* user_data, AudioQueueRef queue, AudioQueueBufferRef buffer) {
+        auto* self = static_cast<CoreAudioMixer*>(user_data);
+        const uint32_t ch = self->output_channels_;
+        const uint32_t frame_bytes = ch * 4;
+        const uint32_t frames = std::min(buffer->mAudioDataBytesCapacity / frame_bytes, kQueueFrames);
+        auto* out = static_cast<float*>(buffer->mAudioData);
+
+        if (self->External()) {
+            // Lock-free drain; on underrun wait for kPrebufferFrames before resuming so a slow
+            // producer gives short silences instead of constant crackle.
+            uint32_t got = 0;
+            const uint64_t avail = self->fifo_write_.load(std::memory_order_acquire) -
+                                   self->fifo_read_.load(std::memory_order_relaxed);
+            if (self->priming_ && avail >= kPrebufferFrames) self->priming_ = false;
+            if (!self->priming_) {
+                got = self->PopFifo(out, frames);
+                if (got < frames) self->priming_ = true;
+            }
+            std::memset(out + got * ch, 0, (frames - got) * frame_bytes);
+        } else {
+            float* surround8 = self->callback_scratch_.data();
+            std::fill(surround8, surround8 + frames * 8u, 0.0f);
+            const ListenerState listener = self->GetListener();
+            {
+                std::lock_guard<std::mutex> lock(self->list_mutex_);
+                for (auto* b : self->buffers_) {
+                    b->MixIntoSurround8(surround8, frames, kSampleRate, listener);
+                }
+            }
+            Downmix(surround8, out, frames, ch);
+        }
 
         buffer->mAudioDataByteSize = frames * frame_bytes;
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
     }
 
+    bool headless_ = false;
     uint32_t output_channels_ = 2;
     AudioQueueRef queue_ = nullptr;
+    std::atomic<bool> external_{false};
+    std::vector<float> callback_scratch_;  // audio thread only
+    std::vector<float> mix_scratch_;       // producer only
+    std::vector<float> out_scratch_;       // producer only
+    std::vector<float> fifo_;
+    std::atomic<uint64_t> fifo_write_{0};
+    std::atomic<uint64_t> fifo_read_{0};
+    bool priming_ = true;                  // audio thread only
     std::mutex list_mutex_;
     std::vector<DirectSoundBufferImpl*> buffers_;
     std::mutex listener_mutex_;
@@ -493,6 +678,36 @@ DirectSoundBufferImpl::~DirectSoundBufferImpl() {
     if (mixer_) {
         mixer_->UnregisterBuffer(this);
     }
+}
+
+void DirectSoundBufferImpl::CursorsLocked(DWORD* current_play_cursor, DWORD* current_write_cursor) {
+    size_t pos = play_byte_pos_;
+    const size_t total = buffer_.size();
+    const uint32_t align = format_.nBlockAlign ? format_.nBlockAlign : 4u;
+    const uint64_t bps = static_cast<uint64_t>(format_.nSamplesPerSec) * align;
+    // Wall-clock extrapolation between callbacks only in the self-clocked mode; with an
+    // external clock the position is exactly what AdvanceClock() consumed.
+    if (!(mixer_ && mixer_->External()) && playing_.load() && total > 0) {
+        const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - play_start_time_).count();
+        if (elapsed_ns > 0) {
+            const uint64_t adv_bytes = ((static_cast<uint64_t>(elapsed_ns) * bps) / 1000000000ull / align) * align;
+            const uint64_t wall_pos = play_start_byte_ + adv_bytes;
+            const size_t wrapped = looping_.load() ? static_cast<size_t>(wall_pos % total)
+                                                   : static_cast<size_t>(std::min<uint64_t>(wall_pos, total));
+            if (wrapped > pos || looping_.load()) {
+                pos = wrapped;
+            }
+        }
+    }
+    size_t write_pos = pos;
+    if (total > 0) {
+        // The write cursor runs ~15 ms ahead of the play cursor, as on real hardware.
+        const size_t lead = std::min<size_t>(total / 4u, static_cast<size_t>((bps * 15u / 1000u) / align) * align);
+        write_pos = (pos + (lead > 0 ? lead : align)) % total;
+    }
+    if (current_play_cursor) *current_play_cursor = static_cast<DWORD>(pos);
+    if (current_write_cursor) *current_write_cursor = static_cast<DWORD>(write_pos);
 }
 
 HRESULT DirectSoundBufferImpl::SetPosition(float x, float y, float z, DWORD /*apply*/) {
@@ -541,7 +756,7 @@ HRESULT DirectSoundBufferImpl::CommitDeferredSettings() {
 
 class DirectSoundImpl final : public IDirectSound {
 public:
-    DirectSoundImpl() : mixer_(std::make_unique<CoreAudioMixer>()) {
+    DirectSoundImpl() : mixer_(std::make_shared<CoreAudioMixer>()) {
         const uint32_t ch = mixer_->OutputChannels();
         speaker_config_ = (ch >= 8) ? DSSPEAKER_7POINT1 : (ch >= 6 ? DSSPEAKER_5POINT1 : DSSPEAKER_STEREO);
     }
@@ -568,7 +783,8 @@ public:
             fmt.nAvgBytesPerSec = 44100 * 4;
         }
         const DWORD size = is_primary ? 4096u : desc->dwBufferBytes;
-        auto* buf = new DirectSoundBufferImpl(mixer_.get(), fmt, size, is_primary, ctrl3d);
+        // Buffers share the mixer, so it outlives an IDirectSound released before them.
+        auto* buf = new DirectSoundBufferImpl(mixer_, fmt, size, is_primary, ctrl3d);
         mixer_->RegisterBuffer(buf);
         *pp_dsb = buf;
         return DS_OK;
@@ -589,8 +805,8 @@ public:
         if (!caps) return DSERR_INVALIDPARAM;
         std::memset(caps, 0, sizeof(DSCAPS));
         caps->dwSize = sizeof(DSCAPS);
-        caps->dwMinSecondarySampleRate = 8000;
-        caps->dwMaxSecondarySampleRate = 192000;
+        caps->dwMinSecondarySampleRate = DSBFREQUENCY_MIN;
+        caps->dwMaxSecondarySampleRate = DSBFREQUENCY_MAX;
         caps->dwPrimaryBuffers = 1;
         caps->dwMaxHwMixingAllBuffers = 64;
         caps->dwFreeHwMixingAllBuffers = 64;
@@ -601,8 +817,16 @@ public:
         delete this;
     }
 
+    void UseExternalClock() override { mixer_->SetExternal(); }
+    void AdvanceClock(uint32_t output_frames) override {
+        if (output_frames > 0) mixer_->Advance(output_frames);
+    }
+    uint32_t OutputSampleRate() const override { return CoreAudioMixer::kSampleRate; }
+    uint32_t OutputChannels() const override { return mixer_->OutputChannels(); }
+    uint32_t ReadMixedOutput(float* out, uint32_t frames) override { return mixer_->ReadHeadless(out, frames); }
+
 private:
-    std::unique_ptr<CoreAudioMixer> mixer_;
+    std::shared_ptr<CoreAudioMixer> mixer_;
     DWORD speaker_config_ = DSSPEAKER_7POINT1;
 };
 

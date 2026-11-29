@@ -47,32 +47,29 @@ struct DirectXBridgeState {
     std::unordered_map<uint32_t, LockedSoundBuffer> dsb_locks;
     std::unordered_map<uint32_t, WAVEFORMATEX> dsb_formats;
     std::unordered_map<uint32_t, DWORD> dsb_sizes;
-    // Guest-visible play cursor driven by the executor's virtual clock, so audio threads that
-    // poll GetCurrentPosition behave the same on every run (CoreAudio's real position is not).
-    struct VirtualCursor {
-        bool playing = false;
-        bool looping = false;
-        uint64_t start_us = 0;
-        uint32_t base = 0;
+    // Audio runs on the executor's virtual clock, so threads that poll GetCurrentPosition behave
+    // the same on every run (docs/sintomas.md, "Cada corrida falla en un sitio distinto"). Each
+    // native IDirectSound is in external-clock mode: before any buffer call, the virtual time
+    // elapsed since the last one is mixed into its CoreAudio FIFO, which moves the play cursors.
+    // Pure computation on this thread: no lock is shared with the CoreAudio callback.
+    struct AudioClock {
+        uint64_t origin_us = 0;
+        uint64_t mixed_frames = 0;
     };
-    std::unordered_map<uint32_t, VirtualCursor> dsb_cursors;
+    std::unordered_map<uint32_t, AudioClock> ds_clocks;
 
-    uint32_t CursorBytesPerSec(uint32_t self) const {
-        auto f = dsb_formats.find(self);
-        return (f != dsb_formats.end() && f->second.nAvgBytesPerSec) ? f->second.nAvgBytesPerSec : 176400u;
-    }
-
-    uint32_t CursorPosition(X86HybridExecutor& e, uint32_t self) {
-        auto& c = dsb_cursors[self];
-        auto sz_it = dsb_sizes.find(self);
-        const uint32_t size = (sz_it != dsb_sizes.end()) ? sz_it->second : 0u;
-        if (!c.playing || size == 0) return size ? c.base % size : 0u;
-        const uint64_t now = e.VirtualMicros();
-        const uint64_t advanced = (now - c.start_us) * CursorBytesPerSec(self) / 1000000ull;
-        const uint64_t pos = c.base + advanced;
-        if (c.looping) return static_cast<uint32_t>(pos % size);
-        if (pos >= size) { c.playing = false; c.base = 0; return 0u; }
-        return static_cast<uint32_t>(pos);
+    void PumpAudio(X86HybridExecutor& e) {
+        const uint64_t now = e.PeekVirtualMicros(); // Peek: must not bump the guest's clock
+        for (auto& [ds_va, ds] : ds_map) {
+            auto ck = ds_clocks.find(ds_va);
+            if (!ds || ck == ds_clocks.end() || now <= ck->second.origin_us) continue;
+            const uint64_t target = (now - ck->second.origin_us) * ds->OutputSampleRate() / 1000000ull;
+            while (target > ck->second.mixed_frames) {
+                const uint64_t n = std::min<uint64_t>(target - ck->second.mixed_frames, 0x7fffffffu);
+                ds->AdvanceClock(static_cast<uint32_t>(n));
+                ck->second.mixed_frames += n;
+            }
+        }
     }
     std::unordered_map<uint32_t, IDirect3D9*> d3d9_map;
 
@@ -427,6 +424,8 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
                 st->dsb_map.erase(it);
             }
             st->dsb_locks.erase(self);
+            st->dsb_formats.erase(self);
+            st->dsb_sizes.erase(self);
         }
         cpu.regs[0] = rc;
         return true;
@@ -455,15 +454,10 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pplay) || !e.Pop32(cpu, pwrite)) return false;
         DWORD play_c = 0, write_c = 0;
         HRESULT hr = DSERR_INVALIDPARAM;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         if (it != st->dsb_map.end() && it->second) {
-            play_c = st->CursorPosition(e, self);
-            auto sz_it = st->dsb_sizes.find(self);
-            const uint32_t size = (sz_it != st->dsb_sizes.end()) ? sz_it->second : 0u;
-            // The write cursor runs ~15 ms ahead of the play cursor, as on real hardware.
-            const uint32_t lead = st->CursorBytesPerSec(self) * 15u / 1000u;
-            write_c = size ? (play_c + lead) % size : 0u;
-            hr = DS_OK;
+            hr = it->second->GetCurrentPosition(&play_c, &write_c);
         }
         if (pplay) e.WriteGuestU32(pplay, play_c);
         if (pwrite) e.WriteGuestU32(pwrite, write_c);
@@ -497,12 +491,31 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     };
     // 6..8: GetVolume / GetPan / GetFrequency
     for (size_t idx : {size_t{6}, size_t{7}, size_t{8}}) {
-        slots[idx] = [idx](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        slots[idx] = [st, idx](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
             uint32_t self = 0, out_va = 0;
             if (!e.Pop32(cpu, self) || !e.Pop32(cpu, out_va)) return false;
-            (void)self;
-            if (out_va) e.WriteGuestU32(out_va, (idx == 8) ? 44100u : 0u);
-            cpu.regs[0] = static_cast<uint32_t>(DS_OK);
+            auto it = st->dsb_map.find(self);
+            if (it == st->dsb_map.end() || !it->second || !out_va) {
+                cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
+                return true;
+            }
+            HRESULT hr = DS_OK;
+            uint32_t value = 0;
+            if (idx == 6) {
+                LONG v = 0;
+                hr = it->second->GetVolume(&v);
+                value = static_cast<uint32_t>(v);
+            } else if (idx == 7) {
+                LONG v = 0;
+                hr = it->second->GetPan(&v);
+                value = static_cast<uint32_t>(v);
+            } else {
+                DWORD v = 0;
+                hr = it->second->GetFrequency(&v);
+                value = v;
+            }
+            e.WriteGuestU32(out_va, value);
+            cpu.regs[0] = static_cast<uint32_t>(hr);
             return true;
         };
     }
@@ -512,6 +525,7 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pstatus)) return false;
         DWORD status = 0;
         HRESULT hr = DSERR_INVALIDPARAM;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         if (it != st->dsb_map.end() && it->second) {
             hr = it->second->GetStatus(&status);
@@ -534,6 +548,7 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
             !e.Pop32(cpu, pb2) || !e.Pop32(cpu, flags)) {
             return false;
         }
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         if (it == st->dsb_map.end() || !it->second) {
             cpu.regs[0] = static_cast<uint32_t>(DSERR_INVALIDPARAM);
@@ -580,18 +595,11 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     slots[12] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, res1 = 0, prio = 0, flags = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, res1) || !e.Pop32(cpu, prio) || !e.Pop32(cpu, flags)) return false;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         const HRESULT hr = (it != st->dsb_map.end() && it->second)
                                ? it->second->Play(res1, prio, flags)
                                : DSERR_INVALIDPARAM;
-        if (hr == DS_OK) {
-            const uint32_t pos = st->CursorPosition(e, self);
-            auto& c = st->dsb_cursors[self];
-            c.base = pos;
-            c.start_us = e.VirtualMicros();
-            c.playing = true;
-            c.looping = (flags & 1u) != 0; // DSBPLAY_LOOPING
-        }
         cpu.regs[0] = static_cast<uint32_t>(hr);
         return true;
     };
@@ -599,13 +607,11 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     slots[13] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, pos = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pos)) return false;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         cpu.regs[0] = (it != st->dsb_map.end() && it->second)
                           ? static_cast<uint32_t>(it->second->SetCurrentPosition(pos))
                           : static_cast<uint32_t>(DSERR_INVALIDPARAM);
-        auto& c = st->dsb_cursors[self];
-        c.base = pos;
-        c.start_us = e.VirtualMicros();
         return true;
     };
     // 14: SetFormat(this, pWfx)
@@ -624,6 +630,7 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     slots[15] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, vol = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, vol)) return false;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         cpu.regs[0] = (it != st->dsb_map.end() && it->second)
                           ? static_cast<uint32_t>(it->second->SetVolume(static_cast<int32_t>(vol)))
@@ -634,6 +641,7 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     slots[16] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, pan = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, pan)) return false;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         cpu.regs[0] = (it != st->dsb_map.end() && it->second)
                           ? static_cast<uint32_t>(it->second->SetPan(static_cast<int32_t>(pan)))
@@ -644,6 +652,7 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     slots[17] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, freq = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, freq)) return false;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         cpu.regs[0] = (it != st->dsb_map.end() && it->second)
                           ? static_cast<uint32_t>(it->second->SetFrequency(freq))
@@ -654,16 +663,11 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
     slots[18] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0;
         if (!e.Pop32(cpu, self)) return false;
+        st->PumpAudio(e);
         auto it = st->dsb_map.find(self);
         cpu.regs[0] = (it != st->dsb_map.end() && it->second)
                           ? static_cast<uint32_t>(it->second->Stop())
                           : static_cast<uint32_t>(DS_OK);
-        {
-            const uint32_t pos = st->CursorPosition(e, self);
-            auto& c = st->dsb_cursors[self];
-            c.base = pos;
-            c.playing = false;
-        }
         return true;
     };
     // 19: Unlock(this, p1, b1, p2, b2)
@@ -747,6 +751,7 @@ uint32_t EnsureDsoundVtable(X86HybridExecutor& exec, const std::shared_ptr<Direc
                 it->second->Release();
                 st->ds_map.erase(it);
             }
+            st->ds_clocks.erase(self);
         }
         cpu.regs[0] = rc;
         return true;
@@ -1297,9 +1302,11 @@ void X86HybridExecutor::RegisterDirectXShims() {
             cpu.regs[0] = static_cast<uint32_t>(hr);
             return true;
         }
+        native_ds->UseExternalClock();
         const uint32_t vt = EnsureDsoundVtable(exec, state);
         const uint32_t obj_va = state->AllocComObject(exec, vt);
         state->ds_map[obj_va] = native_ds;
+        state->ds_clocks[obj_va] = {exec.PeekVirtualMicros(), 0};
         exec.WriteGuestU32(pp_ds, obj_va);
         ++state->ds_create_count;
         if (state->ds_create_count <= 2) {

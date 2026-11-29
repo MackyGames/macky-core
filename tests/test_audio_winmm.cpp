@@ -155,9 +155,200 @@ void TestDirectSoundCoreAudio() {
     ds->Release();
 }
 
+macky::WAVEFORMATEX Pcm(uint16_t channels, uint32_t rate, uint16_t bits) {
+    macky::WAVEFORMATEX wfx{};
+    wfx.wFormatTag = 1;
+    wfx.nChannels = channels;
+    wfx.nSamplesPerSec = rate;
+    wfx.wBitsPerSample = bits;
+    wfx.nBlockAlign = static_cast<uint16_t>(channels * bits / 8);
+    wfx.nAvgBytesPerSec = rate * wfx.nBlockAlign;
+    return wfx;
+}
+
+macky::IDirectSoundBuffer* MakeBuffer(macky::IDirectSound* ds, macky::WAVEFORMATEX& wfx, macky::DWORD bytes) {
+    macky::DSBUFFERDESC desc{};
+    desc.dwSize = sizeof(desc);
+    desc.dwFlags = macky::DSBCAPS_CTRLVOLUME | macky::DSBCAPS_CTRLPAN | macky::DSBCAPS_CTRLFREQUENCY;
+    desc.dwBufferBytes = bytes;
+    desc.lpwfxFormat = &wfx;
+    macky::IDirectSoundBuffer* buf = nullptr;
+    CHECK(ds->CreateSoundBuffer(&desc, &buf, nullptr) == macky::DS_OK && buf);
+    return buf;
+}
+
+// Fills the whole buffer with one 16-bit value per sample (any channel count).
+void FillConstant16(macky::IDirectSoundBuffer* buf, int16_t value) {
+    void* p1 = nullptr;
+    void* p2 = nullptr;
+    macky::DWORD b1 = 0, b2 = 0;
+    CHECK(buf->Lock(0, 0, &p1, &b1, &p2, &b2, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+    for (macky::DWORD i = 0; i < b1 / 2; ++i) std::memcpy(static_cast<uint8_t*>(p1) + i * 2, &value, 2);
+    CHECK(buf->Unlock(p1, b1, p2, b2) == macky::DS_OK);
+}
+
+bool Near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
+
+// Mixes `frames` on the external clock and returns the last stereo frame of the headless FIFO.
+void RenderLast(macky::IDirectSound* ds, uint32_t frames, float& l, float& r) {
+    ds->AdvanceClock(frames);
+    std::vector<float> out(frames * 2, 0.0f);
+    CHECK(ds->OutputChannels() == 2);
+    CHECK(ds->ReadMixedOutput(out.data(), frames) == frames);
+    l = out[(frames - 1) * 2 + 0];
+    r = out[(frames - 1) * 2 + 1];
+}
+
+// The guest bridge path: external (virtual) clock, ring-buffer streaming like the Sims 2 SND
+// mixer thread (0x10a8831, 10 ms ticks): Lock at the write cursor, wrap, Play(LOOPING).
+void TestDirectSoundStreamingRing() {
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    ds->UseExternalClock();
+    CHECK(ds->OutputSampleRate() == 44100);
+
+    // 16-bit mono 44.1 kHz ring of 8192 bytes (4096 frames).
+    macky::WAVEFORMATEX mono = Pcm(1, 44100, 16);
+    macky::IDirectSoundBuffer* ring = MakeBuffer(ds, mono, 8192);
+
+    // Wrap-around Lock: 2000 bytes from 7000 -> 1192 at the end + 808 at the start.
+    void* p1 = nullptr;
+    void* p2 = nullptr;
+    macky::DWORD b1 = 0, b2 = 0;
+    CHECK(ring->Lock(7000, 2000, &p1, &b1, &p2, &b2, 0) == macky::DS_OK);
+    CHECK(b1 == 1192 && b2 == 808 && p1 && p2);
+    CHECK(static_cast<uint8_t*>(p1) - static_cast<uint8_t*>(p2) == 7000);
+    CHECK(ring->Unlock(p1, b1, p2, b2) == macky::DS_OK);
+
+    FillConstant16(ring, 16384); // 0.5 full scale
+    macky::DWORD play = 1, write = 0;
+    CHECK(ring->GetCurrentPosition(&play, &write) == macky::DS_OK);
+    CHECK(play == 0);
+    CHECK(write == 1322); // 15 ms lead: 661 frames * 2 bytes
+
+    // Stopped buffers do not move.
+    ds->AdvanceClock(441);
+    CHECK(ring->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 0);
+    std::vector<float> drain(441 * 2);
+    CHECK(ds->ReadMixedOutput(drain.data(), 441) == 441);
+
+    CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    float l = 0.0f, r = 0.0f;
+    RenderLast(ds, 441, l, r); // one 10 ms tick
+    CHECK(ring->GetCurrentPosition(&play, &write) == macky::DS_OK);
+    CHECK(play == 882);
+    CHECK(Near(l, 0.5f) && Near(r, 0.5f));
+
+    // Lock from the write cursor lands exactly on it.
+    CHECK(ring->Lock(0, 64, &p1, &b1, nullptr, nullptr, macky::DSBLOCK_FROMWRITECURSOR) == macky::DS_OK);
+    void* base = nullptr;
+    macky::DWORD whole = 0;
+    CHECK(ring->Unlock(p1, b1, nullptr, 0) == macky::DS_OK);
+    CHECK(ring->Lock(0, 0, &base, &whole, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+    CHECK(whole == 8192);
+    CHECK(static_cast<uint8_t*>(p1) - static_cast<uint8_t*>(base) == static_cast<long>(write));
+    CHECK(ring->Unlock(base, whole, nullptr, 0) == macky::DS_OK);
+
+    // Looping wrap: 4096 more frames bring the cursor back to 882.
+    RenderLast(ds, 4096, l, r);
+    CHECK(ring->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 882);
+    macky::DWORD status = 0;
+    CHECK(ring->GetStatus(&status) == macky::DS_OK);
+    CHECK(status == (macky::DSBSTATUS_PLAYING | macky::DSBSTATUS_LOOPING));
+
+    // Volume: -600 hundredths of dB = 10^(-0.3) linear.
+    const float g6 = std::pow(10.0f, -0.3f);
+    CHECK(ring->SetVolume(-600) == macky::DS_OK);
+    macky::LONG vol = 0;
+    CHECK(ring->GetVolume(&vol) == macky::DS_OK && vol == -600);
+    RenderLast(ds, 64, l, r);
+    CHECK(Near(l, 0.5f * g6) && Near(r, 0.5f * g6));
+    CHECK(ring->SetVolume(macky::DSBVOLUME_MIN) == macky::DS_OK);
+    RenderLast(ds, 64, l, r);
+    CHECK(l == 0.0f && r == 0.0f);
+    CHECK(ring->SetVolume(1) == macky::DSERR_INVALIDPARAM);
+    CHECK(ring->SetVolume(0) == macky::DS_OK);
+
+    // Pan attenuates only the opposite side.
+    CHECK(ring->SetPan(600) == macky::DS_OK);
+    RenderLast(ds, 64, l, r);
+    CHECK(Near(l, 0.5f * g6) && Near(r, 0.5f));
+    CHECK(ring->SetPan(macky::DSBPAN_LEFT) == macky::DS_OK);
+    RenderLast(ds, 64, l, r);
+    CHECK(Near(l, 0.5f) && r == 0.0f);
+    macky::LONG pan = 0;
+    CHECK(ring->GetPan(&pan) == macky::DS_OK && pan == macky::DSBPAN_LEFT);
+    CHECK(ring->SetPan(0) == macky::DS_OK);
+
+    // Two active buffers sum (0.5 + 0.25 = 0.75, no clipping); over full scale clamps to 1.
+    macky::WAVEFORMATEX stereo = Pcm(2, 44100, 16);
+    macky::IDirectSoundBuffer* second = MakeBuffer(ds, stereo, 8192);
+    FillConstant16(second, 8192); // 0.25
+    CHECK(second->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    RenderLast(ds, 128, l, r);
+    CHECK(Near(l, 0.75f) && Near(r, 0.75f));
+    FillConstant16(second, 32767);
+    RenderLast(ds, 128, l, r);
+    CHECK(l == 1.0f && r == 1.0f);
+    CHECK(second->Stop() == macky::DS_OK);
+    CHECK(second->GetStatus(&status) == macky::DS_OK && status == 0);
+    second->Release();
+
+    // Resampling: 22.05 kHz 8-bit mono advances half a source frame per output frame.
+    macky::WAVEFORMATEX low = Pcm(1, 22050, 8);
+    macky::IDirectSoundBuffer* slow = MakeBuffer(ds, low, 22050);
+    {
+        void* q = nullptr;
+        macky::DWORD qb = 0;
+        CHECK(slow->Lock(0, 0, &q, &qb, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+        std::memset(q, 192, qb); // (192-128)/128 = 0.5
+        CHECK(slow->Unlock(q, qb, nullptr, 0) == macky::DS_OK);
+    }
+    CHECK(ring->Stop() == macky::DS_OK);
+    CHECK(slow->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    RenderLast(ds, 882, l, r);
+    CHECK(slow->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 441);
+    CHECK(Near(l, 0.5f) && Near(r, 0.5f));
+    macky::DWORD freq = 0;
+    CHECK(slow->SetFrequency(44100) == macky::DS_OK);
+    CHECK(slow->GetFrequency(&freq) == macky::DS_OK && freq == 44100);
+    CHECK(slow->SetFrequency(macky::DSBFREQUENCY_ORIGINAL) == macky::DS_OK);
+    CHECK(slow->GetFrequency(&freq) == macky::DS_OK && freq == 22050);
+    slow->Release();
+
+    // One-shot: stops after the last sample and rewinds to 0.
+    macky::IDirectSoundBuffer* shot = MakeBuffer(ds, mono, 1000); // 500 frames
+    FillConstant16(shot, 16384);
+    CHECK(shot->Play(0, 0, 0) == macky::DS_OK);
+    CHECK(shot->GetStatus(&status) == macky::DS_OK && status == macky::DSBSTATUS_PLAYING);
+    RenderLast(ds, 400, l, r);
+    CHECK(shot->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 800);
+    RenderLast(ds, 200, l, r);
+    CHECK(shot->GetStatus(&status) == macky::DS_OK && status == 0);
+    CHECK(shot->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 0);
+    CHECK(l == 0.0f && r == 0.0f);
+    shot->Release();
+
+    // A full FIFO with nobody draining still advances cursors (they never stall the guest).
+    CHECK(ring->SetCurrentPosition(0) == macky::DS_OK);
+    CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    ds->AdvanceClock(44100 + 100);
+    CHECK(ring->GetCurrentPosition(&play, nullptr) == macky::DS_OK);
+    CHECK(play == ((44100 + 100) % 4096) * 2);
+
+    // IDirectSound released before its buffer: the buffer keeps the mixer alive.
+    CHECK(ring->Stop() == macky::DS_OK);
+    ds->Release();
+    CHECK(ring->GetStatus(&status) == macky::DS_OK && status == 0);
+    ring->Release();
+}
+
 } // namespace
 
 int main() {
+    // Never play through the speakers from a test, and keep the FIFO readable headless.
+    setenv("MACKY_NO_AUDIO", "1", 1);
+
     const fs::path tmp = fs::temp_directory_path() / "macky_audio_test";
     fs::remove_all(tmp);
     fs::create_directories(tmp);
@@ -165,8 +356,9 @@ int main() {
 
     TestWinmmTimeAndWavMmio(tmp);
     TestDirectSoundCoreAudio();
+    TestDirectSoundStreamingRing();
 
     fs::remove_all(tmp);
-    std::cout << "[test_audio_winmm] DirectSound (CoreAudio) + WinMM mmio/time passed.\n";
+    std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";
     return 0;
 }
