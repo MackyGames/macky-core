@@ -1,0 +1,296 @@
+// macky_recomp: ahead-of-time x86 -> ARM64 module for X86HybridExecutor::LoadLiftedModule.
+//
+//   macky_recomp <pe32.exe> --coverage <dir> --out <module.dylib>
+//                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
+//
+// Lifts the functions the game really entered (MACKY_COVERAGE call/icall targets) that start in
+// .text, and only code inside .text: sections decrypted or virtualized at run time (.securom,
+// Stext...) stay in the interpreter. Every import goes through s.import_call, so the module
+// shares the executor's shims and handles. The lifted C++ is split into chunks compiled in
+// parallel (clang++ -O2) and linked into one .dylib. Generated sources and objects live in the
+// work dir (default <out>.work); an unchanged chunk is not recompiled. Nothing here is a game
+// file to commit: the module comes from the user's own exe.
+
+#include "macky/pe_loader.hpp"
+#include "macky/x86_lifter.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void Usage() {
+    std::cerr << "Usage: macky_recomp <pe32.exe> --coverage <coverage_dir> --out <output.dylib>\n"
+                 "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n";
+}
+
+std::string Quote(const std::string& s) { // POSIX shell single quotes
+    std::string q = "'";
+    for (char c : s) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return q + "'";
+}
+
+bool ReadFile(const fs::path& p, std::string& out) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    out = ss.str();
+    return true;
+}
+
+// Writes only when the content changed, so make-like reuse of the .o keeps working.
+bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed) {
+    std::string old;
+    changed = !ReadFile(p, old) || old != content;
+    if (!changed) return true;
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << content;
+    return static_cast<bool>(f);
+}
+
+double Seconds(std::chrono::steady_clock::time_point since) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+}
+
+std::string Hex(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08x", v);
+    return buf;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string exe, coverage_dir, out, work_dir;
+    size_t max_funcs = 0, chunk_funcs = 250;
+    unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&](std::string& dst) {
+            if (i + 1 >= argc) return false;
+            dst = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (a == "--coverage") { if (!value(coverage_dir)) return Usage(), 1; }
+        else if (a == "--out") { if (!value(out)) return Usage(), 1; }
+        else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
+        else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
+        else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
+        else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
+        else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
+        else { Usage(); return 1; }
+    }
+    if (exe.empty() || coverage_dir.empty() || out.empty()) {
+        Usage();
+        return 1;
+    }
+    if (work_dir.empty()) work_dir = out + ".work";
+    const auto t_start = std::chrono::steady_clock::now();
+
+    macky::PeImage pe;
+    if (!pe.LoadFromFile(exe)) {
+        std::cerr << "[macky_recomp] cannot load PE32: " << exe << "\n";
+        return 1;
+    }
+    const macky::PeSection* text = pe.FindSectionByName(".text");
+    if (!text || text->raw_size == 0) {
+        std::cerr << "[macky_recomp] no .text section in " << exe << "\n";
+        return 1;
+    }
+    const uint32_t text_begin = pe.ImageBase() + text->virtual_address;
+    const uint32_t text_end = text_begin + text->raw_size; // lifted bytes come from the file
+    macky::CoverageMap coverage;
+    std::string err;
+    if (!coverage.LoadFromDirectory(coverage_dir, pe, &err)) {
+        std::cerr << "[macky_recomp] coverage: " << err << "\n";
+        return 1;
+    }
+
+    // Roots: functions the game entered that start in .text (sorted by VA).
+    std::vector<uint32_t> roots;
+    size_t called_total = 0;
+    for (uint32_t f : coverage.CalledFunctions()) {
+        ++called_total;
+        if (f >= text_begin && f < text_end && coverage.IsExecuted(f)) roots.push_back(f);
+    }
+    const size_t covered_in_text = roots.size();
+    if (max_funcs > 0 && roots.size() > max_funcs) roots.resize(max_funcs);
+    if (roots.empty()) {
+        std::cerr << "[macky_recomp] no covered function starts in .text (" << Hex(text_begin) << ".." << Hex(text_end) << ")\n";
+        return 1;
+    }
+    std::cout << "[macky_recomp] " << exe << "\n"
+              << "  .text " << Hex(text_begin) << ".." << Hex(text_end) << " | coverage: "
+              << coverage.ExecutedInstructionCount() << " executed instructions, " << called_total
+              << " called functions, " << covered_in_text << " in .text, lifting " << roots.size() << " roots\n";
+
+    macky::LiftOptions opts;
+    opts.coverage = &coverage;
+    opts.seed_from_coverage = false; // roots chosen above
+    opts.native_import_bindings = false;
+    opts.lift_ranges = {{text_begin, text_end}};
+    macky::X86StaticLifter lifter;
+    const auto t_lift = std::chrono::steady_clock::now();
+    macky::LiftedModuleSources mod = lifter.LiftModule(pe, roots, opts, chunk_funcs);
+    if (!mod.success) {
+        std::cerr << "[macky_recomp] lift failed: " << mod.error << "\n";
+        return 1;
+    }
+    const double lift_s = Seconds(t_lift);
+
+    size_t fully_native = 0, partial = 0, interp_only = 0;
+    std::map<macky::X86FallbackReason, size_t> stubs;
+    for (const auto& [va, fn] : mod.cfg.functions) {
+        for (const auto& [bva, b] : fn.blocks) {
+            if (b.end == macky::X86BlockEnd::Fallback) ++stubs[b.fallback_reason];
+        }
+        const auto entry = fn.blocks.find(va);
+        if (entry == fn.blocks.end() || entry->second.end == macky::X86BlockEnd::Fallback) ++interp_only;
+        else if (fn.fallback_blocks == 0) ++fully_native;
+        else ++partial;
+    }
+    std::cout << "  lifted in " << lift_s << " s: " << mod.cfg.functions.size() << " functions ("
+              << fully_native << " fully native, " << partial << " native + interpreter stubs, " << interp_only
+              << " interpreter only), " << mod.stats.instructions_lifted << " instructions, "
+              << mod.stats.basic_blocks_discovered << " blocks\n"
+              << "  interpreter stubs: uncovered " << stubs[macky::X86FallbackReason::Uncovered] << ", unsupported "
+              << stubs[macky::X86FallbackReason::Unsupported] << ", interpreter-only "
+              << stubs[macky::X86FallbackReason::InterpreterOnly] << ", outside .text "
+              << stubs[macky::X86FallbackReason::OutsideImage] << " | imports via s.import_call: "
+              << mod.stats.wrapped_calls_resolved << " | indirect dispatch sites: " << mod.stats.indirect_dispatch_sites << "\n";
+    if (!mod.stats.unsupported_opcodes.empty()) {
+        std::vector<std::pair<uint32_t, std::string>> ranked;
+        for (const auto& [op, n] : mod.stats.unsupported_opcodes) ranked.emplace_back(n, op);
+        std::sort(ranked.rbegin(), ranked.rend());
+        std::cout << "  top unsupported opcodes:";
+        for (size_t i = 0; i < std::min<size_t>(8, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
+        std::cout << "\n";
+    }
+
+    // Sources -> work dir.
+    std::error_code ec;
+    fs::create_directories(work_dir, ec);
+    if (ec) {
+        std::cerr << "[macky_recomp] cannot create " << work_dir << ": " << ec.message() << "\n";
+        return 1;
+    }
+    const fs::path wd(work_dir);
+    bool header_changed = false, changed = false;
+    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed)) {
+        std::cerr << "[macky_recomp] cannot write module_common.hpp\n";
+        return 1;
+    }
+    struct Unit {
+        fs::path src, obj;
+        bool dirty = false;
+    };
+    std::vector<Unit> units;
+    auto add_unit = [&](const std::string& name, const std::string& content) {
+        Unit u{wd / (name + ".cpp"), wd / (name + ".o")};
+        if (!WriteIfChanged(u.src, content, changed)) return false;
+        u.dirty = changed || header_changed || !fs::exists(u.obj, ec);
+        units.push_back(u);
+        return true;
+    };
+    for (size_t i = 0; i < mod.chunks.size(); ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "chunk_%04zu", i);
+        if (!add_unit(name, mod.chunks[i])) return 1;
+    }
+    if (!add_unit("dispatch", mod.dispatch_source)) return 1;
+    for (const auto& entry : fs::directory_iterator(wd, ec)) { // chunks left over from a bigger build
+        const std::string n = entry.path().filename().string();
+        if (n.rfind("chunk_", 0) != 0) continue;
+        const fs::path stem = wd / entry.path().stem();
+        bool live = false;
+        for (const auto& u : units) live = live || (u.src.parent_path() / u.src.stem()) == stem;
+        if (!live) fs::remove(entry.path(), ec);
+    }
+
+    const char* cxx_env = std::getenv("CXX");
+    const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
+    const std::string cflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
+
+    size_t dirty = 0;
+    for (const auto& u : units) dirty += u.dirty;
+    const unsigned workers = static_cast<unsigned>(std::min<size_t>(jobs, std::max<size_t>(dirty, 1)));
+    std::cout << "  " << units.size() << " translation units (" << mod.chunks.size() << " chunks of <= " << chunk_funcs
+              << " functions + dispatch), " << dirty << " to compile with " << workers << " jobs\n" << std::flush;
+
+    const auto t_cc = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0}, done{0};
+    std::atomic<bool> failed{false};
+    std::mutex log_mu;
+    std::vector<std::thread> pool;
+    for (unsigned w = 0; w < workers; ++w) {
+        pool.emplace_back([&]() {
+            for (size_t i; (i = next.fetch_add(1)) < units.size() && !failed.load();) {
+                const Unit& u = units[i];
+                if (!u.dirty) continue;
+                const fs::path log = fs::path(u.obj).replace_extension(".log");
+                const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
+                const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
+                                        Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
+                if (std::system(cmd.c_str()) != 0) {
+                    failed = true;
+                    std::string text;
+                    ReadFile(log, text);
+                    std::lock_guard<std::mutex> lock(log_mu);
+                    std::cerr << "[macky_recomp] compile failed: " << u.src << "\n" << text.substr(0, 4000) << "\n";
+                    continue;
+                }
+                std::error_code e;
+                fs::rename(tmp_obj, u.obj, e);
+                fs::remove(log, e);
+                const size_t n = done.fetch_add(1) + 1;
+                std::lock_guard<std::mutex> lock(log_mu);
+                std::cout << "\r  compiled " << n << "/" << dirty << std::flush;
+            }
+        });
+    }
+    for (auto& t : pool) t.join();
+    if (dirty) std::cout << "\n";
+    if (failed) return 1;
+    const double cc_s = Seconds(t_cc);
+
+    // Link to a temporary name and rename: a half-written module is never loadable.
+    const auto t_link = std::chrono::steady_clock::now();
+    fs::path out_path(out);
+    if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
+    const std::string tmp_out = out + ".tmp";
+    std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
+    for (const auto& u : units) link += " " + Quote(u.obj.string());
+    if (std::system(link.c_str()) != 0) {
+        std::cerr << "[macky_recomp] link failed\n";
+        return 1;
+    }
+    fs::rename(tmp_out, out, ec);
+    if (ec) {
+        std::cerr << "[macky_recomp] cannot move module to " << out << ": " << ec.message() << "\n";
+        return 1;
+    }
+    const double link_s = Seconds(t_link);
+    const auto size = fs::file_size(out, ec);
+    std::cout << "  compile " << cc_s << " s, link " << link_s << " s, total " << Seconds(t_start) << " s\n"
+              << "  module " << out << ": " << (size / 1024) << " KB, " << mod.entries.size()
+              << " native entries, ABI " << Hex(macky::X86StaticLifter::ModuleAbiVersion()) << ", image hash "
+              << Hex(macky::X86StaticLifter::ImageCodeHash(pe)) << "\n";
+    return 0;
+}

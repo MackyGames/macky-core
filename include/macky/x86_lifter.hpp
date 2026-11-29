@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace macky {
@@ -48,7 +49,8 @@ public:
     /** exec.bin contents; must be exactly (size_of_image + 7) / 8 bytes, like the recorder writes. */
     bool SetExecBits(std::vector<uint8_t> bits, uint32_t image_base, uint32_t size_of_image,
                      std::string* error = nullptr);
-    /** edges.txt contents; appended (deduplicated). Unknown kinds are skipped and counted. */
+    /** edges.txt contents; appended (deduplicated). Unknown kinds and call/icall self-edges (an
+     *  import retried at its CALL, not a function entry) are skipped and counted. */
     bool ParseEdges(const std::string& text, std::string* error = nullptr);
 
     /** Builders for tests and tools. MarkExecuted needs SetExecBits / Reset first. */
@@ -143,6 +145,12 @@ struct LiftOptions {
      * X86HybridExecutor shares the interpreter's shims and handle table.
      */
     bool native_import_bindings = true;
+    /**
+     * When non-empty, only code inside these [begin, end) VA ranges is lifted: functions outside
+     * are never discovered and instructions outside become interpreter stubs. Keeps sections the
+     * game decrypts or virtualizes at run time (.securom, Stext...) in the interpreter.
+     */
+    std::vector<std::pair<uint32_t, uint32_t>> lift_ranges;
     size_t max_functions = 200000;
     size_t max_instructions_per_function = 200000;
 };
@@ -158,6 +166,30 @@ struct LiftResult {
     uint32_t fallback_stubs = 0;
     uint32_t indirect_dispatch_sites = 0;
     std::map<std::string, uint32_t> unsupported_opcodes;
+};
+
+/**
+ * A lifted program split into translation units that compile in parallel and link into one
+ * loadable module (see X86StaticLifter::LiftModule):
+ *   module_common.hpp  RuntimePrelude() + declarations of every lifted function
+ *   chunk_N.cpp        `#include "module_common.hpp"` + the bodies of a slice of functions
+ *   dispatch.cpp       lifted_dispatch + the module ABI, extern "C" with default visibility:
+ *                        uint32_t macky_module_abi_version();
+ *                        size_t macky_module_entry_count();
+ *                        const uint32_t* macky_module_entries();   // sorted, native entry blocks
+ *                        bool macky_module_call(macky_lifted::X86State*, uint32_t va);
+ *                        uint32_t macky_module_image_hash();       // ImageCodeHash of its exe
+ * Build with -fvisibility=hidden so only those symbols are exported.
+ */
+struct LiftedModuleSources {
+    bool success = false;
+    std::string error;
+    std::string common_header;
+    std::vector<std::string> chunks;
+    std::string dispatch_source;
+    std::vector<uint32_t> entries; // functions whose entry block is native (what the host registers)
+    LiftResult stats;              // counters only; cpp_source stays empty
+    X86ProgramCfg cfg;             // what was discovered (per-function fallback blocks...)
 };
 
 /**
@@ -183,6 +215,14 @@ public:
                         const LiftOptions& options = {});
     /** Entry point + coverage-called functions + options.extra_roots, all in one translation unit. */
     LiftResult LiftProgram(const PeImage& pe, const std::string& function_name, const LiftOptions& options);
+
+    /** Every root (no entry point added) as a chunked module; functions_per_chunk >= 1. */
+    LiftedModuleSources LiftModule(const PeImage& pe, const std::vector<uint32_t>& roots, const LiftOptions& options,
+                                   size_t functions_per_chunk = 250);
+    /** Hash of RuntimePrelude(): a module built against another X86State layout is rejected. */
+    static uint32_t ModuleAbiVersion();
+    /** Hash of the image base and the raw bytes of every executable section: ties a module to its exe. */
+    static uint32_t ImageCodeHash(const PeImage& pe);
 
     /** Function + basic-block discovery only (static walk, refined by coverage). */
     X86ProgramCfg BuildCfg(const PeImage& pe, const std::vector<uint32_t>& roots, const LiftOptions& options = {});

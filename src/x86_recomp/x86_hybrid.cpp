@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <unordered_set>
 
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstring>
@@ -1156,6 +1157,55 @@ void X86HybridExecutor::RegisterLiftedFunctions(LiftedCallFn call, const std::ve
     for (uint32_t va : entries) lifted_fns_[va] = call;
 }
 
+X86HybridExecutor::~X86HybridExecutor() {
+    lifted_fns_.clear();
+    for (void* h : lifted_modules_) dlclose(h);
+}
+
+bool X86HybridExecutor::LoadLiftedModule(const std::string& dylib_path, std::string& error_out) {
+    if (!pe_) {
+        error_out = "LoadLiftedModule before LoadPe";
+        return false;
+    }
+    void* h = dlopen(dylib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char* e = dlerror();
+        error_out = std::string("dlopen: ") + (e ? e : dylib_path);
+        return false;
+    }
+    struct Closer {
+        void* h;
+        ~Closer() { if (h) dlclose(h); }
+    } closer{h};
+    auto sym = [&](const char* name) { return dlsym(h, name); };
+    auto abi = reinterpret_cast<uint32_t (*)()>(sym("macky_module_abi_version"));
+    auto image_hash = reinterpret_cast<uint32_t (*)()>(sym("macky_module_image_hash"));
+    auto count = reinterpret_cast<size_t (*)()>(sym("macky_module_entry_count"));
+    auto entries = reinterpret_cast<const uint32_t* (*)()>(sym("macky_module_entries"));
+    auto call = reinterpret_cast<LiftedCallFn>(sym("macky_module_call"));
+    if (!abi || !image_hash || !count || !entries || !call) {
+        error_out = "not a macky_recomp module (missing macky_module_* exports): " + dylib_path;
+        return false;
+    }
+    if (abi() != X86StaticLifter::ModuleAbiVersion()) {
+        std::ostringstream oss;
+        oss << "module ABI 0x" << std::hex << abi() << " != runtime 0x" << X86StaticLifter::ModuleAbiVersion()
+            << " (rebuild it with this macky_recomp)";
+        error_out = oss.str();
+        return false;
+    }
+    if (image_hash() != X86StaticLifter::ImageCodeHash(*pe_)) {
+        error_out = "module was built for another executable (code hash mismatch)";
+        return false;
+    }
+    const uint32_t* list = entries();
+    RegisterLiftedFunctions(call, std::vector<uint32_t>(list, list + count()));
+    lifted_modules_.push_back(h);
+    closer.h = nullptr;
+    error_out.clear();
+    return true;
+}
+
 void X86HybridExecutor::SyncToLifted(const HybridCpuState& cpu, macky_lifted::X86State& s) {
     s.eax = cpu.regs[0]; s.ecx = cpu.regs[1]; s.edx = cpu.regs[2]; s.ebx = cpu.regs[3];
     s.esp = cpu.regs[4]; s.ebp = cpu.regs[5]; s.esi = cpu.regs[6]; s.edi = cpu.regs[7];
@@ -1236,6 +1286,72 @@ uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, 
     return r.steps_executed - first_step;
 }
 
+void X86HybridExecutor::RunOtherThreadsWhileBlocked(HybridCpuState& cpu, uint64_t& step) {
+    auto unwind = [&](HybridRunResult r) { throw LiftedUnwind{std::move(r), cpu, false}; };
+    if (step >= run_max_steps_ || StopRequested()) {
+        HybridRunResult r;
+        r.steps_executed = step;
+        r.halted_cleanly = StopRequested();
+        if (!r.halted_cleanly) r.error = "Exceeded max hybrid execution steps while a thread waited under lifted code";
+        unwind(std::move(r));
+    }
+    const size_t self = current_thread_idx_;
+    const std::vector<uint8_t> self_teb(TebHost(), TebHost() + kTebPageSize);
+    const uint32_t self_error = GetLastError();
+    const uint64_t now = PeekVirtualMicros();
+    const size_t n = threads_.size(); // threads created during these slices wait for the next round
+    bool worked = false;
+    for (size_t offset = 1; offset < n; ++offset) {
+        const size_t idx = (self + offset) % n;
+        if (threads_[idx].finished || threads_[idx].suspended || threads_[idx].wake_us > now) continue;
+        threads_[idx].wake_us = 0;
+        current_thread_idx_ = idx;
+        if (threads_[idx].teb_page.size() == kTebPageSize) std::memcpy(TebHost(), threads_[idx].teb_page.data(), kTebPageSize);
+        WriteGuestU32(kTebBase + 0x24u, threads_[idx].tid);
+        SetLastError(threads_[idx].last_error);
+        HybridCpuState other = threads_[idx].cpu;
+        slice_blocked_ = false;
+        yield_requested_ = false;
+        slice_only_ = true;
+        bool stopped = false;
+        HybridRunResult r = RunLoop(other, step, 0, &stopped);
+        GuestThread& t = threads_[idx];
+        t.cpu = other;
+        t.teb_page.assign(TebHost(), TebHost() + kTebPageSize);
+        t.last_error = GetLastError();
+        if (!slice_blocked_) t.block_deadline_us = UINT64_MAX;
+        worked = worked || !slice_blocked_ || r.steps_executed - step > 1;
+        step = r.steps_executed;
+        current_thread_idx_ = self;
+        std::memcpy(TebHost(), self_teb.data(), kTebPageSize);
+        WriteGuestU32(kTebBase + 0x24u, threads_[self].tid);
+        SetLastError(self_error);
+        if (!stopped) unwind(std::move(r)); // fault, step budget or process exit in that thread
+    }
+    slice_blocked_ = false;
+    yield_requested_ = false;
+    ++step; // the retried import
+    current_step_ = step;
+    if (worked) return;
+    // Nobody can make progress: the virtual CPU is idle until the next wake-up or wait timeout.
+    uint64_t next_event = threads_[self].wake_us > now ? threads_[self].wake_us : threads_[self].block_deadline_us;
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        const GuestThread& t = threads_[i];
+        if (i == self || t.finished || t.suspended) continue;
+        next_event = std::min(next_event, t.wake_us > now ? t.wake_us : t.block_deadline_us);
+    }
+    if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
+    if (next_event > now) clock_offset_us_ += next_event - now;
+}
+
+void X86HybridExecutor::YieldUnderLifted(HybridCpuState& cpu, uint64_t& step) {
+    const size_t self = current_thread_idx_;
+    do {
+        RunOtherThreadsWhileBlocked(cpu, step);
+    } while (threads_[self].wake_us > PeekVirtualMicros());
+    threads_[self].wake_us = 0;
+}
+
 void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp) {
     auto& ex = *static_cast<X86HybridExecutor*>(s.host);
     if (ex.lifted_frames_.empty()) {
@@ -1293,30 +1409,34 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
         r.steps_executed = now;
         throw LiftedUnwind{std::move(r), cpu, false};
     };
-    ex.current_step_ = now;
+    uint64_t step = now;
     const uint32_t esp_before = cpu.regs[4];
     uint32_t ret_va = 0;
-    if (!ex.Pop32(cpu, ret_va)) fail(std::string("s.import_call: bad stack for ") + name);
-    ex.import_return_va_ = ret_va;
-    cpu.eip = target;
-    if (!ex.DispatchWrappedImport(it->second, cpu)) fail("Unsupported wrapped import: " + it->second);
-    if (ex.import_retry_requested_) {
-        ex.import_retry_requested_ = false;
+    for (;;) {
+        ex.current_step_ = step;
+        if (!ex.Pop32(cpu, ret_va)) fail(std::string("s.import_call: bad stack for ") + name);
+        ex.import_return_va_ = ret_va;
+        cpu.eip = target;
+        if (!ex.DispatchWrappedImport(it->second, cpu)) fail("Unsupported wrapped import: " + it->second);
+        if (!ex.import_retry_requested_) break;
+        ex.import_retry_requested_ = false; // blocked: undo the call, let the other threads run
         cpu.regs[4] = esp_before;
-        fail("Blocking import under lifted code (threads cannot switch): " + it->second);
+        ex.RunOtherThreadsWhileBlocked(cpu, step);
     }
     if (cpu.eip == kReturnSentinel) { // ExitThread / ExitProcess
         HybridRunResult r;
-        r.steps_executed = now;
+        r.steps_executed = step;
         throw LiftedUnwind{std::move(r), cpu, true};
     }
+    if (ex.yield_requested_) ex.YieldUnderLifted(cpu, step);
+    s.icount += step - now; // the retries and the other threads' slices
     // A handler that called CallGuest (window procedure, callback) returns through guest code
     // first: it ends at the sentinel instead of the real return address.
     ++ex.lifted_stats_.import_calls;
     const uint32_t stop = ex.NextNativeReturnSentinel();
     ex.FinishImportReturn(cpu, stop);
     ex.lifted_frames_.back().handoff_va = 0;
-    const uint64_t ran = cpu.eip != stop ? ex.RunNested(cpu, now, stop) : 0;
+    const uint64_t ran = cpu.eip != stop ? ex.RunNested(cpu, step, stop) : 0;
     cpu.eip = ret_va;
     SyncToLifted(cpu, s);
     s.icount += ran;
@@ -1379,6 +1499,13 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     HybridRunResult res;
     const uint64_t max_steps = run_max_steps_;
     const bool nested = stop_eip != 0;
+    const bool slice = slice_only_; // RunOtherThreadsWhileBlocked: stop where a thread switch would go
+    slice_only_ = false;
+    auto end_slice = [&](uint64_t step) {
+        *stopped = true;
+        res.steps_executed = step;
+        return res;
+    };
 
     // Cooperative scheduler on the virtual clock. Sleeping threads (wake_us in the future) are
     // skipped. Time advances with executed steps; it jumps only when no live thread can make
@@ -1561,7 +1688,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             if (off < coverage.size) {
                 coverage.bits[off >> 3] |= static_cast<uint8_t>(1u << (off & 7u));
                 const uint32_t poff = prev - coverage.base;
-                if (poff < coverage.size && (cpu.eip <= prev || cpu.eip - prev > 15u)) {
+                // eip == prev is not an arrival: a blocked import re-runs its CALL (BlockAndRetryImport),
+                // which would otherwise read as "icall site -> site" and seed a bogus function root.
+                if (poff < coverage.size && (cpu.eip < prev || cpu.eip - prev > 15u)) {
                     uint8_t pb[3]{};
                     ReadGuestBytes(prev, pb, sizeof(pb));
                     size_t i = (pb[0] == 0x3E || pb[0] == 0x2E || pb[0] == 0xF2 || pb[0] == 0xF3) ? 1 : 0;
@@ -1728,13 +1857,16 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             threads_[current_thread_idx_].finished = true;
             threads_[current_thread_idx_].exit_code = cpu.regs[0]; // start routine's return value / ExitThread code
             if (TraceThreads()) std::fprintf(stderr, "[thread] exit tid=%u code=%u\n", threads_[current_thread_idx_].tid, cpu.regs[0]);
+            if (slice) return end_slice(step);
             switch_to_next_thread(step);
             continue;
         }
 
         // Native frames live on this host thread's stack: no thread switch until they return.
         if (!nested && (yield_requested_ || (step > 0 && (step & 4095u) == 0))) {
-            switch_to_next_thread(step);
+            if (slice && step != first_step) return end_slice(step);
+            if (!slice) switch_to_next_thread(step);
+            yield_requested_ = false;
         }
 
         recent_eips_[recent_idx_ & 15u] = cpu.eip;
@@ -1743,7 +1875,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
 
         // Lifted ARM64 code for this address. A nested run does not hand the address it was given
         // straight back to the module that gave it (an interpreter stub for a whole function).
-        if (!lifted_fns_.empty()) {
+        if (!lifted_fns_.empty() && !slice) {
             auto lf = lifted_fns_.find(cpu.eip);
             if (lf != lifted_fns_.end() &&
                 !(nested && step == first_step && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&
@@ -1777,14 +1909,11 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             if (import_retry_requested_) { // blocked: undo the call, stay on the trampoline
                 import_retry_requested_ = false;
                 cpu.regs[4] = esp_before;
-                if (nested) {
-                    res.steps_executed = step;
-                    res.error = "Blocking import under lifted code (threads cannot switch): " + tramp_it->second;
-                    return res;
-                }
+                if (nested) RunOtherThreadsWhileBlocked(cpu, step);
                 continue;
             }
             record_import(tramp_it->second, cpu.regs[0]);
+            if (nested && yield_requested_ && cpu.eip != kReturnSentinel) YieldUnderLifted(cpu, step);
             if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, ret_va);
             continue;
         }
@@ -4159,14 +4288,11 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     if (import_retry_requested_) { // blocked: undo, re-execute this CALL later
                         import_retry_requested_ = false;
                         cpu.regs[4] = esp_before;
-                        if (nested) {
-                            res.steps_executed = step;
-                            res.error = "Blocking import under lifted code (threads cannot switch): " + it->second;
-                            return res;
-                        }
+                        if (nested) RunOtherThreadsWhileBlocked(cpu, step);
                         continue;
                     }
                     record_import(it->second, cpu.regs[0]);
+                    if (nested && yield_requested_ && cpu.eip != kReturnSentinel) YieldUnderLifted(cpu, step);
                     if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, next_eip);
                 } else {
                     Push32(cpu, next_eip);

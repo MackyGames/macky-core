@@ -780,7 +780,7 @@ HybridRun RunHybrid(const macky::PeImage& pe, LiftedCall call, const std::vector
     assert(exec.LoadPe(pe));
     if (setup) setup(exec);
     if (call) exec.RegisterLiftedFunctions(call, entries);
-    assert(exec.LiftedFunctionCount() == (call ? entries.size() : 0u));
+    if (call) assert(exec.LiftedFunctionCount() == entries.size()); // else setup may load a module
     HybridRun run;
     run.res = exec.RunFromEntry(200000);
     if (!run.res.error.empty()) std::cerr << "[test_x86_recomp] run failed: " << run.res.error << "\n";
@@ -1139,6 +1139,116 @@ void TestLiftedHighVirtualAlloc(const fs::path& dir) {
 
 } // namespace
 
+/** Writes a LiftModule result to dir/name/, compiles every chunk warning-free and links name.dylib. */
+fs::path BuildChunkedModule(const fs::path& dir, const std::string& name, const macky::LiftedModuleSources& mod) {
+    const fs::path wd = dir / name;
+    fs::create_directories(wd);
+    std::ofstream(wd / "module_common.hpp") << mod.common_header;
+    std::vector<std::string> units;
+    for (size_t i = 0; i < mod.chunks.size(); ++i) units.push_back("chunk_" + std::to_string(i));
+    units.push_back("dispatch");
+    std::string link = "clang++ -shared -fPIC -o \"" + (wd / (name + ".dylib")).string() + "\"";
+    for (size_t i = 0; i < units.size(); ++i) {
+        const fs::path cpp = wd / (units[i] + ".cpp"), obj = wd / (units[i] + ".o");
+        std::ofstream(cpp) << (i < mod.chunks.size() ? mod.chunks[i] : mod.dispatch_source);
+        const std::string cc = "clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -I\"" + wd.string() +
+                               "\" -c \"" + cpp.string() + "\" -o \"" + obj.string() + "\"";
+        if (std::system(cc.c_str()) != 0) {
+            std::cerr << "[test_x86_recomp] " << cpp << " did not compile\n";
+            return {};
+        }
+        link += " \"" + obj.string() + "\"";
+    }
+    if (std::system(link.c_str()) != 0) return {};
+    return wd / (name + ".dylib");
+}
+
+/**
+ * macky_recomp's path: the end-to-end program lifted as a chunked module (one function per
+ * translation unit), linked into a .dylib and loaded by X86HybridExecutor::LoadLiftedModule;
+ * lift_ranges keeps code outside the allowed range out of the module.
+ */
+void TestChunkedModule(const fs::path& dir) {
+    constexpr uint32_t kF2 = 0x00401060u, kF3 = 0x00401080u;
+    Asm a; // same program as TestHybridEndToEnd: result 120
+    a.Put({0x6A, 0x09, 0x6A, 0x07});
+    a.Put({0xFF, 0x15}); a.U32(kIat);
+    a.Put({0x89, 0xC3, 0x6A, 0x05});
+    a.Call(kF2);
+    a.Put({0x83, 0xC4, 0x04, 0x01, 0xD8});
+    a.Put({0xA3}); a.U32(kData);
+    const uint32_t entry_end = a.at + 1;
+    a.Put({0xC3});
+    a.Org(kF2);
+    a.Put({0x8B, 0x44, 0x24, 0x04, 0x8D, 0x0C, 0x40, 0x51, 0x50});
+    a.Call(kF3);
+    a.Put({0x59, 0x01, 0xC8, 0xC3});
+    a.Org(kF3);
+    a.Put({0x8B, 0x44, 0x24, 0x04, 0x0F, 0xAF, 0xC0, 0x40});
+    const uint32_t f3_end = a.at + 3;
+    a.Put({0xC2, 0x04, 0x00});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"MackyMix"})));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, entry_end);
+    MarkRange(cov, kF3, f3_end);
+    cov.AddEdge(macky::CoverageEdgeKind::Call, kF2 + 9u, kF3);
+    // A blocked import retried at its CALL, as older recorders wrote it: not a function entry.
+    assert(cov.ParseEdges("icall 401002 401002\n") && cov.SkippedEdgeLines() == 1);
+    assert(cov.CalledFunctions() == std::set<uint32_t>{kF3});
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    opts.native_import_bindings = false;
+    macky::X86StaticLifter lifter;
+
+    const macky::LiftedModuleSources mod = lifter.LiftModule(pe, {kText, kF3}, opts, 1);
+    assert(mod.success && mod.chunks.size() == 3); // entry, f2 (interpreter stub), f3
+    assert((mod.entries == std::vector<uint32_t>{kText, kF3}));
+    assert(mod.common_header.find("namespace macky_module") != std::string::npos);
+    const fs::path dylib = BuildChunkedModule(dir, "chunked", mod);
+    assert(!dylib.empty());
+
+    auto setup_with = [&](const fs::path& module, bool expect_ok) {
+        return [module, expect_ok](macky::X86HybridExecutor& exec) {
+            exec.RegisterImportHandler("MackyMix", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+                uint32_t x = 0, y = 0;
+                if (!ex.Pop32(cpu, x) || !ex.Pop32(cpu, y)) return false;
+                cpu.regs[0] = x * 10u + y;
+                return true;
+            });
+            if (module.empty()) return;
+            std::string err;
+            const bool ok = exec.LoadLiftedModule(module.string(), err);
+            if (ok != expect_ok) std::cerr << "[test_x86_recomp] LoadLiftedModule: " << err << "\n";
+            assert(ok == expect_ok && (ok ? err.empty() : !err.empty()));
+            assert(exec.LiftedFunctionCount() == (ok ? 2u : 0u));
+        };
+    };
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0u, setup_with({}, true));
+    const HybridRun native = RunHybrid(pe, nullptr, {}, 0u, setup_with(dylib, true));
+    assert(native.res.final_cpu.regs[0] == 120u);
+    assert(native.stats.native_calls == 2 && native.stats.interp_handoffs == 1 && native.stats.import_calls == 1);
+    AssertSameState(interp, native, "chunked module");
+
+    // Another executable (one byte of code differs): the module is refused, the run stays interpreted.
+    std::vector<uint8_t> other_text = a.b;
+    other_text[1] = 0x08; // push 8
+    macky::PeImage other;
+    assert(other.LoadFromBytes(BuildPe32(other_text, {"MackyMix"})));
+    const HybridRun refused = RunHybrid(other, nullptr, {}, 0u, setup_with(dylib, false));
+    assert(refused.res.final_cpu.regs[0] == 119u && refused.stats.native_calls == 0); // 78 + 41
+
+    // lift_ranges: only the entry function's bytes; f3 is never discovered.
+    macky::LiftOptions ranged = opts;
+    ranged.lift_ranges = {{kText, kF2}};
+    const macky::LiftedModuleSources only_entry = lifter.LiftModule(pe, {kText, kF3}, ranged, 250);
+    assert(only_entry.success && only_entry.cfg.functions.size() == 1 && only_entry.chunks.size() == 1);
+    assert((only_entry.entries == std::vector<uint32_t>{kText}));
+    std::cout << "[test_x86_recomp] chunked module (LiftModule -> per-chunk clang++ -> .dylib -> LoadLiftedModule, ABI/image checks, lift_ranges) OK\n";
+}
+
 int main() {
     auto pe_bytes = BuildSyntheticPe32();
     macky::PeImage pe;
@@ -1239,6 +1349,7 @@ int main() {
 
     // Phases 4-5: hybrid native/interpreter execution and differential testing.
     TestHybridEndToEnd(temp_dir);
+    TestChunkedModule(temp_dir);
     TestDifferentialNative(temp_dir);
 
     // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.

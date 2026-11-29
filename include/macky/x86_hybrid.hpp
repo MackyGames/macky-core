@@ -88,6 +88,11 @@ class X86HybridExecutor {
 public:
     using ImportHandler = std::function<bool(HybridCpuState& cpu, X86HybridExecutor& exec)>;
 
+    X86HybridExecutor() = default;
+    ~X86HybridExecutor(); // closes modules opened by LoadLiftedModule
+    X86HybridExecutor(const X86HybridExecutor&) = delete;
+    X86HybridExecutor& operator=(const X86HybridExecutor&) = delete;
+
     bool LoadPe(const PeImage& pe, uint32_t memory_size = 0x02000000u);
     void SetCacheDirectory(const std::string& dir_path);
     void SetGuestModulePath(const std::string& win_path);
@@ -221,6 +226,10 @@ public:
     // A VA registered again keeps the newest module. With nothing registered the interpreter
     // pays one branch per instruction. Lift with LiftOptions::native_import_bindings = false.
     void RegisterLiftedFunctions(LiftedCallFn call, const std::vector<uint32_t>& entries);
+    // dlopens a module built by macky_recomp (X86StaticLifter::LiftModule) and registers its
+    // entries. Call after LoadPe: the module must match this ABI and the loaded exe's code.
+    // The module stays loaded until the executor is destroyed.
+    bool LoadLiftedModule(const std::string& dylib_path, std::string& error_out);
     void ClearLiftedFunctions() { lifted_fns_.clear(); }
     size_t LiftedFunctionCount() const { return lifted_fns_.size(); }
     struct LiftedStats {
@@ -247,6 +256,14 @@ private:
     // Interprets from cpu.eip until EIP == stop (a fresh return sentinel); returns the steps run.
     uint64_t RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop);
     uint32_t NextNativeReturnSentinel() const;
+    // The current thread is blocked in an import while its lifted frames sit on the host stack,
+    // so the scheduler cannot switch away from it. Every other runnable thread gets one
+    // interpreted slice (no lifted code, so it stops on an instruction boundary), then the caller
+    // retries the import. Advances the virtual clock when nobody could make progress.
+    void RunOtherThreadsWhileBlocked(HybridCpuState& cpu, uint64_t& step);
+    // An import asked to yield (Sleep, SwitchToThread) under lifted frames: the other threads run
+    // until this one's wake-up time, as the scheduler would have done at top level.
+    void YieldUnderLifted(HybridCpuState& cpu, uint64_t& step);
     static void LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp);
     static void LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name);
     void RegisterBuiltinShims();
@@ -365,6 +382,7 @@ private:
     std::atomic<bool> stop_requested_{false};
 
     std::unordered_map<uint32_t, LiftedCallFn> lifted_fns_;
+    std::vector<void*> lifted_modules_; // dlopen handles
     struct LiftedFrame {
         HybridCpuState* cpu = nullptr; // interpreter registers, scratch while native code runs
         uint64_t step_base = 0;        // virtual step when the native call started
@@ -373,6 +391,7 @@ private:
     };
     std::vector<LiftedFrame> lifted_frames_; // native calls in progress, innermost last
     uint32_t nested_depth_ = 0;              // nested interpreter loops in progress
+    bool slice_only_ = false;                // RunLoop runs one interpreted slice of another thread
     uint64_t run_max_steps_ = 0;
     LiftedStats lifted_stats_;
 };

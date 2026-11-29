@@ -121,6 +121,16 @@ target_link_libraries(lift_probe
         macky_core
 )
 
+# AOT: coverage-guided .text -> chunked C++ -> clang++ -> module .dylib for LoadLiftedModule.
+add_executable(macky_recomp
+    tools/macky_recomp.cpp
+)
+
+target_link_libraries(macky_recomp
+    PRIVATE
+        macky_core
+)
+
 enable_testing()
 
 add_executable(test_win32_vfs
