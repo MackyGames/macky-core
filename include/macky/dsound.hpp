@@ -163,6 +163,10 @@ public:
     // Headless only (MACKY_NO_AUDIO=1 or no device): pops mixed interleaved float frames
     // (OutputChannels() per frame) from the FIFO. Returns 0 while a live device consumes it.
     virtual uint32_t ReadMixedOutput(float* out, uint32_t frames) = 0;
+    // Headless only: runs exactly what the device callback does with the FIFO (250 ms jitter
+    // buffer, 10 ms fade-in/fade-out at every underrun) and always fills `frames`, padding with
+    // silence. Returns how many FIFO frames it consumed.
+    virtual uint32_t RenderDeviceOutput(float* out, uint32_t frames) = 0;
 };
 
 HRESULT DirectSoundCreate(const void* guid_device, IDirectSound** pp_ds, void* unk_outer);

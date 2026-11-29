@@ -300,6 +300,21 @@ struct MetalBackend::Impl {
         return archive;
     }
 
+    // Only complete vertex+fragment pipelines go into the archive. A descriptor without a
+    // fragment stage (depth-only) is accepted by addRenderPipelineFunctionsWithDescriptor: but
+    // then fails the whole serialize ("Failed to generate machO: expecting 'fragment' stage in
+    // pipeline no. 'N'", Sims 2 live log). Such pipelines still build; they just compile each run.
+    void AddToArchive(id<MTLBinaryArchive> ar, MTLRenderPipelineDescriptor* pd) {
+        if (!pd.vertexFunction || pd.vertexFunction.functionType != MTLFunctionTypeVertex ||
+            !pd.fragmentFunction || pd.fragmentFunction.functionType != MTLFunctionTypeFragment) {
+            return;
+        }
+        NSError* add_error = nil;
+        if ([ar addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) ++archive_unsaved;
+    }
+
+    // Serializes only when at least one pipeline was added since the last save (never an empty
+    // "Nothing to serialize" write).
     void SaveArchive() {
         if (!archive || archive_unsaved == 0) return;
         const std::string path = ArchivePath();
@@ -316,9 +331,16 @@ struct MetalBackend::Impl {
                 ::unlink(tmp.c_str());
             }
         } else {
+            // An entry Metal cannot serialize poisons every later save of this archive. Drop the
+            // unsaved additions and reopen the last good file on the next pipeline, so the error
+            // is logged once instead of every 10 s and the on-disk cache stays valid.
             std::cerr << "[macky-core] shader cache: could not write " << path << " ("
-                      << (error ? error.localizedDescription.UTF8String : "unknown") << ")\n";
+                      << (error ? error.localizedDescription.UTF8String : "unknown")
+                      << "); keeping the previous archive\n";
             ::unlink(tmp.c_str());
+            archive = nil;
+            archive_tried = false;
+            archive_unsaved = 0;
         }
         archive_saved_at = std::chrono::steady_clock::now();
     }
@@ -1448,8 +1470,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
                 if (pipeline && archive) {
                     ++m.cache_stats.pipeline_misses;
-                    NSError* add_error = nil;
-                    if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) ++m.archive_unsaved;
+                    m.AddToArchive(archive, pd);
                 }
             }
             if (!pipeline) {

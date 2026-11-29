@@ -455,10 +455,18 @@ private:
 class CoreAudioMixer {
 public:
     static constexpr uint32_t kSampleRate = 44100;
-    static constexpr uint32_t kQueueFrames = 2048;
-    // External-clock FIFO: ~186 ms ceiling on latency; ~50 ms refill after an underrun.
-    static constexpr uint32_t kFifoFrames = 8192;
-    static constexpr uint32_t kPrebufferFrames = 2205;
+    static constexpr uint32_t kQueueFrames = 1024;     // 3 device buffers of ~23 ms
+    // External-clock jitter buffer. The guest's virtual clock can run well below real time
+    // (0.35x-0.6x while loading), so the FIFO starves. The old 50 ms refill threshold turned
+    // that into a start/stop buzz every ~100 ms with a hard cut to zero each time; now an
+    // underrun fades out, waits for 250 ms of audio and fades back in.
+    static constexpr uint32_t kFifoFrames = 17640;      // 400 ms ceiling
+    static constexpr uint32_t kPrebufferFrames = 11025; // 250 ms before (re)starting the device
+    static constexpr uint32_t kFadeFrames = 441;        // 10 ms linear ramps at every cut
+    // One AdvanceClock() step mixes at most 50 ms. A bigger step means the virtual clock jumped
+    // (every guest thread asleep) and the game had no chance to refill its ring: mixing it all
+    // would loop stale ring bytes as a buzz. The rest only moves the cursors.
+    static constexpr uint32_t kMaxMixStepFrames = 2205;
     static constexpr uint32_t kMixChunkFrames = 512;
 
     CoreAudioMixer()
@@ -547,7 +555,7 @@ public:
         const uint64_t w = fifo_write_.load(std::memory_order_relaxed);
         const uint64_t r = fifo_read_.load(std::memory_order_acquire);
         const uint32_t room = kFifoFrames - static_cast<uint32_t>(w - r);
-        const uint32_t mix_frames = std::min(frames, room);
+        const uint32_t mix_frames = std::min({frames, room, kMaxMixStepFrames});
 
         mix_scratch_.resize(kMixChunkFrames * 8u);
         out_scratch_.resize(kMixChunkFrames * output_channels_);
@@ -565,9 +573,14 @@ public:
             }
             done += n;
         }
+        // Frames past the cap or the FIFO room are skipped: the written audio ends with a fade-out
+        // and the next segment starts with a fade-in, so the splice never clicks.
+        const bool cut = frames > mix_frames;
+        ApplyProducerFades(w, mix_frames, cut);
         fifo_write_.store(pos, std::memory_order_release);
 
-        if (frames > mix_frames) {
+        if (cut) {
+            producer_fade_in_ = 0;
             for (auto* b : buffers_) {
                 b->MixIntoSurround8(nullptr, frames - mix_frames, kSampleRate, listener);
             }
@@ -579,7 +592,60 @@ public:
         return PopFifo(out, frames);
     }
 
+    uint32_t RenderHeadless(float* out, uint32_t frames) {
+        if (queue_ || !out) return 0;
+        return DrainForDevice(out, frames);
+    }
+
 private:
+    void ScaleFrame(float* frame, float g) const {
+        for (uint32_t c = 0; c < output_channels_; ++c) frame[c] *= g;
+    }
+
+    // Producer only, on frames already in the FIFO but not yet published.
+    void ApplyProducerFades(uint64_t start, uint32_t count, bool fade_out) {
+        for (uint32_t i = 0; i < count && producer_fade_in_ < kFadeFrames; ++i, ++producer_fade_in_) {
+            ScaleFrame(&fifo_[((start + i) % kFifoFrames) * output_channels_],
+                       static_cast<float>(producer_fade_in_ + 1) / kFadeFrames);
+        }
+        if (!fade_out || count == 0) return;
+        const uint32_t span = std::min(count, kFadeFrames);
+        for (uint32_t j = 0; j < span; ++j) { // j = distance from the last frame, which ends at 0
+            ScaleFrame(&fifo_[((start + count - 1 - j) % kFifoFrames) * output_channels_],
+                       static_cast<float>(j) / span);
+        }
+    }
+
+    // Consumer side (device callback, or the headless test path): fills exactly `frames`.
+    // Plays only after kPrebufferFrames are queued, fades in on (re)start and, when the FIFO
+    // cannot cover this buffer plus one fade, plays what is left fading it out to silence.
+    uint32_t DrainForDevice(float* out, uint32_t frames) {
+        const uint32_t ch = output_channels_;
+        const uint64_t avail = fifo_write_.load(std::memory_order_acquire) -
+                               fifo_read_.load(std::memory_order_relaxed);
+        if (priming_ && avail >= kPrebufferFrames) {
+            priming_ = false;
+            device_fade_in_ = 0;
+        }
+        uint32_t got = 0;
+        if (!priming_) {
+            const bool starving = avail < static_cast<uint64_t>(frames) + kFadeFrames;
+            got = PopFifo(out, frames);
+            for (uint32_t i = 0; i < got && device_fade_in_ < kFadeFrames; ++i, ++device_fade_in_) {
+                ScaleFrame(&out[i * ch], static_cast<float>(device_fade_in_ + 1) / kFadeFrames);
+            }
+            if (starving) {
+                const uint32_t span = std::min(got, kFadeFrames);
+                for (uint32_t j = 0; j < span; ++j) {
+                    ScaleFrame(&out[(got - 1 - j) * ch], static_cast<float>(j) / span);
+                }
+                priming_ = true;
+            }
+        }
+        std::fill(out + static_cast<size_t>(got) * ch, out + static_cast<size_t>(frames) * ch, 0.0f);
+        return got;
+    }
+
     // Consumer side: copies up to `frames` FIFO frames into `out`, returns how many.
     uint32_t PopFifo(float* out, uint32_t frames) {
         const uint64_t r = fifo_read_.load(std::memory_order_relaxed);
@@ -629,17 +695,7 @@ private:
         auto* out = static_cast<float*>(buffer->mAudioData);
 
         if (self->External()) {
-            // Lock-free drain; on underrun wait for kPrebufferFrames before resuming so a slow
-            // producer gives short silences instead of constant crackle.
-            uint32_t got = 0;
-            const uint64_t avail = self->fifo_write_.load(std::memory_order_acquire) -
-                                   self->fifo_read_.load(std::memory_order_relaxed);
-            if (self->priming_ && avail >= kPrebufferFrames) self->priming_ = false;
-            if (!self->priming_) {
-                got = self->PopFifo(out, frames);
-                if (got < frames) self->priming_ = true;
-            }
-            std::memset(out + got * ch, 0, (frames - got) * frame_bytes);
+            self->DrainForDevice(out, frames); // lock-free
         } else {
             float* surround8 = self->callback_scratch_.data();
             std::fill(surround8, surround8 + frames * 8u, 0.0f);
@@ -667,7 +723,9 @@ private:
     std::vector<float> fifo_;
     std::atomic<uint64_t> fifo_write_{0};
     std::atomic<uint64_t> fifo_read_{0};
-    bool priming_ = true;                  // audio thread only
+    bool priming_ = true;                  // consumer only
+    uint32_t device_fade_in_ = 0;          // consumer only
+    uint32_t producer_fade_in_ = kFadeFrames; // producer only; kFadeFrames = no ramp pending
     std::mutex list_mutex_;
     std::vector<DirectSoundBufferImpl*> buffers_;
     std::mutex listener_mutex_;
@@ -824,6 +882,7 @@ public:
     uint32_t OutputSampleRate() const override { return CoreAudioMixer::kSampleRate; }
     uint32_t OutputChannels() const override { return mixer_->OutputChannels(); }
     uint32_t ReadMixedOutput(float* out, uint32_t frames) override { return mixer_->ReadHeadless(out, frames); }
+    uint32_t RenderDeviceOutput(float* out, uint32_t frames) override { return mixer_->RenderHeadless(out, frames); }
 
 private:
     std::shared_ptr<CoreAudioMixer> mixer_;

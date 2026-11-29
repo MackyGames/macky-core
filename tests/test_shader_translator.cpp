@@ -1040,6 +1040,12 @@ void TestGpuShaderCache(const std::string& metallib) {
         std::cout << "[gpu] shader cache warm: msl hits " << st.msl_hits << ", pipeline hits " << st.pipeline_hits << "\n";
         assert(st.msl_hits == 2 && st.msl_misses == 0 && st.msl_writes == 0);
         assert(st.pipeline_hits == 1 && st.pipeline_misses == 0);
+        // Every pipeline came from the archive: nothing was added, so Shutdown must not
+        // serialize (Metal would answer "Nothing to serialize") nor touch the file.
+        const auto before = fs::last_write_time(archive);
+        gpu.Shutdown();
+        assert(gpu.ShaderCacheStats().archive_saves == 0);
+        assert(fs::last_write_time(archive) == before);
     }
     { // Damaged: a truncated file is a miss (rewritten); an MSL that no longer compiles (same
       // length, so it passes the header check) is dropped and translated again.

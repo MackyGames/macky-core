@@ -2,6 +2,7 @@
 #include "macky/win32_vfs.hpp"
 #include "macky/winmm.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -249,8 +250,9 @@ void TestDirectSoundStreamingRing() {
     CHECK(static_cast<uint8_t*>(p1) - static_cast<uint8_t*>(base) == static_cast<long>(write));
     CHECK(ring->Unlock(base, whole, nullptr, 0) == macky::DS_OK);
 
-    // Looping wrap: 4096 more frames bring the cursor back to 882.
-    RenderLast(ds, 4096, l, r);
+    // Looping wrap: 4096 more frames (two ticks under the 50 ms step cap) bring the cursor back to 882.
+    RenderLast(ds, 2048, l, r);
+    RenderLast(ds, 2048, l, r);
     CHECK(ring->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 882);
     macky::DWORD status = 0;
     CHECK(ring->GetStatus(&status) == macky::DS_OK);
@@ -343,6 +345,148 @@ void TestDirectSoundStreamingRing() {
     ring->Release();
 }
 
+float MaxStep(const std::vector<float>& stereo, float prev_l, float prev_r) {
+    float worst = 0.0f;
+    for (size_t i = 0; i + 1 < stereo.size(); i += 2) {
+        worst = std::max(worst, std::max(std::fabs(stereo[i] - prev_l), std::fabs(stereo[i + 1] - prev_r)));
+        prev_l = stereo[i];
+        prev_r = stereo[i + 1];
+    }
+    return worst;
+}
+
+// Device path with a guest clock slower than real time (0.5x): the jitter buffer must start
+// after 250 ms, fade in, and on starvation fade out to silence. A DC level at 0.5 makes any
+// hard cut show up as a 0.5 step; the 10 ms ramps allow at most 0.5/441 per frame.
+void TestDeviceUnderrunFades() {
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    ds->UseExternalClock();
+    macky::WAVEFORMATEX mono = Pcm(1, 44100, 16);
+    macky::IDirectSoundBuffer* ring = MakeBuffer(ds, mono, 8192);
+    FillConstant16(ring, 16384);
+    CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+
+    constexpr uint32_t kDev = 1024;
+    constexpr float kMaxStep = 0.5f / 441.0f + 1e-4f;
+    std::vector<float> out(kDev * 2);
+    float prev_l = 0.0f, prev_r = 0.0f, worst = 0.0f;
+    uint32_t starts = 0, stops = 0;
+    bool sounding = false;
+    // 12 s of device time; the guest produces 512 frames per 1024 the device plays.
+    for (int cb = 0; cb < 520; ++cb) {
+        ds->AdvanceClock(kDev / 2);
+        ds->RenderDeviceOutput(out.data(), kDev);
+        worst = std::max(worst, MaxStep(out, prev_l, prev_r));
+        for (uint32_t i = 0; i < kDev; ++i) {
+            const bool now = out[i * 2] != 0.0f;
+            if (now && !sounding) ++starts;
+            if (!now && sounding) ++stops;
+            sounding = now;
+        }
+        prev_l = out[(kDev - 1) * 2];
+        prev_r = out[(kDev - 1) * 2 + 1];
+    }
+    CHECK(worst <= kMaxStep);
+    // At 0.5x a 250 ms buffer plays ~0.5 s and refills ~0.5 s: a few clean gaps, not a 10 Hz buzz.
+    CHECK(starts >= 5 && starts <= 14);
+    CHECK(stops + 1 >= starts);
+
+    // Producer stops entirely: the device fades out and stays silent (no garbage, no repeat).
+    for (int cb = 0; cb < 30; ++cb) {
+        ds->RenderDeviceOutput(out.data(), kDev);
+        worst = std::max(worst, MaxStep(out, prev_l, prev_r));
+        prev_l = out[(kDev - 1) * 2];
+        prev_r = out[(kDev - 1) * 2 + 1];
+    }
+    CHECK(worst <= kMaxStep);
+    CHECK(prev_l == 0.0f && prev_r == 0.0f);
+
+    ring->Release();
+    ds->Release();
+}
+
+// A 250 ms virtual-clock jump must not loop the guest ring (4096 frames = 93 ms) as a buzz:
+// only the first 50 ms is mixed, it fades out, the cursor still lands on virtual time, and
+// the next tick fades back in.
+void TestLargeClockJump() {
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    ds->UseExternalClock();
+    macky::WAVEFORMATEX mono = Pcm(1, 44100, 16);
+    macky::IDirectSoundBuffer* ring = MakeBuffer(ds, mono, 8192);
+    // Frames [0, 2205) are fresh (+0.5); the rest of the ring is stale data (-0.5).
+    {
+        void* p = nullptr;
+        macky::DWORD n = 0;
+        CHECK(ring->Lock(0, 0, &p, &n, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+        auto* s = static_cast<int16_t*>(p);
+        for (macky::DWORD i = 0; i < n / 2; ++i) s[i] = i < 2205 ? 16384 : -16384;
+        CHECK(ring->Unlock(p, n, nullptr, 0) == macky::DS_OK);
+    }
+    CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+
+    constexpr uint32_t kJump = 11025; // 250 ms
+    ds->AdvanceClock(kJump);
+    macky::DWORD play = 0;
+    CHECK(ring->GetCurrentPosition(&play, nullptr) == macky::DS_OK);
+    CHECK(play == (kJump % 4096) * 2);
+
+    std::vector<float> out(kJump * 2, 0.0f);
+    const uint32_t got = ds->ReadMixedOutput(out.data(), kJump);
+    CHECK(got == 2205);
+    for (uint32_t i = 0; i < got; ++i) CHECK(out[i * 2] >= 0.0f); // never a stale (-0.5) frame
+    CHECK(Near(out[0], 0.5f));
+    CHECK(out[(got - 1) * 2] == 0.0f);                              // faded out
+    CHECK(MaxStep(out, 0.5f, 0.5f) <= 0.5f / 441.0f + 1e-4f);
+
+    // Next tick resumes with a fade-in, not a step.
+    ds->AdvanceClock(441);
+    std::vector<float> tick(441 * 2, 0.0f);
+    CHECK(ds->ReadMixedOutput(tick.data(), 441) == 441);
+    CHECK(std::fabs(tick[0]) <= 0.5f / 441.0f + 1e-4f);
+    CHECK(MaxStep(tick, 0.0f, 0.0f) <= 0.5f / 441.0f + 1e-4f);
+
+    ring->Release();
+    ds->Release();
+}
+
+// The Sims 2 calls DirectSoundCreate twice. Each instance has its own mixer, FIFO and
+// cursors; neither moves or mixes the other's buffers, and releasing one leaves the other intact.
+void TestTwoDirectSoundInstances() {
+    macky::IDirectSound* a = nullptr;
+    macky::IDirectSound* b = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &a, nullptr) == macky::DS_OK);
+    CHECK(macky::DirectSoundCreate(nullptr, &b, nullptr) == macky::DS_OK);
+    CHECK(a != b);
+    a->UseExternalClock();
+    b->UseExternalClock();
+    macky::WAVEFORMATEX mono = Pcm(1, 44100, 16);
+    macky::IDirectSoundBuffer* ba = MakeBuffer(a, mono, 8192);
+    macky::IDirectSoundBuffer* bb = MakeBuffer(b, mono, 8192);
+    FillConstant16(ba, 16384); // 0.5
+    FillConstant16(bb, 8192);  // 0.25
+    CHECK(ba->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    CHECK(bb->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+
+    float l = 0.0f, r = 0.0f;
+    RenderLast(a, 441, l, r);
+    CHECK(Near(l, 0.5f) && Near(r, 0.5f));
+    RenderLast(b, 882, l, r);
+    CHECK(Near(l, 0.25f) && Near(r, 0.25f));
+    macky::DWORD pa = 0, pb = 0;
+    CHECK(ba->GetCurrentPosition(&pa, nullptr) == macky::DS_OK && pa == 882);
+    CHECK(bb->GetCurrentPosition(&pb, nullptr) == macky::DS_OK && pb == 1764);
+
+    ba->Release();
+    a->Release();
+    RenderLast(b, 441, l, r);
+    CHECK(Near(l, 0.25f) && Near(r, 0.25f));
+    CHECK(bb->GetCurrentPosition(&pb, nullptr) == macky::DS_OK && pb == 2646);
+    bb->Release();
+    b->Release();
+}
+
 } // namespace
 
 int main() {
@@ -357,6 +501,9 @@ int main() {
     TestWinmmTimeAndWavMmio(tmp);
     TestDirectSoundCoreAudio();
     TestDirectSoundStreamingRing();
+    TestDeviceUnderrunFades();
+    TestLargeClockJump();
+    TestTwoDirectSoundInstances();
 
     fs::remove_all(tmp);
     std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";
