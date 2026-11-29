@@ -394,6 +394,418 @@ void TestGpuBc1Texture(MetalBackend& gpu) {
     gpu.DestroyTexture2D(tex);
 }
 
+// ---- Programmable shaders (D3D9 bytecode -> MSL -> Metal) vs the reference rasterizer -------
+
+namespace bc { // D3D9 shader token encoders
+enum : uint32_t { kTemp = 0, kInput = 1, kConst = 2, kTex = 3, kRastOut = 4, kAttrOut = 5, kOut = 6, kConstInt = 7, kColorOut = 8,
+                  kSampler = 10, kConstBool = 14 };
+constexpr uint32_t kEnd = 0x0000FFFFu;
+uint32_t Ins(uint32_t op, uint32_t len) { return op | (len << 24); } // sm2+ (length field); sm1: Ins(op, 0)
+uint32_t Bits(uint32_t type) { return ((type & 7u) << 28) | ((type & 0x18u) << 8); }
+uint32_t Dst(uint32_t type, uint32_t num, uint32_t mask = 0xF, uint32_t shift = 0) { return 0x80000000u | Bits(type) | (mask << 16) | (shift << 24) | num; }
+uint32_t Src(uint32_t type, uint32_t num, uint32_t swizzle = 0xE4, uint32_t mod = 0) { return 0x80000000u | Bits(type) | (swizzle << 16) | (mod << 24) | num; }
+uint32_t Usage(uint32_t usage, uint32_t index = 0) { return 0x80000000u | usage | (index << 16); }
+constexpr uint32_t kSampler2D = 0x80000000u | (2u << 27);
+uint32_t F(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+} // namespace bc
+
+struct ShaderBanks {
+    std::vector<float> vs = std::vector<float>(256 * 4, 0.0f);
+    std::vector<float> ps = std::vector<float>(224 * 4, 0.0f);
+    int32_t vs_i[16][4]{}, ps_i[16][4]{};
+    uint32_t vs_b[16]{}, ps_b[16]{};
+    void SetVs(uint32_t reg, float x, float y, float z, float w) { float* p = &vs[reg * 4]; p[0] = x; p[1] = y; p[2] = z; p[3] = w; }
+    void SetPs(uint32_t reg, float x, float y, float z, float w) { float* p = &ps[reg * 4]; p[0] = x; p[1] = y; p[2] = z; p[3] = w; }
+    // m4x4 oPos, v, c<base>: rows c<base>..c<base+3> = columns of the row-major D3DMATRIX
+    // (what SetVertexShaderConstantF gets from a transposed world-view-projection).
+    void SetMvp(uint32_t base, float scale, float tx, float ty) {
+        SetVs(base, scale, 0, 0, tx);
+        SetVs(base + 1, 0, scale, 0, ty);
+        SetVs(base + 2, 0, 0, 1, 0);
+        SetVs(base + 3, 0, 0, 0, 1);
+    }
+    void Bind(GpuDrawDesc& g) const {
+        g.vs_float = vs.data(); g.vs_int = &vs_i[0][0]; g.vs_bool = vs_b;
+        g.ps_float = ps.data(); g.ps_int = &ps_i[0][0]; g.ps_bool = ps_b;
+    }
+    void Bind(macky::softraster::DrawCall& c) const {
+        c.vs_const = vs.data(); c.vs_int = &vs_i[0][0]; c.vs_bool = vs_b;
+        c.ps_const = ps.data(); c.ps_int = &ps_i[0][0]; c.ps_bool = ps_b;
+    }
+};
+
+using RenderStates = std::map<uint32_t, uint32_t>;
+
+void SoftStates(macky::softraster::DrawCall& c, const RenderStates& rs, uint32_t w, uint32_t h) {
+    c.render_state = [rs](uint32_t st) { auto it = rs.find(st); return it == rs.end() ? 0u : it->second; };
+    DefaultStages(c);
+    c.viewport[2] = w; c.viewport[3] = h;
+    const float one = 1.0f;
+    std::memcpy(&c.viewport[5], &one, 4);
+}
+
+void GpuViewport(GpuDrawDesc& g, uint32_t w, uint32_t h) {
+    g.viewport[2] = static_cast<float>(w); g.viewport[3] = static_cast<float>(h); g.viewport[5] = 1.0f;
+    g.cull = 1;
+}
+
+void ExpectMatch(const char* what, const std::vector<uint32_t>& gpu, const std::vector<uint32_t>& ref, uint32_t w) {
+    const size_t diff = Mismatches(gpu, ref);
+    std::cout << "[gpu] " << what << ": " << diff << " edge pixels differ from the reference rasterizer\n";
+    assert(diff <= 4 * w);
+}
+
+// vs_2_0 (MVP from c0..c3, UV pass-through) + ps_2_0 (texld * c0 tint), alpha blended.
+void TestGpuProgrammableVsPs(MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 64, H = 64;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0200u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),                  // dcl_position v0
+        Ins(31, 2), Usage(5), Dst(kInput, 1),                  // dcl_texcoord v1
+        Ins(20, 3), Dst(kRastOut, 0), Src(kInput, 0), Src(kConst, 0), // m4x4 oPos, v0, c0
+        Ins(1, 2), Dst(kOut, 0), Src(kInput, 1),               // mov oT0, v1
+        kEnd};
+    const std::vector<uint32_t> ps = {
+        0xFFFF0200u,
+        Ins(31, 2), 0x80000000u, Dst(kTex, 0, 0x3),            // dcl t0.xy
+        Ins(31, 2), kSampler2D, Dst(kSampler, 0),              // dcl_2d s0
+        Ins(66, 3), Dst(kTemp, 0), Src(kTex, 0), Src(kSampler, 0), // texld r0, t0, s0
+        Ins(5, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 0),   // mul r0, r0, c0
+        Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),           // mov oC0, r0
+        kEnd};
+    macky::GpuShaderInfo vinfo, pinfo;
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size(), &vinfo);
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size(), &pinfo);
+    assert(vsh && psh && !vinfo.pixel && pinfo.pixel && pinfo.sampler_mask == 1u);
+    assert(gpu.CreateShader(vs.data(), vs.size()) == vsh); // one compiled shader per bytecode
+
+    struct Vtx { float x, y, z, u, v; }; // D3DFVF_XYZ | D3DFVF_TEX1
+    const Vtx quad[4] = {{-1, 1, 0.5f, 0, 0}, {1, 1, 0.5f, 1, 0}, {-1, -1, 0.5f, 0, 1}, {1, -1, 0.5f, 1, 1}};
+    const uint32_t texels[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0x80FFFFFFu};
+    ShaderBanks k;
+    k.SetMvp(0, 0.75f, 0.1f, -0.05f);
+    k.SetPs(0, 1.0f, 0.5f, 0.25f, 0.75f);
+
+    const uint64_t tex = gpu.CreateTexture(2, 2, macky::GpuTextureFormat::BGRA8);
+    gpu.UploadTexture(tex, texels, 8);
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, 0xFF202080u, 1.0f, nullptr, 0);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::TriangleStrip;
+    g.vertex_shader = vsh;
+    g.pixel_shader = psh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    g.elements[1] = {macky::GpuVertexFormat::Float2, 0, 12, 5, 0};
+    g.element_count = 2;
+    g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+    g.count = 4;
+    GpuViewport(g, W, H);
+    g.blend = true; g.src_blend = 5; g.dst_blend = 6;
+    g.samplers[0].texture = tex;
+    k.Bind(g);
+    bool ok = gpu.Draw(g);
+    assert(ok);
+    const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+
+    macky::softraster::DrawCall c;
+    c.prim_type = 5;
+    c.prim_count = 2;
+    c.fvf = 0x102;
+    c.streams[0] = {reinterpret_cast<const uint8_t*>(quad), sizeof(quad), 0, sizeof(Vtx)};
+    c.vs_tokens = vs;
+    c.ps_tokens = ps;
+    k.Bind(c);
+    SoftStates(c, {{22, 1u}, {27, 1u}, {19, 5u}, {20, 6u}, {171, 1u}, {168, 0xFu}}, W, H);
+    c.textures[0] = {2, 2, 21, reinterpret_cast<const uint8_t*>(texels), sizeof(texels)};
+    macky::softraster::Target t = SoftTarget(W, H, 0xFF202080u, false);
+    macky::softraster::Draw(c, t);
+
+    // Quad covers x 8..63-ish (scale 0.75, +0.1): texel (0,0) red * tint at 75 % over the clear.
+    const uint32_t probe = 20 * W + 22;
+    assert(ChannelDiff(px[probe], t.color[probe]) <= 1);
+    assert(((px[probe] >> 16) & 0xFFu) > 0xB0u && (px[probe] & 0xFFu) < 0x30u);
+    assert(px[2 * W + 2] == 0xFF202080u); // outside the transformed quad
+    ExpectMatch("vs_2_0 + ps_2_0", px, t.color, W);
+    gpu.DestroyRenderTarget(rt);
+    gpu.DestroyTexture2D(tex);
+}
+
+// vs_1_1 + fixed-function texture stages, then fixed-function (XYZRHW) + ps_1_1.
+void TestGpuHybridStages(MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 64, H = 64;
+    const uint32_t texels[4] = {0xFFFFFFFFu, 0xFF808080u, 0xFF404040u, 0xFFFF8000u};
+    const uint64_t tex = gpu.CreateTexture(2, 2, macky::GpuTextureFormat::BGRA8);
+    gpu.UploadTexture(tex, texels, 8);
+    const macky::softraster::Texture soft_tex{2, 2, 21, reinterpret_cast<const uint8_t*>(texels), sizeof(texels)};
+
+    { // programmable vertex shader, fixed-function pixel stage MODULATE(texture, diffuse)
+        const std::vector<uint32_t> vs = {
+            0xFFFE0101u,
+            31, Usage(0), Dst(kInput, 0),                                  // dcl_position v0
+            31, Usage(10), Dst(kInput, 1),                                 // dcl_color v1
+            31, Usage(5), Dst(kInput, 2),                                  // dcl_texcoord v2
+            20, Dst(kRastOut, 0), Src(kInput, 0), Src(kConst, 0),          // m4x4 oPos, v0, c0
+            1, Dst(kAttrOut, 0), Src(kInput, 1),                           // mov oD0, v1
+            1, Dst(kOut, 0, 0x3), Src(kInput, 2),                          // mov oT0.xy, v2
+            kEnd};
+        const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+        assert(vsh);
+        struct Vtx { float x, y, z; uint32_t color; float u, v; }; // XYZ | DIFFUSE | TEX1
+        const Vtx quad[4] = {{-1, 1, 0.5f, 0xFFFF0000u, 0, 0}, {1, 1, 0.5f, 0xFF00FF00u, 1, 0},
+                             {-1, -1, 0.5f, 0xFF0000FFu, 0, 1}, {1, -1, 0.5f, 0xFFFFFFFFu, 1, 1}};
+        ShaderBanks k;
+        k.SetMvp(0, 0.8f, 0.0f, 0.0f);
+        const uint64_t rt = gpu.CreateRenderTarget(W, H);
+        gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+        GpuDrawDesc g;
+        g.target = rt;
+        g.primitive = macky::GpuPrimitive::TriangleStrip;
+        g.vertex_shader = vsh;
+        g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+        g.elements[1] = {macky::GpuVertexFormat::ColorBGRA8, 0, 12, 10, 0};
+        g.elements[2] = {macky::GpuVertexFormat::Float2, 0, 16, 5, 0};
+        g.element_count = 3;
+        g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+        g.count = 4;
+        GpuViewport(g, W, H);
+        g.stage_count = 1;
+        g.stages[0].color_op = 4; g.stages[0].alpha_op = 4; g.stages[0].texture = tex;
+        k.Bind(g);
+        const bool ok = gpu.Draw(g);
+        assert(ok);
+        const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+
+        macky::softraster::DrawCall c;
+        c.prim_type = 5;
+        c.prim_count = 2;
+        c.fvf = 0x142;
+        c.streams[0] = {reinterpret_cast<const uint8_t*>(quad), sizeof(quad), 0, sizeof(Vtx)};
+        c.vs_tokens = vs;
+        k.Bind(c);
+        SoftStates(c, {{22, 1u}, {168, 0xFu}, {60, 0xFFFFFFFFu}}, W, H);
+        c.tss[0][4] = 4; // ALPHAOP MODULATE
+        c.textures[0] = soft_tex;
+        macky::softraster::Target t = SoftTarget(W, H, 0xFF000000u, false);
+        macky::softraster::Draw(c, t);
+        assert(ChannelDiff(px[16 * W + 16], t.color[16 * W + 16]) <= 2);
+        ExpectMatch("vs_1_1 + fixed-function stages", px, t.color, W);
+        gpu.DestroyRenderTarget(rt);
+    }
+
+    { // fixed-function (pretransformed) vertices, ps_1_1: tex t0; mul_x2 r0, t0, v0
+        const std::vector<uint32_t> ps = {
+            0xFFFF0101u,
+            66, Dst(kTex, 0),                                              // tex t0
+            5, Dst(kTemp, 0, 0xF, 1), Src(kTex, 0), Src(kInput, 0),        // mul_x2 r0, t0, v0
+            kEnd};
+        const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+        assert(psh);
+        struct Vtx { float x, y, z, rhw; uint32_t color; float u, v; }; // XYZRHW | DIFFUSE | TEX1
+        // 55 px wide: texel edges (u = 0.5) fall between pixel centres, not on them.
+        const Vtx quad[4] = {{4, 4, 0.5f, 1, 0xFF404040u, 0, 0}, {59, 4, 0.5f, 1, 0xFF804020u, 1, 0},
+                             {4, 59, 0.5f, 1, 0xFF206080u, 0, 1}, {59, 59, 0.5f, 1, 0xFF808080u, 1, 1}};
+        const uint64_t rt = gpu.CreateRenderTarget(W, H);
+        gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+        GpuDrawDesc g;
+        g.target = rt;
+        g.primitive = macky::GpuPrimitive::TriangleStrip;
+        g.pretransformed = true;
+        g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+        g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16};
+        g.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 20};
+        g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+        g.count = 4;
+        g.cull = 1;
+        g.pixel_shader = psh;
+        g.samplers[0].texture = tex;
+        ShaderBanks k;
+        k.Bind(g);
+        const bool ok = gpu.Draw(g);
+        assert(ok);
+        const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+
+        macky::softraster::DrawCall c;
+        c.prim_type = 5;
+        c.prim_count = 2;
+        c.fvf = 0x144;
+        c.streams[0] = {reinterpret_cast<const uint8_t*>(quad), sizeof(quad), 0, sizeof(Vtx)};
+        c.ps_tokens = ps;
+        k.Bind(c);
+        SoftStates(c, {{22, 1u}, {168, 0xFu}}, W, H);
+        c.textures[0] = soft_tex;
+        macky::softraster::Target t = SoftTarget(W, H, 0xFF000000u, false);
+        macky::softraster::Draw(c, t);
+        assert(ChannelDiff(px[12 * W + 12], t.color[12 * W + 12]) <= 2);
+        ExpectMatch("fixed-function + ps_1_1", px, t.color, W);
+        gpu.DestroyRenderTarget(rt);
+    }
+    gpu.DestroyTexture2D(tex);
+}
+
+// D3DVERTEXELEMENT9 declaration over two streams, inputs declared out of register order,
+// a UBYTE4 BLENDINDICES element driving relative constant addressing (c[a0.x + 4]).
+void TestGpuVertexDeclaration(MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 32, H = 32;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0101u,
+        31, Usage(5), Dst(kInput, 0),                                      // dcl_texcoord v0
+        31, Usage(0), Dst(kInput, 1),                                      // dcl_position v1
+        31, Usage(10), Dst(kInput, 2),                                     // dcl_color v2
+        31, Usage(2), Dst(kInput, 3),                                      // dcl_blendindices v3
+        20, Dst(kRastOut, 0), Src(kInput, 1), Src(kConst, 0),              // m4x4 oPos, v1, c0
+        1, Dst(kTex, 0, 0x1), Src(kInput, 3, 0x00),                        // mov a0.x, v3.x
+        5, Dst(kAttrOut, 0), Src(kInput, 2), Src(kConst, 4) | 0x2000u,     // mul oD0, v2, c[a0.x + 4]
+        1, Dst(kOut, 0), Src(kInput, 0),                                   // mov oT0, v0
+        kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    assert(vsh);
+    struct PosUv { float x, y, z, u, v; };
+    struct ColIdx { uint32_t color; uint8_t idx[4]; };
+    const PosUv s0[4] = {{-1, 1, 0.5f, 0, 0}, {1, 1, 0.5f, 1, 0}, {-1, -1, 0.5f, 0, 1}, {1, -1, 0.5f, 1, 1}};
+    const ColIdx s1[4] = {{0xFF808080u, {2, 0, 0, 0}}, {0xFF808080u, {2, 0, 0, 0}}, {0xFF808080u, {2, 0, 0, 0}}, {0xFF808080u, {2, 0, 0, 0}}};
+    ShaderBanks k;
+    k.SetMvp(0, 1.0f, 0.0f, 0.0f);
+    k.SetVs(4, 0, 0, 1, 1);    // index 0
+    k.SetVs(6, 1, 0.5f, 0, 1); // index 2: the one the vertices name
+
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::TriangleStrip;
+    g.vertex_shader = vsh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};      // POSITION
+    g.elements[1] = {macky::GpuVertexFormat::Float2, 0, 12, 5, 0};     // TEXCOORD0
+    g.elements[2] = {macky::GpuVertexFormat::ColorBGRA8, 1, 0, 10, 0}; // COLOR0 (stream 1)
+    g.elements[3] = {macky::GpuVertexFormat::UByte4, 1, 4, 2, 0};      // BLENDINDICES (stream 1)
+    g.element_count = 4;
+    g.streams[0] = {0, s0, sizeof(s0), 0, sizeof(PosUv)};
+    g.streams[1] = {0, s1, sizeof(s1), 0, sizeof(ColIdx)};
+    g.count = 4;
+    GpuViewport(g, W, H);
+    g.stage_count = 0; // fixed-function pixel stage: diffuse
+    k.Bind(g);
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+
+    // Reference: the same declaration bytes the game would pass to CreateVertexDeclaration.
+    const uint8_t decl[] = {
+        0, 0, 0, 0, 2, 0, 0, 0,     // stream 0, offset 0, FLOAT3, POSITION
+        0, 0, 12, 0, 1, 0, 5, 0,    // stream 0, offset 12, FLOAT2, TEXCOORD0
+        1, 0, 0, 0, 4, 0, 10, 0,    // stream 1, offset 0, D3DCOLOR, COLOR0
+        1, 0, 4, 0, 5, 0, 2, 0,     // stream 1, offset 4, UBYTE4, BLENDINDICES
+        0xFF, 0, 0, 0, 17, 0, 0, 0, // D3DDECL_END
+    };
+    macky::softraster::DrawCall c;
+    c.prim_type = 5;
+    c.prim_count = 2;
+    c.decl.assign(decl, decl + sizeof(decl));
+    c.streams[0] = {reinterpret_cast<const uint8_t*>(s0), sizeof(s0), 0, sizeof(PosUv)};
+    c.streams[1] = {reinterpret_cast<const uint8_t*>(s1), sizeof(s1), 0, sizeof(ColIdx)};
+    c.vs_tokens = vs;
+    k.Bind(c);
+    SoftStates(c, {{22, 1u}, {168, 0xFu}}, W, H);
+    c.tss[0][1] = 1; // COLOROP DISABLE: output = diffuse
+    macky::softraster::Target t = SoftTarget(W, H, 0xFF000000u, false);
+    macky::softraster::Draw(c, t);
+
+    // 0x80 grey * c6 = (1, 0.5, 0, 1): 0xFF804000.
+    assert(ChannelDiff(px[16 * W + 16], 0xFF804000u) <= 1);
+    ExpectMatch("vertex declaration (2 streams, UBYTE4 + a0)", px, t.color, W);
+    gpu.DestroyRenderTarget(rt);
+}
+
+// vs_3_0 (declared outputs) + ps_3_0 with rep / if and integer / boolean constants.
+void TestGpuShaderModel3(MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 32, H = 32;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(5), Dst(kInput, 1),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),                         // dcl_position o0
+        Ins(31, 2), Usage(5), Dst(kOut, 1),                         // dcl_texcoord o1
+        Ins(20, 3), Dst(kOut, 0), Src(kInput, 0), Src(kConst, 0),
+        Ins(1, 2), Dst(kOut, 1), Src(kInput, 1),
+        kEnd};
+    const std::vector<uint32_t> ps = {
+        0xFFFF0300u,
+        Ins(48, 5), Dst(kConstInt, 0), 3, 0, 0, 0,                   // defi i0, 3, 0, 0, 0
+        Ins(31, 2), Usage(5), Dst(kInput, 0),                       // dcl_texcoord v0
+        Ins(1, 2), Dst(kTemp, 0), Src(kConst, 0),                   // mov r0, c0
+        Ins(38, 1), Src(kConstInt, 0),                              // rep i0
+        Ins(2, 3), Dst(kTemp, 0, 0x7), Src(kTemp, 0), Src(kConst, 1), //   add r0.rgb, r0, c1
+        Ins(39, 0),                                                 // endrep
+        Ins(40, 1), Src(kConstBool, 0),                             // if b0
+        Ins(5, 3), Dst(kTemp, 0, 0x3), Src(kTemp, 0), Src(kInput, 0), //   mul r0.xy, r0, v0
+        Ins(43, 0),                                                 // endif
+        Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),
+        kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    assert(vsh && psh);
+    struct Vtx { float x, y, z, u, v; };
+    const Vtx quad[4] = {{-1, 1, 0.5f, 0, 0}, {1, 1, 0.5f, 1, 0}, {-1, -1, 0.5f, 0, 1}, {1, -1, 0.5f, 1, 1}};
+    ShaderBanks k;
+    k.SetMvp(0, 1.0f, 0.0f, 0.0f);
+    k.SetPs(0, 0.1f, 0.1f, 0.1f, 1.0f);
+    k.SetPs(1, 0.2f, 0.1f, 0.05f, 0.0f);
+    k.ps_b[0] = 1;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::TriangleStrip;
+    g.vertex_shader = vsh;
+    g.pixel_shader = psh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    g.elements[1] = {macky::GpuVertexFormat::Float2, 0, 12, 5, 0};
+    g.element_count = 2;
+    g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+    g.count = 4;
+    GpuViewport(g, W, H);
+    k.Bind(g);
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+
+    macky::softraster::DrawCall c;
+    c.prim_type = 5;
+    c.prim_count = 2;
+    c.fvf = 0x102;
+    c.streams[0] = {reinterpret_cast<const uint8_t*>(quad), sizeof(quad), 0, sizeof(Vtx)};
+    c.vs_tokens = vs;
+    c.ps_tokens = ps;
+    k.Bind(c);
+    SoftStates(c, {{22, 1u}, {168, 0xFu}}, W, H);
+    macky::softraster::Target t = SoftTarget(W, H, 0xFF000000u, false);
+    macky::softraster::Draw(c, t);
+    // r0 = (0.7, 0.4, 0.25, 1) after 3 reps; b0 scales rg by uv: bottom-right keeps ~(0.7, 0.4).
+    assert(ChannelDiff(px[31 * W + 31], 0xFFAD6140u) <= 3); // uv = 31/32
+    ExpectMatch("vs_3_0 + ps_3_0 (rep / if)", px, t.color, W);
+    gpu.DestroyRenderTarget(rt);
+}
+
+// What the GPU path cannot express is rejected once (same handle 0, the backend logs once).
+void TestGpuUnsupportedShader(MetalBackend& gpu) {
+    using namespace bc;
+    const std::vector<uint32_t> ps = {
+        0xFFFF0101u,
+        66, Dst(kTex, 0),                     // tex t0
+        67, Dst(kTex, 1), Src(kTex, 0),       // texbem t1, t0 (bump environment map: not translated)
+        1, Dst(kTemp, 0), Src(kTex, 1),
+        kEnd};
+    const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateBytecode(ps.data(), ps.size(), "macky_main");
+    assert(!tr.success && !tr.error.empty());
+    assert(gpu.CreateShader(ps.data(), ps.size()) == 0);
+    assert(gpu.CreateShader(ps.data(), ps.size()) == 0);
+}
+
 void TestGpuFixedFunction(const char* argv0) {
     const std::string metallib = (fs::absolute(argv0).parent_path() / "macky_basic.metallib").string();
     MetalBackend gpu;
@@ -408,6 +820,11 @@ void TestGpuFixedFunction(const char* argv0) {
     TestGpuTargetRoundTrip(gpu);
     TestGpuBufferUpdateHazard(gpu);
     TestGpuBc1Texture(gpu);
+    TestGpuProgrammableVsPs(gpu);
+    TestGpuHybridStages(gpu);
+    TestGpuVertexDeclaration(gpu);
+    TestGpuShaderModel3(gpu);
+    TestGpuUnsupportedShader(gpu);
     gpu.Flush();
 }
 
@@ -419,6 +836,6 @@ int main(int argc, char** argv) {
     TestSims2Ps11AndModifiers();
     TestVertexAndIndexBuffers();
     TestGpuFixedFunction(argc > 0 ? argv[0] : "test_shader_translator");
-    std::cout << "[test_shader_translator] D3D9 ASM -> Metal (.air), buffers & GPU fixed function passed.\n";
+    std::cout << "[test_shader_translator] D3D9 ASM -> Metal (.air), buffers, GPU fixed function & programmable shaders passed.\n";
     return 0;
 }

@@ -3,6 +3,7 @@
 #include <SDL2/SDL.h>
 
 #include "macky/render_core.hpp"
+#include "macky/d3d9_shader_translator.hpp"
 #include "macky/win32_system.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace macky {
@@ -27,6 +29,14 @@ struct GpuRenderTarget {
     bool clear_color = true, clear_depth = true;
     MTLClearColor clear_rgba = MTLClearColorMake(0, 0, 0, 1);
     double clear_z = 1.0;
+};
+
+// A D3D9 shader translated to MSL (one per unique bytecode). Vertex shaders compile one
+// function per integer-input variant (MACKY_V<N>_UINT / _SINT macros); key 0 = all float.
+struct GpuShaderEntry {
+    TranslatedShader info;
+    bool failed = false;
+    std::unordered_map<uint64_t, id<MTLFunction>> fns;
 };
 
 // Transient upload chunks (DrawPrimitiveUP data, locked buffers, target writes). A chunk is
@@ -63,6 +73,9 @@ struct MetalBackend::Impl {
     std::unordered_map<uint32_t, id<MTLFunction>> ff_vertex_fns; // function-constant bits -> function
     id<MTLFunction> ff_fragment_fn = nil;
     std::unordered_map<std::string, id<MTLRenderPipelineState>> pipelines;
+    std::unordered_set<std::string> failed_pipelines; // logged once, never retried
+    std::unordered_map<uint64_t, GpuShaderEntry> shaders; // CreateShader handle (bytecode hash) -> entry
+    id<MTLBuffer> zero_stream = nil; // vertex shader inputs no element provides read 0
     std::unordered_map<uint32_t, id<MTLDepthStencilState>> depth_states;
     std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
     id<MTLRenderPipelineState> clear_pipelines[2] = {nil, nil}; // [writes colour]
@@ -206,6 +219,59 @@ struct MetalBackend::Impl {
         EndOffscreenEncoder();
     }
 
+    // MSL function of a shader variant, compiled on first use (nil = failed, logged once).
+    id<MTLFunction> ShaderFunction(uint64_t handle, GpuShaderEntry& sh, uint32_t uint_mask, uint32_t sint_mask) {
+        const uint64_t vkey = static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16);
+        auto it = sh.fns.find(vkey);
+        if (it != sh.fns.end()) return it->second;
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (vkey) {
+            NSMutableDictionary* macros = [NSMutableDictionary dictionary];
+            for (uint32_t r = 0; r < 16; ++r) {
+                if (uint_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_UINT", r]] = @1;
+                if (sint_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_SINT", r]] = @1;
+            }
+            opts.preprocessorMacros = macros;
+        }
+        NSError* error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sh.info.msl_source.c_str()]
+                                                  options:opts
+                                                    error:&error];
+        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"macky_main"] : nil;
+        if (!fn) {
+            std::cerr << "[macky-core] D3D9 " << sh.info.profile << " shader " << std::hex << handle << std::dec
+                      << " did not compile to Metal (reference rasterizer draws it): "
+                      << (error ? error.localizedDescription.UTF8String : "no entry point") << "\n";
+        }
+        sh.fns[vkey] = fn;
+        return fn;
+    }
+
+    id<MTLSamplerState> SamplerFor(uint32_t address_u, uint32_t address_v, uint32_t mag, uint32_t min) {
+        const uint32_t skey = (address_u & 0xFu) | ((address_v & 0xFu) << 4) | ((mag & 0xFu) << 8) | ((min & 0xFu) << 12);
+        auto sit = samplers.find(skey);
+        if (sit != samplers.end()) return sit->second;
+        MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+        // D3DTEXF_POINT = 1; LINEAR (2) and above (ANISOTROPIC, ...) filter linearly. Level 0 only.
+        sd.magFilter = mag >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.minFilter = min >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = ToMtlAddressMode(address_u);
+        sd.tAddressMode = ToMtlAddressMode(address_v);
+        id<MTLSamplerState> st = [device newSamplerStateWithDescriptor:sd];
+        samplers[skey] = st;
+        return st;
+    }
+
+    static MTLSamplerAddressMode ToMtlAddressMode(uint32_t a) {
+        switch (a) {
+            case 2: return MTLSamplerAddressModeMirrorRepeat;
+            case 3: return MTLSamplerAddressModeClampToEdge;
+            case 4: return MTLSamplerAddressModeClampToEdge; // BORDER: clamps like the reference rasterizer (border colour pending)
+            case 5: return MTLSamplerAddressModeMirrorClampToEdge;
+            default: return MTLSamplerAddressModeRepeat;
+        }
+    }
+
     id<MTLTexture> TextureFor(uint64_t handle) {
         if (handle == 0) return fallback_white_tex;
         auto it = textures.find(handle);
@@ -258,6 +324,9 @@ MTLVertexFormat ToMtl(GpuVertexFormat f) {
         case GpuVertexFormat::UShort4N: return MTLVertexFormatUShort4Normalized;
         case GpuVertexFormat::Half2: return MTLVertexFormatHalf2;
         case GpuVertexFormat::Half4: return MTLVertexFormatHalf4;
+        case GpuVertexFormat::UByte4: return MTLVertexFormatUChar4;
+        case GpuVertexFormat::Short2: return MTLVertexFormatShort2;
+        case GpuVertexFormat::Short4: return MTLVertexFormatShort4;
         default: return MTLVertexFormatInvalid;
     }
 }
@@ -301,16 +370,6 @@ MTLCompareFunction ToMtlCompare(uint32_t f) {
         case 6: return MTLCompareFunctionNotEqual;
         case 7: return MTLCompareFunctionGreaterEqual;
         default: return MTLCompareFunctionAlways;
-    }
-}
-
-MTLSamplerAddressMode ToMtlAddress(uint32_t a) {
-    switch (a) {
-        case 2: return MTLSamplerAddressModeMirrorRepeat;
-        case 3: return MTLSamplerAddressModeClampToEdge;
-        case 4: return MTLSamplerAddressModeClampToEdge; // BORDER: clamps like the reference rasterizer (border colour pending)
-        case 5: return MTLSamplerAddressModeMirrorClampToEdge;
-        default: return MTLSamplerAddressModeRepeat;
     }
 }
 
@@ -490,6 +549,9 @@ void MetalBackend::Shutdown() {
         impl_->targets.clear();
         impl_->buffers.clear();
         impl_->pipelines.clear();
+        impl_->failed_pipelines.clear();
+        impl_->shaders.clear();
+        impl_->zero_stream = nil;
         impl_->depth_states.clear();
         impl_->samplers.clear();
         impl_->ff_vertex_fns.clear();
@@ -863,45 +925,161 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
     }
 }
 
+uint64_t MetalBackend::CreateShader(const uint32_t* tokens, size_t count, GpuShaderInfo* info) {
+    if (!impl_ || !impl_->device || !tokens || count < 2) return 0;
+    Impl& m = *impl_;
+    uint64_t handle = D3D9ShaderTranslator::HashBytecode(tokens, count);
+    if (handle == 0) handle = 1;
+    auto it = m.shaders.find(handle);
+    if (it == m.shaders.end()) {
+        @autoreleasepool {
+            GpuShaderEntry entry;
+            entry.info = D3D9ShaderTranslator().TranslateBytecode(tokens, count, "macky_main");
+            if (!entry.info.success) {
+                entry.failed = true;
+                std::cerr << "[macky-core] D3D9 " << (entry.info.profile.empty() ? "shader" : entry.info.profile) << " " << std::hex
+                          << handle << std::dec << " stays on the reference rasterizer: " << entry.info.error << "\n";
+            }
+            it = m.shaders.emplace(handle, std::move(entry)).first;
+            // Compile the all-float variant now: a shader that does not compile fails here, once.
+            if (!it->second.failed && !m.ShaderFunction(handle, it->second, 0, 0)) it->second.failed = true;
+        }
+    }
+    if (it->second.failed) return 0;
+    if (info) {
+        info->pixel = it->second.info.stage == ShaderStage::Pixel;
+        info->sampler_mask = it->second.info.sampler_mask;
+    }
+    return handle;
+}
+
+namespace {
+
+// Float constants as the shader reads them: the application's registers with the shader's own
+// `def` values over them (a def always wins, also under relative addressing).
+std::vector<float> ShaderConstants(const TranslatedShader& info, const float* app) {
+    const uint32_t n = std::max<uint32_t>(info.float_const_count, 1);
+    std::vector<float> out(static_cast<size_t>(n) * 4u, 0.0f);
+    if (app && info.float_const_count) std::memcpy(out.data(), app, static_cast<size_t>(info.float_const_count) * 16u);
+    for (const ShaderConstantDef& def : info.default_constants) {
+        if (def.reg_index < info.float_const_count) std::memcpy(&out[def.reg_index * 4u], def.value, 16);
+    }
+    return out;
+}
+
+void FillMisc(MslShaderMisc& misc, double vw, double vh, const int32_t* ints, const uint32_t* bools) {
+    std::memset(&misc, 0, sizeof(misc));
+    misc.viewport[0] = static_cast<float>(vw);
+    misc.viewport[1] = static_cast<float>(vh);
+    misc.viewport[2] = static_cast<float>(1.0 / vw);
+    misc.viewport[3] = static_cast<float>(1.0 / vh);
+    if (ints) std::memcpy(misc.i, ints, sizeof(misc.i));
+    if (bools) std::memcpy(misc.b, bools, sizeof(misc.b));
+}
+
+bool IsIntegerFormat(GpuVertexFormat f) {
+    return f == GpuVertexFormat::UByte4 || f == GpuVertexFormat::Short2 || f == GpuVertexFormat::Short4;
+}
+
+} // namespace
+
 bool MetalBackend::Draw(const GpuDrawDesc& d) {
     if (!impl_ || !impl_->device || !impl_->ff_fragment_fn) return false;
     auto tit = impl_->targets.find(d.target);
     if (tit == impl_->targets.end()) return false;
     if (d.count == 0) return true;
+    Impl& m = *impl_;
+
+    // ---- Programmable stages (handles from CreateShader; a failed shader never gets one)
+    GpuShaderEntry* vsh = nullptr;
+    GpuShaderEntry* psh = nullptr;
+    if (d.vertex_shader) {
+        auto it = m.shaders.find(d.vertex_shader);
+        if (it == m.shaders.end() || it->second.failed || it->second.info.stage != ShaderStage::Vertex) return false;
+        vsh = &it->second;
+    }
+    if (d.pixel_shader) {
+        auto it = m.shaders.find(d.pixel_shader);
+        if (it == m.shaders.end() || it->second.failed || it->second.info.stage != ShaderStage::Pixel) return false;
+        psh = &it->second;
+        // The fixed-function vertex stage writes tex0..tex3 only.
+        if (!vsh && (psh->info.texcoord_mask & ~0xFu)) return false;
+    }
+    if (vsh && d.pretransformed) return false; // POSITIONT skips the vertex shader: the caller drops it
+
     const GpuVertexAttribute& pos = d.attrs[kGpuAttrPosition];
-    if (pos.format == GpuVertexFormat::Invalid) return false;
-    const uint32_t stage_count = std::min<uint32_t>(d.stage_count, kGpuMaxStages);
+    if (!vsh && pos.format == GpuVertexFormat::Invalid) return false;
+    const uint32_t stage_count = psh ? 0u : std::min<uint32_t>(d.stage_count, kGpuMaxStages);
     for (uint32_t s = 0; s < stage_count; ++s) {
         if (d.stages[s].texture == d.target) return false; // sampling the target being drawn: feedback loop
     }
+    const uint32_t sampler_mask = psh ? psh->info.sampler_mask : 0u;
+    for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
+        if ((sampler_mask & (1u << s)) && d.samplers[s].texture == d.target) return false;
+    }
 
     @autoreleasepool {
-        Impl& m = *impl_;
         const uint32_t tw = tit->second.width, th = tit->second.height;
 
         // ---- Vertex layout + function constants (validated before any encoding)
-        uint32_t bits = d.pretransformed ? 1u : 0u;
-        for (uint32_t slot = 1; slot < kGpuAttrCount; ++slot) {
-            if (d.attrs[slot].format != GpuVertexFormat::Invalid) bits |= 1u << slot;
-        }
         bool stream_used[kGpuMaxStreams]{};
+        bool zero_used = false;
+        uint32_t uint_mask = 0, sint_mask = 0;
+        uint32_t bits = 0;
         MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
         std::string key;
-        Append(key, bits);
-        for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
-            const GpuVertexAttribute& a = d.attrs[slot];
-            if (a.format == GpuVertexFormat::Invalid) continue;
-            const MTLVertexFormat f = ToMtl(a.format);
-            if (f == MTLVertexFormatInvalid || a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
-            const GpuVertexStream& st = d.streams[a.stream];
-            if (!st.buffer && !st.data) return false;
-            if (st.stride & 3u) return false;
-            vd.attributes[slot].format = f;
-            vd.attributes[slot].offset = a.offset;
-            vd.attributes[slot].bufferIndex = a.stream;
-            stream_used[a.stream] = true;
-            Append(key, static_cast<uint32_t>(a.format) | (a.stream << 8));
-            Append(key, a.offset);
+        if (vsh) {
+            // Programmable: input vN reads the element with the usage / index its dcl names
+            // (D3D9 semantics matching); inputs no element provides read 0.
+            Append(key, 0x80000000u);
+            for (const ShaderInputDecl& in : vsh->info.inputs) {
+                const GpuVertexElement* el = nullptr;
+                for (uint32_t e = 0; e < std::min(d.element_count, kGpuMaxElements); ++e) {
+                    if (d.elements[e].usage == in.usage && d.elements[e].usage_index == in.usage_index) { el = &d.elements[e]; break; }
+                }
+                if (!el) {
+                    vd.attributes[in.reg].format = MTLVertexFormatFloat4;
+                    vd.attributes[in.reg].offset = 0;
+                    vd.attributes[in.reg].bufferIndex = kMslVsZeroStream;
+                    zero_used = true;
+                    Append(key, in.reg | 0xFF00u);
+                    continue;
+                }
+                const MTLVertexFormat f = ToMtl(el->format);
+                if (f == MTLVertexFormatInvalid || el->stream >= kGpuMaxStreams || (el->offset & 3u)) return false;
+                const GpuVertexStream& st = d.streams[el->stream];
+                if ((!st.buffer && !st.data) || (st.stride & 3u)) return false;
+                vd.attributes[in.reg].format = f;
+                vd.attributes[in.reg].offset = el->offset;
+                vd.attributes[in.reg].bufferIndex = el->stream;
+                stream_used[el->stream] = true;
+                if (el->format == GpuVertexFormat::UByte4) uint_mask |= 1u << in.reg;
+                else if (IsIntegerFormat(el->format)) sint_mask |= 1u << in.reg;
+                Append(key, in.reg | (static_cast<uint32_t>(el->format) << 8) | (el->stream << 16));
+                Append(key, el->offset);
+            }
+        } else {
+            bits = d.pretransformed ? 1u : 0u;
+            for (uint32_t slot = 1; slot < kGpuAttrCount; ++slot) {
+                if (d.attrs[slot].format != GpuVertexFormat::Invalid) bits |= 1u << slot;
+            }
+            Append(key, bits);
+            for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
+                const GpuVertexAttribute& a = d.attrs[slot];
+                if (a.format == GpuVertexFormat::Invalid) continue;
+                const MTLVertexFormat f = ToMtl(a.format);
+                // ff_vertex reads float attributes only.
+                if (f == MTLVertexFormatInvalid || IsIntegerFormat(a.format) || a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
+                const GpuVertexStream& st = d.streams[a.stream];
+                if (!st.buffer && !st.data) return false;
+                if (st.stride & 3u) return false;
+                vd.attributes[slot].format = f;
+                vd.attributes[slot].offset = a.offset;
+                vd.attributes[slot].bufferIndex = a.stream;
+                stream_used[a.stream] = true;
+                Append(key, static_cast<uint32_t>(a.format) | (a.stream << 8));
+                Append(key, a.offset);
+            }
         }
         for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
             if (!stream_used[s]) continue;
@@ -917,6 +1095,14 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             }
             Append(key, s | (stride << 8));
         }
+        if (zero_used) {
+            vd.layouts[kMslVsZeroStream].stepFunction = MTLVertexStepFunctionConstant;
+            vd.layouts[kMslVsZeroStream].stepRate = 0;
+            vd.layouts[kMslVsZeroStream].stride = 16;
+        }
+        // Shader identity (bytecode hashes) in the pipeline key.
+        Append(key, static_cast<uint32_t>(d.vertex_shader)); Append(key, static_cast<uint32_t>(d.vertex_shader >> 32));
+        Append(key, static_cast<uint32_t>(d.pixel_shader)); Append(key, static_cast<uint32_t>(d.pixel_shader >> 32));
 
         uint32_t src = d.src_blend, dst = d.dst_blend, src_a = d.src_blend_alpha, dst_a = d.dst_blend_alpha;
         ResolveBothBlend(src, dst);
@@ -930,34 +1116,42 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         }
         Append(key, d.write_mask & 0xFu);
 
-        // ---- Pipeline (cached by layout + blend + write mask)
+        // ---- Pipeline (cached by shaders + layout + blend + write mask)
         id<MTLRenderPipelineState> pipeline = nil;
         auto pit = m.pipelines.find(key);
         if (pit != m.pipelines.end()) {
             pipeline = pit->second;
         } else {
+            if (m.failed_pipelines.count(key)) return false;
             id<MTLFunction> vfn = nil;
-            auto fit = m.ff_vertex_fns.find(bits);
-            if (fit != m.ff_vertex_fns.end()) {
-                vfn = fit->second;
+            if (vsh) {
+                vfn = m.ShaderFunction(d.vertex_shader, *vsh, uint_mask, sint_mask);
+                if (!vfn) { m.failed_pipelines.insert(key); return false; }
             } else {
-                MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-                for (uint32_t i = 0; i < kGpuAttrCount; ++i) {
-                    bool v = (bits >> i) & 1u;
-                    [cv setConstantValue:&v type:MTLDataTypeBool atIndex:i];
+                auto fit = m.ff_vertex_fns.find(bits);
+                if (fit != m.ff_vertex_fns.end()) {
+                    vfn = fit->second;
+                } else {
+                    MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+                    for (uint32_t i = 0; i < kGpuAttrCount; ++i) {
+                        bool v = (bits >> i) & 1u;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:i];
+                    }
+                    NSError* error = nil;
+                    vfn = [m.library newFunctionWithName:@"ff_vertex" constantValues:cv error:&error];
+                    if (!vfn) {
+                        std::cerr << "[macky-core] ff_vertex specialization failed: "
+                                  << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                        return false;
+                    }
+                    m.ff_vertex_fns[bits] = vfn;
                 }
-                NSError* error = nil;
-                vfn = [m.library newFunctionWithName:@"ff_vertex" constantValues:cv error:&error];
-                if (!vfn) {
-                    std::cerr << "[macky-core] ff_vertex specialization failed: "
-                              << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
-                    return false;
-                }
-                m.ff_vertex_fns[bits] = vfn;
             }
+            id<MTLFunction> ffn = psh ? m.ShaderFunction(d.pixel_shader, *psh, 0, 0) : m.ff_fragment_fn;
+            if (!ffn) { m.failed_pipelines.insert(key); return false; }
             MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
             pd.vertexFunction = vfn;
-            pd.fragmentFunction = m.ff_fragment_fn;
+            pd.fragmentFunction = ffn;
             pd.vertexDescriptor = vd;
             pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
             MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
@@ -975,7 +1169,9 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             NSError* error = nil;
             pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
             if (!pipeline) {
-                std::cerr << "[macky-core] D3D9 FF pipeline failed: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                std::cerr << "[macky-core] D3D9 " << (vsh || psh ? "shader" : "FF") << " pipeline failed: "
+                          << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                if (vsh || psh) m.failed_pipelines.insert(key); // logged once; the fixed-function set is finite
                 return false;
             }
             m.pipelines[key] = pipeline;
@@ -993,27 +1189,6 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             ds.depthWriteEnabled = (dkey & 0x10u) ? YES : NO;
             depth_state = [m.device newDepthStencilStateWithDescriptor:ds];
             m.depth_states[dkey] = depth_state;
-        }
-
-        // ---- Samplers (cached by D3DSAMP address/filter)
-        id<MTLSamplerState> samplers[kGpuMaxStages];
-        for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
-            const GpuTextureStage& st = d.stages[s];
-            const uint32_t skey = (st.address_u & 0xFu) | ((st.address_v & 0xFu) << 4) | ((st.mag_filter & 0xFu) << 8) |
-                                  ((st.min_filter & 0xFu) << 12);
-            auto sit = m.samplers.find(skey);
-            if (sit != m.samplers.end()) {
-                samplers[s] = sit->second;
-                continue;
-            }
-            MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
-            // D3DTEXF_POINT = 1; LINEAR (2) and above (ANISOTROPIC, ...) filter linearly. Level 0 only.
-            sd.magFilter = st.mag_filter >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-            sd.minFilter = st.min_filter >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-            sd.sAddressMode = ToMtlAddress(st.address_u);
-            sd.tAddressMode = ToMtlAddress(st.address_v);
-            samplers[s] = [m.device newSamplerStateWithDescriptor:sd];
-            m.samplers[skey] = samplers[s];
         }
 
         // ---- Scissor (empty = nothing to draw)
@@ -1047,6 +1222,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             const GpuVertexStream& st = d.streams[s];
             if (st.buffer ? (!m.buffers.count(st.buffer) || (st.offset & 3u)) : (st.offset >= st.size)) return false;
         }
+        if (zero_used && !m.zero_stream) {
+            m.zero_stream = [m.device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            if (!m.zero_stream) return false;
+            std::memset(m.zero_stream.contents, 0, 16);
+        }
 
         id<MTLRenderCommandEncoder> enc = m.BeginPass(d.target);
         if (!enc) return false;
@@ -1065,6 +1245,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 [enc setVertexBuffer:buf offset:off atIndex:s];
             }
         }
+        if (zero_used) [enc setVertexBuffer:m.zero_stream offset:0 atIndex:kMslVsZeroStream];
         if (d.indexed) {
             const size_t need = static_cast<size_t>(d.count) * isz;
             if (!index_buf || (index_off & 3u)) {
@@ -1095,38 +1276,70 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         const Rgba bf = Unpack(d.blend_factor);
         [enc setBlendColorRed:bf.r green:bf.g blue:bf.b alpha:bf.a];
 
-        FFVertexUniformsCpu vu{};
-        std::memcpy(vu.wvp, d.wvp, sizeof(vu.wvp)); // row-major D3DMATRIX bytes = transposed float4x4 (row-vector maths)
-        vu.target_size[0] = static_cast<float>(tw); vu.target_size[1] = static_cast<float>(th);
-        vu.target_size[2] = 1.0f / static_cast<float>(tw); vu.target_size[3] = 1.0f / static_cast<float>(th);
-        vu.viewport_size[0] = static_cast<float>(vw); vu.viewport_size[1] = static_cast<float>(vh);
-        vu.viewport_size[2] = 1.0f / static_cast<float>(vw); vu.viewport_size[3] = 1.0f / static_cast<float>(vh);
-        StoreRgba(vu.default_diffuse, d.default_diffuse);
-        [enc setVertexBytes:&vu length:sizeof(vu) atIndex:20];
-
-        FFFragmentUniformsCpu fu{};
-        for (uint32_t s = 0; s < stage_count; ++s) {
-            const GpuTextureStage& st = d.stages[s];
-            fu.stages[s].color[0] = st.color_op; fu.stages[s].color[1] = st.color_arg1;
-            fu.stages[s].color[2] = st.color_arg2; fu.stages[s].color[3] = st.color_arg0;
-            fu.stages[s].alpha[0] = st.alpha_op; fu.stages[s].alpha[1] = st.alpha_arg1;
-            fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
-            fu.stages[s].misc[0] = st.result_arg;
-            fu.stages[s].misc[1] = st.texcoord_index;
-            fu.stages[s].misc[2] = st.texture ? 1u : 0u;
+        if (vsh) {
+            const std::vector<float> consts = ShaderConstants(vsh->info, d.vs_float);
+            id<MTLBuffer> cbuf = nil;
+            NSUInteger coff = 0;
+            if (!m.Transient(consts.data(), consts.size() * sizeof(float), &cbuf, &coff)) return false;
+            [enc setVertexBuffer:cbuf offset:coff atIndex:kMslVsConstBuffer];
+            MslShaderMisc misc;
+            FillMisc(misc, vw, vh, d.vs_int, d.vs_bool);
+            [enc setVertexBytes:&misc length:sizeof(misc) atIndex:kMslVsMiscBuffer];
+        } else {
+            FFVertexUniformsCpu vu{};
+            std::memcpy(vu.wvp, d.wvp, sizeof(vu.wvp)); // row-major D3DMATRIX bytes = transposed float4x4 (row-vector maths)
+            vu.target_size[0] = static_cast<float>(tw); vu.target_size[1] = static_cast<float>(th);
+            vu.target_size[2] = 1.0f / static_cast<float>(tw); vu.target_size[3] = 1.0f / static_cast<float>(th);
+            vu.viewport_size[0] = static_cast<float>(vw); vu.viewport_size[1] = static_cast<float>(vh);
+            vu.viewport_size[2] = 1.0f / static_cast<float>(vw); vu.viewport_size[3] = 1.0f / static_cast<float>(vh);
+            StoreRgba(vu.default_diffuse, d.default_diffuse);
+            [enc setVertexBytes:&vu length:sizeof(vu) atIndex:20];
         }
-        StoreRgba(fu.tfactor, d.texture_factor);
-        fu.alpha_test[0] = d.alpha_test ? 1u : 0u;
-        fu.alpha_test[1] = d.alpha_func;
-        fu.alpha_test[2] = d.alpha_ref & 0xFFu;
-        fu.alpha_test[3] = stage_count;
-        [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:20];
 
-        for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
-            const uint64_t th_handle = s < stage_count ? d.stages[s].texture : 0;
-            [enc setFragmentTexture:m.TextureFor(th_handle) atIndex:s];
-            [enc setFragmentSamplerState:samplers[s] atIndex:s];
-            m.MarkUse(th_handle);
+        if (psh) {
+            const std::vector<float> consts = ShaderConstants(psh->info, d.ps_float);
+            id<MTLBuffer> cbuf = nil;
+            NSUInteger coff = 0;
+            if (!m.Transient(consts.data(), consts.size() * sizeof(float), &cbuf, &coff)) return false;
+            [enc setFragmentBuffer:cbuf offset:coff atIndex:kMslPsConstBuffer];
+            MslShaderMisc misc;
+            FillMisc(misc, vw, vh, d.ps_int, d.ps_bool);
+            misc.alpha_test[0] = d.alpha_test ? 1u : 0u;
+            misc.alpha_test[1] = d.alpha_func;
+            misc.alpha_test[2] = d.alpha_ref & 0xFFu;
+            [enc setFragmentBytes:&misc length:sizeof(misc) atIndex:kMslPsMiscBuffer];
+            for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
+                if (!(sampler_mask & (1u << s))) continue;
+                const GpuSampler& smp = d.samplers[s];
+                [enc setFragmentTexture:m.TextureFor(smp.texture) atIndex:s];
+                [enc setFragmentSamplerState:m.SamplerFor(smp.address_u, smp.address_v, smp.mag_filter, smp.min_filter) atIndex:s];
+                m.MarkUse(smp.texture);
+            }
+        } else {
+            FFFragmentUniformsCpu fu{};
+            for (uint32_t s = 0; s < stage_count; ++s) {
+                const GpuTextureStage& st = d.stages[s];
+                fu.stages[s].color[0] = st.color_op; fu.stages[s].color[1] = st.color_arg1;
+                fu.stages[s].color[2] = st.color_arg2; fu.stages[s].color[3] = st.color_arg0;
+                fu.stages[s].alpha[0] = st.alpha_op; fu.stages[s].alpha[1] = st.alpha_arg1;
+                fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
+                fu.stages[s].misc[0] = st.result_arg;
+                fu.stages[s].misc[1] = st.texcoord_index;
+                fu.stages[s].misc[2] = st.texture ? 1u : 0u;
+            }
+            StoreRgba(fu.tfactor, d.texture_factor);
+            fu.alpha_test[0] = d.alpha_test ? 1u : 0u;
+            fu.alpha_test[1] = d.alpha_func;
+            fu.alpha_test[2] = d.alpha_ref & 0xFFu;
+            fu.alpha_test[3] = stage_count;
+            [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:20];
+            for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+                const GpuTextureStage& st = d.stages[s];
+                const uint64_t th_handle = s < stage_count ? st.texture : 0;
+                [enc setFragmentTexture:m.TextureFor(th_handle) atIndex:s];
+                [enc setFragmentSamplerState:m.SamplerFor(st.address_u, st.address_v, st.mag_filter, st.min_filter) atIndex:s];
+                m.MarkUse(th_handle);
+            }
         }
 
         const MTLPrimitiveType prim = ToMtlPrimitive(d.primitive);

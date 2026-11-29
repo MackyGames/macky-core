@@ -182,18 +182,21 @@ struct Bridge {
     std::chrono::steady_clock::time_point last_live_present{};
     std::unordered_map<uint32_t, softraster::Target> targets; // render target surface -> pixels
 
-    // Metal GPU path (Phase 2): fixed-function draws go straight to Metal offscreen targets;
-    // programmable shaders and unsupported states fall back to the reference rasterizer.
+    // Metal GPU path (Phase 2): fixed-function and programmable (VS / PS translated to MSL)
+    // draws go straight to Metal offscreen targets; shaders that do not translate and
+    // unsupported states fall back to the reference rasterizer.
     // Each GPU target keeps `targets[surface]` as its CPU mirror; the flags say which side is newer.
     struct GpuTex { uint64_t handle = 0, gen = 0; uint32_t w = 0, h = 0; GpuTextureFormat fmt = GpuTextureFormat::BGRA8; };
     struct GpuBuf { uint64_t handle = 0, gen = 0; size_t size = 0; };
     struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false; };
+    struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0; }; // handle 0: not translatable
     std::unique_ptr<MetalBackend> gpu;
     bool dump_gpu = false;  // MACKY_DUMP_GPU: dump frames come from the GPU instead of the reference rasterizer
     bool frame_cpu = false; // this frame is drawn by the reference rasterizer (a dump frame)
     std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture object -> level 0
     std::unordered_map<uint32_t, GpuBuf> gpu_buffers;   // vertex / index buffer object
     std::unordered_map<uint32_t, GpuTarget> gpu_targets; // render target surface
+    std::unordered_map<uint32_t, GpuShader> gpu_shaders; // vertex / pixel shader object
     std::unordered_set<uint32_t> cpu_frame_targets;      // fell back this frame: CPU until Present
     uint64_t gpu_draws = 0, cpu_draws = 0, gpu_fallbacks = 0;
 
@@ -203,6 +206,7 @@ struct Bridge {
         if (auto it = gpu_textures.find(obj); it != gpu_textures.end()) { gpu->DestroyTexture2D(it->second.handle); gpu_textures.erase(it); }
         if (auto it = gpu_buffers.find(obj); it != gpu_buffers.end()) { gpu->DestroyBuffer(it->second.handle); gpu_buffers.erase(it); }
         if (auto it = gpu_targets.find(obj); it != gpu_targets.end()) { gpu->DestroyRenderTarget(it->second.handle); gpu_targets.erase(it); }
+        gpu_shaders.erase(obj); // the backend keeps the compiled bytecode (shared by identical shaders)
         cpu_frame_targets.erase(obj);
     }
 
@@ -1012,9 +1016,10 @@ void WriteBackTarget(Bridge& b, uint32_t surface, const softraster::Target& t) {
 
 // ---- Metal GPU path (Phase 2) --------------------------------------------------------------
 //
-// Fixed-function draws are translated once into a GpuDrawDesc and recorded on Metal offscreen
-// targets every frame. The reference rasterizer still draws what the GPU path cannot express
-// (vertex/pixel shaders, stencil, wireframe, points) on capture frames, and every draw of a
+// Draws are translated once into a GpuDrawDesc and recorded on Metal offscreen targets every
+// frame: fixed function, and vertex / pixel shaders translated to MSL (D3D9ShaderTranslator,
+// compiled once per bytecode). The reference rasterizer still draws what the GPU path cannot
+// express (shaders that do not translate, stencil, wireframe, points) on capture frames, and every draw of a
 // MACKY_DUMP_FRAMES frame (unless MACKY_DUMP_GPU). Pixels move between both sides only when a
 // side that is behind needs them (ReadRenderTarget / WriteRenderTarget).
 
@@ -1172,6 +1177,9 @@ GpuVertexFormat GpuFormatFromDecl(uint32_t type) {
         case 2: return GpuVertexFormat::Float3;
         case 3: return GpuVertexFormat::Float4;
         case 4: return GpuVertexFormat::ColorBGRA8;
+        case 5: return GpuVertexFormat::UByte4;
+        case 6: return GpuVertexFormat::Short2;
+        case 7: return GpuVertexFormat::Short4;
         case 8: return GpuVertexFormat::UByte4N;
         case 9: return GpuVertexFormat::Short2N;
         case 10: return GpuVertexFormat::Short4N;
@@ -1179,7 +1187,7 @@ GpuVertexFormat GpuFormatFromDecl(uint32_t type) {
         case 12: return GpuVertexFormat::UShort4N;
         case 15: return GpuVertexFormat::Half2;
         case 16: return GpuVertexFormat::Half4;
-        default: return GpuVertexFormat::Invalid; // UBYTE4 / SHORT2 / SHORT4 (integer), UDEC3, DEC3N
+        default: return GpuVertexFormat::Invalid; // UDEC3, DEC3N
     }
 }
 
@@ -1230,12 +1238,51 @@ void MatMul4(const float* a, const float* m, float* out) { // row-major: out = a
         }
 }
 
+std::vector<uint32_t> Tokens(Bridge& b, uint32_t shader);
+
+// The shader object translated and compiled for Metal, once per object (nullptr: it stays on
+// the reference rasterizer; the backend logs why once per bytecode).
+const Bridge::GpuShader* GpuShaderFor(Bridge& b, uint32_t obj) {
+    auto it = b.gpu_shaders.find(obj);
+    if (it == b.gpu_shaders.end()) {
+        Bridge::GpuShader sh;
+        const std::vector<uint32_t> tokens = Tokens(b, obj);
+        GpuShaderInfo info;
+        if (!tokens.empty()) sh.handle = b.gpu->CreateShader(tokens.data(), tokens.size(), &info);
+        sh.sampler_mask = info.sampler_mask;
+        it = b.gpu_shaders.emplace(obj, sh).first;
+    }
+    return it->second.handle ? &it->second : nullptr;
+}
+
 // Translates the current draw into `g`. Returns the reason it cannot run on the GPU, or nullptr.
 // kind: 0 DP, 1 DIP, 2 DPUP, 3 DIPUP (args as the method got them).
 const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g, std::vector<std::vector<uint8_t>>& keep,
                          std::vector<uint32_t>& fan) {
     DeviceState& d = b.dev;
-    if (d.vs || d.ps) return "programmable shader";
+    const std::vector<VertexElement> elements = CurrentElements(b);
+    // POSITIONT vertices skip the vertex shader (as the reference rasterizer draws them).
+    bool pretransformed = false;
+    for (const VertexElement& e : elements) pretransformed |= e.usage == 9;
+    const bool prog_vs = d.vs && !pretransformed;
+    if (prog_vs) {
+        const Bridge::GpuShader* sh = GpuShaderFor(b, d.vs);
+        if (!sh) return "vertex shader not translatable";
+        g.vertex_shader = sh->handle;
+        g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b;
+    }
+    if (d.ps) {
+        const Bridge::GpuShader* sh = GpuShaderFor(b, d.ps);
+        if (!sh) return "pixel shader not translatable";
+        g.pixel_shader = sh->handle;
+        g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b;
+        for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
+            if (!(sh->sampler_mask & (1u << s))) continue;
+            GpuSampler& smp = g.samplers[s];
+            smp.address_u = d.sampler[s][1]; smp.address_v = d.sampler[s][2];
+            smp.mag_filter = d.sampler[s][5]; smp.min_filter = d.sampler[s][6];
+        }
+    }
     if (RsOr(d, 52, 0)) return "stencil";                 // D3DRS_STENCILENABLE
     if (RsOr(d, 8, 3) != 3) return "fill mode";           // D3DRS_FILLMODE != SOLID
     const uint32_t type = a[1];
@@ -1247,9 +1294,10 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         default: return "points";
     }
 
-    // ---- Texture stages (stops at the first COLOROP DISABLE, like the reference rasterizer)
+    // ---- Texture stages (stops at the first COLOROP DISABLE, like the reference rasterizer);
+    // a pixel shader replaces them.
     uint32_t stages = 0;
-    while (stages < 8 && d.tss[stages][1] > 1u) ++stages;
+    while (!d.ps && stages < 8 && d.tss[stages][1] > 1u) ++stages;
     if (stages > kGpuMaxStages) return "more than 4 texture stages";
     g.stage_count = stages;
     for (uint32_t s = 0; s < stages; ++s) {
@@ -1264,8 +1312,16 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         st.mag_filter = d.sampler[s][5]; st.min_filter = d.sampler[s][6];
     }
 
-    // ---- Vertex layout
-    for (const VertexElement& e : CurrentElements(b)) {
+    // ---- Vertex layout: the whole declaration for a vertex shader, FF attribute slots otherwise
+    for (const VertexElement& e : elements) {
+        if (prog_vs) {
+            const GpuVertexFormat f = GpuFormatFromDecl(e.type);
+            if (f == GpuVertexFormat::Invalid) return "vertex element type";
+            if (e.stream >= kGpuMaxStreams) return "vertex stream";
+            if (g.element_count >= kGpuMaxElements) return "vertex declaration size";
+            g.elements[g.element_count++] = {f, e.stream, e.offset, e.usage, e.index};
+            continue;
+        }
         int slot = -1;
         if ((e.usage == 0 || e.usage == 9) && e.index == 0) { slot = kGpuAttrPosition; if (e.usage == 9) g.pretransformed = true; }
         else if (e.usage == 10 && e.index < 2) slot = static_cast<int>(kGpuAttrColor0 + e.index);
@@ -1276,11 +1332,12 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         if (e.stream >= kGpuMaxStreams) return "vertex stream";
         g.attrs[slot] = {f, e.stream, e.offset};
     }
-    if (g.attrs[kGpuAttrPosition].format == GpuVertexFormat::Invalid) return "no position";
+    if (!prog_vs && g.attrs[kGpuAttrPosition].format == GpuVertexFormat::Invalid) return "no position";
 
     // ---- Streams, indices, range
     auto stream_used = [&](uint32_t s) {
         for (const GpuVertexAttribute& at : g.attrs) if (at.format != GpuVertexFormat::Invalid && at.stream == s) return true;
+        for (uint32_t e = 0; e < g.element_count; ++e) if (g.elements[e].stream == s) return true;
         return false;
     };
     const uint8_t* idx_src = nullptr; // index bytes for fan expansion
@@ -1405,6 +1462,11 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
         } else {
             g.target = t->handle;
             for (uint32_t s = 0; s < g.stage_count; ++s) g.stages[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+            if (g.pixel_shader) {
+                const uint32_t mask = b.gpu_shaders[b.dev.ps].sampler_mask;
+                for (uint32_t s = 0; s < kGpuMaxSamplers; ++s)
+                    if (mask & (1u << s)) g.samplers[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+            }
             if (g.count == 0) return true;
             if (b.gpu->Draw(g)) {
                 t->gpu_newer = true;

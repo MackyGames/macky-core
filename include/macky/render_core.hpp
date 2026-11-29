@@ -23,6 +23,9 @@ enum class GpuVertexFormat : uint8_t {
     UByte4N,    // D3DDECLTYPE_UBYTE4N
     Short2N, Short4N, UShort2N, UShort4N,
     Half2, Half4,
+    // Integer formats: only programmable vertex shaders read them (as float values, no normalization).
+    UByte4,   // D3DDECLTYPE_UBYTE4
+    Short2, Short4, // D3DDECLTYPE_SHORT2 / SHORT4
 };
 
 // Fixed-function attribute slots (FF vertex shader in basic.metal).
@@ -50,6 +53,27 @@ struct GpuVertexAttribute {
     GpuVertexFormat format = GpuVertexFormat::Invalid; // Invalid = absent
     uint32_t stream = 0;
     uint32_t offset = 0;
+};
+
+// One D3DVERTEXELEMENT9 (programmable vertex shaders bind inputs by usage / usage index).
+struct GpuVertexElement {
+    GpuVertexFormat format = GpuVertexFormat::Invalid;
+    uint32_t stream = 0, offset = 0;
+    uint32_t usage = 0, usage_index = 0; // D3DDECLUSAGE, UsageIndex
+};
+constexpr uint32_t kGpuMaxElements = 32;
+constexpr uint32_t kGpuMaxSamplers = 16;
+
+// A pixel shader sampler sN: texture and D3DSAMP_* state.
+struct GpuSampler {
+    uint64_t texture = 0; // 0 = samples white
+    uint32_t address_u = 1, address_v = 1, mag_filter = 1, min_filter = 1;
+};
+
+// What a compiled shader reads (CreateShader).
+struct GpuShaderInfo {
+    bool pixel = false;
+    uint32_t sampler_mask = 0; // pixel shader: samplers s# it samples
 };
 
 struct GpuVertexStream {
@@ -106,6 +130,22 @@ struct GpuDrawDesc {
     uint32_t texture_factor = 0xFFFFFFFFu;
     GpuTextureStage stages[kGpuMaxStages];
     uint32_t stage_count = 0;    // stages before the first D3DTOP_DISABLE
+
+    // ---- Programmable shaders (CreateShader handles; 0 = fixed function for that stage).
+    // A programmable vertex shader reads `elements` (the declaration or FVF) instead of
+    // `attrs`; its float constants are vs_float[0..255] (float4), integer vs_int[16][4],
+    // boolean vs_bool[16]. A programmable pixel shader samples `samplers` and reads ps_*
+    // (ps_float: 224 float4). Constant arrays are read during Draw only.
+    uint64_t vertex_shader = 0, pixel_shader = 0;
+    GpuVertexElement elements[kGpuMaxElements];
+    uint32_t element_count = 0;
+    GpuSampler samplers[kGpuMaxSamplers];
+    const float* vs_float = nullptr;
+    const int32_t* vs_int = nullptr;
+    const uint32_t* vs_bool = nullptr;
+    const float* ps_float = nullptr;
+    const int32_t* ps_int = nullptr;
+    const uint32_t* ps_bool = nullptr;
 };
 
 /**
@@ -154,6 +194,10 @@ public:
     // D3D9 Clear: flags D3DCLEAR_TARGET (1) / ZBUFFER (2); rects (left, top, right, bottom)
     // in pixels, none = whole target. Colour is 0xAARRGGBB.
     void ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects, uint32_t rect_count);
+    // D3D9 shader bytecode (the CreateVertexShader / CreatePixelShader tokens) translated to
+    // MSL and compiled once per unique bytecode (shared handle). 0 = it cannot run on the GPU
+    // (logged once per bytecode): draws that use it fall back.
+    uint64_t CreateShader(const uint32_t* tokens, size_t count, GpuShaderInfo* info = nullptr);
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);
     // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB; depth optional).

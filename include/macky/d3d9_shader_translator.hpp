@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -17,6 +18,13 @@ struct ShaderConstantDef {
     float value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
+// A vertex shader input register and the D3DDECLUSAGE / usage index its dcl gave it.
+struct ShaderInputDecl {
+    uint32_t reg = 0;
+    uint32_t usage = 0;
+    uint32_t usage_index = 0;
+};
+
 struct TranslatedShader {
     bool success = false;
     ShaderStage stage = ShaderStage::Unknown;
@@ -26,15 +34,58 @@ struct TranslatedShader {
     std::string msl_source;
     std::vector<ShaderConstantDef> default_constants;
     std::string error;
+
+    // Filled by TranslateBytecode (the interface the Metal backend binds).
+    uint32_t version = 0;                // version token (0xFFFE0101 vs_1_1, 0xFFFF0200 ps_2_0, ...)
+    std::vector<ShaderInputDecl> inputs; // vertex shader: v# -> vertex element semantics
+    uint32_t sampler_mask = 0;           // pixel shader: samplers s# it reads
+    uint32_t texcoord_mask = 0;          // pixel shader: interpolated tex0..tex7 it reads
+    uint32_t float_const_count = 0;      // c registers to upload (whole file when relatively addressed)
+    bool writes_depth = false;           // pixel shader writes oDepth
 };
 
+// ---- MSL interface of TranslateBytecode ---------------------------------------------------
+//
+// Vertex function: `[[stage_in]]` attribute N = input register vN; float constants
+// `constant float4* c [[buffer(kMslVsConstBuffer)]]`, MslShaderMisc at kMslVsMiscBuffer.
+// Vertex buffers 0..15 are the D3D9 streams; kMslVsZeroStream feeds inputs no element provides.
+// Input N is a float4 attribute unless the library is compiled with MACKY_V<N>_UINT /
+// MACKY_V<N>_SINT defined (integer vertex formats: D3DDECLTYPE_UBYTE4, SHORT2, SHORT4).
+// Output: position, color0, color1, tex0..tex7 (same member names as the fixed-function
+// varyings, so either stage can be paired with the fixed-function other one).
+// Fragment function: constants at kMslPsConstBuffer, MslShaderMisc at kMslPsMiscBuffer,
+// sampler sN = texture(N) + sampler(N).
+constexpr uint32_t kMslVsConstBuffer = 16;
+constexpr uint32_t kMslVsMiscBuffer = 17;
+constexpr uint32_t kMslVsZeroStream = 18;
+constexpr uint32_t kMslPsConstBuffer = 0;
+constexpr uint32_t kMslPsMiscBuffer = 1;
+constexpr uint32_t kMslVsFloatConsts = 256; // D3D9 vs_2_0+ float registers
+constexpr uint32_t kMslPsFloatConsts = 224; // ps_3_0 float registers
+
+// Mirrors `MackyMisc` in the generated MSL.
+struct MslShaderMisc {
+    float viewport[4];      // viewport w, h, 1/w, 1/h (vertex: D3D9 half-pixel offset)
+    int32_t i[16][4];       // integer constants i0..i15 (loop / rep)
+    uint32_t b[16];         // boolean constants b0..b15 (if)
+    uint32_t alpha_test[4]; // pixel: enable, D3DCMPFUNC, reference 0..255, -
+};
+static_assert(sizeof(MslShaderMisc) == 352, "MslShaderMisc must match MackyMisc in the MSL");
+
 /**
- * Translates D3D9 Shader Assembly (vs_1_1..vs_3_0, ps_2_0..ps_3_0) into Metal Shading Language (MSL).
+ * Translates D3D9 shaders into Metal Shading Language (MSL): shader assembly text
+ * (TranslateAsm, offline tooling) or the bytecode the game hands to CreateVertexShader /
+ * CreatePixelShader (TranslateBytecode: vs_1_1..vs_3_0, ps_1_1..ps_3_0).
  */
 class D3D9ShaderTranslator {
 public:
     static uint64_t HashSource(const std::string& source);
+    static uint64_t HashBytecode(const uint32_t* tokens, size_t count);
     TranslatedShader TranslateAsm(const std::string& d3d9_asm, const std::string& entry_name = "shader_main") const;
+    // `count` tokens (the stream may end earlier, at D3DSIO_END). Anything the GPU path does
+    // not express yet (ps_1_x bump/matrix texture ops, predicates, subroutines, vertex
+    // texture fetch, non-2D samplers) fails with `error` set: the caller falls back.
+    TranslatedShader TranslateBytecode(const uint32_t* tokens, size_t count, const std::string& entry_name) const;
 };
 
 } // namespace macky
