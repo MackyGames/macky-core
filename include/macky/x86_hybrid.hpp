@@ -230,7 +230,7 @@ public:
     // entries. Call after LoadPe: the module must match this ABI and the loaded exe's code.
     // The module stays loaded until the executor is destroyed.
     bool LoadLiftedModule(const std::string& dylib_path, std::string& error_out);
-    void ClearLiftedFunctions() { lifted_fns_.clear(); }
+    void ClearLiftedFunctions() { lifted_fns_.clear(); lifted_bits_.clear(); }
     size_t LiftedFunctionCount() const { return lifted_fns_.size(); }
     struct LiftedStats {
         uint64_t native_calls = 0;    // lifted functions entered from the interpreter
@@ -238,8 +238,8 @@ public:
         uint64_t import_calls = 0;    // s.import_call: imports dispatched to the shims
     };
     const LiftedStats& GetLiftedStats() const { return lifted_stats_; } // since the last RunFromEntry
-    // Registers, flags, x87 and SSE between the interpreter and lifted code. MMX is not
-    // modelled by lifted code (it stays in cpu); MXCSR is not modelled by the interpreter.
+    // Registers, flags, x87, MMX and SSE between the interpreter and lifted code. MXCSR is not
+    // modelled by the interpreter.
     static void SyncToLifted(const HybridCpuState& cpu, macky_lifted::X86State& s);
     static void SyncFromLifted(const macky_lifted::X86State& s, HybridCpuState& cpu);
     // Points s at this executor: flat guest memory, fs: base and the interp / import_call hooks.
@@ -256,6 +256,11 @@ private:
     // Interprets from cpu.eip until EIP == stop (a fresh return sentinel); returns the steps run.
     uint64_t RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop);
     uint32_t NextNativeReturnSentinel() const;
+    // s.import_call body: runs the trampoline's import for lifted code (return address on the
+    // guest stack). as_interp_step: reached through s.interp, so count the step the nested
+    // interpreter would have spent on the trampoline (and on each blocked retry).
+    void CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, const std::string& import,
+                                  const char* name, bool as_interp_step);
     // The current thread is blocked in an import while its lifted frames sit on the host stack,
     // so the scheduler cannot switch away from it. Every other runnable thread gets one
     // interpreted slice (no lifted code, so it stops on an instruction boundary), then the caller
@@ -382,6 +387,14 @@ private:
     std::atomic<bool> stop_requested_{false};
 
     std::unordered_map<uint32_t, LiftedCallFn> lifted_fns_;
+    // One bit per VA from lifted_lo_, set where lifted_fns_ has an entry (RegisterLiftedFunctions).
+    uint32_t lifted_lo_ = 0;
+    std::vector<uint64_t> lifted_bits_;
+    bool MaybeLiftedEntry(uint32_t va) const {
+        const uint32_t off = va - lifted_lo_;
+        const size_t word = off >> 6;
+        return word < lifted_bits_.size() && ((lifted_bits_[word] >> (off & 63u)) & 1u) != 0;
+    }
     std::vector<void*> lifted_modules_; // dlopen handles
     struct LiftedFrame {
         HybridCpuState* cpu = nullptr; // interpreter registers, scratch while native code runs

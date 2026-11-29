@@ -91,129 +91,9 @@ struct LiftedUnwind {
 };
 
 
-// ---- MMX packed integer ops (0F xx without prefix). a = destination mm, b = source. ----
-namespace mmx {
-template <typename T> void Load(uint64_t v, T (&o)[8 / sizeof(T)]) { std::memcpy(o, &v, 8); }
-template <typename T> uint64_t Store(const T (&o)[8 / sizeof(T)]) { uint64_t v = 0; std::memcpy(&v, o, 8); return v; }
-template <typename T, typename F> uint64_t Lanes(uint64_t a, uint64_t b, F f) {
-    T x[8 / sizeof(T)], y[8 / sizeof(T)];
-    Load(a, x); Load(b, y);
-    for (size_t i = 0; i < 8 / sizeof(T); ++i) x[i] = static_cast<T>(f(x[i], y[i]));
-    return Store(x);
-}
-template <typename T> T Sat(int64_t v) {
-    if (v < static_cast<int64_t>(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
-    if (v > static_cast<int64_t>(std::numeric_limits<T>::max())) return std::numeric_limits<T>::max();
-    return static_cast<T>(v);
-}
-// Interleave the low (hi=false) or high halves of a and b, lanes of type T.
-template <typename T> uint64_t Unpack(uint64_t a, uint64_t b, bool hi) {
-    constexpr size_t n = 8 / sizeof(T);
-    T x[n], y[n], o[n];
-    Load(a, x); Load(b, y);
-    const size_t base = hi ? n / 2 : 0;
-    for (size_t i = 0; i < n / 2; ++i) { o[2 * i] = x[base + i]; o[2 * i + 1] = y[base + i]; }
-    return Store(o);
-}
-// Narrow a's lanes then b's lanes from S to D with saturation.
-template <typename S, typename D> uint64_t Pack(uint64_t a, uint64_t b) {
-    constexpr size_t n = 8 / sizeof(S);
-    S x[n], y[n];
-    D o[2 * n];
-    Load(a, x); Load(b, y);
-    for (size_t i = 0; i < n; ++i) { o[i] = Sat<D>(x[i]); o[n + i] = Sat<D>(y[i]); }
-    uint64_t v = 0; std::memcpy(&v, o, 8); return v;
-}
-template <typename T> uint64_t ShiftLeft(uint64_t a, uint64_t cnt) {
-    constexpr unsigned bits = sizeof(T) * 8;
-    if (cnt >= bits) return 0;
-    return Lanes<T>(a, 0, [&](T x, T) { return static_cast<T>(x << cnt); });
-}
-template <typename T> uint64_t ShiftRightLogical(uint64_t a, uint64_t cnt) {
-    constexpr unsigned bits = sizeof(T) * 8;
-    if (cnt >= bits) return 0;
-    return Lanes<T>(a, 0, [&](T x, T) { return static_cast<T>(x >> cnt); });
-}
-template <typename T> uint64_t ShiftRightArith(uint64_t a, uint64_t cnt) {
-    using S = std::make_signed_t<T>;
-    constexpr unsigned bits = sizeof(T) * 8;
-    const unsigned c = cnt >= bits ? bits - 1 : static_cast<unsigned>(cnt);
-    return Lanes<S>(a, 0, [&](S x, S) { return static_cast<S>(x >> c); });
-}
-
-// Two-operand ops. Returns false for an opcode that is not one of them.
-inline bool Binary(uint8_t op, uint64_t a, uint64_t b, uint64_t& out) {
-    switch (op) {
-    case 0x60: out = Unpack<uint8_t>(a, b, false); return true;   // punpcklbw
-    case 0x61: out = Unpack<uint16_t>(a, b, false); return true;  // punpcklwd
-    case 0x62: out = Unpack<uint32_t>(a, b, false); return true;  // punpckldq
-    case 0x63: out = Pack<int16_t, int8_t>(a, b); return true;    // packsswb
-    case 0x64: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return x > y ? -1 : 0; }); return true;    // pcmpgtb
-    case 0x65: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return x > y ? -1 : 0; }); return true; // pcmpgtw
-    case 0x66: out = Lanes<int32_t>(a, b, [](int32_t x, int32_t y) { return x > y ? -1 : 0; }); return true; // pcmpgtd
-    case 0x67: out = Pack<int16_t, uint8_t>(a, b); return true;   // packuswb
-    case 0x68: out = Unpack<uint8_t>(a, b, true); return true;    // punpckhbw
-    case 0x69: out = Unpack<uint16_t>(a, b, true); return true;   // punpckhwd
-    case 0x6A: out = Unpack<uint32_t>(a, b, true); return true;   // punpckhdq
-    case 0x6B: out = Pack<int32_t, int16_t>(a, b); return true;   // packssdw
-    case 0x74: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x == y ? 0xFF : 0; }); return true;        // pcmpeqb
-    case 0x75: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x == y ? 0xFFFF : 0; }); return true;   // pcmpeqw
-    case 0x76: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x == y ? 0xFFFFFFFFu : 0u; }); return true; // pcmpeqd
-    case 0xD1: out = ShiftRightLogical<uint16_t>(a, b); return true; // psrlw
-    case 0xD2: out = ShiftRightLogical<uint32_t>(a, b); return true; // psrld
-    case 0xD3: out = ShiftRightLogical<uint64_t>(a, b); return true; // psrlq
-    case 0xD4: out = a + b; return true;                              // paddq
-    case 0xD5: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return static_cast<int16_t>(x * y); }); return true; // pmullw
-    case 0xD8: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return Sat<uint8_t>(int64_t(x) - y); }); return true;   // psubusb
-    case 0xD9: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return Sat<uint16_t>(int64_t(x) - y); }); return true; // psubusw
-    case 0xDA: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return std::min(x, y); }); return true; // pminub
-    case 0xDB: out = a & b; return true;                                                                      // pand
-    case 0xDC: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return Sat<uint8_t>(int64_t(x) + y); }); return true;   // paddusb
-    case 0xDD: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return Sat<uint16_t>(int64_t(x) + y); }); return true; // paddusw
-    case 0xDE: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return std::max(x, y); }); return true; // pmaxub
-    case 0xDF: out = ~a & b; return true;                                                                     // pandn
-    case 0xE0: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return (unsigned(x) + y + 1) >> 1; }); return true;  // pavgb
-    case 0xE1: out = ShiftRightArith<uint16_t>(a, b); return true; // psraw
-    case 0xE2: out = ShiftRightArith<uint32_t>(a, b); return true; // psrad
-    case 0xE3: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return (unsigned(x) + y + 1) >> 1; }); return true; // pavgw
-    case 0xE4: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return (uint32_t(x) * y) >> 16; }); return true;   // pmulhuw
-    case 0xE5: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return static_cast<int16_t>((int32_t(x) * y) >> 16); }); return true; // pmulhw
-    case 0xE8: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return Sat<int8_t>(int64_t(x) - y); }); return true;    // psubsb
-    case 0xE9: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return Sat<int16_t>(int64_t(x) - y); }); return true; // psubsw
-    case 0xEA: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return std::min(x, y); }); return true; // pminsw
-    case 0xEB: out = a | b; return true;                                                                      // por
-    case 0xEC: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return Sat<int8_t>(int64_t(x) + y); }); return true;    // paddsb
-    case 0xED: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return Sat<int16_t>(int64_t(x) + y); }); return true; // paddsw
-    case 0xEE: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return std::max(x, y); }); return true; // pmaxsw
-    case 0xEF: out = a ^ b; return true;                                                                      // pxor
-    case 0xF1: out = ShiftLeft<uint16_t>(a, b); return true; // psllw
-    case 0xF2: out = ShiftLeft<uint32_t>(a, b); return true; // pslld
-    case 0xF3: out = ShiftLeft<uint64_t>(a, b); return true; // psllq
-    case 0xF4: out = uint64_t(uint32_t(a)) * uint32_t(b); return true; // pmuludq
-    case 0xF5: { // pmaddwd
-        int16_t x[4], y[4]; int32_t o[2];
-        Load(a, x); Load(b, y);
-        o[0] = int32_t(x[0]) * y[0] + int32_t(x[1]) * y[1];
-        o[1] = int32_t(x[2]) * y[2] + int32_t(x[3]) * y[3];
-        out = Store(o); return true;
-    }
-    case 0xF6: { // psadbw
-        uint8_t x[8], y[8]; Load(a, x); Load(b, y);
-        uint32_t sum = 0;
-        for (int i = 0; i < 8; ++i) sum += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i];
-        out = sum; return true;
-    }
-    case 0xF8: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x - y; }); return true;   // psubb
-    case 0xF9: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x - y; }); return true; // psubw
-    case 0xFA: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x - y; }); return true; // psubd
-    case 0xFB: out = a - b; return true;                                                               // psubq
-    case 0xFC: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x + y; }); return true;   // paddb
-    case 0xFD: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x + y; }); return true; // paddw
-    case 0xFE: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x + y; }); return true; // paddd
-    default: return false;
-    }
-}
-} // namespace mmx
+// MMX packed integer ops live in the lifted runtime prelude (macky_lifted::mmx), so the
+// interpreter and lifted ARM64 code share one implementation.
+namespace mmx = macky_lifted::mmx;
 
 // PF: set when the low byte of a result has an even number of 1 bits.
 // SSE arithmetic with x86 NaN rules: a NaN operand propagates (first source first, quieted);
@@ -870,6 +750,7 @@ struct SamplingProfiler {
     std::unordered_map<std::string, uint64_t> imports;  // import name -> calls (every call, not sampled)
     std::unordered_map<uint64_t, uint64_t> by_eip;      // (tid << 32 | eip) -> samples
     std::unordered_map<std::string, uint64_t> by_chain; // "tid eip <- ret <- ret ..." -> samples
+    std::unordered_map<uint32_t, uint64_t> handoffs;    // s.interp target -> calls (every call)
     ~SamplingProfiler() {
         if (!on || (total == 0 && imports.empty())) return;
         auto top = [](const auto& m, size_t n) {
@@ -881,6 +762,8 @@ struct SamplingProfiler {
         std::fprintf(stderr, "[profile] %llu samples\n", static_cast<unsigned long long>(total));
         for (const auto& [k, c] : top(imports, 60))
             std::fprintf(stderr, "[profile] import %-32s %llu calls\n", k.c_str(), static_cast<unsigned long long>(c));
+        for (const auto& [k, c] : top(handoffs, 30))
+            std::fprintf(stderr, "[profile] s.interp 0x%08x %llu calls\n", k, static_cast<unsigned long long>(c));
         for (const auto& [k, c] : top(by_tid, 16))
             std::fprintf(stderr, "[profile] %5.1f%% tid=%u (thread total)\n", 100.0 * c / total, static_cast<uint32_t>(k));
         for (const auto& [k, c] : top(by_eip, 30))
@@ -1155,6 +1038,13 @@ uint32_t X86HybridExecutor::CurrentThreadId() const {
 void X86HybridExecutor::RegisterLiftedFunctions(LiftedCallFn call, const std::vector<uint32_t>& entries) {
     if (!call) return;
     for (uint32_t va : entries) lifted_fns_[va] = call;
+    // Bitmap over [min, max] of every registered VA: RunLoop tests one bit per interpreted
+    // instruction and only hashes into lifted_fns_ when it is set (function entries).
+    uint32_t lo = UINT32_MAX, hi = 0;
+    for (const auto& [va, fn] : lifted_fns_) { lo = std::min(lo, va); hi = std::max(hi, va); }
+    lifted_lo_ = lo;
+    lifted_bits_.assign(lifted_fns_.empty() ? 0 : ((hi - lo) >> 6) + 1u, 0);
+    for (const auto& [va, fn] : lifted_fns_) lifted_bits_[(va - lo) >> 6] |= 1ull << ((va - lo) & 63u);
 }
 
 X86HybridExecutor::~X86HybridExecutor() {
@@ -1219,6 +1109,8 @@ void X86HybridExecutor::SyncToLifted(const HybridCpuState& cpu, macky_lifted::X8
     s.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x3800u); // TOP lives in s.top
     static_assert(sizeof(macky_lifted::X86State::xmm) == sizeof(HybridCpuState::xmm), "XMM layout");
     std::memcpy(s.xmm, cpu.xmm, sizeof(s.xmm));
+    static_assert(sizeof(macky_lifted::X86State::mm) == sizeof(HybridCpuState::mm), "MMX layout");
+    std::memcpy(s.mm, cpu.mm, sizeof(s.mm));
 }
 
 void X86HybridExecutor::SyncFromLifted(const macky_lifted::X86State& s, HybridCpuState& cpu) {
@@ -1233,6 +1125,7 @@ void X86HybridExecutor::SyncFromLifted(const macky_lifted::X86State& s, HybridCp
     cpu.fpu_cw = s.fpu_cw;
     cpu.fpu_sw = s.fpu_status();
     std::memcpy(cpu.xmm, s.xmm, sizeof(cpu.xmm));
+    std::memcpy(cpu.mm, s.mm, sizeof(cpu.mm));
 }
 
 void X86HybridExecutor::BindLiftedState(macky_lifted::X86State& s) {
@@ -1358,6 +1251,16 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
         std::fprintf(stderr, "[x86 hybrid] s.interp outside a lifted call: eip=0x%08x\n", eip);
         std::abort();
     }
+    // An indirect call or jump from lifted code into a trampoline (COM vtable slot, GetProcAddress
+    // pointer, IAT value copied to a register): dispatch the import here, like s.import_call,
+    // instead of a nested interpreter run for that single step. Same steps, same scheduling.
+    if (frame_esp == s.esp && eip - kTrampolineBase < kTrampolineSpan) {
+        auto it = ex.trampoline_to_func_.find(eip);
+        if (it != ex.trampoline_to_func_.end()) {
+            ex.CallTrampolineFromLifted(s, eip, it->second, it->second.c_str(), true);
+            return;
+        }
+    }
     const LiftedFrame frame = ex.lifted_frames_.back();
     HybridCpuState& cpu = *frame.cpu;
     SyncFromLifted(s, cpu);
@@ -1376,6 +1279,7 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
     }
     cpu.eip = eip;
     ++ex.lifted_stats_.interp_handoffs;
+    if (Profiler().on) ++Profiler().handoffs[eip];
     ex.lifted_frames_.back().handoff_va = eip;
     const uint64_t ran = ex.RunNested(cpu, first, stop);
     uint32_t slot = 0;
@@ -1399,6 +1303,12 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
         LiftedInterpHook(s, target, s.esp); // guest code (patched slot, delay-load stub)
         return;
     }
+    ex.CallTrampolineFromLifted(s, target, it->second, name, false);
+}
+
+void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, const std::string& import,
+                                                 const char* name, bool as_interp_step) {
+    X86HybridExecutor& ex = *this;
     const LiftedFrame frame = ex.lifted_frames_.back();
     HybridCpuState& cpu = *frame.cpu;
     SyncFromLifted(s, cpu);
@@ -1417,11 +1327,12 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
         if (!ex.Pop32(cpu, ret_va)) fail(std::string("s.import_call: bad stack for ") + name);
         ex.import_return_va_ = ret_va;
         cpu.eip = target;
-        if (!ex.DispatchWrappedImport(it->second, cpu)) fail("Unsupported wrapped import: " + it->second);
+        if (!ex.DispatchWrappedImport(import, cpu)) fail("Unsupported wrapped import: " + import);
         if (!ex.import_retry_requested_) break;
         ex.import_retry_requested_ = false; // blocked: undo the call, let the other threads run
         cpu.regs[4] = esp_before;
         ex.RunOtherThreadsWhileBlocked(cpu, step);
+        if (as_interp_step) ++step; // RunLoop's `continue` after the retry
     }
     if (cpu.eip == kReturnSentinel) { // ExitThread / ExitProcess
         HybridRunResult r;
@@ -1429,6 +1340,7 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
         throw LiftedUnwind{std::move(r), cpu, true};
     }
     if (ex.yield_requested_) ex.YieldUnderLifted(cpu, step);
+    if (as_interp_step) ++step; // the trampoline's own step, as the nested RunLoop counted it
     s.icount += step - now; // the retries and the other threads' slices
     // A handler that called CallGuest (window procedure, callback) returns through guest code
     // first: it ends at the sentinel instead of the real return address.
@@ -1567,35 +1479,55 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     auto read8 = [&](uint32_t va, uint8_t& out) -> bool { return ReadGuestBytes(va, &out, 1); };
     auto read32 = [&](uint32_t va, uint32_t& out) -> bool { return ReadGuestU32(va, out); };
 
-    std::vector<std::string> recent_imports;
-
-    auto record_import = [&](const std::string& fn, uint32_t ret_eax) {
-        std::ostringstream s;
-        s << fn << "=0x" << std::hex << ret_eax;
-        recent_imports.push_back(s.str());
-        if (recent_imports.size() > 8) {
-            recent_imports.erase(recent_imports.begin());
+    // Last 8 interpreted imports ("Name=0xEAX"), for error messages and the progress line. Names
+    // point into trampoline_to_func_ (never erased while running); text is built only when read.
+    struct RecentImports {
+        std::pair<const std::string*, uint32_t> ring[8]{};
+        size_t n = 0; // total recorded
+        void Add(const std::string& fn, uint32_t eax) { ring[n++ & 7u] = {&fn, eax}; }
+        bool empty() const { return n == 0; }
+        std::string At(size_t i) const { // 0 = oldest kept
+            const auto& [fn, eax] = ring[(n - std::min<size_t>(n, 8u) + i) & 7u];
+            char hex[16];
+            std::snprintf(hex, sizeof(hex), "=0x%x", eax);
+            return *fn + hex;
         }
-    };
+        std::vector<std::string> List() const {
+            std::vector<std::string> v;
+            for (size_t i = 0; i < std::min<size_t>(n, 8u); ++i) v.push_back(At(i));
+            return v;
+        }
+        std::string back() const { return At(std::min<size_t>(n, 8u) - 1u); }
+    } recent_imports;
+
+    auto record_import = [&](const std::string& fn, uint32_t ret_eax) { recent_imports.Add(fn, ret_eax); };
 
     // MACKY_TRACE_EIP=0xADDR[,0xADDR...] prints registers and the top of the stack each
     // time execution reaches one of those guest addresses (debugging aid, off by default).
-    std::unordered_set<uint32_t> trace_eips;
     // MACKY_TRACE_FROM=step MACKY_TRACE_COUNT=n prints every instruction (registers and code bytes)
     // in that step window, to follow short paths whose addresses are not known in advance.
-    uint64_t trace_from = 0, trace_count = 0;
-    if (const char* tf = std::getenv("MACKY_TRACE_FROM")) trace_from = std::strtoull(tf, nullptr, 0);
-    if (const char* tc = std::getenv("MACKY_TRACE_COUNT")) trace_count = std::strtoull(tc, nullptr, 0);
-    if (const char* te = std::getenv("MACKY_TRACE_EIP")) {
-        std::string list(te);
-        size_t pos = 0;
-        while (pos < list.size()) {
-            size_t comma = list.find(',', pos);
-            if (comma == std::string::npos) comma = list.size();
-            trace_eips.insert(static_cast<uint32_t>(std::strtoul(list.substr(pos, comma - pos).c_str(), nullptr, 0)));
-            pos = comma + 1;
+    // Read once per process: RunLoop is entered for every s.interp handoff (millions of times).
+    struct TraceEnv {
+        std::unordered_set<uint32_t> eips;
+        uint64_t from = 0, count = 0;
+        TraceEnv() {
+            if (const char* tf = std::getenv("MACKY_TRACE_FROM")) from = std::strtoull(tf, nullptr, 0);
+            if (const char* tc = std::getenv("MACKY_TRACE_COUNT")) count = std::strtoull(tc, nullptr, 0);
+            if (const char* te = std::getenv("MACKY_TRACE_EIP")) {
+                std::string list(te);
+                size_t pos = 0;
+                while (pos < list.size()) {
+                    size_t comma = list.find(',', pos);
+                    if (comma == std::string::npos) comma = list.size();
+                    eips.insert(static_cast<uint32_t>(std::strtoul(list.substr(pos, comma - pos).c_str(), nullptr, 0)));
+                    pos = comma + 1;
+                }
+            }
         }
-    }
+    };
+    static const TraceEnv trace_env;
+    const std::unordered_set<uint32_t>& trace_eips = trace_env.eips;
+    const uint64_t trace_from = trace_env.from, trace_count = trace_env.count;
 
     // MACKY_OPSTAT=lo:hi counts the opcodes executed with EIP in [lo, hi) and prints them at exit
     // (prefixes kept, plus the ModRM reg field for group opcodes), to see what a code region uses.
@@ -1612,7 +1544,8 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         }
     };
     static OpStat opstat;
-    if (const char* os = std::getenv("MACKY_OPSTAT"); os && !opstat.hi) {
+    static const char* const opstat_env = std::getenv("MACKY_OPSTAT");
+    if (const char* os = opstat_env; os && !opstat.hi) {
         opstat.lo = static_cast<uint32_t>(std::strtoul(os, nullptr, 0));
         if (const char* c = std::strchr(os, ':')) opstat.hi = static_cast<uint32_t>(std::strtoul(c + 1, nullptr, 0));
     }
@@ -1656,7 +1589,8 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         }
     };
     static Coverage coverage;
-    if (const char* cd = std::getenv("MACKY_COVERAGE"); cd && coverage.dir.empty() && pe_) {
+    static const char* const coverage_env = std::getenv("MACKY_COVERAGE");
+    if (const char* cd = coverage_env; cd && coverage.dir.empty() && pe_) {
         coverage.dir = cd;
         coverage.base = pe_->ImageBase();
         coverage.size = pe_->SizeOfImage();
@@ -1878,7 +1812,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
 
         // Lifted ARM64 code for this address. A nested run does not hand the address it was given
         // straight back to the module that gave it (an interpreter stub for a whole function).
-        if (!lifted_fns_.empty() && !slice) {
+        if (!slice && MaybeLiftedEntry(cpu.eip)) {
             auto lf = lifted_fns_.find(cpu.eip);
             if (lf != lifted_fns_.end() &&
                 !(nested && step == first_step && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&
@@ -1906,8 +1840,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             }
         }
 
-        // Check if jumped to a wrapped IAT trampoline directly (tail-call jmp [iat])
-        auto tramp_it = trampoline_to_func_.find(cpu.eip);
+        // Check if jumped to a wrapped IAT trampoline directly (tail-call jmp [iat]). Every
+        // trampoline lives in [kTrampolineBase, +kTrampolineSpan): skip the hash elsewhere.
+        auto tramp_it = cpu.eip - kTrampolineBase < kTrampolineSpan ? trampoline_to_func_.find(cpu.eip) : trampoline_to_func_.end();
         if (tramp_it != trampoline_to_func_.end()) {
             uint32_t ret_va = 0;
             current_step_ = step;
@@ -3072,7 +3007,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             else if (!ReadGuestBytes(seg_base + m.ea, &rm_v, 1)) {
                 std::ostringstream oss;
                 oss << "Read fault 8-bit ALU at EIP=0x" << std::hex << cpu.eip << " EA=0x" << (seg_base + m.ea) << " [calls:";
-                for (const auto& ci : recent_imports) oss << " " << ci;
+                for (const auto& ci : recent_imports.List()) oss << " " << ci;
                 oss << "]";
                 res.steps_executed = step; res.error = oss.str(); return res;
             }
@@ -3318,7 +3253,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 else if (!WriteGuestU32(seg_base + m.ea, cpu.regs[m.reg])) {
                     std::ostringstream oss;
                     oss << "Write fault in MOV 0x89 EIP=0x" << std::hex << cpu.eip << " EA=0x" << (seg_base + m.ea) << " imp=";
-                    for (const auto& ri : recent_imports) oss << ri << ",";
+                    for (const auto& ri : recent_imports.List()) oss << ri << ",";
                     res.steps_executed = step; res.error = oss.str(); return res;
                 }
             } else if (op == 0x8B) {
@@ -3329,7 +3264,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                         << " eax=0x" << cpu.regs[0] << " ecx=0x" << cpu.regs[1] << " edx=0x" << cpu.regs[2]
                         << " ebx=0x" << cpu.regs[3] << " esp=0x" << cpu.regs[4] << " ebp=0x" << cpu.regs[5]
                         << " esi=0x" << cpu.regs[6] << " edi=0x" << cpu.regs[7] << " imp=";
-                    for (const auto& ri : recent_imports) oss << ri << ",";
+                    for (const auto& ri : recent_imports.List()) oss << ri << ",";
                     res.steps_executed = step; res.error = oss.str(); return res;
                 }
             } else { // 0x8D LEA
@@ -3778,8 +3713,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
                 if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0x1F"; return res; }
                 cpu.eip += 2 + m.insn_len;
-            } else if ((op2 >= 0x60 && op2 <= 0x6B) || (op2 >= 0x74 && op2 <= 0x76) || (op2 >= 0xD1 && op2 <= 0xFE &&
-                       op2 != 0xD6 && op2 != 0xD7 && op2 != 0xE6 && op2 != 0xE7 && op2 != 0xF0 && op2 != 0xF7 && op2 != 0xFF)) {
+            } else if (mmx::IsBinary(op2)) {
                 // MMX packed integer op: mm, mm/m64
                 auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
                 if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed MMX"; return res; }
@@ -3799,10 +3733,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
                 uint64_t& r = cpu.mm[m.rm_reg];
                 const uint8_t sub = static_cast<uint8_t>(m.reg);
-                bool ok = true;
-                if (op2 == 0x71) { if (sub == 2) r = mmx::ShiftRightLogical<uint16_t>(r, imm); else if (sub == 4) r = mmx::ShiftRightArith<uint16_t>(r, imm); else if (sub == 6) r = mmx::ShiftLeft<uint16_t>(r, imm); else ok = false; }
-                else if (op2 == 0x72) { if (sub == 2) r = mmx::ShiftRightLogical<uint32_t>(r, imm); else if (sub == 4) r = mmx::ShiftRightArith<uint32_t>(r, imm); else if (sub == 6) r = mmx::ShiftLeft<uint32_t>(r, imm); else ok = false; }
-                else { if (sub == 2) r = mmx::ShiftRightLogical<uint64_t>(r, imm); else if (sub == 6) r = mmx::ShiftLeft<uint64_t>(r, imm); else ok = false; }
+                const bool ok = mmx::ShiftImm(op2, sub, r, imm);
                 if (!ok) { res.steps_executed = step; res.error = "Unsupported MMX shift /" + std::to_string(sub); return res; }
                 cpu.eip += 2 + m.insn_len + 1;
             } else if (op2 == 0x70) { // PSHUFW mm, mm/m64, imm8
@@ -3812,9 +3743,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 if (m.is_reg) src = cpu.mm[m.rm_reg];
                 else if (!ReadGuestBytes(seg_base + m.ea, &src, 8)) { res.steps_executed = step; res.error = "Read fault PSHUFW"; return res; }
                 uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
-                uint16_t w[4], o[4]; std::memcpy(w, &src, 8);
-                for (int i = 0; i < 4; ++i) o[i] = w[(imm >> (2 * i)) & 3];
-                std::memcpy(&cpu.mm[m.reg], o, 8);
+                cpu.mm[m.reg] = mmx::Pshufw(src, imm);
                 cpu.eip += 2 + m.insn_len + 1;
             } else if (op2 == 0xC4) { // PINSRW mm, r32/m16, imm8
                 auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
@@ -4261,7 +4190,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     oss << std::setw(2) << std::setfill('0') << static_cast<int>(xb);
                 }
                 oss << " eax=" << cpu.regs[0] << " ecx=" << cpu.regs[1] << " [calls:";
-                for (const auto& ci : recent_imports) oss << " " << ci;
+                for (const auto& ci : recent_imports.List()) oss << " " << ci;
                 oss << "]";
                 res.steps_executed = step; res.error = oss.str(); return res;
             }
@@ -4366,8 +4295,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             << (threads_[i].finished ? "F" : "") << (threads_[i].suspended ? "S" : "");
     }
     oss << "] [imports:";
-    for (size_t i = 0; i < recent_imports.size(); ++i) {
-        oss << (i == 0 ? " " : ", ") << recent_imports[i];
+    const std::vector<std::string> recent = recent_imports.List();
+    for (size_t i = 0; i < recent.size(); ++i) {
+        oss << (i == 0 ? " " : ", ") << recent[i];
     }
     oss << "]";
     res.error = oss.str();

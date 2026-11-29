@@ -1028,6 +1028,158 @@ void TestHybridEndToEnd(const fs::path& dir) {
     std::cout << "[test_x86_recomp] hybrid end-to-end (dlopen module, s.import_call -> shim, s.interp -> interpreter -> native) OK\n";
 }
 
+/**
+ * 0F 2A (cvtpi2ps, cvtsi2ss, cvtsi2sd), 0F 6F / 0F 7F (movq mm, movdqa, movdqu) and the MMX
+ * integer ops behind them, register and memory forms, bit-exact against the interpreter. main loads mm0/mm1 and calls f2, which converts and
+ * copies, then overwrites mm1; main converts mm1 again after the call. Run fully native, then
+ * with main interpreted and f2 native, so MMX crosses SyncToLifted / SyncFromLifted both ways.
+ */
+void TestDifferentialMmxSseConversions(const fs::path& dir) {
+    constexpr uint32_t kF2 = 0x00401100u;
+    Asm a;
+    a.Put({0xBE}); a.U32(kData);                                  // mov esi, kData
+    const uint32_t init[8] = {0xFFFFFFFBu, 0x7FFFFFFFu, 123456789u, 0x80000000u,
+                              0x3F800000u, 0x40000000u, 0x40400000u, 0x40800000u}; // -5, INT_MAX, ..., then 1.0f..4.0f
+    for (uint32_t i = 0; i < 8; ++i) { a.Put({0xC7, 0x86}); a.U32(0x200u + 4u * i); a.U32(init[i]); } // mov [esi+disp], imm
+    a.Put({0x0F, 0x6F, 0x86}); a.U32(0x200u);                     // movq mm0, [esi+0x200]
+    a.Put({0x0F, 0x6F, 0xC8});                                    // movq mm1, mm0
+    a.Call(kF2);                                                  // call f2
+    a.Put({0x0F, 0x2A, 0xF9});                                    // cvtpi2ps xmm7, mm1 (f2's mm1)
+    a.Put({0x0F, 0x11, 0xBE}); a.U32(0x2F0u);                     // movups [esi+0x2F0], xmm7
+    const uint32_t main_end = a.at + 1;
+    a.Put({0xC3});                                                // ret
+    a.Org(kF2);
+    a.Put({0x0F, 0x2A, 0xC1});                                    // f2: cvtpi2ps xmm0, mm1
+    a.Put({0x0F, 0x10, 0x8E}); a.U32(0x210u);                     //     movups xmm1, [esi+0x210] (1.0f..4.0f)
+    a.Put({0x0F, 0x2A, 0x8E}); a.U32(0x208u);                     //     cvtpi2ps xmm1, [esi+0x208] (lanes 2-3 kept)
+    a.Put({0xB8}); a.U32(0xFFFFFFF9u);                            //     mov eax, -7
+    a.Put({0xF3, 0x0F, 0x2A, 0xD0});                              //     cvtsi2ss xmm2, eax
+    a.Put({0xF3, 0x0F, 0x2A, 0x9E}); a.U32(0x204u);               //     cvtsi2ss xmm3, [esi+0x204] (rounds)
+    a.Put({0xF2, 0x0F, 0x2A, 0xA6}); a.U32(0x20Cu);               //     cvtsi2sd xmm4, [esi+0x20C]
+    a.Put({0x66, 0x0F, 0x6F, 0xAE}); a.U32(0x200u);               //     movdqa xmm5, [esi+0x200]
+    a.Put({0x0F, 0x11, 0xAE}); a.U32(0x290u);                     //     movups [esi+0x290], xmm5
+    a.Put({0xF3, 0x0F, 0x6F, 0xB6}); a.U32(0x203u);               //     movdqu xmm6, [esi+0x203]
+    a.Put({0x66, 0x0F, 0x6F, 0xFE});                              //     movdqa xmm7, xmm6
+    a.Put({0xF3, 0x0F, 0x6F, 0xE8});                              //     movdqu xmm5, xmm0
+    a.Put({0x0F, 0x6F, 0x96}); a.U32(0x204u);                     //     movq mm2, [esi+0x204] (unaligned)
+    a.Put({0x0F, 0x6F, 0xCA});                                    //     movq mm1, mm2
+    a.Put({0x0F, 0x7F, 0x96}); a.U32(0x2E0u);                     //     movq [esi+0x2E0], mm2
+    a.Put({0x0F, 0x7F, 0xD3});                                    //     movq mm3, mm2
+    // The MMX filter loop of Sims2EP9.exe 0x5b9586 (pxor, movd, punpck*, pmaddwd, paddd, psrad, pack*).
+    a.Put({0x0F, 0xEF, 0xFF});                                    //     pxor mm7, mm7
+    a.Put({0x0F, 0x6E, 0xA6}); a.U32(0x208u);                     //     movd mm4, [esi+0x208]
+    a.Put({0x0F, 0x60, 0xA6}); a.U32(0x20Cu);                     //     punpcklbw mm4, [esi+0x20C]
+    a.Put({0x0F, 0x7F, 0xE5});                                    //     movq mm5, mm4
+    a.Put({0x0F, 0x60, 0xE7});                                    //     punpcklbw mm4, mm7
+    a.Put({0x0F, 0x68, 0xEF});                                    //     punpckhbw mm5, mm7
+    a.Put({0xB9}); a.U32(0x00030002u);                            //     mov ecx, 0x00030002
+    a.Put({0x0F, 0x6E, 0xF1});                                    //     movd mm6, ecx
+    a.Put({0x0F, 0x62, 0xF6});                                    //     punpckldq mm6, mm6
+    a.Put({0x0F, 0xF5, 0xE6});                                    //     pmaddwd mm4, mm6
+    a.Put({0x0F, 0xF5, 0xEE});                                    //     pmaddwd mm5, mm6
+    a.Put({0x0F, 0xFE, 0xE5});                                    //     paddd mm4, mm5
+    a.Put({0x0F, 0x72, 0xE4, 0x03});                              //     psrad mm4, 3
+    a.Put({0x0F, 0x6B, 0xEC});                                    //     packssdw mm5, mm4
+    a.Put({0x0F, 0x67, 0xED});                                    //     packuswb mm5, mm5
+    a.Put({0x0F, 0x70, 0xFD, 0x1B});                              //     pshufw mm7, mm5, 0x1B
+    a.Put({0x0F, 0x7E, 0xAE}); a.U32(0x2E8u);                     //     movd [esi+0x2E8], mm5
+    a.Put({0x0F, 0x73, 0xD7, 0x04});                              //     psrlq mm7, 4
+    a.Put({0x0F, 0x7E, 0xFA});                                    //     movd edx, mm7
+    for (int x = 0; x < 5; ++x) { a.Put({0x0F, 0x11, 0x86 | (x << 3)}); a.U32(0x240u + 16u * static_cast<uint32_t>(x)); } // movups [esi+0x240+16x], xmmx
+    const uint32_t f2_end = a.at + 1;
+    a.Put({0xC3});                                                //     ret
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x10u);
+    auto f32 = [&](uint32_t off) { float f; std::memcpy(&f, interp.data.data() + off, 4); return f; };
+    assert(f32(0x240) == -5.0f && f32(0x244) == 2147483648.0f);                       // xmm0 = cvtpi2ps(mm1)
+    assert(f32(0x250) == 123456792.0f && f32(0x254) == -2147483648.0f);              // xmm1 low half converted
+    assert(f32(0x258) == 3.0f && f32(0x25C) == 4.0f);                                // xmm1 high half kept
+    assert(f32(0x260) == -7.0f && f32(0x270) == 2147483648.0f);                      // cvtsi2ss
+    double sd = 0;
+    std::memcpy(&sd, interp.data.data() + 0x280, 8);
+    assert(sd == -2147483648.0);                                                     // cvtsi2sd
+    assert(std::memcmp(interp.data.data() + 0x290, interp.data.data() + 0x200, 16) == 0); // movdqa load
+    assert(f32(0x2F0) == 2147483648.0f && f32(0x2F4) == 123456792.0f);               // main: cvtpi2ps(f2's mm1)
+    uint64_t mm1 = 0;
+    std::memcpy(&mm1, interp.data.data() + 0x204, 8);
+    assert(interp.res.final_cpu.mm[0] != mm1 && interp.res.final_cpu.mm[1] == mm1 && interp.res.final_cpu.mm[2] == mm1);
+    assert(interp.res.final_cpu.mm[3] == mm1 && std::memcmp(interp.data.data() + 0x2E0, &mm1, 8) == 0); // movq stores
+    assert(interp.res.final_cpu.mm[4] != 0 && interp.res.final_cpu.mm[7] != 0 &&
+           interp.res.final_cpu.regs[2] == static_cast<uint32_t>(interp.res.final_cpu.mm[7]));         // MMX loop ran
+
+    // A: both functions native.
+    std::vector<uint32_t> entries;
+    macky::LiftOptions all;
+    all.extra_roots = {kF2};
+    macky::LiftResult lifted = LiftForHybrid(pe, "diff_mmx_native", all, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    LiftedCall call = LoadLiftedModule(dir, "diff_mmx_native", lifted.cpp_source);
+    assert(call);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x10u);
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0);
+    AssertSameState(interp, native, "mmx/sse conversions native");
+
+    // B: main never ran according to coverage (interpreter), f2 did (native).
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kF2, f2_end);
+    macky::LiftOptions opts = all;
+    opts.coverage = &cov;
+    macky::LiftResult partial = LiftForHybrid(pe, "diff_mmx_partial", opts, entries);
+    assert(partial.unsupported_opcodes.empty());
+    LiftedCall call_partial = LoadLiftedModule(dir, "diff_mmx_partial", partial.cpp_source);
+    assert(call_partial);
+    const HybridRun mixed = RunHybrid(pe, call_partial, entries, 0x10u);
+    assert(mixed.stats.native_calls == 2 && mixed.stats.interp_handoffs == 1); // main's stub, then f2 from the interpreter
+    AssertSameState(interp, mixed, "mmx/sse conversions interpreter -> native -> interpreter");
+    (void)main_end;
+    std::cout << "[test_x86_recomp] differential 0F 2A / 0F 6F (cvtpi2ps, cvtsi2ss/sd, movq/movd mm, MMX integer ops, movdqa/movdqu; MMX sync) OK\n";
+}
+
+/**
+ * Lifted code calls an import through a register (`mov eax, [IAT]; call eax`, as for a COM
+ * vtable slot or a GetProcAddress pointer): s.interp gets the trampoline and dispatches the
+ * import itself, with no nested interpreter run, and the result matches the interpreter.
+ */
+void TestLiftedCallThroughTrampoline(const fs::path& dir) {
+    Asm a;
+    a.Put({0x6A, 0x04, 0x6A, 0x03});                    // push 4; push 3
+    a.Put({0xA1}); a.U32(kIat);                         // mov eax, [MackyMix]
+    a.Put({0xFF, 0xD0});                                // call eax
+    a.Put({0x40});                                      // inc eax
+    a.Put({0xA3}); a.U32(kData);                        // mov [kData], eax
+    a.Put({0xC3});                                      // ret
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"MackyMix"})));
+    int shim_calls = 0;
+    auto setup = [&](macky::X86HybridExecutor& exec) {
+        exec.RegisterImportHandler("MackyMix", [&](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            uint32_t x = 0, y = 0;
+            if (!ex.Pop32(cpu, x) || !ex.Pop32(cpu, y)) return false; // stdcall
+            cpu.regs[0] = x * 10u + y;
+            ++shim_calls;
+            return true;
+        });
+    };
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "tramp_icall", {}, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    LiftedCall call = LoadLiftedModule(dir, "tramp_icall", lifted.cpp_source);
+    assert(call);
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0u, setup);
+    const HybridRun native = RunHybrid(pe, call, entries, 0u, setup);
+    assert(shim_calls == 2);
+    assert(native.res.final_cpu.regs[0] == 35u);
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0 && native.stats.import_calls == 1);
+    // Same virtual steps as the nested interpreter run this replaces (9 there too): the
+    // trampoline still costs its step, so the clock and thread scheduling do not move.
+    assert(native.res.steps_executed == 9u && interp.res.steps_executed == 7u);
+    AssertSameState(interp, native, "call through trampoline");
+    std::cout << "[test_x86_recomp] lifted call through a trampoline (s.interp -> import, no nested interpreter run) OK\n";
+}
+
 /** Flat 4 GB guest space: committed ranges, NULL guard, TEB/PEB at their Windows VAs. */
 void TestFlatGuestSpace() {
     macky::PeImage pe;
@@ -1436,6 +1588,8 @@ int main() {
     TestChunkedModule(temp_dir);
     TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialNative(temp_dir);
+    TestDifferentialMmxSseConversions(temp_dir);
+    TestLiftedCallThroughTrampoline(temp_dir);
 
     // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.
     TestFlatGuestSpace();

@@ -237,6 +237,7 @@ std::string X86StaticLifter::RuntimePrelude() {
 #define MACKY_LIFTED_RUNTIME_PRELUDE
 // Emitted by macky::X86StaticLifter::RuntimePrelude(). Shared by every lifted source and the
 // host runtime that drives it. Do not edit by hand: regenerate.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -327,6 +328,149 @@ inline uint32_t bswap32(uint32_t v) {
     return (v >> 24) | ((v >> 8) & 0x0000FF00u) | ((v << 8) & 0x00FF0000u) | (v << 24);
 }
 
+// MMX packed integer ops (0F xx without prefix), shared with the interpreter. a = destination mm, b = source.
+namespace mmx {
+template <typename T> void Load(uint64_t v, T (&o)[8 / sizeof(T)]) { std::memcpy(o, &v, 8); }
+template <typename T> uint64_t Store(const T (&o)[8 / sizeof(T)]) { uint64_t v = 0; std::memcpy(&v, o, 8); return v; }
+template <typename T, typename F> uint64_t Lanes(uint64_t a, uint64_t b, F f) {
+    T x[8 / sizeof(T)], y[8 / sizeof(T)];
+    Load(a, x); Load(b, y);
+    for (size_t i = 0; i < 8 / sizeof(T); ++i) x[i] = static_cast<T>(f(x[i], y[i]));
+    return Store(x);
+}
+template <typename T> T Sat(int64_t v) {
+    if (v < static_cast<int64_t>(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
+    if (v > static_cast<int64_t>(std::numeric_limits<T>::max())) return std::numeric_limits<T>::max();
+    return static_cast<T>(v);
+}
+// Interleave the low (hi=false) or high halves of a and b, lanes of type T.
+template <typename T> uint64_t Unpack(uint64_t a, uint64_t b, bool hi) {
+    constexpr size_t n = 8 / sizeof(T);
+    T x[n], y[n], o[n];
+    Load(a, x); Load(b, y);
+    const size_t base = hi ? n / 2 : 0;
+    for (size_t i = 0; i < n / 2; ++i) { o[2 * i] = x[base + i]; o[2 * i + 1] = y[base + i]; }
+    return Store(o);
+}
+// Narrow a's lanes then b's lanes from S to D with saturation.
+template <typename S, typename D> uint64_t Pack(uint64_t a, uint64_t b) {
+    constexpr size_t n = 8 / sizeof(S);
+    S x[n], y[n];
+    D o[2 * n];
+    Load(a, x); Load(b, y);
+    for (size_t i = 0; i < n; ++i) { o[i] = Sat<D>(x[i]); o[n + i] = Sat<D>(y[i]); }
+    uint64_t v = 0; std::memcpy(&v, o, 8); return v;
+}
+template <typename T> uint64_t ShiftLeft(uint64_t a, uint64_t cnt) {
+    constexpr unsigned bits = sizeof(T) * 8;
+    if (cnt >= bits) return 0;
+    return Lanes<T>(a, 0, [&](T x, T) { return static_cast<T>(x << cnt); });
+}
+template <typename T> uint64_t ShiftRightLogical(uint64_t a, uint64_t cnt) {
+    constexpr unsigned bits = sizeof(T) * 8;
+    if (cnt >= bits) return 0;
+    return Lanes<T>(a, 0, [&](T x, T) { return static_cast<T>(x >> cnt); });
+}
+template <typename T> uint64_t ShiftRightArith(uint64_t a, uint64_t cnt) {
+    using S = std::make_signed_t<T>;
+    constexpr unsigned bits = sizeof(T) * 8;
+    const unsigned c = cnt >= bits ? bits - 1 : static_cast<unsigned>(cnt);
+    return Lanes<S>(a, 0, [&](S x, S) { return static_cast<S>(x >> c); });
+}
+
+// Two-operand ops. Returns false for an opcode that is not one of them.
+inline bool Binary(uint8_t op, uint64_t a, uint64_t b, uint64_t& out) {
+    switch (op) {
+    case 0x60: out = Unpack<uint8_t>(a, b, false); return true;   // punpcklbw
+    case 0x61: out = Unpack<uint16_t>(a, b, false); return true;  // punpcklwd
+    case 0x62: out = Unpack<uint32_t>(a, b, false); return true;  // punpckldq
+    case 0x63: out = Pack<int16_t, int8_t>(a, b); return true;    // packsswb
+    case 0x64: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return x > y ? -1 : 0; }); return true;    // pcmpgtb
+    case 0x65: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return x > y ? -1 : 0; }); return true; // pcmpgtw
+    case 0x66: out = Lanes<int32_t>(a, b, [](int32_t x, int32_t y) { return x > y ? -1 : 0; }); return true; // pcmpgtd
+    case 0x67: out = Pack<int16_t, uint8_t>(a, b); return true;   // packuswb
+    case 0x68: out = Unpack<uint8_t>(a, b, true); return true;    // punpckhbw
+    case 0x69: out = Unpack<uint16_t>(a, b, true); return true;   // punpckhwd
+    case 0x6A: out = Unpack<uint32_t>(a, b, true); return true;   // punpckhdq
+    case 0x6B: out = Pack<int32_t, int16_t>(a, b); return true;   // packssdw
+    case 0x74: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x == y ? 0xFF : 0; }); return true;        // pcmpeqb
+    case 0x75: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x == y ? 0xFFFF : 0; }); return true;   // pcmpeqw
+    case 0x76: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x == y ? 0xFFFFFFFFu : 0u; }); return true; // pcmpeqd
+    case 0xD1: out = ShiftRightLogical<uint16_t>(a, b); return true; // psrlw
+    case 0xD2: out = ShiftRightLogical<uint32_t>(a, b); return true; // psrld
+    case 0xD3: out = ShiftRightLogical<uint64_t>(a, b); return true; // psrlq
+    case 0xD4: out = a + b; return true;                              // paddq
+    case 0xD5: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return static_cast<int16_t>(x * y); }); return true; // pmullw
+    case 0xD8: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return Sat<uint8_t>(int64_t(x) - y); }); return true;   // psubusb
+    case 0xD9: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return Sat<uint16_t>(int64_t(x) - y); }); return true; // psubusw
+    case 0xDA: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return std::min(x, y); }); return true; // pminub
+    case 0xDB: out = a & b; return true;                                                                      // pand
+    case 0xDC: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return Sat<uint8_t>(int64_t(x) + y); }); return true;   // paddusb
+    case 0xDD: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return Sat<uint16_t>(int64_t(x) + y); }); return true; // paddusw
+    case 0xDE: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return std::max(x, y); }); return true; // pmaxub
+    case 0xDF: out = ~a & b; return true;                                                                     // pandn
+    case 0xE0: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return (unsigned(x) + y + 1) >> 1; }); return true;  // pavgb
+    case 0xE1: out = ShiftRightArith<uint16_t>(a, b); return true; // psraw
+    case 0xE2: out = ShiftRightArith<uint32_t>(a, b); return true; // psrad
+    case 0xE3: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return (unsigned(x) + y + 1) >> 1; }); return true; // pavgw
+    case 0xE4: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return (uint32_t(x) * y) >> 16; }); return true;   // pmulhuw
+    case 0xE5: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return static_cast<int16_t>((int32_t(x) * y) >> 16); }); return true; // pmulhw
+    case 0xE8: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return Sat<int8_t>(int64_t(x) - y); }); return true;    // psubsb
+    case 0xE9: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return Sat<int16_t>(int64_t(x) - y); }); return true; // psubsw
+    case 0xEA: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return std::min(x, y); }); return true; // pminsw
+    case 0xEB: out = a | b; return true;                                                                      // por
+    case 0xEC: out = Lanes<int8_t>(a, b, [](int8_t x, int8_t y) { return Sat<int8_t>(int64_t(x) + y); }); return true;    // paddsb
+    case 0xED: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return Sat<int16_t>(int64_t(x) + y); }); return true; // paddsw
+    case 0xEE: out = Lanes<int16_t>(a, b, [](int16_t x, int16_t y) { return std::max(x, y); }); return true; // pmaxsw
+    case 0xEF: out = a ^ b; return true;                                                                      // pxor
+    case 0xF1: out = ShiftLeft<uint16_t>(a, b); return true; // psllw
+    case 0xF2: out = ShiftLeft<uint32_t>(a, b); return true; // pslld
+    case 0xF3: out = ShiftLeft<uint64_t>(a, b); return true; // psllq
+    case 0xF4: out = uint64_t(uint32_t(a)) * uint32_t(b); return true; // pmuludq
+    case 0xF5: { // pmaddwd
+        int16_t x[4], y[4]; int32_t o[2];
+        Load(a, x); Load(b, y);
+        o[0] = int32_t(x[0]) * y[0] + int32_t(x[1]) * y[1];
+        o[1] = int32_t(x[2]) * y[2] + int32_t(x[3]) * y[3];
+        out = Store(o); return true;
+    }
+    case 0xF6: { // psadbw
+        uint8_t x[8], y[8]; Load(a, x); Load(b, y);
+        uint32_t sum = 0;
+        for (int i = 0; i < 8; ++i) sum += x[i] > y[i] ? x[i] - y[i] : y[i] - x[i];
+        out = sum; return true;
+    }
+    case 0xF8: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x - y; }); return true;   // psubb
+    case 0xF9: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x - y; }); return true; // psubw
+    case 0xFA: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x - y; }); return true; // psubd
+    case 0xFB: out = a - b; return true;                                                               // psubq
+    case 0xFC: out = Lanes<uint8_t>(a, b, [](uint8_t x, uint8_t y) { return x + y; }); return true;   // paddb
+    case 0xFD: out = Lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return x + y; }); return true; // paddw
+    case 0xFE: out = Lanes<uint32_t>(a, b, [](uint32_t x, uint32_t y) { return x + y; }); return true; // paddd
+    default: return false;
+    }
+}
+
+// Opcodes Binary handles (0F xx, no prefix): exactly what the interpreter routes to it.
+inline bool IsBinary(uint8_t op) {
+    return (op >= 0x60 && op <= 0x6B) || (op >= 0x74 && op <= 0x76) || (op >= 0xD1 && op <= 0xFE &&
+           op != 0xD6 && op != 0xD7 && op != 0xE6 && op != 0xE7 && op != 0xF0 && op != 0xF7 && op != 0xFF);
+}
+// PSxx mm, imm8 (0F 71/72/73): /2 srl, /4 sra, /6 sll; 0x73 only /2 /6. False for another /sub.
+inline bool ShiftImm(uint8_t op, uint8_t sub, uint64_t& r, uint8_t imm) {
+    if (op == 0x71) { if (sub == 2) r = ShiftRightLogical<uint16_t>(r, imm); else if (sub == 4) r = ShiftRightArith<uint16_t>(r, imm); else if (sub == 6) r = ShiftLeft<uint16_t>(r, imm); else return false; }
+    else if (op == 0x72) { if (sub == 2) r = ShiftRightLogical<uint32_t>(r, imm); else if (sub == 4) r = ShiftRightArith<uint32_t>(r, imm); else if (sub == 6) r = ShiftLeft<uint32_t>(r, imm); else return false; }
+    else { if (sub == 2) r = ShiftRightLogical<uint64_t>(r, imm); else if (sub == 6) r = ShiftLeft<uint64_t>(r, imm); else return false; }
+    return true;
+}
+// PSHUFW mm, mm/m64, imm8.
+inline uint64_t Pshufw(uint64_t src, uint8_t imm) {
+    uint16_t w[4], o[4]; std::memcpy(w, &src, 8);
+    for (int i = 0; i < 4; ++i) o[i] = w[(imm >> (2 * i)) & 3];
+    uint64_t v = 0; std::memcpy(&v, o, 8); return v;
+}
+} // namespace mmx
+
 struct X86State {
     uint8_t* guest_mem = nullptr; // flat 32-bit guest address space
     uint32_t eax = 0, ecx = 0, edx = 0, ebx = 0, esp = 0, ebp = 0, esi = 0, edi = 0;
@@ -340,6 +484,7 @@ struct X86State {
     uint16_t fpu_cw = 0x037Fu;
     uint16_t fpu_sw = 0; // C0..C3 and exception bits; TOP lives in `top`
     V128 xmm[8] = {};
+    uint64_t mm[8] = {}; // MMX, apart from the x87 stack like the interpreter (EMMS is a no-op)
     uint32_t mxcsr = 0x1F80u;
     uint64_t icount = 0; // guest instructions run by lifted code (feeds the virtual clock)
     InterpHook interp = &MissingInterp;
@@ -1689,6 +1834,31 @@ private:
         auto fin = [&](const std::string& body, uint32_t extra = 0) { return Finish(len + extra, "{ " + pre + body + " }"); };
         auto imm8 = [&](uint32_t& v) { return Imm(len, 1, v); };
 
+        // MMX (no prefix), through macky_lifted::mmx: the same code the interpreter runs. The
+        // predicate repeats mmx::IsBinary, which lives in the generated prelude.
+        if (pk == NP) {
+            const std::string md = "s.mm[" + d + "]";
+            const std::string q = m.IsReg() ? "s.mm[" + rm + "]" : "s.read_u64(ea)";
+            const bool binary = (op >= 0x60 && op <= 0x6B) || (op >= 0x74 && op <= 0x76) || (op >= 0xD1 && op <= 0xFE &&
+                                op != 0xD6 && op != 0xD7 && op != 0xE6 && op != 0xE7 && op != 0xF0 && op != 0xF7 && op != 0xFF);
+            if (binary) return fin("{ uint64_t o = 0; macky_lifted::mmx::Binary(" + N(op) + ", " + md + ", " + q + ", o); " + md + " = o; }");
+            if (op == 0x6E) return fin(md + " = static_cast<uint64_t>(" + RmRead(m, 32) + ");"); // movd mm, r/m32
+            if (op == 0x7E) return fin(RmWrite(m, 32, "static_cast<uint32_t>(" + md + ")"));     // movd r/m32, mm
+            if (op == 0x70) { // pshufw
+                uint32_t sel = 0;
+                if (!imm8(sel)) return false;
+                return fin(md + " = macky_lifted::mmx::Pshufw(" + q + ", static_cast<uint8_t>(" + N(static_cast<int>(sel & 0xFFu)) + "));", 1);
+            }
+            if (op >= 0x71 && op <= 0x73) { // psrl / psra / psll mm, imm8 (register form only, like the interpreter)
+                group_ = m.reg;
+                uint32_t cnt = 0;
+                const bool valid = m.reg == 2 || m.reg == 6 || (m.reg == 4 && op != 0x73);
+                if (!m.IsReg() || !valid || !imm8(cnt)) return false;
+                return fin("{ uint64_t r = s.mm[" + rm + "]; macky_lifted::mmx::ShiftImm(" + N(op) + ", " + N(m.reg) +
+                           ", r, static_cast<uint8_t>(" + N(static_cast<int>(cnt & 0xFFu)) + ")); s.mm[" + rm + "] = r; }", 1);
+            }
+        }
+
         switch (op) {
             case 0x10: // movups / movupd / movss / movsd (load)
             case 0x28: // movaps / movapd
@@ -1720,10 +1890,15 @@ private:
             case 0x15:
                 if (pk == PF3 || pk == PF2) return false;
                 return fin("s.unpck(" + d + ", " + x128 + ", " + N((op - 0x14) + (pk == P66 ? 2 : 0)) + ");");
-            case 0x2A: // cvtsi2ss / cvtsi2sd
+            case 0x2A: // cvtsi2ss / cvtsi2sd / cvtpi2ps
                 if (pk == PF3) return fin("s.set_xf(" + d + ", 0, static_cast<float>(static_cast<int32_t>(" + RmRead(m, 32) + ")));");
                 if (pk == PF2) return fin("s.set_xd(" + d + ", 0, static_cast<double>(static_cast<int32_t>(" + RmRead(m, 32) + ")));");
-                return false;
+                if (pk == NP) { // two int32 of mm/m64 -> the two low floats, upper half kept (x86_hybrid.cpp CVTPI2PS)
+                    const std::string q = m.IsReg() ? "s.mm[" + rm + "]" : "s.read_u64(ea)";
+                    return fin("{ const uint64_t q = " + q + "; s.set_xf(" + d + ", 0, static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(q)))); "
+                               "s.set_xf(" + d + ", 1, static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(q >> 32)))); }");
+                }
+                return false; // 66 0F 2A (cvtpi2pd): the interpreter does not run it either
             case 0x2C: // cvtt*2si
             case 0x2D: { // cvt*2si
                 const std::string trunc = op == 0x2C ? "true" : "false";
@@ -1788,10 +1963,12 @@ private:
                 if (pk != P66) return false;
                 return m.IsReg() ? fin("{ const uint64_t q = s.xq(" + d + ", 0); s.xmm[" + rm + "] = macky_lifted::V128{}; s.set_xq(" + rm + ", 0, q); }")
                                  : fin("s.write_u64(ea, s.xq(" + d + ", 0));");
-            case 0x6F:
+            case 0x6F: // movq mm, mm/m64 / movdqa / movdqu
+                if (pk == NP) return fin("s.mm[" + d + "] = " + (m.IsReg() ? "s.mm[" + rm + "]" : std::string("s.read_u64(ea)")) + ";");
                 if (pk != P66 && pk != PF3) return false;
                 return fin("s.xmm[" + d + "] = " + x128 + ";");
-            case 0x7F:
+            case 0x7F: // movq mm/m64, mm / movdqa / movdqu stores
+                if (pk == NP) return m.IsReg() ? fin("s.mm[" + rm + "] = s.mm[" + d + "];") : fin("s.write_u64(ea, s.mm[" + d + "]);");
                 if (pk != P66 && pk != PF3) return false;
                 return m.IsReg() ? fin("s.xmm[" + rm + "] = s.xmm[" + d + "];") : fin("s.write_v128(ea, s.xmm[" + d + "]);");
             case 0xDB: case 0xDF: case 0xEB: case 0xEF:
