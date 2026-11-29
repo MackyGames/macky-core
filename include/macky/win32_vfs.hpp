@@ -2,6 +2,7 @@
 
 #include "macky/win32_types.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace macky {
@@ -36,11 +37,36 @@ public:
      */
     std::string ResolvePath(const std::string& win_path, bool create_mode = false);
 
+    /**
+     * Folder where generated overrides are written (today only "Graphics Rules.sgr").
+     * Default: ~/Library/Application Support/MackyGames/The Sims 2/vfs_overrides. Empty disables
+     * the overrides. Reading a file whose name is "Graphics Rules.sgr" resolves to a copy built
+     * from the user's own file by BuildMacGraphicsRules; the original on disk is never modified.
+     * MACKY_RAW_GRAPHICS_RULES=1 serves the original.
+     */
+    void SetOverrideRoot(const std::string& posix_path);
+
 private:
-    Win32Vfs() = default;
+    Win32Vfs();
+    std::string MaybeOverride(const std::string& resolved);
     std::string game_root_;
     std::string documents_root_;
+    std::string override_root_;
 };
+
+/**
+ * macOS/Metal version of The Sims 2 "Graphics Rules.sgr", built from the user's original text
+ * (EA's script is kept; only these decisions change, the same ones Aspyr's macOS port makes):
+ *  - textureMemory 0 (unknown) becomes the VRAM our D3D9 device reports, and is capped at 2048 MB,
+ *    so the script never falls back to 32 MB or the software rasterizer.
+ *  - supportsDirtyRect true -> "setOption DirtyRect $Medium" -> dynamicRenderStrategy 2.
+ *  - No NVIDIA driver workarounds (createNVidiaWorkaroundTexture, disableTexMemEstimateAdjustment,
+ *    NV3x useShaders false): the device is Metal, the NVIDIA vendor id is only for the card table.
+ *  - ScreenModeResolution: maxRes 2048x2048 and defaultRes = host primary display (scaled to fit 2048).
+ * Returns false (out untouched) when the text lacks the anchors this expects (not a Sims 2 rules file).
+ */
+bool BuildMacGraphicsRules(const std::string& original, uint32_t display_width, uint32_t display_height,
+                           std::string& out);
 
 // Win32 File API shims
 DWORD GetLastError();

@@ -1,12 +1,18 @@
 #include "macky/win32_vfs.hpp"
 
+#include "macky/win32_system.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <sstream>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -135,7 +141,179 @@ DWORD MapErrnoToWin32(int err) {
     }
 }
 
+std::string TrimAscii(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+bool StartsWithNoCase(const std::string& s, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    return s.size() >= n && ToLowerAscii(s.substr(0, n)) == ToLowerAscii(prefix);
+}
+
+bool EnvFlag(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] != '\0' && v[0] != '0';
+}
+
+// Writes `data` to `path` atomically (.tmp, fsync, rename) unless it already holds exactly that.
+bool WriteFileAtomic(const fs::path& path, const std::string& data) {
+    std::error_code ec;
+    if (fs::exists(path, ec)) {
+        std::ifstream in(path, std::ios::binary);
+        std::ostringstream cur;
+        cur << in.rdbuf();
+        if (cur.str() == data) return true;
+    }
+    fs::create_directories(path.parent_path(), ec);
+    const fs::path tmp = path.string() + ".tmp";
+    std::FILE* fp = std::fopen(tmp.c_str(), "wb");
+    if (!fp) return false;
+    const bool ok = std::fwrite(data.data(), 1, data.size(), fp) == data.size() && std::fflush(fp) == 0 &&
+                    ::fsync(fileno(fp)) == 0;
+    std::fclose(fp);
+    if (!ok) { fs::remove(tmp, ec); return false; }
+    fs::rename(tmp, path, ec);
+    return !ec;
+}
+
 } // namespace
+
+// See win32_vfs.hpp. Evidence for each change: aspyr_deep_dive.md §1.2 (Aspyr's
+// Resources/Config/Graphics Rules.sgr: maxRes 2048 at every level, DirtyRect $Medium, no
+// NVIDIA workaround props) and the UC SP9 script, whose NVIDIA branch without appControlledAA
+// sets supportsDirtyRect false (-> dynamicRenderStrategy 0, full redraw every frame).
+bool BuildMacGraphicsRules(const std::string& original, uint32_t display_width, uint32_t display_height,
+                           std::string& out) {
+    constexpr uint32_t kMaxRes = 2048;
+    constexpr uint64_t kMaxTextureMB = 2048;
+    // Default resolution: the host display, scaled down (aspect kept) to fit the 2048 cap.
+    uint32_t dw = display_width ? display_width : 1024u, dh = display_height ? display_height : 768u;
+    if (dw > kMaxRes || dh > kMaxRes) {
+        const double k = std::min(static_cast<double>(kMaxRes) / dw, static_cast<double>(kMaxRes) / dh);
+        dw = static_cast<uint32_t>(dw * k) & ~1u;
+        dh = static_cast<uint32_t>(dh * k) & ~1u;
+    }
+    const uint64_t vram_mb = std::min<uint64_t>(kMax32BitReportedVramMB, kMaxTextureMB);
+
+    std::ostringstream o;
+    std::istringstream in(original);
+    std::string line;
+    bool saw_include = false, saw_options = false, saw_dirty_rect = false, in_screen_mode = false;
+    int res_lines = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string t = TrimAscii(line);
+        const bool comment = !t.empty() && t[0] == '#';
+
+        if (!comment && !saw_options && StartsWithNoCase(t, "option ")) {
+            saw_options = true;
+            o << "#############################################################################\n"
+                 "# MackyGames (macOS/Metal): generated from this file, the original is untouched.\n"
+                 "# The device is Metal: no NVIDIA driver workarounds, dirty rects on (Aspyr port).\n"
+                 "if (not $useSoftwareRasterizer)\n"
+                 "   setb supportsDirtyRect                   true\n"
+                 "   boolProp createNVidiaWorkaroundTexture   false\n"
+                 "   boolProp disableTexMemEstimateAdjustment false\n"
+                 "   boolProp useShaders                      true\n"
+                 "   log $logGroup $logLevelInfo \"MackyGames: macOS/Metal graphics rules\"\n"
+                 "endif\n\n";
+        }
+        if (!comment && StartsWithNoCase(t, "option DirtyRect")) saw_dirty_rect = true;
+        if (!comment && StartsWithNoCase(t, "option ScreenModeResolution")) in_screen_mode = true;
+        else if (in_screen_mode && !comment && ToLowerAscii(t) == "end") in_screen_mode = false;
+
+        if (in_screen_mode && !comment && StartsWithNoCase(t, "uintProp ")) {
+            const std::string indent = line.substr(0, line.find_first_not_of(" \t"));
+            std::istringstream ws(t);
+            std::string kw, name;
+            ws >> kw >> name;
+            const std::string n = ToLowerAscii(name);
+            uint32_t v = 0;
+            if (n == "maxreswidth" || n == "maxresheight") v = kMaxRes;
+            else if (n == "defaultreswidth") v = dw;
+            else if (n == "defaultresheight") v = dh;
+            if (v) {
+                o << indent << "uintProp " << name << ' ' << v << "   # MackyGames (was: " << t << ")\n";
+                ++res_lines;
+                continue;
+            }
+        }
+
+        o << line << '\n';
+        if (!comment && ToLowerAscii(t) == "include \"video cards.sgr\"") {
+            saw_include = true;
+            o << "\n# MackyGames: textureMemory 0 (unknown) is what the D3D9 device reports\n"
+                 "# (GetAvailableTextureMem), never the 32 MB fallback; capped at "
+              << kMaxTextureMB << " MB.\n"
+                 "if ($textureMemory = 0)\n"
+                 "   seti textureMemory " << vram_mb << "\n"
+                 "endif\n"
+                 "if ($textureMemory > " << kMaxTextureMB << ")\n"
+                 "   seti textureMemory " << kMaxTextureMB << "\n"
+                 "endif\n";
+        }
+    }
+    if (!saw_include || !saw_options || !saw_dirty_rect || res_lines == 0) return false;
+    out = o.str();
+    if (original.find("\r\n") != std::string::npos) { // keep EA's CRLF line endings
+        std::string crlf;
+        crlf.reserve(out.size() + out.size() / 16);
+        for (char c : out) { if (c == '\n') crlf.push_back('\r'); crlf.push_back(c); }
+        out.swap(crlf);
+    }
+    return true;
+}
+
+// Weak fallback: test_x86_recomp builds win32_vfs.cpp on its own, without win32_system.cpp.
+// Every real build links win32_system.cpp, whose strong definition (the Mac primary display,
+// kept up to date by the host) replaces this one.
+__attribute__((weak)) void GetHostPrimaryDisplaySize(uint32_t& width, uint32_t& height) {
+    width = 1024;
+    height = 768;
+}
+
+Win32Vfs::Win32Vfs() {
+    if (const char* home = std::getenv("HOME"); home && home[0])
+        override_root_ = std::string(home) + "/Library/Application Support/MackyGames/The Sims 2/vfs_overrides";
+}
+
+void Win32Vfs::SetOverrideRoot(const std::string& posix_path) {
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    override_root_ = posix_path;
+    g_path_cache.clear();
+}
+
+// Called with g_vfs_mutex held, on a path that exists. Each source file gets its own folder
+// (hash of its path): every EP/SP has its own Graphics Rules.sgr.
+std::string Win32Vfs::MaybeOverride(const std::string& resolved) {
+    if (override_root_.empty() || EnvFlag("MACKY_RAW_GRAPHICS_RULES")) return resolved;
+    if (ToLowerAscii(fs::path(resolved).filename().string()) != "graphics rules.sgr") return resolved;
+    std::ifstream in(resolved, std::ios::binary);
+    if (!in) return resolved;
+    std::ostringstream text;
+    text << in.rdbuf();
+    uint32_t w = 0, h = 0;
+    GetHostPrimaryDisplaySize(w, h);
+    std::string generated;
+    if (!BuildMacGraphicsRules(text.str(), w, h, generated)) {
+        std::fprintf(stderr, "[vfs] %s: not a Sims 2 rules script, served as is\n", resolved.c_str());
+        return resolved;
+    }
+    uint64_t hash = 1469598103934665603ull; // FNV-1a
+    for (char c : ToLowerAscii(resolved)) { hash ^= static_cast<unsigned char>(c); hash *= 1099511628211ull; } // APFS ignores case
+    char dir[17];
+    std::snprintf(dir, sizeof(dir), "%016llx", static_cast<unsigned long long>(hash));
+    const fs::path out = fs::path(override_root_) / dir / "Graphics Rules.sgr";
+    if (!WriteFileAtomic(out, generated)) {
+        std::fprintf(stderr, "[vfs] cannot write %s, serving the original rules\n", out.c_str());
+        return resolved;
+    }
+    std::fprintf(stderr, "[vfs] Graphics Rules.sgr -> %s (default %ux%u)\n", out.c_str(), w, h);
+    return out.string();
+}
 
 Win32Vfs& Win32Vfs::Instance() {
     static Win32Vfs instance;
@@ -213,8 +391,10 @@ std::string Win32Vfs::ResolvePath(const std::string& win_path, bool create_mode)
         // Native POSIX absolute path
         std::error_code ec;
         if (fs::exists(norm, ec)) {
-            g_path_cache[cache_key] = norm;
-            return norm;
+            if (create_mode) return norm; // the cache only holds read resolutions (overrides)
+            const std::string served = MaybeOverride(norm);
+            g_path_cache[cache_key] = served;
+            return served;
         }
         base_root = "/";
     }
@@ -261,7 +441,8 @@ std::string Win32Vfs::ResolvePath(const std::string& win_path, bool create_mode)
     std::string resolved = ResolveCaseInsensitiveSegments(base_root, segments, create_mode);
 
     std::error_code ec;
-    if (fs::exists(resolved, ec)) {
+    if (!create_mode && fs::exists(resolved, ec)) { // the cache only holds read resolutions
+        resolved = MaybeOverride(resolved);
         g_path_cache[cache_key] = resolved;
     }
     return resolved;

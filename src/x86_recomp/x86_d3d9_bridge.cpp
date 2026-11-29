@@ -180,6 +180,11 @@ struct Bridge {
     bool dump_capturing = false;
     bool live_capturing = false;
     std::chrono::steady_clock::time_point last_live_present{};
+    // Virtual vsync (PresentFrame): the virtual-clock time of the next 60 Hz refresh. A Present
+    // that comes earlier sleeps its thread until then, so a loading-screen render loop does not
+    // take the CPU from the threads that load. MACKY_NO_VSYNC=1 turns it off.
+    uint64_t next_vsync_us = 0;
+    bool no_vsync = false;
     std::unordered_map<uint32_t, softraster::Target> targets; // render target surface -> pixels
 
     // Metal GPU path (Phase 2): fixed-function and programmable (VS / PS translated to MSL)
@@ -829,7 +834,28 @@ uint32_t PresentFrame(Bridge& b) {
     }
     b.dev.draws = 0;
     b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
-    b.exec->RequestYield();
+    // Virtual vsync. D3DPRESENT_PARAMETERS.PresentationInterval (pp[13]): DEFAULT (0) and ONE
+    // wait one refresh, TWO..FOUR wait that many, IMMEDIATE (0x80000000) never waits. The
+    // wait is SleepCurrentThread on the virtual clock: only this thread stops, the others run,
+    // and if every thread is idle the scheduler jumps the clock (no wall-clock block, and the
+    // run stays deterministic). The refresh cadence is fixed (next = previous refresh +
+    // period), like a real display, so a slow frame does not shift the following ones.
+    constexpr uint64_t kRefreshUs = 16667u; // 60 Hz
+    const uint32_t interval = b.dev.init.pp[13];
+    if (!b.no_vsync && interval != 0x80000000u) {
+        const uint64_t frames = (interval >= 2u && interval <= 4u) ? interval : 1u;
+        const uint64_t now_us = b.exec->PeekVirtualMicros();
+        uint64_t shown_us = now_us;
+        if (b.next_vsync_us > now_us) {
+            shown_us = b.next_vsync_us;
+            b.exec->SleepCurrentThread(b.next_vsync_us - now_us); // also requests the yield
+        } else {
+            b.exec->RequestYield();
+        }
+        b.next_vsync_us = shown_us + frames * kRefreshUs;
+    } else {
+        b.exec->RequestYield();
+    }
     return kOk;
 }
 
@@ -1786,6 +1812,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             e.ReadGuestBytes(a[1], pp, sizeof(pp));
             if (pp[0]) b->dev.init.pp[0] = pp[0];
             if (pp[1]) b->dev.init.pp[1] = pp[1];
+            b->dev.init.pp[13] = pp[13]; // PresentationInterval (virtual vsync in PresentFrame)
             if (Res* bb = b->Find(b->dev.backbuffer)) { b->UnlockSub(*bb, 0); bb->width = b->dev.init.pp[0]; bb->height = b->dev.init.pp[1]; bb->host.clear(); ++bb->gen; }
             std::printf("[x86 D3D9 Reset] %ux%u windowed=%u\n", b->dev.init.pp[0], b->dev.init.pp[1], pp[8]);
         }
@@ -2362,6 +2389,7 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     }
     b->live_capturing = b->exec->HasPresentFrameCallback();
     b->capturing = b->dump_capturing || b->live_capturing;
+    if (const char* nv = std::getenv("MACKY_NO_VSYNC")) b->no_vsync = nv[0] != '\0' && nv[0] != '0';
 
     // Metal GPU path unless MACKY_USE_SOFTRASTER (or no Metal device / metallib): then the
     // reference rasterizer draws capture frames only, as before.
