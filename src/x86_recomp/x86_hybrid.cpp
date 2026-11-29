@@ -1663,6 +1663,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         coverage.bits.assign((coverage.size + 7u) / 8u, 0);
         coverage.Load();
     }
+    // A nested run starts where lifted code handed over (s.interp, an import's return): the
+    // previous interpreted EIP of this thread did not jump here, so it is no arrival either.
+    if (nested && !coverage.dir.empty()) coverage.prev_eip[CurrentThreadId()] = cpu.eip;
 
     for (uint64_t step = first_step; step < max_steps; ++step) {
         if (nested && (cpu.eip & 0xFFFF0000u) == kNativeReturnBase) {
@@ -1880,11 +1883,19 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             if (lf != lifted_fns_.end() &&
                 !(nested && step == first_step && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&
                   lifted_frames_.back().fn == lf->second)) {
+                // The whole function ran natively and cpu.eip is now where its RET went. The
+                // coverage recorder never saw those instructions: without this it would log
+                // "<first byte of the function> entry -> return address" (Sims 2: "call 40f318
+                // 428a86"), and the recompiler would take that return address, in the middle of
+                // the caller, as a function root.
+                auto after_native = [&] {
+                    if (!coverage.dir.empty()) coverage.prev_eip[CurrentThreadId()] = cpu.eip;
+                };
                 if (nested) {
-                    if (CallLifted(cpu, step, lf->second)) continue; // failures unwind to the outermost call
+                    if (CallLifted(cpu, step, lf->second)) { after_native(); continue; } // failures unwind to the outermost call
                 } else {
                     try {
-                        if (CallLifted(cpu, step, lf->second)) continue;
+                        if (CallLifted(cpu, step, lf->second)) { after_native(); continue; }
                     } catch (LiftedUnwind& u) {
                         cpu = u.cpu;
                         step = u.result.steps_executed;

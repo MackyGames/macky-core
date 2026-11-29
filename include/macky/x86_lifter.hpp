@@ -52,6 +52,15 @@ public:
     /** edges.txt contents; appended (deduplicated). Unknown kinds and call/icall self-edges (an
      *  import retried at its CALL, not a function entry) are skipped and counted. */
     bool ParseEdges(const std::string& text, std::string* error = nullptr);
+    /**
+     * Drops call/icall edges the exe's bytes prove impossible, counted in SkippedEdgeLines():
+     *  - a direct `call rel32` that "arrived" anywhere but its target;
+     *  - an arrival at the return address of a `call rel32` into from_va.
+     * Recorders older than the fix wrote both when the callee ran as lifted ARM64 code (the
+     * interpreter saw its entry, then the caller's return address). Returns how many it dropped.
+     * LoadFromDirectory(dir, pe) applies it.
+     */
+    size_t DropImpossibleCalls(const PeImage& pe);
 
     /** Builders for tests and tools. MarkExecuted needs SetExecBits / Reset first. */
     void Reset(uint32_t image_base, uint32_t size_of_image);

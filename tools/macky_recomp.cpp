@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
     std::cout << "[macky_recomp] " << exe << "\n"
               << "  .text " << Hex(text_begin) << ".." << Hex(text_end) << " | coverage: "
               << coverage.ExecutedInstructionCount() << " executed instructions, " << called_total
-              << " called functions, " << covered_in_text << " in .text, lifting " << roots.size() << " roots\n";
+              << " called functions (" << coverage.SkippedEdgeLines() << " impossible edges dropped), " << covered_in_text << " in .text, lifting " << roots.size() << " roots\n";
 
     macky::LiftOptions opts;
     opts.coverage = &coverage;

@@ -1249,6 +1249,90 @@ void TestChunkedModule(const fs::path& dir) {
     std::cout << "[test_x86_recomp] chunked module (LiftModule -> per-chunk clang++ -> .dylib -> LoadLiftedModule, ABI/image checks, lift_ranges) OK\n";
 }
 
+/**
+ * Sims 2 (Sims2EP9.exe, 2026-11-29): a coverage run with a native module recorded "call 40f318
+ * 428a86". The interpreter logged 0x40f318 (`call 0x4076ae`), ran that whole function as ARM64 and
+ * next saw the caller's return address 0x428a86 (after `call 0x40f318` at 0x428a81, inside
+ * 0x4288c6). The recompiler took 0x428a86 as a function root; the interpreter, back in 0x4288c6,
+ * entered it as a function with frame_esp on a saved register, its s.interp wrote the sentinel
+ * there (edi = 0xdeae000c after `pop edi`) and the final `leave; ret` popped the outer frame's
+ * sentinel: "Guest returned past a lifted native frame".
+ *
+ * Same shape here: E (native) calls C (uncovered, interpreted); C calls F (native), returns to R
+ * and R jumps to uncovered L (`mov eax, esi; pop esi; ret`).
+ */
+void TestReturnAddressIsNotARoot(const fs::path& dir) {
+    constexpr uint32_t kC = 0x00401040u, kR = 0x0040104Bu, kL = 0x00401050u, kF = 0x00401080u, kG = 0x004010A0u;
+    Asm a;
+    a.Call(kC);                   // E: call C
+    a.Put({0xA3}); a.U32(kData);  //    mov [kData], eax
+    const uint32_t entry_end = a.at + 1;
+    a.Put({0xC3});
+    a.Org(kC);
+    a.Put({0x56, 0xBE, 0x05, 0x00, 0x00, 0x00}); // C: push esi; mov esi, 5
+    a.Call(kF);                                  //    call F
+    assert(a.at == kR);
+    a.Put({0xEB, int(kL - (kR + 2))});           // R: jmp L
+    a.Org(kL);
+    a.Put({0x89, 0xF0, 0x5E, 0xC3});             // L: mov eax, esi; pop esi; ret
+    a.Org(kF);
+    a.Call(kG);                                  // F: call G (first byte E8, like 0x40f318)
+    a.Put({0xC3});
+    a.Org(kG);
+    a.Put({0xC3});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"MackyMix"})));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, entry_end);
+    MarkRange(cov, kR, kR + 2);
+    MarkRange(cov, kF, kF + 6);
+    MarkRange(cov, kG, kG + 1);
+    // Real arrivals, then what the old recorder wrote after F ran natively: the kind comes from
+    // F's first byte (E8 -> call; an `FF /2` first instruction would have written icall).
+    assert(cov.ParseEdges("call 401000 401040\ncall 401046 401080\ncall 401080 4010a0\n"
+                          "call 401080 40104b\nicall 401080 40104b\nret 401085 40104b\n"));
+    assert(cov.CalledFunctions().count(kR) == 1);
+    std::vector<uint32_t> bogus_roots{kText};
+    for (uint32_t f : cov.CalledFunctions()) bogus_roots.push_back(f);
+
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    opts.seed_from_coverage = false;
+    opts.native_import_bindings = false;
+    macky::X86StaticLifter lifter;
+    auto run_module = [&](const std::vector<uint32_t>& roots, const std::string& name) {
+        const macky::LiftedModuleSources mod = lifter.LiftModule(pe, roots, opts, 250);
+        assert(mod.success);
+        const fs::path dylib = BuildChunkedModule(dir, name, mod);
+        assert(!dylib.empty());
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        std::string err;
+        assert(exec.LoadLiftedModule(dylib.string(), err));
+        return std::make_pair(mod.entries, exec.RunFromEntry(200000));
+    };
+
+    // The old map: R is a root and the run dies exactly like Sims 2 did.
+    const auto [bad_entries, bad] = run_module(bogus_roots, "false_root");
+    assert(std::find(bad_entries.begin(), bad_entries.end(), kR) != bad_entries.end());
+    assert(bad.error.find("Guest returned past a lifted native frame") != std::string::npos);
+
+    // The cleanup drops both impossible calls (the ret edge stays: it is a real arrival).
+    assert(cov.DropImpossibleCalls(pe) == 2);
+    assert(cov.SkippedEdgeLines() == 2 && cov.Edges().size() == 4);
+    assert((cov.CalledFunctions() == std::set<uint32_t>{kC, kF, kG}));
+    assert(cov.DropImpossibleCalls(pe) == 0);
+    std::vector<uint32_t> roots{kText};
+    for (uint32_t f : cov.CalledFunctions()) roots.push_back(f);
+    const auto [entries, good] = run_module(roots, "no_false_root");
+    assert((entries == std::vector<uint32_t>{kText, kF, kG}));
+    if (!good.error.empty()) std::cerr << "[test_x86_recomp] run failed: " << good.error << "\n";
+    assert(good.halted_cleanly && good.error.empty() && good.final_cpu.regs[0] == 5u);
+    std::cout << "[test_x86_recomp] a callee's return address is not a function root (CoverageMap::DropImpossibleCalls) OK\n";
+}
+
 int main() {
     auto pe_bytes = BuildSyntheticPe32();
     macky::PeImage pe;
@@ -1350,6 +1434,7 @@ int main() {
     // Phases 4-5: hybrid native/interpreter execution and differential testing.
     TestHybridEndToEnd(temp_dir);
     TestChunkedModule(temp_dir);
+    TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialNative(temp_dir);
 
     // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.

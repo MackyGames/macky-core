@@ -69,7 +69,36 @@ bool CoverageMap::LoadFromDirectory(const std::string& dir, uint32_t image_base,
 }
 
 bool CoverageMap::LoadFromDirectory(const std::string& dir, const PeImage& pe, std::string* error) {
-    return LoadFromDirectory(dir, pe.ImageBase(), pe.SizeOfImage(), error);
+    if (!LoadFromDirectory(dir, pe.ImageBase(), pe.SizeOfImage(), error)) return false;
+    DropImpossibleCalls(pe);
+    return true;
+}
+
+size_t CoverageMap::DropImpossibleCalls(const PeImage& pe) {
+    // Target of a `call rel32` at va (one segment / rep prefix allowed, as the recorder reads it).
+    auto direct_call_target = [&](uint32_t va, uint32_t& target, uint32_t& next) -> bool {
+        const uint8_t* p = pe.DataAtVa(va, 6);
+        if (!p) return false;
+        const uint32_t i = (p[0] == 0x3E || p[0] == 0x2E || p[0] == 0xF2 || p[0] == 0xF3) ? 1u : 0u;
+        if (p[i] != 0xE8) return false;
+        int32_t rel = 0;
+        std::memcpy(&rel, p + i + 1, sizeof(rel));
+        next = va + i + 5u;
+        target = next + static_cast<uint32_t>(rel);
+        return true;
+    };
+    const size_t before = edges_.size();
+    edges_.erase(std::remove_if(edges_.begin(), edges_.end(), [&](const CoverageEdge& e) {
+        if (e.kind != CoverageEdgeKind::Call && e.kind != CoverageEdgeKind::IndirectCall) return false;
+        uint32_t target = 0, next = 0;
+        if (e.kind == CoverageEdgeKind::Call && direct_call_target(e.from_va, target, next) && target != e.to_va) return true;
+        // to_va right after `call from_va`: the caller's return point, reached when from_va returned.
+        return e.to_va >= 5u && direct_call_target(e.to_va - 5u, target, next) && next == e.to_va && target == e.from_va;
+    }), edges_.end());
+    const size_t dropped = before - edges_.size();
+    skipped_edge_lines_ += static_cast<uint32_t>(dropped);
+    if (dropped) IndexEdges();
+    return dropped;
 }
 
 bool CoverageMap::SetExecBits(std::vector<uint8_t> bits, uint32_t image_base, uint32_t size_of_image,
