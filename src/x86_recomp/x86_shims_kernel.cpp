@@ -256,18 +256,17 @@ void X86HybridExecutor::RegisterKernelShims() {
         const uint32_t aligned_sz = (std::max(sz, 0x1000u) + 0xFFFu) & ~0xFFFu;
         if (std::getenv("MACKY_TRACE_VALLOC")) std::fprintf(stderr, "[valloc] addr=0x%08x size=0x%x type=0x%x\n", addr, sz, type);
         if (addr != 0) {
-            const bool in_main = (addr >= exec.guest_base_ && static_cast<uint64_t>(addr - exec.guest_base_) + aligned_sz <= exec.memory_.size());
-            if (!in_main) {
-                bool found = false;
-                for (auto& reg : exec.dynamic_regions_) {
-                    if (addr >= reg.base && static_cast<uint64_t>(addr - reg.base) + aligned_sz <= reg.data.size()) {
-                        found = true;
-                        break;
-                    }
+            // Outside the main window (or an earlier region): commit it in the flat 4 GB space,
+            // so the interpreter and lifted code (guest_mem + va) see the same zeroed pages.
+            const uint32_t reg_base = addr & ~0xFFFu;
+            const uint32_t reg_size = aligned_sz + 0x1000u;
+            if (!exec.IsGuestRangeMapped(addr, aligned_sz) && aligned_sz <= 0x04000000u &&
+                static_cast<uint64_t>(reg_base) + reg_size <= GuestMemory::kSpan && reg_base >= kNullGuardEnd) {
+                if (!exec.memory_.Commit(reg_base, reg_size)) {
+                    cpu.regs[0] = 0u;
+                    return true;
                 }
-                if (!found && aligned_sz <= 0x04000000u) {
-                    exec.dynamic_regions_.push_back({addr & ~0xFFFu, std::vector<uint8_t>(aligned_sz + 0x1000u, 0)});
-                }
+                exec.dynamic_regions_.push_back({reg_base, reg_size});
             }
             cpu.regs[0] = addr;
         } else {
@@ -320,6 +319,13 @@ void X86HybridExecutor::RegisterKernelShims() {
             const uint32_t start = addr & ~0xFFFu;
             const uint32_t end = (addr + sz + 0xFFFu) & ~0xFFFu;
             exec.FillGuest(start, 0, end - start);
+        }
+        // MEM_RELEASE of a region VirtualAlloc committed at an explicit address: gone, and its
+        // pages read as zero if allocated again (main-window allocations stay: bump allocator).
+        if ((type & 0x8000u) != 0) {
+            for (size_t i = 0; i < exec.dynamic_regions_.size(); ++i) {
+                if (exec.dynamic_regions_[i].base == (addr & ~0xFFFu)) { exec.ReleaseDynamicRegion(i); break; }
+            }
         }
         cpu.regs[0] = 1;
         return true;

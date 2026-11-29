@@ -19,24 +19,32 @@ struct X86State; // X86StaticLifter::RuntimePrelude()
 namespace macky {
 
 /**
- * Guest address space backing store. Anonymous mmap: pages are zero and only take host RAM
- * once touched, so a 32-bit process can get its full ~2 GB without the host paying for it.
+ * Flat 32-bit guest address space: one 4 GB host reservation (PROT_NONE + MAP_NORESERVE, no
+ * host RAM) where guest VA v lives at data() + v, so lifted code can use guest_mem + va for
+ * any VA. Only committed ranges are read/write; their pages are zero and take host RAM once
+ * touched. Host pages are 16 KB on Apple Silicon, so Commit rounds out to them (the executor
+ * keeps the exact 4 KB guest bounds) and Release only drops whole host pages.
+ * [0, kNullGuardEnd) is never committed: a NULL access faults, as on Windows.
  */
 class GuestMemory {
 public:
+    static constexpr uint64_t kSpan = 0x100000000ull;
+    static constexpr uint32_t kNullGuardEnd = 0x00010000u;
+
     GuestMemory() = default;
     ~GuestMemory();
     GuestMemory(const GuestMemory&) = delete;
     GuestMemory& operator=(const GuestMemory&) = delete;
 
-    bool Reset(size_t size); // all zero
+    bool Reset();                              // fresh reservation, nothing committed
+    bool Commit(uint32_t va, uint64_t size);   // read/write; already committed bytes are kept
+    bool Release(uint32_t va, uint64_t size);  // whole host pages inside the range: zero + PROT_NONE
+    static size_t HostPageSize();
     uint8_t* data() { return data_; }
     const uint8_t* data() const { return data_; }
-    size_t size() const { return size_; }
 
 private:
     uint8_t* data_ = nullptr;
-    size_t size_ = 0;
 };
 
 struct HybridCpuState {
@@ -95,6 +103,11 @@ public:
     bool ReadGuestU32(uint32_t va, uint32_t& out) const;
     bool WriteGuestU32(uint32_t va, uint32_t val);
     std::string ReadGuestCString(uint32_t va, size_t max_len = 512) const;
+    // True when [va, va + size) is committed guest memory (main window, TEB/PEB or a VirtualAlloc
+    // region): exactly what lifted code may touch through guest_mem + va.
+    bool IsGuestRangeMapped(uint32_t va, size_t size) const;
+    // Host pointer for a committed guest range, nullptr otherwise. Valid until the next LoadPe.
+    uint8_t* TranslateGuestPtr(uint32_t va, size_t size = 1);
 
     bool Push32(HybridCpuState& cpu, uint32_t val);
     bool Pop32(HybridCpuState& cpu, uint32_t& out);
@@ -244,7 +257,8 @@ private:
     bool WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result);
 
     const PeImage* pe_ = nullptr;
-    uint32_t guest_base_ = 0;
+    uint32_t guest_base_ = 0;   // start of the main window (image, heap, main stack)
+    uint32_t main_size_ = 0;    // its size; committed as [max(guest_base_, 64 KB), guest_base_ + main_size_)
     uint32_t image_base_ = 0;
     GuestMemory memory_;
     std::string cache_dir_;
@@ -263,20 +277,29 @@ private:
     std::unordered_map<uint32_t, std::vector<uint32_t>> heap_free_small_; // capacity <= 64 KB -> blocks
     std::multimap<uint32_t, uint32_t> heap_free_large_;                   // capacity -> block
 
-    static constexpr uint32_t kNullGuardEnd = 0x00010000u; // unmapped NULL page range, as on Windows
+    static constexpr uint32_t kNullGuardEnd = GuestMemory::kNullGuardEnd; // unmapped NULL page range, as on Windows
     static constexpr uint32_t kTebBase = 0x7FFDE000u;
     static constexpr uint32_t kTebSize = 0x4000u;
     static constexpr uint32_t kTebPageSize = 0x1000u; // the TEB proper; PEB and loader data follow
     static constexpr uint32_t kTebTlsSlots = 0xE10u;  // TEB.TlsSlots[64]
-    std::vector<uint8_t> teb_peb_mem_;
+    // The live TEB/PEB pages inside the flat space (fs: base); nullptr before LoadPe.
+    uint8_t* TebHost() { return teb_committed_ ? memory_.data() + kTebBase : nullptr; }
+    bool teb_committed_ = false;
 
+    // VirtualAlloc at an explicit address outside the main window: committed in the flat space.
     struct DynamicRegion {
         uint32_t base = 0;
-        std::vector<uint8_t> data;
+        uint32_t size = 0;
     };
     std::vector<DynamicRegion> dynamic_regions_;
+    // MEM_RELEASE of dynamic_regions_[idx]: its bytes no other range covers read as zero again,
+    // and host pages nothing else covers go back to PROT_NONE.
+    void ReleaseDynamicRegion(size_t idx);
 
     static constexpr uint32_t kTrampolineBase = 0x7F000000u;
+    // Committed host-side only (zero bytes) so a lifted read of an import "address" does not
+    // fault the host; the interpreter still treats it as unmapped (it dispatches by EIP).
+    static constexpr uint32_t kTrampolineSpan = 0x00100000u;
     uint32_t next_synth_tramp_ = kTrampolineBase + 0x10000u;
     std::unordered_map<uint32_t, std::string> trampoline_to_func_;
     std::unordered_map<std::string, ImportHandler> import_handlers_;

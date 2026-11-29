@@ -1028,6 +1028,115 @@ void TestHybridEndToEnd(const fs::path& dir) {
     std::cout << "[test_x86_recomp] hybrid end-to-end (dlopen module, s.import_call -> shim, s.interp -> interpreter -> native) OK\n";
 }
 
+/** Flat 4 GB guest space: committed ranges, NULL guard, TEB/PEB at their Windows VAs. */
+void TestFlatGuestSpace() {
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32({0xC3})));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    uint32_t v = 0;
+    assert(exec.ReadGuestU32(0x7FFDE018u, v) && v == 0x7FFDE000u);     // TEB.NtTib.Self
+    assert(exec.ReadGuestU32(0x7FFDE030u, v) && v == 0x7FFDF000u);     // TEB.ProcessEnvironmentBlock
+    assert(exec.ReadGuestU32(0x7FFDF008u, v) && v == pe.ImageBase()); // PEB.ImageBaseAddress
+    uint8_t* teb = exec.TranslateGuestPtr(0x7FFDE000u, 0x4000u);
+    uint8_t* image = exec.TranslateGuestPtr(pe.ImageBase());
+    assert(teb && image && teb - image == static_cast<std::ptrdiff_t>(0x7FFDE000u - pe.ImageBase())); // one flat base
+    assert(!exec.TranslateGuestPtr(0u) && !exec.TranslateGuestPtr(0xFFFCu, 4));      // NULL guard
+    assert(!exec.TranslateGuestPtr(0x7FFDE000u, 0x4001u));                           // past the PEB pages
+    assert(!exec.IsGuestRangeMapped(0x70000000u, 4) && !exec.ReadGuestU32(0x70000000u, v));
+    std::cout << "[test_x86_recomp] flat 4 GB guest space (TEB/PEB, NULL guard, bounds) OK\n";
+}
+
+/**
+ * MSVC SEH frame through fs: in lifted code, bit-exact against the interpreter:
+ * fs:[0] read/link/unlink, fs:[0x18] (TEB self) and fs:[0x30] -> PEB.ImageBaseAddress.
+ */
+void TestLiftedFsSeh(const fs::path& dir) {
+    Asm a;
+    a.Put({0x64, 0xA1}); a.U32(0u);                     // mov eax, fs:[0]
+    a.Put({0x50});                                      // push eax
+    a.Put({0x64, 0x89, 0x25}); a.U32(0u);               // mov fs:[0], esp
+    a.Put({0x64, 0x8B, 0x0D}); a.U32(0x18u);            // mov ecx, fs:[0x18]
+    a.Put({0x89, 0x0D}); a.U32(kData);                  // mov [kData], ecx
+    a.Put({0x64, 0x8B, 0x15}); a.U32(0u);               // mov edx, fs:[0]
+    a.Put({0x89, 0x15}); a.U32(kData + 4u);             // mov [kData+4], edx
+    a.Put({0x64, 0x8B, 0x1D}); a.U32(0x30u);            // mov ebx, fs:[0x30]
+    a.Put({0x8B, 0x5B, 0x08});                          // mov ebx, [ebx+8]
+    a.Put({0x89, 0x1D}); a.U32(kData + 8u);             // mov [kData+8], ebx
+    a.Put({0x8B, 0x31});                                // mov esi, [ecx] (TEB via its self pointer)
+    a.Put({0x89, 0x35}); a.U32(kData + 12u);            // mov [kData+12], esi
+    a.Put({0x58});                                      // pop eax
+    a.Put({0x64, 0xA3}); a.U32(0u);                     // mov fs:[0], eax
+    a.Put({0x64, 0xA1}); a.U32(0u);                     // mov eax, fs:[0]
+    a.Put({0xA3}); a.U32(kData + 16u);                  // mov [kData+16], eax
+    a.Put({0xC3});                                      // ret
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x10u);
+    uint32_t d[5]{};
+    std::memcpy(d, interp.data.data(), sizeof(d));
+    assert(d[0] == 0x7FFDE000u && d[2] == pe.ImageBase() && d[4] == 0xFFFFFFFFu);
+    assert(d[1] == d[3] && d[1] == interp.res.final_cpu.regs[4] - 8u); // the frame pushed below the return address
+
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "fs_seh", {}, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    LiftedCall call = LoadLiftedModule(dir, "fs_seh", lifted.cpp_source);
+    assert(call);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x10u);
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0);
+    AssertSameState(interp, native, "fs: SEH");
+    std::cout << "[test_x86_recomp] lifted fs:[0] SEH link/unlink + fs:[0x18]/fs:[0x30] vs interpreter OK\n";
+}
+
+/**
+ * Lifted code touching VirtualAlloc(0x70000000) memory through guest_mem + va, then
+ * VirtualFree(MEM_RELEASE) + VirtualAlloc again at the same address reads zero.
+ */
+void TestLiftedHighVirtualAlloc(const fs::path& dir) {
+    constexpr uint32_t kHigh = 0x70000000u;
+    auto valloc = [](Asm& a) {
+        a.Put({0x6A, 0x04});                            // push PAGE_READWRITE
+        a.Put({0x68}); a.U32(0x3000u);                  // push MEM_COMMIT | MEM_RESERVE
+        a.Put({0x68}); a.U32(0x10000u);                 // push 64 KB
+        a.Put({0x68}); a.U32(kHigh);                    // push 0x70000000
+        a.Put({0xFF, 0x15}); a.U32(kIat);               // call [VirtualAlloc]
+    };
+    Asm a;
+    valloc(a);
+    a.Put({0x89, 0xC6});                                // mov esi, eax
+    a.Put({0xC7, 0x06}); a.U32(0xCAFEBABEu);            // mov dword [esi], 0xCAFEBABE
+    a.Put({0xC7, 0x86}); a.U32(0xFFFCu); a.U32(0x11223344u); // mov dword [esi+0xFFFC], 0x11223344
+    a.Put({0x8B, 0x06});                                // mov eax, [esi]
+    a.Put({0x03, 0x86}); a.U32(0xFFFCu);                // add eax, [esi+0xFFFC]
+    a.Put({0xA3}); a.U32(kData);                        // mov [kData], eax
+    a.Put({0x89, 0x35}); a.U32(kData + 4u);             // mov [kData+4], esi
+    a.Put({0x68}); a.U32(0x8000u);                      // push MEM_RELEASE
+    a.Put({0x6A, 0x00});                                // push 0
+    a.Put({0x56});                                      // push esi
+    a.Put({0xFF, 0x15}); a.U32(kIat + 4u);              // call [VirtualFree]
+    valloc(a);
+    a.Put({0x8B, 0x00});                                // mov eax, [eax]
+    a.Put({0xA3}); a.U32(kData + 8u);                   // mov [kData+8], eax
+    a.Put({0xC3});                                      // ret
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"VirtualAlloc", "VirtualFree"})));
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x10u);
+    uint32_t d[3]{};
+    std::memcpy(d, interp.data.data(), sizeof(d));
+    assert(d[0] == 0xCAFEBABEu + 0x11223344u && d[1] == kHigh && d[2] == 0u);
+
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "high_valloc", {}, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    LiftedCall call = LoadLiftedModule(dir, "high_valloc", lifted.cpp_source);
+    assert(call);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x10u);
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0 && native.stats.import_calls == 3);
+    AssertSameState(interp, native, "VirtualAlloc 0x70000000");
+    std::cout << "[test_x86_recomp] lifted access to VirtualAlloc(0x70000000) + MEM_RELEASE re-zero vs interpreter OK\n";
+}
+
 } // namespace
 
 int main() {
@@ -1131,6 +1240,11 @@ int main() {
     // Phases 4-5: hybrid native/interpreter execution and differential testing.
     TestHybridEndToEnd(temp_dir);
     TestDifferentialNative(temp_dir);
+
+    // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.
+    TestFlatGuestSpace();
+    TestLiftedFsSeh(temp_dir);
+    TestLiftedHighVirtualAlloc(temp_dir);
 
     fs::remove_all(temp_dir);
     std::cout << "[test_x86_recomp] Lifted " << lifted.instructions_lifted

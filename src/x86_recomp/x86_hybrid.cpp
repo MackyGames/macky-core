@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include <sys/mman.h>
+#include <unistd.h>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -34,18 +35,43 @@ namespace fs = std::filesystem;
 namespace macky {
 
 GuestMemory::~GuestMemory() {
-    if (data_) munmap(data_, size_);
+    if (data_) munmap(data_, kSpan);
 }
 
-bool GuestMemory::Reset(size_t size) {
-    if (data_) munmap(data_, size_);
+size_t GuestMemory::HostPageSize() {
+    static const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE)); // 16 KB on Apple Silicon
+    return page;
+}
+
+bool GuestMemory::Reset() {
+    if (data_) munmap(data_, kSpan);
     data_ = nullptr;
-    size_ = 0;
-    void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void* p = mmap(nullptr, kSpan, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return false;
     data_ = static_cast<uint8_t*>(p);
-    size_ = size;
     return true;
+}
+
+bool GuestMemory::Commit(uint32_t va, uint64_t size) {
+    if (!data_ || size == 0) return false;
+    const uint64_t page = HostPageSize();
+    uint64_t lo = std::max<uint64_t>(va, kNullGuardEnd) & ~(page - 1);
+    if (lo < kNullGuardEnd) lo = kNullGuardEnd; // kNullGuardEnd is host-page aligned (64 KB)
+    const uint64_t hi = std::min<uint64_t>((static_cast<uint64_t>(va) + size + page - 1) & ~(page - 1), kSpan);
+    if (hi <= lo) return false;
+    // mprotect keeps the contents of pages that were already committed (overlapping commits).
+    return mprotect(data_ + lo, static_cast<size_t>(hi - lo), PROT_READ | PROT_WRITE) == 0;
+}
+
+bool GuestMemory::Release(uint32_t va, uint64_t size) {
+    if (!data_) return false;
+    const uint64_t page = HostPageSize();
+    const uint64_t lo = (static_cast<uint64_t>(va) + page - 1) & ~(page - 1);
+    const uint64_t hi = std::min<uint64_t>((static_cast<uint64_t>(va) + size) & ~(page - 1), kSpan);
+    if (hi <= lo) return true; // no whole host page inside
+    // A fresh PROT_NONE mapping over the range drops the pages (host RAM and contents).
+    void* p = mmap(data_ + lo, static_cast<size_t>(hi - lo), PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    return p != MAP_FAILED;
 }
 
 namespace {
@@ -451,7 +477,22 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
                       ? 0u
                       : (image_base_ > 0x00400000u ? image_base_ - 0x00400000u : 0u);
 
-    if (!memory_.Reset(memory_size)) return false;
+    // The main window must not run into the import trampolines / TEB / PEB above it: they share
+    // the flat space now, so an overlap would let the heap overwrite them.
+    if (guest_base_ < kTrampolineBase && static_cast<uint64_t>(guest_base_) + memory_size > kTrampolineBase) {
+        memory_size = kTrampolineBase - guest_base_;
+    } else if (static_cast<uint64_t>(guest_base_) + memory_size > GuestMemory::kSpan) {
+        memory_size = static_cast<uint32_t>(GuestMemory::kSpan - guest_base_);
+    }
+    if (static_cast<uint64_t>(image_base_) + pe.SizeOfImage() > static_cast<uint64_t>(guest_base_) + memory_size) return false;
+    main_size_ = memory_size;
+    teb_committed_ = false;
+    if (!memory_.Reset() || !memory_.Commit(guest_base_, main_size_) ||
+        !memory_.Commit(kTrampolineBase, kTrampolineSpan) || !memory_.Commit(kTebBase, kTebSize)) {
+        main_size_ = 0;
+        return false;
+    }
+    teb_committed_ = true;
     dynamic_regions_.clear();
     heap_live_.clear();
     heap_free_small_.clear();
@@ -498,7 +539,7 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     }
 
     // Initialize minimal 32-bit Windows TEB/PEB at 0x7FFDE000..0x7FFE2000 for fs:[0x30] etc.
-    teb_peb_mem_.assign(kTebSize, 0);
+    // (committed above in the flat space: zero, so lifted fs: accesses hit the same bytes)
     WriteGuestU32(kTebBase + 0x00u, 0xFFFFFFFFu);        // TEB.NtTib.ExceptionList
     WriteGuestU32(kTebBase + 0x18u, kTebBase);           // TEB.NtTib.Self
     WriteGuestU32(kTebBase + 0x20u, 1000u);              // TEB.ClientId.UniqueProcess
@@ -585,41 +626,61 @@ uint32_t X86HybridExecutor::RegisterSyntheticTrampoline(const std::string& name,
     return va;
 }
 
-bool X86HybridExecutor::ReadGuestBytes(uint32_t va, void* dst, size_t size) const {
-    if (va >= kTebBase && va + size <= kTebBase + kTebSize && teb_peb_mem_.size() == kTebSize) {
-        std::memcpy(dst, teb_peb_mem_.data() + (va - kTebBase), size);
-        return true;
-    }
-    for (const auto& reg : dynamic_regions_) {
-        if (va >= reg.base && static_cast<uint64_t>(va - reg.base) + size <= reg.data.size()) {
-            std::memcpy(dst, reg.data.data() + (va - reg.base), size);
-            return true;
-        }
-    }
+bool X86HybridExecutor::IsGuestRangeMapped(uint32_t va, size_t size) const {
+    if (!memory_.data()) return false;
+    const uint64_t end = static_cast<uint64_t>(va) + size;
     // Windows never maps the first 64 KB: a NULL (or NULL + small offset) access must fault,
     // not silently land in guest memory and run on into the image at 0x400000.
-    if (va < guest_base_ || va < kNullGuardEnd) return false;
-    const uint64_t off = static_cast<uint64_t>(va - guest_base_);
-    if (off + size > memory_.size()) return false;
-    std::memcpy(dst, memory_.data() + off, size);
+    const uint64_t main_lo = std::max<uint64_t>(guest_base_, kNullGuardEnd);
+    if (va >= main_lo && end <= static_cast<uint64_t>(guest_base_) + main_size_) return true;
+    if (teb_committed_ && va >= kTebBase && end <= static_cast<uint64_t>(kTebBase) + kTebSize) return true;
+    for (const auto& reg : dynamic_regions_) {
+        if (va >= reg.base && end <= static_cast<uint64_t>(reg.base) + reg.size) return true;
+    }
+    return false;
+}
+
+uint8_t* X86HybridExecutor::TranslateGuestPtr(uint32_t va, size_t size) {
+    return IsGuestRangeMapped(va, size) ? memory_.data() + va : nullptr;
+}
+
+void X86HybridExecutor::ReleaseDynamicRegion(size_t idx) {
+    if (idx >= dynamic_regions_.size()) return;
+    const DynamicRegion reg = dynamic_regions_[idx];
+    dynamic_regions_.erase(dynamic_regions_.begin() + static_cast<std::ptrdiff_t>(idx));
+    // 4 KB guest pages no other range still covers read as zero if committed again.
+    for (uint64_t pg = reg.base; pg < static_cast<uint64_t>(reg.base) + reg.size; pg += 0x1000u) {
+        const uint32_t va = static_cast<uint32_t>(pg);
+        if (!IsGuestRangeMapped(va, 1)) std::memset(memory_.data() + va, 0, 0x1000u);
+    }
+    // Host pages that nothing else touches go back to PROT_NONE: lifted code faults on them.
+    const uint64_t hp = GuestMemory::HostPageSize();
+    const uint64_t lo = reg.base & ~(hp - 1);
+    const uint64_t hi = (static_cast<uint64_t>(reg.base) + reg.size + hp - 1) & ~(hp - 1);
+    auto touched = [&](uint64_t a, uint64_t b) {
+        auto overlaps = [&](uint64_t x, uint64_t y) { return x < b && a < y; };
+        if (overlaps(guest_base_, static_cast<uint64_t>(guest_base_) + main_size_)) return true;
+        if (overlaps(kTrampolineBase, static_cast<uint64_t>(kTrampolineBase) + kTrampolineSpan)) return true;
+        if (overlaps(kTebBase, static_cast<uint64_t>(kTebBase) + kTebSize)) return true;
+        for (const auto& r : dynamic_regions_) {
+            if (overlaps(r.base, static_cast<uint64_t>(r.base) + r.size)) return true;
+        }
+        return false;
+    };
+    for (uint64_t p = lo; p < hi; p += hp) {
+        if (!touched(p, p + hp)) memory_.Release(static_cast<uint32_t>(p), hp);
+    }
+}
+
+bool X86HybridExecutor::ReadGuestBytes(uint32_t va, void* dst, size_t size) const {
+    if (!IsGuestRangeMapped(va, size)) return false;
+    std::memcpy(dst, memory_.data() + va, size);
     return true;
 }
 
 bool X86HybridExecutor::WriteGuestBytes(uint32_t va, const void* src, size_t size) {
-    if (va >= kTebBase && va + size <= kTebBase + kTebSize && teb_peb_mem_.size() == kTebSize) {
-        std::memcpy(teb_peb_mem_.data() + (va - kTebBase), src, size);
-        return true;
-    }
-    for (auto& reg : dynamic_regions_) {
-        if (va >= reg.base && static_cast<uint64_t>(va - reg.base) + size <= reg.data.size()) {
-            std::memcpy(reg.data.data() + (va - reg.base), src, size);
-            return true;
-        }
-    }
-    if (va < guest_base_ || va < kNullGuardEnd) return false;
-    const uint64_t off = static_cast<uint64_t>(va - guest_base_);
-    if (off + size > memory_.size()) return false;
-    std::memcpy(memory_.data() + off, src, size);
+    if (!IsGuestRangeMapped(va, size)) return false;
+    std::memcpy(memory_.data() + va, src, size);
     if (watch_write_va_ && va <= watch_write_va_ && watch_write_va_ < va + size && watch_write_hits_ < 200) {
         ++watch_write_hits_;
         uint32_t first = 0;
@@ -994,7 +1055,7 @@ uint32_t X86HybridExecutor::SpawnThread(uint32_t start_va, uint32_t param, uint3
     Push32(t.cpu, param);
     Push32(t.cpu, kReturnSentinel);
     // Its own TEB: copy of the creator's, then the per-thread fields reset.
-    t.teb_page.assign(teb_peb_mem_.begin(), teb_peb_mem_.begin() + kTebPageSize);
+    t.teb_page.assign(TebHost(), TebHost() + kTebPageSize);
     auto put = [&](uint32_t off, uint32_t v) { std::memcpy(t.teb_page.data() + off, &v, 4); };
     put(0x00u, 0xFFFFFFFFu);           // NtTib.ExceptionList: no SEH frame yet
     put(0x04u, stack_base + stack_sz); // NtTib.StackBase
@@ -1125,8 +1186,8 @@ void X86HybridExecutor::SyncFromLifted(const macky_lifted::X86State& s, HybridCp
 }
 
 void X86HybridExecutor::BindLiftedState(macky_lifted::X86State& s) {
-    // Lifted code addresses guest memory as guest_mem + va; the window starts at guest_base_.
-    s.guest_mem = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(memory_.data()) - guest_base_);
+    // Lifted code addresses guest memory as guest_mem + va: the flat 4 GB space starts at VA 0.
+    s.guest_mem = memory_.data();
     s.fs_base = kTebBase;
     s.interp = &X86HybridExecutor::LiftedInterpHook;
     s.import_call = &X86HybridExecutor::LiftedImportHook;
@@ -1294,7 +1355,7 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     main_thread.tid = 1001u;
     main_thread.handle = 0x31Fu;
     main_thread.cpu.eip = pe_->EntryPointVa();
-    main_thread.cpu.regs[4] = guest_base_ + static_cast<uint32_t>(memory_.size()) - 0x00100000u; // esp
+    main_thread.cpu.regs[4] = guest_base_ + main_size_ - 0x00100000u; // esp
     Push32(main_thread.cpu, kReturnSentinel);
     threads_.push_back(main_thread);
 
@@ -1359,13 +1420,13 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             if (idx != current_thread_idx_) {
                 GuestThread& from = threads_[current_thread_idx_];
                 from.cpu = cpu;
-                from.teb_page.assign(teb_peb_mem_.begin(), teb_peb_mem_.begin() + kTebPageSize);
+                from.teb_page.assign(TebHost(), TebHost() + kTebPageSize);
                 from.last_error = GetLastError();
                 current_thread_idx_ = idx;
                 GuestThread& to = threads_[idx];
                 cpu = to.cpu;
                 if (to.teb_page.size() == kTebPageSize) {
-                    std::memcpy(teb_peb_mem_.data(), to.teb_page.data(), kTebPageSize);
+                    std::memcpy(TebHost(), to.teb_page.data(), kTebPageSize);
                 }
                 WriteGuestU32(kTebBase + 0x24u, to.tid);
                 SetLastError(to.last_error);
