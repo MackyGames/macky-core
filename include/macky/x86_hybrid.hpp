@@ -284,6 +284,32 @@ private:
     void RegisterKernelShims();
     void RegisterWin32UiShims();
     void RegisterDirectXShims();
+
+    // Win32 x86 SEH (x86_shims_kernel.cpp). RaiseException (search pass) and RtlUnwind (unwind
+    // pass) walk the fs:[0] chain and run each EXCEPTION_REGISTRATION_RECORD handler as guest code
+    // through CallGuest, one node per step; EXCEPTION_RECORD, CONTEXT and the dispatcher context
+    // live on the guest stack below the caller, as in ntdll. Registered after the misc shims.
+    struct SehWalk {
+        bool unwind = false;       // RtlUnwind: handlers get EXCEPTION_UNWINDING, nodes are unlinked
+        uint32_t record = 0;       // EXCEPTION_RECORD (guest VA)
+        uint32_t context = 0;      // CONTEXT captured at the call: NtContinue restores it
+        uint32_t dispatcher = 0;   // DispatcherContext dword
+        uint32_t target_frame = 0; // RtlUnwind's TargetFrame (0: exit unwind)
+        uint32_t ret_va = 0;       // the import's return address (== CONTEXT.Eip as captured)
+    };
+    void RegisterSehShims();
+    void SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t node);
+    void SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition);
+    void SehResume(HybridCpuState& cpu, const SehWalk& w); // NtContinue(CONTEXT)
+    void SehFail(const std::string& why);                  // ends the run with `why`
+    uint32_t seh_fail_tramp_ = 0;
+    std::string seh_fail_msg_;
+    // Set when an SEH resume or unwind ran under lifted frames: the nested interpreter then
+    // checks whether the guest left the innermost native frame (catch block above it) and, if
+    // so, drops that host frame (LiftedAbandon) instead of returning into stale native code.
+    // Per host stack, like nested_depth_.
+    bool seh_watch_lifted_ = false;
+
     bool DispatchWrappedImport(const std::string& func_name, HybridCpuState& cpu);
     bool WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result);
 
@@ -410,6 +436,7 @@ private:
         uint64_t step_base = 0;        // virtual step when the native call started
         LiftedCallFn fn = nullptr;     // module running it
         uint32_t handoff_va = 0;       // where its latest s.interp started (0: none / an import)
+        uint32_t entry_esp = 0;        // guest ESP at the call (its return address slot)
     };
     // Native calls in progress on the running host stack, innermost last. Like nested_depth_ and
     // active_cpu_ it belongs to the running fiber: SwitchHostStack swaps it per thread.

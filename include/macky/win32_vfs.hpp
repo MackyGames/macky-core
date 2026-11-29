@@ -103,6 +103,19 @@ DWORD SetFilePointer(
 
 DWORD GetFileSize(HANDLE file, LPDWORD file_size_high);
 DWORD GetFileAttributesA(LPCSTR file_name);
+
+/**
+ * Win32 semantics: creates one directory (not its parents). FALSE + ERROR_ALREADY_EXISTS when it
+ * exists, FALSE + ERROR_PATH_NOT_FOUND when the parent is missing.
+ */
+BOOL CreateDirectoryA(LPCSTR path_name, LPVOID security_attributes);
+
+/**
+ * Win32 semantics: copies one file. FALSE + ERROR_FILE_NOT_FOUND when the source is missing,
+ * ERROR_FILE_EXISTS when fail_if_exists and the target exists, ERROR_PATH_NOT_FOUND when the
+ * target folder is missing. The target is written atomically (.tmp, fsync, rename).
+ */
+BOOL CopyFileA(LPCSTR existing_file_name, LPCSTR new_file_name, BOOL fail_if_exists);
 BOOL CloseHandle(HANDLE object);
 
 // 32-bit guest handle table for x86 static recompilation (avoids 64-bit pointer truncation)

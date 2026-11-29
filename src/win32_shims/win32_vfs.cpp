@@ -674,6 +674,76 @@ DWORD GetFileAttributesA(LPCSTR file_name) {
     return fs::is_directory(resolved, ec) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
 }
 
+// The Sims 2 copies each product's shipped TSData\Res\UserData (Neighborhoods N001..N003,
+// SC4Terrains, ...) into Documents with CreateDirectoryA + CopyFileA (both imported by
+// Sims2EP9.exe) and then marks copiedShippedDataToUserDataFolder in userProps.xml. With
+// always-TRUE stubs it marked every product as copied (262143) and the folder stayed empty.
+BOOL CreateDirectoryA(LPCSTR path_name, LPVOID /*security_attributes*/) {
+    if (!path_name || path_name[0] == '\0') {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    std::string resolved = Win32Vfs::Instance().ResolvePath(path_name, true);
+    while (resolved.size() > 1 && resolved.back() == '/') resolved.pop_back();
+    std::error_code ec;
+    if (fs::exists(resolved, ec)) {
+        SetLastError(ERROR_ALREADY_EXISTS);
+        return WIN32_FALSE;
+    }
+    const fs::path parent = fs::path(resolved).parent_path();
+    if (!parent.empty() && !fs::is_directory(parent, ec)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    if (!fs::create_directory(resolved, ec)) {
+        SetLastError(ec ? MapErrnoToWin32(ec.value()) : ERROR_ALREADY_EXISTS);
+        return WIN32_FALSE;
+    }
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+BOOL CopyFileA(LPCSTR existing_file_name, LPCSTR new_file_name, BOOL fail_if_exists) {
+    if (!existing_file_name || !new_file_name || !existing_file_name[0] || !new_file_name[0]) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return WIN32_FALSE;
+    }
+    const std::string src = Win32Vfs::Instance().ResolvePath(existing_file_name, false);
+    std::error_code ec;
+    if (!fs::is_regular_file(src, ec)) {
+        SetLastError(fs::exists(src, ec) ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    const std::string dst = Win32Vfs::Instance().ResolvePath(new_file_name, true);
+    if (fs::exists(dst, ec)) {
+        if (fail_if_exists) {
+            SetLastError(ERROR_FILE_EXISTS);
+            return WIN32_FALSE;
+        }
+        if (fs::is_directory(dst, ec)) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return WIN32_FALSE;
+        }
+    }
+    if (!fs::is_directory(fs::path(dst).parent_path(), ec)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    std::ifstream in(src, std::ios::binary);
+    if (!in) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    std::ostringstream data;
+    data << in.rdbuf();
+    if (!WriteFileAtomic(dst, data.str())) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
 BOOL CloseHandle(HANDLE object) {
     if (object == INVALID_HANDLE_VALUE || !object) {
         SetLastError(ERROR_INVALID_HANDLE);

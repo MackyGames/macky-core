@@ -191,6 +191,55 @@ void TestGraphicsRulesOverride(const fs::path& game_root, const fs::path& overri
     assert(untouched == "keep");
 }
 
+// UC layout (checked on the user's EA install): Install Dir "C:\Double Deluxe\Base\" holds
+// TSData\Res\UserData\Neighborhoods\N001..N003 and SC4Terrains; the game copies them into
+// Documents\EA Games\The Sims 2 with CreateDirectoryA + CopyFileA.
+void TestShippedUserDataCopy(const fs::path& game_root, const fs::path& docs_root) {
+    const fs::path shipped = game_root / "Double Deluxe" / "Base" / "TSData" / "Res" / "UserData";
+    fs::create_directories(shipped / "Neighborhoods" / "N001");
+    fs::create_directories(shipped / "SC4Terrains");
+    { std::ofstream out(shipped / "Neighborhoods" / "N001" / "N001_Neighborhood.package", std::ios::binary); out << "DBPF-n001"; }
+    { std::ofstream out(shipped / "SC4Terrains" / "Pleasantview.sc4", std::ios::binary); out << "SC4"; }
+
+    const std::string src_dir = "C:\\Double Deluxe\\Base\\TSData\\Res\\UserData\\";
+    const std::string dst_dir = "C:\\Users\\macky\\Documents\\EA Games\\The Sims 2\\";
+    assert(fs::equivalent(macky::Win32Vfs::Instance().ResolvePath(src_dir + "neighborhoods\\n001"),
+                          shipped / "Neighborhoods" / "N001"));
+
+    // One level at a time, like Win32: a missing parent fails, an existing folder reports 183.
+    assert(macky::CreateDirectoryA((dst_dir + "Neighborhoods\\N001").c_str(), nullptr) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_PATH_NOT_FOUND);
+    assert(macky::CreateDirectoryA((dst_dir + "Neighborhoods").c_str(), nullptr) == macky::WIN32_TRUE);
+    assert(macky::CreateDirectoryA((dst_dir + "Neighborhoods\\N001\\").c_str(), nullptr) == macky::WIN32_TRUE);
+    assert(macky::CreateDirectoryA((dst_dir + "Neighborhoods\\N001").c_str(), nullptr) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_ALREADY_EXISTS);
+    assert(macky::CreateDirectoryA((dst_dir + "SC4Terrains").c_str(), nullptr) == macky::WIN32_TRUE);
+    const fs::path user = docs_root / "EA Games" / "The Sims 2";
+    assert(fs::is_directory(user / "Neighborhoods" / "N001") && fs::is_directory(user / "SC4Terrains"));
+
+    const std::string pkg_src = src_dir + "Neighborhoods\\N001\\N001_Neighborhood.package";
+    const std::string pkg_dst = dst_dir + "Neighborhoods\\N001\\N001_Neighborhood.package";
+    assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_TRUE) == macky::WIN32_TRUE);
+    assert(ReadAll(user / "Neighborhoods" / "N001" / "N001_Neighborhood.package") == "DBPF-n001");
+    assert(!fs::exists(user / "Neighborhoods" / "N001" / "N001_Neighborhood.package.tmp"));
+    assert(macky::CopyFileA((src_dir + "sc4terrains\\pleasantview.sc4").c_str(),
+                            (dst_dir + "SC4Terrains\\Pleasantview.sc4").c_str(), macky::WIN32_FALSE) == macky::WIN32_TRUE);
+    assert(ReadAll(user / "SC4Terrains" / "Pleasantview.sc4") == "SC4");
+
+    // bFailIfExists, overwrite, missing source and missing target folder.
+    assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_TRUE) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_FILE_EXISTS);
+    { std::ofstream out(shipped / "Neighborhoods" / "N001" / "N001_Neighborhood.package", std::ios::binary); out << "v2"; }
+    assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) == macky::WIN32_TRUE);
+    assert(ReadAll(user / "Neighborhoods" / "N001" / "N001_Neighborhood.package") == "v2");
+    assert(macky::CopyFileA((src_dir + "Neighborhoods\\N009\\x.package").c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) ==
+           macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_FILE_NOT_FOUND);
+    assert(macky::CopyFileA(pkg_src.c_str(), (dst_dir + "Neighborhoods\\N002\\N002_Neighborhood.package").c_str(),
+                            macky::WIN32_FALSE) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_PATH_NOT_FOUND);
+}
+
 } // namespace
 
 int main() {
@@ -211,6 +260,7 @@ int main() {
     TestDocumentsRoutingAndWrite(docs_root);
     TestMissingFileAndAttributes(game_root);
     TestGraphicsRulesOverride(game_root, override_root);
+    TestShippedUserDataCopy(game_root, docs_root);
 
     fs::remove_all(temp_base);
     std::cout << "[test_win32_vfs] All tests passed.\n";

@@ -95,6 +95,14 @@ struct LiftedUnwind {
 struct RunEnded {};
 struct FiberShutdown {};
 
+// An SEH handler (MSVC catch / __except) moved the guest above the innermost lifted native frame:
+// that host frame can never resume. Caught by its CallLifted, which hands `cpu` back to the
+// interpreter loop that made the call.
+struct LiftedAbandon {
+    HybridCpuState cpu;
+    uint64_t step = 0;
+};
+
 // Guest thread stacks on the host: 16 MB each, touched pages only, plus a PROT_NONE guard page.
 constexpr size_t kFiberStackSize = 16u << 20;
 // macky_fiber_switch's frame: x19-x30, d8-d15 (AAPCS64 callee-saved) and FPCR.
@@ -491,6 +499,10 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     // Initialize minimal 32-bit Windows TEB/PEB at 0x7FFDE000..0x7FFE2000 for fs:[0x30] etc.
     // (committed above in the flat space: zero, so lifted fs: accesses hit the same bytes)
     WriteGuestU32(kTebBase + 0x00u, 0xFFFFFFFFu);        // TEB.NtTib.ExceptionList
+    // Main stack: [heap_limit_, initial ESP) (RunFromEntryImpl starts ESP 1 MB below the top).
+    // The VS2003+ CRT's _except_handler3 (__ValidateEH3RN) rejects SEH nodes outside these bounds.
+    WriteGuestU32(kTebBase + 0x04u, guest_base_ + memory_size - 0x00100000u); // TEB.NtTib.StackBase
+    WriteGuestU32(kTebBase + 0x08u, heap_limit_);        // TEB.NtTib.StackLimit
     WriteGuestU32(kTebBase + 0x18u, kTebBase);           // TEB.NtTib.Self
     WriteGuestU32(kTebBase + 0x20u, 1000u);              // TEB.ClientId.UniqueProcess
     WriteGuestU32(kTebBase + 0x24u, 1001u);              // TEB.ClientId.UniqueThread
@@ -852,6 +864,7 @@ void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterWin32UiShims();
     RegisterWindowShims(*this);
     RegisterKernelMiscShims(*this);
+    RegisterSehShims(); // RaiseException / RtlUnwind: replaces the chain-cutting RtlUnwind above
     RegisterMmioShims(*this);
     RegisterDxDiagShims(*this);
     RegisterDirectXShims();
@@ -862,11 +875,16 @@ void X86HybridExecutor::RegisterBuiltinShims() {
         if (exec.current_thread_idx_ >= exec.threads_.size()) return false;
         auto& frames = exec.threads_[exec.current_thread_idx_].guest_calls;
         if (frames.empty()) return false;
+        // Calls newer than this one whose guest code never came back (an SEH handler jumped to a
+        // catch block instead of returning to RaiseException): they started deeper in the stack.
+        // ESP here is one word above where the RET left it (the trampoline dispatch popped it),
+        // and a live call returns at or below its own frame.esp.
+        while (frames.size() > 1 && frames.back().esp + 4u < cpu.regs[4]) frames.pop_back();
         GuestThread::GuestCallFrame frame = std::move(frames.back());
         frames.pop_back();
         cpu.regs[4] = frame.esp;
+        exec.override_return_va_ = frame.return_va; // `done` may redirect it (SEH CONTEXT.Eip)
         if (frame.done) frame.done(cpu, exec);
-        exec.override_return_va_ = frame.return_va;
         return true;
     });
 }
@@ -1215,12 +1233,25 @@ bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCa
     macky_lifted::X86State s;
     BindLiftedState(s);
     SyncToLifted(cpu, s);
-    lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0});
+    lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0, cpu.regs[4]});
     struct PopFrame {
         std::vector<LiftedFrame>& frames;
-        ~PopFrame() { frames.pop_back(); }
-    } pop{lifted_frames_};
-    if (!fn(&s, cpu.eip)) return false;
+        bool& watch;
+        ~PopFrame() {
+            frames.pop_back();
+            if (frames.empty()) watch = false;
+        }
+    } pop{lifted_frames_, seh_watch_lifted_};
+    try {
+        if (!fn(&s, cpu.eip)) return false;
+    } catch (LiftedAbandon& a) {
+        // A catch block above this frame took over (SEH): the interpreter goes on from there.
+        ++lifted_stats_.native_calls;
+        cpu = a.cpu;
+        step = a.step;
+        current_step_ = step;
+        return true;
+    }
     ++lifted_stats_.native_calls;
     SyncFromLifted(s, cpu); // eip = the return address its RET popped
     step += s.icount;
@@ -1350,11 +1381,14 @@ void X86HybridExecutor::SwitchHostStack(size_t from, size_t to) {
     frames.swap(lifted_frames_);
     const uint32_t depth = nested_depth_;
     const HybridCpuState* active = active_cpu_;
+    const bool seh_watch = seh_watch_lifted_;
     nested_depth_ = 0;
+    seh_watch_lifted_ = false;
     void* load_sp = target.sp;
     macky_fiber_switch(&fibers_[from].sp, load_sp);
     lifted_frames_.swap(frames);
     nested_depth_ = depth;
+    seh_watch_lifted_ = seh_watch;
     active_cpu_ = active;
     if (from != 0 && fiber_shutdown_) throw FiberShutdown{};
     if (from == 0 && run_ended_) throw RunEnded{};
@@ -1732,6 +1766,11 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             res.steps_executed = step;
             res.error = "Guest returned past a lifted native frame (longjmp / SEH unwind across lifted code)";
             return res;
+        }
+        // After an SEH resume/unwind under lifted code: ESP above the innermost native frame's
+        // return slot means a catch block (or __except) above it took over. Only then is it checked.
+        if (nested && seh_watch_lifted_ && !lifted_frames_.empty() && cpu.regs[4] > lifted_frames_.back().entry_esp) {
+            throw LiftedAbandon{cpu, step};
         }
         if ((step & 4095u) == 0 && stop_requested_.load(std::memory_order_relaxed)) {
             res.halted_cleanly = true;

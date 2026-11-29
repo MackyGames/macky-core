@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <memory>
 #include <sstream>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +25,71 @@ bool TraceFiles() {
     return on;
 }
 constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
+
+// Guest UTF-16 string -> UTF-8 (host paths are UTF-8; surrogate pairs included).
+std::string ReadGuestWideUtf8(X86HybridExecutor& exec, uint32_t va, uint32_t max_chars = 4096) {
+    std::string out;
+    if (!va) return out;
+    for (uint32_t i = 0; i < max_chars; ++i) {
+        uint16_t ch = 0;
+        if (!exec.ReadGuestBytes(va + i * 2u, &ch, 2) || ch == 0) break;
+        uint32_t cp = ch;
+        if (ch >= 0xD800u && ch < 0xDC00u) {
+            uint16_t lo = 0;
+            if (exec.ReadGuestBytes(va + (i + 1) * 2u, &lo, 2) && lo >= 0xDC00u && lo < 0xE000u) {
+                cp = 0x10000u + ((ch - 0xD800u) << 10) + (lo - 0xDC00u);
+                ++i;
+            }
+        }
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+// UTF-8 (host file name) -> UTF-16; invalid bytes pass through as Latin-1.
+std::vector<uint16_t> Utf8ToUtf16(const std::string& s) {
+    std::vector<uint16_t> out;
+    for (size_t i = 0; i < s.size();) {
+        const auto b = static_cast<unsigned char>(s[i]);
+        uint32_t cp = b;
+        size_t len = 1;
+        if (b >= 0xF0u && i + 3 < s.size()) {
+            cp = ((b & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+            len = 4;
+        } else if (b >= 0xE0u && i + 2 < s.size()) {
+            cp = ((b & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+            len = 3;
+        } else if (b >= 0xC0u && i + 1 < s.size()) {
+            cp = ((b & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+            len = 2;
+        }
+        if (cp >= 0x10000u) {
+            cp -= 0x10000u;
+            out.push_back(static_cast<uint16_t>(0xD800u + (cp >> 10)));
+            out.push_back(static_cast<uint16_t>(0xDC00u + (cp & 0x3FFu)));
+        } else {
+            out.push_back(static_cast<uint16_t>(cp));
+        }
+        i += len;
+    }
+    return out;
+}
 } // namespace
 
 void X86HybridExecutor::RegisterKernelShims() {
@@ -1281,19 +1347,24 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
+    // CreateDirectory{A,W}: the VFS one (one level, ERROR_ALREADY_EXISTS / ERROR_PATH_NOT_FOUND).
+    // These were always-TRUE stubs: The Sims 2's first-run copy of TSData\Res\UserData
+    // (Neighborhoods N001..N003, SC4Terrains) "succeeded" without creating anything.
     RegisterImportHandler("CreateDirectoryA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t path_va = 0, sa = 0;
         if (!exec.Pop32(cpu, path_va) || !exec.Pop32(cpu, sa)) return false;
-        (void)path_va; (void)sa;
-        cpu.regs[0] = 1u;
+        const std::string p = path_va ? exec.ReadGuestCString(path_va, 1024) : std::string();
+        cpu.regs[0] = static_cast<uint32_t>(CreateDirectoryA(p.c_str(), nullptr));
+        if (TraceFiles()) std::fprintf(stderr, "[file] CreateDirectory '%s' -> %u (err %u)\n", p.c_str(), cpu.regs[0], GetLastError());
         return true;
     });
 
     RegisterImportHandler("CreateDirectoryW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t path_va = 0, sa = 0;
         if (!exec.Pop32(cpu, path_va) || !exec.Pop32(cpu, sa)) return false;
-        (void)path_va; (void)sa;
-        cpu.regs[0] = 1u;
+        const std::string p = ReadGuestWideUtf8(exec, path_va);
+        cpu.regs[0] = static_cast<uint32_t>(CreateDirectoryA(p.c_str(), nullptr));
+        if (TraceFiles()) std::fprintf(stderr, "[file] CreateDirectory '%s' -> %u (err %u)\n", p.c_str(), cpu.regs[0], GetLastError());
         return true;
     });
 
@@ -1423,14 +1494,7 @@ void X86HybridExecutor::RegisterKernelShims() {
     RegisterImportHandler("GetFileAttributesW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t path_va = 0;
         if (!exec.Pop32(cpu, path_va)) return false;
-        std::string p;
-        if (path_va) {
-            for (uint32_t i = 0; i < 4096; ++i) {
-                uint16_t ch = 0;
-                if (!exec.ReadGuestBytes(path_va + i * 2, &ch, 2) || ch == 0) break;
-                p.push_back(static_cast<char>(ch & 0xFFu));
-            }
-        }
+        const std::string p = ReadGuestWideUtf8(exec, path_va);
         cpu.regs[0] = GetFileAttributesA(p.c_str());
         return true;
     });
@@ -1497,12 +1561,20 @@ void X86HybridExecutor::RegisterKernelShims() {
     RegisterImportHandler("MoveFileExW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t a = 0, b = 0, c = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b) || !exec.Pop32(cpu, c)) return false; (void)a; (void)b; (void)c; cpu.regs[0] = 1u; return true;
     });
-    RegisterImportHandler("CopyFileA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0, c = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b) || !exec.Pop32(cpu, c)) return false; (void)a; (void)b; (void)c; cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("CopyFileW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0, c = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b) || !exec.Pop32(cpu, c)) return false; (void)a; (void)b; (void)c; cpu.regs[0] = 1u; return true;
-    });
+    // CopyFile{A,W}(existing, new, bFailIfExists): the VFS copy (atomic target, Win32 errors).
+    // Was an always-TRUE stub that copied nothing (see CreateDirectory above).
+    for (const char* cf : {"CopyFileA", "CopyFileW"}) {
+        const bool wide = cf[8] == 'W';
+        RegisterImportHandler(cf, [wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t src_va = 0, dst_va = 0, fail_if_exists = 0;
+            if (!exec.Pop32(cpu, src_va) || !exec.Pop32(cpu, dst_va) || !exec.Pop32(cpu, fail_if_exists)) return false;
+            auto rd = [&](uint32_t va) { return wide ? ReadGuestWideUtf8(exec, va) : (va ? exec.ReadGuestCString(va, 1024) : std::string()); };
+            const std::string src = rd(src_va), dst = rd(dst_va);
+            cpu.regs[0] = static_cast<uint32_t>(CopyFileA(src.c_str(), dst.c_str(), fail_if_exists ? WIN32_TRUE : WIN32_FALSE));
+            if (TraceFiles()) std::fprintf(stderr, "[file] CopyFile '%s' -> '%s' = %u (err %u)\n", src.c_str(), dst.c_str(), cpu.regs[0], GetLastError());
+            return true;
+        });
+    }
 
     // SRWLock / ConditionVariable / InitOnce
     RegisterImportHandler("InitializeSRWLock", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -1927,38 +1999,15 @@ void X86HybridExecutor::RegisterKernelShims() {
     });
 
     // Exceptions / SEH helpers
-    RegisterImportHandler("RaiseException", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t code = 0, flags = 0, nargs = 0, args_ptr = 0;
-        if (!exec.Pop32(cpu, code) || !exec.Pop32(cpu, flags) ||
-            !exec.Pop32(cpu, nargs) || !exec.Pop32(cpu, args_ptr)) return false;
-        (void)nargs; (void)args_ptr;
-        if (code == 0x406D1388u) { // MS_VC_EXCEPTION (SetThreadName)
-            cpu.regs[0] = 0u;
-            return true;
-        }
-        std::fprintf(stderr, "[x86 RaiseException] code=0x%08X flags=0x%X nargs=%u\n", code, flags, nargs);
-        if (code == 0xE06D7363u && nargs >= 3 && args_ptr) { // MSVC C++ throw: dump thrown type names
-            uint32_t obj = 0, tinfo = 0, cta = 0, n = 0;
-            exec.ReadGuestU32(args_ptr + 4, obj);
-            exec.ReadGuestU32(args_ptr + 8, tinfo);
-            if (tinfo && exec.ReadGuestU32(tinfo + 12, cta) && cta && exec.ReadGuestU32(cta, n)) {
-                for (uint32_t i = 0; i < n && i < 6; ++i) {
-                    uint32_t ct = 0, td = 0;
-                    if (!exec.ReadGuestU32(cta + 4 + 4 * i, ct) || !exec.ReadGuestU32(ct + 4, td)) break;
-                    std::fprintf(stderr, "  [throw] type[%u]=%s\n", i, exec.ReadGuestCString(td + 8).c_str());
-                }
-            }
-            uint32_t w0 = 0, w1 = 0, w2 = 0;
-            exec.ReadGuestU32(obj, w0); exec.ReadGuestU32(obj + 4, w1); exec.ReadGuestU32(obj + 8, w2);
-            std::fprintf(stderr, "  [throw] obj=0x%08x words=%08x %08x %08x ret=0x%08x\n", obj, w0, w1, w2,
-                         [&] { uint32_t r = 0; exec.ReadGuestU32(cpu.regs[4] - 20, r); return r; }());
-            if (w1) std::fprintf(stderr, "  [throw] str@w1='%s'\n", exec.ReadGuestCString(w1).substr(0, 120).c_str());
-        }
-        cpu.regs[0] = 0u;
-        return false;
-    });
+    // RaiseException and RtlUnwind: RegisterSehShims (below), registered after the misc shims.
     RegisterImportHandler("UnhandledExceptionFilter", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t info = 0; if (!exec.Pop32(cpu, info)) return false; (void)info;
+        uint32_t info = 0; if (!exec.Pop32(cpu, info)) return false;
+        // EXCEPTION_POINTERS { ExceptionRecord, ContextRecord }: the CRT's top-level __except
+        // (_XcptFilter) lands here for an exception nobody caught; the game then exits.
+        uint32_t rec = 0, code = 0, ret = 0;
+        if (info && exec.ReadGuestU32(info, rec) && rec) exec.ReadGuestU32(rec, code);
+        if (exec.ReadGuestU32(info + 4u, ret) && ret) exec.ReadGuestU32(ret + 0xB8u, ret); // CONTEXT.Eip
+        std::fprintf(stderr, "[x86 SEH] UnhandledExceptionFilter: code=0x%08X eip=0x%08x (uncaught; the CRT ends the program)\n", code, ret);
         cpu.regs[0] = 1u; return true; // EXCEPTION_EXECUTE_HANDLER
     });
     RegisterImportHandler("AddVectoredExceptionHandler", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -2151,6 +2200,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         std::string name;
         bool is_dir = false;
         uint64_t size = 0;
+        uint64_t mtime = 0x01DB000000000000ull; // FILETIME (100 ns since 1601)
     };
     struct FindSearchState {
         std::vector<FindEntry> entries;
@@ -2186,10 +2236,11 @@ void X86HybridExecutor::RegisterKernelShims() {
         if (!out_va) return;
         const uint32_t total = wide ? 592u : 320u;
         std::vector<uint8_t> buf(total, 0);
-        const uint32_t attrs = ent.is_dir ? 0x10u : 0x80u;
+        // FILE_ATTRIBUTE_DIRECTORY, or FILE_ATTRIBUTE_ARCHIVE as NTFS reports installed/copied files.
+        const uint32_t attrs = ent.is_dir ? 0x10u : 0x20u;
         const uint32_t sz_lo = static_cast<uint32_t>(ent.size & 0xFFFFFFFFull);
         const uint32_t sz_hi = static_cast<uint32_t>(ent.size >> 32);
-        const uint64_t ft = 0x01DB000000000000ull;
+        const uint64_t ft = ent.mtime;
         std::memcpy(buf.data() + 0, &attrs, 4);
         std::memcpy(buf.data() + 4, &ft, 8);
         std::memcpy(buf.data() + 12, &ft, 8);
@@ -2200,11 +2251,9 @@ void X86HybridExecutor::RegisterKernelShims() {
             const size_t n = std::min<size_t>(ent.name.size(), 259u);
             std::memcpy(buf.data() + 44, ent.name.data(), n);
         } else {
-            const size_t n = std::min<size_t>(ent.name.size(), 259u);
-            for (size_t i = 0; i < n; ++i) {
-                const uint16_t ch = static_cast<unsigned char>(ent.name[i]);
-                std::memcpy(buf.data() + 44 + i * 2, &ch, 2);
-            }
+            const std::vector<uint16_t> w = Utf8ToUtf16(ent.name);
+            const size_t n = std::min<size_t>(w.size(), 259u);
+            std::memcpy(buf.data() + 44, w.data(), n * 2);
         }
         exec.WriteGuestBytes(out_va, buf.data(), buf.size());
     };
@@ -2217,13 +2266,17 @@ void X86HybridExecutor::RegisterKernelShims() {
             SetLastError(2u);
             return 0xFFFFFFFFu;
         }
+        // A trailing backslash names no file: FindFirstFile fails (documented Win32 behaviour).
+        if (norm.back() == '/') {
+            SetLastError(2u); // ERROR_FILE_NOT_FOUND
+            return 0xFFFFFFFFu;
+        }
         std::string dir_part = ".";
         std::string file_pat = norm;
         const size_t slash = norm.rfind('/');
         if (slash != std::string::npos) {
             dir_part = norm.substr(0, slash + 1);
             file_pat = norm.substr(slash + 1);
-            if (file_pat.empty()) file_pat = "*";
         }
         const std::string resolved_dir = Win32Vfs::Instance().ResolvePath(dir_part);
         std::error_code ec;
@@ -2234,14 +2287,28 @@ void X86HybridExecutor::RegisterKernelShims() {
         FindSearchState st;
         if (match_wildcard_ci(file_pat, ".")) st.entries.push_back({".", true, 0});
         if (match_wildcard_ci(file_pat, "..")) st.entries.push_back({"..", true, 0});
+        const size_t dots = st.entries.size();
         for (const auto& entry : std::filesystem::directory_iterator(resolved_dir, ec)) {
             const std::string fname = entry.path().filename().string();
             if (fname.rfind("._", 0) == 0 || fname == ".DS_Store") continue;
             if (!match_wildcard_ci(file_pat, fname)) continue;
             const bool is_dir = entry.is_directory(ec);
             const uint64_t fsz = is_dir ? 0ull : static_cast<uint64_t>(entry.file_size(ec));
-            st.entries.push_back({fname, is_dir, fsz});
+            FindEntry fe{fname, is_dir, fsz};
+            struct stat sb{};
+            if (::stat(entry.path().c_str(), &sb) == 0) {
+                fe.mtime = (static_cast<uint64_t>(sb.st_mtimespec.tv_sec) + 11644473600ull) * 10000000ull +
+                           static_cast<uint64_t>(sb.st_mtimespec.tv_nsec) / 100u;
+            }
+            st.entries.push_back(std::move(fe));
         }
+        // NTFS returns a directory in upper-cased name order; APFS iteration order is arbitrary.
+        auto upper = [](std::string v) {
+            for (char& c : v) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            return v;
+        };
+        std::sort(st.entries.begin() + static_cast<std::ptrdiff_t>(dots), st.entries.end(),
+                  [&](const FindEntry& a, const FindEntry& b) { return upper(a.name) < upper(b.name); });
         if (st.entries.empty()) {
             SetLastError(2u);
             return 0xFFFFFFFFu;
@@ -2261,14 +2328,7 @@ void X86HybridExecutor::RegisterKernelShims() {
             if (!exec.Pop32(cpu, pat_va) || !exec.Pop32(cpu, out_va)) return false;
             std::string pat;
             if (pat_va) {
-                if (!wide) pat = exec.ReadGuestCString(pat_va, 1024);
-                else {
-                    for (uint32_t i = 0; i < 512u; ++i) {
-                        uint16_t ch = 0;
-                        if (!exec.ReadGuestBytes(pat_va + i * 2u, &ch, 2) || ch == 0) break;
-                        pat.push_back(static_cast<char>(ch & 0xFFu));
-                    }
-                }
+                pat = wide ? ReadGuestWideUtf8(exec, pat_va, 1024) : exec.ReadGuestCString(pat_va, 1024);
             }
             cpu.regs[0] = start_find(exec, pat, out_va, wide);
             return true;
@@ -2283,14 +2343,7 @@ void X86HybridExecutor::RegisterKernelShims() {
             (void)info_lvl; (void)search_op; (void)filter; (void)flags;
             std::string pat;
             if (pat_va) {
-                if (!wide) pat = exec.ReadGuestCString(pat_va, 1024);
-                else {
-                    for (uint32_t i = 0; i < 512u; ++i) {
-                        uint16_t ch = 0;
-                        if (!exec.ReadGuestBytes(pat_va + i * 2u, &ch, 2) || ch == 0) break;
-                        pat.push_back(static_cast<char>(ch & 0xFFu));
-                    }
-                }
+                pat = wide ? ReadGuestWideUtf8(exec, pat_va, 1024) : exec.ReadGuestCString(pat_va, 1024);
             }
             cpu.regs[0] = start_find(exec, pat, out_va, wide);
             return true;
@@ -2834,6 +2887,286 @@ void X86HybridExecutor::RegisterKernelShims() {
             return true;
         });
     }
+}
+
+// ---- Win32 x86 SEH ----------------------------------------------------------------------------
+// Layouts and dispatch follow winnt.h and ntdll's RtlDispatchException / RtlUnwind for x86
+// (ReactOS sdk/lib/rtl/i386/except.c, rtl/except.c; kernel32 RaiseException):
+//  - RaiseException clamps NumberParameters to EXCEPTION_MAXIMUM_PARAMETERS (15), keeps only
+//    EXCEPTION_NONCONTINUABLE in the flags and sets ExceptionAddress to RaiseException itself.
+//  - Search pass: handler(ExceptionRecord, EstablisherFrame, ContextRecord, DispatcherContext)
+//    for each node from fs:[0]; ExceptionContinueExecution -> NtContinue(CONTEXT),
+//    ExceptionContinueSearch -> next node, chain end (0xFFFFFFFF) -> unhandled.
+//  - RtlUnwind: same walk with EXCEPTION_UNWINDING (| EXCEPTION_EXIT_UNWIND for TargetFrame 0),
+//    each node unlinked after its handler; at TargetFrame it returns to its caller with every
+//    register as captured and EAX = ReturnValue. TargetIp is ignored on x86, as in ntdll.
+// MSVC's __CxxFrameHandler / _except_handler3 never return to RaiseException when they catch:
+// they call RtlUnwind, run the catch block and jump to the continuation. The CallGuest frame of
+// that RaiseException is then dropped by the guest-call trampoline, and lifted native frames
+// below the continuation by LiftedAbandon (seh_watch_lifted_).
+namespace {
+constexpr uint32_t kSehChainEnd = 0xFFFFFFFFu;
+constexpr uint32_t kSehTebBase = 0x7FFDE000u; // fs: base; NtTib.ExceptionList at fs:[0]
+constexpr uint32_t kExceptionNoncontinuable = 0x01u;
+constexpr uint32_t kExceptionUnwinding = 0x02u;
+constexpr uint32_t kExceptionExitUnwind = 0x04u;
+constexpr uint32_t kExceptionNestedCall = 0x10u;
+constexpr uint32_t kStatusUnwind = 0xC0000027u;
+constexpr uint32_t kExceptionMaximumParameters = 15u;
+constexpr uint32_t kContextFull = 0x00010007u; // CONTEXT_i386 | CONTROL | INTEGER | SEGMENTS
+// CONTEXT (x86) offsets
+constexpr uint32_t kCtxSegGs = 0x8Cu, kCtxSegFs = 0x90u, kCtxSegEs = 0x94u, kCtxSegDs = 0x98u;
+constexpr uint32_t kCtxEdi = 0x9Cu, kCtxEsi = 0xA0u, kCtxEbx = 0xA4u, kCtxEdx = 0xA8u, kCtxEcx = 0xACu, kCtxEax = 0xB0u;
+constexpr uint32_t kCtxEbp = 0xB4u, kCtxEip = 0xB8u, kCtxSegCs = 0xBCu, kCtxEFlags = 0xC0u, kCtxEsp = 0xC4u, kCtxSegSs = 0xC8u;
+constexpr uint32_t kContextSize = 0x2CCu;
+constexpr uint32_t kExceptionRecordSize = 0x50u;
+// Dispatch block below the caller's ESP: CONTEXT, EXCEPTION_RECORD, DispatcherContext.
+constexpr uint32_t kSehRecordOff = 0x2D0u;
+constexpr uint32_t kSehDispatcherOff = 0x320u;
+constexpr uint32_t kSehBlockSize = 0x340u;
+
+uint32_t PackEflags(const HybridCpuState& cpu) { // as PUSHFD
+    return 0x00000202u | (cpu.cf ? 1u : 0u) | (cpu.pf ? 4u : 0u) | (cpu.af ? 0x10u : 0u) | (cpu.zf ? 0x40u : 0u) |
+           (cpu.sf ? 0x80u : 0u) | (cpu.df ? 0x400u : 0u) | (cpu.of ? 0x800u : 0u) | cpu.eflags_extra;
+}
+
+void UnpackEflags(HybridCpuState& cpu, uint32_t f) { // as POPFD
+    cpu.cf = (f & 1u) != 0;
+    cpu.pf = (f & 4u) != 0;
+    cpu.af = (f & 0x10u) != 0;
+    cpu.zf = (f & 0x40u) != 0;
+    cpu.sf = (f & 0x80u) != 0;
+    cpu.df = (f & 0x400u) != 0;
+    cpu.of = (f & 0x800u) != 0;
+    cpu.eflags_extra = f & 0x00240000u;
+}
+
+// CONTEXT_FULL of `cpu` resuming at eip/esp. Segment selectors as 32-bit Windows sets them.
+void WriteSehContext(X86HybridExecutor& exec, uint32_t va, const HybridCpuState& cpu, uint32_t eip, uint32_t esp) {
+    std::vector<uint8_t> zeros(kContextSize, 0);
+    exec.WriteGuestBytes(va, zeros.data(), zeros.size());
+    exec.WriteGuestU32(va, kContextFull);
+    exec.WriteGuestU32(va + kCtxSegGs, 0u);
+    exec.WriteGuestU32(va + kCtxSegFs, 0x3Bu);
+    exec.WriteGuestU32(va + kCtxSegEs, 0x23u);
+    exec.WriteGuestU32(va + kCtxSegDs, 0x23u);
+    exec.WriteGuestU32(va + kCtxEdi, cpu.regs[7]);
+    exec.WriteGuestU32(va + kCtxEsi, cpu.regs[6]);
+    exec.WriteGuestU32(va + kCtxEbx, cpu.regs[3]);
+    exec.WriteGuestU32(va + kCtxEdx, cpu.regs[2]);
+    exec.WriteGuestU32(va + kCtxEcx, cpu.regs[1]);
+    exec.WriteGuestU32(va + kCtxEax, cpu.regs[0]);
+    exec.WriteGuestU32(va + kCtxEbp, cpu.regs[5]);
+    exec.WriteGuestU32(va + kCtxEip, eip);
+    exec.WriteGuestU32(va + kCtxSegCs, 0x1Bu);
+    exec.WriteGuestU32(va + kCtxEFlags, PackEflags(cpu));
+    exec.WriteGuestU32(va + kCtxEsp, esp);
+    exec.WriteGuestU32(va + kCtxSegSs, 0x23u);
+}
+
+std::string Hex32(uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "0x%08X", v);
+    return buf;
+}
+
+// MSVC C++ throw (0xE06D7363, params: magic, object, ThrowInfo): thrown type names and the
+// object's first words, for the log.
+void LogCxxThrow(X86HybridExecutor& exec, uint32_t args_ptr, uint32_t ret_va) {
+    uint32_t obj = 0, tinfo = 0, cta = 0, n = 0;
+    exec.ReadGuestU32(args_ptr + 4, obj);
+    exec.ReadGuestU32(args_ptr + 8, tinfo);
+    if (tinfo && exec.ReadGuestU32(tinfo + 12, cta) && cta && exec.ReadGuestU32(cta, n)) {
+        for (uint32_t i = 0; i < n && i < 6; ++i) {
+            uint32_t ct = 0, td = 0;
+            if (!exec.ReadGuestU32(cta + 4 + 4 * i, ct) || !exec.ReadGuestU32(ct + 4, td)) break;
+            std::fprintf(stderr, "  [throw] type[%u]=%s\n", i, exec.ReadGuestCString(td + 8).c_str());
+        }
+    }
+    uint32_t w0 = 0, w1 = 0, w2 = 0;
+    exec.ReadGuestU32(obj, w0); exec.ReadGuestU32(obj + 4, w1); exec.ReadGuestU32(obj + 8, w2);
+    std::fprintf(stderr, "  [throw] obj=0x%08x words=%08x %08x %08x ret=0x%08x\n", obj, w0, w1, w2, ret_va);
+    if (w1) std::fprintf(stderr, "  [throw] str@w1='%s'\n", exec.ReadGuestCString(w1).substr(0, 120).c_str());
+}
+} // namespace
+
+void X86HybridExecutor::SehFail(const std::string& why) {
+    seh_fail_msg_ = why;
+    CallGuest(seh_fail_tramp_, {}); // the trampoline's handler fails: the run ends with this error
+}
+
+void X86HybridExecutor::SehResume(HybridCpuState& cpu, const SehWalk& w) {
+    // NtContinue: every register from the CONTEXT (a handler may have edited it).
+    const uint32_t c = w.context;
+    uint32_t v = 0, eip = w.ret_va;
+    auto rd = [&](uint32_t off) { v = 0; ReadGuestU32(c + off, v); return v; };
+    cpu.regs[7] = rd(kCtxEdi);
+    cpu.regs[6] = rd(kCtxEsi);
+    cpu.regs[3] = rd(kCtxEbx);
+    cpu.regs[2] = rd(kCtxEdx);
+    cpu.regs[1] = rd(kCtxEcx);
+    cpu.regs[0] = rd(kCtxEax);
+    cpu.regs[5] = rd(kCtxEbp);
+    eip = rd(kCtxEip);
+    UnpackEflags(cpu, rd(kCtxEFlags));
+    cpu.regs[4] = rd(kCtxEsp);
+    if (eip != w.ret_va) {
+        override_return_va_ = eip; // the import "returns" there instead
+        if (!lifted_frames_.empty()) seh_watch_lifted_ = true;
+    }
+}
+
+void X86HybridExecutor::SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t node) {
+    uint32_t code = 0;
+    ReadGuestU32(w.record, code);
+    if (w.unwind) {
+        if (node == w.target_frame) { // reached (or 0xFFFFFFFF: everything unwound)
+            SehResume(cpu, w);
+            return;
+        }
+        if (node == kSehChainEnd) {
+            SehFail("RtlUnwind: TargetFrame " + Hex32(w.target_frame) + " is not in the SEH chain (code " + Hex32(code) + ")");
+            return;
+        }
+        if (w.target_frame != 0 && w.target_frame < node) {
+            SehFail("RtlUnwind: TargetFrame " + Hex32(w.target_frame) + " is below SEH node " + Hex32(node) +
+                    " (STATUS_INVALID_UNWIND_TARGET)");
+            return;
+        }
+    } else if (node == kSehChainEnd || node == 0) {
+        uint32_t flags = 0;
+        ReadGuestU32(w.record + 4, flags);
+        SehFail("Unhandled Win32 exception " + Hex32(code) + " flags=" + Hex32(flags) + " raised at " +
+                Hex32(w.ret_va) + ": no SEH handler in the fs:[0] chain took it");
+        return;
+    }
+    uint32_t handler = 0;
+    if ((node & 3u) != 0 || !ReadGuestU32(node + 4u, handler) || handler == 0) {
+        SehFail("SEH node " + Hex32(node) + " is invalid (code " + Hex32(code) + ")");
+        return;
+    }
+    WriteGuestU32(w.dispatcher, 0u);
+    CallGuest(handler, {w.record, node, w.context, w.dispatcher}, [w, node](HybridCpuState& c, X86HybridExecutor& e) {
+        e.SehAfterHandler(c, w, node, c.regs[0]);
+    });
+}
+
+void X86HybridExecutor::SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition) {
+    uint32_t flags = 0, next = kSehChainEnd;
+    ReadGuestU32(w.record + 4, flags);
+    if (!w.unwind) {
+        switch (disposition) {
+        case 0: // ExceptionContinueExecution
+            if (flags & kExceptionNoncontinuable) {
+                SehFail("SEH handler at node " + Hex32(node) + " continued a noncontinuable exception (STATUS_NONCONTINUABLE_EXCEPTION)");
+                return;
+            }
+            SehResume(cpu, w);
+            return;
+        case 2: // ExceptionNestedException: only ntdll's own frames return it; search on
+            WriteGuestU32(w.record + 4, flags | kExceptionNestedCall);
+            [[fallthrough]];
+        case 1: // ExceptionContinueSearch
+            ReadGuestU32(node, next);
+            SehStep(cpu, w, next);
+            return;
+        default:
+            SehFail("SEH handler at node " + Hex32(node) + " returned disposition " + Hex32(disposition) + " (STATUS_INVALID_DISPOSITION)");
+            return;
+        }
+    }
+    uint32_t frame = node;
+    if (disposition == 3u) { // ExceptionCollidedUnwind: go on from the frame the other unwind reached
+        ReadGuestU32(w.dispatcher, frame);
+    } else if (disposition != 1u) {
+        SehFail("SEH unwind handler at node " + Hex32(node) + " returned disposition " + Hex32(disposition) + " (STATUS_INVALID_DISPOSITION)");
+        return;
+    }
+    ReadGuestU32(frame, next);
+    WriteGuestU32(kSehTebBase, next); // RtlpUnlinkHandler: fs:[0] = frame->Next
+    SehStep(cpu, w, next);
+}
+
+void X86HybridExecutor::RegisterSehShims() {
+    seh_fail_tramp_ = RegisterSyntheticTrampoline("__macky_seh_unhandled", [](HybridCpuState&, X86HybridExecutor& exec) -> bool {
+        std::fprintf(stderr, "[x86 SEH] %s\n", exec.seh_fail_msg_.c_str());
+        return false;
+    });
+
+    // RaiseException(code, flags, nargs, args): ExceptionRecord and CONTEXT below the caller's
+    // stack, then the search pass from fs:[0]. ExceptionContinueExecution returns to the caller.
+    RegisterImportHandler("RaiseException", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t code = 0, flags = 0, nargs = 0, args_ptr = 0;
+        if (!exec.Pop32(cpu, code) || !exec.Pop32(cpu, flags) ||
+            !exec.Pop32(cpu, nargs) || !exec.Pop32(cpu, args_ptr)) return false;
+        const uint32_t ret_va = exec.ImportReturnAddress();
+        if (code != 0x406D1388u) { // MS_VC_EXCEPTION (SetThreadName) is raised on every thread start
+            std::fprintf(stderr, "[x86 RaiseException] code=0x%08X flags=0x%X nargs=%u ret=0x%08x\n", code, flags, nargs, ret_va);
+            if (code == 0xE06D7363u && nargs >= 3 && args_ptr) LogCxxThrow(exec, args_ptr, ret_va);
+        }
+        const uint32_t caller_esp = cpu.regs[4];
+        const uint32_t base = (caller_esp - kSehBlockSize) & ~0xFu;
+        SehWalk w;
+        w.context = base;
+        w.record = base + kSehRecordOff;
+        w.dispatcher = base + kSehDispatcherOff;
+        w.ret_va = ret_va;
+        WriteSehContext(exec, w.context, cpu, ret_va, caller_esp);
+        std::vector<uint8_t> rec(kExceptionRecordSize, 0);
+        const uint32_t n = args_ptr ? std::min(nargs, kExceptionMaximumParameters) : 0u;
+        const uint32_t rflags = flags & kExceptionNoncontinuable;
+        const uint32_t addr = cpu.eip; // RaiseException's own address, as kernel32 records it
+        std::memcpy(rec.data() + 0x00, &code, 4);
+        std::memcpy(rec.data() + 0x04, &rflags, 4);
+        std::memcpy(rec.data() + 0x0C, &addr, 4);
+        std::memcpy(rec.data() + 0x10, &n, 4);
+        if (n) exec.ReadGuestBytes(args_ptr, rec.data() + 0x14, n * 4u);
+        exec.WriteGuestBytes(w.record, rec.data(), rec.size());
+        cpu.regs[4] = base; // handlers run below the dispatch block
+        uint32_t head = kSehChainEnd;
+        exec.ReadGuestU32(kSehTebBase, head);
+        exec.SehStep(cpu, w, head);
+        return true;
+    });
+
+    // RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): unwind pass down to
+    // TargetFrame (exclusive), then back to the caller with EAX = ReturnValue.
+    RegisterImportHandler("RtlUnwind", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t target = 0, target_ip = 0, rec = 0, retval = 0;
+        if (!exec.Pop32(cpu, target) || !exec.Pop32(cpu, target_ip) ||
+            !exec.Pop32(cpu, rec) || !exec.Pop32(cpu, retval)) return false;
+        (void)target_ip;
+        const uint32_t ret_va = exec.ImportReturnAddress();
+        const uint32_t caller_esp = cpu.regs[4];
+        const uint32_t base = (caller_esp - kSehBlockSize) & ~0xFu;
+        SehWalk w;
+        w.unwind = true;
+        w.context = base;
+        w.dispatcher = base + kSehDispatcherOff;
+        w.target_frame = target;
+        w.ret_va = ret_va;
+        HybridCpuState snap = cpu;
+        snap.regs[0] = retval;
+        WriteSehContext(exec, w.context, snap, ret_va, caller_esp);
+        if (rec == 0) { // STATUS_UNWIND record of its own
+            rec = base + kSehRecordOff;
+            std::vector<uint8_t> r(kExceptionRecordSize, 0);
+            std::memcpy(r.data() + 0x00, &kStatusUnwind, 4);
+            std::memcpy(r.data() + 0x0C, &ret_va, 4);
+            exec.WriteGuestBytes(rec, r.data(), r.size());
+        }
+        uint32_t flags = 0;
+        exec.ReadGuestU32(rec + 4, flags);
+        flags |= kExceptionUnwinding;
+        if (target == 0) flags |= kExceptionExitUnwind;
+        exec.WriteGuestU32(rec + 4, flags); // in the caller's record, as ntdll does
+        w.record = rec;
+        cpu.regs[4] = base;
+        uint32_t head = kSehChainEnd;
+        exec.ReadGuestU32(kSehTebBase, head);
+        exec.SehStep(cpu, w, head);
+        return true;
+    });
 }
 
 } // namespace macky
