@@ -79,6 +79,11 @@ static_assert(sizeof(MslShaderMisc) == 352, "MslShaderMisc must match MackyMisc 
  */
 class D3D9ShaderTranslator {
 public:
+    // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
+    // the translation of any instruction changes (a stale cached MSL is never reused).
+    static constexpr uint32_t kTranslatorVersion = 2;
+    // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
+    static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);
     static uint64_t HashBytecode(const uint32_t* tokens, size_t count);
     TranslatedShader TranslateAsm(const std::string& d3d9_asm, const std::string& entry_name = "shader_main") const;

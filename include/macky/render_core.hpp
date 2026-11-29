@@ -76,6 +76,13 @@ struct GpuShaderInfo {
     uint32_t sampler_mask = 0; // pixel shader: samplers s# it samples
 };
 
+// On-disk shader cache counters since the backend was created.
+struct GpuShaderCacheStats {
+    uint32_t msl_hits = 0, msl_misses = 0, msl_writes = 0; // bytecode_msl/<hash>.msl
+    uint32_t pipeline_hits = 0, pipeline_misses = 0;        // MTLBinaryArchive lookups
+    uint32_t archive_saves = 0;
+};
+
 struct GpuVertexStream {
     uint64_t buffer = 0;          // persistent buffer (CreateBuffer); 0 = use `data`
     const void* data = nullptr;   // transient bytes (DrawPrimitiveUP / locked buffers)
@@ -198,6 +205,16 @@ public:
     // MSL and compiled once per unique bytecode (shared handle). 0 = it cannot run on the GPU
     // (logged once per bytecode): draws that use it fall back.
     uint64_t CreateShader(const uint32_t* tokens, size_t count, GpuShaderInfo* info = nullptr);
+    // On-disk shader cache: <dir>/bytecode_msl/<hash>.msl (translated MSL per bytecode) and
+    // <dir>/metal_pipelines_v<N>.binarchive (MTLBinaryArchive of the render pipelines). Without
+    // a call: $MACKY_SHADER_CACHE_DIR, else ~/Library/Application Support/MackyGames/
+    // <CFBundleName>/shader_cache inside an .app, else off. "" = off. MACKY_NO_SHADER_CACHE=1
+    // always turns it off (cold-compile measurements). Call before the first CreateShader.
+    void SetShaderCacheDir(const std::string& dir);
+    std::string ShaderCacheDir() const;
+    // Writes the pipeline archive now (Shutdown and Flush, every 10 s at most, also do it).
+    void SaveShaderCache();
+    GpuShaderCacheStats ShaderCacheStats() const;
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);
     // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB; depth optional).

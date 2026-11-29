@@ -4,13 +4,17 @@
 #include "macky/render_core.hpp"
 
 #include <cassert>
+#include <cfloat>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <vector>
+
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -806,6 +810,279 @@ void TestGpuUnsupportedShader(MetalBackend& gpu) {
     assert(gpu.CreateShader(ps.data(), ps.size()) == 0);
 }
 
+// ---- D3D9 math edge cases on the GPU (rcp / rsq / log / pow / nrm / cmp / lit) ----------
+//
+// The target is BGRA8, so every case is shaped to land on a known byte. Scaling Inf / FLT_MAX
+// down does not work (fast math folds (x * a) * a into x * a^2, a denormal = 0), so a scalar
+// result r is classified instead: R = (r >= FLT_MAX), G = (r <= -FLT_MAX), B = r * 0 + 0.5
+// (0.5 only if r is finite: Inf * 0 = NaN), A = 1. R = 255 and B = 128 means r == +FLT_MAX.
+
+// vs_3_0: o0 = v0 (clip-space position straight through).
+const std::vector<uint32_t>& PassthroughVs() {
+    using namespace bc;
+    static const std::vector<uint32_t> vs = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),
+        Ins(1, 2), Dst(kOut, 0), Src(kInput, 0),
+        kEnd};
+    return vs;
+}
+
+// Full-target quad; every pixel must hold the same colour, which is returned.
+uint32_t DrawUniform(MetalBackend& gpu, const std::vector<uint32_t>& vs, const std::vector<uint32_t>& ps, const ShaderBanks& k,
+                     const char* what) {
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    if (!vsh || !psh) std::cerr << "[gpu] " << what << ": shader rejected\n";
+    assert(vsh && psh);
+    struct Vtx { float x, y, z; };
+    const Vtx quad[4] = {{-1, 1, 0.5f}, {1, 1, 0.5f}, {-1, -1, 0.5f}, {1, -1, 0.5f}};
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, 0xFF00FF00u, 1.0f, nullptr, 0);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::TriangleStrip;
+    g.vertex_shader = vsh;
+    g.pixel_shader = psh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    g.element_count = 1;
+    g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+    g.count = 4;
+    GpuViewport(g, W, H);
+    k.Bind(g);
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+    gpu.DestroyRenderTarget(rt);
+    for (uint32_t p : px) assert(p == px[0]);
+    std::cout << "[gpu] " << what << ": 0x" << std::hex << px[0] << std::dec << "\n";
+    return px[0];
+}
+
+void ExpectPixel(uint32_t got, uint32_t want, const char* what) {
+    if (ChannelDiff(got, want) > 1) {
+        std::cerr << "[gpu] " << what << ": got 0x" << std::hex << got << ", want 0x" << want << std::dec << "\n";
+        assert(false);
+    }
+}
+
+constexpr uint32_t kXXXX = 0x00, kYYYY = 0x55, kZZZZ = 0xAA, kWWWW = 0xFF;
+
+// ps_3_0: r0 = <op> c0.x [, c0.y], classified into oC0 as above (c1 = FLT_MAX, -FLT_MAX, 0, 0.5).
+std::vector<uint32_t> PsClassify(uint32_t op, bool two_src) {
+    using namespace bc;
+    std::vector<uint32_t> ps = {0xFFFF0300u, Ins(op, two_src ? 3 : 2), Dst(kTemp, 0), Src(kConst, 0, kXXXX)};
+    if (two_src) ps.push_back(Src(kConst, 0, kYYYY));
+    const std::vector<uint32_t> tail = {
+        Ins(13, 3), Dst(kTemp, 4, 0x1), Src(kTemp, 0), Src(kConst, 1, kXXXX),                       // sge: r >= FLT_MAX
+        Ins(12, 3), Dst(kTemp, 4, 0x2), Src(kConst, 1, kYYYY), Src(kTemp, 0, kXXXX),                 // slt: -FLT_MAX < r
+        Ins(4, 4), Dst(kTemp, 4, 0x4), Src(kTemp, 0, kXXXX), Src(kConst, 1, kZZZZ), Src(kConst, 1, kWWWW), // r * 0 + 0.5
+        Ins(1, 2), Dst(kTemp, 4, 0x8), Src(kConst, 2, kXXXX),
+        Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 4),
+        kEnd};
+    ps.insert(ps.end(), tail.begin(), tail.end());
+    return ps;
+}
+
+ShaderBanks ClassifyBanks(float x, float y = 0.0f) {
+    ShaderBanks k;
+    k.SetPs(0, x, y, 0.0f, 0.0f);
+    k.SetPs(1, FLT_MAX, -FLT_MAX, 0.0f, 0.5f);
+    k.SetPs(2, 1.0f, 0.0f, 0.0f, 0.0f);
+    return k;
+}
+
+void TestGpuD3D9MathEdgeCases(MetalBackend& gpu) {
+    using namespace bc;
+    struct Case { const char* what; uint32_t op; bool two; float x, y; uint32_t want; };
+    // G is "-FLT_MAX < r" (slt c1.y, r): 255 for every value above -FLT_MAX, 0 at -FLT_MAX.
+    const Case cases[] = {
+        {"rcp(+0) = +FLT_MAX", 6, false, 0.0f, 0.0f, 0xFFFFFF80u},
+        {"rcp(-0) = +FLT_MAX", 6, false, -0.0f, 0.0f, 0xFFFFFF80u},
+        {"rsq(+0) = +FLT_MAX", 7, false, 0.0f, 0.0f, 0xFFFFFF80u},
+        {"rsq(-0) = +FLT_MAX", 7, false, -0.0f, 0.0f, 0xFFFFFF80u},
+        {"log(0) = -FLT_MAX", 15, false, 0.0f, 0.0f, 0xFF000080u},
+        {"logp(-0) = -FLT_MAX", 79, false, -0.0f, 0.0f, 0xFF000080u},
+        {"pow(0, -1) = +FLT_MAX", 32, true, 0.0f, -1.0f, 0xFFFFFF80u},
+        {"rcp(4) finite", 6, false, 4.0f, 0.0f, 0xFF00FF80u},
+    };
+    for (const Case& c : cases) {
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), PsClassify(c.op, c.two), ClassifyBanks(c.x, c.y), c.what), c.want, c.what);
+    }
+
+    { // nrm(0,0,0,0) = 0 (no NaN), pow(0, 2) = 0, pow(0, 0) = 1
+        const std::vector<uint32_t> ps = {
+            0xFFFF0300u,
+            Ins(36, 2), Dst(kTemp, 0), Src(kConst, 2),                                // nrm r0, c2 (zero vector)
+            Ins(2, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 0, kWWWW),           // + 0.5
+            Ins(32, 3), Dst(kTemp, 1), Src(kConst, 0, kXXXX), Src(kConst, 0, kYYYY),  // pow r1, 0, 2
+            Ins(2, 3), Dst(kTemp, 1), Src(kTemp, 1), Src(kConst, 0, kZZZZ),           // + 0.25
+            Ins(32, 3), Dst(kTemp, 2), Src(kConst, 0, kXXXX), Src(kConst, 0, kXXXX),  // pow r2, 0, 0
+            Ins(5, 3), Dst(kTemp, 2), Src(kTemp, 2), Src(kConst, 0, kWWWW),           // * 0.5
+            Ins(2, 3), Dst(kTemp, 3), Src(kTemp, 0, kWWWW), Src(kConst, 1, kXXXX),    // (nrm.w + 0.5) + 0.3 = 0.8 (w = 0 too)
+            Ins(1, 2), Dst(kTemp, 4, 0x1), Src(kTemp, 0),
+            Ins(1, 2), Dst(kTemp, 4, 0x2), Src(kTemp, 1),
+            Ins(1, 2), Dst(kTemp, 4, 0x4), Src(kTemp, 2),
+            Ins(1, 2), Dst(kTemp, 4, 0x8), Src(kTemp, 3),
+            Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 4),
+            kEnd};
+        ShaderBanks k;
+        k.SetPs(0, 0.0f, 2.0f, 0.25f, 0.5f);
+        k.SetPs(1, 0.3f, 0.0f, 0.0f, 0.0f);
+        k.SetPs(2, 0.0f, 0.0f, 0.0f, 0.0f);
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, k, "nrm(0) / pow(0,2) / pow(0,0)"), 0xCC804080u, "nrm / pow");
+    }
+
+    { // cmp per component: -0.0 >= 0 and 0.0 >= 0 take src1, -1.0 takes src2, 1.0 src1
+        const std::vector<uint32_t> ps = {
+            0xFFFF0300u,
+            Ins(88, 4), Dst(kTemp, 0), Src(kConst, 0), Src(kConst, 1), Src(kConst, 2),
+            Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),
+            kEnd};
+        ShaderBanks k;
+        k.SetPs(0, -0.0f, 0.0f, -1.0f, 1.0f);
+        k.SetPs(1, 0.2f, 0.4f, 0.6f, 0.8f);
+        k.SetPs(2, 1.0f, 1.0f, 1.0f, 1.0f);
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, k, "cmp (-0, 0, -1, 1)"), 0xCC3366FFu, "cmp");
+    }
+
+    { // lit (vertex shader only in D3D9): (0.5, 0.5, -, 2) -> (1, 0.5, 0.25, 1); x <= 0 -> (1, 0, 0, 1);
+      // y <= 0 -> no specular; |power| 1000 clamps to 127.9961 without Inf / NaN.
+        const std::vector<uint32_t> vs = {
+            0xFFFE0300u,
+            Ins(31, 2), Usage(0), Dst(kInput, 0),
+            Ins(31, 2), Usage(0), Dst(kOut, 0),
+            Ins(31, 2), Usage(10), Dst(kOut, 1),                                      // dcl_color o1
+            Ins(1, 2), Dst(kOut, 0), Src(kInput, 0),
+            Ins(16, 2), Dst(kTemp, 0), Src(kConst, 0),                                // lit r0, c0
+            Ins(16, 2), Dst(kTemp, 1), Src(kConst, 1),                                // lit r1, c1 (x < 0)
+            Ins(16, 2), Dst(kTemp, 2), Src(kConst, 2),                                // lit r2, c2 (y < 0)
+            Ins(16, 2), Dst(kTemp, 3), Src(kConst, 3),                                // lit r3, c3 (power -1000)
+            Ins(1, 2), Dst(kTemp, 4, 0x1), Src(kTemp, 0, kYYYY),                      // 0.5
+            Ins(1, 2), Dst(kTemp, 4, 0x2), Src(kTemp, 0, kZZZZ),                      // 0.25
+            Ins(2, 3), Dst(kTemp, 5), Src(kTemp, 1, kYYYY), Src(kTemp, 1, kZZZZ),     // 0 + 0
+            Ins(2, 3), Dst(kTemp, 5), Src(kTemp, 5), Src(kTemp, 2, kZZZZ),            // + 0
+            Ins(4, 4), Dst(kTemp, 5), Src(kTemp, 3, kZZZZ), Src(kConst, 4, kXXXX), Src(kTemp, 5), // + 0.9^-128 * 0
+            Ins(2, 3), Dst(kTemp, 4, 0x4), Src(kTemp, 5), Src(kConst, 4, kYYYY),      // + 0.2
+            Ins(5, 3), Dst(kTemp, 4, 0x8), Src(kTemp, 0, kXXXX), Src(kTemp, 2, kWWWW),// 1 * 1
+            Ins(1, 2), Dst(kOut, 1), Src(kTemp, 4),
+            kEnd};
+        const std::vector<uint32_t> ps = {
+            0xFFFF0300u,
+            Ins(31, 2), Usage(10), Dst(kInput, 0),                                    // dcl_color v0
+            Ins(1, 2), Dst(kColorOut, 0), Src(kInput, 0),
+            kEnd};
+        ShaderBanks k;
+        k.SetVs(0, 0.5f, 0.5f, 0.0f, 2.0f);
+        k.SetVs(1, -1.0f, 0.5f, 0.0f, 2.0f);
+        k.SetVs(2, 0.5f, -0.5f, 0.0f, 2.0f);
+        k.SetVs(3, 0.5f, 0.9f, 0.0f, -1000.0f);
+        k.SetVs(4, 0.0f, 0.2f, 0.0f, 0.0f);
+        ExpectPixel(DrawUniform(gpu, vs, ps, k, "lit"), 0xFF804033u, "lit");
+    }
+
+    { // The MSL calls the D3D9 helpers, not the raw Metal ops.
+        const std::vector<uint32_t> rcp = PsClassify(6, false), rsq = PsClassify(7, false);
+        const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateBytecode(rcp.data(), rcp.size(), "macky_main");
+        const macky::TranslatedShader tq = macky::D3D9ShaderTranslator().TranslateBytecode(rsq.data(), rsq.size(), "macky_main");
+        assert(tr.success && tq.success);
+        assert(tr.msl_source.find("macky_rcp(_s0.x)") != std::string::npos && tr.msl_source.find("1.0f / _s0.x") == std::string::npos);
+        assert(tq.msl_source.find("macky_rsq(_s0.x)") != std::string::npos);
+        const macky::TranslatedShader as = macky::D3D9ShaderTranslator().TranslateAsm("vs_1_1\ndcl_position v0\nrcp r0, v0.x\nrsq r1, v0.y\nnrm r2.xyz, v0\nmov oPos, r0\n", "asm_math");
+        assert(as.success);
+        assert(as.msl_source.find("macky_rcp(") != std::string::npos && as.msl_source.find("macky_nrm3(") != std::string::npos);
+    }
+}
+
+// ---- On-disk shader cache: miss -> files -> hit (new backend) -> damaged files -> disabled --
+
+std::string CacheMslPath(const fs::path& root, const std::vector<uint32_t>& tokens) {
+    char name[32];
+    std::snprintf(name, sizeof(name), "%016llx.msl",
+                  static_cast<unsigned long long>(macky::D3D9ShaderTranslator::HashBytecode(tokens.data(), tokens.size())));
+    return (root / "bytecode_msl" / name).string();
+}
+
+void TestGpuShaderCache(const std::string& metallib) {
+    const char* prev_env = std::getenv("MACKY_NO_SHADER_CACHE");
+    const std::string saved = prev_env ? prev_env : "";
+    unsetenv("MACKY_NO_SHADER_CACHE");
+    const fs::path root = fs::temp_directory_path() / ("macky_shader_cache_test_" + std::to_string(getpid()));
+    fs::remove_all(root);
+    const std::string vs_file = CacheMslPath(root, PassthroughVs());
+    const std::vector<uint32_t> ps = PsClassify(6, false);
+    const std::string ps_file = CacheMslPath(root, ps);
+    const std::string archive = (root / ("metal_pipelines_v" + std::to_string(macky::D3D9ShaderTranslator::kTranslatorVersion) + ".binarchive")).string();
+
+    { // Cold: both shaders translated and written, pipeline built and archived on Shutdown.
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        assert(gpu.ShaderCacheDir() == root.string());
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache cold"), 0xFFFFFF80u, "cache cold");
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.msl_hits == 0 && st.msl_misses == 2 && st.msl_writes == 2);
+        assert(st.pipeline_misses == 1 && st.pipeline_hits == 0);
+        assert(fs::exists(vs_file) && fs::exists(ps_file));
+        gpu.Shutdown();
+        assert(gpu.ShaderCacheStats().archive_saves == 1);
+        assert(fs::exists(archive) && fs::file_size(archive) > 0);
+        for (const auto& e : fs::directory_iterator(root / "bytecode_msl")) assert(e.path().extension() == ".msl"); // no .tmp left
+    }
+    { // Warm: a fresh backend reads both MSL files and finds the pipeline in the archive.
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache warm"), 0xFFFFFF80u, "cache warm");
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        std::cout << "[gpu] shader cache warm: msl hits " << st.msl_hits << ", pipeline hits " << st.pipeline_hits << "\n";
+        assert(st.msl_hits == 2 && st.msl_misses == 0 && st.msl_writes == 0);
+        assert(st.pipeline_hits == 1 && st.pipeline_misses == 0);
+    }
+    { // Damaged: a truncated file is a miss (rewritten); an MSL that no longer compiles (same
+      // length, so it passes the header check) is dropped and translated again.
+        std::string data;
+        {
+            std::ifstream f(ps_file, std::ios::binary);
+            data.assign(std::istreambuf_iterator<char>(f), {});
+        }
+        const size_t at = data.find("return out;");
+        assert(at != std::string::npos);
+        std::string broken = data;
+        broken.replace(at, 11, "retxrn out;");
+        { std::ofstream(ps_file, std::ios::binary | std::ios::trunc) << broken; }
+        { std::ofstream(vs_file, std::ios::binary | std::ios::trunc) << "MACKYMSL 1 2\nhash"; }
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache damaged"), 0xFFFFFF80u, "cache damaged");
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.msl_writes == 2);
+        std::ifstream f(ps_file, std::ios::binary);
+        const std::string fixed((std::istreambuf_iterator<char>(f)), {});
+        assert(fixed == data);
+    }
+    { // MACKY_NO_SHADER_CACHE=1 wins over SetShaderCacheDir: nothing read or written.
+        setenv("MACKY_NO_SHADER_CACHE", "1", 1);
+        const fs::path off = root / "off";
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(off.string());
+        assert(gpu.ShaderCacheDir().empty());
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache off"), 0xFFFFFF80u, "cache off");
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.msl_hits + st.msl_misses + st.msl_writes + st.pipeline_hits + st.pipeline_misses == 0);
+        gpu.Shutdown();
+        assert(!fs::exists(off));
+    }
+    if (prev_env) setenv("MACKY_NO_SHADER_CACHE", saved.c_str(), 1);
+    else unsetenv("MACKY_NO_SHADER_CACHE");
+    fs::remove_all(root);
+    std::cout << "[gpu] shader cache: miss / hit / damaged / disabled passed\n";
+}
+
 void TestGpuFixedFunction(const char* argv0) {
     const std::string metallib = (fs::absolute(argv0).parent_path() / "macky_basic.metallib").string();
     MetalBackend gpu;
@@ -825,7 +1102,9 @@ void TestGpuFixedFunction(const char* argv0) {
     TestGpuVertexDeclaration(gpu);
     TestGpuShaderModel3(gpu);
     TestGpuUnsupportedShader(gpu);
+    TestGpuD3D9MathEdgeCases(gpu);
     gpu.Flush();
+    TestGpuShaderCache(metallib);
 }
 
 } // namespace

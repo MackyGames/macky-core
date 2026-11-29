@@ -170,6 +170,44 @@ std::string ApplyResultModifiers(const std::string& expr, bool sat, const std::s
 
 } // namespace
 
+// D3D9 scalar math in MSL. Both translators (ASM and bytecode) emit this prelude.
+//
+// The D3D9 SDK reference pages ("rcp - vs", "rsq - vs", "log - vs", "lit - vs", "nrm - ps")
+// define rcp(0) / rsq(0) = +INF and log(0) = -INF, and D3D9 hardware takes 0 * INF = 0, so
+// the infinity stays harmless when it is multiplied by 0 later (lighting with a zero vector,
+// a 1/w of 0 masked by a 0 weight). Metal compiles with fast math: 1/0 and rsqrt(0) give Inf,
+// and Inf * 0 = NaN, which then spreads through every later instruction. The infinities are
+// clamped to +/-FLT_MAX instead: same sign, still "very large", and 0 * FLT_MAX = 0. The same
+// fix shows up in the Aspyr Mac port as ASLGLSLPreventDBZ / ASLGLSLPreventRSqrtDBZ /
+// ASLGLSLZeroLengthVecFix (strings of `The Sims 2.app`, aspyr_deep_dive.md §2.1) and in DXVK's
+// d3d9 float emulation (rcp / rsq min'ed to FLT_MAX, log max'ed to -FLT_MAX).
+//   rcp: x == 1 -> exactly 1, x == 0 (either sign) -> +FLT_MAX ("PLUS_INFINITY"), else 1/x.
+//   rsq: |x|; == 1 -> 1, == 0 -> +FLT_MAX, else 1/sqrt.
+//   log / logp: |x|; == 0 -> -FLT_MAX ("MINUS_INFINITY"), else log2.
+//   pow: pow(|x|, y) = exp2(y * log2|x|) with the D3D9 product 0 * anything = 0:
+//        y == 0 -> 1 (also 0^0), |x| == 0 -> 0 (y > 0) or +FLT_MAX (y < 0).
+//   nrm: x * rsq(dot3); a zero-length xyz gives 0 (as the reference rasterizer, never NaN).
+//   lit: power clamped to +/-127.9961 (MAXPOWER of "lit - vs"); y = max(x, 0); z only when
+//        x > 0 and y > 0.
+// Every select is on the input, not on an Inf result, so fast math cannot fold it away.
+// `inline` (not `static inline`): unused helpers cost nothing and raise no warning.
+static const char kMslD3D9Math[] =
+    "inline float macky_rcp(float x) { return x == 1.0f ? 1.0f : (x == 0.0f ? FLT_MAX : clamp(1.0f / x, -FLT_MAX, FLT_MAX)); }\n"
+    "inline float macky_rsq(float x) { const float a = abs(x); return a == 1.0f ? 1.0f : (a == 0.0f ? FLT_MAX : min(rsqrt(a), FLT_MAX)); }\n"
+    "inline float macky_log(float x) { const float a = abs(x); return a == 0.0f ? -FLT_MAX : log2(a); }\n"
+    "inline float macky_pow(float x, float y) {\n"
+    "    const float a = abs(x);\n"
+    "    if (y == 0.0f) return 1.0f;\n"
+    "    if (a == 0.0f) return y > 0.0f ? 0.0f : FLT_MAX;\n"
+    "    return min(pow(a, y), FLT_MAX);\n}\n"
+    "inline float4 macky_nrm(float4 x) { const float l = dot(x.xyz, x.xyz); return l > 0.0f ? x * rsqrt(l) : float4(0.0f); }\n"
+    "inline float3 macky_nrm3(float3 x) { const float l = dot(x, x); return l > 0.0f ? x * rsqrt(l) : float3(0.0f); }\n"
+    "inline float4 macky_lit(float4 a) {\n"
+    "    const float p = clamp(a.w, -127.9961f, 127.9961f);\n"
+    "    return float4(1.0f, max(a.x, 0.0f), (a.x > 0.0f && a.y > 0.0f) ? min(pow(a.y, p), FLT_MAX) : 0.0f, 1.0f);\n}\n";
+
+const char* D3D9ShaderTranslator::MslMathPrelude() { return kMslD3D9Math; }
+
 uint64_t D3D9ShaderTranslator::HashSource(const std::string& source) {
     uint64_t hash = 14695981039346656037ull;
     for (unsigned char c : source) {
@@ -363,7 +401,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
             rhs = "select(" + MatchSwizzleToMask(s2, mask) + ", " + MatchSwizzleToMask(s1, mask) + ", " + MatchSwizzleToMask(s0, mask) + " >= 0.0f)";
         } else if (op == "nrm" && ops.size() == 2) {
             const std::string s0 = map(ops[1]);
-            rhs = "normalize((" + s0 + ").xyz)";
+            rhs = "macky_nrm3((" + s0 + ").xyz)";
         } else if (op == "frc" && ops.size() == 2) {
             const std::string s0 = map(ops[1]);
             rhs = "fract(" + MatchSwizzleToMask(s0, mask) + ")";
@@ -372,20 +410,20 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
             rhs = "abs(" + MatchSwizzleToMask(s0, mask) + ")";
         } else if (op == "rsq" && ops.size() == 2) {
             const std::string s0 = map(ops[1]);
-            rhs = "float4(rsqrt(abs((" + s0 + ").x)))";
+            rhs = "float4(macky_rsq((" + s0 + ").x))";
         } else if (op == "rcp" && ops.size() == 2) {
             const std::string s0 = map(ops[1]);
-            rhs = "float4(1.0f / (" + s0 + ").x)";
+            rhs = "float4(macky_rcp((" + s0 + ").x))";
         } else if ((op == "logp" || op == "log") && ops.size() == 2) {
             const std::string s0 = map(ops[1]);
-            rhs = "float4(log2(abs((" + s0 + ").x)))";
+            rhs = "float4(macky_log((" + s0 + ").x))";
         } else if ((op == "expp" || op == "exp") && ops.size() == 2) {
             const std::string s0 = map(ops[1]);
             rhs = "float4(exp2((" + s0 + ").x))";
         } else if (op == "pow" && ops.size() == 3) {
             const std::string s0 = map(ops[1]);
             const std::string s1 = map(ops[2]);
-            rhs = "float4(pow(abs((" + s0 + ").x), (" + s1 + ").x))";
+            rhs = "float4(macky_pow((" + s0 + ").x, (" + s1 + ").x))";
         } else if (op == "texld" && ops.size() == 3) {
             const std::string coord = map(ops[1]);
             const std::string samp_idx = map(ops[2]);
@@ -404,7 +442,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
     }
 
     std::ostringstream msl;
-    msl << "#include <metal_stdlib>\nusing namespace metal;\n\n";
+    msl << "#include <metal_stdlib>\nusing namespace metal;\n\n" << kMslD3D9Math << "\n";
 
     if (result.stage == ShaderStage::Vertex) {
         msl << "struct VertexIn {\n";
@@ -674,6 +712,10 @@ struct BcEmitter {
             case kBcMisc:
                 if (!pixel) break;
                 if (p.num == 0) { uses_vpos = true; return "float4(in.position.xy - 0.5f, 0.0f, 0.0f)"; } // vPos: D3D9 centres on integers
+                // vFace: > 0 front, < 0 back. D3D9 front = clockwise on screen; the backend sets
+                // MTLWindingClockwise and both APIs map NDC +y to the top of the target, so
+                // [[front_facing]] already has the D3D9 sign (the Y flip ASLGLSLFacingFix
+                // corrects only exists in GL).
                 if (p.num == 1) { uses_vface = true; return "float4(macky_front ? 1.0f : -1.0f)"; }
                 break;
             default:
@@ -780,8 +822,8 @@ struct BcEmitter {
             case 3: block(2, "_s0 - _s1"); return true;
             case 4: block(3, "_s0 * _s1 + _s2"); return true;
             case 5: block(2, "_s0 * _s1"); return true;
-            case 6: block(1, "float4(1.0f / _s0.x)"); return true;              // rcp
-            case 7: block(1, "float4(rsqrt(abs(_s0.x)))"); return true;         // rsq
+            case 6: block(1, "float4(macky_rcp(_s0.x))"); return true;             // rcp
+            case 7: block(1, "float4(macky_rsq(_s0.x))"); return true;             // rsq
             case 8: block(2, "float4(dot(_s0.xyz, _s1.xyz))"); return true;
             case 9: block(2, "float4(dot(_s0, _s1))"); return true;
             case 10: block(2, "min(_s0, _s1)"); return true;
@@ -792,7 +834,7 @@ struct BcEmitter {
             case 78: // expp: vs_1_1 returns the partial results, 2.0+ the (partial precision) power
                 block(1, major < 2 ? "float4(exp2(floor(_s0.x)), _s0.x - floor(_s0.x), exp2(_s0.x), 1.0f)" : "float4(exp2(_s0.x))");
                 return true;
-            case 15: case 79: block(1, "float4(log2(abs(_s0.x)))"); return true;  // log / logp
+            case 15: case 79: block(1, "float4(macky_log(_s0.x))"); return true;  // log / logp
             case 16: block(1, "macky_lit(_s0)"); return true;
             case 17: block(2, "float4(1.0f, _s0.y * _s1.y, _s0.z, _s1.w)"); return true; // dst
             case 18: block(3, "_s0 * (_s1 - _s2) + _s2"); return true;          // lrp
@@ -820,14 +862,14 @@ struct BcEmitter {
                 Line("}");
                 return true;
             }
-            case 32: block(2, "float4(pow(abs(_s0.x), _s1.x))"); return true;
+            case 32: block(2, "float4(macky_pow(_s0.x, _s1.x))"); return true;
             case 33: block(2, "float4(cross(_s0.xyz, _s1.xyz), 0.0f)"); return true;
             case 34: block(1, "sign(_s0)"); return true;
             case 35: block(1, "abs(_s0)"); return true;
             case 36: block(1, "macky_nrm(_s0)"); return true;
             case 37: block(1, "float4(cos(_s0.x), sin(_s0.x), 0.0f, 0.0f)"); return true; // sincos
             case 80: block(3, "select(_s2, _s1, _s0 > 0.5f)"); return true;    // cnd
-            case 88: block(3, "select(_s2, _s1, _s0 >= 0.0f)"); return true;   // cmp
+            case 88: block(3, "select(_s2, _s1, _s0 >= 0.0f)"); return true;   // cmp: per component, -0.0 >= 0 (src1), NaN not (src2)
             case 90: block(3, "float4(_s0.x * _s1.x + _s0.y * _s1.y + _s2.x)"); return true; // dp2add
             case 91: case 92:
                 if (!pixel) return Fail("dsx/dsy in a vertex shader");
@@ -1132,10 +1174,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     }
     msl << "static inline float4 macky_dz(float4 x) { return x.z != 0.0f ? x / x.z : x; }\n"
         << "static inline float4 macky_dw(float4 x) { return x.w != 0.0f ? x / x.w : x; }\n"
-        << "static inline float4 macky_nrm(float4 x) { const float l = dot(x.xyz, x.xyz); return l > 0.0f ? x * rsqrt(l) : float4(0.0f); }\n"
-        << "static inline float4 macky_lit(float4 a) {\n"
-        << "    const float p = clamp(a.w, -128.0f, 128.0f);\n"
-        << "    return float4(1.0f, max(a.x, 0.0f), (a.x > 0.0f && a.y > 0.0f) ? pow(a.y, p) : 0.0f, 1.0f);\n}\n";
+        << kMslD3D9Math;
 
     auto declare_common = [&](std::ostringstream& o) {
         for (uint32_t r : em.temps) o << "    float4 r" << r << " = float4(0.0f);\n";

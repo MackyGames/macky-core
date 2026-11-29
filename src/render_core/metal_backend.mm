@@ -6,11 +6,20 @@
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/win32_system.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,6 +47,148 @@ struct GpuShaderEntry {
     bool failed = false;
     std::unordered_map<uint64_t, id<MTLFunction>> fns;
 };
+
+// ---- On-disk shader cache ------------------------------------------------------------------
+//
+// <root>/bytecode_msl/<hash>.msl: the translated MSL of one D3D9 bytecode plus everything the
+// backend reads from TranslatedShader, keyed by HashBytecode and checked against the token
+// count, the translator version and the hash again (a stale or foreign file is a miss and gets
+// rewritten). <root>/metal_pipelines_v<N>.binarchive: MTLBinaryArchive with the GPU binaries
+// of every render pipeline built, so a later launch skips the backend compile (the step that
+// stutters). Files are written to a unique .tmp, fsync'ed and renamed over the old one: a
+// crash leaves either the old file or the new one, never half of one. Failed translations are
+// not cached (translating is cheap; only success skips work).
+namespace shader_cache {
+
+constexpr const char* kMagic = "MACKYMSL";
+constexpr uint32_t kFormat = 1;
+
+// Tokens up to and including D3DSIO_END (what HashBytecode covers).
+size_t BytecodeLength(const uint32_t* t, size_t count) {
+    for (size_t i = 1; t && i < count; ++i) if (t[i] == 0x0000FFFFu) return i + 1;
+    return count;
+}
+
+bool WriteAtomic(const std::string& path, const std::string& data) {
+    const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+        if (n <= 0) { ::close(fd); ::unlink(tmp.c_str()); return false; }
+        done += static_cast<size_t>(n);
+    }
+    const bool synced = ::fsync(fd) == 0;
+    ::close(fd);
+    if (!synced || ::rename(tmp.c_str(), path.c_str()) != 0) { ::unlink(tmp.c_str()); return false; }
+    return true;
+}
+
+std::string Serialize(const TranslatedShader& s, size_t tokens) {
+    std::ostringstream o;
+    o << kMagic << ' ' << kFormat << ' ' << D3D9ShaderTranslator::kTranslatorVersion << '\n'
+      << "hash " << std::hex << s.source_hash << std::dec << " tokens " << tokens << '\n'
+      << "stage " << static_cast<int>(s.stage) << " version " << std::hex << s.version << " samplers " << s.sampler_mask
+      << " texcoords " << s.texcoord_mask << std::dec << " consts " << s.float_const_count << " depth " << (s.writes_depth ? 1 : 0) << '\n'
+      << "profile " << s.profile << '\n'
+      << "entry " << s.entry_name << '\n'
+      << "inputs " << s.inputs.size();
+    for (const ShaderInputDecl& in : s.inputs) o << ' ' << in.reg << ' ' << in.usage << ' ' << in.usage_index;
+    o << "\ndefs " << s.default_constants.size() << std::hex;
+    for (const ShaderConstantDef& d : s.default_constants) {
+        uint32_t bits[4];
+        std::memcpy(bits, d.value, 16);
+        o << ' ' << d.reg_index << ' ' << bits[0] << ' ' << bits[1] << ' ' << bits[2] << ' ' << bits[3];
+    }
+    o << std::dec << "\nmsl " << s.msl_source.size() << '\n' << s.msl_source;
+    return o.str();
+}
+
+// False = miss (absent, other translator version, other bytecode, truncated).
+bool Deserialize(const std::string& data, uint64_t hash, size_t tokens, TranslatedShader* out) {
+    std::istringstream in(data);
+    std::string magic, key;
+    uint32_t format = 0, version = 0;
+    in >> magic >> format >> version;
+    if (!in || magic != kMagic || format != kFormat || version != D3D9ShaderTranslator::kTranslatorVersion) return false;
+    TranslatedShader s;
+    size_t ntok = 0;
+    int stage = 0, depth = 0;
+    in >> key >> std::hex >> s.source_hash >> std::dec;
+    if (key != "hash") return false;
+    in >> key >> ntok;
+    if (key != "tokens" || s.source_hash != hash || ntok != tokens) return false;
+    in >> key >> stage >> key >> std::hex >> s.version >> key >> s.sampler_mask >> key >> s.texcoord_mask >> std::dec >> key
+       >> s.float_const_count >> key >> depth;
+    if (!in || stage < 1 || stage > 2) return false;
+    s.stage = static_cast<ShaderStage>(stage);
+    s.writes_depth = depth != 0;
+    in >> key >> s.profile >> key >> s.entry_name;
+    size_t n = 0;
+    in >> key >> n;
+    if (!in || key != "inputs" || n > 16) return false;
+    for (size_t i = 0; i < n; ++i) {
+        ShaderInputDecl d;
+        in >> d.reg >> d.usage >> d.usage_index;
+        s.inputs.push_back(d);
+    }
+    in >> key >> n;
+    if (!in || key != "defs" || n > 256) return false;
+    in >> std::hex;
+    for (size_t i = 0; i < n; ++i) {
+        ShaderConstantDef d;
+        uint32_t bits[4];
+        in >> d.reg_index >> bits[0] >> bits[1] >> bits[2] >> bits[3];
+        std::memcpy(d.value, bits, 16);
+        s.default_constants.push_back(d);
+    }
+    in >> std::dec >> key >> n;
+    if (!in || key != "msl") return false;
+    in.get(); // '\n'
+    const size_t at = static_cast<size_t>(in.tellg());
+    if (!in || at + n != data.size()) return false;
+    s.msl_source = data.substr(at, n);
+    s.success = true;
+    *out = std::move(s);
+    return true;
+}
+
+bool ReadFile(const std::string& path, std::string* out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    *out = ss.str();
+    return true;
+}
+
+std::string HashName(uint64_t hash) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(hash));
+    return buf;
+}
+
+// $MACKY_SHADER_CACHE_DIR, else ~/Library/Application Support/MackyGames/<CFBundleName>/shader_cache
+// when running from an .app (AGENTS.md: caches in Application Support, never in the bundle).
+// Outside a bundle (tests, tools) there is no default: SetShaderCacheDir turns it on.
+std::string DefaultRoot() {
+    if (const char* env = std::getenv("MACKY_SHADER_CACHE_DIR"); env && *env) return env;
+    NSBundle* b = [NSBundle mainBundle];
+    if (![b.bundlePath.pathExtension isEqualToString:@"app"]) return "";
+    NSString* name = [b objectForInfoDictionaryKey:@"CFBundleName"];
+    if (name.length == 0) name = b.bundlePath.lastPathComponent.stringByDeletingPathExtension;
+    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
+    if (dirs.count == 0) return "";
+    return std::string(dirs[0].UTF8String) + "/MackyGames/" + name.UTF8String + "/shader_cache";
+}
+
+bool Disabled() {
+    const char* env = std::getenv("MACKY_NO_SHADER_CACHE");
+    return env && *env && std::strcmp(env, "0") != 0;
+}
+
+} // namespace shader_cache
 
 // Transient upload chunks (DrawPrimitiveUP data, locked buffers, target writes). A chunk is
 // owned by the command buffer that used it and returns to the pool when that buffer completes.
@@ -95,6 +246,106 @@ struct MetalBackend::Impl {
     std::vector<id<MTLBuffer>> chunks_in_use;
     id<MTLBuffer> chunk = nil;
     size_t chunk_used = 0;
+
+    // ---- On-disk shader cache (see namespace shader_cache)
+    bool cache_resolved = false;
+    std::string cache_root; // "" = off
+    id<MTLBinaryArchive> archive = nil;
+    bool archive_tried = false;
+    uint32_t archive_unsaved = 0;
+    std::chrono::steady_clock::time_point archive_saved_at = std::chrono::steady_clock::now();
+    GpuShaderCacheStats cache_stats;
+
+    const std::string& CacheRoot() {
+        if (!cache_resolved) {
+            cache_resolved = true;
+            cache_root = shader_cache::Disabled() ? "" : shader_cache::DefaultRoot();
+        }
+        return cache_root;
+    }
+
+    std::string MslPath(uint64_t hash) {
+        const std::string& root = CacheRoot();
+        return root.empty() ? "" : root + "/bytecode_msl/" + shader_cache::HashName(hash) + ".msl";
+    }
+
+    std::string ArchivePath() {
+        const std::string& root = CacheRoot();
+        return root.empty() ? ""
+                            : root + "/metal_pipelines_v" + std::to_string(D3D9ShaderTranslator::kTranslatorVersion) + ".binarchive";
+    }
+
+    // Opened on the first pipeline; a file Metal rejects (other OS / GPU, corrupt) starts over.
+    id<MTLBinaryArchive> Archive() {
+        if (archive_tried) return archive;
+        archive_tried = true;
+        const std::string path = ArchivePath();
+        if (path.empty()) return nil;
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+        NSError* error = nil;
+        if (std::filesystem::exists(path, ec)) {
+            ad.url = url;
+            archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+            if (!archive) {
+                std::cerr << "[macky-core] shader cache: " << path << " unreadable ("
+                          << (error ? error.localizedDescription.UTF8String : "unknown") << "), rebuilding it\n";
+                std::filesystem::remove(path, ec);
+                ad.url = nil;
+            }
+        }
+        if (!archive) archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        return archive;
+    }
+
+    void SaveArchive() {
+        if (!archive || archive_unsaved == 0) return;
+        const std::string path = ArchivePath();
+        const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+        NSError* error = nil;
+        ::unlink(tmp.c_str());
+        if ([archive serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]] error:&error]) {
+            const int fd = ::open(tmp.c_str(), O_RDONLY);
+            if (fd >= 0) { ::fsync(fd); ::close(fd); }
+            if (::rename(tmp.c_str(), path.c_str()) == 0) {
+                archive_unsaved = 0;
+                ++cache_stats.archive_saves;
+            } else {
+                ::unlink(tmp.c_str());
+            }
+        } else {
+            std::cerr << "[macky-core] shader cache: could not write " << path << " ("
+                      << (error ? error.localizedDescription.UTF8String : "unknown") << ")\n";
+            ::unlink(tmp.c_str());
+        }
+        archive_saved_at = std::chrono::steady_clock::now();
+    }
+
+    // Cached translation of `tokens`, or a fresh one (written to disk when it succeeded).
+    TranslatedShader Translate(const uint32_t* tokens, size_t count, uint64_t hash, bool* from_cache) {
+        *from_cache = false;
+        const size_t len = shader_cache::BytecodeLength(tokens, count);
+        const std::string path = MslPath(hash);
+        TranslatedShader s;
+        if (!path.empty()) {
+            std::string data;
+            if (shader_cache::ReadFile(path, &data) && shader_cache::Deserialize(data, hash, len, &s)) {
+                ++cache_stats.msl_hits;
+                *from_cache = true;
+                return s;
+            }
+            ++cache_stats.msl_misses;
+        }
+        s = D3D9ShaderTranslator().TranslateBytecode(tokens, count, "macky_main");
+        if (!path.empty() && s.success) {
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+            if (shader_cache::WriteAtomic(path, shader_cache::Serialize(s, len))) ++cache_stats.msl_writes;
+        }
+        return s;
+    }
 
     uint64_t NewHandle() { return next_tex_id++; }
 
@@ -541,6 +792,9 @@ void MetalBackend::Shutdown() {
             impl_->Commit(true);
         }
         impl_->EndOffscreenEncoder();
+        impl_->SaveArchive();
+        impl_->archive = nil;
+        impl_->archive_tried = false;
         impl_->tex_formats.clear();
         impl_->last_use.clear();
         impl_->chunks_in_use.clear();
@@ -934,7 +1188,8 @@ uint64_t MetalBackend::CreateShader(const uint32_t* tokens, size_t count, GpuSha
     if (it == m.shaders.end()) {
         @autoreleasepool {
             GpuShaderEntry entry;
-            entry.info = D3D9ShaderTranslator().TranslateBytecode(tokens, count, "macky_main");
+            bool cached = false;
+            entry.info = m.Translate(tokens, count, handle, &cached);
             if (!entry.info.success) {
                 entry.failed = true;
                 std::cerr << "[macky-core] D3D9 " << (entry.info.profile.empty() ? "shader" : entry.info.profile) << " " << std::hex
@@ -942,7 +1197,19 @@ uint64_t MetalBackend::CreateShader(const uint32_t* tokens, size_t count, GpuSha
             }
             it = m.shaders.emplace(handle, std::move(entry)).first;
             // Compile the all-float variant now: a shader that does not compile fails here, once.
-            if (!it->second.failed && !m.ShaderFunction(handle, it->second, 0, 0)) it->second.failed = true;
+            if (!it->second.failed && !m.ShaderFunction(handle, it->second, 0, 0)) {
+                if (cached) {
+                    // A cached MSL that no longer compiles (edited / damaged file): drop it and
+                    // translate again before giving up on the GPU.
+                    std::error_code ec;
+                    std::filesystem::remove(m.MslPath(handle), ec);
+                    it->second.fns.clear();
+                    it->second.info = m.Translate(tokens, count, handle, &cached);
+                    it->second.failed = !it->second.info.success || !m.ShaderFunction(handle, it->second, 0, 0);
+                } else {
+                    it->second.failed = true;
+                }
+            }
         }
     }
     if (it->second.failed) return 0;
@@ -1167,7 +1434,24 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 ca.alphaBlendOperation = ToMtlBlendOp(op_a);
             }
             NSError* error = nil;
-            pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+            id<MTLBinaryArchive> archive = m.Archive();
+            if (archive) {
+                // Binary archive first: a hit skips the GPU backend compile entirely.
+                pd.binaryArchives = @[archive];
+                pipeline = [m.device newRenderPipelineStateWithDescriptor:pd
+                                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                               reflection:nil
+                                                                    error:nil];
+                if (pipeline) ++m.cache_stats.pipeline_hits;
+            }
+            if (!pipeline) {
+                pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+                if (pipeline && archive) {
+                    ++m.cache_stats.pipeline_misses;
+                    NSError* add_error = nil;
+                    if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) ++m.archive_unsaved;
+                }
+            }
             if (!pipeline) {
                 std::cerr << "[macky-core] D3D9 " << (vsh || psh ? "shader" : "FF") << " pipeline failed: "
                           << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
@@ -1419,7 +1703,38 @@ void MetalBackend::Flush() {
     if (!impl_ || !impl_->device) return;
     @autoreleasepool {
         impl_->Commit(false);
+        // New pipelines reach the disk at most every 10 s (a crash loses at most that much);
+        // the rest is written by Shutdown.
+        if (impl_->archive_unsaved && std::chrono::steady_clock::now() - impl_->archive_saved_at > std::chrono::seconds(10)) {
+            impl_->SaveArchive();
+        }
     }
+}
+
+void MetalBackend::SetShaderCacheDir(const std::string& dir) {
+    if (!impl_) return;
+    @autoreleasepool {
+        impl_->SaveArchive();
+    }
+    impl_->archive = nil;
+    impl_->archive_tried = false;
+    impl_->cache_resolved = true;
+    impl_->cache_root = shader_cache::Disabled() ? "" : dir;
+}
+
+std::string MetalBackend::ShaderCacheDir() const {
+    return impl_ ? impl_->CacheRoot() : std::string();
+}
+
+void MetalBackend::SaveShaderCache() {
+    if (!impl_) return;
+    @autoreleasepool {
+        impl_->SaveArchive();
+    }
+}
+
+GpuShaderCacheStats MetalBackend::ShaderCacheStats() const {
+    return impl_ ? impl_->cache_stats : GpuShaderCacheStats{};
 }
 
 std::string MetalBackend::DeviceName() const {
