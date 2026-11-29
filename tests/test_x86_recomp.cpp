@@ -254,10 +254,10 @@ std::vector<uint8_t> BuildPe32(const std::vector<uint8_t>& text, const std::vect
         WriteU32(pe, 0x800 + 12, 0x3080u);
         WriteU32(pe, 0x800 + 16, 0x3060u);
         for (size_t i = 0; i < imports.size(); ++i) {
-            const uint32_t hint_rva = 0x3090u + static_cast<uint32_t>(i) * 0x10u;
+            const uint32_t hint_rva = 0x3090u + static_cast<uint32_t>(i) * 0x20u; // hint + name up to 29 chars
             WriteU32(pe, 0x840 + i * 4, hint_rva);
             WriteU32(pe, 0x860 + i * 4, hint_rva);
-            assert(imports[i].size() < 14);
+            assert(imports[i].size() < 30);
             std::memcpy(pe.data() + 0x800 + (hint_rva - 0x3000u) + 2, imports[i].c_str(), imports[i].size() + 1);
         }
         std::memcpy(pe.data() + 0x880, "KERNEL32.dll", 13);
@@ -1180,6 +1180,174 @@ void TestLiftedCallThroughTrampoline(const fs::path& dir) {
     std::cout << "[test_x86_recomp] lifted call through a trampoline (s.interp -> import, no nested interpreter run) OK\n";
 }
 
+/** rel8 jump / jcc to `target` (opcode 0xEB, 0x7x). */
+void Jump8(Asm& a, int opcode, uint32_t target) {
+    a.Put({opcode});
+    const int32_t rel = static_cast<int32_t>(target - (a.at + 1u));
+    assert(rel >= -128 && rel <= 127);
+    a.Put({rel & 0xFF});
+}
+
+/**
+ * Per-thread host stacks: every guest thread runs lifted code, even while another one is blocked
+ * inside lifted code. Imports: CreateThread, WaitForSingleObject, CreateEventA, SetEvent, Sleep.
+ *   main (native):   ev1, ev2 = CreateEventA; CreateThread(waiter); h = CreateThread(worker);
+ *                    WaitForSingleObject(ev1)  <- blocks with its native frame on its host stack
+ *                    [kData+4] = [kData] * 3 + 1; WaitForSingleObject(h); ret
+ *   worker (native): Sleep(5) (blocks natively too); [kData] = 0x1234; SetEvent(ev1); Sleep(1); ret 7
+ *   waiter (native): WaitForSingleObject(ev2) forever; parked inside native code when main exits,
+ *                    so the run's teardown has to unwind its host stack.
+ */
+void TestLiftedThreadsNativeWhileBlocked(const fs::path& dir) {
+    constexpr uint32_t kWorker = 0x00401200u, kWaiter = 0x00401280u;
+    auto call_iat = [](Asm& a, uint32_t i) { a.Put({0xFF, 0x15}); a.U32(kIat + 4u * i); };
+    enum { kCreateThread, kWait, kCreateEvent, kSetEvent, kSleep };
+    Asm a;
+    for (uint32_t slot : {0x10u, 0x1Cu}) {
+        a.Put({0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00}); // CreateEventA(0, auto-reset, unsignaled, 0)
+        call_iat(a, kCreateEvent);
+        a.Put({0xA3}); a.U32(kData + slot);                   // mov [kData+slot], eax
+    }
+    for (uint32_t start : {kWaiter, kWorker}) {
+        a.Put({0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00});           // lpThreadId, flags, param
+        a.Put({0x68}); a.U32(start);                          // push start
+        a.Put({0x6A, 0x00, 0x6A, 0x00});                      // stack size, attributes
+        call_iat(a, kCreateThread);
+    }
+    a.Put({0xA3}); a.U32(kData + 0x14u);                      // mov [kData+0x14], eax (worker handle)
+    a.Put({0x6A, 0xFF});                                      // push INFINITE
+    a.Put({0xA1}); a.U32(kData + 0x10u); a.Put({0x50});       // push ev1
+    call_iat(a, kWait);
+    a.Put({0xA3}); a.U32(kData + 0x18u);                      // mov [kData+0x18], eax (WAIT_OBJECT_0)
+    a.Put({0xA1}); a.U32(kData);                              // mov eax, [kData] (the worker's value)
+    a.Put({0x8D, 0x04, 0x40, 0x40});                          // lea eax, [eax+eax*2]; inc eax
+    a.Put({0xA3}); a.U32(kData + 4u);                         // mov [kData+4], eax
+    a.Put({0x6A, 0xFF});                                      // push INFINITE
+    a.Put({0xA1}); a.U32(kData + 0x14u); a.Put({0x50});       // push worker handle
+    call_iat(a, kWait);                                       // join
+    a.Put({0xC3});                                            // ret
+    a.Org(kWorker);
+    a.Put({0x6A, 0x05});                                      // push 5
+    call_iat(a, kSleep);
+    a.Put({0xC7, 0x05}); a.U32(kData); a.U32(0x1234u);        // mov dword [kData], 0x1234
+    a.Put({0xA1}); a.U32(kData + 0x10u); a.Put({0x50});       // push ev1
+    call_iat(a, kSetEvent);
+    a.Put({0x6A, 0x01});                                      // push 1
+    call_iat(a, kSleep);
+    a.Put({0xB8}); a.U32(7u);                                 // mov eax, 7 (exit code)
+    a.Put({0xC2, 0x04, 0x00});                                // ret 4
+    a.Org(kWaiter);
+    a.Put({0x6A, 0xFF});                                      // push INFINITE
+    a.Put({0xA1}); a.U32(kData + 0x1Cu); a.Put({0x50});       // push ev2 (never signaled)
+    call_iat(a, kWait);
+    a.Put({0xC7, 0x05}); a.U32(kData + 0x40u); a.U32(1u);     // mov dword [kData+0x40], 1 (never runs)
+    a.Put({0xC2, 0x04, 0x00});                                // ret 4
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"CreateThread", "WaitForSingleObject", "CreateEventA", "SetEvent", "Sleep"})));
+
+    std::vector<uint32_t> entries;
+    macky::LiftOptions opts;
+    opts.extra_roots = {kWorker, kWaiter};
+    macky::LiftResult lifted = LiftForHybrid(pe, "threads_native", opts, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    assert((entries == std::vector<uint32_t>{kText, kWorker, kWaiter}));
+    LiftedCall call = LoadLiftedModule(dir, "threads_native", lifted.cpp_source);
+    assert(call);
+
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0u);
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    exec.RegisterLiftedFunctions(call, entries);
+    const macky::HybridRunResult res = exec.RunFromEntry(200000);
+    if (!res.error.empty()) std::cerr << "[test_x86_recomp] run failed: " << res.error << "\n";
+    assert(res.halted_cleanly && res.error.empty());
+    uint32_t d[0x11]{};
+    assert(exec.ReadGuestBytes(kData, d, sizeof(d)));
+    assert(d[0] == 0x1234u && d[1] == 0x1234u * 3u + 1u && d[6] == 0u /* WAIT_OBJECT_0 */ && d[0x10] == 0u);
+    assert(exec.ThreadExitCode(d[5]) == 7u && exec.ThreadHandleState(d[5]) == 1);
+    const auto& st = exec.GetLiftedStats();
+    // main and the worker completed natively; the worker ran (and slept) in ARM64 while main sat
+    // blocked inside its own native frame. native_calls counts finished calls: the waiter is still
+    // inside its native one when main exits. Nothing fell back to the interpreter.
+    assert(st.native_calls == 2u && st.interp_handoffs == 0u);
+    assert(st.import_calls == 9u); // main: 2 CreateEventA, 2 CreateThread, 2 waits; worker: 2 Sleep, SetEvent
+    assert(std::memcmp(interp.data.data(), d, sizeof(d)) == 0);
+    // Same program again on the same executor: the previous run's fibers are gone, nothing leaks.
+    const macky::HybridRunResult again = exec.RunFromEntry(200000);
+    assert(again.halted_cleanly && again.error.empty() && again.steps_executed == res.steps_executed);
+    std::cout << "[test_x86_recomp] per-thread host stacks (worker runs ARM64 while main is blocked in ARM64; teardown unwinds a parked native wait) OK\n";
+}
+
+/**
+ * Regression for the freeze at Sims2EP9.exe 0x024a003c (SecuROM byte spinlock: lock dec byte
+ * [edx]; jns got; spin: cmp byte [edx], 0; pause; jle spin; jmp acquire). The main thread spins
+ * on it in interpreted code that lifted code handed over (s.interp) while a worker owns the lock.
+ * Before per-thread host stacks a nested run never switched threads, so the owner never ran again.
+ */
+void TestSpinlockUnderLiftedCode(const fs::path& dir) {
+    constexpr uint32_t kSpin = 0x00401100u, kWorker = 0x00401180u;
+    constexpr uint32_t kLock = kData + 0x20u, kOwned = kData + 0x24u;
+    Asm a;
+    a.Put({0xC6, 0x05}); a.U32(kLock); a.Put({0x01});         // mov byte [lock], 1 (free)
+    a.Put({0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00});               // lpThreadId, flags, param
+    a.Put({0x68}); a.U32(kWorker);                            // push worker
+    a.Put({0x6A, 0x00, 0x6A, 0x00});
+    a.Put({0xFF, 0x15}); a.U32(kIat);                         // call [CreateThread]
+    a.Call(kSpin);                                            // call spin (never ran: s.interp)
+    a.Put({0xA3}); a.U32(kData + 4u);                         // mov [kData+4], eax
+    const uint32_t main_end = a.at + 1;
+    a.Put({0xC3});                                            // ret
+    a.Org(kSpin);
+    a.Put({0xBA}); a.U32(kLock);                              // mov edx, lock
+    const uint32_t wait_owner = a.at;
+    a.Put({0x80, 0x3D}); a.U32(kOwned); a.Put({0x00});        // cmp byte [owned], 0
+    a.Put({0xF3, 0x90});                                      // pause
+    Jump8(a, 0x74, wait_owner);                               // je wait_owner (until the worker holds it)
+    const uint32_t acquire = a.at;
+    a.Put({0xF0, 0xFE, 0x0A});                                // lock dec byte [edx]
+    const uint32_t jns_at = a.at;
+    a.Put({0x79, 0x00});                                      // jns got (patched below)
+    const uint32_t spin = a.at;
+    a.Put({0x80, 0x3A, 0x00});                                // cmp byte [edx], 0
+    a.Put({0xF3, 0x90});                                      // pause
+    Jump8(a, 0x7E, spin);                                     // jle spin
+    Jump8(a, 0xEB, acquire);                                  // jmp acquire
+    a.b[jns_at + 1 - kText] = static_cast<uint8_t>(a.at - (jns_at + 2));
+    a.Put({0xA1}); a.U32(kData);                              // got: mov eax, [kData]
+    a.Put({0xC6, 0x02, 0x01});                                // mov byte [edx], 1 (release)
+    a.Put({0xC3});                                            // ret
+    a.Org(kWorker);
+    a.Put({0xBA}); a.U32(kLock);                              // mov edx, lock
+    a.Put({0xF0, 0xFE, 0x0A});                                // lock dec byte [edx] (1 -> 0: taken)
+    a.Put({0xC6, 0x05}); a.U32(kOwned); a.Put({0x01});        // mov byte [owned], 1
+    a.Put({0xB9}); a.U32(10000u);                             // mov ecx, 10000
+    a.Put({0x49, 0x75, 0xFD});                                // busy: dec ecx; jnz busy (several time slices)
+    a.Put({0xC7, 0x05}); a.U32(kData); a.U32(0x55AAu);        // mov dword [kData], 0x55AA
+    a.Put({0xC6, 0x02, 0x01});                                // mov byte [edx], 1 (release)
+    a.Put({0x31, 0xC0, 0xC2, 0x04, 0x00});                    // xor eax, eax; ret 4
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"CreateThread"})));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, main_end);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "spinlock_nested", opts, entries);
+    assert((entries == std::vector<uint32_t>{kText, kSpin}));
+    LiftedCall call = LoadLiftedModule(dir, "spinlock_nested", lifted.cpp_source);
+    assert(call);
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0u);
+    const HybridRun native = RunHybrid(pe, call, entries, 0u);
+    uint32_t got = 0;
+    std::memcpy(&got, native.data.data() + 4, 4);
+    assert(got == 0x55AAu);
+    assert(native.stats.native_calls == 1u && native.stats.interp_handoffs == 1u); // the spin ran nested
+    assert(interp.data == native.data);
+    std::cout << "[test_x86_recomp] SecuROM spinlock under lifted code (0x024a003c): nested interpreter switches threads, owner releases OK\n";
+}
+
 /** Flat 4 GB guest space: committed ranges, NULL guard, TEB/PEB at their Windows VAs. */
 void TestFlatGuestSpace() {
     macky::PeImage pe;
@@ -1590,6 +1758,10 @@ int main() {
     TestDifferentialNative(temp_dir);
     TestDifferentialMmxSseConversions(temp_dir);
     TestLiftedCallThroughTrampoline(temp_dir);
+
+    // Guest threads on their own host stacks: native code in every thread, switches under lifted frames.
+    TestLiftedThreadsNativeWhileBlocked(temp_dir);
+    TestSpinlockUnderLiftedCode(temp_dir);
 
     // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.
     TestFlatGuestSpace();

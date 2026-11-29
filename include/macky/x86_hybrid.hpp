@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -89,7 +90,7 @@ public:
     using ImportHandler = std::function<bool(HybridCpuState& cpu, X86HybridExecutor& exec)>;
 
     X86HybridExecutor() = default;
-    ~X86HybridExecutor(); // closes modules opened by LoadLiftedModule
+    ~X86HybridExecutor(); // closes modules opened by LoadLiftedModule, frees leftover fiber stacks
     X86HybridExecutor(const X86HybridExecutor&) = delete;
     X86HybridExecutor& operator=(const X86HybridExecutor&) = delete;
 
@@ -249,7 +250,8 @@ public:
 private:
     HybridRunResult RunFromEntryImpl(uint64_t max_steps);
     // The interpreter loop. stop_eip != 0: nested run for lifted code (s.interp / s.import_call);
-    // returns with *stopped = true when EIP reaches stop_eip. Threads do not switch while nested.
+    // returns with *stopped = true when EIP reaches stop_eip. Threads switch while nested too:
+    // the other threads run on their own host stacks (ScheduleNext).
     HybridRunResult RunLoop(HybridCpuState& cpu, uint64_t first_step, uint32_t stop_eip, bool* stopped);
     // Runs the lifted function at cpu.eip; false (cpu untouched) if the module does not have it.
     bool CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCallFn fn);
@@ -261,14 +263,21 @@ private:
     // interpreter would have spent on the trampoline (and on each blocked retry).
     void CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, const std::string& import,
                                   const char* name, bool as_interp_step);
-    // The current thread is blocked in an import while its lifted frames sit on the host stack,
-    // so the scheduler cannot switch away from it. Every other runnable thread gets one
-    // interpreted slice (no lifted code, so it stops on an instruction boundary), then the caller
-    // retries the import. Advances the virtual clock when nobody could make progress.
-    void RunOtherThreadsWhileBlocked(HybridCpuState& cpu, uint64_t& step);
-    // An import asked to yield (Sleep, SwitchToThread) under lifted frames: the other threads run
-    // until this one's wake-up time, as the scheduler would have done at top level.
-    void YieldUnderLifted(HybridCpuState& cpu, uint64_t& step);
+    // Cooperative scheduler on the virtual clock: picks the next runnable thread (round robin,
+    // sleepers skipped, the clock jumps when every live thread is idle) and switches to it. Each
+    // guest thread runs on its own host stack (fiber), so a thread can be switched out anywhere,
+    // even with lifted native frames in progress; the call returns when this thread runs again,
+    // with `step` refreshed to the global step count. Strictly one guest thread runs at a time.
+    void ScheduleNext(HybridCpuState& cpu, uint64_t& step);
+    // ScheduleNext from lifted code (blocked import, Sleep): first ends the run if the step budget
+    // is spent or a stop was requested, since lifted frames have no loop condition of their own.
+    void ScheduleUnderLifted(HybridCpuState& cpu, uint64_t& step);
+    // Host stack switch to thread `to` (its fiber is created on first use). Per-stack executor
+    // state (lifted frames, nesting depth, active registers) is saved and restored around it.
+    void SwitchHostStack(size_t from, size_t to);
+    static void FiberEntry(void* exec); // body of every fiber: RunLoop for that thread
+    // Unwinds every parked fiber (FiberShutdown through its frames) and frees the stacks.
+    void ShutdownFibers();
     static void LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp);
     static void LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name);
     void RegisterBuiltinShims();
@@ -402,10 +411,27 @@ private:
         LiftedCallFn fn = nullptr;     // module running it
         uint32_t handoff_va = 0;       // where its latest s.interp started (0: none / an import)
     };
-    std::vector<LiftedFrame> lifted_frames_; // native calls in progress, innermost last
+    // Native calls in progress on the running host stack, innermost last. Like nested_depth_ and
+    // active_cpu_ it belongs to the running fiber: SwitchHostStack swaps it per thread.
+    std::vector<LiftedFrame> lifted_frames_;
     uint32_t nested_depth_ = 0;              // nested interpreter loops in progress
-    bool slice_only_ = false;                // RunLoop runs one interpreted slice of another thread
     uint64_t run_max_steps_ = 0;
+
+    // One host stack per guest thread (same OS thread, user-mode stack switch, so there is no
+    // concurrency at all). fibers_[i] belongs to threads_[i]; [0] is the caller's own stack.
+    struct HostFiber {
+        void* stack = nullptr;  // mmap: guard page at the bottom, then the stack
+        size_t stack_size = 0;
+        void* sp = nullptr;     // saved stack pointer while switched out
+        bool started = false;   // has a stack and an initial frame
+        bool done = false;      // FiberEntry finished: never switched to again
+    };
+    std::vector<HostFiber> fibers_;
+    bool run_ended_ = false;      // a fiber ended the run: the main stack returns ended_result_
+    bool fiber_shutdown_ = false; // ShutdownFibers: a resumed fiber unwinds instead of running
+    HybridRunResult ended_result_;
+    HybridCpuState ended_cpu_{};
+    std::exception_ptr run_exception_; // escaped a fiber's RunLoop: rethrown by RunFromEntry
     LiftedStats lifted_stats_;
 };
 

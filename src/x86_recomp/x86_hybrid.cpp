@@ -90,6 +90,75 @@ struct LiftedUnwind {
     bool resume = false;
 };
 
+// Thrown on the main stack when a fiber ended the run (ended_result_), and on a parked fiber by
+// ShutdownFibers: both unwind every frame of that stack (lifted ones too) with destructors run.
+struct RunEnded {};
+struct FiberShutdown {};
+
+// Guest thread stacks on the host: 16 MB each, touched pages only, plus a PROT_NONE guard page.
+constexpr size_t kFiberStackSize = 16u << 20;
+// macky_fiber_switch's frame: x19-x30, d8-d15 (AAPCS64 callee-saved) and FPCR.
+constexpr size_t kFiberFrameSize = 176;
+
+} // namespace
+} // namespace macky
+
+// User-mode stack switch, AAPCS64: saves the callee-saved state on the current stack, stores SP
+// in *save_sp and resumes the stack whose saved SP is load_sp. Same OS thread, no syscall.
+// A new stack starts in macky_fiber_start with x19 = argument and x20 = function (never returns).
+#if !(defined(__APPLE__) && defined(__aarch64__))
+#error "x86_hybrid fibers are written for macOS ARM64"
+#endif
+extern "C" void macky_fiber_switch(void** save_sp, void* load_sp);
+extern "C" void macky_fiber_start();
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    ".private_extern _macky_fiber_switch\n"
+    "_macky_fiber_switch:\n"
+    "    sub sp, sp, #176\n"
+    "    stp x19, x20, [sp, #0]\n"
+    "    stp x21, x22, [sp, #16]\n"
+    "    stp x23, x24, [sp, #32]\n"
+    "    stp x25, x26, [sp, #48]\n"
+    "    stp x27, x28, [sp, #64]\n"
+    "    stp x29, x30, [sp, #80]\n"
+    "    stp d8, d9, [sp, #96]\n"
+    "    stp d10, d11, [sp, #112]\n"
+    "    stp d12, d13, [sp, #128]\n"
+    "    stp d14, d15, [sp, #144]\n"
+    "    mrs x9, fpcr\n"
+    "    str x9, [sp, #160]\n"
+    "    mov x9, sp\n"
+    "    str x9, [x0]\n"
+    "    mov sp, x1\n"
+    "    ldr x9, [sp, #160]\n"
+    "    msr fpcr, x9\n"
+    "    ldp x19, x20, [sp, #0]\n"
+    "    ldp x21, x22, [sp, #16]\n"
+    "    ldp x23, x24, [sp, #32]\n"
+    "    ldp x25, x26, [sp, #48]\n"
+    "    ldp x27, x28, [sp, #64]\n"
+    "    ldp x29, x30, [sp, #80]\n"
+    "    ldp d8, d9, [sp, #96]\n"
+    "    ldp d10, d11, [sp, #112]\n"
+    "    ldp d12, d13, [sp, #128]\n"
+    "    ldp d14, d15, [sp, #144]\n"
+    "    add sp, sp, #176\n"
+    "    ret\n"
+    ".p2align 2\n"
+    ".private_extern _macky_fiber_start\n"
+    "_macky_fiber_start:\n"
+    "    .cfi_startproc\n"
+    "    .cfi_undefined x30\n" // outermost frame: unwinders and debuggers stop here
+    "    mov x0, x19\n"
+    "    blr x20\n"
+    "    brk #1\n"
+    "    .cfi_endproc\n");
+
+namespace macky {
+namespace {
+
 
 // MMX packed integer ops live in the lifted runtime prelude (macky_lifted::mmx), so the
 // interpreter and lifted ARM64 code share one implementation.
@@ -1048,6 +1117,11 @@ void X86HybridExecutor::RegisterLiftedFunctions(LiftedCallFn call, const std::ve
 }
 
 X86HybridExecutor::~X86HybridExecutor() {
+    // RunFromEntry always unwinds its fibers before returning; this only frees what is left
+    // if it never got that far (an exception escaped it).
+    for (HostFiber& f : fibers_) {
+        if (f.stack) munmap(f.stack, f.stack_size);
+    }
     lifted_fns_.clear();
     for (void* h : lifted_modules_) dlclose(h);
 }
@@ -1179,70 +1253,154 @@ uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, 
     return r.steps_executed - first_step;
 }
 
-void X86HybridExecutor::RunOtherThreadsWhileBlocked(HybridCpuState& cpu, uint64_t& step) {
-    auto unwind = [&](HybridRunResult r) { throw LiftedUnwind{std::move(r), cpu, false}; };
+void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
+    yield_requested_ = false;
+    current_step_ = step;
+    const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
+    if (!slice_blocked_ && current_thread_idx_ < threads_.size())
+        threads_[current_thread_idx_].block_deadline_us = UINT64_MAX; // not waiting any more
+    slice_blocked_ = false;
+    idle_slices_ = did_work ? 0 : idle_slices_ + 1;
+    const size_t n = threads_.size();
+    auto live = [&](size_t i) { return !threads_[i].finished && !threads_[i].suspended; };
+    uint64_t now = PeekVirtualMicros();
+    size_t awake = 0;
+    bool just_woke = false; // a sleeper whose time came has not run yet
+    uint64_t next_event = UINT64_MAX;
+    for (size_t i = 0; i < n; ++i) {
+        if (!live(i)) continue;
+        if (threads_[i].wake_us > now) next_event = std::min(next_event, threads_[i].wake_us);
+        else {
+            ++awake;
+            if (threads_[i].wake_us != 0) just_woke = true;
+            next_event = std::min(next_event, threads_[i].block_deadline_us);
+        }
+    }
+    if (!just_woke && (awake == 0 || idle_slices_ >= awake)) { // the virtual CPU is idle
+        if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
+        if (next_event > now) clock_offset_us_ += next_event - now;
+        now = PeekVirtualMicros();
+        idle_slices_ = 0;
+    }
+    slice_start_step_ = step;
+    for (size_t offset = 1; offset <= n; ++offset) {
+        const size_t idx = (current_thread_idx_ + offset) % n;
+        if (!live(idx) || threads_[idx].wake_us > now) continue;
+        threads_[idx].wake_us = 0;
+        if (idx == current_thread_idx_) return;
+        const size_t from = current_thread_idx_;
+        GuestThread& out = threads_[from];
+        out.cpu = cpu;
+        out.teb_page.assign(TebHost(), TebHost() + kTebPageSize);
+        out.last_error = GetLastError();
+        current_thread_idx_ = idx;
+        const GuestThread& in = threads_[idx];
+        if (in.teb_page.size() == kTebPageSize) std::memcpy(TebHost(), in.teb_page.data(), kTebPageSize);
+        WriteGuestU32(kTebBase + 0x24u, in.tid);
+        SetLastError(in.last_error);
+        SwitchHostStack(from, idx); // back when the scheduler picks `from` again
+        step = current_step_;
+        // At top level the saved registers are authoritative, as when one loop swapped them in.
+        if (lifted_frames_.empty()) cpu = threads_[from].cpu;
+        return;
+    }
+}
+
+void X86HybridExecutor::ScheduleUnderLifted(HybridCpuState& cpu, uint64_t& step) {
     if (step >= run_max_steps_ || StopRequested()) {
         HybridRunResult r;
         r.steps_executed = step;
         r.halted_cleanly = StopRequested();
         if (!r.halted_cleanly) r.error = "Exceeded max hybrid execution steps while a thread waited under lifted code";
-        unwind(std::move(r));
+        throw LiftedUnwind{std::move(r), cpu, false};
     }
-    const size_t self = current_thread_idx_;
-    const std::vector<uint8_t> self_teb(TebHost(), TebHost() + kTebPageSize);
-    const uint32_t self_error = GetLastError();
-    const uint64_t now = PeekVirtualMicros();
-    const size_t n = threads_.size(); // threads created during these slices wait for the next round
-    bool worked = false;
-    for (size_t offset = 1; offset < n; ++offset) {
-        const size_t idx = (self + offset) % n;
-        if (threads_[idx].finished || threads_[idx].suspended || threads_[idx].wake_us > now) continue;
-        threads_[idx].wake_us = 0;
-        current_thread_idx_ = idx;
-        if (threads_[idx].teb_page.size() == kTebPageSize) std::memcpy(TebHost(), threads_[idx].teb_page.data(), kTebPageSize);
-        WriteGuestU32(kTebBase + 0x24u, threads_[idx].tid);
-        SetLastError(threads_[idx].last_error);
-        HybridCpuState other = threads_[idx].cpu;
-        slice_blocked_ = false;
-        yield_requested_ = false;
-        slice_only_ = true;
-        bool stopped = false;
-        HybridRunResult r = RunLoop(other, step, 0, &stopped);
-        GuestThread& t = threads_[idx];
-        t.cpu = other;
-        t.teb_page.assign(TebHost(), TebHost() + kTebPageSize);
-        t.last_error = GetLastError();
-        if (!slice_blocked_) t.block_deadline_us = UINT64_MAX;
-        worked = worked || !slice_blocked_ || r.steps_executed - step > 1;
-        step = r.steps_executed;
-        current_thread_idx_ = self;
-        std::memcpy(TebHost(), self_teb.data(), kTebPageSize);
-        WriteGuestU32(kTebBase + 0x24u, threads_[self].tid);
-        SetLastError(self_error);
-        if (!stopped) unwind(std::move(r)); // fault, step budget or process exit in that thread
-    }
-    slice_blocked_ = false;
-    yield_requested_ = false;
-    ++step; // the retried import
-    current_step_ = step;
-    if (worked) return;
-    // Nobody can make progress: the virtual CPU is idle until the next wake-up or wait timeout.
-    uint64_t next_event = threads_[self].wake_us > now ? threads_[self].wake_us : threads_[self].block_deadline_us;
-    for (size_t i = 0; i < threads_.size(); ++i) {
-        const GuestThread& t = threads_[i];
-        if (i == self || t.finished || t.suspended) continue;
-        next_event = std::min(next_event, t.wake_us > now ? t.wake_us : t.block_deadline_us);
-    }
-    if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
-    if (next_event > now) clock_offset_us_ += next_event - now;
+    ScheduleNext(cpu, step);
 }
 
-void X86HybridExecutor::YieldUnderLifted(HybridCpuState& cpu, uint64_t& step) {
-    const size_t self = current_thread_idx_;
-    do {
-        RunOtherThreadsWhileBlocked(cpu, step);
-    } while (threads_[self].wake_us > PeekVirtualMicros());
-    threads_[self].wake_us = 0;
+void X86HybridExecutor::SwitchHostStack(size_t from, size_t to) {
+    if (fibers_.size() < threads_.size()) fibers_.resize(threads_.size());
+    HostFiber& target = fibers_[to];
+    if (!target.started) {
+        if (to == 0) std::abort(); // the main thread runs on the caller's stack from the start
+        const size_t guard = GuestMemory::HostPageSize();
+        void* mem = mmap(nullptr, kFiberStackSize + guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (mem == MAP_FAILED || mprotect(mem, guard, PROT_NONE) != 0) {
+            std::fprintf(stderr, "[x86 hybrid] no host stack for guest thread tid=%u\n", threads_[to].tid);
+            std::abort();
+        }
+        target.stack = mem;
+        target.stack_size = kFiberStackSize + guard;
+        // First frame for macky_fiber_switch to "return" from: x19 = this, x20 = FiberEntry,
+        // x29 = 0 (end of the frame chain), x30 = macky_fiber_start, FPCR as it is now.
+        auto* top = static_cast<uint8_t*>(mem) + target.stack_size;
+        auto* frame = reinterpret_cast<uint64_t*>(top - kFiberFrameSize);
+        std::memset(frame, 0, kFiberFrameSize);
+        frame[0] = reinterpret_cast<uint64_t>(this);
+        frame[1] = reinterpret_cast<uint64_t>(&X86HybridExecutor::FiberEntry);
+        frame[11] = reinterpret_cast<uint64_t>(&macky_fiber_start);
+        uint64_t fpcr = 0;
+        __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+        frame[20] = fpcr;
+        target.sp = frame;
+        target.started = true;
+    }
+    // This stack's executor state stays here while it is parked; the target starts empty or
+    // restores its own when its SwitchHostStack returns.
+    std::vector<LiftedFrame> frames;
+    frames.swap(lifted_frames_);
+    const uint32_t depth = nested_depth_;
+    const HybridCpuState* active = active_cpu_;
+    nested_depth_ = 0;
+    void* load_sp = target.sp;
+    macky_fiber_switch(&fibers_[from].sp, load_sp);
+    lifted_frames_.swap(frames);
+    nested_depth_ = depth;
+    active_cpu_ = active;
+    if (from != 0 && fiber_shutdown_) throw FiberShutdown{};
+    if (from == 0 && run_ended_) throw RunEnded{};
+}
+
+void X86HybridExecutor::FiberEntry(void* p) {
+    auto& ex = *static_cast<X86HybridExecutor*>(p);
+    const size_t self = ex.current_thread_idx_;
+    try {
+        HybridCpuState cpu = ex.threads_[self].cpu;
+        ex.active_cpu_ = &cpu;
+        // Top-level loop of this thread: it only returns when the whole run ends here (fault,
+        // step budget, stop request). Thread exit switches away for good instead.
+        HybridRunResult r = ex.RunLoop(cpu, ex.current_step_, 0, nullptr);
+        ex.ended_result_ = std::move(r);
+        ex.ended_cpu_ = cpu;
+        ex.run_ended_ = true;
+    } catch (const FiberShutdown&) {
+    } catch (...) {
+        ex.run_exception_ = std::current_exception();
+        ex.ended_result_ = HybridRunResult{};
+        ex.ended_result_.error = "host exception in a guest thread";
+        ex.ended_cpu_ = ex.threads_[self].cpu;
+        ex.run_ended_ = true;
+    }
+    ex.fibers_[self].done = true;
+    void* load_sp = ex.fibers_[0].sp;
+    macky_fiber_switch(&ex.fibers_[self].sp, load_sp); // never resumed
+    std::abort();
+}
+
+void X86HybridExecutor::ShutdownFibers() {
+    fiber_shutdown_ = true;
+    for (size_t i = 1; i < fibers_.size(); ++i) {
+        if (!fibers_[i].started || fibers_[i].done) continue;
+        void* load_sp = fibers_[i].sp;
+        macky_fiber_switch(&fibers_[0].sp, load_sp); // it unwinds, then switches back here
+    }
+    for (HostFiber& f : fibers_) {
+        if (f.stack) munmap(f.stack, f.stack_size);
+    }
+    fibers_.clear();
+    fiber_shutdown_ = false;
+    run_ended_ = false;
+    lifted_frames_.clear();
+    nested_depth_ = 0;
 }
 
 void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp) {
@@ -1331,22 +1489,24 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
         if (!ex.import_retry_requested_) break;
         ex.import_retry_requested_ = false; // blocked: undo the call, let the other threads run
         cpu.regs[4] = esp_before;
-        ex.RunOtherThreadsWhileBlocked(cpu, step);
-        if (as_interp_step) ++step; // RunLoop's `continue` after the retry
+        ++step; // the blocked attempt, as RunLoop's `continue` counts it
+        ex.ScheduleUnderLifted(cpu, step); // the others run, native code included, on their own stacks
+        if (as_interp_step) ++step;
     }
     if (cpu.eip == kReturnSentinel) { // ExitThread / ExitProcess
         HybridRunResult r;
         r.steps_executed = step;
         throw LiftedUnwind{std::move(r), cpu, true};
     }
-    if (ex.yield_requested_) ex.YieldUnderLifted(cpu, step);
     if (as_interp_step) ++step; // the trampoline's own step, as the nested RunLoop counted it
-    s.icount += step - now; // the retries and the other threads' slices
     // A handler that called CallGuest (window procedure, callback) returns through guest code
     // first: it ends at the sentinel instead of the real return address.
     ++ex.lifted_stats_.import_calls;
     const uint32_t stop = ex.NextNativeReturnSentinel();
     ex.FinishImportReturn(cpu, stop);
+    // Sleep / SwitchToThread: switch now, as RunLoop does on the instruction after an import.
+    if (ex.yield_requested_) ex.ScheduleUnderLifted(cpu, step);
+    s.icount += step - now; // the retries and the other threads' work while this one waited
     ex.lifted_frames_.back().handoff_va = 0;
     const uint64_t ran = cpu.eip != stop ? ex.RunNested(cpu, step, stop) : 0;
     cpu.eip = ret_va;
@@ -1402,8 +1562,29 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     lifted_frames_.clear();
     nested_depth_ = 0;
     lifted_stats_ = LiftedStats{};
-    res = RunLoop(cpu, 0, 0, nullptr);
-    res.final_cpu = cpu;
+    // The main thread runs on this stack; the others get fibers when they first run.
+    fibers_.assign(1, HostFiber{});
+    fibers_[0].started = true;
+    run_ended_ = false;
+    fiber_shutdown_ = false;
+    run_exception_ = nullptr;
+    try {
+        res = RunLoop(cpu, 0, 0, nullptr);
+        res.final_cpu = cpu;
+    } catch (const RunEnded&) { // another thread's loop ended the run
+        res = std::move(ended_result_);
+        res.final_cpu = ended_cpu_;
+    } catch (...) {
+        ShutdownFibers();
+        throw;
+    }
+    ShutdownFibers(); // no host stack or thread outlives the run
+    active_cpu_ = nullptr;
+    if (run_exception_) {
+        std::exception_ptr e = run_exception_;
+        run_exception_ = nullptr;
+        std::rethrow_exception(e);
+    }
     return res;
 }
 
@@ -1411,70 +1592,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     HybridRunResult res;
     const uint64_t max_steps = run_max_steps_;
     const bool nested = stop_eip != 0;
-    const bool slice = slice_only_; // RunOtherThreadsWhileBlocked: stop where a thread switch would go
-    slice_only_ = false;
-    auto end_slice = [&](uint64_t step) {
-        *stopped = true;
-        res.steps_executed = step;
-        return res;
-    };
-
-    // Cooperative scheduler on the virtual clock. Sleeping threads (wake_us in the future) are
-    // skipped. Time advances with executed steps; it jumps only when no live thread can make
-    // progress (all asleep, or a full round of slices that only retried blocked waits), and then
-    // to the earliest wake-up or wait timeout, as an idle Windows CPU would.
-    auto switch_to_next_thread = [&](uint64_t step) {
-        yield_requested_ = false;
-        current_step_ = step;
-        const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
-        if (!slice_blocked_ && current_thread_idx_ < threads_.size())
-            threads_[current_thread_idx_].block_deadline_us = UINT64_MAX; // not waiting any more
-        slice_blocked_ = false;
-        idle_slices_ = did_work ? 0 : idle_slices_ + 1;
-        const size_t n = threads_.size();
-        auto live = [&](size_t i) { return !threads_[i].finished && !threads_[i].suspended; };
-        uint64_t now = PeekVirtualMicros();
-        size_t awake = 0;
-        bool just_woke = false; // a sleeper whose time came has not run yet
-        uint64_t next_event = UINT64_MAX;
-        for (size_t i = 0; i < n; ++i) {
-            if (!live(i)) continue;
-            if (threads_[i].wake_us > now) next_event = std::min(next_event, threads_[i].wake_us);
-            else {
-                ++awake;
-                if (threads_[i].wake_us != 0) just_woke = true;
-                next_event = std::min(next_event, threads_[i].block_deadline_us);
-            }
-        }
-        if (!just_woke && (awake == 0 || idle_slices_ >= awake)) { // the virtual CPU is idle
-            if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
-            if (next_event > now) clock_offset_us_ += next_event - now;
-            now = PeekVirtualMicros();
-            idle_slices_ = 0;
-        }
-        for (size_t offset = 1; offset <= n; ++offset) {
-            const size_t idx = (current_thread_idx_ + offset) % n;
-            if (!live(idx) || threads_[idx].wake_us > now) continue;
-            threads_[idx].wake_us = 0;
-            if (idx != current_thread_idx_) {
-                GuestThread& from = threads_[current_thread_idx_];
-                from.cpu = cpu;
-                from.teb_page.assign(TebHost(), TebHost() + kTebPageSize);
-                from.last_error = GetLastError();
-                current_thread_idx_ = idx;
-                GuestThread& to = threads_[idx];
-                cpu = to.cpu;
-                if (to.teb_page.size() == kTebPageSize) {
-                    std::memcpy(TebHost(), to.teb_page.data(), kTebPageSize);
-                }
-                WriteGuestU32(kTebBase + 0x24u, to.tid);
-                SetLastError(to.last_error);
-            }
-            slice_start_step_ = step;
-            return;
-        }
-        slice_start_step_ = step;
-    };
+    // A nested run starts on an instruction lifted code handed over (or an import's return): a
+    // lifted entry there is that same function's stub and must not go straight back to it.
+    bool handoff_iteration = nested;
 
     auto read8 = [&](uint32_t va, uint8_t& out) -> bool { return ReadGuestBytes(va, &out, 1); };
     auto read32 = [&](uint32_t va, uint32_t& out) -> bool { return ReadGuestU32(va, out); };
@@ -1794,17 +1914,13 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             threads_[current_thread_idx_].finished = true;
             threads_[current_thread_idx_].exit_code = cpu.regs[0]; // start routine's return value / ExitThread code
             if (TraceThreads()) std::fprintf(stderr, "[thread] exit tid=%u code=%u\n", threads_[current_thread_idx_].tid, cpu.regs[0]);
-            if (slice) return end_slice(step);
-            switch_to_next_thread(step);
+            ScheduleNext(cpu, step); // a finished thread is never picked again
             continue;
         }
 
-        // Native frames live on this host thread's stack: no thread switch until they return.
-        if (!nested && (yield_requested_ || (step > 0 && (step & 4095u) == 0))) {
-            if (slice && step != first_step) return end_slice(step);
-            if (!slice) switch_to_next_thread(step);
-            yield_requested_ = false;
-        }
+        // Time slice or yield. Under lifted frames too: every thread has its own host stack, so a
+        // spin-wait here (SecuROM's byte spinlock at 0x024a003c) lets the lock owner run.
+        if (yield_requested_ || (step > 0 && (step & 4095u) == 0)) ScheduleNext(cpu, step);
 
         recent_eips_[recent_idx_ & 15u] = cpu.eip;
         recent_eax_[recent_idx_ & 15u] = cpu.regs[0];
@@ -1812,10 +1928,12 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
 
         // Lifted ARM64 code for this address. A nested run does not hand the address it was given
         // straight back to the module that gave it (an interpreter stub for a whole function).
-        if (!slice && MaybeLiftedEntry(cpu.eip)) {
+        const bool at_handoff = handoff_iteration;
+        handoff_iteration = false;
+        if (MaybeLiftedEntry(cpu.eip)) {
             auto lf = lifted_fns_.find(cpu.eip);
             if (lf != lifted_fns_.end() &&
-                !(nested && step == first_step && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&
+                !(at_handoff && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&
                   lifted_frames_.back().fn == lf->second)) {
                 // The whole function ran natively and cpu.eip is now where its RET went. The
                 // coverage recorder never saw those instructions: without this it would log
@@ -1855,11 +1973,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             if (import_retry_requested_) { // blocked: undo the call, stay on the trampoline
                 import_retry_requested_ = false;
                 cpu.regs[4] = esp_before;
-                if (nested) RunOtherThreadsWhileBlocked(cpu, step);
-                continue;
+                continue; // yield_requested_: the next iteration switches threads
             }
             record_import(tramp_it->second, cpu.regs[0]);
-            if (nested && yield_requested_ && cpu.eip != kReturnSentinel) YieldUnderLifted(cpu, step);
             if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, ret_va);
             continue;
         }
@@ -4228,11 +4344,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     if (import_retry_requested_) { // blocked: undo, re-execute this CALL later
                         import_retry_requested_ = false;
                         cpu.regs[4] = esp_before;
-                        if (nested) RunOtherThreadsWhileBlocked(cpu, step);
-                        continue;
+                        continue; // yield_requested_: the next iteration switches threads
                     }
                     record_import(it->second, cpu.regs[0]);
-                    if (nested && yield_requested_ && cpu.eip != kReturnSentinel) YieldUnderLifted(cpu, step);
                     if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, next_eip);
                 } else {
                     Push32(cpu, next_eip);
