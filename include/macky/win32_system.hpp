@@ -32,10 +32,16 @@ inline constexpr uint64_t kMax32BitReportedVramMB = 2047ull;
 inline constexpr uint64_t kMax32BitReportedVramBytes = kMax32BitReportedVramMB * 1024ull * 1024ull;
 
 // Size of the virtual desktop. Every API that reports the screen (GetSystemMetrics, GetDeviceCaps,
-// SPI_GETWORKAREA, GetMonitorInfo, IDirect3D9::GetAdapterDisplayMode) reads it from here: games
-// center their window from one API and size it from another, so the values must agree.
-inline constexpr uint32_t kDesktopWidth = 1280u;
-inline constexpr uint32_t kDesktopHeight = 720u;
+// SPI_GETWORKAREA, GetMonitorInfo, EnumDisplayMonitors, IDirect3D9::GetAdapterDisplayMode and the
+// first IDirect3D9::EnumAdapterModes entry) reads it from here: games center their window from one
+// API and size it from another, so the values must agree. The host sets it once at startup from
+// the Mac's primary display (same aspect ratio); until then it is 1280x720.
+inline constexpr uint32_t kDefaultDesktopWidth = 1280u;
+inline constexpr uint32_t kDefaultDesktopHeight = 720u;
+
+// Thread-safe; a zero dimension restores the default.
+void SetHostPrimaryDisplaySize(uint32_t width, uint32_t height);
+void GetHostPrimaryDisplaySize(uint32_t& width, uint32_t& height);
 
 struct MEMORYSTATUS {
     DWORD dwLength;

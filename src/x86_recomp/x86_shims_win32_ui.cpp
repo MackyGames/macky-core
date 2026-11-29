@@ -16,6 +16,13 @@ namespace macky {
 namespace {
 uint32_t g_wsa_last_error = 0;
 uint32_t g_next_sock = 0x6000u;
+
+struct DesktopSize { uint32_t w, h; };
+DesktopSize HostDesktop() {
+    DesktopSize d{};
+    GetHostPrimaryDisplaySize(d.w, d.h);
+    return d;
+}
 } // namespace
 
 void X86HybridExecutor::RegisterWin32UiShims() {
@@ -1003,9 +1010,10 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     });
     RegisterImportHandler("GetSystemMetrics", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
+        const DesktopSize d = HostDesktop();
         uint32_t v = 0;
-        if (idx == 0 || idx == 16) v = kDesktopWidth;
-        else if (idx == 1 || idx == 17) v = kDesktopHeight;
+        if (idx == 0 || idx == 16) v = d.w;      // SM_CXSCREEN, SM_CXFULLSCREEN
+        else if (idx == 1 || idx == 17) v = d.h; // SM_CYSCREEN, SM_CYFULLSCREEN
         else if (idx == 4) v = 24u;
         else if (idx == 32 || idx == 33) v = 4u;
         else if (idx == 80) v = 1u; // SM_CMONITORS
@@ -1210,17 +1218,19 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t hdc = 0, rc = 0; if (!exec.Pop32(cpu, hdc) || !exec.Pop32(cpu, rc)) return false;
         (void)hdc;
         if (rc) {
+            const DesktopSize d = HostDesktop();
             exec.WriteGuestU32(rc + 0u, 0u); exec.WriteGuestU32(rc + 4u, 0u);
-            exec.WriteGuestU32(rc + 8u, kDesktopWidth); exec.WriteGuestU32(rc + 12u, kDesktopHeight);
+            exec.WriteGuestU32(rc + 8u, d.w); exec.WriteGuestU32(rc + 12u, d.h);
         }
         cpu.regs[0] = 2u; return true; // SIMPLEREGION
     });
     RegisterImportHandler("GetDeviceCaps", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hdc = 0, idx = 0; if (!exec.Pop32(cpu, hdc) || !exec.Pop32(cpu, idx)) return false;
         (void)hdc;
+        const DesktopSize d = HostDesktop();
         uint32_t v = 0;
-        if (idx == 8) v = kDesktopWidth;
-        else if (idx == 10) v = kDesktopHeight;
+        if (idx == 8) v = d.w;       // HORZRES
+        else if (idx == 10) v = d.h; // VERTRES
         else if (idx == 12) v = 32u;
         else if (idx == 14) v = 1u;
         else if (idx == 24) v = 0xFFFFFFFFu;
@@ -1309,7 +1319,8 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
         constexpr uint32_t kSpiGetWorkArea = 0x30u;
         if (a[0] == kSpiGetWorkArea && a[2]) {
-            const uint32_t rc[4] = {0u, 0u, kDesktopWidth, kDesktopHeight};
+            const DesktopSize d = HostDesktop();
+            const uint32_t rc[4] = {0u, 0u, d.w, d.h};
             exec.WriteGuestBytes(a[2], rc, sizeof(rc));
         }
         cpu.regs[0] = 1u; return true;
@@ -1584,9 +1595,10 @@ void X86HybridExecutor::RegisterWin32UiShims() {
             uint32_t cb = 0;
             exec.ReadGuestU32(lpmi, cb);
             if (cb >= 40u) {
+                const DesktopSize d = HostDesktop();
                 const uint32_t rects[9] = {
-                    0u, 0u, kDesktopWidth, kDesktopHeight, // rcMonitor
-                    0u, 0u, kDesktopWidth, kDesktopHeight, // rcWork
+                    0u, 0u, d.w, d.h, // rcMonitor
+                    0u, 0u, d.w, d.h, // rcWork
                     1u                   // MONITORINFOF_PRIMARY
                 };
                 exec.WriteGuestBytes(lpmi + 4u, rects, sizeof(rects));
@@ -1623,7 +1635,8 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         static uint32_t rc_va = 0;
         if (!rc_va) rc_va = exec.GuestAlloc(16u);
         if (!fn || !rc_va) { cpu.regs[0] = fn ? 0u : 1u; return true; }
-        const uint32_t rc[4] = {0u, 0u, kDesktopWidth, kDesktopHeight};
+        const DesktopSize d = HostDesktop();
+        const uint32_t rc[4] = {0u, 0u, d.w, d.h};
         exec.WriteGuestBytes(rc_va, rc, sizeof(rc));
         exec.CallGuest(fn, {0x00010001u, hdc, rc_va, data}, [](HybridCpuState& c, X86HybridExecutor&) { c.regs[0] = 1u; });
         return true;

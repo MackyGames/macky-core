@@ -893,7 +893,7 @@ struct DisplayModeEntry {
     uint32_t format;
 };
 
-constexpr std::array<DisplayModeEntry, 8> kSupportedDisplayModes{{
+constexpr std::array<DisplayModeEntry, 9> kFallbackDisplayModes{{
     {800, 600, 60, D3DFMT_X8R8G8B8},
     {1024, 768, 60, D3DFMT_X8R8G8B8},
     {1280, 720, 60, D3DFMT_X8R8G8B8},
@@ -902,7 +902,20 @@ constexpr std::array<DisplayModeEntry, 8> kSupportedDisplayModes{{
     {1440, 900, 60, D3DFMT_X8R8G8B8},
     {1600, 900, 60, D3DFMT_X8R8G8B8},
     {1920, 1080, 60, D3DFMT_X8R8G8B8},
+    {1920, 1200, 60, D3DFMT_X8R8G8B8},
 }};
+
+// Adapter 0 modes: the host desktop (Mac primary display, same aspect ratio) first, so a game
+// that takes mode 0 or matches GetAdapterDisplayMode gets it, then the fixed list without it.
+std::vector<DisplayModeEntry> SupportedDisplayModes() {
+    uint32_t w = 0, h = 0;
+    GetHostPrimaryDisplaySize(w, h);
+    std::vector<DisplayModeEntry> modes{{w, h, 60, D3DFMT_X8R8G8B8}};
+    for (const auto& m : kFallbackDisplayModes) {
+        if (m.width != w || m.height != h) modes.push_back(m);
+    }
+    return modes;
+}
 
 void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9& host_caps) {
     std::array<uint32_t, 76> w{};
@@ -1076,7 +1089,7 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, format)) return false;
         (void)self;
         if (adapter == 0 && (format == D3DFMT_X8R8G8B8 || format == D3DFMT_A8R8G8B8)) {
-            cpu.regs[0] = static_cast<uint32_t>(kSupportedDisplayModes.size());
+            cpu.regs[0] = static_cast<uint32_t>(SupportedDisplayModes().size());
         } else {
             cpu.regs[0] = 0u;
         }
@@ -1090,12 +1103,13 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
             return false;
         }
         (void)self;
+        const std::vector<DisplayModeEntry> modes = SupportedDisplayModes();
         if (adapter != 0 || (format != D3DFMT_X8R8G8B8 && format != D3DFMT_A8R8G8B8) ||
-            mode >= kSupportedDisplayModes.size() || !pmode) {
+            mode >= modes.size() || !pmode) {
             cpu.regs[0] = kD3dErrInvalidCall;
             return true;
         }
-        const auto& m = kSupportedDisplayModes[mode];
+        const auto& m = modes[mode];
         e.WriteGuestU32(pmode + 0u, m.width);
         e.WriteGuestU32(pmode + 4u, m.height);
         e.WriteGuestU32(pmode + 8u, m.refresh);
@@ -1112,8 +1126,10 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
             cpu.regs[0] = kD3dErrInvalidCall;
             return true;
         }
-        e.WriteGuestU32(pmode + 0u, kDesktopWidth);
-        e.WriteGuestU32(pmode + 4u, kDesktopHeight);
+        uint32_t w = 0, h = 0;
+        GetHostPrimaryDisplaySize(w, h);
+        e.WriteGuestU32(pmode + 0u, w);
+        e.WriteGuestU32(pmode + 4u, h);
         e.WriteGuestU32(pmode + 8u, 60u);
         e.WriteGuestU32(pmode + 12u, D3DFMT_X8R8G8B8);
         cpu.regs[0] = static_cast<uint32_t>(D3D_OK);

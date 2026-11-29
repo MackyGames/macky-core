@@ -3,6 +3,7 @@
 #include <sys/sysctl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -251,7 +252,26 @@ bool ParseJsonDwordField(const std::string& line, const std::string& field, DWOR
     return true;
 }
 
+// Width in the high half, height in the low half: one atomic word so readers never see a
+// width from one Set call and a height from another.
+std::atomic<uint64_t> g_host_display_size{
+    (static_cast<uint64_t>(kDefaultDesktopWidth) << 32) | kDefaultDesktopHeight};
+
 } // namespace
+
+void SetHostPrimaryDisplaySize(uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0) {
+        width = kDefaultDesktopWidth;
+        height = kDefaultDesktopHeight;
+    }
+    g_host_display_size.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
+}
+
+void GetHostPrimaryDisplaySize(uint32_t& width, uint32_t& height) {
+    const uint64_t v = g_host_display_size.load(std::memory_order_relaxed);
+    width = static_cast<uint32_t>(v >> 32);
+    height = static_cast<uint32_t>(v);
+}
 
 void GlobalMemoryStatus(MEMORYSTATUS* lpBuffer) {
     if (lpBuffer == nullptr) {
