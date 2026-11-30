@@ -242,3 +242,25 @@ fragment ClearOut clear_fragment(ClearVaryings in [[stage_in]], constant ClearUn
     o.depth = u.depth.x;
     return o;
 }
+
+// ---- Direct presentation: a render target drawn into the CAMetalLayer drawable --------------
+// (MetalBackend::PresentRenderTargetToLayer). Full-screen triangle; uv (0,0) = top-left texel,
+// the sampler (nearest at 1:1, linear when the drawable is scaled) is picked on the host.
+
+struct PresentVaryings {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex PresentVaryings present_vertex(uint vid [[vertex_id]]) {
+    const float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);
+    PresentVaryings o;
+    o.position = float4(p, 0.0f, 1.0f);
+    o.uv = float2(p.x * 0.5f + 0.5f, 0.5f - p.y * 0.5f);
+    return o;
+}
+
+fragment float4 present_fragment(PresentVaryings in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                 sampler smp [[sampler(0)]]) {
+    return float4(src.sample(smp, in.uv).rgb, 1.0f);
+}

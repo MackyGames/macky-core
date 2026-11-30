@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -201,14 +202,129 @@ bool Disabled() {
 
 } // namespace shader_cache
 
-// Transient upload chunks (DrawPrimitiveUP data, locked buffers, target writes). A chunk is
-// owned by the command buffer that used it and returns to the pool when that buffer completes.
-constexpr size_t kTransientChunkBytes = 4u << 20;
-constexpr size_t kTransientPoolMax = 16;
+// ---- GpuRingBuffer: per-frame upload memory (constants, DrawPrimitiveUP data, transient
+// indices, target writes). Blocks of kRingBlockBytes in MTLStorageModeShared; allocations are
+// 256-byte aligned (Metal's constant-buffer offset rule on every GPU) and bound with
+// set*Buffer:offset:, so a draw never creates an MTLBuffer nor stages through a std::vector.
+// Every block used by a command buffer is retired with it and goes back to the free list in its
+// completion handler: a block is never rewritten while the GPU may still read it.
+constexpr size_t kRingBlockBytes = 4u << 20;
+constexpr size_t kRingAlign = 256;
+constexpr size_t kRingFreeMax = 16; // blocks kept for reuse (64 MB); more are released
 
-struct TransientPool {
-    std::mutex mu;
-    std::vector<id<MTLBuffer>> free;
+class GpuRingBuffer {
+public:
+    void Reset(id<MTLDevice> device) {
+        device_ = device;
+        in_use_.clear();
+        block_ = nil;
+        used_ = 0;
+        std::lock_guard<std::mutex> lock(shared_->mu);
+        shared_->free.clear();
+    }
+
+    // Writable CPU pointer to `bytes` of GPU-visible memory (nullptr = out of memory).
+    void* Allocate(size_t bytes, id<MTLBuffer>* out, NSUInteger* offset) {
+        if (bytes == 0 || !device_) return nullptr;
+        const size_t aligned = (bytes + kRingAlign - 1u) & ~(kRingAlign - 1u);
+        if (aligned > kRingBlockBytes) {
+            // Larger than a block (a full-target WriteRenderTarget): its own buffer, not recycled.
+            id<MTLBuffer> big = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            if (!big) return nullptr;
+            in_use_.push_back(big);
+            *out = big;
+            *offset = 0;
+            return big.contents;
+        }
+        if (!block_ || used_ + aligned > kRingBlockBytes) {
+            block_ = nil;
+            {
+                std::lock_guard<std::mutex> lock(shared_->mu);
+                if (!shared_->free.empty()) {
+                    block_ = shared_->free.back();
+                    shared_->free.pop_back();
+                }
+            }
+            if (!block_) block_ = [device_ newBufferWithLength:kRingBlockBytes options:MTLResourceStorageModeShared];
+            if (!block_) return nullptr;
+            in_use_.push_back(block_);
+            used_ = 0;
+        }
+        void* p = static_cast<uint8_t*>(block_.contents) + used_;
+        *out = block_;
+        *offset = used_;
+        used_ += aligned;
+        return p;
+    }
+
+    // The blocks used so far belong to `cmd`: recycled when it completes.
+    void Retire(id<MTLCommandBuffer> cmd) {
+        if (in_use_.empty()) return;
+        std::shared_ptr<Shared> shared = shared_;
+        std::vector<id<MTLBuffer>> used;
+        used.swap(in_use_);
+        block_ = nil;
+        used_ = 0;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+            std::lock_guard<std::mutex> lock(shared->mu);
+            for (id<MTLBuffer> b : used) {
+                if (b.length == kRingBlockBytes && shared->free.size() < kRingFreeMax) shared->free.push_back(b);
+            }
+        }];
+    }
+
+private:
+    struct Shared {
+        std::mutex mu;
+        std::vector<id<MTLBuffer>> free;
+    };
+    id<MTLDevice> device_ = nil;
+    std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();
+    std::vector<id<MTLBuffer>> in_use_;
+    id<MTLBuffer> block_ = nil;
+    size_t used_ = 0;
+};
+
+// ---- Pipeline cache key: plain bytes (no padding, zero-initialised), compared with memcmp and
+// hashed with splitmix64 over 64-bit words. Replaces the std::string the key used to be built
+// in byte by byte: no heap allocation per Draw.
+constexpr uint32_t kKeyMaxAttrs = 16;     // programmable: v0..v15; fixed function: 7 slots
+constexpr uint32_t kKeyZeroFormat = 0xFFu; // attribute fed by the zero stream (no element)
+
+struct PipelineKey {
+    uint64_t vertex_shader = 0, pixel_shader = 0; // CreateShader handles (bytecode hashes); 0 = FF
+    uint32_t ff_bits = 0;                         // FF function constants (programmable: 0x80000000)
+    uint32_t attr_count = 0;
+    uint32_t attrs[kKeyMaxAttrs] = {};            // reg/slot | format << 8 | stream << 16
+    uint32_t attr_offsets[kKeyMaxAttrs] = {};
+    uint32_t stream_mask = 0;                     // streams bound (stride below)
+    uint32_t strides[kGpuMaxStreams] = {};
+    uint32_t blend = 0;                           // 0 = off, else 1
+    uint32_t blend_rgb = 0, blend_alpha = 0;      // src | dst << 8 | op << 16
+    uint32_t write_mask = 0;                      // D3DCOLORWRITEENABLE
+    uint32_t color_format = 0, depth_format = 0;  // MTLPixelFormat
+    uint32_t sample_count = 1;
+
+    bool operator==(const PipelineKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+};
+static_assert(std::has_unique_object_representations_v<PipelineKey>, "PipelineKey must have no padding bytes");
+static_assert(sizeof(PipelineKey) % 8 == 0, "PipelineKey is hashed in 64-bit words");
+
+inline uint64_t SplitMix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+struct PipelineKeyHash {
+    size_t operator()(const PipelineKey& k) const {
+        uint64_t words[sizeof(PipelineKey) / 8];
+        std::memcpy(words, &k, sizeof(words));
+        uint64_t h = 0xCBF29CE484222325ull; // FNV offset basis as the seed
+        for (uint64_t w : words) h = SplitMix64(h ^ w);
+        return static_cast<size_t>(h);
+    }
 };
 
 struct MetalBackend::Impl {
@@ -236,8 +352,8 @@ struct MetalBackend::Impl {
     std::unordered_map<uint64_t, GpuDepthStencil> depth_stencils;
     std::unordered_map<uint32_t, id<MTLFunction>> ff_vertex_fns; // function-constant bits -> function
     id<MTLFunction> ff_fragment_fn = nil;
-    std::unordered_map<std::string, id<MTLRenderPipelineState>> pipelines;
-    std::unordered_set<std::string> failed_pipelines; // logged once, never retried
+    std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> pipelines;
+    std::unordered_set<PipelineKey, PipelineKeyHash> failed_pipelines; // logged once, never retried
     std::unordered_map<uint64_t, GpuShaderEntry> shaders; // CreateShader handle (bytecode hash) -> entry
     id<MTLBuffer> zero_stream = nil; // vertex shader inputs no element provides read 0
     std::unordered_map<uint64_t, id<MTLDepthStencilState>> depth_states; // DepthStencilKey -> state
@@ -261,10 +377,13 @@ struct MetalBackend::Impl {
     std::unordered_map<uint64_t, uint64_t> last_use;
     uint64_t cmd_serial = 0, next_serial = 1;
     std::shared_ptr<std::atomic<uint64_t>> completed = std::make_shared<std::atomic<uint64_t>>(0);
-    std::shared_ptr<TransientPool> pool = std::make_shared<TransientPool>();
-    std::vector<id<MTLBuffer>> chunks_in_use;
-    id<MTLBuffer> chunk = nil;
-    size_t chunk_used = 0;
+    GpuRingBuffer ring; // per-command-buffer upload memory
+
+    // ---- Direct presentation (SetPresentLayer / PresentRenderTargetToLayer)
+    CAMetalLayer* present_layer = nil;
+    id<MTLRenderPipelineState> present_pipeline = nil;
+    MTLPixelFormat present_format = MTLPixelFormatInvalid;
+    id<MTLSamplerState> present_nearest = nil, present_linear = nil;
 
     // ---- On-disk shader cache (see namespace shader_cache)
     bool cache_resolved = false;
@@ -416,37 +535,18 @@ struct MetalBackend::Impl {
         return it != last_use.end() && it->second > completed->load();
     }
 
-    // Copies `bytes` into GPU-visible memory owned by the open command buffer.
+    // Ring memory owned by the open command buffer (recycled when it completes).
+    void* Upload(size_t bytes, id<MTLBuffer>* out, NSUInteger* offset) {
+        OffscreenCommands();
+        return ring.Allocate(bytes, out, offset);
+    }
+
+    // Copies `bytes` into ring memory owned by the open command buffer.
     bool Transient(const void* src, size_t bytes, id<MTLBuffer>* out, NSUInteger* offset) {
         if (!src || bytes == 0) return false;
-        OffscreenCommands();
-        const size_t aligned = (bytes + 255u) & ~size_t{255u};
-        if (aligned > kTransientChunkBytes) {
-            id<MTLBuffer> big = [device newBufferWithBytes:src length:bytes options:MTLResourceStorageModeShared];
-            if (!big) return false;
-            chunks_in_use.push_back(big);
-            *out = big;
-            *offset = 0;
-            return true;
-        }
-        if (!chunk || chunk_used + aligned > kTransientChunkBytes) {
-            chunk = nil;
-            {
-                std::lock_guard<std::mutex> lock(pool->mu);
-                if (!pool->free.empty()) {
-                    chunk = pool->free.back();
-                    pool->free.pop_back();
-                }
-            }
-            if (!chunk) chunk = [device newBufferWithLength:kTransientChunkBytes options:MTLResourceStorageModeShared];
-            if (!chunk) return false;
-            chunks_in_use.push_back(chunk);
-            chunk_used = 0;
-        }
-        std::memcpy(static_cast<uint8_t*>(chunk.contents) + chunk_used, src, bytes);
-        *out = chunk;
-        *offset = chunk_used;
-        chunk_used += aligned;
+        void* dst = Upload(bytes, out, offset);
+        if (!dst) return false;
+        std::memcpy(dst, src, bytes);
         return true;
     }
 
@@ -456,18 +556,10 @@ struct MetalBackend::Impl {
         if (!off_cmd) return;
         const uint64_t serial = cmd_serial;
         std::shared_ptr<std::atomic<uint64_t>> done = completed;
-        std::shared_ptr<TransientPool> pool_ref = pool;
-        std::vector<id<MTLBuffer>> used;
-        used.swap(chunks_in_use);
-        chunk = nil;
-        chunk_used = 0;
+        ring.Retire(off_cmd);
         [off_cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
             uint64_t prev = done->load();
             while (prev < serial && !done->compare_exchange_weak(prev, serial)) {}
-            std::lock_guard<std::mutex> lock(pool_ref->mu);
-            for (id<MTLBuffer> b : used) {
-                if (b.length == kTransientChunkBytes && pool_ref->free.size() < kTransientPoolMax) pool_ref->free.push_back(b);
-            }
         }];
         [off_cmd commit];
         if (wait) {
@@ -875,7 +967,6 @@ Rgba Unpack(uint32_t argb) {
     return {((argb >> 16) & 0xFFu) / 255.0f, ((argb >> 8) & 0xFFu) / 255.0f, (argb & 0xFFu) / 255.0f, ((argb >> 24) & 0xFFu) / 255.0f};
 }
 
-void Append(std::string& key, uint32_t v) { key.append(reinterpret_cast<const char*>(&v), sizeof(v)); }
 
 } // namespace
 
@@ -904,6 +995,7 @@ bool MetalBackend::Initialize(SDL_Window* window, uint32_t width, uint32_t heigh
             std::cerr << "[macky-core] Failed to create MTLCommandQueue\n";
             return false;
         }
+        impl_->ring.Reset(impl_->device);
 
         impl_->metal_view = SDL_Metal_CreateView(window);
         if (!impl_->metal_view) {
@@ -978,6 +1070,7 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
             return false;
         }
         impl_->command_queue = [impl_->device newCommandQueue];
+        impl_->ring.Reset(impl_->device);
         impl_->library = LoadLibrary(impl_->device, metallib_path);
         if (!impl_->command_queue || !impl_->library) {
             impl_->device = nil;
@@ -1053,8 +1146,10 @@ void MetalBackend::Shutdown() {
         impl_->tex_descs.clear();
         impl_->srgb_views.clear();
         impl_->last_use.clear();
-        impl_->chunks_in_use.clear();
-        impl_->chunk = nil;
+        impl_->ring.Reset(nil);
+        impl_->present_layer = nil;
+        impl_->present_pipeline = nil;
+        impl_->present_nearest = impl_->present_linear = nil;
         for (auto& st : impl_->clear_depth_states) st = nil;
         impl_->targets.clear();
         impl_->depth_stencils.clear();
@@ -1448,6 +1543,29 @@ void MetalBackend::UpdateBuffer(uint64_t handle, const void* data, size_t bytes)
     }
 }
 
+void MetalBackend::UpdateBufferRange(uint64_t handle, size_t offset, const void* data, size_t bytes, BufferUpdate mode) {
+    if (!impl_ || !impl_->device || !data || bytes == 0) return;
+    auto it = impl_->buffers.find(handle);
+    if (it == impl_->buffers.end()) return;
+    @autoreleasepool {
+        const size_t end = offset + bytes;
+        const bool busy = impl_->Busy(handle);
+        const bool grow = it->second.length < end;
+        if (grow || (busy && mode != BufferUpdate::NoOverwrite)) {
+            // Rename: draws already recorded keep the old storage.
+            const size_t len = std::max<size_t>(end, it->second.length);
+            id<MTLBuffer> fresh = [impl_->device newBufferWithLength:len options:MTLResourceStorageModeShared];
+            if (!fresh) return;
+            // Preserve (and a NoOverwrite that had to grow) keeps the bytes outside the range; the
+            // old buffer is shared memory the GPU only reads, so the CPU copy is safe.
+            if (mode != BufferUpdate::Discard) std::memcpy(fresh.contents, it->second.contents, it->second.length);
+            it->second = fresh;
+            impl_->last_use.erase(handle);
+        }
+        std::memcpy(static_cast<uint8_t*>(it->second.contents) + offset, data, bytes);
+    }
+}
+
 void MetalBackend::DestroyBuffer(uint64_t handle) {
     if (!impl_) return;
     impl_->buffers.erase(handle);
@@ -1609,14 +1727,18 @@ namespace {
 
 // Float constants as the shader reads them: the application's registers with the shader's own
 // `def` values over them (a def always wins, also under relative addressing).
-std::vector<float> ShaderConstants(const TranslatedShader& info, const float* app) {
-    const uint32_t n = std::max<uint32_t>(info.float_const_count, 1);
-    std::vector<float> out(static_cast<size_t>(n) * 4u, 0.0f);
-    if (app && info.float_const_count) std::memcpy(out.data(), app, static_cast<size_t>(info.float_const_count) * 16u);
+// Written straight into ring memory (`out` holds ShaderConstantBytes(info)).
+size_t ShaderConstantBytes(const TranslatedShader& info) {
+    return static_cast<size_t>(std::max<uint32_t>(info.float_const_count, 1)) * 16u;
+}
+
+void WriteShaderConstants(const TranslatedShader& info, const float* app, float* out) {
+    const size_t n = info.float_const_count;
+    if (app && n) std::memcpy(out, app, n * 16u);
+    else std::memset(out, 0, ShaderConstantBytes(info));
     for (const ShaderConstantDef& def : info.default_constants) {
-        if (def.reg_index < info.float_const_count) std::memcpy(&out[def.reg_index * 4u], def.value, 16);
+        if (def.reg_index < n) std::memcpy(&out[def.reg_index * 4u], def.value, 16);
     }
-    return out;
 }
 
 void FillMisc(MslShaderMisc& misc, double vw, double vh, const int32_t* ints, const uint32_t* bools) {
@@ -1673,108 +1795,122 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     @autoreleasepool {
         const uint32_t tw = tit->second.width, th = tit->second.height;
 
-        // ---- Vertex layout + function constants (validated before any encoding)
+        // ---- Pipeline key: vertex layout + function constants (validated before any encoding).
+        // Only plain integers go into it; the MTLVertexDescriptor is built from the key on a miss.
         bool stream_used[kGpuMaxStreams]{};
         bool zero_used = false;
         uint32_t uint_mask = 0, sint_mask = 0;
         uint32_t bits = 0;
-        MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
-        std::string key;
+        PipelineKey key;
+        key.vertex_shader = d.vertex_shader;
+        key.pixel_shader = d.pixel_shader;
         if (vsh) {
             // Programmable: input vN reads the element with the usage / index its dcl names
             // (D3D9 semantics matching); inputs no element provides read 0.
-            Append(key, 0x80000000u);
+            key.ff_bits = 0x80000000u;
+            if (vsh->info.inputs.size() > kKeyMaxAttrs) return false;
             for (const ShaderInputDecl& in : vsh->info.inputs) {
                 const GpuVertexElement* el = nullptr;
                 for (uint32_t e = 0; e < std::min(d.element_count, kGpuMaxElements); ++e) {
                     if (d.elements[e].usage == in.usage && d.elements[e].usage_index == in.usage_index) { el = &d.elements[e]; break; }
                 }
+                if (in.reg >= 31u) return false;
+                uint32_t& entry = key.attrs[key.attr_count];
+                uint32_t& entry_off = key.attr_offsets[key.attr_count];
+                ++key.attr_count;
                 if (!el) {
-                    vd.attributes[in.reg].format = MTLVertexFormatFloat4;
-                    vd.attributes[in.reg].offset = 0;
-                    vd.attributes[in.reg].bufferIndex = kMslVsZeroStream;
                     zero_used = true;
-                    Append(key, in.reg | 0xFF00u);
+                    entry = in.reg | (kKeyZeroFormat << 8);
                     continue;
                 }
-                const MTLVertexFormat f = ToMtl(el->format);
-                if (f == MTLVertexFormatInvalid || el->stream >= kGpuMaxStreams || (el->offset & 3u)) return false;
+                if (ToMtl(el->format) == MTLVertexFormatInvalid || el->stream >= kGpuMaxStreams || (el->offset & 3u)) return false;
                 const GpuVertexStream& st = d.streams[el->stream];
                 if ((!st.buffer && !st.data) || (st.stride & 3u)) return false;
-                vd.attributes[in.reg].format = f;
-                vd.attributes[in.reg].offset = el->offset;
-                vd.attributes[in.reg].bufferIndex = el->stream;
                 stream_used[el->stream] = true;
                 if (el->format == GpuVertexFormat::UByte4) uint_mask |= 1u << in.reg;
                 else if (IsIntegerFormat(el->format)) sint_mask |= 1u << in.reg;
-                Append(key, in.reg | (static_cast<uint32_t>(el->format) << 8) | (el->stream << 16));
-                Append(key, el->offset);
+                entry = in.reg | (static_cast<uint32_t>(el->format) << 8) | (el->stream << 16);
+                entry_off = el->offset;
             }
         } else {
             bits = d.pretransformed ? 1u : 0u;
             for (uint32_t slot = 1; slot < kGpuAttrCount; ++slot) {
                 if (d.attrs[slot].format != GpuVertexFormat::Invalid) bits |= 1u << slot;
             }
-            Append(key, bits);
+            key.ff_bits = bits;
             for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
                 const GpuVertexAttribute& a = d.attrs[slot];
                 if (a.format == GpuVertexFormat::Invalid) continue;
-                const MTLVertexFormat f = ToMtl(a.format);
                 // ff_vertex reads float attributes only.
-                if (f == MTLVertexFormatInvalid || IsIntegerFormat(a.format) || a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
+                if (ToMtl(a.format) == MTLVertexFormatInvalid || IsIntegerFormat(a.format) || a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
                 const GpuVertexStream& st = d.streams[a.stream];
                 if (!st.buffer && !st.data) return false;
                 if (st.stride & 3u) return false;
-                vd.attributes[slot].format = f;
-                vd.attributes[slot].offset = a.offset;
-                vd.attributes[slot].bufferIndex = a.stream;
                 stream_used[a.stream] = true;
-                Append(key, static_cast<uint32_t>(a.format) | (a.stream << 8));
-                Append(key, a.offset);
+                key.attrs[key.attr_count] = slot | (static_cast<uint32_t>(a.format) << 8) | (a.stream << 16);
+                key.attr_offsets[key.attr_count] = a.offset;
+                ++key.attr_count;
             }
         }
         for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
             if (!stream_used[s]) continue;
-            const uint32_t stride = d.streams[s].stride;
-            if (stride == 0) {
-                // D3D9 stride 0: every vertex reads the same element.
-                vd.layouts[s].stepFunction = MTLVertexStepFunctionConstant;
-                vd.layouts[s].stepRate = 0;
-                vd.layouts[s].stride = 16;
-            } else {
-                vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
-                vd.layouts[s].stride = stride;
-            }
-            Append(key, s | (stride << 8));
+            key.stream_mask |= 1u << s;
+            key.strides[s] = d.streams[s].stride;
         }
-        if (zero_used) {
-            vd.layouts[kMslVsZeroStream].stepFunction = MTLVertexStepFunctionConstant;
-            vd.layouts[kMslVsZeroStream].stepRate = 0;
-            vd.layouts[kMslVsZeroStream].stride = 16;
-        }
-        // Shader identity (bytecode hashes) in the pipeline key.
-        Append(key, static_cast<uint32_t>(d.vertex_shader)); Append(key, static_cast<uint32_t>(d.vertex_shader >> 32));
-        Append(key, static_cast<uint32_t>(d.pixel_shader)); Append(key, static_cast<uint32_t>(d.pixel_shader >> 32));
 
         uint32_t src = d.src_blend, dst = d.dst_blend, src_a = d.src_blend_alpha, dst_a = d.dst_blend_alpha;
         ResolveBothBlend(src, dst);
         ResolveBothBlend(src_a, dst_a);
         if (!d.separate_alpha) { src_a = src; dst_a = dst; }
         const uint32_t op_a = d.separate_alpha ? d.blend_op_alpha : d.blend_op;
-        Append(key, d.blend ? 1u : 0u);
         if (d.blend) {
-            Append(key, src | (dst << 8) | (d.blend_op << 16));
-            Append(key, src_a | (dst_a << 8) | (op_a << 16));
+            key.blend = 1u;
+            key.blend_rgb = src | (dst << 8) | (d.blend_op << 16);
+            key.blend_alpha = src_a | (dst_a << 8) | (op_a << 16);
         }
-        Append(key, d.write_mask & 0xFu);
+        key.write_mask = d.write_mask & 0xFu;
+        // Every offscreen pass: BGRA8 colour + Depth32Float_Stencil8, one sample.
+        key.color_format = static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm);
+        key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
+        key.sample_count = 1;
 
-        // ---- Pipeline (cached by shaders + layout + blend + write mask)
+        // ---- Pipeline (cached by PipelineKey)
         id<MTLRenderPipelineState> pipeline = nil;
         auto pit = m.pipelines.find(key);
         if (pit != m.pipelines.end()) {
             pipeline = pit->second;
         } else {
             if (m.failed_pipelines.count(key)) return false;
+            MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
+            for (uint32_t i = 0; i < key.attr_count; ++i) {
+                const uint32_t reg = key.attrs[i] & 0xFFu, fmt = (key.attrs[i] >> 8) & 0xFFu, stream = (key.attrs[i] >> 16) & 0xFFu;
+                if (fmt == kKeyZeroFormat) {
+                    vd.attributes[reg].format = MTLVertexFormatFloat4;
+                    vd.attributes[reg].offset = 0;
+                    vd.attributes[reg].bufferIndex = kMslVsZeroStream;
+                } else {
+                    vd.attributes[reg].format = ToMtl(static_cast<GpuVertexFormat>(fmt));
+                    vd.attributes[reg].offset = key.attr_offsets[i];
+                    vd.attributes[reg].bufferIndex = stream;
+                }
+            }
+            for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+                if (!(key.stream_mask & (1u << s))) continue;
+                if (key.strides[s] == 0) {
+                    // D3D9 stride 0: every vertex reads the same element.
+                    vd.layouts[s].stepFunction = MTLVertexStepFunctionConstant;
+                    vd.layouts[s].stepRate = 0;
+                    vd.layouts[s].stride = 16;
+                } else {
+                    vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
+                    vd.layouts[s].stride = key.strides[s];
+                }
+            }
+            if (zero_used) {
+                vd.layouts[kMslVsZeroStream].stepFunction = MTLVertexStepFunctionConstant;
+                vd.layouts[kMslVsZeroStream].stepRate = 0;
+                vd.layouts[kMslVsZeroStream].stride = 16;
+            }
             id<MTLFunction> vfn = nil;
             if (vsh) {
                 vfn = m.ShaderFunction(d.vertex_shader, *vsh, uint_mask, sint_mask);
@@ -1807,10 +1943,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             pd.vertexDescriptor = vd;
             // Every offscreen pass carries a Depth32Float_Stencil8 attachment (the target's own or
             // the bound depth-stencil surface), so every pipeline declares both planes.
-            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-            pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            pd.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
+            pd.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
+            pd.rasterSampleCount = key.sample_count;
             MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
-            ca.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            ca.pixelFormat = static_cast<MTLPixelFormat>(key.color_format);
             ca.writeMask = ToMtlWriteMask(d.write_mask);
             ca.blendingEnabled = d.blend ? YES : NO;
             if (d.blend) {
@@ -1959,10 +2096,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         [enc setBlendColorRed:bf.r green:bf.g blue:bf.b alpha:bf.a];
 
         if (vsh) {
-            const std::vector<float> consts = ShaderConstants(vsh->info, d.vs_float);
             id<MTLBuffer> cbuf = nil;
             NSUInteger coff = 0;
-            if (!m.Transient(consts.data(), consts.size() * sizeof(float), &cbuf, &coff)) return false;
+            float* consts = static_cast<float*>(m.Upload(ShaderConstantBytes(vsh->info), &cbuf, &coff));
+            if (!consts) return false;
+            WriteShaderConstants(vsh->info, d.vs_float, consts);
             [enc setVertexBuffer:cbuf offset:coff atIndex:kMslVsConstBuffer];
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.vs_int, d.vs_bool);
@@ -1979,10 +2117,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         }
 
         if (psh) {
-            const std::vector<float> consts = ShaderConstants(psh->info, d.ps_float);
             id<MTLBuffer> cbuf = nil;
             NSUInteger coff = 0;
-            if (!m.Transient(consts.data(), consts.size() * sizeof(float), &cbuf, &coff)) return false;
+            float* consts = static_cast<float*>(m.Upload(ShaderConstantBytes(psh->info), &cbuf, &coff));
+            if (!consts) return false;
+            WriteShaderConstants(psh->info, d.ps_float, consts);
             [enc setFragmentBuffer:cbuf offset:coff atIndex:kMslPsConstBuffer];
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.ps_int, d.ps_bool);
@@ -2122,6 +2261,85 @@ void MetalBackend::Flush() {
             impl_->SaveArchive();
         }
     }
+}
+
+void MetalBackend::SetPresentLayer(void* ca_metal_layer) {
+    if (!impl_ || !impl_->device) return;
+    @autoreleasepool {
+        Impl& m = *impl_;
+        CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+        m.present_layer = layer;
+        if (!layer) return;
+        layer.device = m.device;
+        layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (!m.present_nearest) {
+            MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+            sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+            m.present_nearest = [m.device newSamplerStateWithDescriptor:sd];
+            sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+            m.present_linear = [m.device newSamplerStateWithDescriptor:sd];
+        }
+        // Built here, once (attach time), never during a frame.
+        if (!m.present_pipeline || m.present_format != layer.pixelFormat) {
+            m.present_pipeline = nil;
+            id<MTLFunction> vs = [m.library newFunctionWithName:@"present_vertex"];
+            id<MTLFunction> fs = [m.library newFunctionWithName:@"present_fragment"];
+            if (!vs || !fs) {
+                std::cerr << "[macky-core] metallib lacks present_vertex / present_fragment: direct present off\n";
+                m.present_layer = nil;
+                return;
+            }
+            MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = vs;
+            pd.fragmentFunction = fs;
+            pd.colorAttachments[0].pixelFormat = layer.pixelFormat;
+            NSError* error = nil;
+            m.present_pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if (!m.present_pipeline) {
+                std::cerr << "[macky-core] present pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                m.present_layer = nil;
+                return;
+            }
+            m.present_format = layer.pixelFormat;
+        }
+    }
+}
+
+bool MetalBackend::HasPresentLayer() const {
+    return impl_ && impl_->present_layer && impl_->present_pipeline;
+}
+
+bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
+    if (!HasPresentLayer()) return false;
+    Impl& m = *impl_;
+    auto it = m.targets.find(rt_handle);
+    if (it == m.targets.end()) return false;
+    @autoreleasepool {
+        m.ResolvePending(rt_handle); // a clear with no draw after it still shows
+        m.EndOffscreenEncoder();
+        id<CAMetalDrawable> drawable = [m.present_layer nextDrawable];
+        if (!drawable) return false;
+        const GpuRenderTarget& rt = it->second;
+        id<MTLTexture> dst = drawable.texture;
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = dst;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the triangle covers it all
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        // Same command queue as the draws: Metal orders it after everything recorded on the target.
+        id<MTLCommandBuffer> cmd = m.OffscreenCommands();
+        id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:m.present_pipeline];
+        [enc setFragmentTexture:rt.color atIndex:0];
+        const bool scaled = dst.width != rt.width || dst.height != rt.height; // Retina / resized window
+        [enc setFragmentSamplerState:scaled ? m.present_linear : m.present_nearest atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        m.MarkUse(rt_handle);
+        [cmd presentDrawable:drawable];
+        m.Commit(false);
+    }
+    return true;
 }
 
 void MetalBackend::SetShaderCacheDir(const std::string& dir) {

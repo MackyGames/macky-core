@@ -63,6 +63,7 @@ add_custom_command(
 add_library(macky_core STATIC
     src/render_core/metal_backend.mm
     src/render_core/ddraw_presenter.mm
+    src/render_core/shader_aot.mm
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/d3d9_softraster.cpp
@@ -91,6 +92,7 @@ add_library(macky_core STATIC
 set_source_files_properties(
     src/render_core/metal_backend.mm
     src/render_core/ddraw_presenter.mm
+    src/render_core/shader_aot.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
 )
@@ -274,9 +276,20 @@ target_link_libraries(test_ddraw_presenter
 
 add_test(NAME ddraw_presenter COMMAND test_ddraw_presenter)
 
+add_executable(test_shader_aot
+    tests/test_shader_aot.cpp
+)
+
+target_link_libraries(test_shader_aot
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME shader_aot COMMAND test_shader_aot)
+
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 

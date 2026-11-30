@@ -237,6 +237,14 @@ public:
 
     uint64_t CreateBuffer(size_t bytes);
     void UpdateBuffer(uint64_t handle, const void* data, size_t bytes);
+    // Writes `bytes` at `offset` (D3D9 Lock range). The mode is the D3DLOCK_* hint the game gave:
+    //   Preserve:    no hint. If the GPU may still read the buffer it is renamed and the old
+    //                contents copied over, so earlier draws keep what they were recorded with.
+    //   Discard:     D3DLOCK_DISCARD. Renamed when busy, without copying: the rest is undefined.
+    //   NoOverwrite: D3DLOCK_NOOVERWRITE. Written in place even when busy: the game promises not
+    //                to touch bytes a recorded draw reads.
+    enum class BufferUpdate : uint8_t { Preserve, Discard, NoOverwrite };
+    void UpdateBufferRange(uint64_t handle, size_t offset, const void* data, size_t bytes, BufferUpdate mode);
     void DestroyBuffer(uint64_t handle);
 
     // BGRA8 colour target with its own Depth32Float_Stencil8 depth-stencil, cleared to opaque
@@ -277,6 +285,16 @@ public:
     bool WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth, uint64_t depth_stencil = 0);
     // Submits the pending work without waiting (end of a frame).
     void Flush();
+
+    // ---- Direct presentation (no GPU -> CPU readback) -------------------------------------
+    // CAMetalLayer (as void*, so this header stays C++) the offscreen backend presents to;
+    // nullptr detaches it. The layer gets this device and BGRA8Unorm.
+    void SetPresentLayer(void* ca_metal_layer);
+    bool HasPresentLayer() const;
+    // Draws render target `rt_handle` into the layer's next drawable on the GPU (scaled to the
+    // drawable size), after every draw already recorded, and presents it. No ReadRenderTarget,
+    // no waitUntilCompleted. False: no layer, unknown target, or no drawable available.
+    bool PresentRenderTargetToLayer(uint64_t rt_handle);
 
     std::string DeviceName() const;
     uint64_t RecommendedVramBytes() const;

@@ -9,11 +9,9 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 *(Todos los P0 completados.)*
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
-- [ ] **Desacoplar `gpu/` de enums D3D9 + `Presenter` sin readback:** separar presentación directa a `CAMetalLayer` (quita la copia GPU→CPU de `PresentFrame`), handles de estado y clave de PSO con formatos/MRT/MSAA.
-- [ ] **Ring de constantes y buffers dinámicos sin copias:** `LOCK_DISCARD` / `NOOVERWRITE` por slices en `MTLStorageModeShared` y subida solo del rango sucio.
-- [ ] **AOT real "Preparando shaders" desde el manifiesto** (`MTLBinaryArchive` al instalar, sin compilación en el primer `Draw`).
+- [ ] **Desacoplar `gpu/` de enums D3D9 (Metal 4):** handles de estado neutrales, migrando enums D3D9 fuera de `MetalBackend::Draw`.
 - [ ] **D3D9 P1:** FFP completo (luces, material, especular, fog, texgen, clip planes), MRT + RTs flotantes, point sprites, queries reales (`MTLVisibilityResultBuffer`/`MTLSharedEvent`), gamma ramp y `test_d3d9_gpu_vs_ref`.
-- [ ] **Partir traductor de shaders en `frontend → IR → emisor MSL`** (base para sumar DXBC SM4/SM5 cuando un juego lo pida).
+- [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
 - [ ] **D3D6/7 sobre `GpuDrawDesc`** (bloqueado hasta cerrar Fase 0 de `tarzan-mac` y `sims1-mac`).
@@ -22,11 +20,20 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **DX8 (`d3d8` sobre `x86_d3d9_bridge`):** segunda tabla de vtables sin D3DX (cuando un juego en Fase 0 pida `d3d8.dll`).
 - [ ] **DX10 / DX11 / DX12 (`dxgi`, `d3d11`+fachada `d3d10`, `d3d12` + MSC para DXIL):** bloqueado hasta Fase 0 de `aomretold-mac` (junto con `x86_recomp` x64). Base de backend fijada en **Metal 4 (macOS 26)**.
 
+### Referentes externos y transversales por revisar/implementar
+- [ ] **Estudiar `DXMT` (`3Shain/dxmt`) y `airconv`:** referente open-source de **D3D10/D3D11 directo a Metal** (sin Vulkan/MoltenVK). Revisar cómo hace *argument buffers*, emulación de teselación/GS en Metal y traducción DXBC → AIR bitcode (además de **MetalFX** opcional).
+- [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
+- [ ] **Shim `dinput8.dll` sobre SDL2 GameController:** necesario para `nfsu2-mac`, `pop-trilogy-mac` y `tarzan-mac` (mandos DualSense/Xbox + teclado/ratón DirectInput).
+- [ ] **Arnés de medición contra CrossOver / Sikarugir (`PLAN.md`):** script/perfilado reproducible (FPS promedio y 1 % bajo, ms de CPU de la capa de traducción, memoria residente y energía con Instruments) para validar la regla de rendimiento.
+
 ## In progress
 
-*(Vacío — P0 de D3D9 y stack 2D completo de DirectDraw terminados. Siguiente: desacoplar `gpu/` sobre Metal 4 + `Presenter` sin readback + ring de constantes/dinámicos, o D3D9 P1 según trazas reales de `sims2-mac`.)*
+*(Vacío — listos para el Lote 5 o pruebas en `sims2-mac`.)*
 
 ## Done
+
+- [x] 2026-11-30: **Ring de constantes/dinámicos + clave PSO POD + presentación directa sin readback:** `PipelineKey` POD sin heap en `Draw`, `GpuRingBuffer` 4 MB en `MTLStorageModeShared` alineado a 256 B, `SetPresentLayer`/`PresentRenderTargetToLayer` directo a `CAMetalLayer` sin readback CPU, y `Lock`/`Unlock` con rango + `DISCARD`/`NOOVERWRITE`/`READONLY` ([render_core.hpp](include/macky/render_core.hpp), [metal_backend.mm](src/render_core/metal_backend.mm), [basic.metal](src/render_core/shaders/basic.metal), [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp), [test_d3d9_bridge.cpp](tests/test_d3d9_bridge.cpp)). Probado con `ctest` (12/12 en Metal real); pendiente conectar `SetPresentMetalLayer` en host y medir rendimiento en `.app` empaquetada.
+- [x] 2026-11-30: **Cimientos `shader_ir.hpp` + AOT real "Preparando shaders" (`shader_aot.{hpp,mm}`, `test_shader_aot.cpp`):** IR común en `macky::ir` con `HashIrProgram` determinista, `AotManifest` TSV atómico y `ShaderAotPreparer` compilando shaders/pipelines en paralelo hacia `MTLBinaryArchive` con callback de progreso y recuperación ante caché corrupta. Probado con `ctest` (12/12 en Metal real).
 
 - [x] 2026-11-30: **D3D9 P0.4 (mipmaps, cube/volume en GPU Metal, estado completo de samplers y `dcl_cube`/`dcl_volume` en traductor):** [render_core.hpp](include/macky/render_core.hpp), [metal_backend.mm](src/render_core/metal_backend.mm), [d3d9_shader_translator.cpp](src/render_core/d3d9_shader_translator.cpp), [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp), [x86_shims_dx.cpp](src/x86_recomp/x86_shims_dx.cpp), [test_d3d9_bridge.cpp](tests/test_d3d9_bridge.cpp), [test_shader_translator.cpp](tests/test_shader_translator.cpp). Verificado con `ctest` (11/11) + `MTL_DEBUG_LAYER=1` (`draws=1 gpu=1 cpu=0 fallbacks=0` con 2D mipmaps + cube map); pendiente prueba en `.app` empaquetada.
 - [x] 2026-11-30: **DDraw presentación GPU sin copia (`ddraw_present.metal`, `ddraw_presenter.{hpp,mm}`, `test_ddraw_presenter`):** decodificación P8 + paleta viva (`SetPalette`), 16/24/32 bits con máscaras arbitrarias, color key exacto por rango, ruta `bytesNoCopy` en memoria unificada y escalado Nearest/Integer/Bilinear en Metal. Compilado a `macky_ddraw_present.metallib` en CMake y verificado con `ctest` (11/11) + ASan/UBSan + Metal Validation.

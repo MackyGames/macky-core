@@ -29,6 +29,8 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <unistd.h>
 
 namespace {
@@ -666,6 +668,208 @@ void MipCubeFrame(Script& s, Env& env, const uint32_t& dev) {
     s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
 }
 
+// ---- Lote 4A through the guest vtables on Metal: vertex / index buffer Lock with a range, and
+// DISCARD / NOOVERWRITE in one frame. Pixels come back with GetRenderTargetData (GPU readback).
+
+constexpr uint32_t kBufLock = 11, kBufUnlock = 12;                    // IDirect3DVertex/IndexBuffer9
+constexpr uint32_t kSurfLockRect = 13, kSurfUnlockRect = 14;          // IDirect3DSurface9
+constexpr uint32_t kGetBackBuffer = 18, kCreateVertexBuffer = 26, kCreateIndexBuffer = 27, kGetRenderTargetData = 32,
+                   kCreateOffscreenPlainSurface = 36, kDrawPrimitive = 81, kDrawIndexedPrimitive = 82, kSetStreamSource = 100,
+                   kSetIndices = 104, kSetVertexShader = 92;
+constexpr uint32_t kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u, kLockReadOnly = 0x10u;
+constexpr uint32_t kRed = 0xFF0000u, kGreen = 0x00FF00u, kBlue = 0x0000FFu, kYellow = 0xFFFF00u;
+
+struct TVtx { float x, y, z, rhw; uint32_t color; }; // XYZRHW | DIFFUSE, stride 20
+
+// Strip quad (TL, TR, BL, BR) covering [x, x + 30) x [y, y + 30).
+void QuadVerts(TVtx* v, float x, float y, uint32_t rgb) {
+    const uint32_t c = 0xFF000000u | rgb;
+    v[0] = {x, y, 0.5f, 1, c}; v[1] = {x + 30, y, 0.5f, 1, c}; v[2] = {x, y + 30, 0.5f, 1, c}; v[3] = {x + 30, y + 30, 0.5f, 1, c};
+}
+
+struct Lot4 {
+    uint32_t vb = 0, vb2 = 0, ib = 0, bb = 0, sys = 0;
+    std::vector<uint32_t> px; // 640 x 480, 0x00RRGGBB
+    uint32_t At(uint32_t x, uint32_t y) const { return px[y * 640u + x] & 0xFFFFFFu; }
+};
+
+// Lock(off, size, flags) -> host writes at the returned pointer -> Unlock.
+void LockWrite(Script& s, Env& env, const uint32_t& buf, uint32_t off, uint32_t size, uint32_t flags,
+               std::function<void(uint32_t ptr)> write) {
+    s.ComOk(buf, kBufLock, [&env, off, size, flags] { return std::vector<uint32_t>{off, size, env.out, flags}; });
+    s.Host([&env, write] { write(env.U32(env.out)); });
+    s.ComOk(buf, kBufUnlock, {});
+}
+
+// GetRenderTargetData(back buffer -> system-memory surface) and LockRect(READONLY) into lot.px.
+void ReadBack(Script& s, Env& env, Lot4& lot) {
+    s.ComOk(env.dev_gpu, kGetRenderTargetData, [&lot] { return std::vector<uint32_t>{lot.bb, lot.sys}; });
+    s.ComOk(lot.sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env, &lot] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(pitch >= 640u * 4u && bits);
+        lot.px.assign(640u * 480u, 0u);
+        for (uint32_t y = 0; y < 480u; ++y) env.e.ReadGuestBytes(bits + y * pitch, &lot.px[y * 640u], 640u * 4u);
+    });
+    s.ComOk(lot.sys, kSurfUnlockRect, {});
+}
+
+void ExpectPx(const Lot4& lot, const char* what, uint32_t x, uint32_t y, uint32_t rgb) {
+    if (lot.At(x, y) != rgb)
+        std::cerr << "[test_d3d9_bridge] " << what << " at (" << x << "," << y << "): 0x" << std::hex << lot.At(x, y) << ", expected 0x" << rgb << std::dec << "\n";
+    assert(lot.At(x, y) == rgb);
+}
+
+void Lot4Setup(Script& s, Env& env, Lot4& lot) {
+    s.ComOk(env.dev_gpu, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+    s.Host([&env, &lot] { lot.bb = env.U32(env.out); assert(lot.bb); });
+    s.ComOk(env.dev_gpu, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env, &lot] { lot.sys = env.U32(env.out); assert(lot.sys); });
+    // Fixed function, untextured, no depth / stencil / cull: the vertex colour lands as is.
+    s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kSetTexture, [] { return std::vector<uint32_t>{0u, 0u}; });
+    s.ComOk(env.dev_gpu, kSetTexture, [] { return std::vector<uint32_t>{1u, 0u}; });
+    for (const auto& st : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {52u, 0u}, {27u, 0u}, {15u, 0u}})
+        s.ComOk(env.dev_gpu, kSetRenderState, [st] { return std::vector<uint32_t>{st.first, st.second}; });
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+    // VB: 3 quads (12 vertices, 240 bytes), DEFAULT pool, WRITEONLY | DYNAMIC.
+    s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{240u, 0x208u, 0x44u, 0u, env.out, 0u}; });
+    s.Host([&env, &lot] { lot.vb = env.U32(env.out); assert(lot.vb); });
+    s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{240u, 0x8u, 0x44u, 0u, env.out, 0u}; });
+    s.Host([&env, &lot] { lot.vb2 = env.U32(env.out); assert(lot.vb2); });
+    // IB: 18 16-bit indices (3 quads as triangle lists).
+    s.ComOk(env.dev_gpu, kCreateIndexBuffer, [&env] { return std::vector<uint32_t>{36u, 0x8u, 101u, 0u, env.out, 0u}; });
+    s.Host([&env, &lot] { lot.ib = env.U32(env.out); assert(lot.ib); });
+}
+
+// lock_range: Lock(OffsetToLock, SizeToLock) changes that range of the VB / IB and nothing else,
+// also when the GPU still has draws recorded from the buffer (rename keeps the rest).
+void LockRangeFrame(Script& s, Env& env, Lot4& lot) {
+    LockWrite(s, env, lot.vb, 0, 0, 0, [&env](uint32_t p) {
+        TVtx v[12];
+        for (int q = 0; q < 3; ++q) QuadVerts(&v[q * 4], 10.0f + 40.0f * q, 10.0f, kRed);
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    s.ComOk(env.dev_gpu, kSetStreamSource, [&lot] { return std::vector<uint32_t>{0u, lot.vb, 0u, 20u}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    for (uint32_t q = 0; q < 3; ++q) s.ComOk(env.dev_gpu, kDrawPrimitive, [q] { return std::vector<uint32_t>{5u, q * 4u, 2u}; });
+    // The draws above are recorded, not finished: lock only quad 1 (bytes 80..159), move it down
+    // and turn it green. Writing outside the range (quad 0's colour, before the pointer) is
+    // undefined in D3D9 and must not reach the buffer.
+    LockWrite(s, env, lot.vb, 80, 80, 0, [&env](uint32_t p) {
+        TVtx v[4];
+        QuadVerts(v, 50.0f, 60.0f, kGreen);
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+        TVtx scribble[4];
+        QuadVerts(scribble, 10.0f, 10.0f, kBlue);
+        env.e.WriteGuestBytes(p - 80u, scribble, sizeof(scribble));
+    });
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    for (uint32_t q = 0; q < 3; ++q) s.ComOk(env.dev_gpu, kDrawPrimitive, [q] { return std::vector<uint32_t>{5u, q * 4u, 2u}; });
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        ExpectPx(lot, "lock_range VB quad 0 (outside the range)", 25, 25, kRed);
+        ExpectPx(lot, "lock_range VB quad 1 old place", 65, 25, 0u);
+        ExpectPx(lot, "lock_range VB quad 1 moved", 65, 75, kGreen);
+        ExpectPx(lot, "lock_range VB quad 2 (outside the range)", 105, 25, kRed);
+    });
+
+    // Index buffer: static VB of 3 red quads, IB 0,1,2,2,1,3 (+4 per quad). Lock indices 6..11
+    // (bytes 12..23) and make quad 1 degenerate; zeroing quad 0's indices outside the range is ignored.
+    LockWrite(s, env, lot.vb2, 0, 0, 0, [&env](uint32_t p) {
+        TVtx v[12];
+        for (int q = 0; q < 3; ++q) QuadVerts(&v[q * 4], 10.0f + 40.0f * q, 110.0f, kRed);
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    LockWrite(s, env, lot.ib, 0, 0, 0, [&env](uint32_t p) {
+        uint16_t idx[18];
+        for (uint16_t q = 0; q < 3; ++q) {
+            const uint16_t b = static_cast<uint16_t>(q * 4u);
+            const uint16_t t[6] = {b, static_cast<uint16_t>(b + 1), static_cast<uint16_t>(b + 2), static_cast<uint16_t>(b + 2),
+                                   static_cast<uint16_t>(b + 1), static_cast<uint16_t>(b + 3)};
+            std::memcpy(&idx[q * 6], t, sizeof(t));
+        }
+        env.e.WriteGuestBytes(p, idx, sizeof(idx));
+    });
+    s.ComOk(env.dev_gpu, kSetStreamSource, [&lot] { return std::vector<uint32_t>{0u, lot.vb2, 0u, 20u}; });
+    s.ComOk(env.dev_gpu, kSetIndices, [&lot] { return std::vector<uint32_t>{lot.ib}; });
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(env.dev_gpu, kDrawIndexedPrimitive, [] { return std::vector<uint32_t>{4u, 0u, 0u, 12u, 0u, 6u}; });
+    LockWrite(s, env, lot.ib, 12, 12, 0, [&env](uint32_t p) {
+        const uint16_t degenerate[6] = {4, 4, 4, 4, 4, 4};
+        env.e.WriteGuestBytes(p, degenerate, sizeof(degenerate));
+        const uint16_t zero[6] = {};
+        env.e.WriteGuestBytes(p - 12u, zero, sizeof(zero));
+    });
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(env.dev_gpu, kDrawIndexedPrimitive, [] { return std::vector<uint32_t>{4u, 0u, 0u, 12u, 0u, 6u}; });
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        ExpectPx(lot, "lock_range IB quad 0 (outside the range)", 25, 125, kRed);
+        ExpectPx(lot, "lock_range IB quad 1 (degenerate)", 65, 125, 0u);
+        ExpectPx(lot, "lock_range IB quad 2 (outside the range)", 105, 125, kRed);
+    });
+    // READONLY lock: the contents read back are the buffer's, and nothing is written back.
+    s.ComOk(lot.vb, kBufLock, [&env] { return std::vector<uint32_t>{80u, 80u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        TVtx v[4];
+        const uint32_t p = env.U32(env.out);
+        env.e.ReadGuestBytes(p, v, sizeof(v));
+        assert(v[0].x == 50.0f && v[0].y == 60.0f && (v[0].color & 0xFFFFFFu) == kGreen);
+        TVtx junk[4];
+        QuadVerts(junk, 300.0f, 300.0f, kBlue);
+        env.e.WriteGuestBytes(p, junk, sizeof(junk));
+    });
+    s.ComOk(lot.vb, kBufUnlock, {});
+    s.ComOk(env.dev_gpu, kSetStreamSource, [&lot] { return std::vector<uint32_t>{0u, lot.vb, 0u, 20u}; });
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitive, [] { return std::vector<uint32_t>{5u, 4u, 2u}; });
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        ExpectPx(lot, "READONLY lock left the buffer alone", 65, 75, kGreen);
+        ExpectPx(lot, "READONLY lock wrote nothing back", 315, 315, 0u);
+    });
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([] { std::cout << "[test_d3d9_bridge] lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.\n"; });
+}
+
+// lock_discard_nooverwrite: in one frame, DISCARD relocks of the same bytes and a NOOVERWRITE
+// append, each followed by a draw. Every draw must keep the vertices it was recorded with.
+void LockDiscardFrame(Script& s, Env& env, Lot4& lot) {
+    struct Step { uint32_t off, flags, start; float x, y; uint32_t rgb; };
+    static const Step steps[] = {
+        {0, kLockDiscard, 0, 200, 10, kRed},
+        {0, kLockDiscard, 0, 240, 10, kGreen},
+        {80, kLockNoOverwrite, 4, 280, 10, kBlue},
+        {0, kLockDiscard, 0, 320, 10, kYellow},
+        {80, kLockNoOverwrite, 4, 360, 10, kGreen},
+        {160, kLockNoOverwrite, 8, 400, 10, kBlue},
+    };
+    s.ComOk(env.dev_gpu, kSetStreamSource, [&lot] { return std::vector<uint32_t>{0u, lot.vb, 0u, 20u}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    for (const Step& st : steps) {
+        LockWrite(s, env, lot.vb, st.off, 80, st.flags, [&env, st](uint32_t p) {
+            TVtx v[4];
+            QuadVerts(v, st.x, st.y, st.rgb);
+            env.e.WriteGuestBytes(p, v, sizeof(v));
+        });
+        const uint32_t start = st.start;
+        s.ComOk(env.dev_gpu, kDrawPrimitive, [start] { return std::vector<uint32_t>{5u, start, 2u}; });
+    }
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        for (const Step& st : steps) ExpectPx(lot, "lock_discard_nooverwrite draw", static_cast<uint32_t>(st.x) + 15u, 25u, st.rgb);
+        ExpectPx(lot, "lock_discard_nooverwrite gap", 235, 25, 0u);
+        std::cout << "[test_d3d9_bridge] lock_discard_nooverwrite: DISCARD / NOOVERWRITE in one frame keep every recorded draw on Metal OK.\n";
+    });
+    s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+}
+
 void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::string& gpu_log) {
     s.Host([&env] { env.vtx = env.e.GuestAlloc(64u); assert(env.vtx); });
     // Reference rasterizer device: the calls and the depth-stencil bookkeeping.
@@ -678,7 +882,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     // must stay on the GPU, so the bridge logs no fallback.
     s.Host([&env, &cap] {
         unsetenv("MACKY_USE_SOFTRASTER");
-        const uint32_t p[14] = {640u, 480u, 0u, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u}; // windowed, auto D24S8
+        const uint32_t p[14] = {640u, 480u, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u}; // windowed, auto D24S8
         env.e.WriteGuestBytes(env.pp, p, sizeof(p));
         cap.Begin();
     });
@@ -688,6 +892,10 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     s.Host([&env] { env.ds = env.U32(env.out); assert(env.ds != 0); });
     StencilFrame(s, env, env.dev_gpu);
     MipCubeFrame(s, env, env.dev_gpu);
+    static Lot4 lot;
+    Lot4Setup(s, env, lot);
+    LockRangeFrame(s, env, lot);
+    LockDiscardFrame(s, env, lot);
     s.Host([&cap, &gpu_log] {
         gpu_log = cap.End();
         setenv("MACKY_USE_SOFTRASTER", "1", 1);
@@ -930,6 +1138,119 @@ void TestBackendTextures(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] mipmaps, autogen, cube, volume, border, sRGB and anisotropic samplers on Metal OK.\n";
 }
 
+// ---- ring_constants_isolation: 16 draws in one command buffer, each with its own VS and PS c0,
+// with 1.5 MB transient streams between them so the ring changes 4 MB blocks mid-frame. Every
+// quad must come out with its own constants (nothing shared, nothing overwritten).
+void TestRingConstantsIsolation(macky::MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t kRastOut = 4, kAttrOut = 5, kInput = 1;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0200u,
+        Ins(31, 2), 0x80000000u, Dst(kInput, 0),                // dcl_position v0
+        Ins(1, 2), Dst(kRastOut, 0), Src(kInput, 0),            // mov oPos, v0
+        Ins(1, 2), Dst(kAttrOut, 0), Src(kConst, 0),            // mov oD0, c0
+        kEnd};
+    const std::vector<uint32_t> ps = {
+        0xFFFF0200u,
+        Ins(31, 2), 0x80000000u, Dst(kInput, 0),                // dcl v0
+        Ins(5, 3), Dst(kTemp, 0), Src(kInput, 0), Src(kConst, 0), // mul r0, v0, c0
+        Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),            // mov oC0, r0
+        kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    assert(vsh && psh);
+    constexpr uint32_t W = 32, H = 32;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, 0xFF404040u, 1.0f, nullptr, 0);
+    std::vector<float> vsc(256 * 4, 0.0f), psc(224 * 4, 0.0f); // one bank, rewritten between draws
+    const int32_t ints[16][4] = {};
+    const uint32_t bools[16] = {};
+    std::vector<uint8_t> filler(3u << 19, 0); // 1.5 MB of zero vertices (w = 0: nothing drawn)
+    uint32_t want[16];
+    auto base = [&](macky::GpuDrawDesc& g) {
+        g.target = rt;
+        g.vertex_shader = vsh;
+        g.pixel_shader = psh;
+        g.elements[0] = {macky::GpuVertexFormat::Float4, 0, 0, 0, 0};
+        g.element_count = 1;
+        g.streams[0].stride = 16;
+        g.cull = 1;
+        g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+        g.vs_float = vsc.data(); g.vs_int = &ints[0][0]; g.vs_bool = bools;
+        g.ps_float = psc.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+    };
+    for (uint32_t i = 0; i < 16; ++i) {
+        const float r = (i & 1u) ? 1.0f : 0.0f, gr = (i & 2u) ? 1.0f : 0.0f, b = (i & 4u) ? 1.0f : 0.0f;
+        const float pg = (i & 8u) ? 1.0f : 0.5f;
+        vsc[0] = r; vsc[1] = gr; vsc[2] = b; vsc[3] = 1.0f;
+        psc[0] = 1.0f; psc[1] = pg; psc[2] = 1.0f; psc[3] = 1.0f;
+        auto ch = [](float v) { return static_cast<uint32_t>(v * 255.0f + 0.5f); };
+        want[i] = 0xFF000000u | (ch(r) << 16) | (ch(gr * pg) << 8) | ch(b);
+        // Cell (i % 4, i / 4), 8x8 pixels, in clip space (y up).
+        const float x0 = -1.0f + 0.5f * static_cast<float>(i % 4), x1 = x0 + 0.5f;
+        const float y0 = 1.0f - 0.5f * static_cast<float>(i / 4), y1 = y0 - 0.5f;
+        const float quad[6][4] = {{x0, y0, 0.5f, 1}, {x1, y0, 0.5f, 1}, {x0, y1, 0.5f, 1}, {x1, y0, 0.5f, 1}, {x1, y1, 0.5f, 1}, {x0, y1, 0.5f, 1}};
+        macky::GpuDrawDesc g;
+        base(g);
+        g.streams[0].data = quad;
+        g.streams[0].size = sizeof(quad);
+        g.count = 6;
+        bool ok = gpu.Draw(g);
+        assert(ok);
+        if (i % 3 == 2) { // push the ring past a block boundary between draws
+            macky::GpuDrawDesc f;
+            base(f);
+            f.streams[0].data = filler.data();
+            f.streams[0].size = filler.size();
+            f.count = 3;
+            ok = gpu.Draw(f);
+            assert(ok);
+        }
+    }
+    std::vector<uint32_t> px(W * H);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read);
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t x = (i % 4) * 8u + 4u, y = (i / 4) * 8u + 4u;
+        char what[64];
+        std::snprintf(what, sizeof(what), "ring_constants_isolation draw %u", i);
+        ExpectSample(what, px[y * W + x], want[i]);
+    }
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] ring_constants_isolation: 16 draws with their own VS / PS constants across ring blocks on Metal OK.\n";
+}
+
+// ---- present_layer: PresentRenderTargetToLayer draws a target into a real CAMetalLayer drawable
+// (layer without a window, made through the Objective-C runtime) without reading it back. The
+// drawable is framebuffer-only, so the check is that it presents, in order, and that the target
+// is still intact and readable afterwards.
+void TestPresentToLayer(macky::MetalBackend& gpu) {
+    struct Size { double w, h; }; // CGSize
+    id layer = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")), sel_registerName("new"));
+    assert(layer);
+    reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(layer, sel_registerName("setDrawableSize:"), Size{64, 48});
+    assert(!gpu.HasPresentLayer());
+    gpu.SetPresentLayer(layer);
+    assert(gpu.HasPresentLayer());
+    const uint64_t rt = gpu.CreateRenderTarget(32, 24); // scaled 2x into the drawable (linear sampler)
+    gpu.ClearRenderTarget(rt, 1, 0xFF00FF00u, 1.0f, nullptr, 0);
+    for (int frame = 0; frame < 4; ++frame) {
+        const bool ok = DrawQuad(gpu, rt, 0, 0, 0, 16, 24, 0.5f, 0xFFFF0000u, [](macky::GpuDrawDesc& g) { g.depth_test = false; });
+        assert(ok);
+        const bool presented = gpu.PresentRenderTargetToLayer(rt);
+        assert(presented);
+    }
+    assert(!gpu.PresentRenderTargetToLayer(0)); // unknown target
+    std::vector<uint32_t> px(32 * 24);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read && px[4 * 32 + 4] == 0xFFFF0000u && px[4 * 32 + 28] == 0xFF00FF00u);
+    gpu.SetPresentLayer(nullptr);
+    assert(!gpu.HasPresentLayer());
+    gpu.DestroyRenderTarget(rt);
+    reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
+    std::cout << "[test_d3d9_bridge] present_layer: render target presented to a CAMetalLayer on the GPU, no readback OK.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -945,6 +1266,8 @@ int main(int argc, char** argv) {
             gpu_ok = true;
             TestBackendSharedDepthStencil(gpu);
             TestBackendTextures(gpu);
+            TestRingConstantsIsolation(gpu);
+            TestPresentToLayer(gpu);
         } else {
             std::cout << "[test_d3d9_bridge] no Metal device or metallib (" << metallib << "): GPU checks skipped\n";
         }
@@ -980,15 +1303,23 @@ int main(int argc, char** argv) {
         // P0.4 frame (second Present): mipmapped 2D + cube through ps_2_0, on the GPU, no non2d_tex.
         const bool mip_cube_on_gpu = gpu_log.find("Present #2] draws=1 gpu=1 cpu=0 fallbacks=0") != std::string::npos;
         const bool non2d = gpu_log.find("non2d_tex") != std::string::npos;
-        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d)
+        // Lote 4A frames: checks reached; Present #3 logged all on the GPU (later Presents are not
+        // logged; no fallback anywhere is asserted above).
+        const bool lock_range = gpu_log.find("lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.") != std::string::npos &&
+                                gpu_log.find("Present #3] draws=9 gpu=9 cpu=0 fallbacks=0") != std::string::npos;
+        const bool lock_discard = gpu_log.find("lock_discard_nooverwrite: DISCARD / NOOVERWRITE in one frame") != std::string::npos;
+        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard)
             std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
         assert(on_metal);
         assert(!fell_back);
         assert(both_on_gpu);
         assert(mip_cube_on_gpu);
         assert(!non2d);
+        assert(lock_range);
+        assert(lock_discard);
         std::cout << "[test_d3d9_bridge] SetDepthStencilSurface + STENCILENABLE drawn on Metal, no fallback.\n";
         std::cout << "[test_d3d9_bridge] mipmapped 2D + cube texture (ps_2_0 dcl_cube) drawn on Metal, no fallback.\n";
+        std::cout << "[test_d3d9_bridge] lock_range + lock_discard_nooverwrite drawn on Metal, no fallback.\n";
     }
     std::cout << "[test_d3d9_bridge] state blocks (ALL / PIXEL / VERTEX, Capture, Begin/End) and SetRenderTarget viewport OK.\n";
     std::cout << "[test_d3d9_bridge] CheckDeviceFormat table and honest D3DCAPS9 OK.\n";

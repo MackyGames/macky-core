@@ -129,7 +129,20 @@ struct Res {
     uint64_t vram_bytes = 0; // charged against Bridge::kVramBudget (D3DPOOL_DEFAULT)
     uint32_t dbg_locks = 0, dbg_updates = 0; // capture diagnostics: how the contents arrived
     uint64_t gen = 1; // bumped whenever `host` changes: GPU copies re-upload when stale
+    // Vertex / index buffers (LockBuffer / UnlockBuffer). While locked: the byte range the game
+    // holds (union of nested locks), whether every lock was D3DLOCK_READONLY, and the
+    // DISCARD / NOOVERWRITE hint. Since the GPU copy was last brought up to date: the range
+    // written (empty when dirty_lo == dirty_hi), how to upload it, and the `gen` values that
+    // bracket it (a partial upload is valid only if the GPU copy is at dirty_base and nothing
+    // else changed `host` after dirty_gen).
+    uint32_t lock_lo = 0, lock_hi = 0, lock_flags = 0;
+    bool lock_readonly = false;
+    uint32_t dirty_lo = 0, dirty_hi = 0;
+    MetalBackend::BufferUpdate dirty_mode = MetalBackend::BufferUpdate::Preserve;
+    uint64_t dirty_base = 0, dirty_gen = 0;
 };
+
+constexpr uint32_t kLockReadOnly = 0x10u, kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u; // D3DLOCK_*
 
 // D3DRENDERSTATETYPE goes up to 209 (D3DRS_BLENDOPALPHA), so a flat array covers every valid
 // state; `set` keeps "never written" apart from "written 0" (RsOr falls back to its default,
@@ -292,6 +305,7 @@ struct Bridge {
     // handle 0: not translatable. cube / volume: samplers declared dcl_cube / dcl_volume.
     struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; };
     std::unique_ptr<MetalBackend> gpu;
+    void* present_layer = nullptr; // CAMetalLayer handed to gpu->SetPresentLayer (PresentToLayer)
     bool dump_gpu = false;  // MACKY_DUMP_GPU: dump frames come from the GPU instead of the reference rasterizer
     bool frame_cpu = false; // this frame is drawn by the reference rasterizer (a dump frame)
     std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture / cube / volume object -> every level
@@ -447,6 +461,78 @@ struct Bridge {
         if (!h.empty() && !(flags & 0x2000u)) exec->WriteGuestBytes(va, h.data(), std::min<size_t>(h.size(), bytes));
         r.mem[sub] = va;
         return va;
+    }
+
+    // Vertex / index buffer Lock(OffsetToLock, SizeToLock, Flags). The staging block spans the
+    // whole buffer (a nested lock of another range points into the same block), but only the
+    // locked range is copied in, and nothing under D3DLOCK_DISCARD (its contents are undefined).
+    // Returns the staging base (0 = out of memory).
+    uint32_t LockBuffer(Res& r, uint32_t offset, uint32_t size, uint32_t flags) {
+        ++r.dbg_locks;
+        if (r.mem.empty()) { r.mem.assign(1, 0u); r.host.resize(1); }
+        // SizeToLock 0 = to the end of the buffer (0, 0 = all of it).
+        const uint32_t lo = std::min(offset, r.size);
+        const uint32_t hi = size == 0 ? r.size : static_cast<uint32_t>(std::min<uint64_t>(r.size, uint64_t{offset} + size));
+        const std::vector<uint8_t>& h = r.host[0];
+        auto copy_in = [&](uint32_t a, uint32_t z) {
+            z = std::min<uint32_t>(z, static_cast<uint32_t>(h.size()));
+            if (z > a) exec->WriteGuestBytes(r.mem[0] + a, h.data() + a, z - a);
+        };
+        if (!r.mem[0]) {
+            const uint32_t va = AllocMem(std::max(1u, r.size));
+            if (!va) return 0;
+            r.mem[0] = va;
+            r.lock_lo = lo;
+            r.lock_hi = hi;
+            r.lock_flags = flags;
+            r.lock_readonly = (flags & kLockReadOnly) != 0;
+            if (!(flags & kLockDiscard)) copy_in(lo, hi);
+            return va;
+        }
+        // Nested lock: the staging block grows to the union; whatever it did not hold yet
+        // (including a gap between the two ranges, which Unlock copies back) comes from `host`.
+        const uint32_t new_lo = std::min(lo, r.lock_lo), new_hi = std::max(hi, r.lock_hi);
+        copy_in(new_lo, r.lock_lo);
+        copy_in(r.lock_hi, new_hi);
+        r.lock_lo = new_lo;
+        r.lock_hi = new_hi;
+        r.lock_flags |= flags & kLockDiscard;
+        if (!(flags & kLockNoOverwrite)) r.lock_flags &= ~kLockNoOverwrite;
+        r.lock_readonly = r.lock_readonly && (flags & kLockReadOnly);
+        return r.mem[0];
+    }
+
+    // Unlock: only the locked range goes back to `host` (nothing for D3DLOCK_READONLY) and is
+    // recorded as the range the GPU copy must take (GpuBufferFor).
+    void UnlockBuffer(Res& r) {
+        if (r.mem.empty() || !r.mem[0]) return;
+        if (!r.lock_readonly && r.lock_hi > r.lock_lo) {
+            auto& h = r.host[0];
+            if (h.size() < r.size) h.resize(r.size);
+            exec->ReadGuestBytes(r.mem[0] + r.lock_lo, h.data() + r.lock_lo, r.lock_hi - r.lock_lo);
+            using U = MetalBackend::BufferUpdate;
+            const U mode = (r.lock_flags & kLockDiscard) ? U::Discard : (r.lock_flags & kLockNoOverwrite) ? U::NoOverwrite : U::Preserve;
+            if (r.dirty_lo == r.dirty_hi || r.dirty_gen != r.gen) {
+                r.dirty_base = r.gen; // start of a new run of writes
+                r.dirty_lo = r.lock_lo;
+                r.dirty_hi = r.lock_hi;
+                r.dirty_mode = mode;
+            } else {
+                // Several locks before the next draw: one upload of the union. DISCARD anywhere
+                // allows renaming without copying; NOOVERWRITE keeps the earlier mode; a plain
+                // lock needs the old contents kept unless an earlier DISCARD dropped them.
+                r.dirty_lo = std::min(r.dirty_lo, r.lock_lo);
+                r.dirty_hi = std::max(r.dirty_hi, r.lock_hi);
+                if (mode == U::Discard) r.dirty_mode = U::Discard;
+                else if (mode == U::Preserve && r.dirty_mode != U::Discard) r.dirty_mode = U::Preserve;
+            }
+            ++r.gen;
+            r.dirty_gen = r.gen;
+        }
+        FreeMem(r.mem[0], std::max(1u, r.size));
+        r.mem[0] = 0;
+        r.lock_lo = r.lock_hi = r.lock_flags = 0;
+        r.lock_readonly = false;
     }
 
     // Unlock: keep the contents on the host and give the staging block back.
@@ -827,13 +913,13 @@ void BuildBufferVtable(const std::shared_ptr<Bridge>& b, Kind kind) {
     s[11] = Method(5, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
         if (!r || !a[3] || a[1] > r->size) return kInvalidCall;
-        const uint32_t mem = b->LockSub(*r, 0, a[4]);
+        const uint32_t mem = b->LockBuffer(*r, a[1], a[2], a[4]);
         if (!mem) return kOutOfVideoMemory;
         e.WriteGuestU32(a[3], mem + a[1]);
         return kOk;
     });
     s[12] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { // Unlock
-        if (Res* r = b->Find(a[0])) b->UnlockSub(*r, 0);
+        if (Res* r = b->Find(a[0])) b->UnlockBuffer(*r);
         return kOk;
     });
     // 13: GetDesc(pDesc)
@@ -912,6 +998,7 @@ void BuildStateBlockVtable(const std::shared_ptr<Bridge>& b) {
 
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
 void SyncToCpu(Bridge& b, uint32_t surface);
+Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface);
 
 // P0.5: one compact stderr line for a frame that had fallbacks or dropped draws, then the
 // counters restart. To keep a 60 Hz log readable it prints the first 16 such frames, any frame
@@ -934,9 +1021,27 @@ void ReportFallbacks(Bridge& b) {
     b.dropped_draws = 0;
 }
 
+// Direct presentation: with the window's CAMetalLayer attached (X86HybridExecutor::
+// SetPresentMetalLayer) the back buffer goes to the screen on the GPU, after the frame's draws,
+// with no ReadRenderTarget and no wait. A back buffer the reference rasterizer drew (fallback or
+// dump frame) is uploaded first. Headless (no layer): nothing here; only captures see the frame.
+bool PresentToLayer(Bridge& b) {
+    if (!b.gpu || !b.dev.backbuffer) return false;
+    void* layer = b.exec->PresentMetalLayer();
+    if (layer != b.present_layer) {
+        b.gpu->SetPresentLayer(layer);
+        b.present_layer = layer;
+    }
+    if (!layer || !b.gpu->HasPresentLayer()) return false;
+    Bridge::GpuTarget* g = SyncToGpu(b, b.dev.backbuffer);
+    return g && b.gpu->PresentRenderTargetToLayer(g->handle);
+}
+
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
     const auto now = std::chrono::steady_clock::now();
+    // GPU -> CPU readback only for a capture (MACKY_DUMP_FRAMES) or the frame callback; the
+    // screen itself is fed by PresentToLayer below.
     if (b.capturing && b.dev.backbuffer) {
         SyncToCpu(b, b.dev.backbuffer); // GPU-drawn frame: read the back buffer back (no-op otherwise)
         const softraster::Target& t = TargetFor(b, b.dev.backbuffer);
@@ -960,6 +1065,7 @@ uint32_t PresentFrame(Bridge& b) {
     b.capturing = b.dump_capturing || b.live_capturing;
     // Next frame: a reference dump frame is drawn entirely on the CPU (unless MACKY_DUMP_GPU).
     b.frame_cpu = b.gpu && b.dump_capturing && !b.dump_gpu;
+    PresentToLayer(b);
     b.cpu_frame_targets.clear();
     if (b.gpu) b.gpu->Flush();
     if (b.dev.frames <= 3 || (b.dev.frames % 300) == 0) {
@@ -1258,6 +1364,14 @@ bool ReadRect(X86HybridExecutor& e, uint32_t va, int32_t r[4]) {
 // Contents of a subresource as the game last wrote them: the staging block while locked,
 // the host copy otherwise. `keep` owns any copy so the pointer stays valid for the draw.
 const std::vector<uint8_t>* SubData(Bridge& b, Res& r, uint32_t sub, std::vector<std::vector<uint8_t>>& keep) {
+    if ((r.kind == Kind::VertexBuffer || r.kind == Kind::IndexBuffer) && !r.mem.empty() && r.mem[0]) {
+        // Locked buffer: staging holds only the locked range (LockBuffer); the rest is `host`.
+        keep.emplace_back(r.size, uint8_t{0});
+        std::vector<uint8_t>& out = keep.back();
+        if (!r.host.empty()) std::memcpy(out.data(), r.host[0].data(), std::min<size_t>(r.host[0].size(), out.size()));
+        if (r.lock_hi > r.lock_lo) b.exec->ReadGuestBytes(r.mem[0] + r.lock_lo, out.data() + r.lock_lo, r.lock_hi - r.lock_lo);
+        return &out;
+    }
     if (sub < r.mem.size() && r.mem[sub]) {
         keep.emplace_back(b.SubresourceBytes(r, sub));
         b.exec->ReadGuestBytes(r.mem[sub], keep.back().data(), keep.back().size());
@@ -1518,8 +1632,13 @@ bool GpuBufferFor(Bridge& b, uint32_t obj, std::vector<std::vector<uint8_t>>& ke
         g.size = h.size();
     }
     if (g.gen != r->gen) {
-        b.gpu->UpdateBuffer(g.handle, h.data(), h.size());
+        // Only the range locked since the last upload, with the game's DISCARD / NOOVERWRITE
+        // hint; a full upload when the GPU copy is older than that run of writes.
+        const bool partial = g.gen == r->dirty_base && r->gen == r->dirty_gen && r->dirty_hi > r->dirty_lo && r->dirty_hi <= h.size();
+        if (partial) b.gpu->UpdateBufferRange(g.handle, r->dirty_lo, h.data() + r->dirty_lo, r->dirty_hi - r->dirty_lo, r->dirty_mode);
+        else b.gpu->UpdateBuffer(g.handle, h.data(), h.size());
         g.gen = r->gen;
+        r->dirty_lo = r->dirty_hi = 0;
     }
     handle = g.handle;
     size = h.size();
