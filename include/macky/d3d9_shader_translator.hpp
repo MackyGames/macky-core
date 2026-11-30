@@ -57,6 +57,11 @@ struct TranslatedShader {
 // Output: position, color0, color1, tex0..tex7, fog (oFog), fog_w (clip w, table fog depth)
 // and clip_distance[6] (user clip planes from MslShaderMisc) - the same member names as the
 // fixed-function varyings, so either stage can be paired with the fixed-function other one.
+// vs_3_0 outputs / ps_3_0 inputs with a generic D3DDECLUSAGE (BLENDWEIGHT, BLENDINDICES, NORMAL,
+// PSIZE, TANGENT, BINORMAL, TESSFACTOR) travel in extra members named after the semantic
+// (MslGenericVarying: "normal0", "tangent1", ...), so a vs_3_0 / ps_3_0 pair links by name
+// whatever registers each one used. `point_size [[point_size]]` is present only when the vertex
+// shader writes oPts (vs_1_1..2_x) or a dcl_psize output (vs_3_0).
 // Fragment function: constants at kMslPsConstBuffer, MslShaderMisc at kMslPsMiscBuffer,
 // sampler sN = texture(N) + sampler(N). Output oCn -> [[color(n)]], saturated unless the library
 // is compiled with MACKY_RT<n>_FLOAT (floating-point target n). ps_1_x..2_x apply the D3D9
@@ -80,8 +85,16 @@ struct MslShaderMisc {
     uint32_t fog_mode[4];   // pixel: enable, D3DRS_FOGTABLEMODE, w-fog (depth = clip w, else z), -
     float clip_planes[6][4]; // vertex: user clip planes (clip space)
     uint32_t clip_enable[4]; // vertex: D3DRS_CLIPPLANEENABLE, -, -, -
+    // pixel: per texture stage, D3DTSS_BUMPENVMAT00, 01, 10, 11 | BUMPENVLSCALE, BUMPENVLOFFSET, -, -
+    // (ps_1_x texbem / texbeml / bem). All zero = the D3D9 defaults of those stage states.
+    float bump_env[8][2][4];
 };
-static_assert(sizeof(MslShaderMisc) == 512, "MslShaderMisc must match MackyMisc in the MSL");
+static_assert(sizeof(MslShaderMisc) == 768, "MslShaderMisc must match MackyMisc in the MSL");
+
+// MSL member name of a generic vs_3_0 output / ps_3_0 input varying ("normal0"), or an empty
+// string when the D3DDECLUSAGE is not one of the generic ones (position, color, texcoord, fog
+// have their own fixed members).
+std::string MslGenericVarying(uint32_t usage, uint32_t usage_index);
 
 /**
  * Translates D3D9 shaders into Metal Shading Language (MSL): shader assembly text
@@ -92,15 +105,16 @@ class D3D9ShaderTranslator {
 public:
     // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
     // the translation of any instruction changes (a stale cached MSL is never reused).
-    static constexpr uint32_t kTranslatorVersion = 4;
+    static constexpr uint32_t kTranslatorVersion = 5;
     // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
     static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);
     static uint64_t HashBytecode(const uint32_t* tokens, size_t count);
     TranslatedShader TranslateAsm(const std::string& d3d9_asm, const std::string& entry_name = "shader_main") const;
-    // `count` tokens (the stream may end earlier, at D3DSIO_END). Anything the GPU path does
-    // not express yet (ps_1_x bump/matrix texture ops, predicates, subroutines, vertex
-    // texture fetch) fails with `error` set: the caller falls back.
+    // `count` tokens (the stream may end earlier, at D3DSIO_END). Predication (setp, p0, if p0,
+    // breakp), subroutines (call / callnz / label, inlined up to depth 4) and the ps_1_x bump /
+    // matrix texture ops are translated. What the GPU path does not express yet (vertex texture
+    // fetch, texreg2* / texdp3*, ...) fails with `error` set: the caller falls back.
     TranslatedShader TranslateBytecode(const uint32_t* tokens, size_t count, const std::string& entry_name) const;
 };
 
