@@ -1,0 +1,221 @@
+#pragma once
+
+#include "macky/x64_recomp/pe64_loader.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace macky {
+
+// RFLAGS bits modelled by the interpreter.
+namespace x64flags {
+constexpr uint64_t CF = 1ull << 0;
+constexpr uint64_t PF = 1ull << 2;
+constexpr uint64_t AF = 1ull << 4;
+constexpr uint64_t ZF = 1ull << 6;
+constexpr uint64_t SF = 1ull << 7;
+constexpr uint64_t DF = 1ull << 10;
+constexpr uint64_t OF = 1ull << 11;
+constexpr uint64_t kArith = CF | PF | AF | ZF | SF | OF;
+} // namespace x64flags
+
+struct X64CpuState {
+    enum Reg : int { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
+
+    uint64_t gpr[16]{};      // RAX..R15, Intel encoding order
+    uint64_t rip = 0;
+    uint64_t rflags = 0x202; // bit 1 is always set, IF on
+    alignas(32) uint8_t ymm[16][32]{}; // xmm i = low 16 bytes of ymm i
+    uint32_t mxcsr = 0x1F80;
+    uint64_t gs_base = 0;    // x64 TEB (gs:[0x30] = self)
+    uint64_t fs_base = 0;
+
+    bool Flag(uint64_t bit) const { return (rflags & bit) != 0; }
+    void SetFlag(uint64_t bit, bool on) { rflags = on ? (rflags | bit) : (rflags & ~bit); }
+};
+
+enum class X64StopReason {
+    None,
+    Returned,               // RET reached the return sentinel pushed by Run
+    UnsupportedImport,      // a trampoline with no registered shim
+    UnsupportedInstruction, // the decoder does not know the opcode
+    MemoryFault,            // access outside every mapped segment
+    Breakpoint,             // INT3 / UD2
+    DivideError,
+    ShimFailed,             // a shim returned false
+    ExitRequested,          // a shim called RequestExit (ExitProcess and friends)
+    StepLimit,
+};
+const char* X64StopReasonName(X64StopReason reason);
+
+struct X64ImportCall {
+    std::string dll;
+    std::string function;    // "#<ordinal>" for imports by ordinal
+    uint64_t caller_rip = 0; // the CALL/JMP that entered the trampoline
+    uint64_t return_address = 0;
+    uint64_t step = 0;
+};
+
+struct X64RunResult {
+    X64StopReason reason = X64StopReason::None;
+    uint64_t steps = 0;      // instructions executed plus imports dispatched
+    uint64_t rip = 0;        // where execution stopped
+    std::string error;
+    // UnsupportedImport / ShimFailed: the import involved.
+    std::string import_dll;
+    std::string import_function;
+    uint64_t import_caller_rip = 0;
+    uint64_t import_return_address = 0;
+    uint64_t exit_code = 0;  // ExitRequested
+    X64CpuState final_cpu{};
+};
+
+/**
+ * 64-bit guest address space as a short list of segments (image, stack, TEB/PEB, trampolines,
+ * test regions). Unlike the 32-bit GuestMemory there is no flat reservation: a 64-bit VA cannot
+ * be mapped 1:1, and the startup path only needs a handful of regions. Segments are zero-filled
+ * lazily (calloc) and never overlap.
+ */
+class X64GuestMemory {
+public:
+    bool Map(uint64_t base, uint64_t size, const std::string& name);
+    void Clear();
+    bool Read(uint64_t va, void* dst, size_t size) const;
+    bool Write(uint64_t va, const void* src, size_t size);
+    bool IsMapped(uint64_t va, size_t size) const;
+    // Host pointer when [va, va + size) lies in one segment, nullptr otherwise.
+    uint8_t* Translate(uint64_t va, size_t size = 1);
+    const uint8_t* Translate(uint64_t va, size_t size = 1) const;
+    // Name of the segment holding va ("" when unmapped): diagnostics.
+    std::string SegmentName(uint64_t va) const;
+
+private:
+    struct FreeDeleter {
+        void operator()(uint8_t* p) const { std::free(p); }
+    };
+    struct Segment {
+        uint64_t base = 0;
+        uint64_t size = 0;
+        std::string name;
+        std::unique_ptr<uint8_t, FreeDeleter> bytes;
+    };
+    const Segment* Find(uint64_t va, size_t size) const;
+
+    std::vector<Segment> segs_;
+    mutable size_t last_ = 0;
+};
+
+/**
+ * Hybrid x86-64 executor over a Pe64Image, the base for running PE32+ startup code (CRT init,
+ * unpackers) in native ARM64 C++ before static recompilation. Counterpart of X86HybridExecutor
+ * for PE32. Imports go through one trampoline per IAT slot; shims follow the Windows x64 ABI
+ * (RCX, RDX, R8, R9, then stack arguments above the 32-byte shadow space; result in RAX).
+ * An import without a shim stops the run with StopReason::UnsupportedImport.
+ */
+class X64HybridExecutor {
+public:
+    using ImportHandler = std::function<bool(X64CpuState& cpu, X64HybridExecutor& exec)>;
+
+    // Fixed layout of the non-image segments (user-mode addresses a PE32+ never asks for).
+    static constexpr uint64_t kStackLimit = 0x00000000'7F000000ull;   // lowest stack byte
+    static constexpr uint64_t kTebVa = 0x00000000'7FFD0000ull;
+    static constexpr uint64_t kPebVa = 0x00000000'7FFDF000ull;
+    static constexpr uint64_t kTrampolineBase = 0x00007FFE'00000000ull;
+    static constexpr uint64_t kTrampolineStride = 16;
+    static constexpr uint64_t kTrampolineRegionSize = 0x00100000ull; // 64 Ki slots
+    // Return address Run pushes before the first instruction: RET to it ends the run.
+    static constexpr uint64_t kReturnSentinel = kTrampolineBase + kTrampolineRegionSize - kTrampolineStride;
+    static constexpr uint32_t kGuestProcessId = 0x1000;
+    static constexpr uint32_t kGuestThreadId = 0x1004;
+
+    X64HybridExecutor() = default;
+    X64HybridExecutor(const X64HybridExecutor&) = delete;
+    X64HybridExecutor& operator=(const X64HybridExecutor&) = delete;
+
+    // Clears everything and maps stack, TEB/PEB and the trampoline region (no image).
+    bool Reset(uint64_t stack_size = 0x00100000ull);
+    // Reset, then map the image at its ImageBase (headers + sections, .bss zeroed) and point each
+    // regular IAT slot at its own trampoline. Delay-load slots keep their in-image helper thunks.
+    // The Pe64Image must outlive the executor only for EntryPointVa(); the bytes are copied.
+    bool LoadPe(const Pe64Image& pe, uint64_t stack_size = 0x00100000ull);
+    const std::string& Error() const { return error_; }
+    uint64_t ImageBase() const { return image_base_; }
+    uint64_t EntryPoint() const { return entry_point_; }
+
+    // "Func" matches that function in any DLL; "dll.dll!Func" only in that DLL (case-insensitive
+    // DLL name). Ordinals: "dll.dll!#12". Handlers read arguments with Arg() and set cpu.gpr[RAX].
+    void RegisterImport(const std::string& name, ImportHandler handler);
+    // New trampoline for (dll, function) outside any PE (synthetic tests, GetProcAddress results).
+    uint64_t AddImportTrampoline(const std::string& dll, const std::string& function);
+    // Trampoline VA bound to (dll, function), 0 if there is none.
+    uint64_t TrampolineFor(const std::string& dll, const std::string& function) const;
+
+    // Runs from rip until a stop. max_steps == 0: unlimited.
+    X64RunResult Run(uint64_t start_rip, uint64_t max_steps = 1000000);
+    X64RunResult RunFromEntry(uint64_t max_steps = 1000000) { return Run(entry_point_, max_steps); }
+
+    X64CpuState& Cpu() { return cpu_; }
+    const X64CpuState& Cpu() const { return cpu_; }
+    const std::vector<X64ImportCall>& ImportLog() const { return import_log_; }
+    uint64_t StepsExecuted() const { return steps_; }
+
+    // Windows x64 argument i (0-based) of the import being dispatched: 0..3 come from
+    // RCX/RDX/R8/R9, 4+ from [rsp + 8 + 32 + 8 * (i - 4)] (return address, then shadow space).
+    uint64_t Arg(int index) const;
+    // From a shim: end the run after this import with ExitRequested.
+    void RequestExit(uint64_t code) { exit_requested_ = true; exit_code_ = code; }
+
+    // Guest memory.
+    X64GuestMemory& Memory() { return mem_; }
+    bool MapRegion(uint64_t base, uint64_t size, const std::string& name) { return mem_.Map(base, size, name); }
+    bool ReadMem(uint64_t va, void* dst, size_t size) const { return mem_.Read(va, dst, size); }
+    bool WriteMem(uint64_t va, const void* src, size_t size) { return mem_.Write(va, src, size); }
+    bool ReadU32(uint64_t va, uint32_t& out) const { return mem_.Read(va, &out, 4); }
+    bool WriteU32(uint64_t va, uint32_t v) { return mem_.Write(va, &v, 4); }
+    bool ReadU64(uint64_t va, uint64_t& out) const { return mem_.Read(va, &out, 8); }
+    bool WriteU64(uint64_t va, uint64_t v) { return mem_.Write(va, &v, 8); }
+    std::string ReadCString(uint64_t va, size_t max_len = 512) const;
+    bool Push64(uint64_t v);
+    bool Pop64(uint64_t& out);
+
+private:
+    struct Trampoline {
+        std::string dll;      // lower case
+        std::string function; // "#<ordinal>" when by ordinal
+    };
+    struct Fault {
+        X64StopReason reason;
+        std::string message;
+    };
+    class Interp; // decoder + interpreter (x64_hybrid.cpp)
+    friend class Interp;
+
+    bool InitSystemSegments(uint64_t stack_size);
+    uint64_t NewTrampoline(const std::string& dll, const std::string& function);
+    const ImportHandler* FindHandler(const Trampoline& t) const;
+    // Dispatches the import whose trampoline is at cpu_.rip; false = stop (result filled in).
+    bool DispatchImport(X64RunResult& result);
+
+    X64GuestMemory mem_;
+    X64CpuState cpu_{};
+    std::string error_;
+    uint64_t image_base_ = 0;
+    uint64_t entry_point_ = 0;
+    uint64_t stack_top_ = 0;
+    std::vector<Trampoline> trampolines_;
+    std::unordered_map<std::string, uint64_t> trampoline_by_key_; // "dll!func" -> VA
+    std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
+    std::vector<X64ImportCall> import_log_;
+    uint64_t steps_ = 0;
+    uint64_t prev_rip_ = 0; // start of the last instruction executed
+    bool exit_requested_ = false;
+    uint64_t exit_code_ = 0;
+};
+
+} // namespace macky

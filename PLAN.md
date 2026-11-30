@@ -138,3 +138,7 @@ Se llena con el paso 4 de *Juego nuevo* (`AGENTS.md`). Una fila por componente, 
 | `render_core` (`d3d9.dll` / `IDirect3DDevice9` + `ID3DXFragmentLinker` / bytecode D3D9) | `sims2-mac` | [sims2-mac/docs/analisis.md](../sims2-mac/docs/analisis.md) |
 | `win32_shims` (`kernel32`, `user32`, `advapi32`, `shell32`, `gdi32`, `imm32`, `ole32`, `version`, `bcrypt`, `crypt32`, `ws2_32`, `iphlpapi`) | `sims2-mac` | [sims2-mac/docs/analisis.md](../sims2-mac/docs/analisis.md) |
 | `win32_shims` Audio y Video (`dsound`, `winmm`, `avifil32`, `msvfw32`, `vp6vfw`) | `sims2-mac` | [sims2-mac/docs/analisis.md](../sims2-mac/docs/analisis.md) |
+| `x86_recomp` x64 (PE32+ AMD64, VEX/AVX, `.pdata`/unwind, Fibras Windows, híbrido por `.text` cifrado) | `aomretold-mac` | [aomretold-mac/docs/analisis.md](../aomretold-mac/docs/analisis.md) |
+| `render_core` (`d3d12.dll` + `dxgi.dll` sobre Metal 4 + pipeline DXIL SM 6.2/6.5 → Metal Shader Converter) | `aomretold-mac` | [aomretold-mac/docs/analisis.md](../aomretold-mac/docs/analisis.md) |
+| `steam_bridge` dentro de `macky-core` (`steam_api64.dll` 12 funciones + Steam Input, y `steam_api.dll` para juegos x86) | `aomretold-mac`, `sims2-mac` | [aomretold-mac/docs/analisis.md](../aomretold-mac/docs/analisis.md) |
+| `win32_shims` x64 (`api-ms-win-core-*`, UCRT/MSVC/ConcRT, `advapi32` `CredEnumerateW` con filtro `prefijo*` / `CredWriteW` / `CredDeleteW` / `CredFree`, `winhttp`, `wininet`, `mfplat`) | `aomretold-mac` | [aomretold-mac/docs/analisis.md](../aomretold-mac/docs/analisis.md) |

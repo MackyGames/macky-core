@@ -75,6 +75,8 @@ add_library(macky_core STATIC
     src/win32_shims/dsound_coreaudio.cpp
     src/win32_shims/winmm.cpp
     src/x86_recomp/pe_loader.cpp
+    src/x64_recomp/pe64_loader.cpp
+    src/x64_recomp/x64_hybrid.cpp
     src/x86_recomp/x86_lifter.cpp
     src/x86_recomp/x86_hybrid.cpp
     src/x86_recomp/x86_shims_kernel.cpp
@@ -89,6 +91,8 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_kernel_misc.cpp
     src/x86_recomp/x86_shims_winmm_mmio.cpp
     src/x86_recomp/x86_shims_dxdiag.cpp
+    src/steam_bridge/steam_bridge.cpp
+    src/win32_shims/win32_cred.cpp
     "${LIFTED_RUNTIME_HEADER}"
 )
 
@@ -346,9 +350,61 @@ target_link_libraries(test_d3d9_gpu_vs_ref
 
 add_test(NAME d3d9_gpu_vs_ref COMMAND test_d3d9_gpu_vs_ref)
 
+add_executable(test_steam_bridge
+    tests/test_steam_bridge.cpp
+)
+
+target_link_libraries(test_steam_bridge
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME steam_bridge COMMAND test_steam_bridge)
+
+add_executable(test_pe64_loader
+    tests/test_pe64_loader.cpp
+)
+
+target_link_libraries(test_pe64_loader
+    PRIVATE
+        macky_core
+)
+
+# Uses assert(), like the tests in the -UNDEBUG loop below.
+target_compile_options(test_pe64_loader PRIVATE -UNDEBUG)
+
+add_test(NAME pe64_loader COMMAND test_pe64_loader)
+
+add_executable(test_x64_hybrid
+    tests/test_x64_hybrid.cpp
+)
+
+target_link_libraries(test_x64_hybrid
+    PRIVATE
+        macky_core
+)
+
+# Uses assert(), like the tests in the -UNDEBUG loop below.
+target_compile_options(test_x64_hybrid PRIVATE -UNDEBUG)
+
+add_test(NAME x64_hybrid COMMAND test_x64_hybrid)
+
+add_executable(test_win32_cred
+    tests/test_win32_cred.cpp
+)
+
+target_link_libraries(test_win32_cred
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_win32_cred PRIVATE -UNDEBUG)
+
+add_test(NAME win32_cred COMMAND test_win32_cred)
+
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 
