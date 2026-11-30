@@ -4,11 +4,13 @@
 #include "macky/win32_vfs.hpp"
 #include "macky/x86_hybrid.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -805,6 +807,166 @@ void TestVirtualAllocWholeWindowAndRelease() {
 }
 
 /**
+ * VirtualAlloc address space does not leak and reaches past 2 GB when Large Address Aware.
+ * Sims2EP9's general allocator (VirtualAlloc call at 0x1ec2dfb) reserves 16 MB segments, commits
+ * them 4 MB at a time inside the reservation (0x1ec2e5b, 0x1ed3a1d), decommits 2 MB spans
+ * (0x1ec7ad9) and releases by base. TheSims2.app ran out at 83 such segments (1.3 GB, all
+ * committed) + 363 MB of HeapAlloc blocks: real demand, not a leak, so the guest gets the rest of
+ * the 2 GB user space (low arena) and, LAA only, 1.25 GB above 0x81000000.
+ *  1. 200 x (MEM_RESERVE 16 MB -> MEM_COMMIT 4 MB inside -> MEM_DECOMMIT -> MEM_RELEASE)
+ *     = 3.2 GB: same base every cycle, recommitted pages read zero, and afterwards exactly as
+ *     many 16 MB reservations fit as in a fresh executor (zero leak).
+ *  2. LAA: more than 2 GB reserved and written at once, no block on PEB.ProcessHeap/HMODULEs/
+ *     trampolines/TEB (0x7D000000..0x81000000) nor at/above 0xD0000000 (return sentinels),
+ *     and a released upper block is PROT_NONE, unmapped for the interpreter, and zero when reused.
+ */
+namespace valloc_test {
+constexpr uint32_t kIatAlloc = 0x00403060u, kIatFree = 0x00403064u;
+constexpr uint32_t kCount = 0x00402000u, kFirst = 0x00402004u, kMismatch = 0x00402008u, kCommits = 0x0040200Cu,
+                   kStale = 0x00402010u, kCycles = 0x00402014u, kLast = 0x00402018u, kAgain = 0x0040201Cu,
+                   kAgainVal = 0x00402020u, kLastIdx = 0x00402024u, kTable = 0x00402400u; // 256 slots, still inside the main window
+constexpr uint32_t k16M = 0x01000000u, k4M = 0x00400000u;
+
+struct Asm {
+    std::vector<uint8_t> c;
+    void b(std::initializer_list<uint8_t> v) { c.insert(c.end(), v); }
+    void d(uint32_t v) { PushU32(c, v); }
+    void call_alloc(uint32_t type, uint32_t size) { b({0x6A, 0x04, 0x68}); d(type); b({0x68}); d(size); b({0x6A, 0x00, 0xFF, 0x15}); d(kIatAlloc); }
+    size_t jcc32(uint8_t op) { b({0x0F, op}); d(0); return c.size(); } // returns the end of the rel32
+    void patch_to_here(size_t end) { const uint32_t rel = static_cast<uint32_t>(c.size() - end); std::memcpy(&c[end - 4], &rel, 4); }
+    void jcc32_back(uint8_t op, size_t target) { b({0x0F, op}); d(static_cast<uint32_t>(static_cast<int32_t>(target) - static_cast<int32_t>(c.size() + 4))); }
+};
+
+void EmitCycles(Asm& a, uint32_t cycles) {
+    a.b({0xBF}); a.d(cycles);                              // mov edi, cycles
+    const size_t loop = a.c.size();
+    a.call_alloc(0x2000u, k16M);                           // VirtualAlloc(NULL, 16 MB, MEM_RESERVE)
+    a.b({0x89, 0xC6, 0x85, 0xC0});                         // mov esi, eax; test eax, eax
+    const size_t to_done = a.jcc32(0x84);                  // jz done
+    a.b({0x83, 0x3D}); a.d(kFirst); a.b({0x00, 0x75, 0x05}); // cmp dword [kFirst], 0; jnz +5
+    a.b({0xA3}); a.d(kFirst);                              // mov [kFirst], eax
+    a.b({0x3B, 0x05}); a.d(kFirst); a.b({0x74, 0x06});     // cmp eax, [kFirst]; jz +6
+    a.b({0xFF, 0x05}); a.d(kMismatch);                     // inc dword [kMismatch]
+    a.b({0x6A, 0x04, 0x68}); a.d(0x1000u); a.b({0x68}); a.d(k4M); // MEM_COMMIT, 4 MB
+    a.b({0x8D, 0x86}); a.d(k4M); a.b({0x50, 0xFF, 0x15}); a.d(kIatAlloc); // push esi + 4 MB; call [VirtualAlloc]
+    a.b({0x85, 0xC0, 0x74, 0x06, 0xFF, 0x05}); a.d(kCommits); // test eax, eax; jz +6; inc dword [kCommits]
+    a.b({0x8B, 0x8E}); a.d(k4M);                           // mov ecx, [esi + 4 MB]
+    a.b({0x0B, 0x8E}); a.d(2 * k4M - 4u);                  // or ecx, [esi + 8 MB - 4]
+    a.b({0x09, 0x0D}); a.d(kStale);                        // or [kStale], ecx
+    a.b({0xC7, 0x86}); a.d(k4M); a.d(0x5A5A5A5Au);         // dirty both ends of the commit
+    a.b({0xC7, 0x86}); a.d(2 * k4M - 4u); a.d(0x5A5A5A5Au);
+    a.b({0x68}); a.d(0x4000u); a.b({0x68}); a.d(k4M);      // MEM_DECOMMIT, 4 MB
+    a.b({0x8D, 0x86}); a.d(k4M); a.b({0x50, 0xFF, 0x15}); a.d(kIatFree); // push esi + 4 MB; call [VirtualFree]
+    a.b({0x68}); a.d(0x8000u); a.b({0x6A, 0x00, 0x56, 0xFF, 0x15}); a.d(kIatFree); // VirtualFree(esi, 0, MEM_RELEASE)
+    a.b({0xFF, 0x05}); a.d(kCycles);                       // inc dword [kCycles]
+    a.b({0x4F}); a.jcc32_back(0x85, loop);                 // dec edi; jnz loop
+    a.patch_to_here(to_done);
+}
+
+// Reserves + commits 16 MB blocks until VirtualAlloc fails (at most 256): table[i] = base,
+// [base] = 0xA5A5A5A5, last dword = i. Then releases the last block at or above release_from
+// (kLast, kLastIdx), reserves 16 MB again into kAgain (its first dword into kAgainVal) and
+// releases that too.
+void EmitFill(Asm& a, uint32_t release_from) {
+    a.b({0x31, 0xDB});                                     // xor ebx, ebx
+    const size_t loop = a.c.size();
+    a.call_alloc(0x3000u, k16M);
+    a.b({0x85, 0xC0});
+    const size_t to_done = a.jcc32(0x84);                  // jz done
+    a.b({0xC7, 0x00}); a.d(0xA5A5A5A5u);                   // mov dword [eax], 0xA5A5A5A5
+    a.b({0x89, 0x98}); a.d(k16M - 4u);                     // mov [eax + 16 MB - 4], ebx
+    a.b({0x89, 0x04, 0x9D}); a.d(kTable);                  // mov [ebx*4 + kTable], eax
+    a.b({0x43, 0x81, 0xFB}); a.d(256u);                    // inc ebx; cmp ebx, 256
+    a.jcc32_back(0x82, loop);                              // jb loop
+    a.patch_to_here(to_done);
+    a.b({0x89, 0x1D}); a.d(kCount);                        // mov [kCount], ebx
+    a.b({0x89, 0xD9});                                     // mov ecx, ebx
+    const size_t scan = a.c.size();                        // last block at or above `release_from`
+    a.b({0x49, 0x8B, 0x04, 0x8D}); a.d(kTable);            // dec ecx; mov eax, [ecx*4 + kTable]
+    a.b({0x3D}); a.d(release_from);                        // cmp eax, release_from
+    a.jcc32_back(0x82, scan);                              // jb scan
+    a.b({0x89, 0x0D}); a.d(kLastIdx);                      // mov [kLastIdx], ecx
+    a.b({0xA3}); a.d(kLast);                               // mov [kLast], eax
+    a.b({0x68}); a.d(0x8000u); a.b({0x6A, 0x00, 0x50, 0xFF, 0x15}); a.d(kIatFree); // VirtualFree(eax, 0, MEM_RELEASE)
+    a.call_alloc(0x2000u, k16M);
+    a.b({0xA3}); a.d(kAgain);                              // mov [kAgain], eax
+    a.b({0x8B, 0x08, 0x89, 0x0D}); a.d(kAgainVal);         // mov ecx, [eax]; mov [kAgainVal], ecx
+    a.b({0x68}); a.d(0x8000u); a.b({0x6A, 0x00, 0x50, 0xFF, 0x15}); a.d(kIatFree); // VirtualFree(eax, 0, MEM_RELEASE)
+}
+
+struct Run {
+    std::unique_ptr<macky::X86HybridExecutor> exec;
+    uint32_t rd(uint32_t va) const { uint32_t v = 0; assert(exec->ReadGuestU32(va, v)); return v; }
+};
+
+Run RunProgram(uint32_t cycles, bool laa) {
+    Asm a;
+    if (cycles) EmitCycles(a, cycles);
+    EmitFill(a, laa ? 0x81000000u : 0u);
+    a.b({0x31, 0xC0, 0xC3});                               // xor eax, eax; ret
+    static std::vector<std::unique_ptr<macky::PeImage>> images; // the executor keeps a pointer to its PE
+    images.push_back(std::make_unique<macky::PeImage>());
+    assert(images.back()->LoadFromBytes(BuildImportPe32(a.c, {"VirtualAlloc", "VirtualFree"})));
+    Run r{std::make_unique<macky::X86HybridExecutor>()};
+    r.exec->SetLargeAddressAware(laa);
+    assert(r.exec->LoadPe(*images.back(), 0x70000000u)); // TheSims2.app's window
+    assert(r.exec->LargeAddressAware() == laa);
+    auto res = r.exec->RunFromEntry(2000000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] valloc arenas: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    return r;
+}
+} // namespace valloc_test
+
+void TestVirtualAllocNoLeakAndLargeAddressAware() {
+    using namespace valloc_test;
+    const Run fresh = RunProgram(0, false);
+    const uint32_t fresh_count = fresh.rd(kCount);
+
+    const Run cyc = RunProgram(200, false);
+    assert(cyc.rd(kCycles) == 200u && cyc.rd(kCommits) == 200u);
+    assert(cyc.rd(kMismatch) == 0u); // the same 16 MB comes back every cycle
+    assert(cyc.rd(kStale) == 0u);    // decommitted + released pages read zero when committed again
+    assert(cyc.rd(kCount) == fresh_count); // 3.2 GB of cycles leaked nothing
+
+    // Without LAA: the whole 2 GB user space up to the arena end, never above it.
+    assert(static_cast<uint64_t>(fresh_count) * k16M > 0x70000000ull); // more than the old 1.75 GB window
+    for (uint32_t i = 0; i < fresh_count; ++i) assert(fresh.rd(kTable + 4u * i) + k16M <= macky::X86HybridExecutor::kLowArenaEnd);
+
+    const Run laa = RunProgram(0, true);
+    const uint32_t n = laa.rd(kCount);
+    assert(n < 256u && static_cast<uint64_t>(n) * k16M > 0x80000000ull); // > 2 GB at once
+    std::vector<uint32_t> bases;
+    uint32_t upper = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t base = laa.rd(kTable + 4u * i);
+        const uint64_t end = static_cast<uint64_t>(base) + k16M;
+        assert(base != 0u && (base & 0xFFFFu) == 0u);
+        assert(end <= 0x7D000000u || base >= 0x81000000u); // PEB.ProcessHeap, HMODULEs, trampolines, TEB
+        assert(end <= 0xD0000000u);                        // return sentinels 0xDEAD0000 / 0xDEAE0000+
+        if (base >= 0x81000000u) ++upper;
+        if (i != laa.rd(kLastIdx)) { // still mapped: written by the guest, read back by the host
+            assert(laa.rd(base) == 0xA5A5A5A5u && laa.rd(base + k16M - 4u) == i);
+            assert(laa.exec->TranslateGuestPtr(base + k16M - 4u, 4) != nullptr);
+        }
+        bases.push_back(base);
+    }
+    std::sort(bases.begin(), bases.end());
+    for (size_t i = 1; i < bases.size(); ++i) assert(static_cast<uint64_t>(bases[i - 1]) + k16M <= bases[i]); // no overlap
+    assert(upper > 0u);
+    const uint32_t last = laa.rd(kLast);
+    const uint32_t last_idx = laa.rd(kLastIdx);
+    assert(last >= 0x81000000u && last_idx < n && last == laa.rd(kTable + 4u * last_idx));
+    // Arenas before the bump heap (0x38000000..0x6FE00000), which HeapAlloc needs for itself.
+    for (uint32_t i = 0; i < last_idx; ++i) { const uint32_t b = laa.rd(kTable + 4u * i); assert(b < 0x38000000u || b >= 0x70000000u); }
+    assert(laa.rd(kAgain) == last);     // the released range is handed out again
+    assert(laa.rd(kAgainVal) == 0u);    // and reads zero
+    assert(!laa.exec->IsGuestRangeMapped(last, 4)); // released twice: unmapped (PROT_NONE) for interpreter and lifted code
+    std::cout << "[test_x86_hybrid] VirtualAlloc: 200 x reserve/commit/decommit/release 16 MB, zero leak (" << fresh_count
+              << " x 16 MB); LAA " << n << " x 16 MB (" << upper << " above 0x81000000) OK.\n";
+}
+
+/**
  * D3D9 hardware cursor -> host_cursor. IDirect3DDevice9::SetCursorProperties hands an A8R8G8B8
  * surface (bytes B,G,R,A) that must reach the host as RGBA with the hotspot clamped inside it;
  * IDirect3DDevice9::ShowCursor(TRUE) shows it even while USER32 ShowCursor keeps its counter at -1
@@ -877,6 +1039,72 @@ void TestD3d9CursorToHost() {
     macky::PublishD3DCursorVisibility(false);
     std::cout << "[test_x86_hybrid] D3D9 cursor: BGRA->RGBA, hotspot clamp, layering with USER32 OK.\n";
 }
+
+/**
+ * LoadLibrary by name (docs/directx-arquitectura.md, point 4): a DLL macky-core does not provide
+ * gives NULL + ERROR_MOD_NOT_FOUND (126), as on Windows, so tarzan-mac falls back from
+ * glide2x.dll. Known modules give a non-NULL handle whatever the case, path or ".dll" suffix,
+ * distinct per module and the same for every spelling; the exe's own name is ImageBase.
+ */
+void TestLoadLibraryByName() {
+    constexpr uint32_t kOut = 0x00402000u, kIatLoad = 0x00403060u, kIatErr = 0x00403064u, kIatLoadW = 0x00403068u;
+    constexpr uint32_t kStr = 0x00402100u; // strings, 0x20 bytes apart
+    const char* names[] = {"glide2x.dll", "ddraw.dll", "C:\\WINDOWS\\system32\\DDRAW.DLL", "DDraw", "d3d9.dll",
+                           "Glide3x", "api-ms-win-crt-runtime-l1-1-0.dll", "Sims2EP9.EXE"};
+    constexpr uint32_t kNames = sizeof(names) / sizeof(names[0]);
+    std::vector<uint8_t> code;
+    auto u32 = [&](uint32_t v) { PushU32(code, v); };
+    for (uint32_t i = 0; i < kNames; ++i) {
+        PushU8(code, 0x68); u32(kStr + i * 0x20u);              // push name
+        PushU8(code, 0xFF); PushU8(code, 0x15); u32(kIatLoad);  // call [LoadLibraryA]
+        PushU8(code, 0xA3); u32(kOut + i * 8u);                 // mov [out+8i], eax
+        PushU8(code, 0xFF); PushU8(code, 0x15); u32(kIatErr);   // call [GetLastError]
+        PushU8(code, 0xA3); u32(kOut + i * 8u + 4u);            // mov [out+8i+4], eax
+    }
+    // LoadLibraryW(L"GLIDE2X") and LoadLibraryW(L"dsound.dll")
+    PushU8(code, 0x68); u32(kStr + 0x200u);
+    PushU8(code, 0xFF); PushU8(code, 0x15); u32(kIatLoadW);
+    PushU8(code, 0xA3); u32(kOut + 0x80u);
+    PushU8(code, 0x68); u32(kStr + 0x240u);
+    PushU8(code, 0xFF); PushU8(code, 0x15); u32(kIatLoadW);
+    PushU8(code, 0xA3); u32(kOut + 0x84u);
+    PushU8(code, 0x31); PushU8(code, 0xC0); PushU8(code, 0xC3); // xor eax, eax; ret
+
+    auto pe_bytes = BuildImportPe32(code, {"LoadLibraryA", "GetLastError", "LoadLibraryW"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(pe_bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    for (uint32_t i = 0; i < kNames; ++i) {
+        assert(exec.WriteGuestBytes(kStr + i * 0x20u, names[i], std::strlen(names[i]) + 1));
+    }
+    auto put_wide = [&](uint32_t va, const char* s) {
+        for (size_t i = 0;; ++i) {
+            const uint16_t ch = static_cast<uint8_t>(s[i]);
+            assert(exec.WriteGuestBytes(va + static_cast<uint32_t>(i * 2), &ch, 2));
+            if (!ch) break;
+        }
+    };
+    put_wide(kStr + 0x200u, "GLIDE2X");
+    put_wide(kStr + 0x240u, "dsound.dll");
+    macky::SetLastError(0u);
+    auto res = exec.RunFromEntry(100000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] LoadLibrary: " << res.error << "\n";
+    assert(res.halted_cleanly); // stack balanced across every stdcall LoadLibrary
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    auto handle = [&](uint32_t i) { return rd(kOut + i * 8u); };
+    auto error = [&](uint32_t i) { return rd(kOut + i * 8u + 4u); };
+    assert(handle(0) == 0u && error(0) == 126u);                  // glide2x.dll: ERROR_MOD_NOT_FOUND
+    assert(handle(1) != 0u);                                      // ddraw.dll
+    assert(handle(2) == handle(1) && handle(3) == handle(1));     // path, case and suffix ignored
+    assert(handle(4) != 0u && handle(4) != handle(1));            // d3d9: its own module
+    assert(handle(5) == 0u && error(5) == 126u);                  // Glide3x
+    assert(handle(6) != 0u);                                      // API set
+    assert(handle(7) == 0x00400000u);                             // the exe itself: ImageBase
+    assert(rd(kOut + 0x80u) == 0u);                               // LoadLibraryW(L"GLIDE2X")
+    assert(rd(kOut + 0x84u) != 0u && rd(kOut + 0x84u) != handle(1)); // LoadLibraryW(L"dsound.dll")
+    std::cout << "[test_x86_hybrid] LoadLibrary: glide2x -> NULL + 126, ddraw/d3d9/dsound distinct handles OK.\n";
+}
 } // namespace
 
 int main() {
@@ -894,6 +1122,8 @@ int main() {
     TestSaveFileMutations();
     TestUnlimitedSteps();
     TestVirtualAllocWholeWindowAndRelease();
+    TestVirtualAllocNoLeakAndLargeAddressAware();
+    TestLoadLibraryByName();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;

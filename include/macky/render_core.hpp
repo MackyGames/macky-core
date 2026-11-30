@@ -102,7 +102,8 @@ struct GpuTextureStage {
 };
 
 struct GpuDrawDesc {
-    uint64_t target = 0; // CreateRenderTarget handle
+    uint64_t target = 0;        // CreateRenderTarget handle
+    uint64_t depth_stencil = 0; // CreateDepthStencil handle; 0 = the target's own depth-stencil
     GpuPrimitive primitive = GpuPrimitive::Triangles;
     GpuVertexAttribute attrs[kGpuAttrCount];
     GpuVertexStream streams[kGpuMaxStreams];
@@ -127,6 +128,12 @@ struct GpuDrawDesc {
     uint32_t cull = 1;           // D3DCULL
     bool depth_test = false, depth_write = false;
     uint32_t depth_func = 4;     // D3DCMPFUNC
+    // D3DRS_STENCIL*: funcs are D3DCMPFUNC, ops D3DSTENCILOP. The plain set applies to clockwise
+    // (front) faces; with two_sided_stencil the ccw_* set applies to counter-clockwise faces.
+    bool stencil_enable = false, two_sided_stencil = false;
+    uint32_t stencil_func = 8, stencil_fail = 1, stencil_zfail = 1, stencil_pass = 1;
+    uint32_t ccw_stencil_func = 8, ccw_stencil_fail = 1, ccw_stencil_zfail = 1, ccw_stencil_pass = 1;
+    uint32_t stencil_ref = 0, stencil_mask = 0xFFFFFFFFu, stencil_write_mask = 0xFFFFFFFFu;
     bool blend = false, separate_alpha = false;
     uint32_t src_blend = 2, dst_blend = 1, blend_op = 1;
     uint32_t src_blend_alpha = 2, dst_blend_alpha = 1, blend_op_alpha = 1;
@@ -194,13 +201,21 @@ public:
     void UpdateBuffer(uint64_t handle, const void* data, size_t bytes);
     void DestroyBuffer(uint64_t handle);
 
-    // BGRA8 colour + Depth32Float target, cleared to opaque black / depth 1. The handle is
-    // also a texture handle (sampling the colour, e.g. for render-to-texture).
+    // BGRA8 colour target with its own Depth32Float_Stencil8 depth-stencil, cleared to opaque
+    // black / depth 1 / stencil 0. The handle is also a texture handle (sampling the colour,
+    // e.g. for render-to-texture).
     uint64_t CreateRenderTarget(uint32_t width, uint32_t height);
     void DestroyRenderTarget(uint64_t handle);
-    // D3D9 Clear: flags D3DCLEAR_TARGET (1) / ZBUFFER (2); rects (left, top, right, bottom)
-    // in pixels, none = whole target. Colour is 0xAARRGGBB.
-    void ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects, uint32_t rect_count);
+    // Standalone Depth32Float_Stencil8 surface (D3D9 depth-stencil surface), cleared to depth 1 /
+    // stencil 0. Draws and clears that name it share it between render targets; it must be at
+    // least as large as the target it is used with.
+    uint64_t CreateDepthStencil(uint32_t width, uint32_t height);
+    void DestroyDepthStencil(uint64_t handle);
+    // D3D9 Clear: flags D3DCLEAR_TARGET (1) / ZBUFFER (2) / STENCIL (4); rects (left, top,
+    // right, bottom) in pixels, none = whole target. Colour is 0xAARRGGBB; depth and stencil go
+    // to `depth_stencil` (0 = the target's own).
+    void ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects, uint32_t rect_count,
+                           uint32_t stencil = 0, uint64_t depth_stencil = 0);
     // D3D9 shader bytecode (the CreateVertexShader / CreatePixelShader tokens) translated to
     // MSL and compiled once per unique bytecode (shared handle). 0 = it cannot run on the GPU
     // (logged once per bytecode): draws that use it fall back.
@@ -217,10 +232,11 @@ public:
     GpuShaderCacheStats ShaderCacheStats() const;
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);
-    // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB; depth optional).
-    bool ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth);
-    // Replaces the target contents (depth optional).
-    bool WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth);
+    // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB; depth optional,
+    // read from `depth_stencil`, 0 = the target's own).
+    bool ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth, uint64_t depth_stencil = 0);
+    // Replaces the target contents (depth optional, written to `depth_stencil`; stencil kept).
+    bool WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth, uint64_t depth_stencil = 0);
     // Submits the pending work without waiting (end of a frame).
     void Flush();
 

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <string>
 #include <map>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -129,13 +131,49 @@ struct Res {
     uint64_t gen = 1; // bumped whenever `host` changes: GPU copies re-upload when stale
 };
 
+// D3DRENDERSTATETYPE goes up to 209 (D3DRS_BLENDOPALPHA), so a flat array covers every valid
+// state; `set` keeps "never written" apart from "written 0" (RsOr falls back to its default,
+// GetRenderState answers 0). A game that passes an index >= 256 still round-trips via `high`.
+struct RenderStates {
+    std::array<uint32_t, 256> v{};
+    std::bitset<256> set;
+    std::unordered_map<uint32_t, uint32_t> high;
+
+    bool Find(uint32_t state, uint32_t& out) const {
+        if (state < 256) {
+            if (!set[state]) return false;
+            out = v[state];
+            return true;
+        }
+        auto it = high.find(state);
+        if (it == high.end()) return false;
+        out = it->second;
+        return true;
+    }
+    void Set(uint32_t state, uint32_t value) {
+        if (state < 256) { v[state] = value; set[state] = true; }
+        else high[state] = value;
+    }
+    uint32_t Or(uint32_t state, uint32_t def) const {
+        uint32_t out = def;
+        return Find(state, out) ? out : def;
+    }
+    // Copies one state from `src` (presence included: unset in src leaves it unset here).
+    void CopyFrom(const RenderStates& src, uint32_t state) {
+        if (state < 256) { v[state] = src.v[state]; set[state] = src.set[state]; return; }
+        auto it = src.high.find(state);
+        if (it == src.high.end()) high.erase(state);
+        else high[state] = it->second;
+    }
+};
+
 struct DeviceState {
     uint32_t self = 0;
     GuestD3d9DeviceInit init;
     uint32_t backbuffer = 0, depth_surface = 0, swapchain = 0;
     uint32_t render_targets[4]{};
     uint32_t depth_stencil = 0;
-    std::unordered_map<uint32_t, uint32_t> render_states;
+    RenderStates render_states;
     std::map<uint32_t, std::array<float, 16>> transforms;
     uint32_t viewport[6]{};
     uint8_t material[68]{};
@@ -157,9 +195,56 @@ struct DeviceState {
     uint32_t vs_b[16]{}, ps_b[16]{};
     uint32_t sw_vp = 0, cur_palette = 0, cursor_visible = 0, npatch = 0;
     bool in_scene = false;
-    bool recording_stateblock = false;
     uint64_t frames = 0, draws = 0;
 };
+
+// Which states a state block holds. D3DSBT_ALL / PIXELSTATE / VERTEXSTATE fill it at creation;
+// a recorded block (BeginStateBlock..EndStateBlock) holds exactly the states set while recording.
+struct StateMask {
+    std::bitset<256> rs;
+    std::set<uint32_t> rs_high; // render state indices >= 256
+    std::array<std::bitset<33>, 8> tss;
+    std::array<std::bitset<14>, 16> sampler;
+    std::bitset<16> textures, streams, stream_freq;
+    bool indices = false;
+    bool vertex_format = false; // vdecl + fvf + which one is active (SetFVF replaces the declaration)
+    bool vs = false, ps = false;
+    std::bitset<256> vs_f;
+    std::bitset<224> ps_f;
+    std::bitset<16> vs_i, vs_b, ps_i, ps_b;
+    std::set<uint32_t> transforms, lights, light_enable;
+    std::bitset<6> clip_planes;
+    bool viewport = false, scissor = false, material = false;
+
+    void Merge(const StateMask& o) {
+        rs |= o.rs; rs_high.insert(o.rs_high.begin(), o.rs_high.end());
+        for (size_t i = 0; i < tss.size(); ++i) tss[i] |= o.tss[i];
+        for (size_t i = 0; i < sampler.size(); ++i) sampler[i] |= o.sampler[i];
+        textures |= o.textures; streams |= o.streams; stream_freq |= o.stream_freq;
+        indices |= o.indices; vertex_format |= o.vertex_format; vs |= o.vs; ps |= o.ps;
+        vs_f |= o.vs_f; ps_f |= o.ps_f; vs_i |= o.vs_i; vs_b |= o.vs_b; ps_i |= o.ps_i; ps_b |= o.ps_b;
+        transforms.insert(o.transforms.begin(), o.transforms.end());
+        lights.insert(o.lights.begin(), o.lights.end());
+        light_enable.insert(o.light_enable.begin(), o.light_enable.end());
+        clip_planes |= o.clip_planes;
+        viewport |= o.viewport; scissor |= o.scissor; material |= o.material;
+    }
+};
+
+// IDirect3DStateBlock9: the masked states and their saved values (only masked fields are meaningful).
+struct StateBlockData {
+    StateMask mask;
+    DeviceState snap;
+};
+
+// Why a draw left the Metal path this frame (P0.5: fallbacks must be visible, not silent).
+enum class FallbackReason : uint32_t {
+    Wireframe, PointList, StagesGt4, TexcoordGt3, ShaderFail, Non2dTex, Other, Count
+};
+constexpr const char* kFallbackNames[] = {"wireframe", "pointlist", "stages_gt_4",
+                                          "texcoord_gt_3", "shader_fail", "non2d_tex", "other"};
+static_assert(sizeof(kFallbackNames) / sizeof(kFallbackNames[0]) == static_cast<size_t>(FallbackReason::Count),
+              "one name per FallbackReason");
 
 struct Bridge {
     X86HybridExecutor* exec = nullptr;
@@ -194,7 +279,10 @@ struct Bridge {
     // Each GPU target keeps `targets[surface]` as its CPU mirror; the flags say which side is newer.
     struct GpuTex { uint64_t handle = 0, gen = 0; uint32_t w = 0, h = 0; GpuTextureFormat fmt = GpuTextureFormat::BGRA8; };
     struct GpuBuf { uint64_t handle = 0, gen = 0; size_t size = 0; };
-    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false; };
+    // cpu_depth: the reference rasterizer wrote the mirror's depth since the last upload (only
+    // then SyncToGpu uploads it: a shared depth-stencil must not be reset by another target).
+    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false, cpu_depth = false; };
+    struct GpuDepth { uint64_t handle = 0; uint32_t w = 0, h = 0; }; // depth-stencil surface (D32F_S8)
     struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0; }; // handle 0: not translatable
     std::unique_ptr<MetalBackend> gpu;
     bool dump_gpu = false;  // MACKY_DUMP_GPU: dump frames come from the GPU instead of the reference rasterizer
@@ -202,9 +290,23 @@ struct Bridge {
     std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture object -> level 0
     std::unordered_map<uint32_t, GpuBuf> gpu_buffers;   // vertex / index buffer object
     std::unordered_map<uint32_t, GpuTarget> gpu_targets; // render target surface
+    std::unordered_map<uint32_t, GpuDepth> gpu_depths;   // depth-stencil surface, shared by every target drawn with it
     std::unordered_map<uint32_t, GpuShader> gpu_shaders; // vertex / pixel shader object
     std::unordered_set<uint32_t> cpu_frame_targets;      // fell back this frame: CPU until Present
     uint64_t gpu_draws = 0, cpu_draws = 0, gpu_fallbacks = 0;
+    // P0.5: per-frame counts by reason (reset in PresentFrame) and draws nothing drew at all.
+    std::array<uint32_t, static_cast<size_t>(FallbackReason::Count)> fallback_counts{};
+    uint32_t dropped_draws = 0;
+    uint32_t fallback_frames_logged = 0, last_fallback_mask = 0;
+    void CountFallback(FallbackReason r) { ++fallback_counts[static_cast<size_t>(r)]; }
+
+    // State blocks by guest object, and the block BeginStateBlock is recording into (null: none).
+    std::unordered_map<uint32_t, StateBlockData> state_blocks;
+    std::unique_ptr<StateBlockData> recording;
+    // Where a state setter writes: while recording, D3D9 stores the call in the block and leaves
+    // the device untouched until Apply; otherwise the device itself.
+    DeviceState& W() { return recording ? recording->snap : dev; }
+    StateMask* Rec() { return recording ? &recording->mask : nullptr; }
 
     void ReleaseGpu(uint32_t obj) {
         targets.erase(obj);
@@ -212,6 +314,7 @@ struct Bridge {
         if (auto it = gpu_textures.find(obj); it != gpu_textures.end()) { gpu->DestroyTexture2D(it->second.handle); gpu_textures.erase(it); }
         if (auto it = gpu_buffers.find(obj); it != gpu_buffers.end()) { gpu->DestroyBuffer(it->second.handle); gpu_buffers.erase(it); }
         if (auto it = gpu_targets.find(obj); it != gpu_targets.end()) { gpu->DestroyRenderTarget(it->second.handle); gpu_targets.erase(it); }
+        if (auto it = gpu_depths.find(obj); it != gpu_depths.end()) { gpu->DestroyDepthStencil(it->second.handle); gpu_depths.erase(it); }
         gpu_shaders.erase(obj); // the backend keeps the compiled bytecode (shared by identical shaders)
         cpu_frame_targets.erase(obj);
     }
@@ -282,6 +385,7 @@ struct Bridge {
             if (c) { ReleaseGpu(c); res.erase(c); }
         }
         ReleaseGpu(obj);
+        state_blocks.erase(obj);
         vram_used -= std::min(vram_used, r->vram_bytes);
         if (r->container == 0) {
             for (size_t i = 0; i < r->mem.size(); ++i) FreeMem(r->mem[i], SubresourceBytes(*r, static_cast<uint32_t>(i)));
@@ -788,16 +892,40 @@ void BuildQueryVtable(const std::shared_ptr<Bridge>& b) {
     b->vtables[Kind::Query] = BuildTable(*b->exec, "IDirect3DQuery9", s);
 }
 
+uint32_t StateBlockCapture(Bridge& b, uint32_t obj);
+uint32_t StateBlockApply(Bridge& b, uint32_t obj);
+
 void BuildStateBlockVtable(const std::shared_ptr<Bridge>& b) {
     std::vector<Handler> s(6);
     FillSmallSlots(s, b);
-    s[4] = Ret(1, kOk); // Capture
-    s[5] = Ret(1, kOk); // Apply
+    s[4] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return StateBlockCapture(*b, a[0]); });
+    s[5] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return StateBlockApply(*b, a[0]); });
     b->vtables[Kind::StateBlock] = BuildTable(*b->exec, "IDirect3DStateBlock9", s);
 }
 
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
 void SyncToCpu(Bridge& b, uint32_t surface);
+
+// P0.5: one compact stderr line for a frame that had fallbacks or dropped draws, then the
+// counters restart. To keep a 60 Hz log readable it prints the first 16 such frames, any frame
+// whose set of reasons changed, and every 300th frame; the counts always cover this frame only.
+void ReportFallbacks(Bridge& b) {
+    uint32_t mask = 0;
+    for (size_t i = 0; i < b.fallback_counts.size(); ++i) if (b.fallback_counts[i]) mask |= 1u << i;
+    if (mask == 0 && b.dropped_draws == 0) return;
+    if (b.fallback_frames_logged < 16 || mask != b.last_fallback_mask || (b.dev.frames % 300) == 0) {
+        ++b.fallback_frames_logged;
+        char line[320];
+        int n = std::snprintf(line, sizeof(line), "[x86 D3D9 fallbacks] frame %llu:", static_cast<unsigned long long>(b.dev.frames));
+        for (size_t i = 0; i < b.fallback_counts.size() && n > 0 && static_cast<size_t>(n) < sizeof(line); ++i)
+            if (b.fallback_counts[i]) n += std::snprintf(line + n, sizeof(line) - n, " %s=%u", kFallbackNames[i], b.fallback_counts[i]);
+        if (n > 0 && static_cast<size_t>(n) < sizeof(line)) std::snprintf(line + n, sizeof(line) - n, " dropped=%u", b.dropped_draws);
+        std::fprintf(stderr, "%s\n", line);
+    }
+    b.last_fallback_mask = mask;
+    b.fallback_counts.fill(0u);
+    b.dropped_draws = 0;
+}
 
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
@@ -833,6 +961,7 @@ uint32_t PresentFrame(Bridge& b) {
                      static_cast<unsigned long long>(b.gpu_draws), static_cast<unsigned long long>(b.cpu_draws),
                      static_cast<unsigned long long>(b.gpu_fallbacks), static_cast<double>(b.exec->PeekVirtualMicros()) / 1e6);
     }
+    ReportFallbacks(b);
     b.dev.draws = 0;
     b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
     // Virtual vsync. D3DPRESENT_PARAMETERS.PresentationInterval (pp[13]): DEFAULT (0) and ONE
@@ -895,6 +1024,124 @@ std::array<float, 16>& Transform(DeviceState& d, uint32_t state) {
     auto it = d.transforms.find(state);
     if (it == d.transforms.end()) it = d.transforms.emplace(state, Identity()).first;
     return it->second;
+}
+
+// ---- State blocks
+//
+// Which states D3DSBT_PIXELSTATE and D3DSBT_VERTEXSTATE hold: the lists of "State Blocks Save
+// and Restore State (Direct3D 9)" (MSDN), as Wine enumerates them in dlls/wined3d/stateblock.c
+// (pixel_states_render / _texture / _sampler, vertex_states_*). Textures, streams, indices,
+// transforms, viewport, scissor, material and clip planes belong to D3DSBT_ALL only.
+constexpr uint32_t kSbtAll = 1u, kSbtPixelState = 2u, kSbtVertexState = 3u;
+constexpr uint8_t kPixelRenderStates[] = {
+    7, 8, 9, 14, 15, 16, 19, 20, 23, 24, 25, 26, 27, 36, 37, 38, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+    128, 129, 130, 131, 132, 133, 134, 135, 168, 171, 174, 175, 176, 185, 186, 187, 188, 189, 190,
+    191, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209};
+constexpr uint8_t kVertexRenderStates[] = {
+    9, 22, 28, 29, 34, 35, 36, 37, 38, 48, 136, 137, 139, 140, 141, 142, 143, 145, 146, 147, 148, 151,
+    152, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 166, 167, 170, 172, 173, 177, 178, 180, 181,
+    182, 183, 184};
+// D3DTEXTURESTAGESTATETYPE: color/alpha ops and args, bump env, TEXCOORDINDEX, TEXTURETRANSFORMFLAGS,
+// COLORARG0, ALPHAARG0, RESULTARG, CONSTANT.
+constexpr uint8_t kPixelTss[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 22, 23, 24, 26, 27, 28, 32};
+constexpr uint8_t kVertexTss[] = {11, 24};
+// D3DSAMPLERSTATETYPE: ADDRESSU..ELEMENTINDEX are pixel state, DMAPOFFSET (13) vertex state.
+constexpr uint32_t kPixelSamplerFirst = 1, kPixelSamplerLast = 12, kVertexSampler = 13;
+
+StateMask MaskForType(const DeviceState& d, uint32_t type) {
+    StateMask m;
+    const bool all = type == kSbtAll, pixel = all || type == kSbtPixelState, vertex = all || type == kSbtVertexState;
+    if (all) {
+        m.rs.set();
+        for (const auto& kv : d.render_states.high) m.rs_high.insert(kv.first);
+        for (auto& t : m.tss) t.set();
+        for (auto& smp : m.sampler) smp.set();
+        m.textures.set(); m.streams.set(); m.stream_freq.set();
+        m.indices = m.viewport = m.scissor = m.material = true;
+        m.clip_planes.set();
+        for (uint32_t t : {2u, 3u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u}) m.transforms.insert(t); // VIEW, PROJECTION, TEXTURE0..7
+        for (uint32_t t = 256; t < 512; ++t) m.transforms.insert(t);                             // WORLDMATRIX(0..255)
+        for (const auto& kv : d.transforms) m.transforms.insert(kv.first);
+    }
+    if (pixel) {
+        for (uint8_t rs : kPixelRenderStates) m.rs.set(rs);
+        for (auto& t : m.tss) for (uint8_t i : kPixelTss) t.set(i);
+        for (auto& smp : m.sampler) for (uint32_t i = kPixelSamplerFirst; i <= kPixelSamplerLast; ++i) smp.set(i);
+        m.ps = true;
+        m.ps_f.set(); m.ps_i.set(); m.ps_b.set();
+    }
+    if (vertex) {
+        for (uint8_t rs : kVertexRenderStates) m.rs.set(rs);
+        for (auto& t : m.tss) for (uint8_t i : kVertexTss) t.set(i);
+        for (auto& smp : m.sampler) smp.set(kVertexSampler);
+        m.vs = m.vertex_format = true;
+        m.vs_f.set(); m.vs_i.set(); m.vs_b.set();
+        for (const auto& kv : d.lights) m.lights.insert(kv.first);
+        for (const auto& kv : d.light_enable) m.light_enable.insert(kv.first);
+    }
+    return m;
+}
+
+// Copies the states in `m` from `src` to `dst` (Capture: device -> block; Apply: block -> device).
+void CopyMasked(const StateMask& m, const DeviceState& src, DeviceState& dst) {
+    for (uint32_t i = 0; i < 256; ++i) if (m.rs[i]) dst.render_states.CopyFrom(src.render_states, i);
+    for (uint32_t i : m.rs_high) dst.render_states.CopyFrom(src.render_states, i);
+    for (size_t st = 0; st < m.tss.size(); ++st)
+        for (size_t i = 0; i < m.tss[st].size(); ++i) if (m.tss[st][i]) dst.tss[st][i] = src.tss[st][i];
+    for (size_t smp = 0; smp < m.sampler.size(); ++smp)
+        for (size_t i = 0; i < m.sampler[smp].size(); ++i) if (m.sampler[smp][i]) dst.sampler[smp][i] = src.sampler[smp][i];
+    for (size_t i = 0; i < 16; ++i) {
+        if (m.textures[i]) dst.textures[i] = src.textures[i];
+        if (m.streams[i]) std::memcpy(dst.streams[i], src.streams[i], sizeof(dst.streams[i]));
+        if (m.stream_freq[i]) dst.stream_freq[i] = src.stream_freq[i];
+        if (m.vs_i[i]) std::memcpy(dst.vs_i[i], src.vs_i[i], sizeof(dst.vs_i[i]));
+        if (m.ps_i[i]) std::memcpy(dst.ps_i[i], src.ps_i[i], sizeof(dst.ps_i[i]));
+        if (m.vs_b[i]) dst.vs_b[i] = src.vs_b[i];
+        if (m.ps_b[i]) dst.ps_b[i] = src.ps_b[i];
+    }
+    if (m.indices) dst.indices = src.indices;
+    if (m.vertex_format) { dst.vdecl = src.vdecl; dst.fvf = src.fvf; dst.use_fvf = src.use_fvf; }
+    if (m.vs) dst.vs = src.vs;
+    if (m.ps) dst.ps = src.ps;
+    for (size_t r = 0; r < m.vs_f.size(); ++r) if (m.vs_f[r]) std::memcpy(&dst.vs_f[r * 4], &src.vs_f[r * 4], 16);
+    for (size_t r = 0; r < m.ps_f.size(); ++r) if (m.ps_f[r]) std::memcpy(&dst.ps_f[r * 4], &src.ps_f[r * 4], 16);
+    for (uint32_t t : m.transforms) { // an unset transform is the identity
+        auto it = src.transforms.find(t);
+        if (it != src.transforms.end()) dst.transforms[t] = it->second;
+        else dst.transforms.erase(t);
+    }
+    for (uint32_t l : m.lights) {
+        auto it = src.lights.find(l);
+        if (it != src.lights.end()) dst.lights[l] = it->second;
+        else dst.lights.erase(l);
+    }
+    for (uint32_t l : m.light_enable) {
+        auto it = src.light_enable.find(l);
+        if (it != src.light_enable.end()) dst.light_enable[l] = it->second;
+        else dst.light_enable.erase(l);
+    }
+    for (size_t i = 0; i < 6; ++i) if (m.clip_planes[i]) dst.clip_planes[i] = src.clip_planes[i];
+    if (m.viewport) std::memcpy(dst.viewport, src.viewport, sizeof(dst.viewport));
+    if (m.scissor) std::memcpy(dst.scissor, src.scissor, sizeof(dst.scissor));
+    if (m.material) std::memcpy(dst.material, src.material, sizeof(dst.material));
+}
+
+// IDirect3DStateBlock9::Capture: refreshes the block's states from the device. D3D9 refuses it
+// while a block is being recorded (D3DERR_INVALIDCALL, as Wine's d3d9_stateblock_Capture).
+uint32_t StateBlockCapture(Bridge& b, uint32_t obj) {
+    auto it = b.state_blocks.find(obj);
+    if (it == b.state_blocks.end() || b.recording) return kInvalidCall;
+    CopyMasked(it->second.mask, b.dev, it->second.snap);
+    return kOk;
+}
+
+// IDirect3DStateBlock9::Apply: sets the block's states on the device (recorded too while recording).
+uint32_t StateBlockApply(Bridge& b, uint32_t obj) {
+    auto it = b.state_blocks.find(obj);
+    if (it == b.state_blocks.end()) return kInvalidCall;
+    CopyMasked(it->second.mask, it->second.snap, b.W());
+    if (StateMask* rec = b.Rec()) rec->Merge(it->second.mask);
+    return kOk;
 }
 
 // Shader bytecode ends with the D3DSIO_END token (0x0000FFFF).
@@ -1046,15 +1293,14 @@ void WriteBackTarget(Bridge& b, uint32_t surface, const softraster::Target& t) {
 // Draws are translated once into a GpuDrawDesc and recorded on Metal offscreen targets every
 // frame: fixed function, and vertex / pixel shaders translated to MSL (D3D9ShaderTranslator,
 // compiled once per bytecode). The reference rasterizer still draws what the GPU path cannot
-// express (shaders that do not translate, stencil, wireframe, points) on capture frames, and every draw of a
+// express (shaders that do not translate, wireframe, points) on capture frames, and every draw of a
 // MACKY_DUMP_FRAMES frame (unless MACKY_DUMP_GPU). Pixels move between both sides only when a
 // side that is behind needs them (ReadRenderTarget / WriteRenderTarget).
 
 uint32_t VerticesFor(uint32_t prim_type, uint32_t prims);
 
 uint32_t RsOr(const DeviceState& d, uint32_t state, uint32_t def) {
-    auto it = d.render_states.find(state);
-    return it == d.render_states.end() ? def : it->second;
+    return d.render_states.Or(state, def);
 }
 
 // GPU target for a render target surface; created (with the CPU contents) on first use.
@@ -1087,15 +1333,39 @@ Bridge::GpuTarget* GpuTargetFor(Bridge& b, uint32_t surface) {
     return &b.gpu_targets.emplace(surface, g).first->second;
 }
 
+// GPU depth-stencil of a depth-stencil surface (CreateDepthStencilSurface or the auto
+// depth-stencil), created on first use. 0 = no surface / no GPU. Every render target drawn
+// with the same surface uses this one resource, so they occlude each other.
+uint64_t GpuDepthFor(Bridge& b, uint32_t surface) {
+    Res* r = surface ? b.Find(surface) : nullptr;
+    if (!b.gpu || !r || !r->width || !r->height) return 0;
+    auto it = b.gpu_depths.find(surface);
+    if (it != b.gpu_depths.end() && (it->second.w != r->width || it->second.h != r->height)) { // Reset resized it
+        b.gpu->DestroyDepthStencil(it->second.handle);
+        b.gpu_depths.erase(it);
+        it = b.gpu_depths.end();
+    }
+    if (it != b.gpu_depths.end()) return it->second.handle;
+    Bridge::GpuDepth g;
+    g.handle = b.gpu->CreateDepthStencil(r->width, r->height);
+    if (!g.handle) return 0;
+    g.w = r->width;
+    g.h = r->height;
+    b.gpu_depths.emplace(surface, g);
+    return g.handle;
+}
+
 // GPU target brought up to date with the CPU mirror (before a GPU draw / clear / sample).
 Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface) {
     Bridge::GpuTarget* g = GpuTargetFor(b, surface);
     if (!g || !g->cpu_newer) return g;
     softraster::Target& t = TargetFor(b, surface);
     if (t.color.size() != static_cast<size_t>(g->w) * g->h) return nullptr;
-    const bool depth = t.depth.size() == t.color.size();
-    if (!b.gpu->WriteRenderTarget(g->handle, t.color.data(), depth ? t.depth.data() : nullptr)) return nullptr;
+    const bool depth = g->cpu_depth && t.depth.size() == t.color.size();
+    if (!b.gpu->WriteRenderTarget(g->handle, t.color.data(), depth ? t.depth.data() : nullptr, GpuDepthFor(b, b.dev.depth_stencil)))
+        return nullptr;
     g->cpu_newer = false;
+    g->cpu_depth = false;
     return g;
 }
 
@@ -1106,7 +1376,8 @@ void SyncToCpu(Bridge& b, uint32_t surface) {
     softraster::Target& t = TargetFor(b, surface);
     if (t.color.size() != static_cast<size_t>(it->second.w) * it->second.h) return;
     const bool depth = t.depth.size() == t.color.size();
-    if (!b.gpu->ReadRenderTarget(it->second.handle, t.color.data(), depth ? t.depth.data() : nullptr)) return;
+    if (!b.gpu->ReadRenderTarget(it->second.handle, t.color.data(), depth ? t.depth.data() : nullptr, GpuDepthFor(b, b.dev.depth_stencil)))
+        return;
     it->second.gpu_newer = false;
     WriteBackTarget(b, surface, t);
 }
@@ -1115,6 +1386,7 @@ void MarkCpuWrite(Bridge& b, uint32_t surface) {
     auto it = b.gpu_targets.find(surface);
     if (it == b.gpu_targets.end()) return;
     it->second.cpu_newer = true;
+    it->second.cpu_depth = true;
     it->second.gpu_newer = false;
 }
 
@@ -1310,7 +1582,6 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
             smp.mag_filter = d.sampler[s][5]; smp.min_filter = d.sampler[s][6];
         }
     }
-    if (RsOr(d, 52, 0)) return "stencil";                 // D3DRS_STENCILENABLE
     if (RsOr(d, 8, 3) != 3) return "fill mode";           // D3DRS_FILLMODE != SOLID
     const uint32_t type = a[1];
     switch (type) {
@@ -1462,6 +1733,15 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     g.depth_test = RsOr(d, 7, 0) != 0 && d.depth_stencil != 0;
     g.depth_write = RsOr(d, 14, 1) != 0;
     g.depth_func = RsOr(d, 23, 4);
+    // Stencil needs a depth-stencil surface bound (like ZENABLE); Metal draws it directly.
+    g.stencil_enable = RsOr(d, 52, 0) != 0 && d.depth_stencil != 0;  // D3DRS_STENCILENABLE
+    g.stencil_fail = RsOr(d, 53, 1); g.stencil_zfail = RsOr(d, 54, 1); g.stencil_pass = RsOr(d, 55, 1);
+    g.stencil_func = RsOr(d, 56, 8);
+    g.stencil_ref = RsOr(d, 57, 0);
+    g.stencil_mask = RsOr(d, 58, 0xFFFFFFFFu); g.stencil_write_mask = RsOr(d, 59, 0xFFFFFFFFu);
+    g.two_sided_stencil = RsOr(d, 185, 0) != 0;                       // D3DRS_TWOSIDEDSTENCILMODE
+    g.ccw_stencil_fail = RsOr(d, 186, 1); g.ccw_stencil_zfail = RsOr(d, 187, 1);
+    g.ccw_stencil_pass = RsOr(d, 188, 1); g.ccw_stencil_func = RsOr(d, 189, 8);
     g.blend = RsOr(d, 27, 0) != 0;
     g.src_blend = RsOr(d, 19, 2); g.dst_blend = RsOr(d, 20, 1); g.blend_op = RsOr(d, 171, 1);
     g.separate_alpha = RsOr(d, 206, 0) != 0;
@@ -1475,6 +1755,24 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     return nullptr;
 }
 
+// Groups BuildGpuDraw's reasons for the per-frame fallback report.
+FallbackReason ClassifyFallback(const char* why) {
+    if (!std::strcmp(why, "fill mode")) return FallbackReason::Wireframe;
+    if (!std::strcmp(why, "points")) return FallbackReason::PointList;
+    if (!std::strcmp(why, "more than 4 texture stages")) return FallbackReason::StagesGt4;
+    if (!std::strcmp(why, "texcoord index > 3")) return FallbackReason::TexcoordGt3;
+    if (!std::strcmp(why, "vertex shader not translatable") || !std::strcmp(why, "pixel shader not translatable"))
+        return FallbackReason::ShaderFail;
+    return FallbackReason::Other;
+}
+
+// A bound cube / volume texture: the GPU path samples only 2D textures (GpuTextureFor gives 0),
+// so the draw runs untextured. Not a fallback, but it must show up in the report.
+bool BindsNon2dTexture(Bridge& b, uint32_t tex_obj) {
+    const Res* tex = tex_obj ? b.Find(tex_obj) : nullptr;
+    return tex && tex->kind != Kind::Texture;
+}
+
 // Records the draw on the GPU; false = the caller falls back to the reference rasterizer.
 bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
     const uint32_t rt = b.dev.render_targets[0];
@@ -1484,16 +1782,27 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
     const char* why = BuildGpuDraw(b, kind, a, g, keep, fan);
     if (!why) {
         Bridge::GpuTarget* t = SyncToGpu(b, rt);
+        g.depth_stencil = GpuDepthFor(b, b.dev.depth_stencil);
         if (!t) {
             why = "render target";
+        } else if (b.dev.depth_stencil && !g.depth_stencil) {
+            why = "depth stencil";
         } else {
             g.target = t->handle;
-            for (uint32_t s = 0; s < g.stage_count; ++s) g.stages[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+            bool non2d = false;
+            for (uint32_t s = 0; s < g.stage_count; ++s) {
+                g.stages[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+                non2d |= BindsNon2dTexture(b, b.dev.textures[s]);
+            }
             if (g.pixel_shader) {
                 const uint32_t mask = b.gpu_shaders[b.dev.ps].sampler_mask;
-                for (uint32_t s = 0; s < kGpuMaxSamplers; ++s)
-                    if (mask & (1u << s)) g.samplers[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+                for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
+                    if (!(mask & (1u << s))) continue;
+                    g.samplers[s].texture = GpuTextureFor(b, b.dev.textures[s]);
+                    non2d |= BindsNon2dTexture(b, b.dev.textures[s]);
+                }
             }
+            if (non2d) b.CountFallback(FallbackReason::Non2dTex);
             if (g.count == 0) return true;
             if (b.gpu->Draw(g)) {
                 t->gpu_newer = true;
@@ -1510,6 +1819,7 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
                      static_cast<unsigned long long>(b.dev.frames + 1));
     }
     ++b.gpu_fallbacks;
+    b.CountFallback(ClassifyFallback(why));
     return false;
 }
 
@@ -1613,8 +1923,7 @@ void CaptureDraw(Bridge& b, int kind, const uint32_t* a) {
     static const bool no_atest = std::getenv("MACKY_CAPTURE_NOATEST") != nullptr;
     c.render_state = [&d](uint32_t st) {
         if (no_atest && st == 15) return 0u;
-        auto it = d.render_states.find(st);
-        return it == d.render_states.end() ? 0u : it->second;
+        return d.render_states.Or(st, 0u);
     };
     for (int st = 0; st < 8; ++st) std::memcpy(c.tss[st], d.tss[st].data(), sizeof(c.tss[st]));
     for (int st = 0; st < 16; ++st) std::memcpy(c.sampler[st], d.sampler[st].data(), sizeof(c.sampler[st]));
@@ -1714,10 +2023,13 @@ void DeviceClear(Bridge& b, const uint32_t* a) {
                            rects[2] >= static_cast<int32_t>(r->width) && rects[3] >= static_cast<int32_t>(r->height);
         Bridge::GpuTarget* g = GpuTargetFor(b, rt);
         // A whole-target clear of colour and depth replaces everything: no need to upload the CPU side first.
-        if (g && whole && (a[3] & 3u) == 3u) g->cpu_newer = false;
+        if (g && whole && (a[3] & 3u) == 3u) g->cpu_newer = g->cpu_depth = false;
         g = SyncToGpu(b, rt);
-        if (g) {
-            b.gpu->ClearRenderTarget(g->handle, a[3], a[4], z, rects.data(), static_cast<uint32_t>(rects.size() / 4));
+        const uint64_t ds = GpuDepthFor(b, b.dev.depth_stencil);
+        if (g && (ds || !b.dev.depth_stencil)) {
+            // ZBUFFER / STENCIL clear the bound depth-stencil surface (none bound: nothing to clear).
+            const uint32_t flags = ds ? (a[3] & 7u) : (a[3] & 1u);
+            if (flags) b.gpu->ClearRenderTarget(g->handle, flags, a[4], z, rects.data(), static_cast<uint32_t>(rects.size() / 4), a[6], ds);
             g->gpu_newer = true;
             return;
         }
@@ -1734,12 +2046,14 @@ void DeviceDraw(Bridge& b, int kind, const uint32_t* a) {
     if (a[1] == 1u) { // D3DPT_POINTLIST: neither path draws points yet (open), so no CPU fallback either
         static bool logged = false;
         if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] point lists are not drawn yet\n"); }
+        b.CountFallback(FallbackReason::PointList);
+        ++b.dropped_draws;
         return;
     }
     if (GpuOwnsTarget(b, rt)) {
         if (GpuDraw(b, kind, a)) return;
         // Nothing observes this frame: skip it, as the reference rasterizer path always did.
-        if (!b.capturing) return;
+        if (!b.capturing) { ++b.dropped_draws; return; }
         // From here to Present this target is drawn by the reference rasterizer (one readback).
         b.cpu_frame_targets.insert(rt);
     }
@@ -2010,6 +2324,17 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[37] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetRenderTarget(Index, pRenderTarget)
         if (a[1] >= 4 || (a[1] == 0 && !a[2])) return kInvalidCall;
         b->dev.render_targets[a[1]] = a[2];
+        // "Setting a new render target will cause the viewport to be set to the full size of the
+        // new render target" (IDirect3DDevice9::SetRenderTarget, MSDN): only for index 0.
+        if (a[1] == 0) {
+            if (const Res* rt = b->Find(a[2])) {
+                const float min_z = 0.0f, max_z = 1.0f;
+                b->dev.viewport[0] = 0u; b->dev.viewport[1] = 0u;
+                b->dev.viewport[2] = rt->width; b->dev.viewport[3] = rt->height;
+                std::memcpy(&b->dev.viewport[4], &min_z, 4);
+                std::memcpy(&b->dev.viewport[5], &max_z, 4);
+            }
+        }
         return kOk;
     });
     s[38] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetRenderTarget(Index, pp)
@@ -2041,7 +2366,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[44] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // SetTransform(State, pMatrix)
         if (!a[2]) return kInvalidCall;
-        e.ReadGuestBytes(a[2], Transform(b->dev, a[1]).data(), 64);
+        e.ReadGuestBytes(a[2], Transform(b->W(), a[1]).data(), 64);
+        if (StateMask* m = b->Rec()) m->transforms.insert(a[1]);
         return kOk;
     });
     s[45] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetTransform(State, pMatrix)
@@ -2053,21 +2379,35 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (!a[2]) return kInvalidCall;
         std::array<float, 16> rhs{};
         e.ReadGuestBytes(a[2], rhs.data(), 64);
-        auto& m = Transform(b->dev, a[1]);
+        // While recording, the left operand is the matrix already recorded, else the device's.
+        StateMask* rec = b->Rec();
+        const std::array<float, 16> m = (rec && !rec->transforms.count(a[1])) ? Transform(b->dev, a[1]) : Transform(b->W(), a[1]);
         std::array<float, 16> out{};
         for (int r = 0; r < 4; ++r)
             for (int c = 0; c < 4; ++c)
                 for (int k = 0; k < 4; ++k) out[r * 4 + c] += m[r * 4 + k] * rhs[k * 4 + c];
-        m = out;
+        Transform(b->W(), a[1]) = out;
+        if (rec) rec->transforms.insert(a[1]);
         return kOk;
     });
-    s[47] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.ReadGuestBytes(a[1], b->dev.viewport, 24); return kOk; });
+    s[47] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[1]) return kOk;
+        e.ReadGuestBytes(a[1], b->W().viewport, 24);
+        if (StateMask* m = b->Rec()) m->viewport = true;
+        return kOk;
+    });
     s[48] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestBytes(a[1], b->dev.viewport, 24); return kOk; });
-    s[49] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.ReadGuestBytes(a[1], b->dev.material, 68); return kOk; });
+    s[49] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[1]) return kOk;
+        e.ReadGuestBytes(a[1], b->W().material, 68);
+        if (StateMask* m = b->Rec()) m->material = true;
+        return kOk;
+    });
     s[50] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestBytes(a[1], b->dev.material, 68); return kOk; });
     s[51] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // SetLight(Index, pLight)
         if (!a[2]) return kInvalidCall;
-        e.ReadGuestBytes(a[2], b->dev.lights[a[1]].data(), 104);
+        e.ReadGuestBytes(a[2], b->W().lights[a[1]].data(), 104);
+        if (StateMask* m = b->Rec()) m->lights.insert(a[1]);
         return kOk;
     });
     s[52] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -2077,8 +2417,13 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[53] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
-        b->dev.lights[a[1]]; // enabling an unset light creates the default light
-        b->dev.light_enable[a[1]] = a[2] ? 1u : 0u;
+        DeviceState& d = b->W();
+        if (!d.lights.count(a[1])) { // enabling an unset light creates the default light
+            d.lights[a[1]];
+            if (StateMask* m = b->Rec()) m->lights.insert(a[1]);
+        }
+        d.light_enable[a[1]] = a[2] ? 1u : 0u;
+        if (StateMask* m = b->Rec()) m->light_enable.insert(a[1]);
         return kOk;
     });
     s[54] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -2089,7 +2434,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[55] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (a[1] >= 6 || !a[2]) return kInvalidCall;
-        e.ReadGuestBytes(a[2], b->dev.clip_planes[a[1]].data(), 16);
+        e.ReadGuestBytes(a[2], b->W().clip_planes[a[1]].data(), 16);
+        if (StateMask* m = b->Rec()) m->clip_planes.set(a[1]);
         return kOk;
     });
     s[56] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -2097,30 +2443,41 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         e.WriteGuestBytes(a[2], b->dev.clip_planes[a[1]].data(), 16);
         return kOk;
     });
-    s[57] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.render_states[a[1]] = a[2]; return kOk; });
-    s[58] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
+    s[57] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetRenderState(State, Value)
+        b->W().render_states.Set(a[1], a[2]);
+        if (StateMask* m = b->Rec()) { if (a[1] < 256) m->rs.set(a[1]); else m->rs_high.insert(a[1]); }
+        return kOk;
+    });
+    s[58] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetRenderState(State, pValue)
         if (!a[2]) return kInvalidCall;
-        auto it = b->dev.render_states.find(a[1]);
-        e.WriteGuestU32(a[2], it == b->dev.render_states.end() ? 0u : it->second);
+        e.WriteGuestU32(a[2], b->dev.render_states.Or(a[1], 0u));
         return kOk;
     });
     s[59] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // CreateStateBlock(Type, pp)
-        if (!a[2]) return kInvalidCall;
+        if (!a[2] || b->recording || a[1] < kSbtAll || a[1] > kSbtVertexState) return kInvalidCall;
         const uint32_t obj = b->NewObject(Kind::StateBlock, Res{});
         e.WriteGuestU32(a[2], obj);
-        return obj ? kOk : kOutOfVideoMemory;
-    });
-    s[60] = Method(1, [b](X86HybridExecutor&, const uint32_t*) {
-        if (b->dev.recording_stateblock) return kInvalidCall;
-        b->dev.recording_stateblock = true;
+        if (!obj) return kOutOfVideoMemory;
+        StateBlockData& sb = b->state_blocks[obj];
+        sb.mask = MaskForType(b->dev, a[1]);
+        CopyMasked(sb.mask, b->dev, sb.snap); // the block starts with the current state
         return kOk;
     });
-    s[61] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
-        if (!b->dev.recording_stateblock || !a[1]) return kInvalidCall;
-        b->dev.recording_stateblock = false;
+    s[60] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { // BeginStateBlock
+        if (b->recording) return kInvalidCall;
+        b->recording = std::make_unique<StateBlockData>();
+        // Fields a recorded call touches only partly (vdecl vs FVF) keep the device's values.
+        b->recording->snap = b->dev;
+        return kOk;
+    });
+    s[61] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // EndStateBlock(ppSB)
+        if (!b->recording || !a[1]) return kInvalidCall;
+        std::unique_ptr<StateBlockData> rec = std::move(b->recording);
         const uint32_t obj = b->NewObject(Kind::StateBlock, Res{});
         e.WriteGuestU32(a[1], obj);
-        return obj ? kOk : kOutOfVideoMemory;
+        if (!obj) return kOutOfVideoMemory;
+        b->state_blocks[obj] = std::move(*rec);
+        return kOk;
     });
     s[62] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.ReadGuestBytes(a[1], b->dev.clip_status, 8); return kOk; });
     s[63] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestBytes(a[1], b->dev.clip_status, 8); return kOk; });
@@ -2133,7 +2490,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[65] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetTexture(Stage, pTexture)
         const uint32_t stage = (a[1] >= 257u) ? (a[1] - 257u) : a[1]; // D3DVERTEXTEXTURESAMPLER0..3
-        if (stage < 16) b->dev.textures[stage] = a[2];
+        if (stage < 16) {
+            b->W().textures[stage] = a[2];
+            if (StateMask* m = b->Rec()) m->textures.set(stage);
+        }
         return kOk;
     });
     s[66] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -2142,7 +2502,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[67] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
-        if (a[1] < 8 && a[2] < 33) b->dev.tss[a[1]][a[2]] = a[3];
+        if (a[1] < 8 && a[2] < 33) {
+            b->W().tss[a[1]][a[2]] = a[3];
+            if (StateMask* m = b->Rec()) m->tss[a[1]].set(a[2]);
+        }
         return kOk;
     });
     s[68] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -2153,7 +2516,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[69] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
         const uint32_t smp = (a[1] >= 257u) ? (a[1] - 257u + 12u) : a[1];
-        if (smp < 16 && a[2] < 14) b->dev.sampler[smp][a[2]] = a[3];
+        if (smp < 16 && a[2] < 14) {
+            b->W().sampler[smp][a[2]] = a[3];
+            if (StateMask* m = b->Rec()) m->sampler[smp].set(a[2]);
+        }
         return kOk;
     });
     s[70] = Method(2, [](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestU32(a[1], 1u); return kOk; });
@@ -2166,7 +2532,12 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[73] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.cur_palette = a[1]; return kOk; });
     s[74] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestU32(a[1], b->dev.cur_palette); return kOk; });
-    s[75] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.ReadGuestBytes(a[1], b->dev.scissor, 16); return kOk; });
+    s[75] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[1]) return kOk;
+        e.ReadGuestBytes(a[1], b->W().scissor, 16);
+        if (StateMask* m = b->Rec()) m->scissor = true;
+        return kOk;
+    });
     s[76] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestBytes(a[1], b->dev.scissor, 16); return kOk; });
     s[77] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.sw_vp = a[1]; return kOk; });
     s[78] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { return b->dev.sw_vp; });
@@ -2218,14 +2589,22 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         e.WriteGuestU32(a[2], obj);
         return obj ? kOk : kOutOfVideoMemory;
     });
-    s[87] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.vdecl = a[1]; b->dev.use_fvf = false; return kOk; });
+    s[87] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        b->W().vdecl = a[1]; b->W().use_fvf = false;
+        if (StateMask* m = b->Rec()) m->vertex_format = true;
+        return kOk;
+    });
     s[88] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kInvalidCall;
         e.WriteGuestU32(a[1], b->dev.vdecl);
         if (b->dev.vdecl) b->AddRef(b->dev.vdecl);
         return kOk;
     });
-    s[89] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.fvf = a[1]; b->dev.use_fvf = true; return kOk; });
+    s[89] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        b->W().fvf = a[1]; b->W().use_fvf = true;
+        if (StateMask* m = b->Rec()) m->vertex_format = true;
+        return kOk;
+    });
     s[90] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestU32(a[1], b->dev.fvf); return kOk; });
     // 91/106: CreateVertexShader / CreatePixelShader(pFunction, pp)
     for (size_t idx : {size_t{91}, size_t{106}}) {
@@ -2238,14 +2617,22 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             return obj ? kOk : kOutOfVideoMemory;
         });
     }
-    s[92] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.vs = a[1]; return kOk; });
+    s[92] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        b->W().vs = a[1];
+        if (StateMask* m = b->Rec()) m->vs = true;
+        return kOk;
+    });
     s[93] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kInvalidCall;
         e.WriteGuestU32(a[1], b->dev.vs);
         if (b->dev.vs) b->AddRef(b->dev.vs);
         return kOk;
     });
-    s[107] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.ps = a[1]; return kOk; });
+    s[107] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        b->W().ps = a[1];
+        if (StateMask* m = b->Rec()) m->ps = true;
+        return kOk;
+    });
     s[108] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kInvalidCall;
         e.WriteGuestU32(a[1], b->dev.ps);
@@ -2255,32 +2642,41 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     // Shader constants: Set/Get(StartRegister, pData, Count). F = float4, I = int4, B = BOOL.
     auto const_f = [b](bool vs, bool set) {
         return Method(4, [b, vs, set](X86HybridExecutor& e, const uint32_t* a) {
-            std::vector<float>& bank = vs ? b->dev.vs_f : b->dev.ps_f;
+            DeviceState& d = set ? b->W() : b->dev;
+            std::vector<float>& bank = vs ? d.vs_f : d.ps_f;
             const uint32_t regs = static_cast<uint32_t>(bank.size() / 4);
             if (!a[2] || a[1] >= regs) return kInvalidCall;
             const uint32_t n = std::min(a[3], regs - a[1]);
             if (set) e.ReadGuestBytes(a[2], bank.data() + a[1] * 4, n * 16u);
             else e.WriteGuestBytes(a[2], bank.data() + a[1] * 4, n * 16u);
+            if (StateMask* m = set ? b->Rec() : nullptr)
+                for (uint32_t r = a[1]; r < a[1] + n; ++r) { if (vs) m->vs_f.set(r); else m->ps_f.set(r); }
             return kOk;
         });
     };
     auto const_i = [b](bool vs, bool set) {
         return Method(4, [b, vs, set](X86HybridExecutor& e, const uint32_t* a) {
-            int32_t (*bank)[4] = vs ? b->dev.vs_i : b->dev.ps_i;
+            DeviceState& d = set ? b->W() : b->dev;
+            int32_t (*bank)[4] = vs ? d.vs_i : d.ps_i;
             if (!a[2] || a[1] >= 16) return kInvalidCall;
             const uint32_t n = std::min(a[3], 16u - a[1]);
             if (set) e.ReadGuestBytes(a[2], bank[a[1]], n * 16u);
             else e.WriteGuestBytes(a[2], bank[a[1]], n * 16u);
+            if (StateMask* m = set ? b->Rec() : nullptr)
+                for (uint32_t r = a[1]; r < a[1] + n; ++r) { if (vs) m->vs_i.set(r); else m->ps_i.set(r); }
             return kOk;
         });
     };
     auto const_b = [b](bool vs, bool set) {
         return Method(4, [b, vs, set](X86HybridExecutor& e, const uint32_t* a) {
-            uint32_t* bank = vs ? b->dev.vs_b : b->dev.ps_b;
+            DeviceState& d = set ? b->W() : b->dev;
+            uint32_t* bank = vs ? d.vs_b : d.ps_b;
             if (!a[2] || a[1] >= 16) return kInvalidCall;
             const uint32_t n = std::min(a[3], 16u - a[1]);
             if (set) e.ReadGuestBytes(a[2], bank + a[1], n * 4u);
             else e.WriteGuestBytes(a[2], bank + a[1], n * 4u);
+            if (StateMask* m = set ? b->Rec() : nullptr)
+                for (uint32_t r = a[1]; r < a[1] + n; ++r) { if (vs) m->vs_b.set(r); else m->ps_b.set(r); }
             return kOk;
         });
     };
@@ -2292,7 +2688,9 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[113] = const_b(false, true); s[114] = const_b(false, false);
     s[100] = Method(5, [b](X86HybridExecutor&, const uint32_t* a) { // SetStreamSource(Stream, pData, Offset, Stride)
         if (a[1] >= 16) return kInvalidCall;
-        b->dev.streams[a[1]][0] = a[2]; b->dev.streams[a[1]][1] = a[3]; b->dev.streams[a[1]][2] = a[4];
+        DeviceState& d = b->W();
+        d.streams[a[1]][0] = a[2]; d.streams[a[1]][1] = a[3]; d.streams[a[1]][2] = a[4];
+        if (StateMask* m = b->Rec()) m->streams.set(a[1]);
         return kOk;
     });
     s[101] = Method(5, [b](X86HybridExecutor& e, const uint32_t* a) { // GetStreamSource(Stream, ppData, pOffset, pStride)
@@ -2303,13 +2701,23 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (a[4]) e.WriteGuestU32(a[4], b->dev.streams[a[1]][2]);
         return kOk;
     });
-    s[102] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { if (a[1] < 16) b->dev.stream_freq[a[1]] = a[2]; return kOk; });
+    s[102] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
+        if (a[1] < 16) {
+            b->W().stream_freq[a[1]] = a[2];
+            if (StateMask* m = b->Rec()) m->stream_freq.set(a[1]);
+        }
+        return kOk;
+    });
     s[103] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (a[1] >= 16 || !a[2]) return kInvalidCall;
         e.WriteGuestU32(a[2], b->dev.stream_freq[a[1]] ? b->dev.stream_freq[a[1]] : 1u);
         return kOk;
     });
-    s[104] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.indices = a[1]; return kOk; });
+    s[104] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        b->W().indices = a[1];
+        if (StateMask* m = b->Rec()) m->indices = true;
+        return kOk;
+    });
     s[105] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kInvalidCall;
         e.WriteGuestU32(a[1], b->dev.indices);
@@ -2389,20 +2797,20 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
         t[26] = t[27] = t[28] = 1u; // COLORARG0, ALPHAARG0, RESULTARG = CURRENT
     }
     for (auto& smp : b->dev.sampler) { smp.fill(0u); smp[1] = smp[2] = smp[3] = 1u; smp[5] = smp[6] = 1u; } // WRAP, POINT
-    b->dev.render_states[7] = 1u;    // D3DRS_ZENABLE (auto depth)
-    b->dev.render_states[14] = 1u;   // ZWRITEENABLE
-    b->dev.render_states[22] = 3u;   // CULLMODE = CCW
-    b->dev.render_states[23] = 4u;   // ZFUNC = LESSEQUAL
-    b->dev.render_states[8] = 3u;    // FILLMODE = SOLID
-    b->dev.render_states[9] = 2u;    // SHADEMODE = GOURAUD
-    b->dev.render_states[19] = 2u;   // SRCBLEND = ONE
-    b->dev.render_states[20] = 1u;   // DESTBLEND = ZERO
-    b->dev.render_states[137] = 1u;  // LIGHTING
-    b->dev.render_states[168] = 0x0000000Fu; // COLORWRITEENABLE
-    b->dev.render_states[25] = 8u;   // ALPHAFUNC = ALWAYS
-    b->dev.render_states[171] = 1u;  // BLENDOP = ADD
-    b->dev.render_states[60] = 0xFFFFFFFFu;  // TEXTUREFACTOR
-    b->dev.render_states[193] = 0xFFFFFFFFu; // BLENDFACTOR
+    b->dev.render_states.Set(7, 1u);    // D3DRS_ZENABLE (auto depth)
+    b->dev.render_states.Set(14, 1u);   // ZWRITEENABLE
+    b->dev.render_states.Set(22, 3u);   // CULLMODE = CCW
+    b->dev.render_states.Set(23, 4u);   // ZFUNC = LESSEQUAL
+    b->dev.render_states.Set(8, 3u);    // FILLMODE = SOLID
+    b->dev.render_states.Set(9, 2u);    // SHADEMODE = GOURAUD
+    b->dev.render_states.Set(19, 2u);   // SRCBLEND = ONE
+    b->dev.render_states.Set(20, 1u);   // DESTBLEND = ZERO
+    b->dev.render_states.Set(137, 1u);  // LIGHTING
+    b->dev.render_states.Set(168, 0x0000000Fu); // COLORWRITEENABLE
+    b->dev.render_states.Set(25, 8u);   // ALPHAFUNC = ALWAYS
+    b->dev.render_states.Set(171, 1u);  // BLENDOP = ADD
+    b->dev.render_states.Set(60, 0xFFFFFFFFu);  // TEXTUREFACTOR
+    b->dev.render_states.Set(193, 0xFFFFFFFFu); // BLENDFACTOR
     if (const char* every = std::getenv("MACKY_DUMP_FRAMES")) {
         b->dump_every = std::max<uint64_t>(1, std::strtoull(every, nullptr, 0));
         const char* dir = std::getenv("MACKY_DUMP_DIR");

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <sys/stat.h>
 #include <unordered_map>
@@ -90,6 +91,68 @@ std::vector<uint16_t> Utf8ToUtf16(const std::string& s) {
     }
     return out;
 }
+
+// ---- Module handles for LoadLibrary / GetModuleHandle ----------------------------------------
+// Windows resolves a module name without its path and with ".dll" appended when there is no
+// extension; the comparison ignores case. Returns the bare lowercase name without ".dll"
+// ("C:\\Windows\\System32\\DDRAW.DLL" -> "ddraw"). A trailing '.' means "no extension".
+std::string NormalizeModuleName(std::string name) {
+    const size_t slash = name.find_last_of("\\/");
+    if (slash != std::string::npos) name.erase(0, slash + 1);
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".dll") == 0) name.erase(name.size() - 4);
+    return name;
+}
+
+// System DLLs macky-core answers for (shims registered by function name). The index fixes the
+// synthetic HMODULE: kSystemModuleBase + index * 64 KB, so kernel32 keeps the old 0x7E000000.
+// Anything not here, not imported by the exe and not the exe itself does not exist: LoadLibrary
+// gives NULL + ERROR_MOD_NOT_FOUND, as Windows does for a missing DLL (tarzan-mac probes
+// glide2x.dll and must fall back to Direct3D/DirectDraw instead of calling a dead trampoline).
+// nvcpl stays: sims2-mac loads NVCPL.dll and calls NvCplGetDataInt through its shim.
+constexpr uint32_t kSystemModuleBase = 0x7E000000u;
+constexpr uint32_t kSystemModuleStride = 0x00010000u;
+constexpr uint32_t kSystemModuleSlots = 0x100u; // up to the trampoline range at 0x7F000000
+const char* const kKnownSystemModules[] = {
+    "kernel32", "kernelbase", "ntdll", "user32", "gdi32", "advapi32", "shell32", "shlwapi",
+    "ole32", "oleaut32", "comctl32", "comdlg32", "imm32", "version", "winmm", "msacm32",
+    "dsound", "d3d9", "d3d8", "ddraw", "dinput", "dinput8", "dxgi", "opengl32", "glu32",
+    "ws2_32", "wsock32", "iphlpapi", "wininet", "bcrypt", "crypt32", "rpcrt4", "secur32",
+    "setupapi", "avifil32", "msvfw32", "psapi", "dbghelp", "msvcrt", "ucrtbase", "uxtheme",
+    "dwmapi", "powrprof", "winspool.drv", "nvcpl",
+};
+constexpr size_t kKnownSystemModuleCount = sizeof(kKnownSystemModules) / sizeof(kKnownSystemModules[0]);
+static_assert(kKnownSystemModuleCount < kSystemModuleSlots, "synthetic HMODULE range overflow");
+
+// Synthetic handle for a normalized system module name, 0 if it is not one.
+uint32_t KnownSystemModuleHandle(const std::string& base) {
+    if (base.empty()) return 0u;
+    for (size_t i = 0; i < kKnownSystemModuleCount; ++i) {
+        if (base == kKnownSystemModules[i]) return kSystemModuleBase + static_cast<uint32_t>(i) * kSystemModuleStride;
+    }
+    // API sets (api-ms-win-crt-runtime-l1-1-0, ...) forward to ucrtbase/kernelbase.
+    if (base.rfind("api-ms-win-", 0) == 0 || base.rfind("ext-ms-win-", 0) == 0) {
+        return KnownSystemModuleHandle(base.find("-crt-") != std::string::npos ? "ucrtbase" : "kernelbase");
+    }
+    return 0u;
+}
+
+// A DLL in the exe's import table is already loaded on Windows, so LoadLibrary of it succeeds
+// even without a shim list entry (e.g. a game's own binkw32.dll). Those get handles after the
+// system list, stable per name for the process.
+uint32_t ImportedModuleHandle(const std::string& base) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, uint32_t> handles;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = handles.find(base);
+    if (it != handles.end()) return it->second;
+    const uint32_t idx = static_cast<uint32_t>(kKnownSystemModuleCount + handles.size());
+    if (idx >= kSystemModuleSlots) return kSystemModuleBase; // out of slots: share kernel32's handle
+    const uint32_t h = kSystemModuleBase + idx * kSystemModuleStride;
+    handles.emplace(base, h);
+    return h;
+}
 } // namespace
 
 void X86HybridExecutor::RegisterKernelShims() {
@@ -137,53 +200,79 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
-    RegisterImportHandler("GetModuleHandleA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t name_va = 0;
-        if (!exec.Pop32(cpu, name_va)) return false;
-        if (name_va == 0) {
-            cpu.regs[0] = exec.ImageBase();
-        } else {
-            cpu.regs[0] = 0x7E000000u; // synthetic module handle for system DLLs
+    // HMODULE for a guest module name (ANSI or UTF-8), 0 when no such module exists. The exe
+    // itself (by its file name) is ImageBase, as on Windows.
+    auto resolve_module = [](X86HybridExecutor& exec, const std::string& raw) -> uint32_t {
+        const std::string base = NormalizeModuleName(raw);
+        if (base.empty()) return 0u;
+        if (base == NormalizeModuleName(exec.GuestModulePath())) return exec.ImageBase();
+        if (const uint32_t h = KnownSystemModuleHandle(base)) return h;
+        if (exec.pe_) {
+            for (const auto& imp : exec.pe_->Imports()) {
+                if (NormalizeModuleName(imp.dll_name) == base) return ImportedModuleHandle(base);
+            }
         }
-        return true;
-    });
+        return 0u;
+    };
+    auto load_library = [resolve_module](HybridCpuState& cpu, X86HybridExecutor& exec, const std::string& name) {
+        cpu.regs[0] = resolve_module(exec, name);
+        if (cpu.regs[0] == 0u) {
+            std::fprintf(stderr, "[x86 LoadLibrary] '%s' not found -> NULL (ERROR_MOD_NOT_FOUND)\n", name.c_str());
+            SetLastError(126u); // ERROR_MOD_NOT_FOUND
+        }
+    };
 
-    RegisterImportHandler("GetModuleHandleW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // GetModuleHandle(NULL) is the exe. A known name gets the same handle LoadLibrary returns;
+    // anything else keeps the old shared system handle (GetModuleHandle never loads, but games
+    // query modules they imported without listing them here).
+    auto module_handle = [resolve_module](X86HybridExecutor& exec, const std::string& name) -> uint32_t {
+        const uint32_t h = resolve_module(exec, name);
+        return h ? h : kSystemModuleBase;
+    };
+
+    RegisterImportHandler("GetModuleHandleA", [module_handle](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t name_va = 0;
         if (!exec.Pop32(cpu, name_va)) return false;
-        cpu.regs[0] = (name_va == 0) ? exec.ImageBase() : 0x7E000000u;
+        cpu.regs[0] = (name_va == 0) ? exec.ImageBase() : module_handle(exec, exec.ReadGuestCString(name_va));
         return true;
     });
 
-    RegisterImportHandler("LoadLibraryA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("GetModuleHandleW", [module_handle](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t name_va = 0;
         if (!exec.Pop32(cpu, name_va)) return false;
-        (void)name_va;
-        cpu.regs[0] = 0x7E000000u;
+        cpu.regs[0] = (name_va == 0) ? exec.ImageBase() : module_handle(exec, ReadGuestWideUtf8(exec, name_va, 1024));
         return true;
     });
 
-    RegisterImportHandler("LoadLibraryW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("LoadLibraryA", [load_library](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t name_va = 0;
         if (!exec.Pop32(cpu, name_va)) return false;
-        (void)name_va;
-        cpu.regs[0] = 0x7E000000u;
+        load_library(cpu, exec, name_va ? exec.ReadGuestCString(name_va) : std::string());
         return true;
     });
 
-    RegisterImportHandler("LoadLibraryExW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("LoadLibraryW", [load_library](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t name_va = 0;
+        if (!exec.Pop32(cpu, name_va)) return false;
+        load_library(cpu, exec, ReadGuestWideUtf8(exec, name_va, 1024));
+        return true;
+    });
+
+    // LoadLibraryEx flags (LOAD_LIBRARY_AS_DATAFILE, search paths...) do not change whether the
+    // module exists, which is all the shim answers.
+    RegisterImportHandler("LoadLibraryExW", [load_library](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t name_va = 0, hfile = 0, flags = 0;
         if (!exec.Pop32(cpu, name_va) || !exec.Pop32(cpu, hfile) || !exec.Pop32(cpu, flags)) return false;
-        (void)name_va; (void)hfile; (void)flags;
-        cpu.regs[0] = 0x7E000000u;
+        (void)hfile; (void)flags;
+        load_library(cpu, exec, ReadGuestWideUtf8(exec, name_va, 1024));
         return true;
     });
 
-    RegisterImportHandler("LoadLibraryExA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("LoadLibraryExA", [load_library](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t name_va = 0, hfile = 0, flags = 0;
         if (!exec.Pop32(cpu, name_va) || !exec.Pop32(cpu, hfile) || !exec.Pop32(cpu, flags)) return false;
-        (void)name_va; (void)hfile; (void)flags;
-        cpu.regs[0] = 0x7E000000u;
+        (void)hfile; (void)flags;
+        load_library(cpu, exec, name_va ? exec.ReadGuestCString(name_va) : std::string());
         return true;
     });
 
@@ -320,13 +409,25 @@ void X86HybridExecutor::RegisterKernelShims() {
         if (!exec.Pop32(cpu, addr) || !exec.Pop32(cpu, sz) || !exec.Pop32(cpu, type) || !exec.Pop32(cpu, prot)) return false;
         (void)type; (void)prot;
         const uint32_t aligned_sz = (std::max(sz, 0x1000u) + 0xFFFu) & ~0xFFFu;
-        if (std::getenv("MACKY_TRACE_VALLOC")) std::fprintf(stderr, "[valloc] addr=0x%08x size=0x%x type=0x%x\n", addr, sz, type);
+        const bool trace = std::getenv("MACKY_TRACE_VALLOC") != nullptr;
+        if (trace) std::fprintf(stderr, "[valloc] addr=0x%08x size=0x%x type=0x%x ret=0x%08x\n", addr, sz, type, exec.ImportReturnAddress());
         if (addr != 0) {
             // Outside the main window (or an earlier region): commit it in the flat 4 GB space,
             // so the interpreter and lifted code (guest_mem + va) see the same zeroed pages.
             const uint32_t reg_base = addr & ~0xFFFu;
             const uint32_t reg_size = aligned_sz + 0x1000u;
-            if (!exec.IsGuestRangeMapped(addr, aligned_sz) && aligned_sz <= 0x04000000u &&
+            const uint64_t arena_lo = addr & ~uint64_t{0xFFFFu};
+            const uint64_t arena_hi = (static_cast<uint64_t>(addr) + aligned_sz + 0xFFFFu) & ~uint64_t{0xFFFFu};
+            if (!exec.IsGuestRangeMapped(addr, aligned_sz) && exec.InVallocArena(arena_lo, arena_hi)) {
+                // Free VirtualAlloc address space beyond the main window: a reservation of its
+                // own (MEM_COMMIT on a free range reserves it too), released by MEM_RELEASE.
+                // Partly taken: Windows fails with ERROR_INVALID_ADDRESS.
+                if (!exec.VirtualClaimArena(addr, aligned_sz)) {
+                    SetLastError(487u);
+                    cpu.regs[0] = 0u;
+                    return true;
+                }
+            } else if (!exec.IsGuestRangeMapped(addr, aligned_sz) && aligned_sz <= 0x04000000u &&
                 static_cast<uint64_t>(reg_base) + reg_size <= GuestMemory::kSpan && reg_base >= kNullGuardEnd) {
                 if (!exec.memory_.Commit(reg_base, reg_size)) {
                     cpu.regs[0] = 0u;
@@ -341,9 +442,12 @@ void X86HybridExecutor::RegisterKernelShims() {
         } else {
             // VirtualAlloc(NULL, ...): 64 KB-aligned, lowest free gap, released ranges reused.
             cpu.regs[0] = exec.VirtualReserve(aligned_sz);
+            if (trace) std::fprintf(stderr, "[valloc]   -> 0x%08x\n", cpu.regs[0]);
             if (cpu.regs[0] == 0u) {
                 SetLastError(8u); // ERROR_NOT_ENOUGH_MEMORY
                 std::fprintf(stderr, "[x86 VirtualAlloc] out of guest address space: size=0x%x type=0x%x\n", sz, type);
+                static int oom_dumps = 0;
+                if (oom_dumps++ < 2) exec.PrintAddressSpaceStats();
             }
         }
         return true;
@@ -379,7 +483,8 @@ void X86HybridExecutor::RegisterKernelShims() {
     RegisterImportHandler("VirtualFree", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t addr = 0, sz = 0, type = 0;
         if (!exec.Pop32(cpu, addr) || !exec.Pop32(cpu, sz) || !exec.Pop32(cpu, type)) return false;
-        if (std::getenv("MACKY_TRACE_VALLOC")) std::fprintf(stderr, "[vfree] addr=0x%08x size=0x%x type=0x%x\n", addr, sz, type);
+        if (std::getenv("MACKY_TRACE_VALLOC"))
+            std::fprintf(stderr, "[vfree] addr=0x%08x size=0x%x type=0x%x ret=0x%08x\n", addr, sz, type, exec.ImportReturnAddress());
         // MEM_DECOMMIT: Windows hands back zero-filled pages when the range is committed
         // again, and allocators that decommit free spans rely on it. Zero them now.
         if ((type & 0x4000u) != 0 && sz != 0) {
@@ -391,9 +496,15 @@ void X86HybridExecutor::RegisterKernelShims() {
         // one committed at an explicit address outside it is gone. Either way its pages read as
         // zero if allocated again.
         if ((type & 0x8000u) != 0 && !exec.VirtualReleaseRegion(addr)) {
+            bool found = false;
             for (size_t i = 0; i < exec.dynamic_regions_.size(); ++i) {
-                if (exec.dynamic_regions_[i].base == (addr & ~0xFFFu)) { exec.ReleaseDynamicRegion(i); break; }
+                if (exec.dynamic_regions_[i].base == (addr & ~0xFFFu)) { exec.ReleaseDynamicRegion(i); found = true; break; }
             }
+            // A release we cannot match leaks the reservation's address space for good.
+            static int misses = 0;
+            if (!found && misses++ < 16)
+                std::fprintf(stderr, "[x86 VirtualFree] MEM_RELEASE of unknown base 0x%08x (size=0x%x ret=0x%08x)\n", addr, sz,
+                             exec.ImportReturnAddress());
         }
         cpu.regs[0] = 1;
         return true;

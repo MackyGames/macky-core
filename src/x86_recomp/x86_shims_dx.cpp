@@ -1,6 +1,7 @@
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
 #include "x86_d3d9_bridge.hpp"
+#include "x86_ddraw.hpp"
 #include "macky/d3d9.hpp"
 #include "macky/dsound.hpp"
 
@@ -917,6 +918,50 @@ std::vector<DisplayModeEntry> SupportedDisplayModes() {
     return modes;
 }
 
+// ---- CheckDeviceFormat: only what the D3D9 bridge + Metal backend really do -----------------
+//
+// Textures: A8R8G8B8 / X8R8G8B8 upload as BGRA8, DXT1-5 as BC1-3, the 16-bit and luminance /
+// alpha formats are decoded to BGRA8 (x86_d3d9_bridge.cpp GpuTextureFor). Render targets: BGRA8
+// only. Depth-stencil: every listed format maps to Depth32Float_Stencil8. Not yet: float RTs
+// (R16F / R32F / A16B16G16R16F...), depth textures (INTZ / RAWZ / DF16 / DF24) until P1.3; cube
+// and volume textures until P0.4; vertex texture fetch, sRGB, bump-map queries, MRT.
+constexpr uint32_t D3dFourCC(char a, char b, char c, char d) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(a)) | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+}
+
+constexpr uint32_t kD3d9TextureFormats[] = {
+    21u, 22u, 23u, 24u, 25u, 26u, // A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4
+    50u, 51u, 28u,                // L8, A8L8, A8
+    D3dFourCC('D', 'X', 'T', '1'), D3dFourCC('D', 'X', 'T', '2'), D3dFourCC('D', 'X', 'T', '3'),
+    D3dFourCC('D', 'X', 'T', '4'), D3dFourCC('D', 'X', 'T', '5'),
+};
+constexpr uint32_t kD3d9RenderTargetFormats[] = {21u, 22u};       // A8R8G8B8, X8R8G8B8
+constexpr uint32_t kD3d9DepthFormats[] = {75u, 77u, 80u, 71u};    // D24S8, D24X8, D16, D32
+
+template <size_t N>
+bool InFormatTable(const uint32_t (&table)[N], uint32_t fmt) {
+    for (uint32_t f : table) if (f == fmt) return true;
+    return false;
+}
+
+bool D3d9FormatSupported(uint32_t usage, uint32_t rtype, uint32_t fmt) {
+    constexpr uint32_t kUsageRenderTarget = 0x1u, kUsageDepthStencil = 0x2u;
+    // DMAP, QUERY_LEGACYBUMPMAP, QUERY_SRGBREAD, QUERY_SRGBWRITE, QUERY_VERTEXTEXTURE.
+    constexpr uint32_t kUnsupportedUsage = 0x4000u | 0x8000u | 0x10000u | 0x40000u | 0x100000u;
+    constexpr uint32_t kRtSurface = 1u, kRtTexture = 3u, kRtVertexBuffer = 6u, kRtIndexBuffer = 7u;
+    if (usage & kUnsupportedUsage) return false;
+    if (rtype == kRtVertexBuffer) return fmt == 100u;                  // D3DFMT_VERTEXDATA
+    if (rtype == kRtIndexBuffer) return fmt == 101u || fmt == 102u;    // INDEX16 / INDEX32
+    if (rtype != kRtSurface && rtype != kRtTexture) return false;     // volume / cube: P0.4
+    if (usage & kUsageDepthStencil) {
+        // Depth textures (sampling depth) wait for P1.3: depth-stencil surfaces only.
+        return rtype == kRtSurface && !(usage & kUsageRenderTarget) && InFormatTable(kD3d9DepthFormats, fmt);
+    }
+    if (usage & kUsageRenderTarget) return InFormatTable(kD3d9RenderTargetFormats, fmt);
+    return InFormatTable(kD3d9TextureFormats, fmt);
+}
+
 void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9& host_caps) {
     std::array<uint32_t, 76> w{};
     w[0] = static_cast<uint32_t>(host_caps.DeviceType);
@@ -927,15 +972,15 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[5] = 0x8000000Fu;                                  // PresentationIntervals
     w[6] = 0x00000001u;                                  // CursorCaps
     w[7] = 0x001BBEF0u;                                  // DevCaps
-    w[8] = 0x000FCEF2u;                                  // PrimitiveMiscCaps
-    w[9] = 0x07732191u;                                  // RasterCaps
+    w[8] = 0x00038EF2u;                                  // PrimitiveMiscCaps (no INDEPENDENTWRITEMASKS / MRT* bits: one RT)
+    w[9] = 0x07712191u;                                  // RasterCaps (no ANISOTROPY until P0.4)
     w[10] = 0x000000FFu;                                 // ZCmpCaps
     w[11] = 0x00003FFFu;                                 // SrcBlendCaps
     w[12] = 0x00003FFFu;                                 // DestBlendCaps
     w[13] = 0x000000FFu;                                 // AlphaCmpCaps
     w[14] = 0x00084208u;                                 // ShadeCaps
-    w[15] = 0x0001EC45u;                                 // TextureCaps
-    w[16] = 0x07030700u;                                 // TextureFilterCaps
+    w[15] = 0x00004445u;                                 // TextureCaps: PERSPECTIVE|ALPHA|TEXREPEATNOTSCALEDBYSIZE|PROJECTED|MIPMAP (no CUBEMAP / VOLUMEMAP until P0.4)
+    w[16] = 0x03030300u;                                 // TextureFilterCaps (point / linear, no anisotropic until P0.4)
     w[17] = 0x03030300u;                                 // CubeTextureFilterCaps
     w[18] = 0x03030300u;                                 // VolumeTextureFilterCaps
     w[19] = 0x0000003Fu;                                 // TextureAddressCaps
@@ -946,21 +991,21 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[24] = 512u;                                        // MaxVolumeExtent
     w[25] = 8192u;                                       // MaxTextureRepeat
     w[26] = 4096u;                                       // MaxTextureAspectRatio
-    w[27] = 16u;                                         // MaxAnisotropy
+    w[27] = 1u;                                          // MaxAnisotropy (no anisotropic sampler until P0.4)
     w[28] = FloatToU32(1e10f);                           // MaxVertexW
     w[29] = FloatToU32(-8192.0f);                        // GuardBandLeft
     w[30] = FloatToU32(-8192.0f);                        // GuardBandTop
     w[31] = FloatToU32(8192.0f);                         // GuardBandRight
     w[32] = FloatToU32(8192.0f);                         // GuardBandBottom
     w[33] = FloatToU32(0.0f);                            // ExtentsAdjust
-    w[34] = 0x000001FFu;                                 // StencilCaps
+    w[34] = 0x000001FFu;                                 // StencilCaps: every D3DSTENCILOP + TWOSIDED (Metal D32F_S8)
     w[35] = 0x00100008u;                                 // FVFCaps
     w[36] = 0x03FFFFFFu;                                 // TextureOpCaps
     w[37] = 8u;                                          // MaxTextureBlendStages
     w[38] = 8u;                                          // MaxSimultaneousTextures
-    w[39] = 0x0000013Bu;                                 // VertexProcessingCaps
-    w[40] = 8u;                                          // MaxActiveLights
-    w[41] = 6u;                                          // MaxUserClipPlanes
+    w[39] = 0x00000123u;                                 // VertexProcessingCaps: TEXGEN|MATERIALSOURCE7|LOCALVIEWER|TEXGEN_SPHEREMAP (no lights)
+    w[40] = 0u;                                          // MaxActiveLights: the FF vertex path does no lighting yet
+    w[41] = 0u;                                          // MaxUserClipPlanes: clip planes are not applied yet
     w[42] = host_caps.MaxVertexBlendMatrices;            // MaxVertexBlendMatrices
     w[43] = 255u;                                        // MaxVertexBlendMatrixIndex
     w[44] = FloatToU32(64.0f);                           // MaxPointSize
@@ -979,7 +1024,7 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[57] = 0u;                                          // AdapterOrdinalInGroup
     w[58] = 1u;                                          // NumberOfAdaptersInGroup
     w[59] = 0x000003FFu;                                 // DeclTypes
-    w[60] = 4u;                                          // NumSimultaneousRTs
+    w[60] = 1u;                                          // NumSimultaneousRTs: no MRT yet
     w[61] = 0x03000300u;                                 // StretchRectFilterCaps
     w[62] = 1u;                                          // VS20Caps.Caps
     w[63] = 24u;                                         // VS20Caps.DynamicFlowControlDepth
@@ -990,8 +1035,8 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[68] = 32u;                                         // PS20Caps.NumTemps
     w[69] = 4u;                                          // PS20Caps.StaticFlowControlDepth
     w[70] = 512u;                                        // PS20Caps.NumInstructionSlots
-    w[71] = 0x03030300u;                                 // VertexTextureFilterCaps
-    w[72] = 65535u;                                      // MaxVShaderInstructionsExecuted
+    w[71] = 0u;                                          // VertexTextureFilterCaps: no vertex texture fetch (CheckDeviceFormat rejects QUERY_VERTEXTEXTURE)
+    w[72] = 65535u;                                      // MaxVShaderInstructionsExecuted (vs_2_0+ minimum; kept for vs_3_0)
     w[73] = 65535u;                                      // MaxPShaderInstructionsExecuted
     w[74] = 512u;                                        // MaxVertexShader30InstructionSlots
     w[75] = 512u;                                        // MaxPixelShader30InstructionSlots
@@ -1153,15 +1198,9 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
             !e.Pop32(cpu, afmt) || !e.Pop32(cpu, usage) || !e.Pop32(cpu, rtype) || !e.Pop32(cpu, check_fmt)) {
             return false;
         }
-        (void)self; (void)afmt; (void)usage; (void)rtype;
-        if (adapter != 0 || dev_type != 1u) {
-            cpu.regs[0] = kD3dErrNotAvailable;
-            return true;
-        }
-        // Reject proprietary vendor depth/null FourCC hacks (INTZ/RAWZ/NULL/RESZ/ATI1/ATI2) while accepting standard D3D9 formats
-        const bool unsupported_fourcc = (check_fmt == 0x5A544E49u || check_fmt == 0x5A574152u ||
-                                         check_fmt == 0x4C4C554Eu || check_fmt == 0x5A534552u);
-        cpu.regs[0] = unsupported_fourcc ? kD3dErrNotAvailable : static_cast<uint32_t>(D3D_OK);
+        (void)self; (void)afmt;
+        const bool ok = adapter == 0 && dev_type == 1u && D3d9FormatSupported(usage, rtype, check_fmt);
+        cpu.regs[0] = ok ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
         return true;
     };
     // 11: CheckDeviceMultiSampleType(this, Adapter, DevType, SurfFmt, Windowed, MultiSampleType, pQualityLevels)
@@ -1350,6 +1389,8 @@ void X86HybridExecutor::RegisterDirectXShims() {
         cpu.regs[0] = obj_va;
         return true;
     });
+
+    RegisterDDrawShims(*this);
 }
 
 } // namespace macky

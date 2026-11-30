@@ -29,15 +29,25 @@
 
 namespace macky {
 
+// D3D9 depth-stencil surface: Depth32Float_Stencil8, its own resource so several render
+// targets can share it (SetDepthStencilSurface) and occlude each other.
+struct GpuDepthStencil {
+    id<MTLTexture> texture = nil;
+    uint32_t width = 0, height = 0;
+    // Pending load-action clears (applied when the next pass that uses it begins).
+    bool clear_depth = true, clear_stencil = true;
+    double clear_z = 1.0;
+    uint32_t clear_s = 0;
+};
+
 struct GpuRenderTarget {
     id<MTLTexture> color = nil;
-    id<MTLTexture> depth = nil;
+    uint64_t own_ds = 0;          // depth-stencil used when a draw / clear names none
     id<MTLBuffer> readback = nil; // colour then depth, CPU-visible (ReadRenderTarget)
     uint32_t width = 0, height = 0;
-    // Pending load-action clears (applied when the next pass on this target begins).
-    bool clear_color = true, clear_depth = true;
+    // Pending load-action clear (applied when the next pass on this target begins).
+    bool clear_color = true;
     MTLClearColor clear_rgba = MTLClearColorMake(0, 0, 0, 1);
-    double clear_z = 1.0;
 };
 
 // A D3D9 shader translated to MSL (one per unique bytecode). Vertex shaders compile one
@@ -221,19 +231,20 @@ struct MetalBackend::Impl {
     id<MTLLibrary> library = nil;
     std::unordered_map<uint64_t, id<MTLBuffer>> buffers;
     std::unordered_map<uint64_t, GpuRenderTarget> targets;
+    std::unordered_map<uint64_t, GpuDepthStencil> depth_stencils;
     std::unordered_map<uint32_t, id<MTLFunction>> ff_vertex_fns; // function-constant bits -> function
     id<MTLFunction> ff_fragment_fn = nil;
     std::unordered_map<std::string, id<MTLRenderPipelineState>> pipelines;
     std::unordered_set<std::string> failed_pipelines; // logged once, never retried
     std::unordered_map<uint64_t, GpuShaderEntry> shaders; // CreateShader handle (bytecode hash) -> entry
     id<MTLBuffer> zero_stream = nil; // vertex shader inputs no element provides read 0
-    std::unordered_map<uint32_t, id<MTLDepthStencilState>> depth_states;
+    std::unordered_map<uint64_t, id<MTLDepthStencilState>> depth_states; // DepthStencilKey -> state
     std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
     id<MTLRenderPipelineState> clear_pipelines[2] = {nil, nil}; // [writes colour]
-    id<MTLDepthStencilState> clear_depth_states[2] = {nil, nil}; // [writes depth]
+    id<MTLDepthStencilState> clear_depth_states[4] = {nil, nil, nil, nil}; // [writes depth | writes stencil << 1]
     id<MTLCommandBuffer> off_cmd = nil;
     id<MTLRenderCommandEncoder> off_encoder = nil;
-    uint64_t off_target = 0;
+    uint64_t off_target = 0, off_ds = 0;
 
     // Resource hazards: a texture/buffer last used by command buffer `serial` is rewritten in
     // place only once that buffer completed; otherwise it is renamed (fresh storage, like
@@ -377,6 +388,7 @@ struct MetalBackend::Impl {
             off_encoder = nil;
         }
         off_target = 0;
+        off_ds = 0;
     }
 
     id<MTLCommandBuffer> OffscreenCommands() {
@@ -463,33 +475,94 @@ struct MetalBackend::Impl {
         cmd_serial = 0;
     }
 
-    // Render pass on `handle`, reusing the open one unless a load-action clear is pending.
-    id<MTLRenderCommandEncoder> BeginPass(uint64_t handle) {
+    uint64_t NewDepthStencil(uint32_t width, uint32_t height) {
+        if (!device || width == 0 || height == 0) return 0;
+        MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                                                      width:width
+                                                                                     height:height
+                                                                                  mipmapped:NO];
+        dd.usage = MTLTextureUsageRenderTarget;
+        dd.storageMode = MTLStorageModePrivate;
+        GpuDepthStencil ds;
+        ds.texture = [device newTextureWithDescriptor:dd];
+        if (!ds.texture) return 0;
+        ds.width = width;
+        ds.height = height;
+        const uint64_t handle = NewHandle();
+        depth_stencils[handle] = ds;
+        return handle;
+    }
+
+    // Depth-stencil handle a pass on `rt` uses: `ds` (0 = the target's own). 0 = none usable
+    // (unknown, or smaller than the target: D3D9 requires it at least as large).
+    uint64_t PassDepthStencil(const GpuRenderTarget& rt, uint64_t ds) {
+        const uint64_t h = ds ? ds : rt.own_ds;
+        auto it = depth_stencils.find(h);
+        if (it == depth_stencils.end() || it->second.width < rt.width || it->second.height < rt.height) return 0;
+        return h;
+    }
+
+    static void AttachDepthStencil(MTLRenderPassDescriptor* pass, GpuDepthStencil& ds) {
+        pass.depthAttachment.texture = ds.texture;
+        pass.depthAttachment.loadAction = ds.clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.depthAttachment.clearDepth = ds.clear_z;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.stencilAttachment.texture = ds.texture;
+        pass.stencilAttachment.loadAction = ds.clear_stencil ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.stencilAttachment.clearStencil = ds.clear_s;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        ds.clear_depth = ds.clear_stencil = false;
+    }
+
+    // Render pass on `handle` with depth-stencil `ds` (0 = the target's own), reusing the open
+    // one unless it targets something else or a load-action clear is pending.
+    id<MTLRenderCommandEncoder> BeginPass(uint64_t handle, uint64_t ds = 0) {
         auto it = targets.find(handle);
         if (it == targets.end()) return nil;
         GpuRenderTarget& rt = it->second;
-        if (off_encoder && off_target == handle && !rt.clear_color && !rt.clear_depth) return off_encoder;
+        const uint64_t dsh = PassDepthStencil(rt, ds);
+        if (!dsh) return nil;
+        GpuDepthStencil& dst = depth_stencils[dsh];
+        if (off_encoder && off_target == handle && off_ds == dsh && !rt.clear_color && !dst.clear_depth && !dst.clear_stencil) {
+            return off_encoder;
+        }
         EndOffscreenEncoder();
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = rt.color;
         pass.colorAttachments[0].loadAction = rt.clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
         pass.colorAttachments[0].clearColor = rt.clear_rgba;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-        pass.depthAttachment.texture = rt.depth;
-        pass.depthAttachment.loadAction = rt.clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
-        pass.depthAttachment.clearDepth = rt.clear_z;
-        pass.depthAttachment.storeAction = MTLStoreActionStore;
-        rt.clear_color = rt.clear_depth = false;
+        AttachDepthStencil(pass, dst);
+        // A shared depth-stencil may be larger than the target: render over the target only.
+        pass.renderTargetWidth = rt.width;
+        pass.renderTargetHeight = rt.height;
+        rt.clear_color = false;
         off_encoder = [OffscreenCommands() renderCommandEncoderWithDescriptor:pass];
         off_target = handle;
+        off_ds = dsh;
         return off_encoder;
     }
 
-    // Ends the open pass and applies any pending clear on `handle` (before a blit touches it).
+    // Ends the open pass and applies any pending clear on `handle`'s colour and own
+    // depth-stencil (before a blit touches it).
     void ResolvePending(uint64_t handle) {
         auto it = targets.find(handle);
-        if (it != targets.end() && (it->second.clear_color || it->second.clear_depth)) BeginPass(handle);
+        if (it != targets.end()) {
+            auto dit = depth_stencils.find(it->second.own_ds);
+            const bool ds_pending = dit != depth_stencils.end() && (dit->second.clear_depth || dit->second.clear_stencil);
+            if (it->second.clear_color || ds_pending) BeginPass(handle);
+        }
         EndOffscreenEncoder();
+    }
+
+    // Ends the open pass and applies any pending clear on depth-stencil `handle` (depth-only pass).
+    void ResolveDepthStencil(uint64_t handle) {
+        EndOffscreenEncoder();
+        auto it = depth_stencils.find(handle);
+        if (it == depth_stencils.end() || !(it->second.clear_depth || it->second.clear_stencil)) return;
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        AttachDepthStencil(pass, it->second);
+        [[OffscreenCommands() renderCommandEncoderWithDescriptor:pass] endEncoding];
     }
 
     // MSL function of a shader variant, compiled on first use (nil = failed, logged once).
@@ -646,6 +719,52 @@ MTLCompareFunction ToMtlCompare(uint32_t f) {
     }
 }
 
+// D3DSTENCILOP -> Metal (KEEP 1, ZERO 2, REPLACE 3, INCRSAT 4, DECRSAT 5, INVERT 6, INCR 7, DECR 8).
+MTLStencilOperation ToMtlStencilOp(uint32_t op) {
+    switch (op) {
+        case 2: return MTLStencilOperationZero;
+        case 3: return MTLStencilOperationReplace;
+        case 4: return MTLStencilOperationIncrementClamp;
+        case 5: return MTLStencilOperationDecrementClamp;
+        case 6: return MTLStencilOperationInvert;
+        case 7: return MTLStencilOperationIncrementWrap;
+        case 8: return MTLStencilOperationDecrementWrap;
+        default: return MTLStencilOperationKeep;
+    }
+}
+
+// D3D9 compares (StencilRef & StencilMask) CompFunc (stencil & StencilMask); Metal compares the
+// masked reference against the masked stored value the same way round. 8-bit stencil plane.
+MTLStencilDescriptor* ToMtlStencil(uint32_t func, uint32_t fail, uint32_t zfail, uint32_t pass, uint32_t mask, uint32_t write_mask) {
+    MTLStencilDescriptor* st = [[MTLStencilDescriptor alloc] init];
+    st.stencilCompareFunction = ToMtlCompare(func);
+    st.stencilFailureOperation = ToMtlStencilOp(fail);
+    st.depthFailureOperation = ToMtlStencilOp(zfail);
+    st.depthStencilPassOperation = ToMtlStencilOp(pass);
+    st.readMask = mask & 0xFFu;
+    st.writeMask = write_mask & 0xFFu;
+    return st;
+}
+
+// Cache key of the MTLDepthStencilState a draw needs: depth func (4 bits), depth write (bit 4),
+// stencil enable (bit 5), then CW and CCW func/fail/zfail/pass (4 bits each), read and write
+// masks. The reference value is encoder state (setStencilReferenceValue), not part of the key.
+uint64_t DepthStencilKey(const GpuDrawDesc& d) {
+    uint64_t key = (d.depth_test ? (d.depth_func & 0xFu) : 8u) | ((d.depth_test && d.depth_write) ? 0x10u : 0u);
+    if (!d.stencil_enable) return key;
+    auto face = [](uint32_t func, uint32_t fail, uint32_t zfail, uint32_t pass) -> uint64_t {
+        return (func & 0xFu) | ((fail & 0xFu) << 4) | ((zfail & 0xFu) << 8) | ((pass & 0xFu) << 12);
+    };
+    const uint64_t cw = face(d.stencil_func, d.stencil_fail, d.stencil_zfail, d.stencil_pass);
+    const uint64_t ccw = d.two_sided_stencil ? face(d.ccw_stencil_func, d.ccw_stencil_fail, d.ccw_stencil_zfail, d.ccw_stencil_pass) : cw;
+    key |= 0x20u;
+    key |= cw << 6;
+    key |= ccw << 22;
+    key |= static_cast<uint64_t>(d.stencil_mask & 0xFFu) << 38;
+    key |= static_cast<uint64_t>(d.stencil_write_mask & 0xFFu) << 46;
+    return key;
+}
+
 MTLColorWriteMask ToMtlWriteMask(uint32_t d3d) {
     MTLColorWriteMask m = MTLColorWriteMaskNone;
     if (d3d & 1u) m |= MTLColorWriteMaskRed;
@@ -780,7 +899,8 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
             d.fragmentFunction = clear_fs;
             d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
             d.colorAttachments[0].writeMask = writes_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
-            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             NSError* error = nil;
             impl_->clear_pipelines[writes_color] = [impl_->device newRenderPipelineStateWithDescriptor:d error:&error];
             if (!impl_->clear_pipelines[writes_color]) {
@@ -789,11 +909,23 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
                 return false;
             }
         }
-        for (int writes_depth = 0; writes_depth < 2; ++writes_depth) {
+        for (int i = 0; i < 4; ++i) {
             MTLDepthStencilDescriptor* ds = [[MTLDepthStencilDescriptor alloc] init];
             ds.depthCompareFunction = MTLCompareFunctionAlways;
-            ds.depthWriteEnabled = writes_depth ? YES : NO;
-            impl_->clear_depth_states[writes_depth] = [impl_->device newDepthStencilStateWithDescriptor:ds];
+            ds.depthWriteEnabled = (i & 1) ? YES : NO;
+            if (i & 2) {
+                // Stencil clear: every covered pixel takes the reference value.
+                MTLStencilDescriptor* st = [[MTLStencilDescriptor alloc] init];
+                st.stencilCompareFunction = MTLCompareFunctionAlways;
+                st.stencilFailureOperation = MTLStencilOperationReplace;
+                st.depthFailureOperation = MTLStencilOperationReplace;
+                st.depthStencilPassOperation = MTLStencilOperationReplace;
+                st.readMask = 0xFF;
+                st.writeMask = 0xFF;
+                ds.frontFaceStencil = st;
+                ds.backFaceStencil = st;
+            }
+            impl_->clear_depth_states[i] = [impl_->device newDepthStencilStateWithDescriptor:ds];
         }
         impl_->fallback_white_tex = MakeWhiteTexture(impl_->device);
     }
@@ -821,8 +953,9 @@ void MetalBackend::Shutdown() {
         impl_->last_use.clear();
         impl_->chunks_in_use.clear();
         impl_->chunk = nil;
-        impl_->clear_depth_states[0] = impl_->clear_depth_states[1] = nil;
+        for (auto& st : impl_->clear_depth_states) st = nil;
         impl_->targets.clear();
+        impl_->depth_stencils.clear();
         impl_->buffers.clear();
         impl_->pipelines.clear();
         impl_->failed_pipelines.clear();
@@ -1127,16 +1260,11 @@ uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height) {
                                                                                   mipmapped:NO];
         cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         cd.storageMode = MTLStorageModePrivate;
-        MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
-                                                                                      width:width
-                                                                                     height:height
-                                                                                  mipmapped:NO];
-        dd.usage = MTLTextureUsageRenderTarget;
-        dd.storageMode = MTLStorageModePrivate;
         GpuRenderTarget rt;
         rt.color = [impl_->device newTextureWithDescriptor:cd];
-        rt.depth = [impl_->device newTextureWithDescriptor:dd];
-        if (!rt.color || !rt.depth) return 0;
+        if (!rt.color) return 0;
+        rt.own_ds = impl_->NewDepthStencil(width, height);
+        if (!rt.own_ds) return 0;
         rt.width = width;
         rt.height = height;
         const uint64_t handle = impl_->NewHandle();
@@ -1150,46 +1278,75 @@ uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height) {
 void MetalBackend::DestroyRenderTarget(uint64_t handle) {
     if (!impl_) return;
     if (impl_->off_target == handle) impl_->EndOffscreenEncoder();
+    auto it = impl_->targets.find(handle);
+    if (it != impl_->targets.end()) impl_->depth_stencils.erase(it->second.own_ds);
     impl_->targets.erase(handle);
     impl_->textures.erase(handle);
     impl_->tex_formats.erase(handle);
     impl_->last_use.erase(handle);
 }
 
-void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects, uint32_t rect_count) {
+uint64_t MetalBackend::CreateDepthStencil(uint32_t width, uint32_t height) {
+    if (!impl_) return 0;
+    @autoreleasepool {
+        return impl_->NewDepthStencil(width, height);
+    }
+}
+
+void MetalBackend::DestroyDepthStencil(uint64_t handle) {
+    if (!impl_ || !impl_->depth_stencils.count(handle)) return;
+    for (const auto& kv : impl_->targets) {
+        if (kv.second.own_ds == handle) return; // owned by a render target: DestroyRenderTarget frees it
+    }
+    if (impl_->off_ds == handle) impl_->EndOffscreenEncoder();
+    impl_->depth_stencils.erase(handle);
+}
+
+void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t argb, float z, const int32_t* rects,
+                                     uint32_t rect_count, uint32_t stencil, uint64_t depth_stencil) {
     if (!impl_ || !impl_->device) return;
     auto it = impl_->targets.find(handle);
     if (it == impl_->targets.end()) return;
-    flags &= 3u; // stencil: no stencil attachment yet
+    flags &= 7u; // D3DCLEAR_TARGET | ZBUFFER | STENCIL
     if (!flags) return;
     GpuRenderTarget& rt = it->second;
+    const uint64_t dsh = impl_->PassDepthStencil(rt, depth_stencil);
+    if (!dsh) return;
+    GpuDepthStencil& ds = impl_->depth_stencils[dsh];
     const int32_t w = static_cast<int32_t>(rt.width), h = static_cast<int32_t>(rt.height);
     const Rgba c = Unpack(argb);
     const float zc = std::clamp(z, 0.0f, 1.0f);
+    const uint32_t sc = stencil & 0xFFu;
+    // A whole-target clear is a load-action clear only if it also covers the whole depth-stencil.
+    const bool ds_fits = ds.width == rt.width && ds.height == rt.height;
     bool full = rects == nullptr || rect_count == 0;
     for (uint32_t i = 0; !full && i < rect_count; ++i) {
         const int32_t* r = rects + i * 4;
         full = r[0] <= 0 && r[1] <= 0 && r[2] >= w && r[3] >= h;
     }
     @autoreleasepool {
-        if (full) {
+        if (full && (ds_fits || !(flags & 6u))) {
             // Whole target: a load-action clear on the next pass (no draw, no extra bandwidth).
-            if (impl_->off_target == handle) impl_->EndOffscreenEncoder();
+            if (impl_->off_target == handle || impl_->off_ds == dsh) impl_->EndOffscreenEncoder();
             if (flags & 1u) { rt.clear_color = true; rt.clear_rgba = MTLClearColorMake(c.r, c.g, c.b, c.a); }
-            if (flags & 2u) { rt.clear_depth = true; rt.clear_z = zc; }
+            if (flags & 2u) { ds.clear_depth = true; ds.clear_z = zc; }
+            if (flags & 4u) { ds.clear_stencil = true; ds.clear_s = sc; }
             return;
         }
-        id<MTLRenderCommandEncoder> enc = impl_->BeginPass(handle);
+        id<MTLRenderCommandEncoder> enc = impl_->BeginPass(handle, dsh);
         if (!enc) return;
         impl_->MarkUse(handle);
         [enc setRenderPipelineState:impl_->clear_pipelines[(flags & 1u) ? 1 : 0]];
-        [enc setDepthStencilState:impl_->clear_depth_states[(flags & 2u) ? 1 : 0]];
+        [enc setDepthStencilState:impl_->clear_depth_states[((flags & 2u) ? 1 : 0) | ((flags & 4u) ? 2 : 0)]];
+        [enc setStencilReferenceValue:sc];
         [enc setCullMode:MTLCullModeNone];
         [enc setViewport:(MTLViewport){0.0, 0.0, static_cast<double>(w), static_cast<double>(h), 0.0, 1.0}];
         ClearUniformsCpu u{{c.r, c.g, c.b, c.a}, {zc, 0.0f, 0.0f, 0.0f}};
         [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-        for (uint32_t i = 0; i < rect_count; ++i) {
-            const int32_t* r = rects + i * 4;
+        const int32_t whole[4] = {0, 0, w, h};
+        const uint32_t n = (rects && rect_count) ? rect_count : 1u;
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t* r = (rects && rect_count) ? rects + i * 4 : whole;
             const int32_t l = std::clamp(r[0], 0, w), t = std::clamp(r[1], 0, h);
             const int32_t rr = std::clamp(r[2], 0, w), bb = std::clamp(r[3], 0, h);
             if (rr <= l || bb <= t) continue;
@@ -1442,7 +1599,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             pd.vertexFunction = vfn;
             pd.fragmentFunction = ffn;
             pd.vertexDescriptor = vd;
-            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            // Every offscreen pass carries a Depth32Float_Stencil8 attachment (the target's own or
+            // the bound depth-stencil surface), so every pipeline declares both planes.
+            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
             ca.pixelFormat = MTLPixelFormatBGRA8Unorm;
             ca.writeMask = ToMtlWriteMask(d.write_mask);
@@ -1482,8 +1642,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             m.pipelines[key] = pipeline;
         }
 
-        // ---- Depth state (cached)
-        const uint32_t dkey = (d.depth_test ? (d.depth_func & 0xFu) : 8u) | ((d.depth_test && d.depth_write) ? 0x10u : 0u);
+        // ---- Depth-stencil state (cached by DepthStencilKey)
+        const uint64_t dkey = DepthStencilKey(d);
         id<MTLDepthStencilState> depth_state = nil;
         auto dit = m.depth_states.find(dkey);
         if (dit != m.depth_states.end()) {
@@ -1492,6 +1652,16 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             MTLDepthStencilDescriptor* ds = [[MTLDepthStencilDescriptor alloc] init];
             ds.depthCompareFunction = d.depth_test ? ToMtlCompare(d.depth_func) : MTLCompareFunctionAlways;
             ds.depthWriteEnabled = (dkey & 0x10u) ? YES : NO;
+            if (d.stencil_enable) {
+                // D3D9 front = clockwise (setFrontFacingWinding:Clockwise below); D3DRS_CCW_* is the
+                // back face under TWOSIDEDSTENCILMODE, otherwise both faces use the CW state.
+                ds.frontFaceStencil = ToMtlStencil(d.stencil_func, d.stencil_fail, d.stencil_zfail, d.stencil_pass,
+                                                   d.stencil_mask, d.stencil_write_mask);
+                ds.backFaceStencil = d.two_sided_stencil
+                                         ? ToMtlStencil(d.ccw_stencil_func, d.ccw_stencil_fail, d.ccw_stencil_zfail,
+                                                        d.ccw_stencil_pass, d.stencil_mask, d.stencil_write_mask)
+                                         : ds.frontFaceStencil;
+            }
             depth_state = [m.device newDepthStencilStateWithDescriptor:ds];
             m.depth_states[dkey] = depth_state;
         }
@@ -1533,7 +1703,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             std::memset(m.zero_stream.contents, 0, 16);
         }
 
-        id<MTLRenderCommandEncoder> enc = m.BeginPass(d.target);
+        id<MTLRenderCommandEncoder> enc = m.BeginPass(d.target, d.depth_stencil);
         if (!enc) return false;
         m.MarkUse(d.target);
 
@@ -1565,6 +1735,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
 
         [enc setRenderPipelineState:pipeline];
         [enc setDepthStencilState:depth_state];
+        [enc setStencilReferenceValue:d.stencil_enable ? (d.stencil_ref & 0xFFu) : 0u];
         [enc setFrontFacingWinding:MTLWindingClockwise];
         // D3DCULL_CW (2) culls clockwise (front in Metal's winding), D3DCULL_CCW (3) counter-clockwise.
         [enc setCullMode:d.cull == 2 ? MTLCullModeFront : (d.cull == 3 ? MTLCullModeBack : MTLCullModeNone)];
@@ -1664,13 +1835,16 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     return true;
 }
 
-bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth) {
+bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth, uint64_t depth_stencil) {
     if (!impl_ || !impl_->device || !argb) return false;
     auto it = impl_->targets.find(handle);
     if (it == impl_->targets.end()) return false;
     @autoreleasepool {
         Impl& m = *impl_;
+        const uint64_t dsh = m.PassDepthStencil(it->second, depth_stencil);
+        if (!dsh) depth = nullptr; // no usable depth-stencil (smaller than the target): colour only
         m.ResolvePending(handle);
+        if (depth) m.ResolveDepthStencil(dsh);
         GpuRenderTarget& rt = m.targets[handle];
         const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u;
         if (!rt.readback) rt.readback = [m.device newBufferWithLength:plane * 2u options:MTLResourceStorageModeShared];
@@ -1679,8 +1853,10 @@ bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* dept
         [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
                      toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * 4u destinationBytesPerImage:plane];
         if (depth) {
-            [blit copyFromTexture:rt.depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                         toBuffer:rt.readback destinationOffset:plane destinationBytesPerRow:w * 4u destinationBytesPerImage:plane];
+            [blit copyFromTexture:m.depth_stencils[dsh].texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rt.readback destinationOffset:plane destinationBytesPerRow:w * 4u destinationBytesPerImage:plane
+                          options:MTLBlitOptionDepthFromDepthStencil];
         }
         [blit endEncoding];
         m.Commit(true);
@@ -1691,16 +1867,22 @@ bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* dept
     return true;
 }
 
-bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth) {
+bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth, uint64_t depth_stencil) {
     if (!impl_ || !impl_->device || !argb) return false;
     auto it = impl_->targets.find(handle);
     if (it == impl_->targets.end()) return false;
     @autoreleasepool {
         Impl& m = *impl_;
         GpuRenderTarget& rt = it->second;
-        // The new contents replace any pending clear of the planes being written.
+        const uint64_t dsh = m.PassDepthStencil(rt, depth_stencil);
+        if (!dsh) depth = nullptr; // no usable depth-stencil (smaller than the target): colour only
+        // The new contents replace any pending clear of the planes being written (a pending
+        // stencil clear still applies: only depth is written here).
         rt.clear_color = false;
-        if (depth) rt.clear_depth = false;
+        if (depth) {
+            m.depth_stencils[dsh].clear_depth = false;
+            m.ResolveDepthStencil(dsh);
+        }
         m.ResolvePending(handle);
         const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u;
         id<MTLBuffer> cbuf = nil, dbuf = nil;
@@ -1712,7 +1894,8 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
                    toTexture:rt.color destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         if (depth) {
             [blit copyFromBuffer:dbuf sourceOffset:doff sourceBytesPerRow:w * 4u sourceBytesPerImage:plane sourceSize:MTLSizeMake(w, h, 1)
-                       toTexture:rt.depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                       toTexture:m.depth_stencils[dsh].texture destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionDepthFromDepthStencil];
         }
         [blit endEncoding];
         m.MarkUse(handle);

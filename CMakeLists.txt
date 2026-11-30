@@ -47,6 +47,7 @@ add_library(macky_core STATIC
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/d3d9_softraster.cpp
+    src/render_core/ddraw_blit.cpp
     src/win32_shims/win32_vfs.cpp
     src/win32_shims/win32_system.cpp
     src/win32_shims/dsound_coreaudio.cpp
@@ -56,6 +57,8 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_hybrid.cpp
     src/x86_recomp/x86_shims_kernel.cpp
     src/x86_recomp/x86_shims_win32_ui.cpp
+    src/x86_recomp/x86_com.cpp
+    src/x86_recomp/x86_ddraw.cpp
     src/x86_recomp/x86_shims_dx.cpp
     src/x86_recomp/x86_d3d9_bridge.cpp
     src/x86_recomp/x86_shims_sync.cpp
@@ -204,9 +207,42 @@ target_link_libraries(test_x86_hybrid
 
 add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
 
+add_executable(test_ddraw_blit
+    tests/test_ddraw_blit.cpp
+)
+
+target_link_libraries(test_ddraw_blit
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME ddraw_blit COMMAND test_ddraw_blit)
+
+add_executable(test_d3d9_bridge
+    tests/test_d3d9_bridge.cpp
+)
+
+target_link_libraries(test_d3d9_bridge
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME d3d9_bridge COMMAND test_d3d9_bridge)
+
+add_executable(test_ddraw
+    tests/test_ddraw.cpp
+)
+
+target_link_libraries(test_ddraw
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME ddraw COMMAND test_ddraw)
+
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 
