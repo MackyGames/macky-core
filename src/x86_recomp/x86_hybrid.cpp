@@ -4339,6 +4339,11 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 res.error = oss.str();
                 return res;
             }
+        } else if (op == 0xD7) { // XLAT / XLATB: AL = [seg:EBX + AL]
+            uint8_t val = 0;
+            if (!read8(seg_base + cpu.regs[3] + (cpu.regs[0] & 0xFFu), val)) { res.steps_executed = step; res.error = "Read fault in XLAT"; return res; }
+            cpu.regs[0] = (cpu.regs[0] & ~0xFFu) | val;
+            cpu.eip += 1;
         } else if (op >= 0xD8 && op <= 0xDF) { // x87 FPU
             auto m = DecodeModRm(cpu.eip + 1, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
             if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed x87"; return res; }
