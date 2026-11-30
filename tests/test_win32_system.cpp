@@ -1,6 +1,7 @@
 #include "macky/win32_system.hpp"
 
 #include <cassert>
+#include <unistd.h>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -116,7 +117,7 @@ void TestRegistryCreateSetOpenQueryClose() {
 }
 
 void TestRegistryPersistence() {
-    const fs::path temp_file = fs::temp_directory_path() / "macky_reg_test.json";
+    const fs::path temp_file = fs::temp_directory_path() / ("macky_reg_test_" + std::to_string(::getpid()) + ".json");
     fs::remove(temp_file);
 
     assert(macky::Win32Registry::Instance().SaveToFile(temp_file.string()));

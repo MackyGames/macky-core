@@ -21,7 +21,7 @@ namespace fs = std::filesystem;
 namespace {
 
 void CompileMslWithMetalToolchain(const std::string& msl_source, const std::string& name) {
-    const fs::path tmp = fs::temp_directory_path() / "macky_shader_test";
+    const fs::path tmp = fs::temp_directory_path() / ("macky_shader_test_" + std::to_string(getpid()));
     fs::create_directories(tmp);
     const fs::path src = tmp / (name + ".metal");
     const fs::path air = tmp / (name + ".air");

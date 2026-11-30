@@ -4,6 +4,7 @@
 #include "macky/x86_lifter.hpp"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <cassert>
 #include <cstdlib>
@@ -2015,7 +2016,7 @@ int main() {
     assert(lifted.success);
     assert(lifted.wrapped_calls_resolved == 3);
 
-    const fs::path temp_dir = fs::temp_directory_path() / "macky_recomp_test";
+    const fs::path temp_dir = fs::temp_directory_path() / ("macky_recomp_test_" + std::to_string(::getpid()));
     fs::remove_all(temp_dir);
     fs::create_directories(temp_dir / "game" / "Data");
     {

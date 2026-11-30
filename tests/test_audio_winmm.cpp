@@ -3,6 +3,7 @@
 #include "macky/winmm.hpp"
 
 #include <algorithm>
+#include <unistd.h>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -562,7 +563,7 @@ int main() {
     // Never play through the speakers from a test, and keep the FIFO readable headless.
     setenv("MACKY_NO_AUDIO", "1", 1);
 
-    const fs::path tmp = fs::temp_directory_path() / "macky_audio_test";
+    const fs::path tmp = fs::temp_directory_path() / ("macky_audio_test_" + std::to_string(::getpid()));
     fs::remove_all(tmp);
     fs::create_directories(tmp);
     macky::Win32Vfs::Instance().SetGameRoot(tmp.string());

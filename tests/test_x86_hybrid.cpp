@@ -5,6 +5,7 @@
 #include "macky/x86_hybrid.hpp"
 
 #include <algorithm>
+#include <unistd.h>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -762,7 +763,7 @@ void TestSehUnhandled() {
  * then had no Neighborhoods N001..N003 nor SC4Terrains in Documents.
  */
 void TestFindAndCopyFiles() {
-    const fs::path root = fs::temp_directory_path() / "macky_x86_find_copy_test";
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_find_copy_test_" + std::to_string(::getpid()));
     fs::remove_all(root);
     fs::create_directories(root / "T" / "N002");
     fs::create_directories(root / "T" / "N001");
@@ -839,7 +840,7 @@ void TestFindAndCopyFiles() {
  * TempDBSegmentPackedFile_*.tmp files piled up in Documents and the package was never replaced.
  */
 void TestSaveFileMutations() {
-    const fs::path root = fs::temp_directory_path() / "macky_x86_save_mutation_test";
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_save_mutation_test_" + std::to_string(::getpid()));
     fs::remove_all(root);
     fs::create_directories(root / "S");
     std::ofstream(root / "S" / "N001_Neighborhood.package", std::ios::binary) << "OLD-PACKAGE-CONTENT-LONGER";
@@ -1440,7 +1441,7 @@ void TestLoadLibraryByName() {
  * Here the old behavior shows up as a runaway counter and a join that never finishes.
  */
 void TestChangeNotificationBlocksUntilStop() {
-    const fs::path root = fs::temp_directory_path() / "macky_x86_change_notif_test";
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_change_notif_test_" + std::to_string(::getpid()));
     fs::remove_all(root);
     fs::create_directories(root / "W");
     macky::Win32Vfs::Instance().SetGameRoot(root.string());
@@ -1669,7 +1670,7 @@ int main() {
     macky::PeImage pe;
     assert(pe.LoadFromBytes(pe_bytes));
 
-    const fs::path cache_dir = fs::temp_directory_path() / "macky_hybrid_cache_test";
+    const fs::path cache_dir = fs::temp_directory_path() / ("macky_hybrid_cache_test_" + std::to_string(::getpid()));
     fs::remove_all(cache_dir);
 
     macky::X86HybridExecutor exec;

@@ -2,6 +2,7 @@
 #include "macky/win32_vfs.hpp"
 
 #include <algorithm>
+#include <unistd.h>
 #include <cassert>
 #include <cstring>
 #include <filesystem>
@@ -411,7 +412,7 @@ void TestKeepDownloadedAndGameSaveRoot(const fs::path& temp_base) {
 } // namespace
 
 int main() {
-    const fs::path temp_base = fs::temp_directory_path() / "macky_vfs_test";
+    const fs::path temp_base = fs::temp_directory_path() / ("macky_vfs_test_" + std::to_string(::getpid()));
     fs::remove_all(temp_base);
 
     const fs::path game_root = temp_base / "game";
