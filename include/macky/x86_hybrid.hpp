@@ -121,6 +121,9 @@ public:
     bool Pop32(HybridCpuState& cpu, uint32_t& out);
     uint32_t GuestAlloc(uint32_t size_bytes);
     bool FillGuest(uint32_t va, uint8_t value, size_t size);
+    // stderr: who holds the guest address space (VirtualAlloc reservations, heap live/free, bump
+    // cursor, free gaps). Printed when VirtualAlloc(NULL) runs out, to tell a leak from real demand.
+    void PrintAddressSpaceStats() const;
 
     // Guest heap (HeapAlloc/malloc/GlobalAlloc/LocalAlloc): reusable blocks with exact sizes.
     // HeapBlockSize returns the requested size, or 0xFFFFFFFF for a pointer it did not hand out.
@@ -348,8 +351,8 @@ private:
 
     // VirtualAlloc(NULL) address space, as Windows hands out the user space: 64 KB-aligned
     // reservations, lowest free gap first, and MEM_RELEASE gives the range back. The free list
-    // starts as the main window between the image and the bump heap (GuestAlloc), so the whole
-    // window is usable; once it is full, reservations fall back to the bump heap.
+    // starts as the main window between the image and the bump heap (GuestAlloc) plus the arenas
+    // (VallocArena); once those are full, reservations fall back to the bump heap.
     std::map<uint32_t, uint32_t> valloc_live_; // base -> size (64 KB multiple)
     std::map<uint32_t, uint32_t> valloc_free_; // base -> size, coalesced
     uint32_t VirtualReserve(uint32_t size);    // 0 when no gap fits (ERROR_NOT_ENOUGH_MEMORY)
@@ -358,6 +361,38 @@ private:
     // free range is also recorded so MEM_RELEASE gives it back.
     void VirtualClaim(uint32_t va, uint32_t size, bool reserve);
     void VirtualFreeInsert(uint32_t base, uint32_t size);
+
+    // Arenas: VirtualAlloc address space outside the main window, in the free list from LoadPe
+    // but committed (host PROT_READ|PROT_WRITE) only while a reservation holds it, and PROT_NONE
+    // again on MEM_RELEASE. IsGuestRangeMapped finds those reservations in valloc_live_.
+    //  - low:   [main window end, 0x7D000000): the rest of the 2 GB Windows user space, always.
+    //           Stops below PEB.ProcessHeap (0x7D000000), the synthetic HMODULEs (0x7E000000)
+    //           and the trampolines (0x7F000000).
+    //  - upper: [0x81000000, 0xD0000000), 1.25 GB, only for a Large Address Aware process
+    //           (IMAGE_FILE_LARGE_ADDRESS_AWARE in the exe, or SetLargeAddressAware(true) /
+    //           MACKY_LARGE_ADDRESS_AWARE=1, the equivalent of the "4GB patch"). Well clear of
+    //           the TEB/PEB (0x7FFDE000) and the return sentinels (0xDEAD0000, 0xDEAE0000+).
+    struct VallocArena {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+    };
+    std::vector<VallocArena> valloc_arenas_;
+    int large_address_aware_ = -1; // -1: from the exe header (or the env var), 0/1: forced
+    bool large_address_aware_active_ = false;
+    bool InVallocArena(uint64_t lo, uint64_t hi) const;
+    // Explicit-address VirtualAlloc inside an arena: the 64 KB-rounded range must be wholly free;
+    // it becomes a committed reservation. False if any of it is already taken.
+    bool VirtualClaimArena(uint32_t va, uint32_t size);
+
+public:
+    static constexpr uint32_t kLowArenaEnd = 0x7D000000u;
+    static constexpr uint32_t kUpperArenaBase = 0x81000000u;
+    static constexpr uint32_t kUpperArenaEnd = 0xD0000000u;
+    // Before LoadPe: give the guest the upper arena even if the exe is not Large Address Aware.
+    void SetLargeAddressAware(bool on) { large_address_aware_ = on ? 1 : 0; }
+    bool LargeAddressAware() const { return large_address_aware_active_; } // as decided by LoadPe
+
+private:
 
     static constexpr uint32_t kNullGuardEnd = GuestMemory::kNullGuardEnd; // unmapped NULL page range, as on Windows
     static constexpr uint32_t kTebBase = 0x7FFDE000u;

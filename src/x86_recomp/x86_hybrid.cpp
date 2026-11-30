@@ -499,6 +499,29 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
         WriteGuestBytes(image_base_, pe.RawBytes().data(), hdr_bytes);
     }
 
+    // VirtualAlloc arenas beyond the main window (see VallocArena). Large Address Aware comes
+    // from IMAGE_FILE_HEADER.Characteristics (bit 0x20), as Windows decides it at load time.
+    valloc_arenas_.clear();
+    {
+        uint32_t lfanew = 0, chars = 0;
+        const bool exe_laa = ReadGuestU32(image_base_ + 0x3Cu, lfanew) && lfanew < 0x1000u &&
+                             ReadGuestU32(image_base_ + lfanew + 0x14u, chars) && ((chars >> 16) & 0x20u) != 0;
+        const char* env = std::getenv("MACKY_LARGE_ADDRESS_AWARE");
+        large_address_aware_active_ = large_address_aware_ >= 0 ? large_address_aware_ == 1
+                                      : (env && *env)          ? std::strcmp(env, "0") != 0
+                                                               : exe_laa;
+        const uint64_t main_lo = guest_base_, main_hi = static_cast<uint64_t>(guest_base_) + main_size_;
+        auto add_arena = [&](uint64_t lo, uint64_t hi) {
+            if (lo < main_hi && main_lo < hi) lo = std::max(lo, (main_hi + 0xFFFFu) & ~uint64_t{0xFFFFu}); // clip at the window
+            if (lo < main_hi && main_lo < hi) return;
+            if (hi <= lo + 0x10000u) return;
+            valloc_arenas_.push_back({static_cast<uint32_t>(lo), static_cast<uint32_t>(hi)});
+            VirtualFreeInsert(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo));
+        };
+        if (main_hi < kLowArenaEnd) add_arena(main_hi, kLowArenaEnd);
+        if (large_address_aware_active_) add_arena(kUpperArenaBase, kUpperArenaEnd);
+    }
+
     for (const auto& sec : pe.Sections()) {
         const uint32_t sec_va = image_base_ + sec.virtual_address;
         if (sec.name == ".text") {
@@ -622,6 +645,19 @@ bool X86HybridExecutor::IsGuestRangeMapped(uint32_t va, size_t size) const {
     const uint64_t main_lo = std::max<uint64_t>(guest_base_, kNullGuardEnd);
     if (va >= main_lo && end <= static_cast<uint64_t>(guest_base_) + main_size_) return true;
     if (teb_committed_ && va >= kTebBase && end <= static_cast<uint64_t>(kTebBase) + kTebSize) return true;
+    // Arena reservations (committed while live). Adjacent ones may be crossed by one access.
+    if (!valloc_arenas_.empty() && InVallocArena(va, std::max<uint64_t>(end, va + 1u))) {
+        uint64_t p = va;
+        do {
+            auto it = valloc_live_.upper_bound(static_cast<uint32_t>(p));
+            if (it == valloc_live_.begin()) break;
+            --it;
+            const uint64_t r_hi = static_cast<uint64_t>(it->first) + it->second;
+            if (r_hi <= p) break;
+            p = r_hi;
+        } while (p < end);
+        if (p > va && p >= end) return true;
+    }
     for (const auto& reg : dynamic_regions_) {
         if (va >= reg.base && end <= static_cast<uint64_t>(reg.base) + reg.size) return true;
     }
@@ -653,6 +689,8 @@ void X86HybridExecutor::ReleaseDynamicRegion(size_t idx) {
         for (const auto& r : dynamic_regions_) {
             if (overlaps(r.base, static_cast<uint64_t>(r.base) + r.size)) return true;
         }
+        auto lv = valloc_live_.upper_bound(static_cast<uint32_t>(std::min<uint64_t>(b - 1, 0xFFFFFFFFu)));
+        if (lv != valloc_live_.begin() && overlaps(std::prev(lv)->first, uint64_t{std::prev(lv)->first} + std::prev(lv)->second)) return true;
         return false;
     };
     for (uint64_t p = lo; p < hi; p += hp) {
@@ -761,16 +799,27 @@ void X86HybridExecutor::VirtualFreeInsert(uint32_t base, uint32_t size) {
 
 uint32_t X86HybridExecutor::VirtualReserve(uint32_t size) {
     const uint64_t want = (static_cast<uint64_t>(std::max(size, 1u)) + 0xFFFFu) & ~uint64_t{0xFFFFu};
-    // First fit from the lowest address, like Windows' bottom-up VirtualAlloc(NULL).
-    for (auto it = valloc_free_.begin(); it != valloc_free_.end(); ++it) {
-        if (it->second < want) continue;
-        const uint32_t base = it->first;
-        const uint32_t rest = it->second - static_cast<uint32_t>(want);
-        valloc_free_.erase(it);
-        if (rest) valloc_free_[base + static_cast<uint32_t>(want)] = rest;
-        valloc_live_[base] = static_cast<uint32_t>(want);
-        return base;
-    }
+    const uint64_t main_hi = static_cast<uint64_t>(guest_base_) + main_size_;
+    // First fit from the lowest address, like Windows' bottom-up VirtualAlloc(NULL): the main
+    // window's gaps, then the arenas above it (committed on hand-out), and the bump heap last.
+    // HeapAlloc can only grow into the bump heap: with the arenas after it, Sims2EP9's 16 MB
+    // segments used it up and operator new threw std::bad_alloc (0xe5fb2b) at 81.3 G steps.
+    auto first_fit = [&](bool arenas) -> uint32_t {
+        for (auto it = valloc_free_.begin(); it != valloc_free_.end(); ++it) {
+            const bool in_arena = it->first >= main_hi || it->first < guest_base_;
+            if (in_arena != arenas || it->second < want) continue;
+            const uint32_t base = it->first;
+            if (arenas && !memory_.Commit(base, want)) return 0u;
+            const uint32_t rest = it->second - static_cast<uint32_t>(want);
+            valloc_free_.erase(it);
+            if (rest) valloc_free_[base + static_cast<uint32_t>(want)] = rest;
+            valloc_live_[base] = static_cast<uint32_t>(want);
+            return base;
+        }
+        return 0u;
+    };
+    if (const uint32_t base = first_fit(false)) return base;
+    if (const uint32_t base = first_fit(true)) return base;
     // No gap: carve from the bump heap (shared with GuestAlloc), as before.
     const uint32_t aligned_cursor = (heap_cursor_ + 0xFFFFu) & ~0xFFFFu;
     if (aligned_cursor < heap_cursor_ || static_cast<uint64_t>(aligned_cursor) + want > heap_limit_) return 0;
@@ -784,11 +833,36 @@ bool X86HybridExecutor::VirtualReleaseRegion(uint32_t base) {
     if (it == valloc_live_.end()) return false;
     const uint32_t size = it->second;
     valloc_live_.erase(it);
-    // Drop the host pages (RAM back, contents gone) and map them again: zero when reused.
-    // base and size are 64 KB multiples, so whole 16 KB host pages.
+    // Drop the host pages (RAM back, contents gone): zero when reused. base and size are 64 KB
+    // multiples, so whole 16 KB host pages. The main window stays committed; an arena range
+    // stays PROT_NONE (lifted code faults on it, as on Windows) until handed out again.
     memory_.Release(base, size);
-    memory_.Commit(base, size);
+    if (!InVallocArena(base, static_cast<uint64_t>(base) + size)) memory_.Commit(base, size);
     VirtualFreeInsert(base, size);
+    return true;
+}
+
+bool X86HybridExecutor::InVallocArena(uint64_t lo, uint64_t hi) const {
+    for (const auto& a : valloc_arenas_) {
+        if (lo >= a.lo && hi <= a.hi) return true;
+    }
+    return false;
+}
+
+bool X86HybridExecutor::VirtualClaimArena(uint32_t va, uint32_t size) {
+    const uint64_t lo = va & ~uint64_t{0xFFFFu};
+    const uint64_t hi = (static_cast<uint64_t>(va) + std::max(size, 1u) + 0xFFFFu) & ~uint64_t{0xFFFFu};
+    if (!InVallocArena(lo, hi)) return false;
+    auto it = valloc_free_.upper_bound(static_cast<uint32_t>(lo));
+    if (it == valloc_free_.begin()) return false;
+    --it;
+    const uint64_t f_lo = it->first, f_hi = f_lo + it->second;
+    if (f_lo > lo || f_hi < hi) return false; // part of it is already reserved
+    if (!memory_.Commit(static_cast<uint32_t>(lo), hi - lo)) return false;
+    valloc_free_.erase(it);
+    if (f_lo < lo) valloc_free_[static_cast<uint32_t>(f_lo)] = static_cast<uint32_t>(lo - f_lo);
+    if (f_hi > hi) valloc_free_[static_cast<uint32_t>(hi)] = static_cast<uint32_t>(f_hi - hi);
+    valloc_live_[static_cast<uint32_t>(lo)] = static_cast<uint32_t>(hi - lo);
     return true;
 }
 
@@ -809,6 +883,31 @@ void X86HybridExecutor::VirtualClaim(uint32_t va, uint32_t size, bool reserve) {
         if (f_lo < lo) valloc_free_[static_cast<uint32_t>(f_lo)] = static_cast<uint32_t>(lo - f_lo);
         if (f_hi > hi) valloc_free_[static_cast<uint32_t>(hi)] = static_cast<uint32_t>(f_hi - hi);
     }
+}
+
+void X86HybridExecutor::PrintAddressSpaceStats() const {
+    uint64_t v_live = 0, v_free = 0, v_largest = 0, h_live_req = 0, h_live_cap = 0, h_free_small = 0, h_free_large = 0;
+    size_t h_free_small_n = 0;
+    for (const auto& kv : valloc_live_) v_live += kv.second;
+    for (const auto& kv : valloc_free_) { v_free += kv.second; v_largest = std::max<uint64_t>(v_largest, kv.second); }
+    for (const auto& kv : heap_live_) { h_live_req += kv.second.requested; h_live_cap += kv.second.capacity; }
+    for (const auto& kv : heap_free_small_) { h_free_small += uint64_t{kv.first} * kv.second.size(); h_free_small_n += kv.second.size(); }
+    for (const auto& kv : heap_free_large_) h_free_large += kv.first;
+    const double mb = 1.0 / (1024.0 * 1024.0);
+    std::fprintf(stderr,
+                 "[x86 address space] valloc live=%zu (%.1f MB) free=%zu gaps (%.1f MB, largest %.1f MB) | "
+                 "heap live=%zu (%.1f MB req, %.1f MB cap) free small=%zu (%.1f MB) free large=%zu (%.1f MB) | "
+                 "bump cursor=0x%08x limit=0x%08x | dynamic regions=%zu\n",
+                 valloc_live_.size(), v_live * mb, valloc_free_.size(), v_free * mb, v_largest * mb, heap_live_.size(),
+                 h_live_req * mb, h_live_cap * mb, h_free_small_n, h_free_small * mb, heap_free_large_.size(), h_free_large * mb,
+                 heap_cursor_, heap_limit_, dynamic_regions_.size());
+    // Reservation sizes, largest totals first: which allocator holds the space.
+    std::map<uint32_t, std::pair<size_t, uint64_t>> by_size;
+    for (const auto& kv : valloc_live_) { auto& e = by_size[kv.second]; ++e.first; e.second += kv.second; }
+    std::vector<std::pair<uint32_t, std::pair<size_t, uint64_t>>> v(by_size.begin(), by_size.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+    for (size_t i = 0; i < v.size() && i < 8; ++i)
+        std::fprintf(stderr, "  valloc size=0x%x x%zu = %.1f MB\n", v[i].first, v[i].second.first, v[i].second.second * mb);
 }
 
 bool X86HybridExecutor::FillGuest(uint32_t va, uint8_t value, size_t size) {
@@ -849,7 +948,15 @@ uint32_t X86HybridExecutor::HeapAllocBlock(uint32_t size, bool zero) {
     }
     const bool reused = (va != 0);
     if (!va) va = GuestAlloc(cap);
-    if (!va) return 0;
+    if (!va) {
+        // The bump heap is the only place HeapAlloc grows: operator new throws std::bad_alloc next.
+        static int heap_oom_dumps = 0;
+        if (heap_oom_dumps++ < 2) {
+            std::fprintf(stderr, "[x86 HeapAlloc] out of guest heap space: size=0x%x\n", size);
+            PrintAddressSpaceStats();
+        }
+        return 0;
+    }
     // Fresh bump memory is already zero; reused blocks are cleared so no stale data leaks in.
     if (reused || zero) FillGuest(va, 0, got_cap);
     heap_live_[va] = HeapBlock{size, got_cap};
