@@ -162,6 +162,8 @@ public:
     void RequestYield();
     // Where the import being dispatched returns to (the guest call site): diagnostics.
     uint32_t ImportReturnAddress() const { return import_return_va_; }
+    // Virtual step of the current thread when the import was dispatched: diagnostics.
+    uint64_t CurrentStep() const { return current_step_; }
     // Called from an import handler that must wait (e.g. a critical section owned by another
     // thread): the call is undone (stack restored, EIP back on the call) and retried after
     // the other threads run. The handler must not have side effects when it blocks.
@@ -189,6 +191,7 @@ public:
     void AdvanceVirtualClock(uint64_t micros) { clock_offset_us_ += micros; }
 
     uint32_t ImageBase() const { return image_base_; }
+    uint32_t ImageSize() const { return pe_ ? pe_->SizeOfImage() : 0u; }
     uint32_t GuestBase() const { return guest_base_; }
 
     // Live presentation & host input bridge (thread-safe across SDL main thread <-> guest worker)
@@ -200,6 +203,10 @@ public:
             present_cb_(width, height, bgra_pixels);
         }
     }
+    // CAMetalLayer (void*) of the game window. When set, the D3D9 bridge presents the back buffer
+    // straight to it on the GPU (no readback); the frame callback is then only for captures.
+    void SetPresentMetalLayer(void* ca_metal_layer) { present_layer_ = ca_metal_layer; }
+    void* PresentMetalLayer() const { return present_layer_; }
 
     struct HostWindowEvent {
         uint32_t message = 0;
@@ -313,6 +320,7 @@ private:
     // RemoveDirectory{A,W} over the VFS. Registered after RegisterKernelMiscShims, which still
     // carries the old always-TRUE RemoveDirectoryA stub.
     void RegisterFileMutationShims();
+    void RegisterChangeNotificationShims(); // after RegisterSyncShims: replaces the misc stubs
     void SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t node);
     void SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition);
     void SehResume(HybridCpuState& cpu, const SehWalk& w); // NtContinue(CONTEXT)
@@ -476,6 +484,7 @@ private:
     std::vector<uint8_t> tls_template_; // implicit TLS (__declspec(thread)) initial data
     uint32_t tls_block_size_ = 4096u;
     PresentFrameCallback present_cb_;
+    void* present_layer_ = nullptr;
     std::mutex host_events_mutex_;
     std::vector<HostWindowEvent> host_events_;
     std::atomic<bool> has_host_events_{false};

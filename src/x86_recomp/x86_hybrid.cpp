@@ -1073,6 +1073,7 @@ void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterDxDiagShims(*this);
     RegisterDirectXShims();
     RegisterSyncShims(*this);
+    RegisterChangeNotificationShims(); // waitable, never-signaled handles: replaces the misc stubs above
     // A CallGuest target returns here: restore the caller's stack, run the continuation and
     // make the interrupted import return (or chain the next guest call).
     guest_call_tramp_ = RegisterSyntheticTrampoline("__macky_guest_call_return", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {

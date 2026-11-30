@@ -27,6 +27,41 @@ bool TraceFiles() {
 }
 constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
 
+// MACKY_TRACE_VALLOC_BT=<step>: from that virtual step on, every VirtualAlloc and every
+// HeapAlloc/HeapReAlloc of 64 KB or more prints its guest call stack (ebp chain, then a raw scan
+// for image return addresses, which also crosses lifted frames), and the address space stats
+// are printed every 5,000M steps. It found the change-notification leak below.
+uint64_t TraceAllocFrom() {
+    static const uint64_t v = [] { const char* e = std::getenv("MACKY_TRACE_VALLOC_BT"); return e ? std::strtoull(e, nullptr, 0) : UINT64_MAX; }();
+    return v;
+}
+void TraceAlloc(X86HybridExecutor& exec, const HybridCpuState& cpu, const char* tag, uint32_t a, uint32_t b) {
+    static uint64_t next_stats = 0;
+    if (exec.CurrentStep() >= next_stats) {
+        std::fprintf(stderr, "[allocbt] step=%llu ", static_cast<unsigned long long>(exec.CurrentStep()));
+        exec.PrintAddressSpaceStats();
+        next_stats = exec.CurrentStep() + 5000000000ull;
+    }
+    std::fprintf(stderr, "[allocbt] %s step=%llu tid=%u a=0x%x b=0x%x ret=0x%08x ebp=0x%08x |", tag,
+                 static_cast<unsigned long long>(exec.CurrentStep()), exec.CurrentThreadId(), a, b, exec.ImportReturnAddress(), cpu.regs[5]);
+    uint32_t fp = cpu.regs[5];
+    for (int i = 0; i < 12 && fp; ++i) {
+        uint32_t next = 0, ret = 0;
+        if (!exec.ReadGuestU32(fp, next) || !exec.ReadGuestU32(fp + 4, ret)) break;
+        std::fprintf(stderr, " 0x%08x", ret);
+        if (next <= fp) break;
+        fp = next;
+    }
+    std::fprintf(stderr, " || stk:");
+    const uint32_t img_lo = exec.ImageBase(), img_hi = img_lo + exec.ImageSize();
+    for (uint32_t i = 0; i < 64; ++i) {
+        uint32_t v = 0;
+        if (!exec.ReadGuestU32(cpu.regs[4] + i * 4, v)) break;
+        if (v >= img_lo && v < img_hi) std::fprintf(stderr, " %u:0x%08x", i, v);
+    }
+    std::fprintf(stderr, "\n");
+}
+
 // Guest UTF-16 string -> UTF-8 (host paths are UTF-8; surrogate pairs included).
 std::string ReadGuestWideUtf8(X86HybridExecutor& exec, uint32_t va, uint32_t max_chars = 4096) {
     std::string out;
@@ -411,6 +446,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         const uint32_t aligned_sz = (std::max(sz, 0x1000u) + 0xFFFu) & ~0xFFFu;
         const bool trace = std::getenv("MACKY_TRACE_VALLOC") != nullptr;
         if (trace) std::fprintf(stderr, "[valloc] addr=0x%08x size=0x%x type=0x%x ret=0x%08x\n", addr, sz, type, exec.ImportReturnAddress());
+        if (exec.CurrentStep() >= TraceAllocFrom()) TraceAlloc(exec, cpu, "VirtualAlloc", addr, sz);
         if (addr != 0) {
             // Outside the main window (or an earlier region): commit it in the flat 4 GB space,
             // so the interpreter and lifted code (guest_mem + va) see the same zeroed pages.
@@ -1057,6 +1093,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         uint32_t h = 0, flags = 0, p = 0, sz = 0;
         if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, p) || !exec.Pop32(cpu, sz)) return false;
         (void)h;
+        if (sz >= 0x10000u && exec.CurrentStep() >= TraceAllocFrom()) TraceAlloc(exec, cpu, "HeapReAlloc", p, sz);
         // HEAP_ZERO_MEMORY (0x08) zeroes the growth; HEAP_REALLOC_IN_PLACE_ONLY (0x10) never moves.
         cpu.regs[0] = exec.HeapReAllocBlock(p, sz, (flags & 0x10u) != 0, (flags & 0x08u) != 0);
         return true;
@@ -1350,6 +1387,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         uint32_t heap = 0, flags = 0, sz = 0;
         if (!exec.Pop32(cpu, heap) || !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, sz)) return false;
         (void)heap;
+        if (sz >= 0x10000u && exec.CurrentStep() >= TraceAllocFrom()) TraceAlloc(exec, cpu, "HeapAlloc", heap, sz);
         cpu.regs[0] = exec.HeapAllocBlock(sz, (flags & 0x08u) != 0); // HEAP_ZERO_MEMORY
         return true;
     });
@@ -3313,6 +3351,55 @@ void X86HybridExecutor::RegisterFileMutationShims() {
             return true;
         });
     }
+}
+
+// Find{First,Next,Close}ChangeNotification. On Windows the handle is a waitable object that is
+// signaled only when the watched folder changes, and FindNextChangeNotification re-arms it.
+// Nothing outside the guest writes its folders, so here it is a manual-reset event from the
+// sync table that never fires: WaitFor*Objects(INFINITE) on it blocks like on Windows.
+// The old stub in x86_shims_kernel_misc.cpp returned a handle unknown to the sync table, which
+// the waits treat as signaled. Sims2EP9 0x7c0086/0x7c00b8 (folder watcher thread): every wait
+// returned WAIT_OBJECT_0 at once and each pass posted a "folder changed" message (0x7bfea0 ->
+// new 0x2c + string copy 0x406ede), filling 1.97 GB of guest heap by step ~82.6B.
+// Must run after RegisterSyncShims: it creates the event through the CreateEventA handler.
+void X86HybridExecutor::RegisterChangeNotificationShims() {
+    for (const char* name : {"FindFirstChangeNotificationA", "FindFirstChangeNotificationW"}) {
+        const bool wide = name[27] == 'W';
+        RegisterImportHandler(name, [wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t path_va = 0, subtree = 0, filter = 0;
+            if (!exec.Pop32(cpu, path_va) || !exec.Pop32(cpu, subtree) || !exec.Pop32(cpu, filter)) return false;
+            const std::string p = !path_va ? std::string() : wide ? ReadGuestWideUtf8(exec, path_va) : exec.ReadGuestCString(path_va, 1024);
+            const DWORD attrs = p.empty() ? 0xFFFFFFFFu : GetFileAttributesA(p.c_str());
+            if (attrs == 0xFFFFFFFFu || (attrs & 0x10u) == 0) { // not an existing folder
+                SetLastError(attrs == 0xFFFFFFFFu ? 3u : 267u); // ERROR_PATH_NOT_FOUND / ERROR_DIRECTORY
+                cpu.regs[0] = 0xFFFFFFFFu;                       // INVALID_HANDLE_VALUE
+            } else {
+                auto it = exec.import_handlers_.find("CreateEventA");
+                // CreateEventA(lpEventAttributes=NULL, bManualReset=TRUE, bInitialState=FALSE, lpName=NULL)
+                if (it == exec.import_handlers_.end() || !exec.Push32(cpu, 0u) || !exec.Push32(cpu, 0u) ||
+                    !exec.Push32(cpu, 1u) || !exec.Push32(cpu, 0u) || !it->second(cpu, exec))
+                    return false;
+                SetLastError(0u);
+            }
+            if (TraceFiles())
+                std::fprintf(stderr, "[file] FindFirstChangeNotification '%s' subtree=%u filter=0x%x -> 0x%08x\n", p.c_str(), subtree,
+                             filter, cpu.regs[0]);
+            return true;
+        });
+    }
+    // Re-arm: the event was never signaled, so it stays unsignaled.
+    RegisterImportHandler("FindNextChangeNotification", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t h = 0;
+        if (!exec.Pop32(cpu, h)) return false;
+        const bool ok = IsSyncHandle(h);
+        if (!ok) SetLastError(6u); // ERROR_INVALID_HANDLE
+        cpu.regs[0] = ok ? 1u : 0u;
+        return true;
+    });
+    RegisterImportHandler("FindCloseChangeNotification", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        auto it = exec.import_handlers_.find("CloseHandle"); // same argument, same result
+        return it != exec.import_handlers_.end() && it->second(cpu, exec);
+    });
 }
 
 } // namespace macky

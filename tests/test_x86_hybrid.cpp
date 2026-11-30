@@ -1105,6 +1105,85 @@ void TestLoadLibraryByName() {
     assert(rd(kOut + 0x84u) != 0u && rd(kOut + 0x84u) != handle(1)); // LoadLibraryW(L"dsound.dll")
     std::cout << "[test_x86_hybrid] LoadLibrary: glide2x -> NULL + 126, ddraw/d3d9/dsound distinct handles OK.\n";
 }
+/**
+ * A change-notification handle is waitable and stays unsignaled while nothing touches the
+ * folder: the watcher thread blocks in WaitForMultipleObjects({change, stop}, INFINITE) until
+ * the stop event. Sims2EP9's folder watcher (0x7c0086/0x7c00b8) has this exact shape. Before the
+ * fix the handle was unknown to the sync table and counted as signaled, so each wait returned
+ * WAIT_OBJECT_0 at once and every pass posted a message: 1.97 GB of guest heap by step ~82.6B.
+ * Here the old behavior shows up as a runaway counter and a join that never finishes.
+ */
+void TestChangeNotificationBlocksUntilStop() {
+    const fs::path root = fs::temp_directory_path() / "macky_x86_change_notif_test";
+    fs::remove_all(root);
+    fs::create_directories(root / "W");
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+    // IAT: 0x403060 CreateThread, 64 FindFirstChangeNotificationA, 68 CreateEventA,
+    // 6C WaitForMultipleObjects, 70 FindNextChangeNotification, 74 SetEvent,
+    // 78 WaitForSingleObject, 7C Sleep, 80 FindCloseChangeNotification
+    std::vector<uint8_t> code = {
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0, 0, 0
+        0x68, 0x00, 0x11, 0x40, 0x00,             // push 0x401100 (watcher)
+        0x6A, 0x00, 0x6A, 0x00,                   // push 0, 0
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [CreateThread]
+        0x8B, 0xF0,                               // mov esi, eax
+        0x6A, 0x0A,                               // push 10
+        0xFF, 0x15, 0x7C, 0x30, 0x40, 0x00,       // call [Sleep]   (the watcher arms and waits)
+        0xFF, 0x35, 0x14, 0x20, 0x40, 0x00,       // push [0x402014] (stop event)
+        0xFF, 0x15, 0x74, 0x30, 0x40, 0x00,       // call [SetEvent]
+        0x6A, 0xFF, 0x56,                         // push INFINITE, push esi
+        0xFF, 0x15, 0x78, 0x30, 0x40, 0x00,       // call [WaitForSingleObject] (join)
+        0x6A, 0x18, 0x6A, 0x01,                   // push filter, push TRUE
+        0x68, 0x20, 0x21, 0x40, 0x00,             // push 0x402120 ("C:\nope")
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [FindFirstChangeNotificationA]
+        0xA3, 0x04, 0x20, 0x40, 0x00,             // mov [0x402004], eax
+        0xA1, 0x00, 0x20, 0x40, 0x00,             // mov eax, [0x402000] (passes that saw a "change")
+        0xC3,                                     // ret
+    };
+    code.resize(0x100, 0xCC);
+    const std::vector<uint8_t> watcher = {        // 0x401100
+        0x6A, 0x18, 0x6A, 0x01,                   // push 0x18 (SIZE|LAST_WRITE), push TRUE
+        0x68, 0x00, 0x21, 0x40, 0x00,             // push 0x402100 ("C:\W")
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [FindFirstChangeNotificationA]
+        0xA3, 0x10, 0x20, 0x40, 0x00,             // mov [0x402010], eax
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x01, 0x6A, 0x00, // CreateEventA(NULL, TRUE, FALSE, NULL)
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,
+        0xA3, 0x14, 0x20, 0x40, 0x00,             // mov [0x402014], eax
+        // loop:
+        0x6A, 0xFF, 0x6A, 0x00,                   // push INFINITE, push FALSE
+        0x68, 0x10, 0x20, 0x40, 0x00, 0x6A, 0x02, // push handles, push 2
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // call [WaitForMultipleObjects]
+        0x85, 0xC0, 0x75, 0x14,                   // test eax, eax; jnz done
+        0xFF, 0x05, 0x00, 0x20, 0x40, 0x00,       // inc dword [0x402000]
+        0xFF, 0x35, 0x10, 0x20, 0x40, 0x00,       // push [0x402010]
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [FindNextChangeNotification]
+        0xEB, 0xD7,                               // jmp loop
+        // done:
+        0xFF, 0x35, 0x10, 0x20, 0x40, 0x00,       // push [0x402010]
+        0xFF, 0x15, 0x80, 0x30, 0x40, 0x00,       // call [FindCloseChangeNotification]
+        0x33, 0xC0, 0xC2, 0x04, 0x00,             // xor eax, eax; ret 4
+    };
+    code.insert(code.end(), watcher.begin(), watcher.end());
+    auto bytes = BuildImportPe32(code, {"CreateThread", "FindFirstChangeNotificationA", "CreateEventA", "WaitForMultipleObjects",
+                                        "FindNextChangeNotification", "SetEvent", "WaitForSingleObject", "Sleep",
+                                        "FindCloseChangeNotification"});
+    std::memcpy(bytes.data() + 0x600 + 0x100, "C:\\W", 5);
+    std::memcpy(bytes.data() + 0x600 + 0x120, "C:\\nope", 8);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(30000000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] change notification: " << res.error << "\n";
+    assert(res.halted_cleanly);   // the watcher saw the stop event and the join finished
+    assert(res.exit_eax == 0u);   // no phantom "folder changed" passes
+    uint32_t h = 0, missing = 0;
+    assert(exec.ReadGuestU32(0x00402010u, h) && h != 0u && h != 0xFFFFFFFFu);
+    assert(exec.ReadGuestU32(0x00402004u, missing) && missing == 0xFFFFFFFFu); // missing folder: INVALID_HANDLE_VALUE
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] FindFirstChangeNotification: unsignaled until stop, no phantom changes OK.\n";
+}
 } // namespace
 
 int main() {
@@ -1124,6 +1203,7 @@ int main() {
     TestVirtualAllocWholeWindowAndRelease();
     TestVirtualAllocNoLeakAndLargeAddressAware();
     TestLoadLibraryByName();
+    TestChangeNotificationBlocksUntilStop();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;
