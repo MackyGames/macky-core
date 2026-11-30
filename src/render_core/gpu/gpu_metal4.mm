@@ -10,15 +10,25 @@
 // - MTL4ArgumentTable per stage (vertex, fragment); vertex streams use dynamic strides.
 // - Metal 4 does not track hazards: every encoder opens with a conservative queue
 //   barrier (all prior work -> this encoder's stages). Tighten with Metal System Trace.
+// - One device visibility buffer (kMaxOcclusionQueries x 8 B) attached to every render pass
+//   in Accumulate mode; BeginOcclusionQuery zeroes its counter on the CPU.
+// - GpuPresenter renders into a CAMetalDrawable inside the caller's list; Submit brackets the
+//   commit with waitForDrawable / signalDrawable and presents.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include "macky/gpu/gpu_device.hpp"
+#include "macky/gpu/gpu_presenter.hpp"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -44,6 +54,7 @@ struct BufferImpl : GpuBuffer {
 
 struct TextureImpl : GpuTexture {
     id<MTLTexture> tex;
+    id<MTLTexture> srgb;   // view of `tex` (desc.srgb_view); shares its allocation
 };
 
 struct SamplerImpl : GpuSampler {
@@ -140,6 +151,23 @@ uint32_t BytesPerPixel(GpuFormat f) {
 }
 
 bool HasStencil(GpuFormat f) { return f == GpuFormat::D32Float_S8; }
+
+// sRGB variant for srgb_view. Already-sRGB formats map to themselves; Invalid = no variant.
+MTLPixelFormat SrgbVariant(GpuFormat f) {
+    switch (f) {
+        case GpuFormat::BGRA8:
+        case GpuFormat::BGRA8_sRGB: return MTLPixelFormatBGRA8Unorm_sRGB;
+        case GpuFormat::RGBA8:
+        case GpuFormat::RGBA8_sRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
+        case GpuFormat::BC1:
+        case GpuFormat::BC1_sRGB: return MTLPixelFormatBC1_RGBA_sRGB;
+        case GpuFormat::BC2:
+        case GpuFormat::BC2_sRGB: return MTLPixelFormatBC2_RGBA_sRGB;
+        case GpuFormat::BC3:
+        case GpuFormat::BC3_sRGB: return MTLPixelFormatBC3_RGBA_sRGB;
+        default: return MTLPixelFormatInvalid;
+    }
+}
 
 MTLVertexFormat ToMtlVertexFormat(GpuVertexFormat f) {
     switch (f) {
@@ -244,13 +272,13 @@ MTLSamplerAddressMode ToMtlAddress(GpuAddress a) {
     return MTLSamplerAddressModeRepeat;
 }
 
-// Metal only has three border colors. border_rgba is 0xAARRGGBB (D3DCOLOR); any other
-// value falls to the nearest of the three by alpha and luminance. Open deviation:
-// arbitrary border colors need a shader-side clamp.
-MTLSamplerBorderColor ToMtlBorder(uint32_t argb) {
-    const uint32_t a = argb >> 24;
+// Metal only has three border colors. border_rgba is RGBA8 in memory order (R = byte 0,
+// G = byte 1, B = byte 2, A = byte 3; see gpu_types.hpp); any other value falls to the
+// nearest of the three by alpha and luminance. Open deviation: arbitrary border colors
+// need a shader-side clamp.
+MTLSamplerBorderColor ToMtlBorder(uint32_t rgba) {
+    const uint32_t r = rgba & 0xFF, g = (rgba >> 8) & 0xFF, b = (rgba >> 16) & 0xFF, a = rgba >> 24;
     if (a < 0x80) return MTLSamplerBorderColorTransparentBlack;
-    const uint32_t r = (argb >> 16) & 0xFF, g = (argb >> 8) & 0xFF, b = argb & 0xFF;
     return (r + g + b) >= 3 * 0x80 ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
 }
 
@@ -288,6 +316,7 @@ MTLPrimitiveTopologyClass ToMtlTopologyClass(GpuPrimitive p) {
 }
 
 constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+constexpr GpuTimeline kQueryPending = ~GpuTimeline(0);
 
 } // namespace
 
@@ -341,6 +370,9 @@ struct GpuDevice::Impl {
 
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<SamplerImpl>>> samplers;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuDepthStencilState>>> depth_states;
+
+    id<MTLBuffer> visibility;                 // kMaxOcclusionQueries uint64 counters (Shared)
+    std::vector<GpuTimeline> query_done;      // timeline that ends each query; kQueryPending = not yet
 
     GpuTimeline Completed() const { return event.signaledValue; }
 
@@ -479,6 +511,10 @@ size_t GpuRingBuffer::FreeBlockCount() const {
 struct GpuCompiler::Impl {
     GpuDevice::Impl* dev = nullptr;
     id<MTL4Compiler> compiler;
+    id<MTL4PipelineDataSetSerializer> serializer;   // captures every pipeline binary
+    MTL4CompilerTaskOptions* task_options;          // lookupArchives = opened archives
+    NSMutableArray<id<MTL4Archive>>* archives;
+    size_t archive_hits = 0;
     MTLCompileOptions* options;
     std::unordered_map<uint64_t, std::unique_ptr<GpuShader>> shaders;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> pipelines;
@@ -605,10 +641,22 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
         // Metal 4 pipelines take depth/stencil formats from the render pass, so
         // desc.depth_stencil_format only participates in the cache key.
 
+        // Fast path: a pipeline an earlier run serialized. A miss returns nil and falls through
+        // to the compiler, which still searches the same archives for its functions.
+        id<MTLRenderPipelineState> pso = nil;
+        for (id<MTL4Archive> archive in impl_->archives) {
+            pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
+            if (pso) {
+                ++impl_->archive_hits;
+                break;
+            }
+        }
         NSError* err = nil;
-        id<MTLRenderPipelineState> pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
-                                                                          compilerTaskOptions:nil
-                                                                                        error:&err];
+        if (!pso) {
+            pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
+                                                    compilerTaskOptions:impl_->task_options
+                                                                  error:&err];
+        }
         if (!pso) {
             std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n",
                          err ? err.localizedDescription.UTF8String : "unknown");
@@ -627,6 +675,52 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
 
 size_t GpuCompiler::PrecompiledCount() const { return impl_->pipeline_count; }
 
+bool GpuCompiler::OpenArchive(const std::string& path) {
+    @autoreleasepool {
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        NSError* err = nil;
+        id<MTL4Archive> archive = [impl_->dev->device newArchiveWithURL:url error:&err];
+        if (!archive) {
+            std::fprintf(stderr, "[gpu] OpenArchive %s failed: %s\n", path.c_str(),
+                         err ? err.localizedDescription.UTF8String : "unknown");
+            return false;
+        }
+        archive.label = url.lastPathComponent;
+        [impl_->archives addObject:archive];
+        impl_->task_options.lookupArchives = impl_->archives;
+        return true;
+    }
+}
+
+bool GpuCompiler::SerializeArchive(const std::string& path) {
+    @autoreleasepool {
+        if (!impl_->serializer) return false;
+        const std::string tmp = path + ".tmp";
+        ::unlink(tmp.c_str());
+        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
+        NSError* err = nil;
+        if (![impl_->serializer serializeAsArchiveAndFlushToURL:url error:&err]) {
+            std::fprintf(stderr, "[gpu] SerializeArchive %s failed: %s\n", path.c_str(),
+                         err ? err.localizedDescription.UTF8String : "unknown");
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        // Force the bytes to disk before the rename makes them visible under `path`.
+        const int fd = ::open(tmp.c_str(), O_RDONLY);
+        const bool synced = fd >= 0 && ::fcntl(fd, F_FULLFSYNC) == 0;
+        if (fd >= 0) ::close(fd);
+        if (!synced || std::rename(tmp.c_str(), path.c_str()) != 0) {
+            std::fprintf(stderr, "[gpu] SerializeArchive %s: fsync/rename failed\n", path.c_str());
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        return true;
+    }
+}
+
+size_t GpuCompiler::ArchiveCount() const { return impl_->archives.count; }
+size_t GpuCompiler::ArchiveHitCount() const { return impl_->archive_hits; }
+
 // ================================================================================================
 // GpuCommandList
 // ================================================================================================
@@ -642,6 +736,9 @@ struct GpuCommandList::Impl {
     MTLStages pending_after = 0;
     MTLStages pending_before = 0;
     std::vector<PendingReadback> readbacks;
+    int64_t active_query = -1;               // occlusion query counting right now
+    std::vector<uint32_t> ended_queries;     // get their timeline at Submit
+    id<CAMetalDrawable> drawable;            // GpuPresenter target, presented by Submit
 
     void OpenBarrier(id<MTL4CommandEncoder> enc, MTLStages before) {
         // Conservative: wait for all prior queue work before this encoder's stages.
@@ -664,6 +761,21 @@ struct GpuCommandList::Impl {
         if (blit) return;
         blit = [cb computeCommandEncoder];
         OpenBarrier(blit, MTLStageBlit | MTLStageDispatch);
+    }
+
+    // Metal 4 runs commands of one encoder concurrently: order dependent transfers.
+    void BlitBarrier() {
+        [blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                    beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                      visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+
+    void SetQueryMode() {
+        if (!render) return;
+        if (active_query >= 0)
+            [render setVisibilityResultMode:MTLVisibilityResultModeCounting offset:NSUInteger(active_query) * 8u];
+        else
+            [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     }
 };
 
@@ -705,6 +817,8 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
         }
         rp.renderTargetWidth = w;
         rp.renderTargetHeight = h;
+        rp.visibilityResultBuffer = L.dev->visibility;
+        rp.visibilityResultType = MTLVisibilityResultTypeAccumulate;   // queries may span passes
         L.render = [L.cb renderCommandEncoderWithDescriptor:rp];
         assert(L.render && "renderCommandEncoderWithDescriptor failed");
     }
@@ -712,6 +826,7 @@ void GpuCommandList::BeginRenderPass(const GpuRenderPassDesc& d) {
     [L.render setArgumentTable:L.vtable atStages:MTLRenderStageVertex];
     [L.render setArgumentTable:L.ftable atStages:MTLRenderStageFragment];
     L.pipeline = nullptr;
+    if (L.active_query >= 0) L.SetQueryMode();
 }
 
 void GpuCommandList::SetPipeline(GpuPipeline* p) {
@@ -725,6 +840,21 @@ void GpuCommandList::SetDepthStencil(GpuDepthStencilState* s, uint32_t front_ref
     assert(impl_->render);
     [impl_->render setDepthStencilState:s ? s->state : nil];
     [impl_->render setStencilFrontReferenceValue:front_ref backReferenceValue:back_ref];
+}
+
+void GpuCommandList::SetRasterState(GpuCull cull, GpuWinding winding, float depth_bias, float slope_bias,
+                                    bool wireframe) {
+    assert(impl_->render);
+    id<MTL4RenderCommandEncoder> r = impl_->render;
+    [r setCullMode:cull == GpuCull::Front ? MTLCullModeFront : cull == GpuCull::Back ? MTLCullModeBack : MTLCullModeNone];
+    [r setFrontFacingWinding:winding == GpuWinding::Clockwise ? MTLWindingClockwise : MTLWindingCounterClockwise];
+    [r setDepthBias:depth_bias slopeScale:slope_bias clamp:0.0f];
+    [r setTriangleFillMode:wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
+}
+
+void GpuCommandList::SetBlendColor(const float c[4]) {
+    assert(impl_->render);
+    [impl_->render setBlendColorRed:c[0] green:c[1] blue:c[2] alpha:c[3]];
 }
 
 void GpuCommandList::SetViewport(const float v[6]) {
@@ -755,9 +885,10 @@ void GpuCommandList::SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_addre
     if (stages & kStageFragment) [impl_->ftable setAddress:gpu_address atIndex:slot];
 }
 
-void GpuCommandList::SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex) {
+void GpuCommandList::SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb) {
     assert(slot < kMaxTextureSlots && tex);
-    const MTLResourceID id = ToResourceID(tex->resource_id);
+    const MTLResourceID id = ToResourceID(use_srgb && tex->srgb_resource_id ? tex->srgb_resource_id
+                                                                            : tex->resource_id);
     if (stages & kStageVertex) [impl_->vtable setTexture:id atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setTexture:id atIndex:slot];
 }
@@ -797,6 +928,27 @@ void GpuCommandList::EndRenderPass() {
     impl_->pipeline = nullptr;
 }
 
+void GpuCommandList::BeginOcclusionQuery(uint32_t index) {
+    Impl& L = *impl_;
+    assert(index < kMaxOcclusionQueries && L.active_query < 0);
+    if (index >= kMaxOcclusionQueries) return;
+    // Accumulate mode adds to the counter, so it starts at zero. The GPU no longer touches
+    // it: the caller does not reuse an index that is still in flight.
+    static_cast<uint64_t*>(L.dev->visibility.contents)[index] = 0;
+    L.dev->query_done[index] = kQueryPending;
+    L.active_query = index;
+    L.SetQueryMode();
+}
+
+void GpuCommandList::EndOcclusionQuery() {
+    Impl& L = *impl_;
+    assert(L.active_query >= 0);
+    if (L.active_query < 0) return;
+    L.ended_queries.push_back(static_cast<uint32_t>(L.active_query));
+    L.active_query = -1;
+    L.SetQueryMode();
+}
+
 void GpuCommandList::UploadTexture(GpuTexture* tex, uint32_t level, uint32_t slice, GpuAllocation src,
                                    uint32_t pitch, uint32_t slice_pitch) {
     assert(tex);
@@ -806,6 +958,9 @@ void GpuCommandList::UploadTexture(GpuTexture* tex, uint32_t level, uint32_t sli
     if (!buf) return;
     impl_->EnsureBlit();
     const GpuTextureDesc& d = tex->desc;
+    assert(level < std::max(1u, d.mip_levels));
+    assert(d.type != GpuTextureType::Cube || slice < 6);
+    assert(d.type != GpuTextureType::Tex3D || slice == 0);
     const uint32_t w = std::max(1u, d.width >> level);
     const uint32_t h = std::max(1u, d.height >> level);
     const uint32_t depth = d.type == GpuTextureType::Tex3D ? std::max(1u, d.depth >> level) : 1u;
@@ -820,6 +975,15 @@ void GpuCommandList::UploadTexture(GpuTexture* tex, uint32_t level, uint32_t sli
               destinationOrigin:MTLOriginMake(0, 0, 0)];
 }
 
+void GpuCommandList::GenerateMipmaps(GpuTexture* tex) {
+    assert(tex);
+    if (!tex || tex->desc.mip_levels < 2) return;
+    impl_->EnsureBlit();
+    impl_->BlitBarrier();   // after uploads to mip 0 in this encoder
+    [impl_->blit generateMipmapsForTexture:static_cast<TextureImpl*>(tex)->tex];
+    impl_->BlitBarrier();   // before readbacks/copies of the new mips
+}
+
 void GpuCommandList::CopyBuffer(uint64_t dst, uint64_t src, size_t bytes) {
     size_t doff = 0, soff = 0;
     id<MTLBuffer> dbuf = impl_->dev->Resolve(dst, &doff);
@@ -830,12 +994,15 @@ void GpuCommandList::CopyBuffer(uint64_t dst, uint64_t src, size_t bytes) {
     [impl_->blit copyFromBuffer:sbuf sourceOffset:soff toBuffer:dbuf destinationOffset:doff size:bytes];
 }
 
-void GpuCommandList::ReadbackTexture(GpuTexture* tex, void* dst, size_t dst_pitch) {
+void GpuCommandList::ReadbackTexture(GpuTexture* tex, void* dst, size_t dst_pitch, uint32_t level,
+                                     uint32_t slice) {
     assert(tex && dst);
     const uint32_t bpp = BytesPerPixel(tex->desc.format);
     assert(bpp && "ReadbackTexture: compressed/depth formats are not supported");
     if (!bpp) return;
-    const uint32_t w = tex->desc.width, h = tex->desc.height;
+    assert(level < std::max(1u, tex->desc.mip_levels));
+    const uint32_t w = std::max(1u, tex->desc.width >> level), h = std::max(1u, tex->desc.height >> level);
+    const bool is3d = tex->desc.type == GpuTextureType::Tex3D;
     PendingReadback rb;
     rb.row_bytes = static_cast<size_t>(w) * bpp;
     rb.src_pitch = AlignUp(rb.row_bytes, 256);
@@ -849,10 +1016,11 @@ void GpuCommandList::ReadbackTexture(GpuTexture* tex, void* dst, size_t dst_pitc
     rb.staging.label = @"macky.gpu.readback";
     impl_->dev->AddResident(rb.staging);
     impl_->EnsureBlit();
+    impl_->BlitBarrier();   // after earlier transfers of this encoder (uploads, mip generation)
     [impl_->blit copyFromTexture:static_cast<TextureImpl*>(tex)->tex
-                     sourceSlice:0
-                     sourceLevel:0
-                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSlice:is3d ? 0 : slice
+                     sourceLevel:level
+                    sourceOrigin:MTLOriginMake(0, 0, is3d ? slice : 0)
                       sourceSize:MTLSizeMake(w, h, 1)
                         toBuffer:rb.staging
                destinationOffset:0
@@ -980,10 +1148,24 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
         }
         [I.queue addResidencySet:I.residency];
 
+        I.visibility = [dev newBufferWithLength:kMaxOcclusionQueries * sizeof(uint64_t)
+                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (!I.visibility) return nullptr;
+        I.visibility.label = @"macky.gpu.visibility";
+        std::memset(I.visibility.contents, 0, I.visibility.length);
+        I.query_done.assign(kMaxOcclusionQueries, kQueryPending);
+        I.AddResident(I.visibility);
+
         auto ci = std::make_unique<GpuCompiler::Impl>();
         ci->dev = &I;
+        MTL4PipelineDataSetSerializerDescriptor* sd = [MTL4PipelineDataSetSerializerDescriptor new];
+        sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        ci->serializer = [dev newPipelineDataSetSerializerWithDescriptor:sd];
+        ci->task_options = [MTL4CompilerTaskOptions new];
+        ci->archives = [NSMutableArray array];
         MTL4CompilerDescriptor* cd = [MTL4CompilerDescriptor new];
         cd.label = @"macky.gpu.compiler";
+        cd.pipelineDataSetSerializer = ci->serializer;
         ci->compiler = [dev newCompilerWithDescriptor:cd error:&err];
         if (!ci->compiler) {
             std::fprintf(stderr, "[gpu] newCompiler failed: %s\n",
@@ -1030,7 +1212,13 @@ GpuTexture* GpuDevice::CreateTexture(const GpuTextureDesc& d) {
                 td.textureType = MTLTextureType2DArray;
                 td.arrayLength = std::max(1u, d.depth);
                 break;
-            case GpuTextureType::Cube: td.textureType = MTLTextureTypeCube; break;
+            case GpuTextureType::Cube:
+                if (d.width != d.height) {
+                    std::fprintf(stderr, "[gpu] CreateTexture: cube faces must be square (%ux%u)\n", d.width, d.height);
+                    return nullptr;
+                }
+                td.textureType = MTLTextureTypeCube;
+                break;
             case GpuTextureType::Tex3D:
                 td.textureType = MTLTextureType3D;
                 td.depth = std::max(1u, d.depth);
@@ -1049,12 +1237,29 @@ GpuTexture* GpuDevice::CreateTexture(const GpuTextureDesc& d) {
         td.usage = usage ? usage : MTLTextureUsageShaderRead;
         td.storageMode = MTLStorageModePrivate;
         td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        // TODO(gpu): srgb_view (MTLTextureUsagePixelFormatView + second resource id) is pending.
+        MTLPixelFormat srgb_format = MTLPixelFormatInvalid;
+        if (d.srgb_view) {
+            srgb_format = SrgbVariant(d.format);
+            if (srgb_format == MTLPixelFormatInvalid) {
+                std::fprintf(stderr, "[gpu] CreateTexture: srgb_view on a format without an sRGB variant\n");
+                return nullptr;
+            }
+            if (srgb_format != td.pixelFormat) td.usage |= MTLTextureUsagePixelFormatView;
+        }
 
         auto t = std::make_unique<TextureImpl>();
         t->tex = [I.device newTextureWithDescriptor:td];
         if (!t->tex) return nullptr;
         t->resource_id = t->tex.gpuResourceID._impl;
+        if (d.srgb_view) {
+            if (srgb_format == td.pixelFormat) {
+                t->srgb_resource_id = t->resource_id;
+            } else {
+                t->srgb = [t->tex newTextureViewWithPixelFormat:srgb_format];
+                if (!t->srgb) return nullptr;
+                t->srgb_resource_id = t->srgb.gpuResourceID._impl;
+            }
+        }
         t->desc = d;
         I.AddResident(t->tex);
         I.textures.push_back(std::move(t));
@@ -1201,10 +1406,23 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
         [I.residency commit];
         I.residency_dirty = false;
     }
+    assert(L.active_query < 0 && "occlusion query still active at Submit");
+    if (L.active_query >= 0) {
+        L.ended_queries.push_back(static_cast<uint32_t>(L.active_query));
+        L.active_query = -1;
+    }
     id<MTL4CommandBuffer> bufs[1] = {L.cb};
+    if (L.drawable) [I.queue waitForDrawable:L.drawable];
     [I.queue commit:bufs count:1];
+    if (L.drawable) {
+        [I.queue signalDrawable:L.drawable];
+        [L.drawable present];
+        L.drawable = nil;
+    }
     const GpuTimeline t = ++I.submitted;
     [I.queue signalEvent:I.event value:t];
+    for (uint32_t q : L.ended_queries) I.query_done[q] = t;
+    L.ended_queries.clear();
     I.slot_fence[I.slot] = t;
     I.ring->Retire(t);
     for (auto& rb : L.readbacks) {
@@ -1235,5 +1453,189 @@ std::string GpuDevice::Name() const { return impl_->device.name.UTF8String; }
 uint64_t GpuDevice::RecommendedWorkingSet() const { return impl_->device.recommendedMaxWorkingSetSize; }
 bool GpuDevice::SupportsBC() const { return impl_->device.supportsBCTextureCompression; }
 size_t GpuDevice::PendingDestroyCount() const { return impl_->deferred.size(); }
+
+bool GpuDevice::ReadOcclusionResult(uint32_t index, uint64_t* samples) const {
+    assert(index < kMaxOcclusionQueries && samples);
+    if (index >= kMaxOcclusionQueries || !samples) return false;
+    const GpuTimeline t = impl_->query_done[index];
+    if (t == kQueryPending || t > impl_->Completed()) return false;
+    *samples = static_cast<const uint64_t*>(impl_->visibility.contents)[index];
+    return true;
+}
+
+// ================================================================================================
+// GpuPresenter
+// ================================================================================================
+
+namespace {
+
+const char* kPresentMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct PVOut { float4 pos [[position]]; float2 uv; };
+// Fullscreen triangle; the viewport places it on the letterboxed rectangle.
+vertex PVOut macky_present_vs(uint vid [[vertex_id]]) {
+    const float2 p = float2(float((vid << 1) & 2u), float(vid & 2u));
+    PVOut o;
+    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = p;
+    return o;
+}
+fragment float4 macky_present_ps(PVOut in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                 sampler smp [[sampler(0)]]) {
+    return src.sample(smp, in.uv);
+}
+)MSL";
+
+} // namespace
+
+struct GpuPresenter::Impl {
+    GpuDevice& device;
+    CAMetalLayer* layer = nil;
+    id<MTLLibrary> library;
+    id<MTL4ArgumentTable> table;
+    const GpuSampler* nearest = nullptr;
+    const GpuSampler* linear = nullptr;
+    std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> pipelines;   // by drawable format
+
+    explicit Impl(GpuDevice& d) : device(d) {}
+};
+
+GpuPresenter::GpuPresenter(GpuDevice& device) : impl_(std::make_unique<Impl>(device)) {}
+
+GpuPresenter::~GpuPresenter() {
+    if (!impl_->layer) return;
+    GpuDevice::Impl& D = *impl_->device.impl_;
+    if (D.submitted) impl_->device.Wait(D.submitted);   // drawables still in flight use the set
+    [D.queue removeResidencySet:impl_->layer.residencySet];
+}
+
+bool GpuPresenter::Attach(void* ca_metal_layer) {
+    GpuDevice::Impl& D = *impl_->device.impl_;
+    id obj = (__bridge id)ca_metal_layer;
+    if (!obj || ![obj isKindOfClass:[CAMetalLayer class]]) return false;
+    CAMetalLayer* layer = (CAMetalLayer*)obj;
+    if (impl_->layer == layer) return true;
+    @autoreleasepool {
+        if (!impl_->library) {
+            MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
+            ld.source = [NSString stringWithUTF8String:kPresentMsl];
+            ld.options = D.compiler->impl_->options;
+            ld.name = @"macky.gpu.present";
+            NSError* err = nil;
+            impl_->library = [D.compiler->impl_->compiler newLibraryWithDescriptor:ld error:&err];
+            if (!impl_->library) {
+                std::fprintf(stderr, "[gpu] GpuPresenter: shader failed: %s\n",
+                             err ? err.localizedDescription.UTF8String : "unknown");
+                return false;
+            }
+            MTL4ArgumentTableDescriptor* ad = [MTL4ArgumentTableDescriptor new];
+            ad.maxBufferBindCount = 1;
+            ad.maxTextureBindCount = 1;
+            ad.maxSamplerStateBindCount = 1;
+            ad.label = @"macky.gpu.present";
+            impl_->table = [D.device newArgumentTableWithDescriptor:ad error:&err];
+            if (!impl_->table) return false;
+            GpuSamplerDesc sd;
+            sd.u = sd.v = sd.w = GpuAddress::ClampToEdge;
+            sd.mag = sd.min = GpuFilter::Nearest;
+            impl_->nearest = impl_->device.GetSampler(sd);
+            sd.mag = sd.min = GpuFilter::Linear;
+            impl_->linear = impl_->device.GetSampler(sd);
+            if (!impl_->nearest || !impl_->linear) return false;
+        }
+        if (impl_->layer) {
+            if (D.submitted) impl_->device.Wait(D.submitted);
+            [D.queue removeResidencySet:impl_->layer.residencySet];
+        }
+        layer.device = D.device;
+        impl_->layer = layer;
+        [D.queue addResidencySet:layer.residencySet];   // Metal 4: drawables are not implicit
+    }
+    return true;
+}
+
+void GpuPresenter::FitRect(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh, GpuScale scale, float out[4]) {
+    sw = std::max(1u, sw);
+    sh = std::max(1u, sh);
+    double w = 0.0, h = 0.0;
+    const uint32_t k = std::min(dw / sw, dh / sh);
+    if (scale == GpuScale::Integer && k >= 1) {
+        w = double(sw) * k;
+        h = double(sh) * k;
+    } else {
+        const double f = std::min(double(dw) / sw, double(dh) / sh);
+        w = std::max(1.0, std::floor(sw * f + 0.5));
+        h = std::max(1.0, std::floor(sh * f + 0.5));
+    }
+    out[0] = float(std::floor((dw - w) / 2.0));
+    out[1] = float(std::floor((dh - h) / 2.0));
+    out[2] = float(w);
+    out[3] = float(h);
+}
+
+bool GpuPresenter::Present(GpuCommandList* list, const GpuTexture* src, GpuScale scale) {
+    Impl& P = *impl_;
+    if (!P.layer || !list || !src) return false;
+    GpuCommandList::Impl& L = *list->impl_;
+    assert(!L.render && "GpuPresenter::Present inside a render pass");
+    assert(!L.drawable && "one Present per command list");
+    if (L.render || L.drawable) return false;
+    @autoreleasepool {
+        id<CAMetalDrawable> drawable = [P.layer nextDrawable];
+        if (!drawable) return false;
+        id<MTLTexture> target = drawable.texture;
+
+        __strong id<MTLRenderPipelineState>& pso = P.pipelines[target.pixelFormat];
+        if (!pso) {
+            MTL4LibraryFunctionDescriptor* vs = [MTL4LibraryFunctionDescriptor new];
+            vs.library = P.library;
+            vs.name = @"macky_present_vs";
+            MTL4LibraryFunctionDescriptor* fs = [MTL4LibraryFunctionDescriptor new];
+            fs.library = P.library;
+            fs.name = @"macky_present_ps";
+            MTL4RenderPipelineDescriptor* pd = [MTL4RenderPipelineDescriptor new];
+            pd.vertexFunctionDescriptor = vs;
+            pd.fragmentFunctionDescriptor = fs;
+            pd.colorAttachments[0].pixelFormat = target.pixelFormat;
+            pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+            NSError* err = nil;
+            GpuCompiler::Impl& C = *P.device.impl_->compiler->impl_;
+            pso = [C.compiler newRenderPipelineStateWithDescriptor:pd compilerTaskOptions:C.task_options error:&err];
+            if (!pso) {
+                std::fprintf(stderr, "[gpu] GpuPresenter: pipeline failed: %s\n",
+                             err ? err.localizedDescription.UTF8String : "unknown");
+                P.pipelines.erase(target.pixelFormat);
+                return false;
+            }
+        }
+
+        L.EndBlit();
+        MTL4RenderPassDescriptor* rp = [MTL4RenderPassDescriptor new];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;   // letterbox bars
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.renderTargetWidth = target.width;
+        rp.renderTargetHeight = target.height;
+        id<MTL4RenderCommandEncoder> enc = [L.cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return false;
+        L.OpenBarrier(enc, MTLStageVertex | MTLStageFragment);
+
+        float r[4];
+        FitRect(src->desc.width, src->desc.height, uint32_t(target.width), uint32_t(target.height), scale, r);
+        const MTLViewport vp = {r[0], r[1], r[2], r[3], 0.0, 1.0};
+        const GpuSampler* smp = scale == GpuScale::Bilinear ? P.linear : P.nearest;
+        [P.table setTexture:ToResourceID(src->resource_id) atIndex:0];
+        [P.table setSamplerState:ToResourceID(smp->resource_id) atIndex:0];
+        [enc setRenderPipelineState:pso];
+        [enc setArgumentTable:P.table atStages:MTLRenderStageFragment];
+        [enc setViewport:vp];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        L.drawable = drawable;
+    }
+    return true;
+}
 
 } // namespace macky::gpu

@@ -172,6 +172,9 @@ struct GpuTextureDesc {
     uint32_t mip_levels = 1;
     uint8_t sample_count = 1;
     uint8_t usage = kUsageSampled;
+    // Also create an sRGB view of a linear format (BGRA8, RGBA8, BC1, BC2, BC3) and expose it as
+    // GpuTexture::srgb_resource_id (D3DSAMP_SRGBTEXTURE toggles per draw on the same texture).
+    // Formats without an sRGB variant fail CreateTexture; *_sRGB formats reuse resource_id.
     bool srgb_view = false;
 };
 
@@ -186,6 +189,8 @@ struct GpuSamplerDesc {
     uint8_t pad0 = 0;
     float lod_min_clamp = 0.0f;
     float lod_bias = 0.0f;
+    // RGBA8 in memory order: R in the low byte, A in the high byte (0xAABBGGRR), the same
+    // packing d3d9_to_gpu.cpp produces from a D3DCOLOR (0xAARRGGBB).
     uint32_t border_rgba = 0;
     GpuCompare compare = GpuCompare::Never;
     uint8_t pad1[3]{};

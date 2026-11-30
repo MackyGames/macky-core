@@ -259,6 +259,43 @@ constexpr const char* kFallbackNames[] = {"wireframe", "pointlist", "stages_gt_4
 static_assert(sizeof(kFallbackNames) / sizeof(kFallbackNames[0]) == static_cast<size_t>(FallbackReason::Count),
               "one name per FallbackReason");
 
+// Groups of device state that feed BuildGpuDraw. A setter marks its group only when the value
+// really changes (games re-send the same states every draw); BuildGpuDraw rebuilds only the
+// sections of its cached descriptor whose groups are dirty (RefreshDrawCache).
+enum DirtyBits : uint32_t {
+    kDirtyRs = 1u << 0,         // SetRenderState
+    kDirtyTss = 1u << 1,        // SetTextureStageState
+    kDirtySampler = 1u << 2,    // SetSamplerState
+    kDirtyTextures = 1u << 3,   // SetTexture. Bound per draw (contents / LOD change without a call): no cached section
+    kDirtyStreams = 1u << 4,    // SetStreamSource. Buffers are bound per draw: no cached section
+    kDirtyVertexFormat = 1u << 10, // SetFVF, SetVertexDeclaration
+    kDirtyShaders = 1u << 5,    // SetVertexShader, SetPixelShader
+    kDirtyTransforms = 1u << 6, // SetTransform, MultiplyTransform
+    kDirtyLights = 1u << 7,     // SetLight, LightEnable, SetMaterial
+    kDirtyTargets = 1u << 8,    // SetDepthStencilSurface, SetViewport (SetRenderTarget: kDirtyAll)
+    kDirtyClipFog = 1u << 9,    // SetClipPlane, SetScissorRect
+    kDirtyAll = 0xFFFFFFFFu,    // Reset, StateBlock::Apply, an object destroyed (its id can come back)
+};
+
+// Vertex elements of the current FVF or declaration (same reading as the reference rasterizer).
+struct VertexElement { uint32_t stream, offset, type, usage, index; };
+
+// The state-derived part of the GPU draw descriptor, kept between draws (see DirtyBits).
+// `base` never holds per-draw fields (streams, indices, counts, textures, targets): each draw
+// copies it and fills those on the copy.
+struct DrawCache {
+    GpuDrawDesc base;
+    std::vector<VertexElement> elements; // CurrentElements, reused
+    // Why the cached state cannot run on the GPU, by section (checked in BuildGpuDraw's order).
+    const char* shader_err = nullptr;
+    const char* stage_err = nullptr;
+    const char* layout_err = nullptr;
+    bool fill_err = false;
+    bool prog_vs = false, ps30 = false;
+    uint32_t stream_mask = 0; // streams the layout reads
+    const void* ps_shader = nullptr; // Bridge::GpuShader of dev.ps when translatable
+};
+
 struct Bridge {
     X86HybridExecutor* exec = nullptr;
     std::unordered_map<uint32_t, Res> res;
@@ -329,6 +366,16 @@ struct Bridge {
     // the device untouched until Apply; otherwise the device itself.
     DeviceState& W() { return recording ? recording->snap : dev; }
     StateMask* Rec() { return recording ? &recording->mask : nullptr; }
+
+    // Draw descriptor cache (DirtyBits). While recording, setters write the block, not the device.
+    uint32_t dirty = kDirtyAll;
+    void Dirty(uint32_t bits) { if (!recording) dirty |= bits; }
+    DrawCache draw_cache;
+    // Per-draw scratch reused between draws (GpuDraw): the descriptor handed to the backend,
+    // transient vertex / index bytes, and expanded triangle-fan indices.
+    GpuDrawDesc draw_desc;
+    std::vector<std::vector<uint8_t>> draw_keep;
+    std::vector<uint32_t> draw_fan;
 
     void ReleaseGpu(uint32_t obj) {
         targets.erase(obj);
@@ -409,6 +456,7 @@ struct Bridge {
         }
         ReleaseGpu(obj);
         state_blocks.erase(obj);
+        dirty = kDirtyAll; // the cache may point at this object (shader, declaration), and its id is reused
         vram_used -= std::min(vram_used, r->vram_bytes);
         if (r->container == 0) {
             for (size_t i = 0; i < r->mem.size(); ++i) FreeMem(r->mem[i], SubresourceBytes(*r, static_cast<uint32_t>(i)));
@@ -564,10 +612,10 @@ struct Bridge {
 
 Handler Method(size_t nargs, Body body) {
     return [nargs, body](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        // stdcall arguments: one guest read of [esp, esp + 4n), then pop them (same as n Pop32).
         uint32_t a[16]{};
-        for (size_t i = 0; i < nargs; ++i) {
-            if (!e.Pop32(cpu, a[i])) return false;
-        }
+        if (nargs && !e.ReadGuestBytes(cpu.regs[4], a, nargs * 4u)) return false;
+        cpu.regs[4] += static_cast<uint32_t>(nargs * 4u);
         cpu.regs[0] = body(e, a);
         return true;
     };
@@ -1291,6 +1339,7 @@ uint32_t StateBlockApply(Bridge& b, uint32_t obj) {
     auto it = b.state_blocks.find(obj);
     if (it == b.state_blocks.end()) return kInvalidCall;
     CopyMasked(it->second.mask, it->second.snap, b.W());
+    b.Dirty(kDirtyAll);
     if (StateMask* rec = b.Rec()) rec->Merge(it->second.mask);
     return kOk;
 }
@@ -1725,12 +1774,10 @@ GpuVertexFormat GpuFormatFromDecl(uint32_t type) {
     }
 }
 
-// Vertex elements of the current FVF or declaration (same reading as the reference rasterizer).
-struct VertexElement { uint32_t stream, offset, type, usage, index; };
-
-std::vector<VertexElement> CurrentElements(Bridge& b) {
+// Vertex elements of the current FVF or declaration into `out` (reused between calls).
+void CurrentElements(Bridge& b, std::vector<VertexElement>& out) {
     const DeviceState& d = b.dev;
-    std::vector<VertexElement> out;
+    out.clear();
     if (!(d.use_fvf || !d.vdecl)) {
         if (const Res* decl = b.Find(d.vdecl)) {
             for (size_t i = 0; i + 8 <= decl->blob.size(); i += 8) {
@@ -1740,7 +1787,7 @@ std::vector<VertexElement> CurrentElements(Bridge& b) {
                 out.push_back({stream, static_cast<uint32_t>(e[2] | (e[3] << 8)), e[4], e[6], e[7]});
             }
         }
-        return out;
+        return;
     }
     const uint32_t f = d.fvf;
     uint32_t off = 0;
@@ -1760,7 +1807,6 @@ std::vector<VertexElement> CurrentElements(Bridge& b) {
         out.push_back({0, off, n - 1u, 5, t});
         off += n * 4u;
     }
-    return out;
 }
 
 void MatMul4(const float* a, const float* m, float* out) { // row-major: out = a * m
@@ -1791,33 +1837,253 @@ const Bridge::GpuShader* GpuShaderFor(Bridge& b, uint32_t obj) {
     return it->second.handle ? &it->second : nullptr;
 }
 
+// Rebuilds the sections of the cached draw descriptor whose state groups changed (DirtyBits).
+// Each section writes every field it owns, so the result equals building it from scratch.
+// Order matters: later sections read what earlier ones derived (prog_vs, lighting_enabled).
+void RefreshDrawCache(Bridge& b) {
+    const uint32_t m = b.dirty;
+    if (!m) return;
+    b.dirty = 0;
+    DeviceState& d = b.dev;
+    DrawCache& c = b.draw_cache;
+    GpuDrawDesc& g = c.base;
+    auto rs_f = [&d](uint32_t state, float def) {
+        uint32_t bits = 0;
+        if (!d.render_states.Find(state, bits)) return def;
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+
+    // ---- Vertex layout: the whole declaration for a vertex shader, FF attribute slots otherwise.
+    // POSITIONT vertices skip the vertex shader (as the reference rasterizer draws them).
+    if (m & (kDirtyVertexFormat | kDirtyShaders)) {
+        CurrentElements(b, c.elements);
+        bool pretransformed = false;
+        for (const VertexElement& e : c.elements) pretransformed |= e.usage == 9;
+        c.prog_vs = d.vs && !pretransformed;
+        for (GpuVertexAttribute& at : g.attrs) at = GpuVertexAttribute{};
+        for (GpuVertexElement& el : g.elements) el = GpuVertexElement{};
+        g.element_count = 0;
+        g.pretransformed = false;
+        c.layout_err = nullptr;
+        for (const VertexElement& e : c.elements) {
+            if (c.prog_vs) {
+                const GpuVertexFormat f = GpuFormatFromDecl(e.type);
+                if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; break; }
+                if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; break; }
+                if (g.element_count >= kGpuMaxElements) { c.layout_err = "vertex declaration size"; break; }
+                g.elements[g.element_count++] = {f, e.stream, e.offset, e.usage, e.index};
+                continue;
+            }
+            int slot = -1;
+            if ((e.usage == 0 || e.usage == 9) && e.index == 0) { slot = kGpuAttrPosition; if (e.usage == 9) g.pretransformed = true; }
+            else if (e.usage == 10 && e.index < 2) slot = static_cast<int>(kGpuAttrColor0 + e.index);
+            else if (e.usage == 5 && e.index < 4) slot = static_cast<int>(kGpuAttrTex0 + e.index);
+            else if (e.usage == 3 && e.index == 0) slot = kGpuAttrNormal;    // D3DDECLUSAGE_NORMAL (lighting)
+            else if (e.usage == 4 && e.index == 0) slot = kGpuAttrPointSize; // D3DDECLUSAGE_PSIZE
+            if (slot < 0) continue; // blend weights, tangents...: not used by the FF path yet
+            const GpuVertexFormat f = GpuFormatFromDecl(e.type);
+            if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; break; }
+            if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; break; }
+            g.attrs[slot] = {f, e.stream, e.offset};
+        }
+        if (!c.layout_err && !c.prog_vs && g.attrs[kGpuAttrPosition].format == GpuVertexFormat::Invalid) c.layout_err = "no position";
+        c.stream_mask = 0;
+        for (const GpuVertexAttribute& at : g.attrs)
+            if (at.format != GpuVertexFormat::Invalid && at.stream < 32) c.stream_mask |= 1u << at.stream;
+        for (uint32_t e = 0; e < g.element_count; ++e) if (g.elements[e].stream < 32) c.stream_mask |= 1u << g.elements[e].stream;
+    }
+
+    // ---- Shaders (a vertex shader only runs on untransformed vertices: needs the layout).
+    // The pixel shader is looked up only when the vertex shader translated, as before.
+    if (m & (kDirtyVertexFormat | kDirtyShaders)) {
+        c.shader_err = nullptr;
+        c.ps_shader = nullptr;
+        g.vertex_shader = g.pixel_shader = 0;
+        if (c.prog_vs) {
+            const Bridge::GpuShader* sh = GpuShaderFor(b, d.vs);
+            if (!sh) c.shader_err = "vertex shader not translatable";
+            else g.vertex_shader = sh->handle;
+        }
+        if (d.ps && !c.shader_err) {
+            const Bridge::GpuShader* sh = GpuShaderFor(b, d.ps);
+            if (!sh) c.shader_err = "pixel shader not translatable";
+            else { g.pixel_shader = sh->handle; c.ps_shader = sh; }
+        }
+        const Res* ps_obj = d.ps ? b.Find(d.ps) : nullptr;
+        c.ps30 = ps_obj && ps_obj->blob.size() >= 4 && ps_obj->blob[1] >= 3u; // version token 0xFFFF0300: major in byte 1
+    }
+
+    // ---- Pixel shader samplers (D3DSAMP_* of the samplers it declares).
+    if (m & (kDirtySampler | kDirtyShaders | kDirtyVertexFormat)) {
+        const auto* sh = static_cast<const Bridge::GpuShader*>(c.ps_shader);
+        for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
+            g.samplers[s] = GpuSampler{};
+            if (sh && (sh->sampler_mask & (1u << s))) FillSamplerState(g.samplers[s], d.sampler[s]);
+        }
+    }
+
+    // ---- Texture stages (stops at the first COLOROP DISABLE, like the reference rasterizer);
+    // a pixel shader replaces them.
+    if (m & (kDirtyTss | kDirtySampler | kDirtyShaders)) {
+        for (GpuTextureStage& st : g.stages) st = GpuTextureStage{};
+        g.stage_count = 0;
+        c.stage_err = nullptr;
+        uint32_t stages = 0;
+        while (!d.ps && stages < 8 && d.tss[stages][1] > 1u) ++stages;
+        if (stages > kGpuMaxStages) {
+            c.stage_err = "more than 4 texture stages";
+        } else {
+            g.stage_count = stages;
+            for (uint32_t s = 0; s < stages; ++s) {
+                const auto& t = d.tss[s];
+                GpuTextureStage& st = g.stages[s];
+                st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
+                st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
+                st.result_arg = t[28];
+                st.texcoord_index = t[11] & 0xFFFFu;
+                if (st.texcoord_index > 3) { c.stage_err = "texcoord index > 3"; break; }
+                FillSamplerState(st, d.sampler[s]);
+            }
+        }
+    }
+
+    // ---- Render states. Fixed-function lighting and points: defaults are D3D9's
+    // (D3DRENDERSTATETYPE): COLORVERTEX / LOCALVIEWER TRUE, DIFFUSEMATERIALSOURCE COLOR1,
+    // SPECULARMATERIALSOURCE COLOR2, AMBIENT / EMISSIVE MATERIAL; POINTSIZE 1.0, POINTSIZE_MIN 1.0,
+    // POINTSIZE_MAX 64.0, POINTSCALE_A 1.0. Fog: FOGENABLE FALSE, FOGCOLOR 0, FOGTABLEMODE /
+    // FOGVERTEXMODE D3DFOG_NONE, FOGSTART 0.0, FOGEND 1.0, FOGDENSITY 1.0, RANGEFOGENABLE FALSE;
+    // ps_3_0 does its own fog: the fixed-function blend is off for it.
+    if (m & (kDirtyRs | kDirtyTargets | kDirtyShaders | kDirtyVertexFormat)) {
+        c.fill_err = RsOr(d, 8, 3) != 3; // D3DRS_FILLMODE != SOLID
+        g.scissor_enable = RsOr(d, 174, 0) != 0;
+        g.cull = RsOr(d, 22, 3);
+        g.depth_test = RsOr(d, 7, 0) != 0 && d.depth_stencil != 0;
+        g.depth_write = RsOr(d, 14, 1) != 0;
+        g.depth_func = RsOr(d, 23, 4);
+        // Stencil needs a depth-stencil surface bound (like ZENABLE); Metal draws it directly.
+        g.stencil_enable = RsOr(d, 52, 0) != 0 && d.depth_stencil != 0;  // D3DRS_STENCILENABLE
+        g.stencil_fail = RsOr(d, 53, 1); g.stencil_zfail = RsOr(d, 54, 1); g.stencil_pass = RsOr(d, 55, 1);
+        g.stencil_func = RsOr(d, 56, 8);
+        g.stencil_ref = RsOr(d, 57, 0);
+        g.stencil_mask = RsOr(d, 58, 0xFFFFFFFFu); g.stencil_write_mask = RsOr(d, 59, 0xFFFFFFFFu);
+        g.two_sided_stencil = RsOr(d, 185, 0) != 0;                       // D3DRS_TWOSIDEDSTENCILMODE
+        g.ccw_stencil_fail = RsOr(d, 186, 1); g.ccw_stencil_zfail = RsOr(d, 187, 1);
+        g.ccw_stencil_pass = RsOr(d, 188, 1); g.ccw_stencil_func = RsOr(d, 189, 8);
+        g.blend = RsOr(d, 27, 0) != 0;
+        g.src_blend = RsOr(d, 19, 2); g.dst_blend = RsOr(d, 20, 1); g.blend_op = RsOr(d, 171, 1);
+        g.separate_alpha = RsOr(d, 206, 0) != 0;
+        g.src_blend_alpha = RsOr(d, 207, 2); g.dst_blend_alpha = RsOr(d, 208, 1); g.blend_op_alpha = RsOr(d, 209, 1);
+        g.blend_factor = RsOr(d, 193, 0xFFFFFFFFu);
+        g.write_mask = RsOr(d, 168, 0xFu);
+        // D3DRS_COLORWRITEENABLE1..3 (190..192), default 0xF.
+        for (uint32_t i = 0; i < 3; ++i) g.extra_write_masks[i] = RsOr(d, 190u + i, 0xFu) & 0xFu;
+        g.alpha_test = RsOr(d, 15, 0) != 0;
+        g.alpha_func = RsOr(d, 25, 8);
+        g.alpha_ref = RsOr(d, 24, 0) & 0xFFu;
+        g.texture_factor = RsOr(d, 60, 0xFFFFFFFFu);
+        g.lighting_enabled = !c.prog_vs && !g.pretransformed && RsOr(d, 137, 1) != 0; // D3DRS_LIGHTING
+        g.specular_enabled = RsOr(d, 29, 0) != 0;                                     // D3DRS_SPECULARENABLE
+        g.color_vertex = RsOr(d, 141, 1) != 0;                                        // D3DRS_COLORVERTEX
+        g.local_viewer = RsOr(d, 142, 1) != 0;                                        // D3DRS_LOCALVIEWER
+        g.normalize_normals = RsOr(d, 143, 0) != 0;                                   // D3DRS_NORMALIZENORMALS
+        g.ambient_color = RsOr(d, 139, 0);                                            // D3DRS_AMBIENT
+        g.diffuse_source = RsOr(d, 145, 1); g.specular_source = RsOr(d, 146, 2);
+        g.ambient_source = RsOr(d, 147, 0); g.emissive_source = RsOr(d, 148, 0);
+        g.point_size = rs_f(154, 1.0f);
+        g.point_size_min = rs_f(155, 1.0f);
+        g.point_size_max = std::min(rs_f(166, 64.0f), 64.0f); // D3DCAPS9.MaxPointSize
+        g.point_sprite_enable = RsOr(d, 156, 0) != 0;
+        g.point_scale_enable = RsOr(d, 157, 0) != 0;
+        g.point_scale_a = rs_f(158, 1.0f); g.point_scale_b = rs_f(159, 0.0f); g.point_scale_c = rs_f(160, 0.0f);
+        g.fog_enable = RsOr(d, 28, 0) != 0 && !c.ps30;  // D3DRS_FOGENABLE
+        g.fog_color = RsOr(d, 34, 0);                   // D3DRS_FOGCOLOR
+        g.fog_table_mode = RsOr(d, 35, 0);              // D3DRS_FOGTABLEMODE
+        g.fog_vertex_mode = RsOr(d, 140, 0);            // D3DRS_FOGVERTEXMODE
+        g.fog_range = RsOr(d, 48, 0) != 0;              // D3DRS_RANGEFOGENABLE
+        g.fog_start = rs_f(36, 0.0f); g.fog_end = rs_f(37, 1.0f); g.fog_density = rs_f(38, 1.0f);
+        // User clip planes (D3DRS_CLIPPLANEENABLE); D3DRS_CLIPPING FALSE turns clipping off altogether.
+        g.clip_plane_enable = RsOr(d, 136, 1) != 0 ? (RsOr(d, 152, 0) & 0x3Fu) : 0u;
+    }
+
+    // ---- Transforms.
+    if (m & kDirtyTransforms) {
+        float wv[16];
+        MatMul4(Transform(d, 256).data(), Transform(d, 2).data(), wv); // WORLD * VIEW
+        MatMul4(wv, Transform(d, 3).data(), g.wvp);                    // * PROJECTION
+        std::memcpy(g.world, Transform(d, 256).data(), 64);
+        std::memcpy(g.view, Transform(d, 2).data(), 64);
+        // Table fog depth ("Eye-Relative vs. Z-based Depth", Direct3D 9): eye-relative w when the
+        // projection matrix is perspective (_34 != 0, D3DPRASTERCAPS_WFOG), else z (ZFOG).
+        g.fog_wfog = Transform(d, 3)[11] != 0.0f;
+    }
+
+    // ---- Viewport.
+    if (m & kDirtyTargets) {
+        for (int i = 0; i < 4; ++i) g.viewport[i] = static_cast<float>(d.viewport[i]);
+        std::memcpy(&g.viewport[4], &d.viewport[4], 8); // MinZ, MaxZ (floats)
+    }
+
+    // ---- Scissor rectangle and user clip planes (SetScissorRect, SetClipPlane).
+    if (m & kDirtyClipFog) {
+        for (int i = 0; i < 4; ++i) g.scissor[i] = static_cast<int32_t>(d.scissor[i]);
+        for (uint32_t p = 0; p < kGpuMaxClipPlanes; ++p) std::memcpy(g.clip_planes[p], d.clip_planes[p].data(), 16);
+    }
+
+    // ---- Material and lights (the light list only when lighting is on).
+    if (m & (kDirtyLights | kDirtyRs | kDirtyShaders | kDirtyVertexFormat)) {
+        float diffuse[4];
+        std::memcpy(diffuse, d.material, 16);
+        auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+        g.default_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+        std::memcpy(&g.material, d.material, 68); // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive, Power
+        for (GpuLight& gl : g.lights) gl = GpuLight{};
+        g.light_count = 0;
+        if (g.lighting_enabled) {
+            // Enabled lights in index order, at most MaxActiveLights (8).
+            uint32_t on[kGpuMaxLights];
+            uint32_t n_on = 0;
+            for (const auto& kv : d.light_enable) {
+                if (!kv.second || !d.lights.count(kv.first)) continue;
+                // Keep the kGpuMaxLights lowest indices, sorted (insertion into a small array).
+                uint32_t pos = n_on;
+                while (pos > 0 && on[pos - 1] > kv.first) --pos;
+                if (pos >= kGpuMaxLights) continue;
+                const uint32_t last = std::min<uint32_t>(n_on, kGpuMaxLights - 1);
+                for (uint32_t k = last; k > pos; --k) on[k] = on[k - 1];
+                on[pos] = kv.first;
+                if (n_on < kGpuMaxLights) ++n_on;
+            }
+            for (uint32_t k = 0; k < n_on; ++k) {
+                const uint8_t* l = d.lights[on[k]].data(); // D3DLIGHT9 (104 bytes)
+                GpuLight& gl = g.lights[g.light_count++];
+                std::memcpy(&gl.type, l, 4);
+                std::memcpy(gl.diffuse, l + 4, 16);
+                std::memcpy(gl.specular, l + 20, 16);
+                std::memcpy(gl.ambient, l + 36, 16);
+                std::memcpy(gl.position, l + 52, 12);
+                std::memcpy(gl.direction, l + 64, 12);
+                std::memcpy(&gl.range, l + 76, 28); // Range, Falloff, Attenuation0..2, Theta, Phi
+            }
+        }
+    }
+}
+
 // Translates the current draw into `g`. Returns the reason it cannot run on the GPU, or nullptr.
-// kind: 0 DP, 1 DIP, 2 DPUP, 3 DIPUP (args as the method got them).
+// kind: 0 DP, 1 DIP, 2 DPUP, 3 DIPUP (args as the method got them). The state-derived part comes
+// from the draw cache (RefreshDrawCache); the reasons are checked in the same order as always.
 const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g, std::vector<std::vector<uint8_t>>& keep,
                          std::vector<uint32_t>& fan) {
     DeviceState& d = b.dev;
-    const std::vector<VertexElement> elements = CurrentElements(b);
-    // POSITIONT vertices skip the vertex shader (as the reference rasterizer draws them).
-    bool pretransformed = false;
-    for (const VertexElement& e : elements) pretransformed |= e.usage == 9;
-    const bool prog_vs = d.vs && !pretransformed;
-    if (prog_vs) {
-        const Bridge::GpuShader* sh = GpuShaderFor(b, d.vs);
-        if (!sh) return "vertex shader not translatable";
-        g.vertex_shader = sh->handle;
-        g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b;
-    }
-    if (d.ps) {
-        const Bridge::GpuShader* sh = GpuShaderFor(b, d.ps);
-        if (!sh) return "pixel shader not translatable";
-        g.pixel_shader = sh->handle;
-        g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b;
-        for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
-            if (!(sh->sampler_mask & (1u << s))) continue;
-            FillSamplerState(g.samplers[s], d.sampler[s]);
-        }
-    }
-    if (RsOr(d, 8, 3) != 3) return "fill mode";           // D3DRS_FILLMODE != SOLID
+    RefreshDrawCache(b);
+    const DrawCache& c = b.draw_cache;
+    g = c.base;
+    if (c.shader_err) return c.shader_err;
+    // Constant banks: pointers taken per draw (the vectors belong to the device state).
+    if (c.prog_vs) { g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b; }
+    if (d.ps) { g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b; }
+    if (c.fill_err) return "fill mode";
     const uint32_t type = a[1];
     switch (type) {
         case 2: g.primitive = GpuPrimitive::Lines; break;
@@ -1827,66 +2093,22 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         case 1:
             // A translated vertex shader writes [[point_size]] only when it writes oPts, and a
             // translated pixel shader reads its own texcoords, not the sprite coordinate: open.
-            if (prog_vs) return "points with a vertex shader";
-            if (d.ps && RsOr(d, 156, 0) != 0) return "point sprites with a pixel shader";
+            if (c.prog_vs) return "points with a vertex shader";
+            if (d.ps && g.point_sprite_enable) return "point sprites with a pixel shader";
             g.primitive = GpuPrimitive::Points;
             break;
         default: return "primitive type";
     }
-
-    // ---- Texture stages (stops at the first COLOROP DISABLE, like the reference rasterizer);
-    // a pixel shader replaces them.
-    uint32_t stages = 0;
-    while (!d.ps && stages < 8 && d.tss[stages][1] > 1u) ++stages;
-    if (stages > kGpuMaxStages) return "more than 4 texture stages";
-    g.stage_count = stages;
-    for (uint32_t s = 0; s < stages; ++s) {
-        const auto& t = d.tss[s];
-        GpuTextureStage& st = g.stages[s];
-        st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
-        st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
-        st.result_arg = t[28];
-        st.texcoord_index = t[11] & 0xFFFFu;
-        if (st.texcoord_index > 3) return "texcoord index > 3";
-        FillSamplerState(st, d.sampler[s]);
-    }
-
-    // ---- Vertex layout: the whole declaration for a vertex shader, FF attribute slots otherwise
-    for (const VertexElement& e : elements) {
-        if (prog_vs) {
-            const GpuVertexFormat f = GpuFormatFromDecl(e.type);
-            if (f == GpuVertexFormat::Invalid) return "vertex element type";
-            if (e.stream >= kGpuMaxStreams) return "vertex stream";
-            if (g.element_count >= kGpuMaxElements) return "vertex declaration size";
-            g.elements[g.element_count++] = {f, e.stream, e.offset, e.usage, e.index};
-            continue;
-        }
-        int slot = -1;
-        if ((e.usage == 0 || e.usage == 9) && e.index == 0) { slot = kGpuAttrPosition; if (e.usage == 9) g.pretransformed = true; }
-        else if (e.usage == 10 && e.index < 2) slot = static_cast<int>(kGpuAttrColor0 + e.index);
-        else if (e.usage == 5 && e.index < 4) slot = static_cast<int>(kGpuAttrTex0 + e.index);
-        else if (e.usage == 3 && e.index == 0) slot = kGpuAttrNormal;    // D3DDECLUSAGE_NORMAL (lighting)
-        else if (e.usage == 4 && e.index == 0) slot = kGpuAttrPointSize; // D3DDECLUSAGE_PSIZE
-        if (slot < 0) continue; // blend weights, tangents...: not used by the FF path yet
-        const GpuVertexFormat f = GpuFormatFromDecl(e.type);
-        if (f == GpuVertexFormat::Invalid) return "vertex element type";
-        if (e.stream >= kGpuMaxStreams) return "vertex stream";
-        g.attrs[slot] = {f, e.stream, e.offset};
-    }
-    if (!prog_vs && g.attrs[kGpuAttrPosition].format == GpuVertexFormat::Invalid) return "no position";
+    if (c.stage_err) return c.stage_err;
+    if (c.layout_err) return c.layout_err;
 
     // ---- Streams, indices, range
-    auto stream_used = [&](uint32_t s) {
-        for (const GpuVertexAttribute& at : g.attrs) if (at.format != GpuVertexFormat::Invalid && at.stream == s) return true;
-        for (uint32_t e = 0; e < g.element_count; ++e) if (g.elements[e].stream == s) return true;
-        return false;
-    };
     const uint8_t* idx_src = nullptr; // index bytes for fan expansion
     size_t idx_src_size = 0;
     uint32_t prims = 0, first_index = 0;
     if (kind == 0 || kind == 1) {
         for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
-            if (!stream_used(s)) continue;
+            if (!(c.stream_mask & (1u << s))) continue;
             GpuVertexStream& vs = g.streams[s];
             if (!GpuBufferFor(b, d.streams[s][0], keep, vs.buffer, vs.data, vs.size)) return "vertex buffer";
             vs.offset = d.streams[s][1];
@@ -1916,7 +2138,7 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         }
         case 2: { // DrawPrimitiveUP(Type, PrimitiveCount, pData, Stride)
             prims = a[2];
-            for (uint32_t s = 1; s < kGpuMaxStreams; ++s) if (stream_used(s)) return "UP draw on stream > 0";
+            if (c.stream_mask & ~1u) return "UP draw on stream > 0";
             keep.emplace_back(static_cast<size_t>(VerticesFor(type, prims)) * a[4]);
             if (!b.exec->ReadGuestBytes(a[3], keep.back().data(), keep.back().size())) return "vertex data";
             g.streams[0] = {0, keep.back().data(), keep.back().size(), 0u, a[4]};
@@ -1924,7 +2146,7 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         }
         case 3: { // DrawIndexedPrimitiveUP(Type, MinIndex, NumVertices, PrimCount, pIndex, IndexFmt, pData, Stride)
             prims = a[4];
-            for (uint32_t s = 1; s < kGpuMaxStreams; ++s) if (stream_used(s)) return "UP draw on stream > 0";
+            if (c.stream_mask & ~1u) return "UP draw on stream > 0";
             const uint32_t isz = a[6] == 102u ? 4u : 2u;
             keep.emplace_back(static_cast<size_t>(VerticesFor(type, prims)) * isz);
             if (!b.exec->ReadGuestBytes(a[5], keep.back().data(), keep.back().size())) return "index data";
@@ -1959,109 +2181,6 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         g.index_buffer = 0; g.index_data = fan.data(); g.index_size = fan.size() * 4u; g.index_offset = 0;
         g.count = static_cast<uint32_t>(fan.size());
     }
-
-    // ---- Transforms, viewport, render states
-    float wv[16];
-    MatMul4(Transform(d, 256).data(), Transform(d, 2).data(), wv); // WORLD * VIEW
-    MatMul4(wv, Transform(d, 3).data(), g.wvp);                    // * PROJECTION
-    float diffuse[4];
-    std::memcpy(diffuse, d.material, 16);
-    auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-    g.default_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
-    for (int i = 0; i < 4; ++i) g.viewport[i] = static_cast<float>(d.viewport[i]);
-    std::memcpy(&g.viewport[4], &d.viewport[4], 8); // MinZ, MaxZ (floats)
-    g.scissor_enable = RsOr(d, 174, 0) != 0;
-    for (int i = 0; i < 4; ++i) g.scissor[i] = static_cast<int32_t>(d.scissor[i]);
-    g.cull = RsOr(d, 22, 3);
-    g.depth_test = RsOr(d, 7, 0) != 0 && d.depth_stencil != 0;
-    g.depth_write = RsOr(d, 14, 1) != 0;
-    g.depth_func = RsOr(d, 23, 4);
-    // Stencil needs a depth-stencil surface bound (like ZENABLE); Metal draws it directly.
-    g.stencil_enable = RsOr(d, 52, 0) != 0 && d.depth_stencil != 0;  // D3DRS_STENCILENABLE
-    g.stencil_fail = RsOr(d, 53, 1); g.stencil_zfail = RsOr(d, 54, 1); g.stencil_pass = RsOr(d, 55, 1);
-    g.stencil_func = RsOr(d, 56, 8);
-    g.stencil_ref = RsOr(d, 57, 0);
-    g.stencil_mask = RsOr(d, 58, 0xFFFFFFFFu); g.stencil_write_mask = RsOr(d, 59, 0xFFFFFFFFu);
-    g.two_sided_stencil = RsOr(d, 185, 0) != 0;                       // D3DRS_TWOSIDEDSTENCILMODE
-    g.ccw_stencil_fail = RsOr(d, 186, 1); g.ccw_stencil_zfail = RsOr(d, 187, 1);
-    g.ccw_stencil_pass = RsOr(d, 188, 1); g.ccw_stencil_func = RsOr(d, 189, 8);
-    g.blend = RsOr(d, 27, 0) != 0;
-    g.src_blend = RsOr(d, 19, 2); g.dst_blend = RsOr(d, 20, 1); g.blend_op = RsOr(d, 171, 1);
-    g.separate_alpha = RsOr(d, 206, 0) != 0;
-    g.src_blend_alpha = RsOr(d, 207, 2); g.dst_blend_alpha = RsOr(d, 208, 1); g.blend_op_alpha = RsOr(d, 209, 1);
-    g.blend_factor = RsOr(d, 193, 0xFFFFFFFFu);
-    g.write_mask = RsOr(d, 168, 0xFu);
-    g.alpha_test = RsOr(d, 15, 0) != 0;
-    g.alpha_func = RsOr(d, 25, 8);
-    g.alpha_ref = RsOr(d, 24, 0) & 0xFFu;
-    g.texture_factor = RsOr(d, 60, 0xFFFFFFFFu);
-
-    // ---- Fixed-function lighting and points. Defaults are D3D9's (D3DRENDERSTATETYPE):
-    // COLORVERTEX / LOCALVIEWER TRUE, DIFFUSEMATERIALSOURCE COLOR1, SPECULARMATERIALSOURCE COLOR2,
-    // AMBIENT / EMISSIVE MATERIAL; POINTSIZE 1.0, POINTSIZE_MIN 1.0, POINTSIZE_MAX 64.0, POINTSCALE_A 1.0.
-    auto rs_f = [&d](uint32_t state, float def) {
-        uint32_t bits = 0;
-        if (!d.render_states.Find(state, bits)) return def;
-        float f;
-        std::memcpy(&f, &bits, 4);
-        return f;
-    };
-    g.lighting_enabled = !prog_vs && !g.pretransformed && RsOr(d, 137, 1) != 0; // D3DRS_LIGHTING
-    g.specular_enabled = RsOr(d, 29, 0) != 0;                                   // D3DRS_SPECULARENABLE
-    g.color_vertex = RsOr(d, 141, 1) != 0;                                      // D3DRS_COLORVERTEX
-    g.local_viewer = RsOr(d, 142, 1) != 0;                                      // D3DRS_LOCALVIEWER
-    g.normalize_normals = RsOr(d, 143, 0) != 0;                                 // D3DRS_NORMALIZENORMALS
-    g.ambient_color = RsOr(d, 139, 0);                                          // D3DRS_AMBIENT
-    g.diffuse_source = RsOr(d, 145, 1); g.specular_source = RsOr(d, 146, 2);
-    g.ambient_source = RsOr(d, 147, 0); g.emissive_source = RsOr(d, 148, 0);
-    std::memcpy(&g.material, d.material, 68); // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive, Power
-    std::memcpy(g.world, Transform(d, 256).data(), 64);
-    std::memcpy(g.view, Transform(d, 2).data(), 64);
-    if (g.lighting_enabled) {
-        // Enabled lights in index order, at most MaxActiveLights (8).
-        std::vector<uint32_t> on;
-        for (const auto& kv : d.light_enable)
-            if (kv.second && d.lights.count(kv.first)) on.push_back(kv.first);
-        std::sort(on.begin(), on.end());
-        for (uint32_t index : on) {
-            if (g.light_count >= kGpuMaxLights) break;
-            const uint8_t* l = d.lights[index].data(); // D3DLIGHT9 (104 bytes)
-            GpuLight& gl = g.lights[g.light_count++];
-            std::memcpy(&gl.type, l, 4);
-            std::memcpy(gl.diffuse, l + 4, 16);
-            std::memcpy(gl.specular, l + 20, 16);
-            std::memcpy(gl.ambient, l + 36, 16);
-            std::memcpy(gl.position, l + 52, 12);
-            std::memcpy(gl.direction, l + 64, 12);
-            std::memcpy(&gl.range, l + 76, 28); // Range, Falloff, Attenuation0..2, Theta, Phi
-        }
-    }
-    g.point_size = rs_f(154, 1.0f);
-    g.point_size_min = rs_f(155, 1.0f);
-    g.point_size_max = std::min(rs_f(166, 64.0f), 64.0f); // D3DCAPS9.MaxPointSize
-    g.point_sprite_enable = RsOr(d, 156, 0) != 0;
-    g.point_scale_enable = RsOr(d, 157, 0) != 0;
-    g.point_scale_a = rs_f(158, 1.0f); g.point_scale_b = rs_f(159, 0.0f); g.point_scale_c = rs_f(160, 0.0f);
-
-    // ---- Fog. D3DRENDERSTATETYPE defaults: FOGENABLE FALSE, FOGCOLOR 0, FOGTABLEMODE /
-    // FOGVERTEXMODE D3DFOG_NONE, FOGSTART 0.0, FOGEND 1.0, FOGDENSITY 1.0, RANGEFOGENABLE FALSE.
-    // ps_3_0 does its own fog: the fixed-function blend is off for it.
-    const Res* ps_obj = d.ps ? b.Find(d.ps) : nullptr;
-    const bool ps30 = ps_obj && ps_obj->blob.size() >= 4 && ps_obj->blob[1] >= 3u; // version token 0xFFFF0300: major in byte 1
-    g.fog_enable = RsOr(d, 28, 0) != 0 && !ps30;    // D3DRS_FOGENABLE
-    g.fog_color = RsOr(d, 34, 0);                   // D3DRS_FOGCOLOR
-    g.fog_table_mode = RsOr(d, 35, 0);              // D3DRS_FOGTABLEMODE
-    g.fog_vertex_mode = RsOr(d, 140, 0);            // D3DRS_FOGVERTEXMODE
-    g.fog_range = RsOr(d, 48, 0) != 0;              // D3DRS_RANGEFOGENABLE
-    g.fog_start = rs_f(36, 0.0f); g.fog_end = rs_f(37, 1.0f); g.fog_density = rs_f(38, 1.0f);
-    // Table fog depth ("Eye-Relative vs. Z-based Depth", Direct3D 9): eye-relative w when the
-    // projection matrix is perspective (_34 != 0, D3DPRASTERCAPS_WFOG), else z (ZFOG).
-    g.fog_wfog = Transform(d, 3)[11] != 0.0f;
-
-    // ---- User clip planes (D3DRS_CLIPPLANEENABLE, SetClipPlane). D3DRS_CLIPPING FALSE turns
-    // clipping off altogether.
-    g.clip_plane_enable = RsOr(d, 136, 1) != 0 ? (RsOr(d, 152, 0) & 0x3Fu) : 0u;
-    for (uint32_t p = 0; p < kGpuMaxClipPlanes; ++p) std::memcpy(g.clip_planes[p], d.clip_planes[p].data(), 16);
     return nullptr;
 }
 
@@ -2097,10 +2216,10 @@ void ApplyTextureLod(Bridge& b, uint32_t tex_obj, GpuSamplerState& st) {
 // Records the draw on the GPU; false = the caller falls back to the reference rasterizer.
 bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
     const uint32_t rt = b.dev.render_targets[0];
-    GpuDrawDesc g;
-    std::vector<std::vector<uint8_t>> keep;
-    std::vector<uint32_t> fan;
-    const char* why = BuildGpuDraw(b, kind, a, g, keep, fan);
+    GpuDrawDesc& g = b.draw_desc;
+    std::vector<std::vector<uint8_t>>& keep = b.draw_keep;
+    keep.clear();
+    const char* why = BuildGpuDraw(b, kind, a, g, keep, b.draw_fan);
     if (!why) {
         Bridge::GpuTarget* t = SyncToGpu(b, rt);
         g.depth_stencil = GpuDepthFor(b, b.dev.depth_stencil);
@@ -2119,8 +2238,7 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
                 if (!extra[i - 1]) why = "render target";
                 else g.extra_targets[i - 1] = extra[i - 1]->handle;
             }
-            // D3DRS_COLORWRITEENABLE1..3 (190..192), default 0xF.
-            for (uint32_t i = 0; i < 3; ++i) g.extra_write_masks[i] = RsOr(b.dev, 190u + i, 0xFu) & 0xFu;
+            // extra_write_masks (D3DRS_COLORWRITEENABLE1..3) come from the draw cache.
             bool non2d = false;
             for (uint32_t s = 0; s < g.stage_count; ++s) {
                 const uint32_t obj = b.dev.textures[s];
@@ -2129,7 +2247,7 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
                 ApplyTextureLod(b, obj, g.stages[s]);
             }
             if (g.pixel_shader) {
-                const Bridge::GpuShader& sh = b.gpu_shaders[b.dev.ps];
+                const Bridge::GpuShader& sh = *static_cast<const Bridge::GpuShader*>(b.draw_cache.ps_shader);
                 for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                     const uint32_t bit = 1u << s;
                     if (!(sh.sampler_mask & bit)) continue;
@@ -2501,6 +2619,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             if (Res* bb = b->Find(b->dev.backbuffer)) { b->UnlockSub(*bb, 0); bb->width = b->dev.init.pp[0]; bb->height = b->dev.init.pp[1]; bb->host.clear(); ++bb->gen; }
             std::printf("[x86 D3D9 Reset] %ux%u windowed=%u\n", b->dev.init.pp[0], b->dev.init.pp[1], pp[8]);
         }
+        b->dirty = kDirtyAll;
         return kOk;
     });
     s[17] = Method(5, [b](X86HybridExecutor&, const uint32_t*) { return PresentFrame(*b); });
@@ -2673,6 +2792,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[37] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetRenderTarget(Index, pRenderTarget)
         if (a[1] >= 4 || (a[1] == 0 && !a[2])) return kInvalidCall;
         b->dev.render_targets[a[1]] = a[2];
+        b->dirty = kDirtyAll;
         // "Setting a new render target will cause the viewport to be set to the full size of the
         // new render target" (IDirect3DDevice9::SetRenderTarget, MSDN): only for index 0.
         if (a[1] == 0) {
@@ -2693,7 +2813,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->OutRef(a[2], rt);
         return kOk;
     });
-    s[39] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.depth_stencil = a[1]; return kOk; });
+    s[39] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // SetDepthStencilSurface
+        if (b->dev.depth_stencil != a[1]) { b->dev.depth_stencil = a[1]; b->dirty |= kDirtyTargets; }
+        return kOk;
+    });
     s[40] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
         if (!b->dev.depth_stencil) { if (a[1]) b->exec->WriteGuestU32(a[1], 0u); return kNotFound; }
         b->OutRef(a[1], b->dev.depth_stencil);
@@ -2716,6 +2839,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[44] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // SetTransform(State, pMatrix)
         if (!a[2]) return kInvalidCall;
         e.ReadGuestBytes(a[2], Transform(b->W(), a[1]).data(), 64);
+        b->Dirty(kDirtyTransforms);
         if (StateMask* m = b->Rec()) m->transforms.insert(a[1]);
         return kOk;
     });
@@ -2736,12 +2860,14 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             for (int c = 0; c < 4; ++c)
                 for (int k = 0; k < 4; ++k) out[r * 4 + c] += m[r * 4 + k] * rhs[k * 4 + c];
         Transform(b->W(), a[1]) = out;
+        b->Dirty(kDirtyTransforms);
         if (rec) rec->transforms.insert(a[1]);
         return kOk;
     });
     s[47] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kOk;
         e.ReadGuestBytes(a[1], b->W().viewport, 24);
+        b->Dirty(kDirtyTargets);
         if (StateMask* m = b->Rec()) m->viewport = true;
         return kOk;
     });
@@ -2749,6 +2875,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[49] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kOk;
         e.ReadGuestBytes(a[1], b->W().material, 68);
+        b->Dirty(kDirtyLights);
         if (StateMask* m = b->Rec()) m->material = true;
         return kOk;
     });
@@ -2756,6 +2883,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[51] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // SetLight(Index, pLight)
         if (!a[2]) return kInvalidCall;
         e.ReadGuestBytes(a[2], b->W().lights[a[1]].data(), 104);
+        b->Dirty(kDirtyLights);
         if (StateMask* m = b->Rec()) m->lights.insert(a[1]);
         return kOk;
     });
@@ -2780,6 +2908,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             if (StateMask* m = b->Rec()) m->lights.insert(a[1]);
         }
         d.light_enable[a[1]] = a[2] ? 1u : 0u;
+        b->Dirty(kDirtyLights);
         if (StateMask* m = b->Rec()) m->light_enable.insert(a[1]);
         return kOk;
     });
@@ -2792,6 +2921,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[55] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (a[1] >= 6 || !a[2]) return kInvalidCall;
         e.ReadGuestBytes(a[2], b->W().clip_planes[a[1]].data(), 16);
+        b->Dirty(kDirtyClipFog);
         if (StateMask* m = b->Rec()) m->clip_planes.set(a[1]);
         return kOk;
     });
@@ -2801,7 +2931,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[57] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetRenderState(State, Value)
-        b->W().render_states.Set(a[1], a[2]);
+        // The same value again changes nothing ("never set" vs "set" still counts as a change).
+        RenderStates& rs = b->W().render_states;
+        uint32_t old = 0;
+        if (!rs.Find(a[1], old) || old != a[2]) { rs.Set(a[1], a[2]); b->Dirty(kDirtyRs); }
         if (StateMask* m = b->Rec()) { if (a[1] < 256) m->rs.set(a[1]); else m->rs_high.insert(a[1]); }
         return kOk;
     });
@@ -2848,7 +2981,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[65] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetTexture(Stage, pTexture)
         const uint32_t stage = (a[1] >= 257u) ? (a[1] - 257u) : a[1]; // D3DVERTEXTEXTURESAMPLER0..3
         if (stage < 16) {
-            b->W().textures[stage] = a[2];
+            uint32_t& t = b->W().textures[stage];
+            if (t != a[2]) { t = a[2]; b->Dirty(kDirtyTextures); }
             if (StateMask* m = b->Rec()) m->textures.set(stage);
         }
         return kOk;
@@ -2860,7 +2994,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[67] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
         if (a[1] < 8 && a[2] < 33) {
-            b->W().tss[a[1]][a[2]] = a[3];
+            uint32_t& v = b->W().tss[a[1]][a[2]];
+            if (v != a[3]) { v = a[3]; b->Dirty(kDirtyTss); }
             if (StateMask* m = b->Rec()) m->tss[a[1]].set(a[2]);
         }
         return kOk;
@@ -2874,7 +3009,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[69] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
         const uint32_t smp = (a[1] >= 257u) ? (a[1] - 257u + 12u) : a[1];
         if (smp < 16 && a[2] < 14) {
-            b->W().sampler[smp][a[2]] = a[3];
+            uint32_t& v = b->W().sampler[smp][a[2]];
+            if (v != a[3]) { v = a[3]; b->Dirty(kDirtySampler); }
             if (StateMask* m = b->Rec()) m->sampler[smp].set(a[2]);
         }
         return kOk;
@@ -2892,6 +3028,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[75] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[1]) return kOk;
         e.ReadGuestBytes(a[1], b->W().scissor, 16);
+        b->Dirty(kDirtyClipFog);
         if (StateMask* m = b->Rec()) m->scissor = true;
         return kOk;
     });
@@ -2947,7 +3084,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return obj ? kOk : kOutOfVideoMemory;
     });
     s[87] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
-        b->W().vdecl = a[1]; b->W().use_fvf = false;
+        DeviceState& d = b->W();
+        if (d.vdecl != a[1] || d.use_fvf) { d.vdecl = a[1]; d.use_fvf = false; b->Dirty(kDirtyVertexFormat); }
         if (StateMask* m = b->Rec()) m->vertex_format = true;
         return kOk;
     });
@@ -2958,7 +3096,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[89] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
-        b->W().fvf = a[1]; b->W().use_fvf = true;
+        DeviceState& d = b->W();
+        if (d.fvf != a[1] || !d.use_fvf) { d.fvf = a[1]; d.use_fvf = true; b->Dirty(kDirtyVertexFormat); }
         if (StateMask* m = b->Rec()) m->vertex_format = true;
         return kOk;
     });
@@ -2975,7 +3114,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         });
     }
     s[92] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
-        b->W().vs = a[1];
+        uint32_t& vs = b->W().vs;
+        if (vs != a[1]) { vs = a[1]; b->Dirty(kDirtyShaders); }
         if (StateMask* m = b->Rec()) m->vs = true;
         return kOk;
     });
@@ -2986,7 +3126,8 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[107] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
-        b->W().ps = a[1];
+        uint32_t& ps = b->W().ps;
+        if (ps != a[1]) { ps = a[1]; b->Dirty(kDirtyShaders); }
         if (StateMask* m = b->Rec()) m->ps = true;
         return kOk;
     });
@@ -3046,7 +3187,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[100] = Method(5, [b](X86HybridExecutor&, const uint32_t* a) { // SetStreamSource(Stream, pData, Offset, Stride)
         if (a[1] >= 16) return kInvalidCall;
         DeviceState& d = b->W();
-        d.streams[a[1]][0] = a[2]; d.streams[a[1]][1] = a[3]; d.streams[a[1]][2] = a[4];
+        uint32_t* st = d.streams[a[1]];
+        if (st[0] != a[2] || st[1] != a[3] || st[2] != a[4]) {
+            st[0] = a[2]; st[1] = a[3]; st[2] = a[4];
+            b->Dirty(kDirtyStreams);
+        }
         if (StateMask* m = b->Rec()) m->streams.set(a[1]);
         return kOk;
     });

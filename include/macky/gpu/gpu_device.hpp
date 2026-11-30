@@ -23,6 +23,7 @@ constexpr uint32_t kMaxVertexStreams = 15;      // 16..30
 constexpr uint32_t kMaxTextureSlots = 16;
 constexpr uint32_t kMaxSamplerSlots = 16;
 constexpr uint32_t kFramesInFlight = 3;
+constexpr uint32_t kMaxOcclusionQueries = 4096; // 8-byte counters in one device visibility buffer
 
 // ---- Resources (hot data in public fields; Metal objects are private) ------------------------
 struct GpuBuffer {
@@ -32,7 +33,8 @@ struct GpuBuffer {
 };
 
 struct GpuTexture {
-    uint64_t resource_id = 0;     // MTLResourceID, bound directly into argument tables
+    uint64_t resource_id = 0;       // MTLResourceID, bound directly into argument tables
+    uint64_t srgb_resource_id = 0;  // sRGB view when desc.srgb_view (0 otherwise)
     GpuTextureDesc desc{};
 };
 
@@ -67,6 +69,7 @@ struct GpuRenderPassDesc {
 };
 
 class GpuDevice;
+class GpuPresenter;
 
 // ---- Ring buffer: 4 MB blocks, 256 B aligned, recycled by timeline ---------------------------
 class GpuRingBuffer {
@@ -114,8 +117,19 @@ public:
 
     size_t PrecompiledCount() const;   // render pipelines built so far
 
+    // Pipeline cache on disk (MTL4Archive). The compiler captures the binaries of every
+    // pipeline it builds (MTL4PipelineDataSetSerializer); SerializeArchive writes them to
+    // `path` atomically (path.tmp, fsync, rename). OpenArchive adds an archive written by a
+    // previous run to the lookup list so GetPipeline skips the backend compile on a hit.
+    // Both return false (logged) on error; a stale or foreign archive only costs a miss.
+    bool OpenArchive(const std::string& path);
+    bool SerializeArchive(const std::string& path);
+    size_t ArchiveCount() const;       // archives opened so far
+    size_t ArchiveHitCount() const;    // pipelines created straight from an opened archive
+
 private:
     friend class GpuDevice;
+    friend class GpuPresenter;
     struct Impl;
     explicit GpuCompiler(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
@@ -130,26 +144,43 @@ public:
 
     void BeginRenderPass(const GpuRenderPassDesc& desc);
     void SetPipeline(GpuPipeline* pipeline);
+    // front_ref / back_ref: stencil reference per face (D3DRS_STENCILREF feeds both).
     void SetDepthStencil(GpuDepthStencilState* state, uint32_t front_ref, uint32_t back_ref);
+    // Dynamic rasterizer state. Metal resets it at every render pass: call after BeginRenderPass.
+    // `winding` is the front face; depth_bias is in depth units, slope_bias scales the slope.
+    void SetRasterState(GpuCull cull, GpuWinding winding, float depth_bias, float slope_bias, bool wireframe);
+    void SetBlendColor(const float rgba[4]);
     void SetViewport(const float xywh_znear_zfar[6]);
     void SetScissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
     void SetVertexBuffer(uint32_t stream, uint64_t gpu_address, uint32_t stride);
     void SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_address);
-    void SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex);
+    // use_srgb binds srgb_resource_id (falls back to resource_id when there is no view).
+    void SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb = false);
     void SetSampler(uint8_t stages, uint32_t slot, const GpuSampler* sampler);
     void Draw(uint32_t first, uint32_t count, uint32_t instances = 1);
     void DrawIndexed(uint64_t index_address, bool index32, uint32_t count, int32_t base_vertex,
                      uint32_t instances = 1);
     void EndRenderPass();
 
+    // Occlusion query `index` (< kMaxOcclusionQueries) counts samples passing depth/stencil
+    // between Begin and End (MTLVisibilityResultModeCounting). It may span render passes of
+    // the same command list; one query is active at a time. The caller must not reuse an index still in flight.
+    // Read the result with GpuDevice::ReadOcclusionResult.
+    void BeginOcclusionQuery(uint32_t index);
+    void EndOcclusionQuery();
+
     // Transfer commands (outside a render pass).
+    // `slice` is the array layer or cube face (+X, -X, +Y, -Y, +Z, -Z); 0 for Tex3D, whose
+    // depth slices come from slice_pitch.
     void UploadTexture(GpuTexture* tex, uint32_t level, uint32_t slice, GpuAllocation src,
                        uint32_t pitch, uint32_t slice_pitch);
+    // Fills mips 1..N-1 from mip 0 (color-filterable formats; not BC).
+    void GenerateMipmaps(GpuTexture* tex);
     void CopyBuffer(uint64_t dst, uint64_t src, size_t bytes);
-    // Copies mip 0 / slice 0 into `dst` (rows of dst_pitch bytes) once the GPU passes
+    // Copies `level` / `slice` into `dst` (rows of dst_pitch bytes) once the GPU passes
     // the timeline of the Submit that carries this list. `dst` must stay valid until
     // Wait() on that timeline (or a later BeginFrame) returns. Uncompressed formats only.
-    void ReadbackTexture(GpuTexture* tex, void* dst, size_t dst_pitch);
+    void ReadbackTexture(GpuTexture* tex, void* dst, size_t dst_pitch, uint32_t level = 0, uint32_t slice = 0);
 
     // Queue barrier applied at the start of the next encoder (or now, if one is open).
     // Encoders already get a conservative barrier at every pass boundary.
@@ -159,6 +190,7 @@ public:
 
 private:
     friend class GpuDevice;
+    friend class GpuPresenter;
     struct Impl;
     explicit GpuCommandList(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
@@ -197,9 +229,14 @@ public:
 
     size_t PendingDestroyCount() const;          // diagnostics: deferred releases not yet done
 
+    // Samples counted by occlusion query `index`. false while the Submit that ended it has not
+    // completed on the GPU (or the query was never ended).
+    bool ReadOcclusionResult(uint32_t index, uint64_t* samples) const;
+
     struct Impl;
 
 private:
+    friend class GpuPresenter;
     explicit GpuDevice(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };

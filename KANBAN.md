@@ -25,9 +25,12 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-*(Vacío — núcleo `render_core/gpu/` sobre Metal 4 y `d3d9_to_gpu` probados en GPU real. Siguiente: migrar `metal_backend.mm` sobre `GpuDevice`/`GpuCommandList` con interruptor `MACKY_GPU_LEGACY=1`.)*
+*(Vacío — `render_core/gpu/` sobre Metal 4 ya tiene paridad completa con D3D9 y `x86_d3d9_bridge` bajó `DrawPrimitive` −31 %. Siguiente: Lote 9 — conectar `metal_backend.mm` sobre `render_core/gpu/` detrás de `MACKY_GPU_LEGACY=1`.)*
 
 ## Done
+
+- [x] 2026-11-30: **Paridad completa de `render_core/gpu/` sobre Metal 4 + `GpuPresenter`:** `border_rgba` alineado (`0xAABBGGRR`), vistas sRGB (`0x80` → `0.2159`), Cube/3D + `GenerateMipmaps` en encoder compute Metal 4, `SetRasterState`/`SetBlendColor`, queries de oclusión (4096 slots), persistencia atómica `MTL4Archive`/`MTL4PipelineDataSetSerializer` (`ArchiveHitCount()==1`) y `GpuPresenter` (`waitForDrawable`/`signalDrawable`/`present`) ([gpu_types.hpp](include/macky/gpu/gpu_types.hpp), [gpu_device.hpp](include/macky/gpu/gpu_device.hpp), [gpu_presenter.hpp](include/macky/gpu/gpu_presenter.hpp), [gpu_metal4.mm](src/render_core/gpu/gpu_metal4.mm), [test_gpu_metal4.cpp](tests/test_gpu_metal4.cpp)). Probado en M4 Pro con `MTL_DEBUG_LAYER=1` y `ctest` (15/15).
+- [x] 2026-11-30: **Dirty tracking por grupo en `x86_d3d9_bridge.cpp`:** caché de `GpuDrawDesc` por bits sucios y eliminación de copias temporales por draw (0 diferencias campo a campo en 8.025 draws). Medido en `d3d9_bench`: **`DrawPrimitive` −31 % (9,43 → 6,51 µs)** y **frame −18 % (87,4 → 72,0 ms)** (`ctest` 15/15).
 
 - [x] 2026-11-30: **Núcleo `render_core/gpu/` sobre Metal 4 (`gpu_types.hpp`, `gpu_device.hpp`, `gpu_metal4.mm`, `test_gpu_metal4.cpp`):** `MTL4CommandQueue`, 3 `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTL4Compiler` (`MTLMathModeSafe`), `MTLSharedEvent` timeline, liberación diferida, `lodBias` nativo y `GpuRingBuffer` 4 MB alineado a 256 B. Validado en GPU Apple M4 Pro con `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`, ASan/UBSan y `ctest` (15/15).
 - [x] 2026-11-30: **Traductor puro `d3d9_to_gpu.{hpp,cpp}` + `test_d3d9_to_gpu.cpp`:** conversión C++17 sin GPU de todos los enums y descriptores D3D9 → `macky::gpu::*` (`ctest` 15/15).

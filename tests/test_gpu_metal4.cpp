@@ -1,15 +1,24 @@
 // render_core/gpu/ on a real Metal 4 GPU (headless): device, MTL4Compiler, argument tables,
-// clear via loadAction, ring buffer, sampler lodBias, readback, deferred Destroy and ring reuse.
+// clear via loadAction, ring buffer, sampler lodBias, readback, deferred Destroy and ring reuse;
+// border colors, sRGB views, GenerateMipmaps, cube textures, dynamic raster state, occlusion
+// queries, MTL4Archive round trip and GpuPresenter on a CAMetalLayer.
 
 #undef NDEBUG
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "macky/gpu/gpu_device.hpp"
+#include "macky/gpu/gpu_presenter.hpp"
 
 using namespace macky::gpu;
 
@@ -51,6 +60,74 @@ struct Vertex {
 constexpr uint32_t kRt = 64;
 
 uint32_t Pixel(const std::vector<uint32_t>& img, uint32_t x, uint32_t y) { return img[y * kRt + x]; }
+
+// Fullscreen triangle from vertex_id (no vertex buffer). cb.a.x = depth, cb.a.y > 0.5 mirrors X
+// (reverses the winding); cb.b = sample coordinate (2D uv or cube direction).
+const char* kMsl2 = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct FOut { float4 pos [[position]]; };
+struct FCB  { float4 a; float4 b; };
+
+vertex FOut vs_full(uint vid [[vertex_id]], constant FCB& cb [[buffer(0)]]) {
+    float2 p = float2(float((vid << 1) & 2u), float(vid & 2u)) * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    if (cb.a.y > 0.5) p.x = -p.x;
+    FOut o;
+    o.pos = float4(p, cb.a.x, 1.0);
+    return o;
+}
+fragment float4 ps_flat(FOut in [[stage_in]]) { return float4(1.0); }
+fragment float4 ps_tex2d(FOut in [[stage_in]], constant FCB& cb [[buffer(0)]],
+                         texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return t.sample(s, cb.b.xy);
+}
+fragment float4 ps_cube(FOut in [[stage_in]], constant FCB& cb [[buffer(0)]],
+                        texturecube<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    return t.sample(s, cb.b.xyz);
+}
+)MSL";
+
+struct FCB {
+    float a[4];
+    float b[4];
+};
+
+uint64_t BindFcb(GpuCommandList* cl, float z, bool mirror, float b0, float b1, float b2) {
+    GpuAllocation a = cl->Ring().Allocate(sizeof(FCB));
+    const FCB v = {{z, mirror ? 1.0f : 0.0f, 0.0f, 0.0f}, {b0, b1, b2, 0.0f}};
+    std::memcpy(a.cpu, &v, sizeof(v));
+    cl->SetBuffer(kStageVertex | kStageFragment, 0, a.gpu_address);
+    return a.gpu_address;
+}
+
+void BeginPass(GpuCommandList* cl, GpuTexture* rt, GpuTexture* depth = nullptr, bool clear = true) {
+    GpuRenderPassDesc rp;
+    rp.color_count = 1;
+    rp.color[0].tex = rt;
+    rp.color[0].clear = clear;
+    rp.depth_stencil = depth;
+    rp.clear_depth = clear;
+    rp.depth = 1.0f;
+    cl->BeginRenderPass(rp);
+    const float vp[6] = {0.0f, 0.0f, float(rt->desc.width), float(rt->desc.height), 0.0f, 1.0f};
+    cl->SetViewport(vp);
+    cl->SetScissor(0, 0, rt->desc.width, rt->desc.height);
+}
+
+GpuPipelineDesc FullPd(uint64_t ps, GpuFormat color, GpuFormat depth = GpuFormat::Invalid) {
+    GpuPipelineDesc pd;
+    pd.vertex_shader = HashBytesFnv1a("vs_full", 7);
+    pd.fragment_shader = ps;
+    pd.color_count = 1;
+    pd.color[0].format = color;
+    pd.depth_stencil_format = depth;
+    return pd;
+}
+
+bool Near(float v, float want, float tol) { return std::fabs(v - want) <= tol; }
+
+struct Rgba { float r, g, b, a; };
 
 // Renders one frame: clear blue, triangle with `sampler`, readback into `out`.
 // Returns the first ring allocation of the frame.
@@ -251,6 +328,333 @@ int main() {
         dev->Wait(t);
         assert(ring->BlockCount() == 1);
         assert(dev->PendingDestroyCount() == 0);
+    }
+
+    // ---- 7) Second shader set: fullscreen triangle helpers -------------------------------------
+    const uint64_t h_vs_full = HashBytesFnv1a("vs_full", 7);
+    const uint64_t h_flat = HashBytesFnv1a("ps_flat", 7);
+    const uint64_t h_tex2d = HashBytesFnv1a("ps_tex2d", 8);
+    const uint64_t h_cube = HashBytesFnv1a("ps_cube", 7);
+    assert(comp.CompileMsl(kMsl2, "vs_full", h_vs_full));
+    assert(comp.CompileMsl(kMsl2, "ps_flat", h_flat));
+    assert(comp.CompileMsl(kMsl2, "ps_tex2d", h_tex2d));
+    assert(comp.CompileMsl(kMsl2, "ps_cube", h_cube));
+
+    GpuTextureDesc fd;   // float target: exact linear values
+    fd.format = GpuFormat::RGBA32Float;
+    fd.width = fd.height = 4;
+    fd.usage = kUsageRenderTarget;
+    GpuTexture* frt = dev->CreateTexture(fd);
+    assert(frt);
+    GpuPipeline* pso_tex_f = comp.GetPipeline(FullPd(h_tex2d, GpuFormat::RGBA32Float));
+    GpuPipeline* pso_cube_f = comp.GetPipeline(FullPd(h_cube, GpuFormat::RGBA32Float));
+    assert(pso_tex_f && pso_cube_f);
+
+    // Samples `tex` at (b0, b1, b2) with `smp` and returns texel (0,0) of the float target.
+    auto sample = [&](GpuPipeline* pso, const GpuTexture* tex, const GpuSampler* smp, bool srgb, float b0,
+                      float b1, float b2) {
+        std::vector<Rgba> out(fd.width * fd.height);
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        BeginPass(cl, frt);
+        cl->SetPipeline(pso);
+        BindFcb(cl, 0.0f, false, b0, b1, b2);
+        cl->SetTexture(kStageFragment, 0, tex, srgb);
+        cl->SetSampler(kStageFragment, 0, smp);
+        cl->Draw(0, 3);
+        cl->EndRenderPass();
+        cl->ReadbackTexture(frt, out.data(), fd.width * sizeof(Rgba));
+        dev->Wait(dev->Submit(cl));
+        return out[0];
+    };
+
+    // ---- 8) border_rgba is RGBA with R in the low byte ------------------------------------------
+    {
+        GpuSamplerDesc bd;
+        bd.u = bd.v = GpuAddress::ClampToBorder;
+        bd.mag = bd.min = GpuFilter::Nearest;
+        struct Case { uint32_t rgba; Rgba want; } cases[] = {
+            {0xFFFFFFFFu, {1, 1, 1, 1}},   // opaque white
+            {0xFF000000u, {0, 0, 0, 1}},   // opaque black (A = byte 3)
+            {0x00000000u, {0, 0, 0, 0}},   // transparent black
+            {0x000000FFu, {0, 0, 0, 0}},   // R = FF but A = 0: transparent, not opaque blue/red
+        };
+        for (const Case& c : cases) {
+            bd.border_rgba = c.rgba;
+            const Rgba v = sample(pso_tex_f, tex, dev->GetSampler(bd), false, -0.5f, 0.5f, 0.0f);
+            std::printf("[test_gpu_metal4] border %08X -> %.2f %.2f %.2f %.2f\n", c.rgba, v.r, v.g, v.b, v.a);
+            assert(v.r == c.want.r && v.g == c.want.g && v.b == c.want.b && v.a == c.want.a);
+        }
+    }
+
+    GpuSamplerDesc pt;   // point sampler, clamp
+    pt.u = pt.v = pt.w = GpuAddress::ClampToEdge;
+    pt.mag = pt.min = GpuFilter::Nearest;
+    const GpuSampler* point = dev->GetSampler(pt);
+
+    // ---- 9) srgb_view: 0x80 sampled through the sRGB view decodes to ~0.216 ------------------
+    {
+        GpuTextureDesc sd;
+        sd.format = GpuFormat::BGRA8;
+        sd.width = sd.height = 4;
+        sd.srgb_view = true;
+        GpuTexture* st = dev->CreateTexture(sd);
+        assert(st && st->srgb_resource_id && st->srgb_resource_id != st->resource_id);
+        GpuTextureDesc bad = sd;
+        bad.format = GpuFormat::RGBA16Float;
+        assert(dev->CreateTexture(bad) == nullptr);   // no sRGB variant
+        GpuTextureDesc plain = sd;
+        plain.srgb_view = false;
+        GpuTexture* pl = dev->CreateTexture(plain);
+        assert(pl && pl->srgb_resource_id == 0);
+
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        GpuAllocation px = cl->Ring().Allocate(16 * 4);
+        for (int i = 0; i < 16; ++i) static_cast<uint32_t*>(px.cpu)[i] = 0xFF808080u;
+        cl->UploadTexture(st, 0, 0, px, 4 * 4, 0);
+        dev->Wait(dev->Submit(cl));
+
+        const Rgba lin = sample(pso_tex_f, st, point, true, 0.5f, 0.5f, 0.0f);
+        const Rgba raw = sample(pso_tex_f, st, point, false, 0.5f, 0.5f, 0.0f);
+        std::printf("[test_gpu_metal4] srgb view %.4f, unorm %.4f\n", lin.r, raw.r);
+        assert(Near(lin.r, 0.2158f, 0.002f) && Near(lin.g, 0.2158f, 0.002f) && Near(lin.b, 0.2158f, 0.002f));
+        assert(lin.a == 1.0f);
+        assert(Near(raw.r, 128.0f / 255.0f, 0.001f));
+        dev->Destroy(st);
+        dev->Destroy(pl);
+    }
+
+    // ---- 10) GenerateMipmaps: 4x4 checker rows -> grey mips -----------------------------------
+    {
+        GpuTextureDesc md;
+        md.format = GpuFormat::BGRA8;
+        md.width = md.height = 4;
+        md.mip_levels = 3;
+        GpuTexture* mt = dev->CreateTexture(md);
+        assert(mt);
+        uint32_t mip1[4] = {}, mip2[1] = {};
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        GpuAllocation px = cl->Ring().Allocate(16 * 4);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x) static_cast<uint32_t*>(px.cpu)[y * 4 + x] = (y & 1) ? 0xFF000000u : 0xFFFFFFFFu;
+        cl->UploadTexture(mt, 0, 0, px, 4 * 4, 0);
+        cl->GenerateMipmaps(mt);
+        cl->ReadbackTexture(mt, mip1, 2 * 4, 1);
+        cl->ReadbackTexture(mt, mip2, 4, 2);
+        dev->Wait(dev->Submit(cl));
+        std::printf("[test_gpu_metal4] mips: mip1 %08X mip2 %08X\n", mip1[0], mip2[0]);
+        auto grey = [](uint32_t c) {
+            const uint32_t r = (c >> 16) & 0xFF, g = (c >> 8) & 0xFF, b = c & 0xFF;
+            return (c >> 24) == 0xFF && r >= 0x7E && r <= 0x81 && g == r && b == r;
+        };
+        for (uint32_t c : mip1) assert(grey(c));
+        assert(grey(mip2[0]));
+        dev->Destroy(mt);
+    }
+
+    // ---- 11) Cube: 6 faces uploaded, read back and sampled by direction -------------------------
+    {
+        GpuTextureDesc cd;
+        cd.type = GpuTextureType::Cube;
+        cd.format = GpuFormat::BGRA8;
+        cd.width = cd.height = 4;
+        GpuTexture* cube = dev->CreateTexture(cd);
+        assert(cube);
+        GpuTextureDesc nonsq = cd;
+        nonsq.height = 2;
+        assert(dev->CreateTexture(nonsq) == nullptr);
+        // Face i gets blue = 40 * (i + 1) so every face is distinct.
+        uint32_t back[6][16] = {};
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        for (uint32_t f = 0; f < 6; ++f) {
+            GpuAllocation px = cl->Ring().Allocate(16 * 4);
+            for (int i = 0; i < 16; ++i) static_cast<uint32_t*>(px.cpu)[i] = 0xFF000000u | (40u * (f + 1));
+            cl->UploadTexture(cube, 0, f, px, 4 * 4, 0);
+        }
+        for (uint32_t f = 0; f < 6; ++f) cl->ReadbackTexture(cube, back[f], 4 * 4, 0, f);
+        dev->Wait(dev->Submit(cl));
+        for (uint32_t f = 0; f < 6; ++f)
+            for (uint32_t c : back[f]) assert(c == (0xFF000000u | (40u * (f + 1))));
+        const float dirs[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        for (uint32_t f = 0; f < 6; ++f) {
+            const Rgba v = sample(pso_cube_f, cube, point, false, dirs[f][0], dirs[f][1], dirs[f][2]);
+            assert(Near(v.b, 40.0f * (f + 1) / 255.0f, 0.001f) && v.r == 0.0f && v.a == 1.0f);
+        }
+        std::printf("[test_gpu_metal4] cube: 6 faces OK\n");
+        dev->Destroy(cube);
+    }
+
+    // ---- 12) SetRasterState: cull Back drops the reversed triangle; blend color -----------------
+    {
+        GpuPipeline* flat = comp.GetPipeline(FullPd(h_flat, GpuFormat::BGRA8));
+        assert(flat);
+        auto draw = [&](GpuCull cull, GpuWinding front, bool mirror) {
+            std::vector<uint32_t> out(kRt * kRt, 0);
+            dev->BeginFrame();
+            GpuCommandList* cl = dev->BeginCommandList();
+            BeginPass(cl, rt);
+            cl->SetPipeline(flat);
+            cl->SetRasterState(cull, front, 0.0f, 0.0f, false);
+            BindFcb(cl, 0.0f, mirror, 0, 0, 0);
+            cl->Draw(0, 3);
+            cl->EndRenderPass();
+            cl->ReadbackTexture(rt, out.data(), kRt * 4);
+            dev->Wait(dev->Submit(cl));
+            return Pixel(out, kRt / 2, kRt / 2);
+        };
+        // The unmirrored triangle (-1,1) (3,1) (-1,-3) is clockwise on screen.
+        assert(draw(GpuCull::None, GpuWinding::Clockwise, true) == 0xFFFFFFFFu);
+        assert(draw(GpuCull::Back, GpuWinding::Clockwise, false) == 0xFFFFFFFFu);   // front face kept
+        assert(draw(GpuCull::Back, GpuWinding::Clockwise, true) == 0x00000000u);    // reversed: culled
+        assert(draw(GpuCull::Back, GpuWinding::CounterClockwise, true) == 0xFFFFFFFFu);
+        assert(draw(GpuCull::Front, GpuWinding::Clockwise, false) == 0x00000000u);
+
+        // Blend color: out = src * constant (BlendColor) -> 0.25 / 0.5 / 0.75.
+        GpuPipelineDesc bpd = FullPd(h_flat, GpuFormat::BGRA8);
+        bpd.color[0].blend_enable = 1;
+        bpd.color[0].src_rgb = GpuBlendFactor::BlendColor;
+        bpd.color[0].dst_rgb = GpuBlendFactor::Zero;
+        bpd.color[0].src_alpha = GpuBlendFactor::BlendAlpha;
+        bpd.color[0].dst_alpha = GpuBlendFactor::Zero;
+        GpuPipeline* bl = comp.GetPipeline(bpd);
+        assert(bl);
+        std::vector<uint32_t> out(kRt * kRt, 0);
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        BeginPass(cl, rt);
+        cl->SetPipeline(bl);
+        const float bc[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        cl->SetBlendColor(bc);
+        BindFcb(cl, 0.0f, false, 0, 0, 0);
+        cl->Draw(0, 3);
+        cl->EndRenderPass();
+        cl->ReadbackTexture(rt, out.data(), kRt * 4);
+        dev->Wait(dev->Submit(cl));
+        const uint32_t c = Pixel(out, 3, 3);
+        std::printf("[test_gpu_metal4] raster: cull OK, blend color %08X\n", c);
+        assert(c == 0xFF4080BFu);   // A=FF R=0x40 G=0x80 B=0xBF
+    }
+
+    // ---- 13) Occlusion queries: visible quad counts every pixel, hidden quad counts zero --------
+    {
+        GpuTextureDesc dd;
+        dd.format = GpuFormat::D32Float;
+        dd.width = dd.height = kRt;
+        dd.usage = kUsageRenderTarget;
+        GpuTexture* depth = dev->CreateTexture(dd);
+        assert(depth);
+        GpuPipeline* flat_d = comp.GetPipeline(FullPd(h_flat, GpuFormat::BGRA8, GpuFormat::D32Float));
+        assert(flat_d);
+        GpuDepthStencilDesc wr;
+        wr.depth_test = wr.depth_write = true;
+        wr.depth_compare = GpuCompare::Less;
+        GpuDepthStencilDesc ro = wr;
+        ro.depth_write = false;
+        GpuDepthStencilState* ds_wr = dev->GetDepthStencil(wr);
+        GpuDepthStencilState* ds_ro = dev->GetDepthStencil(ro);
+
+        dev->BeginFrame();
+        GpuCommandList* cl = dev->BeginCommandList();
+        BeginPass(cl, rt, depth);
+        cl->SetPipeline(flat_d);
+        cl->SetDepthStencil(ds_wr, 0, 0);
+        BindFcb(cl, 0.5f, false, 0, 0, 0);   // occluder at z = 0.5
+        cl->Draw(0, 3);
+        cl->SetDepthStencil(ds_ro, 0, 0);
+        cl->BeginOcclusionQuery(7);
+        BindFcb(cl, 0.2f, false, 0, 0, 0);   // in front
+        cl->Draw(0, 3);
+        cl->EndOcclusionQuery();
+        cl->BeginOcclusionQuery(8);
+        BindFcb(cl, 0.8f, false, 0, 0, 0);   // behind
+        cl->Draw(0, 3);
+        cl->EndOcclusionQuery();
+        cl->BeginOcclusionQuery(9);          // spans two render passes
+        BindFcb(cl, 0.2f, false, 0, 0, 0);
+        cl->Draw(0, 3);
+        cl->EndRenderPass();
+        BeginPass(cl, rt, depth, false);
+        cl->SetPipeline(flat_d);
+        cl->SetDepthStencil(ds_ro, 0, 0);
+        BindFcb(cl, 0.2f, false, 0, 0, 0);
+        cl->Draw(0, 3);
+        cl->EndOcclusionQuery();
+        cl->EndRenderPass();
+        uint64_t n = 0;
+        assert(!dev->ReadOcclusionResult(7, &n));   // not submitted yet
+        dev->Wait(dev->Submit(cl));
+        uint64_t vis = 0, hid = 1, span = 0;
+        assert(dev->ReadOcclusionResult(7, &vis));
+        assert(dev->ReadOcclusionResult(8, &hid));
+        assert(dev->ReadOcclusionResult(9, &span));
+        assert(!dev->ReadOcclusionResult(10, &n));   // never issued
+        std::printf("[test_gpu_metal4] occlusion: visible %llu hidden %llu two passes %llu\n",
+                    static_cast<unsigned long long>(vis), static_cast<unsigned long long>(hid),
+                    static_cast<unsigned long long>(span));
+        assert(vis == uint64_t(kRt) * kRt);
+        assert(hid == 0);
+        assert(span == 2ull * kRt * kRt);
+        dev->Destroy(depth);
+    }
+
+    // ---- 14) MTL4Archive: SerializeArchive -> OpenArchive on a second device --------------------
+    {
+        char dir[] = "/tmp/macky_gpu_archive_XXXXXX";
+        assert(mkdtemp(dir));
+        const std::string path = std::string(dir) + "/pipelines.mtl4archive";
+        assert(comp.SerializeArchive(path));
+        struct stat st {};
+        assert(stat(path.c_str(), &st) == 0 && st.st_size > 0);
+        assert(stat((path + ".tmp").c_str(), &st) != 0);   // atomic: no leftover .tmp
+        assert(!comp.OpenArchive(std::string(dir) + "/missing.mtl4archive"));
+
+        std::unique_ptr<GpuDevice> dev2 = GpuDevice::Create();
+        assert(dev2);
+        GpuCompiler& c2 = dev2->Compiler();
+        assert(c2.OpenArchive(path) && c2.ArchiveCount() == 1);
+        assert(c2.CompileMsl(kMsl, "vs_main", vs_hash) && c2.CompileMsl(kMsl, "ps_main", ps_hash));
+        assert(c2.GetPipeline(pd));
+        std::printf("[test_gpu_metal4] archive: %lld bytes, hits on reopen %zu\n", static_cast<long long>(st.st_size),
+                    c2.ArchiveHitCount());
+        assert(c2.ArchiveHitCount() == 1);
+        dev2.reset();
+        unlink(path.c_str());
+        rmdir(dir);
+    }
+
+    // ---- 15) GpuPresenter: FitRect and a real CAMetalLayer drawable ----------------------------
+    {
+        float r[4];
+        GpuPresenter::FitRect(64, 64, 320, 240, GpuScale::Integer, r);
+        assert(r[0] == 64 && r[1] == 24 && r[2] == 192 && r[3] == 192);
+        GpuPresenter::FitRect(64, 64, 320, 240, GpuScale::Nearest, r);
+        assert(r[0] == 40 && r[1] == 0 && r[2] == 240 && r[3] == 240);
+        GpuPresenter::FitRect(640, 480, 320, 200, GpuScale::Integer, r);   // < 1x: aspect fit
+        assert(r[2] == 267 && r[3] == 200 && r[1] == 0);
+
+        GpuPresenter presenter(*dev);
+        assert(!presenter.Attach(nullptr));
+        assert(!presenter.Present(nullptr, rt, GpuScale::Nearest));
+
+        using MsgId = id (*)(id, SEL);
+        struct Size { double w, h; };
+        id layer = reinterpret_cast<MsgId>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")),
+                                                         sel_registerName("new"));
+        assert(layer);
+        reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(layer, sel_registerName("setDrawableSize:"),
+                                                                 Size{320.0, 240.0});
+        assert(presenter.Attach(layer));
+        for (GpuScale sc : {GpuScale::Nearest, GpuScale::Integer, GpuScale::Bilinear}) {
+            dev->BeginFrame();
+            GpuCommandList* cl = dev->BeginCommandList();
+            assert(presenter.Present(cl, rt, sc));
+            dev->Wait(dev->Submit(cl));
+        }
+        std::printf("[test_gpu_metal4] presenter: 3 frames presented\n");
+        reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
     }
 
     std::printf("[test_gpu_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(dev->CompletedValue()));
