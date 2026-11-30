@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -50,6 +52,7 @@ enum class X64StopReason {
     DivideError,
     ShimFailed,             // a shim returned false
     ExitRequested,          // a shim called RequestExit (ExitProcess and friends)
+    Syscall,                // SYSCALL from guest code (direct NT system call; not emulated)
     StepLimit,
 };
 const char* X64StopReasonName(X64StopReason reason);
@@ -126,11 +129,31 @@ public:
     static constexpr uint64_t kStackLimit = 0x00000000'7F000000ull;   // lowest stack byte
     static constexpr uint64_t kTebVa = 0x00000000'7FFD0000ull;
     static constexpr uint64_t kPebVa = 0x00000000'7FFDF000ull;
+    static constexpr uint64_t kUserSharedData = 0x00000000'7FFE0000ull; // KUSER_SHARED_DATA (fixed by Windows)
     static constexpr uint64_t kTrampolineBase = 0x00007FFE'00000000ull;
     static constexpr uint64_t kTrampolineStride = 16;
     static constexpr uint64_t kTrampolineRegionSize = 0x00100000ull; // 64 Ki slots
     // Return address Run pushes before the first instruction: RET to it ends the run.
     static constexpr uint64_t kReturnSentinel = kTrampolineBase + kTrampolineRegionSize - kTrampolineStride;
+    // Return addresses CallGuest pushes, one per nesting level (top of the trampoline region,
+    // just below kReturnSentinel; never handed out as import trampolines).
+    static constexpr int kMaxGuestCallDepth = 64;
+    static constexpr uint64_t kGuestCallSentinelBase = kReturnSentinel - kTrampolineStride * kMaxGuestCallDepth;
+    // Guest heap (HeapAlloc / malloc) and VirtualAlloc arena: dedicated 64-bit segments above the
+    // 4 GiB line and away from the image, so a pointer truncated to 32 bits faults instead of aliasing.
+    static constexpr uint64_t kHeapBase = 0x00000002'00000000ull;
+    static constexpr uint64_t kHeapChunk = 0x10000000ull;            // 256 MiB per mapped chunk
+    static constexpr uint64_t kHeapMaxSize = 0x00000001'00000000ull; // 4 GiB of heap VA
+    static constexpr uint64_t kVirtualBase = 0x00000004'00000000ull;
+    static constexpr uint64_t kVirtualSize = 0x00000001'00000000ull; // 4 GiB of VirtualAlloc VA
+    // Synthetic loader images for system / imported DLLs (PEB->Ldr + export directories whose
+    // functions are import trampolines): one 1 MiB slot each; the last MiB holds PEB_LDR_DATA
+    // and the LDR_DATA_TABLE_ENTRY records. Placed so every trampoline is < 4 GiB above a base.
+    static constexpr uint64_t kModuleBase = 0x00007FFD'F0000000ull;
+    static constexpr uint64_t kModuleSlot = 0x00100000ull;
+    static constexpr uint64_t kModuleRegionSize = 0x04000000ull; // 63 modules + loader data
+    static constexpr uint64_t kAllocationGranularity = 0x10000;
+    static constexpr uint64_t kPageSize = 0x1000;
     static constexpr uint32_t kGuestProcessId = 0x1000;
     static constexpr uint32_t kGuestThreadId = 0x1004;
 
@@ -153,12 +176,33 @@ public:
     void RegisterImport(const std::string& name, ImportHandler handler);
     // New trampoline for (dll, function) outside any PE (synthetic tests, GetProcAddress results).
     uint64_t AddImportTrampoline(const std::string& dll, const std::string& function);
+    // True when the loaded image imports anything from `dll` (case-insensitive): the DLL counts as
+    // loaded for GetModuleHandle.
+    bool HasImportDll(const std::string& dll) const;
+    // Loader view (PEB->Ldr, InLoadOrder: main image, ntdll, kernel32, kernelbase, ucrtbase, then
+    // every non-api-set DLL the image imports). Each synthetic module has PE headers and an
+    // export directory listing the functions known for it (its imports by the image plus
+    // AddLoaderExport names); exported RVAs land on import trampolines.
+    uint64_t LoaderModuleBase(const std::string& dll) const; // 0 if not loaded
+    std::string LoaderModuleName(uint64_t base) const;       // "" if base is not a module
+    uint64_t AddLoaderModule(const std::string& dll);        // loads (or finds) a module
+    void AddLoaderExport(const std::string& dll, const std::string& function);
+    void SetMainModulePath(const std::string& windows_path); // FullDllName/BaseDllName of the image
     // Trampoline VA bound to (dll, function), 0 if there is none.
     uint64_t TrampolineFor(const std::string& dll, const std::string& function) const;
 
     // Runs from rip until a stop. max_steps == 0: unlimited.
     X64RunResult Run(uint64_t start_rip, uint64_t max_steps = 1000000);
     X64RunResult RunFromEntry(uint64_t max_steps = 1000000) { return Run(entry_point_, max_steps); }
+    // Static TLS (IMAGE_TLS_DIRECTORY), set up by LoadPe as the Windows loader does: the template
+    // [StartAddressOfRawData, EndAddressOfRawData) + SizeOfZeroFill is copied to a guest-heap
+    // block, *AddressOfIndex = 0 and TEB.ThreadLocalStoragePointer[0] = block.
+    uint64_t TlsBlock() const { return tls_block_; }
+    const std::vector<uint64_t>& TlsCallbacks() const { return tls_callbacks_; }
+    // Calls every TLS callback as callback(ImageBase, reason, nullptr), in directory order, before
+    // the entry point (reason 1 = DLL_PROCESS_ATTACH). Stops at the first callback that does not
+    // return; the returned result is that callback's (Returned with steps summed otherwise).
+    X64RunResult RunTlsCallbacks(uint32_t reason = 1, uint64_t max_steps = 1000000);
 
     X64CpuState& Cpu() { return cpu_; }
     const X64CpuState& Cpu() const { return cpu_; }
@@ -168,8 +212,50 @@ public:
     // Windows x64 argument i (0-based) of the import being dispatched: 0..3 come from
     // RCX/RDX/R8/R9, 4+ from [rsp + 8 + 32 + 8 * (i - 4)] (return address, then shadow space).
     uint64_t Arg(int index) const;
+    // Virtual clock shared by the time shims and KUSER_SHARED_DATA: 100 executed steps per
+    // microsecond, strictly increasing across reads (deterministic runs).
+    uint64_t VirtualMicros();
+    // 2026-01-01 00:00:00 UTC as a FILETIME: SystemTime at virtual time 0.
+    static constexpr uint64_t kFileTimeOrigin = 134116992000000000ull;
+
     // From a shim: end the run after this import with ExitRequested.
     void RequestExit(uint64_t code) { exit_requested_ = true; exit_code_ = code; }
+
+    // Calls a guest x64 function from a shim with the Windows x64 ABI: RSP 16-byte aligned before
+    // the CALL, 32 bytes of shadow space, args 0..3 in RCX/RDX/R8/R9 and the rest on the stack,
+    // return address = a per-depth sentinel. Runs until that sentinel and returns RAX. RSP and RIP
+    // are restored; other registers are left as the callee leaves them (volatile ones clobbered,
+    // nonvolatile ones preserved by the callee). Steps count against the outer Run budget.
+    // On any stop inside the callee it returns 0 and GuestCallFailed() is true: the shim must then
+    // return false, and Run reports the callee's stop (reason, rip, import) instead of ShimFailed.
+    uint64_t CallGuest(uint64_t fn_addr, std::initializer_list<uint64_t> args);
+    bool GuestCallFailed() const { return guest_call_failed_; }
+    int GuestCallDepth() const { return call_depth_; }
+
+    // Guest heap: 16-byte aligned blocks with a 16-byte header holding the requested size, exact
+    // size-class free lists (multiples of 16) and a bump pointer over 256 MiB chunks. 0 = out of
+    // memory. Fresh memory is zero; reused blocks are zeroed only when `zero` is set.
+    uint64_t HeapAlloc(uint64_t size, bool zero);
+    bool HeapFree(uint64_t va);                    // false for an address that is not a live block
+    uint64_t HeapReAlloc(uint64_t va, uint64_t size, bool zero); // va == 0 -> HeapAlloc
+    uint64_t HeapSize(uint64_t va) const;          // ~0 for an address that is not a live block
+    uint64_t HeapLiveBlocks() const { return heap_live_.size(); }
+
+    // VirtualAlloc family over the arena at kVirtualBase (Win32 semantics; the protection is
+    // recorded and reported, not enforced). Values follow winnt.h (MEM_*, PAGE_*).
+    static constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000,
+                              kMemRelease = 0x8000, kMemFree = 0x10000, kMemPrivate = 0x20000,
+                              kMemImage = 0x1000000, kMemReset = 0x80000, kMemTopDown = 0x100000;
+    uint64_t VirtualAlloc(uint64_t addr, uint64_t size, uint32_t type, uint32_t protect); // 0 = failure
+    bool VirtualFree(uint64_t addr, uint64_t size, uint32_t type);
+    bool VirtualProtect(uint64_t addr, uint64_t size, uint32_t protect, uint32_t* old_protect);
+    // Fills a MEMORY_BASIC_INFORMATION (48 bytes) for addr; false when addr is outside every
+    // known region (image, stack, TEB/PEB, heap, arena).
+    struct MemoryInfo {
+        uint64_t base = 0, allocation_base = 0, region_size = 0;
+        uint32_t allocation_protect = 0, state = 0, protect = 0, type = 0;
+    };
+    bool VirtualQuery(uint64_t addr, MemoryInfo& info) const;
 
     // Guest memory.
     X64GuestMemory& Memory() { return mem_; }
@@ -197,6 +283,10 @@ private:
     friend class Interp;
 
     bool InitSystemSegments(uint64_t stack_size);
+    void RefreshSharedData(); // TickCount / InterruptTime / SystemTime in KUSER_SHARED_DATA
+    // Interpreter loop shared by Run and CallGuest: runs until rip == stop_rip (Returned) or
+    // another stop; respects the absolute step budget step_end_ (0 = unlimited).
+    void RunLoop(uint64_t stop_rip, X64RunResult& result);
     uint64_t NewTrampoline(const std::string& dll, const std::string& function);
     const ImportHandler* FindHandler(const Trampoline& t) const;
     // Dispatches the import whose trampoline is at cpu_.rip; false = stop (result filled in).
@@ -216,6 +306,46 @@ private:
     uint64_t prev_rip_ = 0; // start of the last instruction executed
     bool exit_requested_ = false;
     uint64_t exit_code_ = 0;
+    uint64_t step_end_ = 0;
+    uint64_t clock_bump_ = 0;
+    uint64_t last_refresh_step_ = 0;
+    int call_depth_ = 0;
+    bool guest_call_failed_ = false;
+    X64RunResult guest_call_result_{};
+
+    // Heap state.
+    uint64_t heap_next_ = kHeapBase;   // bump pointer
+    uint64_t heap_mapped_end_ = kHeapBase;
+    std::unordered_map<uint64_t, uint64_t> heap_live_;          // block VA -> requested size
+    std::unordered_map<uint64_t, std::vector<uint64_t>> heap_free_; // rounded size -> blocks
+    std::unordered_map<uint64_t, uint64_t> heap_class_;         // block VA -> rounded capacity
+
+    // VirtualAlloc state: reservations keyed by base; each page carries state + protection.
+    struct VRegion {
+        uint64_t size = 0;
+        uint32_t allocation_protect = 0;
+        std::vector<uint32_t> page_state;   // kMemCommit or kMemReserve per page
+        std::vector<uint32_t> page_protect;
+    };
+    std::map<uint64_t, VRegion> vregions_;
+    bool varena_mapped_ = false;
+    std::vector<Pe64Section> image_sections_;
+    struct LoaderModule {
+        std::string name;                 // lower case
+        uint64_t base = 0;
+        uint64_t entry = 0;               // LDR_DATA_TABLE_ENTRY VA
+        std::vector<std::string> exports; // sorted, unique
+    };
+    std::vector<LoaderModule> loader_modules_;
+    bool loader_dirty_ = false;
+    std::string main_module_path_ = "C:\\main.exe";
+    bool InitLoader();
+    void WriteLoaderModule(LoaderModule& m);
+    void LinkLoaderEntries();
+    void FlushLoader(); // rebuilds export directories after AddLoaderExport
+    uint64_t tls_block_ = 0;
+    std::vector<uint64_t> tls_callbacks_;
+    uint64_t image_size_ = 0;
 };
 
 } // namespace macky

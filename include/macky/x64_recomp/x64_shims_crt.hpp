@@ -1,0 +1,58 @@
+#pragma once
+
+#include "macky/x64_recomp/x64_hybrid.hpp"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace macky {
+
+// Progress counters the startup shims update (diagnostics for the startup tests).
+struct X64CrtShimStats {
+    uint64_t initterm_e_total = 0;   // non-null entries in the _initterm_e tables seen
+    uint64_t initterm_e_done = 0;    // entries that returned
+    uint64_t initterm_total = 0;     // non-null entries in the _initterm tables seen
+    uint64_t initterm_done = 0;
+    uint64_t current_initializer = 0; // entry being run when the last guest call started
+    // Threads the guest created (CreateThread / _beginthreadex). The executor runs one thread: they
+    // are recorded, get a handle and an id, and never run (waiting on them stops the run).
+    struct Thread {
+        uint64_t start = 0, param = 0, handle = 0;
+        uint32_t id = 0;
+    };
+    std::vector<Thread> threads;
+};
+
+struct X64CrtShimConfig {
+    // Windows path reported for the main module (GetModuleFileName*, argv[0], command line).
+    std::string module_path = "C:\\Game\\game.exe";
+    // Full command line; empty -> "\"<module_path>\"" (what Explorer / Steam pass with no args).
+    std::string command_line;
+    // Working directory (Windows path); empty -> the folder of module_path, as Steam launches.
+    std::string current_directory;
+    // Windows path prefix -> host directory (case-insensitive prefix match, longest first). The
+    // shims only read through it (GetFileAttributes*); nothing is written to the host yet.
+    std::vector<std::pair<std::string, std::string>> path_map;
+    // Prints every path the file shims resolve (stderr).
+    bool trace_files = false;
+    // Environment block entries ("NAME=value").
+    std::vector<std::string> environment;
+    X64CrtShimStats* stats = nullptr; // optional, must outlive the executor's runs
+};
+
+/**
+ * Registers PE32+ startup shims on an X64HybridExecutor:
+ *  - UCRT (api-ms-win-crt-*): _initterm/_initterm_e (each pointer called with CallGuest), onexit
+ *    tables, argv/environment, app type, fmode, heap (malloc family on the executor's guest heap),
+ *    the string/memory primitives of VCRUNTIME140, errno, invalid-parameter / purecall handlers.
+ *  - kernel32 / api-ms-win-core-*: heap, VirtualAlloc family, TLS, critical sections, SRW locks,
+ *    InitOnce, SList, module handles / GetProcAddress, startup info, command line, last error,
+ *    processor features, time and counters (virtual clock driven by the executed steps).
+ * Handlers are registered by bare function name, so every api-set DLL that forwards to kernel32
+ * shares them. Single guest thread: locks never contend.
+ */
+void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimConfig& config = {});
+
+} // namespace macky

@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <iterator>
+
+#include <unistd.h>
 
 namespace macky {
 
@@ -45,6 +49,7 @@ const char* X64StopReasonName(X64StopReason reason) {
         case X64StopReason::DivideError: return "DivideError";
         case X64StopReason::ShimFailed: return "ShimFailed";
         case X64StopReason::ExitRequested: return "ExitRequested";
+        case X64StopReason::Syscall: return "Syscall";
         case X64StopReason::StepLimit: return "StepLimit";
     }
     return "?";
@@ -168,6 +173,7 @@ private:
     bool repne_ = false; // F2
     int seg_ = -1;       // 4 = fs, 5 = gs
     uint8_t rex_ = 0;
+    int vex_pp_ = 0;     // VEX implied prefix: 0 none, 1 66, 2 F3, 3 F2
     // ModRM
     uint8_t mod_ = 0;
     int reg_ = 0; // with REX.R
@@ -384,7 +390,8 @@ private:
     void IncDec(bool dec, int size);
     void StringOp(uint8_t op);
     void TwoByte();
-    void Sse(uint8_t op);
+    void Simd(int map, uint8_t op, bool vex, int vvvv, bool l256);
+    void Vex(uint8_t first);
     void Cpuid();
 };
 
@@ -612,8 +619,9 @@ void X64HybridExecutor::Interp::StringOp(uint8_t op) {
 
 void X64HybridExecutor::Interp::Cpuid() {
     using R = X64CpuState;
-    // A plain x86-64 CPU with SSE..SSE4.2 and POPCNT, no AVX/OSXSAVE: the CRT
-    // (__isa_available_init) then never runs XGETBV and picks its SSE2/SSE4.2 paths.
+    // An x86-64 CPU with SSE..SSE4.2, POPCNT and AVX (VEX 128/256, OSXSAVE with XCR0 = x87|SSE|AVX):
+    // AoMRT_s.exe is built with /arch:AVX and runs VEX code in its static initializers (first one
+    // at 0x1400f9350). No AVX2/FMA/F16C/BMI: the decoder does not implement them.
     // Interpreter capability, not game behaviour: it describes what this decoder executes.
     const uint32_t leaf = static_cast<uint32_t>(cpu_.gpr[R::RAX]);
     const uint32_t sub = static_cast<uint32_t>(cpu_.gpr[R::RCX]);
@@ -627,7 +635,8 @@ void X64HybridExecutor::Interp::Cpuid() {
         case 1:
             a = 0x000306C3; // family 6
             b = 0x00010800;
-            c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23); // SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT
+            c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23) | (1u << 27) |
+                (1u << 28); // SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT OSXSAVE AVX
             d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26); // FPU TSC CX8 CMOV MMX FXSR SSE SSE2
             break;
         case 0x80000000u: a = 0x80000001u; break;
@@ -640,142 +649,879 @@ void X64HybridExecutor::Interp::Cpuid() {
     cpu_.gpr[R::RDX] = d;
 }
 
-void X64HybridExecutor::Interp::Sse(uint8_t op) {
-    // Legacy-SSE subset: moves, logic and the integer compares the CRT string routines use.
-    // Writes keep ymm bits 128..255, as legacy SSE encodings do.
-    DecodeModRM();
-    auto load128 = [&](uint8_t out[16]) {
-        if (RmIsReg()) std::memcpy(out, Xmm(rm_), 16);
-        else LoadBytes(Ea(), out, 16);
-    };
-    uint8_t* dst = Xmm(reg_);
-    uint8_t src[16];
+namespace {
+
+// ---- SIMD helpers (lane access + x86 floating-point semantics on the host FPU) ----
+template <class T> T LaneGet(const uint8_t* p, int i) { T v; std::memcpy(&v, p + sizeof(T) * i, sizeof(T)); return v; }
+template <class T> void LaneSet(uint8_t* p, int i, T v) { std::memcpy(p + sizeof(T) * i, &v, sizeof(T)); }
+
+template <class T> struct FpBits;
+template <> struct FpBits<float> { using U = uint32_t; static constexpr U kQuiet = 0x00400000u; static constexpr U kIndef = 0xFFC00000u; };
+template <> struct FpBits<double> { using U = uint64_t; static constexpr U kQuiet = 0x0008000000000000ull; static constexpr U kIndef = 0xFFF8000000000000ull; };
+
+template <class T> T FromBits(typename FpBits<T>::U u) { T v; std::memcpy(&v, &u, sizeof(T)); return v; }
+template <class T> typename FpBits<T>::U ToBits(T v) { typename FpBits<T>::U u; std::memcpy(&u, &v, sizeof(T)); return u; }
+template <class T> T Quiet(T v) { return FromBits<T>(ToBits(v) | FpBits<T>::kQuiet); }
+
+// x86 SSE result for a NaN-producing operation: the first NaN source (quieted), otherwise the
+// default "indefinite" QNaN (sign set), unlike ARM's positive default NaN.
+template <class T> T FixNaN(T r, T a, T b) {
+    if (!std::isnan(r)) return r;
+    if (std::isnan(a)) return Quiet(a);
+    if (std::isnan(b)) return Quiet(b);
+    return FromBits<T>(FpBits<T>::kIndef);
+}
+
+// op: 0 add, 1 mul, 4 sub, 5 min, 6 div, 7 max (low 3 bits of the 0x58..0x5F opcode, sqrt aside).
+template <class T> T FpArith(int op, T a, T b) {
     switch (op) {
-        case 0x10: case 0x11: { // MOVUPS/MOVUPD/MOVSS/MOVSD
-            const int n = rep_ ? 4 : (repne_ ? 8 : 16);
-            if (op == 0x10) {
-                if (RmIsReg()) {
-                    std::memcpy(dst, Xmm(rm_), n);
+        case 0: return FixNaN<T>(a + b, a, b);
+        case 1: return FixNaN<T>(a * b, a, b);
+        case 4: return FixNaN<T>(a - b, a, b);
+        case 5: return (a < b) ? a : b; // MIN: NaN or equal -> second source
+        case 6: return FixNaN<T>(a / b, a, b);
+        default: return (a > b) ? a : b; // MAX
+    }
+}
+
+template <class T> T FpSqrt(T v) {
+    if (std::isnan(v)) return Quiet(v);
+    if (v < 0) return FromBits<T>(FpBits<T>::kIndef);
+    return std::sqrt(v);
+}
+
+// Rounding by MXCSR.RC (0 nearest-even, 1 down, 2 up, 3 toward zero).
+template <class T> T RoundRc(T v, int rc) {
+    switch (rc & 3) {
+        case 0: return std::nearbyint(v); // host default mode: nearest-even
+        case 1: return std::floor(v);
+        case 2: return std::ceil(v);
+        default: return std::trunc(v);
+    }
+}
+
+// Float -> int32/int64 with x86 "integer indefinite" for NaN and out-of-range values.
+template <class T> int64_t CvtToInt(T v, int bits, int rc, bool truncate) {
+    if (std::isnan(v)) return bits == 32 ? INT32_MIN : INT64_MIN;
+    const T r = truncate ? std::trunc(v) : RoundRc(v, rc);
+    if (bits == 32) {
+        if (r >= static_cast<T>(2147483648.0) || r < static_cast<T>(-2147483648.0)) return INT32_MIN;
+        return static_cast<int64_t>(r);
+    }
+    if (r >= static_cast<T>(9223372036854775808.0) || r < static_cast<T>(-9223372036854775808.0)) return INT64_MIN;
+    return static_cast<int64_t>(r);
+}
+
+// CMPPS/CMPSS predicate (0..31, VEX encoding); legacy encodings use 0..7.
+template <class T> bool FpCompare(int pred, T a, T b) {
+    const bool un = std::isnan(a) || std::isnan(b);
+    bool r = false;
+    switch (pred & 7) {
+        case 0: r = !un && a == b; break;   // EQ
+        case 1: r = !un && a < b; break;    // LT
+        case 2: r = !un && a <= b; break;   // LE
+        case 3: r = un; break;              // UNORD
+        case 4: r = un || a != b; break;    // NEQ
+        case 5: r = un || !(a < b); break;  // NLT
+        case 6: r = un || !(a <= b); break; // NLE
+        default: r = !un; break;            // ORD
+    }
+    if (pred & 8) { // EQ_UQ, NGE, NGT, FALSE, NEQ_OQ, GE, GT, TRUE
+        switch (pred & 7) {
+            case 0: r = un || a == b; break;
+            case 1: r = un || !(a >= b); break;
+            case 2: r = un || !(a > b); break;
+            case 3: r = false; break;
+            case 4: r = !un && a != b; break;
+            case 5: r = !un && a >= b; break;
+            case 6: r = !un && a > b; break;
+            default: r = true; break;
+        }
+    }
+    return r;
+}
+
+int64_t SatS(int64_t v, int bits) {
+    const int64_t hi = (1ll << (bits - 1)) - 1, lo = -(1ll << (bits - 1));
+    return v > hi ? hi : (v < lo ? lo : v);
+}
+int64_t SatU(int64_t v, int bits) {
+    const int64_t hi = (1ll << bits) - 1;
+    return v > hi ? hi : (v < 0 ? 0 : v);
+}
+
+} // namespace
+
+// Executes one SSE..SSE4.2 / AVX instruction. map: 1 = 0F, 2 = 0F38, 3 = 0F3A. Legacy encodings:
+// destination = first source = ModRM.reg, ymm bits 128..255 preserved. VEX: first source = vvvv,
+// 128-bit results zero bits 128..255 (VLMAX), L selects 256-bit operation.
+void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bool l256) {
+    using R = X64CpuState;
+    const int pp = vex ? vex_pp_ : (repne_ ? 3 : (rep_ ? 2 : (opsz16_ ? 1 : 0)));
+    if (map == 1 && op == 0x77) { // VZEROUPPER / VZEROALL (VEX); EMMS (legacy): no ModRM
+        if (vex) {
+            for (int i = 0; i < 16; ++i) std::memset(Xmm(i) + (l256 ? 0 : 16), 0, l256 ? 32 : 16);
+        }
+        return;
+    }
+    DecodeModRM();
+    const int w = (vex && l256) ? 32 : 16;
+    const int lanes = w / 16;
+    const int d = reg_;
+    const int s1 = vex ? vvvv : reg_;
+    uint8_t a[32], b[32] = {}, r[32] = {};
+    std::memcpy(a, Xmm(s1), 32);
+    auto load2 = [&](int n) { // second source: register or n bytes of memory
+        if (RmIsReg()) std::memcpy(b, Xmm(rm_), 32);
+        else LoadBytes(Ea(), b, static_cast<size_t>(n));
+    };
+    auto commit = [&](const uint8_t* res, int n) { // n = significant result bytes (16 or 32)
+        uint8_t* dst = Xmm(d);
+        if (vex) {
+            std::memcpy(dst, res, n);
+            std::memset(dst + n, 0, 32 - n);
+        } else {
+            std::memcpy(dst, res, 16);
+        }
+    };
+    auto commit_rm = [&](const uint8_t* res, int n) { // register destination in ModRM.rm
+        uint8_t* dst = Xmm(rm_);
+        if (vex) {
+            std::memcpy(dst, res, n);
+            std::memset(dst + n, 0, 32 - n);
+        } else {
+            std::memcpy(dst, res, 16);
+        }
+    };
+    auto store_or_rm = [&](const uint8_t* src, int n) { // move to xmm/m
+        if (RmIsReg()) commit_rm(src, n);
+        else StoreBytes(Ea(), src, static_cast<size_t>(n));
+    };
+    auto need_pp = [&](int want) { if (pp != want) Unsupported(); };
+    const int rc = (cpu_.mxcsr >> 13) & 3;
+
+    if (map == 1) {
+        switch (op) {
+            case 0x10: case 0x11: { // MOVUPS/MOVUPD/MOVSS/MOVSD
+                if (pp <= 1) {
+                    if (op == 0x10) { load2(w); commit(b, w); }
+                    else store_or_rm(Xmm(d), w);
+                    return;
+                }
+                const int n = pp == 2 ? 4 : 8;
+                if (op == 0x10) {
+                    if (RmIsReg()) {
+                        if (vex) { std::memcpy(r, a, 16); std::memcpy(r, Xmm(rm_), n); commit(r, 16); }
+                        else std::memcpy(Xmm(d), Xmm(rm_), n);
+                    } else {
+                        LoadBytes(Ea(), r, n); // memory form zeroes the rest of the 128 bits
+                        if (vex) commit(r, 16);
+                        else std::memcpy(Xmm(d), r, 16);
+                    }
                 } else {
-                    uint8_t tmp[16]{};
-                    LoadBytes(Ea(), tmp, n);
-                    std::memcpy(dst, tmp, 16); // scalar loads zero the rest
+                    if (RmIsReg()) {
+                        if (vex) { std::memcpy(r, a, 16); std::memcpy(r, Xmm(d), n); commit_rm(r, 16); }
+                        else std::memcpy(Xmm(rm_), Xmm(d), n);
+                    } else {
+                        StoreBytes(Ea(), Xmm(d), n);
+                    }
                 }
-            } else {
-                if (RmIsReg()) std::memcpy(Xmm(rm_), dst, n);
-                else StoreBytes(Ea(), dst, n);
-            }
-            return;
-        }
-        case 0x28: load128(src); std::memcpy(dst, src, 16); return; // MOVAPS/MOVAPD
-        case 0x29:
-            if (RmIsReg()) std::memcpy(Xmm(rm_), dst, 16);
-            else StoreBytes(Ea(), dst, 16);
-            return;
-        case 0x6F: // MOVDQA/MOVDQU
-            if (!opsz16_ && !rep_) Unsupported();
-            load128(src);
-            std::memcpy(dst, src, 16);
-            return;
-        case 0x7F:
-            if (!opsz16_ && !rep_) Unsupported();
-            if (RmIsReg()) std::memcpy(Xmm(rm_), dst, 16);
-            else StoreBytes(Ea(), dst, 16);
-            return;
-        case 0x54: case 0x55: case 0x56: case 0x57: // ANDPS ANDNPS ORPS XORPS (+PD)
-        case 0xDB: case 0xDF: case 0xEB: case 0xEF: // PAND PANDN POR PXOR
-            if (op >= 0xDB && !opsz16_) Unsupported();
-            load128(src);
-            for (int i = 0; i < 16; ++i) {
-                switch (op) {
-                    case 0x54: case 0xDB: dst[i] &= src[i]; break;
-                    case 0x55: case 0xDF: dst[i] = static_cast<uint8_t>(~dst[i] & src[i]); break;
-                    case 0x56: case 0xEB: dst[i] |= src[i]; break;
-                    default: dst[i] ^= src[i]; break;
-                }
-            }
-            return;
-        case 0x74: case 0x75: case 0x76: { // PCMPEQB/W/D
-            if (!opsz16_) Unsupported();
-            load128(src);
-            const int w = op == 0x74 ? 1 : (op == 0x75 ? 2 : 4);
-            for (int i = 0; i < 16; i += w) {
-                bool eq = std::memcmp(dst + i, src + i, w) == 0;
-                std::memset(dst + i, eq ? 0xFF : 0, w);
-            }
-            return;
-        }
-        case 0xD7: { // PMOVMSKB r32, xmm
-            if (!opsz16_ || !RmIsReg()) Unsupported();
-            uint32_t m = 0;
-            for (int i = 0; i < 16; ++i) m |= static_cast<uint32_t>(Xmm(rm_)[i] >> 7) << i;
-            cpu_.gpr[reg_] = m;
-            return;
-        }
-        case 0x6E: { // MOVD/MOVQ xmm, r/m
-            if (!opsz16_) Unsupported();
-            const int n = RexW() ? 8 : 4;
-            uint64_t v = ReadRM(n);
-            std::memset(dst, 0, 16);
-            std::memcpy(dst, &v, n);
-            return;
-        }
-        case 0x7E: {
-            if (rep_) { // MOVQ xmm, xmm/m64
-                uint64_t v = 0;
-                if (RmIsReg()) std::memcpy(&v, Xmm(rm_), 8);
-                else v = Load(Ea(), 8);
-                std::memset(dst, 0, 16);
-                std::memcpy(dst, &v, 8);
                 return;
             }
-            if (!opsz16_) Unsupported();
-            const int n = RexW() ? 8 : 4; // MOVD/MOVQ r/m, xmm
-            uint64_t v = 0;
-            std::memcpy(&v, dst, n);
-            WriteRM(n, v);
-            return;
-        }
-        case 0xD6: { // MOVQ xmm/m64, xmm
-            if (!opsz16_) Unsupported();
-            uint64_t v = 0;
-            std::memcpy(&v, dst, 8);
-            if (RmIsReg()) {
-                std::memset(Xmm(rm_), 0, 16);
-                std::memcpy(Xmm(rm_), &v, 8);
-            } else {
-                Store(Ea(), v, 8);
+            case 0x12: case 0x13: case 0x16: case 0x17: {
+                const bool high = op >= 0x16;
+                if (op == 0x13 || op == 0x17) { // MOVLPS/MOVLPD/MOVHPS/MOVHPD m64, xmm
+                    if (RmIsReg() || pp > 1) Unsupported();
+                    StoreBytes(Ea(), Xmm(d) + (high ? 8 : 0), 8);
+                    return;
+                }
+                if (pp == 3 && op == 0x12) { // MOVDDUP
+                    load2(lanes == 2 ? 32 : 8);
+                    for (int l = 0; l < lanes; ++l) { std::memcpy(r + 16 * l, b + 16 * l, 8); std::memcpy(r + 16 * l + 8, b + 16 * l, 8); }
+                    commit(r, w);
+                    return;
+                }
+                if (pp == 2) { // MOVSLDUP / MOVSHDUP
+                    load2(w);
+                    for (int i = 0; i < w / 8; ++i) {
+                        const uint32_t v = LaneGet<uint32_t>(b, 2 * i + (high ? 1 : 0));
+                        LaneSet<uint32_t>(r, 2 * i, v);
+                        LaneSet<uint32_t>(r, 2 * i + 1, v);
+                    }
+                    commit(r, w);
+                    return;
+                }
+                std::memcpy(r, a, 16);
+                if (RmIsReg()) {
+                    if (pp != 0) Unsupported();
+                    if (high) std::memcpy(r + 8, Xmm(rm_), 8);  // MOVLHPS
+                    else std::memcpy(r, Xmm(rm_) + 8, 8);       // MOVHLPS
+                } else {
+                    LoadBytes(Ea(), r + (high ? 8 : 0), 8);
+                }
+                commit(r, 16);
+                return;
             }
-            return;
-        }
-        case 0x6C: case 0x6D: { // PUNPCKLQDQ / PUNPCKHQDQ
-            if (!opsz16_) Unsupported();
-            load128(src);
-            if (op == 0x6C) std::memcpy(dst + 8, src, 8);
-            else { std::memcpy(dst, dst + 8, 8); std::memcpy(dst + 8, src + 8, 8); }
-            return;
-        }
-        case 0x60: case 0x61: case 0x62: { // PUNPCKLBW/WD/DQ
-            if (!opsz16_) Unsupported();
-            load128(src);
-            const int w = op == 0x60 ? 1 : (op == 0x61 ? 2 : 4);
-            uint8_t out[16];
-            for (int i = 0, o = 0; o < 16; i += w) {
-                std::memcpy(out + o, dst + i, w); o += w;
-                std::memcpy(out + o, src + i, w); o += w;
+            case 0x14: case 0x15: { // UNPCKLPS/PD, UNPCKHPS/PD
+                load2(w);
+                const int hi = op == 0x15 ? 8 : 0;
+                for (int l = 0; l < lanes; ++l) {
+                    const uint8_t* x = a + 16 * l + hi;
+                    const uint8_t* y = b + 16 * l + hi;
+                    uint8_t* o = r + 16 * l;
+                    if (pp == 0) {
+                        std::memcpy(o, x, 4); std::memcpy(o + 4, y, 4); std::memcpy(o + 8, x + 4, 4); std::memcpy(o + 12, y + 4, 4);
+                    } else {
+                        std::memcpy(o, x, 8); std::memcpy(o + 8, y, 8);
+                    }
+                }
+                commit(r, w);
+                return;
             }
-            std::memcpy(dst, out, 16);
+            case 0x28: load2(w); commit(b, w); return;            // MOVAPS/MOVAPD
+            case 0x29: case 0x2B: store_or_rm(Xmm(d), w); return; // MOVAPS store, MOVNTPS
+            case 0x2A: { // CVTSI2SS/SD xmm, r/m32/64
+                if (pp < 2) Unsupported();
+                const int n = RexW() ? 8 : 4;
+                const int64_t v = SignExtend(ReadRM(n), n);
+                std::memcpy(r, a, 16);
+                if (pp == 2) LaneSet<float>(r, 0, static_cast<float>(v));
+                else LaneSet<double>(r, 0, static_cast<double>(v));
+                commit(r, 16);
+                return;
+            }
+            case 0x2C: case 0x2D: { // CVTTSS2SI / CVTSS2SI / SD variants -> r32/64
+                if (pp < 2) Unsupported();
+                load2(pp == 2 ? 4 : 8);
+                const int bits = RexW() ? 64 : 32;
+                const bool trunc = op == 0x2C;
+                const int64_t v = pp == 2 ? CvtToInt<float>(LaneGet<float>(b, 0), bits, rc, trunc)
+                                          : CvtToInt<double>(LaneGet<double>(b, 0), bits, rc, trunc);
+                SetReg(bits / 8, d, static_cast<uint64_t>(v));
+                return;
+            }
+            case 0x2E: case 0x2F: { // UCOMISS/COMISS/UCOMISD/COMISD
+                if (pp > 1) Unsupported();
+                load2(pp == 0 ? 4 : 8);
+                bool un, lt, eq;
+                if (pp == 0) { float x = LaneGet<float>(a, 0), y = LaneGet<float>(b, 0); un = std::isnan(x) || std::isnan(y); lt = x < y; eq = x == y; }
+                else { double x = LaneGet<double>(a, 0), y = LaneGet<double>(b, 0); un = std::isnan(x) || std::isnan(y); lt = x < y; eq = x == y; }
+                cpu_.rflags &= ~x64flags::kArith;
+                if (un) { cpu_.SetFlag(x64flags::ZF, true); cpu_.SetFlag(x64flags::PF, true); cpu_.SetFlag(x64flags::CF, true); }
+                else { cpu_.SetFlag(x64flags::ZF, eq); cpu_.SetFlag(x64flags::CF, lt); }
+                return;
+            }
+            case 0x50: { // MOVMSKPS/PD
+                if (!RmIsReg() || pp > 1) Unsupported();
+                uint32_t m = 0;
+                const uint8_t* x = Xmm(rm_);
+                if (pp == 0) for (int i = 0; i < w / 4; ++i) m |= (LaneGet<uint32_t>(x, i) >> 31) << i;
+                else for (int i = 0; i < w / 8; ++i) m |= static_cast<uint32_t>(LaneGet<uint64_t>(x, i) >> 63) << i;
+                SetReg(4, d, m);
+                return;
+            }
+            case 0x51: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
+                const int fop = op & 7;
+                if (pp <= 1) { // packed
+                    load2(w);
+                    if (pp == 0) for (int i = 0; i < w / 4; ++i) {
+                        const float x = LaneGet<float>(a, i), y = LaneGet<float>(b, i);
+                        LaneSet<float>(r, i, op == 0x51 ? FpSqrt(y) : FpArith<float>(fop, x, y));
+                    }
+                    else for (int i = 0; i < w / 8; ++i) {
+                        const double x = LaneGet<double>(a, i), y = LaneGet<double>(b, i);
+                        LaneSet<double>(r, i, op == 0x51 ? FpSqrt(y) : FpArith<double>(fop, x, y));
+                    }
+                    commit(r, w);
+                } else { // scalar
+                    load2(pp == 2 ? 4 : 8);
+                    std::memcpy(r, a, 16);
+                    if (pp == 2) {
+                        const float x = LaneGet<float>(a, 0), y = LaneGet<float>(b, 0);
+                        LaneSet<float>(r, 0, op == 0x51 ? FpSqrt(y) : FpArith<float>(fop, x, y));
+                    } else {
+                        const double x = LaneGet<double>(a, 0), y = LaneGet<double>(b, 0);
+                        LaneSet<double>(r, 0, op == 0x51 ? FpSqrt(y) : FpArith<double>(fop, x, y));
+                    }
+                    commit(r, 16);
+                }
+                return;
+            }
+            case 0x54: case 0x55: case 0x56: case 0x57: // ANDPS ANDNPS ORPS XORPS (+PD)
+                if (pp > 1) Unsupported();
+                load2(w);
+                for (int i = 0; i < w; ++i) {
+                    switch (op) {
+                        case 0x54: r[i] = a[i] & b[i]; break;
+                        case 0x55: r[i] = static_cast<uint8_t>(~a[i] & b[i]); break;
+                        case 0x56: r[i] = a[i] | b[i]; break;
+                        default: r[i] = a[i] ^ b[i]; break;
+                    }
+                }
+                commit(r, w);
+                return;
+            case 0x5A: { // CVTPS2PD / CVTPD2PS / CVTSS2SD / CVTSD2SS
+                if (pp == 0) {
+                    load2(w / 2);
+                    for (int i = 0; i < w / 8; ++i) {
+                        const float f = LaneGet<float>(b, i);
+                        LaneSet<double>(r, i, static_cast<double>(std::isnan(f) ? Quiet(f) : f));
+                    }
+                    commit(r, w);
+                } else if (pp == 1) {
+                    load2(w);
+                    for (int i = 0; i < w / 8; ++i) {
+                        const double v = LaneGet<double>(b, i);
+                        LaneSet<float>(r, i, std::isnan(v) ? static_cast<float>(Quiet(v)) : static_cast<float>(v));
+                    }
+                    commit(r, 16);
+                } else if (pp == 2) {
+                    load2(4);
+                    std::memcpy(r, a, 16);
+                    const float f = LaneGet<float>(b, 0);
+                    LaneSet<double>(r, 0, static_cast<double>(std::isnan(f) ? Quiet(f) : f));
+                    commit(r, 16);
+                } else {
+                    load2(8);
+                    std::memcpy(r, a, 16);
+                    const double v = LaneGet<double>(b, 0);
+                    LaneSet<float>(r, 0, static_cast<float>(std::isnan(v) ? Quiet(v) : v));
+                    commit(r, 16);
+                }
+                return;
+            }
+            case 0x5B: { // CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ
+                if (pp == 3) Unsupported();
+                load2(w);
+                for (int i = 0; i < w / 4; ++i) {
+                    if (pp == 0) LaneSet<float>(r, i, static_cast<float>(LaneGet<int32_t>(b, i)));
+                    else LaneSet<int32_t>(r, i, static_cast<int32_t>(CvtToInt<float>(LaneGet<float>(b, i), 32, rc, pp == 2)));
+                }
+                commit(r, w);
+                return;
+            }
+            case 0xE6: { // CVTTPD2DQ (66) / CVTDQ2PD (F3) / CVTPD2DQ (F2)
+                if (pp == 0) Unsupported();
+                if (pp == 2) {
+                    load2(w / 2);
+                    for (int i = 0; i < w / 8; ++i) LaneSet<double>(r, i, static_cast<double>(LaneGet<int32_t>(b, i)));
+                    commit(r, w);
+                } else {
+                    load2(w);
+                    for (int i = 0; i < w / 8; ++i) LaneSet<int32_t>(r, i, static_cast<int32_t>(CvtToInt<double>(LaneGet<double>(b, i), 32, rc, pp == 1)));
+                    commit(r, 16);
+                }
+                return;
+            }
+            case 0xC2: { // CMPPS/PD/SS/SD
+                const bool scalar = pp >= 2;
+                const int n = scalar ? (pp == 2 ? 4 : 8) : w;
+                if (RmIsReg()) std::memcpy(b, Xmm(rm_), 32);
+                const int pred = F8() & (vex ? 31 : 7);
+                if (!RmIsReg()) LoadBytes(Ea(), b, n);
+                const bool dbl = pp == 1 || pp == 3;
+                const int count = scalar ? 1 : (dbl ? w / 8 : w / 4);
+                if (scalar) std::memcpy(r, a, 16);
+                for (int i = 0; i < count; ++i) {
+                    if (dbl) LaneSet<uint64_t>(r, i, FpCompare<double>(pred, LaneGet<double>(a, i), LaneGet<double>(b, i)) ? ~0ull : 0);
+                    else LaneSet<uint32_t>(r, i, FpCompare<float>(pred, LaneGet<float>(a, i), LaneGet<float>(b, i)) ? ~0u : 0);
+                }
+                commit(r, scalar ? 16 : w);
+                return;
+            }
+            case 0xC6: { // SHUFPS / SHUFPD
+                if (pp > 1) Unsupported();
+                if (RmIsReg()) std::memcpy(b, Xmm(rm_), 32);
+                const uint8_t imm = F8();
+                if (!RmIsReg()) LoadBytes(Ea(), b, w);
+                for (int l = 0; l < lanes; ++l) {
+                    const uint8_t* x = a + 16 * l;
+                    const uint8_t* y = b + 16 * l;
+                    uint8_t* o = r + 16 * l;
+                    if (pp == 0) {
+                        LaneSet<uint32_t>(o, 0, LaneGet<uint32_t>(x, imm & 3));
+                        LaneSet<uint32_t>(o, 1, LaneGet<uint32_t>(x, (imm >> 2) & 3));
+                        LaneSet<uint32_t>(o, 2, LaneGet<uint32_t>(y, (imm >> 4) & 3));
+                        LaneSet<uint32_t>(o, 3, LaneGet<uint32_t>(y, (imm >> 6) & 3));
+                    } else {
+                        LaneSet<uint64_t>(o, 0, LaneGet<uint64_t>(x, (imm >> (2 * l)) & 1));
+                        LaneSet<uint64_t>(o, 1, LaneGet<uint64_t>(y, (imm >> (2 * l + 1)) & 1));
+                    }
+                }
+                commit(r, w);
+                return;
+            }
+            case 0x6E: { // MOVD/MOVQ xmm, r/m
+                need_pp(1);
+                const int n = RexW() ? 8 : 4;
+                const uint64_t v = ReadRM(n);
+                std::memcpy(r, &v, n);
+                if (vex) commit(r, 16);
+                else std::memcpy(Xmm(d), r, 16);
+                return;
+            }
+            case 0x7E: {
+                if (pp == 2) { // MOVQ xmm, xmm/m64
+                    load2(8);
+                    std::memcpy(r, b, 8);
+                    if (vex) commit(r, 16);
+                    else std::memcpy(Xmm(d), r, 16);
+                    return;
+                }
+                need_pp(1); // MOVD/MOVQ r/m, xmm
+                const int n = RexW() ? 8 : 4;
+                uint64_t v = 0;
+                std::memcpy(&v, Xmm(d), n);
+                WriteRM(n, v);
+                return;
+            }
+            case 0xD6: { // MOVQ xmm/m64, xmm
+                need_pp(1);
+                if (RmIsReg()) {
+                    std::memcpy(r, Xmm(d), 8);
+                    if (vex) commit_rm(r, 16);
+                    else std::memcpy(Xmm(rm_), r, 16);
+                } else {
+                    StoreBytes(Ea(), Xmm(d), 8);
+                }
+                return;
+            }
+            case 0x6F: // MOVDQA (66) / MOVDQU (F3)
+                if (pp != 1 && pp != 2) Unsupported();
+                load2(w);
+                commit(b, w);
+                return;
+            case 0x7F: case 0xE7: // MOVDQA/MOVDQU store, MOVNTDQ
+                if (op == 0x7F && pp != 1 && pp != 2) Unsupported();
+                if (op == 0xE7) need_pp(1);
+                store_or_rm(Xmm(d), w);
+                return;
+            case 0x70: { // PSHUFD / PSHUFHW / PSHUFLW
+                if (pp == 0) Unsupported();
+                if (RmIsReg()) std::memcpy(b, Xmm(rm_), 32);
+                const uint8_t imm = F8();
+                if (!RmIsReg()) LoadBytes(Ea(), b, w);
+                for (int l = 0; l < lanes; ++l) {
+                    const uint8_t* x = b + 16 * l;
+                    uint8_t* o = r + 16 * l;
+                    if (pp == 1) {
+                        for (int i = 0; i < 4; ++i) LaneSet<uint32_t>(o, i, LaneGet<uint32_t>(x, (imm >> (2 * i)) & 3));
+                    } else {
+                        const int base = pp == 2 ? 4 : 0; // HW shuffles words 4..7, LW words 0..3
+                        std::memcpy(o, x, 16);
+                        for (int i = 0; i < 4; ++i) LaneSet<uint16_t>(o, base + i, LaneGet<uint16_t>(x, base + ((imm >> (2 * i)) & 3)));
+                    }
+                }
+                commit(r, w);
+                return;
+            }
+            case 0x71: case 0x72: case 0x73: { // shift by immediate; VEX: vvvv is the destination
+                need_pp(1);
+                if (!RmIsReg()) Unsupported();
+                const uint8_t imm = F8();
+                const uint8_t* x = Xmm(rm_);
+                const int kind = reg_ & 7; // 2 SRL, 4 SRA, 6 SLL, 3 SRLDQ, 7 SLLDQ
+                const int es = op == 0x71 ? 2 : (op == 0x72 ? 4 : 8);
+                if (op == 0x73 && (kind == 3 || kind == 7)) {
+                    const int sh = imm > 16 ? 16 : imm;
+                    for (int l = 0; l < lanes; ++l) {
+                        for (int i = 0; i < 16; ++i) {
+                            const int from = kind == 3 ? i + sh : i - sh;
+                            r[16 * l + i] = (from >= 0 && from < 16) ? x[16 * l + from] : 0;
+                        }
+                    }
+                } else {
+                    if (kind != 2 && kind != 4 && kind != 6) Unsupported();
+                    if (kind == 4 && es == 8) Unsupported();
+                    for (int i = 0; i < w / es; ++i) {
+                        uint64_t v = 0;
+                        std::memcpy(&v, x + es * i, es);
+                        const unsigned bits = static_cast<unsigned>(es * 8);
+                        if (kind == 2) v = imm >= bits ? 0 : v >> imm;
+                        else if (kind == 6) v = imm >= bits ? 0 : v << imm;
+                        else v = static_cast<uint64_t>(SignExtend(v, es) >> (imm >= bits ? bits - 1 : imm));
+                        std::memcpy(r + es * i, &v, es);
+                    }
+                }
+                uint8_t* dst = Xmm(vex ? vvvv : rm_);
+                if (vex) { std::memcpy(dst, r, w); std::memset(dst + w, 0, 32 - w); }
+                else std::memcpy(dst, r, 16);
+                return;
+            }
+            case 0xC4: { // PINSRW xmm, r32/m16, imm8
+                need_pp(1);
+                const uint64_t v = RmIsReg() ? GetReg(4, rm_) : 0;
+                const uint8_t imm = F8();
+                const uint16_t word = static_cast<uint16_t>(RmIsReg() ? v : Load(Ea(), 2));
+                std::memcpy(r, a, 16);
+                LaneSet<uint16_t>(r, imm & 7, word);
+                commit(r, 16);
+                return;
+            }
+            case 0xC5: { // PEXTRW r32, xmm, imm8
+                need_pp(1);
+                if (!RmIsReg()) Unsupported();
+                const uint8_t imm = F8();
+                SetReg(4, d, LaneGet<uint16_t>(Xmm(rm_), imm & 7));
+                return;
+            }
+            case 0xD7: { // PMOVMSKB
+                need_pp(1);
+                if (!RmIsReg()) Unsupported();
+                uint32_t m = 0;
+                for (int i = 0; i < w; ++i) m |= static_cast<uint32_t>(Xmm(rm_)[i] >> 7) << i;
+                SetReg(4, d, m);
+                return;
+            }
+            default: break;
+        }
+        // Packed integer ops on 66-prefixed 0F 6x / Dx / Ex / Fx.
+        if (pp != 1) Unsupported();
+        load2(w);
+        auto lanewise = [&](int es, auto fn) {
+            for (int i = 0; i < w / es; ++i) {
+                uint64_t x = 0, y = 0;
+                std::memcpy(&x, a + es * i, es);
+                std::memcpy(&y, b + es * i, es);
+                const uint64_t v = fn(x, y);
+                std::memcpy(r + es * i, &v, es);
+            }
+        };
+        auto shift_count = [&]() { uint64_t c; std::memcpy(&c, b, 8); return c; };
+        switch (op) {
+            case 0x60: case 0x61: case 0x62: case 0x6C: case 0x68: case 0x69: case 0x6A: case 0x6D: {
+                const int es = (op == 0x60 || op == 0x68) ? 1 : ((op == 0x61 || op == 0x69) ? 2 : ((op == 0x62 || op == 0x6A) ? 4 : 8));
+                const int hi = op >= 0x68 && op != 0x6C ? 8 : 0;
+                for (int l = 0; l < lanes; ++l) {
+                    for (int i = 0, o = 0; o < 16; i += es) {
+                        std::memcpy(r + 16 * l + o, a + 16 * l + hi + i, es); o += es;
+                        std::memcpy(r + 16 * l + o, b + 16 * l + hi + i, es); o += es;
+                    }
+                }
+                break;
+            }
+            case 0x63: case 0x6B: case 0x67: { // PACKSSWB / PACKSSDW / PACKUSWB
+                const int es = op == 0x6B ? 4 : 2;
+                const int os = es / 2;
+                for (int l = 0; l < lanes; ++l) {
+                    const int n = 16 / es;
+                    for (int i = 0; i < 2 * n; ++i) {
+                        const uint8_t* srcp = (i < n ? a : b) + 16 * l + es * (i % n);
+                        uint64_t raw = 0;
+                        std::memcpy(&raw, srcp, es);
+                        const int64_t v = SignExtend(raw, es);
+                        const int64_t s = op == 0x67 ? SatU(v, 8) : SatS(v, os * 8);
+                        std::memcpy(r + 16 * l + os * i, &s, os);
+                    }
+                }
+                break;
+            }
+            case 0x64: case 0x65: case 0x66: { // PCMPGTB/W/D
+                const int es = 1 << (op - 0x64);
+                lanewise(es, [&](uint64_t x, uint64_t y) { return SignExtend(x, es) > SignExtend(y, es) ? ~0ull : 0ull; });
+                break;
+            }
+            case 0x74: case 0x75: case 0x76: { // PCMPEQB/W/D
+                const int es = 1 << (op - 0x74);
+                lanewise(es, [](uint64_t x, uint64_t y) { return x == y ? ~0ull : 0ull; });
+                break;
+            }
+            case 0xD1: case 0xD2: case 0xD3: case 0xE1: case 0xE2: case 0xF1: case 0xF2: case 0xF3: { // shifts by xmm
+                const int es = (op & 3) == 1 ? 2 : ((op & 3) == 2 ? 4 : 8);
+                const uint64_t c = shift_count();
+                const unsigned bits = static_cast<unsigned>(es * 8);
+                const int kind = op >> 4; // D = SRL, E = SRA, F = SLL
+                for (int i = 0; i < w / es; ++i) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, a + es * i, es);
+                    if (kind == 0xD) v = c >= bits ? 0 : v >> c;
+                    else if (kind == 0xF) v = c >= bits ? 0 : v << c;
+                    else v = static_cast<uint64_t>(SignExtend(v, es) >> (c >= bits ? bits - 1 : c));
+                    std::memcpy(r + es * i, &v, es);
+                }
+                break;
+            }
+            case 0xD4: lanewise(8, [](uint64_t x, uint64_t y) { return x + y; }); break;
+            case 0xD5: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(static_cast<int16_t>(x) * static_cast<int16_t>(y)); }); break;
+            case 0xD8: lanewise(1, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatU(static_cast<int64_t>(x) - static_cast<int64_t>(y), 8)); }); break;
+            case 0xD9: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatU(static_cast<int64_t>(x) - static_cast<int64_t>(y), 16)); }); break;
+            case 0xDA: lanewise(1, [](uint64_t x, uint64_t y) { return std::min(x, y); }); break;
+            case 0xDB: lanewise(8, [](uint64_t x, uint64_t y) { return x & y; }); break;
+            case 0xDC: lanewise(1, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatU(static_cast<int64_t>(x + y), 8)); }); break;
+            case 0xDD: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatU(static_cast<int64_t>(x + y), 16)); }); break;
+            case 0xDE: lanewise(1, [](uint64_t x, uint64_t y) { return std::max(x, y); }); break;
+            case 0xDF: lanewise(8, [](uint64_t x, uint64_t y) { return ~x & y; }); break;
+            case 0xE0: lanewise(1, [](uint64_t x, uint64_t y) { return (x + y + 1) >> 1; }); break;
+            case 0xE3: lanewise(2, [](uint64_t x, uint64_t y) { return (x + y + 1) >> 1; }); break;
+            case 0xE4: lanewise(2, [](uint64_t x, uint64_t y) { return (x * y) >> 16; }); break;
+            case 0xE5: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>((static_cast<int16_t>(x) * static_cast<int16_t>(y)) >> 16); }); break;
+            case 0xE8: lanewise(1, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatS(static_cast<int8_t>(x) - static_cast<int8_t>(y), 8)); }); break;
+            case 0xE9: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatS(static_cast<int16_t>(x) - static_cast<int16_t>(y), 16)); }); break;
+            case 0xEA: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<int16_t>(x) < static_cast<int16_t>(y) ? x : y; }); break;
+            case 0xEB: lanewise(8, [](uint64_t x, uint64_t y) { return x | y; }); break;
+            case 0xEC: lanewise(1, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatS(static_cast<int8_t>(x) + static_cast<int8_t>(y), 8)); }); break;
+            case 0xED: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<uint64_t>(SatS(static_cast<int16_t>(x) + static_cast<int16_t>(y), 16)); }); break;
+            case 0xEE: lanewise(2, [](uint64_t x, uint64_t y) { return static_cast<int16_t>(x) > static_cast<int16_t>(y) ? x : y; }); break;
+            case 0xEF: lanewise(8, [](uint64_t x, uint64_t y) { return x ^ y; }); break;
+            case 0xF4: lanewise(8, [](uint64_t x, uint64_t y) { return (x & 0xFFFFFFFFull) * (y & 0xFFFFFFFFull); }); break;
+            case 0xF5: // PMADDWD
+                for (int i = 0; i < w / 4; ++i) {
+                    const int32_t v = LaneGet<int16_t>(a, 2 * i) * LaneGet<int16_t>(b, 2 * i) + LaneGet<int16_t>(a, 2 * i + 1) * LaneGet<int16_t>(b, 2 * i + 1);
+                    LaneSet<int32_t>(r, i, v);
+                }
+                break;
+            case 0xF6: // PSADBW
+                for (int q = 0; q < w / 8; ++q) {
+                    uint64_t sum = 0;
+                    for (int i = 0; i < 8; ++i) sum += static_cast<uint64_t>(std::abs(a[8 * q + i] - b[8 * q + i]));
+                    LaneSet<uint64_t>(r, q, sum);
+                }
+                break;
+            case 0xF8: lanewise(1, [](uint64_t x, uint64_t y) { return x - y; }); break;
+            case 0xF9: lanewise(2, [](uint64_t x, uint64_t y) { return x - y; }); break;
+            case 0xFA: lanewise(4, [](uint64_t x, uint64_t y) { return x - y; }); break;
+            case 0xFB: lanewise(8, [](uint64_t x, uint64_t y) { return x - y; }); break;
+            case 0xFC: lanewise(1, [](uint64_t x, uint64_t y) { return x + y; }); break;
+            case 0xFD: lanewise(2, [](uint64_t x, uint64_t y) { return x + y; }); break;
+            case 0xFE: lanewise(4, [](uint64_t x, uint64_t y) { return x + y; }); break;
+            default: Unsupported();
+        }
+        commit(r, w);
+        return;
+    }
+
+    if (map == 2) { // 0F 38
+        need_pp(1);
+        switch (op) {
+            case 0x18: case 0x19: case 0x58: case 0x59: case 0x78: case 0x79: { // VBROADCASTSS/SD, VPBROADCASTD/Q/B/W
+                if (!vex) Unsupported();
+                const int es = (op == 0x18 || op == 0x58) ? 4 : ((op == 0x19 || op == 0x59) ? 8 : (op == 0x78 ? 1 : 2));
+                load2(es);
+                for (int i = 0; i < w / es; ++i) std::memcpy(r + es * i, b, es);
+                commit(r, w);
+                return;
+            }
+            case 0x1A: // VBROADCASTF128
+                if (!vex || RmIsReg()) Unsupported();
+                LoadBytes(Ea(), r, 16);
+                std::memcpy(r + 16, r, 16);
+                commit(r, 32);
+                return;
+            case 0x17: { // PTEST
+                load2(w);
+                bool zf = true, cf = true;
+                for (int i = 0; i < w; ++i) { if (a[i] & b[i]) zf = false; if (~a[i] & b[i]) cf = false; }
+                cpu_.rflags &= ~x64flags::kArith;
+                cpu_.SetFlag(x64flags::ZF, zf);
+                cpu_.SetFlag(x64flags::CF, cf);
+                return;
+            }
+            case 0x00: // PSHUFB
+                load2(w);
+                for (int l = 0; l < lanes; ++l)
+                    for (int i = 0; i < 16; ++i) {
+                        const uint8_t sel = b[16 * l + i];
+                        r[16 * l + i] = (sel & 0x80) ? 0 : a[16 * l + (sel & 15)];
+                    }
+                commit(r, w);
+                return;
+            case 0x1C: case 0x1D: case 0x1E: { // PABSB/W/D
+                const int es = 1 << (op - 0x1C);
+                load2(w);
+                for (int i = 0; i < w / es; ++i) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, b + es * i, es);
+                    const int64_t v = SignExtend(raw, es);
+                    const uint64_t res = static_cast<uint64_t>(v < 0 ? -v : v);
+                    std::memcpy(r + es * i, &res, es);
+                }
+                commit(r, w);
+                return;
+            }
+            case 0x20: case 0x21: case 0x22: case 0x23: case 0x24: case 0x25:   // PMOVSX
+            case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: { // PMOVZX
+                static const int kFrom[6] = {1, 1, 1, 2, 2, 4}, kTo[6] = {2, 4, 8, 4, 8, 8};
+                const int k = op & 0xF, from = kFrom[k], to = kTo[k];
+                const int count = w / to;
+                load2(count * from);
+                for (int i = 0; i < count; ++i) {
+                    uint64_t raw = 0;
+                    std::memcpy(&raw, b + from * i, from);
+                    const uint64_t v = op < 0x30 ? static_cast<uint64_t>(SignExtend(raw, from)) : raw;
+                    std::memcpy(r + to * i, &v, to);
+                }
+                commit(r, w);
+                return;
+            }
+            case 0x29: case 0x37: { // PCMPEQQ / PCMPGTQ
+                load2(w);
+                for (int i = 0; i < w / 8; ++i) {
+                    const uint64_t x = LaneGet<uint64_t>(a, i), y = LaneGet<uint64_t>(b, i);
+                    const bool t = op == 0x29 ? x == y : static_cast<int64_t>(x) > static_cast<int64_t>(y);
+                    LaneSet<uint64_t>(r, i, t ? ~0ull : 0);
+                }
+                commit(r, w);
+                return;
+            }
+            case 0x2B: { // PACKUSDW
+                load2(w);
+                for (int l = 0; l < lanes; ++l)
+                    for (int i = 0; i < 8; ++i) {
+                        const int32_t v = LaneGet<int32_t>((i < 4 ? a : b) + 16 * l, i % 4);
+                        LaneSet<uint16_t>(r + 16 * l, i, static_cast<uint16_t>(SatU(v, 16)));
+                    }
+                commit(r, w);
+                return;
+            }
+            case 0x38: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F: { // PMINSB PMINSD PMINUW PMINUD PMAXSB PMAXSD PMAXUW PMAXUD
+                static const int kEs[8] = {1, 4, 2, 4, 1, 4, 2, 4};
+                static const bool kSigned[8] = {true, true, false, false, true, true, false, false};
+                const int k = op - 0x38, es = kEs[k];
+                const bool mx = k >= 4, sg = kSigned[k];
+                load2(w);
+                for (int i = 0; i < w / es; ++i) {
+                    uint64_t x = 0, y = 0;
+                    std::memcpy(&x, a + es * i, es);
+                    std::memcpy(&y, b + es * i, es);
+                    const bool lt = sg ? SignExtend(x, es) < SignExtend(y, es) : x < y;
+                    const uint64_t v = (lt != mx) ? x : y;
+                    std::memcpy(r + es * i, &v, es);
+                }
+                commit(r, w);
+                return;
+            }
+            case 0x40: // PMULLD
+                load2(w);
+                for (int i = 0; i < w / 4; ++i) LaneSet<uint32_t>(r, i, LaneGet<uint32_t>(a, i) * LaneGet<uint32_t>(b, i));
+                commit(r, w);
+                return;
+            case 0x0C: // VPERMILPS (variable)
+                if (!vex) Unsupported();
+                load2(w);
+                for (int l = 0; l < lanes; ++l)
+                    for (int i = 0; i < 4; ++i) LaneSet<uint32_t>(r + 16 * l, i, LaneGet<uint32_t>(a + 16 * l, LaneGet<uint32_t>(b + 16 * l, i) & 3));
+                commit(r, w);
+                return;
+            default: Unsupported();
+        }
+    }
+
+    // map == 3: 0F 3A (all take an imm8 after the ModRM operand)
+    need_pp(1);
+    if (RmIsReg()) std::memcpy(b, Xmm(rm_), 32);
+    const uint8_t imm = F8();
+    switch (op) {
+        case 0x14: case 0x15: case 0x16: case 0x17: { // PEXTRB / PEXTRW / PEXTRD/Q / EXTRACTPS
+            const uint8_t* x = Xmm(d);
+            uint64_t v = 0;
+            int n = 4;
+            if (op == 0x14) { v = x[imm & 15]; n = 1; }
+            else if (op == 0x15) { v = LaneGet<uint16_t>(x, imm & 7); n = 2; }
+            else if (op == 0x16 && RexW()) { v = LaneGet<uint64_t>(x, imm & 1); n = 8; }
+            else v = LaneGet<uint32_t>(x, imm & 3);
+            if (RmIsReg()) SetReg(n == 8 ? 8 : 4, rm_, v);
+            else Store(Ea(), v, n);
             return;
         }
-        case 0x70: { // PSHUFD
-            if (!opsz16_) Unsupported();
-            uint8_t imm = 0;
-            // The immediate follows ModRM/displacement: fetch before Ea().
-            if (RmIsReg()) { imm = F8(); std::memcpy(src, Xmm(rm_), 16); }
-            else { imm = F8(); LoadBytes(Ea(), src, 16); }
-            uint8_t out[16];
-            for (int i = 0; i < 4; ++i) std::memcpy(out + 4 * i, src + 4 * ((imm >> (2 * i)) & 3), 4);
-            std::memcpy(dst, out, 16);
+        case 0x20: case 0x22: { // PINSRB / PINSRD/Q
+            const int n = op == 0x20 ? 1 : (RexW() ? 8 : 4);
+            const uint64_t v = RmIsReg() ? GetReg(n == 8 ? 8 : 4, rm_) : Load(Ea(), n);
+            std::memcpy(r, a, 16);
+            if (n == 1) r[imm & 15] = static_cast<uint8_t>(v);
+            else if (n == 4) LaneSet<uint32_t>(r, imm & 3, static_cast<uint32_t>(v));
+            else LaneSet<uint64_t>(r, imm & 1, v);
+            commit(r, 16);
+            return;
+        }
+        case 0x21: { // INSERTPS
+            uint32_t v = 0;
+            if (RmIsReg()) v = LaneGet<uint32_t>(b, (imm >> 6) & 3);
+            else v = static_cast<uint32_t>(Load(Ea(), 4));
+            std::memcpy(r, a, 16);
+            LaneSet<uint32_t>(r, (imm >> 4) & 3, v);
+            for (int i = 0; i < 4; ++i) if (imm & (1 << i)) LaneSet<uint32_t>(r, i, 0);
+            commit(r, 16);
+            return;
+        }
+        case 0x18: case 0x38: // VINSERTF128 / VINSERTI128
+            if (!vex) Unsupported();
+            if (!RmIsReg()) LoadBytes(Ea(), b, 16);
+            std::memcpy(r, a, 32);
+            std::memcpy(r + 16 * (imm & 1), b, 16);
+            commit(r, 32);
+            return;
+        case 0x19: case 0x39: { // VEXTRACTF128 / VEXTRACTI128 xmm/m128, ymm
+            if (!vex) Unsupported();
+            const uint8_t* x = Xmm(d) + 16 * (imm & 1);
+            if (RmIsReg()) { std::memcpy(r, x, 16); commit_rm(r, 16); }
+            else StoreBytes(Ea(), x, 16);
+            return;
+        }
+        case 0x06: { // VPERM2F128
+            if (!vex) Unsupported();
+            if (!RmIsReg()) LoadBytes(Ea(), b, 32);
+            for (int l = 0; l < 2; ++l) {
+                const int sel = (imm >> (4 * l)) & 0xF;
+                if (sel & 8) std::memset(r + 16 * l, 0, 16);
+                else std::memcpy(r + 16 * l, ((sel & 2) ? b : a) + 16 * (sel & 1), 16);
+            }
+            commit(r, 32);
+            return;
+        }
+        case 0x04: case 0x05: { // VPERMILPS / VPERMILPD (immediate)
+            if (!vex) Unsupported();
+            if (!RmIsReg()) LoadBytes(Ea(), b, w);
+            for (int l = 0; l < lanes; ++l) {
+                if (op == 0x04) for (int i = 0; i < 4; ++i) LaneSet<uint32_t>(r + 16 * l, i, LaneGet<uint32_t>(b + 16 * l, (imm >> (2 * i)) & 3));
+                else for (int i = 0; i < 2; ++i) LaneSet<uint64_t>(r + 16 * l, i, LaneGet<uint64_t>(b + 16 * l, (imm >> (2 * l + i)) & 1));
+            }
+            commit(r, w);
+            return;
+        }
+        case 0x0C: case 0x0D: case 0x0E: { // BLENDPS / BLENDPD / PBLENDW
+            if (!RmIsReg()) LoadBytes(Ea(), b, w);
+            const int es = op == 0x0C ? 4 : (op == 0x0D ? 8 : 2);
+            for (int i = 0; i < w / es; ++i) {
+                const int bit = op == 0x0E ? (i & 7) : i;
+                std::memcpy(r + es * i, ((imm >> bit) & 1 ? b : a) + es * i, es);
+            }
+            commit(r, w);
+            return;
+        }
+        case 0x0F: { // PALIGNR
+            if (!RmIsReg()) LoadBytes(Ea(), b, w);
+            for (int l = 0; l < lanes; ++l) {
+                uint8_t cat[32];
+                std::memcpy(cat, b + 16 * l, 16);
+                std::memcpy(cat + 16, a + 16 * l, 16);
+                for (int i = 0; i < 16; ++i) r[16 * l + i] = (imm + i < 32) ? cat[imm + i] : 0;
+            }
+            commit(r, w);
+            return;
+        }
+        case 0x4A: case 0x4B: case 0x4C: { // VBLENDVPS / VBLENDVPD / VPBLENDVB (mask register in imm[7:4])
+            if (!vex) Unsupported();
+            if (!RmIsReg()) LoadBytes(Ea(), b, w);
+            const uint8_t* m = Xmm((imm >> 4) & 15);
+            const int es = op == 0x4A ? 4 : (op == 0x4B ? 8 : 1);
+            for (int i = 0; i < w / es; ++i) {
+                const bool pick = (m[es * i + es - 1] & 0x80) != 0;
+                std::memcpy(r + es * i, (pick ? b : a) + es * i, es);
+            }
+            commit(r, w);
+            return;
+        }
+        case 0x08: case 0x09: case 0x0A: case 0x0B: { // ROUNDPS / ROUNDPD / ROUNDSS / ROUNDSD
+            const bool scalar = op >= 0x0A, dbl = (op & 1) != 0;
+            if (!RmIsReg()) LoadBytes(Ea(), b, scalar ? (dbl ? 8 : 4) : w);
+            const int mode = (imm & 4) ? rc : (imm & 3);
+            const int count = scalar ? 1 : (dbl ? w / 8 : w / 4);
+            if (scalar) std::memcpy(r, a, 16);
+            for (int i = 0; i < count; ++i) {
+                if (dbl) { const double v = LaneGet<double>(b, i); LaneSet<double>(r, i, std::isnan(v) ? Quiet(v) : RoundRc(v, mode)); }
+                else { const float v = LaneGet<float>(b, i); LaneSet<float>(r, i, std::isnan(v) ? Quiet(v) : RoundRc(v, mode)); }
+            }
+            commit(r, scalar ? 16 : w);
             return;
         }
         default: Unsupported();
@@ -814,13 +1560,18 @@ void X64HybridExecutor::Interp::TwoByte() {
     }
     switch (op) {
         case 0x0B: Throw(X64StopReason::Breakpoint, "ud2");
-        case 0x05: Unsupported(); // syscall: never from user code we run
+        case 0x05: { // SYSCALL: a direct NT system call (Windows code normally goes through ntdll)
+            char text[128];
+            std::snprintf(text, sizeof(text), "syscall eax=0x%llx at 0x%llx", static_cast<unsigned long long>(cpu_.gpr[R::RAX]),
+                          static_cast<unsigned long long>(start_));
+            Throw(X64StopReason::Syscall, text);
+        }
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             DecodeModRM(); // prefetch / multi-byte NOP / endbr64 (F3 0F 1E FA)
             break;
         case 0x01:
-            if (F8() == 0xD0) { // XGETBV: x87 + SSE state only (no AVX advertised)
-                cpu_.gpr[R::RAX] = 3;
+            if (F8() == 0xD0) { // XGETBV: XCR0 = x87 | SSE | AVX state
+                cpu_.gpr[R::RAX] = 7;
                 cpu_.gpr[R::RDX] = 0;
                 break;
             }
@@ -970,11 +1721,38 @@ void X64HybridExecutor::Interp::TwoByte() {
             }
             break;
         }
+        case 0x38: { const uint8_t op2 = F8(); Simd(2, op2, false, 0, false); break; }
+        case 0x3A: { const uint8_t op2 = F8(); Simd(3, op2, false, 0, false); break; }
         default:
-            Sse(op);
+            Simd(1, op, false, 0, false);
             break;
     }
     cpu_.rip = NextRip();
+}
+
+void X64HybridExecutor::Interp::Vex(uint8_t first) {
+    // C5: [R vvvv L pp], map 0F. C4: [R X B mmmmm] [W vvvv L pp]. R/X/B/vvvv are stored inverted.
+    const uint8_t b1 = F8();
+    int map = 1;
+    bool w = false;
+    uint8_t rxb = 0;
+    uint8_t last = b1;
+    if (first == 0xC4) {
+        rxb = static_cast<uint8_t>(((~b1 >> 5) & 7));
+        map = b1 & 0x1F;
+        last = F8();
+        w = (last & 0x80) != 0;
+    } else {
+        rxb = static_cast<uint8_t>(((~b1 >> 7) & 1) << 2);
+    }
+    if (opsz16_ || rep_ || repne_ || rex_) Unsupported(); // #UD with legacy SIMD prefixes or REX
+    rex_ = static_cast<uint8_t>(0x40 | (w ? 8 : 0) | rxb);
+    vex_pp_ = last & 3;
+    const int vvvv = (~last >> 3) & 0xF;
+    const bool l256 = (last & 4) != 0;
+    const uint8_t op = F8();
+    if (map < 1 || map > 3) Unsupported();
+    Simd(map, op, true, vvvv, l256);
 }
 
 void X64HybridExecutor::Interp::Step() {
@@ -988,6 +1766,7 @@ void X64HybridExecutor::Interp::Step() {
     opsz16_ = addr32_ = rep_ = repne_ = false;
     seg_ = -1;
     rex_ = 0;
+    vex_pp_ = 0;
 
     uint8_t op = 0;
     for (;;) {
@@ -1008,6 +1787,11 @@ void X64HybridExecutor::Interp::Step() {
     if (op >= 0x40 && op <= 0x4F) { // REX must be the last prefix
         rex_ = op;
         op = F8();
+    }
+    if (op == 0xC4 || op == 0xC5) { // VEX (LES/LDS do not exist in 64-bit mode)
+        Vex(op);
+        cpu_.rip = NextRip();
+        return;
     }
 
     // ALU block 00..3F (ADD OR ADC SBB AND SUB XOR CMP).
@@ -1273,7 +2057,40 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
         error_ = "cannot map system segments";
         return false;
     }
+    if (!mem_.Map(kUserSharedData, 0x1000, "kuser_shared_data")) {
+        error_ = "cannot map KUSER_SHARED_DATA";
+        return false;
+    }
     stack_top_ = kStackLimit + stack_size;
+    // KUSER_SHARED_DATA static fields (Windows 10 22H2, build 19045, x64). Processor features
+    // mirror the interpreter's CPUID; the counts mirror the host.
+    {
+        const uint64_t k = kUserSharedData;
+        WriteU32(k + 0x004, 0x0FA00000);           // TickCountMultiplier (15.625 ms ticks)
+        const uint16_t img = 0x8664;
+        WriteMem(k + 0x02C, &img, 2);              // ImageNumberLow
+        WriteMem(k + 0x02E, &img, 2);              // ImageNumberHigh
+        const char16_t root[] = u"C:\\Windows";
+        WriteMem(k + 0x030, root, sizeof(root));   // NtSystemRoot
+        WriteU32(k + 0x260, 19045);                // NtBuildNumber
+        WriteU32(k + 0x264, 1);                    // NtProductType = NtProductWinNt
+        uint8_t valid = 1;
+        WriteMem(k + 0x268, &valid, 1);            // ProductTypeIsValid
+        WriteU32(k + 0x26C, 10);                   // NtMajorVersion
+        WriteU32(k + 0x270, 0);                    // NtMinorVersion
+        for (int f : {3, 6, 8, 10, 12, 13, 14, 17, 23, 36, 37, 38, 39}) {
+            uint8_t on = 1;
+            WriteMem(k + 0x274 + f, &on, 1);       // ProcessorFeatures[PF_*]
+        }
+        long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (cpus < 1) cpus = 1;
+        const long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+        WriteU32(k + 0x2E8, static_cast<uint32_t>(std::min<uint64_t>(0xFFFFFFFFull, static_cast<uint64_t>(pages) * page_size / 0x1000))); // NumberOfPhysicalPages
+        WriteU64(k + 0x300, 10000000ull);          // QpcFrequency
+        WriteU32(k + 0x330, 0x5A17C0DEu);          // Cookie
+        WriteU32(k + 0x3C0, static_cast<uint32_t>(cpus)); // ActiveProcessorCount
+        RefreshSharedData();
+    }
     // Each trampoline is HLT-filled (0xF4): reaching one is caught before decoding, so the
     // bytes only matter to a guest that reads its own IAT targets.
     std::vector<uint8_t> hlt(kTrampolineRegionSize, 0xF4);
@@ -1294,6 +2111,22 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     return true;
 }
 
+uint64_t X64HybridExecutor::VirtualMicros() { return steps_ / 100 + (++clock_bump_); }
+
+void X64HybridExecutor::RefreshSharedData() {
+    // KSYSTEM_TIME = {LowPart, High1Time, High2Time}: readers loop until High1Time == High2Time.
+    const uint64_t us = steps_ / 100 + clock_bump_;
+    auto put_time = [&](uint64_t off, uint64_t v) {
+        WriteU32(kUserSharedData + off + 4, static_cast<uint32_t>(v >> 32));
+        WriteU32(kUserSharedData + off, static_cast<uint32_t>(v));
+        WriteU32(kUserSharedData + off + 8, static_cast<uint32_t>(v >> 32));
+    };
+    put_time(0x008, us * 10);                   // InterruptTime (100 ns)
+    put_time(0x014, kFileTimeOrigin + us * 10); // SystemTime (FILETIME, UTC)
+    put_time(0x320, us * 16 / 250000);          // TickCount in 15.625 ms ticks
+    last_refresh_step_ = steps_;
+}
+
 bool X64HybridExecutor::Reset(uint64_t stack_size) {
     mem_.Clear();
     trampolines_.clear();
@@ -1304,6 +2137,23 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     prev_rip_ = 0;
     exit_requested_ = false;
     exit_code_ = 0;
+    step_end_ = 0;
+    clock_bump_ = 0;
+    last_refresh_step_ = 0;
+    call_depth_ = 0;
+    guest_call_failed_ = false;
+    heap_next_ = heap_mapped_end_ = kHeapBase;
+    heap_live_.clear();
+    heap_free_.clear();
+    heap_class_.clear();
+    vregions_.clear();
+    varena_mapped_ = false;
+    image_sections_.clear();
+    image_size_ = 0;
+    tls_block_ = 0;
+    tls_callbacks_.clear();
+    loader_modules_.clear();
+    loader_dirty_ = false;
     error_.clear();
     return InitSystemSegments(stack_size);
 }
@@ -1313,7 +2163,7 @@ uint64_t X64HybridExecutor::NewTrampoline(const std::string& dll, const std::str
     auto it = trampoline_by_key_.find(key);
     if (it != trampoline_by_key_.end()) return it->second;
     const uint64_t va = kTrampolineBase + trampolines_.size() * kTrampolineStride;
-    if (va >= kReturnSentinel) return 0;
+    if (va >= kGuestCallSentinelBase) return 0;
     trampolines_.push_back(Trampoline{Lower(dll), function});
     trampoline_by_key_.emplace(key, va);
     return va;
@@ -1321,6 +2171,14 @@ uint64_t X64HybridExecutor::NewTrampoline(const std::string& dll, const std::str
 
 uint64_t X64HybridExecutor::AddImportTrampoline(const std::string& dll, const std::string& function) {
     return NewTrampoline(dll, function);
+}
+
+bool X64HybridExecutor::HasImportDll(const std::string& dll) const {
+    const std::string d = Lower(dll);
+    for (const Trampoline& t : trampolines_) {
+        if (t.dll == d) return true;
+    }
+    return false;
 }
 
 uint64_t X64HybridExecutor::TrampolineFor(const std::string& dll, const std::string& function) const {
@@ -1361,7 +2219,249 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
         }
     }
     WriteU64(kPebVa + 0x10, image_base_); // PEB.ImageBaseAddress
+    image_sections_ = pe.Sections();
+    image_size_ = image_size;
+    const Pe64Tls& tls = pe.Tls();
+    if (tls.present && tls.end_raw_data_va >= tls.start_raw_data_va) {
+        const uint64_t raw_len = tls.end_raw_data_va - tls.start_raw_data_va;
+        tls_block_ = HeapAlloc(raw_len + tls.size_of_zero_fill, true);
+        std::vector<uint8_t> tmpl(raw_len);
+        if (tls_block_ == 0 || !ReadMem(tls.start_raw_data_va, tmpl.data(), tmpl.size()) ||
+            !WriteMem(tls_block_, tmpl.data(), tmpl.size()) || (tls.index_va && !WriteU32(tls.index_va, 0)) ||
+            !WriteU64(kTebVa + 0x1000, tls_block_)) {
+            error_ = "cannot set up static TLS";
+            return false;
+        }
+        tls_callbacks_ = tls.callbacks;
+    }
+    if (!InitLoader()) {
+        error_ = "cannot map the loader data";
+        return false;
+    }
     return true;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Loader view: PEB->Ldr and synthetic DLL images
+
+namespace {
+constexpr uint64_t kLdrDataOffset = X64HybridExecutor::kModuleRegionSize - X64HybridExecutor::kModuleSlot;
+constexpr uint64_t kLdrEntrySize = 0x140;
+constexpr uint64_t kLdrEntriesOffset = 0x100;
+constexpr uint64_t kLdrNamesOffset = 0x80000;
+constexpr uint64_t kLdrNameSlot = 0x400;
+constexpr uint64_t kExportDirRva = 0x1000;
+
+bool IsApiSet(const std::string& dll) { return dll.rfind("api-ms-", 0) == 0 || dll.rfind("ext-ms-", 0) == 0; }
+} // namespace
+
+bool X64HybridExecutor::InitLoader() {
+    if (!loader_modules_.empty()) return true;
+    if (!mem_.IsMapped(kModuleBase, 1) && !mem_.Map(kModuleBase, kModuleRegionSize, "modules")) return false;
+    const uint64_t ldr = kModuleBase + kLdrDataOffset;
+    WriteU32(ldr + 0x00, 0x58); // PEB_LDR_DATA.Length
+    uint8_t one = 1;
+    WriteMem(ldr + 0x04, &one, 1); // Initialized
+    WriteU64(kPebVa + 0x18, ldr);  // PEB.Ldr
+    if (image_base_ != 0) {
+        LoaderModule main;
+        main.name = Lower(main_module_path_.substr(main_module_path_.find_last_of('\\') + 1));
+        main.base = image_base_;
+        loader_modules_.push_back(main);
+    }
+    for (const char* sys : {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll"}) {
+        LoaderModule m;
+        m.name = sys;
+        loader_modules_.push_back(m);
+    }
+    // Exports known from the image's own imports; api sets resolve to their host DLL.
+    for (const Trampoline& t : trampolines_) {
+        if (t.function.empty() || t.function[0] == '#') continue;
+        std::string host = t.dll;
+        if (IsApiSet(host)) host = host.rfind("api-ms-win-crt-", 0) == 0 ? "ucrtbase.dll" : "kernelbase.dll";
+        auto it = std::find_if(loader_modules_.begin(), loader_modules_.end(), [&](const LoaderModule& m) { return m.name == host; });
+        if (it == loader_modules_.end()) {
+            if (loader_modules_.size() >= kModuleRegionSize / kModuleSlot - 1) continue;
+            LoaderModule m;
+            m.name = host;
+            loader_modules_.push_back(m);
+            it = std::prev(loader_modules_.end());
+        }
+        it->exports.push_back(t.function);
+    }
+    size_t slot = 0;
+    for (size_t i = 0; i < loader_modules_.size(); ++i) {
+        LoaderModule& m = loader_modules_[i];
+        m.entry = ldr + kLdrEntriesOffset + kLdrEntrySize * i;
+        if (m.base == 0) m.base = kModuleBase + kModuleSlot * slot++;
+        WriteLoaderModule(m);
+    }
+    LinkLoaderEntries();
+    return true;
+}
+
+void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
+    std::sort(m.exports.begin(), m.exports.end());
+    m.exports.erase(std::unique(m.exports.begin(), m.exports.end()), m.exports.end());
+    const bool synthetic = m.base >= kModuleBase && m.base < kModuleBase + kModuleRegionSize;
+    uint32_t size_of_image = static_cast<uint32_t>(kModuleSlot);
+    if (synthetic) {
+        // Headers: DOS stub -> PE32+ with one data directory (exports), no sections.
+        std::vector<uint8_t> img(kModuleSlot, 0);
+        auto put16 = [&](size_t o, uint16_t v) { std::memcpy(&img[o], &v, 2); };
+        auto put32 = [&](size_t o, uint32_t v) { std::memcpy(&img[o], &v, 4); };
+        img[0] = 'M'; img[1] = 'Z';
+        put32(0x3C, 0x40);
+        img[0x40] = 'P'; img[0x41] = 'E';
+        put16(0x44, 0x8664);  // Machine
+        put16(0x54, 0xF0);    // SizeOfOptionalHeader
+        put16(0x56, 0x2022);  // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+        put16(0x58, 0x20B);   // PE32+
+        put32(0x58 + 32, 0x1000);       // SectionAlignment
+        put32(0x58 + 36, 0x200);        // FileAlignment
+        put32(0x58 + 56, size_of_image); // SizeOfImage
+        put32(0x58 + 60, 0x400);        // SizeOfHeaders
+        put32(0x58 + 108, 16);          // NumberOfRvaAndSizes
+        // Export directory + tables.
+        const uint32_t n = static_cast<uint32_t>(m.exports.size());
+        uint32_t cur = kExportDirRva + 40;
+        const uint32_t funcs = cur; cur += 4 * n;
+        const uint32_t names = cur; cur += 4 * n;
+        const uint32_t ords = cur; cur += 2 * n;
+        const uint32_t dll_name = cur;
+        std::memcpy(&img[cur], m.name.c_str(), m.name.size() + 1);
+        cur += static_cast<uint32_t>(m.name.size() + 1);
+        for (uint32_t i = 0; i < n; ++i) {
+            const std::string& f = m.exports[i];
+            if (cur + f.size() + 1 >= kModuleSlot) break;
+            const uint64_t tramp = NewTrampoline(m.name, f);
+            put32(funcs + 4 * i, static_cast<uint32_t>(tramp - m.base));
+            put32(names + 4 * i, cur);
+            put16(ords + 2 * i, static_cast<uint16_t>(i));
+            std::memcpy(&img[cur], f.c_str(), f.size() + 1);
+            cur += static_cast<uint32_t>(f.size() + 1);
+        }
+        put32(kExportDirRva + 12, dll_name);
+        put32(kExportDirRva + 16, 1); // Base
+        put32(kExportDirRva + 20, n);
+        put32(kExportDirRva + 24, n);
+        put32(kExportDirRva + 28, funcs);
+        put32(kExportDirRva + 32, names);
+        put32(kExportDirRva + 36, ords);
+        put32(0x58 + 112, kExportDirRva);           // DataDirectory[EXPORT].VirtualAddress
+        put32(0x58 + 116, cur - kExportDirRva);     // .Size
+        WriteMem(m.base, img.data(), cur);
+    } else {
+        size_of_image = static_cast<uint32_t>(image_size_);
+    }
+    // LDR_DATA_TABLE_ENTRY fields (links are set by LinkLoaderEntries).
+    const uint64_t names_va = kModuleBase + kLdrDataOffset + kLdrNamesOffset + kLdrNameSlot * ((m.entry - (kModuleBase + kLdrDataOffset + kLdrEntriesOffset)) / kLdrEntrySize);
+    const std::string full = synthetic ? "C:\\Windows\\System32\\" + m.name : main_module_path_;
+    const std::string base_name = full.substr(full.find_last_of('\\') + 1);
+    auto put_ustr = [&](uint64_t field, uint64_t buf, const std::string& str) {
+        std::vector<uint16_t> w(str.begin(), str.end());
+        w.push_back(0);
+        WriteMem(buf, w.data(), 2 * w.size());
+        const uint16_t len = static_cast<uint16_t>(2 * str.size()), max = static_cast<uint16_t>(len + 2);
+        WriteMem(field, &len, 2);
+        WriteMem(field + 2, &max, 2);
+        WriteU64(field + 8, buf);
+    };
+    WriteU64(m.entry + 0x30, m.base);                  // DllBase
+    WriteU64(m.entry + 0x38, synthetic ? 0 : entry_point_); // EntryPoint
+    WriteU32(m.entry + 0x40, size_of_image);           // SizeOfImage
+    put_ustr(m.entry + 0x48, names_va, full);          // FullDllName
+    put_ustr(m.entry + 0x58, names_va + 0x300, base_name); // BaseDllName
+    WriteU32(m.entry + 0x68, synthetic ? 0x000CC2C4u : 0x0000C2CCu); // Flags (image dll / entry processed)
+    const uint16_t load_count = 0xFFFF;
+    WriteMem(m.entry + 0x6C, &load_count, 2);
+    WriteU64(m.entry + 0x70, m.entry + 0x70);          // HashLinks: self
+    WriteU64(m.entry + 0x78, m.entry + 0x70);
+}
+
+void X64HybridExecutor::LinkLoaderEntries() {
+    const uint64_t ldr = kModuleBase + kLdrDataOffset;
+    // (list offset in the entry, list head in PEB_LDR_DATA, skips the main image)
+    const struct { uint64_t off, head; bool skip_main; } lists[] = {{0x00, 0x10, false}, {0x10, 0x20, false}, {0x20, 0x30, true}};
+    for (const auto& l : lists) {
+        std::vector<uint64_t> nodes;
+        for (const LoaderModule& m : loader_modules_) {
+            if (l.skip_main && m.base == image_base_ && image_base_ != 0) continue;
+            nodes.push_back(m.entry + l.off);
+        }
+        const uint64_t head = ldr + l.head;
+        if (nodes.empty()) { WriteU64(head, head); WriteU64(head + 8, head); continue; }
+        WriteU64(head, nodes.front());
+        WriteU64(head + 8, nodes.back());
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            WriteU64(nodes[i], i + 1 < nodes.size() ? nodes[i + 1] : head);   // Flink
+            WriteU64(nodes[i] + 8, i > 0 ? nodes[i - 1] : head);              // Blink
+        }
+    }
+}
+
+void X64HybridExecutor::FlushLoader() {
+    if (!loader_dirty_) return;
+    loader_dirty_ = false;
+    for (LoaderModule& m : loader_modules_) {
+        if (m.base != image_base_) WriteLoaderModule(m);
+    }
+}
+
+uint64_t X64HybridExecutor::LoaderModuleBase(const std::string& dll) const {
+    const std::string d = Lower(dll);
+    for (const LoaderModule& m : loader_modules_) {
+        if (m.name == d) return m.base;
+    }
+    return 0;
+}
+
+std::string X64HybridExecutor::LoaderModuleName(uint64_t base) const {
+    for (const LoaderModule& m : loader_modules_) {
+        if (m.base == base) return m.name;
+    }
+    return std::string();
+}
+
+uint64_t X64HybridExecutor::AddLoaderModule(const std::string& dll) {
+    if (!InitLoader()) return 0;
+    const std::string d = Lower(dll);
+    if (uint64_t b = LoaderModuleBase(d)) return b;
+    size_t synthetic = 0;
+    for (const LoaderModule& m : loader_modules_) synthetic += m.base != image_base_ ? 1 : 0;
+    if (synthetic >= kModuleRegionSize / kModuleSlot - 1) return 0;
+    LoaderModule m;
+    m.name = d;
+    m.base = kModuleBase + kModuleSlot * synthetic;
+    m.entry = kModuleBase + kLdrDataOffset + kLdrEntriesOffset + kLdrEntrySize * loader_modules_.size();
+    loader_modules_.push_back(m);
+    WriteLoaderModule(loader_modules_.back());
+    LinkLoaderEntries();
+    return loader_modules_.back().base;
+}
+
+void X64HybridExecutor::AddLoaderExport(const std::string& dll, const std::string& function) {
+    if (!InitLoader()) return;
+    const std::string d = Lower(dll);
+    if (!LoaderModuleBase(d)) AddLoaderModule(d);
+    for (LoaderModule& m : loader_modules_) {
+        if (m.name == d) {
+            m.exports.push_back(function);
+            loader_dirty_ = true;
+            return;
+        }
+    }
+}
+
+void X64HybridExecutor::SetMainModulePath(const std::string& windows_path) {
+    main_module_path_ = windows_path;
+    for (LoaderModule& m : loader_modules_) {
+        if (m.base == image_base_ && image_base_ != 0) {
+            m.name = Lower(windows_path.substr(windows_path.find_last_of('\\') + 1));
+            WriteLoaderModule(m);
+        }
+    }
 }
 
 void X64HybridExecutor::RegisterImport(const std::string& name, ImportHandler handler) {
@@ -1435,7 +2535,22 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         return false;
     }
     import_log_.push_back(X64ImportCall{t.dll, t.function, prev_rip_, ret, steps_});
-    if (!(*h)(cpu_, *this)) {
+    const bool ok = (*h)(cpu_, *this);
+    if (guest_call_failed_) {
+        // A guest function the shim called (CallGuest) stopped: report that stop, not the shim.
+        guest_call_failed_ = false;
+        const X64RunResult& g = guest_call_result_;
+        result.reason = g.reason;
+        result.error = g.error + " (inside a guest call made by " + t.dll + "!" + t.function + ")";
+        result.import_dll = g.import_dll;
+        result.import_function = g.import_function;
+        result.import_caller_rip = g.import_caller_rip;
+        result.import_return_address = g.import_return_address;
+        result.exit_code = g.exit_code;
+        if (g.reason == X64StopReason::ExitRequested) exit_requested_ = true;
+        return false;
+    }
+    if (!ok) {
         result.reason = X64StopReason::ShimFailed;
         result.import_dll = t.dll;
         result.import_function = t.function;
@@ -1463,6 +2578,8 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
 X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
     X64RunResult result;
     exit_requested_ = false;
+    guest_call_failed_ = false;
+    call_depth_ = 0;
     // Enter as if CALLed: RSP is 16-byte aligned before the return address is pushed.
     cpu_.gpr[X64CpuState::RSP] &= ~0xFull;
     if (!Push64(kReturnSentinel)) {
@@ -1472,17 +2589,44 @@ X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
         return result;
     }
     cpu_.rip = start_rip;
+    FlushLoader();
     const uint64_t first = steps_;
+    step_end_ = max_steps != 0 ? steps_ + max_steps : 0;
+    RunLoop(kReturnSentinel, result);
+    result.steps = steps_ - first;
+    result.rip = cpu_.rip;
+    result.final_cpu = cpu_;
+    return result;
+}
+
+X64RunResult X64HybridExecutor::RunTlsCallbacks(uint32_t reason, uint64_t max_steps) {
+    X64RunResult total;
+    total.reason = X64StopReason::Returned;
+    for (uint64_t cb : tls_callbacks_) {
+        cpu_.gpr[X64CpuState::RCX] = image_base_;
+        cpu_.gpr[X64CpuState::RDX] = reason;
+        cpu_.gpr[X64CpuState::R8] = 0;
+        X64RunResult r = Run(cb, max_steps);
+        r.steps += total.steps;
+        if (r.reason != X64StopReason::Returned) return r;
+        total = r;
+    }
+    total.final_cpu = cpu_;
+    return total;
+}
+
+void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
     Interp interp(*this);
     for (;;) {
-        if (max_steps != 0 && steps_ - first >= max_steps) {
+        if (step_end_ != 0 && steps_ >= step_end_) {
             result.reason = X64StopReason::StepLimit;
             break;
         }
-        if (cpu_.rip == kReturnSentinel) {
+        if (cpu_.rip == stop_rip) {
             result.reason = X64StopReason::Returned;
             break;
         }
+        if (steps_ - last_refresh_step_ >= 4096) RefreshSharedData();
         if (cpu_.rip >= kTrampolineBase && cpu_.rip < kTrampolineBase + kTrampolineRegionSize) {
             ++steps_;
             if (!DispatchImport(result)) break;
@@ -1499,10 +2643,350 @@ X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
             break;
         }
     }
-    result.steps = steps_ - first;
     result.rip = cpu_.rip;
-    result.final_cpu = cpu_;
-    return result;
+}
+
+uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<uint64_t> args) {
+    using R = X64CpuState;
+    if (guest_call_failed_) return 0;
+    auto fail = [&](X64StopReason reason, const std::string& msg) {
+        guest_call_failed_ = true;
+        guest_call_result_ = X64RunResult{};
+        guest_call_result_.reason = reason;
+        guest_call_result_.error = msg;
+        guest_call_result_.rip = cpu_.rip;
+        return uint64_t{0};
+    };
+    if (call_depth_ >= kMaxGuestCallDepth) return fail(X64StopReason::ShimFailed, "CallGuest: nesting too deep");
+    const uint64_t saved_rsp = cpu_.gpr[R::RSP];
+    const uint64_t saved_rip = cpu_.rip;
+    const uint64_t sentinel = kGuestCallSentinelBase + kTrampolineStride * static_cast<uint64_t>(call_depth_);
+    const size_t stack_args = args.size() > 4 ? args.size() - 4 : 0;
+    // Below the import's own return address; aligned so that RSP % 16 == 0 at the CALL.
+    uint64_t rsp = (saved_rsp - 0x10) & ~0xFull;
+    rsp -= (32 + 8 * stack_args + 15) & ~0xFull; // shadow space + stack arguments
+    size_t i = 0;
+    for (uint64_t a : args) {
+        switch (i) {
+            case 0: cpu_.gpr[R::RCX] = a; break;
+            case 1: cpu_.gpr[R::RDX] = a; break;
+            case 2: cpu_.gpr[R::R8] = a; break;
+            case 3: cpu_.gpr[R::R9] = a; break;
+            default:
+                if (!WriteU64(rsp + 32 + 8 * (i - 4), a)) return fail(X64StopReason::MemoryFault, "CallGuest: stack unmapped");
+                break;
+        }
+        ++i;
+    }
+    rsp -= 8;
+    if (!WriteU64(rsp, sentinel)) return fail(X64StopReason::MemoryFault, "CallGuest: stack unmapped");
+    cpu_.gpr[R::RSP] = rsp;
+    cpu_.rip = fn_addr;
+    ++call_depth_;
+    X64RunResult r;
+    RunLoop(sentinel, r);
+    --call_depth_;
+    if (r.reason != X64StopReason::Returned) {
+        // Keep the CPU at the stop point so Run reports where the callee actually stopped.
+        guest_call_failed_ = true;
+        guest_call_result_ = r;
+        return 0;
+    }
+    const uint64_t rax = cpu_.gpr[R::RAX];
+    cpu_.gpr[R::RSP] = saved_rsp;
+    cpu_.rip = saved_rip;
+    return rax;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guest heap
+
+uint64_t X64HybridExecutor::HeapAlloc(uint64_t size, bool zero) {
+    if (size > kHeapMaxSize) return 0;
+    const uint64_t cap = std::max<uint64_t>(16, (size + 15) & ~0xFull);
+    auto fl = heap_free_.find(cap);
+    if (fl != heap_free_.end() && !fl->second.empty()) {
+        const uint64_t va = fl->second.back();
+        fl->second.pop_back();
+        if (zero) {
+            if (uint8_t* p = mem_.Translate(va, cap)) std::memset(p, 0, cap);
+        }
+        heap_live_[va] = size;
+        WriteU64(va - 16, size);
+        return va;
+    }
+    const uint64_t need = cap + 16; // header: requested size, then padding
+    if (heap_next_ + need > heap_mapped_end_) {
+        const uint64_t chunk = std::max<uint64_t>(kHeapChunk, (need + kHeapChunk - 1) & ~(kHeapChunk - 1));
+        if (heap_mapped_end_ + chunk > kHeapBase + kHeapMaxSize) return 0;
+        if (!mem_.Map(heap_mapped_end_, chunk, "heap")) return 0;
+        // A block never straddles two chunks (one segment = one Translate): skip the old tail.
+        heap_next_ = heap_mapped_end_;
+        heap_mapped_end_ += chunk;
+    }
+    const uint64_t va = heap_next_ + 16;
+    heap_next_ += need;
+    heap_live_[va] = size;
+    heap_class_[va] = cap;
+    WriteU64(va - 16, size);
+    return va; // fresh chunk memory is already zero
+}
+
+bool X64HybridExecutor::HeapFree(uint64_t va) {
+    auto it = heap_live_.find(va);
+    if (it == heap_live_.end()) return false;
+    heap_live_.erase(it);
+    heap_free_[heap_class_[va]].push_back(va);
+    return true;
+}
+
+uint64_t X64HybridExecutor::HeapReAlloc(uint64_t va, uint64_t size, bool zero) {
+    if (va == 0) return HeapAlloc(size, zero);
+    auto it = heap_live_.find(va);
+    if (it == heap_live_.end()) return 0;
+    const uint64_t old = it->second;
+    const uint64_t cap = heap_class_[va];
+    if (size <= cap) {
+        if (zero && size > old) {
+            if (uint8_t* p = mem_.Translate(va + old, size - old)) std::memset(p, 0, size - old);
+        }
+        it->second = size;
+        WriteU64(va - 16, size);
+        return va;
+    }
+    const uint64_t nv = HeapAlloc(size, zero);
+    if (nv == 0) return 0;
+    const uint8_t* src = mem_.Translate(va, old);
+    uint8_t* dst = mem_.Translate(nv, old);
+    if (src && dst && old) std::memmove(dst, src, old);
+    HeapFree(va);
+    return nv;
+}
+
+uint64_t X64HybridExecutor::HeapSize(uint64_t va) const {
+    auto it = heap_live_.find(va);
+    return it == heap_live_.end() ? ~0ull : it->second;
+}
+
+// ---------------------------------------------------------------------------------------------
+// VirtualAlloc family
+
+namespace {
+constexpr uint32_t kPageNoAccess = 0x01, kPageReadOnly = 0x02, kPageReadWrite = 0x04, kPageExecuteRead = 0x20,
+                   kPageExecuteReadWrite = 0x40, kPageExecuteWriteCopy = 0x80;
+
+uint32_t SectionProtect(const Pe64Section& s) {
+    if (s.IsExecutable()) return s.IsWritable() ? kPageExecuteReadWrite : kPageExecuteRead;
+    if (s.IsWritable()) return kPageReadWrite;
+    return s.IsReadable() ? kPageReadOnly : kPageNoAccess;
+}
+} // namespace
+
+uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t type, uint32_t protect) {
+    if (size == 0) return 0;
+    if (type & kMemReset) return addr;
+    if (!varena_mapped_) {
+        if (!mem_.Map(kVirtualBase, kVirtualSize, "virtual")) return 0;
+        varena_mapped_ = true;
+    }
+    const uint64_t arena_end = kVirtualBase + kVirtualSize;
+    // MEM_COMMIT with no address reserves implicitly, as on Windows.
+    const bool reserve = (type & kMemReserve) || addr == 0;
+    const bool commit = (type & kMemCommit) != 0;
+    if (!reserve && !commit) return 0;
+    auto zero_pages = [&](uint64_t va, uint64_t n) {
+        if (uint8_t* p = mem_.Translate(va, n)) std::memset(p, 0, n);
+    };
+    if (reserve) {
+        uint64_t base = 0, len = 0;
+        if (addr != 0) {
+            base = addr & ~(kAllocationGranularity - 1);
+            len = ((addr + size + kPageSize - 1) & ~(kPageSize - 1)) - base;
+            if (base < kVirtualBase || base + len > arena_end || base + len < base) return 0;
+            auto next = vregions_.lower_bound(base);
+            if (next != vregions_.end() && next->first < base + len) return 0;
+            if (next != vregions_.begin()) {
+                auto prev = std::prev(next);
+                if (prev->first + prev->second.size > base) return 0;
+            }
+        } else {
+            len = (size + kPageSize - 1) & ~(kPageSize - 1);
+            if (len < size) return 0;
+            const uint64_t span = (len + kAllocationGranularity - 1) & ~(kAllocationGranularity - 1);
+            // First fit (bottom-up, or top-down with MEM_TOP_DOWN) over the gaps between regions.
+            std::vector<std::pair<uint64_t, uint64_t>> gaps; // [start, end)
+            uint64_t cursor = kVirtualBase;
+            for (const auto& [b, r] : vregions_) {
+                if (b > cursor) gaps.emplace_back(cursor, b);
+                cursor = (b + r.size + kAllocationGranularity - 1) & ~(kAllocationGranularity - 1);
+            }
+            if (cursor < arena_end) gaps.emplace_back(cursor, arena_end);
+            bool found = false;
+            if (type & kMemTopDown) {
+                for (auto g = gaps.rbegin(); g != gaps.rend() && !found; ++g) {
+                    if (g->second - g->first >= span) { base = (g->second - span) & ~(kAllocationGranularity - 1); found = base >= g->first; }
+                }
+            } else {
+                for (const auto& g : gaps) {
+                    if (g.second - g.first >= span) { base = g.first; found = true; break; }
+                }
+            }
+            if (!found) return 0;
+        }
+        VRegion r;
+        r.size = len;
+        r.allocation_protect = protect;
+        const size_t pages = static_cast<size_t>(len / kPageSize);
+        r.page_state.assign(pages, commit ? kMemCommit : kMemReserve);
+        r.page_protect.assign(pages, commit ? protect : 0);
+        zero_pages(base, len);
+        vregions_.emplace(base, std::move(r));
+        return base;
+    }
+    // Commit inside an existing reservation.
+    auto it = vregions_.upper_bound(addr);
+    if (it == vregions_.begin()) return 0;
+    --it;
+    const uint64_t first = addr & ~(kPageSize - 1);
+    const uint64_t last = (addr + size + kPageSize - 1) & ~(kPageSize - 1);
+    if (last > it->first + it->second.size) return 0;
+    for (uint64_t p = first; p < last; p += kPageSize) {
+        const size_t idx = static_cast<size_t>((p - it->first) / kPageSize);
+        if (it->second.page_state[idx] != kMemCommit) zero_pages(p, kPageSize);
+        it->second.page_state[idx] = kMemCommit;
+        it->second.page_protect[idx] = protect;
+    }
+    return first;
+}
+
+bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type) {
+    auto it = vregions_.upper_bound(addr);
+    if (it == vregions_.begin()) return false;
+    --it;
+    VRegion& r = it->second;
+    if (addr >= it->first + r.size) return false;
+    if (type & kMemRelease) {
+        if (size != 0 || addr != it->first) return false; // ERROR_INVALID_PARAMETER
+        if (uint8_t* p = mem_.Translate(it->first, r.size)) std::memset(p, 0, r.size);
+        vregions_.erase(it);
+        return true;
+    }
+    if (type & kMemDecommit) {
+        const uint64_t first = addr & ~(kPageSize - 1);
+        const uint64_t last = size == 0 ? it->first + r.size : ((addr + size + kPageSize - 1) & ~(kPageSize - 1));
+        if (last > it->first + r.size) return false;
+        for (uint64_t p = first; p < last; p += kPageSize) {
+            const size_t idx = static_cast<size_t>((p - it->first) / kPageSize);
+            r.page_state[idx] = kMemReserve;
+            r.page_protect[idx] = 0;
+        }
+        if (uint8_t* p = mem_.Translate(first, last - first)) std::memset(p, 0, last - first);
+        return true;
+    }
+    return false;
+}
+
+bool X64HybridExecutor::VirtualProtect(uint64_t addr, uint64_t size, uint32_t protect, uint32_t* old_protect) {
+    if (size == 0) return false;
+    auto it = vregions_.upper_bound(addr);
+    if (it != vregions_.begin()) {
+        --it;
+        VRegion& r = it->second;
+        if (addr < it->first + r.size) {
+            const uint64_t first = addr & ~(kPageSize - 1);
+            const uint64_t last = (addr + size + kPageSize - 1) & ~(kPageSize - 1);
+            if (last > it->first + r.size) return false;
+            for (uint64_t p = first; p < last; p += kPageSize) {
+                if (r.page_state[static_cast<size_t>((p - it->first) / kPageSize)] != kMemCommit) return false;
+            }
+            if (old_protect) *old_protect = r.page_protect[static_cast<size_t>((first - it->first) / kPageSize)];
+            for (uint64_t p = first; p < last; p += kPageSize) r.page_protect[static_cast<size_t>((p - it->first) / kPageSize)] = protect;
+            return true;
+        }
+    }
+    // Image, stack, heap: report the current protection and accept (not enforced).
+    MemoryInfo info;
+    if (!VirtualQuery(addr, info) || info.state != kMemCommit) return false;
+    if (old_protect) *old_protect = info.protect;
+    return true;
+}
+
+bool X64HybridExecutor::VirtualQuery(uint64_t addr, MemoryInfo& info) const {
+    info = MemoryInfo{};
+    const uint64_t page = addr & ~(kPageSize - 1);
+    if (varena_mapped_ && addr >= kVirtualBase && addr < kVirtualBase + kVirtualSize) {
+        auto it = vregions_.upper_bound(addr);
+        if (it != vregions_.begin()) {
+            auto r = std::prev(it);
+            if (addr < r->first + r->second.size) {
+                const VRegion& v = r->second;
+                size_t idx = static_cast<size_t>((page - r->first) / kPageSize);
+                const uint32_t st = v.page_state[idx], pr = v.page_protect[idx];
+                size_t end = idx;
+                while (end < v.page_state.size() && v.page_state[end] == st && v.page_protect[end] == pr) ++end;
+                info.base = page;
+                info.allocation_base = r->first;
+                info.allocation_protect = v.allocation_protect;
+                info.region_size = (end - idx) * kPageSize;
+                info.state = st;
+                info.protect = st == kMemCommit ? pr : 0;
+                info.type = kMemPrivate;
+                return true;
+            }
+        }
+        // Free gap up to the next reservation.
+        const uint64_t next = it == vregions_.end() ? kVirtualBase + kVirtualSize : it->first;
+        info.base = page;
+        info.region_size = next - page;
+        info.state = kMemFree;
+        info.protect = kPageNoAccess;
+        return true;
+    }
+    if (image_size_ != 0 && addr >= image_base_ && addr < image_base_ + image_size_) {
+        info.allocation_base = image_base_;
+        info.allocation_protect = kPageExecuteWriteCopy;
+        info.state = kMemCommit;
+        info.type = kMemImage;
+        uint64_t lo = image_base_, hi = image_base_ + kPageSize;
+        uint32_t prot = kPageReadOnly; // headers
+        for (const Pe64Section& s : image_sections_) {
+            const uint64_t sb = image_base_ + s.virtual_address;
+            const uint64_t se = sb + ((std::max<uint64_t>(s.virtual_size, s.raw_size) + kPageSize - 1) & ~(kPageSize - 1));
+            if (addr >= sb && addr < se) { lo = sb; hi = se; prot = SectionProtect(s); break; }
+        }
+        info.base = page;
+        info.region_size = hi - page;
+        info.protect = prot;
+        (void)lo;
+        return true;
+    }
+    if (addr >= kModuleBase && addr < kModuleBase + kModuleRegionSize && mem_.IsMapped(kModuleBase, 1)) {
+        const uint64_t slot = (addr - kModuleBase) & ~(kModuleSlot - 1);
+        info.base = page;
+        info.allocation_base = kModuleBase + slot;
+        info.allocation_protect = kPageExecuteWriteCopy;
+        info.region_size = kModuleBase + slot + kModuleSlot - page;
+        info.state = kMemCommit;
+        info.protect = kPageReadOnly;
+        info.type = slot == kLdrDataOffset ? kMemPrivate : kMemImage;
+        return true;
+    }
+    struct Fixed { uint64_t base, size; };
+    const Fixed fixed[] = {{kStackLimit, stack_top_ - kStackLimit}, {kTebVa, 0x2000}, {kPebVa, 0x1000},
+                           {kHeapBase, heap_mapped_end_ - kHeapBase}};
+    for (const Fixed& f : fixed) {
+        if (f.size != 0 && addr >= f.base && addr < f.base + f.size) {
+            info.base = page;
+            info.allocation_base = f.base;
+            info.allocation_protect = kPageReadWrite;
+            info.region_size = f.base + f.size - page;
+            info.state = kMemCommit;
+            info.protect = kPageReadWrite;
+            info.type = kMemPrivate;
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace macky
