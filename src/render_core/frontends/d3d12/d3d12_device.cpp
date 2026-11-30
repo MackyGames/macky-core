@@ -1,0 +1,1075 @@
+#include "macky/d3d12/d3d12_device.hpp"
+
+#include "macky/dxgi/dxgi_device.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+namespace macky::d3d12 {
+
+using namespace macky::gpu;
+using dxgi::DXGI_ERROR_INVALID_CALL;
+using dxgi::E_FAIL;
+using dxgi::E_INVALIDARG;
+using dxgi::S_OK;
+
+namespace {
+
+void Log(const char* what) { std::fprintf(stderr, "[d3d12] %s\n", what); }
+
+// gpu stages a D3D12 resource state is used by (source or destination of a barrier).
+uint8_t StagesFor(uint32_t state) {
+    constexpr uint8_t kAll = kStageVertex | kStageFragment | kStageCompute | kStageBlit;
+    if (state == D3D12_RESOURCE_STATE_COMMON) return kAll;   // also PRESENT
+    uint8_t s = 0;
+    if (state & (D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) s |= kStageVertex | kStageFragment;
+    if (state & D3D12_RESOURCE_STATE_INDEX_BUFFER) s |= kStageVertex;
+    if (state & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+                 D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
+        s |= kStageFragment;
+    if (state & (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
+        s |= kStageVertex | kStageCompute;
+    if (state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) s |= kStageVertex | kStageFragment | kStageCompute;
+    if (state & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_COPY_SOURCE |
+                 D3D12_RESOURCE_STATE_RESOLVE_DEST | D3D12_RESOURCE_STATE_RESOLVE_SOURCE))
+        s |= kStageBlit;
+    return s ? s : kAll;
+}
+
+bool ToBlend(D3D12_BLEND b, GpuBlendFactor* out) {
+    switch (b) {
+        case D3D12_BLEND_ZERO: *out = GpuBlendFactor::Zero; return true;
+        case D3D12_BLEND_ONE: *out = GpuBlendFactor::One; return true;
+        case D3D12_BLEND_SRC_COLOR: *out = GpuBlendFactor::SrcColor; return true;
+        case D3D12_BLEND_INV_SRC_COLOR: *out = GpuBlendFactor::OneMinusSrcColor; return true;
+        case D3D12_BLEND_SRC_ALPHA: *out = GpuBlendFactor::SrcAlpha; return true;
+        case D3D12_BLEND_INV_SRC_ALPHA: *out = GpuBlendFactor::OneMinusSrcAlpha; return true;
+        case D3D12_BLEND_DEST_ALPHA: *out = GpuBlendFactor::DstAlpha; return true;
+        case D3D12_BLEND_INV_DEST_ALPHA: *out = GpuBlendFactor::OneMinusDstAlpha; return true;
+        case D3D12_BLEND_DEST_COLOR: *out = GpuBlendFactor::DstColor; return true;
+        case D3D12_BLEND_INV_DEST_COLOR: *out = GpuBlendFactor::OneMinusDstColor; return true;
+        case D3D12_BLEND_SRC_ALPHA_SAT: *out = GpuBlendFactor::SrcAlphaSaturate; return true;
+        case D3D12_BLEND_BLEND_FACTOR: *out = GpuBlendFactor::BlendColor; return true;
+        case D3D12_BLEND_INV_BLEND_FACTOR: *out = GpuBlendFactor::OneMinusBlendColor; return true;
+        default: return false;   // SRC1_* (dual source): not in gpu::GpuBlendFactor
+    }
+}
+
+bool ToBlendOp(D3D12_BLEND_OP op, GpuBlendOp* out) {
+    switch (op) {
+        case D3D12_BLEND_OP_ADD: *out = GpuBlendOp::Add; return true;
+        case D3D12_BLEND_OP_SUBTRACT: *out = GpuBlendOp::Subtract; return true;
+        case D3D12_BLEND_OP_REV_SUBTRACT: *out = GpuBlendOp::ReverseSubtract; return true;
+        case D3D12_BLEND_OP_MIN: *out = GpuBlendOp::Min; return true;
+        case D3D12_BLEND_OP_MAX: *out = GpuBlendOp::Max; return true;
+        default: return false;
+    }
+}
+
+bool ToCompare(D3D12_COMPARISON_FUNC f, GpuCompare* out) {
+    if (f < D3D12_COMPARISON_FUNC_NEVER || f > D3D12_COMPARISON_FUNC_ALWAYS) return false;
+    *out = static_cast<GpuCompare>(f - 1);   // same order: NEVER..ALWAYS
+    return true;
+}
+
+bool ToStencilOp(D3D12_STENCIL_OP op, GpuStencilOp* out) {
+    switch (op) {
+        case D3D12_STENCIL_OP_KEEP: *out = GpuStencilOp::Keep; return true;
+        case D3D12_STENCIL_OP_ZERO: *out = GpuStencilOp::Zero; return true;
+        case D3D12_STENCIL_OP_REPLACE: *out = GpuStencilOp::Replace; return true;
+        case D3D12_STENCIL_OP_INCR_SAT: *out = GpuStencilOp::IncrClamp; return true;
+        case D3D12_STENCIL_OP_DECR_SAT: *out = GpuStencilOp::DecrClamp; return true;
+        case D3D12_STENCIL_OP_INVERT: *out = GpuStencilOp::Invert; return true;
+        case D3D12_STENCIL_OP_INCR: *out = GpuStencilOp::IncrWrap; return true;
+        case D3D12_STENCIL_OP_DECR: *out = GpuStencilOp::DecrWrap; return true;
+        default: return false;
+    }
+}
+
+bool ToStencilFace(const D3D12_DEPTH_STENCILOP_DESC& d, GpuStencilFaceDesc* out) {
+    return ToCompare(d.StencilFunc, &out->compare) && ToStencilOp(d.StencilFailOp, &out->fail_op) &&
+           ToStencilOp(d.StencilDepthFailOp, &out->depth_fail_op) && ToStencilOp(d.StencilPassOp, &out->pass_op);
+}
+
+bool ToPrimitive(D3D_PRIMITIVE_TOPOLOGY t, GpuPrimitive* out) {
+    switch (t) {
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: *out = GpuPrimitive::Points; return true;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST: *out = GpuPrimitive::Lines; return true;
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: *out = GpuPrimitive::LineStrip; return true;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: *out = GpuPrimitive::Triangles; return true;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: *out = GpuPrimitive::TriangleStrip; return true;
+        default: return false;   // adjacency and patch lists: not supported by gpu::GpuPrimitive
+    }
+}
+
+D3D12_PRIMITIVE_TOPOLOGY_TYPE TypeOf(GpuPrimitive p) {
+    switch (p) {
+        case GpuPrimitive::Points: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+        case GpuPrimitive::Lines:
+        case GpuPrimitive::LineStrip: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    }
+}
+
+uint64_t ShaderHash(const D3D12_MSL_SHADER& s) {
+    if (s.hash) return s.hash;
+    std::string key(s.msl);
+    key.push_back('\0');
+    key += s.entry;
+    return HashBytesFnv1a(key.data(), key.size());
+}
+
+uint32_t FullMipCount(uint64_t w, uint32_t h, uint32_t d) {
+    uint64_t m = std::max<uint64_t>({w, h, d, 1});
+    uint32_t n = 1;
+    while (m > 1) {
+        m >>= 1;
+        ++n;
+    }
+    return n;
+}
+
+constexpr uint32_t kRootConstBytes = kMaxRoot32BitConstants * 4u;
+
+} // namespace
+
+// ================================================================================================
+// D3D12Resource
+// ================================================================================================
+
+D3D12Resource::D3D12Resource(GpuDevice& device, const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE heap)
+    : device_(device), desc_(desc), heap_(heap) {}
+
+D3D12Resource::~D3D12Resource() {
+    if (owns_gpu_resource_) {
+        if (buffer_) device_.Destroy(buffer_);   // deferred past the next Submit
+        if (texture_) device_.Destroy(texture_);
+    }
+    if (swap_chain_) swap_chain_->ReleaseBufferRef();
+}
+
+HRESULT D3D12Resource::Map(uint32_t subresource, const D3D12_RANGE*, void** out) {
+    if (subresource != 0 || !buffer_ || !buffer_->cpu) {
+        if (out) *out = nullptr;
+        return E_INVALIDARG;   // DEFAULT heaps and textures are not CPU-mappable here
+    }
+    ++map_count_;
+    if (out) *out = buffer_->cpu;
+    return S_OK;
+}
+
+void D3D12Resource::Unmap(uint32_t subresource, const D3D12_RANGE*) {
+    if (subresource == 0 && map_count_) --map_count_;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS D3D12Resource::GetGPUVirtualAddress() const {
+    return buffer_ ? buffer_->gpu_address : 0;
+}
+
+// ================================================================================================
+// D3D12DescriptorHeap
+// ================================================================================================
+
+D3D12DescriptorHeap::D3D12DescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc)
+    : desc_(desc), slots_(desc.NumDescriptors) {}
+
+D3D12_CPU_DESCRIPTOR_HANDLE D3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart() const {
+    return {reinterpret_cast<size_t>(slots_.data())};
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE D3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart() const {
+    if (!(desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) return {0};
+    // Descriptor tables are open in this slice: the GPU handle mirrors the CPU one so offsets
+    // computed by the app stay comparable.
+    return {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slots_.data()))};
+}
+
+uint32_t D3D12DescriptorHeap::GetDescriptorHandleIncrementSize() const {
+    return static_cast<uint32_t>(sizeof(D3D12Descriptor));
+}
+
+D3D12Descriptor* D3D12DescriptorHeap::Resolve(D3D12_CPU_DESCRIPTOR_HANDLE h) const {
+    const size_t base = reinterpret_cast<size_t>(slots_.data());
+    if (slots_.empty() || h.ptr < base) return nullptr;
+    const size_t off = h.ptr - base;
+    if (off % sizeof(D3D12Descriptor) || off / sizeof(D3D12Descriptor) >= slots_.size()) return nullptr;
+    return const_cast<D3D12Descriptor*>(&slots_[off / sizeof(D3D12Descriptor)]);
+}
+
+// ================================================================================================
+// D3D12Fence
+// ================================================================================================
+
+D3D12Fence::D3D12Fence(GpuDevice& device, uint64_t initial) : device_(device), value_(initial) {}
+
+void D3D12Fence::QueueSignal(uint64_t value, GpuTimeline t) {
+    pending_.emplace_back(value, t);
+    Update();
+}
+
+void D3D12Fence::Update() {
+    const GpuTimeline done = device_.CompletedValue();
+    while (!pending_.empty() && pending_.front().second <= done) {
+        value_ = pending_.front().first;   // queue signals land in submission order
+        pending_.pop_front();
+    }
+}
+
+uint64_t D3D12Fence::GetCompletedValue() {
+    Update();
+    return value_;
+}
+
+HRESULT D3D12Fence::SignalFromCpu(uint64_t value) {
+    value_ = value;
+    return S_OK;
+}
+
+HRESULT D3D12Fence::WaitForValue(uint64_t value) {
+    Update();
+    if (value_ >= value) return S_OK;
+    for (const auto& p : pending_) {
+        if (p.first >= value) {
+            device_.Wait(p.second);
+            Update();
+            return S_OK;
+        }
+    }
+    return E_FAIL;   // nothing queued can reach `value`
+}
+
+// ================================================================================================
+// D3D12CommandAllocator / D3D12PipelineState
+// ================================================================================================
+
+HRESULT D3D12CommandAllocator::Reset() {
+    if (recording_) return E_FAIL;   // a command list is still recording from this allocator
+    return S_OK;
+}
+
+GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim) {
+    const auto i = static_cast<size_t>(prim);
+    if (i >= 5 || TypeOf(prim) != topology_type_) return nullptr;
+    if (!variants_[i]) {
+        GpuPipelineDesc d = desc_;
+        d.topology = prim;
+        variants_[i] = compiler_.GetPipeline(d);
+    }
+    return variants_[i];
+}
+
+// ================================================================================================
+// D3D12GraphicsCommandList
+// ================================================================================================
+
+D3D12GraphicsCommandList::D3D12GraphicsCommandList(GpuDevice& device, D3D12_COMMAND_LIST_TYPE type)
+    : device_(device), type_(type) {}
+
+D3D12GraphicsCommandList::~D3D12GraphicsCommandList() {
+    if (allocator_ && allocator_->recording_ == this) allocator_->recording_ = nullptr;
+    if (list_) {
+        // gpu::GpuCommandList has no "abandon": hand it back through Submit (open, see header).
+        Log("command list destroyed with unsubmitted work: submitted to release it");
+        EndPass();
+        device_.Submit(list_);
+        list_ = nullptr;
+    }
+}
+
+void D3D12GraphicsCommandList::ResetState() {
+    barriers_.clear();
+    color_clears_.clear();
+    depth_clears_.clear();
+    std::fill(std::begin(rtv_), std::end(rtv_), nullptr);
+    num_rtv_ = 0;
+    dsv_ = nullptr;
+    pass_open_ = false;
+    bound_pipeline_ = nullptr;
+    pso_ = nullptr;
+    topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    viewport_ = {};
+    has_viewport_ = false;
+    scissor_ = {};
+    has_scissor_ = false;
+    std::fill(std::begin(blend_factor_), std::end(blend_factor_), 0.0f);
+    stencil_ref_ = 0;
+    std::fill(std::begin(vbs_), std::end(vbs_), D3D12_VERTEX_BUFFER_VIEW{});
+    vb_dirty_ = 0;
+    ib_ = {};
+    std::memset(root_consts_, 0, sizeof(root_consts_));
+    root_const_dirty_ = 0;
+    barrier_batches_ = folded_barriers_ = render_passes_ = skipped_draws_ = 0;
+}
+
+HRESULT D3D12GraphicsCommandList::Reset(D3D12CommandAllocator* allocator, D3D12PipelineState* initial_state) {
+    if (!allocator || allocator->type_ != type_) return E_INVALIDARG;
+    if (state_ == State::kRecording) return E_FAIL;              // Close first
+    if (allocator->recording_ && allocator->recording_ != this) return E_INVALIDARG;
+    if (list_) {
+        // Closed but never executed: the work is dropped by D3D12, but the core can only release
+        // a gpu::GpuCommandList through Submit (open, see header).
+        Log("Reset of a closed list that was never executed: its commands are submitted");
+        device_.Submit(list_);
+        list_ = nullptr;
+    }
+    list_ = device_.BeginCommandList();
+    if (!list_) return E_FAIL;
+    ResetState();
+    allocator_ = allocator;
+    allocator->recording_ = this;
+    pso_ = initial_state;
+    state_ = State::kRecording;
+    return S_OK;
+}
+
+HRESULT D3D12GraphicsCommandList::Close() {
+    if (state_ != State::kRecording) return E_FAIL;
+    FlushBarriers();
+    MaterializeClears(nullptr);
+    EndPass();
+    if (allocator_ && allocator_->recording_ == this) allocator_->recording_ = nullptr;
+    state_ = State::kExecutable;
+    return S_OK;
+}
+
+bool D3D12GraphicsCommandList::Recording(const char* what) {
+    if (state_ == State::kRecording && list_) return true;
+    std::fprintf(stderr, "[d3d12] %s on a command list that is not recording: ignored\n", what);
+    return false;
+}
+
+bool D3D12GraphicsCommandList::InPass(const GpuTexture* t) const {
+    if (!pass_open_ || !t) return false;
+    if (dsv_ == t) return true;
+    for (uint32_t i = 0; i < num_rtv_; ++i)
+        if (rtv_[i] == t) return true;
+    return false;
+}
+
+void D3D12GraphicsCommandList::ResourceBarrier(uint32_t count, const D3D12_RESOURCE_BARRIER* barriers) {
+    if (!Recording("ResourceBarrier") || !barriers) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const D3D12_RESOURCE_BARRIER& b = barriers[i];
+        if (b.Flags & (D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY)) {
+            // Split barriers: the END half carries the dependency; the BEGIN half is dropped.
+            if (b.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) continue;
+        }
+        if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            const auto& t = b.Transition;
+            if (!t.pResource) continue;
+            bool folded = false;
+            for (size_t k = barriers_.size(); k-- > 0;) {
+                PendingBarrier& p = barriers_[k];
+                if (p.type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || p.resource != t.pResource ||
+                    p.subresource != t.Subresource)
+                    continue;
+                if (p.after == t.StateBefore) {
+                    p.after = t.StateAfter;   // A->B + B->C = A->C
+                    ++folded_barriers_;
+                    if (p.before == p.after) {   // A->B->A: no transition left
+                        barriers_.erase(barriers_.begin() + static_cast<std::ptrdiff_t>(k));
+                        ++folded_barriers_;
+                    }
+                    folded = true;
+                }
+                break;
+            }
+            if (!folded && t.StateBefore != t.StateAfter)
+                barriers_.push_back({b.Type, t.pResource, t.Subresource, t.StateBefore, t.StateAfter});
+        } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+            const bool dup = !barriers_.empty() && barriers_.back().type == D3D12_RESOURCE_BARRIER_TYPE_UAV &&
+                             barriers_.back().resource == b.UAV.pResource;
+            if (dup) {
+                ++folded_barriers_;
+                continue;
+            }
+            barriers_.push_back({b.Type, b.UAV.pResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS});
+        } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+            barriers_.push_back({b.Type, b.Aliasing.pResourceAfter, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON});
+        }
+    }
+}
+
+void D3D12GraphicsCommandList::FlushBarriers() {
+    if (barriers_.empty()) return;
+    // A texture leaving render-target use must see its pending clear first; transitions into
+    // RENDER_TARGET keep the clear pending so it folds into the next pass's loadAction.
+    constexpr uint32_t kTargetStates = D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    for (const PendingBarrier& p : barriers_) {
+        if (p.resource && p.resource->Texture() && !(p.after & kTargetStates))
+            MaterializeClears(p.resource->Texture());
+    }
+    // Every gpu encoder opens with a full queue barrier (gpu_metal4.mm, OpenBarrier), so
+    // dependencies that cross a render pass are already ordered once the pass ends. Only
+    // transfers sharing one blit encoder need an explicit barrier.
+    EndPass();
+    uint8_t after = 0, before = 0;
+    for (const PendingBarrier& p : barriers_) {
+        after |= StagesFor(p.before);
+        before |= StagesFor(p.after);
+    }
+    constexpr uint8_t kTransfer = kStageBlit | kStageCompute;
+    if ((after & kTransfer) && (before & kTransfer)) list_->Barrier(after & kTransfer, before & kTransfer);
+    barriers_.clear();
+    ++barrier_batches_;
+}
+
+void D3D12GraphicsCommandList::MaterializeClears(const GpuTexture* only) {
+    auto run = [&](GpuRenderPassDesc& rp) {
+        EndPass();
+        list_->BeginRenderPass(rp);
+        list_->EndRenderPass();
+        ++render_passes_;
+    };
+    for (size_t i = 0; i < color_clears_.size();) {
+        const ColorClear& c = color_clears_[i];
+        if (only && c.texture != only) {
+            ++i;
+            continue;
+        }
+        GpuRenderPassDesc rp;
+        rp.color_count = 1;
+        rp.color[0].tex = c.texture;
+        rp.color[0].clear = true;
+        std::memcpy(rp.color[0].rgba, c.rgba, sizeof(c.rgba));
+        run(rp);
+        color_clears_.erase(color_clears_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    for (size_t i = 0; i < depth_clears_.size();) {
+        const DepthClear& c = depth_clears_[i];
+        if (only && c.texture != only) {
+            ++i;
+            continue;
+        }
+        GpuRenderPassDesc rp;
+        rp.color_count = 0;
+        rp.depth_stencil = c.texture;
+        rp.clear_depth = c.depth;
+        rp.clear_stencil = c.stencil;
+        rp.depth = c.depth_value;
+        rp.stencil = c.stencil_value;
+        run(rp);
+        depth_clears_.erase(depth_clears_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
+void D3D12GraphicsCommandList::EndPass() {
+    if (!pass_open_) return;
+    list_->EndRenderPass();
+    pass_open_ = false;
+    bound_pipeline_ = nullptr;
+}
+
+bool D3D12GraphicsCommandList::EnsurePass() {
+    if (pass_open_) return true;
+    if (num_rtv_ == 0 && !dsv_) return false;
+    GpuRenderPassDesc rp;
+    rp.color_count = static_cast<uint8_t>(num_rtv_);
+    for (uint32_t i = 0; i < num_rtv_; ++i) {
+        rp.color[i].tex = rtv_[i];
+        for (size_t k = 0; k < color_clears_.size(); ++k) {
+            if (color_clears_[k].texture != rtv_[i]) continue;
+            rp.color[i].clear = true;
+            std::memcpy(rp.color[i].rgba, color_clears_[k].rgba, sizeof(color_clears_[k].rgba));
+            color_clears_.erase(color_clears_.begin() + static_cast<std::ptrdiff_t>(k));
+            break;
+        }
+    }
+    if (dsv_) {
+        rp.depth_stencil = dsv_;
+        for (size_t k = 0; k < depth_clears_.size(); ++k) {
+            const DepthClear& c = depth_clears_[k];
+            if (c.texture != dsv_) continue;
+            rp.clear_depth = c.depth;
+            rp.clear_stencil = c.stencil;
+            rp.depth = c.depth_value;
+            rp.stencil = c.stencil_value;
+            depth_clears_.erase(depth_clears_.begin() + static_cast<std::ptrdiff_t>(k));
+            break;
+        }
+    }
+    list_->BeginRenderPass(rp);
+    pass_open_ = true;
+    bound_pipeline_ = nullptr;
+    ++render_passes_;
+    ApplyPassState();
+    return true;
+}
+
+// Metal resets dynamic state at every render pass: re-apply what the D3D12 list holds.
+void D3D12GraphicsCommandList::ApplyPassState() {
+    if (pso_) {
+        list_->SetDepthStencil(pso_->DepthStencil(), stencil_ref_, stencil_ref_);
+        list_->SetRasterState(pso_->cull, pso_->winding, pso_->depth_bias, pso_->slope_bias, pso_->wireframe);
+    }
+    list_->SetBlendColor(blend_factor_);
+    if (has_viewport_) {
+        const float vp[6] = {viewport_.TopLeftX, viewport_.TopLeftY, viewport_.Width,
+                             viewport_.Height,   viewport_.MinDepth, viewport_.MaxDepth};
+        list_->SetViewport(vp);
+    }
+    if (has_scissor_) {
+        const GpuTexture* t = num_rtv_ && rtv_[0] ? rtv_[0] : dsv_;
+        const int32_t w = t ? static_cast<int32_t>(t->desc.width) : 0;
+        const int32_t h = t ? static_cast<int32_t>(t->desc.height) : 0;
+        const int32_t x0 = std::clamp(scissor_.left, 0, w), y0 = std::clamp(scissor_.top, 0, h);
+        const int32_t x1 = std::clamp(scissor_.right, x0, w), y1 = std::clamp(scissor_.bottom, y0, h);
+        list_->SetScissor(x0, y0, static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0));
+    }
+}
+
+void D3D12GraphicsCommandList::OMSetRenderTargets(uint32_t count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+                                                  bool single_handle_range, const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
+    if (!Recording("OMSetRenderTargets")) return;
+    if (count > kMaxRenderTargets) {
+        Log("OMSetRenderTargets: more than 4 render targets (gpu::GpuRenderPassDesc limit)");
+        count = kMaxRenderTargets;
+    }
+    GpuTexture* next[kMaxRenderTargets]{};
+    for (uint32_t i = 0; i < count && rtvs; ++i) {
+        const size_t ptr = single_handle_range ? rtvs[0].ptr + i * sizeof(D3D12Descriptor) : rtvs[i].ptr;
+        const auto* d = reinterpret_cast<const D3D12Descriptor*>(ptr);
+        next[i] = d && d->kind == D3D12Descriptor::kRtv ? d->texture : nullptr;
+    }
+    GpuTexture* next_dsv = nullptr;
+    if (dsv && dsv->ptr) {
+        const auto* d = reinterpret_cast<const D3D12Descriptor*>(dsv->ptr);
+        next_dsv = d->kind == D3D12Descriptor::kDsv ? d->texture : nullptr;
+    }
+    const bool same = count == num_rtv_ && next_dsv == dsv_ && std::equal(next, next + count, rtv_);
+    if (same) return;
+    EndPass();
+    std::copy(std::begin(next), std::end(next), std::begin(rtv_));
+    num_rtv_ = count;
+    dsv_ = next_dsv;
+}
+
+void D3D12GraphicsCommandList::OMSetBlendFactor(const float rgba[4]) {
+    if (!Recording("OMSetBlendFactor")) return;
+    static const float kOnes[4] = {1.0f, 1.0f, 1.0f, 1.0f};   // nullptr = {1,1,1,1} (d3d12.h)
+    std::memcpy(blend_factor_, rgba ? rgba : kOnes, sizeof(blend_factor_));
+    if (pass_open_) list_->SetBlendColor(blend_factor_);
+}
+
+void D3D12GraphicsCommandList::OMSetStencilRef(uint32_t ref) {
+    if (!Recording("OMSetStencilRef")) return;
+    stencil_ref_ = ref;
+    if (pass_open_ && pso_) list_->SetDepthStencil(pso_->DepthStencil(), ref, ref);
+}
+
+void D3D12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const float rgba[4],
+                                                     uint32_t num_rects, const D3D12_RECT*) {
+    if (!Recording("ClearRenderTargetView") || !rgba) return;
+    if (num_rects) {
+        Log("ClearRenderTargetView with rects: not implemented, clear skipped");
+        return;
+    }
+    const auto* d = reinterpret_cast<const D3D12Descriptor*>(rtv.ptr);
+    if (!d || d->kind != D3D12Descriptor::kRtv || !d->texture) return;
+    FlushBarriers();
+    if (InPass(d->texture)) EndPass();   // the clear becomes the next pass's loadAction
+    for (ColorClear& c : color_clears_) {
+        if (c.texture == d->texture) {
+            std::memcpy(c.rgba, rgba, sizeof(c.rgba));
+            return;
+        }
+    }
+    ColorClear c{d->texture, {rgba[0], rgba[1], rgba[2], rgba[3]}};
+    color_clears_.push_back(c);
+}
+
+void D3D12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t flags, float depth,
+                                                     uint8_t stencil, uint32_t num_rects, const D3D12_RECT*) {
+    if (!Recording("ClearDepthStencilView")) return;
+    if (num_rects) {
+        Log("ClearDepthStencilView with rects: not implemented, clear skipped");
+        return;
+    }
+    const auto* d = reinterpret_cast<const D3D12Descriptor*>(dsv.ptr);
+    if (!d || d->kind != D3D12Descriptor::kDsv || !d->texture) return;
+    const bool cd = flags & D3D12_CLEAR_FLAG_DEPTH, cs = flags & D3D12_CLEAR_FLAG_STENCIL;
+    if (!cd && !cs) return;
+    FlushBarriers();
+    if (InPass(d->texture)) EndPass();
+    for (DepthClear& c : depth_clears_) {
+        if (c.texture != d->texture) continue;
+        if (cd) c.depth_value = depth;
+        if (cs) c.stencil_value = stencil;
+        c.depth |= cd;
+        c.stencil |= cs;
+        return;
+    }
+    depth_clears_.push_back({d->texture, cd, cs, depth, stencil});
+}
+
+void D3D12GraphicsCommandList::RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports) {
+    if (!Recording("RSSetViewports")) return;
+    has_viewport_ = count > 0 && viewports;
+    if (!has_viewport_) return;
+    viewport_ = viewports[0];
+    if (pass_open_) ApplyPassState();
+}
+
+void D3D12GraphicsCommandList::RSSetScissorRects(uint32_t count, const D3D12_RECT* rects) {
+    if (!Recording("RSSetScissorRects")) return;
+    has_scissor_ = count > 0 && rects;
+    if (!has_scissor_) return;
+    scissor_ = rects[0];
+    if (pass_open_) ApplyPassState();
+}
+
+void D3D12GraphicsCommandList::SetPipelineState(D3D12PipelineState* pso) {
+    if (!Recording("SetPipelineState")) return;
+    if (pso == pso_) return;
+    pso_ = pso;
+    if (pass_open_ && pso_) {
+        list_->SetDepthStencil(pso_->DepthStencil(), stencil_ref_, stencil_ref_);
+        list_->SetRasterState(pso_->cull, pso_->winding, pso_->depth_bias, pso_->slope_bias, pso_->wireframe);
+    }
+}
+
+void D3D12GraphicsCommandList::SetGraphicsRoot32BitConstants(uint32_t root_index, uint32_t count, const void* data,
+                                                             uint32_t dest_offset) {
+    if (!Recording("SetGraphicsRoot32BitConstants") || !data) return;
+    if (root_index >= kMaxRootParameters || dest_offset + count > kMaxRoot32BitConstants) {
+        Log("SetGraphicsRoot32BitConstants: root index or range out of bounds");
+        return;
+    }
+    std::memcpy(&root_consts_[root_index][dest_offset], data, count * 4u);
+    root_const_dirty_ |= static_cast<uint16_t>(1u << root_index);
+}
+
+void D3D12GraphicsCommandList::SetGraphicsRoot32BitConstant(uint32_t root_index, uint32_t value,
+                                                            uint32_t dest_offset) {
+    SetGraphicsRoot32BitConstants(root_index, 1, &value, dest_offset);
+}
+
+void D3D12GraphicsCommandList::SetGraphicsRootConstantBufferView(uint32_t root_index,
+                                                                 D3D12_GPU_VIRTUAL_ADDRESS address) {
+    if (!Recording("SetGraphicsRootConstantBufferView")) return;
+    if (root_index >= kMaxRootParameters) {
+        Log("SetGraphicsRootConstantBufferView: root index out of bounds");
+        return;
+    }
+    root_const_dirty_ &= static_cast<uint16_t>(~(1u << root_index));   // the CBV now owns the slot
+    list_->SetBuffer(kStageVertex | kStageFragment, root_index, address);
+}
+
+void D3D12GraphicsCommandList::IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology) {
+    if (!Recording("IASetPrimitiveTopology")) return;
+    topology_ = topology;
+}
+
+void D3D12GraphicsCommandList::IASetVertexBuffers(uint32_t start_slot, uint32_t count,
+                                                  const D3D12_VERTEX_BUFFER_VIEW* views) {
+    if (!Recording("IASetVertexBuffers")) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = start_slot + i;
+        if (slot >= kMaxVertexStreams) {
+            Log("IASetVertexBuffers: slot >= 15 (gpu::kMaxVertexStreams)");
+            break;
+        }
+        vbs_[slot] = views ? views[i] : D3D12_VERTEX_BUFFER_VIEW{};
+        vb_dirty_ |= static_cast<uint16_t>(1u << slot);
+    }
+}
+
+void D3D12GraphicsCommandList::IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view) {
+    if (!Recording("IASetIndexBuffer")) return;
+    ib_ = view ? *view : D3D12_INDEX_BUFFER_VIEW{};
+}
+
+bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
+    auto skip = [&](const char* why) {
+        ++skipped_draws_;
+        std::fprintf(stderr, "[d3d12] draw skipped: %s\n", why);
+        return false;
+    };
+    if (!pso_) return skip("no pipeline state");
+    // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
+    // the hardware rasterizes nothing.
+    if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
+    if (start_instance != 0) return skip("StartInstanceLocation != 0 (not in gpu::GpuCommandList yet)");
+    GpuPrimitive prim;
+    if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
+    GpuPipeline* p = pso_->Pipeline(prim);
+    if (!p) return skip("topology does not match the PSO topology type, or pipeline build failed");
+    FlushBarriers();
+    if (!EnsurePass()) return skip("no render target bound");
+    if (scissor_.right <= scissor_.left || scissor_.bottom <= scissor_.top) return skip("empty scissor rect");
+    if (p != bound_pipeline_) {
+        list_->SetPipeline(p);
+        bound_pipeline_ = p;
+    }
+    for (uint32_t s = 0; vb_dirty_ && s < kMaxVertexStreams; ++s) {
+        if (!(vb_dirty_ & (1u << s))) continue;
+        list_->SetVertexBuffer(s, vbs_[s].BufferLocation, vbs_[s].StrideInBytes);
+        vb_dirty_ &= static_cast<uint16_t>(~(1u << s));
+    }
+    for (uint32_t r = 0; root_const_dirty_ && r < kMaxRootParameters; ++r) {
+        if (!(root_const_dirty_ & (1u << r))) continue;
+        GpuAllocation a = list_->Ring().Allocate(kRootConstBytes);
+        std::memcpy(a.cpu, root_consts_[r], kRootConstBytes);
+        list_->SetBuffer(kStageVertex | kStageFragment, r, a.gpu_address);
+        root_const_dirty_ &= static_cast<uint16_t>(~(1u << r));
+    }
+    return true;
+}
+
+void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex,
+                                             uint32_t start_instance) {
+    if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
+    if (!PrepareDraw(start_instance)) return;
+    list_->Draw(start_vertex, vertex_count, instance_count);
+}
+
+void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count,
+                                                    uint32_t start_index, int32_t base_vertex,
+                                                    uint32_t start_instance) {
+    if (!Recording("DrawIndexedInstanced") || !index_count || !instance_count) return;
+    if (!ib_.BufferLocation) {
+        ++skipped_draws_;
+        Log("DrawIndexedInstanced without an index buffer: skipped");
+        return;
+    }
+    const bool index32 = ib_.Format == dxgi::DXGI_FORMAT_R32_UINT;
+    if (!index32 && ib_.Format != dxgi::DXGI_FORMAT_R16_UINT) {
+        ++skipped_draws_;
+        Log("DrawIndexedInstanced: index format must be R16_UINT or R32_UINT");
+        return;
+    }
+    if (!PrepareDraw(start_instance)) return;
+    const uint64_t addr = ib_.BufferLocation + uint64_t(start_index) * (index32 ? 4u : 2u);
+    list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count);
+}
+
+void D3D12GraphicsCommandList::CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src,
+                                                uint64_t src_offset, uint64_t bytes) {
+    if (!Recording("CopyBufferRegion")) return;
+    if (!dst || !src || !dst->Buffer() || !src->Buffer() || dst_offset + bytes > dst->Buffer()->size ||
+        src_offset + bytes > src->Buffer()->size) {
+        Log("CopyBufferRegion: invalid resources or range");
+        return;
+    }
+    FlushBarriers();
+    EndPass();
+    list_->CopyBuffer(dst->GetGPUVirtualAddress() + dst_offset, src->GetGPUVirtualAddress() + src_offset,
+                      static_cast<size_t>(bytes));
+}
+
+void D3D12GraphicsCommandList::ReadbackTextureForTest(D3D12Resource* texture, void* dst, size_t dst_pitch) {
+    if (!Recording("ReadbackTextureForTest") || !texture || !texture->Texture() || !dst) return;
+    FlushBarriers();
+    MaterializeClears(texture->Texture());
+    EndPass();
+    list_->ReadbackTexture(texture->Texture(), dst, dst_pitch);
+}
+
+// ================================================================================================
+// D3D12CommandQueue
+// ================================================================================================
+
+void D3D12CommandQueue::ExecuteCommandLists(uint32_t count, D3D12GraphicsCommandList* const* lists) {
+    for (uint32_t i = 0; i < count && lists; ++i) {
+        D3D12GraphicsCommandList* l = lists[i];
+        if (!l || l->state_ != D3D12GraphicsCommandList::State::kExecutable || !l->list_) {
+            Log("ExecuteCommandLists: list is not closed (or already executed without Reset): skipped");
+            continue;
+        }
+        last_submitted_ = device_.Submit(l->list_);
+        l->list_ = nullptr;
+        l->state_ = D3D12GraphicsCommandList::State::kSubmitted;
+    }
+}
+
+HRESULT D3D12CommandQueue::Signal(D3D12Fence* fence, uint64_t value) {
+    if (!fence) return E_INVALIDARG;
+    fence->QueueSignal(value, last_submitted_);
+    return S_OK;
+}
+
+// ================================================================================================
+// D3D12Device
+// ================================================================================================
+
+std::unique_ptr<D3D12Device> D3D12Device::Create() { return Create(GpuDevice::Create()); }
+
+std::unique_ptr<D3D12Device> D3D12Device::Create(std::unique_ptr<GpuDevice> gpu) {
+    if (!gpu) return nullptr;
+    return std::unique_ptr<D3D12Device>(new D3D12Device(std::move(gpu)));
+}
+
+D3D12Device::~D3D12Device() = default;
+
+std::unique_ptr<D3D12CommandQueue> D3D12Device::CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC& desc) {
+    if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        Log("CreateCommandQueue: only DIRECT queues in this slice");
+        return nullptr;
+    }
+    return std::unique_ptr<D3D12CommandQueue>(new D3D12CommandQueue(*gpu_, desc));
+}
+
+std::unique_ptr<D3D12CommandAllocator> D3D12Device::CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type) {
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT) return nullptr;
+    return std::unique_ptr<D3D12CommandAllocator>(new D3D12CommandAllocator(type));
+}
+
+std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_t, D3D12_COMMAND_LIST_TYPE type,
+                                                                         D3D12CommandAllocator* allocator,
+                                                                         D3D12PipelineState* initial_state) {
+    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT || !allocator) return nullptr;
+    std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type));
+    if (l->Reset(allocator, initial_state) != S_OK) return nullptr;
+    return l;
+}
+
+std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedResource(const D3D12_HEAP_PROPERTIES& heap, uint32_t,
+                                                                    const D3D12_RESOURCE_DESC& desc,
+                                                                    uint32_t initial_state,
+                                                                    const D3D12_CLEAR_VALUE*) {
+    if (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_UPLOAD &&
+        heap.Type != D3D12_HEAP_TYPE_READBACK) {
+        Log("CreateCommittedResource: CUSTOM heaps are not supported");
+        return nullptr;
+    }
+    std::unique_ptr<D3D12Resource> r(new D3D12Resource(*gpu_, desc, heap.Type));
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        // Windows rejects other initial states for these heaps (E_INVALIDARG).
+        if (heap.Type == D3D12_HEAP_TYPE_UPLOAD && initial_state != D3D12_RESOURCE_STATE_GENERIC_READ) return nullptr;
+        if (heap.Type == D3D12_HEAP_TYPE_READBACK && initial_state != D3D12_RESOURCE_STATE_COPY_DEST) return nullptr;
+        if (desc.Width == 0 || desc.Format != dxgi::DXGI_FORMAT_UNKNOWN) return nullptr;
+        r->buffer_ = gpu_->CreateBuffer(static_cast<size_t>(desc.Width), heap.Type != D3D12_HEAP_TYPE_DEFAULT);
+        if (!r->buffer_) return nullptr;
+        return r;
+    }
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        Log("CreateCommittedResource: only BUFFER, TEXTURE2D and TEXTURE3D");
+        return nullptr;
+    }
+    if (heap.Type != D3D12_HEAP_TYPE_DEFAULT || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) return nullptr;
+    if (desc.SampleDesc.Count != 1) {
+        Log("CreateCommittedResource: MSAA textures are not supported yet");
+        return nullptr;
+    }
+    GpuTextureDesc td;
+    td.format = dxgi::ToGpuFormat(desc.Format);
+    if (td.format == GpuFormat::Invalid || desc.Width == 0 || desc.Width > 0xFFFFFFFFu) return nullptr;
+    td.width = static_cast<uint32_t>(desc.Width);
+    td.height = std::max(1u, desc.Height);
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        td.type = GpuTextureType::Tex3D;
+        td.depth = std::max<uint32_t>(1u, desc.DepthOrArraySize);
+    } else {
+        td.type = desc.DepthOrArraySize > 1 ? GpuTextureType::Tex2DArray : GpuTextureType::Tex2D;
+        td.depth = std::max<uint32_t>(1u, desc.DepthOrArraySize);
+    }
+    td.mip_levels = desc.MipLevels ? desc.MipLevels
+                                   : FullMipCount(desc.Width, td.height, td.type == GpuTextureType::Tex3D ? td.depth : 1);
+    td.usage = 0;
+    if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.usage |= kUsageSampled;
+    if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        td.usage |= kUsageRenderTarget;
+    if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.usage |= kUsageStorage;
+    r->texture_ = gpu_->CreateTexture(td);
+    if (!r->texture_) return nullptr;
+    return r;
+}
+
+std::unique_ptr<D3D12DescriptorHeap> D3D12Device::CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc) {
+    if (desc.Type >= D3D12_DESCRIPTOR_HEAP_TYPE_NUM_TYPES || desc.NumDescriptors == 0) return nullptr;
+    // RTV/DSV heaps cannot be shader visible (E_INVALIDARG on Windows).
+    if ((desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) &&
+        (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+        return nullptr;
+    return std::unique_ptr<D3D12DescriptorHeap>(new D3D12DescriptorHeap(desc));
+}
+
+uint32_t D3D12Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) const {
+    return static_cast<uint32_t>(sizeof(D3D12Descriptor));
+}
+
+void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* d = reinterpret_cast<D3D12Descriptor*>(dest.ptr);
+    if (!d) return;
+    *d = {};
+    if (!resource || !resource->Texture()) {
+        Log("CreateRenderTargetView: null or non-texture resource (null RTVs are open)");
+        return;
+    }
+    if (desc && (desc->MipSlice != 0 || desc->FirstArraySlice != 0)) {
+        Log("CreateRenderTargetView: mip/array slice != 0 not supported by gpu::GpuRenderPassDesc yet");
+        return;
+    }
+    if (desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN &&
+        dxgi::ToGpuFormat(desc->Format) != resource->Texture()->desc.format) {
+        Log("CreateRenderTargetView: format reinterpretation (views) not supported yet");
+        return;
+    }
+    d->kind = D3D12Descriptor::kRtv;
+    d->resource = resource;
+    d->texture = resource->Texture();
+    d->format = desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN ? desc->Format
+                                                                 : dxgi::FromGpuFormat(resource->Texture()->desc.format);
+}
+
+void D3D12Device::CreateDepthStencilView(D3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
+                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* d = reinterpret_cast<D3D12Descriptor*>(dest.ptr);
+    if (!d) return;
+    *d = {};
+    if (!resource || !resource->Texture()) return;
+    const GpuFormat f = resource->Texture()->desc.format;
+    if (f != GpuFormat::D32Float && f != GpuFormat::D32Float_S8) {
+        Log("CreateDepthStencilView: resource is not a depth format");
+        return;
+    }
+    if (desc && desc->MipSlice != 0) {
+        Log("CreateDepthStencilView: mip slice != 0 not supported yet");
+        return;
+    }
+    d->kind = D3D12Descriptor::kDsv;
+    d->resource = resource;
+    d->texture = resource->Texture();
+    d->format = desc && desc->Format != dxgi::DXGI_FORMAT_UNKNOWN ? desc->Format : dxgi::FromGpuFormat(f);
+}
+
+std::unique_ptr<D3D12Fence> D3D12Device::CreateFence(uint64_t initial_value, uint32_t) {
+    return std::unique_ptr<D3D12Fence>(new D3D12Fence(*gpu_, initial_value));
+}
+
+std::unique_ptr<D3D12PipelineState> D3D12Device::CreateGraphicsPipelineStateFromMsl(
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    auto fail = [](const char* why) -> std::unique_ptr<D3D12PipelineState> {
+        std::fprintf(stderr, "[d3d12] CreateGraphicsPipelineState: %s\n", why);
+        return nullptr;
+    };
+    if (!desc.VS.msl || !desc.VS.entry) return fail("vertex shader missing");
+    if (desc.NumRenderTargets > kMaxRenderTargets) return fail("more than 4 render targets");
+    if (desc.SampleDesc.Count != 1) return fail("MSAA pipelines are not supported yet");
+    if (desc.BlendState.AlphaToCoverageEnable) return fail("AlphaToCoverageEnable is not supported yet");
+    const D3D12_RASTERIZER_DESC& rs = desc.RasterizerState;
+    if (rs.DepthBiasClamp != 0.0f) return fail("DepthBiasClamp != 0 (gpu::SetRasterState has no clamp)");
+    if (!rs.DepthClipEnable) return fail("DepthClipEnable = FALSE (depth clamp not in gpu core yet)");
+    if (rs.ConservativeRaster) return fail("conservative rasterization is not supported");
+
+    GpuCompiler& comp = gpu_->Compiler();
+    std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(comp));
+    GpuPipelineDesc& pd = pso->desc_;
+
+    pd.vertex_shader = ShaderHash(desc.VS);
+    if (!comp.CompileMsl(desc.VS.msl, desc.VS.entry, pd.vertex_shader)) return fail("vertex shader compile error");
+    if (desc.PS.msl) {
+        if (!desc.PS.entry) return fail("pixel shader entry missing");
+        pd.fragment_shader = ShaderHash(desc.PS);
+        if (!comp.CompileMsl(desc.PS.msl, desc.PS.entry, pd.fragment_shader)) return fail("pixel shader compile error");
+    }
+
+    pd.color_count = static_cast<uint8_t>(desc.NumRenderTargets);
+    pd.sample_count = 1;
+    for (uint32_t i = 0; i < desc.NumRenderTargets; ++i) {
+        GpuColorAttachmentDesc& c = pd.color[i];
+        c.format = dxgi::ToGpuFormat(desc.RTVFormats[i]);
+        if (c.format == GpuFormat::Invalid) return fail("unsupported RTV format");
+        const D3D12_RENDER_TARGET_BLEND_DESC& b =
+            desc.BlendState.RenderTarget[desc.BlendState.IndependentBlendEnable ? i : 0];
+        if (b.LogicOpEnable) return fail("logic ops are not supported by Metal");
+        c.blend_enable = b.BlendEnable ? 1 : 0;
+        if (!ToBlend(b.SrcBlend, &c.src_rgb) || !ToBlend(b.DestBlend, &c.dst_rgb) ||
+            !ToBlend(b.SrcBlendAlpha, &c.src_alpha) || !ToBlend(b.DestBlendAlpha, &c.dst_alpha) ||
+            !ToBlendOp(b.BlendOp, &c.op_rgb) || !ToBlendOp(b.BlendOpAlpha, &c.op_alpha))
+            return fail("unsupported blend factor or op");
+        c.write_mask = b.RenderTargetWriteMask & 0xFu;   // same bit order as gpu (R=1 G=2 B=4 A=8)
+    }
+    if (desc.DSVFormat != dxgi::DXGI_FORMAT_UNKNOWN) {
+        pd.depth_stencil_format = dxgi::ToGpuFormat(desc.DSVFormat);
+        if (pd.depth_stencil_format != GpuFormat::D32Float && pd.depth_stencil_format != GpuFormat::D32Float_S8)
+            return fail("unsupported DSV format");
+    }
+
+    // Input layout: element i -> [[attribute(i)]], InputSlot -> vertex stream.
+    const D3D12_INPUT_LAYOUT_DESC& il = desc.InputLayout;
+    if (il.NumElements > 16) return fail("more than 16 input elements");
+    uint32_t slot_offset[kMaxVertexStreams]{};
+    for (uint32_t i = 0; i < il.NumElements; ++i) {
+        const D3D12_INPUT_ELEMENT_DESC& e = il.pInputElementDescs[i];
+        if (e.InputSlotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA)
+            return fail("per-instance input data is not in gpu::GpuVertexLayout yet");
+        if (e.InputSlot >= kMaxVertexStreams) return fail("InputSlot >= 15");
+        const GpuVertexFormat vf = dxgi::ToGpuVertexFormat(e.Format);
+        if (vf == GpuVertexFormat::Invalid) return fail("unsupported input element format");
+        const uint32_t off = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? slot_offset[e.InputSlot]
+                                                                                  : e.AlignedByteOffset;
+        if (off > 0xFFFFu) return fail("input element offset too large");
+        GpuVertexAttr& a = pd.layout.attrs[i];
+        a.location = static_cast<uint8_t>(i);
+        a.stream = static_cast<uint8_t>(e.InputSlot);
+        a.format = vf;
+        a.offset = static_cast<uint16_t>(off);
+        slot_offset[e.InputSlot] = off + dxgi::VertexFormatSize(e.Format);
+        pd.layout.stream_mask |= static_cast<uint16_t>(1u << e.InputSlot);
+    }
+    pd.layout.attr_count = static_cast<uint8_t>(il.NumElements);   // strides come from IASetVertexBuffers
+
+    switch (desc.PrimitiveTopologyType) {
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: pd.topology = GpuPrimitive::Points; break;
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: pd.topology = GpuPrimitive::Lines; break;
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: pd.topology = GpuPrimitive::Triangles; break;
+        default: return fail("topology type must be POINT, LINE or TRIANGLE");
+    }
+    pso->topology_type_ = desc.PrimitiveTopologyType;
+
+    // Depth/stencil: with DepthEnable = FALSE D3D12 neither tests nor writes depth.
+    const D3D12_DEPTH_STENCIL_DESC& ds = desc.DepthStencilState;
+    GpuDepthStencilDesc dsd;
+    dsd.depth_test = ds.DepthEnable != 0;
+    dsd.depth_write = ds.DepthEnable && ds.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    if (ds.DepthEnable && !ToCompare(ds.DepthFunc, &dsd.depth_compare)) return fail("invalid DepthFunc");
+    if (!ds.DepthEnable) dsd.depth_compare = GpuCompare::Always;
+    dsd.stencil_enable = ds.StencilEnable != 0;
+    if (dsd.stencil_enable) {
+        dsd.stencil_read_mask = ds.StencilReadMask;
+        dsd.stencil_write_mask = ds.StencilWriteMask;
+        if (!ToStencilFace(ds.FrontFace, &dsd.front) || !ToStencilFace(ds.BackFace, &dsd.back))
+            return fail("invalid stencil op");
+    }
+    pso->depth_stencil_ = gpu_->GetDepthStencil(dsd);
+
+    pso->cull = rs.CullMode == D3D12_CULL_MODE_FRONT  ? GpuCull::Front
+                : rs.CullMode == D3D12_CULL_MODE_BACK ? GpuCull::Back
+                                                      : GpuCull::None;
+    pso->winding = rs.FrontCounterClockwise ? GpuWinding::CounterClockwise : GpuWinding::Clockwise;
+    pso->depth_bias = static_cast<float>(rs.DepthBias);
+    pso->slope_bias = rs.SlopeScaledDepthBias;
+    pso->wireframe = rs.FillMode == D3D12_FILL_MODE_WIREFRAME;
+
+    // Build the base variant now so compile errors surface at creation, as on Windows.
+    GpuPrimitive base = pd.topology;
+    if (!pso->Pipeline(base)) return fail("gpu pipeline build failed");
+    return pso;
+}
+
+std::unique_ptr<D3D12Resource> D3D12Device::WrapSwapChainBackBuffer(dxgi::DxgiSwapChain& swap_chain, uint32_t index) {
+    GpuTexture* tex = swap_chain.GetBuffer(index);
+    if (!tex) return nullptr;
+    D3D12_RESOURCE_DESC rd;
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = tex->desc.width;
+    rd.Height = tex->desc.height;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = dxgi::FromGpuFormat(tex->desc.format);
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    std::unique_ptr<D3D12Resource> r(new D3D12Resource(*gpu_, rd, D3D12_HEAP_TYPE_DEFAULT));
+    r->texture_ = tex;
+    r->owns_gpu_resource_ = false;
+    r->swap_chain_ = &swap_chain;
+    swap_chain.AddBufferRef();
+    return r;
+}
+
+} // namespace macky::d3d12

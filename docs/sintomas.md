@@ -27,6 +27,7 @@ Una fila por problema ya resuelto que le puede pasar a otro port. Busca aquí el
 | Una textura sale vacía | El stream se cerraba antes de crear la textura | Mantener el stream abierto hasta crear la textura | sims1-mac `0c17423` |
 | Al abrir la app aparece por un instante el logo del framework | MonoGame busca `Icon.bmp` como recurso y, si falta, usa el suyo | Incluir el ícono del juego como ese recurso | sims1-mac `52a36a6` |
 | Crash al registrar `CAMetalLayer.residencySet` en una `MTL4CommandQueue` | `CAMetalLayer.residencySet` devuelve `nil` hasta que `layer.device` está asignado | Asignar `layer.device = device` antes de leer y agregar `layer.residencySet` a la cola | macky-core (2026-11-30, `metal_backend.mm`) |
+| `EXC_BAD_ACCESS` en `realizeClassWithoutSwift` al abrir un caché de pipelines Metal 4 dañado | `-[MTLDevice newArchiveWithURL:error:]` no devuelve error si el archivo no tiene el encabezado fat-binary (`0xCBFEBABE`): se cae dentro de Metal (macOS 27.2). Uno truncado con encabezado sí devuelve `NSError` | No pasarle a Metal un archivo que no sea byte a byte el que escribimos: el manifiesto guarda tamaño + FNV-1a del archivo y se compara antes de abrirlo (`ArchiveStamp`). `GpuCompiler::OpenArchive` en `gpu_metal4.mm` aún no lo hace | macky-core (2026-11-30, `shader_aot.mm`) |
 
 ## Arranque, sonido y estabilidad
 

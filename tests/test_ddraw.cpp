@@ -436,9 +436,15 @@ bool TestDdrawPresenterEndToEnd() {
         assert(px == rgba(kEntry1New));
     }
     assert(uploads_at[0] >= 1 && uploads_at[1] == uploads_at[0]);
+    // Releasing the primary (refcount 0) freed its chain's guest memory: the presenter must
+    // have dropped the surface and its bytesNoCopy wrappers before that, and refuse to present.
+    assert(presenter.Stats().detaches == 1);
+    assert(!presenter.HasBoundSurface());
+    std::vector<uint32_t> after_release;
+    assert(!presenter.PresentToTexture(kW, kH, macky::ddraw::ScalingMode::Nearest, after_release));
     assert(macky::SetDDrawPresenter(exec, nullptr)); // back to the CPU path
     std::cout << "[test_ddraw] DDrawPresenter end-to-end: P8 Flip on Metal shows entry 1, SetEntries animates it with "
-              << uploads_at[0] << " upload(s) total (" << (presenter.LastUploadWasZeroCopy() ? "zero copy" : "copy") << ").\n";
+              << uploads_at[0] << " upload(s) total; Release of the primary detached the presenter.\n";
     return true;
 }
 

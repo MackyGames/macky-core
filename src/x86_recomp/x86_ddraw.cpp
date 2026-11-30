@@ -300,13 +300,14 @@ struct State {
         if (it == surfaces.end()) return;
         Surface s = std::move(it->second);
         surfaces.erase(it);
+        // Before its memory goes back to the heap: the presenter may still wrap it (zero copy).
+        if (IsVisiblePrimary(s)) DetachPresenter();
         for (uint32_t va : s.ifaces) com::FreeComObject(E(), va);
         if (s.own_mem && s.mem) E().HeapFreeBlock(s.mem);
         if (s.palette) ReleaseVa(s.palette);
         if (s.clipper) ReleaseVa(s.clipper);
         for (uint32_t va : s.attached) ReleaseVa(va);
         for (size_t i = 1; i < s.chain.size(); ++i) DestroySurface(s.chain[i]); // the whole complex surface goes
-        if (IsVisiblePrimary(s)) presenter_bound = false; // its memory just went back to the heap
         auto d = dds.find(s.dd);
         if (d != dds.end() && d->second.primary == id) d->second.primary = 0;
     }
@@ -415,6 +416,13 @@ struct State {
             return;
         }
         if (present_to_layer) presenter->PresentToLayer(present_mode);
+    }
+
+    // The presenter forgets the primary and its cached bytesNoCopy wrappers (the whole flipping
+    // chain), so the GPU never reads guest memory that was freed or handed back to the game.
+    void DetachPresenter() {
+        if (presenter) presenter->DetachSurface();
+        presenter_bound = false;
     }
 
     // SetEntries on the visible primary's palette: new colours, same pixels (no re-upload).
@@ -1179,6 +1187,7 @@ std::vector<Handler> SurfaceSlots(const StatePtr& st, SurfVer v) {
             if (d.dwFlags & DDSD_PIXELFORMAT) { sf->pf = d.ddpfPixelFormat; sf->bpp = d.ddpfPixelFormat.dwRGBBitCount; }
             sf->pitch = (d.dwFlags & DDSD_PITCH) ? static_cast<uint32_t>(d.lPitch) : PitchFor(sf->width, sf->bpp);
             if (d.dwFlags & DDSD_LPSURFACE) {
+                if (State::IsVisiblePrimary(*sf)) st->DetachPresenter(); // the old memory may be freed below
                 if (sf->own_mem && sf->mem) st->E().HeapFreeBlock(sf->mem);
                 sf->mem = d.lpSurface;
                 sf->own_mem = false; // the game's memory: never freed here
@@ -1479,6 +1488,7 @@ bool SetDDrawPresenter(X86HybridExecutor& exec, ddraw::DDrawPresenter* presenter
         if (it != g_states.end()) st = it->second.lock();
     }
     if (!st) return false;
+    if (st->presenter && st->presenter != presenter) st->presenter->DetachSurface(); // drop its guest pointers
     st->presenter = presenter;
     st->present_mode = mode;
     st->present_to_layer = target == DDrawPresentTarget::Layer;

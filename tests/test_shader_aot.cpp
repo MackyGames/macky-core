@@ -3,6 +3,7 @@
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -143,24 +144,108 @@ struct ProgressLog {
     bool monotonic = true;
 };
 
-AotResult RunPrepare(ShaderAotPreparer& prep, const std::string& cache, ProgressLog& log) {
-    const std::vector<AotShaderEntry> shaders = {
-        {"a0a0a0a0a0a0a0a0", kVsMsl, "aot_vs"},
-        {"b1b1b1b1b1b1b1b1", kPsMsl, "aot_ps"},
-    };
+AotPipelineEntry SamplePipeline(bool blend) {
     AotPipelineEntry pipe;
     pipe.vs_hash = "a0a0a0a0a0a0a0a0";
     pipe.ps_hash = "b1b1b1b1b1b1b1b1";
     pipe.color_format = 80;           // MTLPixelFormatBGRA8Unorm
     pipe.depth_stencil_format = 260;  // MTLPixelFormatDepth32Float_Stencil8
     pipe.sample_count = 1;
-    pipe.blend_enabled = true;
-    return prep.Prepare(shaders, {pipe}, cache, [&](size_t done, size_t total, const std::string&) {
+    pipe.blend_enabled = blend;
+    return pipe;
+}
+
+AotResult RunPrepare(ShaderAotPreparer& prep, const std::string& cache, ProgressLog& log,
+                     const std::vector<AotPipelineEntry>& pipes = {SamplePipeline(true)}) {
+    const std::vector<AotShaderEntry> shaders = {
+        {"a0a0a0a0a0a0a0a0", kVsMsl, "aot_vs"},
+        {"b1b1b1b1b1b1b1b1", kPsMsl, "aot_ps"},
+    };
+    return prep.Prepare(shaders, pipes, cache, [&](size_t done, size_t total, const std::string&) {
         if (done != log.last_done + 1 || done > total || (log.calls && total != log.last_total)) log.monotonic = false;
         ++log.calls;
         log.last_done = done;
         log.last_total = total;
     });
+}
+
+void PrintErrors(const AotResult& r) {
+    for (const std::string& e : r.error_messages) std::fprintf(stderr, "error: %s\n", e.c_str());
+}
+
+bool NoTmpLeft(const fs::path& dir) {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().filename().string().find(".tmp") != std::string::npos) return false;
+    }
+    return true;
+}
+
+// The same four steps on either backend: first build, cache hit, corrupt archive, new pipeline.
+void TestPrepareBackend(ShaderAotPreparer& prep, const fs::path& dir, bool metal4) {
+    const char* tag = metal4 ? "metal4" : "legacy";
+    assert((prep.ResolvedBackend() == AotBackend::Metal4) == metal4);
+    const std::string cache = (dir / (std::string("shader_cache_") + tag)).string();
+    const fs::path archive = fs::path(cache) / (metal4 ? ShaderAotPreparer::kMetal4ArchiveName : ShaderAotPreparer::kArchiveName);
+    const fs::path prepared = fs::path(cache) / (metal4 ? ShaderAotPreparer::kMetal4PreparedName : ShaderAotPreparer::kPreparedName);
+    const fs::path other_archive =
+        fs::path(cache) / (metal4 ? ShaderAotPreparer::kArchiveName : ShaderAotPreparer::kMetal4ArchiveName);
+
+    ProgressLog log1;
+    const AotResult r1 = RunPrepare(prep, cache, log1);
+    PrintErrors(r1);
+    assert(r1.errors == 0);
+    assert(r1.metal4 == metal4);
+    assert(r1.shaders_compiled == 2 && r1.shaders_cached == 0);
+    assert(r1.pipelines_compiled == 1 && r1.pipelines_cached == 0);
+    assert(log1.monotonic && log1.calls == 3 && log1.last_done == log1.last_total && log1.last_total == 3);
+    assert(r1.archive_path == archive.string());
+    assert(fs::exists(archive) && fs::file_size(archive) > 0);
+    assert(fs::exists(prepared));
+    assert(!fs::exists(other_archive)); // one backend never writes the other's archive
+    assert(NoTmpLeft(cache));
+    const auto mtime1 = fs::last_write_time(archive);
+    std::printf("[%s] prepare 1: compiled %zu shaders, %zu pipelines, archive %ju bytes\n", tag, r1.shaders_compiled,
+                r1.pipelines_compiled, static_cast<uintmax_t>(fs::file_size(archive)));
+
+    // Second run on the same cache: everything comes from the archive, nothing is rewritten.
+    ProgressLog log2;
+    const AotResult r2 = RunPrepare(prep, cache, log2);
+    PrintErrors(r2);
+    assert(r2.errors == 0);
+    assert(r2.shaders_compiled == 0 && r2.shaders_cached == 2);
+    assert(r2.pipelines_compiled == 0 && r2.pipelines_cached == 1);
+    assert(log2.monotonic && log2.last_done == log2.last_total && log2.last_total == 3);
+    assert(r2.archive_path == archive.string());
+    assert(fs::last_write_time(archive) == mtime1);
+    std::printf("[%s] prepare 2: reused archive, %zu shaders + %zu pipelines cached\n", tag, r2.shaders_cached,
+                r2.pipelines_cached);
+
+    // A corrupt archive is discarded and rebuilt, not trusted.
+    std::ofstream(archive, std::ios::binary | std::ios::trunc) << "garbage";
+    ProgressLog log3;
+    const AotResult r3 = RunPrepare(prep, cache, log3);
+    PrintErrors(r3);
+    assert(r3.errors == 0 && r3.shaders_compiled == 2 && r3.pipelines_compiled == 1 && r3.pipelines_cached == 0);
+    assert(fs::file_size(archive) > 7);
+    assert(NoTmpLeft(cache));
+    std::printf("[%s] prepare 3: corrupt archive rebuilt (%ju bytes)\n", tag, static_cast<uintmax_t>(fs::file_size(archive)));
+
+    // A new pipeline next to the cached one: only it compiles; the rewritten archive holds both
+    // (Metal 4 checks every archived pipeline against the new file inside Prepare).
+    // OPEN (legacy only): adding a pipeline to an MTLBinaryArchive loaded from disk makes
+    // serializeToURL fail with "expecting 'fragment' stage in pipeline no. '1'" (macOS 27.2).
+    // The legacy path is kept as is in this change; the step runs on Metal 4 only.
+    if (!metal4) return;
+    ProgressLog log4;
+    const AotResult r4 = RunPrepare(prep, cache, log4, {SamplePipeline(true), SamplePipeline(false)});
+    PrintErrors(r4);
+    assert(r4.errors == 0 && r4.pipelines_compiled == 1 && r4.pipelines_cached == 1);
+    assert(log4.monotonic && log4.last_done == log4.last_total && log4.last_total == 4);
+    ProgressLog log5;
+    const AotResult r5 = RunPrepare(prep, cache, log5, {SamplePipeline(true), SamplePipeline(false)});
+    PrintErrors(r5);
+    assert(r5.errors == 0 && r5.shaders_compiled == 0 && r5.pipelines_compiled == 0 && r5.pipelines_cached == 2);
+    std::printf("[%s] prepare 4-5: added pipeline archived next to the cached one, then both cached\n", tag);
 }
 
 void TestPrepare(const fs::path& dir) {
@@ -169,44 +254,46 @@ void TestPrepare(const fs::path& dir) {
         std::printf("prepare: no Metal device, skipped\n");
         return;
     }
-    const std::string cache = (dir / "shader_cache").string();
 
-    ProgressLog log1;
-    const AotResult r1 = RunPrepare(prep, cache, log1);
-    for (const std::string& e : r1.error_messages) std::fprintf(stderr, "error: %s\n", e.c_str());
-    assert(r1.errors == 0);
-    assert(r1.shaders_compiled == 2 && r1.shaders_cached == 0);
-    assert(r1.pipelines_compiled == 1);
-    assert(log1.monotonic && log1.calls == 3 && log1.last_done == log1.last_total && log1.last_total == 3);
-    const fs::path archive = fs::path(cache) / ShaderAotPreparer::kArchiveName;
-    assert(r1.archive_path == archive.string());
-    assert(fs::exists(archive) && fs::file_size(archive) > 0);
-    assert(fs::exists(fs::path(cache) / ShaderAotPreparer::kPreparedName));
-    const auto mtime1 = fs::last_write_time(archive);
-    std::printf("prepare 1: compiled %zu shaders, %zu pipelines, archive %ju bytes\n", r1.shaders_compiled,
-                r1.pipelines_compiled, static_cast<uintmax_t>(fs::file_size(archive)));
+    // Default backend: Metal 4 on macOS 26+ (MACKY_GPU_LEGACY unset).
+    ::unsetenv("MACKY_GPU_LEGACY");
+    const bool has_metal4 = prep.ResolvedBackend() == AotBackend::Metal4;
+    if (has_metal4) {
+        TestPrepareBackend(prep, dir, true);
+    } else {
+        std::printf("prepare: Metal 4 unavailable on this Mac, default is MTLBinaryArchive\n");
+        prep.SetBackend(AotBackend::Metal4);
+        ProgressLog log;
+        const AotResult r = RunPrepare(prep, (dir / "shader_cache_forced").string(), log);
+        assert(r.errors == 1 && r.archive_path.empty()); // asked for, unavailable: error, no fallback
+        prep.SetBackend(AotBackend::Auto);
+    }
 
-    // Second run on the same cache: everything comes from the archive, nothing is rewritten.
-    ProgressLog log2;
-    const AotResult r2 = RunPrepare(prep, cache, log2);
-    for (const std::string& e : r2.error_messages) std::fprintf(stderr, "error: %s\n", e.c_str());
-    assert(r2.errors == 0);
-    assert(r2.shaders_compiled == 0 && r2.shaders_cached == 2);
-    assert(r2.pipelines_compiled == 0 && r2.pipelines_cached == 1);
-    assert(log2.monotonic && log2.last_done == log2.last_total && log2.last_total == 3);
-    assert(r2.archive_path == archive.string());
-    assert(fs::last_write_time(archive) == mtime1);
-    std::printf("prepare 2: reused archive, %zu shaders + %zu pipelines cached\n", r2.shaders_cached,
-                r2.pipelines_cached);
+    // MACKY_GPU_LEGACY=1: the MTLBinaryArchive path, unchanged.
+    ::setenv("MACKY_GPU_LEGACY", "1", 1);
+    TestPrepareBackend(prep, dir, false);
+    ::unsetenv("MACKY_GPU_LEGACY");
 
-    // A corrupt archive is discarded and rebuilt, not trusted.
-    std::ofstream(archive, std::ios::binary | std::ios::trunc) << "garbage";
-    ProgressLog log3;
-    const AotResult r3 = RunPrepare(prep, cache, log3);
-    for (const std::string& e : r3.error_messages) std::fprintf(stderr, "error: %s\n", e.c_str());
-    assert(r3.errors == 0 && r3.shaders_compiled == 2 && r3.pipelines_compiled == 1);
-    assert(fs::file_size(archive) > 7);
-    std::printf("prepare 3: corrupt archive rebuilt\n");
+    // Explicit backends override the environment default.
+    prep.SetBackend(AotBackend::BinaryArchive);
+    assert(prep.ResolvedBackend() == AotBackend::BinaryArchive);
+    prep.SetBackend(AotBackend::Metal4);
+    assert(prep.ResolvedBackend() == AotBackend::Metal4);
+
+    // Both backends share one cache_dir without discarding each other's files.
+    if (has_metal4) {
+        const std::string shared = (dir / "shader_cache_shared").string();
+        ProgressLog a, b, c;
+        prep.SetBackend(AotBackend::Metal4);
+        assert(RunPrepare(prep, shared, a).errors == 0);
+        prep.SetBackend(AotBackend::BinaryArchive);
+        assert(RunPrepare(prep, shared, b).errors == 0);
+        prep.SetBackend(AotBackend::Metal4);
+        const AotResult again = RunPrepare(prep, shared, c);
+        assert(again.errors == 0 && again.pipelines_cached == 1 && again.pipelines_compiled == 0);
+        std::printf("prepare: Metal 4 and MTLBinaryArchive caches coexist in one directory\n");
+    }
+    prep.SetBackend(AotBackend::Auto);
 }
 
 } // namespace

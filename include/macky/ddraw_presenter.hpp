@@ -34,6 +34,8 @@ struct PresenterStats {
     uint64_t copy_uploads = 0;        // uploads that memcpy'd into the staging buffer
     uint64_t staging_allocations = 0; // staging MTLBuffer (re)allocations
     uint64_t frames = 0;              // successful presents
+    uint64_t zero_copy_cache_misses = 0; // bytesNoCopy MTLBuffers created (cache of 4 wrappers missed)
+    uint64_t detaches = 0;            // DetachSurface() calls
 };
 
 class DDrawPresenter {
@@ -57,11 +59,21 @@ public:
 
     // bpp: 8 (P8, masks ignored), 16, 24 or 32 (masks required). pitch in bytes.
     // Zero-copy contract: when the call returns true and LastUploadWasZeroCopy() is true, the
-    // GPU reads `pixels` directly; that memory must stay valid until the next upload or the
-    // destruction of the presenter, and later writes to it show up on the next present.
+    // GPU reads `pixels` directly and later writes to it show up on the next present. The
+    // wrapper MTLBuffer is kept in a 4-entry LRU cache keyed by (pointer, pitch * height), so a
+    // Flip() ring of up to 4 buffers alternates without creating buffers. That memory must stay
+    // valid until DetachSurface() or the destruction of the presenter, even after other
+    // uploads: free it only after DetachSurface().
     bool UploadOrBindSurface(const void* pixels, uint32_t width, uint32_t height, uint32_t pitch,
                              uint32_t bpp, uint32_t r_mask, uint32_t g_mask, uint32_t b_mask);
     bool LastUploadWasZeroCopy() const;
+    // Drops the bound surface and every cached bytesNoCopy wrapper, after waiting for the frame
+    // in flight. Call it before the guest memory behind a zero-copy surface is freed (primary
+    // surface released). Presents fail until the next UploadOrBindSurface().
+    void DetachSurface();
+    bool HasBoundSurface() const;
+    // bytesNoCopy MTLBuffers created so far (Stats().zero_copy_cache_misses).
+    uint64_t ZeroCopyCacheMissCount() const;
 
     // Renders into an offscreen dst_w x dst_h target and reads it back. out_rgba holds one
     // uint32 per pixel, R in byte 0 ... A in byte 3, rows top to bottom.

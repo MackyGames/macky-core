@@ -15,18 +15,22 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
 - [ ] **D3D6/7 sobre `GpuDrawDesc`** (bloqueado hasta cerrar Fase 0 de `tarzan-mac` y `sims1-mac`).
 
-### DX8 / DX10 / DX11 / DX12 (condicionados a Fase 0 de juegos)
-- [ ] **DX8 (`d3d8` sobre `x86_d3d9_bridge`):** segunda tabla de vtables sin D3DX (cuando un juego en Fase 0 pida `d3d8.dll`).
-- [ ] **DX10 / DX11 / DX12 (`dxgi`, `d3d11`+fachada `d3d10`, `d3d12` + MSC para DXIL):** bloqueado hasta Fase 0 de `aomretold-mac` (junto con `x86_recomp` x64). Base de backend fijada en **Metal 4 (macOS 26)**.
+### DX8 / DX10 / DX11 / DX12
+- [ ] **Integración Metal Shader Converter (DXIL SM 6.2/6.5 → AIR) y puente COM x64 para `d3d12.dll` / `dxgi.dll`:** siguiente paso tras la rebanada vertical nativa de `aomretold-mac`.
+- [ ] **DX8 (`d3d8` sobre `x86_d3d9_bridge`):** segunda tabla de vtables sin D3DX (condicionado a que un juego en Fase 0 pida `d3d8.dll`).
+- [ ] **DX10 / DX11 (`d3d11` + fachada `d3d10`):** condicionado a que un juego en Fase 0 lo pida.
 
 ### Referentes externos y transversales por revisar/implementar
 - [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
 
 ## In progress
 
-*(Vacío — `metal_backend.mm` ya corre sobre Metal 4 por defecto con `MACKY_GPU_LEGACY=1` de respaldo y 16/16 `ctest` en verde en ambos modos.)*
+*(Vacío — primera rebanada vertical `DXGI` + `D3D12` sobre Metal 4, `DDrawPresenter` con caché LRU de doble buffer y `ShaderAotPreparer` con `MTL4Archive` terminados y probados en GPU real.)*
 
 ## Done
+
+- [x] 2026-11-30: **Rebanada vertical `DXGI` + `D3D12` sobre `render_core/gpu/` (Metal 4):** [dxgi_types.hpp](include/macky/dxgi/dxgi_types.hpp), [dxgi_device.hpp](include/macky/dxgi/dxgi_device.hpp), [dxgi_device.cpp](src/render_core/frontends/dxgi/dxgi_device.cpp), [d3d12_types.hpp](include/macky/d3d12/d3d12_types.hpp), [d3d12_device.hpp](include/macky/d3d12/d3d12_device.hpp), [d3d12_device.cpp](src/render_core/frontends/d3d12/d3d12_device.cpp) y [test_d3d12_metal4.cpp](tests/test_d3d12_metal4.cpp). C++17 puro sobre `gpu_metal4.mm`: fusión de barreras (4→1), `ClearRenderTargetView` como `loadAction`, `DrawInstanced`/`DrawIndexedInstanced` + `CopyBufferRegion`, `Fence` timeline y `DxgiSwapChain` (`ResizeBuffers` 2→3). Probado en M4 Pro real con `MTL_DEBUG_LAYER=1` (`ctest` 21/21).
+- [x] 2026-11-30: **Pulido `DDrawPresenter` (doble buffer sin copia + `DetachSurface`) y `ShaderAotPreparer` con `MTL4Archive`:** caché LRU de 4 `MTLBuffer` `bytesNoCopy` (0 misses en 10 flips), `DetachSurface()` al liberar primaria en [x86_ddraw.cpp](src/x86_recomp/x86_ddraw.cpp), y serialización atómica `pipelines_mtl4.archive` con `MTL4Compiler` + checksum/tamaño contra `EXC_BAD_ACCESS` de `newArchiveWithURL:` en archivos corruptos (documentado en [docs/sintomas.md](docs/sintomas.md)). Probado con `MTL_DEBUG_LAYER=1` (`ctest` 21/21).
 
 - [x] 2026-11-30: **Helper compartido de guardados y `Keep Downloaded` (iCloud Drive) en `macky-core`:** `macky::ApplyKeepDownloadedOnce` (`com.apple.fileprovider.pinned#PX`, una vez por Mac sin pisar cambios del usuario en Finder) y `macky::ConfigureGameSaveRoot("<Juego>", "<strip_prefix>")` en [win32_vfs.hpp](include/macky/win32_vfs.hpp) / [win32_vfs.cpp](src/win32_shims/win32_vfs.cpp), documentado como estándar en [AGENTS.md](AGENTS.md) y probado en [test_win32_vfs.cpp](tests/test_win32_vfs.cpp) (`ctest` 16/16).
 

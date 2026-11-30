@@ -1,0 +1,360 @@
+#pragma once
+
+#include "macky/d3d12/d3d12_types.hpp"
+#include "macky/gpu/gpu_device.hpp"
+
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace macky::dxgi {
+class DxgiSwapChain;
+}
+
+namespace macky::d3d12 {
+
+// Direct3D 12 frontend straight over macky::gpu (pure C++17, no implicit layer in between):
+// a D3D12GraphicsCommandList records into a gpu::GpuCommandList as the app calls it, and
+// D3D12CommandQueue::ExecuteCommandLists is gpu::GpuDevice::Submit.
+// Objects are plain C++ owners instead of COM (std::unique_ptr; Release = destructor). The
+// device must outlive everything it creates. Single-threaded, like gpu::GpuDevice.
+//
+// Open (documented, not filled in): root signatures and descriptor tables, SRV/UAV/samplers,
+// compute, bundles, per-instance input data and StartInstanceLocation != 0, rect clears,
+// re-executing a closed list without Reset, D3D12_RESOURCE_BARRIER split barriers.
+
+class D3D12Device;
+class D3D12GraphicsCommandList;
+
+// ---- Resource -----------------------------------------------------------------------------
+class D3D12Resource {
+public:
+    ~D3D12Resource();
+    D3D12Resource(const D3D12Resource&) = delete;
+    D3D12Resource& operator=(const D3D12Resource&) = delete;
+
+    // UPLOAD / READBACK buffers only (CPU-visible). `read_range` is a hint (ignored: shared
+    // memory is coherent on Apple Silicon). Nested Map/Unmap pairs are counted.
+    HRESULT Map(uint32_t subresource, const D3D12_RANGE* read_range, void** out);
+    void Unmap(uint32_t subresource, const D3D12_RANGE* written_range);
+
+    D3D12_GPU_VIRTUAL_ADDRESS GetGPUVirtualAddress() const;   // buffers; 0 for textures
+    const D3D12_RESOURCE_DESC& GetDesc() const { return desc_; }
+    D3D12_HEAP_TYPE HeapType() const { return heap_; }
+
+    gpu::GpuBuffer* Buffer() const { return buffer_; }
+    gpu::GpuTexture* Texture() const { return texture_; }
+    // false for swap chain back buffers: the DxgiSwapChain owns the gpu::GpuTexture.
+    bool OwnsGpuResource() const { return owns_gpu_resource_; }
+    uint32_t MapCount() const { return map_count_; }
+
+private:
+    friend class D3D12Device;
+    D3D12Resource(gpu::GpuDevice& device, const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE heap);
+
+    gpu::GpuDevice& device_;
+    D3D12_RESOURCE_DESC desc_{};
+    D3D12_HEAP_TYPE heap_ = D3D12_HEAP_TYPE_DEFAULT;
+    gpu::GpuBuffer* buffer_ = nullptr;
+    gpu::GpuTexture* texture_ = nullptr;
+    bool owns_gpu_resource_ = true;
+    dxgi::DxgiSwapChain* swap_chain_ = nullptr;   // back buffer reference to release
+    uint32_t map_count_ = 0;
+};
+
+// ---- Descriptors --------------------------------------------------------------------------
+// What a descriptor slot holds. A D3D12_CPU_DESCRIPTOR_HANDLE::ptr is the address of one of
+// these inside its heap. RTV/DSV contents are read when the command is recorded (D3D12 rule).
+struct D3D12Descriptor {
+    enum Kind : uint8_t { kEmpty = 0, kRtv, kDsv };
+    Kind kind = kEmpty;
+    D3D12Resource* resource = nullptr;
+    gpu::GpuTexture* texture = nullptr;
+    DXGI_FORMAT format = dxgi::DXGI_FORMAT_UNKNOWN;
+};
+
+class D3D12DescriptorHeap {
+public:
+    D3D12DescriptorHeap(const D3D12DescriptorHeap&) = delete;
+    D3D12DescriptorHeap& operator=(const D3D12DescriptorHeap&) = delete;
+
+    const D3D12_DESCRIPTOR_HEAP_DESC& GetDesc() const { return desc_; }
+    D3D12_CPU_DESCRIPTOR_HANDLE GetCPUDescriptorHandleForHeapStart() const;
+    // Shader-visible CBV_SRV_UAV / SAMPLER heaps only ({0} otherwise, as on Windows).
+    D3D12_GPU_DESCRIPTOR_HANDLE GetGPUDescriptorHandleForHeapStart() const;
+    uint32_t GetDescriptorHandleIncrementSize() const;
+
+    // The descriptor a handle points to, or nullptr if the handle is not inside a live heap slot
+    // of the right type (checked against the heap the caller names).
+    D3D12Descriptor* Resolve(D3D12_CPU_DESCRIPTOR_HANDLE h) const;
+
+private:
+    friend class D3D12Device;
+    explicit D3D12DescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
+    D3D12_DESCRIPTOR_HEAP_DESC desc_{};
+    std::vector<D3D12Descriptor> slots_;   // never resized: handles stay valid
+};
+
+// ---- Fence --------------------------------------------------------------------------------
+// App-chosen 64-bit values over the device's single gpu::GpuTimeline: a queue Signal(v) pairs v
+// with the timeline of the last submission on that queue; CPU signals complete at once.
+class D3D12Fence {
+public:
+    D3D12Fence(const D3D12Fence&) = delete;
+    D3D12Fence& operator=(const D3D12Fence&) = delete;
+
+    uint64_t GetCompletedValue();
+    HRESULT SignalFromCpu(uint64_t value);   // ID3D12Fence::Signal
+    // Blocks until GetCompletedValue() >= value. E_FAIL if no pending signal can reach it
+    // (would deadlock on Windows too). Also delivers readbacks of the waited submissions.
+    HRESULT WaitForValue(uint64_t value);
+
+private:
+    friend class D3D12Device;
+    friend class D3D12CommandQueue;
+    D3D12Fence(gpu::GpuDevice& device, uint64_t initial);
+    void QueueSignal(uint64_t value, gpu::GpuTimeline t);
+    void Update();
+
+    gpu::GpuDevice& device_;
+    uint64_t value_ = 0;
+    std::deque<std::pair<uint64_t, gpu::GpuTimeline>> pending_;   // in submission order
+};
+
+// ---- Command allocator --------------------------------------------------------------------
+// Command memory lives in gpu::GpuDevice (per-frame MTL4CommandAllocator + ring); Reset only
+// enforces the D3D12 rule that no list is recording from it.
+class D3D12CommandAllocator {
+public:
+    D3D12CommandAllocator(const D3D12CommandAllocator&) = delete;
+    D3D12CommandAllocator& operator=(const D3D12CommandAllocator&) = delete;
+
+    HRESULT Reset();
+    D3D12_COMMAND_LIST_TYPE Type() const { return type_; }
+
+private:
+    friend class D3D12Device;
+    friend class D3D12GraphicsCommandList;
+    explicit D3D12CommandAllocator(D3D12_COMMAND_LIST_TYPE type) : type_(type) {}
+    D3D12_COMMAND_LIST_TYPE type_;
+    D3D12GraphicsCommandList* recording_ = nullptr;
+};
+
+// ---- Pipeline state -----------------------------------------------------------------------
+class D3D12PipelineState {
+public:
+    D3D12PipelineState(const D3D12PipelineState&) = delete;
+    D3D12PipelineState& operator=(const D3D12PipelineState&) = delete;
+
+    // Pipeline for the IA topology. gpu::GpuCommandList::Draw takes the primitive from the
+    // pipeline, so list/strip variants are separate gpu::GpuPipeline objects (cached by the core).
+    gpu::GpuPipeline* Pipeline(gpu::GpuPrimitive prim);
+    gpu::GpuDepthStencilState* DepthStencil() const { return depth_stencil_; }
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType() const { return topology_type_; }
+
+    gpu::GpuCull cull = gpu::GpuCull::Back;
+    gpu::GpuWinding winding = gpu::GpuWinding::Clockwise;
+    float depth_bias = 0.0f;
+    float slope_bias = 0.0f;
+    bool wireframe = false;
+
+private:
+    friend class D3D12Device;
+    explicit D3D12PipelineState(gpu::GpuCompiler& compiler) : compiler_(compiler) {}
+    gpu::GpuCompiler& compiler_;
+    gpu::GpuPipelineDesc desc_{};
+    gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
+    gpu::GpuDepthStencilState* depth_stencil_ = nullptr;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type_ = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+};
+
+// ---- Graphics command list ----------------------------------------------------------------
+class D3D12GraphicsCommandList {
+public:
+    ~D3D12GraphicsCommandList();
+    D3D12GraphicsCommandList(const D3D12GraphicsCommandList&) = delete;
+    D3D12GraphicsCommandList& operator=(const D3D12GraphicsCommandList&) = delete;
+
+    HRESULT Reset(D3D12CommandAllocator* allocator, D3D12PipelineState* initial_state);
+    HRESULT Close();
+
+    // Barriers accumulate and fold (A->B then B->C on the same subresource becomes A->C, A->B->A
+    // disappears) and are emitted as one batch before the next command that needs them, the
+    // way vkd3d-proton batches into a single vkCmdPipelineBarrier.
+    void ResourceBarrier(uint32_t count, const D3D12_RESOURCE_BARRIER* barriers);
+
+    void OMSetRenderTargets(uint32_t count, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, bool single_handle_range,
+                            const D3D12_CPU_DESCRIPTOR_HANDLE* dsv);
+    void OMSetBlendFactor(const float rgba[4]);
+    void OMSetStencilRef(uint32_t ref);
+    // Folded into the loadAction of the next render pass on that target. Rect clears: open.
+    void ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const float rgba[4], uint32_t num_rects,
+                               const D3D12_RECT* rects);
+    void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t clear_flags, float depth, uint8_t stencil,
+                               uint32_t num_rects, const D3D12_RECT* rects);
+    void RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports);   // viewport 0 is used
+    void RSSetScissorRects(uint32_t count, const D3D12_RECT* rects);        // rect 0 is used
+    void SetPipelineState(D3D12PipelineState* pso);
+    void SetGraphicsRoot32BitConstants(uint32_t root_index, uint32_t count, const void* data, uint32_t dest_offset);
+    void SetGraphicsRoot32BitConstant(uint32_t root_index, uint32_t value, uint32_t dest_offset);
+    void SetGraphicsRootConstantBufferView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
+    void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology);
+    void IASetVertexBuffers(uint32_t start_slot, uint32_t count, const D3D12_VERTEX_BUFFER_VIEW* views);
+    void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view);
+    void DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex, uint32_t start_instance);
+    void DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count, uint32_t start_index, int32_t base_vertex,
+                              uint32_t start_instance);
+    void CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src, uint64_t src_offset,
+                          uint64_t bytes);
+    // Copies mip 0 of a texture into `dst` (rows of `dst_pitch` bytes) once the submission that
+    // carries this list completes; `dst` must stay valid until a fence wait on it returns.
+    void ReadbackTextureForTest(D3D12Resource* texture, void* dst, size_t dst_pitch);
+
+    D3D12_COMMAND_LIST_TYPE GetType() const { return type_; }
+
+    // Diagnostics (tests).
+    size_t PendingBarrierCount() const { return barriers_.size(); }
+    uint32_t BarrierBatches() const { return barrier_batches_; }   // batches emitted since Reset
+    uint32_t FoldedBarriers() const { return folded_barriers_; }   // barriers absorbed by folding
+    uint32_t RenderPasses() const { return render_passes_; }       // gpu render passes opened
+    uint32_t SkippedDraws() const { return skipped_draws_; }
+
+private:
+    friend class D3D12Device;
+    friend class D3D12CommandQueue;
+    enum class State : uint8_t { kClosed, kRecording, kExecutable, kSubmitted };
+
+    D3D12GraphicsCommandList(gpu::GpuDevice& device, D3D12_COMMAND_LIST_TYPE type);
+    void ResetState();
+    bool Recording(const char* what);
+    void FlushBarriers();
+    void MaterializeClears(const gpu::GpuTexture* only);
+    bool EnsurePass();
+    void EndPass();
+    void ApplyPassState();
+    bool PrepareDraw(uint32_t start_instance);
+    bool InPass(const gpu::GpuTexture* t) const;
+
+    struct PendingBarrier {
+        D3D12_RESOURCE_BARRIER_TYPE type;
+        D3D12Resource* resource;
+        uint32_t subresource;
+        uint32_t before;
+        uint32_t after;
+    };
+    struct ColorClear {
+        gpu::GpuTexture* texture;
+        float rgba[4];
+    };
+    struct DepthClear {
+        gpu::GpuTexture* texture;
+        bool depth;
+        bool stencil;
+        float depth_value;
+        uint8_t stencil_value;
+    };
+
+    gpu::GpuDevice& device_;
+    D3D12_COMMAND_LIST_TYPE type_;
+    State state_ = State::kClosed;
+    gpu::GpuCommandList* list_ = nullptr;
+    D3D12CommandAllocator* allocator_ = nullptr;
+
+    std::vector<PendingBarrier> barriers_;
+    std::vector<ColorClear> color_clears_;
+    std::vector<DepthClear> depth_clears_;
+
+    gpu::GpuTexture* rtv_[kMaxRenderTargets]{};
+    uint32_t num_rtv_ = 0;
+    gpu::GpuTexture* dsv_ = nullptr;
+    bool pass_open_ = false;
+    gpu::GpuPipeline* bound_pipeline_ = nullptr;
+
+    D3D12PipelineState* pso_ = nullptr;
+    D3D_PRIMITIVE_TOPOLOGY topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D12_VIEWPORT viewport_{};
+    bool has_viewport_ = false;
+    D3D12_RECT scissor_{};
+    bool has_scissor_ = false;
+    float blend_factor_[4]{};
+    uint32_t stencil_ref_ = 0;
+
+    D3D12_VERTEX_BUFFER_VIEW vbs_[gpu::kMaxVertexStreams]{};
+    uint16_t vb_dirty_ = 0;
+    D3D12_INDEX_BUFFER_VIEW ib_{};
+
+    uint32_t root_consts_[kMaxRootParameters][kMaxRoot32BitConstants]{};
+    uint16_t root_const_dirty_ = 0;
+
+    uint32_t barrier_batches_ = 0;
+    uint32_t folded_barriers_ = 0;
+    uint32_t render_passes_ = 0;
+    uint32_t skipped_draws_ = 0;
+};
+
+// ---- Command queue ------------------------------------------------------------------------
+class D3D12CommandQueue {
+public:
+    D3D12CommandQueue(const D3D12CommandQueue&) = delete;
+    D3D12CommandQueue& operator=(const D3D12CommandQueue&) = delete;
+
+    // Each closed list becomes one gpu::GpuDevice::Submit, in order. Lists that are not closed
+    // (or were already executed without a Reset) are skipped and reported on stderr.
+    void ExecuteCommandLists(uint32_t count, D3D12GraphicsCommandList* const* lists);
+    HRESULT Signal(D3D12Fence* fence, uint64_t value);
+    const D3D12_COMMAND_QUEUE_DESC& GetDesc() const { return desc_; }
+    gpu::GpuTimeline LastSubmitted() const { return last_submitted_; }
+
+private:
+    friend class D3D12Device;
+    D3D12CommandQueue(gpu::GpuDevice& device, const D3D12_COMMAND_QUEUE_DESC& desc) : device_(device), desc_(desc) {}
+    gpu::GpuDevice& device_;
+    D3D12_COMMAND_QUEUE_DESC desc_{};
+    gpu::GpuTimeline last_submitted_ = 0;
+};
+
+// ---- Device -------------------------------------------------------------------------------
+class D3D12Device {
+public:
+    // nullptr without a Metal 4 GPU (D3D12CreateDevice -> DXGI_ERROR_UNSUPPORTED).
+    static std::unique_ptr<D3D12Device> Create();
+    static std::unique_ptr<D3D12Device> Create(std::unique_ptr<gpu::GpuDevice> gpu);
+    ~D3D12Device();
+    D3D12Device(const D3D12Device&) = delete;
+    D3D12Device& operator=(const D3D12Device&) = delete;
+
+    gpu::GpuDevice& Gpu() const { return *gpu_; }
+
+    std::unique_ptr<D3D12CommandQueue> CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC& desc);
+    std::unique_ptr<D3D12CommandAllocator> CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type);
+    // Created recording (as on Windows): Reset is implicit with `allocator` and `initial_state`.
+    std::unique_ptr<D3D12GraphicsCommandList> CreateCommandList(uint32_t node_mask, D3D12_COMMAND_LIST_TYPE type,
+                                                                D3D12CommandAllocator* allocator,
+                                                                D3D12PipelineState* initial_state);
+    std::unique_ptr<D3D12Resource> CreateCommittedResource(const D3D12_HEAP_PROPERTIES& heap, uint32_t heap_flags,
+                                                           const D3D12_RESOURCE_DESC& desc, uint32_t initial_state,
+                                                           const D3D12_CLEAR_VALUE* optimized_clear);
+    std::unique_ptr<D3D12DescriptorHeap> CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
+    uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const;
+    // `desc` may be nullptr (format and mip 0 of the resource). Mip/array slices other than 0
+    // are not supported by gpu::GpuRenderPassDesc yet: the slot is left empty and reported.
+    void CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
+                                D3D12_CPU_DESCRIPTOR_HANDLE dest);
+    void CreateDepthStencilView(D3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
+                                D3D12_CPU_DESCRIPTOR_HANDLE dest);
+    std::unique_ptr<D3D12Fence> CreateFence(uint64_t initial_value, uint32_t flags);
+    // Compiles VS/PS from MSL with gpu::GpuCompiler and builds the gpu::GpuPipeline.
+    // nullptr on compile error or on state this slice cannot express (logged).
+    std::unique_ptr<D3D12PipelineState> CreateGraphicsPipelineStateFromMsl(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
+    // IDXGISwapChain::GetBuffer(index, ID3D12Resource): non-owning wrapper; while it lives the
+    // swap chain refuses ResizeBuffers (DXGI_ERROR_INVALID_CALL).
+    std::unique_ptr<D3D12Resource> WrapSwapChainBackBuffer(dxgi::DxgiSwapChain& swap_chain, uint32_t index);
+
+private:
+    explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu) : gpu_(std::move(gpu)) {}
+    std::unique_ptr<gpu::GpuDevice> gpu_;
+};
+
+} // namespace macky::d3d12

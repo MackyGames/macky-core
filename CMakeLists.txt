@@ -66,6 +66,8 @@ add_library(macky_core STATIC
     src/render_core/shader_aot.mm
     src/render_core/gpu/gpu_metal4.mm
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
+    src/render_core/frontends/dxgi/dxgi_device.cpp
+    src/render_core/frontends/d3d12/d3d12_device.cpp
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/d3d9_softraster.cpp
@@ -349,6 +351,19 @@ target_link_libraries(test_d3d9_gpu_vs_ref
 )
 
 add_test(NAME d3d9_gpu_vs_ref COMMAND test_d3d9_gpu_vs_ref)
+
+add_executable(test_d3d12_metal4
+    tests/test_d3d12_metal4.cpp
+)
+
+target_link_libraries(test_d3d12_metal4
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_d3d12_metal4 PRIVATE -UNDEBUG)
+
+add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
 
 add_executable(test_steam_bridge
     tests/test_steam_bridge.cpp

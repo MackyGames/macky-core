@@ -190,11 +190,87 @@ void TestUploadPaths(DDrawPresenter& p) {
     ExpectPixel(out, w, 7, 3, Rgb(10, 20, 30));
     ExpectPixel(out, w, 8, 3, Rgb(40, 50, 60));
 
-    // Rebind the aligned memory before freeing it, then drop it via a copied upload.
+    // The wrapper stays cached after a copied upload: detach before freeing the memory.
     const uint8_t tiny = 0;
     assert(p.UploadOrBindSurface(&tiny, 1, 1, 1, 8, 0, 0, 0));
+    p.DetachSurface();
     std::free(mem);
     std::cout << "  zero-copy bind + copy path without reallocation OK\n";
+}
+
+// Flip() double buffer: front and back alternate between two 16 KB aligned blocks. After the
+// first bind of each, every Flip reuses its cached bytesNoCopy MTLBuffer (0 misses).
+void TestFlipDoubleBufferCache(DDrawPresenter& p) {
+    constexpr size_t kAlign = 16384;
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    assert(kAlign % page == 0); // 16 KB pages on Apple Silicon, 4 KB on Intel: both zero copy
+    const uint32_t w = 128, h = static_cast<uint32_t>(kAlign / w);
+    void* mem[2] = {nullptr, nullptr};
+    for (int i = 0; i < 2; ++i) {
+        assert(posix_memalign(&mem[i], kAlign, kAlign) == 0);
+        std::memset(mem[i], i + 1, kAlign); // buffer 0 = index 1, buffer 1 = index 2
+    }
+    uint32_t pal[256] = {};
+    pal[1] = Pal(11, 22, 33);
+    pal[2] = Pal(44, 55, 66);
+    pal[3] = Pal(77, 88, 99);
+    p.SetPalette(pal);
+    p.DetachSurface(); // start from an empty cache
+    assert(!p.HasBoundSurface());
+
+    const uint64_t misses0 = p.ZeroCopyCacheMissCount();
+    std::vector<uint32_t> out;
+    for (int flip = 0; flip < 2; ++flip) {
+        assert(p.UploadOrBindSurface(mem[flip], w, h, w, 8, 0, 0, 0));
+        assert(p.LastUploadWasZeroCopy());
+    }
+    assert(p.ZeroCopyCacheMissCount() == misses0 + 2);
+    const uint64_t misses_warm = p.ZeroCopyCacheMissCount();
+    for (int flip = 0; flip < 10; ++flip) {
+        const int i = flip & 1;
+        // The game draws into the back buffer before flipping it to the front.
+        static_cast<uint8_t*>(mem[i])[3 * w + 4] = static_cast<uint8_t>(flip % 3 + 1);
+        assert(p.UploadOrBindSurface(mem[i], w, h, w, 8, 0, 0, 0));
+        assert(p.LastUploadWasZeroCopy());
+        assert(p.PresentToTexture(w, h, ScalingMode::Nearest, out));
+        ExpectPixel(out, w, 0, 0, i == 0 ? Rgb(11, 22, 33) : Rgb(44, 55, 66));
+        const uint32_t want[4] = {0, Rgb(11, 22, 33), Rgb(44, 55, 66), Rgb(77, 88, 99)};
+        ExpectPixel(out, w, 4, 3, want[flip % 3 + 1]);
+    }
+    if (p.ZeroCopyCacheMissCount() != misses_warm) {
+        std::cerr << "flip cache misses: " << p.ZeroCopyCacheMissCount() - misses_warm << " (want 0)\n";
+    }
+    assert(p.ZeroCopyCacheMissCount() == misses_warm);
+    assert(p.Stats().zero_copy_cache_misses == misses_warm);
+
+    // LRU: 3 more distinct blocks evict the oldest; going back to it is a miss again.
+    void* extra[3] = {nullptr, nullptr, nullptr};
+    for (void*& m : extra) {
+        assert(posix_memalign(&m, kAlign, kAlign) == 0);
+        std::memset(m, 3, kAlign);
+        assert(p.UploadOrBindSurface(m, w, h, w, 8, 0, 0, 0));
+    }
+    assert(p.ZeroCopyCacheMissCount() == misses_warm + 3);
+    assert(p.UploadOrBindSurface(mem[1], w, h, w, 8, 0, 0, 0)); // last used by the loop: still cached
+    assert(p.ZeroCopyCacheMissCount() == misses_warm + 3);
+    assert(p.UploadOrBindSurface(mem[0], w, h, w, 8, 0, 0, 0)); // evicted
+    assert(p.ZeroCopyCacheMissCount() == misses_warm + 4);
+
+    // DetachSurface: no surface, presents refuse, the cache is empty (rebinding misses again).
+    const uint64_t detaches = p.Stats().detaches;
+    p.DetachSurface();
+    assert(p.Stats().detaches == detaches + 1);
+    assert(!p.HasBoundSurface() && !p.LastUploadWasZeroCopy());
+    assert(!p.PresentToTexture(w, h, ScalingMode::Nearest, out));
+    for (void* m : extra) std::free(m);
+    assert(p.UploadOrBindSurface(mem[1], w, h, w, 8, 0, 0, 0));
+    assert(p.ZeroCopyCacheMissCount() == misses_warm + 5);
+    assert(p.PresentToTexture(w, h, ScalingMode::Nearest, out));
+    ExpectPixel(out, w, 0, 0, Rgb(44, 55, 66));
+    p.DetachSurface();
+    std::free(mem[0]);
+    std::free(mem[1]);
+    std::cout << "  Flip double buffer: 2 wrappers, 0 cache misses over 10 flips; LRU + DetachSurface OK\n";
 }
 
 void TestScaling(DDrawPresenter& p) {
@@ -293,6 +369,7 @@ int main() {
     Test16Bit(p);
     Test32Bit(p);
     TestUploadPaths(p);
+    TestFlipDoubleBufferCache(p);
     TestScaling(p);
     std::cout << "all ddraw presenter tests passed (" << p.Stats().frames << " frames)\n";
     return 0;

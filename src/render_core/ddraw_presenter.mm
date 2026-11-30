@@ -9,6 +9,7 @@
 
 #include <unistd.h>
 
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -265,9 +266,17 @@ struct DDrawPresenter::Impl {
 
     id<MTLBuffer> palette = nil;   // 256 PALETTEENTRY, shared storage
     id<MTLBuffer> staging = nil;   // copy path, reused while large enough
-    id<MTLBuffer> zero_copy = nil; // wraps guest memory
-    const void* zero_copy_ptr = nullptr;
-    size_t zero_copy_len = 0;
+    // bytesNoCopy wrappers of guest memory, keyed by (ptr, len), least recently used evicted.
+    // A Flip() chain alternates 2 (or 3) addresses: each gets its wrapper once and keeps it.
+    struct ZeroCopySlot {
+        id<MTLBuffer> buffer = nil;
+        const void* ptr = nullptr;
+        size_t len = 0;
+        uint64_t last_use = 0;
+    };
+    static constexpr size_t kZeroCopySlots = 4;
+    std::array<ZeroCopySlot, kZeroCopySlots> zero_copy{};
+    uint64_t zero_copy_clock = 0;
     id<MTLBuffer> bound = nil;     // the surface the next present reads
     bool last_zero_copy = false;
 
@@ -276,6 +285,34 @@ struct DDrawPresenter::Impl {
 
     DDrawPresentParams params{};
     PresenterStats stats;
+
+    // Wrapper for (ptr, len): a cached one, or a new one in the empty / least recently used slot.
+    // nil when Metal refuses the memory (the caller falls back to the copy path).
+    id<MTLBuffer> ZeroCopyBuffer(const void* ptr, size_t len) {
+        ++zero_copy_clock;
+        ZeroCopySlot* victim = &zero_copy[0];
+        for (ZeroCopySlot& slot : zero_copy) {
+            if (slot.buffer && slot.ptr == ptr && slot.len == len) {
+                slot.last_use = zero_copy_clock;
+                return slot.buffer;
+            }
+            if (!slot.buffer) {
+                if (victim->buffer) victim = &slot;
+            } else if (victim->buffer && slot.last_use < victim->last_use) {
+                victim = &slot;
+            }
+        }
+        // deallocator nil: the guest owns the memory (see the header contract). An evicted
+        // wrapper that a committed frame still uses stays alive through that command buffer.
+        id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:const_cast<void*>(ptr)
+                                                      length:len
+                                                     options:MTLResourceStorageModeShared
+                                                 deallocator:nil];
+        ++stats.zero_copy_cache_misses;
+        if (!buf) return nil;
+        *victim = ZeroCopySlot{buf, ptr, len, zero_copy_clock};
+        return buf;
+    }
 
     // CPU writes to shared buffers the GPU may still be reading wait for the last frame.
     void WaitForGpu() {
@@ -407,19 +444,9 @@ bool DDrawPresenter::UploadOrBindSurface(const void* pixels, uint32_t width, uin
     const bool aligned = (reinterpret_cast<uintptr_t>(pixels) % page) == 0 && (len % page) == 0;
 
     @autoreleasepool {
-        if (aligned) {
-            if (!(s.zero_copy && s.zero_copy_ptr == pixels && s.zero_copy_len == len)) {
-                // deallocator nil: the guest owns the memory (see the header contract).
-                s.zero_copy = [s.device newBufferWithBytesNoCopy:const_cast<void*>(pixels)
-                                                          length:len
-                                                         options:MTLResourceStorageModeShared
-                                                     deallocator:nil];
-                s.zero_copy_ptr = s.zero_copy ? pixels : nullptr;
-                s.zero_copy_len = s.zero_copy ? len : 0;
-            }
-        }
-        if (aligned && s.zero_copy) {
-            s.bound = s.zero_copy;
+        id<MTLBuffer> wrapped = aligned ? s.ZeroCopyBuffer(pixels, len) : nil;
+        if (wrapped) {
+            s.bound = wrapped;
             s.last_zero_copy = true;
             ++s.stats.zero_copy_binds;
         } else {
@@ -453,6 +480,23 @@ bool DDrawPresenter::UploadOrBindSurface(const void* pixels, uint32_t width, uin
 
 bool DDrawPresenter::LastUploadWasZeroCopy() const {
     return impl_->last_zero_copy;
+}
+
+void DDrawPresenter::DetachSurface() {
+    Impl& s = *impl_;
+    s.WaitForGpu(); // a frame in flight may still read the memory the caller is about to free
+    s.bound = nil;
+    s.last_zero_copy = false;
+    s.zero_copy.fill(Impl::ZeroCopySlot{});
+    ++s.stats.detaches;
+}
+
+bool DDrawPresenter::HasBoundSurface() const {
+    return impl_->bound != nil;
+}
+
+uint64_t DDrawPresenter::ZeroCopyCacheMissCount() const {
+    return impl_->stats.zero_copy_cache_misses;
 }
 
 bool DDrawPresenter::PresentToTexture(uint32_t dst_w, uint32_t dst_h, ScalingMode mode, std::vector<uint32_t>& out_rgba) {
