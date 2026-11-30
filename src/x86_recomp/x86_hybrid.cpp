@@ -226,6 +226,34 @@ T SseArith(uint8_t op, T a, T b) {
     return indefinite();
 }
 
+// SSE float -> int32 (cvt*2si, cvt*2dq, cvt*2pi): NaN or out of range gives the x86
+// "integer indefinite" 0x80000000. Non-truncating forms round to nearest-even (STMXCSR
+// always reports 0x1F80 here, RC = 00).
+inline int32_t SseCvtI32(double v, bool truncate) {
+    const double r = truncate ? std::trunc(v) : std::nearbyint(v);
+    return (r >= -2147483648.0 && r < 2147483648.0) ? static_cast<int32_t>(r) : INT32_MIN;
+}
+
+// RCPPS/RSQRTPS approximations: x86 gives ~12 bits; the exact value is within that error.
+inline float SseRcp(float v) { return 1.0f / v; }
+inline float SseRsqrt(float v) { return 1.0f / std::sqrt(v); }
+
+// Packed-integer SSE2 ops (66 0F xx) whose lanes never cross a 64-bit half: the MMX
+// implementation (macky_lifted::mmx::Binary) runs on each half. Shifts by register, pack,
+// unpack and 0xD6/0xD7/0xE6/0xE7/0xF7 are excluded (they cross halves or are not binary).
+inline bool SseIntHalfwise(uint8_t op) {
+    switch (op) {
+    case 0x64: case 0x65: case 0x66: case 0x74: case 0x75: case 0x76:
+    case 0xD4: case 0xD5: case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
+    case 0xE0: case 0xE3: case 0xE4: case 0xE5: case 0xE8: case 0xE9: case 0xEA: case 0xEB: case 0xEC: case 0xED:
+    case 0xEE: case 0xEF: case 0xF4: case 0xF5: case 0xF6: case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC:
+    case 0xFD: case 0xFE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline bool EvenParity(uint32_t v) { return (__builtin_popcount(v & 0xFFu) & 1) == 0; }
 
 bool EvalJcc(uint8_t cc, const HybridCpuState& s) {
@@ -2641,7 +2669,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     } else if (op3 == 0x2C || op3 == 0x2D) { // cvttss2si / cvtss2si r32, xmm/m32
                         float f = 0.0f;
                         if (m.is_reg) std::memcpy(&f, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(m.ea, &f, 4);
-                        cpu.regs[m.reg] = static_cast<uint32_t>(op3 == 0x2C ? static_cast<int32_t>(std::trunc(f)) : static_cast<int32_t>(std::llrint(f)));
+                        cpu.regs[m.reg] = static_cast<uint32_t>(SseCvtI32(f, op3 == 0x2C));
                     } else if (op3 == 0x5A) { // cvtss2sd xmm, xmm/m32
                         float f = 0.0f;
                         if (m.is_reg) std::memcpy(&f, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(m.ea, &f, 4);
@@ -2670,6 +2698,34 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     std::memcpy(cpu.xmm[m.reg], dst, 16);
                     cpu.eip += 3 + m.insn_len + 1;
                     continue;
+                } else if (op3 == 0x5B) { // cvttps2dq xmm, xmm/m128
+                    float f[4]{}; int32_t iv[4]{};
+                    if (m.is_reg) std::memcpy(f, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, f, 16);
+                    for (int i = 0; i < 4; ++i) iv[i] = SseCvtI32(f[i], true);
+                    std::memcpy(cpu.xmm[m.reg], iv, 16);
+                } else if (op3 == 0x52 || op3 == 0x53) { // rsqrtss / rcpss xmm, xmm/m32
+                    float f = 0.0f;
+                    if (m.is_reg) std::memcpy(&f, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(seg_base + m.ea, &f, 4);
+                    f = (op3 == 0x52) ? SseRsqrt(f) : SseRcp(f);
+                    std::memcpy(cpu.xmm[m.reg], &f, 4);
+                } else if (op3 == 0xC2) { // cmpss xmm, xmm/m32, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    float a = 0.0f, b = 0.0f;
+                    std::memcpy(&a, cpu.xmm[m.reg], 4);
+                    if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 4); else ReadGuestBytes(seg_base + m.ea, &b, 4);
+                    const uint32_t r = macky_lifted::fcmp_pred<float>(a, b, imm) ? 0xFFFFFFFFu : 0u;
+                    std::memcpy(cpu.xmm[m.reg], &r, 4);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0x12 || op3 == 0x16) { // movsldup / movshdup xmm, xmm/m128 (SSE3)
+                    uint32_t src[4]{};
+                    if (m.is_reg) std::memcpy(src, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, src, 16);
+                    const int o = (op3 == 0x16) ? 1 : 0;
+                    const uint32_t dst[4] = {src[o], src[o], src[2 + o], src[2 + o]};
+                    std::memcpy(cpu.xmm[m.reg], dst, 16);
+                } else if (op3 == 0xD6 && m.is_reg) { // movq2dq xmm, mm
+                    std::memset(cpu.xmm[m.reg], 0, 16);
+                    std::memcpy(cpu.xmm[m.reg], &cpu.mm[m.rm_reg], 8);
                 } else {
                     std::ostringstream oss;
                     oss << "Unsupported 0xF3 0x0F 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
@@ -2698,7 +2754,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 } else if (op3 == 0x2C || op3 == 0x2D) { // cvttsd2si / cvtsd2si r32, xmm/m64
                     double d = 0.0;
                     if (m.is_reg) std::memcpy(&d, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &d, 8);
-                    cpu.regs[m.reg] = static_cast<uint32_t>(op3 == 0x2C ? static_cast<int32_t>(std::trunc(d)) : static_cast<int32_t>(std::llrint(d)));
+                    cpu.regs[m.reg] = static_cast<uint32_t>(SseCvtI32(d, op3 == 0x2C));
                 } else if (op3 == 0x5A) { // cvtsd2ss xmm, xmm/m64
                     double d = 0.0;
                     if (m.is_reg) std::memcpy(&d, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(m.ea, &d, 8);
@@ -2722,7 +2778,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 } else if (op3 == 0xE6) { // cvtpd2dq xmm, xmm/m128
                     double d[2]{};
                     if (m.is_reg) std::memcpy(d, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, d, 16);
-                    int32_t iv[4] = {static_cast<int32_t>(std::llrint(d[0])), static_cast<int32_t>(std::llrint(d[1])), 0, 0};
+                    int32_t iv[4] = {SseCvtI32(d[0], false), SseCvtI32(d[1], false), 0, 0};
                     std::memcpy(cpu.xmm[m.reg], iv, 16);
                 } else if (op3 == 0x70) { // pshuflw xmm, xmm/m128, imm8
                     uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
@@ -2735,6 +2791,35 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     std::memcpy(cpu.xmm[m.reg], dst, 16);
                     cpu.eip += 3 + m.insn_len + 1;
                     continue;
+                } else if (op3 == 0xC2) { // cmpsd xmm, xmm/m64, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    double a = 0.0, b = 0.0;
+                    std::memcpy(&a, cpu.xmm[m.reg], 8);
+                    if (m.is_reg) std::memcpy(&b, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(seg_base + m.ea, &b, 8);
+                    const uint64_t r = macky_lifted::fcmp_pred<double>(a, b, imm) ? ~0ull : 0ull;
+                    std::memcpy(cpu.xmm[m.reg], &r, 8);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0x12) { // movddup xmm, xmm/m64 (SSE3)
+                    uint64_t q = 0;
+                    if (m.is_reg) std::memcpy(&q, cpu.xmm[m.rm_reg], 8); else ReadGuestBytes(seg_base + m.ea, &q, 8);
+                    std::memcpy(cpu.xmm[m.reg], &q, 8);
+                    std::memcpy(cpu.xmm[m.reg] + 8, &q, 8);
+                } else if (op3 == 0x7C || op3 == 0x7D || op3 == 0xD0) { // haddps / hsubps / addsubps (SSE3)
+                    float a[4]{}, b[4]{}, r[4]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    if (op3 == 0xD0) {
+                        r[0] = SseArith<float>(0x5C, a[0], b[0]); r[1] = SseArith<float>(0x58, a[1], b[1]);
+                        r[2] = SseArith<float>(0x5C, a[2], b[2]); r[3] = SseArith<float>(0x58, a[3], b[3]);
+                    } else {
+                        const uint8_t f = (op3 == 0x7C) ? 0x58 : 0x5C;
+                        r[0] = SseArith<float>(f, a[0], a[1]); r[1] = SseArith<float>(f, a[2], a[3]);
+                        r[2] = SseArith<float>(f, b[0], b[1]); r[3] = SseArith<float>(f, b[2], b[3]);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], r, 16);
+                } else if (op3 == 0xD6 && m.is_reg) { // movdq2q mm, xmm
+                    std::memcpy(&cpu.mm[m.reg], cpu.xmm[m.rm_reg], 8);
                 } else {
                     std::ostringstream oss;
                     oss << "Unsupported 0xF2 0x0F 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
@@ -2976,7 +3061,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 } else if (op3 == 0xE6) { // cvttpd2dq xmm, xmm/m128
                     double d[2]{};
                     if (m.is_reg) std::memcpy(d, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(m.ea, d, 16);
-                    int32_t iv[4] = {static_cast<int32_t>(std::trunc(d[0])), static_cast<int32_t>(std::trunc(d[1])), 0, 0};
+                    int32_t iv[4] = {SseCvtI32(d[0], true), SseCvtI32(d[1], true), 0, 0};
                     std::memcpy(cpu.xmm[m.reg], iv, 16);
                 } else if (op3 == 0x51 || op3 == 0x58 || op3 == 0x59 || op3 == 0x5C || op3 == 0x5D || op3 == 0x5E || op3 == 0x5F) {
                     double a[2]{}, b[2]{};
@@ -3236,6 +3321,78 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     if (m.is_reg) v = static_cast<uint16_t>(cpu.regs[m.rm_reg] & 0xFFFFu);
                     else ReadGuestBytes(seg_base + m.ea, &v, 2);
                     if (EvalJcc(op3, cpu)) cpu.regs[m.reg] = (cpu.regs[m.reg] & 0xFFFF0000u) | v;
+                } else if (op3 == 0x14 || op3 == 0x15) { // unpcklpd / unpckhpd xmm, xmm/m128
+                    // Sims2EP9.exe 0xe698cd: 66 0F 14 FF unpcklpd xmm7, xmm7 (CRT SSE2 pow/exp kernel).
+                    uint64_t a[2]{}, b[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    const int h = (op3 == 0x15) ? 1 : 0;
+                    const uint64_t r[2] = {a[h], b[h]};
+                    std::memcpy(cpu.xmm[m.reg], r, 16);
+                } else if (op3 == 0x16) { // movhpd xmm, m64
+                    if (!m.is_reg) ReadGuestBytes(seg_base + m.ea, cpu.xmm[m.reg] + 8, 8);
+                } else if (op3 == 0x17) { // movhpd m64, xmm
+                    if (!m.is_reg) WriteGuestBytes(seg_base + m.ea, cpu.xmm[m.reg] + 8, 8);
+                } else if (op3 == 0x2B || op3 == 0xE7) { // movntpd / movntdq m128, xmm
+                    if (!m.is_reg) WriteGuestBytes(seg_base + m.ea, cpu.xmm[m.reg], 16);
+                } else if (op3 == 0x50) { // movmskpd r32, xmm
+                    const uint32_t mask = ((cpu.xmm[m.rm_reg][7] >> 7) & 1u) | (((cpu.xmm[m.rm_reg][15] >> 7) & 1u) << 1);
+                    cpu.regs[m.reg] = mask;
+                } else if (op3 == 0x5B) { // cvtps2dq xmm, xmm/m128
+                    float f[4]{}; int32_t iv[4]{};
+                    if (m.is_reg) std::memcpy(f, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, f, 16);
+                    for (int i = 0; i < 4; ++i) iv[i] = SseCvtI32(f[i], false);
+                    std::memcpy(cpu.xmm[m.reg], iv, 16);
+                } else if (op3 == 0x2A) { // cvtpi2pd xmm, mm/m64
+                    int32_t iv[2]{};
+                    if (m.is_reg) std::memcpy(iv, &cpu.mm[m.rm_reg], 8); else ReadGuestBytes(seg_base + m.ea, iv, 8);
+                    const double d[2] = {static_cast<double>(iv[0]), static_cast<double>(iv[1])};
+                    std::memcpy(cpu.xmm[m.reg], d, 16);
+                } else if (op3 == 0x2C || op3 == 0x2D) { // cvttpd2pi / cvtpd2pi mm, xmm/m128
+                    double d[2]{};
+                    if (m.is_reg) std::memcpy(d, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, d, 16);
+                    const int32_t iv[2] = {SseCvtI32(d[0], op3 == 0x2C), SseCvtI32(d[1], op3 == 0x2C)};
+                    std::memcpy(&cpu.mm[m.reg], iv, 8);
+                } else if (op3 == 0xC2) { // cmppd xmm, xmm/m128, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    double a[2]{}, b[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    uint64_t r[2];
+                    for (int i = 0; i < 2; ++i) r[i] = macky_lifted::fcmp_pred<double>(a[i], b[i], imm) ? ~0ull : 0ull;
+                    std::memcpy(cpu.xmm[m.reg], r, 16);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0xC6) { // shufpd xmm, xmm/m128, imm8
+                    uint8_t imm = 0; read8(cpu.eip + 3 + m.insn_len, imm);
+                    uint64_t a[2]{}, b[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    const uint64_t r[2] = {a[imm & 1u], b[(imm >> 1) & 1u]};
+                    std::memcpy(cpu.xmm[m.reg], r, 16);
+                    cpu.eip += 3 + m.insn_len + 1;
+                    continue;
+                } else if (op3 == 0x7C || op3 == 0x7D || op3 == 0xD0) { // haddpd / hsubpd / addsubpd (SSE3)
+                    double a[2]{}, b[2]{}, r[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    if (op3 == 0xD0) {
+                        r[0] = SseArith<double>(0x5C, a[0], b[0]); r[1] = SseArith<double>(0x58, a[1], b[1]);
+                    } else {
+                        const uint8_t f = (op3 == 0x7C) ? 0x58 : 0x5C;
+                        r[0] = SseArith<double>(f, a[0], a[1]); r[1] = SseArith<double>(f, b[0], b[1]);
+                    }
+                    std::memcpy(cpu.xmm[m.reg], r, 16);
+                } else if (op3 == 0xF7 && m.is_reg) { // maskmovdqu xmm1, xmm2 -> ds:[edi]
+                    for (int i = 0; i < 16; ++i) {
+                        if (cpu.xmm[m.rm_reg][i] & 0x80u) WriteGuestBytes(seg_base + cpu.regs[7] + i, &cpu.xmm[m.reg][i], 1);
+                    }
+                } else if (SseIntHalfwise(op3)) { // remaining lane-wise packed integer ops (pminub, pavgb, paddus*, pmaddwd, psadbw, ...)
+                    uint64_t a[2]{}, b[2]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    for (int i = 0; i < 2; ++i) mmx::Binary(op3, a[i], b[i], a[i]);
+                    std::memcpy(cpu.xmm[m.reg], a, 16);
                 } else {
                     std::ostringstream oss;
                     oss << "Unsupported 0x66 0x0F 0x" << std::hex << static_cast<int>(op3) << " at 0x" << cpu.eip;
@@ -4173,6 +4330,39 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     else WriteGuestBytes(m.ea, cpu.xmm[m.reg], 16);
                 }
                 cpu.eip += 2 + m.insn_len;
+            } else if (op2 == 0x50 || op2 == 0x52 || op2 == 0x53 || op2 == 0x5B || op2 == 0xC2 ||
+                       op2 == 0x2B || op2 == 0xC3) { // movmskps / rsqrtps / rcpps / cvtdq2ps / cmpps / movntps / movnti
+                auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
+                if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed SSE 0x0F"; return res; }
+                uint32_t extra = 0;
+                if (op2 == 0x50) { // movmskps r32, xmm
+                    uint32_t mask = 0;
+                    for (int i = 0; i < 4; ++i) mask |= ((cpu.xmm[m.rm_reg][i * 4 + 3] >> 7) & 1u) << i;
+                    cpu.regs[m.reg] = mask;
+                } else if (op2 == 0x2B) { // movntps m128, xmm
+                    if (!m.is_reg) WriteGuestBytes(seg_base + m.ea, cpu.xmm[m.reg], 16);
+                } else if (op2 == 0xC3) { // movnti m32, r32
+                    if (!m.is_reg) WriteGuestU32(seg_base + m.ea, cpu.regs[m.reg]);
+                } else {
+                    float a[4]{}, b[4]{};
+                    std::memcpy(a, cpu.xmm[m.reg], 16);
+                    if (m.is_reg) std::memcpy(b, cpu.xmm[m.rm_reg], 16); else ReadGuestBytes(seg_base + m.ea, b, 16);
+                    if (op2 == 0x52 || op2 == 0x53) {
+                        for (int i = 0; i < 4; ++i) a[i] = (op2 == 0x52) ? SseRsqrt(b[i]) : SseRcp(b[i]);
+                        std::memcpy(cpu.xmm[m.reg], a, 16);
+                    } else if (op2 == 0x5B) { // cvtdq2ps
+                        int32_t iv[4]{}; std::memcpy(iv, b, 16);
+                        for (int i = 0; i < 4; ++i) a[i] = static_cast<float>(iv[i]);
+                        std::memcpy(cpu.xmm[m.reg], a, 16);
+                    } else { // cmpps imm8
+                        uint8_t imm = 0; read8(cpu.eip + 2 + m.insn_len, imm);
+                        uint32_t r[4];
+                        for (int i = 0; i < 4; ++i) r[i] = macky_lifted::fcmp_pred<float>(a[i], b[i], imm) ? 0xFFFFFFFFu : 0u;
+                        std::memcpy(cpu.xmm[m.reg], r, 16);
+                        extra = 1;
+                    }
+                }
+                cpu.eip += 2 + m.insn_len + extra;
             } else if (op2 == 0x2A) { // CVTPI2PS xmm, mm/m64: two int32 -> two floats (upper half kept)
                 auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
                 if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0x2A"; return res; }

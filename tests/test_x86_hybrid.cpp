@@ -284,6 +284,152 @@ void TestMmxPacked() {
 }
 
 /**
+ * SSE2 packed-double moves/shuffles/conversions. Sims2EP9.exe stopped at the first 3D frame of
+ * Pleasantview on 66 0F 14 FF (unpcklpd xmm7, xmm7) at 0xe698cd, inside the CRT SSE2 math kernel
+ * (movlpd/pextrw/pinsrw/pshufd/psllq/unpcklpd/mulpd around it).
+ */
+void TestSse2PackedDouble() {
+    std::vector<uint8_t> code;
+    auto op = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    auto addr = [&](uint32_t a) { PushU32(code, a); };
+    op({0x66, 0x0F, 0x10, 0x05}); addr(0x00402000u); // movupd xmm0, [D0] = {1.5, -2.25}
+    op({0x66, 0x0F, 0x10, 0x0D}); addr(0x00402010u); // movupd xmm1, [D1] = {3.0, 4.0}
+    op({0x66, 0x0F, 0x28, 0xD0});                    // movapd xmm2, xmm0
+    op({0x66, 0x0F, 0x14, 0xD1});                    // unpcklpd xmm2, xmm1 -> {1.5, 3.0}
+    op({0x66, 0x0F, 0x11, 0x15}); addr(0x00402100u);
+    op({0x66, 0x0F, 0x28, 0xD8});                    // movapd xmm3, xmm0
+    op({0x66, 0x0F, 0x15, 0xD9});                    // unpckhpd xmm3, xmm1 -> {-2.25, 4.0}
+    op({0x66, 0x0F, 0x11, 0x1D}); addr(0x00402110u);
+    op({0x66, 0x0F, 0x28, 0xE0});                    // movapd xmm4, xmm0
+    op({0x66, 0x0F, 0xC6, 0xE1, 0x01});              // shufpd xmm4, xmm1, 1 -> {-2.25, 3.0}
+    op({0x66, 0x0F, 0x11, 0x25}); addr(0x00402120u);
+    op({0x66, 0x0F, 0x28, 0xE9});                    // movapd xmm5, xmm1
+    op({0x66, 0x0F, 0x12, 0x2D}); addr(0x00402000u); // movlpd xmm5, [D0]   -> {1.5, 4.0}
+    op({0x66, 0x0F, 0x16, 0x2D}); addr(0x00402008u); // movhpd xmm5, [D0+8] -> {1.5, -2.25}
+    op({0x66, 0x0F, 0x11, 0x2D}); addr(0x00402130u);
+    op({0x66, 0x0F, 0x17, 0x0D}); addr(0x00402140u); // movhpd [0x402140], xmm1 -> 4.0
+    op({0x66, 0x0F, 0x50, 0xD8});                    // movmskpd ebx, xmm0 -> 0b10
+    op({0xF3, 0x0F, 0xE6, 0x35}); addr(0x00402020u); // cvtdq2pd xmm6, [I0] -> {7.0, -9.0}
+    op({0x66, 0x0F, 0x11, 0x35}); addr(0x00402150u);
+    op({0x66, 0x0F, 0x10, 0x3D}); addr(0x00402030u); // movupd xmm7, [D2] = {2.5, -3.5}
+    op({0xF2, 0x0F, 0xE6, 0xF7});                    // cvtpd2dq xmm6, xmm7  -> {2, -4, 0, 0} (nearest-even)
+    op({0xF3, 0x0F, 0x7F, 0x35}); addr(0x00402160u);
+    op({0x66, 0x0F, 0xE6, 0xF7});                    // cvttpd2dq xmm6, xmm7 -> {2, -3, 0, 0}
+    op({0xF3, 0x0F, 0x7F, 0x35}); addr(0x00402170u);
+    op({0x66, 0x0F, 0xC2, 0xD3, 0x01});              // cmppd xmm2, xmm3, LT: {1.5<-2.25, 3<4} -> {0, ~0}
+    op({0x66, 0x0F, 0x50, 0xCA});                    // movmskpd ecx, xmm2 -> 0b10
+    op({0xF2, 0x0F, 0x2D, 0x15}); addr(0x00402040u); // cvtsd2si edx, [1e20] -> integer indefinite
+    op({0xF3, 0x0F, 0x6F, 0x35}); addr(0x00402020u); // movdqu xmm6, [I0]
+    op({0x66, 0x0F, 0xEF, 0xED});                    // pxor xmm5, xmm5
+    op({0x66, 0x0F, 0xEE, 0xF5});                    // pmaxsw xmm6, xmm5 (both 64-bit halves)
+    op({0xF3, 0x0F, 0x7F, 0x35}); addr(0x00402180u);
+    op({0x89, 0x1D}); addr(0x00402190u);             // mov [..], ebx
+    op({0x89, 0x0D}); addr(0x00402194u);             // mov [..], ecx
+    op({0x89, 0x15}); addr(0x00402198u);             // mov [..], edx
+    op({0x31, 0xC0, 0xC3});                          // xor eax, eax; ret
+
+    auto bytes = BuildPlainPe32(code);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    const double d0[2] = {1.5, -2.25}, d1[2] = {3.0, 4.0}, d2[2] = {2.5, -3.5}, big = 1e20;
+    const int32_t i0[4] = {7, -9, -1, 0x00050000};
+    assert(exec.WriteGuestBytes(0x00402000u, d0, 16));
+    assert(exec.WriteGuestBytes(0x00402010u, d1, 16));
+    assert(exec.WriteGuestBytes(0x00402020u, i0, 16));
+    assert(exec.WriteGuestBytes(0x00402030u, d2, 16));
+    assert(exec.WriteGuestBytes(0x00402040u, &big, 8));
+    auto res = exec.RunFromEntry();
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] SSE2 error: " << res.error << "\n";
+    assert(res.halted_cleanly);
+
+    auto pd = [&](uint32_t va, double lo, double hi) {
+        double v[2]{};
+        assert(exec.ReadGuestBytes(va, v, 16));
+        assert(v[0] == lo && v[1] == hi);
+    };
+    auto dq = [&](uint32_t va, int32_t a, int32_t b, int32_t c, int32_t d) {
+        int32_t v[4]{};
+        assert(exec.ReadGuestBytes(va, v, 16));
+        assert(v[0] == a && v[1] == b && v[2] == c && v[3] == d);
+    };
+    pd(0x00402100u, 1.5, 3.0);    // unpcklpd
+    pd(0x00402110u, -2.25, 4.0);  // unpckhpd
+    pd(0x00402120u, -2.25, 3.0);  // shufpd
+    pd(0x00402130u, 1.5, -2.25);  // movlpd + movhpd load
+    double hi_store = 0.0;
+    assert(exec.ReadGuestBytes(0x00402140u, &hi_store, 8));
+    assert(hi_store == 4.0);      // movhpd store
+    pd(0x00402150u, 7.0, -9.0);   // cvtdq2pd
+    dq(0x00402160u, 2, -4, 0, 0); // cvtpd2dq
+    dq(0x00402170u, 2, -3, 0, 0); // cvttpd2dq
+    dq(0x00402180u, 7, 0, 0, 0x00050000); // pmaxsw vs 0
+    uint32_t ebx = 0, ecx = 0, edx = 0;
+    assert(exec.ReadGuestU32(0x00402190u, ebx));
+    assert(exec.ReadGuestU32(0x00402194u, ecx));
+    assert(exec.ReadGuestU32(0x00402198u, edx));
+    assert(ebx == 2u);            // movmskpd
+    assert(ecx == 2u);            // cmppd + movmskpd
+    assert(edx == 0x80000000u);   // cvtsd2si out of range
+    std::cout << "[test_x86_hybrid] SSE2 UNPCKL/HPD, SHUFPD, MOVL/HPD, MOVMSKPD, CMPPD, CVT*PD*DQ, PMAXSW OK.\n";
+}
+
+/**
+ * SSE packed-single / SSE3 additions: cmpps, movmskps, cvtdq2ps, cvttps2dq, cmpss, movsldup, haddps.
+ */
+void TestSsePackedSingle() {
+    std::vector<uint8_t> code;
+    auto op = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    auto addr = [&](uint32_t a) { PushU32(code, a); };
+    op({0x0F, 0x10, 0x05}); addr(0x00402000u);       // movups xmm0, [F0] = {1, -2, 3.7, -4.5}
+    op({0x0F, 0x50, 0xD8});                          // movmskps ebx, xmm0 -> 0b1010
+    op({0xF3, 0x0F, 0x5B, 0xC8});                    // cvttps2dq xmm1, xmm0 -> {1, -2, 3, -4}
+    op({0xF3, 0x0F, 0x7F, 0x0D}); addr(0x00402100u);
+    op({0x0F, 0x5B, 0xD1});                          // cvtdq2ps xmm2, xmm1 -> {1, -2, 3, -4}
+    op({0x0F, 0x28, 0xDA});                          // movaps xmm3, xmm2
+    op({0x0F, 0xC2, 0xD8, 0x00});                    // cmpps xmm3, xmm0, EQ -> {~0, ~0, 0, 0}
+    op({0x0F, 0x50, 0xCB});                          // movmskps ecx, xmm3 -> 0b0011
+    op({0xF3, 0x0F, 0x12, 0xE0});                    // movsldup xmm4, xmm0 -> {1, 1, 3.7, 3.7}
+    op({0x0F, 0x11, 0x25}); addr(0x00402110u);
+    op({0xF2, 0x0F, 0x7C, 0xD2});                    // haddps xmm2, xmm2 -> {-1, -1, -1, -1}
+    op({0x0F, 0x11, 0x15}); addr(0x00402120u);
+    op({0x0F, 0x28, 0xE8});                          // movaps xmm5, xmm0
+    op({0xF3, 0x0F, 0xC2, 0xE9, 0x01});              // cmpss xmm5, xmm1(int bits: tiny float), LT -> 1 < 1.4e-45? no -> 0
+    op({0x66, 0x0F, 0x7E, 0xEA});                    // movd edx, xmm5
+    op({0x89, 0x1D}); addr(0x00402190u);
+    op({0x89, 0x0D}); addr(0x00402194u);
+    op({0x89, 0x15}); addr(0x00402198u);
+    op({0x31, 0xC0, 0xC3});
+
+    auto bytes = BuildPlainPe32(code);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    const float f0[4] = {1.0f, -2.0f, 3.7f, -4.5f};
+    assert(exec.WriteGuestBytes(0x00402000u, f0, 16));
+    auto res = exec.RunFromEntry();
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] SSE error: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    int32_t iv[4]{}; float f[4]{};
+    assert(exec.ReadGuestBytes(0x00402100u, iv, 16));
+    assert(iv[0] == 1 && iv[1] == -2 && iv[2] == 3 && iv[3] == -4);
+    assert(exec.ReadGuestBytes(0x00402110u, f, 16));
+    assert(f[0] == 1.0f && f[1] == 1.0f && f[2] == 3.7f && f[3] == 3.7f);
+    assert(exec.ReadGuestBytes(0x00402120u, f, 16));
+    assert(f[0] == -1.0f && f[1] == -1.0f && f[2] == -1.0f && f[3] == -1.0f);
+    uint32_t ebx = 0, ecx = 0, edx = 1;
+    assert(exec.ReadGuestU32(0x00402190u, ebx));
+    assert(exec.ReadGuestU32(0x00402194u, ecx));
+    assert(exec.ReadGuestU32(0x00402198u, edx));
+    assert(ebx == 0xAu);
+    assert(ecx == 0x3u);
+    assert(edx == 0u);
+    std::cout << "[test_x86_hybrid] SSE CMPPS/MOVMSKPS/CVTDQ2PS/CVTTPS2DQ/CMPSS, SSE3 MOVSLDUP/HADDPS OK.\n";
+}
+
+/**
  * QueueUserAPC wakes a thread blocked in SleepEx(INFINITE, TRUE): the APC runs in that thread
  * and SleepEx returns WAIT_IO_COMPLETION. EA's GZ threads sleep this way and are woken by an
  * empty APC; before the fix the APC was dropped and the sleeper never woke (the join hangs).
@@ -1239,6 +1385,8 @@ int main() {
     TestBitStringAndMovImm16();
     TestParityFlag();
     TestMmxPacked();
+    TestSse2PackedDouble();
+    TestSsePackedSingle();
     TestQueueUserApcWakesAlertableSleep();
     TestSleepOnlyBlocksCaller();
     TestSystemTimeAdvancesWithVirtualClock();
