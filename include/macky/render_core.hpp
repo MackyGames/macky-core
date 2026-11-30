@@ -33,13 +33,15 @@ enum GpuAttrSlot : uint32_t {
     kGpuAttrPosition = 0, // POSITION / POSITIONT (index 0)
     kGpuAttrColor0 = 1,   // COLOR0 (diffuse)
     kGpuAttrColor1 = 2,   // COLOR1 (specular)
-    kGpuAttrTex0 = 3,     // TEXCOORD0..3 -> slots 3..6
-    kGpuAttrNormal = 7,   // NORMAL (index 0): fixed-function lighting
-    kGpuAttrPointSize = 8, // PSIZE (index 0): per-vertex point size, replaces D3DRS_POINTSIZE
-    kGpuAttrCount = 9,
+    kGpuAttrTex0 = 3,     // TEXCOORD0..7 -> slots 3..10
+    kGpuAttrNormal = 11,  // NORMAL (index 0): fixed-function lighting / texgen
+    kGpuAttrPointSize = 12, // PSIZE (index 0): per-vertex point size, replaces D3DRS_POINTSIZE
+    kGpuAttrBlendWeight = 13, // BLENDWEIGHT (index 0): D3DRS_VERTEXBLEND weights
+    kGpuAttrCount = 14,
 };
 constexpr uint32_t kGpuMaxStreams = 16;
-constexpr uint32_t kGpuMaxStages = 4;
+constexpr uint32_t kGpuMaxStages = 8;    // D3DCAPS9.MaxTextureBlendStages / MaxSimultaneousTextures
+constexpr uint32_t kGpuMaxTexCoords = 8; // TEXCOORD0..7
 constexpr uint32_t kGpuMaxRenderTargets = 4; // D3DCAPS9.NumSimultaneousRTs
 constexpr uint32_t kGpuMaxClipPlanes = 6;    // D3DCAPS9.MaxUserClipPlanes
 
@@ -149,14 +151,31 @@ struct GpuVertexStream {
     size_t size = 0;
     uint32_t offset = 0;          // stream offset in bytes
     uint32_t stride = 0;
+    // SetStreamSourceFreq(D3DSTREAMSOURCE_INSTANCEDATA | n): the stream advances once every n
+    // instances (MTLVertexStepFunctionPerInstance, stepRate n). 0 = per vertex.
+    uint32_t instance_step_rate = 0;
 };
 
 struct GpuTextureStage : GpuSamplerState {
     // D3DTSS_* values as the game set them; D3DSAMP_* in the base.
     uint32_t color_op = 1, color_arg1 = 2, color_arg2 = 1, color_arg0 = 1;
     uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
-    uint32_t result_arg = 1, texcoord_index = 0;
+    uint32_t result_arg = 1;
     uint64_t texture = 0;         // 0 = no texture (samples as white); 2D only (fixed function)
+    // D3DTSS_BUMPENVMAT00, 01, 10, 11 and BUMPENVLSCALE / LOFFSET (floats as the game set them):
+    // read when this stage is D3DTOP_BUMPENVMAP / BUMPENVMAPLUMINANCE.
+    float bump_mat[4] = {0, 0, 0, 0};
+    float bump_lscale = 0.0f, bump_loffset = 0.0f;
+};
+
+// Fixed-function vertex output texcoord n (= texture stage n: its D3DTSS_TEXCOORDINDEX and
+// D3DTSS_TEXTURETRANSFORMFLAGS, matrix D3DTS_TEXTUREn). A pixel shader reads output n as tN.
+struct GpuTexCoordGen {
+    uint32_t index = 0;     // input set (TEXCOORDINDEX low word, 0..7)
+    uint32_t gen = 0;       // TEXCOORDINDEX >> 16: D3DTSS_TCI_PASSTHRU 0, CAMERASPACENORMAL 1,
+                            // CAMERASPACEPOSITION 2, CAMERASPACEREFLECTIONVECTOR 3, SPHEREMAP 4
+    uint32_t transform = 0; // D3DTTFF_DISABLE 0, COUNT1..4, | D3DTTFF_PROJECTED 256
+    float matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}; // row-major D3DMATRIX
 };
 
 // D3DLIGHT9 as the game set it (world space; the backend moves it to camera space with `view`).
@@ -221,6 +240,30 @@ struct GpuDrawDesc {
     uint32_t texture_factor = 0xFFFFFFFFu;
     GpuTextureStage stages[kGpuMaxStages];
     uint32_t stage_count = 0;    // stages before the first D3DTOP_DISABLE
+    // Output texcoords of the fixed-function vertex stage (also feeds a pixel shader's tN).
+    // Default: output n = input set 0, untransformed (set index per output).
+    GpuTexCoordGen texcoords[kGpuMaxTexCoords];
+
+    // ---- Rasterizer (D3DRS_FILLMODE, D3DRS_DEPTHBIAS / SLOPESCALEDEPTHBIAS).
+    bool wireframe = false;      // D3DFILL_WIREFRAME: MTLTriangleFillModeLines
+    // D3D9 depth bias: Offset = m * slope_scale + depth_bias, in z units (floats as the render
+    // states hold them). Metal's constant bias is in units of the minimum resolvable depth: the
+    // backend scales it by 2^24 (24-bit depth r, as D24S8 surfaces have; DXVK does the same).
+    float depth_bias = 0.0f, slope_scale_depth_bias = 0.0f;
+    // D3DRS_SRGBWRITEENABLE: colour written to render target 0 goes through linear -> sRGB
+    // (D3D9 hardware converts before blending: done on the shader output).
+    bool srgb_write = false;
+
+    // ---- Instancing (SetStreamSourceFreq): D3DSTREAMSOURCE_INDEXEDDATA | n on the geometry
+    // stream -> n instances of an indexed draw; per-instance streams carry instance_step_rate.
+    uint32_t instance_count = 1;
+
+    // ---- Vertex blending (D3DRS_VERTEXBLEND 1..3 weights: 2..4 matrices WORLD..WORLD3),
+    // untransformed vertices through the fixed-function vertex stage. Weights from BLENDWEIGHT;
+    // the last matrix gets 1 - sum of the others.
+    uint32_t vertex_blend = 0;     // D3DVBF_DISABLE 0, 1WEIGHTS 1, 2WEIGHTS 2, 3WEIGHTS 3
+    float world_blend[3][16]{};    // D3DTS_WORLD1..3 (WORLDMATRIX(1..3)), row-major
+    float proj[16]{};              // D3DTS_PROJECTION (used by vertex blending)
 
     // ---- Fixed-function lighting (D3D9 "Mathematics of Lighting"), computed in camera space.
     // Used only by the fixed-function vertex stage with untransformed vertices; off = the vertex
@@ -408,6 +451,9 @@ public:
     // drawable size), after every draw already recorded, and presents it. No ReadRenderTarget,
     // no waitUntilCompleted. False: no layer, unknown target, or no drawable available.
     bool PresentRenderTargetToLayer(uint64_t rt_handle);
+    // IDirect3DDevice9::SetGammaRamp: D3DGAMMARAMP (red[256], green[256], blue[256] WORDs) the
+    // direct presentation maps every channel through. nullptr = identity.
+    void SetGammaRamp(const uint16_t* ramp);
 
     std::string DeviceName() const;
     uint64_t RecommendedVramBytes() const;

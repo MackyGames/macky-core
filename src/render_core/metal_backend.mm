@@ -339,6 +339,7 @@ struct PipelineKey {
     uint32_t depth_format = 0;                    // MTLPixelFormat
     uint32_t sample_count = 1;
     uint32_t reserved = 0;                        // keeps the key a whole number of 64-bit words
+    uint32_t step_rates[kGpuMaxStreams] = {};     // 0 = per vertex, n = per instance every n (instancing)
 
     bool operator==(const PipelineKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
 };
@@ -513,6 +514,35 @@ struct MetalBackend::Impl {
     id<MTLRenderPipelineState> present_pipeline = nil;
     MTLPixelFormat present_format = MTLPixelFormatInvalid;
     id<MTLSamplerState> present_nearest = nil, present_linear = nil;
+    // SetGammaRamp: 256 x 1 RGBA16Unorm LUT read by present_fragment (identity until set).
+    id<MTLTexture> gamma_lut = nil;
+    uint16_t gamma_ramp[3 * 256] = {};
+    bool gamma_custom = false;
+
+    // Builds a new LUT texture from `gamma_ramp` (or identity) and retires the old one: a present
+    // already recorded keeps reading the ramp it was recorded with.
+    bool RebuildGammaLut() {
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Unorm
+                                                                                      width:256
+                                                                                     height:1
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> lut = [device newTextureWithDescriptor:td];
+        if (!lut) return false;
+        uint16_t texels[256 * 4];
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint16_t id = static_cast<uint16_t>(i * 257u);
+            texels[i * 4 + 0] = gamma_custom ? gamma_ramp[i] : id;
+            texels[i * 4 + 1] = gamma_custom ? gamma_ramp[256 + i] : id;
+            texels[i * 4 + 2] = gamma_custom ? gamma_ramp[512 + i] : id;
+            texels[i * 4 + 3] = 0xFFFFu;
+        }
+        [lut replaceRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
+        Track(lut);
+        if (gamma_lut) Retire(gamma_lut);
+        gamma_lut = lut;
+        return true;
+    }
 
     // ---- On-disk shader cache (see namespace shader_cache)
     bool cache_resolved = false;
@@ -907,12 +937,20 @@ struct MetalBackend::Impl {
         MACKY_IF_M4(*this) { [M4().ftable setSamplerState:st.gpuResourceID atIndex:index]; return; }
         [off_encoder setFragmentSamplerState:st atIndex:index];
     }
-    void EncDraw(MTLPrimitiveType prim, NSUInteger start, NSUInteger count) {
-        MACKY_IF_M4(*this) { [M4().render drawPrimitives:prim vertexStart:start vertexCount:count]; return; }
-        [off_encoder drawPrimitives:prim vertexStart:start vertexCount:count];
+    void EncFillMode(MTLTriangleFillMode f) {
+        MACKY_IF_M4(*this) { [M4().render setTriangleFillMode:f]; return; }
+        [off_encoder setTriangleFillMode:f];
+    }
+    void EncDepthBias(float bias, float slope) {
+        MACKY_IF_M4(*this) { [M4().render setDepthBias:bias slopeScale:slope clamp:0.0f]; return; }
+        [off_encoder setDepthBias:bias slopeScale:slope clamp:0.0f];
+    }
+    void EncDraw(MTLPrimitiveType prim, NSUInteger start, NSUInteger count, NSUInteger instances = 1) {
+        MACKY_IF_M4(*this) { [M4().render drawPrimitives:prim vertexStart:start vertexCount:count instanceCount:instances]; return; }
+        [off_encoder drawPrimitives:prim vertexStart:start vertexCount:count instanceCount:instances];
     }
     void EncDrawIndexed(MTLPrimitiveType prim, NSUInteger count, MTLIndexType type, id<MTLBuffer> ib, NSUInteger offset,
-                        NSInteger base_vertex) {
+                        NSInteger base_vertex, NSUInteger instances = 1) {
         MACKY_IF_M4(*this) {
             const NSUInteger isz = type == MTLIndexTypeUInt32 ? 4u : 2u;
             [M4().render drawIndexedPrimitives:prim
@@ -920,7 +958,7 @@ struct MetalBackend::Impl {
                                      indexType:type
                                    indexBuffer:ib.gpuAddress + offset
                              indexBufferLength:count * isz
-                                 instanceCount:1
+                                 instanceCount:instances
                                     baseVertex:base_vertex
                                   baseInstance:0];
             return;
@@ -930,7 +968,7 @@ struct MetalBackend::Impl {
                                  indexType:type
                                indexBuffer:ib
                          indexBufferOffset:offset
-                             instanceCount:1
+                             instanceCount:instances
                                 baseVertex:base_vertex
                               baseInstance:0];
     }
@@ -1845,6 +1883,7 @@ void MetalBackend::Shutdown() {
         impl_->present_layer = nil;
         impl_->present_pipeline = nil;
         impl_->present_nearest = impl_->present_linear = nil;
+        impl_->gamma_lut = nil;
         for (auto& st : impl_->clear_depth_states) st = nil;
         impl_->targets.clear();
         impl_->depth_stencils.clear();
@@ -2127,6 +2166,25 @@ struct FFVertexUniformsCpu {
     uint32_t fog_mode[4];  // enable, table mode, vertex mode, range fog
     float clip[6][4];      // object space
     uint32_t clip_enable[4];
+    uint32_t tc_index[8];  // input set per output texcoord
+};
+
+struct FFTexCoordGenCpu {
+    float m[16];
+    uint32_t cfg[4]; // gen, D3DTTFF flags, input components, -
+};
+
+struct FFTexGenUniformsCpu {
+    float normal_matrix[16];
+    uint32_t flags[4]; // normalize normals, local viewer
+    FFTexCoordGenCpu tc[kGpuMaxTexCoords];
+};
+
+struct FFBlendUniformsCpu {
+    float world_view[4][16];
+    float normal_matrix[4][16];
+    float proj[16];
+    uint32_t count[4];
 };
 
 struct FFLightCpu {
@@ -2149,14 +2207,16 @@ struct FFLightingCpu {
 struct FFStageCpu {
     uint32_t color[4];
     uint32_t alpha[4];
-    uint32_t misc[4];
+    uint32_t misc[4];   // result arg, has texture, projected, -
+    float bump[4];      // BUMPENVMAT00, 01, 10, 11
+    float bump_l[4];    // BUMPENVLSCALE, BUMPENVLOFFSET
 };
 
 struct FFFragmentUniformsCpu {
-    FFStageCpu stages[4];
+    FFStageCpu stages[kGpuMaxStages];
     float tfactor[4];
     uint32_t alpha_test[4];
-    uint32_t misc[4]; // specular add, point sprite
+    uint32_t misc[4]; // specular add, point sprite, sRGB write
     float fog_color[4];
     float fog_params[4];   // start, end, density, -
     uint32_t fog_mode[4];  // enable, table mode, w-fog, -
@@ -2167,13 +2227,16 @@ struct ClearUniformsCpu {
     float depth[4];
 };
 
-static_assert(sizeof(FFVertexUniformsCpu) == 352, "FFVertexUniforms layout");
-static_assert(sizeof(FFFragmentUniformsCpu) == 288, "FFFragmentUniforms layout");
+static_assert(sizeof(FFVertexUniformsCpu) == 384, "FFVertexUniforms layout");
+static_assert(sizeof(FFFragmentUniformsCpu) == 80 * kGpuMaxStages + 96, "FFFragmentUniforms layout");
+static_assert(sizeof(FFTexGenUniformsCpu) == 80 + 80 * kGpuMaxTexCoords, "FFTexGenUniforms layout");
+static_assert(sizeof(FFBlendUniformsCpu) == 9 * 64 + 16, "FFBlendUniforms layout");
 static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
 
 // ff_vertex function constants past the attribute slots (basic.metal).
-constexpr uint32_t kFfConstPoints = 9, kFfConstLighting = 10, kFfConstCount = 11;
-static_assert(kGpuAttrCount == kFfConstPoints, "ff_vertex constants 0..8 are the attribute slots");
+constexpr uint32_t kFfConstPoints = 14, kFfConstLighting = 15, kFfConstTexGen = 16, kFfConstVertexBlend = 17,
+                   kFfConstCount = 18;
+static_assert(kGpuAttrCount == kFfConstPoints, "ff_vertex constants 0..13 are the attribute slots");
 
 // Row-major D3D 4x4: out = a * b.
 void Mul4(const float* a, const float* b, float* out) {
@@ -2506,6 +2569,8 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
         m.EncDepthStencil(m.clear_depth_states[((flags & 2u) ? 1 : 0) | ((flags & 4u) ? 2 : 0)]);
         m.EncStencilRef(sc);
         m.EncCull(MTLCullModeNone);
+        m.EncFillMode(MTLTriangleFillModeFill); // a wireframe / biased draw may have set them on this encoder
+        m.EncDepthBias(0.0f, 0.0f);
         m.EncViewport((MTLViewport){0.0, 0.0, static_cast<double>(w), static_cast<double>(h), 0.0, 1.0});
         ClearUniformsCpu u{{c.r, c.g, c.b, c.a}, {zc, 0.0f, 0.0f, 0.0f}};
         if (!m.EncFragmentBytes(&u, sizeof(u), 0)) return;
@@ -2622,12 +2687,21 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         auto it = m.shaders.find(d.pixel_shader);
         if (it == m.shaders.end() || it->second.failed || it->second.info.stage != ShaderStage::Pixel) return false;
         psh = &it->second;
-        // The fixed-function vertex stage writes tex0..tex3 only.
-        if (!vsh && (psh->info.texcoord_mask & ~0xFu)) return false;
+        // The fixed-function vertex stage writes tex0..tex7.
+        if (!vsh && (psh->info.texcoord_mask & ~0xFFu)) return false;
     }
     if (vsh && d.pretransformed) return false; // POSITIONT skips the vertex shader: the caller drops it
     // Fixed-function lighting: untransformed vertices through the fixed-function vertex stage only.
     const bool lit = !vsh && !d.pretransformed && d.lighting_enabled;
+    // Vertex blending (D3DRS_VERTEXBLEND 1..3 weights) and texgen / texture transforms: the
+    // fixed-function vertex stage only (texgen needs camera space: not for POSITIONT).
+    const bool vblend = !vsh && !d.pretransformed && d.vertex_blend >= 1u && d.vertex_blend <= 3u;
+    bool texgen = false;
+    if (!vsh) {
+        for (const GpuTexCoordGen& tc : d.texcoords) {
+            if ((tc.gen != 0u && tc.gen <= 4u && !d.pretransformed) || (tc.transform & 0xFFu) != 0u) texgen = true;
+        }
+    }
 
     const GpuVertexAttribute& pos = d.attrs[kGpuAttrPosition];
     if (!vsh && pos.format == GpuVertexFormat::Invalid) return false;
@@ -2705,6 +2779,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             }
             if (d.primitive == GpuPrimitive::Points) bits |= 1u << kFfConstPoints;
             if (lit) bits |= 1u << kFfConstLighting;
+            if (texgen) bits |= 1u << kFfConstTexGen;
+            if (vblend) bits |= 1u << kFfConstVertexBlend;
             key.ff_bits = bits;
             for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
                 const GpuVertexAttribute& a = d.attrs[slot];
@@ -2724,6 +2800,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             if (!stream_used[s]) continue;
             key.stream_mask |= 1u << s;
             key.strides[s] = d.streams[s].stride;
+            key.step_rates[s] = d.streams[s].stride ? d.streams[s].instance_step_rate : 0u;
         }
 
         uint32_t src = d.src_blend, dst = d.dst_blend, src_a = d.src_blend_alpha, dst_a = d.dst_blend_alpha;
@@ -2780,6 +2857,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     vd.layouts[s].stepFunction = MTLVertexStepFunctionConstant;
                     vd.layouts[s].stepRate = 0;
                     vd.layouts[s].stride = 16;
+                } else if (key.step_rates[s]) {
+                    // SetStreamSourceFreq(D3DSTREAMSOURCE_INSTANCEDATA | n): one element per n instances.
+                    vd.layouts[s].stepFunction = MTLVertexStepFunctionPerInstance;
+                    vd.layouts[s].stepRate = key.step_rates[s];
+                    vd.layouts[s].stride = key.strides[s];
                 } else {
                     vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
                     vd.layouts[s].stride = key.strides[s];
@@ -2966,6 +3048,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         m.EncWinding(MTLWindingClockwise);
         // D3DCULL_CW (2) culls clockwise (front in Metal's winding), D3DCULL_CCW (3) counter-clockwise.
         m.EncCull(d.cull == 2 ? MTLCullModeFront : (d.cull == 3 ? MTLCullModeBack : MTLCullModeNone));
+        // D3DRS_FILLMODE WIREFRAME; D3DRS_DEPTHBIAS (z units -> Metal's units of the minimum
+        // resolvable depth: x 2^24, the r of a 24-bit depth buffer) and SLOPESCALEDEPTHBIAS (same scale).
+        m.EncFillMode(d.wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill);
+        m.EncDepthBias(d.depth_bias * 16777216.0f, d.slope_scale_depth_bias);
 
         double vx = d.viewport[0], vy = d.viewport[1], vw = d.viewport[2], vh = d.viewport[3];
         double vzn = d.viewport[4], vzf = d.viewport[5];
@@ -3018,7 +3104,52 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                                     w[3] * d.clip_planes[p][3];
                 }
             }
+            for (uint32_t t = 0; t < kGpuMaxTexCoords; ++t) vu.tc_index[t] = d.texcoords[t].index & 7u;
             if (!m.EncVertexBytes(&vu, sizeof(vu), 20)) return false;
+            if (texgen) {
+                id<MTLBuffer> tbuf = nil;
+                NSUInteger toff = 0;
+                auto* tg = static_cast<FFTexGenUniformsCpu*>(m.Upload(sizeof(FFTexGenUniformsCpu), &tbuf, &toff));
+                if (!tg) return false;
+                std::memset(tg, 0, sizeof(*tg));
+                NormalMatrix(vu.world_view, tg->normal_matrix);
+                tg->flags[0] = d.normalize_normals ? 1u : 0u;
+                tg->flags[1] = d.local_viewer ? 1u : 0u;
+                for (uint32_t t = 0; t < kGpuMaxTexCoords; ++t) {
+                    const GpuTexCoordGen& in = d.texcoords[t];
+                    FFTexCoordGenCpu& out = tg->tc[t];
+                    std::memcpy(out.m, in.matrix, sizeof(out.m));
+                    out.cfg[0] = in.gen <= 4u ? in.gen : 0u;
+                    const uint32_t count = in.transform & 0xFFu;
+                    out.cfg[1] = count <= 4u ? in.transform & 0x1FFu : 0u;
+                    // Components of the input set (D3D9 pads the rest with 1, 0 before the matrix).
+                    uint32_t dims = 4;
+                    switch (d.attrs[kGpuAttrTex0 + (in.index & 7u)].format) {
+                        case GpuVertexFormat::Float1: dims = 1; break;
+                        case GpuVertexFormat::Float2: case GpuVertexFormat::Short2N: case GpuVertexFormat::UShort2N:
+                        case GpuVertexFormat::Half2: dims = 2; break;
+                        case GpuVertexFormat::Float3: dims = 3; break;
+                        default: dims = 4; break;
+                    }
+                    out.cfg[2] = dims;
+                }
+                m.EncVertexBuffer(tbuf, toff, 22);
+            }
+            if (vblend) {
+                id<MTLBuffer> bbuf = nil;
+                NSUInteger boff = 0;
+                auto* bl = static_cast<FFBlendUniformsCpu*>(m.Upload(sizeof(FFBlendUniformsCpu), &bbuf, &boff));
+                if (!bl) return false;
+                std::memset(bl, 0, sizeof(*bl));
+                const uint32_t n = d.vertex_blend + 1u;
+                for (uint32_t i = 0; i < n; ++i) {
+                    Mul4(i == 0 ? d.world : d.world_blend[i - 1], d.view, bl->world_view[i]);
+                    NormalMatrix(bl->world_view[i], bl->normal_matrix[i]);
+                }
+                std::memcpy(bl->proj, d.proj, sizeof(bl->proj));
+                bl->count[0] = n;
+                m.EncVertexBuffer(bbuf, boff, 23);
+            }
             if (lit) {
                 id<MTLBuffer> lbuf = nil;
                 NSUInteger loff = 0;
@@ -3078,6 +3209,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             misc.alpha_test[0] = d.alpha_test ? 1u : 0u;
             misc.alpha_test[1] = d.alpha_func;
             misc.alpha_test[2] = d.alpha_ref & 0xFFu;
+            misc.alpha_test[3] = d.srgb_write ? 1u : 0u; // D3DRS_SRGBWRITEENABLE
             StoreRgba(misc.fog_color, d.fog_color);
             misc.fog_params[0] = d.fog_start; misc.fog_params[1] = d.fog_end; misc.fog_params[2] = d.fog_density;
             misc.fog_mode[0] = d.fog_enable ? 1u : 0u;
@@ -3103,8 +3235,12 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 fu.stages[s].alpha[0] = st.alpha_op; fu.stages[s].alpha[1] = st.alpha_arg1;
                 fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
                 fu.stages[s].misc[0] = st.result_arg;
-                fu.stages[s].misc[1] = st.texcoord_index;
-                fu.stages[s].misc[2] = st.texture ? 1u : 0u;
+                fu.stages[s].misc[1] = st.texture ? 1u : 0u;
+                const uint32_t tt = d.texcoords[s].transform;
+                fu.stages[s].misc[2] = ((tt & 0x100u) && (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u) ? 1u : 0u;
+                std::memcpy(fu.stages[s].bump, st.bump_mat, sizeof(fu.stages[s].bump));
+                fu.stages[s].bump_l[0] = st.bump_lscale;
+                fu.stages[s].bump_l[1] = st.bump_loffset;
             }
             StoreRgba(fu.tfactor, d.texture_factor);
             fu.alpha_test[0] = d.alpha_test ? 1u : 0u;
@@ -3113,6 +3249,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             fu.alpha_test[3] = stage_count;
             fu.misc[0] = d.specular_enabled ? 1u : 0u;
             fu.misc[1] = (d.primitive == GpuPrimitive::Points && d.point_sprite_enable) ? 1u : 0u;
+            fu.misc[2] = d.srgb_write ? 1u : 0u;
             StoreRgba(fu.fog_color, d.fog_color);
             fu.fog_params[0] = d.fog_start; fu.fog_params[1] = d.fog_end; fu.fog_params[2] = d.fog_density;
             fu.fog_mode[0] = d.fog_enable ? 1u : 0u;
@@ -3129,10 +3266,12 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         }
 
         const MTLPrimitiveType prim = ToMtlPrimitive(d.primitive);
+        const NSUInteger instances = std::max<uint32_t>(d.instance_count, 1u);
         if (d.indexed) {
-            m.EncDrawIndexed(prim, d.count, d.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, index_buf, index_off, d.base_vertex);
+            m.EncDrawIndexed(prim, d.count, d.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, index_buf, index_off, d.base_vertex,
+                             instances);
         } else {
-            m.EncDraw(prim, d.vertex_start, d.count);
+            m.EncDraw(prim, d.vertex_start, d.count, instances);
         }
     }
     return true;
@@ -3521,6 +3660,7 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
     @autoreleasepool {
         m.ResolvePending(rt_handle); // a clear with no draw after it still shows
         m.EndOffscreenEncoder();
+        if (!m.gamma_lut && !m.RebuildGammaLut()) return false;
         id<CAMetalDrawable> drawable = [m.present_layer nextDrawable];
         if (!drawable) return false;
         const GpuRenderTarget& rt = it->second;
@@ -3538,6 +3678,7 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
             if (!enc) return false;
             [enc setRenderPipelineState:m.present_pipeline];
             [m.M4().ftable setTexture:rt.color.gpuResourceID atIndex:0];
+            [m.M4().ftable setTexture:m.gamma_lut.gpuResourceID atIndex:1];
             [m.M4().ftable setSamplerState:(scaled_m4 ? m.present_linear : m.present_nearest).gpuResourceID atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
@@ -3555,6 +3696,7 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         [enc setRenderPipelineState:m.present_pipeline];
         [enc setFragmentTexture:rt.color atIndex:0];
+        [enc setFragmentTexture:m.gamma_lut atIndex:1];
         const bool scaled = dst.width != rt.width || dst.height != rt.height; // Retina / resized window
         [enc setFragmentSamplerState:scaled ? m.present_linear : m.present_nearest atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -3564,6 +3706,18 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         m.Commit(false);
     }
     return true;
+}
+
+void MetalBackend::SetGammaRamp(const uint16_t* ramp) {
+    if (!impl_ || !impl_->device) return;
+    Impl& m = *impl_;
+    const bool custom = ramp != nullptr;
+    if (custom == m.gamma_custom && (!custom || std::memcmp(m.gamma_ramp, ramp, sizeof(m.gamma_ramp)) == 0) && m.gamma_lut) return;
+    m.gamma_custom = custom;
+    if (custom) std::memcpy(m.gamma_ramp, ramp, sizeof(m.gamma_ramp));
+    @autoreleasepool {
+        m.RebuildGammaLut();
+    }
 }
 
 void MetalBackend::SetShaderCacheDir(const std::string& dir) {

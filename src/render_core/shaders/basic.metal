@@ -45,10 +45,17 @@ constant bool kHasTex0 [[function_constant(3)]];
 constant bool kHasTex1 [[function_constant(4)]];
 constant bool kHasTex2 [[function_constant(5)]];
 constant bool kHasTex3 [[function_constant(6)]];
-constant bool kHasNormal [[function_constant(7)]];
-constant bool kHasPointSize [[function_constant(8)]];
-constant bool kPoints [[function_constant(9)]];   // D3DPT_POINTLIST: writes [[point_size]]
-constant bool kLighting [[function_constant(10)]]; // D3DRS_LIGHTING with untransformed vertices
+constant bool kHasTex4 [[function_constant(7)]];
+constant bool kHasTex5 [[function_constant(8)]];
+constant bool kHasTex6 [[function_constant(9)]];
+constant bool kHasTex7 [[function_constant(10)]];
+constant bool kHasNormal [[function_constant(11)]];
+constant bool kHasPointSize [[function_constant(12)]];
+constant bool kHasBlendWeight [[function_constant(13)]];
+constant bool kPoints [[function_constant(14)]];      // D3DPT_POINTLIST: writes [[point_size]]
+constant bool kLighting [[function_constant(15)]];    // D3DRS_LIGHTING with untransformed vertices
+constant bool kTexGen [[function_constant(16)]];      // some output texcoord has texgen or a texture transform
+constant bool kVertexBlend [[function_constant(17)]]; // D3DRS_VERTEXBLEND 1..3 weights
 
 struct FFVertexIn {
     float4 position [[attribute(0)]];
@@ -58,10 +65,17 @@ struct FFVertexIn {
     float4 tex1 [[attribute(4), function_constant(kHasTex1)]];
     float4 tex2 [[attribute(5), function_constant(kHasTex2)]];
     float4 tex3 [[attribute(6), function_constant(kHasTex3)]];
-    float4 normal [[attribute(7), function_constant(kHasNormal)]];
-    float psize [[attribute(8), function_constant(kHasPointSize)]];
+    float4 tex4 [[attribute(7), function_constant(kHasTex4)]];
+    float4 tex5 [[attribute(8), function_constant(kHasTex5)]];
+    float4 tex6 [[attribute(9), function_constant(kHasTex6)]];
+    float4 tex7 [[attribute(10), function_constant(kHasTex7)]];
+    float4 normal [[attribute(11), function_constant(kHasNormal)]];
+    float psize [[attribute(12), function_constant(kHasPointSize)]];
+    float4 blend_weight [[attribute(13), function_constant(kHasBlendWeight)]];
 };
 
+// tex0..tex7 are the output texcoords (= texture stages), the names a translated pixel shader's
+// MackyPsIn reads as t0..t7.
 struct FFVaryings {
     float4 position [[position]];
     float4 color0;
@@ -70,6 +84,10 @@ struct FFVaryings {
     float4 tex1;
     float4 tex2;
     float4 tex3;
+    float4 tex4;
+    float4 tex5;
+    float4 tex6;
+    float4 tex7;
     float fog;   // vertex fog factor (1 = no fog)
     float fog_w; // clip w: eye-relative depth for w-based table fog
 };
@@ -83,6 +101,10 @@ struct FFVertexOut {
     float4 tex1;
     float4 tex2;
     float4 tex3;
+    float4 tex4;
+    float4 tex5;
+    float4 tex6;
+    float4 tex7;
     float fog;
     float fog_w;
     float point_size [[point_size]];
@@ -96,11 +118,32 @@ struct FFVertexUniforms {
     float4 default_diffuse;
     float4 point;          // size, min, max, scale enable
     float4 point_scale;    // A, B, C, viewport height
-    float4x4 world_view;   // camera space (lighting, point scale, vertex fog)
+    float4x4 world_view;   // camera space (lighting, point scale, vertex fog, texgen)
     float4 fog;            // FOGSTART, FOGEND, FOGDENSITY, -
     uint4 fog_mode;        // fog enable, FOGTABLEMODE, FOGVERTEXMODE, RANGEFOGENABLE
     float4 clip[6];        // user clip planes, already moved from world to object space
     uint4 clip_enable;     // D3DRS_CLIPPLANEENABLE, -, -, -
+    uint4 tc_index[2];     // input set of output texcoords 0..7 (D3DTSS_TEXCOORDINDEX low word)
+};
+
+// One output texcoord with texgen / texture transform (kTexGen).
+struct FFTexCoordGen {
+    float4x4 m;  // D3DTS_TEXTUREn (row-major bytes, row-vector maths)
+    uint4 cfg;   // gen (D3DTSS_TCI_* >> 16), D3DTTFF flags, input components (1..4), -
+};
+
+struct FFTexGenUniforms {
+    float4x4 normal_matrix; // inverse transpose of WORLD * VIEW (upper 3x3)
+    uint4 flags;            // NORMALIZENORMALS, LOCALVIEWER, -, -
+    FFTexCoordGen tc[8];
+};
+
+// Vertex blending (kVertexBlend): camera space per matrix, then the projection.
+struct FFBlendUniforms {
+    float4x4 world_view[4];
+    float4x4 normal_matrix[4];
+    float4x4 proj;
+    uint4 count;            // matrices (2..4), -, -, -
 };
 
 // D3D9 fog factor (1 = no fog) for D3DFOGMODE EXP 1, EXP2 2, LINEAR 3 at depth d ("Fog
@@ -140,9 +183,33 @@ static float4 ff_material_color(uint source, float4 material, float4 c0, float4 
     return material;
 }
 
+// D3DTSS_TCI_* texgen in camera space (Direct3D 9 "Texture Coordinate Processing"; the
+// reflection / sphere-map formulas as DXVK and wined3d compute them). Result: (x, y, z, 1).
+static float4 ff_texgen(uint gen, float3 cam_pos, float3 cam_n, bool local_viewer) {
+    const float3 incident = local_viewer ? normalize(cam_pos) : float3(0.0f, 0.0f, 1.0f);
+    switch (gen) {
+        case 1: return float4(cam_n, 1.0f);   // CAMERASPACENORMAL
+        case 2: return float4(cam_pos, 1.0f); // CAMERASPACEPOSITION
+        case 3: return float4(reflect(incident, cam_n), 1.0f); // CAMERASPACEREFLECTIONVECTOR
+        case 4: {                             // SPHEREMAP
+            const float3 r = reflect(incident, cam_n);
+            const float m = 2.0f * length(float3(r.x, r.y, r.z + 1.0f));
+            return m != 0.0f ? float4(r.x / m + 0.5f, r.y / m + 0.5f, 0.0f, 1.0f) : float4(0.5f, 0.5f, 0.0f, 1.0f);
+        }
+        default: return float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+}
+
 vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUniforms& u [[buffer(20)]],
-                             constant FFLighting& lit [[buffer(21), function_constant(kLighting)]]) {
+                             constant FFLighting& lit [[buffer(21), function_constant(kLighting)]],
+                             constant FFTexGenUniforms& tg [[buffer(22), function_constant(kTexGen)]],
+                             constant FFBlendUniforms& vb [[buffer(23), function_constant(kVertexBlend)]]) {
     FFVertexOut o;
+    // Camera-space position and normal (untransformed vertices): lighting, point scale, vertex
+    // fog and texgen read them. Vertex blending computes them as the weighted sum over WORLD..
+    // WORLD3 ("Geometry Blending", Direct3D 9): the last weight is 1 - the others.
+    float3 cam_pos = float3(0.0f), cam_n = float3(0.0f);
+    const float4 obj_pos = float4(in.position.xyz, 1.0f);
     if (kPretransformed) {
         // POSITIONT: screen pixels with D3D9 centres on integers (Metal: +0.5), z as given,
         // perspective from RHW. The bridge sets a full-target viewport with depth 0..1.
@@ -152,7 +219,29 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
                                   1.0f - (in.position.y + 0.5f) * u.target_size.w * 2.0f);
         o.position = float4(ndc * w, in.position.z * w, w);
     } else {
-        float4 p = u.wvp * float4(in.position.xyz, 1.0f);
+        float4 p;
+        if (kVertexBlend) {
+            const float4 bw = kHasBlendWeight ? in.blend_weight : float4(0.0f);
+            const uint n = clamp(vb.count.x, 2u, 4u);
+            float rest = 1.0f;
+            float4 cp = float4(0.0f);
+            float3 cn = float3(0.0f);
+            const float3 nin = kHasNormal ? in.normal.xyz : float3(0.0f);
+            for (uint i = 0; i < n; ++i) {
+                float w = rest;
+                if (i + 1u < n) { w = bw[i]; rest -= w; }
+                cp += w * (vb.world_view[i] * obj_pos);
+                cn += w * (vb.normal_matrix[i] * float4(nin, 0.0f)).xyz;
+            }
+            cam_pos = cp.xyz;
+            cam_n = cn;
+            p = vb.proj * float4(cp.xyz, 1.0f);
+        } else {
+            p = u.wvp * obj_pos;
+            if (kLighting || kPoints || kTexGen || u.fog_mode.x != 0u) cam_pos = (u.world_view * obj_pos).xyz;
+            if (kHasNormal && kLighting) cam_n = (lit.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz;
+            else if (kHasNormal && kTexGen) cam_n = (tg.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz;
+        }
         // Half-pixel: D3D9 samples pixel centres at integer window coordinates.
         p.x += p.w * u.viewport_size.z;
         p.y -= p.w * u.viewport_size.w;
@@ -169,8 +258,8 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         const float4 ms = ff_material_color(lit.sources.y, lit.mat_specular, c0, c1);
         const float4 ma = ff_material_color(lit.sources.z, lit.mat_ambient, c0, c1);
         const float4 me = ff_material_color(lit.sources.w, lit.mat_emissive, c0, c1);
-        const float3 vp = (u.world_view * float4(in.position.xyz, 1.0f)).xyz;
-        float3 n = kHasNormal ? (lit.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz : float3(0.0f);
+        const float3 vp = cam_pos;
+        float3 n = cam_n;
         if (lit.flags.w != 0u && kHasNormal) n = normalize(n);
         // LOCALVIEWER: towards the camera at the origin; otherwise an infinite viewer on -z
         // (the limit of the local direction; D3D9 camera space looks down +z).
@@ -210,10 +299,44 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         o.color0 = float4(saturate(rgb), md.a);
         o.color1 = float4(saturate(ms.rgb * spe), kHasColor1 ? in.color1.a : 1.0f);
     }
-    o.tex0 = kHasTex0 ? in.tex0 : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    o.tex1 = kHasTex1 ? in.tex1 : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    o.tex2 = kHasTex2 ? in.tex2 : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    o.tex3 = kHasTex3 ? in.tex3 : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    // Output texcoord n = input set TEXCOORDINDEX(n) (absent sets read (0, 0, 0, 1)), or its
+    // D3DTSS_TCI_* texgen, then D3DTS_TEXTUREn when D3DTSS_TEXTURETRANSFORMFLAGS is on.
+    const float4 none = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 sets[8] = {kHasTex0 ? in.tex0 : none, kHasTex1 ? in.tex1 : none, kHasTex2 ? in.tex2 : none,
+                      kHasTex3 ? in.tex3 : none, kHasTex4 ? in.tex4 : none, kHasTex5 ? in.tex5 : none,
+                      kHasTex6 ? in.tex6 : none, kHasTex7 ? in.tex7 : none};
+    float4 outs[8];
+    for (uint t = 0; t < 8u; ++t) {
+        const uint idx = u.tc_index[t >> 2u][t & 3u] & 7u;
+        float4 c = sets[idx];
+        if (kTexGen) {
+            const FFTexCoordGen g = tg.tc[t];
+            const uint gen = g.cfg.x;
+            uint dims = clamp(g.cfg.z, 1u, 4u);
+            if (gen != 0u && !kPretransformed) {
+                float3 n = cam_n;
+                if (tg.flags.x != 0u && kHasNormal && gen != 2u) n = normalize(n);
+                c = ff_texgen(gen, cam_pos, n, tg.flags.y != 0u);
+                dims = 3u;
+            }
+            const uint count = g.cfg.y & 0xFFu;
+            if (count != 0u) {
+                // D3D9 pads an n-component input with 1 then 0 before the matrix (a 2D set is
+                // (u, v, 1, 0): _31 / _32 translate it), and with D3DTTFF_PROJECTED divides by
+                // output component COUNT-1 per pixel: it goes to w.
+                float4 v = c;
+                if (dims == 1u) v = float4(c.x, 1.0f, 0.0f, 0.0f);
+                else if (dims == 2u) v = float4(c.xy, 1.0f, 0.0f);
+                else if (dims == 3u) v = float4(c.xyz, 1.0f);
+                float4 r = g.m * v;
+                if ((g.cfg.y & 0x100u) != 0u) r.w = r[min(count, 4u) - 1u];
+                c = r;
+            }
+        }
+        outs[t] = c;
+    }
+    o.tex0 = outs[0]; o.tex1 = outs[1]; o.tex2 = outs[2]; o.tex3 = outs[3];
+    o.tex4 = outs[4]; o.tex5 = outs[5]; o.tex6 = outs[6]; o.tex7 = outs[7];
     o.point_size = 1.0f;
     if (kPoints) {
         // D3D9 point size: PSIZE or D3DRS_POINTSIZE; with POINTSCALEENABLE (untransformed only)
@@ -221,7 +344,7 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         // to [POINTSIZE_MIN, POINTSIZE_MAX].
         float size = kHasPointSize ? in.psize : u.point.x;
         if (u.point.w != 0.0f && !kPretransformed) {
-            const float de = length((u.world_view * float4(in.position.xyz, 1.0f)).xyz);
+            const float de = length(cam_pos);
             size = u.point_scale.w * size * sqrt(1.0f / (u.point_scale.x + u.point_scale.y * de + u.point_scale.z * de * de));
         }
         o.point_size = clamp(size, u.point.y, u.point.z);
@@ -234,8 +357,7 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         if (kPretransformed || u.fog_mode.z == 0u) {
             o.fog = o.color1.w;
         } else {
-            const float3 eye = (u.world_view * float4(in.position.xyz, 1.0f)).xyz;
-            o.fog = ff_fog_factor(u.fog_mode.z, u.fog_mode.w != 0u ? length(eye) : eye.z, u.fog);
+            o.fog = ff_fog_factor(u.fog_mode.z, u.fog_mode.w != 0u ? length(cam_pos) : cam_pos.z, u.fog);
         }
     }
     o.fog_w = o.position.w;
@@ -243,22 +365,24 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
     // SetClipPlane); POSITIONT vertices are not clipped. Disabled planes keep everything.
     for (uint p = 0; p < 6u; ++p) {
         o.clip_distance[p] = (!kPretransformed && ((u.clip_enable.x >> p) & 1u) != 0u)
-                                 ? dot(u.clip[p], float4(in.position.xyz, 1.0f)) : 1.0f;
+                                 ? dot(u.clip[p], obj_pos) : 1.0f;
     }
     return o;
 }
 
 struct FFStage {
-    uint4 color; // op, arg1, arg2, arg0
-    uint4 alpha; // op, arg1, arg2, arg0
-    uint4 misc;  // result_arg, texcoord_index, has_texture, -
+    uint4 color;  // op, arg1, arg2, arg0
+    uint4 alpha;  // op, arg1, arg2, arg0
+    uint4 misc;   // result_arg, has_texture, D3DTTFF_PROJECTED (divide by w), -
+    float4 bump;  // D3DTSS_BUMPENVMAT00, 01, 10, 11
+    float4 bump_l; // D3DTSS_BUMPENVLSCALE, BUMPENVLOFFSET, -, -
 };
 
 struct FFFragmentUniforms {
-    FFStage stages[4];
+    FFStage stages[8];
     float4 tfactor;
     uint4 alpha_test; // enable, func, ref, stage_count
-    uint4 misc;       // specular add (D3DRS_SPECULARENABLE), point sprite (texcoords = point coord), -, -
+    uint4 misc;       // specular add (D3DRS_SPECULARENABLE), point sprite (texcoords = point coord), SRGBWRITEENABLE, -
     float4 fog_color; // D3DRS_FOGCOLOR rgb
     float4 fog_params; // FOGSTART, FOGEND, FOGDENSITY, -
     uint4 fog_mode;   // enable, FOGTABLEMODE, w-fog (depth = clip w, else z), -
@@ -280,6 +404,10 @@ static float4 ff_arg(uint arg, float4 diffuse, float4 specular, float4 current, 
     return v;
 }
 
+// D3DTEXTUREOP (d3d9types.h). PREMODULATE returns Arg1 here; the next stage multiplies Current by
+// its texture (SwiftShader's / wined3d's reading of "modulate with the next texture stage").
+// BUMPENVMAP / BUMPENVMAPLUMINANCE produce no colour (Current passes): they perturb the next
+// stage's texcoords (ff_fragment).
 static float4 ff_op(uint op, float4 a1, float4 a2, float4 a0, float4 diffuse, float4 tex, float4 tfactor, float4 current) {
     switch (op) {
         case 2: return a1;                                   // SELECTARG1
@@ -297,6 +425,12 @@ static float4 ff_op(uint op, float4 a1, float4 a2, float4 a0, float4 diffuse, fl
         case 14: return mix(a2, a1, tfactor.w);              // BLENDFACTORALPHA
         case 15: return a1 + a2 * (1.0f - tex.w);            // BLENDTEXTUREALPHAPM
         case 16: return mix(a2, a1, current.w);              // BLENDCURRENTALPHA
+        case 17: return a1;                                  // PREMODULATE (see above)
+        case 18: return float4(a1.xyz + a1.w * a2.xyz, a1.w);            // MODULATEALPHA_ADDCOLOR
+        case 19: return float4(a1.xyz * a2.xyz + a1.w, a1.w);            // MODULATECOLOR_ADDALPHA
+        case 20: return float4((1.0f - a1.w) * a2.xyz + a1.xyz, a1.w);   // MODULATEINVALPHA_ADDCOLOR
+        case 21: return float4((1.0f - a1.xyz) * a2.xyz + a1.w, a1.w);   // MODULATEINVCOLOR_ADDALPHA
+        case 22: case 23: return current;                    // BUMPENVMAP / BUMPENVMAPLUMINANCE
         case 24: return float4(saturate(4.0f * dot(a1.xyz - 0.5f, a2.xyz - 0.5f))); // DOTPRODUCT3
         case 25: return a1 * a2 + a0;                        // MULTIPLYADD
         case 26: return a0 * a1 + (1.0f - a0) * a2;          // LERP
@@ -317,14 +451,29 @@ static bool ff_compare(uint func, float a, float ref) {
     }
 }
 
-static float4 ff_texcoord(FFVaryings in, uint index, bool sprite, float2 point_coord) {
-    if (sprite) return float4(point_coord, 0.0f, 1.0f); // D3DRS_POINTSPRITEENABLE: every stage
-    switch (index) {
+static float4 ff_texcoord(FFVaryings in, uint stage) {
+    switch (stage) {
         case 1: return in.tex1;
         case 2: return in.tex2;
         case 3: return in.tex3;
+        case 4: return in.tex4;
+        case 5: return in.tex5;
+        case 6: return in.tex6;
+        case 7: return in.tex7;
         default: return in.tex0;
     }
+}
+
+// Signed bump channel: V8U8 / L6V5U5 / X8L8V8U8 texels are uploaded biased (+128, the bridge's
+// decode), D3D9 SNORM: -128 and -127 are -1.
+static float ff_snorm(float unorm) {
+    return max((round(unorm * 255.0f) - 128.0f) / 127.0f, -1.0f);
+}
+
+// D3DRS_SRGBWRITEENABLE: linear -> sRGB (IEC 61966-2-1).
+static float3 ff_linear_to_srgb(float3 c) {
+    c = saturate(c);
+    return select(1.055f * powr(c, 1.0f / 2.4f) - 0.055f, 12.92f * c, c <= 0.0031308f);
 }
 
 fragment float4 ff_fragment(
@@ -333,22 +482,44 @@ fragment float4 ff_fragment(
     constant FFFragmentUniforms& u [[buffer(20)]],
     texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
     texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]],
+    texture2d<float> t4 [[texture(4)]], texture2d<float> t5 [[texture(5)]],
+    texture2d<float> t6 [[texture(6)]], texture2d<float> t7 [[texture(7)]],
     sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]],
-    sampler s2 [[sampler(2)]], sampler s3 [[sampler(3)]]) {
+    sampler s2 [[sampler(2)]], sampler s3 [[sampler(3)]],
+    sampler s4 [[sampler(4)]], sampler s5 [[sampler(5)]],
+    sampler s6 [[sampler(6)]], sampler s7 [[sampler(7)]]) {
     const float4 diffuse = in.color0, specular = in.color1;
     float4 current = diffuse, temp = float4(0.0f, 0.0f, 0.0f, 1.0f);
-    const uint stage_count = min(u.alpha_test.w, 4u);
+    const uint stage_count = min(u.alpha_test.w, 8u);
+    // Carried from the previous stage: BUMPENVMAP(LUMINANCE) offset / luminance, PREMODULATE.
+    float2 bump_offset = float2(0.0f);
+    float bump_lum = 1.0f;
+    uint prev_op = 1u;
     for (uint stage = 0; stage < stage_count; ++stage) {
         const FFStage st = u.stages[stage];
         float4 tex = float4(1.0f);
-        if (st.misc.z != 0) {
-            const float2 uv = ff_texcoord(in, st.misc.y, u.misc.y != 0u, point_coord).xy;
+        if (st.misc.y != 0) {
+            float2 uv;
+            if (u.misc.y != 0u) {
+                uv = point_coord; // D3DRS_POINTSPRITEENABLE: every stage
+            } else {
+                const float4 tc = ff_texcoord(in, stage);
+                uv = st.misc.z != 0u ? tc.xy / tc.w : tc.xy; // D3DTTFF_PROJECTED
+            }
+            // D3DTOP_BUMPENVMAP on the previous stage: u' = u + M00 du + M10 dv, v' = v + M01 du + M11 dv.
+            if (prev_op == 22u || prev_op == 23u) uv += bump_offset;
             switch (stage) {
                 case 0: tex = t0.sample(s0, uv); break;
                 case 1: tex = t1.sample(s1, uv); break;
                 case 2: tex = t2.sample(s2, uv); break;
-                default: tex = t3.sample(s3, uv); break;
+                case 3: tex = t3.sample(s3, uv); break;
+                case 4: tex = t4.sample(s4, uv); break;
+                case 5: tex = t5.sample(s5, uv); break;
+                case 6: tex = t6.sample(s6, uv); break;
+                default: tex = t7.sample(s7, uv); break;
             }
+            if (prev_op == 23u) tex.rgb *= bump_lum; // BUMPENVMAPLUMINANCE: L modulates this texture
+            if (prev_op == 17u) current = saturate(current * tex); // PREMODULATE on the previous stage
         }
         const float4 c1 = ff_arg(st.color.y, diffuse, specular, current, tex, u.tfactor, temp);
         const float4 c2 = ff_arg(st.color.z, diffuse, specular, current, tex, u.tfactor, temp);
@@ -356,6 +527,11 @@ fragment float4 ff_fragment(
         const float4 a1 = ff_arg(st.alpha.y, diffuse, specular, current, tex, u.tfactor, temp);
         const float4 a2 = ff_arg(st.alpha.z, diffuse, specular, current, tex, u.tfactor, temp);
         const float4 a0 = ff_arg(st.alpha.w, diffuse, specular, current, tex, u.tfactor, temp);
+        if (st.color.x == 22u || st.color.x == 23u) {
+            const float du = ff_snorm(tex.x), dv = ff_snorm(tex.y);
+            bump_offset = float2(st.bump.x * du + st.bump.z * dv, st.bump.y * du + st.bump.w * dv);
+            bump_lum = saturate(tex.z * st.bump_l.x + st.bump_l.y);
+        }
         float4 out;
         out.xyz = ff_op(st.color.x, c1, c2, c0, diffuse, tex, u.tfactor, current).xyz;
         const uint aop = st.alpha.x;
@@ -363,6 +539,7 @@ fragment float4 ff_fragment(
         if (st.color.x == 24u) out.w = out.x;
         out = saturate(out);
         if (st.misc.x == 5u) temp = out; else current = out; // RESULTARG: D3DTA_TEMP / CURRENT
+        prev_op = st.color.x;
     }
     // D3DRS_SPECULARENABLE: the specular colour is added after the texture stages (alpha kept).
     if (u.misc.x != 0u) current.rgb = saturate(current.rgb + specular.rgb);
@@ -376,6 +553,7 @@ fragment float4 ff_fragment(
     if (u.alpha_test.x != 0 && !ff_compare(u.alpha_test.y, round(current.w * 255.0f), float(u.alpha_test.z))) {
         discard_fragment();
     }
+    if (u.misc.z != 0u) current.rgb = ff_linear_to_srgb(current.rgb);
     return current;
 }
 
@@ -426,7 +604,10 @@ vertex PresentVaryings present_vertex(uint vid [[vertex_id]]) {
     return o;
 }
 
+// `gamma`: 256 x 1 RGBA16Unorm, texel i = D3DGAMMARAMP red[i], green[i], blue[i] (SetGammaRamp;
+// identity by default, which maps every 8-bit level onto itself exactly).
 fragment float4 present_fragment(PresentVaryings in [[stage_in]], texture2d<float> src [[texture(0)]],
-                                 sampler smp [[sampler(0)]]) {
-    return float4(src.sample(smp, in.uv).rgb, 1.0f);
+                                 texture2d<float> gamma [[texture(1)]], sampler smp [[sampler(0)]]) {
+    const uint3 i = uint3(round(saturate(src.sample(smp, in.uv).rgb) * 255.0f));
+    return float4(gamma.read(uint2(i.r, 0)).r, gamma.read(uint2(i.g, 0)).g, gamma.read(uint2(i.b, 0)).b, 1.0f);
 }

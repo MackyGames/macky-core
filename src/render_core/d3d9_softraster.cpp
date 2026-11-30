@@ -114,6 +114,22 @@ bool DecodeTexture(const Texture& t, std::vector<uint32_t>& out) {
         case 28: return px(1, [](const uint8_t* p) { return static_cast<uint32_t>(p[0]) << 24; });                   // A8
         case 50: return px(1, [](const uint8_t* p) { return 0xFF000000u | (p[0] * 0x010101u); });                    // L8
         case 51: return px(2, [](const uint8_t* p) { return (static_cast<uint32_t>(p[1]) << 24) | (p[0] * 0x010101u); }); // A8L8
+        // Bump maps (D3DTOP_BUMPENVMAP): signed U, V stored biased (+128) in R, G (the GPU stage
+        // reads them back as D3D9 SNORM), unsigned luminance in B. V8U8: no L (B = 255).
+        case 60: return px(2, [](const uint8_t* p) { // V8U8: U byte 0, V byte 1
+            return 0xFF000000u | (((p[0] + 128u) & 0xFFu) << 16) | (((p[1] + 128u) & 0xFFu) << 8) | 0xFFu;
+        });
+        case 61: return px(2, [&](const uint8_t* p) { // L6V5U5: U bits 0-4, V 5-9 (signed), L 10-15
+            const uint16_t c = u16(p);
+            const int u = static_cast<int>(c & 31u) - ((c & 16u) ? 32 : 0), v = static_cast<int>((c >> 5) & 31u) - ((c & 0x200u) ? 32 : 0);
+            const uint32_t l = (c >> 10) & 63u;
+            const uint32_t u8 = static_cast<uint32_t>(std::clamp(u * 127 / 15, -128, 127) + 128);
+            const uint32_t v8 = static_cast<uint32_t>(std::clamp(v * 127 / 15, -128, 127) + 128);
+            return 0xFF000000u | (u8 << 16) | (v8 << 8) | ((l << 2) | (l >> 4));
+        });
+        case 62: return px(4, [](const uint8_t* p) { // X8L8V8U8: U byte 0, V byte 1, L byte 2
+            return 0xFF000000u | (((p[0] + 128u) & 0xFFu) << 16) | (((p[1] + 128u) & 0xFFu) << 8) | p[2];
+        });
         default: break;
     }
     const bool dxt1 = t.format == FourCC('D', 'X', 'T', '1');
