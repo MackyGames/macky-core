@@ -897,7 +897,16 @@ struct MetalBackend::Impl {
         return addr(st.address_u) | (addr(st.address_v) << 3) | (addr(st.address_w) << 6) | (filt(st.mag_filter) << 9) |
                (filt(st.min_filter) << 12) | (static_cast<uint64_t>(std::min<uint32_t>(st.mip_filter, 2u)) << 15) |
                (max_aniso << 17) | (static_cast<uint64_t>(std::min<uint32_t>(st.max_mip_level, 15u)) << 21) |
-               (static_cast<uint64_t>(border ? BorderColorClass(st.border_color) : 0u) << 25);
+               (static_cast<uint64_t>(border ? BorderColorClass(st.border_color) : 0u) << 25) |
+               (static_cast<uint64_t>(LodBiasFixed(st.lod_bias)) << 27);
+    }
+
+    // D3DSAMP_MIPMAPLODBIAS in the precision Metal keeps (lodBias is S4.6: [-16, 15.999] in 1/64
+    // steps), as 11 unsigned bits: biases Metal cannot tell apart share one sampler state.
+    static uint32_t LodBiasFixed(float bias) {
+        if (!(bias == bias)) bias = 0.0f; // NaN bits from the game: no bias
+        const float q = std::round(std::clamp(bias, -16.0f, 1023.0f / 64.0f) * 64.0f);
+        return static_cast<uint32_t>(static_cast<int32_t>(q) + 1024) & 0x7FFu;
     }
 
     // Metal has three border colours; D3DSAMP_BORDERCOLOR is any ARGB. Closest of the three:
@@ -932,7 +941,10 @@ struct MetalBackend::Impl {
             case 1: sd.borderColor = MTLSamplerBorderColorOpaqueBlack; break;
             default: sd.borderColor = MTLSamplerBorderColorTransparentBlack; break;
         }
-        // D3DSAMP_MIPMAPLODBIAS: MTLSamplerDescriptor has no LOD bias on macOS (pending: bias() in the shaders).
+        // D3DSAMP_MIPMAPLODBIAS: added to the computed LOD before the mip clamp, as in D3D9.
+        if (@available(macOS 26.0, *)) {
+            sd.lodBias = static_cast<float>(static_cast<int32_t>((skey >> 27) & 0x7FFu) - 1024) / 64.0f;
+        }
         id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:sd];
         samplers[skey] = state;
         return state;

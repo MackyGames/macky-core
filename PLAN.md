@@ -21,7 +21,7 @@ Dos condiciones de diseño:
    * **Memoria:** Emulación de `VirtualAlloc` / `VirtualProtect` adaptada al tamaño de página de 16 KB de Apple Silicon.
    * **Entrada y Audio:** Shims mínimos de `dinput8` y `dsound` redirigidos a SDL2 / CoreAudio.
    * **COM:** lo mínimo para que los módulos que lo necesitan (por ejemplo `xbox-bridge` con WebView2) se registren sin que el core dependa de ellos.
-3. **`render_core` (Metal nativo vía `metal-cpp`):**
+3. **`render_core` (Metal nativo: headers C++17 puros, implementación Objective-C++/ARC):**
    * Backend unificado en Metal que implementa la interfaz `IDirect3DDevice9`, y luego las de D3D11 / D3D12 que pidan los juegos analizados.
    * Ver [Estrategia de gráficos](#-estrategia-de-gráficos) y [Shaders](#-shaders-todo-se-traduce-al-instalar).
 4. **`d3d8to9` (Adaptador DirectX 8):**
@@ -121,7 +121,7 @@ Herramientas: Instruments (Metal System Trace, Time Profiler) y la captura de fr
 
 ## 🚀 Plan de Implementación (MVP)
 
-* **Paso 1 (Dispositivo Metal):** Crear un ejecutable de prueba en C++ con `metal-cpp` y `clang++` que inicialice un dispositivo Metal, abra una ventana nativa con SDL2/Cocoa y pinte un triángulo con shaders MSL básicos.
+* **Paso 1 (Dispositivo Metal):** Crear un ejecutable de prueba en C++ en Objective-C++ (headers C++17 puros, implementación ARC) con `clang++` que inicialice un dispositivo Metal, abra una ventana nativa con SDL2/Cocoa y pinte un triángulo con shaders MSL básicos.
 * **Paso 2 (Shims de Win32 y Archivos):** Implementar `CreateFileA`, `ReadFile`, `CloseHandle` con normalización de rutas POSIX y pruebas unitarias.
 * **Paso 3 (Recompilación estática mínima):** recompilar a ARM64 un `.exe` x86 de prueba propio (sin juego), que llame a los shims del Paso 2 como librerías envueltas.
 * **Paso 4 (Librería Estática):** Empaquetar todo como `libmacky_core.a` con cabeceras limpias en `include/` listas para ser consumidas por los repositorios de juegos.

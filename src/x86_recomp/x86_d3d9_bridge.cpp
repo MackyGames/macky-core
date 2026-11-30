@@ -1661,7 +1661,7 @@ void FillSamplerState(GpuSamplerState& st, const std::array<uint32_t, 14>& smp) 
     st.address_u = smp[1]; st.address_v = smp[2]; st.address_w = smp[3];
     st.border_color = smp[4];
     st.mag_filter = smp[5]; st.min_filter = smp[6]; st.mip_filter = smp[7];
-    st.lod_bias = smp[8];
+    std::memcpy(&st.lod_bias, &smp[8], sizeof(float)); // D3DSAMP_MIPMAPLODBIAS: float bits in a DWORD
     st.max_mip_level = smp[9];
     st.max_anisotropy = smp[10];
     st.srgb = smp[11];

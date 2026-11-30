@@ -110,9 +110,9 @@ struct GpuSamplerState {
     uint32_t max_mip_level = 0;                           // D3DSAMP_MAXMIPLEVEL: most detailed level sampled (lodMinClamp)
     uint32_t border_color = 0;                            // D3DSAMP_BORDERCOLOR 0xAARRGGBB (ADDRESS = BORDER)
     uint32_t srgb = 0;                                    // D3DSAMP_SRGBTEXTURE: sampled through an sRGB texture view
-    // D3DSAMP_MIPMAPLODBIAS (float bits). Not applied yet: MTLSamplerDescriptor has no LOD bias on
-    // macOS; it needs a per-sampler bias() in the shaders (pending).
-    uint32_t lod_bias = 0;
+    // D3DSAMP_MIPMAPLODBIAS: the DWORD the game set, reinterpreted as float (D3D9 stores it as
+    // float bits). Applied by MTLSamplerDescriptor.lodBias (macOS 26+, S4.6, [-16, 15.999]).
+    float lod_bias = 0.0f;
 };
 
 // A pixel shader sampler sN: texture and D3DSAMP_* state.

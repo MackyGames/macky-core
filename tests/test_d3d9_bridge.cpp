@@ -1327,6 +1327,121 @@ void TestBackendTextures(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] mipmaps, autogen, cube, volume, border, sRGB and anisotropic samplers on Metal OK.\n";
 }
 
+// ---- Deferred clear and D3DSAMP_MIPMAPLODBIAS on the backend.
+
+// (a) A whole-target Clear with no pass open is kept as a pending load-action clear: the next
+// Draw applies it in its own render pass (background exact + triangle exact), and a
+// ReadRenderTarget with no Draw in between still sees it (the clear is never lost).
+void TestBackendDeferredClear(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 16;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    assert(rt);
+    std::vector<uint32_t> px(W * H);
+    // Something else on the target first, so a lost clear would show.
+    gpu.ClearRenderTarget(rt, 1, 0xFFFFFFFFu, 1.0f, nullptr, 0, 0u, 0);
+    bool ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok && px[0] == 0xFFFFFFFFu && px[W * H - 1] == 0xFFFFFFFFu);
+    // Clear -> ReadRenderTarget (no Draw): the pending clear is resolved before the readback.
+    gpu.ClearRenderTarget(rt, 7, 0xFF203040u, 1.0f, nullptr, 0, 0u, 0);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    for (uint32_t i = 0; i < W * H; ++i) {
+        if (px[i] != 0xFF203040u) std::cerr << "[test_d3d9_bridge] deferred clear (read): px " << i << " 0x" << std::hex << px[i] << std::dec << "\n";
+        assert(px[i] == 0xFF203040u);
+    }
+    // Clear -> Draw -> Read: one triangle over the top-left half, the rest the clear colour.
+    gpu.ClearRenderTarget(rt, 7, 0xFF102030u, 1.0f, nullptr, 0, 0u, 0);
+    const BVtx tri[3] = {{0, 0, 0.5f, 1, 0xFFFF0000u}, {W, 0, 0.5f, 1, 0xFFFF0000u}, {0, H, 0.5f, 1, 0xFFFF0000u}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.pretransformed = true;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+    g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16};
+    g.streams[0].data = tri;
+    g.streams[0].size = sizeof(tri);
+    g.streams[0].stride = sizeof(BVtx);
+    g.stage_count = 1;
+    g.stages[0].color_op = 4; g.stages[0].alpha_op = 2; g.stages[0].alpha_arg1 = 0;
+    g.count = 3;
+    g.cull = 1;
+    g.depth_test = true; g.depth_write = true; g.depth_func = 2; // LESS against the cleared 1.0
+    ok = gpu.Draw(g);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const float cx = x + 0.5f, cy = y + 0.5f; // pixel centre
+            if (cx + cy == static_cast<float>(W)) continue; // on the edge: fill rule, not tested
+            const uint32_t want = (cx + cy < static_cast<float>(W)) ? 0xFFFF0000u : 0xFF102030u;
+            if (px[y * W + x] != want)
+                std::cerr << "[test_d3d9_bridge] deferred clear + draw: (" << x << "," << y << ") 0x" << std::hex << px[y * W + x]
+                          << ", expected 0x" << want << std::dec << "\n";
+            assert(px[y * W + x] == want);
+        }
+    }
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] deferred_clear: Clear -> Draw as loadAction (background + triangle exact), Clear -> ReadRenderTarget on Metal OK.\n";
+}
+
+// (b) D3DSAMP_MIPMAPLODBIAS: an 8x8 texture (levels red / green / blue / white) drawn 1:1 over an
+// 8x8 target samples LOD 0; a positive bias moves the selected level (MIPFILTER POINT). The bias
+// comes as the DWORD the game passes to SetSamplerState, reinterpreted as float like the bridge.
+uint32_t SampleBiased(macky::MetalBackend& gpu, uint64_t tex, uint32_t bias_bits) {
+    struct TVtx { float x, y, z, rhw, u, v; };
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    assert(rt);
+    const TVtx v[6] = {{0, 0, 0.5f, 1, 0, 0}, {W, 0, 0.5f, 1, 1, 0}, {0, H, 0.5f, 1, 0, 1},
+                       {W, 0, 0.5f, 1, 1, 0}, {W, H, 0.5f, 1, 1, 1}, {0, H, 0.5f, 1, 0, 1}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.pretransformed = true;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+    g.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 16};
+    g.streams[0].data = v;
+    g.streams[0].size = sizeof(v);
+    g.streams[0].stride = sizeof(TVtx);
+    g.stage_count = 1;
+    g.stages[0].color_op = 2; g.stages[0].color_arg1 = 2; // SELECTARG1 TEXTURE
+    g.stages[0].alpha_op = 2; g.stages[0].alpha_arg1 = 2;
+    g.stages[0].texture = tex;
+    g.stages[0].mag_filter = g.stages[0].min_filter = 1; // POINT
+    g.stages[0].mip_filter = 1;                          // POINT: nearest level
+    std::memcpy(&g.stages[0].lod_bias, &bias_bits, sizeof(float));
+    g.count = 6;
+    g.cull = 1;
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    std::vector<uint32_t> px(W * H);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read);
+    gpu.DestroyRenderTarget(rt);
+    return px[3 * W + 3];
+}
+
+void TestBackendLodBias(macky::MetalBackend& gpu) {
+    macky::GpuTextureDesc d;
+    d.width = d.height = 8;
+    d.levels = 4;
+    const uint64_t tex = gpu.CreateTexture(d);
+    assert(tex && gpu.TextureLevelCount(tex) == 4);
+    const uint32_t colors[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+    for (uint32_t l = 0; l < 4; ++l) {
+        const uint32_t n = 8u >> l;
+        std::vector<uint32_t> texels(n * n, colors[l]);
+        gpu.UploadTextureLevel(tex, l, 0, texels.data(), n * 4u);
+    }
+    const auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    ExpectSample("LODBIAS 0 (level 0)", SampleBiased(gpu, tex, 0u), colors[0], 0);
+    ExpectSample("LODBIAS +1.0 (level 1)", SampleBiased(gpu, tex, bits(1.0f)), colors[1], 0);
+    ExpectSample("LODBIAS +2.0 (level 2)", SampleBiased(gpu, tex, bits(2.0f)), colors[2], 0);
+    ExpectSample("LODBIAS +8.0 (last level)", SampleBiased(gpu, tex, bits(8.0f)), colors[3], 0);
+    ExpectSample("LODBIAS -1.0 (clamped to level 0)", SampleBiased(gpu, tex, bits(-1.0f)), colors[0], 0);
+    gpu.DestroyTexture2D(tex);
+    std::cout << "[test_d3d9_bridge] lod_bias: D3DSAMP_MIPMAPLODBIAS 0 / +1 / +2 / +8 / -1 select mip 0 / 1 / 2 / 3 / 0 on Metal OK.\n";
+}
+
 // ---- ring_constants_isolation: 16 draws in one command buffer, each with its own VS and PS c0,
 // with 1.5 MB transient streams between them so the ring changes 4 MB blocks mid-frame. Every
 // quad must come out with its own constants (nothing shared, nothing overwritten).
@@ -1963,6 +2078,8 @@ int main(int argc, char** argv) {
             gpu_ok = true;
             TestBackendSharedDepthStencil(gpu);
             TestBackendTextures(gpu);
+            TestBackendDeferredClear(gpu);
+            TestBackendLodBias(gpu);
             TestRingConstantsIsolation(gpu);
             TestPresentToLayer(gpu);
             TestBackendLightingAndPoints(gpu);

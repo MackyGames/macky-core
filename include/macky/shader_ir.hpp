@@ -17,6 +17,11 @@
 namespace macky {
 namespace ir {
 
+// Version of the IR's meaning, hashed first by HashIrProgram: bump it whenever an opcode,
+// operand or declaration changes what it means, so the shader manifest misses instead of
+// matching stale entries (docs/dxmt-metal4-estudio.md, "Versión del IR dentro del hash").
+constexpr uint32_t kIrVersion = 1;
+
 enum class ShaderStage : uint8_t { Vertex, Fragment, Compute };
 
 enum class SamplerDim : uint8_t { Tex2D, TexCube, Tex3D };
@@ -151,6 +156,7 @@ inline void FnvOperand(uint64_t& h, const IrOperand& o) {
 inline uint64_t HashIrProgram(const IrProgram& p) {
     using namespace detail;
     uint64_t h = kFnvOffset;
+    FnvU32(h, kIrVersion); // a change to the IR's meaning invalidates every cached hash
     FnvByte(h, static_cast<uint8_t>(p.stage));
     FnvU32(h, p.source_version);
     FnvU32(h, p.temp_count);

@@ -64,6 +64,8 @@ add_library(macky_core STATIC
     src/render_core/metal_backend.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
+    src/render_core/gpu/gpu_metal4.mm
+    src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/d3d9_softraster.cpp
@@ -98,12 +100,19 @@ set_source_files_properties(
         COMPILE_FLAGS "-fobjc-arc"
 )
 
+set_source_files_properties(
+    src/render_core/gpu/gpu_metal4.mm
+    PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc -mmacosx-version-min=26.0"
+)
+
 add_dependencies(macky_core macky_shaders)
 
 target_include_directories(macky_core
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
     PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
@@ -299,9 +308,36 @@ target_link_libraries(test_dinput8
 
 add_test(NAME dinput8 COMMAND test_dinput8)
 
+add_executable(test_d3d9_to_gpu
+    tests/test_d3d9_to_gpu.cpp
+)
+
+target_include_directories(test_d3d9_to_gpu
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+
+target_link_libraries(test_d3d9_to_gpu
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME d3d9_to_gpu COMMAND test_d3d9_to_gpu)
+
+add_executable(test_gpu_metal4
+    tests/test_gpu_metal4.cpp
+)
+
+target_link_libraries(test_gpu_metal4
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME gpu_metal4 COMMAND test_gpu_metal4)
+
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 

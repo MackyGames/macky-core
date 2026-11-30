@@ -8,7 +8,7 @@ Ports nativos de juegos clásicos de PC para Apple Silicon (macOS ARM64), sin Wi
 
 | Carpeta | Qué es |
 |---|---|
-| `macky-core` | Runtime C++17: shims de Win32 (`kernel32`, `user32`, `dsound`, `dinput`) y DirectX (DDraw, D3D8, D3D9) sobre Metal con `metal-cpp` |
+| `macky-core` | Runtime C++17: shims de Win32 (`kernel32`, `user32`, `dsound`, `dinput`) y DirectX (DDraw, D3D8, D3D9) sobre Metal (headers C++17 puros, implementación Objective-C++/ARC) |
 | `macky-store` | App Swift/SwiftUI: biblioteca, importación de medios y resoluciones |
 | `steam-bridge` | Puente con el cliente Steam de macOS para validar propiedad |
 | `xbox-bridge` | Cuenta de Microsoft y servicios de Xbox para los juegos de Microsoft, incluido el reemplazo de Edge WebView2 sobre WKWebView |

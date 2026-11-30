@@ -9,7 +9,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 *(Todos los P0 completados.)*
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
-- [ ] **Desacoplar `gpu/` de enums D3D9 (Metal 4):** handles de estado neutrales, migrando enums D3D9 fuera de `MetalBackend::Draw` (ver [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md)).
+- [ ] **Migrar `metal_backend.mm` sobre `render_core/gpu/` (Metal 4):** reemplazar `MetalBackend` interno por `GpuDevice`/`GpuCommandList` con interruptor `MACKY_GPU_LEGACY=1` y validación con `d3d9_bench`.
 - [ ] **D3D9 P1 (opcional/restante):** texgen, gamma ramp al presentar y `test_d3d9_gpu_vs_ref`.
 - [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
 
@@ -25,9 +25,13 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-*(Vacío — P0 y P1 de D3D9, stack 2D de DirectDraw, `dinput8` y arnés de medición completos. Siguiente gran hito: migración a `render_core/gpu/` sobre Metal 4 guiada por `d3d9_bench`.)*
+*(Vacío — núcleo `render_core/gpu/` sobre Metal 4 y `d3d9_to_gpu` probados en GPU real. Siguiente: migrar `metal_backend.mm` sobre `GpuDevice`/`GpuCommandList` con interruptor `MACKY_GPU_LEGACY=1`.)*
 
 ## Done
+
+- [x] 2026-11-30: **Núcleo `render_core/gpu/` sobre Metal 4 (`gpu_types.hpp`, `gpu_device.hpp`, `gpu_metal4.mm`, `test_gpu_metal4.cpp`):** `MTL4CommandQueue`, 3 `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTL4Compiler` (`MTLMathModeSafe`), `MTLSharedEvent` timeline, liberación diferida, `lodBias` nativo y `GpuRingBuffer` 4 MB alineado a 256 B. Validado en GPU Apple M4 Pro con `MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`, ASan/UBSan y `ctest` (15/15).
+- [x] 2026-11-30: **Traductor puro `d3d9_to_gpu.{hpp,cpp}` + `test_d3d9_to_gpu.cpp`:** conversión C++17 sin GPU de todos los enums y descriptores D3D9 → `macky::gpu::*` (`ctest` 15/15).
+- [x] 2026-11-30: **Quick wins Metal 4/DXMT:** `D3DSAMP_MIPMAPLODBIAS` conectado a `MTLSamplerDescriptor.lodBias` (macOS 26), `Clear` diferido a `MTLLoadActionClear` cubierto con test GPU, `kIrVersion = 1` en `HashIrProgram`, y `PLAN.md`/`AGENTS.md` actualizados a headers C++17 + Objective-C++/ARC (`ctest` 15/15).
 
 - [x] 2026-11-30: **D3D9 P1 final (MRT 4 RTs + RTs flotantes + Fog & 6 Clip Planes + `MTLMathModeSafe` + Queries reales):** `R16F`/`G16R16F`/`A16B16G16R16F`/`R32F`/`A2R10G10B10` (`BGR10A2Unorm`), 4 RTs simultáneos (`oC0..oC3`, `kTranslatorVersion = 4`), `MTLMathModeSafe` en compilación MSL (`metal_backend.mm` + `shader_aot.mm`), niebla de tabla/vértice, 6 clip planes (`[[clip_distance]]`), queries reales de oclusión (`MTLVisibilityResultModeCounting`) y evento, y caps actualizados (`NumSimultaneousRTs=4`, `MaxUserClipPlanes=6`). Probado en GPU Metal real (`ctest` 13/13); pendiente prueba en `.app` empaquetada.
 - [x] 2026-11-30: **Conexión `DDrawPresenter` ↔ `x86_ddraw.cpp`:** `SetDDrawPresenter` conectando `Flip()`, `Blt`/`BltFast`, `Unlock` y `SetEntries()` (animación de paleta viva P8 sin re-subir píxeles) con `TestDdrawPresenterEndToEnd` en GPU Metal real (`ctest` 13/13).
