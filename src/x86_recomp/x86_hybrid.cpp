@@ -504,6 +504,7 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     heap_free_small_.clear();
     heap_free_large_.clear();
     trampoline_to_func_.clear();
+    tramp_slots_.clear();
     next_synth_tramp_ = kTrampolineBase + 0x10000u;
     text_modified_ = false;
     text_va_start_ = 0;
@@ -568,7 +569,7 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     // Populate IAT slots with synthetic trampoline VAs
     uint32_t next_tramp = kTrampolineBase;
     for (const auto& imp : pe.Imports()) {
-        trampoline_to_func_[next_tramp] = imp.function_name;
+        MapTrampoline(next_tramp, imp.function_name);
         WriteGuestU32(imp.iat_va, next_tramp);
         next_tramp += 4u;
     }
@@ -657,11 +658,37 @@ void X86HybridExecutor::RegisterImportHandler(const std::string& function_name, 
     import_handlers_[function_name] = std::move(handler);
 }
 
+X86HybridExecutor::TrampSlot* X86HybridExecutor::AdoptTrampoline(uint32_t va, uint32_t idx) {
+    auto t = trampoline_to_func_.find(va);
+    if (t == trampoline_to_func_.end()) return nullptr;
+    if (idx == UINT32_MAX) { // unaligned VA (never produced today): no slot, a transient one per call
+        static thread_local TrampSlot scratch;
+        auto h = import_handlers_.find(t->second);
+        scratch = {&t->second, h != import_handlers_.end() ? &*h : nullptr};
+        return &scratch;
+    }
+    if (idx >= tramp_slots_.size()) tramp_slots_.resize(idx + 1u);
+    auto h = import_handlers_.find(t->second);
+    tramp_slots_[idx] = {&t->second, h != import_handlers_.end() ? &*h : nullptr};
+    return &tramp_slots_[idx];
+}
+
+void X86HybridExecutor::MapTrampoline(uint32_t va, const std::string& name) {
+    auto& stored = trampoline_to_func_[va];
+    stored = name;
+    const uint32_t off = va - kTrampolineBase;
+    if (off >= kTrampolineSpan || (off & (kTrampolineStride - 1u)) != 0) return; // map only (AdoptTrampoline)
+    const uint32_t idx = off / kTrampolineStride;
+    if (idx >= tramp_slots_.size()) tramp_slots_.resize(idx + 1u);
+    auto h = import_handlers_.find(name);
+    tramp_slots_[idx] = {&stored, h != import_handlers_.end() ? &*h : nullptr};
+}
+
 uint32_t X86HybridExecutor::RegisterSyntheticTrampoline(const std::string& name, ImportHandler handler) {
     const uint32_t va = next_synth_tramp_;
     next_synth_tramp_ += 4u;
     import_handlers_[name] = std::move(handler);
-    trampoline_to_func_[va] = name;
+    MapTrampoline(va, name);
     return va;
 }
 
@@ -1210,6 +1237,22 @@ bool X86HybridExecutor::DispatchWrappedImport(const std::string& func_name, Hybr
     if (it == import_handlers_.end()) {
         return false;
     }
+    return RunImportHandler(*it, func_name, cpu);
+}
+
+bool X86HybridExecutor::DispatchWrappedImport(TrampSlot& slot, HybridCpuState& cpu) {
+    if (!slot.entry) { // handler registered after the trampoline was mapped: resolve once by name
+        auto it = import_handlers_.find(*slot.name);
+        if (it == import_handlers_.end()) return false;
+        slot.entry = &*it;
+    }
+    const TrampSlot local = slot; // `slot` may move if the handler grows tramp_slots_
+    return RunImportHandler(*local.entry, *local.name, cpu);
+}
+
+bool X86HybridExecutor::RunImportHandler(std::pair<const std::string, ImportHandler>& entry, const std::string& func_name,
+                                         HybridCpuState& cpu) {
+    auto* it = &entry;
     if (Profiler().on) ++Profiler().imports[func_name];
     // MACKY_TRACE_IMPORTS_FROM=<step>: every import from that virtual step on, with its thread,
     // call site, first stack words (arguments) and result. Blocked retries print once.
@@ -1808,9 +1851,8 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
     // pointer, IAT value copied to a register): dispatch the import here, like s.import_call,
     // instead of a nested interpreter run for that single step. Same steps, same scheduling.
     if (frame_esp == s.esp && eip - kTrampolineBase < kTrampolineSpan) {
-        auto it = ex.trampoline_to_func_.find(eip);
-        if (it != ex.trampoline_to_func_.end()) {
-            ex.CallTrampolineFromLifted(s, eip, it->second, it->second.c_str(), true);
+        if (TrampSlot* slot = ex.FindTrampoline(eip)) {
+            ex.CallTrampolineFromLifted(s, eip, *slot, slot->name->c_str(), true);
             return;
         }
     }
@@ -1869,16 +1911,17 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
     // The IAT slot decides, as for the interpreter's CALL [IAT]: the game may have patched it.
     uint32_t target = 0;
     ex.ReadGuestU32(iat_va, target);
-    auto it = ex.trampoline_to_func_.find(target);
-    if (it == ex.trampoline_to_func_.end()) {
+    TrampSlot* slot = ex.FindTrampoline(target);
+    if (!slot) {
         LiftedInterpHook(s, target, s.esp); // guest code (patched slot, delay-load stub)
         return;
     }
-    ex.CallTrampolineFromLifted(s, target, it->second, name, false);
+    ex.CallTrampolineFromLifted(s, target, *slot, name, false);
 }
 
-void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, const std::string& import,
+void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, TrampSlot slot,
                                                  const char* name, bool as_interp_step) {
+    const std::string& import = *slot.name;
     X86HybridExecutor& ex = *this;
     const LiftedFrame frame = ex.lifted_frames_.back();
     HybridCpuState& cpu = *frame.cpu;
@@ -1898,7 +1941,7 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
         if (!ex.Pop32(cpu, ret_va)) fail(std::string("s.import_call: bad stack for ") + name);
         ex.import_return_va_ = ret_va;
         cpu.eip = target;
-        if (!ex.DispatchWrappedImport(import, cpu)) fail("Unsupported wrapped import: " + import);
+        if (!ex.DispatchWrappedImport(slot, cpu)) fail("Unsupported wrapped import: " + import);
         if (!ex.import_retry_requested_) break;
         ex.import_retry_requested_ = false; // blocked: undo the call, let the other threads run
         cpu.regs[4] = esp_before;
@@ -2412,14 +2455,14 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
 
         // Check if jumped to a wrapped IAT trampoline directly (tail-call jmp [iat]). Every
         // trampoline lives in [kTrampolineBase, +kTrampolineSpan): skip the hash elsewhere.
-        auto tramp_it = cpu.eip - kTrampolineBase < kTrampolineSpan ? trampoline_to_func_.find(cpu.eip) : trampoline_to_func_.end();
-        if (tramp_it != trampoline_to_func_.end()) {
+        if (TrampSlot* tramp = FindTrampoline(cpu.eip)) {
+            const std::string* tramp_name = tramp->name;
             uint32_t ret_va = 0;
             current_step_ = step;
             const uint32_t esp_before = cpu.regs[4];
-            if (!Pop32(cpu, ret_va) || (import_return_va_ = ret_va, !DispatchWrappedImport(tramp_it->second, cpu))) {
+            if (!Pop32(cpu, ret_va) || (import_return_va_ = ret_va, !DispatchWrappedImport(*tramp, cpu))) {
                 res.steps_executed = step;
-                res.error = "Failed wrapped import dispatch: " + tramp_it->second;
+                res.error = "Failed wrapped import dispatch: " + *tramp_name;
                 return res;
             }
             if (import_retry_requested_) { // blocked: undo the call, stay on the trampoline
@@ -2427,7 +2470,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 cpu.regs[4] = esp_before;
                 continue; // yield_requested_: the next iteration switches threads
             }
-            record_import(tramp_it->second, cpu.regs[0]);
+            record_import(*tramp_name, cpu.regs[0]);
             if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, ret_va);
             continue;
         }
@@ -5057,14 +5100,14 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 if (m.is_reg) cpu.regs[m.rm_reg] = val; else WriteGuestU32(eff_ea, val);
                 cpu.eip = next_eip;
             } else if (m.reg == 2) { // CALL r/m32
-                auto it = trampoline_to_func_.find(val);
-                if (it != trampoline_to_func_.end()) {
+                if (TrampSlot* tramp = FindTrampoline(val)) {
+                    const std::string* tramp_name = tramp->name;
                     current_step_ = step;
                     const uint32_t esp_before = cpu.regs[4];
                     import_return_va_ = next_eip;
-                    if (!DispatchWrappedImport(it->second, cpu)) {
+                    if (!DispatchWrappedImport(*tramp, cpu)) {
                         res.steps_executed = step;
-                        res.error = "Unsupported wrapped import: " + it->second;
+                        res.error = "Unsupported wrapped import: " + *tramp_name;
                         return res;
                     }
                     if (import_retry_requested_) { // blocked: undo, re-execute this CALL later
@@ -5072,7 +5115,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                         cpu.regs[4] = esp_before;
                         continue; // yield_requested_: the next iteration switches threads
                     }
-                    record_import(it->second, cpu.regs[0]);
+                    record_import(*tramp_name, cpu.regs[0]);
                     if (cpu.eip != kReturnSentinel) FinishImportReturn(cpu, next_eip);
                 } else {
                     Push32(cpu, next_eip);

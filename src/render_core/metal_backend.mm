@@ -229,8 +229,13 @@ public:
         shared_->on_drop = std::move(on_drop);
     }
 
+    // Changes whenever the memory handed out so far may be recycled (Reset / Detach): an
+    // allocation made under the current generation stays intact and readable until it changes.
+    uint64_t Generation() const { return generation_; }
+
     void Reset(id<MTLDevice> device) {
         device_ = device;
+        ++generation_;
         in_use_.clear();
         block_ = nil;
         used_ = 0;
@@ -289,6 +294,7 @@ public:
     // must run only once the GPU is done with them (empty = nothing was used). Metal 4 runs it
     // when the timeline event passes the command buffer's value.
     std::function<void()> Detach() {
+        ++generation_;
         if (in_use_.empty()) return {};
         std::shared_ptr<Shared> shared = shared_;
         std::vector<id<MTLBuffer>> used;
@@ -316,6 +322,7 @@ private:
     std::vector<id<MTLBuffer>> in_use_;
     id<MTLBuffer> block_ = nil;
     size_t used_ = 0;
+    uint64_t generation_ = 1;
 };
 
 // ---- Pipeline cache key: plain bytes (no padding, zero-initialised), compared with memcmp and
@@ -451,6 +458,10 @@ struct MetalBackend::Impl {
     std::unordered_map<uint32_t, id<MTLFunction>> ff_vertex_fns; // function-constant bits -> function
     id<MTLFunction> ff_fragment_fn = nil;
     std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> pipelines;
+    // Draw fast path: consecutive draws usually share the pipeline, so the last key is compared
+    // (memcmp) before hashing it into `pipelines`. Cleared with `pipelines`.
+    PipelineKey last_pipeline_key;
+    id<MTLRenderPipelineState> last_pipeline = nil;
     std::unordered_set<PipelineKey, PipelineKeyHash> failed_pipelines; // logged once, never retried
     std::unordered_map<uint64_t, GpuShaderEntry> shaders; // CreateShader handle (bytecode hash) -> entry
     id<MTLBuffer> zero_stream = nil; // vertex shader inputs no element provides read 0
@@ -862,35 +873,75 @@ struct MetalBackend::Impl {
         MACKY_IF_M4(*this) { return M4().render != nil; }
         return off_encoder != nil;
     }
+    // Shadow of the open encoder's fixed state: a setter whose value the encoder already holds is
+    // skipped (one Objective-C message and driver dirty bit less per draw). Reset whenever an
+    // encoder starts or ends (a new encoder starts from Metal's defaults, so everything is re-sent).
+    struct EncShadow {
+        id<MTLRenderPipelineState> pipeline = nil; // strong: an address reused by a new object never matches
+        id<MTLDepthStencilState> depth = nil;
+        bool has_stencil_ref = false, has_winding = false, has_cull = false, has_viewport = false, has_scissor = false,
+             has_blend = false;
+        uint32_t stencil_ref = 0;
+        MTLWinding winding = MTLWindingClockwise;
+        MTLCullMode cull = MTLCullModeNone;
+        MTLViewport viewport{};
+        MTLScissorRect scissor{};
+        float blend[4]{};
+    } enc_shadow;
+    void ResetEncShadow() { enc_shadow = EncShadow{}; }
+
     void EncPipeline(id<MTLRenderPipelineState> p) {
+        if (enc_shadow.pipeline == p) return;
+        enc_shadow.pipeline = p;
         MACKY_IF_M4(*this) { [M4().render setRenderPipelineState:p]; return; }
         [off_encoder setRenderPipelineState:p];
     }
     void EncDepthStencil(id<MTLDepthStencilState> st) {
+        if (enc_shadow.depth == st) return;
+        enc_shadow.depth = st;
         MACKY_IF_M4(*this) { [M4().render setDepthStencilState:st]; return; }
         [off_encoder setDepthStencilState:st];
     }
     void EncStencilRef(uint32_t v) {
+        if (enc_shadow.has_stencil_ref && enc_shadow.stencil_ref == v) return;
+        enc_shadow.has_stencil_ref = true;
+        enc_shadow.stencil_ref = v;
         MACKY_IF_M4(*this) { [M4().render setStencilReferenceValue:v]; return; }
         [off_encoder setStencilReferenceValue:v];
     }
     void EncWinding(MTLWinding w) {
+        if (enc_shadow.has_winding && enc_shadow.winding == w) return;
+        enc_shadow.has_winding = true;
+        enc_shadow.winding = w;
         MACKY_IF_M4(*this) { [M4().render setFrontFacingWinding:w]; return; }
         [off_encoder setFrontFacingWinding:w];
     }
     void EncCull(MTLCullMode c) {
+        if (enc_shadow.has_cull && enc_shadow.cull == c) return;
+        enc_shadow.has_cull = true;
+        enc_shadow.cull = c;
         MACKY_IF_M4(*this) { [M4().render setCullMode:c]; return; }
         [off_encoder setCullMode:c];
     }
     void EncViewport(MTLViewport v) {
+        if (enc_shadow.has_viewport && std::memcmp(&enc_shadow.viewport, &v, sizeof(v)) == 0) return;
+        enc_shadow.has_viewport = true;
+        enc_shadow.viewport = v;
         MACKY_IF_M4(*this) { [M4().render setViewport:v]; return; }
         [off_encoder setViewport:v];
     }
     void EncScissor(MTLScissorRect r) {
+        if (enc_shadow.has_scissor && std::memcmp(&enc_shadow.scissor, &r, sizeof(r)) == 0) return;
+        enc_shadow.has_scissor = true;
+        enc_shadow.scissor = r;
         MACKY_IF_M4(*this) { [M4().render setScissorRect:r]; return; }
         [off_encoder setScissorRect:r];
     }
     void EncBlendColor(float r, float g, float b, float a) {
+        const float v[4] = {r, g, b, a};
+        if (enc_shadow.has_blend && std::memcmp(enc_shadow.blend, v, sizeof(v)) == 0) return;
+        enc_shadow.has_blend = true;
+        std::memcpy(enc_shadow.blend, v, sizeof(v));
         MACKY_IF_M4(*this) { [M4().render setBlendColorRed:r green:g blue:b alpha:a]; return; }
         [off_encoder setBlendColorRed:r green:g blue:b alpha:a];
     }
@@ -907,12 +958,39 @@ struct MetalBackend::Impl {
         [off_encoder setFragmentBuffer:b offset:offset atIndex:index];
     }
     // set*Bytes does not exist in Metal 4: the bytes go to ring memory of the open command buffer.
+    // Bytes equal to the last upload for the same stage / index under the same ring generation
+    // (same command buffer, memory not recycled) reuse that upload: draws that repeat their
+    // uniforms (misc, fixed-function state, unchanged constants) cost a memcmp, not an allocation
+    // and a copy. The comparison reads the previous upload in place (shared storage).
+    struct BytesUpload {
+        uint64_t generation = 0;
+        const void* cpu = nullptr;
+        uint64_t gpu = 0;
+        size_t len = 0;
+    };
+    static constexpr uint32_t kBytesCacheSlots = 32;
+    BytesUpload vs_bytes_cache[kBytesCacheSlots]{}, fs_bytes_cache[kBytesCacheSlots]{};
+    // GPU address of `len` bytes equal to `p` in ring memory of the open command buffer (0 = out of memory).
+    uint64_t RingBytes(BytesUpload* cache, const void* p, size_t len, uint32_t index) {
+        BytesUpload* c = index < kBytesCacheSlots ? &cache[index] : nullptr;
+        const uint64_t gen = ring.Generation();
+        if (c && c->generation == gen && c->len == len && std::memcmp(c->cpu, p, len) == 0) {
+            EnsureCommands(); // as Upload would (no-op while the command buffer is open)
+            if (ring.Generation() == gen) return c->gpu;
+        }
+        id<MTLBuffer> b = nil;
+        NSUInteger off = 0;
+        if (!Transient(p, len, &b, &off)) return 0;
+        const uint64_t gpu = b.gpuAddress + off;
+        if (c) *c = {ring.Generation(), static_cast<const uint8_t*>(b.contents) + off, gpu, len};
+        return gpu;
+    }
+    bool EncShaderConstants(const TranslatedShader& info, const float* app, bool vertex);
     bool EncVertexBytes(const void* p, size_t len, uint32_t index) {
         MACKY_IF_M4(*this) {
-            id<MTLBuffer> b = nil;
-            NSUInteger off = 0;
-            if (!Transient(p, len, &b, &off)) return false;
-            [M4().vtable setAddress:b.gpuAddress + off atIndex:index];
+            const uint64_t gpu = RingBytes(vs_bytes_cache, p, len, index);
+            if (!gpu) return false;
+            [M4().vtable setAddress:gpu atIndex:index];
             return true;
         }
         [off_encoder setVertexBytes:p length:len atIndex:index];
@@ -920,10 +998,9 @@ struct MetalBackend::Impl {
     }
     bool EncFragmentBytes(const void* p, size_t len, uint32_t index) {
         MACKY_IF_M4(*this) {
-            id<MTLBuffer> b = nil;
-            NSUInteger off = 0;
-            if (!Transient(p, len, &b, &off)) return false;
-            [M4().ftable setAddress:b.gpuAddress + off atIndex:index];
+            const uint64_t gpu = RingBytes(fs_bytes_cache, p, len, index);
+            if (!gpu) return false;
+            [M4().ftable setAddress:gpu atIndex:index];
             return true;
         }
         [off_encoder setFragmentBytes:p length:len atIndex:index];
@@ -974,6 +1051,7 @@ struct MetalBackend::Impl {
     }
 
     void EndOffscreenEncoder() {
+        ResetEncShadow();
         MACKY_IF_M4(*this) {
             if (M4().render) {
                 [M4().render endEncoding];
@@ -1334,6 +1412,7 @@ struct MetalBackend::Impl {
     }
 
     void FinishBeginPass(const uint64_t (&handles)[kGpuMaxRenderTargets], uint64_t dsh) {
+        ResetEncShadow(); // fresh encoder: Metal defaults
         for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) off_targets[i] = handles[i];
         off_ds = dsh;
         pass_has_vis = vis_block != nil && vis_enabled;
@@ -1890,6 +1969,9 @@ void MetalBackend::Shutdown() {
         impl_->buffers.clear();
         impl_->pipelines.clear();
         impl_->failed_pipelines.clear();
+        impl_->last_pipeline = nil;
+        impl_->last_pipeline_key = PipelineKey{};
+        impl_->ResetEncShadow();
         impl_->shaders.clear();
         impl_->zero_stream = nil;
         impl_->depth_states.clear();
@@ -2652,6 +2734,38 @@ void WriteShaderConstants(const TranslatedShader& info, const float* app, float*
     }
 }
 
+} // namespace
+
+// Binds the stage's float constants (kMslVsConstBuffer / kMslPsConstBuffer). Metal 4: built on
+// the stack and passed through RingBytes, so a draw whose constants equal the previous draw's
+// (same stage, same command buffer) reuses that upload. Metal 3 (or a file over 4 KB): written
+// straight into fresh ring memory as before.
+bool MetalBackend::Impl::EncShaderConstants(const TranslatedShader& info, const float* app, bool vertex) {
+    const size_t bytes = ShaderConstantBytes(info);
+    MACKY_IF_M4(*this) {
+        alignas(16) float scratch[256 * 4];
+        if (bytes <= sizeof(scratch)) {
+            WriteShaderConstants(info, app, scratch);
+            const uint32_t index = vertex ? kMslVsConstBuffer : kMslPsConstBuffer;
+            const uint64_t gpu = RingBytes(vertex ? vs_bytes_cache : fs_bytes_cache, scratch, bytes, index);
+            if (!gpu) return false;
+            if (vertex) [M4().vtable setAddress:gpu atIndex:index];
+            else [M4().ftable setAddress:gpu atIndex:index];
+            return true;
+        }
+    }
+    id<MTLBuffer> cbuf = nil;
+    NSUInteger coff = 0;
+    float* consts = static_cast<float*>(Upload(bytes, &cbuf, &coff));
+    if (!consts) return false;
+    WriteShaderConstants(info, app, consts);
+    if (vertex) EncVertexBuffer(cbuf, coff, kMslVsConstBuffer);
+    else EncFragmentBuffer(cbuf, coff, kMslPsConstBuffer);
+    return true;
+}
+
+namespace {
+
 void FillMisc(MslShaderMisc& misc, double vw, double vh, const int32_t* ints, const uint32_t* bools) {
     std::memset(&misc, 0, sizeof(misc));
     misc.viewport[0] = static_cast<float>(vw);
@@ -2842,9 +2956,14 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
 
         // ---- Pipeline (cached by PipelineKey)
         id<MTLRenderPipelineState> pipeline = nil;
-        auto pit = m.pipelines.find(key);
-        if (pit != m.pipelines.end()) {
+        auto pit = m.pipelines.end();
+        if (m.last_pipeline && key == m.last_pipeline_key) {
+            pipeline = m.last_pipeline; // same pipeline as the previous draw: no hash, no lookup
+            ++m.cache_stats.pso_hits;
+        } else if ((pit = m.pipelines.find(key)) != m.pipelines.end()) {
             pipeline = pit->second;
+            m.last_pipeline_key = key;
+            m.last_pipeline = pipeline;
             ++m.cache_stats.pso_hits;
         } else {
             if (m.failed_pipelines.count(key)) return false;
@@ -2961,6 +3080,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 return false;
             }
             m.pipelines[key] = pipeline;
+            m.last_pipeline_key = key;
+            m.last_pipeline = pipeline;
         }
 
         // ---- Depth-stencil state (cached by DepthStencilKey)
@@ -3078,12 +3199,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         m.EncBlendColor(bf.r, bf.g, bf.b, bf.a);
 
         if (vsh) {
-            id<MTLBuffer> cbuf = nil;
-            NSUInteger coff = 0;
-            float* consts = static_cast<float*>(m.Upload(ShaderConstantBytes(vsh->info), &cbuf, &coff));
-            if (!consts) return false;
-            WriteShaderConstants(vsh->info, d.vs_float, consts);
-            m.EncVertexBuffer(cbuf, coff, kMslVsConstBuffer);
+            if (!m.EncShaderConstants(vsh->info, d.vs_float, true)) return false;
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.vs_int, d.vs_bool);
             misc.clip_enable[0] = d.clip_plane_enable & 0x3Fu;
@@ -3204,12 +3320,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         }
 
         if (psh) {
-            id<MTLBuffer> cbuf = nil;
-            NSUInteger coff = 0;
-            float* consts = static_cast<float*>(m.Upload(ShaderConstantBytes(psh->info), &cbuf, &coff));
-            if (!consts) return false;
-            WriteShaderConstants(psh->info, d.ps_float, consts);
-            m.EncFragmentBuffer(cbuf, coff, kMslPsConstBuffer);
+            if (!m.EncShaderConstants(psh->info, d.ps_float, false)) return false;
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.ps_int, d.ps_bool);
             misc.alpha_test[0] = d.alpha_test ? 1u : 0u;
