@@ -955,6 +955,111 @@ void TestDifferentialNative(const fs::path& dir) {
 }
 
 /**
+ * Lifted bodies keep eax..edi and the guest base in locals and sync X86State only at calls,
+ * s.interp and returns. A memory-writing loop over every GPR (al/ah/bh/dx/dl/dh, xchg, imul,
+ * xadd, cmpxchg) calls a callee mid-loop that clobbers eax/edx/ebp and reads its argument off the
+ * stack; then pusha/popa, lahf, cdq/idiv, mul, ax/si, lodsb/stosb, repne scasb, repe cmpsb, rep movsb and
+ * fs:[0x18]. Bit-exact against the interpreter with the callee lifted and with it interpreted.
+ */
+void TestDifferentialRegisterCache(const fs::path& dir) {
+    constexpr uint32_t kCallee = kText + 0x200u;
+    Asm a;
+    a.Put({0xBE}); a.U32(kData);                         // mov esi, kData
+    a.Put({0xBF}); a.U32(kData + 0x200u);                // mov edi, kData+0x200
+    a.Put({0xBB}); a.U32(0x11223344u);                   // mov ebx, 0x11223344
+    a.Put({0xB9}); a.U32(12u);                           // mov ecx, 12
+    const uint32_t loop = a.at;
+    a.Put({0x88, 0xC8});                                 // top: mov al, cl
+    a.Put({0x88, 0xDC});                                 //      mov ah, bl
+    a.Put({0x00, 0xC7});                                 //      add bh, al
+    a.Put({0x66, 0x89, 0xC2});                           //      mov dx, ax
+    a.Put({0x86, 0xF2});                                 //      xchg dl, dh
+    a.Put({0x89, 0x14, 0x8E});                           //      mov [esi+ecx*4], edx
+    a.Put({0x89, 0x1F});                                 //      mov [edi], ebx
+    a.Put({0x51});                                       //      push ecx
+    a.Put({0xE8}); a.U32(kCallee - (a.at + 4u));         //      call callee
+    a.Put({0x59});                                       //      pop ecx
+    a.Put({0x83, 0xC7, 0x04});                           //      add edi, 4
+    a.Put({0x0F, 0xAF, 0xC1});                           //      imul eax, ecx
+    a.Put({0x0F, 0xC1, 0x86}); a.U32(0x100u);            //      xadd [esi+0x100], eax
+    a.Put({0x0F, 0xB1, 0x8E}); a.U32(0x104u);            //      cmpxchg [esi+0x104], ecx
+    a.Put({0x49});                                       //      dec ecx
+    a.Put({0x0F, 0x85}); a.U32(loop - (a.at + 4u));      //      jnz top
+    a.Put({0x60, 0x31, 0xDB, 0x4B, 0x89, 0xDD, 0x61});   // pusha; xor ebx, ebx; dec ebx; mov ebp, ebx; popa
+    a.Put({0x9F});                                       // lahf
+    a.Put({0x89, 0x86}); a.U32(0x180u);                  // mov [esi+0x180], eax
+    a.Put({0x89, 0xD8, 0x99});                           // mov eax, ebx; cdq
+    a.Put({0xB9}); a.U32(7u);                            // mov ecx, 7
+    a.Put({0xF7, 0xF9});                                 // idiv ecx
+    a.Put({0x89, 0x86}); a.U32(0x184u);                  // mov [esi+0x184], eax
+    a.Put({0x89, 0x96}); a.U32(0x188u);                  // mov [esi+0x188], edx
+    a.Put({0xF7, 0xE3});                                 // mul ebx
+    a.Put({0x89, 0x96}); a.U32(0x18Cu);                  // mov [esi+0x18C], edx
+    a.Put({0x66, 0x89, 0xF0, 0x66, 0x05, 0x34, 0x12});   // mov ax, si; add ax, 0x1234
+    a.Put({0x89, 0x86}); a.U32(0x190u);                  // mov [esi+0x190], eax
+    a.Put({0x8D, 0xBE}); a.U32(0x300u);                  // lea edi, [esi+0x300]
+    a.Put({0xFC, 0xAC, 0xAA});                           // cld; lodsb; stosb
+    a.Put({0xB9}); a.U32(6u);                            // mov ecx, 6
+    a.Put({0xF2, 0xAE});                                 // repne scasb
+    a.Put({0x89, 0x8E}); a.U32(0x1A0u);                  // mov [esi+0x1A0], ecx
+    a.Put({0xB9}); a.U32(5u);                            // mov ecx, 5
+    a.Put({0xF3, 0xA6});                                 // repe cmpsb
+    a.Put({0xB9}); a.U32(16u);                           // mov ecx, 16
+    a.Put({0xF3, 0xA4});                                 // rep movsb
+    a.Put({0x89, 0xBE}); a.U32(0x194u);                  // mov [esi+0x194], edi
+    a.Put({0x89, 0x8E}); a.U32(0x198u);                  // mov [esi+0x198], ecx
+    a.Put({0x64, 0xA1}); a.U32(0x18u);                   // mov eax, fs:[0x18]
+    a.Put({0x89, 0x86}); a.U32(0x19Cu);                  // mov [esi+0x19C], eax
+    a.Put({0xC3});                                       // ret
+    assert(a.at <= kCallee);
+    a.Org(kCallee);
+    a.Put({0x55, 0x89, 0xE5, 0x53});                     // callee: push ebp; mov ebp, esp; push ebx
+    a.Put({0x8B, 0x5D, 0x08});                           //   mov ebx, [ebp+8]
+    a.Put({0x8D, 0x04, 0x5D}); a.U32(1u);                //   lea eax, [ebx*2+1]
+    a.Put({0x01, 0x86}); a.U32(0x1F0u);                  //   add [esi+0x1F0], eax
+    a.Put({0x89, 0xC2, 0xC1, 0xE2, 0x03, 0x31, 0xD0});   //   mov edx, eax; shl edx, 3; xor eax, edx
+    a.Put({0x5B, 0xC9, 0xC3});                           //   pop ebx; leave; ret
+
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x40u);
+
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "regcache_native", {}, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    // Function bodies reach guest memory and the stack through the local `mem`/`esp` only (s.<gpr>
+    // appears just in MACKY_LX_SAVE/LOAD and the per-instruction syncs around mul/div/lahf/str_*).
+    const std::string bodies = lifted.cpp_source.substr(lifted.cpp_source.find("#endif // MACKY_LIFTED_LOCAL_REGS"));
+    for (const char* bad : {"s.guest_mem", "s.read_u", "s.write_u", "s.push", "s.pop"}) {
+        const size_t at = bodies.find(bad);
+        // _with_state / NAME(): host entry points that only set up X86State.
+        assert(at == std::string::npos || at > bodies.find("_with_state("));
+    }
+    LiftedCall call = LoadLiftedModule(dir, "regcache_native", lifted.cpp_source);
+    assert(call);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x40u);
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0);
+    AssertSameState(interp, native, "register cache, callee lifted");
+
+    // The callee never ran according to coverage: every iteration leaves the body through
+    // s.interp mid-loop, so the locals are saved and reloaded around the interpreter.
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, kCallee);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    macky::LiftResult partial = LiftForHybrid(pe, "regcache_partial", opts, entries);
+    assert(partial.fallback_stubs >= 1);
+    LiftedCall call_partial = LoadLiftedModule(dir, "regcache_partial", partial.cpp_source);
+    assert(call_partial);
+    const HybridRun mixed = RunHybrid(pe, call_partial, entries, 0x40u);
+    assert(mixed.stats.native_calls == 1 && mixed.stats.interp_handoffs == 12);
+    AssertSameState(interp, mixed, "register cache, callee interpreted");
+    std::cout << "[test_x86_recomp] differential register cache (locals eax..edi/mem, sync at call/s.interp/ret; sub-registers, "
+                 "xchg/xadd/cmpxchg, pusha/popa, lahf, idiv/mul, string ops, fs:) OK\n";
+}
+
+/**
  * Entry (lifted) calls an import, then f2, which coverage says never ran (interpreter via
  * s.interp); f2 calls f3, which is lifted again, so the interpreter re-enters native code.
  *   MackyMix(7, 9) = 7 * 10 + 9 = 79;  f2(5) = 5 * 3 + f3(5) = 15 + 26 = 41;  result 120.
@@ -1756,6 +1861,7 @@ int main() {
     TestChunkedModule(temp_dir);
     TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialNative(temp_dir);
+    TestDifferentialRegisterCache(temp_dir);
     TestDifferentialMmxSseConversions(temp_dir);
     TestLiftedCallThroughTrampoline(temp_dir);
 

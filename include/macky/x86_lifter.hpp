@@ -212,6 +212,9 @@ struct LiftedModuleSources {
  *    lifted function returns. Indirect calls/jumps to unknown targets use the same hook.
  *  - Imports without a native binding call `s.import_call(s, iat_va, "DLL!Name")` with the return
  *    address already pushed; the hook behaves like the import (pops it and stdcall arguments).
+ *  - Inside a body eax..edi and the guest base live in locals (MACKY_LX_ENTER, emitted after
+ *    RuntimePrelude() and outside the ABI hash); s.eax..s.edi are only valid at the boundaries
+ *    above and at return (MACKY_LX_SAVE before, MACKY_LX_LOAD after).
  *  - Exported: `uint32_t NAME(uint8_t* guest_mem, uint32_t stack_top)`,
  *    `uint32_t NAME_with_state(macky_lifted::X86State*)` and
  *    `bool NAME_call(macky_lifted::X86State*, uint32_t va)` (runs a lifted function if known).

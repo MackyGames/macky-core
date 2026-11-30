@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <set>
@@ -993,6 +994,59 @@ struct X86State {
 )MACKY_PRELUDE";
 }
 
+namespace {
+
+// Emitted right after RuntimePrelude() in lifted sources only. Not part of ModuleAbiVersion():
+// X86State and the host <-> module interface do not change, only how a lifted body uses them.
+// Every lifted function keeps eax..edi and the guest base in locals (ARM64 registers). Guest
+// stores go through `mem`, which clang cannot prove distinct from X86State, so registers kept in
+// `s` were spilled and reloaded around every store; locals whose address never escapes cannot
+// alias guest memory. `s` stays authoritative at every boundary: MACKY_LX_SAVE before control
+// leaves the body (another lifted function, lifted_dispatch, s.interp, s.import_call, return)
+// and MACKY_LX_LOAD after it when the body continues.
+const char* LocalPrelude() {
+    return R"MACKY_LOCAL(#ifndef MACKY_LIFTED_LOCAL_REGS
+#define MACKY_LIFTED_LOCAL_REGS
+#define MACKY_LX_ENTER \
+    uint8_t* const mem = s.guest_mem; \
+    uint32_t eax = s.eax, ecx = s.ecx, edx = s.edx, ebx = s.ebx, esp = s.esp, ebp = s.ebp, esi = s.esi, edi = s.edi; \
+    const uint32_t frame_esp = esp; \
+    (void)mem; (void)frame_esp; (void)eax; (void)ecx; (void)edx; (void)ebx; (void)ebp; (void)esi; (void)edi
+#define MACKY_LX_SAVE do { s.eax = eax; s.ecx = ecx; s.edx = edx; s.ebx = ebx; s.esp = esp; s.ebp = ebp; s.esi = esi; s.edi = edi; } while (0)
+#define MACKY_LX_LOAD do { eax = s.eax; ecx = s.ecx; edx = s.edx; ebx = s.ebx; esp = s.esp; ebp = s.ebp; esi = s.esi; edi = s.edi; } while (0)
+#define MACKY_LX_INLINE inline __attribute__((always_inline))
+namespace macky_lifted {
+namespace lx { // the X86State members of the same name, on the local guest base / esp
+template <class T> MACKY_LX_INLINE T ld(const uint8_t* m, uint32_t a) { T v; std::memcpy(&v, m + a, sizeof(T)); return v; }
+template <class T> MACKY_LX_INLINE void st(uint8_t* m, uint32_t a, T v) { std::memcpy(m + a, &v, sizeof(T)); }
+MACKY_LX_INLINE uint8_t read_u8(const uint8_t* m, uint32_t a) { return m[a]; }
+MACKY_LX_INLINE uint16_t read_u16(const uint8_t* m, uint32_t a) { return ld<uint16_t>(m, a); }
+MACKY_LX_INLINE uint32_t read_u32(const uint8_t* m, uint32_t a) { return ld<uint32_t>(m, a); }
+MACKY_LX_INLINE uint64_t read_u64(const uint8_t* m, uint32_t a) { return ld<uint64_t>(m, a); }
+MACKY_LX_INLINE V128 read_v128(const uint8_t* m, uint32_t a) { return ld<V128>(m, a); }
+MACKY_LX_INLINE float read_float(const uint8_t* m, uint32_t a) { return ld<float>(m, a); }
+MACKY_LX_INLINE double read_f32(const uint8_t* m, uint32_t a) { return static_cast<double>(ld<float>(m, a)); }
+MACKY_LX_INLINE double read_f64(const uint8_t* m, uint32_t a) { return ld<double>(m, a); }
+MACKY_LX_INLINE void write_u8(uint8_t* m, uint32_t a, uint8_t v) { m[a] = v; }
+MACKY_LX_INLINE void write_u16(uint8_t* m, uint32_t a, uint16_t v) { st<uint16_t>(m, a, v); }
+MACKY_LX_INLINE void write_u32(uint8_t* m, uint32_t a, uint32_t v) { st<uint32_t>(m, a, v); }
+MACKY_LX_INLINE void write_u64(uint8_t* m, uint32_t a, uint64_t v) { st<uint64_t>(m, a, v); }
+MACKY_LX_INLINE void write_v128(uint8_t* m, uint32_t a, const V128& v) { st<V128>(m, a, v); }
+MACKY_LX_INLINE void write_f32(uint8_t* m, uint32_t a, double v) { st<float>(m, a, static_cast<float>(v)); }
+MACKY_LX_INLINE void write_f64(uint8_t* m, uint32_t a, double v) { st<double>(m, a, v); }
+MACKY_LX_INLINE void push32(uint8_t* m, uint32_t& esp, uint32_t v) { esp -= 4u; st<uint32_t>(m, esp, v); }
+MACKY_LX_INLINE uint32_t pop32(const uint8_t* m, uint32_t& esp) { const uint32_t v = ld<uint32_t>(m, esp); esp += 4u; return v; }
+MACKY_LX_INLINE void push16(uint8_t* m, uint32_t& esp, uint16_t v) { esp -= 2u; st<uint16_t>(m, esp, v); }
+MACKY_LX_INLINE uint16_t pop16(const uint8_t* m, uint32_t& esp) { const uint16_t v = ld<uint16_t>(m, esp); esp += 2u; return v; }
+} // namespace lx
+} // namespace macky_lifted
+using namespace macky_lifted::lx;
+#endif // MACKY_LIFTED_LOCAL_REGS
+)MACKY_LOCAL";
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------------------------
 // Decoder: one x86 instruction -> C++ statements + control-flow facts
 // ---------------------------------------------------------------------------------------------
@@ -1024,7 +1078,21 @@ const char* RegName(uint8_t idx) {
     return kRegs[idx & 7u];
 }
 
-std::string StateReg(uint8_t idx) { return std::string("s.") + RegName(idx); }
+// A guest GPR inside a lifted body: the local of LocalPrelude()'s MACKY_LX_ENTER, not s.<reg>.
+std::string StateReg(uint8_t idx) { return RegName(idx); }
+
+// Runs `call` (an X86State member reading/writing these GPRs) with s.<reg> in sync for just them.
+std::string WithRegs(std::initializer_list<uint8_t> regs, const std::string& call) {
+    std::string in, out;
+    for (uint8_t r : regs) {
+        in += std::string("s.") + RegName(r) + " = " + RegName(r) + "; ";
+        out += std::string(" ") + RegName(r) + " = s." + RegName(r) + ";";
+    }
+    return "{ " + in + call + out + " }";
+}
+
+std::string Push(int w, const std::string& v) { return "push" + std::to_string(w) + "(mem, esp, " + v + ");"; }
+std::string Pop(int w) { return "pop" + std::to_string(w) + "(mem, esp)"; }
 
 const char* TypeOf(int w) { return w == 8 ? "uint8_t" : w == 16 ? "uint16_t" : "uint32_t"; }
 const char* STypeOf(int w) { return w == 8 ? "int8_t" : w == 16 ? "int16_t" : "int32_t"; }
@@ -1051,9 +1119,9 @@ std::string RegWrite(int w, uint8_t r, const std::string& v) {
     return R + " = (" + R + " & 0xFFFF00FFu) | (static_cast<uint32_t>(static_cast<uint8_t>(" + v + ")) << 8);";
 }
 
-std::string MemRead(int w, const std::string& ea) { return "s.read_u" + Sfx(w) + "(" + ea + ")"; }
+std::string MemRead(int w, const std::string& ea) { return "read_u" + Sfx(w) + "(mem, " + ea + ")"; }
 std::string MemWrite(int w, const std::string& ea, const std::string& v) {
-    return "s.write_u" + Sfx(w) + "(" + ea + ", " + v + ");";
+    return "write_u" + Sfx(w) + "(mem, " + ea + ", " + v + ");";
 }
 
 std::string ImmW(int w, uint32_t v) {
@@ -1083,19 +1151,19 @@ std::string EscapeLiteral(const std::string& in) {
 /** Imports with a native macky:: binding (stdcall; pop the arguments, no return address). */
 std::string NativeImportCode(const PeImport& imp) {
     if (imp.function_name == "CreateFileA") {
-        return "{ uint32_t a0 = s.pop32(), a1 = s.pop32(), a2 = s.pop32(), a3 = s.pop32(), a4 = s.pop32(), a5 = s.pop32(), a6 = s.pop32(); "
+        return "{ uint32_t a0 = pop32(mem, esp), a1 = pop32(mem, esp), a2 = pop32(mem, esp), a3 = pop32(mem, esp), a4 = pop32(mem, esp), a5 = pop32(mem, esp), a6 = pop32(mem, esp); "
                "(void)a3; (void)a6; "
-               "macky::HANDLE h = macky::CreateFileA(reinterpret_cast<const char*>(s.guest_mem + a0), a1, a2, nullptr, a4, a5, nullptr); "
-               "s.eax = macky::RegisterGuestHandle(h); }";
+               "macky::HANDLE h = macky::CreateFileA(reinterpret_cast<const char*>(mem + a0), a1, a2, nullptr, a4, a5, nullptr); "
+               "eax = macky::RegisterGuestHandle(h); }";
     }
     if (imp.function_name == "ReadFile") {
-        return "{ uint32_t a0 = s.pop32(), a1 = s.pop32(), a2 = s.pop32(), a3 = s.pop32(), a4 = s.pop32(); "
+        return "{ uint32_t a0 = pop32(mem, esp), a1 = pop32(mem, esp), a2 = pop32(mem, esp), a3 = pop32(mem, esp), a4 = pop32(mem, esp); "
                "(void)a4; macky::DWORD br = 0; "
-               "s.eax = static_cast<uint32_t>(macky::ReadFile(macky::LookupGuestHandle(a0), s.guest_mem + a1, a2, &br, nullptr)); "
-               "if (a3) std::memcpy(s.guest_mem + a3, &br, 4); }";
+               "eax = static_cast<uint32_t>(macky::ReadFile(macky::LookupGuestHandle(a0), mem + a1, a2, &br, nullptr)); "
+               "if (a3) std::memcpy(mem + a3, &br, 4); }";
     }
     if (imp.function_name == "CloseHandle") {
-        return "{ uint32_t a0 = s.pop32(); s.eax = static_cast<uint32_t>(macky::CloseGuestHandle(a0)); }";
+        return "{ uint32_t a0 = pop32(mem, esp); eax = static_cast<uint32_t>(macky::CloseGuestHandle(a0)); }";
     }
     return {};
 }
@@ -1277,7 +1345,7 @@ private:
         return true;
     }
 
-    std::string Bail() const { return "{ s.interp(s, " + H(va_) + ", frame_esp); return; }"; }
+    std::string Bail() const { return "{ MACKY_LX_SAVE; s.interp(s, " + H(va_) + ", frame_esp); return; }"; }
 
     bool DecodeModrm(uint32_t off, Modrm& m) {
         uint8_t modrm = 0;
@@ -1373,28 +1441,28 @@ private:
         }
         if (op >= 0x50 && op <= 0x57) { // PUSH r
             const uint8_t r = op & 7u;
-            return Finish(o, p66_ ? "s.push16(" + RegRead(16, r) + ");" : "s.push32(" + StateReg(r) + ");");
+            return Finish(o, p66_ ? Push(16, RegRead(16, r)) : Push(32, StateReg(r)));
         }
         if (op >= 0x58 && op <= 0x5F) { // POP r
             const uint8_t r = op & 7u;
-            return Finish(o, p66_ ? "{ const uint16_t v = s.pop16(); " + RegWrite(16, r, "v") + " }" : StateReg(r) + " = s.pop32();");
+            return Finish(o, p66_ ? "{ const uint16_t v = " + Pop(16) + "; " + RegWrite(16, r, "v") + " }" : StateReg(r) + " = " + Pop(32) + ";");
         }
         if (op == 0x60 && !p66_) {
-            return Finish(o, "{ const uint32_t t = s.esp; s.push32(s.eax); s.push32(s.ecx); s.push32(s.edx); s.push32(s.ebx); "
-                             "s.push32(t); s.push32(s.ebp); s.push32(s.esi); s.push32(s.edi); }");
+            return Finish(o, "{ const uint32_t t = esp; push32(mem, esp, eax); push32(mem, esp, ecx); push32(mem, esp, edx); push32(mem, esp, ebx); "
+                             "push32(mem, esp, t); push32(mem, esp, ebp); push32(mem, esp, esi); push32(mem, esp, edi); }");
         }
         if (op == 0x61 && !p66_) {
-            return Finish(o, "{ s.edi = s.pop32(); s.esi = s.pop32(); s.ebp = s.pop32(); s.esp += 4u; "
-                             "s.ebx = s.pop32(); s.edx = s.pop32(); s.ecx = s.pop32(); s.eax = s.pop32(); }");
+            return Finish(o, "{ edi = pop32(mem, esp); esi = pop32(mem, esp); ebp = pop32(mem, esp); esp += 4u; "
+                             "ebx = pop32(mem, esp); edx = pop32(mem, esp); ecx = pop32(mem, esp); eax = pop32(mem, esp); }");
         }
         if (op == 0x68) {
             const uint32_t n = static_cast<uint32_t>(W() / 8);
             if (!Imm(o, n, imm)) return false;
-            return Finish(o + n, p66_ ? "s.push16(" + ImmW(16, imm) + ");" : "s.push32(" + H(imm) + ");");
+            return Finish(o + n, p66_ ? Push(16, ImmW(16, imm)) : Push(32, H(imm)));
         }
         if (op == 0x6A) {
             if (!ImmS8(o, imm)) return false;
-            return Finish(o + 1, p66_ ? "s.push16(" + ImmW(16, imm) + ");" : "s.push32(" + H(imm) + ");");
+            return Finish(o + 1, p66_ ? Push(16, ImmW(16, imm)) : Push(32, H(imm)));
         }
         if (op == 0x69 || op == 0x6B) { // IMUL r, r/m, imm
             Modrm m;
@@ -1453,7 +1521,7 @@ private:
             if (m.reg != 0) return false;
             const int w = W();
             // The address is computed after ESP is incremented (Intel SDM, POP).
-            return Finish(o + m.len, "{ const " + std::string(TypeOf(w)) + " v = " + (w == 16 ? "s.pop16()" : "s.pop32()") + "; " + EaDecl(m) + RmWrite(m, w, "v") + " }");
+            return Finish(o + m.len, "{ const " + std::string(TypeOf(w)) + " v = " + Pop(w) + "; " + EaDecl(m) + RmWrite(m, w, "v") + " }");
         }
         if (op == 0x90) return Finish(o, ""); // NOP / PAUSE
         if (op >= 0x91 && op <= 0x97) {
@@ -1463,20 +1531,20 @@ private:
             return Finish(o, "{ const " + T + " a = " + Acc(w) + "; " + AccWrite(w, RegRead(w, r)) + " " + RegWrite(w, r, "a") + " }");
         }
         if (op == 0x98) {
-            return Finish(o, p66_ ? RegWrite(16, 0, "static_cast<uint16_t>(static_cast<int8_t>(s.eax))")
-                                  : "s.eax = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(s.eax)));");
+            return Finish(o, p66_ ? RegWrite(16, 0, "static_cast<uint16_t>(static_cast<int8_t>(eax))")
+                                  : "eax = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(eax)));");
         }
         if (op == 0x99) {
-            return Finish(o, p66_ ? RegWrite(16, 2, "(s.eax & 0x8000u) ? 0xFFFFu : 0u")
-                                  : "s.edx = (s.eax & 0x80000000u) ? 0xFFFFFFFFu : 0u;");
+            return Finish(o, p66_ ? RegWrite(16, 2, "(eax & 0x8000u) ? 0xFFFFu : 0u")
+                                  : "edx = (eax & 0x80000000u) ? 0xFFFFFFFFu : 0u;");
         }
         if (op == 0x9B) return Finish(o, ""); // FWAIT
-        if (op == 0x9C) return Finish(o, p66_ ? "s.push16(static_cast<uint16_t>(s.get_eflags()));" : "s.push32(s.get_eflags());");
+        if (op == 0x9C) return Finish(o, p66_ ? Push(16, "static_cast<uint16_t>(s.get_eflags())") : Push(32, "s.get_eflags()"));
         if (op == 0x9D) {
-            return Finish(o, p66_ ? "s.set_eflags((s.get_eflags() & 0xFFFF0000u) | s.pop16());" : "s.set_eflags(s.pop32());");
+            return Finish(o, p66_ ? "s.set_eflags((s.get_eflags() & 0xFFFF0000u) | " + Pop(16) + ");" : "s.set_eflags(" + Pop(32) + ");");
         }
-        if (op == 0x9E) return Finish(o, "s.sahf();");
-        if (op == 0x9F) return Finish(o, "s.lahf();");
+        if (op == 0x9E) return Finish(o, WithRegs({0}, "s.sahf();"));
+        if (op == 0x9F) return Finish(o, WithRegs({0}, "s.lahf();"));
         if (op >= 0xA0 && op <= 0xA3) { // MOV acc <-> moffs32
             if (!Imm(o, 4, imm)) return false;
             const int w = (op & 1u) ? W() : 8;
@@ -1496,11 +1564,12 @@ private:
             const bool rep = pF2_ || pF3_;
             const int crep = pF3_ ? 1 : pF2_ ? 2 : 0;
             switch (op & 0xFEu) {
-                case 0xA4: return Finish(o, "s.str_movs<" + T + ">(" + (rep ? "true" : "false") + ");");
-                case 0xA6: return Finish(o, "s.str_cmps<" + T + ">(" + N(crep) + ");");
-                case 0xAA: return Finish(o, "s.str_stos<" + T + ">(" + (rep ? "true" : "false") + ");");
-                case 0xAC: return Finish(o, "s.str_lods<" + T + ">(" + (rep ? "true" : "false") + ");");
-                default: return Finish(o, "s.str_scas<" + T + ">(" + N(crep) + ");");
+                // ecx = 1, eax = 0, esi = 6, edi = 7: the GPRs each X86State::str_* reads or writes.
+                case 0xA4: return Finish(o, WithRegs({1, 6, 7}, "s.str_movs<" + T + ">(" + (rep ? "true" : "false") + ");"));
+                case 0xA6: return Finish(o, WithRegs({1, 6, 7}, "s.str_cmps<" + T + ">(" + N(crep) + ");"));
+                case 0xAA: return Finish(o, WithRegs({0, 1, 7}, "s.str_stos<" + T + ">(" + (rep ? "true" : "false") + ");"));
+                case 0xAC: return Finish(o, WithRegs({0, 1, 6}, "s.str_lods<" + T + ">(" + (rep ? "true" : "false") + ");"));
+                default: return Finish(o, WithRegs({0, 1, 7}, "s.str_scas<" + T + ">(" + N(crep) + ");"));
             }
         }
         if (op >= 0xB0 && op <= 0xB7) {
@@ -1526,7 +1595,7 @@ private:
             } else if (op <= 0xD1) {
                 count = "static_cast<uint8_t>(1)";
             } else {
-                count = "static_cast<uint8_t>(s.ecx)";
+                count = "static_cast<uint8_t>(ecx)";
             }
             static constexpr const char* kShift[8] = {"op_rol", "op_ror", "op_rcl", "op_rcr", "op_shl", "op_shr", "op_shl", "op_sar"};
             const std::string T = TypeOf(w);
@@ -1554,26 +1623,26 @@ private:
             uint32_t level = 0;
             if (!Imm(o, 2, imm) || !Imm(o + 2, 1, level)) return false;
             if (level != 0) return false;
-            return Finish(o + 3, "s.push32(s.ebp); s.ebp = s.esp; s.esp -= " + H(imm) + ";");
+            return Finish(o + 3, "push32(mem, esp, ebp); ebp = esp; esp -= " + H(imm) + ";");
         }
-        if (op == 0xC9 && !p66_) return Finish(o, "s.esp = s.ebp; s.ebp = s.pop32();");
+        if (op == 0xC9 && !p66_) return Finish(o, "esp = ebp; ebp = pop32(mem, esp);");
         if (op == 0xCC || op == 0xCD || op == 0xCE || op == 0xCF || op == 0xCA || op == 0xCB || op == 0xF4 ||
             op == 0xFA || op == 0xFB || op == 0x9A || op == 0xEA || (op >= 0xE4 && op <= 0xE7) || (op >= 0xEC && op <= 0xEF)) {
             return InterpOnly();
         }
-        if (op == 0xD7) return Finish(o, RegWrite(8, 0, MemRead(8, fs_ ? "static_cast<uint32_t>(s.fs_base + s.ebx + (s.eax & 0xFFu))" : "static_cast<uint32_t>(s.ebx + (s.eax & 0xFFu))")));
+        if (op == 0xD7) return Finish(o, RegWrite(8, 0, MemRead(8, fs_ ? "static_cast<uint32_t>(s.fs_base + ebx + (eax & 0xFFu))" : "static_cast<uint32_t>(ebx + (eax & 0xFFu))")));
         if (op >= 0xD8 && op <= 0xDF) return X87();
         if (op >= 0xE0 && op <= 0xE3) { // LOOPNE / LOOPE / LOOP / JECXZ
             if (!ImmS8(o, imm)) return false;
             in_.flow = Flow::CondJump;
             in_.target = va_ + o + 1 + imm;
             switch (op) {
-                case 0xE0: in_.cond = "(s.ecx != 0u && !s.zf)"; break;
-                case 0xE1: in_.cond = "(s.ecx != 0u && s.zf)"; break;
-                case 0xE2: in_.cond = "(s.ecx != 0u)"; break;
-                default: in_.cond = "(s.ecx == 0u)"; break;
+                case 0xE0: in_.cond = "(ecx != 0u && !s.zf)"; break;
+                case 0xE1: in_.cond = "(ecx != 0u && s.zf)"; break;
+                case 0xE2: in_.cond = "(ecx != 0u)"; break;
+                default: in_.cond = "(ecx == 0u)"; break;
             }
-            return Finish(o + 1, op == 0xE3 ? "" : "s.ecx -= 1u;");
+            return Finish(o + 1, op == 0xE3 ? "" : "ecx -= 1u;");
         }
         if (op == 0xE8 && !p66_) {
             if (!Imm(o, 4, imm)) return false;
@@ -1624,12 +1693,13 @@ private:
             }
             case 2: return Finish(o + m.len, "{ " + pre + RmWrite(m, w, "static_cast<" + T + ">(~" + v + ")") + " }");
             case 3: return Finish(o + m.len, "{ " + pre + "const " + T + " r = s.alu_neg<" + T + ">(" + v + "); " + RmWrite(m, w, "r") + " }");
-            case 4: return Finish(o + m.len, "{ " + pre + "s.mul" + Sfx(w) + "(" + v + "); }");
-            case 5: return Finish(o + m.len, "{ " + pre + "s.imul" + Sfx(w) + "(" + v + "); }");
+            // mul8/imul8 only write ax, the wider forms also dx (eax = 0, edx = 2).
+            case 4: return Finish(o + m.len, "{ " + pre + WithRegs({0, 2}, "s.mul" + Sfx(w) + "(" + v + ");") + " }");
+            case 5: return Finish(o + m.len, "{ " + pre + WithRegs({0, 2}, "s.imul" + Sfx(w) + "(" + v + ");") + " }");
             default: {
                 // #DE (divide by zero / overflow): the interpreter re-runs this instruction and raises it.
                 const std::string fn = m.reg == 6 ? "div" : "idiv";
-                return Finish(o + m.len, "{ " + pre + "if (!s." + fn + Sfx(w) + "(" + v + ")) " + Bail() + " }");
+                return Finish(o + m.len, "{ " + pre + WithRegs({0, 2}, "if (!s." + fn + Sfx(w) + "(" + v + ")) " + Bail()) + " }");
             }
         }
     }
@@ -1665,8 +1735,8 @@ private:
                 return Finish(o + m.len, "");
             }
             case 6:
-                if (p66_) return Finish(o + m.len, "{ " + EaDecl(m) + "s.push16(" + RmRead(m, 16) + "); }");
-                return Finish(o + m.len, "{ " + EaDecl(m) + "s.push32(" + RmRead(m, 32) + "); }");
+                if (p66_) return Finish(o + m.len, "{ " + EaDecl(m) + Push(16, RmRead(m, 16)) + " }");
+                return Finish(o + m.len, "{ " + EaDecl(m) + Push(32, RmRead(m, 32)) + " }");
             default:
                 return false; // far call / far jmp
         }
@@ -1711,7 +1781,7 @@ private:
             Modrm m;
             if (!DecodeModrm(o, m)) return false;
             uint32_t len = o + m.len;
-            std::string count = "static_cast<uint8_t>(s.ecx)";
+            std::string count = "static_cast<uint8_t>(ecx)";
             if (op == 0xA4 || op == 0xAC) {
                 if (!Imm(len, 1, imm)) return false;
                 len += 1;
@@ -1771,8 +1841,8 @@ private:
                 if (m.reg >= 5) return Finish(o + m.len, ""); // lfence / mfence / sfence
                 return false;
             }
-            if (m.reg == 2) return Finish(o + m.len, "{ " + EaDecl(m) + "s.mxcsr = s.read_u32(ea); }");
-            if (m.reg == 3) return Finish(o + m.len, "{ " + EaDecl(m) + "s.write_u32(ea, s.mxcsr); }");
+            if (m.reg == 2) return Finish(o + m.len, "{ " + EaDecl(m) + "s.mxcsr = read_u32(mem, ea); }");
+            if (m.reg == 3) return Finish(o + m.len, "{ " + EaDecl(m) + "write_u32(mem, ea, s.mxcsr); }");
             return false;
         }
         return Sse(o);
@@ -1827,10 +1897,10 @@ private:
         const std::string d = N(m.reg);
         const std::string rm = N(m.rm);
         const std::string pre = EaDecl(m);
-        const std::string x128 = m.IsReg() ? "s.xmm[" + rm + "]" : "s.read_v128(ea)";
-        const std::string xf = m.IsReg() ? "s.xf(" + rm + ", 0)" : "s.read_float(ea)";
-        const std::string xd = m.IsReg() ? "s.xd(" + rm + ", 0)" : "s.read_f64(ea)";
-        const std::string x64 = m.IsReg() ? "s.xq(" + rm + ", 0)" : "s.read_u64(ea)";
+        const std::string x128 = m.IsReg() ? "s.xmm[" + rm + "]" : "read_v128(mem, ea)";
+        const std::string xf = m.IsReg() ? "s.xf(" + rm + ", 0)" : "read_float(mem, ea)";
+        const std::string xd = m.IsReg() ? "s.xd(" + rm + ", 0)" : "read_f64(mem, ea)";
+        const std::string x64 = m.IsReg() ? "s.xq(" + rm + ", 0)" : "read_u64(mem, ea)";
         auto fin = [&](const std::string& body, uint32_t extra = 0) { return Finish(len + extra, "{ " + pre + body + " }"); };
         auto imm8 = [&](uint32_t& v) { return Imm(len, 1, v); };
 
@@ -1838,7 +1908,7 @@ private:
         // predicate repeats mmx::IsBinary, which lives in the generated prelude.
         if (pk == NP) {
             const std::string md = "s.mm[" + d + "]";
-            const std::string q = m.IsReg() ? "s.mm[" + rm + "]" : "s.read_u64(ea)";
+            const std::string q = m.IsReg() ? "s.mm[" + rm + "]" : "read_u64(mem, ea)";
             const bool binary = (op >= 0x60 && op <= 0x6B) || (op >= 0x74 && op <= 0x76) || (op >= 0xD1 && op <= 0xFE &&
                                 op != 0xD6 && op != 0xD7 && op != 0xE6 && op != 0xE7 && op != 0xF0 && op != 0xF7 && op != 0xFF);
             if (binary) return fin("{ uint64_t o = 0; macky_lifted::mmx::Binary(" + N(op) + ", " + md + ", " + q + ", o); " + md + " = o; }");
@@ -1865,27 +1935,27 @@ private:
                 if (pk == NP || pk == P66) return fin("s.xmm[" + d + "] = " + x128 + ";");
                 if (op == 0x28) return false;
                 if (pk == PF3) return m.IsReg() ? fin("s.set_xu(" + d + ", 0, s.xu(" + rm + ", 0));")
-                                                : fin("s.xmm[" + d + "] = macky_lifted::V128{}; s.set_xu(" + d + ", 0, s.read_u32(ea));");
+                                                : fin("s.xmm[" + d + "] = macky_lifted::V128{}; s.set_xu(" + d + ", 0, read_u32(mem, ea));");
                 return m.IsReg() ? fin("s.set_xq(" + d + ", 0, s.xq(" + rm + ", 0));")
-                                 : fin("s.xmm[" + d + "] = macky_lifted::V128{}; s.set_xq(" + d + ", 0, s.read_u64(ea));");
+                                 : fin("s.xmm[" + d + "] = macky_lifted::V128{}; s.set_xq(" + d + ", 0, read_u64(mem, ea));");
             case 0x11: // store forms
             case 0x29:
-                if (pk == NP || pk == P66) return m.IsReg() ? fin("s.xmm[" + rm + "] = s.xmm[" + d + "];") : fin("s.write_v128(ea, s.xmm[" + d + "]);");
+                if (pk == NP || pk == P66) return m.IsReg() ? fin("s.xmm[" + rm + "] = s.xmm[" + d + "];") : fin("write_v128(mem, ea, s.xmm[" + d + "]);");
                 if (op == 0x29) return false;
-                if (pk == PF3) return m.IsReg() ? fin("s.set_xu(" + rm + ", 0, s.xu(" + d + ", 0));") : fin("s.write_u32(ea, s.xu(" + d + ", 0));");
-                return m.IsReg() ? fin("s.set_xq(" + rm + ", 0, s.xq(" + d + ", 0));") : fin("s.write_u64(ea, s.xq(" + d + ", 0));");
+                if (pk == PF3) return m.IsReg() ? fin("s.set_xu(" + rm + ", 0, s.xu(" + d + ", 0));") : fin("write_u32(mem, ea, s.xu(" + d + ", 0));");
+                return m.IsReg() ? fin("s.set_xq(" + rm + ", 0, s.xq(" + d + ", 0));") : fin("write_u64(mem, ea, s.xq(" + d + ", 0));");
             case 0x12: // movlps / movlpd / movhlps
                 if (pk == PF3 || pk == PF2) return false;
-                return m.IsReg() ? fin("s.set_xq(" + d + ", 0, s.xq(" + rm + ", 1));") : fin("s.set_xq(" + d + ", 0, s.read_u64(ea));");
+                return m.IsReg() ? fin("s.set_xq(" + d + ", 0, s.xq(" + rm + ", 1));") : fin("s.set_xq(" + d + ", 0, read_u64(mem, ea));");
             case 0x13:
                 if (pk == PF3 || pk == PF2 || m.IsReg()) return false;
-                return fin("s.write_u64(ea, s.xq(" + d + ", 0));");
+                return fin("write_u64(mem, ea, s.xq(" + d + ", 0));");
             case 0x16: // movhps / movhpd / movlhps
                 if (pk == PF3 || pk == PF2) return false;
-                return m.IsReg() ? fin("s.set_xq(" + d + ", 1, s.xq(" + rm + ", 0));") : fin("s.set_xq(" + d + ", 1, s.read_u64(ea));");
+                return m.IsReg() ? fin("s.set_xq(" + d + ", 1, s.xq(" + rm + ", 0));") : fin("s.set_xq(" + d + ", 1, read_u64(mem, ea));");
             case 0x17:
                 if (pk == PF3 || pk == PF2 || m.IsReg()) return false;
-                return fin("s.write_u64(ea, s.xq(" + d + ", 1));");
+                return fin("write_u64(mem, ea, s.xq(" + d + ", 1));");
             case 0x14:
             case 0x15:
                 if (pk == PF3 || pk == PF2) return false;
@@ -1894,7 +1964,7 @@ private:
                 if (pk == PF3) return fin("s.set_xf(" + d + ", 0, static_cast<float>(static_cast<int32_t>(" + RmRead(m, 32) + ")));");
                 if (pk == PF2) return fin("s.set_xd(" + d + ", 0, static_cast<double>(static_cast<int32_t>(" + RmRead(m, 32) + ")));");
                 if (pk == NP) { // two int32 of mm/m64 -> the two low floats, upper half kept (x86_hybrid.cpp CVTPI2PS)
-                    const std::string q = m.IsReg() ? "s.mm[" + rm + "]" : "s.read_u64(ea)";
+                    const std::string q = m.IsReg() ? "s.mm[" + rm + "]" : "read_u64(mem, ea)";
                     return fin("{ const uint64_t q = " + q + "; s.set_xf(" + d + ", 0, static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(q)))); "
                                "s.set_xf(" + d + ", 1, static_cast<float>(static_cast<int32_t>(static_cast<uint32_t>(q >> 32)))); }");
                 }
@@ -1926,7 +1996,7 @@ private:
                 if (pk == PF3) return fin("s.set_xd(" + d + ", 0, static_cast<double>(" + xf + "));");
                 if (pk == PF2) return fin("s.set_xf(" + d + ", 0, static_cast<float>(" + xd + "));");
                 if (pk == NP) {
-                    const std::string lo = m.IsReg() ? "s.xq(" + rm + ", 0)" : "s.read_u64(ea)";
+                    const std::string lo = m.IsReg() ? "s.xq(" + rm + ", 0)" : "read_u64(mem, ea)";
                     return fin("{ macky_lifted::V128 v{}; macky_lifted::v_set_u64(v, 0, " + lo + "); s.set_xd(" + d + ", 0, static_cast<double>(macky_lifted::v_f32(v, 0))); s.set_xd(" + d + ", 1, static_cast<double>(macky_lifted::v_f32(v, 1))); }");
                 }
                 return fin("{ const macky_lifted::V128 v = " + x128 + "; s.xmm[" + d + "] = macky_lifted::V128{}; s.set_xf(" + d + ", 0, static_cast<float>(macky_lifted::v_f64(v, 0))); s.set_xf(" + d + ", 1, static_cast<float>(macky_lifted::v_f64(v, 1))); }");
@@ -1962,15 +2032,15 @@ private:
             case 0xD6:
                 if (pk != P66) return false;
                 return m.IsReg() ? fin("{ const uint64_t q = s.xq(" + d + ", 0); s.xmm[" + rm + "] = macky_lifted::V128{}; s.set_xq(" + rm + ", 0, q); }")
-                                 : fin("s.write_u64(ea, s.xq(" + d + ", 0));");
+                                 : fin("write_u64(mem, ea, s.xq(" + d + ", 0));");
             case 0x6F: // movq mm, mm/m64 / movdqa / movdqu
-                if (pk == NP) return fin("s.mm[" + d + "] = " + (m.IsReg() ? "s.mm[" + rm + "]" : std::string("s.read_u64(ea)")) + ";");
+                if (pk == NP) return fin("s.mm[" + d + "] = " + (m.IsReg() ? "s.mm[" + rm + "]" : std::string("read_u64(mem, ea)")) + ";");
                 if (pk != P66 && pk != PF3) return false;
                 return fin("s.xmm[" + d + "] = " + x128 + ";");
             case 0x7F: // movq mm/m64, mm / movdqa / movdqu stores
-                if (pk == NP) return m.IsReg() ? fin("s.mm[" + rm + "] = s.mm[" + d + "];") : fin("s.write_u64(ea, s.mm[" + d + "]);");
+                if (pk == NP) return m.IsReg() ? fin("s.mm[" + rm + "] = s.mm[" + d + "];") : fin("write_u64(mem, ea, s.mm[" + d + "]);");
                 if (pk != P66 && pk != PF3) return false;
-                return m.IsReg() ? fin("s.xmm[" + rm + "] = s.xmm[" + d + "];") : fin("s.write_v128(ea, s.xmm[" + d + "]);");
+                return m.IsReg() ? fin("s.xmm[" + rm + "] = s.xmm[" + d + "];") : fin("write_v128(mem, ea, s.xmm[" + d + "]);");
             case 0xDB: case 0xDF: case 0xEB: case 0xEF:
                 if (pk != P66) return false;
                 return fin("s.sse_logic(" + d + ", " + x128 + ", " + N(op == 0xDB ? 0 : op == 0xDF ? 1 : op == 0xEB ? 2 : 3) + ");");
@@ -1996,46 +2066,46 @@ private:
             auto fin = [&](const std::string& body) { return Finish(len, "{ " + pre + body + " }"); };
             const int r = m.reg;
             switch (op) {
-                case 0xD8: return fin(FArith(r, St(0), "s.read_f32(ea)"));
-                case 0xDC: return fin(FArith(r, St(0), "s.read_f64(ea)"));
-                case 0xDA: return fin(FArith(r, St(0), "static_cast<double>(static_cast<int32_t>(s.read_u32(ea)))"));
-                case 0xDE: return fin(FArith(r, St(0), "static_cast<double>(static_cast<int16_t>(s.read_u16(ea)))"));
+                case 0xD8: return fin(FArith(r, St(0), "read_f32(mem, ea)"));
+                case 0xDC: return fin(FArith(r, St(0), "read_f64(mem, ea)"));
+                case 0xDA: return fin(FArith(r, St(0), "static_cast<double>(static_cast<int32_t>(read_u32(mem, ea)))"));
+                case 0xDE: return fin(FArith(r, St(0), "static_cast<double>(static_cast<int16_t>(read_u16(mem, ea)))"));
                 case 0xD9:
                     switch (r) {
-                        case 0: return fin("s.fpu_push(s.read_f32(ea));");
-                        case 2: return fin("s.write_f32(ea, " + St(0) + ");");
-                        case 3: return fin("s.write_f32(ea, s.fpu_pop());");
-                        case 5: return fin("s.fpu_cw = s.read_u16(ea);");
-                        case 7: return fin("s.write_u16(ea, s.fpu_cw);");
+                        case 0: return fin("s.fpu_push(read_f32(mem, ea));");
+                        case 2: return fin("write_f32(mem, ea, " + St(0) + ");");
+                        case 3: return fin("write_f32(mem, ea, s.fpu_pop());");
+                        case 5: return fin("s.fpu_cw = read_u16(mem, ea);");
+                        case 7: return fin("write_u16(mem, ea, s.fpu_cw);");
                         default: return false; // fldenv / fnstenv
                     }
                 case 0xDB:
                     switch (r) {
-                        case 0: return fin("s.fpu_push(static_cast<double>(static_cast<int32_t>(s.read_u32(ea))));");
-                        case 1: return fin("s.write_u32(ea, static_cast<uint32_t>(s.fpu_to_int<int32_t>(s.fpu_pop(), true)));");
-                        case 2: return fin("s.write_u32(ea, static_cast<uint32_t>(s.fpu_to_int<int32_t>(" + St(0) + ", false)));");
-                        case 3: return fin("s.write_u32(ea, static_cast<uint32_t>(s.fpu_to_int<int32_t>(s.fpu_pop(), false)));");
+                        case 0: return fin("s.fpu_push(static_cast<double>(static_cast<int32_t>(read_u32(mem, ea))));");
+                        case 1: return fin("write_u32(mem, ea, static_cast<uint32_t>(s.fpu_to_int<int32_t>(s.fpu_pop(), true)));");
+                        case 2: return fin("write_u32(mem, ea, static_cast<uint32_t>(s.fpu_to_int<int32_t>(" + St(0) + ", false)));");
+                        case 3: return fin("write_u32(mem, ea, static_cast<uint32_t>(s.fpu_to_int<int32_t>(s.fpu_pop(), false)));");
                         case 5: return fin("s.fpu_push(s.read_f80(ea));");
                         case 7: return fin("s.write_f80(ea, s.fpu_pop());");
                         default: return false;
                     }
                 case 0xDD:
                     switch (r) {
-                        case 0: return fin("s.fpu_push(s.read_f64(ea));");
-                        case 1: return fin("s.write_u64(ea, static_cast<uint64_t>(s.fpu_to_int<int64_t>(s.fpu_pop(), true)));");
-                        case 2: return fin("s.write_f64(ea, " + St(0) + ");");
-                        case 3: return fin("s.write_f64(ea, s.fpu_pop());");
-                        case 7: return fin("s.write_u16(ea, s.fpu_status());");
+                        case 0: return fin("s.fpu_push(read_f64(mem, ea));");
+                        case 1: return fin("write_u64(mem, ea, static_cast<uint64_t>(s.fpu_to_int<int64_t>(s.fpu_pop(), true)));");
+                        case 2: return fin("write_f64(mem, ea, " + St(0) + ");");
+                        case 3: return fin("write_f64(mem, ea, s.fpu_pop());");
+                        case 7: return fin("write_u16(mem, ea, s.fpu_status());");
                         default: return false; // frstor / fnsave
                     }
                 default: // 0xDF
                     switch (r) {
-                        case 0: return fin("s.fpu_push(static_cast<double>(static_cast<int16_t>(s.read_u16(ea))));");
-                        case 1: return fin("s.write_u16(ea, static_cast<uint16_t>(s.fpu_to_int<int16_t>(s.fpu_pop(), true)));");
-                        case 2: return fin("s.write_u16(ea, static_cast<uint16_t>(s.fpu_to_int<int16_t>(" + St(0) + ", false)));");
-                        case 3: return fin("s.write_u16(ea, static_cast<uint16_t>(s.fpu_to_int<int16_t>(s.fpu_pop(), false)));");
-                        case 5: return fin("s.fpu_push(static_cast<double>(static_cast<int64_t>(s.read_u64(ea))));");
-                        case 7: return fin("s.write_u64(ea, static_cast<uint64_t>(s.fpu_to_int<int64_t>(s.fpu_pop(), false)));");
+                        case 0: return fin("s.fpu_push(static_cast<double>(static_cast<int16_t>(read_u16(mem, ea))));");
+                        case 1: return fin("write_u16(mem, ea, static_cast<uint16_t>(s.fpu_to_int<int16_t>(s.fpu_pop(), true)));");
+                        case 2: return fin("write_u16(mem, ea, static_cast<uint16_t>(s.fpu_to_int<int16_t>(" + St(0) + ", false)));");
+                        case 3: return fin("write_u16(mem, ea, static_cast<uint16_t>(s.fpu_to_int<int16_t>(s.fpu_pop(), false)));");
+                        case 5: return fin("s.fpu_push(static_cast<double>(static_cast<int64_t>(read_u64(mem, ea))));");
+                        case 7: return fin("write_u64(mem, ea, static_cast<uint64_t>(s.fpu_to_int<int64_t>(s.fpu_pop(), false)));");
                         default: return false; // fbld / fbstp
                     }
             }
@@ -2113,7 +2183,7 @@ private:
                     default: return false;
                 }
             default: // 0xDF
-                if (b1 == 0xE0) return Finish(len, "s.eax = (s.eax & 0xFFFF0000u) | s.fpu_status();");
+                if (b1 == 0xE0) return Finish(len, "eax = (eax & 0xFFFF0000u) | s.fpu_status();");
                 if (r == 5 || r == 6) return Finish(len, "s.fcomi(" + St(0) + ", " + sti + "); (void)s.fpu_pop();");
                 return false;
         }
@@ -2378,8 +2448,7 @@ public:
         }
         std::ostringstream out;
         out << "void " << SubName(fn.entry_va) << "(macky_lifted::X86State& s) {\n"
-            << "    const uint32_t frame_esp = s.esp;\n"
-            << "    (void)frame_esp;\n";
+            << "    MACKY_LX_ENTER;\n"; // GPRs + guest base in locals, frame_esp = esp (LocalPrelude())
         for (size_t k = 0; k < order.size(); ++k) {
             if (refs_.count(order[k])) out << LabelName(order[k]) << ":\n";
             out << bodies[k];
@@ -2394,10 +2463,11 @@ private:
             refs_.insert(t);
             return "goto " + LabelName(t) + ";";
         }
-        if (cfg_.functions.count(t)) return "{ " + SubName(t) + "(s); return; }";
-        return "{ s.interp(s, " + H(t) + ", frame_esp); return; }";
+        if (cfg_.functions.count(t)) return "{ MACKY_LX_SAVE; " + SubName(t) + "(s); return; }";
+        return "{ MACKY_LX_SAVE; s.interp(s, " + H(t) + ", frame_esp); return; }";
     }
 
+    // Runs right after MACKY_LX_LOAD, so the locals equal s: the interpreter path returns without saving.
     static std::string RetCheck(uint32_t ret) {
         return " if (s.eip != " + H(ret) + ") { s.interp(s, s.eip, frame_esp); return; }";
     }
@@ -2407,13 +2477,13 @@ private:
         const std::string R = H(ret);
         switch (in.call) {
             case CallKind::Direct:
-                if (in.target == ret) return "s.push32(" + R + ");"; // call $+5: get-EIP idiom
-                if (cfg_.functions.count(in.target)) return "s.push32(" + R + "); " + SubName(in.target) + "(s);" + RetCheck(ret);
-                return "s.push32(" + R + "); s.interp(s, " + H(in.target) + ", s.esp);" + RetCheck(ret);
+                if (in.target == ret) return Push(32, R); // call $+5: get-EIP idiom
+                if (cfg_.functions.count(in.target)) return Push(32, R) + " MACKY_LX_SAVE; " + SubName(in.target) + "(s); MACKY_LX_LOAD;" + RetCheck(ret);
+                return Push(32, R) + " MACKY_LX_SAVE; s.interp(s, " + H(in.target) + ", s.esp); MACKY_LX_LOAD;" + RetCheck(ret);
             case CallKind::Import:
                 ++res_.wrapped_calls_resolved;
                 if (!in.native.empty()) return in.native;
-                return "s.push32(" + R + "); s.import_call(s, " + H(in.iat_va) + ", \"" + EscapeLiteral(in.import_name) + "\");";
+                return Push(32, R) + " MACKY_LX_SAVE; s.import_call(s, " + H(in.iat_va) + ", \"" + EscapeLiteral(in.import_name) + "\"); MACKY_LX_LOAD;";
             default: {
                 ++res_.indirect_dispatch_sites;
                 std::string sw;
@@ -2424,7 +2494,7 @@ private:
                 }
                 const std::string fallback = "if (!lifted_dispatch(s, t)) s.interp(s, t, s.esp);";
                 std::string body = sw.empty() ? fallback : "switch (t) { " + sw + "default: " + fallback + " break; }";
-                return "{ const uint32_t t = " + in.target_expr + "; s.push32(" + R + "); " + body + " }" + RetCheck(ret);
+                return "{ const uint32_t t = " + in.target_expr + "; " + Push(32, R) + " MACKY_LX_SAVE; " + body + " MACKY_LX_LOAD; }" + RetCheck(ret);
             }
         }
     }
@@ -2434,7 +2504,8 @@ private:
         std::ostringstream out;
         if (b.end == X86BlockEnd::Fallback) {
             ++res_.fallback_stubs;
-            out << "    s.interp(s, " << H(b.start_va) << ", frame_esp); // " << Reason(b.fallback_reason) << "\n"
+            out << "    MACKY_LX_SAVE;\n"
+                << "    s.interp(s, " << H(b.start_va) << ", frame_esp); // " << Reason(b.fallback_reason) << "\n"
                 << "    return;\n";
             return out.str();
         }
@@ -2464,16 +2535,16 @@ private:
                 fall(b.end_va);
                 break;
             case X86BlockEnd::Return:
-                out << "    s.eip = s.pop32();";
-                if (last->ret_imm) out << " s.esp += " << last->ret_imm << "u;";
-                out << " return;\n";
+                out << "    s.eip = pop32(mem, esp);";
+                if (last->ret_imm) out << " esp += " << last->ret_imm << "u;";
+                out << " MACKY_LX_SAVE; return;\n";
                 break;
             case X86BlockEnd::ImportJump:
                 ++res_.wrapped_calls_resolved;
                 if (!last->native.empty()) {
-                    out << "    { const uint32_t ra = s.pop32(); " << last->native << " s.eip = ra; }\n";
+                    out << "    { const uint32_t ra = pop32(mem, esp); " << last->native << " s.eip = ra; MACKY_LX_SAVE; }\n";
                 } else {
-                    out << "    { const uint32_t ra = s.read_u32(s.esp); s.import_call(s, " << H(last->iat_va) << ", \""
+                    out << "    { const uint32_t ra = read_u32(mem, esp); MACKY_LX_SAVE; s.import_call(s, " << H(last->iat_va) << ", \""
                         << EscapeLiteral(last->import_name) << "\"); s.eip = ra; }\n";
                 }
                 out << "    return;\n";
@@ -2486,11 +2557,11 @@ private:
                     sw += "case " + H(t) + ": goto " + LabelName(t) + "; ";
                 }
                 for (uint32_t t : last->tail_targets) {
-                    if (cfg_.functions.count(t)) sw += "case " + H(t) + ": " + SubName(t) + "(s); return; ";
+                    if (cfg_.functions.count(t)) sw += "case " + H(t) + ": MACKY_LX_SAVE; " + SubName(t) + "(s); return; ";
                 }
                 out << "    { const uint32_t t = " << last->target_expr << "; ";
                 if (!sw.empty()) out << "switch (t) { " << sw << "default: break; } ";
-                out << "if (s.esp == frame_esp && lifted_dispatch(s, t)) return; s.interp(s, t, frame_esp); return; }\n";
+                out << "MACKY_LX_SAVE; if (esp == frame_esp && lifted_dispatch(s, t)) return; s.interp(s, t, frame_esp); return; }\n";
                 break;
             }
             case X86BlockEnd::Fallback:
@@ -2543,7 +2614,7 @@ LiftResult LiftRoots(const PeImage& pe, const std::vector<uint32_t>& roots, cons
     std::ostringstream out;
     out << "// Generated by macky::X86StaticLifter: x86 -> C++17, compiled ahead-of-time to ARM64.\n";
     if (NeedsVfs(pb)) out << "#include \"macky/win32_vfs.hpp\"\n";
-    out << X86StaticLifter::RuntimePrelude() << "\n";
+    out << X86StaticLifter::RuntimePrelude() << LocalPrelude() << "\n";
     out << "namespace {\n\n";
     for (const auto& [va, fn] : cfg.functions) out << "void " << SubName(va) << "(macky_lifted::X86State& s);\n";
     out << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va);\n\n";
@@ -2614,7 +2685,7 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
     hdr << "// Generated by macky::X86StaticLifter::LiftModule: x86 -> C++17, compiled ahead-of-time to ARM64.\n"
         << "#pragma once\n";
     if (NeedsVfs(pb)) hdr << "#include \"macky/win32_vfs.hpp\"\n";
-    hdr << X86StaticLifter::RuntimePrelude() << "\n"
+    hdr << X86StaticLifter::RuntimePrelude() << LocalPrelude() << "\n"
         << "namespace macky_module {\n\n";
     for (const auto& [va, fn] : cfg.functions) hdr << "void " << SubName(va) << "(macky_lifted::X86State& s);\n";
     hdr << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va);\n\n"
