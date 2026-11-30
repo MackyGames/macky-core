@@ -9,7 +9,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 *(Todos los P0 completados.)*
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
-- [ ] **D3D9 P1 (opcional/restante):** texgen y gamma ramp al presentar.
+- [ ] **D3D9 FFP restante (tras Lote 12):** `D3DRS_INDEXEDVERTEXBLENDENABLE`, `D3DVBF_TWEENING` y `D3DFILL_POINT` siguen cayendo a respaldo (`other`); probar en píxeles las ops 17–23 (PREMODULATE, MODULATE*_ADD*, BUMPENVMAP/LUMINANCE con V8U8 real) y la LUT de gamma leyendo el drawable.
 - [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
@@ -29,6 +29,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-11-30: **Lote 12: FFP completo + features GPU en Metal (D3D9):** `D3DFILL_WIREFRAME` (`setTriangleFillMode`), `D3DRS_DEPTHBIAS`/`SLOPESCALEDEPTHBIAS` (`setDepthBias`, ×2^24), instancing real con `SetStreamSourceFreq` (`MTLVertexStepFunctionPerInstance` + `instanceCount`), 8 stages y 8 juegos de texcoords, ops 17–23, texgen (`TCI_CAMERASPACE*`, `SPHEREMAP`) + `D3DTS_TEXTUREn` con `COUNT1..4`/`PROJECTED`, vertex blending 1..3 pesos, `D3DRS_SRGBWRITEENABLE` (FFP y pixel shaders, traductor v5) y `SetGammaRamp` como LUT en `present_fragment`. Fuera los respaldos `wireframe`, `stages_gt_4` y `texcoord_gt_3`. Probado en M4 Pro con `MTL_DEBUG_LAYER=1` en Metal 4 y `MACKY_GPU_LEGACY=1` (`ctest` 21/21; frame del bridge con `gpu>0 cpu=0 fallbacks=0`).
 - [x] 2026-11-30: **Rebanada vertical `DXGI` + `D3D12` sobre `render_core/gpu/` (Metal 4):** [dxgi_types.hpp](include/macky/dxgi/dxgi_types.hpp), [dxgi_device.hpp](include/macky/dxgi/dxgi_device.hpp), [dxgi_device.cpp](src/render_core/frontends/dxgi/dxgi_device.cpp), [d3d12_types.hpp](include/macky/d3d12/d3d12_types.hpp), [d3d12_device.hpp](include/macky/d3d12/d3d12_device.hpp), [d3d12_device.cpp](src/render_core/frontends/d3d12/d3d12_device.cpp) y [test_d3d12_metal4.cpp](tests/test_d3d12_metal4.cpp). C++17 puro sobre `gpu_metal4.mm`: fusión de barreras (4→1), `ClearRenderTargetView` como `loadAction`, `DrawInstanced`/`DrawIndexedInstanced` + `CopyBufferRegion`, `Fence` timeline y `DxgiSwapChain` (`ResizeBuffers` 2→3). Probado en M4 Pro real con `MTL_DEBUG_LAYER=1` (`ctest` 21/21).
 - [x] 2026-11-30: **Pulido `DDrawPresenter` (doble buffer sin copia + `DetachSurface`) y `ShaderAotPreparer` con `MTL4Archive`:** caché LRU de 4 `MTLBuffer` `bytesNoCopy` (0 misses en 10 flips), `DetachSurface()` al liberar primaria en [x86_ddraw.cpp](src/x86_recomp/x86_ddraw.cpp), y serialización atómica `pipelines_mtl4.archive` con `MTL4Compiler` + checksum/tamaño contra `EXC_BAD_ACCESS` de `newArchiveWithURL:` en archivos corruptos (documentado en [docs/sintomas.md](docs/sintomas.md)). Probado con `MTL_DEBUG_LAYER=1` (`ctest` 21/21).
 

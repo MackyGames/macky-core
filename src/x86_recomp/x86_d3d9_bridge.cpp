@@ -253,11 +253,11 @@ struct StateBlockData {
 };
 
 // Why a draw left the Metal path this frame (P0.5: fallbacks must be visible, not silent).
+// (Lote 12: wireframe, more than 4 stages and texcoord sets > 3 run on Metal: no reason left.)
 enum class FallbackReason : uint32_t {
-    Wireframe, PointList, StagesGt4, TexcoordGt3, ShaderFail, Non2dTex, Other, Count
+    PointList, ShaderFail, Non2dTex, Other, Count
 };
-constexpr const char* kFallbackNames[] = {"wireframe", "pointlist", "stages_gt_4",
-                                          "texcoord_gt_3", "shader_fail", "non2d_tex", "other"};
+constexpr const char* kFallbackNames[] = {"pointlist", "shader_fail", "non2d_tex", "other"};
 static_assert(sizeof(kFallbackNames) / sizeof(kFallbackNames[0]) == static_cast<size_t>(FallbackReason::Count),
               "one name per FallbackReason");
 
@@ -292,7 +292,8 @@ struct DrawCache {
     const char* shader_err = nullptr;
     const char* stage_err = nullptr;
     const char* layout_err = nullptr;
-    bool fill_err = false;
+    bool fill_err = false;            // D3DFILL_POINT (Metal has no point fill mode)
+    const char* blend_err = nullptr;  // indexed vertex blending / tweening (not on Metal yet)
     bool prog_vs = false, ps30 = false;
     uint32_t stream_mask = 0; // streams the layout reads
     const void* ps_shader = nullptr; // Bridge::GpuShader of dev.ps when translatable
@@ -323,6 +324,7 @@ struct Bridge {
     // take the CPU from the threads that load. MACKY_NO_VSYNC=1 turns it off.
     uint64_t next_vsync_us = 0;
     bool no_vsync = false;
+    bool log_presents = false; // MACKY_LOG_PRESENTS=1: the per-Present draw counters for every frame
     std::unordered_map<uint32_t, softraster::Target> targets; // render target surface -> pixels
 
     // Metal GPU path (Phase 2): fixed-function and programmable (VS / PS translated to MSL)
@@ -345,6 +347,12 @@ struct Bridge {
     struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; };
     std::unique_ptr<MetalBackend> gpu;
     void* present_layer = nullptr; // CAMetalLayer handed to gpu->SetPresentLayer (PresentToLayer)
+    // SetGammaRamp (D3DGAMMARAMP: red, green, blue x 256 WORDs); identity until the game sets one.
+    std::array<uint16_t, 3 * 256> gamma_ramp = [] {
+        std::array<uint16_t, 3 * 256> r{};
+        for (uint32_t i = 0; i < 3 * 256; ++i) r[i] = static_cast<uint16_t>((i & 255u) * 257u);
+        return r;
+    }();
     bool dump_gpu = false;  // MACKY_DUMP_GPU: dump frames come from the GPU instead of the reference rasterizer
     bool frame_cpu = false; // this frame is drawn by the reference rasterizer (a dump frame)
     std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture / cube / volume object -> every level
@@ -1243,7 +1251,7 @@ uint32_t PresentFrame(Bridge& b) {
     PresentToLayer(b);
     b.cpu_frame_targets.clear();
     if (b.gpu) b.gpu->Flush();
-    if (b.dev.frames <= 3 || (b.dev.frames % 300) == 0) {
+    if (b.log_presents || b.dev.frames <= 3 || (b.dev.frames % 300) == 0) {
         std::fprintf(stderr, "[x86 D3D9 Present #%llu] draws=%llu gpu=%llu cpu=%llu fallbacks=%llu t=%.3fs\n",
                      static_cast<unsigned long long>(b.dev.frames), static_cast<unsigned long long>(b.dev.draws),
                      static_cast<unsigned long long>(b.gpu_draws), static_cast<unsigned long long>(b.cpu_draws),
@@ -2003,7 +2011,16 @@ void CurrentElements(Bridge& b, std::vector<VertexElement>& out) {
     if (pos == 0x2u) { out.push_back({0, off, 2, 0, 0}); off += 12; }                // XYZ
     else if (pos == 0x4u) { out.push_back({0, off, 3, 9, 0}); off += 16; }           // XYZRHW -> POSITIONT
     else if (pos == 0x4002u) { out.push_back({0, off, 3, 0, 0}); off += 16; }        // XYZW
-    else if (pos >= 0x6u && pos <= 0xEu) { out.push_back({0, off, 2, 0, 0}); off += 12 + ((pos - 4u) / 2u) * 4u; } // XYZBn
+    else if (pos >= 0x6u && pos <= 0xEu) { // XYZB1..B5: BLENDWEIGHT floats, the last beta may be BLENDINDICES
+        out.push_back({0, off, 2, 0, 0});
+        off += 12;
+        const uint32_t betas = (pos - 4u) / 2u;
+        const bool last_idx = (f & 0x1000u) || (f & 0x8000u); // D3DFVF_LASTBETA_UBYTE4 / LASTBETA_D3DCOLOR
+        const uint32_t weights = last_idx ? betas - 1u : betas;
+        if (weights > 0) out.push_back({0, off, std::min(weights, 4u) - 1u, 1, 0}); // FLOAT1..4
+        off += weights * 4u;
+        if (last_idx) { out.push_back({0, off, (f & 0x1000u) ? 5u : 4u, 2, 0}); off += 4; } // UBYTE4 / D3DCOLOR
+    }
     if (f & 0x10u) { out.push_back({0, off, 2, 3, 0}); off += 12; } // NORMAL
     if (f & 0x20u) { out.push_back({0, off, 0, 4, 0}); off += 4; }  // PSIZE
     if (f & 0x40u) { out.push_back({0, off, 4, 10, 0}); off += 4; } // DIFFUSE
@@ -2360,10 +2377,11 @@ void RefreshDrawCache(Bridge& b) {
             int slot = -1;
             if ((e.usage == 0 || e.usage == 9) && e.index == 0) { slot = kGpuAttrPosition; if (e.usage == 9) g.pretransformed = true; }
             else if (e.usage == 10 && e.index < 2) slot = static_cast<int>(kGpuAttrColor0 + e.index);
-            else if (e.usage == 5 && e.index < 4) slot = static_cast<int>(kGpuAttrTex0 + e.index);
-            else if (e.usage == 3 && e.index == 0) slot = kGpuAttrNormal;    // D3DDECLUSAGE_NORMAL (lighting)
+            else if (e.usage == 5 && e.index < kGpuMaxTexCoords) slot = static_cast<int>(kGpuAttrTex0 + e.index);
+            else if (e.usage == 3 && e.index == 0) slot = kGpuAttrNormal;    // D3DDECLUSAGE_NORMAL (lighting, texgen)
             else if (e.usage == 4 && e.index == 0) slot = kGpuAttrPointSize; // D3DDECLUSAGE_PSIZE
-            if (slot < 0) continue; // blend weights, tangents...: not used by the FF path yet
+            else if (e.usage == 1 && e.index == 0) slot = kGpuAttrBlendWeight; // D3DDECLUSAGE_BLENDWEIGHT
+            if (slot < 0) continue; // blend indices, tangents...: not used by the FF path
             const GpuVertexFormat f = GpuFormatFromDecl(e.type);
             if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; break; }
             if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; break; }
@@ -2412,38 +2430,35 @@ void RefreshDrawCache(Bridge& b) {
         g.stage_count = 0;
         c.stage_err = nullptr;
         uint32_t stages = 0;
-        while (!d.ps && stages < 8 && d.tss[stages][1] > 1u) ++stages;
-        if (stages > kGpuMaxStages) {
-            c.stage_err = "more than 4 texture stages";
-        } else {
-            g.stage_count = stages;
-            for (uint32_t s = 0; s < stages; ++s) {
-                const auto& t = d.tss[s];
-                GpuTextureStage& st = g.stages[s];
-                st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
-                st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
-                st.result_arg = t[28];
-                // D3DTSS_TEXCOORDINDEX: the set (low word) only matters for D3DTSS_TCI_PASSTHRU.
-                const uint32_t tci = t[11] >> 16;
-                if (tci == 0u && (t[11] & 0xFFFFu) > 3u) { c.stage_err = "texcoord index > 3"; break; }
-                // D3DTSS_TCI_SPHEREMAP (and unknown modes): no checked formula yet, open.
-                if (tci > 3u) { c.stage_err = "D3DTSS_TCI_SPHEREMAP / unknown texgen"; break; }
-                FillSamplerState(st, d.sampler[s]);
-            }
+        while (!d.ps && stages < kGpuMaxStages && d.tss[stages][1] > 1u) ++stages;
+        g.stage_count = stages;
+        auto tss_f = [](uint32_t bits) { float f; std::memcpy(&f, &bits, 4); return f; };
+        for (uint32_t s = 0; s < stages; ++s) {
+            const auto& t = d.tss[s];
+            GpuTextureStage& st = g.stages[s];
+            st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
+            st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
+            st.result_arg = t[28];
+            // D3DTSS_BUMPENVMAT00 (7), 01 (8), 10 (9), 11 (10), BUMPENVLSCALE (22), BUMPENVLOFFSET (23).
+            for (int k = 0; k < 4; ++k) st.bump_mat[k] = tss_f(t[7 + k]);
+            st.bump_lscale = tss_f(t[22]);
+            st.bump_loffset = tss_f(t[23]);
+            if ((t[11] & 0xFFFFu) >= kGpuMaxTexCoords) { c.stage_err = "texcoord index > 7"; break; }
+            FillSamplerState(st, d.sampler[s]);
         }
     }
 
-    // ---- Texture coordinates per stage, for the fixed-function vertex stage: D3DTSS_TEXCOORDINDEX
-    // (set + D3DTSS_TCI_* texgen), D3DTSS_TEXTURETRANSFORMFLAGS and D3DTS_TEXTURE0 + s. Filled for
-    // all 4 stages, also past stage_count and with a pixel shader (its t# N reads stage N's).
-    if (m & (kDirtyTss | kDirtySampler | kDirtyShaders | kDirtyTransforms)) {
-        for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+    // ---- Output texcoords of the fixed-function vertex stage, one per stage whatever its
+    // COLOROP (a pixel shader reads them as t0..t7): D3DTSS_TEXCOORDINDEX (set | D3DTSS_TCI_*),
+    // D3DTSS_TEXTURETRANSFORMFLAGS (24) and D3DTS_TEXTURE0..7 (16..23).
+    if (m & (kDirtyTss | kDirtyTransforms | kDirtyShaders)) {
+        for (uint32_t s = 0; s < kGpuMaxTexCoords; ++s) {
             const auto& t = d.tss[s];
-            GpuTextureStage& st = g.stages[s];
-            st.texcoord_index = std::min<uint32_t>(t[11] & 0xFFFFu, 7u);
-            st.texgen = t[11] >> 16;
-            st.transform_flags = t[24];
-            std::memcpy(st.texture_matrix, Transform(d, 16u + s).data(), 64); // D3DTS_TEXTURE0 = 16
+            GpuTexCoordGen& tc = g.texcoords[s];
+            tc.index = (t[11] & 0xFFFFu) & 7u;
+            tc.gen = t[11] >> 16;
+            tc.transform = t[24];
+            if ((tc.transform & 0xFFu) != 0u) std::memcpy(tc.matrix, Transform(d, 16u + s).data(), 64);
         }
     }
 
@@ -2454,7 +2469,22 @@ void RefreshDrawCache(Bridge& b) {
     // FOGVERTEXMODE D3DFOG_NONE, FOGSTART 0.0, FOGEND 1.0, FOGDENSITY 1.0, RANGEFOGENABLE FALSE;
     // ps_3_0 does its own fog: the fixed-function blend is off for it.
     if (m & (kDirtyRs | kDirtyTargets | kDirtyShaders | kDirtyVertexFormat)) {
-        c.fill_err = RsOr(d, 8, 3) != 3; // D3DRS_FILLMODE != SOLID
+        // D3DRS_FILLMODE: SOLID 3, WIREFRAME 2 (Metal line fill), POINT 1 (no Metal equivalent).
+        c.fill_err = RsOr(d, 8, 3) == 1;
+        g.wireframe = RsOr(d, 8, 3) == 2;
+        g.depth_bias = rs_f(195, 0.0f);             // D3DRS_DEPTHBIAS
+        g.slope_scale_depth_bias = rs_f(175, 0.0f); // D3DRS_SLOPESCALEDEPTHBIAS
+        g.srgb_write = RsOr(d, 194, 0) != 0;        // D3DRS_SRGBWRITEENABLE
+        // D3DRS_VERTEXBLEND (151): 1WEIGHTS..3WEIGHTS blend 2..4 world matrices; 0WEIGHTS (256)
+        // is one matrix with weight 1 (= off). TWEENING (255) and D3DRS_INDEXEDVERTEXBLENDENABLE
+        // (167) are not on Metal yet.
+        {
+            const uint32_t vbf = RsOr(d, 151, 0);
+            c.blend_err = nullptr;
+            g.vertex_blend = (!c.prog_vs && !g.pretransformed && vbf >= 1u && vbf <= 3u) ? vbf : 0u;
+            if (!c.prog_vs && !g.pretransformed && vbf == 255u) c.blend_err = "vertex tweening";
+            else if (g.vertex_blend && RsOr(d, 167, 0) != 0) c.blend_err = "indexed vertex blending";
+        }
         g.scissor_enable = RsOr(d, 174, 0) != 0;
         g.cull = RsOr(d, 22, 3);
         g.depth_test = RsOr(d, 7, 0) != 0 && d.depth_stencil != 0;
@@ -2512,6 +2542,8 @@ void RefreshDrawCache(Bridge& b) {
         MatMul4(wv, Transform(d, 3).data(), g.wvp);                    // * PROJECTION
         std::memcpy(g.world, Transform(d, 256).data(), 64);
         std::memcpy(g.view, Transform(d, 2).data(), 64);
+        std::memcpy(g.proj, Transform(d, 3).data(), 64);
+        for (uint32_t i = 0; i < 3; ++i) std::memcpy(g.world_blend[i], Transform(d, 257u + i).data(), 64); // WORLDMATRIX(1..3)
         // Table fog depth ("Eye-Relative vs. Z-based Depth", Direct3D 9): eye-relative w when the
         // projection matrix is perspective (_34 != 0, D3DPRASTERCAPS_WFOG), else z (ZFOG).
         g.fog_wfog = Transform(d, 3)[11] != 0.0f;
@@ -2581,7 +2613,8 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     // Constant banks: pointers taken per draw (the vectors belong to the device state).
     if (c.prog_vs) { g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b; }
     if (d.ps) { g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b; }
-    if (c.fill_err) return "fill mode";
+    if (c.fill_err) return "fill mode point";
+    if (c.blend_err) return c.blend_err;
     const uint32_t type = a[1];
     switch (type) {
         case 2: g.primitive = GpuPrimitive::Lines; break;
@@ -2605,12 +2638,25 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     size_t idx_src_size = 0;
     uint32_t prims = 0, first_index = 0;
     if (kind == 0 || kind == 1) {
+        // Instancing (SetStreamSourceFreq, DrawIndexedPrimitive only): the geometry stream holds
+        // D3DSTREAMSOURCE_INDEXEDDATA (1 << 30) | instance count, per-instance streams
+        // D3DSTREAMSOURCE_INSTANCEDATA (2 << 30) | step ("Efficiently Drawing Multiple Instances
+        // of Geometry", Direct3D 9). Other draws ignore the frequencies.
+        uint32_t instances = 1;
+        if (kind == 1) {
+            for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+                if (d.stream_freq[s] & 0x40000000u) instances = std::max(1u, d.stream_freq[s] & 0x3FFFFFFFu);
+            }
+        }
+        g.instance_count = instances;
         for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
             if (!(c.stream_mask & (1u << s))) continue;
             GpuVertexStream& vs = g.streams[s];
             if (!GpuBufferFor(b, d.streams[s][0], keep, vs.buffer, vs.data, vs.size)) return "vertex buffer";
             vs.offset = d.streams[s][1];
             vs.stride = d.streams[s][2];
+            vs.instance_step_rate = (instances > 1 && (d.stream_freq[s] & 0x80000000u))
+                                        ? std::max(1u, d.stream_freq[s] & 0x3FFFFFFFu) : 0u;
         }
     }
     switch (kind) {
@@ -2684,11 +2730,8 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
 
 // Groups BuildGpuDraw's reasons for the per-frame fallback report.
 FallbackReason ClassifyFallback(const char* why) {
-    if (!std::strcmp(why, "fill mode")) return FallbackReason::Wireframe;
     if (!std::strcmp(why, "points with a vertex shader") || !std::strcmp(why, "point sprites with a pixel shader"))
         return FallbackReason::PointList;
-    if (!std::strcmp(why, "more than 4 texture stages")) return FallbackReason::StagesGt4;
-    if (!std::strcmp(why, "texcoord index > 3")) return FallbackReason::TexcoordGt3;
     if (!std::strcmp(why, "vertex shader not translatable") || !std::strcmp(why, "pixel shader not translatable"))
         return FallbackReason::ShaderFail;
     return FallbackReason::Other;
@@ -3159,12 +3202,20 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return RasterStatus(*b, a[2]);
     });
     s[20] = Ret(2, kOk); // SetDialogBoxMode
-    s[21] = Ret(4, kOk); // SetGammaRamp(iSwapChain, Flags, pRamp) (void)
-    s[22] = Method(3, [](X86HybridExecutor& e, const uint32_t* a) { // GetGammaRamp: identity
+    // SetGammaRamp(iSwapChain, Flags, pRamp) (void): the ramp goes to the direct presentation
+    // (present_fragment maps every channel through it). D3DSGR_CALIBRATE (1) asks for a
+    // calibrated ramp: there is no calibrator, the ramp is used as given (D3DCAPS2_CANCALIBRATEGAMMA off).
+    s[21] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[3]) return kOk;
+        std::array<uint16_t, 3 * 256> ramp{};
+        if (!e.ReadGuestBytes(a[3], ramp.data(), sizeof(ramp))) return kOk;
+        b->gamma_ramp = ramp;
+        if (b->gpu) b->gpu->SetGammaRamp(ramp.data());
+        return kOk;
+    });
+    s[22] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetGammaRamp: the ramp set last
         if (!a[2]) return kOk;
-        uint16_t ramp[3 * 256];
-        for (uint32_t i = 0; i < 256; ++i) ramp[i] = ramp[256 + i] = ramp[512 + i] = static_cast<uint16_t>(i * 257u);
-        e.WriteGuestBytes(a[2], ramp, sizeof(ramp));
+        e.WriteGuestBytes(a[2], b->gamma_ramp.data(), sizeof(b->gamma_ramp));
         return kOk;
     });
     // 23: CreateTexture(Width, Height, Levels, Usage, Format, Pool, ppTexture, pSharedHandle)
@@ -3825,6 +3876,7 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     b->live_capturing = b->exec->HasPresentFrameCallback();
     b->capturing = b->dump_capturing || b->live_capturing;
     if (const char* nv = std::getenv("MACKY_NO_VSYNC")) b->no_vsync = nv[0] != '\0' && nv[0] != '0';
+    if (const char* lp = std::getenv("MACKY_LOG_PRESENTS")) b->log_presents = lp[0] != '\0' && lp[0] != '0';
 
     // Metal GPU path unless MACKY_USE_SOFTRASTER (or no Metal device / metallib): then the
     // reference rasterizer draws capture frames only, as before.

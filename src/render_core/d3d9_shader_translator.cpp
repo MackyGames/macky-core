@@ -1597,6 +1597,9 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
             if (res.color_out_mask & (1u << n)) msl << "    float4 c" << n << " [[color(" << n << ")]];\n";
         if (em.writes_depth) msl << "    float depth [[depth(any)]];\n";
         msl << "};\n\n"
+            << "static inline float3 macky_linear_to_srgb(float3 c) {\n"
+            << "    c = saturate(c);\n"
+            << "    return select(1.055f * powr(c, 1.0f / 2.4f) - 0.055f, 12.92f * c, c <= 0.0031308f);\n}\n\n"
             << "static inline bool macky_alpha_pass(uint func, float a, float ref) {\n"
             << "    switch (func) {\n"
             << "        case 1: return false; case 2: return a < ref; case 3: return a == ref; case 4: return a <= ref;\n"
@@ -1656,11 +1659,16 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
                 << "        col.rgb = mix(misc.fog_color.rgb, col.rgb, saturate(ff));\n"
                 << "    }\n";
         }
+        // D3DRS_SRGBWRITEENABLE (misc.alpha_test.w): linear -> sRGB on the fixed-point outputs,
+        // after alpha test and fog (D3D9 hardware converts before blending).
+        msl << "#if !defined(MACKY_RT0_FLOAT)\n"
+            << "    if (misc.alpha_test.w != 0u) col.rgb = macky_linear_to_srgb(col.rgb);\n#endif\n";
         msl << "    MackyPsOut out;\n    out.c0 = col;\n";
         for (uint32_t n = 1; n < 4; ++n) {
             if (!(res.color_out_mask & (1u << n))) continue;
             msl << "#if defined(MACKY_RT" << n << "_FLOAT)\n    out.c" << n << " = oC" << n << ";\n#else\n    out.c" << n
-                << " = saturate(oC" << n << ");\n#endif\n";
+                << " = saturate(oC" << n << ");\n"
+                << "    if (misc.alpha_test.w != 0u) out.c" << n << ".rgb = macky_linear_to_srgb(out.c" << n << ".rgb);\n#endif\n";
         }
         if (em.writes_depth) msl << "    out.depth = saturate(oDepth);\n";
         msl << "    return out;\n}\n";

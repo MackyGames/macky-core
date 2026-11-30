@@ -196,7 +196,7 @@ private:
             st.color_op = in.color_op; st.color_arg1 = in.color_arg1; st.color_arg2 = in.color_arg2;
             st.alpha_op = in.alpha_op; st.alpha_arg1 = in.alpha_arg1; st.alpha_arg2 = in.alpha_arg2;
             st.color_arg0 = st.alpha_arg0 = st.result_arg = TA_CURRENT;
-            st.texcoord_index = 0;
+            g.texcoords[s].index = 0;
             st.address_u = st.address_v = st.address_w = TADDRESS_CLAMP;
             st.mag_filter = st.min_filter = TEXF_POINT;
             st.mip_filter = 0;

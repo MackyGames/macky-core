@@ -79,7 +79,7 @@ struct MslShaderMisc {
     float viewport[4];      // viewport w, h, 1/w, 1/h (vertex: D3D9 half-pixel offset)
     int32_t i[16][4];       // integer constants i0..i15 (loop / rep)
     uint32_t b[16];         // boolean constants b0..b15 (if)
-    uint32_t alpha_test[4]; // pixel: enable, D3DCMPFUNC, reference 0..255, -
+    uint32_t alpha_test[4]; // pixel: enable, D3DCMPFUNC, reference 0..255, D3DRS_SRGBWRITEENABLE
     float fog_color[4];     // pixel: D3DRS_FOGCOLOR rgb
     float fog_params[4];    // pixel: FOGSTART, FOGEND, FOGDENSITY, -
     uint32_t fog_mode[4];   // pixel: enable, D3DRS_FOGTABLEMODE, w-fog (depth = clip w, else z), -
@@ -105,7 +105,7 @@ class D3D9ShaderTranslator {
 public:
     // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
     // the translation of any instruction changes (a stale cached MSL is never reused).
-    static constexpr uint32_t kTranslatorVersion = 5;
+    static constexpr uint32_t kTranslatorVersion = 6; // 5: Lote 11-A predication/call/bump/varyings; 6: + SRGBWRITEENABLE in MackyPsOut
     // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
     static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);
