@@ -157,28 +157,63 @@ bool DecodeIconDir(const uint8_t* d, size_t n, DecodedWinCursor& out) {
     return DecodeIconDib(d + off, avail, hx, hy, is_icon, out);
 }
 
-// RIFF "ACON": the first "icon" chunk of LIST "fram" is a complete .cur/.ico file.
-bool DecodeAniFirstFrame(const uint8_t* d, size_t n, DecodedWinCursor& out) {
+// RIFF "ACON": "anih" (header: jifRate at +28), optional "rate" (jiffies per step) and "seq "
+// (frame index per step), and LIST "fram" with one "icon" chunk per frame, each a complete
+// .cur/.ico file. Without "seq " the steps are the frames in order; without "rate" every step lasts
+// jifRate. A jiffy is 1/60 s. The first step is also the static image.
+bool DecodeAni(const uint8_t* d, size_t n, DecodedWinCursor& out) {
     if (n < 12 || std::memcmp(d, "RIFF", 4) != 0 || std::memcmp(d + 8, "ACON", 4) != 0) return false;
+    uint32_t default_jif = 10; // the Windows default
+    std::vector<uint32_t> rates, seq;
+    std::vector<DecodedWinCursor> frames;
     size_t pos = 12;
     while (pos + 8 <= n) {
         const uint8_t* id = d + pos;
         size_t len = Rd32(d + pos + 4);
         const size_t body = pos + 8;
         if (len > n - body) len = n - body;
-        if (std::memcmp(id, "LIST", 4) == 0 && len >= 4 && std::memcmp(d + body, "fram", 4) == 0) {
+        if (std::memcmp(id, "anih", 4) == 0 && len >= 32) {
+            default_jif = Rd32(d + body + 28);
+        } else if (std::memcmp(id, "rate", 4) == 0) {
+            for (size_t i = 0; i + 4 <= len; i += 4) rates.push_back(Rd32(d + body + i));
+        } else if (std::memcmp(id, "seq ", 4) == 0) {
+            for (size_t i = 0; i + 4 <= len; i += 4) seq.push_back(Rd32(d + body + i));
+        } else if (std::memcmp(id, "LIST", 4) == 0 && len >= 4 && std::memcmp(d + body, "fram", 4) == 0) {
             size_t ip = body + 4;
             const size_t end = body + len;
             while (ip + 8 <= end) {
                 size_t ilen = Rd32(d + ip + 4);
                 if (ilen > end - (ip + 8)) ilen = end - (ip + 8);
-                if (std::memcmp(d + ip, "icon", 4) == 0) return DecodeIconDir(d + ip + 8, ilen, out);
+                if (std::memcmp(d + ip, "icon", 4) == 0) {
+                    DecodedWinCursor f;
+                    if (DecodeIconDir(d + ip + 8, ilen, f)) frames.push_back(std::move(f));
+                    else frames.emplace_back(); // keep indexes aligned with "seq "
+                }
                 ip += 8 + ilen + (ilen & 1u);
             }
         }
         pos = body + len + (len & 1u);
     }
-    return false;
+    size_t first = frames.size();
+    for (size_t i = 0; i < frames.size(); ++i)
+        if (frames[i].image.width) { first = i; break; }
+    if (first == frames.size()) return false;
+    const size_t nsteps = seq.empty() ? frames.size() : seq.size();
+    std::vector<DecodedWinCursor::Step> steps;
+    size_t base = first; // the frame of the first step is the static image (GetIconInfo, 1-frame case)
+    for (size_t st = 0; st < nsteps; ++st) {
+        const size_t fi = seq.empty() ? st : seq[st];
+        if (fi >= frames.size() || !frames[fi].image.width) continue;
+        if (steps.empty()) base = fi;
+        const uint32_t jif = st < rates.size() ? rates[st] : default_jif;
+        DecodedWinCursor::Step step;
+        step.image = frames[fi].image;
+        step.ms = std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(jif) * 1000u + 30u) / 60u));
+        steps.push_back(std::move(step));
+    }
+    out = std::move(frames[base]);
+    if (steps.size() > 1) out.steps = std::move(steps);
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -201,8 +236,14 @@ std::unordered_map<uint32_t, std::shared_ptr<const DecodedWinCursor>> g_cursors;
 std::unordered_map<uint32_t, GuestBitmap> g_bitmaps;
 uint32_t g_next_cursor_handle = 0x00C50004u;
 uint32_t g_next_bitmap_handle = 0x00C60004u;
-constexpr uint32_t kArrowCursor = 0x6B00u; // what LoadCursorA(NULL, IDC_*) hands out
+// LoadCursorA(NULL, IDC_*) hands out one stable handle per system cursor (base + IDC value), so
+// SetCursor tells arrow, hand, hourglass... apart. Sims2EP9 builds its stock cursors this way
+// (0xeb9d67 maps its cursor kind to an IDC and calls LoadCursorA at 0xeb9de2).
+constexpr uint32_t kSystemCursorBase = 0x00C40000u;
+constexpr uint32_t kArrowCursor = kSystemCursorBase + kIdcArrow;
+bool IsSystemCursorHandle(uint32_t h) { return h > kSystemCursorBase && IsSystemCursorId(h - kSystemCursorBase); }
 uint32_t g_current_cursor = kArrowCursor;
+uint64_t g_published_d3d_generation = 0; // device-cursor generation at the last USER32 publish
 int32_t g_show_count = 0;                  // ShowCursor display counter (visible while >= 0)
 
 bool TraceCursors() {
@@ -268,42 +309,62 @@ uint32_t LoadGuestCursorFile(const std::string& win_path, const char* api) {
 // Publishes the cursor the guest currently shows. Caller holds g_gdi_mu.
 void PublishCurrentCursorLocked() {
     const bool visible = g_show_count >= 0 && g_current_cursor != 0u;
+    g_published_d3d_generation = HostCursorD3DGeneration();
     const auto it = g_cursors.find(g_current_cursor);
-    PublishHostCursor(it != g_cursors.end() ? &it->second->image : nullptr, visible);
+    if (it != g_cursors.end()) PublishHostCursorDecoded(*it->second, visible);
+    else if (IsSystemCursorHandle(g_current_cursor)) PublishHostSystemCursor(g_current_cursor - kSystemCursorBase, visible);
+    else PublishHostSystemCursor(kIdcArrow, visible);
 }
 
 // Host slot: the two guest layers (see host_cursor.hpp) and the state composed from them.
 struct CursorLayer {
     HostCursorImage image;
+    std::vector<DecodedWinCursor::Step> steps; // animated cursor (USER32 layer only)
+    uint32_t system_id = kIdcArrow;            // system cursor shown while has_image == false
     bool has_image = false;
     bool visible = false;
 };
 std::mutex g_host_cursor_mu;
-CursorLayer g_user32_layer{{}, false, true};
+CursorLayer g_user32_layer{{}, {}, kIdcArrow, false, true};
 CursorLayer g_d3d_layer;          // device cursor: hidden until ShowCursor(TRUE)
+bool g_d3d_owns = false;          // the last writer was the device cursor (it wins while shown)
 bool g_custom_published = false;  // the game has published a cursor of its own (either layer)
 HostCursorState g_host_cursor;
 std::atomic<uint64_t> g_host_cursor_seq{0};
+std::atomic<uint64_t> g_d3d_generation{0};
 
 bool SameImage(const HostCursorImage& a, const HostCursorImage& b) {
     return a.width == b.width && a.height == b.height && a.hot_x == b.hot_x && a.hot_y == b.hot_y && a.rgba == b.rgba;
+}
+
+bool SameSteps(const std::vector<DecodedWinCursor::Step>& a, const std::vector<DecodedWinCursor::Step>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i].ms != b[i].ms || !SameImage(a[i].image, b[i].image)) return false;
+    return true;
 }
 
 // Recomposes the published slot; bumps seq only when what the host shows changes. Caller holds
 // g_host_cursor_mu.
 void ComposeHostCursorLocked() {
     HostCursorState next;
-    if (g_d3d_layer.visible && g_d3d_layer.has_image) {
+    if (g_d3d_owns && g_d3d_layer.visible && g_d3d_layer.has_image) {
         next.custom = true;
         next.image = g_d3d_layer.image;
         next.visible = true;
     } else {
         next.custom = g_user32_layer.has_image;
-        if (next.custom) next.image = g_user32_layer.image;
+        if (next.custom) {
+            next.image = g_user32_layer.image;
+            next.steps = g_user32_layer.steps;
+        } else {
+            next.system_id = g_user32_layer.system_id;
+        }
         next.visible = g_user32_layer.visible || !g_custom_published;
     }
     if (next.custom == g_host_cursor.custom && next.visible == g_host_cursor.visible &&
-        (!next.custom || SameImage(next.image, g_host_cursor.image)))
+        (next.custom ? (SameImage(next.image, g_host_cursor.image) && SameSteps(next.steps, g_host_cursor.steps))
+                     : next.system_id == g_host_cursor.system_id))
         return;
     next.seq = g_host_cursor_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
     g_host_cursor = std::move(next);
@@ -313,7 +374,7 @@ void ComposeHostCursorLocked() {
 bool DecodeWindowsCursor(const uint8_t* data, size_t size, DecodedWinCursor& out) {
     out = DecodedWinCursor{};
     if (!data || size < 6) return false;
-    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0) return DecodeAniFirstFrame(data, size, out);
+    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0) return DecodeAni(data, size, out);
     return DecodeIconDir(data, size, out);
 }
 
@@ -321,9 +382,64 @@ void PublishHostCursor(const HostCursorImage* image, bool visible) {
     std::lock_guard<std::mutex> lock(g_host_cursor_mu);
     g_user32_layer.has_image = image != nullptr;
     g_user32_layer.image = image ? *image : HostCursorImage{};
+    g_user32_layer.steps.clear();
+    g_user32_layer.system_id = kIdcArrow;
     g_user32_layer.visible = visible;
+    g_d3d_owns = false;
     if (image) g_custom_published = true;
     ComposeHostCursorLocked();
+}
+
+void PublishHostCursorDecoded(const DecodedWinCursor& cursor, bool visible) {
+    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
+    g_user32_layer.has_image = true;
+    g_user32_layer.image = cursor.image;
+    // A single step is just the static image.
+    g_user32_layer.steps = cursor.steps.size() > 1 ? cursor.steps : std::vector<DecodedWinCursor::Step>{};
+    g_user32_layer.system_id = kIdcArrow;
+    g_user32_layer.visible = visible;
+    g_d3d_owns = false;
+    g_custom_published = true;
+    ComposeHostCursorLocked();
+}
+
+void PublishHostSystemCursor(uint32_t idc, bool visible) {
+    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
+    g_user32_layer.has_image = false;
+    g_user32_layer.image = HostCursorImage{};
+    g_user32_layer.steps.clear();
+    g_user32_layer.system_id = IsSystemCursorId(idc) ? idc : kIdcArrow;
+    g_user32_layer.visible = visible;
+    g_d3d_owns = false;
+    ComposeHostCursorLocked();
+}
+
+uint64_t HostCursorD3DGeneration() { return g_d3d_generation.load(std::memory_order_acquire); }
+
+bool IsSystemCursorId(uint32_t idc) {
+    switch (idc) {
+        case 0x7F00u: case 0x7F01u: case 0x7F02u: case 0x7F03u: case 0x7F04u: case 0x7F82u: case 0x7F83u:
+        case 0x7F84u: case 0x7F85u: case 0x7F86u: case 0x7F88u: case 0x7F89u: case 0x7F8Au: case 0x7F8Bu:
+            return true;
+        default: return false;
+    }
+}
+
+SystemCursorKind SystemCursorKindFor(uint32_t idc) {
+    switch (idc) {
+        case 0x7F01u: return SystemCursorKind::IBeam;
+        case 0x7F02u: return SystemCursorKind::Wait;
+        case 0x7F03u: return SystemCursorKind::Crosshair;
+        case 0x7F8Au: return SystemCursorKind::WaitArrow;
+        case 0x7F82u: return SystemCursorKind::SizeNWSE;
+        case 0x7F83u: return SystemCursorKind::SizeNESW;
+        case 0x7F84u: return SystemCursorKind::SizeWE;
+        case 0x7F85u: return SystemCursorKind::SizeNS;
+        case 0x7F86u: return SystemCursorKind::SizeAll;
+        case 0x7F88u: return SystemCursorKind::No;
+        case 0x7F89u: return SystemCursorKind::Hand;
+        default: return SystemCursorKind::Arrow; // ARROW, UPARROW, HELP and anything unknown
+    }
 }
 
 void PublishHostCursorVisibility(bool visible) {
@@ -337,12 +453,16 @@ void PublishD3DCursorImage(const HostCursorImage* image) {
     g_d3d_layer.has_image = image != nullptr;
     g_d3d_layer.image = image ? *image : HostCursorImage{};
     if (image) g_custom_published = true;
+    g_d3d_owns = true;
+    g_d3d_generation.fetch_add(1, std::memory_order_acq_rel);
     ComposeHostCursorLocked();
 }
 
 void PublishD3DCursorVisibility(bool shown) {
     std::lock_guard<std::mutex> lock(g_host_cursor_mu);
     g_d3d_layer.visible = shown;
+    if (shown) g_d3d_owns = true;
+    g_d3d_generation.fetch_add(1, std::memory_order_acq_rel);
     ComposeHostCursorLocked();
 }
 
@@ -1432,8 +1552,9 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t pci = 0; if (!exec.Pop32(cpu, pci)) return false;
         if (pci) {
             exec.WriteGuestU32(pci + 0u, 20u);
-            exec.WriteGuestU32(pci + 4u, 1u);
-            exec.WriteGuestU32(pci + 8u, 0x6B00u);
+            { std::lock_guard<std::mutex> lock(g_gdi_mu);
+              exec.WriteGuestU32(pci + 4u, g_show_count >= 0 && g_current_cursor != 0u ? 1u : 0u);
+              exec.WriteGuestU32(pci + 8u, g_current_cursor); }
             exec.WriteGuestU32(pci + 12u, 512u);
             exec.WriteGuestU32(pci + 16u, 384u);
         }
@@ -1446,11 +1567,33 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         std::lock_guard<std::mutex> lock(g_gdi_mu);
         const uint32_t prev = g_current_cursor;
         g_current_cursor = h;
-        if (h != prev) PublishCurrentCursorLocked();
+        // Republish also when a device cursor took the pointer since: the game choosing a USER32
+        // cursor again (even the same one) hands it back.
+        if (h != prev || g_published_d3d_generation != HostCursorD3DGeneration()) PublishCurrentCursorLocked();
         cpu.regs[0] = prev; return true;
     });
     RegisterImportHandler("CreateIconIndirect", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false; (void)p; cpu.regs[0] = 0x6B10u; return true;
+        // CreateIconIndirect(ICONINFO*): {fIcon, xHotspot, yHotspot, hbmMask, hbmColor}. A pair
+        // of bitmaps that came from GetIconInfo gives back a real cursor/icon the host can show
+        // (hotspot from the struct); bitmaps we know nothing about still yield a unique handle
+        // (the game may only use it for the window icon, 0x4eaa09).
+        uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false;
+        uint32_t ii[5] = {0, 0, 0, 0, 0};
+        if (!p || !exec.ReadGuestBytes(p, ii, sizeof(ii))) { cpu.regs[0] = 0u; return true; }
+        std::lock_guard<std::mutex> lock(g_gdi_mu);
+        const uint32_t h = g_next_cursor_handle;
+        g_next_cursor_handle += 4u;
+        auto bm = g_bitmaps.find(ii[4] ? ii[4] : ii[3]);
+        if (bm != g_bitmaps.end() && bm->second.cur) {
+            auto cur = std::make_shared<DecodedWinCursor>(*bm->second.cur);
+            cur->image.hot_x = std::min(ii[1], std::max(cur->image.width, 1u) - 1u);
+            cur->image.hot_y = std::min(ii[2], std::max(cur->image.height, 1u) - 1u);
+            cur->is_icon = ii[0] != 0u;
+            g_cursors.emplace(h, std::move(cur));
+        }
+        if (TraceCursors()) std::fprintf(stderr, "[x86 cursor] CreateIconIndirect fIcon=%u hot(%u,%u) -> %#x%s\n", ii[0], ii[1], ii[2], h,
+                                         g_cursors.count(h) ? "" : " (no image)");
+        cpu.regs[0] = h; return true;
     });
     RegisterImportHandler("LoadCursorFromFileA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false;
@@ -1547,8 +1690,12 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         (void)a; (void)b; cpu.regs[0] = 0x6B20u; return true;
     });
     RegisterImportHandler("LoadCursorA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false;
-        (void)a; (void)b; cpu.regs[0] = 0x6B00u; return true;
+        // LoadCursorA(hInstance, lpCursorName): MAKEINTRESOURCE(IDC_*) with a NULL instance is a
+        // system cursor; anything else (a module resource) falls back to the arrow.
+        uint32_t inst = 0, name = 0; if (!exec.Pop32(cpu, inst) || !exec.Pop32(cpu, name)) return false;
+        cpu.regs[0] = (inst == 0u && name <= 0xFFFFu && IsSystemCursorId(name)) ? kSystemCursorBase + name : kArrowCursor;
+        if (TraceCursors()) std::fprintf(stderr, "[x86 cursor] LoadCursorA(%#x, %#x) -> %#x\n", inst, name, cpu.regs[0]);
+        return true;
     });
     RegisterImportHandler("GetAncestor", [kMainHwnd](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false;

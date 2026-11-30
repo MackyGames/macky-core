@@ -1161,6 +1161,137 @@ void TestVirtualAllocNoLeakAndLargeAddressAware() {
               << " x 16 MB); LAA " << n << " x 16 MB (" << upper << " above 0x81000000) OK.\n";
 }
 
+namespace {
+void Put16(std::vector<uint8_t>& v, uint32_t x) { v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF); }
+void Put32(std::vector<uint8_t>& v, uint32_t x) { Put16(v, x & 0xFFFF); Put16(v, x >> 16); }
+void PutTag(std::vector<uint8_t>& v, const char* t) { v.insert(v.end(), t, t + 4); }
+
+// A 2x2 32-bit .cur whose pixels are all `rgb` (alpha 0xFF), hotspot (hx, hy).
+std::vector<uint8_t> MakeCur2x2(uint32_t rgb, uint32_t hx, uint32_t hy) {
+    std::vector<uint8_t> f;
+    Put16(f, 0); Put16(f, 2); Put16(f, 1);                     // ICONDIR: cursor, 1 entry
+    f.push_back(2); f.push_back(2); f.push_back(0); f.push_back(0);
+    Put16(f, hx); Put16(f, hy);                                // CURSORDIRENTRY hotspot
+    const uint32_t dib = 40 + 2 * 2 * 4 + 2 * 4;               // header + XOR 2x2x4 + AND 2 rows x 4
+    Put32(f, dib); Put32(f, 22);
+    Put32(f, 40); Put32(f, 2); Put32(f, 4); Put16(f, 1); Put16(f, 32);
+    Put32(f, 0); Put32(f, 0); Put32(f, 0); Put32(f, 0); Put32(f, 0); Put32(f, 0);
+    for (int i = 0; i < 4; ++i) Put32(f, 0xFF000000u | rgb);   // XOR, alpha FF
+    Put32(f, 0); Put32(f, 0);                                  // AND rows: all 0
+    return f;
+}
+
+// RIFF ACON with the given colors as frames; `seq`/`rates` (jiffies) optional.
+std::vector<uint8_t> MakeAni(const std::vector<uint32_t>& colors, const std::vector<uint32_t>& seq,
+                             const std::vector<uint32_t>& rates, uint32_t jif) {
+    std::vector<uint8_t> body;
+    PutTag(body, "ACON");
+    PutTag(body, "anih"); Put32(body, 36);
+    Put32(body, 36); Put32(body, static_cast<uint32_t>(colors.size()));
+    Put32(body, static_cast<uint32_t>(seq.empty() ? colors.size() : seq.size()));
+    Put32(body, 0); Put32(body, 0); Put32(body, 32); Put32(body, 1); Put32(body, jif);
+    Put32(body, seq.empty() ? 1u : 3u);
+    if (!rates.empty()) { PutTag(body, "rate"); Put32(body, static_cast<uint32_t>(rates.size() * 4)); for (uint32_t r : rates) Put32(body, r); }
+    if (!seq.empty()) { PutTag(body, "seq "); Put32(body, static_cast<uint32_t>(seq.size() * 4)); for (uint32_t q : seq) Put32(body, q); }
+    std::vector<uint8_t> list;
+    PutTag(list, "fram");
+    for (uint32_t c : colors) {
+        const auto cur = MakeCur2x2(c, 1, 0);
+        PutTag(list, "icon"); Put32(list, static_cast<uint32_t>(cur.size()));
+        list.insert(list.end(), cur.begin(), cur.end());
+        if (cur.size() & 1u) list.push_back(0);
+    }
+    PutTag(body, "LIST"); Put32(body, static_cast<uint32_t>(list.size()));
+    body.insert(body.end(), list.begin(), list.end());
+    std::vector<uint8_t> f;
+    PutTag(f, "RIFF"); Put32(f, static_cast<uint32_t>(body.size()));
+    f.insert(f.end(), body.begin(), body.end());
+    return f;
+}
+} // namespace
+
+/**
+ * Cursor family (Sims2EP9 cursor manager 0xeb9ea0 + apply 0xeb9534). The game's stock cursors are
+ * LoadCursorA(NULL, IDC_*) handles chosen per kind (0xeb9d67); each kind must reach the host as its
+ * own system cursor, an animated .ani as timed steps, and the device (D3D9) cursor must hand the
+ * pointer back to USER32 when the game calls SetCursor after it (last writer wins).
+ */
+void TestCursorFamily() {
+    // IDC_* -> system cursor kinds (the 14 ids LoadCursorA accepts).
+    using K = macky::SystemCursorKind;
+    assert(macky::IsSystemCursorId(0x7F00) && macky::IsSystemCursorId(0x7F8B) && !macky::IsSystemCursorId(0x7F05));
+    assert(macky::SystemCursorKindFor(0x7F00) == K::Arrow && macky::SystemCursorKindFor(0x7F02) == K::Wait);
+    assert(macky::SystemCursorKindFor(0x7F89) == K::Hand && macky::SystemCursorKindFor(0x7F03) == K::Crosshair);
+    assert(macky::SystemCursorKindFor(0x7F8A) == K::WaitArrow && macky::SystemCursorKindFor(0x7F88) == K::No);
+    assert(macky::SystemCursorKindFor(0x7F84) == K::SizeWE && macky::SystemCursorKindFor(0x7F85) == K::SizeNS);
+    assert(macky::SystemCursorKindFor(0x7F4242) == K::Arrow);
+
+    // System cursors change the published state (and only when they differ).
+    macky::PublishHostSystemCursor(macky::kIdcArrow, true);
+    uint64_t seq = macky::HostCursorSeq();
+    macky::PublishHostSystemCursor(0x7F02, true); // hourglass
+    auto st = macky::GetHostCursor();
+    assert(!st.custom && st.system_id == 0x7F02 && st.visible && macky::HostCursorSeq() > seq);
+    seq = macky::HostCursorSeq();
+    macky::PublishHostSystemCursor(0x7F02, true);
+    assert(macky::HostCursorSeq() == seq);
+    macky::PublishHostSystemCursor(0x7F89, true); // hand
+    assert(macky::GetHostCursor().system_id == 0x7F89);
+
+    // A device cursor owns the pointer while shown; the game calling SetCursor afterwards takes it back.
+    macky::HostCursorImage img;
+    const std::vector<uint8_t> px(16, 0xFF);
+    assert(macky::HostCursorFromA8R8G8B8(px.data(), px.size(), 2, 2, 8, 0, 0, img));
+    macky::PublishD3DCursorImage(&img);
+    macky::PublishD3DCursorVisibility(true);
+    assert(macky::GetHostCursor().custom);
+    const uint64_t gen = macky::HostCursorD3DGeneration();
+    macky::PublishHostSystemCursor(0x7F02, true);
+    st = macky::GetHostCursor();
+    assert(!st.custom && st.system_id == 0x7F02 && st.visible);
+    macky::PublishD3DCursorImage(&img); // the next device cursor takes it again
+    assert(macky::GetHostCursor().custom && macky::HostCursorD3DGeneration() > gen);
+    macky::PublishD3DCursorVisibility(false);
+    macky::PublishD3DCursorImage(nullptr);
+    macky::PublishHostSystemCursor(macky::kIdcArrow, true);
+
+    // .ani: steps in "seq " order with "rate" jiffies (1/60 s) converted to ms.
+    macky::DecodedWinCursor ani;
+    const auto file = MakeAni({0x0000FF, 0x00FF00, 0xFF0000}, {2, 0, 1, 1}, {6, 12, 3, 0}, 10);
+    assert(macky::DecodeWindowsCursor(file.data(), file.size(), ani));
+    assert(ani.steps.size() == 4);
+    assert(ani.steps[0].image.rgba[0] == 0xFF && ani.steps[0].image.rgba[2] == 0x00); // frame 2: R=FF
+    assert(ani.steps[1].image.rgba[2] == 0xFF);                                       // frame 0: B=FF
+    assert(ani.steps[2].image.rgba[1] == 0xFF);                                       // frame 1: G=FF
+    assert(ani.steps[0].ms == 100 && ani.steps[1].ms == 200 && ani.steps[2].ms == 50 && ani.steps[3].ms == 1);
+    assert(ani.image.hot_x == 1 && ani.image.hot_y == 0 && ani.image.rgba == ani.steps[0].image.rgba);
+    // No "seq "/"rate": frames in order, every step jifRate long.
+    macky::DecodedWinCursor plain;
+    const auto f2 = MakeAni({0x0000FF, 0x00FF00}, {}, {}, 30);
+    assert(macky::DecodeWindowsCursor(f2.data(), f2.size(), plain));
+    assert(plain.steps.size() == 2 && plain.steps[0].ms == 500 && plain.steps[1].ms == 500);
+    // A one-frame .ani is just a static cursor; a plain .cur has no steps.
+    macky::DecodedWinCursor one;
+    const auto f1 = MakeAni({0x0000FF}, {}, {}, 10);
+    assert(macky::DecodeWindowsCursor(f1.data(), f1.size(), one) && one.steps.empty());
+    macky::DecodedWinCursor stat;
+    const auto cur = MakeCur2x2(0x123456, 1, 1);
+    assert(macky::DecodeWindowsCursor(cur.data(), cur.size(), stat) && stat.steps.empty());
+
+    // Animated publish reaches the host with its steps; the same animation does not bump seq.
+    macky::PublishHostCursorDecoded(ani, true);
+    st = macky::GetHostCursor();
+    assert(st.custom && st.steps.size() == 4 && st.visible);
+    seq = macky::HostCursorSeq();
+    macky::PublishHostCursorDecoded(ani, true);
+    assert(macky::HostCursorSeq() == seq);
+    macky::PublishHostCursorDecoded(plain, true); // a different animation does
+    assert(macky::HostCursorSeq() > seq && macky::GetHostCursor().steps.size() == 2);
+    macky::PublishHostSystemCursor(macky::kIdcArrow, true);
+    assert(macky::GetHostCursor().steps.empty());
+    std::cout << "[test_x86_hybrid] Cursor family: IDC_* kinds, system cursors, .ani steps/rates, D3D9 vs USER32 ownership OK.\n";
+}
+
 /**
  * D3D9 hardware cursor -> host_cursor. IDirect3DDevice9::SetCursorProperties hands an A8R8G8B8
  * surface (bytes B,G,R,A) that must reach the host as RGBA with the hotspot clamped inside it;
@@ -1511,6 +1642,7 @@ void TestD3d9QueryInterface() {
 
 int main() {
     TestD3d9CursorToHost();
+    TestCursorFamily();
     TestBitStringAndMovImm16();
     TestParityFlag();
     TestMmxPacked();
