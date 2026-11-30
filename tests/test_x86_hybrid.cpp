@@ -634,6 +634,120 @@ void TestFindAndCopyFiles() {
     fs::remove_all(root);
     std::cout << "[test_x86_hybrid] FindFirstFile order/attributes, CreateDirectoryA, CopyFileA OK.\n";
 }
+/**
+ * Save flow of The Sims 2 through the guest imports: CreateFileA(.tmp) -> WriteFile ->
+ * SetFilePointer -> SetEndOfFile (shrinks) -> CloseHandle -> MoveFileExA(REPLACE_EXISTING) over
+ * the package -> DeleteFileA of a stale .tmp. All of these were always-TRUE stubs:
+ * TempDBSegmentPackedFile_*.tmp files piled up in Documents and the package was never replaced.
+ */
+void TestSaveFileMutations() {
+    const fs::path root = fs::temp_directory_path() / "macky_x86_save_mutation_test";
+    fs::remove_all(root);
+    fs::create_directories(root / "S");
+    std::ofstream(root / "S" / "N001_Neighborhood.package", std::ios::binary) << "OLD-PACKAGE-CONTENT-LONGER";
+    std::ofstream(root / "S" / "stale.tmp", std::ios::binary) << "stale";
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    constexpr uint32_t kHandle = 0x00402000u, kTmp = 0x00402100u, kPkg = 0x00402140u, kPayload = 0x00402180u,
+                       kStale = 0x004021C0u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    // CreateFileA(tmp, GENERIC_READ|GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+    push_imm(0); push_imm(0x80); push_imm(2); push_imm(0); push_imm(0); push_imm(0xC0000000u); push_imm(kTmp);
+    call_iat(0); store_eax(kHandle);
+    // WriteFile(h, payload, 31, &written, NULL)
+    push_imm(0); push_imm(kHandle + 8); push_imm(31); push_imm(kPayload); push_mem(kHandle);
+    call_iat(1); store_eax(kHandle + 4);
+    // SetFilePointer(h, 14, NULL, FILE_BEGIN)
+    push_imm(0); push_imm(0); push_imm(14); push_mem(kHandle);
+    call_iat(2); store_eax(kHandle + 0x0C);
+    push_mem(kHandle); call_iat(3); store_eax(kHandle + 0x10); // SetEndOfFile(h)
+    push_mem(kHandle); call_iat(4); store_eax(kHandle + 0x14); // CloseHandle(h)
+    // MoveFileExA(tmp, pkg, 0) must fail (target exists), then with MOVEFILE_REPLACE_EXISTING.
+    // (BuildImportPe32 has 7 IAT slots: the LastError codes are checked in test_win32_vfs.)
+    push_imm(0); push_imm(kPkg); push_imm(kTmp); call_iat(5); store_eax(kHandle + 0x18);
+    push_imm(1); push_imm(kPkg); push_imm(kTmp); call_iat(5); store_eax(kHandle + 0x20);
+    push_imm(kStale); call_iat(6); store_eax(kHandle + 0x24); // DeleteFileA(stale)
+    push_imm(kStale); call_iat(6); store_eax(kHandle + 0x28); // again
+    code.insert(code.end(), {0x31, 0xC0, 0xC3}); // xor eax, eax; ret
+
+    auto bytes = BuildImportPe32(code, {"CreateFileA", "WriteFile", "SetFilePointer", "SetEndOfFile", "CloseHandle",
+                                        "MoveFileExA", "DeleteFileA"});
+    auto put = [&](uint32_t va, const char* str) { std::memcpy(bytes.data() + 0x600 + (va - 0x00402000u), str, std::strlen(str) + 1); };
+    put(kTmp, "C:\\S\\TempDBSegmentPackedFile_1.tmp");
+    put(kPkg, "C:\\s\\n001_neighborhood.PACKAGE");
+    put(kPayload, "HEADER-PAYLOAD-TRAILING-GARBAGE");
+    put(kStale, "C:\\S\\STALE.TMP");
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] save mutations: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    assert(rd(kHandle) != 0xFFFFFFFFu);
+    assert(rd(kHandle + 0x04) == 1u && rd(kHandle + 0x08) == 31u); // WriteFile
+    assert(rd(kHandle + 0x0C) == 14u);                             // SetFilePointer
+    assert(rd(kHandle + 0x10) == 1u);                              // SetEndOfFile
+    assert(rd(kHandle + 0x14) == 1u);                              // CloseHandle
+    assert(rd(kHandle + 0x18) == 0u);                              // MoveFileExA without REPLACE
+    assert(rd(kHandle + 0x20) == 1u);                              // MoveFileExA REPLACE_EXISTING
+    assert(rd(kHandle + 0x24) == 1u);                              // DeleteFileA
+    assert(rd(kHandle + 0x28) == 0u);                              // again: already gone
+    assert(macky::GetLastError() == macky::ERROR_FILE_NOT_FOUND);  // set by the last DeleteFileA
+    std::ifstream in(root / "S" / "N001_Neighborhood.package", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    assert(text == "HEADER-PAYLOAD");
+    assert(!fs::exists(root / "S" / "TempDBSegmentPackedFile_1.tmp"));
+    assert(!fs::exists(root / "S" / "stale.tmp"));
+    std::size_t entries = 0;
+    for (const auto& e : fs::directory_iterator(root / "S")) { (void)e; ++entries; }
+    assert(entries == 1);
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] CreateFile/WriteFile/SetEndOfFile/MoveFileExA/DeleteFileA save flow OK.\n";
+}
+
+/**
+ * RunFromEntry(0) has no step budget: a loop longer than the default budget (1,000,000) still
+ * ends on its own RET. A non-zero budget stays exact.
+ */
+void TestUnlimitedSteps() {
+    const std::vector<uint8_t> code = {
+        0xB9, 0x40, 0x42, 0x0F, 0x00, // mov ecx, 1000000
+        0x49,                         // dec ecx
+        0x75, 0xFD,                   // jnz -3
+        0xB8, 0x0D, 0xF0, 0xAD, 0x0B, // mov eax, 0x0BADF00D
+        0xC3,                         // ret
+    };
+    auto bytes = BuildPlainPe32(code);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    {
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        auto res = exec.RunFromEntry(0);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] unlimited: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        assert(res.exit_eax == 0x0BADF00Du);
+        assert(res.steps_executed > 2000000u);
+    }
+    {
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        auto res = exec.RunFromEntry(1000);
+        assert(!res.halted_cleanly);
+        assert(res.error.find("Exceeded max hybrid execution steps") != std::string::npos);
+    }
+    std::cout << "[test_x86_hybrid] RunFromEntry(0) unlimited, explicit budget enforced.\n";
+}
 } // namespace
 
 int main() {
@@ -647,6 +761,8 @@ int main() {
     TestSehContinueExecution();
     TestSehUnhandled();
     TestFindAndCopyFiles();
+    TestSaveFileMutations();
+    TestUnlimitedSteps();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;

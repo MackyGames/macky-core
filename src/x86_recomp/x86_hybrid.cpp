@@ -864,6 +864,7 @@ void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterWin32UiShims();
     RegisterWindowShims(*this);
     RegisterKernelMiscShims(*this);
+    RegisterFileMutationShims(); // real RemoveDirectory{A,W}: replaces the misc stub above
     RegisterSehShims(); // RaiseException / RtlUnwind: replaces the chain-cutting RtlUnwind above
     RegisterMmioShims(*this);
     RegisterDxDiagShims(*this);
@@ -1592,7 +1593,9 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     clock_offset_us_ = 0;
     last_clock_us_ = 0;
     if (const char* ww = std::getenv("MACKY_WATCH_WRITE")) watch_write_va_ = static_cast<uint32_t>(std::strtoul(ww, nullptr, 0));
-    run_max_steps_ = max_steps;
+    // 0 (or UINT64_MAX) = no budget: interactive play only stops on a halt, RequestStop or an
+    // error. Any other value is an exact budget (tests, benchmarks, smoke runs).
+    run_max_steps_ = max_steps == 0 ? UINT64_MAX : max_steps;
     lifted_frames_.clear();
     nested_depth_ = 0;
     lifted_stats_ = LiftedStats{};

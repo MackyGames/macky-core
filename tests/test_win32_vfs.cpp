@@ -240,6 +240,97 @@ void TestShippedUserDataCopy(const fs::path& game_root, const fs::path& docs_roo
     assert(macky::GetLastError() == macky::ERROR_PATH_NOT_FOUND);
 }
 
+// Save flow of The Sims 2: TempDBSegmentPackedFile_*.tmp is renamed over the package or deleted.
+void TestDeleteMoveRemove(const fs::path& docs_root) {
+    const fs::path dir = docs_root / "EA Games" / "The Sims 2" / "Neighborhoods" / "N001";
+    fs::create_directories(dir);
+    const std::string win_dir = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\Neighborhoods\\N001\\";
+    auto write = [](const fs::path& p, const char* text) { std::ofstream out(p, std::ios::binary); out << text; };
+
+    // DeleteFileA: case-insensitive, missing file, directory.
+    write(dir / "TempDBSegmentPackedFile_1.tmp", "tmp");
+    assert(macky::DeleteFileA((win_dir + "tempdbsegmentpackedfile_1.TMP").c_str()) == macky::WIN32_TRUE);
+    assert(!fs::exists(dir / "TempDBSegmentPackedFile_1.tmp"));
+    assert(macky::DeleteFileA((win_dir + "TempDBSegmentPackedFile_1.tmp").c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_FILE_NOT_FOUND);
+    assert(macky::DeleteFileA((win_dir + "NoSuchDir\\x.tmp").c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_PATH_NOT_FOUND);
+    assert(macky::DeleteFileA(win_dir.c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_ACCESS_DENIED);
+    assert(fs::is_directory(dir));
+
+    // MoveFileExA without MOVEFILE_REPLACE_EXISTING: existing target is untouched.
+    write(dir / "N001_Neighborhood.package", "old");
+    write(dir / "TempDBSegmentPackedFile_2.tmp", "new");
+    const std::string tmp = win_dir + "TempDBSegmentPackedFile_2.tmp";
+    const std::string pkg = win_dir + "n001_neighborhood.package";
+    assert(macky::MoveFileExA(tmp.c_str(), pkg.c_str(), 0) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_ALREADY_EXISTS);
+    assert(ReadAll(dir / "N001_Neighborhood.package") == "old");
+    assert(ReadAll(dir / "TempDBSegmentPackedFile_2.tmp") == "new");
+    assert(macky::MoveFileA(tmp.c_str(), pkg.c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_ALREADY_EXISTS);
+
+    // With MOVEFILE_REPLACE_EXISTING: replaced in place, source gone.
+    assert(macky::MoveFileExA(tmp.c_str(), pkg.c_str(), macky::MOVEFILE_REPLACE_EXISTING | macky::MOVEFILE_WRITE_THROUGH) ==
+           macky::WIN32_TRUE);
+    assert(ReadAll(dir / "N001_Neighborhood.package") == "new");
+    assert(!fs::exists(dir / "TempDBSegmentPackedFile_2.tmp"));
+
+    // Plain rename to a new name, missing source, missing target folder, target is a folder.
+    assert(macky::MoveFileExA(pkg.c_str(), (win_dir + "Backup.package").c_str(), 0) == macky::WIN32_TRUE);
+    assert(ReadAll(dir / "Backup.package") == "new");
+    assert(!fs::exists(dir / "N001_Neighborhood.package"));
+    assert(macky::MoveFileExA(pkg.c_str(), (win_dir + "x.package").c_str(), 0) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_FILE_NOT_FOUND);
+    assert(macky::MoveFileExA((win_dir + "Backup.package").c_str(), (win_dir + "Nope\\x.package").c_str(),
+                              macky::MOVEFILE_REPLACE_EXISTING) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_PATH_NOT_FOUND);
+    fs::create_directories(dir / "Thumbnails");
+    assert(macky::MoveFileExA((win_dir + "Backup.package").c_str(), (win_dir + "Thumbnails").c_str(),
+                              macky::MOVEFILE_REPLACE_EXISTING) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_ACCESS_DENIED);
+    assert(ReadAll(dir / "Backup.package") == "new");
+
+    // RemoveDirectoryA: non-empty, file, empty, missing.
+    write(dir / "Thumbnails" / "a.png", "png");
+    assert(macky::RemoveDirectoryA((win_dir + "thumbnails").c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_DIR_NOT_EMPTY);
+    assert(fs::exists(dir / "Thumbnails" / "a.png"));
+    assert(macky::RemoveDirectoryA((win_dir + "Backup.package").c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_DIRECTORY);
+    assert(macky::DeleteFileA((win_dir + "Thumbnails\\a.png").c_str()) == macky::WIN32_TRUE);
+    assert(macky::RemoveDirectoryA((win_dir + "Thumbnails\\").c_str()) == macky::WIN32_TRUE);
+    assert(!fs::exists(dir / "Thumbnails"));
+    assert(macky::RemoveDirectoryA((win_dir + "Thumbnails").c_str()) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_FILE_NOT_FOUND);
+}
+
+// SetEndOfFile cuts at the pointer even with writes still in the stdio buffer.
+void TestSetEndOfFile(const fs::path& docs_root) {
+    const char* path = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\trunc.bin";
+    macky::HANDLE h = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr,
+                                         macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(h != macky::INVALID_HANDLE_VALUE);
+    macky::DWORD n = 0;
+    assert(macky::WriteFile(h, "0123456789", 10, &n, nullptr) == macky::WIN32_TRUE && n == 10);
+    assert(macky::SetFilePointer(h, 4, nullptr, macky::FILE_BEGIN) == 4);
+    assert(macky::WriteFile(h, "AB", 2, &n, nullptr) == macky::WIN32_TRUE); // buffered, pointer at 6
+    assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+    assert(macky::GetFileSize(h, nullptr) == 6);
+    assert(macky::SetFilePointer(h, 8, nullptr, macky::FILE_BEGIN) == 8); // grow: zero-filled
+    assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+    assert(macky::GetFileSize(h, nullptr) == 8);
+    assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
+    assert(ReadAll(docs_root / "EA Games" / "The Sims 2" / "trunc.bin") == std::string("0123AB\0\0", 8));
+
+    h = macky::CreateFileA(path, macky::GENERIC_READ, 0, nullptr, macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(h != macky::INVALID_HANDLE_VALUE);
+    assert(macky::SetEndOfFile(h) == macky::WIN32_FALSE);
+    assert(macky::GetLastError() == macky::ERROR_ACCESS_DENIED);
+    assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
+}
+
 } // namespace
 
 int main() {
@@ -261,6 +352,8 @@ int main() {
     TestMissingFileAndAttributes(game_root);
     TestGraphicsRulesOverride(game_root, override_root);
     TestShippedUserDataCopy(game_root, docs_root);
+    TestDeleteMoveRemove(docs_root);
+    TestSetEndOfFile(docs_root);
 
     fs::remove_all(temp_base);
     std::cout << "[test_win32_vfs] All tests passed.\n";

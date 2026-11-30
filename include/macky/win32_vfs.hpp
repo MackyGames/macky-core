@@ -116,6 +116,46 @@ BOOL CreateDirectoryA(LPCSTR path_name, LPVOID security_attributes);
  * target folder is missing. The target is written atomically (.tmp, fsync, rename).
  */
 BOOL CopyFileA(LPCSTR existing_file_name, LPCSTR new_file_name, BOOL fail_if_exists);
+
+inline constexpr DWORD ERROR_DIR_NOT_EMPTY = 145;
+inline constexpr DWORD ERROR_DIRECTORY = 267;
+inline constexpr DWORD MOVEFILE_REPLACE_EXISTING = 0x1;
+inline constexpr DWORD MOVEFILE_COPY_ALLOWED = 0x2;
+inline constexpr DWORD MOVEFILE_DELAY_UNTIL_REBOOT = 0x4;
+inline constexpr DWORD MOVEFILE_WRITE_THROUGH = 0x8;
+
+/**
+ * Win32 semantics: deletes one file. FALSE + ERROR_FILE_NOT_FOUND when missing,
+ * ERROR_ACCESS_DENIED when the path is a directory.
+ */
+BOOL DeleteFileA(LPCSTR file_name);
+
+/**
+ * Win32 semantics: renames a file or directory. Without MOVEFILE_REPLACE_EXISTING an existing
+ * target fails with ERROR_ALREADY_EXISTS; with it the target is replaced atomically (rename(2)).
+ * Across volumes (EXDEV) a file is copied (.tmp, fsync, rename) and the source unlinked; Windows
+ * only does that with MOVEFILE_COPY_ALLOWED, but Mac volumes do not map to Windows drive letters,
+ * so the copy is always allowed (Mac adaptation). MOVEFILE_DELAY_UNTIL_REBOOT is not supported:
+ * FALSE + ERROR_ACCESS_DENIED (what Windows returns to a non-administrator).
+ */
+BOOL MoveFileExA(LPCSTR existing_file_name, LPCSTR new_file_name, DWORD flags);
+inline BOOL MoveFileA(LPCSTR existing_file_name, LPCSTR new_file_name) {
+    return MoveFileExA(existing_file_name, new_file_name, 0);
+}
+
+/**
+ * Win32 semantics: removes an empty directory. FALSE + ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND
+ * when missing, ERROR_DIRECTORY when the path is a file.
+ */
+BOOL RemoveDirectoryA(LPCSTR path_name);
+
+/**
+ * Win32 semantics: the file ends at the current file pointer (shrinks or zero-extends). Buffered
+ * writes are flushed first so the cut lands exactly at the pointer. ERROR_ACCESS_DENIED when the
+ * handle was not opened for writing.
+ */
+BOOL SetEndOfFile(HANDLE file);
+
 BOOL CloseHandle(HANDLE object);
 
 // 32-bit guest handle table for x86 static recompilation (avoids 64-bit pointer truncation)

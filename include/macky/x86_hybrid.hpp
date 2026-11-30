@@ -101,6 +101,8 @@ public:
     void RegisterImportHandler(const std::string& function_name, ImportHandler handler);
     uint32_t RegisterSyntheticTrampoline(const std::string& name, ImportHandler handler);
 
+    // max_steps == 0 (or UINT64_MAX): unlimited, the run ends only on a clean halt, RequestStop()
+    // or an error. Any other value is an exact step budget ("Exceeded max hybrid execution steps").
     HybridRunResult RunFromEntry(uint64_t max_steps = 1000000);
 
     // Guest memory helpers
@@ -298,6 +300,9 @@ private:
         uint32_t ret_va = 0;       // the import's return address (== CONTEXT.Eip as captured)
     };
     void RegisterSehShims();
+    // RemoveDirectory{A,W} over the VFS. Registered after RegisterKernelMiscShims, which still
+    // carries the old always-TRUE RemoveDirectoryA stub.
+    void RegisterFileMutationShims();
     void SehStep(HybridCpuState& cpu, const SehWalk& w, uint32_t node);
     void SehAfterHandler(HybridCpuState& cpu, const SehWalk& w, uint32_t node, uint32_t disposition);
     void SehResume(HybridCpuState& cpu, const SehWalk& w); // NtContinue(CONTEXT)

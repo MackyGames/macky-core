@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -136,6 +137,12 @@ DWORD MapErrnoToWin32(int err) {
         return ERROR_ACCESS_DENIED;
     case EEXIST:
         return ERROR_FILE_EXISTS;
+    case ENOTEMPTY:
+        return ERROR_DIR_NOT_EMPTY;
+    case EISDIR:
+    case EBUSY:
+    case EROFS:
+        return ERROR_ACCESS_DENIED;
     default:
         return ERROR_INVALID_PARAMETER;
     }
@@ -177,6 +184,42 @@ bool WriteFileAtomic(const fs::path& path, const std::string& data) {
     if (!ok) { fs::remove(tmp, ec); return false; }
     fs::rename(tmp, path, ec);
     return !ec;
+}
+
+// Drops read resolutions that point at (or under) a path that was just deleted or renamed, so a
+// later lookup does not return the old spelling (matters on case-sensitive volumes).
+void ForgetCachedPath(const std::string& posix_path) {
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    const std::string prefix = posix_path + "/";
+    for (auto it = g_path_cache.begin(); it != g_path_cache.end();) {
+        if (it->second == posix_path || it->second.compare(0, prefix.size(), prefix) == 0) {
+            it = g_path_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// Resolution for paths the guest mutates: create_mode resolves existing segments
+// case-insensitively but never serves a generated override nor caches the result.
+std::string ResolveForMutation(LPCSTR win_path) {
+    std::string resolved = Win32Vfs::Instance().ResolvePath(win_path, true);
+    while (resolved.size() > 1 && resolved.back() == '/') resolved.pop_back();
+    return resolved;
+}
+
+bool ParentIsDirectory(const std::string& resolved) {
+    std::error_code ec;
+    const fs::path parent = fs::path(resolved).parent_path();
+    return parent.empty() || fs::is_directory(parent, ec);
+}
+
+void FsyncDirectory(const fs::path& dir) {
+    const int fd = ::open(dir.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        ::fsync(fd);
+        ::close(fd);
+    }
 }
 
 } // namespace
@@ -738,6 +781,155 @@ BOOL CopyFileA(LPCSTR existing_file_name, LPCSTR new_file_name, BOOL fail_if_exi
     data << in.rdbuf();
     if (!WriteFileAtomic(dst, data.str())) {
         SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+// The Sims 2 saves through TempDBSegmentPackedFile_*.tmp files that it later deletes or renames
+// over the real package (DeleteFileA / MoveFileExA, imported by Sims2EP9.exe). With always-TRUE
+// stubs the .tmp files piled up in Documents and the package was never replaced.
+BOOL DeleteFileA(LPCSTR file_name) {
+    if (!file_name || file_name[0] == '\0') {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    const std::string resolved = ResolveForMutation(file_name);
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(resolved, ec);
+    if (!fs::exists(st)) {
+        SetLastError(ParentIsDirectory(resolved) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    if (fs::is_directory(st)) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    if (::unlink(resolved.c_str()) != 0) {
+        SetLastError(MapErrnoToWin32(errno));
+        return WIN32_FALSE;
+    }
+    ForgetCachedPath(resolved);
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+BOOL MoveFileExA(LPCSTR existing_file_name, LPCSTR new_file_name, DWORD flags) {
+    if (!existing_file_name || existing_file_name[0] == '\0') {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    if (flags & MOVEFILE_DELAY_UNTIL_REBOOT) {
+        // Needs a PendingFileRenameOperations entry in HKLM; no reboot happens here.
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    if (!new_file_name || new_file_name[0] == '\0') {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return WIN32_FALSE;
+    }
+    const std::string src = ResolveForMutation(existing_file_name);
+    std::error_code ec;
+    const fs::file_status src_st = fs::symlink_status(src, ec);
+    if (!fs::exists(src_st)) {
+        SetLastError(ParentIsDirectory(src) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    const std::string dst = ResolveForMutation(new_file_name);
+    if (!ParentIsDirectory(dst)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    const fs::file_status dst_st = fs::symlink_status(dst, ec);
+    // A rename that only changes case resolves both names to the same file: allowed, like NTFS.
+    const bool same_file = fs::exists(dst_st) && fs::equivalent(src, dst, ec);
+    if (fs::exists(dst_st) && !same_file) {
+        if (!(flags & MOVEFILE_REPLACE_EXISTING)) {
+            SetLastError(ERROR_ALREADY_EXISTS);
+            return WIN32_FALSE;
+        }
+        if (fs::is_directory(dst_st)) { // Windows never replaces a directory
+            SetLastError(ERROR_ACCESS_DENIED);
+            return WIN32_FALSE;
+        }
+    }
+    if (::rename(src.c_str(), dst.c_str()) != 0) {
+        const int err = errno;
+        if (err != EXDEV || fs::is_directory(src_st)) {
+            SetLastError(err == EXDEV ? ERROR_ACCESS_DENIED : MapErrnoToWin32(err));
+            return WIN32_FALSE;
+        }
+        // Different volume: copy atomically onto the target, then drop the source.
+        std::ifstream in(src, std::ios::binary);
+        std::ostringstream data;
+        data << in.rdbuf();
+        if (!in.good() && !in.eof()) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return WIN32_FALSE;
+        }
+        in.close();
+        if (!WriteFileAtomic(dst, data.str())) {
+            SetLastError(ERROR_ACCESS_DENIED);
+            return WIN32_FALSE;
+        }
+        ::unlink(src.c_str());
+    }
+    if (flags & MOVEFILE_WRITE_THROUGH) FsyncDirectory(fs::path(dst).parent_path());
+    ForgetCachedPath(src);
+    ForgetCachedPath(dst);
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+BOOL RemoveDirectoryA(LPCSTR path_name) {
+    if (!path_name || path_name[0] == '\0') {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    const std::string resolved = ResolveForMutation(path_name);
+    std::error_code ec;
+    const fs::file_status st = fs::symlink_status(resolved, ec);
+    if (!fs::exists(st)) {
+        SetLastError(ParentIsDirectory(resolved) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
+        return WIN32_FALSE;
+    }
+    if (!fs::is_directory(st)) {
+        SetLastError(ERROR_DIRECTORY);
+        return WIN32_FALSE;
+    }
+    if (::rmdir(resolved.c_str()) != 0) {
+        const int err = errno;
+        SetLastError((err == ENOTEMPTY || err == EEXIST) ? ERROR_DIR_NOT_EMPTY : MapErrnoToWin32(err));
+        return WIN32_FALSE;
+    }
+    ForgetCachedPath(resolved);
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+BOOL SetEndOfFile(HANDLE file) {
+    if (file == INVALID_HANDLE_VALUE || !file) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return WIN32_FALSE;
+    }
+    auto* handle = static_cast<FileHandle*>(file);
+    if (!handle->fp) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return WIN32_FALSE;
+    }
+    if (!handle->writable) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    // Buffered writes first, or the cut would land before data stdio still holds.
+    if (std::fflush(handle->fp) != 0) {
+        SetLastError(MapErrnoToWin32(errno));
+        return WIN32_FALSE;
+    }
+    const off_t pos = ::ftello(handle->fp);
+    if (pos < 0 || ::ftruncate(fileno(handle->fp), pos) != 0) {
+        SetLastError(MapErrnoToWin32(errno));
         return WIN32_FALSE;
     }
     SetLastError(ERROR_SUCCESS);

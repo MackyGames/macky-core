@@ -1529,11 +1529,13 @@ void X86HybridExecutor::RegisterKernelShims() {
         return set_file_attributes(cpu, exec, true);
     });
 
+    // SetEndOfFile(hFile): the file ends at the current pointer (VFS: fflush + ftruncate).
+    // The Sims 2 writes its save .tmp packages, cuts them here and then renames them (MoveFileExA).
     RegisterImportHandler("SetEndOfFile", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t h = 0;
         if (!exec.Pop32(cpu, h)) return false;
-        (void)h;
-        cpu.regs[0] = 1u;
+        cpu.regs[0] = static_cast<uint32_t>(SetEndOfFile(LookupGuestHandle(h)));
+        if (TraceFiles()) std::fprintf(stderr, "[file] SetEndOfFile 0x%x -> %u (err %u)\n", h, cpu.regs[0], GetLastError());
         return true;
     });
     RegisterImportHandler("FlushFileBuffers", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -1543,24 +1545,39 @@ void X86HybridExecutor::RegisterKernelShims() {
         cpu.regs[0] = 1u;
         return true;
     });
-    RegisterImportHandler("DeleteFileA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false; (void)p; cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("DeleteFileW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false; (void)p; cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("MoveFileA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false; (void)a; (void)b; cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("MoveFileW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false; (void)a; (void)b; cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("MoveFileExA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0, c = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b) || !exec.Pop32(cpu, c)) return false; (void)a; (void)b; (void)c; cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("MoveFileExW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0, c = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b) || !exec.Pop32(cpu, c)) return false; (void)a; (void)b; (void)c; cpu.regs[0] = 1u; return true;
-    });
+    // DeleteFile{A,W} / MoveFile{,Ex}{A,W}: the VFS ones (real disk changes, Win32 LastError).
+    // Were always-TRUE stubs: The Sims 2's TempDBSegmentPackedFile_*.tmp save files stayed in
+    // Documents and MoveFileExA(..., MOVEFILE_REPLACE_EXISTING) never replaced the package.
+    // RemoveDirectory{A,W} is registered in RegisterFileMutationShims (after the misc shims).
+    auto read_path = [](X86HybridExecutor& exec, uint32_t va, bool wide) -> std::string {
+        if (!va) return std::string();
+        return wide ? ReadGuestWideUtf8(exec, va) : exec.ReadGuestCString(va, 1024);
+    };
+    for (const char* name : {"DeleteFileA", "DeleteFileW"}) {
+        const bool wide = name[10] == 'W';
+        RegisterImportHandler(name, [wide, read_path](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t path_va = 0;
+            if (!exec.Pop32(cpu, path_va)) return false;
+            const std::string p = read_path(exec, path_va, wide);
+            cpu.regs[0] = static_cast<uint32_t>(DeleteFileA(p.c_str()));
+            if (TraceFiles()) std::fprintf(stderr, "[file] DeleteFile '%s' -> %u (err %u)\n", p.c_str(), cpu.regs[0], GetLastError());
+            return true;
+        });
+    }
+    for (const char* name : {"MoveFileA", "MoveFileW", "MoveFileExA", "MoveFileExW"}) {
+        const std::string n(name);
+        const bool wide = n.back() == 'W';
+        const bool ex = n.find("Ex") != std::string::npos;
+        RegisterImportHandler(name, [wide, ex, read_path](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t src_va = 0, dst_va = 0, flags = 0;
+            if (!exec.Pop32(cpu, src_va) || !exec.Pop32(cpu, dst_va)) return false;
+            if (ex && !exec.Pop32(cpu, flags)) return false;
+            const std::string src = read_path(exec, src_va, wide), dst = read_path(exec, dst_va, wide);
+            cpu.regs[0] = static_cast<uint32_t>(MoveFileExA(src.c_str(), dst_va ? dst.c_str() : nullptr, flags));
+            if (TraceFiles()) std::fprintf(stderr, "[file] MoveFile '%s' -> '%s' flags 0x%x = %u (err %u)\n", src.c_str(), dst.c_str(), flags, cpu.regs[0], GetLastError());
+            return true;
+        });
+    }
     // CopyFile{A,W}(existing, new, bFailIfExists): the VFS copy (atomic target, Win32 errors).
     // Was an always-TRUE stub that copied nothing (see CreateDirectory above).
     for (const char* cf : {"CopyFileA", "CopyFileW"}) {
@@ -3167,6 +3184,22 @@ void X86HybridExecutor::RegisterSehShims() {
         exec.SehStep(cpu, w, head);
         return true;
     });
+}
+
+// RemoveDirectory{A,W}(path): the VFS one (only empty folders; ERROR_DIR_NOT_EMPTY,
+// ERROR_FILE_NOT_FOUND, ERROR_DIRECTORY). Was an always-TRUE stub in x86_shims_kernel_misc.cpp.
+void X86HybridExecutor::RegisterFileMutationShims() {
+    for (const char* name : {"RemoveDirectoryA", "RemoveDirectoryW"}) {
+        const bool wide = name[15] == 'W';
+        RegisterImportHandler(name, [wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t path_va = 0;
+            if (!exec.Pop32(cpu, path_va)) return false;
+            const std::string p = !path_va ? std::string() : wide ? ReadGuestWideUtf8(exec, path_va) : exec.ReadGuestCString(path_va, 1024);
+            cpu.regs[0] = static_cast<uint32_t>(RemoveDirectoryA(p.c_str()));
+            if (TraceFiles()) std::fprintf(stderr, "[file] RemoveDirectory '%s' -> %u (err %u)\n", p.c_str(), cpu.regs[0], GetLastError());
+            return true;
+        });
+    }
 }
 
 } // namespace macky
