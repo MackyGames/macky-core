@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <ctime>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -559,7 +560,6 @@ struct MetalBackend::Impl {
     bool cache_resolved = false;
     std::string cache_root; // "" = off
     id<MTLBinaryArchive> archive = nil;
-    bool archive_tried = false;
     uint32_t archive_unsaved = 0;
     std::chrono::steady_clock::time_point archive_saved_at = std::chrono::steady_clock::now();
     GpuShaderCacheStats cache_stats;
@@ -596,43 +596,92 @@ struct MetalBackend::Impl {
                             : root + "/metal_pipelines_v" + std::to_string(D3D9ShaderTranslator::kTranslatorVersion) + ".binarchive";
     }
 
-    // Opened on the first pipeline; a file Metal rejects (other OS / GPU, corrupt) starts over.
-    id<MTLBinaryArchive> Archive() {
-        if (archive_tried) return archive;
-        archive_tried = true;
-        const std::string path = ArchivePath();
-        if (path.empty()) return nil;
+    // Pipeline binaries live in SEGMENTS: <root>/metal_pipelines_v<N>.binarchive (the original
+    // single file, read-only from now on) plus <root>/metal_pipelines_v<N>.<stamp>.binarchive,
+    // one per save. Metal cannot serialize an archive twice, or one it loaded from disk, once
+    // more pipelines were added ("Failed to generate machO ... expecting 'fragment' stage in
+    // pipeline no. '1'", macOS 27.2, Sims 2 live log, Metal 4 and Metal 3 alike: the first save of a
+    // fresh archive works, every later one fails). So an archive object is write-once: a save
+    // serializes the fresh `archive` to a new segment and drops it; lookups go through every
+    // segment on disk.
+    NSArray<id<MTLBinaryArchive>>* read_archives = nil;
+    bool read_archives_tried = false;
+
+    static constexpr size_t kMaxSegments = 64;
+
+    std::vector<std::filesystem::path> SegmentPaths() {
+        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> found;
+        const std::filesystem::path base = ArchivePath();
+        if (base.empty()) return {};
+        const std::string stem = "metal_pipelines_v" + std::to_string(D3D9ShaderTranslator::kTranslatorVersion);
         std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-        NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-        MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
-        NSError* error = nil;
-        if (std::filesystem::exists(path, ec)) {
-            ad.url = url;
-            archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
-            if (!archive) {
+        for (const auto& e : std::filesystem::directory_iterator(base.parent_path(), ec)) {
+            const std::string name = e.path().filename().string();
+            if (name.compare(0, stem.size(), stem) != 0) continue;
+            if (name.size() < 11 || name.compare(name.size() - 11, 11, ".binarchive") != 0) continue; // skips .tmp files
+            std::error_code te;
+            found.emplace_back(std::filesystem::last_write_time(e.path(), te), e.path());
+        }
+        std::sort(found.begin(), found.end());
+        while (found.size() > kMaxSegments) { // oldest segments go: their pipelines compile again
+            std::filesystem::remove(found.front().second, ec);
+            found.erase(found.begin());
+        }
+        std::vector<std::filesystem::path> out;
+        for (auto& f : found) out.push_back(f.second);
+        return out;
+    }
+
+    // Every segment on disk, opened once (a file Metal rejects is deleted).
+    NSArray<id<MTLBinaryArchive>>* ReadArchives() {
+        if (read_archives_tried) return read_archives;
+        read_archives_tried = true;
+        if (ArchivePath().empty()) return nil;
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(ArchivePath()).parent_path(), ec);
+        NSMutableArray* list = [NSMutableArray array];
+        for (const auto& path : SegmentPaths()) {
+            // newBinaryArchiveWithDescriptor: crashes inside Metal on a file without the fat header.
+            uint32_t magic = 0;
+            std::ifstream f(path, std::ios::binary);
+            f.read(reinterpret_cast<char*>(&magic), 4);
+            MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+            NSError* error = nil;
+            id<MTLBinaryArchive> ar = (f && (magic == 0xCBFEBABEu || magic == 0xBEBAFECBu)) ? [device newBinaryArchiveWithDescriptor:ad error:&error] : nil;
+            if (ar) {
+                [list addObject:ar];
+            } else {
                 std::cerr << "[macky-core] shader cache: " << path << " unreadable ("
-                          << (error ? error.localizedDescription.UTF8String : "unknown") << "), rebuilding it\n";
+                          << (error ? error.localizedDescription.UTF8String : "wrong header") << "), deleting it\n";
                 std::filesystem::remove(path, ec);
-                ad.url = nil;
             }
         }
-        if (!archive) archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        read_archives = list;
+        return read_archives;
+    }
+
+    // The write-once archive that collects this run's new pipelines.
+    id<MTLBinaryArchive> Archive() {
+        if (archive) return archive;
+        if (ArchivePath().empty()) return nil;
+        MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+        NSError* error = nil;
+        archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
         return archive;
     }
 
     // Only complete vertex+fragment pipelines go into the archive. A descriptor without a
     // fragment stage (depth-only) is accepted by addRenderPipelineFunctionsWithDescriptor: but
-    // then fails the whole serialize ("Failed to generate machO: expecting 'fragment' stage in
-    // pipeline no. 'N'", Sims 2 live log). Such pipelines still build; they just compile each run.
+    // then fails the whole serialize ("expecting 'fragment' stage"). Such pipelines still build;
+    // they just compile each run.
     void AddToArchive(id<MTLBinaryArchive> ar, MTLRenderPipelineDescriptor* pd) {
         if (!pd.vertexFunction || pd.vertexFunction.functionType != MTLFunctionTypeVertex ||
             !pd.fragmentFunction || pd.fragmentFunction.functionType != MTLFunctionTypeFragment) {
             return;
         }
         // A fragment function that writes no color (every attachment Invalid or writeMask None)
-        // is stripped by Metal the same way: the serialize then fails with the same "expecting
-        // 'fragment' stage" (Sims 2 live log, pipeline no. 41, metal_pipelines_v4.binarchive).
+        // is stripped by Metal the same way.
         bool writes_color = false;
         for (NSUInteger i = 0; i < 8 && !writes_color; ++i) {
             MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
@@ -643,35 +692,31 @@ struct MetalBackend::Impl {
         if ([ar addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) ++archive_unsaved;
     }
 
-    // Serializes only when at least one pipeline was added since the last save (never an empty
-    // "Nothing to serialize" write).
+    // Writes the pipelines added since the last save as a new segment (never an empty write).
+    // The archive object is dropped afterwards: it cannot be serialized a second time.
     void SaveArchive() {
         if (!archive || archive_unsaved == 0) return;
-        const std::string path = ArchivePath();
-        const std::string tmp = path + ".tmp." + std::to_string(::getpid());
+        const std::string base = ArchivePath();
+        const std::string path = base.substr(0, base.size() - 11) + "." + std::to_string(::clock_gettime_nsec_np(CLOCK_REALTIME)) + "." +
+                                 std::to_string(::getpid()) + ".binarchive";
+        const std::string tmp = path + ".tmp";
         NSError* error = nil;
         ::unlink(tmp.c_str());
         if ([archive serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]] error:&error]) {
             const int fd = ::open(tmp.c_str(), O_RDONLY);
-            if (fd >= 0) { ::fsync(fd); ::close(fd); }
+            if (fd >= 0) { ::fcntl(fd, F_FULLFSYNC); ::close(fd); }
             if (::rename(tmp.c_str(), path.c_str()) == 0) {
-                archive_unsaved = 0;
                 ++cache_stats.archive_saves;
             } else {
                 ::unlink(tmp.c_str());
             }
         } else {
-            // An entry Metal cannot serialize poisons every later save of this archive. Drop the
-            // unsaved additions and reopen the last good file on the next pipeline, so the error
-            // is logged once instead of every 10 s and the on-disk cache stays valid.
             std::cerr << "[macky-core] shader cache: could not write " << path << " ("
-                      << (error ? error.localizedDescription.UTF8String : "unknown")
-                      << "); keeping the previous archive\n";
+                      << (error ? error.localizedDescription.UTF8String : "unknown") << "); dropping this batch\n";
             ::unlink(tmp.c_str());
-            archive = nil;
-            archive_tried = false;
-            archive_unsaved = 0;
         }
+        archive = nil;
+        archive_unsaved = 0;
         archive_saved_at = std::chrono::steady_clock::now();
     }
 
@@ -1962,7 +2007,8 @@ void MetalBackend::Shutdown() {
         impl_->EndOffscreenEncoder();
         impl_->SaveArchive();
         impl_->archive = nil;
-        impl_->archive_tried = false;
+        impl_->read_archives = nil;
+        impl_->read_archives_tried = false;
         impl_->tex_formats.clear();
         impl_->tex_descs.clear();
         impl_->srgb_views.clear();
@@ -3065,10 +3111,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 }
             }
             NSError* error = nil;
-            id<MTLBinaryArchive> archive = m.Archive();
-            if (archive) {
-                // Binary archive first: a hit skips the GPU backend compile entirely.
-                pd.binaryArchives = @[archive];
+            NSArray<id<MTLBinaryArchive>>* read_archives = m.ReadArchives();
+            if (read_archives.count > 0) {
+                // Binary archives first: a hit skips the GPU backend compile entirely.
+                pd.binaryArchives = read_archives;
                 pipeline = [m.device newRenderPipelineStateWithDescriptor:pd
                                                                   options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                reflection:nil
@@ -3077,9 +3123,12 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             }
             if (!pipeline) {
                 pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
-                if (pipeline && archive) {
+                if (pipeline && !m.ArchivePath().empty()) {
                     ++m.cache_stats.pipeline_misses;
-                    m.AddToArchive(archive, pd);
+                    if (id<MTLBinaryArchive> writer = m.Archive()) {
+                        pd.binaryArchives = nil;
+                        m.AddToArchive(writer, pd);
+                    }
                 }
             }
             if (!pipeline) {
@@ -3852,7 +3901,8 @@ void MetalBackend::SetShaderCacheDir(const std::string& dir) {
         impl_->SaveArchive();
     }
     impl_->archive = nil;
-    impl_->archive_tried = false;
+    impl_->read_archives = nil;
+        impl_->read_archives_tried = false;
     impl_->cache_resolved = true;
     impl_->cache_root = shader_cache::Disabled() ? "" : dir;
 }

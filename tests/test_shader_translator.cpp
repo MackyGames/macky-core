@@ -1440,7 +1440,14 @@ void TestGpuShaderCache(const std::string& metallib) {
     const std::string vs_file = CacheMslPath(root, PassthroughVs());
     const std::vector<uint32_t> ps = PsClassify(6, false);
     const std::string ps_file = CacheMslPath(root, ps);
-    const std::string archive = (root / ("metal_pipelines_v" + std::to_string(macky::D3D9ShaderTranslator::kTranslatorVersion) + ".binarchive")).string();
+    const std::string stem = "metal_pipelines_v" + std::to_string(macky::D3D9ShaderTranslator::kTranslatorVersion);
+    auto segments = [&]() { // every <stem>*.binarchive segment on disk
+        std::vector<fs::path> v;
+        for (const auto& e : fs::directory_iterator(root))
+            if (e.path().extension() == ".binarchive" && e.path().filename().string().rfind(stem, 0) == 0) v.push_back(e.path());
+        std::sort(v.begin(), v.end());
+        return v;
+    };
 
     { // Cold: both shaders translated and written, pipeline built and archived on Shutdown.
         MetalBackend gpu;
@@ -1454,7 +1461,7 @@ void TestGpuShaderCache(const std::string& metallib) {
         assert(fs::exists(vs_file) && fs::exists(ps_file));
         gpu.Shutdown();
         assert(gpu.ShaderCacheStats().archive_saves == 1);
-        assert(fs::exists(archive) && fs::file_size(archive) > 0);
+        assert(segments().size() == 1 && fs::file_size(segments()[0]) > 0);
         for (const auto& e : fs::directory_iterator(root / "bytecode_msl")) assert(e.path().extension() == ".msl"); // no .tmp left
     }
     { // Warm: a fresh backend reads both MSL files and finds the pipeline in the archive.
@@ -1468,10 +1475,33 @@ void TestGpuShaderCache(const std::string& metallib) {
         assert(st.pipeline_hits == 1 && st.pipeline_misses == 0);
         // Every pipeline came from the archive: nothing was added, so Shutdown must not
         // serialize (Metal would answer "Nothing to serialize") nor touch the file.
-        const auto before = fs::last_write_time(archive);
+        const auto before = fs::last_write_time(segments()[0]);
         gpu.Shutdown();
         assert(gpu.ShaderCacheStats().archive_saves == 0);
-        assert(fs::last_write_time(archive) == before);
+        assert(segments().size() == 1 && fs::last_write_time(segments()[0]) == before);
+    }
+    { // Incremental: a new pipeline next to one loaded from disk used to fail the serialize
+      // ("expecting 'fragment' stage in pipeline no. '1'"); now it lands in a second segment.
+        const std::vector<uint32_t> ps2 = PsClassify(7, false);
+        {
+            MetalBackend gpu;
+            assert(gpu.InitializeHeadless(metallib));
+            gpu.SetShaderCacheDir(root.string());
+            ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache inc A"), 0xFFFFFF80u, "cache inc A");
+            DrawUniform(gpu, PassthroughVs(), ps2, ClassifyBanks(0.0f), "cache inc B");
+            assert(gpu.ShaderCacheStats().pipeline_hits == 1 && gpu.ShaderCacheStats().pipeline_misses == 1);
+            gpu.Shutdown();
+            assert(gpu.ShaderCacheStats().archive_saves == 1);
+            assert(segments().size() == 2);
+        }
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache inc A2");
+        DrawUniform(gpu, PassthroughVs(), ps2, ClassifyBanks(0.0f), "cache inc B2");
+        assert(gpu.ShaderCacheStats().pipeline_hits == 2 && gpu.ShaderCacheStats().pipeline_misses == 0);
+        gpu.Shutdown();
+        assert(gpu.ShaderCacheStats().archive_saves == 0 && segments().size() == 2);
     }
     { // Damaged: a truncated file is a miss (rewritten); an MSL that no longer compiles (same
       // length, so it passes the header check) is dropped and translated again.
