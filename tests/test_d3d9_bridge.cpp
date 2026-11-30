@@ -3,6 +3,8 @@
 // of SetRenderTarget(0). Everything goes through the guest COM vtables, as a game calls them.
 // Also P0.1 / P0.3: CheckDeviceFormat by table, honest D3DCAPS9, and depth-stencil surfaces +
 // STENCILENABLE drawn on the Metal GPU path (no fallback), shared between render targets.
+// P0.4: 2D textures with mipmaps, cube and volume textures, autogen mipmaps and the full sampler
+// state (MIPFILTER, MAXMIPLEVEL, MAXANISOTROPY, BORDER colour, SRGBTEXTURE) on Metal.
 //
 // Harness: a tiny guest program loops on an imported MackyTestNext(). The host handler hands it
 // the next call (function pointer + arguments in .data), the guest pushes the arguments, calls
@@ -50,7 +52,10 @@ enum : uint32_t {
 enum : uint32_t {
     kPresent = 17, kCreateDepthStencilSurface = 29, kSetDepthStencilSurface = 39, kGetDepthStencilSurface = 40,
     kBeginScene = 41, kEndScene = 42, kClear = 43, kDrawPrimitiveUP = 83, kSetFVF = 89,
+    kCreateTexture = 23, kCreateCubeTexture = 25, kSetTexture = 65, kSetSamplerState = 69, kCreatePixelShader = 106,
+    kSetPixelShader = 107,
 };
+constexpr uint32_t kTexLockRect = 19, kTexUnlockRect = 20; // IDirect3DTexture9 (Level) / IDirect3DCubeTexture9 (Face, Level)
 constexpr uint32_t kSbCapture = 4, kSbApply = 5; // IDirect3DStateBlock9
 constexpr uint32_t kD3d9CheckDeviceFormat = 10, kD3d9GetDeviceCaps = 14, kD3d9CreateDevice = 16; // IDirect3D9
 
@@ -446,7 +451,8 @@ void BuildScript(Script& s, Env& env, uint32_t& sb_all, uint32_t& sb_pixel, uint
 constexpr uint32_t kFmtA8R8G8B8 = 21, kFmtX8R8G8B8 = 22, kFmtD24S8 = 75, kFmtR16F = 111, kFmtA16B16G16R16F = 113;
 constexpr uint32_t kFmtDxt1 = 0x31545844u, kFmtDxt5 = 0x35545844u, kFmtIntz = 0x5A544E49u;
 constexpr uint32_t kUsageRt = 1, kUsageDs = 2, kUsageQueryVertexTexture = 0x00100000u;
-constexpr uint32_t kRtypeSurface = 1, kRtypeTexture = 3, kRtypeCube = 5;
+constexpr uint32_t kRtypeSurface = 1, kRtypeTexture = 3, kRtypeVolume = 4, kRtypeCube = 5;
+constexpr uint32_t kUsageAutoGen = 0x400u;
 
 void ExpectFormat(Script& s, Env& env, uint32_t usage, uint32_t rtype, uint32_t fmt, uint32_t expected) {
     s.Com(env.d3d9, kD3d9CheckDeviceFormat, [usage, rtype, fmt] { return std::vector<uint32_t>{0u, 1u, kFmtX8R8G8B8, usage, rtype, fmt}; },
@@ -467,12 +473,21 @@ void BuildCapsScript(Script& s, Env& env) {
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtA8R8G8B8, kOk);
     ExpectFormat(s, env, kUsageRt, kRtypeSurface, kFmtX8R8G8B8, kOk);
     ExpectFormat(s, env, kUsageDs, kRtypeSurface, kFmtD24S8, kOk);
-    // Not on the GPU yet: float render targets, depth textures, cube maps, vertex texture fetch.
+    // P0.4: cube and volume textures take the 2D texture formats (sampled only).
+    ExpectFormat(s, env, 0, kRtypeCube, kFmtA8R8G8B8, kOk);
+    ExpectFormat(s, env, 0, kRtypeCube, kFmtDxt5, kOk);
+    ExpectFormat(s, env, kUsageAutoGen, kRtypeCube, kFmtA8R8G8B8, kOk);
+    ExpectFormat(s, env, 0, kRtypeVolume, kFmtA8R8G8B8, kOk);
+    ExpectFormat(s, env, 0, kRtypeVolume, kFmtDxt1, kOk);
+    // Not on the GPU yet: float render targets, depth textures, cube / volume render targets,
+    // autogen on volumes, vertex texture fetch.
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtR16F, kNotAvailable);
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtA16B16G16R16F, kNotAvailable);
     ExpectFormat(s, env, kUsageDs, kRtypeTexture, kFmtIntz, kNotAvailable);
     ExpectFormat(s, env, kUsageDs, kRtypeTexture, kFmtD24S8, kNotAvailable);
-    ExpectFormat(s, env, 0, kRtypeCube, kFmtA8R8G8B8, kNotAvailable);
+    ExpectFormat(s, env, kUsageRt, kRtypeCube, kFmtA8R8G8B8, kNotAvailable);
+    ExpectFormat(s, env, kUsageAutoGen, kRtypeVolume, kFmtA8R8G8B8, kNotAvailable);
+    ExpectFormat(s, env, kUsageDs, kRtypeCube, kFmtD24S8, kNotAvailable);
     ExpectFormat(s, env, kUsageQueryVertexTexture, kRtypeTexture, kFmtA8R8G8B8, kNotAvailable);
 
     s.Host([&env] { env.caps = env.e.GuestAlloc(304u); assert(env.caps); });
@@ -483,8 +498,12 @@ void BuildCapsScript(Script& s, Env& env) {
         assert(cap(34) != 0u);                       // StencilCaps (P0.3)
         assert((cap(34) & 0x100u) != 0u);            // D3DSTENCILCAPS_TWOSIDED
         assert(cap(40) == 0u && cap(41) == 0u);      // MaxActiveLights, MaxUserClipPlanes
-        assert((cap(15) & (0x800u | 0x2000u)) == 0); // no CUBEMAP / VOLUMEMAP
-        assert(cap(27) == 1u);                       // MaxAnisotropy
+        assert((cap(15) & 0x800u) && (cap(15) & 0x2000u));       // CUBEMAP, VOLUMEMAP (P0.4)
+        assert((cap(15) & 0x10000u) && (cap(15) & 0x8000u));     // MIPCUBEMAP, MIPVOLUMEMAP
+        assert((cap(15) & (0x20000u | 0x40000u)) == 0);          // no CUBEMAP_POW2 / VOLUMEMAP_POW2
+        assert(cap(27) == 16u);                                  // MaxAnisotropy
+        assert(cap(9) & 0x20000u);                               // D3DPRASTERCAPS_ANISOTROPY
+        assert((cap(16) & 0x400u) && (cap(16) & 0x4000000u));    // MINFANISOTROPIC, MAGFANISOTROPIC
         assert(cap(71) == 0u);                       // VertexTextureFilterCaps
         assert(cap(49) >= 0xFFFE0300u && cap(51) >= 0xFFFF0300u); // vs_3_0 / ps_3_0 stay
     });
@@ -556,6 +575,97 @@ void StencilFrame(Script& s, Env& env, const uint32_t& dev) {
     s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
 }
 
+// ---- P0.4 through the guest vtables: a 3-level A8R8G8B8 texture and a 2-level cube texture
+// (every level / face written with LockRect), sampled by a ps_2_0 (dcl_2d + dcl_cube) with
+// anisotropic + mip filtering, BORDER addressing and SRGBTEXTURE. The draw must stay on Metal.
+
+namespace bc { // D3D9 shader token encoders (same as test_shader_translator.cpp)
+enum : uint32_t { kTemp = 0, kInput = 1, kConst = 2, kTex = 3, kColorOut = 8, kSampler = 10 };
+constexpr uint32_t kEnd = 0x0000FFFFu;
+uint32_t Ins(uint32_t op, uint32_t len) { return op | (len << 24); }
+uint32_t Bits(uint32_t type) { return ((type & 7u) << 28) | ((type & 0x18u) << 8); }
+uint32_t Dst(uint32_t type, uint32_t num, uint32_t mask = 0xF) { return 0x80000000u | Bits(type) | (mask << 16) | num; }
+uint32_t Src(uint32_t type, uint32_t num, uint32_t swizzle = 0xE4) { return 0x80000000u | Bits(type) | (swizzle << 16) | num; }
+constexpr uint32_t SamplerType(uint32_t t) { return 0x80000000u | (t << 27); } // 2 = 2D, 3 = CUBE, 4 = VOLUME
+} // namespace bc
+
+// ps_2_0: r0 = tex2D(s0, t0) * texCUBE(s1, t0.xyz).
+std::vector<uint32_t> MipCubePs() {
+    using namespace bc;
+    return {0xFFFF0200u,
+            Ins(31, 2), 0x80000000u, Dst(kTex, 0),                       // dcl t0
+            Ins(31, 2), SamplerType(2), Dst(kSampler, 0),                // dcl_2d s0
+            Ins(31, 2), SamplerType(3), Dst(kSampler, 1),                // dcl_cube s1
+            Ins(66, 3), Dst(kTemp, 0), Src(kTex, 0), Src(kSampler, 0),  // texld r0, t0, s0
+            Ins(66, 3), Dst(kTemp, 1), Src(kTex, 0), Src(kSampler, 1),  // texld r1, t0, s1
+            Ins(5, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kTemp, 1),     // mul r0, r0, r1
+            Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),                // mov oC0, r0
+            kEnd};
+}
+
+// LockRect(sub) -> fill every texel with `argb` -> UnlockRect. `lock_args` / `unlock_args` are the
+// method arguments before pLockedRect (Level, or FaceType + Level).
+void FillLevel(Script& s, Env& env, const uint32_t& tex, std::vector<uint32_t> lock_args, uint32_t w, uint32_t h, uint32_t argb) {
+    s.ComOk(tex, kTexLockRect, [&env, lock_args] {
+        std::vector<uint32_t> a = lock_args;
+        a.push_back(env.out); a.push_back(0u); a.push_back(0u);
+        return a;
+    });
+    s.Host([&env, w, h, argb] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(pitch >= w * 4u && bits);
+        std::vector<uint32_t> row(w, argb);
+        for (uint32_t y = 0; y < h; ++y) env.e.WriteGuestBytes(bits + y * pitch, row.data(), w * 4u);
+    });
+    s.ComOk(tex, kTexUnlockRect, [lock_args] { return lock_args; });
+}
+
+void MipCubeFrame(Script& s, Env& env, const uint32_t& dev) {
+    static uint32_t tex2d = 0, cube = 0, ps = 0, code = 0, quad = 0;
+    s.Host([&env] {
+        const std::vector<uint32_t> tokens = MipCubePs();
+        code = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
+        quad = env.e.GuestAlloc(6u * 24u);
+        assert(code && quad);
+        env.e.WriteGuestBytes(code, tokens.data(), tokens.size() * 4u);
+        struct V { float x, y, z, rhw, u, v; }; // XYZRHW | TEX1
+        const V v[6] = {{0, 0, 0.5f, 1, 0, 0}, {64, 0, 0.5f, 1, 1, 0}, {0, 64, 0.5f, 1, 0, 1},
+                        {64, 0, 0.5f, 1, 1, 0}, {64, 64, 0.5f, 1, 1, 1}, {0, 64, 0.5f, 1, 0, 1}};
+        env.e.WriteGuestBytes(quad, v, sizeof(v));
+    });
+    // CreateTexture(4, 4, 3 levels, 0, A8R8G8B8, MANAGED) and CreateCubeTexture(4, 2 levels, ...).
+    s.ComOk(dev, kCreateTexture, [&env] { return std::vector<uint32_t>{4u, 4u, 3u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { tex2d = env.U32(env.out); assert(tex2d); });
+    const uint32_t level_colors[3] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu};
+    for (uint32_t l = 0; l < 3; ++l) FillLevel(s, env, tex2d, {l}, 4u >> l, 4u >> l, level_colors[l]);
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{4u, 2u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { cube = env.U32(env.out); assert(cube); });
+    for (uint32_t f = 0; f < 6; ++f)
+        for (uint32_t l = 0; l < 2; ++l) FillLevel(s, env, cube, {f, l}, 4u >> l, 4u >> l, 0xFF808080u | (f * 0x101010u));
+    s.ComOk(dev, kCreatePixelShader, [&env] { return std::vector<uint32_t>{code, env.out}; });
+    s.Host([&env] { ps = env.U32(env.out); assert(ps); });
+
+    s.ComOk(dev, kSetPixelShader, [] { return std::vector<uint32_t>{ps}; });
+    s.ComOk(dev, kSetTexture, [] { return std::vector<uint32_t>{0u, tex2d}; });
+    s.ComOk(dev, kSetTexture, [] { return std::vector<uint32_t>{1u, cube}; });
+    const uint32_t samp[][3] = {
+        {0, 6, 3}, {0, 5, 2}, {0, 7, 2}, {0, 10, 16}, {0, 9, 1},    // s0: MIN ANISOTROPIC, MAG LINEAR, MIP LINEAR, 16x, MAXMIPLEVEL 1
+        {0, 1, 4}, {0, 4, 0xFFFFFFFFu}, {0, 11, 1},                 // s0: ADDRESSU BORDER (white), SRGBTEXTURE
+        {1, 5, 2}, {1, 6, 2}, {1, 7, 1}, {1, 3, 3},                 // s1: LINEAR, MIP POINT, ADDRESSW CLAMP
+    };
+    for (const auto& st : samp) {
+        const uint32_t smp = st[0], type = st[1], value = st[2];
+        s.ComOk(dev, kSetSamplerState, [smp, type, value] { return std::vector<uint32_t>{smp, type, value}; });
+    }
+    s.ComOk(dev, kSetRenderState, [] { return std::vector<uint32_t>{52u, 0u}; }); // STENCILENABLE off
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x104u}; });          // XYZRHW | TEX1
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(dev, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 2u, quad, 24u}; });
+    s.ComOk(dev, kEndScene, {});
+    s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+}
+
 void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::string& gpu_log) {
     s.Host([&env] { env.vtx = env.e.GuestAlloc(64u); assert(env.vtx); });
     // Reference rasterizer device: the calls and the depth-stencil bookkeeping.
@@ -577,6 +687,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     s.ComOk(env.dev_gpu, kCreateDepthStencilSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtD24S8, 0u, 0u, 0u, env.out, 0u}; });
     s.Host([&env] { env.ds = env.U32(env.out); assert(env.ds != 0); });
     StencilFrame(s, env, env.dev_gpu);
+    MipCubeFrame(s, env, env.dev_gpu);
     s.Host([&cap, &gpu_log] {
         gpu_log = cap.End();
         setenv("MACKY_USE_SOFTRASTER", "1", 1);
@@ -659,6 +770,166 @@ void TestBackendSharedDepthStencil(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] shared depth-stencil + stencil on Metal OK.\n";
 }
 
+// ---- P0.4 on the backend: what each sampler really reads (one colour per level / face / slice).
+
+// Full 8x8 target drawn by a ps_2_0 `texld r0, c0, s0` (FF pretransformed vertices); returns
+// the centre pixel. `type`: D3DSAMPLER_TEXTURE_TYPE of s0.
+uint32_t SampleWithPs(macky::MetalBackend& gpu, uint32_t type, uint64_t tex, const macky::GpuSamplerState& st, const float c0[4]) {
+    using namespace bc;
+    const std::vector<uint32_t> ps = {0xFFFF0200u,
+                                      Ins(31, 2), SamplerType(type), Dst(kSampler, 0),            // dcl_<type> s0
+                                      Ins(1, 2), Dst(kTemp, 1), Src(kConst, 0),                   // mov r1, c0
+                                      Ins(66, 3), Dst(kTemp, 0), Src(kTemp, 1), Src(kSampler, 0), // texld r0, r1, s0
+                                      Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),                // mov oC0, r0
+                                      kEnd};
+    macky::GpuShaderInfo info;
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size(), &info);
+    assert(psh && info.pixel && info.sampler_mask == 1u);
+    assert(info.sampler_cube_mask == (type == 3 ? 1u : 0u) && info.sampler_volume_mask == (type == 4 ? 1u : 0u));
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    std::vector<float> consts(224 * 4, 0.0f);
+    std::memcpy(consts.data(), c0, 16);
+    const int32_t ints[16][4] = {};
+    const uint32_t bools[16] = {};
+    const BVtx v[6] = {{0, 0, 0.5f, 1, 0}, {W, 0, 0.5f, 1, 0}, {0, H, 0.5f, 1, 0}, {W, 0, 0.5f, 1, 0}, {W, H, 0.5f, 1, 0}, {0, H, 0.5f, 1, 0}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.pretransformed = true;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+    g.streams[0].data = v;
+    g.streams[0].size = sizeof(v);
+    g.streams[0].stride = sizeof(BVtx);
+    g.count = 6;
+    g.cull = 1;
+    g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+    g.pixel_shader = psh;
+    static_cast<macky::GpuSamplerState&>(g.samplers[0]) = st;
+    g.samplers[0].texture = tex;
+    g.ps_float = consts.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    std::vector<uint32_t> px(W * H);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read);
+    gpu.DestroyRenderTarget(rt);
+    return px[4 * W + 4];
+}
+
+bool Near(uint32_t got, uint32_t want, uint32_t tol) {
+    for (int sh = 0; sh < 32; sh += 8) {
+        const int d = static_cast<int>((got >> sh) & 0xFFu) - static_cast<int>((want >> sh) & 0xFFu);
+        if (static_cast<uint32_t>(d < 0 ? -d : d) > tol) return false;
+    }
+    return true;
+}
+
+void ExpectSample(const char* what, uint32_t got, uint32_t want, uint32_t tol = 1) {
+    if (!Near(got, want, tol)) std::cerr << "[test_d3d9_bridge] " << what << ": 0x" << std::hex << got << ", expected 0x" << want << std::dec << "\n";
+    assert(Near(got, want, tol));
+}
+
+void TestBackendTextures(macky::MetalBackend& gpu) {
+    using macky::GpuTextureDesc;
+    using macky::GpuTextureType;
+    macky::GpuSamplerState point; // POINT / POINT, MIPFILTER NONE, WRAP
+    const float centre[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+
+    // 2D, 3 levels (red / green / blue): MIPFILTER NONE reads level 0, MAXMIPLEVEL picks the level.
+    GpuTextureDesc d2;
+    d2.width = d2.height = 4;
+    d2.levels = 3;
+    const uint64_t mip = gpu.CreateTexture(d2);
+    assert(mip && gpu.TextureLevelCount(mip) == 3);
+    const uint32_t level_colors[3] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu};
+    for (uint32_t l = 0; l < 3; ++l) {
+        const uint32_t n = 4u >> l;
+        std::vector<uint32_t> texels(n * n, level_colors[l]);
+        gpu.UploadTextureLevel(mip, l, 0, texels.data(), n * 4u);
+    }
+    ExpectSample("2D MIPFILTER NONE", SampleWithPs(gpu, 2, mip, point, centre), 0xFFFF0000u);
+    macky::GpuSamplerState lod = point;
+    lod.mip_filter = 1;
+    lod.max_mip_level = 2;
+    ExpectSample("2D MAXMIPLEVEL 2", SampleWithPs(gpu, 2, mip, lod, centre), 0xFF0000FFu);
+    lod.max_mip_level = 1;
+    lod.min_filter = lod.mag_filter = 3; // ANISOTROPIC
+    lod.max_anisotropy = 16;
+    ExpectSample("2D MAXMIPLEVEL 1, anisotropic 16x", SampleWithPs(gpu, 2, mip, lod, centre), 0xFF00FF00u);
+    // Re-upload of level 0 while the draws above may still be pending: the other levels survive.
+    std::vector<uint32_t> yellow(16, 0xFFFFFF00u);
+    gpu.UploadTexture(mip, yellow.data(), 16);
+    ExpectSample("2D level 0 re-upload", SampleWithPs(gpu, 2, mip, point, centre), 0xFFFFFF00u);
+    ExpectSample("2D level 1 kept", SampleWithPs(gpu, 2, mip, lod, centre), 0xFF00FF00u);
+
+    // BORDER: outside [0, 1] reads the border colour (opaque white / transparent black).
+    macky::GpuSamplerState border = point;
+    border.address_u = border.address_v = 4;
+    border.border_color = 0xFFFFFFFFu;
+    const float outside[4] = {1.5f, 0.5f, 0.0f, 1.0f};
+    ExpectSample("BORDER white", SampleWithPs(gpu, 2, mip, border, outside), 0xFFFFFFFFu);
+    border.border_color = 0x00000000u;
+    ExpectSample("BORDER transparent black", SampleWithPs(gpu, 2, mip, border, outside), 0x00000000u);
+
+    // SRGBTEXTURE: 0x80 stored in sRGB reads back linear (~0x37).
+    const uint64_t grey = gpu.CreateTexture(1, 1, macky::GpuTextureFormat::BGRA8);
+    const uint32_t g80 = 0xFF808080u;
+    gpu.UploadTexture(grey, &g80, 4);
+    macky::GpuSamplerState srgb = point;
+    srgb.srgb = 1;
+    ExpectSample("SRGBTEXTURE off", SampleWithPs(gpu, 2, grey, point, centre), 0xFF808080u);
+    ExpectSample("SRGBTEXTURE on", SampleWithPs(gpu, 2, grey, srgb, centre), 0xFF373737u, 2);
+
+    // Autogen: 4x4 red / blue checkerboard -> the 1x1 level is the average.
+    GpuTextureDesc da;
+    da.width = da.height = 4;
+    da.autogen_mipmaps = true;
+    const uint64_t autogen = gpu.CreateTexture(da);
+    assert(autogen && gpu.TextureLevelCount(autogen) == 3);
+    std::vector<uint32_t> checker(16);
+    for (uint32_t i = 0; i < 16; ++i) checker[i] = ((i ^ (i >> 2)) & 1u) ? 0xFFFF0000u : 0xFF0000FFu;
+    gpu.UploadTexture(autogen, checker.data(), 16);
+    gpu.GenerateMipmaps(autogen);
+    macky::GpuSamplerState last = point;
+    last.mip_filter = 1;
+    last.max_mip_level = 2;
+    ExpectSample("autogen 1x1 level", SampleWithPs(gpu, 2, autogen, last, centre), 0xFF800080u, 2);
+
+    // Cube 2x2, 2 levels: one colour per face (D3DCUBEMAP_FACES order +X -X +Y -Y +Z -Z).
+    GpuTextureDesc dc;
+    dc.type = GpuTextureType::Cube;
+    dc.width = 2;
+    dc.levels = 0; // full chain
+    const uint64_t cube = gpu.CreateTexture(dc);
+    assert(cube && gpu.TextureLevelCount(cube) == 2);
+    const uint32_t face_colors[6] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u, 0xFFFF00FFu, 0xFF00FFFFu};
+    for (uint32_t f = 0; f < 6; ++f) {
+        const uint32_t t4[4] = {face_colors[f], face_colors[f], face_colors[f], face_colors[f]};
+        gpu.UploadTextureLevel(cube, 0, f, t4, 8);
+        gpu.UploadTextureLevel(cube, 1, f, t4, 4);
+    }
+    const float dirs[6][4] = {{1, 0, 0, 1}, {-1, 0, 0, 1}, {0, 1, 0, 1}, {0, -1, 0, 1}, {0, 0, 1, 1}, {0, 0, -1, 1}};
+    for (uint32_t f = 0; f < 6; ++f) ExpectSample("cube face", SampleWithPs(gpu, 3, cube, point, dirs[f]), face_colors[f]);
+    // A 2D texture on a cube sampler (or the reverse) reads white, never another texture type.
+    ExpectSample("2D on cube sampler", SampleWithPs(gpu, 3, mip, point, dirs[0]), 0xFFFFFFFFu);
+    ExpectSample("cube on 2D sampler", SampleWithPs(gpu, 2, cube, point, centre), 0xFFFFFFFFu);
+
+    // Volume 2x2x2, 1 level: slice 0 red, slice 1 green (slices back to back, slice_pitch 8).
+    GpuTextureDesc dv;
+    dv.type = GpuTextureType::Volume;
+    dv.width = dv.height = dv.depth = 2;
+    const uint64_t vol = gpu.CreateTexture(dv);
+    assert(vol);
+    const uint32_t slices[8] = {0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u, 0xFF00FF00u, 0xFF00FF00u, 0xFF00FF00u, 0xFF00FF00u};
+    gpu.UploadTextureLevel(vol, 0, 0, slices, 8, 16);
+    const float z0[4] = {0.5f, 0.5f, 0.25f, 1.0f}, z1[4] = {0.5f, 0.5f, 0.75f, 1.0f};
+    ExpectSample("volume slice 0", SampleWithPs(gpu, 4, vol, point, z0), 0xFFFF0000u);
+    ExpectSample("volume slice 1", SampleWithPs(gpu, 4, vol, point, z1), 0xFF00FF00u);
+
+    for (uint64_t h : {mip, grey, autogen, cube, vol}) gpu.DestroyTexture2D(h);
+    std::cout << "[test_d3d9_bridge] mipmaps, autogen, cube, volume, border, sRGB and anisotropic samplers on Metal OK.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -673,6 +944,7 @@ int main(int argc, char** argv) {
         if (gpu.InitializeHeadless(metallib)) {
             gpu_ok = true;
             TestBackendSharedDepthStencil(gpu);
+            TestBackendTextures(gpu);
         } else {
             std::cout << "[test_d3d9_bridge] no Metal device or metallib (" << metallib << "): GPU checks skipped\n";
         }
@@ -705,11 +977,18 @@ int main(int argc, char** argv) {
         const bool on_metal = gpu_log.find("renderer: Metal GPU") != std::string::npos;
         const bool fell_back = gpu_log.find("fallback to reference rasterizer") != std::string::npos;
         const bool both_on_gpu = gpu_log.find("draws=2 gpu=2 cpu=0 fallbacks=0") != std::string::npos; // first Present
-        if (!on_metal || fell_back || !both_on_gpu) std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
+        // P0.4 frame (second Present): mipmapped 2D + cube through ps_2_0, on the GPU, no non2d_tex.
+        const bool mip_cube_on_gpu = gpu_log.find("Present #2] draws=1 gpu=1 cpu=0 fallbacks=0") != std::string::npos;
+        const bool non2d = gpu_log.find("non2d_tex") != std::string::npos;
+        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d)
+            std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
         assert(on_metal);
         assert(!fell_back);
         assert(both_on_gpu);
+        assert(mip_cube_on_gpu);
+        assert(!non2d);
         std::cout << "[test_d3d9_bridge] SetDepthStencilSurface + STENCILENABLE drawn on Metal, no fallback.\n";
+        std::cout << "[test_d3d9_bridge] mipmapped 2D + cube texture (ps_2_0 dcl_cube) drawn on Metal, no fallback.\n";
     }
     std::cout << "[test_d3d9_bridge] state blocks (ALL / PIXEL / VERTEX, Capture, Begin/End) and SetRenderTarget viewport OK.\n";
     std::cout << "[test_d3d9_bridge] CheckDeviceFormat table and honest D3DCAPS9 OK.\n";

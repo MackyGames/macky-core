@@ -49,6 +49,20 @@ enum class GpuTextureFormat : uint8_t {
     BC3,   // DXT4 / DXT5
 };
 
+// D3DRTYPE_TEXTURE / CUBETEXTURE / VOLUMETEXTURE -> MTLTextureType2D / Cube / 3D.
+enum class GpuTextureType : uint8_t { Tex2D, Cube, Volume };
+
+struct GpuTextureDesc {
+    GpuTextureType type = GpuTextureType::Tex2D;
+    uint32_t width = 0, height = 0; // cube: edge length (width == height)
+    uint32_t depth = 1;             // volume only
+    uint32_t levels = 1;            // mip levels; 0 = the full chain down to 1x1(x1)
+    GpuTextureFormat format = GpuTextureFormat::BGRA8;
+    // D3DUSAGE_AUTOGENMIPMAP: the full chain is allocated and GenerateMipmaps fills levels 1..N
+    // from level 0 on the GPU. Not for BC formats (Metal cannot render to them).
+    bool autogen_mipmaps = false;
+};
+
 struct GpuVertexAttribute {
     GpuVertexFormat format = GpuVertexFormat::Invalid; // Invalid = absent
     uint32_t stream = 0;
@@ -64,16 +78,31 @@ struct GpuVertexElement {
 constexpr uint32_t kGpuMaxElements = 32;
 constexpr uint32_t kGpuMaxSamplers = 16;
 
+// D3DSAMP_* values as the game set them (the backend caches one MTLSamplerState per distinct set).
+struct GpuSamplerState {
+    uint32_t address_u = 1, address_v = 1, address_w = 1; // D3DTEXTUREADDRESS (WRAP 1 .. MIRRORONCE 5)
+    uint32_t mag_filter = 1, min_filter = 1;              // D3DTEXTUREFILTERTYPE (POINT 1, LINEAR 2, ANISOTROPIC 3)
+    uint32_t mip_filter = 0;                              // NONE 0 (level 0 only), POINT 1, LINEAR 2
+    uint32_t max_anisotropy = 1;                          // 1..16, used when MAG or MIN is ANISOTROPIC
+    uint32_t max_mip_level = 0;                           // D3DSAMP_MAXMIPLEVEL: most detailed level sampled (lodMinClamp)
+    uint32_t border_color = 0;                            // D3DSAMP_BORDERCOLOR 0xAARRGGBB (ADDRESS = BORDER)
+    uint32_t srgb = 0;                                    // D3DSAMP_SRGBTEXTURE: sampled through an sRGB texture view
+    // D3DSAMP_MIPMAPLODBIAS (float bits). Not applied yet: MTLSamplerDescriptor has no LOD bias on
+    // macOS; it needs a per-sampler bias() in the shaders (pending).
+    uint32_t lod_bias = 0;
+};
+
 // A pixel shader sampler sN: texture and D3DSAMP_* state.
-struct GpuSampler {
+struct GpuSampler : GpuSamplerState {
     uint64_t texture = 0; // 0 = samples white
-    uint32_t address_u = 1, address_v = 1, mag_filter = 1, min_filter = 1;
 };
 
 // What a compiled shader reads (CreateShader).
 struct GpuShaderInfo {
     bool pixel = false;
-    uint32_t sampler_mask = 0; // pixel shader: samplers s# it samples
+    uint32_t sampler_mask = 0;        // pixel shader: samplers s# it samples
+    uint32_t sampler_cube_mask = 0;   // ... declared dcl_cube (needs a cube texture)
+    uint32_t sampler_volume_mask = 0; // ... declared dcl_volume (needs a volume texture)
 };
 
 // On-disk shader cache counters since the backend was created.
@@ -91,14 +120,12 @@ struct GpuVertexStream {
     uint32_t stride = 0;
 };
 
-struct GpuTextureStage {
-    // D3DTSS_* values as the game set them.
+struct GpuTextureStage : GpuSamplerState {
+    // D3DTSS_* values as the game set them; D3DSAMP_* in the base.
     uint32_t color_op = 1, color_arg1 = 2, color_arg2 = 1, color_arg0 = 1;
     uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
     uint32_t result_arg = 1, texcoord_index = 0;
-    uint64_t texture = 0;         // 0 = no texture (samples as white)
-    // D3DSAMP_* values.
-    uint32_t address_u = 1, address_v = 1, mag_filter = 1, min_filter = 1;
+    uint64_t texture = 0;         // 0 = no texture (samples as white); 2D only (fixed function)
 };
 
 struct GpuDrawDesc {
@@ -192,10 +219,21 @@ public:
 
     // ---- Offscreen D3D9 path -------------------------------------------------------------
     bool SupportsBCTextures() const;
-    // Texture with a given format; BC formats require SupportsBCTextures(). Level 0 only.
+    // 2D texture with one level; BC formats require SupportsBCTextures().
     uint64_t CreateTexture(uint32_t width, uint32_t height, GpuTextureFormat format);
-    // Uploads level 0: `pitch` bytes per row (per block row for BC formats).
+    // 2D (with mipmaps), cube (6 faces x levels) or volume (width x height x depth x levels).
+    uint64_t CreateTexture(const GpuTextureDesc& desc);
+    // Uploads level 0 (face 0): `pitch` bytes per row (per block row for BC formats).
     void UploadTexture(uint64_t handle, const void* data, uint32_t pitch);
+    // Uploads one whole level of one face (D3DCUBEMAP_FACES order: +X -X +Y -Y +Z -Z; 0 for 2D
+    // and volume). Volumes take the level's depth slices back to back, `slice_pitch` bytes apart
+    // (0 = pitch * block rows).
+    void UploadTextureLevel(uint64_t handle, uint32_t level, uint32_t face, const void* data, uint32_t pitch,
+                            uint32_t slice_pitch = 0);
+    // D3DUSAGE_AUTOGENMIPMAP: rebuilds levels 1..N from level 0 on the GPU (blit encoder), in order
+    // with the draws already recorded. No-op for single-level or BC textures.
+    void GenerateMipmaps(uint64_t handle);
+    uint32_t TextureLevelCount(uint64_t handle) const; // 0 = unknown handle
 
     uint64_t CreateBuffer(size_t bytes);
     void UpdateBuffer(uint64_t handle, const void* data, size_t bytes);

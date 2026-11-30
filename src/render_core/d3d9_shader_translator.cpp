@@ -228,6 +228,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
     std::set<uint32_t> used_inputs;
     std::set<uint32_t> used_texcoords;
     std::set<uint32_t> used_samplers;
+    std::map<uint32_t, char> sampler_dims; // dcl_cube -> 'c', dcl_volume -> 'v' (default 2D)
     std::set<uint32_t> declared_temps;
     bool has_fog = false;
     bool has_pts = false;
@@ -285,8 +286,11 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
         }
         if (op.rfind("dcl", 0) == 0) {
             auto ops = SplitOperands(rest);
+            const char dim = (op == "dcl_cube") ? 'c' : (op == "dcl_volume") ? 'v' : '2';
             for (const auto& o : ops) {
-                MapRegister(o, result.stage, used_inputs, used_texcoords, used_samplers, has_fog, has_pts);
+                const std::string reg = MapRegister(o, result.stage, used_inputs, used_texcoords, used_samplers, has_fog, has_pts);
+                const std::string t = Trim(o);
+                if (dim != '2' && t.size() >= 2 && t[0] == 's') sampler_dims[static_cast<uint32_t>(std::atoi(reg.c_str()))] = dim;
             }
             continue;
         }
@@ -424,10 +428,16 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
             const std::string s0 = map(ops[1]);
             const std::string s1 = map(ops[2]);
             rhs = "float4(macky_pow((" + s0 + ").x, (" + s1 + ").x))";
-        } else if (op == "texld" && ops.size() == 3) {
+        } else if ((op == "texld" || op == "texldp" || op == "texldl") && ops.size() == 3) {
             const std::string coord = map(ops[1]);
             const std::string samp_idx = map(ops[2]);
-            rhs = "tex" + samp_idx + ".sample(smp" + samp_idx + ", (" + coord + ").xy)";
+            auto dim_it = sampler_dims.find(static_cast<uint32_t>(std::atoi(samp_idx.c_str())));
+            const bool vol3 = dim_it != sampler_dims.end(); // cube and volume take a 3-component coordinate
+            const std::string c = "(" + coord + ")";
+            std::string uv = vol3 ? c + ".xyz" : c + ".xy";
+            if (op == "texldp") uv = "(" + uv + " / " + c + ".w)";
+            const std::string lod = (op == "texldl") ? ", level(" + c + ".w)" : "";
+            rhs = "tex" + samp_idx + ".sample(smp" + samp_idx + ", " + uv + lod + ")";
         } else {
             result.error = "Unsupported D3D9 ASM instruction: " + line;
             return result;
@@ -483,7 +493,9 @@ TranslatedShader D3D9ShaderTranslator::TranslateAsm(const std::string& d3d9_asm,
             << "    PixelIn in [[stage_in]],\n"
             << "    constant float4* c [[buffer(1)]]";
         for (uint32_t s : used_samplers) {
-            msl << ",\n    texture2d<float> tex" << s << " [[texture(" << s << ")]],\n"
+            auto dim_it = sampler_dims.find(s);
+            const char* ttype = dim_it == sampler_dims.end() ? "texture2d" : (dim_it->second == 'c' ? "texturecube" : "texture3d");
+            msl << ",\n    " << ttype << "<float> tex" << s << " [[texture(" << s << ")]],\n"
                 << "    sampler smp" << s << " [[sampler(" << s << ")]]";
         }
         msl << ") {\n"
@@ -609,7 +621,7 @@ struct BcEmitter {
     std::set<uint32_t> temps, v_read, t_regs, outs;
     bool uses_a0 = false, uses_al = false, uses_vpos = false, uses_vface = false;
     bool color_used[2] = {false, false};
-    uint32_t texcoord_mask = 0, sampler_mask = 0, sampler_2d = 0, sampler_other = 0;
+    uint32_t texcoord_mask = 0, sampler_mask = 0, sampler_2d = 0, sampler_cube = 0, sampler_volume = 0, sampler_other = 0;
     bool writes_depth = false;
     uint32_t max_const = 0;
     bool any_const = false, rel_const = false;
@@ -795,12 +807,27 @@ struct BcEmitter {
         else Line("{ const float4 _t = " + v + "; " + name + "." + m + " = _t." + m + "; }");
     }
 
-    std::string Sample(uint32_t s, const std::string& coord, const std::string& extra) {
+    bool SamplerIs3(uint32_t s) const { return s < 16 && ((sampler_cube | sampler_volume) & (1u << s)); }
+
+    // `coord` is a float4 expression; 2D samplers read .xy, cube and volume samplers .xyz.
+    // `grad` (texldd) holds the ddx / ddy expressions, typed per sampler dimension.
+    std::string Sample(uint32_t s, const std::string& coord, const std::string& extra, const std::string* grad = nullptr) {
         if (s >= 16) { Fail("sampler index"); return "float4(1.0f)"; }
-        if (major >= 2 && !(sampler_2d & (1u << s))) { Fail("non-2D sampler s" + std::to_string(s)); return "float4(1.0f)"; }
-        sampler_mask |= 1u << s;
+        const uint32_t bit = 1u << s;
+        if (major >= 2 && !((sampler_2d | sampler_cube | sampler_volume) & bit)) {
+            Fail("unsupported sampler type s" + std::to_string(s));
+            return "float4(1.0f)";
+        }
+        sampler_mask |= bit;
         const std::string n = std::to_string(s);
-        return "tex" + n + ".sample(smp" + n + ", (" + coord + ").xy" + extra + ")";
+        const bool cube = sampler_cube & bit, vol = sampler_volume & bit;
+        std::string ex = extra;
+        if (grad) {
+            ex = cube ? ", gradientcube(" + grad[0] + ".xyz, " + grad[1] + ".xyz)"
+               : vol  ? ", gradient3d(" + grad[0] + ".xyz, " + grad[1] + ".xyz)"
+                      : ", gradient2d(" + grad[0] + ".xy, " + grad[1] + ".xy)";
+        }
+        return "tex" + n + ".sample(smp" + n + ", (" + coord + ")" + ((cube || vol) ? ".xyz" : ".xy") + ex + ")";
     }
 
     bool Instr(const BcInstr& in) {
@@ -904,13 +931,14 @@ struct BcEmitter {
                 const uint32_t s = in.src[1].num;
                 std::string pre = "{ const float4 _s0 = " + S(0) + "; ";
                 std::string expr;
-                if (in.op == 66 && in.control == 1) expr = Sample(s, "_s0.xy / _s0.w", "");          // texldp
+                if (in.op == 66 && in.control == 1) expr = Sample(s, "_s0 / _s0.w", "");             // texldp
                 else if (in.op == 66 && in.control == 2) expr = Sample(s, "_s0", ", bias(_s0.w)");  // texldb
                 else if (in.op == 95) expr = Sample(s, "_s0", ", level(_s0.w)");                    // texldl
                 else if (in.op == 93) {                                                             // texldd
                     if (in.nsrc < 4) return Fail("texldd operands");
                     pre += "const float4 _s2 = " + S(2) + "; const float4 _s3 = " + S(3) + "; ";
-                    expr = Sample(s, "_s0", ", gradient2d(_s2.xy, _s3.xy)");
+                    const std::string grad[2] = {"_s2", "_s3"};
+                    expr = Sample(s, "_s0", "", grad);
                 } else expr = Sample(s, "_s0", "");
                 Line(pre);
                 ++indent;
@@ -1071,8 +1099,13 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
             const uint32_t usage = p[0] & 0x1Fu, index = (p[0] >> 16) & 0xFu;
             const BcParam d = ReadBcParam(p[1]);
             if (d.type == kBcSampler) {
-                const uint32_t tex_type = (p[0] >> 27) & 0xFu; // D3DSAMPLER_TEXTURE_TYPE: 2 = 2D
-                if (d.num < 16) (tex_type == 2u ? em.sampler_2d : em.sampler_other) |= 1u << d.num;
+                const uint32_t tex_type = (p[0] >> 27) & 0xFu;
+                // D3DSAMPLER_TEXTURE_TYPE: 2 = 2D, 3 = CUBE, 4 = VOLUME.
+                if (d.num < 16) {
+                    uint32_t& set = tex_type == 2u ? em.sampler_2d : tex_type == 3u ? em.sampler_cube
+                                  : tex_type == 4u ? em.sampler_volume : em.sampler_other;
+                    set |= 1u << d.num;
+                }
             } else if (d.type == kBcInput && (!pixel || major >= 3)) {
                 em.in_dcl[d.num] = {usage, index};
             } else if (d.type == kBcOutput && !pixel && major >= 3) {
@@ -1157,6 +1190,8 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     const uint32_t const_count = em.rel_const ? em.const_limit : (em.any_const ? em.max_const + 1 : 0);
     res.float_const_count = const_count;
     res.sampler_mask = em.sampler_mask;
+    res.sampler_cube_mask = em.sampler_mask & em.sampler_cube;
+    res.sampler_volume_mask = em.sampler_mask & em.sampler_volume;
     res.texcoord_mask = em.texcoord_mask;
     res.writes_depth = em.writes_depth;
     if (!pixel) {
@@ -1249,7 +1284,8 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         if (em.uses_vface) msl << "bool macky_front [[front_facing]], ";
         msl << "constant float4* c [[buffer(" << kMslPsConstBuffer << ")]], constant MackyMisc& misc [[buffer(" << kMslPsMiscBuffer << ")]]";
         for (int s = 0; s < 16; ++s) {
-            if (em.sampler_mask & (1u << s)) msl << ",\n    texture2d<float> tex" << s << " [[texture(" << s << ")]], sampler smp" << s << " [[sampler(" << s << ")]]";
+            const char* ttype = (em.sampler_cube & (1u << s)) ? "texturecube" : (em.sampler_volume & (1u << s)) ? "texture3d" : "texture2d";
+            if (em.sampler_mask & (1u << s)) msl << ",\n    " << ttype << "<float> tex" << s << " [[texture(" << s << ")]], sampler smp" << s << " [[sampler(" << s << ")]]";
         }
         msl << ") {\n";
         if (major >= 3) {

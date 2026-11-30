@@ -39,6 +39,8 @@ struct TranslatedShader {
     uint32_t version = 0;                // version token (0xFFFE0101 vs_1_1, 0xFFFF0200 ps_2_0, ...)
     std::vector<ShaderInputDecl> inputs; // vertex shader: v# -> vertex element semantics
     uint32_t sampler_mask = 0;           // pixel shader: samplers s# it reads
+    uint32_t sampler_cube_mask = 0;      // ... of which dcl_cube (texturecube<float>)
+    uint32_t sampler_volume_mask = 0;    // ... of which dcl_volume (texture3d<float>)
     uint32_t texcoord_mask = 0;          // pixel shader: interpolated tex0..tex7 it reads
     uint32_t float_const_count = 0;      // c registers to upload (whole file when relatively addressed)
     bool writes_depth = false;           // pixel shader writes oDepth
@@ -81,7 +83,7 @@ class D3D9ShaderTranslator {
 public:
     // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
     // the translation of any instruction changes (a stale cached MSL is never reused).
-    static constexpr uint32_t kTranslatorVersion = 2;
+    static constexpr uint32_t kTranslatorVersion = 3;
     // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
     static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);
@@ -89,7 +91,7 @@ public:
     TranslatedShader TranslateAsm(const std::string& d3d9_asm, const std::string& entry_name = "shader_main") const;
     // `count` tokens (the stream may end earlier, at D3DSIO_END). Anything the GPU path does
     // not express yet (ps_1_x bump/matrix texture ops, predicates, subroutines, vertex
-    // texture fetch, non-2D samplers) fails with `error` set: the caller falls back.
+    // texture fetch) fails with `error` set: the caller falls back.
     TranslatedShader TranslateBytecode(const uint32_t* tokens, size_t count, const std::string& entry_name) const;
 };
 

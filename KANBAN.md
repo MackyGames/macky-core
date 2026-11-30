@@ -6,7 +6,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 ## Backlog
 
 ### D3D9 — P0 (fidelidad visual para `sims2-mac`, `nfsu2-mac`, `zootycoon2-mac`, `pop-trilogy-mac`)
-- [ ] **P0.4 — Mipmaps + cube + volume en GPU y estado de sampler completo** (`MIPFILTER`, anisotropía, LOD bias, border, `ADDRESSW`, `SRGBTEXTURE`).
+*(Todos los P0 completados.)*
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
 - [ ] **Desacoplar `gpu/` de enums D3D9 + `Presenter` sin readback:** separar presentación directa a `CAMetalLayer` (quita la copia GPU→CPU de `PresentFrame`), handles de estado y clave de PSO con formatos/MRT/MSAA.
@@ -16,7 +16,6 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **Partir traductor de shaders en `frontend → IR → emisor MSL`** (base para sumar DXBC SM4/SM5 cuando un juego lo pida).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
-- [ ] **Presentación directa `ddraw_present.metal` sin copia** (paleta P8 + `R16Uint` color key sobre `CAMetalLayer`).
 - [ ] **D3D6/7 sobre `GpuDrawDesc`** (bloqueado hasta cerrar Fase 0 de `tarzan-mac` y `sims1-mac`).
 
 ### DX8 / DX10 / DX11 / DX12 (condicionados a Fase 0 de juegos)
@@ -25,9 +24,12 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-*(Vacío — listo para el Lote 3: D3D9 P0.4 mipmaps/cube/volume + `ddraw_present.metal` sin copia.)*
+*(Vacío — P0 de D3D9 y stack 2D completo de DirectDraw terminados. Siguiente: desacoplar `gpu/` sobre Metal 4 + `Presenter` sin readback + ring de constantes/dinámicos, o D3D9 P1 según trazas reales de `sims2-mac`.)*
 
 ## Done
+
+- [x] 2026-11-30: **D3D9 P0.4 (mipmaps, cube/volume en GPU Metal, estado completo de samplers y `dcl_cube`/`dcl_volume` en traductor):** [render_core.hpp](include/macky/render_core.hpp), [metal_backend.mm](src/render_core/metal_backend.mm), [d3d9_shader_translator.cpp](src/render_core/d3d9_shader_translator.cpp), [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp), [x86_shims_dx.cpp](src/x86_recomp/x86_shims_dx.cpp), [test_d3d9_bridge.cpp](tests/test_d3d9_bridge.cpp), [test_shader_translator.cpp](tests/test_shader_translator.cpp). Verificado con `ctest` (11/11) + `MTL_DEBUG_LAYER=1` (`draws=1 gpu=1 cpu=0 fallbacks=0` con 2D mipmaps + cube map); pendiente prueba en `.app` empaquetada.
+- [x] 2026-11-30: **DDraw presentación GPU sin copia (`ddraw_present.metal`, `ddraw_presenter.{hpp,mm}`, `test_ddraw_presenter`):** decodificación P8 + paleta viva (`SetPalette`), 16/24/32 bits con máscaras arbitrarias, color key exacto por rango, ruta `bytesNoCopy` en memoria unificada y escalado Nearest/Integer/Bilinear en Metal. Compilado a `macky_ddraw_present.metallib` en CMake y verificado con `ctest` (11/11) + ASan/UBSan + Metal Validation.
 
 - [x] 2026-11-30: **D3D9 P0.1 + P0.3 (caps honestos + `Depth32Float_Stencil8` compartido + stencil de dos caras en Metal):** [x86_shims_dx.cpp](src/x86_recomp/x86_shims_dx.cpp), [render_core.hpp](include/macky/render_core.hpp), [metal_backend.mm](src/render_core/metal_backend.mm), [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp), [test_d3d9_bridge.cpp](tests/test_d3d9_bridge.cpp). Verificado con `ctest` (10/10, `gpu=2 cpu=0 fallbacks=0` en GPU Metal real); pendiente prueba en `.app` empaquetada (`sims2-mac`).
 - [x] 2026-11-30: **DDraw COM + `x86_com` + `LoadLibrary` por nombre:** andamiaje COM unificado ([x86_com.hpp](src/x86_recomp/x86_com.hpp), [x86_com.cpp](src/x86_recomp/x86_com.cpp)), `LoadLibrary` devolviendo `NULL` + error `126` para DLLs inexistentes como `glide2x.dll` ([x86_shims_kernel.cpp](src/x86_recomp/x86_shims_kernel.cpp), registrado en [docs/sintomas.md](docs/sintomas.md)), puente COM completo de `ddraw.dll` ([x86_ddraw.hpp](src/x86_recomp/x86_ddraw.hpp), [x86_ddraw.cpp](src/x86_recomp/x86_ddraw.cpp)) y 42 llamadas COM con verificación de pila en [test_ddraw.cpp](tests/test_ddraw.cpp). Verificado con `ctest` (10/10); pendiente prueba en `.app` empaquetada (`sims1-mac`, `tarzan-mac`).

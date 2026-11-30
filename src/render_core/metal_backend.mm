@@ -100,7 +100,7 @@ std::string Serialize(const TranslatedShader& s, size_t tokens) {
     o << kMagic << ' ' << kFormat << ' ' << D3D9ShaderTranslator::kTranslatorVersion << '\n'
       << "hash " << std::hex << s.source_hash << std::dec << " tokens " << tokens << '\n'
       << "stage " << static_cast<int>(s.stage) << " version " << std::hex << s.version << " samplers " << s.sampler_mask
-      << " texcoords " << s.texcoord_mask << std::dec << " consts " << s.float_const_count << " depth " << (s.writes_depth ? 1 : 0) << '\n'
+      << " cube " << s.sampler_cube_mask << " volume " << s.sampler_volume_mask << " texcoords " << s.texcoord_mask << std::dec << " consts " << s.float_const_count << " depth " << (s.writes_depth ? 1 : 0) << '\n'
       << "profile " << s.profile << '\n'
       << "entry " << s.entry_name << '\n'
       << "inputs " << s.inputs.size();
@@ -129,7 +129,8 @@ bool Deserialize(const std::string& data, uint64_t hash, size_t tokens, Translat
     if (key != "hash") return false;
     in >> key >> ntok;
     if (key != "tokens" || s.source_hash != hash || ntok != tokens) return false;
-    in >> key >> stage >> key >> std::hex >> s.version >> key >> s.sampler_mask >> key >> s.texcoord_mask >> std::dec >> key
+    in >> key >> stage >> key >> std::hex >> s.version >> key >> s.sampler_mask >> key >> s.sampler_cube_mask >> key
+       >> s.sampler_volume_mask >> key >> s.texcoord_mask >> std::dec >> key
        >> s.float_const_count >> key >> depth;
     if (!in || stage < 1 || stage > 2) return false;
     s.stage = static_cast<ShaderStage>(stage);
@@ -216,6 +217,7 @@ struct MetalBackend::Impl {
     id<MTLRenderPipelineState> pipeline = nil;
     id<MTLSamplerState> sampler = nil;
     id<MTLTexture> fallback_white_tex = nil;
+    id<MTLTexture> fallback_white_cube = nil, fallback_white_3d = nil; // unbound / mismatched cube and volume samplers
     CAMetalLayer* metal_layer = nil;
     SDL_MetalView metal_view = nullptr;
 
@@ -239,7 +241,7 @@ struct MetalBackend::Impl {
     std::unordered_map<uint64_t, GpuShaderEntry> shaders; // CreateShader handle (bytecode hash) -> entry
     id<MTLBuffer> zero_stream = nil; // vertex shader inputs no element provides read 0
     std::unordered_map<uint64_t, id<MTLDepthStencilState>> depth_states; // DepthStencilKey -> state
-    std::unordered_map<uint32_t, id<MTLSamplerState>> samplers;
+    std::unordered_map<uint64_t, id<MTLSamplerState>> samplers; // SamplerKey -> state
     id<MTLRenderPipelineState> clear_pipelines[2] = {nil, nil}; // [writes colour]
     id<MTLDepthStencilState> clear_depth_states[4] = {nil, nil, nil, nil}; // [writes depth | writes stencil << 1]
     id<MTLCommandBuffer> off_cmd = nil;
@@ -250,6 +252,12 @@ struct MetalBackend::Impl {
     // place only once that buffer completed; otherwise it is renamed (fresh storage, like
     // D3DLOCK_DISCARD) so earlier draws keep the contents they were recorded with.
     std::unordered_map<uint64_t, GpuTextureFormat> tex_formats;
+    std::unordered_map<uint64_t, GpuTextureDesc> tex_descs; // sampled textures (CreateTexture): levels resolved
+    // D3DSAMP_SRGBTEXTURE: an sRGB view (BGRA8Unorm_sRGB, BCn_RGBA_sRGB) of the texture, so Metal
+    // decodes sRGB -> linear on sample, before filtering, as D3D9 hardware does. Rebuilt when the
+    // storage behind the handle is renamed.
+    struct SrgbView { id<MTLTexture> base = nil, view = nil; };
+    std::unordered_map<uint64_t, SrgbView> srgb_views;
     std::unordered_map<uint64_t, uint64_t> last_use;
     uint64_t cmd_serial = 0, next_serial = 1;
     std::shared_ptr<std::atomic<uint64_t>> completed = std::make_shared<std::atomic<uint64_t>>(0);
@@ -593,35 +601,107 @@ struct MetalBackend::Impl {
         return fn;
     }
 
-    id<MTLSamplerState> SamplerFor(uint32_t address_u, uint32_t address_v, uint32_t mag, uint32_t min) {
-        const uint32_t skey = (address_u & 0xFu) | ((address_v & 0xFu) << 4) | ((mag & 0xFu) << 8) | ((min & 0xFu) << 12);
+    // Every D3DSAMP_* field Metal expresses, packed: one MTLSamplerState per distinct set.
+    static uint64_t SamplerKey(const GpuSamplerState& st) {
+        const auto addr = [](uint32_t a) -> uint64_t { return (a >= 1 && a <= 5) ? a : 1u; };
+        const auto filt = [](uint32_t f) -> uint64_t { return std::min<uint32_t>(f, 7u); };
+        const bool aniso = st.mag_filter == 3 || st.min_filter == 3; // D3DTEXF_ANISOTROPIC
+        const uint64_t max_aniso = aniso ? std::clamp<uint32_t>(st.max_anisotropy, 1u, 16u) - 1u : 0u;
+        const bool border = st.address_u == 4 || st.address_v == 4 || st.address_w == 4;
+        return addr(st.address_u) | (addr(st.address_v) << 3) | (addr(st.address_w) << 6) | (filt(st.mag_filter) << 9) |
+               (filt(st.min_filter) << 12) | (static_cast<uint64_t>(std::min<uint32_t>(st.mip_filter, 2u)) << 15) |
+               (max_aniso << 17) | (static_cast<uint64_t>(std::min<uint32_t>(st.max_mip_level, 15u)) << 21) |
+               (static_cast<uint64_t>(border ? BorderColorClass(st.border_color) : 0u) << 25);
+    }
+
+    // Metal has three border colours; D3DSAMP_BORDERCOLOR is any ARGB. Closest of the three:
+    // alpha < 0x80 -> transparent black, else opaque white if the colour is light, opaque black otherwise.
+    static uint32_t BorderColorClass(uint32_t argb) {
+        if ((argb >> 24) < 0x80u) return 0u;
+        const uint32_t r = (argb >> 16) & 0xFFu, g = (argb >> 8) & 0xFFu, b = argb & 0xFFu;
+        return (r * 299u + g * 587u + b * 114u) >= 128u * 1000u ? 2u : 1u;
+    }
+
+    id<MTLSamplerState> SamplerFor(const GpuSamplerState& st) {
+        const uint64_t skey = SamplerKey(st);
         auto sit = samplers.find(skey);
         if (sit != samplers.end()) return sit->second;
         MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
-        // D3DTEXF_POINT = 1; LINEAR (2) and above (ANISOTROPIC, ...) filter linearly. Level 0 only.
-        sd.magFilter = mag >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-        sd.minFilter = min >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-        sd.sAddressMode = ToMtlAddressMode(address_u);
-        sd.tAddressMode = ToMtlAddressMode(address_v);
-        id<MTLSamplerState> st = [device newSamplerStateWithDescriptor:sd];
-        samplers[skey] = st;
-        return st;
+        // D3DTEXF_POINT = 1; LINEAR (2) and above (ANISOTROPIC, PYRAMIDALQUAD, GAUSSIANQUAD) filter linearly.
+        sd.magFilter = st.mag_filter >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.minFilter = st.min_filter >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        // D3DSAMP_MIPFILTER: NONE samples level 0 only; POINT nearest level; LINEAR (and above) blends two.
+        sd.mipFilter = st.mip_filter == 0 ? MTLSamplerMipFilterNotMipmapped
+                     : st.mip_filter == 1 ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
+        // D3DSAMP_MAXANISOTROPY only counts when a filter is D3DTEXF_ANISOTROPIC (as in D3D9).
+        const uint32_t aniso = static_cast<uint32_t>((skey >> 17) & 0xFu) + 1u;
+        sd.maxAnisotropy = aniso;
+        // D3DSAMP_MAXMIPLEVEL: index of the most detailed level sampled (0 = level 0).
+        sd.lodMinClamp = static_cast<float>(std::min<uint32_t>(st.max_mip_level, 15u));
+        sd.sAddressMode = ToMtlAddressMode(st.address_u);
+        sd.tAddressMode = ToMtlAddressMode(st.address_v);
+        sd.rAddressMode = ToMtlAddressMode(st.address_w);
+        switch ((skey >> 25) & 0x3u) {
+            case 2: sd.borderColor = MTLSamplerBorderColorOpaqueWhite; break;
+            case 1: sd.borderColor = MTLSamplerBorderColorOpaqueBlack; break;
+            default: sd.borderColor = MTLSamplerBorderColorTransparentBlack; break;
+        }
+        // D3DSAMP_MIPMAPLODBIAS: MTLSamplerDescriptor has no LOD bias on macOS (pending: bias() in the shaders).
+        id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:sd];
+        samplers[skey] = state;
+        return state;
     }
 
     static MTLSamplerAddressMode ToMtlAddressMode(uint32_t a) {
         switch (a) {
             case 2: return MTLSamplerAddressModeMirrorRepeat;
             case 3: return MTLSamplerAddressModeClampToEdge;
-            case 4: return MTLSamplerAddressModeClampToEdge; // BORDER: clamps like the reference rasterizer (border colour pending)
-            case 5: return MTLSamplerAddressModeMirrorClampToEdge;
+            case 4: return MTLSamplerAddressModeClampToBorderColor; // D3DTADDRESS_BORDER (colour: BorderColorClass)
+            case 5: return MTLSamplerAddressModeMirrorClampToEdge;  // D3DTADDRESS_MIRRORONCE
             default: return MTLSamplerAddressModeRepeat;
         }
     }
 
-    id<MTLTexture> TextureFor(uint64_t handle) {
-        if (handle == 0) return fallback_white_tex;
+    static MTLPixelFormat SrgbFormat(MTLPixelFormat f) {
+        switch (f) {
+            case MTLPixelFormatBGRA8Unorm: return MTLPixelFormatBGRA8Unorm_sRGB;
+            case MTLPixelFormatBC1_RGBA: return MTLPixelFormatBC1_RGBA_sRGB;
+            case MTLPixelFormatBC2_RGBA: return MTLPixelFormatBC2_RGBA_sRGB;
+            case MTLPixelFormatBC3_RGBA: return MTLPixelFormatBC3_RGBA_sRGB;
+            default: return MTLPixelFormatInvalid;
+        }
+    }
+
+    id<MTLTexture> WhiteFor(GpuTextureType type) const {
+        return type == GpuTextureType::Cube ? fallback_white_cube : type == GpuTextureType::Volume ? fallback_white_3d : fallback_white_tex;
+    }
+
+    // The texture a sampler of `type` reads. Unbound, unknown or of another type (a cube bound to
+    // a 2D sampler) samples white, like an unbound stage. `srgb`: D3DSAMP_SRGBTEXTURE view.
+    id<MTLTexture> TextureFor(uint64_t handle, GpuTextureType type = GpuTextureType::Tex2D, bool srgb = false) {
+        id<MTLTexture> white = WhiteFor(type);
+        if (handle == 0) return white;
         auto it = textures.find(handle);
-        return it == textures.end() ? fallback_white_tex : it->second;
+        if (it == textures.end()) return white;
+        id<MTLTexture> tex = it->second;
+        const MTLTextureType want = type == GpuTextureType::Cube ? MTLTextureTypeCube
+                                  : type == GpuTextureType::Volume ? MTLTextureType3D : MTLTextureType2D;
+        if (tex.textureType != want) return white;
+        if (!srgb) return tex;
+        const MTLPixelFormat sf = SrgbFormat(tex.pixelFormat);
+        if (sf == MTLPixelFormatInvalid) return tex;
+        SrgbView& v = srgb_views[handle];
+        if (v.base != tex || !v.view) {
+            // Sampled textures carry MTLTextureUsagePixelFormatView; render targets do not, but a
+            // view that only switches sRGB-ness of the same format needs no usage flag.
+            v.base = tex;
+            v.view = [tex newTextureViewWithPixelFormat:sf
+                                            textureType:tex.textureType
+                                                 levels:NSMakeRange(0, tex.mipmapLevelCount)
+                                                 slices:NSMakeRange(0, tex.textureType == MTLTextureTypeCube ? 6 : 1)
+                                                swizzle:tex.swizzle];
+        }
+        return v.view ? v.view : tex;
     }
 };
 
@@ -653,6 +733,22 @@ id<MTLTexture> MakeWhiteTexture(id<MTLDevice> device) {
     id<MTLTexture> tex = [device newTextureWithDescriptor:white_desc];
     const uint8_t white_px[4] = {255, 255, 255, 255};
     [tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:white_px bytesPerRow:4];
+    return tex;
+}
+
+// 1x1 white cube (6 faces) or 1x1x1 volume: what an unbound cube / volume sampler reads.
+id<MTLTexture> MakeWhiteTexture(id<MTLDevice> device, MTLTextureType type) {
+    MTLTextureDescriptor* d = [[MTLTextureDescriptor alloc] init];
+    d.textureType = type;
+    d.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d.width = d.height = d.depth = 1;
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [device newTextureWithDescriptor:d];
+    const uint8_t white_px[4] = {255, 255, 255, 255};
+    const NSUInteger slices = type == MTLTextureTypeCube ? 6 : 1;
+    for (NSUInteger sl = 0; sl < slices; ++sl) {
+        [tex replaceRegion:MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel:0 slice:sl withBytes:white_px bytesPerRow:4 bytesPerImage:0];
+    }
     return tex;
 }
 
@@ -868,6 +964,8 @@ bool MetalBackend::Initialize(SDL_Window* window, uint32_t width, uint32_t heigh
         impl_->sampler = [impl_->device newSamplerStateWithDescriptor:smp_desc];
 
         impl_->fallback_white_tex = MakeWhiteTexture(impl_->device);
+        impl_->fallback_white_cube = MakeWhiteTexture(impl_->device, MTLTextureTypeCube);
+        impl_->fallback_white_3d = MakeWhiteTexture(impl_->device, MTLTextureType3D);
     }
 
     return true;
@@ -928,6 +1026,8 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
             impl_->clear_depth_states[i] = [impl_->device newDepthStencilStateWithDescriptor:ds];
         }
         impl_->fallback_white_tex = MakeWhiteTexture(impl_->device);
+        impl_->fallback_white_cube = MakeWhiteTexture(impl_->device, MTLTextureTypeCube);
+        impl_->fallback_white_3d = MakeWhiteTexture(impl_->device, MTLTextureType3D);
     }
     return true;
 }
@@ -950,6 +1050,8 @@ void MetalBackend::Shutdown() {
         impl_->archive = nil;
         impl_->archive_tried = false;
         impl_->tex_formats.clear();
+        impl_->tex_descs.clear();
+        impl_->srgb_views.clear();
         impl_->last_use.clear();
         impl_->chunks_in_use.clear();
         impl_->chunk = nil;
@@ -969,6 +1071,8 @@ void MetalBackend::Shutdown() {
         impl_->library = nil;
         impl_->textures.clear();
         impl_->fallback_white_tex = nil;
+        impl_->fallback_white_cube = nil;
+        impl_->fallback_white_3d = nil;
         impl_->sampler = nil;
         impl_->current_encoder = nil;
         impl_->current_cmd_buffer = nil;
@@ -1025,6 +1129,10 @@ void MetalBackend::DestroyTexture2D(uint64_t handle) {
         return;
     }
     impl_->textures.erase(handle);
+    impl_->tex_formats.erase(handle);
+    impl_->tex_descs.erase(handle);
+    impl_->srgb_views.erase(handle);
+    impl_->last_use.erase(handle);
 }
 
 void MetalBackend::BindTexture2D(uint32_t stage, uint64_t handle) {
@@ -1113,18 +1221,60 @@ bool IsBC(GpuTextureFormat f) {
     return f == GpuTextureFormat::BC1 || f == GpuTextureFormat::BC2 || f == GpuTextureFormat::BC3;
 }
 
-id<MTLTexture> MakeSampledTexture(id<MTLDevice> device, uint32_t width, uint32_t height, GpuTextureFormat format) {
-    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ToMtlTextureFormat(format)
-                                                                                   width:width
-                                                                                  height:height
-                                                                               mipmapped:NO];
-    desc.usage = MTLTextureUsageShaderRead;
-    if (format == GpuTextureFormat::BGRX8) {
+uint32_t FullMipCount(uint32_t w, uint32_t h, uint32_t d) {
+    uint32_t m = std::max({w, h, d}), n = 1;
+    while (m > 1) { m >>= 1; ++n; }
+    return n;
+}
+
+// Bytes per row (per block row for BC) and rows (block rows) of a level `w` x `h`.
+uint32_t RowBytes(GpuTextureFormat f, uint32_t w) {
+    if (!IsBC(f)) return w * 4u;
+    return ((w + 3u) / 4u) * (f == GpuTextureFormat::BC1 ? 8u : 16u);
+}
+uint32_t RowCount(GpuTextureFormat f, uint32_t h) { return IsBC(f) ? (h + 3u) / 4u : h; }
+
+// `d` has its levels resolved (CreateTexture).
+id<MTLTexture> MakeSampledTexture(id<MTLDevice> device, const GpuTextureDesc& d) {
+    MTLTextureDescriptor* desc = [[MTLTextureDescriptor alloc] init];
+    desc.pixelFormat = ToMtlTextureFormat(d.format);
+    desc.textureType = d.type == GpuTextureType::Cube ? MTLTextureTypeCube
+                     : d.type == GpuTextureType::Volume ? MTLTextureType3D : MTLTextureType2D;
+    desc.width = d.width;
+    desc.height = d.height;
+    desc.depth = d.type == GpuTextureType::Volume ? d.depth : 1;
+    desc.mipmapLevelCount = std::max(1u, d.levels);
+    // PixelFormatView: D3DSAMP_SRGBTEXTURE samples through an sRGB view (Impl::TextureFor).
+    // RenderTarget: generateMipmapsForTexture renders the chain.
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView |
+                 (d.autogen_mipmaps ? MTLTextureUsageRenderTarget : 0);
+    if (d.format == GpuTextureFormat::BGRX8) {
         // D3DFMT_X8R8G8B8: the X byte is undefined, alpha samples as 1.
         desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
                                                      MTLTextureSwizzleOne);
     }
     return [device newTextureWithDescriptor:desc];
+}
+
+// Renamed storage keeps every level / face except the one about to be uploaded. CPU copy: the
+// old texture is only read by the recorded draws, so reading it now is safe (GPU-generated mips
+// of an autogen texture are rebuilt by the GenerateMipmaps that follows the level 0 upload).
+void CopyOtherSubresources(id<MTLTexture> from, id<MTLTexture> to, const GpuTextureDesc& d, uint32_t skip_level, uint32_t skip_face) {
+    const uint32_t faces = d.type == GpuTextureType::Cube ? 6u : 1u;
+    std::vector<uint8_t> tmp;
+    for (uint32_t l = 0; l < to.mipmapLevelCount; ++l) {
+        const uint32_t w = std::max(1u, d.width >> l), h = std::max(1u, d.height >> l);
+        const uint32_t dep = d.type == GpuTextureType::Volume ? std::max(1u, d.depth >> l) : 1u;
+        const uint32_t pitch = RowBytes(d.format, w), image = pitch * RowCount(d.format, h);
+        tmp.resize(static_cast<size_t>(image) * dep);
+        const MTLRegion region = MTLRegionMake3D(0, 0, 0, w, h, dep);
+        const NSUInteger bpi = d.type == GpuTextureType::Volume ? image : 0;
+        for (uint32_t f = 0; f < faces; ++f) {
+            if (l == skip_level && f == skip_face) continue;
+            [from getBytes:tmp.data() bytesPerRow:pitch bytesPerImage:bpi fromRegion:region mipmapLevel:l slice:f];
+            [to replaceRegion:region mipmapLevel:l slice:f withBytes:tmp.data() bytesPerRow:pitch bytesPerImage:bpi];
+        }
+    }
 }
 
 // D3DBLEND_BOTHSRCALPHA (12) / BOTHINVSRCALPHA (13) set both factors from the source one.
@@ -1186,36 +1336,89 @@ bool MetalBackend::SupportsBCTextures() const {
 }
 
 uint64_t MetalBackend::CreateTexture(uint32_t width, uint32_t height, GpuTextureFormat format) {
-    if (!impl_ || !impl_->device || width == 0 || height == 0) return 0;
-    if (IsBC(format) && !SupportsBCTextures()) return 0;
+    GpuTextureDesc d;
+    d.width = width;
+    d.height = height;
+    d.format = format;
+    return CreateTexture(d);
+}
+
+uint64_t MetalBackend::CreateTexture(const GpuTextureDesc& in) {
+    if (!impl_ || !impl_->device || in.width == 0) return 0;
+    GpuTextureDesc d = in;
+    if (d.type == GpuTextureType::Cube) d.height = d.width;
+    if (d.type != GpuTextureType::Volume) d.depth = 1;
+    if (d.height == 0 || d.depth == 0) return 0;
+    if (IsBC(d.format)) {
+        if (!SupportsBCTextures()) return 0;
+        d.autogen_mipmaps = false; // not renderable: GenerateMipmaps cannot fill the chain
+    }
+    const uint32_t full = FullMipCount(d.width, d.height, d.depth);
+    d.levels = (d.autogen_mipmaps || d.levels == 0) ? full : std::min(d.levels, full);
     @autoreleasepool {
-        id<MTLTexture> tex = MakeSampledTexture(impl_->device, width, height, format);
+        id<MTLTexture> tex = MakeSampledTexture(impl_->device, d);
         if (!tex) return 0;
         const uint64_t handle = impl_->NewHandle();
         impl_->textures[handle] = tex;
-        impl_->tex_formats[handle] = format;
+        impl_->tex_formats[handle] = d.format;
+        impl_->tex_descs[handle] = d;
         return handle;
     }
 }
 
 void MetalBackend::UploadTexture(uint64_t handle, const void* data, uint32_t pitch) {
+    UploadTextureLevel(handle, 0, 0, data, pitch, 0);
+}
+
+void MetalBackend::UploadTextureLevel(uint64_t handle, uint32_t level, uint32_t face, const void* data, uint32_t pitch,
+                                      uint32_t slice_pitch) {
     if (!impl_ || !impl_->device || !data || pitch == 0) return;
     auto it = impl_->textures.find(handle);
-    auto ft = impl_->tex_formats.find(handle);
-    if (it == impl_->textures.end() || ft == impl_->tex_formats.end() || impl_->targets.count(handle)) return;
+    auto dt = impl_->tex_descs.find(handle);
+    if (it == impl_->textures.end() || dt == impl_->tex_descs.end() || impl_->targets.count(handle)) return;
+    const GpuTextureDesc& d = dt->second;
+    if (level >= d.levels || face >= (d.type == GpuTextureType::Cube ? 6u : 1u)) return;
     @autoreleasepool {
         id<MTLTexture> tex = it->second;
         if (impl_->Busy(handle)) {
             // Still read by recorded draws: give the new contents fresh storage.
-            id<MTLTexture> fresh = MakeSampledTexture(impl_->device, static_cast<uint32_t>(tex.width),
-                                                      static_cast<uint32_t>(tex.height), ft->second);
+            id<MTLTexture> fresh = MakeSampledTexture(impl_->device, d);
             if (!fresh) return;
+            CopyOtherSubresources(tex, fresh, d, level, face);
             it->second = fresh;
             tex = fresh;
             impl_->last_use.erase(handle);
         }
-        [tex replaceRegion:MTLRegionMake2D(0, 0, tex.width, tex.height) mipmapLevel:0 withBytes:data bytesPerRow:pitch];
+        const uint32_t w = std::max(1u, d.width >> level), h = std::max(1u, d.height >> level);
+        const uint32_t dep = d.type == GpuTextureType::Volume ? std::max(1u, d.depth >> level) : 1u;
+        const NSUInteger bpi = d.type == GpuTextureType::Volume ? (slice_pitch ? slice_pitch : pitch * RowCount(d.format, h)) : 0;
+        [tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, dep) mipmapLevel:level slice:face withBytes:data bytesPerRow:pitch
+            bytesPerImage:bpi];
     }
+}
+
+void MetalBackend::GenerateMipmaps(uint64_t handle) {
+    if (!impl_ || !impl_->device) return;
+    auto it = impl_->textures.find(handle);
+    auto dt = impl_->tex_descs.find(handle);
+    if (it == impl_->textures.end() || dt == impl_->tex_descs.end() || !dt->second.autogen_mipmaps) return;
+    if (it->second.mipmapLevelCount < 2) return;
+    @autoreleasepool {
+        // Same command buffer as the draws: Metal orders the blit after the draws recorded before
+        // it (which keep reading the old chain only if UploadTexture renamed the storage) and
+        // before the draws recorded after it.
+        impl_->EndOffscreenEncoder();
+        id<MTLBlitCommandEncoder> blit = [impl_->OffscreenCommands() blitCommandEncoder];
+        [blit generateMipmapsForTexture:it->second];
+        [blit endEncoding];
+        impl_->MarkUse(handle);
+    }
+}
+
+uint32_t MetalBackend::TextureLevelCount(uint64_t handle) const {
+    if (!impl_) return 0;
+    auto it = impl_->textures.find(handle);
+    return it == impl_->textures.end() ? 0u : static_cast<uint32_t>(it->second.mipmapLevelCount);
 }
 
 uint64_t MetalBackend::CreateBuffer(size_t bytes) {
@@ -1283,6 +1486,7 @@ void MetalBackend::DestroyRenderTarget(uint64_t handle) {
     impl_->targets.erase(handle);
     impl_->textures.erase(handle);
     impl_->tex_formats.erase(handle);
+    impl_->srgb_views.erase(handle);
     impl_->last_use.erase(handle);
 }
 
@@ -1395,6 +1599,8 @@ uint64_t MetalBackend::CreateShader(const uint32_t* tokens, size_t count, GpuSha
     if (info) {
         info->pixel = it->second.info.stage == ShaderStage::Pixel;
         info->sampler_mask = it->second.info.sampler_mask;
+        info->sampler_cube_mask = it->second.info.sampler_cube_mask;
+        info->sampler_volume_mask = it->second.info.sampler_volume_mask;
     }
     return handle;
 }
@@ -1787,8 +1993,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                 if (!(sampler_mask & (1u << s))) continue;
                 const GpuSampler& smp = d.samplers[s];
-                [enc setFragmentTexture:m.TextureFor(smp.texture) atIndex:s];
-                [enc setFragmentSamplerState:m.SamplerFor(smp.address_u, smp.address_v, smp.mag_filter, smp.min_filter) atIndex:s];
+                const GpuTextureType type = (psh->info.sampler_cube_mask & (1u << s))     ? GpuTextureType::Cube
+                                          : (psh->info.sampler_volume_mask & (1u << s)) ? GpuTextureType::Volume
+                                                                                        : GpuTextureType::Tex2D;
+                [enc setFragmentTexture:m.TextureFor(smp.texture, type, smp.srgb != 0) atIndex:s];
+                [enc setFragmentSamplerState:m.SamplerFor(smp) atIndex:s];
                 m.MarkUse(smp.texture);
             }
         } else {
@@ -1812,8 +2021,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
                 const uint64_t th_handle = s < stage_count ? st.texture : 0;
-                [enc setFragmentTexture:m.TextureFor(th_handle) atIndex:s];
-                [enc setFragmentSamplerState:m.SamplerFor(st.address_u, st.address_v, st.mag_filter, st.min_filter) atIndex:s];
+                [enc setFragmentTexture:m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0) atIndex:s];
+                [enc setFragmentSamplerState:m.SamplerFor(st) atIndex:s];
                 m.MarkUse(th_handle);
             }
         }

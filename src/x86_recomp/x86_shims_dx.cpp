@@ -923,8 +923,9 @@ std::vector<DisplayModeEntry> SupportedDisplayModes() {
 // Textures: A8R8G8B8 / X8R8G8B8 upload as BGRA8, DXT1-5 as BC1-3, the 16-bit and luminance /
 // alpha formats are decoded to BGRA8 (x86_d3d9_bridge.cpp GpuTextureFor). Render targets: BGRA8
 // only. Depth-stencil: every listed format maps to Depth32Float_Stencil8. Not yet: float RTs
-// (R16F / R32F / A16B16G16R16F...), depth textures (INTZ / RAWZ / DF16 / DF24) until P1.3; cube
-// and volume textures until P0.4; vertex texture fetch, sRGB, bump-map queries, MRT.
+// (R16F / R32F / A16B16G16R16F...), depth textures (INTZ / RAWZ / DF16 / DF24) until P1.3; cube /
+// volume render targets, autogen mipmaps on volumes; vertex texture fetch, sRGB, bump-map queries,
+// MRT. Cube and volume textures (P0.4) take the same formats as 2D textures.
 constexpr uint32_t D3dFourCC(char a, char b, char c, char d) {
     return static_cast<uint32_t>(static_cast<uint8_t>(a)) | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
            (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
@@ -949,11 +950,19 @@ bool D3d9FormatSupported(uint32_t usage, uint32_t rtype, uint32_t fmt) {
     constexpr uint32_t kUsageRenderTarget = 0x1u, kUsageDepthStencil = 0x2u;
     // DMAP, QUERY_LEGACYBUMPMAP, QUERY_SRGBREAD, QUERY_SRGBWRITE, QUERY_VERTEXTEXTURE.
     constexpr uint32_t kUnsupportedUsage = 0x4000u | 0x8000u | 0x10000u | 0x40000u | 0x100000u;
-    constexpr uint32_t kRtSurface = 1u, kRtTexture = 3u, kRtVertexBuffer = 6u, kRtIndexBuffer = 7u;
+    constexpr uint32_t kUsageAutoGenMipmap = 0x400u;
+    constexpr uint32_t kRtSurface = 1u, kRtTexture = 3u, kRtVolumeTexture = 4u, kRtCubeTexture = 5u, kRtVertexBuffer = 6u,
+                       kRtIndexBuffer = 7u;
     if (usage & kUnsupportedUsage) return false;
     if (rtype == kRtVertexBuffer) return fmt == 100u;                  // D3DFMT_VERTEXDATA
     if (rtype == kRtIndexBuffer) return fmt == 101u || fmt == 102u;    // INDEX16 / INDEX32
-    if (rtype != kRtSurface && rtype != kRtTexture) return false;     // volume / cube: P0.4
+    if (rtype == kRtCubeTexture || rtype == kRtVolumeTexture) {
+        // Sampled only: no cube / volume render targets or depth, no autogen mipmaps on volumes.
+        if (usage & (kUsageRenderTarget | kUsageDepthStencil)) return false;
+        if (rtype == kRtVolumeTexture && (usage & kUsageAutoGenMipmap)) return false;
+        return InFormatTable(kD3d9TextureFormats, fmt);
+    }
+    if (rtype != kRtSurface && rtype != kRtTexture) return false;
     if (usage & kUsageDepthStencil) {
         // Depth textures (sampling depth) wait for P1.3: depth-stencil surfaces only.
         return rtype == kRtSurface && !(usage & kUsageRenderTarget) && InFormatTable(kD3d9DepthFormats, fmt);
@@ -973,14 +982,14 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[6] = 0x00000001u;                                  // CursorCaps
     w[7] = 0x001BBEF0u;                                  // DevCaps
     w[8] = 0x00038EF2u;                                  // PrimitiveMiscCaps (no INDEPENDENTWRITEMASKS / MRT* bits: one RT)
-    w[9] = 0x07712191u;                                  // RasterCaps (no ANISOTROPY until P0.4)
+    w[9] = 0x07732191u;                                  // RasterCaps (| ANISOTROPY 0x20000: P0.4)
     w[10] = 0x000000FFu;                                 // ZCmpCaps
     w[11] = 0x00003FFFu;                                 // SrcBlendCaps
     w[12] = 0x00003FFFu;                                 // DestBlendCaps
     w[13] = 0x000000FFu;                                 // AlphaCmpCaps
     w[14] = 0x00084208u;                                 // ShadeCaps
-    w[15] = 0x00004445u;                                 // TextureCaps: PERSPECTIVE|ALPHA|TEXREPEATNOTSCALEDBYSIZE|PROJECTED|MIPMAP (no CUBEMAP / VOLUMEMAP until P0.4)
-    w[16] = 0x03030300u;                                 // TextureFilterCaps (point / linear, no anisotropic until P0.4)
+    w[15] = 0x0001EC45u;                                 // TextureCaps: PERSPECTIVE|ALPHA|TEXREPEATNOTSCALEDBYSIZE|PROJECTED|MIPMAP|CUBEMAP|VOLUMEMAP|MIPVOLUMEMAP|MIPCUBEMAP (no *_POW2: Metal takes any size)
+    w[16] = 0x07030700u;                                 // TextureFilterCaps: MIN/MAG point, linear, anisotropic; MIP point, linear
     w[17] = 0x03030300u;                                 // CubeTextureFilterCaps
     w[18] = 0x03030300u;                                 // VolumeTextureFilterCaps
     w[19] = 0x0000003Fu;                                 // TextureAddressCaps
@@ -991,7 +1000,7 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[24] = 512u;                                        // MaxVolumeExtent
     w[25] = 8192u;                                       // MaxTextureRepeat
     w[26] = 4096u;                                       // MaxTextureAspectRatio
-    w[27] = 1u;                                          // MaxAnisotropy (no anisotropic sampler until P0.4)
+    w[27] = 16u;                                         // MaxAnisotropy (MTLSamplerDescriptor.maxAnisotropy 1..16)
     w[28] = FloatToU32(1e10f);                           // MaxVertexW
     w[29] = FloatToU32(-8192.0f);                        // GuardBandLeft
     w[30] = FloatToU32(-8192.0f);                        // GuardBandTop

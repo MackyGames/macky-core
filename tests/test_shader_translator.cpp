@@ -94,6 +94,63 @@ void TestSims2Ps11AndModifiers() {
     CompileMslWithMetalToolchain(res.msl_source, "sims2_ps11");
 }
 
+// P0.4: dcl_cube / dcl_volume declare texturecube / texture3d and sample with .xyz (asm and bytecode).
+void TestCubeAndVolumeSamplers() {
+    const char* asm_ps = R"(
+        ps_2_0
+        dcl t0
+        dcl_2d s0
+        dcl_cube s1
+        dcl_volume s2
+        texld r0, t0, s0
+        texld r1, t0, s1
+        texld r2, t0, s2
+        mul r0, r0, r1
+        mul r0, r0, r2
+        mov oC0, r0
+    )";
+    macky::D3D9ShaderTranslator translator;
+    auto res = translator.TranslateAsm(asm_ps, "cube_volume_ps");
+    assert(res.success);
+    assert(res.msl_source.find("texture2d<float> tex0") != std::string::npos);
+    assert(res.msl_source.find("texturecube<float> tex1") != std::string::npos);
+    assert(res.msl_source.find("texture3d<float> tex2") != std::string::npos);
+    assert(res.msl_source.find("tex1.sample(smp1, (t0).xyz)") != std::string::npos);
+    assert(res.msl_source.find("tex2.sample(smp2, (t0).xyz)") != std::string::npos);
+    assert(res.msl_source.find("tex0.sample(smp0, (t0).xy)") != std::string::npos);
+    CompileMslWithMetalToolchain(res.msl_source, "cube_volume_ps");
+
+    // Same shader as bytecode, plus texldp (cube) and texldb (volume).
+    auto Ins = [](uint32_t op, uint32_t len, uint32_t control = 0) { return op | (control << 16) | (len << 24); };
+    auto Bits = [](uint32_t type) { return ((type & 7u) << 28) | ((type & 0x18u) << 8); };
+    auto Dst = [&](uint32_t type, uint32_t num) { return 0x80000000u | Bits(type) | (0xFu << 16) | num; };
+    auto Src = [&](uint32_t type, uint32_t num) { return 0x80000000u | Bits(type) | (0xE4u << 16) | num; };
+    auto Samp = [](uint32_t t) { return 0x80000000u | (t << 27); };
+    constexpr uint32_t kTemp = 0, kTex = 3, kColorOut = 8, kSampler = 10;
+    const std::vector<uint32_t> ps = {
+        0xFFFF0200u,
+        Ins(31, 2), 0x80000000u, Dst(kTex, 0),                          // dcl t0
+        Ins(31, 2), Samp(2), Dst(kSampler, 0),                          // dcl_2d s0
+        Ins(31, 2), Samp(3), Dst(kSampler, 1),                          // dcl_cube s1
+        Ins(31, 2), Samp(4), Dst(kSampler, 2),                          // dcl_volume s2
+        Ins(66, 3), Dst(kTemp, 0), Src(kTex, 0), Src(kSampler, 0),     // texld r0, t0, s0
+        Ins(66, 3, 1), Dst(kTemp, 1), Src(kTex, 0), Src(kSampler, 1),  // texldp r1, t0, s1
+        Ins(66, 3, 2), Dst(kTemp, 2), Src(kTex, 0), Src(kSampler, 2),  // texldb r2, t0, s2
+        Ins(5, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kTemp, 1),        // mul r0, r0, r1
+        Ins(5, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kTemp, 2),        // mul r0, r0, r2
+        Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),                   // mov oC0, r0
+        0x0000FFFFu};
+    const macky::TranslatedShader tr = translator.TranslateBytecode(ps.data(), ps.size(), "macky_main");
+    if (!tr.success) std::cerr << "[cube/volume] " << tr.error << "\n";
+    assert(tr.success);
+    assert(tr.sampler_mask == 7u && tr.sampler_cube_mask == 2u && tr.sampler_volume_mask == 4u);
+    assert(tr.msl_source.find("texturecube<float> tex1") != std::string::npos);
+    assert(tr.msl_source.find("texture3d<float> tex2") != std::string::npos);
+    assert(tr.msl_source.find("tex1.sample(smp1, (_s0 / _s0.w).xyz)") != std::string::npos);
+    assert(tr.msl_source.find("tex2.sample(smp2, (_s0).xyz, bias(_s0.w))") != std::string::npos);
+    CompileMslWithMetalToolchain(tr.msl_source, "cube_volume_ps_bc");
+}
+
 void TestVertexAndIndexBuffers() {
     macky::IDirect3DVertexBuffer9 vb(64);
     void* ptr = nullptr;
@@ -1119,6 +1176,7 @@ int main(int argc, char** argv) {
     TestSims2RoofVertexShader();
     TestSims2PixelShader();
     TestSims2Ps11AndModifiers();
+    TestCubeAndVolumeSamplers();
     TestVertexAndIndexBuffers();
     TestGpuFixedFunction(argc > 0 ? argv[0] : "test_shader_translator");
     std::cout << "[test_shader_translator] D3D9 ASM -> Metal (.air), buffers, GPU fixed function & programmable shaders passed.\n";

@@ -277,17 +277,24 @@ struct Bridge {
     // draws go straight to Metal offscreen targets; shaders that do not translate and
     // unsupported states fall back to the reference rasterizer.
     // Each GPU target keeps `targets[surface]` as its CPU mirror; the flags say which side is newer.
-    struct GpuTex { uint64_t handle = 0, gen = 0; uint32_t w = 0, h = 0; GpuTextureFormat fmt = GpuTextureFormat::BGRA8; };
+    struct GpuTex {
+        uint64_t handle = 0, gen = 0;
+        uint32_t w = 0, h = 0, depth = 1, levels = 1;
+        GpuTextureFormat fmt = GpuTextureFormat::BGRA8;
+        GpuTextureType type = GpuTextureType::Tex2D;
+        bool autogen = false;
+    };
     struct GpuBuf { uint64_t handle = 0, gen = 0; size_t size = 0; };
     // cpu_depth: the reference rasterizer wrote the mirror's depth since the last upload (only
     // then SyncToGpu uploads it: a shared depth-stencil must not be reset by another target).
     struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false, cpu_depth = false; };
     struct GpuDepth { uint64_t handle = 0; uint32_t w = 0, h = 0; }; // depth-stencil surface (D32F_S8)
-    struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0; }; // handle 0: not translatable
+    // handle 0: not translatable. cube / volume: samplers declared dcl_cube / dcl_volume.
+    struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; };
     std::unique_ptr<MetalBackend> gpu;
     bool dump_gpu = false;  // MACKY_DUMP_GPU: dump frames come from the GPU instead of the reference rasterizer
     bool frame_cpu = false; // this frame is drawn by the reference rasterizer (a dump frame)
-    std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture object -> level 0
+    std::unordered_map<uint32_t, GpuTex> gpu_textures;  // texture / cube / volume object -> every level
     std::unordered_map<uint32_t, GpuBuf> gpu_buffers;   // vertex / index buffer object
     std::unordered_map<uint32_t, GpuTarget> gpu_targets; // render target surface
     std::unordered_map<uint32_t, GpuDepth> gpu_depths;   // depth-stencil surface, shared by every target drawn with it
@@ -1390,51 +1397,101 @@ void MarkCpuWrite(Bridge& b, uint32_t surface) {
     it->second.gpu_newer = false;
 }
 
-// Level 0 of a texture on the GPU (0 = none: the stage samples white, like the reference rasterizer).
+GpuTextureType GpuTypeOf(Kind k) {
+    return k == Kind::CubeTexture ? GpuTextureType::Cube : k == Kind::VolumeTexture ? GpuTextureType::Volume : GpuTextureType::Tex2D;
+}
+
+// A texture, cube texture or volume texture on the GPU with every level (6 faces of a cube, the
+// depth slices of a volume) current. 0 = none: the sampler reads white, like the reference
+// rasterizer. D3DUSAGE_AUTOGENMIPMAP: the game sees one level (GetLevelCount() == 1); the GPU
+// copy holds the full chain, rebuilt from level 0 whenever it changes.
 uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
     Res* tex = tex_obj ? b.Find(tex_obj) : nullptr;
-    if (!tex || tex->kind != Kind::Texture) return 0;
+    if (!tex || (tex->kind != Kind::Texture && tex->kind != Kind::CubeTexture && tex->kind != Kind::VolumeTexture)) return 0;
     // Render-to-texture: a level 0 drawn on the GPU is sampled in place (no copy).
-    if (!tex->children.empty() && tex->children[0] && b.gpu_targets.count(tex->children[0])) {
+    if (tex->kind == Kind::Texture && !tex->children.empty() && tex->children[0] && b.gpu_targets.count(tex->children[0])) {
         Bridge::GpuTarget* g = SyncToGpu(b, tex->children[0]);
         return g ? g->handle : 0;
     }
-    const bool locked = !tex->mem.empty() && tex->mem[0];
+    bool locked = false;
+    for (uint32_t m : tex->mem) locked |= m != 0;
     Bridge::GpuTex& g = b.gpu_textures[tex_obj];
     if (g.handle && g.gen == tex->gen && !locked) return g.handle;
-    std::vector<std::vector<uint8_t>> keep;
-    const std::vector<uint8_t>* data = SubData(b, *tex, 0, keep);
-    if (!data) return 0;
-    const uint32_t w = tex->width, h = tex->height, fmt = tex->format;
-    const SurfaceLayout l = Layout(fmt, w, h);
-    if (data->size() < l.bytes) return 0;
+
+    const GpuTextureType type = GpuTypeOf(tex->kind);
+    const bool volume = type == GpuTextureType::Volume;
+    const uint32_t w = tex->width, h = tex->height, depth = volume ? std::max(1u, tex->depth) : 1u, fmt = tex->format;
+    const uint32_t levels = std::max(1u, tex->levels), faces = type == GpuTextureType::Cube ? 6u : 1u;
     GpuTextureFormat gf = GpuTextureFormat::BGRA8;
-    const uint8_t* bytes = data->data();
-    uint32_t pitch = l.pitch;
-    std::vector<uint32_t> decoded;
-    const bool bc = b.gpu->SupportsBCTextures();
+    bool decode = false;
+    const bool bc = b.gpu->SupportsBCTextures() && !volume; // volume DXTn: decoded per slice
     if (fmt == 21u) gf = GpuTextureFormat::BGRA8;
     else if (fmt == 22u) gf = GpuTextureFormat::BGRX8;
     else if (bc && fmt == FourCC('D', 'X', 'T', '1')) gf = GpuTextureFormat::BC1;
     else if (bc && (fmt == FourCC('D', 'X', 'T', '2') || fmt == FourCC('D', 'X', 'T', '3'))) gf = GpuTextureFormat::BC2;
     else if (bc && (fmt == FourCC('D', 'X', 'T', '4') || fmt == FourCC('D', 'X', 'T', '5'))) gf = GpuTextureFormat::BC3;
-    else {
-        // Other formats (16-bit, luminance, A8...): decoded once per change, as the reference rasterizer reads them.
-        const softraster::Texture st{w, h, fmt, data->data(), data->size()};
-        if (!softraster::DecodeTexture(st, decoded) || decoded.size() < static_cast<size_t>(w) * h) return 0;
-        bytes = reinterpret_cast<const uint8_t*>(decoded.data());
-        pitch = w * 4u;
-    }
-    if (!g.handle || g.w != w || g.h != h || g.fmt != gf) {
+    else decode = true; // 16-bit, luminance, A8...: decoded once per change, as the reference rasterizer reads them
+    const bool autogen = (tex->usage & kUsageAutoGenMipmap) && !volume && gf != GpuTextureFormat::BC1 &&
+                         gf != GpuTextureFormat::BC2 && gf != GpuTextureFormat::BC3;
+
+    std::vector<std::vector<uint8_t>> keep;
+    if (!SubData(b, *tex, 0, keep)) return 0; // level 0 never written
+    if (!g.handle || g.w != w || g.h != h || g.depth != depth || g.levels != levels || g.fmt != gf || g.type != type ||
+        g.autogen != autogen) {
         if (g.handle) b.gpu->DestroyTexture2D(g.handle);
         g = Bridge::GpuTex{};
-        g.handle = b.gpu->CreateTexture(w, h, gf);
+        GpuTextureDesc desc;
+        desc.type = type;
+        desc.width = w; desc.height = h; desc.depth = depth;
+        desc.levels = autogen ? 0u : levels;
+        desc.format = gf;
+        desc.autogen_mipmaps = autogen;
+        g.handle = b.gpu->CreateTexture(desc);
         if (!g.handle) return 0;
-        g.w = w; g.h = h; g.fmt = gf;
+        g.w = w; g.h = h; g.depth = depth; g.levels = levels; g.fmt = gf; g.type = type; g.autogen = autogen;
     }
-    b.gpu->UploadTexture(g.handle, bytes, pitch);
+    std::vector<uint32_t> decoded;
+    for (uint32_t f = 0; f < faces; ++f) {
+        for (uint32_t l = 0; l < levels; ++l) {
+            const std::vector<uint8_t>* data = SubData(b, *tex, f * levels + l, keep);
+            if (!data) continue; // never written: left as it was (undefined, as in D3D9)
+            const uint32_t lw = LevelDim(w, l), lh = LevelDim(h, l), ld = volume ? LevelDim(depth, l) : 1u;
+            const SurfaceLayout lay = Layout(fmt, lw, lh);
+            if (data->size() < static_cast<size_t>(lay.bytes) * ld) continue;
+            if (!decode) {
+                b.gpu->UploadTextureLevel(g.handle, l, f, data->data(), lay.pitch, lay.bytes);
+                continue;
+            }
+            decoded.clear();
+            const size_t slice_px = static_cast<size_t>(lw) * lh;
+            bool ok = true;
+            for (uint32_t z = 0; z < ld && ok; ++z) {
+                std::vector<uint32_t> px;
+                const softraster::Texture st{lw, lh, fmt, data->data() + static_cast<size_t>(z) * lay.bytes, lay.bytes};
+                ok = softraster::DecodeTexture(st, px) && px.size() >= slice_px;
+                if (ok) decoded.insert(decoded.end(), px.begin(), px.begin() + static_cast<std::ptrdiff_t>(slice_px));
+            }
+            if (!ok) {
+                if (l == 0 && f == 0) return 0;
+                continue;
+            }
+            b.gpu->UploadTextureLevel(g.handle, l, f, decoded.data(), lw * 4u, static_cast<uint32_t>(slice_px * 4u));
+        }
+    }
+    if (autogen) b.gpu->GenerateMipmaps(g.handle);
     g.gen = tex->gen;
     return g.handle;
+}
+
+// D3DSAMP_* (indices 1..11) of one sampler into the GPU descriptor.
+void FillSamplerState(GpuSamplerState& st, const std::array<uint32_t, 14>& smp) {
+    st.address_u = smp[1]; st.address_v = smp[2]; st.address_w = smp[3];
+    st.border_color = smp[4];
+    st.mag_filter = smp[5]; st.min_filter = smp[6]; st.mip_filter = smp[7];
+    st.lod_bias = smp[8];
+    st.max_mip_level = smp[9];
+    st.max_anisotropy = smp[10];
+    st.srgb = smp[11];
 }
 
 // A vertex/index buffer for the GPU: persistent copy (re-uploaded when the game changed it),
@@ -1549,6 +1606,8 @@ const Bridge::GpuShader* GpuShaderFor(Bridge& b, uint32_t obj) {
         GpuShaderInfo info;
         if (!tokens.empty()) sh.handle = b.gpu->CreateShader(tokens.data(), tokens.size(), &info);
         sh.sampler_mask = info.sampler_mask;
+        sh.cube_mask = info.sampler_cube_mask;
+        sh.volume_mask = info.sampler_volume_mask;
         it = b.gpu_shaders.emplace(obj, sh).first;
     }
     return it->second.handle ? &it->second : nullptr;
@@ -1577,9 +1636,7 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b;
         for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
             if (!(sh->sampler_mask & (1u << s))) continue;
-            GpuSampler& smp = g.samplers[s];
-            smp.address_u = d.sampler[s][1]; smp.address_v = d.sampler[s][2];
-            smp.mag_filter = d.sampler[s][5]; smp.min_filter = d.sampler[s][6];
+            FillSamplerState(g.samplers[s], d.sampler[s]);
         }
     }
     if (RsOr(d, 8, 3) != 3) return "fill mode";           // D3DRS_FILLMODE != SOLID
@@ -1606,8 +1663,7 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         st.result_arg = t[28];
         st.texcoord_index = t[11] & 0xFFFFu;
         if (st.texcoord_index > 3) return "texcoord index > 3";
-        st.address_u = d.sampler[s][1]; st.address_v = d.sampler[s][2];
-        st.mag_filter = d.sampler[s][5]; st.min_filter = d.sampler[s][6];
+        FillSamplerState(st, d.sampler[s]);
     }
 
     // ---- Vertex layout: the whole declaration for a vertex shader, FF attribute slots otherwise
@@ -1766,11 +1822,21 @@ FallbackReason ClassifyFallback(const char* why) {
     return FallbackReason::Other;
 }
 
-// A bound cube / volume texture: the GPU path samples only 2D textures (GpuTextureFor gives 0),
-// so the draw runs untextured. Not a fallback, but it must show up in the report.
-bool BindsNon2dTexture(Bridge& b, uint32_t tex_obj) {
+// A bound texture of another dimension than the one the sampler reads: a cube / volume on a
+// fixed-function stage (it samples 2D only: cube texgen is pending), or a pixel shader sampler
+// declared dcl_2d / dcl_cube / dcl_volume with a texture of another kind. The draw runs with
+// that sampler reading white. Not a fallback, but it must show up in the report.
+bool TextureKindMismatch(Bridge& b, uint32_t tex_obj, GpuTextureType want) {
     const Res* tex = tex_obj ? b.Find(tex_obj) : nullptr;
-    return tex && tex->kind != Kind::Texture;
+    if (!tex) return false;
+    if (tex->kind != Kind::Texture && tex->kind != Kind::CubeTexture && tex->kind != Kind::VolumeTexture) return true;
+    return GpuTypeOf(tex->kind) != want;
+}
+
+// D3DSAMP_MAXMIPLEVEL vs IDirect3DBaseTexture9::SetLOD (managed textures): the larger index wins.
+void ApplyTextureLod(Bridge& b, uint32_t tex_obj, GpuSamplerState& st) {
+    const Res* tex = tex_obj ? b.Find(tex_obj) : nullptr;
+    if (tex && tex->pool == 1) st.max_mip_level = std::max(st.max_mip_level, tex->lod);
 }
 
 // Records the draw on the GPU; false = the caller falls back to the reference rasterizer.
@@ -1791,15 +1857,22 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
             g.target = t->handle;
             bool non2d = false;
             for (uint32_t s = 0; s < g.stage_count; ++s) {
-                g.stages[s].texture = GpuTextureFor(b, b.dev.textures[s]);
-                non2d |= BindsNon2dTexture(b, b.dev.textures[s]);
+                const uint32_t obj = b.dev.textures[s];
+                if (TextureKindMismatch(b, obj, GpuTextureType::Tex2D)) { non2d = true; continue; }
+                g.stages[s].texture = GpuTextureFor(b, obj);
+                ApplyTextureLod(b, obj, g.stages[s]);
             }
             if (g.pixel_shader) {
-                const uint32_t mask = b.gpu_shaders[b.dev.ps].sampler_mask;
+                const Bridge::GpuShader& sh = b.gpu_shaders[b.dev.ps];
                 for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
-                    if (!(mask & (1u << s))) continue;
-                    g.samplers[s].texture = GpuTextureFor(b, b.dev.textures[s]);
-                    non2d |= BindsNon2dTexture(b, b.dev.textures[s]);
+                    const uint32_t bit = 1u << s;
+                    if (!(sh.sampler_mask & bit)) continue;
+                    const GpuTextureType want = (sh.cube_mask & bit) ? GpuTextureType::Cube
+                                              : (sh.volume_mask & bit) ? GpuTextureType::Volume : GpuTextureType::Tex2D;
+                    const uint32_t obj = b.dev.textures[s];
+                    if (TextureKindMismatch(b, obj, want)) { non2d = true; continue; }
+                    g.samplers[s].texture = GpuTextureFor(b, obj);
+                    ApplyTextureLod(b, obj, g.samplers[s]);
                 }
             }
             if (non2d) b.CountFallback(FallbackReason::Non2dTex);
@@ -2796,7 +2869,7 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
         t[11] = static_cast<uint32_t>(st); // TEXCOORDINDEX
         t[26] = t[27] = t[28] = 1u; // COLORARG0, ALPHAARG0, RESULTARG = CURRENT
     }
-    for (auto& smp : b->dev.sampler) { smp.fill(0u); smp[1] = smp[2] = smp[3] = 1u; smp[5] = smp[6] = 1u; } // WRAP, POINT
+    for (auto& smp : b->dev.sampler) { smp.fill(0u); smp[1] = smp[2] = smp[3] = 1u; smp[5] = smp[6] = 1u; smp[10] = 1u; } // WRAP, POINT, MAXANISOTROPY 1
     b->dev.render_states.Set(7, 1u);    // D3DRS_ZENABLE (auto depth)
     b->dev.render_states.Set(14, 1u);   // ZWRITEENABLE
     b->dev.render_states.Set(22, 3u);   // CULLMODE = CCW

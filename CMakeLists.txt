@@ -28,7 +28,25 @@ add_custom_command(
     COMMENT "Linking macky_basic.metallib"
 )
 
-add_custom_target(macky_shaders ALL DEPENDS "${METALLIB_FILE}")
+set(DDRAW_MSL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/ddraw_present.metal")
+set(DDRAW_AIR_FILE "${CMAKE_CURRENT_BINARY_DIR}/ddraw_present.air")
+set(DDRAW_METALLIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/macky_ddraw_present.metallib")
+
+add_custom_command(
+    OUTPUT "${DDRAW_AIR_FILE}"
+    COMMAND xcrun -sdk macosx metal -c "${DDRAW_MSL_SOURCE}" -o "${DDRAW_AIR_FILE}"
+    DEPENDS "${DDRAW_MSL_SOURCE}"
+    COMMENT "Compiling Metal shader ddraw_present.metal"
+)
+
+add_custom_command(
+    OUTPUT "${DDRAW_METALLIB_FILE}"
+    COMMAND xcrun -sdk macosx metallib "${DDRAW_AIR_FILE}" -o "${DDRAW_METALLIB_FILE}"
+    DEPENDS "${DDRAW_AIR_FILE}"
+    COMMENT "Linking macky_ddraw_present.metallib"
+)
+
+add_custom_target(macky_shaders ALL DEPENDS "${METALLIB_FILE}" "${DDRAW_METALLIB_FILE}")
 
 # macky_lifted::X86State for the host side of the lifted-code bridge (x86_hybrid.cpp): the same
 # RuntimePrelude() text every lifted module embeds, extracted from x86_lifter.cpp at build time.
@@ -44,6 +62,7 @@ add_custom_command(
 
 add_library(macky_core STATIC
     src/render_core/metal_backend.mm
+    src/render_core/ddraw_presenter.mm
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/d3d9_softraster.cpp
@@ -69,8 +88,11 @@ add_library(macky_core STATIC
     "${LIFTED_RUNTIME_HEADER}"
 )
 
-set_source_files_properties(src/render_core/metal_backend.mm PROPERTIES
-    COMPILE_FLAGS "-fobjc-arc"
+set_source_files_properties(
+    src/render_core/metal_backend.mm
+    src/render_core/ddraw_presenter.mm
+    PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc"
 )
 
 add_dependencies(macky_core macky_shaders)
@@ -85,6 +107,7 @@ target_include_directories(macky_core
 target_compile_definitions(macky_core
     PRIVATE
         MACKY_METALLIB_PATH="${METALLIB_FILE}"
+        MACKY_DDRAW_METALLIB_PATH="${DDRAW_METALLIB_FILE}"
 )
 
 target_link_libraries(macky_core
@@ -240,9 +263,20 @@ target_link_libraries(test_ddraw
 
 add_test(NAME ddraw COMMAND test_ddraw)
 
+add_executable(test_ddraw_presenter
+    tests/test_ddraw_presenter.cpp
+)
+
+target_link_libraries(test_ddraw_presenter
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME ddraw_presenter COMMAND test_ddraw_presenter)
+
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 
