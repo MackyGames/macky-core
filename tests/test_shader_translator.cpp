@@ -194,6 +194,20 @@ void TestMrtPixelShaderAndVsClip() {
     assert(tv.msl_source.find("float clip_distance [[clip_distance]] [6];") != std::string::npos);
     assert(tv.msl_source.find("out.fog = oFog.x;") != std::string::npos);
     CompileMslWithMetalToolchain(tv.msl_source, "clip_vs");
+
+    // A vs_2_0 that never writes oFog: the register starts at 1 (D3D9 fog factor 1 = no fog), so
+    // vertex fog does not turn the mesh into D3DRS_FOGCOLOR.
+    const std::vector<uint32_t> vs_nofog = {
+        0xFFFE0200u,
+        Ins(31, 2), 0x80000000u, Dst(kInput, 0),          // dcl_position v0
+        Ins(1, 2), Dst(kRastOut, 0), Src(kInput, 0),      // mov oPos, v0
+        Ins(1, 2), Dst(kAttrOut, 0), Src(kConst, 0),      // mov oD0, c0
+        0x0000FFFFu};
+    const macky::TranslatedShader tn = translator.TranslateBytecode(vs_nofog.data(), vs_nofog.size(), "macky_main");
+    assert(tn.success);
+    assert(tn.msl_source.find("oFog = float4(1.0f)") != std::string::npos);
+    assert(tn.msl_source.find("out.fog = oFog.x;") != std::string::npos);
+    CompileMslWithMetalToolchain(tn.msl_source, "nofog_vs");
     std::cout << "[test_shader_translator] MRT ps_2_0 (oC0 + oC1, float variant) and vs_2_0 fog / clip distances compile.\n";
 }
 

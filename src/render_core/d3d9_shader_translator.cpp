@@ -1247,7 +1247,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         }
         declare_common(msl);
         if (major < 3) {
-            msl << "    float4 oPos = float4(0.0f), oFog = float4(0.0f), oPts = float4(0.0f);\n"
+            msl << "    float4 oPos = float4(0.0f), oFog = float4(1.0f), oPts = float4(0.0f);\n"
                 << "    float4 oD0 = float4(1.0f), oD1 = float4(0.0f);\n";
             for (int n = 0; n < 8; ++n) msl << "    float4 oT" << n << " = float4(0.0f);\n";
         } else {
@@ -1257,14 +1257,15 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         }
         msl << em.body.str();
         msl << "    MackyVsOut out;\n";
-        // An oFog the shader never writes reads 0 (the register starts at 0, as before). Open: what
-        // the original hardware gives an unwritten oFog with vertex fog on.
+        // An oFog the shader never writes reads 1: D3D9 fog factor 1 = no fog (Esteban's decision,
+        // 2026-11-30; Sims 2 Pleasantview terrain went solid fog colour with the old 0). Still open:
+        // a capture of what the original hardware gives an unwritten oFog with vertex fog on.
         if (major < 3) {
             msl << "    out.position = oPos;\n    out.color0 = oD0;\n    out.color1 = oD1;\n    out.fog = oFog.x;\n";
             for (int n = 0; n < 8; ++n) msl << "    out.tex" << n << " = oT" << n << ";\n";
         } else {
             msl << "    out.position = float4(0.0f);\n    out.color0 = float4(1.0f);\n    out.color1 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
-                << "    out.fog = 0.0f;\n";
+                << "    out.fog = 1.0f;\n"; // no FOG output declared: no fog (see above)
             for (int n = 0; n < 8; ++n) msl << "    out.tex" << n << " = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
             for (const auto& [reg, u] : em.out_dcl) {
                 if (u.first == 0) msl << "    out.position = o" << reg << ";\n";

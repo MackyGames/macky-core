@@ -2127,6 +2127,9 @@ struct FFVertexUniformsCpu {
     uint32_t fog_mode[4];  // enable, table mode, vertex mode, range fog
     float clip[6][4];      // object space
     uint32_t clip_enable[4];
+    float tex_matrix[4][16];   // D3DTS_TEXTURE0..3 (row-major D3DMATRIX bytes)
+    uint32_t tex_stage[4][4];  // source set, texgen, TTFF, source set components
+    float normal_matrix[16];
 };
 
 struct FFLightCpu {
@@ -2167,7 +2170,7 @@ struct ClearUniformsCpu {
     float depth[4];
 };
 
-static_assert(sizeof(FFVertexUniformsCpu) == 352, "FFVertexUniforms layout");
+static_assert(sizeof(FFVertexUniformsCpu) == 352 + 256 + 64 + 64, "FFVertexUniforms layout");
 static_assert(sizeof(FFFragmentUniformsCpu) == 288, "FFFragmentUniforms layout");
 static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
 
@@ -2597,6 +2600,18 @@ void FillMisc(MslShaderMisc& misc, double vw, double vh, const int32_t* ints, co
     if (bools) std::memcpy(misc.b, bools, sizeof(misc.b));
 }
 
+// Components a vertex format carries (0 = absent): D3D9 pads the missing texture coordinates.
+uint32_t FormatComponents(GpuVertexFormat f) {
+    switch (f) {
+        case GpuVertexFormat::Invalid: return 0;
+        case GpuVertexFormat::Float1: return 1;
+        case GpuVertexFormat::Float2: case GpuVertexFormat::Short2N: case GpuVertexFormat::UShort2N:
+        case GpuVertexFormat::Half2: case GpuVertexFormat::Short2: return 2;
+        case GpuVertexFormat::Float3: return 3;
+        default: return 4;
+    }
+}
+
 bool IsIntegerFormat(GpuVertexFormat f) {
     return f == GpuVertexFormat::UByte4 || f == GpuVertexFormat::Short2 || f == GpuVertexFormat::Short4;
 }
@@ -3018,6 +3033,17 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                                     w[3] * d.clip_planes[p][3];
                 }
             }
+            // Texture coordinates per stage (all 4: a pixel shader's t# reads them too).
+            for (uint32_t s = 0; s < kGpuMaxStages && s < 4u; ++s) {
+                const GpuTextureStage& st = d.stages[s];
+                std::memcpy(vu.tex_matrix[s], st.texture_matrix, sizeof(vu.tex_matrix[s]));
+                const uint32_t set = st.texcoord_index;
+                vu.tex_stage[s][0] = set;
+                vu.tex_stage[s][1] = st.texgen <= 3u ? st.texgen : 0u;
+                vu.tex_stage[s][2] = st.transform_flags;
+                vu.tex_stage[s][3] = set < 4u ? FormatComponents(d.attrs[kGpuAttrTex0 + set].format) : 0u;
+            }
+            NormalMatrix(vu.world_view, vu.normal_matrix);
             if (!m.EncVertexBytes(&vu, sizeof(vu), 20)) return false;
             if (lit) {
                 id<MTLBuffer> lbuf = nil;
@@ -3103,8 +3129,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 fu.stages[s].alpha[0] = st.alpha_op; fu.stages[s].alpha[1] = st.alpha_arg1;
                 fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
                 fu.stages[s].misc[0] = st.result_arg;
-                fu.stages[s].misc[1] = st.texcoord_index;
                 fu.stages[s].misc[2] = st.texture ? 1u : 0u;
+                // D3DTTFF_PROJECTED with COUNT2..4: ff_vertex put the divisor in w.
+                const uint32_t count = st.transform_flags & 0xFFu;
+                fu.stages[s].misc[3] = ((st.transform_flags & 0x100u) && count >= 2u && count <= 4u && !d.pretransformed) ? 1u : 0u;
             }
             StoreRgba(fu.tfactor, d.texture_factor);
             fu.alpha_test[0] = d.alpha_test ? 1u : 0u;

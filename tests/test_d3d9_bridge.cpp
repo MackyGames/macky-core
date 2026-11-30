@@ -14,6 +14,7 @@
 #include "macky/render_core.hpp"
 #include "macky/x86_hybrid.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -1730,6 +1731,114 @@ void TestBackendLightingAndPoints(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] lighting_points: 8-light FFP (directional / point / spot / ambient / specular) and point sprites on Metal OK.\n";
 }
 
+// ---- Fixed-function texture coordinates on the backend: D3DTS_TEXTURE0 + D3DTSS_TEXTURETRANSFORMFLAGS
+// (2D coordinates padded to (u, v, 1, 0): row 3 translates), D3DTSS_TCI_CAMERASPACEPOSITION and
+// D3DTTFF_PROJECTED. Full-target quad in clip space (identity WORLD / VIEW / PROJECTION) sampling a
+// 2x2 texture (point, clamp): red top-left, green top-right, blue bottom-left, white bottom-right.
+
+struct TgVtx { float x, y, z, u, v; };
+
+std::vector<uint32_t> TexgenQuad(macky::MetalBackend& gpu, uint64_t rt, uint64_t tex, float u, float v,
+                                 const std::function<void(macky::GpuDrawDesc&)>& setup) {
+    const TgVtx q[6] = {{-1, 1, 0.5f, u, v}, {1, 1, 0.5f, u, v}, {-1, -1, 0.5f, u, v},
+                       {1, 1, 0.5f, u, v},  {1, -1, 0.5f, u, v}, {-1, -1, 0.5f, u, v}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float3, 0, 0};
+    g.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 12};
+    g.streams[0].data = q;
+    g.streams[0].size = sizeof(q);
+    g.streams[0].stride = sizeof(TgVtx);
+    g.count = 6;
+    g.cull = 1;
+    for (int i = 0; i < 16; i += 5) g.wvp[i] = g.world[i] = g.view[i] = 1.0f;
+    g.viewport[2] = 32; g.viewport[3] = 32; g.viewport[5] = 1;
+    g.stage_count = 1;
+    g.stages[0].color_op = 2; g.stages[0].alpha_op = 2; // SELECTARG1 TEXTURE
+    g.stages[0].texture = tex;
+    g.stages[0].address_u = g.stages[0].address_v = 3;  // CLAMP
+    setup(g);
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    const bool drawn = gpu.Draw(g);
+    assert(drawn);
+    std::vector<uint32_t> px(32 * 32);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read);
+    return px;
+}
+
+void TestBackendTexgenAndTextureTransform(macky::MetalBackend& gpu) {
+    const uint64_t rt = gpu.CreateRenderTarget(32, 32);
+    const uint64_t tex = gpu.CreateTexture(2, 2, macky::GpuTextureFormat::BGRA8);
+    assert(rt && tex);
+    const uint32_t texels[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+    gpu.UploadTexture(tex, texels, 8);
+    constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kWhite = 0xFFFFFFFFu;
+
+    // No transform (TTFF DISABLE): the matrix is ignored, (0, 0) samples red.
+    auto px = TexgenQuad(gpu, rt, tex, 0.0f, 0.0f, [](macky::GpuDrawDesc& g) {
+        g.stages[0].texture_matrix[8] = 0.75f; g.stages[0].texture_matrix[9] = 0.25f;
+    });
+    ExpectSample("TTFF DISABLE ignores D3DTS_TEXTURE0", px[16 * 32 + 16], kRed, 0);
+    // COUNT2, _31/_32 = (0.75, 0.25): (u, v, 1, 0) * M translates to the green quadrant.
+    px = TexgenQuad(gpu, rt, tex, 0.0f, 0.0f, [](macky::GpuDrawDesc& g) {
+        g.stages[0].texture_matrix[8] = 0.75f; g.stages[0].texture_matrix[9] = 0.25f;
+        g.stages[0].transform_flags = 2;
+    });
+    ExpectSample("COUNT2 row-3 translation", px[16 * 32 + 16], kGreen, 0);
+    // COUNT2, scale 2 then _32 = 0.6: (0.1, 0.1) -> (0.2, 0.8) = blue.
+    px = TexgenQuad(gpu, rt, tex, 0.1f, 0.1f, [](macky::GpuDrawDesc& g) {
+        g.stages[0].texture_matrix[0] = 2.0f; g.stages[0].texture_matrix[5] = 2.0f;
+        g.stages[0].texture_matrix[9] = 0.6f;
+        g.stages[0].transform_flags = 2;
+    });
+    ExpectSample("COUNT2 scale + translation", px[16 * 32 + 16], kBlue, 0);
+
+    // CAMERASPACEPOSITION (identity WORLD * VIEW: camera = object position), no TEXCOORD set:
+    // u = 0.5x + 0.5, v = 0.5 - 0.5y maps the target onto the texture quadrants.
+    auto camera_space = [](macky::GpuDrawDesc& g) {
+        g.attrs[macky::kGpuAttrTex0] = {};
+        float* m = g.stages[0].texture_matrix;
+        std::fill(m, m + 16, 0.0f);
+        m[0] = 0.5f; m[5] = -0.5f; m[12] = 0.5f; m[13] = 0.5f; m[15] = 1.0f;
+        g.stages[0].texgen = 2;
+        g.stages[0].texcoord_index = 0;
+        g.stages[0].transform_flags = 2;
+    };
+    px = TexgenQuad(gpu, rt, tex, 0.0f, 0.0f, camera_space);
+    ExpectSample("TCI_CAMERASPACEPOSITION top-left", px[6 * 32 + 6], kRed, 0);
+    ExpectSample("TCI_CAMERASPACEPOSITION top-right", px[6 * 32 + 25], kGreen, 0);
+    ExpectSample("TCI_CAMERASPACEPOSITION bottom-left", px[25 * 32 + 6], kBlue, 0);
+    ExpectSample("TCI_CAMERASPACEPOSITION bottom-right", px[25 * 32 + 25], kWhite, 0);
+    // COUNT3 | PROJECTED: (x + 1, 1 - y, 2) from z = 0.5 (row 3 = (2, 2, 4)), divided by the
+    // third coordinate per pixel -> the same quadrants (undivided, v > 1 would clamp to blue).
+    px = TexgenQuad(gpu, rt, tex, 0.0f, 0.0f, [](macky::GpuDrawDesc& g) {
+        g.attrs[macky::kGpuAttrTex0] = {};
+        float* m = g.stages[0].texture_matrix;
+        std::fill(m, m + 16, 0.0f);
+        m[0] = 1.0f; m[5] = -1.0f; m[8] = 2.0f; m[9] = 2.0f; m[10] = 4.0f; m[15] = 1.0f;
+        g.stages[0].texgen = 2;
+        g.stages[0].transform_flags = 3 | 0x100;
+    });
+    ExpectSample("PROJECTED COUNT3 top-left", px[4 * 32 + 4], kRed, 0);
+    ExpectSample("PROJECTED COUNT3 top-right", px[4 * 32 + 27], kGreen, 0);
+    ExpectSample("PROJECTED COUNT3 bottom-left", px[27 * 32 + 4], kBlue, 0);
+    ExpectSample("PROJECTED COUNT3 bottom-right", px[27 * 32 + 27], kWhite, 0);
+    // Stage 1 reading texcoord set 0 (TEXCOORDINDEX 0) samples like stage 0.
+    px = TexgenQuad(gpu, rt, tex, 0.75f, 0.25f, [&](macky::GpuDrawDesc& g) {
+        g.stage_count = 2;
+        g.stages[0].texture = 0; g.stages[0].color_op = 2; g.stages[0].color_arg1 = 0; // DIFFUSE (white)
+        g.stages[1] = g.stages[0];
+        g.stages[1].color_op = 2; g.stages[1].color_arg1 = 2; g.stages[1].alpha_op = 2; g.stages[1].alpha_arg1 = 2;
+        g.stages[1].texture = tex;
+        g.stages[1].texcoord_index = 0;
+    });
+    ExpectSample("stage 1, TEXCOORDINDEX 0", px[16 * 32 + 16], kGreen, 0);
+    gpu.DestroyTexture2D(tex);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] texgen: D3DTS_TEXTURE0 COUNT2 (scale / row-3 translation), TCI_CAMERASPACEPOSITION and PROJECTED on Metal OK.\n";
+}
+
 // ---- P1 on the backend: MRT + float targets, fog, user clip planes, occlusion / event queries.
 
 
@@ -2227,6 +2336,7 @@ int main(int argc, char** argv) {
             TestRingConstantsIsolation(gpu);
             TestPresentToLayer(gpu);
             TestBackendLightingAndPoints(gpu);
+            TestBackendTexgenAndTextureTransform(gpu);
             TestBackendMrtAndFloatTargets(gpu);
             TestBackendFog(gpu);
             TestBackendClipPlanes(gpu);

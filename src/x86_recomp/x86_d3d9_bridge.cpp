@@ -2029,10 +2029,27 @@ void RefreshDrawCache(Bridge& b) {
                 st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
                 st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
                 st.result_arg = t[28];
-                st.texcoord_index = t[11] & 0xFFFFu;
-                if (st.texcoord_index > 3) { c.stage_err = "texcoord index > 3"; break; }
+                // D3DTSS_TEXCOORDINDEX: the set (low word) only matters for D3DTSS_TCI_PASSTHRU.
+                const uint32_t tci = t[11] >> 16;
+                if (tci == 0u && (t[11] & 0xFFFFu) > 3u) { c.stage_err = "texcoord index > 3"; break; }
+                // D3DTSS_TCI_SPHEREMAP (and unknown modes): no checked formula yet, open.
+                if (tci > 3u) { c.stage_err = "D3DTSS_TCI_SPHEREMAP / unknown texgen"; break; }
                 FillSamplerState(st, d.sampler[s]);
             }
+        }
+    }
+
+    // ---- Texture coordinates per stage, for the fixed-function vertex stage: D3DTSS_TEXCOORDINDEX
+    // (set + D3DTSS_TCI_* texgen), D3DTSS_TEXTURETRANSFORMFLAGS and D3DTS_TEXTURE0 + s. Filled for
+    // all 4 stages, also past stage_count and with a pixel shader (its t# N reads stage N's).
+    if (m & (kDirtyTss | kDirtySampler | kDirtyShaders | kDirtyTransforms)) {
+        for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+            const auto& t = d.tss[s];
+            GpuTextureStage& st = g.stages[s];
+            st.texcoord_index = std::min<uint32_t>(t[11] & 0xFFFFu, 7u);
+            st.texgen = t[11] >> 16;
+            st.transform_flags = t[24];
+            std::memcpy(st.texture_matrix, Transform(d, 16u + s).data(), 64); // D3DTS_TEXTURE0 = 16
         }
     }
 
@@ -3152,9 +3169,14 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (auto it = b->res.find(d.textures[0]); d.textures[0] && it != b->res.end()) { tw = it->second.width; th = it->second.height; tf = it->second.format; }
         std::fprintf(stderr, "[draw] f=%llu %s args=", static_cast<unsigned long long>(d.frames + 1), kind);
         for (int i = 1; i < n; ++i) std::fprintf(stderr, "%u%s", a[i], i + 1 < n ? "," : "");
-        std::fprintf(stderr, " vs=%08x ps=%08x fvf=0x%x decl=[%s] s0=0x%x+%u/%u ib=0x%x tex0=%ux%u fmt=0x%x rt0=0x%x\n",
+        std::fprintf(stderr, " vs=%08x ps=%08x fvf=0x%x decl=[%s] s0=0x%x+%u/%u ib=0x%x tex0=%ux%u fmt=0x%x rt0=0x%x",
                      shader_version(d.vs), shader_version(d.ps), d.fvf, decl.c_str(), d.streams[0][0], d.streams[0][1],
                      d.streams[0][2], d.indices, tw, th, tf, d.render_targets[0]);
+        // Fog (FOGENABLE 28, FOGCOLOR 34, FOGTABLEMODE 35, FOGVERTEXMODE 140) and stage 0/1
+        // D3DTSS_TEXCOORDINDEX (TCI in the high word) / D3DTSS_TEXTURETRANSFORMFLAGS.
+        std::fprintf(stderr, " fog_en=%u fog_col=0x%08x fog_tbl=%u fog_vtx=%u tci0=0x%x ttff0=0x%x tci1=0x%x ttff1=0x%x\n",
+                     RsOr(d, 28, 0), RsOr(d, 34, 0), RsOr(d, 35, 0), RsOr(d, 140, 0), d.tss[0][11], d.tss[0][24],
+                     d.tss[1][11], d.tss[1][24]);
     };
     s[81] = Method(4, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DP", a, 4); DeviceDraw(*b, 0, a); return kOk; });
     s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); DeviceDraw(*b, 1, a); return kOk; });

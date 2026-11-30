@@ -157,6 +157,15 @@ struct GpuTextureStage : GpuSamplerState {
     uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
     uint32_t result_arg = 1, texcoord_index = 0;
     uint64_t texture = 0;         // 0 = no texture (samples as white); 2D only (fixed function)
+    // ---- Fixed-function vertex stage: how stage s's texture coordinates are made. Read for all
+    // kGpuMaxStages stages (also past stage_count, and with a pixel shader: its t# input s is
+    // stage s's coordinates), so the caller fills texcoord_index for every stage (D3D9 default s).
+    // texgen: D3DTSS_TEXCOORDINDEX >> 16 (D3DTSS_TCI_PASSTHRU 0, CAMERASPACENORMAL 1,
+    // CAMERASPACEPOSITION 2, CAMERASPACEREFLECTIONVECTOR 3, SPHEREMAP 4); texcoord_index is the
+    // low word. transform_flags: D3DTSS_TEXTURETRANSFORMFLAGS (D3DTTFF_COUNT1..4 | PROJECTED 0x100).
+    uint32_t texgen = 0, transform_flags = 0;
+    // D3DTS_TEXTURE0 + s, row-major D3DMATRIX (row vector: t' = t * M).
+    float texture_matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 };
 
 // D3DLIGHT9 as the game set it (world space; the backend moves it to camera space with `view`).

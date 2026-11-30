@@ -101,6 +101,10 @@ struct FFVertexUniforms {
     uint4 fog_mode;        // fog enable, FOGTABLEMODE, FOGVERTEXMODE, RANGEFOGENABLE
     float4 clip[6];        // user clip planes, already moved from world to object space
     uint4 clip_enable;     // D3DRS_CLIPPLANEENABLE, -, -, -
+    // Texture coordinates of stage s (D3DTSS_TEXCOORDINDEX / TEXTURETRANSFORMFLAGS, D3DTS_TEXTUREs).
+    float4x4 tex_matrix[4]; // D3D row-major bytes, like wvp
+    uint4 tex_stage[4];     // source set (low word), D3DTSS_TCI_* >> 16, TTFF, source set components (0 = absent)
+    float4x4 normal_matrix; // inverse transpose of WORLD * VIEW (camera-space normals for texgen)
 };
 
 // D3D9 fog factor (1 = no fog) for D3DFOGMODE EXP 1, EXP2 2, LINEAR 3 at depth d ("Fog
@@ -210,10 +214,58 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         o.color0 = float4(saturate(rgb), md.a);
         o.color1 = float4(saturate(ms.rgb * spe), kHasColor1 ? in.color1.a : 1.0f);
     }
-    o.tex0 = kHasTex0 ? in.tex0 : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    o.tex1 = kHasTex1 ? in.tex1 : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    o.tex2 = kHasTex2 ? in.tex2 : float4(0.0f, 0.0f, 0.0f, 1.0f);
-    o.tex3 = kHasTex3 ? in.tex3 : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    // Texture coordinates: varying texN is what texture stage N samples (the fixed-function
+    // pipeline processes coordinates per stage, so a ps_1_x..2_x t# input N gets stage N's too).
+    {
+        const float4 src[4] = {kHasTex0 ? in.tex0 : float4(0.0f, 0.0f, 0.0f, 1.0f),
+                               kHasTex1 ? in.tex1 : float4(0.0f, 0.0f, 0.0f, 1.0f),
+                               kHasTex2 ? in.tex2 : float4(0.0f, 0.0f, 0.0f, 1.0f),
+                               kHasTex3 ? in.tex3 : float4(0.0f, 0.0f, 0.0f, 1.0f)};
+        float3 cam_pos = float3(0.0f), cam_n = float3(0.0f);
+        if (!kPretransformed) {
+            cam_pos = (u.world_view * float4(in.position.xyz, 1.0f)).xyz;
+            if (kHasNormal) {
+                cam_n = (u.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz;
+                if (dot(cam_n, cam_n) > 0.0f) cam_n = normalize(cam_n);
+            }
+        }
+        float4 tc[4];
+        for (uint s = 0; s < 4u; ++s) {
+            const uint4 ts = u.tex_stage[s];
+            float4 t;
+            if (kPretransformed || ts.y == 0u) {
+                // D3DTSS_TCI_PASSTHRU: the vertex's set (low word). Fewer than 4 components are
+                // padded with 1 in the first missing one, then 0: (u, 1, 0, 0), (u, v, 1, 0),
+                // (u, v, w, 1), so row 3 of a texture matrix translates 2D coordinates.
+                const uint set = ts.x;
+                t = set < 4u ? src[set] : float4(0.0f, 0.0f, 0.0f, 1.0f);
+                if (ts.w == 1u) t = float4(t.x, 1.0f, 0.0f, 0.0f);
+                else if (ts.w == 2u) t = float4(t.xy, 1.0f, 0.0f);
+                else if (ts.w == 3u) t = float4(t.xyz, 1.0f);
+            } else if (ts.y == 1u) {
+                t = float4(cam_n, 0.0f);                                  // CAMERASPACENORMAL
+            } else if (ts.y == 2u) {
+                t = float4(cam_pos, 1.0f);                                // CAMERASPACEPOSITION
+            } else {
+                const float3 e = dot(cam_pos, cam_pos) > 0.0f ? normalize(cam_pos) : float3(0.0f, 0.0f, 1.0f);
+                t = float4(reflect(e, cam_n), 0.0f);                      // CAMERASPACEREFLECTIONVECTOR
+            }
+            // D3DTSS_TEXTURETRANSFORMFLAGS: COUNTn multiplies by D3DTS_TEXTUREs (row vector, like
+            // wvp); POSITIONT vertices skip it. PROJECTED: the first coordinates are divided by
+            // the last one (COUNTn's n-th) per pixel: it moves to w and the fragment divides.
+            const uint count = ts.z & 0xFFu;
+            if (!kPretransformed && count != 0u) {
+                t = u.tex_matrix[s] * t;
+                if ((ts.z & 0x100u) != 0u && count >= 2u && count <= 4u) {
+                    const float q = t[count - 1u];
+                    if (count < 4u) t[count - 1u] = 0.0f;
+                    t.w = q;
+                }
+            }
+            tc[s] = t;
+        }
+        o.tex0 = tc[0]; o.tex1 = tc[1]; o.tex2 = tc[2]; o.tex3 = tc[3];
+    }
     o.point_size = 1.0f;
     if (kPoints) {
         // D3D9 point size: PSIZE or D3DRS_POINTSIZE; with POINTSCALEENABLE (untransformed only)
@@ -251,7 +303,7 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
 struct FFStage {
     uint4 color; // op, arg1, arg2, arg0
     uint4 alpha; // op, arg1, arg2, arg0
-    uint4 misc;  // result_arg, texcoord_index, has_texture, -
+    uint4 misc;  // result_arg, -, has_texture, projected (D3DTTFF_PROJECTED: uv = tex.xy / tex.w)
 };
 
 struct FFFragmentUniforms {
@@ -317,9 +369,10 @@ static bool ff_compare(uint func, float a, float ref) {
     }
 }
 
-static float4 ff_texcoord(FFVaryings in, uint index, bool sprite, float2 point_coord) {
+// Stage `stage`'s coordinates (already selected and transformed by ff_vertex).
+static float4 ff_texcoord(FFVaryings in, uint stage, bool sprite, float2 point_coord) {
     if (sprite) return float4(point_coord, 0.0f, 1.0f); // D3DRS_POINTSPRITEENABLE: every stage
-    switch (index) {
+    switch (stage) {
         case 1: return in.tex1;
         case 2: return in.tex2;
         case 3: return in.tex3;
@@ -342,7 +395,8 @@ fragment float4 ff_fragment(
         const FFStage st = u.stages[stage];
         float4 tex = float4(1.0f);
         if (st.misc.z != 0) {
-            const float2 uv = ff_texcoord(in, st.misc.y, u.misc.y != 0u, point_coord).xy;
+            const float4 tc = ff_texcoord(in, stage, u.misc.y != 0u, point_coord);
+            const float2 uv = (st.misc.w != 0u && u.misc.y == 0u && tc.w != 0.0f) ? tc.xy / tc.w : tc.xy;
             switch (stage) {
                 case 0: tex = t0.sample(s0, uv); break;
                 case 1: tex = t1.sample(s1, uv); break;
