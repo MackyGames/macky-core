@@ -33,6 +33,13 @@ struct DecodedWinCursor {
     std::vector<uint32_t> xor_bgra;
     bool monochrome = false; // 1-bit image: GetIconInfo returns no hbmColor and a w x 2h mask
     bool is_icon = false;    // ICONDIR type 1 (hotspot = center, ICONINFO.fIcon = TRUE)
+    // Animated .ani: every step of the animation in play order (image == steps[0].image). Empty for
+    // a static cursor. Each step carries its own display time.
+    struct Step {
+        HostCursorImage image;
+        uint32_t ms = 100; // jiffies (1/60 s) converted to milliseconds, at least 1
+    };
+    std::vector<Step> steps;
 };
 
 // Decodes a Windows .cur/.ico file (ICONDIR + DIB with 1/4/8/24/32 bpp + AND mask) or the first
@@ -41,9 +48,23 @@ struct DecodedWinCursor {
 // standard-DPI desktop). PNG-compressed entries are not supported (Vista+ format).
 bool DecodeWindowsCursor(const uint8_t* data, size_t size, DecodedWinCursor& out);
 
+// Windows system cursors (IDC_* from LoadCursorA(NULL, id)) and the kind of macOS cursor that
+// stands for each one.
+enum class SystemCursorKind { Arrow, IBeam, Wait, Crosshair, WaitArrow, SizeNWSE, SizeNESW, SizeWE, SizeNS, SizeAll, No, Hand };
+constexpr uint32_t kIdcArrow = 0x7F00u;
+// IDC_ARROW 0x7F00, IBEAM 0x7F01, WAIT 0x7F02, CROSS 0x7F03, UPARROW 0x7F04, SIZENWSE 0x7F82,
+// SIZENESW 0x7F83, SIZEWE 0x7F84, SIZENS 0x7F85, SIZEALL 0x7F86, NO 0x7F88, HAND 0x7F89,
+// APPSTARTING 0x7F8A, HELP 0x7F8B. Unknown ids map to the arrow.
+SystemCursorKind SystemCursorKindFor(uint32_t idc);
+// True for an IDC_* value LoadCursorA(NULL, id) accepts.
+bool IsSystemCursorId(uint32_t idc);
+
 struct HostCursorState {
     HostCursorImage image; // valid when custom == true
-    bool custom = false;   // false: the host's default arrow
+    bool custom = false;   // false: a system cursor (system_id) instead of an image
+    uint32_t system_id = kIdcArrow; // IDC_* of the system cursor, used when custom == false
+    // Animated cursor (.ani) steps, empty unless the shown cursor is animated; image == steps[0].
+    std::vector<DecodedWinCursor::Step> steps;
     bool visible = true;   // ShowCursor counter >= 0 and SetCursor(non-NULL)
     uint64_t seq = 0;      // bumps on every published change
 };
@@ -62,6 +83,14 @@ struct HostCursorState {
 
 // Guest side, USER32 layer. image == nullptr selects the host's default arrow.
 void PublishHostCursor(const HostCursorImage* image, bool visible);
+// Guest side, USER32 layer: an animated or static decoded cursor (animation steps included).
+void PublishHostCursorDecoded(const DecodedWinCursor& cursor, bool visible);
+// Guest side, USER32 layer: a system cursor (IDC_*), shown as the matching macOS system cursor.
+void PublishHostSystemCursor(uint32_t idc, bool visible);
+
+// The most recent writer owns the pointer: SetCursor after SetCursorProperties/ShowCursor(TRUE) hands
+// it back to USER32, and the next device cursor takes it again. Bumps on every D3D9 layer write.
+uint64_t HostCursorD3DGeneration();
 // Guest side, USER32 layer: changes only the visibility, keeping the current image.
 void PublishHostCursorVisibility(bool visible);
 
