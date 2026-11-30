@@ -7,6 +7,7 @@
 #include "x86_d3d9_bridge.hpp"
 
 #include "macky/d3d9_softraster.hpp"
+#include "macky/dev_console.hpp"
 #include "macky/host_cursor.hpp"
 #include "macky/render_core.hpp"
 #include "macky/win32_system.hpp"
@@ -1278,6 +1279,7 @@ uint32_t PresentFrame(Bridge& b) {
                      static_cast<unsigned long long>(b.gpu_fallbacks), static_cast<double>(b.exec->PeekVirtualMicros()) / 1e6);
     }
     ReportFallbacks(b);
+    macky::devconsole::PublishFrame(b.dev.draws);
     b.dev.draws = 0;
     b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
     // Virtual vsync. D3DPRESENT_PARAMETERS.PresentationInterval (pp[13]): DEFAULT (0) and ONE

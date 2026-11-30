@@ -96,6 +96,8 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_dxdiag.cpp
     src/steam_bridge/steam_bridge.cpp
     src/win32_shims/win32_cred.cpp
+    src/dev_console/dev_console.cpp
+    src/dev_console/dev_console_panel.mm
     "${LIFTED_RUNTIME_HEADER}"
 )
 
@@ -103,6 +105,7 @@ set_source_files_properties(
     src/render_core/metal_backend.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
+    src/dev_console/dev_console_panel.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
 )
@@ -444,3 +447,14 @@ target_link_libraries(x86_difftest_fp PRIVATE macky_core)
 # Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
 add_executable(d3d9_bench tools/d3d9_bench.cpp)
 target_link_libraries(d3d9_bench PRIVATE macky_core)
+
+add_executable(test_dev_console
+    tests/test_dev_console.cpp
+)
+
+target_link_libraries(test_dev_console
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME dev_console COMMAND test_dev_console)
