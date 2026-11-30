@@ -346,6 +346,19 @@ private:
     std::unordered_map<uint32_t, std::vector<uint32_t>> heap_free_small_; // capacity <= 64 KB -> blocks
     std::multimap<uint32_t, uint32_t> heap_free_large_;                   // capacity -> block
 
+    // VirtualAlloc(NULL) address space, as Windows hands out the user space: 64 KB-aligned
+    // reservations, lowest free gap first, and MEM_RELEASE gives the range back. The free list
+    // starts as the main window between the image and the bump heap (GuestAlloc), so the whole
+    // window is usable; once it is full, reservations fall back to the bump heap.
+    std::map<uint32_t, uint32_t> valloc_live_; // base -> size (64 KB multiple)
+    std::map<uint32_t, uint32_t> valloc_free_; // base -> size, coalesced
+    uint32_t VirtualReserve(uint32_t size);    // 0 when no gap fits (ERROR_NOT_ENOUGH_MEMORY)
+    bool VirtualReleaseRegion(uint32_t base);  // MEM_RELEASE: pages read as zero if handed out again
+    // Explicit-address VirtualAlloc: the range leaves the free list; a MEM_RESERVE of a wholly
+    // free range is also recorded so MEM_RELEASE gives it back.
+    void VirtualClaim(uint32_t va, uint32_t size, bool reserve);
+    void VirtualFreeInsert(uint32_t base, uint32_t size);
+
     static constexpr uint32_t kNullGuardEnd = GuestMemory::kNullGuardEnd; // unmapped NULL page range, as on Windows
     static constexpr uint32_t kTebBase = 0x7FFDE000u;
     static constexpr uint32_t kTebSize = 0x4000u;

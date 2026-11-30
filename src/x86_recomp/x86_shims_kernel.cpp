@@ -333,16 +333,17 @@ void X86HybridExecutor::RegisterKernelShims() {
                     return true;
                 }
                 exec.dynamic_regions_.push_back({reg_base, reg_size});
+            } else {
+                // Inside the main window: VirtualAlloc(NULL) must never hand this range out.
+                exec.VirtualClaim(addr, aligned_sz, (type & 0x2000u) != 0);
             }
             cpu.regs[0] = addr;
         } else {
-            // VirtualAlloc(NULL, ...) always returns 64 KB-aligned regions on Windows.
-            const uint32_t aligned_cursor = (exec.heap_cursor_ + 0xFFFFu) & ~0xFFFFu;
-            if (aligned_cursor >= exec.heap_cursor_ && aligned_cursor + aligned_sz <= exec.heap_limit_) {
-                exec.heap_cursor_ = aligned_cursor + aligned_sz;
-                cpu.regs[0] = aligned_cursor;
-            } else {
-                cpu.regs[0] = 0u;
+            // VirtualAlloc(NULL, ...): 64 KB-aligned, lowest free gap, released ranges reused.
+            cpu.regs[0] = exec.VirtualReserve(aligned_sz);
+            if (cpu.regs[0] == 0u) {
+                SetLastError(8u); // ERROR_NOT_ENOUGH_MEMORY
+                std::fprintf(stderr, "[x86 VirtualAlloc] out of guest address space: size=0x%x type=0x%x\n", sz, type);
             }
         }
         return true;
@@ -386,9 +387,10 @@ void X86HybridExecutor::RegisterKernelShims() {
             const uint32_t end = (addr + sz + 0xFFFu) & ~0xFFFu;
             exec.FillGuest(start, 0, end - start);
         }
-        // MEM_RELEASE of a region VirtualAlloc committed at an explicit address: gone, and its
-        // pages read as zero if allocated again (main-window allocations stay: bump allocator).
-        if ((type & 0x8000u) != 0) {
+        // MEM_RELEASE of a VirtualAlloc reservation in the main window goes back to the free list;
+        // one committed at an explicit address outside it is gone. Either way its pages read as
+        // zero if allocated again.
+        if ((type & 0x8000u) != 0 && !exec.VirtualReleaseRegion(addr)) {
             for (size_t i = 0; i < exec.dynamic_regions_.size(); ++i) {
                 if (exec.dynamic_regions_[i].base == (addr & ~0xFFFu)) { exec.ReleaseDynamicRegion(i); break; }
             }

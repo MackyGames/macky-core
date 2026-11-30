@@ -10,6 +10,7 @@
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
 #include <algorithm>
+#include <iterator>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -482,6 +483,12 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     const uint32_t image_end_aligned = (image_base_ + pe.SizeOfImage() + 0xFFFFu) & ~0xFFFFu;
     heap_cursor_ = std::max(guest_base_ + (memory_size / 2u), image_end_aligned);
     heap_limit_ = guest_base_ + memory_size - 0x00200000u; // leave 2 MB at top for stack
+    // Sims2EP9 (not LARGE_ADDRESS_AWARE, 2 GB user space on Windows) reserves ~900 MB through
+    // VirtualAlloc(NULL) before the main menu; serving it from the bump heap alone (upper half)
+    // returned NULL at 0x1ed3b8d and 0x41891a wrote to NULL+0xC. The lower half is free too.
+    valloc_live_.clear();
+    valloc_free_.clear();
+    if (heap_cursor_ > image_end_aligned) VirtualFreeInsert(image_end_aligned, heap_cursor_ - image_end_aligned);
 
     // Map PE headers (up to first section or 0x1000 bytes) at ImageBase
     if (!pe.RawBytes().empty()) {
@@ -732,6 +739,76 @@ uint32_t X86HybridExecutor::GuestAlloc(uint32_t size_bytes) {
     const uint32_t addr = heap_cursor_;
     heap_cursor_ += aligned;
     return addr;
+}
+
+void X86HybridExecutor::VirtualFreeInsert(uint32_t base, uint32_t size) {
+    if (size == 0) return;
+    uint64_t lo = base, hi = static_cast<uint64_t>(base) + size;
+    auto next = valloc_free_.lower_bound(base);
+    if (next != valloc_free_.begin()) {
+        auto prev = std::prev(next);
+        if (static_cast<uint64_t>(prev->first) + prev->second == lo) {
+            lo = prev->first;
+            valloc_free_.erase(prev);
+        }
+    }
+    if (next != valloc_free_.end() && next->first == hi) {
+        hi += next->second;
+        valloc_free_.erase(next);
+    }
+    valloc_free_[static_cast<uint32_t>(lo)] = static_cast<uint32_t>(hi - lo);
+}
+
+uint32_t X86HybridExecutor::VirtualReserve(uint32_t size) {
+    const uint64_t want = (static_cast<uint64_t>(std::max(size, 1u)) + 0xFFFFu) & ~uint64_t{0xFFFFu};
+    // First fit from the lowest address, like Windows' bottom-up VirtualAlloc(NULL).
+    for (auto it = valloc_free_.begin(); it != valloc_free_.end(); ++it) {
+        if (it->second < want) continue;
+        const uint32_t base = it->first;
+        const uint32_t rest = it->second - static_cast<uint32_t>(want);
+        valloc_free_.erase(it);
+        if (rest) valloc_free_[base + static_cast<uint32_t>(want)] = rest;
+        valloc_live_[base] = static_cast<uint32_t>(want);
+        return base;
+    }
+    // No gap: carve from the bump heap (shared with GuestAlloc), as before.
+    const uint32_t aligned_cursor = (heap_cursor_ + 0xFFFFu) & ~0xFFFFu;
+    if (aligned_cursor < heap_cursor_ || static_cast<uint64_t>(aligned_cursor) + want > heap_limit_) return 0;
+    heap_cursor_ = aligned_cursor + static_cast<uint32_t>(want);
+    valloc_live_[aligned_cursor] = static_cast<uint32_t>(want);
+    return aligned_cursor;
+}
+
+bool X86HybridExecutor::VirtualReleaseRegion(uint32_t base) {
+    auto it = valloc_live_.find(base);
+    if (it == valloc_live_.end()) return false;
+    const uint32_t size = it->second;
+    valloc_live_.erase(it);
+    // Drop the host pages (RAM back, contents gone) and map them again: zero when reused.
+    // base and size are 64 KB multiples, so whole 16 KB host pages.
+    memory_.Release(base, size);
+    memory_.Commit(base, size);
+    VirtualFreeInsert(base, size);
+    return true;
+}
+
+void X86HybridExecutor::VirtualClaim(uint32_t va, uint32_t size, bool reserve) {
+    const uint64_t lo = va & ~uint64_t{0xFFFFu};
+    const uint64_t hi = (static_cast<uint64_t>(va) + std::max(size, 1u) + 0xFFFFu) & ~uint64_t{0xFFFFu};
+    auto it = valloc_free_.upper_bound(static_cast<uint32_t>(lo));
+    if (it != valloc_free_.begin()) --it;
+    // A MEM_RESERVE that lies wholly in one free gap becomes a reservation MEM_RELEASE returns.
+    if (reserve && it != valloc_free_.end() && it->first <= lo && static_cast<uint64_t>(it->first) + it->second >= hi &&
+        hi <= GuestMemory::kSpan) {
+        valloc_live_[static_cast<uint32_t>(lo)] = static_cast<uint32_t>(hi - lo);
+    }
+    while (it != valloc_free_.end() && it->first < hi) {
+        const uint64_t f_lo = it->first, f_hi = f_lo + it->second;
+        if (f_hi <= lo) { ++it; continue; }
+        it = valloc_free_.erase(it);
+        if (f_lo < lo) valloc_free_[static_cast<uint32_t>(f_lo)] = static_cast<uint32_t>(lo - f_lo);
+        if (f_hi > hi) valloc_free_[static_cast<uint32_t>(hi)] = static_cast<uint32_t>(f_hi - hi);
+    }
 }
 
 bool X86HybridExecutor::FillGuest(uint32_t va, uint8_t value, size_t size) {

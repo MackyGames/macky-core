@@ -751,6 +751,60 @@ void TestUnlimitedSteps() {
 }
 
 /**
+ * VirtualAlloc(NULL) gets the whole free main window, as the 2 GB Windows user space does, and
+ * MEM_RELEASE gives ranges back. Sims2EP9 reserves 16 MB GZ arenas until ~900 MB; with
+ * LoadPe(0x70000000) the bump heap alone (upper half, ~894 MB) returned NULL and the caller at
+ * 0x1ed3b8d passed it on to 0x41891a, which wrote to NULL+0xC (EIP 0x418929).
+ * 80 x 16 MB MEM_RESERVE (1.25 GB) must all succeed; then 10 x 256 MB commit/use/release cycles
+ * (2.5 GB in total) must reuse the same range and read zero each time.
+ */
+void TestVirtualAllocWholeWindowAndRelease() {
+    constexpr uint32_t kData = 0x00402000u, kIatAlloc = 0x00403060u, kIatFree = 0x00403064u;
+    std::vector<uint8_t> code;
+    auto u32 = [&](uint32_t v) { PushU32(code, v); };
+    auto bytes = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+    bytes({0xBF}); u32(80);                                       // mov edi, 80
+    const size_t loop1 = code.size();
+    bytes({0x6A, 0x04, 0x68}); u32(0x2000u);                      // push PAGE_READWRITE; push MEM_RESERVE
+    bytes({0x68}); u32(0x01000000u);                              // push 16 MB
+    bytes({0x6A, 0x00, 0xFF, 0x15}); u32(kIatAlloc);              // push NULL; call [VirtualAlloc]
+    bytes({0x85, 0xC0, 0x74, 0x06});                              // test eax, eax; jz +6
+    bytes({0xFF, 0x05}); u32(kData);                              // inc dword [kData]
+    bytes({0x4F, 0x75});                                          // dec edi; jnz loop1
+    PushU8(code, static_cast<uint8_t>(loop1 - (code.size() + 1)));
+    bytes({0xBB}); u32(10);                                       // mov ebx, 10
+    const size_t loop2 = code.size();
+    bytes({0x6A, 0x04, 0x68}); u32(0x3000u);                      // push PAGE_READWRITE; push MEM_COMMIT|MEM_RESERVE
+    bytes({0x68}); u32(0x10000000u);                              // push 256 MB
+    bytes({0x6A, 0x00, 0xFF, 0x15}); u32(kIatAlloc);              // push NULL; call [VirtualAlloc]
+    bytes({0x89, 0xC6, 0x8B, 0x06});                              // mov esi, eax; mov eax, [esi]
+    bytes({0x09, 0x05}); u32(kData + 4u);                         // or [kData+4], eax (stale bytes)
+    bytes({0xC7, 0x06}); u32(0x5A5A5A5Au);                        // mov dword [esi], 0x5A5A5A5A
+    bytes({0x89, 0x34, 0x9D}); u32(kData + 0x20u);                // mov [ebx*4 + kData+0x20], esi
+    bytes({0x68}); u32(0x8000u);                                  // push MEM_RELEASE
+    bytes({0x6A, 0x00, 0x56, 0xFF, 0x15}); u32(kIatFree);         // push 0; push esi; call [VirtualFree]
+    bytes({0x4B, 0x75});                                          // dec ebx; jnz loop2
+    PushU8(code, static_cast<uint8_t>(loop2 - (code.size() + 1)));
+    bytes({0x31, 0xC0, 0xC3});                                    // xor eax, eax; ret
+
+    auto pe_bytes = BuildImportPe32(code, {"VirtualAlloc", "VirtualFree"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(pe_bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe, 0x70000000u)); // TheSims2.app's window
+    auto res = exec.RunFromEntry(100000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] valloc: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    assert(rd(kData) == 80u);       // every 16 MB reservation succeeded
+    assert(rd(kData + 4u) == 0u);   // reused range reads zero after MEM_RELEASE
+    const uint32_t first = rd(kData + 0x20u + 4u * 10u);
+    assert(first != 0u && (first & 0xFFFFu) == 0u);
+    for (uint32_t i = 1; i <= 10; ++i) assert(rd(kData + 0x20u + 4u * i) == first); // same range each cycle
+    std::cout << "[test_x86_hybrid] VirtualAlloc(NULL): whole window (80 x 16 MB) + MEM_RELEASE reuse, zeroed OK.\n";
+}
+
+/**
  * D3D9 hardware cursor -> host_cursor. IDirect3DDevice9::SetCursorProperties hands an A8R8G8B8
  * surface (bytes B,G,R,A) that must reach the host as RGBA with the hotspot clamped inside it;
  * IDirect3DDevice9::ShowCursor(TRUE) shows it even while USER32 ShowCursor keeps its counter at -1
@@ -839,6 +893,7 @@ int main() {
     TestFindAndCopyFiles();
     TestSaveFileMutations();
     TestUnlimitedSteps();
+    TestVirtualAllocWholeWindowAndRelease();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;
