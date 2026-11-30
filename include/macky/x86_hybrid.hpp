@@ -282,10 +282,20 @@ private:
     // plants its sentinel over such a slot.
     bool IsReturnAddressSlotValue(uint32_t v) const;
     bool IsInGuestStack(uint32_t va); // inside the running guest thread's stack (TEB limits)
+    // Hot path of every import / COM call: trampoline VA -> (name, handler) by direct index
+    // ((va - kTrampolineBase) / 4), no hashing and no std::string on the way. `name` points into
+    // trampoline_to_func_ and `entry` into import_handlers_ (unordered_map nodes: stable across
+    // rehash; neither map erases entries while running). `entry` stays null when the handler is
+    // registered after the trampoline; DispatchWrappedImport then falls back to the name lookup
+    // once and caches it.
+    struct TrampSlot {
+        const std::string* name = nullptr;
+        std::pair<const std::string, ImportHandler>* entry = nullptr;
+    };
     // s.import_call body: runs the trampoline's import for lifted code (return address on the
     // guest stack). as_interp_step: reached through s.interp, so count the step the nested
     // interpreter would have spent on the trampoline (and on each blocked retry).
-    void CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, const std::string& import,
+    void CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, TrampSlot import,
                                   const char* name, bool as_interp_step);
     // Cooperative scheduler on the virtual clock: picks the next runnable thread (round robin,
     // sleepers skipped, the clock jumps when every live thread is idle) and switches to it. Each
@@ -339,6 +349,10 @@ private:
     bool seh_watch_lifted_ = false;
 
     bool DispatchWrappedImport(const std::string& func_name, HybridCpuState& cpu);
+    // O(1) hot path. A handler may grow tramp_slots_: callers keep slot->name (stable), not the
+    // TrampSlot pointer, for anything after the call.
+    bool DispatchWrappedImport(TrampSlot& slot, HybridCpuState& cpu);
+    bool RunImportHandler(std::pair<const std::string, ImportHandler>& entry, const std::string& func_name, HybridCpuState& cpu);
     bool WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result);
 
     const PeImage* pe_ = nullptr;
@@ -433,6 +447,18 @@ private:
     uint32_t next_synth_tramp_ = kTrampolineBase + 0x10000u;
     std::unordered_map<uint32_t, std::string> trampoline_to_func_;
     std::unordered_map<std::string, ImportHandler> import_handlers_;
+    static constexpr uint32_t kTrampolineStride = 4u;
+    std::vector<TrampSlot> tramp_slots_;
+    void MapTrampoline(uint32_t va, const std::string& name);
+    TrampSlot* FindTrampoline(uint32_t va) {
+        const uint32_t off = va - kTrampolineBase;
+        if (off >= kTrampolineSpan) return nullptr;
+        if ((off & (kTrampolineStride - 1u)) != 0) return AdoptTrampoline(va, UINT32_MAX);
+        const uint32_t idx = off / kTrampolineStride;
+        if (idx < tramp_slots_.size() && tramp_slots_[idx].name) return &tramp_slots_[idx];
+        return AdoptTrampoline(va, idx); // written straight into trampoline_to_func_ (GetProcAddress)
+    }
+    TrampSlot* AdoptTrampoline(uint32_t va, uint32_t idx); // cold: map lookup, then cached in the slot
 
     struct GuestThread {
         uint32_t tid = 1001u;
