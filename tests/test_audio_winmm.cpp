@@ -359,7 +359,7 @@ float MaxStep(const std::vector<float>& stereo, float prev_l, float prev_r) {
 }
 
 // Device path with a guest clock slower than real time (0.5x): the jitter buffer must start
-// after 250 ms, fade in, and on starvation fade out to silence. A DC level at 0.5 makes any
+// after 50 ms, fade in, and on starvation fade out to silence. A DC level at 0.5 makes any
 // hard cut show up as a 0.5 step; the 10 ms ramps allow at most 0.5/441 per frame.
 void TestDeviceUnderrunFades() {
     macky::IDirectSound* ds = nullptr;
@@ -370,14 +370,15 @@ void TestDeviceUnderrunFades() {
     FillConstant16(ring, 16384);
     CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
 
-    constexpr uint32_t kDev = 1024;
+    constexpr uint32_t kDev = 512; // the AudioQueue buffer size
+    constexpr int kCallbacks = 1034; // 12 s of device time
     constexpr float kMaxStep = 0.5f / 441.0f + 1e-4f;
     std::vector<float> out(kDev * 2);
     float prev_l = 0.0f, prev_r = 0.0f, worst = 0.0f;
     uint32_t starts = 0, stops = 0;
     bool sounding = false;
-    // 12 s of device time; the guest produces 512 frames per 1024 the device plays.
-    for (int cb = 0; cb < 520; ++cb) {
+    // The guest produces 256 frames per 512 the device plays.
+    for (int cb = 0; cb < kCallbacks; ++cb) {
         ds->AdvanceClock(kDev / 2);
         ds->RenderDeviceOutput(out.data(), kDev);
         worst = std::max(worst, MaxStep(out, prev_l, prev_r));
@@ -391,8 +392,9 @@ void TestDeviceUnderrunFades() {
         prev_r = out[(kDev - 1) * 2 + 1];
     }
     CHECK(worst <= kMaxStep);
-    // At 0.5x a 250 ms buffer plays ~0.5 s and refills ~0.5 s: a few clean gaps, not a 10 Hz buzz.
-    CHECK(starts >= 5 && starts <= 14);
+    // At 0.5x a 50 ms prebuffer plays ~80 ms and refills ~90 ms (one cycle per ~15 callbacks):
+    // clean gaps at ~6 Hz, never a start/stop on every callback.
+    CHECK(starts >= kCallbacks / 20 && starts <= kCallbacks / 10);
     CHECK(stops + 1 >= starts);
 
     // Producer stops entirely: the device fades out and stays silent (no garbage, no repeat).
@@ -520,8 +522,11 @@ void TestFastGuestClockBackpressure(const fs::path& tmp) {
     for (uint32_t i = 0; i < kTicks; ++i) ds->AdvanceClock(kTick);
     const double produce_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     // Without backpressure this loop takes microseconds. With it, the producer can only get
-    // 300 ms (high-water mark) ahead of a device that starts after the 250 ms prebuffer.
-    CHECK(produce_s >= 1.5 - 0.30 - 0.15);
+    // 80 ms (high-water mark) ahead of a device that starts after the 50 ms prebuffer: that lead
+    // is the latency a click hears on top of the AudioQueue, so it is checked tightly.
+    CHECK(produce_s >= 1.5 - 0.08 - 0.06);
+    // ...and it never stalls on a timeout (each one is 250 ms of frozen guest).
+    CHECK(produce_s <= 1.5 + 0.20);
     std::this_thread::sleep_for(std::chrono::milliseconds(500)); // let the device drain the rest
     ring->Release();
     ds->Release(); // joins the fake device and closes the WAV

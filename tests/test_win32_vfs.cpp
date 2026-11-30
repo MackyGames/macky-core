@@ -232,6 +232,43 @@ void TestShippedUserDataCopy(const fs::path& game_root, const fs::path& docs_roo
     { std::ofstream out(shipped / "Neighborhoods" / "N001" / "N001_Neighborhood.package", std::ios::binary); out << "v2"; }
     assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) == macky::WIN32_TRUE);
     assert(ReadAll(user / "Neighborhoods" / "N001" / "N001_Neighborhood.package") == "v2");
+
+    // Copy-on-write (clonefile on APFS) or byte copy, the copy is independent: writing into the
+    // copy in place never reaches the shipped template, and vice versa.
+    {
+        const fs::path tpl = shipped / "Neighborhoods" / "N001" / "N001_Neighborhood.package";
+        const fs::path cpy = user / "Neighborhoods" / "N001" / "N001_Neighborhood.package";
+        { std::ofstream out(tpl, std::ios::binary); out << std::string(64 * 1024, 'T'); }
+        // A stale .tmp from an interrupted copy must not block the clone.
+        { std::ofstream out(cpy.string() + ".tmp", std::ios::binary); out << "stale"; }
+        assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) == macky::WIN32_TRUE);
+        assert(!fs::exists(cpy.string() + ".tmp"));
+        {
+            std::fstream io(cpy, std::ios::binary | std::ios::in | std::ios::out);
+            io.seekp(1000);
+            io << "SAVED";
+        }
+        std::string expect_copy(64 * 1024, 'T');
+        expect_copy.replace(1000, 5, "SAVED");
+        assert(ReadAll(cpy) == expect_copy);
+        assert(ReadAll(tpl) == std::string(64 * 1024, 'T'));
+        {
+            std::fstream io(tpl, std::ios::binary | std::ios::in | std::ios::out);
+            io.seekp(0);
+            io << "EDIT";
+        }
+        assert(ReadAll(cpy) == expect_copy);
+
+        // A read-only template (disc copy, bundle) still yields a copy the game can save into.
+        fs::permissions(tpl, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write,
+                        fs::perm_options::remove);
+        assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) == macky::WIN32_TRUE);
+        assert((fs::status(cpy).permissions() & fs::perms::owner_write) != fs::perms::none);
+        fs::permissions(tpl, fs::perms::owner_write, fs::perm_options::add);
+        { std::ofstream out(tpl, std::ios::binary); out << "v2"; }
+        assert(macky::CopyFileA(pkg_src.c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) == macky::WIN32_TRUE);
+        assert(ReadAll(cpy) == "v2");
+    }
     assert(macky::CopyFileA((src_dir + "Neighborhoods\\N009\\x.package").c_str(), pkg_dst.c_str(), macky::WIN32_FALSE) ==
            macky::WIN32_FALSE);
     assert(macky::GetLastError() == macky::ERROR_FILE_NOT_FOUND);

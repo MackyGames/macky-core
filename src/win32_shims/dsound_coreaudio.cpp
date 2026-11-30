@@ -513,13 +513,17 @@ private:
 class CoreAudioMixer {
 public:
     static constexpr uint32_t kSampleRate = 44100;
-    static constexpr uint32_t kQueueFrames = 1024;     // 3 device buffers of ~23 ms
+    // Latency budget (what a UI click waits between the game's Play() and the speaker):
+    // FIFO level (kPrebufferFrames at a 1.0x guest clock, at most kHighWaterFrames when it runs
+    // ahead) + the AudioQueue (3 x kQueueFrames). It was 250-300 ms + 70 ms, and the Sims 2
+    // menu clicks lagged audibly; now 50-80 ms + 35 ms.
+    static constexpr uint32_t kQueueFrames = 512;      // 3 device buffers of ~11.6 ms
     // External-clock jitter buffer. The guest's virtual clock can run well below real time
-    // (0.35x-0.6x while loading), so the FIFO starves. The old 50 ms refill threshold turned
-    // that into a start/stop buzz every ~100 ms with a hard cut to zero each time; now an
-    // underrun fades out, waits for 250 ms of audio and fades back in.
-    static constexpr uint32_t kFifoFrames = 17640;      // 400 ms ceiling
-    static constexpr uint32_t kPrebufferFrames = 11025; // 250 ms before (re)starting the device
+    // (0.35x-0.6x while loading), so the FIFO starves. An underrun never cuts hard: it fades
+    // out, waits for kPrebufferFrames of audio and fades back in. A small prebuffer means more
+    // (clean) gaps while loading at <1x, the price of a responsive menu.
+    static constexpr uint32_t kFifoFrames = 6615;       // 150 ms storage (> prebuffer + one step)
+    static constexpr uint32_t kPrebufferFrames = 2205;  // 50 ms before (re)starting the device
     static constexpr uint32_t kFadeFrames = 441;        // 10 ms linear ramps at every cut
     // One AdvanceClock() step mixes at most 50 ms. A bigger step means the virtual clock jumped
     // (every guest thread asleep) and the game had no chance to refill its ring: mixing it all
@@ -532,10 +536,11 @@ public:
     // (MACKY_DUMP_AUDIO capture of Sims2EP9.exe, 2026-11-30). A real sound card never drops: the game simply
     // cannot get ahead of it. So while a device drains the FIFO, the producer waits (wall clock,
     // host side only: the virtual clock and the guest state are untouched) until the FIFO is
-    // below the high-water mark. Must stay >= kPrebufferFrames + one step, or the device would
-    // wait for a prebuffer the producer refuses to write.
-    static constexpr uint32_t kHighWaterFrames = kPrebufferFrames + kMaxMixStepFrames; // 300 ms
-    static_assert(kHighWaterFrames <= kFifoFrames, "high-water mark above the FIFO");
+    // below the high-water mark. While the device is priming the producer never waits below the
+    // prebuffer (WaitForRoom), so the mark does not need to cover prebuffer + a full step.
+    static constexpr uint32_t kHighWaterFrames = 3528; // 80 ms
+    static_assert(kHighWaterFrames > kPrebufferFrames, "high-water mark below the prebuffer");
+    static_assert(kPrebufferFrames + kMaxMixStepFrames <= kFifoFrames, "FIFO cannot hold a priming step");
     // A device that stops draining (output paused, device lost) must not freeze the game: after
     // this long the producer falls back to skipping, as before.
     static constexpr int kMaxBackpressureMs = 250;
@@ -702,16 +707,22 @@ public:
     }
 
 private:
-    // Producer side: blocks while a live device has more than kHighWaterFrames to play.
+    // Producer side: blocks while a live device has more than kHighWaterFrames to play. A priming
+    // device is not draining, so below the prebuffer the producer must write or nobody moves.
     void WaitForRoom(uint32_t frames) {
         if (!consumer_live_.load(std::memory_order_acquire)) return; // headless: nobody drains
         auto queued = [&] {
             return fifo_write_.load(std::memory_order_relaxed) - fifo_read_.load(std::memory_order_acquire);
         };
-        if (queued() + frames <= kHighWaterFrames) return;
+        auto must_wait = [&] {
+            const uint64_t q = queued();
+            if (q < kPrebufferFrames && priming_.load(std::memory_order_acquire)) return false;
+            return q + frames > kHighWaterFrames;
+        };
+        if (!must_wait()) return;
         const auto t0 = std::chrono::steady_clock::now();
         const auto deadline = t0 + std::chrono::milliseconds(kMaxBackpressureMs);
-        while (queued() + frames > kHighWaterFrames) {
+        while (must_wait()) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 st_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
                 break;
@@ -743,29 +754,50 @@ private:
 
     // Consumer side (device callback, or the headless test path): fills exactly `frames`.
     // Plays only after kPrebufferFrames are queued, fades in on (re)start and, when the FIFO
-    // cannot cover this buffer plus one fade, plays what is left fading it out to silence.
+    // cannot cover this buffer plus one fade, plays everything left fading it out to silence
+    // (across two buffers when the ramp does not fit in this one).
     uint32_t DrainForDevice(float* out, uint32_t frames) {
         const uint32_t ch = output_channels_;
         const uint64_t avail = fifo_write_.load(std::memory_order_acquire) -
                                fifo_read_.load(std::memory_order_relaxed);
-        if (priming_ && avail >= kPrebufferFrames) {
-            priming_ = false;
+        bool priming = priming_.load(std::memory_order_relaxed);
+        if (priming && avail >= kPrebufferFrames) {
+            priming = false;
+            priming_.store(false, std::memory_order_release);
             device_fade_in_ = 0;
         }
         uint32_t got = 0;
-        if (!priming_) {
+        if (device_tail_ > 0) {
+            // Last frames of a fade-out that began in the previous buffer; then prime again.
+            got = PopFifo(out, std::min(device_tail_, frames));
+            for (uint32_t j = 0; j < got; ++j) {
+                ScaleFrame(&out[j * ch], static_cast<float>(device_tail_ - 1 - j) / kFadeFrames);
+            }
+            device_tail_ = 0;
+            priming_.store(true, std::memory_order_release);
+        } else if (!priming) {
             const bool starving = avail < static_cast<uint64_t>(frames) + kFadeFrames;
             got = PopFifo(out, frames);
             for (uint32_t i = 0; i < got && device_fade_in_ < kFadeFrames; ++i, ++device_fade_in_) {
                 ScaleFrame(&out[i * ch], static_cast<float>(device_fade_in_ + 1) / kFadeFrames);
             }
-            if (starving) {
+            if (starving && avail > frames) {
+                // The 10 ms ramp ends on the last queued frame, past this buffer: start it here and
+                // finish it next callback. Stopping at the buffer edge would strand up to 10 ms in
+                // the FIFO, to be played glued to the front of the next sound.
+                st_underruns_.fetch_add(1, std::memory_order_relaxed);
+                const uint32_t last = static_cast<uint32_t>(avail) - 1;
+                for (uint32_t k = last + 1 > kFadeFrames ? last + 1 - kFadeFrames : 0; k < got; ++k) {
+                    ScaleFrame(&out[k * ch], static_cast<float>(last - k) / kFadeFrames);
+                }
+                device_tail_ = static_cast<uint32_t>(avail) - frames;
+            } else if (starving) {
                 st_underruns_.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t span = std::min(got, kFadeFrames);
                 for (uint32_t j = 0; j < span; ++j) {
                     ScaleFrame(&out[(got - 1 - j) * ch], static_cast<float>(j) / span);
                 }
-                priming_ = true;
+                priming_.store(true, std::memory_order_release);
             }
         }
         std::fill(out + static_cast<size_t>(got) * ch, out + static_cast<size_t>(frames) * ch, 0.0f);
@@ -799,7 +831,7 @@ private:
     }
 
     // Headless + dump: a fake device that drains the FIFO on the wall clock exactly like the
-    // AudioQueue callback (1024-frame buffers), so the dump is what a listener would hear.
+    // AudioQueue callback (kQueueFrames buffers), so the dump is what a listener would hear.
     void StartDumpDevice() {
         consumer_live_.store(true, std::memory_order_release);
         dump_thread_ = std::thread([this] {
@@ -892,8 +924,9 @@ private:
     std::vector<float> fifo_;
     std::atomic<uint64_t> fifo_write_{0};
     std::atomic<uint64_t> fifo_read_{0};
-    bool priming_ = true;                  // consumer only
+    std::atomic<bool> priming_{true};      // written by the consumer, read by WaitForRoom
     uint32_t device_fade_in_ = 0;          // consumer only
+    uint32_t device_tail_ = 0;             // consumer only: fade-out frames left for the next buffer
     uint32_t producer_fade_in_ = kFadeFrames; // producer only; kFadeFrames = no ramp pending
     std::mutex list_mutex_;
     std::vector<DirectSoundBufferImpl*> buffers_;

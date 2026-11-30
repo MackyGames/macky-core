@@ -26,6 +26,13 @@ public:
     void SetDocumentsRoot(const std::string& posix_path);
 
     /**
+     * Optional relative subpath (e.g. "EA Games/The Sims 2") stripped when routing Windows
+     * Documents paths into documents_root_, so saves live directly inside documents_root_
+     * without redundant publisher/game nesting.
+     */
+    void SetDocumentsStripPrefix(const std::string& rel_prefix);
+
+    /**
      * Clears the case-insensitive path resolution cache.
      */
     void ClearCache();
@@ -51,6 +58,7 @@ private:
     std::string MaybeOverride(const std::string& resolved);
     std::string game_root_;
     std::string documents_root_;
+    std::string documents_strip_prefix_;
     std::string override_root_;
 };
 

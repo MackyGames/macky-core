@@ -20,6 +20,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **DX10 / DX11 / DX12 (`dxgi`, `d3d11`+fachada `d3d10`, `d3d12` + MSC para DXIL):** bloqueado hasta Fase 0 de `aomretold-mac` (junto con `x86_recomp` x64). Base de backend fijada en **Metal 4 (macOS 26)**.
 
 ### Referentes externos y transversales por revisar/implementar
+- [ ] **Helper compartido `Keep Downloaded` (iCloud Drive) en `macky-core`:** extraer el patrón `setxattr(..., "com.apple.fileprovider.pinned#PX", "1")` (una sola vez por Mac, sin bloquear el arranque, hoy en `sims2-mac/src/main.cpp` y `sims1-engine-arm/KeepDownloaded.cs`) a una utilidad común de `macky-core` para todos los juegos del org.
 - [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
 
 ## In progress

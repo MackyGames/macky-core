@@ -16,6 +16,10 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#include <sys/stat.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -184,6 +188,37 @@ bool WriteFileAtomic(const fs::path& path, const std::string& data) {
     if (!ok) { fs::remove(tmp, ec); return false; }
     fs::rename(tmp, path, ec);
     return !ec;
+}
+
+// APFS fast path for CopyFileA: clonefile() into the same .tmp + fsync + rename as
+// WriteFileAtomic, so the copy is copy-on-write (instant, no extra space) and still atomic.
+// The first write to either file gets its own blocks: the source (a shipped template) never
+// changes. Returns false without side effects when cloning is not possible (EXDEV: source on
+// another volume, ENOTSUP: HFS+/exFAT/SMB, non-Apple hosts) and the caller byte-copies.
+bool CloneFileAtomic(const std::string& src, const std::string& dst) {
+#ifdef __APPLE__
+    const std::string tmp = dst + ".tmp";
+    ::unlink(tmp.c_str()); // clonefile() refuses an existing target (EEXIST)
+    if (::clonefile(src.c_str(), tmp.c_str(), 0) != 0) return false;
+    // The clone inherits the source mode: a read-only template (disc copy, bundle) would give
+    // the game a save it cannot write, while the byte copy creates it writable.
+    struct stat st{};
+    if (::stat(tmp.c_str(), &st) == 0 && !(st.st_mode & S_IWUSR)) {
+        ::chmod(tmp.c_str(), (st.st_mode & 07777) | S_IWUSR);
+    }
+    const int fd = ::open(tmp.c_str(), O_RDONLY);
+    const bool synced = fd >= 0 && ::fsync(fd) == 0;
+    if (fd >= 0) ::close(fd);
+    if (!synced || ::rename(tmp.c_str(), dst.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    (void)src;
+    (void)dst;
+    return false;
+#endif
 }
 
 // Drops read resolutions that point at (or under) a path that was just deleted or renamed, so a
@@ -369,6 +404,15 @@ void Win32Vfs::SetGameRoot(const std::string& posix_path) {
     g_path_cache.clear();
 }
 
+void Win32Vfs::SetDocumentsStripPrefix(const std::string& rel_prefix) {
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    std::string norm = NormalizeSlashes(rel_prefix);
+    while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
+    while (!norm.empty() && norm.back() == '/') norm.pop_back();
+    documents_strip_prefix_ = ToLowerAscii(norm);
+    g_path_cache.clear();
+}
+
 void Win32Vfs::SetDocumentsRoot(const std::string& posix_path) {
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
     documents_root_ = posix_path;
@@ -471,12 +515,31 @@ std::string Win32Vfs::ResolvePath(const std::string& win_path, bool create_mode)
         const std::string rel_lower = ToLowerAscii(rel);
         const std::string docs_prefix = "documents/";
         const auto pos = rel_lower.find("/documents/");
+        bool routed_docs = false;
         if (rel_lower.rfind(docs_prefix, 0) == 0) {
             base_root = documents_root_;
             rel = rel.substr(docs_prefix.size());
+            routed_docs = true;
         } else if (pos != std::string::npos) {
             base_root = documents_root_;
             rel = rel.substr(pos + std::string("/documents/").size());
+            routed_docs = true;
+        }
+        if (routed_docs && !documents_strip_prefix_.empty()) {
+            const std::string sub_lower = ToLowerAscii(rel);
+            const size_t slen = documents_strip_prefix_.size();
+            if (sub_lower == documents_strip_prefix_) {
+                rel.clear();
+            } else if (sub_lower.size() > slen && sub_lower[slen] == '/' &&
+                       sub_lower.compare(0, slen, documents_strip_prefix_) == 0) {
+                rel = rel.substr(slen + 1);
+            } else {
+                // Also collapse intermediate parent creation (e.g. "EA Games") onto documents_root_.
+                const size_t slash = documents_strip_prefix_.find('/');
+                if (slash != std::string::npos && sub_lower == documents_strip_prefix_.substr(0, slash)) {
+                    rel.clear();
+                }
+            }
         }
     }
 
@@ -771,6 +834,10 @@ BOOL CopyFileA(LPCSTR existing_file_name, LPCSTR new_file_name, BOOL fail_if_exi
     if (!fs::is_directory(fs::path(dst).parent_path(), ec)) {
         SetLastError(ERROR_PATH_NOT_FOUND);
         return WIN32_FALSE;
+    }
+    if (CloneFileAtomic(src, dst)) {
+        SetLastError(ERROR_SUCCESS);
+        return WIN32_TRUE;
     }
     std::ifstream in(src, std::ios::binary);
     if (!in) {
