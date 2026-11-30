@@ -964,11 +964,13 @@ std::vector<DisplayModeEntry> SupportedDisplayModes() {
 // ---- CheckDeviceFormat: only what the D3D9 bridge + Metal backend really do -----------------
 //
 // Textures: A8R8G8B8 / X8R8G8B8 upload as BGRA8, DXT1-5 as BC1-3, the 16-bit and luminance /
-// alpha formats are decoded to BGRA8 (x86_d3d9_bridge.cpp GpuTextureFor). Render targets: BGRA8
-// only. Depth-stencil: every listed format maps to Depth32Float_Stencil8. Not yet: float RTs
-// (R16F / R32F / A16B16G16R16F...), depth textures (INTZ / RAWZ / DF16 / DF24) until P1.3; cube /
-// volume render targets, autogen mipmaps on volumes; vertex texture fetch, sRGB, bump-map queries,
-// MRT. Cube and volume textures (P0.4) take the same formats as 2D textures.
+// alpha formats are decoded to BGRA8 (x86_d3d9_bridge.cpp GpuTextureFor). Render targets (P1, up
+// to 4 at once): BGRA8, R16F, G16R16F, A16B16G16R16F, R32F and A2R10G10B10 (MetalBackend::
+// CreateRenderTarget). Depth-stencil: every listed format maps to Depth32Float_Stencil8. Not yet:
+// G32R32F / A32B32G32R32F targets, sampling float formats outside render-to-texture, depth
+// textures (INTZ / RAWZ / DF16 / DF24) until P1.3; cube / volume render targets, autogen mipmaps on
+// volumes; vertex texture fetch, sRGB, bump-map queries. Cube and volume textures (P0.4) take
+// the same formats as 2D textures.
 constexpr uint32_t D3dFourCC(char a, char b, char c, char d) {
     return static_cast<uint32_t>(static_cast<uint8_t>(a)) | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
            (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) | (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
@@ -980,7 +982,8 @@ constexpr uint32_t kD3d9TextureFormats[] = {
     D3dFourCC('D', 'X', 'T', '1'), D3dFourCC('D', 'X', 'T', '2'), D3dFourCC('D', 'X', 'T', '3'),
     D3dFourCC('D', 'X', 'T', '4'), D3dFourCC('D', 'X', 'T', '5'),
 };
-constexpr uint32_t kD3d9RenderTargetFormats[] = {21u, 22u};       // A8R8G8B8, X8R8G8B8
+// A8R8G8B8, X8R8G8B8, R16F, G16R16F, A16B16G16R16F, R32F, A2R10G10B10.
+constexpr uint32_t kD3d9RenderTargetFormats[] = {21u, 22u, 111u, 112u, 113u, 114u, 35u};
 constexpr uint32_t kD3d9DepthFormats[] = {75u, 77u, 80u, 71u};    // D24S8, D24X8, D16, D32
 
 template <size_t N>
@@ -1010,7 +1013,13 @@ bool D3d9FormatSupported(uint32_t usage, uint32_t rtype, uint32_t fmt) {
         // Depth textures (sampling depth) wait for P1.3: depth-stencil surfaces only.
         return rtype == kRtSurface && !(usage & kUsageRenderTarget) && InFormatTable(kD3d9DepthFormats, fmt);
     }
-    if (usage & kUsageRenderTarget) return InFormatTable(kD3d9RenderTargetFormats, fmt);
+    if (usage & kUsageRenderTarget) {
+        // R32F: no D3DUSAGE_QUERY_FILTER / QUERY_POSTPIXELSHADER_BLENDING (32-bit float filtering
+        // and blending are not on every Metal GPU; not claimed until checked per device).
+        constexpr uint32_t kUsageQueryFilter = 0x20000u, kUsageQueryPostPsBlending = 0x80000u;
+        if (fmt == 114u && (usage & (kUsageQueryFilter | kUsageQueryPostPsBlending))) return false;
+        return InFormatTable(kD3d9RenderTargetFormats, fmt);
+    }
     return InFormatTable(kD3d9TextureFormats, fmt);
 }
 
@@ -1024,7 +1033,9 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[5] = 0x8000000Fu;                                  // PresentationIntervals
     w[6] = 0x00000001u;                                  // CursorCaps
     w[7] = 0x001BBEF0u;                                  // DevCaps
-    w[8] = 0x00038EF2u;                                  // PrimitiveMiscCaps (no INDEPENDENTWRITEMASKS / MRT* bits: one RT)
+    // PrimitiveMiscCaps: | INDEPENDENTWRITEMASKS 0x4000 (COLORWRITEENABLE1..3), MRTINDEPENDENTBITDEPTHS
+    // 0x40000 (each RT its own format), MRTPOSTPIXELSHADERBLENDING 0x80000 (blend applies to every RT).
+    w[8] = 0x000FCEF2u;
     w[9] = 0x07732191u;                                  // RasterCaps (| ANISOTROPY 0x20000: P0.4)
     w[10] = 0x000000FFu;                                 // ZCmpCaps
     w[11] = 0x00003FFFu;                                 // SrcBlendCaps
@@ -1061,7 +1072,7 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     // ("Fixed function:1 Programmable:3.0", flags 0x140) and High in Graphics Rules.sgr.
     w[39] = 0x0000013Bu;                                 // VertexProcessingCaps
     w[40] = 8u;                                          // MaxActiveLights
-    w[41] = 0u;                                          // MaxUserClipPlanes: clip planes are not applied yet
+    w[41] = 6u;                                          // MaxUserClipPlanes: [[clip_distance]] x6 (ff_vertex and translated VS)
     w[42] = host_caps.MaxVertexBlendMatrices;            // MaxVertexBlendMatrices
     w[43] = 255u;                                        // MaxVertexBlendMatrixIndex
     w[44] = FloatToU32(64.0f);                           // MaxPointSize
@@ -1080,7 +1091,7 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[57] = 0u;                                          // AdapterOrdinalInGroup
     w[58] = 1u;                                          // NumberOfAdaptersInGroup
     w[59] = 0x000003FFu;                                 // DeclTypes
-    w[60] = 1u;                                          // NumSimultaneousRTs: no MRT yet
+    w[60] = 4u;                                          // NumSimultaneousRTs: MRT, 4 colour attachments
     w[61] = 0x03000300u;                                 // StretchRectFilterCaps
     w[62] = 1u;                                          // VS20Caps.Caps
     w[63] = 24u;                                         // VS20Caps.DynamicFlowControlDepth

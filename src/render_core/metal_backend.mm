@@ -44,6 +44,7 @@ struct GpuDepthStencil {
 
 struct GpuRenderTarget {
     id<MTLTexture> color = nil;
+    GpuTextureFormat format = GpuTextureFormat::BGRA8;
     uint64_t own_ds = 0;          // depth-stencil used when a draw / clear names none
     id<MTLBuffer> readback = nil; // colour then depth, CPU-visible (ReadRenderTarget)
     uint32_t width = 0, height = 0;
@@ -102,7 +103,8 @@ std::string Serialize(const TranslatedShader& s, size_t tokens) {
     o << kMagic << ' ' << kFormat << ' ' << D3D9ShaderTranslator::kTranslatorVersion << '\n'
       << "hash " << std::hex << s.source_hash << std::dec << " tokens " << tokens << '\n'
       << "stage " << static_cast<int>(s.stage) << " version " << std::hex << s.version << " samplers " << s.sampler_mask
-      << " cube " << s.sampler_cube_mask << " volume " << s.sampler_volume_mask << " texcoords " << s.texcoord_mask << std::dec << " consts " << s.float_const_count << " depth " << (s.writes_depth ? 1 : 0) << '\n'
+      << " cube " << s.sampler_cube_mask << " volume " << s.sampler_volume_mask << " texcoords " << s.texcoord_mask << std::dec << " consts " << s.float_const_count << " depth " << (s.writes_depth ? 1 : 0)
+      << " colors " << s.color_out_mask << '\n'
       << "profile " << s.profile << '\n'
       << "entry " << s.entry_name << '\n'
       << "inputs " << s.inputs.size();
@@ -127,16 +129,18 @@ bool Deserialize(const std::string& data, uint64_t hash, size_t tokens, Translat
     TranslatedShader s;
     size_t ntok = 0;
     int stage = 0, depth = 0;
+    uint32_t colors = 0;
     in >> key >> std::hex >> s.source_hash >> std::dec;
     if (key != "hash") return false;
     in >> key >> ntok;
     if (key != "tokens" || s.source_hash != hash || ntok != tokens) return false;
     in >> key >> stage >> key >> std::hex >> s.version >> key >> s.sampler_mask >> key >> s.sampler_cube_mask >> key
        >> s.sampler_volume_mask >> key >> s.texcoord_mask >> std::dec >> key
-       >> s.float_const_count >> key >> depth;
-    if (!in || stage < 1 || stage > 2) return false;
+       >> s.float_const_count >> key >> depth >> key >> colors;
+    if (!in || key != "colors" || stage < 1 || stage > 2 || colors > 0xFu) return false;
     s.stage = static_cast<ShaderStage>(stage);
     s.writes_depth = depth != 0;
+    s.color_out_mask = colors;
     in >> key >> s.profile >> key >> s.entry_name;
     size_t n = 0;
     in >> key >> n;
@@ -302,9 +306,11 @@ struct PipelineKey {
     uint32_t strides[kGpuMaxStreams] = {};
     uint32_t blend = 0;                           // 0 = off, else 1
     uint32_t blend_rgb = 0, blend_alpha = 0;      // src | dst << 8 | op << 16
-    uint32_t write_mask = 0;                      // D3DCOLORWRITEENABLE
-    uint32_t color_format = 0, depth_format = 0;  // MTLPixelFormat
+    uint32_t write_mask = 0;                      // D3DCOLORWRITEENABLE per render target (4 bits each, RT0 low)
+    uint32_t color_formats[kGpuMaxRenderTargets] = {}; // MTLPixelFormat per colour attachment (0 = none)
+    uint32_t depth_format = 0;                    // MTLPixelFormat
     uint32_t sample_count = 1;
+    uint32_t reserved = 0;                        // keeps the key a whole number of 64-bit words
 
     bool operator==(const PipelineKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
 };
@@ -327,6 +333,23 @@ struct PipelineKeyHash {
         return static_cast<size_t>(h);
     }
 };
+
+// Compile options of every translated D3D9 shader: IEEE-safe maths. The default (fast maths)
+// lets the compiler fuse mul + add into fma and reassociate, which moves the last bit of
+// positions: a mesh drawn again in a later pass with D3DCMP_EQUAL / LESSEQUAL z-fights where
+// D3D9 matched exactly (DXMT's d3d11.defuseFma, docs/dxmt-metal4-estudio.md A3).
+MTLCompileOptions* NewMslCompileOptions() {
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+    return opts;
+}
 
 struct MetalBackend::Impl {
     id<MTLDevice> device = nil;
@@ -359,11 +382,43 @@ struct MetalBackend::Impl {
     id<MTLBuffer> zero_stream = nil; // vertex shader inputs no element provides read 0
     std::unordered_map<uint64_t, id<MTLDepthStencilState>> depth_states; // DepthStencilKey -> state
     std::unordered_map<uint64_t, id<MTLSamplerState>> samplers; // SamplerKey -> state
-    id<MTLRenderPipelineState> clear_pipelines[2] = {nil, nil}; // [writes colour]
+    id<MTLFunction> clear_vs = nil, clear_fs = nil;
+    // Clear pipelines by colour format: MTLPixelFormat << 1 | writes colour.
+    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> clear_pipelines;
     id<MTLDepthStencilState> clear_depth_states[4] = {nil, nil, nil, nil}; // [writes depth | writes stencil << 1]
     id<MTLCommandBuffer> off_cmd = nil;
     id<MTLRenderCommandEncoder> off_encoder = nil;
-    uint64_t off_target = 0, off_ds = 0;
+    uint64_t off_targets[kGpuMaxRenderTargets] = {}; // colour attachments of the open pass
+    uint64_t off_ds = 0;
+
+    // ---- Queries. Occlusion counts with the pass's visibility result buffer: one block per
+    // command buffer (attached to every pass once an occlusion query exists), one 8-byte slot per
+    // (query, pass) it counted in. When the command buffer completes, its slots are added to their
+    // queries and the block is recycled.
+    struct QueryState {
+        std::atomic<uint64_t> samples{0};
+        std::atomic<uint32_t> pending{0}; // slots whose command buffer has not completed
+    };
+    struct GpuQuery {
+        GpuQueryType type = GpuQueryType::Event;
+        std::shared_ptr<QueryState> state = std::make_shared<QueryState>();
+        bool issued = false;     // EndQuery called since the last BeginQuery
+        uint64_t end_serial = 0; // command buffer EndQuery was recorded in
+    };
+    static constexpr NSUInteger kVisSlots = 4096; // 32 KB per command buffer with queries
+    std::unordered_map<uint64_t, GpuQuery> queries;
+    uint64_t active_occlusion = 0;
+    bool vis_enabled = false;      // an occlusion query was created: passes carry a visibility buffer
+    bool pass_has_vis = false;     // the open pass has one
+    bool counting = false;         // the open encoder is in MTLVisibilityResultModeCounting
+    id<MTLBuffer> vis_block = nil; // the open command buffer's block
+    NSUInteger vis_used = 0;
+    std::vector<std::pair<std::shared_ptr<QueryState>, NSUInteger>> vis_slots; // slot owners in vis_block
+    struct VisShared {
+        std::mutex mu;
+        std::vector<id<MTLBuffer>> free;
+    };
+    std::shared_ptr<VisShared> vis_shared = std::make_shared<VisShared>();
 
     // Resource hazards: a texture/buffer last used by command buffer `serial` is rewritten in
     // place only once that buffer completed; otherwise it is renamed (fresh storage, like
@@ -528,8 +583,80 @@ struct MetalBackend::Impl {
             [off_encoder endEncoding];
             off_encoder = nil;
         }
-        off_target = 0;
+        for (uint64_t& t : off_targets) t = 0;
         off_ds = 0;
+        pass_has_vis = false;
+        counting = false;
+    }
+
+    bool PassUses(uint64_t handle) const {
+        if (!handle) return false;
+        for (uint64_t t : off_targets) if (t == handle) return true;
+        return false;
+    }
+
+    // Serial EndQuery / an event records: the open command buffer, else the last one submitted.
+    uint64_t CurrentSerial() const { return cmd_serial ? cmd_serial : next_serial - 1u; }
+
+    // Starts counting the active occlusion query in the open encoder (a fresh slot).
+    void StartCounting() {
+        if (!off_encoder || !active_occlusion || counting) return;
+        auto it = queries.find(active_occlusion);
+        if (it == queries.end()) return;
+        if (!pass_has_vis) {
+            // A pass opened before the first occlusion query: the next draw opens one that has it.
+            EndOffscreenEncoder();
+            return;
+        }
+        if (vis_used >= kVisSlots) {
+            static bool logged = false;
+            if (!logged) { logged = true; std::cerr << "[macky-core] occlusion query: visibility slots exhausted in one command buffer\n"; }
+            return;
+        }
+        const NSUInteger off = vis_used++ * 8u;
+        std::memset(static_cast<uint8_t*>(vis_block.contents) + off, 0, 8);
+        it->second.state->pending.fetch_add(1);
+        vis_slots.emplace_back(it->second.state, off);
+        [off_encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:off];
+        counting = true;
+    }
+
+    void StopCounting() {
+        if (!off_encoder || !counting) return;
+        [off_encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        counting = false;
+    }
+
+    id<MTLBuffer> AcquireVisBlock() {
+        {
+            std::lock_guard<std::mutex> lock(vis_shared->mu);
+            if (!vis_shared->free.empty()) {
+                id<MTLBuffer> b = vis_shared->free.back();
+                vis_shared->free.pop_back();
+                return b;
+            }
+        }
+        return [device newBufferWithLength:kVisSlots * 8u options:MTLResourceStorageModeShared];
+    }
+
+    // Clear pipeline for colour format `fmt` (built once per format; the colour-less one is used
+    // for depth / stencil-only clears).
+    id<MTLRenderPipelineState> ClearPipeline(MTLPixelFormat fmt, bool writes_color) {
+        const uint32_t key = (static_cast<uint32_t>(fmt) << 1) | (writes_color ? 1u : 0u);
+        auto it = clear_pipelines.find(key);
+        if (it != clear_pipelines.end()) return it->second;
+        MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = clear_vs;
+        d.fragmentFunction = clear_fs;
+        d.colorAttachments[0].pixelFormat = fmt;
+        d.colorAttachments[0].writeMask = writes_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+        d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        NSError* error = nil;
+        id<MTLRenderPipelineState> p = [device newRenderPipelineStateWithDescriptor:d error:&error];
+        if (!p) std::cerr << "[macky-core] clear pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+        clear_pipelines[key] = p;
+        return p;
     }
 
     id<MTLCommandBuffer> OffscreenCommands() {
@@ -571,6 +698,26 @@ struct MetalBackend::Impl {
         const uint64_t serial = cmd_serial;
         std::shared_ptr<std::atomic<uint64_t>> done = completed;
         ring.Retire(off_cmd);
+        if (vis_block) {
+            // Before the serial handler: a query is ready only once its slots were added.
+            id<MTLBuffer> block = vis_block;
+            std::vector<std::pair<std::shared_ptr<QueryState>, NSUInteger>> slots;
+            slots.swap(vis_slots);
+            std::shared_ptr<VisShared> vs = vis_shared;
+            [off_cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+                const uint8_t* base = static_cast<const uint8_t*>(block.contents);
+                for (const auto& sl : slots) {
+                    uint64_t n = 0;
+                    std::memcpy(&n, base + sl.second, 8);
+                    sl.first->samples.fetch_add(n);
+                    sl.first->pending.fetch_sub(1);
+                }
+                std::lock_guard<std::mutex> lock(vs->mu);
+                if (vs->free.size() < 8) vs->free.push_back(block);
+            }];
+            vis_block = nil;
+            vis_used = 0;
+        }
         [off_cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
             uint64_t prev = done->load();
             while (prev < serial && !done->compare_exchange_weak(prev, serial)) {}
@@ -628,32 +775,57 @@ struct MetalBackend::Impl {
         ds.clear_depth = ds.clear_stencil = false;
     }
 
-    // Render pass on `handle` with depth-stencil `ds` (0 = the target's own), reusing the open
-    // one unless it targets something else or a load-action clear is pending.
+    // Render pass on `handle` with depth-stencil `ds` (0 = the target's own).
     id<MTLRenderCommandEncoder> BeginPass(uint64_t handle, uint64_t ds = 0) {
-        auto it = targets.find(handle);
-        if (it == targets.end()) return nil;
-        GpuRenderTarget& rt = it->second;
+        const uint64_t set[kGpuMaxRenderTargets] = {handle, 0, 0, 0};
+        return BeginPass(set, ds);
+    }
+
+    // Render pass on colour targets `handles` (MRT: [0] required, 0 = attachment unused; all the
+    // size of [0]) with depth-stencil `ds` (0 = [0]'s own), reusing the open one unless it uses
+    // other attachments or a load-action clear is pending.
+    id<MTLRenderCommandEncoder> BeginPass(const uint64_t (&handles)[kGpuMaxRenderTargets], uint64_t ds) {
+        GpuRenderTarget* rts[kGpuMaxRenderTargets] = {};
+        bool pending = false;
+        for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
+            if (!handles[i]) { if (i == 0) return nil; continue; }
+            auto it = targets.find(handles[i]);
+            if (it == targets.end()) return nil;
+            rts[i] = &it->second;
+            pending |= rts[i]->clear_color;
+        }
+        GpuRenderTarget& rt = *rts[0];
         const uint64_t dsh = PassDepthStencil(rt, ds);
         if (!dsh) return nil;
         GpuDepthStencil& dst = depth_stencils[dsh];
-        if (off_encoder && off_target == handle && off_ds == dsh && !rt.clear_color && !dst.clear_depth && !dst.clear_stencil) {
-            return off_encoder;
-        }
+        bool same = off_encoder && off_ds == dsh && !pending && !dst.clear_depth && !dst.clear_stencil;
+        for (uint32_t i = 0; same && i < kGpuMaxRenderTargets; ++i) same = off_targets[i] == handles[i];
+        if (same) return off_encoder;
         EndOffscreenEncoder();
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = rt.color;
-        pass.colorAttachments[0].loadAction = rt.clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
-        pass.colorAttachments[0].clearColor = rt.clear_rgba;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
+            if (!rts[i]) continue;
+            MTLRenderPassColorAttachmentDescriptor* ca = pass.colorAttachments[i];
+            ca.texture = rts[i]->color;
+            ca.loadAction = rts[i]->clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
+            ca.clearColor = rts[i]->clear_rgba;
+            ca.storeAction = MTLStoreActionStore;
+            rts[i]->clear_color = false;
+        }
         AttachDepthStencil(pass, dst);
         // A shared depth-stencil may be larger than the target: render over the target only.
         pass.renderTargetWidth = rt.width;
         pass.renderTargetHeight = rt.height;
-        rt.clear_color = false;
-        off_encoder = [OffscreenCommands() renderCommandEncoderWithDescriptor:pass];
-        off_target = handle;
+        id<MTLCommandBuffer> cmd = OffscreenCommands();
+        if (vis_enabled) {
+            if (!vis_block) vis_block = AcquireVisBlock();
+            pass.visibilityResultBuffer = vis_block;
+        }
+        off_encoder = [cmd renderCommandEncoderWithDescriptor:pass];
+        for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) off_targets[i] = handles[i];
         off_ds = dsh;
+        pass_has_vis = vis_block != nil && vis_enabled;
+        StartCounting(); // an occlusion query active across passes keeps counting in this one
         return off_encoder;
     }
 
@@ -680,16 +852,23 @@ struct MetalBackend::Impl {
     }
 
     // MSL function of a shader variant, compiled on first use (nil = failed, logged once).
-    id<MTLFunction> ShaderFunction(uint64_t handle, GpuShaderEntry& sh, uint32_t uint_mask, uint32_t sint_mask) {
-        const uint64_t vkey = static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16);
+    // Vertex: integer inputs (uint / sint masks). Pixel: `float_rt_mask` = colour outputs whose
+    // target is floating point (written unclamped, MACKY_RT<n>_FLOAT).
+    id<MTLFunction> ShaderFunction(uint64_t handle, GpuShaderEntry& sh, uint32_t uint_mask, uint32_t sint_mask,
+                                   uint32_t float_rt_mask = 0) {
+        const uint64_t vkey = static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16) |
+                              (static_cast<uint64_t>(float_rt_mask & 0xFu) << 32);
         auto it = sh.fns.find(vkey);
         if (it != sh.fns.end()) return it->second;
-        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        MTLCompileOptions* opts = NewMslCompileOptions();
         if (vkey) {
             NSMutableDictionary* macros = [NSMutableDictionary dictionary];
             for (uint32_t r = 0; r < 16; ++r) {
                 if (uint_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_UINT", r]] = @1;
                 if (sint_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_SINT", r]] = @1;
+            }
+            for (uint32_t n = 0; n < kGpuMaxRenderTargets; ++n) {
+                if (float_rt_mask & (1u << n)) macros[[NSString stringWithFormat:@"MACKY_RT%u_FLOAT", n]] = @1;
             }
             opts.preprocessorMacros = macros;
         }
@@ -1099,18 +1278,11 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
             impl_->device = nil;
             return false;
         }
+        impl_->clear_vs = clear_vs;
+        impl_->clear_fs = clear_fs;
+        // BGRA8 clear pipelines now (the common target); other formats on first use.
         for (int writes_color = 0; writes_color < 2; ++writes_color) {
-            MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
-            d.vertexFunction = clear_vs;
-            d.fragmentFunction = clear_fs;
-            d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-            d.colorAttachments[0].writeMask = writes_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
-            d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-            d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-            NSError* error = nil;
-            impl_->clear_pipelines[writes_color] = [impl_->device newRenderPipelineStateWithDescriptor:d error:&error];
-            if (!impl_->clear_pipelines[writes_color]) {
-                std::cerr << "[macky-core] clear pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+            if (!impl_->ClearPipeline(MTLPixelFormatBGRA8Unorm, writes_color != 0)) {
                 impl_->device = nil;
                 return false;
             }
@@ -1177,7 +1349,18 @@ void MetalBackend::Shutdown() {
         impl_->samplers.clear();
         impl_->ff_vertex_fns.clear();
         impl_->ff_fragment_fn = nil;
-        impl_->clear_pipelines[0] = impl_->clear_pipelines[1] = nil;
+        impl_->clear_pipelines.clear();
+        impl_->clear_vs = impl_->clear_fs = nil;
+        impl_->queries.clear();
+        impl_->active_occlusion = 0;
+        impl_->vis_enabled = false;
+        impl_->vis_block = nil;
+        impl_->vis_slots.clear();
+        impl_->vis_used = 0;
+        {
+            std::lock_guard<std::mutex> lock(impl_->vis_shared->mu);
+            impl_->vis_shared->free.clear();
+        }
         impl_->library = nil;
         impl_->textures.clear();
         impl_->fallback_white_tex = nil;
@@ -1327,6 +1510,23 @@ MTLPixelFormat ToMtlTextureFormat(GpuTextureFormat f) {
     }
 }
 
+MTLPixelFormat ToMtlTargetFormat(GpuTextureFormat f) {
+    switch (f) {
+        case GpuTextureFormat::BGRA8: return MTLPixelFormatBGRA8Unorm;
+        case GpuTextureFormat::R16F: return MTLPixelFormatR16Float;
+        case GpuTextureFormat::RG16F: return MTLPixelFormatRG16Float;
+        case GpuTextureFormat::RGBA16F: return MTLPixelFormatRGBA16Float;
+        case GpuTextureFormat::R32F: return MTLPixelFormatR32Float;
+        case GpuTextureFormat::RGB10A2: return MTLPixelFormatBGR10A2Unorm; // = D3DFMT_A2R10G10B10 bits
+        default: return MTLPixelFormatInvalid;
+    }
+}
+
+bool IsTargetOnly(GpuTextureFormat f) {
+    return f == GpuTextureFormat::R16F || f == GpuTextureFormat::RG16F || f == GpuTextureFormat::RGBA16F ||
+           f == GpuTextureFormat::R32F || f == GpuTextureFormat::RGB10A2;
+}
+
 bool IsBC(GpuTextureFormat f) {
     return f == GpuTextureFormat::BC1 || f == GpuTextureFormat::BC2 || f == GpuTextureFormat::BC3;
 }
@@ -1412,6 +1612,10 @@ struct FFVertexUniformsCpu {
     float point[4];       // size, min, max, scale enable
     float point_scale[4]; // A, B, C, viewport height
     float world_view[16];
+    float fog[4];          // start, end, density, -
+    uint32_t fog_mode[4];  // enable, table mode, vertex mode, range fog
+    float clip[6][4];      // object space
+    uint32_t clip_enable[4];
 };
 
 struct FFLightCpu {
@@ -1442,6 +1646,9 @@ struct FFFragmentUniformsCpu {
     float tfactor[4];
     uint32_t alpha_test[4];
     uint32_t misc[4]; // specular add, point sprite
+    float fog_color[4];
+    float fog_params[4];   // start, end, density, -
+    uint32_t fog_mode[4];  // enable, table mode, w-fog, -
 };
 
 struct ClearUniformsCpu {
@@ -1449,8 +1656,8 @@ struct ClearUniformsCpu {
     float depth[4];
 };
 
-static_assert(sizeof(FFVertexUniformsCpu) == 208, "FFVertexUniforms layout");
-static_assert(sizeof(FFFragmentUniformsCpu) == 240, "FFFragmentUniforms layout");
+static_assert(sizeof(FFVertexUniformsCpu) == 352, "FFVertexUniforms layout");
+static_assert(sizeof(FFFragmentUniformsCpu) == 288, "FFFragmentUniforms layout");
 static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
 
 // ff_vertex function constants past the attribute slots (basic.metal).
@@ -1515,7 +1722,7 @@ uint64_t MetalBackend::CreateTexture(const GpuTextureDesc& in) {
     GpuTextureDesc d = in;
     if (d.type == GpuTextureType::Cube) d.height = d.width;
     if (d.type != GpuTextureType::Volume) d.depth = 1;
-    if (d.height == 0 || d.depth == 0) return 0;
+    if (d.height == 0 || d.depth == 0 || IsTargetOnly(d.format)) return 0;
     if (IsBC(d.format)) {
         if (!SupportsBCTextures()) return 0;
         d.autogen_mipmaps = false; // not renderable: GenerateMipmaps cannot fill the chain
@@ -1644,33 +1851,56 @@ void MetalBackend::DestroyBuffer(uint64_t handle) {
     impl_->last_use.erase(handle);
 }
 
-uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height) {
+uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height, GpuTextureFormat format) {
     if (!impl_ || !impl_->device || width == 0 || height == 0) return 0;
+    const MTLPixelFormat pf = ToMtlTargetFormat(format);
+    if (pf == MTLPixelFormatInvalid) return 0;
     @autoreleasepool {
-        MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
                                                                                       width:width
                                                                                      height:height
                                                                                   mipmapped:NO];
-        cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        // R16F / G16R16F / R32F sample their missing channels as 1 in D3D9 (Metal: 0, 0, 1):
+        // they are sampled through a swizzled view, which needs PixelFormatView.
+        const bool swizzled = format == GpuTextureFormat::R16F || format == GpuTextureFormat::RG16F || format == GpuTextureFormat::R32F;
+        cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (swizzled ? MTLTextureUsagePixelFormatView : 0);
         cd.storageMode = MTLStorageModePrivate;
         GpuRenderTarget rt;
         rt.color = [impl_->device newTextureWithDescriptor:cd];
         if (!rt.color) return 0;
+        rt.format = format;
         rt.own_ds = impl_->NewDepthStencil(width, height);
         if (!rt.own_ds) return 0;
         rt.width = width;
         rt.height = height;
+        id<MTLTexture> sampled = rt.color;
+        if (swizzled) {
+            const MTLTextureSwizzle g = format == GpuTextureFormat::RG16F ? MTLTextureSwizzleGreen : MTLTextureSwizzleOne;
+            sampled = [rt.color newTextureViewWithPixelFormat:pf
+                                                  textureType:MTLTextureType2D
+                                                       levels:NSMakeRange(0, 1)
+                                                       slices:NSMakeRange(0, 1)
+                                                      swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, g, MTLTextureSwizzleOne,
+                                                                                            MTLTextureSwizzleOne)];
+            if (!sampled) return 0;
+        }
         const uint64_t handle = impl_->NewHandle();
-        impl_->textures[handle] = rt.color; // render-to-texture: sampled through the same handle
-        impl_->tex_formats[handle] = GpuTextureFormat::BGRA8;
+        impl_->textures[handle] = sampled; // render-to-texture: sampled through the same handle
+        impl_->tex_formats[handle] = format;
         impl_->targets[handle] = rt;
         return handle;
     }
 }
 
+GpuTextureFormat MetalBackend::RenderTargetFormat(uint64_t handle) const {
+    if (!impl_) return GpuTextureFormat::BGRA8;
+    auto it = impl_->targets.find(handle);
+    return it == impl_->targets.end() ? GpuTextureFormat::BGRA8 : it->second.format;
+}
+
 void MetalBackend::DestroyRenderTarget(uint64_t handle) {
     if (!impl_) return;
-    if (impl_->off_target == handle) impl_->EndOffscreenEncoder();
+    if (impl_->PassUses(handle)) impl_->EndOffscreenEncoder();
     auto it = impl_->targets.find(handle);
     if (it != impl_->targets.end()) impl_->depth_stencils.erase(it->second.own_ds);
     impl_->targets.erase(handle);
@@ -1721,16 +1951,21 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
     @autoreleasepool {
         if (full && (ds_fits || !(flags & 6u))) {
             // Whole target: a load-action clear on the next pass (no draw, no extra bandwidth).
-            if (impl_->off_target == handle || impl_->off_ds == dsh) impl_->EndOffscreenEncoder();
+            if (impl_->PassUses(handle) || impl_->off_ds == dsh) impl_->EndOffscreenEncoder();
             if (flags & 1u) { rt.clear_color = true; rt.clear_rgba = MTLClearColorMake(c.r, c.g, c.b, c.a); }
             if (flags & 2u) { ds.clear_depth = true; ds.clear_z = zc; }
             if (flags & 4u) { ds.clear_stencil = true; ds.clear_s = sc; }
             return;
         }
+        id<MTLRenderPipelineState> clear = impl_->ClearPipeline(rt.color.pixelFormat, (flags & 1u) != 0);
+        if (!clear) return;
         id<MTLRenderCommandEncoder> enc = impl_->BeginPass(handle, dsh);
         if (!enc) return;
         impl_->MarkUse(handle);
-        [enc setRenderPipelineState:impl_->clear_pipelines[(flags & 1u) ? 1 : 0]];
+        // D3D9 Clear is not a draw: an active occlusion query does not count its pixels.
+        const bool was_counting = impl_->counting;
+        impl_->StopCounting();
+        [enc setRenderPipelineState:clear];
         [enc setDepthStencilState:impl_->clear_depth_states[((flags & 2u) ? 1 : 0) | ((flags & 4u) ? 2 : 0)]];
         [enc setStencilReferenceValue:sc];
         [enc setCullMode:MTLCullModeNone];
@@ -1749,6 +1984,7 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
         [enc setScissorRect:(MTLScissorRect){0, 0, rt.width, rt.height}];
+        if (was_counting) impl_->StartCounting();
     }
 }
 
@@ -1858,13 +2094,31 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
 
     const GpuVertexAttribute& pos = d.attrs[kGpuAttrPosition];
     if (!vsh && pos.format == GpuVertexFormat::Invalid) return false;
+
+    // ---- Colour targets: RT0 plus the bound MRT slots (same size as RT0).
+    uint64_t rt_handles[kGpuMaxRenderTargets] = {d.target, 0, 0, 0};
+    const GpuRenderTarget* rts[kGpuMaxRenderTargets] = {&tit->second, nullptr, nullptr, nullptr};
+    for (uint32_t i = 1; i < kGpuMaxRenderTargets; ++i) {
+        const uint64_t h = d.extra_targets[i - 1];
+        if (!h) continue;
+        auto it = m.targets.find(h);
+        if (it == m.targets.end() || it->second.width != tit->second.width || it->second.height != tit->second.height) return false;
+        if (h == d.target) return false;
+        rt_handles[i] = h;
+        rts[i] = &it->second;
+    }
+    auto bound = [&rt_handles](uint64_t tex) {
+        if (!tex) return false;
+        for (uint64_t h : rt_handles) if (h == tex) return true;
+        return false;
+    };
     const uint32_t stage_count = psh ? 0u : std::min<uint32_t>(d.stage_count, kGpuMaxStages);
     for (uint32_t s = 0; s < stage_count; ++s) {
-        if (d.stages[s].texture == d.target) return false; // sampling the target being drawn: feedback loop
+        if (bound(d.stages[s].texture)) return false; // sampling a target being drawn: feedback loop
     }
     const uint32_t sampler_mask = psh ? psh->info.sampler_mask : 0u;
     for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
-        if ((sampler_mask & (1u << s)) && d.samplers[s].texture == d.target) return false;
+        if ((sampler_mask & (1u << s)) && bound(d.samplers[s].texture)) return false;
     }
 
     @autoreleasepool {
@@ -1945,9 +2199,18 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             key.blend_rgb = src | (dst << 8) | (d.blend_op << 16);
             key.blend_alpha = src_a | (dst_a << 8) | (op_a << 16);
         }
+        // Colour attachments: each bound target's format. RT1..3 are written only by a pixel
+        // shader that writes oC1..oC3 (the fixed-function stage and unwritten outputs leave them
+        // untouched: write mask 0). float_rt_mask: outputs the shader writes unclamped.
+        const uint32_t color_out = psh ? psh->info.color_out_mask : 1u;
+        uint32_t float_rt_mask = 0;
         key.write_mask = d.write_mask & 0xFu;
-        // Every offscreen pass: BGRA8 colour + Depth32Float_Stencil8, one sample.
-        key.color_format = static_cast<uint32_t>(MTLPixelFormatBGRA8Unorm);
+        for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
+            if (!rts[i]) continue;
+            key.color_formats[i] = static_cast<uint32_t>(rts[i]->color.pixelFormat);
+            if (i > 0 && (color_out & (1u << i))) key.write_mask |= (d.extra_write_masks[i - 1] & 0xFu) << (i * 4u);
+            if (IsFloatTargetFormat(rts[i]->format) && (color_out & (1u << i))) float_rt_mask |= 1u << i;
+        }
         key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
         key.sample_count = 1;
 
@@ -2014,7 +2277,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     m.ff_vertex_fns[bits] = vfn;
                 }
             }
-            id<MTLFunction> ffn = psh ? m.ShaderFunction(d.pixel_shader, *psh, 0, 0) : m.ff_fragment_fn;
+            id<MTLFunction> ffn = psh ? m.ShaderFunction(d.pixel_shader, *psh, 0, 0, float_rt_mask) : m.ff_fragment_fn;
             if (!ffn) { m.failed_pipelines.insert(key); return false; }
             MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
             pd.vertexFunction = vfn;
@@ -2025,17 +2288,22 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             pd.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
             pd.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
             pd.rasterSampleCount = key.sample_count;
-            MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
-            ca.pixelFormat = static_cast<MTLPixelFormat>(key.color_format);
-            ca.writeMask = ToMtlWriteMask(d.write_mask);
-            ca.blendingEnabled = d.blend ? YES : NO;
-            if (d.blend) {
-                ca.sourceRGBBlendFactor = ToMtlBlend(src);
-                ca.destinationRGBBlendFactor = ToMtlBlend(dst);
-                ca.rgbBlendOperation = ToMtlBlendOp(d.blend_op);
-                ca.sourceAlphaBlendFactor = ToMtlBlend(src_a);
-                ca.destinationAlphaBlendFactor = ToMtlBlend(dst_a);
-                ca.alphaBlendOperation = ToMtlBlendOp(op_a);
+            for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
+                if (!key.color_formats[i]) continue;
+                MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
+                ca.pixelFormat = static_cast<MTLPixelFormat>(key.color_formats[i]);
+                const uint32_t mask = (key.write_mask >> (i * 4u)) & 0xFu;
+                ca.writeMask = ToMtlWriteMask(mask);
+                // D3D9 has one blend state for every render target (D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING).
+                ca.blendingEnabled = (d.blend && mask) ? YES : NO;
+                if (d.blend && mask) {
+                    ca.sourceRGBBlendFactor = ToMtlBlend(src);
+                    ca.destinationRGBBlendFactor = ToMtlBlend(dst);
+                    ca.rgbBlendOperation = ToMtlBlendOp(d.blend_op);
+                    ca.sourceAlphaBlendFactor = ToMtlBlend(src_a);
+                    ca.destinationAlphaBlendFactor = ToMtlBlend(dst_a);
+                    ca.alphaBlendOperation = ToMtlBlendOp(op_a);
+                }
             }
             NSError* error = nil;
             id<MTLBinaryArchive> archive = m.Archive();
@@ -2125,9 +2393,9 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             std::memset(m.zero_stream.contents, 0, 16);
         }
 
-        id<MTLRenderCommandEncoder> enc = m.BeginPass(d.target, d.depth_stencil);
+        id<MTLRenderCommandEncoder> enc = m.BeginPass(rt_handles, d.depth_stencil);
         if (!enc) return false;
-        m.MarkUse(d.target);
+        for (uint64_t h : rt_handles) m.MarkUse(h);
 
         for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
             if (!stream_used[s]) continue;
@@ -2183,6 +2451,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             [enc setVertexBuffer:cbuf offset:coff atIndex:kMslVsConstBuffer];
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.vs_int, d.vs_bool);
+            misc.clip_enable[0] = d.clip_plane_enable & 0x3Fu;
+            std::memcpy(misc.clip_planes, d.clip_planes, sizeof(misc.clip_planes)); // clip space, as given
             [enc setVertexBytes:&misc length:sizeof(misc) atIndex:kMslVsMiscBuffer];
         } else {
             FFVertexUniformsCpu vu{};
@@ -2197,6 +2467,20 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             vu.point_scale[0] = d.point_scale_a; vu.point_scale[1] = d.point_scale_b; vu.point_scale[2] = d.point_scale_c;
             vu.point_scale[3] = static_cast<float>(vh);
             Mul4(d.world, d.view, vu.world_view);
+            vu.fog[0] = d.fog_start; vu.fog[1] = d.fog_end; vu.fog[2] = d.fog_density;
+            vu.fog_mode[0] = d.fog_enable ? 1u : 0u;
+            vu.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
+            vu.fog_mode[2] = d.fog_vertex_mode <= 3u ? d.fog_vertex_mode : 0u;
+            vu.fog_mode[3] = d.fog_range ? 1u : 0u;
+            // World-space planes to object space: dot(P, v * W) = dot(W * P, v) (row vectors).
+            vu.clip_enable[0] = d.clip_plane_enable & 0x3Fu;
+            for (uint32_t p = 0; p < kGpuMaxClipPlanes; ++p) {
+                for (int r = 0; r < 4; ++r) {
+                    const float* w = &d.world[r * 4];
+                    vu.clip[p][r] = w[0] * d.clip_planes[p][0] + w[1] * d.clip_planes[p][1] + w[2] * d.clip_planes[p][2] +
+                                    w[3] * d.clip_planes[p][3];
+                }
+            }
             [enc setVertexBytes:&vu length:sizeof(vu) atIndex:20];
             if (lit) {
                 id<MTLBuffer> lbuf = nil;
@@ -2257,6 +2541,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             misc.alpha_test[0] = d.alpha_test ? 1u : 0u;
             misc.alpha_test[1] = d.alpha_func;
             misc.alpha_test[2] = d.alpha_ref & 0xFFu;
+            StoreRgba(misc.fog_color, d.fog_color);
+            misc.fog_params[0] = d.fog_start; misc.fog_params[1] = d.fog_end; misc.fog_params[2] = d.fog_density;
+            misc.fog_mode[0] = d.fog_enable ? 1u : 0u;
+            misc.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
+            misc.fog_mode[2] = d.fog_wfog ? 1u : 0u;
             [enc setFragmentBytes:&misc length:sizeof(misc) atIndex:kMslPsMiscBuffer];
             for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                 if (!(sampler_mask & (1u << s))) continue;
@@ -2287,6 +2576,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             fu.alpha_test[3] = stage_count;
             fu.misc[0] = d.specular_enabled ? 1u : 0u;
             fu.misc[1] = (d.primitive == GpuPrimitive::Points && d.point_sprite_enable) ? 1u : 0u;
+            StoreRgba(fu.fog_color, d.fog_color);
+            fu.fog_params[0] = d.fog_start; fu.fog_params[1] = d.fog_end; fu.fog_params[2] = d.fog_density;
+            fu.fog_mode[0] = d.fog_enable ? 1u : 0u;
+            fu.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
+            fu.fog_mode[2] = d.fog_wfog ? 1u : 0u;
             [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:20];
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
@@ -2314,6 +2608,74 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     return true;
 }
 
+namespace {
+
+float HalfToFloat(uint16_t h) {
+    __fp16 v;
+    std::memcpy(&v, &h, 2);
+    return static_cast<float>(v);
+}
+
+uint16_t FloatToHalf(float f) {
+    const __fp16 v = static_cast<__fp16>(f);
+    uint16_t h;
+    std::memcpy(&h, &v, 2);
+    return h;
+}
+
+uint32_t Unorm8(float v) {
+    if (!(v > 0.0f)) return 0u; // NaN too
+    return v >= 1.0f ? 255u : static_cast<uint32_t>(v * 255.0f + 0.5f);
+}
+
+// One pixel of a target format -> 0xAARRGGBB (clamped; missing channels 1, as D3D9 reads them).
+uint32_t PixelToArgb(GpuTextureFormat f, const uint8_t* p) {
+    float r = 1, g = 1, b = 1, a = 1;
+    switch (f) {
+        case GpuTextureFormat::R16F: { uint16_t h; std::memcpy(&h, p, 2); r = HalfToFloat(h); break; }
+        case GpuTextureFormat::RG16F: {
+            uint16_t h[2]; std::memcpy(h, p, 4); r = HalfToFloat(h[0]); g = HalfToFloat(h[1]); break;
+        }
+        case GpuTextureFormat::RGBA16F: {
+            uint16_t h[4]; std::memcpy(h, p, 8);
+            r = HalfToFloat(h[0]); g = HalfToFloat(h[1]); b = HalfToFloat(h[2]); a = HalfToFloat(h[3]);
+            break;
+        }
+        case GpuTextureFormat::R32F: std::memcpy(&r, p, 4); break;
+        case GpuTextureFormat::RGB10A2: {
+            uint32_t v; std::memcpy(&v, p, 4); // D3DFMT_A2R10G10B10: B 0-9, G 10-19, R 20-29, A 30-31
+            b = (v & 0x3FFu) / 1023.0f; g = ((v >> 10) & 0x3FFu) / 1023.0f; r = ((v >> 20) & 0x3FFu) / 1023.0f;
+            a = (v >> 30) / 3.0f;
+            break;
+        }
+        default: { uint32_t v; std::memcpy(&v, p, 4); return v; }
+    }
+    return (Unorm8(a) << 24) | (Unorm8(r) << 16) | (Unorm8(g) << 8) | Unorm8(b);
+}
+
+void ArgbToPixel(GpuTextureFormat f, uint32_t argb, uint8_t* p) {
+    const Rgba c = Unpack(argb);
+    switch (f) {
+        case GpuTextureFormat::R16F: { const uint16_t h = FloatToHalf(c.r); std::memcpy(p, &h, 2); break; }
+        case GpuTextureFormat::RG16F: { const uint16_t h[2] = {FloatToHalf(c.r), FloatToHalf(c.g)}; std::memcpy(p, h, 4); break; }
+        case GpuTextureFormat::RGBA16F: {
+            const uint16_t h[4] = {FloatToHalf(c.r), FloatToHalf(c.g), FloatToHalf(c.b), FloatToHalf(c.a)};
+            std::memcpy(p, h, 8);
+            break;
+        }
+        case GpuTextureFormat::R32F: std::memcpy(p, &c.r, 4); break;
+        case GpuTextureFormat::RGB10A2: {
+            const auto q = [](float v, float m) { return static_cast<uint32_t>(std::clamp(v, 0.0f, 1.0f) * m + 0.5f); };
+            const uint32_t v = q(c.b, 1023.0f) | (q(c.g, 1023.0f) << 10) | (q(c.r, 1023.0f) << 20) | (q(c.a, 3.0f) << 30);
+            std::memcpy(p, &v, 4);
+            break;
+        }
+        default: std::memcpy(p, &argb, 4); break;
+    }
+}
+
+} // namespace
+
 bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth, uint64_t depth_stencil) {
     if (!impl_ || !impl_->device || !argb) return false;
     auto it = impl_->targets.find(handle);
@@ -2325,23 +2687,55 @@ bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* dept
         m.ResolvePending(handle);
         if (depth) m.ResolveDepthStencil(dsh);
         GpuRenderTarget& rt = m.targets[handle];
-        const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u;
-        if (!rt.readback) rt.readback = [m.device newBufferWithLength:plane * 2u options:MTLResourceStorageModeShared];
+        const uint32_t bpp = TargetBytesPerPixel(rt.format);
+        const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u, color_bytes = w * h * bpp;
+        const NSUInteger depth_off = (color_bytes + 255u) & ~NSUInteger{255u};
+        if (!rt.readback || rt.readback.length < depth_off + plane)
+            rt.readback = [m.device newBufferWithLength:depth_off + plane options:MTLResourceStorageModeShared];
         if (!rt.readback) return false;
         id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
         [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                     toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * 4u destinationBytesPerImage:plane];
+                     toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
         if (depth) {
             [blit copyFromTexture:m.depth_stencils[dsh].texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                        sourceSize:MTLSizeMake(w, h, 1)
-                         toBuffer:rt.readback destinationOffset:plane destinationBytesPerRow:w * 4u destinationBytesPerImage:plane
+                         toBuffer:rt.readback destinationOffset:depth_off destinationBytesPerRow:w * 4u destinationBytesPerImage:plane
                           options:MTLBlitOptionDepthFromDepthStencil];
         }
         [blit endEncoding];
         m.Commit(true);
-        // BGRA8 bytes read as little-endian uint32 are 0xAARRGGBB.
-        std::memcpy(argb, rt.readback.contents, plane);
-        if (depth) std::memcpy(depth, static_cast<const uint8_t*>(rt.readback.contents) + plane, plane);
+        const uint8_t* src = static_cast<const uint8_t*>(rt.readback.contents);
+        if (rt.format == GpuTextureFormat::BGRA8) {
+            // BGRA8 bytes read as little-endian uint32 are 0xAARRGGBB.
+            std::memcpy(argb, src, plane);
+        } else {
+            for (NSUInteger i = 0; i < w * h; ++i) argb[i] = PixelToArgb(rt.format, src + i * bpp);
+        }
+        if (depth) std::memcpy(depth, src + depth_off, plane);
+    }
+    return true;
+}
+
+bool MetalBackend::ReadRenderTargetRaw(uint64_t handle, void* out, size_t bytes) {
+    if (!impl_ || !impl_->device || !out) return false;
+    auto it = impl_->targets.find(handle);
+    if (it == impl_->targets.end()) return false;
+    @autoreleasepool {
+        Impl& m = *impl_;
+        m.ResolvePending(handle);
+        GpuRenderTarget& rt = it->second;
+        const uint32_t bpp = TargetBytesPerPixel(rt.format);
+        const NSUInteger w = rt.width, h = rt.height, color_bytes = w * h * bpp;
+        if (bytes < color_bytes) return false;
+        if (!rt.readback || rt.readback.length < color_bytes)
+            rt.readback = [m.device newBufferWithLength:color_bytes + w * h * 4u + 256u options:MTLResourceStorageModeShared];
+        if (!rt.readback) return false;
+        id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+        [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                     toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
+        [blit endEncoding];
+        m.Commit(true);
+        std::memcpy(out, rt.readback.contents, color_bytes);
     }
     return true;
 }
@@ -2363,13 +2757,20 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
             m.ResolveDepthStencil(dsh);
         }
         m.ResolvePending(handle);
-        const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u;
+        const uint32_t bpp = TargetBytesPerPixel(rt.format);
+        const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u, color_bytes = w * h * bpp;
         id<MTLBuffer> cbuf = nil, dbuf = nil;
         NSUInteger coff = 0, doff = 0;
-        if (!m.Transient(argb, plane, &cbuf, &coff)) return false;
+        if (rt.format == GpuTextureFormat::BGRA8) {
+            if (!m.Transient(argb, plane, &cbuf, &coff)) return false;
+        } else {
+            uint8_t* dst = static_cast<uint8_t*>(m.Upload(color_bytes, &cbuf, &coff));
+            if (!dst) return false;
+            for (NSUInteger i = 0; i < w * h; ++i) ArgbToPixel(rt.format, argb[i], dst + i * bpp);
+        }
         if (depth && !m.Transient(depth, plane, &dbuf, &doff)) return false;
         id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
-        [blit copyFromBuffer:cbuf sourceOffset:coff sourceBytesPerRow:w * 4u sourceBytesPerImage:plane sourceSize:MTLSizeMake(w, h, 1)
+        [blit copyFromBuffer:cbuf sourceOffset:coff sourceBytesPerRow:w * bpp sourceBytesPerImage:color_bytes sourceSize:MTLSizeMake(w, h, 1)
                    toTexture:rt.color destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         if (depth) {
             [blit copyFromBuffer:dbuf sourceOffset:doff sourceBytesPerRow:w * 4u sourceBytesPerImage:plane sourceSize:MTLSizeMake(w, h, 1)
@@ -2378,6 +2779,86 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
         }
         [blit endEncoding];
         m.MarkUse(handle);
+    }
+    return true;
+}
+
+// ---- Queries ---------------------------------------------------------------------------------
+
+uint64_t MetalBackend::CreateQuery(GpuQueryType type) {
+    if (!impl_ || !impl_->device) return 0;
+    Impl& m = *impl_;
+    const uint64_t handle = m.NewHandle();
+    Impl::GpuQuery q;
+    q.type = type;
+    m.queries.emplace(handle, std::move(q));
+    if (type == GpuQueryType::Occlusion) m.vis_enabled = true; // passes opened from now on can count
+    return handle;
+}
+
+void MetalBackend::DestroyQuery(uint64_t handle) {
+    if (!impl_) return;
+    Impl& m = *impl_;
+    if (m.active_occlusion == handle) {
+        m.StopCounting();
+        m.active_occlusion = 0;
+    }
+    m.queries.erase(handle); // slots still in flight keep their QueryState alive
+}
+
+void MetalBackend::BeginQuery(uint64_t handle) {
+    if (!impl_ || !impl_->device) return;
+    Impl& m = *impl_;
+    auto it = m.queries.find(handle);
+    if (it == m.queries.end() || it->second.type != GpuQueryType::Occlusion) return;
+    @autoreleasepool {
+        if (m.active_occlusion && m.active_occlusion != handle) EndQuery(m.active_occlusion);
+        m.StopCounting();
+        // A new Issue(BEGIN) discards the previous result: fresh counters (old slots in flight
+        // still add to the old state, which nobody reads any more).
+        it->second.state = std::make_shared<Impl::QueryState>();
+        it->second.issued = false;
+        m.active_occlusion = handle;
+        m.StartCounting();
+    }
+}
+
+void MetalBackend::EndQuery(uint64_t handle) {
+    if (!impl_ || !impl_->device) return;
+    Impl& m = *impl_;
+    auto it = m.queries.find(handle);
+    if (it == m.queries.end()) return;
+    if (it->second.type == GpuQueryType::Occlusion) {
+        if (m.active_occlusion != handle) return; // END without BEGIN: nothing counted
+        m.StopCounting();
+        m.active_occlusion = 0;
+    }
+    it->second.end_serial = m.CurrentSerial();
+    it->second.issued = true;
+}
+
+bool MetalBackend::GetQueryResult(uint64_t handle, uint64_t* value) {
+    if (value) *value = 0;
+    if (!impl_ || !impl_->device) return true;
+    Impl& m = *impl_;
+    auto it = m.queries.find(handle);
+    if (it == m.queries.end() || !it->second.issued) return true;
+    const Impl::GpuQuery& q = it->second;
+    if (q.end_serial > m.completed->load()) {
+        // Still in the open command buffer: submit it, or the GPU never gets there (a game that
+        // spins on GetData without D3DGETDATA_FLUSH would hang).
+        if (q.end_serial == m.cmd_serial) {
+            @autoreleasepool {
+                m.Commit(false);
+            }
+        }
+        return false;
+    }
+    if (q.type == GpuQueryType::Occlusion) {
+        if (q.state->pending.load() != 0) return false; // completion handler not run yet
+        if (value) *value = q.state->samples.load();
+    } else if (value) {
+        *value = 1;
     }
     return true;
 }

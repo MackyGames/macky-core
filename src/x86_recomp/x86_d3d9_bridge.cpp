@@ -313,6 +313,7 @@ struct Bridge {
     std::unordered_map<uint32_t, GpuTarget> gpu_targets; // render target surface
     std::unordered_map<uint32_t, GpuDepth> gpu_depths;   // depth-stencil surface, shared by every target drawn with it
     std::unordered_map<uint32_t, GpuShader> gpu_shaders; // vertex / pixel shader object
+    std::unordered_map<uint32_t, uint64_t> gpu_queries;  // EVENT / OCCLUSION query object -> backend query
     std::unordered_set<uint32_t> cpu_frame_targets;      // fell back this frame: CPU until Present
     uint64_t gpu_draws = 0, cpu_draws = 0, gpu_fallbacks = 0;
     // P0.5: per-frame counts by reason (reset in PresentFrame) and draws nothing drew at all.
@@ -337,6 +338,7 @@ struct Bridge {
         if (auto it = gpu_targets.find(obj); it != gpu_targets.end()) { gpu->DestroyRenderTarget(it->second.handle); gpu_targets.erase(it); }
         if (auto it = gpu_depths.find(obj); it != gpu_depths.end()) { gpu->DestroyDepthStencil(it->second.handle); gpu_depths.erase(it); }
         gpu_shaders.erase(obj); // the backend keeps the compiled bytecode (shared by identical shaders)
+        if (auto it = gpu_queries.find(obj); it != gpu_queries.end()) { gpu->DestroyQuery(it->second); gpu_queries.erase(it); }
         cpu_frame_targets.erase(obj);
     }
 
@@ -962,16 +964,52 @@ uint32_t QueryDataSize(uint32_t type) {
     }
 }
 
+// Backend query of an EVENT (8) / OCCLUSION (9) query object, created on its first Issue.
+// 0 = no Metal backend (reference rasterizer device) or another type: answered as before.
+uint64_t GpuQueryFor(Bridge& b, uint32_t obj, const Res& r, bool create) {
+    if (!b.gpu || (r.query_type != 8 && r.query_type != 9)) return 0;
+    auto it = b.gpu_queries.find(obj);
+    if (it != b.gpu_queries.end()) return it->second;
+    if (!create) return 0;
+    const uint64_t h = b.gpu->CreateQuery(r.query_type == 9 ? GpuQueryType::Occlusion : GpuQueryType::Event);
+    if (h) b.gpu_queries.emplace(obj, h);
+    return h;
+}
+
 void BuildQueryVtable(const std::shared_ptr<Bridge>& b) {
     std::vector<Handler> s(8);
     FillSmallSlots(s, b);
     s[4] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { Res* r = b->Find(a[0]); return r ? r->query_type : 0u; });
     s[5] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { Res* r = b->Find(a[0]); return r ? QueryDataSize(r->query_type) : 0u; });
-    s[6] = Ret(2, kOk); // Issue(dwIssueFlags)
-    // 7: GetData(pData, dwSize, dwGetDataFlags): results are always ready.
+    // 6: Issue(dwIssueFlags): D3DISSUE_BEGIN (2) starts counting an occlusion query, D3DISSUE_END
+    // (1) stops it / marks an event. On Metal both are real (MetalBackend queries); draws that
+    // fall back to the reference rasterizer are not counted (open).
+    s[6] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        const uint64_t h = GpuQueryFor(*b, a[0], *r, true);
+        if (!h) return kOk;
+        if ((a[1] & 2u) && r->query_type == 9) b->gpu->BeginQuery(h);
+        if (a[1] & 1u) b->gpu->EndQuery(h);
+        return kOk;
+    });
+    // 7: GetData(pData, dwSize, dwGetDataFlags). EVENT / OCCLUSION on Metal: S_FALSE until the
+    // GPU finished the work before Issue(END), then TRUE / the visible sample count. Other types
+    // (and the reference rasterizer device) are always ready.
     s[7] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
         if (!r) return kInvalidCall;
+        if (const uint64_t h = GpuQueryFor(*b, a[0], *r, false)) {
+            uint64_t v = 0;
+            if (!b->gpu->GetQueryResult(h, &v)) return 1u; // S_FALSE
+            if (a[1] && a[2] >= 4) {
+                const uint32_t out = r->query_type == 8 ? 1u : static_cast<uint32_t>(std::min<uint64_t>(v, 0xFFFFFFFFu));
+                std::vector<uint8_t> bytes(a[2], 0);
+                std::memcpy(bytes.data(), &out, 4);
+                e.WriteGuestBytes(a[1], bytes.data(), bytes.size());
+            }
+            return kOk;
+        }
         if (a[1] && a[2]) {
             std::vector<uint8_t> out(a[2], 0);
             if (r->query_type == 8 && a[2] >= 4) out[0] = 1;                  // EVENT: TRUE
@@ -1424,10 +1462,31 @@ uint32_t RsOr(const DeviceState& d, uint32_t state, uint32_t def) {
     return d.render_states.Or(state, def);
 }
 
+// Metal format of a render target surface (its own format, or its texture's for a level):
+// A8R8G8B8 / X8R8G8B8 -> BGRA8, R16F, G16R16F, A16B16G16R16F, R32F, A2R10G10B10 (what
+// CheckDeviceFormat accepts as D3DUSAGE_RENDERTARGET). False: not a GPU render target format.
+bool GpuTargetFormat(uint32_t d3dfmt, GpuTextureFormat& out) {
+    switch (d3dfmt) {
+        case 21u: case 22u: out = GpuTextureFormat::BGRA8; return true;
+        case 111u: out = GpuTextureFormat::R16F; return true;
+        case 112u: out = GpuTextureFormat::RG16F; return true;
+        case 113u: out = GpuTextureFormat::RGBA16F; return true;
+        case 114u: out = GpuTextureFormat::R32F; return true;
+        case 35u: out = GpuTextureFormat::RGB10A2; return true;
+        default: return false;
+    }
+}
+
 // GPU target for a render target surface; created (with the CPU contents) on first use.
 Bridge::GpuTarget* GpuTargetFor(Bridge& b, uint32_t surface) {
     Res* r = b.Find(surface);
     if (!b.gpu || !r || !r->width || !r->height) return nullptr;
+    // The format a surface was created with (a texture level: its texture's). Format 0 is the
+    // implicit back buffer / a surface the bridge made itself: BGRA8 as always.
+    GpuTextureFormat fmt = GpuTextureFormat::BGRA8;
+    const SubRef fsr = SurfaceSub(b, surface);
+    const uint32_t d3dfmt = fsr.owner ? fsr.owner->format : r->format;
+    if (d3dfmt && !GpuTargetFormat(d3dfmt, fmt)) fmt = GpuTextureFormat::BGRA8;
     auto it = b.gpu_targets.find(surface);
     if (it != b.gpu_targets.end() && (it->second.w != r->width || it->second.h != r->height)) { // Reset resized it
         b.gpu->DestroyRenderTarget(it->second.handle);
@@ -1436,7 +1495,7 @@ Bridge::GpuTarget* GpuTargetFor(Bridge& b, uint32_t surface) {
     }
     if (it != b.gpu_targets.end()) return &it->second;
     Bridge::GpuTarget g;
-    g.handle = b.gpu->CreateRenderTarget(r->width, r->height);
+    g.handle = b.gpu->CreateRenderTarget(r->width, r->height, fmt);
     if (!g.handle) return nullptr;
     g.w = r->width;
     g.h = r->height;
@@ -1983,6 +2042,26 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     g.point_sprite_enable = RsOr(d, 156, 0) != 0;
     g.point_scale_enable = RsOr(d, 157, 0) != 0;
     g.point_scale_a = rs_f(158, 1.0f); g.point_scale_b = rs_f(159, 0.0f); g.point_scale_c = rs_f(160, 0.0f);
+
+    // ---- Fog. D3DRENDERSTATETYPE defaults: FOGENABLE FALSE, FOGCOLOR 0, FOGTABLEMODE /
+    // FOGVERTEXMODE D3DFOG_NONE, FOGSTART 0.0, FOGEND 1.0, FOGDENSITY 1.0, RANGEFOGENABLE FALSE.
+    // ps_3_0 does its own fog: the fixed-function blend is off for it.
+    const Res* ps_obj = d.ps ? b.Find(d.ps) : nullptr;
+    const bool ps30 = ps_obj && ps_obj->blob.size() >= 4 && ps_obj->blob[1] >= 3u; // version token 0xFFFF0300: major in byte 1
+    g.fog_enable = RsOr(d, 28, 0) != 0 && !ps30;    // D3DRS_FOGENABLE
+    g.fog_color = RsOr(d, 34, 0);                   // D3DRS_FOGCOLOR
+    g.fog_table_mode = RsOr(d, 35, 0);              // D3DRS_FOGTABLEMODE
+    g.fog_vertex_mode = RsOr(d, 140, 0);            // D3DRS_FOGVERTEXMODE
+    g.fog_range = RsOr(d, 48, 0) != 0;              // D3DRS_RANGEFOGENABLE
+    g.fog_start = rs_f(36, 0.0f); g.fog_end = rs_f(37, 1.0f); g.fog_density = rs_f(38, 1.0f);
+    // Table fog depth ("Eye-Relative vs. Z-based Depth", Direct3D 9): eye-relative w when the
+    // projection matrix is perspective (_34 != 0, D3DPRASTERCAPS_WFOG), else z (ZFOG).
+    g.fog_wfog = Transform(d, 3)[11] != 0.0f;
+
+    // ---- User clip planes (D3DRS_CLIPPLANEENABLE, SetClipPlane). D3DRS_CLIPPING FALSE turns
+    // clipping off altogether.
+    g.clip_plane_enable = RsOr(d, 136, 1) != 0 ? (RsOr(d, 152, 0) & 0x3Fu) : 0u;
+    for (uint32_t p = 0; p < kGpuMaxClipPlanes; ++p) std::memcpy(g.clip_planes[p], d.clip_planes[p].data(), 16);
     return nullptr;
 }
 
@@ -2031,6 +2110,17 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
             why = "depth stencil";
         } else {
             g.target = t->handle;
+            // MRT: render targets 1..3 (D3DCAPS9.NumSimultaneousRTs 4), written by oC1..oC3.
+            Bridge::GpuTarget* extra[kGpuMaxRenderTargets - 1] = {};
+            for (uint32_t i = 1; i < kGpuMaxRenderTargets && !why; ++i) {
+                const uint32_t surf = b.dev.render_targets[i];
+                if (!surf) continue;
+                extra[i - 1] = SyncToGpu(b, surf);
+                if (!extra[i - 1]) why = "render target";
+                else g.extra_targets[i - 1] = extra[i - 1]->handle;
+            }
+            // D3DRS_COLORWRITEENABLE1..3 (190..192), default 0xF.
+            for (uint32_t i = 0; i < 3; ++i) g.extra_write_masks[i] = RsOr(b.dev, 190u + i, 0xFu) & 0xFu;
             bool non2d = false;
             for (uint32_t s = 0; s < g.stage_count; ++s) {
                 const uint32_t obj = b.dev.textures[s];
@@ -2052,13 +2142,14 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
                 }
             }
             if (non2d) b.CountFallback(FallbackReason::Non2dTex);
-            if (g.count == 0) return true;
-            if (b.gpu->Draw(g)) {
+            if (!why && g.count == 0) return true;
+            if (!why && b.gpu->Draw(g)) {
                 t->gpu_newer = true;
+                for (Bridge::GpuTarget* x : extra) if (x) x->gpu_newer = true;
                 ++b.gpu_draws;
                 return true;
             }
-            why = "backend rejected the draw";
+            if (!why) why = "backend rejected the draw";
         }
     }
     static int logged = 0;
@@ -2280,6 +2371,14 @@ void DeviceClear(Bridge& b, const uint32_t* a) {
             const uint32_t flags = ds ? (a[3] & 7u) : (a[3] & 1u);
             if (flags) b.gpu->ClearRenderTarget(g->handle, flags, a[4], z, rects.data(), static_cast<uint32_t>(rects.size() / 4), a[6], ds);
             g->gpu_newer = true;
+            // D3DCLEAR_TARGET clears every bound render target (MRT), with the same rects.
+            for (uint32_t i = 1; (a[3] & 1u) && i < kGpuMaxRenderTargets; ++i) {
+                const uint32_t surf = b.dev.render_targets[i];
+                Bridge::GpuTarget* x = surf ? SyncToGpu(b, surf) : nullptr;
+                if (!x) continue;
+                b.gpu->ClearRenderTarget(x->handle, 1u, a[4], z, rects.data(), static_cast<uint32_t>(rects.size() / 4), 0u, 0);
+                x->gpu_newer = true;
+            }
             return;
         }
     }

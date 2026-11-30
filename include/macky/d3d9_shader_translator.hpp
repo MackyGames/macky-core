@@ -44,6 +44,7 @@ struct TranslatedShader {
     uint32_t texcoord_mask = 0;          // pixel shader: interpolated tex0..tex7 it reads
     uint32_t float_const_count = 0;      // c registers to upload (whole file when relatively addressed)
     bool writes_depth = false;           // pixel shader writes oDepth
+    uint32_t color_out_mask = 0;         // pixel shader: oC0..oC3 it writes (ps_1_x: r0 = bit 0)
 };
 
 // ---- MSL interface of TranslateBytecode ---------------------------------------------------
@@ -53,10 +54,13 @@ struct TranslatedShader {
 // Vertex buffers 0..15 are the D3D9 streams; kMslVsZeroStream feeds inputs no element provides.
 // Input N is a float4 attribute unless the library is compiled with MACKY_V<N>_UINT /
 // MACKY_V<N>_SINT defined (integer vertex formats: D3DDECLTYPE_UBYTE4, SHORT2, SHORT4).
-// Output: position, color0, color1, tex0..tex7 (same member names as the fixed-function
-// varyings, so either stage can be paired with the fixed-function other one).
+// Output: position, color0, color1, tex0..tex7, fog (oFog), fog_w (clip w, table fog depth)
+// and clip_distance[6] (user clip planes from MslShaderMisc) - the same member names as the
+// fixed-function varyings, so either stage can be paired with the fixed-function other one.
 // Fragment function: constants at kMslPsConstBuffer, MslShaderMisc at kMslPsMiscBuffer,
-// sampler sN = texture(N) + sampler(N).
+// sampler sN = texture(N) + sampler(N). Output oCn -> [[color(n)]], saturated unless the library
+// is compiled with MACKY_RT<n>_FLOAT (floating-point target n). ps_1_x..2_x apply the D3D9
+// fixed-function fog to oC0 when MslShaderMisc.fog_mode.x is set.
 constexpr uint32_t kMslVsConstBuffer = 16;
 constexpr uint32_t kMslVsMiscBuffer = 17;
 constexpr uint32_t kMslVsZeroStream = 18;
@@ -71,8 +75,13 @@ struct MslShaderMisc {
     int32_t i[16][4];       // integer constants i0..i15 (loop / rep)
     uint32_t b[16];         // boolean constants b0..b15 (if)
     uint32_t alpha_test[4]; // pixel: enable, D3DCMPFUNC, reference 0..255, -
+    float fog_color[4];     // pixel: D3DRS_FOGCOLOR rgb
+    float fog_params[4];    // pixel: FOGSTART, FOGEND, FOGDENSITY, -
+    uint32_t fog_mode[4];   // pixel: enable, D3DRS_FOGTABLEMODE, w-fog (depth = clip w, else z), -
+    float clip_planes[6][4]; // vertex: user clip planes (clip space)
+    uint32_t clip_enable[4]; // vertex: D3DRS_CLIPPLANEENABLE, -, -, -
 };
-static_assert(sizeof(MslShaderMisc) == 352, "MslShaderMisc must match MackyMisc in the MSL");
+static_assert(sizeof(MslShaderMisc) == 512, "MslShaderMisc must match MackyMisc in the MSL");
 
 /**
  * Translates D3D9 shaders into Metal Shading Language (MSL): shader assembly text
@@ -83,7 +92,7 @@ class D3D9ShaderTranslator {
 public:
     // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
     // the translation of any instruction changes (a stale cached MSL is never reused).
-    static constexpr uint32_t kTranslatorVersion = 3;
+    static constexpr uint32_t kTranslatorVersion = 4;
     // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
     static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);

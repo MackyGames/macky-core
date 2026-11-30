@@ -19,6 +19,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -218,6 +219,12 @@ struct State {
     bool mode_set = false;
     uint32_t str_desc = 0, str_name = 0; // DirectDrawEnumerate strings
     std::vector<uint32_t> present_buf;
+    // Optional GPU presenter (SetDDrawPresenter). Null: CPU conversion + present callback.
+    ddraw::DDrawPresenter* presenter = nullptr;
+    ddraw::ScalingMode present_mode = ddraw::ScalingMode::Nearest;
+    bool present_to_layer = false;
+    bool presenter_bound = false;   // the presenter holds the visible primary's pixels
+    uint32_t presenter_pal = ~0u;   // guest palette last copied into the presenter (~0: none yet)
 
     X86HybridExecutor& E() { return *exec; }
     uint32_t NewId(uint32_t kind) { return (kind << 24) | (next_serial++ & 0xFFFFFFu); }
@@ -272,7 +279,11 @@ struct State {
         }
         case kKindPalette: {
             auto it = palettes.find(id);
-            if (it != palettes.end()) { com::FreeComObject(E(), it->second.iface); palettes.erase(it); }
+            if (it != palettes.end()) {
+                if (presenter_pal == it->second.iface) presenter_pal = ~0u; // the VA may be reused
+                com::FreeComObject(E(), it->second.iface);
+                palettes.erase(it);
+            }
             break;
         }
         case kKindClipper: {
@@ -295,6 +306,7 @@ struct State {
         if (s.clipper) ReleaseVa(s.clipper);
         for (uint32_t va : s.attached) ReleaseVa(va);
         for (size_t i = 1; i < s.chain.size(); ++i) DestroySurface(s.chain[i]); // the whole complex surface goes
+        if (IsVisiblePrimary(s)) presenter_bound = false; // its memory just went back to the heap
         auto d = dds.find(s.dd);
         if (d != dds.end() && d->second.primary == id) d->second.primary = 0;
     }
@@ -371,9 +383,51 @@ struct State {
     }
 
     // -- presentation --
-    // The visible primary, converted to BGRA for the host window.
+    static bool IsVisiblePrimary(const Surface& s) { return (s.caps & DDSCAPS_PRIMARYSURFACE) && !s.chain_owner; }
+
+    // Copies the guest palette into the presenter (PALETTEENTRY is R, G, B, flags: the layout
+    // SetPalette takes). Entries past a 1/2/4-bit palette's count stay black, like the CPU path
+    // with no palette. Skipped when that palette is already there, unless `force` (SetEntries).
+    void SyncPresenterPalette(uint32_t pal_iface, bool force) {
+        if (!force && pal_iface == presenter_pal) return;
+        std::array<uint32_t, 256> e{};
+        if (const Palette* p = pal_iface ? Pal(pal_iface) : nullptr) std::memcpy(e.data(), p->entries.data(), p->count * 4u);
+        presenter->SetPalette(e.data());
+        presenter_pal = pal_iface;
+    }
+
+    // The visible primary, bound in the presenter (zero copy when the guest memory is page
+    // aligned) and, with a layer, presented. No CPU conversion.
+    void PresentToPresenter(const Surface& s) {
+        const uint8_t* px = Pixels(s);
+        if (!px) return;
+        if (s.bpp == 8) SyncPresenterPalette(s.palette, false);
+        const bool p8 = s.bpp == 8;
+        presenter_bound = presenter->UploadOrBindSurface(px, s.width, s.height, s.pitch, s.bpp, p8 ? 0u : s.pf.dwRBitMask,
+                                                         p8 ? 0u : s.pf.dwGBitMask, p8 ? 0u : s.pf.dwBBitMask);
+        if (!presenter_bound) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::fprintf(stderr, "[ddraw] DDrawPresenter rejected the primary (%ux%u, %u bpp, pitch %u)\n", s.width, s.height,
+                             s.bpp, s.pitch);
+            }
+            return;
+        }
+        if (present_to_layer) presenter->PresentToLayer(present_mode);
+    }
+
+    // SetEntries on the visible primary's palette: new colours, same pixels (no re-upload).
+    void PresentPaletteChange(uint32_t pal_iface) {
+        SyncPresenterPalette(pal_iface, true);
+        if (presenter_bound && present_to_layer) presenter->PresentToLayer(present_mode);
+    }
+
+    // The visible primary, converted to BGRA for the host window (or sent to the presenter).
     void PresentIfPrimary(const Surface& s) {
-        if (!(s.caps & DDSCAPS_PRIMARYSURFACE) || s.chain_owner || !E().HasPresentFrameCallback()) return;
+        if (!IsVisiblePrimary(s)) return;
+        if (presenter) { PresentToPresenter(s); return; }
+        if (!E().HasPresentFrameCallback()) return;
         const uint8_t* px = Pixels(s);
         if (!px) return;
         present_buf.resize(static_cast<size_t>(s.width) * s.height);
@@ -679,7 +733,9 @@ uint32_t CreateClipper(State& st, uint32_t out_va, uint32_t outer) {
 // Is the palette attached to a visible primary? (palette animation in 8-bit modes)
 void PresentPaletteOwners(State& st, uint32_t pal_iface) {
     for (auto& [id, s] : st.surfaces) {
-        if (s.palette == pal_iface) st.PresentIfPrimary(s);
+        if (s.palette != pal_iface) continue;
+        if (st.presenter && State::IsVisiblePrimary(s)) st.PresentPaletteChange(pal_iface);
+        else st.PresentIfPrimary(s);
     }
 }
 
@@ -1360,11 +1416,20 @@ uint32_t NewDirectDraw(const StatePtr& st, uint32_t ver, uint32_t out_va) {
     return H(DD_OK);
 }
 
+// One bridge state per executor, for SetDDrawPresenter. Weak: the import handlers own the state.
+std::mutex g_states_mu;
+std::unordered_map<const X86HybridExecutor*, std::weak_ptr<State>> g_states;
+
 } // namespace
 
 void RegisterDDrawShims(X86HybridExecutor& exec) {
     auto st = std::make_shared<State>();
     st->exec = &exec;
+    {
+        std::lock_guard<std::mutex> lock(g_states_mu);
+        for (auto it = g_states.begin(); it != g_states.end();) it = it->second.expired() ? g_states.erase(it) : std::next(it);
+        g_states[&exec] = st;
+    }
 
     // DirectDrawCreate(lpGUID, lplpDD, pUnkOuter): IDirectDraw. lpGUID may be NULL,
     // DDCREATE_HARDWAREONLY or DDCREATE_EMULATIONONLY; there is only one device.
@@ -1403,6 +1468,28 @@ void RegisterDDrawShims(X86HybridExecutor& exec) {
         if (!EnsureTables(st)) return H(DDERR_OUTOFMEMORY);
         return CreateClipper(*st, a[1], a[2]);
     }));
+}
+
+bool SetDDrawPresenter(X86HybridExecutor& exec, ddraw::DDrawPresenter* presenter, ddraw::ScalingMode mode,
+                       DDrawPresentTarget target) {
+    StatePtr st;
+    {
+        std::lock_guard<std::mutex> lock(g_states_mu);
+        auto it = g_states.find(&exec);
+        if (it != g_states.end()) st = it->second.lock();
+    }
+    if (!st) return false;
+    st->presenter = presenter;
+    st->present_mode = mode;
+    st->present_to_layer = target == DDrawPresentTarget::Layer;
+    st->presenter_bound = false;
+    st->presenter_pal = ~0u;
+    if (!presenter) return true;
+    // A primary that already exists goes to the presenter right away.
+    for (auto& [id, s] : st->surfaces) {
+        if (State::IsVisiblePrimary(s)) st->PresentToPresenter(s);
+    }
+    return true;
 }
 
 } // namespace macky

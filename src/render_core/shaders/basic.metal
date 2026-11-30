@@ -35,8 +35,8 @@ fragment float4 fragment_main(
 // MACKY_DUMP_FRAMES capture of the same frame match: D3D9 pixel centres on integer
 // coordinates, the texture stage cascade (D3DTOP_* / D3DTA_*), alpha test on the 0..255
 // alpha. Fixed-function lighting (up to 8 D3DLIGHT9), the specular add and points / point
-// sprites run here only: the reference rasterizer does not do them yet. Fog and user clip
-// planes are not applied by either path yet.
+// sprites run here only: the reference rasterizer does not do them yet. Fog (vertex and table)
+// and the 6 user clip planes ([[clip_distance]]) run here only too.
 
 constant bool kPretransformed [[function_constant(0)]];
 constant bool kHasColor0 [[function_constant(1)]];
@@ -70,6 +70,8 @@ struct FFVaryings {
     float4 tex1;
     float4 tex2;
     float4 tex3;
+    float fog;   // vertex fog factor (1 = no fog)
+    float fog_w; // clip w: eye-relative depth for w-based table fog
 };
 
 // Vertex output: the varyings plus the point size (read by the rasterizer for point lists only).
@@ -81,7 +83,10 @@ struct FFVertexOut {
     float4 tex1;
     float4 tex2;
     float4 tex3;
+    float fog;
+    float fog_w;
     float point_size [[point_size]];
+    float clip_distance [[clip_distance]] [6];
 };
 
 struct FFVertexUniforms {
@@ -91,8 +96,23 @@ struct FFVertexUniforms {
     float4 default_diffuse;
     float4 point;          // size, min, max, scale enable
     float4 point_scale;    // A, B, C, viewport height
-    float4x4 world_view;   // camera space (lighting, point scale)
+    float4x4 world_view;   // camera space (lighting, point scale, vertex fog)
+    float4 fog;            // FOGSTART, FOGEND, FOGDENSITY, -
+    uint4 fog_mode;        // fog enable, FOGTABLEMODE, FOGVERTEXMODE, RANGEFOGENABLE
+    float4 clip[6];        // user clip planes, already moved from world to object space
+    uint4 clip_enable;     // D3DRS_CLIPPLANEENABLE, -, -, -
 };
+
+// D3D9 fog factor (1 = no fog) for D3DFOGMODE EXP 1, EXP2 2, LINEAR 3 at depth d ("Fog
+// Formulas", Direct3D 9). p: start, end, density.
+static float ff_fog_factor(uint mode, float d, float4 p) {
+    switch (mode) {
+        case 1: return exp(-(p.z * d));
+        case 2: return exp(-(p.z * d) * (p.z * d));
+        case 3: return p.y != p.x ? (p.y - d) / (p.y - p.x) : 1.0f;
+        default: return 1.0f;
+    }
+}
 
 // One light, already in camera space (positions by VIEW, directions by VIEW's 3x3).
 struct FFLight {
@@ -206,6 +226,25 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         }
         o.point_size = clamp(size, u.point.y, u.point.z);
     }
+    // Vertex fog (D3DRS_FOGTABLEMODE NONE): FOGVERTEXMODE on the camera-space z, or the eye
+    // distance with RANGEFOGENABLE. POSITIONT vertices, and FOGVERTEXMODE NONE, carry the factor
+    // in the specular alpha (the fixed-function "fog coordinate"). Table fog is per pixel.
+    o.fog = 1.0f;
+    if (u.fog_mode.x != 0u && u.fog_mode.y == 0u) {
+        if (kPretransformed || u.fog_mode.z == 0u) {
+            o.fog = o.color1.w;
+        } else {
+            const float3 eye = (u.world_view * float4(in.position.xyz, 1.0f)).xyz;
+            o.fog = ff_fog_factor(u.fog_mode.z, u.fog_mode.w != 0u ? length(eye) : eye.z, u.fog);
+        }
+    }
+    o.fog_w = o.position.w;
+    // User clip planes (world space for the fixed-function pipeline, IDirect3DDevice9::
+    // SetClipPlane); POSITIONT vertices are not clipped. Disabled planes keep everything.
+    for (uint p = 0; p < 6u; ++p) {
+        o.clip_distance[p] = (!kPretransformed && ((u.clip_enable.x >> p) & 1u) != 0u)
+                                 ? dot(u.clip[p], float4(in.position.xyz, 1.0f)) : 1.0f;
+    }
     return o;
 }
 
@@ -220,6 +259,9 @@ struct FFFragmentUniforms {
     float4 tfactor;
     uint4 alpha_test; // enable, func, ref, stage_count
     uint4 misc;       // specular add (D3DRS_SPECULARENABLE), point sprite (texcoords = point coord), -, -
+    float4 fog_color; // D3DRS_FOGCOLOR rgb
+    float4 fog_params; // FOGSTART, FOGEND, FOGDENSITY, -
+    uint4 fog_mode;   // enable, FOGTABLEMODE, w-fog (depth = clip w, else z), -
 };
 
 static float4 ff_arg(uint arg, float4 diffuse, float4 specular, float4 current, float4 tex, float4 tfactor, float4 temp) {
@@ -324,6 +366,13 @@ fragment float4 ff_fragment(
     }
     // D3DRS_SPECULARENABLE: the specular colour is added after the texture stages (alpha kept).
     if (u.misc.x != 0u) current.rgb = saturate(current.rgb + specular.rgb);
+    // D3DRS_FOGENABLE: table fog from the pixel depth (eye w, or the z buffer value), else the
+    // interpolated vertex factor; blended into rgb with D3DRS_FOGCOLOR.
+    if (u.fog_mode.x != 0u) {
+        const float fd = u.fog_mode.z != 0u ? in.fog_w : in.position.z;
+        const float f = u.fog_mode.y != 0u ? ff_fog_factor(u.fog_mode.y, fd, u.fog_params) : in.fog;
+        current.rgb = mix(u.fog_color.rgb, current.rgb, saturate(f));
+    }
     if (u.alpha_test.x != 0 && !ff_compare(u.alpha_test.y, round(current.w * 255.0f), float(u.alpha_test.z))) {
         discard_fragment();
     }

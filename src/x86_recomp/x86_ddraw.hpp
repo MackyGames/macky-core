@@ -1,5 +1,6 @@
 #pragma once
 
+#include "macky/ddraw_presenter.hpp"
 #include "macky/x86_hybrid.hpp"
 
 namespace macky {
@@ -15,5 +16,26 @@ namespace macky {
  * and after writes to it. Call after LoadPe (LoadPe resets the trampoline space).
  */
 void RegisterDDrawShims(X86HybridExecutor& exec);
+
+// Where a connected DDrawPresenter puts the frame.
+enum class DDrawPresentTarget : uint32_t {
+    Headless = 0, // bind only; the host reads the frame with DDrawPresenter::PresentToTexture
+    Layer = 1,    // the presenter was built with InitializeForLayer: PresentToLayer on every update
+};
+
+/**
+ * Sends the visible primary straight to a Metal DDrawPresenter instead of the CPU BGRA
+ * conversion + present callback. While connected:
+ *  - Flip, Blt, BltFast, Unlock and SetPalette on the visible primary bind its guest memory with
+ *    UploadOrBindSurface (P8, or the DDPIXELFORMAT masks) and, with Layer, present it;
+ *  - IDirectDrawPalette::SetEntries on the primary's palette only updates the presenter palette
+ *    (and presents again with Layer): palette animation without touching the pixels.
+ * presenter == nullptr disconnects and restores the CPU path. The presenter must outlive the
+ * connection. Call after RegisterDDrawShims, while no guest thread is inside ddraw. Returns false
+ * when RegisterDDrawShims was not called for `exec`.
+ */
+bool SetDDrawPresenter(X86HybridExecutor& exec, ddraw::DDrawPresenter* presenter,
+                       ddraw::ScalingMode mode = ddraw::ScalingMode::Nearest,
+                       DDrawPresentTarget target = DDrawPresentTarget::Headless);
 
 } // namespace macky

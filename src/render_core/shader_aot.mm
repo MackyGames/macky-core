@@ -425,7 +425,16 @@ AotResult ShaderAotPreparer::Prepare(const std::vector<AotShaderEntry>& shaders_
         ParallelFor(shader_todo.size(), [&](size_t k) {
             const size_t i = shader_todo[k];
             const AotShaderEntry& s = *shaders[i];
-            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init]; // same defaults as metal_backend.mm
+            // Same options as metal_backend.mm (NewMslCompileOptions): IEEE-safe maths, no fma fusion.
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeSafe;
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+            }
             NSError* err = nil;
             id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:s.msl_source.c_str()]
                                                       options:opts

@@ -321,3 +321,7 @@ add_executable(x86_difftest tools/x86_difftest.cpp)
 target_link_libraries(x86_difftest PRIVATE macky_core)
 add_executable(x86_difftest_fp tools/x86_difftest_fp.cpp)
 target_link_libraries(x86_difftest_fp PRIVATE macky_core)
+
+# Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
+add_executable(d3d9_bench tools/d3d9_bench.cpp)
+target_link_libraries(d3d9_bench PRIVATE macky_core)

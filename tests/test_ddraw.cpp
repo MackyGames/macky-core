@@ -114,7 +114,7 @@ constexpr uint32_t kQueryInterface = 0, kRelease = 2;
 constexpr uint32_t kDdCreateClipper = 4, kDdCreatePalette = 5, kDdCreateSurface = 6, kDdSetCoop = 20, kDdSetDisplayMode = 21,
                    kDdGetDisplayMode = 12;
 // IDirectDrawSurface* slots
-constexpr uint32_t kSBlt = 5, kSFlip = 11, kSGetAttached = 12, kSGetColorKey = 16, kSLock = 25, kSSetColorKey = 29,
+constexpr uint32_t kSBlt = 5, kSFlip = 11, kSSetPalette = 31, kSGetAttached = 12, kSGetColorKey = 16, kSLock = 25, kSSetColorKey = 29,
                    kSUnlock = 32, kSGetSurfaceDesc = 22;
 // IDirectDrawPalette / IDirectDrawClipper slots
 constexpr uint32_t kPalGetEntries = 4, kPalSetEntries = 6;
@@ -317,9 +317,135 @@ void TestDdrawBridge() {
               << " guest COM calls stack-balanced (SetDisplayMode 3 vs 5 args), QI DD1<->DD7, flip chain + Lock/Blt/key/Flip, palette, clipper OK.\n";
 }
 
+// End to end on a real Metal device (headless): guest code builds a P8 flipping chain with a
+// palette, fills the back buffer with index 1 and flips; the GPU frame must show palette entry 1.
+// Then SetEntries changes entry 1 with no Blt and no Flip, and the next GPU frame must show the
+// new colour without the surface being uploaded again (palette animation as on 8-bit hardware).
+// The two host checks run inside the guest program through a test-only import ("Checkpoint").
+bool TestDdrawPresenterEndToEnd() {
+    macky::ddraw::DDrawPresenter presenter;
+    if (!presenter.InitializeHeadless()) {
+        std::cerr << "[test_ddraw] no Metal device: cannot run the DDrawPresenter end-to-end test\n";
+        return false;
+    }
+    auto pe_bytes = BuildDdrawImportPe({"DirectDrawCreateEx", "Checkpoint"});
+    constexpr uint32_t kIatCreateEx = 0x00403060u, kIatCheckpoint = 0x00403064u;
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(pe_bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    macky::RegisterDDrawShims(exec);
+    assert(macky::SetDDrawPresenter(exec, &presenter, macky::ddraw::ScalingMode::Nearest, macky::DDrawPresentTarget::Headless));
+
+    constexpr uint32_t kW = 64, kH = 48;
+    const macky::PALETTEENTRY kEntry1{0x12, 0x34, 0x56, 0}, kEntry1New{0xC8, 0x1E, 0x8C, 0};
+    auto rgba = [](const macky::PALETTEENTRY& e) {
+        return uint32_t{e.peRed} | (uint32_t{e.peGreen} << 8) | (uint32_t{e.peBlue} << 16) | 0xFF000000u;
+    };
+    std::vector<uint32_t> frames[2];
+    uint64_t uploads_at[2] = {0, 0};
+    int checkpoints = 0;
+    // stdcall with no arguments (com::Method needs at least `this`): EAX = 0 when the read-back worked.
+    exec.RegisterImportHandler("Checkpoint", [&](macky::HybridCpuState& cpu, macky::X86HybridExecutor&) -> bool {
+        assert(checkpoints < 2);
+        const macky::ddraw::PresenterStats& st = presenter.Stats();
+        uploads_at[checkpoints] = st.zero_copy_binds + st.copy_uploads;
+        const bool ok = presenter.PresentToTexture(kW, kH, macky::ddraw::ScalingMode::Nearest, frames[checkpoints]);
+        ++checkpoints;
+        cpu.regs[0] = ok ? 0u : 1u;
+        return true;
+    });
+
+    const uint32_t D = exec.GuestAlloc(0x4000);
+    assert(D != 0);
+    const uint32_t pDD7 = D + 0x00, pPrimary = D + 0x04, pBack = D + 0x08, pPal = D + 0x0C;
+    const uint32_t kIidDD7 = D + 0x500, kDescPrimary = D + 0x600, kCapsBack = D + 0x700, kFx = D + 0x780, kPalIn = D + 0x800,
+                   kPalNew = D + 0xC00;
+    const uint32_t kCode = D + 0x1000;
+
+    const macky::DWORD iid_dd7[4] = {0x15E65EC0u, 0x11D23B9Cu, 0x60002FB9u, 0x5BEA9797u};
+    exec.WriteGuestBytes(kIidDD7, iid_dd7, 16);
+    macky::DDSURFACEDESC2 prim{};
+    prim.dwSize = sizeof(prim);
+    prim.dwFlags = macky::DDSD_CAPS | macky::DDSD_BACKBUFFERCOUNT;
+    prim.ddsCaps.dwCaps = macky::DDSCAPS_PRIMARYSURFACE | macky::DDSCAPS_FLIP | macky::DDSCAPS_COMPLEX;
+    prim.dwBackBufferCount = 1;
+    exec.WriteGuestBytes(kDescPrimary, &prim, sizeof(prim));
+    const macky::DDSCAPS2 back_caps{macky::DDSCAPS_BACKBUFFER, 0, 0, {0}};
+    exec.WriteGuestBytes(kCapsBack, &back_caps, sizeof(back_caps));
+    macky::DDBLTFX fx{};
+    fx.dwSize = sizeof(fx);
+    fx.dwFillColor = 1u; // palette index 1
+    exec.WriteGuestBytes(kFx, &fx, sizeof(fx));
+    for (uint32_t i = 0; i < 256; ++i) {
+        const macky::PALETTEENTRY e = i == 1 ? kEntry1 : macky::PALETTEENTRY{static_cast<uint8_t>(i), 0, 0, 0};
+        exec.WriteGuestBytes(kPalIn + i * 4u, &e, 4);
+    }
+    exec.WriteGuestBytes(kPalNew, &kEntry1New, 4);
+
+    Asm a;
+    a.hr_base = D + 0x100;
+    a.delta_base = D + 0x300;
+    const uint32_t c_create = a.Import(kIatCreateEx, {0, pDD7, kIidDD7, 0});
+    const uint32_t c_coop = a.Com(pDD7, kDdSetCoop, {0x1234u, 0x11u});           // EXCLUSIVE | FULLSCREEN
+    const uint32_t c_mode = a.Com(pDD7, kDdSetDisplayMode, {kW, kH, 8, 60, 0});  // 8-bit palettized mode
+    const uint32_t c_prim = a.Com(pDD7, kDdCreateSurface, {kDescPrimary, pPrimary, 0});
+    const uint32_t c_att = a.Com(pPrimary, kSGetAttached, {kCapsBack, pBack});
+    const uint32_t c_pal = a.Com(pDD7, kDdCreatePalette, {0x44u, kPalIn, pPal, 0}); // DDPCAPS_8BIT | ALLOW256
+    const uint32_t c_setpal = a.Com(pPrimary, kSSetPalette, {Mem(pPal)});
+    const uint32_t c_fill = a.Com(pBack, kSBlt, {0, 0, 0, macky::DDBLT_COLORFILL | macky::DDBLT_WAIT, kFx});
+    const uint32_t c_flip = a.Com(pPrimary, kSFlip, {0, 1}); // DDFLIP_WAIT
+    const uint32_t c_chk1 = a.Import(kIatCheckpoint, {});
+    const uint32_t c_entries = a.Com(pPal, kPalSetEntries, {0, 1, 1, kPalNew}); // entry 1 only, no Blt, no Flip
+    const uint32_t c_chk2 = a.Import(kIatCheckpoint, {});
+    const uint32_t c_rel_pal = a.Com(pPal, kRelease, {});
+    const uint32_t c_rel_back = a.Com(pBack, kRelease, {});
+    const uint32_t c_rel_prim = a.Com(pPrimary, kRelease, {});
+    const uint32_t c_rel_dd = a.Com(pDD7, kRelease, {});
+    a.u8(0x31); a.u8(0xC0); a.u8(0xC3); // xor eax, eax; ret
+    assert(a.code.size() < 0x3000);
+    exec.WriteGuestBytes(kCode, a.code.data(), a.code.size());
+    uint8_t entry[7] = {0xB8, 0, 0, 0, 0, 0xFF, 0xE0};
+    std::memcpy(entry + 1, &kCode, 4);
+    exec.WriteGuestBytes(0x00401000u, entry, sizeof(entry));
+
+    auto res = exec.RunFromEntry(2000000);
+    if (!res.halted_cleanly) std::cerr << "[test_ddraw] presenter run: " << res.error << "\n";
+    assert(res.halted_cleanly);
+
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    for (uint32_t n = 0; n < a.calls; ++n) assert(rd(a.delta_base + n * 4u) == 0u);
+    for (uint32_t n : {c_create, c_coop, c_mode, c_prim, c_att, c_pal, c_setpal, c_fill, c_flip, c_chk1, c_entries, c_chk2}) {
+        if (rd(a.hr_base + n * 4u) != 0u) std::cerr << "[test_ddraw] presenter call " << n << " hr=0x" << std::hex << rd(a.hr_base + n * 4u) << std::dec << "\n";
+        assert(rd(a.hr_base + n * 4u) == 0u);
+    }
+    assert(rd(a.hr_base + c_rel_pal * 4u) == 1u); // the primary still holds the palette
+    assert(rd(a.hr_base + c_rel_back * 4u) == 0u && rd(a.hr_base + c_rel_prim * 4u) == 0u && rd(a.hr_base + c_rel_dd * 4u) == 0u);
+    assert(checkpoints == 2);
+
+    // After Flip: every pixel on the GPU is palette entry 1.
+    assert(frames[0].size() == size_t{kW} * kH);
+    for (uint32_t px : frames[0]) {
+        if (px != rgba(kEntry1)) std::cerr << "[test_ddraw] after Flip: 0x" << std::hex << px << " want 0x" << rgba(kEntry1) << std::dec << "\n";
+        assert(px == rgba(kEntry1));
+    }
+    // After SetEntries: the new colour, and the surface was not uploaded again.
+    assert(frames[1].size() == size_t{kW} * kH);
+    for (uint32_t px : frames[1]) {
+        if (px != rgba(kEntry1New)) std::cerr << "[test_ddraw] after SetEntries: 0x" << std::hex << px << " want 0x" << rgba(kEntry1New) << std::dec << "\n";
+        assert(px == rgba(kEntry1New));
+    }
+    assert(uploads_at[0] >= 1 && uploads_at[1] == uploads_at[0]);
+    assert(macky::SetDDrawPresenter(exec, nullptr)); // back to the CPU path
+    std::cout << "[test_ddraw] DDrawPresenter end-to-end: P8 Flip on Metal shows entry 1, SetEntries animates it with "
+              << uploads_at[0] << " upload(s) total (" << (presenter.LastUploadWasZeroCopy() ? "zero copy" : "copy") << ").\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
     TestDdrawBridge();
+    if (!TestDdrawPresenterEndToEnd()) return 1;
     return 0;
 }

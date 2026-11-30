@@ -623,6 +623,7 @@ struct BcEmitter {
     bool color_used[2] = {false, false};
     uint32_t texcoord_mask = 0, sampler_mask = 0, sampler_2d = 0, sampler_cube = 0, sampler_volume = 0, sampler_other = 0;
     bool writes_depth = false;
+    uint32_t color_out = 0; // oC0..oC3 written (pixel shaders)
     uint32_t max_const = 0;
     bool any_const = false, rel_const = false;
     uint32_t const_limit = 0;
@@ -796,7 +797,7 @@ struct BcEmitter {
                 if (major >= 3 && d.num < 12) { outs.insert(d.num); name = "o" + n; }
                 else if (major < 3 && d.num < 8) name = "oT" + n;
                 break;
-            case kBcColorOut: if (pixel && d.num < 4) name = "oC" + n; break;
+            case kBcColorOut: if (pixel && d.num < 4) { name = "oC" + n; color_out |= 1u << d.num; } break;
             case kBcDepthOut:
                 if (pixel) { writes_depth = true; Line("oDepth = (" + v + ").x;"); return; }
                 break;
@@ -1194,6 +1195,8 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     res.sampler_volume_mask = em.sampler_mask & em.sampler_volume;
     res.texcoord_mask = em.texcoord_mask;
     res.writes_depth = em.writes_depth;
+    // ps_1_x writes r0; ps_2_0+ always has oC0 (zero when the shader never writes it).
+    res.color_out_mask = pixel ? (major >= 2 ? (em.color_out | 1u) : 1u) : 0u;
     if (!pixel) {
         for (const auto& [reg, u] : em.in_dcl) res.inputs.push_back({reg, u.first, u.second});
     }
@@ -1202,7 +1205,8 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     std::ostringstream msl;
     msl << "// " << res.profile << " (D3D9 bytecode hash " << std::hex << res.source_hash << std::dec << ")\n"
         << "#include <metal_stdlib>\nusing namespace metal;\n\n"
-        << "struct MackyMisc { float4 viewport; int4 i[16]; uint b[16]; uint4 alpha_test; };\n";
+        << "struct MackyMisc { float4 viewport; int4 i[16]; uint b[16]; uint4 alpha_test;\n"
+        << "                   float4 fog_color; float4 fog_params; uint4 fog_mode; float4 clip[6]; uint4 clip_enable; };\n";
     if (em.rel_const) {
         msl << "static inline float4 macky_c(constant float4* c, int n) { n = max(n, 0); return n < " << const_count
             << " ? c[n] : float4(0.0f); }\n";
@@ -1231,6 +1235,8 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         }
         msl << "\nstruct MackyVsOut {\n    float4 position [[position]];\n    float4 color0;\n    float4 color1;\n";
         for (int n = 0; n < 8; ++n) msl << "    float4 tex" << n << ";\n";
+        // fog: oFog.x (vertex fog factor); fog_w: clip w for table (pixel) fog with w-based depth.
+        msl << "    float fog;\n    float fog_w;\n    float clip_distance [[clip_distance]] [6];\n";
         msl << "};\n\nvertex MackyVsOut " << entry_name << "(";
         if (has_in) msl << "MackyVsIn in [[stage_in]], ";
         msl << "constant float4* c [[buffer(" << kMslVsConstBuffer << ")]], constant MackyMisc& misc [[buffer(" << kMslVsMiscBuffer
@@ -1251,18 +1257,27 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         }
         msl << em.body.str();
         msl << "    MackyVsOut out;\n";
+        // An oFog the shader never writes reads 0 (the register starts at 0, as before). Open: what
+        // the original hardware gives an unwritten oFog with vertex fog on.
         if (major < 3) {
-            msl << "    out.position = oPos;\n    out.color0 = oD0;\n    out.color1 = oD1;\n";
+            msl << "    out.position = oPos;\n    out.color0 = oD0;\n    out.color1 = oD1;\n    out.fog = oFog.x;\n";
             for (int n = 0; n < 8; ++n) msl << "    out.tex" << n << " = oT" << n << ";\n";
         } else {
-            msl << "    out.position = float4(0.0f);\n    out.color0 = float4(1.0f);\n    out.color1 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+            msl << "    out.position = float4(0.0f);\n    out.color0 = float4(1.0f);\n    out.color1 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+                << "    out.fog = 0.0f;\n";
             for (int n = 0; n < 8; ++n) msl << "    out.tex" << n << " = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
             for (const auto& [reg, u] : em.out_dcl) {
                 if (u.first == 0) msl << "    out.position = o" << reg << ";\n";
                 else if (u.first == 10) msl << "    out.color" << u.second << " = o" << reg << ";\n";
                 else if (u.first == 5) msl << "    out.tex" << u.second << " = o" << reg << ";\n";
+                else if (u.first == 11) msl << "    out.fog = o" << reg << ".x;\n"; // D3DDECLUSAGE_FOG
             }
         }
+        // User clip planes: clip space, against the position the shader wrote (before the
+        // half-pixel shift). SetClipPlane: "When the programmable pipeline is used the plane
+        // equations are assumed to be in the clipping space". Disabled planes keep everything.
+        msl << "    out.fog_w = out.position.w;\n"
+            << "    for (uint p = 0; p < 6u; ++p) out.clip_distance[p] = ((misc.clip_enable.x >> p) & 1u) != 0u ? dot(misc.clip[p], out.position) : 1.0f;\n";
         // Half-pixel: D3D9 samples pixel centres at integer window coordinates (as ff_vertex).
         msl << "    out.position.x += out.position.w * misc.viewport.z;\n"
             << "    out.position.y -= out.position.w * misc.viewport.w;\n"
@@ -1272,15 +1287,31 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         if (em.color_used[0]) msl << "    float4 color0;\n";
         if (em.color_used[1]) msl << "    float4 color1;\n";
         for (int n = 0; n < 8; ++n) if (em.texcoord_mask & (1u << n)) msl << "    float4 tex" << n << ";\n";
-        msl << "};\n\nstruct MackyPsOut {\n    float4 color [[color(0)]];\n";
+        const bool ff_fog = major < 3; // ps_3_0 does its own fog; ps_1_x..2_x get the fixed-function one
+        if (ff_fog) msl << "    float fog;\n    float fog_w;\n";
+        // One [[color(n)]] per oCn written (MRT: D3DCAPS9.NumSimultaneousRTs 4).
+        msl << "};\n\nstruct MackyPsOut {\n";
+        for (uint32_t n = 0; n < 4; ++n)
+            if (res.color_out_mask & (1u << n)) msl << "    float4 c" << n << " [[color(" << n << ")]];\n";
         if (em.writes_depth) msl << "    float depth [[depth(any)]];\n";
         msl << "};\n\n"
             << "static inline bool macky_alpha_pass(uint func, float a, float ref) {\n"
             << "    switch (func) {\n"
             << "        case 1: return false; case 2: return a < ref; case 3: return a == ref; case 4: return a <= ref;\n"
             << "        case 5: return a > ref; case 6: return a != ref; case 7: return a >= ref; default: return true;\n"
-            << "    }\n}\n\n"
-            << "fragment MackyPsOut " << entry_name << "(MackyPsIn in [[stage_in]], ";
+            << "    }\n}\n\n";
+        if (ff_fog) {
+            // D3D9 fog factor (1 = no fog): LINEAR (end - d) / (end - start), EXP e^-(density d),
+            // EXP2 e^-(density d)^2 ("Fog Formulas", Direct3D 9).
+            msl << "static inline float macky_fog_factor(uint mode, float d, float4 p) {\n"
+                << "    switch (mode) {\n"
+                << "        case 1: return exp(-(p.z * d));\n"
+                << "        case 2: return exp(-(p.z * d) * (p.z * d));\n"
+                << "        case 3: return p.y != p.x ? (p.y - d) / (p.y - p.x) : 1.0f;\n"
+                << "        default: return 1.0f;\n"
+                << "    }\n}\n\n";
+        }
+        msl << "fragment MackyPsOut " << entry_name << "(MackyPsIn in [[stage_in]], ";
         if (em.uses_vface) msl << "bool macky_front [[front_facing]], ";
         msl << "constant float4* c [[buffer(" << kMslPsConstBuffer << ")]], constant MackyMisc& misc [[buffer(" << kMslPsMiscBuffer << ")]]";
         for (int s = 0; s < 16; ++s) {
@@ -1302,10 +1333,32 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         msl << "    float4 oC0 = float4(0.0f), oC1 = float4(0.0f), oC2 = float4(0.0f), oC3 = float4(0.0f);\n";
         if (em.writes_depth) msl << "    float oDepth = in.position.z;\n";
         msl << em.body.str();
-        msl << "    const float4 col = saturate(" << (major >= 2 ? "oC0" : "r0") << ");\n"
-            << "    if (misc.alpha_test.x != 0u && !macky_alpha_pass(misc.alpha_test.y, round(col.w * 255.0f), float(misc.alpha_test.z))) {\n"
-            << "        discard_fragment();\n    }\n"
-            << "    MackyPsOut out;\n    out.color = col;\n";
+        // Fixed-point targets clamp the output to 0..1; floating-point ones (MACKY_RT<n>_FLOAT,
+        // set by the backend from the bound target's format) keep it. ps_1_x registers are
+        // fixed point: r0 is clamped whatever the target.
+        if (major >= 2) {
+            msl << "#if defined(MACKY_RT0_FLOAT)\n    float4 col = oC0;\n#else\n    float4 col = saturate(oC0);\n#endif\n";
+        } else {
+            msl << "    float4 col = saturate(r0);\n";
+        }
+        msl << "    if (misc.alpha_test.x != 0u && !macky_alpha_pass(misc.alpha_test.y, round(saturate(col.w) * 255.0f), float(misc.alpha_test.z))) {\n"
+            << "        discard_fragment();\n    }\n";
+        if (ff_fog) {
+            // D3DRS_FOGENABLE with ps_1_x..2_x: fog blended into oC0's rgb after the shader. Table
+            // fog: from the pixel's depth (eye w, or the z buffer value); vertex fog: the
+            // interpolated oFog / fixed-function vertex factor.
+            msl << "    if (misc.fog_mode.x != 0u) {\n"
+                << "        const float fd = misc.fog_mode.z != 0u ? in.fog_w : in.position.z;\n"
+                << "        const float ff = misc.fog_mode.y != 0u ? macky_fog_factor(misc.fog_mode.y, fd, misc.fog_params) : in.fog;\n"
+                << "        col.rgb = mix(misc.fog_color.rgb, col.rgb, saturate(ff));\n"
+                << "    }\n";
+        }
+        msl << "    MackyPsOut out;\n    out.c0 = col;\n";
+        for (uint32_t n = 1; n < 4; ++n) {
+            if (!(res.color_out_mask & (1u << n))) continue;
+            msl << "#if defined(MACKY_RT" << n << "_FLOAT)\n    out.c" << n << " = oC" << n << ";\n#else\n    out.c" << n
+                << " = saturate(oC" << n << ");\n#endif\n";
+        }
         if (em.writes_depth) msl << "    out.depth = saturate(oDepth);\n";
         msl << "    return out;\n}\n";
     }

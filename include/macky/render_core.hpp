@@ -40,6 +40,8 @@ enum GpuAttrSlot : uint32_t {
 };
 constexpr uint32_t kGpuMaxStreams = 16;
 constexpr uint32_t kGpuMaxStages = 4;
+constexpr uint32_t kGpuMaxRenderTargets = 4; // D3DCAPS9.NumSimultaneousRTs
+constexpr uint32_t kGpuMaxClipPlanes = 6;    // D3DCAPS9.MaxUserClipPlanes
 
 enum class GpuPrimitive : uint8_t { Lines, LineStrip, Triangles, TriangleStrip, Points };
 
@@ -49,7 +51,26 @@ enum class GpuTextureFormat : uint8_t {
     BC1,   // DXT1
     BC2,   // DXT2 / DXT3
     BC3,   // DXT4 / DXT5
+    // Render target formats only (CreateRenderTarget; CreateTexture rejects them).
+    R16F,    // D3DFMT_R16F          -> MTLPixelFormatR16Float     (samples r, 1, 1, 1)
+    RG16F,   // D3DFMT_G16R16F       -> MTLPixelFormatRG16Float    (samples r, g, 1, 1)
+    RGBA16F, // D3DFMT_A16B16G16R16F -> MTLPixelFormatRGBA16Float
+    R32F,    // D3DFMT_R32F          -> MTLPixelFormatR32Float     (samples r, 1, 1, 1)
+    // D3DFMT_A2R10G10B10 -> MTLPixelFormatBGR10A2Unorm: same bit layout (blue in bits 0-9, alpha
+    // in 30-31), so a readback / Lock sees D3D9's bytes. RGB10A2Unorm is D3DFMT_A2B10G10R10.
+    RGB10A2,
 };
+
+// Floating-point colour target: the pixel shader output is written unclamped (D3D9 clamps only
+// fixed-point targets).
+constexpr bool IsFloatTargetFormat(GpuTextureFormat f) {
+    return f == GpuTextureFormat::R16F || f == GpuTextureFormat::RG16F || f == GpuTextureFormat::RGBA16F ||
+           f == GpuTextureFormat::R32F;
+}
+// Bytes per pixel of a render target format.
+constexpr uint32_t TargetBytesPerPixel(GpuTextureFormat f) {
+    return f == GpuTextureFormat::R16F ? 2u : f == GpuTextureFormat::RGBA16F ? 8u : 4u;
+}
 
 // D3DRTYPE_TEXTURE / CUBETEXTURE / VOLUMETEXTURE -> MTLTextureType2D / Cube / 3D.
 enum class GpuTextureType : uint8_t { Tex2D, Cube, Volume };
@@ -107,6 +128,9 @@ struct GpuShaderInfo {
     uint32_t sampler_volume_mask = 0; // ... declared dcl_volume (needs a volume texture)
 };
 
+// D3DQUERYTYPE_OCCLUSION / D3DQUERYTYPE_EVENT (CreateQuery).
+enum class GpuQueryType : uint8_t { Occlusion, Event };
+
 // On-disk shader cache counters since the backend was created.
 struct GpuShaderCacheStats {
     uint32_t msl_hits = 0, msl_misses = 0, msl_writes = 0; // bytecode_msl/<hash>.msl
@@ -151,7 +175,11 @@ struct GpuMaterial {
 };
 
 struct GpuDrawDesc {
-    uint64_t target = 0;        // CreateRenderTarget handle
+    uint64_t target = 0;        // CreateRenderTarget handle (D3D9 render target 0)
+    // D3D9 render targets 1..3 (SetRenderTarget(1..3)), 0 = unbound. Same size as `target`; the
+    // pixel shader's oC1..oC3 go there (the fixed-function stage writes target 0 only).
+    uint64_t extra_targets[kGpuMaxRenderTargets - 1]{};
+    uint32_t extra_write_masks[kGpuMaxRenderTargets - 1] = {0xF, 0xF, 0xF}; // D3DRS_COLORWRITEENABLE1..3
     uint64_t depth_stencil = 0; // CreateDepthStencil handle; 0 = the target's own depth-stencil
     GpuPrimitive primitive = GpuPrimitive::Triangles;
     GpuVertexAttribute attrs[kGpuAttrCount];
@@ -216,6 +244,26 @@ struct GpuDrawDesc {
     bool point_sprite_enable = false;                    // D3DRS_POINTSPRITEENABLE: texcoords = point coord
     bool point_scale_enable = false;                     // D3DRS_POINTSCALEENABLE
     float point_scale_a = 1.0f, point_scale_b = 0.0f, point_scale_c = 0.0f; // D3DRS_POINTSCALE_A/B/C
+
+    // ---- Fog (D3DRS_FOG*). Table (pixel) fog wins over vertex fog. Factor f: 1 = no fog;
+    // final rgb = f * colour + (1 - f) * fog_color, after the texture stages / a ps_1_x..2_x pixel
+    // shader (ps_3_0 does its own fog). Modes are D3DFOGMODE: NONE 0, EXP 1, EXP2 2, LINEAR 3.
+    bool fog_enable = false;     // D3DRS_FOGENABLE
+    uint32_t fog_color = 0;      // D3DRS_FOGCOLOR (0xAARRGGBB, alpha ignored)
+    uint32_t fog_table_mode = 0; // D3DRS_FOGTABLEMODE: per pixel, from depth
+    uint32_t fog_vertex_mode = 0; // D3DRS_FOGVERTEXMODE: per vertex (fixed-function vertex stage);
+                                  // NONE = the vertex's specular alpha, a vertex shader = its oFog
+    bool fog_range = false;      // D3DRS_RANGEFOGENABLE: vertex fog from the eye distance, not z
+    // Table fog depth: eye-relative w when the projection is perspective (D3DPRASTERCAPS_WFOG),
+    // otherwise the z buffer value (ZFOG). The bridge decides from D3DTS_PROJECTION.
+    bool fog_wfog = false;
+    float fog_start = 0.0f, fog_end = 1.0f, fog_density = 1.0f; // D3DRS_FOGSTART / FOGEND / FOGDENSITY
+
+    // ---- User clip planes (SetClipPlane / D3DRS_CLIPPLANEENABLE). A vertex is kept where
+    // A*x + B*y + C*z + D*w >= 0. Fixed function: world space (untransformed vertices only;
+    // POSITIONT is never clipped). Vertex shader: clip space (its output position).
+    uint32_t clip_plane_enable = 0; // bit i = clip_planes[i]
+    float clip_planes[kGpuMaxClipPlanes][4]{};
 
     // ---- Programmable shaders (CreateShader handles; 0 = fixed function for that stage).
     // A programmable vertex shader reads `elements` (the declaration or FVF) instead of
@@ -292,10 +340,12 @@ public:
     void UpdateBufferRange(uint64_t handle, size_t offset, const void* data, size_t bytes, BufferUpdate mode);
     void DestroyBuffer(uint64_t handle);
 
-    // BGRA8 colour target with its own Depth32Float_Stencil8 depth-stencil, cleared to opaque
-    // black / depth 1 / stencil 0. The handle is also a texture handle (sampling the colour,
-    // e.g. for render-to-texture).
-    uint64_t CreateRenderTarget(uint32_t width, uint32_t height);
+    // Colour target (BGRA8, or one of the render-target-only formats: R16F, RG16F, RGBA16F, R32F,
+    // RGB10A2) with its own Depth32Float_Stencil8 depth-stencil, cleared to opaque black / depth 1
+    // / stencil 0. The handle is also a texture handle (sampling the colour, e.g. for
+    // render-to-texture; missing channels of R16F / RG16F / R32F sample as 1, as in D3D9).
+    uint64_t CreateRenderTarget(uint32_t width, uint32_t height, GpuTextureFormat format = GpuTextureFormat::BGRA8);
+    GpuTextureFormat RenderTargetFormat(uint64_t handle) const; // BGRA8 for unknown handles
     void DestroyRenderTarget(uint64_t handle);
     // Standalone Depth32Float_Stencil8 surface (D3D9 depth-stencil surface), cleared to depth 1 /
     // stencil 0. Draws and clears that name it share it between render targets; it must be at
@@ -323,11 +373,29 @@ public:
     GpuShaderCacheStats ShaderCacheStats() const;
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);
-    // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB; depth optional,
-    // read from `depth_stencil`, 0 = the target's own).
+    // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB, other formats
+    // converted and clamped to 0..1, missing channels 1; depth optional, read from
+    // `depth_stencil`, 0 = the target's own).
     bool ReadRenderTarget(uint64_t handle, uint32_t* argb, float* depth, uint64_t depth_stencil = 0);
+    // The target's own bytes (width * height * TargetBytesPerPixel, rows packed): floats above 1.0
+    // stay as they are.
+    bool ReadRenderTargetRaw(uint64_t handle, void* out, size_t bytes);
     // Replaces the target contents (depth optional, written to `depth_stencil`; stencil kept).
+    // argb is converted to the target's format.
     bool WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth, uint64_t depth_stencil = 0);
+
+    // ---- Queries (IDirect3DQuery9). Occlusion: samples that pass the depth / stencil test
+    // between BeginQuery and EndQuery, counted by Metal (MTLVisibilityResultModeCounting); clears
+    // are not counted. One occlusion query counts at a time (a BeginQuery ends the active one).
+    // Event: EndQuery marks the point in the command stream; ready once the GPU passed it.
+    uint64_t CreateQuery(GpuQueryType type);
+    void DestroyQuery(uint64_t handle);
+    void BeginQuery(uint64_t handle);
+    void EndQuery(uint64_t handle);
+    // True = ready (*value = visible samples; event: 1). False = the GPU has not finished it yet
+    // (D3D9 S_FALSE); the command buffer holding it is submitted so it will finish. A query never
+    // issued is ready with 0.
+    bool GetQueryResult(uint64_t handle, uint64_t* value);
     // Submits the pending work without waiting (end of a frame).
     void Flush();
 

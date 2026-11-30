@@ -9,8 +9,8 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 *(Todos los P0 completados.)*
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
-- [ ] **Desacoplar `gpu/` de enums D3D9 (Metal 4):** handles de estado neutrales, migrando enums D3D9 fuera de `MetalBackend::Draw`.
-- [ ] **D3D9 P1 (restante):** MRT + RTs flotantes, fog + texgen + clip planes, queries reales (`MTLVisibilityResultBuffer`/`MTLSharedEvent`), gamma ramp y `test_d3d9_gpu_vs_ref`.
+- [ ] **Desacoplar `gpu/` de enums D3D9 (Metal 4):** handles de estado neutrales, migrando enums D3D9 fuera de `MetalBackend::Draw` (ver [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md)).
+- [ ] **D3D9 P1 (opcional/restante):** texgen, gamma ramp al presentar y `test_d3d9_gpu_vs_ref`.
 - [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
@@ -22,13 +22,16 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ### Referentes externos y transversales por revisar/implementar
 - [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
-- [ ] **Arnés de medición contra CrossOver / Sikarugir (`PLAN.md`):** script/perfilado reproducible (FPS promedio y 1 % bajo, ms de CPU de la capa de traducción, memoria residente y energía con Instruments) para validar la regla de rendimiento.
 
 ## In progress
 
-*(Vacío — listo para Lote 6 o validación en vivo de Pleasantview 3D en `sims2-mac`.)*
+*(Vacío — P0 y P1 de D3D9, stack 2D de DirectDraw, `dinput8` y arnés de medición completos. Siguiente gran hito: migración a `render_core/gpu/` sobre Metal 4 guiada por `d3d9_bench`.)*
 
 ## Done
+
+- [x] 2026-11-30: **D3D9 P1 final (MRT 4 RTs + RTs flotantes + Fog & 6 Clip Planes + `MTLMathModeSafe` + Queries reales):** `R16F`/`G16R16F`/`A16B16G16R16F`/`R32F`/`A2R10G10B10` (`BGR10A2Unorm`), 4 RTs simultáneos (`oC0..oC3`, `kTranslatorVersion = 4`), `MTLMathModeSafe` en compilación MSL (`metal_backend.mm` + `shader_aot.mm`), niebla de tabla/vértice, 6 clip planes (`[[clip_distance]]`), queries reales de oclusión (`MTLVisibilityResultModeCounting`) y evento, y caps actualizados (`NumSimultaneousRTs=4`, `MaxUserClipPlanes=6`). Probado en GPU Metal real (`ctest` 13/13); pendiente prueba en `.app` empaquetada.
+- [x] 2026-11-30: **Conexión `DDrawPresenter` ↔ `x86_ddraw.cpp`:** `SetDDrawPresenter` conectando `Flip()`, `Blt`/`BltFast`, `Unlock` y `SetEntries()` (animación de paleta viva P8 sin re-subir píxeles) con `TestDdrawPresenterEndToEnd` en GPU Metal real (`ctest` 13/13).
+- [x] 2026-11-30: **Arnés de medición (`tools/d3d9_bench.cpp` + `docs/medicion.md`):** benchmark headless reproducible de 5.000 draws alternando estado (línea base M4 Pro: 77,7 ms/frame, 15,5 µs/draw, 41 MB RSS, 100 % Metal GPU) y guía `xctrace`/Instruments contra CrossOver y Sikarugir.
 
 - [x] 2026-11-30: **D3D9 P1 (8 luces FFP + point sprites + caps `0x13B`/`8` + telemetría al cerrar):** iluminación FFP de 8 luces (direccional, puntual con rango/atenuación, foco con Theta/Phi/Falloff, material, ambiente, especular, normales) en [basic.metal](src/render_core/shaders/basic.metal), [metal_backend.mm](src/render_core/metal_backend.mm) y [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp); restaurados `VertexProcessingCaps=0x13B` y `MaxActiveLights=8` ([x86_shims_dx.cpp](src/x86_recomp/x86_shims_dx.cpp), ref. `Sims2EP9.exe 0x6b2980-0x6b29c5`); `POINTLIST`/point sprites en Metal sin fallback; telemetría al cerrar de caché de shaders y rechazos de `CheckDeviceFormat`. Probado con `ctest` (13/13 en Metal real); pendiente prueba en `sims2-mac` empaquetado.
 - [x] 2026-11-30: **Shim `dinput8.dll` sobre SDL2 (`dinput8_types.hpp`, `x86_dinput8.{hpp,cpp}`, `test_dinput8.cpp`):** `DirectInput8Create`, `IDirectInput8A` (11 slots), `IDirectInputDevice8A` (32 slots) con `SetDataFormat` por objeto, teclado/ratón/gamepad SDL2 + buffer de eventos `GetDeviceData` y 52 llamadas COM x86 verificando pila. Probado con `ctest` (13/13).

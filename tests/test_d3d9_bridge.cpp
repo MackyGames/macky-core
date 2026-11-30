@@ -481,10 +481,16 @@ void BuildCapsScript(Script& s, Env& env) {
     ExpectFormat(s, env, kUsageAutoGen, kRtypeCube, kFmtA8R8G8B8, kOk);
     ExpectFormat(s, env, 0, kRtypeVolume, kFmtA8R8G8B8, kOk);
     ExpectFormat(s, env, 0, kRtypeVolume, kFmtDxt1, kOk);
-    // Not on the GPU yet: float render targets, depth textures, cube / volume render targets,
-    // autogen on volumes, vertex texture fetch.
-    ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtR16F, kNotAvailable);
-    ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtA16B16G16R16F, kNotAvailable);
+    // P1: float and 10-bit render targets (MRT up to 4).
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtR16F, kOk);
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, kFmtA16B16G16R16F, kOk);
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, 112u, kOk);   // G16R16F
+    ExpectFormat(s, env, kUsageRt, kRtypeSurface, 114u, kOk);   // R32F
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, 35u, kOk);    // A2R10G10B10
+    ExpectFormat(s, env, kUsageRt | 0x80000u, kRtypeTexture, 114u, kNotAvailable); // R32F + QUERY_POSTPIXELSHADER_BLENDING
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, 116u, kNotAvailable);            // A32B32G32R32F: not yet
+    // Not on the GPU yet: depth textures, cube / volume render targets, autogen on volumes,
+    // vertex texture fetch.
     ExpectFormat(s, env, kUsageDs, kRtypeTexture, kFmtIntz, kNotAvailable);
     ExpectFormat(s, env, kUsageDs, kRtypeTexture, kFmtD24S8, kNotAvailable);
     ExpectFormat(s, env, kUsageRt, kRtypeCube, kFmtA8R8G8B8, kNotAvailable);
@@ -496,14 +502,15 @@ void BuildCapsScript(Script& s, Env& env) {
     s.ComOk(env.d3d9, kD3d9GetDeviceCaps, [&env] { return std::vector<uint32_t>{0u, 1u, env.caps}; });
     s.Host([&env] {
         auto cap = [&env](uint32_t dword) { return env.U32(env.caps + dword * 4u); };
-        assert(cap(60) == 1u);                       // NumSimultaneousRTs: no MRT yet
+        assert(cap(60) == 4u);                       // NumSimultaneousRTs: MRT (P1)
+        assert((cap(8) & 0xC4000u) == 0xC4000u);     // INDEPENDENTWRITEMASKS, MRTINDEPENDENTBITDEPTHS, MRTPOSTPIXELSHADERBLENDING
         assert(cap(34) != 0u);                       // StencilCaps (P0.3)
         assert((cap(34) & 0x100u) != 0u);            // D3DSTENCILCAPS_TWOSIDED
         // Lote 5A: 8 FFP lights on Metal. VertexProcessingCaps with DIRECTIONALLIGHTS (0x8) and
         // POSITIONALLIGHTS (0x10): Sims2EP9.exe 0x6b2980-0x6b29c5 needs them for HW T&L.
         assert(cap(39) == 0x13Bu);                   // VertexProcessingCaps
         assert(cap(40) == 8u);                       // MaxActiveLights
-        assert(cap(41) == 0u);                       // MaxUserClipPlanes: not applied yet
+        assert(cap(41) == 6u);                       // MaxUserClipPlanes (P1: [[clip_distance]])
         assert((cap(15) & 0x800u) && (cap(15) & 0x2000u));       // CUBEMAP, VOLUMEMAP (P0.4)
         assert((cap(15) & 0x10000u) && (cap(15) & 0x8000u));     // MIPCUBEMAP, MIPVOLUMEMAP
         assert((cap(15) & (0x20000u | 0x40000u)) == 0);          // no CUBEMAP_POW2 / VOLUMEMAP_POW2
@@ -966,6 +973,98 @@ void LightPointFrame(Script& s, Env& env, Lot4& lot) {
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
 }
 
+// ---- P1 through the guest vtables: D3DRS_FOG* table fog, SetRenderTarget(1, R16F surface)
+// with a ps_2_0 writing oC0 + oC1, and real EVENT / OCCLUSION queries (CreateQuery, Issue,
+// GetData until S_OK). Every draw must stay on Metal.
+constexpr uint32_t kCreateQuery = 118, kQueryIssue = 6, kQueryGetData = 7;
+
+void P1Frame(Script& s, Env& env, Lot4& lot) {
+    static uint32_t verts = 0, occl = 0, evt = 0, data = 0, rt1 = 0, ps_tokens = 0, ps = 0;
+    static uint32_t got_occl = 0xFFFFFFFFu, got_evt = 0;
+    s.Host([&env] {
+        verts = env.e.GuestAlloc(3u * 4u * 20u);
+        data = env.e.GuestAlloc(16u);
+        assert(verts && data);
+        // Strip quads (TL, TR, BL, BR), white: A at z 0.25, B at z 0.75, C (MRT) at z 0.5.
+        auto quad = [](TVtx* v, float x, float y, float z) {
+            v[0] = {x, y, z, 1, 0xFFFFFFFFu}; v[1] = {x + 30, y, z, 1, 0xFFFFFFFFu};
+            v[2] = {x, y + 30, z, 1, 0xFFFFFFFFu}; v[3] = {x + 30, y + 30, z, 1, 0xFFFFFFFFu};
+        };
+        TVtx v[12];
+        quad(&v[0], 10, 100, 0.25f);
+        quad(&v[4], 50, 100, 0.75f);
+        quad(&v[8], 100, 100, 0.5f);
+        env.e.WriteGuestBytes(verts, v, sizeof(v));
+        using namespace bc;
+        const std::vector<uint32_t> tokens = {0xFFFF0200u,
+                                              Ins(81, 5), Dst(kConst, 0), FloatBits(0), FloatBits(1), FloatBits(0), FloatBits(1),   // green
+                                              Ins(81, 5), Dst(kConst, 1), FloatBits(2.5f), FloatBits(0), FloatBits(0), FloatBits(1),
+                                              Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0),
+                                              Ins(1, 2), Dst(kColorOut, 1), Src(kConst, 1),
+                                              kEnd};
+        ps_tokens = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
+        assert(ps_tokens);
+        env.e.WriteGuestBytes(ps_tokens, tokens.data(), tokens.size() * 4u);
+    });
+    s.ComOk(env.dev_gpu, kCreateQuery, [&env] { return std::vector<uint32_t>{9u, env.out}; }); // OCCLUSION
+    s.Host([&env] { occl = env.U32(env.out); assert(occl); });
+    s.ComOk(env.dev_gpu, kCreateQuery, [&env] { return std::vector<uint32_t>{8u, env.out}; }); // EVENT
+    s.Host([&env] { evt = env.U32(env.out); assert(evt); });
+    s.ComOk(env.dev_gpu, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtR16F, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { rt1 = env.U32(env.out); assert(rt1); });
+    s.ComOk(env.dev_gpu, kCreatePixelShader, [&env] { return std::vector<uint32_t>{ps_tokens, env.out}; });
+    s.Host([&env] { ps = env.U32(env.out); assert(ps); });
+    for (const auto& st : {std::pair<uint32_t, uint32_t>{137u, 0u}, {7u, 0u}, {27u, 0u}, {15u, 0u}, {22u, 1u}})
+        s.ComOk(env.dev_gpu, kSetRenderState, [st] { return std::vector<uint32_t>{st.first, st.second}; });
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    // Table fog LINEAR 0..1, black: XYZRHW with an identity projection -> z fog, f = 1 - z.
+    for (const auto& st : {std::pair<uint32_t, uint32_t>{28u, 1u}, {34u, 0xFF000000u}, {35u, 3u}, {36u, FloatBits(0.0f)}, {37u, FloatBits(1.0f)}})
+        s.ComOk(env.dev_gpu, kSetRenderState, [st] { return std::vector<uint32_t>{st.first, st.second}; });
+    s.ComOk(occl, kQueryIssue, [] { return std::vector<uint32_t>{2u}; }); // D3DISSUE_BEGIN
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, verts, 20u}; });
+    s.ComOk(occl, kQueryIssue, [] { return std::vector<uint32_t>{1u}; }); // D3DISSUE_END
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, verts + 80u, 20u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{28u, 0u}; });
+    // MRT: R16F surface as render target 1, ps_2_0 writes green to RT0 and 2.5 to RT1.
+    s.ComOk(env.dev_gpu, kSetRenderTarget, [] { return std::vector<uint32_t>{1u, rt1}; });
+    s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{ps}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, verts + 160u, 20u}; });
+    s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kSetRenderTarget, [] { return std::vector<uint32_t>{1u, 0u}; });
+    s.ComOk(evt, kQueryIssue, [] { return std::vector<uint32_t>{1u}; });
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    // GetData(D3DGETDATA_FLUSH) until S_OK (S_FALSE while the GPU works).
+    for (int i = 0; i < 200; ++i) {
+        s.Com(occl, kQueryGetData, [] { return std::vector<uint32_t>{data, 4u, 1u}; }, [&env](uint32_t hr) {
+            assert(hr == kOk || hr == 1u);
+            if (hr == kOk && got_occl == 0xFFFFFFFFu) got_occl = env.U32(data);
+        });
+        s.Com(evt, kQueryGetData, [] { return std::vector<uint32_t>{data + 4u, 4u, 1u}; }, [&env](uint32_t hr) {
+            assert(hr == kOk || hr == 1u);
+            if (hr == kOk) got_evt = env.U32(data + 4u);
+        });
+        s.Host([] { if (got_occl == 0xFFFFFFFFu || !got_evt) usleep(2000); });
+    }
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        const auto near = [&lot](const char* what, uint32_t x, uint32_t y, uint32_t rgb) {
+            const uint32_t got = lot.At(x, y);
+            if (!Near(got, rgb, 2)) std::cerr << "[test_d3d9_bridge] " << what << ": 0x" << std::hex << got << ", expected 0x" << rgb << std::dec << "\n";
+            assert(Near(got, rgb, 2));
+        };
+        near("D3DRS_FOG linear table fog, z 0.25", 25, 115, 0xBFBFBFu);
+        near("D3DRS_FOG linear table fog, z 0.75", 65, 115, 0x404040u);
+        near("MRT draw, render target 0", 115, 115, kGreen);
+        if (got_occl != 900u || got_evt != 1u)
+            std::cerr << "[test_d3d9_bridge] guest queries: occlusion " << got_occl << " event " << got_evt << "\n";
+        assert(got_occl == 900u); // 30 x 30 pixels
+        assert(got_evt == 1u);
+        std::cout << "[test_d3d9_bridge] p1_frame: D3DRS_FOG table fog, SetRenderTarget(1, R16F) MRT, OCCLUSION (900) and EVENT queries via the guest vtables on Metal OK.\n";
+    });
+}
+
 void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::string& gpu_log) {
     s.Host([&env] { env.vtx = env.e.GuestAlloc(64u); assert(env.vtx); });
     // Reference rasterizer device: the calls and the depth-stencil bookkeeping.
@@ -993,6 +1092,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     LockRangeFrame(s, env, lot);
     LockDiscardFrame(s, env, lot);
     LightPointFrame(s, env, lot);
+    P1Frame(s, env, lot);
     s.Host([&cap, &gpu_log] {
         gpu_log = cap.End();
         setenv("MACKY_USE_SOFTRASTER", "1", 1);
@@ -1515,6 +1615,339 @@ void TestBackendLightingAndPoints(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] lighting_points: 8-light FFP (directional / point / spot / ambient / specular) and point sprites on Metal OK.\n";
 }
 
+// ---- P1 on the backend: MRT + float targets, fog, user clip planes, occlusion / event queries.
+
+
+float Half(uint16_t h) {
+    __fp16 v;
+    std::memcpy(&v, &h, 2);
+    return static_cast<float>(v);
+}
+
+// Pretransformed full-target quad through the pixel shader `ps` onto rt0 (+ rt1 as RT1).
+bool DrawPsQuad(macky::MetalBackend& gpu, uint64_t ps, uint64_t rt0, uint64_t rt1, uint32_t w, uint32_t h) {
+    const BVtx v[6] = {{0, 0, 0.5f, 1, 0}, {float(w), 0, 0.5f, 1, 0}, {0, float(h), 0.5f, 1, 0},
+                       {float(w), 0, 0.5f, 1, 0}, {float(w), float(h), 0.5f, 1, 0}, {0, float(h), 0.5f, 1, 0}};
+    static const std::vector<float> consts(224 * 4, 0.0f);
+    static const int32_t ints[16][4] = {};
+    static const uint32_t bools[16] = {};
+    macky::GpuDrawDesc g;
+    g.target = rt0;
+    g.extra_targets[0] = rt1;
+    g.pretransformed = true;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+    g.streams[0].data = v;
+    g.streams[0].size = sizeof(v);
+    g.streams[0].stride = sizeof(BVtx);
+    g.count = 6;
+    g.cull = 1;
+    g.viewport[2] = float(w); g.viewport[3] = float(h); g.viewport[5] = 1.0f;
+    g.pixel_shader = ps;
+    g.ps_float = consts.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+    return gpu.Draw(g);
+}
+
+void TestBackendMrtAndFloatTargets(macky::MetalBackend& gpu) {
+    using namespace bc;
+    // ps_2_0: oC0 = red, oC1 = (2.5, 0.25, 0, 1): above 1.0 on purpose.
+    const std::vector<uint32_t> ps = {0xFFFF0200u,
+                                      Ins(81, 5), Dst(kConst, 0), FloatBits(1), FloatBits(0), FloatBits(0), FloatBits(1),
+                                      Ins(81, 5), Dst(kConst, 1), FloatBits(2.5f), FloatBits(0.25f), FloatBits(0), FloatBits(1),
+                                      Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0),
+                                      Ins(1, 2), Dst(kColorOut, 1), Src(kConst, 1),
+                                      kEnd};
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    assert(psh);
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t rt0 = gpu.CreateRenderTarget(W, H);
+    const uint64_t rt1 = gpu.CreateRenderTarget(W, H, macky::GpuTextureFormat::RGBA16F);
+    const uint64_t rt_bgra = gpu.CreateRenderTarget(W, H);
+    assert(rt0 && rt1 && rt_bgra);
+    assert(gpu.RenderTargetFormat(rt1) == macky::GpuTextureFormat::RGBA16F);
+    bool ok = DrawPsQuad(gpu, psh, rt0, rt1, W, H);
+    assert(ok);
+    std::vector<uint32_t> px(W * H);
+    ok = gpu.ReadRenderTarget(rt0, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("MRT RT0 (oC0)", px[4 * W + 4], 0xFFFF0000u, 0);
+    std::vector<uint16_t> half(W * H * 4);
+    ok = gpu.ReadRenderTargetRaw(rt1, half.data(), half.size() * 2);
+    assert(ok);
+    const float r = Half(half[(4 * W + 4) * 4 + 0]), g = Half(half[(4 * W + 4) * 4 + 1]);
+    if (std::abs(r - 2.5f) > 1e-3f || std::abs(g - 0.25f) > 1e-3f)
+        std::cerr << "[test_d3d9_bridge] MRT RT1 float: r=" << r << " g=" << g << "\n";
+    assert(std::abs(r - 2.5f) < 1e-3f); // RGBA16F target: not saturated
+    assert(std::abs(g - 0.25f) < 1e-3f);
+    ok = gpu.ReadRenderTarget(rt1, px.data(), nullptr); // converted readback: clamped
+    assert(ok);
+    ExpectSample("MRT RT1 as ARGB", px[4 * W + 4], 0xFFFF4000u, 1);
+    // Same shader with RT1 on a BGRA8 target: oC1 saturated there.
+    ok = DrawPsQuad(gpu, psh, rt0, rt_bgra, W, H);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt_bgra, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("MRT RT1 BGRA8 (saturated)", px[4 * W + 4], 0xFFFF4000u, 1);
+    // ... and with no RT1 bound: oC1 goes nowhere, RT0 still drawn.
+    ok = DrawPsQuad(gpu, psh, rt_bgra, 0, W, H);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt_bgra, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("MRT shader with one target", px[4 * W + 4], 0xFFFF0000u, 0);
+
+    // A2R10G10B10: D3D9's bit layout (blue low). Red quad -> R = 1023 in bits 20-29, A = 3.
+    const uint64_t rt10 = gpu.CreateRenderTarget(W, H, macky::GpuTextureFormat::RGB10A2);
+    assert(rt10);
+    gpu.ClearRenderTarget(rt10, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    ok = DrawQuad(gpu, rt10, 0, 0, 0, W, H, 0.5f, 0xFFFF0000u, {});
+    assert(ok);
+    std::vector<uint32_t> raw(W * H);
+    ok = gpu.ReadRenderTargetRaw(rt10, raw.data(), raw.size() * 4);
+    assert(ok);
+    if (raw[4 * W + 4] != 0xFFF00000u) std::cerr << "[test_d3d9_bridge] A2R10G10B10 raw 0x" << std::hex << raw[4 * W + 4] << std::dec << "\n";
+    assert(raw[4 * W + 4] == 0xFFF00000u);
+
+    // R16F render-to-texture: 0.5 in red, sampled back as (0.5, 1, 1, 1) like D3D9.
+    const uint64_t rt16 = gpu.CreateRenderTarget(W, H, macky::GpuTextureFormat::R16F);
+    assert(rt16);
+    gpu.ClearRenderTarget(rt16, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    ok = DrawQuad(gpu, rt16, 0, 0, 0, W, H, 0.5f, 0xFF808080u, {});
+    assert(ok);
+    gpu.ClearRenderTarget(rt0, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    ok = DrawQuad(gpu, rt0, 0, 0, 0, W, H, 0.5f, 0xFFFFFFFFu, [rt16](macky::GpuDrawDesc& d) {
+        d.stages[0].color_op = 2; d.stages[0].color_arg1 = 2; // SELECTARG1 TEXTURE
+        d.stages[0].alpha_op = 2; d.stages[0].alpha_arg1 = 2;
+        d.stages[0].texture = rt16;
+        d.depth_test = false;
+    });
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt0, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("R16F sampled (r, 1, 1, 1)", px[4 * W + 4], 0xFF80FFFFu, 1);
+
+    gpu.DestroyRenderTarget(rt16);
+    gpu.DestroyRenderTarget(rt10);
+    gpu.DestroyRenderTarget(rt_bgra);
+    gpu.DestroyRenderTarget(rt1);
+    gpu.DestroyRenderTarget(rt0);
+    std::cout << "[test_d3d9_bridge] mrt_float: oC0/oC1 to two targets, RGBA16F unclamped (2.5), A2R10G10B10, R16F sampling on Metal OK.\n";
+}
+
+void TestBackendFog(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 32, H = 32;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    assert(rt);
+    // Table fog LINEAR, z-based (start 0, end 1): f = 1 - z. White quads at z 0.25 / 0.75 under
+    // black fog -> 0.75 * 255 and 0.25 * 255.
+    auto fog = [](macky::GpuDrawDesc& d) {
+        d.fog_enable = true; d.fog_color = 0xFF000000u; d.fog_table_mode = 3; d.fog_start = 0.0f; d.fog_end = 1.0f;
+        d.depth_test = false;
+    };
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    bool ok = DrawQuad(gpu, rt, 0, 0, 0, 16, 32, 0.25f, 0xFFFFFFFFu, fog);
+    ok = ok && DrawQuad(gpu, rt, 0, 16, 0, 32, 32, 0.75f, 0xFFFFFFFFu, fog);
+    assert(ok);
+    std::vector<uint32_t> px(W * H);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("linear table fog z 0.25", px[16 * W + 4], 0xFFBFBFBFu, 2);
+    ExpectSample("linear table fog z 0.75", px[16 * W + 24], 0xFF404040u, 2);
+    // EXP with density 2 at z 0.5: e^-1 = 0.368, red fog -> red + 0.368 * (white - red).
+    ok = DrawQuad(gpu, rt, 0, 0, 0, 32, 32, 0.5f, 0xFFFFFFFFu, [](macky::GpuDrawDesc& d) {
+        d.fog_enable = true; d.fog_color = 0xFFFF0000u; d.fog_table_mode = 1; d.fog_density = 2.0f; d.depth_test = false;
+    });
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("exp table fog", px[16 * W + 16], 0xFFFF5E5Eu, 2);
+    // Vertex fog on POSITIONT: the specular alpha is the factor (0x40 / 255): white -> 0x40.
+    ok = DrawQuad(gpu, rt, 0, 0, 0, 32, 32, 0.5f, 0x40FFFFFFu, [](macky::GpuDrawDesc& d) {
+        d.fog_enable = true; d.fog_color = 0xFF000000u; d.depth_test = false;
+        d.attrs[macky::kGpuAttrColor1] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16}; // specular = diffuse bytes
+        d.default_diffuse = 0xFFFFFFFFu;
+    });
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("vertex fog from specular alpha", px[16 * W + 16], 0x40404040u, 1);
+    // Same table fog through a ps_2_0 (mov oC0, c0 white): fog applied after the pixel shader.
+    using namespace bc;
+    const std::vector<uint32_t> ps = {0xFFFF0200u, Ins(81, 5), Dst(kConst, 0), FloatBits(1), FloatBits(1), FloatBits(1), FloatBits(1),
+                                      Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), kEnd};
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    assert(psh);
+    ok = DrawQuad(gpu, rt, 0, 0, 0, 32, 32, 0.25f, 0, [&](macky::GpuDrawDesc& d) {
+        fog(d);
+        d.pixel_shader = psh;
+        static const std::vector<float> consts(224 * 4, 0.0f);
+        static const int32_t ints[16][4] = {};
+        static const uint32_t bools[16] = {};
+        d.ps_float = consts.data(); d.ps_int = &ints[0][0]; d.ps_bool = bools;
+        d.stage_count = 0;
+    });
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("linear table fog after ps_2_0", px[16 * W + 16], 0xFFBFBFBFu, 2);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] fog: LINEAR / EXP table fog (FFP and after ps_2_0), vertex fog factor on Metal OK.\n";
+}
+
+struct UVtx { float x, y, z; uint32_t color; }; // XYZ | DIFFUSE
+
+void TestBackendClipPlanes(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 32, H = 32;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    assert(rt);
+    // One triangle covering the whole target (NDC), identity transforms.
+    const UVtx v[3] = {{-1, 3, 0.5f, 0xFF00FF00u}, {3, -1, 0.5f, 0xFF00FF00u}, {-1, -1, 0.5f, 0xFF00FF00u}};
+    auto base = [&](macky::GpuDrawDesc& g) {
+        g.target = rt;
+        g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float3, 0, 0};
+        g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 12};
+        g.streams[0].data = v;
+        g.streams[0].size = sizeof(v);
+        g.streams[0].stride = sizeof(UVtx);
+        g.count = 3;
+        g.cull = 1;
+        g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+        for (int i = 0; i < 4; ++i) g.wvp[i * 5] = g.world[i * 5] = g.view[i * 5] = 1.0f;
+        g.stage_count = 1;
+        g.stages[0].color_op = 2; g.stages[0].color_arg1 = 0; // SELECTARG1 DIFFUSE
+        g.stages[0].alpha_op = 2; g.stages[0].alpha_arg1 = 0;
+    };
+    // Fixed function, world space: plane x >= 0.25 keeps the right part (x > 0.25 in NDC = column 20+).
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    macky::GpuDrawDesc g;
+    base(g);
+    g.clip_plane_enable = 1u << 3; // plane 3, to check the mask is per plane
+    g.clip_planes[3][0] = 1.0f; g.clip_planes[3][3] = -0.25f;
+    bool ok = gpu.Draw(g);
+    assert(ok);
+    std::vector<uint32_t> px(W * H);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("FF clip plane: clipped side", px[16 * W + 8], 0xFF000000u, 0);
+    ExpectSample("FF clip plane: kept side", px[16 * W + 28], 0xFF00FF00u, 0);
+    // World matrix in play: translate x by -0.5, plane x >= 0 in world space -> object x >= 0.5
+    // (the plane moves with the world, not with the object).
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    macky::GpuDrawDesc gw;
+    base(gw);
+    gw.world[12] = -0.5f; // the wvp stays identity: only the clip test sees the world matrix
+    gw.clip_plane_enable = 1u;
+    gw.clip_planes[0][0] = 1.0f;
+    ok = gpu.Draw(gw);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("FF clip plane in world space: clipped", px[16 * W + 20], 0xFF000000u, 0);
+    ExpectSample("FF clip plane in world space: kept", px[16 * W + 28], 0xFF00FF00u, 0);
+    // Disabled plane: nothing clipped.
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    g.clip_plane_enable = 0;
+    ok = gpu.Draw(g);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("clip planes off", px[16 * W + 8], 0xFF00FF00u, 0);
+
+    // vs_2_0 (mov oPos, v0; mov oD0, c0): clip space plane y >= 0 keeps the top half.
+    using namespace bc;
+    const std::vector<uint32_t> vs = {0xFFFE0200u,
+                                      Ins(31, 2), 0x80000000u, Dst(kInput, 0),  // dcl_position v0
+                                      Ins(1, 2), Dst(4, 0), Src(kInput, 0),     // mov oPos, v0
+                                      Ins(1, 2), Dst(5, 0), Src(kConst, 0),     // mov oD0, c0
+                                      kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    assert(vsh);
+    std::vector<float> vconst(256 * 4, 0.0f);
+    vconst[0] = 0.0f; vconst[1] = 0.0f; vconst[2] = 1.0f; vconst[3] = 1.0f; // blue
+    const int32_t ints[16][4] = {};
+    const uint32_t bools[16] = {};
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    macky::GpuDrawDesc gv;
+    base(gv);
+    gv.vertex_shader = vsh;
+    gv.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    gv.element_count = 1;
+    gv.vs_float = vconst.data(); gv.vs_int = &ints[0][0]; gv.vs_bool = bools;
+    gv.clip_plane_enable = 1u;
+    gv.clip_planes[0][1] = 1.0f;
+    ok = gpu.Draw(gv);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok);
+    ExpectSample("VS clip plane: top kept", px[4 * W + 4], 0xFF0000FFu, 0);
+    ExpectSample("VS clip plane: bottom clipped", px[28 * W + 4], 0xFF000000u, 0);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] clip_planes: FF world-space and vs_2_0 clip-space user planes clip on Metal OK.\n";
+}
+
+uint64_t WaitQuery(macky::MetalBackend& gpu, uint64_t q) {
+    uint64_t v = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (gpu.GetQueryResult(q, &v)) return v;
+        usleep(1000);
+    }
+    std::cerr << "[test_d3d9_bridge] query never completed\n";
+    assert(false);
+    return 0;
+}
+
+void TestBackendQueries(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 32, H = 32;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    assert(rt);
+    gpu.ClearRenderTarget(rt, 7, 0xFF000000u, 1.0f, nullptr, 0);
+    // Occluder: left half at z 0.2 (not counted: no query active).
+    bool ok = DrawQuad(gpu, rt, 0, 0, 0, 16, 32, 0.2f, 0xFFFF0000u, {});
+    assert(ok);
+    const uint64_t hidden = gpu.CreateQuery(macky::GpuQueryType::Occlusion);
+    const uint64_t visible = gpu.CreateQuery(macky::GpuQueryType::Occlusion);
+    const uint64_t split = gpu.CreateQuery(macky::GpuQueryType::Occlusion);
+    const uint64_t cleared = gpu.CreateQuery(macky::GpuQueryType::Occlusion);
+    const uint64_t event = gpu.CreateQuery(macky::GpuQueryType::Event);
+    assert(hidden && visible && split && cleared && event);
+    // Behind the occluder (z 0.5 over the left half): 0 samples.
+    gpu.BeginQuery(hidden);
+    ok = DrawQuad(gpu, rt, 0, 0, 0, 16, 32, 0.5f, 0xFF00FF00u, {});
+    gpu.EndQuery(hidden);
+    // 8 x 8 quad on the free right half: 64 samples.
+    gpu.BeginQuery(visible);
+    ok = ok && DrawQuad(gpu, rt, 0, 16, 0, 24, 8, 0.5f, 0xFF00FF00u, {});
+    gpu.EndQuery(visible);
+    // Spanning a submit: 64 samples, Flush, 64 more -> 128 (slots of two command buffers).
+    gpu.BeginQuery(split);
+    ok = ok && DrawQuad(gpu, rt, 0, 16, 8, 24, 16, 0.5f, 0xFF0000FFu, {});
+    gpu.Flush();
+    ok = ok && DrawQuad(gpu, rt, 0, 24, 8, 32, 16, 0.5f, 0xFF0000FFu, {});
+    gpu.EndQuery(split);
+    // A rect Clear inside a query is not a draw: 0.
+    gpu.BeginQuery(cleared);
+    const int32_t rect[4] = {16, 16, 32, 32};
+    gpu.ClearRenderTarget(rt, 1, 0xFFFFFFFFu, 1.0f, rect, 1);
+    gpu.EndQuery(cleared);
+    gpu.EndQuery(event);
+    assert(ok);
+    const uint64_t n_hidden = WaitQuery(gpu, hidden), n_visible = WaitQuery(gpu, visible);
+    const uint64_t n_split = WaitQuery(gpu, split), n_cleared = WaitQuery(gpu, cleared), n_event = WaitQuery(gpu, event);
+    if (n_hidden != 0 || n_visible != 64 || n_split != 128 || n_cleared != 0 || n_event != 1)
+        std::cerr << "[test_d3d9_bridge] queries: hidden " << n_hidden << " visible " << n_visible << " split " << n_split
+                  << " cleared " << n_cleared << " event " << n_event << "\n";
+    assert(n_hidden == 0);
+    assert(n_visible == 64);
+    assert(n_split == 128);
+    assert(n_cleared == 0);
+    assert(n_event == 1);
+    // Re-issued: the old count is gone.
+    gpu.BeginQuery(visible);
+    gpu.EndQuery(visible);
+    assert(WaitQuery(gpu, visible) == 0);
+    for (uint64_t q : {hidden, visible, split, cleared, event}) gpu.DestroyQuery(q);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] queries: occlusion (0 hidden / 64 visible / 128 across a submit / clears not counted) and event on Metal OK.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1533,6 +1966,10 @@ int main(int argc, char** argv) {
             TestRingConstantsIsolation(gpu);
             TestPresentToLayer(gpu);
             TestBackendLightingAndPoints(gpu);
+            TestBackendMrtAndFloatTargets(gpu);
+            TestBackendFog(gpu);
+            TestBackendClipPlanes(gpu);
+            TestBackendQueries(gpu);
         } else {
             std::cout << "[test_d3d9_bridge] no Metal device or metallib (" << metallib << "): GPU checks skipped\n";
         }
@@ -1579,7 +2016,8 @@ int main(int argc, char** argv) {
                                  gpu_log.find("pointlist") == std::string::npos &&
                                  gpu_log.find("point list off the Metal path") == std::string::npos &&
                                  gpu_log.find("dropped") == std::string::npos;
-        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !light_point)
+        const bool p1 = gpu_log.find("p1_frame: D3DRS_FOG table fog") != std::string::npos;
+        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !light_point || !p1)
             std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
         assert(on_metal);
         assert(!fell_back);
@@ -1589,6 +2027,7 @@ int main(int argc, char** argv) {
         assert(lock_range);
         assert(lock_discard);
         assert(light_point);
+        assert(p1);
         std::cout << "[test_d3d9_bridge] SetDepthStencilSurface + STENCILENABLE drawn on Metal, no fallback.\n";
         std::cout << "[test_d3d9_bridge] mipmapped 2D + cube texture (ps_2_0 dcl_cube) drawn on Metal, no fallback.\n";
         std::cout << "[test_d3d9_bridge] lock_range + lock_discard_nooverwrite drawn on Metal, no fallback.\n";

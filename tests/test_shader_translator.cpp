@@ -151,6 +151,52 @@ void TestCubeAndVolumeSamplers() {
     CompileMslWithMetalToolchain(tr.msl_source, "cube_volume_ps_bc");
 }
 
+// P1: a ps_2_0 writing oC0 and oC1 (MRT) emits one [[color(n)]] per output and compiles with the
+// Metal toolchain, also as the floating-point-target variant (MACKY_RT1_FLOAT: oC1 unclamped).
+// A vs_2_0 carries fog, fog_w and the 6 clip distances.
+void TestMrtPixelShaderAndVsClip() {
+    auto Ins = [](uint32_t op, uint32_t len) { return op | (len << 24); };
+    auto Bits = [](uint32_t type) { return ((type & 7u) << 28) | ((type & 0x18u) << 8); };
+    auto Dst = [&](uint32_t type, uint32_t num) { return 0x80000000u | Bits(type) | (0xFu << 16) | num; };
+    auto Src = [&](uint32_t type, uint32_t num) { return 0x80000000u | Bits(type) | (0xE4u << 16) | num; };
+    auto F = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    constexpr uint32_t kConst = 2, kRastOut = 4, kAttrOut = 5, kColorOut = 8, kInput = 1;
+    const std::vector<uint32_t> ps = {
+        0xFFFF0200u,
+        Ins(81, 5), Dst(kConst, 0), F(1.0f), F(0.0f), F(0.0f), F(1.0f),  // def c0, 1, 0, 0, 1
+        Ins(81, 5), Dst(kConst, 1), F(2.5f), F(0.25f), F(0.0f), F(1.0f), // def c1, 2.5, 0.25, 0, 1
+        Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0),                    // mov oC0, c0
+        Ins(1, 2), Dst(kColorOut, 1), Src(kConst, 1),                    // mov oC1, c1
+        0x0000FFFFu};
+    macky::D3D9ShaderTranslator translator;
+    const macky::TranslatedShader tr = translator.TranslateBytecode(ps.data(), ps.size(), "macky_main");
+    if (!tr.success) std::cerr << "[mrt ps] " << tr.error << "\n";
+    assert(tr.success);
+    assert(tr.color_out_mask == 3u);
+    assert(tr.msl_source.find("float4 c0 [[color(0)]];") != std::string::npos);
+    assert(tr.msl_source.find("float4 c1 [[color(1)]];") != std::string::npos);
+    assert(tr.msl_source.find("[[color(2)]]") == std::string::npos);
+    assert(tr.msl_source.find("MACKY_RT1_FLOAT") != std::string::npos);
+    assert(tr.msl_source.find("macky_fog_factor") != std::string::npos); // ps_2_0: fixed-function fog
+    CompileMslWithMetalToolchain(tr.msl_source, "mrt_ps");
+    CompileMslWithMetalToolchain("#define MACKY_RT0_FLOAT 1\n#define MACKY_RT1_FLOAT 1\n" + tr.msl_source, "mrt_ps_float");
+
+    const std::vector<uint32_t> vs = {
+        0xFFFE0200u,
+        Ins(31, 2), 0x80000000u, Dst(kInput, 0),          // dcl_position v0
+        Ins(1, 2), Dst(kRastOut, 0), Src(kInput, 0),      // mov oPos, v0
+        Ins(1, 2), Dst(kRastOut, 1), Src(kConst, 0),      // mov oFog, c0
+        Ins(1, 2), Dst(kAttrOut, 0), Src(kConst, 0),      // mov oD0, c0
+        0x0000FFFFu};
+    const macky::TranslatedShader tv = translator.TranslateBytecode(vs.data(), vs.size(), "macky_main");
+    if (!tv.success) std::cerr << "[clip vs] " << tv.error << "\n";
+    assert(tv.success);
+    assert(tv.msl_source.find("float clip_distance [[clip_distance]] [6];") != std::string::npos);
+    assert(tv.msl_source.find("out.fog = oFog.x;") != std::string::npos);
+    CompileMslWithMetalToolchain(tv.msl_source, "clip_vs");
+    std::cout << "[test_shader_translator] MRT ps_2_0 (oC0 + oC1, float variant) and vs_2_0 fog / clip distances compile.\n";
+}
+
 void TestVertexAndIndexBuffers() {
     macky::IDirect3DVertexBuffer9 vb(64);
     void* ptr = nullptr;
@@ -1178,6 +1224,7 @@ int main(int argc, char** argv) {
     TestSims2Ps11AndModifiers();
     TestCubeAndVolumeSamplers();
     TestVertexAndIndexBuffers();
+    TestMrtPixelShaderAndVsClip();
     TestGpuFixedFunction(argc > 0 ? argv[0] : "test_shader_translator");
     std::cout << "[test_shader_translator] D3D9 ASM -> Metal (.air), buffers, GPU fixed function & programmable shaders passed.\n";
     return 0;
