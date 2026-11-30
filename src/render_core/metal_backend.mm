@@ -630,6 +630,15 @@ struct MetalBackend::Impl {
             !pd.fragmentFunction || pd.fragmentFunction.functionType != MTLFunctionTypeFragment) {
             return;
         }
+        // A fragment function that writes no color (every attachment Invalid or writeMask None)
+        // is stripped by Metal the same way: the serialize then fails with the same "expecting
+        // 'fragment' stage" (Sims 2 live log, pipeline no. 41, metal_pipelines_v4.binarchive).
+        bool writes_color = false;
+        for (NSUInteger i = 0; i < 8 && !writes_color; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
+            writes_color = ca.pixelFormat != MTLPixelFormatInvalid && ca.writeMask != MTLColorWriteMaskNone;
+        }
+        if (!writes_color) return;
         NSError* add_error = nil;
         if ([ar addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) ++archive_unsaved;
     }

@@ -45,8 +45,8 @@ El detalle está en [PLAN.md](PLAN.md). Lo que no se negocia:
 
 - **CPU:** recompilación estática a ARM64 primero. Si falla y no se encuentra solución, híbrida (estática con traducción de respaldo que se guarda en disco). **Nunca JIT pura. Nunca Rosetta 2.**
 - **Gráficos:** directo a Metal en una sola capa, estado en caché y cero copias.
-- **Shaders:** todo se traduce al instalar, con una pantalla de "Preparando shaders" como en Steam Deck. En partida no debería compilarse nada.
-- **Al repo solo va el manifiesto** (hashes de shaders y estados). Nunca shaders traducidos ni código recompilado: salen del juego.
+- **Primera corrida sin dolor ("Preparando el juego"):** el usuario nunca debe sufrir el intérprete lento ni compilación de shaders en caliente al jugar por primera vez. Al instalar o abrir por primera vez una copia legal, la app identifica el ejecutable por su hash SHA-256, usa el **mapa de cobertura** y el **manifiesto de shaders** incluidos en el bundle para: (1) recompilar localmente el módulo nativo ARM64 (`.dylib`) con `macky_recomp` en `~/Library/Application Support/MackyGames/<Juego>/`, y (2) precompilar los shaders/pipelines a `MTLBinaryArchive`, todo en una sola pantalla con barra de progreso (como en Steam Deck). Desde la primera jugada real, el juego arranca ya en nativo ARM64 y sin tirones.
+- **Al repo solo va metadata sin copyright:** mapas de cobertura (solo direcciones y aristas numéricas por hash de `.exe`) y manifiestos (hashes de shaders y estados). **Nunca** `.dylib` recompilados, shaders traducidos ni bytes del juego: siempre se generan localmente en el Mac del usuario a partir de su copia legal.
 - **La vara es ganarle a Sikarugir y a CrossOver** en el mismo Mac: más frames, menos CPU, memoria y energía, cero tirones. Si no les gana, el port no está terminado. Sin medición no se dice que algo rinde ([Cómo se mide](PLAN.md#-cómo-se-mide)).
 
 ## Reglas de base

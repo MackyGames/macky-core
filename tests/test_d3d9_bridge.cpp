@@ -2733,8 +2733,13 @@ void BuildLote11bScript(Script& s, Env& env) {
     SetRs(s, env, kRsSrcBlend, 5u);
     SetRs(s, env, kRsLighting, 0u);
     SetWorld(s, env, kTsWorld, 10.0f);
+    static uint32_t rt_refs = 0;
+    s.Host([&env] { rt_refs = env.U32(l.rt + 4u); });
     s.ComOk(env.dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, l.rt}; });
+    s.Host([&env] { assert(env.U32(l.rt + 4u) == rt_refs + 1u); });
     ResetDevice(s, env, 800, 600, 1, kFmtD24S8);
+    // Reset drops the binding references of slots 0 and 1: only the creator's is left.
+    s.Host([&env] { assert(env.U32(l.rt + 4u) == 1u); });
     ExpectViewport(s, env, 0, 0, 800, 600, 0.0f, 1.0f, "Reset viewport");
     ExpectScissor(s, env, 0, 0, 800, 600, "Reset scissor");
     ExpectRs(s, env, kRsSrcBlend, 2u, "Reset SRCBLEND default");
@@ -2755,8 +2760,28 @@ void BuildLote11bScript(Script& s, Env& env) {
         assert(env.U32(env.out + 24u) == 800u && env.U32(env.out + 28u) == 600u);
     });
     s.Com(l.ds, kComRelease, {}, {});
+    // Reset releases what the device holds bound (Bridge::BindRef): a texture whose only
+    // reference left is the binding is destroyed; the back buffer keeps its count.
+    static uint32_t tex = 0, bb_refs = 0, iid = 0, ppv = 0;
+    s.Host([&env] {
+        const GuidBytes g = Guid(0x85C31227, 0x3DE5, 0x4F00, {0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5});
+        iid = env.e.GuestAlloc(16u);
+        ppv = env.e.GuestAlloc(16u);
+        assert(iid && ppv);
+        env.e.WriteGuestBytes(iid, g.b, sizeof(g.b));
+    });
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { tex = env.U32(env.out); assert(tex && env.U32(tex + 4u) == 1u); });
+    s.ComOk(env.dev, kSetTexture, [] { return std::vector<uint32_t>{3u, tex}; });
+    s.Com(tex, kComRelease, {}, [](uint32_t rc) { assert(rc == 1u); });
+    s.Host([&env] { bb_refs = env.U32(l.bb + 4u); });
     // Back to 640x480 without auto depth: no depth-stencil, ZENABLE FALSE.
     ResetDevice(s, env, 640, 480, 0, 0);
+    s.Host([&env] { assert(env.U32(l.bb + 4u) == bb_refs); });
+    s.Com(tex, 0u, [] { return std::vector<uint32_t>{iid, ppv}; }, [&env](uint32_t hr) {
+        assert(hr == 0x80004002u && env.U32(ppv) == 0u); // E_NOINTERFACE: destroyed by Reset
+    });
+    s.Host([] { std::cout << "[test_d3d9_bridge] Reset releases the device's binding references OK.\n"; });
     ExpectViewport(s, env, 0, 0, 640, 480, 0.0f, 1.0f, "second Reset viewport");
     ExpectRs(s, env, 7u, 0u, "Reset ZENABLE without auto depth-stencil");
     s.Com(env.dev, kGetDepthStencilSurface, [&env] { return std::vector<uint32_t>{env.out}; },
@@ -2935,6 +2960,53 @@ void BuildLote11bGpuScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] GetFrontBufferData reads the GPU-drawn back buffer OK.\n"; });
 }
 
+// ---- The device holds its own reference on bound objects (Sims2EP9: SetTexture(0, tex);
+// tex->Release(); then QI(IID_IDirect3DTexture9) at 0x6beda2 on the still-bound texture).
+void BuildBindRefScript(Script& s, Env& env) {
+    constexpr uint32_t kQi = 0, kRelease = 2, kGetTexture = 64;
+    constexpr uint32_t kGetRenderTarget = 38, kNoInterface = 0x80004002u;
+    static uint32_t iid = 0, ppv = 0, tex = 0, rt = 0;
+    auto refs = [&env](uint32_t obj) { return env.U32(obj + 4u); };
+    s.Host([&env] {
+        const GuidBytes g = Guid(0x85C31227, 0x3DE5, 0x4F00, {0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5});
+        iid = env.e.GuestAlloc(16u);
+        ppv = env.e.GuestAlloc(16u);
+        assert(iid && ppv);
+        env.e.WriteGuestBytes(iid, g.b, sizeof(g.b));
+    });
+    // The back buffer / auto depth-stencil carry the device's binding reference: GetX + Release
+    // must not destroy them.
+    s.ComOk(env.dev, kGetRenderTarget, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env, refs] { rt = env.U32(env.out); assert(rt && refs(rt) >= 2u); });
+    s.Com(rt, kRelease, {}, [](uint32_t rc) { assert(rc >= 1u); });
+
+    // CreateTexture(8, 8, 1, 0, A8R8G8B8, MANAGED) -> refs 1. SetTexture(0, tex) -> 2. Release -> 1, alive.
+    s.ComOk(env.dev, kSetTexture, [] { return std::vector<uint32_t>{0u, 0u}; });
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env, refs] { tex = env.U32(env.out); assert(tex && refs(tex) == 1u); });
+    s.ComOk(env.dev, kSetTexture, [] { return std::vector<uint32_t>{0u, tex}; });
+    s.Host([refs] { assert(refs(tex) == 2u); });
+    s.ComOk(env.dev, kSetTexture, [] { return std::vector<uint32_t>{0u, tex}; }); // same object: no extra ref
+    s.Host([refs] { assert(refs(tex) == 2u); });
+    s.Com(tex, kRelease, {}, [](uint32_t rc) { assert(rc == 1u); });
+    s.Com(tex, kQi, [] { return std::vector<uint32_t>{iid, ppv}; }, [&env](uint32_t hr) {
+        assert(hr == kOk);
+        assert(env.U32(ppv) == tex);
+    });
+    s.Com(tex, kRelease, {}, [](uint32_t rc) { assert(rc == 1u); });
+    s.ComOk(env.dev, kGetTexture, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env, refs] { assert(env.U32(env.out) == tex && refs(tex) == 2u); });
+    // Unbind: the device's reference goes; the GetTexture reference is the last one.
+    s.ComOk(env.dev, kSetTexture, [] { return std::vector<uint32_t>{0u, 0u}; });
+    s.Host([refs] { assert(refs(tex) == 1u); });
+    s.Com(tex, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); });
+    s.Com(tex, kQi, [] { return std::vector<uint32_t>{iid, ppv}; }, [&env](uint32_t hr) {
+        assert(hr == kNoInterface); // destroyed: Bridge::Find fails
+        assert(env.U32(ppv) == 0u);
+    });
+    s.Host([] { std::cout << "[test_d3d9_bridge] SetTexture holds a device reference (bind / rebind / unbind) OK.\n"; });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -2981,6 +3053,7 @@ int main(int argc, char** argv) {
     BuildScript(script, env, sb_all, sb_pixel, sb_vertex, sb_cap, sb_rec, rt);
     BuildCapsScript(script, env);
     BuildQueryInterfaceScript(script, env);
+    BuildBindRefScript(script, env);
     StderrCapture capture;
     std::string gpu_log;
     BuildStencilScript(script, env, gpu_ok, capture, gpu_log);
