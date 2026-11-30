@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <memory>
@@ -20,6 +21,47 @@
 namespace macky {
 
 namespace {
+// Guest wall clock: the host's real date when the shims are registered, advanced by the virtual
+// clock, so GetSystemTimeAsFileTime / GetSystemTime / GetLocalTime (and the CRT's time(), which
+// reads the first) move at the same rate as GetTickCount and QueryPerformanceCounter.
+// It used to be a constant: Sims2EP9's unique-ID generator (0x407c7d: `while (time(NULL) <
+// next) Sleep(250 ms)`, then next = time() + 1) gives one ID per wall-clock second, so the
+// second ID of a session ("Creating Pets", N001_SuburbNNN) spun in that loop forever.
+constexpr uint64_t kUnixEpochAsFileTime = 116444736000000000ull; // 1970-01-01 in 100 ns since 1601
+struct GuestWallClock {
+    uint64_t base_ft = 0;  // UTC FILETIME at virtual time 0
+    int32_t bias_min = 0;  // TIME_ZONE_INFORMATION.Bias: UTC = local + bias (minutes)
+};
+GuestWallClock MakeGuestWallClock() {
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    GuestWallClock c;
+    c.base_ft = kUnixEpochAsFileTime + static_cast<uint64_t>(now.tv_sec) * 10000000ull + static_cast<uint64_t>(now.tv_nsec) / 100u;
+    tm local{};
+    const time_t secs = now.tv_sec;
+    localtime_r(&secs, &local);
+    c.bias_min = static_cast<int32_t>(-local.tm_gmtoff / 60);
+    return c;
+}
+uint64_t GuestFileTimeNow(const GuestWallClock& c, X86HybridExecutor& exec) {
+    return c.base_ft + exec.VirtualMicros() * 10ull;
+}
+// FILETIME -> SYSTEMTIME {year, month, day-of-week, day, hour, minute, second, ms}.
+void FileTimeToSystemTimeWords(uint64_t ft, uint16_t st[8]) {
+    const uint64_t since_epoch = ft > kUnixEpochAsFileTime ? ft - kUnixEpochAsFileTime : 0u;
+    const time_t secs = static_cast<time_t>(since_epoch / 10000000ull);
+    tm t{};
+    gmtime_r(&secs, &t);
+    st[0] = static_cast<uint16_t>(t.tm_year + 1900);
+    st[1] = static_cast<uint16_t>(t.tm_mon + 1);
+    st[2] = static_cast<uint16_t>(t.tm_wday);
+    st[3] = static_cast<uint16_t>(t.tm_mday);
+    st[4] = static_cast<uint16_t>(t.tm_hour);
+    st[5] = static_cast<uint16_t>(t.tm_min);
+    st[6] = static_cast<uint16_t>(t.tm_sec);
+    st[7] = static_cast<uint16_t>((since_epoch / 10000ull) % 1000ull);
+}
+
 // MACKY_TRACE_FILES=1 prints every guest CreateFile path and the resulting handle.
 bool TraceFiles() {
     static const bool on = [] { const char* v = std::getenv("MACKY_TRACE_FILES"); return v && *v && *v != '0'; }();
@@ -686,42 +728,51 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
-    RegisterImportHandler("GetSystemTimeAsFileTime", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // Real date, moving with the virtual clock (see GuestWallClock).
+    const auto wall = std::make_shared<GuestWallClock>(MakeGuestWallClock());
+    RegisterImportHandler("GetSystemTimeAsFileTime", [wall](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t ft_va = 0;
         if (!exec.Pop32(cpu, ft_va)) return false;
-        exec.WriteGuestU32(ft_va, 0x12345678u);
-        exec.WriteGuestU32(ft_va + 4, 0x01DB0000u);
+        const uint64_t ft = GuestFileTimeNow(*wall, exec);
+        exec.WriteGuestU32(ft_va, static_cast<uint32_t>(ft));
+        exec.WriteGuestU32(ft_va + 4, static_cast<uint32_t>(ft >> 32));
         cpu.regs[0] = 0;
         return true;
     });
 
-    RegisterImportHandler("GetTimeZoneInformation", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // Only the host's current UTC offset (Bias at +0), no daylight rules: TIME_ZONE_ID_UNKNOWN.
+    // Keeps the CRT's localtime() (time() - bias) equal to GetLocalTime.
+    RegisterImportHandler("GetTimeZoneInformation", [wall](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t tz_va = 0;
         if (!exec.Pop32(cpu, tz_va)) return false;
         if (tz_va) {
             std::vector<uint8_t> zeros(172, 0);
             exec.WriteGuestBytes(tz_va, zeros.data(), zeros.size());
+            exec.WriteGuestU32(tz_va, static_cast<uint32_t>(wall->bias_min));
         }
         cpu.regs[0] = 0; // TIME_ZONE_ID_UNKNOWN
         return true;
     });
 
-    RegisterImportHandler("GetLocalTime", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("GetLocalTime", [wall](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t st_va = 0;
         if (!exec.Pop32(cpu, st_va)) return false;
         if (st_va) {
-            uint16_t st[8] = {2026, 11, 5, 27, 13, 0, 0, 0};
+            uint16_t st[8]{};
+            const int64_t bias_ft = static_cast<int64_t>(wall->bias_min) * 600000000ll; // minutes -> 100 ns
+            FileTimeToSystemTimeWords(static_cast<uint64_t>(static_cast<int64_t>(GuestFileTimeNow(*wall, exec)) - bias_ft), st);
             exec.WriteGuestBytes(st_va, st, sizeof(st));
         }
         cpu.regs[0] = 0;
         return true;
     });
 
-    RegisterImportHandler("GetSystemTime", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("GetSystemTime", [wall](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t st_va = 0;
         if (!exec.Pop32(cpu, st_va)) return false;
         if (st_va) {
-            uint16_t st[8] = {2026, 11, 5, 27, 18, 0, 0, 0};
+            uint16_t st[8]{};
+            FileTimeToSystemTimeWords(GuestFileTimeNow(*wall, exec), st);
             exec.WriteGuestBytes(st_va, st, sizeof(st));
         }
         cpu.regs[0] = 0;

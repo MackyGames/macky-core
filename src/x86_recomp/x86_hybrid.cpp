@@ -1183,7 +1183,30 @@ bool X86HybridExecutor::DispatchWrappedImport(const std::string& func_name, Hybr
         return false;
     }
     if (Profiler().on) ++Profiler().imports[func_name];
-    return it->second(cpu, *this);
+    // MACKY_TRACE_IMPORTS_FROM=<step>: every import from that virtual step on, with its thread,
+    // call site, first stack words (arguments) and result. Blocked retries print once.
+    static const uint64_t trace_from = [] {
+        const char* e = std::getenv("MACKY_TRACE_IMPORTS_FROM");
+        return e ? std::strtoull(e, nullptr, 0) : UINT64_MAX;
+    }();
+    static const uint32_t trace_tid = [] { // MACKY_TRACE_IMPORTS_TID: only that thread
+        const char* e = std::getenv("MACKY_TRACE_IMPORTS_TID");
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : 0u;
+    }();
+    uint32_t args[4]{};
+    const bool trace = current_step_ >= trace_from && (trace_tid == 0 || CurrentThreadId() == trace_tid);
+    if (trace) for (uint32_t k = 0; k < 4; ++k) ReadGuestU32(cpu.regs[4] + 4u * k, args[k]);
+    const bool was_blocked = current_thread_idx_ < threads_.size() && threads_[current_thread_idx_].blocked_since_us != 0;
+    dispatching_import_ = it->first.c_str();
+    const bool ok = it->second(cpu, *this);
+    dispatching_import_ = nullptr;
+    if (trace && !(import_retry_requested_ && was_blocked)) {
+        std::fprintf(stderr, "[import] step=%llu t=%.3f tid=%u %s(%08x %08x %08x %08x) ret=0x%08x -> eax=0x%08x%s\n",
+                     static_cast<unsigned long long>(current_step_), static_cast<double>(PeekVirtualMicros()) / 1e6, CurrentThreadId(),
+                     func_name.c_str(), args[0], args[1], args[2], args[3], import_return_va_, cpu.regs[0],
+                     import_retry_requested_ ? " BLOCKED" : "");
+    }
+    return ok;
 }
 
 bool X86HybridExecutor::WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result) {
@@ -1522,12 +1545,77 @@ uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, 
     return r.steps_executed - first_step;
 }
 
+// MACKY_TRACE_STALL=<virtual seconds>: when the virtual CPU idles, a thread blocked in the same
+// import with no deadline for longer than that prints, once per wait, the import, the stack words
+// under it (interpreted CALL: args from [esp]; lifted call: return address, then args) and the
+// state of every thread. Finds deadlocks the progress lines cannot show (a blocked thread never
+// reaches them).
+void X86HybridExecutor::ReportStalledThreads(uint64_t now) {
+    static const uint64_t limit_us = [] {
+        const char* e = std::getenv("MACKY_TRACE_STALL");
+        return e ? std::strtoull(e, nullptr, 0) * 1000000ull : UINT64_MAX;
+    }();
+    if (limit_us == UINT64_MAX) return;
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        GuestThread& t = threads_[i];
+        if (t.finished || t.stall_reported || t.blocked_since_us == 0 || t.block_deadline_us != UINT64_MAX) continue;
+        if (now < t.blocked_since_us || now - t.blocked_since_us < limit_us) continue;
+        t.stall_reported = true;
+        const HybridCpuState& c = (i == current_thread_idx_ && active_cpu_) ? *active_cpu_ : t.cpu;
+        uint32_t w[6]{};
+        for (uint32_t k = 0; k < 6; ++k) ReadGuestU32(c.regs[4] + 4u * k, w[k]);
+        std::fprintf(stderr, "[stall] tid=%u blocked in %s since t=%.3fs (now %.3fs) eip=0x%08x esp=0x%08x ebp=0x%08x stack: %08x %08x %08x %08x %08x %08x\n",
+                     t.tid, t.blocked_import ? t.blocked_import : "?", static_cast<double>(t.blocked_since_us) / 1e6,
+                     static_cast<double>(now) / 1e6, c.eip, c.regs[4], c.regs[5], w[0], w[1], w[2], w[3], w[4], w[5]);
+        uint32_t fp = c.regs[5];
+        std::fprintf(stderr, "[stall]   ebp chain:");
+        for (int f = 0; f < 10 && fp != 0; ++f) {
+            uint32_t next_fp = 0, ret_va = 0;
+            if (!ReadGuestU32(fp, next_fp) || !ReadGuestU32(fp + 4u, ret_va)) break;
+            std::fprintf(stderr, " 0x%08x", ret_va);
+            if (next_fp <= fp) break;
+            fp = next_fp;
+        }
+        std::fprintf(stderr, "\n");
+        // The first argument as a pointer (a critical section: +4 LockCount, +8 recursion, +0xC owner).
+        for (uint32_t k = 0; k < 2; ++k) {
+            uint32_t p[4]{};
+            for (uint32_t j = 0; j < 4; ++j) ReadGuestU32(w[k] + 4u * j, p[j]);
+            std::fprintf(stderr, "[stall]   *[esp+%u]=0x%08x -> %08x %08x %08x %08x\n", 4u * k, w[k], p[0], p[1], p[2], p[3]);
+        }
+        for (size_t j = 0; j < threads_.size(); ++j) {
+            const GuestThread& o = threads_[j];
+            const HybridCpuState& oc = (j == current_thread_idx_ && active_cpu_) ? *active_cpu_ : o.cpu;
+            uint32_t s[4]{};
+            for (uint32_t k = 0; k < 4; ++k) ReadGuestU32(oc.regs[4] + 4u * k, s[k]);
+            std::fprintf(stderr, "[stall]   tid=%u handle=0x%x%s%s susp=%u wake=%.3f deadline=%s blocked=%s eip=0x%08x stack: %08x %08x %08x %08x chain:",
+                         o.tid, o.handle, o.finished ? " FINISHED" : "", o.suspended ? " SUSPENDED" : "", o.suspend_count,
+                         static_cast<double>(o.wake_us) / 1e6, o.block_deadline_us == UINT64_MAX ? "inf" : "set",
+                         o.blocked_import ? o.blocked_import : "-", oc.eip, s[0], s[1], s[2], s[3]);
+            uint32_t ofp = oc.regs[5];
+            for (int f = 0; f < 8 && ofp != 0; ++f) {
+                uint32_t next_fp = 0, ret_va = 0;
+                if (!ReadGuestU32(ofp, next_fp) || !ReadGuestU32(ofp + 4u, ret_va)) break;
+                std::fprintf(stderr, " 0x%08x", ret_va);
+                if (next_fp <= ofp) break;
+                ofp = next_fp;
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+}
+
 void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     yield_requested_ = false;
     current_step_ = step;
     const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
-    if (!slice_blocked_ && current_thread_idx_ < threads_.size())
-        threads_[current_thread_idx_].block_deadline_us = UINT64_MAX; // not waiting any more
+    if (!slice_blocked_ && current_thread_idx_ < threads_.size()) {
+        GuestThread& cur = threads_[current_thread_idx_];
+        cur.block_deadline_us = UINT64_MAX; // not waiting any more
+        cur.blocked_since_us = 0;
+        cur.blocked_import = nullptr;
+        cur.stall_reported = false;
+    }
     slice_blocked_ = false;
     idle_slices_ = did_work ? 0 : idle_slices_ + 1;
     const size_t n = threads_.size();
@@ -1547,6 +1635,7 @@ void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     }
     if (!just_woke && (awake == 0 || idle_slices_ >= awake)) { // the virtual CPU is idle
         if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
+        ReportStalledThreads(now);
         if (next_event > now) clock_offset_us_ += next_event - now;
         now = PeekVirtualMicros();
         idle_slices_ = 0;

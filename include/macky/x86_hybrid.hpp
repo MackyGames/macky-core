@@ -173,7 +173,12 @@ public:
         import_retry_requested_ = true;
         yield_requested_ = true;
         slice_blocked_ = true;
-        if (current_thread_idx_ < threads_.size()) threads_[current_thread_idx_].block_deadline_us = deadline_us;
+        if (current_thread_idx_ < threads_.size()) {
+            GuestThread& t = threads_[current_thread_idx_];
+            t.block_deadline_us = deadline_us;
+            t.blocked_import = dispatching_import_;
+            if (t.blocked_since_us == 0) t.blocked_since_us = PeekVirtualMicros() + 1u;
+        }
     }
     // Sleep(): only the calling thread stops until the virtual clock reaches now + micros; the
     // others keep running. The clock itself never jumps here (see BlockAndRetryImport).
@@ -446,6 +451,10 @@ private:
         std::vector<GuestCallFrame> guest_calls; // nested CallGuest frames (LIFO)
         uint64_t wake_us = 0;                 // Sleep(): not runnable before this virtual time
         uint64_t block_deadline_us = UINT64_MAX; // timeout of its latest blocked wait
+        // MACKY_TRACE_STALL diagnostics: the import it keeps retrying and since when (0 = not blocked).
+        const char* blocked_import = nullptr;
+        uint64_t blocked_since_us = 0;
+        bool stall_reported = false;
         // Per-thread TEB page (SEH chain, stack bounds, ClientId, TLS slots, TLS pointer),
         // swapped into kTebBase when the thread runs; empty = the live page is already its own.
         std::vector<uint8_t> teb_page;
@@ -455,6 +464,8 @@ private:
     size_t current_thread_idx_ = 0;
     bool yield_requested_ = false;
     bool import_retry_requested_ = false;
+    const char* dispatching_import_ = nullptr; // import whose handler is running (diagnostics)
+    void ReportStalledThreads(uint64_t now);    // MACKY_TRACE_STALL
     struct PendingGuestCall {
         bool requested = false;
         uint32_t fn = 0;

@@ -378,6 +378,54 @@ void TestSleepOnlyBlocksCaller() {
 }
 
 /**
+ * GetSystemTimeAsFileTime (the CRT's time()) moves with the virtual clock. Sims2EP9's unique-ID
+ * generator (0x407c7d) sleeps 250 ms until time() reaches the next second; with a constant
+ * FILETIME that loop never ended and "Creating Pets" hung. Same loop here: wait until the
+ * FILETIME has advanced one second, counting the Sleep(250) calls.
+ */
+void TestSystemTimeAdvancesWithVirtualClock() {
+    // IAT: 0x403060 GetSystemTimeAsFileTime, 0x403064 Sleep, 0x403068 GetLocalTime
+    std::vector<uint8_t> code = {
+        0x68, 0x00, 0x20, 0x40, 0x00,             // push 0x402000
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [GetSystemTimeAsFileTime]  (start)
+        0x33, 0xF6,                               // xor esi, esi
+        0x68, 0xFA, 0x00, 0x00, 0x00,             // loop: push 250
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [Sleep]
+        0x46,                                     // inc esi
+        0x68, 0x08, 0x20, 0x40, 0x00,             // push 0x402008
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [GetSystemTimeAsFileTime]  (now)
+        0xA1, 0x08, 0x20, 0x40, 0x00,             // mov eax, [0x402008]
+        0x8B, 0x15, 0x0C, 0x20, 0x40, 0x00,       // mov edx, [0x40200C]
+        0x2B, 0x05, 0x00, 0x20, 0x40, 0x00,       // sub eax, [0x402000]
+        0x1B, 0x15, 0x04, 0x20, 0x40, 0x00,       // sbb edx, [0x402004]
+        0x75, 0x07,                               // jnz done
+        0x3D, 0x80, 0x96, 0x98, 0x00,             // cmp eax, 10000000 (1 s in 100 ns)
+        0x72, 0xC9,                               // jb loop
+        0x89, 0x35, 0x10, 0x20, 0x40, 0x00,       // done: mov [0x402010], esi
+        0x68, 0x20, 0x20, 0x40, 0x00,             // push 0x402020
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [GetLocalTime]
+        0xC3,                                     // ret (eax = GetLocalTime's, unused)
+    };
+    auto bytes = BuildImportPe32(code, {"GetSystemTimeAsFileTime", "Sleep", "GetLocalTime"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(2000000); // a frozen clock never leaves the loop
+    assert(res.halted_cleanly);
+    uint32_t sleeps = 0, lo = 0, hi = 0;
+    assert(exec.ReadGuestU32(0x00402010u, sleeps));
+    assert(sleeps >= 4u && sleeps <= 5u); // ~4 x 250 ms reach one second (a frozen clock: never)
+    assert(exec.ReadGuestU32(0x00402000u, lo) && exec.ReadGuestU32(0x00402004u, hi));
+    const uint64_t start_ft = (static_cast<uint64_t>(hi) << 32) | lo;
+    assert(start_ft > 133000000000000000ull); // the host's real date (after 2022), not a constant
+    uint16_t st[8]{};
+    assert(exec.ReadGuestBytes(0x00402020u, st, sizeof(st)));
+    assert(st[0] >= 2022 && st[1] >= 1 && st[1] <= 12 && st[3] >= 1 && st[3] <= 31 && st[2] <= 6);
+    std::cout << "[test_x86_hybrid] GetSystemTimeAsFileTime advances with the virtual clock (" << sleeps << " sleeps) OK.\n";
+}
+
+/**
  * Window procedures run for real: ShowWindow sends the activation messages, InvalidateRect +
  * UpdateWindow sends WM_PAINT, SendMessage returns the procedure's result and a posted message
  * reaches it through PeekMessage + DispatchMessage. The Sims 2 renders inside WM_PAINT; with
@@ -1193,6 +1241,7 @@ int main() {
     TestMmxPacked();
     TestQueueUserApcWakesAlertableSleep();
     TestSleepOnlyBlocksCaller();
+    TestSystemTimeAdvancesWithVirtualClock();
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
     TestSehContinueExecution();
