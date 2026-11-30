@@ -499,7 +499,11 @@ void BuildCapsScript(Script& s, Env& env) {
         assert(cap(60) == 1u);                       // NumSimultaneousRTs: no MRT yet
         assert(cap(34) != 0u);                       // StencilCaps (P0.3)
         assert((cap(34) & 0x100u) != 0u);            // D3DSTENCILCAPS_TWOSIDED
-        assert(cap(40) == 0u && cap(41) == 0u);      // MaxActiveLights, MaxUserClipPlanes
+        // Lote 5A: 8 FFP lights on Metal. VertexProcessingCaps with DIRECTIONALLIGHTS (0x8) and
+        // POSITIONALLIGHTS (0x10): Sims2EP9.exe 0x6b2980-0x6b29c5 needs them for HW T&L.
+        assert(cap(39) == 0x13Bu);                   // VertexProcessingCaps
+        assert(cap(40) == 8u);                       // MaxActiveLights
+        assert(cap(41) == 0u);                       // MaxUserClipPlanes: not applied yet
         assert((cap(15) & 0x800u) && (cap(15) & 0x2000u));       // CUBEMAP, VOLUMEMAP (P0.4)
         assert((cap(15) & 0x10000u) && (cap(15) & 0x8000u));     // MIPCUBEMAP, MIPVOLUMEMAP
         assert((cap(15) & (0x20000u | 0x40000u)) == 0);          // no CUBEMAP_POW2 / VOLUMEMAP_POW2
@@ -680,6 +684,15 @@ constexpr uint32_t kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u, kLockRead
 constexpr uint32_t kRed = 0xFF0000u, kGreen = 0x00FF00u, kBlue = 0x0000FFu, kYellow = 0xFFFF00u;
 
 struct TVtx { float x, y, z, rhw; uint32_t color; }; // XYZRHW | DIFFUSE, stride 20
+
+// Every channel of `got` within `tol` of `want`.
+bool Near(uint32_t got, uint32_t want, uint32_t tol) {
+    for (int sh = 0; sh < 32; sh += 8) {
+        const int d = static_cast<int>((got >> sh) & 0xFFu) - static_cast<int>((want >> sh) & 0xFFu);
+        if (static_cast<uint32_t>(d < 0 ? -d : d) > tol) return false;
+    }
+    return true;
+}
 
 // Strip quad (TL, TR, BL, BR) covering [x, x + 30) x [y, y + 30).
 void QuadVerts(TVtx* v, float x, float y, uint32_t rgb) {
@@ -870,6 +883,89 @@ void LockDiscardFrame(Script& s, Env& env, Lot4& lot) {
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
 }
 
+// ---- Lote 5A through the guest vtables on Metal: fixed-function lighting (SetMaterial,
+// SetLight, LightEnable, D3DRS_AMBIENT) on XYZ | NORMAL triangles, and a D3DPT_POINTLIST with
+// POINTSPRITEENABLE. Identity transforms: positions are clip space.
+
+constexpr uint32_t kSetMaterial = 49, kSetLight = 51, kLightEnable = 53;
+
+struct NVtx { float x, y, z, nx, ny, nz; }; // XYZ | NORMAL (FVF 0x12), stride 24
+
+void LightPointFrame(Script& s, Env& env, Lot4& lot) {
+    static uint32_t tri = 0, mat = 0, light = 0, pts = 0;
+    s.Host([&env] {
+        tri = env.e.GuestAlloc(3u * 3u * 24u);
+        mat = env.e.GuestAlloc(68u);
+        light = env.e.GuestAlloc(2u * 104u);
+        pts = env.e.GuestAlloc(3u * 20u);
+        assert(tri && mat && light && pts);
+        // Three triangles facing the camera (normal -z): top-left, top-right and bottom-left quarters.
+        const NVtx v[9] = {{-1, 1, 0.5f, 0, 0, -1}, {0, 1, 0.5f, 0, 0, -1}, {-1, 0, 0.5f, 0, 0, -1},
+                           {0, 1, 0.5f, 0, 0, -1},  {1, 1, 0.5f, 0, 0, -1}, {0, 0, 0.5f, 0, 0, -1},
+                           {-1, 0, 0.5f, 0, 0, -1}, {0, 0, 0.5f, 0, 0, -1}, {-1, -1, 0.5f, 0, 0, -1}};
+        env.e.WriteGuestBytes(tri, v, sizeof(v));
+        // D3DMATERIAL9: Diffuse red, Ambient white, Specular 0, Emissive 0, Power 0.
+        const float m[17] = {1, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        env.e.WriteGuestBytes(mat, m, sizeof(m));
+        // D3DLIGHT9 #0: DIRECTIONAL white, Direction +z. #1: POINT green at (-0.5, -0.5, -1000), Range 1e5, Att0 1.
+        uint8_t l[2][104] = {};
+        const uint32_t dir_type = 3u, point_type = 1u;
+        const float white[4] = {1, 1, 1, 1}, green[4] = {0, 1, 0, 1}, dir[3] = {0, 0, 1}, pos[3] = {-0.5f, -0.5f, -1000.0f};
+        const float range_att[5] = {1e5f, 0.0f, 1.0f, 0.0f, 0.0f}; // Range, Falloff, Att0, Att1, Att2
+        std::memcpy(l[0], &dir_type, 4); std::memcpy(l[0] + 4, white, 16); std::memcpy(l[0] + 64, dir, 12);
+        std::memcpy(l[1], &point_type, 4); std::memcpy(l[1] + 4, green, 16); std::memcpy(l[1] + 52, pos, 12);
+        std::memcpy(l[1] + 76, range_att, sizeof(range_att));
+        env.e.WriteGuestBytes(light, l, sizeof(l));
+        TVtx p[3] = {{500, 300, 0.5f, 1, 0xFFFFFF00u}, {520, 300, 0.5f, 1, 0xFFFFFF00u}, {540, 300, 0.5f, 1, 0xFFFFFF00u}};
+        env.e.WriteGuestBytes(pts, p, sizeof(p));
+    });
+    s.ComOk(env.dev_gpu, kSetMaterial, [] { return std::vector<uint32_t>{mat}; });
+    s.ComOk(env.dev_gpu, kSetLight, [] { return std::vector<uint32_t>{0u, light}; });
+    s.ComOk(env.dev_gpu, kSetLight, [] { return std::vector<uint32_t>{1u, light + 104u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{137u, 1u}; });         // LIGHTING
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{139u, 0xFF202020u}; }); // AMBIENT
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x12u}; });                    // XYZ | NORMAL
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    // Directional light on: red diffuse * N.L 1 + ambient 0x20 -> 0xFF2020.
+    s.ComOk(env.dev_gpu, kLightEnable, [] { return std::vector<uint32_t>{0u, 1u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, tri, 24u}; });
+    // Light off: ambient only -> 0x202020.
+    s.ComOk(env.dev_gpu, kLightEnable, [] { return std::vector<uint32_t>{0u, 0u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, tri + 72u, 24u}; });
+    // Point light (far along -z, attenuation 1): green * red material = 0 in green, so the
+    // material goes white for this one -> 0x20 + (0, 1, 0) = 0x20FF20.
+    s.Host([&env] { const float m[4] = {1, 1, 1, 1}; env.e.WriteGuestBytes(mat, m, 16); });
+    s.ComOk(env.dev_gpu, kSetMaterial, [] { return std::vector<uint32_t>{mat}; });
+    s.ComOk(env.dev_gpu, kLightEnable, [] { return std::vector<uint32_t>{1u, 1u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, tri + 144u, 24u}; });
+    s.ComOk(env.dev_gpu, kLightEnable, [] { return std::vector<uint32_t>{1u, 0u}; });
+    // Points: XYZRHW | DIFFUSE, POINTSIZE 6, POINTSPRITEENABLE (no texture: the stage reads white).
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{154u, FloatBits(6.0f)}; }); // POINTSIZE
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{156u, 1u}; });             // POINTSPRITEENABLE
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{1u, 3u, pts, 20u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{156u, 0u}; });
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        const auto near = [&lot](const char* what, uint32_t x, uint32_t y, uint32_t rgb) {
+            const uint32_t got = lot.At(x, y);
+            if (!Near(got, rgb, 2)) std::cerr << "[test_d3d9_bridge] " << what << ": 0x" << std::hex << got << ", expected 0x" << rgb << std::dec << "\n";
+            assert(Near(got, rgb, 2));
+        };
+        near("FFP directional light", 40, 40, 0xFF2020u);
+        near("FFP light off (ambient only)", 360, 40, 0x202020u);
+        near("FFP point light", 40, 280, 0x20FF20u);
+        near("point list point 0", 500, 300, kYellow);
+        near("point list point 0 edge", 502, 302, kYellow);
+        near("point list point 2", 540, 300, kYellow);
+        near("point list gap", 510, 300, 0u);
+        std::cout << "[test_d3d9_bridge] light_point: FFP lights + material + POINTLIST / POINTSPRITEENABLE on Metal OK.\n";
+    });
+    s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+}
+
 void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::string& gpu_log) {
     s.Host([&env] { env.vtx = env.e.GuestAlloc(64u); assert(env.vtx); });
     // Reference rasterizer device: the calls and the depth-stencil bookkeeping.
@@ -896,6 +992,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     Lot4Setup(s, env, lot);
     LockRangeFrame(s, env, lot);
     LockDiscardFrame(s, env, lot);
+    LightPointFrame(s, env, lot);
     s.Host([&cap, &gpu_log] {
         gpu_log = cap.End();
         setenv("MACKY_USE_SOFTRASTER", "1", 1);
@@ -1022,14 +1119,6 @@ uint32_t SampleWithPs(macky::MetalBackend& gpu, uint32_t type, uint64_t tex, con
     assert(read);
     gpu.DestroyRenderTarget(rt);
     return px[4 * W + 4];
-}
-
-bool Near(uint32_t got, uint32_t want, uint32_t tol) {
-    for (int sh = 0; sh < 32; sh += 8) {
-        const int d = static_cast<int>((got >> sh) & 0xFFu) - static_cast<int>((want >> sh) & 0xFFu);
-        if (static_cast<uint32_t>(d < 0 ? -d : d) > tol) return false;
-    }
-    return true;
 }
 
 void ExpectSample(const char* what, uint32_t got, uint32_t want, uint32_t tol = 1) {
@@ -1251,6 +1340,181 @@ void TestPresentToLayer(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] present_layer: render target presented to a CAMetalLayer on the GPU, no readback OK.\n";
 }
 
+// ---- Lote 5A on the backend: fixed-function lighting (directional, point, spot, ambient,
+// emissive, specular add) and point lists / point sprites, read back from the render target.
+
+struct LVtx { float x, y, z, nx, ny, nz; };
+
+// Full-target quad (clip space, identity transforms) with normal -z, lit by `setup`.
+uint32_t LitQuadColor(macky::MetalBackend& gpu, uint64_t rt, const std::function<void(macky::GpuDrawDesc&)>& setup) {
+    const LVtx v[6] = {{-1, 1, 0.5f, 0, 0, -1}, {1, 1, 0.5f, 0, 0, -1}, {-1, -1, 0.5f, 0, 0, -1},
+                       {1, 1, 0.5f, 0, 0, -1},  {1, -1, 0.5f, 0, 0, -1}, {-1, -1, 0.5f, 0, 0, -1}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float3, 0, 0};
+    g.attrs[macky::kGpuAttrNormal] = {macky::GpuVertexFormat::Float3, 0, 12};
+    g.streams[0].data = v;
+    g.streams[0].size = sizeof(v);
+    g.streams[0].stride = sizeof(LVtx);
+    g.count = 6;
+    g.cull = 1;
+    for (int i = 0; i < 16; i += 5) g.wvp[i] = g.world[i] = g.view[i] = 1.0f;
+    g.viewport[2] = 32; g.viewport[3] = 32; g.viewport[5] = 1;
+    g.stage_count = 1;
+    g.stages[0].color_op = 4; g.stages[0].alpha_op = 2; g.stages[0].alpha_arg1 = 0; // MODULATE (white) / SELECTARG1 DIFFUSE
+    g.lighting_enabled = true;
+    g.material.diffuse[0] = g.material.diffuse[1] = g.material.diffuse[2] = g.material.diffuse[3] = 1.0f;
+    setup(g);
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    const bool drawn = gpu.Draw(g);
+    assert(drawn);
+    std::vector<uint32_t> px(32 * 32);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read);
+    return px[16 * 32 + 16];
+}
+
+void TestBackendLightingAndPoints(macky::MetalBackend& gpu) {
+    const uint64_t rt = gpu.CreateRenderTarget(32, 32);
+    assert(rt);
+    auto white_light = [](macky::GpuLight& l, uint32_t type) {
+        l.type = type;
+        l.diffuse[0] = l.diffuse[1] = l.diffuse[2] = l.diffuse[3] = 1.0f;
+    };
+    // Directional white, Direction +z onto a -z normal: N.L = 1 -> material diffuse (orange).
+    ExpectSample("FFP directional", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        g.material.diffuse[1] = 0.5f; g.material.diffuse[2] = 0.0f;
+        white_light(g.lights[0], 3);
+        g.lights[0].direction[2] = 1.0f;
+        g.light_count = 1;
+    }), 0xFFFF8000u);
+    // Light shining away from the surface: N.L < 0 -> black (alpha from material diffuse).
+    ExpectSample("FFP directional, back side", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        white_light(g.lights[0], 3);
+        g.lights[0].direction[2] = -1.0f;
+        g.light_count = 1;
+    }), 0xFF000000u);
+    // No lights: Emissive + MatAmbient * D3DRS_AMBIENT.
+    ExpectSample("FFP ambient + emissive", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        g.ambient_color = 0xFF808080u;
+        g.material.ambient[0] = 1.0f; g.material.ambient[1] = 0.5f; g.material.ambient[3] = 1.0f;
+        g.material.emissive[2] = 0.25f;
+        g.light_count = 0;
+    }), 0xFF804040u);
+    // Point light 1 in front of the quad's centre, Att1 2. Lighting is per vertex (Gouraud): at
+    // every corner (+-1, +-1, 0.5) the distance is sqrt(3), N.L = 1/sqrt(3), attenuation
+    // 1/(2 sqrt(3)) -> 1/6 of the diffuse (42.5 / 255) across the quad.
+    ExpectSample("FFP point, attenuation", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        white_light(g.lights[0], 1);
+        g.lights[0].position[2] = -0.5f;
+        g.lights[0].range = 10.0f;
+        g.lights[0].attenuation1 = 2.0f;
+        g.light_count = 1;
+    }), 0xFF2B2B2Bu, 1);
+    // Same light beyond its Range: no contribution.
+    ExpectSample("FFP point, out of range", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        white_light(g.lights[0], 1);
+        g.lights[0].position[2] = -0.5f;
+        g.lights[0].range = 0.5f;
+        g.lights[0].attenuation0 = 1.0f;
+        g.light_count = 1;
+    }), 0xFF000000u);
+    // Spot far in front, pointing at the quad: every corner inside Theta -> full diffuse.
+    auto far_spot = [&](macky::GpuDrawDesc& g) {
+        white_light(g.lights[0], 2);
+        g.lights[0].position[2] = -1000.0f;
+        g.lights[0].direction[2] = 1.0f;
+        g.lights[0].range = 1e4f;
+        g.lights[0].attenuation0 = 1.0f;
+        g.lights[0].theta = 0.5f; g.lights[0].phi = 1.0f; g.lights[0].falloff = 1.0f;
+        g.light_count = 1;
+    };
+    ExpectSample("FFP spot, inside theta", LitQuadColor(gpu, rt, far_spot), 0xFFFFFFFFu);
+    // Same spot turned 90 degrees away: every corner outside Phi -> nothing.
+    ExpectSample("FFP spot, outside phi", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        far_spot(g);
+        g.lights[0].direction[0] = 1.0f; g.lights[0].direction[2] = 0.0f;
+    }), 0xFF000000u);
+    // Narrow spot 1 in front of the centre: lit per vertex, the corners (rho = 1/sqrt(3)) are
+    // outside Phi, so the whole quad stays dark even though the centre is in the cone.
+    ExpectSample("FFP spot, per-vertex corners outside phi", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        white_light(g.lights[0], 2);
+        g.lights[0].position[2] = -0.5f;
+        g.lights[0].direction[2] = 1.0f;
+        g.lights[0].range = 10.0f;
+        g.lights[0].attenuation0 = 1.0f;
+        g.lights[0].theta = 0.5f; g.lights[0].phi = 1.0f; g.lights[0].falloff = 1.0f;
+        g.light_count = 1;
+    }), 0xFF000000u);
+    // COLORVERTEX + DIFFUSEMATERIALSOURCE COLOR1 without a vertex colour: the material is used.
+    // SPECULARENABLE: Power 1, white specular, LOCALVIEWER, eye straight on -> N.H = 1, added.
+    ExpectSample("FFP specular add", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        g.material.diffuse[0] = 0.25f; g.material.diffuse[1] = 0.0f; g.material.diffuse[2] = 0.0f;
+        g.material.specular[1] = 1.0f; g.material.power = 1.0f;
+        white_light(g.lights[0], 3);
+        g.lights[0].specular[0] = g.lights[0].specular[1] = g.lights[0].specular[2] = 1.0f;
+        g.lights[0].direction[2] = 1.0f;
+        g.light_count = 1;
+        g.specular_enabled = true;
+        g.local_viewer = false;
+    }), 0xFF40FF00u);
+    // Lighting off: the old path (default_diffuse) exactly.
+    ExpectSample("lighting off keeps default_diffuse", LitQuadColor(gpu, rt, [&](macky::GpuDrawDesc& g) {
+        g.lighting_enabled = false;
+        g.default_diffuse = 0xFF336699u;
+        white_light(g.lights[0], 3);
+        g.light_count = 1;
+    }), 0xFF336699u, 0);
+
+    // Point list + point sprite: one 16-pixel sprite at (16, 16) textured with a 2x2 texture
+    // (point filter): the sprite coordinate picks each quadrant.
+    const uint64_t tex = gpu.CreateTexture(2, 2, macky::GpuTextureFormat::BGRA8);
+    const uint32_t texels[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};
+    gpu.UploadTexture(tex, texels, 8);
+    struct PVtx { float x, y, z, rhw; uint32_t color; };
+    const PVtx pv[2] = {{16, 16, 0.5f, 1, 0xFFFFFFFFu}, {4, 28, 0.5f, 1, 0xFFFFFF00u}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::Points;
+    g.pretransformed = true;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+    g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16};
+    g.streams[0].data = pv;
+    g.streams[0].size = sizeof(pv);
+    g.streams[0].stride = sizeof(PVtx);
+    g.count = 1;
+    g.cull = 1;
+    g.point_size = 16.0f;
+    g.point_sprite_enable = true;
+    g.stage_count = 1;
+    g.stages[0].color_op = 4; g.stages[0].alpha_op = 2; // MODULATE TEXTURE x DIFFUSE
+    g.stages[0].texture = tex;
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    bool drawn = gpu.Draw(g);
+    assert(drawn);
+    // Second point: no sprite, size 2 (diffuse only, untextured stage).
+    macky::GpuDrawDesc g2 = g;
+    g2.vertex_start = 1;
+    g2.point_size = 2.0f;
+    g2.point_sprite_enable = false;
+    g2.stages[0].texture = 0;
+    drawn = gpu.Draw(g2);
+    assert(drawn);
+    std::vector<uint32_t> px(32 * 32);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read);
+    ExpectSample("sprite top-left texel", px[10 * 32 + 10], 0xFFFF0000u, 0);
+    ExpectSample("sprite top-right texel", px[10 * 32 + 21], 0xFF00FF00u, 0);
+    ExpectSample("sprite bottom-left texel", px[21 * 32 + 10], 0xFF0000FFu, 0);
+    ExpectSample("sprite bottom-right texel", px[21 * 32 + 21], 0xFFFFFFFFu, 0);
+    ExpectSample("outside the sprite", px[2 * 32 + 2], 0xFF000000u, 0);
+    ExpectSample("plain point", px[28 * 32 + 4], 0xFFFFFF00u, 0);
+    ExpectSample("plain point size 2", px[28 * 32 + 7], 0xFF000000u, 0);
+    gpu.DestroyTexture2D(tex);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] lighting_points: 8-light FFP (directional / point / spot / ambient / specular) and point sprites on Metal OK.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1268,6 +1532,7 @@ int main(int argc, char** argv) {
             TestBackendTextures(gpu);
             TestRingConstantsIsolation(gpu);
             TestPresentToLayer(gpu);
+            TestBackendLightingAndPoints(gpu);
         } else {
             std::cout << "[test_d3d9_bridge] no Metal device or metallib (" << metallib << "): GPU checks skipped\n";
         }
@@ -1308,7 +1573,13 @@ int main(int argc, char** argv) {
         const bool lock_range = gpu_log.find("lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.") != std::string::npos &&
                                 gpu_log.find("Present #3] draws=9 gpu=9 cpu=0 fallbacks=0") != std::string::npos;
         const bool lock_discard = gpu_log.find("lock_discard_nooverwrite: DISCARD / NOOVERWRITE in one frame") != std::string::npos;
-        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard)
+        // Lote 5A frame: lit triangles + point list drawn (pixels checked) with no point list
+        // fallback or dropped draw.
+        const bool light_point = gpu_log.find("light_point: FFP lights + material + POINTLIST") != std::string::npos &&
+                                 gpu_log.find("pointlist") == std::string::npos &&
+                                 gpu_log.find("point list off the Metal path") == std::string::npos &&
+                                 gpu_log.find("dropped") == std::string::npos;
+        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !light_point)
             std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
         assert(on_metal);
         assert(!fell_back);
@@ -1317,9 +1588,11 @@ int main(int argc, char** argv) {
         assert(!non2d);
         assert(lock_range);
         assert(lock_discard);
+        assert(light_point);
         std::cout << "[test_d3d9_bridge] SetDepthStencilSurface + STENCILENABLE drawn on Metal, no fallback.\n";
         std::cout << "[test_d3d9_bridge] mipmapped 2D + cube texture (ps_2_0 dcl_cube) drawn on Metal, no fallback.\n";
         std::cout << "[test_d3d9_bridge] lock_range + lock_discard_nooverwrite drawn on Metal, no fallback.\n";
+        std::cout << "[test_d3d9_bridge] FFP lighting + point list / point sprites drawn on Metal, no fallback.\n";
     }
     std::cout << "[test_d3d9_bridge] state blocks (ALL / PIXEL / VERTEX, Capture, Begin/End) and SetRenderTarget viewport OK.\n";
     std::cout << "[test_d3d9_bridge] CheckDeviceFormat table and honest D3DCAPS9 OK.\n";

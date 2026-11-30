@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -394,6 +395,19 @@ struct MetalBackend::Impl {
     std::chrono::steady_clock::time_point archive_saved_at = std::chrono::steady_clock::now();
     GpuShaderCacheStats cache_stats;
 
+    // Closing summary of the shader / pipeline caches (one stderr line, if anything was asked).
+    ~Impl() {
+        const GpuShaderCacheStats& c = cache_stats;
+        const uint64_t asked = static_cast<uint64_t>(c.msl_mem_hits) + c.msl_hits + c.msl_misses + c.msl_compiles + c.pso_hits +
+                               c.pso_misses + c.pipeline_hits + c.pipeline_misses;
+        if (asked == 0) return;
+        std::fprintf(stderr,
+                     "[macky-core] shader cache: msl_mem_hits=%u msl_disk_hits=%u msl_disk_misses=%u msl_compiles=%u "
+                     "pso_hits=%llu pso_misses=%u archive_hits=%u archive_misses=%u archive_saves=%u\n",
+                     c.msl_mem_hits, c.msl_hits, c.msl_misses, c.msl_compiles, static_cast<unsigned long long>(c.pso_hits),
+                     c.pso_misses, c.pipeline_hits, c.pipeline_misses, c.archive_saves);
+    }
+
     const std::string& CacheRoot() {
         if (!cache_resolved) {
             cache_resolved = true;
@@ -680,6 +694,7 @@ struct MetalBackend::Impl {
             opts.preprocessorMacros = macros;
         }
         NSError* error = nil;
+        ++cache_stats.msl_compiles;
         id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sh.info.msl_source.c_str()]
                                                   options:opts
                                                     error:&error];
@@ -1383,6 +1398,7 @@ MTLPrimitiveType ToMtlPrimitive(GpuPrimitive p) {
         case GpuPrimitive::Lines: return MTLPrimitiveTypeLine;
         case GpuPrimitive::LineStrip: return MTLPrimitiveTypeLineStrip;
         case GpuPrimitive::TriangleStrip: return MTLPrimitiveTypeTriangleStrip;
+        case GpuPrimitive::Points: return MTLPrimitiveTypePoint;
         default: return MTLPrimitiveTypeTriangle;
     }
 }
@@ -1393,6 +1409,26 @@ struct FFVertexUniformsCpu {
     float target_size[4];
     float viewport_size[4];
     float default_diffuse[4];
+    float point[4];       // size, min, max, scale enable
+    float point_scale[4]; // A, B, C, viewport height
+    float world_view[16];
+};
+
+struct FFLightCpu {
+    float diffuse[4], specular[4], ambient[4];
+    float position[4], direction[4];
+    float atten[4]; // range, attenuation0, attenuation1, attenuation2
+    float spot[4];  // falloff, cos(theta / 2), cos(phi / 2), type
+};
+
+struct FFLightingCpu {
+    float normal_matrix[16];
+    float mat_diffuse[4], mat_ambient[4], mat_specular[4], mat_emissive[4];
+    float global_ambient[4];
+    uint32_t sources[4];
+    uint32_t flags[4];
+    float power[4];
+    FFLightCpu lights[kGpuMaxLights];
 };
 
 struct FFStageCpu {
@@ -1405,6 +1441,7 @@ struct FFFragmentUniformsCpu {
     FFStageCpu stages[4];
     float tfactor[4];
     uint32_t alpha_test[4];
+    uint32_t misc[4]; // specular add, point sprite
 };
 
 struct ClearUniformsCpu {
@@ -1412,8 +1449,43 @@ struct ClearUniformsCpu {
     float depth[4];
 };
 
-static_assert(sizeof(FFVertexUniformsCpu) == 112, "FFVertexUniforms layout");
-static_assert(sizeof(FFFragmentUniformsCpu) == 224, "FFFragmentUniforms layout");
+static_assert(sizeof(FFVertexUniformsCpu) == 208, "FFVertexUniforms layout");
+static_assert(sizeof(FFFragmentUniformsCpu) == 240, "FFFragmentUniforms layout");
+static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
+
+// ff_vertex function constants past the attribute slots (basic.metal).
+constexpr uint32_t kFfConstPoints = 9, kFfConstLighting = 10, kFfConstCount = 11;
+static_assert(kGpuAttrCount == kFfConstPoints, "ff_vertex constants 0..8 are the attribute slots");
+
+// Row-major D3D 4x4: out = a * b.
+void Mul4(const float* a, const float* b, float* out) {
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            float v = 0;
+            for (int k = 0; k < 4; ++k) v += a[r * 4 + k] * b[k * 4 + c];
+            out[r * 4 + c] = v;
+        }
+}
+
+// Normals with row vectors: n' = n * transpose(inverse(M3x3)). Written as a row-major 4x4
+// (w row / column zero). A singular matrix gives zero normals (nothing lit by N.L).
+void NormalMatrix(const float* m, float* out) {
+    const float a = m[0], b = m[1], c = m[2], d = m[4], e = m[5], f = m[6], g = m[8], h = m[9], i = m[10];
+    const float A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+    const float det = a * A + b * B + c * C;
+    std::memset(out, 0, 16 * sizeof(float));
+    if (det == 0.0f) return;
+    const float inv = 1.0f / det;
+    // inverse(M) = adj(M) / det; its transpose is the cofactor matrix / det.
+    out[0] = A * inv; out[1] = B * inv; out[2] = C * inv;
+    out[4] = -(b * i - c * h) * inv; out[5] = (a * i - c * g) * inv; out[6] = -(a * h - b * g) * inv;
+    out[8] = (b * f - c * e) * inv; out[9] = -(a * f - c * d) * inv; out[10] = (a * e - b * d) * inv;
+}
+
+void Normalize3(float* v) {
+    const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (len > 0.0f) { v[0] /= len; v[1] /= len; v[2] /= len; }
+}
 
 void StoreRgba(float* out, uint32_t argb) {
     const Rgba c = Unpack(argb);
@@ -1686,6 +1758,7 @@ uint64_t MetalBackend::CreateShader(const uint32_t* tokens, size_t count, GpuSha
     uint64_t handle = D3D9ShaderTranslator::HashBytecode(tokens, count);
     if (handle == 0) handle = 1;
     auto it = m.shaders.find(handle);
+    if (it != m.shaders.end()) ++m.cache_stats.msl_mem_hits;
     if (it == m.shaders.end()) {
         @autoreleasepool {
             GpuShaderEntry entry;
@@ -1780,6 +1853,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         if (!vsh && (psh->info.texcoord_mask & ~0xFu)) return false;
     }
     if (vsh && d.pretransformed) return false; // POSITIONT skips the vertex shader: the caller drops it
+    // Fixed-function lighting: untransformed vertices through the fixed-function vertex stage only.
+    const bool lit = !vsh && !d.pretransformed && d.lighting_enabled;
 
     const GpuVertexAttribute& pos = d.attrs[kGpuAttrPosition];
     if (!vsh && pos.format == GpuVertexFormat::Invalid) return false;
@@ -1837,6 +1912,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             for (uint32_t slot = 1; slot < kGpuAttrCount; ++slot) {
                 if (d.attrs[slot].format != GpuVertexFormat::Invalid) bits |= 1u << slot;
             }
+            if (d.primitive == GpuPrimitive::Points) bits |= 1u << kFfConstPoints;
+            if (lit) bits |= 1u << kFfConstLighting;
             key.ff_bits = bits;
             for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
                 const GpuVertexAttribute& a = d.attrs[slot];
@@ -1879,8 +1956,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         auto pit = m.pipelines.find(key);
         if (pit != m.pipelines.end()) {
             pipeline = pit->second;
+            ++m.cache_stats.pso_hits;
         } else {
             if (m.failed_pipelines.count(key)) return false;
+            ++m.cache_stats.pso_misses;
             MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
             for (uint32_t i = 0; i < key.attr_count; ++i) {
                 const uint32_t reg = key.attrs[i] & 0xFFu, fmt = (key.attrs[i] >> 8) & 0xFFu, stream = (key.attrs[i] >> 16) & 0xFFu;
@@ -1921,7 +2000,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     vfn = fit->second;
                 } else {
                     MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-                    for (uint32_t i = 0; i < kGpuAttrCount; ++i) {
+                    for (uint32_t i = 0; i < kFfConstCount; ++i) {
                         bool v = (bits >> i) & 1u;
                         [cv setConstantValue:&v type:MTLDataTypeBool atIndex:i];
                     }
@@ -2113,7 +2192,57 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             vu.viewport_size[0] = static_cast<float>(vw); vu.viewport_size[1] = static_cast<float>(vh);
             vu.viewport_size[2] = 1.0f / static_cast<float>(vw); vu.viewport_size[3] = 1.0f / static_cast<float>(vh);
             StoreRgba(vu.default_diffuse, d.default_diffuse);
+            vu.point[0] = d.point_size; vu.point[1] = d.point_size_min; vu.point[2] = d.point_size_max;
+            vu.point[3] = d.point_scale_enable ? 1.0f : 0.0f;
+            vu.point_scale[0] = d.point_scale_a; vu.point_scale[1] = d.point_scale_b; vu.point_scale[2] = d.point_scale_c;
+            vu.point_scale[3] = static_cast<float>(vh);
+            Mul4(d.world, d.view, vu.world_view);
             [enc setVertexBytes:&vu length:sizeof(vu) atIndex:20];
+            if (lit) {
+                id<MTLBuffer> lbuf = nil;
+                NSUInteger loff = 0;
+                auto* l = static_cast<FFLightingCpu*>(m.Upload(sizeof(FFLightingCpu), &lbuf, &loff));
+                if (!l) return false;
+                std::memset(l, 0, sizeof(*l));
+                NormalMatrix(vu.world_view, l->normal_matrix);
+                std::memcpy(l->mat_diffuse, d.material.diffuse, 16);
+                std::memcpy(l->mat_ambient, d.material.ambient, 16);
+                std::memcpy(l->mat_specular, d.material.specular, 16);
+                std::memcpy(l->mat_emissive, d.material.emissive, 16);
+                StoreRgba(l->global_ambient, d.ambient_color);
+                const auto src = [&d](uint32_t s) { return d.color_vertex && s <= 2u ? s : 0u; };
+                l->sources[0] = src(d.diffuse_source); l->sources[1] = src(d.specular_source);
+                l->sources[2] = src(d.ambient_source); l->sources[3] = src(d.emissive_source);
+                const uint32_t count = std::min(d.light_count, kGpuMaxLights);
+                l->flags[0] = count;
+                l->flags[1] = d.specular_enabled ? 1u : 0u;
+                l->flags[2] = d.local_viewer ? 1u : 0u;
+                l->flags[3] = d.normalize_normals ? 1u : 0u;
+                l->power[0] = d.material.power;
+                const float* v = d.view;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const GpuLight& in = d.lights[i];
+                    FFLightCpu& out = l->lights[i];
+                    std::memcpy(out.diffuse, in.diffuse, 16);
+                    std::memcpy(out.specular, in.specular, 16);
+                    std::memcpy(out.ambient, in.ambient, 16);
+                    // World -> camera space with VIEW (row vectors: p * V).
+                    const float* p = in.position;
+                    const float* dir = in.direction;
+                    for (int c = 0; c < 3; ++c) {
+                        out.position[c] = p[0] * v[c] + p[1] * v[4 + c] + p[2] * v[8 + c] + v[12 + c];
+                        out.direction[c] = dir[0] * v[c] + dir[1] * v[4 + c] + dir[2] * v[8 + c];
+                    }
+                    Normalize3(out.direction);
+                    out.atten[0] = in.range; out.atten[1] = in.attenuation0;
+                    out.atten[2] = in.attenuation1; out.atten[3] = in.attenuation2;
+                    out.spot[0] = in.falloff;
+                    out.spot[1] = std::cos(in.theta * 0.5f);
+                    out.spot[2] = std::cos(in.phi * 0.5f);
+                    out.spot[3] = static_cast<float>(in.type);
+                }
+                [enc setVertexBuffer:lbuf offset:loff atIndex:21];
+            }
         }
 
         if (psh) {
@@ -2156,6 +2285,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             fu.alpha_test[1] = d.alpha_func;
             fu.alpha_test[2] = d.alpha_ref & 0xFFu;
             fu.alpha_test[3] = stage_count;
+            fu.misc[0] = d.specular_enabled ? 1u : 0u;
+            fu.misc[1] = (d.primitive == GpuPrimitive::Points && d.point_sprite_enable) ? 1u : 0u;
             [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:20];
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];

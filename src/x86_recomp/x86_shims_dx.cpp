@@ -2,13 +2,16 @@
 #include "macky/win32_system.hpp"
 #include "x86_d3d9_bridge.hpp"
 #include "x86_ddraw.hpp"
+#include "x86_dinput8.hpp"
 #include "macky/d3d9.hpp"
 #include "macky/dsound.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +23,12 @@ namespace {
 constexpr uint32_t kErrNoInterface = 0x80004002u;
 constexpr uint32_t kD3dErrInvalidCall = static_cast<uint32_t>(D3DERR_INVALIDCALL);
 constexpr uint32_t kD3dErrNotAvailable = 0x8876086Au;
+
+// MACKY_DUMP_AUDIO also logs the guest's DirectSound traffic (formats, Play, the first Locks).
+bool AudioTraceOn() {
+    static const bool on = [] { const char* v = std::getenv("MACKY_DUMP_AUDIO"); return v && v[0]; }();
+    return on;
+}
 
 struct LockedSoundBuffer {
     void* host_p1 = nullptr;
@@ -73,6 +82,22 @@ struct DirectXBridgeState {
         }
     }
     std::unordered_map<uint32_t, IDirect3D9*> d3d9_map;
+
+    // CheckDeviceFormat answers D3DERR_NOTAVAILABLE, grouped by (AdapterFmt, Usage, RType,
+    // CheckFmt): one compact stderr summary when the state goes away (what a game asked for and
+    // did not get, without a log line per call).
+    std::map<std::array<uint32_t, 4>, uint32_t> format_rejects;
+
+    ~DirectXBridgeState() {
+        if (format_rejects.empty()) return;
+        uint64_t total = 0;
+        for (const auto& kv : format_rejects) total += kv.second;
+        std::fprintf(stderr, "[x86 D3D9] CheckDeviceFormat NOTAVAILABLE: %llu calls, %zu distinct (adapter_fmt/usage/rtype/fmt x n):",
+                     static_cast<unsigned long long>(total), format_rejects.size());
+        for (const auto& kv : format_rejects)
+            std::fprintf(stderr, " %u/0x%x/%u/%u x%u", kv.first[0], kv.first[1], kv.first[2], kv.first[3], kv.second);
+        std::fprintf(stderr, "\n");
+    }
 
     uint32_t AllocComObject(X86HybridExecutor& exec, uint32_t vtable_va) {
         const uint32_t obj_va = exec.GuestAlloc(16u);
@@ -563,6 +588,15 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
             cpu.regs[0] = static_cast<uint32_t>(hr);
             return true;
         }
+        if (AudioTraceOn()) {
+            static std::unordered_map<uint32_t, uint32_t> n_locks;
+            if (++n_locks[self] <= 40u) {
+                DWORD pc = 0, wc = 0;
+                it->second->GetCurrentPosition(&pc, &wc);
+                std::fprintf(stderr, "[audio-trace] Lock dsb=0x%08x off=%u bytes=%u flags=%u -> %u+%u play=%u write=%u vt=%.3fs\n",
+                             self, offset, bytes, flags, hb1, hb2, pc, wc, e.PeekVirtualMicros() / 1e6);
+            }
+        }
         auto& lk = st->dsb_locks[self];
         const uint32_t total = hb1 + hb2;
         if (total > lk.staging_cap) {
@@ -601,6 +635,8 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
         const HRESULT hr = (it != st->dsb_map.end() && it->second)
                                ? it->second->Play(res1, prio, flags)
                                : DSERR_INVALIDPARAM;
+        if (AudioTraceOn())
+            std::fprintf(stderr, "[audio-trace] Play dsb=0x%08x flags=%u vt=%.3fs\n", self, flags, e.PeekVirtualMicros() / 1e6);
         cpu.regs[0] = static_cast<uint32_t>(hr);
         return true;
     };
@@ -623,6 +659,9 @@ uint32_t EnsureDsbVtable(X86HybridExecutor& exec, const std::shared_ptr<DirectXB
             WAVEFORMATEX fmt{};
             e.ReadGuestBytes(pwfx, &fmt, 18u);
             st->dsb_formats[self] = fmt;
+            if (AudioTraceOn())
+                std::fprintf(stderr, "[audio-trace] SetFormat dsb=0x%08x tag=%u ch=%u rate=%u bits=%u align=%u\n", self,
+                             fmt.wFormatTag, fmt.nChannels, fmt.nSamplesPerSec, fmt.wBitsPerSample, fmt.nBlockAlign);
         }
         cpu.regs[0] = static_cast<uint32_t>(DS_OK);
         return true;
@@ -784,6 +823,10 @@ uint32_t EnsureDsoundVtable(X86HybridExecutor& exec, const std::shared_ptr<Direc
         }
         IDirectSoundBuffer* native_dsb = nullptr;
         const HRESULT hr = it->second->CreateSoundBuffer(&desc, &native_dsb, nullptr);
+        if (AudioTraceOn())
+            std::fprintf(stderr, "[audio-trace] CreateSoundBuffer flags=0x%x bytes=%u fmt=%s tag=%u ch=%u rate=%u bits=%u align=%u avg=%u cb=%u\n",
+                         desc.dwFlags, desc.dwBufferBytes, wfx_va ? "yes" : "no", wfx.wFormatTag, wfx.nChannels,
+                         wfx.nSamplesPerSec, wfx.wBitsPerSample, wfx.nBlockAlign, wfx.nAvgBytesPerSec, wfx.cbSize);
         if (hr != DS_OK || !native_dsb) {
             e.WriteGuestU32(pp_dsb, 0u);
             cpu.regs[0] = static_cast<uint32_t>(hr);
@@ -1012,8 +1055,12 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[36] = 0x03FFFFFFu;                                 // TextureOpCaps
     w[37] = 8u;                                          // MaxTextureBlendStages
     w[38] = 8u;                                          // MaxSimultaneousTextures
-    w[39] = 0x00000123u;                                 // VertexProcessingCaps: TEXGEN|MATERIALSOURCE7|LOCALVIEWER|TEXGEN_SPHEREMAP (no lights)
-    w[40] = 0u;                                          // MaxActiveLights: the FF vertex path does no lighting yet
+    // VertexProcessingCaps: TEXGEN | MATERIALSOURCE7 | DIRECTIONALLIGHTS | POSITIONALLIGHTS |
+    // LOCALVIEWER | TEXGEN_SPHEREMAP, and 8 lights: ff_vertex (basic.metal) lights up to 8 D3DLIGHT9.
+    // Sims2EP9.exe 0x6b2980-0x6b29c5 needs DIRECTIONALLIGHTS + POSITIONALLIGHTS to pick HW T&L
+    // ("Fixed function:1 Programmable:3.0", flags 0x140) and High in Graphics Rules.sgr.
+    w[39] = 0x0000013Bu;                                 // VertexProcessingCaps
+    w[40] = 8u;                                          // MaxActiveLights
     w[41] = 0u;                                          // MaxUserClipPlanes: clip planes are not applied yet
     w[42] = host_caps.MaxVertexBlendMatrices;            // MaxVertexBlendMatrices
     w[43] = 255u;                                        // MaxVertexBlendMatrixIndex
@@ -1201,15 +1248,16 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
         return true;
     };
     // 10: CheckDeviceFormat(this, Adapter, DevType, AdapterFmt, Usage, RType, CheckFmt)
-    slots[10] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+    slots[10] = [st](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, adapter = 0, dev_type = 0, afmt = 0, usage = 0, rtype = 0, check_fmt = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
             !e.Pop32(cpu, afmt) || !e.Pop32(cpu, usage) || !e.Pop32(cpu, rtype) || !e.Pop32(cpu, check_fmt)) {
             return false;
         }
-        (void)self; (void)afmt;
+        (void)self;
         const bool ok = adapter == 0 && dev_type == 1u && D3d9FormatSupported(usage, rtype, check_fmt);
         cpu.regs[0] = ok ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
+        if (!ok) ++st->format_rejects[{afmt, usage, rtype, check_fmt}];
         return true;
     };
     // 11: CheckDeviceMultiSampleType(this, Adapter, DevType, SurfFmt, Windowed, MultiSampleType, pQualityLevels)
@@ -1400,6 +1448,7 @@ void X86HybridExecutor::RegisterDirectXShims() {
     });
 
     RegisterDDrawShims(*this);
+    RegisterDInput8Shims(*this);
 }
 
 } // namespace macky

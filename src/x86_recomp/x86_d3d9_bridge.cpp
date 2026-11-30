@@ -1765,7 +1765,14 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         case 3: g.primitive = GpuPrimitive::LineStrip; break;
         case 4: case 6: g.primitive = GpuPrimitive::Triangles; break;
         case 5: g.primitive = GpuPrimitive::TriangleStrip; break;
-        default: return "points";
+        case 1:
+            // A translated vertex shader writes [[point_size]] only when it writes oPts, and a
+            // translated pixel shader reads its own texcoords, not the sprite coordinate: open.
+            if (prog_vs) return "points with a vertex shader";
+            if (d.ps && RsOr(d, 156, 0) != 0) return "point sprites with a pixel shader";
+            g.primitive = GpuPrimitive::Points;
+            break;
+        default: return "primitive type";
     }
 
     // ---- Texture stages (stops at the first COLOROP DISABLE, like the reference rasterizer);
@@ -1799,7 +1806,9 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         if ((e.usage == 0 || e.usage == 9) && e.index == 0) { slot = kGpuAttrPosition; if (e.usage == 9) g.pretransformed = true; }
         else if (e.usage == 10 && e.index < 2) slot = static_cast<int>(kGpuAttrColor0 + e.index);
         else if (e.usage == 5 && e.index < 4) slot = static_cast<int>(kGpuAttrTex0 + e.index);
-        if (slot < 0) continue; // normals, blend weights, point size: not used by the FF path yet
+        else if (e.usage == 3 && e.index == 0) slot = kGpuAttrNormal;    // D3DDECLUSAGE_NORMAL (lighting)
+        else if (e.usage == 4 && e.index == 0) slot = kGpuAttrPointSize; // D3DDECLUSAGE_PSIZE
+        if (slot < 0) continue; // blend weights, tangents...: not used by the FF path yet
         const GpuVertexFormat f = GpuFormatFromDecl(e.type);
         if (f == GpuVertexFormat::Invalid) return "vertex element type";
         if (e.stream >= kGpuMaxStreams) return "vertex stream";
@@ -1927,13 +1936,61 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     g.alpha_func = RsOr(d, 25, 8);
     g.alpha_ref = RsOr(d, 24, 0) & 0xFFu;
     g.texture_factor = RsOr(d, 60, 0xFFFFFFFFu);
+
+    // ---- Fixed-function lighting and points. Defaults are D3D9's (D3DRENDERSTATETYPE):
+    // COLORVERTEX / LOCALVIEWER TRUE, DIFFUSEMATERIALSOURCE COLOR1, SPECULARMATERIALSOURCE COLOR2,
+    // AMBIENT / EMISSIVE MATERIAL; POINTSIZE 1.0, POINTSIZE_MIN 1.0, POINTSIZE_MAX 64.0, POINTSCALE_A 1.0.
+    auto rs_f = [&d](uint32_t state, float def) {
+        uint32_t bits = 0;
+        if (!d.render_states.Find(state, bits)) return def;
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    g.lighting_enabled = !prog_vs && !g.pretransformed && RsOr(d, 137, 1) != 0; // D3DRS_LIGHTING
+    g.specular_enabled = RsOr(d, 29, 0) != 0;                                   // D3DRS_SPECULARENABLE
+    g.color_vertex = RsOr(d, 141, 1) != 0;                                      // D3DRS_COLORVERTEX
+    g.local_viewer = RsOr(d, 142, 1) != 0;                                      // D3DRS_LOCALVIEWER
+    g.normalize_normals = RsOr(d, 143, 0) != 0;                                 // D3DRS_NORMALIZENORMALS
+    g.ambient_color = RsOr(d, 139, 0);                                          // D3DRS_AMBIENT
+    g.diffuse_source = RsOr(d, 145, 1); g.specular_source = RsOr(d, 146, 2);
+    g.ambient_source = RsOr(d, 147, 0); g.emissive_source = RsOr(d, 148, 0);
+    std::memcpy(&g.material, d.material, 68); // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive, Power
+    std::memcpy(g.world, Transform(d, 256).data(), 64);
+    std::memcpy(g.view, Transform(d, 2).data(), 64);
+    if (g.lighting_enabled) {
+        // Enabled lights in index order, at most MaxActiveLights (8).
+        std::vector<uint32_t> on;
+        for (const auto& kv : d.light_enable)
+            if (kv.second && d.lights.count(kv.first)) on.push_back(kv.first);
+        std::sort(on.begin(), on.end());
+        for (uint32_t index : on) {
+            if (g.light_count >= kGpuMaxLights) break;
+            const uint8_t* l = d.lights[index].data(); // D3DLIGHT9 (104 bytes)
+            GpuLight& gl = g.lights[g.light_count++];
+            std::memcpy(&gl.type, l, 4);
+            std::memcpy(gl.diffuse, l + 4, 16);
+            std::memcpy(gl.specular, l + 20, 16);
+            std::memcpy(gl.ambient, l + 36, 16);
+            std::memcpy(gl.position, l + 52, 12);
+            std::memcpy(gl.direction, l + 64, 12);
+            std::memcpy(&gl.range, l + 76, 28); // Range, Falloff, Attenuation0..2, Theta, Phi
+        }
+    }
+    g.point_size = rs_f(154, 1.0f);
+    g.point_size_min = rs_f(155, 1.0f);
+    g.point_size_max = std::min(rs_f(166, 64.0f), 64.0f); // D3DCAPS9.MaxPointSize
+    g.point_sprite_enable = RsOr(d, 156, 0) != 0;
+    g.point_scale_enable = RsOr(d, 157, 0) != 0;
+    g.point_scale_a = rs_f(158, 1.0f); g.point_scale_b = rs_f(159, 0.0f); g.point_scale_c = rs_f(160, 0.0f);
     return nullptr;
 }
 
 // Groups BuildGpuDraw's reasons for the per-frame fallback report.
 FallbackReason ClassifyFallback(const char* why) {
     if (!std::strcmp(why, "fill mode")) return FallbackReason::Wireframe;
-    if (!std::strcmp(why, "points")) return FallbackReason::PointList;
+    if (!std::strcmp(why, "points with a vertex shader") || !std::strcmp(why, "point sprites with a pixel shader"))
+        return FallbackReason::PointList;
     if (!std::strcmp(why, "more than 4 texture stages")) return FallbackReason::StagesGt4;
     if (!std::strcmp(why, "texcoord index > 3")) return FallbackReason::TexcoordGt3;
     if (!std::strcmp(why, "vertex shader not translatable") || !std::strcmp(why, "pixel shader not translatable"))
@@ -2235,10 +2292,11 @@ void DeviceClear(Bridge& b, const uint32_t* a) {
 void DeviceDraw(Bridge& b, int kind, const uint32_t* a) {
     const uint32_t rt = b.dev.render_targets[0];
     if (!rt) return;
-    if (a[1] == 1u) { // D3DPT_POINTLIST: neither path draws points yet (open), so no CPU fallback either
+    if (a[1] == 1u) { // D3DPT_POINTLIST: Metal only (the reference rasterizer draws no points yet, open)
+        if (GpuOwnsTarget(b, rt) && GpuDraw(b, kind, a)) return;
         static bool logged = false;
-        if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] point lists are not drawn yet\n"); }
-        b.CountFallback(FallbackReason::PointList);
+        if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] point list off the Metal path: not drawn\n"); }
+        if (!GpuOwnsTarget(b, rt)) b.CountFallback(FallbackReason::PointList); // GpuDraw counted it otherwise
         ++b.dropped_draws;
         return;
     }
@@ -2610,8 +2668,16 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[53] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
         DeviceState& d = b->W();
-        if (!d.lights.count(a[1])) { // enabling an unset light creates the default light
-            d.lights[a[1]];
+        if (!d.lights.count(a[1])) {
+            // Enabling an unset light creates the default light (IDirect3DDevice9::LightEnable):
+            // DIRECTIONAL, Diffuse (1, 1, 1, 0), Direction (0, 0, 1), everything else 0.
+            std::array<uint8_t, 104>& l = d.lights[a[1]];
+            l.fill(0);
+            const uint32_t type = 3u;
+            const float white[4] = {1.0f, 1.0f, 1.0f, 0.0f}, dir[3] = {0.0f, 0.0f, 1.0f};
+            std::memcpy(l.data(), &type, 4);
+            std::memcpy(l.data() + 4, white, 16);
+            std::memcpy(l.data() + 64, dir, 12);
             if (StateMask* m = b->Rec()) m->lights.insert(a[1]);
         }
         d.light_enable[a[1]] = a[2] ? 1u : 0u;

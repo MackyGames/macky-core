@@ -10,7 +10,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
 - [ ] **Desacoplar `gpu/` de enums D3D9 (Metal 4):** handles de estado neutrales, migrando enums D3D9 fuera de `MetalBackend::Draw`.
-- [ ] **D3D9 P1:** FFP completo (luces, material, especular, fog, texgen, clip planes), MRT + RTs flotantes, point sprites, queries reales (`MTLVisibilityResultBuffer`/`MTLSharedEvent`), gamma ramp y `test_d3d9_gpu_vs_ref`.
+- [ ] **D3D9 P1 (restante):** MRT + RTs flotantes, fog + texgen + clip planes, queries reales (`MTLVisibilityResultBuffer`/`MTLSharedEvent`), gamma ramp y `test_d3d9_gpu_vs_ref`.
 - [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
@@ -21,16 +21,18 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **DX10 / DX11 / DX12 (`dxgi`, `d3d11`+fachada `d3d10`, `d3d12` + MSC para DXIL):** bloqueado hasta Fase 0 de `aomretold-mac` (junto con `x86_recomp` x64). Base de backend fijada en **Metal 4 (macOS 26)**.
 
 ### Referentes externos y transversales por revisar/implementar
-- [ ] **Estudiar `DXMT` (`3Shain/dxmt`) y `airconv`:** referente open-source de **D3D10/D3D11 directo a Metal** (sin Vulkan/MoltenVK). Revisar cómo hace *argument buffers*, emulación de teselación/GS en Metal y traducción DXBC → AIR bitcode (además de **MetalFX** opcional).
 - [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
-- [ ] **Shim `dinput8.dll` sobre SDL2 GameController:** necesario para `nfsu2-mac`, `pop-trilogy-mac` y `tarzan-mac` (mandos DualSense/Xbox + teclado/ratón DirectInput).
 - [ ] **Arnés de medición contra CrossOver / Sikarugir (`PLAN.md`):** script/perfilado reproducible (FPS promedio y 1 % bajo, ms de CPU de la capa de traducción, memoria residente y energía con Instruments) para validar la regla de rendimiento.
 
 ## In progress
 
-*(Vacío — listos para el Lote 5 o pruebas en `sims2-mac`.)*
+*(Vacío — listo para Lote 6 o validación en vivo de Pleasantview 3D en `sims2-mac`.)*
 
 ## Done
+
+- [x] 2026-11-30: **D3D9 P1 (8 luces FFP + point sprites + caps `0x13B`/`8` + telemetría al cerrar):** iluminación FFP de 8 luces (direccional, puntual con rango/atenuación, foco con Theta/Phi/Falloff, material, ambiente, especular, normales) en [basic.metal](src/render_core/shaders/basic.metal), [metal_backend.mm](src/render_core/metal_backend.mm) y [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp); restaurados `VertexProcessingCaps=0x13B` y `MaxActiveLights=8` ([x86_shims_dx.cpp](src/x86_recomp/x86_shims_dx.cpp), ref. `Sims2EP9.exe 0x6b2980-0x6b29c5`); `POINTLIST`/point sprites en Metal sin fallback; telemetría al cerrar de caché de shaders y rechazos de `CheckDeviceFormat`. Probado con `ctest` (13/13 en Metal real); pendiente prueba en `sims2-mac` empaquetado.
+- [x] 2026-11-30: **Shim `dinput8.dll` sobre SDL2 (`dinput8_types.hpp`, `x86_dinput8.{hpp,cpp}`, `test_dinput8.cpp`):** `DirectInput8Create`, `IDirectInput8A` (11 slots), `IDirectInputDevice8A` (32 slots) con `SetDataFormat` por objeto, teclado/ratón/gamepad SDL2 + buffer de eventos `GetDeviceData` y 52 llamadas COM x86 verificando pila. Probado con `ctest` (13/13).
+- [x] 2026-11-30: **Estudio `DXMT`/`airconv` + diseño `render_core/gpu/` sobre Metal 4:** informe técnico verificado contra headers del SDK de macOS 26 en [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md).
 
 - [x] 2026-11-30: **Ring de constantes/dinámicos + clave PSO POD + presentación directa sin readback:** `PipelineKey` POD sin heap en `Draw`, `GpuRingBuffer` 4 MB en `MTLStorageModeShared` alineado a 256 B, `SetPresentLayer`/`PresentRenderTargetToLayer` directo a `CAMetalLayer` sin readback CPU, y `Lock`/`Unlock` con rango + `DISCARD`/`NOOVERWRITE`/`READONLY` ([render_core.hpp](include/macky/render_core.hpp), [metal_backend.mm](src/render_core/metal_backend.mm), [basic.metal](src/render_core/shaders/basic.metal), [x86_d3d9_bridge.cpp](src/x86_recomp/x86_d3d9_bridge.cpp), [test_d3d9_bridge.cpp](tests/test_d3d9_bridge.cpp)). Probado con `ctest` (12/12 en Metal real); pendiente conectar `SetPresentMetalLayer` en host y medir rendimiento en `.app` empaquetada.
 - [x] 2026-11-30: **Cimientos `shader_ir.hpp` + AOT real "Preparando shaders" (`shader_aot.{hpp,mm}`, `test_shader_aot.cpp`):** IR común en `macky::ir` con `HashIrProgram` determinista, `AotManifest` TSV atómico y `ShaderAotPreparer` compilando shaders/pipelines en paralelo hacia `MTLBinaryArchive` con callback de progreso y recuperación ante caché corrupta. Probado con `ctest` (12/12 en Metal real).

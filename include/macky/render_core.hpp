@@ -34,12 +34,14 @@ enum GpuAttrSlot : uint32_t {
     kGpuAttrColor0 = 1,   // COLOR0 (diffuse)
     kGpuAttrColor1 = 2,   // COLOR1 (specular)
     kGpuAttrTex0 = 3,     // TEXCOORD0..3 -> slots 3..6
-    kGpuAttrCount = 7,
+    kGpuAttrNormal = 7,   // NORMAL (index 0): fixed-function lighting
+    kGpuAttrPointSize = 8, // PSIZE (index 0): per-vertex point size, replaces D3DRS_POINTSIZE
+    kGpuAttrCount = 9,
 };
 constexpr uint32_t kGpuMaxStreams = 16;
 constexpr uint32_t kGpuMaxStages = 4;
 
-enum class GpuPrimitive : uint8_t { Lines, LineStrip, Triangles, TriangleStrip };
+enum class GpuPrimitive : uint8_t { Lines, LineStrip, Triangles, TriangleStrip, Points };
 
 enum class GpuTextureFormat : uint8_t {
     BGRA8, // D3DFMT_A8R8G8B8 bytes / decoded 0xAARRGGBB pixels
@@ -110,6 +112,11 @@ struct GpuShaderCacheStats {
     uint32_t msl_hits = 0, msl_misses = 0, msl_writes = 0; // bytecode_msl/<hash>.msl
     uint32_t pipeline_hits = 0, pipeline_misses = 0;        // MTLBinaryArchive lookups
     uint32_t archive_saves = 0;
+    // In-memory side (process lifetime): CreateShader of a bytecode already translated, MSL
+    // libraries compiled by Metal, render pipeline lookups that hit / missed the PipelineKey map.
+    uint32_t msl_mem_hits = 0, msl_compiles = 0;
+    uint64_t pso_hits = 0; // one per draw: 64-bit
+    uint32_t pso_misses = 0;
 };
 
 struct GpuVertexStream {
@@ -126,6 +133,21 @@ struct GpuTextureStage : GpuSamplerState {
     uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
     uint32_t result_arg = 1, texcoord_index = 0;
     uint64_t texture = 0;         // 0 = no texture (samples as white); 2D only (fixed function)
+};
+
+// D3DLIGHT9 as the game set it (world space; the backend moves it to camera space with `view`).
+constexpr uint32_t kGpuMaxLights = 8; // D3DCAPS9.MaxActiveLights
+struct GpuLight {
+    uint32_t type = 3; // D3DLIGHTTYPE: POINT 1, SPOT 2, DIRECTIONAL 3
+    float diffuse[4]{}, specular[4]{}, ambient[4]{};
+    float position[3]{}, direction[3]{};
+    float range = 0, falloff = 0, attenuation0 = 0, attenuation1 = 0, attenuation2 = 0, theta = 0, phi = 0;
+};
+
+// D3DMATERIAL9.
+struct GpuMaterial {
+    float diffuse[4]{}, ambient[4]{}, specular[4]{}, emissive[4]{};
+    float power = 0;
 };
 
 struct GpuDrawDesc {
@@ -171,6 +193,29 @@ struct GpuDrawDesc {
     uint32_t texture_factor = 0xFFFFFFFFu;
     GpuTextureStage stages[kGpuMaxStages];
     uint32_t stage_count = 0;    // stages before the first D3DTOP_DISABLE
+
+    // ---- Fixed-function lighting (D3D9 "Mathematics of Lighting"), computed in camera space.
+    // Used only by the fixed-function vertex stage with untransformed vertices; off = the vertex
+    // colours (or default_diffuse) pass through as before.
+    bool lighting_enabled = false;  // D3DRS_LIGHTING
+    bool specular_enabled = false;  // D3DRS_SPECULARENABLE: specular computed and added after the stages
+    bool color_vertex = true;       // D3DRS_COLORVERTEX
+    bool local_viewer = true;       // D3DRS_LOCALVIEWER
+    bool normalize_normals = false; // D3DRS_NORMALIZENORMALS
+    uint32_t ambient_color = 0;     // D3DRS_AMBIENT (0xAARRGGBB)
+    // D3DRS_*MATERIALSOURCE (D3DMCS_MATERIAL 0, COLOR1 1, COLOR2 2), used when color_vertex is on.
+    uint32_t diffuse_source = 1, specular_source = 2, ambient_source = 0, emissive_source = 0;
+    GpuMaterial material;
+    float world[16]{}, view[16]{}; // row-major D3DMATRIX (D3DTS_WORLD, D3DTS_VIEW)
+    GpuLight lights[kGpuMaxLights];
+    uint32_t light_count = 0;      // enabled lights, lights[0..light_count-1]
+
+    // ---- Points (D3DPT_POINTLIST). Sizes in pixels (floats as the render states hold them).
+    float point_size = 1.0f;                            // D3DRS_POINTSIZE (PSIZE attribute wins)
+    float point_size_min = 1.0f, point_size_max = 64.0f; // D3DRS_POINTSIZE_MIN / _MAX
+    bool point_sprite_enable = false;                    // D3DRS_POINTSPRITEENABLE: texcoords = point coord
+    bool point_scale_enable = false;                     // D3DRS_POINTSCALEENABLE
+    float point_scale_a = 1.0f, point_scale_b = 0.0f, point_scale_c = 0.0f; // D3DRS_POINTSCALE_A/B/C
 
     // ---- Programmable shaders (CreateShader handles; 0 = fixed function for that stage).
     // A programmable vertex shader reads `elements` (the declaration or FVF) instead of

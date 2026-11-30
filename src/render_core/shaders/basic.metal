@@ -34,7 +34,9 @@ fragment float4 fragment_main(
 // Mirrors the reference rasterizer (d3d9_softraster.cpp) so a GPU frame and a
 // MACKY_DUMP_FRAMES capture of the same frame match: D3D9 pixel centres on integer
 // coordinates, the texture stage cascade (D3DTOP_* / D3DTA_*), alpha test on the 0..255
-// alpha. Lighting, fog, specular add and user clip planes are not applied by either path yet.
+// alpha. Fixed-function lighting (up to 8 D3DLIGHT9), the specular add and points / point
+// sprites run here only: the reference rasterizer does not do them yet. Fog and user clip
+// planes are not applied by either path yet.
 
 constant bool kPretransformed [[function_constant(0)]];
 constant bool kHasColor0 [[function_constant(1)]];
@@ -43,6 +45,10 @@ constant bool kHasTex0 [[function_constant(3)]];
 constant bool kHasTex1 [[function_constant(4)]];
 constant bool kHasTex2 [[function_constant(5)]];
 constant bool kHasTex3 [[function_constant(6)]];
+constant bool kHasNormal [[function_constant(7)]];
+constant bool kHasPointSize [[function_constant(8)]];
+constant bool kPoints [[function_constant(9)]];   // D3DPT_POINTLIST: writes [[point_size]]
+constant bool kLighting [[function_constant(10)]]; // D3DRS_LIGHTING with untransformed vertices
 
 struct FFVertexIn {
     float4 position [[attribute(0)]];
@@ -52,6 +58,8 @@ struct FFVertexIn {
     float4 tex1 [[attribute(4), function_constant(kHasTex1)]];
     float4 tex2 [[attribute(5), function_constant(kHasTex2)]];
     float4 tex3 [[attribute(6), function_constant(kHasTex3)]];
+    float4 normal [[attribute(7), function_constant(kHasNormal)]];
+    float psize [[attribute(8), function_constant(kHasPointSize)]];
 };
 
 struct FFVaryings {
@@ -64,15 +72,57 @@ struct FFVaryings {
     float4 tex3;
 };
 
+// Vertex output: the varyings plus the point size (read by the rasterizer for point lists only).
+struct FFVertexOut {
+    float4 position [[position]];
+    float4 color0;
+    float4 color1;
+    float4 tex0;
+    float4 tex1;
+    float4 tex2;
+    float4 tex3;
+    float point_size [[point_size]];
+};
+
 struct FFVertexUniforms {
     float4x4 wvp;          // D3D row-major bytes: m * v == v * M (row vector)
     float4 target_size;    // w, h, 1/w, 1/h
     float4 viewport_size;  // w, h, 1/w, 1/h
     float4 default_diffuse;
+    float4 point;          // size, min, max, scale enable
+    float4 point_scale;    // A, B, C, viewport height
+    float4x4 world_view;   // camera space (lighting, point scale)
 };
 
-vertex FFVaryings ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUniforms& u [[buffer(20)]]) {
-    FFVaryings o;
+// One light, already in camera space (positions by VIEW, directions by VIEW's 3x3).
+struct FFLight {
+    float4 diffuse, specular, ambient;
+    float4 position;   // xyz
+    float4 direction;  // xyz, normalized, pointing where the light shines
+    float4 atten;      // range, attenuation0, attenuation1, attenuation2
+    float4 spot;       // falloff, cos(theta / 2), cos(phi / 2), type (1 point, 2 spot, 3 directional)
+};
+
+struct FFLighting {
+    float4x4 normal_matrix;  // inverse transpose of WORLD * VIEW (upper 3x3)
+    float4 mat_diffuse, mat_ambient, mat_specular, mat_emissive;
+    float4 global_ambient;   // D3DRS_AMBIENT
+    uint4 sources;           // diffuse, specular, ambient, emissive (D3DMCS_*; COLORVERTEX off = MATERIAL)
+    uint4 flags;             // light count, specular enable, local viewer, normalize normals
+    float4 power;            // x = D3DMATERIAL9.Power
+    FFLight lights[8];
+};
+
+// D3DMCS_*: the material colour, or the vertex diffuse / specular when the vertex has it.
+static float4 ff_material_color(uint source, float4 material, float4 c0, float4 c1) {
+    if (source == 1u && kHasColor0) return c0;
+    if (source == 2u && kHasColor1) return c1;
+    return material;
+}
+
+vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUniforms& u [[buffer(20)]],
+                             constant FFLighting& lit [[buffer(21), function_constant(kLighting)]]) {
+    FFVertexOut o;
     if (kPretransformed) {
         // POSITIONT: screen pixels with D3D9 centres on integers (Metal: +0.5), z as given,
         // perspective from RHW. The bridge sets a full-target viewport with depth 0..1.
@@ -90,10 +140,72 @@ vertex FFVaryings ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUniform
     }
     o.color0 = kHasColor0 ? in.color0 : (kPretransformed ? float4(1.0f) : u.default_diffuse);
     o.color1 = kHasColor1 ? in.color1 : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    if (kLighting) {
+        // D3D9 lighting, camera space: Emissive + Ambient * (GlobalAmbient + sum Atten*Spot*La)
+        // + sum Atten*Spot*max(N.L, 0)*Ld*Diffuse; specular sum Atten*Spot*(N.H)^P*Ls*Specular.
+        const float4 c0 = kHasColor0 ? in.color0 : float4(1.0f);
+        const float4 c1 = kHasColor1 ? in.color1 : float4(0.0f);
+        const float4 md = ff_material_color(lit.sources.x, lit.mat_diffuse, c0, c1);
+        const float4 ms = ff_material_color(lit.sources.y, lit.mat_specular, c0, c1);
+        const float4 ma = ff_material_color(lit.sources.z, lit.mat_ambient, c0, c1);
+        const float4 me = ff_material_color(lit.sources.w, lit.mat_emissive, c0, c1);
+        const float3 vp = (u.world_view * float4(in.position.xyz, 1.0f)).xyz;
+        float3 n = kHasNormal ? (lit.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz : float3(0.0f);
+        if (lit.flags.w != 0u && kHasNormal) n = normalize(n);
+        // LOCALVIEWER: towards the camera at the origin; otherwise an infinite viewer on -z
+        // (the limit of the local direction; D3D9 camera space looks down +z).
+        const float3 to_eye = lit.flags.z != 0u ? normalize(-vp) : float3(0.0f, 0.0f, -1.0f);
+        float3 amb = float3(0.0f), dif = float3(0.0f), spe = float3(0.0f);
+        const uint count = min(lit.flags.x, 8u);
+        for (uint i = 0; i < count; ++i) {
+            const FFLight L = lit.lights[i];
+            const uint type = uint(L.spot.w);
+            float3 ldir;
+            float att = 1.0f;
+            if (type == 3u) {
+                ldir = -L.direction.xyz;
+            } else {
+                const float3 d = L.position.xyz - vp;
+                const float dist = length(d);
+                if (dist > L.atten.x) continue; // beyond Range: no contribution at all
+                ldir = dist > 0.0f ? d / dist : float3(0.0f);
+                att = 1.0f / (L.atten.y + L.atten.z * dist + L.atten.w * dist * dist);
+                if (type == 2u) {
+                    const float rho = dot(-L.direction.xyz, ldir);
+                    if (rho <= L.spot.z) continue;
+                    if (rho <= L.spot.y) att *= powr((rho - L.spot.z) / (L.spot.y - L.spot.z), L.spot.x);
+                }
+            }
+            amb += att * L.ambient.rgb;
+            const float ndl = dot(n, ldir);
+            if (ndl > 0.0f) {
+                dif += att * ndl * L.diffuse.rgb;
+                if (lit.flags.y != 0u) {
+                    const float ndh = max(dot(n, normalize(to_eye + ldir)), 0.0f);
+                    spe += att * powr(ndh, lit.power.x) * L.specular.rgb;
+                }
+            }
+        }
+        const float3 rgb = me.rgb + ma.rgb * (lit.global_ambient.rgb + amb) + md.rgb * dif;
+        o.color0 = float4(saturate(rgb), md.a);
+        o.color1 = float4(saturate(ms.rgb * spe), kHasColor1 ? in.color1.a : 1.0f);
+    }
     o.tex0 = kHasTex0 ? in.tex0 : float4(0.0f, 0.0f, 0.0f, 1.0f);
     o.tex1 = kHasTex1 ? in.tex1 : float4(0.0f, 0.0f, 0.0f, 1.0f);
     o.tex2 = kHasTex2 ? in.tex2 : float4(0.0f, 0.0f, 0.0f, 1.0f);
     o.tex3 = kHasTex3 ? in.tex3 : float4(0.0f, 0.0f, 0.0f, 1.0f);
+    o.point_size = 1.0f;
+    if (kPoints) {
+        // D3D9 point size: PSIZE or D3DRS_POINTSIZE; with POINTSCALEENABLE (untransformed only)
+        // Size = ViewportHeight * Si * sqrt(1 / (A + B*De + C*De^2)), De = eye distance. Clamped
+        // to [POINTSIZE_MIN, POINTSIZE_MAX].
+        float size = kHasPointSize ? in.psize : u.point.x;
+        if (u.point.w != 0.0f && !kPretransformed) {
+            const float de = length((u.world_view * float4(in.position.xyz, 1.0f)).xyz);
+            size = u.point_scale.w * size * sqrt(1.0f / (u.point_scale.x + u.point_scale.y * de + u.point_scale.z * de * de));
+        }
+        o.point_size = clamp(size, u.point.y, u.point.z);
+    }
     return o;
 }
 
@@ -107,6 +219,7 @@ struct FFFragmentUniforms {
     FFStage stages[4];
     float4 tfactor;
     uint4 alpha_test; // enable, func, ref, stage_count
+    uint4 misc;       // specular add (D3DRS_SPECULARENABLE), point sprite (texcoords = point coord), -, -
 };
 
 static float4 ff_arg(uint arg, float4 diffuse, float4 specular, float4 current, float4 tex, float4 tfactor, float4 temp) {
@@ -162,7 +275,8 @@ static bool ff_compare(uint func, float a, float ref) {
     }
 }
 
-static float4 ff_texcoord(FFVaryings in, uint index) {
+static float4 ff_texcoord(FFVaryings in, uint index, bool sprite, float2 point_coord) {
+    if (sprite) return float4(point_coord, 0.0f, 1.0f); // D3DRS_POINTSPRITEENABLE: every stage
     switch (index) {
         case 1: return in.tex1;
         case 2: return in.tex2;
@@ -173,6 +287,7 @@ static float4 ff_texcoord(FFVaryings in, uint index) {
 
 fragment float4 ff_fragment(
     FFVaryings in [[stage_in]],
+    float2 point_coord [[point_coord]],
     constant FFFragmentUniforms& u [[buffer(20)]],
     texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
     texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]],
@@ -185,7 +300,7 @@ fragment float4 ff_fragment(
         const FFStage st = u.stages[stage];
         float4 tex = float4(1.0f);
         if (st.misc.z != 0) {
-            const float2 uv = ff_texcoord(in, st.misc.y).xy;
+            const float2 uv = ff_texcoord(in, st.misc.y, u.misc.y != 0u, point_coord).xy;
             switch (stage) {
                 case 0: tex = t0.sample(s0, uv); break;
                 case 1: tex = t1.sample(s1, uv); break;
@@ -207,6 +322,8 @@ fragment float4 ff_fragment(
         out = saturate(out);
         if (st.misc.x == 5u) temp = out; else current = out; // RESULTARG: D3DTA_TEMP / CURRENT
     }
+    // D3DRS_SPECULARENABLE: the specular colour is added after the texture stages (alpha kept).
+    if (u.misc.x != 0u) current.rgb = saturate(current.rgb + specular.rgb);
     if (u.alpha_test.x != 0 && !ff_compare(u.alpha_test.y, round(current.w * 255.0f), float(u.alpha_test.z))) {
         discard_fragment();
     }

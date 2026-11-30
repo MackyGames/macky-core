@@ -79,6 +79,7 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_win32_ui.cpp
     src/x86_recomp/x86_com.cpp
     src/x86_recomp/x86_ddraw.cpp
+    src/x86_recomp/x86_dinput8.cpp
     src/x86_recomp/x86_shims_dx.cpp
     src/x86_recomp/x86_d3d9_bridge.cpp
     src/x86_recomp/x86_shims_sync.cpp
@@ -287,9 +288,20 @@ target_link_libraries(test_shader_aot
 
 add_test(NAME shader_aot COMMAND test_shader_aot)
 
+add_executable(test_dinput8
+    tests/test_dinput8.cpp
+)
+
+target_link_libraries(test_dinput8
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME dinput8 COMMAND test_dinput8)
+
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 
