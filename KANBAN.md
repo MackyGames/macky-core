@@ -27,9 +27,11 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-- [ ] **`fix-perf-binarchive` (sesión de `sims2-mac`):** `MTLBinaryArchive` en Metal 4 y velocidad.
+- [ ] **Velocidad de `Sims2EP9.exe` tras ~45G pasos (sesión de `sims2-mac`):** baja de 400-600M a ~80M pasos/s; `sample` muestra el hilo 1001 en `RunLoop` (~72 %) e `IsGuestRangeMapped` (~22 %), con `sub_006f2d23`/`sub_006f1349` nativas cayendo a `LiftedInterpHook` → `RunNested`. Top de `s.interp` (`MACKY_PROFILE`): `0x00d6a394` (1,56M), `0x00d69f09` (0,93M), `0x00d69cc5` (0,81M), `0x00920380` (0,57M), `0x01ebedde` (0,34M). Además el proceso no sale al llegar a `--max-steps` (no responde a SIGINT).
 
 ## Done
+
+- [x] 2026-11-30: **`MTLBinaryArchive` por segmentos (sesión de `sims2-mac`, `797a070`):** Metal solo serializa un archive una vez (fresco); ahora cada guardado escribe un segmento `metal_pipelines_v6.<ns>.<pid>.binarchive` y los lookups usan todos (tope 64). Fin del "expecting 'fragment' stage": 3.ª corrida con `archive_hits=3`, `archive_misses=0`, sin compilar en frío.
 
 - [x] 2026-11-30: **Consola de desarrollo y cursor dinámico (sesión de `sims2-mac`, fusionados en `e398b64`):** panel flotante View → Consola de desarrollo bajo `MACKY_DEV_CONSOLE` con métricas, detección de cuelgue y log en vivo (`b387b1a`); cursor dinámico con un handle por `IDC_*`, cursores de sistema de macOS, `.ani` animado y dueño del puntero entre USER32 y D3D9 (`c6ff12b`). `ctest` 24/24 desde `sims2-mac`.
 - [x] 2026-11-30: **Familia `printf` UCRT en `X64HybridExecutor` (`a3f0ec4`, sesión de `aomretold-mac`):** formateador único angosto/ancho (`x64_printf.cpp`) y 14 puntos de entrada `__stdio_common_v*printf*` con reglas de retorno/truncado/`errno` de UCRT y ~260 casos de prueba; `ctest` 22/22 en verde. `AoMRT_s.exe` pasa de 10 382 904 a 11 510 806 pasos y ahora llama a NULL en `0x14389bc08`: su `CreateFileW` propio no encuentra `ntdll!RtlDosPathNameToNtPathName_U` (faltan también `NtCreateFile`/`NtReadFile`).

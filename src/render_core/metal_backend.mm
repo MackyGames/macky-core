@@ -3902,7 +3902,7 @@ void MetalBackend::SetShaderCacheDir(const std::string& dir) {
     }
     impl_->archive = nil;
     impl_->read_archives = nil;
-        impl_->read_archives_tried = false;
+    impl_->read_archives_tried = false;
     impl_->cache_resolved = true;
     impl_->cache_root = shader_cache::Disabled() ? "" : dir;
 }
