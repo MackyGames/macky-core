@@ -63,6 +63,7 @@ struct Stage {
     uint32_t color_op = TOP_DISABLE, color_arg1 = TA_TEXTURE, color_arg2 = TA_CURRENT;
     uint32_t alpha_op = TOP_DISABLE, alpha_arg1 = TA_TEXTURE, alpha_arg2 = TA_CURRENT;
     const Tex* tex = nullptr;
+    uint32_t tc_index = 0; // D3DTSS_TEXCOORDINDEX
 };
 
 // One Draw*PrimitiveUP(D3DPT_TRIANGLELIST) with its state.
@@ -78,6 +79,11 @@ struct DrawCfg {
     uint32_t alpha_func = CMP_ALWAYS, alpha_ref = 0;
     bool scissor = false;
     int32_t scissor_rect[4]{}; // left, top, right, bottom
+    // D3DTSS_TEXTURETRANSFORMFLAGS / D3DTS_TEXTURE0 of stage 0 (GPU only: the reference has no
+    // texture transforms, so the test gives it vertices with the transform already applied).
+    uint32_t tt_flags = 0;
+    float tt_matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::vector<Vtx> ref_verts; // when non-empty, what the reference draws
 };
 
 // Two triangles covering [l, r) x [t, b) in D3D9 pixel space (pass l - 0.5 etc. for exact pixels).
@@ -190,13 +196,15 @@ private:
         g.alpha_func = d.alpha_func;
         g.alpha_ref = d.alpha_ref;
         g.stage_count = d.stage_count;
+        g.texcoords[0].transform = d.tt_flags;
+        std::memcpy(g.texcoords[0].matrix, d.tt_matrix, sizeof(d.tt_matrix));
         for (uint32_t s = 0; s < d.stage_count; ++s) {
             macky::GpuTextureStage& st = g.stages[s];
             const Stage& in = d.stages[s];
             st.color_op = in.color_op; st.color_arg1 = in.color_arg1; st.color_arg2 = in.color_arg2;
             st.alpha_op = in.alpha_op; st.alpha_arg1 = in.alpha_arg1; st.alpha_arg2 = in.alpha_arg2;
             st.color_arg0 = st.alpha_arg0 = st.result_arg = TA_CURRENT;
-            g.texcoords[s].index = 0;
+            g.texcoords[s].index = in.tc_index;
             st.address_u = st.address_v = st.address_w = TADDRESS_CLAMP;
             st.mag_filter = st.min_filter = TEXF_POINT;
             st.mip_filter = 0;
@@ -210,8 +218,9 @@ private:
     void DrawRef(const DrawCfg& d) {
         sr::DrawCall c;
         c.prim_type = 4; // D3DPT_TRIANGLELIST
-        c.prim_count = static_cast<uint32_t>(d.verts.size() / 3);
-        c.streams[0] = {reinterpret_cast<const uint8_t*>(d.verts.data()), d.verts.size() * sizeof(Vtx), 0, sizeof(Vtx)};
+        const std::vector<Vtx>& rv = d.ref_verts.empty() ? d.verts : d.ref_verts;
+        c.prim_count = static_cast<uint32_t>(rv.size() / 3);
+        c.streams[0] = {reinterpret_cast<const uint8_t*>(rv.data()), rv.size() * sizeof(Vtx), 0, sizeof(Vtx)};
         c.fvf = kFvf;
         const float zero = 0.0f, one = 1.0f;
         c.viewport[2] = w_;
@@ -237,7 +246,7 @@ private:
             uint32_t* t = c.tss[s];
             t[TSS_COLOROP] = in.color_op; t[TSS_COLORARG1] = in.color_arg1; t[TSS_COLORARG2] = in.color_arg2;
             t[TSS_ALPHAOP] = in.alpha_op; t[TSS_ALPHAARG1] = in.alpha_arg1; t[TSS_ALPHAARG2] = in.alpha_arg2;
-            t[TSS_TEXCOORDINDEX] = 0;
+            t[TSS_TEXCOORDINDEX] = in.tc_index;
             t[TSS_COLORARG0] = t[TSS_ALPHAARG0] = t[TSS_RESULTARG] = TA_CURRENT;
             uint32_t* sp = c.sampler[s];
             sp[SAMP_ADDRESSU] = sp[SAMP_ADDRESSV] = TADDRESS_CLAMP;
@@ -404,6 +413,308 @@ void TestAlphaBlendScissor(macky::MetalBackend& gpu) {
     assert(diff.Ref()[5 * W + 8] != bg);                                                          // blended inside
 }
 
+
+// ---- 7) UI-like sequence: many draws back to back with changing textures / ops / blend ---------
+// Every draw's bytes (fragment uniforms, vertex uniforms) repeat or differ from the previous ones
+// in small ways, like a menu whose buttons switch between normal and hover images: the state the
+// backend keeps between draws (encoder shadow, uniform dedupe, argument tables) must never leak.
+void TestUiLikeSequence(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 48, H = 48;
+    Diff diff(gpu, "7_ui_like_sequence", W, H, 0xFF202020u);
+    const Tex t0 = MakeTexture4x4(5), t1 = MakeTexture4x4(9);
+    Tex t2;
+    t2.w = t2.h = 2;
+    t2.px = {0xFFFFFFFFu, 0xFFFF0000u, 0x80FF0000u, 0xFF00FF00u};
+    const Tex* texs[3] = {&t0, &t1, &t2};
+    uint32_t seed = 12345u;
+    auto rnd = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 16) % n; };
+    for (uint32_t i = 0; i < 60; ++i) {
+        DrawCfg d;
+        const float x = static_cast<float>(rnd(4)) * 12.0f - 0.5f, y = static_cast<float>(rnd(4)) * 12.0f - 0.5f;
+        const uint32_t c = 0xFF000000u | (0x40u + rnd(0xC0)) << 16 | (0x40u + rnd(0xC0)) << 8 | (0x40u + rnd(0xC0));
+        d.verts = Quad(x, y, x + 12.0f, y + 12.0f, 0.5f, c, c, c, c);
+        d.stage_count = 1u + rnd(2);
+        const uint32_t tci = rnd(2);
+        d.stages[0] = {rnd(2) ? TOP_MODULATE : TOP_SELECTARG1, TA_TEXTURE, TA_DIFFUSE, TOP_MODULATE, TA_TEXTURE, TA_DIFFUSE,
+                       texs[rnd(3)], 0};
+        d.stages[1] = {rnd(2) ? TOP_ADD : TOP_MODULATE, TA_TEXTURE, TA_CURRENT, TOP_SELECTARG2, TA_TEXTURE, TA_CURRENT,
+                       texs[rnd(3)], tci};
+        // Blending stays off here: repeated 8-bit blends of a half-transparent texel differ from the
+        // reference rasterizer (both Metal 3 and Metal 4), a separate known gap; scenario 6 covers one blend.
+        rnd(2);
+        d.blend = false;
+        d.src_blend = BLEND_SRCALPHA;
+        d.dst_blend = BLEND_INVSRCALPHA;
+        diff.Draw(d);
+    }
+    diff.Compare();
+}
+
+// ---- 8) Texture transform flags: a stage with TEXTURETRANSFORMFLAGS = DISABLE must ignore
+// D3DTS_TEXTURE0; COUNT2 applies it to (u, v, 1, 0) (translation in _31 / _32); PROJECTED divides
+// by the last counted component. The reference has no texture transforms: it draws vertices
+// whose uv already carry the transform.
+void TestTextureTransform(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 16;
+    const Tex tex = MakeTexture4x4(7);
+    auto quad = [&](float u0, float v0, float u1, float v1) {
+        std::vector<Vtx> q = Quad(-0.5f, -0.5f, W - 0.5f, H - 0.5f, 0.5f, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        for (Vtx& v : q) { v.u = v.u == 0.0f ? u0 : u1; v.v = v.v == 0.0f ? v0 : v1; }
+        return q;
+    };
+    auto base = [&]() {
+        DrawCfg d;
+        d.verts = quad(0, 0, 1, 1);
+        d.stages[0] = {TOP_SELECTARG1, TA_TEXTURE, TA_DIFFUSE, TOP_SELECTARG1, TA_TEXTURE, TA_DIFFUSE, &tex};
+        return d;
+    };
+    {   // DISABLE with a non-identity D3DTS_TEXTURE0: ignored.
+        Diff diff(gpu, "8a_ttff_disable_ignores_matrix", W, H, 0xFF000000u);
+        DrawCfg d = base();
+        d.tt_flags = 0;
+        d.tt_matrix[8] = 0.5f; d.tt_matrix[9] = 0.25f; d.tt_matrix[12] = 0.5f; d.tt_matrix[0] = 0.5f;
+        diff.Draw(d);
+        diff.Compare();
+    }
+    {   // COUNT2: u' = 0.5 u + 0.25, v' = v + 0.125 (point sampling, texel centres: no edge ties).
+        Diff diff(gpu, "8b_ttff_count2_scale_translate", W, H, 0xFF000000u);
+        DrawCfg d = base();
+        d.tt_flags = 2;
+        d.tt_matrix[0] = 0.5f; d.tt_matrix[8] = 0.25f; d.tt_matrix[9] = 0.125f;
+        d.ref_verts = quad(0.25f, 0.125f, 0.75f, 1.125f);
+        diff.Draw(d);
+        diff.Compare();
+    }
+    {   // COUNT2 with the identity matrix: same as DISABLE.
+        Diff diff(gpu, "8c_ttff_count2_identity", W, H, 0xFF000000u);
+        DrawCfg d = base();
+        d.tt_flags = 2;
+        diff.Draw(d);
+        diff.Compare();
+    }
+    {   // COUNT3 | PROJECTED with w in _33... the third component is 1 for a 2D set: no change.
+        Diff diff(gpu, "8d_ttff_count3_projected_identity", W, H, 0xFF000000u);
+        DrawCfg d = base();
+        d.tt_flags = 3 | 256;
+        diff.Draw(d);
+        diff.Compare();
+    }
+}
+
+// ---- 9) A texture re-uploaded between draws of one frame (a UI atlas page that receives the hover
+// image): earlier draws keep the old texels, later ones see the new ones, other mip levels survive.
+void TestTextureReuploadBetweenDraws(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 8;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    assert(rt);
+    gpu.ClearRenderTarget(rt, 1u | 2u, 0xFF000000u, 1.0f, nullptr, 0);
+    macky::GpuTextureDesc td;
+    td.width = td.height = 4;
+    td.levels = 3;
+    td.format = macky::GpuTextureFormat::BGRA8;
+    const uint64_t tex = gpu.CreateTexture(td);
+    assert(tex);
+    auto fill = [&](uint32_t level, uint32_t argb) {
+        const uint32_t n = std::max(1u, 4u >> level);
+        std::vector<uint32_t> px(n * n, argb);
+        gpu.UploadTextureLevel(tex, level, 0, px.data(), n * 4u);
+    };
+    fill(0, 0xFFFF0000u); fill(1, 0xFFFF0000u); fill(2, 0xFFFF0000u);
+    auto draw = [&](float l, float r, float bottom = H - 0.5f, uint32_t mip = 0) {
+        const Vtx v[6] = {{l, -0.5f, 0.5f, 1, 0xFFFFFFFFu, 0, 0}, {r, -0.5f, 0.5f, 1, 0xFFFFFFFFu, 1, 0},
+                          {l, bottom, 0.5f, 1, 0xFFFFFFFFu, 0, 1}, {r, -0.5f, 0.5f, 1, 0xFFFFFFFFu, 1, 0},
+                          {r, bottom, 0.5f, 1, 0xFFFFFFFFu, 1, 1}, {l, bottom, 0.5f, 1, 0xFFFFFFFFu, 0, 1}};
+        macky::GpuDrawDesc g;
+        g.target = rt;
+        g.primitive = macky::GpuPrimitive::Triangles;
+        g.pretransformed = true;
+        g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+        g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16};
+        g.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 20};
+        g.streams[0].data = v;
+        g.streams[0].size = sizeof(v);
+        g.streams[0].stride = sizeof(Vtx);
+        g.count = 6;
+        g.viewport[2] = static_cast<float>(W);
+        g.viewport[3] = static_cast<float>(H);
+        g.viewport[5] = 1.0f;
+        g.cull = 1;
+        g.stage_count = 1;
+        macky::GpuTextureStage& st = g.stages[0];
+        st.color_op = TOP_SELECTARG1; st.color_arg1 = TA_TEXTURE; st.color_arg2 = TA_DIFFUSE;
+        st.alpha_op = TOP_SELECTARG1; st.alpha_arg1 = TA_TEXTURE; st.alpha_arg2 = TA_DIFFUSE;
+        st.color_arg0 = st.alpha_arg0 = st.result_arg = TA_CURRENT;
+        st.address_u = st.address_v = st.address_w = TADDRESS_CLAMP;
+        st.mag_filter = st.min_filter = TEXF_POINT;
+        st.mip_filter = mip;
+        st.texture = tex;
+        assert(gpu.Draw(g));
+    };
+    draw(-0.5f, 3.5f);                 // old texels (red)
+    fill(0, 0xFF00FF00u);              // level 0 only: green; levels 1..2 stay red
+    draw(3.5f, 7.5f);                  // new texels
+    fill(0, 0xFF0000FFu);
+    draw(7.5f, 11.5f);                 // blue
+    fill(1, 0xFFFFFFFFu);              // another level while busy: level 0 (blue) must survive
+    draw(11.5f, 15.5f);
+    draw(15.0f - 0.5f, 15.0f + 1.5f, 1.5f, 1); // 2x2 px of a 4x4 texture: level 1 (white)
+    std::vector<uint32_t> px(W * H);
+    assert(gpu.ReadRenderTarget(rt, px.data(), nullptr));
+    const uint32_t row = 3 * W;
+    std::fprintf(stderr, "[test_d3d9_gpu_vs_ref] 9_reupload: %08X %08X %08X %08X\n", px[row + 1], px[row + 5], px[row + 9], px[row + 13]);
+    assert(px[row + 1] == 0xFFFF0000u && px[row + 5] == 0xFF00FF00u && px[row + 9] == 0xFF0000FFu && px[row + 13] == 0xFF0000FFu && px[15] == 0xFFFFFFFFu && px[W + 15] == 0xFFFFFFFFu);
+    gpu.DestroyTexture2D(tex);
+    gpu.DestroyRenderTarget(rt);
+}
+
+// ---- 10) Metal 4 against the Metal 3 path (MACKY_GPU_LEGACY=1) on random fixed-function state ---
+// The two paths of MetalBackend must draw the same pixels: texcoord index, texture transforms
+// (COUNT / PROJECTED), two UV sets, up to three stages, alpha blending, back to back on one
+// target (uniform dedupe, encoder shadow and argument tables are exercised between draws).
+struct Vtx2 { float x, y, z, rhw; uint32_t color; float u0, v0, u1, v1; };
+
+std::vector<uint32_t> RunFuzz(macky::MetalBackend& gpu, uint32_t seed_in, bool* have_m4) {
+    constexpr uint32_t W = 48, H = 48;
+    const uint64_t rt_a = gpu.CreateRenderTarget(W, H), rt_b = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt_a, 1u | 2u, 0xFF303030u, 1.0f, nullptr, 0);
+    gpu.ClearRenderTarget(rt_b, 1u | 2u, 0xFF303030u, 1.0f, nullptr, 0);
+    uint64_t rt = rt_a;
+    Tex texs_[3];
+    texs_[0] = MakeTexture4x4(3); texs_[1] = MakeTexture4x4(8);
+    texs_[2].w = texs_[2].h = 2; texs_[2].px = {0xFFFFFFFFu, 0xFFFF0000u, 0x80FF0000u, 0xFF00FF00u};
+    uint64_t th[3];
+    for (int i = 0; i < 3; ++i) {
+        th[i] = gpu.CreateTexture(texs_[i].w, texs_[i].h, macky::GpuTextureFormat::BGRA8);
+        gpu.UploadTexture(th[i], texs_[i].px.data(), texs_[i].w * 4u);
+    }
+    // ps_2_0: texld r0, t0, s0; mul r0, r0, c0; mov oC0, r0.
+    static const uint32_t kPs[] = {0xFFFF0200u, 0x0200001Fu, 0x80000000u, 0xB0030000u, 0x0200001Fu, 0x90000000u, 0xA00F0800u,
+                                   0x03000042u, 0x800F0000u, 0xB0E40000u, 0xA0E40800u, 0x03000005u, 0x800F0000u, 0x80E40000u,
+                                   0xA0E40000u, 0x02000001u, 0x800F0800u, 0x80E40000u, 0x0000FFFFu};
+    const uint64_t ps = gpu.CreateShader(kPs, sizeof(kPs) / sizeof(kPs[0]));
+    assert(ps != 0 && "the ps_2_0 of the fuzz must translate");
+    uint32_t seed = seed_in;
+    auto rnd = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 16) % n; };
+    auto frnd = [&rnd]() { return static_cast<float>(rnd(1000)) / 1000.0f; };
+    // A dynamic vertex / index buffer filled with NOOVERWRITE appends and DISCARD wraps, like a UI batcher.
+    const uint64_t vb = gpu.CreateBuffer(6 * sizeof(Vtx2) * 16), ib = gpu.CreateBuffer(6 * 2 * 16);
+    uint32_t vb_slot = 0;
+    *have_m4 = true;
+    for (uint32_t i = 0; i < 160; ++i) {
+        if (rnd(10) == 0) rt = rnd(2) ? rt_a : rt_b;
+        if (rnd(15) == 0) { // a frame boundary: the command buffer is submitted and a new one starts
+            std::vector<uint32_t> scratch(W * H);
+            gpu.ReadRenderTarget(rt, scratch.data(), nullptr);
+        }
+        if (rnd(12) == 0) { // partial clear
+            const int32_t r[4] = {static_cast<int32_t>(rnd(20)), static_cast<int32_t>(rnd(20)), 24 + static_cast<int32_t>(rnd(24)), 24 + static_cast<int32_t>(rnd(24))};
+            gpu.ClearRenderTarget(rt, 1u, 0xFF000000u | rnd(0xFFFFFF), 1.0f, r, 1);
+        }
+        const float x = static_cast<float>(rnd(5)) * 9.0f - 0.5f, y = static_cast<float>(rnd(5)) * 9.0f - 0.5f;
+        const float x1 = x + 9.0f, y1 = y + 9.0f;
+        const uint32_t c = 0xFF000000u | (0x80u + rnd(0x7F)) << 16 | (0x80u + rnd(0x7F)) << 8 | (0x80u + rnd(0x7F));
+        const Vtx2 v[6] = {{x, y, 0.5f, 1, c, 0, 0, 1, 1}, {x1, y, 0.5f, 1, c, 1, 0, 0, 1}, {x, y1, 0.5f, 1, c, 0, 1, 1, 0},
+                           {x1, y, 0.5f, 1, c, 1, 0, 0, 1}, {x1, y1, 0.5f, 1, c, 1, 1, 0, 0}, {x, y1, 0.5f, 1, c, 0, 1, 1, 0}};
+        macky::GpuDrawDesc g;
+        g.target = rt;
+        g.primitive = macky::GpuPrimitive::Triangles;
+        g.pretransformed = true;
+        g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+        g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16};
+        g.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 20};
+        if (rnd(2)) g.attrs[macky::kGpuAttrTex0 + 1] = {macky::GpuVertexFormat::Float2, 0, 28};
+        if (rnd(2)) { // dynamic buffers, indexed draw
+            auto mode = macky::MetalBackend::BufferUpdate::NoOverwrite;
+            if (vb_slot == 16) { vb_slot = 0; mode = macky::MetalBackend::BufferUpdate::Discard; }
+            const Vtx2 quad[4] = {v[0], v[1], v[2], v[4]};
+            const uint16_t idx[6] = {0, 1, 2, 1, 3, 2};
+            gpu.UpdateBufferRange(vb, vb_slot * 4 * sizeof(Vtx2), quad, sizeof(quad), mode);
+            gpu.UpdateBufferRange(ib, vb_slot * 6 * 2, idx, sizeof(idx), mode);
+            g.streams[0].buffer = vb;
+            g.streams[0].offset = vb_slot * 4 * sizeof(Vtx2);
+            g.streams[0].stride = sizeof(Vtx2);
+            g.indexed = true;
+            g.index_buffer = ib;
+            g.index_offset = vb_slot * 6 * 2;
+            g.count = 6;
+            ++vb_slot;
+        } else {
+            g.streams[0].data = v;
+            g.streams[0].size = sizeof(v);
+            g.streams[0].stride = sizeof(Vtx2);
+            g.count = 6;
+        }
+        g.viewport[2] = static_cast<float>(W);
+        g.viewport[3] = static_cast<float>(H);
+        g.viewport[5] = 1.0f;
+        g.cull = 1;
+        if (rnd(4) == 0) { g.scissor_enable = true; g.scissor[0] = rnd(10); g.scissor[1] = rnd(10); g.scissor[2] = 20 + rnd(28); g.scissor[3] = 20 + rnd(28); }
+        g.blend = rnd(3) == 0;
+        g.src_blend = BLEND_SRCALPHA; g.dst_blend = BLEND_INVSRCALPHA;
+        g.texture_factor = 0xFF000000u | rnd(0xFFFFFF);
+        g.stage_count = 1u + rnd(3);
+        static const uint32_t ops[] = {TOP_SELECTARG1, TOP_SELECTARG2, TOP_MODULATE, TOP_ADD};
+        for (uint32_t s2 = 0; s2 < g.stage_count; ++s2) {
+            macky::GpuTextureStage& st = g.stages[s2];
+            st.color_op = ops[rnd(4)]; st.color_arg1 = TA_TEXTURE; st.color_arg2 = rnd(2) ? TA_DIFFUSE : TA_CURRENT;
+            if (s2 == 0 && st.color_arg2 == TA_CURRENT) st.color_arg2 = TA_DIFFUSE;
+            st.alpha_op = TOP_SELECTARG1; st.alpha_arg1 = rnd(2) ? TA_TEXTURE : TA_DIFFUSE; st.alpha_arg2 = TA_DIFFUSE;
+            st.color_arg0 = st.alpha_arg0 = st.result_arg = TA_CURRENT;
+            st.address_u = st.address_v = st.address_w = rnd(2) ? TADDRESS_CLAMP : 1u;
+            st.mag_filter = st.min_filter = rnd(2) ? TEXF_POINT : 2u;
+            st.mip_filter = 0;
+            st.texture = th[rnd(3)];
+            g.texcoords[s2].index = rnd(2);
+            const uint32_t count = rnd(4); // 0 = disabled, 1..3
+            g.texcoords[s2].transform = count ? count | (rnd(3) == 0 ? 256u : 0u) : 0u;
+            float* m = g.texcoords[s2].matrix;
+            m[0] = 0.5f + frnd(); m[5] = 0.5f + frnd(); m[8] = frnd(); m[9] = frnd(); m[12] = frnd(); m[13] = frnd();
+            m[10] = 1.0f; m[11] = 0.0f + (rnd(4) == 0 ? 0.2f : 0.0f);
+        }
+        float psc[4 * 224] = {};
+        if (ps && rnd(2)) { // a pixel shader draw: the same bytes sometimes, sometimes not
+            g.pixel_shader = ps;
+            psc[0] = 0.25f * static_cast<float>(1 + rnd(4)); psc[1] = 0.5f; psc[2] = 1.0f; psc[3] = 1.0f;
+            g.ps_float = psc;
+            g.samplers[0].address_u = g.samplers[0].address_v = TADDRESS_CLAMP;
+            g.samplers[0].mag_filter = g.samplers[0].min_filter = TEXF_POINT;
+            g.samplers[0].texture = th[rnd(3)];
+        }
+        if (!gpu.Draw(g)) { std::fprintf(stderr, "[test_d3d9_gpu_vs_ref] fuzz draw refused\n"); std::abort(); }
+    }
+    std::vector<uint32_t> px(2 * W * H);
+    assert(gpu.ReadRenderTarget(rt_a, px.data(), nullptr));
+    assert(gpu.ReadRenderTarget(rt_b, px.data() + W * H, nullptr));
+    for (int i = 0; i < 3; ++i) gpu.DestroyTexture2D(th[i]);
+    gpu.DestroyRenderTarget(rt_a);
+    gpu.DestroyRenderTarget(rt_b);
+    return px;
+}
+
+void TestMetal4VsLegacy(macky::MetalBackend& gpu4, const std::string& metallib) {
+    setenv("MACKY_GPU_LEGACY", "1", 1);
+    macky::MetalBackend gpu3;
+    const bool ok = gpu3.InitializeHeadless(metallib);
+    unsetenv("MACKY_GPU_LEGACY");
+    assert(ok);
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        bool a = false, b = false;
+        const std::vector<uint32_t> p4 = RunFuzz(gpu4, seed * 7919u, &a);
+        const std::vector<uint32_t> p3 = RunFuzz(gpu3, seed * 7919u, &b);
+        for (size_t i = 0; i < p4.size(); ++i) {
+            int worst = 0;
+            for (int sh = 0; sh < 32; sh += 8)
+                worst = std::max(worst, std::abs(static_cast<int>((p4[i] >> sh) & 0xFFu) - static_cast<int>((p3[i] >> sh) & 0xFFu)));
+            if (worst > 1) {
+                std::fprintf(stderr, "[test_d3d9_gpu_vs_ref] 10_m4_vs_m3 seed %u: pixel (%zu, %zu) metal4 0x%08X vs metal3 0x%08X\n", seed,
+                             i % 48, (i / 48) % 96 + 1000 * (i / 2304), p4[i], p3[i]);
+                assert(false && "Metal 4 path differs from the Metal 3 path");
+            }
+        }
+    }
+    std::cout << "[test_d3d9_gpu_vs_ref] 10_m4_vs_m3_fuzz: 6 sequences identical.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -422,6 +733,10 @@ int main(int argc, char** argv) {
     TestAlphaTestGreater128(gpu);
     TestDepthLessEqual(gpu);
     TestAlphaBlendScissor(gpu);
-    std::cout << "[test_d3d9_gpu_vs_ref] all 6 scenarios match the reference rasterizer.\n";
+    TestUiLikeSequence(gpu);
+    TestTextureTransform(gpu);
+    TestTextureReuploadBetweenDraws(gpu);
+    TestMetal4VsLegacy(gpu, metallib);
+    std::cout << "[test_d3d9_gpu_vs_ref] all 10 scenarios match the reference rasterizer.\n";
     return 0;
 }
