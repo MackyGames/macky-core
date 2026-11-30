@@ -715,6 +715,68 @@ void TestMetal4VsLegacy(macky::MetalBackend& gpu4, const std::string& metallib) 
     std::cout << "[test_d3d9_gpu_vs_ref] 10_m4_vs_m3_fuzz: 6 sequences identical.\n";
 }
 
+// ---- 11) Every texture format CheckDeviceFormat reports for GPU textures (BGRA8, BGRX8, BC1-3)
+// uploads and samples the same on Metal 4 and Metal 3, with the expected colour.
+uint32_t SampleFormat(macky::MetalBackend& gpu, macky::GpuTextureFormat fmt, const void* data, uint32_t pitch, uint32_t w, uint32_t h) {
+    const uint64_t rt = gpu.CreateRenderTarget(4, 4);
+    gpu.ClearRenderTarget(rt, 1u | 2u, 0xFF000000u, 1.0f, nullptr, 0);
+    const uint64_t tex = gpu.CreateTexture(w, h, fmt);
+    assert(tex);
+    gpu.UploadTexture(tex, data, pitch);
+    const Vtx v[6] = {{-0.5f, -0.5f, 0.5f, 1, 0xFFFFFFFFu, 0.1f, 0.1f}, {3.5f, -0.5f, 0.5f, 1, 0xFFFFFFFFu, 0.9f, 0.1f},
+                      {-0.5f, 3.5f, 0.5f, 1, 0xFFFFFFFFu, 0.1f, 0.9f}, {3.5f, -0.5f, 0.5f, 1, 0xFFFFFFFFu, 0.9f, 0.1f},
+                      {3.5f, 3.5f, 0.5f, 1, 0xFFFFFFFFu, 0.9f, 0.9f}, {-0.5f, 3.5f, 0.5f, 1, 0xFFFFFFFFu, 0.1f, 0.9f}};
+    macky::GpuDrawDesc g;
+    g.target = rt;
+    g.pretransformed = true;
+    g.attrs[macky::kGpuAttrPosition] = {macky::GpuVertexFormat::Float4, 0, 0};
+    g.attrs[macky::kGpuAttrColor0] = {macky::GpuVertexFormat::ColorBGRA8, 0, 16};
+    g.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 20};
+    g.streams[0].data = v; g.streams[0].size = sizeof(v); g.streams[0].stride = sizeof(Vtx);
+    g.count = 6;
+    g.viewport[2] = 4; g.viewport[3] = 4; g.viewport[5] = 1.0f;
+    g.cull = 1;
+    g.stage_count = 1;
+    macky::GpuTextureStage& st = g.stages[0];
+    st.color_op = TOP_SELECTARG1; st.color_arg1 = TA_TEXTURE;
+    st.alpha_op = TOP_SELECTARG1; st.alpha_arg1 = TA_TEXTURE;
+    st.address_u = st.address_v = st.address_w = TADDRESS_CLAMP;
+    st.mag_filter = st.min_filter = TEXF_POINT;
+    st.texture = tex;
+    assert(gpu.Draw(g));
+    uint32_t px[16];
+    assert(gpu.ReadRenderTarget(rt, px, nullptr));
+    gpu.DestroyTexture2D(tex);
+    gpu.DestroyRenderTarget(rt);
+    return px[5];
+}
+
+void TestTextureFormats(macky::MetalBackend& gpu4, const std::string& metallib) {
+    setenv("MACKY_GPU_LEGACY", "1", 1);
+    macky::MetalBackend gpu3;
+    assert(gpu3.InitializeHeadless(metallib));
+    unsetenv("MACKY_GPU_LEGACY");
+    const uint32_t bgra[4] = {0x80FF4020u, 0x80FF4020u, 0x80FF4020u, 0x80FF4020u};
+    // BC1 block: both colours 0xF800 (pure red), all indices 0; BC2 adds 4-bit alpha 0x8; BC3 alpha 0x80 endpoints.
+    const uint8_t bc1[8] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+    uint8_t bc2[16] = {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+    uint8_t bc3[16] = {0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
+    struct Case { const char* name; macky::GpuTextureFormat f; const void* d; uint32_t pitch, w, h; uint32_t want; } cases[] = {
+        {"BGRA8", macky::GpuTextureFormat::BGRA8, bgra, 8, 2, 2, 0x80FF4020u},
+        {"BGRX8", macky::GpuTextureFormat::BGRX8, bgra, 8, 2, 2, 0xFFFF4020u},
+        {"BC1", macky::GpuTextureFormat::BC1, bc1, 8, 4, 4, 0xFFFF0000u},
+        {"BC2", macky::GpuTextureFormat::BC2, bc2, 16, 4, 4, 0x88FF0000u},
+        {"BC3", macky::GpuTextureFormat::BC3, bc3, 16, 4, 4, 0x80FF0000u},
+    };
+    for (const Case& c : cases) {
+        const uint32_t a = SampleFormat(gpu4, c.f, c.d, c.pitch, c.w, c.h), b = SampleFormat(gpu3, c.f, c.d, c.pitch, c.w, c.h);
+        std::fprintf(stderr, "[test_d3d9_gpu_vs_ref] 11_format %s: metal4 %08X metal3 %08X want %08X\n", c.name, a, b, c.want);
+        assert(a == b);
+        for (int sh = 0; sh < 32; sh += 8)
+            assert(std::abs(static_cast<int>((a >> sh) & 0xFFu) - static_cast<int>((c.want >> sh) & 0xFFu)) <= 2);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -737,6 +799,7 @@ int main(int argc, char** argv) {
     TestTextureTransform(gpu);
     TestTextureReuploadBetweenDraws(gpu);
     TestMetal4VsLegacy(gpu, metallib);
-    std::cout << "[test_d3d9_gpu_vs_ref] all 10 scenarios match the reference rasterizer.\n";
+    TestTextureFormats(gpu, metallib);
+    std::cout << "[test_d3d9_gpu_vs_ref] all 11 scenarios match the reference rasterizer.\n";
     return 0;
 }
