@@ -1,3 +1,4 @@
+#include "macky/host_cursor.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -748,9 +749,84 @@ void TestUnlimitedSteps() {
     }
     std::cout << "[test_x86_hybrid] RunFromEntry(0) unlimited, explicit budget enforced.\n";
 }
+
+/**
+ * D3D9 hardware cursor -> host_cursor. IDirect3DDevice9::SetCursorProperties hands an A8R8G8B8
+ * surface (bytes B,G,R,A) that must reach the host as RGBA with the hotspot clamped inside it;
+ * IDirect3DDevice9::ShowCursor(TRUE) shows it even while USER32 ShowCursor keeps its counter at -1
+ * (Sims2EP9 hides the USER32 cursor when it switches to the D3D9 one, 0xeb961c). Before the game
+ * publishes any cursor, a USER32 hide keeps the macOS arrow (Mac deviation). Runs first: the
+ * host cursor slot is process-wide.
+ */
+void TestD3d9CursorToHost() {
+    // 2x2 bitmap, pitch 12 (4 bytes of row padding). Pixels as A8R8G8B8 in memory: B,G,R,A.
+    const std::vector<uint8_t> bgra = {
+        0x10, 0x20, 0x30, 0xFF, 0x00, 0x00, 0xFF, 0x80, 0xEE, 0xEE, 0xEE, 0xEE,
+        0x00, 0xFF, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x01, 0xEE, 0xEE, 0xEE, 0xEE,
+    };
+    macky::HostCursorImage img;
+    assert(macky::HostCursorFromA8R8G8B8(bgra.data(), bgra.size(), 2, 2, 12, 7, 1, img));
+    assert(img.width == 2 && img.height == 2);
+    assert(img.hot_x == 1 && img.hot_y == 1); // (7,1) clamped to the 2x2 bitmap
+    const std::vector<uint8_t> rgba = {
+        0x30, 0x20, 0x10, 0xFF, 0xFF, 0x00, 0x00, 0x80,
+        0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x01,
+    };
+    assert(img.rgba == rgba);
+    macky::HostCursorImage bad;
+    assert(!macky::HostCursorFromA8R8G8B8(bgra.data(), 19, 2, 2, 12, 0, 0, bad)); // short: needs 12 + 8
+    assert(macky::HostCursorFromA8R8G8B8(bgra.data(), 20, 2, 2, 12, 0, 0, bad));  // last row unpadded
+    assert(!macky::HostCursorFromA8R8G8B8(bgra.data(), bgra.size(), 2, 2, 4, 0, 0, bad)); // pitch < w*4
+    assert(!macky::HostCursorFromA8R8G8B8(bgra.data(), bgra.size(), 0, 2, 12, 0, 0, bad));
+
+    // No custom cursor yet: a USER32 hide must not take the pointer away.
+    macky::PublishHostCursorVisibility(false);
+    auto st = macky::GetHostCursor();
+    assert(!st.custom && st.visible);
+
+    // The D3D9 cursor alone (bShow still FALSE) changes nothing on screen, but now the game owns
+    // the cursor: the USER32 hide applies.
+    uint64_t seq = macky::HostCursorSeq();
+    macky::PublishD3DCursorImage(&img);
+    st = macky::GetHostCursor();
+    assert(!st.custom && !st.visible);
+    assert(macky::HostCursorSeq() > seq);
+
+    // ShowCursor(TRUE): the D3D9 image is published and visible despite the USER32 counter.
+    macky::PublishD3DCursorVisibility(true);
+    st = macky::GetHostCursor();
+    assert(st.custom && st.visible);
+    assert(st.image.rgba == rgba && st.image.hot_x == 1 && st.image.hot_y == 1);
+
+    // Repeating the same state does not bump seq (no native cursor rebuilt every frame).
+    seq = macky::HostCursorSeq();
+    macky::PublishD3DCursorVisibility(true);
+    macky::PublishD3DCursorImage(&img);
+    assert(macky::HostCursorSeq() == seq);
+
+    // ShowCursor(FALSE) with the USER32 cursor also hidden: the game asked for no cursor.
+    macky::PublishD3DCursorVisibility(false);
+    st = macky::GetHostCursor();
+    assert(!st.visible);
+
+    // USER32 shows its arrow again: the arrow comes back.
+    macky::PublishHostCursorVisibility(true);
+    st = macky::GetHostCursor();
+    assert(!st.custom && st.visible);
+
+    // Back to the D3D9 cursor; forgetting its image falls back to USER32.
+    macky::PublishD3DCursorVisibility(true);
+    assert(macky::GetHostCursor().custom);
+    macky::PublishD3DCursorImage(nullptr);
+    st = macky::GetHostCursor();
+    assert(!st.custom && st.visible);
+    macky::PublishD3DCursorVisibility(false);
+    std::cout << "[test_x86_hybrid] D3D9 cursor: BGRA->RGBA, hotspot clamp, layering with USER32 OK.\n";
+}
 } // namespace
 
 int main() {
+    TestD3d9CursorToHost();
     TestBitStringAndMovImm16();
     TestParityFlag();
     TestMmxPacked();

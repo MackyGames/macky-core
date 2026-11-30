@@ -7,6 +7,7 @@
 #include "x86_d3d9_bridge.hpp"
 
 #include "macky/d3d9_softraster.hpp"
+#include "macky/host_cursor.hpp"
 #include "macky/render_core.hpp"
 #include "macky/win32_system.hpp"
 
@@ -1792,11 +1793,32 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         e.WriteGuestBytes(a[1], p, sizeof(p));
         return kOk;
     });
-    s[10] = Ret(4, kOk); // SetCursorProperties(X, Y, pCursorBitmap)
-    s[11] = Ret(4, kOk); // SetCursorPosition(X, Y, Flags) (void)
+    // SetCursorProperties(XHotSpot, YHotSpot, pCursorBitmap). The bitmap must be D3DFMT_A8R8G8B8
+    // (d3d9 docs); its pixels are copied now, so later writes to the surface do not change the
+    // cursor. Sims2EP9 builds it from the .cur bits (0xeb9c1b alpha 0xFF, 0xeb9cba AND mask -> 0).
+    // The host shows it natively through host_cursor.hpp (macOS hardware cursor, no draw pass).
+    s[10] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
+        constexpr uint32_t kFmtA8R8G8B8 = 21u;
+        Res* r = b->Find(a[3]);
+        if (!r || r->kind != Kind::Surface || r->format != kFmtA8R8G8B8) return kInvalidCall;
+        const SubRef sub = SurfaceSub(*b, a[3]);
+        if (!sub.owner) return kInvalidCall;
+        const std::vector<uint8_t> pixels = SubHost(*b, sub); // copy: includes a pending lock / render
+        HostCursorImage img;
+        if (!HostCursorFromA8R8G8B8(pixels.data(), pixels.size(), sub.width, sub.height,
+                                    Layout(sub.format, sub.width, sub.height).pitch, a[1], a[2], img))
+            return kInvalidCall;
+        static int traced = 0;
+        if (traced++ < 8)
+            std::fprintf(stderr, "[x86 D3D9] SetCursorProperties %ux%u hot (%u,%u)\n", img.width, img.height, img.hot_x, img.hot_y);
+        PublishD3DCursorImage(&img);
+        return kOk;
+    });
+    s[11] = Ret(4, kOk); // SetCursorPosition(X, Y, Flags) (void): the macOS pointer follows the mouse
     s[12] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // ShowCursor(bShow) -> previous
         const uint32_t prev = b->dev.cursor_visible;
-        b->dev.cursor_visible = a[1];
+        b->dev.cursor_visible = a[1] ? 1u : 0u;
+        PublishD3DCursorVisibility(a[1] != 0);
         return prev;
     });
     s[13] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[2], b->dev.swapchain); return kOk; });

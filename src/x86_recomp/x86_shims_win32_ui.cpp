@@ -272,10 +272,42 @@ void PublishCurrentCursorLocked() {
     PublishHostCursor(it != g_cursors.end() ? &it->second->image : nullptr, visible);
 }
 
-// Host slot.
+// Host slot: the two guest layers (see host_cursor.hpp) and the state composed from them.
+struct CursorLayer {
+    HostCursorImage image;
+    bool has_image = false;
+    bool visible = false;
+};
 std::mutex g_host_cursor_mu;
+CursorLayer g_user32_layer{{}, false, true};
+CursorLayer g_d3d_layer;          // device cursor: hidden until ShowCursor(TRUE)
+bool g_custom_published = false;  // the game has published a cursor of its own (either layer)
 HostCursorState g_host_cursor;
 std::atomic<uint64_t> g_host_cursor_seq{0};
+
+bool SameImage(const HostCursorImage& a, const HostCursorImage& b) {
+    return a.width == b.width && a.height == b.height && a.hot_x == b.hot_x && a.hot_y == b.hot_y && a.rgba == b.rgba;
+}
+
+// Recomposes the published slot; bumps seq only when what the host shows changes. Caller holds
+// g_host_cursor_mu.
+void ComposeHostCursorLocked() {
+    HostCursorState next;
+    if (g_d3d_layer.visible && g_d3d_layer.has_image) {
+        next.custom = true;
+        next.image = g_d3d_layer.image;
+        next.visible = true;
+    } else {
+        next.custom = g_user32_layer.has_image;
+        if (next.custom) next.image = g_user32_layer.image;
+        next.visible = g_user32_layer.visible || !g_custom_published;
+    }
+    if (next.custom == g_host_cursor.custom && next.visible == g_host_cursor.visible &&
+        (!next.custom || SameImage(next.image, g_host_cursor.image)))
+        return;
+    next.seq = g_host_cursor_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_host_cursor = std::move(next);
+}
 } // namespace
 
 bool DecodeWindowsCursor(const uint8_t* data, size_t size, DecodedWinCursor& out) {
@@ -287,17 +319,53 @@ bool DecodeWindowsCursor(const uint8_t* data, size_t size, DecodedWinCursor& out
 
 void PublishHostCursor(const HostCursorImage* image, bool visible) {
     std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_host_cursor.custom = image != nullptr;
-    g_host_cursor.image = image ? *image : HostCursorImage{};
-    g_host_cursor.visible = visible;
-    g_host_cursor.seq = g_host_cursor_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_user32_layer.has_image = image != nullptr;
+    g_user32_layer.image = image ? *image : HostCursorImage{};
+    g_user32_layer.visible = visible;
+    if (image) g_custom_published = true;
+    ComposeHostCursorLocked();
 }
 
 void PublishHostCursorVisibility(bool visible) {
     std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    if (g_host_cursor.visible == visible) return;
-    g_host_cursor.visible = visible;
-    g_host_cursor.seq = g_host_cursor_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    g_user32_layer.visible = visible;
+    ComposeHostCursorLocked();
+}
+
+void PublishD3DCursorImage(const HostCursorImage* image) {
+    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
+    g_d3d_layer.has_image = image != nullptr;
+    g_d3d_layer.image = image ? *image : HostCursorImage{};
+    if (image) g_custom_published = true;
+    ComposeHostCursorLocked();
+}
+
+void PublishD3DCursorVisibility(bool shown) {
+    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
+    g_d3d_layer.visible = shown;
+    ComposeHostCursorLocked();
+}
+
+bool HostCursorFromA8R8G8B8(const uint8_t* bgra, size_t size, uint32_t width, uint32_t height, uint32_t pitch,
+                            uint32_t hot_x, uint32_t hot_y, HostCursorImage& out) {
+    if (!bgra || width == 0 || height == 0 || pitch < static_cast<uint64_t>(width) * 4u) return false;
+    if (static_cast<uint64_t>(pitch) * (height - 1u) + static_cast<uint64_t>(width) * 4u > size) return false;
+    out.width = width;
+    out.height = height;
+    out.hot_x = std::min(hot_x, width - 1u);
+    out.hot_y = std::min(hot_y, height - 1u);
+    out.rgba.resize(static_cast<size_t>(width) * height * 4u);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* s = bgra + static_cast<size_t>(y) * pitch;
+        uint8_t* d = out.rgba.data() + static_cast<size_t>(y) * width * 4u;
+        for (uint32_t x = 0; x < width; ++x, s += 4, d += 4) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+    return true;
 }
 
 uint64_t HostCursorSeq() { return g_host_cursor_seq.load(std::memory_order_acquire); }
@@ -1316,7 +1384,8 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false; (void)h; cpu.regs[0] = kMainHwnd; return true;
     });
     // ShowCursor(bShow) -> new display counter; the cursor is drawn while it is >= 0. Sims2EP9
-    // drives it to exactly -1 / 0 in loops (0xeb961c hide, 0xeb9641 show).
+    // drives it to exactly -1 / 0 in loops (0xeb961c hide, 0xeb9641 show). The host keeps the
+    // macOS arrow until the game publishes a cursor of its own (see host_cursor.hpp).
     RegisterImportHandler("ShowCursor", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t show = 0; if (!exec.Pop32(cpu, show)) return false;
         std::lock_guard<std::mutex> lock(g_gdi_mu);
