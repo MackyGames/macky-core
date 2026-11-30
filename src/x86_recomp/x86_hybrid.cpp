@@ -4475,16 +4475,55 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 } else if (modrm_byte == 0xEC) { fpu_push(std::log10(2.0));
                 } else if (modrm_byte == 0xED) { fpu_push(std::log(2.0));
                 } else if (modrm_byte == 0xEE) { fpu_push(0.0);
-                } else if (modrm_byte == 0xFA) { st(0) = (st(0) < 0) ? -std::numeric_limits<double>::quiet_NaN() : std::sqrt(st(0));
-                } else if (modrm_byte == 0xFB) { double a = st(0); st(0) = std::sin(a); fpu_push(std::cos(a));
-                } else if (modrm_byte == 0xFC) { st(0) = fpu_round(st(0));
-                } else if (modrm_byte == 0xFD) { st(0) = std::ldexp(st(0), static_cast<int>(st(1)));
-                } else if (modrm_byte == 0xFE) { st(0) = std::sin(st(0));
-                } else if (modrm_byte == 0xFF) { st(0) = std::cos(st(0));
                 } else if (modrm_byte == 0xF0) { st(0) = std::exp2(st(0)) - 1.0;
                 } else if (modrm_byte == 0xF1) { double r = st(1) * std::log2(st(0)); fpu_pop(); st(0) = r;
-                } else if (modrm_byte == 0xF2) { st(0) = std::tan(st(0)); fpu_push(1.0);
+                } else if (modrm_byte == 0xF2) { st(0) = std::tan(st(0)); fpu_push(1.0); cpu.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x0400u);
                 } else if (modrm_byte == 0xF3) { double r = std::atan2(st(1), st(0)); fpu_pop(); st(0) = r;
+                } else if (modrm_byte == 0xF4) { // FXTRACT
+                    const double v = st(0);
+                    if (v == 0.0) {
+                        st(0) = -std::numeric_limits<double>::infinity();
+                        fpu_push(v);
+                    } else if (std::isinf(v) || std::isnan(v)) {
+                        st(0) = std::fabs(v);
+                        fpu_push(v);
+                    } else {
+                        int e = 0;
+                        const double mval = std::frexp(v, &e);
+                        st(0) = static_cast<double>(e - 1);
+                        fpu_push(mval * 2.0);
+                    }
+                } else if (modrm_byte == 0xF5 || modrm_byte == 0xF8) { // FPREM1 (IEEE) / FPREM (trunc)
+                    const bool ieee = (modrm_byte == 0xF5);
+                    const double a = st(0), b = st(1);
+                    const double q = ieee ? std::nearbyint(a / b) : std::trunc(a / b);
+                    st(0) = ieee ? std::remainder(a, b) : std::fmod(a, b);
+                    const double qm = std::fmod(std::fabs(q), 8.0);
+                    const unsigned qi = (qm == qm) ? static_cast<unsigned>(qm) : 0u;
+                    uint16_t cc = 0;
+                    if ((qi >> 1) & 1u) cc |= 0x4000u; // C3 = Q1
+                    if ((qi >> 2) & 1u) cc |= 0x0100u; // C0 = Q2
+                    if (qi & 1u)        cc |= 0x0200u; // C1 = Q0
+                    // C2 = 0 (complete reduction)
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x4700u) | cc);
+                } else if (modrm_byte == 0xF6) { // FDECSTP
+                    cpu.top = (cpu.top - 1) & 7;
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x3800u) | ((cpu.top & 7u) << 11));
+                } else if (modrm_byte == 0xF7) { // FINCSTP
+                    cpu.top = (cpu.top + 1) & 7;
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x3800u) | ((cpu.top & 7u) << 11));
+                } else if (modrm_byte == 0xF9) { // FYL2XP1
+                    double r = st(1) * std::log2(st(0) + 1.0); fpu_pop(); st(0) = r;
+                } else if (modrm_byte == 0xFA) { st(0) = (st(0) < 0) ? -std::numeric_limits<double>::quiet_NaN() : std::sqrt(st(0));
+                } else if (modrm_byte == 0xFB) { double a = st(0); st(0) = std::sin(a); fpu_push(std::cos(a)); cpu.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x0400u);
+                } else if (modrm_byte == 0xFC) { st(0) = fpu_round(st(0));
+                } else if (modrm_byte == 0xFD) {
+                    double e = std::trunc(st(1));
+                    if (e > 100000.0) e = 100000.0;
+                    if (e < -100000.0) e = -100000.0;
+                    st(0) = std::ldexp(st(0), static_cast<int>(e));
+                } else if (modrm_byte == 0xFE) { st(0) = std::sin(st(0)); cpu.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x0400u);
+                } else if (modrm_byte == 0xFF) { st(0) = std::cos(st(0)); cpu.fpu_sw = static_cast<uint16_t>(cpu.fpu_sw & ~0x0400u);
                 } else {
                     std::ostringstream oss; oss << "Unsupported x87 0xD9 0x" << std::hex << static_cast<int>(modrm_byte) << " at 0x" << cpu.eip;
                     res.steps_executed = step; res.error = oss.str(); return res;
@@ -4510,6 +4549,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     if (m.reg == 0) cond = cpu.cf;
                     else if (m.reg == 1) cond = cpu.zf;
                     else if (m.reg == 2) cond = cpu.cf || cpu.zf;
+                    else if (m.reg == 3) cond = cpu.pf;
                     if (cond) st(0) = st(rm_i);
                 }
             } else if (op == 0xDB) {
@@ -4535,6 +4575,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     if (m.reg == 0) cond = !cpu.cf;
                     else if (m.reg == 1) cond = !cpu.zf;
                     else if (m.reg == 2) cond = !cpu.cf && !cpu.zf;
+                    else if (m.reg == 3) cond = !cpu.pf;
                     if (cond) st(0) = st(rm_i);
                 }
             } else if (op == 0xDC) {
