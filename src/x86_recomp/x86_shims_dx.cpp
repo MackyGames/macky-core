@@ -1024,6 +1024,31 @@ bool D3d9FormatSupported(uint32_t usage, uint32_t rtype, uint32_t fmt) {
     return InFormatTable(kD3d9TextureFormats, fmt);
 }
 
+// CheckDepthStencilMatch: D3DERR_INVALIDCALL for an adapter that does not exist,
+// D3DERR_NOTAVAILABLE when the pair cannot be bound together (IDirect3D9::CheckDepthStencilMatch,
+// MSDN). Every depth format the bridge takes maps to one Metal Depth32Float_Stencil8 and every
+// render target format to its own Metal texture, and Metal binds any colour attachment with
+// any depth attachment of the same size: each render target format of the table matches each
+// depth format of the table, nothing else does (a depth format as RT, a colour format as DS).
+uint32_t D3d9DepthStencilMatch(uint32_t adapter, uint32_t dev_type, uint32_t rt_fmt, uint32_t ds_fmt) {
+    if (adapter != 0) return kD3dErrInvalidCall;
+    if (dev_type != 1u) return kD3dErrNotAvailable; // HAL only
+    if (!InFormatTable(kD3d9RenderTargetFormats, rt_fmt) || !InFormatTable(kD3d9DepthFormats, ds_fmt)) return kD3dErrNotAvailable;
+    return static_cast<uint32_t>(D3D_OK);
+}
+
+// CheckDeviceFormatConversion: can StretchRect convert SrcFmt into the render target format
+// DstFmt (IDirect3D9::CheckDeviceFormatConversion, MSDN). What the bridge's StretchRect does:
+// any render target format onto itself, and between A8R8G8B8 and X8R8G8B8 (the only 32-bit
+// conversion it implements); YUV / other sources are not converted.
+uint32_t D3d9FormatConversion(uint32_t adapter, uint32_t dev_type, uint32_t src_fmt, uint32_t dst_fmt) {
+    if (adapter != 0) return kD3dErrInvalidCall;
+    if (dev_type != 1u) return kD3dErrNotAvailable;
+    if (!InFormatTable(kD3d9RenderTargetFormats, dst_fmt)) return kD3dErrNotAvailable;
+    const bool bgra8 = (src_fmt == 21u || src_fmt == 22u) && (dst_fmt == 21u || dst_fmt == 22u);
+    return (src_fmt == dst_fmt || bgra8) ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
+}
+
 void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9& host_caps) {
     std::array<uint32_t, 76> w{};
     w[0] = static_cast<uint32_t>(host_caps.DeviceType);
@@ -1305,14 +1330,24 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
     };
     // 12: CheckDepthStencilMatch(this, Adapter, DevType, AdapterFmt, RTFmt, DSFmt)
     slots[12] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-        if (!PopArgs(cpu, e, 6)) return false;
-        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        uint32_t self = 0, adapter = 0, dev_type = 0, afmt = 0, rt_fmt = 0, ds_fmt = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
+            !e.Pop32(cpu, afmt) || !e.Pop32(cpu, rt_fmt) || !e.Pop32(cpu, ds_fmt)) {
+            return false;
+        }
+        (void)self; (void)afmt;
+        cpu.regs[0] = D3d9DepthStencilMatch(adapter, dev_type, rt_fmt, ds_fmt);
         return true;
     };
     // 13: CheckDeviceFormatConversion(this, Adapter, DevType, SrcFmt, DstFmt)
     slots[13] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-        if (!PopArgs(cpu, e, 5)) return false;
-        cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
+        uint32_t self = 0, adapter = 0, dev_type = 0, src_fmt = 0, dst_fmt = 0;
+        if (!e.Pop32(cpu, self) || !e.Pop32(cpu, adapter) || !e.Pop32(cpu, dev_type) ||
+            !e.Pop32(cpu, src_fmt) || !e.Pop32(cpu, dst_fmt)) {
+            return false;
+        }
+        (void)self;
+        cpu.regs[0] = D3d9FormatConversion(adapter, dev_type, src_fmt, dst_fmt);
         return true;
     };
     // 14: GetDeviceCaps(this, Adapter, DevType, pCaps)

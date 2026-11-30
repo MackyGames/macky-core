@@ -15,11 +15,13 @@
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <string>
 #include <map>
+#include <limits>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -1275,6 +1277,128 @@ uint32_t PresentFrame(Bridge& b) {
     return kOk;
 }
 
+// GetRasterStatus(pRasterStatus) -> D3DRASTER_STATUS { BOOL InVBlank; UINT ScanLine; }.
+// Derived from the same virtual 60 Hz refresh grid PresentFrame waits on: a refresh happens at
+// every next_vsync_us - k * period (grid anchored at 0 until the first vsync wait). Scan-out
+// starts at the refresh, runs over the visible lines and then sits in vertical blank until the
+// next one. Visible:total keeps the 480:525 VGA ratio the DirectDraw shim already uses for
+// GetScanLine / GetVerticalBlankStatus (x86_ddraw.cpp kVisibleLines / kTotalLines), so both
+// APIs see the same beam. "ScanLine: if InVBlank is TRUE, ScanLine is set to zero"
+// (D3DRASTER_STATUS, MSDN). The virtual clock advances with guest instructions, so a loop
+// polling for InVBlank always gets there and the answer is deterministic.
+uint32_t RasterStatus(Bridge& b, uint32_t out_va) {
+    if (!out_va) return kInvalidCall;
+    constexpr uint64_t kRefreshUs = 16667u;
+    const uint64_t visible = std::max(1u, b.dev.init.pp[1]);
+    const uint64_t total = visible * 525u / 480u;
+    const uint64_t anchor = b.next_vsync_us % kRefreshUs;
+    const uint64_t now = b.exec->PeekVirtualMicros();
+    const uint64_t phase = (now + kRefreshUs - anchor) % kRefreshUs;
+    const uint64_t line = phase * total / kRefreshUs;
+    const uint32_t st[2] = {line >= visible ? 1u : 0u, line >= visible ? 0u : static_cast<uint32_t>(line)};
+    b.exec->WriteGuestBytes(out_va, st, sizeof(st));
+    return kOk;
+}
+
+// GetFrontBufferData(pDestSurface): "the destination surface must be ... D3DFMT_A8R8G8B8 and
+// D3DPOOL_SYSTEMMEM" and at least as large as the front buffer (IDirect3DDevice9::
+// GetFrontBufferData, MSDN). Deviation: the bridge keeps no separate front buffer (that would
+// cost a GPU readback every Present), so it copies the back buffer as it is now, read back from
+// the GPU when the GPU drew it. Right after Present (the screenshot / lot thumbnail case) that
+// is the frame just shown. X8R8G8B8 becomes A8R8G8B8 with alpha 0xFF.
+uint32_t FrontBufferData(Bridge& b, uint32_t dst_surface) {
+    const SubRef dst = SurfaceSub(b, dst_surface);
+    const SubRef src = SurfaceSub(b, b.dev.backbuffer);
+    if (!dst.owner || !src.owner) return kInvalidCall;
+    if (dst.format != 21u || dst.owner->pool != 2u) return kInvalidCall;
+    if (dst.width < src.width || dst.height < src.height) return kInvalidCall;
+    if (src.format != 21u && src.format != 22u) {
+        std::fprintf(stderr, "[x86 D3D9] GetFrontBufferData: back buffer format %u not converted (open)\n", src.format);
+        return kInvalidCall;
+    }
+    const std::vector<uint8_t> sp = SubHost(b, src); // SubHost reads the GPU / reference mirror back first
+    std::vector<uint8_t>& dp = SubHost(b, dst);
+    const SurfaceLayout ls = Layout(src.format, src.width, src.height), ld = Layout(dst.format, dst.width, dst.height);
+    for (uint32_t y = 0; y < src.height; ++y) {
+        const size_t so = static_cast<size_t>(y) * ls.pitch, dof = static_cast<size_t>(y) * ld.pitch;
+        for (uint32_t x = 0; x < src.width; ++x) {
+            if (so + x * 4u + 4u > sp.size() || dof + x * 4u + 4u > dp.size()) break;
+            uint32_t px;
+            std::memcpy(&px, sp.data() + so + x * 4u, 4);
+            px |= 0xFF000000u;
+            std::memcpy(dp.data() + dof + x * 4u, &px, 4);
+        }
+    }
+    SubCommit(b, dst);
+    return kOk;
+}
+
+// Full viewport (Z 0..1) and scissor rect of a render target: what SetRenderTarget(0, rt) and
+// Reset leave set ("the viewport and scissor rectangle are reset to the full size of the new
+// render target", IDirect3DDevice9::SetRenderTarget / Reset, MSDN; Wine
+// wined3d_device_set_render_target / wined3d_device_reset do the same).
+void FullTargetViewportScissor(DeviceState& d, uint32_t w, uint32_t h) {
+    const float min_z = 0.0f, max_z = 1.0f;
+    d.viewport[0] = 0u; d.viewport[1] = 0u;
+    d.viewport[2] = w; d.viewport[3] = h;
+    std::memcpy(&d.viewport[4], &min_z, 4);
+    std::memcpy(&d.viewport[5], &max_z, 4);
+    d.scissor[0] = 0u; d.scissor[1] = 0u;
+    d.scissor[2] = w; d.scissor[3] = h;
+}
+
+// The device state of a new device, also what Reset brings back: every pipeline state at its
+// D3D9 default, nothing bound (textures, streams, indices, shaders, declaration), identity
+// transforms, no lights, render target 0 = the back buffer, depth-stencil = the automatic one.
+// Kept: the device's own objects (self, back buffer, auto depth, swap chain), the creation
+// parameters, the frame counter and the software vertex processing switch (a creation-time
+// choice, not pipeline state).
+void ApplyDefaultState(Bridge& b) {
+    DeviceState& old = b.dev;
+    DeviceState d;
+    d.self = old.self;
+    d.init = old.init;
+    d.backbuffer = old.backbuffer;
+    d.depth_surface = old.depth_surface;
+    d.swapchain = old.swapchain;
+    d.frames = old.frames;
+    d.sw_vp = old.sw_vp;
+    d.render_targets[0] = d.backbuffer;
+    d.depth_stencil = d.depth_surface;
+    const uint32_t w = d.init.pp[0], h = d.init.pp[1];
+    FullTargetViewportScissor(d, w, h);
+    for (size_t st = 0; st < d.tss.size(); ++st) { // D3D9 texture stage defaults
+        auto& t = d.tss[st];
+        t.fill(0u);
+        t[1] = st == 0 ? 4u : 1u;  // COLOROP: MODULATE / DISABLE
+        t[2] = 2u; t[3] = 1u;      // COLORARG1 TEXTURE, COLORARG2 CURRENT
+        t[4] = st == 0 ? 2u : 1u;  // ALPHAOP: SELECTARG1 / DISABLE
+        t[5] = 2u; t[6] = 1u;      // ALPHAARG1 TEXTURE, ALPHAARG2 CURRENT
+        t[11] = static_cast<uint32_t>(st); // TEXCOORDINDEX
+        t[26] = t[27] = t[28] = 1u; // COLORARG0, ALPHAARG0, RESULTARG = CURRENT
+    }
+    for (auto& smp : d.sampler) { smp.fill(0u); smp[1] = smp[2] = smp[3] = 1u; smp[5] = smp[6] = 1u; smp[10] = 1u; } // WRAP, POINT, MAXANISOTROPY 1
+    // D3DRS_ZENABLE: "D3DZB_TRUE if a depth stencil was created along with the swap chain by
+    // setting EnableAutoDepthStencil, and D3DZB_FALSE otherwise" (D3DRENDERSTATETYPE, MSDN).
+    d.render_states.Set(7, d.init.pp[9] ? 1u : 0u);
+    d.render_states.Set(14, 1u);   // ZWRITEENABLE
+    d.render_states.Set(22, 3u);   // CULLMODE = CCW
+    d.render_states.Set(23, 4u);   // ZFUNC = LESSEQUAL
+    d.render_states.Set(8, 3u);    // FILLMODE = SOLID
+    d.render_states.Set(9, 2u);    // SHADEMODE = GOURAUD
+    d.render_states.Set(19, 2u);   // SRCBLEND = ONE
+    d.render_states.Set(20, 1u);   // DESTBLEND = ZERO
+    d.render_states.Set(137, 1u);  // LIGHTING
+    d.render_states.Set(168, 0x0000000Fu); // COLORWRITEENABLE
+    d.render_states.Set(25, 8u);   // ALPHAFUNC = ALWAYS
+    d.render_states.Set(171, 1u);  // BLENDOP = ADD
+    d.render_states.Set(60, 0xFFFFFFFFu);  // TEXTUREFACTOR
+    d.render_states.Set(193, 0xFFFFFFFFu); // BLENDFACTOR
+    b.dev = std::move(d);
+    b.recording.reset();
+    b.dirty = kDirtyAll;
+}
+
 void WriteDisplayMode(X86HybridExecutor& e, const Bridge& b, uint32_t va) {
     const uint32_t m[4] = {b.dev.init.pp[0], b.dev.init.pp[1], b.dev.init.pp[12] ? b.dev.init.pp[12] : 60u, kFmtX8R8G8B8};
     e.WriteGuestBytes(va, m, sizeof(m));
@@ -1284,13 +1408,10 @@ void BuildSwapChainVtable(const std::shared_ptr<Bridge>& b) {
     std::vector<Handler> s(10);
     FillSmallSlots(s, b);
     s[3] = Method(6, [b](X86HybridExecutor&, const uint32_t*) { return PresentFrame(*b); }); // Present(src, dst, hwnd, dirty, flags)
-    s[4] = Ret(2, kOk);                                                                       // GetFrontBufferData(pDestSurface)
+    s[4] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { return FrontBufferData(*b, a[1]); }); // GetFrontBufferData(pDestSurface)
     // 5: GetBackBuffer(iBackBuffer, Type, ppBackBuffer)
     s[5] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[3], b->dev.backbuffer); return kOk; });
-    s[6] = Method(2, [](X86HybridExecutor& e, const uint32_t* a) {
-        if (a[1]) { e.WriteGuestU32(a[1], 0u); e.WriteGuestU32(a[1] + 4u, 0u); }
-        return kOk;
-    });
+    s[6] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { return RasterStatus(*b, a[1]); }); // GetRasterStatus(pRasterStatus)
     s[7] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) WriteDisplayMode(e, *b, a[1]); return kOk; });
     s[8] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[1], b->dev.self); return kOk; });
     s[9] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -1903,6 +2024,279 @@ void MatMul4(const float* a, const float* m, float* out) { // row-major: out = a
             for (int k = 0; k < 4; ++k) s += a[r * 4 + k] * m[k * 4 + c];
             out[r * 4 + c] = s;
         }
+}
+
+// ---- ProcessVertices (software vertex processing, fixed function) ---------------------------
+//
+// IDirect3DDevice9::ProcessVertices(SrcStartIndex, DestIndex, VertexCount, pDestBuffer,
+// pVertexDecl, Flags): the bound streams go through the fixed-function geometry pipeline and
+// come out as pre-transformed D3DFVF_XYZRHW / POSITIONT vertices in pDestBuffer (layout:
+// pVertexDecl, or the buffer's FVF). Same order and formulas as Wine process_vertices_strided
+// (dlls/wined3d/device.c): world (vertex blending: D3DRS_VERTEXBLEND weights, last weight =
+// 1 - sum, D3DRS_INDEXEDVERTEXBLENDENABLE picks D3DTS_WORLDMATRIX(index); tweening with
+// D3DRS_TWEENFACTOR), view, projection, then x = vp.X + (1 + x/w) * vp.Width / 2,
+// y = vp.Y + (1 - y/w) * vp.Height / 2, z = vp.MinZ + z/w * (vp.MaxZ - vp.MinZ), rhw = 1/w.
+// Other elements are copied (diffuse defaults to opaque white, specular to 0, as the fixed
+// function pipeline does for a vertex without them) unless D3DPV_DONOTCOPYDATA.
+// Open (logged, not invented): lighting of the copied colours, texture coordinate transforms
+// and generation, and ProcessVertices with a vertex shader bound (returns D3DERR_INVALIDCALL).
+
+uint32_t DeclTypeBytes(uint32_t type) {
+    switch (type) {
+        case 0: return 4; case 1: return 8; case 2: return 12; case 3: return 16;
+        case 4: case 5: case 6: case 8: case 9: case 11: case 15: return 4;
+        case 7: case 10: case 12: case 16: return 8;
+        case 13: case 14: return 4; // UDEC3, DEC3N
+        default: return 0;
+    }
+}
+
+float HalfToFloatPv(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    float f;
+    if (exp == 0) f = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31) f = man ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    else f = std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(exp) - 25);
+    return sign ? -f : f;
+}
+
+// One D3DDECLTYPE value as a float4 with the D3D9 defaults for missing components (0, 0, 0, 1).
+// D3DCOLOR reads as (R, G, B, A) from its B, G, R, A bytes.
+bool ReadDeclElement(const uint8_t* p, uint32_t type, float out[4]) {
+    out[0] = out[1] = out[2] = 0.0f; out[3] = 1.0f;
+    auto i16 = [p](int k) { int16_t v; std::memcpy(&v, p + k * 2, 2); return v; };
+    auto u16 = [p](int k) { uint16_t v; std::memcpy(&v, p + k * 2, 2); return v; };
+    switch (type) {
+        case 0: case 1: case 2: case 3: std::memcpy(out, p, (type + 1u) * 4u); return true;
+        case 4: out[0] = p[2] / 255.0f; out[1] = p[1] / 255.0f; out[2] = p[0] / 255.0f; out[3] = p[3] / 255.0f; return true;
+        case 5: for (int k = 0; k < 4; ++k) out[k] = p[k]; return true;
+        case 6: out[0] = i16(0); out[1] = i16(1); return true;
+        case 7: for (int k = 0; k < 4; ++k) out[k] = i16(k); return true;
+        case 8: for (int k = 0; k < 4; ++k) out[k] = p[k] / 255.0f; return true;
+        case 9: out[0] = std::max(-1.0f, i16(0) / 32767.0f); out[1] = std::max(-1.0f, i16(1) / 32767.0f); return true;
+        case 10: for (int k = 0; k < 4; ++k) out[k] = std::max(-1.0f, i16(k) / 32767.0f); return true;
+        case 11: out[0] = u16(0) / 65535.0f; out[1] = u16(1) / 65535.0f; return true;
+        case 12: for (int k = 0; k < 4; ++k) out[k] = u16(k) / 65535.0f; return true;
+        case 15: out[0] = HalfToFloatPv(u16(0)); out[1] = HalfToFloatPv(u16(1)); return true;
+        case 16: for (int k = 0; k < 4; ++k) out[k] = HalfToFloatPv(u16(k)); return true;
+        default: return false; // UDEC3, DEC3N
+    }
+}
+
+// float4 -> FLOAT1..4 or D3DCOLOR (the only output types a pre-transformed vertex uses).
+bool WriteDeclElement(uint8_t* p, uint32_t type, const float in[4]) {
+    if (type <= 3) { std::memcpy(p, in, (type + 1u) * 4u); return true; }
+    if (type == 4) {
+        auto ch = [](float f) { return static_cast<uint8_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+        const uint8_t c[4] = {ch(in[2]), ch(in[1]), ch(in[0]), ch(in[3])};
+        std::memcpy(p, c, 4);
+        return true;
+    }
+    return false;
+}
+
+// Elements of an FVF including the blend weights (usage BLENDWEIGHT 1) and the last-beta
+// blend indices (BLENDINDICES 2: UBYTE4 with D3DFVF_LASTBETA_UBYTE4, D3DCOLOR with
+// D3DFVF_LASTBETA_D3DCOLOR). Returns the vertex size.
+uint32_t ElementsFromFvf(uint32_t f, std::vector<VertexElement>& out) {
+    out.clear();
+    uint32_t off = 0;
+    const uint32_t pos = f & 0x400Eu;
+    if (pos == 0x2u) { out.push_back({0, off, 2, 0, 0}); off += 12; }
+    else if (pos == 0x4u) { out.push_back({0, off, 3, 9, 0}); off += 16; }
+    else if (pos == 0x4002u) { out.push_back({0, off, 3, 0, 0}); off += 16; }
+    else if (pos >= 0x6u && pos <= 0xEu) {
+        out.push_back({0, off, 2, 0, 0}); off += 12;
+        uint32_t betas = (pos - 4u) / 2u;
+        const bool last_ub4 = (f & 0x1000u) != 0, last_col = (f & 0x8000u) != 0;
+        const uint32_t weights = (last_ub4 || last_col) ? betas - 1u : betas;
+        if (weights) { out.push_back({0, off, weights - 1u, 1, 0}); off += weights * 4u; }
+        if (last_ub4 || last_col) { out.push_back({0, off, last_ub4 ? 5u : 4u, 2, 0}); off += 4; }
+    }
+    if (f & 0x10u) { out.push_back({0, off, 2, 3, 0}); off += 12; }
+    if (f & 0x20u) { out.push_back({0, off, 0, 4, 0}); off += 4; }
+    if (f & 0x40u) { out.push_back({0, off, 4, 10, 0}); off += 4; }
+    if (f & 0x80u) { out.push_back({0, off, 4, 10, 1}); off += 4; }
+    const uint32_t ntex = (f >> 8) & 0xFu;
+    for (uint32_t t = 0; t < ntex; ++t) {
+        const uint32_t fmt = (f >> (16 + t * 2)) & 3u;
+        const uint32_t n = fmt == 0 ? 2u : fmt == 1 ? 3u : fmt == 2 ? 4u : 1u;
+        out.push_back({0, off, n - 1u, 5, t});
+        off += n * 4u;
+    }
+    return off;
+}
+
+void ElementsFromDecl(const std::vector<uint8_t>& blob, std::vector<VertexElement>& out) {
+    out.clear();
+    for (size_t i = 0; i + 8 <= blob.size(); i += 8) {
+        const uint8_t* e = blob.data() + i;
+        const uint32_t stream = e[0] | (e[1] << 8);
+        if (stream == 0xFF || stream == 0xFFFF) break;
+        out.push_back({stream, static_cast<uint32_t>(e[2] | (e[3] << 8)), e[4], e[6], e[7]});
+    }
+}
+
+const VertexElement* FindElement(const std::vector<VertexElement>& els, uint32_t usage, uint32_t index) {
+    for (const VertexElement& el : els) if (el.usage == usage && el.index == index) return &el;
+    return nullptr;
+}
+
+void LogOncePv(const char* what) {
+    static std::set<std::string> said;
+    if (said.insert(what).second) std::fprintf(stderr, "[x86 D3D9] ProcessVertices: %s (open)\n", what);
+}
+
+uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
+    DeviceState& d = b.dev;
+    const uint32_t src_start = a[1], dst_index = a[2], count = a[3], dst_obj = a[4], decl_obj = a[5], flags = a[6];
+    constexpr uint32_t kPvDoNotCopyData = 1u;
+    Res* dst = b.Find(dst_obj);
+    if (!dst || dst->kind != Kind::VertexBuffer) return kInvalidCall;
+    if (d.vs) { LogOncePv("vertex shader bound: software vertex shader output not implemented"); return kInvalidCall; }
+    if (count == 0) return kOk;
+
+    // Output layout: the declaration, else the destination buffer's FVF. Must be pre-transformed.
+    std::vector<VertexElement> out_els;
+    uint32_t dst_stride = 0;
+    if (const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr) {
+        ElementsFromDecl(decl->blob, out_els);
+        for (const VertexElement& el : out_els) if (el.stream == 0) dst_stride = std::max(dst_stride, el.offset + DeclTypeBytes(el.type));
+    } else if (dst->fvf) {
+        dst_stride = ElementsFromFvf(dst->fvf, out_els);
+    } else {
+        return kInvalidCall;
+    }
+    const VertexElement* out_pos = FindElement(out_els, 9, 0); // POSITIONT
+    if (!out_pos || out_pos->stream != 0 || out_pos->type != 3 || dst_stride == 0) return kInvalidCall;
+    if (uint64_t{dst_index + count} * dst_stride > dst->size) return kInvalidCall;
+
+    // Input layout and stream bytes.
+    std::vector<VertexElement> in_els;
+    if (d.use_fvf || !d.vdecl) ElementsFromFvf(d.fvf, in_els);
+    else if (const Res* decl = b.Find(d.vdecl)) ElementsFromDecl(decl->blob, in_els);
+    const VertexElement* in_pos = FindElement(in_els, 0, 0);
+    if (!in_pos) return kInvalidCall;
+    std::vector<std::vector<uint8_t>> keep;
+    const std::vector<uint8_t>* stream_data[16]{};
+    for (const VertexElement& el : in_els) {
+        if (el.stream >= 16 || stream_data[el.stream]) continue;
+        Res* vb = b.Find(d.streams[el.stream][0]);
+        if (!vb) return kInvalidCall;
+        stream_data[el.stream] = SubData(b, *vb, 0, keep);
+        if (!stream_data[el.stream]) return kInvalidCall;
+    }
+    auto elem_ptr = [&](const VertexElement& el, uint32_t v) -> const uint8_t* {
+        if (el.stream >= 16 || !stream_data[el.stream]) return nullptr;
+        const uint64_t o = uint64_t{d.streams[el.stream][1]} + uint64_t{v} * d.streams[el.stream][2] + el.offset;
+        if (o + DeclTypeBytes(el.type) > stream_data[el.stream]->size()) return nullptr;
+        return stream_data[el.stream]->data() + o;
+    };
+
+    const uint32_t blend = RsOr(d, 151, 0);          // D3DRS_VERTEXBLEND
+    const bool indexed = RsOr(d, 167, 0) != 0;      // D3DRS_INDEXEDVERTEXBLENDENABLE
+    uint32_t tween_bits = RsOr(d, 170, 0);           // D3DRS_TWEENFACTOR (float)
+    float tween = 0.0f;
+    std::memcpy(&tween, &tween_bits, 4);
+    const uint32_t nweights = (blend >= 1u && blend <= 3u) ? blend : 0u; // 0WEIGHTS (256): one matrix
+    const VertexElement* in_w = FindElement(in_els, 1, 0);
+    const VertexElement* in_i = FindElement(in_els, 2, 0);
+    const VertexElement* in_pos1 = FindElement(in_els, 0, 1);
+    if (blend == 255u && !in_pos1) return kInvalidCall; // tweening needs POSITION1
+    if (RsOr(d, 137, 1) != 0 && (FindElement(out_els, 10, 0) || FindElement(out_els, 10, 1)) && FindElement(in_els, 3, 0))
+        LogOncePv("D3DRS_LIGHTING: colours copied unlit");
+    float vp_mat[16];
+    MatMul4(Transform(d, 2).data(), Transform(d, 3).data(), vp_mat); // view * projection
+    const float vx = static_cast<float>(d.viewport[0]), vy = static_cast<float>(d.viewport[1]);
+    const float vw = static_cast<float>(d.viewport[2]), vh = static_cast<float>(d.viewport[3]);
+    float min_z, max_z;
+    std::memcpy(&min_z, &d.viewport[4], 4);
+    std::memcpy(&max_z, &d.viewport[5], 4);
+
+    std::vector<uint8_t> out(static_cast<size_t>(count) * dst_stride, 0u);
+    // Start from what the buffer holds: elements not written keep their bytes.
+    {
+        const std::vector<uint8_t>* cur = SubData(b, *dst, 0, keep);
+        if (cur) {
+            const size_t o = static_cast<size_t>(dst_index) * dst_stride;
+            if (o < cur->size()) std::memcpy(out.data(), cur->data() + o, std::min(out.size(), cur->size() - o));
+        }
+    }
+    for (uint32_t v = 0; v < count; ++v) {
+        const uint32_t sv = src_start + v;
+        const uint8_t* pp = elem_ptr(*in_pos, sv);
+        if (!pp) return kInvalidCall;
+        float p[4];
+        ReadDeclElement(pp, in_pos->type, p);
+        if (blend == 255u) {
+            float p1[4];
+            const uint8_t* pp1 = elem_ptr(*in_pos1, sv);
+            if (!pp1) return kInvalidCall;
+            ReadDeclElement(pp1, in_pos1->type, p1);
+            for (int k = 0; k < 3; ++k) p[k] = p[k] + (p1[k] - p[k]) * tween;
+        }
+        float weights[4] = {0, 0, 0, 0}, idx[4] = {0, 1, 2, 3};
+        if (nweights && in_w) if (const uint8_t* wp = elem_ptr(*in_w, sv)) ReadDeclElement(wp, in_w->type, weights);
+        if (indexed && in_i) {
+            if (const uint8_t* ip = elem_ptr(*in_i, sv)) {
+                if (in_i->type == 4) { idx[0] = ip[2]; idx[1] = ip[1]; idx[2] = ip[0]; idx[3] = ip[3]; } // D3DCOLOR: R, G, B, A bytes
+                else ReadDeclElement(ip, in_i->type, idx);
+            }
+        }
+        float world[4] = {0, 0, 0, 0}, last = 1.0f;
+        for (uint32_t k = 0; k <= nweights; ++k) {
+            const float wk = k < nweights ? weights[k] : last;
+            if (k < nweights) last -= weights[k];
+            const uint32_t mi = indexed ? static_cast<uint32_t>(idx[k]) : k;
+            const float* m = Transform(d, 256u + mi).data();
+            for (int c = 0; c < 4; ++c) world[c] += wk * (p[0] * m[c] + p[1] * m[4 + c] + p[2] * m[8 + c] + p[3] * m[12 + c]);
+        }
+        float clip[4];
+        for (int c = 0; c < 4; ++c)
+            clip[c] = world[0] * vp_mat[c] + world[1] * vp_mat[4 + c] + world[2] * vp_mat[8 + c] + world[3] * vp_mat[12 + c];
+        const float rhw = 1.0f / clip[3];
+        const float t[4] = {vx + (1.0f + clip[0] * rhw) * vw * 0.5f, vy + (1.0f - clip[1] * rhw) * vh * 0.5f,
+                            min_z + clip[2] * rhw * (max_z - min_z), rhw};
+        uint8_t* ov = out.data() + static_cast<size_t>(v) * dst_stride;
+        std::memcpy(ov + out_pos->offset, t, 16);
+        if (flags & kPvDoNotCopyData) continue;
+        for (const VertexElement& oe : out_els) {
+            if (&oe == out_pos || oe.stream != 0) continue;
+            uint8_t* op = ov + oe.offset;
+            if (oe.offset + DeclTypeBytes(oe.type) > dst_stride) continue;
+            const VertexElement* ie = FindElement(in_els, oe.usage, oe.index);
+            const uint8_t* ip = ie ? elem_ptr(*ie, sv) : nullptr;
+            if (ip && ie->type == oe.type) { std::memcpy(op, ip, DeclTypeBytes(oe.type)); continue; }
+            float val[4];
+            if (ip && ReadDeclElement(ip, ie->type, val)) { WriteDeclElement(op, oe.type, val); continue; }
+            if (oe.usage == 10) { // COLOR0 / COLOR1 not in the input
+                const float white[4] = {1, 1, 1, 1}, zero[4] = {0, 0, 0, 0};
+                WriteDeclElement(op, oe.type, oe.index == 0 ? white : zero);
+            }
+        }
+    }
+
+    // Into the destination buffer, recorded like an Unlock of that range (GpuBufferFor uploads it).
+    if (dst->mem.empty()) { dst->mem.assign(1, 0u); dst->host.resize(1); }
+    auto& h = dst->host[0];
+    if (h.size() < dst->size) h.resize(dst->size);
+    const uint32_t lo = dst_index * dst_stride, hi = lo + static_cast<uint32_t>(out.size());
+    std::memcpy(h.data() + lo, out.data(), out.size());
+    if (dst->mem[0]) b.exec->WriteGuestBytes(dst->mem[0] + lo, out.data(), out.size()); // locked: the game sees it too
+    using U = MetalBackend::BufferUpdate;
+    if (dst->dirty_lo == dst->dirty_hi || dst->dirty_gen != dst->gen) {
+        dst->dirty_base = dst->gen;
+        dst->dirty_lo = lo;
+        dst->dirty_hi = hi;
+        dst->dirty_mode = U::Preserve;
+    } else {
+        dst->dirty_lo = std::min(dst->dirty_lo, lo);
+        dst->dirty_hi = std::max(dst->dirty_hi, hi);
+        if (dst->dirty_mode != U::Discard) dst->dirty_mode = U::Preserve;
+    }
+    ++dst->gen;
+    dst->dirty_gen = dst->gen;
+    return kOk;
 }
 
 std::vector<uint32_t> Tokens(Bridge& b, uint32_t shader);
@@ -2713,16 +3107,46 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[15] = Ret(1, 1u); // GetNumberOfSwapChains
     s[16] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // Reset(pPresentationParameters)
-        if (a[1]) {
-            uint32_t pp[14]{};
-            e.ReadGuestBytes(a[1], pp, sizeof(pp));
-            if (pp[0]) b->dev.init.pp[0] = pp[0];
-            if (pp[1]) b->dev.init.pp[1] = pp[1];
-            b->dev.init.pp[13] = pp[13]; // PresentationInterval (virtual vsync in PresentFrame)
-            if (Res* bb = b->Find(b->dev.backbuffer)) { b->UnlockSub(*bb, 0); bb->width = b->dev.init.pp[0]; bb->height = b->dev.init.pp[1]; bb->host.clear(); ++bb->gen; }
-            std::printf("[x86 D3D9 Reset] %ux%u windowed=%u\n", b->dev.init.pp[0], b->dev.init.pp[1], pp[8]);
+        if (!a[1]) return kInvalidCall;
+        uint32_t pp[14]{};
+        e.ReadGuestBytes(a[1], pp, sizeof(pp));
+        uint32_t* cur = b->dev.init.pp;
+        // Width / Height / BackBufferFormat 0 (windowed: window size / desktop format) keep the
+        // current value; everything else is taken as given.
+        const uint32_t keep_w = cur[0], keep_h = cur[1], keep_fmt = cur[2];
+        std::memcpy(cur, pp, sizeof(pp));
+        if (!cur[0]) cur[0] = keep_w;
+        if (!cur[1]) cur[1] = keep_h;
+        if (!cur[2]) cur[2] = keep_fmt ? keep_fmt : kFmtX8R8G8B8;
+        if (Res* bb = b->Find(b->dev.backbuffer)) {
+            b->UnlockSub(*bb, 0);
+            bb->width = cur[0]; bb->height = cur[1]; bb->format = cur[2]; bb->multisample = cur[4];
+            for (auto& h : bb->host) h.clear(); // keep host.size() == mem.size(): LockSub / UnlockSub index both
+            ++bb->gen;
         }
-        b->dirty = kDirtyAll;
+        // Automatic depth-stencil (EnableAutoDepthStencil / AutoDepthStencilFormat): resized to
+        // the new back buffer, created if it did not exist, released if no longer asked for.
+        // The GPU copy follows the size (GpuDepthFor recreates it), the reference mirror too.
+        if (cur[9]) {
+            if (Res* ds = b->Find(b->dev.depth_surface)) {
+                b->UnlockSub(*ds, 0);
+                ds->width = cur[0]; ds->height = cur[1]; ds->format = cur[10];
+                for (auto& h : ds->host) h.clear();
+                ++ds->gen;
+            } else {
+                Res nds;
+                nds.width = cur[0]; nds.height = cur[1]; nds.format = cur[10]; nds.usage = 2u; // DEPTHSTENCIL
+                b->dev.depth_surface = b->NewObject(Kind::Surface, nds);
+            }
+        } else if (b->dev.depth_surface) {
+            b->Destroy(b->dev.depth_surface);
+            b->dev.depth_surface = 0;
+        }
+        // Targets resized: the reference mirrors are rebuilt at the new size on next use.
+        b->targets.erase(b->dev.backbuffer);
+        if (b->dev.depth_surface) b->targets.erase(b->dev.depth_surface);
+        ApplyDefaultState(*b);
+        std::printf("[x86 D3D9 Reset] %ux%u windowed=%u autodepth=%u fmt=%u\n", cur[0], cur[1], cur[8], cur[9], cur[10]);
         return kOk;
     });
     s[17] = Method(5, [b](X86HybridExecutor&, const uint32_t*) { return PresentFrame(*b); });
@@ -2730,9 +3154,9 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->OutRef(a[4], b->dev.backbuffer);
         return kOk;
     });
-    s[19] = Method(3, [](X86HybridExecutor& e, const uint32_t* a) {
-        if (a[2]) { e.WriteGuestU32(a[2], 0u); e.WriteGuestU32(a[2] + 4u, 0u); }
-        return kOk;
+    s[19] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetRasterStatus(iSwapChain, pRasterStatus)
+        if (a[1] != 0) return kInvalidCall;
+        return RasterStatus(*b, a[2]);
     });
     s[20] = Ret(2, kOk); // SetDialogBoxMode
     s[21] = Ret(4, kOk); // SetGammaRamp(iSwapChain, Flags, pRamp) (void)
@@ -2840,7 +3264,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         CopyRect(*b, src, 0, 0, dst, 0, 0, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height));
         return kOk;
     });
-    s[33] = Ret(3, kOk); // GetFrontBufferData(iSwapChain, dst)
+    s[33] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetFrontBufferData(iSwapChain, dst)
+        if (a[1] != 0) return kInvalidCall;
+        return FrontBufferData(*b, a[2]);
+    });
     s[34] = Method(6, [b](X86HybridExecutor& e, const uint32_t* a) { // StretchRect(src, srcRect, dst, dstRect, Filter)
         const SubRef src = SurfaceSub(*b, a[1]), dst = SurfaceSub(*b, a[3]);
         if (!src.owner || !dst.owner) return kInvalidCall;
@@ -2898,14 +3325,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->dirty = kDirtyAll;
         // "Setting a new render target will cause the viewport to be set to the full size of the
         // new render target" (IDirect3DDevice9::SetRenderTarget, MSDN): only for index 0.
+        // Same for the scissor rectangle (Wine wined3d_device_set_render_target: "Render target 0
+        // ... the scissor rect is reset to the full size of the new render target").
         if (a[1] == 0) {
-            if (const Res* rt = b->Find(a[2])) {
-                const float min_z = 0.0f, max_z = 1.0f;
-                b->dev.viewport[0] = 0u; b->dev.viewport[1] = 0u;
-                b->dev.viewport[2] = rt->width; b->dev.viewport[3] = rt->height;
-                std::memcpy(&b->dev.viewport[4], &min_z, 4);
-                std::memcpy(&b->dev.viewport[5], &max_z, 4);
-            }
+            if (const Res* rt = b->Find(a[2])) FullTargetViewportScissor(b->dev, rt->width, rt->height);
         }
         return kOk;
     });
@@ -3182,7 +3605,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); DeviceDraw(*b, 1, a); return kOk; });
     s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); DeviceDraw(*b, 2, a); return kOk; });
     s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); DeviceDraw(*b, 3, a); return kOk; });
-    s[85] = Ret(7, kOk);            // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
+    s[85] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) { return ProcessVerticesImpl(*b, a); }); // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
     s[86] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // CreateVertexDeclaration(pElements, pp)
         if (!a[1] || !a[2]) return kInvalidCall;
         Res r;
@@ -3392,35 +3815,7 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
         b->dev.depth_stencil = b->dev.depth_surface;
     }
     b->dev.swapchain = b->NewObject(Kind::SwapChain, Res{});
-    b->dev.viewport[2] = w;
-    b->dev.viewport[3] = h;
-    const float max_z = 1.0f;
-    std::memcpy(&b->dev.viewport[5], &max_z, 4);
-    for (size_t st = 0; st < b->dev.tss.size(); ++st) { // D3D9 texture stage defaults
-        auto& t = b->dev.tss[st];
-        t.fill(0u);
-        t[1] = st == 0 ? 4u : 1u;  // COLOROP: MODULATE / DISABLE
-        t[2] = 2u; t[3] = 1u;      // COLORARG1 TEXTURE, COLORARG2 CURRENT
-        t[4] = st == 0 ? 2u : 1u;  // ALPHAOP: SELECTARG1 / DISABLE
-        t[5] = 2u; t[6] = 1u;      // ALPHAARG1 TEXTURE, ALPHAARG2 CURRENT
-        t[11] = static_cast<uint32_t>(st); // TEXCOORDINDEX
-        t[26] = t[27] = t[28] = 1u; // COLORARG0, ALPHAARG0, RESULTARG = CURRENT
-    }
-    for (auto& smp : b->dev.sampler) { smp.fill(0u); smp[1] = smp[2] = smp[3] = 1u; smp[5] = smp[6] = 1u; smp[10] = 1u; } // WRAP, POINT, MAXANISOTROPY 1
-    b->dev.render_states.Set(7, 1u);    // D3DRS_ZENABLE (auto depth)
-    b->dev.render_states.Set(14, 1u);   // ZWRITEENABLE
-    b->dev.render_states.Set(22, 3u);   // CULLMODE = CCW
-    b->dev.render_states.Set(23, 4u);   // ZFUNC = LESSEQUAL
-    b->dev.render_states.Set(8, 3u);    // FILLMODE = SOLID
-    b->dev.render_states.Set(9, 2u);    // SHADEMODE = GOURAUD
-    b->dev.render_states.Set(19, 2u);   // SRCBLEND = ONE
-    b->dev.render_states.Set(20, 1u);   // DESTBLEND = ZERO
-    b->dev.render_states.Set(137, 1u);  // LIGHTING
-    b->dev.render_states.Set(168, 0x0000000Fu); // COLORWRITEENABLE
-    b->dev.render_states.Set(25, 8u);   // ALPHAFUNC = ALWAYS
-    b->dev.render_states.Set(171, 1u);  // BLENDOP = ADD
-    b->dev.render_states.Set(60, 0xFFFFFFFFu);  // TEXTUREFACTOR
-    b->dev.render_states.Set(193, 0xFFFFFFFFu); // BLENDFACTOR
+    ApplyDefaultState(*b);
     if (const char* every = std::getenv("MACKY_DUMP_FRAMES")) {
         b->dump_every = std::max<uint64_t>(1, std::strtoull(every, nullptr, 0));
         const char* dir = std::getenv("MACKY_DUMP_DIR");

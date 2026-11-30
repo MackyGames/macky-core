@@ -1,6 +1,8 @@
 // Unit tests of the guest IDirect3DDevice9 bridge (src/x86_recomp/x86_d3d9_bridge.cpp):
 // state blocks (CreateStateBlock / Capture / Apply / Begin-EndStateBlock) and the viewport reset
 // of SetRenderTarget(0). Everything goes through the guest COM vtables, as a game calls them.
+// Lote 11-B: GetRasterStatus on the virtual 60 Hz clock, SetRenderTarget(0) / Reset resetting
+// viewport + scissor + state, GetFrontBufferData, ProcessVertices, CheckDepthStencilMatch.
 // Also P0.1 / P0.3: CheckDeviceFormat by table, honest D3DCAPS9, and depth-stencil surfaces +
 // STENCILENABLE drawn on the Metal GPU path (no fallback), shared between render targets.
 // P0.4: 2D textures with mipmaps, cube and volume textures, autogen mipmaps and the full sampler
@@ -2318,6 +2320,329 @@ void BuildQueryInterfaceScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] QueryInterface (IID matching + COM inheritance + refcount) OK.\n"; });
 }
 
+// ---- Lote 11-B: GetRasterStatus, SetRenderTarget(0) scissor, Reset defaults, GetFrontBufferData,
+// ProcessVertices, CheckDepthStencilMatch / CheckDeviceFormatConversion ----------------------
+
+constexpr uint32_t kDevReset = 16, kDevGetRasterStatus = 19, kDevGetFrontBufferData = 33, kDevGetRenderTarget = 38,
+                   kDevSetScissorRect = 75, kDevGetScissorRect = 76, kDevProcessVertices = 85, kDevGetSwapChain = 14;
+constexpr uint32_t kScGetFrontBufferData = 4, kScGetRasterStatus = 6;   // IDirect3DSwapChain9
+constexpr uint32_t kComRelease = 2, kSurfGetDesc = 12;
+constexpr uint32_t kD3d9CheckDepthStencilMatch = 12, kD3d9CheckDeviceFormatConversion = 13;
+constexpr uint32_t kFmtD16 = 80, kFmtD32 = 71;
+constexpr uint64_t kRefreshUs = 16667;
+
+struct L11 {
+    uint32_t sc = 0, bb = 0, rt = 0, ds = 0, sys = 0, sys_x8 = 0, sys_small = 0, vb_src = 0, vb_dst = 0, buf = 0;
+    uint32_t last_line = 0;
+};
+
+// Moves the virtual clock forward to the given phase of the 60 Hz refresh (grid anchored at 0:
+// MACKY_NO_VSYNC leaves next_vsync_us at 0).
+void ToPhase(Script& s, Env& env, uint64_t phase_us) {
+    s.Host([&env, phase_us] {
+        const uint64_t now = env.e.PeekVirtualMicros() % kRefreshUs;
+        env.e.AdvanceVirtualClock((phase_us + kRefreshUs - now) % kRefreshUs);
+    });
+}
+
+// D3DRASTER_STATUS at env.out: InVBlank, ScanLine. 640x480 -> 525 lines per refresh.
+void ExpectRaster(Script& s, Env& env, const uint32_t& obj, bool swapchain, bool vblank, uint32_t line, const char* what) {
+    auto check = [&env, vblank, line, what](uint32_t hr) {
+        const uint32_t in_vb = env.U32(env.out), sl = env.U32(env.out + 4u);
+        const bool ok = hr == kOk && in_vb == (vblank ? 1u : 0u) && (vblank ? sl == 0u : (sl + 1u >= line && sl <= line + 1u));
+        if (!ok) std::cerr << "[test_d3d9_bridge] " << what << ": hr=0x" << std::hex << hr << std::dec << " InVBlank=" << in_vb
+                           << " ScanLine=" << sl << ", expected " << vblank << "/" << line << "\n";
+        assert(ok);
+    };
+    if (swapchain) s.Com(obj, kScGetRasterStatus, [&env] { return std::vector<uint32_t>{env.out}; }, check);
+    else s.Com(obj, kDevGetRasterStatus, [&env] { return std::vector<uint32_t>{0u, env.out}; }, check);
+}
+
+void ExpectScissor(Script& s, Env& env, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const char* what) {
+    s.ComOk(env.dev, kDevGetScissorRect, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env, l, t, r, b, what] {
+        const bool ok = env.U32(env.out) == l && env.U32(env.out + 4) == t && env.U32(env.out + 8) == r && env.U32(env.out + 12) == b;
+        if (!ok) std::cerr << "[test_d3d9_bridge] " << what << ": scissor " << env.U32(env.out) << "," << env.U32(env.out + 4) << ","
+                           << env.U32(env.out + 8) << "," << env.U32(env.out + 12) << "\n";
+        assert(ok);
+    });
+}
+
+void SetScissor(Script& s, Env& env, uint32_t l, uint32_t t, uint32_t r, uint32_t b) {
+    s.Host([&env, l, t, r, b] { const uint32_t rc[4] = {l, t, r, b}; env.e.WriteGuestBytes(env.vec, rc, 16); });
+    s.ComOk(env.dev, kDevSetScissorRect, [&env] { return std::vector<uint32_t>{env.vec}; });
+}
+
+void ResetDevice(Script& s, Env& env, uint32_t w, uint32_t h, uint32_t auto_ds, uint32_t ds_fmt) {
+    s.Host([&env, w, h, auto_ds, ds_fmt] {
+        const uint32_t p[14] = {w, h, 0u, 1u, 0u, 0u, 1u, 0u, 1u, auto_ds, ds_fmt, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+    });
+    s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+}
+
+uint32_t Pattern(uint32_t x, uint32_t y) { return 0x12000000u | ((x * 7u + y * 13u) & 0xFFFFFFu); }
+
+void BuildLote11bScript(Script& s, Env& env) {
+    static L11 l;
+
+    // ---- GetRasterStatus follows the virtual 60 Hz clock (device and swap chain agree).
+    s.ComOk(env.dev, kDevGetSwapChain, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] { l.sc = env.U32(env.out); assert(l.sc); });
+    ToPhase(s, env, 1000);   // 1000 / 16667 * 525 = line 31
+    ExpectRaster(s, env, env.dev, false, false, 31, "GetRasterStatus phase 1000us");
+    ToPhase(s, env, 8000);   // line 251
+    ExpectRaster(s, env, env.dev, false, false, 251, "GetRasterStatus phase 8000us");
+    ToPhase(s, env, 9000);   // line 283
+    ExpectRaster(s, env, l.sc, true, false, 283, "SwapChain::GetRasterStatus phase 9000us");
+    ToPhase(s, env, 16000);  // line 503 >= 480: vertical blank, ScanLine 0
+    ExpectRaster(s, env, env.dev, false, true, 0, "GetRasterStatus in vblank");
+    ExpectRaster(s, env, l.sc, true, true, 0, "SwapChain::GetRasterStatus in vblank");
+    ToPhase(s, env, 100);    // wrapped into the next refresh: line 3, out of vblank
+    ExpectRaster(s, env, env.dev, false, false, 3, "GetRasterStatus after the refresh");
+    // A polling loop always sees ScanLine move and InVBlank come: 2000us steps from line 3
+    // (lines 66, 129, ..., 444, then 507 = vertical blank).
+    static bool prev_vb = false, saw_vb = false;
+    for (int i = 0; i < 8; ++i) {
+        s.Host([&env] { env.e.AdvanceVirtualClock(2000); });
+        s.Com(env.dev, kDevGetRasterStatus, [&env] { return std::vector<uint32_t>{0u, env.out}; }, [&env, i](uint32_t hr) {
+            assert(hr == kOk);
+            const bool vb = env.U32(env.out) != 0u;
+            const uint32_t sl = env.U32(env.out + 4u);
+            if (i > 0 && !vb && !prev_vb) assert(sl > l.last_line); // advances inside the visible scan-out
+            if (vb) { assert(sl == 0u); saw_vb = true; }
+            prev_vb = vb;
+            l.last_line = sl;
+        });
+    }
+    s.Host([] { assert(saw_vb); });
+    s.Com(env.dev, kDevGetRasterStatus, [&env] { return std::vector<uint32_t>{1u, env.out}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); }); // iSwapChain 1
+    s.Com(env.dev, kDevGetRasterStatus, [] { return std::vector<uint32_t>{0u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+
+    // ---- SetRenderTarget(0, rt) resets the scissor rect to the whole target too.
+    s.ComOk(env.dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+    s.Host([&env] { l.bb = env.U32(env.out); assert(l.bb); });
+    s.ComOk(env.dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{200u, 100u, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { l.rt = env.U32(env.out); assert(l.rt); });
+    SetScissor(s, env, 1, 2, 3, 4);
+    s.ComOk(env.dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, l.rt}; });
+    ExpectScissor(s, env, 0, 0, 200, 100, "SetRenderTarget(0) scissor");
+    SetScissor(s, env, 5, 6, 7, 8);
+    s.ComOk(env.dev, kSetRenderTarget, [] { return std::vector<uint32_t>{1u, l.rt}; });
+    ExpectScissor(s, env, 5, 6, 7, 8, "SetRenderTarget(1) keeps the scissor");
+    s.ComOk(env.dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, l.bb}; });
+    ExpectScissor(s, env, 0, 0, 640, 480, "SetRenderTarget(0, back buffer) scissor");
+
+    // ---- Reset: viewport, scissor, render states, transforms back to defaults; auto depth-stencil
+    // created at the new size, render target 0 = back buffer again.
+    SetViewport(s, env, 7, 8, 9, 10, 0.3f, 0.6f);
+    SetScissor(s, env, 1, 1, 2, 2);
+    SetRs(s, env, kRsSrcBlend, 5u);
+    SetRs(s, env, kRsLighting, 0u);
+    SetWorld(s, env, kTsWorld, 10.0f);
+    s.ComOk(env.dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, l.rt}; });
+    ResetDevice(s, env, 800, 600, 1, kFmtD24S8);
+    ExpectViewport(s, env, 0, 0, 800, 600, 0.0f, 1.0f, "Reset viewport");
+    ExpectScissor(s, env, 0, 0, 800, 600, "Reset scissor");
+    ExpectRs(s, env, kRsSrcBlend, 2u, "Reset SRCBLEND default");
+    ExpectRs(s, env, kRsLighting, 1u, "Reset LIGHTING default");
+    ExpectRs(s, env, 7u, 1u, "Reset ZENABLE with auto depth-stencil");
+    s.ComOk(env.dev, kGetTransform, [&env] { return std::vector<uint32_t>{kTsWorld, env.out}; });
+    s.Host([&env] { for (uint32_t i = 0; i < 16; ++i) assert(env.OutF(i) == ((i % 5) == 0 ? 1.0f : 0.0f)); });
+    s.ComOk(env.dev, kDevGetRenderTarget, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] { assert(env.U32(env.out) == l.bb); });
+    s.Com(l.bb, kComRelease, {}, {});
+    s.ComOk(l.bb, kSurfGetDesc, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { assert(env.U32(env.out + 24u) == 800u && env.U32(env.out + 28u) == 600u); });
+    s.ComOk(env.dev, kGetDepthStencilSurface, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { l.ds = env.U32(env.out); assert(l.ds); });
+    s.ComOk(l.ds, kSurfGetDesc, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] {
+        assert(env.U32(env.out) == kFmtD24S8);
+        assert(env.U32(env.out + 24u) == 800u && env.U32(env.out + 28u) == 600u);
+    });
+    s.Com(l.ds, kComRelease, {}, {});
+    // Back to 640x480 without auto depth: no depth-stencil, ZENABLE FALSE.
+    ResetDevice(s, env, 640, 480, 0, 0);
+    ExpectViewport(s, env, 0, 0, 640, 480, 0.0f, 1.0f, "second Reset viewport");
+    ExpectRs(s, env, 7u, 0u, "Reset ZENABLE without auto depth-stencil");
+    s.Com(env.dev, kGetDepthStencilSurface, [&env] { return std::vector<uint32_t>{env.out}; },
+          [&env](uint32_t hr) { assert(hr == 0x88760866u && env.U32(env.out) == 0u); }); // D3DERR_NOTFOUND
+    s.Com(env.dev, kDevReset, [] { return std::vector<uint32_t>{0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+
+    // ---- GetFrontBufferData: the back buffer's pixels land in an A8R8G8B8 SYSTEMMEM surface.
+    s.ComOk(l.bb, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, 0u}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(pitch >= 640u * 4u && bits);
+        std::vector<uint32_t> row(640);
+        for (uint32_t y = 0; y < 480u; ++y) {
+            for (uint32_t x = 0; x < 640u; ++x) row[x] = Pattern(x, y);
+            env.e.WriteGuestBytes(bits + y * pitch, row.data(), 640u * 4u);
+        }
+    });
+    s.ComOk(l.bb, kSurfUnlockRect, {});
+    s.ComOk(env.dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { l.sys = env.U32(env.out); assert(l.sys); });
+    s.ComOk(env.dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { l.sys_x8 = env.U32(env.out); assert(l.sys_x8); });
+    s.ComOk(env.dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{320u, 240u, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { l.sys_small = env.U32(env.out); assert(l.sys_small); });
+    auto check_front = [&s, &env](const char* what) {
+        s.ComOk(l.sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+        s.Host([&env, what] {
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            std::vector<uint32_t> row(640);
+            for (uint32_t y = 0; y < 480u; y += 37u) {
+                env.e.ReadGuestBytes(bits + y * pitch, row.data(), 640u * 4u);
+                for (uint32_t x = 0; x < 640u; x += 13u) {
+                    const uint32_t want = Pattern(x, y) | 0xFF000000u;
+                    if (row[x] != want) std::cerr << "[test_d3d9_bridge] " << what << " (" << x << "," << y << "): 0x" << std::hex << row[x] << " want 0x" << want << std::dec << "\n";
+                    assert(row[x] == want);
+                }
+            }
+        });
+        s.ComOk(l.sys, kSurfUnlockRect, {});
+    };
+    s.ComOk(env.dev, kDevGetFrontBufferData, [] { return std::vector<uint32_t>{0u, l.sys}; });
+    check_front("Device::GetFrontBufferData");
+    s.ComOk(l.sc, kScGetFrontBufferData, [] { return std::vector<uint32_t>{l.sys}; });
+    check_front("SwapChain::GetFrontBufferData");
+    s.Com(env.dev, kDevGetFrontBufferData, [] { return std::vector<uint32_t>{0u, l.sys_x8}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kDevGetFrontBufferData, [] { return std::vector<uint32_t>{0u, l.sys_small}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kDevGetFrontBufferData, [] { return std::vector<uint32_t>{1u, l.sys}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+
+    // ---- ProcessVertices: XYZ | DIFFUSE -> XYZRHW | DIFFUSE through world * view * proj and the
+    // viewport (Reset left view / proj identity and the 640x480 viewport).
+    struct InV { float x, y, z; uint32_t c; };
+    struct OutV { float x, y, z, rhw; uint32_t c; };
+    s.ComOk(env.dev, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{3u * 16u, 0x8u, 0x42u, 1u, env.out, 0u}; });
+    s.Host([&env] { l.vb_src = env.U32(env.out); assert(l.vb_src); });
+    s.ComOk(env.dev, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{4u * 20u, 0x10u, 0x44u, 2u, env.out, 0u}; });
+    s.Host([&env] { l.vb_dst = env.U32(env.out); assert(l.vb_dst); });
+    LockWrite(s, env, l.vb_src, 0, 0, 0, [&env](uint32_t p) {
+        const InV v[3] = {{0.0f, 0.0f, 0.5f, 0xFF112233u}, {1.0f, 1.0f, 0.0f, 0xFF445566u}, {-1.0f, -1.0f, 1.0f, 0xFF778899u}};
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    s.ComOk(env.dev, kSetFVF, [] { return std::vector<uint32_t>{0x42u}; });
+    s.ComOk(env.dev, kSetStreamSource, [] { return std::vector<uint32_t>{0u, l.vb_src, 0u, 16u}; });
+    // World: x + 0.5 for the first pass.
+    s.Host([&env] {
+        float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5f, 0, 0, 1};
+        env.e.WriteGuestBytes(env.mat, m, sizeof(m));
+    });
+    s.ComOk(env.dev, kSetTransform, [&env] { return std::vector<uint32_t>{kTsWorld, env.mat}; });
+    s.ComOk(env.dev, kDevProcessVertices, [] { return std::vector<uint32_t>{0u, 1u, 3u, l.vb_dst, 0u, 0u}; });
+    s.ComOk(l.vb_dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        OutV o[4];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        auto near = [](float a, float b) { return std::fabs(a - b) < 1e-3f; };
+        // DestIndex 1: vertex 0 of the source lands in slot 1.
+        assert(near(o[1].x, 480.0f) && near(o[1].y, 240.0f) && near(o[1].z, 0.5f) && near(o[1].rhw, 1.0f) && o[1].c == 0xFF112233u);
+        assert(near(o[2].x, 800.0f) && near(o[2].y, 0.0f) && near(o[2].z, 0.0f) && o[2].c == 0xFF445566u);
+        assert(near(o[3].x, 160.0f) && near(o[3].y, 480.0f) && near(o[3].z, 1.0f) && o[3].c == 0xFF778899u);
+    });
+    s.ComOk(l.vb_dst, kBufUnlock, {});
+    // Vertex blending: XYZB1 | DIFFUSE, D3DRS_VERTEXBLEND = 1WEIGHTS, WORLD = identity,
+    // WORLDMATRIX(1) = x + 1, weight 0.5 -> x + 0.5.
+    s.ComOk(env.dev, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{20u, 0x8u, 0x46u, 1u, env.out, 0u}; });
+    s.Host([&env] { l.buf = env.U32(env.out); assert(l.buf); });
+    LockWrite(s, env, l.buf, 0, 0, 0, [&env](uint32_t p) {
+        const float v[4] = {0.0f, 0.0f, 0.25f, 0.5f};
+        const uint32_t c = 0xFFABCDEFu;
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+        env.e.WriteGuestBytes(p + 16u, &c, 4);
+    });
+    s.Host([&env] {
+        const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        env.e.WriteGuestBytes(env.mat, id, sizeof(id));
+    });
+    s.ComOk(env.dev, kSetTransform, [&env] { return std::vector<uint32_t>{kTsWorld, env.mat}; });
+    s.Host([&env] {
+        const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1};
+        env.e.WriteGuestBytes(env.mat, m, sizeof(m));
+    });
+    s.ComOk(env.dev, kSetTransform, [&env] { return std::vector<uint32_t>{kTsWorld + 1u, env.mat}; });
+    SetRs(s, env, 151u, 1u); // D3DRS_VERTEXBLEND = D3DVBF_1WEIGHTS
+    s.ComOk(env.dev, kSetFVF, [] { return std::vector<uint32_t>{0x46u}; });
+    s.ComOk(env.dev, kSetStreamSource, [] { return std::vector<uint32_t>{0u, l.buf, 0u, 20u}; });
+    s.ComOk(env.dev, kDevProcessVertices, [] { return std::vector<uint32_t>{0u, 0u, 1u, l.vb_dst, 0u, 0u}; });
+    s.ComOk(l.vb_dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 20u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        OutV o;
+        env.e.ReadGuestBytes(env.U32(env.out), &o, sizeof(o));
+        assert(std::fabs(o.x - 480.0f) < 1e-3f && std::fabs(o.y - 240.0f) < 1e-3f && std::fabs(o.z - 0.25f) < 1e-3f);
+        assert(o.c == 0xFFABCDEFu);
+    });
+    s.ComOk(l.vb_dst, kBufUnlock, {});
+    SetRs(s, env, 151u, 0u);
+    // Destination without XYZRHW: D3DERR_INVALIDCALL.
+    s.Com(env.dev, kDevProcessVertices, [] { return std::vector<uint32_t>{0u, 0u, 1u, l.vb_src, 0u, 0u}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); });
+
+    // ---- CheckDepthStencilMatch / CheckDeviceFormatConversion validate the formats.
+    auto dsm = [&s, &env](uint32_t adapter, uint32_t rt, uint32_t ds, uint32_t want) {
+        s.Com(env.d3d9, kD3d9CheckDepthStencilMatch, [adapter, rt, ds] { return std::vector<uint32_t>{adapter, 1u, kFmtX8R8G8B8, rt, ds}; },
+              [rt, ds, want](uint32_t hr) {
+                  if (hr != want) std::cerr << "[test_d3d9_bridge] CheckDepthStencilMatch(rt " << rt << ", ds " << ds << ") = 0x" << std::hex << hr << std::dec << "\n";
+                  assert(hr == want);
+              });
+    };
+    dsm(0, kFmtA8R8G8B8, kFmtD24S8, kOk);
+    dsm(0, kFmtX8R8G8B8, kFmtD24S8, kOk);
+    dsm(0, kFmtX8R8G8B8, kFmtD16, kOk);
+    dsm(0, kFmtA8R8G8B8, kFmtD32, kOk);
+    dsm(0, kFmtA16B16G16R16F, kFmtD24S8, kOk);
+    dsm(0, kFmtR16F, kFmtD16, kOk);
+    dsm(0, kFmtX8R8G8B8, kFmtA8R8G8B8, kNotAvailable);  // colour format as depth-stencil
+    dsm(0, kFmtD24S8, kFmtD24S8, kNotAvailable);        // depth format as render target
+    dsm(0, kFmtDxt1, kFmtD24S8, kNotAvailable);
+    dsm(0, kFmtA8R8G8B8, kFmtIntz, kNotAvailable);
+    dsm(1, kFmtA8R8G8B8, kFmtD24S8, kInvalidCall);      // no second adapter
+    auto conv = [&s, &env](uint32_t src, uint32_t dst, uint32_t want) {
+        s.Com(env.d3d9, kD3d9CheckDeviceFormatConversion, [src, dst] { return std::vector<uint32_t>{0u, 1u, src, dst}; },
+              [src, dst, want](uint32_t hr) {
+                  if (hr != want) std::cerr << "[test_d3d9_bridge] CheckDeviceFormatConversion(" << src << " -> " << dst << ") = 0x" << std::hex << hr << std::dec << "\n";
+                  assert(hr == want);
+              });
+    };
+    conv(kFmtX8R8G8B8, kFmtA8R8G8B8, kOk);
+    conv(kFmtA8R8G8B8, kFmtX8R8G8B8, kOk);
+    conv(kFmtX8R8G8B8, kFmtX8R8G8B8, kOk);
+    conv(kFmtA16B16G16R16F, kFmtA16B16G16R16F, kOk);
+    conv(kFmtDxt1, kFmtX8R8G8B8, kNotAvailable);
+    conv(kFmtX8R8G8B8, kFmtDxt1, kNotAvailable);
+    conv(kFmtR16F, kFmtA8R8G8B8, kNotAvailable);
+    s.Host([] { std::cout << "[test_d3d9_bridge] Lote 11-B: GetRasterStatus, scissor reset, Reset, GetFrontBufferData, ProcessVertices, CheckDepthStencilMatch OK.\n"; });
+}
+
+// GetFrontBufferData on the Metal device: a GPU clear, Present, then the pixels read back from the GPU.
+void BuildLote11bGpuScript(Script& s, Env& env) {
+    static uint32_t sys = 0;
+    s.ComOk(env.dev_gpu, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF336699u, FloatBits(1.0f), 0u}; });
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.ComOk(env.dev_gpu, kDevGetFrontBufferData, [] { return std::vector<uint32_t>{0u, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        for (uint32_t y : {0u, 240u, 479u})
+            for (uint32_t x : {0u, 320u, 639u}) {
+                uint32_t px = 0;
+                env.e.ReadGuestBytes(bits + y * pitch + x * 4u, &px, 4);
+                if (px != 0xFF336699u) std::cerr << "[test_d3d9_bridge] GPU GetFrontBufferData (" << x << "," << y << "): 0x" << std::hex << px << std::dec << "\n";
+                assert(px == 0xFF336699u);
+            }
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] { std::cout << "[test_d3d9_bridge] GetFrontBufferData reads the GPU-drawn back buffer OK.\n"; });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -2365,6 +2690,8 @@ int main(int argc, char** argv) {
     StderrCapture capture;
     std::string gpu_log;
     BuildStencilScript(script, env, gpu_ok, capture, gpu_log);
+    BuildLote11bScript(script, env);
+    if (gpu_ok) BuildLote11bGpuScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";
