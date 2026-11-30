@@ -26,6 +26,7 @@ Una fila por problema ya resuelto que le puede pasar a otro port. Busca aquí el
 | El texto queda corrido o mal espaciado frente al original | La métrica de la fuente bitmap no se aplicaba como en el ejecutable | Copiar del ejecutable el desplazamiento y el avance de cada glifo | sims1-mac `c625f46` |
 | Una textura sale vacía | El stream se cerraba antes de crear la textura | Mantener el stream abierto hasta crear la textura | sims1-mac `0c17423` |
 | Al abrir la app aparece por un instante el logo del framework | MonoGame busca `Icon.bmp` como recurso y, si falta, usa el suyo | Incluir el ícono del juego como ese recurso | sims1-mac `52a36a6` |
+| Crash al registrar `CAMetalLayer.residencySet` en una `MTL4CommandQueue` | `CAMetalLayer.residencySet` devuelve `nil` hasta que `layer.device` está asignado | Asignar `layer.device = device` antes de leer y agregar `layer.residencySet` a la cola | macky-core (2026-11-30, `metal_backend.mm`) |
 
 ## Arranque, sonido y estabilidad
 

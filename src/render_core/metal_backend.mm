@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -219,6 +221,14 @@ constexpr size_t kRingFreeMax = 16; // blocks kept for reuse (64 MB); more are r
 
 class GpuRingBuffer {
 public:
+    // Metal 4 only: blocks enter the residency set when created and leave it when released.
+    using BufferHook = std::function<void(id<MTLBuffer>)>;
+    void SetResidencyHooks(BufferHook on_new, BufferHook on_drop) {
+        on_new_ = std::move(on_new);
+        std::lock_guard<std::mutex> lock(shared_->mu);
+        shared_->on_drop = std::move(on_drop);
+    }
+
     void Reset(id<MTLDevice> device) {
         device_ = device;
         in_use_.clear();
@@ -236,6 +246,7 @@ public:
             // Larger than a block (a full-target WriteRenderTarget): its own buffer, not recycled.
             id<MTLBuffer> big = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
             if (!big) return nullptr;
+            if (on_new_) on_new_(big);
             in_use_.push_back(big);
             *out = big;
             *offset = 0;
@@ -250,7 +261,10 @@ public:
                     shared_->free.pop_back();
                 }
             }
-            if (!block_) block_ = [device_ newBufferWithLength:kRingBlockBytes options:MTLResourceStorageModeShared];
+            if (!block_) {
+                block_ = [device_ newBufferWithLength:kRingBlockBytes options:MTLResourceStorageModeShared];
+                if (block_ && on_new_) on_new_(block_);
+            }
             if (!block_) return nullptr;
             in_use_.push_back(block_);
             used_ = 0;
@@ -264,25 +278,39 @@ public:
 
     // The blocks used so far belong to `cmd`: recycled when it completes.
     void Retire(id<MTLCommandBuffer> cmd) {
-        if (in_use_.empty()) return;
+        std::function<void()> recycle = Detach();
+        if (!recycle) return;
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+            recycle();
+        }];
+    }
+
+    // The blocks used so far, detached from the ring: the returned function recycles them and
+    // must run only once the GPU is done with them (empty = nothing was used). Metal 4 runs it
+    // when the timeline event passes the command buffer's value.
+    std::function<void()> Detach() {
+        if (in_use_.empty()) return {};
         std::shared_ptr<Shared> shared = shared_;
         std::vector<id<MTLBuffer>> used;
         used.swap(in_use_);
         block_ = nil;
         used_ = 0;
-        [cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+        return [shared, used]() {
             std::lock_guard<std::mutex> lock(shared->mu);
             for (id<MTLBuffer> b : used) {
                 if (b.length == kRingBlockBytes && shared->free.size() < kRingFreeMax) shared->free.push_back(b);
+                else if (shared->on_drop) shared->on_drop(b);
             }
-        }];
+        };
     }
 
 private:
     struct Shared {
         std::mutex mu;
         std::vector<id<MTLBuffer>> free;
+        BufferHook on_drop;
     };
+    BufferHook on_new_;
     id<MTLDevice> device_ = nil;
     std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();
     std::vector<id<MTLBuffer>> in_use_;
@@ -351,7 +379,52 @@ MTLCompileOptions* NewMslCompileOptions() {
     return opts;
 }
 
+// ---- Metal 4 path (macOS 26+; MACKY_GPU_LEGACY=1 keeps the Metal 3 path below untouched).
+// Same pattern as render_core/gpu/gpu_metal4.mm (docs/dxmt-metal4-estudio.md, step 6):
+// - One MTL4CommandQueue and kAllocators MTL4CommandAllocators; each command buffer takes the
+//   next allocator, reset once the command buffer that used it last has completed.
+// - One MTLSharedEvent as the only timeline: command buffer serial N signals value N. It replaces
+//   addCompletedHandler / waitUntilCompleted: ring blocks, visibility blocks and released
+//   resources are recycled from `on_complete` once the event passes their serial.
+// - One MTLResidencySet on the queue: every buffer, texture, render target, depth-stencil, ring
+//   and visibility block enters when created and leaves after the GPU is done with it (Metal 4
+//   command buffers neither make resources resident nor retain them). The present layer's
+//   residencySet joins the queue when the layer is attached.
+// - MTL4ArgumentTable per stage (vertex, fragment), snapshotted by every draw. Static vertex
+//   strides (the pipeline's MTLVertexDescriptor), so the vertex table has no attribute strides.
+// - Metal 4 does not track hazards: every encoder opens with a conservative queue barrier (all
+//   earlier work -> this encoder's stages). Blits are MTL4ComputeCommandEncoder copies.
+// The file is built without -mmacosx-version-min=26.0: every Metal 4 symbol stays behind
+// API_AVAILABLE / @available, and `use_metal4` is only set once @available passed.
+struct API_AVAILABLE(macos(26.0)) Metal4State {
+    static constexpr uint32_t kAllocators = 3;
+    static constexpr MTLStages kAllWork = MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit;
+    id<MTL4CommandQueue> queue = nil;
+    id<MTL4CommandAllocator> allocators[kAllocators] = {nil, nil, nil};
+    uint64_t allocator_serial[kAllocators] = {}; // last command buffer recorded with each allocator
+    uint32_t slot = 0;
+    id<MTL4CommandBuffer> cb = nil;               // open command buffer (serial = Impl::cmd_serial)
+    id<MTL4RenderCommandEncoder> render = nil;    // open render pass
+    id<MTL4ArgumentTable> vtable = nil, ftable = nil;
+    id<MTLSharedEvent> event = nil;
+    id<MTLResidencySet> residency = nil;
+    bool residency_dirty = false;
+    MTL4CommitOptions* commit_options = nil;      // logs GPU errors of every commit
+    id<CAMetalDrawable> drawable = nil;           // presented by the next Commit
+    CAMetalLayer* resident_layer = nil;           // layer whose residencySet is on the queue
+    std::deque<std::pair<uint64_t, std::function<void()>>> on_complete; // serial -> run once done
+};
+
+// `MACKY_IF_M4(impl) { ... }`: runs the block only on the Metal 4 path (the @available is for
+// the compiler; use_metal4 already implies it). Never followed by `else`.
+#define MACKY_IF_M4(impl) if ((impl).use_metal4) if (@available(macOS 26.0, *))
+
 struct MetalBackend::Impl {
+    // Metal 4 (Metal4State, opaque here so this struct needs no availability annotation).
+    bool use_metal4 = false;
+    void* m4 = nullptr;
+    API_AVAILABLE(macos(26.0)) Metal4State& M4() const { return *static_cast<Metal4State*>(m4); }
+
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> command_queue = nil;
     id<MTLRenderPipelineState> pipeline = nil;
@@ -578,7 +651,297 @@ struct MetalBackend::Impl {
 
     uint64_t NewHandle() { return next_tex_id++; }
 
+    // ---- Metal 4 helpers ------------------------------------------------------------------
+
+    // A new allocation joins the residency set (Metal 4; no-op on Metal 3).
+    void Track(id<MTLAllocation> a) {
+        if (!a) return;
+        MACKY_IF_M4(*this) {
+            [M4().residency addAllocation:a];
+            M4().residency_dirty = true;
+        }
+    }
+
+    // `r` left the backend's tables. Metal 4 command buffers do not retain resources: keep it
+    // alive (and resident when `resident`) until every command buffer recorded so far completed.
+    // Metal 3: nothing to do (the command buffers retain what they use).
+    void Retire(id<MTLResource> r, bool resident = true) {
+        if (!r) return;
+        MACKY_IF_M4(*this) {
+            OnComplete(CurrentSerial(), [this, r, resident]() {
+                if (!resident) return;
+                MACKY_IF_M4(*this) {
+                    [M4().residency removeAllocation:r];
+                    M4().residency_dirty = true;
+                }
+            });
+        }
+    }
+
+    // Metal 4: `fn` runs on this thread once the timeline passed `serial` (ProcessCompleted).
+    void OnComplete(uint64_t serial, std::function<void()> fn) {
+        MACKY_IF_M4(*this) {
+            M4().on_complete.emplace_back(serial, std::move(fn));
+        }
+    }
+
+    // Metal 4: latest serial the GPU finished (the event's value) into `completed`.
+    void RefreshCompleted() {
+        MACKY_IF_M4(*this) {
+            const uint64_t v = M4().event.signaledValue;
+            uint64_t prev = completed->load();
+            while (prev < v && !completed->compare_exchange_weak(prev, v)) {}
+        }
+    }
+
+    // Metal 4: runs the completion work of every finished command buffer (the job of the Metal 3
+    // completed handlers).
+    void ProcessCompleted() {
+        MACKY_IF_M4(*this) {
+            RefreshCompleted();
+            const uint64_t done = completed->load();
+            auto& q = M4().on_complete;
+            while (!q.empty() && q.front().first <= done) {
+                std::function<void()> fn = std::move(q.front().second);
+                q.pop_front();
+                fn();
+            }
+        }
+    }
+
+    // Metal 4: blocks until the timeline reaches `serial`.
+    void WaitSerial(uint64_t serial) {
+        MACKY_IF_M4(*this) {
+            while (![M4().event waitUntilSignaledValue:serial timeoutMS:5000]) {
+                std::cerr << "[macky-core] Metal 4: still waiting for command buffer " << serial << " (completed "
+                          << M4().event.signaledValue << ")\n";
+            }
+            ProcessCompleted();
+        }
+    }
+
+    API_AVAILABLE(macos(26.0)) void M4Barrier(id<MTL4CommandEncoder> enc, MTLStages before) {
+        // Conservative: everything submitted before waits for this encoder's stages.
+        [enc barrierAfterQueueStages:Metal4State::kAllWork beforeStages:before visibilityOptions:MTL4VisibilityOptionDevice];
+    }
+
+    // Copy encoder (Metal 4 merged blit into compute) on the open command buffer.
+    API_AVAILABLE(macos(26.0)) id<MTL4ComputeCommandEncoder> M4CopyEncoder() {
+        EndOffscreenEncoder();
+        EnsureCommands();
+        id<MTL4ComputeCommandEncoder> enc = [M4().cb computeCommandEncoder];
+        M4Barrier(enc, MTLStageBlit);
+        return enc;
+    }
+
+    // Render encoder for `pass` on the open command buffer, argument tables bound.
+    API_AVAILABLE(macos(26.0)) id<MTL4RenderCommandEncoder> M4RenderEncoder(MTL4RenderPassDescriptor* pass) {
+        EnsureCommands();
+        id<MTL4RenderCommandEncoder> enc = [M4().cb renderCommandEncoderWithDescriptor:pass];
+        if (!enc) return nil;
+        M4Barrier(enc, MTLStageVertex | MTLStageFragment);
+        [enc setArgumentTable:M4().vtable atStages:MTLRenderStageVertex];
+        [enc setArgumentTable:M4().ftable atStages:MTLRenderStageFragment];
+        return enc;
+    }
+
+    // Metal 4 queue, allocators, timeline, residency set and argument tables. false = use Metal 3.
+    API_AVAILABLE(macos(26.0)) bool InitMetal4() {
+        if (![device supportsFamily:MTLGPUFamilyMetal4]) {
+            std::cerr << "[macky-core] GPU " << device.name.UTF8String << " lacks MTLGPUFamilyMetal4\n";
+            return false;
+        }
+        auto state = std::make_unique<Metal4State>();
+        Metal4State& s = *state;
+        NSError* err = nil;
+        MTL4CommandQueueDescriptor* qd = [[MTL4CommandQueueDescriptor alloc] init];
+        qd.label = @"macky.d3d9.queue";
+        s.queue = [device newMTL4CommandQueueWithDescriptor:qd error:&err];
+        if (!s.queue) {
+            std::cerr << "[macky-core] newMTL4CommandQueue failed: " << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
+            return false;
+        }
+        for (auto& a : s.allocators) {
+            a = [device newCommandAllocator];
+            if (!a) return false;
+        }
+        s.event = [device newSharedEvent];
+        if (!s.event) return false;
+        s.event.signaledValue = 0; // serials start at 1
+        s.event.label = @"macky.d3d9.timeline";
+        MTLResidencySetDescriptor* rd = [[MTLResidencySetDescriptor alloc] init];
+        rd.label = @"macky.d3d9.residency";
+        rd.initialCapacity = 256;
+        s.residency = [device newResidencySetWithDescriptor:rd error:&err];
+        if (!s.residency) {
+            std::cerr << "[macky-core] newResidencySet failed: " << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
+            return false;
+        }
+        [s.queue addResidencySet:s.residency];
+        MTL4ArgumentTableDescriptor* ad = [[MTL4ArgumentTableDescriptor alloc] init];
+        ad.maxBufferBindCount = 31;          // vertex: streams 0..15, constants 16..18, FF 20..21
+        ad.maxTextureBindCount = kGpuMaxSamplers;
+        ad.maxSamplerStateBindCount = kGpuMaxSamplers;
+        ad.initializeBindings = YES;
+        ad.supportAttributeStrides = NO;     // strides are static, in each pipeline's vertex descriptor
+        ad.label = @"macky.d3d9.vtable";
+        s.vtable = [device newArgumentTableWithDescriptor:ad error:&err];
+        ad.label = @"macky.d3d9.ftable";
+        s.ftable = [device newArgumentTableWithDescriptor:ad error:&err];
+        if (!s.vtable || !s.ftable) {
+            std::cerr << "[macky-core] newArgumentTable failed: " << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
+            return false;
+        }
+        s.commit_options = [[MTL4CommitOptions alloc] init];
+        [s.commit_options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+            if (feedback.error) {
+                std::cerr << "[macky-core] Metal 4 command buffer failed: " << feedback.error.localizedDescription.UTF8String << "\n";
+            }
+        }];
+        m4 = state.release();
+        use_metal4 = true;
+        // Ring blocks: resident while they exist (released ones leave from on_complete).
+        ring.SetResidencyHooks([this](id<MTLBuffer> b) { Track(b); },
+                               [this](id<MTLBuffer> b) {
+                                   MACKY_IF_M4(*this) {
+                                       [M4().residency removeAllocation:b];
+                                       M4().residency_dirty = true;
+                                   }
+                               });
+        return true;
+    }
+
+    // Waits for the GPU, runs the pending completion work and frees the Metal 4 state.
+    void ShutdownMetal4() {
+        MACKY_IF_M4(*this) {
+            Commit(true);
+            if (next_serial > 1) WaitSerial(next_serial - 1u);
+            ProcessCompleted();
+            Metal4State* s = &M4();
+            if (s->resident_layer) [s->queue removeResidencySet:s->resident_layer.residencySet];
+            [s->queue removeResidencySet:s->residency];
+            ring.SetResidencyHooks({}, {});
+            use_metal4 = false;
+            delete s;
+            m4 = nullptr;
+        }
+    }
+
+    // ---- Open render pass: one encoder API for both paths (Metal 3 calls forwarded 1:1).
+    bool HasPass() const {
+        MACKY_IF_M4(*this) { return M4().render != nil; }
+        return off_encoder != nil;
+    }
+    void EncPipeline(id<MTLRenderPipelineState> p) {
+        MACKY_IF_M4(*this) { [M4().render setRenderPipelineState:p]; return; }
+        [off_encoder setRenderPipelineState:p];
+    }
+    void EncDepthStencil(id<MTLDepthStencilState> st) {
+        MACKY_IF_M4(*this) { [M4().render setDepthStencilState:st]; return; }
+        [off_encoder setDepthStencilState:st];
+    }
+    void EncStencilRef(uint32_t v) {
+        MACKY_IF_M4(*this) { [M4().render setStencilReferenceValue:v]; return; }
+        [off_encoder setStencilReferenceValue:v];
+    }
+    void EncWinding(MTLWinding w) {
+        MACKY_IF_M4(*this) { [M4().render setFrontFacingWinding:w]; return; }
+        [off_encoder setFrontFacingWinding:w];
+    }
+    void EncCull(MTLCullMode c) {
+        MACKY_IF_M4(*this) { [M4().render setCullMode:c]; return; }
+        [off_encoder setCullMode:c];
+    }
+    void EncViewport(MTLViewport v) {
+        MACKY_IF_M4(*this) { [M4().render setViewport:v]; return; }
+        [off_encoder setViewport:v];
+    }
+    void EncScissor(MTLScissorRect r) {
+        MACKY_IF_M4(*this) { [M4().render setScissorRect:r]; return; }
+        [off_encoder setScissorRect:r];
+    }
+    void EncBlendColor(float r, float g, float b, float a) {
+        MACKY_IF_M4(*this) { [M4().render setBlendColorRed:r green:g blue:b alpha:a]; return; }
+        [off_encoder setBlendColorRed:r green:g blue:b alpha:a];
+    }
+    void EncVisibility(MTLVisibilityResultMode mode, NSUInteger offset) {
+        MACKY_IF_M4(*this) { [M4().render setVisibilityResultMode:mode offset:offset]; return; }
+        [off_encoder setVisibilityResultMode:mode offset:offset];
+    }
+    void EncVertexBuffer(id<MTLBuffer> b, NSUInteger offset, uint32_t index) {
+        MACKY_IF_M4(*this) { [M4().vtable setAddress:b.gpuAddress + offset atIndex:index]; return; }
+        [off_encoder setVertexBuffer:b offset:offset atIndex:index];
+    }
+    void EncFragmentBuffer(id<MTLBuffer> b, NSUInteger offset, uint32_t index) {
+        MACKY_IF_M4(*this) { [M4().ftable setAddress:b.gpuAddress + offset atIndex:index]; return; }
+        [off_encoder setFragmentBuffer:b offset:offset atIndex:index];
+    }
+    // set*Bytes does not exist in Metal 4: the bytes go to ring memory of the open command buffer.
+    bool EncVertexBytes(const void* p, size_t len, uint32_t index) {
+        MACKY_IF_M4(*this) {
+            id<MTLBuffer> b = nil;
+            NSUInteger off = 0;
+            if (!Transient(p, len, &b, &off)) return false;
+            [M4().vtable setAddress:b.gpuAddress + off atIndex:index];
+            return true;
+        }
+        [off_encoder setVertexBytes:p length:len atIndex:index];
+        return true;
+    }
+    bool EncFragmentBytes(const void* p, size_t len, uint32_t index) {
+        MACKY_IF_M4(*this) {
+            id<MTLBuffer> b = nil;
+            NSUInteger off = 0;
+            if (!Transient(p, len, &b, &off)) return false;
+            [M4().ftable setAddress:b.gpuAddress + off atIndex:index];
+            return true;
+        }
+        [off_encoder setFragmentBytes:p length:len atIndex:index];
+        return true;
+    }
+    void EncFragmentTexture(id<MTLTexture> t, uint32_t index) {
+        MACKY_IF_M4(*this) { [M4().ftable setTexture:t.gpuResourceID atIndex:index]; return; }
+        [off_encoder setFragmentTexture:t atIndex:index];
+    }
+    void EncFragmentSampler(id<MTLSamplerState> st, uint32_t index) {
+        MACKY_IF_M4(*this) { [M4().ftable setSamplerState:st.gpuResourceID atIndex:index]; return; }
+        [off_encoder setFragmentSamplerState:st atIndex:index];
+    }
+    void EncDraw(MTLPrimitiveType prim, NSUInteger start, NSUInteger count) {
+        MACKY_IF_M4(*this) { [M4().render drawPrimitives:prim vertexStart:start vertexCount:count]; return; }
+        [off_encoder drawPrimitives:prim vertexStart:start vertexCount:count];
+    }
+    void EncDrawIndexed(MTLPrimitiveType prim, NSUInteger count, MTLIndexType type, id<MTLBuffer> ib, NSUInteger offset,
+                        NSInteger base_vertex) {
+        MACKY_IF_M4(*this) {
+            const NSUInteger isz = type == MTLIndexTypeUInt32 ? 4u : 2u;
+            [M4().render drawIndexedPrimitives:prim
+                                    indexCount:count
+                                     indexType:type
+                                   indexBuffer:ib.gpuAddress + offset
+                             indexBufferLength:count * isz
+                                 instanceCount:1
+                                    baseVertex:base_vertex
+                                  baseInstance:0];
+            return;
+        }
+        [off_encoder drawIndexedPrimitives:prim
+                                indexCount:count
+                                 indexType:type
+                               indexBuffer:ib
+                         indexBufferOffset:offset
+                             instanceCount:1
+                                baseVertex:base_vertex
+                              baseInstance:0];
+    }
+
     void EndOffscreenEncoder() {
+        MACKY_IF_M4(*this) {
+            if (M4().render) {
+                [M4().render endEncoding];
+                M4().render = nil;
+            }
+        }
         if (off_encoder) {
             [off_encoder endEncoding];
             off_encoder = nil;
@@ -600,7 +963,7 @@ struct MetalBackend::Impl {
 
     // Starts counting the active occlusion query in the open encoder (a fresh slot).
     void StartCounting() {
-        if (!off_encoder || !active_occlusion || counting) return;
+        if (!HasPass() || !active_occlusion || counting) return;
         auto it = queries.find(active_occlusion);
         if (it == queries.end()) return;
         if (!pass_has_vis) {
@@ -617,13 +980,13 @@ struct MetalBackend::Impl {
         std::memset(static_cast<uint8_t*>(vis_block.contents) + off, 0, 8);
         it->second.state->pending.fetch_add(1);
         vis_slots.emplace_back(it->second.state, off);
-        [off_encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:off];
+        EncVisibility(MTLVisibilityResultModeCounting, off);
         counting = true;
     }
 
     void StopCounting() {
-        if (!off_encoder || !counting) return;
-        [off_encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        if (!HasPass() || !counting) return;
+        EncVisibility(MTLVisibilityResultModeDisabled, 0);
         counting = false;
     }
 
@@ -636,7 +999,9 @@ struct MetalBackend::Impl {
                 return b;
             }
         }
-        return [device newBufferWithLength:kVisSlots * 8u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b = [device newBufferWithLength:kVisSlots * 8u options:MTLResourceStorageModeShared];
+        Track(b);
+        return b;
     }
 
     // Clear pipeline for colour format `fmt` (built once per format; the colour-less one is used
@@ -659,11 +1024,32 @@ struct MetalBackend::Impl {
         return p;
     }
 
-    id<MTLCommandBuffer> OffscreenCommands() {
+    // Opens the offscreen command buffer if none is open (serial = cmd_serial).
+    void EnsureCommands() {
+        MACKY_IF_M4(*this) {
+            Metal4State& s = M4();
+            if (s.cb) return;
+            // Next allocator, once the command buffer that last used it completed (at most
+            // kAllocators command buffers in flight).
+            s.slot = (s.slot + 1u) % Metal4State::kAllocators;
+            if (s.allocator_serial[s.slot]) WaitSerial(s.allocator_serial[s.slot]);
+            [s.allocators[s.slot] reset];
+            ProcessCompleted();
+            s.cb = [device newCommandBuffer];
+            [s.cb beginCommandBufferWithAllocator:s.allocators[s.slot]];
+            cmd_serial = next_serial++;
+            s.allocator_serial[s.slot] = cmd_serial;
+            return;
+        }
         if (!off_cmd) {
             off_cmd = [command_queue commandBuffer];
             cmd_serial = next_serial++;
         }
+    }
+
+    // Metal 3 path only.
+    id<MTLCommandBuffer> OffscreenCommands() {
+        EnsureCommands();
         return off_cmd;
     }
 
@@ -671,14 +1057,16 @@ struct MetalBackend::Impl {
         if (handle) last_use[handle] = cmd_serial;
     }
 
-    bool Busy(uint64_t handle) const {
+    bool Busy(uint64_t handle) {
         auto it = last_use.find(handle);
-        return it != last_use.end() && it->second > completed->load();
+        if (it == last_use.end() || it->second <= completed->load()) return false;
+        RefreshCompleted(); // Metal 4: `completed` follows the event, read it again before renaming
+        return it->second > completed->load();
     }
 
     // Ring memory owned by the open command buffer (recycled when it completes).
     void* Upload(size_t bytes, id<MTLBuffer>* out, NSUInteger* offset) {
-        OffscreenCommands();
+        EnsureCommands();
         return ring.Allocate(bytes, out, offset);
     }
 
@@ -693,6 +1081,10 @@ struct MetalBackend::Impl {
 
     // Ends the open pass and submits the offscreen command buffer (optionally waiting).
     void Commit(bool wait) {
+        MACKY_IF_M4(*this) {
+            CommitMetal4(wait);
+            return;
+        }
         EndOffscreenEncoder();
         if (!off_cmd) return;
         const uint64_t serial = cmd_serial;
@@ -736,6 +1128,61 @@ struct MetalBackend::Impl {
         cmd_serial = 0;
     }
 
+    // Commit on Metal 4: the ring / visibility completion work runs from on_complete, the command
+    // buffer signals its serial on the timeline event, a pending drawable is presented.
+    API_AVAILABLE(macos(26.0)) void CommitMetal4(bool wait) {
+        Metal4State& s = M4();
+        EndOffscreenEncoder();
+        if (!s.cb) return;
+        const uint64_t serial = cmd_serial;
+        if (std::function<void()> recycle = ring.Detach()) OnComplete(serial, std::move(recycle));
+        if (vis_block) {
+            // Before `completed` reaches the serial a query may read pending != 0: it waits for it.
+            id<MTLBuffer> block = vis_block;
+            std::vector<std::pair<std::shared_ptr<QueryState>, NSUInteger>> slots;
+            slots.swap(vis_slots);
+            std::shared_ptr<VisShared> vs = vis_shared;
+            OnComplete(serial, [this, block, slots, vs]() {
+                const uint8_t* base = static_cast<const uint8_t*>(block.contents);
+                for (const auto& sl : slots) {
+                    uint64_t n = 0;
+                    std::memcpy(&n, base + sl.second, 8);
+                    sl.first->samples.fetch_add(n);
+                    sl.first->pending.fetch_sub(1);
+                }
+                std::lock_guard<std::mutex> lock(vs->mu);
+                if (vs->free.size() < 8) {
+                    vs->free.push_back(block);
+                } else {
+                    MACKY_IF_M4(*this) {
+                        [M4().residency removeAllocation:block];
+                        M4().residency_dirty = true;
+                    }
+                }
+            });
+            vis_block = nil;
+            vis_used = 0;
+        }
+        [s.cb endCommandBuffer];
+        if (s.residency_dirty) {
+            [s.residency commit];
+            s.residency_dirty = false;
+        }
+        id<MTL4CommandBuffer> bufs[1] = {s.cb};
+        id<CAMetalDrawable> drawable = s.drawable;
+        s.drawable = nil;
+        if (drawable) [s.queue waitForDrawable:drawable];
+        [s.queue commit:bufs count:1 options:s.commit_options];
+        if (drawable) {
+            [s.queue signalDrawable:drawable];
+            [drawable present];
+        }
+        [s.queue signalEvent:s.event value:serial];
+        s.cb = nil;
+        cmd_serial = 0;
+        if (wait) WaitSerial(serial);
+    }
+
     uint64_t NewDepthStencil(uint32_t width, uint32_t height) {
         if (!device || width == 0 || height == 0) return 0;
         MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
@@ -747,6 +1194,7 @@ struct MetalBackend::Impl {
         GpuDepthStencil ds;
         ds.texture = [device newTextureWithDescriptor:dd];
         if (!ds.texture) return 0;
+        Track(ds.texture);
         ds.width = width;
         ds.height = height;
         const uint64_t handle = NewHandle();
@@ -763,7 +1211,9 @@ struct MetalBackend::Impl {
         return h;
     }
 
-    static void AttachDepthStencil(MTLRenderPassDescriptor* pass, GpuDepthStencil& ds) {
+    // MTLRenderPassDescriptor (Metal 3) or MTL4RenderPassDescriptor: same attachment classes.
+    template <typename PassDescriptor>
+    static void AttachDepthStencil(PassDescriptor* pass, GpuDepthStencil& ds) {
         pass.depthAttachment.texture = ds.texture;
         pass.depthAttachment.loadAction = ds.clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
         pass.depthAttachment.clearDepth = ds.clear_z;
@@ -775,34 +1225,49 @@ struct MetalBackend::Impl {
         ds.clear_depth = ds.clear_stencil = false;
     }
 
-    // Render pass on `handle` with depth-stencil `ds` (0 = the target's own).
-    id<MTLRenderCommandEncoder> BeginPass(uint64_t handle, uint64_t ds = 0) {
+    // Render pass on `handle` with depth-stencil `ds` (0 = the target's own). false = no pass.
+    bool BeginPass(uint64_t handle, uint64_t ds = 0) {
         const uint64_t set[kGpuMaxRenderTargets] = {handle, 0, 0, 0};
         return BeginPass(set, ds);
     }
 
     // Render pass on colour targets `handles` (MRT: [0] required, 0 = attachment unused; all the
     // size of [0]) with depth-stencil `ds` (0 = [0]'s own), reusing the open one unless it uses
-    // other attachments or a load-action clear is pending.
-    id<MTLRenderCommandEncoder> BeginPass(const uint64_t (&handles)[kGpuMaxRenderTargets], uint64_t ds) {
+    // other attachments or a load-action clear is pending. The pass is reached through Enc*.
+    bool BeginPass(const uint64_t (&handles)[kGpuMaxRenderTargets], uint64_t ds) {
         GpuRenderTarget* rts[kGpuMaxRenderTargets] = {};
         bool pending = false;
         for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
-            if (!handles[i]) { if (i == 0) return nil; continue; }
+            if (!handles[i]) { if (i == 0) return false; continue; }
             auto it = targets.find(handles[i]);
-            if (it == targets.end()) return nil;
+            if (it == targets.end()) return false;
             rts[i] = &it->second;
             pending |= rts[i]->clear_color;
         }
         GpuRenderTarget& rt = *rts[0];
         const uint64_t dsh = PassDepthStencil(rt, ds);
-        if (!dsh) return nil;
+        if (!dsh) return false;
         GpuDepthStencil& dst = depth_stencils[dsh];
-        bool same = off_encoder && off_ds == dsh && !pending && !dst.clear_depth && !dst.clear_stencil;
+        bool same = HasPass() && off_ds == dsh && !pending && !dst.clear_depth && !dst.clear_stencil;
         for (uint32_t i = 0; same && i < kGpuMaxRenderTargets; ++i) same = off_targets[i] == handles[i];
-        if (same) return off_encoder;
+        if (same) return true;
         EndOffscreenEncoder();
+        MACKY_IF_M4(*this) {
+            MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
+            FillPass(pass, rts, rt, dst);
+            if (!M4BeginPass(pass)) return false;
+            FinishBeginPass(handles, dsh);
+            return true;
+        }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        FillPass(pass, rts, rt, dst);
+        off_encoder = [OffscreenCommands() renderCommandEncoderWithDescriptor:pass];
+        FinishBeginPass(handles, dsh);
+        return true;
+    }
+
+    template <typename PassDescriptor>
+    void FillPass(PassDescriptor* pass, GpuRenderTarget* (&rts)[kGpuMaxRenderTargets], const GpuRenderTarget& rt, GpuDepthStencil& dst) {
         for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
             if (!rts[i]) continue;
             MTLRenderPassColorAttachmentDescriptor* ca = pass.colorAttachments[i];
@@ -816,17 +1281,25 @@ struct MetalBackend::Impl {
         // A shared depth-stencil may be larger than the target: render over the target only.
         pass.renderTargetWidth = rt.width;
         pass.renderTargetHeight = rt.height;
-        id<MTLCommandBuffer> cmd = OffscreenCommands();
+        EnsureCommands(); // a vis block belongs to the open command buffer
         if (vis_enabled) {
             if (!vis_block) vis_block = AcquireVisBlock();
             pass.visibilityResultBuffer = vis_block;
         }
-        off_encoder = [cmd renderCommandEncoderWithDescriptor:pass];
+    }
+
+    API_AVAILABLE(macos(26.0)) bool M4BeginPass(MTL4RenderPassDescriptor* pass) {
+        // Metal 3's MTLRenderPassDescriptor default: counters reset per pass (one slot per pass).
+        pass.visibilityResultType = MTLVisibilityResultTypeReset;
+        M4().render = M4RenderEncoder(pass);
+        return M4().render != nil;
+    }
+
+    void FinishBeginPass(const uint64_t (&handles)[kGpuMaxRenderTargets], uint64_t dsh) {
         for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) off_targets[i] = handles[i];
         off_ds = dsh;
         pass_has_vis = vis_block != nil && vis_enabled;
         StartCounting(); // an occlusion query active across passes keeps counting in this one
-        return off_encoder;
     }
 
     // Ends the open pass and applies any pending clear on `handle`'s colour and own
@@ -846,6 +1319,12 @@ struct MetalBackend::Impl {
         EndOffscreenEncoder();
         auto it = depth_stencils.find(handle);
         if (it == depth_stencils.end() || !(it->second.clear_depth || it->second.clear_stencil)) return;
+        MACKY_IF_M4(*this) {
+            MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
+            AttachDepthStencil(pass, it->second);
+            [M4RenderEncoder(pass) endEncoding];
+            return;
+        }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         AttachDepthStencil(pass, it->second);
         [[OffscreenCommands() renderCommandEncoderWithDescriptor:pass] endEncoding];
@@ -945,6 +1424,7 @@ struct MetalBackend::Impl {
         if (@available(macOS 26.0, *)) {
             sd.lodBias = static_cast<float>(static_cast<int32_t>((skey >> 27) & 0x7FFu) - 1024) / 64.0f;
         }
+        if (use_metal4) sd.supportArgumentBuffers = YES; // bound through MTL4ArgumentTable
         id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:sd];
         samplers[skey] = state;
         return state;
@@ -992,6 +1472,7 @@ struct MetalBackend::Impl {
         if (v.base != tex || !v.view) {
             // Sampled textures carry MTLTextureUsagePixelFormatView; render targets do not, but a
             // view that only switches sRGB-ness of the same format needs no usage flag.
+            Retire(v.view, false); // replaced view: still read by recorded draws
             v.base = tex;
             v.view = [tex newTextureViewWithPixelFormat:sf
                                             textureType:tex.textureType
@@ -1275,8 +1756,19 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
         if (!impl_->device) {
             return false;
         }
-        impl_->command_queue = [impl_->device newCommandQueue];
         impl_->ring.Reset(impl_->device);
+        // Metal 4 by default on macOS 26+; MACKY_GPU_LEGACY=1 runs the Metal 3 path unchanged.
+        const char* legacy_env = std::getenv("MACKY_GPU_LEGACY");
+        const bool legacy = legacy_env && std::strcmp(legacy_env, "1") == 0;
+        if (!legacy) {
+            if (@available(macOS 26.0, *)) {
+                impl_->InitMetal4();
+            }
+        }
+        impl_->command_queue = [impl_->device newCommandQueue]; // Metal 3 path (Metal 4: unused)
+        std::cerr << "[macky-core] D3D9 GPU path: "
+                  << (impl_->use_metal4 ? "Metal 4" : legacy ? "Metal 3 (MACKY_GPU_LEGACY=1)" : "Metal 3 (Metal 4 unavailable)")
+                  << " on " << impl_->device.name.UTF8String << "\n";
         impl_->library = LoadLibrary(impl_->device, metallib_path);
         if (!impl_->command_queue || !impl_->library) {
             impl_->device = nil;
@@ -1320,6 +1812,9 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
         impl_->fallback_white_tex = MakeWhiteTexture(impl_->device);
         impl_->fallback_white_cube = MakeWhiteTexture(impl_->device, MTLTextureTypeCube);
         impl_->fallback_white_3d = MakeWhiteTexture(impl_->device, MTLTextureType3D);
+        impl_->Track(impl_->fallback_white_tex);
+        impl_->Track(impl_->fallback_white_cube);
+        impl_->Track(impl_->fallback_white_3d);
     }
     return true;
 }
@@ -1334,6 +1829,7 @@ void MetalBackend::Shutdown() {
     }
 
     @autoreleasepool {
+        impl_->ShutdownMetal4(); // Metal 4: waits for the GPU and frees the queue / residency set
         if (impl_->off_cmd) {
             impl_->Commit(true);
         }
@@ -1407,6 +1903,7 @@ uint64_t MetalBackend::CreateTexture2D(uint32_t width, uint32_t height) {
         if (!tex) {
             return 0;
         }
+        impl_->Track(tex);
         const uint64_t id = impl_->next_tex_id++;
         impl_->textures[id] = tex;
         return id;
@@ -1433,6 +1930,8 @@ void MetalBackend::DestroyTexture2D(uint64_t handle) {
     if (!impl_ || handle == 0) {
         return;
     }
+    if (auto it = impl_->textures.find(handle); it != impl_->textures.end()) impl_->Retire(it->second);
+    if (auto it = impl_->srgb_views.find(handle); it != impl_->srgb_views.end()) impl_->Retire(it->second.view, false);
     impl_->textures.erase(handle);
     impl_->tex_formats.erase(handle);
     impl_->tex_descs.erase(handle);
@@ -1744,6 +2243,7 @@ uint64_t MetalBackend::CreateTexture(const GpuTextureDesc& in) {
     @autoreleasepool {
         id<MTLTexture> tex = MakeSampledTexture(impl_->device, d);
         if (!tex) return 0;
+        impl_->Track(tex);
         const uint64_t handle = impl_->NewHandle();
         impl_->textures[handle] = tex;
         impl_->tex_formats[handle] = d.format;
@@ -1771,6 +2271,8 @@ void MetalBackend::UploadTextureLevel(uint64_t handle, uint32_t level, uint32_t 
             id<MTLTexture> fresh = MakeSampledTexture(impl_->device, d);
             if (!fresh) return;
             CopyOtherSubresources(tex, fresh, d, level, face);
+            impl_->Track(fresh);
+            impl_->Retire(tex);
             it->second = fresh;
             tex = fresh;
             impl_->last_use.erase(handle);
@@ -1794,6 +2296,13 @@ void MetalBackend::GenerateMipmaps(uint64_t handle) {
         // it (which keep reading the old chain only if UploadTexture renamed the storage) and
         // before the draws recorded after it.
         impl_->EndOffscreenEncoder();
+        MACKY_IF_M4(*impl_) {
+            id<MTL4ComputeCommandEncoder> copy = impl_->M4CopyEncoder();
+            [copy generateMipmapsForTexture:it->second];
+            [copy endEncoding];
+            impl_->MarkUse(handle);
+            return;
+        }
         id<MTLBlitCommandEncoder> blit = [impl_->OffscreenCommands() blitCommandEncoder];
         [blit generateMipmapsForTexture:it->second];
         [blit endEncoding];
@@ -1812,6 +2321,7 @@ uint64_t MetalBackend::CreateBuffer(size_t bytes) {
     @autoreleasepool {
         id<MTLBuffer> buf = [impl_->device newBufferWithLength:std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
         if (!buf) return 0;
+        impl_->Track(buf);
         const uint64_t handle = impl_->NewHandle();
         impl_->buffers[handle] = buf;
         return handle;
@@ -1827,6 +2337,8 @@ void MetalBackend::UpdateBuffer(uint64_t handle, const void* data, size_t bytes)
             const size_t len = std::max<size_t>(bytes, it->second.length);
             id<MTLBuffer> fresh = [impl_->device newBufferWithLength:len options:MTLResourceStorageModeShared];
             if (!fresh) return;
+            impl_->Track(fresh);
+            impl_->Retire(it->second);
             it->second = fresh;
             impl_->last_use.erase(handle);
         }
@@ -1850,6 +2362,8 @@ void MetalBackend::UpdateBufferRange(uint64_t handle, size_t offset, const void*
             // Preserve (and a NoOverwrite that had to grow) keeps the bytes outside the range; the
             // old buffer is shared memory the GPU only reads, so the CPU copy is safe.
             if (mode != BufferUpdate::Discard) std::memcpy(fresh.contents, it->second.contents, it->second.length);
+            impl_->Track(fresh);
+            impl_->Retire(it->second);
             it->second = fresh;
             impl_->last_use.erase(handle);
         }
@@ -1859,6 +2373,7 @@ void MetalBackend::UpdateBufferRange(uint64_t handle, size_t offset, const void*
 
 void MetalBackend::DestroyBuffer(uint64_t handle) {
     if (!impl_) return;
+    if (auto it = impl_->buffers.find(handle); it != impl_->buffers.end()) impl_->Retire(it->second);
     impl_->buffers.erase(handle);
     impl_->last_use.erase(handle);
 }
@@ -1880,6 +2395,7 @@ uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height, GpuTe
         GpuRenderTarget rt;
         rt.color = [impl_->device newTextureWithDescriptor:cd];
         if (!rt.color) return 0;
+        impl_->Track(rt.color);
         rt.format = format;
         rt.own_ds = impl_->NewDepthStencil(width, height);
         if (!rt.own_ds) return 0;
@@ -1914,7 +2430,15 @@ void MetalBackend::DestroyRenderTarget(uint64_t handle) {
     if (!impl_) return;
     if (impl_->PassUses(handle)) impl_->EndOffscreenEncoder();
     auto it = impl_->targets.find(handle);
-    if (it != impl_->targets.end()) impl_->depth_stencils.erase(it->second.own_ds);
+    if (it != impl_->targets.end()) {
+        Impl& m = *impl_;
+        if (auto dit = m.depth_stencils.find(it->second.own_ds); dit != m.depth_stencils.end()) m.Retire(dit->second.texture);
+        m.Retire(it->second.color);
+        m.Retire(it->second.readback);
+        if (auto tit = m.textures.find(handle); tit != m.textures.end() && tit->second != it->second.color) m.Retire(tit->second, false);
+        if (auto vit = m.srgb_views.find(handle); vit != m.srgb_views.end()) m.Retire(vit->second.view, false);
+        impl_->depth_stencils.erase(it->second.own_ds);
+    }
     impl_->targets.erase(handle);
     impl_->textures.erase(handle);
     impl_->tex_formats.erase(handle);
@@ -1935,6 +2459,7 @@ void MetalBackend::DestroyDepthStencil(uint64_t handle) {
         if (kv.second.own_ds == handle) return; // owned by a render target: DestroyRenderTarget frees it
     }
     if (impl_->off_ds == handle) impl_->EndOffscreenEncoder();
+    impl_->Retire(impl_->depth_stencils[handle].texture);
     impl_->depth_stencils.erase(handle);
 }
 
@@ -1971,19 +2496,19 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
         }
         id<MTLRenderPipelineState> clear = impl_->ClearPipeline(rt.color.pixelFormat, (flags & 1u) != 0);
         if (!clear) return;
-        id<MTLRenderCommandEncoder> enc = impl_->BeginPass(handle, dsh);
-        if (!enc) return;
-        impl_->MarkUse(handle);
+        Impl& m = *impl_;
+        if (!m.BeginPass(handle, dsh)) return;
+        m.MarkUse(handle);
         // D3D9 Clear is not a draw: an active occlusion query does not count its pixels.
-        const bool was_counting = impl_->counting;
-        impl_->StopCounting();
-        [enc setRenderPipelineState:clear];
-        [enc setDepthStencilState:impl_->clear_depth_states[((flags & 2u) ? 1 : 0) | ((flags & 4u) ? 2 : 0)]];
-        [enc setStencilReferenceValue:sc];
-        [enc setCullMode:MTLCullModeNone];
-        [enc setViewport:(MTLViewport){0.0, 0.0, static_cast<double>(w), static_cast<double>(h), 0.0, 1.0}];
+        const bool was_counting = m.counting;
+        m.StopCounting();
+        m.EncPipeline(clear);
+        m.EncDepthStencil(m.clear_depth_states[((flags & 2u) ? 1 : 0) | ((flags & 4u) ? 2 : 0)]);
+        m.EncStencilRef(sc);
+        m.EncCull(MTLCullModeNone);
+        m.EncViewport((MTLViewport){0.0, 0.0, static_cast<double>(w), static_cast<double>(h), 0.0, 1.0});
         ClearUniformsCpu u{{c.r, c.g, c.b, c.a}, {zc, 0.0f, 0.0f, 0.0f}};
-        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+        if (!m.EncFragmentBytes(&u, sizeof(u), 0)) return;
         const int32_t whole[4] = {0, 0, w, h};
         const uint32_t n = (rects && rect_count) ? rect_count : 1u;
         for (uint32_t i = 0; i < n; ++i) {
@@ -1991,11 +2516,11 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
             const int32_t l = std::clamp(r[0], 0, w), t = std::clamp(r[1], 0, h);
             const int32_t rr = std::clamp(r[2], 0, w), bb = std::clamp(r[3], 0, h);
             if (rr <= l || bb <= t) continue;
-            [enc setScissorRect:(MTLScissorRect){static_cast<NSUInteger>(l), static_cast<NSUInteger>(t),
-                                                 static_cast<NSUInteger>(rr - l), static_cast<NSUInteger>(bb - t)}];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            m.EncScissor((MTLScissorRect){static_cast<NSUInteger>(l), static_cast<NSUInteger>(t),
+                                          static_cast<NSUInteger>(rr - l), static_cast<NSUInteger>(bb - t)});
+            m.EncDraw(MTLPrimitiveTypeTriangle, 0, 3);
         }
-        [enc setScissorRect:(MTLScissorRect){0, 0, rt.width, rt.height}];
+        m.EncScissor((MTLScissorRect){0, 0, rt.width, rt.height});
         if (was_counting) impl_->StartCounting();
     }
 }
@@ -2403,26 +2928,26 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             m.zero_stream = [m.device newBufferWithLength:16 options:MTLResourceStorageModeShared];
             if (!m.zero_stream) return false;
             std::memset(m.zero_stream.contents, 0, 16);
+            m.Track(m.zero_stream);
         }
 
-        id<MTLRenderCommandEncoder> enc = m.BeginPass(rt_handles, d.depth_stencil);
-        if (!enc) return false;
+        if (!m.BeginPass(rt_handles, d.depth_stencil)) return false;
         for (uint64_t h : rt_handles) m.MarkUse(h);
 
         for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
             if (!stream_used[s]) continue;
             const GpuVertexStream& st = d.streams[s];
             if (st.buffer) {
-                [enc setVertexBuffer:m.buffers[st.buffer] offset:st.offset atIndex:s];
+                m.EncVertexBuffer(m.buffers[st.buffer], st.offset, s);
                 m.MarkUse(st.buffer);
             } else {
                 id<MTLBuffer> buf = nil;
                 NSUInteger off = 0;
                 if (!m.Transient(static_cast<const uint8_t*>(st.data) + st.offset, st.size - st.offset, &buf, &off)) return false;
-                [enc setVertexBuffer:buf offset:off atIndex:s];
+                m.EncVertexBuffer(buf, off, s);
             }
         }
-        if (zero_used) [enc setVertexBuffer:m.zero_stream offset:0 atIndex:kMslVsZeroStream];
+        if (zero_used) m.EncVertexBuffer(m.zero_stream, 0, kMslVsZeroStream);
         if (d.indexed) {
             const size_t need = static_cast<size_t>(d.count) * isz;
             if (!index_buf || (index_off & 3u)) {
@@ -2435,12 +2960,12 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             }
         }
 
-        [enc setRenderPipelineState:pipeline];
-        [enc setDepthStencilState:depth_state];
-        [enc setStencilReferenceValue:d.stencil_enable ? (d.stencil_ref & 0xFFu) : 0u];
-        [enc setFrontFacingWinding:MTLWindingClockwise];
+        m.EncPipeline(pipeline);
+        m.EncDepthStencil(depth_state);
+        m.EncStencilRef(d.stencil_enable ? (d.stencil_ref & 0xFFu) : 0u);
+        m.EncWinding(MTLWindingClockwise);
         // D3DCULL_CW (2) culls clockwise (front in Metal's winding), D3DCULL_CCW (3) counter-clockwise.
-        [enc setCullMode:d.cull == 2 ? MTLCullModeFront : (d.cull == 3 ? MTLCullModeBack : MTLCullModeNone)];
+        m.EncCull(d.cull == 2 ? MTLCullModeFront : (d.cull == 3 ? MTLCullModeBack : MTLCullModeNone));
 
         double vx = d.viewport[0], vy = d.viewport[1], vw = d.viewport[2], vh = d.viewport[3];
         double vzn = d.viewport[4], vzf = d.viewport[5];
@@ -2449,10 +2974,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             vx = 0; vy = 0; vw = tw; vh = th;
             if (d.pretransformed) { vzn = 0; vzf = 1; }
         }
-        [enc setViewport:(MTLViewport){vx, vy, vw, vh, vzn, vzf}];
-        [enc setScissorRect:scissor];
+        m.EncViewport((MTLViewport){vx, vy, vw, vh, vzn, vzf});
+        m.EncScissor(scissor);
         const Rgba bf = Unpack(d.blend_factor);
-        [enc setBlendColorRed:bf.r green:bf.g blue:bf.b alpha:bf.a];
+        m.EncBlendColor(bf.r, bf.g, bf.b, bf.a);
 
         if (vsh) {
             id<MTLBuffer> cbuf = nil;
@@ -2460,12 +2985,12 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             float* consts = static_cast<float*>(m.Upload(ShaderConstantBytes(vsh->info), &cbuf, &coff));
             if (!consts) return false;
             WriteShaderConstants(vsh->info, d.vs_float, consts);
-            [enc setVertexBuffer:cbuf offset:coff atIndex:kMslVsConstBuffer];
+            m.EncVertexBuffer(cbuf, coff, kMslVsConstBuffer);
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.vs_int, d.vs_bool);
             misc.clip_enable[0] = d.clip_plane_enable & 0x3Fu;
             std::memcpy(misc.clip_planes, d.clip_planes, sizeof(misc.clip_planes)); // clip space, as given
-            [enc setVertexBytes:&misc length:sizeof(misc) atIndex:kMslVsMiscBuffer];
+            if (!m.EncVertexBytes(&misc, sizeof(misc), kMslVsMiscBuffer)) return false;
         } else {
             FFVertexUniformsCpu vu{};
             std::memcpy(vu.wvp, d.wvp, sizeof(vu.wvp)); // row-major D3DMATRIX bytes = transposed float4x4 (row-vector maths)
@@ -2493,7 +3018,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                                     w[3] * d.clip_planes[p][3];
                 }
             }
-            [enc setVertexBytes:&vu length:sizeof(vu) atIndex:20];
+            if (!m.EncVertexBytes(&vu, sizeof(vu), 20)) return false;
             if (lit) {
                 id<MTLBuffer> lbuf = nil;
                 NSUInteger loff = 0;
@@ -2537,7 +3062,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     out.spot[2] = std::cos(in.phi * 0.5f);
                     out.spot[3] = static_cast<float>(in.type);
                 }
-                [enc setVertexBuffer:lbuf offset:loff atIndex:21];
+                m.EncVertexBuffer(lbuf, loff, 21);
             }
         }
 
@@ -2547,7 +3072,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             float* consts = static_cast<float*>(m.Upload(ShaderConstantBytes(psh->info), &cbuf, &coff));
             if (!consts) return false;
             WriteShaderConstants(psh->info, d.ps_float, consts);
-            [enc setFragmentBuffer:cbuf offset:coff atIndex:kMslPsConstBuffer];
+            m.EncFragmentBuffer(cbuf, coff, kMslPsConstBuffer);
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.ps_int, d.ps_bool);
             misc.alpha_test[0] = d.alpha_test ? 1u : 0u;
@@ -2558,15 +3083,15 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             misc.fog_mode[0] = d.fog_enable ? 1u : 0u;
             misc.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
             misc.fog_mode[2] = d.fog_wfog ? 1u : 0u;
-            [enc setFragmentBytes:&misc length:sizeof(misc) atIndex:kMslPsMiscBuffer];
+            if (!m.EncFragmentBytes(&misc, sizeof(misc), kMslPsMiscBuffer)) return false;
             for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                 if (!(sampler_mask & (1u << s))) continue;
                 const GpuSampler& smp = d.samplers[s];
                 const GpuTextureType type = (psh->info.sampler_cube_mask & (1u << s))     ? GpuTextureType::Cube
                                           : (psh->info.sampler_volume_mask & (1u << s)) ? GpuTextureType::Volume
                                                                                         : GpuTextureType::Tex2D;
-                [enc setFragmentTexture:m.TextureFor(smp.texture, type, smp.srgb != 0) atIndex:s];
-                [enc setFragmentSamplerState:m.SamplerFor(smp) atIndex:s];
+                m.EncFragmentTexture(m.TextureFor(smp.texture, type, smp.srgb != 0), s);
+                m.EncFragmentSampler(m.SamplerFor(smp), s);
                 m.MarkUse(smp.texture);
             }
         } else {
@@ -2593,28 +3118,21 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             fu.fog_mode[0] = d.fog_enable ? 1u : 0u;
             fu.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
             fu.fog_mode[2] = d.fog_wfog ? 1u : 0u;
-            [enc setFragmentBytes:&fu length:sizeof(fu) atIndex:20];
+            if (!m.EncFragmentBytes(&fu, sizeof(fu), 20)) return false;
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
                 const uint64_t th_handle = s < stage_count ? st.texture : 0;
-                [enc setFragmentTexture:m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0) atIndex:s];
-                [enc setFragmentSamplerState:m.SamplerFor(st) atIndex:s];
+                m.EncFragmentTexture(m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
+                m.EncFragmentSampler(m.SamplerFor(st), s);
                 m.MarkUse(th_handle);
             }
         }
 
         const MTLPrimitiveType prim = ToMtlPrimitive(d.primitive);
         if (d.indexed) {
-            [enc drawIndexedPrimitives:prim
-                            indexCount:d.count
-                             indexType:d.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                           indexBuffer:index_buf
-                     indexBufferOffset:index_off
-                         instanceCount:1
-                            baseVertex:d.base_vertex
-                          baseInstance:0];
+            m.EncDrawIndexed(prim, d.count, d.index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16, index_buf, index_off, d.base_vertex);
         } else {
-            [enc drawPrimitives:prim vertexStart:d.vertex_start vertexCount:d.count];
+            m.EncDraw(prim, d.vertex_start, d.count);
         }
     }
     return true;
@@ -2702,19 +3220,36 @@ bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* dept
         const uint32_t bpp = TargetBytesPerPixel(rt.format);
         const NSUInteger w = rt.width, h = rt.height, plane = w * h * 4u, color_bytes = w * h * bpp;
         const NSUInteger depth_off = (color_bytes + 255u) & ~NSUInteger{255u};
-        if (!rt.readback || rt.readback.length < depth_off + plane)
+        if (!rt.readback || rt.readback.length < depth_off + plane) {
+            m.Retire(rt.readback);
             rt.readback = [m.device newBufferWithLength:depth_off + plane options:MTLResourceStorageModeShared];
-        if (!rt.readback) return false;
-        id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
-        [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                     toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
-        if (depth) {
-            [blit copyFromTexture:m.depth_stencils[dsh].texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(w, h, 1)
-                         toBuffer:rt.readback destinationOffset:depth_off destinationBytesPerRow:w * 4u destinationBytesPerImage:plane
-                          options:MTLBlitOptionDepthFromDepthStencil];
+            m.Track(rt.readback);
         }
-        [blit endEncoding];
+        if (!rt.readback) return false;
+        MACKY_IF_M4(m) {
+            id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+            [copy copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
+            if (depth) {
+                [copy copyFromTexture:m.depth_stencils[dsh].texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(w, h, 1)
+                             toBuffer:rt.readback destinationOffset:depth_off destinationBytesPerRow:w * 4u destinationBytesPerImage:plane
+                              options:MTLBlitOptionDepthFromDepthStencil];
+            }
+            [copy endEncoding];
+        }
+        if (!m.use_metal4) {
+            id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+            [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
+            if (depth) {
+                [blit copyFromTexture:m.depth_stencils[dsh].texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(w, h, 1)
+                             toBuffer:rt.readback destinationOffset:depth_off destinationBytesPerRow:w * 4u destinationBytesPerImage:plane
+                              options:MTLBlitOptionDepthFromDepthStencil];
+            }
+            [blit endEncoding];
+        }
         m.Commit(true);
         const uint8_t* src = static_cast<const uint8_t*>(rt.readback.contents);
         if (rt.format == GpuTextureFormat::BGRA8) {
@@ -2739,13 +3274,24 @@ bool MetalBackend::ReadRenderTargetRaw(uint64_t handle, void* out, size_t bytes)
         const uint32_t bpp = TargetBytesPerPixel(rt.format);
         const NSUInteger w = rt.width, h = rt.height, color_bytes = w * h * bpp;
         if (bytes < color_bytes) return false;
-        if (!rt.readback || rt.readback.length < color_bytes)
+        if (!rt.readback || rt.readback.length < color_bytes) {
+            m.Retire(rt.readback);
             rt.readback = [m.device newBufferWithLength:color_bytes + w * h * 4u + 256u options:MTLResourceStorageModeShared];
+            m.Track(rt.readback);
+        }
         if (!rt.readback) return false;
-        id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
-        [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                     toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
-        [blit endEncoding];
+        MACKY_IF_M4(m) {
+            id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+            [copy copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
+            [copy endEncoding];
+        }
+        if (!m.use_metal4) {
+            id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+            [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rt.readback destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:color_bytes];
+            [blit endEncoding];
+        }
         m.Commit(true);
         std::memcpy(out, rt.readback.contents, color_bytes);
     }
@@ -2781,6 +3327,19 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
             for (NSUInteger i = 0; i < w * h; ++i) ArgbToPixel(rt.format, argb[i], dst + i * bpp);
         }
         if (depth && !m.Transient(depth, plane, &dbuf, &doff)) return false;
+        MACKY_IF_M4(m) {
+            id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+            [copy copyFromBuffer:cbuf sourceOffset:coff sourceBytesPerRow:w * bpp sourceBytesPerImage:color_bytes sourceSize:MTLSizeMake(w, h, 1)
+                       toTexture:rt.color destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            if (depth) {
+                [copy copyFromBuffer:dbuf sourceOffset:doff sourceBytesPerRow:w * 4u sourceBytesPerImage:plane sourceSize:MTLSizeMake(w, h, 1)
+                           toTexture:m.depth_stencils[dsh].texture destinationSlice:0 destinationLevel:0
+                   destinationOrigin:MTLOriginMake(0, 0, 0) options:MTLBlitOptionDepthFromDepthStencil];
+            }
+            [copy endEncoding];
+            m.MarkUse(handle);
+            return true;
+        }
         id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
         [blit copyFromBuffer:cbuf sourceOffset:coff sourceBytesPerRow:w * bpp sourceBytesPerImage:color_bytes sourceSize:MTLSizeMake(w, h, 1)
                    toTexture:rt.color destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
@@ -2856,6 +3415,7 @@ bool MetalBackend::GetQueryResult(uint64_t handle, uint64_t* value) {
     auto it = m.queries.find(handle);
     if (it == m.queries.end() || !it->second.issued) return true;
     const Impl::GpuQuery& q = it->second;
+    m.ProcessCompleted(); // Metal 4: completion work (visibility slots) of finished command buffers
     if (q.end_serial > m.completed->load()) {
         // Still in the open command buffer: submit it, or the GPU never gets there (a game that
         // spins on GetData without D3DGETDATA_FLUSH would hang).
@@ -2892,12 +3452,31 @@ void MetalBackend::SetPresentLayer(void* ca_metal_layer) {
     @autoreleasepool {
         Impl& m = *impl_;
         CAMetalLayer* layer = (__bridge CAMetalLayer*)ca_metal_layer;
+        MACKY_IF_M4(m) {
+            // Metal 4: drawables are not resident implicitly; the layer's residency set joins the
+            // queue (the previous layer's leaves once the GPU is done with its drawables).
+            Metal4State& s = m.M4();
+            if (s.resident_layer && s.resident_layer != layer) {
+                m.Commit(false);
+                if (m.next_serial > 1) m.WaitSerial(m.next_serial - 1u);
+                [s.queue removeResidencySet:s.resident_layer.residencySet];
+                s.resident_layer = nil;
+            }
+        }
         m.present_layer = layer;
         if (!layer) return;
-        layer.device = m.device;
+        layer.device = m.device; // before residencySet: the layer has none without a device
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        MACKY_IF_M4(m) {
+            Metal4State& s = m.M4();
+            if (!s.resident_layer && layer.residencySet) {
+                [s.queue addResidencySet:layer.residencySet];
+                s.resident_layer = layer;
+            }
+        }
         if (!m.present_nearest) {
             MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+            if (m.use_metal4) sd.supportArgumentBuffers = YES; // bound through MTL4ArgumentTable
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
             sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
             m.present_nearest = [m.device newSamplerStateWithDescriptor:sd];
@@ -2946,6 +3525,27 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         if (!drawable) return false;
         const GpuRenderTarget& rt = it->second;
         id<MTLTexture> dst = drawable.texture;
+        const bool scaled_m4 = dst.width != rt.width || dst.height != rt.height; // Retina / resized window
+        MACKY_IF_M4(m) {
+            MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
+            pass.colorAttachments[0].texture = dst;
+            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the triangle covers it all
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.renderTargetWidth = dst.width;
+            pass.renderTargetHeight = dst.height;
+            // Same queue as the draws; the encoder's queue barrier orders it after them.
+            id<MTL4RenderCommandEncoder> enc = m.M4RenderEncoder(pass);
+            if (!enc) return false;
+            [enc setRenderPipelineState:m.present_pipeline];
+            [m.M4().ftable setTexture:rt.color.gpuResourceID atIndex:0];
+            [m.M4().ftable setSamplerState:(scaled_m4 ? m.present_linear : m.present_nearest).gpuResourceID atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            m.MarkUse(rt_handle);
+            m.M4().drawable = drawable; // waitForDrawable / commit / signalDrawable / present
+            m.Commit(false);
+            return true;
+        }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = dst;
         pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the triangle covers it all

@@ -9,8 +9,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 *(Todos los P0 completados.)*
 
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
-- [ ] **Migrar `metal_backend.mm` sobre `render_core/gpu/` (Metal 4):** reemplazar `MetalBackend` interno por `GpuDevice`/`GpuCommandList` con interruptor `MACKY_GPU_LEGACY=1` y validación con `d3d9_bench`.
-- [ ] **D3D9 P1 (opcional/restante):** texgen, gamma ramp al presentar y `test_d3d9_gpu_vs_ref`.
+- [ ] **D3D9 P1 (opcional/restante):** texgen y gamma ramp al presentar.
 - [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
@@ -25,9 +24,12 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-*(Vacío — `render_core/gpu/` sobre Metal 4 ya tiene paridad completa con D3D9 y `x86_d3d9_bridge` bajó `DrawPrimitive` −31 %. Siguiente: Lote 9 — conectar `metal_backend.mm` sobre `render_core/gpu/` detrás de `MACKY_GPU_LEGACY=1`.)*
+*(Vacío — `metal_backend.mm` ya corre sobre Metal 4 por defecto con `MACKY_GPU_LEGACY=1` de respaldo y 16/16 `ctest` en verde en ambos modos.)*
 
 ## Done
+
+- [x] 2026-11-30: **Ruta Metal 4 activa en `metal_backend.mm` con interruptor `MACKY_GPU_LEGACY=1`:** `MTL4CommandQueue`, 3 `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTLSharedEvent` timeline y `MTL4ComputeCommandEncoder` para blits/readback/mipmaps; 0 warnings con `-mmacosx-version-min=15.0`. Validado **16/16 `ctest` en Metal 4**, **16/16 en `MACKY_GPU_LEGACY=1`** y **0 errores bajo `MTL_DEBUG_LAYER=1`**. Benchmark 20 frames (5.000 draws): 70,6–71,3 ms/frame Metal 4 vs 70,0 ms/frame Metal 3 (paridad en CPU; pendiente perfilar con Metal System Trace y activar pipelines no especializadas). Síntoma `CAMetalLayer.residencySet` registrado en [docs/sintomas.md](docs/sintomas.md).
+- [x] 2026-11-30: **Prueba diferencial `tests/test_d3d9_gpu_vs_ref.cpp`:** compara píxel a píxel (±1 LSB y profundidad ±1e-5) `MetalBackend::Draw` contra `d3d9_softraster` en 6 escenarios (triángulo interpolado, quad texturizado, cascada TSS, alpha test, depth test y blending + scissor), verde en Metal 4 y en Legacy (`ctest` 16/16).
 
 - [x] 2026-11-30: **Paridad completa de `render_core/gpu/` sobre Metal 4 + `GpuPresenter`:** `border_rgba` alineado (`0xAABBGGRR`), vistas sRGB (`0x80` → `0.2159`), Cube/3D + `GenerateMipmaps` en encoder compute Metal 4, `SetRasterState`/`SetBlendColor`, queries de oclusión (4096 slots), persistencia atómica `MTL4Archive`/`MTL4PipelineDataSetSerializer` (`ArchiveHitCount()==1`) y `GpuPresenter` (`waitForDrawable`/`signalDrawable`/`present`) ([gpu_types.hpp](include/macky/gpu/gpu_types.hpp), [gpu_device.hpp](include/macky/gpu/gpu_device.hpp), [gpu_presenter.hpp](include/macky/gpu/gpu_presenter.hpp), [gpu_metal4.mm](src/render_core/gpu/gpu_metal4.mm), [test_gpu_metal4.cpp](tests/test_gpu_metal4.cpp)). Probado en M4 Pro con `MTL_DEBUG_LAYER=1` y `ctest` (15/15).
 - [x] 2026-11-30: **Dirty tracking por grupo en `x86_d3d9_bridge.cpp`:** caché de `GpuDrawDesc` por bits sucios y eliminación de copias temporales por draw (0 diferencias campo a campo en 8.025 draws). Medido en `d3d9_bench`: **`DrawPrimitive` −31 % (9,43 → 6,51 µs)** y **frame −18 % (87,4 → 72,0 ms)** (`ctest` 15/15).
