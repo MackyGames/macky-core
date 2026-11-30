@@ -59,20 +59,6 @@ El detalle está en [PLAN.md](PLAN.md). Lo que no se negocia:
 - **Prueba donde corre.** No digas que algo funciona sin correrlo en la app empaquetada. Si solo se probó por script o simulación, dilo.
 - **Idioma.** Documentación, commits y mensajes al usuario en español. Comentarios de código en el idioma que ya use ese archivo.
 
-## Cómo trabajamos (sesiones y agentes)
-
-Acordado con Esteban en los chats de Antigravity del 30-nov-2026 (`macky-core`, `sims2-mac`, `aomretold-mac`). Vale igual en Claude Code y en Antigravity.
-
-- **Orquestador y agentes.** La sesión principal orquesta: decide, revisa y verifica. El trabajo pesado (un lote de código, una investigación, una revisión) va a subagentes con una tarea concreta y acotada, para ahorrar tokens sin perder calidad. Se pueden lanzar rondas de 3 a 4 agentes en paralelo si no tocan los mismos archivos. Desde Antigravity los agentes son de Claude Code por el CLI `claude`.
-- **Kanban local.** Cada repo tiene su `KANBAN.md` (Backlog, In progress, Done). Se actualiza al cerrar cada tarea, así una sesión nueva retoma leyendo `AGENTS.md` y `KANBAN.md` sin releer chats.
-- **Commit local por cada cosa confirmada.** Cuando algo queda confirmado (tests en verde o Esteban lo aprueba), se hace el commit local en el momento. Nada queda fuera de commits. Por ahora no se hace push.
-- **Varias sesiones sobre el mismo repo.** `macky-core` lo tocan a la vez las sesiones de varios juegos. Cada una commitea solo sus archivos (`git add <rutas>`, nunca `git add -A`) y no pisa cambios sin commit de otra; si hay un cambio ajeno pendiente en un archivo que necesitas, espera a que se commitee.
-- **Lotes grandes en árboles aparte.** Un lote grande se parte en ramas con `git worktree`, una por agente. Al terminar se fusionan en una rama de integración, se corre todo `ctest` (Metal 4, `MTL_DEBUG_LAYER=1` y `MACKY_GPU_LEGACY=1`), se hace fast-forward a `main` y se borran los worktrees y ramas temporales.
-- **Arreglos por familia.** Si falta un opcode, un método COM o un shim, se barre toda la familia (todo x87, todas las interfaces D3D9) con sus pruebas, en vez de arreglar uno por uno.
-- **Comunicación entre repos.** Cuando `macky-core` aterriza algo que pidió un juego, se avisa con el hash del commit y el resultado de `ctest`, para que el juego recompile. Un juego que necesita algo de `macky-core` lo deja como tarea en el `KANBAN.md` de `macky-core`, con la dirección o el log que lo prueba.
-- **Prioridad actual.** Primero sale *The Sims 2*. Metal 4 es la base (macOS 26); Metal 3 queda solo como respaldo de comparación (`MACKY_GPU_LEGACY=1`) hasta que haya feedback de usuarios ([docs/directx-arquitectura.md](docs/directx-arquitectura.md)).
-- **Referentes externos.** Wine, DXVK, DXMT, cnc-ddraw y similares se estudian para aprender cómo resuelven algo; lo que se toma se reimplementa en `macky-core` y se cita el referente en el commit.
-
 ## Dónde va cada hallazgo (una sola vez)
 
 1. **Un mecanismo que le puede pasar a otro juego** (rutas de Windows, codificaciones viejas, firma del bundle, teclado de Mac, formatos de archivo): una fila en [docs/sintomas.md](docs/sintomas.md) con síntoma, causa, arreglo y dónde salió.
