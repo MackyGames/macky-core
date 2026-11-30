@@ -16,6 +16,7 @@ Una fila por problema ya resuelto que le puede pasar a otro port. Busca aquí el
 | Al guardar desaparecen datos que el port no entiende | El escritor descartaba bloques o formatos desconocidos | Conservar crudo todo bloque o formato no interpretado | sims1-mac `5df412a` |
 | Datos de mapa o posiciones dañados fuera del inglés | Archivos de datos leídos como si fueran traducibles; las versiones localizadas traen entradas rotas | Leer siempre la versión en inglés de los archivos que son datos, no texto | sims1-mac `2c9cb6c` |
 | La instalación en una unidad externa pierde su registro | El archivo de instalación se guardaba junto al juego | Guardar el registro siempre en el disco del sistema | sims1-mac `0ae9f2b` |
+| El anti-tamper x64 llama a NULL o se detiene en `NtCreateFile` justo después de un `swprintf` | Abre archivos junto al exe con rutas `\\.\GLOBALROOT\Device\HarddiskVolume3\...` (el nombre NT que dio `NtQueryVirtualMemory`), resueltas con `RtlDosPathNameToNtPathName_U` buscado por hash en las exportaciones de `ntdll` | Una sola traducción de nombres (`GuestPathMap`, `x64_paths`) para Win32 y NT: `\??\`, `\DosDevices\`, `GLOBALROOT` y `kNtDeviceForDriveC` llegan al mismo archivo que `C:\` | aomretold-mac (macky-core rama `x64-nt-file-io`) |
 
 ## Imagen, fuentes y cursores
 

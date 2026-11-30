@@ -32,8 +32,9 @@ struct X64CrtShimConfig {
     std::string command_line;
     // Working directory (Windows path); empty -> the folder of module_path, as Steam launches.
     std::string current_directory;
-    // Windows path prefix -> host directory (case-insensitive prefix match, longest first). The
-    // shims only read through it (GetFileAttributes*); nothing is written to the host yet.
+    // Windows path prefix -> host directory (case-insensitive prefix match, longest first), used
+    // through GuestPathMap (x64_paths.hpp) by the Win32 file shims and the NT file syscalls alike.
+    // Read-only: nothing is ever written to the host.
     std::vector<std::pair<std::string, std::string>> path_map;
     // Prints every path the file shims resolve (stderr).
     bool trace_files = false;

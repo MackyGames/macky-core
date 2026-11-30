@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
@@ -13,6 +14,8 @@
 #include <iostream>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 using macky::X64CpuState;
 using macky::X64HybridExecutor;
@@ -813,6 +816,331 @@ void TestPrintfFamily() {
     std::cout << "[x64_hybrid] UCRT __stdio_common_v*printf* family (return values, truncation, errno, positional) OK" << std::endl;
 }
 
+// Export lookup through the guest-visible directory of a loader module.
+uint64_t FindExport(X64HybridExecutor& ex, uint64_t base, const std::string& name) {
+    uint32_t pe = 0, dir = 0, n = 0, funcs = 0, names = 0, ords = 0;
+    assert(ex.ReadU32(base + 0x3C, pe) && ex.ReadU32(base + pe + 0x88, dir));
+    ex.ReadU32(base + dir + 24, n);
+    ex.ReadU32(base + dir + 28, funcs);
+    ex.ReadU32(base + dir + 32, names);
+    ex.ReadU32(base + dir + 36, ords);
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t nr = 0, fr = 0;
+        uint16_t o = 0;
+        ex.ReadU32(base + names + 4 * i, nr);
+        if (ex.ReadCString(base + nr) != name) continue;
+        ex.ReadMem(base + ords + 2 * i, &o, 2);
+        ex.ReadU32(base + funcs + 4 * o, fr);
+        return base + fr;
+    }
+    return 0;
+}
+
+// Guest names -> host files (x64_paths: one translation for Win32 and NT names), the ntdll Rtl path
+// helpers and the NT file syscalls over a temporary host folder mapped at C:\Game.
+void TestNtFileIo() {
+    using E = X64HybridExecutor;
+    using L = macky::GuestFileLookup;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("macky_ntfile_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "Game" / "data");
+    std::string content;
+    for (int i = 0; i < 100; ++i) content.push_back(static_cast<char>('A' + i % 26));
+    {
+        std::FILE* f = std::fopen((root / "Game" / "data" / "f.bin").string().c_str(), "wb");
+        assert(f && std::fwrite(content.data(), 1, content.size(), f) == content.size());
+        std::fclose(f);
+    }
+    const std::string host_file = (root / "Game" / "data" / "f.bin").string();
+
+    // 1. RtlDosPathNameToNtPathName_U conversions (cwd C:\Game).
+    {
+        const std::string cwd = "C:\\Game";
+        struct Row { const char* dos; const char* nt; size_t part; };
+        const size_t npos = std::string::npos;
+        const Row rows[] = {
+            {"C:\\x\\y.txt", "\\??\\C:\\x\\y.txt", 9},
+            {"C:/x/./z/../y.txt", "\\??\\C:\\x\\y.txt", 9},
+            {"data\\f.bin", "\\??\\C:\\Game\\data\\f.bin", 17},
+            {"\\root.txt", "\\??\\C:\\root.txt", 7},
+            {"C:rel", "\\??\\C:\\Game\\rel", 12},
+            {"D:rel", "\\??\\D:\\rel", 7},
+            {"C:\\dir\\", "\\??\\C:\\dir\\", npos},
+            {"\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\x", "\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\x", 38},
+            {"\\\\.\\C:\\a\\..\\b", "\\??\\C:\\b", 7},
+            {"\\\\?\\C:\\a\\..\\b", "\\??\\C:\\a\\..\\b", 12},
+            {"\\??\\C:\\x", "\\??\\C:\\x", 7},
+            {"\\\\srv\\share\\f", "\\??\\UNC\\srv\\share\\f", 18},
+        };
+        for (const Row& r : rows) {
+            std::string nt;
+            size_t part = 0;
+            assert(macky::DosPathToNtPath(cwd, r.dos, nt, &part));
+            if (nt != r.nt || part != r.part) std::printf("  %s -> %s (%zu)\n", r.dos, nt.c_str(), part);
+            assert(nt == r.nt && part == r.part);
+        }
+        std::string nt;
+        assert(!macky::DosPathToNtPath(cwd, "", nt));
+        // UTF-16 <-> UTF-8 keep every code unit (non-ASCII names, surrogate pairs).
+        const std::u16string w = u"C:\\caf\u00e9\\\U0001F600.txt";
+        assert(macky::Utf8ToUtf16(macky::Utf16ToUtf8(w)) == w);
+    }
+
+    // 2. NT names -> host (every NT spelling of C: reaches the same file).
+    {
+        macky::GuestPathMap map;
+        map.prefixes.emplace_back("C:\\Game", (root / "Game").string());
+        struct Row { const char* nt; L::Status status; };
+        const Row rows[] = {
+            {"\\??\\C:\\Game\\data\\f.bin", L::Found},
+            {"\\DosDevices\\C:\\Game\\data\\f.bin", L::Found},
+            {"\\GLOBAL??\\c:\\game\\DATA\\f.bin", L::Found},
+            {"\\Device\\HarddiskVolume3\\Game\\data\\f.bin", L::Found},
+            {"\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin", L::Found},
+            {"\\??\\C:\\Game\\data", L::Found},
+            {"\\??\\C:\\Game\\data\\missing.bin", L::NameNotFound},
+            {"\\??\\C:\\Game\\nodir\\f.bin", L::PathNotFound},
+            {"\\??\\C:\\Game\\data\\f.bin\\x", L::PathNotFound},
+            {"\\??\\Q:\\x", L::PathNotFound},
+            {"\\??\\C:\\Game\\data\\..\\data\\f.bin", L::NameInvalid},
+            {"\\??\\C:\\Game\\data/f.bin", L::NameInvalid},
+            {"relative\\f.bin", L::PathSyntaxBad},
+            {"\\??\\UNC\\srv\\share\\f", L::NotModelled},
+            {"\\Device\\HarddiskVolume7\\x", L::NotModelled},
+            {"\\??\\C:", L::NotModelled},
+        };
+        for (const Row& r : rows) {
+            const L f = map.FromNt(r.nt);
+            if (f.status != r.status) std::printf("  %s -> %d\n", r.nt, static_cast<int>(f.status));
+            assert(f.status == r.status);
+            if (r.status == L::Found && std::string(r.nt).find("data\\f.bin") != std::string::npos) {
+                assert(fs::equivalent(f.host, host_file) && !f.IsDirectory() && (f.Attributes() & 0x20));
+            }
+        }
+        const L a = map.FromWin32("C:\\", "\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin");
+        const L b = map.FromWin32("C:\\Game", "data\\f.bin");
+        assert(a.status == L::Found && b.status == L::Found && a.host == b.host && a.dos == b.dos);
+        assert(map.FromWin32("C:\\", "C:\\Game\\data\\").IsDirectory());
+    }
+
+    // 3. Through the guest: Rtl helpers (ntdll exports) and the file syscalls (stub and import).
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    cfg.path_map.emplace_back("C:\\Game", (root / "Game").string());
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    // Flushes the loader's export tables; no step limit, so the CallGuest calls below have none either.
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    for (const char* f : {"RtlDosPathNameToNtPathName_U", "RtlDosPathNameToNtPathName_U_WithStatus", "RtlFreeUnicodeString",
+                          "RtlInitUnicodeString", "NtReadFile", "ZwOpenFile"}) {
+        assert(FindExport(ex, ntdll, f) != 0);
+    }
+    assert(E::SyscallNumber("NtOpenFile") == 0x34 && E::SyscallNumber("NtReadFile") == 0x35);
+    assert(E::SyscallNumber("NtCreateFile") == 4 && E::SyscallNumber("NtQueryInformationFile") == 0x14);
+
+    const uint64_t kUstr = kData, kOa = kData + 0x10, kIosb = kData + 0x40, kHandle = kData + 0x50, kOffset = kData + 0x58,
+                   kInfo = kData + 0x60, kPart = kData + 0xA0, kWide = kData + 0x100, kBuf = kData + 0x400;
+    auto put_w = [&](uint64_t va, const std::string& s) {
+        std::u16string w = macky::Utf8ToUtf16(s);
+        w.push_back(0);
+        assert(ex.WriteMem(va, w.data(), 2 * w.size()));
+    };
+    auto read_ustr = [&](uint64_t us) {
+        uint16_t len = 0;
+        uint64_t buf = 0;
+        ex.ReadMem(us, &len, 2);
+        ex.ReadU64(us + 8, buf);
+        std::u16string w(len / 2, u'\0');
+        if (len) ex.ReadMem(buf, &w[0], len);
+        return macky::Utf16ToUtf8(w);
+    };
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        return ex.CallGuest(ex.AddImportTrampoline("ntdll.dll", fn), args);
+    };
+
+    // RtlDosPathNameToNtPathName_U: heap Buffer (NUL-terminated), FilePart, RtlFreeUnicodeString.
+    put_w(kWide, "C:\\Game\\data\\f.bin");
+    assert(call("RtlDosPathNameToNtPathName_U", {kWide, kUstr, kPart, 0}) == 1);
+    assert(read_ustr(kUstr) == "\\??\\C:\\Game\\data\\f.bin");
+    uint64_t buf = 0, part = 0;
+    uint16_t len = 0, max = 0, term = 1;
+    assert(ex.ReadU64(kUstr + 8, buf) && ex.ReadMem(kUstr, &len, 2) && ex.ReadMem(kUstr + 2, &max, 2));
+    assert(max == len + 2 && ex.ReadMem(buf + len, &term, 2) && term == 0 && ex.HeapSize(buf) != ~0ull);
+    assert(ex.ReadU64(kPart, part) && part == buf + 2 * std::string("\\??\\C:\\Game\\data\\").size());
+    call("RtlFreeUnicodeString", {kUstr});
+    uint64_t zero = 1;
+    assert(ex.ReadU64(kUstr, zero) && zero == 0 && ex.ReadU64(kUstr + 8, zero) && zero == 0 && ex.HeapSize(buf) == ~0ull);
+    put_w(kWide, "\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin");
+    assert(call("RtlDosPathNameToNtPathName_U_WithStatus", {kWide, kUstr, 0, 0}) == 0);
+    assert(read_ustr(kUstr) == "\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin");
+    put_w(kWide, "");
+    assert(call("RtlDosPathNameToNtPathName_U", {kWide, kInfo, 0, 0}) == 0);
+    assert(static_cast<uint32_t>(call("RtlDosPathNameToNtPathName_U_WithStatus", {kWide, kInfo, 0, 0})) == 0xC0000033);
+    put_w(kWide, "abc");
+    call("RtlInitUnicodeString", {kInfo, kWide});
+    assert(ex.ReadMem(kInfo, &len, 2) && ex.ReadMem(kInfo + 2, &max, 2) && len == 6 && max == 8);
+    assert(ex.ReadU64(kInfo + 8, buf) && buf == kWide);
+
+    // NtCreateFile / NtOpenFile on an NT name. via_stub: SYSCALL through ntdll's stub; otherwise the
+    // ntdll import (ZwXxx).
+    auto set_name = [&](const std::string& nt) {
+        const std::u16string w = macky::Utf8ToUtf16(nt);
+        assert(ex.WriteMem(kWide, w.data(), 2 * w.size()));
+        const uint16_t l = static_cast<uint16_t>(2 * w.size()), m = l;
+        ex.WriteMem(kUstr, &l, 2);
+        ex.WriteMem(kUstr + 2, &m, 2);
+        ex.WriteU64(kUstr + 8, kWide);
+        uint8_t oa[0x30] = {};
+        const uint32_t oa_len = 0x30, attrs = 0x40; // OBJ_CASE_INSENSITIVE
+        std::memcpy(oa, &oa_len, 4);
+        const uint64_t name = kUstr;
+        std::memcpy(oa + 0x10, &name, 8);
+        std::memcpy(oa + 0x18, &attrs, 4);
+        ex.WriteMem(kOa, oa, sizeof(oa));
+    };
+    auto sys = [&](bool via_stub, const char* nt_name, std::initializer_list<uint64_t> args) {
+        const std::string n = nt_name;
+        const uint64_t target = via_stub ? ex.SyscallStub(n) : ex.AddImportTrampoline("ntdll.dll", "Zw" + n.substr(2));
+        return static_cast<uint32_t>(ex.CallGuest(target, args));
+    };
+    constexpr uint64_t kRead = 0x80100080; // GENERIC_READ | SYNCHRONIZE | FILE_READ_ATTRIBUTES
+    constexpr uint64_t kSyncFile = 0x60;   // FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+    auto create = [&](bool via_stub, const std::string& nt, uint64_t access, uint64_t disposition, uint64_t options) {
+        set_name(nt);
+        ex.WriteU64(kHandle, 0);
+        return sys(via_stub, "NtCreateFile", {kHandle, access, kOa, kIosb, 0, 0x80, 1, disposition, options, 0, 0});
+    };
+    auto handle = [&] { uint64_t h = 0; ex.ReadU64(kHandle, h); return h; };
+    auto iosb = [&](uint32_t& st, uint64_t& info) { ex.ReadU32(kIosb, st); ex.ReadU64(kIosb + 8, info); };
+    auto read = [&](bool via_stub, uint64_t h, uint32_t n, uint64_t off_p) {
+        return sys(via_stub, "NtReadFile", {h, 0, 0, 0, kIosb, kBuf, n, off_p, 0});
+    };
+    auto buf_str = [&](size_t n) { std::string s(n, '\0'); ex.ReadMem(kBuf, &s[0], n); return s; };
+
+    for (bool via_stub : {true, false}) {
+        assert(create(via_stub, "\\??\\C:\\Game\\data\\f.bin", kRead, 1, kSyncFile) == 0);
+        const uint64_t h = handle();
+        uint32_t st = 1;
+        uint64_t info = 0;
+        iosb(st, info);
+        assert(h != 0 && st == 0 && info == 1); // FILE_OPENED
+        // Sequential reads from the file position.
+        assert(read(via_stub, h, 10, 0) == 0 && buf_str(10) == content.substr(0, 10));
+        iosb(st, info);
+        assert(st == 0 && info == 10);
+        assert(read(via_stub, h, 10, 0) == 0 && buf_str(10) == content.substr(10, 10));
+        assert(sys(via_stub, "NtQueryInformationFile", {h, kIosb, kInfo, 8, 14}) == 0); // FilePositionInformation
+        uint64_t pos = 0;
+        assert(ex.ReadU64(kInfo, pos) && pos == 20);
+        // FileStandardInformation.
+        assert(sys(via_stub, "NtQueryInformationFile", {h, kIosb, kInfo, 24, 5}) == 0);
+        uint64_t alloc = 0, eof = 0;
+        uint8_t is_dir = 1;
+        assert(ex.ReadU64(kInfo, alloc) && ex.ReadU64(kInfo + 8, eof) && ex.ReadMem(kInfo + 21, &is_dir, 1));
+        assert(alloc == 4096 && eof == content.size() && is_dir == 0);
+        iosb(st, info);
+        assert(info == 24);
+        assert(sys(via_stub, "NtQueryInformationFile", {h, kIosb, kInfo, 8, 5}) == 0xC0000004); // INFO_LENGTH_MISMATCH
+        // FileBasicInformation: FILE_ATTRIBUTE_ARCHIVE, times after 2000.
+        assert(sys(via_stub, "NtQueryInformationFile", {h, kIosb, kInfo, 40, 4}) == 0);
+        uint32_t attr = 0;
+        uint64_t write_time = 0;
+        assert(ex.ReadU32(kInfo + 32, attr) && (attr & 0x30) == 0x20);
+        assert(ex.ReadU64(kInfo + 16, write_time) && write_time > 125911584000000000ull);
+        // ByteOffset: a partial read at the end, then STATUS_END_OF_FILE.
+        assert(ex.WriteU64(kOffset, content.size() - 4));
+        assert(read(via_stub, h, 10, kOffset) == 0 && buf_str(4) == content.substr(content.size() - 4));
+        iosb(st, info);
+        assert(info == 4);
+        assert(read(via_stub, h, 10, 0) == 0xC0000011); // at the end: STATUS_END_OF_FILE
+        iosb(st, info);
+        assert(st == 0xC0000011 && info == 0);
+        // NtSetInformationFile(FilePositionInformation), FILE_USE_FILE_POINTER_POSITION.
+        assert(ex.WriteU64(kInfo, 5) && sys(via_stub, "NtSetInformationFile", {h, kIosb, kInfo, 8, 14}) == 0);
+        assert(ex.WriteU64(kOffset, 0xFFFFFFFFFFFFFFFEull));
+        assert(read(via_stub, h, 3, kOffset) == 0 && buf_str(3) == content.substr(5, 3));
+        assert(sys(via_stub, "NtClose", {h}) == 0);
+        assert(sys(via_stub, "NtClose", {h}) == 0xC0000008); // STATUS_INVALID_HANDLE
+    }
+
+    // The same file through GLOBALROOT and through C:\ (NtOpenFile), and CloseHandle on an NT handle.
+    assert(create(false, "\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin", kRead, 1, kSyncFile) == 0);
+    const uint64_t h_global = handle();
+    assert(read(true, h_global, 100, 0) == 0 && buf_str(100) == content);
+    set_name("\\??\\C:\\Game\\data\\f.bin");
+    assert(sys(true, "NtOpenFile", {kHandle, kRead, kOa, kIosb, 1, kSyncFile}) == 0);
+    const uint64_t h_dos = handle();
+    assert(h_dos != h_global && read(false, h_dos, 100, 0) == 0 && buf_str(100) == content);
+    assert(ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "CloseHandle"), {h_global}) == 1);
+    assert(sys(true, "NtClose", {h_global}) == 0xC0000008);
+
+    // A read-only file-backed section (CreateFileMapping + MapViewOfFile), as AoMRT maps athens.dat.
+    {
+        assert(sys(true, "NtCreateSection", {kHandle, 0xF001F, 0, 0, 0x04, 0x8000000, h_dos}) == 0xC0000022); // PAGE_READWRITE
+        assert(sys(true, "NtCreateSection", {kHandle, 0xF001F, 0, 0, 0x02, 0x8000000, h_dos}) == 0);          // PAGE_READONLY
+        const uint64_t sec = handle();
+        assert(ex.WriteU64(kInfo, 0) && ex.WriteU64(kInfo + 8, 0));
+        assert(sys(true, "NtMapViewOfSection", {sec, ~0ull, kInfo, 0, 0, 0, kInfo + 8, 2, 0, 0x02}) == 0);
+        uint64_t view = 0;
+        assert(ex.ReadU64(kInfo, view) && view != 0);
+        std::string mapped(content.size(), '\0');
+        assert(ex.ReadMem(view, &mapped[0], mapped.size()) && mapped == content);
+        assert(sys(true, "NtUnmapViewOfSection", {~0ull, view}) == 0 && sys(true, "NtClose", {sec}) == 0);
+    }
+    assert(sys(true, "NtClose", {h_dos}) == 0);
+
+    // NTSTATUS of the error cases.
+    assert(create(true, "\\??\\C:\\Game\\data\\missing.bin", kRead, 1, kSyncFile) == 0xC0000034);  // OBJECT_NAME_NOT_FOUND
+    assert(create(true, "\\??\\C:\\Game\\nodir\\f.bin", kRead, 1, kSyncFile) == 0xC000003A);       // OBJECT_PATH_NOT_FOUND
+    assert(create(true, "\\??\\C:\\Game\\data\\..\\data\\f.bin", kRead, 1, kSyncFile) == 0xC0000033); // OBJECT_NAME_INVALID
+    assert(create(true, "Game\\data\\f.bin", kRead, 1, kSyncFile) == 0xC000003B);                  // OBJECT_PATH_SYNTAX_BAD
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", 0x40100000, 1, kSyncFile) == 0xC0000022);   // GENERIC_WRITE: ACCESS_DENIED
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", kRead, 5, kSyncFile) == 0xC0000022);        // FILE_OVERWRITE_IF
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", kRead, 2, kSyncFile) == 0xC0000035);        // FILE_CREATE: NAME_COLLISION
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", kRead, 1, 0x21) == 0xC0000103);             // DIRECTORY_FILE: NOT_A_DIRECTORY
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin\\", kRead, 1, kSyncFile) == 0xC0000033);      // "file\" names no file
+    assert(create(true, "\\??\\C:\\Game\\data", kRead, 1, kSyncFile) == 0xC00000BA);               // FILE_IS_A_DIRECTORY
+    assert(create(true, "\\??\\C:\\Game\\data", kRead, 1, 0x21) == 0);                             // a directory handle
+    const uint64_t h_dir = handle();
+    assert(read(true, h_dir, 4, 0) == 0xC0000010); // INVALID_DEVICE_REQUEST
+    assert(sys(true, "NtClose", {h_dir}) == 0);
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", 0x100080, 1, kSyncFile) == 0); // FILE_READ_ATTRIBUTES only
+    const uint64_t h_attr = handle();
+    assert(read(true, h_attr, 4, 0) == 0xC0000022 && sys(true, "NtClose", {h_attr}) == 0);
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", kRead, 1, 0x40) == 0); // asynchronous handle
+    const uint64_t h_async = handle();
+    assert(read(true, h_async, 4, 0) == 0xC000000D); // no ByteOffset: INVALID_PARAMETER
+    assert(ex.WriteU64(kOffset, 2) && read(true, h_async, 4, kOffset) == 0 && buf_str(4) == content.substr(2, 4));
+    assert(sys(true, "NtClose", {h_async}) == 0);
+    const uint64_t event = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "CreateEventW"), {0, 1, 0, 0});
+    assert(event != 0 && read(true, event, 4, 0) == 0xC0000024); // OBJECT_TYPE_MISMATCH
+    assert(read(true, 0x7770, 4, 0) == 0xC0000008);               // INVALID_HANDLE
+
+    // Win32 GetFileAttributesW resolves \\.\GLOBALROOT names like C:\ ones.
+    put_w(kWide, "\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin");
+    const uint64_t gfa = ex.AddImportTrampoline("kernel32.dll", "GetFileAttributesW");
+    const uint64_t attr_global = ex.CallGuest(gfa, {kWide});
+    put_w(kWide, "C:\\Game\\data\\f.bin");
+    assert(attr_global == ex.CallGuest(gfa, {kWide}) && (attr_global & 0x20));
+    put_w(kWide, "C:\\Game\\data\\nope.bin");
+    assert(ex.CallGuest(gfa, {kWide}) == 0xFFFFFFFFull);
+    assert(!ex.GuestCallFailed());
+
+    // A class the emulation does not model stops instead of answering.
+    assert(create(true, "\\??\\C:\\Game\\data\\f.bin", kRead, 1, kSyncFile) == 0);
+    sys(true, "NtQueryInformationFile", {handle(), kIosb, kInfo, 64, 9}); // FileNameInformation
+    assert(ex.GuestCallFailed());
+
+    fs::remove_all(root);
+    std::cout << "[x64_hybrid] NT file I/O (path table, Rtl*PathName, NtCreateFile/NtReadFile/NtQueryInformationFile, "
+                 "GLOBALROOT, NTSTATUS) OK" << std::endl;
+}
+
 // Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Entry 0x1436f9e70 calls
 // __security_init_cookie (0x1436fab38), which reads GetSystemTimeAsFileTime, GetCurrentThreadId,
 // GetCurrentProcessId and QueryPerformanceCounter, then jumps to __scrt_common_main_seh.
@@ -840,11 +1168,22 @@ void TestPrintfFamily() {
 //    NtMapViewOfSection/NtUnmapViewOfSection + NtClose), NtQueryInformationProcess(0) +
 //    NtReadVirtualMemory over PEB->Ldr, NtQueryVirtualMemory(MemoryMappedFilenameInformation) on
 //    the image, which it formats as \\.\GLOBALROOT + NT path with swprintf_s(L"%.*ls") at 0x1410c4590.
-//  - __stdio_common_vswprintf_s (UCRT printf family, x64_printf.cpp) now runs; the path then goes to
-//    the game's own CreateFileW (0x14389b924: GENERIC_READ, OPEN_EXISTING), which looks up
-//    ntdll!RtlDosPathNameToNtPathName_U by hash (0x280771943fbb75c2) in the loader's exports.
-//  - Stop: MemoryFault at rip 0 (call through the NULL result of that lookup: the synthetic ntdll
-//    has no such export, nor the NtCreateFile / NtReadFile the wrapper would call next).
+//  - __stdio_common_vswprintf_s (UCRT printf family) formats, with XOR-obfuscated templates,
+//    \\.\GLOBALROOT\Device\HarddiskVolume3\...\Age of Mythology Retold\athens.dat (6 MB, next to
+//    the exe) and passes it to the game's own CreateFileW (0x14389b924): it resolves
+//    ntdll!RtlDosPathNameToNtPathName_U (hash 0x280771943fbb75c2, cached at 0x1453e0490), builds
+//    OBJECT_ATTRIBUTES (OBJ_CASE_INSENSITIVE) and calls NtCreateFile through its SYSCALL wrapper
+//    0x1438c77a0 (0x80100080, FileAttributes 0x80, share READ, FILE_OPEN, SYNCHRONOUS_IO_NONALERT |
+//    NON_DIRECTORY_FILE), then frees the NT name with RtlFreeHeap (hash 0xf6af3bb4dc3ae595) on
+//    GetProcessHeap(). 0x14389e6c5 only checks that the file opens (NtClose right after);
+//    0x14389ec57 opens it again and keeps the handle: NtCreateSection on the file (0x14389b814,
+//    PAGE_READONLY), its size (0x14389c66c, NtQueryInformationFile).
+//  - Stop: kernelbase!GetSystemTime (no shim), resolved by hash 0x9901bad9060f680f and tail-jumped
+//    from 0x1438ad43c, returning to 0x14389ece8. The code there is a clock check on athens.dat:
+//    SystemTimeToFileTime (hash 0xc7aa756d4b7283db, 0x1438afd7c), the file's times (0x14389c6d0,
+//    NtQueryInformationFile through 0x1438c7876), "file newer than now" and FileTimeToSystemTime
+//    (hash 0xa46eb944b9470d97, 0x1438ab33c) "year < 2005" clear a flag at [rbx+0x878]; then
+//    0x14389e97c (the view of the section).
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -965,17 +1304,17 @@ void TestAomRetoldPrologue() {
     X64HybridExecutor::MemoryInfo near_image;
     assert(ex.VirtualQuery(0x147140000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40);
+    assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
     if (stats.initterm_done == 14) {
         assert(stats.current_initializer == 0x143709580ull);
-        // Stop: call through a NULL pointer at the end of initializer #15. The caller is
-        // CreateFileW's reimplementation (0x14389b924, called at 0x14389e69a-0x14389e6c5 with the
-        // \\.\GLOBALROOT path just formatted): it caches ntdll!RtlDosPathNameToNtPathName_U, looked
-        // up by FNV-1a hash 0x280771943fbb75c2 over the PEB->Ldr modules' exports (resolver
-        // 0x14389bab0), and the synthetic ntdll does not export it.
-        assert(r.reason == X64StopReason::MemoryFault && r.rip == 0);
-        assert(called("__stdio_common_vswprintf_s"));
-        const auto& log = ex.ImportLog();
-        assert(!log.empty() && log.back().function == "__stdio_common_vswprintf_s" && log.back().caller_rip == 0x1410c45cfull);
+        // athens.dat opened twice through \\.\GLOBALROOT, then mapped (see the comment above).
+        int opens = 0;
+        for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
+        assert(opens == 2 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        // Stop: the clock check's GetSystemTime (kernelbase, resolved by hash, no shim yet).
+        assert(r.reason == X64StopReason::UnsupportedImport);
+        assert(r.import_dll == "kernelbase.dll" && r.import_function == "GetSystemTime");
+        assert(r.import_caller_rip == 0x1438ad43cull && r.import_return_address == 0x14389ece8ull);
     }
 }
 
@@ -992,6 +1331,7 @@ int main() {
     TestDirectSyscalls();
     TestPrintfFormatter();
     TestPrintfFamily();
+    TestNtFileIo();
     TestAomRetoldPrologue();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;

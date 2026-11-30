@@ -1,5 +1,6 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
+#include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,8 +49,6 @@ std::string Lower(std::string s) {
     return s;
 }
 
-std::string AbsoluteWindowsPath(const std::string& cwd, std::string p);
-
 struct State {
     X64CrtShimConfig cfg;
     std::string command_line;
@@ -79,8 +79,14 @@ struct State {
     bool tls_used[kTlsSlots] = {};
     uint64_t next_heap_handle = kProcessHeapHandle + 0x10000;
     // Kernel objects (events, mutexes, semaphores). Handles are multiples of 4 from 0x100.
+    // An open host file (read-only: the shims never write to the host). Shared by every handle
+    // to the same file object, closed with the last one.
+    struct HostFile {
+        int fd = -1;
+        ~HostFile() { if (fd >= 0) ::close(fd); }
+    };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -91,6 +97,12 @@ struct State {
         uint32_t section_protect = 0;
         uint64_t section_view = 0;         // base of the mapped view, 0 when unmapped
         uint64_t section_view_size = 0;    // bytes of the section that view shows
+        // File object (NtCreateFile / NtOpenFile).
+        std::shared_ptr<HostFile> file;
+        GuestFileLookup file_info;         // what was opened (host path, stat at open time)
+        uint32_t file_access = 0;          // granted ACCESS_MASK (generic rights mapped)
+        bool file_synchronous = false;     // FILE_SYNCHRONOUS_IO_(NON)ALERT: keeps a position
+        uint64_t file_position = 0;        // CurrentByteOffset
         std::string name;
         int refs = 1;
     };
@@ -111,25 +123,8 @@ struct State {
     };
     std::vector<ThreadRecord> threads;
 
-    // Host path for a Windows path through cfg.path_map; empty when no prefix matches.
-    std::string HostPath(const std::string& win) const {
-        const std::string abs = AbsoluteWindowsPath(current_dir, win);
-        const std::string low = Lower(abs);
-        size_t best = 0;
-        std::string host;
-        for (const auto& [prefix, dir] : cfg.path_map) {
-            std::string pl = Lower(prefix);
-            while (pl.size() > 3 && pl.back() == '\\') pl.pop_back();
-            const bool match = low == pl || (low.rfind(pl, 0) == 0 && (pl.back() == '\\' || low[pl.size()] == '\\'));
-            if (match && pl.size() >= best) {
-                best = pl.size();
-                std::string rest = abs.substr(pl.size());
-                for (char& c : rest) if (c == '\\') c = '/';
-                host = dir + rest;
-            }
-        }
-        return host;
-    }
+    // The one guest-name -> host translation (Win32 and NT file shims alike).
+    GuestPathMap paths;
 };
 
 // ---- guest memory helpers ----
@@ -226,31 +221,6 @@ bool IsSystemDll(const std::string& dll) {
     return dll == "kernel32.dll" || dll == "kernelbase.dll" || dll == "ntdll.dll";
 }
 
-// Absolute Windows path for `p` (drive-relative and relative paths resolved against cwd, "." and
-// ".." collapsed, '/' accepted as a separator).
-std::string AbsoluteWindowsPath(const std::string& cwd, std::string p) {
-    for (char& c : p) if (c == '/') c = '\\';
-    if (p.rfind("\\\\?\\", 0) == 0) p = p.substr(4);
-    std::string full;
-    if (p.size() >= 2 && p[1] == ':') full = p.size() >= 3 && p[2] == '\\' ? p : cwd + "\\" + p.substr(2);
-    else if (!p.empty() && p[0] == '\\') full = cwd.substr(0, 2) + p;
-    else full = cwd + "\\" + p;
-    std::vector<std::string> parts;
-    size_t i = 3;
-    std::string drive = full.substr(0, 2);
-    while (i <= full.size()) {
-        size_t j = full.find('\\', i);
-        if (j == std::string::npos) j = full.size();
-        std::string part = full.substr(i, j - i);
-        if (part == "..") { if (!parts.empty()) parts.pop_back(); }
-        else if (!part.empty() && part != ".") parts.push_back(part);
-        i = j + 1;
-    }
-    std::string out = drive + "\\";
-    for (size_t k = 0; k < parts.size(); ++k) out += (k ? "\\" : "") + parts[k];
-    return out;
-}
-
 // Windows command-line splitting (CommandLineToArgvW / CRT rules for quotes and backslashes).
 std::vector<std::string> SplitCommandLine(const std::string& cl) {
     std::vector<std::string> out;
@@ -331,11 +301,6 @@ constexpr uint32_t kStatusNotCommitted = 0xC000002D;
 constexpr uint32_t kStatusAccessViolation = 0xC0000005;
 constexpr uint32_t kStatusInfoLengthMismatch = 0xC0000004;
 constexpr uint32_t kStatusMemoryNotAllocated = 0xC00000A0;
-
-// NT object-manager name of drive C: (what QueryDosDeviceW("C:") answers). Environment, not game
-// behaviour: a common volume number for C: on a single-disk GPT Windows 10 install.
-// Every shim that turns a DOS path into an NT path, or back, must use this one value.
-constexpr const char* kNtDeviceForDriveC = "\\Device\\HarddiskVolume3";
 
 uint64_t PageDown(uint64_t v) { return v & ~(X64HybridExecutor::kPageSize - 1); }
 uint64_t PageUp(uint64_t v) { return (v + X64HybridExecutor::kPageSize - 1) & ~(X64HybridExecutor::kPageSize - 1); }
@@ -532,23 +497,61 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
     });
     // NtCreateSection(PHANDLE, DesiredAccess, ObjectAttributes, PLARGE_INTEGER MaximumSize,
     //                 SectionPageProtection, AllocationAttributes, FileHandle)
-    // Only anonymous sections backed by the paging file (FileHandle NULL, SEC_COMMIT), the kind
-    // CreateToolhelp32Snapshot creates for its snapshot.
+    // Unnamed SEC_COMMIT sections only: backed by the paging file (FileHandle NULL, the kind
+    // CreateToolhelp32Snapshot creates for its snapshot) or by a data file opened with NtCreateFile
+    // (its contents at creation time; the file object is read-only, so a writable mapping of it is
+    // STATUS_ACCESS_DENIED and nothing is ever written back to the host).
     ex.RegisterSyscall("NtCreateSection", [st](E& e) -> uint32_t {
         const uint64_t handle_p = e.SyscallArg(0), attrs = e.SyscallArg(2), size_p = e.SyscallArg(3), file = e.SyscallArg(6);
         const uint32_t protect = static_cast<uint32_t>(e.SyscallArg(4)), alloc = static_cast<uint32_t>(e.SyscallArg(5));
-        if (file != 0 || attrs != 0 || alloc != 0x8000000) { // SEC_COMMIT
-            e.StopSyscall("only unnamed SEC_COMMIT sections without a file are modelled (FileHandle " + Hex(file) +
+        if (attrs != 0 || alloc != 0x8000000) { // SEC_COMMIT
+            e.StopSyscall("only unnamed SEC_COMMIT sections are modelled (FileHandle " + Hex(file) +
                           ", ObjectAttributes " + Hex(attrs) + ", AllocationAttributes " + Hex(alloc) + ")");
             return 0;
         }
         uint64_t size = 0;
-        if (size_p == 0 || !e.ReadU64(size_p, size)) return kStatusInvalidParameter; // a pagefile section needs a size
-        if (size == 0 || size > (1ull << 32)) return kStatusInvalidParameter;
+        if (size_p != 0 && !e.ReadU64(size_p, size)) return kStatusAccessViolation;
         auto o = std::make_shared<State::KObject>();
         o->kind = State::KObject::Section;
-        o->section_bytes.assign(static_cast<size_t>(size), 0);
         o->section_protect = protect;
+        if (file == 0) {
+            if (size_p == 0) return kStatusInvalidParameter; // a pagefile section needs a size
+            if (size == 0 || size > (1ull << 32)) return kStatusInvalidParameter;
+            o->section_bytes.assign(static_cast<size_t>(size), 0);
+        } else {
+            auto it = st->handles.find(file);
+            if (it == st->handles.end()) return kStatusInvalidHandle;
+            const auto& f = it->second;
+            if (f->kind != State::KObject::File) return 0xC0000024; // STATUS_OBJECT_TYPE_MISMATCH
+            // The file access each page protection needs: FILE_READ_DATA, FILE_EXECUTE for the
+            // executable ones, FILE_WRITE_DATA for shared writable views (never granted here).
+            uint32_t need = 0;
+            switch (protect & 0xFF) {
+                case 0x02: case 0x08: need = 0x1; break;          // PAGE_READONLY / PAGE_WRITECOPY
+                case 0x20: case 0x80: need = 0x1 | 0x20; break;   // PAGE_EXECUTE_READ / _WRITECOPY
+                case 0x04: case 0x40: need = 0x1 | 0x2; break;    // PAGE_READWRITE / PAGE_EXECUTE_READWRITE
+                default: return 0xC0000045;                       // STATUS_INVALID_PAGE_PROTECTION
+            }
+            if ((f->file_access & need) != need) return 0xC0000022; // STATUS_ACCESS_DENIED
+            if (f->file_info.IsDirectory()) return 0xC0000010;    // STATUS_INVALID_DEVICE_REQUEST
+            struct stat sb {};
+            if (::fstat(f->file->fd, &sb) != 0) return 0xC0000022;
+            const uint64_t file_size = static_cast<uint64_t>(sb.st_size);
+            if (size == 0) size = file_size;
+            if (size == 0) return 0xC000011E;                     // STATUS_MAPPED_FILE_SIZE_ZERO
+            if (size > file_size) return 0xC0000040;              // STATUS_SECTION_TOO_BIG (read-only file)
+            if (size > (1ull << 32)) { e.StopSyscall("file sections over 4 GiB not modelled"); return 0; }
+            o->section_bytes.resize(static_cast<size_t>(size));
+            size_t done = 0;
+            while (done < o->section_bytes.size()) {
+                const ssize_t n = ::pread(f->file->fd, o->section_bytes.data() + done, o->section_bytes.size() - done,
+                                          static_cast<off_t>(done));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                done += static_cast<size_t>(n);
+            }
+            if (done != o->section_bytes.size()) return 0xC0000185; // STATUS_IO_DEVICE_ERROR
+        }
         const uint64_t h = st->NewHandle(o);
         if (!e.WriteU64(handle_p, h)) { st->handles.erase(h); return kStatusAccessViolation; }
         return kStatusSuccess;
@@ -676,11 +679,338 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
     });
 }
 
+
+// ---- NT file I/O (ntdll Rtl path helpers + file syscalls) ----
+// Files are host files reached through State::paths (the same translation the Win32 file shims
+// use), opened read-only: an access that would write, or a disposition that would create or
+// overwrite, never reaches the host. File handles live in State::handles with every other kernel
+// object, so NtClose and CloseHandle both close them.
+
+constexpr uint32_t kStatusInvalidDeviceRequest = 0xC0000010;
+constexpr uint32_t kStatusEndOfFile = 0xC0000011;
+constexpr uint32_t kStatusAccessDenied = 0xC0000022;
+constexpr uint32_t kStatusObjectTypeMismatch = 0xC0000024;
+constexpr uint32_t kStatusObjectNameInvalid = 0xC0000033;
+constexpr uint32_t kStatusObjectNameNotFound = 0xC0000034;
+constexpr uint32_t kStatusObjectNameCollision = 0xC0000035;
+constexpr uint32_t kStatusObjectPathNotFound = 0xC000003A;
+constexpr uint32_t kStatusObjectPathSyntaxBad = 0xC000003B;
+constexpr uint32_t kStatusFileIsADirectory = 0xC00000BA;
+constexpr uint32_t kStatusNotADirectory = 0xC0000103;
+constexpr uint32_t kStatusNameTooLong = 0xC0000106;
+
+// ACCESS_MASK bits (winnt.h) and the file object's generic mapping.
+constexpr uint32_t kFileReadData = 0x0001;
+constexpr uint32_t kSynchronize = 0x00100000;
+constexpr uint32_t kMaximumAllowed = 0x02000000;
+constexpr uint32_t kAccessSystemSecurity = 0x01000000;
+constexpr uint32_t kFileGenericRead = 0x120089, kFileGenericWrite = 0x120116, kFileGenericExecute = 0x1200A0,
+                   kFileAllAccess = 0x1F01FF;
+// FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES |
+// DELETE | WRITE_DAC | WRITE_OWNER
+constexpr uint32_t kFileWriteRights = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000;
+
+uint32_t MapFileAccess(uint32_t access) {
+    uint32_t m = access & 0x00FFFFFFu;
+    if (access & 0x80000000u) m |= kFileGenericRead;
+    if (access & 0x40000000u) m |= kFileGenericWrite;
+    if (access & 0x20000000u) m |= kFileGenericExecute;
+    if (access & 0x10000000u) m |= kFileAllAccess;
+    // MAXIMUM_ALLOWED on a file the caller may only read (the guest's view of every host file).
+    if (access & kMaximumAllowed) m = (m & ~kMaximumAllowed) | kFileGenericRead | kFileGenericExecute;
+    return m;
+}
+
+uint32_t LookupStatus(const GuestFileLookup& f) {
+    switch (f.status) {
+        case GuestFileLookup::Found: return kStatusSuccess;
+        case GuestFileLookup::NameNotFound: return kStatusObjectNameNotFound;
+        case GuestFileLookup::PathNotFound: return kStatusObjectPathNotFound;
+        case GuestFileLookup::NameInvalid: return kStatusObjectNameInvalid;
+        case GuestFileLookup::PathSyntaxBad: return kStatusObjectPathSyntaxBad;
+        case GuestFileLookup::NotModelled: break;
+    }
+    return 0;
+}
+
+std::u16string ReadWN(const X64HybridExecutor& ex, uint64_t va, size_t chars) {
+    std::u16string s(chars, u'\0');
+    if (chars != 0 && !ex.ReadMem(va, &s[0], 2 * chars)) return std::u16string();
+    return s;
+}
+
+bool WriteIoStatus(X64HybridExecutor& ex, uint64_t iosb, uint32_t status, uint64_t information) {
+    return ex.WriteU32(iosb, status) && ex.WriteU64(iosb + 8, information);
+}
+
+void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
+    using E = X64HybridExecutor;
+    using H = X64HybridExecutor::ImportHandler;
+    auto reg = [&](const char* name, H h) {
+        ex.AddLoaderExport("ntdll.dll", name); // found by code that walks ntdll's export directory
+        ex.RegisterImport(name, std::move(h));
+    };
+
+    // RtlDosPathNameToNtPathName_U(PCWSTR DosFileName, PUNICODE_STRING NtFileName, PWSTR* FilePart,
+    //                              PRTL_RELATIVE_NAME_U RelativeName)
+    // NtFileName->Buffer comes from the process heap (RtlFreeUnicodeString / RtlFreeHeap release it).
+    // RelativeName is returned empty (no ContainingDirectory): the full NT name is always usable.
+    auto dos_to_nt = [st](E& e) -> uint32_t {
+        const uint64_t dos_p = e.Arg(0), out = e.Arg(1), part_p = e.Arg(2), rel_p = e.Arg(3);
+        if (dos_p == 0 || out == 0) return kStatusObjectNameInvalid;
+        const std::u16string dos = ReadW(e, dos_p, 0x8000);
+        std::string nt;
+        size_t part = std::string::npos;
+        if (!DosPathToNtPath(st->current_dir, Utf16ToUtf8(dos), nt, &part)) return kStatusObjectNameInvalid;
+        const std::u16string w = Utf8ToUtf16(nt);
+        if (2 * w.size() + 2 > 0xFFFE) return kStatusNameTooLong;
+        const uint64_t buf = AllocWString(e, w);
+        if (buf == 0) return kStatusNoMemory;
+        const uint16_t len = static_cast<uint16_t>(2 * w.size()), max = static_cast<uint16_t>(len + 2);
+        if (!e.WriteMem(out, &len, 2) || !e.WriteMem(out + 2, &max, 2) || !e.WriteU32(out + 4, 0) || !e.WriteU64(out + 8, buf))
+            return kStatusAccessViolation;
+        if (part_p) e.WriteU64(part_p, part == std::string::npos ? 0 : buf + 2 * part);
+        if (rel_p) GuestFill(e, rel_p, 0, 32); // RTL_RELATIVE_NAME_U: RelativeName, ContainingDirectory, CurDirRef
+        return kStatusSuccess;
+    };
+    reg("RtlDosPathNameToNtPathName_U", [dos_to_nt](X64CpuState& cpu, E& e) {
+        Ret(cpu, dos_to_nt(e) == kStatusSuccess ? 1 : 0); // BOOLEAN
+        return true;
+    });
+    reg("RtlDosPathNameToNtPathName_U_WithStatus", [dos_to_nt](X64CpuState& cpu, E& e) {
+        Ret(cpu, dos_to_nt(e));
+        return true;
+    });
+    // RtlInitUnicodeString(PUNICODE_STRING Destination, PCWSTR Source): no copy, Length capped at
+    // 0xFFFC bytes.
+    reg("RtlInitUnicodeString", [](X64CpuState&, E& e) {
+        const uint64_t dst = e.Arg(0), src = e.Arg(1);
+        uint16_t len = 0, max = 0;
+        if (src) {
+            const size_t n = ReadW(e, src, 0x7FFF).size();
+            len = static_cast<uint16_t>(std::min<size_t>(2 * n, 0xFFFC));
+            max = static_cast<uint16_t>(len + 2);
+        }
+        return e.WriteMem(dst, &len, 2) && e.WriteMem(dst + 2, &max, 2) && e.WriteU64(dst + 8, src);
+    });
+    // RtlFreeUnicodeString(PUNICODE_STRING): frees Buffer on the process heap and zeroes the string.
+    reg("RtlFreeUnicodeString", [](X64CpuState&, E& e) {
+        const uint64_t us = e.Arg(0);
+        uint64_t buf = 0;
+        if (!e.ReadU64(us + 8, buf)) return false;
+        if (buf != 0) {
+            e.HeapFree(buf);
+            GuestFill(e, us, 0, 16);
+        }
+        return true;
+    });
+
+    // Shared by NtCreateFile and NtOpenFile.
+    auto open_file = [st](E& e, uint64_t handle_p, uint32_t access, uint64_t oa, uint64_t iosb, uint32_t share,
+                          uint32_t disposition, uint32_t options) -> uint32_t {
+        (void)share; // one process: no other opener can conflict
+        uint32_t oa_len = 0;
+        uint64_t root = 0, name_p = 0;
+        if (oa == 0 || !e.ReadU32(oa, oa_len) || !e.ReadU64(oa + 8, root) || !e.ReadU64(oa + 0x10, name_p))
+            return kStatusAccessViolation;
+        if (oa_len != 0x30) return kStatusInvalidParameter;
+        if (root != 0) { e.StopSyscall("opens relative to a RootDirectory handle are not modelled"); return 0; }
+        if (name_p == 0) { e.StopSyscall("OBJECT_ATTRIBUTES without an ObjectName not modelled"); return 0; }
+        uint16_t name_len = 0;
+        uint64_t name_buf = 0;
+        if (!e.ReadMem(name_p, &name_len, 2) || !e.ReadU64(name_p + 8, name_buf)) return kStatusAccessViolation;
+        if (name_len & 1) return kStatusObjectNameInvalid;
+        const std::string nt = Utf16ToUtf8(ReadWN(e, name_buf, name_len / 2));
+        if ((options & 0x1) && (options & 0x40)) return kStatusInvalidParameter; // DIRECTORY_FILE + NON_DIRECTORY_FILE
+        if (options & (0x1000 | 0x2000)) { // FILE_DELETE_ON_CLOSE / FILE_OPEN_BY_FILE_ID
+            e.StopSyscall("CreateOptions " + Hex(options) + " not modelled");
+            return 0;
+        }
+        const bool synchronous = (options & 0x30) != 0; // FILE_SYNCHRONOUS_IO_ALERT / _NONALERT
+        if (synchronous && !(access & kSynchronize) && !(access & 0x10000000u)) return kStatusInvalidParameter;
+        if (access & kAccessSystemSecurity) { e.StopSyscall("ACCESS_SYSTEM_SECURITY not modelled"); return 0; }
+        if (disposition > 5) return kStatusInvalidParameter;
+        const GuestFileLookup f = st->paths.FromNt(nt);
+        if (st->cfg.trace_files)
+            std::fprintf(stderr, "[x64 files] NtCreateFile \"%s\" -> \"%s\" status %d\n", nt.c_str(), f.host.c_str(),
+                         static_cast<int>(f.status));
+        if (f.status == GuestFileLookup::NotModelled) { e.StopSyscall(f.why + " not modelled (" + nt + ")"); return 0; }
+        if (f.status != GuestFileLookup::Found) {
+            if (f.status == GuestFileLookup::NameNotFound && disposition != 1 && disposition != 4) {
+                // FILE_SUPERSEDE / FILE_CREATE / FILE_OPEN_IF / FILE_OVERWRITE_IF would create it.
+                e.StopSyscall("creating " + nt + " not modelled (the host view is read-only)");
+                return 0;
+            }
+            return LookupStatus(f);
+        }
+        const bool dir = f.IsDirectory();
+        if (f.trailing_separator && !dir) return kStatusObjectNameInvalid;
+        if (disposition == 2) return kStatusObjectNameCollision; // FILE_CREATE on an existing name
+        const uint32_t granted = MapFileAccess(access);
+        // Writing, or replacing the contents (SUPERSEDE / OVERWRITE / OVERWRITE_IF), is denied.
+        if ((granted & kFileWriteRights) || disposition == 0 || disposition == 4 || disposition == 5) return kStatusAccessDenied;
+        if ((options & 0x1) && !dir) return kStatusNotADirectory;
+        if ((options & 0x40) && dir) return kStatusFileIsADirectory;
+        auto hf = std::make_shared<State::HostFile>();
+        hf->fd = ::open(f.host.c_str(), O_RDONLY);
+        if (hf->fd < 0) return errno == EACCES ? kStatusAccessDenied : kStatusObjectNameNotFound;
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::File;
+        o->file = hf;
+        o->file_info = f;
+        o->file_access = granted;
+        o->file_synchronous = synchronous;
+        const uint64_t h = st->NewHandle(o);
+        if (!e.WriteU64(handle_p, h)) { st->handles.erase(h); return kStatusAccessViolation; }
+        if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 1); // FILE_OPENED
+        return kStatusSuccess;
+    };
+    // NtCreateFile(PHANDLE, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize,
+    //              FileAttributes, ShareAccess, CreateDisposition, CreateOptions, EaBuffer, EaLength)
+    ex.RegisterSyscall("NtCreateFile", [open_file](E& e) -> uint32_t {
+        if (e.SyscallArg(9) != 0 && e.SyscallArg(10) != 0) { e.StopSyscall("extended attributes (EaBuffer) not modelled"); return 0; }
+        return open_file(e, e.SyscallArg(0), static_cast<uint32_t>(e.SyscallArg(1)), e.SyscallArg(2), e.SyscallArg(3),
+                         static_cast<uint32_t>(e.SyscallArg(6)), static_cast<uint32_t>(e.SyscallArg(7)),
+                         static_cast<uint32_t>(e.SyscallArg(8)));
+    });
+    // NtOpenFile(PHANDLE, DesiredAccess, ObjectAttributes, IoStatusBlock, ShareAccess, OpenOptions)
+    ex.RegisterSyscall("NtOpenFile", [open_file](E& e) -> uint32_t {
+        return open_file(e, e.SyscallArg(0), static_cast<uint32_t>(e.SyscallArg(1)), e.SyscallArg(2), e.SyscallArg(3),
+                         static_cast<uint32_t>(e.SyscallArg(4)), 1 /* FILE_OPEN */, static_cast<uint32_t>(e.SyscallArg(5)));
+    });
+
+    // The file object behind a handle: STATUS_INVALID_HANDLE when there is none, and
+    // STATUS_OBJECT_TYPE_MISMATCH for another kind of object.
+    auto get_file = [st](uint64_t h, uint32_t& status) -> std::shared_ptr<State::KObject> {
+        auto it = st->handles.find(h);
+        if (it == st->handles.end()) { status = kStatusInvalidHandle; return nullptr; }
+        if (it->second->kind != State::KObject::File) { status = kStatusObjectTypeMismatch; return nullptr; }
+        status = kStatusSuccess;
+        return it->second;
+    };
+
+    // NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length,
+    //            PLARGE_INTEGER ByteOffset, PULONG Key)
+    // Completes synchronously. On a synchronous handle a missing ByteOffset, or
+    // FILE_USE_FILE_POINTER_POSITION, reads at the current position, which then advances.
+    ex.RegisterSyscall("NtReadFile", [get_file](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get_file(e.SyscallArg(0), status);
+        if (!o) return status;
+        if (e.SyscallArg(1) != 0 || e.SyscallArg(2) != 0) {
+            e.StopSyscall("NtReadFile with an Event or an APC routine not modelled");
+            return 0;
+        }
+        const uint64_t iosb = e.SyscallArg(4), buf = e.SyscallArg(5), off_p = e.SyscallArg(7);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(6));
+        if (!(o->file_access & kFileReadData)) return kStatusAccessDenied;
+        if (o->file_info.IsDirectory()) return kStatusInvalidDeviceRequest;
+        uint64_t offset = o->file_position;
+        bool use_position = o->file_synchronous;
+        if (off_p != 0) {
+            uint64_t v = 0;
+            if (!e.ReadU64(off_p, v)) return kStatusAccessViolation;
+            if (v == 0xFFFFFFFFFFFFFFFEull) { // FILE_USE_FILE_POINTER_POSITION
+                if (!o->file_synchronous) return kStatusInvalidParameter;
+            } else {
+                if (static_cast<int64_t>(v) < 0) return kStatusInvalidParameter;
+                offset = v;
+                use_position = o->file_synchronous;
+            }
+        } else if (!o->file_synchronous) {
+            return kStatusInvalidParameter; // an asynchronous handle has no position
+        }
+        if (len != 0 && !e.Memory().IsMapped(buf, 1)) return kStatusAccessViolation;
+        std::vector<uint8_t> data(len);
+        uint64_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::pread(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += static_cast<uint64_t>(n);
+        }
+        if (len != 0 && done == 0) {
+            if (iosb) WriteIoStatus(e, iosb, kStatusEndOfFile, 0);
+            return kStatusEndOfFile;
+        }
+        if (done != 0 && !e.WriteMem(buf, data.data(), static_cast<size_t>(done))) return kStatusAccessViolation;
+        if (use_position) o->file_position = offset + done;
+        if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, done);
+        return kStatusSuccess;
+    });
+
+    // NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass)
+    ex.RegisterSyscall("NtQueryInformationFile", [get_file](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get_file(e.SyscallArg(0), status);
+        if (!o) return status;
+        const uint64_t iosb = e.SyscallArg(1), out = e.SyscallArg(2);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3)), cls = static_cast<uint32_t>(e.SyscallArg(4));
+        struct stat sb {};
+        if (::fstat(o->file->fd, &sb) != 0) sb = o->file_info.st;
+        GuestFileLookup now = o->file_info;
+        now.st = sb;
+        const bool dir = S_ISDIR(sb.st_mode);
+        std::vector<uint8_t> data;
+        auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+        auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+        switch (cls) {
+            case 4: { // FileBasicInformation: 4 FILETIMEs + FileAttributes
+                data.assign(40, 0);
+                uint64_t t[4];
+                now.FileTimes(t);
+                for (int k = 0; k < 4; ++k) put64(8 * k, t[k]);
+                put32(32, now.Attributes());
+                break;
+            }
+            case 5: { // FileStandardInformation
+                data.assign(24, 0);
+                const uint64_t size = dir ? 0 : static_cast<uint64_t>(sb.st_size);
+                put64(0, (size + 4095) & ~4095ull); // AllocationSize: whole 4 KiB NTFS clusters
+                put64(8, size);                     // EndOfFile
+                put32(16, 1);                       // NumberOfLinks
+                data[20] = 0;                       // DeletePending
+                data[21] = dir ? 1 : 0;             // Directory
+                break;
+            }
+            case 14: // FilePositionInformation
+                data.assign(8, 0);
+                put64(0, o->file_position);
+                break;
+            default:
+                e.StopSyscall("FileInformationClass " + std::to_string(cls) + " not modelled");
+                return 0;
+        }
+        if (len < data.size()) return kStatusInfoLengthMismatch;
+        if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+        if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+        return kStatusSuccess;
+    });
+
+    // NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass)
+    ex.RegisterSyscall("NtSetInformationFile", [get_file](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get_file(e.SyscallArg(0), status);
+        if (!o) return status;
+        const uint64_t iosb = e.SyscallArg(1), in = e.SyscallArg(2);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3)), cls = static_cast<uint32_t>(e.SyscallArg(4));
+        if (cls != 14) { e.StopSyscall("FileInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
+        if (len < 8) return kStatusInfoLengthMismatch;
+        uint64_t pos = 0;
+        if (!e.ReadU64(in, pos)) return kStatusAccessViolation;
+        if (static_cast<int64_t>(pos) < 0) return kStatusInvalidParameter;
+        o->file_position = pos;
+        if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 0);
+        return kStatusSuccess;
+    });
+}
+
 } // namespace
 
 void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimConfig& config) {
     auto st = std::make_shared<State>();
     st->cfg = config;
+    st->paths.prefixes = config.path_map;
     ex.SetMainModulePath(config.module_path);
     st->command_line = config.command_line.empty() ? "\"" + config.module_path + "\"" : config.command_line;
     // Steam starts the game with the working directory set to the install folder.
@@ -1807,6 +2137,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
 
     RegisterNtSyscalls(ex, st);
+    RegisterNtFileIo(ex, st);
 
     // ---- TLS (TEB inline slots) ----
     reg("TlsAlloc", [st](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -2310,22 +2641,25 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 
     // ---- files (read-only view through path_map) ----
     auto file_attributes = [st](X64CpuState& cpu, X64HybridExecutor& e, const std::string& win) {
-        const std::string host = st->HostPath(win);
-        struct stat sb {};
-        const bool found = !host.empty() && ::stat(host.c_str(), &sb) == 0;
-        if (st->cfg.trace_files) std::fprintf(stderr, "[x64 files] GetFileAttributes \"%s\" -> \"%s\" %s\n", win.c_str(), host.c_str(), found ? "found" : "missing");
-        if (!found) {
-            // ERROR_PATH_NOT_FOUND when the parent folder is missing too.
-            const size_t slash = host.find_last_of('/');
-            struct stat pb {};
-            const bool parent = !host.empty() && slash != std::string::npos && ::stat(host.substr(0, slash).c_str(), &pb) == 0;
-            SetLastError(e, parent ? kErrorFileNotFound : 3);
-            Ret(cpu, 0xFFFFFFFFull); // INVALID_FILE_ATTRIBUTES
-            return true;
+        const GuestFileLookup f = st->paths.FromWin32(st->current_dir, win);
+        if (st->cfg.trace_files)
+            std::fprintf(stderr, "[x64 files] GetFileAttributes \"%s\" -> \"%s\" %s\n", win.c_str(), f.host.c_str(),
+                         f.status == GuestFileLookup::Found ? "found" : "missing");
+        switch (f.status) {
+            case GuestFileLookup::Found:
+                if (f.trailing_separator && !f.IsDirectory()) break; // "file\" names no file
+                Ret(cpu, f.Attributes());
+                return true;
+            case GuestFileLookup::NameNotFound: SetLastError(e, kErrorFileNotFound); Ret(cpu, 0xFFFFFFFFull); return true;
+            case GuestFileLookup::PathNotFound: SetLastError(e, 3); Ret(cpu, 0xFFFFFFFFull); return true; // ERROR_PATH_NOT_FOUND
+            case GuestFileLookup::NameInvalid:
+            case GuestFileLookup::PathSyntaxBad: break;
+            case GuestFileLookup::NotModelled:
+                std::fprintf(stderr, "[x64 files] GetFileAttributes \"%s\": %s not modelled\n", win.c_str(), f.why.c_str());
+                return false;
         }
-        uint32_t attr = S_ISDIR(sb.st_mode) ? 0x10 : 0x20; // FILE_ATTRIBUTE_DIRECTORY / _ARCHIVE
-        if (!(sb.st_mode & S_IWUSR)) attr |= 0x1;            // FILE_ATTRIBUTE_READONLY
-        Ret(cpu, attr);
+        SetLastError(e, 123); // ERROR_INVALID_NAME
+        Ret(cpu, 0xFFFFFFFFull); // INVALID_FILE_ATTRIBUTES
         return true;
     };
     reg("GetFileAttributesW", [file_attributes](X64CpuState& cpu, X64HybridExecutor& e) { return file_attributes(cpu, e, Narrow(ReadW(e, e.Arg(0)))); });

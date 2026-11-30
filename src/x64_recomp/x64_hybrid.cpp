@@ -2545,6 +2545,9 @@ const std::vector<std::string>& X64HybridExecutor::NtSyscallNames() {
         "NtSetInformationFile", "NtSetInformationProcess", "NtSetInformationThread", "NtSuspendProcess",
         "NtSuspendThread", "NtTerminateProcess", "NtUnloadDriver", "NtUnmapViewOfSection", "NtWaitForMultipleObjects",
         "NtWaitForSingleObject", "NtYieldExecution",
+        // Appended (numbers 0x34+): file I/O that the first block's NtCreateFile / NtQueryInformationFile
+        // need around them (CreateFileW-style open, ReadFile).
+        "NtOpenFile", "NtReadFile",
     };
     return names;
 }
