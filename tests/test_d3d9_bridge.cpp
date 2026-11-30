@@ -2065,6 +2065,150 @@ void TestBackendQueries(macky::MetalBackend& gpu) {
 
 } // namespace
 
+// ---- IUnknown::QueryInterface on the bridge objects (Sims2EP9 0x6beda2 -> 0xecf730 crash at
+// 0xecf754: QI(IID_IDirect3DTexture9) on a bound texture answered E_NOINTERFACE, ppv = NULL).
+
+struct GuidBytes { uint8_t b[16]; };
+GuidBytes Guid(uint32_t d1, uint16_t d2, uint16_t d3, std::initializer_list<uint8_t> d4) {
+    GuidBytes g{};
+    std::memcpy(g.b, &d1, 4);
+    std::memcpy(g.b + 4, &d2, 2);
+    std::memcpy(g.b + 6, &d3, 2);
+    size_t i = 8;
+    for (uint8_t v : d4) g.b[i++] = v;
+    return g;
+}
+
+void BuildQueryInterfaceScript(Script& s, Env& env) {
+    constexpr uint32_t kQi = 0, kRelease = 2, kGetDevice = 3, kGetType = 10, kGetLevelDesc = 17, kGetSurfaceLevel = 18;
+    constexpr uint32_t kDevGetDirect3D = 6, kDevGetDisplayMode = 8, kDevGetCreationParameters = 9;
+    constexpr uint32_t kNoInterface = 0x80004002u, kPointer = 0x80004003u;
+    enum { kUnknown, kResource, kBaseTexture, kTexture, kCube, kSurface, kDevice, kVertexBuffer, kCount };
+    static uint32_t iids = 0, ppv = 0, desc = 0, params = 0, mode = 0, tex = 0, cube = 0, surf = 0, got = 0, dev2 = 0, d3d = 0;
+    static uint32_t rtype = 0;
+    s.Host([&env] {
+        const GuidBytes g[kCount] = {
+            Guid(0x00000000, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}),
+            Guid(0x05EEC05D, 0x8F7D, 0x4362, {0xB9, 0x99, 0xD1, 0xBA, 0xF3, 0x57, 0xC7, 0x04}),
+            Guid(0x580CA87E, 0x1D3C, 0x4D54, {0x99, 0x1D, 0xB7, 0xD3, 0xE3, 0xC2, 0x98, 0xCE}),
+            Guid(0x85C31227, 0x3DE5, 0x4F00, {0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5}),
+            Guid(0xFFF32F81, 0xD953, 0x473A, {0x92, 0x23, 0x93, 0xD6, 0x52, 0xAB, 0xA9, 0x3F}),
+            Guid(0x0CFBAF3A, 0x9FF6, 0x429A, {0x99, 0xB3, 0xA2, 0x79, 0x6A, 0xF8, 0xB8, 0x9B}),
+            Guid(0xD0223B96, 0xBF7A, 0x43FD, {0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB}),
+            Guid(0xB64BB1B5, 0xFD70, 0x4DF6, {0xBF, 0x91, 0x19, 0xD0, 0xA1, 0x24, 0x55, 0xE3}),
+        };
+        iids = env.e.GuestAlloc(sizeof(g));
+        ppv = env.e.GuestAlloc(16u);
+        desc = env.e.GuestAlloc(32u);
+        params = env.e.GuestAlloc(16u);
+        mode = env.e.GuestAlloc(16u);
+        assert(iids && ppv && desc && params && mode);
+        env.e.WriteGuestBytes(iids, g, sizeof(g));
+    });
+    auto iid = [](int i) { return iids + static_cast<uint32_t>(i) * 16u; };
+    auto refs = [&env](uint32_t obj) { return env.U32(obj + 4u); };
+    // QI that must succeed: ppv = obj, one more reference; then Release it back.
+    auto expect_ok = [&s, &env, iid, refs](const uint32_t& obj, int which, const char* what) {
+        static uint32_t before = 0;
+        s.Host([&obj, refs] { before = refs(obj); });
+        s.Com(obj, kQi, [which, iid] { return std::vector<uint32_t>{iid(which), ppv}; }, [&obj, &env, refs, what](uint32_t hr) {
+            if (hr != kOk || env.U32(ppv) != obj || refs(obj) != before + 1u)
+                std::cerr << "[test_d3d9_bridge] QI " << what << " hr=0x" << std::hex << hr << " ppv=0x" << env.U32(ppv) << std::dec << "\n";
+            assert(hr == kOk);
+            assert(env.U32(ppv) == obj);
+            assert(refs(obj) == before + 1u);
+        });
+        s.Com(obj, kRelease, {}, [&obj, refs](uint32_t) { assert(refs(obj) == before); });
+    };
+    // QI that must fail: E_NOINTERFACE, ppv = NULL, refcount unchanged.
+    auto expect_no = [&s, &env, iid, refs](const uint32_t& obj, int which, const char* what) {
+        static uint32_t before = 0;
+        s.Host([&obj, &env, refs] { before = refs(obj); env.e.WriteGuestU32(ppv, 0xDEADBEEFu); });
+        s.Com(obj, kQi, [which, iid] { return std::vector<uint32_t>{iid(which), ppv}; }, [&obj, &env, refs, what](uint32_t hr) {
+            if (hr != kNoInterface || env.U32(ppv) != 0u)
+                std::cerr << "[test_d3d9_bridge] QI " << what << " hr=0x" << std::hex << hr << " ppv=0x" << env.U32(ppv) << std::dec << "\n";
+            assert(hr == kNoInterface);
+            assert(env.U32(ppv) == 0u);
+            assert(refs(obj) == before);
+        });
+    };
+
+    // CreateTexture(8, 8, 1, 0, A8R8G8B8, MANAGED), CreateCubeTexture(8, 1, 0, A8R8G8B8, MANAGED), level-0 surface.
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { tex = env.U32(env.out); assert(tex); });
+    s.ComOk(env.dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{8u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { cube = env.U32(env.out); assert(cube); });
+    s.ComOk(tex, kGetSurfaceLevel, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] { surf = env.U32(env.out); assert(surf); });
+
+    expect_ok(tex, kUnknown, "tex IUnknown");
+    expect_ok(tex, kResource, "tex Resource9");
+    expect_ok(tex, kBaseTexture, "tex BaseTexture9");
+    expect_ok(tex, kTexture, "tex Texture9");
+    expect_no(tex, kCube, "tex CubeTexture9");
+    expect_no(tex, kSurface, "tex Surface9");
+    expect_no(tex, kDevice, "tex Device9");
+
+    expect_ok(cube, kUnknown, "cube IUnknown");
+    expect_ok(cube, kBaseTexture, "cube BaseTexture9");
+    expect_ok(cube, kCube, "cube CubeTexture9");
+    expect_no(cube, kTexture, "cube Texture9");
+
+    expect_ok(surf, kUnknown, "surf IUnknown");
+    expect_ok(surf, kResource, "surf Resource9");
+    expect_ok(surf, kSurface, "surf Surface9");
+    expect_no(surf, kBaseTexture, "surf BaseTexture9");
+    expect_no(surf, kTexture, "surf Texture9");
+
+    expect_ok(env.dev, kUnknown, "dev IUnknown");
+    expect_ok(env.dev, kDevice, "dev Device9");
+    expect_no(env.dev, kTexture, "dev Texture9");
+    expect_no(env.dev, kVertexBuffer, "dev VertexBuffer9");
+
+    // ppvObj == NULL: E_POINTER.
+    s.Com(tex, kQi, [iid] { return std::vector<uint32_t>{iid(kTexture), 0u}; }, [](uint32_t hr) { assert(hr == kPointer); });
+
+    // The Sims2EP9 path, in its call order: 0x6bed4a GetType() == 3 -> QI(IID_IDirect3DTexture9)
+    // -> 0xecf730: GetDevice, GetLevelDesc(0), dev GetCreationParameters, GetDisplayMode(0),
+    // GetDirect3D, GetType, IDirect3D9::CheckDeviceFormat(Usage | D3DUSAGE_QUERY_FILTER) -> 0x6bedde GetLevelDesc(0).
+    s.Com(tex, kGetType, {}, [](uint32_t t) { rtype = t; assert(t == kRtypeTexture); });
+    s.ComOk(tex, kQi, [iid] { return std::vector<uint32_t>{iid(kTexture), ppv}; });
+    s.Host([&env] { got = env.U32(ppv); assert(got == tex); });
+    s.ComOk(got, kGetDevice, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { dev2 = env.U32(env.out); assert(dev2 == env.dev); });
+    s.ComOk(got, kGetLevelDesc, [] { return std::vector<uint32_t>{0u, desc}; });
+    s.Host([&env] {
+        assert(env.U32(desc + 0u) == kFmtA8R8G8B8);      // Format
+        assert(env.U32(desc + 4u) == kRtypeSurface);     // Type
+        assert(env.U32(desc + 12u) == 1u);               // Pool MANAGED
+        assert(env.U32(desc + 24u) == 8u && env.U32(desc + 28u) == 8u); // Width, Height
+    });
+    s.ComOk(dev2, kDevGetCreationParameters, [] { return std::vector<uint32_t>{params}; });
+    s.Host([&env] { assert(env.U32(params + 4u) == 1u); }); // DeviceType HAL
+    s.ComOk(dev2, kDevGetDisplayMode, [] { return std::vector<uint32_t>{0u, mode}; });
+    s.Host([&env] { assert(env.U32(mode + 12u) == kFmtX8R8G8B8); });
+    s.ComOk(dev2, kDevGetDirect3D, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { d3d = env.U32(env.out); assert(d3d == env.d3d9); });
+    s.Com(d3d, kD3d9CheckDeviceFormat,
+          [&env] {
+              return std::vector<uint32_t>{env.U32(params), env.U32(params + 4u), env.U32(mode + 12u),
+                                           env.U32(desc + 8u) | 0x20000u, rtype, env.U32(desc)};
+          },
+          [](uint32_t hr) { assert(hr == kOk); });
+    s.ComOk(got, kGetLevelDesc, [] { return std::vector<uint32_t>{0u, desc}; });
+    s.Com(got, kRelease, {}, {});
+    s.Com(dev2, kRelease, {}, {});
+
+    // Same for the cube twin (0x6bed64 -> 0xed10f0): GetType() == 5 -> QI(IID_IDirect3DCubeTexture9).
+    s.Com(cube, kGetType, {}, [](uint32_t t) { assert(t == kRtypeCube); });
+    s.ComOk(cube, kQi, [iid] { return std::vector<uint32_t>{iid(kCube), ppv}; });
+    s.Host([&env] { got = env.U32(ppv); assert(got == cube); });
+    s.ComOk(got, kGetLevelDesc, [] { return std::vector<uint32_t>{0u, desc}; });
+    s.Host([&env] { assert(env.U32(desc + 24u) == 8u && env.U32(desc + 28u) == 8u); });
+    s.Com(got, kRelease, {}, {});
+    s.Host([] { std::cout << "[test_d3d9_bridge] QueryInterface (IID matching + COM inheritance + refcount) OK.\n"; });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -2107,6 +2251,7 @@ int main(int argc, char** argv) {
     uint32_t sb_all = 0, sb_pixel = 0, sb_vertex = 0, sb_cap = 0, sb_rec = 0, rt = 0;
     BuildScript(script, env, sb_all, sb_pixel, sb_vertex, sb_cap, sb_rec, rt);
     BuildCapsScript(script, env);
+    BuildQueryInterfaceScript(script, env);
     StderrCapture capture;
     std::string gpu_log;
     BuildStencilScript(script, env, gpu_ok, capture, gpu_log);

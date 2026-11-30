@@ -654,11 +654,98 @@ void WriteSurfaceDesc(X86HybridExecutor& e, uint32_t va, uint32_t fmt, uint32_t 
     e.WriteGuestBytes(va, d, sizeof(d));
 }
 
+// ---- IUnknown::QueryInterface ---------------------------------------------------------------
+// GUID as it sits in guest memory (Data1 LE u32, Data2/Data3 LE u16, Data4 bytes): 16 raw bytes.
+struct Iid {
+    uint8_t bytes[16];
+};
+
+constexpr Iid MakeIid(uint32_t d1, uint16_t d2, uint16_t d3, uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e,
+                      uint8_t f, uint8_t g, uint8_t h) {
+    return Iid{{static_cast<uint8_t>(d1), static_cast<uint8_t>(d1 >> 8), static_cast<uint8_t>(d1 >> 16),
+                static_cast<uint8_t>(d1 >> 24), static_cast<uint8_t>(d2), static_cast<uint8_t>(d2 >> 8),
+                static_cast<uint8_t>(d3), static_cast<uint8_t>(d3 >> 8), a, b, c, d, e, f, g, h}};
+}
+
+// d3d9.h / unknwn.h IIDs. Sims2EP9 keeps IID_IDirect3DCubeTexture9 at 0x120614c and
+// IID_IDirect3DTexture9 at 0x120615c (same bytes as below).
+constexpr Iid kIidUnknown = MakeIid(0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+constexpr Iid kIidDevice = MakeIid(0xD0223B96, 0xBF7A, 0x43FD, 0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB);
+constexpr Iid kIidResource = MakeIid(0x05EEC05D, 0x8F7D, 0x4362, 0xB9, 0x99, 0xD1, 0xBA, 0xF3, 0x57, 0xC7, 0x04);
+constexpr Iid kIidBaseTexture = MakeIid(0x580CA87E, 0x1D3C, 0x4D54, 0x99, 0x1D, 0xB7, 0xD3, 0xE3, 0xC2, 0x98, 0xCE);
+constexpr Iid kIidTexture = MakeIid(0x85C31227, 0x3DE5, 0x4F00, 0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5);
+constexpr Iid kIidCubeTexture = MakeIid(0xFFF32F81, 0xD953, 0x473A, 0x92, 0x23, 0x93, 0xD6, 0x52, 0xAB, 0xA9, 0x3F);
+constexpr Iid kIidVolumeTexture = MakeIid(0x2518526C, 0xE789, 0x4111, 0xA7, 0xB9, 0x47, 0xEF, 0x32, 0x8D, 0x13, 0xE6);
+constexpr Iid kIidSurface = MakeIid(0x0CFBAF3A, 0x9FF6, 0x429A, 0x99, 0xB3, 0xA2, 0x79, 0x6A, 0xF8, 0xB8, 0x9B);
+constexpr Iid kIidVolume = MakeIid(0x24F416E6, 0x1F67, 0x4AA7, 0xB8, 0x8E, 0xD3, 0x3F, 0x6F, 0x31, 0x28, 0xA1);
+constexpr Iid kIidVertexBuffer = MakeIid(0xB64BB1B5, 0xFD70, 0x4DF6, 0xBF, 0x91, 0x19, 0xD0, 0xA1, 0x24, 0x55, 0xE3);
+constexpr Iid kIidIndexBuffer = MakeIid(0x7C9DD65E, 0xD3F7, 0x4529, 0xAC, 0xEE, 0x78, 0x58, 0x30, 0xAC, 0xDE, 0x35);
+constexpr Iid kIidStateBlock = MakeIid(0xB07C4FE5, 0x310D, 0x4BA8, 0xA2, 0x3C, 0x4F, 0x0F, 0x20, 0x6F, 0x21, 0x8B);
+constexpr Iid kIidVertexDecl = MakeIid(0xDD13C59C, 0x36FA, 0x4098, 0xA8, 0xFB, 0xC7, 0xED, 0x39, 0xDC, 0x85, 0x46);
+constexpr Iid kIidVertexShader = MakeIid(0xEFC5557E, 0x6265, 0x4613, 0x8A, 0x94, 0x43, 0x85, 0x78, 0x89, 0xEB, 0x36);
+constexpr Iid kIidPixelShader = MakeIid(0x6D3BDBDC, 0x5B02, 0x4415, 0xB8, 0x52, 0xCE, 0x5E, 0x8B, 0xCC, 0xB2, 0x89);
+constexpr Iid kIidQuery = MakeIid(0xD9771460, 0xA695, 0x4F26, 0xBB, 0xD3, 0x27, 0xB8, 0x40, 0xB5, 0x41, 0xCC);
+constexpr Iid kIidSwapChain = MakeIid(0x794950F2, 0xADFC, 0x458A, 0x90, 0x5E, 0x10, 0xA1, 0x0B, 0x0B, 0x50, 0x3B);
+
+// Whether an object of `kind` exposes `iid`, following the d3d9.h inheritance chain
+// (IUnknown <- IDirect3DResource9 <- IDirect3DBaseTexture9 <- Texture / CubeTexture / VolumeTexture).
+// IDirect3DVolume9 derives from IUnknown directly, not from IDirect3DResource9.
+bool KindHasInterface(Kind kind, const Iid& iid) {
+    auto is = [&iid](const Iid& x) { return std::memcmp(iid.bytes, x.bytes, sizeof(x.bytes)) == 0; };
+    if (is(kIidUnknown)) return true;
+    const bool resource = kind == Kind::Surface || kind == Kind::Texture || kind == Kind::CubeTexture ||
+                          kind == Kind::VolumeTexture || kind == Kind::VertexBuffer || kind == Kind::IndexBuffer;
+    const bool base_texture = kind == Kind::Texture || kind == Kind::CubeTexture || kind == Kind::VolumeTexture;
+    if (resource && is(kIidResource)) return true;
+    if (base_texture && is(kIidBaseTexture)) return true;
+    switch (kind) {
+        case Kind::Device: return is(kIidDevice);
+        case Kind::Surface: return is(kIidSurface);
+        case Kind::Texture: return is(kIidTexture);
+        case Kind::CubeTexture: return is(kIidCubeTexture);
+        case Kind::VolumeTexture: return is(kIidVolumeTexture);
+        case Kind::Volume: return is(kIidVolume);
+        case Kind::VertexBuffer: return is(kIidVertexBuffer);
+        case Kind::IndexBuffer: return is(kIidIndexBuffer);
+        case Kind::VertexDecl: return is(kIidVertexDecl);
+        case Kind::VertexShader: return is(kIidVertexShader);
+        case Kind::PixelShader: return is(kIidPixelShader);
+        case Kind::Query: return is(kIidQuery);
+        case Kind::StateBlock: return is(kIidStateBlock);
+        case Kind::SwapChain: return is(kIidSwapChain);
+    }
+    return false;
+}
+
+// QueryInterface(this, riid, ppvObject) with COM semantics: on a match *ppv = this and one more
+// reference (S_OK); otherwise *ppv = NULL and E_NOINTERFACE. Every bridge object is a single
+// interface, so the returned pointer is always `this`.
+// Sims2EP9 0x6beda2 / 0x6bed64: GetType() of a bound texture, then QI for IID_IDirect3DTexture9
+// (0x120615c) or IID_IDirect3DCubeTexture9 (0x120614c), and the result goes straight into
+// 0xecf730 / 0xed10f0, which dereference it without a NULL check (crash at 0xecf754 when QI
+// answered E_NOINTERFACE).
+uint32_t QueryInterfaceAs(Bridge& b, X86HybridExecutor& e, uint32_t self, Kind kind, uint32_t riid, uint32_t ppv) {
+    constexpr uint32_t kPointer = 0x80004003u; // E_POINTER
+    if (!ppv) return kPointer;
+    Iid iid{};
+    if (riid && e.ReadGuestBytes(riid, iid.bytes, sizeof(iid.bytes)) && KindHasInterface(kind, iid)) {
+        e.WriteGuestU32(ppv, self);
+        b.AddRef(self);
+        return kOk;
+    }
+    e.WriteGuestU32(ppv, 0u);
+    return kNoInterface;
+}
+
 // IUnknown (slots 0..2) and GetDevice (slot 3).
 void FillUnknownSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b) {
-    s[0] = Method(3, [](X86HybridExecutor& e, const uint32_t* a) {
-        if (a[2]) e.WriteGuestU32(a[2], 0u);
-        return kNoInterface;
+    s[0] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
+        Res* r = b->Find(a[0]);
+        if (!r) {
+            if (a[2]) e.WriteGuestU32(a[2], 0u);
+            return a[2] ? kNoInterface : 0x80004003u;
+        }
+        return QueryInterfaceAs(*b, e, a[0], r->kind, a[1], a[2]);
     });
     s[1] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return b->AddRef(a[0]); });
     s[2] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return b->Release(a[0]); });
@@ -2534,9 +2621,8 @@ void DeviceDraw(Bridge& b, int kind, const uint32_t* a) {
 void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     std::vector<Handler> s(119);
 
-    s[0] = Method(3, [](X86HybridExecutor& e, const uint32_t* a) {
-        if (a[2]) e.WriteGuestU32(a[2], a[0]);
-        return kOk;
+    s[0] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // QueryInterface(riid, ppvObj)
+        return QueryInterfaceAs(*b, e, a[0], Kind::Device, a[1], a[2]);
     });
     s[1] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return b->AddRef(a[0]); });
     s[2] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) {
