@@ -11,6 +11,8 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 ### D3D9 — P1 / P2 y cimientos comunes DX7–DX12 (`render_core/gpu/`)
 - [ ] **D3D9 FFP restante (tras Lote 12):** `D3DRS_INDEXEDVERTEXBLENDENABLE`, `D3DVBF_TWEENING` y `D3DFILL_POINT` siguen cayendo a respaldo (`other`); probar en píxeles las ops 17–23 (PREMODULATE, MODULATE*_ADD*, BUMPENVMAP/LUMINANCE con V8U8 real) y la LUT de gamma leyendo el drawable.
 - [ ] **Migrar `d3d9_shader_translator.cpp` al nuevo `shader_ir.hpp`** (conectar frontend SM1–3 al IR común).
+- [ ] **Hover blanco solo en Metal 4 (`sims2-mac`):** sin causa raíz. Solo entraron pruebas Metal 4 vs Metal 3 vs referencia (`215c36b`, `a2b0af6`) y una fila "sin confirmar" en [docs/sintomas.md](docs/sintomas.md).
+- [ ] **Medición contra CrossOver/Sikarugir (paso 9 de [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md)):** la línea base sale de la versión de Steam de *The Sims 2* instalada en NotProton. Requiere `sims2-mac` jugable de punta a punta; sin esta medición no se da por terminado ([regla de rendimiento](../AGENTS.md#regla-de-rendimiento-la-traducción-no-cuesta-de-más)).
 
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
 - [ ] **D3D6/7 sobre `GpuDrawDesc`** (bloqueado hasta cerrar Fase 0 de `tarzan-mac` y `sims1-mac`).
@@ -25,10 +27,12 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-*(Vacío — primera rebanada vertical `DXGI` + `D3D12` sobre Metal 4, `DDrawPresenter` con caché LRU de doble buffer y `ShaderAotPreparer` con `MTL4Archive` terminados y probados en GPU real.)*
+- [ ] **`fix-perf-binarchive` (sesión de `sims2-mac`):** `MTLBinaryArchive` en Metal 4 y velocidad.
+- [ ] **`x64-printf-shims` (sesión de `aomretold-mac`, `21bbd7e`):** familia `__stdio_common_v*printf*` de UCRT para `AoMRT_s.exe`; se fusiona sobre `e398b64`.
 
 ## Done
 
+- [x] 2026-11-30: **Consola de desarrollo y cursor dinámico (sesión de `sims2-mac`, fusionados en `e398b64`):** panel flotante View → Consola de desarrollo bajo `MACKY_DEV_CONSOLE` con métricas, detección de cuelgue y log en vivo (`b387b1a`); cursor dinámico con un handle por `IDC_*`, cursores de sistema de macOS, `.ani` animado y dueño del puntero entre USER32 y D3D9 (`c6ff12b`). `ctest` 24/24 desde `sims2-mac`.
 - [x] 2026-11-30: **Syscalls NT directas en `X64HybridExecutor` (anti-tamper de `aomretold-mac`):** el ntdll sintético exporta `Nt*`/`Zw*` con stubs reales de Windows x64 y `KiUserExceptionDispatcher` con su prólogo real; `SYSCALL` despacha a `RegisterSyscall` (memoria virtual, secciones, `NtQuerySystemInformation(5)`, `NtQueryInformationProcess`, `NtReadVirtualMemory`, `NtClose`); `VirtualAlloc` acepta direcciones fijas libres fuera de la arena. `AoMRT_s.exe` pasa de 7 627 647 a 10 382 904 pasos y ahora para en `__stdio_common_vswprintf_s` (falta un formateador `printf` x64).
 - [x] 2026-11-30: **Lote 13: rendimiento del bridge D3D9:** dispatch de imports O(1) (`tramp_slots_` indexado por trampolín, sin hash ni `std::string`), sombra del estado fijo del encoder, atajo `key == last_pipeline_key` antes del hash de `PipelineKey` y reutilización de bytes iguales en el ring de Metal 4. `d3d9_bench` (5.000 draws, 20 frames, M4 Pro): **55,91 ms/frame, 11,18 µs/draw, 5,41 µs/`DrawPrimitive`, 1,97 µs/`Set*ShaderConstantF`, 56,6 MB RSS** (línea base 73,13 ms/frame y 70,2 MB). Tras fusionar `main` (refcounting `BindRef` de `1ca3230`) se midió 58,1 ms/frame, 11,6 µs/draw, 5,57 µs/`DrawPrimitive`, 2,02 µs/`Set*ShaderConstantF`, 56,3 MB RSS (4 corridas): +4 % por frame, pendiente de perfilar.
 - [x] 2026-11-30: **Lote 11-B: device D3D9 completo:** `GetRasterStatus` (reloj virtual de 60 Hz de `PresentFrame`), `Reset` con todo `D3DPRESENT_PARAMETERS` (depth-stencil automático redimensionado/creado/liberado, `ApplyDefaultState` compartido con `CreateDevice`, suelta las referencias de binding con `BindRef(…, 0)`), `SetRenderTarget(0)` reinicia el scissor, `GetFrontBufferData` (copia del back buffer; desviación documentada), `ProcessVertices` por software (como Wine `process_vertices_strided`) y `CheckDepthStencilMatch` / `CheckDeviceFormatConversion` contra tablas reales. Abierto en `ProcessVertices`: iluminación, transformación de texcoords y VS enlazado.
