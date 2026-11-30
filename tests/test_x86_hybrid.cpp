@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1378,6 +1379,134 @@ void TestChangeNotificationBlocksUntilStop() {
     fs::remove_all(root);
     std::cout << "[test_x86_hybrid] FindFirstChangeNotification: unsignaled until stop, no phantom changes OK.\n";
 }
+
+/**
+ * FNSTENV/FLDENV and FNSAVE/FRSTOR, as Sims2EP9's CRT uses them: 0xe6dab3 stores the
+ * environment, ORs C0/C1/C3 into the saved status word and reloads it; 0xe5ebcd saves the
+ * whole FPU around a helper call and restores it. Before the fix every one of the four was
+ * "Unsupported x87". Also checks the 80-bit round trip of +infinity (FSTP/FLD m80).
+ */
+void TestX87EnvironmentAndSave() {
+    const std::vector<uint8_t> code = {
+        0x66, 0xC7, 0x05, 0x80, 0x21, 0x40, 0x00, 0x60, 0x03,       // mov word [0x402180], 0x0360
+        0xD9, 0x2D, 0x80, 0x21, 0x40, 0x00,                         // fldcw [0x402180]
+        0xD9, 0xE8,                                                 // fld1
+        0xD9, 0xEB,                                                 // fldpi (TOP = 6)
+        0xD9, 0x35, 0x00, 0x20, 0x40, 0x00,                         // fnstenv [0x402000]
+        0xD9, 0x3D, 0x00, 0x21, 0x40, 0x00,                         // fnstcw [0x402100]  (masked: 0x037F)
+        0x81, 0x0D, 0x04, 0x20, 0x40, 0x00, 0x00, 0x43, 0x00, 0x00, // or dword [0x402004], 0x4300
+        0xD9, 0x25, 0x00, 0x20, 0x40, 0x00,                         // fldenv [0x402000]
+        0xDF, 0xE0,                                                 // fnstsw ax
+        0xA3, 0x04, 0x21, 0x40, 0x00,                               // mov [0x402104], eax
+        0xD9, 0x3D, 0x08, 0x21, 0x40, 0x00,                         // fnstcw [0x402108]  (restored 0x0360)
+        0xDD, 0x35, 0x40, 0x20, 0x40, 0x00,                         // fnsave [0x402040]
+        0xDF, 0xE0,                                                 // fnstsw ax (after FNINIT: 0)
+        0xA3, 0x0C, 0x21, 0x40, 0x00,                               // mov [0x40210C], eax
+        0xD9, 0x3D, 0x10, 0x21, 0x40, 0x00,                         // fnstcw [0x402110]  (0x037F)
+        0xD9, 0xEE, 0xD9, 0xEE,                                     // fldz; fldz (clobber)
+        0xDD, 0x25, 0x40, 0x20, 0x40, 0x00,                         // frstor [0x402040]
+        0xDD, 0x1D, 0x20, 0x21, 0x40, 0x00,                         // fstp qword [0x402120] (pi)
+        0xDD, 0x1D, 0x28, 0x21, 0x40, 0x00,                         // fstp qword [0x402128] (1.0)
+        0xD9, 0x3D, 0x14, 0x21, 0x40, 0x00,                         // fnstcw [0x402114]  (0x0360 again)
+        0xD9, 0xE8, 0xD9, 0xEE,                                     // fld1; fldz
+        0xDE, 0xF9,                                                 // fdivp st(1), st -> +inf
+        0xDB, 0x3D, 0x40, 0x21, 0x40, 0x00,                         // fstp tbyte [0x402140]
+        0xDB, 0x2D, 0x40, 0x21, 0x40, 0x00,                         // fld tbyte [0x402140]
+        0xDD, 0x1D, 0x50, 0x21, 0x40, 0x00,                         // fstp qword [0x402150]
+        0xDF, 0xE0,                                                 // fnstsw ax
+        0xC3,                                                       // ret
+    };
+    auto bytes = BuildPlainPe32(code);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry();
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] x87 env/save: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    auto rd16 = [&](uint32_t va) { return rd(va) & 0xFFFFu; };
+    auto rdf = [&](uint32_t va) { double d = 0; assert(exec.ReadGuestBytes(va, &d, 8)); return d; };
+    // FNSTENV image: FCW, FSW (TOP = 6, condition codes added by the OR), FTW (pi and 1.0 in
+    // physical 6/7 are valid = 00, the six zero registers are tagged 01).
+    assert(rd16(0x402000) == 0x0360u);
+    assert(rd16(0x402004) == (0x4300u | (6u << 11)));
+    assert(rd16(0x402008) == 0x0555u);
+    assert(rd16(0x402100) == 0x037Fu);                  // FNSTENV masked every exception
+    assert(rd16(0x402104) == (0x4300u | (6u << 11)));   // FLDENV took the edited FSW
+    assert(rd16(0x402108) == 0x0360u);                  // ... and the saved FCW
+    // FNSAVE: environment + ST(0)..ST(7); ST(1) = 1.0 as an 80-bit real; then FNINIT.
+    assert(rd16(0x402040) == 0x0360u);
+    uint8_t one80[10]{};
+    assert(exec.ReadGuestBytes(0x402040 + 28 + 10, one80, 10));
+    const uint8_t one80_ref[10] = {0, 0, 0, 0, 0, 0, 0, 0x80, 0xFF, 0x3F};
+    assert(std::memcmp(one80, one80_ref, 10) == 0);
+    assert(rd16(0x40210C) == 0u);
+    assert(rd16(0x402110) == 0x037Fu);
+    // FRSTOR brought back the exact stack, FCW and condition codes.
+    assert(rdf(0x402120) == 3.14159265358979323846);
+    assert(rdf(0x402128) == 1.0);
+    assert(rd16(0x402114) == 0x0360u);
+    // +inf survives the 80-bit format: exponent 0x7FFF, integer bit only.
+    uint8_t inf80[10]{};
+    assert(exec.ReadGuestBytes(0x402140, inf80, 10));
+    const uint8_t inf80_ref[10] = {0, 0, 0, 0, 0, 0, 0, 0x80, 0xFF, 0x7F};
+    assert(std::memcmp(inf80, inf80_ref, 10) == 0);
+    assert(std::isinf(rdf(0x402150)) && rdf(0x402150) > 0);
+    assert((res.exit_eax & 0x3800u) == 0u);             // the stack is balanced again (TOP = 0)
+    std::cout << "[test_x86_hybrid] x87 FNSTENV/FLDENV, FNSAVE/FRSTOR and 80-bit infinity OK.\n";
+}
+
+/**
+ * IDirect3D9::QueryInterface answers IID_IUnknown and IID_IDirect3D9 with itself (AddRef'd),
+ * any other IID with E_NOINTERFACE and *ppv = NULL, and a NULL ppv with E_POINTER. Before the
+ * fix it returned D3D_OK and `self` for any IID, with no AddRef.
+ */
+void TestD3d9QueryInterface() {
+    std::vector<uint8_t> code = {
+        0x6A, 0x20,                               // push 32 (D3D_SDK_VERSION)
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [Direct3DCreate9]
+        0x8B, 0xF0,                               // mov esi, eax
+        0x89, 0x35, 0x00, 0x20, 0x40, 0x00,       // mov [0x402000], esi
+    };
+    auto qi = [&](uint32_t ppv, uint32_t iid, uint32_t hr_out) {
+        if (ppv) { code.push_back(0x68); PushU32(code, ppv); } else { code.push_back(0x6A); code.push_back(0x00); }
+        code.push_back(0x68); PushU32(code, iid);
+        code.insert(code.end(), {0x56, 0x8B, 0x06, 0xFF, 0x10});  // push esi; mov eax, [esi]; call [eax]
+        code.push_back(0xA3); PushU32(code, hr_out);
+    };
+    qi(0x402010, 0x402080, 0x402020);   // IID_IDirect3D9
+    qi(0x402014, 0x402090, 0x402024);   // IID_IUnknown
+    qi(0x402018, 0x4020A0, 0x402028);   // IID_IDirect3DDevice9: not this object
+    qi(0, 0x402080, 0x40202C);          // NULL ppv
+    code.insert(code.end(), {0x56, 0x8B, 0x06, 0xFF, 0x50, 0x04}); // AddRef
+    code.push_back(0xA3); PushU32(code, 0x402030);
+    code.insert(code.end(), {0x31, 0xC0, 0xC3});
+    auto bytes = BuildImportPe32(code, {"Direct3DCreate9"});
+    const uint8_t iid_d3d9[16] = {0xCA, 0xCB, 0xBD, 0x81, 0xD4, 0x64, 0x6D, 0x42, 0xAE, 0x8D, 0xAD, 0x01, 0x47, 0xF4, 0x27, 0x5C};
+    const uint8_t iid_unk[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46};
+    const uint8_t iid_dev9[16] = {0x96, 0x3B, 0x22, 0xD0, 0x7A, 0xBF, 0xFD, 0x43, 0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB};
+    std::memcpy(bytes.data() + 0x600 + 0x80, iid_d3d9, 16);
+    std::memcpy(bytes.data() + 0x600 + 0x90, iid_unk, 16);
+    std::memcpy(bytes.data() + 0x600 + 0xA0, iid_dev9, 16);
+    WriteU32(bytes, 0x600 + 0x18, 0xDEADBEEFu);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(100000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] D3D9 QI: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    const uint32_t obj = rd(0x402000);
+    assert(obj != 0u);
+    assert(rd(0x402020) == 0u && rd(0x402010) == obj);           // IID_IDirect3D9
+    assert(rd(0x402024) == 0u && rd(0x402014) == obj);           // IID_IUnknown
+    assert(rd(0x402028) == 0x80004002u && rd(0x402018) == 0u);   // E_NOINTERFACE, *ppv = NULL
+    assert(rd(0x40202C) == 0x80004003u);                         // E_POINTER
+    assert(rd(0x402030) == 4u);                                  // 1 (create) + 2 QI + this AddRef
+    std::cout << "[test_x86_hybrid] IDirect3D9::QueryInterface: IUnknown/IDirect3D9, E_NOINTERFACE, E_POINTER OK.\n";
+}
 } // namespace
 
 int main() {
@@ -1401,6 +1530,8 @@ int main() {
     TestVirtualAllocNoLeakAndLargeAddressAware();
     TestLoadLibraryByName();
     TestChangeNotificationBlocksUntilStop();
+    TestX87EnvironmentAndSave();
+    TestD3d9QueryInterface();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;

@@ -1,5 +1,6 @@
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
+#include "x86_com.hpp"
 #include "x86_d3d9_bridge.hpp"
 #include "x86_ddraw.hpp"
 #include "x86_dinput8.hpp"
@@ -1115,12 +1116,26 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
         return st->d3d9_vtable_va;
     }
     std::vector<X86HybridExecutor::ImportHandler> slots(17);
-    // 0: QueryInterface(this, riid, ppv)
+    // 0: QueryInterface(this, riid, ppv). IDirect3D9 answers only IID_IUnknown
+    // {00000000-0000-0000-C000-000000000046} and IID_IDirect3D9
+    // {81BDCBCA-64D4-426D-AE8D-AD0147F4275C} (unknwn.h / d3d9.h). COM contract: success AddRefs
+    // (same counter as slot 1) and stores self; any other IID stores NULL and returns
+    // E_NOINTERFACE; a NULL ppv returns E_POINTER.
     slots[0] = [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t self = 0, riid = 0, ppv = 0;
         if (!e.Pop32(cpu, self) || !e.Pop32(cpu, riid) || !e.Pop32(cpu, ppv)) return false;
-        (void)riid;
-        if (ppv) e.WriteGuestU32(ppv, self);
+        if (!ppv) { cpu.regs[0] = 0x80004003u; return true; } // E_POINTER
+        static constexpr com::Guid kIidUnknown{0x00000000u, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+        static constexpr com::Guid kIidDirect3D9{0x81BDCBCAu, 0x64D4, 0x426D, {0xAE, 0x8D, 0xAD, 0x01, 0x47, 0xF4, 0x27, 0x5C}};
+        if (!com::GuidEquals(e, riid, kIidUnknown) && !com::GuidEquals(e, riid, kIidDirect3D9)) {
+            e.WriteGuestU32(ppv, 0u);
+            cpu.regs[0] = kErrNoInterface;
+            return true;
+        }
+        uint32_t rc = 1;
+        e.ReadGuestU32(self + 4u, rc);
+        e.WriteGuestU32(self + 4u, rc + 1u);
+        e.WriteGuestU32(ppv, self);
         cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
         return true;
     };

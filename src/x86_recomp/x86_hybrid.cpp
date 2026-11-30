@@ -4439,7 +4439,8 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     cpu.regs[2] = hi;
                 }
                 cpu.eip += 2 + m.insn_len;
-            } else if (op2 == 0x18 || op2 == 0x1F) { // PREFETCH / Multi-byte NOP
+            } else if (op2 == 0x18 || op2 == 0x1F || op2 == 0x0D) { // PREFETCH / Multi-byte NOP / 0F 0D PREFETCH(W) hint
+                // 0F 0D: a cache hint with no architectural effect (Sims2EP9 0x6c5b7d, 0x6d4ef0, 0x6d5459).
                 auto m = DecodeModRm(cpu.eip + 2, cpu, [&](uint32_t va, void* dst, size_t sz) { return ReadGuestBytes(va, dst, sz); });
                 if (!m.ok) { res.steps_executed = step; res.error = "ModRM decode failed 0x0F 0x1F"; return res; }
                 cpu.eip += 2 + m.insn_len;
@@ -4596,13 +4597,26 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 int sign = (se & 0x8000u) ? -1 : 1;
                 int exp = se & 0x7FFFu;
                 if (exp == 0 && mant == 0) return sign < 0 ? -0.0 : 0.0;
-                if (exp == 0x7FFFu) return std::numeric_limits<double>::quiet_NaN();
+                if (exp == 0x7FFFu) {
+                    // Integer bit set and fraction 0 is +/-infinity; anything else is a NaN.
+                    if ((mant & 0x7FFFFFFFFFFFFFFFull) == 0) return sign * std::numeric_limits<double>::infinity();
+                    return std::numeric_limits<double>::quiet_NaN();
+                }
                 double val = std::ldexp(static_cast<double>(mant), (exp == 0 ? 1 : exp) - 16383 - 63);
                 return sign * val;
             };
             auto write_f80 = [&](uint32_t ea, double d) {
                 uint8_t b[10]{};
-                if (d != 0.0) {
+                if (std::isnan(d) || std::isinf(d)) {
+                    // Infinity: integer bit only. NaN: the x87 "real indefinite" QNaN pattern.
+                    const uint64_t mant = std::isinf(d) ? 0x8000000000000000ull : 0xC000000000000000ull;
+                    const uint16_t se = static_cast<uint16_t>((std::signbit(d) ? 0x8000u : 0u) | 0x7FFFu);
+                    std::memcpy(b, &mant, 8);
+                    b[8] = static_cast<uint8_t>(se & 0xFFu);
+                    b[9] = static_cast<uint8_t>(se >> 8);
+                } else if (d == 0.0) {
+                    if (std::signbit(d)) b[9] = 0x80u; // -0.0 keeps its sign
+                } else {
                     bool neg = std::signbit(d);
                     double ad = std::fabs(d);
                     int exp = 0;
@@ -4614,6 +4628,35 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     b[9] = static_cast<uint8_t>(se >> 8);
                 }
                 WriteGuestBytes(ea, b, 10);
+            };
+            // 32-bit protected-mode FPU environment (FNSTENV/FLDENV, first 28 bytes of FNSAVE):
+            // +0 FCW, +4 FSW, +8 FTW, +12 FIP, +16 FCS|opcode, +20 FDP, +24 FDS (each in a dword).
+            // Sims2EP9's CRT writes C0/C1/C3 this way (0xe6dab3: FNSTENV, AND [esp+4],0xBCFF,
+            // OR [esp+4],eax, FLDENV) and saves the whole FPU around a helper call (0xe5ebcd:
+            // FNSAVE [ecx+8] ... FRSTOR [ecx+8]).
+            // The interpreter does not track empty slots, the last instruction or the last operand:
+            // FTW is derived from each register's value (00 valid, 01 zero, 10 special) and
+            // FIP/FCS/FDP/FDS are stored as 0; FLDENV/FRSTOR ignore them on the way back.
+            auto store_env = [&](uint32_t ea) {
+                uint32_t env[7]{};
+                env[0] = 0xFFFF0000u | cpu.fpu_cw;
+                cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x3800u) | ((cpu.top & 7) << 11));
+                env[1] = 0xFFFF0000u | cpu.fpu_sw;
+                uint32_t tw = 0;
+                for (int phys = 0; phys < 8; ++phys) {
+                    const double v = cpu.st[phys];
+                    const uint32_t tag = (std::isnan(v) || std::isinf(v) || std::fpclassify(v) == FP_SUBNORMAL) ? 2u : (v == 0.0 ? 1u : 0u);
+                    tw |= tag << (phys * 2);
+                }
+                env[2] = 0xFFFF0000u | tw;
+                WriteGuestBytes(ea, env, sizeof(env));
+            };
+            auto load_env = [&](uint32_t ea) {
+                uint32_t env[7]{};
+                ReadGuestBytes(ea, env, sizeof(env));
+                cpu.fpu_cw = static_cast<uint16_t>(env[0]);
+                cpu.fpu_sw = static_cast<uint16_t>(env[1]);
+                cpu.top = (cpu.fpu_sw >> 11) & 7;
             };
             const uint8_t modrm_byte = [&]() { uint8_t x = 0; read8(cpu.eip + 1, x); return x; }();
             const int rm_i = modrm_byte & 7;
@@ -4636,7 +4679,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                         case 0: fpu_push(read_f32(seg_base + m.ea)); break;
                         case 2: { float f = static_cast<float>(st(0)); WriteGuestBytes(seg_base + m.ea, &f, 4); break; }
                         case 3: { float f = static_cast<float>(st(0)); WriteGuestBytes(seg_base + m.ea, &f, 4); fpu_pop(); break; }
+                        case 4: load_env(seg_base + m.ea); break;                         // FLDENV m28
                         case 5: ReadGuestBytes(seg_base + m.ea, &cpu.fpu_cw, 2); break;
+                        case 6: store_env(seg_base + m.ea); cpu.fpu_cw |= 0x003Fu; break; // FNSTENV m28: then masks all exceptions
                         case 7: WriteGuestBytes(seg_base + m.ea, &cpu.fpu_cw, 2); break;
                         default: { std::ostringstream oss; oss << "Unsupported x87 0xD9 mem /" << m.reg << " at 0x" << std::hex << cpu.eip; res.steps_executed = step; res.error = oss.str(); return res; }
                     }
@@ -4798,6 +4843,18 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                         case 1: { int64_t iv = fpu_trunc_int(st(0), 64); WriteGuestBytes(seg_base + m.ea, &iv, 8); fpu_pop(); break; }
                         case 2: { double d = st(0); WriteGuestBytes(seg_base + m.ea, &d, 8); break; }
                         case 3: { double d = st(0); WriteGuestBytes(seg_base + m.ea, &d, 8); fpu_pop(); break; }
+                        case 4: { // FRSTOR m108: environment, then ST(0)..ST(7) as 80-bit reals
+                            load_env(seg_base + m.ea);
+                            for (int i = 0; i < 8; ++i) st(i) = read_f80(seg_base + m.ea + 28u + 10u * static_cast<uint32_t>(i));
+                            break;
+                        }
+                        case 6: { // FNSAVE m108: same layout, then FNINIT
+                            store_env(seg_base + m.ea);
+                            for (int i = 0; i < 8; ++i) write_f80(seg_base + m.ea + 28u + 10u * static_cast<uint32_t>(i), st(i));
+                            cpu.top = 0; cpu.fpu_cw = 0x037Fu; cpu.fpu_sw = 0;
+                            for (int i = 0; i < 8; ++i) cpu.st[i] = 0.0;
+                            break;
+                        }
                         case 7: WriteGuestBytes(seg_base + m.ea, &cpu.fpu_sw, 2); break;
                         default: { std::ostringstream oss; oss << "Unsupported x87 0xDD mem /" << m.reg << " at 0x" << std::hex << cpu.eip; res.steps_executed = step; res.error = oss.str(); return res; }
                     }
