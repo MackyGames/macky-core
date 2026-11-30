@@ -87,6 +87,12 @@ Pruebas diferenciales del intérprete contra un CPU real (Rosetta): `clang++ -st
 
 Llamar código del juego desde un shim (wndproc, APC, callbacks): `exec.CallGuest(fn, {args}, done)`. El shim saca sus argumentos y retorna; el juego corre `fn` y al volver `done` fija el EAX final o encadena otra llamada. Funciona con stdcall o cdecl porque restaura la pila del llamador.
 
+## Emulación x64 (`X64HybridExecutor`)
+
+| Síntoma | Causa | Arreglo | Encontrado en |
+|---|---|---|---|
+| La corrida para en `SYSCALL` con `eax=0xffffffff` (o un número sin sentido) dentro de código del juego, sin pasar por ntdll | Anti-tamper con syscalls directas estilo SysWhispers2: recorre `PEB->Ldr` hasta ntdll, ordena por dirección sus exportaciones `Nt*` y usa la posición como número (otros leen el `mov eax, imm32` del stub). Si el ntdll sintético no exporta `Nt*`/`Zw*`, el número sale -1 | El ntdll sintético exporta `Nt<X>`/`Zw<X>` (`NtSyscallNames()`, solo crece al final) con el stub real de Windows x64 cada `0x20` bytes en orden de número, así rango y stub dan el mismo número; `SYSCALL` despacha a `RegisterSyscall` con el ABI NT (R10, RDX, R8, R9, `[rsp+0x28]`) y un número sin handler para con su nombre. Ojo: también lee `KiUserExceptionDispatcher` (`cld; mov rax,[rip+x]`) para enganchar `Wow64PrepareForException` | aomretold-mac (2026-11-30, `x64_hybrid.cpp`, `x64_shims_crt.cpp`) |
+
 ## Teclado de Mac
 
 | Síntoma | Causa | Arreglo | Encontrado en |

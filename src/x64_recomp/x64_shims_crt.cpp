@@ -78,18 +78,36 @@ struct State {
     uint64_t next_heap_handle = kProcessHeapHandle + 0x10000;
     // Kernel objects (events, mutexes, semaphores). Handles are multiples of 4 from 0x100.
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
         uint32_t owner = 0, recursion = 0; // mutex
         uint32_t thread_id = 0;            // thread
+        // Section backed by the paging file: contents live here while no view is mapped.
+        std::vector<uint8_t> section_bytes;
+        uint32_t section_protect = 0;
+        uint64_t section_view = 0;         // base of the mapped view, 0 when unmapped
+        uint64_t section_view_size = 0;    // bytes of the section that view shows
         std::string name;
         int refs = 1;
     };
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> handles;
+    std::unordered_map<uint64_t, std::shared_ptr<KObject>> section_views; // view base -> section
+    uint64_t NewHandle(std::shared_ptr<KObject> obj) {
+        const uint64_t h = next_handle;
+        next_handle += 4;
+        handles[h] = std::move(obj);
+        return h;
+    }
     uint64_t next_handle = 0x100;
     uint32_t next_thread_id = X64HybridExecutor::kGuestThreadId + 4;
+    // Every thread of the process besides the main one, in creation order (they never exit).
+    struct ThreadRecord {
+        uint32_t id = 0;
+        uint64_t start = 0;
+    };
+    std::vector<ThreadRecord> threads;
 
     // Host path for a Windows path through cfg.path_map; empty when no prefix matches.
     std::string HostPath(const std::string& win) const {
@@ -297,6 +315,363 @@ uint32_t MxcsrFromControlWord(uint32_t mx, uint32_t cw) {
     mx |= ((cw >> 8) & 3) << 13;
     if (cw & 0x01000000) mx |= 1u << 15;
     return mx;
+}
+
+// ---- direct NT system calls (X64HybridExecutor::RegisterSyscall) ----
+
+constexpr uint32_t kStatusSuccess = 0x00000000;
+constexpr uint32_t kStatusInvalidHandle = 0xC0000008;
+constexpr uint32_t kStatusInvalidParameter = 0xC000000D;
+constexpr uint32_t kStatusNoMemory = 0xC0000017;
+constexpr uint32_t kStatusConflictingAddresses = 0xC0000018;
+constexpr uint32_t kStatusUnableToFreeVm = 0xC000001A;
+constexpr uint32_t kStatusNotCommitted = 0xC000002D;
+constexpr uint32_t kStatusAccessViolation = 0xC0000005;
+constexpr uint32_t kStatusInfoLengthMismatch = 0xC0000004;
+constexpr uint32_t kStatusMemoryNotAllocated = 0xC00000A0;
+
+// NT object-manager name of drive C: (what QueryDosDeviceW("C:") answers). Environment, not game
+// behaviour: a common volume number for C: on a single-disk GPT Windows 10 install.
+// Every shim that turns a DOS path into an NT path, or back, must use this one value.
+constexpr const char* kNtDeviceForDriveC = "\\Device\\HarddiskVolume3";
+
+uint64_t PageDown(uint64_t v) { return v & ~(X64HybridExecutor::kPageSize - 1); }
+uint64_t PageUp(uint64_t v) { return (v + X64HybridExecutor::kPageSize - 1) & ~(X64HybridExecutor::kPageSize - 1); }
+
+std::string Hex(uint64_t v) {
+    char b[24];
+    std::snprintf(b, sizeof(b), "0x%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+// SystemProcessInformation (class 5): SYSTEM_PROCESS_INFORMATION records (x64, 0x100 bytes) each
+// followed by its SYSTEM_THREAD_INFORMATION array (0x50 per thread) and its UTF-16 image name;
+// pointers are absolute for a buffer at `base`. The guest's view of the machine: the idle process
+// (PID 0, no name) and System (PID 4), which head every Windows list, then this process with its
+// main thread and every thread it created. No other process exists for the guest.
+std::vector<uint8_t> SystemProcessInformation(const State& st, X64HybridExecutor& ex, uint64_t base) {
+    struct Proc {
+        uint64_t pid = 0;
+        std::u16string name;
+        std::vector<std::pair<uint32_t, uint64_t>> threads; // id, start address
+    };
+    const std::string& path = st.cfg.module_path;
+    std::vector<Proc> procs(3);
+    procs[0].threads.push_back({0, 0});
+    procs[1].pid = 4;
+    procs[1].name = u"System";
+    procs[1].threads.push_back({8, 0});
+    procs[2].pid = X64HybridExecutor::kGuestProcessId;
+    procs[2].name = Widen(path.substr(path.find_last_of('\\') + 1));
+    procs[2].threads.push_back({X64HybridExecutor::kGuestThreadId, ex.EntryPoint()});
+    for (const State::ThreadRecord& t : st.threads) procs[2].threads.push_back({t.id, t.start});
+    std::vector<uint8_t> out;
+    auto put32 = [&](size_t o, uint32_t v) { std::memcpy(&out[o], &v, 4); };
+    auto put64 = [&](size_t o, uint64_t v) { std::memcpy(&out[o], &v, 8); };
+    for (size_t i = 0; i < procs.size(); ++i) {
+        const Proc& p = procs[i];
+        const size_t at = out.size();
+        const size_t name_at = at + 0x100 + 0x50 * p.threads.size();
+        size_t end = name_at + (p.name.empty() ? 0 : 2 * (p.name.size() + 1));
+        end = (end + 7) & ~size_t{7};
+        out.resize(end, 0);
+        if (i + 1 < procs.size()) put32(at + 0x00, static_cast<uint32_t>(end - at)); // NextEntryOffset
+        put32(at + 0x04, static_cast<uint32_t>(p.threads.size()));                 // NumberOfThreads
+        if (!p.name.empty()) {
+            const uint16_t bytes = static_cast<uint16_t>(2 * p.name.size());
+            std::memcpy(&out[at + 0x38], &bytes, 2);                                  // ImageName.Length
+            const uint16_t max = static_cast<uint16_t>(bytes + 2);
+            std::memcpy(&out[at + 0x3A], &max, 2);                                    // .MaximumLength
+            put64(at + 0x40, base + name_at);                                         // .Buffer
+            std::memcpy(&out[name_at], p.name.data(), bytes);
+        }
+        put32(at + 0x48, p.pid == 0 ? 0 : 8); // BasePriority (NORMAL_PRIORITY_CLASS)
+        put64(at + 0x50, p.pid);              // UniqueProcessId
+        put64(at + 0x68, p.pid);              // UniqueProcessKey
+        for (size_t k = 0; k < p.threads.size(); ++k) {
+            const size_t t = at + 0x100 + 0x50 * k;
+            put64(t + 0x20, p.threads[k].second);  // StartAddress
+            put64(t + 0x28, p.pid);                // ClientId.UniqueProcess
+            put64(t + 0x30, p.threads[k].first);   // ClientId.UniqueThread
+            put32(t + 0x38, 8);                    // Priority
+            put32(t + 0x3C, 8);                    // BasePriority
+        }
+    }
+    return out;
+}
+
+// Services of NtSyscallNames() with Windows semantics over the executor's state. Only the current
+// process is modelled: any other process handle is STATUS_INVALID_HANDLE, as for a closed handle.
+void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
+    using E = X64HybridExecutor;
+    auto self = [](uint64_t h) { return h == kCurrentProcessPseudo; };
+
+    // NtAllocateVirtualMemory(Process, PVOID* BaseAddress, ZeroBits, PSIZE_T RegionSize, AllocationType, Protect)
+    ex.RegisterSyscall("NtAllocateVirtualMemory", [self](E& e) -> uint32_t {
+        const uint64_t base_p = e.SyscallArg(1), size_p = e.SyscallArg(3);
+        const uint32_t type = static_cast<uint32_t>(e.SyscallArg(4)), protect = static_cast<uint32_t>(e.SyscallArg(5));
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        if (e.SyscallArg(2) != 0) { e.StopSyscall("ZeroBits " + Hex(e.SyscallArg(2)) + " not modelled"); return 0; }
+        uint64_t base = 0, size = 0;
+        if (!e.ReadU64(base_p, base) || !e.ReadU64(size_p, size)) return kStatusAccessViolation;
+        if (size == 0 || !(type & (E::kMemCommit | E::kMemReserve | E::kMemReset))) return kStatusInvalidParameter;
+        const uint64_t r = e.VirtualAlloc(base, size, type, protect);
+        if (r == 0) return base ? kStatusConflictingAddresses : kStatusNoMemory;
+        // The kernel writes back the rounded range it actually allocated.
+        const uint64_t out_size = (type & E::kMemReset) ? PageUp(base + size) - PageDown(base)
+                                  : PageUp((base ? base : r) + size) - r;
+        e.WriteU64(base_p, (type & E::kMemReset) ? PageDown(base) : r);
+        e.WriteU64(size_p, out_size);
+        return kStatusSuccess;
+    });
+    // NtFreeVirtualMemory(Process, PVOID* BaseAddress, PSIZE_T RegionSize, FreeType)
+    ex.RegisterSyscall("NtFreeVirtualMemory", [self](E& e) -> uint32_t {
+        const uint64_t base_p = e.SyscallArg(1), size_p = e.SyscallArg(2);
+        const uint32_t type = static_cast<uint32_t>(e.SyscallArg(3));
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        uint64_t base = 0, size = 0;
+        if (!e.ReadU64(base_p, base) || !e.ReadU64(size_p, size)) return kStatusAccessViolation;
+        E::MemoryInfo mi;
+        if (!e.VirtualQuery(base, mi) || mi.state == E::kMemFree || mi.type != E::kMemPrivate) return kStatusMemoryNotAllocated;
+        if (type == E::kMemRelease) {
+            // Size 0 releases the whole reservation; otherwise the range must be exactly it.
+            uint64_t region = 0;
+            for (uint64_t p = mi.allocation_base;;) {
+                E::MemoryInfo part;
+                if (!e.VirtualQuery(p, part) || part.allocation_base != mi.allocation_base || part.state == E::kMemFree) break;
+                region += part.region_size;
+                p += part.region_size;
+            }
+            if (base != mi.allocation_base || (size != 0 && PageUp(size) != region)) return kStatusUnableToFreeVm;
+            if (!e.VirtualFree(base, 0, E::kMemRelease)) return kStatusUnableToFreeVm;
+            e.WriteU64(base_p, mi.allocation_base);
+            e.WriteU64(size_p, region);
+            return kStatusSuccess;
+        }
+        if (type == E::kMemDecommit) {
+            if (!e.VirtualFree(base, size, E::kMemDecommit)) return kStatusUnableToFreeVm;
+            e.WriteU64(base_p, PageDown(base));
+            if (size != 0) e.WriteU64(size_p, PageUp(base + size) - PageDown(base));
+            return kStatusSuccess;
+        }
+        return kStatusInvalidParameter;
+    });
+    // NtProtectVirtualMemory(Process, PVOID* BaseAddress, PSIZE_T RegionSize, NewProtect, PULONG OldProtect)
+    ex.RegisterSyscall("NtProtectVirtualMemory", [self](E& e) -> uint32_t {
+        const uint64_t base_p = e.SyscallArg(1), size_p = e.SyscallArg(2), old_p = e.SyscallArg(4);
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        uint64_t base = 0, size = 0;
+        if (!e.ReadU64(base_p, base) || !e.ReadU64(size_p, size)) return kStatusAccessViolation;
+        uint32_t old = 0;
+        if (!e.VirtualProtect(base, size, static_cast<uint32_t>(e.SyscallArg(3)), &old)) return kStatusNotCommitted;
+        e.WriteU64(base_p, PageDown(base));
+        e.WriteU64(size_p, PageUp(base + size) - PageDown(base));
+        if (!e.WriteU32(old_p, old)) return kStatusAccessViolation;
+        return kStatusSuccess;
+    });
+    // NtQueryVirtualMemory(Process, BaseAddress, MemoryInformationClass, Buffer, Length, PSIZE_T ReturnLength)
+    ex.RegisterSyscall("NtQueryVirtualMemory", [self, st](E& e) -> uint32_t {
+        const uint64_t addr = e.SyscallArg(1), cls = e.SyscallArg(2), out = e.SyscallArg(3), len = e.SyscallArg(4),
+                       ret_p = e.SyscallArg(5);
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        if (cls == 2) { // MemoryMappedFilenameInformation: MEMORY_SECTION_NAME of an image
+            E::MemoryInfo mi;
+            if (!e.VirtualQuery(addr, mi) || mi.type != E::kMemImage) return 0xC0000141; // STATUS_INVALID_ADDRESS
+            std::string dos = mi.allocation_base == e.ImageBase() ? st->cfg.module_path : "";
+            if (dos.empty()) {
+                const std::string dll = e.LoaderModuleName(mi.allocation_base);
+                if (dll.empty()) return 0xC0000141;
+                dos = "C:\\Windows\\System32\\" + dll;
+            }
+            if (dos.size() < 3 || std::toupper(static_cast<unsigned char>(dos[0])) != 'C' || dos[1] != ':') {
+                e.StopSyscall("NT device name for " + dos + " not modelled (only drive C:)");
+                return 0;
+            }
+            const std::u16string nt = Widen(std::string(kNtDeviceForDriveC) + dos.substr(2));
+            const uint64_t need = 16 + 2 * (nt.size() + 1);
+            if (ret_p) e.WriteU64(ret_p, need);
+            if (len < need) return 0x80000005; // STATUS_BUFFER_OVERFLOW
+            const uint16_t bytes = static_cast<uint16_t>(2 * nt.size()), max = static_cast<uint16_t>(bytes + 2);
+            std::u16string z = nt;
+            z.push_back(0);
+            if (!e.WriteMem(out, &bytes, 2) || !e.WriteMem(out + 2, &max, 2) || !e.WriteU32(out + 4, 0) ||
+                !e.WriteU64(out + 8, out + 16) || !e.WriteMem(out + 16, z.data(), 2 * z.size()))
+                return kStatusAccessViolation;
+            return kStatusSuccess;
+        }
+        if (cls != 0) { e.StopSyscall("MemoryInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
+        if (len < 48) return kStatusInfoLengthMismatch;
+        E::MemoryInfo mi;
+        if (!e.VirtualQuery(addr, mi)) return kStatusInvalidParameter;
+        uint8_t b[48]{};
+        std::memcpy(b + 0, &mi.base, 8);
+        std::memcpy(b + 8, &mi.allocation_base, 8);
+        std::memcpy(b + 16, &mi.allocation_protect, 4);
+        std::memcpy(b + 24, &mi.region_size, 8);
+        std::memcpy(b + 32, &mi.state, 4);
+        std::memcpy(b + 36, &mi.protect, 4);
+        std::memcpy(b + 40, &mi.type, 4);
+        if (!e.WriteMem(out, b, sizeof(b))) return kStatusAccessViolation;
+        if (ret_p) e.WriteU64(ret_p, 48);
+        return kStatusSuccess;
+    });
+    // NtFlushInstructionCache(Process, BaseAddress, Length): the interpreter decodes from guest
+    // memory on every step, so there is no stale code to flush.
+    ex.RegisterSyscall("NtFlushInstructionCache", [self](E& e) -> uint32_t {
+        return self(e.SyscallArg(0)) ? kStatusSuccess : kStatusInvalidHandle;
+    });
+    // NtClose(Handle)
+    ex.RegisterSyscall("NtClose", [st](E& e) -> uint32_t {
+        auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end()) return kStatusInvalidHandle;
+        --it->second->refs;
+        st->handles.erase(it);
+        return kStatusSuccess;
+    });
+    // NtCreateSection(PHANDLE, DesiredAccess, ObjectAttributes, PLARGE_INTEGER MaximumSize,
+    //                 SectionPageProtection, AllocationAttributes, FileHandle)
+    // Only anonymous sections backed by the paging file (FileHandle NULL, SEC_COMMIT), the kind
+    // CreateToolhelp32Snapshot creates for its snapshot.
+    ex.RegisterSyscall("NtCreateSection", [st](E& e) -> uint32_t {
+        const uint64_t handle_p = e.SyscallArg(0), attrs = e.SyscallArg(2), size_p = e.SyscallArg(3), file = e.SyscallArg(6);
+        const uint32_t protect = static_cast<uint32_t>(e.SyscallArg(4)), alloc = static_cast<uint32_t>(e.SyscallArg(5));
+        if (file != 0 || attrs != 0 || alloc != 0x8000000) { // SEC_COMMIT
+            e.StopSyscall("only unnamed SEC_COMMIT sections without a file are modelled (FileHandle " + Hex(file) +
+                          ", ObjectAttributes " + Hex(attrs) + ", AllocationAttributes " + Hex(alloc) + ")");
+            return 0;
+        }
+        uint64_t size = 0;
+        if (size_p == 0 || !e.ReadU64(size_p, size)) return kStatusInvalidParameter; // a pagefile section needs a size
+        if (size == 0 || size > (1ull << 32)) return kStatusInvalidParameter;
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Section;
+        o->section_bytes.assign(static_cast<size_t>(size), 0);
+        o->section_protect = protect;
+        const uint64_t h = st->NewHandle(o);
+        if (!e.WriteU64(handle_p, h)) { st->handles.erase(h); return kStatusAccessViolation; }
+        return kStatusSuccess;
+    });
+    // NtMapViewOfSection(Section, Process, PVOID* BaseAddress, ZeroBits, CommitSize,
+    //                    PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize, InheritDisposition, AllocationType, Win32Protect)
+    // A view is a private region filled from the section and written back on unmap: exact while one
+    // view is mapped at a time, so a second simultaneous view stops the run.
+    ex.RegisterSyscall("NtMapViewOfSection", [st, self](E& e) -> uint32_t {
+        auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::Section) return kStatusInvalidHandle;
+        if (!self(e.SyscallArg(1))) return kStatusInvalidHandle;
+        auto sec = it->second;
+        const uint64_t base_p = e.SyscallArg(2), offset_p = e.SyscallArg(5), view_p = e.SyscallArg(6);
+        uint64_t want = 0, offset = 0, view = 0;
+        if (!e.ReadU64(base_p, want) || !e.ReadU64(view_p, view) || (offset_p && !e.ReadU64(offset_p, offset)))
+            return kStatusAccessViolation;
+        if (want != 0 || e.SyscallArg(3) != 0 || offset != 0) {
+            e.StopSyscall("views at a fixed address, with ZeroBits or at an offset are not modelled");
+            return 0;
+        }
+        if (sec->section_view != 0) { e.StopSyscall("a second simultaneous view of one section is not modelled"); return 0; }
+        const uint64_t total = sec->section_bytes.size();
+        if (view == 0) view = total;
+        if (view > total) return kStatusInvalidParameter;
+        const uint64_t base = e.VirtualAlloc(0, view, E::kMemCommit | E::kMemReserve, static_cast<uint32_t>(e.SyscallArg(9)));
+        if (base == 0) return kStatusNoMemory;
+        e.WriteMem(base, sec->section_bytes.data(), static_cast<size_t>(view));
+        sec->section_view = base;
+        sec->section_view_size = view;
+        st->section_views[base] = sec;
+        e.WriteU64(base_p, base);
+        e.WriteU64(view_p, PageUp(view));
+        return kStatusSuccess;
+    });
+    // NtUnmapViewOfSection(Process, BaseAddress)
+    ex.RegisterSyscall("NtUnmapViewOfSection", [st, self](E& e) -> uint32_t {
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        E::MemoryInfo mi;
+        if (!e.VirtualQuery(e.SyscallArg(1), mi)) return kStatusInvalidParameter;
+        auto it = st->section_views.find(mi.allocation_base);
+        if (it == st->section_views.end()) return 0xC0000019; // STATUS_NOT_MAPPED_VIEW
+        auto sec = it->second;
+        e.ReadMem(it->first, sec->section_bytes.data(), static_cast<size_t>(sec->section_view_size));
+        e.VirtualFree(it->first, 0, E::kMemRelease);
+        sec->section_view = 0;
+        sec->section_view_size = 0;
+        st->section_views.erase(it);
+        return kStatusSuccess;
+    });
+    // NtReadVirtualMemory(Process, BaseAddress, Buffer, NumberOfBytesToRead, PSIZE_T NumberOfBytesRead)
+    ex.RegisterSyscall("NtReadVirtualMemory", [self](E& e) -> uint32_t {
+        const uint64_t src = e.SyscallArg(1), dst = e.SyscallArg(2), size = e.SyscallArg(3), done_p = e.SyscallArg(4);
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        if (size > (1ull << 31)) return kStatusInvalidParameter;
+        std::vector<uint8_t> buf(static_cast<size_t>(size));
+        uint64_t copied = 0;
+        if (size != 0 && e.ReadMem(src, buf.data(), buf.size())) {
+            copied = size;
+        } else {
+            // Copy up to the first unreadable byte, as the kernel's probe does page by page.
+            while (copied < size && e.ReadMem(src + copied, &buf[static_cast<size_t>(copied)], 1)) ++copied;
+        }
+        if (copied != 0 && !e.WriteMem(dst, buf.data(), static_cast<size_t>(copied))) return kStatusAccessViolation;
+        if (done_p) e.WriteU64(done_p, copied);
+        return copied == size ? kStatusSuccess : 0x8000000D; // STATUS_PARTIAL_COPY
+    });
+    // NtQueryInformationProcess(Process, ProcessInformationClass, Buffer, Length, PULONG ReturnLength)
+    // The classes below describe this process as it is under the executor: running, no debugger
+    // attached (there is none), no parent process in the guest's process list.
+    ex.RegisterSyscall("NtQueryInformationProcess", [self](E& e) -> uint32_t {
+        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        std::vector<uint8_t> data;
+        uint32_t status = kStatusSuccess;
+        auto put64 = [&](size_t o, uint64_t v) { std::memcpy(&data[o], &v, 8); };
+        switch (cls) {
+            case 0: { // ProcessBasicInformation (PROCESS_BASIC_INFORMATION, 0x30 bytes)
+                long n = sysconf(_SC_NPROCESSORS_ONLN);
+                n = std::max(1L, std::min(64L, n));
+                data.assign(0x30, 0);
+                put64(0x00, 0x103);                                  // ExitStatus = STATUS_PENDING (running)
+                put64(0x08, X64HybridExecutor::kPebVa);              // PebBaseAddress
+                put64(0x10, n == 64 ? ~0ull : ((1ull << n) - 1));    // AffinityMask (as GetSystemInfo)
+                put64(0x18, 8);                                      // BasePriority (NORMAL_PRIORITY_CLASS)
+                put64(0x20, X64HybridExecutor::kGuestProcessId);     // UniqueProcessId
+                put64(0x28, 0);                                      // InheritedFromUniqueProcessId
+                break;
+            }
+            case 7: // ProcessDebugPort: 0 = no debugger
+                data.assign(8, 0);
+                break;
+            case 0x1E: // ProcessDebugObjectHandle: no debug object
+                data.assign(8, 0);
+                status = 0xC0000353; // STATUS_PORT_NOT_SET
+                break;
+            case 0x1F: // ProcessDebugFlags: NoDebugInherit = TRUE (not being debugged)
+                data.assign(4, 0);
+                data[0] = 1;
+                break;
+            default:
+                e.StopSyscall("ProcessInformationClass " + std::to_string(cls) + " not modelled");
+                return 0;
+        }
+        if (len != data.size()) return kStatusInfoLengthMismatch;
+        if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+        if (ret_p) e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
+        return status;
+    });
+    // NtQuerySystemInformation(SystemInformationClass, Buffer, Length, PULONG ReturnLength)
+    ex.RegisterSyscall("NtQuerySystemInformation", [st](E& e) -> uint32_t {
+        const uint64_t cls = e.SyscallArg(0) & 0xFFFFFFFFull, out = e.SyscallArg(1), ret_p = e.SyscallArg(3);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(2));
+        std::vector<uint8_t> data;
+        switch (cls) {
+            case 5: data = SystemProcessInformation(*st, e, out); break; // SystemProcessInformation
+            default:
+                e.StopSyscall("SystemInformationClass " + std::to_string(cls) + " not modelled");
+                return 0;
+        }
+        if (ret_p) e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
+        if (len < data.size()) return kStatusInfoLengthMismatch;
+        return e.WriteMem(out, data.data(), data.size()) ? kStatusSuccess : kStatusAccessViolation;
+    });
 }
 
 } // namespace
@@ -1426,6 +1801,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
 
+    RegisterNtSyscalls(ex, st);
+
     // ---- TLS (TEB inline slots) ----
     reg("TlsAlloc", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         for (int i = 0; i < kTlsSlots; ++i) {
@@ -1580,12 +1957,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     // ---- kernel objects ----
-    auto new_handle = [st](std::shared_ptr<State::KObject> obj) {
-        const uint64_t h = st->next_handle;
-        st->next_handle += 4;
-        st->handles[h] = std::move(obj);
-        return h;
-    };
+    auto new_handle = [st](std::shared_ptr<State::KObject> obj) { return st->NewHandle(std::move(obj)); };
     // Named objects: opening an existing name returns a new handle to it + ERROR_ALREADY_EXISTS.
     auto find_named = [st](const std::string& name, State::KObject::Kind kind) -> std::shared_ptr<State::KObject> {
         if (name.empty()) return nullptr;
@@ -1764,6 +2136,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         o->thread_id = id;
         if (tid_out) e.WriteU32(tid_out, id);
         if (stats) stats->threads.push_back({start, param, h, id});
+        st->threads.push_back({id, start});
         return h;
     };
     reg("CreateThread", [create_thread](X64CpuState& cpu, X64HybridExecutor& e) {

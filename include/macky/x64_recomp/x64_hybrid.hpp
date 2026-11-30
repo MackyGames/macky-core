@@ -52,7 +52,7 @@ enum class X64StopReason {
     DivideError,
     ShimFailed,             // a shim returned false
     ExitRequested,          // a shim called RequestExit (ExitProcess and friends)
-    Syscall,                // SYSCALL from guest code (direct NT system call; not emulated)
+    Syscall,                // SYSCALL with a service number that has no registered handler
     StepLimit,
 };
 const char* X64StopReasonName(X64StopReason reason);
@@ -88,6 +88,7 @@ struct X64RunResult {
 class X64GuestMemory {
 public:
     bool Map(uint64_t base, uint64_t size, const std::string& name);
+    bool Unmap(uint64_t base); // the segment that starts exactly at base
     void Clear();
     bool Read(uint64_t va, void* dst, size_t size) const;
     bool Write(uint64_t va, const void* src, size_t size);
@@ -191,6 +192,48 @@ public:
     // Trampoline VA bound to (dll, function), 0 if there is none.
     uint64_t TrampolineFor(const std::string& dll, const std::string& function) const;
 
+    // ---- Direct NT system calls ----
+    // Guest code may skip ntdll and issue SYSCALL itself (anti-tamper stubs, SysWhispers-style
+    // resolvers that rank ntdll's Nt*/Zw* exports by address or read the `mov eax, imm32` of each
+    // stub). The synthetic ntdll therefore exports Nt<X> and Zw<X> for every service in
+    // NtSyscallNames(), both pointing at one Windows x64 stub inside the ntdll image:
+    //   mov r10, rcx; mov eax, <n>; test byte [7FFE0308h], 1; jne +3; syscall; ret; int 2Eh; ret
+    // laid out every 0x20 bytes in service-number order, as in the real ntdll. The numbers are
+    // macky's own (index in NtSyscallNames(), append-only), not a Windows build's: a resolver
+    // that ranks by address or parses the stub gets exactly them.
+    // A SYSCALL runs the handler registered for eax with the NT x64 syscall ABI (SyscallArg) and
+    // puts its NTSTATUS in RAX; RCX = next RIP and R11 = RFLAGS, as the CPU leaves them. A number
+    // with no handler stops the run with X64StopReason::Syscall naming the service.
+    using SyscallHandler = std::function<uint32_t(X64HybridExecutor& exec)>; // returns NTSTATUS
+    static const std::vector<std::string>& NtSyscallNames(); // "Nt..." names, index = number
+    static int SyscallNumber(const std::string& name);       // "NtX" or "ZwX"; -1 if not a service
+    // Also binds "ntdll.dll!NtX" / "ntdll.dll!ZwX" imports (IAT, GetProcAddress) to the handler.
+    void RegisterSyscall(const std::string& nt_name, SyscallHandler handler);
+    // Syscall argument i: 0..3 from R10/RDX/R8/R9, 4+ from [rsp + 0x28 + 8 * (i - 4)] (the stub was
+    // CALLed: return address, then the caller's 32-byte shadow space).
+    uint64_t SyscallArg(int index) const;
+    // From a syscall handler: a case the emulation does not model (an information class, a flag).
+    // The run stops with X64StopReason::Syscall and this text instead of returning a made-up status.
+    void StopSyscall(const std::string& why) { syscall_stop_ = why; }
+    // VA of the ntdll stub for "NtX"/"ZwX", 0 if it is not a service or ntdll is not mapped.
+    uint64_t SyscallStub(const std::string& name) const;
+    static constexpr uint32_t kSyscallStubRva = 0x80000; // stubs: ntdll base + this + 0x20 * n
+    static constexpr uint32_t kSyscallStubStride = 0x20;
+    // ntdll!KiUserExceptionDispatcher starts as on Windows 10/11 x64 with
+    //   cld; mov rax, [rip + Wow64PrepareForException]
+    // and the slot is a real (unexported) ntdll variable at kWow64PrepareForExceptionRva. Code that
+    // hooks exception dispatch reads that instruction to find the slot and writes its handler there
+    // (AoMRT_s.exe: 0x14376a0c6..0x14376a1d5). The rest of the body jumps to the import trampoline
+    // "ntdll.dll!KiUserExceptionDispatcher": guest exceptions are not delivered yet, so running it
+    // stops the run there.
+    static constexpr uint32_t kKiUserExceptionDispatcherRva = 0x70000;
+    static constexpr uint32_t kWow64PrepareForExceptionRva = 0x78000;
+    // Guest VA of ntdll's Wow64PrepareForException pointer (0 when ntdll is not mapped).
+    uint64_t Wow64PrepareForExceptionSlot() const {
+        const uint64_t b = LoaderModuleBase("ntdll.dll");
+        return b ? b + kWow64PrepareForExceptionRva : 0;
+    }
+
     // Runs from rip until a stop. max_steps == 0: unlimited.
     X64RunResult Run(uint64_t start_rip, uint64_t max_steps = 1000000);
     X64RunResult RunFromEntry(uint64_t max_steps = 1000000) { return Run(entry_point_, max_steps); }
@@ -208,6 +251,10 @@ public:
     const X64CpuState& Cpu() const { return cpu_; }
     const std::vector<X64ImportCall>& ImportLog() const { return import_log_; }
     uint64_t StepsExecuted() const { return steps_; }
+    // Diagnostics: keep the start address of the last n instructions executed (0 = off, the
+    // default). RipHistory() returns them oldest first.
+    void EnableRipHistory(size_t n) { rip_history_.assign(n, 0); rip_history_pos_ = 0; }
+    std::vector<uint64_t> RipHistory() const;
 
     // Windows x64 argument i (0-based) of the import being dispatched: 0..3 come from
     // RCX/RDX/R8/R9, 4+ from [rsp + 8 + 32 + 8 * (i - 4)] (return address, then shadow space).
@@ -241,8 +288,12 @@ public:
     uint64_t HeapSize(uint64_t va) const;          // ~0 for an address that is not a live block
     uint64_t HeapLiveBlocks() const { return heap_live_.size(); }
 
-    // VirtualAlloc family over the arena at kVirtualBase (Win32 semantics; the protection is
-    // recorded and reported, not enforced). Values follow winnt.h (MEM_*, PAGE_*).
+    // VirtualAlloc family (Win32 semantics; the protection is recorded and reported, not
+    // enforced). Values follow winnt.h (MEM_*, PAGE_*). Allocations without an address come from
+    // the arena at kVirtualBase; a reservation at an explicit address outside it gets its own
+    // segment when that range is free (not mapped, below the user-mode limit, outside the heap
+    // window), as Windows grants any free range: code that probes for memory next to the image
+    // (AoMRT_s.exe 0x147147000, step 0x1001000) gets it there.
     static constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000,
                               kMemRelease = 0x8000, kMemFree = 0x10000, kMemPrivate = 0x20000,
                               kMemImage = 0x1000000, kMemReset = 0x80000, kMemTopDown = 0x100000;
@@ -291,6 +342,12 @@ private:
     const ImportHandler* FindHandler(const Trampoline& t) const;
     // Dispatches the import whose trampoline is at cpu_.rip; false = stop (result filled in).
     bool DispatchImport(X64RunResult& result);
+    // Runs the SYSCALL at syscall_rip (next_rip follows it); false = no handler, error filled in.
+    bool DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip, std::string& error);
+    std::unordered_map<uint32_t, SyscallHandler> syscalls_;
+    std::string syscall_stop_;
+    std::vector<uint64_t> rip_history_;
+    size_t rip_history_pos_ = 0;
 
     X64GuestMemory mem_;
     X64CpuState cpu_{};

@@ -256,6 +256,162 @@ void TestHeapAndVirtualMemory() {
     std::cout << "[x64_hybrid] guest heap + VirtualAlloc/Protect/Query/Free OK" << std::endl;
 }
 
+// Direct NT system calls: ntdll's Nt*/Zw* exports point at real Windows x64 stubs whose
+// `mov eax, imm32` is the service number, and SYSCALL runs the registered handler with the NT
+// ABI (R10, RDX, R8, R9, then [rsp + 0x28]). Resolution as AoMRT_s.exe's anti-tamper does it:
+// walk ntdll's export directory, rank the Nt* exports by address (0x14389a11e..0x14389a3d4).
+void TestDirectSyscalls() {
+    using E = X64HybridExecutor;
+    // Export lookup through the guest-visible directory, not through the executor's tables.
+    auto find_export = [](E& ex, uint64_t base, const std::string& name) -> uint64_t {
+        uint32_t pe = 0, dir = 0, n = 0, funcs = 0, names = 0, ords = 0;
+        assert(ex.ReadU32(base + 0x3C, pe) && ex.ReadU32(base + pe + 0x88, dir));
+        ex.ReadU32(base + dir + 24, n);
+        ex.ReadU32(base + dir + 28, funcs);
+        ex.ReadU32(base + dir + 32, names);
+        ex.ReadU32(base + dir + 36, ords);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t nr = 0, fr = 0;
+            uint16_t o = 0;
+            ex.ReadU32(base + names + 4 * i, nr);
+            if (ex.ReadCString(base + nr) != name) continue;
+            ex.ReadMem(base + ords + 2 * i, &o, 2);
+            ex.ReadU32(base + funcs + 4 * o, fr);
+            return base + fr;
+        }
+        return 0;
+    };
+
+    // 1. Layout: Nt/Zw share a stub, stubs are 0x20 apart in number order, bytes as on Windows.
+    {
+        E ex;
+        assert(ex.Reset());
+        const uint64_t nt = ex.AddLoaderModule("ntdll.dll");
+        assert(nt != 0);
+        const uint64_t close_nt = find_export(ex, nt, "NtClose"), close_zw = find_export(ex, nt, "ZwClose");
+        assert(close_nt != 0 && close_nt == close_zw && close_nt == ex.SyscallStub("ZwClose"));
+        const int n = E::SyscallNumber("NtClose");
+        assert(n >= 0 && E::SyscallNumber("ZwClose") == n && E::SyscallNumber("NtGetTickCount") == -1);
+        uint8_t stub[24] = {};
+        assert(ex.ReadMem(close_nt, stub, sizeof(stub)));
+        const uint8_t head[] = {0x4C, 0x8B, 0xD1, 0xB8};
+        assert(std::memcmp(stub, head, 4) == 0);
+        uint32_t imm = 0;
+        std::memcpy(&imm, stub + 4, 4);
+        assert(static_cast<int>(imm) == n);
+        assert(stub[18] == 0x0F && stub[19] == 0x05 && stub[20] == 0xC3); // syscall; ret
+        // Ranking every Nt* export by address gives the same numbers (SysWhispers2 resolution).
+        std::vector<std::pair<uint64_t, std::string>> by_addr;
+        for (const std::string& name : E::NtSyscallNames()) by_addr.emplace_back(find_export(ex, nt, name), name);
+        std::sort(by_addr.begin(), by_addr.end());
+        for (size_t i = 0; i < by_addr.size(); ++i) assert(E::SyscallNumber(by_addr[i].second) == static_cast<int>(i));
+        // KiUserExceptionDispatcher: cld; mov rax, [rip + Wow64PrepareForException].
+        const uint64_t ki = find_export(ex, nt, "KiUserExceptionDispatcher");
+        uint8_t kb[8] = {};
+        assert(ki != 0 && ex.ReadMem(ki, kb, sizeof(kb)) && kb[0] == 0xFC && kb[1] == 0x48 && kb[2] == 0x8B && kb[3] == 0x05);
+        int32_t disp = 0;
+        std::memcpy(&disp, kb + 4, 4);
+        assert(ki + 8 + static_cast<int64_t>(disp) == ex.Wow64PrepareForExceptionSlot());
+    }
+
+    // 2. Calls through the stub (with stack arguments) and a Hell's Gate inline SYSCALL.
+    {
+        E ex;
+        const uint64_t base_var = kData, size_var = kData + 8, st1 = kData + 0x10, st2 = kData + 0x14, rcx_after = kData + 0x18;
+        Code c;
+        c.Emit({0x48, 0x83, 0xEC, 0x38});                        // sub rsp, 0x38
+        c.Emit({0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF});      // mov rcx, -1 (current process)
+        c.Emit({0x48, 0x8D, 0x15}); c.RipDisp(base_var);         // lea rdx, [base_var]
+        c.Emit({0x45, 0x31, 0xC0});                              // xor r8d, r8d (ZeroBits)
+        c.Emit({0x4C, 0x8D, 0x0D}); c.RipDisp(size_var);         // lea r9, [size_var]
+        c.Emit({0x48, 0xC7, 0x44, 0x24, 0x20}); c.Imm32(0x3000); // [rsp+0x20] = MEM_COMMIT | MEM_RESERVE
+        c.Emit({0x48, 0xC7, 0x44, 0x24, 0x28}); c.Imm32(0x04);   // [rsp+0x28] = PAGE_READWRITE
+        const size_t alloc_stub_at = c.b.size() + 2;
+        c.Emit({0x48, 0xB8}); c.Imm64(0);                        // mov rax, <ZwAllocateVirtualMemory>
+        c.Emit({0xFF, 0xD0});                                    // call rax
+        c.Emit({0x89, 0x05}); c.RipDisp(st1);                    // mov [st1], eax
+        c.Emit({0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF});      // mov rcx, -1
+        c.Emit({0x48, 0x8D, 0x15}); c.RipDisp(base_var);         // lea rdx, [base_var]
+        c.Emit({0x4C, 0x8D, 0x05}); c.RipDisp(size_var);         // lea r8, [size_var]
+        c.Emit({0x41, 0xB9}); c.Imm32(0x8000);                   // mov r9d, MEM_RELEASE
+        const size_t free_stub_at = c.b.size() + 2;
+        c.Emit({0x48, 0xB8}); c.Imm64(0);                        // mov rax, <ZwFreeVirtualMemory>
+        c.Emit({0x8B, 0x40, 0x04});                              // mov eax, [rax + 4] (number from the stub)
+        c.Emit({0x4C, 0x8B, 0xD1});                              // mov r10, rcx
+        c.Emit({0x0F, 0x05});                                    // syscall
+        const uint64_t after_syscall = c.Here();
+        c.Emit({0x89, 0x05}); c.RipDisp(st2);                    // mov [st2], eax
+        c.Emit({0x48, 0x89, 0x0D}); c.RipDisp(rcx_after);        // mov [rcx_after], rcx
+        c.Emit({0x48, 0x83, 0xC4, 0x38});                        // add rsp, 0x38
+        c.Emit({0xC3});
+        Setup(ex, c);
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        const uint64_t nt = ex.AddLoaderModule("ntdll.dll");
+        const uint64_t alloc = find_export(ex, nt, "ZwAllocateVirtualMemory"), fr = find_export(ex, nt, "ZwFreeVirtualMemory");
+        assert(alloc != 0 && fr != 0);
+        assert(ex.WriteMem(kCode + alloc_stub_at, &alloc, 8) && ex.WriteMem(kCode + free_stub_at, &fr, 8));
+        assert(ex.WriteU64(base_var, 0) && ex.WriteU64(size_var, 0x1234));
+        X64RunResult r = ex.Run(kCode, 1000);
+        assert(r.reason == X64StopReason::Returned);
+        uint32_t s1 = 1, s2 = 1;
+        uint64_t b = 0, sz = 0, rc = 0;
+        assert(ex.ReadU32(st1, s1) && ex.ReadU32(st2, s2) && s1 == 0 && s2 == 0); // STATUS_SUCCESS
+        assert(ex.ReadU64(base_var, b) && b >= E::kVirtualBase && (b & 0xFFFF) == 0);
+        assert(ex.ReadU64(size_var, sz) && sz == 0x2000); // released region size, as the kernel writes back
+        assert(ex.ReadU64(rcx_after, rc) && rc == after_syscall); // SYSCALL leaves RCX = next RIP
+        E::MemoryInfo mi;
+        assert(ex.VirtualQuery(b, mi) && mi.state == E::kMemFree);
+        int calls = 0;
+        for (const auto& call : ex.ImportLog()) calls += call.dll == "syscall" ? 1 : 0;
+        assert(calls == 2);
+
+        // The same service through an import (IAT / GetProcAddress): Windows x64 call ABI.
+        Code d;
+        d.Emit({0x48, 0x83, 0xEC, 0x28});                        // sub rsp, 0x28
+        d.Emit({0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF});      // mov rcx, -1
+        d.Emit({0x31, 0xD2, 0x45, 0x31, 0xC0});                  // xor edx, edx; xor r8d, r8d
+        d.Emit({0x48, 0xB8}); d.Imm64(ex.AddImportTrampoline("ntdll.dll", "NtFlushInstructionCache"));
+        d.Emit({0xFF, 0xD0});                                    // call rax
+        d.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});                  // add rsp, 0x28; ret
+        assert(ex.WriteMem(kCode, d.b.data(), d.b.size()));
+        ex.Cpu().gpr[X64CpuState::RAX] = 0xDEAD;
+        r = ex.Run(kCode, 100);
+        assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0);
+    }
+
+    // 3. A service with no handler, and a number outside the table, stop the run by name.
+    {
+        E ex;
+        Code c;
+        c.Emit({0xB8}); c.Imm32(static_cast<uint32_t>(E::SyscallNumber("NtClose"))); // mov eax, n
+        c.Emit({0x0F, 0x05, 0xC3});                                                  // syscall; ret
+        Setup(ex, c);
+        X64RunResult r = ex.Run(kCode, 100);
+        assert(r.reason == X64StopReason::Syscall && r.rip == kCode + 5);
+        assert(r.error.find("NtClose") != std::string::npos && r.error.find("not implemented") != std::string::npos);
+        Code d;
+        d.Emit({0xB8}); d.Imm32(0x7FF);
+        d.Emit({0x0F, 0x05, 0xC3});
+        Setup(ex, d);
+        r = ex.Run(kCode, 100);
+        assert(r.reason == X64StopReason::Syscall && r.error.find("unknown syscall number 0x7ff") != std::string::npos);
+    }
+
+    // 4. A reservation at a free address outside the arena (code that probes next to its image).
+    {
+        E ex;
+        assert(ex.Reset());
+        const uint64_t a = ex.VirtualAlloc(0x147147000ull, 0x1001000, E::kMemReserve | E::kMemCommit, 0x40);
+        assert(a == 0x147140000ull && ex.WriteU64(a + 0x1000000, 7));
+        assert(ex.VirtualAlloc(0x147150000ull, 0x1000, E::kMemReserve, 0x04) == 0); // overlaps
+        assert(ex.VirtualAlloc(E::kHeapBase + 0x10000, 0x1000, E::kMemReserve, 0x04) == 0); // heap window
+        E::MemoryInfo mi;
+        assert(ex.VirtualQuery(a + 0x5000, mi) && mi.allocation_base == a && mi.protect == 0x40 && mi.type == E::kMemPrivate);
+        assert(ex.VirtualFree(a, 0, E::kMemRelease) && !ex.Memory().IsMapped(a, 1));
+    }
+    std::cout << "[x64_hybrid] direct NT syscalls (Nt/Zw stubs, ranking, SYSCALL ABI, unknown numbers) OK" << std::endl;
+}
+
 // VEX (AVX) and legacy SSE through the same engine: VLMAX zeroing, 3-operand forms, x86 NaN and
 // integer-indefinite results.
 void TestSimd() {
@@ -302,10 +458,23 @@ void TestSimd() {
 //    recorded, not scheduled) and run AVX (VEX) code from the first one on (0x1400f9350).
 //  - Initializer #15 (0x143709580) allocates through 0x143898824, which resolves RtlCreateHeap /
 //    RtlAllocateHeap / RtlFreeHeap / RtlReAllocateHeap / RtlSizeHeap / RtlDestroyHeap by FNV-1a
-//    name hash walking PEB->Ldr export tables (0x1438988b1), then 0x1438b1790 -> 0x1438b7950
-//    enters an obfuscated direct-syscall stub (junk bytes follow): SYSCALL at 0x1438b79cc, with
-//    the number looked up (0x14389ddc4) in a table built from ntdll's Zw* exports (none in the
-//    synthetic ntdll -> eax = 0xFFFFFFFF). Direct NT syscalls are not emulated: that is the stop.
+//    name hash walking PEB->Ldr export tables (0x1438988b1).
+//  - Then the anti-tamper builds its syscall table (0x143899f1c): PEB (0x1438b7950, gs:[0x60]) ->
+//    Ldr -> 2nd InLoadOrder entry = ntdll; every export named Nt* goes into a map keyed by address;
+//    walking it in address order gives each name's number (NtGetTickCount, not a stub, is skipped),
+//    stored as hash(name) -> number. 53 SYSCALL wrappers (0x1438b797e, 0x1438c5cxx..0x1438c85xx)
+//    pass hash("Nt...") to the lookup at 0x14389ddc4 and SYSCALL; after the first ones they jump to
+//    a `syscall; ret` gadget planted in a random RWX page. The same walk keeps
+//    KiUserExceptionDispatcher and 5 more entry points by hash; 0x14376a0c6 reads the
+//    `mov rax, [rip + x]` of KiUserExceptionDispatcher and writes its handler 0x143896b99 into
+//    Wow64PrepareForException (exception hook; a mismatch jumps into still-encrypted code).
+//  - Syscalls seen: NtAllocateVirtualMemory (a 16 MiB RWX block probed right after the image,
+//    0x147147000 step 0x1001000), NtProtectVirtualMemory, NtFlushInstructionCache, a Toolhelp
+//    process snapshot looking for lsass.exe (NtQuerySystemInformation(5) + NtCreateSection +
+//    NtMapViewOfSection/NtUnmapViewOfSection + NtClose), NtQueryInformationProcess(0) +
+//    NtReadVirtualMemory over PEB->Ldr, NtQueryVirtualMemory(MemoryMappedFilenameInformation) on
+//    the image, which it formats as \\.\GLOBALROOT + NT path with swprintf_s(L"%.*ls") at 0x1410c4590.
+//  - Stop: __stdio_common_vswprintf_s has no shim (no printf-family formatter yet).
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -403,9 +572,20 @@ void TestAomRetoldPrologue() {
     };
     assert(called("_initterm_e") && called("_initterm") && called("GetFileAttributesW"));
     assert(called("RtlCreateHeap") && called("RtlAllocateHeap")); // resolved through PEB->Ldr
+    for (const char* nt : {"NtAllocateVirtualMemory", "NtProtectVirtualMemory", "NtFlushInstructionCache",
+                           "NtQuerySystemInformation", "NtCreateSection", "NtMapViewOfSection", "NtUnmapViewOfSection",
+                           "NtClose", "NtQueryInformationProcess", "NtReadVirtualMemory", "NtQueryVirtualMemory"}) {
+        assert(called(nt)); // direct SYSCALLs from the anti-tamper (logged as "syscall!Nt...")
+    }
+    uint64_t hook = 0;
+    assert(ex.ReadU64(ex.Wow64PrepareForExceptionSlot(), hook) && hook == 0x143896b99ull);
+    X64HybridExecutor::MemoryInfo near_image;
+    assert(ex.VirtualQuery(0x147140000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
+           near_image.protect == 0x40);
     if (stats.initterm_done == 14) {
-        assert(r.reason == X64StopReason::Syscall && r.rip == 0x1438b79ccull);
         assert(stats.current_initializer == 0x143709580ull);
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "__stdio_common_vswprintf_s");
+        assert(r.import_caller_rip == 0x1410c45cfull);
     }
 }
 
@@ -419,6 +599,7 @@ int main() {
     TestCallGuest();
     TestHeapAndVirtualMemory();
     TestSimd();
+    TestDirectSyscalls();
     TestAomRetoldPrologue();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;

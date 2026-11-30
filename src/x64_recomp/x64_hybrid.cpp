@@ -75,6 +75,14 @@ bool X64GuestMemory::Map(uint64_t base, uint64_t size, const std::string& name) 
     return true;
 }
 
+bool X64GuestMemory::Unmap(uint64_t base) {
+    auto it = std::find_if(segs_.begin(), segs_.end(), [&](const Segment& s) { return s.base == base; });
+    if (it == segs_.end()) return false;
+    segs_.erase(it);
+    last_ = 0;
+    return true;
+}
+
 void X64GuestMemory::Clear() {
     segs_.clear();
     last_ = 0;
@@ -1560,11 +1568,10 @@ void X64HybridExecutor::Interp::TwoByte() {
     }
     switch (op) {
         case 0x0B: Throw(X64StopReason::Breakpoint, "ud2");
-        case 0x05: { // SYSCALL: a direct NT system call (Windows code normally goes through ntdll)
-            char text[128];
-            std::snprintf(text, sizeof(text), "syscall eax=0x%llx at 0x%llx", static_cast<unsigned long long>(cpu_.gpr[R::RAX]),
-                          static_cast<unsigned long long>(start_));
-            Throw(X64StopReason::Syscall, text);
+        case 0x05: { // SYSCALL: a direct NT system call (ntdll stubs, or guest code that skips ntdll)
+            std::string error;
+            if (!ex_.DispatchSyscall(start_, NextRip(), error)) Throw(X64StopReason::Syscall, error);
+            break;
         }
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             DecodeModRM(); // prefetch / multi-byte NOP / endbr64 (F3 0F 1E FA)
@@ -2273,6 +2280,19 @@ bool X64HybridExecutor::InitLoader() {
     for (const char* sys : {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll"}) {
         LoaderModule m;
         m.name = sys;
+        if (m.name == "ntdll.dll") {
+            for (const std::string& nt : NtSyscallNames()) {
+                m.exports.push_back(nt);
+                m.exports.push_back("Zw" + nt.substr(2));
+            }
+            m.exports.push_back("KiUserExceptionDispatcher");
+            // Entry points AoMRT_s.exe's anti-tamper looks up by name hash in the same export walk
+            // (0x14389a195..0x14389a26c); import trampolines: calling one without a shim stops the run.
+            for (const char* f : {"DbgUiRemoteBreakin", "RtlAddVectoredExceptionHandler", "RtlExitUserThread",
+                                  "RtlRemoveVectoredExceptionHandler", "RtlUserThreadStart"}) {
+                m.exports.push_back(f);
+            }
+        }
         loader_modules_.push_back(m);
     }
     // Exports known from the image's own imports; api sets resolve to their host DLL.
@@ -2332,11 +2352,21 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
         const uint32_t dll_name = cur;
         std::memcpy(&img[cur], m.name.c_str(), m.name.size() + 1);
         cur += static_cast<uint32_t>(m.name.size() + 1);
+        const bool ntdll = m.name == "ntdll.dll";
+        const uint32_t names_end = ntdll ? kSyscallStubRva : static_cast<uint32_t>(kModuleSlot);
         for (uint32_t i = 0; i < n; ++i) {
             const std::string& f = m.exports[i];
-            if (cur + f.size() + 1 >= kModuleSlot) break;
-            const uint64_t tramp = NewTrampoline(m.name, f);
-            put32(funcs + 4 * i, static_cast<uint32_t>(tramp - m.base));
+            if (cur + f.size() + 1 >= names_end) break;
+            const int service = ntdll ? SyscallNumber(f) : -1;
+            if (service >= 0) {
+                // Nt<X> and Zw<X> share one stub, as in the real ntdll.
+                put32(funcs + 4 * i, kSyscallStubRva + kSyscallStubStride * static_cast<uint32_t>(service));
+            } else if (ntdll && f == "KiUserExceptionDispatcher") {
+                put32(funcs + 4 * i, kKiUserExceptionDispatcherRva);
+            } else {
+                const uint64_t tramp = NewTrampoline(m.name, f);
+                put32(funcs + 4 * i, static_cast<uint32_t>(tramp - m.base));
+            }
             put32(names + 4 * i, cur);
             put16(ords + 2 * i, static_cast<uint16_t>(i));
             std::memcpy(&img[cur], f.c_str(), f.size() + 1);
@@ -2352,6 +2382,31 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
         put32(0x58 + 112, kExportDirRva);           // DataDirectory[EXPORT].VirtualAddress
         put32(0x58 + 116, cur - kExportDirRva);     // .Size
         WriteMem(m.base, img.data(), cur);
+        if (ntdll) {
+            // Windows 10/11 x64 ntdll system-call stub (32 bytes with its padding); SharedUserData
+            // ->SystemCall (0x7FFE0308) is 0, so the SYSCALL path runs, never INT 2Eh.
+            const auto& services = NtSyscallNames();
+            for (uint32_t k = 0; k < services.size(); ++k) {
+                uint8_t stub[kSyscallStubStride] = {0x4C, 0x8B, 0xD1,                   // mov r10, rcx
+                                                    0xB8, 0, 0, 0, 0,                   // mov eax, k
+                                                    0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, // test byte [7FFE0308h], 1
+                                                    0x75, 0x03,                         // jne +3
+                                                    0x0F, 0x05,                         // syscall
+                                                    0xC3,                               // ret
+                                                    0xCD, 0x2E,                         // int 2Eh
+                                                    0xC3,                               // ret
+                                                    0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0};   // nop (padding)
+                std::memcpy(stub + 4, &k, 4);
+                WriteMem(m.base + kSyscallStubRva + kSyscallStubStride * k, stub, sizeof(stub));
+            }
+            // KiUserExceptionDispatcher: cld; mov rax, [rip + Wow64PrepareForException]; jmp [rip + 0] -> trampoline.
+            uint8_t ki[22] = {0xFC, 0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xFF, 0x25, 0, 0, 0, 0};
+            const int32_t disp = static_cast<int32_t>(kWow64PrepareForExceptionRva) - static_cast<int32_t>(kKiUserExceptionDispatcherRva + 8);
+            std::memcpy(ki + 4, &disp, 4);
+            const uint64_t ki_tramp = NewTrampoline(m.name, "KiUserExceptionDispatcher");
+            std::memcpy(ki + 14, &ki_tramp, 8);
+            WriteMem(m.base + kKiUserExceptionDispatcherRva, ki, sizeof(ki));
+        }
     } else {
         size_of_image = static_cast<uint32_t>(image_size_);
     }
@@ -2468,6 +2523,122 @@ void X64HybridExecutor::RegisterImport(const std::string& name, ImportHandler ha
     auto bang = name.find('!');
     std::string key = bang == std::string::npos ? name : Lower(name.substr(0, bang)) + name.substr(bang);
     handlers_[key] = std::move(handler);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Direct NT system calls
+
+const std::vector<std::string>& X64HybridExecutor::NtSyscallNames() {
+    // Append-only: a service's number is its index. The first block, alphabetical, is the set of
+    // services AoMRT_s.exe's anti-tamper issues directly (53 SYSCALL wrappers at 0x1438b797e and
+    // 0x1438c5cxx..0x1438c85xx, each passing the hash of an Nt name to the lookup at 0x14389ddc4).
+    static const std::vector<std::string> names = {
+        "NtAllocateVirtualMemory", "NtAllocateVirtualMemoryEx", "NtClose", "NtCreateEvent", "NtCreateFile",
+        "NtCreateSection", "NtCreateSemaphore", "NtCreateThreadEx", "NtDeviceIoControlFile", "NtDuplicateObject",
+        "NtEnumerateKey", "NtFlushInstructionCache", "NtFreeVirtualMemory", "NtGetContextThread", "NtGetWriteWatch",
+        "NtMapViewOfSection", "NtOpenKey", "NtOpenProcess", "NtOpenThread", "NtProtectVirtualMemory",
+        "NtQueryInformationFile", "NtQueryInformationProcess", "NtQueryInformationThread", "NtQueryKey",
+        "NtQueryPerformanceCounter", "NtQuerySystemInformation", "NtQuerySystemTime", "NtQueryValueKey",
+        "NtQueryVirtualMemory", "NtRaiseHardError", "NtReadVirtualMemory", "NtReleaseSemaphore",
+        "NtRemoveProcessDebug", "NtResetEvent", "NtResetWriteWatch", "NtResumeProcess", "NtResumeThread",
+        "NtSetContextThread", "NtSetDebugFilterState", "NtSetEvent", "NtSetInformationDebugObject",
+        "NtSetInformationFile", "NtSetInformationProcess", "NtSetInformationThread", "NtSuspendProcess",
+        "NtSuspendThread", "NtTerminateProcess", "NtUnloadDriver", "NtUnmapViewOfSection", "NtWaitForMultipleObjects",
+        "NtWaitForSingleObject", "NtYieldExecution",
+    };
+    return names;
+}
+
+int X64HybridExecutor::SyscallNumber(const std::string& name) {
+    if (name.size() < 3 || !((name[0] == 'N' && name[1] == 't') || (name[0] == 'Z' && name[1] == 'w'))) return -1;
+    static const std::unordered_map<std::string, int> index = [] {
+        std::unordered_map<std::string, int> m;
+        const auto& n = NtSyscallNames();
+        for (size_t i = 0; i < n.size(); ++i) m.emplace(n[i].substr(2), static_cast<int>(i));
+        return m;
+    }();
+    auto it = index.find(name.substr(2));
+    return it == index.end() ? -1 : it->second;
+}
+
+void X64HybridExecutor::RegisterSyscall(const std::string& nt_name, SyscallHandler handler) {
+    const int n = SyscallNumber(nt_name);
+    if (n < 0) return;
+    syscalls_[static_cast<uint32_t>(n)] = handler;
+    // Called through an import trampoline: the Windows x64 call ABI puts arg 0 in RCX; the stub would
+    // have copied it to R10, and stack arguments sit at the same offsets.
+    ImportHandler via_import = [handler](X64CpuState& cpu, X64HybridExecutor& e) {
+        cpu.gpr[X64CpuState::R10] = cpu.gpr[X64CpuState::RCX];
+        e.syscall_stop_.clear();
+        const uint32_t status = handler(e);
+        if (!e.syscall_stop_.empty()) return false; // ShimFailed (the text is in the handler's case)
+        cpu.gpr[X64CpuState::RAX] = status;
+        return true;
+    };
+    const std::string tail = nt_name.substr(2);
+    RegisterImport("ntdll.dll!Nt" + tail, via_import);
+    RegisterImport("ntdll.dll!Zw" + tail, via_import);
+}
+
+uint64_t X64HybridExecutor::SyscallArg(int index) const {
+    switch (index) {
+        case 0: return cpu_.gpr[X64CpuState::R10];
+        case 1: return cpu_.gpr[X64CpuState::RDX];
+        case 2: return cpu_.gpr[X64CpuState::R8];
+        case 3: return cpu_.gpr[X64CpuState::R9];
+        default: {
+            uint64_t v = 0;
+            ReadU64(cpu_.gpr[X64CpuState::RSP] + 0x28 + 8 * static_cast<uint64_t>(index - 4), v);
+            return v;
+        }
+    }
+}
+
+uint64_t X64HybridExecutor::SyscallStub(const std::string& name) const {
+    const int n = SyscallNumber(name);
+    const uint64_t base = LoaderModuleBase("ntdll.dll");
+    if (n < 0 || base == 0) return 0;
+    return base + kSyscallStubRva + kSyscallStubStride * static_cast<uint64_t>(n);
+}
+
+bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip, std::string& error) {
+    using R = X64CpuState;
+    const uint32_t n = static_cast<uint32_t>(cpu_.gpr[R::RAX]);
+    const auto& names = NtSyscallNames();
+    auto it = syscalls_.find(n);
+    if (it == syscalls_.end()) {
+        char text[192];
+        if (n < names.size()) {
+            std::snprintf(text, sizeof(text), "syscall 0x%x (%s) not implemented, at 0x%llx", n, names[n].c_str(),
+                          static_cast<unsigned long long>(syscall_rip));
+        } else {
+            std::snprintf(text, sizeof(text), "unknown syscall number 0x%x at 0x%llx (the synthetic ntdll exports 0..0x%zx)", n,
+                          static_cast<unsigned long long>(syscall_rip), names.size() - 1);
+        }
+        error = text;
+        return false;
+    }
+    // What the SYSCALL instruction itself leaves (the kernel returns with SYSRET).
+    const uint64_t saved_rcx = cpu_.gpr[R::RCX], saved_r11 = cpu_.gpr[R::R11];
+    cpu_.gpr[R::RCX] = next_rip;
+    cpu_.gpr[R::R11] = cpu_.rflags;
+    uint64_t ret = 0;
+    ReadU64(cpu_.gpr[R::RSP], ret);
+    import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, steps_});
+    syscall_stop_.clear();
+    const uint32_t status = it->second(*this);
+    if (!syscall_stop_.empty()) {
+        cpu_.gpr[R::RCX] = saved_rcx;
+        cpu_.gpr[R::R11] = saved_r11;
+        char text[96];
+        std::snprintf(text, sizeof(text), "syscall 0x%x (%s) at 0x%llx: ", n, names[n].c_str(),
+                      static_cast<unsigned long long>(syscall_rip));
+        error = text + syscall_stop_;
+        syscall_stop_.clear();
+        return false;
+    }
+    cpu_.gpr[R::RAX] = status; // NTSTATUS, zero-extended
+    return true;
 }
 
 const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Trampoline& t) const {
@@ -2634,6 +2805,10 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
         }
         try {
             const uint64_t at = cpu_.rip;
+            if (!rip_history_.empty()) {
+                rip_history_[rip_history_pos_] = at;
+                rip_history_pos_ = (rip_history_pos_ + 1) % rip_history_.size();
+            }
             interp.Step();
             prev_rip_ = at;
             ++steps_;
@@ -2644,6 +2819,15 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
         }
     }
     result.rip = cpu_.rip;
+}
+
+std::vector<uint64_t> X64HybridExecutor::RipHistory() const {
+    std::vector<uint64_t> out;
+    for (size_t i = 0; i < rip_history_.size(); ++i) {
+        const uint64_t v = rip_history_[(rip_history_pos_ + i) % rip_history_.size()];
+        if (v != 0) out.push_back(v);
+    }
+    return out;
 }
 
 uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<uint64_t> args) {
@@ -2802,7 +2986,15 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
         if (addr != 0) {
             base = addr & ~(kAllocationGranularity - 1);
             len = ((addr + size + kPageSize - 1) & ~(kPageSize - 1)) - base;
-            if (base < kVirtualBase || base + len > arena_end || base + len < base) return 0;
+            if (base + len < base) return 0;
+            if (base < kVirtualBase || base + len > arena_end) {
+                // Outside the arena: any free user-mode range, in a segment of its own.
+                constexpr uint64_t kUserLimit = 0x00007FFF'FFFF0000ull;
+                const bool in_heap = base < kHeapBase + kHeapMaxSize && kHeapBase < base + len;
+                const bool in_arena = base < arena_end && kVirtualBase < base + len;
+                if (base < kAllocationGranularity || base + len > kUserLimit || in_heap || in_arena) return 0;
+                if (!mem_.Map(base, len, "virtual")) return 0; // overlaps a mapped range
+            }
             auto next = vregions_.lower_bound(base);
             if (next != vregions_.end() && next->first < base + len) return 0;
             if (next != vregions_.begin()) {
@@ -2867,7 +3059,11 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
     if (addr >= it->first + r.size) return false;
     if (type & kMemRelease) {
         if (size != 0 || addr != it->first) return false; // ERROR_INVALID_PARAMETER
-        if (uint8_t* p = mem_.Translate(it->first, r.size)) std::memset(p, 0, r.size);
+        if (it->first < kVirtualBase || it->first >= kVirtualBase + kVirtualSize) {
+            mem_.Unmap(it->first); // a reservation outside the arena owns its segment
+        } else if (uint8_t* p = mem_.Translate(it->first, r.size)) {
+            std::memset(p, 0, r.size);
+        }
         vregions_.erase(it);
         return true;
     }
@@ -2914,8 +3110,11 @@ bool X64HybridExecutor::VirtualProtect(uint64_t addr, uint64_t size, uint32_t pr
 bool X64HybridExecutor::VirtualQuery(uint64_t addr, MemoryInfo& info) const {
     info = MemoryInfo{};
     const uint64_t page = addr & ~(kPageSize - 1);
-    if (varena_mapped_ && addr >= kVirtualBase && addr < kVirtualBase + kVirtualSize) {
-        auto it = vregions_.upper_bound(addr);
+    const bool in_arena = varena_mapped_ && addr >= kVirtualBase && addr < kVirtualBase + kVirtualSize;
+    auto region_it = vregions_.upper_bound(addr);
+    const bool in_region = region_it != vregions_.begin() && addr < std::prev(region_it)->first + std::prev(region_it)->second.size;
+    if (in_arena || in_region) {
+        auto it = region_it;
         if (it != vregions_.begin()) {
             auto r = std::prev(it);
             if (addr < r->first + r->second.size) {
