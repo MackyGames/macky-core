@@ -464,6 +464,26 @@ struct Bridge {
         res.erase(obj);
     }
 
+    // A device binding slot (SetTexture, SetStreamSource, SetIndices, SetVertexDeclaration,
+    // SetVertexShader, SetPixelShader, SetRenderTarget, SetDepthStencilSurface): D3D9 holds its
+    // own reference on the bound object until it is unbound, so `SetTexture(0, tex);
+    // tex->Release();` leaves `tex` alive. Without it Sims2EP9 freed a bound texture and then
+    // QI'd it at 0x6beda2 (E_NOINTERFACE -> NULL -> crash at 0xecf754). AddRef the new object
+    // before releasing the old one (rebinding the last reference must not destroy it). Only the
+    // live device holds references: a slot of a recorded / captured state block is a plain copy
+    // (Bind keeps it that way while recording; StateBlockApply rebalances the device).
+    void BindRef(uint32_t& slot, uint32_t next) {
+        if (slot == next) return;
+        if (next && Find(next)) AddRef(next);
+        const uint32_t old = slot;
+        slot = next;
+        if (old && Find(old)) Release(old);
+    }
+    void Bind(uint32_t& slot, uint32_t next) {
+        if (recording) slot = next;
+        else BindRef(slot, next);
+    }
+
     // Output an interface pointer the COM way: the caller owns one reference.
     void OutRef(uint32_t pp, uint32_t obj) {
         if (!pp) return;
@@ -1425,7 +1445,22 @@ uint32_t StateBlockCapture(Bridge& b, uint32_t obj) {
 uint32_t StateBlockApply(Bridge& b, uint32_t obj) {
     auto it = b.state_blocks.find(obj);
     if (it == b.state_blocks.end()) return kInvalidCall;
-    CopyMasked(it->second.mask, it->second.snap, b.W());
+    if (b.recording) {
+        CopyMasked(it->second.mask, it->second.snap, b.W());
+    } else {
+        // The device holds one reference per bound object (Bridge::BindRef): AddRef what the
+        // block binds, then release what it replaced (unchanged slots cancel out).
+        auto held = [](const DeviceState& d) {
+            std::vector<uint32_t> v(d.textures, d.textures + 16);
+            for (const auto& st : d.streams) v.push_back(st[0]);
+            v.insert(v.end(), {d.indices, d.vdecl, d.vs, d.ps});
+            return v;
+        };
+        const std::vector<uint32_t> before = held(b.dev);
+        CopyMasked(it->second.mask, it->second.snap, b.dev);
+        for (uint32_t o : held(b.dev)) if (o && b.Find(o)) b.AddRef(o);
+        for (uint32_t o : before) if (o && b.Find(o)) b.Release(o);
+    }
     b.Dirty(kDirtyAll);
     if (StateMask* rec = b.Rec()) rec->Merge(it->second.mask);
     return kOk;
@@ -2894,7 +2929,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[37] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetRenderTarget(Index, pRenderTarget)
         if (a[1] >= 4 || (a[1] == 0 && !a[2])) return kInvalidCall;
-        b->dev.render_targets[a[1]] = a[2];
+        b->BindRef(b->dev.render_targets[a[1]], a[2]);
         b->dirty = kDirtyAll;
         // "Setting a new render target will cause the viewport to be set to the full size of the
         // new render target" (IDirect3DDevice9::SetRenderTarget, MSDN): only for index 0.
@@ -2917,7 +2952,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[39] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // SetDepthStencilSurface
-        if (b->dev.depth_stencil != a[1]) { b->dev.depth_stencil = a[1]; b->dirty |= kDirtyTargets; }
+        if (b->dev.depth_stencil != a[1]) { b->BindRef(b->dev.depth_stencil, a[1]); b->dirty |= kDirtyTargets; }
         return kOk;
     });
     s[40] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
@@ -3085,7 +3120,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         const uint32_t stage = (a[1] >= 257u) ? (a[1] - 257u) : a[1]; // D3DVERTEXTEXTURESAMPLER0..3
         if (stage < 16) {
             uint32_t& t = b->W().textures[stage];
-            if (t != a[2]) { t = a[2]; b->Dirty(kDirtyTextures); }
+            if (t != a[2]) { b->Bind(t, a[2]); b->Dirty(kDirtyTextures); }
             if (StateMask* m = b->Rec()) m->textures.set(stage);
         }
         return kOk;
@@ -3193,7 +3228,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[87] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
         DeviceState& d = b->W();
-        if (d.vdecl != a[1] || d.use_fvf) { d.vdecl = a[1]; d.use_fvf = false; b->Dirty(kDirtyVertexFormat); }
+        if (d.vdecl != a[1] || d.use_fvf) { b->Bind(d.vdecl, a[1]); d.use_fvf = false; b->Dirty(kDirtyVertexFormat); }
         if (StateMask* m = b->Rec()) m->vertex_format = true;
         return kOk;
     });
@@ -3223,7 +3258,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     }
     s[92] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
         uint32_t& vs = b->W().vs;
-        if (vs != a[1]) { vs = a[1]; b->Dirty(kDirtyShaders); }
+        if (vs != a[1]) { b->Bind(vs, a[1]); b->Dirty(kDirtyShaders); }
         if (StateMask* m = b->Rec()) m->vs = true;
         return kOk;
     });
@@ -3235,7 +3270,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[107] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
         uint32_t& ps = b->W().ps;
-        if (ps != a[1]) { ps = a[1]; b->Dirty(kDirtyShaders); }
+        if (ps != a[1]) { b->Bind(ps, a[1]); b->Dirty(kDirtyShaders); }
         if (StateMask* m = b->Rec()) m->ps = true;
         return kOk;
     });
@@ -3297,7 +3332,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         DeviceState& d = b->W();
         uint32_t* st = d.streams[a[1]];
         if (st[0] != a[2] || st[1] != a[3] || st[2] != a[4]) {
-            st[0] = a[2]; st[1] = a[3]; st[2] = a[4];
+            b->Bind(st[0], a[2]); st[1] = a[3]; st[2] = a[4];
             b->Dirty(kDirtyStreams);
         }
         if (StateMask* m = b->Rec()) m->streams.set(a[1]);
@@ -3324,7 +3359,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[104] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
-        b->W().indices = a[1];
+        b->Bind(b->W().indices, a[1]);
         if (StateMask* m = b->Rec()) m->indices = true;
         return kOk;
     });
@@ -3384,12 +3419,12 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     bb.width = w; bb.height = h; bb.format = init.pp[2] ? init.pp[2] : kFmtX8R8G8B8; bb.usage = 1u; // RENDERTARGET
     bb.multisample = init.pp[4];
     b->dev.backbuffer = b->NewObject(Kind::Surface, bb);
-    b->dev.render_targets[0] = b->dev.backbuffer;
+    b->BindRef(b->dev.render_targets[0], b->dev.backbuffer); // swap chain ref + device binding ref
     if (init.pp[9]) { // EnableAutoDepthStencil
         Res ds;
         ds.width = w; ds.height = h; ds.format = init.pp[10]; ds.usage = 2u; // DEPTHSTENCIL
         b->dev.depth_surface = b->NewObject(Kind::Surface, ds);
-        b->dev.depth_stencil = b->dev.depth_surface;
+        b->BindRef(b->dev.depth_stencil, b->dev.depth_surface); // device ref + binding ref
     }
     b->dev.swapchain = b->NewObject(Kind::SwapChain, Res{});
     b->dev.viewport[2] = w;

@@ -16,11 +16,21 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace macky {
 
 namespace {
+// True the first time `key` is seen in this process. Sims2EP9 retries LoadLibrary("d3d9d.dll")
+// / GetProcAddress("DebugSetMute") in a loop: 41,298 identical log lines in one live run.
+bool LogMissingOnce(const std::string& key) {
+    static std::mutex mu;
+    static std::unordered_set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    return seen.insert(key).second;
+}
+
 // Guest wall clock: the host's real date when the shims are registered, advanced by the virtual
 // clock, so GetSystemTimeAsFileTime / GetSystemTime / GetLocalTime (and the CRT's time(), which
 // reads the first) move at the same rate as GetTickCount and QueryPerformanceCounter.
@@ -294,7 +304,8 @@ void X86HybridExecutor::RegisterKernelShims() {
     auto load_library = [resolve_module](HybridCpuState& cpu, X86HybridExecutor& exec, const std::string& name) {
         cpu.regs[0] = resolve_module(exec, name);
         if (cpu.regs[0] == 0u) {
-            std::fprintf(stderr, "[x86 LoadLibrary] '%s' not found -> NULL (ERROR_MOD_NOT_FOUND)\n", name.c_str());
+            if (LogMissingOnce("dll:" + name))
+                std::fprintf(stderr, "[x86 LoadLibrary] '%s' not found -> NULL (ERROR_MOD_NOT_FOUND, logged once)\n", name.c_str());
             SetLastError(126u); // ERROR_MOD_NOT_FOUND
         }
     };
@@ -455,7 +466,8 @@ void X86HybridExecutor::RegisterKernelShims() {
         // no shim, so the guest takes its fallback instead of calling a dead trampoline.
         const std::string fn = (name_va > 0xFFFFu) ? exec.ReadGuestCString(name_va) : std::string();
         if (fn.empty() || exec.import_handlers_.find(fn) == exec.import_handlers_.end()) {
-            std::fprintf(stderr, "[x86 GetProcAddress] '%s' not available -> NULL\n", fn.empty() ? "#ordinal" : fn.c_str());
+            if (LogMissingOnce("proc:" + (fn.empty() ? std::string("#ordinal") : fn)))
+                std::fprintf(stderr, "[x86 GetProcAddress] '%s' not available -> NULL (logged once)\n", fn.empty() ? "#ordinal" : fn.c_str());
             SetLastError(127u);
             cpu.regs[0] = 0u;
             return true;
