@@ -1212,6 +1212,15 @@ void X86HybridExecutor::FinishImportReturn(HybridCpuState& cpu, uint32_t return_
 // audio mixing needs more than 100% of the virtual CPU and starves every other thread.
 constexpr uint64_t kStepsPerMicro = 1000;
 
+X86HybridExecutor::LiveProbe X86HybridExecutor::ProbeLive() const {
+    LiveProbe p;
+    p.steps = __atomic_load_n(&current_step_, __ATOMIC_RELAXED);
+    const size_t idx = __atomic_load_n(&recent_idx_, __ATOMIC_RELAXED);
+    p.last_eip = __atomic_load_n(&recent_eips_[(idx - 1) & 15u], __ATOMIC_RELAXED);
+    p.native_calls = __atomic_load_n(&lifted_stats_.native_calls, __ATOMIC_RELAXED);
+    return p;
+}
+
 uint64_t X86HybridExecutor::PeekVirtualMicros() const {
     return std::max(current_step_ / kStepsPerMicro + clock_offset_us_, last_clock_us_);
 }

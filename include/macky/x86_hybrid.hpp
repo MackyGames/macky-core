@@ -164,6 +164,16 @@ public:
     uint32_t ImportReturnAddress() const { return import_return_va_; }
     // Virtual step of the current thread when the import was dispatched: diagnostics.
     uint64_t CurrentStep() const { return current_step_; }
+    // Progress numbers for a monitor on another thread (dev console). Plain relaxed loads of
+    // fields the emulation thread keeps writing: values may be a few thousand steps stale (the step
+    // count is published at yields and imports) but never torn on ARM64. Costs nothing on the
+    // emulation thread.
+    struct LiveProbe {
+        uint64_t steps = 0;
+        uint32_t last_eip = 0;         // last interpreted instruction (native code does not update it)
+        uint64_t native_calls = 0;     // lifted functions entered so far
+    };
+    LiveProbe ProbeLive() const;
     // Called from an import handler that must wait (e.g. a critical section owned by another
     // thread): the call is undone (stack restored, EIP back on the call) and retried after
     // the other threads run. The handler must not have side effects when it blocks.
