@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace macky {
 
@@ -165,6 +166,28 @@ BOOL RemoveDirectoryA(LPCSTR path_name);
 BOOL SetEndOfFile(HANDLE file);
 
 BOOL CloseHandle(HANDLE object);
+
+// Standard MackyGames user-data layout:
+//   saves:       ~/Documents/Games/<Game>/ (pinned "Keep Downloaded" once per Mac on iCloud Drive)
+//   app support: ~/Library/Application Support/MackyGames/<Game>/
+struct GameSavePaths {
+    std::string docs_root;       // <home>/Documents/Games
+    std::string game_docs_dir;   // <home>/Documents/Games/<game_name>
+    std::string app_support_dir; // <home>/Library/Application Support/MackyGames/<game_name>
+};
+
+// Marks each folder as iCloud Drive "Keep Downloaded" (com.apple.fileprovider.pinned#PX = "1")
+// once per Mac, storing the marker outside iCloud in marker_dir/keep-downloaded-applied.
+// Non-blocking: if the user later unticks Keep Downloaded in Finder, their choice stands;
+// if setxattr fails, no marker is written so the next launch retries.
+bool ApplyKeepDownloadedOnce(const std::vector<std::string>& folders, const std::string& marker_dir);
+
+// Creates the standard MackyGames folders, applies Keep Downloaded once, and configures
+// Win32Vfs::Instance() with SetDocumentsRoot(game_docs_dir) and SetDocumentsStripPrefix(strip_prefix).
+// Pass home_override only in tests; empty uses $HOME.
+GameSavePaths ConfigureGameSaveRoot(const std::string& game_name,
+                                    const std::string& strip_prefix = {},
+                                    const std::string& home_override = {});
 
 // 32-bit guest handle table for x86 static recompilation (avoids 64-bit pointer truncation)
 uint32_t RegisterGuestHandle(HANDLE host_handle);

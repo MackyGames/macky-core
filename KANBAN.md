@@ -20,7 +20,6 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **DX10 / DX11 / DX12 (`dxgi`, `d3d11`+fachada `d3d10`, `d3d12` + MSC para DXIL):** bloqueado hasta Fase 0 de `aomretold-mac` (junto con `x86_recomp` x64). Base de backend fijada en **Metal 4 (macOS 26)**.
 
 ### Referentes externos y transversales por revisar/implementar
-- [ ] **Helper compartido `Keep Downloaded` (iCloud Drive) en `macky-core`:** extraer el patrón `setxattr(..., "com.apple.fileprovider.pinned#PX", "1")` (una sola vez por Mac, sin bloquear el arranque, hoy en `sims2-mac/src/main.cpp` y `sims1-engine-arm/KeepDownloaded.cs`) a una utilidad común de `macky-core` para todos los juegos del org.
 - [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
 
 ## In progress
@@ -28,6 +27,8 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 *(Vacío — `metal_backend.mm` ya corre sobre Metal 4 por defecto con `MACKY_GPU_LEGACY=1` de respaldo y 16/16 `ctest` en verde en ambos modos.)*
 
 ## Done
+
+- [x] 2026-11-30: **Helper compartido de guardados y `Keep Downloaded` (iCloud Drive) en `macky-core`:** `macky::ApplyKeepDownloadedOnce` (`com.apple.fileprovider.pinned#PX`, una vez por Mac sin pisar cambios del usuario en Finder) y `macky::ConfigureGameSaveRoot("<Juego>", "<strip_prefix>")` en [win32_vfs.hpp](include/macky/win32_vfs.hpp) / [win32_vfs.cpp](src/win32_shims/win32_vfs.cpp), documentado como estándar en [AGENTS.md](AGENTS.md) y probado en [test_win32_vfs.cpp](tests/test_win32_vfs.cpp) (`ctest` 16/16).
 
 - [x] 2026-11-30: **Ruta Metal 4 activa en `metal_backend.mm` con interruptor `MACKY_GPU_LEGACY=1`:** `MTL4CommandQueue`, 3 `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ArgumentTable`, `MTLResidencySet`, `MTLSharedEvent` timeline y `MTL4ComputeCommandEncoder` para blits/readback/mipmaps; 0 warnings con `-mmacosx-version-min=15.0`. Validado **16/16 `ctest` en Metal 4**, **16/16 en `MACKY_GPU_LEGACY=1`** y **0 errores bajo `MTL_DEBUG_LAYER=1`**. Benchmark 20 frames (5.000 draws): 70,6–71,3 ms/frame Metal 4 vs 70,0 ms/frame Metal 3 (paridad en CPU; pendiente perfilar con Metal System Trace y activar pipelines no especializadas). Síntoma `CAMetalLayer.residencySet` registrado en [docs/sintomas.md](docs/sintomas.md).
 - [x] 2026-11-30: **Prueba diferencial `tests/test_d3d9_gpu_vs_ref.cpp`:** compara píxel a píxel (±1 LSB y profundidad ±1e-5) `MetalBackend::Draw` contra `d3d9_softraster` en 6 escenarios (triángulo interpolado, quad texturizado, cascada TSS, alpha test, depth test y blending + scissor), verde en Metal 4 y en Legacy (`ctest` 16/16).

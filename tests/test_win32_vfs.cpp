@@ -10,6 +10,9 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -368,6 +371,43 @@ void TestSetEndOfFile(const fs::path& docs_root) {
     assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
 }
 
+void TestKeepDownloadedAndGameSaveRoot(const fs::path& temp_base) {
+    const fs::path fake_home = temp_base / "home";
+    const macky::GameSavePaths paths =
+        macky::ConfigureGameSaveRoot("The Sims 2", "EA Games/The Sims 2", fake_home.string());
+
+    assert(paths.docs_root == (fake_home / "Documents/Games").string());
+    assert(paths.game_docs_dir == (fake_home / "Documents/Games/The Sims 2").string());
+    assert(paths.app_support_dir == (fake_home / "Library/Application Support/MackyGames/The Sims 2").string());
+    assert(fs::exists(fs::path(paths.app_support_dir) / "keep-downloaded-applied"));
+
+#ifdef __APPLE__
+    char val = 0;
+    assert(::getxattr(paths.docs_root.c_str(), "com.apple.fileprovider.pinned#PX", &val, 1, 0, 0) == 1 && val == '1');
+    assert(::getxattr(paths.game_docs_dir.c_str(), "com.apple.fileprovider.pinned#PX", &val, 1, 0, 0) == 1 && val == '1');
+    // Removing the xattr must NOT be overwritten on subsequent launches (marker respects user choice).
+    assert(::removexattr(paths.game_docs_dir.c_str(), "com.apple.fileprovider.pinned#PX", 0) == 0);
+    assert(macky::ApplyKeepDownloadedOnce({paths.docs_root, paths.game_docs_dir}, paths.app_support_dir));
+    assert(::getxattr(paths.game_docs_dir.c_str(), "com.apple.fileprovider.pinned#PX", &val, 1, 0, 0) == -1);
+#endif
+
+    // Saves routed via Documents must land directly inside ~/Documents/Games/The Sims 2/ without "EA Games".
+    macky::HANDLE h = macky::CreateFileA(
+        "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\Neighborhoods\\N001.package",
+        macky::GENERIC_READ | macky::GENERIC_WRITE,
+        0,
+        nullptr,
+        macky::CREATE_ALWAYS,
+        macky::FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    assert(h != macky::INVALID_HANDLE_VALUE);
+    macky::DWORD written = 0;
+    assert(macky::WriteFile(h, "ok", 2, &written, nullptr) == macky::WIN32_TRUE && written == 2);
+    assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
+    assert(fs::exists(fs::path(paths.game_docs_dir) / "Neighborhoods" / "N001.package"));
+    assert(!fs::exists(fs::path(paths.game_docs_dir) / "EA Games"));
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +431,7 @@ int main() {
     TestShippedUserDataCopy(game_root, docs_root);
     TestDeleteMoveRemove(docs_root);
     TestSetEndOfFile(docs_root);
+    TestKeepDownloadedAndGameSaveRoot(temp_base);
 
     fs::remove_all(temp_base);
     std::cout << "[test_win32_vfs] All tests passed.\n";

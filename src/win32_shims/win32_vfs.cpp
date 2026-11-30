@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -19,6 +20,7 @@
 #ifdef __APPLE__
 #include <sys/clonefile.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -1057,6 +1059,71 @@ BOOL CloseGuestHandle(uint32_t guest_handle) {
         g_guest_handles.erase(it);
     }
     return CloseHandle(host);
+}
+
+bool ApplyKeepDownloadedOnce(const std::vector<std::string>& folders, const std::string& marker_dir) {
+    if (marker_dir.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const fs::path marker = fs::path(marker_dir) / "keep-downloaded-applied";
+    if (fs::exists(marker, ec)) {
+        return true;
+    }
+    bool all_ok = true;
+#ifdef __APPLE__
+    static constexpr const char* kPinAttribute = "com.apple.fileprovider.pinned#PX";
+    for (const auto& folder : folders) {
+        if (folder.empty()) {
+            continue;
+        }
+        fs::create_directories(folder, ec);
+        if (::setxattr(folder.c_str(), kPinAttribute, "1", 1, 0, 0) != 0) {
+            std::fprintf(stderr, "[macky-core] no se pudo marcar \"%s\" como Mantener descargado (errno %d)\n",
+                         folder.c_str(), errno);
+            all_ok = false;
+        }
+    }
+#else
+    for (const auto& folder : folders) {
+        if (!folder.empty()) {
+            fs::create_directories(folder, ec);
+        }
+    }
+#endif
+    if (!all_ok) {
+        return false;
+    }
+    fs::create_directories(marker_dir, ec);
+    std::ofstream out(marker);
+    if (out) {
+        out << std::time(nullptr) << "\n";
+    }
+    return true;
+}
+
+GameSavePaths ConfigureGameSaveRoot(const std::string& game_name,
+                                    const std::string& strip_prefix,
+                                    const std::string& home_override) {
+    std::string home = home_override;
+    if (home.empty()) {
+        if (const char* env_home = std::getenv("HOME")) {
+            home = env_home;
+        }
+    }
+    GameSavePaths paths;
+    paths.docs_root = home + "/Documents/Games";
+    paths.game_docs_dir = paths.docs_root + "/" + game_name;
+    paths.app_support_dir = home + "/Library/Application Support/MackyGames/" + game_name;
+
+    std::error_code ec;
+    fs::create_directories(paths.app_support_dir, ec);
+    ApplyKeepDownloadedOnce({paths.docs_root, paths.game_docs_dir}, paths.app_support_dir);
+
+    auto& vfs = Win32Vfs::Instance();
+    vfs.SetDocumentsRoot(paths.game_docs_dir);
+    vfs.SetDocumentsStripPrefix(strip_prefix);
+    return paths;
 }
 
 } // namespace macky
