@@ -1,5 +1,6 @@
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
 #include <algorithm>
@@ -447,6 +448,371 @@ void TestSimd() {
     std::cout << "[x64_hybrid] SSE/AVX engine (VEX.256, VLMAX, NaN, indefinite) OK" << std::endl;
 }
 
+// ---- UCRT printf family (__stdio_common_v*printf*) ----
+// Drives the registered imports through guest code with the real Windows x64 ABI (7 args: 4 in
+// registers + 3 on the stack), so slot reading, stack args and the return value are all exercised.
+constexpr uint64_t kPfArgs = 0x20000;   // 7-slot argument block the thunk loads
+constexpr uint64_t kPfVa = 0x20100;     // the va_list: consecutive 8-byte slots
+constexpr uint64_t kPfBuf = 0x21000;    // output buffer (0x1000 bytes, canary-filled)
+constexpr uint64_t kPfFmt = 0x22000;    // format string
+constexpr uint64_t kPfStr = 0x23000;    // string arguments
+constexpr uint64_t kPfStruct = 0x24000; // ANSI/UNICODE_STRING
+
+struct PfHarness {
+    X64HybridExecutor ex;
+    uint64_t iat = kData;
+    std::vector<uint64_t> trampolines;
+    PfHarness() {
+        Code c;
+        c.Emit({0x48, 0x83, 0xEC, 0x48});                       // sub rsp, 0x48
+        c.Emit({0x48, 0xB8}); c.Imm64(kPfArgs);                 // mov rax, kPfArgs
+        c.Emit({0x48, 0x8B, 0x08});                             // mov rcx, [rax]
+        c.Emit({0x48, 0x8B, 0x50, 0x08});                       // mov rdx, [rax+8]
+        c.Emit({0x4C, 0x8B, 0x40, 0x10});                       // mov r8,  [rax+16]
+        c.Emit({0x4C, 0x8B, 0x48, 0x18});                       // mov r9,  [rax+24]
+        c.Emit({0x4C, 0x8B, 0x50, 0x20});                       // mov r10, [rax+32]
+        c.Emit({0x4C, 0x89, 0x54, 0x24, 0x20});                 // mov [rsp+32], r10
+        c.Emit({0x4C, 0x8B, 0x50, 0x28});                       // mov r10, [rax+40]
+        c.Emit({0x4C, 0x89, 0x54, 0x24, 0x28});                 // mov [rsp+40], r10
+        c.Emit({0x4C, 0x8B, 0x50, 0x30});                       // mov r10, [rax+48]
+        c.Emit({0x4C, 0x89, 0x54, 0x24, 0x30});                 // mov [rsp+48], r10
+        c.Emit({0xFF, 0x15}); c.RipDisp(kData);                 // call [rip -> IAT slot]
+        c.Emit({0x48, 0x83, 0xC4, 0x48});                       // add rsp, 0x48
+        c.Emit({0xC3});
+        Setup(ex, c);
+        assert(ex.MapRegion(0x20000, 0x6000, "printf scratch"));
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+    }
+    // Calls the import `name` with `args` (up to 7); returns EAX as a signed int.
+    int Call(const char* name, std::vector<uint64_t> args) {
+        const uint64_t t = ex.AddImportTrampoline("api-ms-win-crt-stdio-l1-1-0.dll", name);
+        assert(t != 0 && ex.WriteU64(kData, t));
+        args.resize(7, 0);
+        assert(ex.WriteMem(kPfArgs, args.data(), 7 * 8));
+        X64RunResult r = ex.Run(kCode, 100000);
+        assert(r.reason == X64StopReason::Returned);
+        return static_cast<int32_t>(r.final_cpu.gpr[X64CpuState::RAX]);
+    }
+    void SetVa(std::initializer_list<uint64_t> slots) {
+        std::vector<uint64_t> v(slots);
+        v.push_back(0);
+        assert(ex.WriteMem(kPfVa, v.data(), v.size() * 8));
+    }
+    static uint64_t Bits(double d) { uint64_t u; std::memcpy(&u, &d, 8); return u; }
+    void PutA(uint64_t va, const std::string& s) { assert(ex.WriteMem(va, s.c_str(), s.size() + 1)); }
+    void PutW(uint64_t va, const std::u16string& s) { assert(ex.WriteMem(va, s.c_str(), 2 * (s.size() + 1))); }
+    void FillBuf(uint8_t v) { std::vector<uint8_t> b(0x1000, v); assert(ex.WriteMem(kPfBuf, b.data(), b.size())); }
+    std::string BufA() { return ex.ReadCString(kPfBuf, 0xFFF); }
+    std::u16string BufW() {
+        std::u16string s;
+        for (int i = 0; i < 0x7FF; ++i) {
+            uint16_t c = 0;
+            assert(ex.ReadMem(kPfBuf + 2 * i, &c, 2));
+            if (!c) break;
+            s.push_back(c);
+        }
+        return s;
+    }
+    uint8_t BufByte(size_t i) { uint8_t b = 0; assert(ex.ReadMem(kPfBuf + i, &b, 1)); return b; }
+    uint32_t Errno() {
+        const uint64_t t = ex.AddImportTrampoline("api-ms-win-crt-runtime-l1-1-0.dll", "_errno");
+        assert(ex.WriteU64(kData, t));
+        std::vector<uint64_t> args(7, 0);
+        assert(ex.WriteMem(kPfArgs, args.data(), 56));
+        X64RunResult r = ex.Run(kCode, 100000);
+        uint32_t v = 0;
+        assert(r.reason == X64StopReason::Returned && ex.ReadU32(r.final_cpu.gpr[X64CpuState::RAX], v));
+        return v;
+    }
+    // __stdio_common_vsprintf_s with `fmt` and the va_list set by SetVa: text out, or "<fail>".
+    std::string Fmt(const std::string& fmt, uint64_t options = 0) {
+        PutA(kPfFmt, fmt);
+        FillBuf(0xCD);
+        const int n = Call("__stdio_common_vsprintf_s", {options, kPfBuf, 0x800, kPfFmt, 0, kPfVa});
+        if (n < 0) return "<fail>";
+        assert(static_cast<size_t>(n) == BufA().size());
+        return BufA();
+    }
+    std::string FmtW(const std::u16string& fmt, uint64_t options = macky::kCrtPrintfLegacyWide) {
+        PutW(kPfFmt, fmt);
+        FillBuf(0xCD);
+        const int n = Call("__stdio_common_vswprintf_s", {options, kPfBuf, 0x400, kPfFmt, 0, kPfVa});
+        if (n < 0) return "<fail>";
+        const std::u16string w = BufW();
+        assert(static_cast<size_t>(n) == w.size());
+        std::string a;
+        for (char16_t c : w) a.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+        return a;
+    }
+};
+
+std::u16string W16(const char* s) { std::u16string w; while (*s) w.push_back(static_cast<unsigned char>(*s++)); return w; }
+
+void TestPrintfFormatter() {
+    PfHarness h;
+    h.PutA(kPfStr, "abc");
+    h.PutW(kPfStr + 0x100, W16("wide"));
+    // Integers: flags, width, precision, `*`, `.*`, every length modifier (long = 32 bits).
+    h.SetVa({42});                    assert(h.Fmt("%d") == "42");
+    h.SetVa({static_cast<uint64_t>(-42)}); assert(h.Fmt("%d") == "-42");
+    h.SetVa({42, 42, 42, 42, 42});    assert(h.Fmt("[%5d][%-5d][%05d][%+d][% d]") == "[   42][42   ][00042][+42][ 42]");
+    h.SetVa({7});                     assert(h.Fmt("%.3d") == "007");
+    h.SetVa({0});                     assert(h.Fmt("[%.0d]") == "[]");
+    h.SetVa({255, 255, 255, 255});    assert(h.Fmt("%x %X %#x %#o") == "ff FF 0xff 0377");
+    h.SetVa({0xFFFFFFFFull});         assert(h.Fmt("%u") == "4294967295");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%u") == "4294967295");          // 32-bit default
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%lu") == "4294967295");         // long = 32 bits on Windows
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%llu") == "8589934591");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%I64u") == "8589934591");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%Iu") == "8589934591");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%zu") == "8589934591");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%ju") == "8589934591");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%tu") == "8589934591");
+    h.SetVa({0x1FFFFFFFFull});        assert(h.Fmt("%I32u") == "4294967295");
+    h.SetVa({0x12345});               assert(h.Fmt("%hu") == "9029");
+    h.SetVa({0x1FF});                 assert(h.Fmt("%hhu") == "255");
+    h.SetVa({0xFF});                  assert(h.Fmt("%hhd") == "-1");
+    h.SetVa({0xFFFF});                assert(h.Fmt("%hd") == "-1");
+    h.SetVa({static_cast<uint64_t>(-1)}); assert(h.Fmt("%lld") == "-1");
+    h.SetVa({static_cast<uint64_t>(INT64_MIN)}); assert(h.Fmt("%I64d") == "-9223372036854775808");
+    h.SetVa({8, 5, 42});              assert(h.Fmt("[%*.*d]") == "[   00042]");
+    h.SetVa({static_cast<uint64_t>(-6), 42}); assert(h.Fmt("[%*d]") == "[42    ]");        // negative width = '-'
+    h.SetVa({static_cast<uint64_t>(-1), 42}); assert(h.Fmt("[%.*d]") == "[42]");            // negative precision = none
+    h.SetVa({5});                     assert(h.Fmt("100%% %d") == "100% 5");
+    // Strings and chars (narrow function: %s narrow, %S / %ls wide, %hs narrow).
+    h.SetVa({kPfStr});                assert(h.Fmt("%s") == "abc");
+    h.SetVa({kPfStr, kPfStr, kPfStr, kPfStr}); assert(h.Fmt("[%5s][%-5s][%.2s][%05s]") == "[  abc][abc  ][ab][00abc]");
+    h.SetVa({3, kPfStr});             assert(h.Fmt("[%.*s]") == "[abc]");
+    h.SetVa({0});                     assert(h.Fmt("%s") == "(null)");
+    h.SetVa({0});                     assert(h.Fmt("%.3s") == "(nu");
+    h.SetVa({kPfStr + 0x100});        assert(h.Fmt("%S") == "wide");
+    h.SetVa({kPfStr + 0x100});        assert(h.Fmt("%ls") == "wide");
+    h.SetVa({kPfStr + 0x100});        assert(h.Fmt("%ws") == "wide");
+    h.SetVa({kPfStr});                assert(h.Fmt("%hs") == "abc");
+    h.SetVa({2, kPfStr + 0x100});     assert(h.Fmt("%.*ls") == "wi");
+    h.SetVa({'x', 'y', 'z'});         assert(h.Fmt("%c%c%c") == "xyz");
+    h.SetVa({'q', 'r'});              assert(h.Fmt("%lc%C") == "qr");
+    h.SetVa({0x100});                 assert(h.Fmt("%lc") == "<fail>");   // no byte for U+0100 in the C locale
+    h.SetVa({'k', 'k'});              assert(h.Fmt("[%3c][%-3c]") == "[  k][k  ]");
+    // %Z (ANSI_STRING / UNICODE_STRING), %p, %n.
+    {
+        struct { uint16_t len, max; uint32_t pad; uint64_t buf; } as = {3, 4, 0, kPfStr}, us = {8, 8, 0, kPfStr + 0x100};
+        assert(h.ex.WriteMem(kPfStruct, &as, 16) && h.ex.WriteMem(kPfStruct + 0x20, &us, 16));
+        h.SetVa({kPfStruct});         assert(h.Fmt("%Z") == "abc");
+        h.SetVa({kPfStruct + 0x20});  assert(h.Fmt("%wZ") == "wide");
+        h.SetVa({0});                 assert(h.Fmt("%Z") == "(null)");
+    }
+    h.SetVa({0x1410c45cfull});        assert(h.Fmt("%p") == "00000001410C45CF");
+    h.SetVa({0});                     assert(h.Fmt("%p") == "0000000000000000");
+    h.SetVa({0x1234, 0x1234});        assert(h.Fmt("[%20p][%-20p]") == "[    0000000000001234][0000000000001234    ]");
+    h.SetVa({0});                     assert(h.Fmt("%n") == "<fail>");      // %n is rejected unless enabled
+    assert(h.Errno() == 22);
+    // Invalid formats.
+    h.SetVa({1});                     assert(h.Fmt("%y") == "<fail>");
+    h.SetVa({1});                     assert(h.Fmt("abc%") == "<fail>");
+    h.SetVa({1});                     assert(h.Fmt("%1$d") == "<fail>");    // positional only in the _p forms
+    // Floating point: doubles arrive as their bit pattern in one slot; compared with the host.
+    const double dv[] = {0.0, -0.0, 1.0, -1.5, 3.14159265358979, 1e-5, 123456789.125, 1e300, 5e-324, 0.5, 100.0, 1e15, 2.5e-7};
+    const char* fv[] = {"%f", "%.0f", "%.3f", "%10.2f", "%-10.2f|", "%+.1f", "% .2f", "%010.3f", "%#.0f", "%e", "%.0e", "%E",
+                        "%.10e", "%g", "%G", "%.3g", "%#g", "%12g", "%.0g", "%15.4e"};
+    for (double d : dv) {
+        for (const char* f : fv) {
+            char host[1024];
+            std::snprintf(host, sizeof host, f, d);
+            h.SetVa({PfHarness::Bits(d)});
+            const std::string got = h.Fmt(f);
+            if (got != host) { std::printf("[x64_hybrid] printf mismatch for %s of %g: got \"%s\" expected \"%s\"\n", f, d, got.c_str(), host); assert(false); }
+        }
+    }
+    h.SetVa({PfHarness::Bits(1e300)});             assert(h.Fmt("%.0f").size() == 301);
+    h.SetVa({PfHarness::Bits(1.5)});               assert(h.Fmt("%Lf") == "1.500000"); // long double == double on MSVC
+    // inf / nan: "inf", "nan", "-nan(ind)", "nan(snan)", zero flag ignored.
+    h.SetVa({0x7FF0000000000000ull});              assert(h.Fmt("%f") == "inf");
+    h.SetVa({0xFFF0000000000000ull});              assert(h.Fmt("%e") == "-inf");
+    h.SetVa({0x7FF0000000000000ull});              assert(h.Fmt("%+g") == "+inf");
+    h.SetVa({0x7FF0000000000000ull});              assert(h.Fmt("%F") == "INF");
+    h.SetVa({0x7FF8000000000000ull});              assert(h.Fmt("%f") == "nan");
+    h.SetVa({0xFFF8000000000000ull});              assert(h.Fmt("%f") == "-nan(ind)");
+    h.SetVa({0x7FF0000000000001ull});              assert(h.Fmt("%g") == "nan(snan)");
+    h.SetVa({0xFFF8000000000000ull});              assert(h.Fmt("%G") == "-NAN(IND)");
+    h.SetVa({0x7FF0000000000000ull, 0x7FF0000000000000ull}); assert(h.Fmt("[%08f][%-6f]") == "[     inf][inf   ]");
+    // %a: default precision 13, normalized, denormals, rounding, flags.
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%a") == "0x1.0000000000000p+0");
+    h.SetVa({PfHarness::Bits(-2.5)});              assert(h.Fmt("%a") == "-0x1.4000000000000p+1");
+    h.SetVa({PfHarness::Bits(0.0)});               assert(h.Fmt("%a") == "0x0.0000000000000p+0");
+    h.SetVa({PfHarness::Bits(5e-324)});            assert(h.Fmt("%a") == "0x0.0000000000001p-1022");
+    h.SetVa({PfHarness::Bits(255.0)});             assert(h.Fmt("%A") == "0X1.FE00000000000P+7");
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%.0a") == "0x1p+0");
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%#.0a") == "0x1.p+0");
+    h.SetVa({PfHarness::Bits(1.5)});               assert(h.Fmt("%.0a") == "0x2p+0");   // ties to even
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%.3a") == "0x1.000p+0");
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%.15a") == "0x1.000000000000000p+0");
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%+a") == "+0x1.0000000000000p+0");
+    h.SetVa({PfHarness::Bits(1.0)});               assert(h.Fmt("%025a") == "0x000001.0000000000000p+0");
+    // Wide function: legacy specifiers (header default): %s/%c wide, %S/%C narrow, %ls/%hs explicit.
+    h.SetVa({kPfStr + 0x100});                     assert(h.FmtW(W16("%s")) == "wide");
+    h.SetVa({kPfStr});                             assert(h.FmtW(W16("%S")) == "abc");
+    h.SetVa({kPfStr + 0x100});                     assert(h.FmtW(W16("%ls")) == "wide");
+    h.SetVa({kPfStr});                             assert(h.FmtW(W16("%hs")) == "abc");
+    h.SetVa({2, kPfStr + 0x100});                  assert(h.FmtW(W16("%.*ls")) == "wi");
+    h.SetVa({'a', 'b'});                           assert(h.FmtW(W16("%c%C")) == "ab");
+    h.SetVa({42, 255});                            assert(h.FmtW(W16("%d|%x")) == "42|ff");
+    h.SetVa({0});                                  assert(h.FmtW(W16("%s")) == "(null)");
+    // Standard C (no LEGACY_WIDE bit): %s is narrow in the wide functions, %ls / %S wide.
+    h.SetVa({kPfStr});                             assert(h.FmtW(W16("%s"), 0) == "abc");
+    h.SetVa({kPfStr + 0x100});                     assert(h.FmtW(W16("%ls"), 0) == "wide");
+    h.SetVa({kPfStr + 0x100});                     assert(h.FmtW(W16("%S"), 0) == "wide");
+    // UTF-16 units above 0xFF survive in wide output and in wide arguments.
+    h.PutW(kPfStr + 0x200, std::u16string(u"Ж€"));
+    h.SetVa({kPfStr + 0x200, 0x20AC});
+    h.PutW(kPfFmt, std::u16string(u"%ls|%lc"));
+    h.FillBuf(0);
+    assert(h.Call("__stdio_common_vswprintf_s", {macky::kCrtPrintfLegacyWide, kPfBuf, 0x100, kPfFmt, 0, kPfVa}) == 4);
+    assert(h.BufW() == std::u16string(u"Ж€|€"));
+    // The case AoMRT_s.exe hits: swprintf_s(buf, n, L"%.*ls", len, ptr).
+    h.PutW(kPfStr + 0x300, W16("\\Device\\HarddiskVolume3\\Game\\AoMRT_s.exe"));
+    h.SetVa({40, kPfStr + 0x300});
+    assert(h.FmtW(W16("%.*ls")) == "\\Device\\HarddiskVolume3\\Game\\AoMRT_s.exe");
+    std::cout << "[x64_hybrid] UCRT printf formatter (flags, width, precision, lengths, strings, floats, %a, wide) OK" << std::endl;
+}
+
+void TestPrintfFamily() {
+    PfHarness h;
+    h.PutA(kPfFmt, "n=%d");
+    h.PutW(kPfFmt + 0x100, W16("n=%d"));
+    h.SetVa({12345});
+    constexpr uint64_t kStd = macky::kCrtPrintfStandardSnprintf, kTerm = macky::kCrtPrintfLegacyVsprintfNullTermination;
+    constexpr uint64_t kTrunc = ~0ull;
+
+    // ---- __stdio_common_vsprintf (narrow, plain) ----
+    // Fits (count > len): text + NUL, returns len.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 100, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // vsprintf passes count = -1 (SIZE_MAX).
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, ~0ull, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // Legacy _vsnprintf: exactly full -> returns len, NO terminator.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 7, kPfFmt, 0, kPfVa}) == 7);
+    assert(h.BufByte(6) == '5' && h.BufByte(7) == 0xCD);
+    // Legacy truncation: count chars stored, no NUL, returns -1.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 4, kPfFmt, 0, kPfVa}) == -1);
+    assert(h.BufByte(0) == 'n' && h.BufByte(3) == '2' && h.BufByte(4) == 0xCD);
+    // count == 0 and NULL buffer, legacy: nothing to store, -1 (output does not fit).
+    assert(h.Call("__stdio_common_vsprintf", {0, 0, 0, kPfFmt, 0, kPfVa}) == -1);
+    // _vscprintf / snprintf(NULL, 0): STANDARD_SNPRINTF_BEHAVIOR returns the needed length.
+    assert(h.Call("__stdio_common_vsprintf", {kStd, 0, 0, kPfFmt, 0, kPfVa}) == 7);
+    // C99 snprintf truncation: count-1 chars + NUL, returns the full length.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kStd, kPfBuf, 4, kPfFmt, 0, kPfVa}) == 7);
+    assert(h.BufA() == "n=1" && h.BufByte(4) == 0xCD);
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kStd, kPfBuf, 1, kPfFmt, 0, kPfVa}) == 7 && h.BufByte(0) == 0 && h.BufByte(1) == 0xCD);
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kStd, kPfBuf, 7, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=1234");
+    // LEGACY_VSPRINTF_NULL_TERMINATION (_snprintf_c): always terminated, -1 when it does not fit.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 4, kPfFmt, 0, kPfVa}) == -1 && h.BufA() == "n=1");
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 7, kPfFmt, 0, kPfVa}) == -1 && h.BufA() == "n=1234");
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf", {kTerm, kPfBuf, 8, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // Validation: NULL format / NULL buffer with count > 0 -> -1, errno EINVAL.
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 10, 0, 0, kPfVa}) == -1 && h.Errno() == 22);
+    assert(h.Call("__stdio_common_vsprintf", {0, 0, 10, kPfFmt, 0, kPfVa}) == -1);
+    // A format error returns -1.
+    h.PutA(kPfFmt + 0x200, "%y");
+    assert(h.Call("__stdio_common_vsprintf", {0, kPfBuf, 10, kPfFmt + 0x200, 0, kPfVa}) == -1);
+
+    // ---- __stdio_common_vsprintf_s ----
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf_s", {0, kPfBuf, 8, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // Overflow (len >= count): buffer[0] = 0, ERANGE, -1.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf_s", {0, kPfBuf, 7, kPfFmt, 0, kPfVa}) == -1);
+    assert(h.BufByte(0) == 0 && h.Errno() == 34);
+    // count == 0 or NULL buffer -> -1 (EINVAL), nothing written.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf_s", {0, kPfBuf, 0, kPfFmt, 0, kPfVa}) == -1 && h.BufByte(0) == 0xCD && h.Errno() == 22);
+    assert(h.Call("__stdio_common_vsprintf_s", {0, 0, 8, kPfFmt, 0, kPfVa}) == -1);
+    // Format error: buffer[0] = 0, -1.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf_s", {0, kPfBuf, 10, kPfFmt + 0x200, 0, kPfVa}) == -1 && h.BufByte(0) == 0);
+
+    // ---- __stdio_common_vsnprintf_s(options, buf, bufsize, count, fmt, locale, va) ----
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 20, 20, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // _TRUNCATE: truncated to bufsize-1 + NUL, returns -1 (errno STRUNCATE 80).
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 5, kTrunc, kPfFmt, 0, kPfVa}) == -1);
+    assert(h.BufA() == "n=12" && h.Errno() == 80);
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 8, kTrunc, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // count < bufsize: at most `count` chars + NUL; cut -> -1.
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 20, 4, kPfFmt, 0, kPfVa}) == -1 && h.BufA() == "n=12");
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 20, 7, kPfFmt, 0, kPfVa}) == 7 && h.BufA() == "n=12345");
+    // count >= bufsize and the text does not fit: like _s (buffer[0] = 0, ERANGE).
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 5, 50, kPfFmt, 0, kPfVa}) == -1 && h.BufByte(0) == 0 && h.Errno() == 34);
+    assert(h.Call("__stdio_common_vsnprintf_s", {0, kPfBuf, 0, 0, kPfFmt, 0, kPfVa}) == -1);
+
+    // ---- __stdio_common_vsprintf_p: positional parameters ----
+    h.PutA(kPfFmt + 0x300, "%2$s %1$d %1$05d %2$.1s");
+    h.PutA(kPfStr, "abc");
+    h.SetVa({42, kPfStr});
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsprintf_p", {0, kPfBuf, 64, kPfFmt + 0x300, 0, kPfVa}) == 14 && h.BufA() == "abc 42 00042 a");
+    h.PutA(kPfFmt + 0x400, "%*2$d|%1$d");   // width from slot 2
+    h.SetVa({7, 4});
+    assert(h.Call("__stdio_common_vsprintf_p", {0, kPfBuf, 64, kPfFmt + 0x400, 0, kPfVa}) == 6 && h.BufA() == "   7|7");
+    h.PutA(kPfFmt + 0x500, "%0$d");
+    assert(h.Call("__stdio_common_vsprintf_p", {0, kPfBuf, 64, kPfFmt + 0x500, 0, kPfVa}) == -1);
+    assert(h.Call("__stdio_common_vsprintf_p", {0, kPfBuf, 3, kPfFmt, 0, kPfVa}) == -1 && h.Errno() == 34);
+
+    // ---- wide family (counts in wchar_t units) ----
+    h.SetVa({12345});
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf", {kStd, 0, 0, kPfFmt + 0x100, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vswprintf", {0, kPfBuf, 100, kPfFmt + 0x100, 0, kPfVa}) == 7 && h.BufW() == W16("n=12345"));
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf", {0, kPfBuf, 7, kPfFmt + 0x100, 0, kPfVa}) == 7);
+    assert(h.BufByte(12) == '5' && h.BufByte(14) == 0xCD);                      // 7 units = 14 bytes, no NUL
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf", {0, kPfBuf, 3, kPfFmt + 0x100, 0, kPfVa}) == -1);
+    assert(h.BufByte(4) == '1' && h.BufByte(6) == 0xCD);
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf", {kStd, kPfBuf, 4, kPfFmt + 0x100, 0, kPfVa}) == 7 && h.BufW() == W16("n=1"));
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf_s", {0, kPfBuf, 8, kPfFmt + 0x100, 0, kPfVa}) == 7 && h.BufW() == W16("n=12345"));
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vswprintf_s", {0, kPfBuf, 7, kPfFmt + 0x100, 0, kPfVa}) == -1 && h.BufByte(0) == 0 && h.BufByte(1) == 0 && h.BufByte(2) == 0xCD);
+    assert(h.Errno() == 34);
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnwprintf_s", {0, kPfBuf, 5, kTrunc, kPfFmt + 0x100, 0, kPfVa}) == -1 && h.BufW() == W16("n=12"));
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnwprintf_s", {0, kPfBuf, 20, 4, kPfFmt + 0x100, 0, kPfVa}) == -1 && h.BufW() == W16("n=12"));
+    h.FillBuf(0xCD);
+    assert(h.Call("__stdio_common_vsnwprintf_s", {0, kPfBuf, 20, 20, kPfFmt + 0x100, 0, kPfVa}) == 7 && h.BufW() == W16("n=12345"));
+    h.PutW(kPfFmt + 0x600, W16("%2$ls-%1$d"));
+    h.PutW(kPfStr + 0x100, W16("wide"));
+    h.SetVa({9, kPfStr + 0x100});
+    assert(h.Call("__stdio_common_vswprintf_p", {macky::kCrtPrintfLegacyWide, kPfBuf, 64, kPfFmt + 0x600, 0, kPfVa}) == 6 && h.BufW() == W16("wide-9"));
+
+    // ---- fprintf family: stream written to the host stderr, returns the length; NULL stream -> -1 ----
+    h.SetVa({12345});
+    assert(h.Call("__stdio_common_vfprintf", {0, 0x1000, kPfFmt, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vfprintf_s", {0, 0x1000, kPfFmt, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vfwprintf", {0, 0x1000, kPfFmt + 0x100, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vfwprintf_s", {0, 0x1000, kPfFmt + 0x100, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vfwprintf_p", {0, 0x1000, kPfFmt + 0x100, 0, kPfVa}) == 7);
+    assert(h.Call("__stdio_common_vfprintf", {0, 0, kPfFmt, 0, kPfVa}) == -1 && h.Errno() == 22);
+    assert(h.Call("__stdio_common_vfprintf", {0, 0x1000, kPfFmt + 0x200, 0, kPfVa}) == -1);
+    std::cout << "[x64_hybrid] UCRT __stdio_common_v*printf* family (return values, truncation, errno, positional) OK" << std::endl;
+}
+
 // Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Entry 0x1436f9e70 calls
 // __security_init_cookie (0x1436fab38), which reads GetSystemTimeAsFileTime, GetCurrentThreadId,
 // GetCurrentProcessId and QueryPerformanceCounter, then jumps to __scrt_common_main_seh.
@@ -474,7 +840,11 @@ void TestSimd() {
 //    NtMapViewOfSection/NtUnmapViewOfSection + NtClose), NtQueryInformationProcess(0) +
 //    NtReadVirtualMemory over PEB->Ldr, NtQueryVirtualMemory(MemoryMappedFilenameInformation) on
 //    the image, which it formats as \\.\GLOBALROOT + NT path with swprintf_s(L"%.*ls") at 0x1410c4590.
-//  - Stop: __stdio_common_vswprintf_s has no shim (no printf-family formatter yet).
+//  - __stdio_common_vswprintf_s (UCRT printf family, x64_printf.cpp) now runs; the path then goes to
+//    the game's own CreateFileW (0x14389b924: GENERIC_READ, OPEN_EXISTING), which looks up
+//    ntdll!RtlDosPathNameToNtPathName_U by hash (0x280771943fbb75c2) in the loader's exports.
+//  - Stop: MemoryFault at rip 0 (call through the NULL result of that lookup: the synthetic ntdll
+//    has no such export, nor the NtCreateFile / NtReadFile the wrapper would call next).
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -519,6 +889,7 @@ void TestAomRetoldPrologue() {
                     static_cast<unsigned long long>(t.steps), t.error.c_str());
         assert(t.reason == X64StopReason::Returned);
     }
+    if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
     X64RunResult r = ex.RunFromEntry(50000000);
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
@@ -532,6 +903,18 @@ void TestAomRetoldPrologue() {
     for (const auto& t : stats.threads) {
         std::printf("[x64_hybrid]   thread created (not scheduled): start 0x%llx param 0x%llx id 0x%x\n",
                     static_cast<unsigned long long>(t.start), static_cast<unsigned long long>(t.param), t.id);
+    }
+    {
+        const auto& log = ex.ImportLog();
+        std::printf("[x64_hybrid]   last imports:");
+        for (size_t i = log.size() > 12 ? log.size() - 12 : 0; i < log.size(); ++i)
+            std::printf(" %s@0x%llx", log[i].function.c_str(), static_cast<unsigned long long>(log[i].caller_rip));
+        std::printf("\n");
+        if (std::getenv("MACKY_X64_RIP_HISTORY")) {
+            std::printf("[x64_hybrid]   rip history:");
+            for (uint64_t a : ex.RipHistory()) std::printf(" 0x%llx", static_cast<unsigned long long>(a));
+            std::printf("\n");
+        }
     }
     // Distinct imports, in first-call order.
     std::vector<std::string> seen;
@@ -584,8 +967,15 @@ void TestAomRetoldPrologue() {
            near_image.protect == 0x40);
     if (stats.initterm_done == 14) {
         assert(stats.current_initializer == 0x143709580ull);
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "__stdio_common_vswprintf_s");
-        assert(r.import_caller_rip == 0x1410c45cfull);
+        // Stop: call through a NULL pointer at the end of initializer #15. The caller is
+        // CreateFileW's reimplementation (0x14389b924, called at 0x14389e69a-0x14389e6c5 with the
+        // \\.\GLOBALROOT path just formatted): it caches ntdll!RtlDosPathNameToNtPathName_U, looked
+        // up by FNV-1a hash 0x280771943fbb75c2 over the PEB->Ldr modules' exports (resolver
+        // 0x14389bab0), and the synthetic ntdll does not export it.
+        assert(r.reason == X64StopReason::MemoryFault && r.rip == 0);
+        assert(called("__stdio_common_vswprintf_s"));
+        const auto& log = ex.ImportLog();
+        assert(!log.empty() && log.back().function == "__stdio_common_vswprintf_s" && log.back().caller_rip == 0x1410c45cfull);
     }
 }
 
@@ -600,6 +990,8 @@ int main() {
     TestHeapAndVirtualMemory();
     TestSimd();
     TestDirectSyscalls();
+    TestPrintfFormatter();
+    TestPrintfFamily();
     TestAomRetoldPrologue();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;

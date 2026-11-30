@@ -1,5 +1,7 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
+#include "macky/x64_recomp/x64_printf.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -704,6 +706,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         if (!st->errno_va) st->errno_va = AllocInt(e, 0);
         return st->errno_va;
     };
+
+    // UCRT stdio formatting family (__stdio_common_v[s|sn|f][w]printf[_s|_p]); see x64_printf.cpp.
+    RegisterX64PrintfShims(ex, [errno_va](X64HybridExecutor& e, uint32_t v) { e.WriteU32(errno_va(e), v); });
 
     // =========================================================================================
     // UCRT: startup (api-ms-win-crt-runtime-l1-1-0)
