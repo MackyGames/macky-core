@@ -154,8 +154,10 @@ public:
     // Guest-clocked output (x86 bridge). After UseExternalClock() the CoreAudio callback no
     // longer reads the buffers on its own: cursors only move through AdvanceClock(), which
     // mixes that many output frames into a lock-free FIFO the device drains. The caller's
-    // clock (the executor's virtual clock) stays the only time source, and the caller never
-    // waits on the audio thread.
+    // clock (the executor's virtual clock) stays the only time source and never takes a lock
+    // the audio thread holds. While a device drains the FIFO, AdvanceClock() sleeps (wall
+    // clock, at most 250 ms) until it is under 300 ms full: a guest clock running ahead of real
+    // time is paced by the device, as on a real sound card, instead of skipping audio.
     virtual void UseExternalClock() = 0;
     virtual void AdvanceClock(uint32_t output_frames) = 0;
     virtual uint32_t OutputSampleRate() const = 0;

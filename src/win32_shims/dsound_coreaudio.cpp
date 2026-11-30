@@ -7,10 +7,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace macky {
@@ -107,6 +110,61 @@ void PanToGains(LONG pan, float& left, float& right) {
 bool AudioDisabledByEnv() {
     const char* v = std::getenv("MACKY_NO_AUDIO");
     return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+// MACKY_DUMP_AUDIO=<file.wav>: diagnostic capture, 16-bit stereo 44.1 kHz.
+//   <file.wav>          what the device plays (FIFO drained on the wall clock), i.e. what you hear
+//   <file>.virtual.wav  every frame the mixer produced on the guest's virtual clock, uncapped
+// plus one stderr line per wall second with the virtual/wall rate, drops and underruns.
+class WavDump {
+public:
+    explicit WavDump(const std::string& path) : f_(std::fopen(path.c_str(), "wb")) {
+        if (!f_) return;
+        uint8_t hdr[44] = {};
+        std::fwrite(hdr, 1, sizeof(hdr), f_);
+        Patch();
+    }
+    ~WavDump() {
+        if (!f_) return;
+        Patch();
+        std::fclose(f_);
+    }
+    bool Ok() const { return f_ != nullptr; }
+    // `channels`-interleaved floats; keeps FL/FR.
+    void Write(const float* in, uint32_t frames, uint32_t channels) {
+        if (!f_ || frames == 0) return;
+        tmp_.resize(static_cast<size_t>(frames) * 2u);
+        for (uint32_t i = 0; i < frames; ++i) {
+            for (uint32_t c = 0; c < 2; ++c) {
+                const float s = std::clamp(in[i * channels + std::min(c, channels - 1u)], -1.0f, 1.0f);
+                tmp_[i * 2u + c] = static_cast<int16_t>(std::lrint(s * 32767.0f));
+            }
+        }
+        std::fwrite(tmp_.data(), sizeof(int16_t), tmp_.size(), f_);
+        data_bytes_ += frames * 4u;
+        if ((data_bytes_ & ~0xFFFFull) != ((data_bytes_ - frames * 4u) & ~0xFFFFull)) Patch();
+    }
+
+private:
+    void Patch() {
+        const long pos = std::ftell(f_);
+        auto u32 = [&](uint32_t v) { std::fwrite(&v, 4, 1, f_); };
+        auto u16 = [&](uint16_t v) { std::fwrite(&v, 2, 1, f_); };
+        std::fseek(f_, 0, SEEK_SET);
+        std::fwrite("RIFF", 1, 4, f_); u32(static_cast<uint32_t>(36u + data_bytes_));
+        std::fwrite("WAVEfmt ", 1, 8, f_); u32(16); u16(1); u16(2); u32(44100); u32(44100u * 4u); u16(4); u16(16);
+        std::fwrite("data", 1, 4, f_); u32(static_cast<uint32_t>(data_bytes_));
+        std::fseek(f_, pos, SEEK_SET);
+        std::fflush(f_);
+    }
+    std::FILE* f_ = nullptr;
+    uint64_t data_bytes_ = 0;
+    std::vector<int16_t> tmp_;
+};
+
+const char* AudioDumpPath() {
+    const char* v = std::getenv("MACKY_DUMP_AUDIO");
+    return (v && v[0] != '\0') ? v : nullptr;
 }
 
 class CoreAudioMixer;
@@ -468,13 +526,36 @@ public:
     // would loop stale ring bytes as a buzz. The rest only moves the cursors.
     static constexpr uint32_t kMaxMixStepFrames = 2205;
     static constexpr uint32_t kMixChunkFrames = 512;
+    // Backpressure. Whenever the guest threads idle, the virtual clock jumps ahead of real time
+    // (1.4x-2.8x in the menu, up to 770x with only the SND thread awake), so the FIFO stayed full
+    // and the rest was skipped: 5.1 s of 42 s of music dropped in splices, and ~99.9% at 770x
+    // (MACKY_DUMP_AUDIO capture of Sims2EP9.exe, 2026-11-30). A real sound card never drops: the game simply
+    // cannot get ahead of it. So while a device drains the FIFO, the producer waits (wall clock,
+    // host side only: the virtual clock and the guest state are untouched) until the FIFO is
+    // below the high-water mark. Must stay >= kPrebufferFrames + one step, or the device would
+    // wait for a prebuffer the producer refuses to write.
+    static constexpr uint32_t kHighWaterFrames = kPrebufferFrames + kMaxMixStepFrames; // 300 ms
+    static_assert(kHighWaterFrames <= kFifoFrames, "high-water mark above the FIFO");
+    // A device that stops draining (output paused, device lost) must not freeze the game: after
+    // this long the producer falls back to skipping, as before.
+    static constexpr int kMaxBackpressureMs = 250;
 
     CoreAudioMixer()
         : headless_(AudioDisabledByEnv()),
           output_channels_(headless_ ? 2u : QueryDefaultOutputChannels()),
           callback_scratch_(kQueueFrames * 8u, 0.0f),
           fifo_(kFifoFrames * output_channels_, 0.0f) {
+        if (const char* dump = AudioDumpPath()) {
+            // One pair of files per IDirectSound: the game recreates it (Sims 2 does at ~8 s).
+            static std::atomic<int> instances{0};
+            const int n = instances.fetch_add(1);
+            const std::string base = n == 0 ? std::string(dump) : std::string(dump) + "." + std::to_string(n) + ".wav";
+            dump_heard_ = std::make_unique<WavDump>(base);
+            dump_virtual_ = std::make_unique<WavDump>(base + ".virtual.wav");
+            if (!dump_heard_->Ok()) { dump_heard_.reset(); dump_virtual_.reset(); }
+        }
         if (headless_) {
+            if (dump_heard_) StartDumpDevice();
             return;
         }
         AudioStreamBasicDescription desc{};
@@ -511,10 +592,17 @@ public:
         if (AudioQueueStart(queue_, nullptr) != noErr) {
             AudioQueueDispose(queue_, true);
             queue_ = nullptr;
+            return;
         }
+        consumer_live_.store(true, std::memory_order_release);
     }
 
     ~CoreAudioMixer() {
+        consumer_live_.store(false, std::memory_order_release);
+        if (dump_thread_.joinable()) {
+            dump_stop_.store(true);
+            dump_thread_.join();
+        }
         if (queue_) {
             AudioQueueStop(queue_, true);
             AudioQueueDispose(queue_, true);
@@ -550,12 +638,16 @@ public:
     // Producer side (caller's thread). Mixes as much as the FIFO can take; the rest only
     // advances the buffers, as a real device would keep playing while nobody listens.
     void Advance(uint32_t frames) {
+        WaitForRoom(std::min(frames, kMaxMixStepFrames));
         const ListenerState listener = GetListener();
         std::lock_guard<std::mutex> lock(list_mutex_); // never taken by the callback in external mode
         const uint64_t w = fifo_write_.load(std::memory_order_relaxed);
         const uint64_t r = fifo_read_.load(std::memory_order_acquire);
         const uint32_t room = kFifoFrames - static_cast<uint32_t>(w - r);
         const uint32_t mix_frames = std::min({frames, room, kMaxMixStepFrames});
+        st_produced_.fetch_add(frames, std::memory_order_relaxed);
+        st_drop_full_.fetch_add(std::min(frames, kMaxMixStepFrames) - mix_frames, std::memory_order_relaxed);
+        st_drop_cap_.fetch_add(frames - std::min(frames, kMaxMixStepFrames), std::memory_order_relaxed);
 
         mix_scratch_.resize(kMixChunkFrames * 8u);
         out_scratch_.resize(kMixChunkFrames * output_channels_);
@@ -567,6 +659,7 @@ public:
                 b->MixIntoSurround8(mix_scratch_.data(), n, kSampleRate, listener);
             }
             Downmix(mix_scratch_.data(), out_scratch_.data(), n, output_channels_);
+            if (dump_virtual_) dump_virtual_->Write(out_scratch_.data(), n, output_channels_);
             for (uint32_t i = 0; i < n; ++i, ++pos) {
                 std::memcpy(&fifo_[(pos % kFifoFrames) * output_channels_],
                             &out_scratch_[i * output_channels_], output_channels_ * sizeof(float));
@@ -581,8 +674,19 @@ public:
 
         if (cut) {
             producer_fade_in_ = 0;
-            for (auto* b : buffers_) {
-                b->MixIntoSurround8(nullptr, frames - mix_frames, kSampleRate, listener);
+            if (dump_virtual_) { // same cursor advance as the nullptr path, but keep the audio
+                for (uint32_t done = 0, left = frames - mix_frames; done < left;) {
+                    const uint32_t n = std::min(kMixChunkFrames, left - done);
+                    std::fill(mix_scratch_.begin(), mix_scratch_.begin() + n * 8u, 0.0f);
+                    for (auto* b : buffers_) b->MixIntoSurround8(mix_scratch_.data(), n, kSampleRate, listener);
+                    Downmix(mix_scratch_.data(), out_scratch_.data(), n, output_channels_);
+                    dump_virtual_->Write(out_scratch_.data(), n, output_channels_);
+                    done += n;
+                }
+            } else {
+                for (auto* b : buffers_) {
+                    b->MixIntoSurround8(nullptr, frames - mix_frames, kSampleRate, listener);
+                }
             }
         }
     }
@@ -598,6 +702,27 @@ public:
     }
 
 private:
+    // Producer side: blocks while a live device has more than kHighWaterFrames to play.
+    void WaitForRoom(uint32_t frames) {
+        if (!consumer_live_.load(std::memory_order_acquire)) return; // headless: nobody drains
+        auto queued = [&] {
+            return fifo_write_.load(std::memory_order_relaxed) - fifo_read_.load(std::memory_order_acquire);
+        };
+        if (queued() + frames <= kHighWaterFrames) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto deadline = t0 + std::chrono::milliseconds(kMaxBackpressureMs);
+        while (queued() + frames > kHighWaterFrames) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                st_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        st_wait_us_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - t0).count()),
+                              std::memory_order_relaxed);
+    }
+
     void ScaleFrame(float* frame, float g) const {
         for (uint32_t c = 0; c < output_channels_; ++c) frame[c] *= g;
     }
@@ -635,6 +760,7 @@ private:
                 ScaleFrame(&out[i * ch], static_cast<float>(device_fade_in_ + 1) / kFadeFrames);
             }
             if (starving) {
+                st_underruns_.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t span = std::min(got, kFadeFrames);
                 for (uint32_t j = 0; j < span; ++j) {
                     ScaleFrame(&out[(got - 1 - j) * ch], static_cast<float>(j) / span);
@@ -643,7 +769,49 @@ private:
             }
         }
         std::fill(out + static_cast<size_t>(got) * ch, out + static_cast<size_t>(frames) * ch, 0.0f);
+        if (dump_heard_) {
+            dump_heard_->Write(out, frames, ch);
+            st_silent_.fetch_add(frames - got, std::memory_order_relaxed);
+            st_device_.fetch_add(frames, std::memory_order_relaxed);
+            ReportDumpStats();
+        }
         return got;
+    }
+
+    // Consumer side, once per wall second while dumping.
+    void ReportDumpStats() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - st_last_ < std::chrono::seconds(1)) return;
+        const double wall = std::chrono::duration<double>(now - st_last_).count();
+        st_last_ = now;
+        const uint64_t prod = st_produced_.exchange(0), full = st_drop_full_.exchange(0),
+                       cap = st_drop_cap_.exchange(0), und = st_underruns_.exchange(0),
+                       sil = st_silent_.exchange(0), dev = st_device_.exchange(0),
+                       wait_us = st_wait_us_.exchange(0), wait_to = st_wait_timeouts_.exchange(0);
+        std::fprintf(stderr,
+                     "[audio-dump] wall=%.2fs virtual/wall=%.2fx produced=%llu dropped_fifo_full=%llu "
+                     "dropped_jump=%llu device=%llu silent=%llu (%.0f%%) underruns=%llu fifo=%llu backpressure=%.0fms timeouts=%llu\n",
+                     wall, prod / (wall * kSampleRate), (unsigned long long)prod, (unsigned long long)full,
+                     (unsigned long long)cap, (unsigned long long)dev, (unsigned long long)sil,
+                     dev ? 100.0 * sil / dev : 0.0, (unsigned long long)und,
+                     (unsigned long long)(fifo_write_.load() - fifo_read_.load()), wait_us / 1000.0,
+                     (unsigned long long)wait_to);
+    }
+
+    // Headless + dump: a fake device that drains the FIFO on the wall clock exactly like the
+    // AudioQueue callback (1024-frame buffers), so the dump is what a listener would hear.
+    void StartDumpDevice() {
+        consumer_live_.store(true, std::memory_order_release);
+        dump_thread_ = std::thread([this] {
+            std::vector<float> buf(kQueueFrames * output_channels_);
+            auto next = std::chrono::steady_clock::now();
+            const auto period = std::chrono::microseconds(1000000ull * kQueueFrames / kSampleRate);
+            while (!dump_stop_.load()) {
+                next += period;
+                std::this_thread::sleep_until(next);
+                if (External()) DrainForDevice(buf.data(), kQueueFrames);
+            }
+        });
     }
 
     // Consumer side: copies up to `frames` FIFO frames into `out`, returns how many.
@@ -717,6 +885,7 @@ private:
     uint32_t output_channels_ = 2;
     AudioQueueRef queue_ = nullptr;
     std::atomic<bool> external_{false};
+    std::atomic<bool> consumer_live_{false}; // a device (or the dump's fake one) drains the FIFO
     std::vector<float> callback_scratch_;  // audio thread only
     std::vector<float> mix_scratch_;       // producer only
     std::vector<float> out_scratch_;       // producer only
@@ -730,6 +899,14 @@ private:
     std::vector<DirectSoundBufferImpl*> buffers_;
     std::mutex listener_mutex_;
     ListenerState listener_;
+    // MACKY_DUMP_AUDIO diagnostics
+    std::unique_ptr<WavDump> dump_heard_;   // consumer only
+    std::unique_ptr<WavDump> dump_virtual_; // producer only
+    std::thread dump_thread_;
+    std::atomic<bool> dump_stop_{false};
+    std::atomic<uint64_t> st_produced_{0}, st_drop_full_{0}, st_drop_cap_{0}, st_underruns_{0},
+        st_silent_{0}, st_device_{0}, st_wait_us_{0}, st_wait_timeouts_{0};
+    std::chrono::steady_clock::time_point st_last_{std::chrono::steady_clock::now()};
 };
 
 DirectSoundBufferImpl::~DirectSoundBufferImpl() {

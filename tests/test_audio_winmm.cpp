@@ -4,12 +4,15 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -487,6 +490,67 @@ void TestTwoDirectSoundInstances() {
     b->Release();
 }
 
+// Guest clock faster than real time (the Sims 2 main menu runs its virtual clock at ~1.6x):
+// with a live device the producer must wait for it, never drop. Before the fix the FIFO filled
+// in 400 ms and ~40% of the music was skipped in spliced chunks. MACKY_DUMP_AUDIO gives the
+// headless mixer a fake device that drains on the wall clock and records what it plays.
+// A sawtooth ring (period 4096 frames, +16 per frame) makes any skipped frame a broken step.
+void TestFastGuestClockBackpressure(const fs::path& tmp) {
+    const fs::path wav = tmp / "heard.wav";
+    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    unsetenv("MACKY_DUMP_AUDIO");
+    ds->UseExternalClock();
+    macky::WAVEFORMATEX mono = Pcm(1, 44100, 16);
+    macky::IDirectSoundBuffer* ring = MakeBuffer(ds, mono, 8192);
+    {
+        void* p = nullptr;
+        macky::DWORD n = 0;
+        CHECK(ring->Lock(0, 0, &p, &n, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+        auto* s = static_cast<int16_t*>(p);
+        for (macky::DWORD i = 0; i < n / 2; ++i) s[i] = static_cast<int16_t>((static_cast<int>(i) - 2048) * 16);
+        CHECK(ring->Unlock(p, n, nullptr, 0) == macky::DS_OK);
+    }
+    CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+
+    constexpr uint32_t kTick = 441;
+    constexpr uint32_t kTicks = 150; // 1.5 s of guest audio, produced as fast as the CPU allows
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < kTicks; ++i) ds->AdvanceClock(kTick);
+    const double produce_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // Without backpressure this loop takes microseconds. With it, the producer can only get
+    // 300 ms (high-water mark) ahead of a device that starts after the 250 ms prebuffer.
+    CHECK(produce_s >= 1.5 - 0.30 - 0.15);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // let the device drain the rest
+    ring->Release();
+    ds->Release(); // joins the fake device and closes the WAV
+
+    std::ifstream in(wav, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(bytes.size() > 44);
+    std::vector<int16_t> left;
+    for (size_t off = 44; off + 4 <= bytes.size(); off += 4) {
+        int16_t l = 0;
+        std::memcpy(&l, bytes.data() + off, 2);
+        left.push_back(l);
+    }
+    size_t first = 0, last = left.size();
+    while (first < last && left[first] == 0) ++first;
+    while (last > first && left[last - 1] == 0) --last;
+    // Every frame the guest produced reaches the device (fades eat at most 10 ms at each end).
+    CHECK(last - first + 2 >= kTicks * kTick - 2);
+    CHECK(last - first <= kTicks * kTick + 2);
+    // Between the fades the sawtooth is intact: +16 per frame (+-1 rounding), or one wrap.
+    size_t wraps = 0;
+    for (size_t i = first + 441 + 1; i + 441 < last; ++i) {
+        const int d = left[i] - left[i - 1];
+        if (d < -60000) { ++wraps; continue; }
+        CHECK(d >= 14 && d <= 18);
+    }
+    CHECK(wraps + 1 >= (kTicks * kTick - 2 * 441) / 4096);
+}
+
 } // namespace
 
 int main() {
@@ -504,6 +568,7 @@ int main() {
     TestDeviceUnderrunFades();
     TestLargeClockJump();
     TestTwoDirectSoundInstances();
+    TestFastGuestClockBackpressure(tmp);
 
     fs::remove_all(tmp);
     std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";
