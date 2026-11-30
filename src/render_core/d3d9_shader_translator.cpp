@@ -208,6 +208,22 @@ static const char kMslD3D9Math[] =
 
 const char* D3D9ShaderTranslator::MslMathPrelude() { return kMslD3D9Math; }
 
+std::string MslGenericVarying(uint32_t usage, uint32_t usage_index) {
+    const char* name = nullptr;
+    switch (usage) { // D3DDECLUSAGE
+        case 1: name = "blendweight"; break;
+        case 2: name = "blendindices"; break;
+        case 3: name = "normal"; break;
+        case 4: name = "psize"; break;
+        case 6: name = "tangent"; break;
+        case 7: name = "binormal"; break;
+        case 8: name = "tessfactor"; break;
+        default: return std::string();
+    }
+    if (usage_index >= 16) return std::string();
+    return name + std::to_string(usage_index);
+}
+
 uint64_t D3D9ShaderTranslator::HashSource(const std::string& source) {
     uint64_t hash = 14695981039346656037ull;
     for (unsigned char c : source) {
@@ -551,6 +567,7 @@ struct BcInstr {
     bool has_dst = false;
     BcParam dst;
     BcParam src[4];
+    BcParam pred; // predicated instructions: the p0 token (swizzle, D3DSPSM_NOT)
     int nsrc = 0;
     const uint32_t* raw = nullptr; // parameter tokens (dcl / def)
 };
@@ -580,6 +597,8 @@ int BcParamCount1x(uint32_t op, bool ps14) {
         case 2: case 3: case 5: case 8: case 9: case 10: case 11: case 12: case 13: case 17: case 20: case 21: case 22: case 23:
         case 24: case 32: case 33: case 41: case 45: case 94:
             return 3;
+        case 76: case 89: return 3; // texm3x3spec tD, tS, c# / bem rD, src0, src1
+        case 87: return 1;          // texdepth rD
         case 4: case 18: case 34: case 80: case 88: case 37: return 4;
         case 48: case 81: return 5;
         case 0xFFFD: return 0;
@@ -632,6 +651,18 @@ struct BcEmitter {
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> in_dcl, out_dcl;
     std::vector<int> flow; // 0 if, 1 rep, 2 loop
     int next_loop = 0;
+    bool uses_p = false;       // predicate register p0 (bool4)
+    bool writes_pts = false;   // vs_1_1..2_x oPts
+    const BcParam* pred = nullptr; // predicate of the instruction being emitted (Write honours it)
+    // ps_1_x texm3x2pad / texm3x3pad rows still waiting for their texm3x2* / texm3x3* (dot
+    // variable, texture register of the row).
+    std::vector<std::pair<std::string, uint32_t>> mpad;
+    int next_pad = 0;
+    // Subroutines: label l# -> [first, end) instruction range (end = its ret), inlined by call.
+    struct Label { size_t begin = 0, end = 0; bool ok = true; };
+    const std::vector<BcInstr>* code = nullptr;
+    std::map<uint32_t, Label> labels;
+    int call_depth = 0;
 
     bool Fail(const std::string& e) {
         if (error.empty()) error = e;
@@ -654,6 +685,24 @@ struct BcEmitter {
         if (it != defb.end()) return it->second ? "true" : "false";
         return "(misc.b[" + std::to_string(n) + "] != 0u)";
     }
+
+    // p0 with the predicate token's swizzle; D3DSPSM_NOT (13) negates every component.
+    std::string PredExpr(const BcParam& p) {
+        if (p.type != kBcPredicate || p.num != 0) { Fail("predicate register type " + std::to_string(p.type)); return "bool4(false)"; }
+        uses_p = true;
+        std::string x = "p0";
+        if (p.swizzle != 0xE4u) {
+            static const char kC[] = "xyzw";
+            x += '.';
+            for (int c = 0; c < 4; ++c) x += kC[(p.swizzle >> (2 * c)) & 3u];
+        }
+        if (p.mod == 13) return "(!" + x + ")";
+        if (p.mod != 0) Fail("predicate modifier " + std::to_string(p.mod));
+        return x;
+    }
+
+    // D3DTSS_BUMPENVMAT00/01/10/11 (row 0) and BUMPENVLSCALE / LOFFSET (row 1) of stage n.
+    static std::string BumpEnv(uint32_t stage, int row) { return "misc.bump[" + std::to_string(stage * 2u + static_cast<uint32_t>(row)) + "]"; }
 
     std::string TexcoordIn(uint32_t n) {
         texcoord_mask |= 1u << n;
@@ -783,13 +832,19 @@ struct BcEmitter {
                 if (!pixel) {
                     uses_a0 = true;
                     const char* rnd = major >= 2 ? " + 0.5f" : "";
-                    Line("{ const float4 _t = " + v + "; a0." + m + " = int4(floor(_t" + rnd + "))." + m + "; }");
+                    if (pred) {
+                        Line("{ const float4 _t = " + v + "; const int4 _a = int4(floor(_t" + rnd + ")); const bool4 _p = " + PredExpr(*pred) +
+                             "; a0." + m + " = select(a0, _a, _p)." + m + "; }");
+                    } else {
+                        Line("{ const float4 _t = " + v + "; a0." + m + " = int4(floor(_t" + rnd + "))." + m + "; }");
+                    }
                     return;
                 }
                 if (major < 2 && d.num < 8) { t_regs.insert(d.num); name = "t" + n; }
                 break;
             case kBcRastOut:
                 if (!pixel && major < 3) name = d.num == 0 ? "oPos" : (d.num == 1 ? "oFog" : "oPts");
+                if (!pixel && major < 3 && d.num == 2) writes_pts = true;
                 break;
             case kBcAttrOut: if (!pixel && d.num < 2) name = "oD" + n; break;
             case kBcOutput:
@@ -799,11 +854,23 @@ struct BcEmitter {
                 break;
             case kBcColorOut: if (pixel && d.num < 4) { name = "oC" + n; color_out |= 1u << d.num; } break;
             case kBcDepthOut:
-                if (pixel) { writes_depth = true; Line("oDepth = (" + v + ").x;"); return; }
+                if (pixel) {
+                    writes_depth = true;
+                    if (pred) Line("if ((" + PredExpr(*pred) + ").x) oDepth = (" + v + ").x;");
+                    else Line("oDepth = (" + v + ").x;");
+                    return;
+                }
                 break;
             default: break;
         }
         if (name.empty()) { Fail("destination register type " + std::to_string(d.type) + " #" + n); return; }
+        if (pred) {
+            // Predicated write: component c of the destination is written only where the
+            // predicate (after its swizzle) holds ("Predicate Register", D3D9 asm reference).
+            Line("{ const float4 _t = " + v + "; const bool4 _p = " + PredExpr(*pred) + "; " + name + "." + m + " = select(" + name + "." + m +
+                 ", _t." + m + ", _p." + m + "); }");
+            return;
+        }
         if (mask == 0xFu) Line(name + " = " + v + ";");
         else Line("{ const float4 _t = " + v + "; " + name + "." + m + " = _t." + m + "; }");
     }
@@ -831,8 +898,50 @@ struct BcEmitter {
         return "tex" + n + ".sample(smp" + n + ", (" + coord + ")" + ((cube || vol) ? ".xyz" : ".xy") + ex + ")";
     }
 
+    // Inlines subroutine l# (call / callnz). D3D9 caps: call nesting depth 4 (vs/ps 2_x, 3_0).
+    bool Inline(uint32_t label) {
+        auto it = labels.find(label);
+        if (it == labels.end() || !code) return Fail("call to undefined label l" + std::to_string(label));
+        if (!it->second.ok) return Fail("ret inside flow control in subroutine l" + std::to_string(label));
+        if (call_depth >= 4) return Fail("subroutine nesting deeper than 4");
+        const size_t flow_before = flow.size();
+        Line("{ // l" + std::to_string(label));
+        ++indent;
+        ++call_depth;
+        for (size_t n = it->second.begin; n < it->second.end; ++n) {
+            if (!Instr((*code)[n])) return false;
+        }
+        --call_depth;
+        --indent;
+        Line("}");
+        if (flow.size() != flow_before) return Fail("unbalanced flow control in subroutine l" + std::to_string(label));
+        return true;
+    }
+
     bool Instr(const BcInstr& in) {
-        if (in.predicated) return Fail("predicated instruction");
+        if (!in.predicated) return InstrBody(in);
+        switch (in.op) {
+            case 44: case 45: case 25: case 26: { // (p0.c) break / breakc / call / callnz
+                Line("if ((" + PredExpr(in.pred) + ").x) {");
+                ++indent;
+                const bool ok = InstrBody(in);
+                --indent;
+                Line("}");
+                return ok;
+            }
+            case 27: case 29: case 38: case 39: case 40: case 41: case 42: case 43: case 28: case 30: case 96:
+                return Fail("predicated flow control opcode " + std::to_string(in.op));
+            default: {
+                if (!in.has_dst) return Fail("predicated opcode " + std::to_string(in.op));
+                pred = &in.pred;
+                const bool ok = InstrBody(in);
+                pred = nullptr;
+                return ok;
+            }
+        }
+    }
+
+    bool InstrBody(const BcInstr& in) {
         auto S = [&](int i) { return Src(in.src[i]); };
         auto block = [&](int nsrc, const std::string& expr) {
             std::string pre = "{ ";
@@ -908,7 +1017,8 @@ struct BcEmitter {
                 BcParam reg = in.dst;
                 reg.swizzle = 0xE4u;
                 reg.mod = 0;
-                Line("if (any((" + Base(reg) + ").xyz < 0.0f)) discard_fragment();");
+                if (pred) Line("if (any(select(bool3(false), (" + Base(reg) + ").xyz < 0.0f, (" + PredExpr(*pred) + ").xyz))) discard_fragment();");
+                else Line("if (any((" + Base(reg) + ").xyz < 0.0f)) discard_fragment();");
                 return true;
             }
             case 64: { // texcoord tN (ps_1_1-1_3, saturated) / texcrd rN, src (ps_1_4)
@@ -949,9 +1059,10 @@ struct BcEmitter {
                 return true;
             }
             // ---- Flow control
-            case 40: // if b#
-                if (in.src[0].type != kBcConstBool) return Fail("if on a predicate");
-                Line("if (" + BoolConst(in.src[0].num) + ") {");
+            case 40: // if b# / if [!]p0.c
+                if (in.src[0].type == kBcPredicate) Line("if ((" + PredExpr(in.src[0]) + ").x) {");
+                else if (in.src[0].type == kBcConstBool) Line("if (" + BoolConst(in.src[0].num) + ") {");
+                else return Fail("if operand type " + std::to_string(in.src[0].type));
                 flow.push_back(0);
                 ++indent;
                 return true;
@@ -1017,9 +1128,145 @@ struct BcEmitter {
                 Line("if ((" + S(0) + ").x " + cmp + " (" + S(1) + ").x) break;");
                 return true;
             }
-            case 28: // ret: only the implicit end of main is expressible
+            case 96: { // breakp [!]p0.c
+                bool in_loop = false;
+                for (int f : flow) in_loop |= f != 0;
+                if (!in_loop) return Fail("breakp outside a loop");
+                Line("if ((" + PredExpr(in.src[0]) + ").x) break;");
+                return true;
+            }
+            case 28: // ret: end of main (subroutine bodies stop before their ret)
+                if (!flow.empty()) return Fail("ret inside flow control");
                 ended = true;
                 return true;
+            case 25: // call l#
+                if (in.src[0].type != kBcLabel) return Fail("call operand");
+                return Inline(in.src[0].num);
+            case 26: { // callnz l#, b# / callnz l#, [!]p0.c
+                if (in.nsrc < 2 || in.src[0].type != kBcLabel) return Fail("callnz operands");
+                if (in.src[1].type == kBcPredicate) Line("if ((" + PredExpr(in.src[1]) + ").x) {");
+                else if (in.src[1].type == kBcConstBool) Line("if (" + BoolConst(in.src[1].num) + ") {");
+                else return Fail("callnz condition type " + std::to_string(in.src[1].type));
+                ++indent;
+                const bool ok = Inline(in.src[0].num);
+                --indent;
+                Line("}");
+                return ok;
+            }
+            case 94: { // setp_<cmp> p0.mask, src0, src1: per component
+                const char* cmp = BcCompare(in.control);
+                if (!cmp) return Fail("setp comparison");
+                if (in.dst.type != kBcPredicate || in.dst.num != 0) return Fail("setp destination");
+                uses_p = true;
+                const uint32_t mask = in.dst.mask ? in.dst.mask : 0xFu;
+                std::string pre = "{ const float4 _s0 = " + S(0) + "; const float4 _s1 = " + S(1) + "; const bool4 _r = _s0 " + cmp + " _s1;";
+                if (pred) pre += " const bool4 _p = " + PredExpr(*pred) + ";";
+                Line(pre);
+                if (pred) {
+                    for (int c = 0; c < 4; ++c) {
+                        if (!(mask & (1u << c))) continue;
+                        const char comp = "xyzw"[c];
+                        Line(std::string("    if (_p.") + comp + ") p0." + comp + " = _r." + comp + ";");
+                    }
+                } else {
+                    const std::string m = MaskStr(mask);
+                    Line("    p0." + m + " = _r." + m + ";");
+                }
+                Line("}");
+                return true;
+            }
+            // ---- ps_1_x bump environment / matrix texture ops ("texbem - ps", "texm3x3spec - ps", ...)
+            case 67: case 68: { // texbem / texbeml tM, tN: tM = sample(M, tcM.uv + BUMPENVMAT(M) * tN.rg)
+                if (!pixel || major != 1 || minor >= 4) return Fail("texbem outside ps_1_1..1_3");
+                if (in.dst.type != kBcAddr || in.dst.num >= 8) return Fail("texbem register");
+                const uint32_t m = in.dst.num;
+                const std::string tc = TexcoordIn(m);
+                t_regs.insert(m);
+                // u' = u + M00 r + M10 g, v' = v + M01 r + M11 g (row 0 = M00, M01, M10, M11).
+                Line("{ const float4 _s0 = " + S(0) + "; const float4 _be = " + BumpEnv(m, 0) + ";");
+                ++indent;
+                Line("const float4 _uv = float4(" + tc + ".x + _be.x * _s0.x + _be.z * _s0.y, " + tc + ".y + _be.y * _s0.x + _be.w * _s0.y, 0.0f, 0.0f);");
+                std::string expr = Sample(m, "_uv", "");
+                // texbeml: rgb *= tN.b * BUMPENVLSCALE(M) + BUMPENVLOFFSET(M).
+                if (in.op == 68) expr = "(" + expr + ") * float4(float3(_s0.z * " + BumpEnv(m, 1) + ".x + " + BumpEnv(m, 1) + ".y), 1.0f)";
+                Write(in.dst, expr);
+                --indent;
+                Line("}");
+                return true;
+            }
+            case 89: { // bem rD.rg, src0, src1 (ps_1_4): rD = src0.rg + BUMPENVMAT(D) * src1.rg
+                if (!pixel || major != 1 || minor < 4) return Fail("bem outside ps_1_4");
+                if (in.dst.num >= 8) return Fail("bem register");
+                Line("{ const float4 _s0 = " + S(0) + "; const float4 _s1 = " + S(1) + "; const float4 _be = " + BumpEnv(in.dst.num, 0) + ";");
+                ++indent;
+                Write(in.dst, "float4(_s0.x + _be.x * _s1.x + _be.z * _s1.y, _s0.y + _be.y * _s1.x + _be.w * _s1.y, 0.0f, 0.0f)");
+                --indent;
+                Line("}");
+                return true;
+            }
+            case 71: case 73: { // texm3x2pad / texm3x3pad tM, tN: row = tcM.xyz . tN.rgb
+                if (!pixel || major != 1 || minor >= 4) return Fail("texm3x*pad outside ps_1_1..1_3");
+                if (in.dst.type != kBcAddr || in.dst.num >= 8) return Fail("texm3x*pad register");
+                if (mpad.size() >= (in.op == 71 ? 1u : 2u)) return Fail("too many texm3x*pad rows");
+                const std::string v = "_mp" + std::to_string(next_pad++);
+                Line("const float " + v + " = dot(" + TexcoordIn(in.dst.num) + ".xyz, (" + S(0) + ").xyz);");
+                mpad.push_back({v, in.dst.num});
+                return true;
+            }
+            case 72: case 84: { // texm3x2tex / texm3x2depth tM, tN (after one texm3x2pad)
+                if (!pixel || major != 1 || minor >= 4) return Fail("texm3x2 outside ps_1_1..1_3");
+                if (in.dst.type != kBcAddr || in.dst.num >= 8) return Fail("texm3x2 register");
+                if (mpad.size() != 1) return Fail("texm3x2 without its texm3x2pad");
+                const uint32_t m = in.dst.num;
+                const std::string row0 = mpad[0].first;
+                mpad.clear();
+                Line("{ const float _d1 = dot(" + TexcoordIn(m) + ".xyz, (" + S(0) + ").xyz);");
+                ++indent;
+                if (in.op == 72) {
+                    t_regs.insert(m);
+                    Write(in.dst, Sample(m, "float4(" + row0 + ", _d1, 0.0f, 0.0f)", ""));
+                } else {
+                    // texm3x2depth (ps_1_3): depth = z / w, 1.0 when w == 0.
+                    if (minor < 3) return Fail("texm3x2depth before ps_1_3");
+                    writes_depth = true;
+                    Line("oDepth = _d1 == 0.0f ? 1.0f : " + row0 + " / _d1;");
+                }
+                --indent;
+                Line("}");
+                return true;
+            }
+            case 74: case 76: case 77: case 86: { // texm3x3tex / texm3x3spec / texm3x3vspec / texm3x3 (after two pads)
+                if (!pixel || major != 1 || minor >= 4) return Fail("texm3x3 outside ps_1_1..1_3");
+                if (in.dst.type != kBcAddr || in.dst.num >= 8) return Fail("texm3x3 register");
+                if (mpad.size() != 2) return Fail("texm3x3 without its two texm3x3pad");
+                const uint32_t m = in.dst.num;
+                const auto rows = mpad;
+                mpad.clear();
+                Line("{ const float3 _n = float3(" + rows[0].first + ", " + rows[1].first + ", dot(" + TexcoordIn(m) + ".xyz, (" + S(0) + ").xyz));");
+                ++indent;
+                t_regs.insert(m);
+                if (in.op == 86) {
+                    Write(in.dst, "float4(_n, 1.0f)");
+                } else {
+                    std::string coord = "float4(_n, 0.0f)";
+                    if (in.op != 74) {
+                        // Eye ray: c# (texm3x3spec) or the w of the three texture coordinates
+                        // (texm3x3vspec). R = 2 N (N.E) / (N.N) - E, with the D3D9 rcp (a zero
+                        // normal gives -E, never NaN).
+                        if (in.op == 76) Line("const float3 _e = (" + S(1) + ").xyz;");
+                        else Line("const float3 _e = float3(" + TexcoordIn(rows[0].second) + ".w, " + TexcoordIn(rows[1].second) + ".w, " + TexcoordIn(m) + ".w);");
+                        Line("const float3 _r = 2.0f * _n * (dot(_n, _e) * macky_rcp(dot(_n, _n))) - _e;");
+                        coord = "float4(_r, 0.0f)";
+                    }
+                    // ps_1_x has no dcl: the 3D lookup is taken as a cube map (environment map).
+                    // Open: a volume texture bound to that stage.
+                    if (!(sampler_volume & (1u << m))) sampler_cube |= 1u << m;
+                    Write(in.dst, Sample(m, coord, ""));
+                }
+                --indent;
+                Line("}");
+                return true;
+            }
             default:
                 return Fail("unsupported instruction opcode " + std::to_string(in.op));
         }
@@ -1077,7 +1324,6 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     em.major = major;
     em.minor = minor;
     em.const_limit = pixel ? kMslPsFloatConsts : kMslVsFloatConsts;
-    bool has_label = false;
     size_t i = 1;
     for (; i < count; ) {
         const uint32_t tok = t[i];
@@ -1131,13 +1377,15 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
             i += 1 + len;
             continue;
         }
-        if (op == 30 || op == 25 || op == 26) has_label = true;
         size_t k = 0;
         if (!BcNoDst(op) && len > 0) {
             in.dst = ReadBcParam(p[k++]);
             in.has_dst = true;
             if (in.dst.relative && major >= 2 && k < len) { in.dst.relative = true; ++k; }
         }
+        // Predicated instruction: the predicate token follows the destination (before the
+        // sources), as the D3D9 runtime / wined3d sm1 reader lay it out.
+        if (in.predicated && k < len) in.pred = ReadBcParam(p[k++]);
         while (k < len && in.nsrc < 4) {
             BcParam& s = in.src[in.nsrc++];
             s = ReadBcParam(p[k++]);
@@ -1150,24 +1398,48 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         code.push_back(in);
         i += 1 + len;
     }
-    if (has_label) {
-        res.error = "subroutines (call / label)";
-        return res;
+    // ---- Subroutines: main runs up to the first label; each label l# runs up to its ret
+    // (outside any if / rep / loop), and is inlined where it is called.
+    size_t main_end = code.size();
+    em.code = &code;
+    for (size_t n = 0; n < code.size(); ++n) {
+        if (code[n].op != 30) continue;
+        main_end = std::min(main_end, n);
+        if (code[n].src[0].type != kBcLabel) { em.Fail("label operand"); break; }
+        BcEmitter::Label l;
+        l.begin = n + 1;
+        l.end = code.size();
+        int depth = 0;
+        for (size_t j = n + 1; j < code.size(); ++j) {
+            const uint32_t o = code[j].op;
+            if (o == 30) { l.end = j; break; }
+            if (o == 40 || o == 41 || o == 38 || o == 27) ++depth;
+            else if (o == 43 || o == 39 || o == 29) --depth;
+            else if (o == 28) {
+                if (depth == 0) { l.end = j; break; }
+                l.ok = false;
+            }
+        }
+        if (!em.labels.emplace(code[n].src[0].num, l).second) { em.Fail("duplicate label l" + std::to_string(code[n].src[0].num)); break; }
     }
 
     // ---- Body
-    for (size_t n = 0; n < code.size(); ++n) {
+    for (size_t n = 0; em.error.empty() && n < main_end; ++n) {
         if (em.ended) { em.Fail("instructions after ret"); break; }
         if (!em.Instr(code[n])) break;
     }
+    if (em.error.empty() && !em.mpad.empty()) em.Fail("texm3x*pad without its texm3x* instruction");
     if (em.error.empty() && !em.flow.empty()) em.Fail("unterminated flow control");
 
     // ---- Interface (inputs / outputs) checks
     if (!pixel && major >= 3) {
+        std::set<std::string> generic;
         for (const auto& [reg, u] : em.out_dcl) {
             if (reg >= 12) { em.Fail("output register"); break; }
-            const bool ok = u.first == 0 || (u.first == 10 && u.second < 2) || (u.first == 5 && u.second < 8) || u.first == 11 || u.first == 4;
+            const std::string g = MslGenericVarying(u.first, u.second);
+            const bool ok = u.first == 0 || (u.first == 10 && u.second < 2) || (u.first == 5 && u.second < 8) || u.first == 11 || !g.empty();
             if (!ok) { em.Fail("vs_3_0 output usage " + std::to_string(u.first) + "/" + std::to_string(u.second)); break; }
+            if (!g.empty() && !generic.insert(g).second) { em.Fail("vs_3_0 output semantic declared twice: " + g); break; }
         }
     }
     if (pixel && major >= 3) {
@@ -1177,6 +1449,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
             const auto u = it->second;
             if (u.first == 10 && u.second < 2) em.color_used[u.second] = true;
             else if (u.first == 5 && u.second < 8) em.texcoord_mask |= 1u << u.second;
+            else if (!MslGenericVarying(u.first, u.second).empty()) continue;
             else { em.Fail("ps_3_0 input usage " + std::to_string(u.first) + "/" + std::to_string(u.second)); break; }
         }
     }
@@ -1206,7 +1479,8 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     msl << "// " << res.profile << " (D3D9 bytecode hash " << std::hex << res.source_hash << std::dec << ")\n"
         << "#include <metal_stdlib>\nusing namespace metal;\n\n"
         << "struct MackyMisc { float4 viewport; int4 i[16]; uint b[16]; uint4 alpha_test;\n"
-        << "                   float4 fog_color; float4 fog_params; uint4 fog_mode; float4 clip[6]; uint4 clip_enable; };\n";
+        << "                   float4 fog_color; float4 fog_params; uint4 fog_mode; float4 clip[6]; uint4 clip_enable;\n"
+        << "                   float4 bump[16]; };\n";
     if (em.rel_const) {
         msl << "static inline float4 macky_c(constant float4* c, int n) { n = max(n, 0); return n < " << const_count
             << " ? c[n] : float4(0.0f); }\n";
@@ -1219,6 +1493,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         for (uint32_t r : em.temps) o << "    float4 r" << r << " = float4(0.0f);\n";
         if (em.uses_a0) o << "    int4 a0 = int4(0);\n";
         if (em.uses_al || !em.loop_saved.empty()) o << "    int aL = 0;\n";
+        if (em.uses_p) o << "    bool4 p0 = bool4(false);\n";
     };
 
     if (!pixel) {
@@ -1237,6 +1512,17 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         for (int n = 0; n < 8; ++n) msl << "    float4 tex" << n << ";\n";
         // fog: oFog.x (vertex fog factor); fog_w: clip w for table (pixel) fog with w-based depth.
         msl << "    float fog;\n    float fog_w;\n    float clip_distance [[clip_distance]] [6];\n";
+        // vs_3_0 generic semantics (NORMAL, TANGENT, ...): one member per declared output.
+        bool vs_psize = false;
+        if (major >= 3) {
+            for (const auto& [reg, u] : em.out_dcl) {
+                const std::string g = MslGenericVarying(u.first, u.second);
+                if (!g.empty()) msl << "    float4 " << g << ";\n";
+                if (u.first == 4 && u.second == 0) vs_psize = true;
+            }
+        }
+        const bool point_size = major < 3 ? em.writes_pts : vs_psize;
+        if (point_size) msl << "    float point_size [[point_size]];\n";
         msl << "};\n\nvertex MackyVsOut " << entry_name << "(";
         if (has_in) msl << "MackyVsIn in [[stage_in]], ";
         msl << "constant float4* c [[buffer(" << kMslVsConstBuffer << ")]], constant MackyMisc& misc [[buffer(" << kMslVsMiscBuffer
@@ -1271,8 +1557,14 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
                 else if (u.first == 10) msl << "    out.color" << u.second << " = o" << reg << ";\n";
                 else if (u.first == 5) msl << "    out.tex" << u.second << " = o" << reg << ";\n";
                 else if (u.first == 11) msl << "    out.fog = o" << reg << ".x;\n"; // D3DDECLUSAGE_FOG
+                const std::string g = MslGenericVarying(u.first, u.second);
+                if (!g.empty()) msl << "    out." << g << " = o" << reg << ";\n";
+                if (u.first == 4 && u.second == 0) msl << "    out.point_size = clamp(o" << reg << ".x, 1.0f, 64.0f);\n";
             }
         }
+        // oPts.x: point size, clamped to the D3DRS_POINTSIZE_MIN default (1.0) and
+        // D3DCAPS9.MaxPointSize (64, x86_shims_dx.cpp). Open: non-default POINTSIZE_MIN / _MAX.
+        if (major < 3 && point_size) msl << "    out.point_size = clamp(oPts.x, 1.0f, 64.0f);\n";
         // User clip planes: clip space, against the position the shader wrote (before the
         // half-pixel shift). SetClipPlane: "When the programmable pipeline is used the plane
         // equations are assumed to be in the clipping space". Disabled planes keep everything.
@@ -1287,6 +1579,15 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
         if (em.color_used[0]) msl << "    float4 color0;\n";
         if (em.color_used[1]) msl << "    float4 color1;\n";
         for (int n = 0; n < 8; ++n) if (em.texcoord_mask & (1u << n)) msl << "    float4 tex" << n << ";\n";
+        if (major >= 3) {
+            std::set<std::string> generic;
+            for (uint32_t r : em.v_read) {
+                auto it = em.in_dcl.find(r);
+                if (it == em.in_dcl.end()) continue;
+                const std::string g = MslGenericVarying(it->second.first, it->second.second);
+                if (!g.empty() && generic.insert(g).second) msl << "    float4 " << g << ";\n";
+            }
+        }
         const bool ff_fog = major < 3; // ps_3_0 does its own fog; ps_1_x..2_x get the fixed-function one
         if (ff_fog) msl << "    float fog;\n    float fog_w;\n";
         // One [[color(n)]] per oCn written (MRT: D3DCAPS9.NumSimultaneousRTs 4).
@@ -1324,6 +1625,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
                 auto it = em.in_dcl.find(r);
                 if (it == em.in_dcl.end()) msl << "    const float4 v" << r << " = float4(0.0f);\n";
                 else if (it->second.first == 10) msl << "    const float4 v" << r << " = in.color" << it->second.second << ";\n";
+                else if (it->second.first != 5) msl << "    const float4 v" << r << " = in." << MslGenericVarying(it->second.first, it->second.second) << ";\n";
                 else msl << "    const float4 v" << r << " = in.tex" << it->second.second << ";\n";
             }
         }

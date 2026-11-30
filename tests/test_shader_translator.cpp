@@ -516,6 +516,315 @@ constexpr uint32_t kSampler2D = 0x80000000u | (2u << 27);
 uint32_t F(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 } // namespace bc
 
+// ---- Lote 11-A: predication, subroutines, ps_1_x bump, generic varyings, point size -----------
+
+namespace l11 {
+using namespace bc;
+constexpr uint32_t kLabel = 18, kPred = 19, kAddr = 3;
+constexpr uint32_t kPredicated = 0x10000000u;
+uint32_t InsC(uint32_t op, uint32_t len, uint32_t control) { return op | (control << 16) | (len << 24); }
+uint32_t P(uint32_t swizzle = 0xE4, bool negate = false) { return Src(kPred, 0, swizzle, negate ? 13u : 0u); }
+bool Has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+
+macky::TranslatedShader Translate(const std::vector<uint32_t>& t, const char* what) {
+    const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateBytecode(t.data(), t.size(), "macky_main");
+    if (!tr.success) std::cerr << "[" << what << "] " << tr.error << "\n";
+    return tr;
+}
+
+// ps_3_0 main: predicated writes, if p0 / if !p0, rep + breakp, call / callnz (shared by the GPU test).
+std::vector<uint32_t> PredicateAndCallPs() {
+    return {
+        0xFFFF0300u,
+        Ins(1, 2), Dst(kTemp, 0), Src(kConst, 0),                                   // mov r0, c0
+        Ins(25, 1), Src(kLabel, 0),                                                 // call l0
+        Ins(26, 2), Src(kLabel, 1), Src(kConstBool, 0),                             // callnz l1, b0
+        InsC(94, 3, 1), Dst(kPred, 0), Src(kConst, 3), Src(kConst, 4),              // setp_gt p0, c3, c4
+        Ins(1, 3) | kPredicated, Dst(kTemp, 0), P(), Src(kConst, 5),                // (p0) mov r0, c5
+        Ins(2, 4) | kPredicated, Dst(kTemp, 0), P(0xE4, true), Src(kTemp, 0), Src(kConst, 6), // (!p0) add r0, r0, c6
+        Ins(40, 1), P(0x00),                                                        // if p0.x
+        Ins(2, 3), Dst(kTemp, 0, 0x1), Src(kTemp, 0), Src(kConst, 7),               //   add r0.x, r0, c7
+        Ins(43, 0),                                                                 // endif
+        Ins(40, 1), P(0x55, true),                                                  // if !p0.y
+        Ins(2, 3), Dst(kTemp, 0, 0x4), Src(kTemp, 0), Src(kConst, 7, 0x00),         //   add r0.z, r0, c7.x
+        Ins(43, 0),                                                                 // endif
+        Ins(38, 1), Src(kConstInt, 0),                                              // rep i0
+        Ins(2, 3), Dst(kTemp, 0, 0x1), Src(kTemp, 0), Src(kConst, 8),               //   add r0.x, r0, c8
+        InsC(94, 3, 3), Dst(kPred, 0, 0x8), Src(kTemp, 0, 0x00), Src(kConst, 8, 0x55), // setp_ge p0.w, r0.x, c8.y
+        Ins(96, 1), P(0xFF),                                                        //   breakp p0.w
+        Ins(39, 0),                                                                 // endrep
+        Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0),                                // mov oC0, r0
+        Ins(28, 0),                                                                 // ret
+        Ins(30, 1), Src(kLabel, 0),                                                 // label l0
+        Ins(2, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 1),                    //   add r0, r0, c1
+        Ins(28, 0),                                                                 // ret
+        Ins(30, 1), Src(kLabel, 1),                                                 // label l1
+        Ins(5, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 2),                    //   mul r0, r0, c2
+        Ins(28, 0),                                                                 // ret
+        kEnd};
+}
+} // namespace l11
+
+// 1) Predication: setp, p0 as bool4, predicated (masked / negated) writes, if p0, breakp,
+// predicated texkill and a predicated mova in a vs_2_x.
+void TestPredication() {
+    using namespace l11;
+    const macky::TranslatedShader ps = Translate(PredicateAndCallPs(), "predication ps");
+    assert(ps.success);
+    assert(Has(ps.msl_source, "bool4 p0 = bool4(false);"));
+    assert(Has(ps.msl_source, "const bool4 _r = _s0 > _s1;"));
+    assert(Has(ps.msl_source, "r0.xyzw = select(r0.xyzw, _t.xyzw, _p.xyzw);"));
+    assert(Has(ps.msl_source, "const bool4 _p = (!p0);"));
+    assert(Has(ps.msl_source, "if ((p0.xxxx).x) {"));
+    assert(Has(ps.msl_source, "if (((!p0.yyyy)).x) {"));
+    assert(Has(ps.msl_source, "if ((p0.wwww).x) break;"));
+    assert(Has(ps.msl_source, "p0.w = _r.w;"));
+    CompileMslWithMetalToolchain(ps.msl_source, "l11_predication_ps");
+
+    const std::vector<uint32_t> ps2x = {
+        0xFFFF0201u,
+        InsC(94, 3, 4), Dst(kPred, 0, 0x3), Src(kConst, 0), Src(kConst, 1),         // setp_lt p0.xy, c0, c1
+        InsC(94, 3, 2) | kPredicated, Dst(kPred, 0, 0x4), P(0x00), Src(kConst, 0), Src(kConst, 1), // (p0.x) setp_eq p0.z, c0, c1
+        Ins(1, 2), Dst(kTemp, 0), Src(kConst, 2),                                   // mov r0, c2
+        Ins(65, 2) | kPredicated, Dst(kTemp, 0), P(),                               // (p0) texkill r0
+        Ins(1, 3) | kPredicated, Dst(kColorOut, 0, 0x7), P(0xA4), Src(kConst, 2),   // (p0.xyzz) mov oC0.rgb, c2
+        kEnd};
+    const macky::TranslatedShader p2 = Translate(ps2x, "predication ps_2_x");
+    assert(p2.success);
+    assert(Has(p2.msl_source, "if (_p.z) p0.z = _r.z;"));
+    assert(Has(p2.msl_source, "any(select(bool3(false), (r0).xyz < 0.0f, (p0).xyz))"));
+    assert(Has(p2.msl_source, "oC0.xyz = select(oC0.xyz, _t.xyz, _p.xyz);"));
+    CompileMslWithMetalToolchain(p2.msl_source, "l11_predication_ps2x");
+
+    const std::vector<uint32_t> vs2x = {
+        0xFFFE0201u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),                                       // dcl_position v0
+        InsC(94, 3, 4), Dst(kPred, 0), Src(kInput, 0), Src(kConst, 0),              // setp_lt p0, v0, c0
+        Ins(46, 3) | kPredicated, Dst(kAddr, 0, 0x1), P(0x00), Src(kConst, 1),      // (p0.x) mova a0.x, c1
+        Ins(1, 2), Dst(kRastOut, 0), Src(kInput, 0),                                // mov oPos, v0
+        Ins(1, 3) | kPredicated, Dst(kAttrOut, 0), P(0xE4, true), Src(kInput, 0),   // (!p0) mov oD0, v0
+        kEnd};
+    const macky::TranslatedShader v2 = Translate(vs2x, "predication vs_2_x");
+    assert(v2.success);
+    assert(Has(v2.msl_source, "a0.x = select(a0, _a, _p).x;"));
+    CompileMslWithMetalToolchain(v2.msl_source, "l11_predication_vs2x");
+
+    // Not expressible: a predicated rep (D3D9 does not allow it either).
+    const std::vector<uint32_t> bad = {
+        0xFFFF0300u,
+        Ins(38, 2) | kPredicated, P(), Src(kConstInt, 0), Ins(39, 0),
+        Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), kEnd};
+    assert(!macky::D3D9ShaderTranslator().TranslateBytecode(bad.data(), bad.size(), "macky_main").success);
+    std::cout << "[test_shader_translator] predication (setp / p0 / if p0 / breakp / texkill / mova) compiles.\n";
+}
+
+// 2) Subroutines: call / callnz (bool and predicate) / label / ret inlined, nesting limit 4.
+void TestSubroutines() {
+    using namespace l11;
+    const macky::TranslatedShader ps = Translate(PredicateAndCallPs(), "subroutines ps");
+    assert(ps.success);
+    assert(Has(ps.msl_source, "{ // l0"));
+    assert(Has(ps.msl_source, "if ((misc.b[0] != 0u)) {"));
+    assert(Has(ps.msl_source, "{ // l1"));
+
+    // vs_3_0: nested calls (l0 -> l1 -> l2) and a callnz on a predicate.
+    const std::vector<uint32_t> vs = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),
+        Ins(1, 2), Dst(kTemp, 0), Src(kInput, 0),                                   // mov r0, v0
+        Ins(25, 1), Src(kLabel, 0),                                                 // call l0
+        InsC(94, 3, 1), Dst(kPred, 0), Src(kTemp, 0), Src(kConst, 0),               // setp_gt p0, r0, c0
+        Ins(26, 2), Src(kLabel, 2), P(0x55, true),                                  // callnz l2, !p0.y
+        Ins(1, 2), Dst(kOut, 0), Src(kTemp, 0),                                     // mov o0, r0
+        Ins(28, 0),
+        Ins(30, 1), Src(kLabel, 0), Ins(25, 1), Src(kLabel, 1), Ins(28, 0),         // l0: call l1
+        Ins(30, 1), Src(kLabel, 1), Ins(25, 1), Src(kLabel, 2), Ins(28, 0),         // l1: call l2
+        Ins(30, 1), Src(kLabel, 2), Ins(2, 3), Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 1), Ins(28, 0), // l2: add r0, r0, c1
+        kEnd};
+    const macky::TranslatedShader tv = Translate(vs, "subroutines vs");
+    assert(tv.success);
+    assert(Has(tv.msl_source, "{ // l2"));
+    assert(Has(tv.msl_source, "if (((!p0.yyyy)).x) {"));
+    CompileMslWithMetalToolchain(tv.msl_source, "l11_subroutines_vs");
+
+    // Recursion runs into the depth-4 limit; an undefined label and a ret inside an if fail.
+    const std::vector<uint32_t> rec = {
+        0xFFFF0300u,
+        Ins(25, 1), Src(kLabel, 0), Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), Ins(28, 0),
+        Ins(30, 1), Src(kLabel, 0), Ins(25, 1), Src(kLabel, 0), Ins(28, 0),
+        kEnd};
+    const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateBytecode(rec.data(), rec.size(), "macky_main");
+    assert(!tr.success && tr.error.find("deeper than 4") != std::string::npos);
+    const std::vector<uint32_t> undef = {0xFFFF0300u, Ins(25, 1), Src(kLabel, 7), Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), kEnd};
+    assert(!macky::D3D9ShaderTranslator().TranslateBytecode(undef.data(), undef.size(), "macky_main").success);
+    const std::vector<uint32_t> cond_ret = {
+        0xFFFF0300u,
+        Ins(25, 1), Src(kLabel, 0), Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), Ins(28, 0),
+        Ins(30, 1), Src(kLabel, 0), Ins(40, 1), Src(kConstBool, 0), Ins(28, 0), Ins(43, 0), Ins(28, 0),
+        kEnd};
+    assert(!macky::D3D9ShaderTranslator().TranslateBytecode(cond_ret.data(), cond_ret.size(), "macky_main").success);
+    std::cout << "[test_shader_translator] subroutines (call / callnz / label, depth 4) compile.\n";
+}
+
+// 3) ps_1_x bump environment and matrix texture ops (sm1 tokens: no length field).
+void TestBumpMapping() {
+    using namespace l11;
+    const std::vector<uint32_t> bem11 = {
+        0xFFFF0101u,
+        66, Dst(kTex, 0),                                   // tex t0
+        67, Dst(kTex, 1), Src(kTex, 0),                     // texbem t1, t0
+        68, Dst(kTex, 2), Src(kTex, 0),                     // texbeml t2, t0
+        5, Dst(kTemp, 0), Src(kTex, 1), Src(kTex, 2),       // mul r0, t1, t2
+        kEnd};
+    const macky::TranslatedShader t1 = Translate(bem11, "texbem");
+    assert(t1.success && t1.sampler_mask == 7u && t1.texcoord_mask == 7u);
+    assert(Has(t1.msl_source, "const float4 _be = misc.bump[2];"));
+    assert(Has(t1.msl_source, "misc.bump[5].x + misc.bump[5].y"));
+    assert(Has(t1.msl_source, "float4 bump[16];"));
+    CompileMslWithMetalToolchain(t1.msl_source, "l11_texbem");
+
+    const std::vector<uint32_t> bem14 = {
+        0xFFFF0104u,
+        66, Dst(kTemp, 0), Src(kTex, 0),                    // texld r0, t0
+        64, Dst(kTemp, 1), Src(kTex, 1),                    // texcrd r1, t1
+        89, Dst(kTemp, 1, 0x3), Src(kTemp, 1), Src(kTemp, 0), // bem r1.rg, r1, r0
+        0xFFFDu,                                            // phase
+        66, Dst(kTemp, 2), Src(kTemp, 1),                   // texld r2, r1
+        1, Dst(kTemp, 0), Src(kTemp, 2),                    // mov r0, r2
+        kEnd};
+    const macky::TranslatedShader t2 = Translate(bem14, "bem");
+    assert(t2.success);
+    assert(Has(t2.msl_source, "const float4 _be = misc.bump[2];"));
+    CompileMslWithMetalToolchain(t2.msl_source, "l11_bem");
+
+    const std::vector<uint32_t> m3x2 = {
+        0xFFFF0101u,
+        66, Dst(kTex, 0),
+        71, Dst(kTex, 1), Src(kTex, 0),                     // texm3x2pad t1, t0
+        72, Dst(kTex, 2), Src(kTex, 0),                     // texm3x2tex t2, t0
+        1, Dst(kTemp, 0), Src(kTex, 2),
+        kEnd};
+    const macky::TranslatedShader t3 = Translate(m3x2, "texm3x2tex");
+    assert(t3.success && (t3.sampler_mask & 4u) && t3.sampler_cube_mask == 0u);
+    CompileMslWithMetalToolchain(t3.msl_source, "l11_texm3x2tex");
+
+    const std::vector<uint32_t> m3x2d = {
+        0xFFFF0103u,
+        66, Dst(kTex, 0),
+        71, Dst(kTex, 1), Src(kTex, 0),                     // texm3x2pad t1, t0
+        84, Dst(kTex, 2), Src(kTex, 0),                     // texm3x2depth t2, t0
+        1, Dst(kTemp, 0), Src(kTex, 0),
+        kEnd};
+    const macky::TranslatedShader t4 = Translate(m3x2d, "texm3x2depth");
+    assert(t4.success && t4.writes_depth);
+    assert(Has(t4.msl_source, "oDepth = _d1 == 0.0f ? 1.0f : _mp0 / _d1;"));
+    CompileMslWithMetalToolchain(t4.msl_source, "l11_texm3x2depth");
+
+    for (uint32_t op : {74u, 76u, 77u}) { // texm3x3tex / texm3x3spec / texm3x3vspec
+        std::vector<uint32_t> m3 = {
+            0xFFFF0101u,
+            66, Dst(kTex, 0),
+            73, Dst(kTex, 1), Src(kTex, 0),                 // texm3x3pad t1, t0
+            73, Dst(kTex, 2), Src(kTex, 0),                 // texm3x3pad t2, t0
+            op, Dst(kTex, 3), Src(kTex, 0)};
+        if (op == 76) m3.push_back(Src(kConst, 0));         // texm3x3spec t3, t0, c0
+        const std::vector<uint32_t> tail = {1, Dst(kTemp, 0), Src(kTex, 3), kEnd};
+        m3.insert(m3.end(), tail.begin(), tail.end());
+        const macky::TranslatedShader t5 = Translate(m3, "texm3x3");
+        assert(t5.success && t5.sampler_cube_mask == 8u);
+        assert(Has(t5.msl_source, "texturecube<float> tex3"));
+        if (op == 77) assert(Has(t5.msl_source, "const float3 _e = float3(in.tex1.w, in.tex2.w, in.tex3.w);"));
+        if (op == 76) assert(Has(t5.msl_source, "const float3 _e = (c[0]).xyz;"));
+        CompileMslWithMetalToolchain(t5.msl_source, "l11_texm3x3_" + std::to_string(op));
+    }
+
+    // texm3x2tex without its texm3x2pad is malformed.
+    const std::vector<uint32_t> nopad = {0xFFFF0101u, 66, Dst(kTex, 0), 72, Dst(kTex, 2), Src(kTex, 0), 1, Dst(kTemp, 0), Src(kTex, 2), kEnd};
+    assert(!macky::D3D9ShaderTranslator().TranslateBytecode(nopad.data(), nopad.size(), "macky_main").success);
+    std::cout << "[test_shader_translator] ps_1_x texbem / texbeml / bem / texm3x2* / texm3x3* compile.\n";
+}
+
+// 4) Generic vs_3_0 outputs / ps_3_0 inputs (NORMAL, TANGENT, BINORMAL, BLENDWEIGHT,
+// BLENDINDICES, PSIZE, TESSFACTOR) and 5) [[point_size]] (oPts and dcl_psize).
+std::vector<uint32_t> GenericVaryingVs() {
+    using namespace l11;
+    return {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),                 // dcl_position o0
+        Ins(31, 2), Usage(3), Dst(kOut, 1),                 // dcl_normal o1
+        Ins(31, 2), Usage(6), Dst(kOut, 2),                 // dcl_tangent o2
+        Ins(31, 2), Usage(7), Dst(kOut, 3),                 // dcl_binormal o3
+        Ins(31, 2), Usage(1), Dst(kOut, 4),                 // dcl_blendweight o4
+        Ins(31, 2), Usage(2), Dst(kOut, 5),                 // dcl_blendindices o5
+        Ins(31, 2), Usage(4), Dst(kOut, 6),                 // dcl_psize o6
+        Ins(31, 2), Usage(8), Dst(kOut, 7),                 // dcl_tessfactor o7
+        Ins(31, 2), Usage(3, 1), Dst(kOut, 8),              // dcl_normal1 o8
+        Ins(1, 2), Dst(kOut, 0), Src(kInput, 0),
+        Ins(1, 2), Dst(kOut, 1), Src(kConst, 0),
+        Ins(1, 2), Dst(kOut, 2), Src(kConst, 1),
+        Ins(1, 2), Dst(kOut, 3), Src(kConst, 1),
+        Ins(1, 2), Dst(kOut, 4), Src(kConst, 1),
+        Ins(1, 2), Dst(kOut, 5), Src(kConst, 1),
+        Ins(1, 2), Dst(kOut, 6), Src(kConst, 2),
+        Ins(1, 2), Dst(kOut, 7), Src(kConst, 1),
+        Ins(1, 2), Dst(kOut, 8), Src(kConst, 1),
+        kEnd};
+}
+
+std::vector<uint32_t> GenericVaryingPs() {
+    using namespace l11;
+    return {
+        0xFFFF0300u,
+        Ins(31, 2), Usage(3), Dst(kInput, 0),               // dcl_normal v0
+        Ins(31, 2), Usage(6), Dst(kInput, 1),               // dcl_tangent v1
+        Ins(31, 2), Usage(3, 1), Dst(kInput, 2),            // dcl_normal1 v2
+        Ins(5, 3), Dst(kTemp, 0), Src(kInput, 1), Src(kInput, 2), // mul r0, v1, v2 (tangent = normal1 = 0)
+        Ins(2, 3), Dst(kColorOut, 0), Src(kInput, 0), Src(kTemp, 0), // add oC0, v0, r0
+        kEnd};
+}
+
+void TestGenericVaryingsAndPointSize() {
+    using namespace l11;
+    const macky::TranslatedShader vs = Translate(GenericVaryingVs(), "generic vs");
+    assert(vs.success);
+    for (const char* m : {"float4 normal0;", "float4 tangent0;", "float4 binormal0;", "float4 blendweight0;", "float4 blendindices0;",
+                          "float4 psize0;", "float4 tessfactor0;", "float4 normal1;", "float point_size [[point_size]];",
+                          "out.normal0 = o1;", "out.point_size = clamp(o6.x, 1.0f, 64.0f);"}) {
+        if (!Has(vs.msl_source, m)) std::cerr << "[generic vs] missing " << m << "\n";
+        assert(Has(vs.msl_source, m));
+    }
+    CompileMslWithMetalToolchain(vs.msl_source, "l11_generic_vs");
+    const macky::TranslatedShader ps = Translate(GenericVaryingPs(), "generic ps");
+    assert(ps.success);
+    assert(Has(ps.msl_source, "float4 normal0;") && Has(ps.msl_source, "float4 tangent0;") && Has(ps.msl_source, "float4 normal1;"));
+    assert(Has(ps.msl_source, "const float4 v0 = in.normal0;"));
+    assert(Has(ps.msl_source, "const float4 v2 = in.normal1;"));
+    CompileMslWithMetalToolchain(ps.msl_source, "l11_generic_ps");
+
+    // Still rejected: a usage with no varying (D3DDECLUSAGE_POSITIONT as a vs_3_0 output).
+    const std::vector<uint32_t> bad = {0xFFFE0300u, Ins(31, 2), Usage(9), Dst(kOut, 1), Ins(1, 2), Dst(kOut, 1), Src(kConst, 0), kEnd};
+    assert(!macky::D3D9ShaderTranslator().TranslateBytecode(bad.data(), bad.size(), "macky_main").success);
+
+    // vs_1_1 oPts -> [[point_size]]; without oPts the member is absent.
+    const std::vector<uint32_t> pts = {
+        0xFFFE0101u,
+        31, Usage(0), Dst(kInput, 0),
+        1, Dst(kRastOut, 0), Src(kInput, 0),                // mov oPos, v0
+        1, Dst(kRastOut, 2, 0x1), Src(kConst, 0),           // mov oPts.x, c0
+        kEnd};
+    const macky::TranslatedShader tp = Translate(pts, "oPts");
+    assert(tp.success);
+    assert(Has(tp.msl_source, "float point_size [[point_size]];"));
+    assert(Has(tp.msl_source, "out.point_size = clamp(oPts.x, 1.0f, 64.0f);"));
+    CompileMslWithMetalToolchain(tp.msl_source, "l11_opts_vs");
+    const std::vector<uint32_t> nopts = {0xFFFE0101u, 31, Usage(0), Dst(kInput, 0), 1, Dst(kRastOut, 0), Src(kInput, 0), kEnd};
+    const macky::TranslatedShader tn = Translate(nopts, "no oPts");
+    assert(tn.success && !Has(tn.msl_source, "[[point_size]]"));
+    std::cout << "[test_shader_translator] vs_3_0 / ps_3_0 generic varyings and [[point_size]] compile.\n";
+}
+
 struct ShaderBanks {
     std::vector<float> vs = std::vector<float>(256 * 4, 0.0f);
     std::vector<float> ps = std::vector<float>(224 * 4, 0.0f);
@@ -904,7 +1213,7 @@ void TestGpuUnsupportedShader(MetalBackend& gpu) {
     const std::vector<uint32_t> ps = {
         0xFFFF0101u,
         66, Dst(kTex, 0),                     // tex t0
-        67, Dst(kTex, 1), Src(kTex, 0),       // texbem t1, t0 (bump environment map: not translated)
+        69, Dst(kTex, 1), Src(kTex, 0),       // texreg2ar t1, t0 (not translated)
         1, Dst(kTemp, 0), Src(kTex, 1),
         kEnd};
     const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateBytecode(ps.data(), ps.size(), "macky_main");
@@ -1192,6 +1501,37 @@ void TestGpuShaderCache(const std::string& metallib) {
     std::cout << "[gpu] shader cache: miss / hit / damaged / disabled passed\n";
 }
 
+// Lote 11-A on the GPU: predication + subroutines give the expected colour, and a vs_3_0 /
+// ps_3_0 pair linked through generic varyings (normal0, normal1, tangent0, point_size) draws.
+void TestGpuPredicationAndCalls(MetalBackend& gpu) {
+    ShaderBanks k;
+    k.SetPs(0, 0.1f, 0.2f, 0.3f, 1.0f);
+    k.SetPs(1, 0.1f, 0.1f, 0.1f, 0.0f);
+    k.SetPs(2, 2.0f, 2.0f, 2.0f, 1.0f);
+    k.SetPs(3, 1.0f, 0.0f, 1.0f, 0.0f);
+    k.SetPs(4, 0.5f, 0.5f, 0.5f, 0.5f);
+    k.SetPs(5, 0.0f, 0.0f, 0.0f, 0.0f);
+    k.SetPs(6, 0.5f, 0.1f, 0.5f, 0.0f);
+    k.SetPs(7, 0.25f, 0.0f, 0.0f, 0.0f);
+    k.SetPs(8, 0.1f, 0.4f, 0.0f, 0.0f);
+    k.ps_b[0] = 1;
+    k.ps_i[0][0] = 4;
+    // r0 = c0 + c1 (l0) = (.2,.3,.4,1); * c2 (l1, b0) = (.4,.6,.8,1); p0 = c3 > c4 = (T,F,T,F);
+    // (p0) r0 = c5 -> (0,.6,0,1); (!p0) += c6 -> (0,.7,0,1); if p0.x: x += .25; if !p0.y: z += .25;
+    // rep: x += .1 until x >= .4 (breakp) -> (.45, .7, .25, 1).
+    const uint32_t got = DrawUniform(gpu, PassthroughVs(), l11::PredicateAndCallPs(), k, "predication + call / callnz");
+    ExpectPixel(got, 0xFF73B340u, "predication + call / callnz");
+}
+
+void TestGpuGenericVaryings(MetalBackend& gpu) {
+    ShaderBanks k;
+    k.SetVs(0, 0.25f, 0.5f, 0.75f, 1.0f); // normal0
+    k.SetVs(1, 0.0f, 0.0f, 0.0f, 0.0f);   // tangent0, normal1, ...
+    k.SetVs(2, 4.0f, 0.0f, 0.0f, 0.0f);   // psize
+    const uint32_t got = DrawUniform(gpu, GenericVaryingVs(), GenericVaryingPs(), k, "vs_3_0 -> ps_3_0 generic varyings");
+    ExpectPixel(got, 0xFF4080BFu, "vs_3_0 -> ps_3_0 generic varyings");
+}
+
 void TestGpuFixedFunction(const char* argv0) {
     const std::string metallib = (fs::absolute(argv0).parent_path() / "macky_basic.metallib").string();
     MetalBackend gpu;
@@ -1212,6 +1552,8 @@ void TestGpuFixedFunction(const char* argv0) {
     TestGpuShaderModel3(gpu);
     TestGpuUnsupportedShader(gpu);
     TestGpuD3D9MathEdgeCases(gpu);
+    TestGpuPredicationAndCalls(gpu);
+    TestGpuGenericVaryings(gpu);
     gpu.Flush();
     TestGpuShaderCache(metallib);
 }
@@ -1225,6 +1567,10 @@ int main(int argc, char** argv) {
     TestCubeAndVolumeSamplers();
     TestVertexAndIndexBuffers();
     TestMrtPixelShaderAndVsClip();
+    TestPredication();
+    TestSubroutines();
+    TestBumpMapping();
+    TestGenericVaryingsAndPointSize();
     TestGpuFixedFunction(argc > 0 ? argv[0] : "test_shader_translator");
     std::cout << "[test_shader_translator] D3D9 ASM -> Metal (.air), buffers, GPU fixed function & programmable shaders passed.\n";
     return 0;
