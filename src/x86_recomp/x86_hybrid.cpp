@@ -516,6 +516,7 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     // VirtualAlloc(NULL) before the main menu; serving it from the bump heap alone (upper half)
     // returned NULL at 0x1ed3b8d and 0x41891a wrote to NULL+0xC. The lower half is free too.
     valloc_live_.clear();
+    live_hit_.store(0, std::memory_order_relaxed);
     valloc_free_.clear();
     if (heap_cursor_ > image_end_aligned) VirtualFreeInsert(image_end_aligned, heap_cursor_ - image_end_aligned);
 
@@ -700,6 +701,11 @@ bool X86HybridExecutor::IsGuestRangeMapped(uint32_t va, size_t size) const {
     const uint64_t main_lo = std::max<uint64_t>(guest_base_, kNullGuardEnd);
     if (va >= main_lo && end <= static_cast<uint64_t>(guest_base_) + main_size_) return true;
     if (teb_committed_ && va >= kTebBase && end <= static_cast<uint64_t>(kTebBase) + kTebSize) return true;
+    // Last live reservation that answered (see live_hit_): O(1) for runs of accesses in one region.
+    {
+        const uint64_t hit = live_hit_.load(std::memory_order_relaxed);
+        if (hit && va >= static_cast<uint32_t>(hit) && end <= (hit & 0xFFFFFFFFu) + (hit >> 32)) return true;
+    }
     // Arena reservations (committed while live). Adjacent ones may be crossed by one access.
     if (!valloc_arenas_.empty() && InVallocArena(va, std::max<uint64_t>(end, va + 1u))) {
         uint64_t p = va;
@@ -711,7 +717,15 @@ bool X86HybridExecutor::IsGuestRangeMapped(uint32_t va, size_t size) const {
             if (r_hi <= p) break;
             p = r_hi;
         } while (p < end);
-        if (p > va && p >= end) return true;
+        if (p > va && p >= end) {
+            auto one = valloc_live_.upper_bound(va);
+            if (one != valloc_live_.begin()) {
+                --one;
+                if (static_cast<uint64_t>(one->first) + one->second >= end) // one entry covers it: cache it
+                    live_hit_.store(static_cast<uint64_t>(one->first) | (static_cast<uint64_t>(one->second) << 32), std::memory_order_relaxed);
+            }
+            return true;
+        }
     }
     for (const auto& reg : dynamic_regions_) {
         if (va >= reg.base && end <= static_cast<uint64_t>(reg.base) + reg.size) return true;
@@ -888,6 +902,7 @@ bool X86HybridExecutor::VirtualReleaseRegion(uint32_t base) {
     if (it == valloc_live_.end()) return false;
     const uint32_t size = it->second;
     valloc_live_.erase(it);
+    live_hit_.store(0, std::memory_order_relaxed);
     // Drop the host pages (RAM back, contents gone): zero when reused. base and size are 64 KB
     // multiples, so whole 16 KB host pages. The main window stays committed; an arena range
     // stays PROT_NONE (lifted code faults on it, as on Windows) until handed out again.
@@ -2202,7 +2217,23 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     }
     // A nested run starts where lifted code handed over (s.interp, an import's return): the
     // previous interpreted EIP of this thread did not jump here, so it is no arrival either.
-    if (nested && !coverage.dir.empty()) coverage.prev_eip[CurrentThreadId()] = cpu.eip;
+    if (nested && !coverage.dir.empty()) {
+        coverage.prev_eip[CurrentThreadId()] = cpu.eip;
+        // ...but when lifted code CALLed this address (a function the module does not have: return
+        // address on top of the stack, a `call rel32` to exactly this address right before it;
+        // indirect ones are left to the lifter's vtable rule) that arrival is real and native
+        // code never logs it: without it a vtable method called only from native code never
+        // becomes a root (Sims2EP9 0x920380: 0.57 M handoffs per run).
+        uint32_t ret = 0;
+        if (cpu.eip - coverage.base < coverage.size && ReadGuestU32(cpu.regs[4], ret)) {
+            uint8_t b[8]{};
+            if (ReadGuestBytes(ret - 5u, b, 5) && b[0] == 0xE8) {
+                int32_t rel = 0;
+                std::memcpy(&rel, b + 1, 4);
+                if (ret + static_cast<uint32_t>(rel) == cpu.eip) coverage.edges.insert({1, ret - 5u, cpu.eip});
+            }
+        }
+    }
 
     for (uint64_t step = first_step; step < max_steps; ++step) {
         if (nested && (cpu.eip & 0xFFFF0000u) == kNativeReturnBase) {
