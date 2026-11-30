@@ -79,6 +79,10 @@ public:
     std::vector<uint32_t> IndirectTargets(uint32_t site_va) const;
     /** Targets of call + icall edges: functions the game entered. */
     std::set<uint32_t> CalledFunctions() const;
+    /** Some RET arrived at va (a call's return site, or the target of a push/ret jump). */
+    bool IsReturnArrival(uint32_t va) const { return ret_arrivals_.count(va) != 0; }
+    /** Where the RET at site_va went, sorted. */
+    std::vector<uint32_t> ReturnTargets(uint32_t site_va) const;
 
 private:
     void IndexEdges();
@@ -88,6 +92,8 @@ private:
     std::vector<uint8_t> bits_;
     std::vector<CoverageEdge> edges_;               // sorted, unique
     std::multimap<uint32_t, uint32_t> indirect_;    // site -> target (icall + ijmp)
+    std::set<uint32_t> ret_arrivals_;               // to_va of every ret edge
+    std::multimap<uint32_t, uint32_t> ret_from_;    // ret site -> target
     uint32_t skipped_edge_lines_ = 0;
 };
 
@@ -160,6 +166,13 @@ struct LiftOptions {
      * game decrypts or virtualizes at run time (.securom, Stext...) in the interpreter.
      */
     std::vector<std::pair<uint32_t, uint32_t>> lift_ranges;
+    /**
+     * Code lifted from these [begin, end) ranges is compared with guest memory every time its
+     * function is entered: the bytes the lifter read from the exe, against what the game would
+     * execute now. On any difference that call runs in the interpreter instead. For sections
+     * whose code the exe ships in clear but could rewrite at run time (.securom).
+     */
+    std::vector<std::pair<uint32_t, uint32_t>> verify_ranges;
     size_t max_functions = 200000;
     size_t max_instructions_per_function = 200000;
 };
@@ -174,6 +187,9 @@ struct LiftResult {
     uint32_t basic_blocks_discovered = 0;
     uint32_t fallback_stubs = 0;
     uint32_t indirect_dispatch_sites = 0;
+    uint32_t push_transfers = 0;     // push/ret and push/jmp sequences lifted as calls or jumps
+    uint32_t call_like_returns = 0;  // RETs into the next instruction (computed calls)
+    uint32_t verified_functions = 0; // functions with code in LiftOptions::verify_ranges
     std::map<std::string, uint32_t> unsupported_opcodes;
 };
 

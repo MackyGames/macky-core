@@ -1739,10 +1739,12 @@ void TestReturnAddressIsNotARoot(const fs::path& dir) {
         return std::make_pair(mod.entries, exec.RunFromEntry(200000));
     };
 
-    // The old map: R is a root and the run dies exactly like Sims 2 did.
+    // The old map: R is a root. Sims 2 died here ("Guest returned past a lifted native frame");
+    // the runtime now survives it (R entered by a RET: frames left without returning through them
+    // end at the innermost native call, LiftedAbandon), but R must still not be a root.
     const auto [bad_entries, bad] = run_module(bogus_roots, "false_root");
     assert(std::find(bad_entries.begin(), bad_entries.end(), kR) != bad_entries.end());
-    assert(bad.error.find("Guest returned past a lifted native frame") != std::string::npos);
+    assert(bad.halted_cleanly && bad.error.empty() && bad.final_cpu.regs[0] == 5u);
 
     // The cleanup drops both impossible calls (the ret edge stays: it is a real arrival).
     assert(cov.DropImpossibleCalls(pe) == 2);
@@ -1756,6 +1758,249 @@ void TestReturnAddressIsNotARoot(const fs::path& dir) {
     if (!good.error.empty()) std::cerr << "[test_x86_recomp] run failed: " << good.error << "\n";
     assert(good.halted_cleanly && good.error.empty() && good.final_cpu.regs[0] == 5u);
     std::cout << "[test_x86_recomp] a callee's return address is not a function root (CoverageMap::DropImpossibleCalls) OK\n";
+}
+
+/**
+ * SecuROM's relocated functions disguise calls and jumps (Sims2EP9.exe 0x1ec715d, 0x40fbb0,
+ * 0x1ecbb81, 0x44ace0). Each form below is lifted as a native call or jump and runs bit-exact
+ * against the interpreter with no s.interp at all:
+ *   push R1; push F; ret; <junk>; R1:    call F returning to R1, F left in the dead slot
+ *   push R2; jmp G                       call G returning to R2
+ *   push R3; jmp [ptr]                   indirect call through a pointer, returning to R3
+ *   push L; ret                          jmp L
+ *   push X; push X; ret / X: push eax; mov eax, K; xchg eax, [esp]; add [esp+4], d; ret
+ *                                        computed call of K returning right after that RET
+ *   push 9; push 7; push R4; jmp [IAT]   import returning to R4
+ */
+void TestDifferentialPushTransfers(const fs::path& dir) {
+    constexpr uint32_t kF = 0x00401100u, kG = 0x00401110u, kH = 0x00401120u, kK = 0x00401130u, kPtr = 0x00401200u;
+    Asm a;
+    a.Put({0xBE}); a.U32(kData);                                  // mov esi, kData
+    const uint32_t p1 = a.at, r1 = p1 + 14;
+    a.Put({0x68}); a.U32(r1);                                     // push R1
+    a.Put({0x68}); a.U32(kF);                                     // push F
+    const uint32_t p1_ret = a.at;
+    a.Put({0xC3, 0x82, 0x97, 0xF6});                              // ret; junk (SecuROM pads with garbage)
+    assert(a.at == r1);
+    a.Put({0x89, 0x06});                                          // R1: mov [esi], eax
+    const uint32_t r2 = a.at + 10;
+    a.Put({0x68}); a.U32(r2);                                     // push R2
+    a.Put({0xE9}); a.U32(kG - (a.at + 4));                        // jmp G
+    assert(a.at == r2);
+    a.Put({0x89, 0x46, 0x04});                                    // R2: mov [esi+4], eax
+    const uint32_t r3 = a.at + 11, p3_jmp = a.at + 5;
+    a.Put({0x68}); a.U32(r3);                                     // push R3
+    a.Put({0xFF, 0x25}); a.U32(kPtr);                             // jmp [ptr] (ptr = H)
+    assert(a.at == r3);
+    a.Put({0x89, 0x46, 0x08});                                    // R3: mov [esi+8], eax
+    const uint32_t l = a.at + 7;
+    a.Put({0x68}); a.U32(l);                                      // push L
+    a.Put({0xC3, 0xCC});                                          // ret; junk
+    assert(a.at == l);
+    a.Put({0x83, 0xC0, 0x01, 0x89, 0x46, 0x0C});                  // L: add eax, 1; mov [esi+12], eax
+    const uint32_t x = a.at + 11;
+    a.Put({0x68}); a.U32(x);                                      // push X
+    a.Put({0x68}); a.U32(x);                                      // push X
+    a.Put({0xC3});                                                // ret (== jmp X, X stays pushed)
+    assert(a.at == x);
+    a.Put({0x50});                                                // X: push eax
+    a.Put({0xB8}); a.U32(kK);                                     //    mov eax, K
+    a.Put({0x87, 0x04, 0x24});                                    //    xchg eax, [esp]
+    const uint32_t y = x + 15;
+    a.Put({0x83, 0x44, 0x24, 0x04, int(y - x)});                  //    add dword [esp+4], Y-X
+    const uint32_t x_ret = a.at;
+    a.Put({0xC3});                                                //    ret (to K, returning to Y)
+    assert(a.at == y);
+    a.Put({0x89, 0x46, 0x10});                                    // Y: mov [esi+16], eax
+    const uint32_t r4 = a.at + 15;
+    a.Put({0x6A, 0x09, 0x6A, 0x07});                              // push 9; push 7
+    a.Put({0x68}); a.U32(r4);                                     // push R4
+    a.Put({0xFF, 0x25}); a.U32(kIat);                             // jmp [MackyMix]
+    assert(a.at == r4);
+    a.Put({0x89, 0x46, 0x14});                                    // R4: mov [esi+20], eax
+    const uint32_t entry_end = a.at + 1;
+    a.Put({0xC3});
+    a.Org(kF); a.Put({0xB8}); a.U32(0x11u); a.Put({0xC3});        // F: mov eax, 0x11; ret
+    a.Org(kG); a.Put({0xB8}); a.U32(0x22u); a.Put({0xC3});        // G
+    a.Org(kH); a.Put({0xB8}); a.U32(0x33u); a.Put({0xC3});        // H
+    a.Org(kK); a.Put({0xB8}); a.U32(77u); a.Put({0xC3});          // K
+    a.Org(kPtr); a.U32(kH);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"MackyMix"})));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, entry_end);
+    for (uint32_t f : {kF, kG, kH, kK}) MarkRange(cov, f, f + 6);
+    char edges[512];
+    std::snprintf(edges, sizeof(edges), "ret %x %x\nret %x %x\nret %x %x\nret %x %x\nijmp %x %x\nret %x %x\nret %x %x\n",
+                  p1_ret, kF, kF + 5, r1, kG + 5, r2, kH + 5, r3, p3_jmp, kH, x_ret, kK, kK + 5, y);
+    assert(cov.ParseEdges(edges));
+    assert(cov.IsReturnArrival(r1) && cov.IsReturnArrival(y) && !cov.IsReturnArrival(r4));
+    assert((cov.ReturnTargets(x_ret) == std::vector<uint32_t>{kK}));
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "push_transfers", opts, entries);
+    assert(lifted.fallback_stubs == 0);
+    assert(lifted.push_transfers == 6); // P1, push/jmp, push/jmp [ptr], push L; ret, push X; ret, push/jmp [IAT]
+    assert(lifted.call_like_returns == 1);
+    assert((entries == std::vector<uint32_t>{kText, kF, kG, kH, kK}));
+    LiftedCall call = LoadLiftedModule(dir, "push_transfers", lifted.cpp_source);
+    assert(call);
+    auto setup = [&](macky::X86HybridExecutor& exec) {
+        exec.RegisterImportHandler("MackyMix", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            uint32_t p = 0, q = 0;
+            if (!ex.Pop32(cpu, p) || !ex.Pop32(cpu, q)) return false; // stdcall
+            cpu.regs[0] = p * 10u + q;
+            return true;
+        });
+    };
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x20u, setup);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x20u, setup);
+    const uint32_t expect[] = {0x11u, 0x22u, 0x33u, 0x34u, 77u, 79u};
+    for (size_t i = 0; i < 6; ++i) {
+        uint32_t v = 0;
+        std::memcpy(&v, native.data.data() + 4 * i, 4);
+        assert(v == expect[i]);
+    }
+    assert(native.stats.native_calls == 1 && native.stats.interp_handoffs == 0 && native.stats.import_calls == 1);
+    AssertSameState(interp, native, "push/ret and push/jmp transfers");
+    std::cout << "[test_x86_recomp] push/ret, push/jmp and computed-RET calls lifted natively, dead slots included OK\n";
+}
+
+/**
+ * LiftOptions::verify_ranges: V (a relocated function) compares guest memory with the bytes it
+ * was lifted from on every entry. Patched before the run, it executes in the interpreter, with the
+ * patched code. W uses pushfd/popfd (SecuROM's VM stubs), so it is never lifted, and a callee
+ * outside its range is not walked into V's body either.
+ */
+void TestVerifiedRanges(const fs::path& dir) {
+    constexpr uint32_t kV = 0x00401100u, kW = 0x00401140u, kRange = 0x00401100u, kRangeEnd = 0x00401180u;
+    Asm a;
+    a.Call(kV);                                         // call V
+    a.Put({0xA3}); a.U32(kData);                        // mov [kData], eax
+    a.Call(kW);                                         // call W
+    a.Put({0xA3}); a.U32(kData + 4);                    // mov [kData+4], eax
+    const uint32_t entry_end = a.at + 1;
+    a.Put({0xC3});
+    a.Org(kV);
+    a.Put({0xB8}); a.U32(0x1234u);                      // V: mov eax, 0x1234
+    a.Put({0x83, 0xC0, 0x05, 0xC3});                    //    add eax, 5; ret
+    a.Org(kW);
+    a.Put({0x9C, 0xB8}); a.U32(0x99u);                  // W: pushfd; mov eax, 0x99
+    a.Put({0x9D, 0xC3});                                //    popfd; ret
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, entry_end);
+    MarkRange(cov, kV, kV + 9);
+    MarkRange(cov, kW, kW + 9);
+    assert(cov.ParseEdges("call 401000 401100\ncall 40100a 401140\n"));
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    opts.verify_ranges = {{kRange, kRangeEnd}};
+    macky::X86StaticLifter lifter;
+    const macky::X86ProgramCfg cfg = lifter.BuildCfg(pe, {kText}, opts);
+    assert(cfg.success && cfg.functions.count(kW));
+    assert(cfg.functions.at(kW).blocks.at(kW).end == macky::X86BlockEnd::Fallback); // VM-like: interpreter only
+    assert(cfg.functions.at(kV).blocks.at(kV).end != macky::X86BlockEnd::Fallback);
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "verified", opts, entries);
+    assert(lifted.verified_functions == 1); // V (W has no lifted code left)
+    assert(lifted.cpp_source.find("code_matches(mem, kCodeRuns_0x00401100") != std::string::npos);
+    LiftedCall call = LoadLiftedModule(dir, "verified", lifted.cpp_source);
+    assert(call);
+    entries.erase(std::remove(entries.begin(), entries.end(), kW), entries.end()); // as LiftModule exports them
+
+    // Unchanged bytes: V runs natively.
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x10u);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x10u);
+    uint32_t v = 0, w = 0;
+    std::memcpy(&v, native.data.data(), 4);
+    std::memcpy(&w, native.data.data() + 4, 4);
+    assert(v == 0x1239u && w == 0x99u);
+    assert(native.stats.interp_handoffs == 1); // W only
+    AssertSameState(interp, native, "verified, unchanged");
+
+    // The game rewrote V's immediate: the lifted copy must not run.
+    auto patch = [&](macky::X86HybridExecutor& exec) {
+        const uint32_t imm = 0x00ABCDEFu;
+        assert(exec.WriteGuestBytes(kV + 1, &imm, 4));
+    };
+    const HybridRun interp_p = RunHybrid(pe, nullptr, {}, 0x10u, patch);
+    const HybridRun native_p = RunHybrid(pe, call, entries, 0x10u, patch);
+    std::memcpy(&v, native_p.data.data(), 4);
+    assert(v == 0x00ABCDF4u);
+    assert(native_p.stats.interp_handoffs == 2); // V (bytes differ) and W
+    AssertSameState(interp_p, native_p, "verified, patched");
+    std::cout << "[test_x86_recomp] verify_ranges: lifted code checks its bytes on entry, VM-like code stays interpreted OK\n";
+}
+
+/**
+ * The interpreter enters lifted code it reached by a jump, and SecuROM's VM leaves frames
+ * without returning through them. A: `push 0x1234; jmp F` puts data where F's return address
+ * would be; F hands its tail to the interpreter, which must read 0x1234 there, not a sentinel.
+ * B: `push R; push T; ret` calls T (interpreted), which drops R and returns straight to main;
+ * the interpreter finishes main, and the dropped host frames leave R back in its dead slot.
+ */
+void TestFramesWithoutReturnAddress(const fs::path& dir) {
+    constexpr uint32_t kF = 0x00401100u, kA = 0x00401140u, kT = 0x00401180u, kR = 0x004011A0u;
+    Asm a;
+    a.Call(kA);                                         // call A
+    a.Put({0xA3}); a.U32(kData + 4);                    // mov [kData+4], eax
+    a.Put({0x68}); a.U32(0x1234u);                      // push 0x1234
+    a.Put({0xE9}); a.U32(kF - (a.at + 4));              // jmp F (tail call with data on top)
+    const uint32_t entry_end = a.at;
+    a.Org(kF);
+    a.Put({0x90});                                      // F: nop
+    const uint32_t f_tail = a.at;
+    a.Put({0x8B, 0x04, 0x24});                          //    mov eax, [esp]   (never ran per coverage)
+    a.Put({0xA3}); a.U32(kData);                        //    mov [kData], eax
+    a.Put({0x59, 0xC3});                                //    pop ecx; ret
+    a.Org(kA);
+    a.Put({0x68}); a.U32(kR);                           // A: push R
+    a.Put({0x68}); a.U32(kT);                           //    push T
+    const uint32_t a_ret = a.at;
+    a.Put({0xC3});                                      //    ret
+    a.Org(kT);
+    a.Put({0x83, 0xC4, 0x04});                          // T: add esp, 4 (drops R)
+    a.Put({0xB8}); a.U32(0x55u);                        //    mov eax, 0x55
+    a.Put({0xC3});                                      //    ret (to main, past A)
+    a.Org(kR);
+    a.Put({0xB8}); a.U32(0x66u); a.Put({0xC3});         // R: mov eax, 0x66; ret (not reached here)
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, entry_end);
+    MarkRange(cov, kF, f_tail);
+    MarkRange(cov, kA, kA + 11);
+    MarkRange(cov, kR, kR + 6);
+    char edges[160];
+    std::snprintf(edges, sizeof(edges), "call 401000 %x\nret %x %x\nret %x %x\n", kA, a_ret, kT, kR + 5, kR); // R seen on another run
+    assert(cov.ParseEdges(edges));
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    opts.extra_roots = {kF};
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "no_return_slot", opts, entries);
+    assert(lifted.push_transfers == 1);
+    LiftedCall call = LoadLiftedModule(dir, "no_return_slot", lifted.cpp_source);
+    assert(call);
+    entries.erase(std::remove(entries.begin(), entries.end(), kT), entries.end()); // T's entry never ran: a stub
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x20u);
+    const HybridRun native = RunHybrid(pe, call, entries, 0x20u);
+    uint32_t got = 0, from_t = 0;
+    std::memcpy(&got, native.data.data(), 4);
+    std::memcpy(&from_t, native.data.data() + 4, 4);
+    assert(got == 0x1234u && from_t == 0x55u);
+    assert(native.stats.interp_handoffs == 2); // T, F's tail
+    AssertSameState(interp, native, "frames without a return address");
+    std::cout << "[test_x86_recomp] s.interp over data slots and frames left without RET (SecuROM VM) OK\n";
 }
 
 int main() {
@@ -1860,6 +2105,9 @@ int main() {
     TestHybridEndToEnd(temp_dir);
     TestChunkedModule(temp_dir);
     TestReturnAddressIsNotARoot(temp_dir);
+    TestDifferentialPushTransfers(temp_dir);
+    TestVerifiedRanges(temp_dir);
+    TestFramesWithoutReturnAddress(temp_dir);
     TestDifferentialNative(temp_dir);
     TestDifferentialRegisterCache(temp_dir);
     TestDifferentialMmxSseConversions(temp_dir);

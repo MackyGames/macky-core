@@ -2,10 +2,15 @@
 //
 //   macky_recomp <pe32.exe> --coverage <dir> --out <module.dylib>
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
+//                [--lift-section NAME]...
 //
 // Lifts the functions the game really entered (MACKY_COVERAGE call/icall targets) that start in
 // .text, and only code inside .text: sections decrypted or virtualized at run time (.securom,
-// Stext...) stay in the interpreter. Every import goes through s.import_call, so the module
+// Stext...) stay in the interpreter. --lift-section adds an executable section whose code the
+// exe ships in clear (SecuROM's relocated functions in .securom): the functions the game entered
+// there (call targets, and indirect-jump targets reached from outside it) are lifted too, and
+// every one of them checks on entry that guest memory still holds the bytes it was lifted from;
+// if not, that call is interpreted. Functions that look like SecuROM's VM stay interpreted. Every import goes through s.import_call, so the module
 // shares the executor's shims and handles. The lifted C++ is split into chunks compiled in
 // parallel (clang++ -O2) and linked into one .dylib. Generated sources and objects live in the
 // work dir (default <out>.work); an unchanged chunk is not recompiled. Nothing here is a game
@@ -25,6 +30,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -36,7 +42,8 @@ namespace {
 
 void Usage() {
     std::cerr << "Usage: macky_recomp <pe32.exe> --coverage <coverage_dir> --out <output.dylib>\n"
-                 "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n";
+                 "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
+                 "                    [--lift-section NAME]...\n";
 }
 
 std::string Quote(const std::string& s) { // POSIX shell single quotes
@@ -78,6 +85,7 @@ std::string Hex(uint32_t v) {
 
 int main(int argc, char** argv) {
     std::string exe, coverage_dir, out, work_dir;
+    std::vector<std::string> extra_sections;
     size_t max_funcs = 0, chunk_funcs = 250;
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     for (int i = 1; i < argc; ++i) {
@@ -91,6 +99,7 @@ int main(int argc, char** argv) {
         if (a == "--coverage") { if (!value(coverage_dir)) return Usage(), 1; }
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
+        else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
         else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
         else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
         else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
@@ -132,6 +141,34 @@ int main(int argc, char** argv) {
     }
     const size_t covered_in_text = roots.size();
     if (max_funcs > 0 && roots.size() > max_funcs) roots.resize(max_funcs);
+
+    // Extra sections (verified on every entry): functions entered by call, icall or ijmp.
+    std::vector<std::pair<uint32_t, uint32_t>> extra_ranges;
+    size_t extra_roots = 0;
+    for (const std::string& name : extra_sections) {
+        const macky::PeSection* sec = pe.FindSectionByName(name);
+        if (!sec || sec->raw_size == 0 || !(sec->characteristics & 0x20000020u)) {
+            std::cerr << "[macky_recomp] --lift-section " << name << ": no executable section with file data\n";
+            return 1;
+        }
+        const uint32_t b = pe.ImageBase() + sec->virtual_address;
+        const uint32_t e = b + std::min(sec->raw_size, sec->virtual_size ? sec->virtual_size : sec->raw_size);
+        extra_ranges.push_back({b, e});
+        // Only entries with a return address on top of the stack: CALL targets, and indirect-jump
+        // targets reached from outside the section (.text thunks `jmp [ptr]`). Jumps inside it
+        // chain SecuROM's VM handlers, which are not functions.
+        std::set<uint32_t> entered;
+        for (const auto& edge : coverage.Edges()) {
+            const bool from_outside = edge.from_va < b || edge.from_va >= e;
+            if (edge.kind == macky::CoverageEdgeKind::Call || edge.kind == macky::CoverageEdgeKind::IndirectCall ||
+                (edge.kind == macky::CoverageEdgeKind::IndirectJump && from_outside)) {
+                if (edge.to_va >= b && edge.to_va < e && coverage.IsExecuted(edge.to_va)) entered.insert(edge.to_va);
+            }
+        }
+        roots.insert(roots.end(), entered.begin(), entered.end());
+        extra_roots += entered.size();
+        std::cout << "  --lift-section " << name << " " << Hex(b) << ".." << Hex(e) << ": " << entered.size() << " roots\n";
+    }
     if (roots.empty()) {
         std::cerr << "[macky_recomp] no covered function starts in .text (" << Hex(text_begin) << ".." << Hex(text_end) << ")\n";
         return 1;
@@ -146,6 +183,8 @@ int main(int argc, char** argv) {
     opts.seed_from_coverage = false; // roots chosen above
     opts.native_import_bindings = false;
     opts.lift_ranges = {{text_begin, text_end}};
+    opts.lift_ranges.insert(opts.lift_ranges.end(), extra_ranges.begin(), extra_ranges.end());
+    opts.verify_ranges = extra_ranges;
     macky::X86StaticLifter lifter;
     const auto t_lift = std::chrono::steady_clock::now();
     macky::LiftedModuleSources mod = lifter.LiftModule(pe, roots, opts, chunk_funcs);
@@ -174,7 +213,10 @@ int main(int argc, char** argv) {
               << stubs[macky::X86FallbackReason::Unsupported] << ", interpreter-only "
               << stubs[macky::X86FallbackReason::InterpreterOnly] << ", outside .text "
               << stubs[macky::X86FallbackReason::OutsideImage] << " | imports via s.import_call: "
-              << mod.stats.wrapped_calls_resolved << " | indirect dispatch sites: " << mod.stats.indirect_dispatch_sites << "\n";
+              << mod.stats.wrapped_calls_resolved << " | indirect dispatch sites: " << mod.stats.indirect_dispatch_sites << "\n"
+              << "  push/ret + push/jmp transfers: " << mod.stats.push_transfers << " | call-like RETs: "
+              << mod.stats.call_like_returns << " | verified functions: " << mod.stats.verified_functions
+              << " (" << extra_roots << " roots outside .text)\n";
     if (!mod.stats.unsupported_opcodes.empty()) {
         std::vector<std::pair<uint32_t, std::string>> ranked;
         for (const auto& [op, n] : mod.stats.unsupported_opcodes) ranked.emplace_back(n, op);

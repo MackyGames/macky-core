@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstring>
@@ -81,6 +82,12 @@ constexpr uint32_t kStackTopOffset = 0x01F00000u;
 constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
 // Return addresses planted while lifted code hands a frame to the interpreter: base + 4 * depth.
 constexpr uint32_t kNativeReturnBase = 0xDEAE0000u;
+// Nested interpreter runs under lifted code beyond which RunLoop no longer enters lifted code,
+// and the host stack it keeps free: each interpreter <-> lifted level costs a few KB of host stack
+// (RunLoop, the hooks, lifted frames), and the main guest thread runs on its caller's stack (a
+// 512 KB std::thread in TheSims2.app). SecuROM's VM-wrapped calls alternate levels at every call.
+constexpr uint32_t kMaxNativeNesting = 256u;
+constexpr uintptr_t kHostStackReserve = 192u * 1024u;
 
 // Leaves a chain of lifted native calls (host stack frames) for the outermost one, which then
 // returns `result` from RunFromEntry, or resumes the interpreter (thread / process exit).
@@ -99,6 +106,18 @@ struct FiberShutdown {};
 // that host frame can never resume. Caught by its CallLifted, which hands `cpu` back to the
 // interpreter loop that made the call.
 struct LiftedAbandon {
+    HybridCpuState cpu;
+    uint64_t step = 0;
+};
+
+// A nested interpreter run reached the sentinel of an outer one (base + 4 * depth, depth lower
+// than its own): guest code left the frames in between without returning through them. SecuROM's
+// VM does it: a relocated function calls it with `push R; push T; ret`, and it unwinds that
+// function's frame and jumps to the real code (Sims2EP9.exe 0x1f2f830 -> 0x15539e0 -> VM 0x24a0000,
+// which resumes at 0x5202c0 one frame up). Every host frame in between (lifted code, inner runs)
+// is dead; the RunNested that planted `sentinel` catches it and ends as if its RET had come.
+struct OuterSentinelReturn {
+    uint32_t sentinel = 0;
     HybridCpuState cpu;
     uint64_t step = 0;
 };
@@ -1260,11 +1279,32 @@ bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCa
     return true;
 }
 
+bool X86HybridExecutor::IsInGuestStack(uint32_t va) {
+    const uint8_t* teb = TebHost();
+    if (!teb) return false;
+    uint32_t base = 0, limit = 0; // TEB.NtTib.StackBase / StackLimit of the running thread
+    std::memcpy(&base, teb + 4, 4);
+    std::memcpy(&limit, teb + 8, 4);
+    return va >= limit && va <= base;
+}
+
+bool X86HybridExecutor::IsReturnAddressSlotValue(uint32_t v) const {
+    if (v == kReturnSentinel || (v & 0xFFFF0000u) == kNativeReturnBase) return true; // ours
+    if (v - kTrampolineBase < kTrampolineSpan) return true;                           // import / guest-call return stubs
+    if (!pe_) return false;
+    const uint32_t rva = v - pe_->ImageBase();
+    for (const auto& sec : pe_->Sections()) {
+        if (!(sec.characteristics & 0x20000020u)) continue; // MEM_EXECUTE | CNT_CODE
+        if (rva >= sec.virtual_address && rva - sec.virtual_address < std::max(sec.virtual_size, sec.raw_size)) return true;
+    }
+    return false;
+}
+
 uint32_t X86HybridExecutor::NextNativeReturnSentinel() const {
     return kNativeReturnBase + 4u * (nested_depth_ + 1u);
 }
 
-uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop) {
+uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop, uint32_t stop_above_esp) {
     if (nested_depth_ >= 0x3FFEu) {
         HybridRunResult r;
         r.error = "Too many nested lifted / interpreter frames";
@@ -1273,11 +1313,23 @@ uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, 
     }
     struct Depth {
         uint32_t& d;
-        explicit Depth(uint32_t& v) : d(v) { ++d; }
-        ~Depth() { --d; }
-    } depth(nested_depth_);
+        uint32_t& stop_esp;
+        const uint32_t saved_stop_esp;
+        Depth(uint32_t& v, uint32_t& se, uint32_t now) : d(v), stop_esp(se), saved_stop_esp(se) { ++d; se = now; }
+        ~Depth() { --d; stop_esp = saved_stop_esp; }
+    } depth(nested_depth_, nested_stop_esp_, stop_above_esp);
     bool stopped = false;
-    HybridRunResult r = RunLoop(cpu, first_step, stop, &stopped);
+    HybridRunResult r;
+    try {
+        r = RunLoop(cpu, first_step, stop, &stopped);
+    } catch (OuterSentinelReturn& o) {
+        if (o.sentinel != stop) throw; // planted further out
+        cpu = o.cpu;
+        stopped = true;
+        r.halted_cleanly = true;
+        r.steps_executed = o.step;
+        ++lifted_stats_.abandoned_frames;
+    }
     if (!stopped) {
         const bool resume = r.error.empty() && !r.halted_cleanly && cpu.eip == kReturnSentinel;
         throw LiftedUnwind{std::move(r), cpu, resume};
@@ -1381,14 +1433,19 @@ void X86HybridExecutor::SwitchHostStack(size_t from, size_t to) {
     std::vector<LiftedFrame> frames;
     frames.swap(lifted_frames_);
     const uint32_t depth = nested_depth_;
+    const uint32_t stop_esp = nested_stop_esp_;
+    const uintptr_t stack_low = host_stack_low_;
     const HybridCpuState* active = active_cpu_;
     const bool seh_watch = seh_watch_lifted_;
     nested_depth_ = 0;
+    nested_stop_esp_ = 0;
     seh_watch_lifted_ = false;
     void* load_sp = target.sp;
     macky_fiber_switch(&fibers_[from].sp, load_sp);
     lifted_frames_.swap(frames);
     nested_depth_ = depth;
+    nested_stop_esp_ = stop_esp;
+    host_stack_low_ = stack_low;
     seh_watch_lifted_ = seh_watch;
     active_cpu_ = active;
     if (from != 0 && fiber_shutdown_) throw FiberShutdown{};
@@ -1401,6 +1458,7 @@ void X86HybridExecutor::FiberEntry(void* p) {
     try {
         HybridCpuState cpu = ex.threads_[self].cpu;
         ex.active_cpu_ = &cpu;
+        ex.host_stack_low_ = reinterpret_cast<uintptr_t>(ex.fibers_[self].stack) + GuestMemory::HostPageSize(); // above the guard page
         // Top-level loop of this thread: it only returns when the whole run ends here (fault,
         // step budget, stop request). Thread exit switches away for good instead.
         HybridRunResult r = ex.RunLoop(cpu, ex.current_step_, 0, nullptr);
@@ -1459,10 +1517,21 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
     SyncFromLifted(s, cpu);
     const uint64_t first = frame.step_base + s.icount;
     // The frame's return address is swapped for a sentinel: the RET that pops it (or a copy of
-    // it, as _EH_prolog3 does) ends the nested run, wherever ESP is then.
+    // it, as _EH_prolog3 does) ends the nested run, wherever ESP is then. Only if the slot holds
+    // a return address: the interpreter also enters lifted code it reached by a jump, where
+    // [esp] can be data (Sims2EP9.exe: a saved edi = 2 under SecuROM's VM stub 0x1f042e0),
+    // and a sentinel there would corrupt it.
+    // Without a sentinel the run ends as soon as ESP rises above the slot (the frame is gone) and
+    // lifted code goes on from the EIP the guest reached: every native continuation checks EIP
+    // (RetCheck) or returns it to its caller. With one, ESP alone proves
+    // nothing: __SEH_epilog4 pops its return address into ecx and RETs through it later. Frames
+    // the guest leaves for good (SecuROM's VM resuming one frame up) end at the RET of an outer
+    // sentinel (OuterSentinelReturn) or above the innermost native call (LiftedAbandon).
     const uint32_t stop = ex.NextNativeReturnSentinel();
     uint32_t ret = 0;
-    if (!ex.ReadGuestU32(frame_esp, ret) || !ex.WriteGuestU32(frame_esp, stop)) {
+    const bool read_ok = ex.ReadGuestU32(frame_esp, ret);
+    const bool plant = read_ok && ex.IsReturnAddressSlotValue(ret);
+    if (!read_ok || (plant && !ex.WriteGuestU32(frame_esp, stop))) {
         HybridRunResult r;
         std::ostringstream oss;
         oss << "s.interp: frame_esp 0x" << std::hex << frame_esp << " outside guest memory (eip 0x" << eip << ")";
@@ -1474,10 +1543,17 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
     ++ex.lifted_stats_.interp_handoffs;
     if (Profiler().on) ++Profiler().handoffs[eip];
     ex.lifted_frames_.back().handoff_va = eip;
-    const uint64_t ran = ex.RunNested(cpu, first, stop);
+    uint64_t ran = 0;
+    try {
+        ran = ex.RunNested(cpu, first, stop, plant ? 0u : frame_esp);
+    } catch (...) { // this frame was abandoned (OuterSentinelReturn, LiftedAbandon...): its dead slot gets its value back
+        uint32_t dead = 0;
+        if (plant && ex.ReadGuestU32(frame_esp, dead) && dead == stop) ex.WriteGuestU32(frame_esp, ret);
+        throw;
+    }
     uint32_t slot = 0;
-    if (ex.ReadGuestU32(frame_esp, slot) && slot == stop) ex.WriteGuestU32(frame_esp, ret); // memory as the RET left it
-    cpu.eip = ret;
+    if (plant && ex.ReadGuestU32(frame_esp, slot) && slot == stop) ex.WriteGuestU32(frame_esp, ret); // memory as the RET left it
+    if (plant && cpu.eip == stop) cpu.eip = ret; // the RET popped the sentinel in place of ret
     SyncToLifted(cpu, s);
     s.icount += ran;
 }
@@ -1543,7 +1619,19 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
     if (ex.yield_requested_) ex.ScheduleUnderLifted(cpu, step);
     s.icount += step - now; // the retries and the other threads' work while this one waited
     ex.lifted_frames_.back().handoff_va = 0;
-    const uint64_t ran = cpu.eip != stop ? ex.RunNested(cpu, step, stop) : 0;
+    uint64_t ran = 0;
+    try {
+        ran = cpu.eip != stop ? ex.RunNested(cpu, step, stop) : 0;
+    } catch (...) {
+        // This host frame is being dropped (LiftedAbandon, OuterSentinelReturn): a guest call the
+        // handler started returns to the real return address, not to this frame's sentinel.
+        if (ex.current_thread_idx_ < ex.threads_.size()) {
+            for (auto& gc : ex.threads_[ex.current_thread_idx_].guest_calls) {
+                if (gc.return_va == stop) gc.return_va = ret_va;
+            }
+        }
+        throw;
+    }
     cpu.eip = ret_va;
     SyncToLifted(cpu, s);
     s.icount += ran;
@@ -1590,6 +1678,10 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     recent_idx_ = 0;
     current_step_ = 0;
     active_cpu_ = &cpu;
+    { // the main guest thread runs on this host thread's stack
+        pthread_t self = pthread_self();
+        host_stack_low_ = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(self)) - pthread_get_stacksize_np(self);
+    }
     clock_offset_us_ = 0;
     last_clock_us_ = 0;
     if (const char* ww = std::getenv("MACKY_WATCH_WRITE")) watch_write_va_ = static_cast<uint32_t>(std::strtoul(ww, nullptr, 0));
@@ -1766,13 +1858,25 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 res.steps_executed = step;
                 return res;
             }
+            // An outer run's sentinel: the frames in between were left without a RET.
+            const uint32_t depth = (cpu.eip - kNativeReturnBase) >> 2;
+            if ((cpu.eip & 3u) == 0 && depth >= 1u && depth < nested_depth_) throw OuterSentinelReturn{cpu.eip, cpu, step};
             res.steps_executed = step;
             res.error = "Guest returned past a lifted native frame (longjmp / SEH unwind across lifted code)";
             return res;
         }
-        // After an SEH resume/unwind under lifted code: ESP above the innermost native frame's
-        // return slot means a catch block (or __except) above it took over. Only then is it checked.
-        if (nested && seh_watch_lifted_ && !lifted_frames_.empty() && cpu.regs[4] > lifted_frames_.back().entry_esp) {
+        if (nested && nested_stop_esp_ && cpu.regs[4] > nested_stop_esp_) { // the handed-over frame is gone
+            *stopped = true;
+            res.halted_cleanly = true;
+            res.steps_executed = step;
+            return res;
+        }
+        // ESP above the innermost native frame's return slot: the guest left that frame without
+        // returning through it (an SEH catch block or __except above it took over, SecuROM's VM
+        // resumed further up), so that host frame can never resume. Only ESP values inside this
+        // thread's stack count: the VM also uses ESP as a scratch register (0xffa6943e...).
+        if (nested && !lifted_frames_.empty() && cpu.regs[4] > lifted_frames_.back().entry_esp &&
+            (seh_watch_lifted_ || IsInGuestStack(cpu.regs[4]))) {
             throw LiftedAbandon{cpu, step};
         }
         if ((step & 4095u) == 0 && stop_requested_.load(std::memory_order_relaxed)) {
@@ -1972,7 +2076,11 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         // straight back to the module that gave it (an interpreter stub for a whole function).
         const bool at_handoff = handoff_iteration;
         handoff_iteration = false;
-        if (MaybeLiftedEntry(cpu.eip)) {
+        // Past kMaxNativeNesting interpreter <-> lifted levels this run stays in the interpreter
+        // (always valid): code that chains by jumps instead of calls would otherwise nest host
+        // frames without bound and overflow the host stack.
+        if (nested_depth_ < kMaxNativeNesting && MaybeLiftedEntry(cpu.eip) &&
+            (!host_stack_low_ || reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) - host_stack_low_ > kHostStackReserve)) {
             auto lf = lifted_fns_.find(cpu.eip);
             if (lf != lifted_fns_.end() &&
                 !(at_handoff && !lifted_frames_.empty() && lifted_frames_.back().handoff_va == cpu.eip &&

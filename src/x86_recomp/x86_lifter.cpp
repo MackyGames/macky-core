@@ -167,6 +167,8 @@ void CoverageMap::Reset(uint32_t image_base, uint32_t size_of_image) {
     bits_.assign((static_cast<uint64_t>(size_of_image) + 7u) / 8u, 0);
     edges_.clear();
     indirect_.clear();
+    ret_arrivals_.clear();
+    ret_from_.clear();
     skipped_edge_lines_ = 0;
 }
 
@@ -186,6 +188,9 @@ void CoverageMap::AddEdge(CoverageEdgeKind kind, uint32_t from_va, uint32_t to_v
     edges_.insert(it, e);
     if (kind == CoverageEdgeKind::IndirectCall || kind == CoverageEdgeKind::IndirectJump) {
         indirect_.emplace(from_va, to_va);
+    } else if (kind == CoverageEdgeKind::Return) {
+        ret_arrivals_.insert(to_va);
+        ret_from_.emplace(from_va, to_va);
     }
 }
 
@@ -212,6 +217,15 @@ std::vector<uint32_t> CoverageMap::IndirectTargets(uint32_t site_va) const {
     return out;
 }
 
+std::vector<uint32_t> CoverageMap::ReturnTargets(uint32_t site_va) const {
+    std::vector<uint32_t> out;
+    auto range = ret_from_.equal_range(site_va);
+    for (auto it = range.first; it != range.second; ++it) out.push_back(it->second);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 std::set<uint32_t> CoverageMap::CalledFunctions() const {
     std::set<uint32_t> out;
     for (const auto& e : edges_) {
@@ -222,9 +236,14 @@ std::set<uint32_t> CoverageMap::CalledFunctions() const {
 
 void CoverageMap::IndexEdges() {
     indirect_.clear();
+    ret_arrivals_.clear();
+    ret_from_.clear();
     for (const auto& e : edges_) {
         if (e.kind == CoverageEdgeKind::IndirectCall || e.kind == CoverageEdgeKind::IndirectJump) {
             indirect_.emplace(e.from_va, e.to_va);
+        } else if (e.kind == CoverageEdgeKind::Return) {
+            ret_arrivals_.insert(e.to_va);
+            ret_from_.emplace(e.from_va, e.to_va);
         }
     }
 }
@@ -1038,6 +1057,14 @@ MACKY_LX_INLINE void push32(uint8_t* m, uint32_t& esp, uint32_t v) { esp -= 4u; 
 MACKY_LX_INLINE uint32_t pop32(const uint8_t* m, uint32_t& esp) { const uint32_t v = ld<uint32_t>(m, esp); esp += 4u; return v; }
 MACKY_LX_INLINE void push16(uint8_t* m, uint32_t& esp, uint16_t v) { esp -= 2u; st<uint16_t>(m, esp, v); }
 MACKY_LX_INLINE uint16_t pop16(const uint8_t* m, uint32_t& esp) { const uint16_t v = ld<uint16_t>(m, esp); esp += 2u; return v; }
+// runs = {va, len, ...} (n pairs); bytes = their expected contents back to back.
+MACKY_LX_INLINE bool code_matches(const uint8_t* m, const uint32_t* runs, uint32_t n, const uint8_t* bytes) {
+    for (uint32_t i = 0; i < n; ++i) {
+        if (std::memcmp(m + runs[2 * i], bytes, runs[2 * i + 1]) != 0) return false;
+        bytes += runs[2 * i + 1];
+    }
+    return true;
+}
 } // namespace lx
 } // namespace macky_lifted
 using namespace macky_lifted::lx;
@@ -1185,6 +1212,12 @@ struct Insn {
     std::string import_name; // "DLL!Function"
     std::string native;      // native binding for an import (empty: import hook)
     bool tail = false;       // Jump / CondJump target is another function's entry
+    // Fused push/transfer (FusePushTransfer) and call-like RETs: where control goes back after
+    // the callee returns (0: a plain call, va + len), the instruction whose coverage edges name
+    // the indirect targets (0: va) and the guest instructions beyond the first this one stands for.
+    uint32_t call_ret = 0;
+    uint32_t edge_site = 0;
+    uint32_t extra_steps = 0;
     std::vector<uint32_t> local_targets; // IndirectJump: observed targets inside the function
     std::vector<uint32_t> tail_targets;  // IndirectJump: observed targets that are function entries
     X86FallbackReason fallback = X86FallbackReason::None;
@@ -2240,8 +2273,17 @@ public:
     }
 
     const CoverageMap* Edges() const { return opt_.coverage; }
+    const PeImage& Pe() const { return pe_; }
+
+    bool InVerifyRange(uint32_t va) const {
+        for (const auto& [begin, end] : opt_.verify_ranges) {
+            if (va >= begin && va < end) return true;
+        }
+        return false;
+    }
 
     X86ProgramCfg cfg;
+    uint32_t push_transfers = 0;
     std::map<uint32_t, std::map<uint32_t, Insn>> insns; // function entry -> decoded instructions
 
 private:
@@ -2265,6 +2307,101 @@ private:
 
     bool IsTail(uint32_t target, uint32_t entry) const { return target != entry && known_.count(target) != 0; }
 
+    // va is right after a CALL instruction (a return site): call rel32, or call r/m32 in its
+    // 2, 3, 6 and 7-byte forms.
+    bool FollowsCall(uint32_t va) const {
+        auto at = [&](uint32_t back, uint8_t& b0, uint8_t& b1) {
+            const uint8_t* p = pe_.DataAtVa(va - back, 2);
+            if (!p) return false;
+            b0 = p[0];
+            b1 = p[1];
+            return true;
+        };
+        uint8_t b0 = 0, b1 = 0;
+        if (at(5, b0, b1) && b0 == 0xE8) return true;
+        for (uint32_t back : {2u, 3u, 6u, 7u}) {
+            if (at(back, b0, b1) && b0 == 0xFF && ((b1 >> 3) & 7u) == 2u) return true;
+        }
+        return false;
+    }
+
+    // A return address the game really returned to (always true without coverage edges).
+    bool ReturnedTo(uint32_t va) const {
+        const CoverageMap* c = opt_.coverage;
+        return !c || c->Edges().empty() || c->IsReturnArrival(va);
+    }
+
+    // SecuROM moves functions into .securom and disguises their calls and jumps; Sims2EP9.exe
+    // 0x1ec715d (`push 0x1ec717c; push 0x418ad1; ret`), 0x40fbb0 (`push 0x40fbc0; jmp [0x11d31ac]`),
+    // 0x1ecbba7 (`push 0x1ecbbb1; ret`). `in` is a `push imm32` at va; when it starts one of
+    //   push T; ret              == jmp T, T left in the dead slot below esp
+    //   push R; push T; ret      == call T returning to R, T left in the dead slot
+    //   push R; jmp T | jmp [m]  == call T | [m] returning to R
+    // it becomes one instruction: T runs as a native call and the body goes on at R when T
+    // returns there (any other return address hands the frame to the interpreter, as after a
+    // CALL). Memory, registers, flags (push/jmp/ret change none) and steps match the sequence.
+    // The disguised calls need R to be a return address the game used (coverage).
+    void FusePushTransfer(uint32_t va, Insn& in) {
+        if (in.flow != Flow::Next) return;
+        const uint8_t* p = pe_.DataAtVa(va, 6);
+        if (!p || p[0] != 0x68) return;
+        uint32_t r = 0;
+        std::memcpy(&r, p + 1, 4);
+        const uint32_t n1 = va + 5;
+        if (!InExec(n1) || !Executed(n1)) return;
+        if (p[5] == 0xC3) {
+            in.flow = Flow::Jump;
+            in.target = r;
+            in.len = 6;
+            in.extra_steps = 1;
+            in.code = "write_u32(mem, esp - 4u, " + H(r) + ");";
+            ++push_transfers;
+            return;
+        }
+        auto as_call = [&](CallKind kind, uint32_t len, uint32_t steps) {
+            in.flow = Flow::Call;
+            in.call = kind;
+            in.call_ret = r;
+            in.len = len;
+            in.extra_steps = steps;
+            in.code.clear();
+            ++push_transfers;
+        };
+        Insn j = Decoder(pe_, n1).Run();
+        if (j.fallback == X86FallbackReason::None && j.flow == Flow::ImportJump) {
+            // An import returns from its shim (no guest RET for coverage to see): always to R,
+            // unless the game patched the IAT slot, which s.import_call checks.
+            as_call(CallKind::Import, 5 + j.len, 1);
+            in.iat_va = j.iat_va;
+            in.import_name = j.import_name;
+            in.native.clear(); // the hook pops R like the import's own return address
+            return;
+        }
+        if (!ReturnedTo(r)) return;
+        if (p[5] == 0x68) {
+            const uint8_t* q = pe_.DataAtVa(n1, 6);
+            if (!q || q[5] != 0xC3 || !InExec(n1 + 5) || !Executed(n1 + 5)) return;
+            uint32_t t = 0;
+            std::memcpy(&t, q + 1, 4);
+            if (t == r) return; // push X; push X; ret: a plain push, then `push X; ret` jumps to X
+            as_call(CallKind::Direct, 11, 2);
+            in.target = t;
+            in.code = "write_u32(mem, esp - 8u, " + H(t) + ");"; // the slot RET popped
+            return;
+        }
+        if (j.fallback != X86FallbackReason::None) return;
+        if (j.flow == Flow::Jump && j.target != r) {
+            as_call(CallKind::Direct, 5 + j.len, 1);
+            in.target = j.target;
+        } else if (j.flow == Flow::IndirectJump && p[5] == 0xFF) {
+            const uint8_t* q = pe_.DataAtVa(n1, 2);
+            if (!q || q[1] != 0x25) return; // jmp [disp32] only: its target does not depend on esp
+            as_call(CallKind::Indirect, 5 + j.len, 1);
+            in.target_expr = j.target_expr;
+            in.edge_site = n1;
+        }
+    }
+
     bool Walk(uint32_t entry) {
         X86FunctionCfg fn;
         fn.entry_va = entry;
@@ -2274,11 +2411,28 @@ private:
         std::set<uint32_t> leaders{entry};
         std::deque<uint32_t> work{entry};
         std::set<uint32_t> seen;
+        // Code in verify_ranges is lifted only inside functions that start there (each checks
+        // its own bytes on entry), and only if it looks like compiled code: SecuROM's VM
+        // (0x24a0028: pushad; pushfd; spinlock; handlers chained by indirect jumps) stays in
+        // the interpreter, which also keeps its handlers from being entered as functions.
+        const bool verified_fn = InVerifyRange(entry);
+        bool vm_like = false;
+        std::vector<uint32_t> callees; // verified functions: enqueued once the walk is done (none if vm_like)
+        auto enqueue = [&](uint32_t t) {
+            if (verified_fn) callees.push_back(t);
+            else Enqueue(t);
+        };
 
         while (!work.empty()) {
             const uint32_t va = work.front();
             work.pop_front();
             if (!seen.insert(va).second) continue;
+
+            if (!verified_fn && InVerifyRange(va)) {
+                stubs[va] = X86FallbackReason::InterpreterOnly;
+                leaders.insert(va);
+                continue;
+            }
 
             if (!InExec(va)) {
                 if (!opt_.fallback_on_unsupported) {
@@ -2310,24 +2464,35 @@ private:
                 leaders.insert(va);
                 continue;
             }
+            FusePushTransfer(va, in);
+            if (verified_fn && !vm_like) {
+                const uint8_t* op = pe_.DataAtVa(va, 2);
+                const uint8_t b0 = op ? (op[0] == 0x66 ? op[1] : op[0]) : 0;
+                vm_like = in.flow == Flow::IndirectJump || b0 == 0x60 || b0 == 0x61 || b0 == 0x9C || b0 == 0x9D;
+            }
             const uint32_t next = va + in.len;
             switch (in.flow) {
                 case Flow::Next:
                     work.push_back(next);
                     break;
                 case Flow::Call:
-                    if (in.call == CallKind::Direct && in.target != next) {
+                    if (in.call == CallKind::Direct && (in.target != next || in.call_ret)) {
                         fn.direct_callees.insert(in.target);
-                        Enqueue(in.target);
+                        enqueue(in.target);
                     } else if (in.call == CallKind::Indirect) {
                         fn.indirect_call_sites.insert(va);
                         if (Edges()) {
-                            for (uint32_t t : Edges()->IndirectTargets(va)) {
-                                if (InExec(t)) Enqueue(t);
+                            for (uint32_t t : Edges()->IndirectTargets(in.edge_site ? in.edge_site : va)) {
+                                if (InExec(t)) enqueue(t);
                             }
                         }
                     }
-                    work.push_back(next);
+                    if (!in.call_ret) {
+                        work.push_back(next);
+                    } else if (!IsTail(in.call_ret, entry)) { // a fused push/transfer goes on at R
+                        leaders.insert(in.call_ret);
+                        work.push_back(in.call_ret);
+                    }
                     break;
                 case Flow::Jump:
                 case Flow::CondJump:
@@ -2357,11 +2522,36 @@ private:
                     }
                     break;
                 case Flow::Return:
+                    // SecuROM's computed calls end in a RET whose target was pushed and whose
+                    // return address points right after it (0x1ecbbdb: `xchg eax,[esp];
+                    // add [esp+4],0x2b; ret`, 0x542871): coverage saw a RET arrive there.
+                    if (!in.ret_imm && Edges() && Edges()->IsReturnArrival(next) && InExec(next) && Executed(next)) {
+                        in.call_ret = next;
+                        // What it called: entered with the return address on top, like a CALL. When
+                        // the same RET really returned, its target follows a CALL: never a root.
+                        for (uint32_t t : Edges()->ReturnTargets(va)) {
+                            if (t != next && InExec(t) && !FollowsCall(t)) enqueue(t);
+                        }
+                        if (!IsTail(next, entry)) {
+                            leaders.insert(next);
+                            work.push_back(next);
+                        }
+                    }
+                    break;
                 case Flow::ImportJump:
                     break;
             }
             code.emplace(va, std::move(in));
         }
+
+        if (vm_like) { // the whole function stays in the interpreter
+            code.clear();
+            stubs = {{entry, X86FallbackReason::InterpreterOnly}};
+            leaders = {entry};
+            callees.clear();
+            fn.direct_callees.clear();
+        }
+        for (uint32_t t : callees) Enqueue(t);
 
         // Basic blocks: a leader runs until a control transfer or the next leader.
         for (uint32_t lead : leaders) {
@@ -2397,7 +2587,18 @@ private:
                         b.end = X86BlockEnd::IndirectJump;
                         b.successors = in.local_targets;
                         break;
-                    case Flow::Return: b.end = X86BlockEnd::Return; break;
+                    case Flow::Call:
+                        if (in.call_ret) { // fused push/transfer: R follows
+                            b.end = X86BlockEnd::Jump;
+                            b.successors = {in.call_ret};
+                        } else {
+                            stop = false;
+                        }
+                        break;
+                    case Flow::Return:
+                        b.end = X86BlockEnd::Return;
+                        if (in.call_ret) b.successors = {in.call_ret};
+                        break;
                     case Flow::ImportJump: b.end = X86BlockEnd::ImportJump; break;
                     default: stop = false; break;
                 }
@@ -2447,8 +2648,15 @@ public:
             bodies.push_back(Block(fn, fn.blocks.at(order[k]), code, next_emitted));
         }
         std::ostringstream out;
+        const std::string verify = VerifyTables(fn, code, out);
         out << "void " << SubName(fn.entry_va) << "(macky_lifted::X86State& s) {\n"
             << "    MACKY_LX_ENTER;\n"; // GPRs + guest base in locals, frame_esp = esp (LocalPrelude())
+        if (!verify.empty()) {
+            // Code from LiftOptions::verify_ranges: this call runs in the interpreter unless guest
+            // memory still holds the bytes it was lifted from.
+            out << "    if (__builtin_expect(!code_matches(mem, " << verify << "), 0)) { MACKY_LX_SAVE; s.interp(s, "
+                << H(fn.entry_va) << ", frame_esp); return; }\n";
+        }
         for (size_t k = 0; k < order.size(); ++k) {
             if (refs_.count(order[k])) out << LabelName(order[k]) << ":\n";
             out << bodies[k];
@@ -2458,6 +2666,30 @@ public:
     }
 
 private:
+    // Byte tables for the instructions of fn inside verify_ranges (merged runs); returns the
+    // code_matches arguments after `mem`, or "" when the function has none.
+    std::string VerifyTables(const X86FunctionCfg& fn, const std::map<uint32_t, Insn>& code, std::ostringstream& out) {
+        std::vector<std::pair<uint32_t, uint32_t>> runs; // [begin, end)
+        for (const auto& [va, in] : code) {
+            if (!pb_.InVerifyRange(va)) continue;
+            if (!runs.empty() && va <= runs.back().second) runs.back().second = std::max(runs.back().second, va + in.len);
+            else runs.push_back({va, va + in.len});
+        }
+        if (runs.empty()) return {};
+        ++res_.verified_functions;
+        const std::string tag = HexVa(fn.entry_va);
+        std::ostringstream bytes, ranges;
+        size_t n = 0;
+        for (const auto& [b, e] : runs) {
+            ranges << H(b) << ", " << (e - b) << "u, ";
+            const uint8_t* p = pb_.Pe().DataAtVa(b, e - b);
+            for (uint32_t i = 0; p && i < e - b; ++i) bytes << static_cast<unsigned>(p[i]) << (++n % 32 ? "," : ",\n");
+        }
+        out << "static const uint8_t kCode_" << tag << "[] = {\n" << bytes.str() << "};\n"
+            << "static const uint32_t kCodeRuns_" << tag << "[] = {" << ranges.str() << "};\n";
+        return "kCodeRuns_" + tag + ", " + std::to_string(runs.size()) + "u, kCode_" + tag;
+    }
+
     std::string JumpTo(const X86FunctionCfg& fn, uint32_t t) {
         if (fn.blocks.count(t)) {
             refs_.insert(t);
@@ -2473,7 +2705,7 @@ private:
     }
 
     std::string CallCode(const Insn& in) {
-        const uint32_t ret = in.va + in.len;
+        const uint32_t ret = in.call_ret ? in.call_ret : in.va + in.len;
         const std::string R = H(ret);
         switch (in.call) {
             case CallKind::Direct:
@@ -2488,7 +2720,7 @@ private:
                 ++res_.indirect_dispatch_sites;
                 std::string sw;
                 if (pb_.Edges()) {
-                    for (uint32_t t : pb_.Edges()->IndirectTargets(in.va)) {
+                    for (uint32_t t : pb_.Edges()->IndirectTargets(in.edge_site ? in.edge_site : in.va)) {
                         if (cfg_.functions.count(t)) sw += "case " + H(t) + ": " + SubName(t) + "(s); break; ";
                     }
                 }
@@ -2509,7 +2741,13 @@ private:
                 << "    return;\n";
             return out.str();
         }
-        out << "    s.icount += " << b.instruction_count << "u;\n";
+        uint32_t steps = 0; // guest instructions: a fused push/transfer stands for two or three
+        for (uint32_t k = 0, va = b.start_va; k < b.instruction_count; ++k) {
+            const Insn& in = code.at(va);
+            steps += 1u + in.extra_steps;
+            va += in.len;
+        }
+        out << "    s.icount += " << steps << "u;\n";
         uint32_t cur = b.start_va;
         const Insn* last = nullptr;
         for (uint32_t k = 0; k < b.instruction_count; ++k) {
@@ -2528,13 +2766,24 @@ private:
                 break;
             case X86BlockEnd::Jump:
             case X86BlockEnd::TailCall:
-                fall(last->target);
+                fall(last->flow == Flow::Call ? last->call_ret : last->target); // fused push/transfer: R
                 break;
             case X86BlockEnd::CondJump:
                 out << "    if (" << last->cond << ") " << JumpTo(fn, last->target) << "\n";
                 fall(b.end_va);
                 break;
             case X86BlockEnd::Return:
+                if (last->call_ret) {
+                    // Call-like RET: when the slot it pops is not this frame's return address and
+                    // the next one points right after it, the popped target runs as a native call
+                    // and the body goes on here once it returns. Otherwise a plain RET.
+                    ++res_.call_like_returns;
+                    out << "    { const uint32_t t = pop32(mem, esp); if (esp - 4u != frame_esp && read_u32(mem, esp) == "
+                        << H(last->call_ret) << ") { MACKY_LX_SAVE; if (!lifted_dispatch(s, t)) s.interp(s, t, s.esp); MACKY_LX_LOAD;"
+                        << RetCheck(last->call_ret) << " " << JumpTo(fn, last->call_ret) << " }\n"
+                        << "      s.eip = t; MACKY_LX_SAVE; return; }\n";
+                    break;
+                }
                 out << "    s.eip = pop32(mem, esp);";
                 if (last->ret_imm) out << " esp += " << last->ret_imm << "u;";
                 out << " MACKY_LX_SAVE; return;\n";
@@ -2610,6 +2859,7 @@ LiftResult LiftRoots(const PeImage& pe, const std::vector<uint32_t>& roots, cons
     }
     const X86ProgramCfg& cfg = pb.cfg;
     res.unsupported_opcodes = cfg.unsupported_opcodes;
+    res.push_transfers = pb.push_transfers;
 
     std::ostringstream out;
     out << "// Generated by macky::X86StaticLifter: x86 -> C++17, compiled ahead-of-time to ARM64.\n";
@@ -2677,6 +2927,7 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
     }
     const X86ProgramCfg& cfg = pb.cfg;
     res.unsupported_opcodes = cfg.unsupported_opcodes;
+    res.push_transfers = pb.push_transfers;
     per_chunk = std::max<size_t>(per_chunk, 1);
 
     // Functions live in a named namespace (external linkage across chunks); the module is built

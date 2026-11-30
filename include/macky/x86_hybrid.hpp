@@ -239,6 +239,7 @@ public:
         uint64_t native_calls = 0;    // lifted functions entered from the interpreter
         uint64_t interp_handoffs = 0; // s.interp: lifted code handed a frame to the interpreter
         uint64_t import_calls = 0;    // s.import_call: imports dispatched to the shims
+        uint64_t abandoned_frames = 0; // nested runs ended by an outer sentinel (frames left without RET)
     };
     const LiftedStats& GetLiftedStats() const { return lifted_stats_; } // since the last RunFromEntry
     // Registers, flags, x87, MMX and SSE between the interpreter and lifted code. MXCSR is not
@@ -258,8 +259,14 @@ private:
     // Runs the lifted function at cpu.eip; false (cpu untouched) if the module does not have it.
     bool CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCallFn fn);
     // Interprets from cpu.eip until EIP == stop (a fresh return sentinel); returns the steps run.
-    uint64_t RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop);
+    // stop_above_esp != 0: the run also ends as soon as ESP rises above that address (the frame
+    // whose slot it is was popped or left), with EIP wherever the guest went.
+    uint64_t RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop, uint32_t stop_above_esp = 0);
     uint32_t NextNativeReturnSentinel() const;
+    // v could be a return address (code in the image, a trampoline, a sentinel): s.interp only
+    // plants its sentinel over such a slot.
+    bool IsReturnAddressSlotValue(uint32_t v) const;
+    bool IsInGuestStack(uint32_t va); // inside the running guest thread's stack (TEB limits)
     // s.import_call body: runs the trampoline's import for lifted code (return address on the
     // guest stack). as_interp_step: reached through s.interp, so count the step the nested
     // interpreter would have spent on the trampoline (and on each blocked retry).
@@ -447,6 +454,8 @@ private:
     // active_cpu_ it belongs to the running fiber: SwitchHostStack swaps it per thread.
     std::vector<LiftedFrame> lifted_frames_;
     uint32_t nested_depth_ = 0;              // nested interpreter loops in progress
+    uint32_t nested_stop_esp_ = 0;           // innermost nested run: RunNested's stop_above_esp
+    uintptr_t host_stack_low_ = 0;           // lowest usable address of the host stack running now (0: unknown)
     uint64_t run_max_steps_ = 0;
 
     // One host stack per guest thread (same OS thread, user-mode stack switch, so there is no
