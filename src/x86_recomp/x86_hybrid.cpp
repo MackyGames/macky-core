@@ -4454,6 +4454,15 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 } else if (modrm_byte == 0xE0) { st(0) = -st(0);
                 } else if (modrm_byte == 0xE1) { st(0) = std::fabs(st(0));
                 } else if (modrm_byte == 0xE4) { fpu_cmp(st(0), 0.0, false);
+                } else if (modrm_byte == 0xE5) { // FXAM
+                    const double v = st(0);
+                    uint16_t cc = 0x0400u; // normal: C3=0 C2=1 C0=0
+                    if (std::isnan(v)) cc = 0x0100u;
+                    else if (std::isinf(v)) cc = 0x0500u;
+                    else if (v == 0.0) cc = 0x4000u;
+                    else if (std::fpclassify(v) == FP_SUBNORMAL) cc = 0x4400u;
+                    if (std::signbit(v)) cc |= 0x0200u; // C1 = sign
+                    cpu.fpu_sw = static_cast<uint16_t>((cpu.fpu_sw & ~0x4700u) | cc);
                 } else if (modrm_byte == 0xE8) { fpu_push(1.0);
                 } else if (modrm_byte == 0xE9) { fpu_push(std::log2(10.0));
                 } else if (modrm_byte == 0xEA) { fpu_push(std::log2(std::exp(1.0)));
