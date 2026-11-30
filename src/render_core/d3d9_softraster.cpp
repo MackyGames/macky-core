@@ -809,6 +809,15 @@ float StageOp(uint32_t op, float a1, float a2, float a0, const Vec4& diffuse, co
         case 14: return a1 * tfactor[3] + a2 * (1 - tfactor[3]);
         case 15: return a1 + a2 * (1 - tex[3]);
         case 16: return a1 * current[3] + a2 * (1 - current[3]);
+        // D3DTOP_PREMODULATE returns Arg1; the next stage multiplies Current by its texture
+        // (FixedFunctionPixel). BUMPENVMAP(LUMINANCE) produce no colour: Current passes.
+        // 18..21 are colour ops (D3DTOP docs): the alpha channel is Arg1's.
+        case 17: return a1;
+        case 18: return ch < 3 ? a1 + arg1v[3] * a2 : a1;                  // MODULATEALPHA_ADDCOLOR
+        case 19: return ch < 3 ? a1 * a2 + arg1v[3] : a1;                  // MODULATECOLOR_ADDALPHA
+        case 20: return ch < 3 ? (1 - arg1v[3]) * a2 + a1 : a1;            // MODULATEINVALPHA_ADDCOLOR
+        case 21: return ch < 3 ? (1 - a1) * a2 + arg1v[3] : a1;            // MODULATEINVCOLOR_ADDALPHA
+        case 22: case 23: return current[ch];                              // BUMPENVMAP / BUMPENVMAPLUMINANCE
         case 24: { // DOTPRODUCT3
             float d = 0;
             for (int i = 0; i < 3; ++i) d += (arg1v[i] - 0.5f) * (arg2v[i] - 0.5f);
@@ -825,6 +834,10 @@ Vec4 FixedFunctionPixel(const PixelContext& pc, const Vec4* var) {
     const DrawCall& c = *pc.call;
     const Vec4 diffuse = var[0], specular = var[1];
     Vec4 current = diffuse, temp;
+    // Carried to the next stage: BUMPENVMAP(LUMINANCE) texcoord offset / luminance, PREMODULATE.
+    float bump_off[2] = {0, 0}, bump_lum = 1;
+    uint32_t prev_op = 1;
+    auto fbits = [](uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; };
     for (int stage = 0; stage < 8; ++stage) {
         const uint32_t* t = c.tss[stage];
         const uint32_t cop = t[1];
@@ -833,7 +846,10 @@ Vec4 FixedFunctionPixel(const PixelContext& pc, const Vec4* var) {
         Vec4 tex = V(1, 1, 1, 1);
         if (pc.tex[stage]) {
             const Vec4 uv = var[2 + std::min<uint32_t>(tc, 7)];
-            tex = SampleTexture(*pc.tex[stage], c.sampler[stage], uv[0], uv[1]);
+            const bool bumped = prev_op == 22 || prev_op == 23;
+            tex = SampleTexture(*pc.tex[stage], c.sampler[stage], uv[0] + (bumped ? bump_off[0] : 0.f), uv[1] + (bumped ? bump_off[1] : 0.f));
+            if (prev_op == 23) for (int i = 0; i < 3; ++i) tex[i] *= bump_lum; // L modulates this texture
+            if (prev_op == 17) for (int i = 0; i < 4; ++i) current[i] = std::clamp(current[i] * tex[i], 0.f, 1.f); // PREMODULATE
         }
         const Vec4 c1 = StageArg(t[2], diffuse, specular, current, tex, pc.tfactor, temp);
         const Vec4 c2 = StageArg(t[3], diffuse, specular, current, tex, pc.tfactor, temp);
@@ -841,6 +857,15 @@ Vec4 FixedFunctionPixel(const PixelContext& pc, const Vec4* var) {
         const Vec4 a1 = StageArg(t[5], diffuse, specular, current, tex, pc.tfactor, temp);
         const Vec4 a2 = StageArg(t[6], diffuse, specular, current, tex, pc.tfactor, temp);
         const Vec4 a0 = StageArg(t[27], diffuse, specular, current, tex, pc.tfactor, temp);
+        if (cop == 22 || cop == 23) {
+            // Signed U, V (biased +128 in R, G by the decode above): D3D9 SNORM, -128 is -1.
+            const float du = std::max((std::round(tex[0] * 255.f) - 128.f) / 127.f, -1.f);
+            const float dv = std::max((std::round(tex[1] * 255.f) - 128.f) / 127.f, -1.f);
+            // D3DTSS_BUMPENVMAT00 (7), 01 (8), 10 (9), 11 (10): u' = u + M00 du + M10 dv, v' = v + M01 du + M11 dv.
+            bump_off[0] = fbits(t[7]) * du + fbits(t[9]) * dv;
+            bump_off[1] = fbits(t[8]) * du + fbits(t[10]) * dv;
+            bump_lum = std::clamp(tex[2] * fbits(t[22]) + fbits(t[23]), 0.f, 1.f); // L * LSCALE + LOFFSET
+        }
         Vec4 out;
         for (int ch = 0; ch < 3; ++ch) out[ch] = StageOp(cop, c1[ch], c2[ch], c0[ch], diffuse, tex, pc.tfactor, current, ch, c1, c2);
         const uint32_t aop = t[4];
@@ -849,6 +874,7 @@ Vec4 FixedFunctionPixel(const PixelContext& pc, const Vec4* var) {
         for (float& f : out.v) f = std::clamp(f, 0.f, 1.f);
         if (t[28] == 5u) temp = out; // RESULTARG = D3DTA_TEMP (default D3DTA_CURRENT)
         else current = out;
+        prev_op = cop;
     }
     return current;
 }

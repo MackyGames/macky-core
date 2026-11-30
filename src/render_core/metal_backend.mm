@@ -329,7 +329,7 @@ private:
 // ---- Pipeline cache key: plain bytes (no padding, zero-initialised), compared with memcmp and
 // hashed with splitmix64 over 64-bit words. Replaces the std::string the key used to be built
 // in byte by byte: no heap allocation per Draw.
-constexpr uint32_t kKeyMaxAttrs = 16;     // programmable: v0..v15; fixed function: 7 slots
+constexpr uint32_t kKeyMaxAttrs = 20;     // programmable: v0..v15; fixed function: up to kGpuAttrCount (17) slots
 constexpr uint32_t kKeyZeroFormat = 0xFFu; // attribute fed by the zero stream (no element)
 
 struct PipelineKey {
@@ -530,6 +530,8 @@ struct MetalBackend::Impl {
     id<MTLTexture> gamma_lut = nil;
     uint16_t gamma_ramp[3 * 256] = {};
     bool gamma_custom = false;
+    bool present_readback = false;       // SetPresentReadback (tests)
+    id<MTLTexture> last_present = nil;   // the last presented drawable's texture while present_readback
 
     // Builds a new LUT texture from `gamma_ramp` (or identity) and retires the old one: a present
     // already recorded keeps reading the ramp it was recorded with.
@@ -2322,6 +2324,7 @@ struct FFBlendUniformsCpu {
     float normal_matrix[4][16];
     float proj[16];
     uint32_t count[4];
+    float misc[4]; // tween factor, BLENDINDICES scale
 };
 
 struct FFLightCpu {
@@ -2367,13 +2370,13 @@ struct ClearUniformsCpu {
 static_assert(sizeof(FFVertexUniformsCpu) == 384, "FFVertexUniforms layout");
 static_assert(sizeof(FFFragmentUniformsCpu) == 80 * kGpuMaxStages + 96, "FFFragmentUniforms layout");
 static_assert(sizeof(FFTexGenUniformsCpu) == 80 + 80 * kGpuMaxTexCoords, "FFTexGenUniforms layout");
-static_assert(sizeof(FFBlendUniformsCpu) == 9 * 64 + 16, "FFBlendUniforms layout");
+static_assert(sizeof(FFBlendUniformsCpu) == 9 * 64 + 32, "FFBlendUniforms layout");
 static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
 
 // ff_vertex function constants past the attribute slots (basic.metal).
-constexpr uint32_t kFfConstPoints = 14, kFfConstLighting = 15, kFfConstTexGen = 16, kFfConstVertexBlend = 17,
-                   kFfConstCount = 18;
-static_assert(kGpuAttrCount == kFfConstPoints, "ff_vertex constants 0..13 are the attribute slots");
+constexpr uint32_t kFfConstPoints = 17, kFfConstLighting = 18, kFfConstTexGen = 19, kFfConstVertexBlend = 20,
+                   kFfConstIndexedBlend = 21, kFfConstTween = 22, kFfConstCount = 23;
+static_assert(kGpuAttrCount == kFfConstPoints, "ff_vertex constants 0..16 are the attribute slots");
 
 // Row-major D3D 4x4: out = a * b.
 void Mul4(const float* a, const float* b, float* out) {
@@ -2384,6 +2387,8 @@ void Mul4(const float* a, const float* b, float* out) {
             out[r * 4 + c] = v;
         }
 }
+
+constexpr float kIdentity4[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 
 // Normals with row vectors: n' = n * transpose(inverse(M3x3)). Written as a row-major 4x4
 // (w row / column zero). A singular matrix gives zero normals (nothing lit by N.L).
@@ -2876,7 +2881,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     const bool lit = !vsh && !d.pretransformed && d.lighting_enabled;
     // Vertex blending (D3DRS_VERTEXBLEND 1..3 weights) and texgen / texture transforms: the
     // fixed-function vertex stage only (texgen needs camera space: not for POSITIONT).
-    const bool vblend = !vsh && !d.pretransformed && d.vertex_blend >= 1u && d.vertex_blend <= 3u;
+    // Indexed blending (D3DRS_INDEXEDVERTEXBLENDENABLE) also covers D3DVBF_0WEIGHTS: one matrix by index.
+    const bool iblend = !vsh && !d.pretransformed && d.indexed_blend && d.vertex_blend <= 3u;
+    const bool vblend = !vsh && !d.pretransformed && ((d.vertex_blend >= 1u && d.vertex_blend <= 3u) || iblend);
+    const bool tween = !vsh && !d.pretransformed && d.tweening;
     bool texgen = false;
     if (!vsh) {
         for (const GpuTexCoordGen& tc : d.texcoords) {
@@ -2962,12 +2970,16 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             if (lit) bits |= 1u << kFfConstLighting;
             if (texgen) bits |= 1u << kFfConstTexGen;
             if (vblend) bits |= 1u << kFfConstVertexBlend;
+            if (iblend) bits |= 1u << kFfConstIndexedBlend;
+            if (tween) bits |= 1u << kFfConstTween;
             key.ff_bits = bits;
             for (uint32_t slot = 0; slot < kGpuAttrCount; ++slot) {
                 const GpuVertexAttribute& a = d.attrs[slot];
                 if (a.format == GpuVertexFormat::Invalid) continue;
                 // ff_vertex reads float attributes only.
-                if (ToMtl(a.format) == MTLVertexFormatInvalid || IsIntegerFormat(a.format) || a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
+                // (BLENDINDICES also takes UBYTE4 / SHORT: Metal converts them to the float4 input.)
+                if (ToMtl(a.format) == MTLVertexFormatInvalid || (IsIntegerFormat(a.format) && slot != kGpuAttrBlendIndices) ||
+                    a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
                 const GpuVertexStream& st = d.streams[a.stream];
                 if (!st.buffer && !st.data) return false;
                 if (st.stride & 3u) return false;
@@ -3315,19 +3327,41 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 }
                 m.EncVertexBuffer(tbuf, toff, 22);
             }
-            if (vblend) {
+            if (vblend || tween) {
                 id<MTLBuffer> bbuf = nil;
                 NSUInteger boff = 0;
                 auto* bl = static_cast<FFBlendUniformsCpu*>(m.Upload(sizeof(FFBlendUniformsCpu), &bbuf, &boff));
                 if (!bl) return false;
                 std::memset(bl, 0, sizeof(*bl));
                 const uint32_t n = d.vertex_blend + 1u;
-                for (uint32_t i = 0; i < n; ++i) {
-                    Mul4(i == 0 ? d.world : d.world_blend[i - 1], d.view, bl->world_view[i]);
-                    NormalMatrix(bl->world_view[i], bl->normal_matrix[i]);
+                if (vblend && !iblend) {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        Mul4(i == 0 ? d.world : d.world_blend[i - 1], d.view, bl->world_view[i]);
+                        NormalMatrix(bl->world_view[i], bl->normal_matrix[i]);
+                    }
                 }
                 std::memcpy(bl->proj, d.proj, sizeof(bl->proj));
-                bl->count[0] = n;
+                bl->count[0] = vblend ? n : 0u;
+                bl->misc[0] = d.tween_factor;
+                if (iblend) {
+                    // Matrix i of the table = WORLDMATRIX(i) * VIEW; entry N = identity world (a
+                    // matrix the game never set); then the N + 1 normal matrices.
+                    const uint32_t cnt = std::min(d.world_matrix_count, 256u);
+                    const GpuVertexAttribute& bi = d.attrs[kGpuAttrBlendIndices];
+                    bl->count[1] = cnt;
+                    bl->misc[1] = (bi.format == GpuVertexFormat::ColorBGRA8 || bi.format == GpuVertexFormat::UByte4N) ? 255.0f : 1.0f;
+                    id<MTLBuffer> ibuf = nil;
+                    NSUInteger ioff = 0;
+                    auto* tbl = static_cast<float*>(m.Upload(size_t{cnt + 1u} * 2u * 64u, &ibuf, &ioff));
+                    if (!tbl) return false;
+                    float* wv = tbl;
+                    float* nm = tbl + size_t{cnt + 1u} * 16u;
+                    for (uint32_t i = 0; i <= cnt; ++i) {
+                        Mul4(i < cnt ? d.world_matrices + size_t{i} * 16u : kIdentity4, d.view, wv + size_t{i} * 16u);
+                        NormalMatrix(wv + size_t{i} * 16u, nm + size_t{i} * 16u);
+                    }
+                    m.EncVertexBuffer(ibuf, ioff, 24);
+                }
                 m.EncVertexBuffer(bbuf, boff, 23);
             }
             if (lit) {
@@ -3859,7 +3893,8 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
             [enc endEncoding];
             m.MarkUse(rt_handle);
             m.M4().drawable = drawable; // waitForDrawable / commit / signalDrawable / present
-            m.Commit(false);
+            if (m.present_readback) m.last_present = dst;
+            m.Commit(m.present_readback);
             return true;
         }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -3878,7 +3913,8 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         [enc endEncoding];
         m.MarkUse(rt_handle);
         [cmd presentDrawable:drawable];
-        m.Commit(false);
+        if (m.present_readback) m.last_present = dst;
+        m.Commit(m.present_readback);
     }
     return true;
 }
@@ -3893,6 +3929,21 @@ void MetalBackend::SetGammaRamp(const uint16_t* ramp) {
     @autoreleasepool {
         m.RebuildGammaLut();
     }
+}
+
+void MetalBackend::SetPresentReadback(bool on) {
+    if (!impl_) return;
+    impl_->present_readback = on;
+    if (!on) impl_->last_present = nil;
+    if (impl_->present_layer) impl_->present_layer.framebufferOnly = !on;
+}
+
+bool MetalBackend::ReadLastPresented(uint32_t* argb, uint32_t w, uint32_t h) {
+    if (!impl_ || !argb || !impl_->last_present) return false;
+    id<MTLTexture> t = impl_->last_present;
+    if (t.width != w || t.height != h || t.pixelFormat != MTLPixelFormatBGRA8Unorm) return false;
+    [t getBytes:argb bytesPerRow:w * 4u fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+    return true;
 }
 
 void MetalBackend::SetShaderCacheDir(const std::string& dir) {

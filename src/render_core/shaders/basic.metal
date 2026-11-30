@@ -52,10 +52,16 @@ constant bool kHasTex7 [[function_constant(10)]];
 constant bool kHasNormal [[function_constant(11)]];
 constant bool kHasPointSize [[function_constant(12)]];
 constant bool kHasBlendWeight [[function_constant(13)]];
-constant bool kPoints [[function_constant(14)]];      // D3DPT_POINTLIST: writes [[point_size]]
-constant bool kLighting [[function_constant(15)]];    // D3DRS_LIGHTING with untransformed vertices
-constant bool kTexGen [[function_constant(16)]];      // some output texcoord has texgen or a texture transform
-constant bool kVertexBlend [[function_constant(17)]]; // D3DRS_VERTEXBLEND 1..3 weights
+constant bool kHasBlendIndices [[function_constant(14)]];
+constant bool kHasPosition1 [[function_constant(15)]];
+constant bool kHasNormal1 [[function_constant(16)]];
+constant bool kPoints [[function_constant(17)]];      // D3DPT_POINTLIST: writes [[point_size]]
+constant bool kLighting [[function_constant(18)]];    // D3DRS_LIGHTING with untransformed vertices
+constant bool kTexGen [[function_constant(19)]];      // some output texcoord has texgen or a texture transform
+constant bool kVertexBlend [[function_constant(20)]]; // D3DRS_VERTEXBLEND 1..3 weights (or indexed, 0 weights)
+constant bool kIndexedBlend [[function_constant(21)]]; // D3DRS_INDEXEDVERTEXBLENDENABLE: matrices by BLENDINDICES
+constant bool kTween [[function_constant(22)]];       // D3DVBF_TWEENING: lerp POSITION0/1 and NORMAL0/1
+constant bool kBlendUniforms = kVertexBlend || kTween;
 
 struct FFVertexIn {
     float4 position [[attribute(0)]];
@@ -72,6 +78,9 @@ struct FFVertexIn {
     float4 normal [[attribute(11), function_constant(kHasNormal)]];
     float psize [[attribute(12), function_constant(kHasPointSize)]];
     float4 blend_weight [[attribute(13), function_constant(kHasBlendWeight)]];
+    float4 blend_indices [[attribute(14), function_constant(kHasBlendIndices)]];
+    float4 position1 [[attribute(15), function_constant(kHasPosition1)]];
+    float4 normal1 [[attribute(16), function_constant(kHasNormal1)]];
 };
 
 // tex0..tex7 are the output texcoords (= texture stages), the names a translated pixel shader's
@@ -143,7 +152,8 @@ struct FFBlendUniforms {
     float4x4 world_view[4];
     float4x4 normal_matrix[4];
     float4x4 proj;
-    uint4 count;            // matrices (2..4), -, -, -
+    uint4 count;            // matrices (1..4), indexed matrices N (identity at N), -, -
+    float4 misc;            // tween factor, BLENDINDICES scale (255 for normalized formats), -, -
 };
 
 // D3D9 fog factor (1 = no fog) for D3DFOGMODE EXP 1, EXP2 2, LINEAR 3 at depth d ("Fog
@@ -203,13 +213,24 @@ static float4 ff_texgen(uint gen, float3 cam_pos, float3 cam_n, bool local_viewe
 vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUniforms& u [[buffer(20)]],
                              constant FFLighting& lit [[buffer(21), function_constant(kLighting)]],
                              constant FFTexGenUniforms& tg [[buffer(22), function_constant(kTexGen)]],
-                             constant FFBlendUniforms& vb [[buffer(23), function_constant(kVertexBlend)]]) {
+                             constant FFBlendUniforms& vb [[buffer(23), function_constant(kBlendUniforms)]],
+                             // kIndexedBlend: world * view for WORLDMATRIX(0..N), identity at N,
+                             // then the N + 1 normal matrices.
+                             constant float4x4* ibm [[buffer(24), function_constant(kIndexedBlend)]]) {
     FFVertexOut o;
     // Camera-space position and normal (untransformed vertices): lighting, point scale, vertex
     // fog and texgen read them. Vertex blending computes them as the weighted sum over WORLD..
     // WORLD3 ("Geometry Blending", Direct3D 9): the last weight is 1 - the others.
     float3 cam_pos = float3(0.0f), cam_n = float3(0.0f);
-    const float4 obj_pos = float4(in.position.xyz, 1.0f);
+    float4 obj_pos = float4(in.position.xyz, 1.0f);
+    float3 obj_n = kHasNormal ? in.normal.xyz : float3(0.0f);
+    if (kTween && !kPretransformed) {
+        // D3DVBF_TWEENING ("Vertex Tweening", Direct3D 9): V = V0 + (V1 - V0) * D3DRS_TWEENFACTOR
+        // for the position and the normal; then the WORLD matrix as usual.
+        const float t = vb.misc.x;
+        if (kHasPosition1) obj_pos.xyz = mix(obj_pos.xyz, in.position1.xyz, t);
+        if (kHasNormal && kHasNormal1) obj_n = mix(obj_n, in.normal1.xyz, t);
+    }
     if (kPretransformed) {
         // POSITIONT: screen pixels with D3D9 centres on integers (Metal: +0.5), z as given,
         // perspective from RHW. The bridge sets a full-target viewport with depth 0..1.
@@ -222,16 +243,28 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         float4 p;
         if (kVertexBlend) {
             const float4 bw = kHasBlendWeight ? in.blend_weight : float4(0.0f);
-            const uint n = clamp(vb.count.x, 2u, 4u);
+            const uint n = clamp(vb.count.x, 1u, 4u);
+            // The matrix of weight i: WORLDMATRIX(i), or WORLDMATRIX(BLENDINDICES[i]) when indexed
+            // (an index past the set matrices is an unset one = identity, entry N).
+            const float4 bi = (kIndexedBlend && kHasBlendIndices) ? in.blend_indices * vb.misc.y : float4(0.0f, 1.0f, 2.0f, 3.0f);
             float rest = 1.0f;
             float4 cp = float4(0.0f);
             float3 cn = float3(0.0f);
-            const float3 nin = kHasNormal ? in.normal.xyz : float3(0.0f);
+            const float3 nin = obj_n;
             for (uint i = 0; i < n; ++i) {
                 float w = rest;
                 if (i + 1u < n) { w = bw[i]; rest -= w; }
-                cp += w * (vb.world_view[i] * obj_pos);
-                cn += w * (vb.normal_matrix[i] * float4(nin, 0.0f)).xyz;
+                float4x4 wv, nm;
+                if (kIndexedBlend) {
+                    const uint mi = min(uint(max(bi[i] + 0.5f, 0.0f)), vb.count.y);
+                    wv = ibm[mi];
+                    nm = ibm[vb.count.y + 1u + mi];
+                } else {
+                    wv = vb.world_view[i];
+                    nm = vb.normal_matrix[i];
+                }
+                cp += w * (wv * obj_pos);
+                cn += w * (nm * float4(nin, 0.0f)).xyz;
             }
             cam_pos = cp.xyz;
             cam_n = cn;
@@ -239,8 +272,8 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
         } else {
             p = u.wvp * obj_pos;
             if (kLighting || kPoints || kTexGen || u.fog_mode.x != 0u) cam_pos = (u.world_view * obj_pos).xyz;
-            if (kHasNormal && kLighting) cam_n = (lit.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz;
-            else if (kHasNormal && kTexGen) cam_n = (tg.normal_matrix * float4(in.normal.xyz, 0.0f)).xyz;
+            if (kHasNormal && kLighting) cam_n = (lit.normal_matrix * float4(obj_n, 0.0f)).xyz;
+            else if (kHasNormal && kTexGen) cam_n = (tg.normal_matrix * float4(obj_n, 0.0f)).xyz;
         }
         // Half-pixel: D3D9 samples pixel centres at integer window coordinates.
         p.x += p.w * u.viewport_size.z;

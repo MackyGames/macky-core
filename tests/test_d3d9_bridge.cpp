@@ -1080,10 +1080,14 @@ struct GenVtx { float x, y, z; uint32_t color; };                  // XYZ | DIFF
 
 void Lote12Frame(Script& s, Env& env, Lot4& lot) {
     static uint32_t quads = 0, uvq = 0, genq = 0, tex = 0, decl = 0, decl_mem = 0, vs = 0, vs_mem = 0, vb0 = 0, vb1 = 0, ib = 0,
-                    mtx = 0, ramp = 0;
+                    mtx = 0, ramp = 0, ibq = 0, twq = 0, decl2 = 0, decl2_mem = 0, bumpq = 0, bumptex = 0;
     constexpr uint32_t kMagenta = 0xFF00FFu;
     s.Host([&env] {
-        quads = env.e.GuestAlloc(5u * 4u * 20u);
+        quads = env.e.GuestAlloc(6u * 4u * 20u);
+        ibq = env.e.GuestAlloc(2u * 4u * 24u);
+        bumpq = env.e.GuestAlloc(4u * 28u);
+        twq = env.e.GuestAlloc(4u * 28u);
+        decl2_mem = env.e.GuestAlloc(4u * 8u);
         uvq = env.e.GuestAlloc(2u * 4u * 28u);
         genq = env.e.GuestAlloc(4u * 16u);
         decl_mem = env.e.GuestAlloc(4u * 8u);
@@ -1094,7 +1098,8 @@ void Lote12Frame(Script& s, Env& env, Lot4& lot) {
         auto quad = [](TVtx* v, float x, float y, uint32_t c) {
             v[0] = {x, y, 0.5f, 1, c}; v[1] = {x + 30, y, 0.5f, 1, c}; v[2] = {x, y + 30, 0.5f, 1, c}; v[3] = {x + 30, y + 30, 0.5f, 1, c};
         };
-        TVtx v[20];
+        TVtx v[24];
+        quad(&v[20], 260, 200, 0xFFFFFF00u); // D3DFILL_POINT, yellow: only the four corners
         quad(&v[0], 10, 200, 0xFFFFFF00u);   // wireframe, yellow
         quad(&v[4], 60, 200, 0xFFFF0000u);   // red, then green at the same z (LESS: hidden)
         quad(&v[8], 60, 200, 0xFF00FF00u);
@@ -1117,6 +1122,25 @@ void Lote12Frame(Script& s, Env& env, Lot4& lot) {
         // D3DCOLOR COLOR0, stream 1 FLOAT4 TEXCOORD0 (per-instance offset), D3DDECL_END.
         const uint8_t el[4][8] = {{0, 0, 0, 0, 3, 0, 0, 0}, {0, 0, 16, 0, 4, 0, 10, 0}, {1, 0, 0, 0, 3, 0, 5, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}};
         env.e.WriteGuestBytes(decl_mem, el, sizeof(el));
+        // Tweening declaration: stream 0 POSITION0 FLOAT3, POSITION1 FLOAT3 (offset 12), COLOR0 D3DCOLOR (24).
+        const uint8_t el2[4][8] = {{0, 0, 0, 0, 2, 0, 0, 0}, {0, 0, 12, 0, 2, 0, 0, 1}, {0, 0, 24, 0, 4, 0, 10, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}};
+        env.e.WriteGuestBytes(decl2_mem, el2, sizeof(el2));
+        // Indexed vertex blending: FVF XYZB2 | LASTBETA_UBYTE4 | DIFFUSE (0x1048): x y z, one weight, UBYTE4 index, colour.
+        struct IVtx { float x, y, z, w; uint32_t idx, color; };
+        const uint32_t cyan = 0xFF00FFFFu;
+        const IVtx iv[8] = {{-0.2f, 0.4f, 0.5f, 1.0f, 3u, cyan}, {0.0f, 0.4f, 0.5f, 1.0f, 3u, cyan}, {-0.2f, 0.1f, 0.5f, 1.0f, 3u, cyan}, {0.0f, 0.1f, 0.5f, 1.0f, 3u, cyan},
+                            {-0.2f, -0.1f, 0.5f, 1.0f, 9u, cyan}, {0.0f, -0.1f, 0.5f, 1.0f, 9u, cyan}, {-0.2f, -0.3f, 0.5f, 1.0f, 9u, cyan}, {0.0f, -0.3f, 0.5f, 1.0f, 9u, cyan}};
+        env.e.WriteGuestBytes(ibq, iv, sizeof(iv));
+        // Tweening: POSITION0 at x -0.9..-0.7, POSITION1 at x -0.1..0.1 (y -0.4..-0.55), green.
+        struct TwVtx { float p0[3], p1[3]; uint32_t color; };
+        const uint32_t grn = 0xFF00FF00u;
+        const TwVtx tv[4] = {{{-0.9f, -0.4f, 0.5f}, {-0.1f, -0.4f, 0.5f}, grn}, {{-0.7f, -0.4f, 0.5f}, {0.1f, -0.4f, 0.5f}, grn},
+                             {{-0.9f, -0.55f, 0.5f}, {-0.1f, -0.55f, 0.5f}, grn}, {{-0.7f, -0.55f, 0.5f}, {0.1f, -0.55f, 0.5f}, grn}};
+        env.e.WriteGuestBytes(twq, tv, sizeof(tv));
+        // BUMPENVMAP quad (FVF 0x144, u 0..1 across) at x 330..360, y 200..230.
+        UvVtx bq[4] = {{330, 200, 0.5f, 1, 0xFFFFFFFFu, 0, 0}, {360, 200, 0.5f, 1, 0xFFFFFFFFu, 1, 0},
+                       {330, 230, 0.5f, 1, 0xFFFFFFFFu, 0, 1}, {360, 230, 0.5f, 1, 0xFFFFFFFFu, 1, 1}};
+        env.e.WriteGuestBytes(bumpq, bq, sizeof(bq));
         using namespace bc;
         const std::vector<uint32_t> tokens = {0xFFFE0200u,
                                               Ins(31, 2), 0x80000000u, Dst(kInput, 0),                 // dcl_position v0
@@ -1144,6 +1168,17 @@ void Lote12Frame(Script& s, Env& env, Lot4& lot) {
         env.e.WriteGuestBytes(bits + pitch, row, 8);
     });
     s.ComOk(tex, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+    // 2x2 D3DFMT_V8U8 bump map (real format: signed bytes U, V): left column U = +127, right U = -127.
+    s.ComOk(env.dev_gpu, kCreateTexture, [&env] { return std::vector<uint32_t>{2u, 2u, 1u, 0u, 60u, 1u, env.out, 0u}; });
+    s.Host([&env] { bumptex = env.U32(env.out); assert(bumptex); });
+    s.ComOk(bumptex, kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        const uint8_t row[4] = {127u, 0u, 0x81u, 0u}; // (U, V) per texel
+        env.e.WriteGuestBytes(bits, row, 4);
+        env.e.WriteGuestBytes(bits + pitch, row, 4);
+    });
+    s.ComOk(bumptex, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
     // Instancing resources: VB0 one quad (clip x -1..-0.5, y 0.5..1), VB1 two offsets, IB 6 indices.
     s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{80u, 0x8u, 0u, 0u, env.out, 0u}; });
     s.Host([&env] { vb0 = env.U32(env.out); assert(vb0); });
@@ -1236,6 +1271,46 @@ void Lote12Frame(Script& s, Env& env, Lot4& lot) {
     s.ComOk(env.dev_gpu, kSetStreamSourceFreq, [] { return std::vector<uint32_t>{1u, 1u}; });
     s.ComOk(env.dev_gpu, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
     s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+    // D3DFILL_POINT: the strip's four vertices as points (no fallback), then back to SOLID.
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{8u, 1u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, quads + 400u, 20u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{8u, 3u}; });
+    // D3DRS_INDEXEDVERTEXBLENDENABLE with 1WEIGHTS: the first quad uses WORLDMATRIX(3) (x + 0.8),
+    // the second WORLDMATRIX(9), which the game never set (identity: no move).
+    s.Host([&env] { const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.8f, 0, 0, 1}; env.e.WriteGuestBytes(mtx, m, 64); });
+    s.ComOk(env.dev_gpu, kSetTransform, [] { return std::vector<uint32_t>{259u, mtx}; }); // D3DTS_WORLDMATRIX(3)
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{151u, 1u}; });   // VERTEXBLEND 1WEIGHTS
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{167u, 1u}; });   // INDEXEDVERTEXBLENDENABLE
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x1048u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, ibq, 24u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, ibq + 96u, 24u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{167u, 0u}; });
+    // D3DVBF_TWEENING, D3DRS_TWEENFACTOR 0.5: POSITION0 and POSITION1 meet halfway (x -0.5..-0.3).
+    s.ComOk(env.dev_gpu, kCreateVertexDeclaration, [&env] { return std::vector<uint32_t>{decl2_mem, env.out}; });
+    s.Host([&env] { decl2 = env.U32(env.out); assert(decl2); });
+    s.ComOk(env.dev_gpu, kSetVertexDeclaration, [] { return std::vector<uint32_t>{decl2}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{151u, 255u}; });            // VERTEXBLEND TWEENING
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{170u, FloatBits(0.5f)}; }); // TWEENFACTOR
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, twq, 28u}; });
+    s.ComOk(env.dev_gpu, kSetRenderState, [] { return std::vector<uint32_t>{151u, 0u}; });
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+    // D3DTOP_BUMPENVMAP with the V8U8 map: stage 0 reads it (M00 = M11 = 0.5), stage 1 samples
+    // `tex` (left green, right blue) with u' = u + 0.5 * U/127: the left half (U +127) shows blue,
+    // the right half (U -127) green (WRAP).
+    for (const auto& st : {std::pair<uint32_t, uint32_t>{1u, 1u}, {2u, 1u}, {5u, 1u}, {6u, 1u}, {7u, 0u}})
+        s.ComOk(env.dev_gpu, kSetSamplerState, [st] { return std::vector<uint32_t>{1u, st.first, st.second}; });
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x144u}; });
+    tss(0, 1, 22); tss(0, 2, 2); tss(0, 3, 1); tss(0, 4, 3); // BUMPENVMAP, alpha SELECTARG2 (CURRENT)
+    tss(0, 7, FloatBits(0.5f)); tss(0, 8, 0); tss(0, 9, 0); tss(0, 10, FloatBits(0.5f));
+    tss(1, 1, 2); tss(1, 2, 2); tss(1, 4, 3); tss(1, 11, 0); // SELECTARG1 TEXTURE, texcoord set 0
+    s.ComOk(env.dev_gpu, kSetTexture, [] { return std::vector<uint32_t>{0u, bumptex}; });
+    s.ComOk(env.dev_gpu, kSetTexture, [] { return std::vector<uint32_t>{1u, tex}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, bumpq, 28u}; });
+    s.ComOk(env.dev_gpu, kSetTexture, [] { return std::vector<uint32_t>{0u, 0u}; });
+    s.ComOk(env.dev_gpu, kSetTexture, [] { return std::vector<uint32_t>{1u, 0u}; });
+    tss(1, 1, 1); tss(1, 4, 1); tss(1, 11, 1);
+    tss(0, 1, 4); tss(0, 2, 2); tss(0, 3, 1); tss(0, 4, 2); tss(0, 5, 2); // stage 0 back to the defaults
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
     s.ComOk(env.dev_gpu, kEndScene, {});
     ReadBack(s, env, lot);
     s.Host([&lot] {
@@ -1263,8 +1338,21 @@ void Lote12Frame(Script& s, Env& env, Lot4& lot) {
         near("instance 1 (offset +1, -1)", 400, 300, kMagenta);
         near("no instance there", 400, 60, 0u);
         near("no instance there", 80, 300, 0u);
-        std::cout << "[test_d3d9_bridge] lote12_frame: WIREFRAME, DEPTHBIAS, stage 5, TEXTURETRANSFORM, texgen and "
-                     "2-instance DrawIndexedPrimitive on Metal OK.\n";
+        // D3DFILL_POINT: the four corners only (default point size 1); no edge, no interior.
+        near("D3DFILL_POINT corner", 260, 200, kYellow);
+        near("D3DFILL_POINT corner", 290, 230, kYellow);
+        near("D3DFILL_POINT edge midpoint", 275, 200, 0u);
+        near("D3DFILL_POINT interior", 275, 215, 0u);
+        near("indexed blend WORLDMATRIX(3) moved the quad", 544, 180, 0x00FFFFu);
+        near("indexed blend: not at the unmoved place", 288, 180, 0u);
+        near("indexed blend: unset WORLDMATRIX(9) = identity", 288, 288, 0x00FFFFu);
+        near("BUMPENVMAP V8U8: left half (U +127) reads the right texel", 338, 215, kBlue);
+        near("BUMPENVMAP V8U8: right half (U -127) reads the left texel", 352, 215, kGreen);
+        near("tweening halfway", 192, 350, kGreen);
+        near("tweening: not at POSITION0", 64, 350, 0u);
+        near("tweening: not at POSITION1", 300, 350, 0u);
+        std::cout << "[test_d3d9_bridge] lote12_frame: WIREFRAME, DEPTHBIAS, stage 5, TEXTURETRANSFORM, texgen, "
+                     "2-instance DrawIndexedPrimitive, FILL_POINT, indexed vertex blending and tweening on Metal OK.\n";
     });
     // SetGammaRamp reaches the device (GetGammaRamp returns it) and the direct presentation.
     s.ComOk(env.dev_gpu, kSetGammaRamp, [] { return std::vector<uint32_t>{0u, 0u, ramp}; });
@@ -1507,14 +1595,32 @@ void TestBackendLote12(macky::MetalBackend& gpu) {
     assert(layer);
     reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(layer, sel_registerName("setDrawableSize:"), Size{W, H});
     gpu.SetPresentLayer(layer);
+    // The drawable is read back (SetPresentReadback): D3DGAMMARAMP maps every channel through its
+    // own 256-entry WORD table (red inverted, green identity, blue constant 0x8080 -> 0x80), the
+    // default is the identity.
+    gpu.SetPresentReadback(true);
     uint16_t ramp[3 * 256];
-    for (uint32_t i = 0; i < 3 * 256; ++i) ramp[i] = static_cast<uint16_t>((255u - (i & 255u)) * 257u);
+    for (uint32_t i = 0; i < 256; ++i) {
+        ramp[i] = static_cast<uint16_t>((255u - i) * 257u);
+        ramp[256 + i] = static_cast<uint16_t>(i * 257u);
+        ramp[512 + i] = 0x8080u;
+    }
+    gpu.ClearRenderTarget(rt, 1, 0xFF204080u, 1.0f, nullptr, 0);
+    std::vector<uint32_t> shown(W * H);
     gpu.SetGammaRamp(ramp);
     bool presented = gpu.PresentRenderTargetToLayer(rt);
     assert(presented);
+    ok = gpu.ReadLastPresented(shown.data(), W, H);
+    assert(ok);
+    ExpectSample("gamma ramp: R inverted, G identity, B constant", shown[5 * W + 5], 0xFFDF4080u, 1);
+    ExpectSample("gamma ramp (corner)", shown[(H - 1) * W + W - 1], 0xFFDF4080u, 1);
     gpu.SetGammaRamp(nullptr);
     presented = gpu.PresentRenderTargetToLayer(rt);
     assert(presented);
+    ok = gpu.ReadLastPresented(shown.data(), W, H);
+    assert(ok);
+    ExpectSample("identity gamma", shown[5 * W + 5], 0xFF204080u, 0);
+    gpu.SetPresentReadback(false);
     gpu.SetPresentLayer(nullptr);
     reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
     gpu.DestroyRenderTarget(rt);

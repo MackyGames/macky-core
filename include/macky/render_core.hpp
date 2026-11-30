@@ -37,7 +37,10 @@ enum GpuAttrSlot : uint32_t {
     kGpuAttrNormal = 11,  // NORMAL (index 0): fixed-function lighting / texgen
     kGpuAttrPointSize = 12, // PSIZE (index 0): per-vertex point size, replaces D3DRS_POINTSIZE
     kGpuAttrBlendWeight = 13, // BLENDWEIGHT (index 0): D3DRS_VERTEXBLEND weights
-    kGpuAttrCount = 14,
+    kGpuAttrBlendIndices = 14, // BLENDINDICES (index 0): D3DRS_INDEXEDVERTEXBLENDENABLE matrix indices
+    kGpuAttrPosition1 = 15,    // POSITION (index 1): second position stream of D3DVBF_TWEENING
+    kGpuAttrNormal1 = 16,      // NORMAL (index 1): second normal of D3DVBF_TWEENING
+    kGpuAttrCount = 17,
 };
 constexpr uint32_t kGpuMaxStreams = 16;
 constexpr uint32_t kGpuMaxStages = 8;    // D3DCAPS9.MaxTextureBlendStages / MaxSimultaneousTextures
@@ -264,6 +267,18 @@ struct GpuDrawDesc {
     uint32_t vertex_blend = 0;     // D3DVBF_DISABLE 0, 1WEIGHTS 1, 2WEIGHTS 2, 3WEIGHTS 3
     float world_blend[3][16]{};    // D3DTS_WORLD1..3 (WORLDMATRIX(1..3)), row-major
     float proj[16]{};              // D3DTS_PROJECTION (used by vertex blending)
+    // D3DRS_INDEXEDVERTEXBLENDENABLE: the matrix of each weight is D3DTS_WORLDMATRIX(index), the
+    // index per vertex from BLENDINDICES (component k for weight k). `world_matrices` points at
+    // world_matrix_count row-major matrices (WORLDMATRIX(0..n-1), valid during Draw); an index
+    // past them is an unset matrix = identity. Works with vertex_blend 0 (D3DVBF_0WEIGHTS, one
+    // matrix) .. 3.
+    bool indexed_blend = false;
+    const float* world_matrices = nullptr;
+    uint32_t world_matrix_count = 0;
+    // D3DVBF_TWEENING: position (and normal) = lerp(POSITION0, POSITION1, tween_factor)
+    // (D3DRS_TWEENFACTOR) through the single WORLD matrix.
+    bool tweening = false;
+    float tween_factor = 0.0f;
 
     // ---- Fixed-function lighting (D3D9 "Mathematics of Lighting"), computed in camera space.
     // Used only by the fixed-function vertex stage with untransformed vertices; off = the vertex
@@ -454,6 +469,12 @@ public:
     // IDirect3DDevice9::SetGammaRamp: D3DGAMMARAMP (red[256], green[256], blue[256] WORDs) the
     // direct presentation maps every channel through. nullptr = identity.
     void SetGammaRamp(const uint16_t* ramp);
+    // Tests: with `on`, PresentRenderTargetToLayer waits for the GPU and keeps the drawable's
+    // texture (the layer becomes readable: framebufferOnly off) for ReadLastPresented.
+    void SetPresentReadback(bool on);
+    // Copies the last presented drawable as 0xAARRGGBB (BGRA8) into `argb` (w x h pixels, the
+    // drawable's size). False: no readback / nothing presented / size mismatch.
+    bool ReadLastPresented(uint32_t* argb, uint32_t w, uint32_t h);
 
     std::string DeviceName() const;
     uint64_t RecommendedVramBytes() const;

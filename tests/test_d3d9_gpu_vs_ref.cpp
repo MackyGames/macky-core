@@ -57,6 +57,10 @@ static_assert(sizeof(Vtx) == 28, "FVF XYZRHW|DIFFUSE|TEX1 is 28 bytes");
 struct Tex {
     uint32_t w = 0, h = 0;
     std::vector<uint32_t> px; // 0xAARRGGBB (= D3DFMT_A8R8G8B8 bytes on little-endian)
+    // When set, the reference gets these bytes in `ref_fmt` (a D3DFORMAT such as V8U8) instead of
+    // `px`, which then is what the bridge's decode hands the GPU (bump maps: U, V biased +128).
+    std::vector<uint8_t> ref_raw;
+    uint32_t ref_fmt = 21;
 };
 
 struct Stage {
@@ -64,6 +68,8 @@ struct Stage {
     uint32_t alpha_op = TOP_DISABLE, alpha_arg1 = TA_TEXTURE, alpha_arg2 = TA_CURRENT;
     const Tex* tex = nullptr;
     uint32_t tc_index = 0; // D3DTSS_TEXCOORDINDEX
+    float bump[4] = {0, 0, 0, 0}; // D3DTSS_BUMPENVMAT00, 01, 10, 11
+    float lscale = 0, loffset = 0; // D3DTSS_BUMPENVLSCALE / BUMPENVLOFFSET
 };
 
 // One Draw*PrimitiveUP(D3DPT_TRIANGLELIST) with its state.
@@ -208,6 +214,9 @@ private:
             st.address_u = st.address_v = st.address_w = TADDRESS_CLAMP;
             st.mag_filter = st.min_filter = TEXF_POINT;
             st.mip_filter = 0;
+            for (int k = 0; k < 4; ++k) st.bump_mat[k] = in.bump[k];
+            st.bump_lscale = in.lscale;
+            st.bump_loffset = in.loffset;
             st.texture = GpuTexture(in.tex);
         }
         const bool ok = gpu_.Draw(g);
@@ -252,7 +261,13 @@ private:
             sp[SAMP_ADDRESSU] = sp[SAMP_ADDRESSV] = TADDRESS_CLAMP;
             sp[SAMP_MAGFILTER] = sp[SAMP_MINFILTER] = TEXF_POINT;
             sp[SAMP_MIPFILTER] = 0;
-            if (in.tex)
+            auto fbits = [](float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; };
+            for (int k = 0; k < 4; ++k) t[7 + k] = fbits(in.bump[k]);
+            t[22] = fbits(in.lscale);
+            t[23] = fbits(in.loffset);
+            if (in.tex && !in.tex->ref_raw.empty())
+                c.textures[s] = {in.tex->w, in.tex->h, in.tex->ref_fmt, in.tex->ref_raw.data(), in.tex->ref_raw.size()};
+            else if (in.tex)
                 c.textures[s] = {in.tex->w, in.tex->h, kFmtA8R8G8B8, reinterpret_cast<const uint8_t*>(in.tex->px.data()),
                                  in.tex->px.size() * 4u};
         }
@@ -777,6 +792,143 @@ void TestTextureFormats(macky::MetalBackend& gpu4, const std::string& metallib) 
     }
 }
 
+// ---- 12) Texture ops 17..23 (Lote 12) against the reference and against the formulas ------------
+// D3DTOP docs ("D3DTEXTUREOP", Direct3D 9), colour channels, Arg1 = TEXTURE, Arg2 = DIFFUSE;
+// alpha = Arg1's:
+//   MODULATEALPHA_ADDCOLOR    RGB = Arg1.RGB + Arg1.A * Arg2.RGB
+//   MODULATECOLOR_ADDALPHA    RGB = Arg1.RGB * Arg2.RGB + Arg1.A
+//   MODULATEINVALPHA_ADDCOLOR RGB = (1 - Arg1.A) * Arg2.RGB + Arg1.RGB
+//   MODULATEINVCOLOR_ADDALPHA RGB = (1 - Arg1.RGB) * Arg2.RGB + Arg1.A
+uint32_t Pack(const float c[4]) { // c = a, r, g, b
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(std::lround(std::clamp(c[i], 0.0f, 1.0f) * 255.0f)) << (24 - 8 * i);
+    return v;
+}
+
+void ExpectNear(const char* what, uint32_t got, uint32_t want, int tol = 1) {
+    int worst = 0;
+    for (int sh = 0; sh < 32; sh += 8)
+        worst = std::max(worst, std::abs(static_cast<int>((got >> sh) & 0xFFu) - static_cast<int>((want >> sh) & 0xFFu)));
+    if (worst > tol) std::fprintf(stderr, "[test_d3d9_gpu_vs_ref] %s: got 0x%08X want 0x%08X\n", what, got, want);
+    assert(worst <= tol);
+}
+
+void TestModulateAddOps(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 16;
+    Tex tex;
+    tex.w = tex.h = 4;
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 4; ++x)
+            tex.px.push_back(((255u - 60u * x - 20u * y) << 24) | ((40u + 50u * x) << 16) | ((210u - 45u * y) << 8) | (30u + 40u * x + 30u * y));
+    const uint32_t diffuse = 0xC0A06040u;
+    const char* names[] = {"12a_PREMODULATE_alone", "12b_MODULATEALPHA_ADDCOLOR", "12c_MODULATECOLOR_ADDALPHA",
+                           "12d_MODULATEINVALPHA_ADDCOLOR", "12e_MODULATEINVCOLOR_ADDALPHA"};
+    for (uint32_t op = 17; op <= 21; ++op) {
+        Diff diff(gpu, names[op - 17], W, H, 0xFF000000u);
+        DrawCfg d;
+        d.verts = Quad(-0.5f, -0.5f, W - 0.5f, H - 0.5f, 0.5f, diffuse, diffuse, diffuse, diffuse);
+        d.stages[0] = {op, TA_TEXTURE, TA_DIFFUSE, TOP_SELECTARG1, TA_TEXTURE, TA_DIFFUSE, &tex};
+        diff.Draw(d);
+        diff.Compare();
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 4; ++x) {
+                const uint32_t t = tex.px[y * 4 + x];
+                float T[4], D[4], o[4];
+                for (int i = 0; i < 4; ++i) { T[i] = ((t >> (24 - 8 * i)) & 0xFFu) / 255.0f; D[i] = ((diffuse >> (24 - 8 * i)) & 0xFFu) / 255.0f; }
+                o[0] = T[0]; // alpha: SELECTARG1 TEXTURE
+                for (int c = 1; c < 4; ++c) {
+                    switch (op) {
+                        case 17: o[c] = T[c]; break; // PREMODULATE alone: Arg1 (the next stage does the product)
+                        case 18: o[c] = T[c] + T[0] * D[c]; break;
+                        case 19: o[c] = T[c] * D[c] + T[0]; break;
+                        case 20: o[c] = (1.0f - T[0]) * D[c] + T[c]; break;
+                        default: o[c] = (1.0f - T[c]) * D[c] + T[0]; break;
+                    }
+                }
+                ExpectNear(names[op - 17], diff.Ref()[(4 * y + 2) * W + 4 * x + 2], Pack(o));
+            }
+    }
+}
+
+// PREMODULATE: stage 0 (texture A) returns Arg1; stage 1 then multiplies Current by its own
+// texture (B) before its op (SELECTARG1 CURRENT): A * B, alpha included.
+void TestPremodulate(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 16;
+    Diff diff(gpu, "13_PREMODULATE_two_stages", W, H, 0xFF000000u);
+    Tex a, b;
+    a.w = a.h = b.w = b.h = 2;
+    a.px = {0xFFFF8040u, 0xC0408020u, 0xFF20C0A0u, 0x80FFFFFFu};
+    b.px = {0xFF80FF40u, 0xFFC0C0C0u, 0xA0602080u, 0xFF404040u};
+    DrawCfg d;
+    d.verts = Quad(-0.5f, -0.5f, W - 0.5f, H - 0.5f, 0.5f, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    d.stage_count = 2;
+    d.stages[0] = {17, TA_TEXTURE, TA_DIFFUSE, 17, TA_TEXTURE, TA_DIFFUSE, &a};
+    d.stages[1] = {TOP_SELECTARG1, TA_CURRENT, TA_DIFFUSE, TOP_SELECTARG1, TA_CURRENT, TA_DIFFUSE, &b};
+    diff.Draw(d);
+    diff.Compare();
+    for (uint32_t i = 0; i < 4; ++i) {
+        float o[4];
+        for (int c = 0; c < 4; ++c) o[c] = ((a.px[i] >> (24 - 8 * c)) & 0xFFu) / 255.0f * (((b.px[i] >> (24 - 8 * c)) & 0xFFu) / 255.0f);
+        ExpectNear("PREMODULATE A * B", diff.Ref()[((i / 2) * 8 + 4) * W + (i % 2) * 8 + 4], Pack(o));
+    }
+}
+
+// BUMPENVMAP / BUMPENVMAPLUMINANCE with a real V8U8 bump map (raw signed bytes U, V for the
+// reference; the GPU gets what the bridge's decode makes of V8U8: R = U + 128, G = V + 128, B = 255).
+// Stage 0 reads the bump map and perturbs stage 1's coordinates ("Bump Mapping", Direct3D 9):
+//   u' = u + M00 * du + M10 * dv,  v' = v + M01 * du + M11 * dv   (du, dv in -1..1 = byte / 127)
+// and with luminance the next texture's RGB is scaled by L * LSCALE + LOFFSET (V8U8 has no L: 1).
+void TestBumpEnvMap(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 16;
+    Tex bump;
+    bump.w = bump.h = 4;
+    bump.ref_fmt = 60; // D3DFMT_V8U8
+    int8_t du_b[16], dv_b[16];
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 4; ++x) {
+            const int8_t u = static_cast<int8_t>(static_cast<int>(x) * 50 - 60), v = static_cast<int8_t>(static_cast<int>(y) * 40 - 55);
+            du_b[y * 4 + x] = u;
+            dv_b[y * 4 + x] = v;
+            bump.ref_raw.push_back(static_cast<uint8_t>(u));
+            bump.ref_raw.push_back(static_cast<uint8_t>(v));
+            bump.px.push_back(0xFF000000u | ((static_cast<uint32_t>(u) + 128u) & 0xFFu) << 16 | ((static_cast<uint32_t>(v) + 128u) & 0xFFu) << 8 | 0xFFu);
+        }
+    const Tex env_map = MakeTexture4x4(5);
+    const float m[4] = {0.2f, 0.1f, -0.1f, 0.2f};
+    for (int lum = 0; lum < 2; ++lum) {
+        const char* name = lum ? "14b_BUMPENVMAPLUMINANCE_V8U8" : "14a_BUMPENVMAP_V8U8";
+        Diff diff(gpu, name, W, H, 0xFF000000u);
+        DrawCfg d;
+        d.verts = Quad(-0.5f, -0.5f, W - 0.5f, H - 0.5f, 0.5f, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+        d.stage_count = 2;
+        d.stages[0] = {lum ? 23u : 22u, TA_TEXTURE, TA_CURRENT, TOP_SELECTARG2, TA_TEXTURE, TA_DIFFUSE, &bump};
+        for (int k = 0; k < 4; ++k) d.stages[0].bump[k] = m[k];
+        d.stages[0].lscale = 0.5f;
+        d.stages[0].loffset = 0.25f;
+        d.stages[1] = {TOP_SELECTARG1, TA_TEXTURE, TA_CURRENT, TOP_SELECTARG2, TA_TEXTURE, TA_DIFFUSE, &env_map};
+        diff.Draw(d);
+        diff.Compare();
+        // Analytic check at the pixels whose perturbed coordinate is not near a texel border.
+        uint32_t checked = 0;
+        for (uint32_t py = 0; py < H; ++py)
+            for (uint32_t px = 0; px < W; ++px) {
+                const float u = (px + 0.5f) / W, v = (py + 0.5f) / H;
+                const uint32_t bi = (py / 4) * 4 + px / 4;
+                const float du = std::max(du_b[bi] / 127.0f, -1.0f), dv = std::max(dv_b[bi] / 127.0f, -1.0f);
+                const float u2 = u + m[0] * du + m[2] * dv, v2 = v + m[1] * du + m[3] * dv;
+                const float fu = u2 * 4.0f - std::floor(u2 * 4.0f), fv = v2 * 4.0f - std::floor(v2 * 4.0f);
+                if (u2 < 0 || v2 < 0 || u2 >= 1 || v2 >= 1 || fu < 0.1f || fu > 0.9f || fv < 0.1f || fv > 0.9f) continue;
+                const uint32_t t = env_map.px[static_cast<uint32_t>(v2 * 4.0f) * 4 + static_cast<uint32_t>(u2 * 4.0f)];
+                float o[4] = {1.0f, ((t >> 16) & 0xFFu) / 255.0f, ((t >> 8) & 0xFFu) / 255.0f, (t & 0xFFu) / 255.0f};
+                if (lum) for (int c = 1; c < 4; ++c) o[c] *= 0.75f; // L (1) * 0.5 + 0.25
+                ExpectNear(name, diff.Ref()[py * W + px], Pack(o));
+                ++checked;
+            }
+        if (checked <= 40) std::fprintf(stderr, "bump: only %u pixels checked\n", checked);
+        assert(checked > 40);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -800,6 +952,9 @@ int main(int argc, char** argv) {
     TestTextureReuploadBetweenDraws(gpu);
     TestMetal4VsLegacy(gpu, metallib);
     TestTextureFormats(gpu, metallib);
-    std::cout << "[test_d3d9_gpu_vs_ref] all 11 scenarios match the reference rasterizer.\n";
+    TestModulateAddOps(gpu);
+    TestPremodulate(gpu);
+    TestBumpEnvMap(gpu);
+    std::cout << "[test_d3d9_gpu_vs_ref] all 11 scenarios plus texture ops 17-23 match the reference rasterizer.\n";
     return 0;
 }

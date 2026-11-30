@@ -293,8 +293,7 @@ struct DrawCache {
     const char* shader_err = nullptr;
     const char* stage_err = nullptr;
     const char* layout_err = nullptr;
-    bool fill_err = false;            // D3DFILL_POINT (Metal has no point fill mode)
-    const char* blend_err = nullptr;  // indexed vertex blending / tweening (not on Metal yet)
+    bool fill_point = false;          // D3DFILL_POINT: triangles drawn as their vertices (GpuPrimitive::Points)
     bool prog_vs = false, ps30 = false;
     uint32_t stream_mask = 0; // streams the layout reads
     const void* ps_shader = nullptr; // Bridge::GpuShader of dev.ps when translatable
@@ -303,6 +302,7 @@ struct DrawCache {
 struct Bridge {
     X86HybridExecutor* exec = nullptr;
     std::unordered_map<uint32_t, Res> res;
+    std::vector<float> world_scratch; // WORLDMATRIX(0..n-1) of an indexed-blend draw (GpuDrawDesc::world_matrices)
     std::unordered_map<Kind, uint32_t> vtables;
     std::multimap<uint32_t, uint32_t> free_blocks; // size -> guest VA, reused on Release
     uint32_t created[16]{};
@@ -2436,7 +2436,10 @@ void RefreshDrawCache(Bridge& b) {
             else if (e.usage == 3 && e.index == 0) slot = kGpuAttrNormal;    // D3DDECLUSAGE_NORMAL (lighting, texgen)
             else if (e.usage == 4 && e.index == 0) slot = kGpuAttrPointSize; // D3DDECLUSAGE_PSIZE
             else if (e.usage == 1 && e.index == 0) slot = kGpuAttrBlendWeight; // D3DDECLUSAGE_BLENDWEIGHT
-            if (slot < 0) continue; // blend indices, tangents...: not used by the FF path
+            else if (e.usage == 2 && e.index == 0) slot = kGpuAttrBlendIndices; // D3DDECLUSAGE_BLENDINDICES
+            else if (e.usage == 0 && e.index == 1) slot = kGpuAttrPosition1;    // second position (D3DVBF_TWEENING)
+            else if (e.usage == 3 && e.index == 1) slot = kGpuAttrNormal1;      // second normal (D3DVBF_TWEENING)
+            if (slot < 0) continue; // tangents...: not used by the FF path
             const GpuVertexFormat f = GpuFormatFromDecl(e.type);
             if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; break; }
             if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; break; }
@@ -2524,21 +2527,27 @@ void RefreshDrawCache(Bridge& b) {
     // FOGVERTEXMODE D3DFOG_NONE, FOGSTART 0.0, FOGEND 1.0, FOGDENSITY 1.0, RANGEFOGENABLE FALSE;
     // ps_3_0 does its own fog: the fixed-function blend is off for it.
     if (m & (kDirtyRs | kDirtyTargets | kDirtyShaders | kDirtyVertexFormat)) {
-        // D3DRS_FILLMODE: SOLID 3, WIREFRAME 2 (Metal line fill), POINT 1 (no Metal equivalent).
-        c.fill_err = RsOr(d, 8, 3) == 1;
+        // D3DRS_FILLMODE: SOLID 3, WIREFRAME 2 (Metal line fill), POINT 1 (Metal has no point
+        // fill: the triangle vertices are drawn as a point list, see BuildGpuDraw).
+        c.fill_point = RsOr(d, 8, 3) == 1;
         g.wireframe = RsOr(d, 8, 3) == 2;
         g.depth_bias = rs_f(195, 0.0f);             // D3DRS_DEPTHBIAS
         g.slope_scale_depth_bias = rs_f(175, 0.0f); // D3DRS_SLOPESCALEDEPTHBIAS
         g.srgb_write = RsOr(d, 194, 0) != 0;        // D3DRS_SRGBWRITEENABLE
         // D3DRS_VERTEXBLEND (151): 1WEIGHTS..3WEIGHTS blend 2..4 world matrices; 0WEIGHTS (256)
-        // is one matrix with weight 1 (= off). TWEENING (255) and D3DRS_INDEXEDVERTEXBLENDENABLE
-        // (167) are not on Metal yet.
+        // is one matrix with weight 1 (= off). With D3DRS_INDEXEDVERTEXBLENDENABLE (167) each
+        // weight's matrix is D3DTS_WORLDMATRIX(BLENDINDICES[k]) (0WEIGHTS: one matrix by index);
+        // TWEENING (255) lerps POSITION0/1 and NORMAL0/1 by D3DRS_TWEENFACTOR (170, float).
+        // ("Indexed Vertex Blending" / "Vertex Tweening", Direct3D 9; wined3d state_vertexblend.)
         {
             const uint32_t vbf = RsOr(d, 151, 0);
-            c.blend_err = nullptr;
-            g.vertex_blend = (!c.prog_vs && !g.pretransformed && vbf >= 1u && vbf <= 3u) ? vbf : 0u;
-            if (!c.prog_vs && !g.pretransformed && vbf == 255u) c.blend_err = "vertex tweening";
-            else if (g.vertex_blend && RsOr(d, 167, 0) != 0) c.blend_err = "indexed vertex blending";
+            const bool ff = !c.prog_vs && !g.pretransformed;
+            g.vertex_blend = (ff && vbf >= 1u && vbf <= 3u) ? vbf : 0u;
+            g.indexed_blend = ff && RsOr(d, 167, 0) != 0 && ((vbf >= 1u && vbf <= 3u) || vbf == 256u);
+            g.tweening = ff && vbf == 255u;
+            g.tween_factor = rs_f(170, 0.0f);
+            g.world_matrices = nullptr;
+            g.world_matrix_count = 0;
         }
         g.scissor_enable = RsOr(d, 174, 0) != 0;
         g.cull = RsOr(d, 22, 3);
@@ -2668,8 +2677,16 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     // Constant banks: pointers taken per draw (the vectors belong to the device state).
     if (c.prog_vs) { g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b; }
     if (d.ps) { g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b; }
-    if (c.fill_err) return "fill mode point";
-    if (c.blend_err) return c.blend_err;
+    if (g.indexed_blend) {
+        // WORLDMATRIX(0..n-1) up to the last one the game set (an unset one is identity: the
+        // backend adds that entry). The pointer lives in the bridge until the next draw.
+        uint32_t n = 0;
+        for (auto it = d.transforms.lower_bound(256u); it != d.transforms.end() && it->first < 512u; ++it) n = it->first - 256u + 1u;
+        b.world_scratch.resize(static_cast<size_t>(n) * 16u);
+        for (uint32_t i = 0; i < n; ++i) std::memcpy(b.world_scratch.data() + static_cast<size_t>(i) * 16u, Transform(d, 256u + i).data(), 64);
+        g.world_matrices = b.world_scratch.data();
+        g.world_matrix_count = n;
+    }
     const uint32_t type = a[1];
     switch (type) {
         case 2: g.primitive = GpuPrimitive::Lines; break;
@@ -2684,6 +2701,15 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
             g.primitive = GpuPrimitive::Points;
             break;
         default: return "primitive type";
+    }
+    if (c.fill_point && g.primitive != GpuPrimitive::Lines && g.primitive != GpuPrimitive::LineStrip &&
+        g.primitive != GpuPrimitive::Points) {
+        // D3DFILL_POINT: each triangle vertex is rasterized as a point (wined3d: glPolygonMode
+        // GL_POINT, which keeps D3DRS_POINTSIZE / POINTSCALE / POINTSPRITE). Lines and points
+        // are unaffected. Same limits as a point list; culling does not apply (no faces).
+        if (c.prog_vs) return "points with a vertex shader";
+        if (d.ps && g.point_sprite_enable) return "point sprites with a pixel shader";
+        g.primitive = GpuPrimitive::Points;
     }
     if (c.stage_err) return c.stage_err;
     if (c.layout_err) return c.layout_err;
