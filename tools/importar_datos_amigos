@@ -1,0 +1,305 @@
+#!/usr/bin/env -S python3 -I
+"""importar_datos_amigos: integra los .zip de "Enviar datos de rendimiento..." al repo de un juego.
+
+    tools/importar_datos_amigos <zips o carpeta> [...] --juego sims2-mac [--apply]
+
+Cada zip trae (macky/diag_export.hpp): info.txt, pso_user.tsv, coverage/exec.bin,
+coverage/edges.txt y log.txt. Aquí se valida cada zip y se une en el repo del juego:
+
+    <juego>/data/pso_manifest.tsv           claves de pipelines (solo hashes y estado), sin duplicados
+    <juego>/data/coverage/<sha256>/         exec.bin (bitmap OR) y edges.txt (aristas unidas)
+
+Sin --apply solo muestra qué aportaría cada amigo (vista previa). Nunca copia log.txt ni nada
+que no sea una de esas cuatro cosas. Solo biblioteca estándar; se corre con python3 -I.
+Referente: NX2Apple (pso_user.tsv -> merge_prewarm_seeds.py -> pso_manifest.tsv por juego).
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+FORMAT = "macky-diag-1"
+ALLOWED = {"info.txt", "pso_user.tsv", "coverage/exec.bin", "coverage/edges.txt", "log.txt"}
+MAX_SIZE = {"info.txt": 1 << 16, "pso_user.tsv": 64 << 20, "coverage/exec.bin": 64 << 20,
+            "coverage/edges.txt": 64 << 20, "log.txt": 8 << 20}
+KINDS = ["br", "call", "icall", "ijmp", "ret"]  # orden de macky::Coverage::Kind
+EDGE_RE = re.compile(r"^(br|call|icall|ijmp|ret) ([0-9a-f]{1,8}) ([0-9a-f]{1,8})$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+SEED_RE = re.compile(r"(\d+) lines read, (\d+) corrupt, (\d+) duplicates -> (\d+) keys")
+POPCOUNT = [bin(i).count("1") for i in range(256)]
+
+
+class Rechazo(Exception):
+    pass
+
+
+def default_seed_tool():
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    cands = [os.path.join(root, "build", "macky_pso_seed")]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return cands[0]
+
+
+def run_seed(tool, paths, out):
+    """macky_pso_seed: normaliza, deduplica y descarta lo corrupto. Devuelve (texto, leidas, corruptas)."""
+    try:
+        r = subprocess.run([tool, "--out", out] + paths, capture_output=True, text=True, timeout=300)
+    except OSError as e:
+        raise SystemExit("no se pudo correr macky_pso_seed (%s): %s" % (tool, e))
+    if r.returncode != 0:
+        raise Rechazo("macky_pso_seed fallo: " + r.stderr.strip()[:200])
+    m = SEED_RE.search(r.stderr)
+    if not m:
+        raise Rechazo("salida inesperada de macky_pso_seed")
+    with open(out, "r", encoding="ascii", errors="strict") as f:
+        text = f.read()
+    return text, int(m.group(1)), int(m.group(2))
+
+
+def keys_of(text):
+    return [l for l in text.split("\n") if l and not l.startswith("#")]
+
+
+def read_member(z, name):
+    info = z.getinfo(name)
+    if info.file_size > MAX_SIZE[name]:
+        raise Rechazo("%s es demasiado grande" % name)
+    with z.open(info) as f:
+        data = f.read(MAX_SIZE[name] + 1)
+    if len(data) != info.file_size:
+        raise Rechazo("%s no coincide con su tamaño declarado" % name)
+    return data
+
+
+def parse_info(data):
+    out = {}
+    for l in data.decode("utf-8", "replace").splitlines():
+        if "=" in l:
+            k, v = l.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def load_expected(data_dir, extra):
+    shas = set(extra)
+    p = os.path.join(data_dir, "exe_sha256.txt")
+    if os.path.exists(p):
+        for l in open(p, encoding="utf-8"):
+            tok = l.split("#", 1)[0].split()
+            if tok and SHA_RE.match(tok[0].lower()):
+                shas.add(tok[0].lower())
+    return shas
+
+
+def load_coverage(cov_dir):
+    bits = None
+    edges = set()
+    p = os.path.join(cov_dir, "exec.bin")
+    if os.path.exists(p):
+        bits = bytearray(open(p, "rb").read())
+    p = os.path.join(cov_dir, "edges.txt")
+    if os.path.exists(p):
+        for l in open(p, encoding="ascii"):
+            m = EDGE_RE.match(l.strip())
+            if m:
+                edges.add((KINDS.index(m.group(1)), int(m.group(2), 16), int(m.group(3), 16)))
+    return bits, edges
+
+
+def read_zip(path, expected, tool, tmp):
+    """Valida un zip y devuelve sus datos ya normalizados; Rechazo si no sirve."""
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError) as e:
+        raise Rechazo("no es un zip valido (%s)" % e)
+    with z:
+        if z.testzip() is not None:
+            raise Rechazo("zip danado")
+        names = [i.filename for i in z.infolist() if not i.is_dir()]
+        extra = [n for n in names if n not in ALLOWED]
+        if extra:
+            raise Rechazo("contiene archivos que no esperamos: " + ", ".join(sorted(extra)[:3]))
+        if len(set(names)) != len(names):
+            raise Rechazo("nombres repetidos dentro del zip")
+        if "info.txt" not in names:
+            raise Rechazo("falta info.txt")
+        info = parse_info(read_member(z, "info.txt"))
+        if info.get("format") != FORMAT:
+            raise Rechazo("formato %r, se esperaba %s" % (info.get("format"), FORMAT))
+        sha = info.get("exe_sha256", "").lower()
+        if not SHA_RE.match(sha):
+            raise Rechazo("info.txt sin exe_sha256 valido")
+        if sha not in expected:
+            raise Rechazo("el exe %s no es el que espera el repo" % sha[:12])
+        res = {"info": info, "sha": sha, "pso": None, "pso_lines": 0, "pso_corrupt": 0, "bits": None, "edges": None}
+        if "pso_user.tsv" in names:
+            src = os.path.join(tmp, "pso_in.tsv")
+            with open(src, "wb") as f:
+                f.write(read_member(z, "pso_user.tsv"))
+            text, lines, corrupt = run_seed(tool, [src], os.path.join(tmp, "pso_out.tsv"))
+            res["pso"], res["pso_lines"], res["pso_corrupt"] = text, lines, corrupt
+        if "coverage/exec.bin" in names:
+            bits = read_member(z, "coverage/exec.bin")
+            if not bits:
+                raise Rechazo("exec.bin vacio")
+            edges = set()
+            if "coverage/edges.txt" in names:
+                try:
+                    txt = read_member(z, "coverage/edges.txt").decode("ascii")
+                except UnicodeDecodeError:
+                    raise Rechazo("edges.txt no es ASCII")
+                for n, l in enumerate(txt.split("\n"), 1):
+                    if not l:
+                        continue
+                    m = EDGE_RE.match(l)
+                    if not m:
+                        raise Rechazo("edges.txt linea %d invalida" % n)
+                    edges.add((KINDS.index(m.group(1)), int(m.group(2), 16), int(m.group(3), 16)))
+            res["bits"], res["edges"] = bits, edges
+        elif "coverage/edges.txt" in names:
+            raise Rechazo("edges.txt sin exec.bin")
+        if res["pso"] is None and res["bits"] is None:
+            raise Rechazo("no trae pipelines ni cobertura")
+        return res
+
+
+def collect_zips(inputs):
+    out = []
+    for p in inputs:
+        if os.path.isdir(p):
+            out += sorted(os.path.join(p, n) for n in os.listdir(p) if n.lower().endswith(".zip"))
+        else:
+            out.append(p)
+    return out
+
+
+def write_atomic(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def edges_text(edges):
+    return "".join("%s %x %x\n" % (KINDS[k], a, b) for k, a, b in sorted(edges))
+
+
+def run(args):
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    data_dir = args.data_dir or os.path.join(root, args.juego, "data")
+    if not os.path.isdir(os.path.dirname(data_dir)) and not args.data_dir:
+        print("no existe el repo %s" % os.path.dirname(data_dir), file=sys.stderr)
+        return 2
+    tool = args.pso_seed or default_seed_tool()
+    if not os.path.exists(tool):
+        print("falta macky_pso_seed (%s): compila macky-core o pasa --pso-seed" % tool, file=sys.stderr)
+        return 2
+    expected = load_expected(data_dir, [s.lower() for s in args.sha256])
+    if not expected:
+        print("no hay exe esperado: crea %s/exe_sha256.txt o pasa --sha256" % data_dir, file=sys.stderr)
+        return 2
+    zips = collect_zips(args.entradas)
+    if not zips:
+        print("no hay zips que importar", file=sys.stderr)
+        return 2
+
+    manifest_path = os.path.join(data_dir, "pso_manifest.tsv")
+    cov_root = os.path.join(data_dir, "coverage")
+    rechazados = 0
+    aceptados = []
+    with tempfile.TemporaryDirectory() as tmp:
+        seen = set()
+        if os.path.exists(manifest_path):
+            text, _, _ = run_seed(tool, [manifest_path], os.path.join(tmp, "base.tsv"))
+            seen = set(keys_of(text))
+        base_count = len(seen)
+        cov = {}  # sha -> [bits, edges, dirty]
+        accepted_psos = []
+        print("%-34s %-9s %8s %10s %12s %10s" % ("zip", "estado", "pso+", "instr+", "aristas+", "corruptas"))
+        for i, zp in enumerate(zips):
+            label = os.path.basename(zp)[:34]
+            try:
+                d = read_zip(zp, expected, tool, os.path.join(tmp))
+                new_bits = new_edges = 0
+                if d["bits"] is not None:
+                    sha = d["sha"]
+                    if sha not in cov:
+                        b, e = load_coverage(os.path.join(cov_root, sha))
+                        cov[sha] = [b, e, False]
+                    entry = cov[sha]
+                    if entry[0] is not None and len(entry[0]) != len(d["bits"]):
+                        raise Rechazo("exec.bin de %d bytes, el repo tiene %d" % (len(d["bits"]), len(entry[0])))
+                    if entry[0] is None:
+                        entry[0] = bytearray(len(d["bits"]))
+                    for j, v in enumerate(d["bits"]):
+                        n = v & ~entry[0][j]
+                        if n:
+                            new_bits += POPCOUNT[n]
+                            entry[0][j] |= v
+                    fresh_e = d["edges"] - entry[1]
+                    new_edges = len(fresh_e)
+                    entry[1] |= fresh_e
+                new_pso = 0
+                if d["pso"] is not None:
+                    ks = keys_of(d["pso"])
+                    fresh = [k for k in ks if k not in seen]
+                    new_pso = len(fresh)
+                    seen.update(fresh)
+                    if fresh:
+                        accepted_psos.append(d["pso"])
+                aceptados.append(zp)
+                inf = d["info"]
+                print("%-34s %-9s %8d %10d %12d %10d" % (label, "ok", new_pso, new_bits, new_edges, d["pso_corrupt"]))
+                print("    %s | %s | %s | app %s core %s" % (
+                    re.sub(r"[^ -~]", "?", inf.get("mac_model", "?"))[:30], re.sub(r"[^ -~]", "?", inf.get("gpu", "?"))[:30],
+                    re.sub(r"[^ -~]", "?", inf.get("macos", "?"))[:12], re.sub(r"[^ -~]", "?", inf.get("app_version", "?"))[:12],
+                    re.sub(r"[^ -~]", "?", inf.get("core_version", "?"))[:12]))
+            except Rechazo as e:
+                rechazados += 1
+                print("%-34s %-9s %s" % (label, "RECHAZADO", e))
+        total_new = len(seen) - base_count
+        print("\npipelines: %d -> %d (+%d)" % (base_count, len(seen), total_new))
+        for sha, (b, e, _) in cov.items():
+            ins = sum(POPCOUNT[v] for v in b)
+            print("cobertura %s: %d instrucciones, %d aristas" % (sha[:12], ins, len(e)))
+        if not args.apply:
+            print("\nVista previa: nada se escribio. Repite con --apply para aplicarlo.")
+            return 1 if rechazados else 0
+        if total_new:
+            files = ([manifest_path] if os.path.exists(manifest_path) else [])
+            for n, t in enumerate(accepted_psos):
+                p = os.path.join(tmp, "acc_%d.tsv" % n)
+                with open(p, "w", encoding="ascii") as f:
+                    f.write(t)
+                files.append(p)
+            text, _, _ = run_seed(tool, files, os.path.join(tmp, "final.tsv"))
+            write_atomic(manifest_path, text.encode("ascii"))
+        for sha, (b, e, _) in cov.items():
+            write_atomic(os.path.join(cov_root, sha, "exec.bin"), bytes(b))
+            write_atomic(os.path.join(cov_root, sha, "edges.txt"), edges_text(e).encode("ascii"))
+        print("\nAplicado en %s" % data_dir)
+    return 1 if rechazados else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Integra los zips de datos de rendimiento de los amigos al repo de un juego.")
+    ap.add_argument("entradas", nargs="+", help="zips o carpetas con zips")
+    ap.add_argument("--juego", required=True, help="carpeta del juego dentro de MackyGames, p. ej. sims2-mac")
+    ap.add_argument("--apply", action="store_true", help="escribir los cambios (sin esto es vista previa)")
+    ap.add_argument("--pso-seed", help="ruta de macky_pso_seed (por defecto macky-core/build/macky_pso_seed)")
+    ap.add_argument("--data-dir", help="carpeta data/ del juego (por defecto <juego>/data)")
+    ap.add_argument("--sha256", action="append", default=[], help="SHA-256 de exe aceptado ademas de data/exe_sha256.txt")
+    return run(ap.parse_args(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

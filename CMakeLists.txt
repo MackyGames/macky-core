@@ -110,6 +110,8 @@ add_library(macky_core STATIC
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
     src/dev_console/dev_console_panel.mm
+    src/diag_export/diag_export.cpp
+    src/diag_export/diag_export.mm
     "${LIFTED_RUNTIME_HEADER}"
 )
 
@@ -118,6 +120,7 @@ set_source_files_properties(
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/dev_console/dev_console_panel.mm
+    src/diag_export/diag_export.mm
     src/win32_shims/host_dialog.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
@@ -130,6 +133,16 @@ set_source_files_properties(
 )
 
 add_dependencies(macky_core macky_shaders)
+
+# Diagnostic export (Help > "Enviar datos de rendimiento..."): zip with deflate, build id of macky-core in info.txt.
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
+    OUTPUT_VARIABLE MACKY_CORE_GIT_HASH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT MACKY_CORE_GIT_HASH)
+    set(MACKY_CORE_GIT_HASH "unknown")
+endif()
+set_source_files_properties(src/diag_export/diag_export.cpp PROPERTIES
+    COMPILE_DEFINITIONS "MACKY_CORE_VERSION=\"${MACKY_CORE_GIT_HASH}\"")
+find_library(MACKY_ZLIB z REQUIRED)
 
 target_include_directories(macky_core
     PUBLIC
@@ -153,6 +166,7 @@ target_link_libraries(macky_core
         "-framework Cocoa"
         "-framework AudioToolbox"
         "-framework CoreAudio"
+        "${MACKY_ZLIB}"
 )
 
 # Optional: Apple Metal Shader Converter (DXIL -> Metal IR for the D3D12 path). Without it the
@@ -543,3 +557,16 @@ target_link_libraries(test_host_dialog
 
 target_compile_options(test_host_dialog PRIVATE -UNDEBUG)
 add_test(NAME host_dialog COMMAND test_host_dialog)
+
+add_executable(test_diag_export tests/test_diag_export.cpp)
+target_link_libraries(test_diag_export PRIVATE macky_core)
+target_compile_options(test_diag_export PRIVATE -UNDEBUG)
+add_test(NAME diag_export COMMAND test_diag_export)
+
+# Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME importar_datos_amigos
+        COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_importar_datos_amigos.py"
+                "$<TARGET_FILE:macky_pso_seed>")
+endif()
