@@ -6,6 +6,7 @@
 
 #include "x86_d3d9_bridge.hpp"
 
+#include "macky/d3d9_shader_translator.hpp"
 #include "macky/d3d9_softraster.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/dev_console.hpp"
@@ -295,6 +296,8 @@ struct DrawCache {
     const char* shader_err = nullptr;
     const char* stage_err = nullptr;
     const char* layout_err = nullptr;
+    // Exactly which shader / vertex element made the section fail (the discard log, DiscardLog).
+    std::string shader_detail, layout_detail;
     bool fill_point = false;          // D3DFILL_POINT: triangles drawn as their vertices (GpuPrimitive::Points)
     bool prog_vs = false, ps30 = false;
     uint32_t stream_mask = 0; // streams the layout reads
@@ -347,7 +350,43 @@ struct Bridge {
     struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false, cpu_depth = false; };
     struct GpuDepth { uint64_t handle = 0; uint32_t w = 0, h = 0; }; // depth-stencil surface (D32F_S8)
     // handle 0: not translatable. cube / volume: samplers declared dcl_cube / dcl_volume.
-    struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; };
+    struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; std::string fail_cause; };
+    // SH-01 / Lote A: why draws leave the Metal path, by cause (cumulative for the process; the
+    // per-frame fallbacks line keeps its own counters). `shaders`: distinct shader objects that
+    // failed for this cause; `draws`: draws that fell back because of it; `example`: the first
+    // full message (instruction included).
+    struct DiscardCause { uint32_t shaders = 0; uint64_t draws = 0; uint64_t first_frame = 0; std::string example; };
+    std::map<std::string, DiscardCause> discard_causes;
+    uint32_t discard_prints = 0;
+    bool discard_new = false;      // a new cause or shader since the last print
+    uint64_t discard_last_frame = 0;
+    uint64_t shaders_created = 0, shaders_failed = 0;
+    // Prints the summary: one header line plus one line per cause, worst first. `why`: "present"
+    // (a new cause showed up, or the periodic one) or "exit".
+    void PrintDiscards(const char* when) {
+        uint64_t total_draws = 0;
+        for (const auto& kv : discard_causes) total_draws += kv.second.draws;
+        if (discard_causes.empty() && shaders_failed == 0) return;
+        std::fprintf(stderr, "[x86 D3D9 descartes] %s frame %llu: shaders sin traducir %llu de %llu, draws fuera de Metal %llu, causas=%zu\n",
+                     when, static_cast<unsigned long long>(dev.frames), static_cast<unsigned long long>(shaders_failed),
+                     static_cast<unsigned long long>(shaders_created), static_cast<unsigned long long>(total_draws), discard_causes.size());
+        std::vector<const std::pair<const std::string, DiscardCause>*> order;
+        for (const auto& kv : discard_causes) order.push_back(&kv);
+        std::sort(order.begin(), order.end(), [](auto* x, auto* y) {
+            return x->second.draws != y->second.draws ? x->second.draws > y->second.draws : x->second.shaders > y->second.shaders;
+        });
+        size_t shown = 0;
+        for (auto* kv : order) {
+            if (++shown > 12) { std::fprintf(stderr, "[x86 D3D9 descartes]   ... y %zu causas mas\n", order.size() - 12); break; }
+            std::fprintf(stderr, "[x86 D3D9 descartes]   %s: shaders=%u draws=%llu (desde el cuadro %llu)%s%s\n", kv->first.c_str(),
+                         kv->second.shaders, static_cast<unsigned long long>(kv->second.draws),
+                         static_cast<unsigned long long>(kv->second.first_frame), kv->second.example.empty() ? "" : " ej: ",
+                         kv->second.example.c_str());
+        }
+        discard_new = false;
+        discard_last_frame = dev.frames;
+    }
+    ~Bridge() { PrintDiscards("al cerrar"); }
     std::unique_ptr<MetalBackend> gpu;
     void* present_layer = nullptr; // CAMetalLayer handed to gpu->SetPresentLayer (PresentToLayer)
     // SetGammaRamp (D3DGAMMARAMP: red, green, blue x 256 WORDs); identity until the game sets one.
@@ -1291,6 +1330,12 @@ uint32_t PresentFrame(Bridge& b) {
                      static_cast<unsigned long long>(b.gpu_fallbacks), static_cast<double>(b.exec->PeekVirtualMicros()) / 1e6);
     }
     ReportFallbacks(b);
+    // New causes print at most every 120 frames (first 8 prints free); otherwise once every 3600 frames.
+    if (b.discard_new ? (b.discard_prints < 8 || b.dev.frames - b.discard_last_frame >= 120)
+                      : (!b.discard_causes.empty() && b.dev.frames - b.discard_last_frame >= 3600)) {
+        ++b.discard_prints;
+        b.PrintDiscards("cuadro");
+    }
     macky::devconsole::PublishFrame(b.dev.draws);
     b.dev.draws = 0;
     b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
@@ -2571,6 +2616,26 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
 }
 
 
+// D3DDECLTYPE / D3DDECLUSAGE names for the discard log ("UDEC3 (13) as NORMAL#0, stream 0").
+std::string ElementDescription(const VertexElement& e) {
+    static const char* const kTypes[] = {"FLOAT1", "FLOAT2", "FLOAT3", "FLOAT4", "D3DCOLOR", "UBYTE4", "SHORT2", "SHORT4",
+                                         "UBYTE4N", "SHORT2N", "SHORT4N", "USHORT2N", "USHORT4N", "UDEC3", "DEC3N",
+                                         "FLOAT16_2", "FLOAT16_4", "UNUSED"};
+    static const char* const kUsages[] = {"POSITION", "BLENDWEIGHT", "BLENDINDICES", "NORMAL", "PSIZE", "TEXCOORD", "TANGENT",
+                                          "BINORMAL", "TESSFACTOR", "POSITIONT", "COLOR", "FOG", "DEPTH", "SAMPLE"};
+    std::string r = e.type < 18 ? kTypes[e.type] : "type?";
+    r += " (" + std::to_string(e.type) + ") as ";
+    r += e.usage < 14 ? kUsages[e.usage] : "usage?";
+    r += "#" + std::to_string(e.index) + ", stream " + std::to_string(e.stream);
+    return r;
+}
+
+// Cause recorded when the shader object failed (GpuShaderFor), for the draws that depend on it.
+std::string FailedShaderCause(Bridge& b, uint32_t obj) {
+    auto it = b.gpu_shaders.find(obj);
+    return it == b.gpu_shaders.end() || it->second.fail_cause.empty() ? std::string("shader not translatable") : it->second.fail_cause;
+}
+
 // The shader object translated and compiled for Metal, once per object (nullptr: it stays on
 // the reference rasterizer; the backend logs why once per bytecode).
 const Bridge::GpuShader* GpuShaderFor(Bridge& b, uint32_t obj) {
@@ -2583,6 +2648,24 @@ const Bridge::GpuShader* GpuShaderFor(Bridge& b, uint32_t obj) {
         sh.sampler_mask = info.sampler_mask;
         sh.cube_mask = info.sampler_cube_mask;
         sh.volume_mask = info.sampler_volume_mask;
+        ++b.shaders_created;
+        if (!sh.handle) {
+            // SH-01: the cause, grouped as "<profile>: <what the translator rejected>"; the text after
+            // " @" (opcode#index) stays in the example. The backend logs the full message once per bytecode.
+            ++b.shaders_failed;
+            std::string full = "empty shader bytecode";
+            std::string profile = "shader";
+            if (!tokens.empty()) {
+                const TranslatedShader tr = D3D9ShaderTranslator().TranslateBytecode(tokens.data(), tokens.size(), "macky_probe");
+                if (!tr.profile.empty()) profile = tr.profile;
+                full = tr.success ? "translated but Metal compilation failed (see the [macky-core] log)" : tr.error;
+            }
+            const size_t at = full.find(" @");
+            sh.fail_cause = profile + ": " + (at == std::string::npos ? full : full.substr(0, at));
+            Bridge::DiscardCause& dc = b.discard_causes[sh.fail_cause];
+            if (dc.shaders++ == 0) { dc.first_frame = b.dev.frames + 1; dc.example = full; }
+            b.discard_new = true;
+        }
         it = b.gpu_shaders.emplace(obj, sh).first;
     }
     return it->second.handle ? &it->second : nullptr;
@@ -2618,12 +2701,13 @@ void RefreshDrawCache(Bridge& b) {
         g.element_count = 0;
         g.pretransformed = false;
         c.layout_err = nullptr;
+        c.layout_detail.clear();
         for (const VertexElement& e : c.elements) {
             if (c.prog_vs) {
                 const GpuVertexFormat f = GpuFormatFromDecl(e.type);
-                if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; break; }
-                if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; break; }
-                if (g.element_count >= kGpuMaxElements) { c.layout_err = "vertex declaration size"; break; }
+                if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; c.layout_detail = ElementDescription(e); break; }
+                if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; c.layout_detail = ElementDescription(e); break; }
+                if (g.element_count >= kGpuMaxElements) { c.layout_err = "vertex declaration size"; c.layout_detail = std::to_string(c.elements.size()) + " elements (max " + std::to_string(kGpuMaxElements) + ")"; break; }
                 g.elements[g.element_count++] = {f, e.stream, e.offset, e.usage, e.index};
                 continue;
             }
@@ -2639,8 +2723,8 @@ void RefreshDrawCache(Bridge& b) {
             else if (e.usage == 3 && e.index == 1) slot = kGpuAttrNormal1;      // second normal (D3DVBF_TWEENING)
             if (slot < 0) continue; // tangents...: not used by the FF path
             const GpuVertexFormat f = GpuFormatFromDecl(e.type);
-            if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; break; }
-            if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; break; }
+            if (f == GpuVertexFormat::Invalid) { c.layout_err = "vertex element type"; c.layout_detail = ElementDescription(e); break; }
+            if (e.stream >= kGpuMaxStreams) { c.layout_err = "vertex stream"; c.layout_detail = ElementDescription(e); break; }
             g.attrs[slot] = {f, e.stream, e.offset};
         }
         if (!c.layout_err && !c.prog_vs && g.attrs[kGpuAttrPosition].format == GpuVertexFormat::Invalid) c.layout_err = "no position";
@@ -2654,16 +2738,17 @@ void RefreshDrawCache(Bridge& b) {
     // The pixel shader is looked up only when the vertex shader translated, as before.
     if (m & (kDirtyVertexFormat | kDirtyShaders)) {
         c.shader_err = nullptr;
+        c.shader_detail.clear();
         c.ps_shader = nullptr;
         g.vertex_shader = g.pixel_shader = 0;
         if (c.prog_vs) {
             const Bridge::GpuShader* sh = GpuShaderFor(b, d.vs);
-            if (!sh) c.shader_err = "vertex shader not translatable";
+            if (!sh) { c.shader_err = "vertex shader not translatable"; c.shader_detail = FailedShaderCause(b, d.vs); }
             else g.vertex_shader = sh->handle;
         }
         if (d.ps && !c.shader_err) {
             const Bridge::GpuShader* sh = GpuShaderFor(b, d.ps);
-            if (!sh) c.shader_err = "pixel shader not translatable";
+            if (!sh) { c.shader_err = "pixel shader not translatable"; c.shader_detail = FailedShaderCause(b, d.ps); }
             else { g.pixel_shader = sh->handle; c.ps_shader = sh; }
         }
         const Res* ps_obj = d.ps ? b.Find(d.ps) : nullptr;
@@ -3098,6 +3183,18 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
     }
     ++b.gpu_fallbacks;
     b.CountFallback(ClassifyFallback(why));
+    {
+        // SH-01: the exact cause of this draw leaving Metal (shader and element details, see DiscardCause).
+        const DrawCache& dc = b.draw_cache;
+        std::string key = why == dc.shader_err && !dc.shader_detail.empty() ? dc.shader_detail
+                        : why == dc.layout_err && !dc.layout_detail.empty() ? std::string("draw: ") + why + ": " + dc.layout_detail
+                        : std::string("draw: ") + why;
+        Bridge::DiscardCause& cause = b.discard_causes[key];
+        if (cause.draws++ == 0 && cause.shaders == 0) { // a draw-level cause seen for the first time
+            cause.first_frame = b.dev.frames + 1;
+            b.discard_new = true;
+        }
+    }
     return false;
 }
 

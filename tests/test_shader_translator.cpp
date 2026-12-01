@@ -681,6 +681,46 @@ void TestSubroutines() {
     std::cout << "[test_shader_translator] subroutines (call / callnz / label, depth 4) compile.\n";
 }
 
+// Lote A / SH-02: vs_3_0 v[a0.x + n] translates (and compiles); a relative input before vs_3_0 and a
+// relative destination still fail, and the error names the instruction that failed (SH-01 diagnostics).
+void TestRelativeInputsAndFailureText() {
+    using namespace l11;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(5), Dst(kInput, 1),
+        Ins(31, 2), Usage(5, 1), Dst(kInput, 2),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),
+        Ins(46, 2), Dst(kAddr, 0, 0x1), Src(kConst, 0, 0x00),                       // mova a0.x, c0.x
+        Ins(1, 3), Dst(kOut, 0), Src(kInput, 1) | 0x2000u, Src(kAddr, 0, 0x00),     // mov o0, v[a0.x + 1]
+        kEnd};
+    const macky::TranslatedShader tv = Translate(vs, "relative input vs_3_0");
+    assert(tv.success);
+    assert(Has(tv.msl_source, "macky_vin[clamp(int(1) + a0.x, 0, 15)]"));
+    CompileMslWithMetalToolchain(tv.msl_source, "la_relative_input_vs30");
+
+    // Before vs_3_0 there is no relative input: the message says which instruction and register.
+    const std::vector<uint32_t> vs2 = {
+        0xFFFE0200u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(1, 2), Dst(kRastOut, 0), Src(kInput, 0) | 0x2000u,
+        kEnd};
+    const macky::TranslatedShader bad = macky::D3D9ShaderTranslator().TranslateBytecode(vs2.data(), vs2.size(), "macky_main");
+    assert(!bad.success);
+    assert(Has(bad.error, "relative addressing of register type 1 (v)"));
+    assert(Has(bad.error, " @mov#"));
+    // Relative destinations stay unsupported (pending): the opcode is in the text.
+    const std::vector<uint32_t> vd = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),
+        Ins(1, 2), Dst(kOut, 0) | 0x2000u, Src(kInput, 0),
+        kEnd};
+    const macky::TranslatedShader rd = macky::D3D9ShaderTranslator().TranslateBytecode(vd.data(), vd.size(), "macky_main");
+    assert(!rd.success && Has(rd.error, "relative destination") && Has(rd.error, " @mov#"));
+    std::cout << "[test_shader_translator] vs_3_0 relative inputs compile; failures name the instruction.\n";
+}
+
 // 3) ps_1_x bump environment and matrix texture ops (sm1 tokens: no length field).
 void TestBumpMapping() {
     using namespace l11;
@@ -1613,6 +1653,7 @@ int main(int argc, char** argv) {
     TestMrtPixelShaderAndVsClip();
     TestPredication();
     TestSubroutines();
+    TestRelativeInputsAndFailureText();
     TestBumpMapping();
     TestGenericVaryingsAndPointSize();
     TestGpuFixedFunction(argc > 0 ? argv[0] : "test_shader_translator");

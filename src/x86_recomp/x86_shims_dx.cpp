@@ -995,12 +995,28 @@ bool InFormatTable(const uint32_t (&table)[N], uint32_t fmt) {
 
 bool D3d9FormatSupported(uint32_t usage, uint32_t rtype, uint32_t fmt) {
     constexpr uint32_t kUsageRenderTarget = 0x1u, kUsageDepthStencil = 0x2u;
-    // DMAP, QUERY_LEGACYBUMPMAP, QUERY_SRGBREAD, QUERY_SRGBWRITE, QUERY_VERTEXTEXTURE.
-    constexpr uint32_t kUnsupportedUsage = 0x4000u | 0x8000u | 0x10000u | 0x40000u | 0x100000u;
+    // DMAP, QUERY_LEGACYBUMPMAP, QUERY_VERTEXTEXTURE. QUERY_SRGBREAD / QUERY_SRGBWRITE are answered below
+    // (Lote A / CAP-01): the backend reads sRGB through an sRGB view of BGRA8 / BC1-3 textures
+    // (D3DSAMP_SRGBTEXTURE, metal_backend.mm SrgbFormat) and writes it in the pixel shader to BGRA8 targets
+    // (D3DRS_SRGBWRITEENABLE, macky_linear_to_srgb); every other format stays NOTAVAILABLE.
+    constexpr uint32_t kUnsupportedUsage = 0x4000u | 0x8000u | 0x100000u;
+    constexpr uint32_t kQuerySrgbRead = 0x10000u, kQuerySrgbWrite = 0x40000u;
     constexpr uint32_t kUsageAutoGenMipmap = 0x400u;
     constexpr uint32_t kRtSurface = 1u, kRtTexture = 3u, kRtVolumeTexture = 4u, kRtCubeTexture = 5u, kRtVertexBuffer = 6u,
                        kRtIndexBuffer = 7u;
     if (usage & kUnsupportedUsage) return false;
+    if (usage & (kQuerySrgbRead | kQuerySrgbWrite)) {
+        // Textures and surfaces only (not buffers, not depth). READ: A8R8G8B8, X8R8G8B8, DXT1-5.
+        // WRITE: A8R8G8B8, X8R8G8B8 as a 2D texture or surface. Then the rest of the query is answered as usual.
+        if (rtype != kRtSurface && rtype != kRtTexture && rtype != kRtCubeTexture && rtype != kRtVolumeTexture) return false;
+        if (usage & kUsageDepthStencil) return false;
+        const bool bgra8 = fmt == 21u || fmt == 22u;
+        const bool dxt = fmt == D3dFourCC('D', 'X', 'T', '1') || fmt == D3dFourCC('D', 'X', 'T', '2') || fmt == D3dFourCC('D', 'X', 'T', '3') ||
+                         fmt == D3dFourCC('D', 'X', 'T', '4') || fmt == D3dFourCC('D', 'X', 'T', '5');
+        if ((usage & kQuerySrgbRead) && !(bgra8 || dxt)) return false;
+        if ((usage & kQuerySrgbWrite) && (!bgra8 || rtype == kRtCubeTexture || rtype == kRtVolumeTexture)) return false;
+        usage &= ~(kQuerySrgbRead | kQuerySrgbWrite);
+    }
     if (rtype == kRtVertexBuffer) return fmt == 100u;                  // D3DFMT_VERTEXDATA
     if (rtype == kRtIndexBuffer) return fmt == 101u || fmt == 102u;    // INDEX16 / INDEX32
     if (rtype == kRtCubeTexture || rtype == kRtVolumeTexture) {
@@ -1061,7 +1077,10 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[7] = 0x001BBEF0u;                                  // DevCaps
     // PrimitiveMiscCaps: | INDEPENDENTWRITEMASKS 0x4000 (COLORWRITEENABLE1..3), MRTINDEPENDENTBITDEPTHS
     // 0x40000 (each RT its own format), MRTPOSTPIXELSHADERBLENDING 0x80000 (blend applies to every RT).
-    w[8] = 0x000FCEF2u;
+    // PERSTAGECONSTANT 0x8000 is NOT advertised: D3DTA_CONSTANT / D3DTSS_CONSTANT are not implemented
+    // (the FF argument reads white, basic.metal ff_arg), and a game reads the cap to choose its path
+    // (D3DPMISCCAPS_PERSTAGECONSTANT, Direct3D 9 "D3DPMISCCAPS"). Lote A / CAP-01; back to 0x000FCEF2 with ST-04.
+    w[8] = 0x000F4EF2u;
     w[9] = 0x07732191u;                                  // RasterCaps (| ANISOTROPY 0x20000: P0.4)
     w[10] = 0x000000FFu;                                 // ZCmpCaps
     w[11] = 0x00003FFFu;                                 // SrcBlendCaps
@@ -1116,7 +1135,10 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[56] = 0u;                                          // MasterAdapterOrdinal
     w[57] = 0u;                                          // AdapterOrdinalInGroup
     w[58] = 1u;                                          // NumberOfAdaptersInGroup
-    w[59] = 0x000003FFu;                                 // DeclTypes
+    // DeclTypes (D3DDTCAPS_*): UBYTE4 0x1, UBYTE4N 0x2, SHORT2N 0x4, SHORT4N 0x8, USHORT2N 0x10, USHORT4N 0x20,
+    // FLOAT16_2 0x100, FLOAT16_4 0x200. UDEC3 0x40 and DEC3N 0x80 are NOT advertised: GpuFormatFromDecl has
+    // no Metal vertex format for them and a draw that uses one is discarded (Lote A / CAP-01, SH-08).
+    w[59] = 0x0000033Fu;                                 // DeclTypes
     w[60] = 4u;                                          // NumSimultaneousRTs: MRT, 4 colour attachments
     w[61] = 0x03000300u;                                 // StretchRectFilterCaps
     w[62] = 1u;                                          // VS20Caps.Caps

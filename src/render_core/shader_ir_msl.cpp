@@ -113,7 +113,7 @@ struct Emitter {
     bool writes_depth = false;
     uint32_t color_out = 0; // oC0..oC3 written (pixel shaders)
     uint32_t max_const = 0;
-    bool any_const = false, rel_const = false;
+    bool any_const = false, rel_const = false, rel_input = false;
     std::map<uint32_t, std::array<int32_t, 4>> defi;
     std::map<uint32_t, uint32_t> defb;
     std::map<uint32_t, const IrIoDecl*> in_decl, out_decl;
@@ -207,12 +207,20 @@ struct Emitter {
     // Register value before swizzle / modifier (a float4 expression).
     std::string Base(const IrOperand& p) {
         const std::string n = std::to_string(p.index);
-        if (p.relative && p.file != IrRegFile::ConstFloat) { Fail("relative addressing of a non-constant register"); return "float4(0.0f)"; }
+        if (p.relative && p.file != IrRegFile::ConstFloat && !(p.file == IrRegFile::Input && !pixel && major >= 3)) {
+            Fail("relative addressing of a register file " + std::to_string(static_cast<int>(p.file)) + " other than constants / vs_3_0 inputs");
+            return "float4(0.0f)";
+        }
         switch (p.file) {
             case IrRegFile::Temp:
                 temps.insert(p.index);
                 return "r" + n;
             case IrRegFile::Input:
+                if (p.relative) {
+                    // vs_3_0 v[a0.x + n] / v[aL + n]: the declared inputs as an array, an undeclared one reads 0.
+                    rel_input = true;
+                    return "macky_vin[clamp(int(" + n + ") + " + RelIndex(p) + ", 0, 15)]";
+                }
                 if (pixel && major < 3) {
                     if (p.index >= 2) break;
                     color_used[p.index] = true;
@@ -865,9 +873,15 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
         if (has_in) msl << "MackyVsIn in [[stage_in]], ";
         msl << "constant float4* c [[buffer(" << kMslVsConstBuffer << ")]], constant MackyMisc& misc [[buffer(" << kMslVsMiscBuffer
             << ")]]) {\n";
+        if (em.rel_input) for (const auto& kv : em.in_decl) em.v_read.insert(kv.first); // v[a0.x + n] can reach any declared input
         for (uint32_t r : em.v_read) {
             if (em.in_decl.count(r)) msl << "    const float4 v" << r << " = float4(in.v" << r << ");\n";
             else msl << "    const float4 v" << r << " = float4(0.0f);\n";
+        }
+        if (em.rel_input) {
+            msl << "    const float4 macky_vin[16] = {";
+            for (uint32_t r = 0; r < 16; ++r) msl << (r ? ", " : "") << (em.in_decl.count(r) ? "v" + std::to_string(r) : std::string("float4(0.0f)"));
+            msl << "};\n";
         }
         declare_common(msl);
         if (major < 3) {

@@ -512,6 +512,33 @@ enum BcReg : uint32_t {
     kBcConstBool = 14, kBcLoop = 15, kBcMisc = 17, kBcLabel = 18, kBcPredicate = 19,
 };
 
+// Names for the shader-failure log (D3DSHADER_PARAM_REGISTER_TYPE and D3DSHADER_INSTRUCTION_OPCODE_TYPE).
+const char* RegTypeName(uint32_t t) {
+    switch (t) {
+        case kBcTemp: return "r"; case kBcInput: return "v"; case kBcConst: return "c"; case kBcAddr: return "a0/t";
+        case kBcRastOut: return "oPos/oFog/oPts"; case kBcAttrOut: return "oD"; case kBcOutput: return "o/oT";
+        case kBcConstInt: return "i"; case kBcColorOut: return "oC"; case kBcDepthOut: return "oDepth";
+        case kBcSampler: return "s"; case kBcConstBool: return "b"; case kBcLoop: return "aL";
+        case kBcMisc: return "vPos/vFace"; case kBcLabel: return "l"; case kBcPredicate: return "p0";
+        default: return "?";
+    }
+}
+
+const char* OpcodeName(uint32_t op) {
+    static const char* const kNames[] = {
+        "nop", "mov", "add", "sub", "mad", "mul", "rcp", "rsq", "dp3", "dp4", "min", "max", "slt", "sge", "exp", "log",
+        "lit", "dst", "lrp", "frc", "m4x4", "m4x3", "m3x4", "m3x3", "m3x2", "call", "callnz", "loop", "ret", "endloop",
+        "label", "dcl", "pow", "crs", "sgn", "abs", "nrm", "sincos", "rep", "endrep", "if", "ifc", "else", "endif",
+        "break", "breakc", "mova", "defb", "defi", "?49", "?50", "?51", "?52", "?53", "?54", "?55", "?56", "?57", "?58",
+        "?59", "?60", "?61", "?62", "?63", "texcoord/texcrd", "texkill", "tex/texld", "texbem", "texbeml", "texreg2ar",
+        "texreg2gb", "texm3x2pad", "texm3x2tex", "texm3x3pad", "texm3x3tex", "?75", "texm3x3spec", "texm3x3vspec",
+        "expp", "logp", "cnd", "def", "texreg2rgb", "texdp3tex", "texm3x2depth", "texdp3", "texm3x3", "texdepth",
+        "cmp", "bem", "dp2add", "dsx", "dsy", "texldd", "setp", "texldl", "breakp",
+    };
+    if (op < sizeof(kNames) / sizeof(kNames[0])) return kNames[op];
+    return op == 0xFFFD ? "phase" : "?";
+}
+
 struct BcParam {
     uint32_t type = 0, num = 0;
     uint32_t mask = 0xF, swizzle = 0xE4, mod = 0, result_mod = 0;
@@ -639,7 +666,12 @@ struct Frontend {
     // Register of a source, before swizzle and modifier.
     bool Base(const BcParam& p, ir::IrOperand* o) {
         const std::string n = std::to_string(p.num);
-        if (p.relative && p.type != kBcConst) return Fail("relative addressing of register type " + std::to_string(p.type));
+        // Relative addressing: constants (all models) and, in vs_3_0, the inputs v[a0.x + n] / v[aL + n]
+        // (D3DSPR_INPUT with D3DSHADER_ADDRMODE_RELATIVE: "Relative addressing of input registers is
+        // supported in vs_3_0", Direct3D 9 "Registers - vs_3_0"). Anything else stays unsupported.
+        if (p.relative && p.type != kBcConst && !(p.type == kBcInput && !pixel && major >= 3))
+            return Fail("relative addressing of register type " + std::to_string(p.type) + " (" + RegTypeName(p.type) + ")" +
+                        (p.type == kBcInput ? " in a pixel shader or before vs_3_0" : ""));
         switch (p.type) {
             case kBcTemp:
                 if (p.num >= 32) break;
@@ -651,6 +683,11 @@ struct Frontend {
                 if (pixel && major < 3 && p.num >= 2) break;
                 if (pixel && major >= 3) ps3_reads.insert(p.num);
                 *o = Reg(ir::IrRegFile::Input, p.num);
+                if (p.relative) {
+                    o->relative = true;
+                    o->rel_file = p.rel_type == kBcLoop ? ir::IrRegFile::Loop : ir::IrRegFile::Address;
+                    o->rel_component = static_cast<uint8_t>(p.rel_comp & 3u);
+                }
                 return true;
             case kBcConst:
                 if (p.relative) {
@@ -699,7 +736,7 @@ struct Frontend {
             default:
                 break;
         }
-        return Fail("source register type " + std::to_string(p.type) + " #" + n);
+        return Fail("source register " + std::string(RegTypeName(p.type)) + n + " (type " + std::to_string(p.type) + ") out of range or unsupported");
     }
 
     static void Swizzle(const BcParam& p, ir::IrOperand* o) {
@@ -765,7 +802,7 @@ struct Frontend {
             case kBcDepthOut: if (pixel) { o = Reg(ir::IrRegFile::Output, kOutPsDepth); ok = true; } break;
             default: break;
         }
-        if (!ok) return Fail("destination register type " + std::to_string(d.type) + " #" + n);
+        if (!ok) return Fail("destination register " + std::string(RegTypeName(d.type)) + n + " (type " + std::to_string(d.type) + ") out of range or unsupported");
         o.write_mask = static_cast<uint8_t>(d.mask ? d.mask : 0xFu);
         out->saturate = (d.result_mod & 1u) != 0;
         out->shift = static_cast<int8_t>(d.shift);
@@ -1181,7 +1218,11 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecodeImpl(const uint32_t* t, 
     auto lower = [&](size_t n) {
         ir::IrInstruction out;
         bool emit = false;
-        if (!fe.Convert(code[n], &out, &emit)) return false;
+        if (!fe.Convert(code[n], &out, &emit)) {
+            // Which instruction made the shader fail: the bridge's discard log groups by the text before " @".
+            fe.error += " @" + std::string(OpcodeName(code[n].op)) + "#" + std::to_string(n);
+            return false;
+        }
         if (emit) prog.code.push_back(out);
         return true;
     };

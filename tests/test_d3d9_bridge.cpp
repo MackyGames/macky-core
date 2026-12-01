@@ -501,6 +501,20 @@ void BuildCapsScript(Script& s, Env& env) {
     ExpectFormat(s, env, kUsageAutoGen, kRtypeVolume, kFmtA8R8G8B8, kNotAvailable);
     ExpectFormat(s, env, kUsageDs, kRtypeCube, kFmtD24S8, kNotAvailable);
     ExpectFormat(s, env, kUsageQueryVertexTexture, kRtypeTexture, kFmtA8R8G8B8, kNotAvailable);
+    // Lote A / CAP-01: sRGB queries only where the backend does sRGB (BGRA8 / BC1-3 read, BGRA8 write).
+    constexpr uint32_t kQuerySrgbRead = 0x10000u, kQuerySrgbWrite = 0x40000u;
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeTexture, kFmtA8R8G8B8, kOk);
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeTexture, kFmtX8R8G8B8, kOk);
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeTexture, kFmtDxt1, kOk);
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeTexture, kFmtDxt5, kOk);
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeCube, kFmtA8R8G8B8, kOk);
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeTexture, 23u, kNotAvailable);      // R5G6B5: decoded, no sRGB view claimed
+    ExpectFormat(s, env, kQuerySrgbRead, kRtypeTexture, kFmtR16F, kNotAvailable);
+    ExpectFormat(s, env, kQuerySrgbWrite, kRtypeSurface, kFmtA8R8G8B8, kOk);
+    ExpectFormat(s, env, kUsageRt | kQuerySrgbWrite, kRtypeTexture, kFmtX8R8G8B8, kOk);
+    ExpectFormat(s, env, kUsageRt | kQuerySrgbWrite, kRtypeTexture, kFmtA16B16G16R16F, kNotAvailable);
+    ExpectFormat(s, env, kQuerySrgbWrite, kRtypeTexture, kFmtDxt1, kNotAvailable); // compressed: not a render target format
+    ExpectFormat(s, env, kUsageDs | kQuerySrgbRead, kRtypeSurface, kFmtD24S8, kNotAvailable);
 
     s.Host([&env] { env.caps = env.e.GuestAlloc(304u); assert(env.caps); });
     s.ComOk(env.d3d9, kD3d9GetDeviceCaps, [&env] { return std::vector<uint32_t>{0u, 1u, env.caps}; });
@@ -522,6 +536,8 @@ void BuildCapsScript(Script& s, Env& env) {
         assert(cap(9) & 0x20000u);                               // D3DPRASTERCAPS_ANISOTROPY
         assert((cap(16) & 0x400u) && (cap(16) & 0x4000000u));    // MINFANISOTROPIC, MAGFANISOTROPIC
         assert(cap(71) == 0u);                       // VertexTextureFilterCaps
+        assert((cap(59) & (0x40u | 0x80u)) == 0u && (cap(59) & 0x33Fu) == 0x33Fu); // DeclTypes: no UDEC3 / DEC3N (Lote A)
+        assert((cap(8) & 0x8000u) == 0u);            // PrimitiveMiscCaps: no PERSTAGECONSTANT until D3DTA_CONSTANT works
         assert(cap(49) >= 0xFFFE0300u && cap(51) >= 0xFFFF0300u); // vs_3_0 / ps_3_0 stay
     });
 }
@@ -1368,6 +1384,47 @@ void Lote12Frame(Script& s, Env& env, Lot4& lot) {
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
 }
 
+// ---- Lote A / SH-01: a shader the translator rejects leaves the draw undrawn, and the log says why
+// (instruction, grouped by cause) in the "[x86 D3D9 descartes]" summary at Present.
+void DiscardLogFrame(Script& s, Env& env) {
+    static StderrCapture cap;
+    static uint32_t verts = 0, ps_tokens = 0, ps = 0;
+    s.Host([&env] {
+        using namespace bc;
+        verts = env.e.GuestAlloc(3u * 20u);
+        const TVtx v[3] = {{10, 10, 0.5f, 1, 0xFFFFFFFFu}, {60, 10, 0.5f, 1, 0xFFFFFFFFu}, {10, 60, 0.5f, 1, 0xFFFFFFFFu}};
+        env.e.WriteGuestBytes(verts, v, sizeof(v));
+        // ps_2_0 with texm3x2pad (a ps_1_x-only instruction): "texm3x*pad outside ps_1_1..1_3 @texm3x2pad#0".
+        const std::vector<uint32_t> tokens = {0xFFFF0200u, Ins(71, 2), Dst(kTemp, 0), Src(kTemp, 1),
+                                              Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), kEnd};
+        ps_tokens = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
+        env.e.WriteGuestBytes(ps_tokens, tokens.data(), tokens.size() * 4u);
+        assert(verts && ps_tokens);
+        cap.Begin();
+    });
+    s.ComOk(env.dev_gpu, kCreatePixelShader, [&env] { return std::vector<uint32_t>{ps_tokens, env.out}; });
+    s.Host([&env] { ps = env.U32(env.out); assert(ps); });
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+    s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{ps}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, verts, 20u}; });
+    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, verts, 20u}; });
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
+    s.Host([] {
+        const std::string log = cap.End();
+        const bool ok = log.find("[x86 D3D9 descartes]") != std::string::npos &&
+                        log.find("shaders sin traducir 1 de ") != std::string::npos &&
+                        log.find("ps_2_0: texm3x*pad outside ps_1_1..1_3: shaders=1 draws=2") != std::string::npos &&
+                        log.find("ej: texm3x*pad outside ps_1_1..1_3 @texm3x2pad#0") != std::string::npos &&
+                        log.find("shader_fail=2") != std::string::npos;
+        if (!ok) std::cerr << "[test_d3d9_bridge] discard log:\n" << log;
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] discarded draws log the shader instruction and a per-cause summary OK.\n";
+    });
+}
+
 void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::string& gpu_log) {
     s.Host([&env] { env.vtx = env.e.GuestAlloc(64u); assert(env.vtx); });
     // Reference rasterizer device: the calls and the depth-stencil bookkeeping.
@@ -1397,10 +1454,9 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     LightPointFrame(s, env, lot);
     P1Frame(s, env, lot);
     Lote12Frame(s, env, lot);
-    s.Host([&cap, &gpu_log] {
-        gpu_log = cap.End();
-        setenv("MACKY_USE_SOFTRASTER", "1", 1);
-    });
+    s.Host([&cap, &gpu_log] { gpu_log = cap.End(); });
+    DiscardLogFrame(s, env);
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
 // ---- P0.3 on the backend: two render targets sharing one depth-stencil occlude each other,
