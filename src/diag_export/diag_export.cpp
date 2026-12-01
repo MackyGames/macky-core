@@ -1,6 +1,7 @@
 #include "macky/diag_export.hpp"
 
 #include "macky/dev_console.hpp"
+#include "macky/locale.hpp"
 #include "macky/pipeline_key.hpp"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -123,8 +124,8 @@ bool WriteZipFile(const fs::path& zip_path, const fs::path& base, const std::vec
     std::vector<ZipEntry> entries;
     for (const std::string& name : names) {
         std::string data;
-        if (!ReadFile(base / name, &data)) { *error = "no se pudo leer " + name; return false; }
-        if (data.size() >= 0xFFFFFFFFull) { *error = name + " es demasiado grande"; return false; }
+        if (!ReadFile(base / name, &data)) { *error = L("macky.diag.err.read", {name}); return false; }
+        if (data.size() >= 0xFFFFFFFFull) { *error = L("macky.diag.err.too_big", {name}); return false; }
         ZipEntry e;
         e.name = name;
         e.usize = static_cast<uint32_t>(data.size());
@@ -165,9 +166,9 @@ bool WriteZipFile(const fs::path& zip_path, const fs::path& base, const std::vec
     Put32(blob, cd_size); Put32(blob, cd_offset); Put16(blob, 0);
     std::error_code ec;
     const fs::path tmp = zip_path.string() + ".tmp";
-    if (!WriteFile(tmp, blob)) { *error = "no se pudo escribir " + tmp.string(); return false; }
+    if (!WriteFile(tmp, blob)) { *error = L("macky.diag.err.write", {tmp.string()}); return false; }
     fs::rename(tmp, zip_path, ec);
-    if (ec) { *error = "no se pudo crear " + zip_path.string(); return false; }
+    if (ec) { *error = L("macky.diag.err.create", {zip_path.string()}); return false; }
     return true;
 }
 
@@ -226,10 +227,10 @@ BundleResult BuildBundle(const Options& o, const std::string& dir) {
     BundleResult r;
     std::error_code ec;
     fs::create_directories(fs::path(dir) / "coverage", ec);
-    if (ec) { r.error = "no se pudo crear " + dir; return r; }
+    if (ec) { r.error = L("macky.diag.err.create", {dir}); return r; }
 
     r.exe_sha256 = o.exe_path.empty() ? "" : Sha256File(o.exe_path);
-    if (r.exe_sha256.empty()) { r.error = "no se pudo leer el ejecutable del juego"; return r; }
+    if (r.exe_sha256.empty()) { r.error = L("macky.diag.err.read_exe"); return r; }
 
     const char* env_home = std::getenv("HOME");
     const char* env_user = std::getenv("USER");
@@ -263,7 +264,7 @@ BundleResult BuildBundle(const Options& o, const std::string& dir) {
         }
     }
     if (r.pso_keys == 0 && r.coverage_instructions == 0) {
-        r.error = "todavía no hay datos de rendimiento: juega un rato y vuelve a intentarlo";
+        r.error = L("macky.diag.err.no_data");
         return r;
     }
 
@@ -297,7 +298,7 @@ BundleResult BuildBundle(const Options& o, const std::string& dir) {
     kv("coverage_instructions", std::to_string(r.coverage_instructions));
     kv("coverage_edges", std::to_string(r.coverage_edges));
     for (const auto& [k, v] : o.extra_info) kv(k, v);
-    if (!WriteFile(fs::path(dir) / "info.txt", info)) { r.error = "no se pudo escribir info.txt"; return r; }
+    if (!WriteFile(fs::path(dir) / "info.txt", info)) { r.error = L("macky.diag.err.write", {std::string("info.txt")}); return r; }
     r.files.insert(r.files.begin(), "info.txt");
     r.ok = true;
     return r;

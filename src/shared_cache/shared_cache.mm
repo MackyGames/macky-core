@@ -3,7 +3,9 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 
+#include "../appkit_menus.h"
 #include "macky/diag_export.hpp"
+#include "macky/locale.hpp"
 #include "macky/seed_update.hpp"
 #include "macky/shared_cache.hpp"
 
@@ -54,18 +56,6 @@ void ExitHook() {
         std::fprintf(stderr, "[cache] chunks=%u enviados=%u descartados=%u en_cola=%u pso+=%u dir+=%llu aristas+=%llu\n", st.chunks_built, st.sent,
                      st.dropped, st.still_queued, st.pso_lines, (unsigned long long)st.addrs, (unsigned long long)st.edges);
     }
-}
-
-NSMenu* HelpMenu() {
-    if (NSApp.helpMenu) return NSApp.helpMenu;
-    NSMenu* main = NSApp.mainMenu;
-    if (!main) { main = [[NSMenu alloc] initWithTitle:@""]; NSApp.mainMenu = main; }
-    NSMenu* sub = [[NSMenu alloc] initWithTitle:@"Ayuda"];
-    NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Ayuda" action:nil keyEquivalent:@""];
-    item.submenu = sub;
-    [main addItem:item];
-    NSApp.helpMenu = sub;
-    return sub;
 }
 
 }  // namespace
@@ -131,14 +121,11 @@ bool Install(const Options& options) {
     @autoreleasepool {
         if (ReadConsent(options.state_dir) == Consent::Unknown) {
             NSAlert* a = [[NSAlert alloc] init];
-            a.messageText = @"¿Compartir tu caché de compilación?";
-            a.informativeText = @"Se envían identificadores de shaders y estados que tu Mac ya compiló, y direcciones del código que corre nativo, "
-                                @"para que el juego cargue y corra más rápido para todos.\n\n"
-                                @"No se envían archivos del juego, partidas, rutas, tu IP ni datos personales. Es anónimo, se manda al cerrar el juego "
-                                @"y puedes apagarlo cuando quieras en Ayuda > Compartir caché de compilación.";
-            NSButton* share = [a addButtonWithTitle:@"Compartir"];
-            NSButton* decline = [a addButtonWithTitle:@"No compartir"];
-            // Nothing preselected (ux/dark-patterns#preselection): no default button, Esc = "No compartir".
+            a.messageText = MackyNS(macky::L("macky.cache.consent_title"));
+            a.informativeText = MackyNS(macky::L("macky.cache.consent_body", {macky::L("macky.menu.help"), macky::L("macky.cache.menu_item")}));
+            NSButton* share = [a addButtonWithTitle:MackyNS(macky::L("macky.cache.share"))];
+            NSButton* decline = [a addButtonWithTitle:MackyNS(macky::L("macky.cache.decline"))];
+            // Nothing preselected (ux/dark-patterns#preselection): no default button, Esc = decline.
             share.keyEquivalent = @"";
             decline.keyEquivalent = @"\033";
             // One question only (ux/dark-patterns#nagging): a "No" is stored and never asked again.
@@ -148,10 +135,10 @@ bool Install(const Options& options) {
         target = [[MackySharedCacheMenuTarget alloc] init];
         g_menu_state_dir = options.state_dir;
         // Menu item with a checkmark, toggled by the user (consent stays reversible).
-        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Compartir caché de compilación" action:@selector(toggle:) keyEquivalent:@""];
+        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:MackyNS(macky::L("macky.cache.menu_item")) action:@selector(toggle:) keyEquivalent:@""];
         item.target = target;
         item.state = ReadConsent(options.state_dir) == Consent::Yes ? NSControlStateValueOn : NSControlStateValueOff;
-        NSMenu* help = HelpMenu();
+        NSMenu* help = MackyHelpMenu();
         if (help.numberOfItems > 0) [help addItem:[NSMenuItem separatorItem]];
         [help addItem:item];
     }

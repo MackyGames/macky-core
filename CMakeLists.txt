@@ -111,6 +111,8 @@ add_library(macky_core STATIC
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
     src/dev_console/dev_console_panel.mm
+    src/locale/locale.cpp
+    src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
     src/shared_cache/shared_cache.cpp
@@ -126,6 +128,7 @@ set_source_files_properties(
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/dev_console/dev_console_panel.mm
+    src/locale/locale.mm
     src/diag_export/diag_export.mm
     src/shared_cache/shared_cache.mm
     src/win32_shims/host_dialog.mm
@@ -550,8 +553,35 @@ target_link_libraries(test_dev_console
     PRIVATE
         macky_core
 )
+target_compile_definitions(test_dev_console PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_test(NAME dev_console COMMAND test_dev_console)
+
+# Localization of MackyGames' own interface (include/macky/locale.hpp). The tables in locale/ are copied into
+# each game's bundle by macky_bundle_locale() below.
+add_executable(test_locale tests/test_locale.cpp)
+target_link_libraries(test_locale PRIVATE macky_core)
+target_compile_options(test_locale PRIVATE -UNDEBUG)
+target_compile_definitions(test_locale PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME locale COMMAND test_locale)
+
+# macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
+# Resources/locale/macky and the game's to Resources/locale (what macky::locale::Init reads by default).
+function(macky_bundle_locale target)
+    cmake_parse_arguments(ARG "" "GAME_DIR" "" ${ARGN})
+    set(_dest "$<TARGET_BUNDLE_CONTENT_DIR:${target}>/Resources/locale")
+    file(GLOB _core_tables CONFIGURE_DEPENDS "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/locale/*.strings")
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_dest}/macky"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_core_tables} "${_dest}/macky"
+        COMMENT "Copying macky-core locale tables into ${target}.app")
+    if(ARG_GAME_DIR)
+        file(GLOB _game_tables CONFIGURE_DEPENDS "${ARG_GAME_DIR}/*.strings")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_game_tables} "${_dest}"
+            COMMENT "Copying game locale tables into ${target}.app")
+    endif()
+endfunction()
 
 add_executable(test_host_dialog
     tests/test_host_dialog.cpp

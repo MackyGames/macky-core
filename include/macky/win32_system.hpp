@@ -43,6 +43,14 @@ inline constexpr uint32_t kDefaultDesktopHeight = 720u;
 void SetHostPrimaryDisplaySize(uint32_t width, uint32_t height);
 void GetHostPrimaryDisplaySize(uint32_t& width, uint32_t& height);
 
+// Language the guest sees as its user/system locale: GetUserDefaultLCID, GetSystemDefaultLCID,
+// GetUserDefaultUILanguage, GetSystemDefaultUILanguage and GetThreadLocale all return it. The host sets it
+// once at startup from the language chosen with macky/locale.hpp (the game reads it to pick its text);
+// until then it is 0x0409 (en-US), exactly what the shims always returned. Thread-safe; 0 restores it.
+inline constexpr uint32_t kDefaultGuestLcid = 0x0409u;
+void SetGuestLcid(uint32_t lcid);
+uint32_t GetGuestLcid();
+
 struct MEMORYSTATUS {
     DWORD dwLength;
     DWORD dwMemoryLoad;

@@ -1,5 +1,7 @@
 #include "macky/dev_console.hpp"
 
+#include "macky/locale.hpp"
+
 #include <mach/mach.h>
 #include <unistd.h>
 
@@ -152,34 +154,56 @@ LogTee::~LogTee() {
 
 // ---- Formatting ----
 
-const char* StateLabel(RunState s) {
-    switch (s) {
-        case RunState::kRunning: return "Corriendo";
-        case RunState::kPossiblyHung: return "Posiblemente colgado";
-        default: return "Detenido";
+namespace {
+
+std::string StateLabel(const Snapshot& snap) {
+    switch (snap.state) {
+        case RunState::kRunning: return L("macky.devconsole.state.running");
+        case RunState::kPossiblyHung: return L("macky.devconsole.state.hung", {locale::Arg::Fixed(snap.seconds_without_progress, 0)});
+        default: return L("macky.devconsole.state.stopped");
     }
 }
 
+// Code points, so that padding stays right with accented letters (CJK labels are wider than one column
+// in a monospaced font: that is accepted).
+size_t CodePoints(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+}
+
+}  // namespace
+
 std::string FormatSnapshot(const Snapshot& s) {
-    char buf[640];
-    int n = std::snprintf(buf, sizeof(buf), "Estado:      %s", StateLabel(s.state));
-    if (s.state == RunState::kPossiblyHung)
-        n += std::snprintf(buf + n, sizeof(buf) - n, " (sin avance hace %.0f s)", s.seconds_without_progress);
-    n += std::snprintf(buf + n, sizeof(buf) - n, "\nPasos/s:     %.2f M  (total %.1f M)", s.steps_per_sec / 1e6,
-                       static_cast<double>(s.steps_total) / 1e6);
-    n += std::snprintf(buf + n, sizeof(buf) - n, "\nFPS:         %.1f  (draws/frame %llu, frames %llu)", s.fps,
-                       static_cast<unsigned long long>(s.draws_last_frame),
-                       static_cast<unsigned long long>(s.frames_total));
-    n += std::snprintf(buf + n, sizeof(buf) - n, "\nRAM (RSS):   %.0f MB", static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0));
-    if (s.has_eip)
-        n += std::snprintf(buf + n, sizeof(buf) - n, "\nUltimo EIP:  0x%08x  (interpretado)", s.last_eip);
-    else
-        n += std::snprintf(buf + n, sizeof(buf) - n, "\nUltimo EIP:  -");
-    if (s.native_active)
-        std::snprintf(buf + n, sizeof(buf) - n, "\nCodigo:      ARM64 nativo activo (%.0f llamadas/s)", s.native_calls_per_sec);
-    else
-        std::snprintf(buf + n, sizeof(buf) - n, "\nCodigo:      interprete (sin llamadas nativas)");
-    return std::string(buf);
+    using locale::Arg;
+    const std::string state = StateLabel(s);
+    std::vector<std::pair<std::string, std::string>> rows;
+    rows.emplace_back(L("macky.devconsole.label.state"), state);
+    rows.emplace_back(L("macky.devconsole.label.steps"),
+                      L("macky.devconsole.value.steps", {Arg::Fixed(s.steps_per_sec / 1e6, 2), Arg::Fixed(static_cast<double>(s.steps_total) / 1e6, 1)}));
+    rows.emplace_back(L("macky.devconsole.label.fps"),
+                      L("macky.devconsole.value.fps", {Arg::Fixed(s.fps, 1), static_cast<unsigned long long>(s.draws_last_frame),
+                                                       static_cast<unsigned long long>(s.frames_total)}));
+    rows.emplace_back(L("macky.devconsole.label.ram"),
+                      L("macky.devconsole.value.ram", {Arg::Fixed(static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0), 0)}));
+    if (s.has_eip) {
+        char eip[16];
+        std::snprintf(eip, sizeof(eip), "%08x", s.last_eip);
+        rows.emplace_back(L("macky.devconsole.label.eip"), L("macky.devconsole.value.eip", {eip}));
+    } else {
+        rows.emplace_back(L("macky.devconsole.label.eip"), "-");
+    }
+    rows.emplace_back(L("macky.devconsole.label.code"),
+                      s.native_active ? L("macky.devconsole.value.native", {Arg::Fixed(s.native_calls_per_sec, 0)})
+                                      : L("macky.devconsole.value.interpreter"));
+    size_t width = 0;
+    for (const auto& r : rows) width = std::max(width, CodePoints(r.first));
+    std::string out;
+    for (const auto& r : rows) {
+        if (!out.empty()) out += '\n';
+        out += r.first + std::string(width - CodePoints(r.first), ' ') + "  " + r.second;
+    }
+    return out;
 }
 
 uint64_t ProcessRssBytes() {
@@ -227,7 +251,7 @@ bool Install(const Options& opt) {
 
     ui::PanelHooks hooks;
     hooks.log = ring;
-    hooks.title = opt.app_name + " - Consola de desarrollo";
+    hooks.title = L("macky.devconsole.title", {opt.app_name});
     hooks.poll = [agg, frames, probe, t0]() {
         Sample s;
         s.t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -241,7 +265,7 @@ bool Install(const Options& opt) {
     ui::InstallMenuAndPanel(hooks);
     detail::g_frame_metrics.store(frames, std::memory_order_release);
     g_installed = true;
-    std::fprintf(stderr, "[devconsole] activa (View > Consola de desarrollo)\n");
+    std::fprintf(stderr, "[devconsole] activa (View > Consola de desarrollo / Development console)\n");
     return true;
 }
 

@@ -3,6 +3,7 @@
 // nothing while hidden.
 #import <AppKit/AppKit.h>
 
+#include "../appkit_menus.h"
 #include "macky/dev_console.hpp"
 
 using macky::devconsole::FormatSnapshot;
@@ -59,7 +60,7 @@ using macky::devconsole::ui::PanelHooks;
     _status.translatesAutoresizingMaskIntoConstraints = NO;
     _status.selectable = YES;
 
-    NSButton* copy = [NSButton buttonWithTitle:@"Copiar log" target:self action:@selector(copyLog:)];
+    NSButton* copy = [NSButton buttonWithTitle:MackyNS(macky::L("macky.devconsole.copy_log")) target:self action:@selector(copyLog:)];
     copy.translatesAutoresizingMaskIntoConstraints = NO;
 
     _scroll = [[NSScrollView alloc] init];
@@ -155,35 +156,12 @@ namespace macky::devconsole::ui {
 
 static MackyDevConsoleController* g_controller = nil;
 
-// "View" menu: reuse the one SDL/AppKit already made, else create it right before "Window".
-static NSMenu* FindOrCreateViewMenu() {
-    NSMenu* main = NSApp.mainMenu;
-    if (!main) {
-        main = [[NSMenu alloc] initWithTitle:@""];
-        NSApp.mainMenu = main;
-    }
-    NSMenu* windowsMenu = NSApp.windowsMenu;
-    NSInteger windowIdx = -1;
-    for (NSInteger i = 0; i < main.numberOfItems; ++i) {
-        NSMenuItem* it = [main itemAtIndex:i];
-        if ([it.submenu.title isEqualToString:@"View"]) return it.submenu;
-        if (windowIdx < 0 && ((windowsMenu && it.submenu == windowsMenu) || [it.submenu.title isEqualToString:@"Window"]))
-            windowIdx = i;
-    }
-    NSMenu* sub = [[NSMenu alloc] initWithTitle:@"View"];
-    NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""];
-    item.submenu = sub;
-    if (windowIdx >= 0) [main insertItem:item atIndex:windowIdx];
-    else [main addItem:item];
-    return sub;
-}
-
 void InstallMenuAndPanel(const PanelHooks& hooks) {
     @autoreleasepool {
         g_controller = [[MackyDevConsoleController alloc] initWithHooks:hooks];
-        NSMenu* view = FindOrCreateViewMenu();
+        NSMenu* view = MackyViewMenu();
         if (view.numberOfItems > 0) [view addItem:[NSMenuItem separatorItem]];
-        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Consola de desarrollo"
+        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:MackyNS(macky::L("macky.devconsole.menu_item"))
                                                       action:@selector(toggle:)
                                                keyEquivalent:@"d"];
         item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;

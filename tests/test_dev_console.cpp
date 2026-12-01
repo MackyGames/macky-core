@@ -1,5 +1,6 @@
 // Non-UI parts of the dev console: metrics aggregation, hang detection, ring log, fd tee.
 #include "macky/dev_console.hpp"
+#include "macky/locale.hpp"
 
 #include <unistd.h>
 
@@ -93,10 +94,17 @@ void TestFormat() {
     s.has_eip = true;
     s.last_eip = 0x6fc375;
     s.rss_bytes = 512ull * 1024 * 1024;
-    const std::string t = FormatSnapshot(s);
-    CHECK(t.find("Posiblemente colgado") != std::string::npos);
+    macky::locale::LoadTables({std::string(MACKY_CORE_SOURCE_DIR) + "/locale"}, "es", "en");
+    std::string t = FormatSnapshot(s);
+    CHECK(t.find("Posiblemente colgado (sin avance hace 7 s)") != std::string::npos);
+    CHECK(t.find("Estado:") == 0);  // labels padded to the same column
+    CHECK(t.find("Último EIP:") != std::string::npos);
     CHECK(t.find("0x006fc375") != std::string::npos);
     CHECK(t.find("512 MB") != std::string::npos);
+    macky::locale::LoadTables({std::string(MACKY_CORE_SOURCE_DIR) + "/locale"}, "en", "en");
+    t = FormatSnapshot(s);
+    CHECK(t.find("Possibly hung (no progress for 7 s)") != std::string::npos);
+    CHECK(t.find("State:      ") == 0);  // "RAM (RSS):" is the longest label (10)
     CHECK(ParseFlag("1") && ParseFlag("true") && !ParseFlag("0") && !ParseFlag(""));
     CHECK(ProcessRssBytes() > 0);
 }

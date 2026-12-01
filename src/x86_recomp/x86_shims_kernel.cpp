@@ -2361,16 +2361,16 @@ void X86HybridExecutor::RegisterKernelShims() {
         cpu.regs[0] = (sz > len) ? len : (len + 1); return true;
     });
     RegisterImportHandler("GetUserDefaultLCID", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = 0x0409u; return true; // en-US
+        cpu.regs[0] = GetGuestLcid(); return true; // guest language (SetGuestLcid); en-US by default
     });
     RegisterImportHandler("GetSystemDefaultLCID", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = 0x0409u; return true;
+        cpu.regs[0] = GetGuestLcid(); return true;
     });
     RegisterImportHandler("GetUserDefaultUILanguage", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = 0x0409u; return true;
+        cpu.regs[0] = GetGuestLcid(); return true;
     });
     RegisterImportHandler("GetSystemDefaultUILanguage", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = 0x0409u; return true;
+        cpu.regs[0] = GetGuestLcid(); return true;
     });
     RegisterImportHandler("VerSetConditionMask", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t lo = 0, hi = 0, tm = 0, cond = 0;
@@ -2867,7 +2867,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false; (void)p; cpu.regs[0] = 1u; return true;
     });
     RegisterImportHandler("GetThreadLocale", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = 0x0409u; return true;
+        cpu.regs[0] = GetGuestLcid(); return true;
     });
     RegisterImportHandler("SetThreadLocale", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t loc = 0; if (!exec.Pop32(cpu, loc)) return false; (void)loc; cpu.regs[0] = 1u; return true;

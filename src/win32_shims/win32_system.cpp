@@ -259,6 +259,13 @@ std::atomic<uint64_t> g_host_display_size{
 
 } // namespace
 
+namespace {
+std::atomic<uint32_t> g_guest_lcid{kDefaultGuestLcid};
+}  // namespace
+
+void SetGuestLcid(uint32_t lcid) { g_guest_lcid.store(lcid ? lcid : kDefaultGuestLcid, std::memory_order_relaxed); }
+uint32_t GetGuestLcid() { return g_guest_lcid.load(std::memory_order_relaxed); }
+
 void SetHostPrimaryDisplaySize(uint32_t width, uint32_t height) {
     if (width == 0 || height == 0) {
         width = kDefaultDesktopWidth;

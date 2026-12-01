@@ -4,7 +4,9 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 
+#include "../appkit_menus.h"
 #include "macky/diag_export.hpp"
+#include "macky/locale.hpp"
 
 #include <ctime>
 
@@ -49,21 +51,18 @@ std::string BundleVersion() {
     const macky::diag::BundleResult r = macky::diag::BuildZip(_options, zip.UTF8String);
     NSAlert* alert = [[NSAlert alloc] init];
     if (r.ok) {
-        alert.messageText = @"Datos de rendimiento listos";
-        alert.informativeText = [NSString stringWithFormat:
-            @"Se creó el archivo en el Escritorio:\n%@\n\n"
-            @"Tiene %u pipelines, %llu direcciones de código recorridas, la versión de tu Mac y un log recortado sin rutas personales. "
-            @"No sale nada de tu Mac: mándanos el .zip tú mismo.",
-            zip, r.pso_keys, static_cast<unsigned long long>(r.coverage_instructions)];
-        [alert addButtonWithTitle:@"Mostrar en Finder"];
-        [alert addButtonWithTitle:@"Cerrar"];
+        alert.messageText = MackyNS(macky::L("macky.diag.ok_title"));
+        alert.informativeText = MackyNS(macky::L("macky.diag.ok_body",
+            {std::string(zip.UTF8String), r.pso_keys, static_cast<unsigned long long>(r.coverage_instructions)}));
+        [alert addButtonWithTitle:MackyNS(macky::L("macky.diag.show_in_finder"))];
+        [alert addButtonWithTitle:MackyNS(macky::L("macky.diag.close"))];
         if ([alert runModal] == NSAlertFirstButtonReturn)
             [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ [NSURL fileURLWithPath:zip] ]];
     } else {
         alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = @"No se pudo armar el archivo";
-        alert.informativeText = [NSString stringWithUTF8String:r.error.c_str()] ?: @"";
-        [alert addButtonWithTitle:@"Cerrar"];
+        alert.messageText = MackyNS(macky::L("macky.diag.fail_title"));
+        alert.informativeText = MackyNS(r.error);
+        [alert addButtonWithTitle:MackyNS(macky::L("macky.diag.close"))];
         [alert runModal];
     }
 }
@@ -74,35 +73,12 @@ namespace macky::diag {
 
 static MackyDiagExportController* g_controller = nil;
 
-// "Help" menu: reuse NSApp.helpMenu / one titled Help or Ayuda, else create it at the end.
-static NSMenu* FindOrCreateHelpMenu() {
-    NSMenu* main = NSApp.mainMenu;
-    if (!main) {
-        main = [[NSMenu alloc] initWithTitle:@""];
-        NSApp.mainMenu = main;
-    }
-    if (NSApp.helpMenu) return NSApp.helpMenu;
-    for (NSInteger i = 0; i < main.numberOfItems; ++i) {
-        NSMenu* sub = [main itemAtIndex:i].submenu;
-        if ([sub.title isEqualToString:@"Help"] || [sub.title isEqualToString:@"Ayuda"]) {
-            NSApp.helpMenu = sub;
-            return sub;
-        }
-    }
-    NSMenu* sub = [[NSMenu alloc] initWithTitle:@"Ayuda"];
-    NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Ayuda" action:nil keyEquivalent:@""];
-    item.submenu = sub;
-    [main addItem:item];
-    NSApp.helpMenu = sub;
-    return sub;
-}
-
 bool Install(const Options& options) {
     if (!NSApp) return false;
     @autoreleasepool {
         g_controller = [[MackyDiagExportController alloc] initWithOptions:options];
-        NSMenu* help = FindOrCreateHelpMenu();
-        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Enviar datos de rendimiento…"
+        NSMenu* help = MackyHelpMenu();
+        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:MackyNS(macky::L("macky.diag.menu_item"))
                                                       action:@selector(send:)
                                                keyEquivalent:@""];
         item.target = g_controller;
