@@ -49,7 +49,17 @@ public:
 
 // The fallback: Available() == false, every Translate fails with a logged reason.
 std::unique_ptr<DxilTranslator> CreateUnavailableDxilTranslator();
+// Metal Shader Converter (only in builds that found libmetalirconverter; see MetalShaderConverterLinked).
+// `cache_dir` (e.g. ~/Library/Application Support/MackyGames/<Game>) keeps translated metallibs in
+// "<cache_dir>/dxil/<key>.mkdx", keyed by DXIL bytes + stage + root signature + converter version;
+// empty = memory cache only.
+bool MetalShaderConverterLinked();
+std::unique_ptr<DxilTranslator> CreateMetalShaderConverterTranslator(const std::string& cache_dir);
+// Diagnostics: the converter's JSON for `desc`, built by the translator (false) or by the
+// converter's own D3D12 blob import, IRVersionedRootSignatureDescriptorCreateFromBlob (true).
+// Both must match. "" when the converter is not linked or rejects the description.
+std::string MetalShaderConverterRootSignatureJson(const RootSignatureDesc& desc, bool via_blob_import);
 // The best translator this build has (Metal Shader Converter if linked, else the fallback).
-std::unique_ptr<DxilTranslator> CreateDefaultDxilTranslator();
+std::unique_ptr<DxilTranslator> CreateDefaultDxilTranslator(const std::string& cache_dir = "");
 
 } // namespace macky::d3d12

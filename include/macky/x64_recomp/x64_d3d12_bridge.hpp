@@ -49,8 +49,11 @@ struct X64D3d12BridgeConfig {
     // the features that level needs are implemented).
     uint32_t max_feature_level = 0xb000;
     // DXIL -> Metal translator used at pipeline state creation. nullptr: the bridge creates
-    // d3d12::CreateDefaultDxilTranslator().
+    // d3d12::CreateDefaultDxilTranslator(shader_cache_dir).
     std::shared_ptr<d3d12::DxilTranslator> translator;
+    // Disk cache root for translated shaders: ~/Library/Application Support/MackyGames/<Game>
+    // (never inside the .app). Empty: memory cache only.
+    std::string shader_cache_dir;
     // Print every bridged call (diagnostics).
     bool trace = false;
 };

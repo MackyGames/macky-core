@@ -4,6 +4,7 @@
 // (mov rax, [rcx]; call [rax + 8 * slot]) or an export trampoline.
 
 #include "macky/d3d12/d3d12_root_signature.hpp"
+#include "macky/d3d12/dxil_translator.hpp"
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
@@ -14,9 +15,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <unistd.h>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -315,8 +318,9 @@ void TestBridge() {
 
     // CheckFeatureSupport
     const uint64_t fd = g.Alloc(32);
-    g.ex.WriteU32(fd, 0x65);
-    assert(g.Hr(dev, slot::CheckFeatureSupport, {7, fd, 4}) == S_OK && g.R32(fd) == 0x51);   // SHADER_MODEL
+    g.ex.WriteU32(fd, 0x67);   // SHADER_MODEL: min(requested, translator's highest)
+    const uint32_t sm = macky::d3d12::MetalShaderConverterLinked() ? 0x66 : 0x51;
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {7, fd, 4}) == S_OK && g.R32(fd) == sm);
     g.ex.WriteU32(fd, 2);
     assert(g.Hr(dev, slot::CheckFeatureSupport, {12, fd, 4}) == S_OK && g.R32(fd) == 2);     // ROOT_SIGNATURE 1.1
     g.ex.WriteU32(fd, 0);
@@ -553,10 +557,151 @@ void TestBridge() {
               << " pending entries logged)" << std::endl;
 }
 
+// A root signature that covers every register of spaces 0..7 with one unbounded range per table
+// (SRV, UAV, CBV, and samplers either as tables or as static samplers s0..s15 of space 0). Only a
+// measuring device for the converter: the bridge always uses the game's own root signature.
+macky::d3d12::RootSignatureDesc CatchAllRootSignature(bool static_samplers) {
+    using namespace macky::d3d12;
+    RootSignatureDesc d;
+    d.version = kRootSignatureVersion1_1;
+    d.flags = 0x1;   // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    for (uint32_t space = 0; space < 8; ++space) {
+        for (uint32_t type : {kRangeSrv, kRangeUav, kRangeCbv, kRangeSampler}) {
+            if (type == kRangeSampler && static_samplers) continue;
+            RootParameter p;
+            p.ranges.push_back({type, 0xFFFFFFFFu, 0, space, type == kRangeSampler ? 0u : 0x1u /*DESCRIPTORS_VOLATILE*/, 0});
+            d.params.push_back(p);
+        }
+    }
+    if (static_samplers) {
+        for (uint32_t r = 0; r < 16; ++r) {
+            StaticSampler s;
+            s.filter = 0x15;   // MIN_MAG_MIP_LINEAR
+            s.max_lod = 3.402823466e+38f;
+            s.shader_register = r;
+            d.samplers.push_back(s);
+        }
+    }
+    return d;
+}
+
+macky::d3d12::ShaderStage StageFromName(const std::string& n) {
+    using macky::d3d12::ShaderStage;
+    if (n.find("_ps_") != std::string::npos) return ShaderStage::Pixel;
+    if (n.find("_cs_") != std::string::npos) return ShaderStage::Compute;
+    if (n.find("_hs_") != std::string::npos) return ShaderStage::Hull;
+    if (n.find("_ds_") != std::string::npos) return ShaderStage::Domain;
+    if (n.find("_gs_") != std::string::npos) return ShaderStage::Geometry;
+    return ShaderStage::Vertex;
+}
+
+void TestMetalShaderConverter() {
+    using namespace macky::d3d12;
+    if (!MetalShaderConverterLinked()) {
+        std::cout << "[x64_d3d12_bridge] Metal Shader Converter not linked: translator tests skipped" << std::endl;
+        return;
+    }
+    char tmpl[] = "/tmp/macky_dxil_cache_XXXXXX";
+    const char* cache = mkdtemp(tmpl);
+    assert(cache);
+    auto tr = CreateMetalShaderConverterTranslator(cache);
+    assert(tr->Available() && tr->HighestShaderModel() == 0x66);
+    const uint8_t junk[64] = {'D', 'X', 'B', 'C'};
+    DxilTranslation t = tr->Translate(junk, sizeof(junk), ShaderStage::Vertex, nullptr);
+    assert(!t.ok && t.error.find("IRCompilerAllocCompileAndLink") != std::string::npos);
+    // Root signatures with and without static samplers are accepted by
+    // IRRootSignatureCreateFromDescriptor (the failure moves on to the bogus DXIL).
+    for (bool st : {false, true}) {
+        const RootSignatureDesc rs = CatchAllRootSignature(st);
+        t = tr->Translate(junk, sizeof(junk), ShaderStage::Pixel, &rs);
+        assert(!t.ok && t.error.find("IRCompilerAllocCompileAndLink") != std::string::npos);
+    }
+    // The descriptor the translator builds equals the converter's own import of the D3D12 blob
+    // (1.0 promoted to 1.1, unbounded ranges, root descriptors, static samplers).
+    {
+        RootSignatureDesc v10;
+        RootParameter srv_table, smp_table, consts, cbv, uav;
+        srv_table.ranges = {{kRangeSrv, 0xFFFFFFFFu, 0, 1, 0, 0}, {kRangeUav, 4, 0, 0, 0, kDescriptorRangeOffsetAppend}};
+        smp_table.ranges = {{kRangeSampler, 8, 0, 0, 0, 0}};
+        smp_table.visibility = 5;
+        consts.type = kRootParam32BitConstants;
+        consts.num_32bit_values = 3;
+        cbv.type = kRootParamCbv;
+        cbv.shader_register = 1;
+        uav.type = kRootParamUav;
+        uav.shader_register = 2;
+        uav.space = 3;
+        v10.params = {srv_table, smp_table, consts, cbv, uav};
+        StaticSampler s;
+        s.shader_register = 9;
+        s.filter = 0x55;
+        s.address_u = 3;
+        s.max_lod = 12.0f;
+        v10.samplers = {s};
+        v10.flags = 0x1;
+        RootSignatureDesc v11 = v10;  // copy
+        v11.version = kRootSignatureVersion1_1;
+        v11.params[0].ranges[0].flags = 0x8;   // DATA_STATIC_WHILE_SET_AT_EXECUTE
+        v11.params[3].flags = 0x4;              // DATA_STATIC
+        const RootSignatureDesc catch_all = CatchAllRootSignature(true);
+        const std::vector<const RootSignatureDesc*> descs = {&v10, &v11, &catch_all};
+        for (const RootSignatureDesc* d : descs) {
+            const std::string mine = MetalShaderConverterRootSignatureJson(*d, false);
+            const std::string apple = MetalShaderConverterRootSignatureJson(*d, true);
+            if (mine != apple) std::printf("mine:  %s\napple: %s\n", mine.c_str(), apple.c_str());
+            assert(!mine.empty() && mine == apple);
+        }
+    }
+
+    // Real DXIL (AoMRT's shader cache extracted outside the repo): MACKY_DXIL_DIR.
+    if (const char* dir = std::getenv("MACKY_DXIL_DIR")) {
+        const RootSignatureDesc tables = CatchAllRootSignature(false), statics = CatchAllRootSignature(true);
+        int total = 0, plain = 0, with_tables = 0, with_statics = 0, cached = 0;
+        std::string first_ok;
+        std::vector<uint8_t> first_lib;
+        std::map<std::string, int> reasons;
+        if (DIR* dp = opendir(dir)) {
+            while (dirent* de = readdir(dp)) {
+                const std::string n = de->d_name;
+                if (n.size() < 5 || n.substr(n.size() - 5) != ".dxil") continue;
+                std::ifstream f(std::string(dir) + "/" + n, std::ios::binary);
+                std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
+                const ShaderStage stage = StageFromName(n);
+                ++total;
+                plain += tr->Translate(b.data(), b.size(), stage, nullptr).ok ? 1 : 0;
+                const DxilTranslation a = tr->Translate(b.data(), b.size(), stage, &tables);
+                if (a.ok) {
+                    ++with_tables;
+                    assert(a.metallib.size() > 4 && std::memcmp(a.metallib.data(), "MTLB", 4) == 0 && !a.entry.empty());
+                    if (first_ok.empty()) { first_ok = std::string(dir) + "/" + n; first_lib = a.metallib; }
+                } else {
+                    ++reasons[a.error];
+                }
+                with_statics += tr->Translate(b.data(), b.size(), stage, &statics).ok ? 1 : 0;
+            }
+            closedir(dp);
+        }
+        std::printf("[x64_d3d12_bridge] MSC on %d real DXIL: %d without root signature, %d with sampler tables, "
+                    "%d with static samplers\n", total, plain, with_tables, with_statics);
+        for (const auto& kv : reasons) std::printf("    %5d x %s\n", kv.second, kv.first.c_str());
+        // A fresh translator over the same cache directory reads the metallib back from disk.
+        if (!first_ok.empty()) {
+            auto again = CreateMetalShaderConverterTranslator(cache);
+            std::ifstream f(first_ok, std::ios::binary);
+            std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
+            const DxilTranslation c = again->Translate(b.data(), b.size(), StageFromName(first_ok), &tables);
+            cached = c.ok && c.metallib == first_lib ? 1 : 0;
+            assert(cached);
+        }
+    }
+    std::cout << "[x64_d3d12_bridge] Metal Shader Converter translator OK" << std::endl;
+}
+
 } // namespace
 
 int main() {
     TestRootSignatureFormat();
+    TestMetalShaderConverter();
     TestBridge();
     std::cout << "[x64_d3d12_bridge] all tests passed" << std::endl;
     return 0;

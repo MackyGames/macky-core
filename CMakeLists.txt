@@ -151,6 +151,24 @@ target_link_libraries(macky_core
         "-framework CoreAudio"
 )
 
+# Optional: Apple Metal Shader Converter (DXIL -> Metal IR for the D3D12 path). Without it the
+# build keeps the explicit "unavailable" translator (dxil_translator.cpp).
+find_library(MACKY_METAL_IRCONVERTER_LIB metalirconverter PATHS /usr/local/lib)
+find_path(MACKY_METAL_IRCONVERTER_INCLUDE metal_irconverter/metal_irconverter.h PATHS /usr/local/include)
+if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
+    message(STATUS "Metal Shader Converter: ${MACKY_METAL_IRCONVERTER_LIB}")
+    target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/dxil_translator_msc.cpp)
+    set_source_files_properties(src/render_core/frontends/d3d12/dxil_translator_msc.cpp
+        PROPERTIES INCLUDE_DIRECTORIES "${MACKY_METAL_IRCONVERTER_INCLUDE}")
+    set_source_files_properties(src/render_core/frontends/d3d12/dxil_translator.cpp
+        PROPERTIES COMPILE_DEFINITIONS MACKY_HAS_METAL_IRCONVERTER=1)
+    # Install name @rpath/libmetalirconverter.dylib: CMake adds the build-tree rpath for a library
+    # linked by full path (a bundled .app must ship the dylib in Frameworks/ with its own rpath).
+    target_link_libraries(macky_core PUBLIC "${MACKY_METAL_IRCONVERTER_LIB}")
+else()
+    message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
+endif()
+
 add_executable(hello_d3d9_triangle
     examples/hello_d3d9_triangle.cpp
 )

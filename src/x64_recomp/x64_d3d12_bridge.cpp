@@ -209,7 +209,7 @@ using Impl = std::map<std::string, Body>;
 class Bridge final : public X64D3d12Bridge {
 public:
     Bridge(X64HybridExecutor& ex, const X64D3d12BridgeConfig& cfg) : ex_(ex), cfg_(cfg) {
-        translator_ = cfg.translator ? cfg.translator : std::shared_ptr<DxilTranslator>(CreateDefaultDxilTranslator());
+        translator_ = cfg.translator ? cfg.translator : std::shared_ptr<DxilTranslator>(CreateDefaultDxilTranslator(cfg.shader_cache_dir));
     }
 
     const std::map<std::string, uint64_t>& PendingCalls() const override { return pending_; }

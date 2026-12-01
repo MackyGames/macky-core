@@ -47,6 +47,20 @@ std::unique_ptr<DxilTranslator> CreateUnavailableDxilTranslator() {
     return std::make_unique<UnavailableDxilTranslator>();
 }
 
-std::unique_ptr<DxilTranslator> CreateDefaultDxilTranslator() { return CreateUnavailableDxilTranslator(); }
+#if MACKY_HAS_METAL_IRCONVERTER
+bool MetalShaderConverterLinked() { return true; }
+// CreateMetalShaderConverterTranslator lives in dxil_translator_msc.cpp.
+#else
+bool MetalShaderConverterLinked() { return false; }
+std::unique_ptr<DxilTranslator> CreateMetalShaderConverterTranslator(const std::string&) {
+    return CreateUnavailableDxilTranslator();
+}
+std::string MetalShaderConverterRootSignatureJson(const RootSignatureDesc&, bool) { return {}; }
+#endif
+
+std::unique_ptr<DxilTranslator> CreateDefaultDxilTranslator(const std::string& cache_dir) {
+    return MetalShaderConverterLinked() ? CreateMetalShaderConverterTranslator(cache_dir)
+                                        : CreateUnavailableDxilTranslator();
+}
 
 } // namespace macky::d3d12
