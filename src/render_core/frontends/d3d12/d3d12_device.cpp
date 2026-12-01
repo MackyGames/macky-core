@@ -19,6 +19,11 @@ namespace {
 
 void Log(const char* what) { std::fprintf(stderr, "[d3d12] %s\n", what); }
 
+bool IsQueueType(D3D12_COMMAND_LIST_TYPE t) {
+    return t == D3D12_COMMAND_LIST_TYPE_DIRECT || t == D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+           t == D3D12_COMMAND_LIST_TYPE_COPY;
+}
+
 // gpu stages a D3D12 resource state is used by (source or destination of a barrier).
 uint8_t StagesFor(uint32_t state) {
     constexpr uint8_t kAll = kStageVertex | kStageFragment | kStageCompute | kStageBlit;
@@ -806,22 +811,25 @@ std::unique_ptr<D3D12Device> D3D12Device::Create(std::unique_ptr<GpuDevice> gpu)
 D3D12Device::~D3D12Device() = default;
 
 std::unique_ptr<D3D12CommandQueue> D3D12Device::CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC& desc) {
-    if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        Log("CreateCommandQueue: only DIRECT queues in this slice");
+    // DIRECT, COMPUTE and COPY queues all submit to the device's single MTL4CommandQueue: D3D12
+    // only promises ordering through fences, never concurrency between queues, so serializing
+    // them is a valid schedule. BUNDLE is not a queue type (E_INVALIDARG on Windows).
+    if (!IsQueueType(desc.Type)) {
+        Log("CreateCommandQueue: BUNDLE (or an unknown type) is not a queue type");
         return nullptr;
     }
     return std::unique_ptr<D3D12CommandQueue>(new D3D12CommandQueue(*gpu_, desc));
 }
 
 std::unique_ptr<D3D12CommandAllocator> D3D12Device::CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type) {
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT) return nullptr;
+    if (!IsQueueType(type)) return nullptr;   // bundles: open
     return std::unique_ptr<D3D12CommandAllocator>(new D3D12CommandAllocator(type));
 }
 
 std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_t, D3D12_COMMAND_LIST_TYPE type,
                                                                          D3D12CommandAllocator* allocator,
                                                                          D3D12PipelineState* initial_state) {
-    if (type != D3D12_COMMAND_LIST_TYPE_DIRECT || !allocator) return nullptr;
+    if (!IsQueueType(type) || !allocator) return nullptr;
     std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type));
     if (l->Reset(allocator, initial_state) != S_OK) return nullptr;
     return l;

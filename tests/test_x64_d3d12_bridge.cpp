@@ -1,0 +1,563 @@
+// Guest COM bridge for d3d12.dll / dxgi.dll (x64_d3d12_bridge): every call below is made the way
+// x64 game code makes it, by a hand-assembled guest stub that loads RCX/RDX/R8/R9 (+XMM3), puts
+// the remaining arguments above the 32-byte shadow space and CALLs through the object's vtable
+// (mov rax, [rcx]; call [rax + 8 * slot]) or an export trampoline.
+
+#include "macky/d3d12/d3d12_root_signature.hpp"
+#include "macky/x64_recomp/x64_d3d12_bridge.hpp"
+#include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_shims_crt.hpp"
+
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+using macky::X64CpuState;
+using macky::X64HybridExecutor;
+using macky::X64RunResult;
+using macky::X64StopReason;
+
+namespace {
+
+constexpr uint64_t kCode = 0x10000;
+constexpr uint64_t kData = 0x20000;
+constexpr uint64_t kDataSize = 0x40000;
+
+constexpr uint32_t S_OK = 0, S_FALSE = 1;
+constexpr uint32_t E_NOTIMPL = 0x80004001u, E_NOINTERFACE = 0x80004002u, E_INVALIDARG = 0x80070057u;
+constexpr uint32_t DXGI_ERROR_INVALID_CALL = 0x887A0001u, DXGI_ERROR_NOT_FOUND = 0x887A0002u;
+constexpr uint32_t DXGI_ERROR_UNSUPPORTED = 0x887A0004u, DXGI_ERROR_SDK_COMPONENT_MISSING = 0x887A002Du;
+
+using Iid = std::array<uint8_t, 16>;
+Iid MakeIid(uint32_t d1, uint16_t d2, uint16_t d3, std::array<uint8_t, 8> d4) {
+    Iid r{};
+    std::memcpy(r.data(), &d1, 4);
+    std::memcpy(r.data() + 4, &d2, 2);
+    std::memcpy(r.data() + 6, &d3, 2);
+    std::memcpy(r.data() + 8, d4.data(), 8);
+    return r;
+}
+const Iid IID_IDXGIFactory4 = MakeIid(0x1bc6ea02, 0xef36, 0x464f, {0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a});
+const Iid IID_IDXGIFactory6 = MakeIid(0xc1b6694f, 0xff09, 0x44a9, {0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17});
+const Iid IID_IDXGIFactory7 = MakeIid(0xa4966eed, 0x76db, 0x44da, {0x84, 0xc1, 0xee, 0x9a, 0x7a, 0xfb, 0x20, 0xa8});
+const Iid IID_IDXGIFactory = MakeIid(0x7b7166ec, 0x21c7, 0x44ae, {0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69});
+const Iid IID_IDXGIAdapter1 = MakeIid(0x29038f61, 0x3839, 0x4626, {0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05});
+const Iid IID_IDXGISwapChain3 = MakeIid(0x94d99bdb, 0xf1f8, 0x4ab0, {0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1});
+const Iid IID_ID3D12Device = MakeIid(0x189819f1, 0x1db6, 0x4b57, {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7});
+const Iid IID_ID3D12Device5 = MakeIid(0x8b4f173b, 0x2fea, 0x4b80, {0x8f, 0x58, 0x43, 0x07, 0x19, 0x1a, 0xb9, 0x5d});
+const Iid IID_ID3D12CommandQueue = MakeIid(0x0ec870a6, 0x5d7e, 0x4c22, {0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed});
+const Iid IID_ID3D12CommandAllocator = MakeIid(0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24});
+const Iid IID_ID3D12GraphicsCommandList = MakeIid(0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55});
+const Iid IID_ID3D12Fence = MakeIid(0x0a753dcf, 0xc4d8, 0x4b91, {0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76});
+const Iid IID_ID3D12DescriptorHeap = MakeIid(0x8efb471d, 0x616c, 0x4f49, {0x90, 0xf7, 0x12, 0x7b, 0xb7, 0x63, 0xfa, 0x51});
+const Iid IID_ID3D12Resource = MakeIid(0x696442be, 0xa72e, 0x4059, {0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad});
+const Iid IID_ID3D12RootSignature = MakeIid(0xc54a6b66, 0x72df, 0x4ee8, {0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14});
+const Iid IID_ID3D12PipelineState = MakeIid(0x765a30f3, 0xf624, 0x4c6f, {0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45});
+const Iid IID_ID3D12Debug = MakeIid(0x344488b7, 0x6846, 0x474b, {0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0});
+
+struct Guest {
+    X64HybridExecutor ex;
+    std::shared_ptr<macky::X64D3d12Bridge> bridge;
+    uint64_t next = kData;
+
+    Guest() {
+        assert(ex.Reset());
+        assert(ex.MapRegion(kCode, 0x1000, "code"));
+        assert(ex.MapRegion(kData, kDataSize, "data"));
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        bridge = macky::RegisterX64D3d12Bridge(ex);
+    }
+
+    uint64_t Alloc(size_t n) {
+        const uint64_t va = next;
+        next += (n + 15) & ~size_t(15);
+        assert(next <= kData + kDataSize);
+        std::vector<uint8_t> z(n, 0);
+        ex.WriteMem(va, z.data(), n);
+        return va;
+    }
+    uint64_t Put(const void* p, size_t n) {
+        const uint64_t va = Alloc(n);
+        ex.WriteMem(va, p, n);
+        return va;
+    }
+    uint64_t Put(const Iid& iid) { return Put(iid.data(), iid.size()); }
+    uint64_t R64(uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; }
+    uint32_t R32(uint64_t va) { uint32_t v = 0; ex.ReadU32(va, v); return v; }
+
+    // Assembles and runs: sub rsp, 0x88; stack args; [movq xmm3]; RCX/RDX/R8/R9; call; add; ret.
+    uint64_t Run(bool com, uint64_t target, int slot, const std::vector<uint64_t>& args, const float* xmm3) {
+        std::vector<uint8_t> c;
+        auto emit = [&c](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+        auto imm32 = [&c](uint32_t v) { for (int i = 0; i < 4; ++i) c.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+        auto imm64 = [&c](uint64_t v) { for (int i = 0; i < 8; ++i) c.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+        emit({0x48, 0x81, 0xEC}); imm32(0x88);                       // sub rsp, 0x88
+        for (size_t i = 4; i < args.size(); ++i) {
+            emit({0x48, 0xB8}); imm64(args[i]);                      // mov rax, imm64
+            emit({0x48, 0x89, 0x84, 0x24}); imm32(static_cast<uint32_t>(0x20 + 8 * (i - 4)));   // mov [rsp+d], rax
+        }
+        if (xmm3) {
+            uint32_t bits;
+            std::memcpy(&bits, xmm3, 4);
+            emit({0x48, 0xB8}); imm64(bits);
+            emit({0x66, 0x48, 0x0F, 0x6E, 0xD8});                    // movq xmm3, rax
+        }
+        const uint8_t mov_reg[4][2] = {{0x48, 0xB9}, {0x48, 0xBA}, {0x49, 0xB8}, {0x49, 0xB9}};
+        for (size_t i = 0; i < 4 && i < args.size(); ++i) { emit({mov_reg[i][0], mov_reg[i][1]}); imm64(args[i]); }
+        if (com) {
+            emit({0x48, 0x8B, 0x01});                                // mov rax, [rcx]
+            emit({0xFF, 0x90}); imm32(static_cast<uint32_t>(8 * slot));   // call [rax + 8*slot]
+        } else {
+            emit({0x48, 0xB8}); imm64(target);
+            emit({0xFF, 0xD0});                                      // call rax
+        }
+        emit({0x48, 0x81, 0xC4}); imm32(0x88);                       // add rsp, 0x88
+        emit({0xC3});
+        assert(ex.WriteMem(kCode, c.data(), c.size()));
+        X64RunResult r = ex.Run(kCode, 10000000);
+        if (r.reason != X64StopReason::Returned) {
+            std::fprintf(stderr, "stop %s: %s (%s!%s)\n", macky::X64StopReasonName(r.reason), r.error.c_str(),
+                         r.import_dll.c_str(), r.import_function.c_str());
+            assert(false);
+        }
+        return r.final_cpu.gpr[X64CpuState::RAX];
+    }
+    // COM method `slot` of `obj` (args exclude `this`). HRESULT-sized results are zero-extended.
+    uint64_t Com(uint64_t obj, int slot, std::vector<uint64_t> args = {}, const float* xmm3 = nullptr) {
+        args.insert(args.begin(), obj);
+        return Run(true, 0, slot, args, xmm3);
+    }
+    uint32_t Hr(uint64_t obj, int slot, std::vector<uint64_t> args = {}, const float* xmm3 = nullptr) {
+        return static_cast<uint32_t>(Com(obj, slot, std::move(args), xmm3));
+    }
+    uint64_t Export(const char* dll, const char* fn, const std::vector<uint64_t>& args) {
+        return Run(false, ex.AddImportTrampoline(dll, fn), 0, args, nullptr);
+    }
+    // Creates through `slot` with (args..., riid, ppv) and returns the object.
+    uint64_t Create(uint64_t obj, int slot, std::vector<uint64_t> args, const Iid& iid) {
+        const uint64_t out = Alloc(8);
+        args.push_back(Put(iid));
+        args.push_back(out);
+        const uint32_t hr = Hr(obj, slot, args);
+        if (hr != S_OK) std::fprintf(stderr, "create slot %d -> 0x%08x\n", slot, hr);
+        assert(hr == S_OK);
+        return R64(out);
+    }
+    uint32_t Release(uint64_t obj) { return static_cast<uint32_t>(Com(obj, 2)); }
+};
+
+// Vtable slots (d3d12.h / dxgi*.h order).
+namespace slot {
+constexpr int QI = 0;   // AddRef = 1, Release = 2 (Guest::Release)
+// IDXGIObject 3..6, IDXGIFactory*
+constexpr int GetParent = 6, EnumAdapters1 = 12, CreateSwapChainForHwnd = 15, GetCreationFlags = 25,
+              FactoryCheckFeatureSupport = 28, EnumAdapterByGpuPreference = 29;
+constexpr int AdapterGetDesc1 = 10;
+// ID3D12Device
+constexpr int GetNodeCount = 7, CreateCommandQueue = 8, CreateCommandAllocator = 9, CreateGraphicsPipelineState = 10,
+              CreateCommandList = 12, CheckFeatureSupport = 13, CreateDescriptorHeap = 14,
+              GetDescriptorHandleIncrementSize = 15, CreateRootSignature = 16, CreateRenderTargetView = 20,
+              CreateDepthStencilView = 21, CreateCommittedResource = 27, CreateHeap = 28, CreateFence = 36,
+              GetAdapterLuid = 43;
+// ID3D12CommandQueue / Allocator / Fence / DescriptorHeap / Resource
+constexpr int ExecuteCommandLists = 10, QueueSignal = 14, QueueGetDesc = 18;
+constexpr int GetCompletedValue = 8, SetEventOnCompletion = 9;
+constexpr int GetCPUDescriptorHandleForHeapStart = 9;
+constexpr int Map = 8, ResourceGetDesc = 10, GetGPUVirtualAddress = 11;
+// ID3D12GraphicsCommandList
+constexpr int GetType = 8, Close = 9, Reset = 10, CopyBufferRegion = 15, ResourceBarrier = 26,
+              OMSetRenderTargets = 46, ClearDepthStencilView = 47, ClearRenderTargetView = 48;
+// IDXGISwapChain3
+constexpr int Present = 8, GetBuffer = 9, ResizeBuffers = 13, GetDesc1 = 18, GetCurrentBackBufferIndex = 36;
+// ID3DBlob
+constexpr int GetBufferPointer = 3, GetBufferSize = 4;
+} // namespace slot
+
+std::vector<uint8_t> BlobBytes(Guest& g, uint64_t blob) {
+    const uint64_t p = g.Com(blob, slot::GetBufferPointer);
+    const uint64_t n = g.Com(blob, slot::GetBufferSize);
+    std::vector<uint8_t> v(n);
+    g.ex.ReadMem(p, v.data(), n);
+    return v;
+}
+
+void TestRootSignatureFormat() {
+    using namespace macky::d3d12;
+    RootSignatureDesc d;
+    d.version = kRootSignatureVersion1_1;
+    RootParameter table;
+    table.ranges.push_back({kRangeSrv, 0xFFFFFFFFu, 0, 1, 0x1, 0});   // unbounded bindless SRVs
+    table.ranges.push_back({kRangeCbv, 2, 3, 0, 0, kDescriptorRangeOffsetAppend});
+    RootParameter consts;
+    consts.type = kRootParam32BitConstants;
+    consts.shader_register = 0;
+    consts.num_32bit_values = 4;
+    consts.visibility = 1;
+    RootParameter cbv;
+    cbv.type = kRootParamCbv;
+    cbv.shader_register = 1;
+    cbv.flags = 0x2;
+    d.params = {table, consts, cbv};
+    StaticSampler s;
+    s.filter = 0x15;
+    s.max_lod = 1000.0f;
+    s.shader_register = 2;
+    d.samplers = {s};
+    d.flags = 0x1;
+    std::vector<uint8_t> blob;
+    std::string err;
+    assert(SerializeRootSignature(d, blob, err));
+    assert(DxbcChecksumValid(blob.data(), blob.size()));
+    RootSignatureDesc back;
+    assert(ParseRootSignature(blob.data(), blob.size(), back, err));
+    assert(back.version == kRootSignatureVersion1_1 && back.flags == 0x1);
+    assert(back.params.size() == 3 && back.params[0].ranges.size() == 2);
+    assert(back.params[0].ranges[0].num_descriptors == 0xFFFFFFFFu && back.params[0].ranges[0].space == 1);
+    assert(back.params[0].ranges[0].flags == 0x1 && back.params[0].ranges[1].offset == kDescriptorRangeOffsetAppend);
+    assert(back.params[1].num_32bit_values == 4 && back.params[1].visibility == 1);
+    assert(back.params[2].flags == 0x2 && back.params[2].shader_register == 1);
+    assert(back.samplers.size() == 1 && back.samplers[0].max_lod == 1000.0f && back.samplers[0].shader_register == 2);
+    // A corrupted byte breaks the checksum; truncation is refused by the parser.
+    blob[blob.size() - 1] ^= 0xFF;
+    assert(!DxbcChecksumValid(blob.data(), blob.size()));
+    assert(!ParseRootSignature(blob.data(), 30, back, err));
+    // Version 1.0 cannot carry range flags; a table cannot mix samplers with SRVs.
+    d.version = kRootSignatureVersion1_0;
+    assert(!SerializeRootSignature(d, blob, err));
+    d.version = kRootSignatureVersion1_1;
+    d.params[0].ranges.push_back({kRangeSampler, 1, 0, 0, 0, 0});
+    assert(!SerializeRootSignature(d, blob, err));
+
+    // Optional: the checksum against real DXIL containers (AoMRT's shader cache extracted outside
+    // the repo). MACKY_DXIL_DIR = a folder of .dxil files.
+    if (const char* dir = std::getenv("MACKY_DXIL_DIR")) {
+        int ok = 0, total = 0;
+        if (DIR* dp = opendir(dir)) {
+            while (dirent* de = readdir(dp)) {
+                const std::string n = de->d_name;
+                if (n.size() < 5 || n.substr(n.size() - 5) != ".dxil") continue;
+                std::ifstream f(std::string(dir) + "/" + n, std::ios::binary);
+                std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
+                ++total;
+                ok += DxbcChecksumValid(b.data(), b.size()) ? 1 : 0;
+            }
+            closedir(dp);
+        }
+        std::cout << "[x64_d3d12_bridge] DXBC checksum on " << total << " real DXIL containers: " << ok << " valid"
+                  << std::endl;
+        assert(ok == total);
+    }
+    std::cout << "[x64_d3d12_bridge] root signature RTS0 + DXBC checksum OK" << std::endl;
+}
+
+void TestBridge() {
+    Guest g;
+    auto& br = *g.bridge;
+
+    // ---- DXGI factory and adapter ----
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory2", {1, g.Put(IID_IDXGIFactory4), out}) ==
+           DXGI_ERROR_SDK_COMPONENT_MISSING);   // DXGI_CREATE_FACTORY_DEBUG without a debug layer
+    assert(g.R64(out) == 0);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    assert(factory && br.RefCount(factory) == 1);
+    assert(g.Hr(factory, slot::QI, {g.Put(IID_IDXGIFactory6), out}) == S_OK && g.R64(out) == factory);
+    assert(br.RefCount(factory) == 2 && g.Release(factory) == 1);
+    assert(g.Hr(factory, slot::QI, {g.Put(IID_IDXGIFactory7), out}) == E_NOINTERFACE && g.R64(out) == 0);
+    assert(g.Hr(factory, slot::GetCreationFlags) == 0);
+    const uint64_t tearing = g.Alloc(4);
+    assert(g.Hr(factory, slot::FactoryCheckFeatureSupport, {0, tearing, 4}) == S_OK && g.R32(tearing) == 0);
+
+    assert(g.Hr(factory, slot::EnumAdapters1, {1, out}) == DXGI_ERROR_NOT_FOUND);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: device tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    const uint64_t desc1 = g.Alloc(312);
+    assert(g.Hr(adapter, slot::AdapterGetDesc1, {desc1}) == S_OK);
+    assert(g.R32(desc1 + 256) == 0x106B);   // VendorId: Apple
+    uint16_t c0 = 0;
+    g.ex.ReadMem(desc1, &c0, 2);
+    assert(c0 == 'A');                      // "Apple M..." in UTF-16
+    assert(g.Hr(adapter, slot::GetParent, {g.Put(IID_IDXGIFactory), out}) == S_OK && g.R64(out) == factory);
+    g.Release(factory);
+    const uint64_t adapter2 = g.Create(factory, slot::EnumAdapterByGpuPreference, {0, 1}, IID_IDXGIAdapter1);
+    assert(adapter2 && adapter2 != adapter);
+    assert(g.Release(adapter2) == 0);
+
+    // ---- D3D12 device ----
+    assert(g.Export("d3d12.dll", "#102", {g.Put(IID_ID3D12Debug), out}) == DXGI_ERROR_SDK_COMPONENT_MISSING);
+    assert(g.Export("d3d12.dll", "#101", {adapter, 0xc000, g.Put(IID_ID3D12Device), out}) == E_INVALIDARG);
+    assert(g.Export("d3d12.dll", "#101", {adapter, 0xb000, g.Put(IID_ID3D12Device), 0}) == S_FALSE);
+    const uint32_t dhr = static_cast<uint32_t>(g.Export("d3d12.dll", "#101", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}));
+    if (dhr == DXGI_ERROR_UNSUPPORTED) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: device tests skipped" << std::endl;
+        return;
+    }
+    assert(dhr == S_OK);
+    const uint64_t dev = g.R64(out);
+    // One device per adapter: a second D3D12CreateDevice returns the live one.
+    assert(g.Export("d3d12.dll", "D3D12CreateDevice", {0, 0xb000, g.Put(IID_ID3D12Device5), out}) == S_OK);
+    assert(g.R64(out) == dev && br.RefCount(dev) == 2 && g.Release(dev) == 1);
+    assert(g.Com(dev, slot::GetNodeCount) == 1);
+    const uint64_t luid = g.Alloc(8);
+    assert(g.Com(dev, slot::GetAdapterLuid, {luid}) == luid);   // UDT return: hidden pointer in RDX, echoed in RAX
+
+    // CheckFeatureSupport
+    const uint64_t fd = g.Alloc(32);
+    g.ex.WriteU32(fd, 0x65);
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {7, fd, 4}) == S_OK && g.R32(fd) == 0x51);   // SHADER_MODEL
+    g.ex.WriteU32(fd, 2);
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {12, fd, 4}) == S_OK && g.R32(fd) == 2);     // ROOT_SIGNATURE 1.1
+    g.ex.WriteU32(fd, 0);
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {1, fd, 16}) == S_OK && g.R32(fd + 8) == 1); // ARCHITECTURE: UMA
+    const uint32_t levels[2] = {0xb000, 0xc000};
+    const uint64_t lv = g.Put(levels, sizeof(levels));
+    g.ex.WriteU32(fd, 2);
+    g.ex.WriteU64(fd + 8, lv);
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {2, fd, 24}) == S_OK && g.R32(fd + 16) == 0xb000);
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {0, fd, 32}) == E_NOTIMPL);                  // OPTIONS: pending
+    assert(br.PendingCalls().count("ID3D12Device::CheckFeatureSupport feature 0") == 1);
+    assert(g.Hr(dev, slot::CreateHeap, {0, 0, 0}) == E_NOTIMPL);                             // unimplemented slot
+    assert(br.PendingCalls().count("ID3D12Device5::CreateHeap") == 1);
+
+    // Queues of every type, allocator, list (CreateCommandList has two stack arguments).
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+    const uint32_t qdesc_compute[4] = {2, 0, 0, 0}, qdesc_copy[4] = {3, 0, 0, 0}, qdesc_bundle[4] = {1, 0, 0, 0};
+    const uint64_t cq = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc_compute, 16)}, IID_ID3D12CommandQueue);
+    const uint64_t xq = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc_copy, 16)}, IID_ID3D12CommandQueue);
+    assert(g.Hr(dev, slot::CreateCommandQueue, {g.Put(qdesc_bundle, 16), g.Put(IID_ID3D12CommandQueue), out}) == E_INVALIDARG);
+    const uint64_t qd = g.Alloc(16);
+    assert(g.Com(cq, slot::QueueGetDesc, {qd}) == qd && g.R32(qd) == 2);
+    assert(br.RefCount(dev) == 4);   // the caller's reference + three queues
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, 0}, IID_ID3D12GraphicsCommandList);
+    assert(g.Com(list, slot::GetType) == 0);
+    assert(g.Hr(list, slot::Close) == S_OK);
+    const uint64_t fence = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+
+    // Upload -> readback copy through guest-mapped memory.
+    const uint32_t upload_heap[5] = {2, 0, 0, 1, 1}, readback_heap[5] = {3, 0, 0, 1, 1};
+    uint8_t buf_desc[56] = {};
+    const uint32_t dim_buffer = 1;
+    const uint64_t width = 256;
+    const uint32_t one = 1;
+    std::memcpy(buf_desc, &dim_buffer, 4);
+    std::memcpy(buf_desc + 16, &width, 8);
+    std::memcpy(buf_desc + 24, &one, 4);
+    const uint16_t one16 = 1;
+    std::memcpy(buf_desc + 28, &one16, 2);
+    std::memcpy(buf_desc + 30, &one16, 2);
+    std::memcpy(buf_desc + 36, &one, 4);   // SampleDesc.Count
+    const uint32_t layout_row_major = 1;
+    std::memcpy(buf_desc + 44, &layout_row_major, 4);
+    const uint64_t bd = g.Put(buf_desc, sizeof(buf_desc));
+    const uint64_t upload = g.Create(dev, slot::CreateCommittedResource, {g.Put(upload_heap, 20), 0, bd, 0xAC3, 0},
+                                     IID_ID3D12Resource);
+    const uint64_t readback = g.Create(dev, slot::CreateCommittedResource, {g.Put(readback_heap, 20), 0, bd, 0x400, 0},
+                                       IID_ID3D12Resource);
+    assert(g.Com(upload, slot::GetGPUVirtualAddress) != 0);
+    const uint64_t rd = g.Alloc(56);
+    assert(g.Com(upload, slot::ResourceGetDesc, {rd}) == rd && g.R64(rd + 16) == 256);
+    assert(g.Hr(upload, slot::Map, {0, 0, out}) == S_OK);
+    const uint64_t up_ptr = g.R64(out);
+    assert(up_ptr);
+    std::vector<uint8_t> pattern(256);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>(i * 7 + 3);
+    g.ex.WriteMem(up_ptr, pattern.data(), pattern.size());   // persistently mapped: no Unmap
+    assert(g.Hr(list, slot::Reset, {alloc, 0}) == S_OK);
+    g.Com(list, slot::CopyBufferRegion, {readback, 0, upload, 0, 256});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    const uint64_t lists = g.Put(&list, 8);
+    g.Com(queue, slot::ExecuteCommandLists, {1, lists});
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 1}) == S_OK);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {1, 0}) == S_OK);   // NULL event: blocks
+    assert(g.Com(fence, slot::GetCompletedValue) == 1);
+    assert(g.Hr(readback, slot::Map, {0, 0, out}) == S_OK);
+    std::vector<uint8_t> got(256);
+    g.ex.ReadMem(g.R64(out), got.data(), got.size());
+    assert(got == pattern);
+
+    // SetEventOnCompletion with a Win32 event registered before the queue signal that reaches it.
+    const uint64_t ev = g.Export("kernel32.dll", "CreateEventW", {0, 1, 0, 0});
+    assert(ev);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {2, ev}) == S_OK);
+    assert(g.Export("kernel32.dll", "WaitForSingleObject", {ev, 0}) == 0x102);   // WAIT_TIMEOUT: not yet
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 2}) == S_OK);
+    assert(g.Export("kernel32.dll", "WaitForSingleObject", {ev, 0}) == 0);       // WAIT_OBJECT_0
+
+    // Render target + depth: descriptor heaps (UDT handle return), views, clears, barrier.
+    const uint32_t rtv_heap_desc[4] = {2, 2, 0, 0}, dsv_heap_desc[4] = {3, 1, 0, 0};
+    const uint64_t rtv_heap = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(rtv_heap_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t dsv_heap = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(dsv_heap_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t h_ret = g.Alloc(8);
+    assert(g.Com(rtv_heap, slot::GetCPUDescriptorHandleForHeapStart, {h_ret}) == h_ret);
+    const uint64_t rtv = g.R64(h_ret);
+    assert(rtv != 0);
+    assert(g.Com(dsv_heap, slot::GetCPUDescriptorHandleForHeapStart, {h_ret}) == h_ret);
+    const uint64_t dsv = g.R64(h_ret);
+    const uint32_t inc = static_cast<uint32_t>(g.Com(dev, slot::GetDescriptorHandleIncrementSize, {2}));
+    assert(inc > 0);
+    const uint32_t default_heap[5] = {1, 0, 0, 1, 1};
+    uint8_t tex_desc[56] = {};
+    const uint32_t dim_tex2d = 3, fmt_rgba8 = 28, fmt_d32 = 40, rt_flag = 1, ds_flag = 2;
+    const uint64_t tex_w = 64;
+    const uint32_t tex_h = 64;
+    std::memcpy(tex_desc, &dim_tex2d, 4);
+    std::memcpy(tex_desc + 16, &tex_w, 8);
+    std::memcpy(tex_desc + 24, &tex_h, 4);
+    std::memcpy(tex_desc + 28, &one16, 2);
+    std::memcpy(tex_desc + 30, &one16, 2);
+    std::memcpy(tex_desc + 32, &fmt_rgba8, 4);
+    std::memcpy(tex_desc + 36, &one, 4);
+    std::memcpy(tex_desc + 48, &rt_flag, 4);
+    const float clear_rgba[5] = {0, 0.25f, 0.5f, 0.75f, 1.0f};   // {Format, Color[4]} of D3D12_CLEAR_VALUE
+    uint8_t cv[20];
+    std::memcpy(cv, &fmt_rgba8, 4);
+    std::memcpy(cv + 4, clear_rgba + 1, 16);
+    const uint64_t tex = g.Create(dev, slot::CreateCommittedResource,
+                                  {g.Put(default_heap, 20), 0, g.Put(tex_desc, 56), 0x4, g.Put(cv, 20)}, IID_ID3D12Resource);
+    std::memcpy(tex_desc + 32, &fmt_d32, 4);
+    std::memcpy(tex_desc + 48, &ds_flag, 4);
+    const uint64_t depth = g.Create(dev, slot::CreateCommittedResource,
+                                    {g.Put(default_heap, 20), 0, g.Put(tex_desc, 56), 0x10, 0}, IID_ID3D12Resource);
+    g.Com(dev, slot::CreateRenderTargetView, {tex, 0, rtv});
+    g.Com(dev, slot::CreateDepthStencilView, {depth, 0, dsv});
+    const size_t pending_before = br.PendingCalls().size();
+    assert(g.Hr(list, slot::Reset, {alloc, 0}) == S_OK);
+    const uint64_t rtvs = g.Put(&rtv, 8), dsvp = g.Put(&dsv, 8);
+    g.Com(list, slot::OMSetRenderTargets, {1, rtvs, 0, dsvp});
+    g.Com(list, slot::ClearRenderTargetView, {rtv, g.Put(clear_rgba + 1, 16), 0, 0});
+    const float depth_value = 0.5f;
+    g.Com(list, slot::ClearDepthStencilView, {dsv, 1, 0, 0, 0, 0}, &depth_value);
+    uint8_t barrier[32] = {};
+    std::memcpy(barrier + 8, &tex, 8);
+    const uint32_t all = 0xFFFFFFFFu, st_rt = 0x4, st_src = 0x800;
+    std::memcpy(barrier + 16, &all, 4);
+    std::memcpy(barrier + 20, &st_rt, 4);
+    std::memcpy(barrier + 24, &st_src, 4);
+    g.Com(list, slot::ResourceBarrier, {1, g.Put(barrier, 32)});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    g.Com(queue, slot::ExecuteCommandLists, {1, lists});
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 3}) == S_OK);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {3, 0}) == S_OK);
+    assert(br.PendingCalls().size() == pending_before);   // everything above is implemented
+
+    // ---- swap chain (headless: no CAMetalLayer for the HWND) ----
+    const uint32_t sc_desc[12] = {64, 64, 87, 0, 1, 0, 0x20, 2, 0, 4, 0, 0};
+    assert(g.Hr(factory, slot::CreateSwapChainForHwnd, {queue, 0x1234, g.Put(sc_desc, 48), 0, 0, out}) == S_OK);
+    const uint64_t sc1 = g.R64(out);
+    const uint64_t sc = g.Create(sc1, slot::QI, {}, IID_IDXGISwapChain3);
+    assert(sc == sc1 && g.Release(sc1) == 1);
+    const uint64_t scd = g.Alloc(48);
+    assert(g.Hr(sc, slot::GetDesc1, {scd}) == S_OK && g.R32(scd + 28) == 2);
+    const uint64_t bb0 = g.Create(sc, slot::GetBuffer, {0}, IID_ID3D12Resource);
+    assert(g.Create(sc, slot::GetBuffer, {0}, IID_ID3D12Resource) == bb0 && br.RefCount(bb0) == 2);
+    assert(g.Hr(sc, slot::GetBuffer, {2, g.Put(IID_ID3D12Resource), out}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Com(sc, slot::GetCurrentBackBufferIndex) == 0);
+    assert(g.Hr(sc, slot::Present, {1, 0}) == S_OK);
+    assert(g.Com(sc, slot::GetCurrentBackBufferIndex) == 1);
+    assert(g.Hr(sc, slot::ResizeBuffers, {0, 128, 128, 0, 0}) == DXGI_ERROR_INVALID_CALL);   // buffer still held
+    g.Release(bb0);
+    assert(g.Release(bb0) == 0);
+    assert(g.Hr(sc, slot::ResizeBuffers, {0, 128, 128, 0, 0}) == S_OK);
+
+    // ---- root signatures through the exports and the device ----
+    using namespace macky::d3d12;
+    // D3D12_DESCRIPTOR_RANGE (1.0, 20 bytes): unbounded SRV table in space 1.
+    const uint32_t range[5] = {kRangeSrv, 0xFFFFFFFFu, 0, 1, 0};
+    const uint64_t range_va = g.Put(range, sizeof(range));
+    uint8_t params[2][32] = {};
+    const uint32_t t_table = 0, t_consts = 1, one_range = 1, b0 = 0, four = 4, vis_pixel = 5;
+    std::memcpy(params[0], &t_table, 4);
+    std::memcpy(params[0] + 8, &one_range, 4);
+    std::memcpy(params[0] + 16, &range_va, 8);
+    std::memcpy(params[1], &t_consts, 4);
+    std::memcpy(params[1] + 8, &b0, 4);
+    std::memcpy(params[1] + 16, &four, 4);
+    std::memcpy(params[1] + 24, &vis_pixel, 4);
+    const uint64_t params_va = g.Put(params, sizeof(params));
+    uint8_t rs_desc[40] = {};
+    const uint32_t two = 2, allow_ia = 1;
+    std::memcpy(rs_desc, &two, 4);
+    std::memcpy(rs_desc + 8, &params_va, 8);
+    std::memcpy(rs_desc + 32, &allow_ia, 4);
+    const uint64_t rs_desc_va = g.Put(rs_desc, sizeof(rs_desc));
+    const uint64_t err_out = g.Alloc(8);
+    assert(g.Export("d3d12.dll", "D3D12SerializeRootSignature", {rs_desc_va, 1, out, err_out}) == S_OK);
+    const uint64_t blob = g.R64(out);
+    assert(blob && g.R64(err_out) == 0);
+    const std::vector<uint8_t> bytes = BlobBytes(g, blob);
+    assert(DxbcChecksumValid(bytes.data(), bytes.size()));
+    RootSignatureDesc parsed;
+    std::string err;
+    assert(ParseRootSignature(bytes.data(), bytes.size(), parsed, err));
+    assert(parsed.params.size() == 2 && parsed.params[0].ranges[0].num_descriptors == 0xFFFFFFFFu);
+    assert(parsed.params[1].num_32bit_values == 4 && parsed.params[1].visibility == 5 && parsed.flags == 1);
+    // Version 1.1 through the non-versioned entry point is refused, with an error blob.
+    assert(g.Export("d3d12.dll", "D3D12SerializeRootSignature", {rs_desc_va, 2, out, err_out}) == E_INVALIDARG);
+    const uint64_t err_blob = g.R64(err_out);
+    assert(err_blob && g.R64(out) == 0);
+    assert(g.Release(err_blob) == 0);
+    // Versioned 1.1 (ranges 24 bytes, root descriptor flags).
+    const uint32_t range11[6] = {kRangeSrv, 0xFFFFFFFFu, 0, 1, 0x1, 0};
+    const uint64_t range11_va = g.Put(range11, sizeof(range11));
+    std::memcpy(params[0] + 16, &range11_va, 8);
+    const uint64_t params11_va = g.Put(params, sizeof(params));
+    uint8_t vdesc[48] = {};
+    std::memcpy(vdesc, &two, 4);   // D3D_ROOT_SIGNATURE_VERSION_1_1
+    std::memcpy(vdesc + 8, &two, 4);
+    std::memcpy(vdesc + 16, &params11_va, 8);
+    assert(g.Export("d3d12.dll", "D3D12SerializeVersionedRootSignature", {g.Put(vdesc, sizeof(vdesc)), out, 0}) == S_OK);
+    const uint64_t blob11 = g.R64(out);
+    const std::vector<uint8_t> bytes11 = BlobBytes(g, blob11);
+    assert(ParseRootSignature(bytes11.data(), bytes11.size(), parsed, err));
+    assert(parsed.version == kRootSignatureVersion1_1 && parsed.params[0].ranges[0].flags == 0x1);
+    const uint64_t blob_ptr = g.Com(blob, slot::GetBufferPointer);
+    const uint64_t root_sig = g.Create(dev, slot::CreateRootSignature, {0, blob_ptr, bytes.size()}, IID_ID3D12RootSignature);
+    uint8_t junk[64] = {'D', 'X', 'B', 'C'};
+    assert(g.Hr(dev, slot::CreateRootSignature, {0, g.Put(junk, 64), 64, g.Put(IID_ID3D12RootSignature), out}) == E_INVALIDARG);
+
+    // ---- pipeline state: DXIL translation is the explicit pending point without a translator ----
+    uint8_t pso[656] = {};
+    std::memcpy(pso, &root_sig, 8);
+    const uint64_t fake_dxil = g.Put(junk, 64), fake_len = 64;
+    std::memcpy(pso + 8, &fake_dxil, 8);
+    std::memcpy(pso + 16, &fake_len, 8);
+    const uint64_t pso_out = g.Alloc(8);
+    const uint32_t pso_hr = g.Hr(dev, slot::CreateGraphicsPipelineState, {g.Put(pso, sizeof(pso)), g.Put(IID_ID3D12PipelineState), pso_out});
+    assert(pso_hr == E_NOTIMPL && g.R64(pso_out) == 0);
+    bool pso_pending = false;
+    for (const auto& kv : br.PendingCalls()) pso_pending |= kv.first.find("CreateGraphicsPipelineState") != std::string::npos;
+    assert(pso_pending);
+
+    // ---- teardown: every reference released, every object gone ----
+    for (uint64_t o : {blob, blob11, root_sig, sc, tex, depth, rtv_heap, dsv_heap, upload, readback, fence, list, alloc,
+                       queue, cq, xq, adapter, factory})
+        assert(g.Release(o) == 0);
+    assert(br.RefCount(dev) == 1);
+    assert(g.Release(dev) == 0);
+    assert(br.LiveObjects() == 0);
+    std::cout << "[x64_d3d12_bridge] DXGI + D3D12 COM bridge OK (" << br.PendingCalls().size()
+              << " pending entries logged)" << std::endl;
+}
+
+} // namespace
+
+int main() {
+    TestRootSignatureFormat();
+    TestBridge();
+    std::cout << "[x64_d3d12_bridge] all tests passed" << std::endl;
+    return 0;
+}

@@ -68,6 +68,8 @@ add_library(macky_core STATIC
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/frontends/dxgi/dxgi_device.cpp
     src/render_core/frontends/d3d12/d3d12_device.cpp
+    src/render_core/frontends/d3d12/d3d12_root_signature.cpp
+    src/render_core/frontends/d3d12/dxil_translator.cpp
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/shader_ir_msl.cpp
@@ -86,6 +88,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_paths.cpp
     src/x64_recomp/x64_time.cpp
     src/x64_recomp/x64_random.cpp
+    src/x64_recomp/x64_d3d12_bridge.cpp
     src/x86_recomp/x86_lifter.cpp
     src/x86_recomp/x86_hybrid.cpp
     src/x86_recomp/x86_shims_kernel.cpp
@@ -423,6 +426,19 @@ target_link_libraries(test_x64_hybrid
 target_compile_options(test_x64_hybrid PRIVATE -UNDEBUG)
 
 add_test(NAME x64_hybrid COMMAND test_x64_hybrid)
+
+add_executable(test_x64_d3d12_bridge
+    tests/test_x64_d3d12_bridge.cpp
+)
+
+target_link_libraries(test_x64_d3d12_bridge
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_x64_d3d12_bridge PRIVATE -UNDEBUG)
+
+add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
 
 add_executable(test_win32_cred
     tests/test_win32_cred.cpp
