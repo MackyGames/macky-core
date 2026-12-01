@@ -45,6 +45,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-11-30: **Matriz de cobertura DirectX vs Wine/vkd3d** en [docs/directx-cobertura.md](docs/directx-cobertura.md) y KB `knowledge/directx/` (`cf9980c`): DirectDraw 71 % real o parcial; Direct3D 5–7 y D3D8 en 0 %; DXGI y D3D12 en 0 % hacia un `.exe` x64 hasta que entre `d3d12-com-x64`. Lista de lo que falta por juego en la sección final del doc. Divergencias de DirectDraw frente a Wine (`Flip` sin `DDERR_NOEXCLUSIVEMODE`/`SURFACELOST`, `CreateSurface` y `SetCooperativeLevel` más laxos) por confirmar contra el original antes de copiar a Wine.
 - [x] 2026-11-30: **Estudio de Steam (Proton `lsteamclient`, NotProton)** en [docs/steam-referentes.md](docs/steam-referentes.md) y KB `steam/` (`f36dbd9`).
 - [x] 2026-11-30: **Estudio de NX2Apple** (nxnative, nxkit, MacNativeGames) en [docs/nx2apple-estudio.md](docs/nx2apple-estudio.md) y primera KB de MackyGames en `knowledge/nx2apple/` (`3034863`): prewarm de pipelines, archives con índice `.keys` y compactación, pipelines base, build seeds y empaquetado.
 - [x] 2026-11-30: **Inventario de brechas D3D9** en [docs/d3d9-brechas.md](docs/d3d9-brechas.md) (`7e405a0`): 59 brechas con evidencia archivo:línea, ~25 por confirmar con una corrida del juego; lotes A–E en el Backlog.
