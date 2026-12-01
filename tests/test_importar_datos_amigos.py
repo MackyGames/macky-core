@@ -2,7 +2,10 @@
 
     python3 -I tests/test_importar_datos_amigos.py <ruta de macky_pso_seed>
 """
+import base64
 import contextlib
+import gzip
+import json
 import importlib.machinery
 import importlib.util
 import io
@@ -125,6 +128,68 @@ with tempfile.TemporaryDirectory() as tmp:
     # Cobertura de otro tamano que la del repo se rechaza aun si el exe coincide.
     code, text = run([os.path.join(zips, "x_tamano.zip"), "--juego", "x", "--data-dir", data, "--pso-seed", TOOL, "--apply"])
     assert code == 1 and "tiene 4" in text, text
+
+    # ---------------------------------------------------------------- --desde-r2 (copia local del bucket)
+    def varints(offsets):
+        out, prev = bytearray(), 0
+        for o in offsets:
+            d, prev = o - prev, o
+            while True:
+                out.append((d & 0x7F) | (0x80 if d > 0x7F else 0))
+                d >>= 7
+                if not d:
+                    break
+        return bytes(out)
+
+    def put_obj(r2, key, obj):
+        path = os.path.join(r2, key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(gzip.compress(json.dumps(obj).encode()))
+
+    def obj(sha=SHA_A, game="juego", pso=(), addrs=None, edges="", **extra):
+        o = {"v": 1, "game_id": game, "exe_sha256": sha, "app_version": "1.0", "install_id": "ab" * 16, "pso": list(pso),
+             "received_at": "2026-12-01T00:00:00Z"}
+        if addrs is not None:
+            o["cov"] = {"image_size": 32, "addrs": base64.b64encode(gzip.compress(varints(addrs))).decode(),
+                        "edges": base64.b64encode(gzip.compress(edges.encode())).decode()}
+        o.update(extra)
+        return o
+
+    r2 = os.path.join(tmp, "r2")
+    estado = os.path.join(tmp, "estado.txt")
+    data2 = os.path.join(tmp, "data2")
+    os.makedirs(os.path.join(tmp, "juego"))
+    os.makedirs(data2)
+    open(os.path.join(data2, "exe_sha256.txt"), "w").write("%s  exe\n" % SHA_A)
+    put_obj(r2, "juego/%s/2026-12-01/%s-aaaa.json.gz" % (SHA_A, "ab" * 16), obj(pso=[key_line(1), key_line(2), "P2\tbasura"], addrs=[0, 3, 9], edges="call 401000 402000\n"))
+    put_obj(r2, "juego/%s/2026-12-01/%s-bbbb.json.gz" % (SHA_A, "ab" * 16), obj(pso=[key_line(2), key_line(3)], addrs=[3, 20], edges="ret 1 2\n"))
+    put_obj(r2, "juego/%s/2026-12-01/x-otroexe.json.gz" % SHA_B, obj(sha=SHA_B, pso=[key_line(9)]))
+    put_obj(r2, "juego/%s/2026-12-01/x-campo.json.gz" % SHA_A, obj(pso=[key_line(9)], email="a@b.c"))
+    put_obj(r2, "juego/%s/2026-12-01/x-juego.json.gz" % SHA_A, obj(game="otro", pso=[key_line(9)]))
+    put_obj(r2, "juego/%s/2026-12-01/x-fuera.json.gz" % SHA_A, obj(pso=[], addrs=[32]))
+    argv = ["--desde-r2", "--r2-dir", r2, "--juego", os.path.join(tmp, "juego"), "--data-dir", data2, "--pso-seed", TOOL, "--estado", estado]
+    code, text = run(argv)
+    assert code == 1 and "Vista previa" in text and "pipelines: 0 -> 3 (+3)" in text, text
+    assert not os.path.exists(estado) and tree(data2) == ["exe_sha256.txt"]
+    for n in ("x-otroexe", "x-campo", "x-juego", "x-fuera"):
+        assert any(l.startswith(n) and "RECHAZADO" in l for l in text.splitlines()), (n, text)
+    code, text = run(argv + ["--apply", "--borrar-importados"])
+    assert code == 1, text
+    keys = [l for l in open(os.path.join(data2, "pso_manifest.tsv")).read().splitlines() if l and not l.startswith("#")]
+    assert keys == [key_line(i) for i in (1, 2, 3)], keys
+    c2 = os.path.join(data2, "coverage", SHA_A)
+    assert list(open(os.path.join(c2, "exec.bin"), "rb").read()) == [0x09, 0x02, 0x10, 0x00], list(open(os.path.join(c2, "exec.bin"), "rb").read())
+    assert open(os.path.join(c2, "edges.txt")).read() == "call 401000 402000\nret 1 2\n"
+    # Lo aceptado se borro del bucket; lo rechazado queda (para revisarlo) y se anoto en el estado.
+    left = sorted(os.path.basename(os.path.join(r, f)) for r, _, fs in os.walk(r2) for f in fs)
+    assert left == ["x-campo.json.gz", "x-fuera.json.gz", "x-juego.json.gz", "x-otroexe.json.gz"], left
+    st = open(estado).read()
+    assert st.count("importado") == 2 and st.count("rechazado") == 4, st
+    # Segunda corrida: nada nuevo, nada cambia.
+    before = {f: open(os.path.join(data2, f), "rb").read() for f in tree(data2)}
+    code, text = run(argv + ["--apply"])
+    assert code == 0 and {f: open(os.path.join(data2, f), "rb").read() for f in tree(data2)} == before, text
 
     # Sin exe esperado no se importa nada.
     os.remove(os.path.join(data, "exe_sha256.txt"))

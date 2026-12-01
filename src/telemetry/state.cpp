@@ -1,0 +1,175 @@
+#include "state.hpp"
+
+#include "macky/pipeline_key.hpp"
+
+#include <CommonCrypto/CommonDigest.h>
+#include <zlib.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <regex>
+#include <sstream>
+
+namespace macky::telemetry::detail {
+
+bool ReadFile(const fs::path& p, std::string* out) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool WriteAtomic(const fs::path& p, const std::string& data) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    const fs::path tmp = p.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!f) return false;
+    }
+    fs::rename(tmp, p, ec);
+    return !ec;
+}
+
+uint64_t Fnv64(const std::string& s) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+std::string Sha256Hex(const std::string& data) {
+    unsigned char d[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), d);
+    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) std::snprintf(hex + 2 * i, 3, "%02x", d[i]);
+    return hex;
+}
+
+std::string Base64(const std::string& in) {
+    static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        const uint32_t v = (uint8_t(in[i]) << 16) | (uint8_t(in[i + 1]) << 8) | uint8_t(in[i + 2]);
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += k[v & 63];
+    }
+    if (i + 1 == in.size()) {
+        const uint32_t v = uint8_t(in[i]) << 16;
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += "==";
+    } else if (i + 2 == in.size()) {
+        const uint32_t v = (uint8_t(in[i]) << 16) | (uint8_t(in[i + 1]) << 8);
+        out += k[v >> 18]; out += k[(v >> 12) & 63]; out += k[(v >> 6) & 63]; out += '=';
+    }
+    return out;
+}
+
+bool Gzip(const std::string& in, std::string* out) {
+    out->clear();
+    if (in.empty()) return true;
+    z_stream z{};
+    if (deflateInit2(&z, Z_BEST_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
+    out->resize(deflateBound(&z, static_cast<uLong>(in.size())) + 32);
+    z.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+    z.avail_in = static_cast<uInt>(in.size());
+    z.next_out = reinterpret_cast<Bytef*>(out->data());
+    z.avail_out = static_cast<uInt>(out->size());
+    const int r = deflate(&z, Z_FINISH);
+    const size_t n = z.total_out;
+    deflateEnd(&z);
+    if (r != Z_STREAM_END) return false;
+    out->resize(n);
+    return true;
+}
+
+bool Gunzip(const std::string& in, size_t limit, std::string* out) {
+    out->clear();
+    z_stream z{};
+    if (inflateInit2(&z, 15 + 16) != Z_OK) return false;
+    z.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(in.data()));
+    z.avail_in = static_cast<uInt>(in.size());
+    char buf[1 << 16];
+    int r = Z_OK;
+    while (r == Z_OK) {
+        z.next_out = reinterpret_cast<Bytef*>(buf);
+        z.avail_out = sizeof(buf);
+        r = inflate(&z, Z_NO_FLUSH);
+        out->append(buf, sizeof(buf) - z.avail_out);
+        if (out->size() > limit) { inflateEnd(&z); return false; }
+    }
+    inflateEnd(&z);
+    return r == Z_STREAM_END;
+}
+
+bool IsEdgeLine(const std::string& line) {
+    static const std::regex re("^(br|call|icall|ijmp|ret) [0-9a-f]{1,8} [0-9a-f]{1,8}$");
+    return std::regex_match(line, re);
+}
+
+fs::path TelemetryDir(const std::string& state_dir) { return fs::path(state_dir) / "telemetria"; }
+fs::path QueueDir(const std::string& state_dir) { return TelemetryDir(state_dir) / "cola"; }
+
+std::unordered_set<uint64_t> LoadSentPso(const std::string& state_dir) {
+    std::unordered_set<uint64_t> s;
+    std::string text;
+    if (!ReadFile(TelemetryDir(state_dir) / "pso_enviado.txt", &text)) return s;
+    std::istringstream is(text);
+    for (std::string l; std::getline(is, l);) if (!l.empty()) s.insert(std::strtoull(l.c_str(), nullptr, 16));
+    return s;
+}
+
+void AppendSentPso(const std::string& state_dir, const std::vector<uint64_t>& hashes) {
+    if (hashes.empty()) return;
+    std::error_code ec;
+    fs::create_directories(TelemetryDir(state_dir), ec);
+    std::ofstream f(TelemetryDir(state_dir) / "pso_enviado.txt", std::ios::app);
+    for (uint64_t h : hashes) { char b[24]; std::snprintf(b, sizeof(b), "%016llx\n", static_cast<unsigned long long>(h)); f << b; }
+}
+
+CovBaseline LoadBaseline(const std::string& state_dir, const std::string& sha256, size_t bitmap_size) {
+    CovBaseline b;
+    b.bits.assign(bitmap_size, '\0');
+    std::string sha;
+    ReadFile(TelemetryDir(state_dir) / "cov_enviado.sha", &sha);
+    if (sha != sha256) return b; // another exe (or first time): nothing sent for it
+    std::string bits;
+    if (ReadFile(TelemetryDir(state_dir) / "cov_enviado.bin", &bits) && bits.size() == bitmap_size) b.bits = std::move(bits);
+    std::string edges;
+    if (ReadFile(TelemetryDir(state_dir) / "cov_aristas.txt", &edges)) {
+        std::istringstream is(edges);
+        for (std::string l; std::getline(is, l);) if (IsEdgeLine(l)) b.edges.insert(l);
+    }
+    return b;
+}
+
+void SaveBaseline(const std::string& state_dir, const std::string& sha256, const CovBaseline& b, const std::vector<std::string>& new_edges) {
+    std::string old_sha;
+    ReadFile(TelemetryDir(state_dir) / "cov_enviado.sha", &old_sha);
+    std::error_code ec;
+    if (old_sha != sha256) fs::remove(TelemetryDir(state_dir) / "cov_aristas.txt", ec);
+    WriteAtomic(TelemetryDir(state_dir) / "cov_enviado.bin", b.bits);
+    if (!new_edges.empty()) {
+        std::ofstream f(TelemetryDir(state_dir) / "cov_aristas.txt", std::ios::app);
+        for (const std::string& e : new_edges) f << e << '\n';
+    }
+    WriteAtomic(TelemetryDir(state_dir) / "cov_enviado.sha", sha256);
+}
+
+std::vector<std::string> NormalizedPsoLines(const std::string& text) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    std::istringstream is(text);
+    for (std::string l; std::getline(is, l);) {
+        if (l.empty() || l[0] == '#') continue;
+        PipelineKey k;
+        if (!ParsePipelineKey(l, &k)) continue;
+        NormalizePipelineKey(&k);
+        std::string n = FormatPipelineKey(k);
+        if (seen.insert(n).second) out.push_back(std::move(n));
+    }
+    return out;
+}
+
+}  // namespace macky::telemetry::detail

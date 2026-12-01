@@ -113,6 +113,11 @@ add_library(macky_core STATIC
     src/dev_console/dev_console_panel.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
+    src/telemetry/telemetry.cpp
+    src/telemetry/telemetry.mm
+    src/telemetry/seed_update.cpp
+    src/telemetry/state.cpp
+    src/telemetry/ed25519.cpp
     "${LIFTED_RUNTIME_HEADER}"
 )
 
@@ -122,6 +127,7 @@ set_source_files_properties(
     src/render_core/shader_aot.mm
     src/dev_console/dev_console_panel.mm
     src/diag_export/diag_export.mm
+    src/telemetry/telemetry.mm
     src/win32_shims/host_dialog.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
@@ -575,6 +581,22 @@ add_executable(test_diag_export tests/test_diag_export.cpp)
 target_link_libraries(test_diag_export PRIVATE macky_core)
 target_compile_options(test_diag_export PRIVATE -UNDEBUG)
 add_test(NAME diag_export COMMAND test_diag_export)
+
+# Opt-in telemetry + signed seeds (include/macky/telemetry.hpp, seed_update.hpp, ed25519.hpp).
+add_executable(macky_semilla tools/semilla.cpp)
+target_link_libraries(macky_semilla PRIVATE macky_core)
+add_executable(test_ed25519 tests/test_ed25519.cpp)
+target_link_libraries(test_ed25519 PRIVATE macky_core)
+target_compile_options(test_ed25519 PRIVATE -UNDEBUG)
+add_test(NAME ed25519 COMMAND test_ed25519)
+add_executable(test_telemetry tests/test_telemetry.cpp)
+target_link_libraries(test_telemetry PRIVATE macky_core)
+target_compile_options(test_telemetry PRIVATE -UNDEBUG)
+add_test(NAME telemetry COMMAND test_telemetry)
+add_executable(test_seed_update tests/test_seed_update.cpp)
+target_link_libraries(test_seed_update PRIVATE macky_core)
+target_compile_options(test_seed_update PRIVATE -UNDEBUG)
+add_test(NAME seed_update COMMAND test_seed_update)
 
 # Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
 find_package(Python3 COMPONENTS Interpreter)

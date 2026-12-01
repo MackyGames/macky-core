@@ -1,0 +1,19 @@
+{
+  "name": "macky-telemetria-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Recibe telemetria de rendimiento opt-in de los juegos de MackyGames y la guarda en R2",
+  "scripts": {
+    "test": "vitest run",
+    "dev": "wrangler dev --local",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.10.2",
+    "@cloudflare/workers-types": "5.20261129.1",
+    "typescript": "5.9.3",
+    "vitest": "4.1.0",
+    "wrangler": "4.170.0"
+  }
+}

@@ -1,0 +1,33 @@
+# Worker unico y multi-juego de telemetria de rendimiento de MackyGames.
+# Nada de aqui es secreto. NO se ha desplegado: ver README.md ("Desplegar").
+name = "macky-telemetria"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[vars]
+# Lista permitida game_id -> SHA-256 de los exe validos. Se regenera desde el data/exe_sha256.txt
+# de cada juego con: python3 -I scripts/sincronizar_juegos.py ../../../sims2-mac ../../../<otro-juego>
+# (no editar a mano; las marcas BEGIN/END delimitan lo que reescribe el script).
+# BEGIN GAMES
+GAMES = '{"sims2-mac":["94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0"]}'
+# END GAMES
+MAX_UPLOAD_BYTES = "262144"            # tope por envio: 256 KB
+DAILY_UPLOADS_PER_INSTALL = "20"       # envios guardados por install_id y dia
+MAX_TOTAL_BYTES = "1073741824"         # tope total del bucket (1 GB): 507 hasta que se importe y se borre
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "macky-telemetria"
+
+# Rate Limiting binding: disponible en todos los planes, sin recursos que crear. Cuenta por
+# ubicacion (no es exacto): frena rafagas; el tope diario exacto lo da DAILY_UPLOADS_PER_INSTALL.
+[[ratelimits]]
+name = "RL_IP"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "RL_INSTALL"
+namespace_id = "1002"
+simple = { limit = 6, period = 60 }

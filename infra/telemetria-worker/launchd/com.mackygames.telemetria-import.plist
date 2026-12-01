@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Plantilla (no instalada). Sustituye __MACKYGAMES__ y __HOME__ con sed (ver README.md) y cárgala con launchctl bootstrap.
+     Sin secretos: las credenciales de R2 se leen del llavero (items macky-r2-*). Una vez al día a las 04:00. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.mackygames.telemetria-import</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>__MACKYGAMES__/macky-core/tools/importar_telemetria_diaria.sh</string>
+        <string>--juego</string>
+        <string>__MACKYGAMES__/sims2-mac</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>0</integer></dict>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key><string>__HOME__</string>
+        <key>MACKY_MODO</key><string>local</string>
+    </dict>
+    <key>StandardOutPath</key><string>__HOME__/Library/Logs/MackyGames/launchd-telemetria.out.log</string>
+    <key>StandardErrorPath</key><string>__HOME__/Library/Logs/MackyGames/launchd-telemetria.err.log</string>
+</dict>
+</plist>
