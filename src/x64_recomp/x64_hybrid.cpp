@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <iterator>
 
 #include <unistd.h>
@@ -2118,6 +2119,12 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     return true;
 }
 
+uint64_t X64HybridExecutor::HostFileTimeNow() {
+    struct timespec ts {};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return 116444736000000000ull + static_cast<uint64_t>(ts.tv_sec) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100;
+}
+
 uint64_t X64HybridExecutor::VirtualMicros() { return steps_ / 100 + (++clock_bump_); }
 
 void X64HybridExecutor::RefreshSharedData() {
@@ -2129,7 +2136,9 @@ void X64HybridExecutor::RefreshSharedData() {
         WriteU32(kUserSharedData + off + 8, static_cast<uint32_t>(v >> 32));
     };
     put_time(0x008, us * 10);                   // InterruptTime (100 ns)
-    put_time(0x014, kFileTimeOrigin + us * 10); // SystemTime (FILETIME, UTC)
+    put_time(0x014, filetime_origin_ + us * 10); // SystemTime (FILETIME, UTC)
+    put_time(0x020, static_cast<uint64_t>(tz_bias_)); // TimeZoneBias (signed, 100 ns)
+    WriteU32(kUserSharedData + 0x240, tz_id_);   // TimeZoneId
     put_time(0x320, us * 16 / 250000);          // TickCount in 15.625 ms ticks
     last_refresh_step_ = steps_;
 }
@@ -2292,6 +2301,20 @@ bool X64HybridExecutor::InitLoader() {
                                   "RtlRemoveVectoredExceptionHandler", "RtlUserThreadStart"}) {
                 m.exports.push_back(f);
             }
+        }
+        if (m.name == "kernel32.dll" || m.name == "kernelbase.dll") {
+            // Time family (x64_time.cpp): a guest may resolve these by name hash without importing them.
+            for (const char* f : {"GetSystemTime", "GetLocalTime", "SetSystemTime", "SetLocalTime", "SystemTimeToFileTime",
+                                  "FileTimeToSystemTime", "FileTimeToLocalFileTime", "LocalFileTimeToFileTime",
+                                  "CompareFileTime", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime",
+                                  "GetTimeZoneInformation", "GetDynamicTimeZoneInformation",
+                                  "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime"}) {
+                m.exports.push_back(f);
+            }
+        }
+        if (m.name == "ntdll.dll") {
+            for (const char* f : {"RtlTimeToTimeFields", "RtlTimeFieldsToTime", "RtlLocalTimeToSystemTime", "RtlSystemTimeToLocalTime"})
+                m.exports.push_back(f);
         }
         loader_modules_.push_back(m);
     }
