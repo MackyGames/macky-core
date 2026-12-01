@@ -391,6 +391,9 @@ private:
     // starts as the main window between the image and the bump heap (GuestAlloc) plus the arenas
     // (VallocArena); once those are full, reservations fall back to the bump heap.
     std::map<uint32_t, uint32_t> valloc_live_; // base -> size (64 KB multiple)
+    // Last valloc_live_ entry IsGuestRangeMapped hit (size<<32 | base; 0 = none): the interpreter asks
+    // per access and the std::map walk was ~22 % of a slow phase. Cleared where a live entry goes away.
+    mutable std::atomic<uint64_t> live_hit_{0};
     std::map<uint32_t, uint32_t> valloc_free_; // base -> size, coalesced
     uint32_t VirtualReserve(uint32_t size);    // 0 when no gap fits (ERROR_NOT_ENOUGH_MEMORY)
     bool VirtualReleaseRegion(uint32_t base);  // MEM_RELEASE: pages read as zero if handed out again
