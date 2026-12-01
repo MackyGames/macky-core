@@ -81,6 +81,8 @@ add_library(macky_core STATIC
     src/win32_shims/win32_system.cpp
     src/win32_shims/dsound_coreaudio.cpp
     src/win32_shims/winmm.cpp
+    src/win32_shims/host_dialog.cpp
+    src/win32_shims/host_dialog.mm
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
     src/x64_recomp/x64_hybrid.cpp
@@ -116,6 +118,7 @@ set_source_files_properties(
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/dev_console/dev_console_panel.mm
+    src/win32_shims/host_dialog.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
 )
@@ -528,3 +531,15 @@ target_link_libraries(test_dev_console
 )
 
 add_test(NAME dev_console COMMAND test_dev_console)
+
+add_executable(test_host_dialog
+    tests/test_host_dialog.cpp
+)
+
+target_link_libraries(test_host_dialog
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_host_dialog PRIVATE -UNDEBUG)
+add_test(NAME host_dialog COMMAND test_host_dialog)

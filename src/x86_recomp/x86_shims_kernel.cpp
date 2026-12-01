@@ -1,3 +1,4 @@
+#include "macky/host_dialog.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -856,21 +857,33 @@ void X86HybridExecutor::RegisterKernelShims() {
         uint32_t addr; if (!exec.Pop32(cpu, addr)) return false; (void)addr; cpu.regs[0] = 1; return true;
     });
     RegisterImportHandler("MessageBoxA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd, text_va, cap_va, type;
+        uint32_t hwnd, text_va, cap_va, type, ret_va = 0;
+        exec.ReadGuestU32(cpu.regs[4], ret_va);  // caller, to tell the MessageBox sites apart in the log
         if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, text_va) || !exec.Pop32(cpu, cap_va) || !exec.Pop32(cpu, type)) return false;
-        (void)hwnd; (void)type;
-        const std::string text = text_va ? exec.ReadGuestCString(text_va) : "";
-        const std::string cap = cap_va ? exec.ReadGuestCString(cap_va) : "";
-        std::fprintf(stderr, "[x86 MessageBoxA] %s: %s\n", cap.c_str(), text.c_str());
-        cpu.regs[0] = 1; // IDOK
+        (void)hwnd;
+        const std::string text = AnsiToUtf8(text_va ? exec.ReadGuestCString(text_va) : "");
+        const std::string cap = AnsiToUtf8(cap_va ? exec.ReadGuestCString(cap_va) : "");
+        std::fprintf(stderr, "[x86 MessageBoxA] %s: %s (uType 0x%x, ret 0x%08x)\n", cap.c_str(), text.c_str(), type, ret_va);
+        cpu.regs[0] = static_cast<uint32_t>(HostMessageBox(text, cap, type));
         return true;
     });
     RegisterImportHandler("MessageBoxW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd, text_va, cap_va, type;
+        uint32_t hwnd, text_va, cap_va, type, ret_va = 0;
+        exec.ReadGuestU32(cpu.regs[4], ret_va);  // caller, to tell the MessageBox sites apart in the log
         if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, text_va) || !exec.Pop32(cpu, cap_va) || !exec.Pop32(cpu, type)) return false;
-        (void)hwnd; (void)text_va; (void)cap_va; (void)type;
-        std::fprintf(stderr, "[x86 MessageBoxW] invoked\n");
-        cpu.regs[0] = 1; // IDOK
+        (void)hwnd;
+        auto read_w = [&](uint32_t va) {
+            std::u16string w;
+            for (uint32_t i = 0; va && i < 65536; ++i) {
+                uint16_t ch = 0;
+                if (!exec.ReadGuestBytes(va + i * 2, &ch, 2) || ch == 0) break;
+                w.push_back(static_cast<char16_t>(ch));
+            }
+            return GuestUtf16ToUtf8(w);
+        };
+        const std::string text = read_w(text_va), cap = read_w(cap_va);
+        std::fprintf(stderr, "[x86 MessageBoxW] %s: %s (uType 0x%x, ret 0x%08x)\n", cap.c_str(), text.c_str(), type, ret_va);
+        cpu.regs[0] = static_cast<uint32_t>(HostMessageBox(text, cap, type));
         return true;
     });
     RegisterImportHandler("wsprintfA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
