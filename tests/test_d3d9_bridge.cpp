@@ -1407,8 +1407,10 @@ void DiscardLogFrame(Script& s, Env& env) {
     s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
     s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{ps}; });
     s.ComOk(env.dev_gpu, kBeginScene, {});
-    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, verts, 20u}; });
-    s.ComOk(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, verts, 20u}; });
+    // SH-01 follow-up: a draw whose shader cannot run is not drawn and says so (D3DERR_INVALIDCALL).
+    for (int i = 0; i < 2; ++i)
+        s.Com(env.dev_gpu, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, verts, 20u}; },
+              [](uint32_t hr) { assert(hr == kInvalidCall); });
     s.ComOk(env.dev_gpu, kEndScene, {});
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
     s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
@@ -1422,6 +1424,119 @@ void DiscardLogFrame(Script& s, Env& env) {
         if (!ok) std::cerr << "[test_d3d9_bridge] discard log:\n" << log;
         assert(ok);
         std::cout << "[test_d3d9_bridge] discarded draws log the shader instruction and a per-cause summary OK.\n";
+    });
+}
+
+// ---- Lote C / SH-01 + DEV-07: The Sims 2's shader validation (Sims2EP9.exe 0x6b730a and
+// 0x6b8506): ValidateDevice, then a one-triangle DrawPrimitive(TRIANGLELIST, 0, 1) and
+// DrawIndexedPrimitive(TRIANGLELIST, 0, 0, 1, 0, 1), or ProcessVertices of one vertex
+// (Flags 0x800). A shader we translate passes all of them; one we cannot fails every one, so the
+// engine moves to its fallback shader instead of drawing nothing.
+void ShaderValidationFrame(Script& s, Env& env) {
+    constexpr uint32_t kValidateDevice = 70, kProcessVertices = 85;
+    constexpr uint32_t kUnsupportedColorOperation = 0x88760819u, kConflictingRenderState = 0x88760821u;
+    constexpr uint32_t kSentinel = 0xDEADBEEFu;
+    static uint32_t mem_good_vs = 0, mem_bad_vs = 0, mem_good_ps = 0, mem_bad_ps = 0;
+    static uint32_t good_vs = 0, bad_vs = 0, good_ps = 0, bad_ps = 0, vb = 0, ib = 0, dst = 0;
+    static StderrCapture cap;
+    s.Host([&env] {
+        using namespace bc;
+        auto put = [&env](const std::vector<uint32_t>& t) {
+            const uint32_t m = env.e.GuestAlloc(static_cast<uint32_t>(t.size() * 4u));
+            env.e.WriteGuestBytes(m, t.data(), t.size() * 4u);
+            assert(m);
+            return m;
+        };
+        // vs_2_0: oPos = v0, oD0 = v1.
+        mem_good_vs = put({0xFFFE0200u, Ins(31, 2), 0x80000000u, Dst(kInput, 0), Ins(31, 2), 0x8000000Au, Dst(kInput, 1),
+                           Ins(1, 2), Dst(4, 0), Src(kInput, 0), Ins(1, 2), Dst(5, 0), Src(kInput, 1), kEnd});
+        // vs_2_0 with dsx (pixel shaders only): the translator rejects it.
+        mem_bad_vs = put({0xFFFE0200u, Ins(31, 2), 0x80000000u, Dst(kInput, 0), Ins(91, 2), Dst(kTemp, 0), Src(kInput, 0),
+                          Ins(1, 2), Dst(4, 0), Src(kTemp, 0), kEnd});
+        // ps_2_0: oC0 = c0.
+        mem_good_ps = put({0xFFFF0200u, Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), kEnd});
+        // ps_2_0 with texm3x2pad (ps_1_x only): rejected.
+        mem_bad_ps = put({0xFFFF0200u, Ins(71, 2), Dst(kTemp, 0), Src(kTemp, 1), Ins(1, 2), Dst(kColorOut, 0), Src(kConst, 0), kEnd});
+        cap.Begin();
+    });
+    auto create = [&s, &env](uint32_t slot, const uint32_t& mem, uint32_t& obj) {
+        s.ComOk(env.dev_gpu, slot, [&env, &mem] { return std::vector<uint32_t>{mem, env.out}; });
+        s.Host([&env, &obj] { obj = env.U32(env.out); assert(obj); });
+    };
+    create(kCreateVertexShader, mem_good_vs, good_vs);
+    create(kCreateVertexShader, mem_bad_vs, bad_vs);
+    create(kCreatePixelShader, mem_good_ps, good_ps);
+    create(kCreatePixelShader, mem_bad_ps, bad_ps);
+    // XYZ | DIFFUSE triangle (0x42, stride 16), 16-bit indices 0, 1, 2, one XYZRHW | DIFFUSE destination.
+    s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{3u * 16u, 0x8u, 0x42u, 1u, env.out, 0u}; });
+    s.Host([&env] { vb = env.U32(env.out); assert(vb); });
+    LockWrite(s, env, vb, 0, 0, 0, [&env](uint32_t p) {
+        const GenVtx v[3] = {{-0.5f, -0.5f, 0.5f, 0xFFFFFFFFu}, {0.5f, -0.5f, 0.5f, 0xFFFFFFFFu}, {0.0f, 0.5f, 0.5f, 0xFFFFFFFFu}};
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    s.ComOk(env.dev_gpu, kCreateIndexBuffer, [&env] { return std::vector<uint32_t>{6u, 0x8u, 101u, 1u, env.out, 0u}; }); // D3DFMT_INDEX16
+    s.Host([&env] { ib = env.U32(env.out); assert(ib); });
+    LockWrite(s, env, ib, 0, 0, 0, [&env](uint32_t p) {
+        const uint16_t idx[3] = {0, 1, 2};
+        env.e.WriteGuestBytes(p, idx, sizeof(idx));
+    });
+    s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{20u, 0x10u, 0x44u, 2u, env.out, 0u}; }); // SOFTWAREPROCESSING, SYSTEMMEM
+    s.Host([&env] { dst = env.U32(env.out); assert(dst); });
+
+    s.ComOk(env.dev_gpu, kSetFVF, [] { return std::vector<uint32_t>{0x42u}; });
+    s.ComOk(env.dev_gpu, kSetStreamSource, [] { return std::vector<uint32_t>{0u, vb, 0u, 16u}; });
+    s.ComOk(env.dev_gpu, kSetIndices, [] { return std::vector<uint32_t>{ib}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    // One validation as the engine runs it: `want` from ValidateDevice and the two test draws.
+    auto validate = [&s, &env](const uint32_t& vs, const uint32_t& ps, uint32_t want, const char* what) {
+        s.ComOk(env.dev_gpu, kSetVertexShader, [&vs] { return std::vector<uint32_t>{vs}; });
+        s.ComOk(env.dev_gpu, kSetPixelShader, [&ps] { return std::vector<uint32_t>{ps}; });
+        s.Host([&env] { env.e.WriteGuestU32(env.out, kSentinel); });
+        s.Com(env.dev_gpu, kValidateDevice, [&env] { return std::vector<uint32_t>{env.out}; }, [&env, want, what](uint32_t hr) {
+            const uint32_t passes = env.U32(env.out);
+            if (hr != want) std::cerr << "[test_d3d9_bridge] ValidateDevice " << what << ": hr=0x" << std::hex << hr << ", expected 0x" << want << std::dec << "\n";
+            assert(hr == want);
+            assert(passes == (want == kOk ? 1u : kSentinel)); // pNumPasses written only on success
+        });
+        const uint32_t draw_hr = want == kOk ? kOk : kInvalidCall;
+        s.Com(env.dev_gpu, kDrawPrimitive, [] { return std::vector<uint32_t>{4u, 0u, 1u}; }, [draw_hr, what](uint32_t hr) {
+            if (hr != draw_hr) std::cerr << "[test_d3d9_bridge] test DrawPrimitive " << what << ": hr=0x" << std::hex << hr << std::dec << "\n";
+            assert(hr == draw_hr);
+        });
+        s.Com(env.dev_gpu, kDrawIndexedPrimitive, [] { return std::vector<uint32_t>{4u, 0u, 0u, 1u, 0u, 1u}; }, [draw_hr, what](uint32_t hr) {
+            if (hr != draw_hr) std::cerr << "[test_d3d9_bridge] test DrawIndexedPrimitive " << what << ": hr=0x" << std::hex << hr << std::dec << "\n";
+            assert(hr == draw_hr);
+        });
+    };
+    validate(good_vs, good_ps, kOk, "vs_2_0 + ps_2_0 translatable");
+    validate(good_vs, bad_ps, kUnsupportedColorOperation, "pixel shader not translatable");
+    validate(bad_vs, good_ps, kConflictingRenderState, "vertex shader not translatable");
+    validate(bad_vs, bad_ps, kConflictingRenderState, "both not translatable (the vertex shader is reported)");
+    // No shaders bound (fixed function): the device validates as before.
+    s.ComOk(env.dev_gpu, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kValidateDevice, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    // DEV-07: ProcessVertices of one vertex with the vertex shader bound (the CPU interpreter):
+    // translatable -> D3D_OK and the vertex lands through the viewport; not translatable ->
+    // D3DERR_INVALIDCALL, the same answer as the test draw.
+    s.ComOk(env.dev_gpu, kSetVertexShader, [] { return std::vector<uint32_t>{good_vs}; });
+    s.ComOk(env.dev_gpu, kProcessVertices, [] { return std::vector<uint32_t>{0u, 0u, 1u, dst, 0u, 0x800u}; });
+    s.ComOk(env.dev_gpu, kSetVertexShader, [] { return std::vector<uint32_t>{bad_vs}; });
+    s.Com(env.dev_gpu, kProcessVertices, [] { return std::vector<uint32_t>{0u, 0u, 1u, dst, 0u, 0x800u}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.ComOk(env.dev_gpu, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kSetIndices, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev_gpu, kSetStreamSource, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([] {
+        const std::string log = cap.End();
+        const bool ok = log.find("[x86 D3D9] ValidateDevice: pixel shader not translatable (ps_2_0: texm3x*pad") != std::string::npos &&
+                        log.find("[x86 D3D9] ValidateDevice: vertex shader not translatable (vs_2_0: dsx/dsy in a vertex shader") != std::string::npos;
+        if (!ok) std::cerr << "[test_d3d9_bridge] shader validation log:\n" << log;
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] Sims 2 shader validation: ValidateDevice + test draws + ProcessVertices "
+                     "OK for a translatable shader, errors for an untranslatable VS / PS.\n";
     });
 }
 
@@ -1456,6 +1571,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     Lote12Frame(s, env, lot);
     s.Host([&cap, &gpu_log] { gpu_log = cap.End(); });
     DiscardLogFrame(s, env);
+    ShaderValidationFrame(s, env);
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 

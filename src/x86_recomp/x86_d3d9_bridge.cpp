@@ -3522,29 +3522,76 @@ void DeviceClear(Bridge& b, const uint32_t* a) {
     MarkCpuWrite(b, rt);
 }
 
-void DeviceDraw(Bridge& b, int kind, const uint32_t* a) {
+// SH-01: why the bound shaders cannot run on this device (nullptr: they can). Only the Metal
+// device decides it (a shader the translator or the Metal compiler rejects); the reference
+// rasterizer device keeps answering as before. The draw cache is the same one the draws read,
+// so ValidateDevice, the draw and the discard log agree on every shader.
+const char* UndrawableShader(Bridge& b) {
+    if (!b.gpu) return nullptr;
+    RefreshDrawCache(b);
+    return b.draw_cache.shader_err;
+}
+
+// IDirect3DDevice9::ValidateDevice(pNumPasses). The documented codes describe what the device
+// cannot do with the current state; none names shaders, because on Windows CreateVertexShader /
+// CreatePixelShader reject what the driver cannot run. Here creation succeeds and translation
+// happens at first use, so a shader we cannot translate is reported as the nearest documented
+// failure: pixel shader -> D3DERR_UNSUPPORTEDCOLOROPERATION (the pixel shader replaces the
+// texture-blending operations that code is about), vertex shader -> D3DERR_CONFLICTINGRENDERSTATE
+// (the current state cannot be rendered; Wine's wined3d_device_validate_device returns it for
+// state the driver cannot draw). pNumPasses is written only on success, as in Wine. Wine and DXVK
+// answer D3D_OK here (they translate everything). The Sims 2 validates each linked shader with
+// this call plus a test draw (0x6b730a) and moves to another shader when either fails.
+uint32_t ValidateDeviceImpl(Bridge& b, X86HybridExecutor& e, const uint32_t* a) {
+    constexpr uint32_t kUnsupportedColorOperation = 0x88760819u; // D3DERR_UNSUPPORTEDCOLOROPERATION
+    constexpr uint32_t kConflictingRenderState = 0x88760821u;    // D3DERR_CONFLICTINGRENDERSTATE
+    if (const char* why = UndrawableShader(b)) {
+        static int logged = 0;
+        if (logged < 8) {
+            ++logged;
+            std::fprintf(stderr, "[x86 D3D9] ValidateDevice: %s (%s)\n", why, b.draw_cache.shader_detail.c_str());
+        }
+        return !std::strcmp(why, "pixel shader not translatable") ? kUnsupportedColorOperation : kConflictingRenderState;
+    }
+    if (a[1]) e.WriteGuestU32(a[1], 1u);
+    return kOk;
+}
+
+// DrawPrimitive / DrawIndexedPrimitive / *UP. A draw whose bound shader this device cannot run
+// (UndrawableShader) is not drawn and returns D3DERR_INVALIDCALL, the only failure these methods
+// document: our driver is macky-core, and a test draw that "succeeds" without drawing hides the
+// shader from the engine's own validation (SH-01). Wine and DXVK return D3D_OK (their only failure
+// is a missing declaration). The GPU attempt still runs first so the discard log counts it.
+uint32_t DeviceDraw(Bridge& b, int kind, const uint32_t* a) {
     const uint32_t rt = b.dev.render_targets[0];
-    if (!rt) return;
+    if (!rt) return kOk;
+    const char* bad_shader = UndrawableShader(b);
+    const uint32_t fail = bad_shader ? kInvalidCall : kOk;
     if (a[1] == 1u) { // D3DPT_POINTLIST: Metal only (the reference rasterizer draws no points yet, open)
-        if (GpuOwnsTarget(b, rt) && GpuDraw(b, kind, a)) return;
+        if (GpuOwnsTarget(b, rt) && GpuDraw(b, kind, a)) return kOk;
         static bool logged = false;
         if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] point list off the Metal path: not drawn\n"); }
         if (!GpuOwnsTarget(b, rt)) b.CountFallback(FallbackReason::PointList); // GpuDraw counted it otherwise
         ++b.dropped_draws;
-        return;
+        return fail;
     }
     if (GpuOwnsTarget(b, rt)) {
-        if (GpuDraw(b, kind, a)) return;
-        // Nothing observes this frame: skip it, as the reference rasterizer path always did.
-        if (!b.capturing) { ++b.dropped_draws; return; }
+        if (GpuDraw(b, kind, a)) return kOk;
+        // Nothing observes this frame, or the shader cannot run: skip it, as the reference
+        // rasterizer path always did.
+        if (!b.capturing || bad_shader) { ++b.dropped_draws; return fail; }
         // From here to Present this target is drawn by the reference rasterizer (one readback).
         b.cpu_frame_targets.insert(rt);
+    } else if (bad_shader) {
+        ++b.dropped_draws;
+        return fail;
     }
-    if (!b.capturing) return;
+    if (!b.capturing) return kOk;
     PrepareCpuDraw(b, rt);
     CaptureDraw(b, kind, a);
     ++b.cpu_draws;
     MarkCpuWrite(b, rt);
+    return kOk;
 }
 
 void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
@@ -4211,7 +4258,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         }
         return kOk;
     });
-    s[70] = Method(2, [](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestU32(a[1], 1u); return kOk; });
+    s[70] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { return ValidateDeviceImpl(*b, e, a); }); // SH-01
     s[71] = Ret(3, kOk); // SetPaletteEntries(PaletteNumber, pEntries)
     s[72] = Method(3, [](X86HybridExecutor& e, const uint32_t* a) {
         if (!a[2]) return kInvalidCall;
@@ -4271,10 +4318,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
                      RsOr(d, 28, 0), RsOr(d, 34, 0), RsOr(d, 35, 0), RsOr(d, 140, 0), d.tss[0][11], d.tss[0][24],
                      d.tss[1][11], d.tss[1][24]);
     };
-    s[81] = Method(4, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DP", a, 4); DeviceDraw(*b, 0, a); return kOk; });
-    s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); DeviceDraw(*b, 1, a); return kOk; });
-    s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); DeviceDraw(*b, 2, a); return kOk; });
-    s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); DeviceDraw(*b, 3, a); return kOk; });
+    s[81] = Method(4, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DP", a, 4); return DeviceDraw(*b, 0, a); });
+    s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); return DeviceDraw(*b, 1, a); });
+    s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); return DeviceDraw(*b, 2, a); });
+    s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); return DeviceDraw(*b, 3, a); });
     s[85] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) { return ProcessVerticesImpl(*b, a); }); // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
     s[86] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // CreateVertexDeclaration(pElements, pp)
         if (!a[1] || !a[2]) return kInvalidCall;
