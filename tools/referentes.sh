@@ -20,6 +20,8 @@ REPOS=(
   "cnc-ddraw|https://github.com/FunkyFr3sh/cnc-ddraw.git|"
   "DDrawCompat|https://github.com/narzoul/DDrawCompat.git|"
   "x86recomp|https://github.com/JTM-rootstorm/x86recomp.git|"
+  "MacBox|https://github.com/aykhanium/MacBox.git|"
+  "nativeps5|https://github.com/computerguy526/nativeps5.git|"
 )
 
 want() { [ $# -eq 0 ] && return 0; local n=$1; shift; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }
