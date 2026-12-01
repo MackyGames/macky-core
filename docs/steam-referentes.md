@@ -2,7 +2,7 @@
 
 Estudio de cómo Proton y NotProton conectan un juego de Windows con el cliente nativo de Steam, para decidir el diseño del conector Steam de `macky-core` (`src/steam_bridge/`) y volverlo un "plugin" para todos los juegos de Steam: `aomretold-mac` (x64, `steam_api64.dll`, 12 imports) y `sims2-mac` (x86 de 32 bits, `steam_api.dll`). Se leyó el código; no se compiló ni ejecutó nada. Aquí se **describen mecanismos**: no se copia código.
 
-Fecha: 2026-11-30. Commits leídos: Proton `e78e123` (rama `proton_11.0`), NotProton `135d9ba` (`main`). Hechos curados en la KB: `.claude/knowledge/steam/lsteamclient.md` y `.claude/knowledge/steam/launch-integration.md`.
+Fecha: 2026-11-30. Commits leídos: Proton `e78e123` (rama `proton_11.0`), NotProton `135d9ba` (`main`). Hechos curados en la KB: `knowledge/steam/lsteamclient.md` y `knowledge/steam/launch-integration.md`.
 
 ## 0. Decisión en una página
 
