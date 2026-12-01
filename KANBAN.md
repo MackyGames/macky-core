@@ -48,7 +48,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-- [ ] **Velocidad de `Sims2EP9.exe` (sesión de `sims2-mac`), prioridad 1:** el juego corre a 4,5-5,6 FPS en el barrio (medido por el usuario en la consola de desarrollo, 2026-11-30), demasiado lento para probar retratos o casas. Con el dylib de `93546de` (19.017 entradas nativas) bajan los traspasos al intérprete (22M contra 42M en ~27 min; 0,12 por llamada nativa contra 0,22), pero los FPS no mejoran a la vista. Antes: tras ~45G pasos bajaba de 400-600M a ~80M pasos/s con el hilo 1001 en `RunLoop` (~72 %) e `IsGuestRangeMapped` (~22 %).
+- [ ] **Velocidad de `Sims2EP9.exe` (sesión de `sims2-mac`), prioridad 1:** con `f4f9242` (raíces nativas para métodos sin aristas e imports hoja) y el dylib v3 (28.701 entradas, cobertura de 1,15M instrucciones), medido sin manos con `MACKY_AUTOCLICK` el 2026-12-01: 140G pasos en 178 s contra 623 s; en el barrio 511M pasos/s contra 151M, `virt/wall` 0,558 contra 0,153 (≈33 contra ≈9 FPS), intérprete 21 % contra 50 %. Siguiente: el 21 % que queda en el intérprete, `FlsGetValue`/`FlsSetValue` globales (no por hilo), retorno a otra dirección que no reentra a nativo, fallos de memoria en código nativo que matan el proceso (SIGBUS) en vez de volverse error del guest, y `present/s` del `[perf]` sale en 0. Historia: el juego corría a 4,5-5,6 FPS en el barrio (2026-11-30). Con el dylib de `93546de` (19.017 entradas nativas) bajan los traspasos al intérprete (22M contra 42M en ~27 min; 0,12 por llamada nativa contra 0,22), pero los FPS no mejoran a la vista. Antes: tras ~45G pasos bajaba de 400-600M a ~80M pasos/s con el hilo 1001 en `RunLoop` (~72 %) e `IsGuestRangeMapped` (~22 %).
 
 ## Done
 
