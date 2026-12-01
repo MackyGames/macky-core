@@ -1590,59 +1590,6 @@ fs::path BuildChunkedModule(const fs::path& dir, const std::string& name, const 
 }
 
 /**
- * Coverage recorded with a native module loses edges (Sims2EP9 slow phase: 3.3 M s.interp handoffs in a
- * switch of the regex matcher, 0.57 M in a vtable constructor). The lifter recovers them from the exe:
- * (1) every executed entry of a `jmp [4*reg + table]` switch table is a local target, not only observed
- * ijmp edges; (2) a function reached only by a stale `br` arrival that sits in a vtable (data section)
- * becomes a root; the same arrival without a vtable slot does not.
- */
-void TestSwitchTablesAndOrphanVtableRoots() {
-    constexpr uint32_t kC0 = 0x00401040u, kC1 = 0x00401050u, kC2 = 0x00401060u, kTbl = 0x00401100u;
-    constexpr uint32_t kV = 0x00401200u, kNoVt = 0x00401220u, kSlot = 0x004031C0u;
-    Asm a;
-    a.Put({0x8B, 0x44, 0x24, 0x04});                            // mov eax, [esp+4]
-    a.Put({0x83, 0xF8, 0x02});                                  // cmp eax, 2
-    a.Put({0x77, 0x07});                                        // ja end
-    a.Put({0xFF, 0x24, 0x85}); a.U32(kTbl);                     // jmp [4*eax + kTbl]
-    const uint32_t entry_end = a.at;
-    a.Put({0xC3});                                              // end: ret
-    for (uint32_t c : {kC0, kC1, kC2}) {
-        a.Org(c);
-        a.Put({0xB8}); a.U32(c & 0xFFu); a.Put({0xC3});         // mov eax, imm; ret
-    }
-    a.Org(kTbl);
-    a.U32(kC0); a.U32(kC1); a.U32(kC2); a.U32(0x12345678u);     // the table ends at a non-code value
-    for (uint32_t v : {kV, kNoVt}) {
-        a.Org(v);
-        a.Put({0xB8}); a.U32(7u); a.Put({0xC3});
-    }
-    std::vector<uint8_t> bytes = BuildPe32(a.b, {"MackyMix"});
-    WriteU32(bytes, 0x9C0, kV); // vtable slot in .idata (no other section is data)
-    macky::PeImage pe;
-    assert(pe.LoadFromBytes(bytes));
-
-    macky::CoverageMap cov;
-    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
-    MarkRange(cov, kText, entry_end + 1);
-    for (uint32_t c : {kC0, kC1, kC2}) MarkRange(cov, c, c + 6);
-    MarkRange(cov, kV, kV + 6);
-    MarkRange(cov, kNoVt, kNoVt + 6);
-    assert(cov.ParseEdges("ijmp 401009 401050\nbr 401000 401200\nbr 401000 401220\n"));
-    macky::LiftOptions opts;
-    opts.coverage = &cov;
-    opts.native_import_bindings = false;
-    macky::X86StaticLifter lifter;
-    const macky::LiftedModuleSources mod = lifter.LiftModule(pe, {kText}, opts, 250);
-    assert(mod.success);
-    const macky::X86FunctionCfg& fn = mod.cfg.functions.at(kText);
-    for (uint32_t c : {kC0, kC1, kC2}) { // C0 and C2 have no ijmp edge
-        assert(fn.blocks.count(c) && fn.blocks.at(c).end != macky::X86BlockEnd::Fallback);
-    }
-    assert(mod.cfg.functions.count(kV) && !mod.cfg.functions.count(kNoVt));
-    std::cout << "[test_x86_recomp] switch-table cases and vtable roots recovered from the exe OK\n";
-}
-
-/**
  * macky_recomp's path: the end-to-end program lifted as a chunked module (one function per
  * translation unit), linked into a .dylib and loaded by X86HybridExecutor::LoadLiftedModule;
  * lift_ranges keeps code outside the allowed range out of the module.
@@ -2158,7 +2105,6 @@ int main() {
     // Phases 4-5: hybrid native/interpreter execution and differential testing.
     TestHybridEndToEnd(temp_dir);
     TestChunkedModule(temp_dir);
-    TestSwitchTablesAndOrphanVtableRoots();
     TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialPushTransfers(temp_dir);
     TestVerifiedRanges(temp_dir);

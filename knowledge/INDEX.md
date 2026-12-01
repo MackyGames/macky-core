@@ -6,9 +6,10 @@
 
 | Base | File | What for |
 |---|---|---|
+| directx | `directx/wine-ddraw.md` | Wine ddraw: DirectDraw 1-7 vtables per version, Flip as texture swap, Blt/clipper walk, color fill as clear, GetDC and front-buffer update, cooperative level rules, vblank stubs, Direct3D 1-7 device creation rules and FPU control word |
+| directx | `directx/wine-d3d8.md` | Wine d3d8 over wined3d: DWORD handles for shaders and state blocks, FVF vs shader handle, D3DVSD declaration conversion, ZBIAS and RESZ quirks, texture-stage vs sampler state, base vertex index, managed uploads, CopyRects checks, caps |
+| directx | `directx/wine-dxgi-vkd3d.md` | Wine dxgi and vkd3d (D3D12): swap chain worker and frame latency, queued ExecuteCommandLists, fences and workers, barriers, lazy render passes and pipelines, root signature layout, descriptor heaps, heap memory types, Map rules, stubs |
 | nx2apple | `nx2apple/pipelines-and-prewarm.md` | Metal pipelines in NX2Apple / nxnative / MacNativeGames: prewarm lists, prepare step, Metal 4 bases, archive files with `.keys`, compaction, invalidation, memory cost, Metal crashes, system Metal cache |
 | nx2apple | `nx2apple/recompilation-and-packaging.md` | nxnative rewriter and fingerprinted patches, x86recomp static lifting (x87, memory ordering, distribution), build seeds, Mac app packaging and signing, diagnostics and benchmarks |
 | steam | `steam/lsteamclient.md` | Proton/NotProton lsteamclient: steamclient boundary and exports, versioned interface wrapping, libclang thunk generation, Win vs native ABI and pack(4)/pack(8), callback and call-result conversion, calls back into game code, Steam Input, macOS overlay, licenses |
 | steam | `steam/launch-integration.md` | Proton steam_helper and NotProton steam-shim/launcher: SteamAppId/SteamGameId, registry keys and files steam_api expects, steam.exe forwarding and restart, SteamStub handshake, anti-cheat runtimes |
-| metal-shader-converter | `metal-shader-converter/manual-4.0.md` | Apple Metal Shader Converter 4 manual: automatic vs explicit resource layout, root signatures and their JSON, unbounded (bindless) arrays, descriptor tables and heaps, libmetalirconverter API, deployment targets and feature OS requirements, AOT vs run time |
-| metal-shader-converter | `metal-shader-converter/measured-dxil-conversion.md` | MSC 4.0.3 measured on AoM Retold (2 964 DXIL): macOS 15 target required, bindless shaders need the engine root signature, BANG .hlslc carry no RTS0, conversion speed |

@@ -1011,17 +1011,6 @@ uint64_t D3D9ShaderTranslator::HashBytecode(const uint32_t* tokens, size_t count
 }
 
 TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size_t count, const std::string& entry_name) const {
-    return TranslateBytecodeImpl(t, count, entry_name, nullptr, true);
-}
-
-bool D3D9ShaderTranslator::LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info) const {
-    TranslatedShader res = TranslateBytecodeImpl(tokens, count, "shader_main", program, false);
-    if (info) *info = res;
-    return res.success;
-}
-
-TranslatedShader D3D9ShaderTranslator::TranslateBytecodeImpl(const uint32_t* t, size_t count, const std::string& entry_name,
-                                                             ir::IrProgram* ir_out, bool emit_msl) const {
     TranslatedShader res;
     res.entry_name = entry_name;
     if (!t || count < 2) {
@@ -1259,12 +1248,6 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecodeImpl(const uint32_t* t, 
     }
     if (!pixel) {
         for (const auto& [reg, u] : in_dcl) res.inputs.push_back({reg, u.first, u.second});
-    }
-
-    if (ir_out) *ir_out = prog;
-    if (!emit_msl) {
-        res.success = true;
-        return res;
     }
 
     // ---- MSL (macky::ir backend)

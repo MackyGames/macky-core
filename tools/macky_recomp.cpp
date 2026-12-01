@@ -2,11 +2,7 @@
 //
 //   macky_recomp <pe32.exe> --coverage <dir> --out <module.dylib>
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
-//                [--lift-section NAME]... [--explain 0xVA]...
-//
-// --explain 0xVA (repeatable): after lifting, print for each VA the functions whose blocks
-// contain it (block kind, interpreter-stub reason) and whether it is a native entry; then exit
-// without compiling. Answers "why does s.interp hand off at this address?".
+//                [--lift-section NAME]...
 //
 // Lifts the functions the game really entered (MACKY_COVERAGE call/icall targets) that start in
 // .text, and only code inside .text: sections decrypted or virtualized at run time (.securom,
@@ -90,7 +86,6 @@ std::string Hex(uint32_t v) {
 int main(int argc, char** argv) {
     std::string exe, coverage_dir, out, work_dir;
     std::vector<std::string> extra_sections;
-    std::vector<uint32_t> explain_vas;
     size_t max_funcs = 0, chunk_funcs = 250;
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     for (int i = 1; i < argc; ++i) {
@@ -105,19 +100,17 @@ int main(int argc, char** argv) {
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
-        else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
         else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
         else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
         else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
         else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
         else { Usage(); return 1; }
     }
-    if (exe.empty() || coverage_dir.empty() || (out.empty() && explain_vas.empty())) {
+    if (exe.empty() || coverage_dir.empty() || out.empty()) {
         Usage();
         return 1;
     }
     if (work_dir.empty()) work_dir = out + ".work";
-    if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
 
     macky::PeImage pe;
@@ -231,28 +224,6 @@ int main(int argc, char** argv) {
         std::cout << "  top unsupported opcodes:";
         for (size_t i = 0; i < std::min<size_t>(8, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
         std::cout << "\n";
-    }
-
-    if (!explain_vas.empty()) {
-        static const char* kEnd[] = {"fallthrough", "jmp", "jcc", "indirect-jmp", "ret", "import-jmp", "tail-call", "STUB"};
-        static const char* kWhy[] = {"", "uncovered", "unsupported", "outside", "interpreter-only"};
-        for (uint32_t va : explain_vas) {
-            std::cout << "[explain] " << Hex(va) << " covered=" << coverage.IsExecuted(va) << "\n";
-            bool found = false;
-            for (const auto& [fva, fn] : mod.cfg.functions) {
-                for (const auto& [bva, b] : fn.blocks) {
-                    const bool stub = b.end == macky::X86BlockEnd::Fallback;
-                    if (va < b.start_va || (va >= b.end_va && !(stub && va == b.start_va))) continue;
-                    found = true;
-                    std::cout << "  in function " << Hex(fva) << " block " << Hex(b.start_va) << ".." << Hex(b.end_va) << " "
-                              << kEnd[static_cast<int>(b.end)] << (stub ? std::string(" (") + kWhy[static_cast<int>(b.fallback_reason)] + ")" : "")
-                              << " | fn blocks " << fn.blocks.size() << ", stubs " << fn.fallback_blocks << "\n";
-                }
-            }
-            if (!found) std::cout << "  in no lifted block\n";
-            if (mod.cfg.functions.count(va)) std::cout << "  is a function entry\n";
-        }
-        return 0;
     }
 
     // Sources -> work dir.

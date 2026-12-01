@@ -7,11 +7,9 @@
 #include "x86_d3d9_bridge.hpp"
 
 #include "macky/d3d9_softraster.hpp"
-#include "macky/d3d9_shader_translator.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/host_cursor.hpp"
 #include "macky/render_core.hpp"
-#include "macky/shader_ir_interp.hpp"
 #include "macky/win32_system.hpp"
 
 #include <algorithm>
@@ -363,15 +361,6 @@ struct Bridge {
     std::unordered_map<uint32_t, GpuTarget> gpu_targets; // render target surface
     std::unordered_map<uint32_t, GpuDepth> gpu_depths;   // depth-stencil surface, shared by every target drawn with it
     std::unordered_map<uint32_t, GpuShader> gpu_shaders; // vertex / pixel shader object
-    // A vertex shader lowered to macky::ir for ProcessVertices on the CPU (once per object).
-    struct SwVertexShader {
-        ir::IrProgram prog;
-        TranslatedShader info;
-        std::unique_ptr<ir::IrVertexRunner> runner; // null: `error` says why
-        std::string error;
-        uint32_t written = 0;                       // output registers the shader writes
-    };
-    std::unordered_map<uint32_t, std::shared_ptr<SwVertexShader>> sw_vs;
     std::unordered_map<uint32_t, uint64_t> gpu_queries;  // EVENT / OCCLUSION query object -> backend query
     std::unordered_set<uint32_t> cpu_frame_targets;      // fell back this frame: CPU until Present
     uint64_t gpu_draws = 0, cpu_draws = 0, gpu_fallbacks = 0;
@@ -401,7 +390,6 @@ struct Bridge {
 
     void ReleaseGpu(uint32_t obj) {
         targets.erase(obj);
-        sw_vs.erase(obj);
         if (!gpu) return;
         if (auto it = gpu_textures.find(obj); it != gpu_textures.end()) { gpu->DestroyTexture2D(it->second.handle); gpu_textures.erase(it); }
         if (auto it = gpu_buffers.find(obj); it != gpu_buffers.end()) { gpu->DestroyBuffer(it->second.handle); gpu_buffers.erase(it); }
@@ -2122,9 +2110,8 @@ void MatMul4(const float* a, const float* m, float* out) { // row-major: out = a
 // y = vp.Y + (1 - y/w) * vp.Height / 2, z = vp.MinZ + z/w * (vp.MaxZ - vp.MinZ), rhw = 1/w.
 // Other elements are copied (diffuse defaults to opaque white, specular to 0, as the fixed
 // function pipeline does for a vertex without them) unless D3DPV_DONOTCOPYDATA.
-// With a vertex shader bound see ProcessVerticesVs (CPU interpreter of macky::ir).
 // Open (logged, not invented): lighting of the copied colours, texture coordinate transforms
-// and generation.
+// and generation, and ProcessVertices with a vertex shader bound (returns D3DERR_INVALIDCALL).
 
 uint32_t DeclTypeBytes(uint32_t type) {
     switch (type) {
@@ -2232,269 +2219,29 @@ void LogOncePv(const char* what) {
     if (said.insert(what).second) std::fprintf(stderr, "[x86 D3D9] ProcessVertices: %s (open)\n", what);
 }
 
-// Output layout of ProcessVertices: the declaration, else the destination buffer's FVF. The
-// vertex must be pre-transformed (POSITIONT, FLOAT4, stream 0).
-struct PvLayout {
-    std::vector<VertexElement> els;
-    uint32_t stride = 0;
-    VertexElement pos{};
-};
-
-uint32_t PvOutputLayout(Bridge& b, const Res& dst, uint32_t decl_obj, uint32_t dst_index, uint32_t count, PvLayout& L) {
-    if (const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr) {
-        ElementsFromDecl(decl->blob, L.els);
-        for (const VertexElement& el : L.els) if (el.stream == 0) L.stride = std::max(L.stride, el.offset + DeclTypeBytes(el.type));
-    } else if (dst.fvf) {
-        L.stride = ElementsFromFvf(dst.fvf, L.els);
-    } else {
-        return kInvalidCall;
-    }
-    const VertexElement* p = FindElement(L.els, 9, 0); // POSITIONT
-    if (!p || p->stream != 0 || p->type != 3 || L.stride == 0) return kInvalidCall;
-    L.pos = *p;
-    if (uint64_t{dst_index + count} * L.stride > dst.size) return kInvalidCall;
-    return kOk;
-}
-
-// The bound streams as bytes (kept alive for the call) with the stream offset / stride applied.
-struct PvSource {
-    std::vector<std::vector<uint8_t>> keep;
-    const std::vector<uint8_t>* data[16]{};
-    const DeviceState* d = nullptr;
-
-    bool Bind(Bridge& b, const std::vector<VertexElement>& els) {
-        d = &b.dev;
-        keep.reserve(20); // SubData hands out pointers into `keep`: it must never reallocate
-        for (const VertexElement& el : els) {
-            if (el.stream >= 16 || data[el.stream]) continue;
-            Res* vb = b.Find(d->streams[el.stream][0]);
-            if (!vb) return false;
-            data[el.stream] = SubData(b, *vb, 0, keep);
-            if (!data[el.stream]) return false;
-        }
-        return true;
-    }
-    const uint8_t* At(const VertexElement& el, uint32_t v) const {
-        if (el.stream >= 16 || !data[el.stream]) return nullptr;
-        const uint64_t o = uint64_t{d->streams[el.stream][1]} + uint64_t{v} * d->streams[el.stream][2] + el.offset;
-        if (o + DeclTypeBytes(el.type) > data[el.stream]->size()) return nullptr;
-        return data[el.stream]->data() + o;
-    }
-};
-
-// What the destination buffer holds at [dst_index, dst_index + count), the starting point of the
-// output (elements nobody writes keep their bytes).
-std::vector<uint8_t> PvStartBytes(Bridge& b, Res& dst, uint32_t dst_index, uint32_t count, uint32_t stride) {
-    std::vector<uint8_t> out(static_cast<size_t>(count) * stride, 0u);
-    std::vector<std::vector<uint8_t>> keep;
-    keep.reserve(2);
-    if (const std::vector<uint8_t>* cur = SubData(b, dst, 0, keep)) {
-        const size_t o = static_cast<size_t>(dst_index) * stride;
-        if (o < cur->size()) std::memcpy(out.data(), cur->data() + o, std::min(out.size(), cur->size() - o));
-    }
-    return out;
-}
-
-// Copies the non-position elements of the destination layout from the source vertex (same usage
-// and index), converting FLOAT / D3DCOLOR between types. Colours the source lacks default to
-// opaque white / 0. `tween`: D3DVBF_TWEENING, NORMAL0 is lerped with NORMAL1 like POSITION
-// (the GPU path interpolates position and normal, basic.metal kTween).
-void PvCopyData(const PvLayout& L, const std::vector<VertexElement>& in_els, const PvSource& src, uint32_t sv, uint8_t* ov,
-                bool tween, float tween_factor) {
-    for (const VertexElement& oe : L.els) {
-        if (oe.usage == 9 || oe.stream != 0) continue;
-        uint8_t* op = ov + oe.offset;
-        if (oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
-        const VertexElement* ie = FindElement(in_els, oe.usage, oe.index);
-        const uint8_t* ip = ie ? src.At(*ie, sv) : nullptr;
-        if (tween && oe.usage == 3 && oe.index == 0 && ip && oe.type <= 3) {
-            if (const VertexElement* n1 = FindElement(in_els, 3, 1)) {
-                if (const uint8_t* ip1 = src.At(*n1, sv)) {
-                    float na[4], nb[4];
-                    if (ReadDeclElement(ip, ie->type, na) && ReadDeclElement(ip1, n1->type, nb)) {
-                        for (int k = 0; k < 3; ++k) na[k] = na[k] + (nb[k] - na[k]) * tween_factor;
-                        WriteDeclElement(op, oe.type, na);
-                        continue;
-                    }
-                }
-            }
-        }
-        if (ip && ie->type == oe.type) { std::memcpy(op, ip, DeclTypeBytes(oe.type)); continue; }
-        float val[4];
-        if (ip && ReadDeclElement(ip, ie->type, val)) { WriteDeclElement(op, oe.type, val); continue; }
-        if (oe.usage == 10) { // COLOR0 / COLOR1 not in the input
-            const float white[4] = {1, 1, 1, 1}, zero[4] = {0, 0, 0, 0};
-            WriteDeclElement(op, oe.type, oe.index == 0 ? white : zero);
-        }
-    }
-}
-
-// Clip-space position -> POSITIONT (x, y, z, rhw) through the viewport (Wine process_vertices_strided).
-void PvViewport(const DeviceState& d, const float clip[4], float t[4]) {
-    const float vx = static_cast<float>(d.viewport[0]), vy = static_cast<float>(d.viewport[1]);
-    const float vw = static_cast<float>(d.viewport[2]), vh = static_cast<float>(d.viewport[3]);
-    float min_z, max_z;
-    std::memcpy(&min_z, &d.viewport[4], 4);
-    std::memcpy(&max_z, &d.viewport[5], 4);
-    const float rhw = 1.0f / clip[3];
-    t[0] = vx + (1.0f + clip[0] * rhw) * vw * 0.5f;
-    t[1] = vy + (1.0f - clip[1] * rhw) * vh * 0.5f;
-    t[2] = min_z + clip[2] * rhw * (max_z - min_z);
-    t[3] = rhw;
-}
-
-// Into the destination buffer, recorded like an Unlock of that range (GpuBufferFor uploads it).
-void PvCommit(Bridge& b, Res& dst, const std::vector<uint8_t>& out, uint32_t dst_index, uint32_t dst_stride) {
-    if (dst.mem.empty()) { dst.mem.assign(1, 0u); dst.host.resize(1); }
-    auto& h = dst.host[0];
-    if (h.size() < dst.size) h.resize(dst.size);
-    const uint32_t lo = dst_index * dst_stride, hi = lo + static_cast<uint32_t>(out.size());
-    std::memcpy(h.data() + lo, out.data(), out.size());
-    if (dst.mem[0]) b.exec->WriteGuestBytes(dst.mem[0] + lo, out.data(), out.size()); // locked: the game sees it too
-    using U = MetalBackend::BufferUpdate;
-    if (dst.dirty_lo == dst.dirty_hi || dst.dirty_gen != dst.gen) {
-        dst.dirty_base = dst.gen;
-        dst.dirty_lo = lo;
-        dst.dirty_hi = hi;
-        dst.dirty_mode = U::Preserve;
-    } else {
-        dst.dirty_lo = std::min(dst.dirty_lo, lo);
-        dst.dirty_hi = std::max(dst.dirty_hi, hi);
-        if (dst.dirty_mode != U::Discard) dst.dirty_mode = U::Preserve;
-    }
-    ++dst.gen;
-    dst.dirty_gen = dst.gen;
-}
-
-std::vector<uint32_t> Tokens(Bridge& b, uint32_t shader);
-
-// ProcessVertices with a vertex shader bound: the shader runs on the CPU (macky::ir interpreter,
-// the same IR the GPU path translates to MSL) over the bound streams; its oPos goes through the
-// viewport like the fixed-function path, oD0/oD1/oT#/oFog/oPts fill the matching elements of the
-// destination layout. Elements the shader does not write are copied from the source unless
-// D3DPV_DONOTCOPYDATA. Skinning of Sims 2 portraits: bone palette in c[a0.x + n].
-uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
-    DeviceState& d = b.dev;
-    const uint32_t src_start = a[1], dst_index = a[2], count = a[3], decl_obj = a[5], flags = a[6];
-    constexpr uint32_t kPvDoNotCopyData = 1u;
-    PvLayout L;
-    if (PvOutputLayout(b, dst, decl_obj, dst_index, count, L) != kOk) return kInvalidCall;
-
-    std::shared_ptr<Bridge::SwVertexShader>& slot = b.sw_vs[d.vs];
-    if (!slot) {
-        slot = std::make_shared<Bridge::SwVertexShader>();
-        const std::vector<uint32_t> tokens = Tokens(b, d.vs);
-        std::string err;
-        if (tokens.empty()) err = "no bytecode";
-        else if (!D3D9ShaderTranslator().LowerBytecode(tokens.data(), tokens.size(), &slot->prog, &slot->info)) err = slot->info.error;
-        if (err.empty()) {
-            slot->runner = std::make_unique<ir::IrVertexRunner>(slot->prog);
-            err = slot->runner->Unsupported();
-        }
-        if (!err.empty()) { slot->runner.reset(); slot->error = err; }
-        else slot->written = ir::IrWrittenOutputs(slot->prog);
-    }
-    if (!slot->runner) {
-        LogOncePv(("vertex shader cannot run on the CPU: " + slot->error).c_str());
-        return kInvalidCall;
-    }
-    const Bridge::SwVertexShader& sw = *slot;
-
-    std::vector<VertexElement> in_els;
-    CurrentElements(b, in_els);
-    PvSource src;
-    if (!src.Bind(b, in_els)) return kInvalidCall;
-
-    // Output register -> destination element source.
-    struct Route { int kind; uint32_t index; }; // kind: 0 pos, 1 colour, 2 texcoord, 3 fog, 4 psize
-    Route routes[16];
-    for (Route& r : routes) r = {-1, 0};
-    for (const ir::IrIoDecl& io : sw.prog.io) {
-        if (io.file != ir::IrRegFile::Output || io.reg >= 16) continue;
-        switch (io.semantic) {
-            case ir::IrSemantic::Position: routes[io.reg] = {0, 0}; break;
-            case ir::IrSemantic::Color: routes[io.reg] = {1, io.semantic_index}; break;
-            case ir::IrSemantic::TexCoord: routes[io.reg] = {2, io.semantic_index}; break;
-            case ir::IrSemantic::Fog: routes[io.reg] = {3, 0}; break;
-            case ir::IrSemantic::PointSize: routes[io.reg] = {4, 0}; break;
-            default: break;
-        }
-    }
-    const bool clamp_colors = sw.prog.model_major < 3; // oD# / oFog saturate in vs_1_x / vs_2_x
-
-    std::vector<uint8_t> out = PvStartBytes(b, dst, dst_index, count, L.stride);
-    ir::IrInterpState st;
-    st.const_f = d.vs_f.data();
-    st.const_f_count = static_cast<uint32_t>(d.vs_f.size() / 4);
-    st.const_i = d.vs_i;
-    st.const_b = d.vs_b;
-    for (uint32_t v = 0; v < count; ++v) {
-        const uint32_t sv = src_start + v;
-        std::memset(st.in, 0, sizeof(st.in));
-        std::memset(st.out, 0, sizeof(st.out));
-        for (const ShaderInputDecl& in : sw.info.inputs) {
-            if (in.reg >= 16) continue;
-            const VertexElement* el = FindElement(in_els, in.usage, in.usage_index);
-            const uint8_t* p = el ? src.At(*el, sv) : nullptr;
-            if (p && !ReadDeclElement(p, el->type, st.in[in.reg])) LogOncePv("vertex shader input in an unsupported declaration type (UDEC3 / DEC3N)");
-        }
-        std::string err;
-        if (!sw.runner->Run(st, &err)) {
-            LogOncePv(("vertex shader failed on the CPU: " + err).c_str());
-            return kInvalidCall;
-        }
-        uint8_t* ov = out.data() + static_cast<size_t>(v) * L.stride;
-        if (!(flags & kPvDoNotCopyData)) PvCopyData(L, in_els, src, sv, ov, false, 0.0f);
-        float clip[4] = {0, 0, 0, 1};
-        float colors[2][4] = {}, tex[8][4] = {};
-        bool has_color[2] = {false, false}, has_tex[8] = {};
-        float fog = 0.0f, psize = 0.0f;
-        bool has_fog = false, has_psize = false;
-        for (uint32_t r = 0; r < 16; ++r) {
-            if (routes[r].kind < 0 || !(sw.written & (1u << r))) continue;
-            const float* o = st.out[r];
-            switch (routes[r].kind) {
-                case 0: std::memcpy(clip, o, 16); break;
-                case 1:
-                    if (routes[r].index < 2) {
-                        for (int k = 0; k < 4; ++k) colors[routes[r].index][k] = clamp_colors ? std::clamp(o[k], 0.0f, 1.0f) : o[k];
-                        has_color[routes[r].index] = true;
-                    }
-                    break;
-                case 2:
-                    if (routes[r].index < 8) { std::memcpy(tex[routes[r].index], o, 16); has_tex[routes[r].index] = true; }
-                    break;
-                case 3: fog = clamp_colors ? std::clamp(o[0], 0.0f, 1.0f) : o[0]; has_fog = true; break;
-                case 4: psize = o[0]; has_psize = true; break;
-            }
-        }
-        float t[4];
-        PvViewport(d, clip, t);
-        std::memcpy(ov + L.pos.offset, t, 16);
-        for (const VertexElement& oe : L.els) {
-            if (oe.usage == 9 || oe.stream != 0 || oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
-            uint8_t* op = ov + oe.offset;
-            if (oe.usage == 10 && oe.index < 2 && has_color[oe.index]) WriteDeclElement(op, oe.type, colors[oe.index]);
-            else if (oe.usage == 5 && oe.index < 8 && has_tex[oe.index]) WriteDeclElement(op, oe.type, tex[oe.index]);
-            else if (oe.usage == 11 && has_fog) { const float f4[4] = {fog, 0, 0, 1}; WriteDeclElement(op, oe.type, f4); }
-            else if (oe.usage == 4 && has_psize) { const float f4[4] = {psize, 0, 0, 1}; WriteDeclElement(op, oe.type, f4); }
-        }
-    }
-    PvCommit(b, dst, out, dst_index, L.stride);
-    return kOk;
-}
-
 uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     DeviceState& d = b.dev;
     const uint32_t src_start = a[1], dst_index = a[2], count = a[3], dst_obj = a[4], decl_obj = a[5], flags = a[6];
     constexpr uint32_t kPvDoNotCopyData = 1u;
     Res* dst = b.Find(dst_obj);
     if (!dst || dst->kind != Kind::VertexBuffer) return kInvalidCall;
+    if (d.vs) { LogOncePv("vertex shader bound: software vertex shader output not implemented"); return kInvalidCall; }
     if (count == 0) return kOk;
-    if (d.vs) return ProcessVerticesVs(b, a, *dst);
 
-    PvLayout L;
-    if (PvOutputLayout(b, *dst, decl_obj, dst_index, count, L) != kOk) return kInvalidCall;
+    // Output layout: the declaration, else the destination buffer's FVF. Must be pre-transformed.
+    std::vector<VertexElement> out_els;
+    uint32_t dst_stride = 0;
+    if (const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr) {
+        ElementsFromDecl(decl->blob, out_els);
+        for (const VertexElement& el : out_els) if (el.stream == 0) dst_stride = std::max(dst_stride, el.offset + DeclTypeBytes(el.type));
+    } else if (dst->fvf) {
+        dst_stride = ElementsFromFvf(dst->fvf, out_els);
+    } else {
+        return kInvalidCall;
+    }
+    const VertexElement* out_pos = FindElement(out_els, 9, 0); // POSITIONT
+    if (!out_pos || out_pos->stream != 0 || out_pos->type != 3 || dst_stride == 0) return kInvalidCall;
+    if (uint64_t{dst_index + count} * dst_stride > dst->size) return kInvalidCall;
 
     // Input layout and stream bytes.
     std::vector<VertexElement> in_els;
@@ -2502,9 +2249,21 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     else if (const Res* decl = b.Find(d.vdecl)) ElementsFromDecl(decl->blob, in_els);
     const VertexElement* in_pos = FindElement(in_els, 0, 0);
     if (!in_pos) return kInvalidCall;
-    PvSource src;
-    if (!src.Bind(b, in_els)) return kInvalidCall;
-    auto elem_ptr = [&src](const VertexElement& el, uint32_t v) { return src.At(el, v); };
+    std::vector<std::vector<uint8_t>> keep;
+    const std::vector<uint8_t>* stream_data[16]{};
+    for (const VertexElement& el : in_els) {
+        if (el.stream >= 16 || stream_data[el.stream]) continue;
+        Res* vb = b.Find(d.streams[el.stream][0]);
+        if (!vb) return kInvalidCall;
+        stream_data[el.stream] = SubData(b, *vb, 0, keep);
+        if (!stream_data[el.stream]) return kInvalidCall;
+    }
+    auto elem_ptr = [&](const VertexElement& el, uint32_t v) -> const uint8_t* {
+        if (el.stream >= 16 || !stream_data[el.stream]) return nullptr;
+        const uint64_t o = uint64_t{d.streams[el.stream][1]} + uint64_t{v} * d.streams[el.stream][2] + el.offset;
+        if (o + DeclTypeBytes(el.type) > stream_data[el.stream]->size()) return nullptr;
+        return stream_data[el.stream]->data() + o;
+    };
 
     const uint32_t blend = RsOr(d, 151, 0);          // D3DRS_VERTEXBLEND
     const bool indexed = RsOr(d, 167, 0) != 0;      // D3DRS_INDEXEDVERTEXBLENDENABLE
@@ -2516,12 +2275,25 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     const VertexElement* in_i = FindElement(in_els, 2, 0);
     const VertexElement* in_pos1 = FindElement(in_els, 0, 1);
     if (blend == 255u && !in_pos1) return kInvalidCall; // tweening needs POSITION1
-    if (RsOr(d, 137, 1) != 0 && (FindElement(L.els, 10, 0) || FindElement(L.els, 10, 1)) && FindElement(in_els, 3, 0))
+    if (RsOr(d, 137, 1) != 0 && (FindElement(out_els, 10, 0) || FindElement(out_els, 10, 1)) && FindElement(in_els, 3, 0))
         LogOncePv("D3DRS_LIGHTING: colours copied unlit");
     float vp_mat[16];
     MatMul4(Transform(d, 2).data(), Transform(d, 3).data(), vp_mat); // view * projection
+    const float vx = static_cast<float>(d.viewport[0]), vy = static_cast<float>(d.viewport[1]);
+    const float vw = static_cast<float>(d.viewport[2]), vh = static_cast<float>(d.viewport[3]);
+    float min_z, max_z;
+    std::memcpy(&min_z, &d.viewport[4], 4);
+    std::memcpy(&max_z, &d.viewport[5], 4);
 
-    std::vector<uint8_t> out = PvStartBytes(b, *dst, dst_index, count, L.stride);
+    std::vector<uint8_t> out(static_cast<size_t>(count) * dst_stride, 0u);
+    // Start from what the buffer holds: elements not written keep their bytes.
+    {
+        const std::vector<uint8_t>* cur = SubData(b, *dst, 0, keep);
+        if (cur) {
+            const size_t o = static_cast<size_t>(dst_index) * dst_stride;
+            if (o < cur->size()) std::memcpy(out.data(), cur->data() + o, std::min(out.size(), cur->size() - o));
+        }
+    }
     for (uint32_t v = 0; v < count; ++v) {
         const uint32_t sv = src_start + v;
         const uint8_t* pp = elem_ptr(*in_pos, sv);
@@ -2540,12 +2312,7 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
         if (indexed && in_i) {
             if (const uint8_t* ip = elem_ptr(*in_i, sv)) {
                 if (in_i->type == 4) { idx[0] = ip[2]; idx[1] = ip[1]; idx[2] = ip[0]; idx[3] = ip[3]; } // D3DCOLOR: R, G, B, A bytes
-                else {
-                    ReadDeclElement(ip, in_i->type, idx);
-                    // UBYTE4N reads as 0..1: the index is that value * 255 (the GPU path scales
-                    // BLENDINDICES by 255 for D3DCOLOR and UBYTE4N, metal_backend.mm misc[1]).
-                    if (in_i->type == 8) for (float& f : idx) f = std::floor(f * 255.0f + 0.5f);
-                }
+                else ReadDeclElement(ip, in_i->type, idx);
             }
         }
         float world[4] = {0, 0, 0, 0}, last = 1.0f;
@@ -2559,17 +2326,52 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
         float clip[4];
         for (int c = 0; c < 4; ++c)
             clip[c] = world[0] * vp_mat[c] + world[1] * vp_mat[4 + c] + world[2] * vp_mat[8 + c] + world[3] * vp_mat[12 + c];
-        float t[4];
-        PvViewport(d, clip, t);
-        uint8_t* ov = out.data() + static_cast<size_t>(v) * L.stride;
-        std::memcpy(ov + L.pos.offset, t, 16);
+        const float rhw = 1.0f / clip[3];
+        const float t[4] = {vx + (1.0f + clip[0] * rhw) * vw * 0.5f, vy + (1.0f - clip[1] * rhw) * vh * 0.5f,
+                            min_z + clip[2] * rhw * (max_z - min_z), rhw};
+        uint8_t* ov = out.data() + static_cast<size_t>(v) * dst_stride;
+        std::memcpy(ov + out_pos->offset, t, 16);
         if (flags & kPvDoNotCopyData) continue;
-        PvCopyData(L, in_els, src, sv, ov, blend == 255u, tween);
+        for (const VertexElement& oe : out_els) {
+            if (&oe == out_pos || oe.stream != 0) continue;
+            uint8_t* op = ov + oe.offset;
+            if (oe.offset + DeclTypeBytes(oe.type) > dst_stride) continue;
+            const VertexElement* ie = FindElement(in_els, oe.usage, oe.index);
+            const uint8_t* ip = ie ? elem_ptr(*ie, sv) : nullptr;
+            if (ip && ie->type == oe.type) { std::memcpy(op, ip, DeclTypeBytes(oe.type)); continue; }
+            float val[4];
+            if (ip && ReadDeclElement(ip, ie->type, val)) { WriteDeclElement(op, oe.type, val); continue; }
+            if (oe.usage == 10) { // COLOR0 / COLOR1 not in the input
+                const float white[4] = {1, 1, 1, 1}, zero[4] = {0, 0, 0, 0};
+                WriteDeclElement(op, oe.type, oe.index == 0 ? white : zero);
+            }
+        }
     }
-    PvCommit(b, *dst, out, dst_index, L.stride);
+
+    // Into the destination buffer, recorded like an Unlock of that range (GpuBufferFor uploads it).
+    if (dst->mem.empty()) { dst->mem.assign(1, 0u); dst->host.resize(1); }
+    auto& h = dst->host[0];
+    if (h.size() < dst->size) h.resize(dst->size);
+    const uint32_t lo = dst_index * dst_stride, hi = lo + static_cast<uint32_t>(out.size());
+    std::memcpy(h.data() + lo, out.data(), out.size());
+    if (dst->mem[0]) b.exec->WriteGuestBytes(dst->mem[0] + lo, out.data(), out.size()); // locked: the game sees it too
+    using U = MetalBackend::BufferUpdate;
+    if (dst->dirty_lo == dst->dirty_hi || dst->dirty_gen != dst->gen) {
+        dst->dirty_base = dst->gen;
+        dst->dirty_lo = lo;
+        dst->dirty_hi = hi;
+        dst->dirty_mode = U::Preserve;
+    } else {
+        dst->dirty_lo = std::min(dst->dirty_lo, lo);
+        dst->dirty_hi = std::max(dst->dirty_hi, hi);
+        if (dst->dirty_mode != U::Discard) dst->dirty_mode = U::Preserve;
+    }
+    ++dst->gen;
+    dst->dirty_gen = dst->gen;
     return kOk;
 }
 
+std::vector<uint32_t> Tokens(Bridge& b, uint32_t shader);
 
 // The shader object translated and compiled for Metal, once per object (nullptr: it stays on
 // the reference rasterizer; the backend logs why once per bytecode).

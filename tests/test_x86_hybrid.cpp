@@ -1150,17 +1150,6 @@ void TestVirtualAllocNoLeakAndLargeAddressAware() {
     std::sort(bases.begin(), bases.end());
     for (size_t i = 1; i < bases.size(); ++i) assert(static_cast<uint64_t>(bases[i - 1]) + k16M <= bases[i]); // no overlap
     assert(upper > 0u);
-    // IsGuestRangeMapped remembers the last live reservation it hit: a warm hit answers the same as the map
-    // walk, and an access that leaves an arena region (no neighbour; the main window below 0x70000000 is always mapped) is still refused (the cache is exact, not a page check).
-    {
-        const uint32_t skip = laa.rd(kTable + 4u * laa.rd(kLastIdx)); // released at the end of the run
-        for (size_t i = 0; i < bases.size(); ++i) {
-            if (bases[i] == skip) continue;
-            for (int rep = 0; rep < 3; ++rep) assert(laa.exec->IsGuestRangeMapped(bases[i], 4) && laa.exec->IsGuestRangeMapped(bases[i] + k16M - 4u, 4));
-            const bool gap = i + 1 == bases.size() || static_cast<uint64_t>(bases[i]) + k16M < bases[i + 1];
-            if (gap && bases[i] >= 0x70000000u) assert(!laa.exec->IsGuestRangeMapped(bases[i] + k16M - 2u, 4));
-        }
-    }
     const uint32_t last = laa.rd(kLast);
     const uint32_t last_idx = laa.rd(kLastIdx);
     assert(last >= 0x81000000u && last_idx < n && last == laa.rd(kTable + 4u * last_idx));

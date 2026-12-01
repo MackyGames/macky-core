@@ -2247,76 +2247,17 @@ public:
             return false;
         }
         for (uint32_t r : roots) Enqueue(r);
-        for (;;) {
-            while (!queue_.empty()) {
-                if (cfg.functions.size() >= opt_.max_functions) {
-                    cfg.error = "Exceeded maximum function count during CFG discovery";
-                    return false;
-                }
-                const uint32_t va = queue_.front();
-                queue_.pop_front();
-                if (!Walk(va)) return false;
+        while (!queue_.empty()) {
+            if (cfg.functions.size() >= opt_.max_functions) {
+                cfg.error = "Exceeded maximum function count during CFG discovery";
+                return false;
             }
-            if (!AddOrphanVirtualRoots()) break;
+            const uint32_t va = queue_.front();
+            queue_.pop_front();
+            if (!Walk(va)) return false;
         }
         cfg.success = true;
         return true;
-    }
-
-    // Virtual methods whose call edges coverage lost. Coverage recorded with a native module loaded
-    // never sees an icall made from native code, and the interpreter logs the handoff's first
-    // instruction as an arrival from the thread's stale previous EIP: `br` from an instruction that
-    // is no branch, or `ret` to an address that follows no call. A function entered that way and
-    // only that way (a vtable slot: Sims2EP9 0x920380, the cTSSimCOMDirector constructor, 0.57 M
-    // s.interp handoffs) never becomes a root. Rule: an executed address that such an arrival
-    // reached, that no lifted block contains, and that sits as an aligned dword in a non-code
-    // section (the vtable) is a function root. Returns whether any root was added.
-    bool AddOrphanVirtualRoots() {
-        const CoverageMap* c = opt_.coverage;
-        if (!c || !c->HasExecBits() || c->Edges().empty()) return false;
-        std::set<uint32_t> cand;
-        for (const CoverageEdge& e : c->Edges()) {
-            const uint32_t t = e.to_va;
-            if (known_.count(t) || !InExec(t) || !Executed(t) || InVerifyRange(t)) continue;
-            bool unexplained = false;
-            if (e.kind == CoverageEdgeKind::Return) {
-                unexplained = !FollowsCall(t);
-            } else if (e.kind == CoverageEdgeKind::Branch) {
-                const uint8_t* p = pe_.DataAtVa(e.from_va, 2);
-                const uint8_t b = p ? p[0] : 0;
-                const bool branch = b == 0xEB || b == 0xE9 || (b >= 0x70 && b <= 0x7F) || (b >= 0xE0 && b <= 0xE3) ||
-                                    (b == 0x0F && p[1] >= 0x80 && p[1] <= 0x8F);
-                unexplained = !branch;
-            }
-            if (unexplained) cand.insert(t);
-        }
-        if (cand.empty()) return false;
-        for (const auto& [fva, fn] : cfg.functions) { // already inside a lifted function: a case label, not an entry
-            for (auto it = cand.begin(); it != cand.end();) {
-                auto b = fn.blocks.upper_bound(*it);
-                const bool inside = b != fn.blocks.begin() && *it < std::prev(b)->second.end_va && std::prev(b)->second.end != X86BlockEnd::Fallback;
-                it = inside ? cand.erase(it) : std::next(it);
-            }
-            if (cand.empty()) return false;
-        }
-        bool added = false;
-        for (const auto& sec : pe_.Sections()) {
-            if (sec.characteristics & 0x20000020u) continue; // data sections only
-            const uint32_t base = pe_.ImageBase() + sec.virtual_address;
-            const uint8_t* d = pe_.DataAtVa(base, sec.raw_size);
-            if (!d) continue;
-            for (uint32_t off = 0; off + 4 <= sec.raw_size; off += 4) {
-                uint32_t v = 0;
-                std::memcpy(&v, d + off, 4);
-                if (cand.count(v)) {
-                    Enqueue(v);
-                    added = true;
-                    cand.erase(v);
-                    if (cand.empty()) return added;
-                }
-            }
-        }
-        return added;
     }
 
     bool InExec(uint32_t va) const {
@@ -2461,28 +2402,6 @@ private:
         }
     }
 
-    // Executed entries of the switch table read by `jmp [disp32 + 4*index]` at `va` (FF 24 SIB, SIB =
-    // scale 4, no base, index != esp). The table length is unknown: entries are taken while they point
-    // into executable code within 128 KB of the function (jump tables end where byte-index tables or
-    // data begin) and only those whose first instruction ran count. Capped at 1024 entries.
-    std::vector<uint32_t> SwitchTableTargets(uint32_t va, uint32_t entry) const {
-        std::vector<uint32_t> out;
-        const uint8_t* p = pe_.DataAtVa(va, 7);
-        if (!p || p[0] != 0xFF || p[1] != 0x24 || (p[2] & 0xC7u) != 0x85u || ((p[2] >> 3) & 7u) == 4u) return out;
-        uint32_t table = 0;
-        std::memcpy(&table, p + 3, 4);
-        for (uint32_t i = 0; i < 1024; ++i) {
-            const uint8_t* q = pe_.DataAtVa(table + 4u * i, 4);
-            if (!q) break;
-            uint32_t t = 0;
-            std::memcpy(&t, q, 4);
-            const uint32_t d = t > entry ? t - entry : entry - t;
-            if (!InExec(t) || d > 0x20000u) break;
-            if (Executed(t)) out.push_back(t);
-        }
-        return out;
-    }
-
     bool Walk(uint32_t entry) {
         X86FunctionCfg fn;
         fn.entry_va = entry;
@@ -2591,16 +2510,7 @@ private:
                 case Flow::IndirectJump:
                     fn.indirect_jump_sites.insert(va);
                     if (Edges()) {
-                        std::vector<uint32_t> targets = Edges()->IndirectTargets(va);
-                        // Switch tables (`jmp [4*reg + table]`): the observed edges miss every case that only
-                        // ran natively or was entered by an interpreter handoff (coverage recorded with a module
-                        // loaded logs those arrivals as stale `br`). The table is in the exe: every entry whose
-                        // code ran is a case. Sims2EP9 regex matcher 0xd69ed0 / 0xd6a360: 3.3 M s.interp
-                        // handoffs, each a recursive nested run, until these cases were native.
-                        for (uint32_t t : SwitchTableTargets(va, entry)) targets.push_back(t);
-                        std::sort(targets.begin(), targets.end());
-                        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
-                        for (uint32_t t : targets) {
+                        for (uint32_t t : Edges()->IndirectTargets(va)) {
                             if (IsTail(t, entry)) {
                                 in.tail_targets.push_back(t);
                             } else if (InExec(t)) {
