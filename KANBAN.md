@@ -22,7 +22,9 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **DX10 / DX11 (`d3d11` + fachada `d3d10`):** condicionado a que un juego en Fase 0 lo pida.
 
 ### Referentes externos y transversales por revisar/implementar
-- [ ] **Estudiar `cnc-ddraw` y `DDrawCompat`:** referentes de compatibilidad fiel para DirectDraw 1–7 (quirks de paletas de 8 bits, `GetDC`/GDI sobre superficies y tiempos de vsync para `sims1-mac` y `tarzan-mac`).
+- [ ] **DirectDraw P0 — presentar en el vblank virtual:** hoy `SetEntries`, `Blt`, `BltFast` y `Unlock` sobre la primaria presentan al instante; marcar la primaria sucia y presentar una vez por vblank del reloj virtual (también coalesce los fundidos de paleta). Ver [docs/ddraw-referentes.md](docs/ddraw-referentes.md).
+- [ ] **DirectDraw P0 — color key:** en 32 bpp enmascarar a `0x00FFFFFF` (hoy compara el alfa) en `ddraw_blit.cpp` y `ddraw_keyed` de `ddraw_present.metal`; normalizar el rango de `KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` cuando `high` < `low`. Ver [docs/ddraw-referentes.md](docs/ddraw-referentes.md).
+- [ ] **DirectDraw P1/P2:** `GetDC`/`ReleaseDC` reales con DCs virtuales sobre CoreGraphics (según los imports GDI de cada `.exe`), paleta efectiva, `DDFLIP_INTERVAL2..4` y caps completos. Sujeto a la Fase 0 de `sims1-mac` y `tarzan-mac` (sección 9 del doc).
 
 ## In progress
 
@@ -30,6 +32,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-11-30: **Estudio de `cnc-ddraw` (MIT) y `DDrawCompat` (0BSD)** en [docs/ddraw-referentes.md](docs/ddraw-referentes.md) (`5adcf3c`): paletas, GDI sobre superficies, presentación y vsync, Blt/color key/clipping y quirks; tareas resultantes en el Backlog.
 - [x] 2026-11-30: **Traductor D3D9 SM1–3 sobre `macky::ir` (`61c49aa`):** frontend SM1–3 → IR → backend MSL (`src/render_core/shader_ir_msl.cpp`); `shader_ir.hpp` pasa a `kIrVersion` 2 (modificadores de fuente, `shift`, registros `TexCoord`/`Loop`/`Label`/`SysValue`, opcodes de SM1–3, semánticas de `D3DDECLUSAGE`). MSL idéntico byte a byte: `tests/test_shader_ir.cpp` compara 55 shaders sintéticos contra una tabla del traductor viejo (regenerable con `MACKY_SHADER_GOLDEN_PRINT=1`), así que `kTranslatorVersion` sigue en 6. Única diferencia: `oD#` en vs_3_0 y `oPts` > 2 ahora fallan al traducir en vez de dar MSL que no compilaba (mismo respaldo). `ctest` 23/23 en Metal 4, `MTL_DEBUG_LAYER=1` y `MACKY_GPU_LEGACY=1`.
 - [x] 2026-11-30: **D3D9 FFP restante (`732ad04`):** `D3DRS_INDEXEDVERTEXBLENDENABLE` (`WORLDMATRIX(BLENDINDICES[k])`, 0–3 pesos, índices UBYTE4/D3DCOLOR/SHORT/float), `D3DVBF_TWEENING` (POSITION/NORMAL 0–1 con `TWEENFACTOR`) y `D3DFILL_POINT` dejan de caer a respaldo; pruebas en píxeles GPU vs referencia de las ops 17–23 (bump con V8U8 real) y de la LUT de gamma leyendo el drawable. `ctest` 22/22 en Metal 4, `MTL_DEBUG_LAYER=1` y `MACKY_GPU_LEGACY=1`. Abierto: índices normalizados (UBYTE4N) sin escalar en el `ProcessVertices` de CPU; `FILL_POINT` no aplica cull (desviación anotada en el código); medir el costo de la tabla de 256 matrices con un juego real.
 - [x] 2026-11-30: **`MTLBinaryArchive` por segmentos (sesión de `sims2-mac`, `797a070`):** Metal solo serializa un archive una vez (fresco); ahora cada guardado escribe un segmento `metal_pipelines_v6.<ns>.<pid>.binarchive` y los lookups usan todos (tope 64). Fin del "expecting 'fragment' stage": 3.ª corrida con `archive_hits=3`, `archive_misses=0`, sin compilar en frío.
