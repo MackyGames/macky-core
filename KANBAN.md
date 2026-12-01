@@ -13,6 +13,13 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **Hover blanco solo en Metal 4 (`sims2-mac`):** sin causa raíz. Solo entraron pruebas Metal 4 vs Metal 3 vs referencia (`215c36b`, `a2b0af6`) y una fila "sin confirmar" en [docs/sintomas.md](docs/sintomas.md).
 - [ ] **Medición contra CrossOver/Sikarugir (paso 9 de [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md)):** la línea base sale de la versión de Steam de *The Sims 2* instalada en NotProton. Requiere `sims2-mac` jugable de punta a punta; sin esta medición no se da por terminado ([regla de rendimiento](../AGENTS.md#regla-de-rendimiento-la-traducción-no-cuesta-de-más)).
 
+### D3D9 — lotes del inventario ([docs/d3d9-brechas.md](docs/d3d9-brechas.md), 59 brechas: 3 P1, 14 P2, 42 P3)
+- [ ] **Lote A — medir y cerrar descartes:** log que diga qué instrucción o elemento hizo fallar cada shader o draw (SH-01: un shader sin traducir deja el draw sin dibujar), y SH-02, SH-05, SH-08, CAP-01 (caps infladas: `DeclTypes` anuncia UDEC3/DEC3N, `PERSTAGECONSTANT` con `D3DTA_CONSTANT` en blanco, `QUERY_SRGBREAD/WRITE` rechazados).
+- [ ] **Lote B — copias de superficie en GPU (DEV-01 P1, DEV-02, DEV-03):** `StretchRect` con filtro lineal, `ColorFill`, `UpdateSurface` y `GetRenderTargetData` sin pasar por CPU; hoy esperan a la GPU y con RTs flotantes salen mal o vacías. Posible relación con el hueco de los plumbobs en Metal 4.
+- [ ] **Lote C — presentación y ventana (PRES-01 P1, PRES-02, DEV-06, DEV-11):** `Reset`/`CreateDevice` deben leer `Windowed`, `SwapEffect`, `BackBufferCount` y `hDeviceWindow`; precisión x87 con `FPU_PRESERVE`.
+- [ ] **Lote D — texturas y fidelidad de formato (FFP-01, ST-04, FMT-01, FMT-02, FMT-06):** cubemap y volumen en stages fijos, `D3DTA_CONSTANT`, texturas flotantes muestreables, sRGB coherente con caps, MSAA.
+- [ ] **Lote E — contrato COM y casos raros:** los P3 restantes, solo cuando el `analisis.md` de un juego los pida.
+
 ### DirectDraw / DX6–7 (`sims1-mac`, `tarzan-mac`)
 - [ ] **D3D6/7 sobre `GpuDrawDesc`** (bloqueado hasta cerrar Fase 0 de `tarzan-mac` y `sims1-mac`).
 
@@ -32,6 +39,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-11-30: **Inventario de brechas D3D9** en [docs/d3d9-brechas.md](docs/d3d9-brechas.md) (`7e405a0`): 59 brechas con evidencia archivo:línea, ~25 por confirmar con una corrida del juego; lotes A–E en el Backlog.
 - [x] 2026-11-30: **Estudio de `cnc-ddraw` (MIT) y `DDrawCompat` (0BSD)** en [docs/ddraw-referentes.md](docs/ddraw-referentes.md) (`5adcf3c`): paletas, GDI sobre superficies, presentación y vsync, Blt/color key/clipping y quirks; tareas resultantes en el Backlog.
 - [x] 2026-11-30: **Traductor D3D9 SM1–3 sobre `macky::ir` (`61c49aa`):** frontend SM1–3 → IR → backend MSL (`src/render_core/shader_ir_msl.cpp`); `shader_ir.hpp` pasa a `kIrVersion` 2 (modificadores de fuente, `shift`, registros `TexCoord`/`Loop`/`Label`/`SysValue`, opcodes de SM1–3, semánticas de `D3DDECLUSAGE`). MSL idéntico byte a byte: `tests/test_shader_ir.cpp` compara 55 shaders sintéticos contra una tabla del traductor viejo (regenerable con `MACKY_SHADER_GOLDEN_PRINT=1`), así que `kTranslatorVersion` sigue en 6. Única diferencia: `oD#` en vs_3_0 y `oPts` > 2 ahora fallan al traducir en vez de dar MSL que no compilaba (mismo respaldo). `ctest` 23/23 en Metal 4, `MTL_DEBUG_LAYER=1` y `MACKY_GPU_LEGACY=1`.
 - [x] 2026-11-30: **D3D9 FFP restante (`732ad04`):** `D3DRS_INDEXEDVERTEXBLENDENABLE` (`WORLDMATRIX(BLENDINDICES[k])`, 0–3 pesos, índices UBYTE4/D3DCOLOR/SHORT/float), `D3DVBF_TWEENING` (POSITION/NORMAL 0–1 con `TWEENFACTOR`) y `D3DFILL_POINT` dejan de caer a respaldo; pruebas en píxeles GPU vs referencia de las ops 17–23 (bump con V8U8 real) y de la LUT de gamma leyendo el drawable. `ctest` 22/22 en Metal 4, `MTL_DEBUG_LAYER=1` y `MACKY_GPU_LEGACY=1`. Abierto: índices normalizados (UBYTE4N) sin escalar en el `ProcessVertices` de CPU; `FILL_POINT` no aplica cull (desviación anotada en el código); medir el costo de la tabla de 256 matrices con un juego real.
