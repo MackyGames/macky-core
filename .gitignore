@@ -6,3 +6,6 @@ build/
 
 # Worktrees de agentes de Claude Code
 .claude/worktrees/
+
+# Clones de solo lectura de proyectos de referencia (tools/referentes.sh)
+/referentes/
