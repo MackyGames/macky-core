@@ -3095,7 +3095,7 @@ void BuildLote11bScript(Script& s, Env& env) {
     conv(kFmtA16B16G16R16F, kFmtA16B16G16R16F, kOk);
     conv(kFmtDxt1, kFmtX8R8G8B8, kNotAvailable);
     conv(kFmtX8R8G8B8, kFmtDxt1, kNotAvailable);
-    conv(kFmtR16F, kFmtA8R8G8B8, kNotAvailable);
+    conv(kFmtR16F, kFmtA8R8G8B8, kOk); // the GPU draw converts between render target formats, floats included
     s.Host([] { std::cout << "[test_d3d9_bridge] Lote 11-B: GetRasterStatus, scissor reset, Reset, GetFrontBufferData, ProcessVertices, CheckDepthStencilMatch OK.\n"; });
 }
 
@@ -3347,6 +3347,181 @@ void BuildCopyGpuScript(Script& s, Env& env) {
         setenv("MACKY_USE_SOFTRASTER", "1", 1);
         std::cout << "[test_d3d9_bridge] copy_order: StretchRect / ColorFill / UpdateSurface / GetRenderTargetData in order with the draws OK.\n";
     });
+}
+
+// ---- Lote B pendientes + Queries (Q-01..Q-03):
+//  * StretchRect between depth-stencil surfaces as a GPU blit (depth copied, in order with the
+//    draws) and its D3D9 restrictions (same format, whole surface, outside BeginScene);
+//  * D3DTEXF_LINEAR on the CPU path of StretchRect (soft device), same texel-centre bilinear as
+//    the GPU;
+//  * CheckDeviceFormatConversion announcing the conversions the GPU does (floats included);
+//  * D3DQUERYTYPE_VCACHE (D3DDEVINFO_VCACHE as DXVK answers on an NVIDIA adapter), EVENT, and the
+//    types that stay D3DERR_NOTAVAILABLE.
+void BuildStretchDepthQueryScript(Script& s, Env& env, bool gpu_ok) {
+    constexpr uint32_t kStretchRect = 34, kColorFill = 35;
+    constexpr uint32_t kQueryGetDataSize = 5;
+    static uint32_t dev = 0, bb = 0, sys = 0, dsa = 0, dsb = 0, dsc = 0, quads = 0, rect = 0, data = 0, q4 = 0, q8 = 0;
+    static std::vector<uint32_t> px;
+    auto expect_hr = [](uint32_t want, const char* what) {
+        return [want, what](uint32_t hr) {
+            if (hr != want) std::cerr << "[test_d3d9_bridge] " << what << " hr=0x" << std::hex << hr << ", expected 0x" << want << std::dec << "\n";
+            assert(hr == want);
+        };
+    };
+    // CheckDeviceFormatConversion: every render target format converts into every other one.
+    auto conv = [&s, &env](uint32_t src, uint32_t dst, uint32_t want) {
+        s.Com(env.d3d9, kD3d9CheckDeviceFormatConversion, [src, dst] { return std::vector<uint32_t>{0u, 1u, src, dst}; },
+              [src, dst, want](uint32_t hr) {
+                  if (hr != want) std::cerr << "[test_d3d9_bridge] CheckDeviceFormatConversion(" << src << " -> " << dst << ") = 0x" << std::hex << hr << std::dec << "\n";
+                  assert(hr == want);
+              });
+    };
+    conv(kFmtR16F, kFmtA8R8G8B8, kOk);
+    conv(kFmtA16B16G16R16F, kFmtX8R8G8B8, kOk);
+    conv(kFmtA8R8G8B8, kFmtA16B16G16R16F, kOk);
+    conv(114u, kFmtR16F, kOk);                  // R32F -> R16F
+    conv(kFmtD24S8, kFmtX8R8G8B8, kNotAvailable); // a depth format is not a StretchRect colour source
+    conv(kFmtDxt1, kFmtA8R8G8B8, kNotAvailable);
+    conv(kFmtA8R8G8B8, kFmtDxt1, kNotAvailable);
+
+    if (gpu_ok) {
+        s.Host([&env] {
+            unsetenv("MACKY_USE_SOFTRASTER");
+            const uint32_t p[14] = {640u, 480u, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+            env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+            quads = env.e.GuestAlloc(4u * 20u * 2u);
+            rect = env.e.GuestAlloc(64u);
+            data = env.e.GuestAlloc(32u);
+            assert(quads && rect && data);
+            // XYZRHW | DIFFUSE strips (TL, TR, BL, BR): z 0.7 white behind the copied depth (0.5),
+            // z 0.3 red in front of it.
+            auto q = [&env](uint32_t i, float l, float t, float r, float b, float z, uint32_t c) {
+                const TVtx v[4] = {{l, t, z, 1, c}, {r, t, z, 1, c}, {l, b, z, 1, c}, {r, b, z, 1, c}};
+                env.e.WriteGuestBytes(quads + i * 80u, v, sizeof(v));
+            };
+            q(0, 100, 100, 130, 130, 0.7f, 0xFFFFFFFFu);
+            q(1, 200, 100, 230, 130, 0.3f, 0xFFFF0000u);
+        });
+        s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+        s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+        s.ComOk(dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+        s.Host([&env] { bb = env.U32(env.out); assert(bb); });
+        s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+        s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+        s.ComOk(dev, kCreateDepthStencilSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtD24S8, 0u, 0u, 0u, env.out, 0u}; });
+        s.Host([&env] { dsa = env.U32(env.out); assert(dsa); });
+        s.ComOk(dev, kCreateDepthStencilSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtD24S8, 0u, 0u, 0u, env.out, 0u}; });
+        s.Host([&env] { dsb = env.U32(env.out); assert(dsb); });
+        s.ComOk(dev, kCreateDepthStencilSurface, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtD16, 0u, 0u, 0u, env.out, 0u}; });
+        s.Host([&env] { dsc = env.U32(env.out); assert(dsc); });
+        auto rs = [&s](uint32_t st, uint32_t v) { s.ComOk(dev, kSetRenderState, [st, v] { return std::vector<uint32_t>{st, v}; }); };
+        s.ComOk(dev, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
+        s.ComOk(dev, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+        s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });
+        rs(22, 1);  // CULLMODE NONE
+        rs(137, 0); // LIGHTING off
+        rs(7, 1);   // ZENABLE
+        rs(14, 1);  // ZWRITEENABLE
+        rs(23, 4);  // ZFUNC LESSEQUAL
+        // Surface A holds depth 0.5 (clear), surface B is untouched (depth 1.0).
+        s.ComOk(dev, kSetDepthStencilSurface, [] { return std::vector<uint32_t>{dsa}; });
+        s.ComOk(dev, kBeginScene, {});
+        s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 3u, 0xFF000000u, FloatBits(0.5f), 0u}; });
+        // Inside a scene: D3DERR_INVALIDCALL (MSDN; DXVK: m_inScene).
+        s.Com(dev, kStretchRect, [] { return std::vector<uint32_t>{dsa, 0u, dsb, 0u, 0u}; }, expect_hr(kInvalidCall, "StretchRect depth in a scene"));
+        s.ComOk(dev, kEndScene, {});
+        s.Host([&env] { const int32_t r[4] = {0, 0, 100, 100}; env.e.WriteGuestBytes(rect, r, 16); });
+        s.Com(dev, kStretchRect, [] { return std::vector<uint32_t>{dsa, rect, dsb, rect, 0u}; }, expect_hr(kInvalidCall, "StretchRect depth, partial rect"));
+        s.Com(dev, kStretchRect, [] { return std::vector<uint32_t>{dsa, 0u, dsc, 0u, 0u}; }, expect_hr(kInvalidCall, "StretchRect depth, other format"));
+        s.Com(dev, kStretchRect, [] { return std::vector<uint32_t>{dsa, 0u, bb, 0u, 0u}; }, expect_hr(kInvalidCall, "StretchRect depth -> colour"));
+        s.Com(dev, kStretchRect, [] { return std::vector<uint32_t>{dsa, 0u, dsb, 0u, 0u}; }, expect_hr(kOk, "StretchRect depth A -> B"));
+        // The copy is a snapshot: clearing A afterwards (depth 0) does not reach B.
+        s.ComOk(dev, kBeginScene, {});
+        s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 2u, 0u, FloatBits(0.0f), 0u}; });
+        s.ComOk(dev, kEndScene, {});
+        // Draw with B: the white quad (z 0.7) loses against the copied 0.5, the red one (0.3) wins.
+        s.ComOk(dev, kSetDepthStencilSurface, [] { return std::vector<uint32_t>{dsb}; });
+        s.ComOk(dev, kBeginScene, {});
+        s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, quads, 20u}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{5u, 2u, quads + 80u, 20u}; });
+        s.ComOk(dev, kEndScene, {});
+        s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{bb, sys}; });
+        s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+        s.Host([&env] {
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            px.assign(640u * 480u, 0u);
+            for (uint32_t y = 0; y < 480u; ++y) env.e.ReadGuestBytes(bits + y * pitch, &px[y * 640u], 640u * 4u);
+        });
+        s.ComOk(sys, kSurfUnlockRect, {});
+        s.Host([] {
+            const uint32_t hidden = px[115u * 640u + 115u] & 0xFFFFFFu, visible = px[115u * 640u + 215u] & 0xFFFFFFu;
+            if (hidden != 0x000000u || visible != 0xFF0000u)
+                std::cerr << "[test_d3d9_bridge] depth StretchRect: hidden quad 0x" << std::hex << hidden << " (want 0), visible quad 0x" << visible
+                          << " (want 0xff0000)" << std::dec << "\n";
+            assert(hidden == 0x000000u && "the copied depth did not hide the far quad");
+            assert(visible == 0xFF0000u && "the near quad was lost");
+        });
+        s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+
+        // Queries. EVENT: real on Metal (already covered by p1_frame); VCACHE: D3DDEVINFO_VCACHE.
+        s.ComOk(dev, kCreateQuery, [&env] { return std::vector<uint32_t>{4u, env.out}; });
+        s.Host([&env] { q4 = env.U32(env.out); assert(q4); });
+        s.Com(q4, kQueryGetDataSize, [] { return std::vector<uint32_t>{}; }, expect_hr(16u, "VCACHE GetDataSize"));
+        s.ComOk(q4, kQueryIssue, [] { return std::vector<uint32_t>{1u}; });
+        s.Host([&env] { const uint32_t z[4] = {0, 0, 0, 0}; env.e.WriteGuestBytes(data, z, 16); });
+        s.ComOk(q4, kQueryGetData, [] { return std::vector<uint32_t>{data, 16u, 1u}; });
+        s.Host([&env] {
+            uint32_t v[4] = {};
+            env.e.ReadGuestBytes(data, v, 16);
+            if (v[0] != 0x48434143u || v[1] != 1u || v[2] != 16u || v[3] != 7u)
+                std::cerr << "[test_d3d9_bridge] VCACHE data: " << std::hex << v[0] << " " << v[1] << " " << v[2] << " " << v[3] << std::dec << "\n";
+            assert(v[0] == 0x48434143u && v[1] == 1u && v[2] == 16u && v[3] == 7u); // 'CACH', vertex cache, 16 vertices, 7
+        });
+        s.ComOk(dev, kCreateQuery, [&env] { return std::vector<uint32_t>{8u, env.out}; });
+        s.Host([&env] { q8 = env.U32(env.out); assert(q8); });
+        for (uint32_t t : {5u, 6u, 7u, 13u, 14u, 15u, 16u, 17u, 18u, 19u})
+            s.Com(dev, kCreateQuery, [t, &env] { return std::vector<uint32_t>{t, env.out}; }, expect_hr(kNotAvailable, "CreateQuery of an unsupported type"));
+        s.Host([] {
+            setenv("MACKY_USE_SOFTRASTER", "1", 1);
+            std::cout << "[test_d3d9_bridge] stretch_depth_query: depth-stencil StretchRect on the GPU, format conversions, VCACHE / EVENT / NOTAVAILABLE queries OK.\n";
+        });
+    }
+
+    // LINEAR on the CPU path (soft device): 2 x 1 red | yellow stretched to 40 x 2, as on the GPU.
+    static uint32_t cdev = 0, csrc = 0, cdst = 0, csys = 0;
+    s.Host([&env] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { cdev = env.U32(env.out); assert(cdev); });
+    s.ComOk(cdev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{2u, 1u, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { csrc = env.U32(env.out); assert(csrc); });
+    s.ComOk(cdev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{40u, 2u, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { cdst = env.U32(env.out); assert(cdst); });
+    s.ComOk(cdev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{40u, 2u, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { csys = env.U32(env.out); assert(csys); });
+    s.Host([&env] {
+        if (!rect) rect = env.e.GuestAlloc(64u);
+        const int32_t r[8] = {0, 0, 1, 1, 1, 0, 2, 1};
+        env.e.WriteGuestBytes(rect, r, sizeof(r));
+    });
+    s.Com(cdev, kColorFill, [] { return std::vector<uint32_t>{csrc, rect, 0xFFFF0000u}; }, expect_hr(kOk, "CPU ColorFill red"));
+    s.Com(cdev, kColorFill, [] { return std::vector<uint32_t>{csrc, rect + 16u, 0xFFFFFF00u}; }, expect_hr(kOk, "CPU ColorFill yellow"));
+    s.Com(cdev, kStretchRect, [] { return std::vector<uint32_t>{csrc, 0u, cdst, 0u, 2u}; }, expect_hr(kOk, "CPU StretchRect LINEAR"));
+    s.ComOk(cdev, kGetRenderTargetData, [] { return std::vector<uint32_t>{cdst, csys}; });
+    s.ComOk(csys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        auto at = [&](uint32_t x, uint32_t y) { uint32_t p = 0; env.e.ReadGuestBytes(bits + y * pitch + x * 4u, &p, 4); return p; };
+        const uint32_t g19 = (at(19, 1) >> 8) & 0xFFu, g20 = (at(20, 1) >> 8) & 0xFFu;
+        const bool ok = (at(0, 0) & 0xFFFFFFu) == 0xFF0000u && (at(39, 1) & 0xFFFFFFu) == 0xFFFF00u && std::abs(static_cast<int>(g19) - 121) <= 2 &&
+                        std::abs(static_cast<int>(g20) - 134) <= 2 && (at(19, 1) >> 24) == 0xFFu;
+        if (!ok)
+            std::cerr << "[test_d3d9_bridge] CPU LINEAR StretchRect: x0 0x" << std::hex << at(0, 0) << " x39 0x" << at(39, 1) << std::dec << " G19 " << g19 << " G20 " << g20
+                      << " (expected ~121, ~134)\n";
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] CPU StretchRect D3DTEXF_LINEAR (bilinear, texel centres) OK.\n";
+    });
+    s.ComOk(csys, kSurfUnlockRect, {});
 }
 
 // ---- The device holds its own reference on bound objects (Sims2EP9: SetTexture(0, tex);
@@ -3699,6 +3874,7 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildLote11bGpuScript(script, env);
     pvvs::Script_(script, env, gpu_ok);
     if (gpu_ok) BuildCopyGpuScript(script, env);
+    BuildStretchDepthQueryScript(script, env, gpu_ok);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

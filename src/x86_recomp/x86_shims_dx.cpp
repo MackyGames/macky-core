@@ -1054,15 +1054,16 @@ uint32_t D3d9DepthStencilMatch(uint32_t adapter, uint32_t dev_type, uint32_t rt_
 }
 
 // CheckDeviceFormatConversion: can StretchRect convert SrcFmt into the render target format
-// DstFmt (IDirect3D9::CheckDeviceFormatConversion, MSDN). What the bridge's StretchRect does:
-// any render target format onto itself, and between A8R8G8B8 and X8R8G8B8 (the only 32-bit
-// conversion it implements); YUV / other sources are not converted.
+// DstFmt (IDirect3D9::CheckDeviceFormatConversion, MSDN; Wine answers S_OK for equal formats,
+// DXVK checks source and target against the formats it draws). What the bridge's StretchRect
+// does: the GPU path samples the source and writes the destination's own format, so any render
+// target format converts into any other (A8R8G8B8, X8R8G8B8, R16F, G16R16F, A16B16G16R16F, R32F,
+// A2R10G10B10: floats included); YUV and other sources are not converted.
 uint32_t D3d9FormatConversion(uint32_t adapter, uint32_t dev_type, uint32_t src_fmt, uint32_t dst_fmt) {
     if (adapter != 0) return kD3dErrInvalidCall;
     if (dev_type != 1u) return kD3dErrNotAvailable;
     if (!InFormatTable(kD3d9RenderTargetFormats, dst_fmt)) return kD3dErrNotAvailable;
-    const bool bgra8 = (src_fmt == 21u || src_fmt == 22u) && (dst_fmt == 21u || dst_fmt == 22u);
-    return (src_fmt == dst_fmt || bgra8) ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
+    return InFormatTable(kD3d9RenderTargetFormats, src_fmt) ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
 }
 
 void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9& host_caps) {

@@ -644,3 +644,27 @@ fragment float4 present_fragment(PresentVaryings in [[stage_in]], texture2d<floa
     const uint3 i = uint3(round(saturate(src.sample(smp, in.uv).rgb) * 255.0f));
     return float4(gamma.read(uint2(i.r, 0)).r, gamma.read(uint2(i.g, 0)).g, gamma.read(uint2(i.b, 0)).b, 1.0f);
 }
+
+// ---- StretchRect (IDirect3DDevice9::StretchRect, Metal backend StretchRenderTarget) ----------
+// A triangle covering the viewport (= destination rect); uv walks the source rect (u0, v0, u1,
+// v1, normalized), sampled with the D3DTEXF_POINT / LINEAR sampler the host picks.
+struct StretchVaryings {
+    float4 position [[position]];
+    float2 uv;
+};
+struct StretchUniforms {
+    float4 uv_rect;
+};
+
+vertex StretchVaryings macky_stretch_vertex(uint vid [[vertex_id]], constant StretchUniforms& u [[buffer(0)]]) {
+    const float2 t = float2((vid == 1) ? 2.0f : 0.0f, (vid == 2) ? 2.0f : 0.0f);
+    StretchVaryings o;
+    o.position = float4(t.x * 2.0f - 1.0f, 1.0f - t.y * 2.0f, 0.0f, 1.0f);
+    o.uv = u.uv_rect.xy + (u.uv_rect.zw - u.uv_rect.xy) * t;
+    return o;
+}
+
+fragment float4 macky_stretch_fragment(StretchVaryings in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                       sampler smp [[sampler(0)]]) {
+    return src.sample(smp, in.uv);
+}

@@ -1188,6 +1188,7 @@ uint32_t QueryDataSize(uint32_t type) {
     switch (type) {
         case 10: return 8; // D3DQUERYTYPE_TIMESTAMP
         case 12: return 8; // TIMESTAMPFREQ
+        case 4: return 16; // VCACHE: D3DDEVINFO_VCACHE (Pattern, OptMethod, CacheSize, MagicNumber)
         default: return 4; // EVENT (8), OCCLUSION (9), TIMESTAMPDISJOINT (11)...
     }
 }
@@ -1242,6 +1243,13 @@ void BuildQueryVtable(const std::shared_ptr<Bridge>& b) {
             std::vector<uint8_t> out(a[2], 0);
             if (r->query_type == 8 && a[2] >= 4) out[0] = 1;                  // EVENT: TRUE
             if (r->query_type == 9 && a[2] >= 4) { uint32_t px = 1000; std::memcpy(out.data(), &px, 4); } // OCCLUSION
+            if (r->query_type == 4) {
+                // D3DDEVINFO_VCACHE: what DXVK answers on an NVIDIA adapter (the one GetAdapterIdentifier
+                // reports, VendorId 0x10DE): Pattern 'CACH', OptMethod 1 (vertex cache), CacheSize 16,
+                // MagicNumber 7 (d3d9_query.cpp, D3D9Query::GetData). D3DX OptimizeMesh asks for it.
+                const uint32_t vc[4] = {0x48434143u, 1u, 16u, 7u};
+                std::memcpy(out.data(), vc, std::min<size_t>(out.size(), sizeof(vc)));
+            }
             if (r->query_type == 12 && a[2] >= 8) { uint64_t f = 1000000000ull; std::memcpy(out.data(), &f, 8); }
             if (r->query_type == 10 && a[2] >= 8) { uint64_t t = b->dev.frames * 16666667ull; std::memcpy(out.data(), &t, 8); }
             e.WriteGuestBytes(a[1], out.data(), out.size());
@@ -3853,9 +3861,15 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (sds || dds) {
             const bool whole = sw == static_cast<int32_t>(src.width) && sh == static_cast<int32_t>(src.height) && dw == static_cast<int32_t>(dst.width) &&
                                dh == static_cast<int32_t>(dst.height);
-            if (!sds || !dds || sf != df || stretch || !whole || sres->container || dres->container || a[1] == a[3]) return kInvalidCall;
-            static bool logged = false; // open: depth-stencil surfaces have no CPU / GPU copy here yet
-            if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] StretchRect between depth-stencil surfaces: not copied (open)\n"); }
+            // MSDN (StretchRect): depth-stencil surfaces only between two of them, same format, the
+            // whole surface (no stretch), outside BeginScene / EndScene; DXVK answers the same.
+            if (!sds || !dds || sf != df || stretch || !whole || sres->container || dres->container || a[1] == a[3] || b->dev.in_scene)
+                return kInvalidCall;
+            // GPU: a whole-surface blit of depth and stencil, in order with the frame's draws.
+            const uint64_t sd = GpuDepthFor(*b, a[1]), dd = GpuDepthFor(*b, a[3]);
+            if (sd && dd && b->gpu->CopyDepthStencil(sd, dd)) return kOk;
+            static bool logged = false; // no Metal device (reference rasterizer): depth surfaces have no CPU copy
+            if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] StretchRect between depth-stencil surfaces: not copied (no GPU backend)\n"); }
             return kOk;
         }
         // Destination: a render target, a render-target texture level, or (no stretching, from an
@@ -3867,9 +3881,12 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         // "Stretching is not supported between source and destination rectangles on the same
         // surface"; no stretching of compressed surfaces.
         if (stretch && (a[1] == a[3] || GetFormatInfo(sf).block_dim > 1 || GetFormatInfo(df).block_dim > 1)) return kInvalidCall;
-        // Format conversion: what CheckDeviceFormatConversion answers (same format, or between
-        // A8R8G8B8 and X8R8G8B8; x86_shims_dx.cpp D3d9FormatConversion).
-        if (sf != df && !((sf == 21u || sf == 22u) && (df == 21u || df == 22u))) return kInvalidCall;
+        // Format conversion: what CheckDeviceFormatConversion answers (x86_shims_dx.cpp
+        // D3d9FormatConversion): the same format, or any two render target formats (the GPU draw
+        // samples the source and writes the destination's format, floats included).
+        const bool bgra_pair = (sf == 21u || sf == 22u) && (df == 21u || df == 22u);
+        GpuTextureFormat conv_fmt = GpuTextureFormat::BGRA8;
+        if (sf != df && !bgra_pair && !(GpuTargetFormat(sf, conv_fmt) && GpuTargetFormat(df, conv_fmt))) return kInvalidCall;
         // GPU-drawn destination: a blit or a filtered draw, in order with the frame's draws.
         if (GpuSurfaceCopy(*b, src, sr, dst, dr, a[5])) return kOk;
         // CPU (reference rasterizer frames, CPU-only surfaces).
@@ -3877,14 +3894,39 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             CopyRect(*b, src, sr[0], sr[1], dst, dr[0], dr[1], sw, sh);
             return kOk;
         }
-        // Scaling / A8R8G8B8 <-> X8R8G8B8 on the CPU: nearest, 32-bit formats (open: LINEAR here).
+        // Scaling / A8R8G8B8 <-> X8R8G8B8 on the CPU: 32-bit formats only; D3DTEXF_LINEAR is a
+        // bilinear filter like the GPU's (texel centres, neighbours clamped to the surface, not
+        // to the rect); NONE / POINT take the nearest texel.
+        if (!bgra_pair) return kInvalidCall;
         const std::vector<uint8_t> sp = SubHost(*b, src);
         std::vector<uint8_t>& dp = SubHost(*b, dst);
+        const bool linear = a[5] == 2u && stretch;
+        const auto texel = [&](int32_t x, int32_t y, uint8_t out[4]) {
+            x = std::clamp(x, 0, static_cast<int32_t>(src.width) - 1);
+            y = std::clamp(y, 0, static_cast<int32_t>(src.height) - 1);
+            const size_t so = (static_cast<size_t>(y) * src.width + x) * 4u;
+            if (so + 4 <= sp.size()) std::memcpy(out, sp.data() + so, 4);
+        };
         for (int32_t y = 0; y < dh; ++y) {
             for (int32_t x = 0; x < dw; ++x) {
-                const int32_t sx = sr[0] + x * sw / dw, sy = sr[1] + y * sh / dh;
-                const size_t so = (static_cast<size_t>(sy) * src.width + sx) * 4u, dof = (static_cast<size_t>(dr[1] + y) * dst.width + dr[0] + x) * 4u;
-                if (so + 4 <= sp.size() && dof + 4 <= dp.size()) std::memcpy(dp.data() + dof, sp.data() + so, 4);
+                uint8_t px[4] = {0, 0, 0, 0};
+                if (linear) {
+                    const float fx = sr[0] + (x + 0.5f) * static_cast<float>(sw) / static_cast<float>(dw) - 0.5f;
+                    const float fy = sr[1] + (y + 0.5f) * static_cast<float>(sh) / static_cast<float>(dh) - 0.5f;
+                    const int32_t x0 = static_cast<int32_t>(std::floor(fx)), y0 = static_cast<int32_t>(std::floor(fy));
+                    const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+                    uint8_t t00[4], t10[4], t01[4], t11[4];
+                    texel(x0, y0, t00); texel(x0 + 1, y0, t10); texel(x0, y0 + 1, t01); texel(x0 + 1, y0 + 1, t11);
+                    for (int c = 0; c < 4; ++c) {
+                        const float top = t00[c] + (t10[c] - t00[c]) * tx, bot = t01[c] + (t11[c] - t01[c]) * tx;
+                        px[c] = static_cast<uint8_t>(std::lround(top + (bot - top) * ty));
+                    }
+                } else {
+                    texel(sr[0] + x * sw / dw, sr[1] + y * sh / dh, px);
+                }
+                if (sf == 22u && df == 21u) px[3] = 0xFFu; // X8R8G8B8 -> A8R8G8B8: opaque
+                const size_t dof = (static_cast<size_t>(dr[1] + y) * dst.width + dr[0] + x) * 4u;
+                if (dof + 4 <= dp.size()) std::memcpy(dp.data() + dof, px, 4);
             }
         }
         SubCommit(*b, dst);
@@ -4391,7 +4433,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     // 118: CreateQuery(Type, ppQuery). NULL ppQuery asks whether the type is supported.
     s[118] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
         const uint32_t type = a[1];
-        const bool supported = (type == 8 || type == 9 || type == 10 || type == 11 || type == 12);
+        const bool supported = (type == 4 || type == 8 || type == 9 || type == 10 || type == 11 || type == 12);
         if (!supported) return kNotAvailable;
         if (!a[2]) return kOk;
         Res r;

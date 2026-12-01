@@ -3727,27 +3727,8 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
 
 namespace {
 
-// Stretch blit: a triangle covering the viewport (= destination rect); uv walks the source
-// rect (u0, v0, u1, v1, normalized), sampled with the D3DTEXF_POINT / LINEAR sampler the host
-// picks. Compiled from source once, on the first StretchRect that cannot be a plain copy.
-constexpr const char* kStretchMsl = R"MSL(
-#include <metal_stdlib>
-using namespace metal;
-struct StretchVaryings { float4 position [[position]]; float2 uv; };
-struct StretchUniforms { float4 uv_rect; };
-vertex StretchVaryings macky_stretch_vertex(uint vid [[vertex_id]], constant StretchUniforms& u [[buffer(0)]]) {
-    const float2 t = float2((vid == 1) ? 2.0f : 0.0f, (vid == 2) ? 2.0f : 0.0f);
-    StretchVaryings o;
-    o.position = float4(t.x * 2.0f - 1.0f, 1.0f - t.y * 2.0f, 0.0f, 1.0f);
-    o.uv = u.uv_rect.xy + (u.uv_rect.zw - u.uv_rect.xy) * t;
-    return o;
-}
-fragment float4 macky_stretch_fragment(StretchVaryings in [[stage_in]], texture2d<float> src [[texture(0)]],
-                                       sampler smp [[sampler(0)]]) {
-    return src.sample(smp, in.uv);
-}
-)MSL";
-
+// Stretch blit shaders (macky_stretch_vertex / macky_stretch_fragment) live in shaders/basic.metal.
+// Uniforms of the vertex function: the source rect in normalized uv.
 struct StretchUniformsCpu { float uv_rect[4]; };
 
 bool RectInside(const int32_t* r, uint32_t w, uint32_t h) {
@@ -3800,14 +3781,10 @@ bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, ui
         // Stretch, format conversion, or source == destination: a draw into the destination rect.
         if (!m.stretch_tried) {
             m.stretch_tried = true;
-            NSError* error = nil;
-            id<MTLLibrary> lib = [m.device newLibraryWithSource:[NSString stringWithUTF8String:kStretchMsl]
-                                                        options:NewMslCompileOptions()
-                                                          error:&error];
-            m.stretch_vs = [lib newFunctionWithName:@"macky_stretch_vertex"];
-            m.stretch_fs = [lib newFunctionWithName:@"macky_stretch_fragment"];
+            m.stretch_vs = [m.library newFunctionWithName:@"macky_stretch_vertex"];
+            m.stretch_fs = [m.library newFunctionWithName:@"macky_stretch_fragment"];
             if (!m.stretch_vs || !m.stretch_fs)
-                std::cerr << "[macky-core] StretchRect pipeline: " << (error ? error.localizedDescription.UTF8String : "no functions") << "\n";
+                std::cerr << "[macky-core] metallib lacks macky_stretch_vertex / macky_stretch_fragment: StretchRect draws off\n";
             MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
             if (m.use_metal4) sd.supportArgumentBuffers = YES; // bound through MTL4ArgumentTable
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -3886,6 +3863,38 @@ bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, ui
         m.EncDraw(MTLPrimitiveTypeTriangle, 0, 3);
         m.EncScissor((MTLScissorRect){0, 0, d.width, d.height});
         if (was_counting) m.StartCounting();
+        m.MarkUse(src);
+        m.MarkUse(dst);
+    }
+    return true;
+}
+
+bool MetalBackend::CopyDepthStencil(uint64_t src, uint64_t dst) {
+    if (!impl_ || !impl_->device || src == dst) return false;
+    Impl& m = *impl_;
+    auto sit = m.depth_stencils.find(src);
+    auto dit = m.depth_stencils.find(dst);
+    if (sit == m.depth_stencils.end() || dit == m.depth_stencils.end()) return false;
+    if (sit->second.width != dit->second.width || sit->second.height != dit->second.height) return false;
+    @autoreleasepool {
+        // Pending load-action clears are real contents for a copy: apply them first (this also
+        // ends the open pass, so the copy is ordered after every draw recorded so far).
+        m.ResolveDepthStencil(src);
+        m.ResolveDepthStencil(dst);
+        id<MTLTexture> st = m.depth_stencils[src].texture, dt = m.depth_stencils[dst].texture;
+        const MTLSize size = MTLSizeMake(st.width, st.height, 1);
+        MACKY_IF_M4(m) {
+            id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+            [copy copyFromTexture:st sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size toTexture:dt
+                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [copy endEncoding];
+        }
+        if (!m.use_metal4) {
+            id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+            [blit copyFromTexture:st sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:size toTexture:dt
+                 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [blit endEncoding];
+        }
         m.MarkUse(src);
         m.MarkUse(dst);
     }

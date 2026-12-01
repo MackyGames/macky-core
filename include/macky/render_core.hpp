@@ -451,6 +451,9 @@ public:
     // conversion, src == dst) a draw sampling with `filter` D3DTEXF_LINEAR (2) or nearest
     // (D3DTEXF_NONE 0 / POINT 1). Colour only: depth-stencil is never touched. False = not done.
     bool StretchRenderTarget(uint64_t src, const int32_t* src_rect, uint64_t dst, const int32_t* dst_rect, uint32_t filter);
+    // StretchRect between two depth-stencil surfaces (CreateDepthStencil handles of the same size):
+    // a whole-surface copy of depth and stencil, in order with the draws. False = not done.
+    bool CopyDepthStencil(uint64_t src, uint64_t dst);
     // GetRenderTargetData without waiting: records a copy of the whole target into a staging
     // buffer and submits it. Returns a ticket (0 = failed) for EndReadback / CancelReadback.
     uint64_t BeginReadback(uint64_t handle);
