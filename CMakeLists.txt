@@ -71,6 +71,7 @@ add_library(macky_core STATIC
     src/render_core/d3d9_device.cpp
     src/render_core/d3d9_shader_translator.cpp
     src/render_core/shader_ir_msl.cpp
+    src/render_core/shader_ir_interp.cpp
     src/render_core/d3d9_softraster.cpp
     src/render_core/ddraw_blit.cpp
     src/win32_shims/win32_vfs.cpp
@@ -227,6 +228,11 @@ add_executable(test_shader_ir tests/test_shader_ir.cpp)
 target_link_libraries(test_shader_ir PRIVATE macky_core)
 target_compile_options(test_shader_ir PRIVATE -UNDEBUG)
 add_test(NAME shader_ir COMMAND test_shader_ir)
+
+add_executable(test_shader_ir_interp tests/test_shader_ir_interp.cpp)
+target_link_libraries(test_shader_ir_interp PRIVATE macky_core)
+target_compile_options(test_shader_ir_interp PRIVATE -UNDEBUG)
+add_test(NAME shader_ir_interp COMMAND test_shader_ir_interp)
 
 add_executable(test_audio_winmm
     tests/test_audio_winmm.cpp

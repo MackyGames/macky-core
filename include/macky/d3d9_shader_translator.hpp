@@ -7,6 +7,8 @@
 
 namespace macky {
 
+namespace ir { struct IrProgram; }
+
 enum class ShaderStage {
     Unknown,
     Vertex,
@@ -116,6 +118,15 @@ public:
     // matrix texture ops are translated. What the GPU path does not express yet (vertex texture
     // fetch, texreg2* / texdp3*, ...) fails with `error` set: the caller falls back.
     TranslatedShader TranslateBytecode(const uint32_t* tokens, size_t count, const std::string& entry_name) const;
+    // Only the frontend half: bytecode -> macky::ir (no MSL). `info` (optional) gets the same
+    // interface fields as TranslateBytecode (inputs, default_constants, version); `success` is
+    // false with `error` set for bytecode the frontend rejects. Used by the CPU interpreter
+    // (ProcessVertices with a vertex shader).
+    bool LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info = nullptr) const;
+
+private:
+    TranslatedShader TranslateBytecodeImpl(const uint32_t* tokens, size_t count, const std::string& entry_name, ir::IrProgram* ir_out,
+                                           bool emit_msl) const;
 };
 
 } // namespace macky
