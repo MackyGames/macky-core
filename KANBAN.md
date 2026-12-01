@@ -25,7 +25,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **D3D6/7 sobre `GpuDrawDesc`** (bloqueado hasta cerrar Fase 0 de `tarzan-mac` y `sims1-mac`).
 
 ### DX8 / DX10 / DX11 / DX12
-- [ ] **Integración Metal Shader Converter (DXIL SM 6.2/6.5 → AIR) y puente COM x64 para `d3d12.dll` / `dxgi.dll`:** siguiente paso tras la rebanada vertical nativa de `aomretold-mac`.
+- [ ] **D3D12 — siguiente para AoM (puente `x64_d3d12_bridge`):** `CheckFeatureSupport` de OPTIONS y OPTIONS5 (AoMRT aborta si fallan: primer bloqueo esperado); vistas SRV/UAV/CBV y samplers; tablas de descriptores, `CopyTextureRegion`, `Dispatch`, `ExecuteIndirect`; heaps y recursos placed/reserved; `IDXGIOutput` y adapters 2–4; swap chain con `CAMetalLayer` por HWND; PSO real desde metallib con el layout de argument buffer de la root signature; Map sin copias (hoy espejo en el heap guest). Empaquetar `libmetalirconverter.dylib` en `Frameworks/` del `.app`.
 - [ ] **DX8 (`d3d8` sobre `x86_d3d9_bridge`):** segunda tabla de vtables sin D3DX (condicionado a que un juego en Fase 0 pida `d3d8.dll`).
 - [ ] **DX10 / DX11 (`d3d11` + fachada `d3d10`):** condicionado a que un juego en Fase 0 lo pida.
 
@@ -46,6 +46,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-11-30: **Puente COM x64 de `d3d12.dll`/`dxgi.dll` y traducción DXIL → Metal con Metal Shader Converter (`a03886d`, `4387054`):** exports reales (`D3D12CreateDevice` = ordinal 101, `D3D12SerializeRootSignature`, `CreateDXGIFactory*`), Factory hasta 6, SwapChain hasta 3, device, colas DIRECT/COMPUTE/COPY, fence con eventos, command list básica; root signature parseada desde RTS0 y normalizada a 1.1, traducción al crear el PSO con caché atómico en disco; `find_library` opcional de libmetalirconverter. Slots confirmados en el único sitio sin cifrar de AoMRT (`0x14176e594`). `ctest` 25/25. AoMRT aún no llega a crear el device.
 - [x] 2026-11-30: **Estudio de la pila Vulkan de Proton y sus pares en Mac (DXVK, vkd3d-proton, MoltenVK, DXMT)** en [docs/vulkan-proton-referentes.md](docs/vulkan-proton-referentes.md) y KB `knowledge/directx/` y `knowledge/metal/` (`0189134`).
 - [x] 2026-11-30: **D3D9 Lote A (descartes y caps honestas):** log `[x86 D3D9 descartes]` por causa (instrucción exacta del shader o elemento del draw) al aparecer una causa nueva, cada 3600 cuadros y al cerrar; entradas relativas `v[a0.x+n]`/`v[aL+n]` en vs_3_0; caps: `DeclTypes` 0x3FF→0x33F, `PrimitiveMiscCaps` sin `PERSTAGECONSTANT`, `CheckDeviceFormat` acepta `QUERY_SRGBREAD/SRGBWRITE` donde el backend tiene sRGB. `ctest` 24/24 (3 variantes). Pendiente: probar en la `.app` que Sims 2 no baje de nivel en `Graphics Rules.sgr` por las caps.
 - [x] 2026-11-30: **Matriz de cobertura DirectX vs Wine/vkd3d** en [docs/directx-cobertura.md](docs/directx-cobertura.md) y KB `knowledge/directx/` (`cf9980c`): DirectDraw 71 % real o parcial; Direct3D 5–7 y D3D8 en 0 %; DXGI y D3D12 en 0 % hacia un `.exe` x64 hasta que entre `d3d12-com-x64`. Lista de lo que falta por juego en la sección final del doc. Divergencias de DirectDraw frente a Wine (`Flip` sin `DDERR_NOEXCLUSIVEMODE`/`SURFACELOST`, `CreateSurface` y `SetCooperativeLevel` más laxos) por confirmar contra el original antes de copiar a Wine.

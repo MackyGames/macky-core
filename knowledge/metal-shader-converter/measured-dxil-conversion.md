@@ -4,6 +4,8 @@ tier: proven
 last_verified: 2026-11-30
 review_by: 2027-05-30
 sources:
+  - publisher: macky-core (measured, d3d12-com-x64 bridge)
+    url: file:///Users/eloboguerrero/GitHub/MackyGames/macky-core/src/render_core/frontends/d3d12/dxil_translator_msc.cpp
   - publisher: aomretold-mac (measured, commit 65e4a6f)
     url: file:///Users/eloboguerrero/GitHub/MackyGames/aomretold-mac/AGENTS.md
 ---
@@ -30,3 +32,11 @@ sources:
 ## Throughput
 <!-- tags: topic=graphics; platform=macos; concern=performance; keywords=metal shader converter, conversion time, bulk conversion, parallel, tiempo de conversión -->
 - Extracting and converting 2 964 DXIL shaders with 10 parallel `metal-shaderconverter` processes took about 7 seconds of wall time on this Mac. [aomretold-mac: file:///Users/eloboguerrero/GitHub/MackyGames/aomretold-mac/AGENTS.md]
+
+## libmetalirconverter API behaviour
+<!-- tags: topic=graphics; platform=macos; concern=compatibility; keywords=libmetalirconverter, IRRootSignatureCreateFromDescriptor, IRVersionedRootSignatureDescriptorCreateFromBlob, root signature 1.0, static samplers, unbounded, firma raíz -->
+- `IRVersionedRootSignatureDescriptorCreateFromBlob` exists in the 4.0.3 header (the manual does not document it) and parses serialized D3D12 RTS0 blobs. [macky-core: test_x64_d3d12_bridge, commit 4387054]
+- `IRRootSignatureCreateFromDescriptor` rejects version 1.0 descriptors with `UnrecognizedRootSignatureDescriptor`; promote them to 1.1 first (descriptor ranges with flags 3, root descriptors with `DATA_VOLATILE`). [macky-core: test_x64_d3d12_bridge, commit 4387054]
+- In root-signature JSON an unbounded range is written as `NumDescriptors: 4294967295`. [macky-core: test_x64_d3d12_bridge, commit 4387054]
+- In root-signature mode the converter accepts and compiles static samplers, contrary to page 4 of the 4.0 manual; runtime behaviour is not yet verified. [macky-core: test_x64_d3d12_bridge, commit 4387054]
+- Over AoM Retold's 2 964 DXIL: 422 compile with no root signature, 2 066 with a test root signature of descriptor tables in spaces 0–7, 2 061 with test static samplers s0–s15; the rest fail with `ResourceNotReferencedByRootSignature`, so the game's own root signature is required. [macky-core: test_x64_d3d12_bridge, commit 4387054]
