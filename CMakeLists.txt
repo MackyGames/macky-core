@@ -82,6 +82,7 @@ add_library(macky_core STATIC
     src/win32_shims/dsound_coreaudio.cpp
     src/win32_shims/winmm.cpp
     src/win32_shims/host_dialog.cpp
+    src/win32_shims/win32_keyboard.cpp
     src/win32_shims/host_dialog.mm
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
@@ -543,3 +544,15 @@ target_link_libraries(test_host_dialog
 
 target_compile_options(test_host_dialog PRIVATE -UNDEBUG)
 add_test(NAME host_dialog COMMAND test_host_dialog)
+
+add_executable(test_win32_keyboard
+    tests/test_win32_keyboard.cpp
+)
+
+target_link_libraries(test_win32_keyboard
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_win32_keyboard PRIVATE -UNDEBUG)
+add_test(NAME win32_keyboard COMMAND test_win32_keyboard)

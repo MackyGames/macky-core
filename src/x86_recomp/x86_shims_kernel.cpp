@@ -1,3 +1,4 @@
+#include "macky/win32_keyboard.hpp"
 #include "macky/host_dialog.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
@@ -1385,19 +1386,26 @@ void X86HybridExecutor::RegisterKernelShims() {
         if (!exec.Pop32(cpu, cp) || !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, wide_va) ||
             !exec.Pop32(cpu, cch_wide) || !exec.Pop32(cpu, mb_va) || !exec.Pop32(cpu, cb_mb) ||
             !exec.Pop32(cpu, def_ch) || !exec.Pop32(cpu, used_def)) return false;
-        (void)cp; (void)flags; (void)def_ch;
-        if (used_def) exec.WriteGuestU32(used_def, 0);
+        (void)flags;
+        // CP_ACP (0), CP_THREAD_ACP (3) and 1252 are the guest ANSI page: real cp1252, with the default
+        // character ('?' or *lpDefaultChar) and *lpUsedDefaultChar for what the page cannot hold.
+        const bool cp1252 = cp == 0u || cp == 3u || cp == 1252u;
+        uint8_t def_b = '?';
+        if (cp1252 && def_ch) { uint8_t d = 0; if (exec.ReadGuestBytes(def_ch, &d, 1) && d) def_b = d; }
+        bool used_default = false;
         uint32_t count = 0;
         while (cch_wide == 0xFFFFFFFFu || count < cch_wide) {
             uint16_t ch = 0;
             if (!exec.ReadGuestBytes(wide_va + count * 2, &ch, 2)) break;
             if (mb_va != 0 && count < cb_mb) {
                 uint8_t b = static_cast<uint8_t>(ch & 0xFFu);
+                if (cp1252 && !win32kbd::Utf16ToCp1252(ch, b)) { b = def_b; used_default = true; }
                 exec.WriteGuestBytes(mb_va + count, &b, 1);
             }
             ++count;
             if (cch_wide == 0xFFFFFFFFu && ch == 0) break;
         }
+        if (used_def) exec.WriteGuestU32(used_def, used_default ? 1u : 0u);
         cpu.regs[0] = count;
         return true;
     });
@@ -1406,13 +1414,14 @@ void X86HybridExecutor::RegisterKernelShims() {
         uint32_t cp, flags, mb_va, cb_mb, wide_va, cch_wide;
         if (!exec.Pop32(cpu, cp) || !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, mb_va) ||
             !exec.Pop32(cpu, cb_mb) || !exec.Pop32(cpu, wide_va) || !exec.Pop32(cpu, cch_wide)) return false;
-        (void)cp; (void)flags;
+        (void)flags;
+        const bool cp1252 = cp == 0u || cp == 3u || cp == 1252u; // guest ANSI page
         uint32_t count = 0;
         while (cb_mb == 0xFFFFFFFFu || count < cb_mb) {
             uint8_t b = 0;
             if (!exec.ReadGuestBytes(mb_va + count, &b, 1)) break;
             if (wide_va != 0 && count < cch_wide) {
-                uint16_t w = b;
+                uint16_t w = cp1252 ? win32kbd::Cp1252ToUtf16(b) : b;
                 exec.WriteGuestBytes(wide_va + count * 2, &w, 2);
             }
             ++count;
@@ -2740,14 +2749,10 @@ void X86HybridExecutor::RegisterKernelShims() {
         }
         return len + 1u;
     };
-    auto locale_str_for_type = [](uint32_t lctype) -> const char* {
-        switch (lctype & 0xFFFFu) {
-            case 0x0Eu: return ".";
-            case 0x0Fu: return ",";
-            case 0x5Au: return "US";
-            case 0x59u: return "en";
-            default: return "en-US";
-        }
+    // en-US guest locale (win32kbd::LocaleInfoString); LCTYPEs it does not model keep "en-US".
+    auto locale_str_for_type = [](uint32_t lctype) -> std::string {
+        std::string s = win32kbd::LocaleInfoString(lctype);
+        return s.empty() ? std::string("en-US") : s;
     };
     for (const char* dn2 : {"GetUserDefaultLocaleName", "GetSystemDefaultLocaleName"}) {
         RegisterImportHandler(dn2, [write_wstr_n](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -2769,11 +2774,19 @@ void X86HybridExecutor::RegisterKernelShims() {
         if (!exec.Pop32(cpu, name) || !exec.Pop32(cpu, flags)) return false;
         (void)name; (void)flags; cpu.regs[0] = 0x0409u; return true;
     });
+    // LOCALE_RETURN_NUMBER (0x20000000): the numeric value goes into the buffer as a DWORD.
+    constexpr uint32_t kLocaleReturnNumber = 0x20000000u;
     RegisterImportHandler("GetLocaleInfoA", [write_astr_n, locale_str_for_type](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t loc = 0, lctype = 0, buf = 0, cch = 0;
         if (!exec.Pop32(cpu, loc) || !exec.Pop32(cpu, lctype) || !exec.Pop32(cpu, buf) || !exec.Pop32(cpu, cch)) return false;
         (void)loc;
-        cpu.regs[0] = write_astr_n(exec, buf, cch, locale_str_for_type(lctype));
+        const std::string value = locale_str_for_type(lctype);
+        if (lctype & kLocaleReturnNumber) {
+            if (buf && cch >= 4u) exec.WriteGuestU32(buf, static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10)));
+            cpu.regs[0] = 4u;
+            return true;
+        }
+        cpu.regs[0] = write_astr_n(exec, buf, cch, value.c_str());
         return true;
     });
     for (const char* liw4 : {"GetLocaleInfoW", "GetLocaleInfoEx"}) {
@@ -2781,7 +2794,13 @@ void X86HybridExecutor::RegisterKernelShims() {
             uint32_t loc = 0, lctype = 0, buf = 0, cch = 0;
             if (!exec.Pop32(cpu, loc) || !exec.Pop32(cpu, lctype) || !exec.Pop32(cpu, buf) || !exec.Pop32(cpu, cch)) return false;
             (void)loc;
-            cpu.regs[0] = write_wstr_n(exec, buf, cch, locale_str_for_type(lctype));
+            const std::string value = locale_str_for_type(lctype);
+            if (lctype & kLocaleReturnNumber) {
+                if (buf && cch >= 2u) exec.WriteGuestU32(buf, static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10)));
+                cpu.regs[0] = 2u;
+                return true;
+            }
+            cpu.regs[0] = write_wstr_n(exec, buf, cch, value.c_str());
             return true;
         });
     }

@@ -1738,8 +1738,8 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (buf && len > 0) {
             for (uint32_t i = 0; i < len; ++i) {
                 uint8_t b = 0;
-                if (exec.ReadGuestBytes(buf + i, &b, 1) && b >= 'a' && b <= 'z') {
-                    b = static_cast<uint8_t>(b - 32u);
+                if (exec.ReadGuestBytes(buf + i, &b, 1) && win32kbd::Cp1252Upper(b) != b) {
+                    b = win32kbd::Cp1252Upper(b);
                     exec.WriteGuestBytes(buf + i, &b, 1);
                 }
             }
@@ -1751,8 +1751,8 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (buf && len > 0) {
             for (uint32_t i = 0; i < len; ++i) {
                 uint8_t b = 0;
-                if (exec.ReadGuestBytes(buf + i, &b, 1) && b >= 'A' && b <= 'Z') {
-                    b = static_cast<uint8_t>(b + 32u);
+                if (exec.ReadGuestBytes(buf + i, &b, 1) && win32kbd::Cp1252Lower(b) != b) {
+                    b = win32kbd::Cp1252Lower(b);
                     exec.WriteGuestBytes(buf + i, &b, 1);
                 }
             }

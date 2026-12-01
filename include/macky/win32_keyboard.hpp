@@ -1,0 +1,115 @@
+#pragma once
+// Windows keyboard model shared by every port: host key (SDL/HID usage) -> VK, scancode and
+// lParam as Windows builds them, WM_CHAR from host text input in the guest ANSI code page
+// (cp1252), the GetKeyState/GetAsyncKeyState/GetKeyboardState table, MapVirtualKey, and the
+// locale strings a game reads to pick its code page.
+//
+// Who generates WM_CHAR: the host, from the text the OS already composed (SDL_TEXTINPUT:
+// dead keys, Option combinations, Spanish/other layouts, IME), plus the control characters
+// Windows also delivers through WM_CHAR (Backspace, Tab, Enter, Esc, Ctrl+letter).
+// TranslateMessage in the guest therefore only reports the key message as translated and posts
+// nothing, so a character never arrives twice. Rebuilding text from VK + Shift state in the
+// guest would need the host layout (a US map breaks on es-ES, dead keys and IME).
+//
+// SDL_Scancode values are the USB HID usage ids, so no SDL header is needed here.
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace macky::win32kbd {
+
+constexpr uint32_t WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CHAR = 0x0102, WM_DEADCHAR = 0x0103,
+                   WM_SYSKEYDOWN = 0x0104, WM_SYSKEYUP = 0x0105, WM_SYSCHAR = 0x0106,
+                   WM_ACTIVATEAPP = 0x001C, WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202,
+                   WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205, WM_MBUTTONDOWN = 0x0207,
+                   WM_MBUTTONUP = 0x0208;
+
+constexpr uint8_t VK_LBUTTON = 0x01, VK_RBUTTON = 0x02, VK_MBUTTON = 0x04, VK_BACK = 0x08, VK_TAB = 0x09,
+                  VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_PAUSE = 0x13,
+                  VK_CAPITAL = 0x14, VK_ESCAPE = 0x1B, VK_SPACE = 0x20, VK_F10 = 0x79, VK_NUMLOCK = 0x90,
+                  VK_SCROLL = 0x91, VK_LSHIFT = 0xA0, VK_RSHIFT = 0xA1, VK_LCONTROL = 0xA2,
+                  VK_RCONTROL = 0xA3, VK_LMENU = 0xA4, VK_RMENU = 0xA5, VK_OEM_1 = 0xBA, VK_OEM_PLUS = 0xBB,
+                  VK_OEM_COMMA = 0xBC, VK_OEM_MINUS = 0xBD, VK_OEM_PERIOD = 0xBE, VK_OEM_2 = 0xBF,
+                  VK_OEM_3 = 0xC0, VK_OEM_4 = 0xDB, VK_OEM_5 = 0xDC, VK_OEM_6 = 0xDD, VK_OEM_7 = 0xDE,
+                  VK_OEM_102 = 0xE2;
+
+struct KeyInfo {
+    uint8_t vk = 0;       // specific VK (VK_LSHIFT, VK_RCONTROL...) as GetKeyState sees it
+    uint8_t msg_vk = 0;   // VK in wParam of WM_KEYDOWN: generic VK_SHIFT/CONTROL/MENU for modifiers
+    uint8_t scancode = 0; // set-1 make code (lParam bits 16-23)
+    bool extended = false; // lParam bit 24
+};
+
+// Key for a HID usage id (SDL_Scancode). False for keys Windows has no VK for.
+bool HidToKey(unsigned hid, KeyInfo& out);
+
+// lParam of WM_KEYDOWN/WM_KEYUP/WM_SYSKEY*/WM_CHAR: bits 0-15 repeat count, 16-23 scancode,
+// 24 extended, 29 context (Alt held), 30 previous state (down before), 31 transition (key up).
+uint32_t MakeKeyLParam(uint32_t repeat, uint8_t scancode, bool extended, bool context_alt, bool prev_down, bool key_up);
+
+// ---- Guest ANSI code page (Windows-1252) ----
+// Windows-1252 byte -> Unicode (0x81, 0x8D, 0x8F, 0x90, 0x9D map to themselves, as in Windows).
+uint16_t Cp1252ToUtf16(uint8_t b);
+// Unicode -> cp1252 byte; false when the code page has no such character.
+bool Utf16ToCp1252(uint32_t cp, uint8_t& out);
+// UTF-8 -> cp1252 bytes, unmappable characters become '?' (WideCharToMultiByte's default char).
+// Control characters (< 0x20, 0x7F) are dropped: they travel as key messages, not as text.
+std::vector<uint8_t> Utf8ToCp1252Chars(const std::string& utf8);
+uint8_t Cp1252Upper(uint8_t b); // CharUpperA on cp1252
+uint8_t Cp1252Lower(uint8_t b);
+
+// String GetLocaleInfoA returns for the en-US guest locale (empty when LCTYPE is not modelled).
+// IDEFAULTANSICODEPAGE (0x1004) is "1252": Sims 2 does atol() on it to pick its text code page,
+// and 0 makes it silently drop every typed character (0x6972d3 -> 0x412273 returns false for 0x10).
+std::string LocaleInfoString(uint32_t lctype);
+
+// ---- Layout-dependent helpers for the guest's US keyboard (GetKeyboardLayout = 0x04090409) ----
+// Character of `vk` on a US layout (0 when it makes none).
+uint8_t UsLayoutChar(uint8_t vk, bool shift);
+// MapVirtualKey(code, type): 0 VK->scancode, 1 scancode->VK, 2 VK->char, 3 scancode->VK (L/R).
+uint32_t MapVirtualKeyUs(uint32_t code, uint32_t type);
+// VkKeyScan: LOBYTE vk, HIBYTE shift state (1 shift, 2 ctrl, 4 alt); 0xFFFF when unmapped.
+uint16_t VkKeyScanUs(uint8_t ch);
+// ToAscii for the guest layout: bytes produced (0 or 1) using `down` (GetKeyboardState layout).
+int ToAsciiUs(uint32_t vk, const uint8_t state[256], uint8_t& out);
+
+// ---- Key state table (GetKeyState / GetAsyncKeyState / GetKeyboardState) ----
+class KeyStateTable {
+public:
+    // Feed key messages (WM_KEYDOWN.. WM_SYSKEYUP), mouse-button messages and WM_ACTIVATEAPP.
+    void OnInputMessage(uint32_t message, uint32_t wparam, uint32_t lparam);
+    void ReleaseAll();                       // focus lost: no key stays down
+    void SetToggle(uint32_t vk, bool on);    // Caps/Num/Scroll lock
+    // SHORT as Windows returns: bit 15 key down, bit 0 toggled (lock keys).
+    int16_t GetKeyState(uint32_t vk) const;
+    // GetKeyboardState layout: bit 7 down, bit 0 toggle.
+    void GetKeyboardState(uint8_t out[256]) const;
+private:
+    static uint8_t SpecificVk(uint32_t message_vk, uint32_t lparam);
+    std::array<uint8_t, 256> down_{};
+    std::array<uint8_t, 256> toggle_{};
+};
+
+// ---- Host side: SDL events -> guest window messages ----
+struct PostedMessage {
+    uint32_t message = 0, wparam = 0, lparam = 0;
+};
+
+class HostKeyboard {
+public:
+    // SDL_KEYDOWN/SDL_KEYUP. `hid` is SDL_Scancode, `sdl_repeat` event.key.repeat.
+    void OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<PostedMessage>& out);
+    // SDL_TEXTINPUT (UTF-8): WM_CHAR per character in cp1252. Follows the SDL_KEYDOWN that made it.
+    void OnText(const std::string& utf8, std::vector<PostedMessage>& out);
+    // Window lost focus: WM_KEYUP for every key still down.
+    void OnFocusLost(std::vector<PostedMessage>& out);
+    bool AltDown() const { return down_[0xE2] || down_[0xE6]; }
+    bool CtrlDown() const { return down_[0xE0] || down_[0xE4]; }
+private:
+    std::array<bool, 256> down_{};
+    uint32_t last_lparam_ = 1;
+};
+
+} // namespace macky::win32kbd
