@@ -1418,14 +1418,32 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
         init.focus_hwnd = hwnd;
         init.behavior_flags = flags;
         e.ReadGuestBytes(pp_va, init.pp, sizeof(init.pp));
+        // d3d9 validates D3DPRESENT_PARAMETERS first: SwapEffect DISCARD / FLIP / COPY only, at most
+        // 3 back buffers (1 with COPY), a known PresentationInterval; anything else is
+        // D3DERR_INVALIDCALL (Wine dlls/d3d9/device.c:303-340, tests/device.c:12370-12395).
+        {
+            const bool ok = init.pp[6] >= 1u && init.pp[6] <= 3u && init.pp[3] <= 3u &&
+                            !(init.pp[6] == 3u && init.pp[3] > 1u) &&
+                            (init.pp[13] == 0u || init.pp[13] == 1u || init.pp[13] == 2u || init.pp[13] == 4u ||
+                             init.pp[13] == 8u || init.pp[13] == 0x80000000u);
+            if (!ok) {
+                std::printf("[x86 IDirect3D9::CreateDevice] rejected: swap=%u bbcount=%u interval=0x%x\n",
+                            init.pp[6], init.pp[3], init.pp[13]);
+                cpu.regs[0] = kD3dErrInvalidCall;
+                return true;
+            }
+        }
         // D3D9 fills in defaults and writes them back to the caller's struct.
         if (init.pp[0] == 0) init.pp[0] = 800u;               // BackBufferWidth (windowed: client area)
         if (init.pp[1] == 0) init.pp[1] = 600u;               // BackBufferHeight
         if (init.pp[2] == 0) init.pp[2] = D3DFMT_X8R8G8B8;    // BackBufferFormat UNKNOWN
         if (init.pp[3] == 0) init.pp[3] = 1u;                 // BackBufferCount
+        if (init.pp[7] == 0) init.pp[7] = hwnd;               // hDeviceWindow: the focus window
         e.WriteGuestBytes(pp_va, init.pp, sizeof(init.pp));
-        std::printf("[x86 IDirect3D9::CreateDevice] adapter=%u type=%u hwnd=0x%08x flags=0x%x size=%ux%u fmt=%u windowed=%u\n",
-                    adapter, dev_type, hwnd, flags, init.pp[0], init.pp[1], init.pp[2], init.pp[8]);
+        // One line with every field of D3DPRESENT_PARAMETERS (PRES-01), to confirm what the game passes.
+        std::printf("[x86 IDirect3D9::CreateDevice] adapter=%u type=%u hwnd=0x%08x behavior=0x%x pp: %ux%u fmt=%u bbcount=%u ms=%u/%u swap=%u hwnd=0x%08x windowed=%u autods=%u dsfmt=%u flags=0x%x hz=%u interval=0x%x\n",
+                    adapter, dev_type, hwnd, flags, init.pp[0], init.pp[1], init.pp[2], init.pp[3], init.pp[4], init.pp[5],
+                    init.pp[6], init.pp[7], init.pp[8], init.pp[9], init.pp[10], init.pp[11], init.pp[12], init.pp[13]);
         init.write_caps = [st, self, adapter, dev_type](X86HybridExecutor& ex, uint32_t caps_va) {
             auto it = st->d3d9_map.find(self);
             D3DCAPS9 host_caps{};

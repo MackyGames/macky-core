@@ -12,6 +12,7 @@
 // the next call (function pointer + arguments in .data), the guest pushes the arguments, calls
 // it (stdcall) and stores EAX; the following MackyTestNext() checks the result on the host.
 
+#include "macky/win32_system.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/render_core.hpp"
 #include "macky/x86_hybrid.hpp"
@@ -3215,6 +3216,176 @@ void BuildLote11bScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] Lote 11-B: GetRasterStatus, scissor reset, Reset, GetFrontBufferData, ProcessVertices, CheckDepthStencilMatch OK.\n"; });
 }
 
+// ---- PRES-01 / PRES-03 / DEV-06 / DEV-11: D3DPRESENT_PARAMETERS, swap chains, display mode ------
+
+constexpr uint32_t kDevCreateAdditionalSwapChain = 13, kDevGetNumberOfSwapChains = 15, kDevGetDisplayMode = 8,
+                   kDevSetSoftwareVP = 77, kDevGetSoftwareVP = 78, kDevGetCreationParameters = 9;
+constexpr uint32_t kScGetBackBuffer = 5, kScGetDisplayMode = 7, kScGetPresentParameters = 9, kScPresent = 3;
+
+struct Pres {
+    uint32_t bb[3]{}, sc = 0, sc2 = 0, extra_bb = 0;
+};
+
+void WritePp(Script& s, Env& env, uint32_t w, uint32_t h, uint32_t count, uint32_t swap, uint32_t windowed, uint32_t interval) {
+    s.Host([&env, w, h, count, swap, windowed, interval] {
+        const uint32_t p[14] = {w, h, 0u, count, 0u, 0u, swap, 0u, windowed, 0u, 0u, 0u, 0u, interval};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+    });
+}
+
+void SetPixel0(Script& s, Env& env, const uint32_t& surf, uint32_t value) {
+    s.ComOk(surf, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, 0u}; });
+    s.Host([&env, value] {
+        const uint32_t bits = env.U32(env.out + 4u);
+        assert(bits);
+        env.e.WriteGuestBytes(bits, &value, 4);
+    });
+    s.ComOk(surf, kSurfUnlockRect, {});
+}
+
+void ExpectPixel0(Script& s, Env& env, const uint32_t& surf, uint32_t value, const char* what) {
+    s.ComOk(surf, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env, value, what] {
+        const uint32_t bits = env.U32(env.out + 4u);
+        uint32_t got = 0;
+        assert(bits && env.e.ReadGuestU32(bits, got));
+        if (got != value) std::cerr << "[test_d3d9_bridge] " << what << ": pixel 0x" << std::hex << got << ", expected 0x" << value << std::dec << "\n";
+        assert(got == value);
+    });
+    s.ComOk(surf, kSurfUnlockRect, {});
+}
+
+void BuildPresentationScript(Script& s, Env& env) {
+    static Pres pr;
+
+    // ---- DEV-11: the BehaviorFlags are kept; GetSoftwareVertexProcessing starts from them
+    // (the device was created with D3DCREATE_SOFTWARE_VERTEXPROCESSING) and the switch round-trips.
+    s.ComOk(env.dev, kDevGetCreationParameters, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { assert(env.U32(env.out + 12u) == 0x20u); });
+    s.Com(env.dev, kDevGetSoftwareVP, [] { return std::vector<uint32_t>{}; }, [](uint32_t v) { assert(v == 1u); });
+    s.ComOk(env.dev, kDevSetSoftwareVP, [] { return std::vector<uint32_t>{0u}; });
+    s.Com(env.dev, kDevGetSoftwareVP, [] { return std::vector<uint32_t>{}; }, [](uint32_t v) { assert(v == 0u); });
+    s.ComOk(env.dev, kDevSetSoftwareVP, [] { return std::vector<uint32_t>{1u}; });
+    s.Com(env.dev, kDevGetSoftwareVP, [] { return std::vector<uint32_t>{}; }, [](uint32_t v) { assert(v == 1u); });
+
+    // ---- Reset validates D3DPRESENT_PARAMETERS like CreateDevice (Wine tests/device.c:12370-12395).
+    auto bad = [&s, &env](uint32_t count, uint32_t swap, uint32_t interval, const char* what) {
+        WritePp(s, env, 320u, 200u, count, swap, 1u, interval);
+        s.Com(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; }, [what](uint32_t hr) {
+            if (hr != kInvalidCall) std::cerr << "[test_d3d9_bridge] Reset(" << what << ") hr=0x" << std::hex << hr << std::dec << "\n";
+            assert(hr == kInvalidCall);
+        });
+    };
+    bad(1u, 0u, 0u, "SwapEffect 0");
+    bad(1u, 4u, 0u, "SwapEffect OVERLAY");
+    bad(2u, 3u, 0u, "COPY with 2 back buffers");
+    bad(4u, 1u, 0u, "4 back buffers");
+    bad(1u, 1u, 3u, "PresentationInterval 3");
+
+    // ---- BackBufferCount 3, FLIP: Reset reads it back, GetBackBuffer(0..2) are three distinct surfaces.
+    WritePp(s, env, 64u, 48u, 3u, 2u, 1u, 0u);
+    s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+    s.Host([&env] { assert(env.U32(env.pp + 12u) == 3u && env.U32(env.pp + 24u) == 2u); }); // count / swap kept
+    for (uint32_t i = 0; i < 3; ++i) {
+        s.ComOk(env.dev, kGetBackBuffer, [&env, i] { return std::vector<uint32_t>{0u, i, 0u, env.out}; });
+        s.Host([&env, i] { pr.bb[i] = env.U32(env.out); assert(pr.bb[i]); });
+    }
+    s.Host([] { assert(pr.bb[0] != pr.bb[1] && pr.bb[1] != pr.bb[2] && pr.bb[0] != pr.bb[2]); });
+    // Out of range: INVALIDCALL and the output pointer comes back NULL (device level).
+    s.Host([&env] { env.e.WriteGuestU32(env.out, 0xDEADBEEFu); });
+    s.Com(env.dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 3u, 0u, env.out}; },
+          [&env](uint32_t hr) { assert(hr == kInvalidCall && env.U32(env.out) == 0u); });
+    s.Com(env.dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{1u, 0u, 0u, env.out}; },
+          [&env](uint32_t hr) { assert(hr == kInvalidCall && env.U32(env.out) == 0u); });
+    s.Com(env.dev, kDevGetSwapChain, [&env] { return std::vector<uint32_t>{1u, env.out}; },
+          [&env](uint32_t hr) { assert(hr == kInvalidCall && env.U32(env.out) == 0u); });
+
+    // ---- The same buffers through the implicit swap chain, and its present parameters.
+    s.ComOk(env.dev, kDevGetSwapChain, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] { pr.sc = env.U32(env.out); assert(pr.sc); });
+    s.ComOk(pr.sc, kScGetBackBuffer, [&env] { return std::vector<uint32_t>{2u, 0u, env.out}; });
+    s.Host([&env] { assert(env.U32(env.out) == pr.bb[2]); });
+    s.Host([&env] { env.e.WriteGuestU32(env.out, 0xDEADBEEFu); });
+    s.Com(pr.sc, kScGetBackBuffer, [&env] { return std::vector<uint32_t>{3u, 0u, env.out}; },
+          [&env](uint32_t hr) { assert(hr == kInvalidCall && env.U32(env.out) == 0xDEADBEEFu); }); // swap chain: left alone
+    s.ComOk(pr.sc, kScGetPresentParameters, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { assert(env.U32(env.out + 12u) == 3u && env.U32(env.out + 24u) == 2u && env.U32(env.out) == 64u); });
+
+    // ---- Present rotates the contents: buffer i takes buffer i+1's, the last one the old buffer 0's.
+    SetPixel0(s, env, pr.bb[0], 0xFF0000AAu);
+    SetPixel0(s, env, pr.bb[1], 0xFF0000BBu);
+    SetPixel0(s, env, pr.bb[2], 0xFF0000CCu);
+    s.ComOk(env.dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    ExpectPixel0(s, env, pr.bb[0], 0xFF0000BBu, "rotation: buffer 0 after Present");
+    ExpectPixel0(s, env, pr.bb[1], 0xFF0000CCu, "rotation: buffer 1 after Present");
+    ExpectPixel0(s, env, pr.bb[2], 0xFF0000AAu, "rotation: buffer 2 after Present");
+    s.ComOk(pr.sc, kScPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u, 0u}; });
+    ExpectPixel0(s, env, pr.bb[0], 0xFF0000CCu, "rotation: swap chain Present");
+
+    // ---- CreateAdditionalSwapChain: its own buffers, GetSwapChain never returns it.
+    WritePp(s, env, 32u, 24u, 2u, 1u, 1u, 0u);
+    s.ComOk(env.dev, kDevCreateAdditionalSwapChain, [&env] { return std::vector<uint32_t>{env.pp, env.out}; });
+    s.Host([&env] {
+        pr.sc2 = env.U32(env.out);
+        assert(pr.sc2 && pr.sc2 != pr.sc);
+        assert(env.U32(env.pp + 12u) == 2u && env.U32(env.pp + 28u) == 0u); // count kept, hDeviceWindow back as 0
+    });
+    s.ComOk(pr.sc2, kScGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, env.out}; });
+    s.Host([&env] {
+        pr.extra_bb = env.U32(env.out);
+        assert(pr.extra_bb && pr.extra_bb != pr.bb[0] && pr.extra_bb != pr.bb[1] && pr.extra_bb != pr.bb[2]);
+    });
+    s.ComOk(pr.sc2, kScGetBackBuffer, [&env] { return std::vector<uint32_t>{1u, 0u, env.out}; });
+    s.Host([&env] { assert(env.U32(env.out) != pr.extra_bb && env.U32(env.out) != 0u); });
+    s.Com(pr.sc2, kScGetBackBuffer, [&env] { return std::vector<uint32_t>{2u, 0u, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.ComOk(pr.sc2, kScGetPresentParameters, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { assert(env.U32(env.out) == 32u && env.U32(env.out + 12u) == 2u); });
+    s.ComOk(pr.sc2, kScPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u, 0u}; });
+    s.Com(env.dev, kDevGetNumberOfSwapChains, [] { return std::vector<uint32_t>{}; }, [](uint32_t n) { assert(n == 1u); }); // implicit chains only
+    // Invalid additional chains: full screen, COPY with 2 buffers.
+    WritePp(s, env, 32u, 24u, 1u, 1u, 0u, 0u);
+    s.Com(env.dev, kDevCreateAdditionalSwapChain, [&env] { return std::vector<uint32_t>{env.pp, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    WritePp(s, env, 32u, 24u, 2u, 3u, 1u, 0u);
+    s.Com(env.dev, kDevCreateAdditionalSwapChain, [&env] { return std::vector<uint32_t>{env.pp, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    // Releasing the chain releases its buffers: the one we hold a reference on survives it.
+    s.Com(pr.sc2, kComRelease, [] { return std::vector<uint32_t>{}; }, [](uint32_t rc) { assert(rc == 0u); });
+    s.ComOk(pr.extra_bb, kSurfGetDesc, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Com(pr.extra_bb, kComRelease, [] { return std::vector<uint32_t>{}; }, [](uint32_t rc) { assert(rc == 0u); });
+
+    // ---- BackBufferCount back to 1 on Reset: buffers 1.. are gone; windowed GetDisplayMode = desktop.
+    WritePp(s, env, 640u, 480u, 0u, 1u, 1u, 0u); // count 0 reads back as 1
+    s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+    s.Host([&env] { assert(env.U32(env.pp + 12u) == 1u); });
+    s.Host([&env] { env.e.WriteGuestU32(env.out, 0xDEADBEEFu); });
+    s.Com(env.dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, env.out}; },
+          [&env](uint32_t hr) { assert(hr == kInvalidCall && env.U32(env.out) == 0u); });
+    s.ComOk(env.dev, kDevGetDisplayMode, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] {
+        uint32_t dw = 0, dh = 0;
+        macky::GetHostPrimaryDisplaySize(dw, dh);
+        if (env.U32(env.out) != dw || env.U32(env.out + 4u) != dh)
+            std::cerr << "[test_d3d9_bridge] GetDisplayMode " << env.U32(env.out) << "x" << env.U32(env.out + 4u) << " desktop " << dw << "x" << dh << "\n";
+        assert(env.U32(env.out) == dw && env.U32(env.out + 4u) == dh && env.U32(env.out + 8u) == 60u &&
+               env.U32(env.out + 12u) == kFmtX8R8G8B8);
+    });
+    s.Com(env.dev, kDevGetDisplayMode, [&env] { return std::vector<uint32_t>{1u, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    // Full screen: the mode asked for (size, refresh, format).
+    s.Host([&env] {
+        const uint32_t p[14] = {800u, 600u, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 75u, 1u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+    });
+    s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+    s.ComOk(pr.sc, kScGetDisplayMode, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] {
+        assert(env.U32(env.out) == 800u && env.U32(env.out + 4u) == 600u && env.U32(env.out + 8u) == 75u &&
+               env.U32(env.out + 12u) == kFmtX8R8G8B8);
+    });
+    // Leave the device as the next scripts expect it: windowed 640x480, one buffer.
+    WritePp(s, env, 640u, 480u, 1u, 1u, 1u, 0u);
+    s.ComOk(env.dev, kDevReset, [&env] { return std::vector<uint32_t>{env.pp}; });
+    s.Host([] { std::cout << "[test_d3d9_bridge] PRES-01/03, DEV-06, DEV-11: present parameters, swap chain buffers and rotation, display mode OK.\n"; });
+}
+
 // GetFrontBufferData on the Metal device: a GPU clear, Present, then the pixels read back from the GPU.
 void BuildLote11bGpuScript(Script& s, Env& env) {
     static uint32_t sys = 0;
@@ -3987,6 +4158,7 @@ int main(int argc, char** argv) {
     std::string gpu_log;
     BuildStencilScript(script, env, gpu_ok, capture, gpu_log);
     BuildLote11bScript(script, env);
+    BuildPresentationScript(script, env);
     if (gpu_ok) BuildLote11bGpuScript(script, env);
     pvvs::Script_(script, env, gpu_ok);
     if (gpu_ok) BuildCopyGpuScript(script, env);

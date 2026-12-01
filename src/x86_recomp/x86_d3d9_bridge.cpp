@@ -417,6 +417,14 @@ struct Bridge {
     std::unordered_map<uint32_t, std::shared_ptr<SwVertexShader>> sw_vs;
     std::unordered_map<uint32_t, uint64_t> gpu_queries;  // EVENT / OCCLUSION query object -> backend query
     std::unordered_set<uint32_t> cpu_frame_targets;      // fell back this frame: CPU until Present
+    // PRES-01 / PRES-03. The implicit swap chain (dev.swapchain) has BackBufferCount buffers:
+    // buffer 0 is dev.backbuffer, buffers 1.. are bb_extra. The surface objects keep their index
+    // and the contents rotate in Present (RotateChainContents), as wined3d does
+    // (wined3d_swapchain_gl_rotate, swapchain.c:554): GetBackBuffer(i) is always the i-th surface.
+    // Additional swap chains (CreateAdditionalSwapChain) own their buffers here.
+    std::vector<uint32_t> bb_extra;
+    struct AddChain { uint32_t pp[14]{}; std::vector<uint32_t> bufs; };
+    std::unordered_map<uint32_t, AddChain> add_chains;
     uint64_t gpu_draws = 0, cpu_draws = 0, gpu_fallbacks = 0;
     // P0.5: per-frame counts by reason (reset in PresentFrame) and draws nothing drew at all.
     std::array<uint32_t, static_cast<size_t>(FallbackReason::Count)> fallback_counts{};
@@ -517,6 +525,13 @@ struct Bridge {
     void Destroy(uint32_t obj) {
         Res* r = Find(obj);
         if (!r || r->kind == Kind::Device) return;
+        if (r->kind == Kind::SwapChain) { // an additional swap chain takes its back buffers with it
+            if (auto ac = add_chains.find(obj); ac != add_chains.end()) {
+                const std::vector<uint32_t> bufs = std::move(ac->second.bufs);
+                add_chains.erase(ac);
+                for (uint32_t surf : bufs) Release(surf);
+            }
+        }
         // Children (surface levels) die with their container; the device keeps its own.
         for (uint32_t c : r->children) {
             if (c) { ReleaseGpu(c); res.erase(c); }
@@ -1311,6 +1326,108 @@ bool PresentToLayer(Bridge& b) {
     return g && b.gpu->PresentRenderTargetToLayer(g->handle);
 }
 
+// ---- D3DPRESENT_PARAMETERS (PRES-01) and swap chains (PRES-03) ---------------------------------
+//
+// Layout (d3d9types.h, 32-bit): pp[0] BackBufferWidth, [1] Height, [2] BackBufferFormat,
+// [3] BackBufferCount, [4] MultiSampleType, [5] MultiSampleQuality, [6] SwapEffect,
+// [7] hDeviceWindow, [8] Windowed, [9] EnableAutoDepthStencil, [10] AutoDepthStencilFormat,
+// [11] Flags, [12] FullScreen_RefreshRateInHz, [13] PresentationInterval.
+constexpr uint32_t kSwapDiscard = 1u, kSwapFlip = 2u, kSwapCopy = 3u;                  // D3DSWAPEFFECT_*
+constexpr uint32_t kIntervalImmediate = 0x80000000u;                                    // D3DPRESENT_INTERVAL_IMMEDIATE
+constexpr uint32_t kCreateSoftwareVp = 0x20u;                                           // D3DCREATE_SOFTWARE_VERTEXPROCESSING
+
+// What wined3d_swapchain_desc_from_d3d9 (Wine dlls/d3d9/device.c:303-340) rejects with
+// D3DERR_INVALIDCALL, which is what native d3d9 does too (Wine dlls/d3d9/tests/device.c, the
+// table at 12370-12395): SwapEffect outside DISCARD..COPY (OVERLAY and FLIPEX are D3D9Ex), more
+// than 3 back buffers, more than 1 with SwapEffect COPY, and a PresentationInterval that is not
+// DEFAULT, ONE, TWO, THREE, FOUR or IMMEDIATE.
+bool PresentParamsValid(const uint32_t* pp) {
+    if (pp[6] < kSwapDiscard || pp[6] > kSwapCopy) return false;
+    if (pp[3] > 3u || (pp[6] == kSwapCopy && pp[3] > 1u)) return false;
+    switch (pp[13]) {
+        case 0u: case 1u: case 2u: case 4u: case 8u: case kIntervalImmediate: return true;
+        default: return false;
+    }
+}
+
+// The defaults d3d9 writes back into the caller's struct (Wine tests/device.c:1366-1385): a
+// BackBufferCount of 0 becomes 1, an unset hDeviceWindow becomes the focus window. `cur` holds
+// the values of the chain being replaced (Reset) or the implicit chain's (an additional chain),
+// used for what the host cannot tell us (the window's client size, the desktop format).
+void NormalizePresentParams(uint32_t* pp, uint32_t focus_hwnd, const uint32_t* cur) {
+    if (pp[3] == 0) pp[3] = 1u;
+    if (pp[7] == 0) pp[7] = focus_hwnd;
+    if (cur) {
+        if (pp[0] == 0) pp[0] = cur[0];
+        if (pp[1] == 0) pp[1] = cur[1];
+    }
+    if (pp[2] == 0) pp[2] = (cur && cur[2]) ? cur[2] : kFmtX8R8G8B8;
+}
+
+void LogPresentParams(const char* tag, const uint32_t* pp, uint32_t behavior_flags) {
+    std::printf("[x86 D3D9 %s] pp: %ux%u fmt=%u bbcount=%u ms=%u/%u swap=%u hwnd=0x%08x windowed=%u autods=%u dsfmt=%u flags=0x%x hz=%u interval=0x%x behavior=0x%x\n",
+                tag, pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], pp[7], pp[8], pp[9], pp[10], pp[11], pp[12], pp[13],
+                behavior_flags);
+}
+
+// Swaps the entries of two keys of a map (missing = absent on that side).
+template <class M>
+void SwapMapEntries(M& m, uint32_t a, uint32_t c) {
+    auto ia = m.find(a), ic = m.find(c);
+    if (ia == m.end() && ic == m.end()) return;
+    if (ia != m.end() && ic != m.end()) { std::swap(ia->second, ic->second); return; }
+    const bool from_a = ia != m.end();
+    auto node = from_a ? m.extract(ia) : m.extract(ic);
+    node.key() = from_a ? c : a;
+    m.insert(std::move(node));
+}
+
+// Present with BackBufferCount > 1: buffer i-1 takes buffer i's contents and the last one takes
+// the old buffer 0's (wined3d_swapchain_gl_rotate, Wine dlls/wined3d/swapchain.c:554-596, for
+// DISCARD and FLIP alike; COPY allows one buffer). The surface objects stay where they are, the
+// Res contents and the GPU / reference mirrors move. Call it after the frame's work is flushed.
+void RotateChainContents(Bridge& b, const std::vector<uint32_t>& bufs) {
+    for (size_t i = 1; i < bufs.size(); ++i) {
+        Res* x = b.Find(bufs[i - 1]);
+        Res* y = b.Find(bufs[i]);
+        if (!x || !y) continue;
+        std::swap(*x, *y);
+        SwapMapEntries(b.targets, bufs[i - 1], bufs[i]);
+        SwapMapEntries(b.gpu_targets, bufs[i - 1], bufs[i]);
+    }
+    b.dirty = kDirtyAll; // cached draw state may hold a render target handle
+}
+
+// All the back buffers of the implicit swap chain, index order.
+std::vector<uint32_t> ImplicitChainBuffers(const Bridge& b) {
+    std::vector<uint32_t> v{b.dev.backbuffer};
+    v.insert(v.end(), b.bb_extra.begin(), b.bb_extra.end());
+    return v;
+}
+
+// The buffers of swap chain object `chain` (the implicit one, or an additional one); empty if unknown.
+std::vector<uint32_t> ChainBuffers(const Bridge& b, uint32_t chain) {
+    if (chain == b.dev.swapchain) return ImplicitChainBuffers(b);
+    auto it = b.add_chains.find(chain);
+    return it == b.add_chains.end() ? std::vector<uint32_t>{} : it->second.bufs;
+}
+
+// Makes the implicit chain hold exactly `count` buffers shaped like buffer 0: new ones start
+// clear, surplus ones are released.
+void ResizeImplicitChain(Bridge& b, uint32_t count) {
+    const Res* bb0 = b.Find(b.dev.backbuffer);
+    if (!bb0) return;
+    while (b.bb_extra.size() + 1 > count) { b.Release(b.bb_extra.back()); b.bb_extra.pop_back(); }
+    while (b.bb_extra.size() + 1 < count) {
+        Res r;
+        r.width = bb0->width; r.height = bb0->height; r.format = bb0->format; r.usage = bb0->usage;
+        r.multisample = bb0->multisample;
+        const uint32_t id = b.NewObject(Kind::Surface, r);
+        if (!id) break;
+        b.bb_extra.push_back(id);
+    }
+}
+
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
     const auto now = std::chrono::steady_clock::now();
@@ -1342,6 +1459,7 @@ uint32_t PresentFrame(Bridge& b) {
     PresentToLayer(b);
     b.cpu_frame_targets.clear();
     if (b.gpu) b.gpu->Flush();
+    if (!b.bb_extra.empty()) RotateChainContents(b, ImplicitChainBuffers(b)); // BackBufferCount > 1
     if (b.log_presents || b.dev.frames <= 3 || (b.dev.frames % 300) == 0) {
         std::fprintf(stderr, "[x86 D3D9 Present #%llu] draws=%llu gpu=%llu cpu=%llu fallbacks=%llu t=%.3fs\n",
                      static_cast<unsigned long long>(b.dev.frames), static_cast<unsigned long long>(b.dev.draws),
@@ -1358,8 +1476,8 @@ uint32_t PresentFrame(Bridge& b) {
     macky::devconsole::PublishFrame(b.dev.draws);
     b.dev.draws = 0;
     b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
-    // Virtual vsync. D3DPRESENT_PARAMETERS.PresentationInterval (pp[13]): DEFAULT (0) and ONE
-    // wait one refresh, TWO..FOUR wait that many, IMMEDIATE (0x80000000) never waits. The
+    // Virtual vsync. D3DPRESENT_PARAMETERS.PresentationInterval (pp[13]): DEFAULT (0) and ONE (1)
+    // wait one refresh, TWO (2), THREE (4) and FOUR (8) wait that many, IMMEDIATE (0x80000000) never waits. The
     // wait is SleepCurrentThread on the virtual clock: only this thread stops, the others run,
     // and if every thread is idle the scheduler jumps the clock (no wall-clock block, and the
     // run stays deterministic). The refresh cadence is fixed (next = previous refresh +
@@ -1367,7 +1485,7 @@ uint32_t PresentFrame(Bridge& b) {
     constexpr uint64_t kRefreshUs = 16667u; // 60 Hz
     const uint32_t interval = b.dev.init.pp[13];
     if (!b.no_vsync && interval != 0x80000000u) {
-        const uint64_t frames = (interval >= 2u && interval <= 4u) ? interval : 1u;
+        const uint64_t frames = interval == 2u ? 2u : interval == 4u ? 3u : interval == 8u ? 4u : 1u;
         const uint64_t now_us = b.exec->PeekVirtualMicros();
         uint64_t shown_us = now_us;
         if (b.next_vsync_us > now_us) {
@@ -1412,9 +1530,9 @@ uint32_t RasterStatus(Bridge& b, uint32_t out_va) {
 // cost a GPU readback every Present), so it copies the back buffer as it is now, read back from
 // the GPU when the GPU drew it. Right after Present (the screenshot / lot thumbnail case) that
 // is the frame just shown. X8R8G8B8 becomes A8R8G8B8 with alpha 0xFF.
-uint32_t FrontBufferData(Bridge& b, uint32_t dst_surface) {
+uint32_t FrontBufferData(Bridge& b, uint32_t dst_surface, uint32_t src_surface) {
     const SubRef dst = SurfaceSub(b, dst_surface);
-    const SubRef src = SurfaceSub(b, b.dev.backbuffer);
+    const SubRef src = SurfaceSub(b, src_surface);
     if (!dst.owner || !src.owner) return kInvalidCall;
     if (dst.format != 21u || dst.owner->pool != 2u) return kInvalidCall;
     if (dst.width < src.width || dst.height < src.height) return kInvalidCall;
@@ -1523,23 +1641,72 @@ void ApplyDefaultState(Bridge& b) {
     b.dirty = kDirtyAll;
 }
 
-void WriteDisplayMode(X86HybridExecutor& e, const Bridge& b, uint32_t va) {
-    const uint32_t m[4] = {b.dev.init.pp[0], b.dev.init.pp[1], b.dev.init.pp[12] ? b.dev.init.pp[12] : 60u, kFmtX8R8G8B8};
+// GetDisplayMode (device and swap chain). D3D9 answers with the output's current mode: the
+// desktop's when the chain is windowed (the windowed back buffer follows the window, not the
+// display), the mode the chain switched to when it is full screen (Wine d3d9_device_GetDisplayMode
+// -> wined3d_device_get_display_mode, dlls/d3d9/device.c:849-868). The host never changes the Mac
+// display, so a full-screen chain reports the mode it asked for: size and refresh from
+// D3DPRESENT_PARAMETERS, format = BackBufferFormat (full screen needs a concrete one). Windowed:
+// the same desktop size and X8R8G8B8 / 60 Hz that IDirect3D9::GetAdapterDisplayMode answers.
+void WriteDisplayMode(X86HybridExecutor& e, const uint32_t* pp, uint32_t va) {
+    uint32_t m[4];
+    if (pp[8]) {
+        uint32_t w = 0, h = 0;
+        GetHostPrimaryDisplaySize(w, h);
+        m[0] = w; m[1] = h; m[2] = 60u; m[3] = kFmtX8R8G8B8;
+    } else {
+        m[0] = pp[0]; m[1] = pp[1]; m[2] = pp[12] ? pp[12] : 60u; m[3] = pp[2] ? pp[2] : kFmtX8R8G8B8;
+    }
     e.WriteGuestBytes(va, m, sizeof(m));
+}
+
+// Present of an additional swap chain: it has no host window of its own (the host owns one
+// CAMetalLayer, the implicit chain's), so nothing reaches the screen; its buffers rotate like the
+// implicit chain's and the call succeeds.
+uint32_t PresentAdditionalChain(Bridge& b, uint32_t chain) {
+    auto it = b.add_chains.find(chain);
+    if (it == b.add_chains.end()) return kInvalidCall;
+    if (b.gpu) b.gpu->Flush();
+    if (it->second.bufs.size() > 1) RotateChainContents(b, it->second.bufs);
+    return kOk;
 }
 
 void BuildSwapChainVtable(const std::shared_ptr<Bridge>& b) {
     std::vector<Handler> s(10);
     FillSmallSlots(s, b);
-    s[3] = Method(6, [b](X86HybridExecutor&, const uint32_t*) { return PresentFrame(*b); }); // Present(src, dst, hwnd, dirty, flags)
-    s[4] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { return FrontBufferData(*b, a[1]); }); // GetFrontBufferData(pDestSurface)
-    // 5: GetBackBuffer(iBackBuffer, Type, ppBackBuffer)
-    s[5] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[3], b->dev.backbuffer); return kOk; });
+    // Present(src, dst, hwnd, dirty, flags); a[0] is the swap chain object
+    s[3] = Method(6, [b](X86HybridExecutor&, const uint32_t* a) {
+        return a[0] == b->dev.swapchain ? PresentFrame(*b) : PresentAdditionalChain(*b, a[0]);
+    });
+    s[4] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // GetFrontBufferData(pDestSurface)
+        const std::vector<uint32_t> bufs = ChainBuffers(*b, a[0]);
+        return bufs.empty() ? kInvalidCall : FrontBufferData(*b, a[1], bufs[0]);
+    });
+    // 5: GetBackBuffer(iBackBuffer, Type, ppBackBuffer). Out of range: D3DERR_INVALIDCALL and the
+    // output pointer is left alone (Wine d3d9/swapchain.c:172-206 "Do not set *backbuffer = NULL").
+    s[5] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
+        if (!a[3]) return kInvalidCall;
+        const std::vector<uint32_t> bufs = ChainBuffers(*b, a[0]);
+        if (a[1] >= bufs.size()) return kInvalidCall;
+        b->OutRef(a[3], bufs[a[1]]);
+        return kOk;
+    });
     s[6] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { return RasterStatus(*b, a[1]); }); // GetRasterStatus(pRasterStatus)
-    s[7] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) WriteDisplayMode(e, *b, a[1]); return kOk; });
+    s[7] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(pMode)
+        if (!a[1]) return kInvalidCall;
+        if (a[0] == b->dev.swapchain) { WriteDisplayMode(e, b->dev.init.pp, a[1]); return kOk; }
+        auto it = b->add_chains.find(a[0]);
+        if (it == b->add_chains.end()) return kInvalidCall;
+        WriteDisplayMode(e, it->second.pp, a[1]);
+        return kOk;
+    });
     s[8] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[1], b->dev.self); return kOk; });
-    s[9] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
-        if (a[1]) e.WriteGuestBytes(a[1], b->dev.init.pp, sizeof(b->dev.init.pp));
+    s[9] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetPresentParameters(pPresentationParameters)
+        if (!a[1]) return kInvalidCall;
+        if (a[0] == b->dev.swapchain) { e.WriteGuestBytes(a[1], b->dev.init.pp, sizeof(b->dev.init.pp)); return kOk; }
+        auto it = b->add_chains.find(a[0]);
+        if (it == b->add_chains.end()) return kInvalidCall;
+        e.WriteGuestBytes(a[1], it->second.pp, sizeof(it->second.pp));
         return kOk;
     });
     b->vtables[Kind::SwapChain] = BuildTable(*b->exec, "IDirect3DSwapChain9", s);
@@ -3629,7 +3796,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->dev.init.write_caps(e, a[1]);
         return kOk;
     });
-    s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[2]) WriteDisplayMode(e, *b, a[2]); return kOk; });
+    s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(iSwapChain, pMode)
+        if (a[1] != 0 || !a[2]) return kInvalidCall;
+        WriteDisplayMode(e, b->dev.init.pp, a[2]);
+        return kOk;
+    });
     s[9] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetCreationParameters
         if (!a[1]) return kInvalidCall;
         const uint32_t p[4] = {b->dev.init.adapter, b->dev.init.dev_type, b->dev.init.focus_hwnd, b->dev.init.behavior_flags};
@@ -3664,9 +3835,53 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         PublishD3DCursorVisibility(a[1] != 0);
         return prev;
     });
-    s[13] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[2], b->dev.swapchain); return kOk; });
-    s[14] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
-        if (a[1] != 0) return kInvalidCall;
+    // 13: CreateAdditionalSwapChain(pPresentationParameters, ppSwapChain). Windowed only, and only
+    // while the implicit chain is windowed (Wine dlls/d3d9/device.c:974-996, tests/device.c:1450-1475
+    // expect D3DERR_INVALIDCALL otherwise); the same parameter validation as CreateDevice; the
+    // struct comes back with its defaults filled in. The chain owns BackBufferCount fresh surfaces.
+    s[13] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[1] || !a[2]) return kInvalidCall;
+        uint32_t pp[14]{};
+        e.ReadGuestBytes(a[1], pp, sizeof(pp));
+        if (!pp[8] || !b->dev.init.pp[8]) return kInvalidCall;
+        if (!PresentParamsValid(pp)) return kInvalidCall;
+        // The window size is the implicit chain's (the host reports no client area). hDeviceWindow 0
+        // becomes the focus window in the chain (GetPresentParameters, Wine tests/device.c:1378-1388)
+        // but the caller's struct gets it back as 0 (tests/device.c:1373).
+        const uint32_t hwnd_in = pp[7];
+        NormalizePresentParams(pp, b->dev.init.focus_hwnd, b->dev.init.pp);
+        LogPresentParams("CreateAdditionalSwapChain", pp, b->dev.init.behavior_flags);
+        Bridge::AddChain chain;
+        std::memcpy(chain.pp, pp, sizeof(pp));
+        for (uint32_t i = 0; i < pp[3]; ++i) {
+            Res r;
+            r.width = pp[0]; r.height = pp[1]; r.format = pp[2]; r.usage = 1u; // RENDERTARGET
+            r.multisample = pp[4];
+            const uint32_t id = b->NewObject(Kind::Surface, r);
+            if (!id) {
+                for (uint32_t surf : chain.bufs) b->Release(surf);
+                return kOutOfVideoMemory;
+            }
+            chain.bufs.push_back(id);
+        }
+        const uint32_t obj = b->NewObject(Kind::SwapChain, Res{});
+        if (!obj) {
+            for (uint32_t surf : chain.bufs) b->Release(surf);
+            return kOutOfVideoMemory;
+        }
+        b->add_chains.emplace(obj, std::move(chain));
+        uint32_t out_pp[14];
+        std::memcpy(out_pp, pp, sizeof(pp));
+        out_pp[7] = hwnd_in;
+        e.WriteGuestBytes(a[1], out_pp, sizeof(out_pp));
+        e.WriteGuestU32(a[2], obj);
+        return kOk;
+    });
+    // 14: GetSwapChain(iSwapChain, ppSwapChain): only the implicit chains, never an additional one
+    // (Wine d3d9/device.c:1014-1036, tests/device.c:1442-1449); the output is NULLed on failure.
+    s[14] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[2]) return kInvalidCall;
+        if (a[1] != 0) { e.WriteGuestU32(a[2], 0u); return kInvalidCall; }
         b->OutRef(a[2], b->dev.swapchain);
         return kOk;
     });
@@ -3675,17 +3890,23 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (!a[1]) return kInvalidCall;
         uint32_t pp[14]{};
         e.ReadGuestBytes(a[1], pp, sizeof(pp));
+        // Same validation as CreateDevice (wined3d_swapchain_desc_from_d3d9): an invalid struct
+        // fails Reset with D3DERR_INVALIDCALL and leaves the device as it was (Wine d3d9/device.c:1138-1141).
+        if (!PresentParamsValid(pp)) {
+            LogPresentParams("Reset rejected", pp, b->dev.init.behavior_flags);
+            return kInvalidCall;
+        }
         // Release the bindings first: the auto depth-stencil below may be destroyed, and a
         // stale slot must not release a reused id later.
         UnbindAll(*b);
         uint32_t* cur = b->dev.init.pp;
         // Width / Height / BackBufferFormat 0 (windowed: window size / desktop format) keep the
-        // current value; everything else is taken as given.
-        const uint32_t keep_w = cur[0], keep_h = cur[1], keep_fmt = cur[2];
+        // current value, BackBufferCount 0 is 1, hDeviceWindow 0 is the focus window; everything
+        // else is taken as given. The defaults go back into the caller's struct, as in CreateDevice.
+        NormalizePresentParams(pp, b->dev.init.focus_hwnd, cur);
         std::memcpy(cur, pp, sizeof(pp));
-        if (!cur[0]) cur[0] = keep_w;
-        if (!cur[1]) cur[1] = keep_h;
-        if (!cur[2]) cur[2] = keep_fmt ? keep_fmt : kFmtX8R8G8B8;
+        e.WriteGuestBytes(a[1], pp, sizeof(pp));
+        LogPresentParams("Reset", pp, b->dev.init.behavior_flags);
         if (Res* bb = b->Find(b->dev.backbuffer)) {
             b->UnlockSub(*bb, 0);
             bb->width = cur[0]; bb->height = cur[1]; bb->format = cur[2]; bb->multisample = cur[4];
@@ -3710,16 +3931,32 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             b->Destroy(b->dev.depth_surface);
             b->dev.depth_surface = 0;
         }
+        // BackBufferCount may have changed: buffers 1.. are created or released, and every buffer
+        // takes the new shape (contents are lost on Reset, as for buffer 0).
+        ResizeImplicitChain(*b, cur[3]);
+        for (uint32_t id : b->bb_extra) {
+            if (Res* bx = b->Find(id)) {
+                b->UnlockSub(*bx, 0);
+                bx->width = cur[0]; bx->height = cur[1]; bx->format = cur[2]; bx->multisample = cur[4];
+                for (auto& h : bx->host) h.clear();
+                ++bx->gen;
+            }
+            b->targets.erase(id);
+        }
         // Targets resized: the reference mirrors are rebuilt at the new size on next use.
         b->targets.erase(b->dev.backbuffer);
         if (b->dev.depth_surface) b->targets.erase(b->dev.depth_surface);
         ApplyDefaultState(*b);
-        std::printf("[x86 D3D9 Reset] %ux%u windowed=%u autodepth=%u fmt=%u\n", cur[0], cur[1], cur[8], cur[9], cur[10]);
         return kOk;
     });
     s[17] = Method(5, [b](X86HybridExecutor&, const uint32_t*) { return PresentFrame(*b); });
     s[18] = Method(5, [b](X86HybridExecutor&, const uint32_t* a) { // GetBackBuffer(iSwapChain, iBackBuffer, Type, pp)
-        b->OutRef(a[4], b->dev.backbuffer);
+        // The output is NULLed first and stays NULL on failure (Wine d3d9/device.c:1358-1387,
+        // tests/device.c:1311-1319); index i is the i-th buffer of the chain, a distinct surface.
+        if (!a[4]) return kInvalidCall;
+        b->exec->WriteGuestU32(a[4], 0u);
+        if (a[1] != 0 || a[2] >= b->bb_extra.size() + 1u) return kInvalidCall;
+        b->OutRef(a[4], a[2] == 0 ? b->dev.backbuffer : b->bb_extra[a[2] - 1u]);
         return kOk;
     });
     s[19] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetRasterStatus(iSwapChain, pRasterStatus)
@@ -3883,7 +4120,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[33] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetFrontBufferData(iSwapChain, dst)
         if (a[1] != 0) return kInvalidCall;
-        return FrontBufferData(*b, a[2]);
+        return FrontBufferData(*b, a[2], b->dev.backbuffer);
     });
     s[34] = Method(6, [b](X86HybridExecutor& e, const uint32_t* a) { // StretchRect(src, srcRect, dst, dstRect, Filter)
         const SubRef src = SurfaceSub(*b, a[1]), dst = SurfaceSub(*b, a[3]);
@@ -4276,6 +4513,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[76] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestBytes(a[1], b->dev.scissor, 16); return kOk; });
+    // SetSoftwareVertexProcessing(bSoftware) / GetSoftwareVertexProcessing. Native d3d9 only honours
+    // the switch on a MIXED device; Wine accepts it on any device and just stores the BOOL
+    // (dlls/d3d9/device.c:3052-3078, wined3d_device_set_software_vertex_processing), and so do we: a
+    // game that toggles it on a hardware or software device keeps working. The value starts from the
+    // BehaviorFlags (SOFTWARE_VERTEXPROCESSING: TRUE; HARDWARE and MIXED: FALSE), see CreateGuestD3d9Device.
     s[77] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.sw_vp = a[1]; return kOk; });
     s[78] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { return b->dev.sw_vp; });
     s[79] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.npatch = a[1]; return kOk; });
@@ -4532,6 +4774,11 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
         b->BindRef(b->dev.depth_stencil, b->dev.depth_surface); // device ref + binding ref
     }
     b->dev.swapchain = b->NewObject(Kind::SwapChain, Res{});
+    // BackBufferCount (pp[3], 1..3 after validation): buffers 1.. of the implicit chain.
+    ResizeImplicitChain(*b, std::max(1u, std::min(init.pp[3], 3u)));
+    // GetSoftwareVertexProcessing starts as the creation flags say (wined3d_device_create:
+    // softwareVertexProcessing = flags & SOFTWARE_VERTEXPROCESSING).
+    b->dev.sw_vp = (init.behavior_flags & kCreateSoftwareVp) ? 1u : 0u;
     ApplyDefaultState(*b);
     if (const char* every = std::getenv("MACKY_DUMP_FRAMES")) {
         b->dump_every = std::max<uint64_t>(1, std::strtoull(every, nullptr, 0));
