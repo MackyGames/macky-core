@@ -857,17 +857,19 @@ void X86HybridExecutor::RegisterKernelShims() {
         uint32_t addr; if (!exec.Pop32(cpu, addr)) return false; (void)addr; cpu.regs[0] = 1; return true;
     });
     RegisterImportHandler("MessageBoxA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd, text_va, cap_va, type;
+        uint32_t hwnd, text_va, cap_va, type, ret_va = 0;
+        exec.ReadGuestU32(cpu.regs[4], ret_va);  // caller, to tell the MessageBox sites apart in the log
         if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, text_va) || !exec.Pop32(cpu, cap_va) || !exec.Pop32(cpu, type)) return false;
         (void)hwnd;
         const std::string text = AnsiToUtf8(text_va ? exec.ReadGuestCString(text_va) : "");
         const std::string cap = AnsiToUtf8(cap_va ? exec.ReadGuestCString(cap_va) : "");
-        std::fprintf(stderr, "[x86 MessageBoxA] %s: %s\n", cap.c_str(), text.c_str());
+        std::fprintf(stderr, "[x86 MessageBoxA] %s: %s (uType 0x%x, ret 0x%08x)\n", cap.c_str(), text.c_str(), type, ret_va);
         cpu.regs[0] = static_cast<uint32_t>(HostMessageBox(text, cap, type));
         return true;
     });
     RegisterImportHandler("MessageBoxW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd, text_va, cap_va, type;
+        uint32_t hwnd, text_va, cap_va, type, ret_va = 0;
+        exec.ReadGuestU32(cpu.regs[4], ret_va);  // caller, to tell the MessageBox sites apart in the log
         if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, text_va) || !exec.Pop32(cpu, cap_va) || !exec.Pop32(cpu, type)) return false;
         (void)hwnd;
         auto read_w = [&](uint32_t va) {
@@ -880,7 +882,7 @@ void X86HybridExecutor::RegisterKernelShims() {
             return GuestUtf16ToUtf8(w);
         };
         const std::string text = read_w(text_va), cap = read_w(cap_va);
-        std::fprintf(stderr, "[x86 MessageBoxW] %s: %s\n", cap.c_str(), text.c_str());
+        std::fprintf(stderr, "[x86 MessageBoxW] %s: %s (uType 0x%x, ret 0x%08x)\n", cap.c_str(), text.c_str(), type, ret_va);
         cpu.regs[0] = static_cast<uint32_t>(HostMessageBox(text, cap, type));
         return true;
     });
