@@ -10,6 +10,8 @@
 
 #include "x86_shims_win32_wnd.hpp"
 
+#include "macky/win32_keyboard.hpp"
+
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -26,6 +28,7 @@ constexpr uint32_t kHwndStep = 0x10u;
 constexpr uint32_t kMainHdc = 0x00020010u;
 constexpr uint32_t kCwUseDefault = 0x80000000u;
 
+constexpr uint32_t WM_KEYDOWN = 0x0100, WM_SYSCHAR = 0x0106;
 constexpr uint32_t WM_MOVE = 0x0003, WM_SIZE = 0x0005, WM_ACTIVATE = 0x0006, WM_SETFOCUS = 0x0007,
                    WM_PAINT = 0x000F, WM_CLOSE = 0x0010, WM_QUIT = 0x0012, WM_ERASEBKGND = 0x0014,
                    WM_SHOWWINDOW = 0x0018, WM_ACTIVATEAPP = 0x001C, WM_NCCREATE = 0x0081,
@@ -61,6 +64,7 @@ struct Window {
 
 struct Msg {
     uint32_t hwnd = 0, message = 0, wparam = 0, lparam = 0;
+    bool hw = false; // came from the host's input (advances GetKeyState when retrieved), not PostMessage
 };
 
 struct Timer {
@@ -77,6 +81,24 @@ struct WindowManager {
     std::map<uint32_t, std::vector<Msg>> posted; // tid -> FIFO of posted messages
     std::vector<Timer> timers;
     uint32_t next_timer_id = 0x7F00u;
+    // Activation and keyboard focus. The host app being active (WM_ACTIVATEAPP from the host) gates
+    // GetFocus/GetActiveWindow/GetForegroundWindow like Windows does for a background app.
+    bool app_active = true;
+    uint32_t active_hwnd = 0, focus_hwnd = 0;
+
+    // Active top-level window; before any ShowWindow activated one, the first window created
+    // (what GetActiveWindow always returned before this was tracked), or kFirstHwnd without windows.
+    uint32_t ActiveWindow() {
+        if (!app_active) return 0;
+        if (Find(active_hwnd)) return active_hwnd;
+        for (const auto& [h, w] : windows) if (!w.destroyed && w.parent == 0) return h;
+        return kFirstHwnd;
+    }
+    uint32_t FocusWindow() {
+        if (!app_active) return 0;
+        if (Find(focus_hwnd)) return focus_hwnd;
+        return ActiveWindow();
+    }
 
     Window* Find(uint32_t hwnd) {
         auto it = windows.find(hwnd);
@@ -173,8 +195,16 @@ bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t
         e.DrainHostWindowEvents(host_ev);
         if (!host_ev.empty()) {
             auto& q_in = wm.posted[tid];
+            // Keyboard messages go to the window with the focus (WM_KEYDOWN..WM_SYSCHAR), the rest to
+            // the first visible window as before.
+            uint32_t key_target = wm.FocusWindow();
+            if (key_target == 0 || !wm.Find(key_target)) key_target = target_hwnd;
             for (const auto& ev : host_ev) {
-                q_in.push_back(Msg{target_hwnd, ev.message, ev.wparam, ev.lparam});
+                const bool is_key = ev.message >= WM_KEYDOWN && ev.message <= WM_SYSCHAR;
+                if (ev.message == WM_ACTIVATEAPP) wm.app_active = ev.wparam != 0;
+                Msg m{is_key ? key_target : target_hwnd, ev.message, ev.wparam, ev.lparam};
+                m.hw = true;
+                q_in.push_back(m);
             }
         }
     }
@@ -182,7 +212,10 @@ bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t
     for (size_t i = 0; i < q.size(); ++i) {
         if (!MatchesFilter(q[i], hwnd_filter, lo, hi)) continue;
         out = q[i];
-        if (remove) q.erase(q.begin() + static_cast<std::ptrdiff_t>(i));
+        if (remove) {
+            q.erase(q.begin() + static_cast<std::ptrdiff_t>(i));
+            if (out.hw) e.AdvanceSyncKeys(out.message, out.wparam, out.lparam);
+        }
         return true;
     }
     for (auto& [h, w] : wm.windows) {
@@ -350,6 +383,7 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
         if (show) w->style |= kWsVisible; else w->style &= ~kWsVisible;
         if (show && !was) {
             w->invalid = true;
+            if (activate && w->parent == 0) wm->active_hwnd = wm->focus_hwnd = a[0];
             auto msgs = std::make_shared<std::vector<Msg>>(ShowMessages(*w, e.CurrentThreadId(), activate));
             SendChain(e, cpu, wm, a[0], msgs, 0, 0u, false);
         } else if (!show && was) {
@@ -581,6 +615,111 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
             return true;
         }
         SendOne(e, cpu, wm, m);
+        return true;
+    });
+
+    // TranslateMessage(const MSG*): in Windows it posts WM_CHAR for a translated WM_KEYDOWN. Here the
+    // host already posted the character (from the text the OS composed, in cp1252) right after the
+    // key message, so this posts nothing and a character never arrives twice. Like Windows, it returns
+    // nonzero for every key message (WM_KEYDOWN..WM_SYSKEYUP) and zero for anything else.
+    exec.RegisterImportHandler("TranslateMessage", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t p = 0, message = 0;
+        if (!e.Pop32(cpu, p)) return false;
+        cpu.regs[0] = (p && e.ReadGuestU32(p + 4u, message) && message >= 0x0100u && message <= 0x0105u) ? 1u : 0u;
+        return true;
+    });
+
+    // Keyboard state. GetKeyState is input-synchronized (advances as the guest retrieves key
+    // messages); GetAsyncKeyState is the real-time table.
+    exec.RegisterImportHandler("GetKeyState", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t vk = 0;
+        if (!e.Pop32(cpu, vk)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(static_cast<uint16_t>(e.SyncKeyState(vk)));
+        return true;
+    });
+    exec.RegisterImportHandler("GetAsyncKeyState", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t vk = 0;
+        if (!e.Pop32(cpu, vk)) return false;
+        cpu.regs[0] = static_cast<uint32_t>(static_cast<uint16_t>(e.AsyncKeyState(vk)));
+        return true;
+    });
+    exec.RegisterImportHandler("GetKeyboardState", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t p = 0;
+        if (!e.Pop32(cpu, p)) return false;
+        uint8_t st[256];
+        e.SyncKeyboardState(st);
+        if (p) e.WriteGuestBytes(p, st, sizeof(st));
+        cpu.regs[0] = p ? 1u : 0u;
+        return true;
+    });
+    // Focus and activation: the first window and "no window" while the host app is in background.
+    for (const char* name : {"GetActiveWindow", "GetForegroundWindow"}) {
+        exec.RegisterImportHandler(name, [wm](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
+            cpu.regs[0] = wm->ActiveWindow();
+            return true;
+        });
+    }
+    exec.RegisterImportHandler("GetFocus", [wm](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
+        cpu.regs[0] = wm->FocusWindow();
+        return true;
+    });
+    // SetActiveWindow / SetFocus return the previous one. State only: the WM_ACTIVATE / WM_SETFOCUS /
+    // WM_KILLFOCUS notifications Windows sends are not generated (ShowWindow still sends its own).
+    exec.RegisterImportHandler("SetActiveWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t h = 0;
+        if (!e.Pop32(cpu, h)) return false;
+        cpu.regs[0] = wm->ActiveWindow();
+        if (wm->Find(h)) { wm->active_hwnd = h; wm->focus_hwnd = h; }
+        return true;
+    });
+    exec.RegisterImportHandler("SetFocus", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t h = 0;
+        if (!e.Pop32(cpu, h)) return false;
+        cpu.regs[0] = wm->FocusWindow();
+        if (wm->Find(h)) wm->focus_hwnd = h;
+        return true;
+    });
+    exec.RegisterImportHandler("SetForegroundWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t h = 0;
+        if (!e.Pop32(cpu, h)) return false;
+        if (wm->Find(h)) { wm->active_hwnd = h; wm->focus_hwnd = h; }
+        cpu.regs[0] = 1u;
+        return true;
+    });
+
+    // Layout helpers for the guest's US keyboard (GetKeyboardLayout = 0x04090409).
+    for (const char* name : {"MapVirtualKeyA", "MapVirtualKeyW"}) {
+        exec.RegisterImportHandler(name, [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t a[2]{};
+            if (!PopN(cpu, e, a, 2)) return false;
+            cpu.regs[0] = win32kbd::MapVirtualKeyUs(a[0], a[1]);
+            return true;
+        });
+    }
+    for (const char* name : {"MapVirtualKeyExA", "MapVirtualKeyExW"}) {
+        exec.RegisterImportHandler(name, [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t a[3]{};
+            if (!PopN(cpu, e, a, 3)) return false;
+            cpu.regs[0] = win32kbd::MapVirtualKeyUs(a[0], a[1]);
+            return true;
+        });
+    }
+    exec.RegisterImportHandler("VkKeyScanA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t ch = 0;
+        if (!e.Pop32(cpu, ch)) return false;
+        cpu.regs[0] = win32kbd::VkKeyScanUs(static_cast<uint8_t>(ch));
+        return true;
+    });
+    // ToAscii(uVirtKey, uScanCode, lpKeyState, lpChar, uFlags): 1 char (low byte of *lpChar), or 0.
+    exec.RegisterImportHandler("ToAscii", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[5]{};
+        if (!PopN(cpu, e, a, 5)) return false;
+        uint8_t st[256] = {};
+        if (a[2]) e.ReadGuestBytes(a[2], st, sizeof(st));
+        uint8_t ch = 0;
+        const int n = win32kbd::ToAsciiUs(a[0], st, ch);
+        if (n && a[3]) { const uint16_t w = ch; e.WriteGuestBytes(a[3], &w, 2); }
+        cpu.regs[0] = static_cast<uint32_t>(n);
         return true;
     });
 
