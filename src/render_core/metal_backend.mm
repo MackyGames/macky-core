@@ -346,7 +346,7 @@ struct PipelineKey {
     uint32_t color_formats[kGpuMaxRenderTargets] = {}; // MTLPixelFormat per colour attachment (0 = none)
     uint32_t depth_format = 0;                    // MTLPixelFormat
     uint32_t sample_count = 1;
-    uint32_t reserved = 0;                        // keeps the key a whole number of 64-bit words
+    uint32_t reserved = 0;                        // 1: fixed-function fragment with D3DSHADE_FLAT (also keeps the key a whole number of 64-bit words)
     uint32_t step_rates[kGpuMaxStreams] = {};     // 0 = per vertex, n = per instance every n (instancing)
 
     bool operator==(const PipelineKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
@@ -458,6 +458,7 @@ struct MetalBackend::Impl {
     std::unordered_map<uint64_t, GpuDepthStencil> depth_stencils;
     std::unordered_map<uint32_t, id<MTLFunction>> ff_vertex_fns; // function-constant bits -> function
     id<MTLFunction> ff_fragment_fn = nil;
+    id<MTLFunction> ff_fragment_flat_fn = nil; // D3DSHADE_FLAT variant (colours not interpolated)
     std::unordered_map<PipelineKey, id<MTLRenderPipelineState>, PipelineKeyHash> pipelines;
     // Draw fast path: consecutive draws usually share the pipeline, so the last key is compared
     // (memcmp) before hashing it into `pipelines`. Cleared with `pipelines`.
@@ -1964,6 +1965,7 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
             return false;
         }
         impl_->ff_fragment_fn = [impl_->library newFunctionWithName:@"ff_fragment"];
+        impl_->ff_fragment_flat_fn = [impl_->library newFunctionWithName:@"ff_fragment_flat"];
         id<MTLFunction> clear_vs = [impl_->library newFunctionWithName:@"clear_vertex"];
         id<MTLFunction> clear_fs = [impl_->library newFunctionWithName:@"clear_fragment"];
         if (!impl_->ff_fragment_fn || !clear_vs || !clear_fs) {
@@ -2051,6 +2053,7 @@ void MetalBackend::Shutdown() {
         impl_->samplers.clear();
         impl_->ff_vertex_fns.clear();
         impl_->ff_fragment_fn = nil;
+        impl_->ff_fragment_flat_fn = nil;
         impl_->clear_pipelines.clear();
         impl_->clear_vs = impl_->clear_fs = nil;
         impl_->queries.clear();
@@ -2363,7 +2366,7 @@ struct FFLightingCpu {
 struct FFStageCpu {
     uint32_t color[4];
     uint32_t alpha[4];
-    uint32_t misc[4];   // result arg, has texture, projected, -
+    uint32_t misc[4];   // result arg, has texture, projected, D3DTSS_CONSTANT
     float bump[4];      // BUMPENVMAT00, 01, 10, 11
     float bump_l[4];    // BUMPENVLSCALE, BUMPENVLOFFSET
 };
@@ -3036,6 +3039,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         }
         key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
         key.sample_count = 1;
+        key.reserved = (!psh && d.flat_shade && m.ff_fragment_flat_fn) ? 1u : 0u;
 
         // ---- Pipeline (cached by PipelineKey)
         id<MTLRenderPipelineState> pipeline = nil;
@@ -3110,7 +3114,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     m.ff_vertex_fns[bits] = vfn;
                 }
             }
-            id<MTLFunction> ffn = psh ? m.ShaderFunction(d.pixel_shader, *psh, 0, 0, float_rt_mask) : m.ff_fragment_fn;
+            id<MTLFunction> ffn = psh ? m.ShaderFunction(d.pixel_shader, *psh, 0, 0, float_rt_mask)
+                                      : (key.reserved ? m.ff_fragment_flat_fn : m.ff_fragment_fn);
             if (!ffn) { m.failed_pipelines.insert(key); return false; }
             MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
             pd.vertexFunction = vfn;
@@ -3270,6 +3275,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         // D3DRS_FILLMODE WIREFRAME; D3DRS_DEPTHBIAS (z units -> Metal's units of the minimum
         // resolvable depth: x 2^24, the r of a 24-bit depth buffer) and SLOPESCALEDEPTHBIAS (same scale).
         m.EncFillMode(d.wireframe ? MTLTriangleFillModeLines : MTLTriangleFillModeFill);
+        // ST-07: the unit depends on the attachment's Metal format, not on the D3D format the game asked
+        // for (DXVK scales 2^16 / 2^24 / 2^23 because there the attachment follows the D3D format; here
+        // every depth-stencil is Depth32Float_Stencil8 whatever CreateDepthStencilSurface said), so one
+        // scale serves a D16 game too.
         m.EncDepthBias(d.depth_bias * 16777216.0f, d.slope_scale_depth_bias);
 
         double vx = d.viewport[0], vy = d.viewport[1], vw = d.viewport[2], vh = d.viewport[3];
@@ -3460,6 +3469,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 fu.stages[s].alpha[0] = st.alpha_op; fu.stages[s].alpha[1] = st.alpha_arg1;
                 fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
                 fu.stages[s].misc[0] = st.result_arg;
+                fu.stages[s].misc[3] = st.constant; // D3DTSS_CONSTANT (D3DCOLOR) for D3DTA_CONSTANT
                 fu.stages[s].misc[1] = st.texture ? 1u : 0u;
                 const uint32_t tt = d.texcoords[s].transform;
                 fu.stages[s].misc[2] = ((tt & 0x100u) && (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u) ? 1u : 0u;

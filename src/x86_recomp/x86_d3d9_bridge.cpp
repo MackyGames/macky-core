@@ -190,6 +190,93 @@ struct RenderStates {
     }
 };
 
+// MACKY_TRACE_STATES=1: records every render / texture stage / sampler state the game sets, once per
+// distinct value (number, name, value), and prints a summary when the device closes. Off: one
+// predictable branch per Set*State call.
+inline bool TraceStatesOn() {
+    static const bool on = [] { const char* v = std::getenv("MACKY_TRACE_STATES"); return v && *v && *v != '0'; }();
+    return on;
+}
+const char* RsName(uint32_t s) {
+    switch (s) {
+        case 7: return "ZENABLE"; case 8: return "FILLMODE"; case 9: return "SHADEMODE"; case 14: return "ZWRITEENABLE";
+        case 15: return "ALPHATESTENABLE"; case 16: return "LASTPIXEL"; case 19: return "SRCBLEND"; case 20: return "DESTBLEND";
+        case 22: return "CULLMODE"; case 23: return "ZFUNC"; case 24: return "ALPHAREF"; case 25: return "ALPHAFUNC";
+        case 26: return "DITHERENABLE"; case 27: return "ALPHABLENDENABLE"; case 28: return "FOGENABLE"; case 29: return "SPECULARENABLE";
+        case 34: return "FOGCOLOR"; case 35: return "FOGTABLEMODE"; case 36: return "FOGSTART"; case 37: return "FOGEND";
+        case 38: return "FOGDENSITY"; case 48: return "RANGEFOGENABLE"; case 52: return "STENCILENABLE"; case 53: return "STENCILFAIL";
+        case 54: return "STENCILZFAIL"; case 55: return "STENCILPASS"; case 56: return "STENCILFUNC"; case 57: return "STENCILREF";
+        case 58: return "STENCILMASK"; case 59: return "STENCILWRITEMASK"; case 60: return "TEXTUREFACTOR";
+        case 128: case 129: case 130: case 131: case 132: case 133: case 134: case 135: return "WRAP0..7";
+        case 136: return "CLIPPING"; case 137: return "LIGHTING"; case 139: return "AMBIENT"; case 140: return "FOGVERTEXMODE";
+        case 141: return "COLORVERTEX"; case 142: return "LOCALVIEWER"; case 143: return "NORMALIZENORMALS";
+        case 145: return "DIFFUSEMATERIALSOURCE"; case 146: return "SPECULARMATERIALSOURCE"; case 147: return "AMBIENTMATERIALSOURCE";
+        case 148: return "EMISSIVEMATERIALSOURCE"; case 151: return "VERTEXBLEND"; case 152: return "CLIPPLANEENABLE";
+        case 154: return "POINTSIZE"; case 155: return "POINTSIZE_MIN"; case 156: return "POINTSPRITEENABLE";
+        case 157: return "POINTSCALEENABLE"; case 158: return "POINTSCALE_A"; case 159: return "POINTSCALE_B"; case 160: return "POINTSCALE_C";
+        case 161: return "MULTISAMPLEANTIALIAS"; case 162: return "MULTISAMPLEMASK"; case 163: return "PATCHEDGESTYLE";
+        case 165: return "DEBUGMONITORTOKEN"; case 166: return "POINTSIZE_MAX"; case 167: return "INDEXEDVERTEXBLENDENABLE";
+        case 168: return "COLORWRITEENABLE"; case 170: return "TWEENFACTOR"; case 171: return "BLENDOP"; case 172: return "POSITIONDEGREE";
+        case 173: return "NORMALDEGREE"; case 174: return "SCISSORTESTENABLE"; case 175: return "SLOPESCALEDEPTHBIAS";
+        case 176: return "ANTIALIASEDLINEENABLE"; case 178: return "MINTESSELLATIONLEVEL"; case 179: return "MAXTESSELLATIONLEVEL";
+        case 180: return "ADAPTIVETESS_X"; case 181: return "ADAPTIVETESS_Y"; case 182: return "ADAPTIVETESS_Z"; case 183: return "ADAPTIVETESS_W";
+        case 184: return "ENABLEADAPTIVETESSELLATION"; case 185: return "TWOSIDEDSTENCILMODE"; case 186: return "CCW_STENCILFAIL";
+        case 187: return "CCW_STENCILZFAIL"; case 188: return "CCW_STENCILPASS"; case 189: return "CCW_STENCILFUNC";
+        case 190: return "COLORWRITEENABLE1"; case 191: return "COLORWRITEENABLE2"; case 192: return "COLORWRITEENABLE3";
+        case 193: return "BLENDFACTOR"; case 194: return "SRGBWRITEENABLE"; case 195: return "DEPTHBIAS";
+        case 198: case 199: case 200: case 201: case 202: case 203: case 204: case 205: return "WRAP8..15";
+        case 206: return "SEPARATEALPHABLENDENABLE"; case 207: return "SRCBLENDALPHA"; case 208: return "DESTBLENDALPHA";
+        case 209: return "BLENDOPALPHA";
+        default: return "?";
+    }
+}
+const char* TssName(uint32_t s) {
+    static const char* const n[] = {"?", "COLOROP", "COLORARG1", "COLORARG2", "ALPHAOP", "ALPHAARG1", "ALPHAARG2", "BUMPENVMAT00",
+        "BUMPENVMAT01", "BUMPENVMAT10", "BUMPENVMAT11", "TEXCOORDINDEX", "?", "?", "?", "?", "?", "?", "?", "?", "?", "?",
+        "BUMPENVLSCALE", "BUMPENVLOFFSET", "TEXTURETRANSFORMFLAGS", "?", "COLORARG0", "ALPHAARG0", "RESULTARG", "?", "?", "?", "CONSTANT"};
+    return s < sizeof(n) / sizeof(n[0]) ? n[s] : "?";
+}
+const char* SampName(uint32_t s) {
+    static const char* const n[] = {"?", "ADDRESSU", "ADDRESSV", "ADDRESSW", "BORDERCOLOR", "MAGFILTER", "MINFILTER", "MIPFILTER",
+        "MIPMAPLODBIAS", "MAXMIPLEVEL", "MAXANISOTROPY", "SRGBTEXTURE", "ELEMENTINDEX", "DMAPOFFSET"};
+    return s < sizeof(n) / sizeof(n[0]) ? n[s] : "?";
+}
+struct StateTrace {
+    struct Entry { uint64_t sets = 0; std::vector<uint32_t> values; uint64_t distinct = 0; };
+    static constexpr size_t kMaxValues = 24; // floats (fog, point size) would otherwise flood the log
+    std::map<uint32_t, Entry> e; // key: kind << 24 | stage << 16 | state   (kind 0 RS, 1 TSS, 2 sampler)
+    bool printed = false;
+    static const char* Name(uint32_t kind, uint32_t state) {
+        return kind == 0 ? RsName(state) : kind == 1 ? TssName(state) : SampName(state);
+    }
+    void Note(uint32_t kind, uint32_t stage, uint32_t state, uint32_t value) {
+        Entry& en = e[((kind & 0xFF) << 24) | ((stage & 0xFF) << 16) | (state & 0xFFFF)];
+        ++en.sets;
+        for (uint32_t x : en.values) if (x == value) return;
+        ++en.distinct;
+        if (en.values.size() >= kMaxValues) return;
+        en.values.push_back(value);
+        if (kind == 0) std::fprintf(stderr, "[x86 D3D9 estado] RS %u %s = 0x%08x (%u)\n", state, Name(kind, state), value, value);
+        else std::fprintf(stderr, "[x86 D3D9 estado] %s s%u %u %s = 0x%08x (%u)\n", kind == 1 ? "TSS" : "SAMP", stage, state,
+                          Name(kind, state), value, value);
+    }
+    void Summary() {
+        if (printed || e.empty()) return;
+        printed = true;
+        std::fprintf(stderr, "[x86 D3D9 estado] resumen al cerrar: %zu estados distintos\n", e.size());
+        for (const auto& kv : e) {
+            const uint32_t kind = kv.first >> 24, stage = (kv.first >> 16) & 0xFF, state = kv.first & 0xFFFF;
+            if (kind == 0) std::fprintf(stderr, "[x86 D3D9 estado]   RS %u %s: sets=%llu distintos=%llu valores:", state, Name(kind, state),
+                                        static_cast<unsigned long long>(kv.second.sets), static_cast<unsigned long long>(kv.second.distinct));
+            else std::fprintf(stderr, "[x86 D3D9 estado]   %s s%u %u %s: sets=%llu distintos=%llu valores:", kind == 1 ? "TSS" : "SAMP", stage, state,
+                              Name(kind, state), static_cast<unsigned long long>(kv.second.sets), static_cast<unsigned long long>(kv.second.distinct));
+            for (uint32_t x : kv.second.values) std::fprintf(stderr, " 0x%x", x);
+            if (kv.second.distinct > kv.second.values.size()) std::fprintf(stderr, " ...");
+            std::fprintf(stderr, "\n");
+        }
+    }
+};
+
 struct DeviceState {
     uint32_t self = 0;
     GuestD3d9DeviceInit init;
@@ -390,7 +477,8 @@ struct Bridge {
         discard_new = false;
         discard_last_frame = dev.frames;
     }
-    ~Bridge() { PrintDiscards("al cerrar"); }
+    StateTrace state_trace;
+    ~Bridge() { PrintDiscards("al cerrar"); state_trace.Summary(); }
     std::unique_ptr<MetalBackend> gpu;
     void* present_layer = nullptr; // CAMetalLayer handed to gpu->SetPresentLayer (PresentToLayer)
     // SetGammaRamp (D3DGAMMARAMP: red, green, blue x 256 WORDs); identity until the game sets one.
@@ -3046,6 +3134,7 @@ void RefreshDrawCache(Bridge& b) {
             st.color_op = t[1]; st.color_arg1 = t[2]; st.color_arg2 = t[3]; st.color_arg0 = t[26];
             st.alpha_op = t[4]; st.alpha_arg1 = t[5]; st.alpha_arg2 = t[6]; st.alpha_arg0 = t[27];
             st.result_arg = t[28];
+            st.constant = t[32]; // D3DTSS_CONSTANT
             // D3DTSS_BUMPENVMAT00 (7), 01 (8), 10 (9), 11 (10), BUMPENVLSCALE (22), BUMPENVLOFFSET (23).
             for (int k = 0; k < 4; ++k) st.bump_mat[k] = tss_f(t[7 + k]);
             st.bump_lscale = tss_f(t[22]);
@@ -3083,6 +3172,7 @@ void RefreshDrawCache(Bridge& b) {
         g.depth_bias = rs_f(195, 0.0f);             // D3DRS_DEPTHBIAS
         g.slope_scale_depth_bias = rs_f(175, 0.0f); // D3DRS_SLOPESCALEDEPTHBIAS
         g.srgb_write = RsOr(d, 194, 0) != 0;        // D3DRS_SRGBWRITEENABLE
+        g.flat_shade = RsOr(d, 9, 2) == 1;          // D3DRS_SHADEMODE: D3DSHADE_FLAT 1, GOURAUD 2 (default)
         // D3DRS_VERTEXBLEND (151): 1WEIGHTS..3WEIGHTS blend 2..4 world matrices; 0WEIGHTS (256)
         // is one matrix with weight 1 (= off). With D3DRS_INDEXEDVERTEXBLENDENABLE (167) each
         // weight's matrix is D3DTS_WORLDMATRIX(BLENDINDICES[k]) (0WEIGHTS: one matrix by index);
@@ -3145,7 +3235,12 @@ void RefreshDrawCache(Bridge& b) {
         g.fog_range = RsOr(d, 48, 0) != 0;              // D3DRS_RANGEFOGENABLE
         g.fog_start = rs_f(36, 0.0f); g.fog_end = rs_f(37, 1.0f); g.fog_density = rs_f(38, 1.0f);
         // User clip planes (D3DRS_CLIPPLANEENABLE); D3DRS_CLIPPING FALSE turns clipping off altogether.
-        g.clip_plane_enable = RsOr(d, 136, 1) != 0 ? (RsOr(d, 152, 0) & 0x3Fu) : 0u;
+        // D3DRS_CLIPPING (136): Metal always clips against the view volume, which is what a hardware
+        // vertex-processing D3D9 device does whatever CLIPPING says (Wine ddraw/tests/visual.c:1323:
+        // "With hardware vertex processing, D3DRS_CLIPPING seems to be ignored"); DXVK ignores it too.
+        // It does not gate the user clip planes either (CLIPPLANEENABLE alone does, as in DXVK). Only a
+        // CPU-processed path (ProcessVertices) can tell clipped from clamped z: not modelled.
+        g.clip_plane_enable = RsOr(d, 152, 0) & 0x3Fu;
     }
 
     // ---- Transforms.
@@ -3773,6 +3868,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->exec->ReadGuestU32(a[0] + 4u, rc);
         rc = rc ? rc - 1u : 0u;
         b->exec->WriteGuestU32(a[0] + 4u, rc);
+        if (rc == 0) b->state_trace.Summary();
         return rc;
     });
     s[3] = Ret(1, kOk);                          // TestCooperativeLevel
@@ -4412,6 +4508,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[57] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetRenderState(State, Value)
         // The same value again changes nothing ("never set" vs "set" still counts as a change).
+        if (TraceStatesOn()) b->state_trace.Note(0, 0, a[1], a[2]);
         RenderStates& rs = b->W().render_states;
         uint32_t old = 0;
         if (!rs.Find(a[1], old) || old != a[2]) { rs.Set(a[1], a[2]); b->Dirty(kDirtyRs); }
@@ -4473,6 +4570,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[67] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
+        if (TraceStatesOn()) b->state_trace.Note(1, a[1], a[2], a[3]);
         if (a[1] < 8 && a[2] < 33) {
             uint32_t& v = b->W().tss[a[1]][a[2]];
             if (v != a[3]) { v = a[3]; b->Dirty(kDirtyTss); }
@@ -4488,6 +4586,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[69] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
         const uint32_t smp = (a[1] >= 257u) ? (a[1] - 257u + 12u) : a[1];
+        if (TraceStatesOn()) b->state_trace.Note(2, a[1] >= 257u ? a[1] - 257u + 16u : a[1], a[2], a[3]);
         if (smp < 16 && a[2] < 14) {
             uint32_t& v = b->W().sampler[smp][a[2]];
             if (v != a[3]) { v = a[3]; b->Dirty(kDirtySampler); }

@@ -164,6 +164,7 @@ struct GpuTextureStage : GpuSamplerState {
     uint32_t color_op = 1, color_arg1 = 2, color_arg2 = 1, color_arg0 = 1;
     uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
     uint32_t result_arg = 1;
+    uint32_t constant = 0;        // D3DTSS_CONSTANT (D3DCOLOR ARGB): what D3DTA_CONSTANT reads
     uint64_t texture = 0;         // 0 = no texture (samples as white); 2D only (fixed function)
     // D3DTSS_BUMPENVMAT00, 01, 10, 11 and BUMPENVLSCALE / LOFFSET (floats as the game set them):
     // read when this stage is D3DTOP_BUMPENVMAP / BUMPENVMAPLUMINANCE.
@@ -256,6 +257,8 @@ struct GpuDrawDesc {
     // D3DRS_SRGBWRITEENABLE: colour written to render target 0 goes through linear -> sRGB
     // (D3D9 hardware converts before blending: done on the shader output).
     bool srgb_write = false;
+    // D3DRS_SHADEMODE = D3DSHADE_FLAT: fixed-function colours come from the first vertex of each triangle.
+    bool flat_shade = false;
 
     // ---- Instancing (SetStreamSourceFreq): D3DSTREAMSOURCE_INDEXEDDATA | n on the geometry
     // stream -> n instances of an indexed draw; per-instance streams carry instance_step_rate.

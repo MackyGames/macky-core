@@ -775,7 +775,7 @@ struct PixelContext {
     int32_t clip[4]{}; // left, top, right, bottom (exclusive)
 };
 
-Vec4 StageArg(uint32_t arg, const Vec4& diffuse, const Vec4& specular, const Vec4& current, const Vec4& tex, const Vec4& tfactor, const Vec4& temp) {
+Vec4 StageArg(uint32_t arg, const Vec4& diffuse, const Vec4& specular, const Vec4& current, const Vec4& tex, const Vec4& tfactor, const Vec4& temp, uint32_t stage_const = 0) {
     Vec4 v;
     switch (arg & 0xFu) {
         case 0: v = diffuse; break;
@@ -784,6 +784,8 @@ Vec4 StageArg(uint32_t arg, const Vec4& diffuse, const Vec4& specular, const Vec
         case 3: v = tfactor; break;
         case 4: v = specular; break;
         case 5: v = temp; break;
+        case 6: v = V(((stage_const >> 16) & 0xFFu) / 255.0f, ((stage_const >> 8) & 0xFFu) / 255.0f, (stage_const & 0xFFu) / 255.0f,
+                      (stage_const >> 24) / 255.0f); break; // D3DTA_CONSTANT = D3DTSS_CONSTANT (D3DCOLOR)
         default: v = V(1, 1, 1, 1); break;
     }
     if (arg & 0x10u) for (float& f : v.v) f = 1 - f;          // COMPLEMENT
@@ -851,12 +853,12 @@ Vec4 FixedFunctionPixel(const PixelContext& pc, const Vec4* var) {
             if (prev_op == 23) for (int i = 0; i < 3; ++i) tex[i] *= bump_lum; // L modulates this texture
             if (prev_op == 17) for (int i = 0; i < 4; ++i) current[i] = std::clamp(current[i] * tex[i], 0.f, 1.f); // PREMODULATE
         }
-        const Vec4 c1 = StageArg(t[2], diffuse, specular, current, tex, pc.tfactor, temp);
-        const Vec4 c2 = StageArg(t[3], diffuse, specular, current, tex, pc.tfactor, temp);
-        const Vec4 c0 = StageArg(t[26], diffuse, specular, current, tex, pc.tfactor, temp);
-        const Vec4 a1 = StageArg(t[5], diffuse, specular, current, tex, pc.tfactor, temp);
-        const Vec4 a2 = StageArg(t[6], diffuse, specular, current, tex, pc.tfactor, temp);
-        const Vec4 a0 = StageArg(t[27], diffuse, specular, current, tex, pc.tfactor, temp);
+        const Vec4 c1 = StageArg(t[2], diffuse, specular, current, tex, pc.tfactor, temp, t[32]);
+        const Vec4 c2 = StageArg(t[3], diffuse, specular, current, tex, pc.tfactor, temp, t[32]);
+        const Vec4 c0 = StageArg(t[26], diffuse, specular, current, tex, pc.tfactor, temp, t[32]);
+        const Vec4 a1 = StageArg(t[5], diffuse, specular, current, tex, pc.tfactor, temp, t[32]);
+        const Vec4 a2 = StageArg(t[6], diffuse, specular, current, tex, pc.tfactor, temp, t[32]);
+        const Vec4 a0 = StageArg(t[27], diffuse, specular, current, tex, pc.tfactor, temp, t[32]);
         if (cop == 22 || cop == 23) {
             // Signed U, V (biased +128 in R, G by the decode above): D3D9 SNORM, -128 is -1.
             const float du = std::max((std::round(tex[0] * 255.f) - 128.f) / 127.f, -1.f);

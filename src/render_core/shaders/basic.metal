@@ -101,6 +101,23 @@ struct FFVaryings {
     float fog_w; // clip w: eye-relative depth for w-based table fog
 };
 
+// D3DRS_SHADEMODE = D3DSHADE_FLAT: same layout, colours not interpolated (first vertex of the triangle).
+struct FFVaryingsFlat {
+    float4 position [[position]];
+    float4 color0 [[flat]];
+    float4 color1 [[flat]];
+    float4 tex0;
+    float4 tex1;
+    float4 tex2;
+    float4 tex3;
+    float4 tex4;
+    float4 tex5;
+    float4 tex6;
+    float4 tex7;
+    float fog;   // vertex fog factor (1 = no fog)
+    float fog_w; // clip w: eye-relative depth for w-based table fog
+};
+
 // Vertex output: the varyings plus the point size (read by the rasterizer for point lists only).
 struct FFVertexOut {
     float4 position [[position]];
@@ -406,7 +423,7 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
 struct FFStage {
     uint4 color;  // op, arg1, arg2, arg0
     uint4 alpha;  // op, arg1, arg2, arg0
-    uint4 misc;   // result_arg, has_texture, D3DTTFF_PROJECTED (divide by w), -
+    uint4 misc;   // result_arg, has_texture, D3DTTFF_PROJECTED (divide by w), D3DTSS_CONSTANT (D3DCOLOR ARGB)
     float4 bump;  // D3DTSS_BUMPENVMAT00, 01, 10, 11
     float4 bump_l; // D3DTSS_BUMPENVLSCALE, BUMPENVLOFFSET, -, -
 };
@@ -421,7 +438,7 @@ struct FFFragmentUniforms {
     uint4 fog_mode;   // enable, FOGTABLEMODE, w-fog (depth = clip w, else z), -
 };
 
-static float4 ff_arg(uint arg, float4 diffuse, float4 specular, float4 current, float4 tex, float4 tfactor, float4 temp) {
+static float4 ff_arg(uint arg, float4 diffuse, float4 specular, float4 current, float4 tex, float4 tfactor, float4 temp, uint stage_const) {
     float4 v;
     switch (arg & 0xFu) {
         case 0: v = diffuse; break;
@@ -430,6 +447,10 @@ static float4 ff_arg(uint arg, float4 diffuse, float4 specular, float4 current, 
         case 3: v = tfactor; break;
         case 4: v = specular; break;
         case 5: v = temp; break;
+        case 6: // D3DTA_CONSTANT: D3DTSS_CONSTANT of this stage (D3DCOLOR 0xAARRGGBB)
+            v = float4(float((stage_const >> 16) & 0xFFu), float((stage_const >> 8) & 0xFFu), float(stage_const & 0xFFu),
+                       float(stage_const >> 24)) * (1.0f / 255.0f);
+            break;
         default: v = float4(1.0f); break;
     }
     if (arg & 0x10u) v = 1.0f - v;      // D3DTA_COMPLEMENT
@@ -484,7 +505,8 @@ static bool ff_compare(uint func, float a, float ref) {
     }
 }
 
-static float4 ff_texcoord(FFVaryings in, uint stage) {
+template <typename Varyings>
+static float4 ff_texcoord(Varyings in, uint stage) {
     switch (stage) {
         case 1: return in.tex1;
         case 2: return in.tex2;
@@ -509,18 +531,14 @@ static float3 ff_linear_to_srgb(float3 c) {
     return select(1.055f * powr(c, 1.0f / 2.4f) - 0.055f, 12.92f * c, c <= 0.0031308f);
 }
 
-fragment float4 ff_fragment(
-    FFVaryings in [[stage_in]],
-    float2 point_coord [[point_coord]],
-    constant FFFragmentUniforms& u [[buffer(20)]],
-    texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
-    texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]],
-    texture2d<float> t4 [[texture(4)]], texture2d<float> t5 [[texture(5)]],
-    texture2d<float> t6 [[texture(6)]], texture2d<float> t7 [[texture(7)]],
-    sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]],
-    sampler s2 [[sampler(2)]], sampler s3 [[sampler(3)]],
-    sampler s4 [[sampler(4)]], sampler s5 [[sampler(5)]],
-    sampler s6 [[sampler(6)]], sampler s7 [[sampler(7)]]) {
+template <typename Varyings>
+static float4 ff_fragment_impl(
+    Varyings in,
+    float2 point_coord,
+    constant FFFragmentUniforms& u,
+    texture2d<float> t0, texture2d<float> t1, texture2d<float> t2, texture2d<float> t3,
+    texture2d<float> t4, texture2d<float> t5, texture2d<float> t6, texture2d<float> t7,
+    sampler s0, sampler s1, sampler s2, sampler s3, sampler s4, sampler s5, sampler s6, sampler s7) {
     const float4 diffuse = in.color0, specular = in.color1;
     float4 current = diffuse, temp = float4(0.0f, 0.0f, 0.0f, 1.0f);
     const uint stage_count = min(u.alpha_test.w, 8u);
@@ -554,12 +572,12 @@ fragment float4 ff_fragment(
             if (prev_op == 23u) tex.rgb *= bump_lum; // BUMPENVMAPLUMINANCE: L modulates this texture
             if (prev_op == 17u) current = saturate(current * tex); // PREMODULATE on the previous stage
         }
-        const float4 c1 = ff_arg(st.color.y, diffuse, specular, current, tex, u.tfactor, temp);
-        const float4 c2 = ff_arg(st.color.z, diffuse, specular, current, tex, u.tfactor, temp);
-        const float4 c0 = ff_arg(st.color.w, diffuse, specular, current, tex, u.tfactor, temp);
-        const float4 a1 = ff_arg(st.alpha.y, diffuse, specular, current, tex, u.tfactor, temp);
-        const float4 a2 = ff_arg(st.alpha.z, diffuse, specular, current, tex, u.tfactor, temp);
-        const float4 a0 = ff_arg(st.alpha.w, diffuse, specular, current, tex, u.tfactor, temp);
+        const float4 c1 = ff_arg(st.color.y, diffuse, specular, current, tex, u.tfactor, temp, st.misc.w);
+        const float4 c2 = ff_arg(st.color.z, diffuse, specular, current, tex, u.tfactor, temp, st.misc.w);
+        const float4 c0 = ff_arg(st.color.w, diffuse, specular, current, tex, u.tfactor, temp, st.misc.w);
+        const float4 a1 = ff_arg(st.alpha.y, diffuse, specular, current, tex, u.tfactor, temp, st.misc.w);
+        const float4 a2 = ff_arg(st.alpha.z, diffuse, specular, current, tex, u.tfactor, temp, st.misc.w);
+        const float4 a0 = ff_arg(st.alpha.w, diffuse, specular, current, tex, u.tfactor, temp, st.misc.w);
         if (st.color.x == 22u || st.color.x == 23u) {
             const float du = ff_snorm(tex.x), dv = ff_snorm(tex.y);
             bump_offset = float2(st.bump.x * du + st.bump.z * dv, st.bump.y * du + st.bump.w * dv);
@@ -588,6 +606,24 @@ fragment float4 ff_fragment(
     }
     if (u.misc.z != 0u) current.rgb = ff_linear_to_srgb(current.rgb);
     return current;
+}
+
+#define FF_FRAGMENT_PARAMS \
+    float2 point_coord [[point_coord]], \
+    constant FFFragmentUniforms& u [[buffer(20)]], \
+    texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], \
+    texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], \
+    texture2d<float> t4 [[texture(4)]], texture2d<float> t5 [[texture(5)]], \
+    texture2d<float> t6 [[texture(6)]], texture2d<float> t7 [[texture(7)]], \
+    sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]], sampler s2 [[sampler(2)]], sampler s3 [[sampler(3)]], \
+    sampler s4 [[sampler(4)]], sampler s5 [[sampler(5)]], sampler s6 [[sampler(6)]], sampler s7 [[sampler(7)]]
+
+fragment float4 ff_fragment(FFVaryings in [[stage_in]], FF_FRAGMENT_PARAMS) {
+    return ff_fragment_impl(in, point_coord, u, t0, t1, t2, t3, t4, t5, t6, t7, s0, s1, s2, s3, s4, s5, s6, s7);
+}
+
+fragment float4 ff_fragment_flat(FFVaryingsFlat in [[stage_in]], FF_FRAGMENT_PARAMS) {
+    return ff_fragment_impl(in, point_coord, u, t0, t1, t2, t3, t4, t5, t6, t7, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
 // ---- D3D9 Clear (scissored full-screen triangle; colour and/or depth) ------------------

@@ -1078,10 +1078,9 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[7] = 0x001BBEF0u;                                  // DevCaps
     // PrimitiveMiscCaps: | INDEPENDENTWRITEMASKS 0x4000 (COLORWRITEENABLE1..3), MRTINDEPENDENTBITDEPTHS
     // 0x40000 (each RT its own format), MRTPOSTPIXELSHADERBLENDING 0x80000 (blend applies to every RT).
-    // PERSTAGECONSTANT 0x8000 is NOT advertised: D3DTA_CONSTANT / D3DTSS_CONSTANT are not implemented
-    // (the FF argument reads white, basic.metal ff_arg), and a game reads the cap to choose its path
-    // (D3DPMISCCAPS_PERSTAGECONSTANT, Direct3D 9 "D3DPMISCCAPS"). Lote A / CAP-01; back to 0x000FCEF2 with ST-04.
-    w[8] = 0x000F4EF2u;
+    // PERSTAGECONSTANT 0x8000: D3DTA_CONSTANT reads D3DTSS_CONSTANT per stage (basic.metal ff_arg case 6,
+    // ST-04). It was off between Lote A / CAP-01 and ST-04 while the argument read white.
+    w[8] = 0x000FCEF2u;
     w[9] = 0x07732191u;                                  // RasterCaps (| ANISOTROPY 0x20000: P0.4)
     w[10] = 0x000000FFu;                                 // ZCmpCaps
     w[11] = 0x00003FFFu;                                 // SrcBlendCaps

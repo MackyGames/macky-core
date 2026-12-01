@@ -43,7 +43,7 @@ enum : uint32_t {
 enum : uint32_t { SAMP_ADDRESSU = 1, SAMP_ADDRESSV = 2, SAMP_MAGFILTER = 5, SAMP_MINFILTER = 6, SAMP_MIPFILTER = 7 };
 enum : uint32_t {
     TOP_DISABLE = 1, TOP_SELECTARG1 = 2, TOP_SELECTARG2 = 3, TOP_MODULATE = 4, TOP_ADD = 7,
-    TA_DIFFUSE = 0, TA_CURRENT = 1, TA_TEXTURE = 2,
+    TA_DIFFUSE = 0, TA_CURRENT = 1, TA_TEXTURE = 2, TA_CONSTANT = 6,
     CMP_LESSEQUAL = 4, CMP_GREATER = 5, CMP_ALWAYS = 8,
     BLEND_SRCALPHA = 5, BLEND_INVSRCALPHA = 6,
     TADDRESS_CLAMP = 3, TEXF_POINT = 1,
@@ -68,6 +68,7 @@ struct Stage {
     uint32_t alpha_op = TOP_DISABLE, alpha_arg1 = TA_TEXTURE, alpha_arg2 = TA_CURRENT;
     const Tex* tex = nullptr;
     uint32_t tc_index = 0; // D3DTSS_TEXCOORDINDEX
+    uint32_t constant = 0; // D3DTSS_CONSTANT (D3DCOLOR), read by D3DTA_CONSTANT (= 6)
     float bump[4] = {0, 0, 0, 0}; // D3DTSS_BUMPENVMAT00, 01, 10, 11
     float lscale = 0, loffset = 0; // D3DTSS_BUMPENVLSCALE / BUMPENVLOFFSET
 };
@@ -90,6 +91,7 @@ struct DrawCfg {
     uint32_t tt_flags = 0;
     float tt_matrix[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     std::vector<Vtx> ref_verts; // when non-empty, what the reference draws
+    bool flat = false;          // D3DRS_SHADEMODE = D3DSHADE_FLAT (GPU only: the reference always interpolates)
 };
 
 // Two triangles covering [l, r) x [t, b) in D3D9 pixel space (pass l - 0.5 etc. for exact pixels).
@@ -158,6 +160,12 @@ public:
     }
 
     const std::vector<uint32_t>& Ref() const { return ref_.color; }
+    std::vector<uint32_t> GpuPixels() const {
+        std::vector<uint32_t> px(static_cast<size_t>(w_) * h_);
+        const bool read = gpu_.ReadRenderTarget(rt_, px.data(), nullptr);
+        assert(read);
+        return px;
+    }
 
 private:
     uint64_t GpuTexture(const Tex* t) {
@@ -202,6 +210,7 @@ private:
         g.alpha_func = d.alpha_func;
         g.alpha_ref = d.alpha_ref;
         g.stage_count = d.stage_count;
+        g.flat_shade = d.flat;
         g.texcoords[0].transform = d.tt_flags;
         std::memcpy(g.texcoords[0].matrix, d.tt_matrix, sizeof(d.tt_matrix));
         for (uint32_t s = 0; s < d.stage_count; ++s) {
@@ -217,6 +226,7 @@ private:
             for (int k = 0; k < 4; ++k) st.bump_mat[k] = in.bump[k];
             st.bump_lscale = in.lscale;
             st.bump_loffset = in.loffset;
+            st.constant = in.constant;
             st.texture = GpuTexture(in.tex);
         }
         const bool ok = gpu_.Draw(g);
@@ -257,6 +267,7 @@ private:
             t[TSS_ALPHAOP] = in.alpha_op; t[TSS_ALPHAARG1] = in.alpha_arg1; t[TSS_ALPHAARG2] = in.alpha_arg2;
             t[TSS_TEXCOORDINDEX] = in.tc_index;
             t[TSS_COLORARG0] = t[TSS_ALPHAARG0] = t[TSS_RESULTARG] = TA_CURRENT;
+            t[32] = in.constant; // D3DTSS_CONSTANT
             uint32_t* sp = c.sampler[s];
             sp[SAMP_ADDRESSU] = sp[SAMP_ADDRESSV] = TADDRESS_CLAMP;
             sp[SAMP_MAGFILTER] = sp[SAMP_MINFILTER] = TEXF_POINT;
@@ -929,6 +940,58 @@ void TestBumpEnvMap(macky::MetalBackend& gpu) {
     }
 }
 
+// D3DTA_CONSTANT / D3DTSS_CONSTANT (ST-04): colour from stage 0's constant, alpha from stage 1's, per
+// stage (Direct3D 9 "D3DTA"); the GPU matches the reference rasterizer, which reads t[32] the same way.
+void TestPerStageConstant(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 16, H = 16;
+    Diff diff(gpu, "15_D3DTA_CONSTANT", W, H, 0xFF000000u);
+    const Tex tex = MakeTexture4x4(3);
+    DrawCfg d;
+    d.verts = Quad(-0.5f, -0.5f, W - 0.5f, H - 0.5f, 0.5f, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    d.stage_count = 2;
+    // Stage 0: texture * constant A (colour), constant A alpha. Stage 1: add constant B's colour, alpha = constant B's.
+    d.stages[0] = {TOP_MODULATE, TA_TEXTURE, TA_CONSTANT, TOP_SELECTARG1, TA_CONSTANT, TA_DIFFUSE, &tex};
+    d.stages[0].constant = 0x80F0A040u;
+    d.stages[1] = {TOP_ADD, TA_CURRENT, TA_CONSTANT, TOP_SELECTARG2, TA_CURRENT, TA_CONSTANT, nullptr};
+    d.stages[1].constant = 0x4010203Cu;
+    diff.Draw(d);
+    diff.Compare();
+    // Analytic: the constant itself, not white (the old default of the argument).
+    Diff only(gpu, "15b_CONSTANT_alone", W, H, 0xFF000000u);
+    DrawCfg e;
+    e.verts = d.verts;
+    e.stage_count = 1;
+    e.stages[0] = {TOP_SELECTARG1, TA_CONSTANT, TA_CURRENT, TOP_SELECTARG1, TA_CONSTANT, TA_CURRENT, nullptr};
+    e.stages[0].constant = 0xFF3366CCu;
+    only.Draw(e);
+    only.Compare();
+    ExpectNear("CONSTANT alone", only.GpuPixels()[8 * W + 8], 0xFF3366CCu, 0);
+}
+
+// D3DRS_SHADEMODE = D3DSHADE_FLAT (ST-01): every pixel of a triangle takes the colour of its first
+// vertex (D3D9 flat shading), where Gouraud would blend the three.
+void TestFlatShading(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 32, H = 32;
+    Diff diff(gpu, "16_SHADEMODE_FLAT", W, H, 0xFF000000u);
+    DrawCfg d;
+    d.verts = {Vtx{2.3f, 2.7f, 0.5f, 1, 0xFFFF0000u, 0, 0}, Vtx{29.1f, 4.4f, 0.5f, 1, 0xFF00FF00u, 0, 0}, Vtx{8.6f, 29.2f, 0.5f, 1, 0xFF0000FFu, 0, 0}};
+    d.stages[0].color_op = TOP_SELECTARG1; d.stages[0].color_arg1 = TA_DIFFUSE;
+    d.stages[0].alpha_op = TOP_SELECTARG1; d.stages[0].alpha_arg1 = TA_DIFFUSE;
+    d.flat = true;
+    DrawCfg g = d;
+    diff.Draw(d);
+    uint32_t inside = 0;
+    for (const uint32_t p : diff.GpuPixels())
+        if (p != 0xFF000000u) { ExpectNear("flat colour is the first vertex's", p, 0xFFFF0000u, 0); ++inside; }
+    assert(inside > 100);
+    // Gouraud (default) on the same triangle really differs from the first vertex's colour.
+    Diff smooth(gpu, "16b_GOURAUD_same_triangle", W, H, 0xFF000000u);
+    g.flat = false;
+    smooth.Draw(g);
+    smooth.Compare();
+    assert(smooth.GpuPixels()[12 * W + 14] != 0xFFFF0000u);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -955,6 +1018,8 @@ int main(int argc, char** argv) {
     TestModulateAddOps(gpu);
     TestPremodulate(gpu);
     TestBumpEnvMap(gpu);
+    TestPerStageConstant(gpu);
+    TestFlatShading(gpu);
     std::cout << "[test_d3d9_gpu_vs_ref] all 11 scenarios plus texture ops 17-23 match the reference rasterizer.\n";
     return 0;
 }
