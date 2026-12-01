@@ -121,7 +121,7 @@ struct Res {
     Kind kind = Kind::Surface;
     uint32_t width = 0, height = 0, depth = 1, levels = 1;
     uint32_t format = 0, usage = 0, pool = 0, size = 0, fvf = 0;
-    uint32_t multisample = 0;
+    uint32_t multisample = 0, multisample_quality = 0; // D3DMULTISAMPLE_TYPE / quality (surfaces)
     // Surface/volume of a container: owning texture and its subresource.
     uint32_t container = 0, level = 0, face = 0;
     // Per subresource (face * levels + level), or index 0 for a buffer:
@@ -450,8 +450,8 @@ struct Bridge {
     struct GpuBuf { uint64_t handle = 0, gen = 0; size_t size = 0; };
     // cpu_depth: the reference rasterizer wrote the mirror's depth since the last upload (only
     // then SyncToGpu uploads it: a shared depth-stencil must not be reset by another target).
-    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0; bool gpu_newer = false, cpu_newer = false, cpu_depth = false; };
-    struct GpuDepth { uint64_t handle = 0; uint32_t w = 0, h = 0; }; // depth-stencil surface (D32F_S8)
+    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0, samples = 1; bool gpu_newer = false, cpu_newer = false, cpu_depth = false; };
+    struct GpuDepth { uint64_t handle = 0; uint32_t w = 0, h = 0, samples = 1; }; // depth-stencil surface (D32F_S8)
     // handle 0: not translatable. cube / volume: samplers declared dcl_cube / dcl_volume.
     struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; std::string fail_cause; };
     // SH-01 / Lote A: why draws leave the Metal path, by cause (cumulative for the process; the
@@ -882,8 +882,8 @@ uint32_t BuildTable(X86HybridExecutor& exec, const std::string& prefix, std::vec
 }
 
 void WriteSurfaceDesc(X86HybridExecutor& e, uint32_t va, uint32_t fmt, uint32_t type, uint32_t usage, uint32_t pool,
-                      uint32_t ms, uint32_t w, uint32_t h) {
-    const uint32_t d[8] = {fmt, type, usage, pool, ms, 0u, w, h};
+                      uint32_t ms, uint32_t w, uint32_t h, uint32_t ms_quality = 0) {
+    const uint32_t d[8] = {fmt, type, usage, pool, ms, ms_quality, w, h};
     e.WriteGuestBytes(va, d, sizeof(d));
 }
 
@@ -1211,7 +1211,7 @@ void BuildSurfaceVtable(const std::shared_ptr<Bridge>& b) {
     s[12] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
         if (!r || !a[1]) return kInvalidCall;
-        WriteSurfaceDesc(e, a[1], r->format, kRtSurface, r->usage, r->pool, r->multisample, r->width, r->height);
+        WriteSurfaceDesc(e, a[1], r->format, kRtSurface, r->usage, r->pool, r->multisample, r->width, r->height, r->multisample_quality);
         return kOk;
     });
     // 13: LockRect(pLockedRect, pRect, Flags)
@@ -1679,7 +1679,7 @@ void ResizeImplicitChain(Bridge& b, uint32_t count) {
     while (b.bb_extra.size() + 1 < count) {
         Res r;
         r.width = bb0->width; r.height = bb0->height; r.format = bb0->format; r.usage = bb0->usage;
-        r.multisample = bb0->multisample;
+        r.multisample = bb0->multisample; r.multisample_quality = bb0->multisample_quality;
         const uint32_t id = b.NewObject(Kind::Surface, r);
         if (!id) break;
         b.bb_extra.push_back(id);
@@ -2388,18 +2388,23 @@ Bridge::GpuTarget* GpuTargetFor(Bridge& b, uint32_t surface) {
     const SubRef fsr = SurfaceSub(b, surface);
     const uint32_t d3dfmt = fsr.owner ? fsr.owner->format : r->format;
     if (d3dfmt && !GpuTargetFormat(d3dfmt, fmt)) fmt = GpuTextureFormat::BGRA8;
+    // FMT-01: a multisampled surface (texture levels never are) gets a multisampled target; a type
+    // Metal cannot do (CreateDevice / Reset are not validated) renders with one sample.
+    const uint32_t samples = r->container ? 1u : std::max(1u, D3d9SampleCount(d3dfmt, r->multisample, r->multisample_quality));
     auto it = b.gpu_targets.find(surface);
-    if (it != b.gpu_targets.end() && (it->second.w != r->width || it->second.h != r->height)) { // Reset resized it
+    if (it != b.gpu_targets.end() && (it->second.w != r->width || it->second.h != r->height || it->second.samples != samples)) { // Reset changed it
         b.gpu->DestroyRenderTarget(it->second.handle);
         b.gpu_targets.erase(it);
         it = b.gpu_targets.end();
     }
     if (it != b.gpu_targets.end()) return &it->second;
     Bridge::GpuTarget g;
-    g.handle = b.gpu->CreateRenderTarget(r->width, r->height, fmt);
+    g.handle = b.gpu->CreateRenderTarget(r->width, r->height, fmt, samples);
+    if (!g.handle && samples > 1) g.handle = b.gpu->CreateRenderTarget(r->width, r->height, fmt);
     if (!g.handle) return nullptr;
     g.w = r->width;
     g.h = r->height;
+    g.samples = samples;
     // Start from what the CPU side holds: the reference target, or bytes the game wrote.
     const bool had_mirror = b.targets.count(surface) != 0;
     softraster::Target& t = TargetFor(b, surface);
@@ -2420,18 +2425,21 @@ Bridge::GpuTarget* GpuTargetFor(Bridge& b, uint32_t surface) {
 uint64_t GpuDepthFor(Bridge& b, uint32_t surface) {
     Res* r = surface ? b.Find(surface) : nullptr;
     if (!b.gpu || !r || !r->width || !r->height) return 0;
+    const uint32_t samples = std::max(1u, D3d9SampleCount(r->format, r->multisample, r->multisample_quality)); // FMT-01
     auto it = b.gpu_depths.find(surface);
-    if (it != b.gpu_depths.end() && (it->second.w != r->width || it->second.h != r->height)) { // Reset resized it
+    if (it != b.gpu_depths.end() && (it->second.w != r->width || it->second.h != r->height || it->second.samples != samples)) { // Reset changed it
         b.gpu->DestroyDepthStencil(it->second.handle);
         b.gpu_depths.erase(it);
         it = b.gpu_depths.end();
     }
     if (it != b.gpu_depths.end()) return it->second.handle;
     Bridge::GpuDepth g;
-    g.handle = b.gpu->CreateDepthStencil(r->width, r->height);
+    g.handle = b.gpu->CreateDepthStencil(r->width, r->height, samples);
+    if (!g.handle && samples > 1) g.handle = b.gpu->CreateDepthStencil(r->width, r->height);
     if (!g.handle) return 0;
     g.w = r->width;
     g.h = r->height;
+    g.samples = samples;
     b.gpu_depths.emplace(surface, g);
     return g.handle;
 }
@@ -3345,6 +3353,11 @@ void RefreshDrawCache(Bridge& b) {
         g.slope_scale_depth_bias = rs_f(175, 0.0f); // D3DRS_SLOPESCALEDEPTHBIAS
         g.srgb_write = RsOr(d, 194, 0) != 0;        // D3DRS_SRGBWRITEENABLE
         g.flat_shade = RsOr(d, 9, 2) == 1;          // D3DRS_SHADEMODE: D3DSHADE_FLAT 1, GOURAUD 2 (default)
+        // D3DRS_MULTISAMPLEMASK (162) counts only on a maskable multisampled target (types 2..16; DXVK
+        // d3d9_device.cpp BindMultiSampleState). D3DRS_MULTISAMPLEANTIALIAS (161) FALSE cannot be
+        // expressed on Metal (the raster sample count is the attachment's): edges stay antialiased.
+        const Res* ms_rt = b.Find(d.render_targets[0]);
+        g.sample_mask = (ms_rt && ms_rt->multisample >= 2u) ? RsOr(d, 162, 0xFFFFFFFFu) : 0xFFFFFFFFu;
         // D3DRS_VERTEXBLEND (151): 1WEIGHTS..3WEIGHTS blend 2..4 world matrices; 0WEIGHTS (256)
         // is one matrix with weight 1 (= off). With D3DRS_INDEXEDVERTEXBLENDENABLE (167) each
         // weight's matrix is D3DTS_WORLDMATRIX(BLENDINDICES[k]) (0WEIGHTS: one matrix by index);
@@ -4124,7 +4137,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         for (uint32_t i = 0; i < pp[3]; ++i) {
             Res r;
             r.width = pp[0]; r.height = pp[1]; r.format = pp[2]; r.usage = 1u; // RENDERTARGET
-            r.multisample = pp[4];
+            r.multisample = pp[4]; r.multisample_quality = pp[5];
             const uint32_t id = b->NewObject(Kind::Surface, r);
             if (!id) {
                 for (uint32_t surf : chain.bufs) b->Release(surf);
@@ -4177,7 +4190,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         LogPresentParams("Reset", pp, b->dev.init.behavior_flags);
         if (Res* bb = b->Find(b->dev.backbuffer)) {
             b->UnlockSub(*bb, 0);
-            bb->width = cur[0]; bb->height = cur[1]; bb->format = cur[2]; bb->multisample = cur[4];
+            bb->width = cur[0]; bb->height = cur[1]; bb->format = cur[2]; bb->multisample = cur[4]; bb->multisample_quality = cur[5];
             for (auto& h : bb->host) h.clear(); // keep host.size() == mem.size(): LockSub / UnlockSub index both
             ++bb->gen;
         }
@@ -4188,11 +4201,13 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
             if (Res* ds = b->Find(b->dev.depth_surface)) {
                 b->UnlockSub(*ds, 0);
                 ds->width = cur[0]; ds->height = cur[1]; ds->format = cur[10];
+                ds->multisample = cur[4]; ds->multisample_quality = cur[5]; // FMT-01: same as the back buffer
                 for (auto& h : ds->host) h.clear();
                 ++ds->gen;
             } else {
                 Res nds;
                 nds.width = cur[0]; nds.height = cur[1]; nds.format = cur[10]; nds.usage = 2u; // DEPTHSTENCIL
+                nds.multisample = cur[4]; nds.multisample_quality = cur[5];
                 b->dev.depth_surface = b->NewObject(Kind::Surface, nds);
             }
         } else if (b->dev.depth_surface) {
@@ -4205,7 +4220,7 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         for (uint32_t id : b->bb_extra) {
             if (Res* bx = b->Find(id)) {
                 b->UnlockSub(*bx, 0);
-                bx->width = cur[0]; bx->height = cur[1]; bx->format = cur[2]; bx->multisample = cur[4];
+                bx->width = cur[0]; bx->height = cur[1]; bx->format = cur[2]; bx->multisample = cur[4]; bx->multisample_quality = cur[5];
                 for (auto& h : bx->host) h.clear();
                 ++bx->gen;
             }
@@ -4314,8 +4329,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     for (size_t idx : {size_t{28}, size_t{29}}) {
         s[idx] = Method(9, [b, idx](X86HybridExecutor& e, const uint32_t* a) {
             if (!a[7]) return kInvalidCall;
+            // FMT-01: a multisample type / quality CheckDeviceMultiSampleType does not offer for
+            // the format is refused (MSDN CreateRenderTarget: D3DERR_NOTAVAILABLE).
+            if (a[4] && !D3d9SampleCount(a[3], a[4], a[5])) return kNotAvailable;
             Res r;
-            r.width = a[1]; r.height = a[2]; r.format = a[3]; r.multisample = a[4];
+            r.width = a[1]; r.height = a[2]; r.format = a[3]; r.multisample = a[4]; r.multisample_quality = a[5];
             r.usage = (idx == 28) ? 1u : 2u; // D3DUSAGE_RENDERTARGET / D3DUSAGE_DEPTHSTENCIL
             const uint32_t obj = b->NewObject(Kind::Surface, r);
             e.WriteGuestU32(a[7], obj);
@@ -5058,6 +5076,35 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
 
 } // namespace
 
+uint32_t D3d9SampleCount(uint32_t d3dfmt, uint32_t type, uint32_t quality, uint32_t* quality_levels) {
+    if (quality_levels) *quality_levels = 0;
+    // Depth-stencil formats CheckDeviceFormat accepts (D24S8, D24X8, D16, D32): one Metal
+    // Depth32Float_Stencil8. Colour: the render-target formats (format 0 = the back buffer).
+    const bool depth = d3dfmt == 75u || d3dfmt == 77u || d3dfmt == 80u || d3dfmt == 71u;
+    GpuTextureFormat fmt = GpuTextureFormat::BGRA8;
+    if (!depth && d3dfmt && !GpuTargetFormat(d3dfmt, fmt)) return type == 0u && quality == 0u ? 1u : 0u;
+    auto supported = [depth, fmt](uint32_t n) {
+        return depth ? MetalBackend::SupportsDepthSampleCount(n) : MetalBackend::SupportsSampleCount(fmt, n);
+    };
+    if (type == 0u) { // D3DMULTISAMPLE_NONE
+        if (quality_levels) *quality_levels = 1;
+        return quality == 0u ? 1u : 0u;
+    }
+    if (type == 1u) { // D3DMULTISAMPLE_NONMASKABLE: quality q = the q-th supported count
+        uint32_t levels = 0, samples = 0;
+        for (uint32_t n = 2; n <= 16; n *= 2) {
+            if (!supported(n)) continue;
+            if (levels == quality) samples = n;
+            ++levels;
+        }
+        if (quality_levels) *quality_levels = levels;
+        return samples;
+    }
+    if (type > 16u || !supported(type)) return 0; // 3, 5, 6 ... samples: no Metal count
+    if (quality_levels) *quality_levels = 1;
+    return quality == 0u ? type : 0u;
+}
+
 uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceInit& init) {
     auto b = std::make_shared<Bridge>();
     b->exec = &exec;
@@ -5087,11 +5134,13 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     Res bb;
     bb.width = w; bb.height = h; bb.format = init.pp[2] ? init.pp[2] : kFmtX8R8G8B8; bb.usage = 1u; // RENDERTARGET
     bb.multisample = init.pp[4];
+    bb.multisample_quality = init.pp[5];
     b->dev.backbuffer = b->NewObject(Kind::Surface, bb);
     b->BindRef(b->dev.render_targets[0], b->dev.backbuffer); // swap chain ref + device binding ref
     if (init.pp[9]) { // EnableAutoDepthStencil
         Res ds;
         ds.width = w; ds.height = h; ds.format = init.pp[10]; ds.usage = 2u; // DEPTHSTENCIL
+        ds.multisample = init.pp[4]; ds.multisample_quality = init.pp[5]; // FMT-01: same as the back buffer
         b->dev.depth_surface = b->NewObject(Kind::Surface, ds);
         b->BindRef(b->dev.depth_stencil, b->dev.depth_surface); // device ref + binding ref
     }

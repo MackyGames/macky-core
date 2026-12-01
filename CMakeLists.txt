@@ -393,6 +393,17 @@ target_link_libraries(test_d3d9_gpu_vs_ref
 
 add_test(NAME d3d9_gpu_vs_ref COMMAND test_d3d9_gpu_vs_ref)
 
+add_executable(test_d3d9_msaa
+    tests/test_d3d9_msaa.cpp
+)
+
+target_link_libraries(test_d3d9_msaa
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME d3d9_msaa COMMAND test_d3d9_msaa)
+
 add_executable(test_d3d12_metal4
     tests/test_d3d12_metal4.cpp
 )

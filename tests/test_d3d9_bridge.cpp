@@ -3213,7 +3213,52 @@ void BuildLote11bScript(Script& s, Env& env) {
     conv(kFmtDxt1, kFmtX8R8G8B8, kNotAvailable);
     conv(kFmtX8R8G8B8, kFmtDxt1, kNotAvailable);
     conv(kFmtR16F, kFmtA8R8G8B8, kOk); // the GPU draw converts between render target formats, floats included
-    s.Host([] { std::cout << "[test_d3d9_bridge] Lote 11-B: GetRasterStatus, scissor reset, Reset, GetFrontBufferData, ProcessVertices, CheckDepthStencilMatch OK.\n"; });
+    // ---- FMT-01: CheckDeviceMultiSampleType answers what MetalBackend renders (per colour / depth
+    // format, as the Metal device reports it); CreateRenderTarget takes the same and refuses the rest.
+    constexpr uint32_t kD3d9CheckDeviceMultiSampleType = 11, kCreateRt = 28, kCreateDs = 29;
+    auto msq = [&s, &env](uint32_t adapter, uint32_t fmt, uint32_t type, uint32_t want, uint32_t want_levels) {
+        s.Com(env.d3d9, kD3d9CheckDeviceMultiSampleType, [&env, adapter, fmt, type] { return std::vector<uint32_t>{adapter, 1u, fmt, 1u, type, env.out}; },
+              [&env, fmt, type, want, want_levels](uint32_t hr) {
+                  const uint32_t levels = env.U32(env.out);
+                  if (hr != want || levels != want_levels)
+                      std::cerr << "[test_d3d9_bridge] CheckDeviceMultiSampleType(fmt " << fmt << ", type " << type << ") = 0x" << std::hex << hr
+                                << std::dec << " levels " << levels << "\n";
+                  assert(hr == want && levels == want_levels);
+              });
+    };
+    using macky::MetalBackend;
+    const bool c2 = MetalBackend::SupportsSampleCount(macky::GpuTextureFormat::BGRA8, 2);
+    const bool c4 = MetalBackend::SupportsSampleCount(macky::GpuTextureFormat::BGRA8, 4);
+    const bool c8 = MetalBackend::SupportsSampleCount(macky::GpuTextureFormat::BGRA8, 8);
+    const bool d4 = MetalBackend::SupportsDepthSampleCount(4);
+    msq(0, kFmtX8R8G8B8, 0u, kOk, 1u);
+    msq(0, kFmtX8R8G8B8, 2u, c2 ? kOk : kNotAvailable, c2 ? 1u : 0u);
+    msq(0, kFmtA8R8G8B8, 4u, c4 ? kOk : kNotAvailable, c4 ? 1u : 0u);
+    msq(0, kFmtX8R8G8B8, 8u, c8 ? kOk : kNotAvailable, c8 ? 1u : 0u);
+    msq(0, kFmtD24S8, 4u, d4 ? kOk : kNotAvailable, d4 ? 1u : 0u);
+    const uint32_t nm = (c2 ? 1u : 0u) + (c4 ? 1u : 0u) + (c8 ? 1u : 0u);
+    msq(0, kFmtX8R8G8B8, 1u, nm ? kOk : kNotAvailable, nm); // NONMASKABLE: one level per count
+    msq(0, kFmtX8R8G8B8, 3u, kNotAvailable, 0u);
+    msq(0, 114u, 4u, kNotAvailable, 0u);                   // R32F: resolve not promised
+    msq(0, kFmtDxt1, 4u, kNotAvailable, 0u);
+    msq(0, kFmtX8R8G8B8, 17u, kInvalidCall, 0u);
+    msq(1, kFmtX8R8G8B8, 4u, kInvalidCall, 0u);
+    static uint32_t ms_rt = 0, ms_ds = 0;
+    if (c4 && d4) {
+        s.ComOk(env.dev, kCreateRt, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtX8R8G8B8, 4u, 0u, 0u, env.out, 0u}; });
+        s.Host([&env] { ms_rt = env.U32(env.out); assert(ms_rt); });
+        s.ComOk(ms_rt, kSurfGetDesc, [&env] { return std::vector<uint32_t>{env.out}; });
+        s.Host([&env] { assert(env.U32(env.out + 16u) == 4u && env.U32(env.out + 20u) == 0u); }); // MultiSampleType / Quality
+        s.ComOk(ms_rt, kComRelease, {});
+        s.ComOk(env.dev, kCreateDs, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtD24S8, 1u, 0u, 0u, env.out, 0u}; }); // NONMASKABLE q0
+        s.Host([&env] { ms_ds = env.U32(env.out); assert(ms_ds); });
+        s.ComOk(ms_ds, kComRelease, {});
+    }
+    s.Com(env.dev, kCreateRt, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtX8R8G8B8, 3u, 0u, 0u, env.out, 0u}; },
+          [](uint32_t hr) { assert(hr == kNotAvailable); });
+    s.Com(env.dev, kCreateRt, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtX8R8G8B8, 4u, 1u, 0u, env.out, 0u}; }, // quality 1 of 1
+          [](uint32_t hr) { assert(hr == kNotAvailable); });
+    s.Host([] { std::cout << "[test_d3d9_bridge] Lote 11-B: GetRasterStatus, scissor reset, Reset, GetFrontBufferData, ProcessVertices, CheckDepthStencilMatch, CheckDeviceMultiSampleType OK.\n"; });
 }
 
 // ---- PRES-01 / PRES-03 / DEV-06 / DEV-11: D3DPRESENT_PARAMETERS, swap chains, display mode ------
@@ -4332,6 +4377,60 @@ void Script_(Script& s, Env& env, bool gpu_ok) {
 
 } // namespace pvvs
 
+// ---- FMT-01: a 4x back buffer (D3DPRESENT_PARAMETERS.MultiSampleType) with its 4x auto
+// depth-stencil, a hard-edged triangle, StretchRect into a one-sample render target (the D3D9
+// resolve), GetRenderTargetData: inside white, outside black, the edge pixels in between.
+void BuildMsaaGpuScript(Script& s, Env& env) {
+    if (!macky::MetalBackend::SupportsSampleCount(macky::GpuTextureFormat::BGRA8, 4) || !macky::MetalBackend::SupportsDepthSampleCount(4)) return;
+    constexpr uint32_t kStretchRect = 34;
+    static uint32_t dev = 0, bb = 0, rt = 0, sys = 0, tri = 0;
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {64u, 64u, kFmtX8R8G8B8, 1u, 4u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u}; // MultiSampleType 4
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        tri = env.e.GuestAlloc(3u * 20u);
+        const struct { float x, y, z, rhw; uint32_t c; } v[3] = {
+            {2.3f, 1.7f, 0.5f, 1, 0xFFFFFFFFu}, {61.1f, 9.4f, 0.5f, 1, 0xFFFFFFFFu}, {9.9f, 62.6f, 0.5f, 1, 0xFFFFFFFFu}};
+        env.e.WriteGuestBytes(tri, v, sizeof(v));
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    s.ComOk(dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+    s.Host([&env] { bb = env.U32(env.out); assert(bb); });
+    s.ComOk(bb, kSurfGetDesc, [&env] { return std::vector<uint32_t>{env.out}; });
+    s.Host([&env] { assert(env.U32(env.out + 16u) == 4u); });
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtX8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { rt = env.U32(env.out); assert(rt); });
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 3u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(dev, kSetRenderState, [] { return std::vector<uint32_t>{22u, 1u}; });  // D3DRS_CULLMODE NONE
+    s.ComOk(dev, kSetRenderState, [] { return std::vector<uint32_t>{137u, 0u}; }); // D3DRS_LIGHTING FALSE
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x44u}; });            // XYZRHW | DIFFUSE
+    s.ComOk(dev, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, tri, 20u}; });
+    s.ComOk(dev, kEndScene, {});
+    s.ComOk(dev, kStretchRect, [] { return std::vector<uint32_t>{bb, 0u, rt, 0u, 0u}; }); // resolve
+    s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        auto px = [&env, pitch, bits](uint32_t x, uint32_t y) { uint32_t c = 0; env.e.ReadGuestBytes(bits + y * pitch + x * 4u, &c, 4); return c & 0xFFFFFFu; };
+        assert(px(20, 20) == 0xFFFFFFu && px(60, 60) == 0u && px(2, 60) == 0u);
+        uint32_t partial = 0;
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x) {
+                const uint32_t g = (px(x, y) >> 8) & 0xFFu;
+                if (g > 8u && g < 247u) ++partial;
+            }
+        if (partial < 20) std::cerr << "[test_d3d9_bridge] MSAA: only " << partial << " antialiased edge pixels\n";
+        assert(partial >= 20);
+        std::cout << "[test_d3d9_bridge] FMT-01: 4x back buffer resolved by StretchRect (" << partial << " edge pixels) OK.\n";
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -4389,6 +4488,7 @@ int main(int argc, char** argv) {
     pvvs::Script_(script, env, gpu_ok);
     if (gpu_ok) BuildCopyGpuScript(script, env);
     BuildStretchDepthQueryScript(script, env, gpu_ok);
+    if (gpu_ok) BuildMsaaGpuScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

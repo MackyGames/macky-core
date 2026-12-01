@@ -40,6 +40,7 @@ namespace macky {
 struct GpuDepthStencil {
     id<MTLTexture> texture = nil;
     uint32_t width = 0, height = 0;
+    uint32_t samples = 1;         // > 1: multisampled (D3DMULTISAMPLE_*), drawn only with such targets
     // Pending load-action clears (applied when the next pass that uses it begins).
     bool clear_depth = true, clear_stencil = true;
     double clear_z = 1.0;
@@ -52,6 +53,12 @@ struct GpuRenderTarget {
     uint64_t own_ds = 0;          // depth-stencil used when a draw / clear names none
     id<MTLBuffer> readback = nil; // colour then depth, CPU-visible (ReadRenderTarget)
     uint32_t width = 0, height = 0;
+    // Multisampled target (samples > 1): passes draw into msaa_color and resolve into `color` when
+    // they end (StoreAndMultisampleResolve); `color` is what everything else reads. msaa_stale:
+    // `color` was written outside a pass (WriteRenderTarget), the samples must be refreshed from it.
+    id<MTLTexture> msaa_color = nil;
+    uint32_t samples = 1;
+    bool msaa_stale = false;
     // Pending load-action clear (applied when the next pass on this target begins).
     bool clear_color = true;
     MTLClearColor clear_rgba = MTLClearColorMake(0, 0, 0, 1);
@@ -1197,8 +1204,8 @@ struct MetalBackend::Impl {
 
     // Clear pipeline for colour format `fmt` (built once per format; the colour-less one is used
     // for depth / stencil-only clears).
-    id<MTLRenderPipelineState> ClearPipeline(MTLPixelFormat fmt, bool writes_color) {
-        const uint32_t key = (static_cast<uint32_t>(fmt) << 1) | (writes_color ? 1u : 0u);
+    id<MTLRenderPipelineState> ClearPipeline(MTLPixelFormat fmt, bool writes_color, uint32_t samples = 1) {
+        const uint32_t key = (static_cast<uint32_t>(fmt) << 1) | (writes_color ? 1u : 0u) | (samples << 16);
         auto it = clear_pipelines.find(key);
         if (it != clear_pipelines.end()) return it->second;
         MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
@@ -1208,11 +1215,86 @@ struct MetalBackend::Impl {
         d.colorAttachments[0].writeMask = writes_color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
         d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
         d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        d.rasterSampleCount = samples;
         NSError* error = nil;
         id<MTLRenderPipelineState> p = [device newRenderPipelineStateWithDescriptor:d error:&error];
         if (!p) std::cerr << "[macky-core] clear pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
         clear_pipelines[key] = p;
         return p;
+    }
+
+    // ---- Multisampled targets: `color` written outside a pass (WriteRenderTarget) goes back into
+    // the samples with a full-target draw that reads it texel by texel (every sample of a pixel
+    // gets the pixel). Its own pass, without depth, ends with a plain store: `color` is sampled
+    // here, so it cannot be this pass's resolve target.
+    id<MTLFunction> msaa_load_vs = nil, msaa_load_fs = nil;
+    bool msaa_load_tried = false;
+    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> msaa_load_pipelines; // MTLPixelFormat | samples << 16
+
+    bool RefreshSamples(GpuRenderTarget& t) {
+        static constexpr const char* kMsaaLoadMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 macky_msaa_load_vertex(uint vid [[vertex_id]]) {
+    return float4((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? -3.0f : 1.0f, 0.0f, 1.0f);
+}
+fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {
+    return src.read(uint2(pos.xy));
+}
+)MSL";
+        if (!msaa_load_tried) {
+            msaa_load_tried = true;
+            NSError* error = nil;
+            id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:kMsaaLoadMsl] options:NewMslCompileOptions() error:&error];
+            msaa_load_vs = [lib newFunctionWithName:@"macky_msaa_load_vertex"];
+            msaa_load_fs = [lib newFunctionWithName:@"macky_msaa_load_fragment"];
+            if (!msaa_load_vs || !msaa_load_fs)
+                std::cerr << "[macky-core] MSAA load pipeline: " << (error ? error.localizedDescription.UTF8String : "no functions") << "\n";
+        }
+        if (!msaa_load_vs || !msaa_load_fs || !t.msaa_color) return false;
+        const uint32_t key = static_cast<uint32_t>(t.color.pixelFormat) | (t.samples << 16);
+        id<MTLRenderPipelineState> p = nil;
+        if (auto it = msaa_load_pipelines.find(key); it != msaa_load_pipelines.end()) {
+            p = it->second;
+        } else {
+            MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = msaa_load_vs;
+            pd.fragmentFunction = msaa_load_fs;
+            pd.colorAttachments[0].pixelFormat = t.color.pixelFormat;
+            pd.rasterSampleCount = t.samples;
+            NSError* error = nil;
+            p = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if (!p) std::cerr << "[macky-core] MSAA load pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+            msaa_load_pipelines[key] = p;
+        }
+        if (!p) return false;
+        EndOffscreenEncoder();
+        bool open = false;
+        MACKY_IF_M4(*this) {
+            MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
+            pass.colorAttachments[0].texture = t.msaa_color;
+            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the triangle covers it all
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            M4().render = M4RenderEncoder(pass);
+            open = M4().render != nil;
+        }
+        if (!use_metal4) {
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = t.msaa_color;
+            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            off_encoder = [OffscreenCommands() renderCommandEncoderWithDescriptor:pass];
+            open = off_encoder != nil;
+        }
+        if (!open) return false;
+        ResetEncShadow();
+        EncPipeline(p);
+        EncViewport((MTLViewport){0.0, 0.0, static_cast<double>(t.width), static_cast<double>(t.height), 0.0, 1.0});
+        EncFragmentTexture(t.color, 0);
+        EncDraw(MTLPrimitiveTypeTriangle, 0, 3);
+        EndOffscreenEncoder();
+        t.msaa_stale = false;
+        return true;
     }
 
     // Opens the offscreen command buffer if none is open (serial = cmd_serial).
@@ -1374,7 +1456,7 @@ struct MetalBackend::Impl {
         if (wait) WaitSerial(serial);
     }
 
-    uint64_t NewDepthStencil(uint32_t width, uint32_t height) {
+    uint64_t NewDepthStencil(uint32_t width, uint32_t height, uint32_t samples = 1) {
         if (!device || width == 0 || height == 0) return 0;
         MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                       width:width
@@ -1382,12 +1464,18 @@ struct MetalBackend::Impl {
                                                                                   mipmapped:NO];
         dd.usage = MTLTextureUsageRenderTarget;
         dd.storageMode = MTLStorageModePrivate;
+        if (samples > 1) {
+            if (![device supportsTextureSampleCount:samples]) return 0;
+            dd.textureType = MTLTextureType2DMultisample;
+            dd.sampleCount = samples;
+        }
         GpuDepthStencil ds;
         ds.texture = [device newTextureWithDescriptor:dd];
         if (!ds.texture) return 0;
         Track(ds.texture);
         ds.width = width;
         ds.height = height;
+        ds.samples = samples > 1 ? samples : 1u;
         const uint64_t handle = NewHandle();
         depth_stencils[handle] = ds;
         return handle;
@@ -1395,9 +1483,12 @@ struct MetalBackend::Impl {
 
     // Depth-stencil handle a pass on `rt` uses: `ds` (0 = the target's own). 0 = none usable
     // (unknown, or smaller than the target: D3D9 requires it at least as large).
+    // A depth-stencil with another sample count than the target cannot share a pass with it (D3D9
+    // requires them to match): the target's own is used instead.
     uint64_t PassDepthStencil(const GpuRenderTarget& rt, uint64_t ds) {
-        const uint64_t h = ds ? ds : rt.own_ds;
+        uint64_t h = ds ? ds : rt.own_ds;
         auto it = depth_stencils.find(h);
+        if (it != depth_stencils.end() && it->second.samples != rt.samples) it = depth_stencils.find(h = rt.own_ds);
         if (it == depth_stencils.end() || it->second.width < rt.width || it->second.height < rt.height) return 0;
         return h;
     }
@@ -1443,6 +1534,9 @@ struct MetalBackend::Impl {
         for (uint32_t i = 0; same && i < kGpuMaxRenderTargets; ++i) same = off_targets[i] == handles[i];
         if (same) return true;
         EndOffscreenEncoder();
+        for (GpuRenderTarget* t : rts) {
+            if (t && t->msaa_stale && !t->clear_color && !RefreshSamples(*t)) return false;
+        }
         MACKY_IF_M4(*this) {
             MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
             FillPass(pass, rts, rt, dst);
@@ -1466,6 +1560,12 @@ struct MetalBackend::Impl {
             ca.loadAction = rts[i]->clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
             ca.clearColor = rts[i]->clear_rgba;
             ca.storeAction = MTLStoreActionStore;
+            if (rts[i]->msaa_color) { // multisampled: draw the samples, resolve into `color` as the pass ends
+                ca.texture = rts[i]->msaa_color;
+                ca.resolveTexture = rts[i]->color;
+                ca.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                rts[i]->msaa_stale = false; // BeginPass refreshed them (or the clear replaces them)
+            }
             rts[i]->clear_color = false;
         }
         AttachDepthStencil(pass, dst);
@@ -2609,10 +2709,12 @@ void MetalBackend::DestroyBuffer(uint64_t handle) {
     impl_->last_use.erase(handle);
 }
 
-uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height, GpuTextureFormat format) {
+uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height, GpuTextureFormat format, uint32_t samples) {
     if (!impl_ || !impl_->device || width == 0 || height == 0) return 0;
     const MTLPixelFormat pf = ToMtlTargetFormat(format);
     if (pf == MTLPixelFormatInvalid) return 0;
+    if (samples <= 1) samples = 1;
+    else if (!SupportsSampleCount(format, samples) || ![impl_->device supportsTextureSampleCount:samples]) return 0;
     @autoreleasepool {
         MTLTextureDescriptor* cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
                                                                                       width:width
@@ -2628,7 +2730,18 @@ uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height, GpuTe
         if (!rt.color) return 0;
         impl_->Track(rt.color);
         rt.format = format;
-        rt.own_ds = impl_->NewDepthStencil(width, height);
+        if (samples > 1) {
+            MTLTextureDescriptor* md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:width height:height mipmapped:NO];
+            md.textureType = MTLTextureType2DMultisample;
+            md.sampleCount = samples;
+            md.usage = MTLTextureUsageRenderTarget;
+            md.storageMode = MTLStorageModePrivate;
+            rt.msaa_color = [impl_->device newTextureWithDescriptor:md];
+            if (!rt.msaa_color) return 0;
+            impl_->Track(rt.msaa_color);
+            rt.samples = samples;
+        }
+        rt.own_ds = impl_->NewDepthStencil(width, height, samples);
         if (!rt.own_ds) return 0;
         rt.width = width;
         rt.height = height;
@@ -2651,6 +2764,38 @@ uint64_t MetalBackend::CreateRenderTarget(uint32_t width, uint32_t height, GpuTe
     }
 }
 
+uint32_t MetalBackend::RenderTargetSamples(uint64_t handle) const {
+    if (!impl_) return 1;
+    auto it = impl_->targets.find(handle);
+    return it == impl_->targets.end() ? 1u : it->second.samples;
+}
+
+namespace {
+// The system default device, asked once (IDirect3D9 answers capability queries before a
+// MetalBackend exists).
+id<MTLDevice> CapsDevice() {
+    static id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    return dev;
+}
+} // namespace
+
+// Colour: every render-target format but R32F, whose MSAA resolve Metal does not promise on every
+// Apple GPU family (Metal feature set tables); 2 / 4 / 8 samples as the device reports them.
+bool MetalBackend::SupportsSampleCount(GpuTextureFormat format, uint32_t samples) {
+    if (samples <= 1) return true;
+    if (samples != 2 && samples != 4 && samples != 8) return false;
+    if (ToMtlTargetFormat(format) == MTLPixelFormatInvalid || format == GpuTextureFormat::R32F) return false;
+    id<MTLDevice> dev = CapsDevice();
+    return dev && [dev supportsTextureSampleCount:samples];
+}
+
+bool MetalBackend::SupportsDepthSampleCount(uint32_t samples) {
+    if (samples <= 1) return true;
+    if (samples != 2 && samples != 4 && samples != 8) return false;
+    id<MTLDevice> dev = CapsDevice();
+    return dev && [dev supportsTextureSampleCount:samples];
+}
+
 GpuTextureFormat MetalBackend::RenderTargetFormat(uint64_t handle) const {
     if (!impl_) return GpuTextureFormat::BGRA8;
     auto it = impl_->targets.find(handle);
@@ -2665,6 +2810,7 @@ void MetalBackend::DestroyRenderTarget(uint64_t handle) {
         Impl& m = *impl_;
         if (auto dit = m.depth_stencils.find(it->second.own_ds); dit != m.depth_stencils.end()) m.Retire(dit->second.texture);
         m.Retire(it->second.color);
+        m.Retire(it->second.msaa_color);
         m.Retire(it->second.readback);
         if (auto tit = m.textures.find(handle); tit != m.textures.end() && tit->second != it->second.color) m.Retire(tit->second, false);
         if (auto vit = m.srgb_views.find(handle); vit != m.srgb_views.end()) m.Retire(vit->second.view, false);
@@ -2677,10 +2823,10 @@ void MetalBackend::DestroyRenderTarget(uint64_t handle) {
     impl_->last_use.erase(handle);
 }
 
-uint64_t MetalBackend::CreateDepthStencil(uint32_t width, uint32_t height) {
-    if (!impl_) return 0;
+uint64_t MetalBackend::CreateDepthStencil(uint32_t width, uint32_t height, uint32_t samples) {
+    if (!impl_ || !SupportsDepthSampleCount(samples)) return 0;
     @autoreleasepool {
-        return impl_->NewDepthStencil(width, height);
+        return impl_->NewDepthStencil(width, height, samples);
     }
 }
 
@@ -2725,7 +2871,7 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
             if (flags & 4u) { ds.clear_stencil = true; ds.clear_s = sc; }
             return;
         }
-        id<MTLRenderPipelineState> clear = impl_->ClearPipeline(rt.color.pixelFormat, (flags & 1u) != 0);
+        id<MTLRenderPipelineState> clear = impl_->ClearPipeline(rt.color.pixelFormat, (flags & 1u) != 0, rt.samples);
         if (!clear) return;
         Impl& m = *impl_;
         if (!m.BeginPass(handle, dsh)) return;
@@ -2889,6 +3035,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     auto tit = impl_->targets.find(d.target);
     if (tit == impl_->targets.end()) return false;
     if (d.count == 0) return true;
+    // D3DRS_MULTISAMPLEMASK enabling none of the target's samples: D3D9 writes nothing.
+    if (tit->second.samples > 1 && (d.sample_mask & ((1u << tit->second.samples) - 1u)) == 0) return true;
     Impl& m = *impl_;
 
     // ---- Programmable stages (handles from CreateShader; a failed shader never gets one)
@@ -2933,7 +3081,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         if (!h) continue;
         auto it = m.targets.find(h);
         if (it == m.targets.end() || it->second.width != tit->second.width || it->second.height != tit->second.height) return false;
-        if (h == d.target) return false;
+        if (h == d.target || it->second.samples != tit->second.samples) return false; // D3D9: same multisample type
         rt_handles[i] = h;
         rts[i] = &it->second;
     }
@@ -3051,7 +3199,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             if (IsFloatTargetFormat(rts[i]->format) && (color_out & (1u << i))) float_rt_mask |= 1u << i;
         }
         key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
-        key.sample_count = 1;
+        key.sample_count = rts[0]->samples;
         key.reserved = (!psh && d.flat_shade && m.ff_fragment_flat_fn) ? 1u : 0u;
 
         // ---- Pipeline (cached by PipelineKey)
@@ -3602,7 +3750,8 @@ bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* dept
     @autoreleasepool {
         Impl& m = *impl_;
         const uint64_t dsh = m.PassDepthStencil(it->second, depth_stencil);
-        if (!dsh) depth = nullptr; // no usable depth-stencil (smaller than the target): colour only
+        // No usable depth-stencil (smaller than the target) or a multisampled one: colour only.
+        if (!dsh || m.depth_stencils[dsh].samples > 1) depth = nullptr;
         m.ResolvePending(handle);
         if (depth) m.ResolveDepthStencil(dsh);
         GpuRenderTarget& rt = m.targets[handle];
@@ -3695,7 +3844,8 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
         Impl& m = *impl_;
         GpuRenderTarget& rt = it->second;
         const uint64_t dsh = m.PassDepthStencil(rt, depth_stencil);
-        if (!dsh) depth = nullptr; // no usable depth-stencil (smaller than the target): colour only
+        // No usable depth-stencil (smaller than the target) or a multisampled one: colour only.
+        if (!dsh || m.depth_stencils[dsh].samples > 1) depth = nullptr;
         // The new contents replace any pending clear of the planes being written (a pending
         // stencil clear still applies: only depth is written here).
         rt.clear_color = false;
@@ -3716,6 +3866,7 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
             for (NSUInteger i = 0; i < w * h; ++i) ArgbToPixel(rt.format, argb[i], dst + i * bpp);
         }
         if (depth && !m.Transient(depth, plane, &dbuf, &doff)) return false;
+        if (rt.msaa_color) rt.msaa_stale = true; // the samples take `color` before the next pass loads them
         MACKY_IF_M4(m) {
             id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
             [copy copyFromBuffer:cbuf sourceOffset:coff sourceBytesPerRow:w * bpp sourceBytesPerImage:color_bytes sourceSize:MTLSizeMake(w, h, 1)
@@ -3783,7 +3934,8 @@ bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, ui
         GpuRenderTarget& d = m.targets[dst];
         // Same size and same pixel format: a plain copy (no filtering, as D3D9 does at 1:1).
         // Within one texture the regions may overlap: that goes through the draw below via a copy.
-        if (same_size && src_tex.pixelFormat == d.color.pixelFormat && src_tex != d.color) {
+        // A multisampled destination takes the draw: a copy would only reach its resolved image.
+        if (same_size && src_tex.pixelFormat == d.color.pixelFormat && src_tex != d.color && !d.msaa_color) {
             const MTLOrigin so = MTLOriginMake(static_cast<NSUInteger>(src_rect[0]), static_cast<NSUInteger>(src_rect[1]), 0);
             const MTLOrigin dor = MTLOriginMake(static_cast<NSUInteger>(dst_rect[0]), static_cast<NSUInteger>(dst_rect[1]), 0);
             const MTLSize size = MTLSizeMake(static_cast<NSUInteger>(cw), static_cast<NSUInteger>(ch), 1);
@@ -3819,7 +3971,7 @@ bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, ui
             m.stretch_samplers[1] = [m.device newSamplerStateWithDescriptor:sd];
         }
         if (!m.stretch_vs || !m.stretch_fs) return false;
-        const uint32_t pkey = static_cast<uint32_t>(d.color.pixelFormat);
+        const uint32_t pkey = static_cast<uint32_t>(d.color.pixelFormat) | (d.samples << 16);
         id<MTLRenderPipelineState> pipeline = nil;
         if (auto pit = m.stretch_pipelines.find(pkey); pit != m.stretch_pipelines.end()) {
             pipeline = pit->second;
@@ -3828,6 +3980,7 @@ bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, ui
             pd.vertexFunction = m.stretch_vs;
             pd.fragmentFunction = m.stretch_fs;
             pd.colorAttachments[0].pixelFormat = d.color.pixelFormat;
+            pd.rasterSampleCount = d.samples;
             pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; // passes carry the target's depth-stencil
             pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             NSError* error = nil;

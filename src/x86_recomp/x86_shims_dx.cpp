@@ -1364,14 +1364,21 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
             !e.Pop32(cpu, sfmt) || !e.Pop32(cpu, windowed) || !e.Pop32(cpu, ms) || !e.Pop32(cpu, pqual)) {
             return false;
         }
-        (void)self; (void)sfmt; (void)windowed;
-        if (adapter == 0 && dev_type == 1u && ms == 0u) {
-            if (pqual) e.WriteGuestU32(pqual, 1u);
+        (void)self; (void)windowed;
+        // FMT-01: what MetalBackend renders (D3d9SampleCount): 2 / 4 / 8 samples as the GPU's
+        // supportsTextureSampleCount reports them, per colour / depth format, one quality level each;
+        // NONMASKABLE one level per supported count. INVALIDCALL: no such adapter or type (MSDN; DXVK
+        // d3d9_adapter.cpp CheckDeviceMultiSampleType).
+        uint32_t levels = 0;
+        if (adapter != 0 || ms > 16u) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+        } else if (dev_type == 1u && D3d9SampleCount(sfmt, ms, 0u, &levels)) {
             cpu.regs[0] = static_cast<uint32_t>(D3D_OK);
         } else {
-            if (pqual) e.WriteGuestU32(pqual, 0u);
+            levels = 0;
             cpu.regs[0] = kD3dErrNotAvailable;
         }
+        if (pqual) e.WriteGuestU32(pqual, levels);
         return true;
     };
     // 12: CheckDepthStencilMatch(this, Adapter, DevType, AdapterFmt, RTFmt, DSFmt)

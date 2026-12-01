@@ -30,4 +30,13 @@ struct GuestD3d9DeviceInit {
  */
 uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceInit& init);
 
+/**
+ * FMT-01: Metal sample count of a surface of D3DFORMAT `d3dfmt` (0 = the implicit back buffer,
+ * X8R8G8B8) with D3DMULTISAMPLE_TYPE `type` and quality `quality`; 0 = not supported. NONE is 1.
+ * Types 2 / 4 / 8 are that many samples with one quality level; NONMASKABLE (1) offers one quality
+ * level per supported count, lowest first (quality 0 = 2 samples). `quality_levels` (optional)
+ * gets the levels of `type` (0 when unsupported): what CheckDeviceMultiSampleType reports.
+ */
+uint32_t D3d9SampleCount(uint32_t d3dfmt, uint32_t type, uint32_t quality, uint32_t* quality_levels = nullptr);
+
 } // namespace macky

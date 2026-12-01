@@ -262,6 +262,10 @@ struct GpuDrawDesc {
     bool srgb_write = false;
     // D3DRS_SHADEMODE = D3DSHADE_FLAT: fixed-function colours come from the first vertex of each triangle.
     bool flat_shade = false;
+    // D3DRS_MULTISAMPLEMASK on a multisampled target (bit i = sample i). Metal has no fixed-function
+    // sample mask: a mask that enables none of the target's samples drops the draw (nothing written,
+    // as in D3D9); any other mask draws every sample.
+    uint32_t sample_mask = 0xFFFFFFFFu;
 
     // ---- Instancing (SetStreamSourceFreq): D3DSTREAMSOURCE_INDEXEDDATA | n on the geometry
     // stream -> n instances of an indexed draw; per-instance streams carry instance_step_rate.
@@ -408,13 +412,29 @@ public:
     // RGB10A2) with its own Depth32Float_Stencil8 depth-stencil, cleared to opaque black / depth 1
     // / stencil 0. The handle is also a texture handle (sampling the colour, e.g. for
     // render-to-texture; missing channels of R16F / RG16F / R32F sample as 1, as in D3D9).
-    uint64_t CreateRenderTarget(uint32_t width, uint32_t height, GpuTextureFormat format = GpuTextureFormat::BGRA8);
+    //
+    // Multisampled (samples 2 / 4 / 8, D3DMULTISAMPLE_*): draws go to a hidden sampleCount-N colour
+    // texture (and an N-sample own depth-stencil) and every pass ends with StoreAndMultisampleResolve
+    // into the one-sample colour texture behind the handle. So readback, StretchRenderTarget (the
+    // D3D9 resolve), present and sampling all see the resolved image; CPU writes (WriteRenderTarget)
+    // are copied back into the samples before the next pass that loads them. Draws need a
+    // depth-stencil with the same sample count (a mismatched one is replaced by the target's own).
+    uint64_t CreateRenderTarget(uint32_t width, uint32_t height, GpuTextureFormat format = GpuTextureFormat::BGRA8,
+                                uint32_t samples = 1);
+    uint32_t RenderTargetSamples(uint64_t handle) const; // 1 for unknown handles
+    // Whether a render target of `format` (resp. the Depth32Float_Stencil8 depth-stencil) can have
+    // `samples` samples on the system default Metal device, resolve included (static: answers
+    // IDirect3D9::CheckDeviceMultiSampleType before any device exists). 1 is always true.
+    static bool SupportsSampleCount(GpuTextureFormat format, uint32_t samples);
+    static bool SupportsDepthSampleCount(uint32_t samples);
     GpuTextureFormat RenderTargetFormat(uint64_t handle) const; // BGRA8 for unknown handles
     void DestroyRenderTarget(uint64_t handle);
     // Standalone Depth32Float_Stencil8 surface (D3D9 depth-stencil surface), cleared to depth 1 /
     // stencil 0. Draws and clears that name it share it between render targets; it must be at
     // least as large as the target it is used with.
-    uint64_t CreateDepthStencil(uint32_t width, uint32_t height);
+    // `samples` > 1: multisampled (draw it only with targets of the same sample count; its depth
+    // is not read back or written from the CPU, as D3D9 cannot lock it either).
+    uint64_t CreateDepthStencil(uint32_t width, uint32_t height, uint32_t samples = 1);
     void DestroyDepthStencil(uint64_t handle);
     // D3D9 Clear: flags D3DCLEAR_TARGET (1) / ZBUFFER (2) / STENCIL (4); rects (left, top,
     // right, bottom) in pixels, none = whole target. Colour is 0xAARRGGBB; depth and stencil go
