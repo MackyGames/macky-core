@@ -15,6 +15,7 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <set>
 #include <vector>
 #include <ctime>
 
@@ -1625,7 +1626,7 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    X64RunResult r = ex.RunFromEntry(13091600); // FileTimeToSystemTime was dispatched at step 13091333
+    X64RunResult r = ex.RunFromEntry(13093122); // FileTimeToSystemTime was dispatched at step 13092855
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -1647,6 +1648,338 @@ void TestAomClockFlag() {
     }
     std::cout << "[x64_hybrid] AoMRT_s.exe athens.dat clock check keeps its flag with the host clock OK" << std::endl;
 }
+
+// ---- randomness family (x64_random.cpp), through the synthetic export tables + CallGuest ----
+namespace rnd {
+
+constexpr uint64_t kRegion = 0x100000, kRegionSize = 0x40000; // scratch: 256 KiB
+constexpr uint64_t kBuf = kRegion, kBuf2 = kRegion + 0x20000, kSmall = kRegion + 0x3F000;
+constexpr uint32_t kOk = 0, kInvalidHandle = 0xC0000008u, kInvalidParam = 0xC000000Du, kNotFound = 0xC0000225u;
+constexpr uint32_t kNteBadUid = 0x80090001u, kNteBadFlags = 0x80090009u, kNteBadProvider = 0x80090013u,
+                   kNteBadProvType = 0x80090014u, kNteBadKeyset = 0x80090016u, kNtePerm = 0x80090010u;
+constexpr uint32_t kBcryptSystemRng = 0x2, kBcryptEntropyInBuffer = 0x1, kVerifyContext = 0xF0000000u;
+
+struct Env {
+    X64HybridExecutor ex;
+    uint64_t advapi = 0, cryptbase = 0, bcrypt = 0, primitives = 0, ucrt = 0;
+    explicit Env(std::optional<uint64_t> seed) {
+        Code c;
+        c.Emit({0xC3});
+        Setup(ex, c);
+        assert(ex.MapRegion(kRegion, kRegionSize, "random scratch"));
+        macky::X64CrtShimConfig cfg;
+        cfg.random_seed = seed;
+        macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+        for (const char* dll : {"advapi32.dll", "cryptbase.dll", "bcrypt.dll", "bcryptprimitives.dll"}) assert(ex.AddLoaderModule(dll));
+        ex.AddLoaderExport("ucrtbase.dll", "_errno"); // not in the family: only here to read errno
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flush the loader tables
+        advapi = ex.LoaderModuleBase("advapi32.dll");
+        cryptbase = ex.LoaderModuleBase("cryptbase.dll");
+        bcrypt = ex.LoaderModuleBase("bcrypt.dll");
+        primitives = ex.LoaderModuleBase("bcryptprimitives.dll");
+        ucrt = ex.LoaderModuleBase("ucrtbase.dll");
+        assert(advapi && cryptbase && bcrypt && primitives && ucrt);
+    }
+    uint64_t Call(uint64_t module, const char* name, std::initializer_list<uint64_t> a) {
+        const uint64_t f = FindExport(ex, module, name);
+        assert(f != 0);
+        return ex.CallGuest(f, a);
+    }
+    uint32_t Err() { uint32_t v = 0; assert(ex.ReadU32(X64HybridExecutor::kTebVa + 0x68, v)); return v; }
+    void ClearErr() { assert(ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0)); }
+    std::vector<uint8_t> Get(uint64_t va, size_t n) { std::vector<uint8_t> v(n); assert(ex.ReadMem(va, v.data(), n)); return v; }
+    void Fill(uint64_t va, size_t n, uint8_t b) { std::vector<uint8_t> v(n, b); assert(ex.WriteMem(va, v.data(), n)); }
+    void PutW(uint64_t va, const char16_t* s) { assert(ex.WriteMem(va, s, 2 * (std::char_traits<char16_t>::length(s) + 1))); }
+    void PutA(uint64_t va, const char* s) { assert(ex.WriteMem(va, s, std::strlen(s) + 1)); }
+    uint64_t GetU64(uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; }
+    uint32_t GetU32(uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; }
+    uint32_t Bcrypt(const char* name, std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(Call(bcrypt, name, a)); }
+    // HCRYPTPROV through CryptAcquireContextW(PROV_RSA_AES, VERIFYCONTEXT).
+    uint64_t Provider() {
+        assert(Call(advapi, "CryptAcquireContextW", {kSmall, 0, 0, 24, kVerifyContext}) == 1);
+        return GetU64(kSmall);
+    }
+    // BCRYPT_ALG_HANDLE for L"RNG".
+    uint64_t RngHandle() {
+        PutW(kSmall + 0x40, u"RNG");
+        assert(Bcrypt("BCryptOpenAlgorithmProvider", {kSmall, kSmall + 0x40, 0, 0}) == kOk);
+        return GetU64(kSmall);
+    }
+};
+
+// SplitMix64 as the test's own oracle (independent of x64_random.cpp): little-endian byte stream.
+struct Oracle {
+    uint64_t s;
+    explicit Oracle(uint64_t seed) : s(seed) {}
+    std::vector<uint8_t> Bytes(size_t n) {
+        std::vector<uint8_t> out;
+        while (out.size() < n) {
+            uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            z ^= z >> 31;
+            for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(z >> (8 * i)));
+        }
+        out.resize(n);
+        return out;
+    }
+};
+
+bool AllZero(const std::vector<uint8_t>& v) { return std::all_of(v.begin(), v.end(), [](uint8_t b) { return b == 0; }); }
+
+// Every API of the family once, in a fixed order; returns the concatenated bytes.
+std::vector<uint8_t> Sequence(Env& e) {
+    std::vector<uint8_t> all;
+    auto take = [&](uint64_t va, size_t n) { auto b = e.Get(va, n); all.insert(all.end(), b.begin(), b.end()); };
+    assert(e.Call(e.advapi, "SystemFunction036", {kBuf, 32}) == 1);
+    take(kBuf, 32);
+    assert(e.Call(e.cryptbase, "SystemFunction036", {kBuf, 5}) == 1);
+    take(kBuf, 5);
+    assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, kBcryptSystemRng}) == kOk);
+    take(kBuf, 16);
+    assert(e.Call(e.primitives, "ProcessPrng", {kBuf, 9}) == 1);
+    take(kBuf, 9);
+    const uint64_t prov = e.Provider();
+    assert(e.Call(e.advapi, "CryptGenRandom", {prov, 12, kBuf}) == 1);
+    take(kBuf, 12);
+    assert(e.Call(e.advapi, "CryptReleaseContext", {prov, 0}) == 1);
+    assert(e.Call(e.ucrt, "rand_s", {kBuf}) == 0);
+    take(kBuf, 4);
+    const uint64_t h = e.RngHandle();
+    assert(e.Bcrypt("BCryptGenRandom", {h, kBuf, 7, 0}) == kOk);
+    take(kBuf, 7);
+    assert(e.Bcrypt("BCryptCloseAlgorithmProvider", {h, 0}) == kOk);
+    return all;
+}
+
+void TestRandomFamily() {
+    // ---- deterministic mode: one stream, call order, seed decides ----
+    {
+        Env a(0x1234), b(0x1234), c(0x1235);
+        const auto sa = Sequence(a), sb = Sequence(b), sc = Sequence(c);
+        assert(sa.size() == 32 + 5 + 16 + 9 + 12 + 4 + 7);
+        assert(sa == sb);                // same seed, same call sequence
+        assert(sa != sc);                // another seed
+        assert(sa == Oracle(0x1234).Bytes(sa.size())); // the documented stream: SplitMix64, little-endian bytes
+        assert(!AllZero(sa));
+        // The bytes depend on how much was asked before, not on which API or chunking asked.
+        Env w(77), p(77);
+        assert(w.Call(w.advapi, "SystemFunction036", {kBuf, 64}) == 1);
+        assert(p.Call(p.advapi, "SystemFunction036", {kBuf, 24}) == 1);
+        assert(p.Bcrypt("BCryptGenRandom", {0, kBuf2, 40, kBcryptSystemRng}) == kOk);
+        auto whole = w.Get(kBuf, 64), part = p.Get(kBuf, 24), rest = p.Get(kBuf2, 40);
+        part.insert(part.end(), rest.begin(), rest.end());
+        assert(whole == part);
+        // rand_s: the next 4 bytes of the stream, as a little-endian unsigned.
+        Env r(5);
+        assert(r.Call(r.ucrt, "rand_s", {kSmall}) == 0);
+        const auto o = Oracle(5).Bytes(4);
+        assert(r.GetU32(kSmall) == (o[0] | o[1] << 8 | o[2] << 16 | static_cast<uint32_t>(o[3]) << 24));
+        // Seed 0 is a valid seed (not "unseeded"): reproducible too.
+        Env z1(0), z2(0);
+        assert(Sequence(z1) == Sequence(z2));
+    }
+
+    // ---- real mode: fills big buffers, does not fail, runs differ ----
+    {
+        Env e(std::nullopt), f(std::nullopt);
+        constexpr size_t k64k = 0x10000;
+        e.Fill(kBuf, k64k, 0);
+        assert(e.Call(e.advapi, "SystemFunction036", {kBuf, k64k}) == 1);
+        const auto x = e.Get(kBuf, k64k);
+        assert(!AllZero(x));
+        e.Fill(kBuf, k64k, 0);
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, k64k, kBcryptSystemRng}) == kOk);
+        assert(!AllZero(e.Get(kBuf, k64k)) && e.Get(kBuf, k64k) != x);
+        e.Fill(kBuf, k64k, 0);
+        assert(e.Call(e.primitives, "ProcessPrng", {kBuf, k64k}) == 1);
+        assert(!AllZero(e.Get(kBuf, k64k)));
+        e.Fill(kBuf, k64k, 0);
+        const uint64_t prov = e.Provider();
+        assert(e.Call(e.advapi, "CryptGenRandom", {prov, k64k, kBuf}) == 1);
+        assert(!AllZero(e.Get(kBuf, k64k)));
+        assert(e.Call(e.ucrt, "rand_s", {kSmall}) == 0);
+        // Two real executors do not share a stream (16 random bytes colliding: 2^-128).
+        f.Fill(kBuf, 16, 0);
+        e.Fill(kBuf, 16, 0);
+        assert(e.Call(e.advapi, "SystemFunction036", {kBuf, 16}) == 1 && f.Call(f.advapi, "SystemFunction036", {kBuf, 16}) == 1);
+        assert(e.Get(kBuf, 16) != f.Get(kBuf, 16));
+    }
+
+    for (std::optional<uint64_t> seed : {std::optional<uint64_t>(9), std::optional<uint64_t>()}) {
+        Env e(seed);
+        // ---- zero length: success, nothing written, no stream consumed (deterministic mode) ----
+        e.Fill(kBuf, 16, 0xAB);
+        assert(e.Call(e.advapi, "SystemFunction036", {kBuf, 0}) == 1);
+        assert(e.Call(e.advapi, "SystemFunction036", {0, 0}) == 1); // NULL + 0 touches nothing
+        assert(e.Call(e.primitives, "ProcessPrng", {kBuf, 0}) == 1);
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 0, kBcryptSystemRng}) == kOk);
+        const uint64_t prov = e.Provider();
+        assert(e.Call(e.advapi, "CryptGenRandom", {prov, 0, kBuf}) == 1);
+        assert(e.Get(kBuf, 16) == std::vector<uint8_t>(16, 0xAB));
+        // BOOLEAN / BOOL results are 1 exactly; only the requested bytes change.
+        assert(e.Call(e.advapi, "SystemFunction036", {kBuf + 1, 14}) == 1);
+        assert(e.Get(kBuf, 1)[0] == 0xAB && e.Get(kBuf + 15, 1)[0] == 0xAB);
+        // ULONG length: the upper half of RDX is ignored (a 64-bit garbage length would otherwise not fit).
+        assert(e.Call(e.advapi, "SystemFunction036", {kBuf, 0xDEAD000000000008ull}) == 1);
+        // A buffer that ends in unmapped memory is an access violation: the call fails as a shim (no partial result is promised).
+        {
+            Env f(seed);
+            assert(f.ex.CallGuest(FindExport(f.ex, f.advapi, "SystemFunction036"), {kRegion + kRegionSize - 4, 8}) == 0);
+            assert(f.ex.GuestCallFailed());
+        }
+
+        // ---- BCryptGenRandom: flags and handles ----
+        e.Fill(kBuf, 16, 0xCD);
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, 0}) == kInvalidParam);              // NULL handle, no flag
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, kBcryptEntropyInBuffer}) == kInvalidParam);
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, kBcryptSystemRng | kBcryptEntropyInBuffer}) == kInvalidParam);
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, 0x4}) == kInvalidParam);            // unknown flag
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, kBcryptSystemRng | 0x8}) == kInvalidParam);
+        assert(e.Bcrypt("BCryptGenRandom", {0, 0, 16, kBcryptSystemRng}) == kInvalidParam);  // NULL buffer
+        assert(e.Bcrypt("BCryptGenRandom", {0xBAD0, kBuf, 16, 0}) == kInvalidHandle);        // not an open handle
+        assert(e.Get(kBuf, 16) == std::vector<uint8_t>(16, 0xCD));                           // nothing written on errors
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, kBcryptSystemRng}) == kOk);
+        // The flag has to travel in the 32-bit dwFlags: junk in the upper half of R9 is ignored, as for a ULONG.
+        assert(e.Bcrypt("BCryptGenRandom", {0, kBuf, 16, 0xFFFFFFFF00000002ull}) == kOk);
+
+        // ---- BCryptOpenAlgorithmProvider / Close: "RNG" only ----
+        e.PutW(kSmall + 0x40, u"rng"); // algorithm ids compare case-insensitively
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {kSmall, kSmall + 0x40, 0, 0}) == kOk);
+        const uint64_t h = e.GetU64(kSmall);
+        assert(h != 0 && (h & 0xF) == 0);
+        assert(e.Bcrypt("BCryptGenRandom", {h, kBuf, 16, 0}) == kOk);                         // handle, flags 0
+        assert(e.Bcrypt("BCryptGenRandom", {h, kBuf, 16, kBcryptEntropyInBuffer}) == kOk);    // entropy-in-buffer needs a handle
+        assert(e.Bcrypt("BCryptGenRandom", {h, kBuf, 16, kBcryptSystemRng}) == kInvalidParam); // flag 2 needs a NULL handle
+        e.PutW(kSmall + 0x80, u"RNG");
+        e.PutW(kSmall + 0xC0, u"Microsoft Primitive Provider");
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {kSmall + 8, kSmall + 0x80, kSmall + 0xC0, 0}) == kOk);
+        const uint64_t h2 = e.GetU64(kSmall + 8);
+        assert(h2 != h);                                                                      // handles are distinct
+        e.PutW(kSmall + 0xC0, u"Some Other Provider");
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {kSmall + 16, kSmall + 0x80, kSmall + 0xC0, 0}) == kNotFound);
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {0, kSmall + 0x80, 0, 0}) == kInvalidParam);        // NULL out
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {kSmall + 16, 0, 0, 0}) == kInvalidParam);          // NULL id
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {kSmall + 16, kSmall + 0x80, 0, 0x8}) == kInvalidParam); // HMAC flag
+        e.PutW(kSmall + 0x100, u"NoSuchAlgorithm");
+        assert(e.Bcrypt("BCryptOpenAlgorithmProvider", {kSmall + 16, kSmall + 0x100, 0, 0}) == kNotFound);
+        assert(e.Bcrypt("BCryptCloseAlgorithmProvider", {h, 1}) == kInvalidParam);            // flags must be 0 (still open)
+        assert(e.Bcrypt("BCryptCloseAlgorithmProvider", {h, 0}) == kOk);
+        assert(e.Bcrypt("BCryptCloseAlgorithmProvider", {h, 0}) == kInvalidHandle);           // double close
+        assert(e.Bcrypt("BCryptGenRandom", {h, kBuf, 16, 0}) == kInvalidHandle);              // closed handle
+        assert(e.Bcrypt("BCryptGenRandom", {h2, kBuf, 16, 0}) == kOk);                        // the other one lives on
+        assert(e.Bcrypt("BCryptCloseAlgorithmProvider", {0, 0}) == kInvalidHandle);
+        // A real crypto algorithm is out of scope here: the run stops (ShimFailed), it is not answered with a made-up handle.
+        {
+            Env f(seed);
+            f.PutW(kSmall + 0x100, u"SHA256");
+            assert(f.ex.CallGuest(FindExport(f.ex, f.bcrypt, "BCryptOpenAlgorithmProvider"), {kSmall + 16, kSmall + 0x100, 0, 0}) == 0);
+            assert(f.ex.GuestCallFailed());
+        }
+    }
+}
+
+void TestRandomCryptoApi() {
+    for (std::optional<uint64_t> seed : {std::optional<uint64_t>(3), std::optional<uint64_t>()}) {
+        Env e(seed);
+        const uint64_t out = kSmall;
+        // ---- CryptAcquireContextW / A: success ----
+        e.ClearErr();
+        for (uint32_t type : {1u, 24u}) {
+            e.Fill(out, 8, 0);
+            assert(e.Call(e.advapi, "CryptAcquireContextW", {out, 0, 0, type, kVerifyContext}) == 1);
+            assert(e.GetU64(out) != 0);
+            assert(e.Call(e.advapi, "CryptAcquireContextA", {out + 8, 0, 0, type, kVerifyContext | 0x40}) == 1); // + CRYPT_SILENT
+            assert(e.GetU64(out + 8) != 0 && e.GetU64(out + 8) != e.GetU64(out));
+        }
+        e.PutA(kSmall + 0x100, "Microsoft Enhanced RSA and AES Cryptographic Provider");
+        assert(e.Call(e.advapi, "CryptAcquireContextA", {out, 0, kSmall + 0x100, 24, kVerifyContext}) == 1);
+        e.PutW(kSmall + 0x200, u"Microsoft Base Cryptographic Provider v1.0");
+        assert(e.Call(e.advapi, "CryptAcquireContextW", {out, 0, kSmall + 0x200, 1, kVerifyContext}) == 1);
+        assert(e.Err() == 0); // success leaves the last error alone
+
+        // ---- errors (FALSE + last error; *phProv zeroed) ----
+        auto fails = [&](const char* fn, std::initializer_list<uint64_t> a, uint32_t err) {
+            e.ClearErr();
+            assert(e.Call(e.advapi, fn, a) == 0);
+            assert(e.Err() == err);
+        };
+        e.Fill(out, 8, 0xFF);
+        fails("CryptAcquireContextW", {0, 0, 0, 24, kVerifyContext}, 87);                       // NULL phProv: ERROR_INVALID_PARAMETER
+        e.Fill(out, 8, 0xFF);
+        fails("CryptAcquireContextW", {out, 0, 0, 7, kVerifyContext}, kNteBadProvType);         // unsupported type
+        assert(e.GetU64(out) == 0);
+        fails("CryptAcquireContextW", {out, 0, 0, 0, kVerifyContext}, kNteBadProvType);
+        fails("CryptAcquireContextW", {out, 0, 0, 24, kVerifyContext | 0x8}, kNteBadFlags);     // VERIFYCONTEXT + NEWKEYSET
+        e.PutW(kSmall + 0x300, u"MyContainer");
+        fails("CryptAcquireContextW", {out, kSmall + 0x300, 0, 24, kVerifyContext}, kNteBadFlags); // container with VERIFYCONTEXT
+        fails("CryptAcquireContextW", {out, 0, kSmall + 0x300, 24, kVerifyContext}, kNteBadProvider); // unknown provider name
+        fails("CryptAcquireContextA", {out, 0, kSmall + 0x100 + 4, 24, kVerifyContext}, kNteBadProvider);
+        fails("CryptAcquireContextW", {out, 0, 0, 24, 0}, kNteBadKeyset);                        // default container: no key store
+        fails("CryptAcquireContextW", {out, kSmall + 0x300, 0, 24, 0}, kNteBadKeyset);
+        fails("CryptAcquireContextW", {out, kSmall + 0x300, 0, 24, 0x8}, kNtePerm);              // CRYPT_NEWKEYSET
+        fails("CryptAcquireContextW", {out, kSmall + 0x300, 0, 24, 0x10}, kNtePerm);             // CRYPT_DELETEKEYSET
+
+        // ---- CryptGenRandom / CryptReleaseContext ----
+        const uint64_t prov = e.Provider();
+        e.Fill(kBuf, 32, 0);
+        assert(e.Call(e.advapi, "CryptGenRandom", {prov, 32, kBuf}) == 1);
+        assert(!AllZero(e.Get(kBuf, 32)));
+        fails("CryptGenRandom", {0xBAD0, 8, kBuf}, kNteBadUid);                                  // not a provider
+        fails("CryptGenRandom", {0, 8, kBuf}, kNteBadUid);
+        fails("CryptReleaseContext", {prov, 5}, kNteBadFlags);                                   // flags must be 0, still open
+        assert(e.Call(e.advapi, "CryptGenRandom", {prov, 8, kBuf}) == 1);
+        e.ClearErr();
+        assert(e.Call(e.advapi, "CryptReleaseContext", {prov, 0}) == 1);
+        assert(e.Err() == 0);
+        fails("CryptGenRandom", {prov, 8, kBuf}, kNteBadUid);                                    // released
+        fails("CryptReleaseContext", {prov, 0}, kNteBadUid);                                     // double release
+        fails("CryptReleaseContext", {0, 0}, kNteBadUid);
+
+        // ---- rand_s: errno_t, *out written; NULL -> EINVAL in both the result and errno ----
+        const uint64_t errno_p = e.Call(e.ucrt, "_errno", {});
+        assert(errno_p != 0 && e.ex.WriteU32(errno_p, 0));
+        e.Fill(out, 4, 0xFF);
+        assert(e.Call(e.ucrt, "rand_s", {out}) == 0 && e.GetU32(errno_p) == 0);
+        std::set<uint32_t> distinct;
+        for (int i = 0; i < 8; ++i) {
+            assert(e.Call(e.ucrt, "rand_s", {out}) == 0);
+            distinct.insert(e.GetU32(out));
+        }
+        assert(distinct.size() > 1);
+        assert(e.Call(e.ucrt, "rand_s", {0}) == 22 && e.GetU32(errno_p) == 22);
+
+        // ---- the synthetic export tables list the family (guests may resolve by name hash) ----
+        for (const auto& [mod, fn] : std::initializer_list<std::pair<uint64_t, const char*>>{
+                 {e.advapi, "SystemFunction036"}, {e.advapi, "CryptAcquireContextA"}, {e.advapi, "CryptAcquireContextW"},
+                 {e.advapi, "CryptGenRandom"}, {e.advapi, "CryptReleaseContext"}, {e.cryptbase, "SystemFunction036"},
+                 {e.bcrypt, "BCryptGenRandom"}, {e.bcrypt, "BCryptOpenAlgorithmProvider"},
+                 {e.bcrypt, "BCryptCloseAlgorithmProvider"}, {e.primitives, "ProcessPrng"}, {e.ucrt, "rand_s"}}) {
+            assert(FindExport(e.ex, mod, fn) != 0);
+        }
+    }
+    std::cout << "[x64_hybrid] randomness family (RtlGenRandom, BCryptGenRandom, CryptGenRandom, ProcessPrng, rand_s: seed, errors, zero length, 64 KiB) OK" << std::endl;
+}
+
+// VirtualAlloc(NULL) after a guest reservation at a fixed address outside the arena (AoMRT_s.exe probes
+// 0x147147000 first): the first-fit cursor must not drop below the arena, or the next section view
+// lands on a range with no memory behind it.
+void TestVirtualAllocAfterFixedReservation() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    assert(ex.VirtualAlloc(0x147147000ull, 0x1001000, 0x3000, 0x40) != 0);
+    const uint64_t a = ex.VirtualAlloc(0, 0x5e597b, 0x3000, 0x02);
+    assert(a >= X64HybridExecutor::kVirtualBase && a < X64HybridExecutor::kVirtualBase + X64HybridExecutor::kVirtualSize);
+    uint8_t probe[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    assert(ex.WriteMem(a + 0x5e5973, probe, 8) && ex.WriteMem(a, probe, 8)); // last bytes of the view
+    const uint64_t b = ex.VirtualAlloc(0, 0x1000, 0x3000, 0x04);
+    assert(b >= a + 0x5e6000);
+    std::cout << "[x64_hybrid] VirtualAlloc(NULL) after a fixed reservation outside the arena OK" << std::endl;
+}
+
+} // namespace rnd
 
 // Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Entry 0x1436f9e70 calls
 // __security_init_cookie (0x1436fab38), which reads GetSystemTimeAsFileTime, GetCurrentThreadId,
@@ -1694,10 +2027,19 @@ void TestAomClockFlag() {
 //    needs the guest's "now" to be after the file's mtime, so the clock starts at the host's wall
 //    clock (TestAomClockFlag checks the flag survives, and that it is cleared with the old fixed
 //    2026-01-01 origin). Then 0x14389e97c maps the view of the section (NtMapViewOfSection).
-//  - Stop: advapi32!SystemFunction036 (RtlGenRandom, no shim), called from 0x143923601 and
-//    returning to 0x14390576e, inside the guest call of _initterm that runs initializer #15
-//    (0x143709580); the last imports before it are NtMapViewOfSection, memset, RtlAllocateHeap,
-//    InitializeCriticalSection, EnterCriticalSection, GetSystemInfo. 13,092,908 steps.
+//  - advapi32!SystemFunction036 (RtlGenRandom, imported by name, x64_random.cpp) is called from 0x143923601
+//    (returns to 0x14390576e) three times: 16 bytes into .data (0x1453e4838), 32 + 32 on the stack. The step count
+//    does not depend on the bytes (seeds 1, 2, 3 and the test's give the same stop), but the test seeds the
+//    stream (cfg.random_seed) so any future dependence is reproducible. After it the guest scans the view of
+//    athens.dat backwards (0x1438b7d2c) for a trailer, then keeps running initializers (RtlAllocateHeap,
+//    memcpy, strncmp loops) for ~260 M steps (about 70 s). VirtualAlloc(NULL) used to place that view below the
+//    arena, over unmapped memory, once the guest had reserved 0x147147000 (fixed: TestVirtualAllocAfterFixedReservation).
+//  - Stop (272,915,949 steps): UnsupportedInstruction at 0x143778d44, reached by the direct CALL at
+//    0x14376bf5c. The function body there is still encrypted (d5 08 5a 2c a4 95 ...; the plain code ends at
+//    0x143778d3c). The last syscalls were NtProtectVirtualMemory (0x1438b7aaa) and NtFlushInstructionCache
+//    (0x1438b7b1d), then 0x14389cf29 -> 0x14376bf4f. Not a missing import: the encrypted function is probably
+//    meant to fault (#UD) and be decrypted by a vectored exception handler (exception delivery,
+//    KiUserExceptionDispatcher / Wow64PrepareForException hook 0x143896b99).
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -1721,6 +2063,7 @@ void TestAomRetoldPrologue() {
     macky::X64CrtShimConfig cfg;
     cfg.module_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold\\AoMRT_s.exe";
     cfg.stats = &stats;
+    cfg.random_seed = 0x4D41434B59ull; // reproducible RtlGenRandom / BCryptGenRandom bytes (exact step counts below)
     cfg.path_map.emplace_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold",
                               std::filesystem::path(path).parent_path().string());
     cfg.trace_files = std::getenv("MACKY_X64_TRACE_FILES") != nullptr;
@@ -1743,7 +2086,7 @@ void TestAomRetoldPrologue() {
         assert(t.reason == X64StopReason::Returned);
     }
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
-    X64RunResult r = ex.RunFromEntry(50000000);
+    X64RunResult r = ex.RunFromEntry(300000000);
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
                 ex.Memory().SegmentName(r.rip).c_str(), r.error.c_str());
@@ -1829,11 +2172,13 @@ void TestAomRetoldPrologue() {
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
                called("FileTimeToSystemTime"));
-        // Stop: RtlGenRandom (advapi32!SystemFunction036), no shim yet.
-        assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_dll == "advapi32.dll" && r.import_function == "SystemFunction036");
-        assert(r.import_caller_rip == 0x143923601ull && r.import_return_address == 0x14390576eull);
-        assert(r.steps == 13092908ull);
+        // The random family ran (RtlGenRandom: 16 bytes into .data (0x1453e4838), twice 32 bytes on the stack, all
+        // from 0x143923601), then the 6 MB view of athens.dat was scanned. Stop: a direct CALL (0x14376bf5c) into
+        // 0x143778d44, whose first bytes are still encrypted (d5 08 5a 2c ...: invalid opcode).
+        assert(called("SystemFunction036"));
+        assert(r.reason == X64StopReason::UnsupportedInstruction);
+        assert(r.rip == 0x143778d44ull);
+        assert(r.steps == 272915949ull);
     }
 }
 
@@ -1854,6 +2199,9 @@ int main() {
     TestTimeConversions();
     TestTimeClockAndZones();
     TestHostTimeZone();
+    rnd::TestRandomFamily();
+    rnd::TestRandomCryptoApi();
+    rnd::TestVirtualAllocAfterFixedReservation();
     TestAomRetoldPrologue();
     TestAomClockFlag();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;

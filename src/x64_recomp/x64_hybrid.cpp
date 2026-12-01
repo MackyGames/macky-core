@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_random.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2345,6 +2346,10 @@ bool X64HybridExecutor::InitLoader() {
 }
 
 void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
+    // Randomness family (x64_random.cpp): a guest may resolve these by name hash without importing them.
+    if (const char* const* extra = X64RandomExports(m.name.c_str())) {
+        for (; *extra; ++extra) m.exports.push_back(*extra);
+    }
     std::sort(m.exports.begin(), m.exports.end());
     m.exports.erase(std::unique(m.exports.begin(), m.exports.end()), m.exports.end());
     const bool synthetic = m.base >= kModuleBase && m.base < kModuleBase + kModuleRegionSize;
@@ -3035,6 +3040,9 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
             std::vector<std::pair<uint64_t, uint64_t>> gaps; // [start, end)
             uint64_t cursor = kVirtualBase;
             for (const auto& [b, r] : vregions_) {
+                // Reservations a guest made outside the arena (fixed addresses) are not in its gaps.
+                if (b + r.size <= kVirtualBase) continue;
+                if (b >= arena_end) break;
                 if (b > cursor) gaps.emplace_back(cursor, b);
                 cursor = (b + r.size + kAllocationGranularity - 1) & ~(kAllocationGranularity - 1);
             }

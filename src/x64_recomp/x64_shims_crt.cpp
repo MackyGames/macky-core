@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include "macky/x64_recomp/x64_paths.hpp"
@@ -1956,6 +1957,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // ---- time ----
     // GetSystemTimeAsFileTime / GetSystemTime* / time zones: x64_time.cpp (one shared clock).
     RegisterX64TimeShims(ex);
+    // RtlGenRandom / BCryptGenRandom / CryptGenRandom / ProcessPrng / rand_s: x64_random.cpp.
+    RegisterX64RandomShims(ex, config.random_seed, [errno_va](X64HybridExecutor& e, uint32_t v) { e.WriteU32(errno_va(e), v); });
     reg("QueryPerformanceCounter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, 1);
         return e.WriteU64(e.Arg(0), VirtualMicros(*st, e) * 10); // 10 MHz

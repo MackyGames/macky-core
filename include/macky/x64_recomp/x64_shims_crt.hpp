@@ -3,6 +3,7 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +41,9 @@ struct X64CrtShimConfig {
     bool trace_files = false;
     // Environment block entries ("NAME=value").
     std::vector<std::string> environment;
+    // Randomness (RtlGenRandom, BCryptGenRandom, CryptGenRandom, ProcessPrng, rand_s): empty -> real host
+    // entropy; set -> one deterministic SplitMix64 stream seeded with it, for tests (see x64_random.hpp).
+    std::optional<uint64_t> random_seed;
     X64CrtShimStats* stats = nullptr; // optional, must outlive the executor's runs
 };
 
