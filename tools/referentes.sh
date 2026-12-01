@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Clona o actualiza, en modo solo lectura, los proyectos que estudiamos como
+# referentes. Quedan en macky-core/referentes/ (ignorado por git): nunca se
+# compila ni se copia código de ahí; se estudian mecanismos y se citan.
+# Uso: tools/referentes.sh [nombre ...]   (sin argumentos: todos)
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)/referentes"
+mkdir -p "$ROOT"
+
+# nombre | url | sparse (vacío = repo completo)
+REPOS=(
+  "wine|https://gitlab.winehq.org/wine/wine.git|include dlls/ddraw dlls/d3d8 dlls/d3d9 dlls/d3d10 dlls/d3d10core dlls/d3d11 dlls/dxgi dlls/wined3d dlls/d3d12"
+  "vkd3d|https://gitlab.winehq.org/wine/vkd3d.git|"
+  "vkd3d-proton|https://github.com/HansKristian-Work/vkd3d-proton.git|"
+  "dxvk|https://github.com/doitsujin/dxvk.git|"
+  "dxmt|https://github.com/3Shain/dxmt.git|"
+  "MoltenVK|https://github.com/KhronosGroup/MoltenVK.git|"
+  "Proton|https://github.com/ValveSoftware/Proton.git|"
+  "NotProton|https://github.com/NotProtonNot/NotProton.git|"
+  "cnc-ddraw|https://github.com/FunkyFr3sh/cnc-ddraw.git|"
+  "DDrawCompat|https://github.com/narzoul/DDrawCompat.git|"
+  "x86recomp|https://github.com/JTM-rootstorm/x86recomp.git|"
+)
+
+want() { [ $# -eq 0 ] && return 0; local n=$1; shift; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }
+SEL=("$@")
+for entry in "${REPOS[@]}"; do
+  IFS='|' read -r name url sparse <<<"$entry"
+  if [ ${#SEL[@]} -gt 0 ] && ! want x "$name"; then continue; fi
+  dir="$ROOT/$name"
+  if [ -d "$dir/.git" ]; then
+    echo "== actualizando $name"; git -C "$dir" pull --ff-only --depth 1 -q || echo "   (no se pudo actualizar $name)"
+  else
+    echo "== clonando $name"
+    if [ -n "$sparse" ]; then
+      git clone -q --depth 1 --filter=blob:none --sparse "$url" "$dir"
+      git -C "$dir" sparse-checkout set $sparse
+    else
+      git clone -q --depth 1 --filter=blob:none "$url" "$dir"
+    fi
+  fi
+  echo "   $(git -C "$dir" log -1 --format='%h %cs')"
+done

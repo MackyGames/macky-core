@@ -26,6 +26,8 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | Diseño de DirectX sobre Metal | [docs/directx-arquitectura.md](docs/directx-arquitectura.md) y [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md) |
 | Medir rendimiento | [docs/medicion.md](docs/medicion.md) |
 | Un síntoma que ya pudo salir en otro juego | [docs/sintomas.md](docs/sintomas.md) |
+| Código de un referente (Wine, vkd3d, vkd3d-proton, DXVK, DXMT, MoltenVK, Proton, NotProton, cnc-ddraw, DDrawCompat, x86recomp) | `referentes/<nombre>/`, clones de solo lectura fuera de git. `tools/referentes.sh` los clona o actualiza (agrega un repo nuevo a su lista). Se estudian mecanismos y se citan; nunca se compila ni se copia código de ahí |
+| Conocimiento curado (DirectX, Metal, referentes, NX2Apple) | La KB de MackyGames en [.claude/knowledge/](.claude/knowledge/): `kb search "<tema>"` desde esta carpeta, igual en Claude Code y en Antigravity. Sin `kb`, lee su `INDEX.md` |
 
 ## Reglas de este repo
 

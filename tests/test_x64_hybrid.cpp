@@ -3,6 +3,7 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_time.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -12,9 +13,12 @@
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
+#include <ctime>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 using macky::X64CpuState;
@@ -1141,6 +1145,509 @@ void TestNtFileIo() {
                  "GLOBALROOT, NTSTATUS) OK" << std::endl;
 }
 
+// ---- SYSTEMTIME / FILETIME family and time zones (x64_time.cpp) ----
+// Calls the functions the way a guest that resolves them by hash does: through the export tables of
+// the synthetic kernel32 / kernelbase / ntdll (FindExport) with CallGuest, so the Windows x64 ABI,
+// the exports and the shims are exercised together.
+namespace tt {
+
+constexpr uint64_t kBufBase = 0x30000; // scratch (0x4000 bytes)
+constexpr uint64_t kIn = kBufBase, kIn2 = kBufBase + 0x40, kOut = kBufBase + 0x80, kOut2 = kBufBase + 0xC0;
+constexpr uint64_t kTzi = kBufBase + 0x200, kDyn = kBufBase + 0x400;
+constexpr uint32_t kErrInvalid = 87, kErrPrivilege = 1314;
+
+struct ST { uint16_t y, mo, dow, d, h, mi, s, ms; };
+struct Rule { uint16_t mo, dow, nth, h; }; // yearly rule at hour:00:00
+
+// Independent of x64_time.cpp: host timegm (1970-based) shifted to the 1601 epoch.
+uint64_t Ft(int y, int mo, int d, int h = 0, int mi = 0, int s = 0, int ms = 0) {
+    struct tm t {};
+    t.tm_year = y - 1900; t.tm_mon = mo - 1; t.tm_mday = d; t.tm_hour = h; t.tm_min = mi; t.tm_sec = s;
+    const int64_t secs = static_cast<int64_t>(timegm(&t)) + 11644473600ll;
+    return static_cast<uint64_t>(secs) * 10000000ull + static_cast<uint64_t>(ms) * 10000ull;
+}
+
+struct Env {
+    X64HybridExecutor ex;
+    uint64_t kernel32 = 0, kernelbase = 0, ntdll = 0;
+    explicit Env(std::optional<macky::X64TimeZone> zone = std::nullopt, uint64_t origin = 0) {
+        Code c;
+        c.Emit({0xC3});
+        Setup(ex, c);
+        assert(ex.MapRegion(kBufBase, 0x4000, "time scratch"));
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        if (origin) ex.SetFileTimeOrigin(origin);
+        if (zone) macky::RegisterX64TimeShims(ex, zone);
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flush the loader tables
+        kernel32 = ex.LoaderModuleBase("kernel32.dll");
+        kernelbase = ex.LoaderModuleBase("kernelbase.dll");
+        ntdll = ex.LoaderModuleBase("ntdll.dll");
+    }
+    uint64_t Fn(const char* dll, const char* name) {
+        const std::string d = dll;
+        const uint64_t f = FindExport(ex, d == "ntdll.dll" ? ntdll : (d == "kernelbase.dll" ? kernelbase : kernel32), name);
+        assert(f != 0);
+        return f;
+    }
+    uint64_t K(const char* name, std::initializer_list<uint64_t> a) { return ex.CallGuest(Fn("kernelbase.dll", name), a); }
+    uint64_t K32(const char* name, std::initializer_list<uint64_t> a) { return ex.CallGuest(Fn("kernel32.dll", name), a); }
+    uint64_t N(const char* name, std::initializer_list<uint64_t> a) { return ex.CallGuest(Fn("ntdll.dll", name), a); }
+    uint32_t Err() { uint32_t v = 0; assert(ex.ReadU32(X64HybridExecutor::kTebVa + 0x68, v)); return v; }
+    void ClearErr() { assert(ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0)); }
+    void Put(uint64_t va, ST s) { assert(ex.WriteMem(va, &s, 16)); }
+    ST Get(uint64_t va) { ST s{}; assert(ex.ReadMem(va, &s, 16)); return s; }
+    void PutU64(uint64_t va, uint64_t v) { assert(ex.WriteU64(va, v)); }
+    uint64_t GetU64(uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; }
+    // SystemTimeToFileTime: TRUE -> *ft set; FALSE -> ERROR_INVALID_PARAMETER.
+    bool ToFt(ST s, uint64_t* ft) {
+        Put(kIn, s);
+        ClearErr();
+        const uint64_t r = K("SystemTimeToFileTime", {kIn, kOut});
+        if (r) { *ft = GetU64(kOut); assert(r == 1 && Err() == 0); return true; }
+        assert(Err() == kErrInvalid);
+        return false;
+    }
+    bool FromFt(uint64_t ft, ST* s) {
+        PutU64(kIn, ft);
+        ClearErr();
+        const uint64_t r = K("FileTimeToSystemTime", {kIn, kOut});
+        if (r) { *s = Get(kOut); assert(r == 1 && Err() == 0); return true; }
+        assert(Err() == kErrInvalid);
+        return false;
+    }
+};
+
+bool Eq(const ST& a, const ST& b) { return std::memcmp(&a, &b, sizeof(ST)) == 0; }
+bool Eq(const ST& a, int y, int mo, int dow, int d, int h, int mi, int s, int ms) {
+    return a.y == y && a.mo == mo && a.dow == dow && a.d == d && a.h == h && a.mi == mi && a.s == s && a.ms == ms;
+}
+
+// A zone written by hand (not from the host), TIME_ZONE_INFORMATION style.
+macky::X64TimeZone MakeZone(int bias, int dbias, Rule dst_start, Rule std_start, const char16_t* sname, const char16_t* dname) {
+    macky::X64TimeZone z;
+    z.bias = bias; z.standard_bias = 0; z.daylight_bias = dbias;
+    z.standard_name = sname; z.daylight_name = dname; z.key_name = u"Test/Zone";
+    z.daylight_date.month = dst_start.mo; z.daylight_date.day_of_week = dst_start.dow;
+    z.daylight_date.day = dst_start.nth; z.daylight_date.hour = dst_start.h;
+    z.standard_date.month = std_start.mo; z.standard_date.day_of_week = std_start.dow;
+    z.standard_date.day = std_start.nth; z.standard_date.hour = std_start.h;
+    return z;
+}
+macky::X64TimeZone NewYork() { return MakeZone(300, -60, {3, 0, 2, 2}, {11, 0, 1, 2}, u"EST", u"EDT"); }
+macky::X64TimeZone Sydney() { return MakeZone(-600, -60, {10, 0, 1, 2}, {4, 0, 1, 3}, u"AEST", u"AEDT"); }
+
+void PutTzi(Env& e, uint64_t va, const macky::X64TimeZone& z) {
+    auto date = [](uint8_t* b, const macky::X64SystemTime& d) {
+        const uint16_t v[8] = {d.year, d.month, d.day_of_week, d.day, d.hour, d.minute, d.second, d.milliseconds};
+        std::memcpy(b, v, 16);
+    };
+    uint8_t b[172] = {};
+    std::memcpy(b, &z.bias, 4);
+    std::memcpy(b + 4, z.standard_name.data(), 2 * z.standard_name.size());
+    date(b + 68, z.standard_date);
+    std::memcpy(b + 84, &z.standard_bias, 4);
+    std::memcpy(b + 88, z.daylight_name.data(), 2 * z.daylight_name.size());
+    date(b + 152, z.daylight_date);
+    std::memcpy(b + 168, &z.daylight_bias, 4);
+    assert(e.ex.WriteMem(va, b, 172));
+}
+
+} // namespace tt
+
+void TestTimeConversions() {
+    using namespace tt;
+    Env e;
+    uint64_t ft = 0;
+    ST s{};
+
+    // SystemTimeToFileTime: known values (1970..2100 rows are also checked against host timegm).
+    struct Row { ST in; uint64_t ft; };
+    const Row rows[] = {
+        {{1601, 1, 0, 1, 0, 0, 0, 0}, 0ull},                                   // the FILETIME epoch
+        {{1601, 1, 0, 1, 0, 0, 0, 1}, 10000ull},                               // 1 ms
+        {{1970, 1, 0, 1, 0, 0, 0, 0}, 116444736000000000ull},                  // Unix epoch
+        {{2000, 1, 0, 1, 0, 0, 0, 0}, 125911584000000000ull},
+        {{2000, 2, 0, 29, 0, 0, 0, 0}, 125962560000000000ull},                 // leap day (divisible by 400)
+        {{2000, 2, 0, 29, 12, 34, 56, 789}, 125963012967890000ull},
+        {{2000, 3, 0, 1, 0, 0, 0, 0}, 125962560000000000ull + 864000000000ull},
+        {{2024, 2, 0, 29, 0, 0, 0, 0}, 133536384000000000ull},                 // leap day (divisible by 4)
+        {{2026, 7, 0, 1, 0, 0, 0, 0}, 134273376000000000ull},
+        {{2026, 11, 0, 30, 12, 0, 0, 0}, 134405136000000000ull},
+        {{9999, 12, 0, 31, 23, 59, 59, 999}, 2650467743999990000ull},
+        {{30828, 9, 0, 14, 2, 48, 5, 477}, 0x7FFFFFFFFFFFFFFFull / 10000 * 10000}, // last valid millisecond
+    };
+    for (const Row& r : rows) {
+        assert(e.ToFt(r.in, &ft) && ft == r.ft);
+        if (r.in.y >= 1970 && r.in.y <= 2100) assert(Ft(r.in.y, r.in.mo, r.in.d, r.in.h, r.in.mi, r.in.s, r.in.ms) == r.ft);
+    }
+    // wDayOfWeek is ignored on input (any value), whatever the real weekday is.
+    assert(e.ToFt({2000, 2, 7, 29, 0, 0, 0, 0}, &ft) && ft == 125962560000000000ull);
+    assert(e.ToFt({2000, 2, 65535, 29, 0, 0, 0, 0}, &ft) && ft == 125962560000000000ull);
+    // Leap years: 1900 and 2100 are not leap, 2000 and 2024 are; 1601 is not.
+    assert(!e.ToFt({1900, 2, 0, 29, 0, 0, 0, 0}, &ft));
+    assert(e.ToFt({1900, 2, 0, 28, 0, 0, 0, 0}, &ft));
+    assert(!e.ToFt({2100, 2, 0, 29, 0, 0, 0, 0}, &ft) && !e.ToFt({2023, 2, 0, 29, 0, 0, 0, 0}, &ft));
+    assert(!e.ToFt({1601, 2, 0, 29, 0, 0, 0, 0}, &ft) && e.ToFt({1604, 2, 0, 29, 0, 0, 0, 0}, &ft));
+    // Every other field, one past its limit.
+    assert(!e.ToFt({1600, 12, 0, 31, 23, 59, 59, 999}, &ft));
+    assert(!e.ToFt({2026, 0, 0, 1, 0, 0, 0, 0}, &ft) && !e.ToFt({2026, 13, 0, 1, 0, 0, 0, 0}, &ft));
+    assert(!e.ToFt({2026, 1, 0, 0, 0, 0, 0, 0}, &ft) && !e.ToFt({2026, 1, 0, 32, 0, 0, 0, 0}, &ft));
+    assert(!e.ToFt({2026, 4, 0, 31, 0, 0, 0, 0}, &ft) && e.ToFt({2026, 4, 0, 30, 0, 0, 0, 0}, &ft));
+    assert(!e.ToFt({2026, 1, 0, 1, 24, 0, 0, 0}, &ft) && e.ToFt({2026, 1, 0, 1, 23, 0, 0, 0}, &ft));
+    assert(!e.ToFt({2026, 1, 0, 1, 0, 60, 0, 0}, &ft) && !e.ToFt({2026, 1, 0, 1, 0, 0, 60, 0}, &ft));
+    assert(!e.ToFt({2026, 1, 0, 1, 0, 0, 0, 1000}, &ft));
+    // One millisecond past the largest FILETIME, and years that would overflow it.
+    assert(!e.ToFt({30828, 9, 0, 14, 2, 48, 5, 478}, &ft) && !e.ToFt({30829, 1, 0, 1, 0, 0, 0, 0}, &ft));
+    assert(!e.ToFt({65535, 12, 0, 31, 23, 59, 59, 999}, &ft));
+    // A failed conversion does not touch the output.
+    e.PutU64(kOut, 0xDEADBEEFull);
+    e.Put(kIn, {2026, 13, 0, 1, 0, 0, 0, 0});
+    assert(e.K("SystemTimeToFileTime", {kIn, kOut}) == 0 && e.GetU64(kOut) == 0xDEADBEEFull);
+
+    // FileTimeToSystemTime: values and weekday (computed on output).
+    struct Back { uint64_t ft; ST out; };
+    const Back back[] = {
+        {0ull, {1601, 1, 1, 1, 0, 0, 0, 0}},                                    // Monday
+        {116444736000000000ull, {1970, 1, 4, 1, 0, 0, 0, 0}},                   // Thursday
+        {125911584000000000ull, {2000, 1, 6, 1, 0, 0, 0, 0}},                   // Saturday
+        {125962560000000000ull, {2000, 2, 2, 29, 0, 0, 0, 0}},                  // Tuesday
+        {133536384000000000ull, {2024, 2, 4, 29, 0, 0, 0, 0}},                  // Thursday
+        {134405136000000000ull, {2026, 11, 1, 30, 12, 0, 0, 0}},                // Monday
+        {134405136000009999ull, {2026, 11, 1, 30, 12, 0, 0, 0}},                // sub-millisecond ticks truncate
+        {134405136000010000ull, {2026, 11, 1, 30, 12, 0, 0, 1}},
+        {2650467743999990000ull, {9999, 12, 5, 31, 23, 59, 59, 999}},           // Friday
+        {0x7FFFFFFFFFFFFFFFull, {30828, 9, 4, 14, 2, 48, 5, 477}},              // largest valid, Thursday
+    };
+    for (const Back& b : back) { const bool ok = e.FromFt(b.ft, &s); if (!ok || !Eq(s, b.out)) std::printf("FT %llu -> %d %u-%u-%u dow %u %u:%u:%u.%u\n", (unsigned long long)b.ft, ok, s.y, s.mo, s.d, s.dow, s.h, s.mi, s.s, s.ms); assert(ok && Eq(s, b.out)); }
+    // Day of week and date over a century (weekly steps), against host gmtime.
+    for (int days = 0; days < 36600; days += 7) {
+        const uint64_t t = Ft(1970, 1, 1) + static_cast<uint64_t>(days) * 864000000000ull + 3600ull * 10000000ull * 5;
+        assert(e.FromFt(t, &s));
+        const time_t unix_secs = static_cast<time_t>(t / 10000000ull) - 11644473600ll;
+        struct tm g {};
+        gmtime_r(&unix_secs, &g);
+        assert(s.y == g.tm_year + 1900 && s.mo == g.tm_mon + 1 && s.d == g.tm_mday && s.dow == g.tm_wday && s.h == 5);
+    }
+    // >= 0x8000000000000000 fails with ERROR_INVALID_PARAMETER and leaves the output alone.
+    for (uint64_t bad : {0x8000000000000000ull, 0x8000000000000001ull, 0xFFFFFFFFFFFFFFFFull}) {
+        e.PutU64(kOut, 0);
+        e.PutU64(kOut + 8, 0);
+        assert(!e.FromFt(bad, &s) && e.GetU64(kOut) == 0 && e.GetU64(kOut + 8) == 0);
+    }
+
+    // Round trips: FILETIME -> SYSTEMTIME -> FILETIME for millisecond-aligned values (random, then
+    // around leap days and year ends).
+    uint64_t seed = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 400; ++i) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        const uint64_t t = (seed >> 1) % 0x7FFFFFFFFFFFFFFFull / 10000 * 10000;
+        ST again{};
+        assert(e.FromFt(t, &s) && e.ToFt(s, &ft) && ft == t);
+        assert(e.FromFt(ft, &again) && Eq(again, s));
+    }
+    for (uint64_t t : {Ft(2000, 2, 28, 23, 59, 59, 999), Ft(2000, 2, 29), Ft(2000, 12, 31, 23, 59, 59, 999), Ft(2001, 1, 1),
+                       Ft(2024, 2, 29, 23, 59, 59, 999), Ft(2100, 2, 28, 23, 59, 59, 999), Ft(2100, 3, 1)}) {
+        assert(e.FromFt(t, &s) && e.ToFt(s, &ft) && ft == t);
+    }
+
+    // CompareFileTime: unsigned order, returns -1 / 0 / 1.
+    auto cmp = [&](uint64_t a, uint64_t b) {
+        e.PutU64(kIn, a);
+        e.PutU64(kIn2, b);
+        return static_cast<int32_t>(e.K("CompareFileTime", {kIn, kIn2}));
+    };
+    assert(cmp(5, 7) == -1 && cmp(7, 5) == 1 && cmp(5, 5) == 0);
+    assert(cmp(0x100000000ull, 0xFFFFFFFFull) == 1);                         // the high part decides
+    assert(cmp(0x8000000000000000ull, 0x7FFFFFFFFFFFFFFFull) == 1);          // unsigned, not signed
+
+    // SetSystemTime / SetLocalTime: validated, then refused (no SeSystemtimePrivilege).
+    for (const char* f : {"SetSystemTime", "SetLocalTime"}) {
+        e.Put(kIn, {2026, 11, 0, 30, 12, 0, 0, 0});
+        e.ClearErr();
+        assert(e.K(f, {kIn}) == 0 && e.Err() == kErrPrivilege);
+        e.Put(kIn, {2026, 2, 0, 30, 12, 0, 0, 0}); // Feb 30
+        e.ClearErr();
+        assert(e.K(f, {kIn}) == 0 && e.Err() == kErrInvalid);
+    }
+    // The family is exported by kernel32 and kernelbase alike, the Rtl* ones by ntdll.
+    for (const char* f : {"GetSystemTime", "GetLocalTime", "SystemTimeToFileTime", "FileTimeToSystemTime", "FileTimeToLocalFileTime",
+                          "LocalFileTimeToFileTime", "CompareFileTime", "GetTimeZoneInformation", "GetDynamicTimeZoneInformation",
+                          "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime", "GetSystemTimePreciseAsFileTime"}) {
+        assert(e.Fn("kernel32.dll", f) != 0 && e.Fn("kernelbase.dll", f) != 0);
+    }
+    for (const char* f : {"RtlTimeToTimeFields", "RtlTimeFieldsToTime", "RtlLocalTimeToSystemTime", "RtlSystemTimeToLocalTime",
+                          "NtQuerySystemTime", "ZwQuerySystemTime"}) {
+        assert(e.Fn("ntdll.dll", f) != 0);
+    }
+    std::cout << "[x64_hybrid] SYSTEMTIME/FILETIME conversions (epochs, leap years, weekday, validation, errors, round trips) OK" << std::endl;
+}
+
+void TestTimeClockAndZones() {
+    using namespace tt;
+    // The origin of a fresh executor is the host's wall clock (a plausible present).
+    {
+        X64HybridExecutor probe;
+        const uint64_t host = X64HybridExecutor::HostFileTimeNow();
+        assert(probe.FileTimeOrigin() <= host && host - probe.FileTimeOrigin() < 60ull * 10000000ull);
+        assert(probe.FileTimeOrigin() > Ft(2025, 1, 1));
+    }
+    // Clock pinned at an exact second, so every call below lands in the same millisecond.
+    const uint64_t kOrigin = Ft(2026, 7, 1, 12, 30, 15);
+    Env e(NewYork(), kOrigin);
+
+    // One clock: GetSystemTime == FileTimeToSystemTime(GetSystemTimeAsFileTime()) == Precise ==
+    // NtQuerySystemTime == KUSER_SHARED_DATA.SystemTime (up to its refresh interval).
+    ST s{}, s2{};
+    e.K("GetSystemTimeAsFileTime", {kIn});
+    const uint64_t ft_a = e.GetU64(kIn);
+    e.K("GetSystemTime", {kOut});
+    s = e.Get(kOut);
+    e.K("GetSystemTimePreciseAsFileTime", {kIn2});
+    const uint64_t ft_b = e.GetU64(kIn2);
+    assert(ft_a >= kOrigin && ft_a < ft_b && ft_b - ft_a < 10000); // within one millisecond
+    assert(e.FromFt(ft_a, &s2) && Eq(s, s2) && Eq(s, 2026, 7, 3, 1, 12, 30, 15, 0));
+    assert(e.N("NtQuerySystemTime", {kIn}) == 0); // the real syscall stub
+    const uint64_t ft_nt = e.GetU64(kIn);
+    assert(ft_nt > ft_b && ft_nt - ft_b < 10000);
+    {
+        e.PutU64(kIn, ft_nt);
+        e.N("RtlTimeToTimeFields", {kIn, kOut});
+        uint16_t tf[8];
+        assert(e.ex.ReadMem(kOut, tf, 16));
+        // TIME_FIELDS: Year Month Day Hour Minute Second Milliseconds Weekday
+        assert(tf[0] == 2026 && tf[1] == 7 && tf[2] == 1 && tf[3] == 12 && tf[4] == 30 && tf[5] == 15 && tf[6] == 0 && tf[7] == 3);
+        e.PutU64(kIn2, 0);
+        assert(e.N("RtlTimeFieldsToTime", {kOut, kIn2}) == 1 && e.GetU64(kIn2) == ft_nt / 10000 * 10000);
+        tf[1] = 13; // invalid month: FALSE, output untouched
+        assert(e.ex.WriteMem(kOut, tf, 16));
+        e.PutU64(kIn2, 77);
+        assert(e.N("RtlTimeFieldsToTime", {kOut, kIn2}) == 0 && e.GetU64(kIn2) == 77);
+        tf[1] = 7;
+        tf[0] = 1600;
+        assert(e.ex.WriteMem(kOut, tf, 16) && e.N("RtlTimeFieldsToTime", {kOut, kIn2}) == 0);
+    }
+    // KUSER_SHARED_DATA.SystemTime (KSYSTEM_TIME at 0x14) trails the clock by at most its refresh.
+    uint64_t kuser = 0;
+    assert(e.ex.ReadU64(X64HybridExecutor::kUserSharedData + 0x14, kuser));
+    assert(kuser >= kOrigin && kuser <= ft_nt && ft_nt - kuser < 10000);
+    uint32_t hi1 = 0, hi2 = 0;
+    assert(e.ex.ReadU32(X64HybridExecutor::kUserSharedData + 0x18, hi1) && e.ex.ReadU32(X64HybridExecutor::kUserSharedData + 0x1C, hi2));
+    assert(hi1 == hi2 && hi1 == static_cast<uint32_t>(kuser >> 32));
+    // Strictly increasing across reads.
+    uint64_t prev = 0;
+    for (int i = 0; i < 20; ++i) {
+        e.K("GetSystemTimeAsFileTime", {kIn});
+        assert(e.GetU64(kIn) > prev);
+        prev = e.GetU64(kIn);
+    }
+
+    // New York in July is EDT; KUSER publishes TimeZoneBias (100 ns) and TimeZoneId.
+    {
+        uint64_t bias = 0;
+        uint32_t id = 0;
+        assert(e.ex.ReadU64(X64HybridExecutor::kUserSharedData + 0x20, bias) && e.ex.ReadU32(X64HybridExecutor::kUserSharedData + 0x240, id));
+        assert(static_cast<int64_t>(bias) == 240ll * 600000000ll && id == 2);
+    }
+    // GetLocalTime = GetSystemTime - 4 h; the file-time conversions use the bias in force now.
+    e.K("GetLocalTime", {kOut});
+    assert(Eq(e.Get(kOut), 2026, 7, 3, 1, 8, 30, 15, 0));
+    const uint64_t t0 = Ft(2026, 1, 15, 12);
+    e.PutU64(kIn, t0);
+    assert(e.K("FileTimeToLocalFileTime", {kIn, kOut}) == 1 && e.GetU64(kOut) == t0 - 240ull * 600000000ull); // now is EDT
+    assert(e.K("LocalFileTimeToFileTime", {kOut, kOut2}) == 1 && e.GetU64(kOut2) == t0);
+    e.PutU64(kIn, 0x7000000000000000ull);
+    assert(e.N("RtlSystemTimeToLocalTime", {kIn, kOut}) == 0 && e.GetU64(kOut) == 0x7000000000000000ull - 240ull * 600000000ull);
+    assert(e.N("RtlLocalTimeToSystemTime", {kOut, kOut2}) == 0 && e.GetU64(kOut2) == 0x7000000000000000ull);
+
+    // GetTimeZoneInformation / GetDynamicTimeZoneInformation.
+    {
+        assert(e.K("GetTimeZoneInformation", {kTzi}) == 2); // TIME_ZONE_ID_DAYLIGHT
+        uint8_t b[172];
+        assert(e.ex.ReadMem(kTzi, b, 172));
+        int32_t bias, sb, db;
+        std::memcpy(&bias, b, 4);
+        std::memcpy(&sb, b + 84, 4);
+        std::memcpy(&db, b + 168, 4);
+        assert(bias == 300 && sb == 0 && db == -60);
+        assert(std::memcmp(b + 4, u"EST\0", 8) == 0 && std::memcmp(b + 88, u"EDT\0", 8) == 0);
+        uint16_t sd[8], dd[8];
+        std::memcpy(sd, b + 68, 16);
+        std::memcpy(dd, b + 152, 16);
+        assert(sd[0] == 0 && sd[1] == 11 && sd[2] == 0 && sd[3] == 1 && sd[4] == 2); // 1st Sunday Nov 02:00
+        assert(dd[0] == 0 && dd[1] == 3 && dd[2] == 0 && dd[3] == 2 && dd[4] == 2);  // 2nd Sunday Mar 02:00
+        assert(e.K("GetDynamicTimeZoneInformation", {kDyn}) == 2);
+        uint8_t d[432];
+        assert(e.ex.ReadMem(kDyn, d, 432));
+        assert(std::memcmp(d, b, 172) == 0 && std::memcmp(d + 172, u"Test/Zone\0", 20) == 0 && d[428] == 0);
+    }
+
+    // SystemTimeToTzSpecificLocalTime / TzSpecificLocalTimeToSystemTime around the transitions.
+    PutTzi(e, kTzi, NewYork());
+    auto to_local = [&](uint64_t tzi, ST utc, ST* local) {
+        e.Put(kIn, utc);
+        e.ClearErr();
+        const uint64_t r = e.K("SystemTimeToTzSpecificLocalTime", {tzi, kIn, kOut});
+        if (r) *local = e.Get(kOut); else assert(e.Err() == kErrInvalid);
+        return r != 0;
+    };
+    auto to_utc = [&](uint64_t tzi, ST local, ST* utc) {
+        e.Put(kIn, local);
+        e.ClearErr();
+        const uint64_t r = e.K("TzSpecificLocalTimeToSystemTime", {tzi, kIn, kOut});
+        if (r) *utc = e.Get(kOut); else assert(e.Err() == kErrInvalid);
+        return r != 0;
+    };
+    ST l{};
+    assert(to_local(kTzi, {2026, 3, 0, 8, 6, 59, 59, 0}, &l) && Eq(l, 2026, 3, 0, 8, 1, 59, 59, 0));    // last EST second
+    assert(to_local(kTzi, {2026, 3, 0, 8, 7, 0, 0, 0}, &l) && Eq(l, 2026, 3, 0, 8, 3, 0, 0, 0));       // EDT begins
+    assert(to_local(kTzi, {2026, 11, 0, 1, 5, 59, 59, 0}, &l) && Eq(l, 2026, 11, 0, 1, 1, 59, 59, 0));  // last EDT second
+    assert(to_local(kTzi, {2026, 11, 0, 1, 6, 0, 0, 0}, &l) && Eq(l, 2026, 11, 0, 1, 1, 0, 0, 0));     // EST begins
+    assert(to_local(kTzi, {2026, 1, 0, 1, 0, 0, 0, 0}, &l) && Eq(l, 2025, 12, 3, 31, 19, 0, 0, 0));    // across the year; weekday recomputed
+    assert(to_local(kTzi, {2026, 7, 0, 4, 20, 0, 0, 0}, &l) && Eq(l, 2026, 7, 6, 4, 16, 0, 0, 0));
+    assert(to_local(0, {2026, 7, 0, 4, 20, 0, 0, 0}, &l) && Eq(l, 2026, 7, 6, 4, 16, 0, 0, 0));        // NULL zone = the current one
+    assert(!to_local(kTzi, {2026, 2, 0, 29, 0, 0, 0, 0}, &l) && !to_local(kTzi, {1600, 1, 0, 1, 0, 0, 0, 0}, &l));
+    assert(to_utc(kTzi, {2026, 7, 0, 4, 12, 0, 0, 0}, &l) && Eq(l, 2026, 7, 6, 4, 16, 0, 0, 0));
+    assert(to_utc(kTzi, {2026, 1, 0, 15, 12, 0, 0, 0}, &l) && Eq(l, 2026, 1, 4, 15, 17, 0, 0, 0));
+    assert(to_utc(kTzi, {2026, 11, 0, 1, 1, 30, 0, 0}, &l) && Eq(l, 2026, 11, 0, 1, 5, 30, 0, 0));     // repeated hour: first (EDT)
+    assert(to_utc(kTzi, {2026, 3, 0, 8, 2, 30, 0, 0}, &l) && Eq(l, 2026, 3, 0, 8, 6, 30, 0, 0));       // skipped hour: EDT bias
+    assert(to_utc(0, {2026, 7, 0, 4, 12, 0, 0, 0}, &l) && Eq(l, 2026, 7, 6, 4, 16, 0, 0, 0));
+    assert(!to_utc(kTzi, {2026, 13, 0, 1, 0, 0, 0, 0}, &l));
+    // Round trip over a whole year in 3-hour steps (starting at :00, none lands in the repeated hour).
+    for (uint64_t t = Ft(2026, 1, 1, 7); t < Ft(2027, 1, 1); t += 3ull * 3600 * 10000000ull) {
+        ST u{}, loc{}, again{};
+        assert(e.FromFt(t, &u) && to_local(kTzi, u, &loc) && to_utc(kTzi, loc, &again) && Eq(again, u));
+    }
+    // Southern hemisphere (DST spans the new year): Sydney, DST from first Sunday Oct to first Sunday Apr.
+    PutTzi(e, kTzi, Sydney());
+    assert(to_local(kTzi, {2026, 1, 0, 1, 0, 0, 0, 0}, &l) && Eq(l, 2026, 1, 4, 1, 11, 0, 0, 0));       // AEDT
+    assert(to_local(kTzi, {2026, 7, 0, 1, 0, 0, 0, 0}, &l) && Eq(l, 2026, 7, 3, 1, 10, 0, 0, 0));       // AEST
+    assert(to_local(kTzi, {2026, 4, 0, 4, 15, 59, 59, 0}, &l) && Eq(l, 2026, 4, 0, 5, 2, 59, 59, 0));   // last AEDT second
+    assert(to_local(kTzi, {2026, 4, 0, 4, 16, 0, 0, 0}, &l) && Eq(l, 2026, 4, 0, 5, 2, 0, 0, 0));       // AEST begins
+    assert(to_local(kTzi, {2026, 10, 0, 3, 15, 59, 59, 0}, &l) && Eq(l, 2026, 10, 0, 4, 1, 59, 59, 0)); // last AEST second
+    assert(to_local(kTzi, {2026, 10, 0, 3, 16, 0, 0, 0}, &l) && Eq(l, 2026, 10, 0, 4, 3, 0, 0, 0));     // AEDT begins
+    assert(to_utc(kTzi, {2026, 1, 0, 1, 11, 0, 0, 0}, &l) && Eq(l, 2026, 1, 4, 1, 0, 0, 0, 0));
+    assert(to_utc(kTzi, {2026, 7, 0, 1, 10, 0, 0, 0}, &l) && Eq(l, 2026, 7, 3, 1, 0, 0, 0, 0));
+
+    // Outside DST the clock-driven answers change with the pinned clock: January in New York.
+    {
+        Env w(NewYork(), Ft(2026, 1, 15, 17));
+        assert(w.K("GetTimeZoneInformation", {kTzi}) == 1); // TIME_ZONE_ID_STANDARD
+        w.K("GetLocalTime", {kOut});
+        assert(Eq(w.Get(kOut), 2026, 1, 4, 15, 12, 0, 0, 0));
+        uint64_t bias = 0;
+        assert(w.ex.ReadU64(X64HybridExecutor::kUserSharedData + 0x20, bias) && static_cast<int64_t>(bias) == 300ll * 600000000ll);
+    }
+    // A zone without DST answers TIME_ZONE_ID_UNKNOWN (0), as Windows does.
+    {
+        macky::X64TimeZone bogota = tt::MakeZone(300, 0, {0, 0, 0, 0}, {0, 0, 0, 0}, u"COT", u"COT");
+        Env w(bogota, kOrigin);
+        assert(w.K("GetTimeZoneInformation", {kTzi}) == 0);
+        w.K("GetLocalTime", {kOut});
+        assert(Eq(w.Get(kOut), 2026, 7, 3, 1, 7, 30, 15, 0));
+    }
+    std::cout << "[x64_hybrid] clock + KUSER_SHARED_DATA + time zones (GetTimeZoneInformation, Tz-specific conversions, DST rules) OK" << std::endl;
+}
+
+// X64TimeZoneFromHost: bias, names and DST rules from whatever zone the host is set to (TZ).
+void TestHostTimeZone() {
+    using namespace tt;
+    const char* old = std::getenv("TZ");
+    const std::string saved = old ? old : "";
+    auto with_tz = [](const char* name) {
+        setenv("TZ", name, 1);
+        tzset();
+        return macky::X64TimeZoneFromHost(2026);
+    };
+    auto rule = [](const macky::X64SystemTime& r, int mo, int dow, int nth, int h) {
+        return r.year == 0 && r.month == mo && r.day_of_week == dow && r.day == nth && r.hour == h && r.minute == 0 && r.second == 0 &&
+               r.milliseconds == 0;
+    };
+    {
+        const macky::X64TimeZone z = with_tz("America/New_York");
+        assert(z.bias == 300 && z.standard_bias == 0 && z.daylight_bias == -60);
+        assert(z.standard_name == u"EST" && z.daylight_name == u"EDT" && z.key_name == u"America/New_York");
+        assert(rule(z.daylight_date, 3, 0, 2, 2) && rule(z.standard_date, 11, 0, 1, 2));
+        assert(macky::X64TimeZoneIdAt(z, Ft(2026, 7, 1)) == 2 && macky::X64TimeZoneIdAt(z, Ft(2026, 1, 1)) == 1);
+        int32_t tb = 0;
+        macky::X64TimeZoneIdAt(z, Ft(2026, 3, 8, 7), &tb);
+        assert(tb == 240);
+        macky::X64TimeZoneIdAt(z, Ft(2026, 3, 8, 6, 59, 59), &tb);
+        assert(tb == 300);
+    }
+    {
+        const macky::X64TimeZone z = with_tz("Europe/London"); // last Sunday: wDay 5
+        assert(z.bias == 0 && z.daylight_bias == -60 && z.standard_name == u"GMT" && z.daylight_name == u"BST");
+        assert(rule(z.daylight_date, 3, 0, 5, 1) && rule(z.standard_date, 10, 0, 5, 2));
+    }
+    {
+        const macky::X64TimeZone z = with_tz("Australia/Sydney"); // southern hemisphere
+        assert(z.bias == -600 && z.daylight_bias == -60 && z.standard_name == u"AEST" && z.daylight_name == u"AEDT");
+        assert(rule(z.daylight_date, 10, 0, 1, 2) && rule(z.standard_date, 4, 0, 1, 3));
+        assert(macky::X64TimeZoneIdAt(z, Ft(2026, 1, 1)) == 2 && macky::X64TimeZoneIdAt(z, Ft(2026, 7, 1)) == 1);
+    }
+    {
+        const macky::X64TimeZone z = with_tz("Asia/Kolkata"); // half-hour offset, no DST
+        assert(z.bias == -330 && z.daylight_bias == 0 && z.daylight_date.month == 0 && z.standard_date.month == 0);
+        assert(macky::X64TimeZoneIdAt(z, Ft(2026, 7, 1)) == 0);
+    }
+    {
+        const macky::X64TimeZone z = with_tz("America/Bogota");
+        assert(z.bias == 300 && z.daylight_date.month == 0 && z.daylight_bias == 0);
+    }
+    {
+        const macky::X64TimeZone z = with_tz("UTC");
+        assert(z.bias == 0 && z.daylight_date.month == 0 && z.key_name == u"UTC");
+    }
+    if (old) setenv("TZ", saved.c_str(), 1); else unsetenv("TZ");
+    tzset();
+    std::cout << "[x64_hybrid] host time zone (bias, abbreviations, nth-weekday DST rules, southern hemisphere) OK" << std::endl;
+}
+
+// The athens.dat clock check of AoMRT_s.exe (see the comment below): runs the real startup until
+// just after FileTimeToSystemTime returns and reads the flag at [rbx+0x878] (a stack object at
+// 0x7f0ffdb8, 0x14389ed37 clears it). `origin` 0 keeps the executor's host-clock origin.
+uint8_t AomClockFlag(const char* path, uint64_t origin) {
+    macky::Pe64Image pe;
+    assert(pe.LoadFromFile(path));
+    X64HybridExecutor ex;
+    assert(ex.LoadPe(pe));
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold\\AoMRT_s.exe";
+    cfg.path_map.emplace_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold",
+                              std::filesystem::path(path).parent_path().string());
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    if (origin) ex.SetFileTimeOrigin(origin);
+    ex.RegisterImport("GetSystemTimeAsFileTime", [](X64CpuState&, X64HybridExecutor& e) {
+        return e.WriteU64(e.Arg(0), 0x01DB4A2B3C4D5E6Full);
+    });
+    ex.RegisterImport("QueryPerformanceCounter", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        cpu.gpr[X64CpuState::RAX] = 1;
+        return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
+    });
+    assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
+    X64RunResult r = ex.RunFromEntry(13091600); // FileTimeToSystemTime was dispatched at step 13091333
+    assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
+    assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
+    uint8_t flag = 0xEE;
+    assert(ex.ReadMem(0x7f0ffdb8ull, &flag, 1));
+    return flag;
+}
+
+void TestAomClockFlag() {
+    const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
+    if (!std::filesystem::exists(path)) return;
+    // Host clock: "now" is after athens.dat's mtime and past 2005, so the flag stays set (as on a real PC).
+    assert(AomClockFlag(path, 0) == 1);
+    // The old fixed origin (2026-01-01) predates the file's mtime: the check clears the flag.
+    // Skipped when the file itself is older than that.
+    struct stat sb {};
+    if (::stat((std::filesystem::path(path).parent_path() / "athens.dat").c_str(), &sb) == 0 &&
+        sb.st_mtime > 1767225600) { // 2026-01-01 00:00:00 UTC
+        assert(AomClockFlag(path, 134116992000000000ull) == 0);
+    }
+    std::cout << "[x64_hybrid] AoMRT_s.exe athens.dat clock check keeps its flag with the host clock OK" << std::endl;
+}
+
 // Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Entry 0x1436f9e70 calls
 // __security_init_cookie (0x1436fab38), which reads GetSystemTimeAsFileTime, GetCurrentThreadId,
 // GetCurrentProcessId and QueryPerformanceCounter, then jumps to __scrt_common_main_seh.
@@ -1178,12 +1685,19 @@ void TestNtFileIo() {
 //    GetProcessHeap(). 0x14389e6c5 only checks that the file opens (NtClose right after);
 //    0x14389ec57 opens it again and keeps the handle: NtCreateSection on the file (0x14389b814,
 //    PAGE_READONLY), its size (0x14389c66c, NtQueryInformationFile).
-//  - Stop: kernelbase!GetSystemTime (no shim), resolved by hash 0x9901bad9060f680f and tail-jumped
-//    from 0x1438ad43c, returning to 0x14389ece8. The code there is a clock check on athens.dat:
+//  - Clock check on athens.dat (right after the open/section above): GetSystemTime (kernelbase,
+//    resolved by hash 0x9901bad9060f680f, tail-jumped from 0x1438ad43c, returns to 0x14389ece8),
 //    SystemTimeToFileTime (hash 0xc7aa756d4b7283db, 0x1438afd7c), the file's times (0x14389c6d0,
 //    NtQueryInformationFile through 0x1438c7876), "file newer than now" and FileTimeToSystemTime
-//    (hash 0xa46eb944b9470d97, 0x1438ab33c) "year < 2005" clear a flag at [rbx+0x878]; then
-//    0x14389e97c (the view of the section).
+//    (hash 0xa46eb944b9470d97, 0x1438ab33c) "year < 2005" would clear a flag at [rbx+0x878] (a
+//    stack object here, 0x7f0ffdb8; the stores are at 0x14389ed37 / 0x14389ed57 / 0x14389ed67). It
+//    needs the guest's "now" to be after the file's mtime, so the clock starts at the host's wall
+//    clock (TestAomClockFlag checks the flag survives, and that it is cleared with the old fixed
+//    2026-01-01 origin). Then 0x14389e97c maps the view of the section (NtMapViewOfSection).
+//  - Stop: advapi32!SystemFunction036 (RtlGenRandom, no shim), called from 0x143923601 and
+//    returning to 0x14390576e, inside the guest call of _initterm that runs initializer #15
+//    (0x143709580); the last imports before it are NtMapViewOfSection, memset, RtlAllocateHeap,
+//    InitializeCriticalSection, EnterCriticalSection, GetSystemInfo. 13,092,908 steps.
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -1311,10 +1825,15 @@ void TestAomRetoldPrologue() {
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
         assert(opens == 2 && called("NtCreateSection") && called("NtQueryInformationFile"));
-        // Stop: the clock check's GetSystemTime (kernelbase, resolved by hash, no shim yet).
+        // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
+        // FileTimeToSystemTime), then the section view was mapped.
+        assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
+               called("FileTimeToSystemTime"));
+        // Stop: RtlGenRandom (advapi32!SystemFunction036), no shim yet.
         assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_dll == "kernelbase.dll" && r.import_function == "GetSystemTime");
-        assert(r.import_caller_rip == 0x1438ad43cull && r.import_return_address == 0x14389ece8ull);
+        assert(r.import_dll == "advapi32.dll" && r.import_function == "SystemFunction036");
+        assert(r.import_caller_rip == 0x143923601ull && r.import_return_address == 0x14390576eull);
+        assert(r.steps == 13092908ull);
     }
 }
 
@@ -1332,7 +1851,11 @@ int main() {
     TestPrintfFormatter();
     TestPrintfFamily();
     TestNtFileIo();
+    TestTimeConversions();
+    TestTimeClockAndZones();
+    TestHostTimeZone();
     TestAomRetoldPrologue();
+    TestAomClockFlag();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }

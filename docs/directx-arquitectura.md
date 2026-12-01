@@ -51,3 +51,5 @@ render_core/
 - **macOS mínimo (cerrada):** fijado en **macOS 26** para todo MackyGames; `gpu/` se escribe una sola vez sobre **Metal 4**. Según feedback de usuarios se evaluará si se agrega respaldo Metal 3.
 - **Demo `d3d9_device.cpp` (cerrada):** se mantiene congelada solo como ejemplo/prueba rápida (`hello_d3d9_triangle`), sin invertir trabajo en ella.
 - **Licencia de redistribución de Metal Shader Converter (abierta):** verificar el texto exacto del `LICENSE` del paquete de Apple antes de empaquetar `libmetalirconverter.dylib` en un `.app` (aplica cuando un juego DX12 entre en implementación).
+
+- **Pipelines, prewarm y empaquetado según NX2Apple:** ver [nx2apple-estudio.md](nx2apple-estudio.md).

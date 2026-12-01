@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_time.hpp"
 
 #include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
@@ -207,7 +208,6 @@ bool GuestFill(X64HybridExecutor& ex, uint64_t dst, uint8_t value, uint64_t n) {
 
 // Virtual clock of the executor (shared with KUSER_SHARED_DATA).
 uint64_t VirtualMicros(State&, X64HybridExecutor& ex) { return ex.VirtualMicros(); }
-constexpr uint64_t kFileTimeOrigin = X64HybridExecutor::kFileTimeOrigin;
 
 std::string NormalizeDll(std::string name) {
     name = Lower(name);
@@ -1954,9 +1954,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("OutputDebugStringW", [](X64CpuState&, X64HybridExecutor&) { return true; });
 
     // ---- time ----
-    reg("GetSystemTimeAsFileTime", [st](X64CpuState&, X64HybridExecutor& e) {
-        return e.WriteU64(e.Arg(0), kFileTimeOrigin + VirtualMicros(*st, e) * 10);
-    });
+    // GetSystemTimeAsFileTime / GetSystemTime* / time zones: x64_time.cpp (one shared clock).
+    RegisterX64TimeShims(ex);
     reg("QueryPerformanceCounter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, 1);
         return e.WriteU64(e.Arg(0), VirtualMicros(*st, e) * 10); // 10 MHz

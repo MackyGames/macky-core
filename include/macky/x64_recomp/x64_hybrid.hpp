@@ -262,8 +262,19 @@ public:
     // Virtual clock shared by the time shims and KUSER_SHARED_DATA: 100 executed steps per
     // microsecond, strictly increasing across reads (deterministic runs).
     uint64_t VirtualMicros();
-    // 2026-01-01 00:00:00 UTC as a FILETIME: SystemTime at virtual time 0.
-    static constexpr uint64_t kFileTimeOrigin = 134116992000000000ull;
+    // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
+    // is the host's wall clock when the executor was constructed (a plausible present, so file
+    // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock
+    // then advances only with executed steps. SetFileTimeOrigin pins it for deterministic tests.
+    uint64_t FileTimeOrigin() const { return filetime_origin_; }
+    void SetFileTimeOrigin(uint64_t filetime) { filetime_origin_ = filetime; RefreshSharedData(); }
+    // The same instant as GetSystemTimeAsFileTime: advances the clock (strictly increasing).
+    uint64_t SystemFileTime() { return filetime_origin_ + VirtualMicros() * 10; }
+    // Host wall clock as a FILETIME (100 ns since 1601-01-01 UTC).
+    static uint64_t HostFileTimeNow();
+    // KUSER_SHARED_DATA TimeZoneBias (100 ns units, UTC = local + bias, current including DST) and
+    // TimeZoneId (0 unknown, 1 standard, 2 daylight); kept across Reset().
+    void SetSharedTimeZone(int64_t bias_100ns, uint32_t zone_id) { tz_bias_ = bias_100ns; tz_id_ = zone_id; RefreshSharedData(); }
 
     // From a shim: end the run after this import with ExitRequested.
     void RequestExit(uint64_t code) { exit_requested_ = true; exit_code_ = code; }
@@ -365,6 +376,9 @@ private:
     uint64_t exit_code_ = 0;
     uint64_t step_end_ = 0;
     uint64_t clock_bump_ = 0;
+    uint64_t filetime_origin_ = HostFileTimeNow();
+    int64_t tz_bias_ = 0;
+    uint32_t tz_id_ = 0;
     uint64_t last_refresh_step_ = 0;
     int call_depth_ = 0;
     bool guest_call_failed_ = false;
