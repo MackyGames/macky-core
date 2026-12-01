@@ -362,9 +362,9 @@ struct StateBlockData {
 // Why a draw left the Metal path this frame (P0.5: fallbacks must be visible, not silent).
 // (Lote 12: wireframe, more than 4 stages and texcoord sets > 3 run on Metal: no reason left.)
 enum class FallbackReason : uint32_t {
-    PointList, ShaderFail, Non2dTex, Other, Count
+    PointList, ShaderFail, Non2dTex, FeedbackLoop, Other, Count
 };
-constexpr const char* kFallbackNames[] = {"pointlist", "shader_fail", "non2d_tex", "other"};
+constexpr const char* kFallbackNames[] = {"pointlist", "shader_fail", "non2d_tex", "feedback_loop", "other"};
 static_assert(sizeof(kFallbackNames) / sizeof(kFallbackNames[0]) == static_cast<size_t>(FallbackReason::Count),
               "one name per FallbackReason");
 
@@ -464,15 +464,22 @@ struct Bridge {
     bool discard_new = false;      // a new cause or shader since the last print
     uint64_t discard_last_frame = 0;
     uint64_t shaders_created = 0, shaders_failed = 0;
+    // Draws whose render target was also bound as a texture and still ran on Metal (cumulative):
+    // read it (sampled a copy) / bound on a stage that does not read it. Refused ones are the
+    // "draw: feedback loop" cause.
+    uint64_t feedback_copied = 0, feedback_unbound = 0;
     // Prints the summary: one header line plus one line per cause, worst first. `why`: "present"
     // (a new cause showed up, or the periodic one) or "exit".
     void PrintDiscards(const char* when) {
         uint64_t total_draws = 0;
         for (const auto& kv : discard_causes) total_draws += kv.second.draws;
-        if (discard_causes.empty() && shaders_failed == 0) return;
+        if (discard_causes.empty() && shaders_failed == 0 && feedback_copied == 0 && feedback_unbound == 0) return;
         std::fprintf(stderr, "[x86 D3D9 descartes] %s frame %llu: shaders sin traducir %llu de %llu, draws fuera de Metal %llu, causas=%zu\n",
                      when, static_cast<unsigned long long>(dev.frames), static_cast<unsigned long long>(shaders_failed),
                      static_cast<unsigned long long>(shaders_created), static_cast<unsigned long long>(total_draws), discard_causes.size());
+        if (feedback_copied || feedback_unbound) // drawn on Metal: informative, not a discard
+            std::fprintf(stderr, "[x86 D3D9 descartes]   feedback loop dibujado en Metal: leyendo el RT (copia previa)=%llu, RT ligado sin leer (blanco)=%llu\n",
+                         static_cast<unsigned long long>(feedback_copied), static_cast<unsigned long long>(feedback_unbound));
         std::vector<const std::pair<const std::string, DiscardCause>*> order;
         for (const auto& kv : discard_causes) order.push_back(&kv);
         std::sort(order.begin(), order.end(), [](auto* x, auto* y) {
@@ -3641,6 +3648,7 @@ FallbackReason ClassifyFallback(const char* why) {
         return FallbackReason::PointList;
     if (!std::strcmp(why, "vertex shader not translatable") || !std::strcmp(why, "pixel shader not translatable"))
         return FallbackReason::ShaderFail;
+    if (!std::strcmp(why, "feedback loop")) return FallbackReason::FeedbackLoop;
     return FallbackReason::Other;
 }
 
@@ -3709,12 +3717,19 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
             }
             if (non2d) b.CountFallback(FallbackReason::Non2dTex);
             if (!why && g.count == 0) return true;
+            // Feedback loop (a render target also bound as a texture): the backend copies the
+            // target when the draw reads it and refuses the draw only when that copy fails.
+            const GpuFeedbackLoopStats fb0 = b.gpu->FeedbackLoopStats();
             if (!why && b.gpu->Draw(g)) {
                 t->gpu_newer = true;
                 for (Bridge::GpuTarget* x : extra) if (x) x->gpu_newer = true;
                 ++b.gpu_draws;
+                const GpuFeedbackLoopStats fb1 = b.gpu->FeedbackLoopStats();
+                b.feedback_copied += fb1.copied - fb0.copied;
+                b.feedback_unbound += fb1.unbound - fb0.unbound;
                 return true;
             }
+            if (!why && b.gpu->FeedbackLoopStats().failed != fb0.failed) why = "feedback loop";
             if (!why) why = "backend rejected the draw";
         }
     }

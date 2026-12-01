@@ -350,6 +350,14 @@ struct GpuDrawDesc {
     const uint32_t* ps_bool = nullptr;
 };
 
+// Draws whose render target (one of the colour targets) is also bound as a texture: a feedback
+// loop (MetalBackend::Draw). Cumulative for the backend's life.
+struct GpuFeedbackLoopStats {
+    uint64_t copied = 0;  // the draw reads the target: it sampled a copy taken just before the draw
+    uint64_t unbound = 0; // bound on a fixed-function stage that does not read it: bound as white
+    uint64_t failed = 0;  // the copy could not be made: the draw was refused
+};
+
 /**
  * Pure C++17 interface to the Objective-C++ Metal backend (MTLDevice, CAMetalLayer, MTLRenderPipelineState).
  *
@@ -457,6 +465,7 @@ public:
     GpuShaderCacheStats ShaderCacheStats() const;
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);
+    GpuFeedbackLoopStats FeedbackLoopStats() const;
     // Waits for the GPU and copies the target out (argb: width*height 0xAARRGGBB, other formats
     // converted and clamped to 0..1, missing channels 1; depth optional, read from
     // `depth_stencil`, 0 = the target's own).

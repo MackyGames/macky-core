@@ -71,6 +71,7 @@ struct Stage {
     uint32_t constant = 0; // D3DTSS_CONSTANT (D3DCOLOR), read by D3DTA_CONSTANT (= 6)
     float bump[4] = {0, 0, 0, 0}; // D3DTSS_BUMPENVMAT00, 01, 10, 11
     float lscale = 0, loffset = 0; // D3DTSS_BUMPENVLSCALE / BUMPENVLOFFSET
+    bool tex_is_target = false; // the texture is the render target being drawn (feedback loop)
 };
 
 // One Draw*PrimitiveUP(D3DPT_TRIANGLELIST) with its state.
@@ -104,9 +105,9 @@ std::vector<Vtx> Quad(float l, float t, float r, float b, float z, uint32_t ctl,
 // Runs the same draws through both paths into a W x H target and compares the results.
 class Diff {
 public:
-    Diff(macky::MetalBackend& gpu, const char* name, uint32_t w, uint32_t h, uint32_t clear_argb)
+    Diff(macky::MetalBackend& gpu, const char* name, uint32_t w, uint32_t h, uint32_t clear_argb, uint32_t samples = 1)
         : gpu_(gpu), name_(name), w_(w), h_(h) {
-        rt_ = gpu_.CreateRenderTarget(w, h);
+        rt_ = gpu_.CreateRenderTarget(w, h, macky::GpuTextureFormat::BGRA8, samples);
         assert(rt_);
         gpu_.ClearRenderTarget(rt_, 1u | 2u, clear_argb, 1.0f, nullptr, 0);
         ref_.width = w;
@@ -227,7 +228,7 @@ private:
             st.bump_lscale = in.lscale;
             st.bump_loffset = in.loffset;
             st.constant = in.constant;
-            st.texture = GpuTexture(in.tex);
+            st.texture = in.tex_is_target ? rt_ : GpuTexture(in.tex);
         }
         const bool ok = gpu_.Draw(g);
         if (!ok) std::fprintf(stderr, "[test_d3d9_gpu_vs_ref] %s: MetalBackend::Draw refused the draw\n", name_);
@@ -260,6 +261,8 @@ private:
             auto it = rs.find(st);
             return it != rs.end() ? it->second : 0u;
         };
+        // Feedback loop: the reference samples the target as it was before this draw.
+        const std::vector<uint32_t> target_before = ref_.color;
         for (uint32_t s = 0; s < d.stage_count; ++s) {
             const Stage& in = d.stages[s];
             uint32_t* t = c.tss[s];
@@ -276,7 +279,10 @@ private:
             for (int k = 0; k < 4; ++k) t[7 + k] = fbits(in.bump[k]);
             t[22] = fbits(in.lscale);
             t[23] = fbits(in.loffset);
-            if (in.tex && !in.tex->ref_raw.empty())
+            if (in.tex_is_target)
+                c.textures[s] = {w_, h_, kFmtA8R8G8B8, reinterpret_cast<const uint8_t*>(target_before.data()),
+                                 target_before.size() * 4u};
+            else if (in.tex && !in.tex->ref_raw.empty())
                 c.textures[s] = {in.tex->w, in.tex->h, in.tex->ref_fmt, in.tex->ref_raw.data(), in.tex->ref_raw.size()};
             else if (in.tex)
                 c.textures[s] = {in.tex->w, in.tex->h, kFmtA8R8G8B8, reinterpret_cast<const uint8_t*>(in.tex->px.data()),
@@ -992,6 +998,64 @@ void TestFlatShading(macky::MetalBackend& gpu) {
     assert(smooth.GpuPixels()[12 * W + 14] != 0xFFFF0000u);
 }
 
+// ---- 17) Feedback loop: the render target also bound as the stage-0 texture (D3D9 allows it;
+// DXVK only treats it as a hazard when the stage really reads it).
+//   a) bound on a stage whose ops do not read D3DTA_TEXTURE: the draw must run as if unbound;
+//   b) read (SELECTARG1 TEXTURE, uv mirrored): the draw samples the target as earlier draws
+//      left it, including draws recorded in the same open pass, twice in a row.
+//   c) like b) on a 4x multisampled target.
+// Run on the Metal 4 path and on the Metal 3 one (MACKY_GPU_LEGACY).
+void TestFeedbackLoop(macky::MetalBackend& gpu, bool legacy) {
+    constexpr uint32_t W = 16, H = 16;
+    const float l = -0.5f, t = -0.5f, r = W - 0.5f, b = H - 0.5f;
+    const std::vector<Vtx> gradient = Quad(l, t, r, b, 0.5f, 0xFFFF0000u, 0xFF00FF00u, 0x800000FFu, 0xFFFFFFFFu);
+    Stage diffuse_only;
+    diffuse_only.color_op = TOP_SELECTARG1; diffuse_only.color_arg1 = TA_DIFFUSE;
+    diffuse_only.alpha_op = TOP_SELECTARG1; diffuse_only.alpha_arg1 = TA_DIFFUSE;
+    {
+        Diff diff(gpu, legacy ? "17a_feedback_unread_m3" : "17a_feedback_unread_m4", W, H, 0xFF000000u);
+        DrawCfg d1;
+        d1.verts = gradient;
+        d1.stages[0] = diffuse_only;
+        diff.Draw(d1);
+        DrawCfg d2;
+        d2.verts = Quad(3.5f, 3.5f, 11.5f, 11.5f, 0.5f, 0xFF204060u, 0xFF204060u, 0xFF204060u, 0xFF204060u);
+        d2.stages[0] = diffuse_only;
+        d2.stages[0].color_arg2 = TA_TEXTURE; // SELECTARG1 ignores arg2
+        d2.stages[0].tex_is_target = true;
+        diff.Draw(d2);
+        diff.Compare();
+    }
+    // c) the same on a 4x multisampled target: the draw samples the resolved one-sample image.
+    for (uint32_t samples : {1u, 4u}) {
+        const char* name = samples == 1 ? (legacy ? "17b_feedback_read_m3" : "17b_feedback_read_m4")
+                                        : (legacy ? "17c_feedback_read_msaa4_m3" : "17c_feedback_read_msaa4_m4");
+        Diff diff(gpu, name, W, H, 0xFF000000u, samples);
+        DrawCfg d1;
+        d1.verts = gradient;
+        d1.stages[0] = diffuse_only;
+        diff.Draw(d1);
+        // Mirrored in u and v: pixel (x, y) reads texel (W-1-x, H-1-y) of the previous contents.
+        const Vtx tl{l, t, 0.5f, 1, 0xFFFFFFFFu, 1, 1}, tr{r, t, 0.5f, 1, 0xFFFFFFFFu, 0, 1}, bl{l, b, 0.5f, 1, 0xFFFFFFFFu, 1, 0},
+            br{r, b, 0.5f, 1, 0xFFFFFFFFu, 0, 0};
+        DrawCfg d2;
+        d2.verts = {tl, tr, bl, tr, br, bl};
+        d2.stages[0].color_op = TOP_SELECTARG1; d2.stages[0].color_arg1 = TA_TEXTURE;
+        d2.stages[0].alpha_op = TOP_SELECTARG1; d2.stages[0].alpha_arg1 = TA_TEXTURE;
+        d2.stages[0].tex_is_target = true;
+        diff.Draw(d2);
+        // A plain draw in the same pass, then the mirror again: it must see that draw too.
+        DrawCfg d3;
+        d3.verts = Quad(1.5f, 9.5f, 6.5f, 14.5f, 0.5f, 0xFF10E080u, 0xFF10E080u, 0xFF10E080u, 0xFF10E080u);
+        d3.stages[0] = diffuse_only;
+        diff.Draw(d3);
+        diff.Draw(d2);
+        diff.Compare();
+    }
+    const macky::GpuFeedbackLoopStats fb = gpu.FeedbackLoopStats();
+    assert(fb.copied >= 4 && fb.unbound >= 1 && fb.failed == 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1020,6 +1084,15 @@ int main(int argc, char** argv) {
     TestBumpEnvMap(gpu);
     TestPerStageConstant(gpu);
     TestFlatShading(gpu);
+    TestFeedbackLoop(gpu, false);
+    {
+        setenv("MACKY_GPU_LEGACY", "1", 1);
+        macky::MetalBackend gpu3;
+        const bool ok3 = gpu3.InitializeHeadless(metallib);
+        unsetenv("MACKY_GPU_LEGACY");
+        assert(ok3);
+        TestFeedbackLoop(gpu3, true);
+    }
     std::cout << "[test_d3d9_gpu_vs_ref] all 11 scenarios plus texture ops 17-23 match the reference rasterizer.\n";
     return 0;
 }

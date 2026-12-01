@@ -492,6 +492,7 @@ struct MetalBackend::Impl {
     id<MTLFunction> stretch_vs = nil, stretch_fs = nil;
     bool stretch_tried = false;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> stretch_pipelines;
+    GpuFeedbackLoopStats feedback; // Draw: render targets also sampled by the draw
     id<MTLSamplerState> stretch_samplers[2] = {nil, nil};
     // Readbacks recorded but not collected: the staging buffer, the command buffer serial that
     // fills it (Metal 4 timeline) and, on Metal 3, that command buffer itself.
@@ -1777,6 +1778,62 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
         }
         return v.view ? v.view : tex;
     }
+
+    // Feedback loop (Draw samples a render target it also draws to): a copy of the target's
+    // colour as it stands before the draw, recorded in order with the draws (it ends the open
+    // pass; the draw's pass opens again with a load). Metal has no fragment-to-fragment barrier
+    // inside a render pass (only tile shaders / raster order groups), so a copy is the one way
+    // to read what earlier draws wrote, on Metal 4 and Metal 3 alike. `*base` gets the copy to
+    // Retire once the draw is encoded; the return value is what to bind: sampled like
+    // TextureFor(handle, Tex2D, srgb) samples the target. nil = no copy.
+    id<MTLTexture> SnapshotTarget(uint64_t handle, bool srgb, id<MTLTexture> __strong* base) {
+        auto rit = targets.find(handle);
+        auto tit = textures.find(handle);
+        if (rit == targets.end() || tit == textures.end()) return nil;
+        id<MTLTexture> color = rit->second.color;
+        id<MTLTexture> sampled = tit->second; // swizzled view for R16F / RG16F / R32F
+        const bool swizzled = sampled != color;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:color.pixelFormat
+                                                                                      width:color.width
+                                                                                     height:color.height
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | (swizzled ? MTLTextureUsagePixelFormatView : 0);
+        td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> snap = [device newTextureWithDescriptor:td];
+        if (!snap) return nil;
+        Track(snap);
+        // A pending load-action clear is real contents for the copy. Ending the open pass also
+        // resolves a multisampled target into `color` (StoreAndMultisampleResolve): the copy reads
+        // that one-sample texture, which is what sampling the target reads.
+        ResolvePending(handle);
+        const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+        const MTLSize size = MTLSizeMake(color.width, color.height, 1);
+        MACKY_IF_M4(*this) {
+            id<MTL4ComputeCommandEncoder> copy = M4CopyEncoder();
+            [copy copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:size toTexture:snap
+                 destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+            [copy endEncoding];
+        }
+        if (!use_metal4) {
+            id<MTLBlitCommandEncoder> blit = [OffscreenCommands() blitCommandEncoder];
+            [blit copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:size toTexture:snap
+                 destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+            [blit endEncoding];
+        }
+        *base = snap;
+        id<MTLTexture> view = snap;
+        if (swizzled) {
+            view = [snap newTextureViewWithPixelFormat:color.pixelFormat
+                                           textureType:MTLTextureType2D
+                                                levels:NSMakeRange(0, 1)
+                                                slices:NSMakeRange(0, 1)
+                                               swizzle:sampled.swizzle];
+        } else if (srgb) {
+            const MTLPixelFormat sf = SrgbFormat(color.pixelFormat);
+            if (sf != MTLPixelFormatInvalid) view = [snap newTextureViewWithPixelFormat:sf];
+        }
+        return view ? view : snap;
+    }
 };
 
 namespace {
@@ -3028,7 +3085,36 @@ bool IsIntegerFormat(GpuVertexFormat f) {
     return f == GpuVertexFormat::UByte4 || f == GpuVertexFormat::Short2 || f == GpuVertexFormat::Short4;
 }
 
+// Whether fixed-function stage `s` (< stage_count) reads its texture, as DXVK decides it
+// (D3D9DeviceEx::GetTextureStageArgMask / GetTextureStageStateFlags): an argument the op uses is
+// D3DTA_TEXTURE (2, modifiers stripped; D3DTA_CONSTANT 6 is not a texture read), or the op samples it by itself (BLENDTEXTUREALPHA 13,
+// BLENDTEXTUREALPHAPM 15, BUMPENVMAP 22, BUMPENVMAPLUMINANCE 23), or the previous stage is
+// PREMODULATE (17: ff_fragment multiplies Current by this stage's texture).
+bool FfStageReadsTexture(const GpuDrawDesc& d, uint32_t s) {
+    auto op_reads = [](uint32_t op, uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+        if (op <= 1u) return false; // D3DTOP_DISABLE
+        if (op == 13u || op == 15u || op == 22u || op == 23u) return true;
+        const uint32_t used = op == 2u || op == 17u  ? 0b010u  // SELECTARG1, PREMODULATE: arg1
+                            : op == 3u               ? 0b100u  // SELECTARG2: arg2
+                            : op == 24u || op == 25u ? 0b111u  // MULTIPLYADD, LERP: arg0, arg1, arg2
+                                                     : 0b110u; // the rest: arg1, arg2
+        const uint32_t args[3] = {arg0, arg1, arg2};
+        for (uint32_t i = 0; i < 3; ++i) {
+            if ((used & (1u << i)) && (args[i] & 0xFu) == 2u) return true;
+        }
+        return false;
+    };
+    const GpuTextureStage& st = d.stages[s];
+    if (op_reads(st.color_op, st.color_arg0, st.color_arg1, st.color_arg2)) return true;
+    if (op_reads(st.alpha_op, st.alpha_arg0, st.alpha_arg1, st.alpha_arg2)) return true;
+    return s > 0 && d.stages[s - 1].color_op == 17u;
+}
+
 } // namespace
+
+GpuFeedbackLoopStats MetalBackend::FeedbackLoopStats() const {
+    return impl_ ? impl_->feedback : GpuFeedbackLoopStats{};
+}
 
 bool MetalBackend::Draw(const GpuDrawDesc& d) {
     if (!impl_ || !impl_->device || !impl_->ff_fragment_fn) return false;
@@ -3090,13 +3176,26 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         for (uint64_t h : rt_handles) if (h == tex) return true;
         return false;
     };
+    // Feedback loop: a colour target also bound as a texture. Only what the draw really reads
+    // counts (DXVK UpdateActiveHazardsRT): fixed-function stages per FfStageReadsTexture, pixel
+    // shader samplers in sampler_mask (the translator's dcl'd samplers). A target is one level, so
+    // it is always mip 0 (a surface of another level is another handle: no loop, as in DXVK).
+    // Read: sampled from a copy taken just before the draw (Impl::SnapshotTarget). Bound but not
+    // read: bound as white instead. Never dropped in silence.
     const uint32_t stage_count = psh ? 0u : std::min<uint32_t>(d.stage_count, kGpuMaxStages);
-    for (uint32_t s = 0; s < stage_count; ++s) {
-        if (bound(d.stages[s].texture)) return false; // sampling a target being drawn: feedback loop
-    }
     const uint32_t sampler_mask = psh ? psh->info.sampler_mask : 0u;
+    uint32_t fb_read = 0;   // stages (fixed function) / samplers (pixel shader) that read a target
+    uint32_t fb_unread = 0; // fixed-function stages bound to a target they do not read
+    for (uint32_t s = 0; s < stage_count; ++s) {
+        if (!bound(d.stages[s].texture)) continue;
+        if (FfStageReadsTexture(d, s)) fb_read |= 1u << s;
+        else fb_unread |= 1u << s;
+    }
     for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
-        if ((sampler_mask & (1u << s)) && bound(d.samplers[s].texture)) return false;
+        const uint32_t bit = 1u << s;
+        // A cube / volume sampler reads white from a (2D) target: no loop.
+        if (!(sampler_mask & bit) || ((psh->info.sampler_cube_mask | psh->info.sampler_volume_mask) & bit)) continue;
+        if (bound(d.samplers[s].texture)) fb_read |= bit;
     }
 
     @autoreleasepool {
@@ -3398,6 +3497,47 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             m.Track(m.zero_stream);
         }
 
+        // ---- Feedback loop: copies of the targets the draw reads, before its pass opens.
+        // Kept alive until the draw is encoded, then retired (Metal 4 keeps them to completion).
+        struct FeedbackCopies {
+            Impl& m;
+            id<MTLTexture> base[kGpuMaxSamplers];
+            id<MTLTexture> bind[kGpuMaxSamplers];
+            ~FeedbackCopies() {
+                for (uint32_t i = 0; i < kGpuMaxSamplers; ++i) {
+                    bool first = base[i] != nil;
+                    for (uint32_t j = 0; first && j < i; ++j) first = base[j] != base[i];
+                    if (first) m.Retire(base[i]);
+                }
+            }
+        } fb{m, {}, {}};
+        if (fb_read) {
+            for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
+                if (!(fb_read & (1u << s))) continue;
+                const GpuSamplerState& smp = psh ? static_cast<const GpuSamplerState&>(d.samplers[s])
+                                                 : static_cast<const GpuSamplerState&>(d.stages[s]);
+                const uint64_t h = psh ? d.samplers[s].texture : d.stages[s].texture;
+                // One copy per target and sRGB-ness (two samplers reading one target share it).
+                for (uint32_t j = 0; j < s && !fb.bind[s]; ++j) {
+                    if (!(fb_read & (1u << j))) continue;
+                    const uint64_t hj = psh ? d.samplers[j].texture : d.stages[j].texture;
+                    const uint32_t sj = psh ? d.samplers[j].srgb : d.stages[j].srgb;
+                    if (hj == h && (sj != 0) == (smp.srgb != 0)) { fb.bind[s] = fb.bind[j]; fb.base[s] = fb.base[j]; }
+                }
+                if (!fb.bind[s]) {
+                    id<MTLTexture> base = nil;
+                    fb.bind[s] = m.SnapshotTarget(h, smp.srgb != 0, &base);
+                    fb.base[s] = base;
+                }
+                if (!fb.bind[s]) {
+                    ++m.feedback.failed;
+                    return false;
+                }
+            }
+            ++m.feedback.copied;
+        }
+        if (fb_unread) ++m.feedback.unbound;
+
         if (!m.BeginPass(rt_handles, d.depth_stencil)) return false;
         for (uint64_t h : rt_handles) m.MarkUse(h);
 
@@ -3619,7 +3759,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 const GpuTextureType type = (psh->info.sampler_cube_mask & (1u << s))     ? GpuTextureType::Cube
                                           : (psh->info.sampler_volume_mask & (1u << s)) ? GpuTextureType::Volume
                                                                                         : GpuTextureType::Tex2D;
-                m.EncFragmentTexture(m.TextureFor(smp.texture, type, smp.srgb != 0), s);
+                m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(smp.texture, type, smp.srgb != 0), s);
                 m.EncFragmentSampler(m.SamplerFor(smp), s);
                 m.MarkUse(smp.texture);
             }
@@ -3633,7 +3773,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
                 fu.stages[s].misc[0] = st.result_arg;
                 fu.stages[s].misc[3] = st.constant; // D3DTSS_CONSTANT (D3DCOLOR) for D3DTA_CONSTANT
-                fu.stages[s].misc[1] = st.texture ? 1u : 0u;
+                fu.stages[s].misc[1] = st.texture && !(fb_unread & (1u << s)) ? 1u : 0u;
                 const uint32_t tt = d.texcoords[s].transform;
                 fu.stages[s].misc[2] = ((tt & 0x100u) && (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u) ? 1u : 0u;
                 std::memcpy(fu.stages[s].bump, st.bump_mat, sizeof(fu.stages[s].bump));
@@ -3656,8 +3796,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             if (!m.EncFragmentBytes(&fu, sizeof(fu), 20)) return false;
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
-                const uint64_t th_handle = s < stage_count ? st.texture : 0;
-                m.EncFragmentTexture(m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
+                const uint64_t th_handle = s < stage_count && !(fb_unread & (1u << s)) ? st.texture : 0;
+                m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
                 m.EncFragmentSampler(m.SamplerFor(st), s);
                 m.MarkUse(th_handle);
             }
