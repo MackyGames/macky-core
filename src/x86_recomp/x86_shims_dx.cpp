@@ -980,6 +980,8 @@ constexpr uint32_t D3dFourCC(char a, char b, char c, char d) {
 constexpr uint32_t kD3d9TextureFormats[] = {
     21u, 22u, 23u, 24u, 25u, 26u, // A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4
     50u, 51u, 28u,                // L8, A8L8, A8
+    20u,                          // R8G8B8 (FMT-04): 3 bytes per pixel in the bridge, decoded to BGRA8 like the 16-bit ones
+    60u, 61u, 62u,                // V8U8, L6V5U5, X8L8V8U8 (FMT-05): bump maps, decoded for D3DTOP_BUMPENVMAP
     D3dFourCC('D', 'X', 'T', '1'), D3dFourCC('D', 'X', 'T', '2'), D3dFourCC('D', 'X', 'T', '3'),
     D3dFourCC('D', 'X', 'T', '4'), D3dFourCC('D', 'X', 'T', '5'),
 };
@@ -994,12 +996,20 @@ bool InFormatTable(const uint32_t (&table)[N], uint32_t fmt) {
 }
 
 bool D3d9FormatSupported(uint32_t usage, uint32_t rtype, uint32_t fmt) {
+    // D3DUSAGE_QUERY_LEGACYBUMPMAP (0x8000): only the bump formats the FFP D3DTOP_BUMPENVMAP path samples,
+    // as plain 2D textures (FMT-05). Any other format with it is NOTAVAILABLE.
+    constexpr uint32_t kQueryLegacyBump = 0x8000u;
+    if (usage & kQueryLegacyBump) {
+        const bool bump = fmt == 60u || fmt == 61u || fmt == 62u;
+        if (!bump || rtype != 3u || (usage & (0x1u | 0x2u))) return false;
+        usage &= ~kQueryLegacyBump;
+    }
     constexpr uint32_t kUsageRenderTarget = 0x1u, kUsageDepthStencil = 0x2u;
     // DMAP, QUERY_LEGACYBUMPMAP, QUERY_VERTEXTEXTURE. QUERY_SRGBREAD / QUERY_SRGBWRITE are answered below
     // (Lote A / CAP-01): the backend reads sRGB through an sRGB view of BGRA8 / BC1-3 textures
     // (D3DSAMP_SRGBTEXTURE, metal_backend.mm SrgbFormat) and writes it in the pixel shader to BGRA8 targets
     // (D3DRS_SRGBWRITEENABLE, macky_linear_to_srgb); every other format stays NOTAVAILABLE.
-    constexpr uint32_t kUnsupportedUsage = 0x4000u | 0x8000u | 0x100000u;
+    constexpr uint32_t kUnsupportedUsage = 0x4000u | 0x100000u; // 0x8000 (LEGACYBUMPMAP) handled above
     constexpr uint32_t kQuerySrgbRead = 0x10000u, kQuerySrgbWrite = 0x40000u;
     constexpr uint32_t kUsageAutoGenMipmap = 0x400u;
     constexpr uint32_t kRtSurface = 1u, kRtTexture = 3u, kRtVolumeTexture = 4u, kRtCubeTexture = 5u, kRtVertexBuffer = 6u,
@@ -1316,8 +1326,22 @@ uint32_t EnsureD3d9Vtable(X86HybridExecutor& exec, const std::shared_ptr<DirectX
             !e.Pop32(cpu, afmt) || !e.Pop32(cpu, bfmt) || !e.Pop32(cpu, windowed)) {
             return false;
         }
-        (void)self; (void)afmt; (void)bfmt; (void)windowed;
-        cpu.regs[0] = (adapter == 0 && dev_type == 1u) ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
+        (void)self;
+        // FMT-08 (IDirect3D9::CheckDeviceType, MSDN): D3DERR_INVALIDCALL for an adapter that does not exist or a
+        // device type outside HAL / REF / SW; D3DERR_NOTAVAILABLE for REF / SW (HAL only) and for a format
+        // pair the bridge cannot present. Display formats are the 32-bit ones EnumAdapterModes lists (the
+        // Mac desktop has no 16-bit mode); the back buffer is A8R8G8B8 / X8R8G8B8, or D3DFMT_UNKNOWN (0)
+        // when windowed ("the back buffer format may be UNKNOWN for windowed", MSDN). 16-bit and
+        // A2R10G10B10 back buffers are not offered because CheckDeviceFormat rejects them as render targets.
+        if (adapter != 0 || dev_type < 1u || dev_type > 3u) {
+            cpu.regs[0] = kD3dErrInvalidCall;
+        } else if (dev_type != 1u) {
+            cpu.regs[0] = kD3dErrNotAvailable;
+        } else {
+            const bool display_ok = afmt == D3DFMT_X8R8G8B8 || afmt == D3DFMT_A8R8G8B8;
+            const bool back_ok = bfmt == D3DFMT_X8R8G8B8 || bfmt == D3DFMT_A8R8G8B8 || (windowed && bfmt == 0u);
+            cpu.regs[0] = (display_ok && back_ok) ? static_cast<uint32_t>(D3D_OK) : kD3dErrNotAvailable;
+        }
         return true;
     };
     // 10: CheckDeviceFormat(this, Adapter, DevType, AdapterFmt, Usage, RType, CheckFmt)

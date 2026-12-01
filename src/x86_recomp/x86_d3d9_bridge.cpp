@@ -73,6 +73,7 @@ FormatInfo GetFormatInfo(uint32_t fmt) {
         case FourCC('D', 'X', 'T', '3'):
         case FourCC('D', 'X', 'T', '4'):
         case FourCC('D', 'X', 'T', '5'): return {16, 4};
+        case 20: return {3, 1};                                                  // R8G8B8 (3 bytes per pixel)
         case 27: case 28: case 41: case 50: case 52: return {1, 1};            // R3G3B2, A8, P8, L8, A4L4
         case 23: case 24: case 25: case 26: case 29: case 30:                    // 16-bit RGB
         case 40: case 51: case 60: case 61: case 70: case 73: case 80: case 81: // A8P8, A8L8, V8U8, L6V5U5, D16*, D15S1, L16
@@ -132,6 +133,15 @@ struct Res {
     std::vector<uint8_t> blob;      // shader bytecode / vertex declaration
     uint32_t query_type = 0;
     uint32_t priority = 0, lod = 0;
+    // IDirect3DResource9::SetPrivateData store (RES-02), keyed by the 16 raw GUID bytes. An entry with
+    // `iunknown` (D3DSPD_IUNKNOWN) holds `punk`, an IUnknown the game gave us.
+    struct PrivateData {
+        std::vector<uint8_t> bytes;
+        bool iunknown = false;
+        uint32_t punk = 0;
+    };
+    std::map<std::array<uint8_t, 16>, PrivateData> priv;
+    uint32_t autogen_filter = 2; // SetAutoGenFilterType: D3DTEXF_LINEAR by default (RES-03)
     uint64_t vram_bytes = 0; // charged against Bridge::kVramBudget (D3DPOOL_DEFAULT)
     uint32_t dbg_locks = 0, dbg_updates = 0; // capture diagnostics: how the contents arrived
     uint64_t gen = 1; // bumped whenever `host` changes: GPU copies re-upload when stale
@@ -303,7 +313,9 @@ struct DeviceState {
     std::vector<float> ps_f = std::vector<float>(224 * 4, 0.0f);
     int32_t vs_i[16][4]{}, ps_i[16][4]{};
     uint32_t vs_b[16]{}, ps_b[16]{};
-    uint32_t sw_vp = 0, cur_palette = 0, cursor_visible = 0, npatch = 0;
+    uint32_t sw_vp = 0, cur_palette = 0, cursor_visible = 0, npatch = 0; // npatch: float bits
+    std::map<uint32_t, std::array<uint32_t, 256>> palettes; // SetPaletteEntries: PALETTEENTRY[256] per palette number
+    uint32_t vtextures[4]{}; // D3DVERTEXTEXTURESAMPLER0..3 (257..260): stored, never sampled (no vertex texture fetch)
     bool in_scene = false;
     uint64_t frames = 0, draws = 0;
 };
@@ -592,11 +604,21 @@ struct Bridge {
         return it == res.end() ? nullptr : &it->second;
     }
 
+    // A surface / volume level of a texture: its references also hold the container ("a surface level
+    // keeps its texture alive", IDirect3DTexture9::GetSurfaceLevel; Wine d3d9_surface_AddRef does the
+    // same). The level object itself starts at 0 references (ChildSurface): the container owns it, and
+    // Release never destroys it, only the container does.
+    uint32_t LevelContainer(uint32_t obj) {
+        const Res* r = Find(obj);
+        return (r && r->container && (r->kind == Kind::Surface || r->kind == Kind::Volume)) ? r->container : 0u;
+    }
+
     uint32_t AddRef(uint32_t obj) {
         if (!obj) return 0;
         uint32_t rc = 0;
         exec->ReadGuestU32(obj + 4u, rc);
         exec->WriteGuestU32(obj + 4u, ++rc);
+        if (const uint32_t cont = LevelContainer(obj)) AddRef(cont);
         return rc;
     }
 
@@ -604,9 +626,15 @@ struct Bridge {
         if (!obj) return 0;
         uint32_t rc = 0;
         exec->ReadGuestU32(obj + 4u, rc);
+        const uint32_t prev = rc;
+        const uint32_t cont = LevelContainer(obj);
         rc = rc ? rc - 1u : 0u;
         exec->WriteGuestU32(obj + 4u, rc);
-        if (rc == 0) Destroy(obj);
+        if (cont) {
+            if (prev) Release(cont); // last: may destroy the container (and this object) with it
+        } else if (rc == 0) {
+            Destroy(obj);
+        }
         return rc;
     }
 
@@ -620,9 +648,21 @@ struct Bridge {
                 for (uint32_t surf : bufs) Release(surf);
             }
         }
+        // IUnknown private data die with the resource: the references go back after it is erased.
+        std::vector<uint32_t> held;
+        auto take_private = [&held](Res& x) {
+            for (auto& kv : x.priv)
+                if (kv.second.iunknown && kv.second.punk) held.push_back(kv.second.punk);
+            x.priv.clear();
+        };
+        take_private(*r);
         // Children (surface levels) die with their container; the device keeps its own.
         for (uint32_t c : r->children) {
-            if (c) { ReleaseGpu(c); res.erase(c); }
+            if (c) {
+                if (Res* cr = Find(c)) take_private(*cr);
+                ReleaseGpu(c);
+                res.erase(c);
+            }
         }
         ReleaseGpu(obj);
         state_blocks.erase(obj);
@@ -632,6 +672,9 @@ struct Bridge {
             for (size_t i = 0; i < r->mem.size(); ++i) FreeMem(r->mem[i], SubresourceBytes(*r, static_cast<uint32_t>(i)));
         }
         res.erase(obj);
+        for (uint32_t p : held) {
+            if (Find(p)) Release(p); // only objects of this bridge can be released from here
+        }
     }
 
     // A device binding slot (SetTexture, SetStreamSource, SetIndices, SetVertexDeclaration,
@@ -927,6 +970,29 @@ uint32_t QueryInterfaceAs(Bridge& b, X86HybridExecutor& e, uint32_t self, Kind k
     return kNoInterface;
 }
 
+// GetContainer(riid, ppContainer) of a surface or volume: QueryInterface of its parent texture
+// (a level) or of the device (a stand-alone surface: CreateRenderTarget / CreateOffscreenPlainSurface /
+// CreateDepthStencilSurface), or of the swap chain for the back buffer; the container gains one
+// reference. "D3DERR_INVALIDCALL" on failure (IDirect3DSurface9::GetContainer, MSDN).
+uint32_t ContainerQuery(Bridge& b, X86HybridExecutor& e, uint32_t obj, uint32_t riid, uint32_t pp) {
+    Res* r = b.Find(obj);
+    if (!r || !pp) return kInvalidCall;
+    uint32_t cont = b.dev.self;
+    Kind kind = Kind::Device;
+    if (r->container) {
+        const Res* c = b.Find(r->container);
+        if (!c) return kInvalidCall;
+        cont = r->container;
+        kind = c->kind;
+    }
+    if (QueryInterfaceAs(b, e, cont, kind, riid, pp) == kOk) return kOk;
+    if (!r->container && obj == b.dev.backbuffer && b.dev.swapchain &&
+        QueryInterfaceAs(b, e, b.dev.swapchain, Kind::SwapChain, riid, pp) == kOk)
+        return kOk;
+    e.WriteGuestU32(pp, 0u);
+    return kInvalidCall;
+}
+
 // IUnknown (slots 0..2) and GetDevice (slot 3).
 void FillUnknownSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b) {
     s[0] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
@@ -939,23 +1005,103 @@ void FillUnknownSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b)
     });
     s[1] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return b->AddRef(a[0]); });
     s[2] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { return b->Release(a[0]); });
-    s[3] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->OutRef(a[1], b->dev.self); return kOk; });
+    // GetDevice(ppDevice): "D3DERR_INVALIDCALL" when the out pointer is NULL; the device gains a reference.
+    s[3] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        if (!a[1]) return kInvalidCall;
+        b->OutRef(a[1], b->dev.self);
+        return kOk;
+    });
+}
+
+// ---- SetPrivateData / GetPrivateData / FreePrivateData (RES-02) ------------------------------
+// IDirect3DResource9::SetPrivateData / GetPrivateData / FreePrivateData (MSDN) and Wine
+// d3d9_resource_get_private_data (referentes/wine/dlls/d3d9/d3d9_main.c): data is copied by value;
+// GetPrivateData with pData NULL, or a buffer that is too small, writes the needed size to
+// *pSizeOfData (too small: D3DERR_MOREDATA); an unknown GUID is D3DERR_NOTFOUND. D3DSPD_IUNKNOWN (1)
+// stores an IUnknown pointer (SizeOfData must be sizeof(IUnknown*) = 4): one reference is taken
+// while it is stored and GetPrivateData adds another. Deviation: the references are only counted for
+// objects of this bridge (a guest object of the game cannot be AddRef'ed from a handler), and the
+// stored pointer is never Release'd on a foreign object.
+bool ReadGuid(X86HybridExecutor& e, uint32_t va, std::array<uint8_t, 16>& out) {
+    return va && e.ReadGuestBytes(va, out.data(), out.size());
+}
+
+uint32_t PrivSet(Bridge& b, X86HybridExecutor& e, uint32_t obj, uint32_t guid_va, uint32_t data_va, uint32_t size,
+                 uint32_t flags) {
+    constexpr uint32_t kSpdIUnknown = 1u;
+    Res* r = b.Find(obj);
+    std::array<uint8_t, 16> guid{};
+    if (!r || !ReadGuid(e, guid_va, guid) || !data_va || (flags & ~kSpdIUnknown)) return kInvalidCall;
+    Res::PrivateData d;
+    if (flags & kSpdIUnknown) {
+        if (size != 4u || !e.ReadGuestU32(data_va, d.punk)) return kInvalidCall;
+        d.iunknown = true;
+        d.bytes.resize(4);
+        std::memcpy(d.bytes.data(), &d.punk, 4);
+        if (d.punk && b.Find(d.punk)) b.AddRef(d.punk);
+    } else {
+        d.bytes.resize(size);
+        if (size && !e.ReadGuestBytes(data_va, d.bytes.data(), size)) return kInvalidCall;
+    }
+    r = b.Find(obj); // AddRef does not rehash, but keep the lookup honest
+    uint32_t old_punk = 0;
+    if (auto it = r->priv.find(guid); it != r->priv.end() && it->second.iunknown) old_punk = it->second.punk;
+    r->priv[guid] = std::move(d);
+    if (old_punk && b.Find(old_punk)) b.Release(old_punk);
+    return kOk;
+}
+
+uint32_t PrivGet(Bridge& b, X86HybridExecutor& e, uint32_t obj, uint32_t guid_va, uint32_t data_va, uint32_t size_va) {
+    Res* r = b.Find(obj);
+    std::array<uint8_t, 16> guid{};
+    uint32_t size_in = 0;
+    if (!r || !ReadGuid(e, guid_va, guid) || !size_va || !e.ReadGuestU32(size_va, size_in)) return kInvalidCall;
+    auto it = r->priv.find(guid);
+    if (it == r->priv.end()) return kNotFound;
+    const uint32_t need = static_cast<uint32_t>(it->second.bytes.size());
+    e.WriteGuestU32(size_va, need);
+    if (!data_va) return kOk;
+    if (size_in < need) return 0x887600ABu; // D3DERR_MOREDATA
+    if (need && !e.WriteGuestBytes(data_va, it->second.bytes.data(), need)) return kInvalidCall;
+    if (it->second.iunknown && it->second.punk && b.Find(it->second.punk)) b.AddRef(it->second.punk);
+    return kOk;
+}
+
+uint32_t PrivFree(Bridge& b, X86HybridExecutor& e, uint32_t obj, uint32_t guid_va) {
+    Res* r = b.Find(obj);
+    std::array<uint8_t, 16> guid{};
+    if (!r || !ReadGuid(e, guid_va, guid)) return kInvalidCall;
+    auto it = r->priv.find(guid);
+    if (it == r->priv.end()) return kNotFound;
+    const uint32_t punk = it->second.iunknown ? it->second.punk : 0u;
+    r->priv.erase(it);
+    if (punk && b.Find(punk)) b.Release(punk);
+    return kOk;
+}
+
+void FillPrivateDataSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b) {
+    s[4] = Method(5, [b](X86HybridExecutor& e, const uint32_t* a) { return PrivSet(*b, e, a[0], a[1], a[2], a[3], a[4]); });
+    s[5] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) { return PrivGet(*b, e, a[0], a[1], a[2], a[3]); });
+    s[6] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { return PrivFree(*b, e, a[0], a[1]); });
 }
 
 // IUnknown + IDirect3DResource9 (slots 0..10) shared by surfaces, textures and buffers.
 void FillResourceSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b, uint32_t rtype) {
     FillUnknownSlots(s, b);
-    s[4] = Ret(5, kOk);       // SetPrivateData(refguid, pData, SizeOfData, Flags)
-    s[5] = Ret(4, kNotFound); // GetPrivateData(refguid, pData, pSizeOfData)
-    s[6] = Ret(2, kOk);       // FreePrivateData(refguid)
+    FillPrivateDataSlots(s, b); // SetPrivateData / GetPrivateData / FreePrivateData
+    // SetPriority / GetPriority: "This method returns 0 on non-managed resources" (D3DPOOL_MANAGED = 1),
+    // IDirect3DResource9::SetPriority, MSDN. Priorities are only stored (there is no texture manager).
     s[7] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
         Res* r = b->Find(a[0]);
-        if (!r) return 0u;
+        if (!r || r->pool != 1u) return 0u;
         const uint32_t old = r->priority;
         r->priority = a[1];
         return old;
     });
-    s[8] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { Res* r = b->Find(a[0]); return r ? r->priority : 0u; });
+    s[8] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) {
+        Res* r = b->Find(a[0]);
+        return (r && r->pool == 1u) ? r->priority : 0u;
+    });
     s[9] = Ret(1, kOk); // PreLoad (void)
     s[10] = Ret(1, rtype);
 }
@@ -1024,20 +1170,43 @@ uint32_t ChildSurface(Bridge& b, uint32_t tex_obj, uint32_t sub, Kind child_kind
     t = b.Find(tex_obj); // NewObject may rehash
     if (t && obj) {
         t->children[sub] = obj;
-        // The container holds the child; a GetSurfaceLevel caller adds its own reference.
+        // The container owns the child, which starts with no references of its own: each
+        // GetSurfaceLevel caller adds one (and one on the container, Bridge::AddRef).
+        b.exec->WriteGuestU32(obj + 4u, 0u);
     }
     return obj;
+}
+
+// LockBox(level, pLockedVolume, pBox, Flags) of a volume texture (RES-05): pBox NULL locks the whole
+// level; otherwise D3DBOX {Left, Top, Right, Bottom, Front, Back} must lie inside the level
+// (Left < Right <= width, ...) or the call is D3DERR_INVALIDCALL (IDirect3DVolume9::LockBox, MSDN;
+// Wine validates the box in wined3d_resource_map). pBits points at the box corner, RowPitch is one row
+// of the level and SlicePitch one slice, as for a full lock.
+uint32_t LockBoxAt(X86HybridExecutor& e, Bridge& b, Res& t, uint32_t level, uint32_t locked_va, uint32_t box_va, uint32_t flags) {
+    if (!locked_va || level >= t.levels) return kInvalidCall;
+    const uint32_t w = LevelDim(t.width, level), h = LevelDim(t.height, level), d = LevelDim(t.depth, level);
+    const SurfaceLayout l = Layout(t.format, w, h);
+    uint32_t off = 0;
+    if (box_va) {
+        uint32_t bx[6]{};
+        if (!e.ReadGuestBytes(box_va, bx, sizeof(bx))) return kInvalidCall;
+        if (bx[0] >= bx[2] || bx[2] > w || bx[1] >= bx[3] || bx[3] > h || bx[4] >= bx[5] || bx[5] > d) return kInvalidCall;
+        const FormatInfo fi = GetFormatInfo(t.format);
+        off = bx[4] * l.bytes + (bx[1] / fi.block_dim) * l.pitch + (bx[0] / fi.block_dim) * fi.block_bytes;
+    }
+    const uint32_t mem = b.LockSub(t, level, flags);
+    if (!mem) return kOutOfVideoMemory;
+    e.WriteGuestU32(locked_va, l.pitch);
+    e.WriteGuestU32(locked_va + 4u, l.bytes);
+    e.WriteGuestU32(locked_va + 8u, mem + off);
+    return kOk;
 }
 
 void BuildSurfaceVtable(const std::shared_ptr<Bridge>& b) {
     std::vector<Handler> s(17);
     FillResourceSlots(s, b, kRtSurface);
     // 11: GetContainer(riid, ppContainer)
-    s[11] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
-        Res* r = b->Find(a[0]);
-        b->OutRef(a[2], (r && r->container) ? r->container : b->dev.self);
-        return kOk;
-    });
+    s[11] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { return ContainerQuery(*b, e, a[0], a[1], a[2]); });
     // 12: GetDesc(pDesc)
     s[12] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
@@ -1085,13 +1254,11 @@ void BuildVolumeVtable(const std::shared_ptr<Bridge>& b) {
     // 7 GetContainer, 8 GetDesc, 9 LockBox, 10 UnlockBox (no priority/preload/type).
     std::vector<Handler> s(11);
     FillUnknownSlots(s, b);
-    s[4] = Ret(5, kOk);
-    s[5] = Ret(4, kNotFound);
-    s[6] = Ret(2, kOk);
-    s[7] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
+    FillPrivateDataSlots(s, b);
+    s[7] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetContainer(riid, ppContainer)
         Res* r = b->Find(a[0]);
-        b->OutRef(a[2], (r && r->container) ? r->container : b->dev.self);
-        return kOk;
+        if (!r || !a[2]) return kInvalidCall;
+        return ContainerQuery(*b, e, a[0], a[1], a[2]);
     });
     s[8] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
@@ -1100,17 +1267,11 @@ void BuildVolumeVtable(const std::shared_ptr<Bridge>& b) {
         e.WriteGuestBytes(a[1], d, sizeof(d));
         return kOk;
     });
-    s[9] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
+    s[9] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) { // LockBox(pLockedVolume, pBox, Flags)
         Res* r = b->Find(a[0]);
         Res* t = r ? b->Find(r->container) : nullptr;
-        if (!r || !t || !a[1]) return kInvalidCall;
-        const SurfaceLayout l = Layout(t->format, r->width, r->height);
-        e.WriteGuestU32(a[1], l.pitch);
-        e.WriteGuestU32(a[1] + 4u, l.bytes);
-        const uint32_t mem = b->LockSub(*t, r->level, a[3]);
-        if (!mem) return kOutOfVideoMemory;
-        e.WriteGuestU32(a[1] + 8u, mem);
-        return kOk;
+        if (!r || !t) return kInvalidCall;
+        return LockBoxAt(e, *b, *t, r->level, a[1], a[2], a[3]);
     });
     s[10] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { // UnlockBox
         Res* r = b->Find(a[0]);
@@ -1123,17 +1284,32 @@ void BuildVolumeVtable(const std::shared_ptr<Bridge>& b) {
 
 // IDirect3DBaseTexture9 (slots 11..16).
 void FillBaseTextureSlots(std::vector<Handler>& s, const std::shared_ptr<Bridge>& b) {
+    // SetLOD / GetLOD: the most detailed level of a MANAGED texture, clamped to levels - 1; "returns 0 on
+    // nonmanaged textures" (IDirect3DBaseTexture9::SetLOD, MSDN). Returns the previous value.
     s[11] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
         Res* r = b->Find(a[0]);
-        if (!r) return 0u;
+        if (!r || r->pool != 1u) return 0u;
         const uint32_t old = r->lod;
-        r->lod = a[1];
+        r->lod = std::min(a[1], r->levels ? r->levels - 1u : 0u);
         return old;
     });
-    s[12] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { Res* r = b->Find(a[0]); return r ? r->lod : 0u; });
+    s[12] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) {
+        Res* r = b->Find(a[0]);
+        return (r && r->pool == 1u) ? r->lod : 0u;
+    });
     s[13] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { Res* r = b->Find(a[0]); return r ? r->levels : 0u; });
-    s[14] = Ret(2, kOk);
-    s[15] = Ret(1, 2u); // D3DTEXF_LINEAR
+    // SetAutoGenFilterType / GetAutoGenFilterType: D3DTEXF_NONE is rejected (D3DERR_INVALIDCALL, as Wine
+    // d3d9_texture_2d_SetAutoGenFilterType does); the value round-trips but the generated mips always
+    // use the backend's fixed filter (RES-03: documented deviation).
+    s[14] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) {
+        Res* r = b->Find(a[0]);
+        if (!r || a[1] == 0u) return kInvalidCall;
+        r->autogen_filter = a[1];
+        return kOk;
+    });
+    s[15] = Method(1, [b](X86HybridExecutor&, const uint32_t* a) { Res* r = b->Find(a[0]); return r ? r->autogen_filter : 2u; });
+    // GenerateMipSubLevels (void): mips of AUTOGENMIPMAP textures follow the base level on every upload;
+    // for a texture without that usage the call has no documented effect here, so it is left a no-op.
     s[16] = Ret(1, kOk);
 }
 
@@ -1151,7 +1327,7 @@ void BuildTextureVtable(const std::shared_ptr<Bridge>& b) {
     // 18: GetSurfaceLevel(Level, ppSurfaceLevel)
     s[18] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
         Res* r = b->Find(a[0]);
-        if (!r || a[1] >= r->levels) return kInvalidCall;
+        if (!r || !a[2] || a[1] >= r->levels) return kInvalidCall;
         b->OutRef(a[2], ChildSurface(*b, a[0], a[1], Kind::Surface));
         return kOk;
     });
@@ -1182,7 +1358,7 @@ void BuildCubeTextureVtable(const std::shared_ptr<Bridge>& b) {
     // 18: GetCubeMapSurface(FaceType, Level, ppCubeMapSurface)
     s[18] = Method(4, [b](X86HybridExecutor&, const uint32_t* a) {
         Res* r = b->Find(a[0]);
-        if (!r || a[1] > 5 || a[2] >= r->levels) return kInvalidCall;
+        if (!r || !a[3] || a[1] > 5 || a[2] >= r->levels) return kInvalidCall;
         b->OutRef(a[3], ChildSurface(*b, a[0], a[1] * r->levels + a[2], Kind::Surface));
         return kOk;
     });
@@ -1214,21 +1390,15 @@ void BuildVolumeTextureVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[18] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) {
         Res* r = b->Find(a[0]);
-        if (!r || a[1] >= r->levels) return kInvalidCall;
+        if (!r || !a[2] || a[1] >= r->levels) return kInvalidCall;
         b->OutRef(a[2], ChildSurface(*b, a[0], a[1], Kind::Volume));
         return kOk;
     });
     // 19: LockBox(Level, pLockedVolume, pBox, Flags)
     s[19] = Method(5, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
-        if (!r || !a[2] || a[1] >= r->levels) return kInvalidCall;
-        const SurfaceLayout l = Layout(r->format, LevelDim(r->width, a[1]), LevelDim(r->height, a[1]));
-        e.WriteGuestU32(a[2], l.pitch);
-        e.WriteGuestU32(a[2] + 4u, l.bytes);
-        const uint32_t mem = b->LockSub(*r, a[1], a[4]);
-        if (!mem) return kOutOfVideoMemory;
-        e.WriteGuestU32(a[2] + 8u, mem);
-        return kOk;
+        if (!r) return kInvalidCall;
+        return LockBoxAt(e, *b, *r, a[1], a[2], a[3], a[4]);
     });
     s[20] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // UnlockBox(Level)
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1]);
@@ -3923,7 +4093,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         PublishD3DCursorImage(&img);
         return kOk;
     });
-    s[11] = Ret(4, kOk); // SetCursorPosition(X, Y, Flags) (void): the macOS pointer follows the mouse
+    // SetCursorPosition(X, Y, Flags) (void): a no-op by design (PRES-05). The macOS pointer follows the
+    // mouse and a game cannot warp it from here; the cursor image set by SetCursorProperties is what the
+    // host shows. D3D9 defines no return value to report that.
+    s[11] = Ret(4, kOk);
     s[12] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { // ShowCursor(bShow) -> previous
         const uint32_t prev = b->dev.cursor_visible;
         b->dev.cursor_visible = a[1] ? 1u : 0u;
@@ -4058,7 +4231,21 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (a[1] != 0) return kInvalidCall;
         return RasterStatus(*b, a[2]);
     });
-    s[20] = Ret(2, kOk); // SetDialogBoxMode
+    // SetDialogBoxMode(bEnableDialogs): no effect windowed. Full screen it fails (D3DERR_INVALIDCALL) unless
+    // the device was created with a GDI-compatible back buffer (X1R5G5B5 / R5G6B5 / X8R8G8B8), no
+    // multisampling, D3DSWAPEFFECT_DISCARD, D3DPRESENTFLAG_LOCKABLE_BACKBUFFER and without
+    // D3DCREATE_ADAPTERGROUP_DEVICE, and it is not called between BeginScene and EndScene
+    // (IDirect3DDevice9::SetDialogBoxMode, MSDN). pp: [2] format, [4] multisample, [6] swap effect,
+    // [8] windowed, [11] flags. There are no GDI dialogs to enable: the call only validates.
+    s[20] = Method(2, [b](X86HybridExecutor&, const uint32_t*) {
+        const uint32_t* pp = b->dev.init.pp;
+        if (pp[8]) return kOk;
+        const uint32_t fmt = pp[2];
+        const bool gdi_fmt = fmt == 24u || fmt == 23u || fmt == 22u;
+        const bool ok = gdi_fmt && pp[4] == 0u && pp[6] == 1u && (pp[11] & 0x1u) &&
+                        !(b->dev.init.behavior_flags & 0x200u) && !b->dev.in_scene;
+        return ok ? kOk : kInvalidCall;
+    });
     // SetGammaRamp(iSwapChain, Flags, pRamp) (void): the ramp goes to the direct presentation
     // (present_fragment maps every channel through it). D3DSGR_CALIBRATE (1) asks for a
     // calibrated ramp: there is no calibrator, the ramp is used as given (D3DCAPS2_CANCALIBRATEGAMMA off).
@@ -4545,17 +4732,30 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->state_blocks[obj] = std::move(*rec);
         return kOk;
     });
-    s[62] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.ReadGuestBytes(a[1], b->dev.clip_status, 8); return kOk; });
-    s[63] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestBytes(a[1], b->dev.clip_status, 8); return kOk; });
+    // SetClipStatus / GetClipStatus(pClipStatus): D3DERR_INVALIDCALL for a NULL pointer (Wine
+    // wined3d_device_set_clip_status does the same). The value round-trips; no draw updates ClipUnion /
+    // ClipIntersection (D3DCAPS2 does not advertise clip status), a game reads back what it set.
+    s[62] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[1] || !e.ReadGuestBytes(a[1], b->dev.clip_status, 8)) return kInvalidCall;
+        return kOk;
+    });
+    s[63] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[1] || !e.WriteGuestBytes(a[1], b->dev.clip_status, 8)) return kInvalidCall;
+        return kOk;
+    });
     s[64] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetTexture(Stage, pp)
         if (!a[2]) return kInvalidCall;
-        const uint32_t t = a[1] < 16 ? b->dev.textures[a[1]] : 0u;
+        const uint32_t t = a[1] < 16 ? b->dev.textures[a[1]] : (a[1] >= 257u && a[1] <= 260u) ? b->dev.vtextures[a[1] - 257u] : 0u;
         e.WriteGuestU32(a[2], t);
         if (t) b->AddRef(t);
         return kOk;
     });
     s[65] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // SetTexture(Stage, pTexture)
-        const uint32_t stage = (a[1] >= 257u) ? (a[1] - 257u) : a[1]; // D3DVERTEXTEXTURESAMPLER0..3
+        // D3DVERTEXTEXTURESAMPLER0..3 (257..260) have their own slots: they used to alias pixel stages 0..3
+        // and overwrote their textures (DEV-09). No vertex texture fetch is advertised, so the binding is
+        // kept for GetTexture only (not part of state blocks) and never sampled.
+        if (a[1] >= 257u && a[1] <= 260u) { if (!b->recording) b->BindRef(b->dev.vtextures[a[1] - 257u], a[2]); return kOk; }
+        const uint32_t stage = a[1];
         if (stage < 16) {
             uint32_t& t = b->W().textures[stage];
             if (t != a[2]) { b->Bind(t, a[2]); b->Dirty(kDirtyTextures); }
@@ -4594,12 +4794,21 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return kOk;
     });
     s[70] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { return ValidateDeviceImpl(*b, e, a); }); // SH-01
-    s[71] = Ret(3, kOk); // SetPaletteEntries(PaletteNumber, pEntries)
-    s[72] = Method(3, [](X86HybridExecutor& e, const uint32_t* a) {
-        if (!a[2]) return kInvalidCall;
-        std::vector<uint8_t> z(1024, 0);
-        e.WriteGuestBytes(a[2], z.data(), z.size());
+    // SetPaletteEntries / GetPaletteEntries(PaletteNumber, pEntries): 256 PALETTEENTRY (4 bytes) per palette;
+    // they round-trip. Nothing samples them: P8 / A8P8 and D3DPTEXTURECAPS_ALPHAPALETTE are not advertised
+    // (CheckDeviceFormat rejects them, TextureCaps has no ALPHAPALETTE), so a game cannot create a palettized
+    // texture here. A palette never set reads back as zeros. NULL pointer: D3DERR_INVALIDCALL.
+    s[71] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
+        std::array<uint32_t, 256> pal{};
+        if (!a[2] || !e.ReadGuestBytes(a[2], pal.data(), sizeof(pal))) return kInvalidCall;
+        b->dev.palettes[a[1]] = pal;
         return kOk;
+    });
+    s[72] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
+        if (!a[2]) return kInvalidCall;
+        std::array<uint32_t, 256> pal{};
+        if (auto it = b->dev.palettes.find(a[1]); it != b->dev.palettes.end()) pal = it->second;
+        return e.WriteGuestBytes(a[2], pal.data(), sizeof(pal)) ? kOk : kInvalidCall;
     });
     s[73] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.cur_palette = a[1]; return kOk; });
     s[74] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { if (a[1]) e.WriteGuestU32(a[1], b->dev.cur_palette); return kOk; });
@@ -4618,9 +4827,21 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     // BehaviorFlags (SOFTWARE_VERTEXPROCESSING: TRUE; HARDWARE and MIXED: FALSE), see CreateGuestD3d9Device.
     s[77] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.sw_vp = a[1]; return kOk; });
     s[78] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { return b->dev.sw_vp; });
+    // SetNPatchMode(float nSegments) / GetNPatchMode: N-patches are OFF and declared so (DevCaps has no
+    // D3DDEVCAPS_NPATCHES / RTPATCHES / QUINTICRTPATCHES; "less than 1.0 disables N-patches", MSDN). The value
+    // round-trips and tessellates nothing. GetNPatchMode returns a float: ST(0) gets it (x87 callers read it)
+    // and EAX carries the same bits for the rare caller that does not.
     s[79] = Method(2, [b](X86HybridExecutor&, const uint32_t* a) { b->dev.npatch = a[1]; return kOk; });
-    // 80: GetNPatchMode returns a float; x87 callers read ST(0), which this bridge cannot set: 0.0 in EAX.
-    s[80] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { return b->dev.npatch; });
+    s[80] = [b](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t self = 0;
+        if (!e.Pop32(cpu, self)) return false;
+        float f = 0.0f;
+        std::memcpy(&f, &b->dev.npatch, sizeof(f));
+        cpu.top = (cpu.top - 1) & 7;
+        cpu.st[cpu.top] = static_cast<double>(f);
+        cpu.regs[0] = b->dev.npatch;
+        return true;
+    };
     // MACKY_TRACE_DRAWS=N: describe every draw of frames 1, N, 2N... (pipeline choice, inputs).
     static const uint64_t trace_every = [] {
         const char* v = std::getenv("MACKY_TRACE_DRAWS");
@@ -4814,9 +5035,12 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         if (b->dev.indices) b->AddRef(b->dev.indices);
         return kOk;
     });
-    s[115] = Ret(4, kOk); // DrawRectPatch(Handle, pNumSegs, pRectPatchInfo)
-    s[116] = Ret(4, kOk); // DrawTriPatch(Handle, pNumSegs, pTriPatchInfo)
-    s[117] = Ret(2, kOk); // DeletePatch(Handle)
+    // DrawRectPatch / DrawTriPatch / DeletePatch (DEV-08): higher-order surfaces are not supported
+    // (D3DDEVCAPS_RTPATCHES off), and the documented failure is D3DERR_INVALIDCALL; answering S_OK would
+    // make the surface vanish without telling the game (Wine returns S_OK for Draw*, INVALIDCALL for Delete).
+    s[115] = Ret(4, kInvalidCall); // DrawRectPatch(Handle, pNumSegs, pRectPatchInfo)
+    s[116] = Ret(4, kInvalidCall); // DrawTriPatch(Handle, pNumSegs, pTriPatchInfo)
+    s[117] = Ret(2, kInvalidCall); // DeletePatch(Handle)
     // 118: CreateQuery(Type, ppQuery). NULL ppQuery asks whether the type is supported.
     s[118] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) {
         const uint32_t type = a[1];

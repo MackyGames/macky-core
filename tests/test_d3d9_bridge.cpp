@@ -3858,6 +3858,231 @@ void BuildBindRefScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] SetTexture holds a device reference (bind / rebind / unbind) OK.\n"; });
 }
 
+
+// ---- COM contract, P3 rows (docs/d3d9-brechas.md Lote E): private data, level refcounts, GetContainer,
+// LockBox boxes, SetLOD / SetPriority on non-managed resources, AutoGenFilterType, clip status, palettes,
+// N-patch mode, patches, SetDialogBoxMode, CheckDeviceFormat of bump / R8G8B8 / palettized, CheckDeviceType.
+void BuildContractScript(Script& s, Env& env) {
+    constexpr uint32_t kRelease = 2, kSetPrivateData = 4, kGetPrivateData = 5, kFreePrivateData = 6, kSetPriority = 7,
+                       kGetPriority = 8, kSetLOD = 11, kGetLOD = 12, kSetAutoGen = 14, kGetAutoGen = 15,
+                       kGetSurfaceLevel = 18, kCreateVolumeTexture = 24;
+    constexpr uint32_t kMoreData = 0x887600ABu, kNotFound = 0x88760866u;
+    constexpr uint32_t kDevSetDialogBoxMode = 20, kDevSetClipStatus = 62, kDevGetClipStatus = 63, kDevSetPalette = 71,
+                       kDevGetPalette = 72, kDevSetNPatch = 79, kDevGetNPatch = 80, kDevDrawRectPatch = 115,
+                       kDevDeletePatch = 117;
+    constexpr uint32_t kD3d9CheckDeviceType = 9;
+    constexpr uint32_t kFmtR8G8B8 = 20, kFmtV8U8 = 60, kFmtL6V5U5 = 61, kFmtX8L8V8U8 = 62, kFmtP8 = 41, kFmtA8P8 = 40;
+    static uint32_t buf = 0, guid = 0, guid2 = 0, tex = 0, surf = 0, vol = 0, voltex = 0, volv = 0, iid_tex = 0, got = 0;
+    static uint32_t pal = 0, pal_out = 0;
+    s.Host([&env] {
+        buf = env.e.GuestAlloc(1200u);
+        guid = env.e.GuestAlloc(16u);
+        guid2 = env.e.GuestAlloc(16u);
+        iid_tex = env.e.GuestAlloc(16u);
+        pal = env.e.GuestAlloc(1024u);
+        pal_out = env.e.GuestAlloc(1024u);
+        assert(buf && guid && guid2 && iid_tex && pal && pal_out);
+        const GuidBytes g1 = Guid(0x12345678, 0x1111, 0x2222, {1, 2, 3, 4, 5, 6, 7, 8});
+        const GuidBytes g2 = Guid(0x87654321, 0x3333, 0x4444, {8, 7, 6, 5, 4, 3, 2, 1});
+        const GuidBytes it = Guid(0x85C31227, 0x3DE5, 0x4F00, {0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5});
+        env.e.WriteGuestBytes(guid, g1.b, 16);
+        env.e.WriteGuestBytes(guid2, g2.b, 16);
+        env.e.WriteGuestBytes(iid_tex, it.b, 16);
+        std::vector<uint32_t> p(256);
+        for (uint32_t i = 0; i < 256; ++i) p[i] = 0xFF000000u | (i * 0x010203u);
+        env.e.WriteGuestBytes(pal, p.data(), 1024u);
+    });
+    auto refs = [&env](uint32_t obj) { return env.U32(obj + 4u); };
+
+    // DEFAULT-pool texture 8x8 (non-managed) and a 4x4x4 MANAGED volume texture with 3 levels.
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 0u, 0u, kFmtA8R8G8B8, 0u, env.out, 0u}; });
+    s.Host([&env] { tex = env.U32(env.out); assert(tex); });
+    s.ComOk(env.dev, kCreateVolumeTexture, [&env] { return std::vector<uint32_t>{4u, 4u, 4u, 3u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { voltex = env.U32(env.out); assert(voltex); });
+
+    // ---- RES-02 private data: copy by value, MOREDATA / size query, NOTFOUND, replace, free.
+    s.Host([&env] { const uint32_t d[3] = {0xA1A1A1A1u, 0xB2B2B2B2u, 0xC3C3C3C3u}; env.e.WriteGuestBytes(buf, d, sizeof(d)); });
+    s.Com(tex, kSetPrivateData, [] { return std::vector<uint32_t>{guid, buf, 12u, 0u}; }, [](uint32_t hr) { assert(hr == kOk); });
+    s.Host([&env] { // the caller's buffer changes: the stored copy must not
+        const uint32_t d[3] = {0, 0, 0};
+        env.e.WriteGuestBytes(buf, d, sizeof(d));
+        env.e.WriteGuestU32(buf + 64u, 12u);
+    });
+    s.Com(tex, kGetPrivateData, [] { return std::vector<uint32_t>{guid, 0u, buf + 64u}; }, [&env](uint32_t hr) { // pData NULL: size only
+        assert(hr == kOk && env.U32(buf + 64u) == 12u);
+    });
+    s.Host([&env] { env.e.WriteGuestU32(buf + 64u, 4u); });
+    s.Com(tex, kGetPrivateData, [] { return std::vector<uint32_t>{guid, buf + 128u, buf + 64u}; }, [&env](uint32_t hr) {
+        assert(hr == kMoreData && env.U32(buf + 64u) == 12u);
+    });
+    s.Host([&env] { env.e.WriteGuestU32(buf + 64u, 12u); });
+    s.Com(tex, kGetPrivateData, [] { return std::vector<uint32_t>{guid, buf + 128u, buf + 64u}; }, [&env](uint32_t hr) {
+        assert(hr == kOk && env.U32(buf + 128u) == 0xA1A1A1A1u && env.U32(buf + 136u) == 0xC3C3C3C3u);
+    });
+    s.Com(tex, kGetPrivateData, [] { return std::vector<uint32_t>{guid2, buf + 128u, buf + 64u}; }, [](uint32_t hr) { assert(hr == kNotFound); });
+    s.Com(tex, kSetPrivateData, [] { return std::vector<uint32_t>{guid, buf, 4u, 0u}; }, [](uint32_t hr) { assert(hr == kOk); }); // replaces
+    s.Host([&env] { env.e.WriteGuestU32(buf + 64u, 16u); });
+    s.Com(tex, kGetPrivateData, [] { return std::vector<uint32_t>{guid, buf + 128u, buf + 64u}; }, [&env](uint32_t hr) { assert(hr == kOk && env.U32(buf + 64u) == 4u); });
+    s.Com(tex, kSetPrivateData, [] { return std::vector<uint32_t>{guid, buf, 4u, 2u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // unknown flag
+    s.Com(tex, kSetPrivateData, [] { return std::vector<uint32_t>{guid, 0u, 4u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // pData NULL
+    s.Com(tex, kSetPrivateData, [] { return std::vector<uint32_t>{guid, buf, 8u, 1u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // IUNKNOWN, wrong size
+    s.Com(tex, kFreePrivateData, [] { return std::vector<uint32_t>{guid}; }, [](uint32_t hr) { assert(hr == kOk); });
+    s.Com(tex, kFreePrivateData, [] { return std::vector<uint32_t>{guid}; }, [](uint32_t hr) { assert(hr == kNotFound); });
+    // D3DSPD_IUNKNOWN with a bridge object (the volume texture): one reference while stored, +1 on Get.
+    s.Host([&env, refs] { env.e.WriteGuestU32(buf, voltex); assert(refs(voltex) == 1u); });
+    s.Com(tex, kSetPrivateData, [] { return std::vector<uint32_t>{guid, buf, 4u, 1u}; }, [refs](uint32_t hr) { assert(hr == kOk && refs(voltex) == 2u); });
+    s.Host([&env] { env.e.WriteGuestU32(buf + 64u, 4u); });
+    s.Com(tex, kGetPrivateData, [] { return std::vector<uint32_t>{guid, buf + 128u, buf + 64u}; }, [&env, refs](uint32_t hr) {
+        assert(hr == kOk && env.U32(buf + 128u) == voltex && refs(voltex) == 3u);
+    });
+    s.Com(voltex, kRelease, {}, [](uint32_t rc) { assert(rc == 2u); });
+    s.Com(tex, kFreePrivateData, [] { return std::vector<uint32_t>{guid}; }, [refs](uint32_t hr) { assert(hr == kOk && refs(voltex) == 1u); });
+    // A volume level (IDirect3DVolume9) takes private data too.
+    s.ComOk(voltex, 18, [&env] { return std::vector<uint32_t>{1u, env.out}; }); // GetVolumeLevel(1)
+    s.Host([&env, refs] { volv = env.U32(env.out); assert(volv && refs(volv) == 1u && refs(voltex) == 2u); });
+    s.Host([&env] { env.e.WriteGuestU32(buf, 0xFEEDu); });
+    s.Com(volv, kSetPrivateData, [] { return std::vector<uint32_t>{guid, buf, 4u, 0u}; }, [](uint32_t hr) { assert(hr == kOk); });
+    s.Host([&env] { env.e.WriteGuestU32(buf + 64u, 4u); });
+    s.Com(volv, kGetPrivateData, [] { return std::vector<uint32_t>{guid, buf + 128u, buf + 64u}; }, [&env](uint32_t hr) { assert(hr == kOk && env.U32(buf + 128u) == 0xFEEDu); });
+
+    // ---- Level refcounts: a level keeps its container alive; GetContainer answers by IID.
+    s.Com(voltex, kRelease, {}, [](uint32_t rc) { assert(rc == 1u); }); // the texture is held only by its level now
+    s.Com(volv, 8, [&env] { return std::vector<uint32_t>{env.out}; }, [&env](uint32_t hr) { // GetDesc: level 1 of 4x4x4 = 2x2x2
+        assert(hr == kOk && env.U32(env.out) == kFmtA8R8G8B8 && env.U32(env.out + 4u) == 2u);
+        assert(env.U32(env.out + 16u) == 2u && env.U32(env.out + 20u) == 2u && env.U32(env.out + 24u) == 2u);
+    });
+    s.Com(volv, 7, [&env] { return std::vector<uint32_t>{iid_tex, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // not a 2D texture
+    s.Com(volv, 7, [] { return std::vector<uint32_t>{iid_tex, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });          // NULL out
+    s.Com(volv, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); }); // last reference of the level: the texture goes too
+    // Surface level of a 2D texture: GetContainer(IID_IDirect3DTexture9) = the texture, +1 ref on it.
+    s.ComOk(tex, kGetSurfaceLevel, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env, refs] { surf = env.U32(env.out); assert(surf && refs(tex) == 2u && refs(surf) == 1u); });
+    s.Com(surf, 11, [&env] { return std::vector<uint32_t>{iid_tex, env.out}; }, [&env, refs](uint32_t hr) {
+        assert(hr == kOk && env.U32(env.out) == tex && refs(tex) == 3u);
+    });
+    s.Com(tex, kRelease, {}, [](uint32_t rc) { assert(rc == 2u); }); // GetContainer's reference
+    s.Com(surf, 3, [] { return std::vector<uint32_t>{0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // GetDevice(NULL)
+    s.Com(tex, kRelease, {}, [](uint32_t rc) { assert(rc == 1u); }); // the creation reference: the level keeps the texture alive
+    s.Com(surf, 12, [&env] { return std::vector<uint32_t>{env.out}; }, [&env](uint32_t hr) { assert(hr == kOk && env.U32(env.out + 24u) == 8u); });
+    s.Com(surf, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); }); // level's last reference: texture destroyed with it
+
+    // ---- RES-05 LockBox with a box; volume texture and volume level agree.
+    s.ComOk(env.dev, kCreateVolumeTexture, [&env] { return std::vector<uint32_t>{4u, 4u, 4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] {
+        voltex = env.U32(env.out);
+        assert(voltex);
+        const uint32_t bx[6] = {1u, 2u, 3u, 4u, 1u, 3u}; // x 1..3, y 2..4, z 1..3
+        env.e.WriteGuestBytes(buf + 256u, bx, sizeof(bx));
+    });
+    s.Com(voltex, 19, [] { return std::vector<uint32_t>{0u, buf + 512u, 0u, 0u}; }, [&env](uint32_t hr) { // whole level
+        assert(hr == kOk && env.U32(buf + 512u) == 16u && env.U32(buf + 516u) == 64u);
+        env.e.WriteGuestU32(buf + 600u, env.U32(buf + 520u));
+    });
+    // (still locked: the nested lock shares the staging block, so the corner offset is comparable)
+    s.Com(voltex, 19, [] { return std::vector<uint32_t>{0u, buf + 512u, buf + 256u, 0u}; }, [&env](uint32_t hr) {
+        const uint32_t base = env.U32(buf + 600u);
+        assert(hr == kOk && env.U32(buf + 512u) == 16u && env.U32(buf + 516u) == 64u);
+        assert(env.U32(buf + 520u) == base + 1u * 64u + 2u * 16u + 1u * 4u); // Front * slice + Top * row + Left * 4
+    });
+    for (int bad = 0; bad < 4; ++bad) {
+        s.Host([&env, bad] {
+            uint32_t bx[6] = {0u, 0u, 4u, 4u, 0u, 4u};
+            if (bad == 0) bx[2] = 5u;              // Right > width
+            if (bad == 1) { bx[0] = 2u; bx[2] = 2u; } // empty in x
+            if (bad == 2) bx[5] = 0u;              // Back <= Front
+            if (bad == 3) bx[3] = 9u;              // Bottom > height
+            env.e.WriteGuestBytes(buf + 300u, bx, sizeof(bx));
+        });
+        s.Com(voltex, 19, [] { return std::vector<uint32_t>{0u, buf + 512u, buf + 300u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    }
+    s.Com(voltex, 19, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // NULL pLockedVolume
+    s.ComOk(voltex, 18, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] { vol = env.U32(env.out); assert(vol); });
+    s.Com(vol, 9, [] { return std::vector<uint32_t>{buf + 512u, buf + 256u, 0u}; }, [&env](uint32_t hr) { // IDirect3DVolume9::LockBox
+        assert(hr == kOk && env.U32(buf + 520u) == env.U32(buf + 600u) + 1u * 64u + 2u * 16u + 1u * 4u);
+    });
+    s.ComOk(vol, 10, {});
+    s.ComOk(voltex, 20, [] { return std::vector<uint32_t>{0u}; });
+
+    // ---- Non-managed resource: SetLOD / SetPriority return 0 and store nothing (docs); managed: clamp.
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 0u, 0u, kFmtA8R8G8B8, 0u, env.out, 0u}; }); // DEFAULT
+    s.Host([&env] { tex = env.U32(env.out); assert(tex); });
+    s.Com(tex, kSetLOD, [] { return std::vector<uint32_t>{2u}; }, [](uint32_t r) { assert(r == 0u); });
+    s.Com(tex, kGetLOD, {}, [](uint32_t r) { assert(r == 0u); });
+    s.Com(tex, kSetPriority, [] { return std::vector<uint32_t>{7u}; }, [](uint32_t r) { assert(r == 0u); });
+    s.Com(tex, kGetPriority, {}, [](uint32_t r) { assert(r == 0u); });
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 0u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; }); // MANAGED, 4 levels
+    s.Host([&env] { got = env.U32(env.out); assert(got); });
+    s.Com(got, kSetLOD, [] { return std::vector<uint32_t>{9u}; }, [](uint32_t r) { assert(r == 0u); });
+    s.Com(got, kGetLOD, {}, [](uint32_t r) { assert(r == 3u); }); // clamped to levels - 1
+    s.Com(got, kSetPriority, [] { return std::vector<uint32_t>{7u}; }, [](uint32_t r) { assert(r == 0u); });
+    s.Com(got, kGetPriority, {}, [](uint32_t r) { assert(r == 7u); });
+    // AutoGenFilterType: NONE rejected, the value round-trips, LINEAR (2) by default.
+    s.Com(got, kGetAutoGen, {}, [](uint32_t r) { assert(r == 2u); });
+    s.Com(got, kSetAutoGen, [] { return std::vector<uint32_t>{0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(got, kSetAutoGen, [] { return std::vector<uint32_t>{1u}; }, [](uint32_t hr) { assert(hr == kOk); });
+    s.Com(got, kGetAutoGen, {}, [](uint32_t r) { assert(r == 1u); });
+
+    // ---- DEV-10 clip status / palettes, DEV-08 patches, N-patch mode, SetDialogBoxMode.
+    s.Com(env.dev, kDevSetClipStatus, [] { return std::vector<uint32_t>{0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kDevGetClipStatus, [] { return std::vector<uint32_t>{0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Host([&env] { const uint32_t c[2] = {0x3Fu, 0x01u}; env.e.WriteGuestBytes(buf + 700u, c, 8); });
+    s.ComOk(env.dev, kDevSetClipStatus, [] { return std::vector<uint32_t>{buf + 700u}; });
+    s.ComOk(env.dev, kDevGetClipStatus, [] { return std::vector<uint32_t>{buf + 720u}; });
+    s.Host([&env] { assert(env.U32(buf + 720u) == 0x3Fu && env.U32(buf + 724u) == 1u); });
+    s.Com(env.dev, kDevSetPalette, [] { return std::vector<uint32_t>{3u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kDevGetPalette, [] { return std::vector<uint32_t>{3u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.ComOk(env.dev, kDevSetPalette, [] { return std::vector<uint32_t>{3u, pal}; });
+    s.ComOk(env.dev, kDevGetPalette, [] { return std::vector<uint32_t>{3u, pal_out}; });
+    s.Host([&env] { assert(env.U32(pal_out + 4u * 200u) == (0xFF000000u | (200u * 0x010203u))); });
+    s.ComOk(env.dev, kDevGetPalette, [] { return std::vector<uint32_t>{9u, pal_out}; }); // never set: zeros
+    s.Host([&env] { assert(env.U32(pal_out + 4u * 200u) == 0u); });
+    s.Com(env.dev, kDevDrawRectPatch, [] { return std::vector<uint32_t>{1u, 0u, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kDevDeletePatch, [] { return std::vector<uint32_t>{1u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.ComOk(env.dev, kDevSetNPatch, [] { return std::vector<uint32_t>{FloatBits(2.0f)}; });
+    s.Com(env.dev, kDevGetNPatch, {}, [](uint32_t eax) { assert(eax == FloatBits(2.0f)); });
+    s.ComOk(env.dev, kDevSetNPatch, [] { return std::vector<uint32_t>{FloatBits(0.0f)}; });
+    s.ComOk(env.dev, kDevSetDialogBoxMode, [] { return std::vector<uint32_t>{1u}; }); // windowed device: no effect
+
+    // ---- Formats: bump and R8G8B8 announced, palettized not; LEGACYBUMPMAP only on bump formats.
+    ExpectFormat(s, env, 0u, kRtypeTexture, kFmtV8U8, kOk);
+    ExpectFormat(s, env, 0u, kRtypeTexture, kFmtL6V5U5, kOk);
+    ExpectFormat(s, env, 0u, kRtypeTexture, kFmtX8L8V8U8, kOk);
+    ExpectFormat(s, env, 0x8000u, kRtypeTexture, kFmtV8U8, kOk);
+    ExpectFormat(s, env, 0x8000u, kRtypeTexture, kFmtA8R8G8B8, kNotAvailable);
+    ExpectFormat(s, env, 0x1u, kRtypeTexture, kFmtV8U8, kNotAvailable); // not a render target
+    ExpectFormat(s, env, 0u, kRtypeTexture, kFmtR8G8B8, kOk);
+    ExpectFormat(s, env, 0u, kRtypeTexture, kFmtP8, kNotAvailable);
+    ExpectFormat(s, env, 0u, kRtypeTexture, kFmtA8P8, kNotAvailable);
+    // R8G8B8 is 3 bytes per pixel: an 8x4 level has a 24-byte pitch.
+    s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 4u, 1u, 0u, kFmtR8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { got = env.U32(env.out); assert(got); });
+    s.ComOk(got, kTexLockRect, [] { return std::vector<uint32_t>{0u, buf + 800u, 0u, 0u}; });
+    s.Host([&env] { assert(env.U32(buf + 800u) == 24u); });
+    s.ComOk(got, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+
+    // ---- CheckDeviceType (FMT-08): (adapter, type, display, back buffer, windowed).
+    auto check_type = [&s, &env](uint32_t adapter, uint32_t type, uint32_t afmt, uint32_t bfmt, uint32_t windowed, uint32_t expect) {
+        s.Com(env.d3d9, kD3d9CheckDeviceType, [=] { return std::vector<uint32_t>{adapter, type, afmt, bfmt, windowed}; },
+              [=](uint32_t hr) {
+                  if (hr != expect)
+                      std::cerr << "[test_d3d9_bridge] CheckDeviceType(" << adapter << "," << type << "," << afmt << "," << bfmt << ","
+                                << windowed << ") = 0x" << std::hex << hr << std::dec << "\n";
+                  assert(hr == expect);
+              });
+    };
+    check_type(0u, 1u, kFmtX8R8G8B8, kFmtX8R8G8B8, 0u, kOk);
+    check_type(0u, 1u, kFmtX8R8G8B8, kFmtA8R8G8B8, 1u, kOk);
+    check_type(0u, 1u, kFmtX8R8G8B8, 0u, 1u, kOk);                // windowed D3DFMT_UNKNOWN back buffer
+    check_type(0u, 1u, kFmtX8R8G8B8, 0u, 0u, kNotAvailable);      // not windowed
+    check_type(0u, 1u, 23u, 23u, 0u, kNotAvailable);              // R5G6B5: no 16-bit desktop
+    check_type(0u, 1u, kFmtX8R8G8B8, 23u, 1u, kNotAvailable);
+    check_type(0u, 2u, kFmtX8R8G8B8, kFmtX8R8G8B8, 0u, kNotAvailable); // REF
+    check_type(0u, 9u, kFmtX8R8G8B8, kFmtX8R8G8B8, 0u, kInvalidCall);  // no such device type
+    check_type(1u, 1u, kFmtX8R8G8B8, kFmtX8R8G8B8, 0u, kInvalidCall);  // no such adapter
+    s.Host([] { std::cout << "[test_d3d9_bridge] COM contract P3 (private data, level refcounts, LockBox box, LOD, clip, palettes, patches, formats, CheckDeviceType) OK.\n"; });
+}
+
 // ---- ProcessVertices with a vertex shader (CPU interpreter of macky::ir) and the two FFP gaps
 // (tweening interpolates the normal too; UBYTE4N blend indices scale by 255 like on the GPU).
 
@@ -4154,6 +4379,7 @@ int main(int argc, char** argv) {
     BuildCapsScript(script, env);
     BuildQueryInterfaceScript(script, env);
     BuildBindRefScript(script, env);
+    BuildContractScript(script, env);
     StderrCapture capture;
     std::string gpu_log;
     BuildStencilScript(script, env, gpu_ok, capture, gpu_log);
