@@ -7,9 +7,11 @@
 #include "x86_shims_kernel_misc.hpp"
 #include "x86_shims_winmm_mmio.hpp"
 #include "x86_shims_dxdiag.hpp"
+#include "macky/dev_console.hpp"
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <climits>
 #include <cmath>
@@ -493,12 +495,16 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     if (static_cast<uint64_t>(image_base_) + pe.SizeOfImage() > static_cast<uint64_t>(guest_base_) + memory_size) return false;
     main_size_ = memory_size;
     teb_committed_ = false;
+    main_lo_ = 0xFFFFFFFFu;
+    main_hi_ = 0;
     if (!memory_.Reset() || !memory_.Commit(guest_base_, main_size_) ||
         !memory_.Commit(kTrampolineBase, kTrampolineSpan) || !memory_.Commit(kTebBase, kTebSize)) {
         main_size_ = 0;
         return false;
     }
     teb_committed_ = true;
+    main_lo_ = std::max<uint32_t>(guest_base_, kNullGuardEnd);
+    main_hi_ = static_cast<uint64_t>(guest_base_) + main_size_;
     dynamic_regions_.clear();
     heap_live_.clear();
     heap_free_small_.clear();
@@ -665,13 +671,18 @@ X86HybridExecutor::TrampSlot* X86HybridExecutor::AdoptTrampoline(uint32_t va, ui
     if (idx == UINT32_MAX) { // unaligned VA (never produced today): no slot, a transient one per call
         static thread_local TrampSlot scratch;
         auto h = import_handlers_.find(t->second);
-        scratch = {&t->second, h != import_handlers_.end() ? &*h : nullptr};
+        scratch = {&t->second, h != import_handlers_.end() ? &*h : nullptr, IsLeafImport(t->second)};
         return &scratch;
     }
     if (idx >= tramp_slots_.size()) tramp_slots_.resize(idx + 1u);
     auto h = import_handlers_.find(t->second);
-    tramp_slots_[idx] = {&t->second, h != import_handlers_.end() ? &*h : nullptr};
+    tramp_slots_[idx] = {&t->second, h != import_handlers_.end() ? &*h : nullptr, IsLeafImport(t->second)};
     return &tramp_slots_[idx];
+}
+
+void X86HybridExecutor::ResolveTrampolineEntry(TrampSlot& t) {
+    auto h = import_handlers_.find(*t.name);
+    if (h != import_handlers_.end()) t.entry = &*h;
 }
 
 void X86HybridExecutor::MapTrampoline(uint32_t va, const std::string& name) {
@@ -682,7 +693,24 @@ void X86HybridExecutor::MapTrampoline(uint32_t va, const std::string& name) {
     const uint32_t idx = off / kTrampolineStride;
     if (idx >= tramp_slots_.size()) tramp_slots_.resize(idx + 1u);
     auto h = import_handlers_.find(name);
-    tramp_slots_[idx] = {&stored, h != import_handlers_.end() ? &*h : nullptr};
+    tramp_slots_[idx] = {&stored, h != import_handlers_.end() ? &*h : nullptr, IsLeafImport(name)};
+}
+
+// The hottest imports of a Sims 2 session (MACKY_PROFILE, 45 min: EnterCriticalSection and
+// LeaveCriticalSection 133 M calls each, GetLastError / SetLastError / FlsGetValue 70 M, Heap* 9 M,
+// QueryPerformanceCounter 11 M, Interlocked* 6 M) whose handlers were checked to be leaves: they
+// pop their arguments, read/write guest memory and set EAX, and at most block (EnterCriticalSection
+// on contention, which has no side effects and is then redone on the full path). A handler added
+// under one of these names must keep that contract or leave this list.
+bool X86HybridExecutor::IsLeafImport(const std::string& name) {
+    static const std::unordered_set<std::string> kLeaf = {
+        "EnterCriticalSection", "LeaveCriticalSection", "TryEnterCriticalSection",
+        "GetLastError", "SetLastError", "FlsGetValue", "FlsSetValue", "TlsGetValue", "TlsSetValue",
+        "InterlockedIncrement", "InterlockedDecrement", "InterlockedExchange", "InterlockedExchangeAdd",
+        "InterlockedCompareExchange", "QueryPerformanceCounter", "GetCurrentThreadId", "GetTickCount",
+        "timeGetTime", "HeapAlloc", "HeapFree",
+    };
+    return kLeaf.count(name) != 0;
 }
 
 uint32_t X86HybridExecutor::RegisterSyntheticTrampoline(const std::string& name, ImportHandler handler) {
@@ -768,13 +796,13 @@ void X86HybridExecutor::ReleaseDynamicRegion(size_t idx) {
 }
 
 bool X86HybridExecutor::ReadGuestBytes(uint32_t va, void* dst, size_t size) const {
-    if (!IsGuestRangeMapped(va, size)) return false;
+    if (!InMainWindow(va, size) && !IsGuestRangeMapped(va, size)) return false;
     std::memcpy(dst, memory_.data() + va, size);
     return true;
 }
 
 bool X86HybridExecutor::WriteGuestBytes(uint32_t va, const void* src, size_t size) {
-    if (!IsGuestRangeMapped(va, size)) return false;
+    if (!InMainWindow(va, size) && !IsGuestRangeMapped(va, size)) return false;
     std::memcpy(memory_.data() + va, src, size);
     if (watch_write_va_ && va <= watch_write_va_ && watch_write_va_ < va + size && watch_write_hits_ < 200) {
         ++watch_write_hits_;
@@ -807,13 +835,6 @@ bool X86HybridExecutor::WriteGuestBytes(uint32_t va, const void* src, size_t siz
     return true;
 }
 
-bool X86HybridExecutor::ReadGuestU32(uint32_t va, uint32_t& out) const {
-    return ReadGuestBytes(va, &out, 4);
-}
-
-bool X86HybridExecutor::WriteGuestU32(uint32_t va, uint32_t val) {
-    return WriteGuestBytes(va, &val, 4);
-}
 
 std::string X86HybridExecutor::ReadGuestCString(uint32_t va, size_t max_len) const {
     std::string out;
@@ -827,16 +848,6 @@ std::string X86HybridExecutor::ReadGuestCString(uint32_t va, size_t max_len) con
     return out;
 }
 
-bool X86HybridExecutor::Push32(HybridCpuState& cpu, uint32_t val) {
-    cpu.regs[4] -= 4;
-    return WriteGuestU32(cpu.regs[4], val);
-}
-
-bool X86HybridExecutor::Pop32(HybridCpuState& cpu, uint32_t& out) {
-    if (!ReadGuestU32(cpu.regs[4], out)) return false;
-    cpu.regs[4] += 4;
-    return true;
-}
 
 uint32_t X86HybridExecutor::GuestAlloc(uint32_t size_bytes) {
     const uint32_t aligned = (std::max(size_bytes, 4u) + 15u) & ~15u;
@@ -1700,7 +1711,46 @@ void X86HybridExecutor::ReportStalledThreads(uint64_t now) {
     }
 }
 
+void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
+    static const double every_s = [] {
+        const char* e = std::getenv("MACKY_PERF_LOG");
+        return e ? std::atof(e) : 0.0;
+    }();
+    if (every_s <= 0.0) return;
+    struct Mark {
+        std::chrono::steady_clock::time_point t;
+        uint64_t step = 0, frames = 0, virt_us = 0;
+        LiftedStats ls;
+    };
+    static Mark last;
+    static uint32_t tick = 0;
+    if ((++tick & 63u) != 0 && last.step != 0) return; // steady_clock only every 64 switches
+    const auto now = std::chrono::steady_clock::now();
+    auto* fm = devconsole::detail::g_frame_metrics.load(std::memory_order_relaxed);
+    const uint64_t frames = fm ? fm->frames.load(std::memory_order_relaxed) : 0;
+    const uint64_t virt = PeekVirtualMicros();
+    if (last.step == 0) {
+        last = Mark{now, step, frames, virt, lifted_stats_};
+        return;
+    }
+    const double dt = std::chrono::duration<double>(now - last.t).count();
+    if (dt < every_s) return;
+    const double steps = static_cast<double>(step - last.step);
+    const double interp = static_cast<double>(lifted_stats_.interp_steps - last.ls.interp_steps);
+    std::fprintf(stderr,
+                 "[perf] step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM present/s=%.1f virt/wall=%.3f interp=%.1f%% "
+                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk\n",
+                 static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
+                 static_cast<double>(frames - last.frames) / dt, static_cast<double>(virt - last.virt_us) / 1e6 / dt,
+                 steps > 0 ? 100.0 * interp / steps : 0.0,
+                 static_cast<double>(lifted_stats_.native_calls - last.ls.native_calls) / dt / 1e3,
+                 static_cast<double>(lifted_stats_.import_calls - last.ls.import_calls) / dt / 1e3,
+                 static_cast<double>(lifted_stats_.interp_handoffs - last.ls.interp_handoffs) / dt / 1e3);
+    last = Mark{now, step, frames, virt, lifted_stats_};
+}
+
 void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
+    MaybeReportPerf(step);
     yield_requested_ = false;
     current_step_ = step;
     const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
@@ -1947,10 +1997,45 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
                                                  const char* name, bool as_interp_step) {
     const std::string& import = *slot.name;
     X86HybridExecutor& ex = *this;
-    const LiftedFrame frame = ex.lifted_frames_.back();
+    const LiftedFrame frame = ex.lifted_frames_.back(); // a copy: a thread switch swaps lifted_frames_
     HybridCpuState& cpu = *frame.cpu;
-    SyncFromLifted(s, cpu);
     const uint64_t now = frame.step_base + s.icount;
+    // Leaf import: only the integer registers cross over. A blocked attempt (contended critical
+    // section) has no side effects and goes the full way below, which retries it.
+    // MACKY_LEAF_IMPORTS=0 turns this path off (A/B checks); import tracing needs the full path.
+    static const bool leaf_on = [] {
+        const char* e = std::getenv("MACKY_LEAF_IMPORTS");
+        return std::getenv("MACKY_TRACE_IMPORTS_FROM") == nullptr && !(e && e[0] == '0');
+    }();
+    if (slot.leaf && slot.entry && leaf_on && !ex.yield_requested_ && !ex.pending_call_.requested &&
+        !ex.override_return_va_) {
+        cpu.regs[0] = s.eax; cpu.regs[1] = s.ecx; cpu.regs[2] = s.edx; cpu.regs[3] = s.ebx;
+        cpu.regs[4] = s.esp; cpu.regs[5] = s.ebp; cpu.regs[6] = s.esi; cpu.regs[7] = s.edi;
+        uint32_t ret_va = 0;
+        if (ex.Pop32(cpu, ret_va)) {
+            ex.current_step_ = now;
+            ex.import_return_va_ = ret_va;
+            cpu.eip = target;
+            if (!ex.RunImportHandler(*slot.entry, import, cpu)) {
+                HybridRunResult r;
+                r.error = "Unsupported wrapped import: " + import;
+                r.steps_executed = now;
+                throw LiftedUnwind{std::move(r), cpu, false};
+            }
+            if (!ex.import_retry_requested_) {
+                const uint64_t extra = as_interp_step ? 1u : 0u; // the trampoline's own interpreter step
+                ++ex.lifted_stats_.import_calls;
+                s.eax = cpu.regs[0]; s.ecx = cpu.regs[1]; s.edx = cpu.regs[2]; s.ebx = cpu.regs[3];
+                s.esp = cpu.regs[4]; s.ebp = cpu.regs[5]; s.esi = cpu.regs[6]; s.edi = cpu.regs[7];
+                s.eip = ret_va;
+                s.icount += extra;
+                ex.current_step_ = now + extra;
+                return;
+            }
+            ex.import_retry_requested_ = false; // redone (and blocked again) on the full path
+        }
+    }
+    SyncFromLifted(s, cpu);
     auto fail = [&](const std::string& msg) {
         HybridRunResult r;
         r.error = msg;
@@ -2236,6 +2321,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     }
 
     for (uint64_t step = first_step; step < max_steps; ++step) {
+        ++lifted_stats_.interp_steps;
         if (nested && (cpu.eip & 0xFFFF0000u) == kNativeReturnBase) {
             if (cpu.eip == stop_eip) { // the RET that leaves the frame lifted code handed over
                 *stopped = true;

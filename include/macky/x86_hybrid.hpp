@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -108,8 +109,16 @@ public:
     // Guest memory helpers
     bool ReadGuestBytes(uint32_t va, void* dst, size_t size) const;
     bool WriteGuestBytes(uint32_t va, const void* src, size_t size);
-    bool ReadGuestU32(uint32_t va, uint32_t& out) const;
-    bool WriteGuestU32(uint32_t va, uint32_t val);
+    // Inline for the main window (image, heap, main stack: nearly every access of the shims and the
+    // interpreter); anything else takes the full IsGuestRangeMapped walk.
+    bool ReadGuestU32(uint32_t va, uint32_t& out) const {
+        if (InMainWindow(va, 4)) { std::memcpy(&out, memory_.data() + va, 4); return true; }
+        return ReadGuestBytes(va, &out, 4);
+    }
+    bool WriteGuestU32(uint32_t va, uint32_t val) {
+        if (InMainWindow(va, 4) && !watch_write_va_) { std::memcpy(memory_.data() + va, &val, 4); return true; }
+        return WriteGuestBytes(va, &val, 4);
+    }
     std::string ReadGuestCString(uint32_t va, size_t max_len = 512) const;
     // True when [va, va + size) is committed guest memory (main window, TEB/PEB or a VirtualAlloc
     // region): exactly what lifted code may touch through guest_mem + va.
@@ -117,8 +126,15 @@ public:
     // Host pointer for a committed guest range, nullptr otherwise. Valid until the next LoadPe.
     uint8_t* TranslateGuestPtr(uint32_t va, size_t size = 1);
 
-    bool Push32(HybridCpuState& cpu, uint32_t val);
-    bool Pop32(HybridCpuState& cpu, uint32_t& out);
+    bool Push32(HybridCpuState& cpu, uint32_t val) {
+        cpu.regs[4] -= 4;
+        return WriteGuestU32(cpu.regs[4], val);
+    }
+    bool Pop32(HybridCpuState& cpu, uint32_t& out) {
+        if (!ReadGuestU32(cpu.regs[4], out)) return false;
+        cpu.regs[4] += 4;
+        return true;
+    }
     uint32_t GuestAlloc(uint32_t size_bytes);
     bool FillGuest(uint32_t va, uint8_t value, size_t size);
     // stderr: who holds the guest address space (VirtualAlloc reservations, heap live/free, bump
@@ -265,6 +281,7 @@ public:
         uint64_t interp_handoffs = 0; // s.interp: lifted code handed a frame to the interpreter
         uint64_t import_calls = 0;    // s.import_call: imports dispatched to the shims
         uint64_t abandoned_frames = 0; // nested runs ended by an outer sentinel (frames left without RET)
+        uint64_t interp_steps = 0;     // steps the interpreter loop ran (the rest of the steps ran natively)
     };
     const LiftedStats& GetLiftedStats() const { return lifted_stats_; } // since the last RunFromEntry
     // Registers, flags, x87, MMX and SSE between the interpreter and lifted code. MXCSR is not
@@ -301,7 +318,12 @@ private:
     struct TrampSlot {
         const std::string* name = nullptr;
         std::pair<const std::string, ImportHandler>* entry = nullptr;
+        // Leaf import (IsLeafImport): its handler only reads the integer registers and the stack,
+        // never yields, never calls guest code and never ends the thread, so lifted code calls it
+        // without copying the x87 / MMX / SSE state back and forth (CallTrampolineFromLifted).
+        bool leaf = false;
     };
+    static bool IsLeafImport(const std::string& name);
     // s.import_call body: runs the trampoline's import for lifted code (return address on the
     // guest stack). as_interp_step: reached through s.interp, so count the step the nested
     // interpreter would have spent on the trampoline (and on each blocked retry).
@@ -316,6 +338,9 @@ private:
     // ScheduleNext from lifted code (blocked import, Sleep): first ends the run if the step budget
     // is spent or a stop was requested, since lifted frames have no loop condition of their own.
     void ScheduleUnderLifted(HybridCpuState& cpu, uint64_t& step);
+    // MACKY_PERF_LOG=<s>: every <s> wall seconds one "[perf]" line with host rates (steps/s,
+    // Present/s, share of interpreted steps, native calls, imports, handoffs). Called from ScheduleNext.
+    void MaybeReportPerf(uint64_t step);
     // Host stack switch to thread `to` (its fiber is created on first use). Per-stack executor
     // state (lifted frames, nesting depth, active registers) is saved and restored around it.
     void SwitchHostStack(size_t from, size_t to);
@@ -364,6 +389,14 @@ private:
     bool DispatchWrappedImport(TrampSlot& slot, HybridCpuState& cpu);
     bool RunImportHandler(std::pair<const std::string, ImportHandler>& entry, const std::string& func_name, HybridCpuState& cpu);
     bool WriteStaticCacheIfDecrypted(const PeImage& pe, HybridRunResult& result);
+
+    // [main_lo_, main_hi_): the main window above the NULL guard, always committed (the first test
+    // of IsGuestRangeMapped); empty until LoadPe commits it.
+    bool InMainWindow(uint32_t va, size_t size) const {
+        return va >= main_lo_ && static_cast<uint64_t>(va) + size <= main_hi_;
+    }
+    uint32_t main_lo_ = 0xFFFFFFFFu;
+    uint64_t main_hi_ = 0;
 
     const PeImage* pe_ = nullptr;
     uint32_t guest_base_ = 0;   // start of the main window (image, heap, main stack)
@@ -468,9 +501,17 @@ private:
         if (off >= kTrampolineSpan) return nullptr;
         if ((off & (kTrampolineStride - 1u)) != 0) return AdoptTrampoline(va, UINT32_MAX);
         const uint32_t idx = off / kTrampolineStride;
-        if (idx < tramp_slots_.size() && tramp_slots_[idx].name) return &tramp_slots_[idx];
+        if (idx < tramp_slots_.size() && tramp_slots_[idx].name) {
+            TrampSlot& t = tramp_slots_[idx];
+            if (!t.entry) ResolveTrampolineEntry(t);
+            return &t;
+        }
         return AdoptTrampoline(va, idx); // written straight into trampoline_to_func_ (GetProcAddress)
     }
+    // A slot mapped before its handler was registered (LoadPe maps the IAT first): looked up by name
+    // once and cached in the slot itself. Lifted code passes slots by value, so resolving the copy in
+    // DispatchWrappedImport hashed the import name on every lifted call (~15 % of an import).
+    void ResolveTrampolineEntry(TrampSlot& t);
     TrampSlot* AdoptTrampoline(uint32_t va, uint32_t idx); // cold: map lookup, then cached in the slot
 
     struct GuestThread {

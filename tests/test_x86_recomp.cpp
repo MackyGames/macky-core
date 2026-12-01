@@ -1385,6 +1385,65 @@ void TestLiftedThreadsNativeWhileBlocked(const fs::path& dir) {
 }
 
 /**
+ * Leaf imports from lifted code (critical sections, Get/SetLastError) cross over with the integer
+ * registers only. A contended EnterCriticalSection still blocks and is retried on the full path:
+ * the worker enters only after main leaves, and each thread keeps its own last error.
+ */
+void TestLiftedLeafImports(const fs::path& dir) {
+    constexpr uint32_t kWorker = 0x00401200u, kCs = kData + 0x20u;
+    auto call_iat = [](Asm& a, uint32_t i) { a.Put({0xFF, 0x15}); a.U32(kIat + 4u * i); };
+    enum { kEnter, kLeave, kCreateThread, kSleep, kWait, kSetErr, kGetErr };
+    Asm a;
+    a.Put({0x68}); a.U32(kCs); call_iat(a, kEnter);           // EnterCriticalSection(cs)
+    a.Put({0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00});               // lpThreadId, flags, param
+    a.Put({0x68}); a.U32(kWorker);                            // push worker
+    a.Put({0x6A, 0x00, 0x6A, 0x00});
+    call_iat(a, kCreateThread);
+    a.Put({0xA3}); a.U32(kData + 0x10u);                      // mov [kData+0x10], eax (worker handle)
+    a.Put({0x6A, 0x02}); call_iat(a, kSleep);                 // Sleep(2): the worker runs and blocks on cs
+    a.Put({0xC7, 0x05}); a.U32(kData); a.U32(0x55u);          // mov dword [kData], 0x55
+    a.Put({0x6A, 0x77}); call_iat(a, kSetErr);                // SetLastError(0x77)
+    a.Put({0x68}); a.U32(kCs); call_iat(a, kLeave);           // LeaveCriticalSection(cs)
+    a.Put({0x6A, 0xFF});                                      // push INFINITE
+    a.Put({0xA1}); a.U32(kData + 0x10u); a.Put({0x50});       // push worker handle
+    call_iat(a, kWait);
+    call_iat(a, kGetErr);
+    a.Put({0xA3}); a.U32(kData + 8u);                         // mov [kData+8], eax (main's last error)
+    a.Put({0xC3});
+    a.Org(kWorker);
+    a.Put({0x6A, 0x33}); call_iat(a, kSetErr);                // SetLastError(0x33) in the worker
+    a.Put({0x68}); a.U32(kCs); call_iat(a, kEnter);           // contended: blocks until main leaves
+    a.Put({0xA1}); a.U32(kData);                              // mov eax, [kData]
+    a.Put({0xA3}); a.U32(kData + 4u);                         // mov [kData+4], eax
+    a.Put({0x68}); a.U32(kCs); call_iat(a, kLeave);
+    call_iat(a, kGetErr);
+    a.Put({0xA3}); a.U32(kData + 0xCu);                       // mov [kData+0xC], eax (worker's last error)
+    a.Put({0xC2, 0x04, 0x00});                                // ret 4
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"EnterCriticalSection", "LeaveCriticalSection", "CreateThread", "Sleep",
+                                            "WaitForSingleObject", "SetLastError", "GetLastError"})));
+    std::vector<uint32_t> entries;
+    macky::LiftOptions opts;
+    opts.extra_roots = {kWorker};
+    macky::LiftResult lifted = LiftForHybrid(pe, "leaf_imports", opts, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    LiftedCall call = LoadLiftedModule(dir, "leaf_imports", lifted.cpp_source);
+    assert(call);
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0u);
+    const HybridRun native = RunHybrid(pe, call, entries, 0u);
+    uint32_t d[4]{};
+    std::memcpy(d, native.data.data(), sizeof(d));
+    assert(d[0] == 0x55u && d[1] == 0x55u && d[2] == 0x77u && d[3] == 0x33u);
+    assert(native.stats.interp_handoffs == 0u && native.stats.native_calls == 2u);
+    assert(native.stats.import_calls == 11u); // main 7 (Enter, CreateThread, Sleep, SetErr, Leave, Wait, GetErr), worker 4
+    assert(interp.data == native.data);
+    // Same virtual clock as the full import path (MACKY_LEAF_IMPORTS=0 also gives 40). The interpreter
+    // counts 38: lifted code counts the blocked attempts of the contended Enter differently.
+    assert(interp.res.steps_executed == 38u && native.res.steps_executed == 40u);
+    std::cout << "[test_x86_recomp] leaf imports from lifted code (contended critical section, per-thread last error) OK\n";
+}
+
+/**
  * Regression for the freeze at Sims2EP9.exe 0x024a003c (SecuROM byte spinlock: lock dec byte
  * [edx]; jns got; spin: cmp byte [edx], 0; pause; jle spin; jmp acquire). The main thread spins
  * on it in interpreted code that lifted code handed over (s.interp) while a worker owns the lock.
@@ -1599,6 +1658,10 @@ fs::path BuildChunkedModule(const fs::path& dir, const std::string& name, const 
 void TestSwitchTablesAndOrphanVtableRoots() {
     constexpr uint32_t kC0 = 0x00401040u, kC1 = 0x00401050u, kC2 = 0x00401060u, kTbl = 0x00401100u;
     constexpr uint32_t kV = 0x00401200u, kNoVt = 0x00401220u, kSlot = 0x004031C0u;
+    // No edge at all (an AddRef only native code called): root if a data dword names it.
+    constexpr uint32_t kSilent = 0x00401240u, kSilentNoVt = 0x00401260u;
+    // Callbacks passed as `push offset fn`: root only if that push ran.
+    constexpr uint32_t kPush = 0x004012A0u, kPushDead = 0x004012B0u, kCb = 0x004012C0u, kCbDead = 0x004012E0u;
     Asm a;
     a.Put({0x8B, 0x44, 0x24, 0x04});                            // mov eax, [esp+4]
     a.Put({0x83, 0xF8, 0x02});                                  // cmp eax, 2
@@ -1616,8 +1679,16 @@ void TestSwitchTablesAndOrphanVtableRoots() {
         a.Org(v);
         a.Put({0xB8}); a.U32(7u); a.Put({0xC3});
     }
+    for (uint32_t v : {kSilent, kSilentNoVt, kCb, kCbDead}) {
+        a.Org(v);
+        a.Put({0x66, 0xFF, 0x41, 0x08, 0xC3});                  // inc word [ecx+8]; ret
+    }
+    a.Org(kPush); a.Put({0x68}); a.U32(kCb); a.Put({0x58, 0xC3});         // push kCb; pop eax; ret
+    a.Org(kPushDead); a.Put({0x68}); a.U32(kCbDead); a.Put({0x58, 0xC3}); // never ran
     std::vector<uint8_t> bytes = BuildPe32(a.b, {"MackyMix"});
     WriteU32(bytes, 0x9C0, kV); // vtable slot in .idata (no other section is data)
+    WriteU32(bytes, 0x9C4, kSilent);
+    WriteU32(bytes, 0x9C8, kC1); // a block of the entry function that data also names (forwarding thunk)
     macky::PeImage pe;
     assert(pe.LoadFromBytes(bytes));
 
@@ -1627,6 +1698,10 @@ void TestSwitchTablesAndOrphanVtableRoots() {
     for (uint32_t c : {kC0, kC1, kC2}) MarkRange(cov, c, c + 6);
     MarkRange(cov, kV, kV + 6);
     MarkRange(cov, kNoVt, kNoVt + 6);
+    cov.MarkExecuted(kSilent); cov.MarkExecuted(kSilent + 4);
+    cov.MarkExecuted(kSilentNoVt); cov.MarkExecuted(kSilentNoVt + 4);
+    for (uint32_t v : {kCb, kCbDead}) { cov.MarkExecuted(v); cov.MarkExecuted(v + 4); }
+    cov.MarkExecuted(kPush); cov.MarkExecuted(kPush + 5); cov.MarkExecuted(kPush + 6);
     assert(cov.ParseEdges("ijmp 401009 401050\nbr 401000 401200\nbr 401000 401220\n"));
     macky::LiftOptions opts;
     opts.coverage = &cov;
@@ -1639,6 +1714,9 @@ void TestSwitchTablesAndOrphanVtableRoots() {
         assert(fn.blocks.count(c) && fn.blocks.at(c).end != macky::X86BlockEnd::Fallback);
     }
     assert(mod.cfg.functions.count(kV) && !mod.cfg.functions.count(kNoVt));
+    assert(mod.cfg.functions.count(kSilent) && !mod.cfg.functions.count(kSilentNoVt));
+    assert(mod.cfg.functions.count(kC1) && !mod.cfg.functions.count(kC0) && !mod.cfg.functions.count(kC2));
+    assert(mod.cfg.functions.count(kCb) && !mod.cfg.functions.count(kCbDead));
     std::cout << "[test_x86_recomp] switch-table cases and vtable roots recovered from the exe OK\n";
 }
 
@@ -2170,6 +2248,7 @@ int main() {
 
     // Guest threads on their own host stacks: native code in every thread, switches under lifted frames.
     TestLiftedThreadsNativeWhileBlocked(temp_dir);
+    TestLiftedLeafImports(temp_dir);
     TestSpinlockUnderLiftedCode(temp_dir);
 
     // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.

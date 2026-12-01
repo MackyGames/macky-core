@@ -10,6 +10,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -2271,10 +2272,18 @@ public:
     // s.interp handoffs) never becomes a root. Rule: an executed address that such an arrival
     // reached, that no lifted block contains, and that sits as an aligned dword in a non-code
     // section (the vtable) is a function root. Returns whether any root was added.
+    // Second source: an executed address with no recorded arrival at all. A virtual method that
+    // only native code ever called has no edge (an icall from lifted code is never recorded) and,
+    // when its first run was a whole-function s.interp handoff, not even a stale `br`: Sims2EP9
+    // 0x00f8c3c0 / 0x00f8c3e0 (`inc word [ecx+8]; ret`, a refcount AddRef, 10 M handoffs each in a
+    // 45 min neighborhood session) and 0x00bfc3c4. The same vtable test applies.
     bool AddOrphanVirtualRoots() {
         const CoverageMap* c = opt_.coverage;
         if (!c || !c->HasExecBits() || c->Edges().empty()) return false;
         std::set<uint32_t> cand;
+        std::unordered_set<uint32_t> arrived; // every edge target, explained or not
+        arrived.reserve(c->Edges().size() * 2);
+        for (const CoverageEdge& e : c->Edges()) arrived.insert(e.to_va);
         for (const CoverageEdge& e : c->Edges()) {
             const uint32_t t = e.to_va;
             if (known_.count(t) || !InExec(t) || !Executed(t) || InVerifyRange(t)) continue;
@@ -2290,15 +2299,31 @@ public:
             }
             if (unexplained) cand.insert(t);
         }
-        if (cand.empty()) return false;
-        for (const auto& [fva, fn] : cfg.functions) { // already inside a lifted function: a case label, not an entry
-            for (auto it = cand.begin(); it != cand.end();) {
-                auto b = fn.blocks.upper_bound(*it);
-                const bool inside = b != fn.blocks.begin() && *it < std::prev(b)->second.end_va && std::prev(b)->second.end != X86BlockEnd::Fallback;
-                it = inside ? cand.erase(it) : std::next(it);
+        // Lifted block ranges (start -> end, exclusive), interpreter fallbacks left out: an address
+        // inside one is a case label or a fallthrough, not an entry.
+        std::map<uint32_t, uint32_t> lifted;
+        for (const auto& [fva, fn] : cfg.functions) {
+            for (const auto& [bva, blk] : fn.blocks) {
+                if (blk.end == X86BlockEnd::Fallback || blk.end_va <= bva) continue;
+                uint32_t& end = lifted[bva];
+                end = std::max(end, blk.end_va);
             }
-            if (cand.empty()) return false;
         }
+        // Strictly inside: a block that starts at va is a jump target of that function and, when a
+        // data dword also names it, an entry as well (Sims2EP9 0x00fb5ab0 / 0x00fb5ac0, `mov ecx,
+        // [ecx+k]; mov eax, [ecx]; jmp [eax+n]` forwarding thunks some function also tail-jumps into:
+        // 2.4 M + 1.3 M s.interp handoffs while they were only blocks).
+        auto inside_lifted = [&](uint32_t va) {
+            auto b = lifted.upper_bound(va);
+            return b != lifted.begin() && va > std::prev(b)->first && va < std::prev(b)->second;
+        };
+        for (auto it = cand.begin(); it != cand.end();) it = inside_lifted(*it) ? cand.erase(it) : std::next(it);
+        // Executed, not strictly inside a lifted block, and either reached by no recorded edge or
+        // already the start of a lifted block (a jump target of some function).
+        auto unseen_entry = [&](uint32_t v) {
+            return InExec(v) && !known_.count(v) && Executed(v) && !InVerifyRange(v) && !inside_lifted(v) &&
+                   (!arrived.count(v) || lifted.count(v));
+        };
         bool added = false;
         for (const auto& sec : pe_.Sections()) {
             if (sec.characteristics & 0x20000020u) continue; // data sections only
@@ -2308,11 +2333,32 @@ public:
             for (uint32_t off = 0; off + 4 <= sec.raw_size; off += 4) {
                 uint32_t v = 0;
                 std::memcpy(&v, d + off, 4);
-                if (cand.count(v)) {
+                if (cand.erase(v) || unseen_entry(v)) {
                     Enqueue(v);
                     added = true;
-                    cand.erase(v);
-                    if (cand.empty()) return added;
+                }
+            }
+        }
+        // Callbacks handed over as code immediates (`push offset fn` / `mov reg, offset fn`), called
+        // later through a pointer from native code: Sims2EP9 0x009f5710 (`push 0x9f5710` at 0x9f57cd,
+        // 0.55 M s.interp handoffs in a neighborhood session). Only addresses no recorded edge reached
+        // and in no lifted block at all: `mov reg, offset label; jmp reg` is a local jump and
+        // `push R; jmp F` pushes a return address (SecuROM's disguised calls), neither an entry.
+        for (const auto& sec : pe_.Sections()) {
+            if (!(sec.characteristics & 0x20000020u)) continue; // code sections
+            const uint32_t base = pe_.ImageBase() + sec.virtual_address;
+            if (!InLiftRange(base)) continue;
+            const uint8_t* d = pe_.DataAtVa(base, sec.raw_size);
+            if (!d) continue;
+            for (uint32_t off = 1; off + 4 <= sec.raw_size; ++off) {
+                const uint8_t op = d[off - 1];
+                if (op != 0x68 && (op < 0xB8 || op > 0xBF)) continue;
+                if (!Executed(base + off - 1)) continue; // the push / mov itself ran
+                uint32_t v = 0;
+                std::memcpy(&v, d + off, 4);
+                if (!arrived.count(v) && !lifted.count(v) && unseen_entry(v)) {
+                    Enqueue(v);
+                    added = true;
                 }
             }
         }
