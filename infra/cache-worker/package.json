@@ -1,9 +1,9 @@
 {
-  "name": "macky-telemetria-worker",
+  "name": "macky-cache-worker",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Recibe telemetria de rendimiento opt-in de los juegos de MackyGames y la guarda en R2",
+  "description": "Recibe caché compartida opt-in de los juegos de MackyGames y la guarda en R2",
   "scripts": {
     "test": "vitest run",
     "dev": "wrangler dev --local",

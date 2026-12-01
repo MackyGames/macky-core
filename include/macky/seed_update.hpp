@@ -1,5 +1,5 @@
 // Signed seed packages: how the pipeline list and the coverage map the maintainers merged from
-// testers' telemetry come back to every player without reinstalling the app.
+// testers' shared cache come back to every player without reinstalling the app.
 //
 // A package (per game and exe) is five flat files, the same on every source:
 //   version.json       {"format":1,"game_id","exe_sha256","version":N,"date","files":{name:sha256}}
@@ -81,7 +81,7 @@ std::map<std::string, std::string> BuildPackage(const std::string& game_id, cons
                                                 const std::string& date, const std::string& pso_text, const std::string& exec_bin,
                                                 const std::string& edges_text, const std::string& seed_hex, std::string* error);
 
-// Background update at app start (thread, short timeouts, logs the outcome to stderr). Defined in telemetry.mm.
+// Background update at app start (thread, short timeouts, logs the outcome to stderr). Defined in shared_cache.mm.
 void StartBackgroundUpdate(const Config& cfg, std::function<void(const Result&)> on_done = nullptr);
 HttpGet HttpGetter(double timeout_seconds = 6.0);
 

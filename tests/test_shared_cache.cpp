@@ -1,7 +1,7 @@
-// Telemetry without UI or network: consent file, install id, pipeline and coverage deltas,
+// Shared cache without UI or network: consent file, install id, pipeline and coverage deltas,
 // the retry queue (fake sender) and the body limits. Uses a temporary folder only.
 #include "macky/pipeline_key.hpp"
-#include "macky/telemetry.hpp"
+#include "macky/shared_cache.hpp"
 
 #include <unistd.h>
 
@@ -14,7 +14,7 @@
 #include <sstream>
 
 namespace fs = std::filesystem;
-using namespace macky::telemetry;
+using namespace macky::shared_cache;
 
 static std::string Slurp(const fs::path& p) {
     std::ifstream f(p, std::ios::binary);
@@ -44,7 +44,7 @@ static size_t Count(const std::string& hay, const std::string& needle) {
 }
 
 int main() {
-    const fs::path root = fs::temp_directory_path() / ("macky_telemetry_test_" + std::to_string(::getpid()));
+    const fs::path root = fs::temp_directory_path() / ("macky_shared_cache_test_" + std::to_string(::getpid()));
     fs::remove_all(root);
     const std::string sha(64, 'c');
 
@@ -65,7 +65,7 @@ int main() {
     assert(WriteConsent(o.state_dir, false));
     assert(ReadConsent(o.state_dir) == Consent::No);
     assert(InstallId(o.state_dir) == id); // consent changes keep the id
-    assert(Slurp(fs::path(o.state_dir) / "telemetria.cfg").find("/Users") == std::string::npos);
+    assert(Slurp(fs::path(o.state_dir) / "cache_compartida.cfg").find("/Users") == std::string::npos);
 
     int sends = 0;
     Sender never = [&](const std::string&, double) { ++sends; return SendResult::Sent; };
@@ -170,6 +170,6 @@ int main() {
     assert(RunUpload(lim, sha, sizes).chunks_built == 0);
 
     fs::remove_all(root);
-    std::cout << "telemetry ok\n";
+    std::cout << "shared_cache ok\n";
     return 0;
 }

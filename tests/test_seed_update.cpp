@@ -4,7 +4,7 @@
 #include "macky/ed25519.hpp"
 #include "macky/pipeline_key.hpp"
 #include "macky/seed_update.hpp"
-#include "macky/telemetry.hpp"
+#include "macky/shared_cache.hpp"
 
 #include <unistd.h>
 
@@ -143,17 +143,17 @@ int main() {
     assert(r.status == seed::Status::Applied && r.pso_added == 1 && r.addrs_added == 1 && r.edges_added == 1 && r.recompile);
     assert(Slurp(fs::path(cfg.coverage_dir) / "exec.bin")[5] == char(0x40));
 
-    // Seeded data is "already known": telemetry uploads none of it.
+    // Seeded data is "already known": the shared cache uploads none of it.
     {
-        telemetry::Options t;
+        shared_cache::Options t;
         t.game_id = "juego-x";
         t.state_dir = cfg.state_dir;
         t.shader_cache_dir = cfg.shader_cache_dir;
         t.coverage_dir = cfg.coverage_dir;
         t.endpoint_url = "https://t.example";
-        telemetry::WriteConsent(t.state_dir, true);
+        shared_cache::WriteConsent(t.state_dir, true);
         std::string body;
-        auto st = telemetry::RunUpload(t, sha, [&](const std::string& b, double) { body = b; return telemetry::SendResult::Sent; });
+        auto st = shared_cache::RunUpload(t, sha, [&](const std::string& b, double) { body = b; return shared_cache::SendResult::Sent; });
         // Only the locally recorded bit (byte 5) is new; every seed pipeline and edge is not.
         assert(st.pso_lines == 0 && st.edges == 0 && st.addrs == 1);
     }

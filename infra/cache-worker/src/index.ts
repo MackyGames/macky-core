@@ -1,4 +1,4 @@
-// Worker multi-juego de telemetria de rendimiento (opt-in) de MackyGames.
+// Worker multi-juego de caché compartida (opt-in) de MackyGames.
 // POST /v1/upload recibe un delta pequeno (pipelines P2 nuevos y cobertura nueva), lo valida
 // estrictamente y lo guarda en R2. GET /v1/health. No se guarda la IP ni ningun dato personal.
 import { Invalid, Upload, validateCoverage, validateShape } from "./validate";

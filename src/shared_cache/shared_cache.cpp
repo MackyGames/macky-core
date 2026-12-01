@@ -1,4 +1,4 @@
-#include "macky/telemetry.hpp"
+#include "macky/shared_cache.hpp"
 
 #include "state.hpp"
 
@@ -15,7 +15,7 @@
 #include <sstream>
 
 
-namespace macky::telemetry {
+namespace macky::shared_cache {
 
 using namespace detail;
 
@@ -24,7 +24,7 @@ namespace {
 std::map<std::string, std::string> ReadCfg(const std::string& state_dir) {
     std::map<std::string, std::string> m;
     std::string text;
-    if (!ReadFile(fs::path(state_dir) / "telemetria.cfg", &text)) return m;
+    if (!ReadFile(fs::path(state_dir) / "cache_compartida.cfg", &text)) return m;
     std::istringstream is(text);
     for (std::string l; std::getline(is, l);) {
         const size_t eq = l.find('=');
@@ -35,9 +35,9 @@ std::map<std::string, std::string> ReadCfg(const std::string& state_dir) {
 }
 
 bool WriteCfg(const std::string& state_dir, const std::map<std::string, std::string>& m) {
-    std::string text = "# telemetria de rendimiento (opt-in): consent=yes|no. Se cambia en Ayuda > Compartir datos de rendimiento.\n";
+    std::string text = "# caché compartida (opt-in): consent=yes|no. Se cambia en Ayuda > Compartir caché de compilación.\n";
     for (const auto& [k, v] : m) text += k + "=" + v + "\n";
-    return WriteAtomic(fs::path(state_dir) / "telemetria.cfg", text);
+    return WriteAtomic(fs::path(state_dir) / "cache_compartida.cfg", text);
 }
 
 bool IsInstallId(const std::string& s) {
@@ -135,7 +135,7 @@ std::vector<std::string> QueuedFiles(const std::string& state_dir) {
 
 void ResetSentState(const std::string& state_dir) {
     std::error_code ec;
-    for (const char* f : {"pso_enviado.txt", "cov_enviado.bin", "cov_enviado.sha", "cov_aristas.txt"}) fs::remove(TelemetryDir(state_dir) / f, ec);
+    for (const char* f : {"pso_enviado.txt", "cov_enviado.bin", "cov_enviado.sha", "cov_aristas.txt"}) fs::remove(CacheDir(state_dir) / f, ec);
 }
 
 bool BuildChunk(const Options& o, const std::string& sha, RunStats* stats) {
@@ -228,4 +228,4 @@ RunStats RunUpload(const Options& o, const std::string& sha, const Sender& sende
     return st;
 }
 
-}  // namespace macky::telemetry
+}  // namespace macky::shared_cache

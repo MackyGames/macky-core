@@ -1,6 +1,6 @@
-# Worker unico y multi-juego de telemetria de rendimiento de MackyGames.
+# Worker unico y multi-juego de caché compartida de MackyGames.
 # Nada de aqui es secreto. NO se ha desplegado: ver README.md ("Desplegar").
-name = "macky-telemetria"
+name = "macky-cache"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
@@ -18,7 +18,7 @@ MAX_TOTAL_BYTES = "1073741824"         # tope total del bucket (1 GB): 507 hasta
 
 [[r2_buckets]]
 binding = "BUCKET"
-bucket_name = "macky-telemetria"
+bucket_name = "macky-cache"
 
 # Rate Limiting binding: disponible en todos los planes, sin recursos que crear. Cuenta por
 # ubicacion (no es exacto): frena rafagas; el tope diario exacto lo da DAILY_UPLOADS_PER_INSTALL.

@@ -1,13 +1,13 @@
-// Opt-in performance telemetry, generic for every MackyGames game (like dev_console / diag_export):
+// Opt-in shared build cache, generic for every MackyGames game (like dev_console / diag_export):
 // on a clean exit, with the user's consent, the game sends the DELTA of what it learned since the
-// last upload to the telemetry Worker (infra/telemetria-worker): new pipeline lines (P2, hashes
+// last upload to the shared-cache Worker (infra/cache-worker): new pipeline lines (P2, hashes
 // and state) and new code coverage (instruction offsets and arrival edges). Nothing else: no game
 // files, no paths, no IP stored, only a random anonymous install id.
 //
 // A game turns it on with one Options struct and two calls:
-//     macky::telemetry::Options t; t.game_id = "sims2-mac"; t.exe_path = ...; ...
-//     macky::telemetry::Install(t);        // consent (asked once), Help menu item, exit hook
-//     ... on a clean exit:  macky::telemetry::MarkCleanExit();
+//     macky::shared_cache::Options t; t.game_id = "sims2-mac"; t.exe_path = ...; ...
+//     macky::shared_cache::Install(t);        // consent (asked once), Help menu item, exit hook
+//     ... on a clean exit:  macky::shared_cache::MarkCleanExit();
 //
 // Everything except the AppKit pieces (consent alert, menu, NSURLSession) is plain C++ and unit
 // tested: consent file, install id, delta, retry queue, flush with a sender function.
@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace macky::telemetry {
+namespace macky::shared_cache {
 
 constexpr int kFormatVersion = 1;
 
@@ -32,10 +32,10 @@ struct Options {
     std::string app_name;         // shown in the consent alert
     std::string app_version;      // empty: CFBundleShortVersionString
     std::string exe_path;         // the game's executable: its SHA-256 selects the coverage map
-    std::string state_dir;        // ~/Library/Application Support/MackyGames/<Game>: telemetria.cfg + telemetria/
+    std::string state_dir;        // ~/Library/Application Support/MackyGames/<Game>: cache_compartida.cfg + cache_compartida/
     std::string shader_cache_dir; // folder with pso_user.tsv
     std::string coverage_dir;     // folder with exec.bin + edges.txt (empty: no coverage)
-    std::string endpoint_url;     // Worker base URL ("" = telemetry disabled: no prompt, no menu item, no sends)
+    std::string endpoint_url;     // Worker base URL ("" = sharing disabled: no prompt, no menu item, no sends)
     // Signed seed downloads (seed_update.hpp). Independent of consent: it only asks for files.
     std::string seed_base_url;        // "" = off; {game_id} and {exe_sha256} are expanded, e.g. <worker>/v1/seed/{game_id}/{exe_sha256}/
     std::string seed_public_key_hex;  // Ed25519 public key of the maintainers (64 hex)
@@ -51,10 +51,10 @@ struct Options {
 
 enum class Consent { Unknown, Yes, No };
 
-// <state_dir>/telemetria.cfg, lines "consent=yes|no" and "install_id=<32 hex>".
+// <state_dir>/cache_compartida.cfg, lines "consent=yes|no" and "install_id=<32 hex>".
 Consent ReadConsent(const std::string& state_dir);
 bool WriteConsent(const std::string& state_dir, bool yes);
-// Random anonymous id (created on first use, kept in telemetria.cfg). "" if it cannot be stored.
+// Random anonymous id (created on first use, kept in cache_compartida.cfg). "" if it cannot be stored.
 std::string InstallId(const std::string& state_dir);
 
 enum class SendResult {
@@ -63,7 +63,7 @@ enum class SendResult {
     Drop    // the Worker said no (other 4xx): resending cannot help, remove
 };
 // Posts one JSON body; `timeout_seconds` is what is left of the budget. Implemented over NSURLSession
-// in telemetry.mm; tests pass a fake.
+// in shared_cache.mm; tests pass a fake.
 using Sender = std::function<SendResult(const std::string& body, double timeout_seconds)>;
 
 struct RunStats {
@@ -91,14 +91,14 @@ void FlushQueue(const std::string& state_dir, const Sender& sender,
 // Forgets what was sent (state files only; the queue stays).
 void ResetSentState(const std::string& state_dir);
 
-// ---- AppKit side (telemetry.mm) ----
+// ---- AppKit side (shared_cache.mm) ----
 // Main thread, after NSApplication exists. Starts the signed-seed download in the background when
 // seed_base_url is set. With an endpoint: asks for consent once (native alert),
-// adds Help > "Compartir datos de rendimiento" (checkmark = on), and registers the exit hook.
+// adds Help > "Compartir caché de compilación" (checkmark = on), and registers the exit hook.
 bool Install(const Options& options);
 // The game ended on its own or the user quit normally: allow the exit upload. A crash never does.
 void MarkCleanExit();
 // The real HTTP sender (NSURLSession, short timeout).
 Sender HttpSender(const std::string& endpoint_url);
 
-}  // namespace macky::telemetry
+}  // namespace macky::shared_cache

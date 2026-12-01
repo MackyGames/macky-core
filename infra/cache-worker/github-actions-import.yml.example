@@ -1,11 +1,11 @@
 # EJEMPLO (inactivo: la extensión .example evita que GitHub lo ejecute). Para usarlo, cópialo a
-# .github/workflows/importar-telemetria.yml del repo del juego en la org macky-games.
+# .github/workflows/importar-cache.yml del repo del juego en la org macky-games.
 #
 # Mismo script que launchd, en modo pr: importa del bucket de R2, corre ctest y abre un PR con los
 # datos nuevos (nunca empuja a main). Secretos del repo (Settings > Secrets): R2_ACCOUNT_ID,
 # R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (token de R2 limitado al bucket), MACKY_SEED_KEY (clave
 # privada de firma). Nada de eso va en el repo.
-name: importar-telemetria
+name: importar-cache
 on:
   schedule: [{ cron: "0 9 * * *" }]
   workflow_dispatch: {}
@@ -31,7 +31,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           MACKY_IMPORT_ESTADO: ${{ github.workspace }}/r2_importados.txt   # estado efímero: el PR lleva los datos
-        run: macky-core/tools/importar_telemetria_diaria.sh --juego sims2-mac
+        run: macky-core/tools/importar_cache_diaria.sh --juego sims2-mac
 
   publicar-semilla:
     # Al fusionar el PR con datos nuevos: firma y publica un Release con nombres planos
@@ -55,4 +55,4 @@ jobs:
           MACKY_SEED_KEY: ${{ secrets.MACKY_SEED_KEY }}
         run: |
           cd sims2-mac
-          ../macky-core/tools/importar_telemetria_diaria.sh --juego . publicar
+          ../macky-core/tools/importar_cache_diaria.sh --juego . publicar

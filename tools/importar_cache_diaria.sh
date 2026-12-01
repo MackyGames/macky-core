@@ -1,12 +1,12 @@
 #!/bin/bash
-# Importacion diaria de la telemetria de los amigos + publicacion de la semilla firmada.
+# Importacion diaria de la caché compartida de los amigos + publicacion de la semilla firmada.
 # El MISMO script corre hoy con launchd en la Mac (modo local) y manana como GitHub Action (modo pr).
 #
-#   tools/importar_telemetria_diaria.sh --juego <ruta del repo del juego>      # importar (+ publicar si salio bien)
-#   tools/importar_telemetria_diaria.sh --juego <repo> publicar                # solo publicar la semilla de <repo>/data/
+#   tools/importar_cache_diaria.sh --juego <ruta del repo del juego>      # importar (+ publicar si salio bien)
+#   tools/importar_cache_diaria.sh --juego <repo> publicar                # solo publicar la semilla de <repo>/data/
 #
 # Modo local (MACKY_MODO=local, por defecto) - NUNCA hace push:
-#   1. worktrees nuevos (juego + macky-core) en una rama telemetria-import-<fecha> a partir de main
+#   1. worktrees nuevos (juego + macky-core) en una rama cache-import-<fecha> a partir de main
 #   2. importar_datos_amigos --desde-r2 --apply (con un estado temporal)
 #   3. compila y corre ctest en ese worktree
 #   4. solo si todo pasa: commit, fast-forward de main (local), guarda el estado, borra del bucket
@@ -14,7 +14,7 @@
 #   Si algo falla: deja la rama y los worktrees, escribe el log y NO toca main ni el bucket.
 # Modo pr (MACKY_MODO=pr, dentro de un checkout de CI): importa, corre ctest, crea la rama, hace push de
 #   ESA rama y abre un PR con `gh` (lo que se fusiona a mano); nunca empuja a main. Ver
-#   infra/telemetria-worker/github-actions-import.yml.example.
+#   infra/cache-worker/github-actions-import.yml.example.
 #
 # Credenciales de R2 (API S3), nunca en el repo: variables R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
 # R2_SECRET_ACCESS_KEY, o (launchd) en el llavero: items macky-r2-account-id, macky-r2-access-key-id,
@@ -27,7 +27,7 @@ CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(dirname "$CORE_DIR")"
 MODO="${MACKY_MODO:-local}"
 PUBLICAR="${MACKY_PUBLICAR:-r2}"
-BUCKET="${MACKY_BUCKET:-macky-telemetria}"
+BUCKET="${MACKY_BUCKET:-macky-cache}"
 LOG_DIR="${MACKY_LOG_DIR:-$HOME/Library/Logs/MackyGames}"
 STATE="${MACKY_IMPORT_ESTADO:-$HOME/Library/Application Support/MackyGames/importar_datos_amigos/r2_importados.txt}"
 GAME_REPO=""
@@ -44,7 +44,7 @@ done
 GAME="$(basename "$GAME_REPO")"
 STAMP="$(date +%Y%m%d-%H%M)"
 mkdir -p "$LOG_DIR"
-LOG="$LOG_DIR/telemetria-import-$GAME-$STAMP.log"
+LOG="$LOG_DIR/cache-import-$GAME-$STAMP.log"
 exec > >(tee -a "$LOG") 2>&1
 echo "== $(date) modo=$MODO juego=$GAME cmd=$CMD"
 
@@ -99,8 +99,8 @@ if [ "$CMD" = "publicar" ]; then
 fi
 
 load_r2_env
-BRANCH="telemetria-import-$STAMP"
-LOCK="$LOG_DIR/.telemetria-import-$GAME.lock"
+BRANCH="cache-import-$STAMP"
+LOCK="$LOG_DIR/.cache-import-$GAME.lock"
 mkdir "$LOCK" 2>/dev/null || { echo "ya hay una importacion en curso ($LOCK)"; exit 0; }
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
 
@@ -108,7 +108,7 @@ if [ "$MODO" = "local" ]; then
   [ "$(git -C "$GAME_REPO" rev-parse --abbrev-ref HEAD)" = "main" ] || { echo "$GAME no esta en main: no se importa hoy"; exit 0; }
   # Nunca sobre un main con cambios sin commit: no se pisa trabajo ajeno.
   [ -z "$(git -C "$GAME_REPO" status --porcelain --untracked-files=no)" ] || { echo "el repo $GAME tiene cambios sin commit: no se importa hoy"; exit 0; }
-  WT_BASE="$ROOT/.worktrees/telemetria-import-$STAMP"
+  WT_BASE="$ROOT/.worktrees/cache-import-$STAMP"
   mkdir -p "$WT_BASE"
   git -C "$GAME_REPO" worktree add -b "$BRANCH" "$WT_BASE/$GAME" main
   git -C "$CORE_DIR" worktree add -b "$BRANCH" "$WT_BASE/macky-core" main
@@ -141,13 +141,13 @@ ctest --test-dir "$WT_GAME/build" --output-on-failure
 
 # 4) commit en la rama
 git -C "$WT_GAME" add data
-git -C "$WT_GAME" -c user.name="macky-telemetria" -c user.email="telemetria@macky.invalid" commit -m "data: telemetria de amigos $STAMP (pipelines y cobertura nuevos)
+git -C "$WT_GAME" -c user.name="macky-cache" -c user.email="cache@macky.invalid" commit -m "data: caché compartida de amigos $STAMP (pipelines y cobertura nuevos)
 
 Importado de R2 con importar_datos_amigos --desde-r2; ctest en verde."
 
 if [ "$MODO" = "pr" ]; then
   git -C "$WT_GAME" push origin "$BRANCH"
-  gh pr create --title "data: telemetria $STAMP" --body "Pipelines y cobertura nuevos importados del bucket de telemetria. ctest en verde." --base main --head "$BRANCH"
+  gh pr create --title "data: cache compartida $STAMP" --body "Pipelines y cobertura nuevos importados del bucket de la caché compartida. ctest en verde." --base main --head "$BRANCH"
   mkdir -p "$(dirname "$STATE")"; cp "$TMP_STATE" "$STATE" 2>/dev/null || true
   exit 0
 fi

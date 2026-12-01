@@ -1,5 +1,5 @@
-// Internal helpers shared by telemetry.cpp and seed_update.cpp (not a public header): small file
-// utilities and the "already sent" state under <state_dir>/telemetria/.
+// Internal helpers shared by shared_cache.cpp and seed_update.cpp (not a public header): small file
+// utilities and the "already sent" state under <state_dir>/cache_compartida/.
 #pragma once
 
 #include <cstdint>
@@ -8,7 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace macky::telemetry::detail {
+namespace macky::shared_cache::detail {
 
 namespace fs = std::filesystem;
 
@@ -22,7 +22,7 @@ bool Gzip(const std::string& in, std::string* out);
 bool Gunzip(const std::string& in, size_t limit, std::string* out);
 bool IsEdgeLine(const std::string& line); // "kind hex hex", same as the Worker / importer
 
-fs::path TelemetryDir(const std::string& state_dir); // <state_dir>/telemetria
+fs::path CacheDir(const std::string& state_dir); // <state_dir>/cache_compartida
 fs::path QueueDir(const std::string& state_dir);
 
 // pso_enviado.txt: Fnv64 (hex) of every normalized P2 line already sent or already known by the Worker side.
@@ -40,4 +40,4 @@ void SaveBaseline(const std::string& state_dir, const std::string& sha256, const
 // Normalized P2 lines of a list file (corrupt ones dropped), file order, no duplicates.
 std::vector<std::string> NormalizedPsoLines(const std::string& text);
 
-}  // namespace macky::telemetry::detail
+}  // namespace macky::shared_cache::detail

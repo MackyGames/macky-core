@@ -13,7 +13,7 @@
 
 namespace macky::seed {
 
-using namespace telemetry::detail;
+using namespace shared_cache::detail;
 
 namespace {
 
@@ -101,10 +101,10 @@ bool ParseManifest(const std::string& json, Manifest* m, std::string* error) {
 
 uint64_t LocalVersion(const std::string& state_dir) {
     std::string s;
-    return ReadFile(TelemetryDir(state_dir) / "seed_version.txt", &s) ? std::strtoull(s.c_str(), nullptr, 10) : 0;
+    return ReadFile(CacheDir(state_dir) / "seed_version.txt", &s) ? std::strtoull(s.c_str(), nullptr, 10) : 0;
 }
-bool RecompileFlagSet(const std::string& state_dir) { return fs::exists(TelemetryDir(state_dir) / "recompilar.flag"); }
-void ClearRecompileFlag(const std::string& state_dir) { std::error_code ec; fs::remove(TelemetryDir(state_dir) / "recompilar.flag", ec); }
+bool RecompileFlagSet(const std::string& state_dir) { return fs::exists(CacheDir(state_dir) / "recompilar.flag"); }
+void ClearRecompileFlag(const std::string& state_dir) { std::error_code ec; fs::remove(CacheDir(state_dir) / "recompilar.flag", ec); }
 
 static Result Reject(const std::string& why) { Result r; r.status = Status::Rejected; r.message = why; return r; }
 
@@ -184,7 +184,7 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
     }
 
     // Apply. PSO: append the lines the local list lacks (the list only grows) and mark them as known,
-    // so telemetry never uploads what came from a seed.
+    // so the shared cache never uploads what came from a seed.
     if (!pso.empty() && !cfg.shader_cache_dir.empty()) {
         std::string existing;
         ReadFile(fs::path(cfg.shader_cache_dir) / "pso_user.tsv", &existing);
@@ -236,9 +236,9 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
         for (const std::string& e : edges) if (base.edges.insert(e).second) fresh.push_back(e);
         SaveBaseline(cfg.state_dir, cfg.exe_sha256, base, fresh);
         res.recompile = res.addrs_added > 0 || res.edges_added > 0;
-        if (res.recompile) WriteAtomic(TelemetryDir(cfg.state_dir) / "recompilar.flag", "1\n");
+        if (res.recompile) WriteAtomic(CacheDir(cfg.state_dir) / "recompilar.flag", "1\n");
     }
-    WriteAtomic(TelemetryDir(cfg.state_dir) / "seed_version.txt", std::to_string(m.version) + "\n");
+    WriteAtomic(CacheDir(cfg.state_dir) / "seed_version.txt", std::to_string(m.version) + "\n");
     res.status = Status::Applied;
     res.message = "semilla aplicada";
     return res;

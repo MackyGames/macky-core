@@ -12,7 +12,7 @@
 #include <regex>
 #include <sstream>
 
-namespace macky::telemetry::detail {
+namespace macky::shared_cache::detail {
 
 bool ReadFile(const fs::path& p, std::string* out) {
     std::ifstream in(p, std::ios::binary);
@@ -108,13 +108,13 @@ bool IsEdgeLine(const std::string& line) {
     return std::regex_match(line, re);
 }
 
-fs::path TelemetryDir(const std::string& state_dir) { return fs::path(state_dir) / "telemetria"; }
-fs::path QueueDir(const std::string& state_dir) { return TelemetryDir(state_dir) / "cola"; }
+fs::path CacheDir(const std::string& state_dir) { return fs::path(state_dir) / "cache_compartida"; }
+fs::path QueueDir(const std::string& state_dir) { return CacheDir(state_dir) / "cola"; }
 
 std::unordered_set<uint64_t> LoadSentPso(const std::string& state_dir) {
     std::unordered_set<uint64_t> s;
     std::string text;
-    if (!ReadFile(TelemetryDir(state_dir) / "pso_enviado.txt", &text)) return s;
+    if (!ReadFile(CacheDir(state_dir) / "pso_enviado.txt", &text)) return s;
     std::istringstream is(text);
     for (std::string l; std::getline(is, l);) if (!l.empty()) s.insert(std::strtoull(l.c_str(), nullptr, 16));
     return s;
@@ -123,8 +123,8 @@ std::unordered_set<uint64_t> LoadSentPso(const std::string& state_dir) {
 void AppendSentPso(const std::string& state_dir, const std::vector<uint64_t>& hashes) {
     if (hashes.empty()) return;
     std::error_code ec;
-    fs::create_directories(TelemetryDir(state_dir), ec);
-    std::ofstream f(TelemetryDir(state_dir) / "pso_enviado.txt", std::ios::app);
+    fs::create_directories(CacheDir(state_dir), ec);
+    std::ofstream f(CacheDir(state_dir) / "pso_enviado.txt", std::ios::app);
     for (uint64_t h : hashes) { char b[24]; std::snprintf(b, sizeof(b), "%016llx\n", static_cast<unsigned long long>(h)); f << b; }
 }
 
@@ -132,12 +132,12 @@ CovBaseline LoadBaseline(const std::string& state_dir, const std::string& sha256
     CovBaseline b;
     b.bits.assign(bitmap_size, '\0');
     std::string sha;
-    ReadFile(TelemetryDir(state_dir) / "cov_enviado.sha", &sha);
+    ReadFile(CacheDir(state_dir) / "cov_enviado.sha", &sha);
     if (sha != sha256) return b; // another exe (or first time): nothing sent for it
     std::string bits;
-    if (ReadFile(TelemetryDir(state_dir) / "cov_enviado.bin", &bits) && bits.size() == bitmap_size) b.bits = std::move(bits);
+    if (ReadFile(CacheDir(state_dir) / "cov_enviado.bin", &bits) && bits.size() == bitmap_size) b.bits = std::move(bits);
     std::string edges;
-    if (ReadFile(TelemetryDir(state_dir) / "cov_aristas.txt", &edges)) {
+    if (ReadFile(CacheDir(state_dir) / "cov_aristas.txt", &edges)) {
         std::istringstream is(edges);
         for (std::string l; std::getline(is, l);) if (IsEdgeLine(l)) b.edges.insert(l);
     }
@@ -146,15 +146,15 @@ CovBaseline LoadBaseline(const std::string& state_dir, const std::string& sha256
 
 void SaveBaseline(const std::string& state_dir, const std::string& sha256, const CovBaseline& b, const std::vector<std::string>& new_edges) {
     std::string old_sha;
-    ReadFile(TelemetryDir(state_dir) / "cov_enviado.sha", &old_sha);
+    ReadFile(CacheDir(state_dir) / "cov_enviado.sha", &old_sha);
     std::error_code ec;
-    if (old_sha != sha256) fs::remove(TelemetryDir(state_dir) / "cov_aristas.txt", ec);
-    WriteAtomic(TelemetryDir(state_dir) / "cov_enviado.bin", b.bits);
+    if (old_sha != sha256) fs::remove(CacheDir(state_dir) / "cov_aristas.txt", ec);
+    WriteAtomic(CacheDir(state_dir) / "cov_enviado.bin", b.bits);
     if (!new_edges.empty()) {
-        std::ofstream f(TelemetryDir(state_dir) / "cov_aristas.txt", std::ios::app);
+        std::ofstream f(CacheDir(state_dir) / "cov_aristas.txt", std::ios::app);
         for (const std::string& e : new_edges) f << e << '\n';
     }
-    WriteAtomic(TelemetryDir(state_dir) / "cov_enviado.sha", sha256);
+    WriteAtomic(CacheDir(state_dir) / "cov_enviado.sha", sha256);
 }
 
 std::vector<std::string> NormalizedPsoLines(const std::string& text) {
@@ -172,4 +172,4 @@ std::vector<std::string> NormalizedPsoLines(const std::string& text) {
     return out;
 }
 
-}  // namespace macky::telemetry::detail
+}  // namespace macky::shared_cache::detail

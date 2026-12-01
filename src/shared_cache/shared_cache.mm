@@ -1,11 +1,11 @@
-// AppKit / Foundation side of telemetry and seed updates: the consent alert, the Help menu item,
+// AppKit / Foundation side of the shared cache and seed updates: the consent alert, the Help menu item,
 // the exit hook and the two HTTP helpers (NSURLSession, ephemeral, short timeouts).
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 
 #include "macky/diag_export.hpp"
 #include "macky/seed_update.hpp"
-#include "macky/telemetry.hpp"
+#include "macky/shared_cache.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -14,20 +14,20 @@
 
 static std::string g_menu_state_dir;
 
-@interface MackyTelemetryMenuTarget : NSObject
+@interface MackySharedCacheMenuTarget : NSObject
 - (void)toggle:(NSMenuItem*)sender;
 @end
 
-@implementation MackyTelemetryMenuTarget
+@implementation MackySharedCacheMenuTarget
 - (void)toggle:(NSMenuItem*)sender {
-    using namespace macky::telemetry;
+    using namespace macky::shared_cache;
     const bool on = ReadConsent(g_menu_state_dir) != Consent::Yes;
     WriteConsent(g_menu_state_dir, on);
     sender.state = on ? NSControlStateValueOn : NSControlStateValueOff;
 }
 @end
 
-namespace macky::telemetry {
+namespace macky::shared_cache {
 namespace {
 
 Options g_options;
@@ -51,7 +51,7 @@ void ExitHook() {
         const std::string sha = diag::Sha256File(g_options.exe_path);
         if (sha.empty()) return;
         const RunStats st = RunUpload(g_options, sha, HttpSender(g_options.endpoint_url));
-        std::fprintf(stderr, "[telemetria] chunks=%u enviados=%u descartados=%u en_cola=%u pso+=%u dir+=%llu aristas+=%llu\n", st.chunks_built, st.sent,
+        std::fprintf(stderr, "[cache] chunks=%u enviados=%u descartados=%u en_cola=%u pso+=%u dir+=%llu aristas+=%llu\n", st.chunks_built, st.sent,
                      st.dropped, st.still_queued, st.pso_lines, (unsigned long long)st.addrs, (unsigned long long)st.edges);
     }
 }
@@ -81,7 +81,7 @@ Sender HttpSender(const std::string& endpoint_url) {
             NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
             req.HTTPMethod = @"POST";
             [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-            [req setValue:@"macky-telemetria/1" forHTTPHeaderField:@"User-Agent"];
+            [req setValue:@"macky-cache/1" forHTTPHeaderField:@"User-Agent"];
             req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
             __block SendResult result = SendResult::Retry;
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -131,18 +131,24 @@ bool Install(const Options& options) {
     @autoreleasepool {
         if (ReadConsent(options.state_dir) == Consent::Unknown) {
             NSAlert* a = [[NSAlert alloc] init];
-            a.messageText = @"¿Compartir telemetría de rendimiento anónima para mejorar el juego?";
-            a.informativeText = @"Solo se envían identificadores de shaders/estados y direcciones de código, nunca archivos del juego ni datos personales. "
-                                @"Se manda al cerrar el juego. Puedes cambiarlo cuando quieras en Ayuda > Compartir datos de rendimiento.";
-            [a addButtonWithTitle:@"Sí"];
-            [a addButtonWithTitle:@"No"];
+            a.messageText = @"¿Compartir tu caché de compilación?";
+            a.informativeText = @"Se envían identificadores de shaders y estados que tu Mac ya compiló, y direcciones del código que corre nativo, "
+                                @"para que el juego cargue y corra más rápido para todos.\n\n"
+                                @"No se envían archivos del juego, partidas, rutas, tu IP ni datos personales. Es anónimo, se manda al cerrar el juego "
+                                @"y puedes apagarlo cuando quieras en Ayuda > Compartir caché de compilación.";
+            NSButton* share = [a addButtonWithTitle:@"Compartir"];
+            NSButton* decline = [a addButtonWithTitle:@"No compartir"];
+            // Nothing preselected (ux/dark-patterns#preselection): no default button, Esc = "No compartir".
+            share.keyEquivalent = @"";
+            decline.keyEquivalent = @"\033";
+            // One question only (ux/dark-patterns#nagging): a "No" is stored and never asked again.
             WriteConsent(options.state_dir, [a runModal] == NSAlertFirstButtonReturn);
         }
-        static MackyTelemetryMenuTarget* target = nil;
-        target = [[MackyTelemetryMenuTarget alloc] init];
+        static MackySharedCacheMenuTarget* target = nil;
+        target = [[MackySharedCacheMenuTarget alloc] init];
         g_menu_state_dir = options.state_dir;
         // Menu item with a checkmark, toggled by the user (consent stays reversible).
-        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Compartir datos de rendimiento" action:@selector(toggle:) keyEquivalent:@""];
+        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Compartir caché de compilación" action:@selector(toggle:) keyEquivalent:@""];
         item.target = target;
         item.state = ReadConsent(options.state_dir) == Consent::Yes ? NSControlStateValueOn : NSControlStateValueOff;
         NSMenu* help = HelpMenu();
@@ -155,7 +161,7 @@ bool Install(const Options& options) {
 
 void MarkCleanExit() { g_clean_exit.store(true); }
 
-}  // namespace macky::telemetry
+}  // namespace macky::shared_cache
 
 namespace macky::seed {
 
@@ -169,7 +175,7 @@ HttpGet HttpGetter(double timeout) {
             __block bool ok = false;
             __block NSData* data = nil;
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
-            NSURLSessionDataTask* task = [telemetry::EphemeralSession(timeout) dataTaskWithRequest:req completionHandler:^(NSData* d, NSURLResponse* resp, NSError* err) {
+            NSURLSessionDataTask* task = [shared_cache::EphemeralSession(timeout) dataTaskWithRequest:req completionHandler:^(NSData* d, NSURLResponse* resp, NSError* err) {
                 if (!err && [resp isKindOfClass:NSHTTPURLResponse.class] && ((NSHTTPURLResponse*)resp).statusCode == 200) { ok = true; data = d; }
                 dispatch_semaphore_signal(done);
             }];

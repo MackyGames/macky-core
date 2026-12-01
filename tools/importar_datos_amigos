@@ -10,7 +10,7 @@ coverage/edges.txt y log.txt. Aquí se valida cada zip y se une en el repo del j
     <juego>/data/pso_manifest.tsv           claves de pipelines (solo hashes y estado), sin duplicados
     <juego>/data/coverage/<sha256>/         exec.bin (bitmap OR) y edges.txt (aristas unidas)
 
---desde-r2 baja lo nuevo del bucket de telemetria (Worker infra/telemetria-worker) y lo une con la
+--desde-r2 baja lo nuevo del bucket de la caché compartida (Worker infra/cache-worker) y lo une con la
 misma validacion que los zips. Origen del bucket, en este orden:
   --r2-dir CARPETA    una copia local del bucket (pruebas, o bajada con rclone)
   API S3 de R2        si estan R2_ACCOUNT_ID, R2_ACCESS_KEY_ID y R2_SECRET_ACCESS_KEY en el entorno
@@ -192,7 +192,7 @@ def read_zip(path, expected, tool, tmp):
         return res
 
 
-# ---------------------------------------------------------------- R2 (telemetria del Worker)
+# ---------------------------------------------------------------- R2 (caché compartida del Worker)
 R2_FIELDS = {"v", "game_id", "exe_sha256", "app_version", "install_id", "pso", "cov", "received_at"}
 INSTALL_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_OBJECT = 4 << 20
@@ -553,9 +553,9 @@ def run(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Integra los zips de datos de rendimiento de los amigos al repo de un juego.")
     ap.add_argument("entradas", nargs="*", help="zips o carpetas con zips")
-    ap.add_argument("--desde-r2", action="store_true", help="importar lo nuevo del bucket de telemetria en vez de zips")
+    ap.add_argument("--desde-r2", action="store_true", help="importar lo nuevo del bucket de la caché compartida en vez de zips")
     ap.add_argument("--r2-dir", help="copia local del bucket (pruebas / rclone)")
-    ap.add_argument("--bucket", default="macky-telemetria", help="bucket de R2 (por defecto macky-telemetria)")
+    ap.add_argument("--bucket", default="macky-cache", help="bucket de R2 (por defecto macky-cache)")
     ap.add_argument("--claves", help="con wrangler: archivo con una clave de objeto por linea")
     ap.add_argument("--estado", help="archivo con los objetos ya importados (fuera del repo)")
     ap.add_argument("--borrar-pendientes", action="store_true", help="borra del bucket lo que --estado marca importado y aun no borrado (lo usa la tarea diaria tras fusionar)")
