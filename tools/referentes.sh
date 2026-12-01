@@ -24,11 +24,11 @@ REPOS=(
   "nativeps5|https://github.com/computerguy526/nativeps5.git|"
 )
 
-want() { [ $# -eq 0 ] && return 0; local n=$1; shift; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }
+want() { local n=$1; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }
 SEL=("$@")
 for entry in "${REPOS[@]}"; do
   IFS='|' read -r name url sparse <<<"$entry"
-  if [ ${#SEL[@]} -gt 0 ] && ! want x "$name"; then continue; fi
+  if [ ${#SEL[@]} -gt 0 ] && ! want "$name"; then continue; fi
   dir="$ROOT/$name"
   if [ -d "$dir/.git" ]; then
     echo "== actualizando $name"; git -C "$dir" pull --ff-only --depth 1 -q || echo "   (no se pudo actualizar $name)"
