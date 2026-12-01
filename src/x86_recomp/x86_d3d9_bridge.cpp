@@ -980,7 +980,12 @@ uint32_t QueryInterfaceAs(Bridge& b, X86HybridExecutor& e, uint32_t self, Kind k
 // GetContainer(riid, ppContainer) of a surface or volume: QueryInterface of its parent texture
 // (a level) or of the device (a stand-alone surface: CreateRenderTarget / CreateOffscreenPlainSurface /
 // CreateDepthStencilSurface), or of the swap chain for the back buffer; the container gains one
-// reference. "D3DERR_INVALIDCALL" on failure (IDirect3DSurface9::GetContainer, MSDN).
+// reference. A container that does not implement `riid` answers E_NOINTERFACE (Wine
+// d3d9_surface_GetContainer returns the QueryInterface result of the container, surface.c:197-211;
+// d3d9_volume_GetContainer, volume.c:106), NOT D3DERR_INVALIDCALL: Sims2EP9 probes surfaces with
+// IID_IDirect3DTexture9 (0x120615c, GetContainer slot 11 between 0xdd4597 and 0xdd45dd in FUN_00dd42f7) and treats `< 0` as "not a
+// texture level". INVALIDCALL is only for a NULL ppContainer (or an unknown object). Back buffer:
+// Wine's container is the swap chain; the device is also accepted here (Windows answers it too).
 uint32_t ContainerQuery(Bridge& b, X86HybridExecutor& e, uint32_t obj, uint32_t riid, uint32_t pp) {
     Res* r = b.Find(obj);
     if (!r || !pp) return kInvalidCall;
@@ -997,7 +1002,7 @@ uint32_t ContainerQuery(Bridge& b, X86HybridExecutor& e, uint32_t obj, uint32_t 
         QueryInterfaceAs(b, e, b.dev.swapchain, Kind::SwapChain, riid, pp) == kOk)
         return kOk;
     e.WriteGuestU32(pp, 0u);
-    return kInvalidCall;
+    return kNoInterface;
 }
 
 // IUnknown (slots 0..2) and GetDevice (slot 3).

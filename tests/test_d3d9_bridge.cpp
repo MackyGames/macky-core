@@ -3996,7 +3996,7 @@ void BuildContractScript(Script& s, Env& env) {
         assert(hr == kOk && env.U32(env.out) == kFmtA8R8G8B8 && env.U32(env.out + 4u) == 2u);
         assert(env.U32(env.out + 16u) == 2u && env.U32(env.out + 20u) == 2u && env.U32(env.out + 24u) == 2u);
     });
-    s.Com(volv, 7, [&env] { return std::vector<uint32_t>{iid_tex, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // not a 2D texture
+    s.Com(volv, 7, [&env] { return std::vector<uint32_t>{iid_tex, env.out}; }, [](uint32_t hr) { assert(hr == 0x80004002u); }); // not a 2D texture: E_NOINTERFACE (Wine volume.c:106)
     s.Com(volv, 7, [] { return std::vector<uint32_t>{iid_tex, 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });          // NULL out
     s.Com(volv, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); }); // last reference of the level: the texture goes too
     // Surface level of a 2D texture: GetContainer(IID_IDirect3DTexture9) = the texture, +1 ref on it.
@@ -4010,6 +4010,79 @@ void BuildContractScript(Script& s, Env& env) {
     s.Com(tex, kRelease, {}, [](uint32_t rc) { assert(rc == 1u); }); // the creation reference: the level keeps the texture alive
     s.Com(surf, 12, [&env] { return std::vector<uint32_t>{env.out}; }, [&env](uint32_t hr) { assert(hr == kOk && env.U32(env.out + 24u) == 8u); });
     s.Com(surf, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); }); // level's last reference: texture destroyed with it
+
+    // ---- GetContainer family: surface type x riid (Sims2EP9 probes IID_IDirect3DTexture9 between 0xdd4597 and
+    // 0xdd45dd, FUN_00dd42f7). Wine d3d9 surface.c:197-211: the container's QueryInterface result; a container
+    // without the riid answers E_NOINTERFACE (never INVALIDCALL); INVALIDCALL only for a NULL ppContainer.
+    {
+        struct IidRow { const char* name; GuidBytes g; };
+        static const IidRow kIids[] = {
+            {"IUnknown", Guid(0x00000000, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46})},
+            {"Device9", Guid(0xD0223B96, 0xBF7A, 0x43FD, {0x92, 0xBD, 0xA4, 0x3B, 0x0D, 0x82, 0xB9, 0xEB})},
+            {"Resource9", Guid(0x05EEC05D, 0x8F7D, 0x4362, {0xB9, 0x99, 0xD1, 0xBA, 0xF3, 0x57, 0xC7, 0x04})},
+            {"BaseTexture9", Guid(0x580CA87E, 0x1D3C, 0x4D54, {0x99, 0x1D, 0xB7, 0xD3, 0xE3, 0xC2, 0x98, 0xCE})},
+            {"Texture9", Guid(0x85C31227, 0x3DE5, 0x4F00, {0x9B, 0x3A, 0xF1, 0x1A, 0xC3, 0x8C, 0x18, 0xB5})},
+            {"CubeTexture9", Guid(0xFFF32F81, 0xD953, 0x473A, {0x92, 0x23, 0x93, 0xD6, 0x52, 0xAB, 0xA9, 0x3F})},
+            {"VolumeTexture9", Guid(0x2518526C, 0xE789, 0x4111, {0xA7, 0xB9, 0x47, 0xEF, 0x32, 0x8D, 0x13, 0xE6})},
+            {"Surface9", Guid(0x0CFBAF3A, 0x9FF6, 0x429A, {0x99, 0xB3, 0xA2, 0x79, 0x6A, 0xF8, 0xB8, 0x9B})},
+            {"SwapChain9", Guid(0x794950F2, 0xADFC, 0x458A, {0x90, 0x5E, 0x10, 0xA1, 0x0B, 0x0B, 0x50, 0x3B})},
+        };
+        constexpr int kN = sizeof(kIids) / sizeof(kIids[0]);
+        // Bit i of a mask = kIids[i] is accepted by that container.
+        constexpr uint32_t kMaskTex = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4);
+        constexpr uint32_t kMaskCube = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 5);
+        constexpr uint32_t kMaskDev = (1u << 0) | (1u << 1);
+        constexpr uint32_t kMaskBackBuffer = (1u << 0) | (1u << 1) | (1u << 8); // swap chain (Wine) and device
+        static uint32_t gc_iid[kN] = {}, gc_tex = 0, gc_cube = 0, gc_surf[7] = {}, gc_cont[7] = {};
+        static const uint32_t kMasks[7] = {kMaskTex, kMaskTex, kMaskCube, kMaskCube, kMaskDev, kMaskDev, kMaskBackBuffer};
+        s.Host([&env] {
+            for (int i = 0; i < kN; ++i) {
+                gc_iid[i] = env.e.GuestAlloc(16u);
+                assert(gc_iid[i]);
+                env.e.WriteGuestBytes(gc_iid[i], kIids[i].g.b, 16u);
+            }
+        });
+        s.ComOk(env.dev, kCreateTexture, [&env] { return std::vector<uint32_t>{8u, 8u, 2u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+        s.Host([&env] { gc_tex = env.U32(env.out); assert(gc_tex); });
+        s.ComOk(env.dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{4u, 2u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+        s.Host([&env] { gc_cube = env.U32(env.out); assert(gc_cube); });
+        s.ComOk(gc_tex, kGetSurfaceLevel, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+        s.Host([&env] { gc_surf[0] = env.U32(env.out); gc_cont[0] = gc_tex; });
+        s.ComOk(gc_tex, kGetSurfaceLevel, [&env] { return std::vector<uint32_t>{1u, env.out}; }); // mip level 1
+        s.Host([&env] { gc_surf[1] = env.U32(env.out); gc_cont[1] = gc_tex; });
+        s.ComOk(gc_cube, 18, [&env] { return std::vector<uint32_t>{2u, 0u, env.out}; }); // GetCubeMapSurface(face 2, level 0)
+        s.Host([&env] { gc_surf[2] = env.U32(env.out); gc_cont[2] = gc_cube; });
+        s.ComOk(gc_cube, 18, [&env] { return std::vector<uint32_t>{5u, 1u, env.out}; }); // face 5, level 1
+        s.Host([&env] { gc_surf[3] = env.U32(env.out); gc_cont[3] = gc_cube; });
+        s.ComOk(env.dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+        s.Host([&env] { gc_surf[4] = env.U32(env.out); gc_cont[4] = env.dev; });
+        s.ComOk(env.dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+        s.Host([&env] { gc_surf[5] = env.U32(env.out); gc_cont[5] = env.dev; });
+        s.ComOk(env.dev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+        s.Host([&env] { gc_surf[6] = env.U32(env.out); });
+        for (int k = 0; k < 7; ++k) {
+            for (int i = 0; i < kN; ++i) {
+                const bool want = (kMasks[k] >> i) & 1u;
+                s.Com(gc_surf[k], 11, [&env, i] {
+                    env.e.WriteGuestU32(env.out, 0xDEADBEEFu);
+                    return std::vector<uint32_t>{gc_iid[i], env.out};
+                }, [&env, i, k, want](uint32_t hr) {
+                    const uint32_t got_pp = env.U32(env.out);
+                    if (want) {
+                        if (hr != kOk || got_pp == 0u || got_pp == 0xDEADBEEFu || (k < 6 && got_pp != gc_cont[k])) {
+                            std::printf("GetContainer surface %d riid %s: hr=0x%08x pp=0x%08x\n", k, kIids[i].name, hr, got_pp);
+                            assert(false);
+                        }
+                    } else if (hr != 0x80004002u || got_pp != 0u) { // E_NOINTERFACE, *pp = NULL
+                        std::printf("GetContainer surface %d riid %s: hr=0x%08x pp=0x%08x (want E_NOINTERFACE)\n", k, kIids[i].name, hr, got_pp);
+                        assert(false);
+                    }
+                });
+            }
+            s.Com(gc_surf[k], 11, [] { return std::vector<uint32_t>{gc_iid[0], 0u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); }); // NULL ppContainer
+        }
+        s.Host([] { std::cout << "[test_d3d9_bridge] GetContainer surface type x riid OK.\n"; });
+    }
 
     // ---- RES-05 LockBox with a box; volume texture and volume level agree.
     s.ComOk(env.dev, kCreateVolumeTexture, [&env] { return std::vector<uint32_t>{4u, 4u, 4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
