@@ -1136,9 +1136,9 @@ void WriteWin32D3dCaps9(X86HybridExecutor& exec, uint32_t dst_va, const D3DCAPS9
     w[57] = 0u;                                          // AdapterOrdinalInGroup
     w[58] = 1u;                                          // NumberOfAdaptersInGroup
     // DeclTypes (D3DDTCAPS_*): UBYTE4 0x1, UBYTE4N 0x2, SHORT2N 0x4, SHORT4N 0x8, USHORT2N 0x10, USHORT4N 0x20,
-    // FLOAT16_2 0x100, FLOAT16_4 0x200. UDEC3 0x40 and DEC3N 0x80 are NOT advertised: GpuFormatFromDecl has
-    // no Metal vertex format for them and a draw that uses one is discarded (Lote A / CAP-01, SH-08).
-    w[59] = 0x0000033Fu;                                 // DeclTypes
+    // FLOAT16_2 0x100, FLOAT16_4 0x200, UDEC3 0x40, DEC3N 0x80 (SH-08: Metal 1010102 formats, the translated
+    // vertex shader rescales UDEC3 and forces w = 1; the fixed-function path does not read them).
+    w[59] = 0x000003FFu;                                 // DeclTypes
     w[60] = 4u;                                          // NumSimultaneousRTs: MRT, 4 colour attachments
     w[61] = 0x03000300u;                                 // StretchRectFilterCaps
     w[62] = 1u;                                          // VS20Caps.Caps

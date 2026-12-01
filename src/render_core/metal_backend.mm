@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <map>
 #include <iostream>
 #include <sstream>
 #include <memory>
@@ -61,7 +62,8 @@ struct GpuRenderTarget {
 struct GpuShaderEntry {
     TranslatedShader info;
     bool failed = false;
-    std::unordered_map<uint64_t, id<MTLFunction>> fns;
+    // key: (uint | sint << 16 | float RT mask << 32, udec3 | dec3n << 16)
+    std::map<std::pair<uint64_t, uint32_t>, id<MTLFunction>> fns;
 };
 
 // ---- On-disk shader cache ------------------------------------------------------------------
@@ -1524,17 +1526,20 @@ struct MetalBackend::Impl {
     // Vertex: integer inputs (uint / sint masks). Pixel: `float_rt_mask` = colour outputs whose
     // target is floating point (written unclamped, MACKY_RT<n>_FLOAT).
     id<MTLFunction> ShaderFunction(uint64_t handle, GpuShaderEntry& sh, uint32_t uint_mask, uint32_t sint_mask,
-                                   uint32_t float_rt_mask = 0) {
-        const uint64_t vkey = static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16) |
-                              (static_cast<uint64_t>(float_rt_mask & 0xFu) << 32);
+                                   uint32_t float_rt_mask = 0, uint32_t udec_mask = 0, uint32_t dec3n_mask = 0) {
+        const uint64_t vbase = static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16) |
+                               (static_cast<uint64_t>(float_rt_mask & 0xFu) << 32);
+        const std::pair<uint64_t, uint32_t> vkey{vbase, (udec_mask & 0xFFFFu) | ((dec3n_mask & 0xFFFFu) << 16)};
         auto it = sh.fns.find(vkey);
         if (it != sh.fns.end()) return it->second;
         MTLCompileOptions* opts = NewMslCompileOptions();
-        if (vkey) {
+        if (vkey.first || vkey.second) {
             NSMutableDictionary* macros = [NSMutableDictionary dictionary];
             for (uint32_t r = 0; r < 16; ++r) {
                 if (uint_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_UINT", r]] = @1;
                 if (sint_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_SINT", r]] = @1;
+                if (udec_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_UDEC3", r]] = @1;
+                if (dec3n_mask & (1u << r)) macros[[NSString stringWithFormat:@"MACKY_V%u_DEC3N", r]] = @1;
             }
             for (uint32_t n = 0; n < kGpuMaxRenderTargets; ++n) {
                 if (float_rt_mask & (1u << n)) macros[[NSString stringWithFormat:@"MACKY_RT%u_FLOAT", n]] = @1;
@@ -1738,6 +1743,8 @@ MTLVertexFormat ToMtl(GpuVertexFormat f) {
         case GpuVertexFormat::UByte4: return MTLVertexFormatUChar4;
         case GpuVertexFormat::Short2: return MTLVertexFormatShort2;
         case GpuVertexFormat::Short4: return MTLVertexFormatShort4;
+        case GpuVertexFormat::UDec3: return MTLVertexFormatUInt1010102Normalized;
+        case GpuVertexFormat::Dec3N: return MTLVertexFormatInt1010102Normalized;
         default: return MTLVertexFormatInvalid;
     }
 }
@@ -2853,6 +2860,7 @@ void FillMisc(MslShaderMisc& misc, double vw, double vh, const int32_t* ints, co
     misc.viewport[3] = static_cast<float>(1.0 / vh);
     if (ints) std::memcpy(misc.i, ints, sizeof(misc.i));
     if (bools) std::memcpy(misc.b, bools, sizeof(misc.b));
+    misc.point[0] = 1.0f; misc.point[1] = 1.0f; misc.point[2] = 64.0f; // D3D9 defaults: POINTSIZE, _MIN, _MAX
 }
 
 // Components a vertex format carries (0 = absent): D3D9 pads the missing texture coordinates.
@@ -2866,6 +2874,9 @@ uint32_t FormatComponents(GpuVertexFormat f) {
         default: return 4;
     }
 }
+
+// 10-10-10-2 vertex shader inputs: converted by the MSL (MACKY_V<N>_UDEC3 / _DEC3N).
+bool IsPackedFormat(GpuVertexFormat f) { return f == GpuVertexFormat::UDec3 || f == GpuVertexFormat::Dec3N; }
 
 bool IsIntegerFormat(GpuVertexFormat f) {
     return f == GpuVertexFormat::UByte4 || f == GpuVertexFormat::Short2 || f == GpuVertexFormat::Short4;
@@ -2947,7 +2958,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         // Only plain integers go into it; the MTLVertexDescriptor is built from the key on a miss.
         bool stream_used[kGpuMaxStreams]{};
         bool zero_used = false;
-        uint32_t uint_mask = 0, sint_mask = 0;
+        uint32_t uint_mask = 0, sint_mask = 0, udec_mask = 0, dec3n_mask = 0;
         uint32_t bits = 0;
         PipelineKey key;
         key.vertex_shader = d.vertex_shader;
@@ -2977,6 +2988,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 stream_used[el->stream] = true;
                 if (el->format == GpuVertexFormat::UByte4) uint_mask |= 1u << in.reg;
                 else if (IsIntegerFormat(el->format)) sint_mask |= 1u << in.reg;
+                else if (el->format == GpuVertexFormat::UDec3) udec_mask |= 1u << in.reg;
+                else if (el->format == GpuVertexFormat::Dec3N) dec3n_mask |= 1u << in.reg;
                 entry = in.reg | (static_cast<uint32_t>(el->format) << 8) | (el->stream << 16);
                 entry_off = el->offset;
             }
@@ -2997,7 +3010,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 if (a.format == GpuVertexFormat::Invalid) continue;
                 // ff_vertex reads float attributes only.
                 // (BLENDINDICES also takes UBYTE4 / SHORT: Metal converts them to the float4 input.)
-                if (ToMtl(a.format) == MTLVertexFormatInvalid || (IsIntegerFormat(a.format) && slot != kGpuAttrBlendIndices) ||
+                if (ToMtl(a.format) == MTLVertexFormatInvalid || (IsIntegerFormat(a.format) && slot != kGpuAttrBlendIndices) || IsPackedFormat(a.format) ||
                     a.stream >= kGpuMaxStreams || (a.offset & 3u)) return false;
                 const GpuVertexStream& st = d.streams[a.stream];
                 if (!st.buffer && !st.data) return false;
@@ -3092,7 +3105,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             }
             id<MTLFunction> vfn = nil;
             if (vsh) {
-                vfn = m.ShaderFunction(d.vertex_shader, *vsh, uint_mask, sint_mask);
+                vfn = m.ShaderFunction(d.vertex_shader, *vsh, uint_mask, sint_mask, 0, udec_mask, dec3n_mask);
                 if (!vfn) { m.failed_pipelines.insert(key); return false; }
             } else {
                 auto fit = m.ff_vertex_fns.find(bits);
@@ -3298,6 +3311,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             MslShaderMisc misc;
             FillMisc(misc, vw, vh, d.vs_int, d.vs_bool);
             misc.clip_enable[0] = d.clip_plane_enable & 0x3Fu;
+            misc.point[0] = d.point_size; misc.point[1] = d.point_size_min; misc.point[2] = d.point_size_max; // SH-05
             std::memcpy(misc.clip_planes, d.clip_planes, sizeof(misc.clip_planes)); // clip space, as given
             if (!m.EncVertexBytes(&misc, sizeof(misc), kMslVsMiscBuffer)) return false;
         } else {
@@ -3444,6 +3458,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             misc.alpha_test[1] = d.alpha_func;
             misc.alpha_test[2] = d.alpha_ref & 0xFFu;
             misc.alpha_test[3] = d.srgb_write ? 1u : 0u; // D3DRS_SRGBWRITEENABLE
+            misc.point[3] = (d.primitive == GpuPrimitive::Points && d.point_sprite_enable) ? 1.0f : 0.0f; // SH-05: texcoords = point coord
             StoreRgba(misc.fog_color, d.fog_color);
             misc.fog_params[0] = d.fog_start; misc.fog_params[1] = d.fog_end; misc.fog_params[2] = d.fog_density;
             misc.fog_mode[0] = d.fog_enable ? 1u : 0u;

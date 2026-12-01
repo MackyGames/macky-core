@@ -776,7 +776,9 @@ struct Frontend {
     }
 
     bool Dst(const BcParam& d, ir::IrInstruction* out) {
-        if (d.relative) return Fail("relative destination");
+        // vs_3_0 only: o[a0.x + n] / o[aL + n] ("Relative addressing of output registers is supported in
+        // vs_3_0", Direct3D 9 "Registers - vs_3_0"). Every other relative destination stays unsupported.
+        if (d.relative && (pixel || major < 3 || d.type != kBcOutput)) return Fail("relative destination");
         ir::IrOperand& o = out->dst;
         const std::string n = std::to_string(d.num);
         bool ok = false;
@@ -804,6 +806,11 @@ struct Frontend {
         }
         if (!ok) return Fail("destination register " + std::string(RegTypeName(d.type)) + n + " (type " + std::to_string(d.type) + ") out of range or unsupported");
         o.write_mask = static_cast<uint8_t>(d.mask ? d.mask : 0xFu);
+        if (d.relative) {
+            o.relative = true;
+            o.rel_file = d.rel_type == kBcLoop ? ir::IrRegFile::Loop : ir::IrRegFile::Address;
+            o.rel_component = static_cast<uint8_t>(d.rel_comp & 3u);
+        }
         out->saturate = (d.result_mod & 1u) != 0;
         out->shift = static_cast<int8_t>(d.shift);
         return true;
@@ -1159,7 +1166,11 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecodeImpl(const uint32_t* t, 
         if (!BcNoDst(op) && len > 0) {
             in.dst = ReadBcParam(p[k++]);
             in.has_dst = true;
-            if (in.dst.relative && major >= 2 && k < len) { in.dst.relative = true; ++k; }
+            if (in.dst.relative && major >= 2 && k < len) {
+                const BcParam r = ReadBcParam(p[k++]);
+                in.dst.rel_type = r.type;
+                in.dst.rel_comp = r.swizzle & 3u;
+            }
         }
         // Predicated instruction: the predicate token follows the destination (before the
         // sources), as the D3D9 runtime / wined3d sm1 reader lay it out.

@@ -537,7 +537,7 @@ void BuildCapsScript(Script& s, Env& env) {
         assert(cap(9) & 0x20000u);                               // D3DPRASTERCAPS_ANISOTROPY
         assert((cap(16) & 0x400u) && (cap(16) & 0x4000000u));    // MINFANISOTROPIC, MAGFANISOTROPIC
         assert(cap(71) == 0u);                       // VertexTextureFilterCaps
-        assert((cap(59) & (0x40u | 0x80u)) == 0u && (cap(59) & 0x33Fu) == 0x33Fu); // DeclTypes: no UDEC3 / DEC3N (Lote A)
+        assert((cap(59) & 0x3FFu) == 0x3FFu); // DeclTypes: UDEC3 / DEC3N drawn by translated vertex shaders (SH-08)
         assert((cap(8) & 0x8000u) != 0u);            // PrimitiveMiscCaps: PERSTAGECONSTANT, D3DTA_CONSTANT works (ST-04)
         assert(cap(49) >= 0xFFFE0300u && cap(51) >= 0xFFFF0300u); // vs_3_0 / ps_3_0 stay
     });

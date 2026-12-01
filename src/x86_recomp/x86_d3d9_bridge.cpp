@@ -2450,9 +2450,11 @@ GpuVertexFormat GpuFormatFromDecl(uint32_t type) {
         case 10: return GpuVertexFormat::Short4N;
         case 11: return GpuVertexFormat::UShort2N;
         case 12: return GpuVertexFormat::UShort4N;
+        case 13: return GpuVertexFormat::UDec3;
+        case 14: return GpuVertexFormat::Dec3N;
         case 15: return GpuVertexFormat::Half2;
         case 16: return GpuVertexFormat::Half4;
-        default: return GpuVertexFormat::Invalid; // UDEC3, DEC3N
+        default: return GpuVertexFormat::Invalid;
     }
 }
 
@@ -3338,10 +3340,9 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         case 4: case 6: g.primitive = GpuPrimitive::Triangles; break;
         case 5: g.primitive = GpuPrimitive::TriangleStrip; break;
         case 1:
-            // A translated vertex shader writes [[point_size]] only when it writes oPts, and a
-            // translated pixel shader reads its own texcoords, not the sprite coordinate: open.
-            if (c.prog_vs) return "points with a vertex shader";
-            if (d.ps && g.point_sprite_enable) return "point sprites with a pixel shader";
+            // Translated vertex shaders always write [[point_size]] (oPts, or D3DRS_POINTSIZE in the
+            // misc buffer) and translated pixel shaders read [[point_coord]] for the texcoords when
+            // D3DRS_POINTSPRITEENABLE is on (SH-05).
             g.primitive = GpuPrimitive::Points;
             break;
         default: return "primitive type";
@@ -3351,8 +3352,6 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
         // D3DFILL_POINT: each triangle vertex is rasterized as a point (wined3d: glPolygonMode
         // GL_POINT, which keeps D3DRS_POINTSIZE / POINTSCALE / POINTSPRITE). Lines and points
         // are unaffected. Same limits as a point list; culling does not apply (no faces).
-        if (c.prog_vs) return "points with a vertex shader";
-        if (d.ps && g.point_sprite_enable) return "point sprites with a pixel shader";
         g.primitive = GpuPrimitive::Points;
     }
     if (c.stage_err) return c.stage_err;

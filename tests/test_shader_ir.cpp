@@ -480,26 +480,27 @@ struct Golden {
     uint64_t hash;
 };
 
-// Generated with MACKY_SHADER_GOLDEN_PRINT=1 from the pre-IR translator (kTranslatorVersion 6).
+// Generated with MACKY_SHADER_GOLDEN_PRINT=1 (kTranslatorVersion 7; the pre-IR translator's version 6 hashes
+// were regenerated when the point size / sprite misc and the UDEC3 / DEC3N inputs changed the MSL).
 const Golden kGolden[] = {
-    {"vs11_full", 0xf4cccf3ca2cd9d74ull},
-    {"vs11_min", 0x2191f87dc67b3e85ull},
-    {"vs11_undeclared", 0x3f7362f553516778ull},
-    {"vs20_flow", 0x23017abd3fa29785ull},
-    {"vs2x_pred", 0xf1c8ddf439b4845dull},
-    {"vs30_io", 0x6728aff39fd1192cull},
-    {"vs30_noinput", 0x87bb23a61f41b9e2ull},
-    {"ps11_mods", 0xfafbe2eef239523eull},
-    {"ps12_bem", 0x305c7530e510176eull},
-    {"ps13_m3x2", 0xba16c9a5bc03f4fbull},
-    {"ps13_m3x3", 0xaf1895060b2603e1ull},
-    {"ps13_m3x3_misc", 0x71f299b8d55aa61full},
-    {"ps13_m3x3_plain", 0x148151ca11951933ull},
-    {"ps14_phase", 0x60e51c825caa4426ull},
-    {"ps20_full", 0x0e9e9938369f28a0ull},
-    {"ps20_empty", 0x5b0534d7c44ca934ull},
-    {"ps2x_pred", 0x79e5155710da99acull},
-    {"ps30_io", 0x702628d0c036b211ull},
+    {"vs11_full", 0x14867b7363d2bacdull},
+    {"vs11_min", 0xb85df2cf8624932aull},
+    {"vs11_undeclared", 0xfbba04b73f7101e5ull},
+    {"vs20_flow", 0x131c0ed68f0930f3ull},
+    {"vs2x_pred", 0x6e9aefcb11e58c36ull},
+    {"vs30_io", 0xfccfaef66c4d354full},
+    {"vs30_noinput", 0xe22b481a88901df4ull},
+    {"ps11_mods", 0x6f107205c9f33502ull},
+    {"ps12_bem", 0xa946629df08bb05eull},
+    {"ps13_m3x2", 0x0177825b341d1cf3ull},
+    {"ps13_m3x3", 0x748e1ce9faae5ab0ull},
+    {"ps13_m3x3_misc", 0x30c409d112d6631aull},
+    {"ps13_m3x3_plain", 0xf916ff1abc59a763ull},
+    {"ps14_phase", 0x716e048d030ffc3cull},
+    {"ps20_full", 0xb938ff8bc411fa5dull},
+    {"ps20_empty", 0xb70be9881ce6f6e6ull},
+    {"ps2x_pred", 0xaa1bddcae3e2b342ull},
+    {"ps30_io", 0x2ebe10ebe8039d7aull},
     {"fail_vs_tex", 0x0dde9556c4ca5ff9ull},
     {"fail_texreg2ar", 0x0dde9556c4ca5ff9ull},
     {"fail_undef_label", 0x0dde9556c4ca5ff9ull},
@@ -536,7 +537,7 @@ const Golden kGolden[] = {
     {"fail_src_mod", 0x0dde9556c4ca5ff9ull},
     {"fail_vs3_input_reg", 0x0dde9556c4ca5ff9ull},
     {"fail_texm3x2depth_ps12", 0x0dde9556c4ca5ff9ull},
-    {"dead_subroutine", 0x07ab9569683cf506ull},
+    {"dead_subroutine", 0xa34d8781f6b5f6daull},
 };
 
 void TestGoldenCorpus() {

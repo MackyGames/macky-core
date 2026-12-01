@@ -297,7 +297,7 @@ struct Emitter {
     // Assigns `value` (a float4 expression) to the destination, with shift / saturate / mask.
     void Write(const IrInstruction& in, const std::string& value) {
         const IrOperand& d = in.dst;
-        if (d.relative) { Fail("relative destination"); return; }
+        if (d.relative && (pixel || major < 3 || d.file != IrRegFile::Output)) { Fail("relative destination"); return; }
         std::string v = value;
         if (in.shift) {
             const float m = in.shift > 0 ? static_cast<float>(1u << in.shift) : 1.0f / static_cast<float>(1u << -in.shift);
@@ -307,6 +307,20 @@ struct Emitter {
         const uint32_t mask = d.write_mask ? d.write_mask : 0xFu;
         const std::string m = MaskStr(mask);
         const std::string n = std::to_string(d.index);
+        if (d.relative) {
+            // vs_3_0 o[a0.x + n]: the declared outputs behave as an array; a write that lands on an
+            // undeclared one is dropped.
+            std::string body = "{ const float4 _t = " + v + "; const int _i = int(" + n + ") + " + RelIndex(d) + ";";
+            if (pred) body += " const bool4 _p = " + PredExpr(*pred) + ";";
+            for (const auto& kv : out_decl) {
+                const std::string on = "o" + std::to_string(kv.first);
+                outs.insert(kv.first);
+                body += " if (_i == " + std::to_string(kv.first) + ") " + on + "." + m + " = " +
+                        (pred ? "select(" + on + "." + m + ", _t." + m + ", _p." + m + ")" : "_t." + m) + ";";
+            }
+            Line(body + " }");
+            return;
+        }
         std::string name;
         switch (d.file) {
             case IrRegFile::Temp: temps.insert(d.index); name = "r" + n; break;
@@ -824,7 +838,7 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
         << "#include <metal_stdlib>\nusing namespace metal;\n\n"
         << "struct MackyMisc { float4 viewport; int4 i[16]; uint b[16]; uint4 alpha_test;\n"
         << "                   float4 fog_color; float4 fog_params; uint4 fog_mode; float4 clip[6]; uint4 clip_enable;\n"
-        << "                   float4 bump[16]; };\n";
+        << "                   float4 bump[16]; float4 point; };\n";
     if (em.rel_const) {
         msl << "static inline float4 macky_c(constant float4* c, int n) { n = max(n, 0); return n < " << const_count
             << " ? c[n] : float4(0.0f); }\n";
@@ -867,15 +881,22 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
                 if (u->semantic == IrSemantic::PointSize && u->semantic_index == 0) vs_psize = true;
             }
         }
+        // Always present: a vertex shader that does not write the size takes D3DRS_POINTSIZE (SH-05).
         const bool point_size = major < 3 ? em.writes_pts : vs_psize;
-        if (point_size) msl << "    float point_size [[point_size]];\n";
+        msl << "    float point_size [[point_size]];\n";
         msl << "};\n\nvertex MackyVsOut " << entry_name << "(";
         if (has_in) msl << "MackyVsIn in [[stage_in]], ";
         msl << "constant float4* c [[buffer(" << kMslVsConstBuffer << ")]], constant MackyMisc& misc [[buffer(" << kMslVsMiscBuffer
             << ")]]) {\n";
         if (em.rel_input) for (const auto& kv : em.in_decl) em.v_read.insert(kv.first); // v[a0.x + n] can reach any declared input
         for (uint32_t r : em.v_read) {
-            if (em.in_decl.count(r)) msl << "    const float4 v" << r << " = float4(in.v" << r << ");\n";
+            if (em.in_decl.count(r)) {
+                const std::string rs = std::to_string(r);
+                // D3DDECLTYPE_UDEC3 / DEC3N: (x, y, z, 1); UDEC3 arrives normalized and is rescaled to 0..1023.
+                msl << "#if defined(MACKY_V" << rs << "_UDEC3)\n    const float4 v" << rs << " = float4(round(float3(in.v" << rs << ".xyz) * 1023.0f), 1.0f);\n"
+                    << "#elif defined(MACKY_V" << rs << "_DEC3N)\n    const float4 v" << rs << " = float4(float3(in.v" << rs << ".xyz), 1.0f);\n"
+                    << "#else\n    const float4 v" << rs << " = float4(in.v" << rs << ");\n#endif\n";
+            }
             else msl << "    const float4 v" << r << " = float4(0.0f);\n";
         }
         if (em.rel_input) {
@@ -912,12 +933,13 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
                 else if (u->semantic == IrSemantic::Fog) msl << "    out.fog = o" << reg << ".x;\n";
                 const std::string g = MslGenericVaryingName(u->semantic, u->semantic_index);
                 if (!g.empty()) msl << "    out." << g << " = o" << reg << ";\n";
-                if (u->semantic == IrSemantic::PointSize && u->semantic_index == 0) msl << "    out.point_size = clamp(o" << reg << ".x, 1.0f, 64.0f);\n";
+                if (u->semantic == IrSemantic::PointSize && u->semantic_index == 0) msl << "    out.point_size = clamp(o" << reg << ".x, misc.point.y, misc.point.z);\n";
             }
         }
-        // oPts.x: point size, clamped to the D3DRS_POINTSIZE_MIN default (1.0) and
-        // D3DCAPS9.MaxPointSize (64, x86_shims_dx.cpp). Open: non-default POINTSIZE_MIN / _MAX.
-        if (major < 3 && point_size) msl << "    out.point_size = clamp(oPts.x, 1.0f, 64.0f);\n";
+        // oPts.x / dcl_psize: point size clamped to D3DRS_POINTSIZE_MIN / _MAX (misc.point.y / .z); a
+        // shader that never writes it uses D3DRS_POINTSIZE (misc.point.x), clamped the same way.
+        if (major < 3 && point_size) msl << "    out.point_size = clamp(oPts.x, misc.point.y, misc.point.z);\n";
+        else if (!point_size) msl << "    out.point_size = clamp(misc.point.x, misc.point.y, misc.point.z);\n";
         // User clip planes: clip space, against the position the shader wrote (before the
         // half-pixel shift). SetClipPlane: "When the programmable pipeline is used the plane
         // equations are assumed to be in the clipping space". Disabled planes keep everything.
@@ -932,6 +954,7 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
         if (em.color_used[0]) msl << "    float4 color0;\n";
         if (em.color_used[1]) msl << "    float4 color1;\n";
         for (int n = 0; n < 8; ++n) if (em.texcoord_mask & (1u << n)) msl << "    float4 tex" << n << ";\n";
+        if (em.texcoord_mask) msl << "    float2 point_coord [[point_coord]];\n"; // D3DRS_POINTSPRITEENABLE (SH-05)
         if (major >= 3) {
             std::set<std::string> generic;
             for (uint32_t r : em.v_read) {
@@ -976,6 +999,12 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
             if (em.sampler_mask & (1u << s)) msl << ",\n    " << ttype << "<float> tex" << s << " [[texture(" << s << ")]], sampler smp" << s << " [[sampler(" << s << ")]]";
         }
         msl << ") {\n";
+        if (em.texcoord_mask) {
+            // Point sprites: every texture coordinate set reads the sprite's (s, t, 0, 1) instead.
+            msl << "    if (misc.point.w != 0.0f) {\n";
+            for (int n = 0; n < 8; ++n) if (em.texcoord_mask & (1u << n)) msl << "        in.tex" << n << " = float4(in.point_coord, 0.0f, 1.0f);\n";
+            msl << "    }\n";
+        }
         if (major >= 3) {
             for (uint32_t r : em.v_read) {
                 auto it = em.in_decl.find(r);

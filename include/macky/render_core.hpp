@@ -26,6 +26,9 @@ enum class GpuVertexFormat : uint8_t {
     // Integer formats: only programmable vertex shaders read them (as float values, no normalization).
     UByte4,   // D3DDECLTYPE_UBYTE4
     Short2, Short4, // D3DDECLTYPE_SHORT2 / SHORT4
+    // Packed 10-10-10-2 (programmable vertex shaders only; the MSL forces w = 1 as D3D9 does).
+    UDec3,    // D3DDECLTYPE_UDEC3: unsigned 0..1023 (Metal UInt1010102Normalized, the MSL rescales)
+    Dec3N,    // D3DDECLTYPE_DEC3N: signed normalized (Metal Int1010102Normalized)
 };
 
 // Fixed-function attribute slots (FF vertex shader in basic.metal).

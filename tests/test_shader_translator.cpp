@@ -1,8 +1,10 @@
 #include "macky/d3d9.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/d3d9_softraster.hpp"
+#include "macky/pe_loader.hpp"
 #include "macky/render_core.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cfloat>
 #include <cstdlib>
@@ -709,12 +711,11 @@ void TestRelativeInputsAndFailureText() {
     assert(!bad.success);
     assert(Has(bad.error, "relative addressing of register type 1 (v)"));
     assert(Has(bad.error, " @mov#"));
-    // Relative destinations stay unsupported (pending): the opcode is in the text.
+    // Relative destinations exist only in vs_3_0 (SH-02, tested below): in vs_2_0 the opcode is in the text.
     const std::vector<uint32_t> vd = {
-        0xFFFE0300u,
+        0xFFFE0200u,
         Ins(31, 2), Usage(0), Dst(kInput, 0),
-        Ins(31, 2), Usage(0), Dst(kOut, 0),
-        Ins(1, 2), Dst(kOut, 0) | 0x2000u, Src(kInput, 0),
+        Ins(1, 3), Dst(kOut, 0) | 0x2000u, Src(kAddr, 0, 0x00), Src(kInput, 0),
         kEnd};
     const macky::TranslatedShader rd = macky::D3D9ShaderTranslator().TranslateBytecode(vd.data(), vd.size(), "macky_main");
     assert(!rd.success && Has(rd.error, "relative destination") && Has(rd.error, " @mov#"));
@@ -845,7 +846,7 @@ void TestGenericVaryingsAndPointSize() {
     assert(vs.success);
     for (const char* m : {"float4 normal0;", "float4 tangent0;", "float4 binormal0;", "float4 blendweight0;", "float4 blendindices0;",
                           "float4 psize0;", "float4 tessfactor0;", "float4 normal1;", "float point_size [[point_size]];",
-                          "out.normal0 = o1;", "out.point_size = clamp(o6.x, 1.0f, 64.0f);"}) {
+                          "out.normal0 = o1;", "out.point_size = clamp(o6.x, misc.point.y, misc.point.z);"}) {
         if (!Has(vs.msl_source, m)) std::cerr << "[generic vs] missing " << m << "\n";
         assert(Has(vs.msl_source, m));
     }
@@ -871,11 +872,11 @@ void TestGenericVaryingsAndPointSize() {
     const macky::TranslatedShader tp = Translate(pts, "oPts");
     assert(tp.success);
     assert(Has(tp.msl_source, "float point_size [[point_size]];"));
-    assert(Has(tp.msl_source, "out.point_size = clamp(oPts.x, 1.0f, 64.0f);"));
+    assert(Has(tp.msl_source, "out.point_size = clamp(oPts.x, misc.point.y, misc.point.z);"));
     CompileMslWithMetalToolchain(tp.msl_source, "l11_opts_vs");
     const std::vector<uint32_t> nopts = {0xFFFE0101u, 31, Usage(0), Dst(kInput, 0), 1, Dst(kRastOut, 0), Src(kInput, 0), kEnd};
     const macky::TranslatedShader tn = Translate(nopts, "no oPts");
-    assert(tn.success && !Has(tn.msl_source, "[[point_size]]"));
+    assert(tn.success && Has(tn.msl_source, "out.point_size = clamp(misc.point.x, misc.point.y, misc.point.z);")); // D3DRS_POINTSIZE
     std::cout << "[test_shader_translator] vs_3_0 / ps_3_0 generic varyings and [[point_size]] compile.\n";
 }
 
@@ -1616,6 +1617,285 @@ void TestGpuGenericVaryings(MetalBackend& gpu) {
     ExpectPixel(got, 0xFF4080BFu, "vs_3_0 -> ps_3_0 generic varyings");
 }
 
+// ---- Lote D1: Sims 2 embedded shaders (SH-09), points with shaders (SH-05), UDEC3 / DEC3N (SH-08),
+// relative destination (SH-02) -----------------------------------------------------------------
+
+// SH-09. Sims2EP9.exe carries two shaders of its own, as D3DX assembly text: the code at VA 0x681844
+// (vs_1_1) and 0xb31911 (ps_1_1 with tex t0..t3) starts with `push <address of the text>`. The text
+// is read from the executable at run time (MACKY_SIMS2_EXE, else ~/Downloads/rld-s2mg/Sims2EP9.exe)
+// and never copied into the repository; no exe, no test.
+void TestSims2EmbeddedShaders() {
+    std::string path;
+    if (const char* e = std::getenv("MACKY_SIMS2_EXE")) path = e;
+    else if (const char* h = std::getenv("HOME")) path = std::string(h) + "/Downloads/rld-s2mg/Sims2EP9.exe";
+    macky::PeImage pe;
+    if (path.empty() || !fs::exists(path) || !pe.LoadFromFile(path)) {
+        std::cout << "[sims2] Sims2EP9.exe not found (MACKY_SIMS2_EXE): embedded shader test skipped\n";
+        return;
+    }
+    struct Embedded { uint32_t va; const char* prefix; macky::ShaderStage stage; const char* name; };
+    const Embedded shaders[] = {{0x681844u, "vs_1_1", macky::ShaderStage::Vertex, "sims2_embedded_vs11"},
+                                {0xb31911u, "ps_1_1", macky::ShaderStage::Pixel, "sims2_embedded_ps11"}};
+    for (const Embedded& s : shaders) {
+        const uint8_t* code = pe.DataAtVa(s.va, 5);
+        assert(code && code[0] == 0x68); // push imm32
+        uint32_t text_va = 0;
+        std::memcpy(&text_va, code + 1, 4);
+        const std::string text = pe.ReadCStringAtVa(text_va, 4096);
+        assert(text.compare(0, 6, s.prefix) == 0);
+        const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateAsm(text, "macky_main");
+        if (!tr.success) std::cerr << "[sims2] " << s.name << ": " << tr.error << "\n";
+        assert(tr.success && tr.stage == s.stage && tr.profile == s.prefix);
+        CompileMslWithMetalToolchain(tr.msl_source, s.name);
+        std::cout << "[sims2] " << s.name << " (code VA 0x" << std::hex << s.va << ", text at 0x" << text_va << std::dec << ", " << text.size()
+                  << " chars): translated, Metal compiled it\n";
+    }
+}
+
+// Hand-assembled equivalents of the two Sims 2 shaders (same instructions, written token by token;
+// they go through TranslateBytecode, the path D3DX-assembled game bytecode takes).
+void TestSyntheticSims2Shaders() {
+    using namespace bc;
+    const std::vector<uint32_t> vs11 = {
+        0xFFFE0101u,
+        31, Usage(0), Dst(kInput, 0),                                   // dcl_position v0
+        31, Usage(10), Dst(kInput, 1),                                  // dcl_color v1
+        31, Usage(5), Dst(kInput, 2),                                   // dcl_texcoord v2
+        5, Dst(kTemp, 0), Src(kInput, 0), Src(kConst, 0),               // mul r0, v0, c0
+        2, Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 1),                // add r0, r0, c1
+        1, Dst(kRastOut, 0), Src(kTemp, 0),                             // mov oPos, r0
+        1, Dst(kAttrOut, 0), Src(kInput, 1),                            // mov oD0, v1
+        1, Dst(kOut, 0, 0x3), Src(kInput, 2),                           // mov oT0.xy, v2
+        kEnd};
+    const macky::TranslatedShader v = macky::D3D9ShaderTranslator().TranslateBytecode(vs11.data(), vs11.size(), "macky_main");
+    if (!v.success) std::cerr << v.error << "\n";
+    assert(v.success && v.inputs.size() == 3);
+    CompileMslWithMetalToolchain(v.msl_source, "synthetic_sims2_vs11");
+
+    const std::vector<uint32_t> ps11 = {
+        0xFFFF0101u,
+        81, Dst(kConst, 2), F(1), F(0), F(0), F(1),                     // def c2, 1, 0, 0, 1
+        81, Dst(kConst, 3), F(0), F(1), F(0), F(0),                     // def c3, 0, 1, 0, 0
+        81, Dst(kConst, 4), F(0), F(0), F(1), F(0),                     // def c4, 0, 0, 1, 0
+        66, Dst(kTex, 0),                                               // tex t0
+        66, Dst(kTex, 1),                                               // tex t1
+        66, Dst(kTex, 2),                                               // tex t2
+        66, Dst(kTex, 3),                                               // tex t3
+        8, Dst(kTemp, 0), Src(kTex, 0), Src(kConst, 0),                 // dp3 r0, t0, c0
+        8, Dst(kTemp, 0, 0x7), Src(kTex, 1), Src(kConst, 0),            // dp3 r0.rgb, t1, c0
+        4, Dst(kTemp, 0), Src(kTemp, 0), Src(kConst, 2), Src(kConst, 1), // mad r0, r0, c2, c1
+        8, Dst(kTemp, 1), Src(kTex, 2), Src(kConst, 0),                 // dp3 r1, t2, c0
+        4, Dst(kTemp, 0, 0x7), Src(kTemp, 1, 0xFF), Src(kConst, 3), Src(kTemp, 0), // mad r0.rgb, r1.a, c3, r0
+        8, Dst(kTemp, 1), Src(kTex, 3), Src(kConst, 0),                 // dp3 r1, t3, c0
+        4, Dst(kTemp, 0, 0x7), Src(kTemp, 1, 0xFF), Src(kConst, 4), Src(kTemp, 0), // mad r0.rgb, r1.a, c4, r0
+        kEnd};
+    const macky::TranslatedShader p = macky::D3D9ShaderTranslator().TranslateBytecode(ps11.data(), ps11.size(), "macky_main");
+    if (!p.success) std::cerr << p.error << "\n";
+    assert(p.success && p.sampler_mask == 0xFu && p.texcoord_mask == 0xFu);
+    CompileMslWithMetalToolchain(p.msl_source, "synthetic_sims2_ps11");
+}
+
+// SH-02: relative destination. vs_3_0 `mov o[a0.x + 0], c2` with a0.x = 1 lands on o1 (the colour).
+void TestRelativeDestinationTranslation() {
+    using namespace bc;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),                             // dcl_position o0
+        Ins(31, 2), Usage(10), Dst(kOut, 1),                            // dcl_color o1
+        Ins(1, 2), Dst(kOut, 0), Src(kInput, 0),                        // mov o0, v0
+        Ins(46, 2), Dst(3, 0, 0x1), Src(kConst, 1, 0x00),               // mova a0.x, c1.x
+        Ins(1, 3), Dst(kOut, 0) | 0x2000u, Src(3, 0, 0x00), Src(kConst, 2), // mov o[a0.x + 0], c2
+        kEnd};
+    const macky::TranslatedShader tr = macky::D3D9ShaderTranslator().TranslateBytecode(vs.data(), vs.size(), "macky_main");
+    if (!tr.success) std::cerr << tr.error << "\n";
+    assert(tr.success);
+    assert(tr.msl_source.find("if (_i == 1) o1.xyzw = _t.xyzw;") != std::string::npos);
+    CompileMslWithMetalToolchain(tr.msl_source, "relative_destination_vs30");
+    // Not in vs_2_0 / ps: still a clean failure.
+    const std::vector<uint32_t> vs2 = {0xFFFE0200u,
+           Ins(31, 2), Usage(0), Dst(kInput, 0),
+           Ins(1, 2), Dst(kRastOut, 0), Src(kInput, 0),
+           Ins(1, 3), Dst(kOut, 0) | 0x2000u, Src(3, 0, 0x00), Src(kConst, 2),
+           kEnd};
+    const macky::TranslatedShader t2 = macky::D3D9ShaderTranslator().TranslateBytecode(vs2.data(), vs2.size(), "macky_main");
+    assert(!t2.success && t2.error.find("relative destination") != std::string::npos);
+}
+
+void TestGpuRelativeDestination(MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 16, H = 16;
+    const std::vector<uint32_t> vs = {
+        0xFFFE0300u,
+        Ins(31, 2), Usage(0), Dst(kInput, 0),
+        Ins(31, 2), Usage(0), Dst(kOut, 0),
+        Ins(31, 2), Usage(10), Dst(kOut, 1),
+        Ins(1, 2), Dst(kOut, 0), Src(kInput, 0),
+        Ins(46, 2), Dst(3, 0, 0x1), Src(kConst, 1, 0x00),
+        Ins(1, 3), Dst(kOut, 0) | 0x2000u, Src(3, 0, 0x00), Src(kConst, 2),
+        kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    assert(vsh);
+    struct Vtx { float x, y, z; };
+    const Vtx quad[4] = {{-1, 1, 0.5f}, {1, 1, 0.5f}, {-1, -1, 0.5f}, {1, -1, 0.5f}};
+    ShaderBanks k;
+    k.SetVs(1, 1.0f, 0, 0, 0);          // a0.x = 1
+    k.SetVs(2, 0.25f, 0.5f, 0.75f, 1.0f); // colour written through o[a0.x]
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::TriangleStrip;
+    g.vertex_shader = vsh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    g.element_count = 1;
+    g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+    g.count = 4;
+    GpuViewport(g, W, H);
+    g.stage_count = 0;
+    k.Bind(g);
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+    ExpectPixel(px[8 * W + 8], 0xFF4080BFu, "vs_3_0 relative destination o[a0.x]");
+    gpu.DestroyRenderTarget(rt);
+}
+
+// One point at the centre of a 32x32 target (vs_1_1: mov oPos, v0; oD0 = c4 [; oPts = c5.x]).
+struct PointResult {
+    std::vector<uint32_t> px;
+    uint32_t lit = 0;                          // pixels that are not the clear colour
+    uint32_t x0 = 99, y0 = 99, x1 = 0, y1 = 0; // bounding box of those
+};
+
+PointResult DrawPoint(MetalBackend& gpu, bool vs_writes_size, float size, float smin, float smax, bool sprite, const char* what) {
+    using namespace bc;
+    constexpr uint32_t W = 32, H = 32;
+    std::vector<uint32_t> vs = {0xFFFE0101u, 31, Usage(0), Dst(kInput, 0), 1, Dst(kRastOut, 0), Src(kInput, 0), 1, Dst(kAttrOut, 0), Src(kConst, 4)};
+    if (vs_writes_size) { vs.push_back(1); vs.push_back(Dst(kRastOut, 2, 0x1)); vs.push_back(Src(kConst, 5, 0x00)); }
+    vs.push_back(kEnd);
+    // ps_2_0 `mov oC0, t0`: with D3DRS_POINTSPRITEENABLE t0 is the sprite coordinate (s, t, 0, 1).
+    const std::vector<uint32_t> ps = {0xFFFF0200u, Ins(31, 2), Usage(0), Dst(kTex, 0), Ins(1, 2), Dst(kColorOut, 0), Src(kTex, 0, 0xE4)};
+    std::vector<uint32_t> psv = ps;
+    psv.push_back(kEnd);
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    const uint64_t psh = sprite ? gpu.CreateShader(psv.data(), psv.size()) : 0;
+    assert(vsh && (psh || !sprite));
+    struct Vtx { float x, y, z; };
+    const Vtx pt[1] = {{0.0f, 0.0f, 0.5f}};
+    ShaderBanks k;
+    k.SetVs(4, 1.0f, 1.0f, 1.0f, 1.0f);
+    k.SetVs(5, size, 0, 0, 0);
+    const uint32_t clear = 0xFF0000FFu;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    gpu.ClearRenderTarget(rt, 1, clear, 1.0f, nullptr, 0);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::Points;
+    g.vertex_shader = vsh;
+    g.pixel_shader = psh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    g.element_count = 1;
+    g.streams[0] = {0, pt, sizeof(pt), 0, sizeof(Vtx)};
+    g.count = 1;
+    g.point_size = vs_writes_size ? 1.0f : size;
+    g.point_size_min = smin;
+    g.point_size_max = smax;
+    g.point_sprite_enable = sprite;
+    GpuViewport(g, W, H);
+    g.stage_count = 0;
+    k.Bind(g);
+    const bool ok = gpu.Draw(g);
+    assert(ok);
+    PointResult r;
+    r.px = ReadColor(gpu, rt, W, H);
+    gpu.DestroyRenderTarget(rt);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            if (r.px[y * W + x] == clear) continue;
+            ++r.lit;
+            r.x0 = std::min(r.x0, x); r.y0 = std::min(r.y0, y); r.x1 = std::max(r.x1, x); r.y1 = std::max(r.y1, y);
+        }
+    std::cout << "[gpu] " << what << ": " << r.lit << " px, box " << r.x0 << "," << r.y0 << " - " << r.x1 << "," << r.y1 << "\n";
+    return r;
+}
+
+// SH-05: a vertex shader that does not write oPts takes D3DRS_POINTSIZE; one that does is clamped to
+// D3DRS_POINTSIZE_MIN / _MAX; a pixel shader reads the sprite coordinate under POINTSPRITEENABLE.
+void TestGpuPointsWithShaders(MetalBackend& gpu) {
+    auto near_area = [](uint32_t lit, uint32_t n) { return lit >= (n - 1) * (n - 1) && lit <= (n + 1) * (n + 1); };
+    PointResult a = DrawPoint(gpu, false, 8.0f, 1.0f, 64.0f, false, "vs without oPts, POINTSIZE 8");
+    assert(near_area(a.lit, 8));
+    PointResult b = DrawPoint(gpu, true, 16.0f, 1.0f, 6.0f, false, "vs oPts 16, POINTSIZE_MAX 6");
+    assert(near_area(b.lit, 6));
+    PointResult c = DrawPoint(gpu, true, 1.0f, 4.0f, 64.0f, false, "vs oPts 1, POINTSIZE_MIN 4");
+    assert(near_area(c.lit, 4));
+    PointResult d = DrawPoint(gpu, false, 12.0f, 1.0f, 64.0f, false, "vs without oPts, POINTSIZE 12 (default max)");
+    assert(near_area(d.lit, 12));
+
+    // Sprite: colour = (s, t, 0, 1) over the sprite, from top-left to bottom-right.
+    PointResult s = DrawPoint(gpu, false, 16.0f, 1.0f, 64.0f, true, "ps point sprite, POINTSIZE 16");
+    assert(near_area(s.lit, 16));
+    constexpr uint32_t W = 32;
+    const uint32_t tl = s.px[s.y0 * W + s.x0], br = s.px[s.y1 * W + s.x1];
+    assert(((tl >> 16) & 0xFFu) < 40 && ((tl >> 8) & 0xFFu) < 40 && (tl & 0xFFu) == 0);
+    assert(((br >> 16) & 0xFFu) > 215 && ((br >> 8) & 0xFFu) > 215 && (br & 0xFFu) == 0);
+    const uint32_t tr = s.px[s.y0 * W + s.x1]; // s high, t low
+    assert(((tr >> 16) & 0xFFu) > 215 && ((tr >> 8) & 0xFFu) < 40);
+}
+
+// SH-08: UDEC3 / DEC3N vertex shader inputs read as (x, y, z, 1); UDEC3 as 0..1023.
+void TestGpuPackedVertexFormats(MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 16, H = 16;
+    // vs_1_1: oD0 = v1 * c6 + c7  (c6 scales, c7 offsets).
+    const std::vector<uint32_t> vs = {
+        0xFFFE0101u,
+        31, Usage(0), Dst(kInput, 0),
+        31, Usage(10), Dst(kInput, 1),
+        1, Dst(kRastOut, 0), Src(kInput, 0),
+        4, Dst(kAttrOut, 0), Src(kInput, 1), Src(kConst, 6), Src(kConst, 7),
+        kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    assert(vsh);
+    struct Vtx { float x, y, z; uint32_t packed; };
+    const auto pack = [](int32_t x, int32_t y, int32_t z, uint32_t w) {
+        return (static_cast<uint32_t>(x) & 0x3FFu) | ((static_cast<uint32_t>(y) & 0x3FFu) << 10) | ((static_cast<uint32_t>(z) & 0x3FFu) << 20) | (w << 30);
+    };
+    struct Case { macky::GpuVertexFormat fmt; uint32_t packed; float scale[3]; float offset; uint32_t want; const char* what; };
+    const Case cases[] = {
+        // x = 1023, y = 512, z = 0: * 1/1023 -> (1, 0.5, 0), w forced to 1 whatever the 2 spare bits hold.
+        {macky::GpuVertexFormat::UDec3, pack(1023, 512, 0, 0), {1.0f / 1023.0f, 1.0f / 1023.0f, 1.0f / 1023.0f}, 0.0f, 0xFFFF8000u, "UDEC3"},
+        // x = 511 (1.0), y = -256 (-0.5), z = 0: * 0.5 + 0.5 -> (1, 0.25, 0.5); w forced to 1 (w bits 0).
+        {macky::GpuVertexFormat::Dec3N, pack(511, -256, 0, 0), {0.5f, 0.5f, 0.5f}, 0.5f, 0xFFFF4080u, "DEC3N"},
+    };
+    for (const Case& cs : cases) {
+        const Vtx quad[4] = {{-1, 1, 0.5f, cs.packed}, {1, 1, 0.5f, cs.packed}, {-1, -1, 0.5f, cs.packed}, {1, -1, 0.5f, cs.packed}};
+        ShaderBanks k;
+        k.SetVs(6, cs.scale[0], cs.scale[1], cs.scale[2], 1.0f);
+        k.SetVs(7, cs.offset, cs.offset, cs.offset, 0.0f);
+        const uint64_t rt = gpu.CreateRenderTarget(W, H);
+        gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+        GpuDrawDesc g;
+        g.target = rt;
+        g.primitive = macky::GpuPrimitive::TriangleStrip;
+        g.vertex_shader = vsh;
+        g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+        g.elements[1] = {cs.fmt, 0, 12, 10, 0};
+        g.element_count = 2;
+        g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+        g.count = 4;
+        GpuViewport(g, W, H);
+        g.stage_count = 0;
+        k.Bind(g);
+        const bool ok = gpu.Draw(g);
+        assert(ok);
+        const std::vector<uint32_t> px = ReadColor(gpu, rt, W, H);
+        ExpectPixel(px[8 * W + 8], cs.want, cs.what);
+        gpu.DestroyRenderTarget(rt);
+    }
+}
+
 void TestGpuFixedFunction(const char* argv0) {
     const std::string metallib = (fs::absolute(argv0).parent_path() / "macky_basic.metallib").string();
     MetalBackend gpu;
@@ -1638,6 +1918,9 @@ void TestGpuFixedFunction(const char* argv0) {
     TestGpuD3D9MathEdgeCases(gpu);
     TestGpuPredicationAndCalls(gpu);
     TestGpuGenericVaryings(gpu);
+    TestGpuRelativeDestination(gpu);
+    TestGpuPointsWithShaders(gpu);
+    TestGpuPackedVertexFormats(gpu);
     gpu.Flush();
     TestGpuShaderCache(metallib);
 }
@@ -1656,6 +1939,9 @@ int main(int argc, char** argv) {
     TestRelativeInputsAndFailureText();
     TestBumpMapping();
     TestGenericVaryingsAndPointSize();
+    TestSyntheticSims2Shaders();
+    TestRelativeDestinationTranslation();
+    TestSims2EmbeddedShaders();
     TestGpuFixedFunction(argc > 0 ? argv[0] : "test_shader_translator");
     std::cout << "[test_shader_translator] D3D9 ASM -> Metal (.air), buffers, GPU fixed function & programmable shaders passed.\n";
     return 0;
