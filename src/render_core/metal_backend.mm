@@ -4,9 +4,12 @@
 
 #include "macky/render_core.hpp"
 #include "macky/d3d9_shader_translator.hpp"
+#include "macky/pipeline_key.hpp"
 #include "macky/win32_system.hpp"
 
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -28,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -70,6 +74,7 @@ struct GpuShaderEntry {
     TranslatedShader info;
     bool failed = false;
     // key: (uint | sint << 16 | float RT mask << 32, udec3 | dec3n << 16)
+    uint64_t msl_hash = 0; // bytes of the MSL (identity of the pipelines built from it)
     std::map<std::pair<uint64_t, uint32_t>, id<MTLFunction>> fns;
 };
 
@@ -78,8 +83,8 @@ struct GpuShaderEntry {
 // <root>/bytecode_msl/<hash>.msl: the translated MSL of one D3D9 bytecode plus everything the
 // backend reads from TranslatedShader, keyed by HashBytecode and checked against the token
 // count, the translator version and the hash again (a stale or foreign file is a miss and gets
-// rewritten). <root>/metal_pipelines_v<N>.binarchive: MTLBinaryArchive with the GPU binaries
-// of every render pipeline built, so a later launch skips the backend compile (the step that
+// rewritten). The GPU binaries of the render pipelines live in <root>/pso_archive/ (see
+// "Pipeline archive store" in Impl) so a later launch skips the backend compile (the step that
 // stutters). Files are written to a unique .tmp, fsync'ed and renamed over the old one: a
 // crash leaves either the old file or the new one, never half of one. Failed translations are
 // not cached (translating is cheap; only success skips work).
@@ -131,7 +136,7 @@ std::string Serialize(const TranslatedShader& s, size_t tokens) {
     return o.str();
 }
 
-// False = miss (absent, other translator version, other bytecode, truncated).
+// False = miss (absent, other translator version, other bytecode, truncated). tokens 0 = do not check the length.
 bool Deserialize(const std::string& data, uint64_t hash, size_t tokens, TranslatedShader* out) {
     std::istringstream in(data);
     std::string magic, key;
@@ -145,7 +150,7 @@ bool Deserialize(const std::string& data, uint64_t hash, size_t tokens, Translat
     in >> key >> std::hex >> s.source_hash >> std::dec;
     if (key != "hash") return false;
     in >> key >> ntok;
-    if (key != "tokens" || s.source_hash != hash || ntok != tokens) return false;
+    if (key != "tokens" || s.source_hash != hash || (tokens != 0 && ntok != tokens)) return false; // tokens 0: any length (prepare step)
     in >> key >> stage >> key >> std::hex >> s.version >> key >> s.sampler_mask >> key >> s.sampler_cube_mask >> key
        >> s.sampler_volume_mask >> key >> s.texcoord_mask >> std::dec >> key
        >> s.float_const_count >> key >> depth >> key >> colors;
@@ -338,47 +343,9 @@ private:
 // ---- Pipeline cache key: plain bytes (no padding, zero-initialised), compared with memcmp and
 // hashed with splitmix64 over 64-bit words. Replaces the std::string the key used to be built
 // in byte by byte: no heap allocation per Draw.
-constexpr uint32_t kKeyMaxAttrs = 20;     // programmable: v0..v15; fixed function: up to kGpuAttrCount (17) slots
-constexpr uint32_t kKeyZeroFormat = 0xFFu; // attribute fed by the zero stream (no element)
-
-struct PipelineKey {
-    uint64_t vertex_shader = 0, pixel_shader = 0; // CreateShader handles (bytecode hashes); 0 = FF
-    uint32_t ff_bits = 0;                         // FF function constants (programmable: 0x80000000)
-    uint32_t attr_count = 0;
-    uint32_t attrs[kKeyMaxAttrs] = {};            // reg/slot | format << 8 | stream << 16
-    uint32_t attr_offsets[kKeyMaxAttrs] = {};
-    uint32_t stream_mask = 0;                     // streams bound (stride below)
-    uint32_t strides[kGpuMaxStreams] = {};
-    uint32_t blend = 0;                           // 0 = off, else 1
-    uint32_t blend_rgb = 0, blend_alpha = 0;      // src | dst << 8 | op << 16
-    uint32_t write_mask = 0;                      // D3DCOLORWRITEENABLE per render target (4 bits each, RT0 low)
-    uint32_t color_formats[kGpuMaxRenderTargets] = {}; // MTLPixelFormat per colour attachment (0 = none)
-    uint32_t depth_format = 0;                    // MTLPixelFormat
-    uint32_t sample_count = 1;
-    uint32_t reserved = 0;                        // 1: fixed-function fragment with D3DSHADE_FLAT (also keeps the key a whole number of 64-bit words)
-    uint32_t step_rates[kGpuMaxStreams] = {};     // 0 = per vertex, n = per instance every n (instancing)
-
-    bool operator==(const PipelineKey& o) const { return std::memcmp(this, &o, sizeof(*this)) == 0; }
-};
-static_assert(std::has_unique_object_representations_v<PipelineKey>, "PipelineKey must have no padding bytes");
-static_assert(sizeof(PipelineKey) % 8 == 0, "PipelineKey is hashed in 64-bit words");
-
-inline uint64_t SplitMix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ull;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-    return x ^ (x >> 31);
-}
-
-struct PipelineKeyHash {
-    size_t operator()(const PipelineKey& k) const {
-        uint64_t words[sizeof(PipelineKey) / 8];
-        std::memcpy(words, &k, sizeof(words));
-        uint64_t h = 0xCBF29CE484222325ull; // FNV offset basis as the seed
-        for (uint64_t w : words) h = SplitMix64(h ^ w);
-        return static_cast<size_t>(h);
-    }
-};
+constexpr uint32_t kKeyMaxAttrs = kPsoKeyMaxAttrs;
+constexpr uint32_t kKeyZeroFormat = kPsoKeyZeroFormat; // attribute fed by the zero stream (no element)
+// PipelineKey / PipelineKeyHash live in macky/pipeline_key.hpp (shared with the on-disk pipeline list).
 
 // Compile options of every translated D3D9 shader: IEEE-safe maths. The default (fast maths)
 // lets the compiler fuse mul + add into fma and reassociate, which moves the last bit of
@@ -588,13 +555,11 @@ struct MetalBackend::Impl {
     // ---- On-disk shader cache (see namespace shader_cache)
     bool cache_resolved = false;
     std::string cache_root; // "" = off
-    id<MTLBinaryArchive> archive = nil;
-    uint32_t archive_unsaved = 0;
-    std::chrono::steady_clock::time_point archive_saved_at = std::chrono::steady_clock::now();
     GpuShaderCacheStats cache_stats;
 
     // Closing summary of the shader / pipeline caches (one stderr line, if anything was asked).
     ~Impl() {
+        if (lock_fd >= 0) ::close(lock_fd);
         const GpuShaderCacheStats& c = cache_stats;
         const uint64_t asked = static_cast<uint64_t>(c.msl_mem_hits) + c.msl_hits + c.msl_misses + c.msl_compiles + c.pso_hits +
                                c.pso_misses + c.pipeline_hits + c.pipeline_misses;
@@ -619,134 +584,321 @@ struct MetalBackend::Impl {
         return root.empty() ? "" : root + "/bytecode_msl/" + shader_cache::HashName(hash) + ".msl";
     }
 
-    std::string ArchivePath() {
+    // ---- Pipeline archive store (NX2Apple design, see macky/pipeline_key.hpp and Prepare())
+    //
+    // - <root>/pso_user.tsv: every pipeline ever built, one key per line, append-only. It is the
+    //   source of truth; archives are a cache that can always be rebuilt from it. A key names
+    //   shaders by the hash of their ORIGINAL D3D9 bytecode plus the normalized fixed state, so it
+    //   survives translator changes and can be committed as a seed.
+    // - <root>/bytecode/<hash>.bin: the bytecode itself, seen while playing (local cache, never in
+    //   the repo), so the prepare step can translate again after a translator change.
+    // - <root>/pso_archive/NNNNN-<count>.binarchive + .keys: one MTLBinaryArchive per flush with an
+    //   index of the pipelines inside it (identity digests, one per line, behind a stamp of the
+    //   macOS build and GPU that wrote it). A lookup asks ONLY the file whose index holds the
+    //   pipeline (pd.binaryArchives = @[that]); a pipeline no index holds asks none: Metal queries
+    //   every archive attached to a descriptor (MacNativeGames: 102 new pipelines against 142
+    //   attached files took 3.1 s).
+    // - A pipeline's identity digests its PipelineKey and the bytes of the MSL of both functions
+    //   (not kTranslatorVersion): a translator change drops only the pipelines whose MSL changed.
+    // - A MTLBinaryArchive serializes ONCE ("Failed to generate machO ... expecting 'fragment'
+    //   stage in pipeline no. '1'", macOS 27.2): every flush is a fresh archive object written
+    //   once. Compaction recompiles from the original functions (importing through lookup archives
+    //   crashed Metal for NX2Apple), small files (< kPerFile pipelines) are packed into files of
+    //   kPerFile because memory grows almost with the square of the pipelines per archive, and
+    //   serializing never overlaps another thread compiling (crashes Metal).
+    static constexpr uint32_t kPerFile = 8;        // target pipelines per archive file
+    static constexpr uint32_t kMaxSmallFiles = 8;  // more small files than this are compacted
+    static constexpr uint32_t kOversize = 32;      // a file past this (a long session's flush) is split
+    struct ArchFile {
+        std::string path;                 // .binarchive (index: path + ".keys")
+        std::vector<uint64_t> ids;
+        id<MTLBinaryArchive> ar = nil;    // opened on first lookup
+        bool open_failed = false, dead = false;
+    };
+    std::vector<ArchFile> arch_files;
+    std::unordered_map<uint64_t, size_t> arch_of; // identity -> arch_files index
+    bool arch_loaded = false;
+    uint32_t arch_seq = 0;
+    uint64_t metallib_hash = 0;
+    std::vector<uint64_t> archive_ids; // identities added to `archive` this session
+
+    std::string ArchiveDir() {
         const std::string& root = CacheRoot();
-        return root.empty() ? ""
-                            : root + "/metal_pipelines_v" + std::to_string(D3D9ShaderTranslator::kTranslatorVersion) + ".binarchive";
+        return root.empty() ? "" : root + "/pso_archive";
     }
 
-    // Pipeline binaries live in SEGMENTS: <root>/metal_pipelines_v<N>.binarchive (the original
-    // single file, read-only from now on) plus <root>/metal_pipelines_v<N>.<stamp>.binarchive,
-    // one per save. Metal cannot serialize an archive twice, or one it loaded from disk, once
-    // more pipelines were added ("Failed to generate machO ... expecting 'fragment' stage in
-    // pipeline no. '1'", macOS 27.2, Sims 2 live log, Metal 4 and Metal 3 alike: the first save of a
-    // fresh archive works, every later one fails). So an archive object is write-once: a save
-    // serializes the fresh `archive` to a new segment and drops it; lookups go through every
-    // segment on disk.
-    NSArray<id<MTLBinaryArchive>>* read_archives = nil;
-    bool read_archives_tried = false;
-
-    static constexpr size_t kMaxSegments = 64;
-
-    std::vector<std::filesystem::path> SegmentPaths() {
-        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> found;
-        const std::filesystem::path base = ArchivePath();
-        if (base.empty()) return {};
-        const std::string stem = "metal_pipelines_v" + std::to_string(D3D9ShaderTranslator::kTranslatorVersion);
-        std::error_code ec;
-        for (const auto& e : std::filesystem::directory_iterator(base.parent_path(), ec)) {
-            const std::string name = e.path().filename().string();
-            if (name.compare(0, stem.size(), stem) != 0) continue;
-            if (name.size() < 11 || name.compare(name.size() - 11, 11, ".binarchive") != 0) continue; // skips .tmp files
-            std::error_code te;
-            found.emplace_back(std::filesystem::last_write_time(e.path(), te), e.path());
-        }
-        std::sort(found.begin(), found.end());
-        while (found.size() > kMaxSegments) { // oldest segments go: their pipelines compile again
-            std::filesystem::remove(found.front().second, ec);
-            found.erase(found.begin());
-        }
-        std::vector<std::filesystem::path> out;
-        for (auto& f : found) out.push_back(f.second);
-        return out;
+    // macOS build + GPU: Metal opens an archive only on the system that wrote it.
+    static std::string ArchiveStamp(id<MTLDevice> dev) {
+        NSString* os = [NSProcessInfo processInfo].operatingSystemVersionString;
+        return std::string("# macky-pso-archive 1 ") + os.UTF8String + " | " + dev.name.UTF8String;
     }
 
-    // Every segment on disk, opened once (a file Metal rejects is deleted).
-    NSArray<id<MTLBinaryArchive>>* ReadArchives() {
-        if (read_archives_tried) return read_archives;
-        read_archives_tried = true;
-        if (ArchivePath().empty()) return nil;
+    static uint64_t HashBytes(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
+        const unsigned char* b = static_cast<const unsigned char*>(p);
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001B3ull; }
+        return h;
+    }
+
+    uint64_t MslHash(GpuShaderEntry& sh) {
+        if (!sh.msl_hash) sh.msl_hash = HashBytes(sh.info.msl_source.data(), sh.info.msl_source.size()) | 1u;
+        return sh.msl_hash;
+    }
+
+    // Digest of a pipeline: its key plus the MSL bytes of its functions (the metallib's for the
+    // fixed-function stages).
+    uint64_t Identity(const PipelineKey& k, uint64_t vmsl, uint64_t fmsl) const {
+        uint64_t h = HashBytes(&k, sizeof(k));
+        h = HashBytes(&vmsl, sizeof(vmsl), h);
+        h = HashBytes(&fmsl, sizeof(fmsl), h);
+        if (!vmsl || !fmsl) h = HashBytes(&metallib_hash, sizeof(metallib_hash), h);
+        return h;
+    }
+
+    // Header of a fat binary (what Metal writes): a file that is not one crashes
+    // -[MTLDevice newBinaryArchiveWithDescriptor:] inside Metal, so it never gets that far.
+    static bool ArchiveFileOk(const std::string& path) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        const uint64_t size = static_cast<uint64_t>(f.tellg());
+        unsigned char hdr[8];
+        f.seekg(0);
+        if (size < 28 || !f.read(reinterpret_cast<char*>(hdr), 8)) return false;
+        const uint32_t magic = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+        const uint32_t narch = (hdr[4] << 24) | (hdr[5] << 16) | (hdr[6] << 8) | hdr[7];
+        // Metal writes 0xCBFEBABE (its own fat magic, 20-byte entries like FAT_MAGIC 0xCAFEBABE).
+        const bool wide = magic == 0xCAFEBABFu;
+        if ((magic != 0xCBFEBABEu && magic != 0xCAFEBABEu && !wide) || narch == 0 || narch > 8) return false;
+        const uint32_t entry = wide ? 32u : 20u;
+        for (uint32_t i = 0; i < narch; ++i) {
+            unsigned char a[32];
+            if (!f.read(reinterpret_cast<char*>(a), entry)) return false;
+            auto be = [&a](int o) { return (static_cast<uint64_t>(a[o]) << 24) | (static_cast<uint64_t>(a[o + 1]) << 16) | (static_cast<uint64_t>(a[o + 2]) << 8) | a[o + 3]; };
+            const uint64_t off = wide ? ((be(8) << 32) | be(12)) : be(8);
+            const uint64_t len = wide ? ((be(16) << 32) | be(20)) : be(12);
+            if (off + len > size || len == 0) return false;
+        }
+        return true;
+    }
+
+    static void RemoveArchiveFile(const std::string& path) {
         std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(ArchivePath()).parent_path(), ec);
-        NSMutableArray* list = [NSMutableArray array];
-        for (const auto& path : SegmentPaths()) {
-            // newBinaryArchiveWithDescriptor: crashes inside Metal on a file without the fat header.
-            uint32_t magic = 0;
-            std::ifstream f(path, std::ios::binary);
-            f.read(reinterpret_cast<char*>(&magic), 4);
-            MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
-            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
-            NSError* error = nil;
-            id<MTLBinaryArchive> ar = (f && (magic == 0xCBFEBABEu || magic == 0xBEBAFECBu)) ? [device newBinaryArchiveWithDescriptor:ad error:&error] : nil;
-            if (ar) {
-                [list addObject:ar];
-            } else {
-                std::cerr << "[macky-core] shader cache: " << path << " unreadable ("
-                          << (error ? error.localizedDescription.UTF8String : "wrong header") << "), deleting it\n";
-                std::filesystem::remove(path, ec);
+        std::filesystem::remove(path, ec);
+        std::filesystem::remove(path + ".keys", ec);
+    }
+
+    // Reads every index in pso_archive/. Files without a valid index, with another stamp, that are
+    // not a Mach-O, and leftovers (.tmp, an index with no archive) are removed; the pipelines they
+    // held come back through the list. The pre-index segments (metal_pipelines_v<N>*.binarchive in
+    // the root) have no index and no list line: they go too.
+    void LoadArchiveIndex() {
+        if (arch_loaded) return;
+        arch_loaded = true;
+        const std::string dir = ArchiveDir();
+        if (dir.empty()) return;
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::vector<std::filesystem::path> legacy;
+        for (const auto& e : std::filesystem::directory_iterator(CacheRoot(), ec)) {
+            if (e.path().filename().string().rfind("metal_pipelines_v", 0) == 0) legacy.push_back(e.path());
+        }
+        for (const auto& p : legacy) {
+            std::filesystem::remove(p, ec);
+            std::cerr << "[macky-core] pipeline cache: removed pre-index segment " << p.filename().string() << "\n";
+        }
+        const std::string stamp = ArchiveStamp(device);
+        std::vector<std::string> names;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec)) names.push_back(e.path().filename().string());
+        std::sort(names.begin(), names.end());
+        for (const std::string& n : names) {
+            const std::string path = dir + "/" + n;
+            const auto ends = [&n](const char* suf) { const size_t l = std::strlen(suf); return n.size() >= l && n.compare(n.size() - l, l, suf) == 0; };
+            if (ends(".binarchive.keys")) {
+                if (!std::filesystem::exists(path.substr(0, path.size() - 5))) std::filesystem::remove(path, ec);
+                continue;
             }
+            if (!ends(".binarchive")) { std::filesystem::remove(path, ec); continue; } // .tmp and strangers
+            ArchFile af;
+            af.path = path;
+            std::ifstream idx(path + ".keys");
+            std::string line;
+            bool ok = idx && std::getline(idx, line) && line == stamp;
+            while (ok && std::getline(idx, line)) {
+                if (line.empty()) continue;
+                char* end = nullptr;
+                const uint64_t id = std::strtoull(line.c_str(), &end, 16);
+                if (end == line.c_str() || *end != '\0') { ok = false; break; }
+                af.ids.push_back(id);
+            }
+            if (ok && af.ids.empty()) ok = false;
+            if (ok && !ArchiveFileOk(path)) ok = false;
+            if (!ok) { RemoveArchiveFile(path); continue; }
+            arch_seq = std::max(arch_seq, static_cast<uint32_t>(std::strtoul(n.c_str(), nullptr, 10)) + 1u);
+            const size_t at = arch_files.size();
+            for (uint64_t id : af.ids) arch_of[id] = at;
+            arch_files.push_back(std::move(af));
         }
-        read_archives = list;
-        return read_archives;
+    }
+
+    // The archive object of file `i` (nil: damaged; Metal rejected it, so it is removed).
+    id<MTLBinaryArchive> OpenArchive(size_t i) {
+        ArchFile& af = arch_files[i];
+        if (af.ar || af.open_failed || af.dead) return af.ar;
+        MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+        ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:af.path.c_str()]];
+        NSError* error = nil;
+        af.ar = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        if (!af.ar) {
+            af.open_failed = true;
+            std::cerr << "[macky-core] pipeline archive " << af.path << " rejected by Metal ("
+                      << (error ? error.localizedDescription.UTF8String : "unknown") << "), deleting it\n";
+        }
+        return af.ar;
+    }
+
+    // Drops a file (and its index) and every identity that pointed at it.
+    void KillArchive(size_t i) {
+        ArchFile& af = arch_files[i];
+        if (af.dead) return;
+        for (uint64_t id : af.ids) { auto it = arch_of.find(id); if (it != arch_of.end() && it->second == i) arch_of.erase(it); }
+        RemoveArchiveFile(af.path);
+        af.dead = true;
+        af.ar = nil;
+    }
+
+    // Serializes a finished (write-once) archive as the next file and indexes it. No other thread
+    // may be compiling. False: nothing written.
+    bool WriteArchiveFile(id<MTLBinaryArchive> ar, const std::vector<uint64_t>& ids) {
+        if (!ar || ids.empty()) return false;
+        const std::string dir = ArchiveDir();
+        if (dir.empty()) return false;
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        char name[48];
+        std::snprintf(name, sizeof(name), "%05u-%zu.binarchive", arch_seq++, ids.size());
+        const std::string path = dir + "/" + name, tmp = path + ".tmp";
+        NSError* error = nil;
+        ::unlink(tmp.c_str());
+        if (![ar serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]] error:&error]) {
+            std::cerr << "[macky-core] pipeline archive: could not write " << path << " ("
+                      << (error ? error.localizedDescription.UTF8String : "unknown") << "); its pipelines stay in the list\n";
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        const int fd = ::open(tmp.c_str(), O_RDONLY);
+        if (fd >= 0) { ::fcntl(fd, F_FULLFSYNC); ::close(fd); }
+        if (::rename(tmp.c_str(), path.c_str()) != 0) { ::unlink(tmp.c_str()); return false; }
+        std::string index = ArchiveStamp(device) + "\n";
+        char buf[24];
+        for (uint64_t id : ids) { std::snprintf(buf, sizeof(buf), "%016llx\n", static_cast<unsigned long long>(id)); index += buf; }
+        if (!shader_cache::WriteAtomic(path + ".keys", index)) { std::filesystem::remove(path, ec); return false; }
+        ArchFile af;
+        af.path = path;
+        af.ids = ids;
+        const size_t at = arch_files.size();
+        for (uint64_t id : ids) arch_of[id] = at; // the newest file wins a duplicate
+        arch_files.push_back(std::move(af));
+        ++cache_stats.archive_saves;
+        return true;
     }
 
     // The write-once archive that collects this run's new pipelines.
+    id<MTLBinaryArchive> archive = nil;
+    uint32_t archive_unsaved = 0;
+    std::chrono::steady_clock::time_point archive_saved_at = std::chrono::steady_clock::now();
+
     id<MTLBinaryArchive> Archive() {
         if (archive) return archive;
-        if (ArchivePath().empty()) return nil;
+        if (ArchiveDir().empty()) return nil;
         MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
         NSError* error = nil;
         archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
         return archive;
     }
 
-    // Only complete vertex+fragment pipelines go into the archive. A descriptor without a
-    // fragment stage (depth-only) is accepted by addRenderPipelineFunctionsWithDescriptor: but
-    // then fails the whole serialize ("expecting 'fragment' stage"). Such pipelines still build;
-    // they just compile each run.
-    void AddToArchive(id<MTLBinaryArchive> ar, MTLRenderPipelineDescriptor* pd) {
-        if (!pd.vertexFunction || pd.vertexFunction.functionType != MTLFunctionTypeVertex ||
-            !pd.fragmentFunction || pd.fragmentFunction.functionType != MTLFunctionTypeFragment) {
-            return;
+    // Only complete vertex+fragment pipelines that write colour are archivable: a descriptor
+    // without a fragment stage is accepted by addRenderPipelineFunctionsWithDescriptor: but then
+    // fails the whole serialize ("expecting 'fragment' stage"); a fragment that writes no colour
+    // (every attachment Invalid or writeMask None) is stripped by Metal the same way. Such
+    // pipelines still build; they just compile each run.
+    static bool Archivable(MTLRenderPipelineDescriptor* pd) {
+        if (!pd.vertexFunction || pd.vertexFunction.functionType != MTLFunctionTypeVertex || !pd.fragmentFunction ||
+            pd.fragmentFunction.functionType != MTLFunctionTypeFragment) {
+            return false;
         }
-        // A fragment function that writes no color (every attachment Invalid or writeMask None)
-        // is stripped by Metal the same way.
-        bool writes_color = false;
-        for (NSUInteger i = 0; i < 8 && !writes_color; ++i) {
+        for (NSUInteger i = 0; i < 8; ++i) {
             MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
-            writes_color = ca.pixelFormat != MTLPixelFormatInvalid && ca.writeMask != MTLColorWriteMaskNone;
+            if (ca.pixelFormat != MTLPixelFormatInvalid && ca.writeMask != MTLColorWriteMaskNone) return true;
         }
-        if (!writes_color) return;
-        NSError* add_error = nil;
-        if ([ar addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) ++archive_unsaved;
+        return false;
     }
 
-    // Writes the pipelines added since the last save as a new segment (never an empty write).
-    // The archive object is dropped afterwards: it cannot be serialized a second time.
+    // A pipeline compiled while playing joins this session's archive.
+    void AddToArchive(id<MTLBinaryArchive> ar, MTLRenderPipelineDescriptor* pd, uint64_t identity) {
+        if (!Archivable(pd)) return;
+        NSError* add_error = nil;
+        if ([ar addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) {
+            ++archive_unsaved;
+            archive_ids.push_back(identity);
+        }
+    }
+
+    // Writes this session's new pipelines as one indexed file (never an empty write). The archive
+    // object is dropped afterwards: it cannot be serialized a second time. The draw thread is the
+    // only compiler while playing.
     void SaveArchive() {
         if (!archive || archive_unsaved == 0) return;
-        const std::string base = ArchivePath();
-        const std::string path = base.substr(0, base.size() - 11) + "." + std::to_string(::clock_gettime_nsec_np(CLOCK_REALTIME)) + "." +
-                                 std::to_string(::getpid()) + ".binarchive";
-        const std::string tmp = path + ".tmp";
-        NSError* error = nil;
-        ::unlink(tmp.c_str());
-        if ([archive serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]] error:&error]) {
-            const int fd = ::open(tmp.c_str(), O_RDONLY);
-            if (fd >= 0) { ::fcntl(fd, F_FULLFSYNC); ::close(fd); }
-            if (::rename(tmp.c_str(), path.c_str()) == 0) {
-                ++cache_stats.archive_saves;
-            } else {
-                ::unlink(tmp.c_str());
-            }
-        } else {
-            std::cerr << "[macky-core] shader cache: could not write " << path << " ("
-                      << (error ? error.localizedDescription.UTF8String : "unknown") << "); dropping this batch\n";
-            ::unlink(tmp.c_str());
-        }
+        if (!WriteArchiveFile(archive, archive_ids)) std::cerr << "[macky-core] shader cache: dropping this batch\n";
         archive = nil;
         archive_unsaved = 0;
+        archive_ids.clear();
         archive_saved_at = std::chrono::steady_clock::now();
+    }
+
+    void ResetArchiveStore() {
+        archive = nil;
+        archive_unsaved = 0;
+        archive_ids.clear();
+        arch_files.clear();
+        arch_of.clear();
+        arch_loaded = false;
+        arch_seq = 0;
+    }
+
+    // ---- Pipeline list (pso_user.tsv) and prepare step (definition below, next to Draw)
+    PsoList pso_list;
+    bool pso_list_open = false;
+    std::string prepared_root;
+    MetalBackend::PrepareProgressFn prepare_progress;
+
+    std::string ListPath() {
+        const std::string& root = CacheRoot();
+        return root.empty() ? "" : root + "/pso_user.tsv";
+    }
+    // $MACKY_PSO_SEED, else Resources/pso_manifest.tsv of the .app (keys only, no copyrighted data).
+    std::string SeedPath() {
+        if (const char* env = std::getenv("MACKY_PSO_SEED"); env && *env) return env;
+        NSString* p = [[NSBundle mainBundle] pathForResource:@"pso_manifest" ofType:@"tsv"];
+        return p ? std::string(p.UTF8String) : std::string();
+    }
+    PsoList& List() {
+        if (!pso_list_open) {
+            pso_list_open = true;
+            pso_list.Open(ListPath(), SeedPath());
+        }
+        return pso_list;
+    }
+    // A pipeline this run built that the list does not name yet joins it (one appended line).
+    void RecordPipeline(const PipelineKey& key) {
+        if (ListPath().empty()) return;
+        if (List().Add(key)) ++cache_stats.list_added;
+    }
+    void Prepare();
+    void CleanGpuArchiverFolders();
+    int lock_fd = -1;
+
+    std::string BytecodePath(uint64_t hash) {
+        const std::string& root = CacheRoot();
+        return root.empty() ? "" : root + "/bytecode/" + shader_cache::HashName(hash) + ".bin";
     }
 
     // Cached translation of `tokens`, or a fresh one (written to disk when it succeeded).
@@ -756,6 +908,14 @@ struct MetalBackend::Impl {
         const std::string path = MslPath(hash);
         TranslatedShader s;
         if (!path.empty()) {
+            // The bytecode itself, by hash (local cache, never in the repo): the prepare step
+            // translates it again when the translator changes.
+            const std::string bpath = BytecodePath(hash);
+            std::error_code bec;
+            if (!std::filesystem::exists(bpath, bec)) {
+                std::filesystem::create_directories(std::filesystem::path(bpath).parent_path(), bec);
+                shader_cache::WriteAtomic(bpath, std::string(reinterpret_cast<const char*>(tokens), len * 4));
+            }
             std::string data;
             if (shader_cache::ReadFile(path, &data) && shader_cache::Deserialize(data, hash, len, &s)) {
                 ++cache_stats.msl_hits;
@@ -1624,16 +1784,20 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
     }
 
     // MSL function of a shader variant, compiled on first use (nil = failed, logged once).
-    // Vertex: integer inputs (uint / sint masks). Pixel: `float_rt_mask` = colour outputs whose
-    // target is floating point (written unclamped, MACKY_RT<n>_FLOAT).
-    id<MTLFunction> ShaderFunction(uint64_t handle, GpuShaderEntry& sh, uint32_t uint_mask, uint32_t sint_mask,
-                                   uint32_t float_rt_mask = 0, uint32_t udec_mask = 0, uint32_t dec3n_mask = 0) {
-        const uint64_t vbase = static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16) |
-                               (static_cast<uint64_t>(float_rt_mask & 0xFu) << 32);
-        const std::pair<uint64_t, uint32_t> vkey{vbase, (udec_mask & 0xFFFFu) | ((dec3n_mask & 0xFFFFu) << 16)};
-        auto it = sh.fns.find(vkey);
-        if (it != sh.fns.end()) return it->second;
+    // Vertex: integer inputs (uint / sint masks), 10-10-10-2 inputs (udec / dec3n masks). Pixel:
+    // `float_rt_mask` = colour outputs whose target is floating point (written unclamped,
+    // MACKY_RT<n>_FLOAT).
+    using VariantId = std::pair<uint64_t, uint32_t>;
+    static VariantId MakeVariant(uint32_t uint_mask, uint32_t sint_mask, uint32_t float_rt_mask, uint32_t udec_mask, uint32_t dec3n_mask) {
+        return {static_cast<uint64_t>(uint_mask) | (static_cast<uint64_t>(sint_mask) << 16) | (static_cast<uint64_t>(float_rt_mask & 0xFu) << 32),
+                (udec_mask & 0xFFFFu) | ((dec3n_mask & 0xFFFFu) << 16)};
+    }
+
+    // Compiles one variant of translated MSL (thread-safe: no backend state). nil = failed.
+    static id<MTLFunction> CompileVariant(id<MTLDevice> dev, const std::string& msl, uint32_t uint_mask, uint32_t sint_mask,
+                                          uint32_t float_rt_mask, uint32_t udec_mask, uint32_t dec3n_mask, NSError** error) {
         MTLCompileOptions* opts = NewMslCompileOptions();
+        const VariantId vkey = MakeVariant(uint_mask, sint_mask, float_rt_mask, udec_mask, dec3n_mask);
         if (vkey.first || vkey.second) {
             NSMutableDictionary* macros = [NSMutableDictionary dictionary];
             for (uint32_t r = 0; r < 16; ++r) {
@@ -1647,12 +1811,18 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
             }
             opts.preprocessorMacros = macros;
         }
+        id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:msl.c_str()] options:opts error:error];
+        return lib ? [lib newFunctionWithName:@"macky_main"] : nil;
+    }
+
+    id<MTLFunction> ShaderFunction(uint64_t handle, GpuShaderEntry& sh, uint32_t uint_mask, uint32_t sint_mask,
+                                   uint32_t float_rt_mask = 0, uint32_t udec_mask = 0, uint32_t dec3n_mask = 0) {
+        const VariantId vkey = MakeVariant(uint_mask, sint_mask, float_rt_mask, udec_mask, dec3n_mask);
+        auto it = sh.fns.find(vkey);
+        if (it != sh.fns.end()) return it->second;
         NSError* error = nil;
         ++cache_stats.msl_compiles;
-        id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:sh.info.msl_source.c_str()]
-                                                  options:opts
-                                                    error:&error];
-        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"macky_main"] : nil;
+        id<MTLFunction> fn = CompileVariant(device, sh.info.msl_source, uint_mask, sint_mask, float_rt_mask, udec_mask, dec3n_mask, &error);
         if (!fn) {
             std::cerr << "[macky-core] D3D9 " << sh.info.profile << " shader " << std::hex << handle << std::dec
                       << " did not compile to Metal (reference rasterizer draws it): "
@@ -1838,7 +2008,7 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
 
 namespace {
 
-id<MTLLibrary> LoadLibrary(id<MTLDevice> device, const std::string& metallib_path) {
+id<MTLLibrary> LoadLibrary(id<MTLDevice> device, const std::string& metallib_path, uint64_t* file_hash = nullptr) {
     NSString* bundle_metallib = [[NSBundle mainBundle] pathForResource:@"macky_basic" ofType:@"metallib"];
     NSString* path = bundle_metallib;
     if (!path) {
@@ -1846,6 +2016,13 @@ id<MTLLibrary> LoadLibrary(id<MTLDevice> device, const std::string& metallib_pat
         const std::string p = (env && *env) ? std::string(env) : metallib_path;
         if (p.empty()) return nil;
         path = [NSString stringWithUTF8String:p.c_str()];
+    }
+    if (file_hash) { // bytes of the metallib: identity of the fixed-function pipelines
+        NSData* bytes = [NSData dataWithContentsOfFile:path];
+        uint64_t h = 0xCBF29CE484222325ull;
+        const unsigned char* b = static_cast<const unsigned char*>(bytes.bytes);
+        for (NSUInteger i = 0; bytes && i < bytes.length; ++i) { h ^= b[i]; h *= 0x100000001B3ull; }
+        *file_hash = h;
     }
     NSError* error = nil;
     id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
@@ -2123,7 +2300,7 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
         std::cerr << "[macky-core] D3D9 GPU path: "
                   << (impl_->use_metal4 ? "Metal 4" : legacy ? "Metal 3 (MACKY_GPU_LEGACY=1)" : "Metal 3 (Metal 4 unavailable)")
                   << " on " << impl_->device.name.UTF8String << "\n";
-        impl_->library = LoadLibrary(impl_->device, metallib_path);
+        impl_->library = LoadLibrary(impl_->device, metallib_path, &impl_->metallib_hash);
         if (!impl_->command_queue || !impl_->library) {
             impl_->device = nil;
             return false;
@@ -2170,6 +2347,7 @@ bool MetalBackend::InitializeHeadless(const std::string& metallib_path) {
         impl_->Track(impl_->fallback_white_tex);
         impl_->Track(impl_->fallback_white_cube);
         impl_->Track(impl_->fallback_white_3d);
+        impl_->Prepare(); // pipelines of the user's list, built before the first frame
     }
     return true;
 }
@@ -2190,9 +2368,9 @@ void MetalBackend::Shutdown() {
         }
         impl_->EndOffscreenEncoder();
         impl_->SaveArchive();
-        impl_->archive = nil;
-        impl_->read_archives = nil;
-        impl_->read_archives_tried = false;
+        impl_->ResetArchiveStore();
+        impl_->pso_list_open = false;
+        impl_->prepared_root.clear();
         impl_->tex_formats.clear();
         impl_->tex_descs.clear();
         impl_->srgb_views.clear();
@@ -3116,6 +3294,428 @@ GpuFeedbackLoopStats MetalBackend::FeedbackLoopStats() const {
     return impl_ ? impl_->feedback : GpuFeedbackLoopStats{};
 }
 
+// ---- Pipeline descriptor from a key (live Draw and the prepare step build through this one) --
+
+namespace {
+
+MTLRenderPipelineDescriptor* BuildPipelineDescriptor(const PipelineKey& key, id<MTLFunction> vfn, id<MTLFunction> ffn) {
+    MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
+    bool zero_used = false;
+    for (uint32_t i = 0; i < key.attr_count; ++i) {
+        const uint32_t reg = key.attrs[i] & 0xFFu, fmt = (key.attrs[i] >> 8) & 0xFFu, stream = (key.attrs[i] >> 16) & 0xFFu;
+        if (fmt == kKeyZeroFormat) {
+            zero_used = true;
+            vd.attributes[reg].format = MTLVertexFormatFloat4;
+            vd.attributes[reg].offset = 0;
+            vd.attributes[reg].bufferIndex = kMslVsZeroStream;
+        } else {
+            vd.attributes[reg].format = ToMtl(static_cast<GpuVertexFormat>(fmt));
+            vd.attributes[reg].offset = key.attr_offsets[i];
+            vd.attributes[reg].bufferIndex = stream;
+        }
+    }
+    for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
+        if (!(key.stream_mask & (1u << s))) continue;
+        if (key.strides[s] == 0) {
+            // D3D9 stride 0: every vertex reads the same element.
+            vd.layouts[s].stepFunction = MTLVertexStepFunctionConstant;
+            vd.layouts[s].stepRate = 0;
+            vd.layouts[s].stride = 16;
+        } else if (key.step_rates[s]) {
+            // SetStreamSourceFreq(D3DSTREAMSOURCE_INSTANCEDATA | n): one element per n instances.
+            vd.layouts[s].stepFunction = MTLVertexStepFunctionPerInstance;
+            vd.layouts[s].stepRate = key.step_rates[s];
+            vd.layouts[s].stride = key.strides[s];
+        } else {
+            vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
+            vd.layouts[s].stride = key.strides[s];
+        }
+    }
+    if (zero_used) {
+        vd.layouts[kMslVsZeroStream].stepFunction = MTLVertexStepFunctionConstant;
+        vd.layouts[kMslVsZeroStream].stepRate = 0;
+        vd.layouts[kMslVsZeroStream].stride = 16;
+    }
+    MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vfn;
+    pd.fragmentFunction = ffn;
+    pd.vertexDescriptor = vd;
+    // Every offscreen pass carries a Depth32Float_Stencil8 attachment (the target's own or
+    // the bound depth-stencil surface), so every pipeline declares both planes.
+    pd.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
+    pd.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
+    pd.rasterSampleCount = key.sample_count;
+    const uint32_t src = key.blend_rgb & 0xFFu, dst = (key.blend_rgb >> 8) & 0xFFu, op = (key.blend_rgb >> 16) & 0xFFu;
+    const uint32_t src_a = key.blend_alpha & 0xFFu, dst_a = (key.blend_alpha >> 8) & 0xFFu, op_a = (key.blend_alpha >> 16) & 0xFFu;
+    for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
+        if (!key.color_formats[i]) continue;
+        MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
+        ca.pixelFormat = static_cast<MTLPixelFormat>(key.color_formats[i]);
+        const uint32_t mask = (key.write_mask >> (i * 4u)) & 0xFu;
+        ca.writeMask = ToMtlWriteMask(mask);
+        // D3D9 has one blend state for every render target (D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING).
+        ca.blendingEnabled = (key.blend && mask) ? YES : NO;
+        if (key.blend && mask) {
+            ca.sourceRGBBlendFactor = ToMtlBlend(src);
+            ca.destinationRGBBlendFactor = ToMtlBlend(dst);
+            ca.rgbBlendOperation = ToMtlBlendOp(op);
+            ca.sourceAlphaBlendFactor = ToMtlBlend(src_a);
+            ca.destinationAlphaBlendFactor = ToMtlBlend(dst_a);
+            ca.alphaBlendOperation = ToMtlBlendOp(op_a);
+        }
+    }
+    return pd;
+}
+
+// Vertex-input integer masks the vertex function variant depends on (as Draw derives them).
+void KeyIntMasks(const PipelineKey& key, uint32_t* uint_mask, uint32_t* sint_mask) {
+    *uint_mask = *sint_mask = 0;
+    if (!key.vertex_shader) return;
+    for (uint32_t i = 0; i < key.attr_count; ++i) {
+        const uint32_t reg = key.attrs[i] & 0xFFu, fmt = (key.attrs[i] >> 8) & 0xFFu;
+        if (fmt == kKeyZeroFormat || reg >= 16) continue;
+        if (fmt == static_cast<uint32_t>(GpuVertexFormat::UByte4)) *uint_mask |= 1u << reg;
+        else if (IsIntegerFormat(static_cast<GpuVertexFormat>(fmt))) *sint_mask |= 1u << reg;
+    }
+}
+
+// Runs fn(0..count) on `workers` threads at user-initiated QoS while the calling thread reports
+// progress (it is the only thread that touches the UI callback).
+void RunParallel(size_t count, uint32_t workers, const std::function<void(size_t)>& fn, const std::function<void()>& poll) {
+    if (count == 0) return;
+    dispatch_queue_t outer = dispatch_queue_create_with_target(
+        "macky.pso.prepare", DISPATCH_QUEUE_SERIAL, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    dispatch_group_t group = dispatch_group_create();
+    auto next = std::make_shared<std::atomic<size_t>>(0);
+    dispatch_group_async(group, outer, ^{
+        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t) {
+            for (size_t i; (i = next->fetch_add(1)) < count;) {
+                @autoreleasepool { fn(i); }
+            }
+        });
+    });
+    while (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC)) != 0) poll();
+    poll();
+}
+
+} // namespace
+
+// Metal's serializer leaves a build folder per flush in <tmp>/com.apple.gpuarchiver that it never
+// deletes (MacNativeGames reached 65,536 folders and 25 GB in a night). Removed at start, only
+// those older than ten minutes and only while no other instance of this cache is alive: every
+// instance holds a shared flock on <root>/.pso.lock, cleaning needs the exclusive one.
+void MetalBackend::Impl::CleanGpuArchiverFolders() {
+    const std::string root = CacheRoot();
+    if (root.empty() || lock_fd >= 0) return;
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    lock_fd = ::open((root + "/.pso.lock").c_str(), O_RDWR | O_CREAT, 0644);
+    if (lock_fd < 0) return;
+    if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) { ::flock(lock_fd, LOCK_SH); return; }
+    const std::filesystem::path dir = std::filesystem::path(NSTemporaryDirectory().UTF8String) / "com.apple.gpuarchiver";
+    uint32_t removed = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (e.path().filename().string().rfind("gpuarchiver-", 0) != 0) continue;
+        std::error_code te;
+        const auto age = std::filesystem::file_time_type::clock::now() - std::filesystem::last_write_time(e.path(), te);
+        if (te || age < std::chrono::minutes(10)) continue;
+        std::filesystem::remove_all(e.path(), te);
+        if (!te) ++removed;
+    }
+    if (removed) std::fprintf(stderr, "[macky-core] pipeline archive: removed %u stale Metal serializer folders\n", removed);
+    ::flock(lock_fd, LOCK_SH);
+}
+
+// Every pipeline the lists name, built before the first frame (NX2Apple "prepare step"):
+// 1. shaders: each key names the hash of the ORIGINAL bytecode; its MSL comes from bytecode_msl/,
+//    else the bytecode saved in bytecode/ is translated again (translator changed); a shader
+//    with neither (the game has not loaded it yet) skips its keys without error. Function
+//    variants compile in parallel;
+// 2. every pipeline's identity (key + MSL bytes) names the one archive file holding it: those
+//    files open in parallel and the pipeline is built from THAT file only (FailOnBinaryArchiveMiss),
+//    a pipeline no index holds asks no archive and compiles cold, in parallel;
+// 3. cold pipelines are written as new files of kPerFile pipelines, and small or oversized files
+//    are compacted the same way, recompiling from the original functions; files are serialized
+//    one by one after every compile has finished (serializing while another thread compiles
+//    crashes Metal);
+// 4. shaders and pipelines go into the maps Draw reads, so the first frame finds them built.
+void MetalBackend::Impl::Prepare() {
+    const std::string root = CacheRoot();
+    if (root.empty() || !device || !library || prepared_root == root) return;
+    prepared_root = root;
+    const char* off = std::getenv("MACKY_PSO_PREPARE");
+    if (off && std::strcmp(off, "0") == 0) return;
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    const auto since = [&t0]() { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+    cache_stats.prepare_lines = cache_stats.prepare_archive_hits = cache_stats.prepare_cold_compiles = 0;
+    cache_stats.prepare_skipped = cache_stats.prepare_shaders = cache_stats.prepare_files_written = 0;
+    cache_stats.prepare_unarchivable = cache_stats.prepare_retranslated = cache_stats.prepare_files_compacted = 0;
+
+    CleanGpuArchiverFolders();
+    LoadArchiveIndex();
+    PsoList& list = List();
+    const std::vector<PipelineKey> keys = list.Keys();
+    cache_stats.prepare_lines = static_cast<uint32_t>(keys.size());
+    if (keys.empty()) return;
+
+    uint32_t workers = std::max(1u, static_cast<uint32_t>(std::thread::hardware_concurrency()));
+    if (const char* w = std::getenv("MACKY_PSO_PREPARE_THREADS"); w && std::atoi(w) > 0) workers = static_cast<uint32_t>(std::atoi(w));
+    cache_stats.prepare_workers = workers;
+
+    // ---- progress policy (calling thread only)
+    std::atomic<uint32_t> done{0}, total{0};
+    bool shown = false;
+    auto last_log = t0;
+    const auto poll = [&]() {
+        const double el = since();
+        const uint32_t d = done.load(), t = total.load();
+        if (!shown) {
+            if (el < 0.5 || d == 0 || d >= t) return;
+            if (el * (t - d) / d < 0.3) return; // nearly there: no screen that flashes up and goes
+            shown = true;
+        }
+        if (prepare_progress) {
+            prepare_progress(d, t);
+        } else if (Clock::now() - last_log > std::chrono::seconds(1)) {
+            last_log = Clock::now();
+            std::fprintf(stderr, "[macky-core] pipeline prepare: %u/%u\n", d, t);
+        }
+    };
+
+    // ---- 1. shaders
+    struct PShader { uint64_t handle; GpuShaderEntry entry; bool ok = false, retranslated = false; };
+    std::vector<PShader> pshaders;
+    std::unordered_map<uint64_t, size_t> shader_index;
+    const auto want_shader = [&](uint64_t h) {
+        if (!h || shader_index.count(h)) return;
+        shader_index[h] = pshaders.size();
+        pshaders.push_back({h, GpuShaderEntry{}, false, false});
+    };
+    for (const PipelineKey& k : keys) { want_shader(k.vertex_shader); want_shader(k.pixel_shader); }
+    struct Variant { size_t shader; uint32_t u, s, f, ud, d3; id<MTLFunction> fn = nil; };
+    std::vector<Variant> variants;
+    std::unordered_map<uint64_t, std::vector<std::pair<VariantId, size_t>>> variant_index; // handle -> (variant, index)
+    for (const PipelineKey& k : keys) {
+        uint32_t u = 0, s = 0;
+        KeyIntMasks(k, &u, &s);
+        const auto add = [&](uint64_t h, uint32_t uu, uint32_t ss, uint32_t ff, uint32_t ud, uint32_t d3) {
+            const VariantId vk = MakeVariant(uu, ss, ff, ud, d3);
+            for (auto& e : variant_index[h]) if (e.first == vk) return;
+            variant_index[h].push_back({vk, variants.size()});
+            variants.push_back({shader_index[h], uu, ss, ff, ud, d3});
+        };
+        if (k.vertex_shader) add(k.vertex_shader, u, s, 0, k.dec_masks & 0xFFFFu, k.dec_masks >> 16);
+        if (k.pixel_shader) add(k.pixel_shader, 0, 0, k.float_rt_mask & 0xFu, 0, 0);
+    }
+    total = static_cast<uint32_t>(pshaders.size() + variants.size() + keys.size());
+    RunParallel(pshaders.size(), workers, [&](size_t i) {
+        PShader& ps = pshaders[i];
+        std::string data;
+        // The cached MSL (any token count: the handle is the content hash of the bytecode)...
+        if (shader_cache::ReadFile(MslPath(ps.handle), &data) && shader_cache::Deserialize(data, ps.handle, 0, &ps.entry.info)) {
+            ps.ok = true;
+        } else if (shader_cache::ReadFile(BytecodePath(ps.handle), &data) && data.size() >= 8 && data.size() % 4 == 0) {
+            // ... or the bytecode seen while playing, translated again.
+            std::vector<uint32_t> tokens(data.size() / 4);
+            std::memcpy(tokens.data(), data.data(), data.size());
+            uint64_t h = D3D9ShaderTranslator::HashBytecode(tokens.data(), tokens.size());
+            if (h == 0) h = 1;
+            if (h == ps.handle) {
+                ps.entry.info = D3D9ShaderTranslator().TranslateBytecode(tokens.data(), tokens.size(), "macky_main");
+                if (ps.entry.info.success) {
+                    ps.ok = ps.retranslated = true;
+                    const size_t len = shader_cache::BytecodeLength(tokens.data(), tokens.size());
+                    std::error_code mec;
+                    std::filesystem::create_directories(std::filesystem::path(MslPath(ps.handle)).parent_path(), mec);
+                    shader_cache::WriteAtomic(MslPath(ps.handle), shader_cache::Serialize(ps.entry.info, len));
+                }
+            }
+        }
+        if (ps.ok) ps.entry.msl_hash = MslHash(ps.entry);
+        ++done;
+    }, poll);
+    RunParallel(variants.size(), workers, [&](size_t i) {
+        Variant& v = variants[i];
+        const PShader& ps = pshaders[v.shader];
+        if (ps.ok) v.fn = CompileVariant(device, ps.entry.info.msl_source, v.u, v.s, v.f, v.ud, v.d3, nullptr);
+        ++done;
+    }, poll);
+    cache_stats.msl_compiles += static_cast<uint32_t>(variants.size());
+    // A shader whose variant did not compile is dropped (CreateShader will decide when drawn).
+    for (const Variant& v : variants) if (!v.fn) pshaders[v.shader].ok = false;
+    for (PShader& ps : pshaders) {
+        if (ps.ok) ++cache_stats.prepare_shaders;
+        if (ps.ok && ps.retranslated) ++cache_stats.prepare_retranslated;
+    }
+    const auto fn_for = [&](uint64_t h, uint32_t u, uint32_t s, uint32_t f, uint32_t ud, uint32_t d3) -> id<MTLFunction> {
+        const PShader& ps = pshaders[shader_index[h]];
+        if (!ps.ok) return nil;
+        const VariantId vk = MakeVariant(u, s, f, ud, d3);
+        for (auto& e : variant_index[h]) if (e.first == vk) return variants[e.second].fn;
+        return nil;
+    };
+
+    // ---- 2. functions, identities, archive files, pipelines
+    struct PPipe {
+        id<MTLFunction> v = nil, f = nil;
+        id<MTLRenderPipelineState> state = nil;
+        uint64_t identity = 0;
+        long file = -1; // archive file holding it (-1: none)
+        bool skip = false, hit = false, archivable = false;
+    };
+    std::vector<PPipe> pipes(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const PipelineKey& k = keys[i];
+        uint32_t u = 0, s = 0;
+        KeyIntMasks(k, &u, &s);
+        if (k.vertex_shader) {
+            pipes[i].v = fn_for(k.vertex_shader, u, s, 0, k.dec_masks & 0xFFFFu, k.dec_masks >> 16);
+        } else if (!(k.ff_bits & kPsoKeyProgrammable)) {
+            const uint32_t bits = k.ff_bits;
+            auto fit = ff_vertex_fns.find(bits);
+            if (fit != ff_vertex_fns.end()) {
+                pipes[i].v = fit->second;
+            } else {
+                MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+                for (uint32_t c = 0; c < kFfConstCount; ++c) {
+                    bool b = (bits >> c) & 1u;
+                    [cv setConstantValue:&b type:MTLDataTypeBool atIndex:c];
+                }
+                NSError* error = nil;
+                pipes[i].v = [library newFunctionWithName:@"ff_vertex" constantValues:cv error:&error];
+                if (pipes[i].v) ff_vertex_fns[bits] = pipes[i].v;
+            }
+        }
+        pipes[i].f = k.pixel_shader ? fn_for(k.pixel_shader, 0, 0, k.float_rt_mask & 0xFu, 0, 0)
+                                    : (k.flat_shade ? ff_fragment_flat_fn : ff_fragment_fn);
+        // Formats the descriptor cannot express (a list written by another build) are skipped.
+        bool bad = !pipes[i].v || !pipes[i].f;
+        for (uint32_t a = 0; a < k.attr_count && !bad; ++a) {
+            const uint32_t fmt = (k.attrs[a] >> 8) & 0xFFu;
+            if (fmt != kKeyZeroFormat && ToMtl(static_cast<GpuVertexFormat>(fmt)) == MTLVertexFormatInvalid) bad = true;
+            if ((k.attrs[a] & 0xFFu) >= 31u) bad = true;
+        }
+        pipes[i].skip = bad;
+        if (!bad) {
+            const uint64_t vm = k.vertex_shader ? pshaders[shader_index[k.vertex_shader]].entry.msl_hash : 0;
+            const uint64_t fm = k.pixel_shader ? pshaders[shader_index[k.pixel_shader]].entry.msl_hash : 0;
+            pipes[i].identity = Identity(k, vm, fm);
+            auto it = arch_of.find(pipes[i].identity);
+            if (it != arch_of.end()) pipes[i].file = static_cast<long>(it->second);
+        }
+    }
+    {   // open, in parallel, only the files that hold something the list asks for
+        std::vector<size_t> to_open;
+        std::unordered_set<size_t> seen;
+        for (const PPipe& p : pipes) if (p.file >= 0 && seen.insert(static_cast<size_t>(p.file)).second) to_open.push_back(static_cast<size_t>(p.file));
+        total += static_cast<uint32_t>(to_open.size());
+        RunParallel(to_open.size(), workers, [&](size_t i) { OpenArchive(to_open[i]); ++done; }, poll);
+        for (size_t i : to_open) if (!arch_files[i].ar) KillArchive(i); // Metal rejected it: gone with its index
+        for (PPipe& p : pipes) if (p.file >= 0 && arch_files[static_cast<size_t>(p.file)].dead) p.file = -1;
+    }
+    RunParallel(keys.size(), workers, [&](size_t i) {
+        PPipe& p = pipes[i];
+        if (!p.skip) {
+            MTLRenderPipelineDescriptor* pd = BuildPipelineDescriptor(keys[i], p.v, p.f);
+            p.archivable = Archivable(pd);
+            if (p.file >= 0) {
+                pd.binaryArchives = @[arch_files[static_cast<size_t>(p.file)].ar]; // only the file that holds it
+                p.state = [device newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                p.hit = p.state != nil;
+            }
+            if (!p.state) {
+                pd.binaryArchives = nil;
+                NSError* error = nil;
+                p.state = [device newRenderPipelineStateWithDescriptor:pd error:&error]; // cold compile
+                if (!p.state) p.skip = true;
+            }
+        }
+        ++done;
+    }, poll);
+    uint32_t hits = 0, cold = 0, skipped = 0, unarchivable = 0;
+    for (const PPipe& p : pipes) {
+        if (p.skip) ++skipped;
+        else if (p.hit) ++hits;
+        else { ++cold; if (!p.archivable) ++unarchivable; }
+    }
+    cache_stats.prepare_archive_hits = hits;
+    cache_stats.prepare_cold_compiles = cold;
+    cache_stats.prepare_skipped = skipped;
+    cache_stats.prepare_unarchivable = unarchivable;
+
+    // ---- 3. new files for what no file holds; compaction of small / oversized files
+    std::vector<size_t> repack_files;
+    {
+        std::vector<size_t> small;
+        for (size_t i = 0; i < arch_files.size(); ++i) {
+            const ArchFile& af = arch_files[i];
+            if (af.dead) continue;
+            if (af.ids.size() > kOversize) repack_files.push_back(i);
+            else if (af.ids.size() < kPerFile) small.push_back(i);
+        }
+        if (small.size() > kMaxSmallFiles) repack_files.insert(repack_files.end(), small.begin(), small.end());
+    }
+    std::unordered_set<size_t> repack_set(repack_files.begin(), repack_files.end());
+    std::vector<size_t> to_write; // key indices, in list order
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const PPipe& p = pipes[i];
+        if (p.skip || !p.archivable) continue;
+        if (!p.hit || repack_set.count(static_cast<size_t>(p.file))) to_write.push_back(i);
+    }
+    bool wrote_all = true;
+    if (!to_write.empty()) {
+        struct Group { std::vector<size_t> idx; std::vector<uint64_t> ids; id<MTLBinaryArchive> ar = nil; };
+        std::vector<Group> groups;
+        for (size_t n = 0; n < to_write.size(); n += kPerFile) {
+            Group g;
+            g.idx.assign(to_write.begin() + n, to_write.begin() + std::min(to_write.size(), n + kPerFile));
+            groups.push_back(std::move(g));
+        }
+        total += static_cast<uint32_t>(groups.size());
+        RunParallel(groups.size(), workers, [&](size_t gi) {
+            Group& g = groups[gi];
+            MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+            NSError* error = nil;
+            g.ar = [device newBinaryArchiveWithDescriptor:ad error:&error];
+            for (size_t i : g.idx) {
+                if (!g.ar) break;
+                MTLRenderPipelineDescriptor* pd = BuildPipelineDescriptor(keys[i], pipes[i].v, pipes[i].f); // original functions
+                NSError* add_error = nil;
+                if ([g.ar addRenderPipelineFunctionsWithDescriptor:pd error:&add_error]) g.ids.push_back(pipes[i].identity);
+            }
+            ++done;
+        }, poll);
+        // Every compile has returned: serialize one file at a time.
+        for (Group& g : groups) {
+            if (g.ids.empty()) continue;
+            if (WriteArchiveFile(g.ar, g.ids)) ++cache_stats.prepare_files_written;
+            else wrote_all = false;
+        }
+    }
+    if (wrote_all) { // their pipelines now live in the new files
+        for (size_t i : repack_files) { KillArchive(i); ++cache_stats.prepare_files_compacted; }
+    }
+
+    // ---- 4. into the caches Draw uses
+    for (PShader& ps : pshaders) {
+        if (!ps.ok || shaders.count(ps.handle)) continue;
+        for (const auto& e : variant_index[ps.handle]) ps.entry.fns[e.first] = variants[e.second].fn;
+        shaders.emplace(ps.handle, std::move(ps.entry));
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!pipes[i].skip && pipes[i].state) pipelines[keys[i]] = pipes[i].state;
+    }
+    cache_stats.prepare_seconds = since();
+    done = total.load();
+    if (shown && prepare_progress) prepare_progress(total.load(), total.load());
+    std::fprintf(stderr,
+                 "[macky-core] pipeline prepare: %zu lines (%u shaders, %u re-translated; %u pipelines: %u from archives, "
+                 "%u compiled cold (%u not archivable), %u skipped) in %.3f s on %u workers; archive files: %u written, %u compacted\n",
+                 keys.size(), cache_stats.prepare_shaders, cache_stats.prepare_retranslated, hits + cold, hits, cold, unarchivable,
+                 skipped, cache_stats.prepare_seconds, workers, cache_stats.prepare_files_written, cache_stats.prepare_files_compacted);
+}
+
 bool MetalBackend::Draw(const GpuDrawDesc& d) {
     if (!impl_ || !impl_->device || !impl_->ff_fragment_fn) return false;
     auto tit = impl_->targets.find(d.target);
@@ -3299,8 +3899,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         }
         key.depth_format = static_cast<uint32_t>(MTLPixelFormatDepth32Float_Stencil8);
         key.sample_count = rts[0]->samples;
-        key.reserved = (!psh && d.flat_shade && m.ff_fragment_flat_fn) ? 1u : 0u;
+        key.flat_shade = (!psh && d.flat_shade && m.ff_fragment_flat_fn) ? 1u : 0u; // FF fragment with D3DSHADE_FLAT
+        key.float_rt_mask = psh ? float_rt_mask : 0u;
+        key.dec_masks = (udec_mask & 0xFFFFu) | ((dec3n_mask & 0xFFFFu) << 16);
 
+        NormalizePipelineKey(&key); // what no pipeline reads is zero: the same key for the same pipeline
         // ---- Pipeline (cached by PipelineKey)
         id<MTLRenderPipelineState> pipeline = nil;
         auto pit = m.pipelines.end();
@@ -3315,41 +3918,6 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
         } else {
             if (m.failed_pipelines.count(key)) return false;
             ++m.cache_stats.pso_misses;
-            MTLVertexDescriptor* vd = [[MTLVertexDescriptor alloc] init];
-            for (uint32_t i = 0; i < key.attr_count; ++i) {
-                const uint32_t reg = key.attrs[i] & 0xFFu, fmt = (key.attrs[i] >> 8) & 0xFFu, stream = (key.attrs[i] >> 16) & 0xFFu;
-                if (fmt == kKeyZeroFormat) {
-                    vd.attributes[reg].format = MTLVertexFormatFloat4;
-                    vd.attributes[reg].offset = 0;
-                    vd.attributes[reg].bufferIndex = kMslVsZeroStream;
-                } else {
-                    vd.attributes[reg].format = ToMtl(static_cast<GpuVertexFormat>(fmt));
-                    vd.attributes[reg].offset = key.attr_offsets[i];
-                    vd.attributes[reg].bufferIndex = stream;
-                }
-            }
-            for (uint32_t s = 0; s < kGpuMaxStreams; ++s) {
-                if (!(key.stream_mask & (1u << s))) continue;
-                if (key.strides[s] == 0) {
-                    // D3D9 stride 0: every vertex reads the same element.
-                    vd.layouts[s].stepFunction = MTLVertexStepFunctionConstant;
-                    vd.layouts[s].stepRate = 0;
-                    vd.layouts[s].stride = 16;
-                } else if (key.step_rates[s]) {
-                    // SetStreamSourceFreq(D3DSTREAMSOURCE_INSTANCEDATA | n): one element per n instances.
-                    vd.layouts[s].stepFunction = MTLVertexStepFunctionPerInstance;
-                    vd.layouts[s].stepRate = key.step_rates[s];
-                    vd.layouts[s].stride = key.strides[s];
-                } else {
-                    vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
-                    vd.layouts[s].stride = key.strides[s];
-                }
-            }
-            if (zero_used) {
-                vd.layouts[kMslVsZeroStream].stepFunction = MTLVertexStepFunctionConstant;
-                vd.layouts[kMslVsZeroStream].stepRate = 0;
-                vd.layouts[kMslVsZeroStream].stride = 16;
-            }
             id<MTLFunction> vfn = nil;
             if (vsh) {
                 vfn = m.ShaderFunction(d.vertex_shader, *vsh, uint_mask, sint_mask, 0, udec_mask, dec3n_mask);
@@ -3375,53 +3943,38 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 }
             }
             id<MTLFunction> ffn = psh ? m.ShaderFunction(d.pixel_shader, *psh, 0, 0, float_rt_mask)
-                                      : (key.reserved ? m.ff_fragment_flat_fn : m.ff_fragment_fn);
+                                      : (key.flat_shade ? m.ff_fragment_flat_fn : m.ff_fragment_fn);
             if (!ffn) { m.failed_pipelines.insert(key); return false; }
-            MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
-            pd.vertexFunction = vfn;
-            pd.fragmentFunction = ffn;
-            pd.vertexDescriptor = vd;
-            // Every offscreen pass carries a Depth32Float_Stencil8 attachment (the target's own or
-            // the bound depth-stencil surface), so every pipeline declares both planes.
-            pd.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
-            pd.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
-            pd.rasterSampleCount = key.sample_count;
-            for (uint32_t i = 0; i < kGpuMaxRenderTargets; ++i) {
-                if (!key.color_formats[i]) continue;
-                MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[i];
-                ca.pixelFormat = static_cast<MTLPixelFormat>(key.color_formats[i]);
-                const uint32_t mask = (key.write_mask >> (i * 4u)) & 0xFu;
-                ca.writeMask = ToMtlWriteMask(mask);
-                // D3D9 has one blend state for every render target (D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING).
-                ca.blendingEnabled = (d.blend && mask) ? YES : NO;
-                if (d.blend && mask) {
-                    ca.sourceRGBBlendFactor = ToMtlBlend(src);
-                    ca.destinationRGBBlendFactor = ToMtlBlend(dst);
-                    ca.rgbBlendOperation = ToMtlBlendOp(d.blend_op);
-                    ca.sourceAlphaBlendFactor = ToMtlBlend(src_a);
-                    ca.destinationAlphaBlendFactor = ToMtlBlend(dst_a);
-                    ca.alphaBlendOperation = ToMtlBlendOp(op_a);
+            MTLRenderPipelineDescriptor* pd = BuildPipelineDescriptor(key, vfn, ffn);
+            NSError* error = nil;
+            const bool cached = !m.ArchiveDir().empty();
+            uint64_t identity = 0;
+            if (cached) {
+                // The archive file whose index holds this pipeline, and only that one (Metal asks
+                // every archive attached to a descriptor); a pipeline no index holds asks none.
+                m.LoadArchiveIndex();
+                identity = m.Identity(key, vsh ? m.MslHash(*vsh) : 0, psh ? m.MslHash(*psh) : 0);
+                auto ai = m.arch_of.find(identity);
+                if (ai != m.arch_of.end()) {
+                    const size_t file = ai->second;
+                    if (id<MTLBinaryArchive> ar = m.OpenArchive(file)) {
+                        pd.binaryArchives = @[ar];
+                        pipeline = [m.device newRenderPipelineStateWithDescriptor:pd
+                                                                          options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                       reflection:nil
+                                                                            error:nil];
+                        if (pipeline) ++m.cache_stats.pipeline_hits;
+                    } else {
+                        m.KillArchive(file);
+                    }
                 }
             }
-            NSError* error = nil;
-            NSArray<id<MTLBinaryArchive>>* read_archives = m.ReadArchives();
-            if (read_archives.count > 0) {
-                // Binary archives first: a hit skips the GPU backend compile entirely.
-                pd.binaryArchives = read_archives;
-                pipeline = [m.device newRenderPipelineStateWithDescriptor:pd
-                                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
-                                                               reflection:nil
-                                                                    error:nil];
-                if (pipeline) ++m.cache_stats.pipeline_hits;
-            }
             if (!pipeline) {
+                pd.binaryArchives = nil;
                 pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
-                if (pipeline && !m.ArchivePath().empty()) {
+                if (pipeline && cached) {
                     ++m.cache_stats.pipeline_misses;
-                    if (id<MTLBinaryArchive> writer = m.Archive()) {
-                        pd.binaryArchives = nil;
-                        m.AddToArchive(writer, pd);
-                    }
+                    if (id<MTLBinaryArchive> writer = m.Archive()) m.AddToArchive(writer, pd, identity);
                 }
             }
             if (!pipeline) {
@@ -3430,6 +3983,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 if (vsh || psh) m.failed_pipelines.insert(key); // logged once; the fixed-function set is finite
                 return false;
             }
+            m.RecordPipeline(key);
             m.pipelines[key] = pipeline;
             m.last_pipeline_key = key;
             m.last_pipeline = pipeline;
@@ -4370,7 +4924,8 @@ void MetalBackend::Flush() {
         impl_->Commit(false);
         // New pipelines reach the disk at most every 10 s (a crash loses at most that much);
         // the rest is written by Shutdown.
-        if (impl_->archive_unsaved && std::chrono::steady_clock::now() - impl_->archive_saved_at > std::chrono::seconds(10)) {
+        if (impl_->archive_unsaved >= MetalBackend::Impl::kOversize ||
+            (impl_->archive_unsaved && std::chrono::steady_clock::now() - impl_->archive_saved_at > std::chrono::seconds(10))) {
             impl_->SaveArchive();
         }
     }
@@ -4532,11 +5087,25 @@ void MetalBackend::SetShaderCacheDir(const std::string& dir) {
     @autoreleasepool {
         impl_->SaveArchive();
     }
-    impl_->archive = nil;
-    impl_->read_archives = nil;
-    impl_->read_archives_tried = false;
+    impl_->ResetArchiveStore();
     impl_->cache_resolved = true;
     impl_->cache_root = shader_cache::Disabled() ? "" : dir;
+    impl_->pso_list_open = false;
+    impl_->prepared_root.clear();
+    @autoreleasepool {
+        impl_->Prepare(); // no-op until the device and library exist
+    }
+}
+
+void MetalBackend::PreparePipelines() {
+    if (!impl_) return;
+    @autoreleasepool {
+        impl_->Prepare();
+    }
+}
+
+void MetalBackend::SetPrepareProgressCallback(PrepareProgressFn fn) {
+    if (impl_) impl_->prepare_progress = std::move(fn);
 }
 
 std::string MetalBackend::ShaderCacheDir() const {

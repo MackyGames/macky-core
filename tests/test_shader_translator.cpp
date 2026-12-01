@@ -1472,6 +1472,102 @@ std::string CacheMslPath(const fs::path& root, const std::vector<uint32_t>& toke
     return (root / "bytecode_msl" / name).string();
 }
 
+// One draw whose pipeline key differs by write mask / blend: variant 0..74 are all distinct keys.
+void DrawKeyVariant(MetalBackend& gpu, const std::vector<uint32_t>& ps, uint32_t variant) {
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t vsh = gpu.CreateShader(PassthroughVs().data(), PassthroughVs().size());
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    assert(vsh && psh);
+    struct Vtx { float x, y, z; };
+    const Vtx quad[4] = {{-1, 1, 0.5f}, {1, 1, 0.5f}, {-1, -1, 0.5f}, {1, -1, 0.5f}};
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    GpuDrawDesc g;
+    g.target = rt;
+    g.primitive = macky::GpuPrimitive::TriangleStrip;
+    g.vertex_shader = vsh;
+    g.pixel_shader = psh;
+    g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+    g.element_count = 1;
+    g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+    g.count = 4;
+    g.write_mask = 1u + variant % 15u;
+    static const uint32_t blends[5][2] = {{2, 1}, {5, 6}, {3, 4}, {9, 10}, {7, 8}};
+    if (variant / 15u) {
+        g.blend = true;
+        g.src_blend = blends[variant / 15u - 1][0];
+        g.dst_blend = blends[variant / 15u - 1][1];
+    }
+    GpuViewport(g, W, H);
+    ShaderBanks k = ClassifyBanks(0.0f);
+    k.Bind(g);
+    assert(gpu.Draw(g));
+    gpu.DestroyRenderTarget(rt);
+}
+
+// Prepare step with many pipelines: 70 sessions (more than the old 64-segment cap) lose nothing,
+// one prepare packs their 70 one-pipeline files into files of 8, the next start compiles nothing
+// cold, and the list alone is enough to regenerate every archive file.
+void TestPsoPrepare(const std::string& metallib) {
+    const char* prev_env = std::getenv("MACKY_NO_SHADER_CACHE");
+    const std::string saved = prev_env ? prev_env : "";
+    unsetenv("MACKY_NO_SHADER_CACHE");
+    unsetenv("MACKY_PSO_PREPARE");
+    const fs::path root = fs::temp_directory_path() / ("macky_pso_prepare_test_" + std::to_string(getpid()));
+    fs::remove_all(root);
+    const std::vector<uint32_t> ps = PsClassify(6, false);
+    constexpr uint32_t kN = 70;
+    auto archives = [&]() {
+        size_t n = 0;
+        if (fs::exists(root / "pso_archive"))
+            for (const auto& e : fs::directory_iterator(root / "pso_archive"))
+                if (e.path().extension() == ".binarchive") ++n;
+        return n;
+    };
+    auto list_lines = [&]() {
+        size_t n = 0;
+        std::ifstream f(root / "pso_user.tsv");
+        for (std::string l; std::getline(f, l);) if (!l.empty() && l[0] != '#') ++n;
+        return n;
+    };
+    setenv("MACKY_PSO_PREPARE", "0", 1); // sessions that only record: no compaction between them
+    for (uint32_t i = 0; i < kN; ++i) {
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        DrawKeyVariant(gpu, ps, i);
+        assert(gpu.ShaderCacheStats().list_added == 1 && gpu.ShaderCacheStats().pipeline_misses == 1);
+        gpu.Shutdown();
+    }
+    unsetenv("MACKY_PSO_PREPARE");
+    assert(archives() == kN && list_lines() == kN); // nothing expelled past 64
+    const uint32_t packed = (kN + 7) / 8;           // files of 8, the last one partial
+    for (int run = 0; run < 3; ++run) {
+        if (run == 2) { // archives are a cache: lose them all, the list rebuilds them (cold, once)
+            fs::remove_all(root / "pso_archive");
+        }
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        std::cout << "[gpu] pso prepare run " << run << ": " << st.prepare_lines << " lines, hits " << st.prepare_archive_hits
+                  << ", cold " << st.prepare_cold_compiles << ", files written " << st.prepare_files_written << ", compacted "
+                  << st.prepare_files_compacted << ", " << st.prepare_seconds << " s on " << st.prepare_workers << " workers\n";
+        assert(st.prepare_lines == kN && st.prepare_skipped == 0);
+        if (run == 0) assert(st.prepare_archive_hits == kN && st.prepare_cold_compiles == 0 && st.prepare_files_written == packed && st.prepare_files_compacted == kN);
+        if (run == 1) assert(st.prepare_archive_hits == kN && st.prepare_cold_compiles == 0 && st.prepare_files_written == 0);
+        if (run == 2) assert(st.prepare_cold_compiles == kN && st.prepare_files_written == packed);
+        assert(archives() == packed);
+        for (uint32_t i = 0; i < kN; ++i) DrawKeyVariant(gpu, ps, i);
+        st = gpu.ShaderCacheStats();
+        assert(st.pso_misses == 0 && st.pipeline_misses == 0 && st.list_added == 0);
+        gpu.Shutdown();
+        assert(archives() == packed && list_lines() == kN);
+    }
+    if (prev_env) setenv("MACKY_NO_SHADER_CACHE", saved.c_str(), 1);
+    fs::remove_all(root);
+    std::cout << "[gpu] pso prepare: " << kN << " sessions, files of 8, 0 cold compiles on the second start passed\n";
+}
+
 void TestGpuShaderCache(const std::string& metallib) {
     const char* prev_env = std::getenv("MACKY_NO_SHADER_CACHE");
     const std::string saved = prev_env ? prev_env : "";
@@ -1481,16 +1577,25 @@ void TestGpuShaderCache(const std::string& metallib) {
     const std::string vs_file = CacheMslPath(root, PassthroughVs());
     const std::vector<uint32_t> ps = PsClassify(6, false);
     const std::string ps_file = CacheMslPath(root, ps);
-    const std::string stem = "metal_pipelines_v" + std::to_string(macky::D3D9ShaderTranslator::kTranslatorVersion);
-    auto segments = [&]() { // every <stem>*.binarchive segment on disk
+    auto segments = [&]() { // every archive file in pso_archive/ (each has a .keys index)
         std::vector<fs::path> v;
-        for (const auto& e : fs::directory_iterator(root))
-            if (e.path().extension() == ".binarchive" && e.path().filename().string().rfind(stem, 0) == 0) v.push_back(e.path());
+        if (fs::exists(root / "pso_archive"))
+            for (const auto& e : fs::directory_iterator(root / "pso_archive"))
+                if (e.path().extension() == ".binarchive") { assert(fs::exists(e.path().string() + ".keys")); v.push_back(e.path()); }
         std::sort(v.begin(), v.end());
         return v;
     };
 
-    { // Cold: both shaders translated and written, pipeline built and archived on Shutdown.
+    const fs::path list_file = root / "pso_user.tsv";
+    auto list_lines = [&]() { // pipeline keys in pso_user.tsv (comments skipped)
+        size_t n = 0;
+        std::ifstream f(list_file);
+        for (std::string l; std::getline(f, l);) if (!l.empty() && l[0] != '#') ++n;
+        return n;
+    };
+
+    { // Cold: both shaders translated and written, pipeline built; its key joins the list and the
+      // pipeline goes to a session segment on Shutdown.
         MetalBackend gpu;
         assert(gpu.InitializeHeadless(metallib));
         gpu.SetShaderCacheDir(root.string());
@@ -1498,31 +1603,60 @@ void TestGpuShaderCache(const std::string& metallib) {
         ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache cold"), 0xFFFFFF80u, "cache cold");
         const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
         assert(st.msl_hits == 0 && st.msl_misses == 2 && st.msl_writes == 2);
-        assert(st.pipeline_misses == 1 && st.pipeline_hits == 0);
+        assert(st.pipeline_misses == 1 && st.pipeline_hits == 0 && st.list_added == 1);
         assert(fs::exists(vs_file) && fs::exists(ps_file));
         gpu.Shutdown();
         assert(gpu.ShaderCacheStats().archive_saves == 1);
         assert(segments().size() == 1 && fs::file_size(segments()[0]) > 0);
+        assert(list_lines() == 1);
         for (const auto& e : fs::directory_iterator(root / "bytecode_msl")) assert(e.path().extension() == ".msl"); // no .tmp left
     }
-    { // Warm: a fresh backend reads both MSL files and finds the pipeline in the archive.
+    { // Second start: the prepare step builds the listed pipeline from the one archive file that
+      // holds it (a hit), compiles nothing cold, writes nothing; the draw finds it built.
+        const auto before = fs::last_write_time(segments()[0]);
         MetalBackend gpu;
         assert(gpu.InitializeHeadless(metallib));
         gpu.SetShaderCacheDir(root.string());
+        macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.prepare_lines == 1 && st.prepare_archive_hits == 1 && st.prepare_cold_compiles == 0 && st.prepare_skipped == 0);
+        assert(st.prepare_files_written == 0 && segments().size() == 1 && fs::last_write_time(segments()[0]) == before);
         ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache warm"), 0xFFFFFF80u, "cache warm");
-        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
-        std::cout << "[gpu] shader cache warm: msl hits " << st.msl_hits << ", pipeline hits " << st.pipeline_hits << "\n";
-        assert(st.msl_hits == 2 && st.msl_misses == 0 && st.msl_writes == 0);
-        assert(st.pipeline_hits == 1 && st.pipeline_misses == 0);
-        // Every pipeline came from the archive: nothing was added, so Shutdown must not
-        // serialize (Metal would answer "Nothing to serialize") nor touch the file.
-        const auto before = fs::last_write_time(segments()[0]);
+        st = gpu.ShaderCacheStats();
+        std::cout << "[gpu] shader cache warm: prepare " << st.prepare_seconds << " s, pso misses " << st.pso_misses << "\n";
+        assert(st.msl_misses == 0 && st.msl_writes == 0 && st.msl_mem_hits == 2);
+        assert(st.pso_misses == 0 && st.pipeline_hits == 0 && st.pipeline_misses == 0 && st.list_added == 0);
+        const uint32_t saves = st.archive_saves;
         gpu.Shutdown();
-        assert(gpu.ShaderCacheStats().archive_saves == 0);
-        assert(segments().size() == 1 && fs::last_write_time(segments()[0]) == before);
+        assert(gpu.ShaderCacheStats().archive_saves == saves); // nothing new: no session file
+        assert(segments().size() == 1 && list_lines() == 1);
     }
-    { // Incremental: a new pipeline next to one loaded from disk used to fail the serialize
-      // ("expecting 'fragment' stage in pipeline no. '1'"); now it lands in a second segment.
+    { // The translator changed (MSL cache gone): the saved bytecode is translated again, the
+      // archive still hits (same MSL bytes), nothing cold.
+        fs::remove_all(root / "bytecode_msl");
+        assert(fs::exists(root / "bytecode"));
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.prepare_retranslated == 2 && st.prepare_archive_hits == 1 && st.prepare_cold_compiles == 0);
+        assert(fs::exists(vs_file) && fs::exists(ps_file));
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache retranslated"), 0xFFFFFF80u, "cache retranslated");
+        assert(gpu.ShaderCacheStats().pso_misses == 0);
+    }
+    { // A bytecode the cache never saw is skipped without error.
+        fs::remove_all(root / "bytecode_msl");
+        fs::remove_all(root / "bytecode");
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.prepare_lines == 1 && st.prepare_skipped == 1 && st.prepare_archive_hits == 0 && st.prepare_cold_compiles == 0);
+        // Drawing it later works: the archive file is still there and now holds a hit.
+        ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache skipped then drawn"), 0xFFFFFF80u, "cache skipped then drawn");
+        assert(gpu.ShaderCacheStats().pipeline_hits == 1 && gpu.ShaderCacheStats().pipeline_misses == 0);
+        assert(list_lines() == 1);
+    }
+    { // Incremental: a pipeline met while playing lands in its own archive file and in the list.
         const std::vector<uint32_t> ps2 = PsClassify(7, false);
         {
             MetalBackend gpu;
@@ -1530,19 +1664,20 @@ void TestGpuShaderCache(const std::string& metallib) {
             gpu.SetShaderCacheDir(root.string());
             ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache inc A"), 0xFFFFFF80u, "cache inc A");
             DrawUniform(gpu, PassthroughVs(), ps2, ClassifyBanks(0.0f), "cache inc B");
-            assert(gpu.ShaderCacheStats().pipeline_hits == 1 && gpu.ShaderCacheStats().pipeline_misses == 1);
+            assert(gpu.ShaderCacheStats().pso_misses == 1 && gpu.ShaderCacheStats().pipeline_misses == 1 && gpu.ShaderCacheStats().list_added == 1);
             gpu.Shutdown();
-            assert(gpu.ShaderCacheStats().archive_saves == 1);
-            assert(segments().size() == 2);
+            assert(segments().size() == 2 && list_lines() == 2);
         }
         MetalBackend gpu;
         assert(gpu.InitializeHeadless(metallib));
         gpu.SetShaderCacheDir(root.string());
+        assert(gpu.ShaderCacheStats().prepare_lines == 2 && gpu.ShaderCacheStats().prepare_cold_compiles == 0);
+        assert(gpu.ShaderCacheStats().prepare_archive_hits == 2 && segments().size() == 2);
         DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache inc A2");
         DrawUniform(gpu, PassthroughVs(), ps2, ClassifyBanks(0.0f), "cache inc B2");
-        assert(gpu.ShaderCacheStats().pipeline_hits == 2 && gpu.ShaderCacheStats().pipeline_misses == 0);
+        assert(gpu.ShaderCacheStats().pso_misses == 0 && gpu.ShaderCacheStats().pipeline_misses == 0);
         gpu.Shutdown();
-        assert(gpu.ShaderCacheStats().archive_saves == 0 && segments().size() == 2);
+        assert(segments().size() == 2 && list_lines() == 2);
     }
     { // Damaged: a truncated file is a miss (rewritten); an MSL that no longer compiles (same
       // length, so it passes the header check) is dropped and translated again.
@@ -1557,12 +1692,17 @@ void TestGpuShaderCache(const std::string& metallib) {
         broken.replace(at, 11, "retxrn out;");
         { std::ofstream(ps_file, std::ios::binary | std::ios::trunc) << broken; }
         { std::ofstream(vs_file, std::ios::binary | std::ios::trunc) << "MACKYMSL 1 2\nhash"; }
+        // An archive that is not a Mach-O never reaches Metal (it would crash inside it): removed
+        // with its index, and its pipeline compiles cold and joins a new file.
+        const std::vector<fs::path> files = segments();
+        { std::ofstream(files[0], std::ios::binary | std::ios::trunc) << "not an archive at all, just text"; }
         MetalBackend gpu;
         assert(gpu.InitializeHeadless(metallib));
         gpu.SetShaderCacheDir(root.string());
         ExpectPixel(DrawUniform(gpu, PassthroughVs(), ps, ClassifyBanks(0.0f), "cache damaged"), 0xFFFFFF80u, "cache damaged");
         const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
-        assert(st.msl_writes == 2);
+        assert(st.msl_writes == 1 && fs::file_size(vs_file) > 100); // the prepare step re-translated the damaged vs from its saved bytecode
+        assert(!fs::exists(files[0]) && !fs::exists(files[0].string() + ".keys"));
         std::ifstream f(ps_file, std::ios::binary);
         const std::string fixed((std::istreambuf_iterator<char>(f)), {});
         assert(fixed == data);
@@ -1923,6 +2063,7 @@ void TestGpuFixedFunction(const char* argv0) {
     TestGpuPackedVertexFormats(gpu);
     gpu.Flush();
     TestGpuShaderCache(metallib);
+    TestPsoPrepare(metallib);
 }
 
 } // namespace

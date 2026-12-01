@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 struct SDL_Window;
@@ -149,6 +150,15 @@ struct GpuShaderCacheStats {
     uint32_t msl_mem_hits = 0, msl_compiles = 0;
     uint64_t pso_hits = 0; // one per draw: 64-bit
     uint32_t pso_misses = 0;
+    // Prepare step (MetalBackend::PreparePipelines), last run: list lines it named, pipelines it
+    // built from their archive file (hits) / compiled cold / skipped (shader not available),
+    // cold ones that no archive can hold (no colour written), shaders loaded and how many of them
+    // were translated again from the saved bytecode, archive files written / compacted away, time.
+    uint32_t prepare_lines = 0, prepare_archive_hits = 0, prepare_cold_compiles = 0, prepare_skipped = 0;
+    uint32_t prepare_unarchivable = 0, prepare_shaders = 0, prepare_retranslated = 0;
+    uint32_t prepare_files_written = 0, prepare_files_compacted = 0, prepare_workers = 0;
+    double prepare_seconds = 0.0;
+    uint32_t list_added = 0; // keys this run appended to pso_user.tsv
 };
 
 struct GpuVertexStream {
@@ -453,15 +463,28 @@ public:
     // MSL and compiled once per unique bytecode (shared handle). 0 = it cannot run on the GPU
     // (logged once per bytecode): draws that use it fall back.
     uint64_t CreateShader(const uint32_t* tokens, size_t count, GpuShaderInfo* info = nullptr);
-    // On-disk shader cache: <dir>/bytecode_msl/<hash>.msl (translated MSL per bytecode) and
-    // <dir>/metal_pipelines_v<N>.binarchive (MTLBinaryArchive of the render pipelines). Without
+    // On-disk shader cache: <dir>/bytecode_msl/<hash>.msl (translated MSL per bytecode),
+    // <dir>/bytecode/<hash>.bin (the bytecode, to translate again), <dir>/pso_user.tsv (pipeline
+    // list, only grows) and <dir>/pso_archive/ (MTLBinaryArchive files with a .keys index). Without
     // a call: $MACKY_SHADER_CACHE_DIR, else ~/Library/Application Support/MackyGames/
     // <CFBundleName>/shader_cache inside an .app, else off. "" = off. MACKY_NO_SHADER_CACHE=1
     // always turns it off (cold-compile measurements). Call before the first CreateShader.
     void SetShaderCacheDir(const std::string& dir);
     std::string ShaderCacheDir() const;
-    // Writes the pipeline archive now (Shutdown and Flush, every 10 s at most, also do it).
+    // Writes this session's new pipelines as an archive file now (Shutdown and Flush also do it).
     void SaveShaderCache();
+    // Prepare step: builds in parallel every pipeline the lists name (<dir>/pso_user.tsv plus the
+    // seed list: $MACKY_PSO_SEED, else Resources/pso_manifest.tsv of the .app) from the archives,
+    // regenerates the single archive when something missed or session segments are loose, and
+    // fills the caches Draw uses. Runs by itself at the end of InitializeHeadless / SetShaderCacheDir
+    // (before the first frame); MACKY_PSO_PREPARE=0 skips it. Safe to call again (no-op per dir).
+    void PreparePipelines();
+    // progress(done, total) is called from the calling thread, and only when the step is slow
+    // (past 0.5 s with 0.3 s or more still to go, as NX2Apple's front end); a last (total, total)
+    // call follows if it was ever called. Set it before InitializeHeadless. Without one, progress
+    // goes to stderr.
+    using PrepareProgressFn = std::function<void(uint32_t done, uint32_t total)>;
+    void SetPrepareProgressCallback(PrepareProgressFn fn);
     GpuShaderCacheStats ShaderCacheStats() const;
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);

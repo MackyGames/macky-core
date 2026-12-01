@@ -62,6 +62,7 @@ add_custom_command(
 
 add_library(macky_core STATIC
     src/render_core/metal_backend.mm
+    src/render_core/pso_list.cpp
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/render_core/gpu/gpu_metal4.mm
@@ -245,6 +246,14 @@ target_link_libraries(test_shader_translator
 )
 
 add_test(NAME shader_translator COMMAND test_shader_translator)
+
+add_executable(macky_pso_seed tools/pso_seed.cpp)
+target_link_libraries(macky_pso_seed PRIVATE macky_core)
+
+add_executable(test_pso_list tests/test_pso_list.cpp)
+target_link_libraries(test_pso_list PRIVATE macky_core)
+target_compile_options(test_pso_list PRIVATE -UNDEBUG)
+add_test(NAME pso_list COMMAND test_pso_list)
 
 add_executable(test_shader_ir tests/test_shader_ir.cpp)
 target_link_libraries(test_shader_ir PRIVATE macky_core)
