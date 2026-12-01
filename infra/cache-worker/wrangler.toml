@@ -1,5 +1,6 @@
 # Worker unico y multi-juego de caché compartida de MackyGames.
-# Nada de aqui es secreto. NO se ha desplegado: ver README.md ("Desplegar").
+# Nada de aqui es secreto. Se despliega en la cuenta "mackygames" de Cloudflare.
+account_id = "858087e054f30ad7ffe6fab61feedf6c"
 name = "macky-cache"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
