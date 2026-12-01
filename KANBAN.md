@@ -28,6 +28,11 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **DX8 (`d3d8` sobre `x86_d3d9_bridge`):** segunda tabla de vtables sin D3DX (condicionado a que un juego en Fase 0 pida `d3d8.dll`).
 - [ ] **DX10 / DX11 (`d3d11` + fachada `d3d10`):** condicionado a que un juego en Fase 0 lo pida.
 
+### Steam (`src/steam_bridge`, plan en [docs/steam-referentes.md](docs/steam-referentes.md))
+- [ ] **Corregir dos defectos actuales:** `steam_bridge.cpp` entrega al juego punteros de interfaz arm64 nativos (líneas ~442–466; el código x64/x86 no puede llamar esas vtables) y pasa los callbacks sin convertir (`pack(4)` en Mac vs `pack(8)` en Windows, líneas ~497–538).
+- [ ] **Frontera en `steamclient` como Proton:** el `steam_api*.dll` original del juego corre traducido y macky-core implementa una vez las 7 exportaciones de `steamclient(64).dll`; thunks de interfaces generados con script propio (libclang) desde los headers del SDK (ruta local, no versionada); tabla generada de conversión de callbacks; cola de llamadas del cliente hacia el hilo del juego. La reimplementación actual de 12 funciones queda como plan B (no se borra sin preguntar).
+- [ ] **Decisión de Esteban:** ¿se pueden versionar tablas numéricas generadas desde los headers del SDK de Steamworks (licencia del SDK)?
+
 ### Referentes externos y transversales por revisar/implementar
 - [ ] **Estudiar `x86recomp` (MIT):** recompilador x86 que usa MacNativeGames para portar Red Alert 2 (`JTM-rootstorm/x86recomp`; clon en `referentes/x86recomp` con `tools/referentes.sh`). Ideas a evaluar: lista de funciones y tablas de salto de Ghidra por SHA-256, barreras `GuestSyncPoint` en primitivas Win32 (cierra el orden de memoria por confirmar en PLAN.md), x87 sobre SoftFloat como oráculo, parches por huella de función. Ver [docs/nx2apple-estudio.md](docs/nx2apple-estudio.md).
 - [ ] **DirectDraw P0 — presentar en el vblank virtual:** hoy `SetEntries`, `Blt`, `BltFast` y `Unlock` sobre la primaria presentan al instante; marcar la primaria sucia y presentar una vez por vblank del reloj virtual (también coalesce los fundidos de paleta). Ver [docs/ddraw-referentes.md](docs/ddraw-referentes.md).
@@ -40,6 +45,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-11-30: **Estudio de Steam (Proton `lsteamclient`, NotProton)** en [docs/steam-referentes.md](docs/steam-referentes.md) y KB `steam/` (`f36dbd9`).
 - [x] 2026-11-30: **Estudio de NX2Apple** (nxnative, nxkit, MacNativeGames) en [docs/nx2apple-estudio.md](docs/nx2apple-estudio.md) y primera KB de MackyGames en `.claude/knowledge/nx2apple/` (`3034863`): prewarm de pipelines, archives con índice `.keys` y compactación, pipelines base, build seeds y empaquetado.
 - [x] 2026-11-30: **Inventario de brechas D3D9** en [docs/d3d9-brechas.md](docs/d3d9-brechas.md) (`7e405a0`): 59 brechas con evidencia archivo:línea, ~25 por confirmar con una corrida del juego; lotes A–E en el Backlog.
 - [x] 2026-11-30: **Estudio de `cnc-ddraw` (MIT) y `DDrawCompat` (0BSD)** en [docs/ddraw-referentes.md](docs/ddraw-referentes.md) (`5adcf3c`): paletas, GDI sobre superficies, presentación y vsync, Blt/color key/clipping y quirks; tareas resultantes en el Backlog.
