@@ -5,6 +5,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
+- [ ] **D3D9: bugs vistos en Sims 2 con `52e69c8` (reportados por `sims2-mac`, no son descartes: 0 shaders sin traducir de 240, 0 draws fuera de Metal):** (1) Sims rojos en postura en T: sospecha en los datos del skinning (constantes de huesos, índices de blend) o la textura de piel; (2) `IDirect3DSurface9::GetContainer` (slot 11) devuelve `D3DERR_INVALIDCALL` 38 veces al entrar a una casa; (3) en CAS el espejo de pie sale negro: el reflejo va a un RT/textura (o `StretchRect`, clip plane, cámara espejo) que queda vacío o no se muestrea.
 - [ ] **Pendientes técnicos de la CPU x86 (salieron de la velocidad de Sims 2):** `FlsGetValue`/`FlsSetValue` globales en vez de por hilo; un retorno a otra dirección no reentra a nativo; un fallo de memoria (SIGBUS) en código nativo mata el proceso en vez de volverse error del guest; `present/s` del `[perf]` sale en 0 en algunas fases.
 ### D3D9 — P0 (fidelidad visual para `sims2-mac`, `nfsu2-mac`, `zootycoon2-mac`, `pop-trilogy-mac`)
 *(Todos los P0 completados.)*
