@@ -3124,6 +3124,231 @@ void BuildLote11bGpuScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] GetFrontBufferData reads the GPU-drawn back buffer OK.\n"; });
 }
 
+// ---- Lote B (DEV-01/02/03): surface copies on the GPU, in order with the frame's draws.
+// "draw -> StretchRect to a texture -> draw sampling that texture" (the Sims 2 plumbob pattern):
+// the copy must see every earlier draw, later draws must see the copy, a copy taken later in the
+// same frame must not leak into a draw recorded before it, and the copy must not disturb the
+// depth buffer the scene keeps using. Also LINEAR / POINT stretching, ColorFill in order,
+// UpdateSurface into a render-target texture, GetRenderTargetData of a float target (raw bytes)
+// and the INVALIDCALL cases of the D3D9 documentation. Runs on Metal 4 and, with
+// MACKY_GPU_LEGACY=1, on Metal 3. With the copies on the CPU (before Lote B) both paths drew
+// the yellow quad over the blue one: the copy marked the destination's stale depth mirror newer
+// and the next sample of the texture uploaded it into the bound depth-stencil.
+void BuildCopyGpuScript(Script& s, Env& env) {
+    constexpr uint32_t kGetSurfaceLevel = 18, kUpdateSurface = 30, kStretchRect = 34, kColorFill = 35;
+    constexpr uint32_t kGetBackBufferC = kGetBackBuffer, kCreateOffscreen = kCreateOffscreenPlainSurface, kGrtd = kGetRenderTargetData,
+                       kDrawUP = kDrawPrimitiveUP;
+    static uint32_t dev = 0, bb = 0, sys = 0, sys_small = 0, ctex = 0, csurf = 0, plain = 0, up = 0, frt = 0, fsys = 0, quads = 0, rect = 0;
+    static std::vector<uint32_t> px;
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {640u, 480u, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(16u * 4u * 28u);
+        rect = env.e.GuestAlloc(256u);
+        assert(quads && rect);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    s.ComOk(dev, kGetBackBufferC, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+    s.Host([&env] { bb = env.U32(env.out); assert(bb); });
+    s.ComOk(dev, kCreateOffscreen, [&env] { return std::vector<uint32_t>{640u, 480u, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+    s.ComOk(dev, kCreateOffscreen, [&env] { return std::vector<uint32_t>{32u, 32u, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys_small = env.U32(env.out); assert(sys_small); });
+    s.ComOk(dev, kCreateOffscreen, [&env] { return std::vector<uint32_t>{64u, 64u, kFmtA8R8G8B8, 0u, env.out, 0u}; }); // DEFAULT plain
+    s.Host([&env] { plain = env.U32(env.out); assert(plain); });
+    s.ComOk(dev, kCreateOffscreen, [&env] { return std::vector<uint32_t>{4u, 4u, kFmtA8R8G8B8, 2u, env.out, 0u}; }); // UpdateSurface source
+    s.Host([&env] { up = env.U32(env.out); assert(up); });
+    s.ComOk(dev, kCreateTexture, [&env] { return std::vector<uint32_t>{256u, 256u, 1u, 1u, kFmtA8R8G8B8, 0u, env.out, 0u}; }); // RT texture
+    s.Host([&env] { ctex = env.U32(env.out); assert(ctex); });
+    s.ComOk(ctex, kGetSurfaceLevel, [&env] { return std::vector<uint32_t>{0u, env.out}; });
+    s.Host([&env] { csurf = env.U32(env.out); assert(csurf); });
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{4u, 4u, kFmtA16B16G16R16F, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { frt = env.U32(env.out); assert(frt); });
+    s.ComOk(dev, kCreateOffscreen, [&env] { return std::vector<uint32_t>{4u, 4u, kFmtA16B16G16R16F, 2u, env.out, 0u}; });
+    s.Host([&env] { fsys = env.U32(env.out); assert(fsys); });
+    // UpdateSurface source: 4 x 4 cyan.
+    s.ComOk(up, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, 0u}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        const uint32_t row[4] = {0xFF00FFFFu, 0xFF00FFFFu, 0xFF00FFFFu, 0xFF00FFFFu};
+        for (uint32_t y = 0; y < 4; ++y) env.e.WriteGuestBytes(bits + y * pitch, row, sizeof(row));
+    });
+    s.ComOk(up, kSurfUnlockRect, {});
+
+    // Quads (strip TL, TR, BL, BR, FVF XYZRHW | DIFFUSE | TEX1), 4 vertices (112 bytes) each.
+    s.Host([&env] {
+        const float k = 30.0f / 256.0f; // 30 texels of the 256 x 256 copy texture (it covers the scene below)
+        auto q = [&env](uint32_t i, float l, float t, float r, float b, float z, uint32_t c, float u1) {
+            const UvVtx v[4] = {{l, t, z, 1, c, 0, 0}, {r, t, z, 1, c, u1, 0}, {l, b, z, 1, c, 0, u1}, {r, b, z, 1, c, u1, u1}};
+            env.e.WriteGuestBytes(quads + i * 112u, v, sizeof(v));
+        };
+        q(0, 100, 100, 130, 130, 0.2f, 0xFF00FF00u, 0); // "tree": green, near
+        q(1, 200, 100, 230, 130, 0.5f, 0xFFFFFFFFu, k); // samples copy 1
+        q(2, 90, 90, 140, 140, 0.9f, 0xFFFF0000u, 0);   // "background": red, far, around and behind the tree
+        q(3, 100, 100, 115, 130, 0.1f, 0xFF0000FFu, 0); // blue in front of the tree's left half
+        q(4, 250, 100, 280, 130, 0.5f, 0xFFFFFFFFu, k); // samples copy 2
+        q(5, 410, 300, 430, 320, 0.5f, 0xFFFFFFFFu, 0); // white, half over the ColorFill
+        q(6, 100, 100, 130, 110, 0.15f, 0xFFFFFF00u, 0); // yellow, between the blue (0.1) and the tree (0.2)
+    });
+    // rect slot n (16 bytes each) = {l, t, r, b}
+    auto set_rect = [&s, &env](uint32_t n, int32_t l, int32_t t, int32_t r, int32_t b) {
+        s.Host([&env, n, l, t, r, b] { const int32_t v[4] = {l, t, r, b}; env.e.WriteGuestBytes(rect + n * 16u, v, 16); });
+    };
+    auto rs = [&s](uint32_t st, uint32_t v) { s.ComOk(dev, kSetRenderState, [st, v] { return std::vector<uint32_t>{st, v}; }); };
+    auto draw = [&s](uint32_t i) { s.ComOk(dev, kDrawUP, [i] { return std::vector<uint32_t>{5u, 2u, quads + i * 112u, 28u}; }); };
+    auto tex = [&s](uint32_t* t) { s.ComOk(dev, kSetTexture, [t] { return std::vector<uint32_t>{0u, t ? *t : 0u}; }); };
+    auto stretch = [&s](const uint32_t* src, int sr, const uint32_t* dst, int dr, uint32_t filter, uint32_t want = kOk) {
+        s.Com(dev, kStretchRect,
+              [src, dst, sr, dr, filter] {
+                  return std::vector<uint32_t>{*src, sr < 0 ? 0u : rect + static_cast<uint32_t>(sr) * 16u, *dst,
+                                               dr < 0 ? 0u : rect + static_cast<uint32_t>(dr) * 16u, filter};
+              },
+              [want](uint32_t hr) {
+                  if (hr != want) std::cerr << "[test_d3d9_bridge] StretchRect hr=0x" << std::hex << hr << ", expected 0x" << want << std::dec << "\n";
+                  assert(hr == want);
+              });
+    };
+    auto expect_hr = [](uint32_t want, const char* what) {
+        return [want, what](uint32_t hr) {
+            if (hr != want) std::cerr << "[test_d3d9_bridge] " << what << " hr=0x" << std::hex << hr << ", expected 0x" << want << std::dec << "\n";
+            assert(hr == want);
+        };
+    };
+
+    s.ComOk(dev, kSetPixelShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(dev, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x144u}; });
+    rs(22, 1);  // CULLMODE NONE
+    rs(137, 0); // LIGHTING off
+    rs(7, 1);   // ZENABLE
+    rs(14, 1);  // ZWRITEENABLE
+    rs(23, 4);  // ZFUNC LESSEQUAL
+    s.ComOk(dev, kBeginScene, {});
+    // The copy texture was a render target before (render-to-texture earlier in the frame, as
+    // games do with their reflection / effect textures): it has a GPU target and a CPU mirror.
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, csurf}; });
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF404040u, FloatBits(1.0f), 0u}; });
+    tex(nullptr);
+    draw(5);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, bb}; });
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 3u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    draw(0);                                // tree
+    set_rect(0, 100, 100, 130, 130);
+    set_rect(1, 0, 0, 30, 30);
+    stretch(&bb, 0, &csurf, 1, 1);          // copy 1: must contain the tree
+    tex(&ctex);
+    draw(1);                                // samples copy 1
+    tex(nullptr);
+    draw(2);                                // background: the depth buffer must still hide it behind the tree
+    draw(3);                                // blue in front of the left half
+    stretch(&bb, 0, &csurf, 1, 1);          // copy 2: left half blue, right half green
+    tex(&ctex);
+    draw(4);                                // samples copy 2
+    tex(nullptr);
+    draw(6);                                // depth test against the blue and the tree, after the copies
+    // ColorFill of the copy texture after draw 4 sampled it: draw 4 keeps copy 2.
+    set_rect(2, 0, 0, 1, 2);
+    set_rect(3, 1, 0, 3, 2); // texel column 2 too: LINEAR at the rect's edge blends with its neighbour (clamp to the texture, not the rect)
+    s.Com(dev, kColorFill, [] { return std::vector<uint32_t>{csurf, rect + 32u, 0xFFFF0000u}; }, expect_hr(kOk, "ColorFill red"));
+    s.Com(dev, kColorFill, [] { return std::vector<uint32_t>{csurf, rect + 48u, 0xFFFFFF00u}; }, expect_hr(kOk, "ColorFill yellow"));
+    set_rect(4, 0, 0, 2, 1);
+    set_rect(5, 300, 200, 340, 220);
+    set_rect(6, 300, 230, 340, 250);
+    stretch(&csurf, 4, &bb, 5, 2);          // 2 -> 40 texels, D3DTEXF_LINEAR
+    stretch(&csurf, 4, &bb, 6, 1);          // 2 -> 40 texels, D3DTEXF_POINT
+    // ColorFill of the back buffer, then a draw over half of it.
+    set_rect(7, 400, 300, 420, 320);
+    s.Com(dev, kColorFill, [] { return std::vector<uint32_t>{bb, rect + 112u, 0xFFFF00FFu}; }, expect_hr(kOk, "ColorFill bb"));
+    draw(5);
+    // UpdateSurface into the render-target texture, then copied to the back buffer.
+    s.Host([&env] { const int32_t pt[2] = {40, 40}; env.e.WriteGuestBytes(rect + 240u, pt, 8); });
+    s.Com(dev, kUpdateSurface, [] { return std::vector<uint32_t>{up, 0u, csurf, rect + 240u}; }, expect_hr(kOk, "UpdateSurface"));
+    set_rect(8, 40, 40, 44, 44);
+    set_rect(9, 500, 100, 504, 104);
+    stretch(&csurf, 8, &bb, 9, 0);
+    s.ComOk(dev, kEndScene, {});
+
+    // Read back the frame.
+    s.ComOk(dev, kGrtd, [] { return std::vector<uint32_t>{bb, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        px.assign(640u * 480u, 0u);
+        for (uint32_t y = 0; y < 480u; ++y) env.e.ReadGuestBytes(bits + y * pitch, &px[y * 640u], 640u * 4u);
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] {
+        auto at = [](uint32_t x, uint32_t y) { return px[y * 640u + x] & 0xFFFFFFu; };
+        bool ok = true;
+        auto want = [&](const char* what, uint32_t x, uint32_t y, uint32_t rgb) {
+            if (!Near(at(x, y), rgb, 2)) {
+                std::cerr << "[test_d3d9_bridge] copy_order " << what << " at (" << x << "," << y << "): 0x" << std::hex << at(x, y)
+                          << ", expected 0x" << rgb << std::dec << "\n";
+                ok = false;
+            }
+        };
+        want("background around the tree", 95, 95, 0xFF0000u);
+        want("tree kept by depth after the copy (no hole)", 122, 115, 0x00FF00u);
+        want("blue in front", 107, 115, 0x0000FFu);
+        want("draw after copy 1 samples the tree (left)", 207, 115, 0x00FF00u);
+        want("draw after copy 1 samples the tree (right)", 222, 115, 0x00FF00u);
+        want("draw after copy 2 samples blue (left)", 257, 115, 0x0000FFu);
+        want("draw after copy 2 samples green (right)", 272, 115, 0x00FF00u);
+        want("ColorFill after draw 4 does not leak into it", 251, 101, 0x0000FFu);
+        want("depth after the copies: blue stays in front of yellow", 107, 105, 0x0000FFu);
+        want("depth after the copies: yellow in front of the tree", 122, 105, 0xFFFF00u);
+        want("POINT stretch left", 319, 240, 0xFF0000u);
+        want("POINT stretch right", 320, 240, 0xFFFF00u);
+        want("LINEAR stretch, far left", 302, 210, 0xFF0000u);
+        want("LINEAR stretch, far right", 337, 210, 0xFFFF00u);
+        const uint32_t g319 = (at(319, 210) >> 8) & 0xFFu, g320 = (at(320, 210) >> 8) & 0xFFu;
+        if (g319 < 100 || g319 > 155 || g320 < 100 || g320 > 155 || g320 <= g319) {
+            std::cerr << "[test_d3d9_bridge] copy_order LINEAR stretch centre: G " << g319 << ", " << g320 << " (expected ~121, ~134)\n";
+            ok = false;
+        }
+        want("ColorFill", 405, 310, 0xFF00FFu);
+        want("draw after ColorFill", 415, 310, 0xFFFFFFu);
+        want("UpdateSurface reached the RT texture", 501, 101, 0x00FFFFu);
+        assert(ok && "GPU surface copies out of order or wrong");
+    });
+
+    // INVALIDCALL cases (D3D9 documentation of each method; DXVK D3D9DeviceEx validates the same).
+    set_rect(10, 600, 0, 700, 10);
+    set_rect(11, 20, 20, 40, 40);
+    set_rect(12, 0, 0, 10, 10);
+    stretch(&bb, 10, &csurf, -1, 1, kInvalidCall);    // source rect outside the surface
+    stretch(&csurf, 12, &csurf, 11, 1, kInvalidCall); // stretching within one surface
+    stretch(&bb, -1, &plain, -1, 1, kInvalidCall);    // off-screen plain destination, source is not one
+    stretch(&bb, 0, &csurf, 1, 3, kInvalidCall);      // D3DTEXF_ANISOTROPIC
+    stretch(&sys, -1, &bb, -1, 1, kInvalidCall);      // SYSTEMMEM source
+    s.Com(dev, kGrtd, [] { return std::vector<uint32_t>{bb, sys_small}; }, expect_hr(kInvalidCall, "GetRenderTargetData size mismatch"));
+    s.Com(dev, kUpdateSurface, [] { return std::vector<uint32_t>{up, 0u, sys, 0u}; }, expect_hr(kInvalidCall, "UpdateSurface to SYSTEMMEM"));
+    s.Com(dev, kColorFill, [] { return std::vector<uint32_t>{sys, 0u, 0u}; }, expect_hr(kInvalidCall, "ColorFill SYSTEMMEM"));
+
+    // Float render target: GetRenderTargetData returns the target's own bytes (A16B16G16R16F).
+    s.Com(dev, kColorFill, [] { return std::vector<uint32_t>{frt, 0u, 0xFF808080u}; }, expect_hr(kOk, "ColorFill float RT"));
+    s.ComOk(dev, kGrtd, [] { return std::vector<uint32_t>{frt, fsys}; });
+    s.ComOk(fsys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(pitch >= 32u);
+        uint16_t h[4] = {};
+        env.e.ReadGuestBytes(bits + 3u * pitch + 3u * 8u, h, 8);
+        // 128 / 255 = 0.50196 -> half 0x3804; alpha 1.0 -> 0x3C00. R, G, B, A in memory order.
+        const bool ok = std::abs(h[0] - 0x3804) <= 1 && std::abs(h[1] - 0x3804) <= 1 && std::abs(h[2] - 0x3804) <= 1 && h[3] == 0x3C00;
+        if (!ok) std::cerr << "[test_d3d9_bridge] float GetRenderTargetData: " << std::hex << h[0] << " " << h[1] << " " << h[2] << " " << h[3] << std::dec << "\n";
+        assert(ok);
+    });
+    s.ComOk(fsys, kSurfUnlockRect, {});
+    s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([] {
+        setenv("MACKY_USE_SOFTRASTER", "1", 1);
+        std::cout << "[test_d3d9_bridge] copy_order: StretchRect / ColorFill / UpdateSurface / GetRenderTargetData in order with the draws OK.\n";
+    });
+}
+
 // ---- The device holds its own reference on bound objects (Sims2EP9: SetTexture(0, tex);
 // tex->Release(); then QI(IID_IDirect3DTexture9) at 0x6beda2 on the still-bound texture).
 void BuildBindRefScript(Script& s, Env& env) {
@@ -3473,6 +3698,7 @@ int main(int argc, char** argv) {
     BuildLote11bScript(script, env);
     if (gpu_ok) BuildLote11bGpuScript(script, env);
     pvvs::Script_(script, env, gpu_ok);
+    if (gpu_ok) BuildCopyGpuScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

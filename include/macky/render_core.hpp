@@ -442,6 +442,23 @@ public:
     // argb is converted to the target's format.
     bool WriteRenderTarget(uint64_t handle, const uint32_t* argb, const float* depth, uint64_t depth_stencil = 0);
 
+    // ---- Surface copies on the GPU (IDirect3DDevice9::StretchRect / UpdateSurface /
+    // GetRenderTargetData), recorded in order with the draws: a copy sees every draw recorded
+    // before it, draws recorded after it see the copy. No GPU wait.
+    // Copies `src_rect` of `src` (a render target, or a 2D texture from CreateTexture) into
+    // `dst_rect` of render target `dst`. Rects are {left, top, right, bottom}, non-empty and inside
+    // each surface. Same size and same pixel format: a plain copy; otherwise (stretch, format
+    // conversion, src == dst) a draw sampling with `filter` D3DTEXF_LINEAR (2) or nearest
+    // (D3DTEXF_NONE 0 / POINT 1). Colour only: depth-stencil is never touched. False = not done.
+    bool StretchRenderTarget(uint64_t src, const int32_t* src_rect, uint64_t dst, const int32_t* dst_rect, uint32_t filter);
+    // GetRenderTargetData without waiting: records a copy of the whole target into a staging
+    // buffer and submits it. Returns a ticket (0 = failed) for EndReadback / CancelReadback.
+    uint64_t BeginReadback(uint64_t handle);
+    // Waits until the copy is done and copies `bytes` (rows packed, width * TargetBytesPerPixel:
+    // the target's own bytes, floats unconverted) out. The ticket is consumed.
+    bool EndReadback(uint64_t ticket, void* out, size_t bytes);
+    void CancelReadback(uint64_t ticket);
+
     // ---- Queries (IDirect3DQuery9). Occlusion: samples that pass the depth / stencil test
     // between BeginQuery and EndQuery, counted by Metal (MTLVisibilityResultModeCounting); clears
     // are not counted. One occlusion query counts at a time (a BeginQuery ends the active one).

@@ -135,6 +135,10 @@ struct Res {
     uint64_t vram_bytes = 0; // charged against Bridge::kVramBudget (D3DPOOL_DEFAULT)
     uint32_t dbg_locks = 0, dbg_updates = 0; // capture diagnostics: how the contents arrived
     uint64_t gen = 1; // bumped whenever `host` changes: GPU copies re-upload when stale
+    // GetRenderTargetData into this (SYSTEMMEM) resource, still on the GPU: MetalBackend
+    // readback ticket for subresource readback_sub, collected when the game reads it.
+    uint64_t readback = 0;
+    uint32_t readback_sub = 0;
     // Vertex / index buffers (LockBuffer / UnlockBuffer). While locked: the byte range the game
     // holds (union of nested locks), whether every lock was D3DLOCK_READONLY, and the
     // DISCARD / NOOVERWRITE hint. Since the GPU copy was last brought up to date: the range
@@ -442,6 +446,7 @@ struct Bridge {
         targets.erase(obj);
         sw_vs.erase(obj);
         if (!gpu) return;
+        if (Res* r = Find(obj); r && r->readback) { gpu->CancelReadback(r->readback); r->readback = 0; }
         if (auto it = gpu_textures.find(obj); it != gpu_textures.end()) { gpu->DestroyTexture2D(it->second.handle); gpu_textures.erase(it); }
         if (auto it = gpu_buffers.find(obj); it != gpu_buffers.end()) { gpu->DestroyBuffer(it->second.handle); gpu_buffers.erase(it); }
         if (auto it = gpu_targets.find(obj); it != gpu_targets.end()) { gpu->DestroyRenderTarget(it->second.handle); gpu_targets.erase(it); }
@@ -866,9 +871,12 @@ struct SubRef {
 SubRef SurfaceSub(Bridge& b, uint32_t surface);
 std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s);
 void SubCommit(Bridge& b, const SubRef& s);
+void ResolveReadback(Bridge& b, Res& r, uint32_t sub);
+softraster::Target& TargetFor(Bridge& b, uint32_t surface);
 
 uint32_t LockRectAt(X86HybridExecutor& e, Bridge& b, Res& r, uint32_t sub, uint32_t locked_va, uint32_t rect_va, uint32_t flags) {
     if (!locked_va) return kInvalidCall;
+    ResolveReadback(b, r, sub); // a GetRenderTargetData into it: the bytes arrive now
     static int trace_locks = std::getenv("MACKY_TRACE_UNLOCK") ? std::atoi(std::getenv("MACKY_TRACE_UNLOCK")) : 0;
     if (trace_locks > 0 && r.kind == Kind::Texture) {
         --trace_locks;
@@ -938,7 +946,9 @@ void BuildSurfaceVtable(const std::shared_ptr<Bridge>& b) {
     s[13] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) {
         Res* r = b->Find(a[0]);
         if (!r) return kInvalidCall;
-        if (b->targets.count(a[0])) SubHost(*b, SurfaceSub(*b, a[0])); // render target: lock sees the rendered pixels
+        // Render target: the lock sees the rendered pixels. A GPU target may have no CPU mirror yet
+        // (GPU copies and GetRenderTargetData no longer create one).
+        if (b->targets.count(a[0]) || b->gpu_targets.count(a[0])) SubHost(*b, SurfaceSub(*b, a[0]));
         if (r->container) {
             Res* t = b->Find(r->container);
             if (!t) return kInvalidCall;
@@ -955,7 +965,8 @@ void BuildSurfaceVtable(const std::shared_ptr<Bridge>& b) {
         } else {
             b->UnlockSub(*r, 0);
         }
-        if (b->targets.count(a[0])) { // render target: later draws start from what the game wrote
+        if (b->targets.count(a[0]) || b->gpu_targets.count(a[0])) { // render target: later draws start from what the game wrote
+            TargetFor(*b, a[0]); // the CPU mirror SubCommit hands the bytes to the GPU through
             const SubRef sr = SurfaceSub(*b, a[0]);
             if (sr.owner && sr.sub < sr.owner->host.size()) SubCommit(*b, sr);
         }
@@ -1726,6 +1737,7 @@ void MarkCpuWrite(Bridge& b, uint32_t surface);
 // render target (when the surface was rendered to by the capture rasterizer or the GPU).
 std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s) {
     if (s.surface) SyncToCpu(b, s.surface);
+    ResolveReadback(b, *s.owner, s.sub);
     Res& r = *s.owner;
     ++r.gen; // callers write through the returned reference
     if (s.sub >= r.host.size()) { r.host.resize(s.sub + 1u); r.mem.resize(std::max<size_t>(r.mem.size(), s.sub + 1u), 0u); }
@@ -1747,8 +1759,87 @@ void SubCommit(Bridge& b, const SubRef& s) {
     auto t = b.targets.find(s.surface);
     if (t != b.targets.end() && (s.format == 21u || s.format == 22u) && t->second.color.size() * 4u == h.size()) {
         std::memcpy(t->second.color.data(), h.data(), h.size());
+        // A colour write (Unlock, a CPU copy): the mirror's depth stays what it was. Marking it
+        // newer made the next SyncToGpu upload that stale depth snapshot into the bound
+        // depth-stencil, so draws behind an object drawn after the snapshot showed through it
+        // (Lote B copy_order test: yellow at z 0.15 over blue at z 0.1, Metal 3 and Metal 4).
+        auto g = b.gpu_targets.find(s.surface);
+        const bool depth_was_newer = g != b.gpu_targets.end() && g->second.cpu_depth;
         MarkCpuWrite(b, s.surface);
+        if (g != b.gpu_targets.end()) g->second.cpu_depth = depth_was_newer;
     }
+}
+
+// GetRenderTargetData recorded on the GPU into subresource `sub` of `r`: wait for it and take
+// the bytes (the target's own bytes, packed rows = the SYSTEMMEM surface's layout).
+void ResolveReadback(Bridge& b, Res& r, uint32_t sub) {
+    if (!r.readback || r.readback_sub != sub || !b.gpu) return;
+    const uint64_t ticket = r.readback;
+    r.readback = 0;
+    if (sub >= r.host.size()) { r.host.resize(sub + 1u); r.mem.resize(std::max<size_t>(r.mem.size(), sub + 1u), 0u); }
+    auto& h = r.host[sub];
+    h.resize(b.SubresourceBytes(r, sub));
+    if (!b.gpu->EndReadback(ticket, h.data(), h.size()))
+        std::fprintf(stderr, "[x86 D3D9] GetRenderTargetData: GPU readback of %zu bytes failed\n", h.size());
+    ++r.gen;
+}
+
+// ---- D3D9 rules of the copy methods (IDirect3DDevice9::StretchRect / ColorFill / UpdateSurface /
+// UpdateTexture / GetRenderTargetData, MSDN; DXVK D3D9DeviceEx validates the same cases).
+
+constexpr uint32_t kPoolDefault = 0u, kPoolSystemMem = 2u;
+constexpr uint32_t kUsageRenderTarget = 1u, kUsageDepthStencil = 2u;
+
+bool IsDepthFormat(uint32_t f) {
+    switch (f) {
+        case 70u: case 71u: case 73u: case 75u: case 77u: case 79u: case 80u: case 82u: case 83u: return true; // D3DFMT_D*
+        default: return false;
+    }
+}
+
+// Rect {left, top, right, bottom} within a w x h surface (empty allowed).
+bool RectWithin(const int32_t r[4], uint32_t w, uint32_t h) {
+    return r[0] >= 0 && r[1] >= 0 && r[2] >= r[0] && r[3] >= r[1] && r[2] <= static_cast<int32_t>(w) && r[3] <= static_cast<int32_t>(h);
+}
+
+// Format of a surface as the copy rules compare it (the implicit back buffer may carry 0).
+uint32_t CopyFormat(const SubRef& s) { return s.format ? s.format : 22u; }
+
+bool GpuOwnsTarget(const Bridge& b, uint32_t rt);
+Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface);
+bool GpuTargetFormat(uint32_t d3dfmt, GpuTextureFormat& out);
+
+// StretchRect / UpdateSurface / UpdateTexture on the GPU into render target surface `dst` (a
+// render target or render-target texture level the GPU draws), in order with the draws (no
+// wait). The source is a GPU-drawn render target, else its CPU bytes (A8R8G8B8 / X8R8G8B8)
+// through a transient texture. False: not expressible here, the caller copies on the CPU.
+bool GpuSurfaceCopy(Bridge& b, const SubRef& src, const int32_t sr[4], const SubRef& dst, const int32_t dr[4], uint32_t filter) {
+    const Res* dres = dst.surface ? b.Find(dst.surface) : nullptr;
+    GpuTextureFormat fmt = GpuTextureFormat::BGRA8;
+    if (!b.gpu || !dres || !(dres->usage & kUsageRenderTarget) || !GpuOwnsTarget(b, dst.surface) || !GpuTargetFormat(CopyFormat(dst), fmt))
+        return false;
+    const Res* sres = src.surface ? b.Find(src.surface) : nullptr;
+    const bool src_gpu = sres && (sres->usage & kUsageRenderTarget) && GpuOwnsTarget(b, src.surface) && GpuTargetFormat(CopyFormat(src), fmt);
+    uint64_t sh = 0, temp = 0;
+    if (src_gpu) {
+        const Bridge::GpuTarget* gs = SyncToGpu(b, src.surface);
+        if (!gs) return false;
+        sh = gs->handle; // copied: SyncToGpu(dst) below may grow gpu_targets
+    } else {
+        const uint32_t f = CopyFormat(src);
+        if (f != 21u && f != 22u) return false;
+        const std::vector<uint8_t>& bytes = SubHost(b, src);
+        if (bytes.size() < static_cast<size_t>(src.width) * src.height * 4u) return false;
+        temp = b.gpu->CreateTexture(src.width, src.height, f == 21u ? GpuTextureFormat::BGRA8 : GpuTextureFormat::BGRX8);
+        if (!temp) return false;
+        b.gpu->UploadTexture(temp, bytes.data(), src.width * 4u);
+        sh = temp;
+    }
+    Bridge::GpuTarget* gd = SyncToGpu(b, dst.surface);
+    const bool ok = gd && b.gpu->StretchRenderTarget(sh, sr, gd->handle, dr, filter);
+    if (ok) gd->gpu_newer = true;
+    if (temp) b.gpu->DestroyTexture2D(temp); // kept alive by the GPU until the copy ran
+    return ok;
 }
 
 // Copies a w x h pixel rectangle between two subresources of the same format (block-aware).
@@ -3659,28 +3750,48 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     }
     s[30] = Method(5, [b](X86HybridExecutor& e, const uint32_t* a) { // UpdateSurface(src, srcRect, dst, dstPoint)
         const SubRef src = SurfaceSub(*b, a[1]), dst = SurfaceSub(*b, a[3]);
-        if (!src.owner || !dst.owner) return kInvalidCall;
+        const Res* sres = b->Find(a[1]);
+        const Res* dres = b->Find(a[3]);
+        if (!src.owner || !dst.owner || !sres || !dres || a[1] == a[3]) return kInvalidCall;
+        // "pSourceSurface ... D3DPOOL_SYSTEMMEM", "pDestinationSurface ... D3DPOOL_DEFAULT", same
+        // format, no multisampling, no depth-stencil format, rects inside both surfaces (MSDN).
+        if (sres->pool != kPoolSystemMem || dres->pool != kPoolDefault || CopyFormat(src) != CopyFormat(dst) || sres->multisample ||
+            dres->multisample || IsDepthFormat(CopyFormat(src)))
+            return kInvalidCall;
         int32_t r[4] = {0, 0, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height)};
         ReadRect(e, a[2], r);
         int32_t pt[2] = {0, 0};
         if (a[4]) e.ReadGuestBytes(a[4], pt, 8);
-        CopyRect(*b, src, r[0], r[1], dst, pt[0], pt[1], r[2] - r[0], r[3] - r[1]);
+        const int32_t dr[4] = {pt[0], pt[1], pt[0] + (r[2] - r[0]), pt[1] + (r[3] - r[1])};
+        if (!RectWithin(r, src.width, src.height) || !RectWithin(dr, dst.width, dst.height)) return kInvalidCall;
+        if (r[2] == r[0] || r[3] == r[1]) return kOk;
+        // A render-target texture level the GPU draws: copied on the GPU (no wait for its pixels).
+        if (!GpuSurfaceCopy(*b, src, r, dst, dr, 0u)) CopyRect(*b, src, r[0], r[1], dst, pt[0], pt[1], r[2] - r[0], r[3] - r[1]);
         ++dst.owner->dbg_updates;
         return kOk;
     });
     s[31] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // UpdateTexture(src, dst): matching levels
         Res* src = b->Find(a[1]);
         Res* dst = b->Find(a[2]);
-        if (!src || !dst || src->format != dst->format) return kInvalidCall;
+        if (!src || !dst || src->format != dst->format || src->kind != dst->kind) return kInvalidCall;
+        // SYSTEMMEM -> DEFAULT; an AUTOGENMIPMAP source needs an AUTOGENMIPMAP destination (MSDN).
+        if (src->pool != kPoolSystemMem || dst->pool != kPoolDefault) return kInvalidCall;
+        if ((src->usage & kUsageAutoGenMipmap) && !(dst->usage & kUsageAutoGenMipmap)) return kInvalidCall;
         const uint32_t faces = (dst->kind == Kind::CubeTexture) ? 6u : 1u;
         const uint32_t sl = std::max(1u, src->levels), dl = std::max(1u, dst->levels);
         uint32_t skip = 0; // src level whose size equals dst level 0
         while (skip < sl && LevelDim(src->width, skip) > dst->width) ++skip;
+        // "If the source texture has fewer levels than the destination, the method fails."
+        if (skip >= sl || LevelDim(src->width, skip) != dst->width || LevelDim(src->height, skip) != dst->height || sl - skip < dl)
+            return kInvalidCall;
         for (uint32_t f = 0; f < faces; ++f) {
             for (uint32_t l = 0; l < dl && skip + l < sl; ++l) {
                 SubRef s1{src, f * sl + skip + l, LevelDim(src->width, skip + l), LevelDim(src->height, skip + l), src->format, 0};
                 SubRef d1{dst, f * dl + l, LevelDim(dst->width, l), LevelDim(dst->height, l), dst->format, 0};
                 if (dst->kind == Kind::Texture && l < dst->children.size()) d1.surface = dst->children[l];
+                // A render-target level the GPU draws: copied on the GPU, in order with the draws.
+                const int32_t whole[4] = {0, 0, static_cast<int32_t>(d1.width), static_cast<int32_t>(d1.height)};
+                if (GpuSurfaceCopy(*b, s1, whole, d1, whole, 0u)) { ++dst->dbg_updates; continue; }
                 const std::vector<uint8_t>& sh = SubHost(*b, s1);
                 std::vector<uint8_t>& dh = SubHost(*b, d1);
                 if (sh.size() == dh.size()) { dh = sh; SubCommit(*b, d1); ++dst->dbg_updates; }
@@ -3690,7 +3801,28 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[32] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetRenderTargetData(rt, dst)
         const SubRef src = SurfaceSub(*b, a[1]), dst = SurfaceSub(*b, a[2]);
-        if (!src.owner || !dst.owner) return kInvalidCall;
+        const Res* sres = b->Find(a[1]);
+        const Res* dres = b->Find(a[2]);
+        if (!src.owner || !dst.owner || !sres || !dres) return kInvalidCall;
+        // Source: a render target (or render-target texture level) in DEFAULT; destination: a
+        // SYSTEMMEM surface of the same size and format; no multisampled source (MSDN).
+        if (!(sres->usage & kUsageRenderTarget) || sres->pool != kPoolDefault || dres->pool != kPoolSystemMem || sres->multisample ||
+            src.width != dst.width || src.height != dst.height || CopyFormat(src) != CopyFormat(dst))
+            return kInvalidCall;
+        // GPU-drawn target: a GPU copy into staging, submitted now; the CPU waits only when the
+        // game reads the destination (Lock / a copy from it: ResolveReadback). The bytes are the
+        // target's own (float formats unconverted).
+        GpuTextureFormat fmt = GpuTextureFormat::BGRA8;
+        if (b->gpu && GpuOwnsTarget(*b, a[1]) && GpuTargetFormat(CopyFormat(src), fmt)) {
+            if (const Bridge::GpuTarget* g = SyncToGpu(*b, a[1])) {
+                if (const uint64_t ticket = b->gpu->BeginReadback(g->handle)) {
+                    if (dst.owner->readback) b->gpu->CancelReadback(dst.owner->readback);
+                    dst.owner->readback = ticket;
+                    dst.owner->readback_sub = dst.sub;
+                    return kOk;
+                }
+            }
+        }
         CopyRect(*b, src, 0, 0, dst, 0, 0, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height));
         return kOk;
     });
@@ -3700,20 +3832,52 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[34] = Method(6, [b](X86HybridExecutor& e, const uint32_t* a) { // StretchRect(src, srcRect, dst, dstRect, Filter)
         const SubRef src = SurfaceSub(*b, a[1]), dst = SurfaceSub(*b, a[3]);
-        if (!src.owner || !dst.owner) return kInvalidCall;
+        const Res* sres = b->Find(a[1]);
+        const Res* dres = b->Find(a[3]);
+        if (!src.owner || !dst.owner || !sres || !dres) return kInvalidCall;
+        // IDirect3DDevice9::StretchRect (MSDN): both surfaces in D3DPOOL_DEFAULT; Filter NONE,
+        // POINT or LINEAR; rects inside the surfaces (DXVK: out of bounds = INVALIDCALL, an empty
+        // rect = D3D_OK and nothing done).
+        if (sres->pool != kPoolDefault || dres->pool != kPoolDefault || a[5] > 2u) return kInvalidCall;
         int32_t sr[4] = {0, 0, static_cast<int32_t>(src.width), static_cast<int32_t>(src.height)};
         int32_t dr[4] = {0, 0, static_cast<int32_t>(dst.width), static_cast<int32_t>(dst.height)};
         ReadRect(e, a[2], sr);
         ReadRect(e, a[4], dr);
+        if (!RectWithin(sr, src.width, src.height) || !RectWithin(dr, dst.width, dst.height)) return kInvalidCall;
         const int32_t sw = sr[2] - sr[0], sh = sr[3] - sr[1], dw = dr[2] - dr[0], dh = dr[3] - dr[1];
-        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return kOk;
-        if (sw == dw && sh == dh && src.format == dst.format) {
+        if (sw == 0 || sh == 0 || dw == 0 || dh == 0) return kOk;
+        const bool stretch = sw != dw || sh != dh;
+        const uint32_t sf = CopyFormat(src), df = CopyFormat(dst);
+        // Depth-stencil: plain depth-stencil surfaces only, whole surface, no conversion or stretch.
+        const bool sds = (sres->usage & kUsageDepthStencil) || IsDepthFormat(sf), dds = (dres->usage & kUsageDepthStencil) || IsDepthFormat(df);
+        if (sds || dds) {
+            const bool whole = sw == static_cast<int32_t>(src.width) && sh == static_cast<int32_t>(src.height) && dw == static_cast<int32_t>(dst.width) &&
+                               dh == static_cast<int32_t>(dst.height);
+            if (!sds || !dds || sf != df || stretch || !whole || sres->container || dres->container || a[1] == a[3]) return kInvalidCall;
+            static bool logged = false; // open: depth-stencil surfaces have no CPU / GPU copy here yet
+            if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] StretchRect between depth-stencil surfaces: not copied (open)\n"); }
+            return kOk;
+        }
+        // Destination: a render target, a render-target texture level, or (no stretching, from an
+        // off-screen plain source) an off-screen plain surface. A plain texture level never.
+        const bool src_plain = !sres->container && !(sres->usage & kUsageRenderTarget);
+        const bool dst_rt = (dres->usage & kUsageRenderTarget) != 0, dst_plain = !dres->container && !dst_rt;
+        if (dres->container && !dst_rt) return kInvalidCall;
+        if (dst_plain && (!src_plain || stretch)) return kInvalidCall;
+        // "Stretching is not supported between source and destination rectangles on the same
+        // surface"; no stretching of compressed surfaces.
+        if (stretch && (a[1] == a[3] || GetFormatInfo(sf).block_dim > 1 || GetFormatInfo(df).block_dim > 1)) return kInvalidCall;
+        // Format conversion: what CheckDeviceFormatConversion answers (same format, or between
+        // A8R8G8B8 and X8R8G8B8; x86_shims_dx.cpp D3d9FormatConversion).
+        if (sf != df && !((sf == 21u || sf == 22u) && (df == 21u || df == 22u))) return kInvalidCall;
+        // GPU-drawn destination: a blit or a filtered draw, in order with the frame's draws.
+        if (GpuSurfaceCopy(*b, src, sr, dst, dr, a[5])) return kOk;
+        // CPU (reference rasterizer frames, CPU-only surfaces).
+        if (!stretch && sf == df) {
             CopyRect(*b, src, sr[0], sr[1], dst, dr[0], dr[1], sw, sh);
             return kOk;
         }
-        // Scaling: nearest, 32-bit formats only.
-        const bool c32 = (src.format == 21u || src.format == 22u) && (dst.format == 21u || dst.format == 22u);
-        if (!c32) return kOk;
+        // Scaling / A8R8G8B8 <-> X8R8G8B8 on the CPU: nearest, 32-bit formats (open: LINEAR here).
         const std::vector<uint8_t> sp = SubHost(*b, src);
         std::vector<uint8_t>& dp = SubHost(*b, dst);
         for (int32_t y = 0; y < dh; ++y) {
@@ -3728,14 +3892,48 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     });
     s[35] = Method(4, [b](X86HybridExecutor& e, const uint32_t* a) { // ColorFill(surface, rect, color)
         const SubRef dst = SurfaceSub(*b, a[1]);
-        if (!dst.owner || (dst.format != 21u && dst.format != 22u)) return kOk;
+        const Res* dres = b->Find(a[1]);
+        if (!dst.owner || !dres) return kInvalidCall;
+        // "a render target, a render-target texture surface, or an off-screen plain surface with
+        // a pool type of D3DPOOL_DEFAULT" (MSDN).
+        const bool rt = (dres->usage & kUsageRenderTarget) != 0;
+        if (dres->pool != kPoolDefault || (dres->usage & kUsageDepthStencil) || IsDepthFormat(CopyFormat(dst)) || (dres->container && !rt))
+            return kInvalidCall;
         int32_t r[4] = {0, 0, static_cast<int32_t>(dst.width), static_cast<int32_t>(dst.height)};
         ReadRect(e, a[2], r);
+        r[0] = std::max(0, r[0]); r[1] = std::max(0, r[1]);
+        r[2] = std::min<int32_t>(r[2], static_cast<int32_t>(dst.width)); r[3] = std::min<int32_t>(r[3], static_cast<int32_t>(dst.height));
+        if (r[2] <= r[0] || r[3] <= r[1]) return kOk;
+        // GPU-drawn target: a colour-only clear of the rect (any target format; the D3DCOLOR is
+        // converted like Clear's), in order with the draws, no readback.
+        GpuTextureFormat fmt = GpuTextureFormat::BGRA8;
+        if (rt && b->gpu && GpuOwnsTarget(*b, a[1]) && GpuTargetFormat(CopyFormat(dst), fmt)) {
+            Bridge::GpuTarget* g = GpuTargetFor(*b, a[1]);
+            const bool whole = r[0] == 0 && r[1] == 0 && r[2] == static_cast<int32_t>(dst.width) && r[3] == static_cast<int32_t>(dst.height);
+            if (g && whole && !g->cpu_depth) g->cpu_newer = false; // every colour pixel is replaced: no upload first
+            g = SyncToGpu(*b, a[1]);
+            if (g) {
+                b->gpu->ClearRenderTarget(g->handle, 1u, a[3], 1.0f, r, 1u, 0u, 0u);
+                g->gpu_newer = true;
+                return kOk;
+            }
+        }
+        const uint32_t f = CopyFormat(dst);
+        uint32_t bpp = 4u, v = a[3];
+        const uint32_t c = a[3], cr = (c >> 16) & 0xFFu, cg = (c >> 8) & 0xFFu, cb = c & 0xFFu;
+        if (f == 23u) { bpp = 2u; v = ((cr >> 3) << 11) | ((cg >> 2) << 5) | (cb >> 3); }                              // R5G6B5
+        else if (f == 24u || f == 25u) { bpp = 2u; v = ((c >> 31) << 15) | ((cr >> 3) << 10) | ((cg >> 3) << 5) | (cb >> 3); } // X1R5G5B5 / A1R5G5B5
+        else if (f != 21u && f != 22u) {
+            static bool logged = false;
+            if (!logged) { logged = true; std::fprintf(stderr, "[x86 D3D9] ColorFill: format %u on the CPU not converted (open)\n", f); }
+            return kOk;
+        }
         std::vector<uint8_t>& dp = SubHost(*b, dst);
-        for (int32_t y = std::max(0, r[1]); y < std::min<int32_t>(r[3], static_cast<int32_t>(dst.height)); ++y)
-            for (int32_t x = std::max(0, r[0]); x < std::min<int32_t>(r[2], static_cast<int32_t>(dst.width)); ++x) {
-                const size_t o = (static_cast<size_t>(y) * dst.width + x) * 4u;
-                if (o + 4 <= dp.size()) std::memcpy(dp.data() + o, &a[3], 4);
+        const size_t pitch = static_cast<size_t>(dst.width) * bpp;
+        for (int32_t y = r[1]; y < r[3]; ++y)
+            for (int32_t x = r[0]; x < r[2]; ++x) {
+                const size_t o = static_cast<size_t>(y) * pitch + static_cast<size_t>(x) * bpp;
+                if (o + bpp <= dp.size()) std::memcpy(dp.data() + o, &v, bpp);
             }
         SubCommit(*b, dst);
         return kOk;

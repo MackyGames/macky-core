@@ -477,6 +477,22 @@ struct MetalBackend::Impl {
     uint64_t off_targets[kGpuMaxRenderTargets] = {}; // colour attachments of the open pass
     uint64_t off_ds = 0;
 
+    // ---- Surface copies (StretchRenderTarget / BeginReadback). Stretch pipelines by colour
+    // format (MTLPixelFormat), built from kStretchMsl on first use; nearest / linear samplers.
+    id<MTLFunction> stretch_vs = nil, stretch_fs = nil;
+    bool stretch_tried = false;
+    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> stretch_pipelines;
+    id<MTLSamplerState> stretch_samplers[2] = {nil, nil};
+    // Readbacks recorded but not collected: the staging buffer, the command buffer serial that
+    // fills it (Metal 4 timeline) and, on Metal 3, that command buffer itself.
+    struct Readback {
+        id<MTLBuffer> buf = nil;
+        size_t bytes = 0;
+        uint64_t serial = 0;
+        id<MTLCommandBuffer> cb3 = nil;
+    };
+    std::unordered_map<uint64_t, Readback> readbacks;
+
     // ---- Queries. Occlusion counts with the pass's visibility result buffer: one block per
     // command buffer (attached to every pass once an occlusion query exists), one 8-byte slot per
     // (query, pass) it counted in. When the command buffer completes, its slots are added to their
@@ -3700,6 +3716,244 @@ bool MetalBackend::WriteRenderTarget(uint64_t handle, const uint32_t* argb, cons
         m.MarkUse(handle);
     }
     return true;
+}
+
+// ---- Surface copies on the GPU (IDirect3DDevice9::StretchRect / UpdateSurface / GetRenderTargetData)
+//
+// Recorded on the same command stream as the draws: a copy sees every draw recorded before it and
+// the draws recorded after it see the copy (Metal 3: hazard tracking between encoders; Metal 4:
+// the queue barrier every encoder opens with, M4CopyEncoder / M4RenderEncoder). Nothing waits
+// for the GPU except EndReadback, when the game reads the bytes.
+
+namespace {
+
+// Stretch blit: a triangle covering the viewport (= destination rect); uv walks the source
+// rect (u0, v0, u1, v1, normalized), sampled with the D3DTEXF_POINT / LINEAR sampler the host
+// picks. Compiled from source once, on the first StretchRect that cannot be a plain copy.
+constexpr const char* kStretchMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct StretchVaryings { float4 position [[position]]; float2 uv; };
+struct StretchUniforms { float4 uv_rect; };
+vertex StretchVaryings macky_stretch_vertex(uint vid [[vertex_id]], constant StretchUniforms& u [[buffer(0)]]) {
+    const float2 t = float2((vid == 1) ? 2.0f : 0.0f, (vid == 2) ? 2.0f : 0.0f);
+    StretchVaryings o;
+    o.position = float4(t.x * 2.0f - 1.0f, 1.0f - t.y * 2.0f, 0.0f, 1.0f);
+    o.uv = u.uv_rect.xy + (u.uv_rect.zw - u.uv_rect.xy) * t;
+    return o;
+}
+fragment float4 macky_stretch_fragment(StretchVaryings in [[stage_in]], texture2d<float> src [[texture(0)]],
+                                       sampler smp [[sampler(0)]]) {
+    return src.sample(smp, in.uv);
+}
+)MSL";
+
+struct StretchUniformsCpu { float uv_rect[4]; };
+
+bool RectInside(const int32_t* r, uint32_t w, uint32_t h) {
+    return r[0] >= 0 && r[1] >= 0 && r[2] > r[0] && r[3] > r[1] && r[2] <= static_cast<int32_t>(w) && r[3] <= static_cast<int32_t>(h);
+}
+
+} // namespace
+
+bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, uint64_t dst, const int32_t* dst_rect, uint32_t filter) {
+    if (!impl_ || !impl_->device || !src_rect || !dst_rect) return false;
+    Impl& m = *impl_;
+    auto dit = m.targets.find(dst);
+    auto sit = m.textures.find(src);
+    if (dit == m.targets.end() || sit == m.textures.end()) return false;
+    auto srt = m.targets.find(src);
+    // Source: a render target (its colour texture) or a sampled 2D texture (one level is enough).
+    id<MTLTexture> src_tex = srt != m.targets.end() ? srt->second.color : sit->second;
+    if (src_tex.textureType != MTLTextureType2D) return false;
+    const uint32_t sw = static_cast<uint32_t>(src_tex.width), sh = static_cast<uint32_t>(src_tex.height);
+    if (!RectInside(src_rect, sw, sh) || !RectInside(dst_rect, dit->second.width, dit->second.height)) return false;
+    const int32_t cw = src_rect[2] - src_rect[0], ch = src_rect[3] - src_rect[1];
+    const bool same_size = cw == dst_rect[2] - dst_rect[0] && ch == dst_rect[3] - dst_rect[1];
+    @autoreleasepool {
+        // Pending load-action clears are real contents for a copy: apply them first.
+        if (srt != m.targets.end()) m.ResolvePending(src);
+        m.ResolvePending(dst);
+        GpuRenderTarget& d = m.targets[dst];
+        // Same size and same pixel format: a plain copy (no filtering, as D3D9 does at 1:1).
+        // Within one texture the regions may overlap: that goes through the draw below via a copy.
+        if (same_size && src_tex.pixelFormat == d.color.pixelFormat && src_tex != d.color) {
+            const MTLOrigin so = MTLOriginMake(static_cast<NSUInteger>(src_rect[0]), static_cast<NSUInteger>(src_rect[1]), 0);
+            const MTLOrigin dor = MTLOriginMake(static_cast<NSUInteger>(dst_rect[0]), static_cast<NSUInteger>(dst_rect[1]), 0);
+            const MTLSize size = MTLSizeMake(static_cast<NSUInteger>(cw), static_cast<NSUInteger>(ch), 1);
+            MACKY_IF_M4(m) {
+                id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+                [copy copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:size toTexture:d.color
+                     destinationSlice:0 destinationLevel:0 destinationOrigin:dor];
+                [copy endEncoding];
+            }
+            if (!m.use_metal4) {
+                id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+                [blit copyFromTexture:src_tex sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:size toTexture:d.color
+                     destinationSlice:0 destinationLevel:0 destinationOrigin:dor];
+                [blit endEncoding];
+            }
+            m.MarkUse(src);
+            m.MarkUse(dst);
+            return true;
+        }
+        // Stretch, format conversion, or source == destination: a draw into the destination rect.
+        if (!m.stretch_tried) {
+            m.stretch_tried = true;
+            NSError* error = nil;
+            id<MTLLibrary> lib = [m.device newLibraryWithSource:[NSString stringWithUTF8String:kStretchMsl]
+                                                        options:NewMslCompileOptions()
+                                                          error:&error];
+            m.stretch_vs = [lib newFunctionWithName:@"macky_stretch_vertex"];
+            m.stretch_fs = [lib newFunctionWithName:@"macky_stretch_fragment"];
+            if (!m.stretch_vs || !m.stretch_fs)
+                std::cerr << "[macky-core] StretchRect pipeline: " << (error ? error.localizedDescription.UTF8String : "no functions") << "\n";
+            MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+            if (m.use_metal4) sd.supportArgumentBuffers = YES; // bound through MTL4ArgumentTable
+            sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+            m.stretch_samplers[0] = [m.device newSamplerStateWithDescriptor:sd];
+            sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+            m.stretch_samplers[1] = [m.device newSamplerStateWithDescriptor:sd];
+        }
+        if (!m.stretch_vs || !m.stretch_fs) return false;
+        const uint32_t pkey = static_cast<uint32_t>(d.color.pixelFormat);
+        id<MTLRenderPipelineState> pipeline = nil;
+        if (auto pit = m.stretch_pipelines.find(pkey); pit != m.stretch_pipelines.end()) {
+            pipeline = pit->second;
+        } else {
+            MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+            pd.vertexFunction = m.stretch_vs;
+            pd.fragmentFunction = m.stretch_fs;
+            pd.colorAttachments[0].pixelFormat = d.color.pixelFormat;
+            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; // passes carry the target's depth-stencil
+            pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            NSError* error = nil;
+            pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+            if (!pipeline) std::cerr << "[macky-core] StretchRect pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+            m.stretch_pipelines[pkey] = pipeline;
+        }
+        if (!pipeline) return false;
+        // Source == destination (D3D9 forbids stretching within one surface; a same-size copy
+        // with overlapping rects lands here): sample a snapshot of the source rect.
+        id<MTLTexture> sample = sit->second;
+        float uv[4] = {static_cast<float>(src_rect[0]) / sw, static_cast<float>(src_rect[1]) / sh, static_cast<float>(src_rect[2]) / sw,
+                       static_cast<float>(src_rect[3]) / sh};
+        if (src_tex == d.color) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:d.color.pixelFormat
+                                                                                          width:static_cast<NSUInteger>(cw)
+                                                                                         height:static_cast<NSUInteger>(ch)
+                                                                                      mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> snap = [m.device newTextureWithDescriptor:td];
+            if (!snap) return false;
+            m.Track(snap);
+            const MTLOrigin so = MTLOriginMake(static_cast<NSUInteger>(src_rect[0]), static_cast<NSUInteger>(src_rect[1]), 0);
+            const MTLSize size = MTLSizeMake(static_cast<NSUInteger>(cw), static_cast<NSUInteger>(ch), 1);
+            MACKY_IF_M4(m) {
+                id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+                [copy copyFromTexture:d.color sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:size toTexture:snap
+                     destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [copy endEncoding];
+            }
+            if (!m.use_metal4) {
+                id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+                [blit copyFromTexture:d.color sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:size toTexture:snap
+                     destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+            }
+            m.Retire(snap);
+            sample = snap;
+            uv[0] = 0.0f; uv[1] = 0.0f; uv[2] = 1.0f; uv[3] = 1.0f;
+        }
+        if (!m.BeginPass(dst)) return false;
+        const bool was_counting = m.counting;
+        m.StopCounting(); // a copy is not a draw: an active occlusion query does not count it
+        m.EncPipeline(pipeline);
+        m.EncDepthStencil(m.clear_depth_states[0]); // depth / stencil untouched
+        m.EncCull(MTLCullModeNone);
+        m.EncFillMode(MTLTriangleFillModeFill);
+        m.EncDepthBias(0.0f, 0.0f);
+        m.EncViewport((MTLViewport){static_cast<double>(dst_rect[0]), static_cast<double>(dst_rect[1]),
+                                    static_cast<double>(dst_rect[2] - dst_rect[0]), static_cast<double>(dst_rect[3] - dst_rect[1]), 0.0, 1.0});
+        m.EncScissor((MTLScissorRect){static_cast<NSUInteger>(dst_rect[0]), static_cast<NSUInteger>(dst_rect[1]),
+                                      static_cast<NSUInteger>(dst_rect[2] - dst_rect[0]), static_cast<NSUInteger>(dst_rect[3] - dst_rect[1])});
+        StretchUniformsCpu u{{uv[0], uv[1], uv[2], uv[3]}};
+        if (!m.EncVertexBytes(&u, sizeof(u), 0)) return false;
+        m.EncFragmentTexture(sample, 0);
+        m.EncFragmentSampler(m.stretch_samplers[filter == 2u ? 1 : 0], 0); // D3DTEXF_LINEAR; NONE / POINT: nearest
+        m.EncDraw(MTLPrimitiveTypeTriangle, 0, 3);
+        m.EncScissor((MTLScissorRect){0, 0, d.width, d.height});
+        if (was_counting) m.StartCounting();
+        m.MarkUse(src);
+        m.MarkUse(dst);
+    }
+    return true;
+}
+
+uint64_t MetalBackend::BeginReadback(uint64_t handle) {
+    if (!impl_ || !impl_->device) return 0;
+    auto it = impl_->targets.find(handle);
+    if (it == impl_->targets.end()) return 0;
+    @autoreleasepool {
+        Impl& m = *impl_;
+        m.ResolvePending(handle);
+        GpuRenderTarget& rt = it->second;
+        const uint32_t bpp = TargetBytesPerPixel(rt.format);
+        const NSUInteger w = rt.width, h = rt.height, bytes = w * h * bpp;
+        Impl::Readback rb;
+        rb.buf = [m.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!rb.buf) return 0;
+        m.Track(rb.buf);
+        rb.bytes = bytes;
+        MACKY_IF_M4(m) {
+            id<MTL4ComputeCommandEncoder> copy = m.M4CopyEncoder();
+            [copy copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rb.buf destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:bytes];
+            [copy endEncoding];
+        }
+        if (!m.use_metal4) {
+            id<MTLBlitCommandEncoder> blit = [m.OffscreenCommands() blitCommandEncoder];
+            [blit copyFromTexture:rt.color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:rb.buf destinationOffset:0 destinationBytesPerRow:w * bpp destinationBytesPerImage:bytes];
+            [blit endEncoding];
+            rb.cb3 = m.off_cmd;
+        }
+        m.MarkUse(handle);
+        rb.serial = m.cmd_serial;
+        // Submitted now, not waited for: the GPU works while the game goes on until it locks.
+        m.Commit(false);
+        const uint64_t ticket = m.NewHandle();
+        m.readbacks[ticket] = rb;
+        return ticket;
+    }
+}
+
+bool MetalBackend::EndReadback(uint64_t ticket, void* out, size_t bytes) {
+    if (!impl_) return false;
+    Impl& m = *impl_;
+    auto it = m.readbacks.find(ticket);
+    if (it == m.readbacks.end()) return false;
+    Impl::Readback rb = it->second;
+    m.readbacks.erase(it);
+    @autoreleasepool {
+        if (rb.serial && rb.serial == m.cmd_serial) m.Commit(false); // still recording (not expected)
+        MACKY_IF_M4(m) { m.WaitSerial(rb.serial); }
+        if (rb.cb3) [rb.cb3 waitUntilCompleted];
+        const bool ok = out && bytes <= rb.bytes;
+        if (ok) std::memcpy(out, rb.buf.contents, bytes);
+        m.Retire(rb.buf);
+        return ok;
+    }
+}
+
+void MetalBackend::CancelReadback(uint64_t ticket) {
+    if (!impl_) return;
+    auto it = impl_->readbacks.find(ticket);
+    if (it == impl_->readbacks.end()) return;
+    impl_->Retire(it->second.buf);
+    impl_->readbacks.erase(it);
 }
 
 // ---- Queries ---------------------------------------------------------------------------------
