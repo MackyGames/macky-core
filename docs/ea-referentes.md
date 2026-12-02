@@ -43,6 +43,7 @@ La licencia queda atada a una máquina. `Activation.dll` calcula la huella con l
 | Camino | A favor | En contra |
 |---|---|---|
 | **A. EA App oficial en una botella pide la licencia** | La valida el programa de EA | Huella distinta a la nuestra; no está probado que se puedan conectar |
+| **A2. EA app para Mac pide la licencia** | Programa oficial, nativo, con sesión del usuario y canal LSX | Sin confirmar que acepte juegos de Windows ni que cree `.dlf` |
 | **B. Conector propio (`ea-bridge`)** | Nativo, sin botella, sirve a todo juego de EA | Se presenta como EA Desktop con credenciales de EA: riesgo para la cuenta y legal |
 | **C. Maxima como programa aparte** | Ya está escrito | Mismo riesgo que B; hay que portarlo a ARM64 |
 | **D. Discos o Steam** | No toca EA | No cubre a quien solo compró en EA |
@@ -75,9 +76,24 @@ Según el [acuerdo de usuario](https://www.ea.com/legal/user-agreement) (leído 
 - La sección 8 permite suspender la cuenta y quitar juegos, sin reembolso.
 - B y C quedan en zona gris. No encontramos bloqueos a usuarios de Maxima o Kyber, pero eso no prueba que sea seguro.
 
-**EA app para Mac:** EA la [anuncia](https://www.ea.com/games/the-sims/news/the-ea-app-for-mac), pero la página no abrió al comprobarla. No está en `/Applications` de este Mac. Falta ver si entrega licencias de juegos de Windows; en foros, Sims 2 aparece solo para Windows (visto solo en resultados de búsqueda).
-
 **Sin confirmar:** si los dueños de Ultimate Collection todavía la pueden descargar y activar. No hallamos reportes de Maxima con Sims 2. El [soporte ARM64](https://github.com/ArmchairDevelopers/Maxima/issues/49) sigue abierto.
+
+## EA app para Mac (observada el 2026-12-02)
+
+Versión 13.841.0.6354, con la sesión iniciada por Esteban. Se miraron nombres, tamaños, puertos y textos del programa. No se leyeron tokens, registros ni licencias.
+
+| Dato | Evidencia |
+|---|---|
+| Corre nativa en ARM64 | `vmmap`: `Code Type: ARM64` |
+| Escucha en 3216 y 3217 | `lsof`, solo en 127.0.0.1 |
+| Tiene código LSX con `RequestLicense` | Textos de `EADesktop` |
+| Conoce las mismas variables de arranque | `EALsxPort`, `EALicenseToken`, `EAAccessTokenJWS` |
+| Pide licencias con huella | `machineHash`, `createLicenseRequest`, `License files valid` |
+| Pide versiones de PC y Mac | `availableBuilds(... platforms: [PC, MAC])` |
+| No hay archivos `.dlf` en las carpetas revisadas | Ningún juego instalado todavía |
+| Los textos `.dlf` y `novafusion` no aparecen | Pueden estar cifrados o armados en ejecución |
+
+Sin confirmar: si muestra o instala Sims 2 Ultimate Collection, y si acepta por LSX a un juego que ella no abrió.
 
 ## Siguiente paso
 
