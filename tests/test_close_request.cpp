@@ -90,13 +90,22 @@ int main() {
         CHECK(p.Tick(22001, pump) == A::AskUser);
         CHECK(!p.Forced());
     }
-    {   // a slow game that keeps advancing restarts the 10 s count
+    {   // a game that kept reading messages took the close: a later stall (saving, a long load) never asks by itself
         CloseRequestPolicy p;
         uint64_t pump = 0;
         CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
         for (uint64_t t = 2000; t <= 8000; t += 2000) CHECK(p.Tick(t, ++pump) == A::None);  // slow but alive
-        CHECK(p.Tick(17000, pump) == A::None);   // 9 s since the last advance (8000)
-        CHECK(p.Tick(18001, pump) == A::AskUser);
+        CHECK(p.Tick(18001, pump) == A::None);
+        CHECK(p.Tick(90000, pump) == A::None);
+        CHECK(p.OnCloseRequest(90500, pump) == A::PostClose);  // a new request does count again
+        CHECK(p.Tick(100501, pump) == A::AskUser);
+    }
+    {   // fast game, close cancelled in its own dialog, long load half an hour later
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        for (uint64_t t = 16; t <= 5000; t += 16) CHECK(p.Tick(t, ++pump) == A::None);
+        CHECK(p.Tick(1800000, pump) == A::None);
     }
     {   // user asks again with the pump stopped >2.5 s and a WM_CLOSE unpicked: asks, never forces
         CloseRequestPolicy p;

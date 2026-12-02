@@ -34,6 +34,7 @@ public:
     struct Config {
         uint64_t pending_ms = 10000;       // counter stopped this long since the posted close -> ask
         uint64_t stall_ms = 2500;          // counter stopped this long = the game is not reading messages
+        uint64_t picked_ms = 1000;         // still reading messages this long after the post = it took the close
         uint64_t group_ms = 500;           // requests closer than this count as one
         unsigned burst_count = 3;          // separate requests ...
         uint64_t burst_window_ms = 10000;  // ... within this window -> ask (emergency exit)
@@ -120,7 +121,9 @@ private:
             last_pump_ = pump_count;
             last_change_ms_ = now_ms;
         } else if (pump_count != last_pump_) {
-            if (Stalled(now_ms)) unpicked_ = false;  // revived: it reads messages again and will take the close
+            // It reads messages (revived, or still doing so a while after the post): it took the close, and may have
+            // cancelled it. A stall later (a long load) is not about that close.
+            if (Stalled(now_ms) || now_ms > post_ms_ + cfg_.picked_ms) unpicked_ = false;
             last_pump_ = pump_count;
             last_change_ms_ = now_ms;
         }
