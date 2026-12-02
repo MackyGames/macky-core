@@ -142,6 +142,92 @@ static void TestHostKeyboard() {
     CHECK(m.size() == 2 && m[0].wparam == 0xF1 && m[1].wparam == 'a');
 }
 
+// Profile of the Mac release of The Sims 2 (Aspyr): the same message stream that port gives the
+// engine. Backspace deletes through WM_KEYDOWN(VK_BACK) alone (the text control's key handler,
+// 0x711bf3, does the work; its char handler 0x711b12 drops every code below 0x20 but LF).
+static void TestSims2MacProfile() {
+    HostKeyboard k;
+    k.SetProfile(KeyboardProfile::Sims2Mac());
+    // Backspace (the Mac "delete" key, HID 42): one WM_KEYDOWN, no WM_CHAR; up with the transition bits.
+    auto m = Key(k, 42, true);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && m[0].wparam == VK_BACK && m[0].lparam == 0x000E0001u);
+    m = Key(k, 42, true, true); // auto-repeat keeps deleting: previous-state bit
+    CHECK(m.size() == 1 && m[0].lparam == 0x400E0001u);
+    m = Key(k, 42, false);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYUP && m[0].lparam == 0xC00E0001u);
+    // Fn+Delete (forward delete, HID 76): VK_DELETE extended, no text.
+    m = Key(k, 76, true);
+    CHECK(m.size() == 1 && m[0].wparam == 0x2E && (m[0].lparam & (1u << 24)));
+    Key(k, 76, false);
+    // Fn+arrows arrive as Home/End/PgUp/PgDn (HID 74/77/75/78).
+    const unsigned fn_hid[] = {74, 77, 75, 78};
+    const uint32_t fn_vk[] = {0x24, 0x23, 0x21, 0x22};
+    for (int i = 0; i < 4; ++i) {
+        m = Key(k, fn_hid[i], true);
+        CHECK(m.size() == 1 && m[0].wparam == fn_vk[i] && (m[0].lparam & (1u << 24)));
+        Key(k, fn_hid[i], false);
+    }
+    // Tab, Enter, Esc: key messages only; keypad Enter is VK_RETURN with the extended bit.
+    for (unsigned hid : {43u, 40u, 41u}) {
+        m = Key(k, hid, true);
+        CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN);
+        Key(k, hid, false);
+    }
+    m = Key(k, 88, true);
+    CHECK(m.size() == 1 && m[0].wparam == VK_RETURN && (m[0].lparam & (1u << 24)));
+    Key(k, 88, false);
+    // F13-F15 sit where SDL reports PrintScreen/ScrollLock/Pause on a Mac keyboard.
+    m = Key(k, 70, true); CHECK(m[0].wparam == 0x7C); Key(k, 70, false);
+    m = Key(k, 71, true); CHECK(m[0].wparam == 0x7D); Key(k, 71, false);
+    m = Key(k, 72, true); CHECK(m[0].wparam == 0x7E); Key(k, 72, false);
+    m = Key(k, 58, true); CHECK(m[0].wparam == 0x70); Key(k, 58, false); // F1 needs no Fn
+    // Option never makes system messages (it composes characters), and the text stays WM_CHAR.
+    m = Key(k, 226, true);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && m[0].wparam == VK_MENU && !(m[0].lparam & (1u << 29)));
+    m = Key(k, 9, true);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && !(m[0].lparam & (1u << 29)));
+    m = Text(k, "\xC6\x92");
+    CHECK(m.size() == 1 && m[0].message == WM_CHAR && m[0].wparam == 0x83);
+    Key(k, 9, false);
+    m = Key(k, 226, false);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYUP);
+    m = Key(k, 67, true); // F10 is a plain key here
+    CHECK(m[0].message == WM_KEYDOWN);
+    Key(k, 67, false);
+    // Cmd acts as Ctrl: Cmd+Shift+C (cheat console) and Cmd+C/V.
+    m = Key(k, 227, true);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && m[0].wparam == VK_CONTROL && ((m[0].lparam >> 16) & 0xFF) == 0x1D &&
+          !(m[0].lparam & (1u << 24)));
+    CHECK(k.CtrlDown());
+    m = Key(k, 225, true);
+    CHECK(m.size() == 1 && m[0].wparam == VK_SHIFT);
+    m = Key(k, 6, true);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && m[0].wparam == 'C'); // no WM_CHAR 0x03
+    Key(k, 6, false);
+    Key(k, 225, false);
+    // Real Ctrl and Cmd together: the guest Ctrl goes down once and up with the last one released.
+    m = Key(k, 224, true);
+    CHECK(m.empty());
+    m = Key(k, 227, false);
+    CHECK(m.empty() && k.CtrlDown());
+    m = Key(k, 224, false);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYUP && m[0].wparam == VK_CONTROL && !k.CtrlDown());
+    // Right Cmd is the right Ctrl (extended); losing focus releases it.
+    m = Key(k, 231, true);
+    CHECK(m.size() == 1 && m[0].wparam == VK_CONTROL && (m[0].lparam & (1u << 24)));
+    std::vector<PostedMessage> v;
+    k.OnFocusLost(v);
+    CHECK(v.size() == 1 && v[0].message == WM_KEYUP && v[0].wparam == VK_CONTROL);
+    // The default profile is still the Windows PC one.
+    HostKeyboard w;
+    m = Key(w, 42, true);
+    CHECK(m.size() == 2 && m[1].message == WM_CHAR && m[1].wparam == 0x08);
+    m = Key(w, 227, true);
+    CHECK(m.size() == 1 && m[0].wparam == 0x5B); // Cmd = VK_LWIN
+    m = Key(w, 70, true);
+    CHECK(m[0].wparam == 0x2C); // PrintScreen
+}
+
 static void TestKeyState() {
     KeyStateTable t;
     CHECK(t.GetKeyState('A') == 0);
@@ -332,6 +418,7 @@ int main() {
     TestKeyMap();
     TestCp1252();
     TestHostKeyboard();
+    TestSims2MacProfile();
     TestKeyState();
     TestUsLayout();
     TestLocale();

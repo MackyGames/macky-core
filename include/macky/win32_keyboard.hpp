@@ -97,8 +97,30 @@ struct PostedMessage {
     uint32_t message = 0, wparam = 0, lparam = 0;
 };
 
+// How the host keyboard is presented to the guest. Defaults are faithful to a Windows PC; a port
+// of a game that also shipped natively on the Mac can ask for that port's behaviour.
+struct KeyboardProfile {
+    // Cmd (left/right GUI) acts as Ctrl (VK_CONTROL, scancode 0x1D): Cmd+C/V/X/A, Cmd+Shift+C.
+    // Cmd+Q/H/M never get here, the app menu takes them first.
+    bool cmd_as_ctrl = false;
+    // Backspace, Tab, Enter, Esc and Ctrl+letter also send WM_CHAR with the control code, as
+    // TranslateMessage does on Windows. Off: only WM_KEYDOWN/UP, text stays WM_CHAR.
+    bool control_chars = true;
+    // Alt held (or F10) turns key messages into WM_SYSKEY*/WM_SYSCHAR. Off: always WM_KEYDOWN/UP
+    // (Option on a Mac composes characters, it is not a menu accelerator).
+    bool sys_messages = true;
+    // Mac keyboards have F13-F15 where a PC has PrintScreen/ScrollLock/Pause (SDL reports the PC
+    // names): send VK_F13..VK_F15.
+    bool mac_f13_f15 = false;
+    // Profile of the Mac release of The Sims 2 (Aspyr), documented in
+    // sims2-mac/knowledge/exe/teclado-aspyr.md (cmd_as_ctrl is our choice, not Aspyr's).
+    static KeyboardProfile Sims2Mac() { return {true, false, false, true}; }
+};
+
 class HostKeyboard {
 public:
+    void SetProfile(const KeyboardProfile& p) { profile_ = p; }
+    const KeyboardProfile& profile() const { return profile_; }
     // SDL_KEYDOWN/SDL_KEYUP. `hid` is SDL_Scancode, `sdl_repeat` event.key.repeat.
     void OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<PostedMessage>& out);
     // SDL_TEXTINPUT (UTF-8): WM_CHAR per character in cp1252. Follows the SDL_KEYDOWN that made it.
@@ -106,8 +128,11 @@ public:
     // Window lost focus: WM_KEYUP for every key still down.
     void OnFocusLost(std::vector<PostedMessage>& out);
     bool AltDown() const { return down_[0xE2] || down_[0xE6]; }
-    bool CtrlDown() const { return down_[0xE0] || down_[0xE4]; }
+    bool CtrlDown() const {
+        return down_[0xE0] || down_[0xE4] || (profile_.cmd_as_ctrl && (down_[0xE3] || down_[0xE7]));
+    }
 private:
+    KeyboardProfile profile_;
     std::array<bool, 256> down_{};
     uint32_t last_lparam_ = 1;
 };
