@@ -28,7 +28,7 @@ Leído el 2026-12-02 en el código de Maxima `cbde5f0` y Kyber `2fd075d`. No se 
 | Red | `Activation.dll` no importa ninguna librería de red de forma estática | Es probable que otro proceso pida la licencia; puede cargar DLL en ejecución (importa `LoadLibrary`) |
 | Manifiesto | `DiPManifest` 4.0 | Es el formato que Maxima sabe leer; la descarga no se probó |
 
-**Hipótesis principal:** con un `.dlf` legítimo cuya huella coincida, `Activation.dll` podría validar sin hablar con nadie. Falta probarlo.
+**Hipótesis inicial (corregida por la prueba de abajo):** con un `.dlf` legítimo cuya huella coincida, `Activation.dll` podría validar sin hablar con nadie. Falta probarlo.
 
 ## El problema difícil: la huella
 
@@ -110,6 +110,35 @@ Comparado con NotProton `135d9ba` (solo lectura; no se modificó ninguna app):
 
 Es posible en teoría, pero no se recomienda: cada versión de la app puede romperlo, se altera un programa conectado a la cuenta y bajar los archivos no resuelve la licencia. Aclaración: el aviso "Available on Windows" es un límite de plataforma; no está probado que sea una protección anticopia.
 
+## Prueba local de `Activation.dll` (2026-12-02)
+
+Rama `ea-activation` (macky-core y sims2-mac, salidas de `steam-cliente`), sonda `ea_activation_probe`. Copia temporal del exe y `Core`, sin licencia ni cuenta. Procesos y sockets bloqueados; las comprobaciones de firma responden "sin firma".
+
+| Paso | Observado |
+|---|---|
+| Carga | `Activation.dll` en `0x10000000`; `msvcr120`/`msvcp120` reales corren traducidas |
+| Faltaba | `rep ret` (`F3 C3`) y varios shims; los shims de la sonda son de diagnóstico |
+| Lee | Solo se vio abrir `Sims2EP9.exe`; ningún `.dlf` antes del paso siguiente |
+| Memoria | Mutex `CoreXProcState` y un bloque de memoria compartida sin nombre |
+| Abre | `"C:\TSBin\\Core\ActivationUI.exe" /SMOID=768`, heredando handles |
+| Al fallar | `ExitProcess(0x186a1)` tras 478.836 pasos |
+
+`ActivationUI.exe` (32 bits, EA, 2017) importa WinHTTP y contiene `%s/licenses?`, `&machineHash=`, `&ea_eadmtoken=` y `origin2://game/launch/...`. **Indica que es quien pide la licencia.** No se ejecutó.
+
+Esto corrige la hipótesis inicial: con una copia sin licencia, `Activation.dll` pasa primero por `ActivationUI.exe`. No se probó con licencia ni qué viaja por la memoria compartida. Tampoco se sabe quién vuelve a comprobar la huella.
+
+## Caminos después de la prueba
+
+| Camino | Qué hace cada parte | Qué falta probar |
+|---|---|---|
+| **1. `ActivationUI.exe` en la botella** (elegido para probar) | La EA App y `ActivationUI` oficiales validan; el juego corre nativo y recibe el resultado por un puente de memoria | Si basta copiar esa memoria; si el juego vuelve a comprobar la huella |
+| **2. `ActivationUI.exe` traducido** | Sin botella para jugar | Qt 4, WinHTTP, COM y de dónde sale el token |
+| **3. Cliente propio** | Reemplaza a EA | Condiciones y credenciales de EA: no se hace por ahora |
+
+El puente solo transporta lo que produce el programa de EA; nunca fabrica una respuesta.
+
+**Decisión pendiente de Esteban:** incluir la botella cambia la regla "sin Wine y sin Rosetta". Propuesta: permitirla solo para descargar y validar, nunca para correr el juego.
+
 ## Siguiente paso
 
-Prueba local, sin red y sin cuenta, en `sims2-mac`: cargar `Activation.dll` con el cargador de DLL de la rama `steam-cliente` (hoy sin fusionar), sin licencia. Registrar qué archivos, variables, procesos y datos de máquina pide. Con eso se confirma o descarta la hipótesis.
+Comprobar el camino 1: `ActivationUI.exe` de la botella con un bloque compartido, sin el juego, para ver qué datos usa. Requiere abrir la EA App de la botella con la cuenta de Esteban, así que se pide permiso antes.

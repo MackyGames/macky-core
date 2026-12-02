@@ -5,7 +5,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
-- [ ] **EA: prueba local de `Activation.dll` (sin red ni cuenta; pide la copia EA de `sims2-mac`):** tras fusionar `steam-cliente` (cargador de DLL), cargarla sin licencia y registrar archivos, variables, procesos y datos de máquina que pide. Decide si basta un `.dlf` legítimo. Ver [docs/ea-referentes.md](docs/ea-referentes.md). Un conector propio o Maxima no se construye sin decisión de Esteban sobre las condiciones de EA.
+- [ ] **EA: puente hacia `ActivationUI.exe` en una botella.** La prueba local (rama `ea-activation`) mostró que `Activation.dll` lo abre con un bloque de memoria compartida. Falta probar con licencia (permiso y cuenta de Esteban) y decidir si la botella cabe en la regla "sin Wine". Ver [docs/ea-referentes.md](docs/ea-referentes.md).
 - [ ] **PE32: `pe_loader.cpp` no lee imports delay-load** (el x64 sí; lo encontró `macky brechas`).
 - [ ] **Regenerar `xrefs.sqlite` de Sims 2** con `tools/ghidra/completar.sh --solo-exportar` (tabla `ranges`) y probar `importar.sh` completo sobre un juego grande.
 - [ ] **Velocidad de Sims 2 (2026-12-02): comparación anulada.** El build lento de `sims2-mac` no tenía optimización (`CMAKE_BUILD_TYPE` vacío) y el rápido (`7c26942`) era Release, así que 820-863M contra 120-150M no acusa a ningún commit de D3D9 ni a los 8192 registros. Falta medir en Release, misma escena quieta, mismo reloj.
