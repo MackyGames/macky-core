@@ -164,3 +164,19 @@ Con la EA App de la botella abierta y la sesión iniciada por Esteban:
 **No repetir** sin evitar que se abra el juego: la excepción de la botella es solo para descargar y validar.
 
 **Captura de Esteban:** el juego abierto en la botella mostró su propio error "No se ha encontrado ningún adaptador gráfico compatible con DirectX 9.0c". Es posterior al arranque y anterior a dibujar. **Inferido:** pasó la comprobación de EA, porque el código del juego va protegido hasta validar; falta confirmar que el texto lo muestra ese código. El fallo gráfico es de la botella, no del port, y no hace falta arreglarlo.
+
+## Cómo llega la aprobación (solo textos de los programas, 2026-12-02)
+
+Ningún programa se ejecutó; no se leyeron tokens, licencias, registros ni procesos.
+
+| Programa | Textos encontrados | Lectura (inferida) |
+|---|---|---|
+| `ActivationUI.exe` | `/SMOID=`, `UserEADMToken`, `eadmToken`, `origin2://game/launch/...authCode=`, `%s/licenses?` | Sabe pedir la licencia o pedirle a la EA App que abra el juego |
+| `EADesktop.exe` | `&machineHash=`, `Skip requesting license as there is no bundled OOA`, `EALsxPort`, `EALaunchUserAuthToken`, `EAAccessTokenJWS` | La EA App pide la licencia al abrir juegos con OOA y entrega datos de sesión por variables de entorno |
+| Maxima (`core/launch.rs`) | Revisa o pide la licencia y después abre el juego con esas variables | Mismo orden |
+
+Resultado: el aviso no viajaría por el bloque de memoria solamente. Al abrir el juego llegan dos cosas: la licencia `.dlf` ya pedida y las variables de sesión. El bloque no bastaría.
+
+**Riesgo principal:** la licencia queda atada a la huella que ve la EA App en la botella. Sigue vigente no imitar otra máquina. Solo sirve si nuestro runtime y Wine, reportando cada uno los datos reales del Mac, dan la misma huella: no está probado.
+
+**Siguiente prueba:** comparar qué datos de equipo reportan ambos y anotar solo "igual" o "distinto", sin guardar valores ni cambiar lo que reportan.
