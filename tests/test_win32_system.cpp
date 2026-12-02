@@ -159,10 +159,63 @@ void TestRegistryPersistence() {
 
 } // namespace
 
+void TestHkcuPersistsAcrossSessions() {
+    const fs::path dir = fs::temp_directory_path() / ("macky_hkcu_" + std::to_string(getpid()));
+    fs::remove_all(dir);
+    const std::string path = (dir / "registry_hkcu.json").string();
+    auto& reg = macky::Win32Registry::Instance();
+
+    // Session 1: the game writes a user option in HKCU and a machine value in HKLM.
+    reg.Clear();
+    assert(!reg.EnableHkcuPersistence(path)); // first run: no file yet
+    macky::HKEY hk = nullptr;
+    macky::DWORD disp = 0;
+    assert(macky::RegCreateKeyExA(macky::HKEY_CURRENT_USER, "Software\\EA Games\\The Sims 2\\Opts", 0, nullptr,
+                                  macky::REG_OPTION_NON_VOLATILE, macky::KEY_ALL_ACCESS, nullptr, &hk, &disp) == 0);
+    const char v[] = "1";
+    assert(macky::RegSetValueExA(hk, "IntroSeen", 0, macky::REG_SZ, reinterpret_cast<const macky::BYTE*>(v), sizeof(v)) == 0);
+    assert(macky::RegCloseKey(hk) == 0); // flushes
+    macky::HKEY hm = nullptr;
+    assert(macky::RegCreateKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\X", 0, nullptr, macky::REG_OPTION_NON_VOLATILE,
+                                  macky::KEY_ALL_ACCESS, nullptr, &hm, &disp) == 0);
+    assert(macky::RegSetValueExA(hm, "M", 0, macky::REG_SZ, reinterpret_cast<const macky::BYTE*>(v), sizeof(v)) == 0);
+    macky::RegCloseKey(hm);
+
+    // Session 2: fresh process state; HKCU comes back, HKLM does not.
+    reg.Clear();
+    assert(reg.EnableHkcuPersistence(path));
+    assert(macky::RegOpenKeyExA(macky::HKEY_CURRENT_USER, "Software\\EA Games\\The Sims 2\\Opts", 0, macky::KEY_READ, &hk) == 0);
+    char buf[8] = {};
+    macky::DWORD size = sizeof(buf), type = 0;
+    assert(macky::RegQueryValueExA(hk, "introseen", nullptr, &type, reinterpret_cast<macky::BYTE*>(buf), &size) == 0);
+    assert(type == macky::REG_SZ && std::string(buf) == "1");
+    macky::RegCloseKey(hk);
+    assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\X", 0, macky::KEY_READ, &hm) != 0);
+
+    // A write without CloseKey is still saved by FlushHkcu (process exit).
+    assert(macky::RegCreateKeyExA(macky::HKEY_CURRENT_USER, "Software\\EA Games\\The Sims 2\\Opts", 0, nullptr,
+                                  macky::REG_OPTION_NON_VOLATILE, macky::KEY_ALL_ACCESS, nullptr, &hk, &disp) == 0);
+    const char w[] = "2";
+    macky::RegSetValueExA(hk, "Other", 0, macky::REG_SZ, reinterpret_cast<const macky::BYTE*>(w), sizeof(w));
+    reg.FlushHkcu();
+    reg.Clear();
+    assert(reg.EnableHkcuPersistence(path));
+    assert(macky::RegOpenKeyExA(macky::HKEY_CURRENT_USER, "Software\\EA Games\\The Sims 2\\Opts", 0, macky::KEY_READ, &hk) == 0);
+    size = sizeof(buf);
+    assert(macky::RegQueryValueExA(hk, "other", nullptr, &type, reinterpret_cast<macky::BYTE*>(buf), &size) == 0);
+    assert(std::string(buf) == "2");
+    assert(!fs::exists(path + ".tmp"));
+
+    reg.EnableHkcuPersistence("");
+    reg.Clear();
+    fs::remove_all(dir);
+}
+
 int main() {
     TestGlobalMemoryStatusCap();
     TestRegistryCreateSetOpenQueryClose();
     TestRegistryPersistence();
+    TestHkcuPersistsAcrossSessions();
 
     std::cout << "[test_win32_system] All tests passed.\n";
     return 0;

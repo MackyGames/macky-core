@@ -91,6 +91,8 @@ struct RegistryStore {
     std::unordered_map<std::string, RegistryKeyData> keys;
     std::unordered_map<HKEY, std::unique_ptr<OpenKeyHandle>> open_handles;
     uintptr_t next_handle_id = 0x1000;
+    std::string hkcu_path;   // empty = no persistence
+    bool hkcu_dirty = false;
 
     RegistryStore() {
         EnsureRootKeys();
@@ -336,11 +338,15 @@ void Win32Registry::Clear() {
     store.EnsureRootKeys();
 }
 
-bool Win32Registry::SaveToFile(const std::string& posix_path) const {
-    namespace fs = std::filesystem;
-    RegistryStore& store = GetStore();
-    std::lock_guard<std::mutex> lock(store.mutex);
+namespace {
+bool IsHkcuPath(const std::string& key_path) {
+    return key_path == "hkcu" || key_path.rfind("hkcu\\", 0) == 0;
+}
 
+// Writes the keys (all, or only HKCU when hkcu_only) to posix_path via a temp file + rename.
+// Caller holds store.mutex.
+bool SaveLocked(RegistryStore& store, const std::string& posix_path, bool hkcu_only) {
+    namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path target(posix_path);
     if (target.has_parent_path()) {
@@ -360,6 +366,9 @@ bool Win32Registry::SaveToFile(const std::string& posix_path) const {
         out << "[\n";
         bool first = true;
         for (const auto& [key_path, key_data] : store.keys) {
+            if (hkcu_only && !IsHkcuPath(key_path)) {
+                continue;
+            }
             if (key_data.values.empty()) {
                 if (!first) {
                     out << ",\n";
@@ -390,16 +399,17 @@ bool Win32Registry::SaveToFile(const std::string& posix_path) const {
     return !ec;
 }
 
-bool Win32Registry::LoadFromFile(const std::string& posix_path) {
+// Reads the file into the store. hkcu_only: keep only HKCU entries and do not clear the rest.
+// Caller holds store.mutex.
+bool LoadLocked(RegistryStore& store, const std::string& posix_path, bool hkcu_only) {
     std::ifstream in(posix_path, std::ios::binary);
     if (!in.is_open()) {
         return false;
     }
-
-    RegistryStore& store = GetStore();
-    std::lock_guard<std::mutex> lock(store.mutex);
-    store.keys.clear();
-    store.EnsureRootKeys();
+    if (!hkcu_only) {
+        store.keys.clear();
+        store.EnsureRootKeys();
+    }
 
     std::string line;
     while (std::getline(in, line)) {
@@ -408,6 +418,9 @@ bool Win32Registry::LoadFromFile(const std::string& posix_path) {
             continue;
         }
         key_path = ToLowerAscii(key_path);
+        if (hkcu_only && !IsHkcuPath(key_path)) {
+            continue;
+        }
         RegistryKeyData& key_data = store.keys[key_path];
 
         std::string val_name;
@@ -424,6 +437,49 @@ bool Win32Registry::LoadFromFile(const std::string& posix_path) {
         }
     }
     return true;
+}
+
+// Persists HKCU if something changed. Caller holds store.mutex.
+void FlushHkcuLocked(RegistryStore& store) {
+    if (store.hkcu_path.empty() || !store.hkcu_dirty) {
+        return;
+    }
+    if (SaveLocked(store, store.hkcu_path, true)) {
+        store.hkcu_dirty = false;
+    }
+}
+
+void MarkHkcuDirty(RegistryStore& store, const std::string& key_path) {
+    if (!store.hkcu_path.empty() && IsHkcuPath(key_path)) {
+        store.hkcu_dirty = true;
+    }
+}
+} // namespace
+
+bool Win32Registry::SaveToFile(const std::string& posix_path) const {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return SaveLocked(store, posix_path, false);
+}
+
+bool Win32Registry::LoadFromFile(const std::string& posix_path) {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return LoadLocked(store, posix_path, false);
+}
+
+bool Win32Registry::EnableHkcuPersistence(const std::string& posix_path) {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.hkcu_path = posix_path;
+    store.hkcu_dirty = false;
+    return posix_path.empty() ? false : LoadLocked(store, posix_path, true);
+}
+
+void Win32Registry::FlushHkcu() {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    FlushHkcuLocked(store);
 }
 
 LSTATUS RegOpenKeyExA(
@@ -507,6 +563,10 @@ LSTATUS RegCreateKeyExA(
         }
     } else {
         store.keys.try_emplace(target_path);
+    }
+
+    if (!existed) {
+        MarkHkcuDirty(store, target_path);
     }
 
     if (lpdwDisposition != nullptr) {
@@ -610,6 +670,7 @@ LSTATUS RegSetValueExA(
         val.data.assign(lpData, lpData + cbData);
     }
     key_it->second.values[val_name] = std::move(val);
+    MarkHkcuDirty(store, key_path);
     return static_cast<LSTATUS>(ERROR_SUCCESS);
 }
 
@@ -629,6 +690,7 @@ LSTATUS RegCloseKey(HKEY hKey) {
         return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
     }
     store.open_handles.erase(it);
+    FlushHkcuLocked(store);
     return static_cast<LSTATUS>(ERROR_SUCCESS);
 }
 
