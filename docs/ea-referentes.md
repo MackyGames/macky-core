@@ -150,3 +150,15 @@ Comprobar el camino 1: `ActivationUI.exe` de la botella con un bloque compartido
 - La EA App de Mac usa el puerto 3216: hay que cerrarla antes de abrir la de la botella.
 - La botella está en CrossOver Preview; `CX_BOTTLE_PATH` indica su carpeta.
 - **Falta:** ejecutar `ActivationUI.exe` con la EA App de la botella abierta. El bloque se creó con `C:\TSBin` como ruta del juego; puede no servir con la ruta de la botella.
+
+## `ActivationUI.exe` en la botella (2026-12-02)
+
+Con la EA App de la botella abierta y la sesión iniciada por Esteban:
+
+- **Observado:** `ActivationUI.exe` abrió con nuestro bloque, lo cambió en dos tandas y salió con código `0` a los 551 ms. Se registraron posiciones, no valores.
+- **Observado:** a la misma hora apareció `Sims2EP9.exe` en la botella, junto a `compatibility32/EADesktop.exe`. La sonda no lo abre. No se vio su proceso padre.
+- **Observado:** ningún `.dlf` de la carpeta `License` cambió en esos 10 minutos (solo se miró la fecha).
+- **Inferido:** `ActivationUI.exe` pide a la EA App que abra el juego (contiene `origin2://game/launch/...`). Encaja, pero no está probado.
+- **No probado:** si el código `0` significa licencia válida; si la respuesta le sirve al juego nativo; si el guardián acepta otra huella.
+
+**No repetir** sin evitar que se abra el juego: la excepción de la botella es solo para descargar y validar.
