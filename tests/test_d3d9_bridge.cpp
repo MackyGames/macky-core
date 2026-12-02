@@ -14,10 +14,12 @@
 
 #include "macky/win32_system.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/d3d9_softraster.hpp"
 #include "macky/render_core.hpp"
 #include "macky/x86_hybrid.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -4504,6 +4506,231 @@ void BuildMsaaGpuScript(Script& s, Env& env) {
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
+// ---- Texture formats through the guest vtables on Metal (sims2-mac, Riverblossom Hills: objects
+// with a white / black / bright blue look). Per D3DFORMAT the bridge offers in CheckDeviceFormat:
+// CreateTexture -> LockRect -> raw D3D9 bytes -> fixed-function SELECTARG1(TEXTURE) for colour
+// and alpha -> GetRenderTargetData of an A8R8G8B8 target. Expected texels are written by hand
+// from the D3DFORMAT layouts (MSDN "D3DFORMAT", DXT block formats) and checked against
+// softraster::DecodeTexture (the reference rasterizer) too.
+// Then two cases of a stage whose texture is not 2D: a cube map on a fixed-function stage
+// (FFP-01: 3-component texcoords and D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR) and a volume, which
+// reads white (not the 2D texture the previous draw had on that stage).
+namespace texfmt {
+constexpr uint32_t kFourCcDxt1 = 0x31545844u, kFourCcDxt3 = 0x33545844u, kFourCcDxt5 = 0x35545844u;
+constexpr uint32_t kCreateVolumeTexture = 24;
+constexpr uint32_t W = 64, H = 64;
+
+struct Case {
+    const char* name;
+    uint32_t fmt;
+    std::vector<uint8_t> block; // one texel (or one 4x4 block) repeated over the 4x4 texture
+    uint32_t want;              // ARGB the stage outputs
+};
+
+std::vector<Case> Cases() {
+    return {
+        {"A8R8G8B8", 21, {0x20, 0x40, 0xFF, 0x80}, 0x80FF4020u},
+        {"X8R8G8B8", 22, {0x20, 0x40, 0xFF, 0x00}, 0xFFFF4020u},
+        {"R8G8B8", 20, {0x20, 0x40, 0xFF}, 0xFFFF4020u},                // bytes B, G, R
+        {"R5G6B5", 23, {0x0A, 0xF8}, 0xFFFF0052u},                      // 0xF80A: R 31, G 0, B 10
+        {"X1R5G5B5", 24, {0x1F, 0x00}, 0xFF0000FFu},                    // blue, X bit 0 -> alpha 1
+        {"A1R5G5B5", 25, {0x00, 0x7C}, 0x00FF0000u},                    // red, A bit 0
+        {"A4R4G4B4", 26, {0x40, 0x8F}, 0x88FF4400u},
+        {"A8", 28, {0x80}, 0x80000000u},                                // D3D9: rgb 0
+        {"L8", 50, {0x40}, 0xFF404040u},
+        {"A8L8", 51, {0x40, 0x80}, 0x80404040u},
+        // DXT1, 4-colour block (c0 0xF800 red > c1 0x001F blue), indices 0: red.
+        {"DXT1", kFourCcDxt1, {0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0}, 0xFFFF0000u},
+        // DXT1 with 1-bit alpha: c0 <= c1 selects the 3-colour block, index 3 = transparent black.
+        {"DXT1a", kFourCcDxt1, {0x1F, 0x00, 0x00, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF}, 0x00000000u},
+        {"DXT3", kFourCcDxt3, {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0}, 0x88FF0000u},
+        {"DXT5", kFourCcDxt5, {0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0}, 0x80FF0000u},
+    };
+}
+
+// Bytes of a 4x4 texture made of `c.block` (pitch = what LockRect returns).
+void FillTexture(Env& env, const Case& c, uint32_t pitch, uint32_t bits) {
+    const bool dxt = c.fmt == kFourCcDxt1 || c.fmt == kFourCcDxt3 || c.fmt == kFourCcDxt5;
+    const uint32_t rows = dxt ? 1u : 4u, per_row = dxt ? 1u : 4u;
+    for (uint32_t y = 0; y < rows; ++y)
+        for (uint32_t x = 0; x < per_row; ++x)
+            env.e.WriteGuestBytes(bits + y * pitch + x * static_cast<uint32_t>(c.block.size()), c.block.data(), c.block.size());
+}
+
+std::vector<uint8_t> RawTexture(const Case& c) {
+    const bool dxt = c.fmt == kFourCcDxt1 || c.fmt == kFourCcDxt3 || c.fmt == kFourCcDxt5;
+    std::vector<uint8_t> raw;
+    for (uint32_t i = 0; i < (dxt ? 1u : 16u); ++i) raw.insert(raw.end(), c.block.begin(), c.block.end());
+    return raw;
+}
+
+struct Q { float x, y, z, rhw, u, v, w; }; // XYZRHW | TEX1 | TEXCOORDSIZE3(0), stride 28
+
+// Quad over pixels [x, x + 8) x [y, y + 8) with one 3-component texcoord on every corner (2D
+// textures read its .xy: (0.5, 0.5) is a texel centre of the 4x4 textures).
+void WriteQuad(Env& env, uint32_t va, float x, float y, float u, float v, float w) {
+    const float l = x - 0.5f, t = y - 0.5f, r = x + 7.5f, b = y + 7.5f;
+    const Q q[6] = {{l, t, 0.5f, 1, u, v, w}, {r, t, 0.5f, 1, u, v, w}, {l, b, 0.5f, 1, u, v, w},
+                    {r, t, 0.5f, 1, u, v, w}, {r, b, 0.5f, 1, u, v, w}, {l, b, 0.5f, 1, u, v, w}};
+    env.e.WriteGuestBytes(va, q, sizeof(q));
+}
+
+// Untransformed XYZ | NORMAL quad (identity WORLD / VIEW / PROJECTION: x, y are clip space).
+struct N { float x, y, z, nx, ny, nz; };
+void WriteNormalQuad(Env& env, uint32_t va, float px, float py, float nx, float ny, float nz) {
+    // Pixels [px, px + 8) x [py, py + 8) of the 64 x 64 viewport in clip space.
+    auto cx = [](float p) { return p / 32.0f - 1.0f; };
+    auto cy = [](float p) { return 1.0f - p / 32.0f; };
+    const float l = cx(px), r = cx(px + 8.0f), t = cy(py), b = cy(py + 8.0f);
+    const N q[6] = {{l, t, 0.5f, nx, ny, nz}, {r, t, 0.5f, nx, ny, nz}, {l, b, 0.5f, nx, ny, nz},
+                    {r, t, 0.5f, nx, ny, nz}, {r, b, 0.5f, nx, ny, nz}, {l, b, 0.5f, nx, ny, nz}};
+    env.e.WriteGuestBytes(va, q, sizeof(q));
+}
+
+bool NearArgb(uint32_t got, uint32_t want, int tol) {
+    for (int sh = 0; sh < 32; sh += 8)
+        if (std::abs(static_cast<int>((got >> sh) & 0xFFu) - static_cast<int>((want >> sh) & 0xFFu)) > tol) return false;
+    return true;
+}
+} // namespace texfmt
+
+void BuildTextureFormatGpuScript(Script& s, Env& env) {
+    using namespace texfmt;
+    static const std::vector<Case> cases = Cases();
+    static uint32_t dev = 0, rt = 0, sys = 0, quads = 0, nquads = 0, red2d = 0, vol = 0, cube = 0;
+    static std::vector<uint32_t> texs(cases.size(), 0u);
+    static std::vector<uint32_t> px(W * H, 0u);
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(static_cast<uint32_t>(64u * 6u * sizeof(Q)));
+        nquads = env.e.GuestAlloc(static_cast<uint32_t>(8u * 6u * sizeof(N)));
+        assert(quads && nquads);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { rt = env.U32(env.out); assert(rt); });
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+
+    // One 4x4, 1-level MANAGED texture per format, written with LockRect.
+    for (size_t i = 0; i < cases.size(); ++i) {
+        s.ComOk(dev, kCreateTexture, [&env, i] { return std::vector<uint32_t>{4u, 4u, 1u, 0u, cases[i].fmt, 1u, env.out, 0u}; });
+        s.Host([&env, i] { texs[i] = env.U32(env.out); assert(texs[i]); });
+        s.ComOk(texs[i], kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+        s.Host([&env, i] {
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            assert(bits && pitch);
+            FillTexture(env, cases[i], pitch, bits);
+        });
+        s.ComOk(texs[i], kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+    }
+    // A red 2D texture, a volume texture and a cube map with one colour per face.
+    s.ComOk(dev, kCreateTexture, [&env] { return std::vector<uint32_t>{4u, 4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { red2d = env.U32(env.out); assert(red2d); });
+    FillLevel(s, env, red2d, {0u}, 4u, 4u, 0xFFFF0000u);
+    s.ComOk(dev, kCreateVolumeTexture, [&env] { return std::vector<uint32_t>{2u, 2u, 2u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { vol = env.U32(env.out); assert(vol); });
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { cube = env.U32(env.out); assert(cube); });
+    static const uint32_t face_colors[6] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u, 0xFFFF00FFu, 0xFF00FFFFu};
+    for (uint32_t f = 0; f < 6; ++f) FillLevel(s, env, cube, {f, 0u}, 4u, 4u, face_colors[f]);
+
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF123456u, FloatBits(1.0f), 0u}; });
+    for (const auto& rs : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}})
+        s.ComOk(dev, kSetRenderState, [rs] { return std::vector<uint32_t>{rs.first, rs.second}; });
+    // Stage 0: colour and alpha = TEXTURE; stage 1 off. POINT filtering, CLAMP.
+    for (const auto& ts : {std::array<uint32_t, 3>{0u, 1u, 2u}, {0u, 2u, 2u}, {0u, 4u, 2u}, {0u, 5u, 2u}, {1u, 1u, 1u}})
+        s.ComOk(dev, kSetTextureStageState, [ts] { return std::vector<uint32_t>{ts[0], ts[1], ts[2]}; });
+    for (const auto& sm : {std::pair<uint32_t, uint32_t>{5u, 1u}, {6u, 1u}, {7u, 0u}, {1u, 3u}, {2u, 3u}})
+        s.ComOk(dev, kSetSamplerState, [sm] { return std::vector<uint32_t>{0u, sm.first, sm.second}; });
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x004u | 0x100u | 0x10000u}; }); // XYZRHW | TEX1 | TEXCOORDSIZE3(0)
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const float x = static_cast<float>((i % 8) * 8), y = static_cast<float>((i / 8) * 8);
+        s.Host([&env, i, x, y] { WriteQuad(env, quads + static_cast<uint32_t>(i * 6u * sizeof(Q)), x, y, 0.5f, 0.5f, 0.0f); });
+        s.ComOk(dev, kSetTexture, [i] { return std::vector<uint32_t>{0u, texs[i]}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [i] { return std::vector<uint32_t>{4u, 2u, quads + static_cast<uint32_t>(i * 6u * sizeof(Q)), static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    // Row 3: red 2D on stage 0, then the volume on stage 0 (only SetTexture between the draws):
+    // white, not red. Then the cube map with texcoord directions +X, -Y, -Z.
+    const uint32_t row3 = 24u;
+    struct Dir { float x, u, v, w; };
+    static const Dir dirs[4] = {{0, 0.5f, 0.5f, 0}, {8, 0.5f, 0.5f, 0}, {16, 1, 0, 0}, {24, 0, -1, 0}};
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t va_off = (32u + k) * 6u * static_cast<uint32_t>(sizeof(Q));
+        s.Host([&env, k, va_off, row3] { WriteQuad(env, quads + va_off, dirs[k].x, static_cast<float>(row3), dirs[k].u, dirs[k].v, dirs[k].w); });
+        s.ComOk(dev, kSetTexture, [k] { return std::vector<uint32_t>{0u, k == 0 ? red2d : k == 1 ? vol : cube}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, quads + va_off, static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    {
+        const uint32_t va_off = 36u * 6u * static_cast<uint32_t>(sizeof(Q));
+        s.Host([&env, va_off, row3] { WriteQuad(env, quads + va_off, 32.0f, static_cast<float>(row3), 0.0f, 0.0f, -1.0f); });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, quads + va_off, static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    // Row 4: D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR (0x30000) into the cube, untransformed XYZ |
+    // NORMAL with identity matrices and D3DRS_LOCALVIEWER (142) FALSE. Eye ray (0, 0, 1): normal
+    // (0, 0, -1) reflects to -Z, normal (1, 0, 0) leaves it +Z, normal (0.7071, 0, -0.7071) turns it to +X.
+    s.ComOk(dev, kSetRenderState, [] { return std::vector<uint32_t>{142u, 0u}; });
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x002u | 0x010u}; });
+    s.ComOk(dev, kSetTextureStageState, [] { return std::vector<uint32_t>{0u, 11u, 0x30000u}; });
+    struct Nq { float x, nx, ny, nz; };
+    static const Nq nq[3] = {{0, 0, 0, -1}, {8, 1, 0, 0}, {16, 0.70710678f, 0, -0.70710678f}};
+    for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t va_off = k * 6u * static_cast<uint32_t>(sizeof(N));
+        s.Host([&env, k, va_off] { WriteNormalQuad(env, nquads + va_off, nq[k].x, 32.0f, nq[k].nx, nq[k].ny, nq[k].nz); });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, nquads + va_off, static_cast<uint32_t>(sizeof(N))}; });
+    }
+    s.ComOk(dev, kSetTextureStageState, [] { return std::vector<uint32_t>{0u, 11u, 0u}; });
+    s.ComOk(dev, kEndScene, {});
+
+    s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(bits && pitch >= W * 4u);
+        for (uint32_t y = 0; y < H; ++y) env.e.ReadGuestBytes(bits + y * pitch, &px[y * W], W * 4u);
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] {
+        auto at = [](uint32_t x, uint32_t y) { return px[y * W + x]; };
+        bool ok = true;
+        auto expect = [&ok](const char* what, uint32_t got, uint32_t want, int tol) {
+            const bool good = NearArgb(got, want, tol);
+            std::cout << "[test_d3d9_bridge] texfmt " << what << ": 0x" << std::hex << got << " want 0x" << want << std::dec
+                      << (good ? "" : "  <-- MISMATCH") << "\n";
+            ok &= good;
+        };
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const uint32_t x = static_cast<uint32_t>((i % 8) * 8 + 4), y = static_cast<uint32_t>((i / 8) * 8 + 4);
+            expect(cases[i].name, at(x, y), cases[i].want, 2);
+            // The reference rasterizer's decoder agrees with the hand-written texel.
+            std::vector<uint8_t> raw = RawTexture(cases[i]);
+            std::vector<uint32_t> dec;
+            const macky::softraster::Texture st{4u, 4u, cases[i].fmt, raw.data(), static_cast<uint32_t>(raw.size())};
+            assert(macky::softraster::DecodeTexture(st, dec) && dec.size() == 16u);
+            if (!NearArgb(dec[5], cases[i].want, 2)) {
+                std::cerr << "[test_d3d9_bridge] texfmt " << cases[i].name << ": DecodeTexture 0x" << std::hex << dec[5] << std::dec << "\n";
+                ok = false;
+            }
+        }
+        expect("2D before volume (red)", at(4, 28), 0xFFFF0000u, 0);
+        expect("volume on a FF stage (white, not the previous red)", at(12, 28), 0xFFFFFFFFu, 0);
+        expect("FF cube +X", at(20, 28), face_colors[0], 0);
+        expect("FF cube -Y", at(28, 28), face_colors[3], 0);
+        expect("FF cube -Z", at(36, 28), face_colors[5], 0);
+        expect("FF cube reflection -> -Z", at(4, 36), face_colors[5], 0);
+        expect("FF cube reflection -> +Z", at(12, 36), face_colors[4], 0);
+        expect("FF cube reflection -> +X", at(20, 36), face_colors[0], 0);
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] texfmt: " << cases.size() << " texture formats, FF cube maps and a volume stage on Metal OK.\n";
+    });
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -4562,6 +4789,7 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildCopyGpuScript(script, env);
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
+    if (gpu_ok) BuildTextureFormatGpuScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

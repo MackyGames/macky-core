@@ -3657,8 +3657,8 @@ FallbackReason ClassifyFallback(const char* why) {
     return FallbackReason::Other;
 }
 
-// A bound texture of another dimension than the one the sampler reads: a cube / volume on a
-// fixed-function stage (it samples 2D only: cube texgen is pending), or a pixel shader sampler
+// A bound texture of another dimension than the one the sampler reads: a volume on a
+// fixed-function stage (2D and cube only, FFP-01), or a pixel shader sampler
 // declared dcl_2d / dcl_cube / dcl_volume with a texture of another kind. The draw runs with
 // that sampler reading white. Not a fallback, but it must show up in the report.
 bool TextureKindMismatch(Bridge& b, uint32_t tex_obj, GpuTextureType want) {
@@ -3700,10 +3700,16 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
                 else g.extra_targets[i - 1] = extra[i - 1]->handle;
             }
             // extra_write_masks (D3DRS_COLORWRITEENABLE1..3) come from the draw cache.
+            // `g` starts from draw_cache.base (texture 0, Tex2D): a mismatched texture reads white.
             bool non2d = false;
             for (uint32_t s = 0; s < g.stage_count; ++s) {
                 const uint32_t obj = b.dev.textures[s];
-                if (TextureKindMismatch(b, obj, GpuTextureType::Tex2D)) { non2d = true; continue; }
+                // FFP-01: a cube map on a fixed-function stage is sampled as a cube (env maps with
+                // D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR); a volume still reads white.
+                const Res* tres = obj ? b.Find(obj) : nullptr;
+                const bool cube = tres && tres->kind == Kind::CubeTexture;
+                if (!cube && TextureKindMismatch(b, obj, GpuTextureType::Tex2D)) { non2d = true; continue; }
+                if (cube) g.stages[s].texture_type = GpuTextureType::Cube;
                 g.stages[s].texture = GpuTextureFor(b, obj);
                 ApplyTextureLod(b, obj, g.stages[s]);
             }

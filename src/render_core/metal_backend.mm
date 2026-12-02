@@ -2734,6 +2734,10 @@ static_assert(sizeof(FFTexGenUniformsCpu) == 80 + 80 * kGpuMaxTexCoords, "FFTexG
 static_assert(sizeof(FFBlendUniformsCpu) == 9 * 64 + 32, "FFBlendUniforms layout");
 static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
 
+// ff_fragment: stage n's cube map is at texture(kFfCubeTextureBase + n) (basic.metal FF_FRAGMENT_PARAMS).
+constexpr uint32_t kFfCubeTextureBase = 8;
+static_assert(kFfCubeTextureBase + kGpuMaxStages <= kGpuMaxSamplers, "FFP cube slots fit the fragment argument table");
+
 // ff_vertex function constants past the attribute slots (basic.metal).
 constexpr uint32_t kFfConstPoints = 17, kFfConstLighting = 18, kFfConstTexGen = 19, kFfConstVertexBlend = 20,
                    kFfConstIndexedBlend = 21, kFfConstTween = 22, kFfConstCount = 23;
@@ -4327,7 +4331,8 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
                 fu.stages[s].misc[0] = st.result_arg;
                 fu.stages[s].misc[3] = st.constant; // D3DTSS_CONSTANT (D3DCOLOR) for D3DTA_CONSTANT
-                fu.stages[s].misc[1] = st.texture && !(fb_unread & (1u << s)) ? 1u : 0u;
+                // has texture: 1 = 2D at texture(s), 2 = cube at texture(kFfCubeTextureBase + s) (FFP-01).
+                fu.stages[s].misc[1] = st.texture && !(fb_unread & (1u << s)) ? (st.texture_type == GpuTextureType::Cube ? 2u : 1u) : 0u;
                 const uint32_t tt = d.texcoords[s].transform;
                 fu.stages[s].misc[2] = ((tt & 0x100u) && (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u) ? 1u : 0u;
                 std::memcpy(fu.stages[s].bump, st.bump_mat, sizeof(fu.stages[s].bump));
@@ -4351,7 +4356,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
                 const uint64_t th_handle = s < stage_count && !(fb_unread & (1u << s)) ? st.texture : 0;
-                m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
+                const bool cube = st.texture_type == GpuTextureType::Cube;
+                // Every stage binds a 2D texture and a cube (white when unused): ff_fragment declares both.
+                m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(cube ? 0 : th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
+                m.EncFragmentTexture(m.TextureFor(cube ? th_handle : 0, GpuTextureType::Cube, st.srgb != 0), kFfCubeTextureBase + s);
                 m.EncFragmentSampler(m.SamplerFor(st), s);
                 m.MarkUse(th_handle);
             }
