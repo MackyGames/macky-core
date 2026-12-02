@@ -1135,6 +1135,9 @@ struct MetalBackend::Impl {
         float blend[4]{};
         // Fragment textures and samplers bound in this encoder (strong, like `pipeline`; held at
         // most until the pass ends).
+        // Bit i of *_set: slot i was bound in this encoder. The Metal 4 tables outlive the encoder, so a
+        // nil / 0 value must be written too (it is not what the table holds just because the shadow is empty).
+        uint32_t ftex_set = 0, fsmp_set = 0, vaddr_set = 0, faddr_set = 0;
         id<MTLTexture> ftex[kGpuMaxSamplers]{};
         id<MTLSamplerState> fsmp[kGpuMaxSamplers]{};
         uint64_t vaddr[kMaxBufferSlots]{}, faddr[kMaxBufferSlots]{}; // Metal 4: buffer addresses in the argument tables
@@ -1201,12 +1204,14 @@ struct MetalBackend::Impl {
         [off_encoder setVisibilityResultMode:mode offset:offset];
     }
     API_AVAILABLE(macos(26.0)) void VertexAddress(uint64_t gpu, uint32_t index) {
-        if (enc_shadow.vaddr[index] == gpu) return;
+        if ((enc_shadow.vaddr_set & (1u << index)) && enc_shadow.vaddr[index] == gpu) return;
+        enc_shadow.vaddr_set |= 1u << index;
         enc_shadow.vaddr[index] = gpu;
         [M4().vtable setAddress:gpu atIndex:index];
     }
     API_AVAILABLE(macos(26.0)) void FragmentAddress(uint64_t gpu, uint32_t index) {
-        if (enc_shadow.faddr[index] == gpu) return;
+        if ((enc_shadow.faddr_set & (1u << index)) && enc_shadow.faddr[index] == gpu) return;
+        enc_shadow.faddr_set |= 1u << index;
         enc_shadow.faddr[index] = gpu;
         [M4().ftable setAddress:gpu atIndex:index];
     }
@@ -1268,13 +1273,15 @@ struct MetalBackend::Impl {
         return true;
     }
     void EncFragmentTexture(id<MTLTexture> t, uint32_t index) {
-        if (enc_shadow.ftex[index] == t) return;
+        if ((enc_shadow.ftex_set & (1u << index)) && enc_shadow.ftex[index] == t) return;
+        enc_shadow.ftex_set |= 1u << index;
         enc_shadow.ftex[index] = t;
         MACKY_IF_M4(*this) { [M4().ftable setTexture:t.gpuResourceID atIndex:index]; return; }
         [off_encoder setFragmentTexture:t atIndex:index];
     }
     void EncFragmentSampler(id<MTLSamplerState> st, uint32_t index) {
-        if (enc_shadow.fsmp[index] == st) return;
+        if ((enc_shadow.fsmp_set & (1u << index)) && enc_shadow.fsmp[index] == st) return;
+        enc_shadow.fsmp_set |= 1u << index;
         enc_shadow.fsmp[index] = st;
         MACKY_IF_M4(*this) { [M4().ftable setSamplerState:st.gpuResourceID atIndex:index]; return; }
         [off_encoder setFragmentSamplerState:st atIndex:index];
@@ -4408,7 +4415,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 if (!th_handle) {
                     m.EncFragmentTexture(m.fallback_white_tex, s);
                     m.EncFragmentTexture(m.fallback_white_cube, kFfCubeTextureBase + s);
-                    if (!m.enc_shadow.fsmp[s]) m.EncFragmentSampler(m.SamplerFor(st), s);
+                    if (!(m.enc_shadow.fsmp_set & (1u << s))) m.EncFragmentSampler(m.SamplerFor(st), s);
                     continue;
                 }
                 const bool cube = st.texture_type == GpuTextureType::Cube;
