@@ -108,7 +108,10 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_winmm_mmio.cpp
     src/x86_recomp/x86_shims_crt_printf.cpp
     src/x86_recomp/x86_shims_dxdiag.cpp
+    src/x86_recomp/x86_guest_modules.cpp
+    src/x86_recomp/image_snapshot.cpp
     src/steam_bridge/steam_bridge.cpp
+    src/steam_bridge/steamclient_x86.cpp
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
     src/dev_console/dev_console_panel.mm
@@ -317,6 +320,17 @@ target_link_libraries(test_win32_system
 
 add_test(NAME win32_system COMMAND test_win32_system)
 
+add_executable(test_x86_guest_modules
+    tests/test_x86_guest_modules.cpp
+)
+
+target_link_libraries(test_x86_guest_modules
+    PRIVATE
+        macky_core
+)
+
+add_test(NAME x86_guest_modules COMMAND test_x86_guest_modules)
+
 add_executable(test_x86_hybrid
     tests/test_x86_hybrid.cpp
 )
@@ -523,7 +537,7 @@ add_test(NAME win32_cred COMMAND test_win32_cred)
 
 # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
 # checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge)
+foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge test_x86_guest_modules)
     target_compile_options(${macky_test} PRIVATE -UNDEBUG)
 endforeach()
 

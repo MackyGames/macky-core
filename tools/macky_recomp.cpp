@@ -2,7 +2,11 @@
 //
 //   macky_recomp <pe32.exe> --coverage <dir> --out <module.dylib>
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
-//                [--lift-section NAME]... [--explain 0xVA]... [--progress]
+//                [--lift-section NAME]... [--explain 0xVA]... [--progress] [--image-snapshot FILE]
+//
+// --image-snapshot FILE: code the protection decrypted in memory (X86HybridExecutor::SetDecryptedImageSnapshot,
+// a file under the user's Application Support), laid over the exe's bytes before lifting. The module's image
+// hash is then the decrypted one, and the executor switches it on only once this run's live code matches.
 //
 // --explain 0xVA (repeatable): after lifting, print for each VA the functions whose blocks
 // contain it (block kind, interpreter-stub reason) and whether it is a native entry; then exit
@@ -20,6 +24,7 @@
 // work dir (default <out>.work); an unchanged chunk is not recompiled. Nothing here is a game
 // file to commit: the module comes from the user's own exe.
 
+#include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/x86_lifter.hpp"
 
@@ -47,7 +52,7 @@ namespace {
 void Usage() {
     std::cerr << "Usage: macky_recomp <pe32.exe> --coverage <coverage_dir> --out <output.dylib>\n"
                  "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
-                 "                    [--lift-section NAME]...\n";
+                 "                    [--lift-section NAME]... [--image-snapshot FILE]\n";
 }
 
 std::string Quote(const std::string& s) { // POSIX shell single quotes
@@ -88,7 +93,7 @@ std::string Hex(uint32_t v) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string exe, coverage_dir, out, work_dir;
+    std::string exe, coverage_dir, out, work_dir, image_snapshot;
     std::vector<std::string> extra_sections;
     std::vector<uint32_t> explain_vas;
     bool progress = false; // --progress: "MACKY_PROGRESS <analyze|compile|link> <done> <total>" lines for macky/prepare.hpp
@@ -105,6 +110,7 @@ int main(int argc, char** argv) {
         if (a == "--coverage") { if (!value(coverage_dir)) return Usage(), 1; }
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
+        else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
         else if (a == "--progress") progress = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
         else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
@@ -130,6 +136,16 @@ int main(int argc, char** argv) {
     if (!pe.LoadFromFile(exe)) {
         std::cerr << "[macky_recomp] cannot load PE32: " << exe << "\n";
         return 1;
+    }
+    if (!image_snapshot.empty()) {
+        // Code a protection decrypts in memory (SteamStub): lift it as it runs (macky/image_snapshot.hpp).
+        macky::ImageSnapshot snap;
+        std::string snap_err;
+        if (!macky::ReadImageSnapshot(image_snapshot, &snap, &snap_err) || !macky::ApplyImageSnapshot(pe, snap, &snap_err)) {
+            std::cerr << "[macky_recomp] --image-snapshot: " << snap_err << "\n";
+            return 1;
+        }
+        std::cout << "  --image-snapshot: " << snap.ranges.size() << " range(s) of decrypted code laid over the file\n";
     }
     const macky::PeSection* text = pe.FindSectionByName(".text");
     if (!text || text->raw_size == 0) {

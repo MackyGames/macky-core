@@ -215,6 +215,64 @@ public:
     // -1: not a guest thread handle, 0: running (or suspended), 1: finished.
     int ThreadHandleState(uint32_t handle) const;
 
+    // ---- Guest modules: real DLLs of the game and host-implemented DLLs (x86_guest_modules.cpp) ----
+    // A module the guest sees as loaded: a real PE32 DLL mapped from disk (LoadGuestDll) or a DLL whose
+    // exports are host handlers (RegisterHostModule, e.g. steamclient.dll over steam_bridge). Both get a
+    // real HMODULE (their image base, with a PE header there) that GetModuleHandle, GetProcAddress,
+    // GetModuleFileName and GetModuleHandleEx(FROM_ADDRESS) answer like Windows.
+    struct GuestModule {
+        std::string name;        // normalized file name: lower case, no path, no ".dll" ("steam_api")
+        std::string guest_path;  // Windows path (GetModuleFileName)
+        uint32_t base = 0;
+        uint32_t size = 0;       // SizeOfImage
+        uint32_t entry = 0;      // DllMain VA (0: none)
+        bool host = false;       // exports are host handlers
+        uint32_t refs = 0;       // LoadLibrary count (FreeLibrary never unmaps: see sintomas.md)
+        std::unordered_map<std::string, uint32_t> exports; // name -> VA
+        std::unordered_map<uint32_t, uint32_t> ordinals;   // ordinal -> VA
+        std::unordered_map<std::string, std::string> forwarders; // name -> "DLL.Function"
+        std::vector<uint32_t> tls_callbacks;
+    };
+    // Lower-case file name without directory or ".dll" (Windows' module-name comparison).
+    static std::string NormalizeModuleName(std::string name);
+    // Opt-in: LoadLibrary / static imports of a DLL that is not a shimmed system DLL map the real PE
+    // when the file exists (next to the exe, in the current directory, or at an absolute guest path).
+    // Off (default): those names keep today's behaviour (synthetic handle for the exe's own imports,
+    // NULL for the rest), so games that never asked for it see no change.
+    void SetGameDllLoading(bool on) { game_dll_loading_ = on; }
+    bool GameDllLoading() const { return game_dll_loading_; }
+    // Maps a PE32 DLL from a guest path (Win32Vfs resolves it), applies base relocations when its
+    // preferred base is taken, binds its imports (shims by name, other guest DLLs by export), and
+    // queues its TLS callbacks and DllMain(DLL_PROCESS_ATTACH). Returns the base; already loaded:
+    // the same base (refs + 1). 0 and `error` on failure. The queued initializers run through
+    // RunPendingDllInits (LoadLibrary does it) or, for the exe's static imports, before its entry point.
+    // initialize = false maps and binds the image without queueing them (an image whose code must not run,
+    // e.g. Valve's steamclient.dll whose exports a host module takes over).
+    uint32_t LoadGuestDll(const std::string& guest_path, std::string* error = nullptr, bool initialize = true);
+    // After LoadPe, with SetGameDllLoading(true): loads each non-system DLL the exe imports and that
+    // exists on disk, and points those IAT slots at its exports (Windows' loader does it before the
+    // entry point). Names that are not found keep their trampolines.
+    bool BindStaticGameDlls(std::string* error = nullptr);
+    // A DLL implemented by the host: a small guest image with a PE header and an export table whose
+    // entries are stubs that jump to `exports` handlers (stdcall/thiscall/cdecl: the handler pops
+    // what the callee would). Registered at once; LoadLibrary(name or path) returns its base.
+    uint32_t RegisterHostModule(const std::string& guest_path, const std::vector<std::pair<std::string, ImportHandler>>& exports);
+    const GuestModule* FindGuestModule(const std::string& name_or_path) const;
+    const GuestModule* GuestModuleAt(uint32_t va) const; // module whose image contains va
+    // Export VA of a loaded guest module (by name, or by ordinal when name is empty), 0 if absent.
+    uint32_t GuestModuleExport(uint32_t base, const std::string& name, uint16_t ordinal = 0);
+    // From an import handler: runs every queued DLL initializer (TLS callbacks, then DllMain) as guest
+    // code, dependencies first, then calls done(ok). ok is false when a DllMain returned FALSE.
+    using DllInitDone = std::function<void(bool ok, HybridCpuState& cpu, X86HybridExecutor& exec)>;
+    void RunPendingDllInits(HybridCpuState& cpu, DllInitDone done);
+    bool HasPendingDllInits() const { return !pending_dll_inits_.empty(); }
+    void CancelPendingDllInits() { pending_dll_inits_.clear(); }
+    // Current handler for an import name (to wrap it), or an empty function.
+    ImportHandler ImportHandlerFor(const std::string& function_name) const {
+        auto it = import_handlers_.find(function_name);
+        return it == import_handlers_.end() ? ImportHandler() : it->second;
+    }
+
     // Virtual clock: guest time advances with executed instructions (1000 per microsecond, a
     // 2008-era CPU) plus explicit Sleep()s. Deterministic, so runs are reproducible, and
     // every timer API (timeGetTime, GetTickCount, QueryPerformanceCounter) agrees with the others.
@@ -326,6 +384,15 @@ public:
     // entries. Call after LoadPe: the module must match this ABI and the loaded exe's code.
     // The module stays loaded until the executor is destroyed.
     bool LoadLiftedModule(const std::string& dylib_path, std::string& error_out);
+    // Protected exes whose code exists only after the protection decrypts it in memory (macky/image_snapshot.hpp).
+    // With a path set: the first time an import is called from .text after .text was rewritten (the game's own
+    // code is running, decrypted by the protection in this run), the live .text is saved there (only when it
+    // changed), and every module LoadLiftedModule deferred is switched on if that live code hashes the same
+    // as the snapshot it was lifted from. LoadLiftedModule defers a module whose image hash matches the exe
+    // only with the snapshot laid over it: before that point, the lifted code does not exist in memory.
+    void SetDecryptedImageSnapshot(const std::string& path) { decrypted_snapshot_path_ = path; }
+    bool DecryptedCodeReached() const { return decrypted_reached_; }
+    size_t DeferredLiftedModules() const { return deferred_lifted_.size(); }
     void ClearLiftedFunctions() { lifted_fns_.clear(); lifted_bits_.clear(); }
     size_t LiftedFunctionCount() const { return lifted_fns_.size(); }
     struct LiftedStats {
@@ -402,6 +469,31 @@ private:
     static void LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp);
     static void LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name);
     void RegisterBuiltinShims();
+    void RegisterModuleShims(); // LoadLibrary / GetModuleHandle / GetProcAddress family (x86_guest_modules.cpp)
+    std::string decrypted_snapshot_path_;
+    bool decrypted_reached_ = false;
+    struct DeferredLifted {
+        LiftedCallFn call = nullptr;
+        std::vector<uint32_t> entries;
+        uint32_t text_rva = 0;
+        uint32_t text_size = 0;
+        uint32_t text_hash = 0; // SnapshotBytesHash of the snapshot's .text
+    };
+    std::vector<DeferredLifted> deferred_lifted_;
+    void OnDecryptedCodeReached();
+    // Guest modules (see GuestModule). Keyed by normalized name.
+    std::map<std::string, GuestModule> guest_modules_;
+    std::vector<uint32_t> pending_dll_inits_; // bases whose initializers have not run, in run order
+    bool game_dll_loading_ = false;
+    uint32_t process_init_tramp_ = 0;         // RunFromEntry: runs pending DLL initializers, then the entry
+    uint32_t next_dll_tls_index_ = 1;         // implicit TLS of DLLs: index 0 is the exe's
+    struct DllTls { uint32_t index = 0; std::vector<uint8_t> init; uint32_t size = 0; };
+    std::vector<DllTls> dll_tls_;
+    // Guest range for an image of `size` bytes: `preferred` if wholly free, else any free gap (0: none).
+    uint32_t MapImageRange(uint32_t preferred, uint32_t size);
+    uint32_t TrampolineForName(const std::string& name); // existing trampoline of that import, or a new one
+    std::string FindGameDllFile(const std::string& name_or_path) const; // host path, empty if none
+    uint32_t LoadGuestDllInternal(const std::string& guest_path, const std::string& host_path, std::string* error, int depth, bool initialize = true);
     void RegisterKernelShims();
     void RegisterWin32UiShims();
     void RegisterDirectXShims();
