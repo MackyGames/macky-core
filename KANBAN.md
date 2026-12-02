@@ -57,6 +57,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-02: **D3D9 lote 2, `ProcessVertices` rápido (N-03):** lotes de 32 vértices con NEON, sin JIT, mismos bytes que el intérprete en las pruebas diferenciales. `--pv` 459 → 40 ns por vértice; `--pv-probe` 2,20 → 0,86 µs; resto dentro del ruido. N-09 sin hacer (Wine y DXVK se contradicen). Shaders con `if`/`break` por vértice siguen de a uno. Sin medir en la app.
 - [x] 2026-12-02: **Herramientas internas:** `tools/preparar.sh`, `tools/macky` (analizar, brechas, log, funcion, probar, nuevo), `tools/ghidra/` con decompilador arm64 y opciones `MACKY_BUILD_TOOLS/TESTS`. Guía: [tools/README.md](tools/README.md).
 - [x] 2026-12-02: **D3D9 lote 5, costo por draw (N-08):** texturas, samplers, direcciones de buffer, relleno y sesgo solo se ligan si cambian (sombra por pase con retención). `--ffp` −28 %, por defecto −12 % en el banco (carga 3-4). Prueba `BuildBindShadowGpuScript`. N-10 sin hacer (compilaría al jugar). Sin medir en la app.
 - [x] 2026-12-02: **D3D9 lote 3, buffers (N-04, N-05, `cfb3f30`):** DISCARD solo descarta en DEFAULT; un buffer bloqueado 3+ veces guarda su staging (tope 16 MB). `--lock` −12,4 %, resto dentro del ruido. Sin verificar en la app; riesgo: un juego que escriba tras `Unlock` vería esos bytes en el siguiente `Lock`.
