@@ -54,6 +54,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-02: **D3D9 lote 6 (N-07), sin cambio de caps:** Metal mezcla y filtra R32F (prueba nueva), pero anunciarlo cambia cómo muestrea el juego (`0xecf730`, `0xecfa30`). Por probar en la app: R32F con filtro y anisotropía en cubos (pasos en `docs/d3d9-brechas.md`).
 - [x] 2026-12-02: **D3D9 lote 1, medir (auditoría 2026-12-02):** `d3d9_bench --pv/--lock/--tex/--ffp`, `--runs`, `--against`; `MACKY_D3D9_STATS=N`; límite de log por método; `MACKY_D3D9_SWVP_CONSTS` (diagnóstico). Bases en `docs/medicion.md`. `fb712c9` (cubo en FFP) cuesta +13-15 % por draw FFP en el banco; no explica la caída del juego, que sigue sin causa.
 - [x] 2026-12-02: **Confirmado en la app por `sims2-mac` (`/tmp/sims2_valida.log`):** Sims de la ficha de Lápida sin rojo ni T, `slot85` sin errores. Faltan otras familias, y silo/granero en Colinas.
 - [x] 2026-12-01: **D3D9 `ProcessVertices` con VS: salida por semántica y `POSITION` sin transformar (`8e317ec`, `6646c95`):** en Vista Gentil los Sims en vivo salían rojos en T porque `ProcessVertices` (slot 85) devolvía `INVALIDCALL` en silencio 12 veces: exigía `POSITIONT` en la decl de salida. Ahora, como DXVK (`d3d9_swvp_emu.cpp`), cada elemento toma la salida del shader de la misma semántica; solo `POSITIONT` pasa por w y viewport. Cada `INVALIDCALL` deja su razón en el log. Por confirmar en la app: línea `ProcessVertices: vs_X_Y -> output decl: …` y ningún `slot85 -> hr=0x8876086c`.
