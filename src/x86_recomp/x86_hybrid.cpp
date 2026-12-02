@@ -2399,6 +2399,18 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     struct TraceEnv {
         std::unordered_set<uint32_t> eips;
         uint64_t from = 0, count = 0;
+        // Cheap pre-filters for the per-instruction check: `on` is false for an absent or empty
+        // list (zero cost); otherwise a [min, max] range test and an 8 KB hashed bitmap reject
+        // almost every EIP before the unordered_set lookup.
+        bool on = false;
+        uint32_t min_eip = 0, span = 0;
+        std::vector<uint64_t> filter;
+        static uint32_t Slot(uint32_t eip) { return (eip ^ (eip >> 16)) & 0xFFFFu; }
+        bool MayMatch(uint32_t eip) const {
+            if (eip - min_eip > span) return false;
+            const uint32_t h = Slot(eip);
+            return (filter[h >> 6] >> (h & 63u)) & 1u;
+        }
         TraceEnv() {
             if (const char* tf = std::getenv("MACKY_TRACE_FROM")) from = std::strtoull(tf, nullptr, 0);
             if (const char* tc = std::getenv("MACKY_TRACE_COUNT")) count = std::strtoull(tc, nullptr, 0);
@@ -2411,6 +2423,19 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     eips.insert(static_cast<uint32_t>(std::strtoul(list.substr(pos, comma - pos).c_str(), nullptr, 0)));
                     pos = comma + 1;
                 }
+            }
+            if (!eips.empty()) {
+                on = true;
+                uint32_t lo = UINT32_MAX, hi = 0;
+                filter.assign(1024, 0);
+                for (uint32_t e : eips) {
+                    lo = std::min(lo, e);
+                    hi = std::max(hi, e);
+                    const uint32_t h = Slot(e);
+                    filter[h >> 6] |= 1ull << (h & 63u);
+                }
+                min_eip = lo;
+                span = hi - lo;
             }
         }
     };
@@ -2448,11 +2473,55 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         std::string dir;
         uint32_t base = 0, size = 0;
         std::vector<uint8_t> bits;
-        std::set<std::tuple<uint8_t, uint32_t, uint32_t>> edges;
-        std::unordered_map<uint32_t, uint32_t> prev_eip; // per thread
+        // Edges in a flat open-addressing table (exact, no fingerprints): inserting an edge that is
+        // already there costs one hashed probe, with no allocation. Save() sorts them into the same
+        // (kind, from, to) order the old std::set gave, so edges.txt is byte-identical.
+        struct Edge { uint32_t from = 0, to = 0, kind1 = 0; }; // kind1 = kind + 1, 0 = empty slot
+        std::vector<Edge> table;
+        size_t count = 0, mask = 0;
+        // Previous interpreted EIP per thread, indexed by tid - 1001 (tids are handed out in order).
+        std::vector<uint32_t> prev_vec;
+        std::unordered_map<uint32_t, uint32_t> prev_far; // tids beyond kPrevDirect (never in practice)
+        enum : uint32_t { kFirstTid = 1001u, kPrevDirect = 1u << 16 };
         static const char* Kind(uint8_t k) {
             static const char* n[] = {"br", "call", "icall", "ijmp", "ret"};
             return n[k < 5 ? k : 0];
+        }
+        uint32_t& Prev(uint32_t tid) {
+            const uint32_t i = tid - kFirstTid;
+            if (i >= kPrevDirect) return prev_far[tid];
+            if (i >= prev_vec.size()) prev_vec.resize(std::max<size_t>(i + 1u, prev_vec.size() * 2u), 0u);
+            return prev_vec[i];
+        }
+        static size_t Hash(uint8_t kind, uint32_t from, uint32_t to) {
+            uint64_t h = (static_cast<uint64_t>(from) << 32 | to) * 0x9E3779B97F4A7C15ull;
+            h ^= static_cast<uint64_t>(kind) * 0xC2B2AE3D27D4EB4Full;
+            h ^= h >> 29;
+            h *= 0xBF58476D1CE4E5B9ull;
+            return static_cast<size_t>(h ^ (h >> 32));
+        }
+        void Grow() {
+            std::vector<Edge> old;
+            old.swap(table);
+            table.assign(old.empty() ? 1024u : old.size() * 2u, Edge{});
+            mask = table.size() - 1u;
+            for (const Edge& e : old) {
+                if (!e.kind1) continue;
+                size_t i = Hash(static_cast<uint8_t>(e.kind1 - 1u), e.from, e.to) & mask;
+                while (table[i].kind1) i = (i + 1u) & mask;
+                table[i] = e;
+            }
+        }
+        void AddEdge(uint8_t kind, uint32_t from, uint32_t to) {
+            if ((count + 1u) * 2u > table.size()) Grow(); // load factor <= 0.5
+            size_t i = Hash(kind, from, to) & mask;
+            const uint32_t k1 = static_cast<uint32_t>(kind) + 1u;
+            while (table[i].kind1) {
+                if (table[i].kind1 == k1 && table[i].from == from && table[i].to == to) return;
+                i = (i + 1u) & mask;
+            }
+            table[i] = Edge{from, to, k1};
+            ++count;
         }
         void Load() {
             std::ifstream in(fs::path(dir) / "exec.bin", std::ios::binary);
@@ -2461,7 +2530,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             std::ifstream e(fs::path(dir) / "edges.txt");
             std::string k; uint32_t f = 0, to = 0;
             while (e >> k >> std::hex >> f >> to >> std::dec) {
-                for (uint8_t i = 0; i < 5; ++i) if (k == Kind(i)) edges.insert({i, f, to});
+                for (uint8_t i = 0; i < 5; ++i) if (k == Kind(i)) AddEdge(i, f, to);
             }
         }
         ~Coverage() {
@@ -2470,11 +2539,15 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             fs::create_directories(dir, ec);
             std::ofstream b(fs::path(dir) / "exec.bin", std::ios::binary);
             b.write(reinterpret_cast<const char*>(bits.data()), static_cast<std::streamsize>(bits.size()));
+            std::vector<std::tuple<uint8_t, uint32_t, uint32_t>> sorted;
+            sorted.reserve(count);
+            for (const Edge& e : table) if (e.kind1) sorted.emplace_back(static_cast<uint8_t>(e.kind1 - 1u), e.from, e.to);
+            std::sort(sorted.begin(), sorted.end());
             std::ofstream e(fs::path(dir) / "edges.txt");
-            for (auto& [k, f, to] : edges) e << Kind(k) << std::hex << " " << f << " " << to << std::dec << "\n";
+            for (auto& [k, f, to] : sorted) e << Kind(k) << std::hex << " " << f << " " << to << std::dec << "\n";
             uint64_t n = 0;
             for (uint8_t v : bits) n += static_cast<uint64_t>(__builtin_popcount(v));
-            std::fprintf(stderr, "[coverage] %llu instruction addresses, %zu edges -> %s\n", static_cast<unsigned long long>(n), edges.size(), dir.c_str());
+            std::fprintf(stderr, "[coverage] %llu instruction addresses, %zu edges -> %s\n", static_cast<unsigned long long>(n), count, dir.c_str());
         }
     };
     static Coverage coverage;
@@ -2489,7 +2562,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
     // A nested run starts where lifted code handed over (s.interp, an import's return): the
     // previous interpreted EIP of this thread did not jump here, so it is no arrival either.
     if (nested && !coverage.dir.empty()) {
-        coverage.prev_eip[CurrentThreadId()] = cpu.eip;
+        coverage.Prev(CurrentThreadId()) = cpu.eip;
         // ...but when lifted code CALLed this address (a function the module does not have: return
         // address on top of the stack, a `call rel32` to exactly this address right before it;
         // indirect ones are left to the lifter's vtable rule) that arrival is real and native
@@ -2501,11 +2574,12 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             if (ReadGuestBytes(ret - 5u, b, 5) && b[0] == 0xE8) {
                 int32_t rel = 0;
                 std::memcpy(&rel, b + 1, 4);
-                if (ret + static_cast<uint32_t>(rel) == cpu.eip) coverage.edges.insert({1, ret - 5u, cpu.eip});
+                if (ret + static_cast<uint32_t>(rel) == cpu.eip) coverage.AddEdge(1, ret - 5u, cpu.eip);
             }
         }
     }
 
+    const bool cov_on = !coverage.dir.empty(); // fixed for the whole run: one predictable branch per step
     for (uint64_t step = first_step; step < max_steps; ++step) {
         ++lifted_stats_.interp_steps;
         if (nested && (cpu.eip & 0xFFFF0000u) == kNativeReturnBase) {
@@ -2541,10 +2615,10 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             res.steps_executed = step;
             return res;
         }
-        if (!coverage.dir.empty()) {
+        if (cov_on) {
             const uint32_t off = cpu.eip - coverage.base;
             const uint32_t tid = CurrentThreadId();
-            uint32_t& prev = coverage.prev_eip[tid];
+            uint32_t& prev = coverage.Prev(tid);
             if (off < coverage.size) {
                 coverage.bits[off >> 3] |= static_cast<uint8_t>(1u << (off & 7u));
                 const uint32_t poff = prev - coverage.base;
@@ -2560,7 +2634,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                         const uint8_t r = (pb[i + 1] >> 3) & 7u;
                         kind = (r == 2 || r == 3) ? 2 : (r == 4 || r == 5) ? 3 : 0;
                     } else if (pb[i] == 0xC3 || pb[i] == 0xC2) kind = 4;
-                    coverage.edges.insert({kind, prev, cpu.eip});
+                    coverage.AddEdge(kind, prev, cpu.eip);
                 }
             }
             prev = cpu.eip;
@@ -2592,7 +2666,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                          static_cast<unsigned long long>(step), cpu.eip, cpu.regs[0], cpu.regs[1], cpu.regs[2], cpu.regs[3], cpu.regs[4],
                          cpu.regs[5], cpu.regs[6], cpu.regs[7], cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]);
         }
-        if (!trace_eips.empty() && trace_eips.count(cpu.eip)) {
+        if (trace_env.on && trace_env.MayMatch(cpu.eip) && trace_eips.count(cpu.eip)) {
             uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
             ReadGuestU32(cpu.regs[4], s0); ReadGuestU32(cpu.regs[4] + 4, s1); ReadGuestU32(cpu.regs[4] + 8, s2); ReadGuestU32(cpu.regs[4] + 12, s3);
             std::fprintf(stderr, "[trace] tid=%u step=%llu ", CurrentThreadId(), static_cast<unsigned long long>(step));
@@ -2748,7 +2822,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 // 428a86"), and the recompiler would take that return address, in the middle of
                 // the caller, as a function root.
                 auto after_native = [&] {
-                    if (!coverage.dir.empty()) coverage.prev_eip[CurrentThreadId()] = cpu.eip;
+                    if (!coverage.dir.empty()) coverage.Prev(CurrentThreadId()) = cpu.eip;
                 };
                 if (nested) {
                     if (CallLifted(cpu, step, lf->second)) { after_native(); continue; } // failures unwind to the outermost call
