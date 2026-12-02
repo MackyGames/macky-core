@@ -206,12 +206,12 @@ bool BuildChunk(const Options& o, const std::string& sha, RunStats* stats) {
 void FlushQueue(const std::string& state_dir, const Sender& sender, std::chrono::steady_clock::time_point deadline, RunStats* stats) {
     for (const std::string& f : QueuedFiles(state_dir)) {
         const double left = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
-        if (left < 0.2) break;
+        if (left < 0.2) { if (stats) stats->stop_reason = "presupuesto"; break; }
         std::string body;
         std::error_code ec;
         if (!ReadFile(f, &body) || body.empty()) { fs::remove(f, ec); continue; }
         const SendResult r = sender(body, left);
-        if (r == SendResult::Retry) break;
+        if (r == SendResult::Retry) { if (stats) stats->stop_reason = "reintento"; break; }
         fs::remove(f, ec);
         if (stats) (r == SendResult::Sent ? stats->sent : stats->dropped)++;
     }

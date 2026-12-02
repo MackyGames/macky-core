@@ -34,6 +34,7 @@ namespace {
 
 Options g_options;
 std::atomic<bool> g_clean_exit{false};
+std::string g_last_send = "ninguno"; // last HTTP status / error, for the exit log
 bool g_installed = false;
 
 NSURLSession* EphemeralSession(double timeout) {
@@ -55,6 +56,8 @@ void ExitHook() {
         const RunStats st = RunUpload(g_options, sha, HttpSender(g_options.endpoint_url));
         std::fprintf(stderr, "[cache] chunks=%u enviados=%u descartados=%u en_cola=%u pso+=%u dir+=%llu aristas+=%llu\n", st.chunks_built, st.sent,
                      st.dropped, st.still_queued, st.pso_lines, (unsigned long long)st.addrs, (unsigned long long)st.edges);
+        if (st.still_queued > 0 || st.dropped > 0)
+            std::fprintf(stderr, "[cache] cola no vaciada: motivo=%s ultimo_envio=%s\n", *st.stop_reason ? st.stop_reason : "-", g_last_send.c_str());
     }
 }
 
@@ -76,8 +79,11 @@ Sender HttpSender(const std::string& endpoint_url) {
             __block SendResult result = SendResult::Retry;
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
             NSURLSessionDataTask* task = [EphemeralSession(timeout) dataTaskWithRequest:req completionHandler:^(NSData*, NSURLResponse* resp, NSError* err) {
-                if (!err && [resp isKindOfClass:NSHTTPURLResponse.class]) {
+                if (err) {
+                    g_last_send = std::string("error ") + std::to_string((long)err.code) + " " + err.localizedDescription.UTF8String;
+                } else if ([resp isKindOfClass:NSHTTPURLResponse.class]) {
                     const NSInteger c = ((NSHTTPURLResponse*)resp).statusCode;
+                    g_last_send = "HTTP " + std::to_string((long)c);
                     if (c >= 200 && c < 300) result = SendResult::Sent;
                     else if (c == 429 || c >= 500) result = SendResult::Retry;
                     else result = SendResult::Drop;
@@ -87,6 +93,7 @@ Sender HttpSender(const std::string& endpoint_url) {
             [task resume];
             if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.5) * NSEC_PER_SEC))) != 0) {
                 [task cancel];
+                g_last_send = "tiempo agotado";
                 return SendResult::Retry;
             }
             return result;

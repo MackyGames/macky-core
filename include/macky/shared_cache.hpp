@@ -40,7 +40,7 @@ struct Options {
     std::string seed_base_url;        // "" = off; {game_id} and {exe_sha256} are expanded, e.g. <worker>/v1/seed/{game_id}/{exe_sha256}/
     std::string seed_public_key_hex;  // Ed25519 public key of the maintainers (64 hex)
     std::function<void(const seed::Result&)> on_seed; // hook: result.recompile -> rebuild the native module next start
-    double budget_seconds = 3.0;  // wall time the exit upload may take
+    double budget_seconds = 12.0; // wall time the exit upload may take (a send takes ~1-2 s with TLS)
     size_t max_body_bytes = 240 * 1024;   // Worker limit is 256 KB
     size_t max_pso_lines = 400;           // per upload
     size_t max_addrs = 100000;            // per upload (Worker limit 100000)
@@ -71,6 +71,8 @@ struct RunStats {
     uint32_t sent = 0;
     uint32_t dropped = 0;
     uint32_t still_queued = 0;
+    // Why FlushQueue stopped before emptying the queue: "" (it emptied), "presupuesto" (time ran out) or "reintento" (a send asked to retry).
+    const char* stop_reason = "";
     uint32_t pso_lines = 0;
     uint64_t addrs = 0;
     uint64_t edges = 0;

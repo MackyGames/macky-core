@@ -151,6 +151,9 @@ int main() {
     sends = 0;
     st = RunUpload(none, sha, never);
     assert(sends == 0 && st.still_queued == 1);
+    assert(std::string(st.stop_reason) == "presupuesto");
+    st = RunUpload(small, sha, fail);
+    assert(std::string(st.stop_reason) == "reintento");
 
     // ---- body limit: many lines are split into several chunks, each under the limit ----
     fs::remove_all(root / "state");
