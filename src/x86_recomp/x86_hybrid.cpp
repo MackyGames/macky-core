@@ -20,6 +20,7 @@
 #include <unordered_set>
 
 #include <dlfcn.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -1257,13 +1258,97 @@ void X86HybridExecutor::SleepCurrentThread(uint64_t micros) {
         threads_[current_thread_idx_].wake_us = (micros >= UINT64_MAX - now) ? UINT64_MAX : now + micros;
         threads_[current_thread_idx_].block_deadline_us = UINT64_MAX;
     }
+    // A wait: the time the host spent beyond the virtual clock passes now. The wake time was
+    // fixed first (the caller computed `micros` from the clock before the catch-up), so a sleep
+    // that real time already covered ends at once, as a late Sleep on Windows does.
+    if (clock_policy_ == ClockPolicy::kWallSync) CatchUpToWall();
     RequestYield();
 }
 
+// ClockPolicy::kWallSync (see the header). Caps: one catch-up adds at most kMaxCatchUpUs (a host
+// hitch longer than that, e.g. a debugger stop or a cold compile inside an import, is forgiven
+// instead of handing the guest one giant frame); a lead over the wall above kMaxLeadUs is
+// forgiven at idle instead of freezing the guest to pay it back. kIdleChunkUs bounds one host
+// sleep while some thread is blocked (its wait may be satisfied by host input meanwhile).
+namespace {
+constexpr uint64_t kMaxCatchUpUs = 250000;
+constexpr uint64_t kMaxLeadUs = 250000;
+constexpr uint64_t kIdleChunkUs = 2000;
+constexpr uint64_t kIdleSleepSliceUs = 10000; // all asleep: wake this often to honor RequestStop
+} // namespace
+
+int64_t X86HybridExecutor::HostMicros() {
+    static const mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t{};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    const uint64_t ticks = mach_absolute_time();
+    return static_cast<int64_t>(static_cast<unsigned __int128>(ticks) * tb.numer / (static_cast<uint64_t>(tb.denom) * 1000u));
+}
+
+void X86HybridExecutor::CatchUpToWall() {
+    const int64_t wall = WallVirtualMicros();
+    const uint64_t now = PeekVirtualMicros();
+    if (wall <= static_cast<int64_t>(now)) return;
+    uint64_t lag = static_cast<uint64_t>(wall) - now;
+    if (lag > kMaxCatchUpUs) {
+        wall_anchor_us_ += static_cast<int64_t>(lag - kMaxCatchUpUs);
+        clock_sync_stats_.forgiven_us += lag - kMaxCatchUpUs;
+        lag = kMaxCatchUpUs;
+    }
+    clock_offset_us_ += lag;
+    ++clock_sync_stats_.catchups;
+    clock_sync_stats_.catchup_us += lag;
+}
+
+// Every live thread is idle and the next event is `target`. Returns where the clock may jump:
+// `target` once the wall has reached it. All asleep: nothing but time can wake anyone, so the host
+// sleeps the whole way (in slices, for RequestStop). Some thread blocked: one short host sleep,
+// then the blocked waits retry (host input may satisfy them) and the scheduler comes back here.
+uint64_t X86HybridExecutor::PaceIdleToWall(uint64_t now, uint64_t target, bool all_asleep) {
+    int64_t wall = WallVirtualMicros();
+    if (static_cast<int64_t>(now) > wall + static_cast<int64_t>(kMaxLeadUs)) {
+        const int64_t excess = static_cast<int64_t>(now) - wall - static_cast<int64_t>(kMaxLeadUs);
+        wall_anchor_us_ -= excess;
+        clock_sync_stats_.forgiven_us += static_cast<uint64_t>(excess);
+        wall += excess;
+    }
+    if (static_cast<int64_t>(target) <= wall) return target;
+    const int64_t start = HostMicros();
+    do {
+        if (StopRequested()) { wall = static_cast<int64_t>(target); break; }
+        const uint64_t gap = static_cast<uint64_t>(static_cast<int64_t>(target) - wall);
+        const uint64_t chunk = std::min<uint64_t>(gap, all_asleep ? kIdleSleepSliceUs : kIdleChunkUs);
+        usleep(static_cast<useconds_t>(chunk));
+        wall = WallVirtualMicros();
+    } while (all_asleep && wall < static_cast<int64_t>(target));
+    ++clock_sync_stats_.idle_waits;
+    clock_sync_stats_.idle_wait_us += static_cast<uint64_t>(HostMicros() - start);
+    if (all_asleep || wall >= static_cast<int64_t>(target)) return target;
+    return std::max<uint64_t>(now, static_cast<uint64_t>(std::max<int64_t>(wall, 0)));
+}
+
 uint64_t X86HybridExecutor::VirtualMicros() {
+    const bool wall = clock_policy_ == ClockPolicy::kWallSync;
+    if (wall) CatchUpToWall();
     uint64_t us = current_step_ / kStepsPerMicro + clock_offset_us_;
-    if (us <= last_clock_us_) us = last_clock_us_ + 1; // strictly increasing: callers divide by deltas
+    if (us <= last_clock_us_) {
+        // Strictly increasing (callers divide by deltas), so a query in the same microsecond
+        // adds 1 us. Deterministic: a loop polling the clock thus moves it 1 us per query, ahead
+        // of real time. Wall sync: that +1 us may not outrun the wall, so a query costs at least
+        // one host microsecond (as QueryPerformanceCounter on the ACPI/HPET timers of 2008 did,
+        // ~1 us): a busy wait on the clock ends after its real duration, not 10x sooner.
+        if (wall) {
+            while (HostMicros() <= last_query_host_us_) {
+            }
+            CatchUpToWall();
+            us = current_step_ / kStepsPerMicro + clock_offset_us_;
+        }
+        if (us <= last_clock_us_) us = last_clock_us_ + 1;
+    }
     last_clock_us_ = us;
+    if (wall) last_query_host_us_ = HostMicros();
     return us;
 }
 
@@ -1721,6 +1806,7 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
         std::chrono::steady_clock::time_point t;
         uint64_t step = 0, frames = 0, virt_us = 0;
         LiftedStats ls;
+        ClockSyncStats cs;
     };
     static Mark last;
     static uint32_t tick = 0;
@@ -1730,7 +1816,7 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     const uint64_t frames = fm ? fm->frames.load(std::memory_order_relaxed) : 0;
     const uint64_t virt = PeekVirtualMicros();
     if (last.step == 0) {
-        last = Mark{now, step, frames, virt, lifted_stats_};
+        last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_};
         return;
     }
     const double dt = std::chrono::duration<double>(now - last.t).count();
@@ -1739,14 +1825,17 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     const double interp = static_cast<double>(lifted_stats_.interp_steps - last.ls.interp_steps);
     std::fprintf(stderr,
                  "[perf] step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM present/s=%.1f virt/wall=%.3f interp=%.1f%% "
-                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk\n",
+                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk clock=%s catchup=%.0fms/s idle_wait=%.0fms/s\n",
                  static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
                  static_cast<double>(frames - last.frames) / dt, static_cast<double>(virt - last.virt_us) / 1e6 / dt,
                  steps > 0 ? 100.0 * interp / steps : 0.0,
                  static_cast<double>(lifted_stats_.native_calls - last.ls.native_calls) / dt / 1e3,
                  static_cast<double>(lifted_stats_.import_calls - last.ls.import_calls) / dt / 1e3,
-                 static_cast<double>(lifted_stats_.interp_handoffs - last.ls.interp_handoffs) / dt / 1e3);
-    last = Mark{now, step, frames, virt, lifted_stats_};
+                 static_cast<double>(lifted_stats_.interp_handoffs - last.ls.interp_handoffs) / dt / 1e3,
+                 clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
+                 static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt);
+    last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_};
 }
 
 void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
@@ -1763,6 +1852,10 @@ void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     }
     slice_blocked_ = false;
     idle_slices_ = did_work ? 0 : idle_slices_ + 1;
+    // kWallSync rule (1) at every switch too (each 4096 steps or yield): a sleeper (the vsync
+    // wait, the audio mixer's 10 ms tick) wakes on real time even while another thread keeps the
+    // virtual CPU busy and the host runs it below 1000 steps/us (Sims 2's logo: 430-760M/s).
+    if (clock_policy_ == ClockPolicy::kWallSync) CatchUpToWall();
     const size_t n = threads_.size();
     auto live = [&](size_t i) { return !threads_[i].finished && !threads_[i].suspended; };
     uint64_t now = PeekVirtualMicros();
@@ -1781,6 +1874,7 @@ void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     if (!just_woke && (awake == 0 || idle_slices_ >= awake)) { // the virtual CPU is idle
         if (next_event == UINT64_MAX) next_event = now + 1000u; // deadlock: keep time moving
         ReportStalledThreads(now);
+        if (clock_policy_ == ClockPolicy::kWallSync) next_event = PaceIdleToWall(now, next_event, awake == 0);
         if (next_event > now) clock_offset_us_ += next_event - now;
         now = PeekVirtualMicros();
         idle_slices_ = 0;
@@ -2138,6 +2232,13 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     }
     clock_offset_us_ = 0;
     last_clock_us_ = 0;
+    if (const char* cp = std::getenv("MACKY_CLOCK")) { // det | wall: overrides SetClockPolicy
+        if (std::strcmp(cp, "det") == 0) clock_policy_ = ClockPolicy::kDeterministic;
+        else if (std::strcmp(cp, "wall") == 0) clock_policy_ = ClockPolicy::kWallSync;
+    }
+    wall_anchor_us_ = HostMicros(); // virtual 0 = now
+    last_query_host_us_ = 0;
+    clock_sync_stats_ = ClockSyncStats{};
     if (const char* ww = std::getenv("MACKY_WATCH_WRITE")) watch_write_va_ = static_cast<uint32_t>(std::strtoul(ww, nullptr, 0));
     // 0 (or UINT64_MAX) = no budget: interactive play only stops on a halt, RequestStop or an
     // error. Any other value is an exact budget (tests, benchmarks, smoke runs).

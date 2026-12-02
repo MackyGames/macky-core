@@ -5,6 +5,8 @@
 #include "macky/x86_hybrid.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <unistd.h>
 #include <cassert>
 #include <cmath>
@@ -431,12 +433,155 @@ void TestSsePackedSingle() {
     std::cout << "[test_x86_hybrid] SSE CMPPS/MOVMSKPS/CVTDQ2PS/CVTTPS2DQ/CMPSS, SSE3 MOVSLDUP/HADDPS OK.\n";
 }
 
+const char* PolicyName(macky::X86HybridExecutor::ClockPolicy p) {
+    return p == macky::X86HybridExecutor::ClockPolicy::kWallSync ? "wall" : "det";
+}
+
+struct TimedRun {
+    macky::HybridRunResult res;
+    double wall_ms = 0.0;
+    macky::X86HybridExecutor::ClockSyncStats sync;
+};
+
+// Runs `code` (imports in IAT order from 0x403060) under `policy`; `setup` may register handlers.
+TimedRun RunTimed(const std::vector<uint8_t>& code, const std::vector<std::string>& imports,
+                  macky::X86HybridExecutor::ClockPolicy policy, uint64_t max_steps,
+                  const std::function<void(macky::X86HybridExecutor&)>& setup = {}) {
+    auto bytes = BuildImportPe32(code, imports);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    exec.SetClockPolicy(policy);
+    assert(exec.LoadPe(pe));
+    if (setup) setup(exec);
+    TimedRun r;
+    const auto t0 = std::chrono::steady_clock::now();
+    r.res = exec.RunFromEntry(max_steps);
+    r.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    r.sync = exec.GetClockSyncStats();
+    return r;
+}
+
+/**
+ * A busy wait on QueryPerformanceCounter for 20 ms (a frame limiter or a player that spins on the
+ * clock). Deterministic: every query adds at least 1 us (strictly increasing clock), so the wait
+ * is ~20000 queries and ends as fast as the host runs them, ahead of real time. Wall sync: a
+ * query never moves the clock past the host's, so the wait ends after ~20 ms of real time with
+ * a few hundred thousand steps (not the 20M a steps-only 20 ms would take). Also the benchmark of
+ * one time import (7-instruction loop + QPC, interpreted), printed for both policies.
+ */
+void TestBusyWaitOnQpcFollowsWall() {
+    // IAT: 0x403060 QueryPerformanceCounter
+    const std::vector<uint8_t> code = {
+        0x68, 0x00, 0x20, 0x40, 0x00,             // push 0x402000
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [QPC]            (start)
+        0x33, 0xF6,                               // xor esi, esi
+        0x68, 0x08, 0x20, 0x40, 0x00,             // loop: push 0x402008
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [QPC]            (now)
+        0x46,                                     // inc esi
+        0xA1, 0x08, 0x20, 0x40, 0x00,             // mov eax, [0x402008]
+        0x2B, 0x05, 0x00, 0x20, 0x40, 0x00,       // sub eax, [0x402000]
+        0x3D, 0x40, 0x0D, 0x03, 0x00,             // cmp eax, 200000 (20 ms at 10 MHz)
+        0x72, 0xE2,                               // jb loop
+        0x8B, 0xC6,                               // mov eax, esi (iterations)
+        0xC3,                                     // ret
+    };
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    const TimedRun det = RunTimed(code, {"QueryPerformanceCounter"}, P::kDeterministic, 100000000);
+    const TimedRun wall = RunTimed(code, {"QueryPerformanceCounter"}, P::kWallSync, 100000000);
+    assert(det.res.halted_cleanly && wall.res.halted_cleanly);
+    assert(det.res.exit_eax >= 19000u && det.res.exit_eax <= 20001u); // 1 us per query
+    assert(wall.wall_ms >= 19.0 && wall.wall_ms < 500.0);             // real time, not ahead
+    assert(wall.res.exit_eax <= 20001u);                              // never 2 queries per host us
+    assert(wall.res.steps_executed < 2000000u);                       // no 20M steps burned
+    const double det_ns = det.wall_ms * 1e6 / det.res.exit_eax, wall_ns = wall.wall_ms * 1e6 / wall.res.exit_eax;
+    std::cout << "[test_x86_hybrid] busy wait on QPC, 20 ms: det " << det.res.exit_eax << " queries in " << det.wall_ms
+              << " ms wall (" << det_ns << " ns per QPC iteration), wall " << wall.res.exit_eax << " queries in "
+              << wall.wall_ms << " ms (" << wall_ns << " ns/iteration, " << wall.res.steps_executed << " steps, "
+              << wall.sync.catchups << " catch-ups) OK.\n";
+}
+
+/**
+ * Sleep(30) and WaitForSingleObject(never-signaled event, 30) on the only thread. Deterministic:
+ * the idle clock jumps at once (no real wait). Wall sync: the jump waits on the host until real
+ * time gets there (the guest never runs ahead of the wall while idle), and the 30 ms still read 30.
+ */
+void TestTimedWaitsPacedByWall() {
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    // IAT: 0x403060 Sleep, 0x403064 GetTickCount
+    const std::vector<uint8_t> sleep_code = {
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x8B, 0xF0,                               // mov esi, eax
+        0x6A, 0x1E,                               // push 30
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [Sleep]
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x2B, 0xC6,                               // sub eax, esi
+        0xC3,                                     // ret
+    };
+    // IAT: 0x403060 CreateEventA, 0x403064 WaitForSingleObject
+    const std::vector<uint8_t> wait_code = {
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x01, 0x6A, 0x00, // CreateEventA(NULL, manual, unsignaled, NULL)
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [CreateEventA]
+        0x6A, 0x1E, 0x50,                         // push 30, push eax
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [WaitForSingleObject]
+        0xC3,                                     // ret (WAIT_TIMEOUT)
+    };
+    for (P p : {P::kDeterministic, P::kWallSync}) {
+        const TimedRun s = RunTimed(sleep_code, {"Sleep", "GetTickCount"}, p, 1000000);
+        assert(s.res.halted_cleanly && s.res.exit_eax >= 30u && s.res.exit_eax <= 32u);
+        const TimedRun w = RunTimed(wait_code, {"CreateEventA", "WaitForSingleObject"}, p, 1000000);
+        assert(w.res.halted_cleanly && w.res.exit_eax == 0x102u); // WAIT_TIMEOUT
+        if (p == P::kWallSync) {
+            assert(s.wall_ms >= 28.0 && s.sync.idle_waits > 0u);
+            assert(w.wall_ms >= 28.0 && w.sync.idle_waits > 0u);
+        } else {
+            assert(s.wall_ms < 25.0 && w.wall_ms < 25.0); // instant jumps, nothing waits on the host
+            assert(s.sync.idle_waits == 0u && s.sync.catchups == 0u);
+        }
+        std::cout << "[test_x86_hybrid] Sleep(30) / WaitForSingleObject(30) (" << PolicyName(p) << "): " << s.wall_ms
+                  << " / " << w.wall_ms << " ms wall OK.\n";
+    }
+}
+
+/**
+ * A host hitch (here an import that blocks the host 400 ms, like a cold compile or a debugger
+ * stop) is not handed to the guest whole under wall sync: one catch-up adds at most 250 ms and
+ * the rest is forgiven. The deterministic clock never sees it.
+ */
+void TestHostHitchCatchUpIsCapped() {
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    // IAT: 0x403060 GetTickCount, 0x403064 HostStall (test-only import)
+    const std::vector<uint8_t> code = {
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x8B, 0xF0,                               // mov esi, eax
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // call [HostStall]
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x2B, 0xC6,                               // sub eax, esi
+        0xC3,                                     // ret
+    };
+    auto stall = [](macky::X86HybridExecutor& e) {
+        e.RegisterImportHandler("HostStall", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor&) -> bool {
+            usleep(400000);
+            cpu.regs[0] = 0;
+            return true;
+        });
+    };
+    const TimedRun det = RunTimed(code, {"GetTickCount", "HostStall"}, P::kDeterministic, 100000, stall);
+    const TimedRun wall = RunTimed(code, {"GetTickCount", "HostStall"}, P::kWallSync, 100000, stall);
+    assert(det.res.halted_cleanly && wall.res.halted_cleanly);
+    assert(det.res.exit_eax <= 1u);
+    assert(wall.res.exit_eax >= 249u && wall.res.exit_eax <= 300u);
+    assert(wall.sync.forgiven_us >= 100000u);
+    std::cout << "[test_x86_hybrid] host hitch of 400 ms: det " << det.res.exit_eax << " ms, wall " << wall.res.exit_eax
+              << " ms (forgiven " << wall.sync.forgiven_us / 1000 << " ms) OK.\n";
+}
+
 /**
  * QueueUserAPC wakes a thread blocked in SleepEx(INFINITE, TRUE): the APC runs in that thread
  * and SleepEx returns WAIT_IO_COMPLETION. EA's GZ threads sleep this way and are woken by an
  * empty APC; before the fix the APC was dropped and the sleeper never woke (the join hangs).
  */
-void TestQueueUserApcWakesAlertableSleep() {
+void TestQueueUserApcWakesAlertableSleep(macky::X86HybridExecutor::ClockPolicy policy) {
     // IAT: 0x403060 CreateThread, 0x403064 QueueUserAPC, 0x403068 SleepEx, 0x40306C WaitForSingleObject
     std::vector<uint8_t> code = {
         0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0 (lpThreadId), 0 (flags), 0 (param)
@@ -475,6 +620,7 @@ void TestQueueUserApcWakesAlertableSleep() {
     macky::PeImage pe;
     assert(pe.LoadFromBytes(bytes));
     macky::X86HybridExecutor exec;
+    exec.SetClockPolicy(policy);
     assert(exec.LoadPe(pe));
     auto res = exec.RunFromEntry(2000000);
     assert(res.halted_cleanly);
@@ -482,7 +628,7 @@ void TestQueueUserApcWakesAlertableSleep() {
     uint32_t apc_data = 0;
     assert(exec.ReadGuestU32(0x00402000u, apc_data));
     assert(apc_data == 0x11223344u);
-    std::cout << "[test_x86_hybrid] QueueUserAPC wakes SleepEx(INFINITE, TRUE) OK.\n";
+    std::cout << "[test_x86_hybrid] QueueUserAPC wakes SleepEx(INFINITE, TRUE) (" << PolicyName(policy) << ") OK.\n";
 }
 
 /**
@@ -490,7 +636,7 @@ void TestQueueUserApcWakesAlertableSleep() {
  * virtual CPU (1000 steps/us). Before, Sleep jumped the global clock and the worker got a
  * single 4096-step quantum, so a real-time thread (EA's audio mixer) starved everyone else.
  */
-void TestSleepOnlyBlocksCaller() {
+void TestSleepOnlyBlocksCaller(macky::X86HybridExecutor::ClockPolicy policy) {
     // IAT: 0x403060 CreateThread, 0x403064 Sleep, 0x403068 GetTickCount
     std::vector<uint8_t> code = {
         0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0, 0, 0
@@ -515,14 +661,25 @@ void TestSleepOnlyBlocksCaller() {
     macky::PeImage pe;
     assert(pe.LoadFromBytes(bytes));
     macky::X86HybridExecutor exec;
+    exec.SetClockPolicy(policy);
     assert(exec.LoadPe(pe));
+    const auto t0 = std::chrono::steady_clock::now();
     auto res = exec.RunFromEntry(50000000);
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     assert(res.halted_cleanly);
-    assert(res.exit_eax >= 10u && res.exit_eax <= 12u);
     uint32_t spins = 0;
     assert(exec.ReadGuestU32(0x00402000u, spins));
-    assert(spins > 4000000u); // ~5M two-instruction iterations in 10 ms
-    std::cout << "[test_x86_hybrid] Sleep blocks only the caller (" << spins << " worker spins) OK.\n";
+    if (policy == macky::X86HybridExecutor::ClockPolicy::kDeterministic) {
+        assert(res.exit_eax >= 10u && res.exit_eax <= 12u);
+        assert(spins > 4000000u); // ~5M two-instruction iterations in 10 ms
+    } else {
+        // Wall sync: the sleeper wakes on real time (the switch catch-up) even though the busy
+        // worker never waits; the worker got what the host ran in those 10 ms.
+        assert(res.exit_eax >= 10u && res.exit_eax <= 60u);
+        assert(spins > 0u && wall_ms >= 9.0);
+    }
+    std::cout << "[test_x86_hybrid] Sleep blocks only the caller (" << PolicyName(policy) << ", " << spins
+              << " worker spins, " << res.exit_eax << " ms virtual, " << wall_ms << " ms wall) OK.\n";
 }
 
 /**
@@ -531,7 +688,7 @@ void TestSleepOnlyBlocksCaller() {
  * FILETIME that loop never ended and "Creating Pets" hung. Same loop here: wait until the
  * FILETIME has advanced one second, counting the Sleep(250) calls.
  */
-void TestSystemTimeAdvancesWithVirtualClock() {
+void TestSystemTimeAdvancesWithVirtualClock(macky::X86HybridExecutor::ClockPolicy policy) {
     // IAT: 0x403060 GetSystemTimeAsFileTime, 0x403064 Sleep, 0x403068 GetLocalTime
     std::vector<uint8_t> code = {
         0x68, 0x00, 0x20, 0x40, 0x00,             // push 0x402000
@@ -558,6 +715,7 @@ void TestSystemTimeAdvancesWithVirtualClock() {
     macky::PeImage pe;
     assert(pe.LoadFromBytes(bytes));
     macky::X86HybridExecutor exec;
+    exec.SetClockPolicy(policy);
     assert(exec.LoadPe(pe));
     auto res = exec.RunFromEntry(2000000); // a frozen clock never leaves the loop
     assert(res.halted_cleanly);
@@ -570,7 +728,8 @@ void TestSystemTimeAdvancesWithVirtualClock() {
     uint16_t st[8]{};
     assert(exec.ReadGuestBytes(0x00402020u, st, sizeof(st)));
     assert(st[0] >= 2022 && st[1] >= 1 && st[1] <= 12 && st[3] >= 1 && st[3] <= 31 && st[2] <= 6);
-    std::cout << "[test_x86_hybrid] GetSystemTimeAsFileTime advances with the virtual clock (" << sleeps << " sleeps) OK.\n";
+    std::cout << "[test_x86_hybrid] GetSystemTimeAsFileTime advances with the virtual clock (" << PolicyName(policy) << ", "
+              << sleeps << " sleeps) OK.\n";
 }
 
 /**
@@ -1660,9 +1819,14 @@ int main() {
     TestMmxPacked();
     TestSse2PackedDouble();
     TestSsePackedSingle();
-    TestQueueUserApcWakesAlertableSleep();
-    TestSleepOnlyBlocksCaller();
-    TestSystemTimeAdvancesWithVirtualClock();
+    for (auto p : {macky::X86HybridExecutor::ClockPolicy::kDeterministic, macky::X86HybridExecutor::ClockPolicy::kWallSync}) {
+        TestQueueUserApcWakesAlertableSleep(p);
+        TestSleepOnlyBlocksCaller(p);
+        TestSystemTimeAdvancesWithVirtualClock(p); // Sims 2 "Creating Pets" ID generator (0x407c7d)
+    }
+    TestBusyWaitOnQpcFollowsWall();
+    TestTimedWaitsPacedByWall();
+    TestHostHitchCatchUpIsCapped();
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
     TestSehContinueExecution();
