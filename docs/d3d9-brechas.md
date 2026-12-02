@@ -133,12 +133,42 @@ Revisado en desensamblado de `rld-s2mg/Sims2EP9.exe`, contando los `push`. Ese e
 | N-04 | `DISCARD` y `NOOVERWRITE` se aceptan en buffers MANAGED; DXVK los ignora fuera de DEFAULT (`d3d9_device.cpp:5463-5467`). Tras `a8631f2`, un `DISCARD` parcial deja bytes de otro buffer | Buffers pool 1, uso 0x10. No vimos qué flags pasa | `bridge:777-812`, `818-846` | Visual | S | Media [H] |
 | N-05 | Cada `Lock` copia de `host` a memoria del juego y cada `Unlock` copia de vuelta y luego a la GPU | 29 % del hilo estaba en `Lock` antes de `a8631f2`; falta volver a medir | `LockSub:758`, `LockBuffer:777`, `UnlockBuffer:818`, `UnlockSub:850`, `GpuBufferFor:~2637` | CPU | M | Media |
 | N-06 | A8, A4R4G4B4, R8G8B8 y otros se convierten a 32 bits en CPU; un cambio resube **todos** los niveles; `UpdateTexture` no usa el rectángulo sucio (RES-04, RES-07) | A8 es el formato más usado en la etapa 0 | `GpuTextureFor:2566-2620`, `UpdateTexture:4578` | CPU y memoria (A8 ocupa 4×) | M | Alta en el código; baja en con qué frecuencia cambian |
-| N-07 | R32F responde "no" a filtro y mezcla sin mirar la GPU | `22/0x20001/3/114` ×15 en `retratos_ref`. No sé si pregunta el motor o D3DX | `shims:1047` | Camino elegido (¿sombras?) | S | Baja [H] |
+| N-07 | R32F responde "no" a filtro y mezcla. **Revisado: se deja así**; falta la A/B en la app (nota abajo) | `22/0x20001/3/114` ×15 en `retratos_ref` y en `live`. Pregunta el motor (`0xecf730`), no D3DX. El "no" hace que muestree R32F sin suavizar (`0xecfa30`) | `D3d9FormatSupported` en `shims` | Imagen de las texturas R32F (¿sombras?) | S | Alta en el mecanismo [V]; baja en qué se vería [App] |
 | N-08 | Costo fijo de `MetalBackend::Draw`: ~81 % del draw del banco | 800–3.400 draws por cuadro en los logs | `mb:3723`, `RingBytes mb:1217`, `EncShaderConstants mb:3214` | CPU | M | Alta en el banco; media en el juego |
 | N-09 | `ProcessVertices` de función fija a destino sin POSITIONT responde error | No visto | `bridge:2950` (`PvOutputLayout`) | Visual | S | Baja [H] |
 | N-10 | Draw por GPU con más de 256 constantes: lee solo c0–c255 | El motor permite 1024 en software (índice 0x11) y 256 en hardware (0x10). No vimos la línea `constants past c255` | `bridge:3686` | Visual | M | Baja [H] |
 | N-11 | Falta un interruptor para probar `MaxVertexShaderConst` | Caso (a) | `bridge:4283` | Decisión | S | Alta |
 | N-12 | El juego no pide `FPU_PRESERVE` (0x2). En Windows, D3D9 pondría las cuentas decimales del procesador (x87) en 24 bits | `behavior=0x180` en los logs [V] | `bridge` no lo menciona; no revisé la CPU | Cálculos del juego | M | Baja [H]. Es de CPU: fuera de los lotes |
+
+#### Nota de N-07: qué pregunta el juego y qué decidimos
+
+**Respuesta corta:** no cambiamos ningún formato ni cap. Nuestra GPU sí filtra y mezcla R32F (prueba `TestBackendR32fFilterAndBlend`, Metal 4 y Metal 3). Pero contestar "sí" cambia cómo el juego dibuja, y eso solo se ve jugando.
+
+**Cómo pregunta el motor** [V, desensamblado de `rld-s2mg`]
+
+- Recorre todos los formatos con una lista de 11 tipos de uso (`0x13fe898`): `0x6b1040` pregunta uno; `0x6b0ea0` junta los que respondieron "sí".
+- De esa lista, `0x678100` escoge el que tiene **menos bits** de color que alcancen. Por eso un formato nuevo puede ganarle al que hoy se usa.
+- `0xf489a0` crea los render target de textura. Con la bandera `+0x28 & 4` pide 32 bits en un solo canal, o sea R32F, y solo exige uso "render target" (clase 8, `0xf48a23`). Eso ya lo contestamos "sí".
+- `0xecf730` pregunta si una textura se puede filtrar. Si es "no", `0xecfa30` pone filtro POINT, sin mips ni anisotropía. También la usan las validaciones `0x6bed00` y `0x6befc0`.
+
+| Consulta (uso/tipo/formato) | Quién pregunta | Con "sí" | Con "no" | Tarjetas 2004-2008 [conocimiento general, sin medir] | DXVK / Wine | Decisión |
+|---|---|---|---|---|---|---|
+| `0x20001/3` R32F, filtro | `0xecf730` desde `0xecfa30` | Conserva lineal | POINT | GeForce 6/7 no; GeForce 8 y Radeon HD 2000 sí | DXVK no mira el bit de filtro: "sí" si es destino y se muestrea. Wine: según el driver | Sin cambio, **por probar en la app** |
+| `0x80001/3` R32F, mezcla | `0x6b1040`, clase 7; listas usadas en `0x9ecb27` y `0xf48a5d` | Entra a la lista | No entra | Igual que filtro | DXVK pregunta a la GPU (`CheckDeviceVkFormat`). Wine: según el driver | Sin cambio: no vimos quién la necesita; la bandera 4 va por la clase 8 |
+| `0x80001/3` y `0x1/3` R5G6B5, X1R5G5B5, A1R5G5B5 | mismas listas | Podría ganarle a otro formato si se piden 16 bits | Hoy el escogido es otro | R5G6B5 sí en general | DXVK sí si la GPU puede | Sin cambio: `ToMtlTargetFormat` no los crea como destino |
+| Otros destinos: L8, A8L8, A8, A4R4G4B4, R3G3B2, 115, 116, DXT, YUV | barrido de las listas | Entra a la lista | No entra | 116 y L8 varían; DXT y YUV no | DXVK según la GPU | Sin cambio: el backend no los crea |
+| `0x0/3` 35 y 111–116 (textura normal) | barrido, 1 vez | Entra a la lista | No entra | Varía | DXVK sí si la GPU puede | Sin cambio: el bridge no sube esos formatos |
+| `0x2/1` 73, 79, 83 (D15S1, D24X4S4, D24FS8) | `0x6b02d0`, con `CheckDepthStencilMatch` | Entra a la lista | Usa otro (D24S8, 75) | Casi ninguna | DXVK según su tabla | Sin cambio: D24S8 ya se usa |
+| Cap anisotropía en cubos (`CubeTextureFilterCaps` 0x400 / 0x4000000) | `0xed12b0` | Conserva anisotropía en cubos | Baja a lineal | Muchas sí | Según la GPU | Sin cambio: puede costar velocidad; **por probar en la app** |
+
+**Por probar en la app (R32F con filtro).** Dos compilaciones iguales, salvo que la de prueba quita `kUsageQueryFilter` de la condición de R32F en `D3d9FormatSupported`:
+
+1. Correr las dos con la misma partida, misma cámara y mismo nivel gráfico, en la escena de `retratos_ref` (ahí salieron las 15 consultas). Guardar un log por corrida.
+2. Comprobar que `22/0x20001/3/114` sale en `CheckDeviceFormat NOTAVAILABLE` sin el cambio y ya no sale con él. Si no sale en la corrida sin el cambio, la escena no sirve.
+3. Comparar capturas (bordes de sombras), `MACKY_D3D9_STATS` y que no cambie el nivel que escogió `Graphics Rules.sgr`.
+4. Solo si se ve igual o mejor y no baja la velocidad, se anuncia.
+
+La prueba de cubos es igual: encender 0x400 y 0x4000000 en `CubeTextureFilterCaps` (`w[17]`) y mirar agua y reflejos. Antes hay que probar en Metal que el backend aplica anisotropía a cubos.
 
 ### 5. Lotes (ordenados por impacto en Sims 2)
 

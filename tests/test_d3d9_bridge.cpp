@@ -495,6 +495,8 @@ void BuildCapsScript(Script& s, Env& env) {
     ExpectFormat(s, env, kUsageRt, kRtypeSurface, 114u, kOk);   // R32F
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, 35u, kOk);    // A2R10G10B10
     ExpectFormat(s, env, kUsageRt | 0x80000u, kRtypeTexture, 114u, kNotAvailable); // R32F + QUERY_POSTPIXELSHADER_BLENDING
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, 114u, kOk);                      // R32F: Sims2EP9 0xf48a23 (class 8)
+    ExpectFormat(s, env, kUsageRt | 0x20000u, kRtypeTexture, 114u, kNotAvailable); // R32F + QUERY_FILTER: 0xecf730 (N-07)
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, 116u, kNotAvailable);            // A32B32G32R32F: not yet
     // Not on the GPU yet: depth textures, cube / volume render targets, autogen on volumes,
     // vertex texture fetch.
@@ -2698,6 +2700,65 @@ void TestBackendMrtAndFloatTargets(macky::MetalBackend& gpu) {
     gpu.DestroyRenderTarget(rt1);
     gpu.DestroyRenderTarget(rt0);
     std::cout << "[test_d3d9_bridge] mrt_float: oC0/oC1 to two targets, RGBA16F unclamped (2.5), A2R10G10B10, R16F sampling on Metal OK.\n";
+}
+
+// N-07: what Metal does with R32F, the evidence for CheckDeviceFormat(R32F + QUERY_FILTER /
+// QUERY_POSTPIXELSHADER_BLENDING). The GPU does both on Apple Silicon; the answer stays NOTAVAILABLE
+// because Sims2EP9 0xecfa30 switches R32F samplers to POINT on that "no" (docs/d3d9-brechas.md N-07).
+void TestBackendR32fFilterAndBlend(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t rt32 = gpu.CreateRenderTarget(2, 1, macky::GpuTextureFormat::R32F);
+    const uint64_t out = gpu.CreateRenderTarget(W, H);
+    assert(rt32 && out);
+    const auto read32 = [&](float (&v)[2]) { const bool ok = gpu.ReadRenderTargetRaw(rt32, v, sizeof(v)); assert(ok); };
+    const auto no_depth = [](macky::GpuDrawDesc& d) { d.depth_test = d.depth_write = false; };
+
+    // Blending ONE + ONE: 64/255 drawn twice gives 128/255.
+    gpu.ClearRenderTarget(rt32, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    for (int i = 0; i < 2; ++i) {
+        const bool ok = DrawQuad(gpu, rt32, 0, 0, 0, 2, 1, 0.5f, 0xFF400000u, [&](macky::GpuDrawDesc& d) {
+            no_depth(d);
+            d.blend = true; d.src_blend = 2; d.dst_blend = 2;
+        });
+        assert(ok);
+    }
+    float v[2] = {};
+    read32(v);
+    assert(std::abs(v[0] - 128.0f / 255.0f) < 1e-3f && std::abs(v[1] - 128.0f / 255.0f) < 1e-3f);
+
+    // Filtering: texels 0 and 1, sampled half way between their centres: LINEAR 0.5, POINT 0 or 1.
+    gpu.ClearRenderTarget(rt32, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    bool ok = DrawQuad(gpu, rt32, 0, 1, 0, 2, 1, 0.5f, 0xFFFF0000u, no_depth);
+    assert(ok);
+    read32(v);
+    assert(v[0] == 0.0f && v[1] == 1.0f);
+    const auto sample = [&](uint32_t filter) {
+        struct TVtx { float x, y, z, w; uint32_t c; float u, v; };
+        const float fw = float(W), fh = float(H);
+        const TVtx q[6] = {{0, 0, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}, {fw, 0, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f},
+                           {0, fh, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}, {fw, 0, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f},
+                           {fw, fh, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}, {0, fh, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}};
+        const bool drawn = DrawQuad(gpu, out, 0, 0, 0, fw, fh, 0.5f, 0xFFFFFFFFu, [&](macky::GpuDrawDesc& d) {
+            no_depth(d);
+            d.streams[0].data = q; d.streams[0].size = sizeof(q); d.streams[0].stride = sizeof(TVtx);
+            d.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 20};
+            d.stages[0].color_op = 2; d.stages[0].color_arg1 = 2;
+            d.stages[0].texture = rt32;
+            d.stages[0].mag_filter = d.stages[0].min_filter = filter;
+        });
+        assert(drawn);
+        std::vector<uint32_t> px(W * H);
+        const bool read = gpu.ReadRenderTarget(out, px.data(), nullptr);
+        assert(read);
+        return (px[4 * W + 4] >> 16) & 0xFFu;
+    };
+    const uint32_t linear = sample(2), point = sample(1);
+    if (linear < 127 || linear > 128) std::cerr << "[test_d3d9_bridge] R32F linear red " << linear << "\n";
+    assert(linear >= 127 && linear <= 128);
+    assert(point == 0 || point == 255);
+    gpu.DestroyRenderTarget(out);
+    gpu.DestroyRenderTarget(rt32);
+    std::cout << "[test_d3d9_bridge] r32f: additive blending and linear filtering on Metal OK (not announced, N-07).\n";
 }
 
 void TestBackendFog(macky::MetalBackend& gpu) {
@@ -5323,6 +5384,7 @@ int main(int argc, char** argv) {
             TestBackendTexgenAndTextureTransform(gpu);
             TestBackendProjectedTexcoords(gpu);
             TestBackendMrtAndFloatTargets(gpu);
+            TestBackendR32fFilterAndBlend(gpu);
             TestBackendFog(gpu);
             TestBackendClipPlanes(gpu);
             TestBackendQueries(gpu);
