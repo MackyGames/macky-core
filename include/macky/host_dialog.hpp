@@ -10,6 +10,7 @@
 // The decoding / policy / text conversion are plain C++ (unit tested); only ShowNativeAlert needs AppKit.
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ enum class MsgBoxIcon { None, Error, Question, Warning, Info };
 struct MsgBoxButton {
     int id = kIdOk;
     const char* label = "OK";  // Spanish UI label shown on the Mac dialog
+    bool destructive = false;  // styled as a destructive action (red) on the Mac dialog
 };
 
 struct MsgBoxSpec {
@@ -59,5 +61,22 @@ int HostMessageBox(const std::string& text_utf8, const std::string& caption_utf8
 // Native modal alert (host_dialog.mm). Blocks the caller until the user answers; runs the alert on
 // the main thread. Returns the chosen button ID.
 int ShowNativeAlert(const std::string& text_utf8, const std::string& caption_utf8, const MsgBoxSpec& spec);
+
+// Same alert without blocking the caller: the host loop keeps running (it must be the main thread, the one
+// that runs AppKit) and polls for the answer. While it is open the host should not call SDL_PollEvent (the
+// modal session reads the events). Esc answers `spec.escape_id`; Return the default button. Where there is
+// no AppKit app (headless tools) it answers at once with the default button.
+class NativeAlertSession {
+public:
+    NativeAlertSession(const std::string& text_utf8, const std::string& caption_utf8, const MsgBoxSpec& spec);
+    ~NativeAlertSession();
+    NativeAlertSession(const NativeAlertSession&) = delete;
+    NativeAlertSession& operator=(const NativeAlertSession&) = delete;
+    int Poll();    // 0 while open, the chosen button ID once answered (stays the same afterwards)
+    void Close();  // dismisses it without an answer (e.g. the game finished); Poll then returns 0
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace macky

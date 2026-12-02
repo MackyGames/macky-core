@@ -638,6 +638,8 @@ target_link_libraries(test_close_request
         macky_core
 )
 
+target_compile_definitions(test_close_request PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
 target_compile_options(test_close_request PRIVATE -UNDEBUG)
 add_test(NAME close_request COMMAND test_close_request)
 

@@ -36,3 +36,7 @@ Qué mirar con ojo: términos técnicos que se dejaron en inglés a propósito (
 ## Claves nuevas: "Preparando el juego" (2026-12-01)
 
 `macky.prepare.*` en los 22 idiomas, traducidas por Claude a partir del inglés, **todas por revisar**. Mirar: que "Command Line Tools" y la tecla **I** / Espacio se entiendan, y que el texto de espera no se corte en `de`, `fi`, `hu`.
+
+## Claves nuevas: cierre sin perder la partida (2026-12-02)
+
+`macky.close.*` (4 textos: título con el nombre del juego, explicación, "Seguir esperando", "Cerrar sin guardar") en los 22 idiomas, traducidas por Claude a partir del inglés, **todas por revisar**. Mirar: que el botón destructivo diga claro que se pierde lo no guardado, que el título funcione con `{0}` = nombre del juego (en `hu` es "A(z) {0}…"; en `ko` "은(는)") y que no se corte en `de`, `fi`, `hu`.

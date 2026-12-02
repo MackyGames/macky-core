@@ -56,3 +56,7 @@ macky.prepare.tools_why = 高速に動かすため、この Mac には Apple の
 macky.prepare.tools_missing = Command Line Tools がないと、ゲームは低速で動きます。スペースキーでそのままプレイできます。
 macky.prepare.tools_waiting = Apple のインストーラの完了を待っています…
 macky.prepare.failed = ネイティブコードをビルドできませんでした（{0}）。ゲームは低速モードで動きます。
+macky.close.title = {0} が終了の要求に応答していません
+macky.close.body = まだ処理中か、ゲーム自身の保存確認を表示している可能性があります。今終了すると、保存していない内容は失われます。
+macky.close.wait = 待ち続ける
+macky.close.force = 保存せずに終了

@@ -56,3 +56,7 @@ macky.prepare.tools_why = Damit das Spiel schnell läuft, braucht dieser Mac die
 macky.prepare.tools_missing = Ohne die Command Line Tools läuft das Spiel langsamer. Drücke die Leertaste, um trotzdem zu spielen.
 macky.prepare.tools_waiting = Warten, bis das Apple-Installationsprogramm fertig ist…
 macky.prepare.failed = Der native Code konnte nicht gebaut werden ({0}). Das Spiel läuft im langsamen Modus.
+macky.close.title = {0} hat auf die Aufforderung zum Beenden nicht reagiert
+macky.close.body = Es ist vielleicht noch beschäftigt oder zeigt gerade seine eigene Speicherabfrage an. Wenn du jetzt beendest, geht alles verloren, was du nicht gespeichert hast.
+macky.close.wait = Weiter warten
+macky.close.force = Ohne Speichern beenden

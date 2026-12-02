@@ -56,3 +56,7 @@ macky.prepare.tools_why = Para rodar rápido, este Mac precisa das Command Line 
 macky.prepare.tools_missing = Sem as Command Line Tools o jogo roda mais devagar. Pressione Espaço para jogar mesmo assim.
 macky.prepare.tools_waiting = Aguardando o instalador da Apple terminar…
 macky.prepare.failed = Não foi possível compilar o código nativo ({0}). O jogo rodará em modo lento.
+macky.close.title = {0} não respondeu ao pedido para fechar
+macky.close.body = Ele pode estar ocupado ou mostrando o próprio aviso para salvar. Se você fechar agora, vai perder o que não salvou.
+macky.close.wait = Continuar esperando
+macky.close.force = Fechar sem salvar

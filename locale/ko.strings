@@ -56,3 +56,7 @@ macky.prepare.tools_why = 빠르게 실행하려면 이 Mac에 Apple의 Command 
 macky.prepare.tools_missing = Command Line Tools가 없으면 게임이 느리게 실행돼요. 스페이스 바를 눌러 그대로 플레이하세요.
 macky.prepare.tools_waiting = Apple 설치 프로그램이 끝나기를 기다리는 중…
 macky.prepare.failed = 네이티브 코드를 빌드하지 못했어요({0}). 게임이 느린 모드로 실행돼요.
+macky.close.title = {0}이(가) 종료 요청에 응답하지 않아요
+macky.close.body = 아직 작업 중이거나 게임 자체의 저장 확인 창을 띄우고 있을 수 있어요. 지금 종료하면 저장하지 않은 내용이 사라져요.
+macky.close.wait = 계속 기다리기
+macky.close.force = 저장하지 않고 종료

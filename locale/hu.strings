@@ -56,3 +56,7 @@ macky.prepare.tools_why = A gyors futáshoz ennek a Macnek szüksége van az App
 macky.prepare.tools_missing = Command Line Tools nélkül a játék lassabban fut. Nyomj szóközt, hogy mégis játssz.
 macky.prepare.tools_waiting = Várakozás az Apple telepítőjének befejezésére…
 macky.prepare.failed = A natív kódot nem sikerült lefordítani ({0}). A játék lassú módban fut.
+macky.close.title = A(z) {0} nem válaszolt a bezárási kérésre
+macky.close.body = Lehet, hogy még dolgozik, vagy a saját mentési kérdését mutatja. Ha most kilépsz, minden elvész, amit nem mentettél el.
+macky.close.wait = Várakozás tovább
+macky.close.force = Kilépés mentés nélkül

@@ -56,3 +56,7 @@ macky.prepare.tools_why = Aby gra działała szybko, ten Mac potrzebuje Command 
 macky.prepare.tools_missing = Bez Command Line Tools gra działa wolniej. Naciśnij Spację, aby mimo to zagrać.
 macky.prepare.tools_waiting = Czekam na zakończenie instalatora Apple…
 macky.prepare.failed = Nie udało się zbudować kodu natywnego ({0}). Gra będzie działać w trybie wolnym.
+macky.close.title = {0} nie odpowiada na polecenie zamknięcia
+macky.close.body = Może być jeszcze zajęta albo wyświetlać własne pytanie o zapis. Jeśli zamkniesz ją teraz, stracisz wszystko, czego nie zapisano.
+macky.close.wait = Czekaj dalej
+macky.close.force = Zamknij bez zapisywania

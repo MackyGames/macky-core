@@ -3,13 +3,17 @@
 // Close requests from the host (red button, Cmd+Q, app menu "Salir", SIGTERM/SIGINT) for any game.
 //
 // A game on Windows decides for itself what to do when the user closes its window (it gets WM_CLOSE
-// and may open its own "quit?" dialog). So the host first posts WM_CLOSE to the guest and lets the game
-// answer. The host only stops the emulator by force when:
-//   - the user asks again within kDoubleRequestMs (they do not want to wait for the game's dialog),
-//   - the guest is not pumping messages (hung, or a long load that never calls Peek/GetMessage), or
-//   - a system signal arrives (SIGTERM/SIGINT: nobody is there to click anything).
-// Before forcing, the host flushes its state (HKCU registry, shared cache, ...); that part belongs to
-// the caller. This header is only the policy (pure, unit tested) plus the signal flag.
+// and may open its own "save before quitting?" dialog). Rules:
+//   - The FIRST request always posts WM_CLOSE, even when the game is slow (a game at 0.6 fps is not hung).
+//   - Nothing that could lose a save is forced by the host on its own: not a quick second click, not the
+//     passing of time. Instead the host asks the user (AskUser: a native dialog whose safe default is
+//     "keep waiting" and whose other button is "quit without saving") when the game has not taken the close
+//     in pending_ms, or when the user asks to close again while the first request is still pending.
+//   - Only the user's answer in that dialog (OnDialogAnswer) or a system signal (SIGTERM/SIGINT: nobody
+//     is there to click) forces the stop. If the game handled the close while the dialog was open, nothing
+//     is forced.
+// Before forcing, the host flushes its state (HKCU registry, shared cache, ...); that belongs to the caller.
+// This header is only the policy (pure, unit tested) plus the signal flag.
 
 #include <atomic>
 #include <csignal>
@@ -21,61 +25,62 @@ constexpr uint32_t kWmClose = 0x0010u;
 
 class CloseRequestPolicy {
 public:
-    enum class Action { None, PostClose, ForceQuit };
+    enum class Action { None, PostClose, AskUser, ForceQuit };
 
     struct Config {
-        uint64_t double_request_ms = 3000;  // second request inside this window forces the quit
-        uint64_t stall_ms = 2500;           // no message-pump progress for this long = guest unresponsive
-        uint64_t pending_ms = 10000;        // how long a posted close may still be answered / watched
+        uint64_t pending_ms = 10000;  // a posted close the game has not taken after this long -> ask the user
     };
 
     CloseRequestPolicy() = default;
     explicit CloseRequestPolicy(const Config& c) : cfg_(c) {}
 
-    // Call every host loop iteration with the guest's message-pump counter (any value that grows each time
-    // the guest retrieves messages). Returns ForceQuit when a posted close was never answered because the
-    // guest stopped pumping.
-    Action Tick(uint64_t now_ms, uint64_t pump_count) {
-        Observe(now_ms, pump_count);
-        if (forced_) return Action::None;
-        if (pending_ && now_ms - post_ms_ > cfg_.pending_ms) pending_ = false;
-        if (pending_ && Stalled(now_ms)) return Force();
-        return Action::None;
+    // Call every host loop iteration. Returns AskUser once per posted close that stays unanswered.
+    // Never returns ForceQuit.
+    Action Tick(uint64_t now_ms) {
+        if (forced_ || asking_ || !pending_ || tick_asked_) return Action::None;
+        if (now_ms - post_ms_ <= cfg_.pending_ms) return Action::None;
+        tick_asked_ = true;
+        asking_ = true;
+        return Action::AskUser;
     }
 
-    // The user asked to close.
-    Action OnCloseRequest(uint64_t now_ms, uint64_t pump_count) {
-        Observe(now_ms, pump_count);
-        if (forced_) return Action::None;
-        if (pending_ && now_ms - post_ms_ <= cfg_.double_request_ms) return Force();
-        if (Stalled(now_ms)) return Force();
+    // The user asked to close. Never returns ForceQuit.
+    Action OnCloseRequest(uint64_t now_ms) {
+        if (forced_ || asking_) return Action::None;  // already forcing, or a dialog is already open
+        if (pending_) {
+            asking_ = true;
+            return Action::AskUser;
+        }
         pending_ = true;
+        tick_asked_ = false;
         post_ms_ = now_ms;
         return Action::PostClose;
     }
 
-    // A signal (SIGTERM/SIGINT) always forces, once.
-    Action OnSignal() { return forced_ ? Action::None : Force(); }
-
-    bool Forced() const { return forced_; }
-
-private:
-    void Observe(uint64_t now_ms, uint64_t pump_count) {
-        if (!seen_ || pump_count != last_pump_) {
-            seen_ = true;
-            last_pump_ = pump_count;
-            last_change_ms_ = now_ms;
-        }
-    }
-    bool Stalled(uint64_t now_ms) const { return now_ms - last_change_ms_ > cfg_.stall_ms; }
-    Action Force() {
+    // The dialog was answered. `close_without_saving` is the destructive button; `guest_handled` says the
+    // game took the close meanwhile (then nothing is forced). Waiting keeps the request pending, so the
+    // next request asks again, but Tick does not repeat the question.
+    Action OnDialogAnswer(bool close_without_saving, bool guest_handled) {
+        asking_ = false;
+        if (forced_ || guest_handled || !close_without_saving) return Action::None;
         forced_ = true;
         return Action::ForceQuit;
     }
 
+    // A signal (SIGTERM/SIGINT) always forces, once.
+    Action OnSignal() {
+        if (forced_) return Action::None;
+        forced_ = true;
+        return Action::ForceQuit;
+    }
+
+    bool Forced() const { return forced_; }
+    bool Asking() const { return asking_; }
+
+private:
     Config cfg_{};
-    bool seen_ = false, pending_ = false, forced_ = false;
-    uint64_t last_pump_ = 0, last_change_ms_ = 0, post_ms_ = 0;
+    bool pending_ = false, asking_ = false, tick_asked_ = false, forced_ = false;
+    uint64_t post_ms_ = 0;
 };
 
 // SIGTERM / SIGINT set a flag the host loop polls (the handler only stores to a lock-free atomic).
