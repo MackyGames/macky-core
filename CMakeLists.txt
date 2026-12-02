@@ -342,6 +342,19 @@ target_link_libraries(test_x86_hybrid
 
 add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
 
+# Coverage recorder: differential against the original files, Load/merge, and the steps/s bench.
+add_executable(test_coverage_cheap
+    tests/test_coverage_cheap.cpp
+)
+
+target_link_libraries(test_coverage_cheap
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_coverage_cheap PRIVATE -UNDEBUG) # uses assert()
+add_test(NAME coverage_cheap COMMAND test_coverage_cheap)
+
 add_executable(test_ddraw_blit
     tests/test_ddraw_blit.cpp
 )
