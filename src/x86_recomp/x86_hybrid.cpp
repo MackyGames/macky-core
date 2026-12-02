@@ -3181,6 +3181,8 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     res.steps_executed = step; res.error = oss.str(); return res;
                 }
                 cpu.eip += 3 + m.insn_len;
+            } else if (op == 0xF3 && op2 == 0xC3) { // rep ret: the prefix is ignored (msvcr120.dll+0xf95e)
+                cpu.eip += 1; // the next step runs the plain RET
             } else {
                 std::ostringstream oss;
                 oss << "Unsupported REP 0x" << std::hex << static_cast<int>(op) << " 0x" << static_cast<int>(op2) << " at 0x" << cpu.eip;
