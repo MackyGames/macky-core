@@ -3528,10 +3528,13 @@ void RefreshDrawCache(Bridge& b) {
 
     // ---- Material and lights (the light list only when lighting is on).
     if (m & (kDirtyLights | kDirtyRs | kDirtyShaders | kDirtyVertexFormat)) {
-        float diffuse[4];
-        std::memcpy(diffuse, d.material, 16);
-        auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-        g.default_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+        // Fixed function with no COLOR0 in the vertex: D3D9 reads opaque white (0xFFFFFFFF) when
+        // LIGHTING is off; the material only feeds the lighting equation (D3DMCS_COLOR1 with no
+        // COLOR0 falls back to Material.Diffuse there, ff_material_color). Wine: glsl_shader.c
+        // shader_glsl_ffp_vertex_lighting, "ffp_varying_diffuse = vec4(1.0)" without
+        // settings->diffuse. Using Material.Diffuse here painted unlit meshes with whatever
+        // material the previous lit draw left (Sims 2 hood: black silo, blue barn roof).
+        g.default_diffuse = 0xFFFFFFFFu;
         std::memcpy(&g.material, d.material, 68); // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive, Power
         for (GpuLight& gl : g.lights) gl = GpuLight{};
         g.light_count = 0;
@@ -3929,10 +3932,15 @@ void CaptureDraw(Bridge& b, int kind, const uint32_t* a) {
     std::memcpy(c.world, Transform(d, 256).data(), 64);
     std::memcpy(c.view, Transform(d, 2).data(), 64);
     std::memcpy(c.proj, Transform(d, 3).data(), 64);
-    float diffuse[4];
-    std::memcpy(diffuse, d.material, 16);
-    auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-    c.material_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+    // No COLOR0 in the vertex: opaque white when unlit (D3D9 / Wine), as the GPU path. The
+    // reference rasterizer has no lighting: a lit draw keeps Material.Diffuse as its stand-in.
+    c.material_diffuse = 0xFFFFFFFFu;
+    if (RsOr(d, 137, 1) != 0 && !d.vs) {
+        float diffuse[4];
+        std::memcpy(diffuse, d.material, 16);
+        auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+        c.material_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+    }
     std::memcpy(c.viewport, d.viewport, sizeof(c.viewport));
     std::memcpy(c.scissor, d.scissor, sizeof(c.scissor));
     static const bool no_atest = std::getenv("MACKY_CAPTURE_NOATEST") != nullptr;

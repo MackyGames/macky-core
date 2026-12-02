@@ -4978,6 +4978,99 @@ void BuildTextureFormatGpuScript(Script& s, Env& env) {
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
+// ---- Fixed function without COLOR0 and LIGHTING off (sims2-mac, Riverblossom Hills: black silo,
+// light-blue barn roof drawn the same by Metal and by the reference rasterizer). D3D9 gives such
+// a vertex opaque white diffuse; the material only enters the lighting equation (Wine
+// glsl_shader.c: "ffp_varying_diffuse = vec4(1.0)" without a diffuse attribute). The bridge used
+// Material.Diffuse, so an unlit mesh took the colour of the last SetMaterial. Here: red material,
+// LIGHTING off, XYZ | NORMAL triangle -> white on both paths, not red.
+namespace unlit {
+constexpr uint32_t W = 64, H = 64; // vertices: ::NVtx, XYZ | NORMAL (FVF 0x12)
+uint32_t tri = 0, mat = 0; // guest triangle and D3DMATERIAL9, filled when the script runs
+
+// The frame: red material, LIGHTING off, one triangle over the top-left half, Present.
+void Frame(Script& s, const uint32_t& dev) {
+    for (const auto& rs : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}})
+        s.ComOk(dev, kSetRenderState, [rs] { return std::vector<uint32_t>{rs.first, rs.second}; });
+    s.ComOk(dev, kSetMaterial, [] { return std::vector<uint32_t>{mat}; });
+    s.ComOk(dev, kSetTexture, [] { return std::vector<uint32_t>{0u, 0u}; });
+    s.ComOk(dev, kSetTextureStageState, [] { return std::vector<uint32_t>{0u, 1u, 2u}; }); // COLOROP SELECTARG1
+    s.ComOk(dev, kSetTextureStageState, [] { return std::vector<uint32_t>{0u, 2u, 0u}; }); // COLORARG1 DIFFUSE
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x12u}; });
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(dev, kDrawPrimitiveUP, [] { return std::vector<uint32_t>{4u, 1u, tri, 24u}; });
+    s.ComOk(dev, kEndScene, {});
+}
+
+void Check(const char* path, const std::vector<uint32_t>& px) {
+    const uint32_t in = px[8u * W + 8u] & 0xFFFFFFu, out = px[56u * W + 56u] & 0xFFFFFFu;
+    if (in != 0xFFFFFFu || out != 0u)
+        std::cerr << "[test_d3d9_bridge] unlit_no_diffuse (" << path << "): inside 0x" << std::hex << in << " (want 0xffffff), outside 0x"
+                  << out << " (want 0)" << std::dec << "\n";
+    assert(in == 0xFFFFFFu && out == 0u);
+    std::cout << "[test_d3d9_bridge] unlit_no_diffuse (" << path << "): LIGHTING off without COLOR0 is white, not Material.Diffuse, OK.\n";
+}
+} // namespace unlit
+
+void BuildUnlitNoDiffuseScript(Script& s, Env& env, bool gpu_ok) {
+    using namespace unlit;
+    static uint32_t dev = 0, gdev = 0, bb = 0, sys = 0;
+    static std::vector<uint32_t> ref_px, gpu_px;
+    static bool got_ref = false;
+    // Reference rasterizer device: it draws only frames somebody observes, so a present-frame
+    // callback (installed before CreateDevice) receives this one.
+    s.Host([&env] {
+        setenv("MACKY_USE_SOFTRASTER", "1", 1);
+        tri = env.e.GuestAlloc(3u * sizeof(NVtx));
+        mat = env.e.GuestAlloc(68u);
+        assert(tri && mat);
+        const NVtx v[3] = {{-1, 1, 0.5f, 0, 0, -1}, {1, 1, 0.5f, 0, 0, -1}, {-1, -1, 0.5f, 0, 0, -1}};
+        env.e.WriteGuestBytes(tri, v, sizeof(v));
+        const float m[17] = {1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // Diffuse / Ambient red
+        env.e.WriteGuestBytes(mat, m, sizeof(m));
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        env.e.SetPresentFrameCallback([](uint32_t w, uint32_t h, const uint32_t* px) {
+            if (w != W || h != H || got_ref) return;
+            ref_px.assign(px, px + size_t{W} * H);
+            got_ref = true;
+        });
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    Frame(s, dev);
+    s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([&env] {
+        env.e.SetPresentFrameCallback(nullptr);
+        assert(got_ref);
+        Check("reference", ref_px);
+    });
+    if (!gpu_ok) return;
+
+    // Metal device: the same frame, read back with GetRenderTargetData.
+    s.Host([] { unsetenv("MACKY_USE_SOFTRASTER"); });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { gdev = env.U32(env.out); assert(gdev); });
+    s.ComOk(gdev, kGetBackBuffer, [&env] { return std::vector<uint32_t>{0u, 0u, 0u, env.out}; });
+    s.Host([&env] { bb = env.U32(env.out); assert(bb); });
+    s.ComOk(gdev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtX8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+    Frame(s, gdev);
+    s.ComOk(gdev, kGetRenderTargetData, [] { return std::vector<uint32_t>{bb, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(pitch >= W * 4u && bits);
+        gpu_px.assign(size_t{W} * H, 0u);
+        for (uint32_t y = 0; y < H; ++y) env.e.ReadGuestBytes(bits + y * pitch, &gpu_px[y * W], W * 4u);
+        Check("Metal", gpu_px);
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.ComOk(gdev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -5039,6 +5132,7 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildMsaaGpuScript(script, env);
     if (gpu_ok) BuildTextureFormatGpuScript(script, env);
     pvvs::SwvpScript(script, env);
+    BuildUnlitNoDiffuseScript(script, env, gpu_ok);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

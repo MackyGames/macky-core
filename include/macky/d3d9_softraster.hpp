@@ -55,6 +55,8 @@ struct DrawCall {
     const uint32_t* ps_bool = nullptr;
 
     float world[16]{}, view[16]{}, proj[16]{}; // fixed-function transforms (row-major D3DMATRIX)
+    // Fixed-function diffuse when the vertex has no COLOR0: white unlit, Material.Diffuse lit
+    // (no lighting here: the material stands in for it). The bridge decides which.
     uint32_t material_diffuse = 0xFFFFFFFFu;
 
     uint32_t viewport[6]{}; // X, Y, Width, Height, MinZ (float bits), MaxZ (float bits)
