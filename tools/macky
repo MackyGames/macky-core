@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""macky: comandos cortos para agentes (salida corta por defecto; --completo, --json, --salida).
+
+Cada subcomando es tools/macky_cli/<nombre>.py con AYUDA, configurar(parser) y ejecutar(args) -> int.
+Se descubren solos: agregar un archivo basta. Los .exe son siempre de solo lectura.
+"""
+import argparse
+import importlib
+import os
+import pkgutil
+import sys
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, AQUI)
+sys.dont_write_bytecode = True
+
+NO_SUBCOMANDOS = {"comun", "pe", "shims"}
+
+
+def descubrir():
+    import macky_cli
+    encontrados, rotos = {}, {}
+    for info in pkgutil.iter_modules(macky_cli.__path__):
+        nombre = info.name
+        if nombre.startswith("_") or nombre in NO_SUBCOMANDOS:
+            continue
+        try:
+            mod = importlib.import_module("macky_cli." + nombre)
+        except Exception as e:  # un subcomando roto no tumba a los demás
+            rotos[nombre] = "%s: %s" % (type(e).__name__, e)
+            continue
+        if all(hasattr(mod, a) for a in ("AYUDA", "configurar", "ejecutar")):
+            encontrados[nombre] = mod
+    return encontrados, rotos
+
+
+def main(argv=None):
+    mods, rotos = descubrir()
+    parser = argparse.ArgumentParser(prog="macky", description=__doc__.strip().split("\n")[0])
+    sub = parser.add_subparsers(dest="cmd", metavar="<subcomando>")
+    for nombre in sorted(mods):
+        p = sub.add_parser(nombre, help=mods[nombre].AYUDA, description=mods[nombre].AYUDA)
+        mods[nombre].configurar(p)
+        p.set_defaults(_ejecutar=mods[nombre].ejecutar)
+    for nombre, err in sorted(rotos.items()):
+        sub.add_parser(nombre, help="(roto) " + err).set_defaults(_roto=err)
+    args = parser.parse_args(argv)
+    if getattr(args, "_roto", None):
+        sys.stderr.write("macky %s no carga: %s\n" % (args.cmd, args._roto))
+        return 2
+    if not getattr(args, "_ejecutar", None):
+        parser.print_help()
+        return 2
+    try:
+        return int(args._ejecutar(args) or 0)
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
