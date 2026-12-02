@@ -169,9 +169,21 @@ struct Res {
     uint32_t dirty_lo = 0, dirty_hi = 0;
     MetalBackend::BufferUpdate dirty_mode = MetalBackend::BufferUpdate::Preserve;
     uint64_t dirty_base = 0, dirty_gen = 0;
+    // Textures (N-06). D3D9's dirty region, in level 0 texels, one list per face: LockRect without
+    // READONLY / NO_DIRTY_UPDATE, AddDirtyRect and UpdateTexture add to it; UpdateTexture clears a
+    // SYSTEMMEM source's, the upload to the GPU clears the others'. It is complete only while
+    // tex_gen == gen: any other write to `host` (or a new texture) means "everything is dirty".
+    std::vector<std::vector<GpuTextureBox>> tex_boxes;
+    std::vector<uint8_t> tex_written; // per subresource: changed since the last upload
+    uint64_t tex_gen = 0;             // `gen` the region describes
+    uint64_t tex_base = 0;            // `gen` of the last upload
+    bool tex_hidden = false;          // `host` has bytes the game wrote without marking them dirty
+    bool tex_decode = false;          // must be a 32-bit texture on the GPU (border colour or sRGB)
+    struct TexLock { GpuTextureBox box; bool readonly = false, no_dirty = false; };
+    std::vector<TexLock> tex_locks;   // per subresource, while locked
 };
 
-constexpr uint32_t kLockReadOnly = 0x10u, kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u; // D3DLOCK_*
+constexpr uint32_t kLockReadOnly = 0x10u, kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u, kLockNoDirtyUpdate = 0x8000u; // D3DLOCK_*
 
 // D3DRENDERSTATETYPE goes up to 209 (D3DRS_BLENDOPALPHA), so a flat array covers every valid
 // state; `set` keeps "never written" apart from "written 0" (RsOr falls back to its default,
@@ -900,6 +912,99 @@ struct Bridge {
         r.lock_readonly = false;
     }
 
+    static bool IsTexture(const Res& r) {
+        return r.kind == Kind::Texture || r.kind == Kind::CubeTexture || r.kind == Kind::VolumeTexture;
+    }
+    static GpuTextureBox LevelBox(const Res& r, uint32_t level) {
+        return {0, 0, 0, LevelDim(r.width, level), LevelDim(r.height, level), r.kind == Kind::VolumeTexture ? LevelDim(r.depth, level) : 1u};
+    }
+    static void AddTexBox(Res& r, uint32_t face, const GpuTextureBox& b) {
+        if (face >= r.tex_boxes.size()) r.tex_boxes.resize(face + 1u);
+        auto& list = r.tex_boxes[face];
+        for (const GpuTextureBox& o : list) if (o.Covers(b)) return;
+        list.push_back(b);
+        if (list.size() <= 8u) return;
+        GpuTextureBox all;
+        for (const GpuTextureBox& o : list) all.Add(o);
+        list.assign(1, all);
+    }
+    static void MarkWritten(Res& r, uint32_t sub) {
+        if (sub >= r.tex_written.size()) r.tex_written.resize(sub + 1u, 0u);
+        r.tex_written[sub] = 1;
+    }
+    // A box of level `level` in level 0 texels (DXVK D3D9DeviceEx::LockImage; a side on the
+    // level's edge goes to level 0's edge, so odd sizes lose nothing).
+    static GpuTextureBox ToLevel0(const Res& r, uint32_t level, const GpuTextureBox& b) {
+        const GpuTextureBox lv = LevelBox(r, level), w = LevelBox(r, 0);
+        return {b.x0 << level, b.y0 << level, b.z0 << level, b.x1 >= lv.x1 ? w.x1 : std::min(b.x1 << level, w.x1),
+                b.y1 >= lv.y1 ? w.y1 : std::min(b.y1 << level, w.y1), b.z1 >= lv.z1 ? w.z1 : std::min(b.z1 << level, w.z1)};
+    }
+    // The other way (Wine wined3d_device_update_texture): rounded outwards, on block edges.
+    static GpuTextureBox ToLevel(const Res& r, uint32_t level, const GpuTextureBox& b) {
+        const GpuTextureBox lv = LevelBox(r, level);
+        const uint32_t bd = GetFormatInfo(r.format).block_dim;
+        auto lo = [&](uint32_t v, uint32_t n, uint32_t a) { return std::min(v >> level, n - 1u) / a * a; };
+        auto hi = [&](uint32_t v, uint32_t n, uint32_t a) {
+            const uint32_t c = std::max(1u, (v + (1u << level) - 1u) >> level);
+            return std::min((c + a - 1u) / a * a, n);
+        };
+        return {lo(b.x0, lv.x1, bd), lo(b.y0, lv.y1, bd), lo(b.z0, lv.z1, 1u), hi(b.x1, lv.x1, bd), hi(b.y1, lv.y1, bd), hi(b.z1, lv.z1, 1u)};
+    }
+    // The GPU copy or the UpdateTexture destination has the whole region now.
+    static void ClearTexDirty(Res& r) {
+        for (auto& l : r.tex_boxes) l.clear();
+        std::fill(r.tex_written.begin(), r.tex_written.end(), uint8_t{0});
+        r.tex_gen = r.gen;
+    }
+    // LockRect / LockBox: `box` in texels of the level, null = all of it.
+    void NoteTexLock(Res& r, uint32_t sub, const GpuTextureBox* box, uint32_t flags) {
+        if (!IsTexture(r)) return;
+        if (sub >= r.tex_locks.size()) r.tex_locks.resize(sub + 1u);
+        Res::TexLock& k = r.tex_locks[sub];
+        const GpuTextureBox whole = LevelBox(r, r.levels ? sub % r.levels : 0u);
+        const bool first = k.box.Empty();
+        // A rectangle outside the level locks, as in D3D9, and counts as all of it.
+        k.box.Add(box && !box->Empty() && whole.Covers(*box) ? *box : whole);
+        const bool ro = (flags & kLockReadOnly) != 0, nd = (flags & kLockNoDirtyUpdate) != 0;
+        k.readonly = ro && (first || k.readonly);
+        k.no_dirty = nd && (first || k.no_dirty);
+    }
+    // What an Unlock of a texture level changes for the GPU copy and for UpdateTexture (Wine
+    // d3d9/tests/visual.c add_dirty_rect_test): READONLY and, outside D3DPOOL_DEFAULT,
+    // NO_DIRTY_UPDATE keep the bytes without marking them.
+    void NoteTexUnlock(Res& r, uint32_t sub) {
+        Res::TexLock k;
+        if (sub < r.tex_locks.size()) std::swap(k, r.tex_locks[sub]);
+        const uint32_t level = r.levels ? sub % r.levels : 0u, face = r.levels ? sub / r.levels : 0u;
+        if (k.box.Empty()) k.box = LevelBox(r, level);
+        const bool known = r.tex_gen == r.gen, sysmem = r.pool >= 2u;
+        const bool silent = k.readonly || (k.no_dirty && r.pool != 0u);
+        if (silent && !sysmem) {
+            r.tex_hidden = true;
+            if (!k.readonly) MarkWritten(r, sub); // uploaded when a later dirty region covers it
+            return;
+        }
+        ++r.gen; // a SYSTEMMEM texture drawn directly shows every write
+        if (!known) return;
+        r.tex_gen = r.gen;
+        if (silent) return;
+        AddTexBox(r, face, ToLevel0(r, level, k.box));
+        MarkWritten(r, sub);
+    }
+    // AddDirtyRect / AddDirtyBox: `box` in level 0 texels, null = all. Nothing on D3DPOOL_DEFAULT.
+    uint32_t AddDirty(Res& r, uint32_t face, const GpuTextureBox* box) {
+        const GpuTextureBox whole = LevelBox(r, 0);
+        if (face > (r.kind == Kind::CubeTexture ? 5u : 0u) || (box && (box->Empty() || !whole.Covers(*box)))) return kInvalidCall;
+        if (r.pool == 0u) return kOk;
+        const bool known = r.tex_gen == r.gen;
+        if (r.pool == 1u) ++r.gen;
+        if (!known) return kOk;
+        r.tex_gen = r.gen;
+        AddTexBox(r, face, box ? *box : whole);
+        for (uint32_t l = 0; l < r.levels; ++l) MarkWritten(r, face * r.levels + l);
+        return kOk;
+    }
+
     // Unlock: keep the contents on the host and give the staging block back.
     void UnlockSub(Res& r, uint32_t sub) {
         if (sub >= r.mem.size() || !r.mem[sub]) return;
@@ -907,7 +1012,8 @@ struct Bridge {
         auto& h = r.host[sub];
         h.resize(bytes);
         exec->ReadGuestBytes(r.mem[sub], h.data(), bytes);
-        ++r.gen;
+        if (IsTexture(r)) NoteTexUnlock(r, sub);
+        else ++r.gen;
         static int trace_unlocks = std::getenv("MACKY_TRACE_UNLOCK") ? std::atoi(std::getenv("MACKY_TRACE_UNLOCK")) : 0;
         if (trace_unlocks > 0 && r.kind == Kind::Texture) {
             --trace_unlocks;
@@ -1307,7 +1413,7 @@ struct SubRef {
 };
 
 SubRef SurfaceSub(Bridge& b, uint32_t surface);
-std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s);
+std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s, bool write = true);
 void SubCommit(Bridge& b, const SubRef& s);
 void ResolveReadback(Bridge& b, Res& r, uint32_t sub);
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
@@ -1328,14 +1434,20 @@ uint32_t LockRectAt(X86HybridExecutor& e, Bridge& b, Res& r, uint32_t sub, uint3
     const uint32_t mem = b.LockSub(r, sub, flags);
     if (!mem) return kOutOfVideoMemory;
     uint32_t off = 0;
+    GpuTextureBox box;
     if (rect_va) {
         int32_t left = 0, top = 0;
+        int32_t right = 0, bottom = 0;
         e.ReadGuestBytes(rect_va, &left, 4);
         e.ReadGuestBytes(rect_va + 4u, &top, 4);
+        e.ReadGuestBytes(rect_va + 8u, &right, 4);
+        e.ReadGuestBytes(rect_va + 12u, &bottom, 4);
+        box = GpuTextureBox{static_cast<uint32_t>(left), static_cast<uint32_t>(top), 0u, static_cast<uint32_t>(right), static_cast<uint32_t>(bottom), 1u};
         const FormatInfo fi = GetFormatInfo(r.format);
         off = static_cast<uint32_t>(top / static_cast<int32_t>(fi.block_dim)) * l.pitch +
               static_cast<uint32_t>(left / static_cast<int32_t>(fi.block_dim)) * fi.block_bytes;
     }
+    b.NoteTexLock(r, sub, rect_va ? &box : nullptr, flags);
     e.WriteGuestU32(locked_va, l.pitch);
     e.WriteGuestU32(locked_va + 4u, mem + off);
     return kOk;
@@ -1376,15 +1488,18 @@ uint32_t LockBoxAt(X86HybridExecutor& e, Bridge& b, Res& t, uint32_t level, uint
     const uint32_t w = LevelDim(t.width, level), h = LevelDim(t.height, level), d = LevelDim(t.depth, level);
     const SurfaceLayout l = Layout(t.format, w, h);
     uint32_t off = 0;
+    GpuTextureBox box;
     if (box_va) {
         uint32_t bx[6]{};
         if (!e.ReadGuestBytes(box_va, bx, sizeof(bx))) return kInvalidCall;
         if (bx[0] >= bx[2] || bx[2] > w || bx[1] >= bx[3] || bx[3] > h || bx[4] >= bx[5] || bx[5] > d) return kInvalidCall;
         const FormatInfo fi = GetFormatInfo(t.format);
+        box = GpuTextureBox{bx[0], bx[1], bx[4], bx[2], bx[3], bx[5]};
         off = bx[4] * l.bytes + (bx[1] / fi.block_dim) * l.pitch + (bx[0] / fi.block_dim) * fi.block_bytes;
     }
     const uint32_t mem = b.LockSub(t, level, flags);
     if (!mem) return kOutOfVideoMemory;
+    b.NoteTexLock(t, level, box_va ? &box : nullptr, flags);
     e.WriteGuestU32(locked_va, l.pitch);
     e.WriteGuestU32(locked_va + 4u, l.bytes);
     e.WriteGuestU32(locked_va + 8u, mem + off);
@@ -1530,7 +1645,14 @@ void BuildTextureVtable(const std::shared_ptr<Bridge>& b) {
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1]);
         return kOk;
     });
-    s[21] = Ret(2, kOk); // AddDirtyRect(pDirtyRect)
+    s[21] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // AddDirtyRect(pDirtyRect)
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        uint32_t rc[4]{};
+        if (a[1] && !e.ReadGuestBytes(a[1], rc, sizeof(rc))) return kInvalidCall;
+        const GpuTextureBox box{rc[0], rc[1], 0u, rc[2], rc[3], 1u};
+        return b->AddDirty(*r, 0u, a[1] ? &box : nullptr);
+    });
     b->vtables[Kind::Texture] = BuildTable(*b->exec, "IDirect3DTexture9", s);
 }
 
@@ -1561,7 +1683,14 @@ void BuildCubeTextureVtable(const std::shared_ptr<Bridge>& b) {
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1] * r->levels + a[2]);
         return kOk;
     });
-    s[21] = Ret(3, kOk); // AddDirtyRect(FaceType, pDirtyRect)
+    s[21] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // AddDirtyRect(FaceType, pDirtyRect)
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        uint32_t rc[4]{};
+        if (a[2] && !e.ReadGuestBytes(a[2], rc, sizeof(rc))) return kInvalidCall;
+        const GpuTextureBox box{rc[0], rc[1], 0u, rc[2], rc[3], 1u};
+        return b->AddDirty(*r, a[1], a[2] ? &box : nullptr);
+    });
     b->vtables[Kind::CubeTexture] = BuildTable(*b->exec, "IDirect3DCubeTexture9", s);
 }
 
@@ -1593,7 +1722,14 @@ void BuildVolumeTextureVtable(const std::shared_ptr<Bridge>& b) {
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1]);
         return kOk;
     });
-    s[21] = Ret(2, kOk);
+    s[21] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // AddDirtyBox(pDirtyBox)
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        uint32_t bx[6]{};
+        if (a[1] && !e.ReadGuestBytes(a[1], bx, sizeof(bx))) return kInvalidCall;
+        const GpuTextureBox box{bx[0], bx[1], bx[4], bx[2], bx[3], bx[5]};
+        return b->AddDirty(*r, 0u, a[1] ? &box : nullptr);
+    });
     b->vtables[Kind::VolumeTexture] = BuildTable(*b->exec, "IDirect3DVolumeTexture9", s);
 }
 
@@ -2384,11 +2520,12 @@ void MarkCpuWrite(Bridge& b, uint32_t surface);
 
 // Host bytes of a subresource, brought up to date with a pending lock and with the software
 // render target (when the surface was rendered to by the capture rasterizer or the GPU).
-std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s) {
+// `write` false: the caller only reads (the GPU copy and the dirty region stay as they are).
+std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s, bool write) {
     if (s.surface) SyncToCpu(b, s.surface);
     ResolveReadback(b, *s.owner, s.sub);
     Res& r = *s.owner;
-    ++r.gen; // callers write through the returned reference
+    if (write) ++r.gen; // callers write through the returned reference
     if (s.sub >= r.host.size()) { r.host.resize(s.sub + 1u); r.mem.resize(std::max<size_t>(r.mem.size(), s.sub + 1u), 0u); }
     auto& h = r.host[s.sub];
     const uint32_t bytes = b.SubresourceBytes(r, s.sub);
@@ -2477,7 +2614,7 @@ bool GpuSurfaceCopy(Bridge& b, const SubRef& src, const int32_t sr[4], const Sub
     } else {
         const uint32_t f = CopyFormat(src);
         if (f != 21u && f != 22u) return false;
-        const std::vector<uint8_t>& bytes = SubHost(b, src);
+        const std::vector<uint8_t>& bytes = SubHost(b, src, false);
         if (bytes.size() < static_cast<size_t>(src.width) * src.height * 4u) return false;
         temp = b.gpu->CreateTexture(src.width, src.height, f == 21u ? GpuTextureFormat::BGRA8 : GpuTextureFormat::BGRX8);
         if (!temp) return false;
@@ -2496,7 +2633,7 @@ void CopyRect(Bridge& b, const SubRef& src, int32_t sx, int32_t sy, const SubRef
     if (!src.owner || !dst.owner || src.format != dst.format) return;
     const FormatInfo fi = GetFormatInfo(src.format);
     const SurfaceLayout ls = Layout(src.format, src.width, src.height), ld = Layout(dst.format, dst.width, dst.height);
-    std::vector<uint8_t> tmp = SubHost(b, src); // copy: src and dst may be the same subresource
+    std::vector<uint8_t> tmp = SubHost(b, src, false); // copy: src and dst may be the same subresource
     std::vector<uint8_t>& out = SubHost(b, dst);
     const int32_t bd = static_cast<int32_t>(fi.block_dim);
     const int32_t rows = (h + bd - 1) / bd, cols = (w + bd - 1) / bd;
@@ -2713,8 +2850,19 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
     }
     bool locked = false;
     for (uint32_t m : tex->mem) locked |= m != 0;
+    // A8 and A4R4G4B4 are native, but Metal has no sRGB A4R4G4B4 and gives those formats another
+    // border colour: a texture sampled with either stays a 32-bit one from then on.
+    const bool small_format = tex->format == 28u || tex->format == 26u;
+    if (small_format && !tex->tex_decode) {
+        for (uint32_t s = 0; s < 16u; ++s) {
+            if (b.dev.textures[s] != tex_obj) continue;
+            const auto& smp = b.dev.sampler[s];
+            if (smp[1] == 4u || smp[2] == 4u || smp[3] == 4u || (tex->format == 26u && smp[11])) tex->tex_decode = true;
+        }
+    }
+    const bool native = small_format && !tex->tex_decode && !(tex->usage & kUsageAutoGenMipmap);
     Bridge::GpuTex& g = b.gpu_textures[tex_obj];
-    if (g.handle && g.gen == tex->gen && !locked) return g.handle;
+    if (g.handle && g.gen == tex->gen && !locked && !(tex->tex_decode && g.fmt != GpuTextureFormat::BGRA8)) return g.handle;
 
     const GpuTextureType type = GpuTypeOf(tex->kind);
     const bool volume = type == GpuTextureType::Volume;
@@ -2728,7 +2876,8 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
     else if (bc && fmt == FourCC('D', 'X', 'T', '1')) gf = GpuTextureFormat::BC1;
     else if (bc && (fmt == FourCC('D', 'X', 'T', '2') || fmt == FourCC('D', 'X', 'T', '3'))) gf = GpuTextureFormat::BC2;
     else if (bc && (fmt == FourCC('D', 'X', 'T', '4') || fmt == FourCC('D', 'X', 'T', '5'))) gf = GpuTextureFormat::BC3;
-    else decode = true; // 16-bit, luminance, A8...: decoded once per change, as the reference rasterizer reads them
+    else if (native) gf = fmt == 28u ? GpuTextureFormat::A8 : GpuTextureFormat::BGRA4;
+    else decode = true; // other 16-bit, luminance, R8G8B8...: decoded once per change, as the reference rasterizer reads them
     const bool autogen = (tex->usage & kUsageAutoGenMipmap) && !volume && gf != GpuTextureFormat::BC1 &&
                          gf != GpuTextureFormat::BC2 && gf != GpuTextureFormat::BC3;
 
@@ -2748,40 +2897,67 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
         if (!g.handle) return 0;
         g.w = w; g.h = h; g.depth = depth; g.levels = levels; g.fmt = gf; g.type = type; g.autogen = autogen;
     }
-    std::vector<uint32_t> decoded;
+    // Only the dirty region, in the levels that changed, when the GPU copy is at the state the
+    // region starts from; else everything.
+    const bool partial = !locked && tex->pool < 2u && g.gen != 0u && g.gen == tex->tex_base && tex->tex_gen == tex->gen;
+    static const std::vector<GpuTextureBox> kNone;
+    const FormatInfo fi = GetFormatInfo(fmt);
+    std::vector<uint8_t> packed;
+    std::vector<uint32_t> decoded, px;
     for (uint32_t f = 0; f < faces; ++f) {
         for (uint32_t l = 0; l < levels; ++l) {
-            const std::vector<uint8_t>* data = SubData(b, *tex, f * levels + l, keep);
+            const uint32_t sub = f * levels + l;
+            if (partial && (sub >= tex->tex_written.size() || !tex->tex_written[sub])) continue;
+            const std::vector<uint8_t>* data = SubData(b, *tex, sub, keep);
             if (!data) continue; // never written: left as it was (undefined, as in D3D9)
-            const uint32_t lw = LevelDim(w, l), lh = LevelDim(h, l), ld = volume ? LevelDim(depth, l) : 1u;
-            const SurfaceLayout lay = Layout(fmt, lw, lh);
-            if (data->size() < static_cast<size_t>(lay.bytes) * ld) continue;
-            if (g_d3d9_stats.every) {
-                ++g_d3d9_stats.tex_up_count;
-                g_d3d9_stats.tex_up_bytes += decode ? uint64_t{lw} * lh * ld * 4u : uint64_t{lay.bytes} * ld;
-            }
-            if (!decode) {
-                b.gpu->UploadTextureLevel(g.handle, l, f, data->data(), lay.pitch, lay.bytes);
+            const GpuTextureBox whole = Bridge::LevelBox(*tex, l);
+            const SurfaceLayout lay = Layout(fmt, whole.x1, whole.y1);
+            if (data->size() < static_cast<size_t>(lay.bytes) * whole.z1) continue;
+            auto upload = [&](const GpuTextureBox& bx) -> bool {
+                const uint32_t bw = bx.x1 - bx.x0, bh = bx.y1 - bx.y0, bd = bx.z1 - bx.z0;
+                if (g_d3d9_stats.every) {
+                    ++g_d3d9_stats.tex_up_count;
+                    g_d3d9_stats.tex_up_bytes += decode ? uint64_t{bw} * bh * bd * 4u : uint64_t{Layout(fmt, bw, bh).bytes} * bd;
+                }
+                const uint8_t* first = data->data() + static_cast<size_t>(bx.z0) * lay.bytes +
+                                       static_cast<size_t>(bx.y0 / fi.block_dim) * lay.pitch + static_cast<size_t>(bx.x0 / fi.block_dim) * fi.block_bytes;
+                if (!decode) {
+                    b.gpu->UploadTextureRegion(g.handle, l, f, bx, first, lay.pitch, lay.bytes);
+                    return true;
+                }
+                const SurfaceLayout bl = Layout(fmt, bw, bh); // the box on its own, tightly packed
+                const size_t slice_px = static_cast<size_t>(bw) * bh;
+                decoded.clear();
+                for (uint32_t z = 0; z < bd; ++z) {
+                    const uint8_t* src = first + static_cast<size_t>(z) * lay.bytes;
+                    if (bl.pitch != lay.pitch) {
+                        packed.resize(bl.bytes);
+                        for (uint32_t y = 0; y < bl.rows; ++y) std::memcpy(packed.data() + size_t{y} * bl.pitch, src + size_t{y} * lay.pitch, bl.pitch);
+                        src = packed.data();
+                    }
+                    if (!softraster::DecodeTexture(softraster::Texture{bw, bh, fmt, src, bl.bytes}, px) || px.size() < slice_px) return false;
+                    if (bd > 1u) decoded.insert(decoded.end(), px.begin(), px.begin() + static_cast<std::ptrdiff_t>(slice_px));
+                }
+                b.gpu->UploadTextureRegion(g.handle, l, f, bx, bd > 1u ? decoded.data() : px.data(), bw * 4u, static_cast<uint32_t>(slice_px * 4u));
+                return true;
+            };
+            // The whole level when that is cheaper, unless it would show bytes the game did not mark.
+            if (!partial || (!tex->tex_hidden && !b.gpu->TextureRegionIsCheap(g.handle))) {
+                if (!upload(whole) && l == 0 && f == 0) return 0;
                 continue;
             }
-            decoded.clear();
-            const size_t slice_px = static_cast<size_t>(lw) * lh;
-            bool ok = true;
-            for (uint32_t z = 0; z < ld && ok; ++z) {
-                std::vector<uint32_t> px;
-                const softraster::Texture st{lw, lh, fmt, data->data() + static_cast<size_t>(z) * lay.bytes, lay.bytes};
-                ok = softraster::DecodeTexture(st, px) && px.size() >= slice_px;
-                if (ok) decoded.insert(decoded.end(), px.begin(), px.begin() + static_cast<std::ptrdiff_t>(slice_px));
-            }
-            if (!ok) {
-                if (l == 0 && f == 0) return 0;
-                continue;
-            }
-            b.gpu->UploadTextureLevel(g.handle, l, f, decoded.data(), lw * 4u, static_cast<uint32_t>(slice_px * 4u));
+            const std::vector<GpuTextureBox>& boxes = f < tex->tex_boxes.size() ? tex->tex_boxes[f] : kNone;
+            for (const GpuTextureBox& bx : boxes) upload(Bridge::ToLevel(*tex, l, bx));
         }
     }
     if (autogen) b.gpu->GenerateMipmaps(g.handle);
     g.gen = tex->gen;
+    if (tex->pool < 2u) {
+        if (!partial) tex->tex_hidden = false;
+        Bridge::ClearTexDirty(*tex);
+        tex->tex_base = tex->gen;
+        if (locked) tex->tex_gen = 0; // staging bytes went up: the next Unlock uploads everything
+    }
     return g.handle;
 }
 
@@ -4561,7 +4737,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
                                        b->exec->ImportReturnAddress());
         return static_cast<uint32_t>(left & ~0xFFFFFull);
     });
-    s[5] = Ret(1, kOk);                          // EvictManagedResources
+    s[5] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { // EvictManagedResources
+        // The next draw uploads managed textures again: writes made without a dirty region show up.
+        for (auto& [id, r] : b->res) if (r.tex_hidden && r.pool == 1u) ++r.gen;
+        return kOk;
+    });
     s[6] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDirect3D(ppD3D9)
         if (!a[1]) return kInvalidCall;
         e.WriteGuestU32(a[1], b->dev.init.d3d9_self);
@@ -4890,19 +5070,47 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         // "If the source texture has fewer levels than the destination, the method fails."
         if (skip >= sl || LevelDim(src->width, skip) != dst->width || LevelDim(src->height, skip) != dst->height || sl - skip < dl)
             return kInvalidCall;
+        // Copies the source's dirty region and clears it (Wine d3d9/tests/visual.c
+        // add_dirty_rect_test): with nothing dirty nothing is copied. The region belongs to level
+        // 0; the other levels copy it scaled.
+        if (src->readback) ResolveReadback(*b, *src, src->readback_sub);
+        const bool all = src->tex_gen != src->gen;
+        const std::vector<GpuTextureBox> everything{Bridge::LevelBox(*src, 0)};
         for (uint32_t f = 0; f < faces; ++f) {
+            const std::vector<GpuTextureBox> boxes = all ? everything : f < src->tex_boxes.size() ? src->tex_boxes[f] : std::vector<GpuTextureBox>{};
             for (uint32_t l = 0; l < dl && skip + l < sl; ++l) {
                 SubRef s1{src, f * sl + skip + l, LevelDim(src->width, skip + l), LevelDim(src->height, skip + l), src->format, 0};
                 SubRef d1{dst, f * dl + l, LevelDim(dst->width, l), LevelDim(dst->height, l), dst->format, 0};
                 if (dst->kind == Kind::Texture && l < dst->children.size()) d1.surface = dst->children[l];
-                // A render-target level the GPU draws: copied on the GPU, in order with the draws.
-                const int32_t whole[4] = {0, 0, static_cast<int32_t>(d1.width), static_cast<int32_t>(d1.height)};
-                if (GpuSurfaceCopy(*b, s1, whole, d1, whole, 0u)) { ++dst->dbg_updates; continue; }
-                const std::vector<uint8_t>& sh = SubHost(*b, s1);
-                std::vector<uint8_t>& dh = SubHost(*b, d1);
-                if (sh.size() == dh.size()) { dh = sh; SubCommit(*b, d1); ++dst->dbg_updates; }
+                const GpuTextureBox level = Bridge::LevelBox(*dst, l);
+                for (const GpuTextureBox& b0 : boxes) {
+                    const GpuTextureBox bx = Bridge::ToLevel(*src, skip + l, b0);
+                    if (!level.Covers(bx)) continue;
+                    // A render-target level the GPU draws: copied on the GPU, in order with the draws.
+                    const int32_t rc[4] = {static_cast<int32_t>(bx.x0), static_cast<int32_t>(bx.y0), static_cast<int32_t>(bx.x1), static_cast<int32_t>(bx.y1)};
+                    if (GpuSurfaceCopy(*b, s1, rc, d1, rc, 0u)) { ++dst->dbg_updates; continue; }
+                    const std::vector<uint8_t>& sh = SubHost(*b, s1, false);
+                    const bool known = dst->tex_gen == dst->gen && !(dst->usage & kUsageRenderTarget);
+                    std::vector<uint8_t>& dh = SubHost(*b, d1);
+                    if (sh.size() != dh.size()) continue;
+                    const SurfaceLayout lay = Layout(src->format, level.x1, level.y1), row = Layout(src->format, bx.x1 - bx.x0, bx.y1 - bx.y0);
+                    const FormatInfo fi = GetFormatInfo(src->format);
+                    for (uint32_t z = bx.z0; z < bx.z1; ++z) {
+                        const size_t off = size_t{z} * lay.bytes + size_t{bx.y0 / fi.block_dim} * lay.pitch + size_t{bx.x0 / fi.block_dim} * fi.block_bytes;
+                        for (uint32_t y = 0; y < row.rows; ++y)
+                            std::memcpy(dh.data() + off + size_t{y} * lay.pitch, sh.data() + off + size_t{y} * lay.pitch, row.pitch);
+                    }
+                    SubCommit(*b, d1);
+                    if (known) { // the GPU copy of the destination takes only this
+                        Bridge::AddTexBox(*dst, f, Bridge::ToLevel0(*dst, l, bx));
+                        Bridge::MarkWritten(*dst, d1.sub);
+                        dst->tex_gen = dst->gen;
+                    }
+                    ++dst->dbg_updates;
+                }
             }
         }
+        Bridge::ClearTexDirty(*src);
         return kOk;
     });
     s[32] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetRenderTargetData(rt, dst)

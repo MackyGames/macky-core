@@ -510,6 +510,58 @@ struct MetalBackend::Impl {
     // storage behind the handle is renamed.
     struct SrgbView { id<MTLTexture> base = nil, view = nil; };
     std::unordered_map<uint64_t, SrgbView> srgb_views;
+
+    // Old storages of sampled textures that change again and again. An upload to a texture the GPU
+    // still reads takes one the GPU is done with and brings only its stale boxes up to date,
+    // instead of creating a storage and copying every level.
+    struct SpareStorage {
+        id<MTLTexture> tex = nil;
+        uint64_t serial = 0;              // last command buffer that reads it
+        std::vector<GpuTextureBox> stale; // per face * levels + level: what it misses
+    };
+    struct SpareSet {
+        std::vector<SpareStorage> list;
+        uint32_t renames = 0;
+    };
+    static constexpr size_t kSparesPerTexture = 4;
+    static constexpr uint64_t kSpareBudget = 16ull << 20; // bytes, all textures
+    static constexpr uint64_t kSpareAge = 512;            // command buffers without being used
+    std::unordered_map<uint64_t, SpareSet> spares;
+    uint64_t spare_bytes = 0;
+    uint32_t spare_tick = 0;
+
+    bool SerialBusy(uint64_t serial) {
+        if (serial <= completed->load()) return false;
+        RefreshCompleted();
+        return serial > completed->load();
+    }
+    // Index of a spare the GPU is done with, -1 = none.
+    int FreeSpare(uint64_t handle) {
+        auto it = spares.find(handle);
+        if (it == spares.end()) return -1;
+        for (size_t i = 0; i < it->second.list.size(); ++i)
+            if (!SerialBusy(it->second.list[i].serial)) return static_cast<int>(i);
+        return -1;
+    }
+    void DropSpares(uint64_t handle) {
+        auto it = spares.find(handle);
+        if (it == spares.end()) return;
+        for (SpareStorage& s : it->second.list) { spare_bytes -= s.tex.allocatedSize; Retire(s.tex); }
+        spares.erase(it);
+    }
+    // Textures that stopped changing give their spares back.
+    void AgeSpares() {
+        if (++spare_tick % 64u) return;
+        const uint64_t now = CurrentSerial();
+        for (auto& [h, set] : spares) {
+            for (size_t i = 0; i < set.list.size();) {
+                if (set.list[i].serial + kSpareAge >= now) { ++i; continue; }
+                spare_bytes -= set.list[i].tex.allocatedSize;
+                Retire(set.list[i].tex);
+                set.list.erase(set.list.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+    }
     std::unordered_map<uint64_t, uint64_t> last_use;
     uint64_t cmd_serial = 0, next_serial = 1;
     std::shared_ptr<std::atomic<uint64_t>> completed = std::make_shared<std::atomic<uint64_t>>(0);
@@ -2410,6 +2462,8 @@ void MetalBackend::Shutdown() {
         impl_->tex_formats.clear();
         impl_->tex_descs.clear();
         impl_->srgb_views.clear();
+        impl_->spares.clear();
+        impl_->spare_bytes = 0;
         impl_->last_use.clear();
         impl_->ring.Reset(nil);
         impl_->present_layer = nil;
@@ -2507,6 +2561,7 @@ void MetalBackend::DestroyTexture2D(uint64_t handle) {
     }
     if (auto it = impl_->textures.find(handle); it != impl_->textures.end()) impl_->Retire(it->second);
     if (auto it = impl_->srgb_views.find(handle); it != impl_->srgb_views.end()) impl_->Retire(it->second.view, false);
+    impl_->DropSpares(handle);
     impl_->textures.erase(handle);
     impl_->tex_formats.erase(handle);
     impl_->tex_descs.erase(handle);
@@ -2592,6 +2647,8 @@ MTLPixelFormat ToMtlTextureFormat(GpuTextureFormat f) {
         case GpuTextureFormat::BC1: return MTLPixelFormatBC1_RGBA;
         case GpuTextureFormat::BC2: return MTLPixelFormatBC2_RGBA;
         case GpuTextureFormat::BC3: return MTLPixelFormatBC3_RGBA;
+        case GpuTextureFormat::A8: return MTLPixelFormatA8Unorm; // samples (0, 0, 0, a), as D3D9
+        case GpuTextureFormat::BGRA4: return MTLPixelFormatABGR4Unorm;
         default: return MTLPixelFormatBGRA8Unorm;
     }
 }
@@ -2625,6 +2682,8 @@ uint32_t FullMipCount(uint32_t w, uint32_t h, uint32_t d) {
 
 // Bytes per row (per block row for BC) and rows (block rows) of a level `w` x `h`.
 uint32_t RowBytes(GpuTextureFormat f, uint32_t w) {
+    if (f == GpuTextureFormat::A8) return w;
+    if (f == GpuTextureFormat::BGRA4) return w * 2u;
     if (!IsBC(f)) return w * 4u;
     return ((w + 3u) / 4u) * (f == GpuTextureFormat::BC1 ? 8u : 16u);
 }
@@ -2648,6 +2707,10 @@ id<MTLTexture> MakeSampledTexture(id<MTLDevice> device, const GpuTextureDesc& d)
         // D3DFMT_X8R8G8B8: the X byte is undefined, alpha samples as 1.
         desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
                                                      MTLTextureSwizzleOne);
+    } else if (d.format == GpuTextureFormat::BGRA4) {
+        // D3DFMT_A4R4G4B4 bits 15..0 = A R G B; ABGR4Unorm names them R G B A.
+        desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha,
+                                                     MTLTextureSwizzleRed);
     }
     return [device newTextureWithDescriptor:desc];
 }
@@ -2671,6 +2734,18 @@ void CopyOtherSubresources(id<MTLTexture> from, id<MTLTexture> to, const GpuText
             [to replaceRegion:region mipmapLevel:l slice:f withBytes:tmp.data() bytesPerRow:pitch bytesPerImage:bpi];
         }
     }
+}
+
+// One box of one level from `from` to `to` (same shape), through the CPU: neither is being written by the GPU.
+void CopyTextureBox(id<MTLTexture> from, id<MTLTexture> to, const GpuTextureDesc& d, uint32_t level, uint32_t face,
+                    const GpuTextureBox& b, std::vector<uint8_t>& tmp) {
+    const uint32_t w = b.x1 - b.x0, h = b.y1 - b.y0, dep = b.z1 - b.z0;
+    const uint32_t pitch = RowBytes(d.format, w), image = pitch * RowCount(d.format, h);
+    tmp.resize(static_cast<size_t>(image) * dep);
+    const MTLRegion region = MTLRegionMake3D(b.x0, b.y0, b.z0, w, h, dep);
+    const NSUInteger bpi = d.type == GpuTextureType::Volume ? image : 0;
+    [from getBytes:tmp.data() bytesPerRow:pitch bytesPerImage:bpi fromRegion:region mipmapLevel:level slice:face];
+    [to replaceRegion:region mipmapLevel:level slice:face withBytes:tmp.data() bytesPerRow:pitch bytesPerImage:bpi];
 }
 
 // D3DBLEND_BOTHSRCALPHA (12) / BOTHINVSRCALPHA (13) set both factors from the source one.
@@ -2844,6 +2919,8 @@ uint64_t MetalBackend::CreateTexture(const GpuTextureDesc& in) {
         if (!SupportsBCTextures()) return 0;
         d.autogen_mipmaps = false; // not renderable: GenerateMipmaps cannot fill the chain
     }
+    // A swizzled texture cannot be a render target, which the generated chain needs.
+    if (d.autogen_mipmaps && d.format == GpuTextureFormat::BGRA4) return 0;
     const uint32_t full = FullMipCount(d.width, d.height, d.depth);
     d.levels = (d.autogen_mipmaps || d.levels == 0) ? full : std::min(d.levels, full);
     @autoreleasepool {
@@ -2864,30 +2941,81 @@ void MetalBackend::UploadTexture(uint64_t handle, const void* data, uint32_t pit
 
 void MetalBackend::UploadTextureLevel(uint64_t handle, uint32_t level, uint32_t face, const void* data, uint32_t pitch,
                                       uint32_t slice_pitch) {
-    if (!impl_ || !impl_->device || !data || pitch == 0) return;
+    if (!impl_) return;
+    auto dt = impl_->tex_descs.find(handle);
+    if (dt == impl_->tex_descs.end() || level >= dt->second.levels) return;
+    const GpuTextureDesc& d = dt->second;
+    const uint32_t w = std::max(1u, d.width >> level), h = std::max(1u, d.height >> level);
+    const uint32_t dep = d.type == GpuTextureType::Volume ? std::max(1u, d.depth >> level) : 1u;
+    UploadTextureRegion(handle, level, face, GpuTextureBox{0, 0, 0, w, h, dep}, data, pitch, slice_pitch);
+}
+
+bool MetalBackend::TextureRegionIsCheap(uint64_t handle) {
+    return impl_ && (!impl_->Busy(handle) || impl_->FreeSpare(handle) >= 0);
+}
+
+void MetalBackend::UploadTextureRegion(uint64_t handle, uint32_t level, uint32_t face, const GpuTextureBox& box, const void* data,
+                                       uint32_t pitch, uint32_t slice_pitch) {
+    if (!impl_ || !impl_->device || !data || pitch == 0 || box.Empty()) return;
     auto it = impl_->textures.find(handle);
     auto dt = impl_->tex_descs.find(handle);
     if (it == impl_->textures.end() || dt == impl_->tex_descs.end() || impl_->targets.count(handle)) return;
     const GpuTextureDesc& d = dt->second;
-    if (level >= d.levels || face >= (d.type == GpuTextureType::Cube ? 6u : 1u)) return;
+    const uint32_t faces = d.type == GpuTextureType::Cube ? 6u : 1u;
+    if (level >= d.levels || face >= faces) return;
+    const uint32_t lw = std::max(1u, d.width >> level), lh = std::max(1u, d.height >> level);
+    const uint32_t ld = d.type == GpuTextureType::Volume ? std::max(1u, d.depth >> level) : 1u;
+    const GpuTextureBox whole{0, 0, 0, lw, lh, ld};
+    if (!whole.Covers(box)) return;
+    const size_t sub = static_cast<size_t>(face) * d.levels + level;
+    Impl& m = *impl_;
     @autoreleasepool {
-        id<MTLTexture> tex = it->second;
-        if (impl_->Busy(handle)) {
-            // Still read by recorded draws: give the new contents fresh storage.
-            id<MTLTexture> fresh = MakeSampledTexture(impl_->device, d);
-            if (!fresh) return;
-            CopyOtherSubresources(tex, fresh, d, level, face);
-            impl_->Track(fresh);
-            impl_->Retire(tex);
+        if (m.Busy(handle)) {
+            // Still read by recorded draws: the new contents go to another storage.
+            id<MTLTexture> old = it->second, fresh = nil;
+            const uint64_t old_serial = m.last_use[handle];
+            std::vector<uint8_t> tmp;
+            if (const int i = m.FreeSpare(handle); i >= 0) {
+                auto& list = m.spares[handle].list;
+                Impl::SpareStorage s = std::move(list[static_cast<size_t>(i)]);
+                list.erase(list.begin() + i);
+                fresh = s.tex;
+                m.spare_bytes -= fresh.allocatedSize;
+                for (uint32_t f = 0; f < faces; ++f) {
+                    for (uint32_t l = 0; l < d.levels; ++l) {
+                        const size_t k = static_cast<size_t>(f) * d.levels + l;
+                        const GpuTextureBox& st = s.stale[k];
+                        if (!st.Empty() && !(k == sub && box.Covers(st))) CopyTextureBox(old, fresh, d, l, f, st, tmp);
+                    }
+                }
+            } else {
+                fresh = MakeSampledTexture(m.device, d);
+                if (!fresh) return;
+                CopyOtherSubresources(old, fresh, d, level, face);
+                if (!box.Covers(whole)) CopyTextureBox(old, fresh, d, level, face, whole, tmp);
+                m.Track(fresh);
+            }
+            // Kept as a spare once the texture proved it changes often (generated mips are not
+            // tracked: those textures always take a new storage).
+            Impl::SpareSet& set = m.spares[handle];
+            const uint64_t bytes = old.allocatedSize;
+            if (++set.renames >= 2u && !d.autogen_mipmaps && set.list.size() < Impl::kSparesPerTexture &&
+                m.spare_bytes + bytes <= Impl::kSpareBudget) {
+                m.spare_bytes += bytes;
+                set.list.push_back({old, old_serial, std::vector<GpuTextureBox>(static_cast<size_t>(faces) * d.levels)});
+            } else {
+                m.Retire(old);
+            }
             it->second = fresh;
-            tex = fresh;
-            impl_->last_use.erase(handle);
+            m.last_use.erase(handle);
+            m.AgeSpares();
         }
-        const uint32_t w = std::max(1u, d.width >> level), h = std::max(1u, d.height >> level);
-        const uint32_t dep = d.type == GpuTextureType::Volume ? std::max(1u, d.depth >> level) : 1u;
+        if (auto sp = m.spares.find(handle); sp != m.spares.end())
+            for (Impl::SpareStorage& s : sp->second.list) s.stale[sub].Add(box);
+        const uint32_t h = box.y1 - box.y0;
         const NSUInteger bpi = d.type == GpuTextureType::Volume ? (slice_pitch ? slice_pitch : pitch * RowCount(d.format, h)) : 0;
-        [tex replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, dep) mipmapLevel:level slice:face withBytes:data bytesPerRow:pitch
-            bytesPerImage:bpi];
+        [it->second replaceRegion:MTLRegionMake3D(box.x0, box.y0, box.z0, box.x1 - box.x0, h, box.z1 - box.z0) mipmapLevel:level
+                            slice:face withBytes:data bytesPerRow:pitch bytesPerImage:bpi];
     }
 }
 

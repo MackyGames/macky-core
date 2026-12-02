@@ -2,6 +2,7 @@
 
 #include "macky/d3d9_types.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -60,6 +61,8 @@ enum class GpuTextureFormat : uint8_t {
     BC1,   // DXT1
     BC2,   // DXT2 / DXT3
     BC3,   // DXT4 / DXT5
+    A8,    // D3DFMT_A8: samples (0, 0, 0, a). Sampled textures only
+    BGRA4, // D3DFMT_A4R4G4B4 bits (MTLPixelFormatABGR4Unorm read through a swizzle). Sampled textures only
     // Render target formats only (CreateRenderTarget; CreateTexture rejects them).
     R16F,    // D3DFMT_R16F          -> MTLPixelFormatR16Float     (samples r, 1, 1, 1)
     RG16F,   // D3DFMT_G16R16F       -> MTLPixelFormatRG16Float    (samples r, g, 1, 1)
@@ -93,6 +96,21 @@ struct GpuTextureDesc {
     // D3DUSAGE_AUTOGENMIPMAP: the full chain is allocated and GenerateMipmaps fills levels 1..N
     // from level 0 on the GPU. Not for BC formats (Metal cannot render to them).
     bool autogen_mipmaps = false;
+};
+
+// Texels [x0, x1) x [y0, y1) x [z0, z1) of one level.
+struct GpuTextureBox {
+    uint32_t x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 1;
+    bool Empty() const { return x0 >= x1 || y0 >= y1 || z0 >= z1; }
+    bool Covers(const GpuTextureBox& o) const {
+        return x0 <= o.x0 && y0 <= o.y0 && z0 <= o.z0 && x1 >= o.x1 && y1 >= o.y1 && z1 >= o.z1;
+    }
+    void Add(const GpuTextureBox& o) {
+        if (o.Empty()) return;
+        if (Empty()) { *this = o; return; }
+        x0 = std::min(x0, o.x0); y0 = std::min(y0, o.y0); z0 = std::min(z0, o.z0);
+        x1 = std::max(x1, o.x1); y1 = std::max(y1, o.y1); z1 = std::max(z1, o.z1);
+    }
 };
 
 struct GpuVertexAttribute {
@@ -412,6 +430,14 @@ public:
     // (0 = pitch * block rows).
     void UploadTextureLevel(uint64_t handle, uint32_t level, uint32_t face, const void* data, uint32_t pitch,
                             uint32_t slice_pitch = 0);
+    // Uploads part of a level: `data` is the first texel (block) of `box`. Draws already recorded
+    // keep the old contents; everything outside `box` is kept. BC boxes lie on block edges (or
+    // end at the level's edge).
+    void UploadTextureRegion(uint64_t handle, uint32_t level, uint32_t face, const GpuTextureBox& box, const void* data,
+                             uint32_t pitch, uint32_t slice_pitch = 0);
+    // True when a partial upload costs no full copy: the GPU is done with the texture, or a spare
+    // storage is ready. False: uploading the whole level is cheaper.
+    bool TextureRegionIsCheap(uint64_t handle);
     // D3DUSAGE_AUTOGENMIPMAP: rebuilds levels 1..N from level 0 on the GPU (blit encoder), in order
     // with the draws already recorded. No-op for single-level or BC textures.
     void GenerateMipmaps(uint64_t handle);
