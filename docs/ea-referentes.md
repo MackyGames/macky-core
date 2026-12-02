@@ -86,6 +86,7 @@ Versión 13.841.0.6354, con la sesión iniciada por Esteban. Se miraron nombres,
 |---|---|
 | Corre nativa en ARM64 | `vmmap`: `Code Type: ARM64` |
 | Escucha en 3216 y 3217 | `lsof`, solo en 127.0.0.1 |
+| Saluda por LSX sin que haya un juego abierto | Conexión a 3216 sin enviar nada: `Challenge` versión `13,841,0,6354`, terminado en byte cero. En 3217 no hubo saludo en 3 s |
 | Tiene código LSX con `RequestLicense` | Textos de `EADesktop` |
 | Conoce las mismas variables de arranque | `EALsxPort`, `EALicenseToken`, `EAAccessTokenJWS` |
 | Pide licencias con huella | `machineHash`, `createLicenseRequest`, `License files valid` |
