@@ -40,7 +40,7 @@ struct Options {
     std::string seed_base_url;        // "" = off; {game_id} and {exe_sha256} are expanded, e.g. <worker>/v1/seed/{game_id}/{exe_sha256}/
     std::string seed_public_key_hex;  // Ed25519 public key of the maintainers (64 hex)
     std::function<void(const seed::Result&)> on_seed; // hook: result.recompile -> rebuild the native module next start
-    double budget_seconds = 12.0; // wall time the exit upload may take (a send takes ~1-2 s with TLS)
+    double budget_seconds = 3.0;  // wall time the exit upload may take; the rest goes out at the next start
     size_t max_body_bytes = 240 * 1024;   // Worker limit is 256 KB
     size_t max_pso_lines = 400;           // per upload
     size_t max_addrs = 100000;            // per upload (Worker limit 100000)

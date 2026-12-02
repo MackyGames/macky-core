@@ -10,6 +10,8 @@
 #include "macky/shared_cache.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -34,7 +36,7 @@ namespace {
 
 Options g_options;
 std::atomic<bool> g_clean_exit{false};
-std::string g_last_send = "ninguno"; // last HTTP status / error, for the exit log
+thread_local std::string g_last_send = "ninguno"; // last HTTP status / error, for the exit log
 bool g_installed = false;
 
 NSURLSession* EphemeralSession(double timeout) {
@@ -67,8 +69,11 @@ Sender HttpSender(const std::string& endpoint_url) {
     std::string base = endpoint_url;
     while (!base.empty() && base.back() == '/') base.pop_back();
     const std::string url = base + "/v1/upload";
-    return [url](const std::string& body, double timeout) {
+    // One session for the whole batch: keep-alive, so TLS is negotiated once (a send cost ~1.2 s with a new session each time).
+    NSURLSession* session = EphemeralSession(30.0);
+    return [url, session](const std::string& body, double timeout) {
         @autoreleasepool {
+            const auto t0 = std::chrono::steady_clock::now();
             NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:url.c_str()]];
             if (!u) return SendResult::Drop;
             NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
@@ -78,7 +83,7 @@ Sender HttpSender(const std::string& endpoint_url) {
             req.HTTPBody = [NSData dataWithBytes:body.data() length:body.size()];
             __block SendResult result = SendResult::Retry;
             dispatch_semaphore_t done = dispatch_semaphore_create(0);
-            NSURLSessionDataTask* task = [EphemeralSession(timeout) dataTaskWithRequest:req completionHandler:^(NSData*, NSURLResponse* resp, NSError* err) {
+            NSURLSessionDataTask* task = [session dataTaskWithRequest:req completionHandler:^(NSData*, NSURLResponse* resp, NSError* err) {
                 if (err) {
                     g_last_send = std::string("error ") + std::to_string((long)err.code) + " " + err.localizedDescription.UTF8String;
                 } else if ([resp isKindOfClass:NSHTTPURLResponse.class]) {
@@ -96,6 +101,8 @@ Sender HttpSender(const std::string& endpoint_url) {
                 g_last_send = "tiempo agotado";
                 return SendResult::Retry;
             }
+            g_last_send += " en " + std::to_string((long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + " ms";
+            if (result != SendResult::Retry && std::getenv("MACKY_CACHE_LOG")) std::fprintf(stderr, "[cache] envio: %s\n", g_last_send.c_str());
             return result;
         }
     };
@@ -148,6 +155,18 @@ bool Install(const Options& options) {
         NSMenu* help = MackyHelpMenu();
         if (help.numberOfItems > 0) [help addItem:[NSMenuItem separatorItem]];
         [help addItem:item];
+    }
+    // Drain what is already queued (from earlier exits) off the main thread; builds nothing new.
+    if (ReadConsent(options.state_dir) == Consent::Yes && !QueuedFiles(options.state_dir).empty()) {
+        const std::string dir = options.state_dir, url = options.endpoint_url;
+        std::thread([dir, url]() {
+            @autoreleasepool {
+                RunStats st;
+                FlushQueue(dir, HttpSender(url), std::chrono::steady_clock::now() + std::chrono::seconds(60), &st);
+                std::fprintf(stderr, "[cache] arranque: enviados=%u descartados=%u en_cola=%u%s%s\n", st.sent, st.dropped, st.still_queued,
+                             *st.stop_reason ? " motivo=" : "", st.stop_reason);
+            }
+        }).detach();
     }
     std::atexit(ExitHook); // registered early: runs after later statics (the coverage map is written first)
     return true;
