@@ -109,6 +109,74 @@ std::vector<std::string> SplitSegments(const std::string& path) {
     return segments;
 }
 
+// Per-directory index lower-case name -> real name, so a lookup that misses the exact spelling
+// (every new file a save creates) does not list the whole folder. An entry is trusted only while
+// the directory's mtime equals the one it was built at, so changes made from outside (or by any
+// other shim call) are picked up on the next lookup; our own creations update it in place.
+struct DirIndex {
+    int64_t mtime_ns = 0;
+    std::unordered_map<std::string, std::string> names; // first spelling in listing order wins
+};
+std::mutex g_dir_mutex;
+std::unordered_map<std::string, DirIndex> g_dir_index;
+bool g_dir_index_enabled = true; // tests switch it off to compare with the plain scan
+
+bool DirMtimeNs(const std::string& dir, int64_t* out) {
+    struct stat st{};
+    if (::stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+#ifdef __APPLE__
+    *out = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000ll + st.st_mtimespec.tv_nsec;
+#else
+    *out = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000ll + st.st_mtim.tv_nsec;
+#endif
+    return true;
+}
+
+void ForgetDirIndex(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(g_dir_mutex);
+    g_dir_index.erase(dir);
+}
+
+// A file or folder named `name` was just created in `dir` by us: keep the index current.
+void NoteDirChild(const std::string& dir, const std::string& name) {
+    std::lock_guard<std::mutex> lock(g_dir_mutex);
+    auto it = g_dir_index.find(dir);
+    if (it == g_dir_index.end()) return;
+    int64_t m = 0;
+    if (!DirMtimeNs(dir, &m)) { g_dir_index.erase(it); return; }
+    it->second.names.emplace(ToLowerAscii(name), name);
+    it->second.mtime_ns = m;
+}
+
+// Real spelling of `target_lower` in `dir` (empty: none). Same answer as scanning the folder.
+bool FindInDir(const std::string& dir, const std::string& target_lower, std::string* real) {
+    int64_t m = 0;
+    if (g_dir_index_enabled && DirMtimeNs(dir, &m)) {
+        std::lock_guard<std::mutex> lock(g_dir_mutex);
+        auto it = g_dir_index.find(dir);
+        if (it == g_dir_index.end() || it->second.mtime_ns != m) {
+            DirIndex idx;
+            idx.mtime_ns = m;
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                const std::string name = entry.path().filename().string();
+                idx.names.emplace(ToLowerAscii(name), name);
+            }
+            it = g_dir_index.insert_or_assign(dir, std::move(idx)).first;
+        }
+        auto f = it->second.names.find(target_lower);
+        if (f == it->second.names.end()) return false;
+        *real = f->second;
+        return true;
+    }
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (ToLowerAscii(name) == target_lower) { *real = name; return true; }
+    }
+    return false;
+}
+
 std::string ResolveCaseInsensitiveSegments(const fs::path& base, const std::vector<std::string>& segments, bool create_mode) {
     if (segments.empty()) {
         return base.string();
@@ -129,13 +197,10 @@ std::string ResolveCaseInsensitiveSegments(const fs::path& base, const std::vect
         const std::string target_lower = ToLowerAscii(target);
         bool matched = false;
         if (fs::is_directory(current, ec)) {
-            for (const auto& entry : fs::directory_iterator(current, ec)) {
-                const std::string name = entry.path().filename().string();
-                if (ToLowerAscii(name) == target_lower) {
-                    current = entry.path();
-                    matched = true;
-                    break;
-                }
+            std::string real;
+            if (FindInDir(current.string(), target_lower, &real)) {
+                current = current / real;
+                matched = true;
             }
         }
 
@@ -249,6 +314,8 @@ bool CloneFileAtomic(const std::string& src, const std::string& dst) {
 // later lookup does not return the old spelling (matters on case-sensitive volumes).
 void ForgetCachedPath(const std::string& posix_path) {
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    ForgetDirIndex(fs::path(posix_path).parent_path().string());
+    ForgetDirIndex(posix_path);
     const std::string prefix = posix_path + "/";
     for (auto it = g_path_cache.begin(); it != g_path_cache.end();) {
         if (it->second == posix_path || it->second.compare(0, prefix.size(), prefix) == 0) {
@@ -467,7 +534,15 @@ void Win32Vfs::SetDocumentsRoot(const std::string& posix_path) {
     }
 }
 
+void Win32Vfs::SetDirIndexEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    g_dir_index_enabled = enabled;
+    std::lock_guard<std::mutex> dlock(g_dir_mutex);
+    g_dir_index.clear();
+}
+
 void Win32Vfs::ClearCache() {
+    { std::lock_guard<std::mutex> dlock(g_dir_mutex); g_dir_index.clear(); }
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
     g_path_cache.clear();
 }
@@ -655,6 +730,10 @@ HANDLE CreateFileA(
     if (!fp) {
         SetLastError(MapErrnoToWin32(errno));
         return INVALID_HANDLE_VALUE;
+    }
+    if (!exists) {
+        const fs::path rp(resolved);
+        NoteDirChild(rp.parent_path().string(), rp.filename().string());
     }
 
     if (creation_disposition == OPEN_ALWAYS && exists) {

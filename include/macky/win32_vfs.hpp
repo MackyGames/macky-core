@@ -37,6 +37,9 @@ public:
      * Clears the case-insensitive path resolution cache.
      */
     void ClearCache();
+    // Per-directory name index behind the case-insensitive lookup (on by default); tests turn it
+    // off to compare with the plain directory scan.
+    void SetDirIndexEnabled(bool enabled);
 
     /**
      * Resolves a Windows path (with '\', optional drive letter, and arbitrary casing) to a POSIX path.

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <cassert>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -580,6 +581,76 @@ void TestFileMappingHost(const fs::path& docs_root) {
     assert(macky::CloseHandle(g) == macky::WIN32_TRUE);
 }
 
+// Differential: the per-directory name index must resolve exactly like the plain directory scan
+// through creations, renames, deletions, new folders and changes made behind the shim's back.
+void TestDirIndexMatchesScan(const fs::path& game_root) {
+    auto& vfs = macky::Win32Vfs::Instance();
+    const fs::path base = game_root / "idx";
+    fs::remove_all(base);
+    fs::create_directories(base / "Sub" / "Deeper");
+    std::ofstream(base / "ReadMe.TXT") << "a";
+    std::ofstream(base / "Sub" / "Data.Bin") << "b";
+    std::ofstream(base / "Sub" / "Deeper" / "Leaf.PKG") << "c";
+    vfs.ClearCache();
+
+    const std::vector<std::string> names = {
+        "readme.txt", "README.TXT", "ReadMe.TXT", "sub\\data.bin", "SUB\\DATA.BIN", "sub\\deeper\\leaf.pkg",
+        "SUB\\Deeper\\LEAF.pkg", "new1.tmp", "NEW1.TMP", "renamed.tmp", "RENAMED.TMP", "sub\\made.dat", "SUB\\MADE.DAT",
+        "sub2\\x.bin", "sub2", "SUB2\\X.BIN", "ext.bin", "EXT.BIN", "missing\\file.x", "sub\\deeper\\..\\data.bin"};
+    auto snapshot = [&](bool use_index) {
+        vfs.SetDirIndexEnabled(use_index);
+        std::vector<std::string> out;
+        for (const auto& n : names) out.push_back(vfs.ResolvePath("C:\\idx\\" + n, true));
+        return out;
+    };
+    auto same = [&](const char* what) {
+        const auto with = snapshot(true);
+        const auto without = snapshot(false);
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (with[i] != without[i]) std::cerr << "dir index differs (" << what << ") for " << names[i] << ": " << with[i] << " vs " << without[i] << "\n";
+            assert(with[i] == without[i]);
+        }
+        vfs.SetDirIndexEnabled(true);
+    };
+    auto ieq = [](std::string x, std::string y) {
+        for (auto& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (auto& c : y) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return x == y;
+    };
+    auto create = [&](const char* p) {
+        macky::HANDLE h = macky::CreateFileA(p, macky::GENERIC_WRITE, 0, nullptr, macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(h != macky::INVALID_HANDLE_VALUE);
+        macky::CloseHandle(h);
+    };
+    same("initial");
+    vfs.SetDirIndexEnabled(true);
+    create("C:\\idx\\New1.Tmp");                       // created in hot, spelled differently
+    same("after create");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\NEW1.TMP", true), (base / "New1.Tmp").string()));
+    assert(macky::MoveFileExA("C:\\idx\\new1.tmp", "C:\\idx\\Renamed.TMP", macky::MOVEFILE_REPLACE_EXISTING) == macky::WIN32_TRUE);
+    same("after rename");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\renamed.tmp", true), (base / "Renamed.TMP").string()));
+    assert(ieq(vfs.ResolvePath("C:\\idx\\new1.tmp", true), (base / "new1.tmp").string())); // old spelling gone
+    assert(macky::CreateDirectoryA("C:\\idx\\SUB2", nullptr) == macky::WIN32_TRUE);
+    create("C:\\idx\\sub2\\X.Bin");
+    same("after mkdir");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\sub2\\x.bin", true), (base / "SUB2" / "X.Bin").string()));
+    create("C:\\idx\\SUB\\Made.Dat");
+    same("nested create");
+    assert(macky::DeleteFileA("C:\\idx\\sub\\made.dat") == macky::WIN32_TRUE);
+    same("after delete");
+    // Behind the shim's back (another process): created, renamed and removed outside.
+    std::ofstream(base / "Ext.Bin") << "e";
+    same("external create");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\EXT.BIN", true), (base / "Ext.Bin").string()));
+    fs::rename(base / "Ext.Bin", base / "EXT.bin");
+    same("external rename");
+    fs::remove(base / "EXT.bin");
+    same("external delete");
+    fs::remove_all(base);
+    vfs.ClearCache();
+}
+
 void TestKeepDownloadedAndGameSaveRoot(const fs::path& temp_base) {
     const fs::path fake_home = temp_base / "home";
     const macky::GameSavePaths paths =
@@ -643,6 +714,7 @@ int main() {
     TestPositionTrackingAndRedundantCalls(docs_root);
     TestSaveSequenceDifferential(docs_root);
     TestFileMappingHost(docs_root);
+    TestDirIndexMatchesScan(game_root);
     TestKeepDownloadedAndGameSaveRoot(temp_base);
 
     fs::remove_all(temp_base);
