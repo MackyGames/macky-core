@@ -162,3 +162,5 @@ Con la EA App de la botella abierta y la sesión iniciada por Esteban:
 - **No probado:** si el código `0` significa licencia válida; si la respuesta le sirve al juego nativo; si el guardián acepta otra huella.
 
 **No repetir** sin evitar que se abra el juego: la excepción de la botella es solo para descargar y validar.
+
+**Captura de Esteban:** el juego abierto en la botella mostró su propio error "No se ha encontrado ningún adaptador gráfico compatible con DirectX 9.0c". Es posterior al arranque y anterior a dibujar. **Inferido:** pasó la comprobación de EA, porque el código del juego va protegido hasta validar; falta confirmar que el texto lo muestra ese código. El fallo gráfico es de la botella, no del port, y no hace falta arreglarlo.
