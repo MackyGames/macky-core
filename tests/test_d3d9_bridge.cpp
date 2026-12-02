@@ -40,6 +40,8 @@
 #include <objc/runtime.h>
 #include <unistd.h>
 
+namespace macky { extern bool g_d3d9_pv_scalar; } // x86_d3d9_bridge.cpp: ProcessVertices one vertex at a time
+
 namespace {
 
 constexpr uint32_t kOk = 0u;
@@ -5103,6 +5105,146 @@ void OutputDeclScript(Script& s, Env& env) {
     });
 }
 
+// ProcessVertices in batches against one vertex at a time, byte by byte: random input and output
+// declarations, random bytes in the source (NaN, infinities, denormals, palette indices out of
+// range), sources that end before the last vertex, elements the shader does not write, both
+// flag values. The case of Sims 2 (vs_3_0 -> POSITION FLOAT3 + NORMAL FLOAT3 + TEXCOORD0 FLOAT2)
+// is case 0 of vs_3_0.
+void BatchDifferentialScript(Script& s, Env& env) {
+    constexpr uint32_t kCases = 240, kVerts = 41, kConsts = 60;
+    struct Case {
+        std::vector<uint8_t> in_decl, out_decl, src, dst;
+        std::vector<float> consts;
+        uint32_t shader = 0, in_stride = 0, src_size = 0, start = 0, dst_index = 0, count = 0, flags = 0;
+        uint32_t m_in = 0, m_out = 0, m_consts = 0, in_obj = 0, out_obj = 0, src_obj = 0, dst_obj = 0;
+        std::vector<uint8_t> got[2];
+    };
+    struct All { uint32_t vs[3] = {}, mem[3] = {}; uint64_t hash = 0xcbf29ce484222325ull; };
+    auto all = std::make_shared<All>();
+    auto seed = std::make_shared<uint64_t>(0x9E3779B97F4A7C15ull);
+    auto rnd = [seed](uint32_t n) { uint64_t& x = *seed; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return static_cast<uint32_t>(x >> 20) % n; };
+    auto wild = [rnd]() -> float {
+        static const uint32_t k[] = {0u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC12345u, 0x7F812345u, 1u, 0x807FFFFFu, 0x7F7FFFFFu};
+        uint32_t bits;
+        if (rnd(12) == 0) bits = k[rnd(10)];
+        else if (rnd(12) == 0) bits = rnd(0xFFFFFFFFu);
+        else return (static_cast<float>(rnd(20001)) - 10000.0f) / 2500.0f;
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    auto bytes = [](uint32_t t) -> uint32_t {
+        static const uint8_t k[17] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8};
+        return k[t];
+    };
+    static const uint8_t kAny[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    auto element = [bytes](std::vector<uint8_t>& d, uint32_t& off, uint8_t type, uint8_t usage, uint8_t index = 0) {
+        for (uint8_t b : {uint8_t{0}, uint8_t{0}, static_cast<uint8_t>(off), uint8_t{0}, type, uint8_t{0}, usage, index}) d.push_back(b);
+        off += bytes(type);
+    };
+    auto end = [](std::vector<uint8_t>& d) { for (uint8_t b : {0xFF, 0, 0, 0, 17, 0, 0, 0}) d.push_back(b); };
+    s.Host([&env, all] {
+        const std::vector<uint32_t> t[3] = {PosVs11(), SkinVs(10), SkinVs30(10)};
+        for (int k = 0; k < 3; ++k) {
+            all->mem[k] = env.e.GuestAlloc(static_cast<uint32_t>(t[k].size() * 4u));
+            env.e.WriteGuestBytes(all->mem[k], t[k].data(), t[k].size() * 4u);
+        }
+    });
+    for (int k = 0; k < 3; ++k) {
+        s.ComOk(env.dev, kCreateVertexShader, [&env, all, k] { return std::vector<uint32_t>{all->mem[k], env.out}; });
+        s.Host([&env, all, k] { all->vs[k] = env.U32(env.out); assert(all->vs[k]); });
+    }
+    for (uint32_t n = 0; n < kCases; ++n) {
+        auto c = std::make_shared<Case>();
+        c->shader = n % 3;
+        const bool game = n == 2; // the layouts of the game
+        auto pick = [&](uint8_t usual) { return game || rnd(2) ? usual : kAny[rnd(17)]; };
+        uint32_t off = 0;
+        element(c->in_decl, off, pick(2), 0);                            // POSITION FLOAT3
+        element(c->in_decl, off, game || rnd(3) ? 5 : kAny[rnd(17)], 2); // BLENDINDICES UBYTE4
+        element(c->in_decl, off, pick(2), 3);                            // NORMAL FLOAT3
+        element(c->in_decl, off, pick(1), 5);                            // TEXCOORD0 FLOAT2
+        if (rnd(2)) element(c->in_decl, off, pick(4), 10);               // COLOR0 D3DCOLOR
+        if (rnd(2)) element(c->in_decl, off, pick(2), 6);                // TANGENT
+        end(c->in_decl);
+        c->in_stride = off;
+        off = 0;
+        const bool post = !game && rnd(3) == 0;
+        element(c->out_decl, off, post ? pick(3) : pick(2), post ? 9 : 0); // POSITIONT / POSITION
+        element(c->out_decl, off, pick(2), 3);
+        element(c->out_decl, off, pick(1), 5);
+        if (!game) {
+            if (rnd(2)) element(c->out_decl, off, pick(4), 10);
+            if (rnd(2)) element(c->out_decl, off, pick(2), 6); // no shader writes it: copied from the input
+            if (rnd(3) == 0) element(c->out_decl, off, pick(2), 7); // not in the input either
+        }
+        end(c->out_decl);
+        c->count = 1u + rnd(kVerts);
+        c->start = rnd(4);
+        c->dst_index = rnd(4);
+        c->flags = rnd(2);
+        const uint32_t have = rnd(3) ? c->start + c->count : std::max(1u, c->start + rnd(c->count)); // sometimes short
+        c->src_size = have * c->in_stride;
+        for (uint32_t k = 0; k < c->src_size / 4u; ++k) {
+            float f = wild();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&f);
+            c->src.insert(c->src.end(), p, p + 4);
+        }
+        for (uint32_t v = 0; v < have; ++v) // small palette indices, mostly in range
+            if (c->in_decl[12] == 5) c->src[v * c->in_stride + c->in_decl[10]] = static_cast<uint8_t>(rnd(rnd(8) ? 45 : 256));
+        for (uint32_t k = 0; k < (c->dst_index + c->count) * off; ++k) c->dst.push_back(static_cast<uint8_t>(rnd(256)));
+        for (uint32_t k = 0; k < kConsts * 4u; ++k) c->consts.push_back(wild());
+        s.Host([&env, c] {
+            auto put = [&env](const void* p, size_t size) {
+                const uint32_t m = env.e.GuestAlloc(static_cast<uint32_t>(size));
+                assert(m);
+                env.e.WriteGuestBytes(m, p, size);
+                return m;
+            };
+            c->m_in = put(c->in_decl.data(), c->in_decl.size());
+            c->m_out = put(c->out_decl.data(), c->out_decl.size());
+            c->m_consts = put(c->consts.data(), c->consts.size() * 4u);
+        });
+        s.ComOk(env.dev, kCreateVertexDeclaration, [&env, c] { return std::vector<uint32_t>{c->m_in, env.out}; });
+        s.Host([&env, c] { c->in_obj = env.U32(env.out); });
+        s.ComOk(env.dev, kCreateVertexDeclaration, [&env, c] { return std::vector<uint32_t>{c->m_out, env.out}; });
+        s.Host([&env, c] { c->out_obj = env.U32(env.out); });
+        s.ComOk(env.dev, kCreateVertexBuffer, [&env, c] { return std::vector<uint32_t>{c->src_size, 0x8u, 0u, 2u, env.out, 0u}; });
+        s.Host([&env, c] { c->src_obj = env.U32(env.out); });
+        s.ComOk(env.dev, kCreateVertexBuffer, [&env, c] { return std::vector<uint32_t>{static_cast<uint32_t>(c->dst.size()), 0x8u, 0u, 2u, env.out, 0u}; });
+        s.Host([&env, c] { c->dst_obj = env.U32(env.out); });
+        LockWrite(s, env, c->src_obj, 0, 0, 0, [&env, c](uint32_t p) { env.e.WriteGuestBytes(p, c->src.data(), c->src.size()); });
+        s.ComOk(env.dev, kSetVertexShaderConstantF, [c] { return std::vector<uint32_t>{0u, c->m_consts, kConsts}; });
+        s.ComOk(env.dev, kSetVertexDeclaration, [c] { return std::vector<uint32_t>{c->in_obj}; });
+        s.ComOk(env.dev, kSetStreamSource, [c] { return std::vector<uint32_t>{0u, c->src_obj, 0u, c->in_stride}; });
+        s.ComOk(env.dev, kSetVertexShader, [all, c] { return std::vector<uint32_t>{all->vs[c->shader]}; });
+        for (int scalar = 0; scalar < 2; ++scalar) {
+            LockWrite(s, env, c->dst_obj, 0, 0, 0, [&env, c](uint32_t p) { env.e.WriteGuestBytes(p, c->dst.data(), c->dst.size()); });
+            s.Host([scalar] { macky::g_d3d9_pv_scalar = scalar != 0; });
+            s.ComOk(env.dev, kDevProcessVertices,
+                    [c] { return std::vector<uint32_t>{c->start, c->dst_index, c->count, c->dst_obj, c->out_obj, c->flags}; });
+            s.ComOk(c->dst_obj, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+            s.Host([&env, c, scalar] {
+                macky::g_d3d9_pv_scalar = false;
+                c->got[scalar].resize(c->dst.size());
+                env.e.ReadGuestBytes(env.U32(env.out), c->got[scalar].data(), c->dst.size());
+            });
+            s.ComOk(c->dst_obj, kBufUnlock, {});
+        }
+        s.Host([c, all, n] {
+            if (c->got[0] != c->got[1]) std::cerr << "[test_d3d9_bridge] ProcessVertices batch differs from one vertex at a time: case " << n << "\n";
+            assert(c->got[0] == c->got[1]);
+            for (uint8_t b : c->got[0]) { all->hash ^= b; all->hash *= 0x100000001b3ull; }
+        });
+    }
+    s.ComOk(env.dev, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev, kSetStreamSource, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([all] {
+        std::cout << "[test_d3d9_bridge] ProcessVertices in batches == one vertex at a time: 240 random layouts byte by byte (hash " << std::hex << all->hash
+                  << std::dec << ") OK.\n";
+    });
+}
+
 } // namespace pvvs
 
 // ---- FMT-01: a 4x back buffer (D3DPRESENT_PARAMETERS.MultiSampleType) with its 4x auto
@@ -5718,6 +5860,7 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildLote11bGpuScript(script, env);
     pvvs::Script_(script, env, gpu_ok);
     pvvs::OutputDeclScript(script, env);
+    pvvs::BatchDifferentialScript(script, env);
     if (gpu_ok) BuildCopyGpuScript(script, env);
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);

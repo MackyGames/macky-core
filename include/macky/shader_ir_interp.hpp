@@ -64,12 +64,14 @@ private:
 // Holds the register file, so it is not shared between threads. `runner` must outlive it.
 class IrVertexBatch {
 public:
-    static constexpr uint32_t kWidth = 16;
+    static constexpr uint32_t kWidth = 32;
     explicit IrVertexBatch(const IrVertexRunner& runner);
+    IrVertexBatch(const IrVertexBatch&) = delete; // the decoded code points into the register file
+    IrVertexBatch& operator=(const IrVertexBatch&) = delete;
     bool Supported() const { return unsupported_.empty(); }
     const std::string& Unsupported() const { return unsupported_; }
     // Sets the constants (only const_* of `consts` are read; the arrays must live until the last
-    // Run) for batches of up to `lanes` vertices, and every input to 0.
+    // Run) for batches of up to `lanes` vertices, and every input the program reads to 0.
     void Begin(const IrInterpState& consts, uint32_t lanes);
     // Component `comp` of input register v<reg> (reg < 16), kWidth lanes. Kept between runs.
     float* In(uint32_t reg, uint32_t comp) { return file_.data() + (kInSlot + reg) * kSlot + comp * kWidth; }
@@ -83,6 +85,7 @@ public:
 private:
     static constexpr uint32_t kSlot = 4 * kWidth;                         // floats of one register
     static constexpr uint32_t kInSlot = 1, kOutSlot = 17, kTempSlot = 33; // slot 0: zeros
+    struct Lanes4 { const float* c[4]; };
     enum class SrcKind : uint8_t { Lanes, Gather, Scalar };
     struct Src {
         SrcKind kind = SrcKind::Lanes;
@@ -93,6 +96,8 @@ private:
         uint32_t index = 0;         // register (a matrix row adds its number)
         uint32_t at = 0;            // first float of the register (or of its gather space)
         uint32_t mod_at = 0;
+        bool work = false;          // Fetch has something to fill
+        Lanes4 lanes = {};          // the components as the instruction reads them
     };
     struct Inst {
         const IrInstruction* in = nullptr;
@@ -100,15 +105,16 @@ private:
         bool flow = false, direct = false, drop = false;
         Src src[5];
         uint32_t dst = 0;           // first float of the destination register
+        float* out[4] = {};         // where the result goes: `dst`, or the scratch register
     };
-    struct Lanes4 { const float* c[4]; };
     struct ConstSlot { uint32_t reg, at; };
     struct Immediate { const IrOperand* op; uint32_t at; };
 
     uint32_t NewSlot();
     void Decode(Src& s, const IrOperand& o, uint32_t index, uint8_t need);
-    Lanes4 Fetch(const Src& s);
+    void Fetch(const Src& s);
     void Gather(const Src& s);
+    void Zero(uint32_t slot, uint32_t n);
     void Exec(const Inst& d);
     void Commit(const Inst& d);
     int RunRange(size_t pc, size_t end);
@@ -123,7 +129,7 @@ private:
     std::vector<float> file_;       // every register, 4 components of kWidth lanes each
     std::vector<ConstSlot> consts_; // directly addressed constants, spread over the lanes by Begin
     std::vector<Immediate> imms_;
-    uint32_t temp_slots_ = 1, written_ = 0, tmp_at_ = 0, slots_ = 0;
+    uint32_t temp_slots_ = 1, written_ = 0, read_ = 0, tmp_at_ = 0, slots_ = 0;
     bool has_defs_ = false;
     const float* c_f_ = nullptr;
     uint32_t c_f_count_ = 0;

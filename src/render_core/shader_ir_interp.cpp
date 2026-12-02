@@ -618,7 +618,9 @@ void IrVertexBatch::Decode(Src& s, const IrOperand& o, uint32_t index, uint8_t n
     s.need = need;
     switch (o.file) {
         case IrRegFile::Temp: s.at = (kTempSlot + index) * kSlot; break;
-        case IrRegFile::Input: s.at = index < 16 ? (kInSlot + index) * kSlot : 0u; break;
+        case IrRegFile::Input:
+            if (index < 16) { s.at = (kInSlot + index) * kSlot; read_ |= 1u << index; }
+            break;
         case IrRegFile::Output: s.at = index < 16 ? (kOutSlot + index) * kSlot : 0u; break;
         case IrRegFile::ConstFloat:
             if (o.relative) { s.kind = SrcKind::Gather; s.at = NewSlot(); break; }
@@ -719,7 +721,17 @@ IrVertexBatch::IrVertexBatch(const IrVertexRunner& runner) : r_(runner) {
             }
         }
     }
+    // The register file never moves from here on: every operand keeps its lane pointers.
     file_.assign(size_t{slots_} * kSlot, 0.0f);
+    for (Inst& d : code_) {
+        for (uint32_t k = 0; k < 4; ++k) d.out[k] = &file_[(d.direct ? d.dst : tmp_at_) + k * kWidth];
+        for (int n = 0; n < d.nsrc; ++n) {
+            Src& src = d.src[n];
+            src.work = src.modified || src.kind == SrcKind::Scalar || (src.kind == SrcKind::Gather && !src.gathered);
+            for (uint32_t k = 0; k < 4; ++k)
+                src.lanes.c[k] = src.modified ? &file_[src.mod_at + k * kWidth] : &file_[src.at + (src.op->swizzle[k] & 3u) * kWidth];
+        }
+    }
     for (const Immediate& m : imms_)
         for (uint32_t k = 0; k < 4; ++k)
             for (uint32_t i = 0; i < kWidth; ++i) std::memcpy(&file_[m.at + k * kWidth + i], &m.op->imm[k], 4);
@@ -763,7 +775,13 @@ void IrVertexBatch::Begin(const IrInterpState& c, uint32_t lanes) {
             vst1q_f32(d + 3 * kWidth + i, w);
         }
     }
-    std::memset(&file_[kInSlot * kSlot], 0, 16 * kSlot * sizeof(float));
+    for (uint32_t r = 0; r < 16; ++r) if (read_ & (1u << r)) Zero(kInSlot + r, n);
+}
+
+// The first `n` lanes of a register.
+void IrVertexBatch::Zero(uint32_t slot, uint32_t n) {
+    for (uint32_t k = 0; k < 4; ++k)
+        for (uint32_t i = 0; i < n; i += 4) vst1q_f32(&file_[slot * kSlot + k * kWidth + i], vdupq_n_f32(0.0f));
 }
 
 // Rows c[index + a0 / aL] of every lane, transposed into s.at.
@@ -782,8 +800,9 @@ void IrVertexBatch::Gather(const Src& s) {
     }
 }
 
-// Components of a source after swizzle and modifier (only the ones in `need` are valid).
-IrVertexBatch::Lanes4 IrVertexBatch::Fetch(const Src& s) {
+// Fills what a source reads, when that takes more than its `lanes` pointers: palette rows, integer
+// registers, modifiers (only the components in `need`).
+void IrVertexBatch::Fetch(const Src& s) {
     const IrOperand& p = *s.op;
     if (s.kind == SrcKind::Gather) {
         if (!s.gathered) Gather(s);
@@ -804,7 +823,7 @@ IrVertexBatch::Lanes4 IrVertexBatch::Fetch(const Src& s) {
     }
     Lanes4 l;
     for (size_t k = 0; k < 4; ++k) l.c[k] = &file_[s.at + (p.swizzle[k] & 3u) * kWidth];
-    if (!s.modified) return l;
+    if (!s.modified) return;
     float* d[4];
     for (uint32_t k = 0; k < 4; ++k) d[k] = &file_[s.mod_at + k * kWidth];
     const uint32_t n = n_;
@@ -843,8 +862,6 @@ IrVertexBatch::Lanes4 IrVertexBatch::Fetch(const Src& s) {
             default: map([](F4 f) { return vnegq_f32(f); }); break;
         }
     }
-    for (int k = 0; k < 4; ++k) l.c[k] = d[k];
-    return l;
 }
 
 // A result that waited in the scratch register: shift, saturate, predicate, then the destination.
@@ -885,14 +902,12 @@ void IrVertexBatch::Exec(const Inst& d) {
     const IrInstruction& in = *d.in;
     const uint32_t n = n_;
     const uint8_t mask = d.mask;
-    Lanes4 s[5] = {};
-    for (int k = 0; k < d.nsrc; ++k) s[k] = Fetch(d.src[k]);
+    for (int k = 0; k < d.nsrc; ++k) if (d.src[k].work) Fetch(d.src[k]);
     if (d.drop) return;
-    const float* const* a = s[0].c;
-    const float* const* b = s[1].c;
-    const float* const* c = s[2].c;
-    float* o[4];
-    for (uint32_t k = 0; k < 4; ++k) o[k] = &file_[(d.direct ? d.dst : tmp_at_) + k * kWidth];
+    const float* const* a = d.src[0].lanes.c;
+    const float* const* b = d.src[1].lanes.c;
+    const float* const* c = d.src[2].lanes.c;
+    float* const* o = d.out;
     const F4 one = V1(1.0f), zero = V1(0.0f);
     auto set = [&](int k, float x) { if (mask & (1u << k)) for (uint32_t i = 0; i < n; i += 4) vst1q_f32(o[k] + i, V1(x)); };
     switch (in.op) {
@@ -992,7 +1007,7 @@ void IrVertexBatch::Exec(const Inst& d) {
             for (int k = 0; k < 4; ++k) {
                 if (!(mask & (1u << k))) continue;
                 if (k >= rows) { set(k, 0.0f); continue; }
-                const float* const* m = s[k + 1].c;
+                const float* const* m = d.src[k + 1].lanes.c;
                 for (uint32_t i = 0; i < n; i += 4) vst1q_f32(o[k] + i, four ? Dot4At(a, m, i) : Dot3At(a, m, i));
             }
             break;
@@ -1080,8 +1095,8 @@ bool IrVertexBatch::Run(uint32_t n, std::string* error) {
         return false;
     }
     n_ = (std::min(n, kWidth) + 3u) & ~3u;
-    std::memset(&file_[kTempSlot * kSlot], 0, size_t{temp_slots_} * kSlot * sizeof(float));
-    for (uint32_t r = 0; r < 16; ++r) if (written_ & (1u << r)) std::memset(&file_[(kOutSlot + r) * kSlot], 0, kSlot * sizeof(float));
+    for (uint32_t t = 0; t < temp_slots_; ++t) Zero(kTempSlot + t, n_);
+    for (uint32_t r = 0; r < 16; ++r) if (written_ & (1u << r)) Zero(kOutSlot + r, n_);
     std::memset(a0_, 0, sizeof(a0_));
     std::memset(p0_, 0, sizeof(p0_));
     aL_ = 0;
