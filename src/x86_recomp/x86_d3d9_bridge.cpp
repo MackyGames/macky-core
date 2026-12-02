@@ -157,6 +157,10 @@ struct Res {
     // else changed `host` after dirty_gen).
     uint32_t lock_lo = 0, lock_hi = 0, lock_flags = 0;
     bool lock_readonly = false;
+    // Staging block kept between locks (0 = none) and the range of it that equals `host` at
+    // `kept_gen`: the last one Unlock copied back, never bytes the game may have touched since.
+    uint32_t kept_va = 0, kept_lo = 0, kept_hi = 0;
+    uint64_t kept_gen = 0;
     uint32_t dirty_lo = 0, dirty_hi = 0;
     MetalBackend::BufferUpdate dirty_mode = MetalBackend::BufferUpdate::Preserve;
     uint64_t dirty_base = 0, dirty_gen = 0;
@@ -691,6 +695,11 @@ struct Bridge {
         dirty = kDirtyAll; // the cache may point at this object (shader, declaration), and its id is reused
         vram_used -= std::min(vram_used, r->vram_bytes);
         if (r->container == 0) {
+            if (r->kept_va) { // the same block as mem[0] while locked
+                FreeMem(r->kept_va, std::max(1u, r->size));
+                kept_staging -= r->size;
+                r->mem[0] = 0;
+            }
             for (size_t i = 0; i < r->mem.size(); ++i) FreeMem(r->mem[i], SubresourceBytes(*r, static_cast<uint32_t>(i)));
         }
         res.erase(obj);
@@ -770,12 +779,22 @@ struct Bridge {
         return va;
     }
 
+    // A buffer locked again and again keeps its staging block (Res::kept_va), so a Lock of the range
+    // it last wrote copies nothing. Past this much guest address space they share free_blocks.
+    static constexpr uint32_t kKeptStagingBudget = 16u << 20;
+    uint32_t kept_staging = 0;
+
     // Vertex / index buffer Lock(OffsetToLock, SizeToLock, Flags). The staging block spans the
     // whole buffer (a nested lock of another range points into the same block), but only the
     // locked range is copied in, and nothing under D3DLOCK_DISCARD (its contents are undefined).
     // Returns the staging base (0 = out of memory).
     uint32_t LockBuffer(Res& r, uint32_t offset, uint32_t size, uint32_t flags) {
         ++r.dbg_locks;
+        // D3DLOCK_DISCARD drops the contents only in D3DPOOL_DEFAULT: MANAGED and SYSTEMMEM keep
+        // them (Wine dlls/d3d9/tests/device.c, relock of MANAGED / SYSTEMMEM buffers, and
+        // wined3d/buffer.c pin_sysmem; DXVK D3D9DeviceEx::LockBuffer). With READONLY or
+        // NOOVERWRITE it is ignored too (DXVK). NOOVERWRITE stays a hint in every pool.
+        if (r.pool != 0u || (flags & (kLockReadOnly | kLockNoOverwrite))) flags &= ~kLockDiscard;
         if (r.mem.empty()) { r.mem.assign(1, 0u); r.host.resize(1); }
         // SizeToLock 0 = to the end of the buffer (0, 0 = all of it).
         const uint32_t lo = std::min(offset, r.size);
@@ -790,14 +809,15 @@ struct Bridge {
             if (z > za) ZeroGuest(r.mem[0] + za, z - za);
         };
         if (!r.mem[0]) {
-            const uint32_t va = AllocMem(std::max(1u, r.size), false);
+            const uint32_t va = r.kept_va ? r.kept_va : AllocMem(std::max(1u, r.size), false);
             if (!va) return 0;
+            const bool held = r.kept_va && r.kept_gen == r.gen && r.kept_lo <= lo && hi <= r.kept_hi;
             r.mem[0] = va;
             r.lock_lo = lo;
             r.lock_hi = hi;
             r.lock_flags = flags;
             r.lock_readonly = (flags & kLockReadOnly) != 0;
-            if (!(flags & kLockDiscard)) copy_in(lo, hi);
+            if (!held && !(flags & kLockDiscard)) copy_in(lo, hi);
             return va;
         }
         // Nested lock: the staging block grows to the union; whatever it did not hold yet
@@ -840,7 +860,18 @@ struct Bridge {
             ++r.gen;
             r.dirty_gen = r.gen;
         }
-        FreeMem(r.mem[0], std::max(1u, r.size));
+        if (!r.kept_va && r.dbg_locks >= 3u && r.size <= kKeptStagingBudget - kept_staging) {
+            r.kept_va = r.mem[0];
+            kept_staging += r.size;
+        }
+        if (r.kept_va) {
+            // A READONLY lock may leave scribbles in the block that never reach `host`.
+            r.kept_gen = r.lock_readonly ? 0 : r.gen;
+            r.kept_lo = r.lock_lo;
+            r.kept_hi = r.lock_hi;
+        } else {
+            FreeMem(r.mem[0], std::max(1u, r.size));
+        }
         r.mem[0] = 0;
         r.lock_lo = r.lock_hi = r.lock_flags = 0;
         r.lock_readonly = false;
@@ -2773,7 +2804,10 @@ bool GpuBufferFor(Bridge& b, uint32_t obj, std::vector<std::vector<uint8_t>>& ke
             ++g_d3d9_stats.buf_up_count;
             g_d3d9_stats.buf_up_bytes += partial ? r->dirty_hi - r->dirty_lo : h.size();
         }
-        if (partial) b.gpu->UpdateBufferRange(g.handle, r->dirty_lo, h.data() + r->dirty_lo, r->dirty_hi - r->dirty_lo, r->dirty_mode);
+        // Every byte is new: a rename has nothing to keep, so it need not copy the old storage.
+        using U = MetalBackend::BufferUpdate;
+        const bool whole = partial && r->dirty_mode == U::Preserve && r->dirty_lo == 0 && r->dirty_hi == h.size();
+        if (partial) b.gpu->UpdateBufferRange(g.handle, r->dirty_lo, h.data() + r->dirty_lo, r->dirty_hi - r->dirty_lo, whole ? U::Discard : r->dirty_mode);
         else b.gpu->UpdateBuffer(g.handle, h.data(), h.size());
         g.gen = r->gen;
         r->dirty_lo = r->dirty_hi = 0;

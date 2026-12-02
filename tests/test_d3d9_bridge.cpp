@@ -916,6 +916,105 @@ void LockDiscardFrame(Script& s, Env& env, Lot4& lot) {
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
 }
 
+// lock_managed (N-04, N-05): MANAGED buffers (pool 1, SOFTWAREPROCESSING, as Sims 2 creates them)
+// keep their contents through DISCARD, and a Lock never shows bytes of another resource or bytes
+// the game wrote where it must not, although the staging block is kept between locks.
+void LockManagedFrame(Script& s, Env& env, Lot4& lot) {
+    struct Ids { uint32_t a = 0, b = 0; };
+    auto ids = std::make_shared<Ids>();
+    for (uint32_t* dst : {&ids->a, &ids->b}) {
+        s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{240u, 0x10u, 0x44u, 1u, env.out, 0u}; });
+        s.Host([&env, ids, dst] { *dst = env.U32(env.out); assert(*dst); });
+    }
+    auto fill = [&env](uint32_t p, uint32_t n, uint8_t v) {
+        const std::vector<uint8_t> d(n, v);
+        env.e.WriteGuestBytes(p, d.data(), d.size());
+    };
+    // Lock(off, size, flags): the n bytes there are all `want`.
+    auto expect = [&s, &env, ids](uint32_t off, uint32_t n, uint32_t flags, std::function<uint8_t(uint32_t)> want, const char* what) {
+        s.ComOk(ids->a, kBufLock, [&env, off, n, flags] { return std::vector<uint32_t>{off, n, env.out, flags}; });
+        s.Host([&env, off, n, want, what] {
+            std::vector<uint8_t> d(n);
+            env.e.ReadGuestBytes(env.U32(env.out), d.data(), n);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (d[i] != want(off + i)) std::cerr << "[test_d3d9_bridge] lock_managed " << what << ": byte " << off + i << " = " << int(d[i]) << "\n";
+                assert(d[i] == want(off + i));
+            }
+        });
+        s.ComOk(ids->a, kBufUnlock, {});
+    };
+    auto all = [](uint8_t v) { return [v](uint32_t) { return v; }; };
+
+    LockWrite(s, env, ids->b, 0, 0, 0, [fill](uint32_t p) { fill(p, 240u, 0xEE); }); // junk in the free block
+    expect(0, 240, kLockDiscard, all(0), "DISCARD of a buffer never written");
+    LockWrite(s, env, ids->a, 0, 0, 0, [fill](uint32_t p) { fill(p, 240u, 0x11); });
+    LockWrite(s, env, ids->b, 0, 0, 0, [fill](uint32_t p) { fill(p, 240u, 0xEE); });
+    expect(0, 240, kLockDiscard, all(0x11), "DISCARD keeps the contents");
+    expect(80, 80, kLockDiscard, all(0x11), "partial DISCARD keeps the contents");
+    // Written through a partial lock: the rest of the buffer stays.
+    LockWrite(s, env, ids->a, 80, 80, kLockDiscard, [fill](uint32_t p) { fill(p, 40u, 0x22); });
+    auto two = [](uint32_t i) { return static_cast<uint8_t>(i >= 80u && i < 120u ? 0x22 : 0x11); };
+    expect(0, 240, 0, two, "after a partial DISCARD write");
+    LockWrite(s, env, ids->a, 120, 20, kLockNoOverwrite, [fill](uint32_t p) { fill(p, 20u, 0x33); });
+    auto three = [two](uint32_t i) { return i >= 120u && i < 140u ? uint8_t{0x33} : two(i); };
+    expect(0, 240, kLockNoOverwrite | kLockDiscard, three, "NOOVERWRITE append (DISCARD with it is ignored)");
+    // READONLY scribbles and writes outside the range never reach the buffer, now or later.
+    LockWrite(s, env, ids->a, 0, 0, kLockReadOnly, [fill](uint32_t p) { fill(p, 240u, 0x99); });
+    expect(0, 240, 0, three, "after a READONLY scribble");
+    LockWrite(s, env, ids->a, 120, 20, 0, [fill](uint32_t p) { fill(p - 120u, 120u, 0x88); fill(p + 20u, 100u, 0x88); });
+    expect(60, 30, 0, three, "after writes outside the range");
+    expect(0, 240, kLockReadOnly, three, "after writes outside the range, READONLY");
+    // Nested locks: the gap between both ranges is the buffer's, and READONLY + plain writes back.
+    s.ComOk(ids->a, kBufLock, [&env] { return std::vector<uint32_t>{0u, 20u, env.out, kLockReadOnly}; });
+    s.ComOk(ids->a, kBufLock, [&env] { return std::vector<uint32_t>{200u, 20u, env.out, 0u}; });
+    s.Host([&env, fill] { fill(env.U32(env.out), 20u, 0x44); });
+    s.ComOk(ids->a, kBufUnlock, {});
+    auto four = [three](uint32_t i) { return i >= 200u && i < 220u ? uint8_t{0x44} : three(i); };
+    expect(0, 240, 0, four, "after nested locks");
+    // A released buffer gives its block back; the next one of that size does not see its bytes.
+    s.Com(ids->a, 2u, {});
+    s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{240u, 0x10u, 0x44u, 1u, env.out, 0u}; });
+    s.Host([&env, ids] { ids->a = env.U32(env.out); assert(ids->a); });
+    expect(0, 240, 0, all(0), "new buffer in a reused block");
+
+    // On Metal: three quads, then whole-buffer rewrites and a partial DISCARD, each with draws
+    // recorded before it. Every draw keeps its vertices; untouched quads stay.
+    auto quads = [&env](float y, uint32_t rgb) {
+        return [&env, y, rgb](uint32_t p) {
+            TVtx v[12];
+            for (int q = 0; q < 3; ++q) QuadVerts(&v[q * 4], 10.0f + 40.0f * q, y, rgb);
+            env.e.WriteGuestBytes(p, v, sizeof(v));
+        };
+    };
+    s.ComOk(env.dev_gpu, kSetStreamSource, [ids] { return std::vector<uint32_t>{0u, ids->a, 0u, 20u}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    auto draw3 = [&s, &env] {
+        for (uint32_t q = 0; q < 3; ++q) s.ComOk(env.dev_gpu, kDrawPrimitive, [q] { return std::vector<uint32_t>{5u, q * 4u, 2u}; });
+    };
+    LockWrite(s, env, ids->a, 0, 0, 0, quads(10.0f, kRed));
+    draw3();
+    LockWrite(s, env, ids->a, 0, 0, 0, quads(60.0f, kGreen));
+    draw3();
+    LockWrite(s, env, ids->a, 80, 80, kLockDiscard, [&env](uint32_t p) {
+        TVtx v[4];
+        QuadVerts(v, 50.0f, 110.0f, kBlue);
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    draw3();
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        for (uint32_t x : {25u, 65u, 105u}) {
+            ExpectPx(lot, "lock_managed first draws", x, 25, kRed);
+            ExpectPx(lot, "lock_managed whole rewrite", x, 75, kGreen);
+        }
+        ExpectPx(lot, "lock_managed partial DISCARD", 65, 125, kBlue);
+        ExpectPx(lot, "lock_managed outside the DISCARD", 25, 125, 0u);
+        std::cout << "[test_d3d9_bridge] lock_managed: MANAGED DISCARD keeps contents, no stale staging bytes OK.\n";
+    });
+}
+
 // ---- Lote 5A through the guest vtables on Metal: fixed-function lighting (SetMaterial,
 // SetLight, LightEnable, D3DRS_AMBIENT) on XYZ | NORMAL triangles, and a D3DPT_POINTLIST with
 // POINTSPRITEENABLE. Identity transforms: positions are clip space.
@@ -1571,6 +1670,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     Lot4Setup(s, env, lot);
     LockRangeFrame(s, env, lot);
     LockDiscardFrame(s, env, lot);
+    LockManagedFrame(s, env, lot);
     LightPointFrame(s, env, lot);
     P1Frame(s, env, lot);
     Lote12Frame(s, env, lot);
@@ -4538,6 +4638,21 @@ void Script_(Script& s, Env& env, bool gpu_ok) {
         CheckSkinned(o, "ProcessVertices + vs_2_0 skinning");
     });
     s.ComOk(st->dst, kBufUnlock, {});
+    // Locked for writing until its staging block is kept (N-05), then written by ProcessVertices:
+    // a Lock shows the new vertices, not the kept block.
+    for (int i = 0; i < 4; ++i)
+        LockWrite(s, env, st->dst, 0, 0, 0, [&env](uint32_t p) {
+            const std::vector<uint8_t> junk(3u * 28u, 0xEE);
+            env.e.WriteGuestBytes(p, junk.data(), junk.size());
+        });
+    s.ComOk(env.dev, kDevProcessVertices, [st] { return std::vector<uint32_t>{0u, 0u, 3u, st->dst, 0u, 0u}; });
+    s.ComOk(st->dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, 0u}; });
+    s.Host([&env] {
+        DstV o[3];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        CheckSkinned(o, "ProcessVertices into a kept staging block");
+    });
+    s.ComOk(st->dst, kBufUnlock, {});
     // DestIndex / count / SrcStartIndex are honoured: vertex 1 of the source into slot 2.
     s.ComOk(env.dev, kDevProcessVertices, [st] { return std::vector<uint32_t>{1u, 2u, 1u, st->dst, 0u, 0u}; });
     s.ComOk(st->dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
@@ -5443,6 +5558,7 @@ int main(int argc, char** argv) {
         // logged; no fallback anywhere is asserted above).
         const bool lock_range = gpu_log.find("lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.") != std::string::npos &&
                                 gpu_log.find("Present #3] draws=9 gpu=9 cpu=0 fallbacks=0") != std::string::npos;
+        const bool lock_managed = gpu_log.find("lock_managed: MANAGED DISCARD keeps contents") != std::string::npos;
         const bool lock_discard = gpu_log.find("lock_discard_nooverwrite: DISCARD / NOOVERWRITE in one frame") != std::string::npos;
         // Lote 5A frame: lit triangles + point list drawn (pixels checked) with no point list
         // fallback or dropped draw.
@@ -5462,7 +5578,7 @@ int main(int argc, char** argv) {
                      std::sscanf(gpu_log.c_str() + at, "Present #6] draws=%llu gpu=%llu cpu=%llu fallbacks=%llu", &draws, &on_gpu, &cpu, &fb) == 4 &&
                      on_gpu > 0 && on_gpu == draws && cpu == 0 && fb == 0;
         }
-        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !light_point || !p1 || !lote12)
+        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !lock_managed || !light_point || !p1 || !lote12)
             std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
         assert(on_metal);
         assert(!fell_back);
@@ -5471,6 +5587,7 @@ int main(int argc, char** argv) {
         assert(!non2d);
         assert(lock_range);
         assert(lock_discard);
+        assert(lock_managed);
         assert(light_point);
         assert(p1);
         assert(lote12);
