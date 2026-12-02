@@ -1030,6 +1030,7 @@ bool RunChild(const std::string& binary, const std::vector<std::string>& args, F
         for (char c : q) esc += c == '\'' ? std::string("'\\''") : std::string(1, c);
         cmd += (i ? " " : "") + esc + "'";
     }
+    cmd += " 2>/dev/null"; // the backend's closing line; a failed run is reported below with its command
     FILE* f = popen(cmd.c_str(), "r");
     if (!f) return false;
     std::string line, bench;

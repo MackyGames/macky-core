@@ -899,7 +899,7 @@ struct MethodStats {
 struct D3d9Stats {
     uint32_t every = 0; // 0 = off
     std::map<std::string, std::unique_ptr<MethodStats>> methods;
-    uint64_t frames = 0, window_t0 = 0, draws0 = 0;
+    uint64_t frames = 0, window_t0 = 0, draws = 0;
     uint64_t pv_vertices = 0, buf_lock_bytes = 0, buf_up_count = 0, buf_up_bytes = 0, tex_up_count = 0, tex_up_bytes = 0;
 
     static uint64_t Now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -908,7 +908,7 @@ struct D3d9Stats {
         if (!m) { m = std::make_unique<MethodStats>(); m->name = name; }
         return m.get();
     }
-    void Frame(uint64_t draws_total);
+    void Frame(uint64_t frame_draws);
 };
 
 // Namespace scope, not a function static: reading `every` on a hot path is one load (no guard).
@@ -934,15 +934,15 @@ const char* MethodLabel(const std::string& name) { // the rest print their slot
     return it == k.end() ? "" : it->second;
 }
 
-void D3d9Stats::Frame(uint64_t draws_total) {
+void D3d9Stats::Frame(uint64_t frame_draws) {
     const uint64_t now = Now();
     if (!window_t0) { // first Present: the window starts here (device creation is not a frame)
         for (auto& [name, m] : methods) m->calls = m->ns = m->failures = 0;
         pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
         window_t0 = now;
-        draws0 = draws_total;
         return;
     }
+    draws += frame_draws; // DeviceState::draws starts again at every Present
     if (++frames < every) return;
     const double f = static_cast<double>(frames);
     std::vector<MethodStats*> top;
@@ -960,7 +960,7 @@ void D3d9Stats::Frame(uint64_t draws_total) {
                  "pv_vertices/frame=%.1f buf_lock_kb/frame=%.1f buf_uploads/frame=%.1f buf_upload_kb/frame=%.1f "
                  "tex_uploads/frame=%.1f tex_upload_kb/frame=%.1f\n",
                  static_cast<unsigned long long>(frames), per(now - window_t0, 1e6), per(total, 1e6), per(total_calls, 1),
-                 per(draws_total - draws0, 1), per(pv_vertices, 1), per(buf_lock_bytes, 1024), per(buf_up_count, 1), per(buf_up_bytes, 1024),
+                 per(draws, 1), per(pv_vertices, 1), per(buf_lock_bytes, 1024), per(buf_up_count, 1), per(buf_up_bytes, 1024),
                  per(tex_up_count, 1), per(tex_up_bytes, 1024));
     for (size_t i = 0; i < top.size() && i < 16; ++i) {
         const MethodStats& m = *top[i];
@@ -969,9 +969,8 @@ void D3d9Stats::Frame(uint64_t draws_total) {
                      static_cast<unsigned long long>(m.failures));
     }
     for (auto& [name, m] : methods) m->calls = m->ns = m->failures = 0;
-    frames = pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
+    frames = draws = pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
     window_t0 = Now(); // the report itself is not a frame
-    draws0 = draws_total;
 }
 
 constexpr uint32_t kLoggedFailuresPerMethod = 40;

@@ -39,6 +39,40 @@ Los frames de calentamiento (`--warmup`) compilan shaders y pipelines y no se mi
 
 Código de salida: `0` bien, `1` falló la corrida, `2` hubo draws fuera de la GPU (los números no sirven), `64` bandera mala.
 
+| `--runs N` | 1 | repite en N procesos nuevos y da mediana, mínimo y máximo de cada campo (tabla y línea `BENCHSTAT`) |
+| `--against BIN` | ninguno | con `--runs`: alterna cada corrida con otro binario de `d3d9_bench` y da la diferencia en % |
+
+### Modos que imitan a Sims 2
+
+Cada modo cambia el ciclo de draws. Usa el device del juego (`behavior=0x180`) y buffers MANAGED con uso 0x10. Por defecto mide 60 frames tras 5 de calentamiento. Los tamaños por defecto son supuestos: los logs no dicen cuántos vértices ni bytes usa el juego.
+
+| Modo | Qué repite en cada frame | Campos propios |
+|---|---|---|
+| `--pv` | 20 veces: paleta de 60 huesos, `ProcessVertices` de 500 vértices con 33 instrucciones, y un draw del resultado. `--pv-vs 11\|20\|30`, `--pv-verts`, `--pv-bones`, `--pv-post` (POSITIONT), `--pv-probe` (la prueba de 1 vértice a 0x400 bytes), `--pv-nodraw` | `us_pv`, `ns_per_vertex` |
+| `--lock` | 200 veces: `Lock`, escribir, `Unlock` y draw. `--lock-size`, `--lock-range`, `--lock-flags` (16 READONLY, 4096 NOOVERWRITE, 8192 DISCARD), `--lock-buffers` | `us_lock`, `us_unlock`, `us_draw` (incluye la subida a la GPU) |
+| `--tex` | 20 veces: `LockRect` del nivel 0, escribir, `UnlockRect` y draw. `--tex-format`, `--tex-size`, `--tex-levels`, `--tex-count`, `--tex-dirty`, `--tex-update` (`UpdateTexture`) | `us_lock`, `us_unlock`, `us_updatetexture`, `us_draw` (incluye la subida) |
+| `--ffp` | 2.000 draws de función fija con dos luces y estados que cambian. `--ffp-stages`, `--ffp-ps11`, `--ffp-projected` | `us_draw` |
+
+En los modos, `--draws` son operaciones y `us_per_draw` es el costo de una operación completa. Las escrituras que haría el juego cuentan en el frame, pero no en `us_lock`.
+
+```sh
+build/d3d9_bench --pv --runs 9
+build/d3d9_bench --lock --lock-range 4096 --lock-flags 4096 --runs 9
+build/d3d9_bench --tex --tex-format a8 --tex-dirty 32 --runs 9
+build/d3d9_bench --ffp --runs 9 --against ../otro/build/d3d9_bench   # otro commit
+```
+
+Dos mediciones a la vez se estorban. Corre una sola y anota la carga, que sale en la primera línea.
+
+### Interruptores de diagnóstico del puente
+
+| Variable | Qué hace |
+|---|---|
+| `MACKY_D3D9_STATS=N` | cada N `Present`, una línea por cuadro con llamadas, draws, vértices de `ProcessVertices`, KB de `Lock` y subidas a la GPU; luego los 16 métodos más caros. Los tiempos de `Lock` y `ProcessVertices` son los que pide el caso (a) de la auditoría |
+| `MACKY_D3D9_SWVP_CONSTS=256..8192` | `MaxVertexShaderConst` que se anuncia con `SetSoftwareVertexProcessing(TRUE)`. Sin la variable: 256. Solo diagnóstico |
+
+El log de errores (`hr=0x8…`) se corta en 40 por método, no en 40 para todo D3D9. La última línea avisa.
+
 ### Qué reporta
 
 | Campo TSV | Qué es |
@@ -199,3 +233,71 @@ Una fila por corrida (mediana de 5). Va en el `AGENTS.md` del juego, junto a su 
 | 2026-11-30 | M4 Pro, 24 GB | 27.2 | `533b58d` + cambios locales sin commit | `d3d9_bench` (5000 × 3, warmup 1), corrida única | 77.7 | 15.5 | 8.1 | 77.5 | 41.3 | 1 |
 
 En esa corrida, un `Set*` trivial costó 2.1–3.0 µs: ese es hoy el piso del viaje guest → host.
+
+### Bases del lote 1 (2026-12-02)
+
+M4 Pro, Release, mediana (mínimo–máximo) de 9 corridas. Carga entre 5 y 7, con otras sesiones compilando: no es un Mac en reposo. Todas con `gpu=1`. Tiempos en µs salvo que se diga.
+
+| Comando | Operación completa | Detalle |
+|---|---|---|
+| `--pv` (vs_1_1) | 240,6 (236,2–246,2) | **462,1 ns por vértice** (452,6–472,0) |
+| `--pv --pv-vs 20` | 239,0 (237,0–242,1) | 457,9 ns por vértice (453,1–464,2) |
+| `--pv --pv-vs 30` | 238,8 (237,2–242,8) | 458,0 ns por vértice (454,7–465,1) |
+| `--pv --pv-post` | 242,8 (241,1–245,2) | 451,0 ns por vértice (446,6–454,9) |
+| `--pv --pv-nodraw` | 229,2 (226,3–232,3) | 455,3 ns por vértice (449,7–461,4) |
+| `--pv --pv-probe` | 3,72 (3,53–3,76) | `us_pv` 2,270 (2,176–2,341) |
+| `--lock` | 20,97 (20,73–21,77) | lock 1,315; unlock 1,922; draw 13,05 |
+| `--lock --lock-flags 8192` (DISCARD) | 18,74 (18,54–19,03) | lock 0,465; unlock 1,171; draw 12,17 |
+| `--lock --lock-range 4096` | 17,19 (16,99–17,59) | lock 0,600; unlock 0,363; draw 12,26 |
+| `--lock --lock-range 4096 --lock-flags 4096` | 3,34 (3,05–3,70) | lock 0,470; unlock 0,287; draw 2,02 |
+| `--lock --lock-flags 16` (READONLY) | 3,61 (3,58–3,69) | lock 1,207; unlock 0,215; draw 1,66 |
+| `--tex` (mezcla) | 62,3 (60,9–64,8) | lock 2,24; unlock 2,80; draw 51,6 |
+| `--tex --tex-format a8` | 82,3 (80,2–83,3) | draw 73,3 |
+| `--tex --tex-format a4r4g4b4` | 104,9 (102,2–105,6) | draw 94,1 |
+| `--tex --tex-format r8g8b8` | 95,0 (93,6–96,7) | draw 81,4 |
+| `--tex --tex-format a8r8g8b8` | 76,0 (74,6–76,4) | draw 59,7 |
+| `--tex --tex-format dxt3` | 24,6 (23,5–25,2) | draw 16,1 |
+| `--tex --tex-dirty 32` | 59,4 (58,5–61,2) | draw 50,7: cambiar una esquina cuesta casi lo mismo que cambiar todo |
+| `--tex --tex-update` | 63,6 (62,8–65,3) | `UpdateTexture` 2,88; draw 50,4 |
+| `--tex --tex-update --tex-dirty 32` | 63,7 (61,5–64,4) | `UpdateTexture` 2,78; draw 51,6 |
+| `--ffp` | 2,224 (2,161–2,281) | draw 1,836 |
+| `--ffp --ffp-stages 4` | 3,116 (2,947–3,131) | draw 2,577 |
+| `--ffp --ffp-ps11 1` | 1,765 (1,732–1,796) | draw 1,382 |
+
+**Costo del lote 1 en el modo por defecto** (`us_per_draw`, alternado):
+
+| Comparación | 5.000 × 3 | 1.500 × 300 |
+|---|---|---|
+| Rama contra `main` (75d8fe3), cada uno con su banco, 11 corridas, dos pasadas | +0,98 % y +0,93 % | +1,94 % y +1,07 % |
+| Solo el puente, apagado: el mismo banco nuevo en los dos, 21 corridas | +0,21 % | +0,48 % |
+| `MACKY_D3D9_STATS` encendido contra `main`, 11 corridas | no medido | +3,30 % |
+
+Todo está por debajo del 3 %. La segunda fila compara solo el puente; la diferencia con la primera apunta al banco, sin más pruebas.
+
+### Los cuatro commits sospechosos (caso (a))
+
+El mismo `d3d9_bench` compilado en cada commit, 9 rondas alternando los binarios y quién va primero. `us_per_draw`, mediana y cambio contra 7c26942:
+
+| Prueba | 7c26942 | fb712c9 | 28bed9a | a6e5bc5 | 4989807 |
+|---|---|---|---|---|---|
+| `--ffp` | 1,894 (1,856–1,926) | 2,175 (+14,8 %) | 2,145 (+13,3 %) | 2,132 (+12,6 %) | 2,152 (+13,6 %) |
+| `--ffp --ffp-stages 1` | 1,690 (1,678–1,718) | 1,947 (+15,2 %) | 1,950 (+15,4 %) | 1,953 (+15,6 %) | 1,953 (+15,6 %) |
+| `--ffp --ffp-stages 4` | 2,769 (2,708–2,949) | 2,912 (+5,2 %) | 2,975 (+7,4 %) | 3,003 (+8,5 %) | 3,006 (+8,6 %) |
+| `--ffp --ffp-ps11 1` | 1,587 (1,567–1,661) | 1,738 (+9,5 %) | 1,709 (+7,7 %) | 1,719 (+8,3 %) | 1,717 (+8,2 %) |
+| `--ffp --ffp-ps11 1 --ffp-projected 1` | 1,599 (1,588–1,657) | 1,748 (+9,3 %) | 1,732 (+8,3 %) | 1,740 (+8,8 %) | 1,751 (+9,5 %) |
+| `--ffp` con `MACKY_GPU_LEGACY=1` | 1,907 (1,789–1,924) | 2,066 (+8,3 %) | 2,109 (+10,6 %) | 2,133 (+11,9 %) | 2,116 (+11,0 %) |
+| por defecto | 2,267 (2,233–2,352) | 2,343 (+3,4 %) | 2,333 (+2,9 %) | 2,359 (+4,1 %) | 2,349 (+3,6 %) |
+| `--lock` | 21,655 (21,168–22,290) | +1,8 % | +2,5 % | +0,2 % | +1,5 % |
+| `--tex` | 63,426 (61,125–65,590) | −0,3 % | +0,7 % | 0,0 % | +0,4 % |
+| `--pv --pv-post` (ns por vértice) | 457,7 (451,2–461,8) | +1,7 % | −0,8 % | −0,1 % | 0,0 % |
+| `--pv --pv-probe --pv-post` (`us_pv`) | 1,155 (1,127–1,204) | −0,3 % | −0,6 % | +0,3 % | −0,8 % |
+
+Carga: 4 a 22 durante las filas de función fija y 10 a 19 en las demás (`por defecto`: 4). La primera pasada de función fija, con carga de 2,5 a 3,5, dio lo mismo en `--ffp`: +14,3 % en fb712c9.
+
+Lo que esto muestra:
+
+- **fb712c9 sube el costo de CPU de un draw de función fija** entre 0,14 y 0,28 µs (5 a 15 %). El rango no se cruza con el de 7c26942 en `--ffp` con 1 o 2 etapas.
+- 28bed9a, a6e5bc5 y 4989807 no agregan un costo por encima del ruido en estas pruebas.
+- **No explica la caída del juego.** Con 3.400 draws, todos de función fija, 0,28 µs son unos 0,95 ms por cuadro. El banco no mide GPU ni el camino que toma el juego cuando ve 8192.
+
+Otros cambios entre 4989807 y la rama, sin aislar el commit: `us_lock` de `--lock` baja 52 % (2,725 a 1,310) y `us_pv` de `--pv-probe` casi se duplica (1,146 a 2,242).
