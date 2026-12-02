@@ -253,6 +253,10 @@ target_link_libraries(test_win32_vfs
 
 add_test(NAME win32_vfs COMMAND test_win32_vfs)
 
+# Bench of the game's save sequence on the file shim (not a test): cmake --build . --target bench_save_io
+add_executable(bench_save_io EXCLUDE_FROM_ALL tests/bench_save_io.cpp)
+target_link_libraries(bench_save_io PRIVATE macky_core)
+
 add_executable(test_x86_recomp
     tests/test_x86_recomp.cpp
 )

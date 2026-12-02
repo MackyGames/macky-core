@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -39,7 +40,27 @@ struct FileHandle {
     std::FILE* fp = nullptr;
     bool readable = false;
     bool writable = false;
+    // Logical position and size kept by the shim: the game's save loop calls SetFilePointer and
+    // SetEndOfFile ~61k times per save, and each used to cost an fseek/ftell/fflush/ftruncate.
+    int64_t pos = 0;
+    int64_t size = 0;
+    int last_op = 0; // 0 = fresh seek, 1 = read, 2 = write (stdio needs a seek between the two)
+    // File-mapping object (CreateFileMapping): fp is null, map_fd is a private dup of the file.
+    bool is_mapping = false;
+    int map_fd = -1;
+    uint64_t map_size = 0;
+    DWORD map_protect = 0;
 };
+
+// stdio needs an fseek between a read and a write on the same stream; the shim skips redundant
+// seeks, so the switch of direction pays for it here.
+bool SyncDirection(FileHandle* h, int op) {
+    if (h->last_op != 0 && h->last_op != op) {
+        if (std::fseek(h->fp, static_cast<long>(h->pos), SEEK_SET) != 0) return false;
+    }
+    h->last_op = op;
+    return true;
+}
 
 std::string ToLowerAscii(std::string s) {
     for (char& c : s) {
@@ -88,6 +109,74 @@ std::vector<std::string> SplitSegments(const std::string& path) {
     return segments;
 }
 
+// Per-directory index lower-case name -> real name, so a lookup that misses the exact spelling
+// (every new file a save creates) does not list the whole folder. An entry is trusted only while
+// the directory's mtime equals the one it was built at, so changes made from outside (or by any
+// other shim call) are picked up on the next lookup; our own creations update it in place.
+struct DirIndex {
+    int64_t mtime_ns = 0;
+    std::unordered_map<std::string, std::string> names; // first spelling in listing order wins
+};
+std::mutex g_dir_mutex;
+std::unordered_map<std::string, DirIndex> g_dir_index;
+bool g_dir_index_enabled = true; // tests switch it off to compare with the plain scan
+
+bool DirMtimeNs(const std::string& dir, int64_t* out) {
+    struct stat st{};
+    if (::stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+#ifdef __APPLE__
+    *out = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000ll + st.st_mtimespec.tv_nsec;
+#else
+    *out = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000ll + st.st_mtim.tv_nsec;
+#endif
+    return true;
+}
+
+void ForgetDirIndex(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(g_dir_mutex);
+    g_dir_index.erase(dir);
+}
+
+// A file or folder named `name` was just created in `dir` by us: keep the index current.
+void NoteDirChild(const std::string& dir, const std::string& name) {
+    std::lock_guard<std::mutex> lock(g_dir_mutex);
+    auto it = g_dir_index.find(dir);
+    if (it == g_dir_index.end()) return;
+    int64_t m = 0;
+    if (!DirMtimeNs(dir, &m)) { g_dir_index.erase(it); return; }
+    it->second.names.emplace(ToLowerAscii(name), name);
+    it->second.mtime_ns = m;
+}
+
+// Real spelling of `target_lower` in `dir` (empty: none). Same answer as scanning the folder.
+bool FindInDir(const std::string& dir, const std::string& target_lower, std::string* real) {
+    int64_t m = 0;
+    if (g_dir_index_enabled && DirMtimeNs(dir, &m)) {
+        std::lock_guard<std::mutex> lock(g_dir_mutex);
+        auto it = g_dir_index.find(dir);
+        if (it == g_dir_index.end() || it->second.mtime_ns != m) {
+            DirIndex idx;
+            idx.mtime_ns = m;
+            std::error_code ec;
+            for (const auto& entry : fs::directory_iterator(dir, ec)) {
+                const std::string name = entry.path().filename().string();
+                idx.names.emplace(ToLowerAscii(name), name);
+            }
+            it = g_dir_index.insert_or_assign(dir, std::move(idx)).first;
+        }
+        auto f = it->second.names.find(target_lower);
+        if (f == it->second.names.end()) return false;
+        *real = f->second;
+        return true;
+    }
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (ToLowerAscii(name) == target_lower) { *real = name; return true; }
+    }
+    return false;
+}
+
 std::string ResolveCaseInsensitiveSegments(const fs::path& base, const std::vector<std::string>& segments, bool create_mode) {
     if (segments.empty()) {
         return base.string();
@@ -108,13 +197,10 @@ std::string ResolveCaseInsensitiveSegments(const fs::path& base, const std::vect
         const std::string target_lower = ToLowerAscii(target);
         bool matched = false;
         if (fs::is_directory(current, ec)) {
-            for (const auto& entry : fs::directory_iterator(current, ec)) {
-                const std::string name = entry.path().filename().string();
-                if (ToLowerAscii(name) == target_lower) {
-                    current = entry.path();
-                    matched = true;
-                    break;
-                }
+            std::string real;
+            if (FindInDir(current.string(), target_lower, &real)) {
+                current = current / real;
+                matched = true;
             }
         }
 
@@ -228,6 +314,8 @@ bool CloneFileAtomic(const std::string& src, const std::string& dst) {
 // later lookup does not return the old spelling (matters on case-sensitive volumes).
 void ForgetCachedPath(const std::string& posix_path) {
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    ForgetDirIndex(fs::path(posix_path).parent_path().string());
+    ForgetDirIndex(posix_path);
     const std::string prefix = posix_path + "/";
     for (auto it = g_path_cache.begin(); it != g_path_cache.end();) {
         if (it->second == posix_path || it->second.compare(0, prefix.size(), prefix) == 0) {
@@ -446,7 +534,15 @@ void Win32Vfs::SetDocumentsRoot(const std::string& posix_path) {
     }
 }
 
+void Win32Vfs::SetDirIndexEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    g_dir_index_enabled = enabled;
+    std::lock_guard<std::mutex> dlock(g_dir_mutex);
+    g_dir_index.clear();
+}
+
 void Win32Vfs::ClearCache() {
+    { std::lock_guard<std::mutex> dlock(g_dir_mutex); g_dir_index.clear(); }
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
     g_path_cache.clear();
 }
@@ -635,6 +731,10 @@ HANDLE CreateFileA(
         SetLastError(MapErrnoToWin32(errno));
         return INVALID_HANDLE_VALUE;
     }
+    if (!exists) {
+        const fs::path rp(resolved);
+        NoteDirChild(rp.parent_path().string(), rp.filename().string());
+    }
 
     if (creation_disposition == OPEN_ALWAYS && exists) {
         SetLastError(ERROR_ALREADY_EXISTS);
@@ -642,7 +742,12 @@ HANDLE CreateFileA(
         SetLastError(ERROR_SUCCESS);
     }
 
-    auto* handle = new FileHandle{fp, want_read, want_write};
+    auto* handle = new FileHandle;
+    handle->fp = fp;
+    handle->readable = want_read;
+    handle->writable = want_write;
+    struct stat fst{};
+    if (::fstat(fileno(fp), &fst) == 0) handle->size = static_cast<int64_t>(fst.st_size);
     return static_cast<HANDLE>(handle);
 }
 
@@ -666,7 +771,12 @@ BOOL ReadFile(
         return WIN32_FALSE;
     }
 
+    if (!SyncDirection(handle, 1)) {
+        SetLastError(MapErrnoToWin32(errno));
+        return WIN32_FALSE;
+    }
     const size_t read_count = std::fread(buffer, 1, bytes_to_read, handle->fp);
+    handle->pos += static_cast<int64_t>(read_count);
     if (bytes_read) {
         *bytes_read = static_cast<DWORD>(read_count);
     }
@@ -694,7 +804,13 @@ BOOL WriteFile(
         return WIN32_FALSE;
     }
 
+    if (!SyncDirection(handle, 2)) {
+        SetLastError(MapErrnoToWin32(errno));
+        return WIN32_FALSE;
+    }
     const size_t written = std::fwrite(buffer, 1, bytes_to_write, handle->fp);
+    handle->pos += static_cast<int64_t>(written);
+    handle->size = std::max(handle->size, handle->pos);
     if (bytes_written) {
         *bytes_written = static_cast<DWORD>(written);
     }
@@ -723,34 +839,52 @@ DWORD SetFilePointer(
         return INVALID_SET_FILE_POINTER;
     }
 
-    int origin = SEEK_SET;
-    if (move_method == FILE_CURRENT) {
-        origin = SEEK_CUR;
-    } else if (move_method == FILE_END) {
-        origin = SEEK_END;
-    }
-
     int64_t offset = static_cast<int64_t>(distance_to_move);
     if (distance_to_move_high) {
-        offset |= (static_cast<int64_t>(*distance_to_move_high) << 32);
+        offset = static_cast<int64_t>((static_cast<uint64_t>(static_cast<uint32_t>(*distance_to_move_high)) << 32) |
+                                      static_cast<uint32_t>(distance_to_move));
     }
 
-    if (std::fseek(handle->fp, static_cast<long>(offset), origin) != 0) {
-        SetLastError(MapErrnoToWin32(errno));
+    int64_t target = 0;
+    if (move_method == FILE_END) {
+        // The size may have moved under another handle: ask the file for it (rare path).
+        if (std::fseek(handle->fp, 0, SEEK_END) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return INVALID_SET_FILE_POINTER;
+        }
+        const long end = std::ftell(handle->fp);
+        if (end < 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return INVALID_SET_FILE_POINTER;
+        }
+        handle->pos = end;
+        handle->size = end;
+        handle->last_op = 0;
+        target = end + offset;
+    } else if (move_method == FILE_CURRENT) {
+        target = handle->pos + offset;
+    } else {
+        target = offset;
+    }
+    if (target < 0) {
+        SetLastError(131); // ERROR_NEGATIVE_SEEK
         return INVALID_SET_FILE_POINTER;
     }
-
-    const long pos = std::ftell(handle->fp);
-    if (pos < 0) {
-        SetLastError(MapErrnoToWin32(errno));
-        return INVALID_SET_FILE_POINTER;
+    // Same place (FILE_CURRENT, 0 and rewinds to where we already are): no syscall at all.
+    if (target != handle->pos) {
+        if (std::fseek(handle->fp, static_cast<long>(target), SEEK_SET) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return INVALID_SET_FILE_POINTER;
+        }
+        handle->pos = target;
+        handle->last_op = 0;
     }
 
     if (distance_to_move_high) {
-        *distance_to_move_high = static_cast<LONG>(static_cast<uint64_t>(pos) >> 32);
+        *distance_to_move_high = static_cast<LONG>(static_cast<uint64_t>(handle->pos) >> 32);
     }
     SetLastError(ERROR_SUCCESS);
-    return static_cast<DWORD>(pos & 0xFFFFFFFFu);
+    return static_cast<DWORD>(handle->pos & 0xFFFFFFFFu);
 }
 
 DWORD GetFileSize(HANDLE file, LPDWORD file_size_high) {
@@ -764,10 +898,13 @@ DWORD GetFileSize(HANDLE file, LPDWORD file_size_high) {
         return INVALID_FILE_SIZE;
     }
 
-    const long current = std::ftell(handle->fp);
-    std::fseek(handle->fp, 0, SEEK_END);
-    const long size = std::ftell(handle->fp);
-    std::fseek(handle->fp, current, SEEK_SET);
+    // A writable handle owns its size (kept on every write/truncate); a read-only one asks the
+    // file, which another handle may have grown. Neither disturbs the stdio buffer or position.
+    int64_t size = handle->size;
+    if (!handle->writable) {
+        struct stat fst{};
+        size = ::fstat(fileno(handle->fp), &fst) == 0 ? static_cast<int64_t>(fst.st_size) : -1;
+    }
 
     if (size < 0) {
         SetLastError(MapErrnoToWin32(errno));
@@ -1005,16 +1142,21 @@ BOOL SetEndOfFile(HANDLE file) {
         SetLastError(ERROR_ACCESS_DENIED);
         return WIN32_FALSE;
     }
+    // The file already ends here (the save loop's usual case): nothing to cut, no flush, no syscall.
+    if (handle->size == handle->pos) {
+        SetLastError(ERROR_SUCCESS);
+        return WIN32_TRUE;
+    }
     // Buffered writes first, or the cut would land before data stdio still holds.
     if (std::fflush(handle->fp) != 0) {
         SetLastError(MapErrnoToWin32(errno));
         return WIN32_FALSE;
     }
-    const off_t pos = ::ftello(handle->fp);
-    if (pos < 0 || ::ftruncate(fileno(handle->fp), pos) != 0) {
+    if (::ftruncate(fileno(handle->fp), static_cast<off_t>(handle->pos)) != 0) {
         SetLastError(MapErrnoToWin32(errno));
         return WIN32_FALSE;
     }
+    handle->size = handle->pos;
     SetLastError(ERROR_SUCCESS);
     return WIN32_TRUE;
 }
@@ -1029,9 +1171,96 @@ BOOL CloseHandle(HANDLE object) {
         std::fclose(handle->fp);
         handle->fp = nullptr;
     }
+    if (handle->map_fd >= 0) ::close(handle->map_fd);
     delete handle;
     SetLastError(ERROR_SUCCESS);
     return WIN32_TRUE;
+}
+
+HANDLE CreateFileMappingHost(HANDLE file, DWORD protect, uint64_t max_size) {
+    const bool writable_map = protect == PAGE_READWRITE;
+    if (protect != PAGE_READONLY && protect != PAGE_READWRITE && protect != PAGE_WRITECOPY) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    auto* m = new FileHandle;
+    m->is_mapping = true;
+    m->map_protect = protect;
+    if (file == INVALID_HANDLE_VALUE) {
+        if (max_size == 0) {
+            delete m;
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        m->map_size = max_size;
+        SetLastError(ERROR_SUCCESS);
+        return static_cast<HANDLE>(m);
+    }
+    auto* f = file ? static_cast<FileHandle*>(file) : nullptr;
+    if (!f || !f->fp || f->is_mapping) {
+        delete m;
+        SetLastError(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    if (writable_map && !f->writable) {
+        delete m;
+        SetLastError(ERROR_ACCESS_DENIED);
+        return nullptr;
+    }
+    // The mapping sees what stdio still buffers.
+    std::fflush(f->fp);
+    uint64_t size = static_cast<uint64_t>(f->size);
+    struct stat st{};
+    if (::fstat(fileno(f->fp), &st) == 0) size = static_cast<uint64_t>(st.st_size);
+    if (max_size == 0) {
+        if (size == 0) { // Windows: an empty file cannot be mapped whole
+            delete m;
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        max_size = size;
+    } else if (max_size > size) {
+        if (!writable_map) { // read-only cannot grow the file
+            delete m;
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        if (::ftruncate(fileno(f->fp), static_cast<off_t>(max_size)) != 0) { // grows it, as Windows does
+            const int err = errno;
+            delete m;
+            SetLastError(MapErrnoToWin32(err));
+            return nullptr;
+        }
+        f->size = std::max<int64_t>(f->size, static_cast<int64_t>(max_size));
+    }
+    m->map_fd = ::dup(fileno(f->fp));
+    if (m->map_fd < 0) {
+        const int err = errno;
+        delete m;
+        SetLastError(MapErrnoToWin32(err));
+        return nullptr;
+    }
+    m->map_size = max_size;
+    SetLastError(ERROR_SUCCESS);
+    return static_cast<HANDLE>(m);
+}
+
+bool QueryFileMapping(HANDLE mapping, FileMappingInfo* out) {
+    if (!mapping || mapping == INVALID_HANDLE_VALUE) return false;
+    auto* m = static_cast<FileHandle*>(mapping);
+    if (!m->is_mapping) return false;
+    if (out) {
+        out->size = m->map_size;
+        out->protect = m->map_protect;
+        out->anonymous = m->map_fd < 0;
+    }
+    return true;
+}
+
+int DupFileMappingFd(HANDLE mapping) {
+    if (!mapping || mapping == INVALID_HANDLE_VALUE) return -1;
+    auto* m = static_cast<FileHandle*>(mapping);
+    return (m->is_mapping && m->map_fd >= 0) ? ::dup(m->map_fd) : -1;
 }
 
 namespace {

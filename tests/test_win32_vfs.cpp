@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <unistd.h>
 #include <cassert>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -372,6 +373,284 @@ void TestSetEndOfFile(const fs::path& docs_root) {
     assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
 }
 
+
+// The position and size the shim keeps (to skip fseek/fflush/ftruncate in the save loop) must stay
+// right across reads, writes, seeks and truncations, including read<->write switches on one handle.
+void TestPositionTrackingAndRedundantCalls(const fs::path& docs_root) {
+    const char* path = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\track.bin";
+    macky::HANDLE h = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr,
+                                         macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(h != macky::INVALID_HANDLE_VALUE);
+    macky::DWORD n = 0;
+    assert(macky::SetFilePointer(h, 0, nullptr, macky::FILE_CURRENT) == 0);
+    assert(macky::WriteFile(h, "abcdefghij", 10, &n, nullptr) == macky::WIN32_TRUE);
+    assert(macky::SetFilePointer(h, 0, nullptr, macky::FILE_CURRENT) == 10);
+    assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE); // already ends here: nothing to cut
+    assert(macky::GetFileSize(h, nullptr) == 10);
+    // Read then write on the same handle without an explicit seek in between.
+    assert(macky::SetFilePointer(h, 2, nullptr, macky::FILE_BEGIN) == 2);
+    char buf[8]{};
+    assert(macky::ReadFile(h, buf, 3, &n, nullptr) == macky::WIN32_TRUE && n == 3 && std::string(buf, 3) == "cde");
+    assert(macky::WriteFile(h, "XY", 2, &n, nullptr) == macky::WIN32_TRUE); // lands at 5
+    assert(macky::SetFilePointer(h, 0, nullptr, macky::FILE_CURRENT) == 7);
+    assert(macky::ReadFile(h, buf, 3, &n, nullptr) == macky::WIN32_TRUE && n == 3 && std::string(buf, 3) == "hij");
+    // FILE_END and a negative target.
+    assert(macky::SetFilePointer(h, -2, nullptr, macky::FILE_END) == 8);
+    assert(macky::SetFilePointer(h, -20, nullptr, macky::FILE_CURRENT) == macky::INVALID_SET_FILE_POINTER);
+    assert(macky::GetLastError() == 131); // ERROR_NEGATIVE_SEEK, position unchanged
+    assert(macky::SetFilePointer(h, 0, nullptr, macky::FILE_CURRENT) == 8);
+    // Cut in the middle, then at the end again (no-op), then grow.
+    assert(macky::SetFilePointer(h, 4, nullptr, macky::FILE_BEGIN) == 4);
+    assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+    assert(macky::GetFileSize(h, nullptr) == 4);
+    assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+    assert(macky::SetFilePointer(h, 6, nullptr, macky::FILE_BEGIN) == 6);
+    assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+    assert(macky::GetFileSize(h, nullptr) == 6);
+    assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
+    assert(ReadAll(docs_root / "EA Games" / "The Sims 2" / "track.bin") == std::string("abcd\0\0", 6));
+}
+
+// Reference model of a file: what Windows does for the calls of the save loop.
+struct ModelFile {
+    std::string data;
+    int64_t pos = 0;
+    void Write(const std::string& s) {
+        if (static_cast<int64_t>(data.size()) < pos) data.resize(static_cast<size_t>(pos), '\0');
+        if (static_cast<int64_t>(data.size()) < pos + static_cast<int64_t>(s.size())) data.resize(static_cast<size_t>(pos) + s.size());
+        data.replace(static_cast<size_t>(pos), s.size(), s);
+        pos += static_cast<int64_t>(s.size());
+    }
+    std::string Read(size_t n) {
+        std::string out;
+        if (pos < static_cast<int64_t>(data.size())) out = data.substr(static_cast<size_t>(pos), n);
+        pos += static_cast<int64_t>(out.size());
+        return out;
+    }
+    void SetEnd() { data.resize(static_cast<size_t>(pos), '\0'); }
+};
+
+// Differential: the game's save sequence (open, SetLength(0), 1 KB in chunks, SetLength(n),
+// close) and a seeded random mix of every call, against the model. The file on disk must match
+// byte for byte.
+void TestSaveSequenceDifferential(const fs::path& docs_root) {
+    const char* path = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\diff.bin";
+    const fs::path host = docs_root / "EA Games" / "The Sims 2" / "diff.bin";
+    uint32_t seed = 0x1234ABCDu;
+    auto rnd = [&](uint32_t m) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % m; };
+
+    // 1) The game's sequence (cGZFile::SetLength + chunked writes), several files in a row.
+    for (int round = 0; round < 3; ++round) {
+        macky::HANDLE h = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr,
+                                             macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(h != macky::INVALID_HANDLE_VALUE);
+        ModelFile m;
+        macky::DWORD n = 0;
+        auto set_length = [&](int64_t len) {
+            assert(macky::SetFilePointer(h, static_cast<macky::LONG>(len), nullptr, macky::FILE_BEGIN) == len);
+            assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+            assert(macky::SetFilePointer(h, 0, nullptr, macky::FILE_CURRENT) == len);
+            m.pos = len; m.SetEnd();
+        };
+        set_length(0);
+        std::string payload;
+        for (int i = 0; i < 1024; ++i) payload.push_back(static_cast<char>('a' + (i * 7 + round) % 26));
+        for (size_t off = 0; off < payload.size(); off += 256) {
+            const std::string chunk = payload.substr(off, 256);
+            assert(macky::WriteFile(h, chunk.data(), 256, &n, nullptr) == macky::WIN32_TRUE && n == 256);
+            m.Write(chunk);
+        }
+        set_length(round == 0 ? 1024 : (round == 1 ? 700 : 1500)); // same size, shrink, grow
+        assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
+        assert(ReadAll(host) == m.data);
+    }
+
+    // 2) Random mix of write / read / seek (all methods) / SetEndOfFile / GetFileSize.
+    macky::HANDLE h = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr,
+                                         macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(h != macky::INVALID_HANDLE_VALUE);
+    ModelFile m;
+    macky::DWORD n = 0;
+    for (int step = 0; step < 4000; ++step) {
+        switch (rnd(7)) {
+        case 0: case 1: { // write
+            std::string s(1 + rnd(40), static_cast<char>('A' + rnd(26)));
+            assert(macky::WriteFile(h, s.data(), static_cast<macky::DWORD>(s.size()), &n, nullptr) == macky::WIN32_TRUE);
+            m.Write(s);
+            break;
+        }
+        case 2: { // read
+            const size_t want = 1 + rnd(30);
+            char b[64]{};
+            assert(macky::ReadFile(h, b, static_cast<macky::DWORD>(want), &n, nullptr) == macky::WIN32_TRUE);
+            assert(std::string(b, n) == m.Read(want));
+            break;
+        }
+        case 3: { // seek from the start (sometimes past the end)
+            const int64_t t = rnd(200);
+            assert(macky::SetFilePointer(h, static_cast<macky::LONG>(t), nullptr, macky::FILE_BEGIN) == t);
+            m.pos = t;
+            break;
+        }
+        case 4: { // relative seek that stays >= 0 (0 included: the resync)
+            const int64_t d = static_cast<int64_t>(rnd(21)) - 10;
+            if (m.pos + d < 0) break;
+            assert(macky::SetFilePointer(h, static_cast<macky::LONG>(d), nullptr, macky::FILE_CURRENT) == m.pos + d);
+            m.pos += d;
+            break;
+        }
+        case 5: { // seek from the end
+            const int64_t d = -static_cast<int64_t>(rnd(10));
+            if (static_cast<int64_t>(m.data.size()) + d < 0) break;
+            assert(macky::SetFilePointer(h, static_cast<macky::LONG>(d), nullptr, macky::FILE_END) ==
+                   static_cast<int64_t>(m.data.size()) + d);
+            m.pos = static_cast<int64_t>(m.data.size()) + d;
+            break;
+        }
+        default: // SetEndOfFile + GetFileSize
+            assert(macky::SetEndOfFile(h) == macky::WIN32_TRUE);
+            m.SetEnd();
+            assert(macky::GetFileSize(h, nullptr) == m.data.size());
+            break;
+        }
+    }
+    assert(macky::CloseHandle(h) == macky::WIN32_TRUE);
+    assert(ReadAll(host) == m.data);
+}
+
+// CreateFileMapping family at the host layer: contents, read-only vs write access, empty files,
+// growing a writable mapping, anonymous mappings and CloseHandle releasing the object.
+void TestFileMappingHost(const fs::path& docs_root) {
+    const char* path = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\map.bin";
+    const fs::path host = docs_root / "EA Games" / "The Sims 2" / "map.bin";
+    macky::HANDLE f = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr,
+                                         macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(f != macky::INVALID_HANDLE_VALUE);
+    macky::DWORD n = 0;
+
+    // Empty file cannot be mapped whole.
+    assert(macky::CreateFileMappingHost(f, macky::PAGE_READWRITE, 0) == nullptr);
+    assert(macky::GetLastError() == macky::ERROR_INVALID_PARAMETER);
+
+    assert(macky::WriteFile(f, "0123456789", 10, &n, nullptr) == macky::WIN32_TRUE); // still in the stdio buffer
+    macky::HANDLE m = macky::CreateFileMappingHost(f, macky::PAGE_READWRITE, 0);
+    assert(m != nullptr);
+    macky::FileMappingInfo info;
+    assert(macky::QueryFileMapping(m, &info) && info.size == 10 && !info.anonymous && info.protect == macky::PAGE_READWRITE);
+    int fd = macky::DupFileMappingFd(m);
+    assert(fd >= 0);
+    char buf[16]{};
+    assert(::pread(fd, buf, 10, 0) == 10 && std::string(buf, 10) == "0123456789"); // flushed at creation
+    assert(::pwrite(fd, "AB", 2, 3) == 2);
+    ::close(fd);
+    assert(macky::CloseHandle(m) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(f) == macky::WIN32_TRUE);
+    assert(ReadAll(host) == "012AB56789");
+
+    // Read-only handle: READWRITE mapping denied, READONLY fine, growing refused.
+    f = macky::CreateFileA(path, macky::GENERIC_READ, 0, nullptr, macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(f != macky::INVALID_HANDLE_VALUE);
+    assert(macky::CreateFileMappingHost(f, macky::PAGE_READWRITE, 0) == nullptr);
+    assert(macky::GetLastError() == macky::ERROR_ACCESS_DENIED);
+    assert(macky::CreateFileMappingHost(f, macky::PAGE_READONLY, 100) == nullptr);
+    assert(macky::GetLastError() == macky::ERROR_INVALID_PARAMETER);
+    m = macky::CreateFileMappingHost(f, macky::PAGE_READONLY, 4);
+    assert(m != nullptr && macky::QueryFileMapping(m, &info) && info.size == 4);
+    assert(macky::CloseHandle(m) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(f) == macky::WIN32_TRUE);
+
+    // A writable mapping larger than the file grows it (zero-filled), as Windows does.
+    f = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr, macky::OPEN_EXISTING,
+                           macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    m = macky::CreateFileMappingHost(f, macky::PAGE_READWRITE, 16);
+    assert(m != nullptr);
+    assert(macky::GetFileSize(f, nullptr) == 16);
+    assert(macky::CloseHandle(m) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(f) == macky::WIN32_TRUE);
+    assert(ReadAll(host) == std::string("012AB56789\0\0\0\0\0\0", 16));
+
+    // Anonymous mapping: size required, no descriptor.
+    assert(macky::CreateFileMappingHost(macky::INVALID_HANDLE_VALUE, macky::PAGE_READWRITE, 0) == nullptr);
+    m = macky::CreateFileMappingHost(macky::INVALID_HANDLE_VALUE, macky::PAGE_READWRITE, 4096);
+    assert(m != nullptr && macky::QueryFileMapping(m, &info) && info.anonymous && info.size == 4096);
+    assert(macky::DupFileMappingFd(m) == -1);
+    assert(macky::CloseHandle(m) == macky::WIN32_TRUE);
+    // A file handle is not a mapping and vice versa.
+    macky::HANDLE g = macky::CreateFileA(path, macky::GENERIC_READ, 0, nullptr, macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(!macky::QueryFileMapping(g, &info));
+    assert(macky::CloseHandle(g) == macky::WIN32_TRUE);
+}
+
+// Differential: the per-directory name index must resolve exactly like the plain directory scan
+// through creations, renames, deletions, new folders and changes made behind the shim's back.
+void TestDirIndexMatchesScan(const fs::path& game_root) {
+    auto& vfs = macky::Win32Vfs::Instance();
+    const fs::path base = game_root / "idx";
+    fs::remove_all(base);
+    fs::create_directories(base / "Sub" / "Deeper");
+    std::ofstream(base / "ReadMe.TXT") << "a";
+    std::ofstream(base / "Sub" / "Data.Bin") << "b";
+    std::ofstream(base / "Sub" / "Deeper" / "Leaf.PKG") << "c";
+    vfs.ClearCache();
+
+    const std::vector<std::string> names = {
+        "readme.txt", "README.TXT", "ReadMe.TXT", "sub\\data.bin", "SUB\\DATA.BIN", "sub\\deeper\\leaf.pkg",
+        "SUB\\Deeper\\LEAF.pkg", "new1.tmp", "NEW1.TMP", "renamed.tmp", "RENAMED.TMP", "sub\\made.dat", "SUB\\MADE.DAT",
+        "sub2\\x.bin", "sub2", "SUB2\\X.BIN", "ext.bin", "EXT.BIN", "missing\\file.x", "sub\\deeper\\..\\data.bin"};
+    auto snapshot = [&](bool use_index) {
+        vfs.SetDirIndexEnabled(use_index);
+        std::vector<std::string> out;
+        for (const auto& n : names) out.push_back(vfs.ResolvePath("C:\\idx\\" + n, true));
+        return out;
+    };
+    auto same = [&](const char* what) {
+        const auto with = snapshot(true);
+        const auto without = snapshot(false);
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (with[i] != without[i]) std::cerr << "dir index differs (" << what << ") for " << names[i] << ": " << with[i] << " vs " << without[i] << "\n";
+            assert(with[i] == without[i]);
+        }
+        vfs.SetDirIndexEnabled(true);
+    };
+    auto ieq = [](std::string x, std::string y) {
+        for (auto& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (auto& c : y) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return x == y;
+    };
+    auto create = [&](const char* p) {
+        macky::HANDLE h = macky::CreateFileA(p, macky::GENERIC_WRITE, 0, nullptr, macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(h != macky::INVALID_HANDLE_VALUE);
+        macky::CloseHandle(h);
+    };
+    same("initial");
+    vfs.SetDirIndexEnabled(true);
+    create("C:\\idx\\New1.Tmp");                       // created in hot, spelled differently
+    same("after create");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\NEW1.TMP", true), (base / "New1.Tmp").string()));
+    assert(macky::MoveFileExA("C:\\idx\\new1.tmp", "C:\\idx\\Renamed.TMP", macky::MOVEFILE_REPLACE_EXISTING) == macky::WIN32_TRUE);
+    same("after rename");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\renamed.tmp", true), (base / "Renamed.TMP").string()));
+    assert(ieq(vfs.ResolvePath("C:\\idx\\new1.tmp", true), (base / "new1.tmp").string())); // old spelling gone
+    assert(macky::CreateDirectoryA("C:\\idx\\SUB2", nullptr) == macky::WIN32_TRUE);
+    create("C:\\idx\\sub2\\X.Bin");
+    same("after mkdir");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\sub2\\x.bin", true), (base / "SUB2" / "X.Bin").string()));
+    create("C:\\idx\\SUB\\Made.Dat");
+    same("nested create");
+    assert(macky::DeleteFileA("C:\\idx\\sub\\made.dat") == macky::WIN32_TRUE);
+    same("after delete");
+    // Behind the shim's back (another process): created, renamed and removed outside.
+    std::ofstream(base / "Ext.Bin") << "e";
+    same("external create");
+    assert(ieq(vfs.ResolvePath("C:\\idx\\EXT.BIN", true), (base / "Ext.Bin").string()));
+    fs::rename(base / "Ext.Bin", base / "EXT.bin");
+    same("external rename");
+    fs::remove(base / "EXT.bin");
+    same("external delete");
+    fs::remove_all(base);
+    vfs.ClearCache();
+}
+
 void TestKeepDownloadedAndGameSaveRoot(const fs::path& temp_base) {
     const fs::path fake_home = temp_base / "home";
     const macky::GameSavePaths paths =
@@ -432,6 +711,10 @@ int main() {
     TestShippedUserDataCopy(game_root, docs_root);
     TestDeleteMoveRemove(docs_root);
     TestSetEndOfFile(docs_root);
+    TestPositionTrackingAndRedundantCalls(docs_root);
+    TestSaveSequenceDifferential(docs_root);
+    TestFileMappingHost(docs_root);
+    TestDirIndexMatchesScan(game_root);
     TestKeepDownloadedAndGameSaveRoot(temp_base);
 
     fs::remove_all(temp_base);

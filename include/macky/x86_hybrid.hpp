@@ -328,10 +328,25 @@ public:
         uint32_t wparam = 0;
         uint32_t lparam = 0;
     };
+    // Last pointer position the host reported, in client coordinates of the window that got it;
+    // false before the first mouse event.
+    bool LastMouseClientPos(int32_t& x, int32_t& y) const {
+        if (!mouse_seen_.load(std::memory_order_acquire)) return false;
+        x = mouse_client_x_.load(std::memory_order_relaxed);
+        y = mouse_client_y_.load(std::memory_order_relaxed);
+        return true;
+    }
     void PostHostWindowEvent(uint32_t message, uint32_t wparam, uint32_t lparam) {
         std::lock_guard<std::mutex> lock(host_events_mutex_);
         host_events_.push_back(HostWindowEvent{message, wparam, lparam});
         async_keys_.OnInputMessage(message, wparam, lparam); // real-time state (GetAsyncKeyState)
+        // WM_MOUSEMOVE and the button messages carry the pointer in client coordinates (the wheel
+        // carries screen ones): GetCursorPos reads the last one.
+        if (message >= 0x0200u && message <= 0x0209u) {
+            mouse_client_x_.store(static_cast<int16_t>(lparam & 0xFFFFu), std::memory_order_relaxed);
+            mouse_client_y_.store(static_cast<int16_t>(lparam >> 16), std::memory_order_relaxed);
+            mouse_seen_.store(true, std::memory_order_release);
+        }
         has_host_events_.store(true, std::memory_order_release);
     }
     // Keyboard state as the guest sees it. GetAsyncKeyState reads the real-time table (updated when
@@ -737,6 +752,8 @@ private:
     win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_
     win32kbd::KeyStateTable sync_keys_;  // guarded by host_events_mutex_
     std::vector<HostWindowEvent> host_events_;
+    std::atomic<int32_t> mouse_client_x_{0}, mouse_client_y_{0};
+    std::atomic<bool> mouse_seen_{false};
     std::atomic<bool> has_host_events_{false};
     std::atomic<bool> stop_requested_{false};
     std::atomic<uint64_t> msg_pump_count_{0};

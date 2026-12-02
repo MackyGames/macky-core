@@ -451,6 +451,47 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
         });
     }
 
+    // Pointer coordinates. A top-level window's x,y is its screen origin (its client area starts
+    // there: GetClientRect and GetWindowRect have the same size); a child's is relative to its parent.
+    auto screen_origin = [wm](uint32_t hwnd, int32_t& ox, int32_t& oy) -> bool {
+        Window* w = wm->Find(hwnd);
+        if (!w) return false;
+        ox = 0; oy = 0;
+        for (int depth = 0; w && depth < 16; ++depth) {
+            ox += w->x; oy += w->y;
+            if (!(w->style & 0x40000000u) || w->parent == 0) break; // WS_CHILD
+            w = wm->Find(w->parent);
+        }
+        return true;
+    };
+    exec.RegisterImportHandler("GetCursorPos", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t pt = 0;
+        if (!e.Pop32(cpu, pt)) return false;
+        if (!pt) { cpu.regs[0] = 0u; return true; }
+        Window* w = wm->Find(wm->ActiveWindow());
+        const int32_t wx = w ? w->x : 0, wy = w ? w->y : 0;
+        int32_t cx = 0, cy = 0;
+        if (!e.LastMouseClientPos(cx, cy)) { cx = (w ? w->w : 1024) / 2; cy = (w ? w->h : 768) / 2; }
+        const int32_t r[2] = {wx + cx, wy + cy};
+        e.WriteGuestBytes(pt, r, sizeof(r));
+        cpu.regs[0] = 1u;
+        return true;
+    });
+    for (bool to_screen : {true, false}) {
+        exec.RegisterImportHandler(to_screen ? "ClientToScreen" : "ScreenToClient",
+                                   [screen_origin, to_screen](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t hwnd = 0, pt = 0;
+            if (!e.Pop32(cpu, hwnd) || !e.Pop32(cpu, pt)) return false;
+            int32_t ox = 0, oy = 0, p[2]{};
+            if (!pt || !screen_origin(hwnd, ox, oy) || !e.ReadGuestBytes(pt, p, sizeof(p))) { cpu.regs[0] = 0u; return true; }
+            p[0] += to_screen ? ox : -ox;
+            p[1] += to_screen ? oy : -oy;
+            e.WriteGuestBytes(pt, p, sizeof(p));
+            cpu.regs[0] = 1u;
+            return true;
+        });
+    }
+
     // Painting: InvalidateRect marks the window; UpdateWindow sends WM_PAINT at once when the
     // window is visible and invalid; BeginPaint/ValidateRect/DefWindowProc(WM_PAINT) validate.
     exec.RegisterImportHandler("InvalidateRect", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
