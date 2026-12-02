@@ -16,7 +16,7 @@ MODOS = {
     "legacy": {"MACKY_GPU_LEGACY": "1"},
 }
 RE_CAB = re.compile(r"^\s*\d+/\d+ Test\s+#\d+: (\S+) \.+\s*(.*)$")
-RE_RESUMEN = re.compile(r"(\d+)% tests passed, (\d+) tests failed out of (\d+)")
+RE_RESUMEN = re.compile(r"(\d+)% tests passed(?:, (\d+) tests? failed)? out of (\d+)")
 
 
 def configurar(p):
@@ -56,7 +56,7 @@ def parsear_ctest(texto):
             continue
         r = RE_RESUMEN.search(l)
         if r:
-            total, fall = int(r.group(3)), int(r.group(2))
+            total, fall = int(r.group(3)), int(r.group(2) or 0)
             resumen = (total - fall, fall, total)
             actual = None
             continue
@@ -123,6 +123,9 @@ def _ejecutar(args):
         L.append("build OK")
     for modo in modos:
         env = dict(os.environ)
+        for otras in MODOS.values():  # un modo no hereda las variables de otro
+            for k in otras:
+                env.pop(k, None)
         env.update(MODOS[modo])
         cmd = ["ctest", "--test-dir", bd, "--output-on-failure"] + (["-R", args.regex] if args.regex else [])
         code, out = correr(cmd, env=env, cwd=raiz)

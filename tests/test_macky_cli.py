@@ -433,6 +433,10 @@ class TestProbar(Base):
         self.assertEqual([f["nombre"] for f in fallos], ["test_b"])
         self.assertIn("expected 3 got 4", probar.ultimas(fallos[0]["salida"], 3)[0])
 
+    def test_resumen_sin_fallos(self):
+        for t in ("100% tests passed, 0 tests failed out of 38", "100% tests passed out of 38"):
+            self.assertEqual(probar.parsear_ctest(t)[0], (38, 0, 38))
+
     def falsos(self, salida, codigo):
         d = self.tmp()
         for n, cuerpo in (("cmake", "#!/bin/sh\nexit 0\n"),
@@ -445,6 +449,7 @@ class TestProbar(Base):
     def test_exit_code_y_modos(self):
         d = self.falsos(CTEST_FALLO, 8)
         env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], MACKY_BENCH_LOCK=os.path.join(d, "turno"))
+        env.update(MTL_DEBUG_LAYER="1", MACKY_GPU_LEGACY="1")  # no deben colarse en los demás modos
         c, out, _ = self.macky("probar", env=env)
         self.assertEqual(c, 1)
         self.assertIn("FALLÓ test_b", out)
