@@ -43,7 +43,7 @@ La licencia queda atada a una máquina. `Activation.dll` calcula la huella con l
 | Camino | A favor | En contra |
 |---|---|---|
 | **A. EA App oficial en una botella pide la licencia** | La valida el programa de EA | Huella distinta a la nuestra; no está probado que se puedan conectar |
-| **A2. EA app para Mac pide la licencia** | Programa oficial, nativo, con sesión del usuario y canal LSX | Sin confirmar que acepte juegos de Windows ni que cree `.dlf` |
+| **A2. EA app para Mac pide la licencia** | Programa oficial, nativo, con sesión del usuario y canal LSX | No descarga Sims 2 ("Available on Windows"); sin confirmar que entregue su licencia o cree `.dlf` |
 | **B. Conector propio (`ea-bridge`)** | Nativo, sin botella, sirve a todo juego de EA | Se presenta como EA Desktop con credenciales de EA: riesgo para la cuenta y legal |
 | **C. Maxima como programa aparte** | Ya está escrito | Mismo riesgo que B; hay que portarlo a ARM64 |
 | **D. Discos o Steam** | No toca EA | No cubre a quien solo compró en EA |
@@ -94,7 +94,9 @@ Versión 13.841.0.6354, con la sesión iniciada por Esteban. Se miraron nombres,
 | No hay archivos `.dlf` en las carpetas revisadas | Ningún juego instalado todavía |
 | Los textos `.dlf` y `novafusion` no aparecen | Pueden estar cifrados o armados en ejecución |
 
-Sin confirmar: si muestra o instala Sims 2 Ultimate Collection, y si acepta por LSX a un juego que ella no abrió.
+**Resultado en la biblioteca (captura de Esteban, 2026-12-02):** *The Sims 2* Ultimate Collection aparece en "Unavailable games", con "Available on Windows", y no deja descargarlo. La app reconoce el juego en la cuenta, pero **no sirve como fuente de descarga**. Lo mismo muestra para SimCity, SimCity 2000, The Sims 3, FIFA 10, NFS SHIFT y Plants vs. Zombies; en "My Mac games" solo aparece The Sims 4.
+
+El bloqueo se ve en la interfaz; no sabemos si EA también niega la licencia en su servidor. No se parchea la app ni se altera la plataforma que declara. Queda abierto si una app externa puede pedirle algo por un canal que EA permita.
 
 ## Siguiente paso
 
