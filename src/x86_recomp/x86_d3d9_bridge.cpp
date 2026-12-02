@@ -886,6 +886,96 @@ Handler Ret(size_t nargs, uint32_t value) {
     return Method(nargs, [value](X86HybridExecutor&, const uint32_t*) { return value; });
 }
 
+// ---- per-method error log and cost counters ---------------------------------------------------
+// One record per COM method ("IDirect3DDevice9::slot85"), shared by every device.
+struct MethodStats {
+    std::string name;
+    uint32_t logged_failures = 0;             // always on: the log limit is per method (N-02)
+    uint64_t calls = 0, ns = 0, failures = 0; // MACKY_D3D9_STATS only
+};
+
+// MACKY_D3D9_STATS=N prints, every N Presents, calls / ms per frame of each method (see
+// docs/medicion.md). Read when the vtables are built: off = the timing wrapper is not installed.
+struct D3d9Stats {
+    uint32_t every = 0; // 0 = off
+    std::map<std::string, std::unique_ptr<MethodStats>> methods;
+    uint64_t frames = 0, window_t0 = 0, draws0 = 0;
+    uint64_t pv_vertices = 0, buf_lock_bytes = 0, buf_up_count = 0, buf_up_bytes = 0, tex_up_count = 0, tex_up_bytes = 0;
+
+    static uint64_t Now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+    MethodStats* Find(const std::string& name) {
+        std::unique_ptr<MethodStats>& m = methods[name];
+        if (!m) { m = std::make_unique<MethodStats>(); m->name = name; }
+        return m.get();
+    }
+    void Frame(uint64_t draws_total);
+};
+
+// Namespace scope, not a function static: reading `every` on a hot path is one load (no guard).
+D3d9Stats g_d3d9_stats;
+
+const char* MethodLabel(const std::string& name) { // the rest print their slot
+    static const std::map<std::string, const char*> k = {
+        {"IDirect3DDevice9::slot17", "Present"},           {"IDirect3DDevice9::slot30", "UpdateSurface"},
+        {"IDirect3DDevice9::slot31", "UpdateTexture"},     {"IDirect3DDevice9::slot32", "GetRenderTargetData"},
+        {"IDirect3DDevice9::slot34", "StretchRect"},       {"IDirect3DDevice9::slot37", "SetRenderTarget"},
+        {"IDirect3DDevice9::slot57", "SetRenderState"},    {"IDirect3DDevice9::slot65", "SetTexture"},
+        {"IDirect3DDevice9::slot67", "SetTextureStageState"}, {"IDirect3DDevice9::slot69", "SetSamplerState"},
+        {"IDirect3DDevice9::slot81", "DrawPrimitive"},     {"IDirect3DDevice9::slot82", "DrawIndexedPrimitive"},
+        {"IDirect3DDevice9::slot83", "DrawPrimitiveUP"},   {"IDirect3DDevice9::slot84", "DrawIndexedPrimitiveUP"},
+        {"IDirect3DDevice9::slot85", "ProcessVertices"},   {"IDirect3DDevice9::slot94", "SetVertexShaderConstantF"},
+        {"IDirect3DDevice9::slot109", "SetPixelShaderConstantF"},
+        {"IDirect3DVertexBuffer9::slot11", "Lock"},        {"IDirect3DVertexBuffer9::slot12", "Unlock"},
+        {"IDirect3DIndexBuffer9::slot11", "Lock"},         {"IDirect3DIndexBuffer9::slot12", "Unlock"},
+        {"IDirect3DTexture9::slot19", "LockRect"},         {"IDirect3DTexture9::slot20", "UnlockRect"},
+        {"IDirect3DSurface9::slot13", "LockRect"},         {"IDirect3DSurface9::slot14", "UnlockRect"},
+    };
+    const auto it = k.find(name);
+    return it == k.end() ? "" : it->second;
+}
+
+void D3d9Stats::Frame(uint64_t draws_total) {
+    const uint64_t now = Now();
+    if (!window_t0) { // first Present: the window starts here (device creation is not a frame)
+        for (auto& [name, m] : methods) m->calls = m->ns = m->failures = 0;
+        pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
+        window_t0 = now;
+        draws0 = draws_total;
+        return;
+    }
+    if (++frames < every) return;
+    const double f = static_cast<double>(frames);
+    std::vector<MethodStats*> top;
+    uint64_t total = 0, total_calls = 0;
+    for (auto& [name, m] : methods) {
+        if (!m->calls) continue;
+        total += m->ns;
+        total_calls += m->calls;
+        top.push_back(m.get());
+    }
+    std::sort(top.begin(), top.end(), [](const MethodStats* a, const MethodStats* b) { return a->ns > b->ns; });
+    auto per = [f](uint64_t v, double unit) { return static_cast<double>(v) / unit / f; };
+    std::fprintf(stderr,
+                 "[x86 D3D9 stats] frames=%llu ms/frame=%.3f bridge_ms/frame=%.3f calls/frame=%.1f draws/frame=%.1f "
+                 "pv_vertices/frame=%.1f buf_lock_kb/frame=%.1f buf_uploads/frame=%.1f buf_upload_kb/frame=%.1f "
+                 "tex_uploads/frame=%.1f tex_upload_kb/frame=%.1f\n",
+                 static_cast<unsigned long long>(frames), per(now - window_t0, 1e6), per(total, 1e6), per(total_calls, 1),
+                 per(draws_total - draws0, 1), per(pv_vertices, 1), per(buf_lock_bytes, 1024), per(buf_up_count, 1), per(buf_up_bytes, 1024),
+                 per(tex_up_count, 1), per(tex_up_bytes, 1024));
+    for (size_t i = 0; i < top.size() && i < 16; ++i) {
+        const MethodStats& m = *top[i];
+        std::fprintf(stderr, "[x86 D3D9 stats]   %-31s %-24s calls/frame=%.1f ms/frame=%.4f us/call=%.3f failures=%llu\n", m.name.c_str(),
+                     MethodLabel(m.name), per(m.calls, 1), per(m.ns, 1e6), static_cast<double>(m.ns) / 1e3 / static_cast<double>(m.calls),
+                     static_cast<unsigned long long>(m.failures));
+    }
+    for (auto& [name, m] : methods) m->calls = m->ns = m->failures = 0;
+    frames = pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
+    window_t0 = Now(); // the report itself is not a frame
+    draws0 = draws_total;
+}
+
+constexpr uint32_t kLoggedFailuresPerMethod = 40;
+
 uint32_t BuildTable(X86HybridExecutor& exec, const std::string& prefix, std::vector<Handler>& slots) {
     const uint32_t table = exec.GuestAlloc(static_cast<uint32_t>(slots.size() * 4u));
     if (!table) return 0;
@@ -894,15 +984,28 @@ uint32_t BuildTable(X86HybridExecutor& exec, const std::string& prefix, std::vec
         Handler h = slots[i] ? slots[i] : Handler([](HybridCpuState&, X86HybridExecutor&) { return false; });
         const std::string name = prefix + "::slot" + std::to_string(i);
         // Log the first failing HRESULTs: a failure the game does not expect leaves it half-initialized.
-        Handler logged = [h, name](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-            static uint32_t logged_failures = 0;
+        // The limit is per method: 38 failures of ProcessVertices used to eat a limit of 40 shared
+        // by the whole of D3D9 and hid whatever failed afterwards.
+        MethodStats* m = g_d3d9_stats.Find(name);
+        Handler logged = [h, m](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
             const bool ok = h(cpu, e);
-            if (ok && (cpu.regs[0] & 0x80000000u) && logged_failures < 40) {
-                ++logged_failures;
-                std::printf("[x86 D3D9 bridge] %s -> hr=0x%08x\n", name.c_str(), cpu.regs[0]);
+            if (ok && (cpu.regs[0] & 0x80000000u) && m->logged_failures < kLoggedFailuresPerMethod) {
+                const bool last = ++m->logged_failures == kLoggedFailuresPerMethod;
+                std::printf("[x86 D3D9 bridge] %s -> hr=0x%08x%s\n", m->name.c_str(), cpu.regs[0],
+                            last ? " (more failures of this method are not logged)" : "");
             }
             return ok;
         };
+        if (g_d3d9_stats.every) {
+            logged = [inner = logged, m](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+                const uint64_t t0 = D3d9Stats::Now();
+                const bool ok = inner(cpu, e);
+                m->ns += D3d9Stats::Now() - t0;
+                ++m->calls;
+                if (ok && (cpu.regs[0] & 0x80000000u)) ++m->failures;
+                return ok;
+            };
+        }
         const uint32_t tramp = exec.RegisterSyntheticTrampoline(name, logged);
         exec.WriteGuestU32(table + static_cast<uint32_t>(i * 4u), tramp);
     }
@@ -1451,6 +1554,7 @@ void BuildBufferVtable(const std::shared_ptr<Bridge>& b, Kind kind) {
         if (!r || !a[3] || a[1] > r->size) return kInvalidCall;
         const uint32_t mem = b->LockBuffer(*r, a[1], a[2], a[4]);
         if (!mem) return kOutOfVideoMemory;
+        if (g_d3d9_stats.every) g_d3d9_stats.buf_lock_bytes += a[2] ? std::min(a[2], r->size - a[1]) : r->size - a[1];
         e.WriteGuestU32(a[3], mem + a[1]);
         return kOk;
     });
@@ -1734,6 +1838,7 @@ void ResizeImplicitChain(Bridge& b, uint32_t count) {
 
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
+    if (g_d3d9_stats.every) g_d3d9_stats.Frame(b.dev.draws);
     const auto now = std::chrono::steady_clock::now();
     // GPU -> CPU readback only for a capture (MACKY_DUMP_FRAMES) or the frame callback; the
     // screen itself is fed by PresentToLayer below.
@@ -2598,6 +2703,10 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
             const uint32_t lw = LevelDim(w, l), lh = LevelDim(h, l), ld = volume ? LevelDim(depth, l) : 1u;
             const SurfaceLayout lay = Layout(fmt, lw, lh);
             if (data->size() < static_cast<size_t>(lay.bytes) * ld) continue;
+            if (g_d3d9_stats.every) {
+                ++g_d3d9_stats.tex_up_count;
+                g_d3d9_stats.tex_up_bytes += decode ? uint64_t{lw} * lh * ld * 4u : uint64_t{lay.bytes} * ld;
+            }
             if (!decode) {
                 b.gpu->UploadTextureLevel(g.handle, l, f, data->data(), lay.pitch, lay.bytes);
                 continue;
@@ -2661,6 +2770,10 @@ bool GpuBufferFor(Bridge& b, uint32_t obj, std::vector<std::vector<uint8_t>>& ke
         // Only the range locked since the last upload, with the game's DISCARD / NOOVERWRITE
         // hint; a full upload when the GPU copy is older than that run of writes.
         const bool partial = g.gen == r->dirty_base && r->gen == r->dirty_gen && r->dirty_hi > r->dirty_lo && r->dirty_hi <= h.size();
+        if (g_d3d9_stats.every) {
+            ++g_d3d9_stats.buf_up_count;
+            g_d3d9_stats.buf_up_bytes += partial ? r->dirty_hi - r->dirty_lo : h.size();
+        }
         if (partial) b.gpu->UpdateBufferRange(g.handle, r->dirty_lo, h.data() + r->dirty_lo, r->dirty_hi - r->dirty_lo, r->dirty_mode);
         else b.gpu->UpdateBuffer(g.handle, h.data(), h.size());
         g.gen = r->gen;
@@ -4281,10 +4394,19 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->dev.init.write_caps(e, a[1]);
         // MaxVertexShaderConst stays 256 also under SetSoftwareVertexProcessing(TRUE), although
         // native d3d9 / DXVK say 8192 there (d3d9_device.cpp GetDeviceCaps, m_isSWVP) and the
-        // device accepts that many (VsConstFRegs). Announcing 8192 (b054fa8) made Sims2EP9.exe
-        // (0x6b2b21..0x6b2b53, clamp to 1024 at 0x6b0b40) take a path that dropped the
-        // neighbourhood from 820-863M to 120-150M steps/s (47-56 -> 36-41 FPS, dips to 2) and did
-        // not fix the red T-pose portraits (sims2-mac, 2026-12-01). Open: which path, and why.
+        // device accepts that many (VsConstFRegs). Announcing 8192 (4989807) was reverted after a
+        // Sims 2 slowdown in the neighbourhood (820-863M -> 120-150M steps/s, 47-56 -> 36-41 FPS,
+        // dips to 2; sims2-mac, 2026-12-01), but that it was the cause is not proven: what was
+        // measured is build 7c26942 (fast) against one with four more commits, fb712c9, 28bed9a,
+        // a6e5bc5 and 4989807, and which of them did it was not isolated (docs/d3d9-brechas.md,
+        // audit 2026-12-02, case (a)). Diagnosis only: MACKY_D3D9_SWVP_CONSTS=256..8192 is the
+        // value announced while software vertex processing is on.
+        if (b->dev.sw_vp && b->dev.vs_f_max > 256u) {
+            if (const char* v = std::getenv("MACKY_D3D9_SWVP_CONSTS")) {
+                const long n = std::strtol(v, nullptr, 10);
+                if (n >= 256 && n <= static_cast<long>(b->dev.vs_f_max)) e.WriteGuestU32(a[1] + 200u, static_cast<uint32_t>(n));
+            }
+        }
         return kOk;
     });
     s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(iSwapChain, pMode)
@@ -5114,7 +5236,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); return DeviceDraw(*b, 1, a); });
     s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); return DeviceDraw(*b, 2, a); });
     s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); return DeviceDraw(*b, 3, a); });
-    s[85] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) { return ProcessVerticesImpl(*b, a); }); // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
+    s[85] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) {
+        if (g_d3d9_stats.every) g_d3d9_stats.pv_vertices += a[3];
+        return ProcessVerticesImpl(*b, a);
+    }); // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
     s[86] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // CreateVertexDeclaration(pElements, pp)
         if (!a[1] || !a[2]) return kInvalidCall;
         Res r;
@@ -5331,6 +5456,8 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     auto b = std::make_shared<Bridge>();
     b->exec = &exec;
     b->dev.init = init;
+    // Before the vtables: BuildTable installs the timing wrapper only when this is on.
+    if (const char* st = std::getenv("MACKY_D3D9_STATS")) g_d3d9_stats.every = static_cast<uint32_t>(std::max(0, std::atoi(st)));
 
     BuildSurfaceVtable(b);
     BuildVolumeVtable(b);

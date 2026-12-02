@@ -4640,11 +4640,22 @@ void SwvpScript(Script& s, Env& env) {
         const float v[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         env.e.WriteGuestBytes(vecs, v, sizeof(v));
     });
-    // (a) caps say 256 in both modes: announcing 8192 under software vertex processing (as native
-    // d3d9 does) slowed Sims 2 down ~6x in the neighbourhood (see GetDeviceCaps in the bridge).
+    // (a) caps say 256 in both modes. 8192 under software vertex processing (as native d3d9 does)
+    // was announced by 4989807 and reverted after a Sims 2 slowdown. The cause is not proven: the
+    // measurement compared build 7c26942 (fast) with one that had four more commits (fb712c9,
+    // 28bed9a, a6e5bc5, 4989807) and did not isolate which one did it.
+    // MACKY_D3D9_SWVP_CONSTS changes the announced value, for diagnosis only (N-11).
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
-    caps_vs_const(env.dev, 256u, "software vertex processing (kept at 256 on purpose)");
+    s.Host([] { unsetenv("MACKY_D3D9_SWVP_CONSTS"); });
+    caps_vs_const(env.dev, 256u, "software vertex processing (256 without the switch)");
+    for (const auto& [text, want] : {std::pair<const char*, uint32_t>{"8192", 8192u}, {"1024", 1024u}, {"8193", 256u}, {"12", 256u}, {"x", 256u}}) {
+        s.Host([text = text] { setenv("MACKY_D3D9_SWVP_CONSTS", text, 1); });
+        caps_vs_const(env.dev, want, "MACKY_D3D9_SWVP_CONSTS");
+    }
+    s.Host([] { setenv("MACKY_D3D9_SWVP_CONSTS", "8192", 1); });
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{0u}; });
+    caps_vs_const(env.dev, 256u, "MACKY_D3D9_SWVP_CONSTS under hardware vertex processing");
+    s.Host([] { unsetenv("MACKY_D3D9_SWVP_CONSTS"); });
     caps_vs_const(env.dev, 256u, "hardware vertex processing on a software-capable device");
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
 
@@ -4690,11 +4701,38 @@ void SwvpScript(Script& s, Env& env) {
     s.Host([&env] { hw = env.U32(env.out); assert(hw); });
     caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device");
     s.ComOk(hw, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+    s.Host([] { setenv("MACKY_D3D9_SWVP_CONSTS", "8192", 1); });
     caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device with the switch on");
+    s.Host([] { unsetenv("MACKY_D3D9_SWVP_CONSTS"); });
     s.ComOk(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{255u, vecs, 1u}; });
     s.Com(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{256u, vecs, 1u}; },
           [](uint32_t hr) { assert(hr == kInvalidCall); });
     s.Host([] { std::cout << "[test_d3d9_bridge] software vertex processing: 8192 VS float constants (caps per mode, state block, ProcessVertices palette at c600), 256 on a HW device OK.\n"; });
+}
+
+// ---- N-02: the failing-HRESULT log has a limit per method. 45 failures of one method log at most
+// 40 lines, and a different method that fails afterwards is still logged.
+void FailureLogScript(Script& s, Env& env) {
+    constexpr uint32_t kDevGetSwapChain = 14;
+    static StderrCapture cap;
+    s.Host([] { cap.Begin(); });
+    for (int i = 0; i < 45; ++i)
+        s.Com(env.dev, kDevGetSwapChain, [&env] { return std::vector<uint32_t>{99u, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{8192u, 0u, 1u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Host([] {
+        const std::string log = cap.End();
+        auto count = [&log](const std::string& what) {
+            size_t n = 0;
+            for (size_t p = log.find(what); p != std::string::npos; p = log.find(what, p + 1)) ++n;
+            return n;
+        };
+        const size_t first = count("IDirect3DDevice9::slot14 -> hr="), closing = count("slot14 -> hr=0x8876086c (more failures of this method");
+        const size_t other = count("IDirect3DDevice9::slot94 -> hr=");
+        if (first > 40 || first < 30 || closing != 1 || other != 1)
+            std::cerr << "[test_d3d9_bridge] failure log: slot14 " << first << " lines (" << closing << " closing), slot94 " << other << "\n" << log;
+        assert(first <= 40 && first >= 30 && closing == 1 && other == 1);
+        std::cout << "[test_d3d9_bridge] failing HRESULT log: limit per method OK.\n";
+    });
 }
 
 // ---- ProcessVertices output declarations with a vertex shader (DXVK d3d9_swvp_emu.cpp): every
@@ -5325,6 +5363,7 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildMsaaGpuScript(script, env);
     if (gpu_ok) BuildTextureFormatGpuScript(script, env);
     pvvs::SwvpScript(script, env);
+    pvvs::FailureLogScript(script, env);
     BuildUnlitNoDiffuseScript(script, env, gpu_ok);
 
     const auto res = exec.RunFromEntry(10000000);
