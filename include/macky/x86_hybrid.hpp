@@ -367,6 +367,11 @@ public:
         has_host_events_.store(false, std::memory_order_release);
     }
 
+    // Grows each time a thread that owns a visible window looks for its next message (Peek/GetMessage):
+    // the host reads it to tell a guest that still pumps messages from one that is hung or loading.
+    uint64_t MessagePumpCount() const { return msg_pump_count_.load(std::memory_order_relaxed); }
+    void NoteMessagePump() { msg_pump_count_.fetch_add(1, std::memory_order_relaxed); }
+
     void RequestStop() { stop_requested_.store(true, std::memory_order_relaxed); }
     bool StopRequested() const { return stop_requested_.load(std::memory_order_relaxed); }
 
@@ -734,6 +739,7 @@ private:
     std::vector<HostWindowEvent> host_events_;
     std::atomic<bool> has_host_events_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<uint64_t> msg_pump_count_{0};
 
     std::unordered_map<uint32_t, LiftedCallFn> lifted_fns_;
     // One bit per VA from lifted_lo_, set where lifted_fns_ has an entry (RegisterLiftedFunctions).
