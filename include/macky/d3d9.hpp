@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "macky/d3d9_types.hpp"
 
 #include <memory>
@@ -124,5 +126,13 @@ public:
  * Entry point equivalent to d3d9.dll!Direct3DCreate9.
  */
 IDirect3D9* Direct3DCreate9(UINT sdk_version);
+
+/**
+ * Progress of the pipeline prepare step (MetalBackend::PreparePipelines), which runs inside
+ * IDirect3D9::CreateDevice before the first frame. Set it before CreateDevice; it is called on the
+ * calling thread, only when the step is slow, with a final (total, total). Without one the progress
+ * goes to stderr. The device does not exist yet, so a game can show it only in the window title / log.
+ */
+void SetPipelinePrepareProgress(std::function<void(uint32_t done, uint32_t total)> fn);
 
 } // namespace macky
