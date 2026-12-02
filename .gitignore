@@ -9,3 +9,6 @@ build/
 
 # Clones de solo lectura de proyectos de referencia (tools/referentes.sh)
 /referentes/
+
+# Python
+__pycache__/
