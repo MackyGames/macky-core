@@ -96,7 +96,19 @@ Versión 13.841.0.6354, con la sesión iniciada por Esteban. Se miraron nombres,
 
 **Resultado en la biblioteca (captura de Esteban, 2026-12-02):** *The Sims 2* Ultimate Collection aparece en "Unavailable games", con "Available on Windows", y no deja descargarlo. La app reconoce el juego en la cuenta, pero **no sirve como fuente de descarga**. Lo mismo muestra para SimCity, SimCity 2000, The Sims 3, FIFA 10, NFS SHIFT y Plants vs. Zombies; en "My Mac games" solo aparece The Sims 4.
 
-El bloqueo se ve en la interfaz; no sabemos si EA también niega la licencia en su servidor. No se parchea la app ni se altera la plataforma que declara. Queda abierto si una app externa puede pedirle algo por un canal que EA permita.
+El bloqueo se ve en la interfaz; no sabemos si EA también niega la licencia en su servidor. Recomendación: no parchear la app (ver abajo). Queda abierto si una app externa puede pedirle algo por un canal que EA permita.
+
+### ¿Un parche como NotProton?
+
+Comparado con NotProton `135d9ba` (solo lectura; no se modificó ninguna app):
+
+| | Steam + NotProton | EA app para Mac 13.841 |
+|---|---|---|
+| Función para juegos de Windows | Steam Play ya está en Steam de Mac; NotProton la enciende (README) | No se encontró una equivalente en los textos del programa |
+| Cargar código propio | El Steam instalado no tiene `runtime` en su firma | Firma con `runtime` (hardened runtime) y sin permisos extra: macOS ignora `DYLD_INSERT_LIBRARIES`; habría que volver a firmar la app |
+| Después de bajar | El parche conecta Wine | El manifiesto de Sims 2 nombra `touchup.exe`, de Windows |
+
+Es posible en teoría, pero no se recomienda: cada versión de la app puede romperlo, se altera un programa conectado a la cuenta y bajar los archivos no resuelve la licencia. Aclaración: el aviso "Available on Windows" es un límite de plataforma; no está probado que sea una protección anticopia.
 
 ## Siguiente paso
 
