@@ -180,3 +180,20 @@ Resultado: el aviso no viajaría por el bloque de memoria solamente. Al abrir el
 **Riesgo principal:** la licencia queda atada a la huella que ve la EA App en la botella. Sigue vigente no imitar otra máquina. Solo sirve si nuestro runtime y Wine, reportando cada uno los datos reales del Mac, dan la misma huella: no está probado.
 
 **Siguiente prueba:** comparar qué datos de equipo reportan ambos y anotar solo "igual" o "distinto", sin guardar valores ni cambiar lo que reportan.
+
+## Comparación de huellas (2026-12-02)
+
+Datos elegidos según Maxima (`core/auth/hardware.rs`). Botella: leída dos veces con un programa propio de 32 bits, sin guardar ni mostrar valores. Nuestro runtime: respuestas leídas en el código, no ejecutadas.
+
+| Dato | Resultado |
+|---|---|
+| Fabricante de CPU | Igual |
+| Nombre del equipo; CPUID 1 (`EAX`, `ECX`, `EDX`) | Distinto |
+| Serie del disco | Nuestro `GetVolumeInformation` no la escribe; la botella sí responde |
+| Placa, BIOS, sistema y GPU por WMI (7 datos) | La botella responde; nosotros no tenemos WMI (`CoCreateInstance` da `E_NOINTERFACE`) |
+
+Los 13 datos de la botella no cambiaron entre las dos lecturas. WMI es la consulta de Windows para datos del equipo.
+
+**Conclusión:** con lo que hay hoy las huellas no coincidirían. `MACKY-MAC` y la CPU son valores fijos y genéricos, no datos del Mac. No se probó qué versión de huella usa Sims 2 ni que el guardián la revise en el juego nativo. Copiar los valores de la botella sería imitar otra máquina: no se hace. **Camino 1 detenido.**
+
+**Alternativa por estudiar (camino 2):** que `ActivationUI.exe` corra en nuestro runtime y pida su propia licencia. Antes, el runtime tendría que reportar datos reales y estables del Mac, y hay que ver si acepta la sesión sin la EA App.
