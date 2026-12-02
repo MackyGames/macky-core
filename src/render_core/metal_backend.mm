@@ -524,7 +524,7 @@ struct MetalBackend::Impl {
         uint32_t renames = 0;
     };
     static constexpr size_t kSparesPerTexture = 4;
-    static constexpr uint64_t kSpareBudget = 16ull << 20; // bytes, all textures
+    static constexpr uint64_t kSpareBudget = 8ull << 20; // bytes, all textures
     static constexpr uint64_t kSpareAge = 512;            // command buffers without being used
     std::unordered_map<uint64_t, SpareSet> spares;
     uint64_t spare_bytes = 0;
