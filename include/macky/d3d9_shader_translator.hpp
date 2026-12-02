@@ -77,6 +77,7 @@ constexpr uint32_t kMslVsZeroStream = 18;
 constexpr uint32_t kMslPsConstBuffer = 0;
 constexpr uint32_t kMslPsMiscBuffer = 1;
 constexpr uint32_t kMslVsFloatConsts = 256; // D3D9 vs_2_0+ float registers
+constexpr uint32_t kSwvpVsFloatConsts = 8192; // software vertex processing (DXVK caps::MaxFloatConstantsSoftware)
 constexpr uint32_t kMslPsFloatConsts = 224; // ps_3_0 float registers
 
 // Mirrors `MackyMisc` in the generated MSL.
@@ -89,7 +90,8 @@ struct MslShaderMisc {
     float fog_params[4];    // pixel: FOGSTART, FOGEND, FOGDENSITY, -
     uint32_t fog_mode[4];   // pixel: enable, D3DRS_FOGTABLEMODE, w-fog (depth = clip w, else z), -
     float clip_planes[6][4]; // vertex: user clip planes (clip space)
-    uint32_t clip_enable[4]; // vertex: D3DRS_CLIPPLANEENABLE, -, -, -
+    // vertex: D3DRS_CLIPPLANEENABLE | pixel: [1] bit N = D3DTTFF_PROJECTED on stage N (ps_1_0..1_3 tex tN)
+    uint32_t clip_enable[4];
     // pixel: per texture stage, D3DTSS_BUMPENVMAT00, 01, 10, 11 | BUMPENVLSCALE, BUMPENVLOFFSET, -, -
     // (ps_1_x texbem / texbeml / bem). All zero = the D3D9 defaults of those stage states.
     float bump_env[8][2][4];
@@ -113,7 +115,7 @@ class D3D9ShaderTranslator {
 public:
     // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
     // the translation of any instruction changes (a stale cached MSL is never reused).
-    static constexpr uint32_t kTranslatorVersion = 7; // 5: Lote 11-A predication/call/bump/varyings; 6: + SRGBWRITEENABLE in MackyPsOut; 7: point size/sprite misc, UDEC3/DEC3N inputs
+    static constexpr uint32_t kTranslatorVersion = 8; // 5: Lote 11-A predication/call/bump/varyings; 6: + SRGBWRITEENABLE in MackyPsOut; 7: point size/sprite misc, UDEC3/DEC3N inputs; 8: ps_1_0..1_3 tex honours D3DTTFF_PROJECTED
     // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
     static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);
@@ -127,12 +129,15 @@ public:
     // Only the frontend half: bytecode -> macky::ir (no MSL). `info` (optional) gets the same
     // interface fields as TranslateBytecode (inputs, default_constants, version); `success` is
     // false with `error` set for bytecode the frontend rejects. Used by the CPU interpreter
-    // (ProcessVertices with a vertex shader).
-    bool LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info = nullptr) const;
+    // (ProcessVertices with a vertex shader). `vs_float_consts`: size of a vertex shader's float
+    // constant file (kSwvpVsFloatConsts under software vertex processing, which addresses
+    // c0..c8191; the GPU path keeps kMslVsFloatConsts).
+    bool LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info = nullptr,
+                       uint32_t vs_float_consts = kMslVsFloatConsts) const;
 
 private:
     TranslatedShader TranslateBytecodeImpl(const uint32_t* tokens, size_t count, const std::string& entry_name, ir::IrProgram* ir_out,
-                                           bool emit_msl) const;
+                                           bool emit_msl, uint32_t vs_float_consts = kMslVsFloatConsts) const;
 };
 
 } // namespace macky

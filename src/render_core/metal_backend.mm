@@ -2734,6 +2734,10 @@ static_assert(sizeof(FFTexGenUniformsCpu) == 80 + 80 * kGpuMaxTexCoords, "FFTexG
 static_assert(sizeof(FFBlendUniformsCpu) == 9 * 64 + 32, "FFBlendUniforms layout");
 static_assert(sizeof(FFLightingCpu) == 192 + 112 * kGpuMaxLights, "FFLighting layout");
 
+// ff_fragment: stage n's cube map is at texture(kFfCubeTextureBase + n) (basic.metal FF_FRAGMENT_PARAMS).
+constexpr uint32_t kFfCubeTextureBase = 8;
+static_assert(kFfCubeTextureBase + kGpuMaxStages <= kGpuMaxSamplers, "FFP cube slots fit the fragment argument table");
+
 // ff_vertex function constants past the attribute slots (basic.metal).
 constexpr uint32_t kFfConstPoints = 17, kFfConstLighting = 18, kFfConstTexGen = 19, kFfConstVertexBlend = 20,
                    kFfConstIndexedBlend = 21, kFfConstTween = 22, kFfConstCount = 23;
@@ -3752,7 +3756,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     bool texgen = false;
     if (!vsh) {
         for (const GpuTexCoordGen& tc : d.texcoords) {
-            if ((tc.gen != 0u && tc.gen <= 4u && !d.pretransformed) || (tc.transform & 0xFFu) != 0u) texgen = true;
+            if ((tc.gen != 0u && tc.gen <= 4u && !d.pretransformed) || (tc.transform & 0x1FFu) != 0u) texgen = true;
         }
     }
 
@@ -4200,7 +4204,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     std::memcpy(out.m, in.matrix, sizeof(out.m));
                     out.cfg[0] = in.gen <= 4u ? in.gen : 0u;
                     const uint32_t count = in.transform & 0xFFu;
-                    out.cfg[1] = count <= 4u ? in.transform & 0x1FFu : 0u;
+                    out.cfg[1] = (in.transform & 0x100u) | (count <= 4u ? count : 0u); // PROJECTED | COUNT (garbage count = 0)
                     // Components of the input set (D3D9 pads the rest with 1, 0 before the matrix).
                     // An absent set reads (0, 0, 0, 1): already 4 components.
                     const uint32_t dims = FormatComponents(d.attrs[kGpuAttrTex0 + (in.index & 7u)].format);
@@ -4306,6 +4310,18 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             misc.fog_mode[0] = d.fog_enable ? 1u : 0u;
             misc.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
             misc.fog_mode[2] = d.fog_wfog ? 1u : 0u;
+            // ps_1_0..1_3 `tex tN`: D3DTTFF_PROJECTED of stage N (the COUNT bits do not matter to the
+            // pixel side; Sims 2 sets PROJECTED alone with a vertex shader, 0x6c0650 / 0x6c0bc0).
+            for (uint32_t s = 0; s < kGpuMaxTexCoords; ++s) {
+                if (d.texcoords[s].transform & 0x100u) misc.clip_enable[1] |= 1u << s;
+            }
+            // ps_1_x texbem / texbeml / bem: D3DTSS_BUMPENVMAT00..11 and BUMPENVLSCALE / LOFFSET of
+            // each stage (the bridge fills them in GpuDrawDesc::stages also with a pixel shader).
+            for (uint32_t s = 0; s < kGpuMaxStages && s < 8u; ++s) {
+                std::memcpy(misc.bump_env[s][0], d.stages[s].bump_mat, sizeof(misc.bump_env[s][0]));
+                misc.bump_env[s][1][0] = d.stages[s].bump_lscale;
+                misc.bump_env[s][1][1] = d.stages[s].bump_loffset;
+            }
             if (!m.EncFragmentBytes(&misc, sizeof(misc), kMslPsMiscBuffer)) return false;
             for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                 if (!(sampler_mask & (1u << s))) continue;
@@ -4327,9 +4343,15 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 fu.stages[s].alpha[2] = st.alpha_arg2; fu.stages[s].alpha[3] = st.alpha_arg0;
                 fu.stages[s].misc[0] = st.result_arg;
                 fu.stages[s].misc[3] = st.constant; // D3DTSS_CONSTANT (D3DCOLOR) for D3DTA_CONSTANT
-                fu.stages[s].misc[1] = st.texture && !(fb_unread & (1u << s)) ? 1u : 0u;
+                // has texture: 1 = 2D at texture(s), 2 = cube at texture(kFfCubeTextureBase + s) (FFP-01).
+                fu.stages[s].misc[1] = st.texture && !(fb_unread & (1u << s)) ? (st.texture_type == GpuTextureType::Cube ? 2u : 1u) : 0u;
                 const uint32_t tt = d.texcoords[s].transform;
-                fu.stages[s].misc[2] = ((tt & 0x100u) && (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u) ? 1u : 0u;
+                // D3DTTFF_PROJECTED divides by w whatever the COUNT bits (the vertex side moved the
+                // divisor there), also behind a vertex shader (Windows, Wine visual.c
+                // test_texture_transform_flags; wined3d settings->op[i].projected). POSITIONT keeps
+                // COUNT1..4 only: native results there are inconsistent (the Wine test skips them).
+                const bool count_ok = (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u;
+                fu.stages[s].misc[2] = ((tt & 0x100u) && (!d.pretransformed || count_ok)) ? 1u : 0u;
                 std::memcpy(fu.stages[s].bump, st.bump_mat, sizeof(fu.stages[s].bump));
                 fu.stages[s].bump_l[0] = st.bump_lscale;
                 fu.stages[s].bump_l[1] = st.bump_loffset;
@@ -4351,7 +4373,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
                 const uint64_t th_handle = s < stage_count && !(fb_unread & (1u << s)) ? st.texture : 0;
-                m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
+                const bool cube = st.texture_type == GpuTextureType::Cube;
+                // Every stage binds a 2D texture and a cube (white when unused): ff_fragment declares both.
+                m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(cube ? 0 : th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
+                m.EncFragmentTexture(m.TextureFor(cube ? th_handle : 0, GpuTextureType::Cube, st.srgb != 0), kFfCubeTextureBase + s);
                 m.EncFragmentSampler(m.SamplerFor(st), s);
                 m.MarkUse(th_handle);
             }

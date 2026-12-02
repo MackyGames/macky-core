@@ -309,7 +309,11 @@ struct DeviceState {
     bool use_fvf = false; // SetFVF replaces the declaration, SetVertexDeclaration the FVF
     uint32_t streams[16][3]{};
     uint32_t stream_freq[16]{};
+    // Vertex shader float constants: at least c0..c255 (what the GPU path reads), grown on demand
+    // up to vs_f_max registers. vs_f_max is 256, or 8192 on a device that can do software vertex
+    // processing (MIXED / SOFTWARE_VERTEXPROCESSING), see VsConstFRegs.
     std::vector<float> vs_f = std::vector<float>(256 * 4, 0.0f);
+    uint32_t vs_f_max = 256;
     std::vector<float> ps_f = std::vector<float>(224 * 4, 0.0f);
     int32_t vs_i[16][4]{}, ps_i[16][4]{};
     uint32_t vs_b[16]{}, ps_b[16]{};
@@ -331,7 +335,7 @@ struct StateMask {
     bool indices = false;
     bool vertex_format = false; // vdecl + fvf + which one is active (SetFVF replaces the declaration)
     bool vs = false, ps = false;
-    std::bitset<256> vs_f;
+    std::bitset<8192> vs_f; // up to DeviceState::vs_f_max registers
     std::bitset<224> ps_f;
     std::bitset<16> vs_i, vs_b, ps_i, ps_b;
     std::set<uint32_t> transforms, lights, light_enable;
@@ -1605,6 +1609,19 @@ bool PresentToLayer(Bridge& b) {
 constexpr uint32_t kSwapDiscard = 1u, kSwapFlip = 2u, kSwapCopy = 3u;                  // D3DSWAPEFFECT_*
 constexpr uint32_t kIntervalImmediate = 0x80000000u;                                    // D3DPRESENT_INTERVAL_IMMEDIATE
 constexpr uint32_t kCreateSoftwareVp = 0x20u;                                           // D3DCREATE_SOFTWARE_VERTEXPROCESSING
+constexpr uint32_t kCreateMixedVp = 0x80u;                                              // D3DCREATE_MIXED_VERTEXPROCESSING
+
+// Vertex shader float constant registers of a device. Software vertex processing has 8192
+// (DXVK d3d9_caps.h MaxFloatConstantsSoftware, d3d9_device.cpp DetermineConstantLayouts: the
+// whole layout on a device that CanSWVP, i.e. created MIXED or SOFTWARE_VERTEXPROCESSING);
+// hardware vertex processing 256 (MaxFloatConstantsVS). Sims2EP9.exe reads the caps once with
+// SetSoftwareVertexProcessing(TRUE) and once with FALSE (0x6b2b21..0x6b2bd1, MIXED device),
+// clamps MaxVertexShaderConst to 1024 (0x6b0b40, DAT_01208d40 = 0x400) and validates every
+// "preprocess vertex program" (the ProcessVertices skinning of the family portraits) against
+// the software count (0xf38750, "too many float vertex program constants bound").
+uint32_t VsConstFRegs(uint32_t behavior_flags) {
+    return (behavior_flags & (kCreateSoftwareVp | kCreateMixedVp)) ? 8192u : 256u;
+}
 
 // What wined3d_swapchain_desc_from_d3d9 (Wine dlls/d3d9/device.c:303-340) rejects with
 // D3DERR_INVALIDCALL, which is what native d3d9 does too (Wine dlls/d3d9/tests/device.c, the
@@ -1873,6 +1890,7 @@ void ApplyDefaultState(Bridge& b) {
     d.swapchain = old.swapchain;
     d.frames = old.frames;
     d.sw_vp = old.sw_vp;
+    d.vs_f_max = VsConstFRegs(d.init.behavior_flags);
     const uint32_t w = d.init.pp[0], h = d.init.pp[1];
     FullTargetViewportScissor(d, w, h);
     for (size_t st = 0; st < d.tss.size(); ++st) { // D3D9 texture stage defaults
@@ -2071,7 +2089,18 @@ void CopyMasked(const StateMask& m, const DeviceState& src, DeviceState& dst) {
     if (m.vertex_format) { dst.vdecl = src.vdecl; dst.fvf = src.fvf; dst.use_fvf = src.use_fvf; }
     if (m.vs) dst.vs = src.vs;
     if (m.ps) dst.ps = src.ps;
-    for (size_t r = 0; r < m.vs_f.size(); ++r) if (m.vs_f[r]) std::memcpy(&dst.vs_f[r * 4], &src.vs_f[r * 4], 16);
+    // Vertex float constants: the banks grow on demand (DeviceState::vs_f), so a register past the
+    // end of `src` was never set there and is 0.
+    {
+        const size_t src_regs = src.vs_f.size() / 4, dst_regs = dst.vs_f.size() / 4;
+        const size_t top = std::min(m.vs_f.size(), std::max(src_regs, dst_regs));
+        if (dst_regs < std::min(src_regs, top)) dst.vs_f.resize(std::min(src_regs, top) * 4, 0.0f);
+        for (size_t r = 0; r < top; ++r) {
+            if (!m.vs_f[r]) continue;
+            if (r < src_regs) std::memcpy(&dst.vs_f[r * 4], &src.vs_f[r * 4], 16);
+            else std::memset(&dst.vs_f[r * 4], 0, 16);
+        }
+    }
     for (size_t r = 0; r < m.ps_f.size(); ++r) if (m.ps_f[r]) std::memcpy(&dst.ps_f[r * 4], &src.ps_f[r * 4], 16);
     for (uint32_t t : m.transforms) { // an unset transform is the identity
         auto it = src.transforms.find(t);
@@ -2977,7 +3006,10 @@ uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
         const std::vector<uint32_t> tokens = Tokens(b, d.vs);
         std::string err;
         if (tokens.empty()) err = "no bytecode";
-        else if (!D3D9ShaderTranslator().LowerBytecode(tokens.data(), tokens.size(), &slot->prog, &slot->info)) err = slot->info.error;
+        // The whole constant file of the device (8192 registers with software vertex processing):
+        // the bone palette of a preprocess shader can sit past c255.
+        else if (!D3D9ShaderTranslator().LowerBytecode(tokens.data(), tokens.size(), &slot->prog, &slot->info, d.vs_f_max))
+            err = slot->info.error;
         if (err.empty()) {
             slot->runner = std::make_unique<ir::IrVertexRunner>(slot->prog);
             err = slot->runner->Unsupported();
@@ -3334,6 +3366,17 @@ void RefreshDrawCache(Bridge& b) {
             if ((t[11] & 0xFFFFu) >= kGpuMaxTexCoords) { c.stage_err = "texcoord index > 7"; break; }
             FillSamplerState(st, d.sampler[s]);
         }
+        // ps_1_x texbem / texbeml / bem read the bump environment of the stage they name even with a
+        // pixel shader bound (the stage states still apply to it; "texbem - ps", D3D9 asm reference):
+        // the backend hands these to MackyMisc.bump. Stages past stage_count are not drawn by the FFP.
+        if (d.ps) {
+            for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+                const auto& t = d.tss[s];
+                for (int k = 0; k < 4; ++k) g.stages[s].bump_mat[k] = tss_f(t[7 + k]);
+                g.stages[s].bump_lscale = tss_f(t[22]);
+                g.stages[s].bump_loffset = tss_f(t[23]);
+            }
+        }
     }
 
     // ---- Output texcoords of the fixed-function vertex stage, one per stage whatever its
@@ -3516,7 +3559,18 @@ const char* BuildGpuDraw(Bridge& b, int kind, const uint32_t* a, GpuDrawDesc& g,
     g = c.base;
     if (c.shader_err) return c.shader_err;
     // Constant banks: pointers taken per draw (the vectors belong to the device state).
-    if (c.prog_vs) { g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b; }
+    if (c.prog_vs) {
+        g.vs_float = d.vs_f.data(); g.vs_int = &d.vs_i[0][0]; g.vs_bool = d.vs_b;
+        // The translated vertex shader reads c0..c255; a software-vertex-processing draw that set
+        // constants past them would need the larger file on the GPU (only ProcessVertices has it).
+        if (d.sw_vp && d.vs_f.size() > 256u * 4u) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "[x86 D3D9] vertex shader draw with software vertex processing and constants past c255: the GPU reads c0..c255 only (open)\n");
+            }
+        }
+    }
     if (d.ps) { g.ps_float = d.ps_f.data(); g.ps_int = &d.ps_i[0][0]; g.ps_bool = d.ps_b; }
     if (g.indexed_blend) {
         // WORLDMATRIX(0..n-1) up to the last one the game set (an unset one is identity: the
@@ -3657,8 +3711,8 @@ FallbackReason ClassifyFallback(const char* why) {
     return FallbackReason::Other;
 }
 
-// A bound texture of another dimension than the one the sampler reads: a cube / volume on a
-// fixed-function stage (it samples 2D only: cube texgen is pending), or a pixel shader sampler
+// A bound texture of another dimension than the one the sampler reads: a volume on a
+// fixed-function stage (2D and cube only, FFP-01), or a pixel shader sampler
 // declared dcl_2d / dcl_cube / dcl_volume with a texture of another kind. The draw runs with
 // that sampler reading white. Not a fallback, but it must show up in the report.
 bool TextureKindMismatch(Bridge& b, uint32_t tex_obj, GpuTextureType want) {
@@ -3700,10 +3754,16 @@ bool GpuDraw(Bridge& b, int kind, const uint32_t* a) {
                 else g.extra_targets[i - 1] = extra[i - 1]->handle;
             }
             // extra_write_masks (D3DRS_COLORWRITEENABLE1..3) come from the draw cache.
+            // `g` starts from draw_cache.base (texture 0, Tex2D): a mismatched texture reads white.
             bool non2d = false;
             for (uint32_t s = 0; s < g.stage_count; ++s) {
                 const uint32_t obj = b.dev.textures[s];
-                if (TextureKindMismatch(b, obj, GpuTextureType::Tex2D)) { non2d = true; continue; }
+                // FFP-01: a cube map on a fixed-function stage is sampled as a cube (env maps with
+                // D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR); a volume still reads white.
+                const Res* tres = obj ? b.Find(obj) : nullptr;
+                const bool cube = tres && tres->kind == Kind::CubeTexture;
+                if (!cube && TextureKindMismatch(b, obj, GpuTextureType::Tex2D)) { non2d = true; continue; }
+                if (cube) g.stages[s].texture_type = GpuTextureType::Cube;
                 g.stages[s].texture = GpuTextureFor(b, obj);
                 ApplyTextureLod(b, obj, g.stages[s]);
             }
@@ -4092,6 +4152,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[7] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDeviceCaps(pCaps)
         if (!a[1] || !b->dev.init.write_caps) return kInvalidCall;
         b->dev.init.write_caps(e, a[1]);
+        // In software vertex processing the device has 8192 vertex shader float constants and
+        // says so in MaxVertexShaderConst (D3DCAPS9 offset 200; DXVK d3d9_device.cpp
+        // GetDeviceCaps: m_isSWVP ? MaxFloatConstantsSoftware). Sims2EP9.exe 0x6b2b21..0x6b2b53
+        // reads this under SetSoftwareVertexProcessing(TRUE) to validate its skinning shaders.
+        if (b->dev.sw_vp && b->dev.vs_f_max > 256u) e.WriteGuestU32(a[1] + 200u, b->dev.vs_f_max);
         return kOk;
     });
     s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(iSwapChain, pMode)
@@ -4989,11 +5054,20 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         return Method(4, [b, vs, set](X86HybridExecutor& e, const uint32_t* a) {
             DeviceState& d = set ? b->W() : b->dev;
             std::vector<float>& bank = vs ? d.vs_f : d.ps_f;
-            const uint32_t regs = static_cast<uint32_t>(bank.size() / 4);
+            // The vertex bank grows on demand up to vs_f_max (8192 with software vertex
+            // processing, VsConstFRegs); a register never set reads 0.
+            const uint32_t regs = vs ? d.vs_f_max : static_cast<uint32_t>(bank.size() / 4);
             if (!a[2] || a[1] >= regs) return kInvalidCall;
             const uint32_t n = std::min(a[3], regs - a[1]);
-            if (set) e.ReadGuestBytes(a[2], bank.data() + a[1] * 4, n * 16u);
-            else e.WriteGuestBytes(a[2], bank.data() + a[1] * 4, n * 16u);
+            if (set) {
+                if (size_t{a[1] + n} * 4u > bank.size()) bank.resize(size_t{a[1] + n} * 4u, 0.0f);
+                e.ReadGuestBytes(a[2], bank.data() + a[1] * 4, n * 16u);
+            } else {
+                std::vector<float> out(size_t{n} * 4u, 0.0f);
+                const size_t have = bank.size() / 4;
+                if (a[1] < have) std::memcpy(out.data(), bank.data() + a[1] * 4, std::min<size_t>(n, have - a[1]) * 16u);
+                e.WriteGuestBytes(a[2], out.data(), n * 16u);
+            }
             if (StateMask* m = set ? b->Rec() : nullptr)
                 for (uint32_t r = a[1]; r < a[1] + n; ++r) { if (vs) m->vs_f.set(r); else m->ps_f.set(r); }
             return kOk;

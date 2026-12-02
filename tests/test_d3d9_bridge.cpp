@@ -14,10 +14,12 @@
 
 #include "macky/win32_system.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/d3d9_softraster.hpp"
 #include "macky/render_core.hpp"
 #include "macky/x86_hybrid.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -2414,6 +2416,173 @@ void TestBackendTexgenAndTextureTransform(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] texgen: D3DTS_TEXTURE0 COUNT2 (scale / row-3 translation), TCI_CAMERASPACEPOSITION and PROJECTED on Metal OK.\n";
 }
 
+// ---- D3DTTFF_PROJECTED as a planar reflection uses it (Sims 2 mirrors: a vertex shader writes the
+// projective screen position of the mirror to oT0, the stage carries PROJECTED alone, and ps_1_1
+// `tex t0` or the fixed-function stage samples the reflection render target at oT0.xy / oT0.w;
+// the engine refuses any other TEXTURETRANSFORMFLAGS with a vertex shader, Sims2EP9.exe 0x6c0650,
+// and sets them as PROJECTED | count, 0x6c0bc0). Windows divides by w whatever the COUNT bits,
+// with or without a vertex shader, for ps_1_0..1_3 and the fixed-function stages (Wine d3d9
+// visual.c test_texture_transform_flags). Before: both ignored it and the mirror sampled the clamped
+// edge of its render target (black).
+// Expected values are those of the D3D9 rules above (the reference rasterizer has no shaders).
+void TestBackendProjectedTexcoords(macky::MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 32, H = 32;
+    constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kWhite = 0xFFFFFFFFu;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    const uint64_t tex = gpu.CreateTexture(2, 2, macky::GpuTextureFormat::BGRA8);
+    assert(rt && tex);
+    const uint32_t texels[4] = {kRed, kGreen, kBlue, kWhite}; // TL, TR, BL, BR
+    gpu.UploadTexture(tex, texels, 8);
+    // vs_1_1: oPos = v0, oT0 = c0 (the projective coordinate, same at every vertex).
+    const std::vector<uint32_t> vs = {0xFFFE0101u,
+                                      31, 0x80000000u, Dst(kInput, 0), // dcl_position v0
+                                      1, Dst(4, 0), Src(kInput, 0),    // mov oPos, v0
+                                      1, Dst(6, 0), Src(kConst, 0),    // mov oT0, c0
+                                      kEnd};
+    // ps_1_1: tex t0; mov r0, t0.
+    const std::vector<uint32_t> ps = {0xFFFF0101u, 66, Dst(kTex, 0), 1, Dst(kTemp, 0), Src(kTex, 0), kEnd};
+    // ps_1_4: texld r0, t0 (no TTFF projection in 1.4: _dw does it).
+    const std::vector<uint32_t> ps14 = {0xFFFF0104u, 66, Dst(kTemp, 0), Src(kTex, 0), kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    const uint64_t psh14 = gpu.CreateShader(ps14.data(), ps14.size());
+    assert(vsh && psh && psh14);
+    // oT0 = (1, 3, 0, 4): projected (0.25, 0.75) = blue; as is (1, 3) clamps to white.
+    std::vector<float> vconst(256 * 4, 0.0f);
+    vconst[0] = 1.0f; vconst[1] = 3.0f; vconst[2] = 0.0f; vconst[3] = 4.0f;
+    static const std::vector<float> pconst(224 * 4, 0.0f);
+    static const int32_t ints[16][4] = {};
+    static const uint32_t bools[16] = {};
+    struct PVtx { float x, y, z; uint32_t color; };
+    const PVtx v[3] = {{-1, 3, 0.5f, 0xFFFFFFFFu}, {3, -1, 0.5f, 0xFFFFFFFFu}, {-1, -1, 0.5f, 0xFFFFFFFFu}};
+    auto draw = [&](uint64_t pixel_shader, uint32_t ttff0, uint32_t ttff1) {
+        macky::GpuDrawDesc g;
+        g.target = rt;
+        g.streams[0].data = v;
+        g.streams[0].size = sizeof(v);
+        g.streams[0].stride = sizeof(PVtx);
+        g.count = 3;
+        g.cull = 1;
+        g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+        g.vertex_shader = vsh;
+        g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+        g.element_count = 1;
+        g.vs_float = vconst.data(); g.vs_int = &ints[0][0]; g.vs_bool = bools;
+        g.texcoords[0].transform = ttff0;
+        g.texcoords[1].transform = ttff1;
+        if (pixel_shader) {
+            g.pixel_shader = pixel_shader;
+            g.ps_float = pconst.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+            g.samplers[0].texture = tex;
+            g.samplers[0].address_u = g.samplers[0].address_v = 3; // CLAMP
+            g.samplers[0].mag_filter = g.samplers[0].min_filter = 1; // POINT
+        } else {
+            g.stage_count = 1;
+            g.stages[0].color_op = 2; g.stages[0].color_arg1 = 2; // SELECTARG1 TEXTURE
+            g.stages[0].alpha_op = 2; g.stages[0].alpha_arg1 = 2;
+            g.stages[0].texture = tex;
+            g.stages[0].address_u = g.stages[0].address_v = 3;
+            g.stages[0].mag_filter = g.stages[0].min_filter = 1;
+        }
+        gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+        const bool drawn = gpu.Draw(g);
+        assert(drawn);
+        std::vector<uint32_t> px(W * H);
+        const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+        assert(read);
+        return px[16 * W + 16];
+    };
+    ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED alone", draw(psh, 0x100u, 0), kBlue, 0);
+    ExpectSample("vs_1_1 + ps_1_1 tex, COUNT4 | PROJECTED (count ignored)", draw(psh, 0x104u, 0), kBlue, 0);
+    ExpectSample("vs_1_1 + ps_1_1 tex, no PROJECTED", draw(psh, 0, 0), kWhite, 0);
+    ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED on another stage", draw(psh, 0, 0x100u), kWhite, 0);
+    ExpectSample("vs_1_1 + ps_1_4 texld ignores PROJECTED", draw(psh14, 0x100u, 0), kWhite, 0);
+    ExpectSample("vs_1_1 + fixed-function stage, PROJECTED alone", draw(0, 0x100u, 0), kBlue, 0);
+    ExpectSample("vs_1_1 + fixed-function stage, no PROJECTED", draw(0, 0, 0), kWhite, 0);
+    vconst[3] = 0.0f; // w = 0: Windows samples (0, 0)
+    ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED with w = 0", draw(psh, 0x100u, 0), kRed, 0);
+    vconst[3] = 4.0f;
+
+    // Same family (stage states a ps_1_x reads): texbem t1, t0 takes D3DTSS_BUMPENVMAT of stage 1
+    // with the pixel shader bound. t0 = (0.5, 0, 0) from a 1x1 texture, BUMPENVMAT00(1) = 1:
+    // t1 = (0.1, 0.1) + (0.5, 0) samples green (before: the matrix read as 0, red).
+    {
+        const std::vector<uint32_t> vs2 = {0xFFFE0101u,
+                                           31, 0x80000000u, Dst(kInput, 0), // dcl_position v0
+                                           1, Dst(4, 0), Src(kInput, 0),    // mov oPos, v0
+                                           1, Dst(6, 0), Src(kConst, 0),    // mov oT0, c0
+                                           1, Dst(6, 1), Src(kConst, 1),    // mov oT1, c1
+                                           kEnd};
+        const std::vector<uint32_t> psb = {0xFFFF0101u, 66, Dst(kTex, 0),            // tex t0
+                                           67, Dst(kTex, 1), Src(kTex, 0),           // texbem t1, t0
+                                           1, Dst(kTemp, 0), Src(kTex, 1), kEnd};    // mov r0, t1
+        const uint64_t vsh2 = gpu.CreateShader(vs2.data(), vs2.size());
+        const uint64_t pshb = gpu.CreateShader(psb.data(), psb.size());
+        const uint64_t du = gpu.CreateTexture(1, 1, macky::GpuTextureFormat::BGRA8);
+        assert(vsh2 && pshb && du);
+        const uint32_t du_texel = 0xFF800000u; // r = 0.5
+        gpu.UploadTexture(du, &du_texel, 4);
+        std::vector<float> c2(256 * 4, 0.0f);
+        c2[0] = 0.5f; c2[1] = 0.5f; c2[3] = 1.0f;  // c0: t0
+        c2[4] = 0.1f; c2[5] = 0.1f; c2[7] = 1.0f;  // c1: t1
+        auto bem = [&](float m00) {
+            macky::GpuDrawDesc g;
+            g.target = rt;
+            g.streams[0].data = v;
+            g.streams[0].size = sizeof(v);
+            g.streams[0].stride = sizeof(PVtx);
+            g.count = 3;
+            g.cull = 1;
+            g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+            g.vertex_shader = vsh2;
+            g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+            g.element_count = 1;
+            g.vs_float = c2.data(); g.vs_int = &ints[0][0]; g.vs_bool = bools;
+            g.pixel_shader = pshb;
+            g.ps_float = pconst.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+            for (uint32_t s = 0; s < 2; ++s) {
+                g.samplers[s].texture = s ? tex : du;
+                g.samplers[s].address_u = g.samplers[s].address_v = 3;
+                g.samplers[s].mag_filter = g.samplers[s].min_filter = 1;
+            }
+            g.stages[1].bump_mat[0] = m00;
+            gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+            const bool drawn = gpu.Draw(g);
+            assert(drawn);
+            std::vector<uint32_t> px(W * H);
+            const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+            assert(read);
+            return px[16 * W + 16];
+        };
+        ExpectSample("ps_1_1 texbem reads BUMPENVMAT of its stage", bem(1.0f), kGreen, 0);
+        ExpectSample("ps_1_1 texbem, BUMPENVMAT 0", bem(0.0f), kRed, 0);
+        gpu.DestroyTexture2D(du);
+    }
+
+    // Fixed-function vertex stage, 2D set (u, v) = (0.1, 0.4), no texture matrix in play.
+    // PROJECTED alone divides by the last component the set has (v): (0.25, 1) = blue (before:
+    // not divided, red). COUNT1 does not apply D3DTS_TEXTURE0 (wined3d compute_texture_matrix;
+    // before: the _31 translation of 0.75 made it green).
+    auto px = TexgenQuad(gpu, rt, tex, 0.1f, 0.4f, [](macky::GpuDrawDesc& g) { g.texcoords[0].transform = 0x100u; });
+    ExpectSample("FF vertex, PROJECTED alone divides by v", px[16 * 32 + 16], kBlue, 0);
+    px = TexgenQuad(gpu, rt, tex, 0.1f, 0.4f, [](macky::GpuDrawDesc& g) {
+        g.texcoords[0].matrix[8] = 0.75f;
+        g.texcoords[0].transform = 1u;
+    });
+    ExpectSample("FF vertex, COUNT1 ignores the matrix", px[16 * 32 + 16], kRed, 0);
+    // COUNT2 | PROJECTED: w = the second output (v' = v + 0.5 = 0.9): (0.1 / 0.9, 1) = blue.
+    px = TexgenQuad(gpu, rt, tex, 0.1f, 0.4f, [](macky::GpuDrawDesc& g) {
+        g.texcoords[0].matrix[9] = 0.5f;
+        g.texcoords[0].transform = 2u | 0x100u;
+    });
+    ExpectSample("FF vertex, COUNT2 | PROJECTED divides by v'", px[16 * 32 + 16], kBlue, 0);
+
+    gpu.DestroyTexture2D(tex);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] projected texcoords: D3DTTFF_PROJECTED with vs_1_1 + ps_1_1 / FFP stage, ps_1_4 untouched, FF vertex COUNT0/1/2 on Metal OK.\n";
+}
+
 // ---- P1 on the backend: MRT + float targets, fog, user clip planes, occlusion / event queries.
 
 
@@ -4210,9 +4379,9 @@ struct St {
     uint32_t vs_mem = 0, decl_mem = 0, vs = 0, decl = 0, src = 0, dst = 0, consts = 0, vp = 0, ident = 0;
 };
 
-// vs_2_0: skinning with a bone palette in c[a0.x + 10..12] (a0 = BLENDINDICES.x), colour modulated
-// by c1, oT0 = c2. Bone 0 = x + 0.5, bone 1 (index 3) = scale 2, y - 0.5.
-std::vector<uint32_t> SkinVs() {
+// vs_2_0: skinning with a bone palette in c[a0.x + base..base + 2] (a0 = BLENDINDICES.x), colour
+// modulated by c1, oT0 = c2. Bone 0 = x + 0.5, bone 1 (index 3) = scale 2, y - 0.5.
+std::vector<uint32_t> SkinVs(uint32_t base = 10) {
     using namespace bc;
     constexpr uint32_t kRel = 0xB0000000u; // a0.x as the relative address token
     auto SrcR = [](uint32_t type, uint32_t num) { return Src(type, num) | 0x2000u; };
@@ -4221,9 +4390,9 @@ std::vector<uint32_t> SkinVs() {
             Ins(31, 2), 0x80000002u, Dst(kInput, 1),                                    // dcl_blendindices v1
             Ins(31, 2), 0x8000000Au, Dst(kInput, 2),                                    // dcl_color v2
             Ins(46, 2), Dst(3, 0, 0x1), Src(kInput, 1),                                 // mova a0.x, v1
-            Ins(9, 4), Dst(kTemp, 0, 0x1), Src(kInput, 0), SrcR(kConst, 10), kRel,      // dp4 r0.x, v0, c[a0.x + 10]
-            Ins(9, 4), Dst(kTemp, 0, 0x2), Src(kInput, 0), SrcR(kConst, 11), kRel,
-            Ins(9, 4), Dst(kTemp, 0, 0x4), Src(kInput, 0), SrcR(kConst, 12), kRel,
+            Ins(9, 4), Dst(kTemp, 0, 0x1), Src(kInput, 0), SrcR(kConst, base), kRel,    // dp4 r0.x, v0, c[a0.x + base]
+            Ins(9, 4), Dst(kTemp, 0, 0x2), Src(kInput, 0), SrcR(kConst, base + 1), kRel,
+            Ins(9, 4), Dst(kTemp, 0, 0x4), Src(kInput, 0), SrcR(kConst, base + 2), kRel,
             Ins(1, 2), Dst(kTemp, 0, 0x8), Src(kConst, 0, 0xFF),                        // mov r0.w, c0.w
             Ins(1, 2), Dst(4, 0), Src(kTemp, 0),                                        // mov oPos, r0
             Ins(5, 3), Dst(5, 0), Src(kInput, 2), Src(kConst, 1),                       // mul oD0, v2, c1
@@ -4234,24 +4403,24 @@ std::vector<uint32_t> SkinVs() {
 struct SrcV { float p[3]; uint8_t idx[4]; uint32_t color; };  // 20 bytes
 struct DstV { float x, y, z, rhw; uint32_t color; float u, v; }; // FVF 0x144, 28 bytes
 
-// Creates the shader, declaration, buffers and constants on `dev`.
-void Setup(Script& s, Env& env, uint32_t Env::* devp, const std::shared_ptr<St>& st) {
+// Creates the shader, declaration, buffers and constants on `dev`; the bone palette starts at c`base`.
+void Setup(Script& s, Env& env, uint32_t Env::* devp, const std::shared_ptr<St>& st, uint32_t base = 10) {
     auto dev = [&env, devp]() -> const uint32_t& { return env.*devp; };
-    s.Host([&env, st] {
-        const std::vector<uint32_t> tokens = SkinVs();
+    s.Host([&env, st, base] {
+        const std::vector<uint32_t> tokens = SkinVs(base);
         st->vs_mem = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
         env.e.WriteGuestBytes(st->vs_mem, tokens.data(), tokens.size() * 4u);
         // POSITION FLOAT3 @0, BLENDINDICES UBYTE4 @12, COLOR0 D3DCOLOR @16, D3DDECL_END.
         const uint8_t decl[4][8] = {{0, 0, 0, 0, 2, 0, 0, 0}, {0, 0, 12, 0, 5, 0, 2, 0}, {0, 0, 16, 0, 4, 0, 10, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}};
         st->decl_mem = env.e.GuestAlloc(sizeof(decl));
         env.e.WriteGuestBytes(st->decl_mem, decl, sizeof(decl));
-        std::vector<float> c(21 * 4, 0.0f);
+        std::vector<float> c(size_t{base + 11} * 4, 0.0f);
         auto set = [&c](uint32_t r, float x, float y, float z, float w) { c[r * 4] = x; c[r * 4 + 1] = y; c[r * 4 + 2] = z; c[r * 4 + 3] = w; };
         set(0, 0, 0, 0, 1);
         set(1, 0.5f, 1.0f, 0.25f, 1.0f);
         set(2, 0.125f, 0.75f, 0, 0);
-        set(10, 1, 0, 0, 0.5f); set(11, 0, 1, 0, 0); set(12, 0, 0, 1, 0);   // bone 0
-        set(13, 2, 0, 0, 0); set(14, 0, 2, 0, -0.5f); set(15, 0, 0, 2, 0);  // bone 1 (index 3)
+        set(base, 1, 0, 0, 0.5f); set(base + 1, 0, 1, 0, 0); set(base + 2, 0, 0, 1, 0);      // bone 0
+        set(base + 3, 2, 0, 0, 0); set(base + 4, 0, 2, 0, -0.5f); set(base + 5, 0, 0, 2, 0); // bone 1 (index 3)
         st->consts = env.e.GuestAlloc(static_cast<uint32_t>(c.size() * 4u));
         env.e.WriteGuestBytes(st->consts, c.data(), c.size() * 4u);
         const uint32_t vp[6] = {0u, 0u, 640u, 480u, FloatBits(0.0f), FloatBits(1.0f)};
@@ -4273,7 +4442,7 @@ void Setup(Script& s, Env& env, uint32_t Env::* devp, const std::shared_ptr<St>&
         env.e.WriteGuestBytes(p, v, sizeof(v));
     });
     s.ComOk(dev(), kSetViewport, [st] { return std::vector<uint32_t>{st->vp}; });
-    s.ComOk(dev(), kSetVertexShaderConstantF, [st] { return std::vector<uint32_t>{0u, st->consts, 21u}; });
+    s.ComOk(dev(), kSetVertexShaderConstantF, [st, base] { return std::vector<uint32_t>{0u, st->consts, base + 11u}; });
     s.ComOk(dev(), kSetVertexDeclaration, [st] { return std::vector<uint32_t>{st->decl}; });
     s.ComOk(dev(), kSetVertexShader, [st] { return std::vector<uint32_t>{st->vs}; });
     s.ComOk(dev(), kSetStreamSource, [st] { return std::vector<uint32_t>{0u, st->src, 0u, 20u}; });
@@ -4448,6 +4617,85 @@ void Script_(Script& s, Env& env, bool gpu_ok) {
     s.Host([] { std::cout << "[test_d3d9_bridge] ProcessVertices with a vertex shader (skinning via a0, oD0, oT0, GPU differential), FFP tween normal, UBYTE4N blend indices OK.\n"; });
 }
 
+// ---- Software vertex processing: 8192 vertex shader float constants (Sims 2 family portraits).
+// Sims2EP9.exe (MIXED device) reads D3DCAPS9 under SetSoftwareVertexProcessing(TRUE) and FALSE
+// (0x6b2b21..0x6b2bd1) and validates each "preprocess vertex program" (the ProcessVertices
+// skinning) against the software MaxVertexShaderConst (0xf38750, "too many float vertex program
+// constants bound"). With 256 reported there, Sims whose bone palette needs more registers fell
+// back to the unskinned bind pose (red Sims in a T pose in some family thumbnails). Native d3d9 /
+// DXVK: 8192 registers on a device that can do software vertex processing, 256 otherwise.
+void SwvpScript(Script& s, Env& env) {
+    constexpr uint32_t kDevGetDeviceCaps = 7, kDevSetSoftwareVp = 77;
+    static uint32_t hw = 0, vecs = 0;
+    auto caps_vs_const = [&s, &env](const uint32_t& dev, uint32_t want, const char* what) {
+        s.ComOk(dev, kDevGetDeviceCaps, [&env] { return std::vector<uint32_t>{env.caps}; });
+        s.Host([&env, want, what] {
+            const uint32_t got = env.U32(env.caps + 200u); // MaxVertexShaderConst
+            if (got != want) std::cerr << "[test_d3d9_bridge] " << what << ": MaxVertexShaderConst " << got << ", expected " << want << "\n";
+            assert(got == want);
+        });
+    };
+    s.Host([&env] {
+        vecs = env.e.GuestAlloc(4u * 16u);
+        const float v[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        env.e.WriteGuestBytes(vecs, v, sizeof(v));
+    });
+    // (a) caps follow the current mode on a device created with SOFTWARE_VERTEXPROCESSING.
+    s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+    caps_vs_const(env.dev, 8192u, "software vertex processing");
+    s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{0u}; });
+    caps_vs_const(env.dev, 256u, "hardware vertex processing on a software-capable device");
+    s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+
+    // (b) c8190..c8191 round-trip; c8192 is past the file; a register never set reads 0.
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{8190u, vecs, 2u}; });
+    s.Com(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{8192u, vecs, 1u}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.ComOk(env.dev, kGetVertexShaderConstantF, [&env] { return std::vector<uint32_t>{8189u, env.out, 3u}; });
+    s.Host([&env] {
+        for (uint32_t k = 0; k < 4; ++k) assert(env.OutF(k) == 0.0f);
+        for (uint32_t k = 0; k < 8; ++k) assert(env.OutF(4 + k) == static_cast<float>(k + 1));
+    });
+
+    // (c) a recorded state block keeps a register past c255 and puts it back on Apply.
+    s.ComOk(env.dev, kBeginStateBlock, {});
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{700u, vecs + 16u, 1u}; });
+    s.ComOk(env.dev, kEndStateBlock, [&env] { return std::vector<uint32_t>{env.out + 60u}; });
+    s.Host([&env] { hw = env.U32(env.out + 60u); assert(hw); }); // the block (hw reused below for the device)
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{700u, vecs, 1u}; });
+    s.ComOk(hw, kSbApply, {});
+    s.ComOk(env.dev, kGetVertexShaderConstantF, [&env] { return std::vector<uint32_t>{700u, env.out, 1u}; });
+    s.Host([&env] { assert(env.OutF(0) == 5.0f && env.OutF(3) == 8.0f); });
+
+    // (d) ProcessVertices skinning with the bone palette at c[a0.x + 600]: the preprocess shader
+    // reads past c255 like the portraits' skinning once the game sees 8192 registers.
+    auto st = std::make_shared<St>();
+    Setup(s, env, &Env::dev, st, 600u);
+    s.ComOk(env.dev, kDevProcessVertices, [st] { return std::vector<uint32_t>{0u, 0u, 3u, st->dst, 0u, 0u}; });
+    s.ComOk(st->dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        DstV o[3];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        CheckSkinned(o, "ProcessVertices + bone palette at c600 (software vertex processing)");
+    });
+    s.ComOk(st->dst, kBufUnlock, {});
+
+    // (e) a HARDWARE_VERTEXPROCESSING device keeps 256 registers, whatever the switch says.
+    s.Host([&env] {
+        const uint32_t p[14] = {64u, 64u, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x40u, env.pp, env.out}; });
+    s.Host([&env] { hw = env.U32(env.out); assert(hw); });
+    caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device");
+    s.ComOk(hw, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+    caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device with the switch on");
+    s.ComOk(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{255u, vecs, 1u}; });
+    s.Com(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{256u, vecs, 1u}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Host([] { std::cout << "[test_d3d9_bridge] software vertex processing: 8192 VS float constants (caps per mode, state block, ProcessVertices palette at c600), 256 on a HW device OK.\n"; });
+}
+
 } // namespace pvvs
 
 // ---- FMT-01: a 4x back buffer (D3DPRESENT_PARAMETERS.MultiSampleType) with its 4x auto
@@ -4504,6 +4752,231 @@ void BuildMsaaGpuScript(Script& s, Env& env) {
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
+// ---- Texture formats through the guest vtables on Metal (sims2-mac, Riverblossom Hills: objects
+// with a white / black / bright blue look). Per D3DFORMAT the bridge offers in CheckDeviceFormat:
+// CreateTexture -> LockRect -> raw D3D9 bytes -> fixed-function SELECTARG1(TEXTURE) for colour
+// and alpha -> GetRenderTargetData of an A8R8G8B8 target. Expected texels are written by hand
+// from the D3DFORMAT layouts (MSDN "D3DFORMAT", DXT block formats) and checked against
+// softraster::DecodeTexture (the reference rasterizer) too.
+// Then two cases of a stage whose texture is not 2D: a cube map on a fixed-function stage
+// (FFP-01: 3-component texcoords and D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR) and a volume, which
+// reads white (not the 2D texture the previous draw had on that stage).
+namespace texfmt {
+constexpr uint32_t kFourCcDxt1 = 0x31545844u, kFourCcDxt3 = 0x33545844u, kFourCcDxt5 = 0x35545844u;
+constexpr uint32_t kCreateVolumeTexture = 24;
+constexpr uint32_t W = 64, H = 64;
+
+struct Case {
+    const char* name;
+    uint32_t fmt;
+    std::vector<uint8_t> block; // one texel (or one 4x4 block) repeated over the 4x4 texture
+    uint32_t want;              // ARGB the stage outputs
+};
+
+std::vector<Case> Cases() {
+    return {
+        {"A8R8G8B8", 21, {0x20, 0x40, 0xFF, 0x80}, 0x80FF4020u},
+        {"X8R8G8B8", 22, {0x20, 0x40, 0xFF, 0x00}, 0xFFFF4020u},
+        {"R8G8B8", 20, {0x20, 0x40, 0xFF}, 0xFFFF4020u},                // bytes B, G, R
+        {"R5G6B5", 23, {0x0A, 0xF8}, 0xFFFF0052u},                      // 0xF80A: R 31, G 0, B 10
+        {"X1R5G5B5", 24, {0x1F, 0x00}, 0xFF0000FFu},                    // blue, X bit 0 -> alpha 1
+        {"A1R5G5B5", 25, {0x00, 0x7C}, 0x00FF0000u},                    // red, A bit 0
+        {"A4R4G4B4", 26, {0x40, 0x8F}, 0x88FF4400u},
+        {"A8", 28, {0x80}, 0x80000000u},                                // D3D9: rgb 0
+        {"L8", 50, {0x40}, 0xFF404040u},
+        {"A8L8", 51, {0x40, 0x80}, 0x80404040u},
+        // DXT1, 4-colour block (c0 0xF800 red > c1 0x001F blue), indices 0: red.
+        {"DXT1", kFourCcDxt1, {0x00, 0xF8, 0x1F, 0x00, 0, 0, 0, 0}, 0xFFFF0000u},
+        // DXT1 with 1-bit alpha: c0 <= c1 selects the 3-colour block, index 3 = transparent black.
+        {"DXT1a", kFourCcDxt1, {0x1F, 0x00, 0x00, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF}, 0x00000000u},
+        {"DXT3", kFourCcDxt3, {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0}, 0x88FF0000u},
+        {"DXT5", kFourCcDxt5, {0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0}, 0x80FF0000u},
+    };
+}
+
+// Bytes of a 4x4 texture made of `c.block` (pitch = what LockRect returns).
+void FillTexture(Env& env, const Case& c, uint32_t pitch, uint32_t bits) {
+    const bool dxt = c.fmt == kFourCcDxt1 || c.fmt == kFourCcDxt3 || c.fmt == kFourCcDxt5;
+    const uint32_t rows = dxt ? 1u : 4u, per_row = dxt ? 1u : 4u;
+    for (uint32_t y = 0; y < rows; ++y)
+        for (uint32_t x = 0; x < per_row; ++x)
+            env.e.WriteGuestBytes(bits + y * pitch + x * static_cast<uint32_t>(c.block.size()), c.block.data(), c.block.size());
+}
+
+std::vector<uint8_t> RawTexture(const Case& c) {
+    const bool dxt = c.fmt == kFourCcDxt1 || c.fmt == kFourCcDxt3 || c.fmt == kFourCcDxt5;
+    std::vector<uint8_t> raw;
+    for (uint32_t i = 0; i < (dxt ? 1u : 16u); ++i) raw.insert(raw.end(), c.block.begin(), c.block.end());
+    return raw;
+}
+
+struct Q { float x, y, z, rhw, u, v, w; }; // XYZRHW | TEX1 | TEXCOORDSIZE3(0), stride 28
+
+// Quad over pixels [x, x + 8) x [y, y + 8) with one 3-component texcoord on every corner (2D
+// textures read its .xy: (0.5, 0.5) is a texel centre of the 4x4 textures).
+void WriteQuad(Env& env, uint32_t va, float x, float y, float u, float v, float w) {
+    const float l = x - 0.5f, t = y - 0.5f, r = x + 7.5f, b = y + 7.5f;
+    const Q q[6] = {{l, t, 0.5f, 1, u, v, w}, {r, t, 0.5f, 1, u, v, w}, {l, b, 0.5f, 1, u, v, w},
+                    {r, t, 0.5f, 1, u, v, w}, {r, b, 0.5f, 1, u, v, w}, {l, b, 0.5f, 1, u, v, w}};
+    env.e.WriteGuestBytes(va, q, sizeof(q));
+}
+
+// Untransformed XYZ | NORMAL quad (identity WORLD / VIEW / PROJECTION: x, y are clip space).
+struct N { float x, y, z, nx, ny, nz; };
+void WriteNormalQuad(Env& env, uint32_t va, float px, float py, float nx, float ny, float nz) {
+    // Pixels [px, px + 8) x [py, py + 8) of the 64 x 64 viewport in clip space.
+    auto cx = [](float p) { return p / 32.0f - 1.0f; };
+    auto cy = [](float p) { return 1.0f - p / 32.0f; };
+    const float l = cx(px), r = cx(px + 8.0f), t = cy(py), b = cy(py + 8.0f);
+    const N q[6] = {{l, t, 0.5f, nx, ny, nz}, {r, t, 0.5f, nx, ny, nz}, {l, b, 0.5f, nx, ny, nz},
+                    {r, t, 0.5f, nx, ny, nz}, {r, b, 0.5f, nx, ny, nz}, {l, b, 0.5f, nx, ny, nz}};
+    env.e.WriteGuestBytes(va, q, sizeof(q));
+}
+
+bool NearArgb(uint32_t got, uint32_t want, int tol) {
+    for (int sh = 0; sh < 32; sh += 8)
+        if (std::abs(static_cast<int>((got >> sh) & 0xFFu) - static_cast<int>((want >> sh) & 0xFFu)) > tol) return false;
+    return true;
+}
+} // namespace texfmt
+
+void BuildTextureFormatGpuScript(Script& s, Env& env) {
+    using namespace texfmt;
+    static const std::vector<Case> cases = Cases();
+    static uint32_t dev = 0, rt = 0, sys = 0, quads = 0, nquads = 0, red2d = 0, vol = 0, cube = 0;
+    static std::vector<uint32_t> texs(cases.size(), 0u);
+    static std::vector<uint32_t> px(W * H, 0u);
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(static_cast<uint32_t>(64u * 6u * sizeof(Q)));
+        nquads = env.e.GuestAlloc(static_cast<uint32_t>(8u * 6u * sizeof(N)));
+        assert(quads && nquads);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { rt = env.U32(env.out); assert(rt); });
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+
+    // One 4x4, 1-level MANAGED texture per format, written with LockRect.
+    for (size_t i = 0; i < cases.size(); ++i) {
+        s.ComOk(dev, kCreateTexture, [&env, i] { return std::vector<uint32_t>{4u, 4u, 1u, 0u, cases[i].fmt, 1u, env.out, 0u}; });
+        s.Host([&env, i] { texs[i] = env.U32(env.out); assert(texs[i]); });
+        s.ComOk(texs[i], kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+        s.Host([&env, i] {
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            assert(bits && pitch);
+            FillTexture(env, cases[i], pitch, bits);
+        });
+        s.ComOk(texs[i], kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+    }
+    // A red 2D texture, a volume texture and a cube map with one colour per face.
+    s.ComOk(dev, kCreateTexture, [&env] { return std::vector<uint32_t>{4u, 4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { red2d = env.U32(env.out); assert(red2d); });
+    FillLevel(s, env, red2d, {0u}, 4u, 4u, 0xFFFF0000u);
+    s.ComOk(dev, kCreateVolumeTexture, [&env] { return std::vector<uint32_t>{2u, 2u, 2u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { vol = env.U32(env.out); assert(vol); });
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    s.Host([&env] { cube = env.U32(env.out); assert(cube); });
+    static const uint32_t face_colors[6] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFF00u, 0xFFFF00FFu, 0xFF00FFFFu};
+    for (uint32_t f = 0; f < 6; ++f) FillLevel(s, env, cube, {f, 0u}, 4u, 4u, face_colors[f]);
+
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF123456u, FloatBits(1.0f), 0u}; });
+    for (const auto& rs : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}})
+        s.ComOk(dev, kSetRenderState, [rs] { return std::vector<uint32_t>{rs.first, rs.second}; });
+    // Stage 0: colour and alpha = TEXTURE; stage 1 off. POINT filtering, CLAMP.
+    for (const auto& ts : {std::array<uint32_t, 3>{0u, 1u, 2u}, {0u, 2u, 2u}, {0u, 4u, 2u}, {0u, 5u, 2u}, {1u, 1u, 1u}})
+        s.ComOk(dev, kSetTextureStageState, [ts] { return std::vector<uint32_t>{ts[0], ts[1], ts[2]}; });
+    for (const auto& sm : {std::pair<uint32_t, uint32_t>{5u, 1u}, {6u, 1u}, {7u, 0u}, {1u, 3u}, {2u, 3u}})
+        s.ComOk(dev, kSetSamplerState, [sm] { return std::vector<uint32_t>{0u, sm.first, sm.second}; });
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x004u | 0x100u | 0x10000u}; }); // XYZRHW | TEX1 | TEXCOORDSIZE3(0)
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const float x = static_cast<float>((i % 8) * 8), y = static_cast<float>((i / 8) * 8);
+        s.Host([&env, i, x, y] { WriteQuad(env, quads + static_cast<uint32_t>(i * 6u * sizeof(Q)), x, y, 0.5f, 0.5f, 0.0f); });
+        s.ComOk(dev, kSetTexture, [i] { return std::vector<uint32_t>{0u, texs[i]}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [i] { return std::vector<uint32_t>{4u, 2u, quads + static_cast<uint32_t>(i * 6u * sizeof(Q)), static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    // Row 3: red 2D on stage 0, then the volume on stage 0 (only SetTexture between the draws):
+    // white, not red. Then the cube map with texcoord directions +X, -Y, -Z.
+    const uint32_t row3 = 24u;
+    struct Dir { float x, u, v, w; };
+    static const Dir dirs[4] = {{0, 0.5f, 0.5f, 0}, {8, 0.5f, 0.5f, 0}, {16, 1, 0, 0}, {24, 0, -1, 0}};
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t va_off = (32u + k) * 6u * static_cast<uint32_t>(sizeof(Q));
+        s.Host([&env, k, va_off, row3] { WriteQuad(env, quads + va_off, dirs[k].x, static_cast<float>(row3), dirs[k].u, dirs[k].v, dirs[k].w); });
+        s.ComOk(dev, kSetTexture, [k] { return std::vector<uint32_t>{0u, k == 0 ? red2d : k == 1 ? vol : cube}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, quads + va_off, static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    {
+        const uint32_t va_off = 36u * 6u * static_cast<uint32_t>(sizeof(Q));
+        s.Host([&env, va_off, row3] { WriteQuad(env, quads + va_off, 32.0f, static_cast<float>(row3), 0.0f, 0.0f, -1.0f); });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, quads + va_off, static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    // Row 4: D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR (0x30000) into the cube, untransformed XYZ |
+    // NORMAL with identity matrices and D3DRS_LOCALVIEWER (142) FALSE. Eye ray (0, 0, 1): normal
+    // (0, 0, -1) reflects to -Z, normal (1, 0, 0) leaves it +Z, normal (0.7071, 0, -0.7071) turns it to +X.
+    s.ComOk(dev, kSetRenderState, [] { return std::vector<uint32_t>{142u, 0u}; });
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x002u | 0x010u}; });
+    s.ComOk(dev, kSetTextureStageState, [] { return std::vector<uint32_t>{0u, 11u, 0x30000u}; });
+    struct Nq { float x, nx, ny, nz; };
+    static const Nq nq[3] = {{0, 0, 0, -1}, {8, 1, 0, 0}, {16, 0.70710678f, 0, -0.70710678f}};
+    for (uint32_t k = 0; k < 3; ++k) {
+        const uint32_t va_off = k * 6u * static_cast<uint32_t>(sizeof(N));
+        s.Host([&env, k, va_off] { WriteNormalQuad(env, nquads + va_off, nq[k].x, 32.0f, nq[k].nx, nq[k].ny, nq[k].nz); });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, nquads + va_off, static_cast<uint32_t>(sizeof(N))}; });
+    }
+    s.ComOk(dev, kSetTextureStageState, [] { return std::vector<uint32_t>{0u, 11u, 0u}; });
+    s.ComOk(dev, kEndScene, {});
+
+    s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        assert(bits && pitch >= W * 4u);
+        for (uint32_t y = 0; y < H; ++y) env.e.ReadGuestBytes(bits + y * pitch, &px[y * W], W * 4u);
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] {
+        auto at = [](uint32_t x, uint32_t y) { return px[y * W + x]; };
+        bool ok = true;
+        auto expect = [&ok](const char* what, uint32_t got, uint32_t want, int tol) {
+            const bool good = NearArgb(got, want, tol);
+            std::cout << "[test_d3d9_bridge] texfmt " << what << ": 0x" << std::hex << got << " want 0x" << want << std::dec
+                      << (good ? "" : "  <-- MISMATCH") << "\n";
+            ok &= good;
+        };
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const uint32_t x = static_cast<uint32_t>((i % 8) * 8 + 4), y = static_cast<uint32_t>((i / 8) * 8 + 4);
+            expect(cases[i].name, at(x, y), cases[i].want, 2);
+            // The reference rasterizer's decoder agrees with the hand-written texel.
+            std::vector<uint8_t> raw = RawTexture(cases[i]);
+            std::vector<uint32_t> dec;
+            const macky::softraster::Texture st{4u, 4u, cases[i].fmt, raw.data(), static_cast<uint32_t>(raw.size())};
+            assert(macky::softraster::DecodeTexture(st, dec) && dec.size() == 16u);
+            if (!NearArgb(dec[5], cases[i].want, 2)) {
+                std::cerr << "[test_d3d9_bridge] texfmt " << cases[i].name << ": DecodeTexture 0x" << std::hex << dec[5] << std::dec << "\n";
+                ok = false;
+            }
+        }
+        expect("2D before volume (red)", at(4, 28), 0xFFFF0000u, 0);
+        expect("volume on a FF stage (white, not the previous red)", at(12, 28), 0xFFFFFFFFu, 0);
+        expect("FF cube +X", at(20, 28), face_colors[0], 0);
+        expect("FF cube -Y", at(28, 28), face_colors[3], 0);
+        expect("FF cube -Z", at(36, 28), face_colors[5], 0);
+        expect("FF cube reflection -> -Z", at(4, 36), face_colors[5], 0);
+        expect("FF cube reflection -> +Z", at(12, 36), face_colors[4], 0);
+        expect("FF cube reflection -> +X", at(20, 36), face_colors[0], 0);
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] texfmt: " << cases.size() << " texture formats, FF cube maps and a volume stage on Metal OK.\n";
+    });
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+}
+
 int main(int argc, char** argv) {
     // Reference rasterizer for the state tests (no Metal device needed); the GPU checks run only
     // when a Metal device and the metallib are there.
@@ -4524,6 +4997,7 @@ int main(int argc, char** argv) {
             TestPresentToLayer(gpu);
             TestBackendLightingAndPoints(gpu);
             TestBackendTexgenAndTextureTransform(gpu);
+            TestBackendProjectedTexcoords(gpu);
             TestBackendMrtAndFloatTargets(gpu);
             TestBackendFog(gpu);
             TestBackendClipPlanes(gpu);
@@ -4562,6 +5036,8 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildCopyGpuScript(script, env);
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
+    if (gpu_ok) BuildTextureFormatGpuScript(script, env);
+    pvvs::SwvpScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

@@ -480,8 +480,9 @@ struct Golden {
     uint64_t hash;
 };
 
-// Generated with MACKY_SHADER_GOLDEN_PRINT=1 (kTranslatorVersion 7; the pre-IR translator's version 6 hashes
-// were regenerated when the point size / sprite misc and the UDEC3 / DEC3N inputs changed the MSL).
+// Generated with MACKY_SHADER_GOLDEN_PRINT=1 (kTranslatorVersion 8; the pre-IR translator's version 6 hashes
+// were regenerated when the point size / sprite misc and the UDEC3 / DEC3N inputs changed the MSL, and the
+// ps_1_1..1_3 ones when `tex tN` started honouring D3DTTFF_PROJECTED).
 const Golden kGolden[] = {
     {"vs11_full", 0x14867b7363d2bacdull},
     {"vs11_min", 0xb85df2cf8624932aull},
@@ -490,12 +491,12 @@ const Golden kGolden[] = {
     {"vs2x_pred", 0x6e9aefcb11e58c36ull},
     {"vs30_io", 0xfccfaef66c4d354full},
     {"vs30_noinput", 0xe22b481a88901df4ull},
-    {"ps11_mods", 0x6f107205c9f33502ull},
-    {"ps12_bem", 0xa946629df08bb05eull},
-    {"ps13_m3x2", 0x0177825b341d1cf3ull},
-    {"ps13_m3x3", 0x748e1ce9faae5ab0ull},
-    {"ps13_m3x3_misc", 0x30c409d112d6631aull},
-    {"ps13_m3x3_plain", 0xf916ff1abc59a763ull},
+    {"ps11_mods", 0x45f4e22c35024e81ull},
+    {"ps12_bem", 0xbab88297e93bb18bull},
+    {"ps13_m3x2", 0x5e71574f94bb78ddull},
+    {"ps13_m3x3", 0x48d65da8d5c35e65ull},
+    {"ps13_m3x3_misc", 0xd1cb9ab31b8467ccull},
+    {"ps13_m3x3_plain", 0xa0e7d88e78ccc3c2ull},
     {"ps14_phase", 0x716e048d030ffc3cull},
     {"ps20_full", 0xb938ff8bc411fa5dull},
     {"ps20_empty", 0xb70be9881ce6f6e6ull},

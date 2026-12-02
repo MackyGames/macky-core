@@ -370,17 +370,25 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
                 dims = 3u;
             }
             const uint count = g.cfg.y & 0xFFu;
-            if (count != 0u) {
+            const bool projected = (g.cfg.y & 0x100u) != 0u;
+            if (count >= 2u && count <= 4u) {
                 // D3D9 pads an n-component input with 1 then 0 before the matrix (a 2D set is
-                // (u, v, 1, 0): _31 / _32 translate it), and with D3DTTFF_PROJECTED divides by
-                // output component COUNT-1 per pixel: it goes to w.
+                // (u, v, 1, 0): _31 / _32 translate it); output components past COUNT are 0, and
+                // with D3DTTFF_PROJECTED the pixel stage divides by component COUNT-1: it goes to w.
                 float4 v = c;
                 if (dims == 1u) v = float4(c.x, 1.0f, 0.0f, 0.0f);
                 else if (dims == 2u) v = float4(c.xy, 1.0f, 0.0f);
                 else if (dims == 3u) v = float4(c.xyz, 1.0f);
                 float4 r = g.m * v;
-                if ((g.cfg.y & 0x100u) != 0u) r.w = r[min(count, 4u) - 1u];
+                if (count < 4u) r.w = 0.0f;
+                if (count < 3u) r.z = 0.0f;
+                if (projected) r.w = r[count - 1u];
                 c = r;
+            } else if (projected) {
+                // COUNT 0 / 1 (or out of range): no matrix; PROJECTED divides by the last component
+                // the set (or the texgen) provides. Windows, as Wine's visual.c
+                // test_texture_transform_flags checks and wined3d compute_texture_matrix models.
+                c.w = c[dims - 1u];
             }
         }
         outs[t] = c;
@@ -423,7 +431,7 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
 struct FFStage {
     uint4 color;  // op, arg1, arg2, arg0
     uint4 alpha;  // op, arg1, arg2, arg0
-    uint4 misc;   // result_arg, has_texture, D3DTTFF_PROJECTED (divide by w), D3DTSS_CONSTANT (D3DCOLOR ARGB)
+    uint4 misc;   // result_arg, texture (0 none, 1 2D, 2 cube), D3DTTFF_PROJECTED (divide by w), D3DTSS_CONSTANT (D3DCOLOR ARGB)
     float4 bump;  // D3DTSS_BUMPENVMAT00, 01, 10, 11
     float4 bump_l; // D3DTSS_BUMPENVLSCALE, BUMPENVLOFFSET, -, -
 };
@@ -538,6 +546,8 @@ static float4 ff_fragment_impl(
     constant FFFragmentUniforms& u,
     texture2d<float> t0, texture2d<float> t1, texture2d<float> t2, texture2d<float> t3,
     texture2d<float> t4, texture2d<float> t5, texture2d<float> t6, texture2d<float> t7,
+    texturecube<float> c0, texturecube<float> c1, texturecube<float> c2, texturecube<float> c3,
+    texturecube<float> c4, texturecube<float> c5, texturecube<float> c6, texturecube<float> c7,
     sampler s0, sampler s1, sampler s2, sampler s3, sampler s4, sampler s5, sampler s6, sampler s7) {
     const float4 diffuse = in.color0, specular = in.color1;
     float4 current = diffuse, temp = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -549,13 +559,31 @@ static float4 ff_fragment_impl(
     for (uint stage = 0; stage < stage_count; ++stage) {
         const FFStage st = u.stages[stage];
         float4 tex = float4(1.0f);
-        if (st.misc.y != 0) {
+        if (st.misc.y == 2u) {
+            // FFP-01: cube map on a fixed-function stage, addressed by the texcoord's xyz (the
+            // reflection / normal / position texgen, or a 3-component set). D3D9 does not
+            // project cube lookups; the bump offset of the previous stage does not apply.
+            const float3 dir = (u.misc.y != 0u) ? float3(point_coord, 1.0f) : ff_texcoord(in, stage).xyz;
+            switch (stage) {
+                case 0: tex = c0.sample(s0, dir); break;
+                case 1: tex = c1.sample(s1, dir); break;
+                case 2: tex = c2.sample(s2, dir); break;
+                case 3: tex = c3.sample(s3, dir); break;
+                case 4: tex = c4.sample(s4, dir); break;
+                case 5: tex = c5.sample(s5, dir); break;
+                case 6: tex = c6.sample(s6, dir); break;
+                default: tex = c7.sample(s7, dir); break;
+            }
+            if (prev_op == 23u) tex.rgb *= bump_lum;
+            if (prev_op == 17u) current = saturate(current * tex);
+        } else if (st.misc.y != 0) {
             float2 uv;
             if (u.misc.y != 0u) {
                 uv = point_coord; // D3DRS_POINTSPRITEENABLE: every stage
             } else {
                 const float4 tc = ff_texcoord(in, stage);
-                uv = st.misc.z != 0u ? tc.xy / tc.w : tc.xy; // D3DTTFF_PROJECTED
+                // D3DTTFF_PROJECTED: divided by w (w = 0 samples (0, 0), as Windows does).
+                uv = st.misc.z != 0u ? (tc.w != 0.0f ? tc.xy / tc.w : float2(0.0f)) : tc.xy;
             }
             // D3DTOP_BUMPENVMAP on the previous stage: u' = u + M00 du + M10 dv, v' = v + M01 du + M11 dv.
             if (prev_op == 22u || prev_op == 23u) uv += bump_offset;
@@ -615,15 +643,19 @@ static float4 ff_fragment_impl(
     texture2d<float> t2 [[texture(2)]], texture2d<float> t3 [[texture(3)]], \
     texture2d<float> t4 [[texture(4)]], texture2d<float> t5 [[texture(5)]], \
     texture2d<float> t6 [[texture(6)]], texture2d<float> t7 [[texture(7)]], \
+    texturecube<float> c0 [[texture(8)]], texturecube<float> c1 [[texture(9)]], \
+    texturecube<float> c2 [[texture(10)]], texturecube<float> c3 [[texture(11)]], \
+    texturecube<float> c4 [[texture(12)]], texturecube<float> c5 [[texture(13)]], \
+    texturecube<float> c6 [[texture(14)]], texturecube<float> c7 [[texture(15)]], \
     sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]], sampler s2 [[sampler(2)]], sampler s3 [[sampler(3)]], \
     sampler s4 [[sampler(4)]], sampler s5 [[sampler(5)]], sampler s6 [[sampler(6)]], sampler s7 [[sampler(7)]]
 
 fragment float4 ff_fragment(FFVaryings in [[stage_in]], FF_FRAGMENT_PARAMS) {
-    return ff_fragment_impl(in, point_coord, u, t0, t1, t2, t3, t4, t5, t6, t7, s0, s1, s2, s3, s4, s5, s6, s7);
+    return ff_fragment_impl(in, point_coord, u, t0, t1, t2, t3, t4, t5, t6, t7, c0, c1, c2, c3, c4, c5, c6, c7, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
 fragment float4 ff_fragment_flat(FFVaryingsFlat in [[stage_in]], FF_FRAGMENT_PARAMS) {
-    return ff_fragment_impl(in, point_coord, u, t0, t1, t2, t3, t4, t5, t6, t7, s0, s1, s2, s3, s4, s5, s6, s7);
+    return ff_fragment_impl(in, point_coord, u, t0, t1, t2, t3, t4, t5, t6, t7, c0, c1, c2, c3, c4, c5, c6, c7, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
 // ---- D3D9 Clear (scissored full-screen triangle; colour and/or depth) ------------------

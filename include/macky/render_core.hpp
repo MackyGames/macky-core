@@ -178,7 +178,10 @@ struct GpuTextureStage : GpuSamplerState {
     uint32_t alpha_op = 1, alpha_arg1 = 2, alpha_arg2 = 1, alpha_arg0 = 1;
     uint32_t result_arg = 1;
     uint32_t constant = 0;        // D3DTSS_CONSTANT (D3DCOLOR ARGB): what D3DTA_CONSTANT reads
-    uint64_t texture = 0;         // 0 = no texture (samples as white); 2D only (fixed function)
+    uint64_t texture = 0;         // 0 = no texture (samples as white)
+    // Tex2D or Cube (FFP-01: a cube map on a fixed-function stage samples with the stage's
+    // texcoord .xyz, e.g. D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR). Volume stages read white.
+    GpuTextureType texture_type = GpuTextureType::Tex2D;
     // D3DTSS_BUMPENVMAT00, 01, 10, 11 and BUMPENVLSCALE / LOFFSET (floats as the game set them):
     // read when this stage is D3DTOP_BUMPENVMAP / BUMPENVMAPLUMINANCE.
     float bump_mat[4] = {0, 0, 0, 0};
