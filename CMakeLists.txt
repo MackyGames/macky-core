@@ -106,12 +106,14 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_win32_wnd.cpp
     src/x86_recomp/x86_shims_kernel_misc.cpp
     src/x86_recomp/x86_shims_winmm_mmio.cpp
+    src/x86_recomp/x86_shims_crt_printf.cpp
     src/x86_recomp/x86_shims_dxdiag.cpp
     src/steam_bridge/steam_bridge.cpp
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
     src/dev_console/dev_console_panel.mm
     src/locale/locale.cpp
+    src/game_sources/game_sources.cpp
     src/locale/locale.mm
     src/diag_export/diag_export.cpp
     src/diag_export/diag_export.mm
@@ -615,6 +617,13 @@ add_test(NAME diag_export COMMAND test_diag_export)
 # Opt-in shared cache + signed seeds (include/macky/shared_cache.hpp, seed_update.hpp, ed25519.hpp).
 add_executable(macky_semilla tools/semilla.cpp)
 target_link_libraries(macky_semilla PRIVATE macky_core)
+# Sources of the user's copy (Steam libraries, bottles, discs, exe protection) + msvcrt printf of the x86 shims.
+add_executable(test_game_sources tests/test_game_sources.cpp)
+target_link_libraries(test_game_sources PRIVATE macky_core)
+target_include_directories(test_game_sources PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(test_game_sources PRIVATE -UNDEBUG)
+add_test(NAME game_sources COMMAND test_game_sources)
+
 add_executable(test_ed25519 tests/test_ed25519.cpp)
 target_link_libraries(test_ed25519 PRIVATE macky_core)
 target_compile_options(test_ed25519 PRIVATE -UNDEBUG)

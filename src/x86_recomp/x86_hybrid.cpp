@@ -6,6 +6,7 @@
 #include "x86_shims_win32_wnd.hpp"
 #include "x86_shims_kernel_misc.hpp"
 #include "x86_shims_winmm_mmio.hpp"
+#include "x86_shims_crt_printf.hpp"
 #include "x86_shims_dxdiag.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
@@ -1151,6 +1152,7 @@ void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterFileMutationShims(); // real RemoveDirectory{A,W}: replaces the misc stub above
     RegisterSehShims(); // RaiseException / RtlUnwind: replaces the chain-cutting RtlUnwind above
     RegisterMmioShims(*this);
+    RegisterCrtPrintfShims(*this); // msvcrt sprintf family (SteamStub loader of Sims 2 Legacy)
     RegisterDxDiagShims(*this);
     RegisterDirectXShims();
     RegisterSyncShims(*this);
