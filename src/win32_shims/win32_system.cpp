@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -449,9 +450,14 @@ void FlushHkcuLocked(RegistryStore& store) {
     }
 }
 
-void MarkHkcuDirty(RegistryStore& store, const std::string& key_path) {
+// A guest write to HKCU is written through at once: the game may never close the key, quit
+// through ExitProcess, or crash (SIGBUS) before any later flush point.
+void MarkHkcuDirty(RegistryStore& store, const std::string& key_path, const char* value_name = nullptr) {
     if (!store.hkcu_path.empty() && IsHkcuPath(key_path)) {
         store.hkcu_dirty = true;
+        std::fprintf(stderr, "[registry] HKCU write %s%s%s\n", key_path.c_str(), value_name ? "\\" : "",
+                     value_name ? value_name : "");
+        FlushHkcuLocked(store);
     }
 }
 } // namespace
@@ -670,7 +676,7 @@ LSTATUS RegSetValueExA(
         val.data.assign(lpData, lpData + cbData);
     }
     key_it->second.values[val_name] = std::move(val);
-    MarkHkcuDirty(store, key_path);
+    MarkHkcuDirty(store, key_path, val_name.c_str());
     return static_cast<LSTATUS>(ERROR_SUCCESS);
 }
 

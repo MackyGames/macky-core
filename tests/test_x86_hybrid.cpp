@@ -1811,6 +1811,67 @@ void TestD3d9QueryInterface() {
 }
 } // namespace
 
+/**
+ * The game's HKCU write (0x109ff40): RegCreateKeyExA(HKCU, "Software\\EA Games\\The Sims 2\\Opts") +
+ * RegSetValueExA(REG_SZ) and then RegCloseKey, or never a close at all. Driven through the guest
+ * imports. The file must exist right after the write (write-through), also without RegCloseKey,
+ * and a new process state must read the value back. RegFlushKey must be a known import.
+ */
+void TestGuestHkcuWriteIsPersisted() {
+    const fs::path dir = fs::temp_directory_path() / ("macky_x86_hkcu_" + std::to_string(::getpid()));
+    fs::remove_all(dir);
+    const std::string path = (dir / "registry_hkcu.json").string();
+    auto& reg = macky::Win32Registry::Instance();
+    reg.Clear();
+    reg.EnableHkcuPersistence(path);
+
+    constexpr uint32_t kOut = 0x00402000u, kSub = 0x00402040u, kVal = 0x00402100u, kData = 0x00402140u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    // RegCreateKeyExA(HKCU, sub, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &out, &disp)
+    push_imm(kOut + 8); push_imm(kOut); push_imm(0); push_imm(0xF003F); push_imm(0); push_imm(0); push_imm(0);
+    push_imm(kSub); push_imm(0x80000001u); call_iat(0); store_eax(kOut + 0x10);
+    // RegSetValueExA(out, "Opt", 0, REG_SZ, "yes", 4)  -- and no RegCloseKey
+    push_imm(4); push_imm(kData); push_imm(1); push_imm(0); push_imm(kVal); push_mem(kOut); call_iat(1); store_eax(kOut + 0x14);
+    push_mem(kOut); call_iat(2); store_eax(kOut + 0x18); // RegFlushKey(out)
+    code.insert(code.end(), {0x31, 0xC0, 0xC3});
+
+    auto bytes = BuildImportPe32(code, {"RegCreateKeyExA", "RegSetValueExA", "RegFlushKey"});
+    auto put = [&](uint32_t va, const char* str) { std::memcpy(bytes.data() + 0x600 + (va - 0x00402000u), str, std::strlen(str) + 1); };
+    put(kSub, "Software\\EA Games\\The Sims 2\\Opts");
+    put(kVal, "Opt");
+    put(kData, "yes");
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] hkcu: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    uint32_t v = 0;
+    assert(exec.ReadGuestU32(kOut + 0x10, v) && v == 0u); // RegCreateKeyExA
+    assert(exec.ReadGuestU32(kOut + 0x14, v) && v == 0u); // RegSetValueExA
+    assert(exec.ReadGuestU32(kOut + 0x18, v) && v == 0u); // RegFlushKey
+    assert(fs::exists(path));                              // written without any RegCloseKey
+
+    reg.Clear();
+    assert(reg.EnableHkcuPersistence(path));
+    macky::HKEY hk = nullptr;
+    assert(macky::RegOpenKeyExA(macky::HKEY_CURRENT_USER, "Software\\EA Games\\The Sims 2\\Opts", 0, macky::KEY_READ, &hk) == 0);
+    char buf[8] = {};
+    macky::DWORD size = sizeof(buf), type = 0;
+    assert(macky::RegQueryValueExA(hk, "Opt", nullptr, &type, reinterpret_cast<macky::BYTE*>(buf), &size) == 0);
+    assert(std::string(buf) == "yes");
+    reg.EnableHkcuPersistence("");
+    reg.Clear();
+    fs::remove_all(dir);
+    std::cout << "[test_x86_hybrid] guest HKCU write (no CloseKey) persisted and reloaded OK.\n";
+}
+
 int main() {
     TestD3d9CursorToHost();
     TestCursorFamily();
@@ -1833,6 +1894,7 @@ int main() {
     TestSehUnhandled();
     TestFindAndCopyFiles();
     TestSaveFileMutations();
+    TestGuestHkcuWriteIsPersisted();
     TestUnlimitedSteps();
     TestVirtualAllocWholeWindowAndRelease();
     TestVirtualAllocNoLeakAndLargeAddressAware();
