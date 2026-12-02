@@ -208,7 +208,8 @@ public:
         }
     }
     // Sleep(): only the calling thread stops until the virtual clock reaches now + micros; the
-    // others keep running. The clock itself never jumps here (see BlockAndRetryImport).
+    // others keep running. The clock itself never jumps here (see BlockAndRetryImport), except
+    // the catch-up to the host clock under ClockPolicy::kWallSync (after the wake time is set).
     void SleepCurrentThread(uint64_t micros);
     uint32_t CurrentThreadId() const;
     // -1: not a guest thread handle, 0: running (or suspended), 1: finished.
@@ -217,7 +218,31 @@ public:
     // Virtual clock: guest time advances with executed instructions (1000 per microsecond, a
     // 2008-era CPU) plus explicit Sleep()s. Deterministic, so runs are reproducible, and
     // every timer API (timeGetTime, GetTickCount, QueryPerformanceCounter) agrees with the others.
+    // Under ClockPolicy::kWallSync a time query first catches the clock up to the host's.
     uint64_t VirtualMicros();
+    // How the virtual clock relates to the host's (docs/sintomas.md, "El video del logo de EA").
+    // kDeterministic (default; tests, MACKY_CLOCK=det): steps / 1000 plus jumps to the next event
+    // when every thread idles. Never reads the host clock, so a run is reproducible, but a host
+    // slower than 1000 steps/us plays everything (video, audio, timers) in slow motion, and an
+    // idle guest runs ahead of real time (only the audio backpressure paces it).
+    // kWallSync (live play, MACKY_CLOCK=wall): same clock, two rules on top. (1) Behind: at every
+    // time query, every wait (Sleep, SleepEx, WaitFor* with a timeout, the D3D9 vsync) and every
+    // scheduler switch the clock catches up to the host's monotonic clock, as on a real PC whose CPU is slower than
+    // the virtual one: time is the wall's, the CPU just gets fewer instructions per second. A
+    // single catch-up is at most kMaxCatchUpUs; a longer host hitch is forgiven (a frame clamp).
+    // (2) Ahead: when every thread idles, the jump to the next event waits on the host until the
+    // wall reaches it, so the guest never runs ahead of real time while it has nothing to do (and
+    // the host CPU sleeps instead of spinning the audio thread at 770x). A lead built by a host
+    // faster than 1000 steps/us is paid back at idle, at most kMaxLeadUs of it.
+    enum class ClockPolicy { kDeterministic, kWallSync };
+    void SetClockPolicy(ClockPolicy policy) { clock_policy_ = policy; }
+    ClockPolicy GetClockPolicy() const { return clock_policy_; }
+    struct ClockSyncStats {
+        uint64_t catchups = 0, catchup_us = 0;       // rule (1): count and virtual time added
+        uint64_t forgiven_us = 0;                    // hitches / leads beyond the caps
+        uint64_t idle_waits = 0, idle_wait_us = 0;   // rule (2): host sleeps and their length
+    };
+    const ClockSyncStats& GetClockSyncStats() const { return clock_sync_stats_; }
     // Current virtual time without the strictly-increasing bump VirtualMicros() applies.
     uint64_t PeekVirtualMicros() const;
     void AdvanceVirtualClock(uint64_t micros) { clock_offset_us_ += micros; }
@@ -595,6 +620,14 @@ private:
     uint64_t current_step_ = 0;
     uint64_t clock_offset_us_ = 0;
     uint64_t last_clock_us_ = 0;
+    ClockPolicy clock_policy_ = ClockPolicy::kDeterministic;
+    int64_t wall_anchor_us_ = 0; // host monotonic us at virtual time 0 (moves when a cap forgives)
+    int64_t last_query_host_us_ = 0; // host us of the last VirtualMicros() under kWallSync
+    ClockSyncStats clock_sync_stats_;
+    static int64_t HostMicros(); // monotonic, mach_absolute_time
+    int64_t WallVirtualMicros() const { return HostMicros() - wall_anchor_us_; }
+    void CatchUpToWall();                                             // kWallSync rule (1)
+    uint64_t PaceIdleToWall(uint64_t now, uint64_t target, bool all_asleep); // rule (2)
     uint32_t watch_write_va_ = 0; // MACKY_WATCH_WRITE: report writes that touch this guest address
     uint32_t watch_write_hits_ = 0;
     const HybridCpuState* active_cpu_ = nullptr; // running thread's registers (diagnostics)
