@@ -2805,16 +2805,62 @@ bool ReadDeclElement(const uint8_t* p, uint32_t type, float out[4]) {
     }
 }
 
-// float4 -> FLOAT1..4 or D3DCOLOR (the only output types a pre-transformed vertex uses).
-bool WriteDeclElement(uint8_t* p, uint32_t type, const float in[4]) {
-    if (type <= 3) { std::memcpy(p, in, (type + 1u) * 4u); return true; }
-    if (type == 4) {
-        auto ch = [](float f) { return static_cast<uint8_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-        const uint8_t c[4] = {ch(in[2]), ch(in[1]), ch(in[0]), ch(in[3])};
-        std::memcpy(p, c, 4);
-        return true;
+uint16_t FloatToHalfPv(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t man = x & 0x7FFFFFu;
+    if (((x >> 23) & 0xFFu) == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u | (man ? 0x200u : 0u)); // inf / NaN
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);                                          // overflow -> inf
+    if (exp <= 0) {                                                                                       // subnormal / 0
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        man |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp);
+        uint32_t h = man >> shift;
+        if ((man >> (shift - 1)) & 1u) ++h; // round half up
+        return static_cast<uint16_t>(sign | h);
     }
-    return false;
+    uint32_t h = sign | (static_cast<uint32_t>(exp) << 10) | (man >> 13);
+    if (man & 0x1000u) ++h; // round half up (a carry into the exponent is still correct)
+    return static_cast<uint16_t>(h);
+}
+
+// float4 -> any D3DDECLTYPE, the conversions of DXVK's ProcessVertices (d3d9_swvp_emu.cpp
+// convertElement / packElement): FLOAT1..4 as is; D3DCOLOR / UBYTE4N clamp to 0..1 and x 255
+// (D3DCOLOR stored B, G, R, A); UBYTE4 / SHORT# / UDEC3 clamp to their integer range; SHORT#N,
+// USHORT#N, DEC3N clamp to -1..1 / 0..1 and scale; FLOAT16 halves. Normalized values round to
+// nearest (as the D3DCOLOR path always did), integer ones truncate.
+bool WriteDeclElement(uint8_t* p, uint32_t type, const float in[4]) {
+    auto norm = [](float f, float lo, float scale) { return std::floor(std::clamp(f, lo, 1.0f) * scale + 0.5f); };
+    auto put16 = [p](int k, int32_t v) { const uint16_t u = static_cast<uint16_t>(v); std::memcpy(p + k * 2, &u, 2); };
+    switch (type) {
+        case 0: case 1: case 2: case 3: std::memcpy(p, in, (type + 1u) * 4u); return true;
+        case 4: {
+            const uint8_t c[4] = {static_cast<uint8_t>(norm(in[2], 0, 255)), static_cast<uint8_t>(norm(in[1], 0, 255)),
+                                  static_cast<uint8_t>(norm(in[0], 0, 255)), static_cast<uint8_t>(norm(in[3], 0, 255))};
+            std::memcpy(p, c, 4);
+            return true;
+        }
+        case 5: for (int k = 0; k < 4; ++k) p[k] = static_cast<uint8_t>(std::clamp(in[k], 0.0f, 255.0f)); return true;
+        case 8: for (int k = 0; k < 4; ++k) p[k] = static_cast<uint8_t>(norm(in[k], 0, 255)); return true;
+        case 6: case 7:
+            for (int k = 0; k < (type == 6 ? 2 : 4); ++k) put16(k, static_cast<int32_t>(std::clamp(in[k], -32768.0f, 32767.0f)));
+            return true;
+        case 9: case 10: for (int k = 0; k < (type == 9 ? 2 : 4); ++k) put16(k, static_cast<int32_t>(norm(in[k], -1, 32767))); return true;
+        case 11: case 12: for (int k = 0; k < (type == 11 ? 2 : 4); ++k) put16(k, static_cast<int32_t>(norm(in[k], 0, 65535))); return true;
+        case 13: case 14: {
+            uint32_t v = 0;
+            for (int k = 0; k < 3; ++k) {
+                const int32_t c = type == 13 ? static_cast<int32_t>(std::clamp(in[k], 0.0f, 1023.0f)) : static_cast<int32_t>(norm(in[k], -1, 511));
+                v |= (static_cast<uint32_t>(c) & 0x3FFu) << (k * 10);
+            }
+            std::memcpy(p, &v, 4);
+            return true;
+        }
+        case 15: case 16: for (int k = 0; k < (type == 15 ? 2 : 4); ++k) put16(k, FloatToHalfPv(in[k])); return true;
+        default: return false;
+    }
 }
 
 // Elements of an FVF including the blend weights (usage BLENDWEIGHT 1) and the last-beta
@@ -2869,27 +2915,64 @@ void LogOncePv(const char* what) {
     if (said.insert(what).second) std::fprintf(stderr, "[x86 D3D9] ProcessVertices: %s (open)\n", what);
 }
 
-// Output layout of ProcessVertices: the declaration, else the destination buffer's FVF. The
-// vertex must be pre-transformed (POSITIONT, FLOAT4, stream 0).
+std::string ElementDescription(const VertexElement& e);
+
+std::string ElementList(const std::vector<VertexElement>& els) {
+    std::string r;
+    for (const VertexElement& e : els) r += (r.empty() ? "" : "; ") + ElementDescription(e) + " @" + std::to_string(e.offset);
+    return r.empty() ? "no elements" : r;
+}
+
+// Every D3DERR_INVALIDCALL of ProcessVertices says why (Sims 2 portraits: slot85 -> 0x8876086c
+// twelve times with no line, a silent branch). `key` names the reason; the first 8 of each
+// reason are printed with their details.
+uint32_t PvFail(const std::string& key, const std::string& detail = {}) {
+    static std::map<std::string, int> said;
+    if (said[key]++ < 8)
+        std::fprintf(stderr, "[x86 D3D9] ProcessVertices -> D3DERR_INVALIDCALL: %s%s%s\n", key.c_str(), detail.empty() ? "" : " | ",
+                     detail.c_str());
+    return kInvalidCall;
+}
+
+// Output layout of ProcessVertices: the declaration, else the destination buffer's FVF.
+// Fixed function: the vertex must be pre-transformed (POSITIONT#0, FLOAT4, stream 0). Wine
+// (process_vertices_strided) also writes the viewport-mapped x, y, z into an XYZ destination,
+// while DXVK runs its fixed-function vertex shader and copies the clip-space POSITION as is:
+// the two disagree, so an XYZ destination without a shader stays D3DERR_INVALIDCALL (logged).
+// With a vertex shader any layout goes (DXVK d3d9_swvp_emu.cpp: POSITION#0 takes the shader
+// position as is, POSITIONT#0 through w and the viewport, the rest by semantic).
 struct PvLayout {
     std::vector<VertexElement> els;
     uint32_t stride = 0;
     VertexElement pos{};
 };
 
-uint32_t PvOutputLayout(Bridge& b, const Res& dst, uint32_t decl_obj, uint32_t dst_index, uint32_t count, PvLayout& L) {
-    if (const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr) {
+uint32_t PvOutputLayout(Bridge& b, const Res& dst, uint32_t decl_obj, uint32_t dst_index, uint32_t count, PvLayout& L,
+                        bool need_positiont) {
+    const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr;
+    if (decl_obj && !decl) LogOncePv("output declaration not found: the destination FVF is used");
+    if (decl) {
         ElementsFromDecl(decl->blob, L.els);
         for (const VertexElement& el : L.els) if (el.stream == 0) L.stride = std::max(L.stride, el.offset + DeclTypeBytes(el.type));
     } else if (dst.fvf) {
         L.stride = ElementsFromFvf(dst.fvf, L.els);
     } else {
-        return kInvalidCall;
+        return PvFail("no output declaration and the destination buffer has no FVF", "dst size " + std::to_string(dst.size));
     }
-    const VertexElement* p = FindElement(L.els, 9, 0); // POSITIONT
-    if (!p || p->stream != 0 || p->type != 3 || L.stride == 0) return kInvalidCall;
-    L.pos = *p;
-    if (uint64_t{dst_index + count} * L.stride > dst.size) return kInvalidCall;
+    const std::string where = decl ? "output decl: " + ElementList(L.els) : "dst FVF " + std::to_string(dst.fvf) + ": " + ElementList(L.els);
+    if (need_positiont) {
+        const VertexElement* p = FindElement(L.els, 9, 0); // POSITIONT
+        if (!p) return PvFail("fixed function: output layout without POSITIONT#0", where);
+        if (p->stream != 0) return PvFail("fixed function: output POSITIONT#0 not in stream 0", where);
+        if (p->type != 3) return PvFail("fixed function: output POSITIONT#0 is not FLOAT4", where);
+        L.pos = *p;
+    }
+    if (L.stride == 0) return PvFail("output layout with stride 0", where);
+    if (uint64_t{dst_index} + count > dst.size / L.stride)
+        return PvFail("destination range past the buffer",
+                      "DestIndex " + std::to_string(dst_index) + " + VertexCount " + std::to_string(count) + " vertices x stride " +
+                          std::to_string(L.stride) + " = " + std::to_string((uint64_t{dst_index} + count) * L.stride) + " bytes > buffer " +
+                          std::to_string(dst.size) + "; " + where);
     return kOk;
 }
 
@@ -2905,9 +2988,16 @@ struct PvSource {
         for (const VertexElement& el : els) {
             if (el.stream >= 16 || data[el.stream]) continue;
             Res* vb = b.Find(d->streams[el.stream][0]);
-            if (!vb) return false;
+            if (!vb) {
+                PvFail("input stream without a vertex buffer bound", "stream " + std::to_string(el.stream) + " (" + ElementDescription(el) +
+                                                                         "); input " + ElementList(els));
+                return false;
+            }
             data[el.stream] = SubData(b, *vb, 0, keep);
-            if (!data[el.stream]) return false;
+            if (!data[el.stream]) {
+                PvFail("input stream buffer without data", "stream " + std::to_string(el.stream) + " size " + std::to_string(vb->size));
+                return false;
+            }
         }
         return true;
     }
@@ -3005,17 +3095,33 @@ void PvCommit(Bridge& b, Res& dst, const std::vector<uint8_t>& out, uint32_t dst
 
 std::vector<uint32_t> Tokens(Bridge& b, uint32_t shader);
 
+// D3DDECLUSAGE -> the IR semantic of a shader output.
+ir::IrSemantic PvUsageSemantic(uint32_t usage) {
+    static const ir::IrSemantic k[] = {ir::IrSemantic::Position,  ir::IrSemantic::BlendWeight, ir::IrSemantic::BlendIndices,
+                                       ir::IrSemantic::Normal,    ir::IrSemantic::PointSize,   ir::IrSemantic::TexCoord,
+                                       ir::IrSemantic::Tangent,   ir::IrSemantic::Binormal,    ir::IrSemantic::TessFactor,
+                                       ir::IrSemantic::PositionT, ir::IrSemantic::Color,       ir::IrSemantic::Fog,
+                                       ir::IrSemantic::Depth,     ir::IrSemantic::Sample};
+    return usage < 14 ? k[usage] : ir::IrSemantic::Generic;
+}
+
 // ProcessVertices with a vertex shader bound: the shader runs on the CPU (macky::ir interpreter,
-// the same IR the GPU path translates to MSL) over the bound streams; its oPos goes through the
-// viewport like the fixed-function path, oD0/oD1/oT#/oFog/oPts fill the matching elements of the
-// destination layout. Elements the shader does not write are copied from the source unless
-// D3DPV_DONOTCOPYDATA. Skinning of Sims 2 portraits: bone palette in c[a0.x + n].
+// the same IR the GPU path translates to MSL) over the bound streams. Each element of the output
+// layout (stream 0) takes the shader output of the same semantic and index, as DXVK's
+// ProcessVertices does (d3d9_device.cpp ProcessVertices + d3d9_swvp_emu.cpp ProcessElement):
+// POSITION#0 and POSITIONT#0 come from the shader position; only POSITIONT gets the divide by w
+// and the viewport (x = X + (1 + x/w) W/2, y = Y + (1 - y/w) H/2, z = MinZ + z/w (MaxZ - MinZ),
+// rhw = 1/w), POSITION is copied as is (a skinning "preprocess vertex program" writes the
+// untransformed position, plus NORMAL / TANGENT / TEXCOORD, for another shader to draw). Then
+// the value is converted to the element type (WriteDeclElement). vs_1_x / vs_2_x outputs carry
+// their fixed semantics (oPos, oD#, oT#, oFog, oPts) and follow the same rule; their oD# / oFog
+// saturate. Elements no shader output feeds are copied from the source vertex (same usage and
+// index) unless D3DPV_DONOTCOPYDATA. vs_3_0 needs an output declaration (DXVK, d3d9 docs).
+// Skinning of Sims 2 portraits: bone palette in c[a0.x + n].
 uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
     DeviceState& d = b.dev;
     const uint32_t src_start = a[1], dst_index = a[2], count = a[3], decl_obj = a[5], flags = a[6];
     constexpr uint32_t kPvDoNotCopyData = 1u;
-    PvLayout L;
-    if (PvOutputLayout(b, dst, decl_obj, dst_index, count, L) != kOk) return kInvalidCall;
 
     std::shared_ptr<Bridge::SwVertexShader>& slot = b.sw_vs[d.vs];
     if (!slot) {
@@ -3034,31 +3140,50 @@ uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
         if (!err.empty()) { slot->runner.reset(); slot->error = err; }
         else slot->written = ir::IrWrittenOutputs(slot->prog);
     }
-    if (!slot->runner) {
-        LogOncePv(("vertex shader cannot run on the CPU: " + slot->error).c_str());
-        return kInvalidCall;
-    }
+    if (!slot->runner) return PvFail("vertex shader cannot run on the CPU", slot->error);
     const Bridge::SwVertexShader& sw = *slot;
+    const std::string model = "vs_" + std::to_string(sw.prog.model_major) + "_" + std::to_string(sw.prog.model_minor);
+    if (sw.prog.model_major >= 3 && !decl_obj) return PvFail("vs_3_0 without an output declaration (pVertexDecl NULL)");
+
+    PvLayout L;
+    if (PvOutputLayout(b, dst, decl_obj, dst_index, count, L, false) != kOk) return kInvalidCall;
 
     std::vector<VertexElement> in_els;
     CurrentElements(b, in_els);
     PvSource src;
     if (!src.Bind(b, in_els)) return kInvalidCall;
 
-    // Output register -> destination element source.
-    struct Route { int kind; uint32_t index; }; // kind: 0 pos, 1 colour, 2 texcoord, 3 fog, 4 psize
-    Route routes[16];
-    for (Route& r : routes) r = {-1, 0};
-    for (const ir::IrIoDecl& io : sw.prog.io) {
-        if (io.file != ir::IrRegFile::Output || io.reg >= 16) continue;
-        switch (io.semantic) {
-            case ir::IrSemantic::Position: routes[io.reg] = {0, 0}; break;
-            case ir::IrSemantic::Color: routes[io.reg] = {1, io.semantic_index}; break;
-            case ir::IrSemantic::TexCoord: routes[io.reg] = {2, io.semantic_index}; break;
-            case ir::IrSemantic::Fog: routes[io.reg] = {3, 0}; break;
-            case ir::IrSemantic::PointSize: routes[io.reg] = {4, 0}; break;
-            default: break;
+    // Output element -> shader output register (-1: the position the shader never wrote, 0 0 0 1).
+    enum class Route_ : uint8_t { Position, PositionT, Color, Fog, PointSize, Plain };
+    struct Route { const VertexElement* el; int reg; Route_ kind; };
+    std::vector<Route> routes;
+    std::string unfed;
+    for (const VertexElement& oe : L.els) {
+        if (oe.stream != 0 || oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
+        const bool pos = oe.index == 0 && (oe.usage == 0 || oe.usage == 9);
+        const ir::IrSemantic want = PvUsageSemantic(oe.usage);
+        int reg = -1;
+        for (const ir::IrIoDecl& io : sw.prog.io) {
+            if (io.file != ir::IrRegFile::Output || io.reg >= 32 || !(sw.written & (1u << io.reg))) continue;
+            const bool match = pos ? (io.semantic_index == 0 && (io.semantic == ir::IrSemantic::Position || io.semantic == ir::IrSemantic::PositionT))
+                                   : (io.semantic == want && io.semantic_index == oe.index);
+            if (match) { reg = static_cast<int>(io.reg); break; }
         }
+        Route_ kind = Route_::Plain;
+        if (pos) kind = oe.usage == 9 ? Route_::PositionT : Route_::Position;
+        else if (want == ir::IrSemantic::Color) kind = Route_::Color;
+        else if (want == ir::IrSemantic::Fog) kind = Route_::Fog;
+        else if (want == ir::IrSemantic::PointSize) kind = Route_::PointSize;
+        if (reg < 0 && !pos) { unfed += (unfed.empty() ? "" : "; ") + ElementDescription(oe); continue; }
+        routes.push_back({&oe, reg, kind});
+    }
+    {
+        // Once per shader model and layout: what the next run's log confirms (POSITION as is).
+        static std::set<std::string> said;
+        std::string what = model + " -> " + (decl_obj ? "output decl: " : "dst FVF: ") + ElementList(L.els);
+        if (!unfed.empty())
+            what += " | not written by the shader (" + std::string(flags & kPvDoNotCopyData ? "left as is" : "copied from the input") + "): " + unfed;
+        if (said.insert(what).second) std::fprintf(stderr, "[x86 D3D9] ProcessVertices: %s\n", what.c_str());
     }
     const bool clamp_colors = sw.prog.model_major < 3; // oD# / oFog saturate in vs_1_x / vs_2_x
 
@@ -3079,45 +3204,21 @@ uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
             if (p && !ReadDeclElement(p, el->type, st.in[in.reg])) LogOncePv("vertex shader input in an unsupported declaration type (UDEC3 / DEC3N)");
         }
         std::string err;
-        if (!sw.runner->Run(st, &err)) {
-            LogOncePv(("vertex shader failed on the CPU: " + err).c_str());
-            return kInvalidCall;
-        }
+        if (!sw.runner->Run(st, &err)) return PvFail("vertex shader failed on the CPU", err);
         uint8_t* ov = out.data() + static_cast<size_t>(v) * L.stride;
         if (!(flags & kPvDoNotCopyData)) PvCopyData(L, in_els, src, sv, ov, false, 0.0f);
-        float clip[4] = {0, 0, 0, 1};
-        float colors[2][4] = {}, tex[8][4] = {};
-        bool has_color[2] = {false, false}, has_tex[8] = {};
-        float fog = 0.0f, psize = 0.0f;
-        bool has_fog = false, has_psize = false;
-        for (uint32_t r = 0; r < 16; ++r) {
-            if (routes[r].kind < 0 || !(sw.written & (1u << r))) continue;
-            const float* o = st.out[r];
-            switch (routes[r].kind) {
-                case 0: std::memcpy(clip, o, 16); break;
-                case 1:
-                    if (routes[r].index < 2) {
-                        for (int k = 0; k < 4; ++k) colors[routes[r].index][k] = clamp_colors ? std::clamp(o[k], 0.0f, 1.0f) : o[k];
-                        has_color[routes[r].index] = true;
-                    }
-                    break;
-                case 2:
-                    if (routes[r].index < 8) { std::memcpy(tex[routes[r].index], o, 16); has_tex[routes[r].index] = true; }
-                    break;
-                case 3: fog = clamp_colors ? std::clamp(o[0], 0.0f, 1.0f) : o[0]; has_fog = true; break;
-                case 4: psize = o[0]; has_psize = true; break;
+        for (const Route& r : routes) {
+            static const float kNoPos[4] = {0, 0, 0, 1};
+            const float* o = r.reg >= 0 ? st.out[r.reg] : kNoPos;
+            float val[4];
+            switch (r.kind) {
+                case Route_::PositionT: PvViewport(d, o, val); break;
+                case Route_::Color: for (int k = 0; k < 4; ++k) val[k] = clamp_colors ? std::clamp(o[k], 0.0f, 1.0f) : o[k]; break;
+                case Route_::Fog: val[0] = clamp_colors ? std::clamp(o[0], 0.0f, 1.0f) : o[0]; val[1] = val[2] = 0; val[3] = 1; break;
+                case Route_::PointSize: val[0] = o[0]; val[1] = val[2] = 0; val[3] = 1; break;
+                default: std::memcpy(val, o, 16); break;
             }
-        }
-        float t[4];
-        PvViewport(d, clip, t);
-        std::memcpy(ov + L.pos.offset, t, 16);
-        for (const VertexElement& oe : L.els) {
-            if (oe.usage == 9 || oe.stream != 0 || oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
-            uint8_t* op = ov + oe.offset;
-            if (oe.usage == 10 && oe.index < 2 && has_color[oe.index]) WriteDeclElement(op, oe.type, colors[oe.index]);
-            else if (oe.usage == 5 && oe.index < 8 && has_tex[oe.index]) WriteDeclElement(op, oe.type, tex[oe.index]);
-            else if (oe.usage == 11 && has_fog) { const float f4[4] = {fog, 0, 0, 1}; WriteDeclElement(op, oe.type, f4); }
-            else if (oe.usage == 4 && has_psize) { const float f4[4] = {psize, 0, 0, 1}; WriteDeclElement(op, oe.type, f4); }
+            if (!WriteDeclElement(ov + r.el->offset, r.el->type, val)) LogOncePv("output element in an unknown declaration type");
         }
     }
     PvCommit(b, dst, out, dst_index, L.stride);
@@ -3129,19 +3230,20 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     const uint32_t src_start = a[1], dst_index = a[2], count = a[3], dst_obj = a[4], decl_obj = a[5], flags = a[6];
     constexpr uint32_t kPvDoNotCopyData = 1u;
     Res* dst = b.Find(dst_obj);
-    if (!dst || dst->kind != Kind::VertexBuffer) return kInvalidCall;
+    if (!dst) return PvFail("pDestBuffer is not a known object", "object " + std::to_string(dst_obj));
+    if (dst->kind != Kind::VertexBuffer) return PvFail("pDestBuffer is not a vertex buffer", "kind " + std::to_string(static_cast<int>(dst->kind)));
     if (count == 0) return kOk;
     if (d.vs) return ProcessVerticesVs(b, a, *dst);
 
     PvLayout L;
-    if (PvOutputLayout(b, *dst, decl_obj, dst_index, count, L) != kOk) return kInvalidCall;
+    if (PvOutputLayout(b, *dst, decl_obj, dst_index, count, L, true) != kOk) return kInvalidCall;
 
     // Input layout and stream bytes.
     std::vector<VertexElement> in_els;
     if (d.use_fvf || !d.vdecl) ElementsFromFvf(d.fvf, in_els);
     else if (const Res* decl = b.Find(d.vdecl)) ElementsFromDecl(decl->blob, in_els);
     const VertexElement* in_pos = FindElement(in_els, 0, 0);
-    if (!in_pos) return kInvalidCall;
+    if (!in_pos) return PvFail("fixed function: input layout without POSITION#0", ElementList(in_els));
     PvSource src;
     if (!src.Bind(b, in_els)) return kInvalidCall;
     auto elem_ptr = [&src](const VertexElement& el, uint32_t v) { return src.At(el, v); };
@@ -3155,7 +3257,7 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     const VertexElement* in_w = FindElement(in_els, 1, 0);
     const VertexElement* in_i = FindElement(in_els, 2, 0);
     const VertexElement* in_pos1 = FindElement(in_els, 0, 1);
-    if (blend == 255u && !in_pos1) return kInvalidCall; // tweening needs POSITION1
+    if (blend == 255u && !in_pos1) return PvFail("fixed function: D3DVBF_TWEENING without POSITION#1 in the input", ElementList(in_els));
     if (RsOr(d, 137, 1) != 0 && (FindElement(L.els, 10, 0) || FindElement(L.els, 10, 1)) && FindElement(in_els, 3, 0))
         LogOncePv("D3DRS_LIGHTING: colours copied unlit");
     float vp_mat[16];
@@ -3165,13 +3267,13 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     for (uint32_t v = 0; v < count; ++v) {
         const uint32_t sv = src_start + v;
         const uint8_t* pp = elem_ptr(*in_pos, sv);
-        if (!pp) return kInvalidCall;
+        if (!pp) return PvFail("fixed function: source vertex past its stream", "SrcStartIndex + " + std::to_string(v) + " = " + std::to_string(sv));
         float p[4];
         ReadDeclElement(pp, in_pos->type, p);
         if (blend == 255u) {
             float p1[4];
             const uint8_t* pp1 = elem_ptr(*in_pos1, sv);
-            if (!pp1) return kInvalidCall;
+            if (!pp1) return PvFail("fixed function: POSITION#1 past its stream", "vertex " + std::to_string(sv));
             ReadDeclElement(pp1, in_pos1->type, p1);
             for (int k = 0; k < 3; ++k) p[k] = p[k] + (p1[k] - p[k]) * tween;
         }
@@ -3528,10 +3630,13 @@ void RefreshDrawCache(Bridge& b) {
 
     // ---- Material and lights (the light list only when lighting is on).
     if (m & (kDirtyLights | kDirtyRs | kDirtyShaders | kDirtyVertexFormat)) {
-        float diffuse[4];
-        std::memcpy(diffuse, d.material, 16);
-        auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-        g.default_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+        // Fixed function with no COLOR0 in the vertex: D3D9 reads opaque white (0xFFFFFFFF) when
+        // LIGHTING is off; the material only feeds the lighting equation (D3DMCS_COLOR1 with no
+        // COLOR0 falls back to Material.Diffuse there, ff_material_color). Wine: glsl_shader.c
+        // shader_glsl_ffp_vertex_lighting, "ffp_varying_diffuse = vec4(1.0)" without
+        // settings->diffuse. Using Material.Diffuse here painted unlit meshes with whatever
+        // material the previous lit draw left (Sims 2 hood: black silo, blue barn roof).
+        g.default_diffuse = 0xFFFFFFFFu;
         std::memcpy(&g.material, d.material, 68); // D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive, Power
         for (GpuLight& gl : g.lights) gl = GpuLight{};
         g.light_count = 0;
@@ -3929,10 +4034,15 @@ void CaptureDraw(Bridge& b, int kind, const uint32_t* a) {
     std::memcpy(c.world, Transform(d, 256).data(), 64);
     std::memcpy(c.view, Transform(d, 2).data(), 64);
     std::memcpy(c.proj, Transform(d, 3).data(), 64);
-    float diffuse[4];
-    std::memcpy(diffuse, d.material, 16);
-    auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
-    c.material_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+    // No COLOR0 in the vertex: opaque white when unlit (D3D9 / Wine), as the GPU path. The
+    // reference rasterizer has no lighting: a lit draw keeps Material.Diffuse as its stand-in.
+    c.material_diffuse = 0xFFFFFFFFu;
+    if (RsOr(d, 137, 1) != 0 && !d.vs) {
+        float diffuse[4];
+        std::memcpy(diffuse, d.material, 16);
+        auto ch = [](float f) { return static_cast<uint32_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f); };
+        c.material_diffuse = (ch(diffuse[3]) << 24) | (ch(diffuse[0]) << 16) | (ch(diffuse[1]) << 8) | ch(diffuse[2]);
+    }
     std::memcpy(c.viewport, d.viewport, sizeof(c.viewport));
     std::memcpy(c.scissor, d.scissor, sizeof(c.scissor));
     static const bool no_atest = std::getenv("MACKY_CAPTURE_NOATEST") != nullptr;
