@@ -2163,6 +2163,11 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t hk = 0; if (!exec.Pop32(cpu, hk)) return false;
         cpu.regs[0] = static_cast<uint32_t>(macky::RegCloseKey(to_hkey(hk))); return true;
     });
+    RegisterImportHandler("RegFlushKey", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t hk = 0; if (!exec.Pop32(cpu, hk)) return false;
+        macky::Win32Registry::Instance().FlushHkcu();
+        cpu.regs[0] = 0u; return true;
+    });
     for (const char* re8 : {"RegEnumKeyExA", "RegEnumKeyExW", "RegEnumValueA", "RegEnumValueW"}) {
         RegisterImportHandler(re8, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             for (int i = 0; i < 8; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
