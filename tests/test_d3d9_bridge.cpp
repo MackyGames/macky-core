@@ -4617,7 +4617,7 @@ void Script_(Script& s, Env& env, bool gpu_ok) {
     s.Host([] { std::cout << "[test_d3d9_bridge] ProcessVertices with a vertex shader (skinning via a0, oD0, oT0, GPU differential), FFP tween normal, UBYTE4N blend indices OK.\n"; });
 }
 
-// ---- Software vertex processing: 8192 vertex shader float constants (Sims 2 family portraits).
+// ---- Software vertex processing: 8192 vertex shader float constants accepted (caps keep 256).
 // Sims2EP9.exe (MIXED device) reads D3DCAPS9 under SetSoftwareVertexProcessing(TRUE) and FALSE
 // (0x6b2b21..0x6b2bd1) and validates each "preprocess vertex program" (the ProcessVertices
 // skinning) against the software MaxVertexShaderConst (0xf38750, "too many float vertex program
@@ -4640,9 +4640,10 @@ void SwvpScript(Script& s, Env& env) {
         const float v[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         env.e.WriteGuestBytes(vecs, v, sizeof(v));
     });
-    // (a) caps follow the current mode on a device created with SOFTWARE_VERTEXPROCESSING.
+    // (a) caps say 256 in both modes: announcing 8192 under software vertex processing (as native
+    // d3d9 does) slowed Sims 2 down ~6x in the neighbourhood (see GetDeviceCaps in the bridge).
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
-    caps_vs_const(env.dev, 8192u, "software vertex processing");
+    caps_vs_const(env.dev, 256u, "software vertex processing (kept at 256 on purpose)");
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{0u}; });
     caps_vs_const(env.dev, 256u, "hardware vertex processing on a software-capable device");
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });

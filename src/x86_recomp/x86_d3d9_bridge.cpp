@@ -4169,11 +4169,12 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[7] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDeviceCaps(pCaps)
         if (!a[1] || !b->dev.init.write_caps) return kInvalidCall;
         b->dev.init.write_caps(e, a[1]);
-        // In software vertex processing the device has 8192 vertex shader float constants and
-        // says so in MaxVertexShaderConst (D3DCAPS9 offset 200; DXVK d3d9_device.cpp
-        // GetDeviceCaps: m_isSWVP ? MaxFloatConstantsSoftware). Sims2EP9.exe 0x6b2b21..0x6b2b53
-        // reads this under SetSoftwareVertexProcessing(TRUE) to validate its skinning shaders.
-        if (b->dev.sw_vp && b->dev.vs_f_max > 256u) e.WriteGuestU32(a[1] + 200u, b->dev.vs_f_max);
+        // MaxVertexShaderConst stays 256 also under SetSoftwareVertexProcessing(TRUE), although
+        // native d3d9 / DXVK say 8192 there (d3d9_device.cpp GetDeviceCaps, m_isSWVP) and the
+        // device accepts that many (VsConstFRegs). Announcing 8192 (b054fa8) made Sims2EP9.exe
+        // (0x6b2b21..0x6b2b53, clamp to 1024 at 0x6b0b40) take a path that dropped the
+        // neighbourhood from 820-863M to 120-150M steps/s (47-56 -> 36-41 FPS, dips to 2) and did
+        // not fix the red T-pose portraits (sims2-mac, 2026-12-01). Open: which path, and why.
         return kOk;
     });
     s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(iSwapChain, pMode)
