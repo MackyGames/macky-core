@@ -107,6 +107,7 @@ struct Emitter {
     int indent = 1;
 
     std::set<uint32_t> temps, v_read, t_regs, outs;
+    bool uses_proj = false; // macky_proj (ps_1_0..1_3 tex with D3DTTFF_PROJECTED)
     bool uses_a0 = false, uses_al = false, uses_vpos = false, uses_vface = false;
     bool color_used[2] = {false, false};
     uint32_t texcoord_mask = 0, sampler_mask = 0, sampler_2d = 0, sampler_cube = 0, sampler_volume = 0;
@@ -521,9 +522,25 @@ struct Emitter {
                 return true;
             case IrOp::TexSample: case IrOp::TexSampleProj: case IrOp::TexSampleBias: case IrOp::TexSampleLod: case IrOp::TexSampleGrad: {
                 if (!pixel) return Fail("vertex texture fetch");
-                if (major == 1) { // tex tN / texld rN, src: no projection / bias in the IR of model 1
+                if (major == 1) { // tex tN / texld rN, src: no bias in the IR of model 1
                     if (in.op != IrOp::TexSample) return Fail("model 1 texture sample variant");
                     if (in.dst.file == IrRegFile::TexCoord) TexcoordIn(in.dst.index);
+                    // ps_1_0..1_3 `tex tN`: D3DTTFF_PROJECTED on stage N divides the coordinates by w
+                    // (D3DTSS_TEXTURETRANSFORMFLAGS still applies to these models, with or without a
+                    // vertex shader; Wine shader_glsl_tex "projected" / visual.c test_texture_transform_flags,
+                    // checked against Windows). ps_1_4 projects with _dz / _dw instead. Cube maps are
+                    // not projected (the direction stays the same). misc.clip_enable.y = the stage mask.
+                    if (minor <= 3 && in.dst.file == IrRegFile::TexCoord && !(sampler_cube & (1u << in.sampler))) {
+                        const std::string n = std::to_string(in.sampler);
+                        uses_proj = true;
+                        Line("{ const float4 _s0 = " + S(0) + "; const float4 _p = ((misc.clip_enable.y >> " + n +
+                             "u) & 1u) != 0u ? macky_proj(_s0) : _s0;");
+                        ++indent;
+                        Write(in, Sample(in.sampler, "_p", ""));
+                        --indent;
+                        Line("}");
+                        return true;
+                    }
                     Write(in, Sample(in.sampler, S(0), ""));
                     return true;
                 }
@@ -844,8 +861,9 @@ MslResult EmitMsl(const IrProgram& prog, const std::string& entry_name, const st
             << " ? c[n] : float4(0.0f); }\n";
     }
     msl << "static inline float4 macky_dz(float4 x) { return x.z != 0.0f ? x / x.z : x; }\n"
-        << "static inline float4 macky_dw(float4 x) { return x.w != 0.0f ? x / x.w : x; }\n"
-        << kMslD3D9Math;
+        << "static inline float4 macky_dw(float4 x) { return x.w != 0.0f ? x / x.w : x; }\n";
+    if (em.uses_proj) msl << "static inline float4 macky_proj(float4 x) { return x.w != 0.0f ? x / x.w : float4(0.0f); }\n";
+    msl << kMslD3D9Math;
 
     auto declare_common = [&](std::ostringstream& o) {
         for (uint32_t r : em.temps) o << "    float4 r" << r << " = float4(0.0f);\n";

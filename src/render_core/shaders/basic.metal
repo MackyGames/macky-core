@@ -370,17 +370,25 @@ vertex FFVertexOut ff_vertex(FFVertexIn in [[stage_in]], constant FFVertexUnifor
                 dims = 3u;
             }
             const uint count = g.cfg.y & 0xFFu;
-            if (count != 0u) {
+            const bool projected = (g.cfg.y & 0x100u) != 0u;
+            if (count >= 2u && count <= 4u) {
                 // D3D9 pads an n-component input with 1 then 0 before the matrix (a 2D set is
-                // (u, v, 1, 0): _31 / _32 translate it), and with D3DTTFF_PROJECTED divides by
-                // output component COUNT-1 per pixel: it goes to w.
+                // (u, v, 1, 0): _31 / _32 translate it); output components past COUNT are 0, and
+                // with D3DTTFF_PROJECTED the pixel stage divides by component COUNT-1: it goes to w.
                 float4 v = c;
                 if (dims == 1u) v = float4(c.x, 1.0f, 0.0f, 0.0f);
                 else if (dims == 2u) v = float4(c.xy, 1.0f, 0.0f);
                 else if (dims == 3u) v = float4(c.xyz, 1.0f);
                 float4 r = g.m * v;
-                if ((g.cfg.y & 0x100u) != 0u) r.w = r[min(count, 4u) - 1u];
+                if (count < 4u) r.w = 0.0f;
+                if (count < 3u) r.z = 0.0f;
+                if (projected) r.w = r[count - 1u];
                 c = r;
+            } else if (projected) {
+                // COUNT 0 / 1 (or out of range): no matrix; PROJECTED divides by the last component
+                // the set (or the texgen) provides. Windows, as Wine's visual.c
+                // test_texture_transform_flags checks and wined3d compute_texture_matrix models.
+                c.w = c[dims - 1u];
             }
         }
         outs[t] = c;
@@ -574,7 +582,8 @@ static float4 ff_fragment_impl(
                 uv = point_coord; // D3DRS_POINTSPRITEENABLE: every stage
             } else {
                 const float4 tc = ff_texcoord(in, stage);
-                uv = st.misc.z != 0u ? tc.xy / tc.w : tc.xy; // D3DTTFF_PROJECTED
+                // D3DTTFF_PROJECTED: divided by w (w = 0 samples (0, 0), as Windows does).
+                uv = st.misc.z != 0u ? (tc.w != 0.0f ? tc.xy / tc.w : float2(0.0f)) : tc.xy;
             }
             // D3DTOP_BUMPENVMAP on the previous stage: u' = u + M00 du + M10 dv, v' = v + M01 du + M11 dv.
             if (prev_op == 22u || prev_op == 23u) uv += bump_offset;

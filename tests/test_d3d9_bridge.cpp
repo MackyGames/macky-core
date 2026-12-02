@@ -2416,6 +2416,117 @@ void TestBackendTexgenAndTextureTransform(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] texgen: D3DTS_TEXTURE0 COUNT2 (scale / row-3 translation), TCI_CAMERASPACEPOSITION and PROJECTED on Metal OK.\n";
 }
 
+// ---- D3DTTFF_PROJECTED as a planar reflection uses it (Sims 2 mirrors: a vertex shader writes the
+// projective screen position of the mirror to oT0, the stage carries PROJECTED alone, and ps_1_1
+// `tex t0` or the fixed-function stage samples the reflection render target at oT0.xy / oT0.w;
+// the engine refuses any other TEXTURETRANSFORMFLAGS with a vertex shader, Sims2EP9.exe 0x6c0650,
+// and sets them as PROJECTED | count, 0x6c0bc0). Windows divides by w whatever the COUNT bits,
+// with or without a vertex shader, for ps_1_0..1_3 and the fixed-function stages (Wine d3d9
+// visual.c test_texture_transform_flags). Before: both ignored it and the mirror sampled the clamped
+// edge of its render target (black).
+// Expected values are those of the D3D9 rules above (the reference rasterizer has no shaders).
+void TestBackendProjectedTexcoords(macky::MetalBackend& gpu) {
+    using namespace bc;
+    constexpr uint32_t W = 32, H = 32;
+    constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kWhite = 0xFFFFFFFFu;
+    const uint64_t rt = gpu.CreateRenderTarget(W, H);
+    const uint64_t tex = gpu.CreateTexture(2, 2, macky::GpuTextureFormat::BGRA8);
+    assert(rt && tex);
+    const uint32_t texels[4] = {kRed, kGreen, kBlue, kWhite}; // TL, TR, BL, BR
+    gpu.UploadTexture(tex, texels, 8);
+    // vs_1_1: oPos = v0, oT0 = c0 (the projective coordinate, same at every vertex).
+    const std::vector<uint32_t> vs = {0xFFFE0101u,
+                                      31, 0x80000000u, Dst(kInput, 0), // dcl_position v0
+                                      1, Dst(4, 0), Src(kInput, 0),    // mov oPos, v0
+                                      1, Dst(6, 0), Src(kConst, 0),    // mov oT0, c0
+                                      kEnd};
+    // ps_1_1: tex t0; mov r0, t0.
+    const std::vector<uint32_t> ps = {0xFFFF0101u, 66, Dst(kTex, 0), 1, Dst(kTemp, 0), Src(kTex, 0), kEnd};
+    // ps_1_4: texld r0, t0 (no TTFF projection in 1.4: _dw does it).
+    const std::vector<uint32_t> ps14 = {0xFFFF0104u, 66, Dst(kTemp, 0), Src(kTex, 0), kEnd};
+    const uint64_t vsh = gpu.CreateShader(vs.data(), vs.size());
+    const uint64_t psh = gpu.CreateShader(ps.data(), ps.size());
+    const uint64_t psh14 = gpu.CreateShader(ps14.data(), ps14.size());
+    assert(vsh && psh && psh14);
+    // oT0 = (1, 3, 0, 4): projected (0.25, 0.75) = blue; as is (1, 3) clamps to white.
+    std::vector<float> vconst(256 * 4, 0.0f);
+    vconst[0] = 1.0f; vconst[1] = 3.0f; vconst[2] = 0.0f; vconst[3] = 4.0f;
+    static const std::vector<float> pconst(224 * 4, 0.0f);
+    static const int32_t ints[16][4] = {};
+    static const uint32_t bools[16] = {};
+    struct PVtx { float x, y, z; uint32_t color; };
+    const PVtx v[3] = {{-1, 3, 0.5f, 0xFFFFFFFFu}, {3, -1, 0.5f, 0xFFFFFFFFu}, {-1, -1, 0.5f, 0xFFFFFFFFu}};
+    auto draw = [&](uint64_t pixel_shader, uint32_t ttff0, uint32_t ttff1) {
+        macky::GpuDrawDesc g;
+        g.target = rt;
+        g.streams[0].data = v;
+        g.streams[0].size = sizeof(v);
+        g.streams[0].stride = sizeof(PVtx);
+        g.count = 3;
+        g.cull = 1;
+        g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+        g.vertex_shader = vsh;
+        g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+        g.element_count = 1;
+        g.vs_float = vconst.data(); g.vs_int = &ints[0][0]; g.vs_bool = bools;
+        g.texcoords[0].transform = ttff0;
+        g.texcoords[1].transform = ttff1;
+        if (pixel_shader) {
+            g.pixel_shader = pixel_shader;
+            g.ps_float = pconst.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+            g.samplers[0].texture = tex;
+            g.samplers[0].address_u = g.samplers[0].address_v = 3; // CLAMP
+            g.samplers[0].mag_filter = g.samplers[0].min_filter = 1; // POINT
+        } else {
+            g.stage_count = 1;
+            g.stages[0].color_op = 2; g.stages[0].color_arg1 = 2; // SELECTARG1 TEXTURE
+            g.stages[0].alpha_op = 2; g.stages[0].alpha_arg1 = 2;
+            g.stages[0].texture = tex;
+            g.stages[0].address_u = g.stages[0].address_v = 3;
+            g.stages[0].mag_filter = g.stages[0].min_filter = 1;
+        }
+        gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+        const bool drawn = gpu.Draw(g);
+        assert(drawn);
+        std::vector<uint32_t> px(W * H);
+        const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+        assert(read);
+        return px[16 * W + 16];
+    };
+    ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED alone", draw(psh, 0x100u, 0), kBlue, 0);
+    ExpectSample("vs_1_1 + ps_1_1 tex, COUNT4 | PROJECTED (count ignored)", draw(psh, 0x104u, 0), kBlue, 0);
+    ExpectSample("vs_1_1 + ps_1_1 tex, no PROJECTED", draw(psh, 0, 0), kWhite, 0);
+    ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED on another stage", draw(psh, 0, 0x100u), kWhite, 0);
+    ExpectSample("vs_1_1 + ps_1_4 texld ignores PROJECTED", draw(psh14, 0x100u, 0), kWhite, 0);
+    ExpectSample("vs_1_1 + fixed-function stage, PROJECTED alone", draw(0, 0x100u, 0), kBlue, 0);
+    ExpectSample("vs_1_1 + fixed-function stage, no PROJECTED", draw(0, 0, 0), kWhite, 0);
+    vconst[3] = 0.0f; // w = 0: Windows samples (0, 0)
+    ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED with w = 0", draw(psh, 0x100u, 0), kRed, 0);
+    vconst[3] = 4.0f;
+
+    // Fixed-function vertex stage, 2D set (u, v) = (0.1, 0.4), no texture matrix in play.
+    // PROJECTED alone divides by the last component the set has (v): (0.25, 1) = blue (before:
+    // not divided, red). COUNT1 does not apply D3DTS_TEXTURE0 (wined3d compute_texture_matrix;
+    // before: the _31 translation of 0.75 made it green).
+    auto px = TexgenQuad(gpu, rt, tex, 0.1f, 0.4f, [](macky::GpuDrawDesc& g) { g.texcoords[0].transform = 0x100u; });
+    ExpectSample("FF vertex, PROJECTED alone divides by v", px[16 * 32 + 16], kBlue, 0);
+    px = TexgenQuad(gpu, rt, tex, 0.1f, 0.4f, [](macky::GpuDrawDesc& g) {
+        g.texcoords[0].matrix[8] = 0.75f;
+        g.texcoords[0].transform = 1u;
+    });
+    ExpectSample("FF vertex, COUNT1 ignores the matrix", px[16 * 32 + 16], kRed, 0);
+    // COUNT2 | PROJECTED: w = the second output (v' = v + 0.5 = 0.9): (0.1 / 0.9, 1) = blue.
+    px = TexgenQuad(gpu, rt, tex, 0.1f, 0.4f, [](macky::GpuDrawDesc& g) {
+        g.texcoords[0].matrix[9] = 0.5f;
+        g.texcoords[0].transform = 2u | 0x100u;
+    });
+    ExpectSample("FF vertex, COUNT2 | PROJECTED divides by v'", px[16 * 32 + 16], kBlue, 0);
+
+    gpu.DestroyTexture2D(tex);
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] projected texcoords: D3DTTFF_PROJECTED with vs_1_1 + ps_1_1 / FFP stage, ps_1_4 untouched, FF vertex COUNT0/1/2 on Metal OK.\n";
+}
+
 // ---- P1 on the backend: MRT + float targets, fog, user clip planes, occlusion / event queries.
 
 
@@ -4751,6 +4862,7 @@ int main(int argc, char** argv) {
             TestPresentToLayer(gpu);
             TestBackendLightingAndPoints(gpu);
             TestBackendTexgenAndTextureTransform(gpu);
+            TestBackendProjectedTexcoords(gpu);
             TestBackendMrtAndFloatTargets(gpu);
             TestBackendFog(gpu);
             TestBackendClipPlanes(gpu);

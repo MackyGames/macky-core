@@ -89,7 +89,8 @@ struct MslShaderMisc {
     float fog_params[4];    // pixel: FOGSTART, FOGEND, FOGDENSITY, -
     uint32_t fog_mode[4];   // pixel: enable, D3DRS_FOGTABLEMODE, w-fog (depth = clip w, else z), -
     float clip_planes[6][4]; // vertex: user clip planes (clip space)
-    uint32_t clip_enable[4]; // vertex: D3DRS_CLIPPLANEENABLE, -, -, -
+    // vertex: D3DRS_CLIPPLANEENABLE | pixel: [1] bit N = D3DTTFF_PROJECTED on stage N (ps_1_0..1_3 tex tN)
+    uint32_t clip_enable[4];
     // pixel: per texture stage, D3DTSS_BUMPENVMAT00, 01, 10, 11 | BUMPENVLSCALE, BUMPENVLOFFSET, -, -
     // (ps_1_x texbem / texbeml / bem). All zero = the D3D9 defaults of those stage states.
     float bump_env[8][2][4];
@@ -113,7 +114,7 @@ class D3D9ShaderTranslator {
 public:
     // Version of the generated MSL: part of every on-disk shader cache key, bump it whenever
     // the translation of any instruction changes (a stale cached MSL is never reused).
-    static constexpr uint32_t kTranslatorVersion = 7; // 5: Lote 11-A predication/call/bump/varyings; 6: + SRGBWRITEENABLE in MackyPsOut; 7: point size/sprite misc, UDEC3/DEC3N inputs
+    static constexpr uint32_t kTranslatorVersion = 8; // 5: Lote 11-A predication/call/bump/varyings; 6: + SRGBWRITEENABLE in MackyPsOut; 7: point size/sprite misc, UDEC3/DEC3N inputs; 8: ps_1_0..1_3 tex honours D3DTTFF_PROJECTED
     // MSL helpers both translators emit (D3D9 rcp / rsq / log / pow / nrm / lit semantics).
     static const char* MslMathPrelude();
     static uint64_t HashSource(const std::string& source);

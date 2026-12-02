@@ -3756,7 +3756,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
     bool texgen = false;
     if (!vsh) {
         for (const GpuTexCoordGen& tc : d.texcoords) {
-            if ((tc.gen != 0u && tc.gen <= 4u && !d.pretransformed) || (tc.transform & 0xFFu) != 0u) texgen = true;
+            if ((tc.gen != 0u && tc.gen <= 4u && !d.pretransformed) || (tc.transform & 0x1FFu) != 0u) texgen = true;
         }
     }
 
@@ -4204,7 +4204,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     std::memcpy(out.m, in.matrix, sizeof(out.m));
                     out.cfg[0] = in.gen <= 4u ? in.gen : 0u;
                     const uint32_t count = in.transform & 0xFFu;
-                    out.cfg[1] = count <= 4u ? in.transform & 0x1FFu : 0u;
+                    out.cfg[1] = (in.transform & 0x100u) | (count <= 4u ? count : 0u); // PROJECTED | COUNT (garbage count = 0)
                     // Components of the input set (D3D9 pads the rest with 1, 0 before the matrix).
                     // An absent set reads (0, 0, 0, 1): already 4 components.
                     const uint32_t dims = FormatComponents(d.attrs[kGpuAttrTex0 + (in.index & 7u)].format);
@@ -4310,6 +4310,11 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             misc.fog_mode[0] = d.fog_enable ? 1u : 0u;
             misc.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
             misc.fog_mode[2] = d.fog_wfog ? 1u : 0u;
+            // ps_1_0..1_3 `tex tN`: D3DTTFF_PROJECTED of stage N (the COUNT bits do not matter to the
+            // pixel side; Sims 2 sets PROJECTED alone with a vertex shader, 0x6c0650 / 0x6c0bc0).
+            for (uint32_t s = 0; s < kGpuMaxTexCoords; ++s) {
+                if (d.texcoords[s].transform & 0x100u) misc.clip_enable[1] |= 1u << s;
+            }
             if (!m.EncFragmentBytes(&misc, sizeof(misc), kMslPsMiscBuffer)) return false;
             for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                 if (!(sampler_mask & (1u << s))) continue;
@@ -4334,7 +4339,12 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 // has texture: 1 = 2D at texture(s), 2 = cube at texture(kFfCubeTextureBase + s) (FFP-01).
                 fu.stages[s].misc[1] = st.texture && !(fb_unread & (1u << s)) ? (st.texture_type == GpuTextureType::Cube ? 2u : 1u) : 0u;
                 const uint32_t tt = d.texcoords[s].transform;
-                fu.stages[s].misc[2] = ((tt & 0x100u) && (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u) ? 1u : 0u;
+                // D3DTTFF_PROJECTED divides by w whatever the COUNT bits (the vertex side moved the
+                // divisor there), also behind a vertex shader (Windows, Wine visual.c
+                // test_texture_transform_flags; wined3d settings->op[i].projected). POSITIONT keeps
+                // COUNT1..4 only: native results there are inconsistent (the Wine test skips them).
+                const bool count_ok = (tt & 0xFFu) >= 1u && (tt & 0xFFu) <= 4u;
+                fu.stages[s].misc[2] = ((tt & 0x100u) && (!d.pretransformed || count_ok)) ? 1u : 0u;
                 std::memcpy(fu.stages[s].bump, st.bump_mat, sizeof(fu.stages[s].bump));
                 fu.stages[s].bump_l[0] = st.bump_lscale;
                 fu.stages[s].bump_l[1] = st.bump_loffset;
