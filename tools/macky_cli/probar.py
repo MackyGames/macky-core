@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from . import comun
 
@@ -24,6 +25,7 @@ def configurar(p):
                    help="normal, mtl (MTL_DEBUG_LAYER=1), legacy (MACKY_GPU_LEGACY=1); repetible; por defecto todos")
     p.add_argument("-R", dest="regex", metavar="REGEX", help="solo las pruebas que casan (como ctest -R)")
     p.add_argument("--sin-build", action="store_true", help="no compila, solo corre ctest")
+    p.add_argument("--espera", type=float, default=900, help="segundos para esperar el turno de otra sesión (900)")
     p.add_argument("--lineas", type=int, default=6, help="líneas de salida por prueba fallida (6)")
     comun.agregar_flags_salida(p)
 
@@ -73,7 +75,31 @@ def ultimas(salida, n):
     return [l[:200] for l in sel]
 
 
+def tomar_turno(ruta, espera):
+    """Candado compartido entre sesiones (mkdir es atómico). True si se tomó; nunca borra el ajeno."""
+    fin = time.monotonic() + espera
+    while True:
+        try:
+            os.mkdir(ruta)
+            return True
+        except FileExistsError:
+            if time.monotonic() >= fin:
+                return False
+            time.sleep(min(2, max(0.05, fin - time.monotonic())))
+
+
 def ejecutar(args):
+    candado = os.environ.get("MACKY_BENCH_LOCK", "/tmp/macky_bench.lock")
+    if not tomar_turno(candado, args.espera):
+        print("Otra sesión está compilando o midiendo (%s). No se corrió nada; prueba más tarde o usa --espera." % candado)
+        return 3
+    try:
+        return _ejecutar(args)
+    finally:
+        os.rmdir(candado)
+
+
+def _ejecutar(args):
     modos = args.modo or ["todos"]
     if "todos" in modos:
         modos = list(MODOS)
@@ -81,7 +107,11 @@ def ejecutar(args):
     bd = args.build_dir if os.path.isabs(args.build_dir) else os.path.join(raiz, args.build_dir)
     L, datos, malo = [], {"build": None, "modos": {}}, 0
     if not args.sin_build:
-        code, out = correr(["cmake", "--build", bd, "-j"], cwd=raiz)
+        code, out = 0, ""
+        if not os.path.exists(os.path.join(bd, "CMakeCache.txt")):  # clon nuevo
+            code, out = correr(["cmake", "-S", raiz, "-B", bd, "-G", "Ninja"], cwd=raiz)
+        if code == 0:
+            code, out = correr(["cmake", "--build", bd, "-j"], cwd=raiz)
         datos["build"] = {"codigo": code}
         if code != 0:
             err = [l for l in out.splitlines() if re.search(r"error|Error|undefined|fatal", l)] or out.splitlines()

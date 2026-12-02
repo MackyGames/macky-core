@@ -444,7 +444,7 @@ class TestProbar(Base):
 
     def test_exit_code_y_modos(self):
         d = self.falsos(CTEST_FALLO, 8)
-        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"])
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], MACKY_BENCH_LOCK=os.path.join(d, "turno"))
         c, out, _ = self.macky("probar", env=env)
         self.assertEqual(c, 1)
         self.assertIn("FALLÓ test_b", out)
@@ -455,10 +455,21 @@ class TestProbar(Base):
     def test_verde(self):
         ok = "1/1 Test #1: t ......   Passed    0.01 sec\n\n100% tests passed, 0 tests failed out of 1\n"
         d = self.falsos(ok, 0)
-        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"])
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], MACKY_BENCH_LOCK=os.path.join(d, "turno"))
         c, out, _ = self.macky("probar", "--modo", "normal", "-R", "t", env=env)
         self.assertEqual(c, 0)
         self.assertIn("todo en verde", out)
+        self.assertFalse(os.path.exists(os.path.join(d, "turno")))  # siempre lo suelta
+
+    def test_turno_ajeno(self):
+        d = self.falsos(CTEST_FALLO, 8)
+        turno = os.path.join(d, "turno")
+        os.mkdir(turno)
+        env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], MACKY_BENCH_LOCK=turno)
+        c, out, _ = self.macky("probar", "--espera", "0", env=env)
+        self.assertEqual(c, 3)
+        self.assertTrue(os.path.isdir(turno))  # no borra el turno de otro
+        self.assertFalse(os.path.exists(os.path.join(d, "modos")))  # no corrió nada
 
 
 class TestNuevo(Base):
