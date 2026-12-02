@@ -575,17 +575,28 @@ struct Bridge {
         cpu_frame_targets.erase(obj);
     }
 
-    uint32_t AllocMem(uint32_t bytes) {
+    // A reused staging block keeps its old bytes unless `zero`: the lock paths zero only the part
+    // they do not fill from `host` (zeroing whole vertex buffers on every Lock cost Sims 2 ~29 % of
+    // the emulator thread in Bridge::AllocMem, sample of sims2-mac on 2026-12-01).
+    uint32_t AllocMem(uint32_t bytes, bool zero = true) {
         bytes = (std::max(bytes, 16u) + 15u) & ~15u;
         auto it = free_blocks.find(bytes);
         if (it != free_blocks.end()) {
             const uint32_t va = it->second;
             free_blocks.erase(it);
-            std::vector<uint8_t> zero(bytes, 0);
-            exec->WriteGuestBytes(va, zero.data(), zero.size());
+            if (zero) ZeroGuest(va, bytes);
             return va;
         }
         return exec->GuestAlloc(bytes);
+    }
+
+    void ZeroGuest(uint32_t va, uint32_t bytes) {
+        static const std::vector<uint8_t> kZero(64u * 1024u, 0);
+        for (uint32_t off = 0; off < bytes;) {
+            const uint32_t n = std::min<uint32_t>(bytes - off, static_cast<uint32_t>(kZero.size()));
+            exec->WriteGuestBytes(va + off, kZero.data(), n);
+            off += n;
+        }
     }
 
     void FreeMem(uint32_t va, uint32_t bytes) {
@@ -749,10 +760,12 @@ struct Bridge {
         if (sub >= r.mem.size()) { r.mem.resize(sub + 1u, 0u); r.host.resize(sub + 1u); }
         if (r.mem[sub]) return r.mem[sub]; // nested lock: same block
         const uint32_t bytes = SubresourceBytes(r, sub);
-        const uint32_t va = AllocMem(bytes);
-        if (!va) return 0;
         const auto& h = r.host[sub];
-        if (!h.empty() && !(flags & 0x2000u)) exec->WriteGuestBytes(va, h.data(), std::min<size_t>(h.size(), bytes));
+        const bool discard = (flags & 0x2000u) != 0;
+        // Zero only when `host` does not cover the whole block (Unlock reads all of it back).
+        const uint32_t va = AllocMem(bytes, discard || h.size() < bytes);
+        if (!va) return 0;
+        if (!h.empty() && !discard) exec->WriteGuestBytes(va, h.data(), std::min<size_t>(h.size(), bytes));
         r.mem[sub] = va;
         return va;
     }
@@ -768,12 +781,16 @@ struct Bridge {
         const uint32_t lo = std::min(offset, r.size);
         const uint32_t hi = size == 0 ? r.size : static_cast<uint32_t>(std::min<uint64_t>(r.size, uint64_t{offset} + size));
         const std::vector<uint8_t>& h = r.host[0];
+        // Only [lock_lo, lock_hi) goes back to `host` at Unlock, so only that range is filled:
+        // from `host`, and with zeros where `host` never held data (a buffer never written).
         auto copy_in = [&](uint32_t a, uint32_t z) {
-            z = std::min<uint32_t>(z, static_cast<uint32_t>(h.size()));
-            if (z > a) exec->WriteGuestBytes(r.mem[0] + a, h.data() + a, z - a);
+            const uint32_t hz = std::min<uint32_t>(z, static_cast<uint32_t>(h.size()));
+            if (hz > a) exec->WriteGuestBytes(r.mem[0] + a, h.data() + a, hz - a);
+            const uint32_t za = std::max(a, hz);
+            if (z > za) ZeroGuest(r.mem[0] + za, z - za);
         };
         if (!r.mem[0]) {
-            const uint32_t va = AllocMem(std::max(1u, r.size));
+            const uint32_t va = AllocMem(std::max(1u, r.size), false);
             if (!va) return 0;
             r.mem[0] = va;
             r.lock_lo = lo;
@@ -4152,11 +4169,12 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[7] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDeviceCaps(pCaps)
         if (!a[1] || !b->dev.init.write_caps) return kInvalidCall;
         b->dev.init.write_caps(e, a[1]);
-        // In software vertex processing the device has 8192 vertex shader float constants and
-        // says so in MaxVertexShaderConst (D3DCAPS9 offset 200; DXVK d3d9_device.cpp
-        // GetDeviceCaps: m_isSWVP ? MaxFloatConstantsSoftware). Sims2EP9.exe 0x6b2b21..0x6b2b53
-        // reads this under SetSoftwareVertexProcessing(TRUE) to validate its skinning shaders.
-        if (b->dev.sw_vp && b->dev.vs_f_max > 256u) e.WriteGuestU32(a[1] + 200u, b->dev.vs_f_max);
+        // MaxVertexShaderConst stays 256 also under SetSoftwareVertexProcessing(TRUE), although
+        // native d3d9 / DXVK say 8192 there (d3d9_device.cpp GetDeviceCaps, m_isSWVP) and the
+        // device accepts that many (VsConstFRegs). Announcing 8192 (b054fa8) made Sims2EP9.exe
+        // (0x6b2b21..0x6b2b53, clamp to 1024 at 0x6b0b40) take a path that dropped the
+        // neighbourhood from 820-863M to 120-150M steps/s (47-56 -> 36-41 FPS, dips to 2) and did
+        // not fix the red T-pose portraits (sims2-mac, 2026-12-01). Open: which path, and why.
         return kOk;
     });
     s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(iSwapChain, pMode)
