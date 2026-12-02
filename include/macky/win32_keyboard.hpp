@@ -112,9 +112,12 @@ struct KeyboardProfile {
     // Mac keyboards have F13-F15 where a PC has PrintScreen/ScrollLock/Pause (SDL reports the PC
     // names): send VK_F13..VK_F15.
     bool mac_f13_f15 = false;
+    // Mac edit chord sent as the keys a Windows game binds (needs cmd_as_ctrl): Cmd+Shift+Z (redo)
+    // arrives as Ctrl+Y, with Shift lifted for the guest while the key is held.
+    bool mac_chords = false;
     // Profile of the Mac release of The Sims 2 (Aspyr), documented in
-    // sims2-mac/knowledge/exe/teclado-aspyr.md (cmd_as_ctrl is our choice, not Aspyr's).
-    static KeyboardProfile Sims2Mac() { return {true, false, false, true}; }
+    // sims2-mac/knowledge/exe/teclado-aspyr.md (cmd_as_ctrl and mac_chords are our choice, not Aspyr's).
+    static KeyboardProfile Sims2Mac() { return {true, false, false, true, true}; }
 };
 
 class HostKeyboard {
@@ -127,13 +130,26 @@ public:
     void OnText(const std::string& utf8, std::vector<PostedMessage>& out);
     // Window lost focus: WM_KEYUP for every key still down.
     void OnFocusLost(std::vector<PostedMessage>& out);
+    // Host keys held (Option; Control or, with cmd_as_ctrl, Cmd).
     bool AltDown() const { return down_[0xE2] || down_[0xE6]; }
     bool CtrlDown() const {
         return down_[0xE0] || down_[0xE4] || (profile_.cmd_as_ctrl && (down_[0xE3] || down_[0xE7]));
     }
+    static constexpr int kModSlots = 6; // guest left/right Shift, Ctrl, Alt
 private:
+    int ModSlot(unsigned hid) const;   // guest modifier a host key holds, -1 for none
+    bool SlotHeld(int slot) const;      // some host key holds that guest modifier
+    bool CmdDown() const;
+    unsigned MacChord(unsigned hid) const; // HID the guest gets for a Mac chord on `hid`, 0 for none
+    void SetGuestMod(int slot, bool down, std::vector<PostedMessage>& out);
+    void Emit(const KeyInfo& ki, bool down, bool repeat, std::vector<PostedMessage>& out);
     KeyboardProfile profile_;
     std::array<bool, 256> down_{};
+    std::array<bool, kModSlots> guest_mod_{};    // modifier down as the guest last saw it
+    std::array<bool, kModSlots> chord_lifted_{}; // lifted for the guest while the chord key is held
+    unsigned chord_hid_ = 0;                     // host key of the active Mac chord
+    KeyInfo chord_key_{};                        // key the guest gets for it
+    bool drop_lifted_ = false;                   // focus lost: do not put lifted modifiers back
     uint32_t last_lparam_ = 1;
 };
 
