@@ -1130,6 +1130,10 @@ struct MetalBackend::Impl {
         MTLViewport viewport{};
         MTLScissorRect scissor{};
         float blend[4]{};
+        // Fragment textures and samplers bound in this encoder (strong, like `pipeline`; held at
+        // most until the pass ends).
+        id<MTLTexture> ftex[kGpuMaxSamplers]{};
+        id<MTLSamplerState> fsmp[kGpuMaxSamplers]{};
     } enc_shadow;
     void ResetEncShadow() { enc_shadow = EncShadow{}; }
 
@@ -1250,10 +1254,14 @@ struct MetalBackend::Impl {
         return true;
     }
     void EncFragmentTexture(id<MTLTexture> t, uint32_t index) {
+        if (enc_shadow.ftex[index] == t) return;
+        enc_shadow.ftex[index] = t;
         MACKY_IF_M4(*this) { [M4().ftable setTexture:t.gpuResourceID atIndex:index]; return; }
         [off_encoder setFragmentTexture:t atIndex:index];
     }
     void EncFragmentSampler(id<MTLSamplerState> st, uint32_t index) {
+        if (enc_shadow.fsmp[index] == st) return;
+        enc_shadow.fsmp[index] = st;
         MACKY_IF_M4(*this) { [M4().ftable setSamplerState:st.gpuResourceID atIndex:index]; return; }
         [off_encoder setFragmentSamplerState:st atIndex:index];
     }
@@ -4370,13 +4378,22 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             fu.fog_mode[1] = d.fog_table_mode <= 3u ? d.fog_table_mode : 0u;
             fu.fog_mode[2] = d.fog_wfog ? 1u : 0u;
             if (!m.EncFragmentBytes(&fu, sizeof(fu), 20)) return false;
+            // ff_fragment declares a 2D texture, a cube and a sampler per stage: every slot holds one of
+            // its own type (white when the stage does not read it), bound only when it changes. A stage
+            // without a texture never samples, so any sampler does.
             for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
                 const GpuTextureStage& st = d.stages[s];
                 const uint64_t th_handle = s < stage_count && !(fb_unread & (1u << s)) ? st.texture : 0;
+                if (!th_handle) {
+                    m.EncFragmentTexture(m.fallback_white_tex, s);
+                    m.EncFragmentTexture(m.fallback_white_cube, kFfCubeTextureBase + s);
+                    if (!m.enc_shadow.fsmp[s]) m.EncFragmentSampler(m.SamplerFor(st), s);
+                    continue;
+                }
                 const bool cube = st.texture_type == GpuTextureType::Cube;
-                // Every stage binds a 2D texture and a cube (white when unused): ff_fragment declares both.
                 m.EncFragmentTexture(fb.bind[s] ? fb.bind[s] : m.TextureFor(cube ? 0 : th_handle, GpuTextureType::Tex2D, st.srgb != 0), s);
-                m.EncFragmentTexture(m.TextureFor(cube ? th_handle : 0, GpuTextureType::Cube, st.srgb != 0), kFfCubeTextureBase + s);
+                m.EncFragmentTexture(cube ? m.TextureFor(th_handle, GpuTextureType::Cube, st.srgb != 0) : m.fallback_white_cube,
+                                     kFfCubeTextureBase + s);
                 m.EncFragmentSampler(m.SamplerFor(st), s);
                 m.MarkUse(th_handle);
             }
