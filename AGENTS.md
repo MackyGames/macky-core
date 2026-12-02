@@ -24,6 +24,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | Qué falta o qué sigue | [KANBAN.md](KANBAN.md) |
 | Arquitectura, traducción de CPU y fases | [PLAN.md](PLAN.md) |
 | Diseño de DirectX sobre Metal | [docs/directx-arquitectura.md](docs/directx-arquitectura.md) y [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md) |
+| Preparar un clon, analizar un `.exe`, resumir un log, leer una función o correr pruebas con poca salida | [tools/README.md](tools/README.md): `tools/preparar.sh` y `tools/macky` |
 | Medir rendimiento | [docs/medicion.md](docs/medicion.md) |
 | Un síntoma que ya pudo salir en otro juego | [docs/sintomas.md](docs/sintomas.md) |
 | Código de un referente (Wine, vkd3d, vkd3d-proton, DXVK, DXMT, MoltenVK, Proton, NotProton, cnc-ddraw, DDrawCompat, x86recomp, MacBox, nativeps5) | `referentes/<nombre>/`, clones de solo lectura fuera de git. `tools/referentes.sh` los clona o actualiza (agrega un repo nuevo a su lista). Se estudian mecanismos y se citan; nunca se compila ni se copia código de ahí |
@@ -35,6 +36,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 - **Verificación antes de commitear:** `ctest --test-dir build --output-on-failure` en verde. Si tocaste GPU, córrelo también con `MTL_DEBUG_LAYER=1` (cero errores de validación) y con `MACKY_GPU_LEGACY=1`.
 - **Lo usan varios juegos a la vez.** Las sesiones de `sims2-mac`, `aomretold-mac` y otros commitean aquí en paralelo: aplica la regla de [varias sesiones sobre el mismo repo](../AGENTS.md#cómo-trabajamos-sesiones-y-agentes) con especial cuidado.
 - **Avisa a los juegos.** Cuando aterrice algo que un juego pidió, deja el hash y el resultado de `ctest` para que ese juego recompile.
+- **Antes de leer un log entero o correr pruebas a mano, usa `tools/macky log` y `tools/macky probar`.** Herramientas nuevas van en `tools/`, no en otro repo; las externas, fijadas en `tools/externas.lock`.
 - **`docs/sintomas.md` vive aquí pero es de todo el org:** cualquier repo agrega filas.
 
 ## Caché compartida y semillas firmadas (para todos los juegos)

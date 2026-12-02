@@ -22,3 +22,4 @@
 | metal | `metal/metal-translation-layers.md` | MoltenVK and DXMT on Metal: argument buffers, residency sets, hazard tracking, fences and Metal 4 encoder barriers, render pass merging and clears as load actions, shader caches and async compile, Metal limits, DXMT encode thread, licenses |
 | macbox | `macbox/setup-pinning-and-state.md` | MacBox (Wine/Rosetta/D3DMetal launcher): pinned engine checkout and verification, user-supplied runtime import and dylib relocation, platform checks, state folder layout, state import, locking, provenance and license rules |
 | macbox | `macbox/launch-and-ux.md` | MacBox launching: fixed launch profile, environment isolation, per-run logs with JSON manifest, dry-run, engine pin updates, CLI/double-click UX, validation report style |
+| ghidra | `ghidra/apple-silicon-setup.md` | Ghidra 12.1.4 on Apple Silicon: missing decompiler, x86_64 Makefile trap, arm64 build, heap variable, project path limits |
