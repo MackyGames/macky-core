@@ -6,6 +6,8 @@
 
 namespace macky {
 
+static std::function<void(uint32_t, uint32_t)> g_pipeline_progress;
+
 namespace {
 
 struct MetalVertex {
@@ -365,6 +367,7 @@ HRESULT IDirect3D9::CreateDevice(
     const uint32_t height = presentation_params->BackBufferHeight > 0 ? presentation_params->BackBufferHeight : 720;
 
     auto backend = std::make_unique<MetalBackend>();
+    if (g_pipeline_progress) backend->SetPrepareProgressCallback(g_pipeline_progress);
     if (!backend->Initialize(sdl_window, width, height, MACKY_METALLIB_PATH)) {
         return E_FAIL;
     }
@@ -376,6 +379,8 @@ HRESULT IDirect3D9::CreateDevice(
 void IDirect3D9::Release() {
     delete this;
 }
+
+void SetPipelinePrepareProgress(std::function<void(uint32_t, uint32_t)> fn) { g_pipeline_progress = std::move(fn); }
 
 IDirect3D9* Direct3DCreate9(UINT sdk_version) {
     if (sdk_version != D3D_SDK_VERSION) {

@@ -120,6 +120,7 @@ add_library(macky_core STATIC
     src/shared_cache/seed_update.cpp
     src/shared_cache/state.cpp
     src/shared_cache/ed25519.cpp
+    src/prepare/prepare.cpp
     "${LIFTED_RUNTIME_HEADER}"
 )
 
@@ -627,6 +628,31 @@ add_executable(test_seed_update tests/test_seed_update.cpp)
 target_link_libraries(test_seed_update PRIVATE macky_core)
 target_compile_options(test_seed_update PRIVATE -UNDEBUG)
 add_test(NAME seed_update COMMAND test_seed_update)
+
+add_executable(test_prepare tests/test_prepare.cpp)
+target_link_libraries(test_prepare PRIVATE macky_core)
+target_compile_options(test_prepare PRIVATE -UNDEBUG)
+add_test(NAME prepare COMMAND test_prepare)
+
+# "Preparing the game": puts macky_recomp inside <target>.app/Contents/Helpers (signed there) and,
+# with COVERAGE_DIR, the coverage maps (addresses and edges only, never game bytes) into
+# Resources/coverage/<sha256>/. The module itself is never packaged: it is built on the user's Mac.
+function(macky_bundle_recomp target)
+    cmake_parse_arguments(ARG "" "COVERAGE_DIR" "" ${ARGN})
+    add_dependencies(${target} macky_recomp)
+    set(_helpers "$<TARGET_BUNDLE_CONTENT_DIR:${target}>/Helpers")
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_helpers}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:macky_recomp>" "${_helpers}/macky_recomp"
+        COMMAND codesign --force --sign - "${_helpers}/macky_recomp"
+        COMMENT "Copying and signing macky_recomp into ${target}.app/Contents/Helpers")
+    if(ARG_COVERAGE_DIR AND EXISTS "${ARG_COVERAGE_DIR}")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${ARG_COVERAGE_DIR}"
+                    "$<TARGET_BUNDLE_CONTENT_DIR:${target}>/Resources/coverage"
+            COMMENT "Copying coverage maps into ${target}.app")
+    endif()
+endfunction()
 
 # Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
 find_package(Python3 COMPONENTS Interpreter)

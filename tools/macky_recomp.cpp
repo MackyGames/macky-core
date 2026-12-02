@@ -2,7 +2,7 @@
 //
 //   macky_recomp <pe32.exe> --coverage <dir> --out <module.dylib>
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
-//                [--lift-section NAME]... [--explain 0xVA]...
+//                [--lift-section NAME]... [--explain 0xVA]... [--progress]
 //
 // --explain 0xVA (repeatable): after lifting, print for each VA the functions whose blocks
 // contain it (block kind, interpreter-stub reason) and whether it is a native entry; then exit
@@ -91,6 +91,7 @@ int main(int argc, char** argv) {
     std::string exe, coverage_dir, out, work_dir;
     std::vector<std::string> extra_sections;
     std::vector<uint32_t> explain_vas;
+    bool progress = false; // --progress: "MACKY_PROGRESS <analyze|compile|link> <done> <total>" lines for macky/prepare.hpp
     size_t max_funcs = 0, chunk_funcs = 250;
     unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
     for (int i = 1; i < argc; ++i) {
@@ -104,6 +105,7 @@ int main(int argc, char** argv) {
         if (a == "--coverage") { if (!value(coverage_dir)) return Usage(), 1; }
         else if (a == "--out") { if (!value(out)) return Usage(), 1; }
         else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
+        else if (a == "--progress") progress = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
         else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
         else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
@@ -119,6 +121,10 @@ int main(int argc, char** argv) {
     if (work_dir.empty()) work_dir = out + ".work";
     if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
+    auto report = [&](const char* stage, size_t done, size_t total) {
+        if (progress) std::cout << "MACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
+    };
+    report("analyze", 0, 1);
 
     macky::PeImage pe;
     if (!pe.LoadFromFile(exe)) {
@@ -200,6 +206,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double lift_s = Seconds(t_lift);
+    report("analyze", 1, 1);
 
     size_t fully_native = 0, partial = 0, interp_only = 0;
     std::map<macky::X86FallbackReason, size_t> stubs;
@@ -333,6 +340,7 @@ int main(int argc, char** argv) {
                 const size_t n = done.fetch_add(1) + 1;
                 std::lock_guard<std::mutex> lock(log_mu);
                 std::cout << "\r  compiled " << n << "/" << dirty << std::flush;
+                report("compile", n, dirty);
             }
         });
     }
@@ -343,6 +351,7 @@ int main(int argc, char** argv) {
 
     // Link to a temporary name and rename: a half-written module is never loadable.
     const auto t_link = std::chrono::steady_clock::now();
+    report("link", 0, 1);
     fs::path out_path(out);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
     const std::string tmp_out = out + ".tmp";
@@ -358,6 +367,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double link_s = Seconds(t_link);
+    report("link", 1, 1);
     const auto size = fs::file_size(out, ec);
     std::cout << "  compile " << cc_s << " s, link " << link_s << " s, total " << Seconds(t_start) << " s\n"
               << "  module " << out << ": " << (size / 1024) << " KB, " << mod.entries.size()
