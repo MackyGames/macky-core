@@ -2869,6 +2869,25 @@ void LogOncePv(const char* what) {
     if (said.insert(what).second) std::fprintf(stderr, "[x86 D3D9] ProcessVertices: %s (open)\n", what);
 }
 
+std::string ElementDescription(const VertexElement& e);
+
+std::string ElementList(const std::vector<VertexElement>& els) {
+    std::string r;
+    for (const VertexElement& e : els) r += (r.empty() ? "" : "; ") + ElementDescription(e) + " @" + std::to_string(e.offset);
+    return r.empty() ? "no elements" : r;
+}
+
+// Every D3DERR_INVALIDCALL of ProcessVertices says why (Sims 2 portraits: slot85 -> 0x8876086c
+// twelve times with no line, a silent branch). `key` names the reason; the first 8 of each
+// reason are printed with their details.
+uint32_t PvFail(const std::string& key, const std::string& detail = {}) {
+    static std::map<std::string, int> said;
+    if (said[key]++ < 8)
+        std::fprintf(stderr, "[x86 D3D9] ProcessVertices -> D3DERR_INVALIDCALL: %s%s%s\n", key.c_str(), detail.empty() ? "" : " | ",
+                     detail.c_str());
+    return kInvalidCall;
+}
+
 // Output layout of ProcessVertices: the declaration, else the destination buffer's FVF. The
 // vertex must be pre-transformed (POSITIONT, FLOAT4, stream 0).
 struct PvLayout {
@@ -2878,18 +2897,28 @@ struct PvLayout {
 };
 
 uint32_t PvOutputLayout(Bridge& b, const Res& dst, uint32_t decl_obj, uint32_t dst_index, uint32_t count, PvLayout& L) {
-    if (const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr) {
+    const Res* decl = decl_obj ? b.Find(decl_obj) : nullptr;
+    if (decl_obj && !decl) LogOncePv("output declaration not found: the destination FVF is used");
+    if (decl) {
         ElementsFromDecl(decl->blob, L.els);
         for (const VertexElement& el : L.els) if (el.stream == 0) L.stride = std::max(L.stride, el.offset + DeclTypeBytes(el.type));
     } else if (dst.fvf) {
         L.stride = ElementsFromFvf(dst.fvf, L.els);
     } else {
-        return kInvalidCall;
+        return PvFail("no output declaration and the destination buffer has no FVF", "dst size " + std::to_string(dst.size));
     }
+    const std::string where = decl ? "output decl: " + ElementList(L.els) : "dst FVF " + std::to_string(dst.fvf) + ": " + ElementList(L.els);
     const VertexElement* p = FindElement(L.els, 9, 0); // POSITIONT
-    if (!p || p->stream != 0 || p->type != 3 || L.stride == 0) return kInvalidCall;
+    if (!p) return PvFail("output layout without POSITIONT#0", where);
+    if (p->stream != 0) return PvFail("output POSITIONT#0 not in stream 0", where);
+    if (p->type != 3) return PvFail("output POSITIONT#0 is not FLOAT4", where);
+    if (L.stride == 0) return PvFail("output layout with stride 0", where);
     L.pos = *p;
-    if (uint64_t{dst_index + count} * L.stride > dst.size) return kInvalidCall;
+    if (uint64_t{dst_index} + count > dst.size / L.stride)
+        return PvFail("destination range past the buffer",
+                      "DestIndex " + std::to_string(dst_index) + " + VertexCount " + std::to_string(count) + " vertices x stride " +
+                          std::to_string(L.stride) + " = " + std::to_string((uint64_t{dst_index} + count) * L.stride) + " bytes > buffer " +
+                          std::to_string(dst.size) + "; " + where);
     return kOk;
 }
 
@@ -2905,9 +2934,16 @@ struct PvSource {
         for (const VertexElement& el : els) {
             if (el.stream >= 16 || data[el.stream]) continue;
             Res* vb = b.Find(d->streams[el.stream][0]);
-            if (!vb) return false;
+            if (!vb) {
+                PvFail("input stream without a vertex buffer bound", "stream " + std::to_string(el.stream) + " (" + ElementDescription(el) +
+                                                                         "); input " + ElementList(els));
+                return false;
+            }
             data[el.stream] = SubData(b, *vb, 0, keep);
-            if (!data[el.stream]) return false;
+            if (!data[el.stream]) {
+                PvFail("input stream buffer without data", "stream " + std::to_string(el.stream) + " size " + std::to_string(vb->size));
+                return false;
+            }
         }
         return true;
     }
@@ -3034,10 +3070,7 @@ uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
         if (!err.empty()) { slot->runner.reset(); slot->error = err; }
         else slot->written = ir::IrWrittenOutputs(slot->prog);
     }
-    if (!slot->runner) {
-        LogOncePv(("vertex shader cannot run on the CPU: " + slot->error).c_str());
-        return kInvalidCall;
-    }
+    if (!slot->runner) return PvFail("vertex shader cannot run on the CPU", slot->error);
     const Bridge::SwVertexShader& sw = *slot;
 
     std::vector<VertexElement> in_els;
@@ -3079,10 +3112,7 @@ uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
             if (p && !ReadDeclElement(p, el->type, st.in[in.reg])) LogOncePv("vertex shader input in an unsupported declaration type (UDEC3 / DEC3N)");
         }
         std::string err;
-        if (!sw.runner->Run(st, &err)) {
-            LogOncePv(("vertex shader failed on the CPU: " + err).c_str());
-            return kInvalidCall;
-        }
+        if (!sw.runner->Run(st, &err)) return PvFail("vertex shader failed on the CPU", err);
         uint8_t* ov = out.data() + static_cast<size_t>(v) * L.stride;
         if (!(flags & kPvDoNotCopyData)) PvCopyData(L, in_els, src, sv, ov, false, 0.0f);
         float clip[4] = {0, 0, 0, 1};
@@ -3129,7 +3159,8 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     const uint32_t src_start = a[1], dst_index = a[2], count = a[3], dst_obj = a[4], decl_obj = a[5], flags = a[6];
     constexpr uint32_t kPvDoNotCopyData = 1u;
     Res* dst = b.Find(dst_obj);
-    if (!dst || dst->kind != Kind::VertexBuffer) return kInvalidCall;
+    if (!dst) return PvFail("pDestBuffer is not a known object", "object " + std::to_string(dst_obj));
+    if (dst->kind != Kind::VertexBuffer) return PvFail("pDestBuffer is not a vertex buffer", "kind " + std::to_string(static_cast<int>(dst->kind)));
     if (count == 0) return kOk;
     if (d.vs) return ProcessVerticesVs(b, a, *dst);
 
@@ -3141,7 +3172,7 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     if (d.use_fvf || !d.vdecl) ElementsFromFvf(d.fvf, in_els);
     else if (const Res* decl = b.Find(d.vdecl)) ElementsFromDecl(decl->blob, in_els);
     const VertexElement* in_pos = FindElement(in_els, 0, 0);
-    if (!in_pos) return kInvalidCall;
+    if (!in_pos) return PvFail("fixed function: input layout without POSITION#0", ElementList(in_els));
     PvSource src;
     if (!src.Bind(b, in_els)) return kInvalidCall;
     auto elem_ptr = [&src](const VertexElement& el, uint32_t v) { return src.At(el, v); };
@@ -3155,7 +3186,7 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     const VertexElement* in_w = FindElement(in_els, 1, 0);
     const VertexElement* in_i = FindElement(in_els, 2, 0);
     const VertexElement* in_pos1 = FindElement(in_els, 0, 1);
-    if (blend == 255u && !in_pos1) return kInvalidCall; // tweening needs POSITION1
+    if (blend == 255u && !in_pos1) return PvFail("fixed function: D3DVBF_TWEENING without POSITION#1 in the input", ElementList(in_els));
     if (RsOr(d, 137, 1) != 0 && (FindElement(L.els, 10, 0) || FindElement(L.els, 10, 1)) && FindElement(in_els, 3, 0))
         LogOncePv("D3DRS_LIGHTING: colours copied unlit");
     float vp_mat[16];
@@ -3165,13 +3196,13 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     for (uint32_t v = 0; v < count; ++v) {
         const uint32_t sv = src_start + v;
         const uint8_t* pp = elem_ptr(*in_pos, sv);
-        if (!pp) return kInvalidCall;
+        if (!pp) return PvFail("fixed function: source vertex past its stream", "SrcStartIndex + " + std::to_string(v) + " = " + std::to_string(sv));
         float p[4];
         ReadDeclElement(pp, in_pos->type, p);
         if (blend == 255u) {
             float p1[4];
             const uint8_t* pp1 = elem_ptr(*in_pos1, sv);
-            if (!pp1) return kInvalidCall;
+            if (!pp1) return PvFail("fixed function: POSITION#1 past its stream", "vertex " + std::to_string(sv));
             ReadDeclElement(pp1, in_pos1->type, p1);
             for (int k = 0; k < 3; ++k) p[k] = p[k] + (p1[k] - p[k]) * tween;
         }
