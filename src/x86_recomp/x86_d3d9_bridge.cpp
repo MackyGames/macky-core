@@ -3334,6 +3334,17 @@ void RefreshDrawCache(Bridge& b) {
             if ((t[11] & 0xFFFFu) >= kGpuMaxTexCoords) { c.stage_err = "texcoord index > 7"; break; }
             FillSamplerState(st, d.sampler[s]);
         }
+        // ps_1_x texbem / texbeml / bem read the bump environment of the stage they name even with a
+        // pixel shader bound (the stage states still apply to it; "texbem - ps", D3D9 asm reference):
+        // the backend hands these to MackyMisc.bump. Stages past stage_count are not drawn by the FFP.
+        if (d.ps) {
+            for (uint32_t s = 0; s < kGpuMaxStages; ++s) {
+                const auto& t = d.tss[s];
+                for (int k = 0; k < 4; ++k) g.stages[s].bump_mat[k] = tss_f(t[7 + k]);
+                g.stages[s].bump_lscale = tss_f(t[22]);
+                g.stages[s].bump_loffset = tss_f(t[23]);
+            }
+        }
     }
 
     // ---- Output texcoords of the fixed-function vertex stage, one per stage whatever its

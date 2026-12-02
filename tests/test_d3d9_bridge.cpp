@@ -2504,6 +2504,62 @@ void TestBackendProjectedTexcoords(macky::MetalBackend& gpu) {
     ExpectSample("vs_1_1 + ps_1_1 tex, PROJECTED with w = 0", draw(psh, 0x100u, 0), kRed, 0);
     vconst[3] = 4.0f;
 
+    // Same family (stage states a ps_1_x reads): texbem t1, t0 takes D3DTSS_BUMPENVMAT of stage 1
+    // with the pixel shader bound. t0 = (0.5, 0, 0) from a 1x1 texture, BUMPENVMAT00(1) = 1:
+    // t1 = (0.1, 0.1) + (0.5, 0) samples green (before: the matrix read as 0, red).
+    {
+        const std::vector<uint32_t> vs2 = {0xFFFE0101u,
+                                           31, 0x80000000u, Dst(kInput, 0), // dcl_position v0
+                                           1, Dst(4, 0), Src(kInput, 0),    // mov oPos, v0
+                                           1, Dst(6, 0), Src(kConst, 0),    // mov oT0, c0
+                                           1, Dst(6, 1), Src(kConst, 1),    // mov oT1, c1
+                                           kEnd};
+        const std::vector<uint32_t> psb = {0xFFFF0101u, 66, Dst(kTex, 0),            // tex t0
+                                           67, Dst(kTex, 1), Src(kTex, 0),           // texbem t1, t0
+                                           1, Dst(kTemp, 0), Src(kTex, 1), kEnd};    // mov r0, t1
+        const uint64_t vsh2 = gpu.CreateShader(vs2.data(), vs2.size());
+        const uint64_t pshb = gpu.CreateShader(psb.data(), psb.size());
+        const uint64_t du = gpu.CreateTexture(1, 1, macky::GpuTextureFormat::BGRA8);
+        assert(vsh2 && pshb && du);
+        const uint32_t du_texel = 0xFF800000u; // r = 0.5
+        gpu.UploadTexture(du, &du_texel, 4);
+        std::vector<float> c2(256 * 4, 0.0f);
+        c2[0] = 0.5f; c2[1] = 0.5f; c2[3] = 1.0f;  // c0: t0
+        c2[4] = 0.1f; c2[5] = 0.1f; c2[7] = 1.0f;  // c1: t1
+        auto bem = [&](float m00) {
+            macky::GpuDrawDesc g;
+            g.target = rt;
+            g.streams[0].data = v;
+            g.streams[0].size = sizeof(v);
+            g.streams[0].stride = sizeof(PVtx);
+            g.count = 3;
+            g.cull = 1;
+            g.viewport[2] = W; g.viewport[3] = H; g.viewport[5] = 1.0f;
+            g.vertex_shader = vsh2;
+            g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+            g.element_count = 1;
+            g.vs_float = c2.data(); g.vs_int = &ints[0][0]; g.vs_bool = bools;
+            g.pixel_shader = pshb;
+            g.ps_float = pconst.data(); g.ps_int = &ints[0][0]; g.ps_bool = bools;
+            for (uint32_t s = 0; s < 2; ++s) {
+                g.samplers[s].texture = s ? tex : du;
+                g.samplers[s].address_u = g.samplers[s].address_v = 3;
+                g.samplers[s].mag_filter = g.samplers[s].min_filter = 1;
+            }
+            g.stages[1].bump_mat[0] = m00;
+            gpu.ClearRenderTarget(rt, 1, 0xFF000000u, 1.0f, nullptr, 0);
+            const bool drawn = gpu.Draw(g);
+            assert(drawn);
+            std::vector<uint32_t> px(W * H);
+            const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+            assert(read);
+            return px[16 * W + 16];
+        };
+        ExpectSample("ps_1_1 texbem reads BUMPENVMAT of its stage", bem(1.0f), kGreen, 0);
+        ExpectSample("ps_1_1 texbem, BUMPENVMAT 0", bem(0.0f), kRed, 0);
+        gpu.DestroyTexture2D(du);
+    }
+
     // Fixed-function vertex stage, 2D set (u, v) = (0.1, 0.4), no texture matrix in play.
     // PROJECTED alone divides by the last component the set has (v): (0.25, 1) = blue (before:
     // not divided, red). COUNT1 does not apply D3DTS_TEXTURE0 (wined3d compute_texture_matrix;

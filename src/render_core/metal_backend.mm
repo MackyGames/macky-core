@@ -4315,6 +4315,13 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             for (uint32_t s = 0; s < kGpuMaxTexCoords; ++s) {
                 if (d.texcoords[s].transform & 0x100u) misc.clip_enable[1] |= 1u << s;
             }
+            // ps_1_x texbem / texbeml / bem: D3DTSS_BUMPENVMAT00..11 and BUMPENVLSCALE / LOFFSET of
+            // each stage (the bridge fills them in GpuDrawDesc::stages also with a pixel shader).
+            for (uint32_t s = 0; s < kGpuMaxStages && s < 8u; ++s) {
+                std::memcpy(misc.bump_env[s][0], d.stages[s].bump_mat, sizeof(misc.bump_env[s][0]));
+                misc.bump_env[s][1][0] = d.stages[s].bump_lscale;
+                misc.bump_env[s][1][1] = d.stages[s].bump_loffset;
+            }
             if (!m.EncFragmentBytes(&misc, sizeof(misc), kMslPsMiscBuffer)) return false;
             for (uint32_t s = 0; s < kGpuMaxSamplers; ++s) {
                 if (!(sampler_mask & (1u << s))) continue;
