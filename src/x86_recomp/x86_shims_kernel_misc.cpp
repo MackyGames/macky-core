@@ -6,6 +6,7 @@
 #include "macky/win32_vfs.hpp"
 
 #include <cctype>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <string>
@@ -98,6 +99,17 @@ uint32_t FindEntry(X86HybridExecutor& e, uint32_t root, uint32_t dir, const ResI
 
 void RegisterKernelMiscShims(X86HybridExecutor& exec) {
     auto env = std::make_shared<std::map<std::string, std::string>>();
+
+    // FlushInstructionCache(hProcess, lpBaseAddress, dwSize): x86 keeps its instruction cache
+    // coherent, so Windows only returns TRUE; the executor already notices guest writes to code
+    // on its own. The SteamStub 3.1 loader (Sims 2 Legacy, 0xa11e2a73) resolves it for the DRM
+    // module it maps and aborts with "Application load error" when it gets NULL.
+    exec.RegisterImportHandler("FlushInstructionCache", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[3]{};
+        for (auto& v : a) if (!e.Pop32(cpu, v)) return false;
+        cpu.regs[0] = 1u;
+        return true;
+    });
 
     // GetEnvironmentVariableA(lpName, lpBuffer, nSize): the guest sees only what it set itself.
     exec.RegisterImportHandler("GetEnvironmentVariableA", [env](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
@@ -263,6 +275,27 @@ void RegisterKernelMiscShims(X86HybridExecutor& exec) {
             return true;
         });
     }
+    // GetConsoleCP / GetConsoleOutputCP: a GUI process with no console gets 0 (the CRT only asks
+    // after GetConsoleMode succeeds, which it never does here).
+    for (const char* cp : {"GetConsoleCP", "GetConsoleOutputCP"}) {
+        exec.RegisterImportHandler(cp, [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
+            Ret(cpu, 0);
+            return true;
+        });
+    }
+    // WriteConsole{A,W} / ReadConsole{A,W}(hConsole, buffer, count, lpCount, reserved): no console,
+    // FALSE with 0 characters (ERROR_INVALID_HANDLE). The static CRT of the SteamStub DRM module
+    // (steamdrmp.dll) imports both.
+    for (const char* con : {"WriteConsoleA", "WriteConsoleW", "ReadConsoleA", "ReadConsoleW"}) {
+        exec.RegisterImportHandler(con, [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t a[5]{};
+            if (!PopN(cpu, e, a, 5)) return false;
+            if (a[3]) e.WriteGuestU32(a[3], 0u);
+            SetLastError(6u); // ERROR_INVALID_HANDLE
+            Ret(cpu, 0);
+            return true;
+        });
+    }
     exec.RegisterImportHandler("FlushConsoleInputBuffer", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
@@ -280,6 +313,79 @@ void RegisterKernelMiscShims(X86HybridExecutor& exec) {
         uint32_t a[6]{};
         if (!PopN(cpu, e, a, 6)) return false;
         Ret(cpu, 0);
+        return true;
+    });
+
+    // Interlocked SList (x86 SLIST_HEADER: +0 Next, +4 Depth (16 bits), +6 Sequence (16 bits)).
+    // Guest threads never run in parallel inside an import, so plain reads/writes are atomic here.
+    // InitializeSListHead lives in x86_shims_kernel.cpp; the DRM module of SteamStub imports
+    // InterlockedFlushSList, the rest of the family comes with it.
+    auto slist_get = [](X86HybridExecutor& e, uint32_t head, uint32_t& next, uint16_t& depth, uint16_t& seq) {
+        uint32_t w1 = 0;
+        if (!e.ReadGuestU32(head, next) || !e.ReadGuestU32(head + 4u, w1)) return false;
+        depth = static_cast<uint16_t>(w1 & 0xFFFFu);
+        seq = static_cast<uint16_t>(w1 >> 16);
+        return true;
+    };
+    auto slist_set = [](X86HybridExecutor& e, uint32_t head, uint32_t next, uint16_t depth, uint16_t seq) {
+        e.WriteGuestU32(head, next);
+        e.WriteGuestU32(head + 4u, static_cast<uint32_t>(depth) | (static_cast<uint32_t>(seq) << 16));
+    };
+    exec.RegisterImportHandler("InterlockedFlushSList", [slist_get, slist_set](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t head = 0, next = 0;
+        uint16_t depth = 0, seq = 0;
+        if (!e.Pop32(cpu, head) || !slist_get(e, head, next, depth, seq)) return false;
+        if (next) slist_set(e, head, 0u, 0u, seq);
+        Ret(cpu, next);
+        return true;
+    });
+    exec.RegisterImportHandler("InterlockedPushEntrySList", [slist_get, slist_set](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t head = 0, entry = 0, next = 0;
+        uint16_t depth = 0, seq = 0;
+        if (!e.Pop32(cpu, head) || !e.Pop32(cpu, entry) || !slist_get(e, head, next, depth, seq)) return false;
+        e.WriteGuestU32(entry, next);
+        slist_set(e, head, entry, static_cast<uint16_t>(depth + 1u), static_cast<uint16_t>(seq + 1u));
+        Ret(cpu, next);
+        return true;
+    });
+    exec.RegisterImportHandler("InterlockedPopEntrySList", [slist_get, slist_set](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t head = 0, next = 0;
+        uint16_t depth = 0, seq = 0;
+        if (!e.Pop32(cpu, head) || !slist_get(e, head, next, depth, seq)) return false;
+        if (next) {
+            uint32_t after = 0;
+            if (!e.ReadGuestU32(next, after)) return false;
+            slist_set(e, head, after, static_cast<uint16_t>(depth - 1u), static_cast<uint16_t>(seq + 1u));
+        }
+        Ret(cpu, next);
+        return true;
+    });
+    exec.RegisterImportHandler("QueryDepthSList", [slist_get](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t head = 0, next = 0;
+        uint16_t depth = 0, seq = 0;
+        if (!e.Pop32(cpu, head) || !slist_get(e, head, next, depth, seq)) return false;
+        Ret(cpu, depth);
+        return true;
+    });
+
+    // ShellExecuteW: nothing is launched from the guest. SteamStub calls it to have Steam relaunch
+    // the game (steam://run/<appid>); answering "success" without doing it would invent a launch,
+    // so it reports SE_ERR_NOASSOC (31) and logs what was asked. (ShellExecuteA keeps its old stub.)
+    exec.RegisterImportHandler("ShellExecuteW", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[6]{};
+        if (!PopN(cpu, e, a, 6)) return false;
+        auto read_w = [&e](uint32_t va) {
+            std::string out;
+            for (uint32_t i = 0; va && i < 2048; ++i) {
+                uint16_t ch = 0;
+                if (!e.ReadGuestBytes(va + 2u * i, &ch, 2) || ch == 0) break;
+                out.push_back(ch < 0x80u ? static_cast<char>(ch) : '?');
+            }
+            return out;
+        };
+        std::fprintf(stderr, "[x86 ShellExecuteW] '%s' '%s' '%s' -> SE_ERR_NOASSOC (not launched)\n", read_w(a[1]).c_str(),
+                     read_w(a[2]).c_str(), read_w(a[3]).c_str());
+        Ret(cpu, 31u);
         return true;
     });
 
