@@ -33,6 +33,7 @@ thread_local DWORD g_last_error = ERROR_SUCCESS;
 
 std::mutex g_vfs_mutex;
 std::unordered_map<std::string, std::string> g_path_cache;
+std::unordered_map<std::string, std::string> g_file_map; // MapFile: lower-case guest path -> host file
 
 struct FileHandle {
     std::FILE* fp = nullptr;
@@ -450,6 +451,14 @@ void Win32Vfs::ClearCache() {
     g_path_cache.clear();
 }
 
+void Win32Vfs::MapFile(const std::string& win_path, const std::string& posix_path) {
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    std::string key = ToLowerAscii(NormalizeSlashes(win_path));
+    if (key.size() >= 2 && key[1] == ':') key = key.substr(2);
+    if (posix_path.empty()) g_file_map.erase(key);
+    else g_file_map[key] = posix_path;
+}
+
 std::string Win32Vfs::ResolvePath(const std::string& win_path, bool create_mode) {
     if (win_path.empty()) {
         return {};
@@ -459,6 +468,11 @@ std::string Win32Vfs::ResolvePath(const std::string& win_path, bool create_mode)
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
 
     const std::string cache_key = ToLowerAscii(norm);
+    if (!create_mode && !g_file_map.empty()) {
+        std::string key = cache_key;
+        if (key.size() >= 2 && key[1] == ':') key = key.substr(2);
+        if (auto it = g_file_map.find(key); it != g_file_map.end()) return it->second;
+    }
     if (!create_mode) {
         auto it = g_path_cache.find(cache_key);
         if (it != g_path_cache.end()) {

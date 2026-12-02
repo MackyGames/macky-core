@@ -54,6 +54,14 @@ public:
      */
     void SetOverrideRoot(const std::string& posix_path);
 
+    /**
+     * Serves one guest file from a host file, read only (the original is never written): a later read
+     * resolution of win_path (case-insensitive, either slash) returns posix_path. Writes resolve as if
+     * the mapping did not exist. Empty posix_path removes the mapping. Used for files a protection reads
+     * from a fixed Windows location (steamclient.dll under Program Files (x86)\Steam).
+     */
+    void MapFile(const std::string& win_path, const std::string& posix_path);
+
 private:
     Win32Vfs();
     std::string MaybeOverride(const std::string& resolved);

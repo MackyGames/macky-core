@@ -56,7 +56,11 @@ bool PeImage::LoadFromBytes(std::vector<uint8_t> data) {
     raw_ = std::move(data);
     sections_.clear();
     imports_.clear();
+    exports_.clear();
     iat_va_to_import_.clear();
+    for (auto& d : dirs_) d = PeDataDirectory{};
+    size_of_headers_ = 0;
+    characteristics_ = 0;
 
     uint16_t mz = 0;
     uint32_t e_lfanew = 0;
@@ -79,6 +83,7 @@ bool PeImage::LoadFromBytes(std::vector<uint8_t> data) {
     if (!ReadValue(raw_, file_hdr + 2, num_sections) || !ReadValue(raw_, file_hdr + 16, opt_hdr_size)) {
         return false;
     }
+    ReadValue(raw_, file_hdr + 18, characteristics_);
 
     const size_t opt_hdr = file_hdr + 20;
     uint16_t magic = 0;
@@ -92,8 +97,14 @@ bool PeImage::LoadFromBytes(std::vector<uint8_t> data) {
         return false;
     }
 
+    ReadValue(raw_, opt_hdr + 60, size_of_headers_);
     uint32_t num_rva_and_sizes = 0;
     ReadValue(raw_, opt_hdr + 92, num_rva_and_sizes);
+    for (uint32_t d = 0; d < std::min<uint32_t>(num_rva_and_sizes, 16u); ++d) {
+        if (96u + d * 8u + 8u > opt_hdr_size) break;
+        ReadValue(raw_, opt_hdr + 96 + d * 8, dirs_[d].rva);
+        ReadValue(raw_, opt_hdr + 96 + d * 8 + 4, dirs_[d].size);
+    }
     uint32_t import_dir_rva = 0;
     uint32_t import_dir_size = 0;
     if (num_rva_and_sizes >= 2 && opt_hdr_size >= 112) {
@@ -215,6 +226,8 @@ bool PeImage::LoadFromBytes(std::vector<uint8_t> data) {
                         imp.function_name = ord_name ? std::string(ord_name) : (dll_name + "#" + std::to_string(ord));
                         imp.iat_rva = first_thunk + t * 4;
                         imp.iat_va = image_base_ + imp.iat_rva;
+                        imp.ordinal = ord;
+                        imp.by_ordinal = true;
                         iat_va_to_import_[imp.iat_va] = imports_.size();
                         imports_.push_back(std::move(imp));
                         continue;
@@ -235,7 +248,101 @@ bool PeImage::LoadFromBytes(std::vector<uint8_t> data) {
         }
     }
 
+    // Export directory (IMAGE_EXPORT_DIRECTORY): what GetProcAddress resolves in a guest DLL.
+    const PeDataDirectory exp = dirs_[static_cast<uint32_t>(PeDir::Export)];
+    uint32_t exp_off = 0;
+    if (exp.rva != 0 && exp.size >= 40 && RvaToOffset(exp.rva, exp_off)) {
+        uint32_t ord_base = 0, n_funcs = 0, n_names = 0, funcs_rva = 0, names_rva = 0, ords_rva = 0;
+        ReadValue(raw_, exp_off + 16, ord_base);
+        ReadValue(raw_, exp_off + 20, n_funcs);
+        ReadValue(raw_, exp_off + 24, n_names);
+        ReadValue(raw_, exp_off + 28, funcs_rva);
+        ReadValue(raw_, exp_off + 32, names_rva);
+        ReadValue(raw_, exp_off + 36, ords_rva);
+        uint32_t funcs_off = 0, names_off = 0, ords_off = 0;
+        if (n_funcs <= 0x10000u && n_names <= n_funcs && RvaToOffset(funcs_rva, funcs_off) &&
+            (n_names == 0 || (RvaToOffset(names_rva, names_off) && RvaToOffset(ords_rva, ords_off)))) {
+            std::vector<std::string> names(n_funcs);
+            for (uint32_t i = 0; i < n_names; ++i) {
+                uint32_t name_rva = 0, name_off = 0;
+                uint16_t idx = 0;
+                if (!ReadValue(raw_, names_off + i * 4, name_rva) || !ReadValue(raw_, ords_off + i * 2, idx)) break;
+                if (idx < n_funcs && RvaToOffset(name_rva, name_off)) names[idx] = ReadBoundedCString(raw_, name_off, 256);
+            }
+            for (uint32_t i = 0; i < n_funcs; ++i) {
+                uint32_t rva = 0;
+                if (!ReadValue(raw_, funcs_off + i * 4, rva) || rva == 0) continue;
+                PeExport e;
+                e.name = names[i];
+                e.ordinal = static_cast<uint16_t>(ord_base + i);
+                e.rva = rva;
+                uint32_t fwd_off = 0;
+                if (rva >= exp.rva && rva < exp.rva + exp.size && RvaToOffset(rva, fwd_off)) {
+                    e.forwarder = ReadBoundedCString(raw_, fwd_off, 256);
+                }
+                exports_.push_back(std::move(e));
+            }
+        }
+    }
+
     return true;
+}
+
+PeDataDirectory PeImage::DataDirectory(PeDir dir) const {
+    const uint32_t i = static_cast<uint32_t>(dir);
+    return i < 16 ? dirs_[i] : PeDataDirectory{};
+}
+
+const PeExport* PeImage::FindExport(const std::string& name) const {
+    for (const auto& e : exports_) {
+        if (!e.name.empty() && e.name == name) return &e;
+    }
+    return nullptr;
+}
+
+const PeExport* PeImage::FindExportByOrdinal(uint16_t ordinal) const {
+    for (const auto& e : exports_) {
+        if (e.ordinal == ordinal) return &e;
+    }
+    return nullptr;
+}
+
+bool PeImage::RelocationRvas(std::vector<uint32_t>& out) const {
+    out.clear();
+    const PeDataDirectory rel = dirs_[static_cast<uint32_t>(PeDir::BaseReloc)];
+    if (rel.rva == 0 || rel.size == 0) return true;
+    uint32_t off = 0;
+    if (!RvaToOffset(rel.rva, off)) return false;
+    size_t pos = off;
+    const size_t end = std::min<size_t>(raw_.size(), static_cast<size_t>(off) + rel.size);
+    while (pos + 8 <= end) {
+        uint32_t page_rva = 0, block_size = 0;
+        ReadValue(raw_, pos, page_rva);
+        ReadValue(raw_, pos + 4, block_size);
+        if (block_size < 8 || pos + block_size > end) return block_size == 0; // trailing zero padding is fine
+        for (size_t e = pos + 8; e + 2 <= pos + block_size; e += 2) {
+            uint16_t entry = 0;
+            ReadValue(raw_, e, entry);
+            const uint16_t type = entry >> 12;
+            if (type == 0) continue;           // IMAGE_REL_BASED_ABSOLUTE: padding
+            if (type != 3) return false;       // only HIGHLOW exists in a PE32 for x86
+            out.push_back(page_rva + (entry & 0x0FFFu));
+        }
+        pos += block_size;
+    }
+    return true;
+}
+
+bool PeImage::OverlayRva(uint32_t rva, const uint8_t* data, size_t size) {
+    if (size == 0) return true;
+    for (const auto& sec : sections_) {
+        if (rva < sec.virtual_address || static_cast<uint64_t>(rva) + size > static_cast<uint64_t>(sec.virtual_address) + sec.raw_size) continue;
+        const uint64_t off = static_cast<uint64_t>(sec.raw_offset) + (rva - sec.virtual_address);
+        if (off + size > raw_.size()) return false;
+        std::memcpy(raw_.data() + off, data, size);
+        return true;
+    }
+    return false;
 }
 
 const PeImport* PeImage::FindImportByIatVa(uint32_t va) const {

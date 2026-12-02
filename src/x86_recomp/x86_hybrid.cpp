@@ -1,4 +1,5 @@
 #include "macky/x86_hybrid.hpp"
+#include "macky/image_snapshot.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
 #include "macky/x86_lifter.hpp"
@@ -514,6 +515,13 @@ bool X86HybridExecutor::LoadPe(const PeImage& pe, uint32_t memory_size) {
     trampoline_to_func_.clear();
     tramp_slots_.clear();
     next_synth_tramp_ = kTrampolineBase + 0x10000u;
+    decrypted_reached_ = false;
+    deferred_lifted_.clear();
+    guest_modules_.clear();
+    pending_dll_inits_.clear();
+    dll_tls_.clear();
+    next_dll_tls_index_ = 1u;
+    process_init_tramp_ = 0u;
     text_modified_ = false;
     text_va_start_ = 0;
     text_va_end_ = 0;
@@ -1147,6 +1155,7 @@ SamplingProfiler& Profiler() {
 
 void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterKernelShims();
+    RegisterModuleShims(); // LoadLibrary / GetModuleHandle / GetProcAddress over the guest modules
     RegisterWin32UiShims();
     RegisterWindowShims(*this);
     RegisterKernelMiscShims(*this);
@@ -1372,8 +1381,47 @@ bool X86HybridExecutor::DispatchWrappedImport(TrampSlot& slot, HybridCpuState& c
     return RunImportHandler(*local.entry, *local.name, cpu);
 }
 
+void X86HybridExecutor::OnDecryptedCodeReached() {
+    decrypted_reached_ = true;
+    const PeSection* text = pe_ ? pe_->FindSectionByName(".text") : nullptr;
+    if (!text || text->raw_size == 0) return;
+    std::vector<uint8_t> live(text->raw_size);
+    if (!ReadGuestBytes(image_base_ + text->virtual_address, live.data(), live.size())) return;
+    const uint32_t live_hash = SnapshotBytesHash(live.data(), live.size());
+    if (!decrypted_snapshot_path_.empty()) {
+        ImageSnapshot old;
+        const bool same = ReadImageSnapshot(decrypted_snapshot_path_, &old) && old.ranges.size() == 1 &&
+                          old.ranges[0].rva == text->virtual_address &&
+                          SnapshotBytesHash(old.ranges[0].bytes.data(), old.ranges[0].bytes.size()) == live_hash;
+        if (!same) {
+            ImageSnapshot snap;
+            snap.image_base = image_base_;
+            snap.ranges.push_back({text->virtual_address, live});
+            std::string err;
+            if (WriteImageSnapshot(decrypted_snapshot_path_, snap, &err))
+                std::fprintf(stderr, "[x86] .text decrypted by the protection in this run: snapshot for the lifter at %s (this Mac only)\n",
+                             decrypted_snapshot_path_.c_str());
+            else
+                std::fprintf(stderr, "[x86] cannot save the decrypted .text snapshot: %s\n", err.c_str());
+        }
+    }
+    for (const DeferredLifted& d : deferred_lifted_) {
+        if (d.text_rva == text->virtual_address && d.text_size == text->raw_size && d.text_hash == live_hash) {
+            RegisterLiftedFunctions(d.call, d.entries);
+            std::fprintf(stderr, "[x86] deferred native module on: %zu functions (live .text matches its snapshot)\n", d.entries.size());
+        } else {
+            std::fprintf(stderr, "[x86] deferred native module stays off: the live .text differs from its snapshot\n");
+        }
+    }
+    deferred_lifted_.clear();
+}
+
 bool X86HybridExecutor::RunImportHandler(std::pair<const std::string, ImportHandler>& entry, const std::string& func_name,
                                          HybridCpuState& cpu) {
+    // First import from the exe's own .text after the protection rewrote it: its code now exists.
+    if (!decrypted_reached_ && text_modified_ && (!decrypted_snapshot_path_.empty() || !deferred_lifted_.empty()) &&
+        import_return_va_ - text_va_start_ < text_va_end_ - text_va_start_)
+        OnDecryptedCodeReached();
     auto* it = &entry;
     if (Profiler().on) ++Profiler().imports[func_name];
     // MACKY_TRACE_IMPORTS_FROM=<step>: every import from that virtual step on, with its thread,
@@ -1456,11 +1504,19 @@ uint32_t X86HybridExecutor::SpawnThread(uint32_t start_va, uint32_t param, uint3
     put(0x34u, 0u);                    // LastErrorValue
     std::memset(t.teb_page.data() + kTebTlsSlots, 0, 64u * 4u);
     // Implicit TLS: a fresh copy of the template block behind a one-entry pointer array.
-    const uint32_t tls_array = GuestAlloc(16u);
+    // Slot 0 is the exe's; guest DLLs with implicit TLS (LoadGuestDll) have their own index after it.
+    const uint32_t tls_slots = std::max<uint32_t>(4u, next_dll_tls_index_);
+    const uint32_t tls_array = GuestAlloc(4u * tls_slots);
     const uint32_t tls_block = GuestAlloc(tls_block_size_);
     if (tls_array && tls_block) {
         if (!tls_template_.empty()) WriteGuestBytes(tls_block, tls_template_.data(), tls_template_.size());
         WriteGuestU32(tls_array, tls_block);
+        for (const DllTls& d : dll_tls_) {
+            const uint32_t b = GuestAlloc(std::max<uint32_t>(d.size, 4u));
+            if (!b) continue;
+            if (!d.init.empty()) WriteGuestBytes(b, d.init.data(), d.init.size());
+            WriteGuestU32(tls_array + 4u * d.index, b);
+        }
         put(0x2Cu, tls_array);         // ThreadLocalStoragePointer
     }
     if (TraceThreads()) std::fprintf(stderr, "[thread] create tid=%u start=0x%08x param=0x%08x flags=0x%x by tid=%u\n", t.tid, start_va, param, creation_flags, CurrentThreadId());
@@ -1598,8 +1654,29 @@ bool X86HybridExecutor::LoadLiftedModule(const std::string& dylib_path, std::str
         return false;
     }
     if (image_hash() != X86StaticLifter::ImageCodeHash(*pe_)) {
-        error_out = "module was built for another executable (code hash mismatch)";
-        return false;
+        // A protected exe: the module may come from the code the protection decrypts in memory
+        // (macky_recomp --image-snapshot). Then it waits for that code to exist in this run.
+        ImageSnapshot snap;
+        PeImage decrypted = *pe_;
+        const PeSection* text = pe_->FindSectionByName(".text");
+        if (decrypted_snapshot_path_.empty() || !text || !ReadImageSnapshot(decrypted_snapshot_path_, &snap) ||
+            !ApplyImageSnapshot(decrypted, snap) || image_hash() != X86StaticLifter::ImageCodeHash(decrypted)) {
+            error_out = "module was built for another executable (code hash mismatch)";
+            return false;
+        }
+        DeferredLifted d;
+        d.call = reinterpret_cast<LiftedCallFn>(sym("macky_module_call"));
+        const uint32_t* list = entries();
+        d.entries.assign(list, list + count());
+        d.text_rva = text->virtual_address;
+        d.text_size = text->raw_size;
+        const uint8_t* bytes = decrypted.DataAtVa(pe_->ImageBase() + text->virtual_address, text->raw_size);
+        d.text_hash = bytes ? SnapshotBytesHash(bytes, text->raw_size) : 0u;
+        deferred_lifted_.push_back(std::move(d));
+        lifted_modules_.push_back(h);
+        closer.h = nullptr;
+        error_out = "deferred until the protection decrypts .text in this run";
+        return true;
     }
     const uint32_t* list = entries();
     RegisterLiftedFunctions(call, std::vector<uint32_t>(list, list + count()));
@@ -2222,6 +2299,12 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     main_thread.cpu.eip = pe_->EntryPointVa();
     main_thread.cpu.regs[4] = guest_base_ + main_size_ - 0x00100000u; // esp
     Push32(main_thread.cpu, kReturnSentinel);
+    if (!pending_dll_inits_.empty() && process_init_tramp_ != 0) {
+        // Static game DLLs (BindStaticGameDlls): their initializers run first, then the entry point,
+        // as the Windows loader does. The init trampoline returns to the entry like any call.
+        Push32(main_thread.cpu, main_thread.cpu.eip);
+        main_thread.cpu.eip = process_init_tramp_;
+    }
     threads_.push_back(main_thread);
 
     HybridCpuState cpu = threads_[0].cpu;
