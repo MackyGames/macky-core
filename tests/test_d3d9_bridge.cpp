@@ -5709,6 +5709,338 @@ void BuildBindShadowGpuScript(Script& s, Env& env) {
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
+// ---- Dirty regions and native small formats (N-06) -------------------------------------------
+// Directed part: the rules of Wine d3d9/tests/visual.c add_dirty_rect_test (READONLY,
+// NO_DIRTY_UPDATE, AddDirtyRect, UpdateTexture, EvictManagedResources), border colour and sRGB of
+// the native formats. Random part: LockRect of random rectangles and levels, many times per frame
+// and across frames (renamed and reused storages), every texel read against the decoded bytes the
+// game wrote.
+namespace texdirty {
+using texfmt::Q;
+constexpr uint32_t W = 64, H = 64, kSlots = 64, kUpdateTexture = 31, kEvict = 5, kAddDirtyRect = 21, kNoDirty = 0x8000u;
+uint32_t dev = 0, rt = 0, sys = 0, quads = 0, rect = 0;
+
+struct Check { const char* what; uint32_t want; int tol; };
+struct Batch {
+    Script& s;
+    Env& env;
+    std::shared_ptr<std::vector<Check>> checks = std::make_shared<std::vector<Check>>();
+    uint32_t n = 0;
+
+    void Begin() {
+        s.ComOk(dev, kBeginScene, {});
+        s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF123456u, FloatBits(1.0f), 0u}; });
+    }
+    // Draws one 8x8 cell that samples `tex` at (u, v, w); `want` is read when the script runs.
+    void Draw(const char* what, const uint32_t& tex, float u, float v, float w, std::function<uint32_t()> want, int tol = 1) {
+        assert(n < kSlots);
+        const uint32_t i = n++, va_off = i * 6u * static_cast<uint32_t>(sizeof(Q));
+        s.Host([this_env = &env, c = checks, what, want, tol, va_off, i, u, v, w] {
+            texfmt::WriteQuad(*this_env, quads + va_off, static_cast<float>((i % 8) * 8), static_cast<float>((i / 8) * 8), u, v, w);
+            c->push_back({what, want(), tol});
+        });
+        s.ComOk(dev, kSetTexture, [&tex] { return std::vector<uint32_t>{0u, tex}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, quads + va_off, static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    void End() {
+        s.ComOk(dev, kEndScene, {});
+        s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+        s.ComOk(sys, kSurfLockRect, [e = &env] { return std::vector<uint32_t>{e->out, 0u, kLockReadOnly}; });
+        s.Host([e = &env, c = checks] {
+            const uint32_t pitch = e->U32(e->out), bits = e->U32(e->out + 4u);
+            bool ok = true;
+            for (size_t i = 0; i < c->size(); ++i) {
+                const uint32_t x = static_cast<uint32_t>((i % 8) * 8 + 4), y = static_cast<uint32_t>((i / 8) * 8 + 4);
+                const uint32_t got = e->U32(bits + y * pitch + x * 4u);
+                if (texfmt::NearArgb(got, (*c)[i].want, (*c)[i].tol)) continue;
+                std::cerr << "[test_d3d9_bridge] texdirty " << (*c)[i].what << " #" << i << ": 0x" << std::hex << got << " want 0x" << (*c)[i].want << std::dec << "\n";
+                ok = false;
+            }
+            assert(ok);
+            c->clear();
+        });
+        s.ComOk(sys, kSurfUnlockRect, {});
+        n = 0;
+    }
+};
+
+void Create(Script& s, Env& env, uint32_t& tex, uint32_t size, uint32_t levels, uint32_t fmt, uint32_t pool, uint32_t usage = 0) {
+    s.ComOk(dev, kCreateTexture, [&env, size, levels, fmt, pool, usage] { return std::vector<uint32_t>{size, size, levels, usage, fmt, pool, env.out, 0u}; });
+    s.Host([&env, &tex] { tex = env.U32(env.out); assert(tex); });
+}
+
+// Locks [x0, x1) x [y0, y1) (x1 = 0: whole level of `size`) and writes 32-bit `argb`.
+void Fill(Script& s, Env& env, const uint32_t& tex, uint32_t level, uint32_t size, uint32_t argb, uint32_t flags, uint32_t x0 = 0, uint32_t y0 = 0, uint32_t x1 = 0, uint32_t y1 = 0) {
+    const bool part = x1 != 0;
+    s.ComOk(tex, kTexLockRect, [&env, level, flags, part, x0, y0, x1, y1] {
+        const uint32_t rc[4] = {x0, y0, x1, y1};
+        env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+        return std::vector<uint32_t>{level, env.out, part ? rect : 0u, flags};
+    });
+    s.Host([&env, size, argb, part, x0, y0, x1, y1] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        const std::vector<uint32_t> row(part ? x1 - x0 : size, argb);
+        for (uint32_t y = 0; y < (part ? y1 - y0 : size); ++y) env.e.WriteGuestBytes(bits + y * pitch, row.data(), row.size() * 4u);
+    });
+    s.ComOk(tex, kTexUnlockRect, [level] { return std::vector<uint32_t>{level}; });
+}
+
+void AddDirty(Script& s, Env& env, const uint32_t& tex, bool part, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t want = kOk) {
+    s.Com(tex, kAddDirtyRect, [&env, part, x0, y0, x1, y1] {
+        const uint32_t rc[4] = {x0, y0, x1, y1};
+        env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+        return std::vector<uint32_t>{part ? rect : 0u};
+    }, [want](uint32_t hr) { assert(hr == want); });
+}
+
+void Update(Script& s, const uint32_t& src, const uint32_t& dst) {
+    s.ComOk(dev, kUpdateTexture, [&src, &dst] { return std::vector<uint32_t>{src, dst}; });
+}
+
+void Sampler(Script& s, uint32_t state, uint32_t value) {
+    s.ComOk(dev, kSetSamplerState, [state, value] { return std::vector<uint32_t>{0u, state, value}; });
+}
+
+// Random part: one 32x32 texture with 3 levels per format.
+struct Rnd {
+    uint32_t fmt, bytes, dim;
+    uint32_t tex = 0, stage = 0;                     // stage: SYSTEMMEM twin (UpdateTexture) or 0
+    std::vector<uint8_t> host[3];
+};
+std::vector<Rnd> rnd;
+
+uint32_t Texel(const Rnd& r, uint32_t level, uint32_t x, uint32_t y) {
+    std::vector<uint32_t> dec;
+    const uint32_t n = 32u >> level;
+    const macky::softraster::Texture st{n, n, r.fmt, r.host[level].data(), static_cast<uint32_t>(r.host[level].size())};
+    assert(macky::softraster::DecodeTexture(st, dec));
+    return dec[size_t{y} * n + x];
+}
+} // namespace texdirty
+
+void BuildTextureDirtyGpuScript(Script& s, Env& env) {
+    using namespace texdirty;
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(static_cast<uint32_t>(kSlots * 6u * sizeof(Q)));
+        rect = env.e.GuestAlloc(32u);
+        assert(quads && rect);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { rt = env.U32(env.out); assert(rt); });
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    for (const auto& rs : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}})
+        s.ComOk(dev, kSetRenderState, [rs] { return std::vector<uint32_t>{rs.first, rs.second}; });
+    for (const auto& ts : {std::array<uint32_t, 3>{0u, 1u, 2u}, {0u, 2u, 2u}, {0u, 4u, 2u}, {0u, 5u, 2u}, {1u, 1u, 1u}})
+        s.ComOk(dev, kSetTextureStageState, [ts] { return std::vector<uint32_t>{ts[0], ts[1], ts[2]}; });
+    for (const auto& sm : {std::pair<uint32_t, uint32_t>{5u, 1u}, {6u, 1u}, {7u, 1u}, {1u, 3u}, {2u, 3u}}) Sampler(s, sm.first, sm.second);
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x004u | 0x100u | 0x10000u}; });
+
+    Batch b{s, env};
+    auto is = [](uint32_t c) { return [c] { return c; }; };
+    constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kWhite = 0xFFFFFFFFu, kPink = 0xFFFF00FFu;
+    // Texel centres of a 16x16 texture: the middle (inside the part rectangle) and the corner.
+    constexpr float kMid = 8.5f / 16.0f, kCorner = 0.5f / 16.0f;
+    static uint32_t man = 0, red = 0, green = 0, dst = 0, dst2 = 0, dyn = 0;
+    Create(s, env, man, 16u, 2u, kFmtA8R8G8B8, 1u);
+    Create(s, env, red, 16u, 1u, kFmtA8R8G8B8, 2u);
+    Create(s, env, green, 16u, 1u, kFmtA8R8G8B8, 2u);
+    Create(s, env, dst, 16u, 1u, kFmtA8R8G8B8, 0u);
+    Create(s, env, dst2, 16u, 1u, kFmtA8R8G8B8, 0u);
+    Create(s, env, dyn, 16u, 1u, kFmtA8R8G8B8, 0u, 0x200u);
+    b.Begin();
+    // MANAGED.
+    Fill(s, env, man, 0, 16, kRed, 0);
+    Fill(s, env, man, 1, 8, kGreen, 0);
+    b.Draw("managed first upload", man, kMid, kMid, 0, is(kRed));
+    Fill(s, env, man, 0, 16, kBlue, kLockReadOnly);
+    Fill(s, env, man, 1, 8, kBlue, kLockReadOnly);
+    b.Draw("managed READONLY not uploaded", man, kMid, kMid, 0, is(kRed));
+    Fill(s, env, man, 0, 16, kWhite, kNoDirty);
+    Fill(s, env, man, 1, 8, kWhite, kNoDirty);
+    b.Draw("managed NO_DIRTY_UPDATE not uploaded", man, kMid, kMid, 0, is(kRed));
+    AddDirty(s, env, man, true, 6, 6, 12, 12);
+    b.Draw("managed AddDirtyRect inside", man, kMid, kMid, 0, is(kWhite));
+    b.Draw("managed AddDirtyRect outside", man, kCorner, kCorner, 0, is(kRed));
+    Sampler(s, 9u, 1u);
+    b.Draw("managed AddDirtyRect level 1 inside", man, 4.5f / 8.0f, 4.5f / 8.0f, 0, is(kWhite));
+    b.Draw("managed AddDirtyRect level 1 outside", man, 0.5f / 8.0f, 0.5f / 8.0f, 0, is(kGreen));
+    Sampler(s, 9u, 0u);
+    AddDirty(s, env, man, false, 0, 0, 0, 0);
+    b.Draw("managed AddDirtyRect(NULL)", man, kCorner, kCorner, 0, is(kWhite));
+    Fill(s, env, man, 0, 16, kPink, 0, 4, 4, 12, 12);
+    Fill(s, env, man, 0, 16, kGreen, 0, 0, 0, 2, 2);
+    b.Draw("managed two rectangles, middle", man, kMid, kMid, 0, is(kPink));
+    b.Draw("managed two rectangles, corner", man, kCorner, kCorner, 0, is(kGreen));
+    b.Draw("managed two rectangles, rest", man, 15.5f / 16.0f, kCorner, 0, is(kWhite));
+    Fill(s, env, man, 0, 16, kBlue, kNoDirty);
+    s.ComOk(dev, kEvict, {});
+    b.Draw("managed EvictManagedResources", man, kCorner, kCorner, 0, is(kBlue));
+    AddDirty(s, env, man, true, 0, 0, 16, 17, kInvalidCall);
+    AddDirty(s, env, man, true, 4, 4, 2, 2, kInvalidCall);
+    // UpdateTexture.
+    Fill(s, env, red, 0, 16, kRed, 0);
+    Fill(s, env, green, 0, 16, kGreen, 0);
+    Update(s, green, dst);
+    Update(s, red, dst2);
+    Update(s, green, dst2); // green is clean: nothing copied
+    b.Draw("UpdateTexture dst", dst, kMid, kMid, 0, is(kGreen));
+    b.Draw("UpdateTexture clean source", dst2, kMid, kMid, 0, is(kRed));
+    AddDirty(s, env, dst2, false, 0, 0, 0, 0); // ignored on the destination
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture AddDirtyRect on dst", dst2, kMid, kMid, 0, is(kRed));
+    AddDirty(s, env, green, true, 6, 6, 12, 12);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture part inside", dst2, kMid, kMid, 0, is(kGreen));
+    b.Draw("UpdateTexture part outside", dst2, kCorner, kCorner, 0, is(kRed));
+    Fill(s, env, green, 0, 16, kBlue, kNoDirty);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture after NO_DIRTY_UPDATE", dst2, kMid, kMid, 0, is(kGreen));
+    Fill(s, env, green, 0, 16, kPink, kLockReadOnly); // SYSTEMMEM keeps the bytes
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture after READONLY", dst2, kMid, kMid, 0, is(kGreen));
+    AddDirty(s, env, green, false, 0, 0, 0, 0);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture READONLY bytes after AddDirtyRect", dst2, kCorner, kCorner, 0, is(kPink));
+    Fill(s, env, green, 0, 16, kWhite, 0, 4, 4, 12, 12);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture part lock inside", dst2, kMid, kMid, 0, is(kWhite));
+    b.Draw("UpdateTexture part lock outside", dst2, kCorner, kCorner, 0, is(kPink));
+    Fill(s, env, green, 0, 16, kBlue, kNoDirty);
+    b.Draw("SYSTEMMEM drawn directly", green, kMid, kMid, 0, is(kBlue));
+    // A dynamic DEFAULT texture ignores NO_DIRTY_UPDATE.
+    Fill(s, env, dyn, 0, 16, kRed, 0);
+    b.Draw("dynamic", dyn, kMid, kMid, 0, is(kRed));
+    Fill(s, env, dyn, 0, 16, kGreen, kNoDirty);
+    b.Draw("dynamic NO_DIRTY_UPDATE", dyn, kMid, kMid, 0, is(kGreen));
+    // Native formats: border colour, sRGB and a cube face written with a rectangle.
+    static uint32_t a8 = 0, a4 = 0, cube = 0;
+    Create(s, env, a8, 4u, 1u, 28u, 1u);
+    Create(s, env, a4, 4u, 1u, 26u, 1u);
+    for (uint32_t k = 0; k < 2; ++k) {
+        const uint32_t& tx = k ? a4 : a8;
+        s.ComOk(tx, kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+        s.Host([&env, k] {
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x) {
+                    const uint8_t v[2] = {static_cast<uint8_t>(k ? 0x40 : 0x80), 0x8F};
+                    env.e.WriteGuestBytes(bits + y * pitch + x * (k + 1u), v, k + 1u);
+                }
+        });
+        s.ComOk(tx, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+        const uint32_t texel = k ? 0x88FF4400u : 0x80000000u;
+        b.Draw("native", tx, 0.5f, 0.5f, 0, is(texel));
+        if (k) {
+            Sampler(s, 11u, 1u);
+            b.Draw("A4R4G4B4 sRGB", tx, 0.5f, 0.5f, 0, is(0x88FF0F00u)); // 0x44 = 0.2667 -> 0.0578 = 0x0F
+            Sampler(s, 11u, 0u);
+        }
+        Sampler(s, 1u, 4u);
+        for (const uint32_t border : {0xFFFFFFFFu, 0xFF000000u, 0u}) {
+            Sampler(s, 4u, border);
+            b.Draw("border colour", tx, -0.5f, 0.5f, 0, is(border));
+            b.Draw("inside with border", tx, 0.5f, 0.5f, 0, is(texel));
+        }
+        Sampler(s, 1u, 3u);
+        b.Draw("after border", tx, 0.5f, 0.5f, 0, is(texel));
+    }
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{8u, 1u, 0u, 28u, 1u, env.out, 0u}; });
+    s.Host([&env] { cube = env.U32(env.out); assert(cube); });
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t f = 0; f < (pass ? 1u : 6u); ++f) {
+            s.ComOk(cube, kTexLockRect, [&env, f, pass] {
+                const uint32_t rc[4] = {3, 3, 6, 6};
+                env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+                return std::vector<uint32_t>{f, 0u, env.out, pass ? rect : 0u, 0u};
+            });
+            s.Host([&env, f, pass] {
+                const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u), n = pass ? 3u : 8u;
+                const std::vector<uint8_t> row(n, static_cast<uint8_t>(pass ? 0xF0 : 0x20 * (f + 1)));
+                for (uint32_t y = 0; y < n; ++y) env.e.WriteGuestBytes(bits + y * pitch, row.data(), n);
+            });
+            s.ComOk(cube, kTexUnlockRect, [f] { return std::vector<uint32_t>{f, 0u}; });
+        }
+        b.Draw("cube A8 +X", cube, 1, 0.05f, 0.05f, is(pass ? 0xF0000000u : 0x20000000u));
+        b.Draw("cube A8 +X edge", cube, 1, 0.95f, 0.95f, is(0x20000000u));
+        b.Draw("cube A8 -Z", cube, 0.05f, 0.05f, -1, is(0xC0000000u));
+    }
+    b.End();
+
+    // Random locks. 24 rounds of 60 draws; some rounds do not read back in the middle of the frame.
+    rnd = {{21u, 4, 1}, {22u, 4, 1}, {28u, 1, 1}, {26u, 2, 1}, {20u, 3, 1}, {23u, 2, 1},
+           {texfmt::kFourCcDxt1, 8, 4}, {texfmt::kFourCcDxt3, 16, 4}, {texfmt::kFourCcDxt5, 16, 4}};
+    const size_t formats = rnd.size();
+    for (size_t i = 0; i < formats; ++i) rnd.push_back(rnd[i]); // second half: DEFAULT fed by UpdateTexture
+    uint32_t seed = 12345;
+    auto next = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+    auto write = [&](size_t i, uint32_t level, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, bool whole, uint32_t sd) {
+        const uint32_t& lk = i < formats ? rnd[i].tex : rnd[i].stage;
+        s.ComOk(lk, kTexLockRect, [&env, level, x0, y0, x1, y1, whole] {
+            const uint32_t rc[4] = {x0, y0, x1, y1};
+            env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+            return std::vector<uint32_t>{level, env.out, whole ? 0u : rect, 0u};
+        });
+        s.Host([&env, i, level, x0, y0, x1, y1, sd] {
+            Rnd& r = rnd[i];
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            const uint32_t n = 32u >> level, hp = std::max(1u, n / r.dim) * r.bytes;
+            r.host[level].resize(size_t{hp} * std::max(1u, n / r.dim));
+            assert(pitch == hp);
+            uint32_t q = sd;
+            for (uint32_t y = y0 / r.dim; y < (y1 + r.dim - 1) / r.dim; ++y) {
+                std::vector<uint8_t> row((x1 - x0 + r.dim - 1) / r.dim * r.bytes);
+                for (uint8_t& v : row) { q = q * 1664525u + 1013904223u; v = static_cast<uint8_t>(q >> 16); }
+                env.e.WriteGuestBytes(bits + (y - y0 / r.dim) * pitch, row.data(), row.size());
+                std::memcpy(r.host[level].data() + size_t{y} * hp + x0 / r.dim * r.bytes, row.data(), row.size());
+            }
+        });
+        s.ComOk(lk, kTexUnlockRect, [level] { return std::vector<uint32_t>{level}; });
+        if (i >= formats) Update(s, rnd[i].stage, rnd[i].tex);
+    };
+    for (size_t i = 0; i < rnd.size(); ++i) {
+        Create(s, env, rnd[i].tex, 32u, 3u, rnd[i].fmt, i < formats ? 1u : 0u);
+        if (i >= formats) Create(s, env, rnd[i].stage, 32u, 3u, rnd[i].fmt, 2u);
+        for (uint32_t l = 0; l < 3; ++l) write(i, l, 0, 0, 32u >> l, 32u >> l, true, next(1u << 20));
+    }
+    for (uint32_t round = 0; round < 24; ++round) {
+        b.Begin();
+        while (b.n < 60) {
+            const size_t i = next(static_cast<uint32_t>(rnd.size()));
+            const uint32_t level = next(3), n = 32u >> level, bd = rnd[i].dim;
+            for (uint32_t k = 1 + next(3); k; --k) { // one to three locks per draw
+                const uint32_t g = n / bd;
+                const uint32_t ax = next(g), ay = next(g), bx = ax + 1 + next(g - ax), by = ay + 1 + next(g - ay);
+                write(i, level, ax * bd, ay * bd, bx * bd, by * bd, false, next(1u << 20));
+            }
+            Sampler(s, 9u, level);
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t x = next(n), y = next(n);
+                b.Draw("random lock", rnd[i].tex, (static_cast<float>(x) + 0.5f) / static_cast<float>(n), (static_cast<float>(y) + 0.5f) / static_cast<float>(n), 0,
+                       [i, level, x, y] { return Texel(rnd[i], level, x, y); }, rnd[i].dim == 4 ? 4 : 1);
+            }
+            // Another level of the same texture must not have moved.
+            const uint32_t ol = (level + 1) % 3, on = 32u >> ol, ox = next(on), oy = next(on);
+            Sampler(s, 9u, ol);
+            b.Draw("random lock, other level", rnd[i].tex, (static_cast<float>(ox) + 0.5f) / static_cast<float>(on), (static_cast<float>(oy) + 0.5f) / static_cast<float>(on), 0,
+                   [i, ol, ox, oy] { return Texel(rnd[i], ol, ox, oy); }, rnd[i].dim == 4 ? 4 : 1);
+        }
+        b.End();
+        if (round % 3 == 2) s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    }
+    Sampler(s, 9u, 0u);
+    s.Host([] {
+        std::cout << "[test_d3d9_bridge] texdirty: dirty regions, UpdateTexture, native A8 / A4R4G4B4 and random locks on Metal OK.\n";
+        setenv("MACKY_USE_SOFTRASTER", "1", 1);
+    });
+}
+
 // ---- Fixed function without COLOR0 and LIGHTING off (sims2-mac, Riverblossom Hills: black silo,
 // light-blue barn roof drawn the same by Metal and by the reference rasterizer). D3D9 gives such
 // a vertex opaque white diffuse; the material only enters the lighting equation (Wine
@@ -5865,6 +6197,7 @@ int main(int argc, char** argv) {
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
     if (gpu_ok) BuildTextureFormatGpuScript(script, env);
+    if (gpu_ok) BuildTextureDirtyGpuScript(script, env);
     if (gpu_ok) BuildBindShadowGpuScript(script, env);
     pvvs::SwvpScript(script, env);
     pvvs::FailureLogScript(script, env);
