@@ -128,6 +128,18 @@ public:
      * Atomically saves registry entries to a JSON file at posix_path (outside .app).
      */
     bool SaveToFile(const std::string& posix_path) const;
+
+    /**
+     * Persists the guest's HKCU between sessions (user options the game keeps in
+     * HKCU\\Software\\<Publisher>\\<Game>). Loads the HKCU entries from posix_path (a missing
+     * file is not an error beyond the false return) and from then on rewrites that file
+     * atomically (temp + rename) on RegCloseKey after any HKCU change. HKLM/HKCR/HKU are never
+     * saved: the host re-seeds them each launch. Empty path disables persistence.
+     */
+    bool EnableHkcuPersistence(const std::string& posix_path);
+
+    /** Writes HKCU now if it changed since the last write (call at process exit). */
+    void FlushHkcu();
 };
 
 LSTATUS RegOpenKeyExA(
