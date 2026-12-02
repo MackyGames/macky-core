@@ -65,6 +65,7 @@ struct Window {
 struct Msg {
     uint32_t hwnd = 0, message = 0, wparam = 0, lparam = 0;
     bool hw = false; // came from the host's input (advances GetKeyState when retrieved), not PostMessage
+    bool filtered = false; // the game's host input filter already saw it
 };
 
 struct Timer {
@@ -212,6 +213,14 @@ bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t
     auto& q = wm.posted[tid];
     for (size_t i = 0; i < q.size(); ++i) {
         if (!MatchesFilter(q[i], hwnd_filter, lo, hi)) continue;
+        if (q[i].hw && !q[i].filtered) {
+            q[i].filtered = true;
+            X86HybridExecutor::HostWindowEvent ev{q[i].message, q[i].wparam, q[i].lparam};
+            e.FilterHostInput(ev);
+            q[i].message = ev.message;
+            q[i].wparam = ev.wparam;
+            q[i].lparam = ev.lparam;
+        }
         out = q[i];
         if (remove) {
             q.erase(q.begin() + static_cast<std::ptrdiff_t>(i));

@@ -364,6 +364,12 @@ public:
         std::lock_guard<std::mutex> lock(host_events_mutex_);
         sync_keys_.GetKeyboardState(out);
     }
+    // Lets a game adjust a host input message right before the guest gets it, on the guest thread and
+    // once per message: the guest state it reads (which control has the focus...) is the one the
+    // message will find. Set it before RunFromEntry.
+    using HostInputFilter = std::function<void(X86HybridExecutor&, HostWindowEvent&)>;
+    void SetHostInputFilter(HostInputFilter f) { host_input_filter_ = std::move(f); }
+    void FilterHostInput(HostWindowEvent& ev) { if (host_input_filter_) host_input_filter_(*this, ev); }
     void AdvanceSyncKeys(uint32_t message, uint32_t wparam, uint32_t lparam) {
         std::lock_guard<std::mutex> lock(host_events_mutex_);
         sync_keys_.OnInputMessage(message, wparam, lparam);
@@ -749,6 +755,7 @@ private:
     PresentFrameCallback present_cb_;
     void* present_layer_ = nullptr;
     std::mutex host_events_mutex_;
+    HostInputFilter host_input_filter_;
     win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_
     win32kbd::KeyStateTable sync_keys_;  // guarded by host_events_mutex_
     std::vector<HostWindowEvent> host_events_;

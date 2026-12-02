@@ -343,29 +343,35 @@ void KeyStateTable::GetKeyboardState(uint8_t out[256]) const {
 
 // ---- HostKeyboard ----
 
-void HostKeyboard::OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<PostedMessage>& out) {
-    KeyInfo ki;
-    if (hid >= down_.size() || !HidToKey(hid, ki)) return;
-    if (profile_.mac_f13_f15 && hid >= 70 && hid <= 72) { // PrintScreen/ScrollLock/Pause = F13..F15 on a Mac
-        ki.vk = ki.msg_vk = static_cast<uint8_t>(0x7C + (hid - 70));
-        ki.scancode = static_cast<uint8_t>(0x64 + (hid - 70));
-        ki.extended = false;
+namespace {
+// Guest modifier keys: left/right Shift, Ctrl, Alt, as the HID usage that names each one.
+constexpr unsigned kModHid[HostKeyboard::kModSlots] = {225, 229, 224, 228, 226, 230};
+constexpr unsigned kHidZ = 29, kHidY = 28;
+constexpr int kSlotLShift = 0, kSlotRShift = 1, kSlotLCtrl = 2, kSlotRCtrl = 3;
+} // namespace
+
+int HostKeyboard::ModSlot(unsigned hid) const {
+    for (int s = 0; s < kModSlots; ++s) {
+        if (kModHid[s] == hid) return s;
     }
-    // Cmd stands in for Ctrl. Real Ctrl and Cmd share one guest key: it goes down with the first
-    // of them and up with the last, so releasing one while the other is held does not cut Ctrl.
-    unsigned twin = 0;
-    if (profile_.cmd_as_ctrl && (hid == 227 || hid == 231)) {
-        const bool right = hid == 231;
-        HidToKey(right ? 228 : 224, ki);
-        twin = right ? 228 : 224;
-    } else if (profile_.cmd_as_ctrl && (hid == 224 || hid == 228)) {
-        twin = hid == 224 ? 227 : 231;
-    }
-    const bool was_down = down_[hid];
-    const bool repeat = down && (was_down || sdl_repeat);
-    down_[hid] = down;
-    if (twin && down_[twin] && (!down || !repeat)) return; // the guest Ctrl is already down / still held by the twin
-    const bool alt = AltDown(), ctrl = CtrlDown();
+    if (profile_.cmd_as_ctrl && hid == 227) return kSlotLCtrl; // left Cmd is the left Ctrl
+    if (profile_.cmd_as_ctrl && hid == 231) return kSlotRCtrl;
+    return -1;
+}
+
+bool HostKeyboard::SlotHeld(int slot) const {
+    if (down_[kModHid[slot]]) return true;
+    if (profile_.cmd_as_ctrl && slot == kSlotLCtrl) return down_[227];
+    if (profile_.cmd_as_ctrl && slot == kSlotRCtrl) return down_[231];
+    return false;
+}
+
+bool HostKeyboard::CmdDown() const { return down_[227] || down_[231]; }
+
+void HostKeyboard::Emit(const KeyInfo& ki, bool down, bool repeat, std::vector<PostedMessage>& out) {
+    // Modifiers as the guest sees them (a Mac chord may have lifted one for its key).
+    const bool alt = guest_mod_[4] || guest_mod_[5];
+    const bool ctrl = guest_mod_[kSlotLCtrl] || guest_mod_[kSlotRCtrl];
     const bool is_alt_key = ki.msg_vk == VK_MENU;
     // Alt held without Ctrl (Ctrl+Alt is AltGr) makes the key message a "system" one; so do F10
     // and the Alt key itself (Windows posts WM_SYSKEYDOWN/UP for it).
@@ -396,6 +402,80 @@ void HostKeyboard::OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<P
     if (ch) out.push_back({sys ? WM_SYSCHAR : WM_CHAR, ch, lp & ~(1u << 31)});
 }
 
+void HostKeyboard::SetGuestMod(int slot, bool down, std::vector<PostedMessage>& out) {
+    if (guest_mod_[slot] == down) return;
+    guest_mod_[slot] = down;
+    KeyInfo ki;
+    HidToKey(kModHid[slot], ki);
+    Emit(ki, down, false, out);
+}
+
+unsigned HostKeyboard::MacChord(unsigned hid) const {
+    if (!profile_.mac_chords || !CmdDown()) return 0;
+    if (down_[224] || down_[228] || AltDown()) return 0; // real Control or Option: not a Mac edit chord
+    const bool shift = down_[225] || down_[229];
+    return hid == kHidZ && shift ? kHidY : 0; // Cmd+Shift+Z: redo, which the guest knows as Ctrl+Y
+}
+
+void HostKeyboard::OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<PostedMessage>& out) {
+    KeyInfo ki;
+    if (hid >= down_.size() || !HidToKey(hid, ki)) return;
+    if (profile_.mac_f13_f15 && hid >= 70 && hid <= 72) { // PrintScreen/ScrollLock/Pause = F13..F15 on a Mac
+        ki.vk = ki.msg_vk = static_cast<uint8_t>(0x7C + (hid - 70));
+        ki.scancode = static_cast<uint8_t>(0x64 + (hid - 70));
+        ki.extended = false;
+    }
+    const bool was_down = down_[hid];
+    const bool repeat = down && (was_down || sdl_repeat);
+    down_[hid] = down;
+
+    // Modifiers. Each guest modifier (left/right Shift, Ctrl, Alt) goes down with the first host key
+    // that holds it and up with the last one: with Cmd as Ctrl, real Ctrl and Cmd share one guest
+    // Ctrl, so releasing one while the other is held does not cut it. A modifier a Mac chord lifted
+    // stays up for the guest until the chord key is released.
+    if (const int slot = ModSlot(hid); slot >= 0) {
+        const bool want = SlotHeld(slot) && !chord_lifted_[slot];
+        if (want != guest_mod_[slot]) {
+            guest_mod_[slot] = want;
+            KeyInfo mk;
+            HidToKey(kModHid[slot], mk);
+            Emit(mk, want, false, out);
+        } else if (down && repeat && want) {
+            KeyInfo mk;
+            HidToKey(kModHid[slot], mk);
+            Emit(mk, true, true, out);
+        }
+        return;
+    }
+
+    // Mac edit chord: the key the game binds. Shift, which must not be seen with it, is lifted for the
+    // guest before the key and put back after it.
+    if (down && !repeat && chord_hid_ == 0) {
+        if (const unsigned target = MacChord(hid)) {
+            chord_hid_ = hid;
+            HidToKey(target, chord_key_);
+            for (int s : {kSlotLShift, kSlotRShift}) {
+                chord_lifted_[s] = guest_mod_[s];
+                if (chord_lifted_[s]) SetGuestMod(s, false, out);
+            }
+            Emit(chord_key_, true, false, out);
+            return;
+        }
+    }
+    if (chord_hid_ != 0 && hid == chord_hid_) {
+        Emit(chord_key_, down, repeat, out);
+        if (down) return;
+        chord_hid_ = 0;
+        for (int s = 0; s < kModSlots; ++s) {
+            if (!chord_lifted_[s]) continue;
+            chord_lifted_[s] = false;
+            if (!drop_lifted_) SetGuestMod(s, SlotHeld(s), out);
+        }
+        return;
+    }
+    Emit(ki, down, repeat, out);
+}
+
 void HostKeyboard::OnText(const std::string& utf8, std::vector<PostedMessage>& out) {
     // Option on a Mac plays AltGr here: the OS already composed the character, so it is a plain
     // WM_CHAR even while Alt is down.
@@ -404,6 +484,10 @@ void HostKeyboard::OnText(const std::string& utf8, std::vector<PostedMessage>& o
 }
 
 void HostKeyboard::OnFocusLost(std::vector<PostedMessage>& out) {
+    // A chord key first, without putting back the modifiers it lifted: they are released next anyway.
+    drop_lifted_ = true;
+    if (chord_hid_ != 0) OnKey(chord_hid_, false, false, out);
+    drop_lifted_ = false;
     for (unsigned hid = 0; hid < down_.size(); ++hid) {
         if (!down_[hid]) continue;
         OnKey(hid, false, false, out);

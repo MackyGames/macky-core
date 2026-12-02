@@ -228,6 +228,97 @@ static void TestSims2MacProfile() {
     CHECK(m[0].wparam == 0x2C); // PrintScreen
 }
 
+// Sims 2 accelerator key code for every WM_KEYDOWN that is not a modifier, as the game builds it:
+// 0x694770 reads GetKeyState(VK_SHIFT/CONTROL/MENU) into 1/2/4 and the KEYD parser (0x7beefa)
+// stores "Shift"/"Control"/"Alt" as 0x10000/0x20000/0x40000 over the VK.
+static std::vector<uint32_t> GameKeyCodes(KeyStateTable& t, const std::vector<PostedMessage>& msgs) {
+    std::vector<uint32_t> codes;
+    for (const auto& m : msgs) {
+        t.OnInputMessage(m.message, m.wparam, m.lparam);
+        if (m.message != WM_KEYDOWN || m.wparam == VK_SHIFT || m.wparam == VK_CONTROL || m.wparam == VK_MENU) continue;
+        uint32_t mods = 0;
+        if (t.GetKeyState(VK_SHIFT) < 0) mods |= 1;
+        if (t.GetKeyState(VK_CONTROL) < 0) mods |= 2;
+        if (t.GetKeyState(VK_MENU) < 0) mods |= 4;
+        codes.push_back((mods << 16) | m.wparam);
+    }
+    return codes;
+}
+
+static void TestSims2MacChords() {
+    constexpr unsigned kCmd = 227, kRCmd = 231, kCtrl = 224, kShift = 225, kZ = 29, kY = 28, kBack = 42;
+    HostKeyboard k;
+    k.SetProfile(KeyboardProfile::Sims2Mac());
+    KeyStateTable t;
+    std::vector<PostedMessage> all;
+    auto press = [&](unsigned hid, bool down, bool rep = false) {
+        auto v = Key(k, hid, down, rep);
+        all.insert(all.end(), v.begin(), v.end());
+        return v;
+    };
+    // Cmd+Z: undo, "Control Z" (0x0ca297f4).
+    press(kCmd, true);
+    auto m = press(kZ, true);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && m[0].wparam == 'Z');
+    press(kZ, false);
+    // Cmd+Y: redo, "Control Y" (0x6ca297fc).
+    press(kY, true); press(kY, false);
+    // Cmd+Shift+Z: Shift lifted, the guest gets Ctrl+Y; Shift comes back with the key up.
+    m = press(kShift, true);
+    CHECK(m.size() == 1 && m[0].wparam == VK_SHIFT);
+    m = press(kZ, true);
+    CHECK(m.size() == 2 && m[0].message == WM_KEYUP && m[0].wparam == VK_SHIFT &&
+          m[1].message == WM_KEYDOWN && m[1].wparam == 'Y' && ((m[1].lparam >> 16) & 0xFF) == 0x15);
+    m = press(kZ, true, true); // auto-repeat stays on Y
+    CHECK(m.size() == 1 && m[0].wparam == 'Y' && (m[0].lparam & (1u << 30)));
+    m = press(kZ, false);
+    CHECK(m.size() == 2 && m[0].message == WM_KEYUP && m[0].wparam == 'Y' &&
+          m[1].message == WM_KEYDOWN && m[1].wparam == VK_SHIFT);
+    m = press(kShift, false);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYUP && m[0].wparam == VK_SHIFT);
+    // Cmd+delete is Ctrl+Backspace, plain delete Backspace, Fn+delete Delete.
+    m = press(kBack, true);
+    CHECK(m.size() == 1 && m[0].wparam == VK_BACK);
+    press(kBack, false);
+    m = press(kCmd, false);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYUP && m[0].wparam == VK_CONTROL);
+    press(kBack, true); press(kBack, false);
+    press(76, true); press(76, false);
+    const std::vector<uint32_t> want = {0x2005A, 0x20059, 0x20059, 0x20059, 0x20008, 0x08, 0x2E};
+    CHECK(GameKeyCodes(t, all) == want);
+    CHECK(t.GetKeyState(VK_CONTROL) >= 0 && t.GetKeyState(VK_SHIFT) >= 0);
+
+    // Shift released before Z: it does not come back.
+    press(kRCmd, true); press(kShift, true); press(kZ, true);
+    CHECK(press(kShift, false).empty());
+    m = press(kZ, false);
+    CHECK(m.size() == 1 && m[0].message == WM_KEYUP && m[0].wparam == 'Y');
+    press(kRCmd, false);
+    // Real Control, or Cmd and Control together: Ctrl+Shift+Z goes through as it is.
+    press(kCtrl, true); press(kShift, true);
+    m = press(kZ, true);
+    CHECK(m.size() == 1 && m[0].wparam == 'Z');
+    press(kZ, false);
+    press(kCmd, true);
+    m = press(kZ, true);
+    CHECK(m.size() == 1 && m[0].wparam == 'Z');
+    press(kZ, false); press(kCmd, false); press(kShift, false); press(kCtrl, false);
+    // Focus lost mid-chord: Y and Ctrl go up, the lifted Shift is not pressed again.
+    press(kCmd, true); press(kShift, true); press(kZ, true);
+    std::vector<PostedMessage> v;
+    k.OnFocusLost(v);
+    CHECK(v.size() == 2 && v[0].message == WM_KEYUP && v[0].wparam == 'Y' &&
+          v[1].message == WM_KEYUP && v[1].wparam == VK_CONTROL);
+    m = press(kCmd, true); // and the next Cmd works again
+    CHECK(m.size() == 1 && m[0].message == WM_KEYDOWN && m[0].wparam == VK_CONTROL);
+    press(kCmd, false);
+    // The default (Windows PC) profile has no chords: Cmd is VK_LWIN.
+    HostKeyboard w;
+    Key(w, kCmd, true);
+    m = Key(w, kBack, true);
+    CHECK(m.size() == 2 && m[0].wparam == VK_BACK && m[1].message == WM_CHAR);
+}
+
 static void TestKeyState() {
     KeyStateTable t;
     CHECK(t.GetKeyState('A') == 0);
@@ -414,15 +505,54 @@ static void TestGuestImports() {
     CHECK(pending.size() == 1); // TranslateMessage posted no WM_CHAR of its own
 }
 
+// SetHostInputFilter: the guest retrieves the adjusted message (once filtered, whether it peeks or
+// removes it) and GetKeyState follows it.
+static void TestHostInputFilter() {
+    const std::vector<std::string> names = {"CreateWindowExA", "PeekMessageA", "GetKeyState"};
+    std::vector<uint8_t> code;
+    auto word = [&](uint32_t v) { for (int i = 0; i < 4; ++i) code.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+    auto push = [&](uint32_t v) { code.push_back(0x68); word(v); };
+    auto call = [&](uint32_t idx) { code.push_back(0xFF); code.push_back(0x15); word(0x403060u + 4u * idx); };
+    auto store = [&](uint32_t a) { code.push_back(0xA3); word(a); };
+    for (int i = 0; i < 8; ++i) push(0);                             // size, parent, menu, instance, param...
+    push(0x10000000u); push(0); push(0x10); push(0); call(0);        // a visible window
+    push(0); push(0); push(0); push(0); push(0x402100u); call(1);    // PM_NOREMOVE
+    push(1); push(0); push(0); push(0); push(0x402120u); call(1);    // PM_REMOVE
+    push(0x2E); call(2); store(0x402000u);
+    push(VK_BACK); call(2); store(0x402004u);
+    code.push_back(0xC3);
+    macky::PeImage pe;
+    CHECK(pe.LoadFromBytes(BuildPe(code, names)));
+    macky::X86HybridExecutor exec;
+    CHECK(exec.LoadPe(pe));
+    int calls = 0;
+    exec.SetHostInputFilter([&](macky::X86HybridExecutor&, macky::X86HybridExecutor::HostWindowEvent& ev) {
+        ++calls;
+        if (ev.message == WM_KEYDOWN && ev.wparam == VK_BACK) { ev.wparam = 0x2E; ev.lparam = 0x01530001u; }
+    });
+    exec.PostHostWindowEvent(WM_KEYDOWN, VK_BACK, 0x000E0001u);
+    CHECK(exec.RunFromEntry(100000).halted_cleanly);
+    for (uint32_t msg : {0x402100u, 0x402120u}) {
+        uint32_t m = 0, wp = 0, lp = 0;
+        CHECK(exec.ReadGuestU32(msg + 4, m) && exec.ReadGuestU32(msg + 8, wp) && exec.ReadGuestU32(msg + 12, lp));
+        CHECK(m == WM_KEYDOWN && wp == 0x2E && lp == 0x01530001u);
+    }
+    uint32_t del = 0, back = 0;
+    CHECK(exec.ReadGuestU32(0x402000u, del) && exec.ReadGuestU32(0x402004u, back));
+    CHECK((del & 0x8000u) != 0 && back == 0 && calls == 1);
+}
+
 int main() {
     TestKeyMap();
     TestCp1252();
     TestHostKeyboard();
     TestSims2MacProfile();
+    TestSims2MacChords();
     TestKeyState();
     TestUsLayout();
     TestLocale();
     TestGuestImports();
+    TestHostInputFilter();
     std::puts("[test_win32_keyboard] OK");
     return 0;
 }
