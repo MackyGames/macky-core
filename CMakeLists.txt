@@ -612,6 +612,18 @@ target_link_libraries(test_host_dialog
 target_compile_options(test_host_dialog PRIVATE -UNDEBUG)
 add_test(NAME host_dialog COMMAND test_host_dialog)
 
+add_executable(test_close_request
+    tests/test_close_request.cpp
+)
+
+target_link_libraries(test_close_request
+    PRIVATE
+        macky_core
+)
+
+target_compile_options(test_close_request PRIVATE -UNDEBUG)
+add_test(NAME close_request COMMAND test_close_request)
+
 add_executable(test_win32_keyboard
     tests/test_win32_keyboard.cpp
 )

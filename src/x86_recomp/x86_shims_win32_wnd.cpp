@@ -191,6 +191,7 @@ bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t
         }
     }
     if (target_hwnd != 0) {
+        e.NoteMessagePump();
         std::vector<X86HybridExecutor::HostWindowEvent> host_ev;
         e.DrainHostWindowEvents(host_ev);
         if (!host_ev.empty()) {
