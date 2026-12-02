@@ -5384,6 +5384,189 @@ void BuildTextureFormatGpuScript(Script& s, Env& env) {
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
+// ---- What MetalBackend remembers per encoder (textures, samplers, buffer addresses, fill mode,
+// depth bias; N-08). Every draw changes one of them against the previous draw of the same pass:
+// FF cube / 2D / no texture / ps_2_0 reading s8 (the slot of the FF cube of stage 0), sampler only,
+// textures destroyed and created between draws, fill mode and depth bias, and a state kept across
+// a change of render target (new encoder).
+void BuildBindShadowGpuScript(Script& s, Env& env) {
+    using namespace texfmt;
+    constexpr uint32_t kRelease = 2;
+    static uint32_t dev = 0, rt = 0, rt2 = 0, sys = 0, quads = 0, red = 0, green = 0, two = 0, cube = 0, ps = 0, code = 0, tmp = 0;
+    static std::vector<uint32_t> px(W * H, 0u);
+    static uint32_t next_quad = 0;
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(static_cast<uint32_t>(64u * 6u * sizeof(Q)));
+        using namespace bc;
+        const std::vector<uint32_t> tokens = {0xFFFF0200u, Ins(31, 2), 0x80000000u, Dst(kTex, 0), Ins(31, 2), SamplerType(2), Dst(kSampler, 8),
+                                              Ins(66, 3), Dst(kTemp, 0), Src(kTex, 0), Src(kSampler, 8),
+                                              Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0), kEnd};
+        code = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
+        assert(quads && code);
+        env.e.WriteGuestBytes(code, tokens.data(), tokens.size() * 4u);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    auto created = [&s, &env](uint32_t& obj) { s.Host([&env, &obj] { obj = env.U32(env.out); assert(obj); }); };
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    created(rt);
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    created(rt2);
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    created(sys);
+    s.ComOk(dev, kCreatePixelShader, [&env] { return std::vector<uint32_t>{code, env.out}; });
+    created(ps);
+    auto texture = [&s, &env, &created](uint32_t& obj, uint32_t w, uint32_t argb) {
+        s.ComOk(dev, kCreateTexture, [&env, w] { return std::vector<uint32_t>{w, 4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+        created(obj);
+        FillLevel(s, env, obj, {0u}, w, 4u, argb);
+    };
+    texture(red, 4u, 0xFFFF0000u);
+    texture(green, 4u, 0xFF00FF00u);
+    texture(two, 2u, 0xFFFF0000u); // left texel red, right texel blue
+    s.ComOk(two, kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u), blue = 0xFF0000FFu;
+        for (uint32_t y = 0; y < 4; ++y) env.e.WriteGuestBytes(bits + y * pitch + 4u, &blue, 4u);
+    });
+    s.ComOk(two, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    created(cube);
+    static const uint32_t faces[6] = {0xFFFF00FFu, 0xFF010203u, 0xFF040506u, 0xFF070809u, 0xFF00FFFFu, 0xFF0A0B0Cu};
+    for (uint32_t f = 0; f < 6; ++f) FillLevel(s, env, cube, {f, 0u}, 4u, 4u, faces[f]);
+
+    auto rs = [&s](uint32_t state, uint32_t v) { s.ComOk(dev, kSetRenderState, [state, v] { return std::vector<uint32_t>{state, v}; }); };
+    auto smp = [&s](uint32_t sampler, uint32_t type, uint32_t v) {
+        s.ComOk(dev, kSetSamplerState, [sampler, type, v] { return std::vector<uint32_t>{sampler, type, v}; });
+    };
+    auto tex = [&s](uint32_t stage, const uint32_t& obj) { const uint32_t* o = &obj; s.ComOk(dev, kSetTexture, [stage, o] { return std::vector<uint32_t>{stage, *o}; }); };
+    static const uint32_t kNone = 0;
+    // One 8 x 8 quad at cell (cx, cy).
+    auto draw = [&s, &env](uint32_t cx, uint32_t cy, float u, float v, float w) {
+        const uint32_t off = next_quad++ * 6u * static_cast<uint32_t>(sizeof(Q));
+        assert(off < 64u * 6u * sizeof(Q));
+        s.Host([&env, off, cx, cy, u, v, w] { WriteQuad(env, quads + off, static_cast<float>(cx * 8u), static_cast<float>(cy * 8u), u, v, w); });
+        s.ComOk(dev, kDrawPrimitiveUP, [off] { return std::vector<uint32_t>{4u, 2u, quads + off, static_cast<uint32_t>(sizeof(Q))}; });
+    };
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt2}; });
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 3u, 0xFF123456u, FloatBits(1.0f), 0u}; });
+    for (const auto& st : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}, {8u, 3u}, {195u, 0u}}) rs(st.first, st.second);
+    for (const auto& ts : {std::array<uint32_t, 3>{0u, 1u, 2u}, {0u, 2u, 2u}, {0u, 4u, 2u}, {0u, 5u, 2u}, {1u, 1u, 1u}})
+        s.ComOk(dev, kSetTextureStageState, [ts] { return std::vector<uint32_t>{ts[0], ts[1], ts[2]}; });
+    for (uint32_t k : {0u, 8u})
+        for (const auto& sm : {std::pair<uint32_t, uint32_t>{5u, 1u}, {6u, 1u}, {7u, 0u}, {1u, 3u}, {2u, 3u}}) smp(k, sm.first, sm.second);
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x004u | 0x100u | 0x10000u}; });
+
+    // Row 0: cube, 2D, none, pixel shader on s8, cube, 2D, pixel shader, cube.
+    tex(8, green);
+    auto shader = [&s](const uint32_t& o) { const uint32_t* p = &o; s.ComOk(dev, kSetPixelShader, [p] { return std::vector<uint32_t>{*p}; }); };
+    tex(0, cube); draw(0, 0, 1, 0, 0);
+    tex(0, red); draw(1, 0, 0.5f, 0.5f, 0);
+    tex(0, kNone); draw(2, 0, 0.5f, 0.5f, 0);
+    shader(ps); draw(3, 0, 0.5f, 0.5f, 0);
+    shader(kNone); tex(0, cube); draw(4, 0, 0, 0, 1);
+    tex(0, red); draw(5, 0, 0.5f, 0.5f, 0);
+    shader(ps); draw(6, 0, 0.5f, 0.5f, 0);
+    shader(kNone); tex(0, cube); draw(7, 0, 1, 0, 0);
+    // Row 1: one texture, only the sampler changes: clamp, wrap, clamp; point, linear, point.
+    tex(0, two);
+    draw(0, 1, 1.25f, 0.5f, 0);
+    smp(0, 1, 1); draw(1, 1, 1.25f, 0.5f, 0);
+    smp(0, 1, 3); draw(2, 1, 1.25f, 0.5f, 0);
+    draw(3, 1, 0.5f, 0.5f, 0);
+    smp(0, 5, 2); smp(0, 6, 2); draw(4, 1, 0.5f, 0.5f, 0);
+    smp(0, 5, 1); smp(0, 6, 1); draw(5, 1, 0.5f, 0.5f, 0);
+    // Row 2: a texture created, drawn and destroyed per draw.
+    static const uint32_t colors[8] = {0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u, 0xFFD0E0F0u, 0xFF0F1E2Du, 0xFF3C4B5Au, 0xFF697887u};
+    for (uint32_t k = 0; k < 8; ++k) {
+        texture(tmp, 4u, colors[k]);
+        tex(0, tmp); draw(k, 2, 0.5f, 0.5f, 0);
+        tex(0, kNone);
+        s.Com(tmp, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); });
+    }
+    // Row 3: fill mode solid, wireframe, solid.
+    tex(0, red);
+    draw(0, 3, 0.5f, 0.5f, 0);
+    rs(8, 2); draw(1, 3, 0.5f, 0.5f, 0);
+    rs(8, 3); draw(2, 3, 0.5f, 0.5f, 0);
+    // Row 4: depth bias (LESS). Cell 0: equal depth fails, biased passes. Cell 1: bias back to 0
+    // (depth 0.5), then -0.005 passes: it would not over a stale -0.01.
+    rs(7, 1); rs(14, 1); rs(23, 2);
+    const auto bias = [&rs](float v) { rs(195, FloatBits(v)); };
+    draw(0, 4, 0.5f, 0.5f, 0);
+    tex(0, green); draw(0, 4, 0.5f, 0.5f, 0);
+    draw(2, 4, 0.5f, 0.5f, 0);
+    bias(-0.01f); tex(0, cube); draw(0, 4, 1, 0, 0);
+    bias(0.0f); tex(0, red); draw(1, 4, 0.5f, 0.5f, 0);
+    bias(-0.005f); tex(0, green); draw(1, 4, 0.5f, 0.5f, 0);
+    bias(0.0f); rs(7, 0); rs(14, 0);
+    // Row 5: wireframe, texture, sampler and no change of state across two changes of encoder.
+    tex(0, two); smp(0, 1, 1); rs(8, 2);
+    draw(0, 5, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt2}; });
+    draw(0, 0, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    draw(1, 5, 1.25f, 0.5f, 0);
+    rs(8, 3); draw(2, 5, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt2}; });
+    draw(1, 0, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    draw(3, 5, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kEndScene, {});
+
+    s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        for (uint32_t y = 0; y < H; ++y) env.e.ReadGuestBytes(bits + y * pitch, &px[y * W], W * 4u);
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] {
+        bool ok = true;
+        // Pixel (2, 2) of the cell: inside the quad, off its edges and its diagonal (x + y = 7).
+        auto expect = [&ok](const char* what, uint32_t cx, uint32_t cy, uint32_t want, int tol = 0) {
+            const uint32_t got = px[(cy * 8u + 2u) * W + cx * 8u + 2u];
+            if (NearArgb(got, want, tol)) return;
+            std::cerr << "[test_d3d9_bridge] bind shadow, " << what << " (cell " << cx << ", " << cy << "): 0x" << std::hex << got << " want 0x" << want << std::dec << "\n";
+            ok = false;
+        };
+        constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kBack = 0xFF123456u;
+        expect("cube", 0, 0, faces[0]);
+        expect("2D after cube", 1, 0, kRed);
+        expect("no texture", 2, 0, 0xFFFFFFFFu);
+        expect("pixel shader s8", 3, 0, kGreen);
+        expect("cube after s8", 4, 0, faces[4]);
+        expect("2D after cube", 5, 0, kRed);
+        expect("pixel shader s8 after cube", 6, 0, kGreen);
+        expect("cube after s8", 7, 0, faces[0]);
+        expect("clamp", 0, 1, kBlue);
+        expect("wrap", 1, 1, kRed);
+        expect("clamp again", 2, 1, kBlue);
+        expect("point", 3, 1, kBlue);
+        expect("linear", 4, 1, 0xFF800080u, 2);
+        expect("point again", 5, 1, kBlue);
+        for (uint32_t k = 0; k < 8; ++k) expect("texture created after a destroy", k, 2, colors[k]);
+        expect("solid", 0, 3, kRed);
+        expect("wireframe", 1, 3, kBack);
+        expect("solid again", 2, 3, kRed);
+        expect("depth bias", 0, 4, faces[0]);
+        expect("depth bias back to 0", 1, 4, kGreen);
+        expect("wireframe, pass 1", 0, 5, kBack);
+        expect("wireframe kept in a new encoder", 1, 5, kBack);
+        expect("solid, wrap", 2, 5, kRed);
+        expect("texture and wrap kept in a new encoder", 3, 5, kRed);
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] N-08 bindings changed between draws of one pass on Metal OK.\n";
+    });
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+}
+
 // ---- Fixed function without COLOR0 and LIGHTING off (sims2-mac, Riverblossom Hills: black silo,
 // light-blue barn roof drawn the same by Metal and by the reference rasterizer). D3D9 gives such
 // a vertex opaque white diffuse; the material only enters the lighting equation (Wine
@@ -5539,6 +5722,7 @@ int main(int argc, char** argv) {
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
     if (gpu_ok) BuildTextureFormatGpuScript(script, env);
+    if (gpu_ok) BuildBindShadowGpuScript(script, env);
     pvvs::SwvpScript(script, env);
     pvvs::FailureLogScript(script, env);
     BuildUnlitNoDiffuseScript(script, env, gpu_ok);
