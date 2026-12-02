@@ -41,6 +41,7 @@ public:
     bool Run(IrInterpState& state, std::string* error) const;
 
 private:
+    friend class IrVertexBatch;
     struct Impl;
     const IrProgram& prog_;
     std::string unsupported_;
@@ -53,6 +54,86 @@ private:
     uint32_t def_i_set_ = 0;
     uint32_t def_b_[16] = {};
     uint32_t def_b_set_ = 0;
+};
+
+// The same program over up to kWidth vertices at a time (structure of arrays, NEON): every
+// instruction is decoded once, then runs for all the lanes before the next one. Same bits as
+// IrVertexRunner::Run, lane by lane (test_shader_ir_interp compares them). Programs whose
+// control flow depends on the vertex (if / break with a comparison, or on the predicate) are
+// not batched: Supported() is false and the caller uses IrVertexRunner::Run.
+// Holds the register file, so it is not shared between threads. `runner` must outlive it.
+class IrVertexBatch {
+public:
+    static constexpr uint32_t kWidth = 16;
+    explicit IrVertexBatch(const IrVertexRunner& runner);
+    bool Supported() const { return unsupported_.empty(); }
+    const std::string& Unsupported() const { return unsupported_; }
+    // Sets the constants (only const_* of `consts` are read; the arrays must live until the last
+    // Run) for batches of up to `lanes` vertices, and every input to 0.
+    void Begin(const IrInterpState& consts, uint32_t lanes);
+    // Component `comp` of input register v<reg> (reg < 16), kWidth lanes. Kept between runs.
+    float* In(uint32_t reg, uint32_t comp) { return file_.data() + (kInSlot + reg) * kSlot + comp * kWidth; }
+    // Component of an output register after Run (zeros when the program does not write it).
+    const float* Out(uint32_t reg, uint32_t comp) const {
+        return file_.data() + (reg < 16 ? (kOutSlot + reg) * kSlot : 0u) + comp * kWidth;
+    }
+    // Runs lanes [0, n), n <= the `lanes` of Begin. Fails with the text IrVertexRunner::Run gives.
+    bool Run(uint32_t n, std::string* error);
+
+private:
+    static constexpr uint32_t kSlot = 4 * kWidth;                         // floats of one register
+    static constexpr uint32_t kInSlot = 1, kOutSlot = 17, kTempSlot = 33; // slot 0: zeros
+    enum class SrcKind : uint8_t { Lanes, Gather, Scalar };
+    struct Src {
+        SrcKind kind = SrcKind::Lanes;
+        bool modified = false;      // swizzled lanes go through a modifier into `mod_at`
+        bool gathered = false;      // Gather: an earlier instruction left the same rows in `at`
+        uint8_t need = 0;           // components the instruction reads (after the swizzle)
+        const IrOperand* op = nullptr;
+        uint32_t index = 0;         // register (a matrix row adds its number)
+        uint32_t at = 0;            // first float of the register (or of its gather space)
+        uint32_t mod_at = 0;
+    };
+    struct Inst {
+        const IrInstruction* in = nullptr;
+        uint8_t mask = 0, nsrc = 0;
+        bool flow = false, direct = false, drop = false;
+        Src src[5];
+        uint32_t dst = 0;           // first float of the destination register
+    };
+    struct Lanes4 { const float* c[4]; };
+    struct ConstSlot { uint32_t reg, at; };
+    struct Immediate { const IrOperand* op; uint32_t at; };
+
+    uint32_t NewSlot();
+    void Decode(Src& s, const IrOperand& o, uint32_t index, uint8_t need);
+    Lanes4 Fetch(const Src& s);
+    void Gather(const Src& s);
+    void Exec(const Inst& d);
+    void Commit(const Inst& d);
+    int RunRange(size_t pc, size_t end);
+    bool RunNanLanes(uint32_t n, std::string* error);
+    void IntConst(uint32_t n, int32_t out[4]) const;
+    bool BoolConst(uint32_t n) const;
+    const float* ConstRow(int64_t n) const;
+
+    const IrVertexRunner& r_;
+    std::string unsupported_, error_;
+    std::vector<Inst> code_;
+    std::vector<float> file_;       // every register, 4 components of kWidth lanes each
+    std::vector<ConstSlot> consts_; // directly addressed constants, spread over the lanes by Begin
+    std::vector<Immediate> imms_;
+    uint32_t temp_slots_ = 1, written_ = 0, tmp_at_ = 0, slots_ = 0;
+    bool has_defs_ = false;
+    const float* c_f_ = nullptr;
+    uint32_t c_f_count_ = 0;
+    const int32_t (*c_i_)[4] = nullptr;
+    const uint32_t* c_b_ = nullptr;
+    uint32_t n_ = 0;                // lanes of this run, rounded up to a multiple of 4
+    int32_t a0_[4][kWidth] = {};
+    uint32_t p0_[4][kWidth] = {};   // all ones or 0
+    int32_t aL_ = 0;
+    int depth_ = 0;
 };
 
 // Empty string when RunIrVertex can execute `program`, else why not (first unsupported opcode,
