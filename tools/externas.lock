@@ -1,0 +1,24 @@
+# Herramientas externas que macky-core fija a una versión exacta. Lo lee tools/preparar.sh.
+# Formato: clave=valor, una por línea; "#" comenta. No se ejecuta (no es un script de shell).
+#
+# --- Ghidra (decompilador/análisis; solo para ingeniería inversa, no para compilar) ---
+# Release oficial de GitHub NationalSecurityAgency/ghidra. El SHA-256 es el digest que GitHub
+# publica en los metadatos del asset (api.github.com/repos/NationalSecurityAgency/ghidra/releases,
+# campo "digest"), tomado el 2026-12-02 sin bajar el zip. Para subir de versión: cambia las cuatro
+# líneas ghidra_* juntas con los datos del release nuevo; nunca el hash solo.
+ghidra_version=12.1.4
+ghidra_zip=ghidra_12.1.4_PUBLIC_20260921.zip
+ghidra_url=https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip
+ghidra_sha256=ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db
+ghidra_bytes=569649598
+
+# Java (Ghidra 12.x pide JDK 21 o mayor). Sale de brew: openjdk@21.
+java_minimo=21
+
+# Obligatorias para compilar y probar (se verifican, nunca se instalan solas).
+# Las de Xcode vienen con las Command Line Tools (xcode-select --install).
+obligatorias_xcode=clang make bison flex
+obligatorias_brew=cmake ninja sdl2 pkg-config
+
+# Opcional: desensamblador de apoyo (brew install radare2).
+opcionales_brew=radare2

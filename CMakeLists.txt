@@ -197,373 +197,74 @@ else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
 endif()
 
-add_executable(hello_d3d9_triangle
-    examples/hello_d3d9_triangle.cpp
-)
-
-target_link_libraries(hello_d3d9_triangle
-    PRIVATE
-        macky_core
-)
-
-add_executable(analyze_pe
-    tools/analyze_pe.cpp
-)
-
-target_link_libraries(analyze_pe
-    PRIVATE
-        macky_core
-)
-
-add_executable(lift_probe
-    tools/lift_probe.cpp
-)
-
-target_link_libraries(lift_probe
-    PRIVATE
-        macky_core
-)
-
-# AOT: coverage-guided .text -> chunked C++ -> clang++ -> module .dylib for LoadLiftedModule.
-add_executable(macky_recomp
-    tools/macky_recomp.cpp
-)
-
-target_link_libraries(macky_recomp
-    PRIVATE
-        macky_core
-)
-
-enable_testing()
-
-add_executable(test_win32_vfs
-    tests/test_win32_vfs.cpp
-)
-
-target_link_libraries(test_win32_vfs
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME win32_vfs COMMAND test_win32_vfs)
-
-add_executable(test_x86_recomp
-    tests/test_x86_recomp.cpp
-)
-
-target_compile_definitions(test_x86_recomp
-    PRIVATE
-        MACKY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
-)
-
-target_link_libraries(test_x86_recomp
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME x86_recomp COMMAND test_x86_recomp)
-
-add_executable(test_shader_translator
-    tests/test_shader_translator.cpp
-)
-
-target_link_libraries(test_shader_translator
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME shader_translator COMMAND test_shader_translator)
-
-add_executable(macky_pso_seed tools/pso_seed.cpp)
-target_link_libraries(macky_pso_seed PRIVATE macky_core)
-
-add_executable(test_pso_list tests/test_pso_list.cpp)
-target_link_libraries(test_pso_list PRIVATE macky_core)
-target_compile_options(test_pso_list PRIVATE -UNDEBUG)
-add_test(NAME pso_list COMMAND test_pso_list)
-
-add_executable(test_shader_ir tests/test_shader_ir.cpp)
-target_link_libraries(test_shader_ir PRIVATE macky_core)
-target_compile_options(test_shader_ir PRIVATE -UNDEBUG)
-add_test(NAME shader_ir COMMAND test_shader_ir)
-
-add_executable(test_shader_ir_interp tests/test_shader_ir_interp.cpp)
-target_link_libraries(test_shader_ir_interp PRIVATE macky_core)
-target_compile_options(test_shader_ir_interp PRIVATE -UNDEBUG)
-add_test(NAME shader_ir_interp COMMAND test_shader_ir_interp)
-
-add_executable(test_audio_winmm
-    tests/test_audio_winmm.cpp
-)
-
-target_link_libraries(test_audio_winmm
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME audio_winmm COMMAND test_audio_winmm)
-
-add_executable(test_win32_system
-    tests/test_win32_system.cpp
-)
-
-target_link_libraries(test_win32_system
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME win32_system COMMAND test_win32_system)
-
-add_executable(test_x86_hybrid
-    tests/test_x86_hybrid.cpp
-)
-
-target_link_libraries(test_x86_hybrid
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
-
-add_executable(test_ddraw_blit
-    tests/test_ddraw_blit.cpp
-)
-
-target_link_libraries(test_ddraw_blit
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME ddraw_blit COMMAND test_ddraw_blit)
-
-add_executable(test_d3d9_bridge
-    tests/test_d3d9_bridge.cpp
-)
-
-target_link_libraries(test_d3d9_bridge
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME d3d9_bridge COMMAND test_d3d9_bridge)
-
-add_executable(test_ddraw
-    tests/test_ddraw.cpp
-)
-
-target_link_libraries(test_ddraw
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME ddraw COMMAND test_ddraw)
-
-add_executable(test_ddraw_presenter
-    tests/test_ddraw_presenter.cpp
-)
-
-target_link_libraries(test_ddraw_presenter
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME ddraw_presenter COMMAND test_ddraw_presenter)
-
-add_executable(test_shader_aot
-    tests/test_shader_aot.cpp
-)
-
-target_link_libraries(test_shader_aot
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME shader_aot COMMAND test_shader_aot)
-
-add_executable(test_dinput8
-    tests/test_dinput8.cpp
-)
-
-target_link_libraries(test_dinput8
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME dinput8 COMMAND test_dinput8)
-
-add_executable(test_d3d9_to_gpu
-    tests/test_d3d9_to_gpu.cpp
-)
-
-target_include_directories(test_d3d9_to_gpu
-    PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
-
-target_link_libraries(test_d3d9_to_gpu
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME d3d9_to_gpu COMMAND test_d3d9_to_gpu)
-
-add_executable(test_gpu_metal4
-    tests/test_gpu_metal4.cpp
-)
-
-target_link_libraries(test_gpu_metal4
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME gpu_metal4 COMMAND test_gpu_metal4)
-
-add_executable(test_d3d9_gpu_vs_ref
-    tests/test_d3d9_gpu_vs_ref.cpp
-)
-
-target_link_libraries(test_d3d9_gpu_vs_ref
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME d3d9_gpu_vs_ref COMMAND test_d3d9_gpu_vs_ref)
-
-add_executable(test_d3d9_msaa
-    tests/test_d3d9_msaa.cpp
-)
-
-target_link_libraries(test_d3d9_msaa
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME d3d9_msaa COMMAND test_d3d9_msaa)
-
-add_executable(test_d3d12_metal4
-    tests/test_d3d12_metal4.cpp
-)
-
-target_link_libraries(test_d3d12_metal4
-    PRIVATE
-        macky_core
-)
-
-target_compile_options(test_d3d12_metal4 PRIVATE -UNDEBUG)
-
-add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
-
-add_executable(test_steam_bridge
-    tests/test_steam_bridge.cpp
-)
-
-target_link_libraries(test_steam_bridge
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME steam_bridge COMMAND test_steam_bridge)
-
-add_executable(test_pe64_loader
-    tests/test_pe64_loader.cpp
-)
-
-target_link_libraries(test_pe64_loader
-    PRIVATE
-        macky_core
-)
-
-# Uses assert(), like the tests in the -UNDEBUG loop below.
-target_compile_options(test_pe64_loader PRIVATE -UNDEBUG)
-
-add_test(NAME pe64_loader COMMAND test_pe64_loader)
-
-add_executable(test_x64_hybrid
-    tests/test_x64_hybrid.cpp
-)
-
-target_link_libraries(test_x64_hybrid
-    PRIVATE
-        macky_core
-)
-
-# Uses assert(), like the tests in the -UNDEBUG loop below.
-target_compile_options(test_x64_hybrid PRIVATE -UNDEBUG)
-
-add_test(NAME x64_hybrid COMMAND test_x64_hybrid)
-
-add_executable(test_x64_d3d12_bridge
-    tests/test_x64_d3d12_bridge.cpp
-)
-
-target_link_libraries(test_x64_d3d12_bridge
-    PRIVATE
-        macky_core
-)
-
-target_compile_options(test_x64_d3d12_bridge PRIVATE -UNDEBUG)
-
-add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
-
-add_executable(test_win32_cred
-    tests/test_win32_cred.cpp
-)
-
-target_link_libraries(test_win32_cred
-    PRIVATE
-        macky_core
-)
-
-target_compile_options(test_win32_cred PRIVATE -UNDEBUG)
-
-add_test(NAME win32_cred COMMAND test_win32_cred)
-
-# Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
-# checks, and the calls inside them, away and every test would pass without running).
-foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge)
-    target_compile_options(${macky_test} PRIVATE -UNDEBUG)
-endforeach()
-
-add_executable(test_softraster
-    tests/test_softraster.cpp
-)
-
-target_link_libraries(test_softraster
-    PRIVATE
-        macky_core
-)
-
-add_test(NAME softraster COMMAND test_softraster)
-
-# Differential test of the x86 interpreter against Rosetta (see tools/x86_difftest.cpp).
-add_executable(x86_difftest tools/x86_difftest.cpp)
-target_link_libraries(x86_difftest PRIVATE macky_core)
-add_executable(x86_difftest_fp tools/x86_difftest_fp.cpp)
-target_link_libraries(x86_difftest_fp PRIVATE macky_core)
-
-# Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
-add_executable(d3d9_bench tools/d3d9_bench.cpp)
-target_link_libraries(d3d9_bench PRIVATE macky_core)
-
-add_executable(test_dev_console
-    tests/test_dev_console.cpp
-)
-
-target_link_libraries(test_dev_console
-    PRIVATE
-        macky_core
-)
-target_compile_definitions(test_dev_console PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-
-add_test(NAME dev_console COMMAND test_dev_console)
-
-# Localization of MackyGames' own interface (include/macky/locale.hpp). The tables in locale/ are copied into
-# each game's bundle by macky_bundle_locale() below.
-add_executable(test_locale tests/test_locale.cpp)
-target_link_libraries(test_locale PRIVATE macky_core)
-target_compile_options(test_locale PRIVATE -UNDEBUG)
-target_compile_definitions(test_locale PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-add_test(NAME locale COMMAND test_locale)
+# Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
+# add_subdirectory desde un juego quedan OFF (el juego solo necesita la librería, los shaders y
+# macky_bundle_locale, que siempre se definen). Se pueden forzar con -DMACKY_BUILD_TOOLS=ON/OFF.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    set(_macky_main_project ON)
+else()
+    set(_macky_main_project OFF)
+endif()
+option(MACKY_BUILD_TOOLS "Compilar las herramientas de macky-core (analyze_pe, macky_recomp, d3d9_bench...)" ${_macky_main_project})
+option(MACKY_BUILD_TESTS "Compilar y registrar las pruebas de macky-core (ctest)" ${_macky_main_project})
+if(MACKY_BUILD_TESTS AND NOT MACKY_BUILD_TOOLS)
+    message(FATAL_ERROR "MACKY_BUILD_TESTS=ON exige MACKY_BUILD_TOOLS=ON (las pruebas usan macky_pso_seed)")
+endif()
+
+if(MACKY_BUILD_TOOLS)
+    add_executable(hello_d3d9_triangle
+        examples/hello_d3d9_triangle.cpp
+    )
+
+    target_link_libraries(hello_d3d9_triangle
+        PRIVATE
+            macky_core
+    )
+
+    add_executable(analyze_pe
+        tools/analyze_pe.cpp
+    )
+
+    target_link_libraries(analyze_pe
+        PRIVATE
+            macky_core
+    )
+
+    add_executable(lift_probe
+        tools/lift_probe.cpp
+    )
+
+    target_link_libraries(lift_probe
+        PRIVATE
+            macky_core
+    )
+
+    # AOT: coverage-guided .text -> chunked C++ -> clang++ -> module .dylib for LoadLiftedModule.
+    add_executable(macky_recomp
+        tools/macky_recomp.cpp
+    )
+
+    target_link_libraries(macky_recomp
+        PRIVATE
+            macky_core
+    )
+
+    add_executable(macky_pso_seed tools/pso_seed.cpp)
+    target_link_libraries(macky_pso_seed PRIVATE macky_core)
+
+    # Differential test of the x86 interpreter against Rosetta (see tools/x86_difftest.cpp).
+    add_executable(x86_difftest tools/x86_difftest.cpp)
+    target_link_libraries(x86_difftest PRIVATE macky_core)
+    add_executable(x86_difftest_fp tools/x86_difftest_fp.cpp)
+    target_link_libraries(x86_difftest_fp PRIVATE macky_core)
+
+    # Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
+    add_executable(d3d9_bench tools/d3d9_bench.cpp)
+    target_link_libraries(d3d9_bench PRIVATE macky_core)
+
+    add_executable(macky_semilla tools/semilla.cpp)
+    target_link_libraries(macky_semilla PRIVATE macky_core)
+endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
 # Resources/locale/macky and the game's to Resources/locale (what macky::locale::Init reads by default).
@@ -583,55 +284,385 @@ function(macky_bundle_locale target)
     endif()
 endfunction()
 
-add_executable(test_host_dialog
-    tests/test_host_dialog.cpp
-)
+if(MACKY_BUILD_TESTS)
+    enable_testing()
 
-target_link_libraries(test_host_dialog
-    PRIVATE
-        macky_core
-)
+    add_executable(test_win32_vfs
+        tests/test_win32_vfs.cpp
+    )
 
-target_compile_options(test_host_dialog PRIVATE -UNDEBUG)
-add_test(NAME host_dialog COMMAND test_host_dialog)
+    target_link_libraries(test_win32_vfs
+        PRIVATE
+            macky_core
+    )
 
-add_executable(test_win32_keyboard
-    tests/test_win32_keyboard.cpp
-)
+    add_test(NAME win32_vfs COMMAND test_win32_vfs)
 
-target_link_libraries(test_win32_keyboard
-    PRIVATE
-        macky_core
-)
+    add_executable(test_x86_recomp
+        tests/test_x86_recomp.cpp
+    )
 
-target_compile_options(test_win32_keyboard PRIVATE -UNDEBUG)
-add_test(NAME win32_keyboard COMMAND test_win32_keyboard)
+    target_compile_definitions(test_x86_recomp
+        PRIVATE
+            MACKY_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
 
-add_executable(test_diag_export tests/test_diag_export.cpp)
-target_link_libraries(test_diag_export PRIVATE macky_core)
-target_compile_options(test_diag_export PRIVATE -UNDEBUG)
-add_test(NAME diag_export COMMAND test_diag_export)
+    target_link_libraries(test_x86_recomp
+        PRIVATE
+            macky_core
+    )
 
-# Opt-in shared cache + signed seeds (include/macky/shared_cache.hpp, seed_update.hpp, ed25519.hpp).
-add_executable(macky_semilla tools/semilla.cpp)
-target_link_libraries(macky_semilla PRIVATE macky_core)
-add_executable(test_ed25519 tests/test_ed25519.cpp)
-target_link_libraries(test_ed25519 PRIVATE macky_core)
-target_compile_options(test_ed25519 PRIVATE -UNDEBUG)
-add_test(NAME ed25519 COMMAND test_ed25519)
-add_executable(test_shared_cache tests/test_shared_cache.cpp)
-target_link_libraries(test_shared_cache PRIVATE macky_core)
-target_compile_options(test_shared_cache PRIVATE -UNDEBUG)
-add_test(NAME shared_cache COMMAND test_shared_cache)
-add_executable(test_seed_update tests/test_seed_update.cpp)
-target_link_libraries(test_seed_update PRIVATE macky_core)
-target_compile_options(test_seed_update PRIVATE -UNDEBUG)
-add_test(NAME seed_update COMMAND test_seed_update)
+    add_test(NAME x86_recomp COMMAND test_x86_recomp)
 
-# Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME importar_datos_amigos
-        COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_importar_datos_amigos.py"
-                "$<TARGET_FILE:macky_pso_seed>")
+    add_executable(test_shader_translator
+        tests/test_shader_translator.cpp
+    )
+
+    target_link_libraries(test_shader_translator
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME shader_translator COMMAND test_shader_translator)
+
+    add_executable(test_pso_list tests/test_pso_list.cpp)
+    target_link_libraries(test_pso_list PRIVATE macky_core)
+    target_compile_options(test_pso_list PRIVATE -UNDEBUG)
+    add_test(NAME pso_list COMMAND test_pso_list)
+
+    add_executable(test_shader_ir tests/test_shader_ir.cpp)
+    target_link_libraries(test_shader_ir PRIVATE macky_core)
+    target_compile_options(test_shader_ir PRIVATE -UNDEBUG)
+    add_test(NAME shader_ir COMMAND test_shader_ir)
+
+    add_executable(test_shader_ir_interp tests/test_shader_ir_interp.cpp)
+    target_link_libraries(test_shader_ir_interp PRIVATE macky_core)
+    target_compile_options(test_shader_ir_interp PRIVATE -UNDEBUG)
+    add_test(NAME shader_ir_interp COMMAND test_shader_ir_interp)
+
+    add_executable(test_audio_winmm
+        tests/test_audio_winmm.cpp
+    )
+
+    target_link_libraries(test_audio_winmm
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME audio_winmm COMMAND test_audio_winmm)
+
+    add_executable(test_win32_system
+        tests/test_win32_system.cpp
+    )
+
+    target_link_libraries(test_win32_system
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME win32_system COMMAND test_win32_system)
+
+    add_executable(test_x86_hybrid
+        tests/test_x86_hybrid.cpp
+    )
+
+    target_link_libraries(test_x86_hybrid
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
+
+    add_executable(test_ddraw_blit
+        tests/test_ddraw_blit.cpp
+    )
+
+    target_link_libraries(test_ddraw_blit
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME ddraw_blit COMMAND test_ddraw_blit)
+
+    add_executable(test_d3d9_bridge
+        tests/test_d3d9_bridge.cpp
+    )
+
+    target_link_libraries(test_d3d9_bridge
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME d3d9_bridge COMMAND test_d3d9_bridge)
+
+    add_executable(test_ddraw
+        tests/test_ddraw.cpp
+    )
+
+    target_link_libraries(test_ddraw
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME ddraw COMMAND test_ddraw)
+
+    add_executable(test_ddraw_presenter
+        tests/test_ddraw_presenter.cpp
+    )
+
+    target_link_libraries(test_ddraw_presenter
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME ddraw_presenter COMMAND test_ddraw_presenter)
+
+    add_executable(test_shader_aot
+        tests/test_shader_aot.cpp
+    )
+
+    target_link_libraries(test_shader_aot
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME shader_aot COMMAND test_shader_aot)
+
+    add_executable(test_dinput8
+        tests/test_dinput8.cpp
+    )
+
+    target_link_libraries(test_dinput8
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME dinput8 COMMAND test_dinput8)
+
+    add_executable(test_d3d9_to_gpu
+        tests/test_d3d9_to_gpu.cpp
+    )
+
+    target_include_directories(test_d3d9_to_gpu
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
+
+    target_link_libraries(test_d3d9_to_gpu
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME d3d9_to_gpu COMMAND test_d3d9_to_gpu)
+
+    add_executable(test_gpu_metal4
+        tests/test_gpu_metal4.cpp
+    )
+
+    target_link_libraries(test_gpu_metal4
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME gpu_metal4 COMMAND test_gpu_metal4)
+
+    add_executable(test_d3d9_gpu_vs_ref
+        tests/test_d3d9_gpu_vs_ref.cpp
+    )
+
+    target_link_libraries(test_d3d9_gpu_vs_ref
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME d3d9_gpu_vs_ref COMMAND test_d3d9_gpu_vs_ref)
+
+    add_executable(test_d3d9_msaa
+        tests/test_d3d9_msaa.cpp
+    )
+
+    target_link_libraries(test_d3d9_msaa
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME d3d9_msaa COMMAND test_d3d9_msaa)
+
+    add_executable(test_d3d12_metal4
+        tests/test_d3d12_metal4.cpp
+    )
+
+    target_link_libraries(test_d3d12_metal4
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_d3d12_metal4 PRIVATE -UNDEBUG)
+
+    add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
+
+    add_executable(test_steam_bridge
+        tests/test_steam_bridge.cpp
+    )
+
+    target_link_libraries(test_steam_bridge
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME steam_bridge COMMAND test_steam_bridge)
+
+    add_executable(test_pe64_loader
+        tests/test_pe64_loader.cpp
+    )
+
+    target_link_libraries(test_pe64_loader
+        PRIVATE
+            macky_core
+    )
+
+    # Uses assert(), like the tests in the -UNDEBUG loop below.
+    target_compile_options(test_pe64_loader PRIVATE -UNDEBUG)
+
+    add_test(NAME pe64_loader COMMAND test_pe64_loader)
+
+    add_executable(test_x64_hybrid
+        tests/test_x64_hybrid.cpp
+    )
+
+    target_link_libraries(test_x64_hybrid
+        PRIVATE
+            macky_core
+    )
+
+    # Uses assert(), like the tests in the -UNDEBUG loop below.
+    target_compile_options(test_x64_hybrid PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_hybrid COMMAND test_x64_hybrid)
+
+    add_executable(test_x64_d3d12_bridge
+        tests/test_x64_d3d12_bridge.cpp
+    )
+
+    target_link_libraries(test_x64_d3d12_bridge
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_d3d12_bridge PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
+
+    add_executable(test_win32_cred
+        tests/test_win32_cred.cpp
+    )
+
+    target_link_libraries(test_win32_cred
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_win32_cred PRIVATE -UNDEBUG)
+
+    add_test(NAME win32_cred COMMAND test_win32_cred)
+
+    # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
+    # checks, and the calls inside them, away and every test would pass without running).
+    foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge)
+        target_compile_options(${macky_test} PRIVATE -UNDEBUG)
+    endforeach()
+
+    add_executable(test_softraster
+        tests/test_softraster.cpp
+    )
+
+    target_link_libraries(test_softraster
+        PRIVATE
+            macky_core
+    )
+
+    add_test(NAME softraster COMMAND test_softraster)
+
+    add_executable(test_dev_console
+        tests/test_dev_console.cpp
+    )
+
+    target_link_libraries(test_dev_console
+        PRIVATE
+            macky_core
+    )
+    target_compile_definitions(test_dev_console PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_test(NAME dev_console COMMAND test_dev_console)
+
+    # Localization of MackyGames' own interface (include/macky/locale.hpp). The tables in locale/ are copied into
+    # each game's bundle by macky_bundle_locale() below.
+    add_executable(test_locale tests/test_locale.cpp)
+    target_link_libraries(test_locale PRIVATE macky_core)
+    target_compile_options(test_locale PRIVATE -UNDEBUG)
+    target_compile_definitions(test_locale PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME locale COMMAND test_locale)
+
+    add_executable(test_host_dialog
+        tests/test_host_dialog.cpp
+    )
+
+    target_link_libraries(test_host_dialog
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_host_dialog PRIVATE -UNDEBUG)
+    add_test(NAME host_dialog COMMAND test_host_dialog)
+
+    add_executable(test_win32_keyboard
+        tests/test_win32_keyboard.cpp
+    )
+
+    target_link_libraries(test_win32_keyboard
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_win32_keyboard PRIVATE -UNDEBUG)
+    add_test(NAME win32_keyboard COMMAND test_win32_keyboard)
+
+    add_executable(test_diag_export tests/test_diag_export.cpp)
+    target_link_libraries(test_diag_export PRIVATE macky_core)
+    target_compile_options(test_diag_export PRIVATE -UNDEBUG)
+    add_test(NAME diag_export COMMAND test_diag_export)
+
+    # Opt-in shared cache + signed seeds (include/macky/shared_cache.hpp, seed_update.hpp, ed25519.hpp).
+    add_executable(test_ed25519 tests/test_ed25519.cpp)
+    target_link_libraries(test_ed25519 PRIVATE macky_core)
+    target_compile_options(test_ed25519 PRIVATE -UNDEBUG)
+    add_test(NAME ed25519 COMMAND test_ed25519)
+    add_executable(test_shared_cache tests/test_shared_cache.cpp)
+    target_link_libraries(test_shared_cache PRIVATE macky_core)
+    target_compile_options(test_shared_cache PRIVATE -UNDEBUG)
+    add_test(NAME shared_cache COMMAND test_shared_cache)
+    add_executable(test_seed_update tests/test_seed_update.cpp)
+    target_link_libraries(test_seed_update PRIVATE macky_core)
+    target_compile_options(test_seed_update PRIVATE -UNDEBUG)
+    add_test(NAME seed_update COMMAND test_seed_update)
+
+    # Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME importar_datos_amigos
+            COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_importar_datos_amigos.py"
+                    "$<TARGET_FILE:macky_pso_seed>")
+    endif()
+
+    # Pruebas en Python de las herramientas de preparación (las crean otros agentes; solo si existen).
+    if(Python3_Interpreter_FOUND)
+        foreach(_py test_externas test_macky_cli test_ghidra_tools)
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py")
+                string(REPLACE "test_" "" _py_name ${_py})
+                add_test(NAME ${_py_name}
+                    COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py"
+                    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+            endif()
+        endforeach()
+    endif()
 endif()
