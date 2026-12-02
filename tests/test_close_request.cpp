@@ -24,64 +24,138 @@ using A = CloseRequestPolicy::Action;
 
 int main() {
     CHECK(kWmClose == 0x10u);
-    {   // slow game (was the bug): first request posts, nothing is forced by time
+    {   // slow game (the original bug): pumps rarely but is alive; first request posts, nothing is forced
         CloseRequestPolicy p;
-        CHECK(p.OnCloseRequest(60000) == A::PostClose);
-        CHECK(p.Tick(61000) == A::None);
+        uint64_t pump = 0;
+        for (uint64_t t = 0; t < 60000; t += 1600) CHECK(p.Tick(t, ++pump) == A::None);  // ~0.6 fps
+        CHECK(p.OnCloseRequest(60000, ++pump) == A::PostClose);
         CHECK(!p.Forced());
     }
-    {   // quick second click: asks, never forces
+    {   // game stalled >2.5 s before the first request: still posts (first request always posts)
         CloseRequestPolicy p;
-        CHECK(p.OnCloseRequest(0) == A::PostClose);
-        CHECK(p.OnCloseRequest(500) == A::AskUser);
-        CHECK(!p.Forced() && p.Asking());
-        CHECK(p.OnCloseRequest(700) == A::None);   // dialog already open: no second dialog
-        CHECK(p.Tick(20000) == A::None);
+        CHECK(p.Tick(0, 10) == A::None);
+        CHECK(p.OnCloseRequest(9000, 10) == A::PostClose);
     }
-    {   // game does not take the close in 10 s: asks once; "wait" does not loop
+    {   // the game's own save prompt stays open 60 s with pumping: our dialog never appears
         CloseRequestPolicy p;
-        CHECK(p.OnCloseRequest(0) == A::PostClose);
-        CHECK(p.Tick(10000) == A::None);
-        CHECK(p.Tick(10001) == A::AskUser);
-        CHECK(p.Tick(10100) == A::None);           // dialog open
-        CHECK(p.OnDialogAnswer(false, false) == A::None);
-        for (uint64_t t = 11000; t < 200000; t += 1000) CHECK(p.Tick(t) == A::None);  // no loop
-        CHECK(p.OnCloseRequest(200000) == A::AskUser);  // asks again only when the user asks again
-        CHECK(p.OnDialogAnswer(false, false) == A::None);
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        for (uint64_t t = 16; t <= 60000; t += 16) CHECK(p.Tick(t, ++pump) == A::None);
+        CHECK(!p.Forced() && !p.Asking());
+    }
+    {   // cancel the game's prompt, ask again later: WM_CLOSE again (not our dialog)
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        for (uint64_t t = 16; t <= 40000; t += 16) CHECK(p.Tick(t, ++pump) == A::None);
+        CHECK(p.OnCloseRequest(40000, ++pump) == A::PostClose);
+        for (uint64_t t = 40016; t <= 90000; t += 16) CHECK(p.Tick(t, ++pump) == A::None);
+        CHECK(p.OnCloseRequest(90000, ++pump) == A::PostClose);
+    }
+    {   // click burst under 500 ms is one request; clicks while the game is alive never force
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(1000, ++pump) == A::PostClose);
+        CHECK(p.OnCloseRequest(1100, ++pump) == A::None);
+        CHECK(p.OnCloseRequest(1300, ++pump) == A::None);
+        CHECK(p.OnCloseRequest(1450, ++pump) == A::None);  // 450 ms after the last one: same burst
+        CHECK(p.OnCloseRequest(2200, ++pump) == A::PostClose);  // separate request, 2 of 3
+        CHECK(!p.Forced() && !p.Asking());
+    }
+    {   // emergency exit: alive game ignoring WM_CLOSE, 3 separate requests in 10 s
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        CHECK(p.OnCloseRequest(1000, ++pump) == A::PostClose);
+        CHECK(p.OnCloseRequest(2000, ++pump) == A::AskUser);
+        CHECK(p.OnCloseRequest(2100, ++pump) == A::None);       // dialog open
+        CHECK(p.Tick(3000, ++pump) == A::None);                  // alive: not dismissed (not a stall dialog)
+        CHECK(p.OnDialogAnswer(3500, false, false) == A::None);
         CHECK(!p.Forced());
+        // three requests spread over more than 10 s do not ask
+        CloseRequestPolicy q;
+        CHECK(q.OnCloseRequest(0, ++pump) == A::PostClose);
+        CHECK(q.OnCloseRequest(6000, ++pump) == A::PostClose);
+        CHECK(q.OnCloseRequest(12000, ++pump) == A::PostClose);
+    }
+    {   // game stops reading messages after the close: after 10 s without progress asks once; wait restarts
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        CHECK(p.Tick(10000, pump) == A::None);
+        CHECK(p.Tick(10001, pump) == A::AskUser);
+        CHECK(p.Tick(10100, pump) == A::None);  // dialog open
+        CHECK(p.OnDialogAnswer(12000, false, false) == A::None);
+        CHECK(p.Tick(21000, pump) == A::None);  // count restarted at 12000
+        CHECK(p.Tick(22001, pump) == A::AskUser);
+        CHECK(!p.Forced());
+    }
+    {   // a slow game that keeps advancing restarts the 10 s count
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        for (uint64_t t = 2000; t <= 8000; t += 2000) CHECK(p.Tick(t, ++pump) == A::None);  // slow but alive
+        CHECK(p.Tick(17000, pump) == A::None);   // 9 s since the last advance (8000)
+        CHECK(p.Tick(18001, pump) == A::AskUser);
+    }
+    {   // user asks again with the pump stopped >2.5 s and a WM_CLOSE unpicked: asks, never forces
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        CHECK(p.Tick(1000, pump) == A::None);
+        CHECK(p.OnCloseRequest(2000, pump) == A::PostClose);   // stopped only 2 s: posts again
+        CHECK(p.OnCloseRequest(3000, pump) == A::AskUser);     // stopped 3 s with a close unpicked
+        CHECK(!p.Forced());
+    }
+    {   // stalled before any close was posted never asks by itself
+        CloseRequestPolicy p;
+        CHECK(p.Tick(0, 5) == A::None);
+        CHECK(p.Tick(120000, 5) == A::None);
+    }
+    {   // the game revives while a stall dialog is open: dismissed, nothing forced, and a later answer is moot
+        CloseRequestPolicy p;
+        uint64_t pump = 0;
+        CHECK(p.OnCloseRequest(0, ++pump) == A::PostClose);
+        CHECK(p.Tick(10001, pump) == A::AskUser);
+        CHECK(p.Tick(11000, pump) == A::None);
+        CHECK(p.Tick(12000, ++pump) == A::DismissAsk);
+        CHECK(!p.Asking() && !p.Forced());
+        CHECK(p.OnDialogAnswer(12100, true, false) == A::None);  // stale answer
+        CHECK(!p.Forced());
+        CHECK(p.Tick(40000, ++pump) == A::None);
     }
     {   // the user chooses to quit without saving
         CloseRequestPolicy p;
-        CHECK(p.OnCloseRequest(0) == A::PostClose);
-        CHECK(p.OnCloseRequest(100) == A::AskUser);
-        CHECK(p.OnDialogAnswer(true, false) == A::ForceQuit);
+        CHECK(p.OnCloseRequest(0, 1) == A::PostClose);
+        CHECK(p.Tick(10001, 1) == A::AskUser);
+        CHECK(p.OnDialogAnswer(11000, true, false) == A::ForceQuit);
         CHECK(p.Forced());
-        CHECK(p.OnCloseRequest(200) == A::None);
+        CHECK(p.OnCloseRequest(12000, 1) == A::None);
         CHECK(p.OnSignal() == A::None);
     }
-    {   // late answer: the game took the close while the dialog was open, nothing is forced
+    {   // late answer: the game took the close while the dialog was open (it exited), nothing is forced
         CloseRequestPolicy p;
-        CHECK(p.OnCloseRequest(0) == A::PostClose);
-        CHECK(p.Tick(10001) == A::AskUser);
-        CHECK(p.OnDialogAnswer(true, true) == A::None);
+        CHECK(p.OnCloseRequest(0, 1) == A::PostClose);
+        CHECK(p.Tick(10001, 1) == A::AskUser);
+        CHECK(p.OnDialogAnswer(10500, true, true) == A::None);
         CHECK(!p.Forced());
     }
     {   // custom pending time
         CloseRequestPolicy::Config c;
         c.pending_ms = 100;
         CloseRequestPolicy p(c);
-        CHECK(p.OnCloseRequest(0) == A::PostClose);
-        CHECK(p.Tick(101) == A::AskUser);
+        CHECK(p.OnCloseRequest(0, 1) == A::PostClose);
+        CHECK(p.Tick(101, 1) == A::AskUser);
     }
     {   // signal: forces once, even with a dialog open or before any request
         CloseRequestPolicy p;
         CHECK(p.OnSignal() == A::ForceQuit);
         CHECK(p.OnSignal() == A::None);
         CloseRequestPolicy q;
-        CHECK(q.OnCloseRequest(0) == A::PostClose);
-        CHECK(q.OnCloseRequest(10) == A::AskUser);
+        CHECK(q.OnCloseRequest(0, 1) == A::PostClose);
+        CHECK(q.Tick(10001, 1) == A::AskUser);
         CHECK(q.OnSignal() == A::ForceQuit);
-        CHECK(q.OnDialogAnswer(false, false) == A::None);
+        CHECK(q.OnDialogAnswer(10500, false, false) == A::None);
         CHECK(q.Forced());
     }
     {   // SIGTERM sets the flag
