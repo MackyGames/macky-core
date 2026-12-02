@@ -1,0 +1,84 @@
+# EA: qué aprendemos de Maxima y Kyber
+
+Leído el 2026-12-02 en el código de Maxima `cbde5f0` y Kyber `2fd075d`. No se compiló, no se inició sesión y no se abrió ningún archivo de licencia. Datos con fuente: `kb search "EA licencia"` (`knowledge/ea/maxima-and-kyber.md`).
+
+## Respuesta corta
+
+- **Maxima sirve mucho como mapa.** Muestra el camino completo: sesión, licencia, descarga y arranque.
+- **Kyber aporta poco.** Para sesión y arranque usa Maxima por dentro. Lo propio son dos consultas de su servidor: comprobar la firma de la identidad y preguntar si la cuenta está vetada.
+- **No se copia código.** Los dos son GPL-3.0. Tampoco se copian sus claves ni su secreto de cliente.
+- **No sirve tal cual en nuestros Mac.** El código que identifica la CPU solo compila para x86, y todo arranque en Unix pasa por Wine.
+
+## Cómo se habla con EA
+
+1. **Sesión.** El navegador abre la página de EA. El usuario entra ahí y EA devuelve un código que se cambia por un *token* (pase temporal). La app no ve la contraseña.
+2. **Licencia (OOA).** Se piden los derechos del juego con tres datos: token, número del contenido y huella de la máquina. EA responde un XML cifrado y firmado.
+3. **Archivo `.dlf`.** Esa respuesta se guarda en `ProgramData/Electronic Arts/EA Services/License/<contenido>.dlf`.
+4. **Arranque.** El juego recibe unas 20 variables de entorno. `Activation.dll` lee la licencia.
+5. **LSX.** Los juegos con el SDK de Origin hablan además con el lanzador por TCP local, puerto 3216.
+
+## Lo que coincide con Sims 2 Ultimate Collection
+
+| Dato | Observado en la copia de este Mac | Qué indica |
+|---|---|---|
+| Contenido | `installerdata.xml` lista `1014457` | Es el nombre del `.dlf` que hay en la botella |
+| Licencia | `1014457.dlf`, 577 bytes | 65 + 512: encaja con firma + bloque cifrado (solo se miró el tamaño) |
+| `Activation.dll` | Versión 5.0.1.35 | Maxima usaría su receta 4 de huella |
+| SDK de Origin | `enableOriginInGameAPI="0"` | Es probable que no use LSX |
+| Red | `Activation.dll` no importa ninguna librería de red de forma estática | Es probable que otro proceso pida la licencia; puede cargar DLL en ejecución (importa `LoadLibrary`) |
+| Manifiesto | `DiPManifest` 4.0 | Es el formato que Maxima sabe leer; la descarga no se probó |
+
+**Hipótesis principal:** con un `.dlf` legítimo cuya huella coincida, `Activation.dll` podría validar sin hablar con nadie. Falta probarlo.
+
+## El problema difícil: la huella
+
+La licencia queda atada a una máquina. `Activation.dll` calcula la huella con lo que *nuestro* Windows simulado responde (placa, BIOS, disco C:, GPU, CPU). La huella de la licencia tiene que ser la misma.
+
+- Esto necesita valores **fijos y propios de cada Mac**, iguales en todas las corridas.
+- El `.dlf` de la botella lleva la huella de la botella. **No se imita otra máquina para reutilizarlo:** se pide una licencia para esta.
+- Las respuestas de hoy de nuestros shims hay que medirlas. Cambiarlas después puede invalidar la licencia.
+
+## Caminos
+
+| Camino | A favor | En contra |
+|---|---|---|
+| **A. EA App oficial en una botella pide la licencia** | La valida el programa de EA | Huella distinta a la nuestra; no está probado que se puedan conectar |
+| **B. Conector propio (`ea-bridge`)** | Nativo, sin botella, sirve a todo juego de EA | Se presenta como EA Desktop con credenciales de EA: riesgo para la cuenta y legal |
+| **C. Maxima como programa aparte** | Ya está escrito | Mismo riesgo que B; hay que portarlo a ARM64 |
+| **D. Discos o Steam** | No toca EA | No cubre a quien solo compró en EA |
+
+**Recomendación:** empezar por la prueba local de `Activation.dll`, que sirve para A, B y C y no contacta a EA. No construir B ni C hasta que Esteban decida el riesgo de las condiciones de EA.
+
+## Qué reutilizar (la idea, escrita por nosotros)
+
+- Sesión en el navegador con PKCE (prueba de que quien pide el token es quien abrió la sesión).
+- Detección: carpeta `Core`, versión de `Activation.dll`, `contentID` y `featureFlags` de `installerdata.xml`.
+- Saber si un juego necesita OOA, LSX o los dos **antes** de empezar el port.
+- Descarga por partes de un ZIP remoto y reanudación por archivo.
+
+## Qué no repetir
+
+| Hacen | Nosotros |
+|---|---|
+| Guardan el token en `auth.toml` sin cifrar | Llavero de macOS |
+| Escriben licencia y token en el log de depuración | Nunca en logs ni en el zip de diagnóstico |
+| Mandan token o contraseña en la URL de la licencia | Nunca la contraseña; token solo si EA lo exige ahí |
+| Huella con valores de relleno en Unix | Valores reales y estables |
+| Kyber responde "no vetado" si la consulta falla | Un fallo se muestra como fallo |
+
+## Condiciones de EA
+
+Según el [acuerdo de usuario](https://www.ea.com/legal/user-agreement) (leído el 2026-12-02, casi completo; lectura nuestra, no asesoría legal):
+
+- Los lanzadores de terceros no aparecen nombrados.
+- La sección 2 limita la ingeniería inversa. La 7.A termina la licencia de quien intente eludir sus protecciones.
+- La sección 8 permite suspender la cuenta y quitar juegos, sin reembolso.
+- B y C quedan en zona gris. No encontramos bloqueos a usuarios de Maxima o Kyber, pero eso no prueba que sea seguro.
+
+**EA app para Mac:** EA la [anuncia](https://www.ea.com/games/the-sims/news/the-ea-app-for-mac), pero la página no abrió al comprobarla. No está en `/Applications` de este Mac. Falta ver si entrega licencias de juegos de Windows; en foros, Sims 2 aparece solo para Windows (visto solo en resultados de búsqueda).
+
+**Sin confirmar:** si los dueños de Ultimate Collection todavía la pueden descargar y activar. No hallamos reportes de Maxima con Sims 2. El [soporte ARM64](https://github.com/ArmchairDevelopers/Maxima/issues/49) sigue abierto.
+
+## Siguiente paso
+
+Prueba local, sin red y sin cuenta, en `sims2-mac`: cargar `Activation.dll` con el cargador de DLL de la rama `steam-cliente` (hoy sin fusionar), sin licencia. Registrar qué archivos, variables, procesos y datos de máquina pide. Con eso se confirma o descarta la hipótesis.

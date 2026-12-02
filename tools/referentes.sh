@@ -22,6 +22,8 @@ REPOS=(
   "x86recomp|https://github.com/JTM-rootstorm/x86recomp.git|"
   "MacBox|https://github.com/aykhanium/MacBox.git|"
   "nativeps5|https://github.com/computerguy526/nativeps5.git|"
+  "Maxima|https://github.com/ArmchairDevelopers/Maxima.git|"
+  "Kyber|https://github.com/ArmchairDevelopers/Kyber.git|API/pkg/ea Launcher/rust"
 )
 
 want() { local n=$1; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }
