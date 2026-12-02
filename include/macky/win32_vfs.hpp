@@ -197,6 +197,24 @@ GameSavePaths ConfigureGameSaveRoot(const std::string& game_name,
                                     const std::string& strip_prefix = {},
                                     const std::string& home_override = {});
 
+// File-mapping objects (CreateFileMapping family). The object is a HANDLE like a file's, so
+// CloseHandle / CloseGuestHandle release it. `file` = INVALID_HANDLE_VALUE makes an anonymous
+// (page-file) mapping that reads as zeros. `protect` is a PAGE_* value (2 READONLY, 4 READWRITE,
+// 8 WRITECOPY); a size of 0 means "the file's size". Fails with GetLastError set (ERROR_ACCESS_DENIED
+// for READWRITE on a read-only handle, ERROR_INVALID_PARAMETER for an empty mapping of an empty file).
+constexpr DWORD PAGE_READONLY = 0x02, PAGE_READWRITE = 0x04, PAGE_WRITECOPY = 0x08;
+constexpr DWORD FILE_MAP_COPY = 0x01, FILE_MAP_WRITE = 0x02, FILE_MAP_READ = 0x04;
+HANDLE CreateFileMappingHost(HANDLE file, DWORD protect, uint64_t max_size);
+struct FileMappingInfo {
+    uint64_t size = 0;
+    DWORD protect = 0;
+    bool anonymous = true;
+};
+bool QueryFileMapping(HANDLE mapping, FileMappingInfo* out);
+// A private dup of the mapped file's descriptor (the view keeps it after the mapping handle is
+// closed); -1 for an anonymous mapping or a bad handle. The caller close()s it.
+int DupFileMappingFd(HANDLE mapping);
+
 // 32-bit guest handle table for x86 static recompilation (avoids 64-bit pointer truncation)
 uint32_t RegisterGuestHandle(HANDLE host_handle);
 HANDLE LookupGuestHandle(uint32_t guest_handle);

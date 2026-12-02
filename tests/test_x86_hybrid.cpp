@@ -1074,6 +1074,203 @@ void TestSaveFileMutations() {
 }
 
 /**
+ * MapViewOfFile gives the file's bytes (the STLport filebuf::underflow of Sims2EP9 maps binary
+ * files: 0xe57f50 -> 0xe56d50), keeps working after the file and mapping handles are closed, and a
+ * FILE_MAP_WRITE view goes back to the file on FlushViewOfFile / UnmapViewOfFile. A misaligned
+ * offset fails with ERROR_MAPPED_ALIGNMENT.
+ */
+void TestMapViewOfFileContent() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_mapview_test_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "M");
+    std::ofstream(root / "M" / "data.bin", std::ios::binary) << "HELLO-MAPPED-WORLD";
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    constexpr uint32_t kOut = 0x00402000u, kPath = 0x00402100u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    // h = CreateFileA(path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_EXISTING, NORMAL, NULL)
+    push_imm(0); push_imm(0x80); push_imm(3); push_imm(0); push_imm(0); push_imm(0xC0000000u); push_imm(kPath);
+    call_iat(0); store_eax(kOut);
+    // m = CreateFileMappingA(h, NULL, PAGE_READWRITE, 0, 0, NULL)
+    push_imm(0); push_imm(0); push_imm(0); push_imm(4); push_imm(0); push_mem(kOut);
+    call_iat(1); store_eax(kOut + 4);
+    push_mem(kOut); call_iat(4); // CloseHandle(h): the mapping outlives the file handle
+    // v = MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, 0)
+    push_imm(0); push_imm(0); push_imm(0); push_imm(2); push_mem(kOut + 4);
+    call_iat(2); store_eax(kOut + 8);
+    // v[1] = 'Z' (the view is guest memory the program writes through)
+    PushU8(code, 0xA1); PushU32(code, kOut + 8);       // mov eax, [v]
+    code.insert(code.end(), {0xC6, 0x40, 0x01, 0x5A}); // mov byte [eax+1], 'Z'
+    // MapViewOfFile(m, FILE_MAP_READ, 0, 0x1000, 0): offset not a multiple of 64 KB
+    push_imm(0); push_imm(0x1000); push_imm(0); push_imm(4); push_mem(kOut + 4);
+    call_iat(2); store_eax(kOut + 12);
+    call_iat(6); store_eax(kOut + 24); // GetLastError() right after the failed map
+    // FlushViewOfFile(v, 0); UnmapViewOfFile(v); CloseHandle(m)
+    push_imm(0); push_mem(kOut + 8); call_iat(5); store_eax(kOut + 16);
+    push_mem(kOut + 8); call_iat(3); store_eax(kOut + 20);
+    push_mem(kOut + 4); call_iat(4);
+    code.insert(code.end(), {0x31, 0xC0, 0xC3}); // xor eax, eax; ret
+
+    auto bytes = BuildImportPe32(code, {"CreateFileA", "CreateFileMappingA", "MapViewOfFile", "UnmapViewOfFile",
+                                        "CloseHandle", "FlushViewOfFile", "GetLastError"});
+    const char* guest_path = "C:\\M\\DATA.BIN";
+    std::memcpy(bytes.data() + 0x600 + (kPath - 0x00402000u), guest_path, std::strlen(guest_path) + 1);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    // Map the window while the guest runs: read the view's content from a hook-free snapshot taken
+    // after the first MapViewOfFile by stopping nowhere; instead check content via a second pass below.
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] mapview: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    assert(rd(kOut + 4) != 0u);                        // mapping created
+    const uint32_t view = rd(kOut + 8);
+    assert(view != 0u && (view & 0xFFFFu) == 0u);      // 64 KB aligned
+    assert(rd(kOut + 12) == 0u);                       // misaligned offset refused
+    assert(rd(kOut + 16) == 1u && rd(kOut + 20) == 1u);
+    assert(rd(kOut + 24) == 1132u);                    // ERROR_MAPPED_ALIGNMENT
+    std::ifstream in(root / "M" / "data.bin", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    assert(text == "HZLLO-MAPPED-WORLD");              // the write view reached the file: size untouched
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] MapViewOfFile: file contents, write-back on Flush/Unmap, alignment error OK.\n";
+}
+
+/**
+ * The view really holds the file's bytes: map a read-only view and copy the first 8 bytes of it
+ * into .data from the guest, so the test reads them back (the MapViewOfFile of STLport's filebuf).
+ */
+void TestMapViewOfFileReadsBytes() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_mapread_test_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "M");
+    std::string big(0x12345, 'x');
+    for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>('a' + (i * 31) % 26);
+    std::ofstream(root / "M" / "big.bin", std::ios::binary) << big;
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    constexpr uint32_t kOut = 0x00402000u, kPath = 0x00402100u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    push_imm(0); push_imm(0x80); push_imm(3); push_imm(0); push_imm(0); push_imm(0x80000000u); push_imm(kPath);
+    call_iat(0); store_eax(kOut);
+    push_imm(0); push_imm(0); push_imm(0); push_imm(2); push_imm(0); push_mem(kOut); // PAGE_READONLY
+    call_iat(1); store_eax(kOut + 4);
+    // View 1: whole file. View 2: 0x1000 bytes at offset 0x10000.
+    push_imm(0); push_imm(0); push_imm(0); push_imm(4); push_mem(kOut + 4);
+    call_iat(2); store_eax(kOut + 8);
+    push_imm(0x1000); push_imm(0x10000); push_imm(0); push_imm(4); push_mem(kOut + 4);
+    call_iat(2); store_eax(kOut + 12);
+    // FILE_MAP_WRITE on a PAGE_READONLY mapping: denied.
+    push_imm(0); push_imm(0); push_imm(0); push_imm(2); push_mem(kOut + 4);
+    call_iat(2); store_eax(kOut + 16);
+    code.insert(code.end(), {0x31, 0xC0, 0xC3});
+
+    auto bytes = BuildImportPe32(code, {"CreateFileA", "CreateFileMappingA", "MapViewOfFile"});
+    const char* guest_path = "C:\\M\\BIG.BIN";
+    std::memcpy(bytes.data() + 0x600 + (kPath - 0x00402000u), guest_path, std::strlen(guest_path) + 1);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    const uint32_t v1 = rd(kOut + 8), v2 = rd(kOut + 12);
+    assert(v1 != 0u && v2 != 0u && v1 != v2);
+    assert(rd(kOut + 16) == 0u && macky::GetLastError() == 5u); // ERROR_ACCESS_DENIED
+    std::string got(big.size(), '\0');
+    assert(exec.ReadGuestBytes(v1, got.data(), got.size()));
+    assert(got == big);                                          // contents, not zeros
+    std::string got2(0x1000, '\0');
+    assert(exec.ReadGuestBytes(v2, got2.data(), got2.size()));
+    assert(got2 == big.substr(0x10000, 0x1000));                 // offset honoured
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] MapViewOfFile: whole-file view, offset view, read-only write denied OK.\n";
+}
+
+/**
+ * GetVolumeInformationA/W fill their outputs (the game compares the file system with "NTFS"),
+ * tolerate NULL pointers and fail on a too-small buffer; GetCursorPos / ClientToScreen /
+ * ScreenToClient follow the real window origin (window at 5,5) and the host's last mouse position.
+ */
+void TestVolumeInformationAndCursorCoordinates() {
+    constexpr uint32_t kOut = 0x00402000u;      // 0x00 hwnd, 0x10 pt, 0x18 pt2, 0x20 pt3, 0x40.. return values
+    constexpr uint32_t kSerial = 0x00402080u, kMaxc = 0x00402084u, kFlags = 0x00402088u;
+    constexpr uint32_t kVol = 0x00402100u, kFs = 0x00402140u, kFsW = 0x00402160u, kRoot = 0x004021C0u, kCls = 0x004021E0u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    // hwnd = CreateWindowExA(0, "T", 0, WS_VISIBLE, 5, 5, 800, 600, 0, 0, 0, 0)
+    push_imm(0); push_imm(0); push_imm(0); push_imm(0); push_imm(600); push_imm(800); push_imm(5); push_imm(5);
+    push_imm(0x10000000u); push_imm(0); push_imm(kCls); push_imm(0);
+    call_iat(0); store_eax(kOut);
+    push_imm(kOut + 0x10); call_iat(1); store_eax(kOut + 0x40);                       // GetCursorPos
+    push_imm(kOut + 0x18); push_mem(kOut); call_iat(2); store_eax(kOut + 0x44);       // ScreenToClient
+    push_imm(kOut + 0x20); push_mem(kOut); call_iat(3); store_eax(kOut + 0x48);       // ClientToScreen
+    // GetVolumeInformationA(root, vol, 64, &serial, &maxc, &flags, fs, 32)
+    push_imm(32); push_imm(kFs); push_imm(kFlags); push_imm(kMaxc); push_imm(kSerial); push_imm(64); push_imm(kVol); push_imm(kRoot);
+    call_iat(4); store_eax(kOut + 0x4C);
+    // GetVolumeInformationW(NULL, NULL, 0, NULL, NULL, NULL, fsW, 16)
+    push_imm(16); push_imm(kFsW); push_imm(0); push_imm(0); push_imm(0); push_imm(0); push_imm(0); push_imm(0);
+    call_iat(5); store_eax(kOut + 0x50);
+    // GetVolumeInformationA with a 2-byte file-system buffer: fails
+    push_imm(2); push_imm(kFs + 0x10); push_imm(0); push_imm(0); push_imm(0); push_imm(0); push_imm(0); push_imm(kRoot);
+    call_iat(4); store_eax(kOut + 0x54);
+    code.insert(code.end(), {0x31, 0xC0, 0xC3});
+
+    auto bytes = BuildImportPe32(code, {"CreateWindowExA", "GetCursorPos", "ScreenToClient", "ClientToScreen",
+                                        "GetVolumeInformationA", "GetVolumeInformationW"});
+    auto put32 = [&](uint32_t va, uint32_t v) { WriteU32(bytes, 0x600 + (va - 0x00402000u), v); };
+    put32(kOut + 0x18, 105u); put32(kOut + 0x1C, 55u);   // screen -> client: (100, 50)
+    put32(kOut + 0x20, 10u);  put32(kOut + 0x24, 20u);   // client -> screen: (15, 25)
+    std::memcpy(bytes.data() + 0x600 + (kRoot - 0x00402000u), "C:\\", 4);
+    bytes[0x600 + (kCls - 0x00402000u)] = 'T';
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    exec.PostHostWindowEvent(0x0200u, 0u, (200u << 16) | 300u); // WM_MOUSEMOVE at client (300, 200)
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] volume/cursor: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    assert(rd(kOut + 0x40) == 1u && rd(kOut + 0x10) == 305u && rd(kOut + 0x14) == 205u); // client + window origin
+    assert(rd(kOut + 0x44) == 1u && rd(kOut + 0x18) == 100u && rd(kOut + 0x1C) == 50u);
+    assert(rd(kOut + 0x48) == 1u && rd(kOut + 0x20) == 15u && rd(kOut + 0x24) == 25u);
+    assert(rd(kOut + 0x4C) == 1u);
+    assert(exec.ReadGuestCString(kFs) == "NTFS");
+    assert(exec.ReadGuestCString(kVol) == "The Sims 2");
+    assert(rd(kMaxc) == 255u && rd(kSerial) != 0u && (rd(kFlags) & 0x6u) == 0x6u);
+    assert(rd(kOut + 0x50) == 1u);
+    uint16_t w[5]{};
+    assert(exec.ReadGuestBytes(kFsW, w, sizeof(w)));
+    assert(w[0] == 'N' && w[1] == 'T' && w[2] == 'F' && w[3] == 'S' && w[4] == 0);
+    assert(rd(kOut + 0x54) == 0u && macky::GetLastError() == 24u); // ERROR_BAD_LENGTH
+    std::cout << "[test_x86_hybrid] GetVolumeInformation (NTFS, NULL-safe, BAD_LENGTH) and cursor/screen coordinates OK.\n";
+}
+
+/**
  * RunFromEntry(0) has no step budget: a loop longer than the default budget (1,000,000) still
  * ends on its own RET. A non-zero budget stays exact.
  */
@@ -1894,6 +2091,9 @@ int main() {
     TestSehUnhandled();
     TestFindAndCopyFiles();
     TestSaveFileMutations();
+    TestMapViewOfFileContent();
+    TestMapViewOfFileReadsBytes();
+    TestVolumeInformationAndCursorCoordinates();
     TestGuestHkcuWriteIsPersisted();
     TestUnlimitedSteps();
     TestVirtualAllocWholeWindowAndRelease();

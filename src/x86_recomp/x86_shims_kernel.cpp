@@ -13,15 +13,42 @@
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace macky {
+
+namespace {
+// Live MapViewOfFile views: guest address -> where it goes back to.
+struct MappedView {
+    int fd = -1;        // private dup of the file; -1 for an anonymous mapping
+    uint64_t off = 0;   // file offset of the view's first byte
+    uint32_t len = 0;
+    bool write = false; // FILE_MAP_WRITE (a COPY view never reaches the file)
+};
+std::mutex g_views_mu;
+std::map<uint32_t, MappedView> g_views;
+
+// Writes [from, from + n) of a write view back to the file.
+bool FlushMappedView(X86HybridExecutor& exec, uint32_t base, const MappedView& v, uint32_t from, uint32_t n) {
+    if (!v.write || v.fd < 0 || n == 0) return true;
+    std::vector<uint8_t> buf(std::min<uint32_t>(n, 4u << 20));
+    for (uint32_t done = 0; done < n;) {
+        const uint32_t chunk = std::min<uint32_t>(static_cast<uint32_t>(buf.size()), n - done);
+        if (!exec.ReadGuestBytes(base + from + done, buf.data(), chunk)) return false;
+        if (::pwrite(v.fd, buf.data(), chunk, static_cast<off_t>(v.off + from + done)) != static_cast<ssize_t>(chunk)) return false;
+        done += chunk;
+    }
+    return true;
+}
+} // namespace
 
 namespace {
 // Guest wall clock: the host's real date when the shims are registered, advanced by the virtual
@@ -636,29 +663,92 @@ void X86HybridExecutor::RegisterKernelShims() {
         if (!exec.Pop32(cpu, access) || !exec.Pop32(cpu, inherit) || !exec.Pop32(cpu, name_va)) return false;
         (void)access; (void)inherit; (void)name_va; cpu.regs[0] = 0u; return true;
     });
-    RegisterImportHandler("CreateFileMappingA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // File mappings: a real object per CreateFileMapping (file contents copied into the guest
+    // region on MapViewOfFile; a write view goes back to the file on FlushViewOfFile and
+    // UnmapViewOfFile). Windows semantics for sizes, offsets (64 KB) and access.
+    auto create_mapping = [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hf, sa, prot, hi, lo, name_va;
         if (!exec.Pop32(cpu, hf) || !exec.Pop32(cpu, sa) || !exec.Pop32(cpu, prot) ||
             !exec.Pop32(cpu, hi) || !exec.Pop32(cpu, lo) || !exec.Pop32(cpu, name_va)) return false;
-        (void)hf; (void)sa; (void)prot; (void)hi; (void)lo; (void)name_va;
-        cpu.regs[0] = 0x300u; return true;
-    });
-    RegisterImportHandler("CreateFileMappingW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hf, sa, prot, hi, lo, name_va;
-        if (!exec.Pop32(cpu, hf) || !exec.Pop32(cpu, sa) || !exec.Pop32(cpu, prot) ||
-            !exec.Pop32(cpu, hi) || !exec.Pop32(cpu, lo) || !exec.Pop32(cpu, name_va)) return false;
-        (void)hf; (void)sa; (void)prot; (void)hi; (void)lo; (void)name_va;
-        cpu.regs[0] = 0x300u; return true;
-    });
+        (void)sa; (void)name_va;
+        HANDLE file = INVALID_HANDLE_VALUE;
+        if (hf != 0xFFFFFFFFu) {
+            file = LookupGuestHandle(hf);
+            if (file == INVALID_HANDLE_VALUE) { SetLastError(6u); cpu.regs[0] = 0u; return true; }
+        }
+        HANDLE m = CreateFileMappingHost(file, prot & 0xFFu, (static_cast<uint64_t>(hi) << 32) | lo);
+        cpu.regs[0] = m ? RegisterGuestHandle(m) : 0u;
+        return true;
+    };
+    RegisterImportHandler("CreateFileMappingA", create_mapping);
+    RegisterImportHandler("CreateFileMappingW", create_mapping);
     RegisterImportHandler("MapViewOfFile", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hm, access, off_hi, off_lo, bytes;
         if (!exec.Pop32(cpu, hm) || !exec.Pop32(cpu, access) || !exec.Pop32(cpu, off_hi) ||
             !exec.Pop32(cpu, off_lo) || !exec.Pop32(cpu, bytes)) return false;
-        (void)hm; (void)access; (void)off_hi; (void)off_lo;
-        cpu.regs[0] = exec.GuestAlloc(bytes > 0 ? bytes : 4096u); return true;
+        cpu.regs[0] = 0u;
+        FileMappingInfo info;
+        if (!QueryFileMapping(LookupGuestHandle(hm), &info)) { SetLastError(6u); return true; }
+        const bool write = (access & FILE_MAP_WRITE) != 0;
+        const bool copy = !write && (access & FILE_MAP_COPY) != 0;
+        if ((write && info.protect != PAGE_READWRITE) || (copy && info.protect == PAGE_READONLY)) {
+            SetLastError(5u); // ERROR_ACCESS_DENIED
+            return true;
+        }
+        const uint64_t off = (static_cast<uint64_t>(off_hi) << 32) | off_lo;
+        if ((off & 0xFFFFu) != 0) { SetLastError(1132u); return true; } // ERROR_MAPPED_ALIGNMENT
+        if (off >= info.size) { SetLastError(87u); return true; }
+        const uint64_t len = bytes ? bytes : info.size - off;
+        if (off + len > info.size) { SetLastError(87u); return true; }
+        if (len > 0x7FFFFFFFull) { SetLastError(8u); return true; }
+        const uint32_t va = exec.VirtualReserve(static_cast<uint32_t>(len));
+        if (!va) { SetLastError(8u); return true; }
+        MappedView v;
+        v.fd = DupFileMappingFd(LookupGuestHandle(hm));
+        v.off = off; v.len = static_cast<uint32_t>(len); v.write = write;
+        if (v.fd >= 0) {
+            std::vector<uint8_t> buf(std::min<uint64_t>(len, 4u << 20));
+            for (uint64_t done = 0; done < len;) {
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), len - done));
+                const ssize_t got = ::pread(v.fd, buf.data(), want, static_cast<off_t>(off + done));
+                if (got <= 0) break; // past the file's end: the rest stays zero
+                exec.WriteGuestBytes(va + static_cast<uint32_t>(done), buf.data(), static_cast<size_t>(got));
+                done += static_cast<uint64_t>(got);
+            }
+        }
+        { std::lock_guard<std::mutex> lock(g_views_mu); g_views[va] = v; }
+        SetLastError(0u);
+        cpu.regs[0] = va;
+        return true;
+    });
+    RegisterImportHandler("FlushViewOfFile", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t addr, bytes;
+        if (!exec.Pop32(cpu, addr) || !exec.Pop32(cpu, bytes)) return false;
+        std::lock_guard<std::mutex> lock(g_views_mu);
+        auto it = g_views.upper_bound(addr);
+        if (it == g_views.begin()) { SetLastError(487u); cpu.regs[0] = 0u; return true; }
+        --it;
+        if (addr >= it->first + it->second.len) { SetLastError(487u); cpu.regs[0] = 0u; return true; }
+        const uint32_t from = addr - it->first;
+        const uint32_t n = bytes ? std::min(bytes, it->second.len - from) : it->second.len - from;
+        cpu.regs[0] = FlushMappedView(exec, it->first, it->second, from, n) ? 1u : 0u;
+        return true;
     });
     RegisterImportHandler("UnmapViewOfFile", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t addr; if (!exec.Pop32(cpu, addr)) return false; (void)addr; cpu.regs[0] = 1; return true;
+        uint32_t addr; if (!exec.Pop32(cpu, addr)) return false;
+        MappedView v;
+        {
+            std::lock_guard<std::mutex> lock(g_views_mu);
+            auto it = g_views.find(addr);
+            if (it == g_views.end()) { SetLastError(487u); cpu.regs[0] = 0u; return true; }
+            v = it->second;
+            g_views.erase(it);
+        }
+        const bool ok = FlushMappedView(exec, addr, v, 0, v.len);
+        if (v.fd >= 0) ::close(v.fd);
+        exec.VirtualReleaseRegion(addr);
+        cpu.regs[0] = ok ? 1u : 0u;
+        return true;
     });
     RegisterImportHandler("MessageBoxA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hwnd, text_va, cap_va, type, ret_va = 0;
@@ -2507,10 +2597,46 @@ void X86HybridExecutor::RegisterKernelShims() {
     RegisterImportHandler("GetLogicalDrives", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
         cpu.regs[0] = 0x04u; return true; // C:
     });
-    for (const char* vi8 : {"GetVolumeInformationA", "GetVolumeInformationW"}) {
-        RegisterImportHandler(vi8, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            for (int i = 0; i < 8; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-            cpu.regs[0] = 1u; return true;
+    // GetVolumeInformation(root, volName, volNameSize, serial*, maxComponentLen*, flags*, fsName, fsNameSize):
+    // an NTFS volume, as the game checks it (0x750ba0, 0x7ad2d0 compare the file system with "NTFS").
+    // Every output pointer may be NULL; a string buffer that is too small fails with
+    // ERROR_BAD_LENGTH and writes nothing. Sizes are in characters (W) or bytes (A).
+    for (bool wide : {false, true}) {
+        RegisterImportHandler(wide ? "GetVolumeInformationW" : "GetVolumeInformationA",
+                              [wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t a[8]{};
+            for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
+            const char* vol = "The Sims 2";
+            const char* fs_name = "NTFS";
+            auto fits = [&](uint32_t buf, uint32_t cap, const char* str) {
+                return !buf || cap >= static_cast<uint32_t>(std::strlen(str)) + 1u;
+            };
+            if (!fits(a[1], a[2], vol) || !fits(a[6], a[7], fs_name)) {
+                SetLastError(24u); // ERROR_BAD_LENGTH
+                cpu.regs[0] = 0u;
+                return true;
+            }
+            auto put = [&](uint32_t buf, const char* str) {
+                if (!buf) return;
+                const size_t n = std::strlen(str) + 1u;
+                if (wide) {
+                    std::vector<uint16_t> w(n);
+                    for (size_t i = 0; i < n; ++i) w[i] = static_cast<uint8_t>(str[i]);
+                    exec.WriteGuestBytes(buf, w.data(), n * 2u);
+                } else {
+                    exec.WriteGuestBytes(buf, str, n);
+                }
+            };
+            put(a[1], vol);
+            if (a[3]) exec.WriteGuestU32(a[3], 0x5C1A2B3Du);  // volume serial number
+            if (a[4]) exec.WriteGuestU32(a[4], 255u);          // maximum component length
+            // CASE_SENSITIVE_SEARCH | CASE_PRESERVED_NAMES | UNICODE_ON_DISK | PERSISTENT_ACLS | FILE_COMPRESSION |
+            // VOLUME_QUOTAS | SUPPORTS_SPARSE_FILES | SUPPORTS_REPARSE_POINTS | SUPPORTS_OBJECT_IDS | SUPPORTS_ENCRYPTION ...
+            if (a[5]) exec.WriteGuestU32(a[5], 0x03E706FFu);
+            put(a[6], fs_name);
+            SetLastError(0u);
+            cpu.regs[0] = 1u;
+            return true;
         });
     }
 
