@@ -49,16 +49,47 @@ La clase con vtable `0x1208a88` (125 métodos) imita a `IDirect3DDevice9` por de
 
 #### Caso (a): ¿por qué anunciar 8192 constantes bajó la velocidad?
 
-**No lo sabemos. La explicación anterior no se sostiene.**
+**Respuesta corta:** el juego sí lee el valor, pero lo lee con software apagado. Ahí siempre respondimos 256. No encontramos ningún camino del juego que cambie entre 256 y 8192. La causa de la caída sigue sin probarse.
 
-- [V] El motor **no usa** nuestro número para el límite de software. Escribe un 1024 fijo (`0x6b25ba`, campo `0x74c`). `0xf38750` compara contra ese campo: pide el índice 0x11, que `0x6afde0` lee en `0x708 + 0x11·4`.
-- [V] `0x6b0b40` solo recorta a 1024 la copia de caps. Busqué quién lee después ese campo (desplazamiento 200) en la capa gráfica `0x6a0000`–`0x6c8000` y en las dos funciones de D3DX que guardan las caps en pila (`0xd77bc6`, `0xd787e9`): no hay lector.
-- [V] Con 256 el juego **también** llega a `ProcessVertices`: `sims2_live.log` (22:40, después del revert de 22:22) trae 38 fallos de `slot85`. O sea, 256 no cerraba ese camino.
-- [V] Antes de `cbf0feb`, en esos logs `ProcessVertices` fallaba. No hay prueba de que el costo fuera skinning.
-- [V] La medición no aisló un solo cambio. `a8631f2` (dejar de llenar de ceros cada `Lock`, 29 % del hilo) entró 10 minutos antes del revert, y el banco de constantes de 8192 sigue en el código.
-- [H] Causas posibles: la mezcla con el costo de `Lock`, una escena o estado distinto, o un lector que el descompilado dejó fuera.
+Revisado en desensamblado de `rld-s2mg/Sims2EP9.exe`, contando los `push`. Ese es el exe del proyecto de Ghidra; el de `retail_sp9` es otro archivo.
 
-**Cómo cerrarlo [App]:** un mismo binario con un interruptor de entorno para el valor (256 / 1024 / 8192), misma partida y cámara, 5 corridas de 60 s, alternadas. Comparar `steps/s`, `present/s` y, por cuadro, llamadas y milisegundos de `ProcessVertices` y `Lock`. No volver a cambiar la cap antes de eso.
+**Qué hace el juego con el device MIXED (`behavior=0x180`)**
+
+| Paso | Dirección | Dónde queda | Con `4989807` | Ahora |
+|---|---|---|---|---|
+| Software encendido, pide las caps | `0x6b2b1b`, `0x6b2b50` | objeto + 0x598; el valor en 0x660 | 8192, recortado a 1024 | 256 |
+| Software apagado, pide las caps | `0x6b2b98`, `0x6b2bce` | pila `esp+0xd8`, copia en objeto + 0x468 | 256 | 256 |
+| Lee el valor de la pila | `0x6b2e01` (`esp+0x1a0` = 0xd8 + 200) | campo 0x748 = índice 0x10 | 256 | 256 |
+| Límite de software | `0x6b2e92` | campo 0x74c = índice 0x11 | 1024 fijo | 1024 fijo |
+
+- [V] Las dos afirmaciones en conflicto eran ciertas a medias: índice 0x10 viene de nuestras caps (hardware); índice 0x11 es el 1024 fijo (software). Se corrige el «no hay lector».
+- [V] `0x6b2bd1` es la dirección de retorno de las caps con software **apagado**. La copia con software encendido no pasa por la pila en este camino.
+- [V] `0x6b0b40` solo baja lo que pase de 1024; no sube el 256.
+- [V] Si el device fuera solo software (`0x20`, `0x6b2a60`), la copia de la pila sería la de software, pero 0x6fe queda en 0 y 0x748 no se escribe (`0x6b2dd4`). No es el caso de este juego.
+
+**Quién usa los índices.** Solo `0xf38750` los pide con un número escrito en el código; es la casilla +0x20 de la tabla `0x12c44a0`. Los índices calculados en registros no se pueden descartar por búsqueda. La llama `0xf59890`:
+
+| Llamada | Qué valida | `param_4` | Índice | Límite |
+|---|---|---|---|---|
+| `0xf5a258` | programa de preproceso | 0 fijo (`0xf5a24c`) | 0x11 | 1024 |
+| `0xf5a350` | programa de vértices | byte +6 de la pasada | 0x10 si es 1, 0x11 si es 0 | 256 o 1024 |
+| `0xf5a6cd` | programa de píxeles | byte +6 de la pasada | 0x10 o 0x11 | 256 o 1024 |
+
+- [V] El byte +6 dice «esta pasada usa hardware»: bandera 0 del device (`0xf59a8a`), o el byte +7 de la descripción del programa si hay uno (`0xf59a7d`).
+- [V] Decisión: si el programa pide más constantes que el límite, la validación falla (`0xf387a9`) y se descarta la pasada. Los otros dos pares (0x12/0x13 y 0x14/0x15) son constantes enteras y booleanas.
+- [V] El preproceso exige solo la bandera 3 (0x6ff), que es 1 con device MIXED o de software (`0x6b2c55`). No depende de nuestras 256.
+- [V] 0x660 (único lugar al que llega el 8192): ningún acceso directo. Las caps guardadas salen por `0x6afe00` y `0x6afe30`; busqué por bytes lecturas de +200 a menos de 160 bytes de una llamada a esas casillas (+0x60, +0x5c) y no hay ninguna que parezca caps. También busqué lecturas +200 tras `GetDeviceCaps` con buffer en pila: en la capa gráfica, solo `0x6b2e01`.
+- [H] Queda un hueco: que alguien guarde el puntero y lo lea lejos. Ese lector vería 1024 en vez de 256.
+
+**Historia de los builds (corregida)**
+
+- [H] El build rápido fue `7c26942` (dicho por la sesión que midió; no lo pude comprobar). No tenía `a8631f2`.
+- [H] `/tmp/sims2_live.log` (22:40) es de ese build, **no** posterior al revert (misma fuente; el log no trae hash). [V] Trae 38 fallos de `slot85`. Si es ese build, anunciaba 256 y ya llegaba a `ProcessVertices`.
+- [V] `d6a089f` = `7c26942` + main (`b054fa8`): agrega 4 commits de código sin aislar, `fb712c9`, `28bed9a`, `a6e5bc5` y `4989807` (`git log 7c26942..d6a089f`). El banco de 8192 solo es una parte de `4989807`.
+- [V] `92f5452` quitó solo la respuesta de la cap. El resto de `4989807` sigue: acepta registros c256–c8191 (antes `INVALIDCALL`), banco que crece, máscaras de 8192 bits y `ProcessVertices` con esas constantes.
+- [H] La cap sola no explica la caída, si no existe el lector del hueco. Sospechosos: los otros tres commits, el resto de `4989807`, o una escena distinta. `a8631f2` no explica que el build rápido fuera rápido.
+
+**Cómo cerrarlo [App]:** primero bisecar los 4 commits sobre `7c26942`, uno a uno. Misma partida y cámara, 5 corridas de 60 s, alternadas. Comparar `steps/s`, `present/s` y, por cuadro, llamadas y milisegundos de `ProcessVertices` y `Lock`. El interruptor de la cap (256 / 1024 / 8192) va después y sirve para confirmar el hueco [H]. No volver a cambiar la cap antes de eso.
 
 #### Caso (b): Sims rojos y silo/granero
 
@@ -105,7 +136,7 @@ La clase con vtable `0x1208a88` (125 métodos) imita a `IDirect3DDevice9` por de
 | N-07 | R32F responde "no" a filtro y mezcla sin mirar la GPU | `22/0x20001/3/114` ×15 en `retratos_ref`. No sé si pregunta el motor o D3DX | `shims:1047` | Camino elegido (¿sombras?) | S | Baja [H] |
 | N-08 | Costo fijo de `MetalBackend::Draw`: ~81 % del draw del banco | 800–3.400 draws por cuadro en los logs | `mb:3723`, `RingBytes mb:1217`, `EncShaderConstants mb:3214` | CPU | M | Alta en el banco; media en el juego |
 | N-09 | `ProcessVertices` de función fija a destino sin POSITIONT responde error | No visto | `bridge:2950` (`PvOutputLayout`) | Visual | S | Baja [H] |
-| N-10 | Draw por GPU con más de 256 constantes: lee solo c0–c255 | El motor permite 1024 en software. No vimos la línea `constants past c255` | `bridge:3686` | Visual | M | Baja [H] |
+| N-10 | Draw por GPU con más de 256 constantes: lee solo c0–c255 | El motor permite 1024 en software (índice 0x11) y 256 en hardware (0x10). No vimos la línea `constants past c255` | `bridge:3686` | Visual | M | Baja [H] |
 | N-11 | Falta un interruptor para probar `MaxVertexShaderConst` | Caso (a) | `bridge:4283` | Decisión | S | Alta |
 | N-12 | El juego no pide `FPU_PRESERVE` (0x2). En Windows, D3D9 pondría las cuentas decimales del procesador (x87) en 24 bits | `behavior=0x180` en los logs [V] | `bridge` no lo menciona; no revisé la CPU | Cálculos del juego | M | Baja [H]. Es de CPU: fuera de los lotes |
 
@@ -120,7 +151,7 @@ La clase con vtable `0x1208a88` (125 métodos) imita a `IDirect3DDevice9` por de
 | **3. Buffers** | N-04, N-05 | `LockBuffer`, `UnlockBuffer`, `LockSub`, `UnlockSub`, `AllocMem`, `GpuBufferFor` | `DISCARD` en MANAGED conserva datos; locks anidados; NOOVERWRITE; READONLY | `d3d9_bench --lock` (base la da el lote 1); 2,340 µs/draw sin regresión |
 | **4. Texturas** | N-06 | `GpuTextureFor`, `UpdateTexture`, `AddDirtyRect`, `UnlockSub` (solo la marca de cambio); formatos en `mb` | A8, A4R4G4B4 y R8G8B8 iguales a la referencia; un nivel sucio sube solo ese nivel | `d3d9_bench --tex`; `footprint_mb` base 187,0 y 165,9 |
 | **5. Costo por draw** | N-08, N-10 | `MetalBackend::Draw`, `RingBytes`, `EncShaderConstants`; `BuildGpuDraw` y `GpuDraw` | Imágenes doradas iguales en Metal 4, Metal 3 y referencia; validación en 0 errores | `us_draw_call` base 1,132 y 1,395; `us_per_draw` base 2,052 y 2,340 |
-| **6. Caps** | N-07 y cerrar el caso (a) | `D3d9FormatSupported` y `WriteWin32D3dCaps9` (`shims`) | R32F según lo que diga la GPU, con una prueba de filtro y mezcla reales | Banco sin regresión; y la corrida A/B del caso (a) [App] |
+| **6. Caps** | N-07 y cerrar el caso (a) | `D3d9FormatSupported` y `WriteWin32D3dCaps9` (`shims`) | R32F según lo que diga la GPU, con una prueba de filtro y mezcla reales | Banco sin regresión; y la bisección y la A/B del caso (a) [App] |
 
 **Se pueden correr a la vez sin tocar las mismas funciones:**
 
@@ -130,7 +161,7 @@ La clase con vtable `0x1208a88` (125 métodos) imita a `IDirect3DDevice9` por de
 
 Ojo: el lote 2 llama a `SubData` y marca cambios con los mismos campos `dirty_*` que el lote 3. No editan la misma función, pero el segundo en fusionarse debe repetir las pruebas del otro.
 
-**Corridas en la app pendientes:** Vista Gentil (Sims rojos), Colinas del Río Flor (silo), CAS (espejo), y la A/B de 8192.
+**Corridas en la app pendientes:** Vista Gentil (Sims rojos), Colinas del Río Flor (silo), CAS (espejo), la bisección de los 4 commits sobre `7c26942` y, después, la A/B de 8192.
 
 ### 6. Qué filas viejas ya están resueltas
 
