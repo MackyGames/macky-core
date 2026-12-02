@@ -137,8 +137,16 @@ Esto corrige la hipótesis inicial: con una copia sin licencia, `Activation.dll`
 
 El puente solo transporta lo que produce el programa de EA; nunca fabrica una respuesta.
 
-**Decisión pendiente de Esteban:** incluir la botella cambia la regla "sin Wine y sin Rosetta". Propuesta: permitirla solo para descargar y validar, nunca para correr el juego.
+**Decisión de Esteban (2026-12-02):** la botella se permite solo para descargar y validar, nunca para correr el juego. También aprobó probar `ActivationUI.exe` con la EA App de la botella y su cuenta.
 
 ## Siguiente paso
 
 Comprobar el camino 1: `ActivationUI.exe` de la botella con un bloque compartido, sin el juego, para ver qué datos usa. Requiere abrir la EA App de la botella con la cuenta de Esteban, así que se pide permiso antes.
+
+## Preparación del camino 1 (2026-12-02)
+
+- El bloque compartido mide 4096 bytes, con unos 368 de datos codificados. No se descifra: se entrega igual. La sonda lo guarda con `MACKY_EA_BLOCK=<archivo>` (fuera de git).
+- `tools/ea_probe/puente.c` (sims2-mac, rama `ea-activation`) lo pasa a un ayudante de la botella. Solo reporta en qué posiciones cambió, nunca los valores. Ensayado con `hostname.exe`: abre, hereda y reporta la salida.
+- La EA App de Mac usa el puerto 3216: hay que cerrarla antes de abrir la de la botella.
+- La botella está en CrossOver Preview; `CX_BOTTLE_PATH` indica su carpeta.
+- **Falta:** ejecutar `ActivationUI.exe` con la EA App de la botella abierta. El bloque se creó con `C:\TSBin` como ruta del juego; puede no servir con la ruta de la botella.
