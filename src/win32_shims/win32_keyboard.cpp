@@ -346,19 +346,36 @@ void KeyStateTable::GetKeyboardState(uint8_t out[256]) const {
 void HostKeyboard::OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<PostedMessage>& out) {
     KeyInfo ki;
     if (hid >= down_.size() || !HidToKey(hid, ki)) return;
+    if (profile_.mac_f13_f15 && hid >= 70 && hid <= 72) { // PrintScreen/ScrollLock/Pause = F13..F15 on a Mac
+        ki.vk = ki.msg_vk = static_cast<uint8_t>(0x7C + (hid - 70));
+        ki.scancode = static_cast<uint8_t>(0x64 + (hid - 70));
+        ki.extended = false;
+    }
+    // Cmd stands in for Ctrl. Real Ctrl and Cmd share one guest key: it goes down with the first
+    // of them and up with the last, so releasing one while the other is held does not cut Ctrl.
+    unsigned twin = 0;
+    if (profile_.cmd_as_ctrl && (hid == 227 || hid == 231)) {
+        const bool right = hid == 231;
+        HidToKey(right ? 228 : 224, ki);
+        twin = right ? 228 : 224;
+    } else if (profile_.cmd_as_ctrl && (hid == 224 || hid == 228)) {
+        twin = hid == 224 ? 227 : 231;
+    }
     const bool was_down = down_[hid];
     const bool repeat = down && (was_down || sdl_repeat);
     down_[hid] = down;
+    if (twin && down_[twin] && (!down || !repeat)) return; // the guest Ctrl is already down / still held by the twin
     const bool alt = AltDown(), ctrl = CtrlDown();
     const bool is_alt_key = ki.msg_vk == VK_MENU;
     // Alt held without Ctrl (Ctrl+Alt is AltGr) makes the key message a "system" one; so do F10
     // and the Alt key itself (Windows posts WM_SYSKEYDOWN/UP for it).
-    const bool sys = is_alt_key || (alt && !ctrl) || ki.vk == VK_F10;
-    const bool context = down ? (alt && !ctrl) || is_alt_key : (alt && !ctrl && !is_alt_key);
+    const bool sys = profile_.sys_messages && (is_alt_key || (alt && !ctrl) || ki.vk == VK_F10);
+    const bool context = profile_.sys_messages && (down ? (alt && !ctrl) || is_alt_key : (alt && !ctrl && !is_alt_key));
     const uint32_t lp = MakeKeyLParam(1, ki.scancode, ki.extended, context, down ? repeat : true, !down);
     out.push_back({down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP), ki.msg_vk, lp});
     if (!down) return;
     last_lparam_ = lp;
+    if (!profile_.control_chars) return;
     // Control characters Windows delivers through WM_CHAR (TranslateMessage on the key message).
     uint8_t ch = 0;
     switch (ki.msg_vk) {
