@@ -55,6 +55,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-02: **D3D9 lote 5, costo por draw (N-08):** texturas, samplers, direcciones de buffer, relleno y sesgo solo se ligan si cambian (sombra por pase con retención). `--ffp` −28 %, por defecto −12 % en el banco (carga 3-4). Prueba `BuildBindShadowGpuScript`. N-10 sin hacer (compilaría al jugar). Sin medir en la app.
 - [x] 2026-12-02: **D3D9 lote 3, buffers (N-04, N-05, `cfb3f30`):** DISCARD solo descarta en DEFAULT; un buffer bloqueado 3+ veces guarda su staging (tope 16 MB). `--lock` −12,4 %, resto dentro del ruido. Sin verificar en la app; riesgo: un juego que escriba tras `Unlock` vería esos bytes en el siguiente `Lock`.
 - [x] 2026-12-02: **D3D9 lote 6 (N-07), sin cambio de caps:** Metal mezcla y filtra R32F (prueba nueva), pero anunciarlo cambia cómo muestrea el juego (`0xecf730`, `0xecfa30`). Por probar en la app: R32F con filtro y anisotropía en cubos (pasos en `docs/d3d9-brechas.md`).
 - [x] 2026-12-02: **D3D9 lote 1, medir (auditoría 2026-12-02):** `d3d9_bench --pv/--lock/--tex/--ffp`, `--runs`, `--against`; `MACKY_D3D9_STATS=N`; límite de log por método; `MACKY_D3D9_SWVP_CONSTS` (diagnóstico). Bases en `docs/medicion.md`. `fb712c9` (cubo en FFP) cuesta +13-15 % por draw FFP en el banco; no explica la caída del juego, que sigue sin causa.
