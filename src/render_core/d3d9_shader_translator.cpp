@@ -1058,14 +1058,16 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecode(const uint32_t* t, size
     return TranslateBytecodeImpl(t, count, entry_name, nullptr, true);
 }
 
-bool D3D9ShaderTranslator::LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info) const {
-    TranslatedShader res = TranslateBytecodeImpl(tokens, count, "shader_main", program, false);
+bool D3D9ShaderTranslator::LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info,
+                                         uint32_t vs_float_consts) const {
+    TranslatedShader res = TranslateBytecodeImpl(tokens, count, "shader_main", program, false,
+                                                 std::clamp(vs_float_consts, kMslVsFloatConsts, kSwvpVsFloatConsts));
     if (info) *info = res;
     return res.success;
 }
 
 TranslatedShader D3D9ShaderTranslator::TranslateBytecodeImpl(const uint32_t* t, size_t count, const std::string& entry_name,
-                                                             ir::IrProgram* ir_out, bool emit_msl) const {
+                                                             ir::IrProgram* ir_out, bool emit_msl, uint32_t vs_float_consts) const {
     TranslatedShader res;
     res.entry_name = entry_name;
     if (!t || count < 2) {
@@ -1096,7 +1098,7 @@ TranslatedShader D3D9ShaderTranslator::TranslateBytecodeImpl(const uint32_t* t, 
     prog.source_version = ver;
     prog.model_major = static_cast<uint8_t>(major);
     prog.model_minor = static_cast<uint8_t>(minor);
-    prog.float_const_count = pixel ? kMslPsFloatConsts : kMslVsFloatConsts;
+    prog.float_const_count = pixel ? kMslPsFloatConsts : vs_float_consts;
     std::vector<BcInstr> code;
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> in_dcl, out_dcl; // reg -> D3DDECLUSAGE, index
     std::map<uint32_t, ir::SamplerDim> samplers;

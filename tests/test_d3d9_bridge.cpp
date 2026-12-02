@@ -4379,9 +4379,9 @@ struct St {
     uint32_t vs_mem = 0, decl_mem = 0, vs = 0, decl = 0, src = 0, dst = 0, consts = 0, vp = 0, ident = 0;
 };
 
-// vs_2_0: skinning with a bone palette in c[a0.x + 10..12] (a0 = BLENDINDICES.x), colour modulated
-// by c1, oT0 = c2. Bone 0 = x + 0.5, bone 1 (index 3) = scale 2, y - 0.5.
-std::vector<uint32_t> SkinVs() {
+// vs_2_0: skinning with a bone palette in c[a0.x + base..base + 2] (a0 = BLENDINDICES.x), colour
+// modulated by c1, oT0 = c2. Bone 0 = x + 0.5, bone 1 (index 3) = scale 2, y - 0.5.
+std::vector<uint32_t> SkinVs(uint32_t base = 10) {
     using namespace bc;
     constexpr uint32_t kRel = 0xB0000000u; // a0.x as the relative address token
     auto SrcR = [](uint32_t type, uint32_t num) { return Src(type, num) | 0x2000u; };
@@ -4390,9 +4390,9 @@ std::vector<uint32_t> SkinVs() {
             Ins(31, 2), 0x80000002u, Dst(kInput, 1),                                    // dcl_blendindices v1
             Ins(31, 2), 0x8000000Au, Dst(kInput, 2),                                    // dcl_color v2
             Ins(46, 2), Dst(3, 0, 0x1), Src(kInput, 1),                                 // mova a0.x, v1
-            Ins(9, 4), Dst(kTemp, 0, 0x1), Src(kInput, 0), SrcR(kConst, 10), kRel,      // dp4 r0.x, v0, c[a0.x + 10]
-            Ins(9, 4), Dst(kTemp, 0, 0x2), Src(kInput, 0), SrcR(kConst, 11), kRel,
-            Ins(9, 4), Dst(kTemp, 0, 0x4), Src(kInput, 0), SrcR(kConst, 12), kRel,
+            Ins(9, 4), Dst(kTemp, 0, 0x1), Src(kInput, 0), SrcR(kConst, base), kRel,    // dp4 r0.x, v0, c[a0.x + base]
+            Ins(9, 4), Dst(kTemp, 0, 0x2), Src(kInput, 0), SrcR(kConst, base + 1), kRel,
+            Ins(9, 4), Dst(kTemp, 0, 0x4), Src(kInput, 0), SrcR(kConst, base + 2), kRel,
             Ins(1, 2), Dst(kTemp, 0, 0x8), Src(kConst, 0, 0xFF),                        // mov r0.w, c0.w
             Ins(1, 2), Dst(4, 0), Src(kTemp, 0),                                        // mov oPos, r0
             Ins(5, 3), Dst(5, 0), Src(kInput, 2), Src(kConst, 1),                       // mul oD0, v2, c1
@@ -4403,24 +4403,24 @@ std::vector<uint32_t> SkinVs() {
 struct SrcV { float p[3]; uint8_t idx[4]; uint32_t color; };  // 20 bytes
 struct DstV { float x, y, z, rhw; uint32_t color; float u, v; }; // FVF 0x144, 28 bytes
 
-// Creates the shader, declaration, buffers and constants on `dev`.
-void Setup(Script& s, Env& env, uint32_t Env::* devp, const std::shared_ptr<St>& st) {
+// Creates the shader, declaration, buffers and constants on `dev`; the bone palette starts at c`base`.
+void Setup(Script& s, Env& env, uint32_t Env::* devp, const std::shared_ptr<St>& st, uint32_t base = 10) {
     auto dev = [&env, devp]() -> const uint32_t& { return env.*devp; };
-    s.Host([&env, st] {
-        const std::vector<uint32_t> tokens = SkinVs();
+    s.Host([&env, st, base] {
+        const std::vector<uint32_t> tokens = SkinVs(base);
         st->vs_mem = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
         env.e.WriteGuestBytes(st->vs_mem, tokens.data(), tokens.size() * 4u);
         // POSITION FLOAT3 @0, BLENDINDICES UBYTE4 @12, COLOR0 D3DCOLOR @16, D3DDECL_END.
         const uint8_t decl[4][8] = {{0, 0, 0, 0, 2, 0, 0, 0}, {0, 0, 12, 0, 5, 0, 2, 0}, {0, 0, 16, 0, 4, 0, 10, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}};
         st->decl_mem = env.e.GuestAlloc(sizeof(decl));
         env.e.WriteGuestBytes(st->decl_mem, decl, sizeof(decl));
-        std::vector<float> c(21 * 4, 0.0f);
+        std::vector<float> c(size_t{base + 11} * 4, 0.0f);
         auto set = [&c](uint32_t r, float x, float y, float z, float w) { c[r * 4] = x; c[r * 4 + 1] = y; c[r * 4 + 2] = z; c[r * 4 + 3] = w; };
         set(0, 0, 0, 0, 1);
         set(1, 0.5f, 1.0f, 0.25f, 1.0f);
         set(2, 0.125f, 0.75f, 0, 0);
-        set(10, 1, 0, 0, 0.5f); set(11, 0, 1, 0, 0); set(12, 0, 0, 1, 0);   // bone 0
-        set(13, 2, 0, 0, 0); set(14, 0, 2, 0, -0.5f); set(15, 0, 0, 2, 0);  // bone 1 (index 3)
+        set(base, 1, 0, 0, 0.5f); set(base + 1, 0, 1, 0, 0); set(base + 2, 0, 0, 1, 0);      // bone 0
+        set(base + 3, 2, 0, 0, 0); set(base + 4, 0, 2, 0, -0.5f); set(base + 5, 0, 0, 2, 0); // bone 1 (index 3)
         st->consts = env.e.GuestAlloc(static_cast<uint32_t>(c.size() * 4u));
         env.e.WriteGuestBytes(st->consts, c.data(), c.size() * 4u);
         const uint32_t vp[6] = {0u, 0u, 640u, 480u, FloatBits(0.0f), FloatBits(1.0f)};
@@ -4442,7 +4442,7 @@ void Setup(Script& s, Env& env, uint32_t Env::* devp, const std::shared_ptr<St>&
         env.e.WriteGuestBytes(p, v, sizeof(v));
     });
     s.ComOk(dev(), kSetViewport, [st] { return std::vector<uint32_t>{st->vp}; });
-    s.ComOk(dev(), kSetVertexShaderConstantF, [st] { return std::vector<uint32_t>{0u, st->consts, 21u}; });
+    s.ComOk(dev(), kSetVertexShaderConstantF, [st, base] { return std::vector<uint32_t>{0u, st->consts, base + 11u}; });
     s.ComOk(dev(), kSetVertexDeclaration, [st] { return std::vector<uint32_t>{st->decl}; });
     s.ComOk(dev(), kSetVertexShader, [st] { return std::vector<uint32_t>{st->vs}; });
     s.ComOk(dev(), kSetStreamSource, [st] { return std::vector<uint32_t>{0u, st->src, 0u, 20u}; });
@@ -4615,6 +4615,85 @@ void Script_(Script& s, Env& env, bool gpu_ok) {
     SetRs(s, env, 151u, 0u);
     SetRs(s, env, 167u, 0u);
     s.Host([] { std::cout << "[test_d3d9_bridge] ProcessVertices with a vertex shader (skinning via a0, oD0, oT0, GPU differential), FFP tween normal, UBYTE4N blend indices OK.\n"; });
+}
+
+// ---- Software vertex processing: 8192 vertex shader float constants (Sims 2 family portraits).
+// Sims2EP9.exe (MIXED device) reads D3DCAPS9 under SetSoftwareVertexProcessing(TRUE) and FALSE
+// (0x6b2b21..0x6b2bd1) and validates each "preprocess vertex program" (the ProcessVertices
+// skinning) against the software MaxVertexShaderConst (0xf38750, "too many float vertex program
+// constants bound"). With 256 reported there, Sims whose bone palette needs more registers fell
+// back to the unskinned bind pose (red Sims in a T pose in some family thumbnails). Native d3d9 /
+// DXVK: 8192 registers on a device that can do software vertex processing, 256 otherwise.
+void SwvpScript(Script& s, Env& env) {
+    constexpr uint32_t kDevGetDeviceCaps = 7, kDevSetSoftwareVp = 77;
+    static uint32_t hw = 0, vecs = 0;
+    auto caps_vs_const = [&s, &env](const uint32_t& dev, uint32_t want, const char* what) {
+        s.ComOk(dev, kDevGetDeviceCaps, [&env] { return std::vector<uint32_t>{env.caps}; });
+        s.Host([&env, want, what] {
+            const uint32_t got = env.U32(env.caps + 200u); // MaxVertexShaderConst
+            if (got != want) std::cerr << "[test_d3d9_bridge] " << what << ": MaxVertexShaderConst " << got << ", expected " << want << "\n";
+            assert(got == want);
+        });
+    };
+    s.Host([&env] {
+        vecs = env.e.GuestAlloc(4u * 16u);
+        const float v[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        env.e.WriteGuestBytes(vecs, v, sizeof(v));
+    });
+    // (a) caps follow the current mode on a device created with SOFTWARE_VERTEXPROCESSING.
+    s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+    caps_vs_const(env.dev, 8192u, "software vertex processing");
+    s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{0u}; });
+    caps_vs_const(env.dev, 256u, "hardware vertex processing on a software-capable device");
+    s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+
+    // (b) c8190..c8191 round-trip; c8192 is past the file; a register never set reads 0.
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{8190u, vecs, 2u}; });
+    s.Com(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{8192u, vecs, 1u}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.ComOk(env.dev, kGetVertexShaderConstantF, [&env] { return std::vector<uint32_t>{8189u, env.out, 3u}; });
+    s.Host([&env] {
+        for (uint32_t k = 0; k < 4; ++k) assert(env.OutF(k) == 0.0f);
+        for (uint32_t k = 0; k < 8; ++k) assert(env.OutF(4 + k) == static_cast<float>(k + 1));
+    });
+
+    // (c) a recorded state block keeps a register past c255 and puts it back on Apply.
+    s.ComOk(env.dev, kBeginStateBlock, {});
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{700u, vecs + 16u, 1u}; });
+    s.ComOk(env.dev, kEndStateBlock, [&env] { return std::vector<uint32_t>{env.out + 60u}; });
+    s.Host([&env] { hw = env.U32(env.out + 60u); assert(hw); }); // the block (hw reused below for the device)
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{700u, vecs, 1u}; });
+    s.ComOk(hw, kSbApply, {});
+    s.ComOk(env.dev, kGetVertexShaderConstantF, [&env] { return std::vector<uint32_t>{700u, env.out, 1u}; });
+    s.Host([&env] { assert(env.OutF(0) == 5.0f && env.OutF(3) == 8.0f); });
+
+    // (d) ProcessVertices skinning with the bone palette at c[a0.x + 600]: the preprocess shader
+    // reads past c255 like the portraits' skinning once the game sees 8192 registers.
+    auto st = std::make_shared<St>();
+    Setup(s, env, &Env::dev, st, 600u);
+    s.ComOk(env.dev, kDevProcessVertices, [st] { return std::vector<uint32_t>{0u, 0u, 3u, st->dst, 0u, 0u}; });
+    s.ComOk(st->dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        DstV o[3];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        CheckSkinned(o, "ProcessVertices + bone palette at c600 (software vertex processing)");
+    });
+    s.ComOk(st->dst, kBufUnlock, {});
+
+    // (e) a HARDWARE_VERTEXPROCESSING device keeps 256 registers, whatever the switch says.
+    s.Host([&env] {
+        const uint32_t p[14] = {64u, 64u, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 0u, 0u, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x40u, env.pp, env.out}; });
+    s.Host([&env] { hw = env.U32(env.out); assert(hw); });
+    caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device");
+    s.ComOk(hw, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+    caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device with the switch on");
+    s.ComOk(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{255u, vecs, 1u}; });
+    s.Com(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{256u, vecs, 1u}; },
+          [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Host([] { std::cout << "[test_d3d9_bridge] software vertex processing: 8192 VS float constants (caps per mode, state block, ProcessVertices palette at c600), 256 on a HW device OK.\n"; });
 }
 
 } // namespace pvvs
@@ -4958,6 +5037,7 @@ int main(int argc, char** argv) {
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
     if (gpu_ok) BuildTextureFormatGpuScript(script, env);
+    pvvs::SwvpScript(script, env);
 
     const auto res = exec.RunFromEntry(10000000);
     if (!res.halted_cleanly) std::cerr << "[test_d3d9_bridge] run: " << res.error << "\n";

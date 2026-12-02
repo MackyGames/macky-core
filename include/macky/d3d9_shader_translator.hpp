@@ -77,6 +77,7 @@ constexpr uint32_t kMslVsZeroStream = 18;
 constexpr uint32_t kMslPsConstBuffer = 0;
 constexpr uint32_t kMslPsMiscBuffer = 1;
 constexpr uint32_t kMslVsFloatConsts = 256; // D3D9 vs_2_0+ float registers
+constexpr uint32_t kSwvpVsFloatConsts = 8192; // software vertex processing (DXVK caps::MaxFloatConstantsSoftware)
 constexpr uint32_t kMslPsFloatConsts = 224; // ps_3_0 float registers
 
 // Mirrors `MackyMisc` in the generated MSL.
@@ -128,12 +129,15 @@ public:
     // Only the frontend half: bytecode -> macky::ir (no MSL). `info` (optional) gets the same
     // interface fields as TranslateBytecode (inputs, default_constants, version); `success` is
     // false with `error` set for bytecode the frontend rejects. Used by the CPU interpreter
-    // (ProcessVertices with a vertex shader).
-    bool LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info = nullptr) const;
+    // (ProcessVertices with a vertex shader). `vs_float_consts`: size of a vertex shader's float
+    // constant file (kSwvpVsFloatConsts under software vertex processing, which addresses
+    // c0..c8191; the GPU path keeps kMslVsFloatConsts).
+    bool LowerBytecode(const uint32_t* tokens, size_t count, ir::IrProgram* program, TranslatedShader* info = nullptr,
+                       uint32_t vs_float_consts = kMslVsFloatConsts) const;
 
 private:
     TranslatedShader TranslateBytecodeImpl(const uint32_t* tokens, size_t count, const std::string& entry_name, ir::IrProgram* ir_out,
-                                           bool emit_msl) const;
+                                           bool emit_msl, uint32_t vs_float_consts = kMslVsFloatConsts) const;
 };
 
 } // namespace macky
