@@ -217,6 +217,27 @@ if(MACKY_BUILD_TESTS AND NOT MACKY_BUILD_TOOLS)
     message(FATAL_ERROR "MACKY_BUILD_TESTS=ON exige MACKY_BUILD_TOOLS=ON (las pruebas usan macky_pso_seed)")
 endif()
 
+# AOT: coverage-guided .text -> chunked C++ -> clang++ -> module .dylib for LoadLiftedModule.
+add_executable(macky_recomp
+    tools/macky_recomp.cpp
+)
+
+target_link_libraries(macky_recomp
+    PRIVATE
+        macky_core
+)
+
+add_executable(macky_pso_seed tools/pso_seed.cpp)
+target_link_libraries(macky_pso_seed PRIVATE macky_core)
+
+add_executable(macky_semilla tools/semilla.cpp)
+target_link_libraries(macky_semilla PRIVATE macky_core)
+
+# Un juego no las compila por defecto, pero puede pedirlas: cmake --build build --target macky_recomp
+if(NOT MACKY_BUILD_TOOLS)
+    set_target_properties(macky_recomp macky_pso_seed macky_semilla PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
 if(MACKY_BUILD_TOOLS)
     add_executable(hello_d3d9_triangle
         examples/hello_d3d9_triangle.cpp
@@ -245,18 +266,7 @@ if(MACKY_BUILD_TOOLS)
             macky_core
     )
 
-    # AOT: coverage-guided .text -> chunked C++ -> clang++ -> module .dylib for LoadLiftedModule.
-    add_executable(macky_recomp
-        tools/macky_recomp.cpp
-    )
 
-    target_link_libraries(macky_recomp
-        PRIVATE
-            macky_core
-    )
-
-    add_executable(macky_pso_seed tools/pso_seed.cpp)
-    target_link_libraries(macky_pso_seed PRIVATE macky_core)
 
     # Differential test of the x86 interpreter against Rosetta (see tools/x86_difftest.cpp).
     add_executable(x86_difftest tools/x86_difftest.cpp)
@@ -268,8 +278,6 @@ if(MACKY_BUILD_TOOLS)
     add_executable(d3d9_bench tools/d3d9_bench.cpp)
     target_link_libraries(d3d9_bench PRIVATE macky_core)
 
-    add_executable(macky_semilla tools/semilla.cpp)
-    target_link_libraries(macky_semilla PRIVATE macky_core)
 endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
