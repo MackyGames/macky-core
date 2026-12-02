@@ -4697,6 +4697,198 @@ void SwvpScript(Script& s, Env& env) {
     s.Host([] { std::cout << "[test_d3d9_bridge] software vertex processing: 8192 VS float constants (caps per mode, state block, ProcessVertices palette at c600), 256 on a HW device OK.\n"; });
 }
 
+// ---- ProcessVertices output declarations with a vertex shader (DXVK d3d9_swvp_emu.cpp): every
+// element takes the shader output of its semantic and index; POSITION#0 is the shader position
+// as is, POSITIONT#0 goes through w and the viewport. Sims 2's "preprocess vertex program"
+// (portrait skinning) writes an untransformed POSITION + NORMAL + TEXCOORD0: with POSITIONT
+// required it got D3DERR_INVALIDCALL (slot85 -> 0x8876086c x12, no log) and the Sims stayed red
+// in a T pose.
+
+// vs_3_0 skinning: a0.x = BLENDINDICES.x, o0 = (v0 . c[a0.x + base..+2], 1),
+// o1.xyz = v2 rotated by the same bone (dp3), o2 = v3.
+std::vector<uint32_t> SkinVs30(uint32_t base) {
+    using namespace bc;
+    constexpr uint32_t kOut = 6, kRel = 0xB0000000u;
+    auto SrcR = [](uint32_t type, uint32_t num) { return Src(type, num) | 0x2000u; };
+    std::vector<uint32_t> t = {0xFFFE0300u,
+                               Ins(31, 2), 0x80000000u, Dst(kInput, 0),  // dcl_position v0
+                               Ins(31, 2), 0x80000002u, Dst(kInput, 1),  // dcl_blendindices v1
+                               Ins(31, 2), 0x80000003u, Dst(kInput, 2),  // dcl_normal v2
+                               Ins(31, 2), 0x80000005u, Dst(kInput, 3),  // dcl_texcoord0 v3
+                               Ins(31, 2), 0x80000000u, Dst(kOut, 0),    // dcl_position o0
+                               Ins(31, 2), 0x80000003u, Dst(kOut, 1),    // dcl_normal o1
+                               Ins(31, 2), 0x80000005u, Dst(kOut, 2),    // dcl_texcoord0 o2
+                               Ins(46, 2), Dst(3, 0, 0x1), Src(kInput, 1)}; // mova a0.x, v1
+    for (uint32_t k = 0; k < 3; ++k) {
+        for (uint32_t x : {Ins(9, 4), Dst(kOut, 0, 1u << k), Src(kInput, 0), SrcR(kConst, base + k), kRel}) t.push_back(x); // dp4 o0.?, v0, c[a0.x + base + k]
+        for (uint32_t x : {Ins(8, 4), Dst(kOut, 1, 1u << k), Src(kInput, 2), SrcR(kConst, base + k), kRel}) t.push_back(x); // dp3 o1.?, v2, c[a0.x + base + k]
+    }
+    for (uint32_t x : {Ins(1, 2), Dst(kOut, 0, 0x8), Src(kConst, 0, 0xFF),  // mov o0.w, c0.w
+                       Ins(1, 2), Dst(kOut, 1, 0x8), Src(kConst, 0, 0x00),  // mov o1.w, c0.x
+                       Ins(1, 2), Dst(kOut, 2), Src(kInput, 3), kEnd})      // mov o2, v3
+        t.push_back(x);
+    return t;
+}
+
+// vs_1_1: oPos = v0 * (c4..c7), oD0 = c1 (saturated).
+std::vector<uint32_t> PosVs11() {
+    using namespace bc;
+    std::vector<uint32_t> t = {0xFFFE0101u, Ins(31, 2), 0x80000000u, Dst(kInput, 0)};
+    for (uint32_t k = 0; k < 4; ++k) for (uint32_t x : {Ins(9, 3), Dst(4, 0, 1u << k), Src(kInput, 0), Src(kConst, 4 + k)}) t.push_back(x);
+    for (uint32_t x : {Ins(1, 2), Dst(5, 0), Src(kConst, 1), kEnd}) t.push_back(x);
+    return t;
+}
+
+void OutputDeclScript(Script& s, Env& env) {
+    constexpr uint32_t kBase = 10;
+    struct In { float p[3]; uint8_t idx[4]; float n[3]; float uv[2]; }; // 36 bytes
+    struct Pos { float p[3], n[3], uv[2]; };                           // POSITION FLOAT3 + NORMAL FLOAT3 + TEXCOORD0 FLOAT2
+    struct PosT { float p[4], n[3]; uint16_t uv[2]; };                  // POSITIONT FLOAT4 + NORMAL FLOAT3 + TEXCOORD0 FLOAT16_2
+    static uint32_t vs30 = 0, vs11 = 0, in_decl = 0, decl_pos = 0, decl_post = 0, decl_vs11 = 0, src = 0, dst_pos = 0, dst_post = 0, dst_vs11 = 0;
+    static uint32_t m_vs30 = 0, m_vs11 = 0, m_in = 0, m_pos = 0, m_post = 0, m_vs11d = 0, m_consts = 0, m_vp = 0;
+    static StderrCapture cap;
+    s.Host([&env] {
+        auto put = [&env](const void* p, size_t n) {
+            const uint32_t m = env.e.GuestAlloc(static_cast<uint32_t>(n));
+            assert(m);
+            env.e.WriteGuestBytes(m, p, n);
+            return m;
+        };
+        const std::vector<uint32_t> a = SkinVs30(kBase), b = PosVs11();
+        m_vs30 = put(a.data(), a.size() * 4u);
+        m_vs11 = put(b.data(), b.size() * 4u);
+        // Input: POSITION FLOAT3 @0, BLENDINDICES UBYTE4 @12, NORMAL FLOAT3 @16, TEXCOORD0 FLOAT2 @28.
+        const uint8_t in[5][8] = {{0, 0, 0, 0, 2, 0, 0, 0}, {0, 0, 12, 0, 5, 0, 2, 0}, {0, 0, 16, 0, 2, 0, 3, 0}, {0, 0, 28, 0, 1, 0, 5, 0},
+                                  {0xFF, 0, 0, 0, 17, 0, 0, 0}};
+        m_in = put(in, sizeof(in));
+        const uint8_t pos[4][8] = {{0, 0, 0, 0, 2, 0, 0, 0}, {0, 0, 12, 0, 2, 0, 3, 0}, {0, 0, 24, 0, 1, 0, 5, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}};
+        m_pos = put(pos, sizeof(pos));
+        const uint8_t post[4][8] = {{0, 0, 0, 0, 3, 0, 9, 0}, {0, 0, 16, 0, 2, 0, 3, 0}, {0, 0, 28, 0, 15, 0, 5, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}};
+        m_post = put(post, sizeof(post));
+        const uint8_t v11[3][8] = {{0, 0, 0, 0, 3, 0, 0, 0}, {0, 0, 16, 0, 4, 0, 10, 0}, {0xFF, 0, 0, 0, 17, 0, 0, 0}}; // POSITION FLOAT4, COLOR0 D3DCOLOR
+        m_vs11d = put(v11, sizeof(v11));
+        // c0 = (0, 0, 0, 1), c1 = (2, 0.5, -1, 1), c4..c7 = diag(2, 2, 2, 4); bone 0 = translate x + 0.5,
+        // bone 1 (index 3) = 90 degrees about z (x' = -y, y' = x) and z + 0.25.
+        std::vector<float> c(size_t{kBase + 6} * 4, 0.0f);
+        auto set = [&c](uint32_t r, float x, float y, float z, float w) { c[r * 4] = x; c[r * 4 + 1] = y; c[r * 4 + 2] = z; c[r * 4 + 3] = w; };
+        set(0, 0, 0, 0, 1);
+        set(1, 2.0f, 0.5f, -1.0f, 1.0f);
+        set(4, 2, 0, 0, 0); set(5, 0, 2, 0, 0); set(6, 0, 0, 2, 0); set(7, 0, 0, 0, 4);
+        set(kBase, 1, 0, 0, 0.5f); set(kBase + 1, 0, 1, 0, 0); set(kBase + 2, 0, 0, 1, 0);
+        set(kBase + 3, 0, -1, 0, 0); set(kBase + 4, 1, 0, 0, 0); set(kBase + 5, 0, 0, 1, 0.25f);
+        m_consts = put(c.data(), c.size() * 4u);
+        const uint32_t vp[6] = {0u, 0u, 640u, 480u, FloatBits(0.0f), FloatBits(1.0f)};
+        m_vp = put(vp, sizeof(vp));
+    });
+    auto create = [&s, &env](uint32_t slot, const uint32_t& mem, uint32_t& obj) {
+        s.ComOk(env.dev, slot, [&env, &mem] { return std::vector<uint32_t>{mem, env.out}; });
+        s.Host([&env, &obj] { obj = env.U32(env.out); assert(obj); });
+    };
+    create(kCreateVertexShader, m_vs30, vs30);
+    create(kCreateVertexShader, m_vs11, vs11);
+    create(kCreateVertexDeclaration, m_in, in_decl);
+    create(kCreateVertexDeclaration, m_pos, decl_pos);
+    create(kCreateVertexDeclaration, m_post, decl_post);
+    create(kCreateVertexDeclaration, m_vs11d, decl_vs11);
+    auto vb = [&s, &env](uint32_t size, uint32_t fvf, uint32_t& obj) {
+        s.ComOk(env.dev, kCreateVertexBuffer, [&env, size, fvf] { return std::vector<uint32_t>{size, 0x8u, fvf, 2u, env.out, 0u}; });
+        s.Host([&env, &obj] { obj = env.U32(env.out); assert(obj); });
+    };
+    vb(2u * sizeof(In), 0u, src);
+    vb(2u * sizeof(Pos), 0u, dst_pos);
+    vb(2u * sizeof(PosT), 0u, dst_post);
+    vb(2u * 20u, 0u, dst_vs11);
+    LockWrite(s, env, src, 0, 0, 0, [&env](uint32_t p) {
+        const In v[2] = {{{1, 2, 3}, {0, 0, 0, 0}, {0, 0, 1}, {0.25f, 0.5f}}, {{1, 2, 3}, {3, 0, 0, 0}, {1, 0, 0}, {0.75f, 0.125f}}};
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    s.ComOk(env.dev, kSetViewport, [] { return std::vector<uint32_t>{m_vp}; });
+    s.ComOk(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{0u, m_consts, kBase + 6u}; });
+    s.ComOk(env.dev, kSetVertexDeclaration, [] { return std::vector<uint32_t>{in_decl}; });
+    s.ComOk(env.dev, kSetStreamSource, [] { return std::vector<uint32_t>{0u, src, 0u, static_cast<uint32_t>(sizeof(In))}; });
+    s.ComOk(env.dev, kSetVertexShader, [] { return std::vector<uint32_t>{vs30}; });
+    s.Host([] { cap.Begin(); });
+
+    // (a) vs_3_0 -> POSITION FLOAT3 + NORMAL FLOAT3 + TEXCOORD0 FLOAT2: skinned, untransformed.
+    s.ComOk(env.dev, kDevProcessVertices, [] { return std::vector<uint32_t>{0u, 0u, 2u, dst_pos, decl_pos, 0u}; });
+    s.ComOk(dst_pos, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        Pos o[2];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        const Pos want[2] = {{{1.5f, 2, 3}, {0, 0, 1}, {0.25f, 0.5f}}, {{-2, 1, 3.25f}, {0, 1, 0}, {0.75f, 0.125f}}};
+        for (int i = 0; i < 2; ++i) {
+            if (std::memcmp(&o[i], &want[i], sizeof(Pos)) != 0)
+                std::cerr << "[test_d3d9_bridge] vs_3_0 POSITION output vertex " << i << ": p (" << o[i].p[0] << ", " << o[i].p[1] << ", " << o[i].p[2]
+                          << ") n (" << o[i].n[0] << ", " << o[i].n[1] << ", " << o[i].n[2] << ") uv (" << o[i].uv[0] << ", " << o[i].uv[1] << ")\n";
+            assert(std::memcmp(&o[i], &want[i], sizeof(Pos)) == 0);
+        }
+    });
+    s.ComOk(dst_pos, kBufUnlock, {});
+
+    // (b) the same shader -> POSITIONT FLOAT4 (viewport 640 x 480, w = 1) + NORMAL + TEXCOORD0 FLOAT16_2.
+    s.ComOk(env.dev, kDevProcessVertices, [] { return std::vector<uint32_t>{0u, 0u, 2u, dst_post, decl_post, 0u}; });
+    s.ComOk(dst_post, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        PosT o[2];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        // x = (1 + cx) * 320, y = (1 - cy) * 240, z = cz, rhw = 1; halves 0.25 / 0.5 / 0.75 / 0.125.
+        const PosT want[2] = {{{800, -240, 3, 1}, {0, 0, 1}, {0x3400u, 0x3800u}}, {{-320, 0, 3.25f, 1}, {0, 1, 0}, {0x3A00u, 0x3000u}}};
+        for (int i = 0; i < 2; ++i) {
+            if (std::memcmp(&o[i], &want[i], sizeof(PosT)) != 0)
+                std::cerr << "[test_d3d9_bridge] vs_3_0 POSITIONT output vertex " << i << ": (" << o[i].p[0] << ", " << o[i].p[1] << ", " << o[i].p[2]
+                          << ", " << o[i].p[3] << ") uv 0x" << std::hex << o[i].uv[0] << " 0x" << o[i].uv[1] << std::dec << "\n";
+            assert(std::memcmp(&o[i], &want[i], sizeof(PosT)) == 0);
+        }
+    });
+    s.ComOk(dst_post, kBufUnlock, {});
+
+    // (c) vs_1_1 -> POSITION FLOAT4 + COLOR0: oPos copied with no divide by w, oD0 saturated.
+    s.ComOk(env.dev, kSetVertexShader, [] { return std::vector<uint32_t>{vs11}; });
+    s.ComOk(env.dev, kDevProcessVertices, [] { return std::vector<uint32_t>{1u, 1u, 1u, dst_vs11, decl_vs11, 0u}; });
+    s.ComOk(dst_vs11, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+    s.Host([&env] {
+        float p[4];
+        uint32_t color = 0;
+        env.e.ReadGuestBytes(env.U32(env.out) + 20u, p, sizeof(p));
+        env.e.ReadGuestBytes(env.U32(env.out) + 36u, &color, 4);
+        // v0 = (1, 2, 3, 1) * diag(2, 2, 2, 4) = (2, 4, 6, 4); oD0 = sat(2, 0.5, -1, 1) -> A 255 R 255 G 128 B 0.
+        if (p[0] != 2.0f || p[1] != 4.0f || p[2] != 6.0f || p[3] != 4.0f || color != 0xFFFF8000u)
+            std::cerr << "[test_d3d9_bridge] vs_1_1 POSITION output: (" << p[0] << ", " << p[1] << ", " << p[2] << ", " << p[3] << ") colour 0x" << std::hex
+                      << color << std::dec << "\n";
+        assert(p[0] == 2.0f && p[1] == 4.0f && p[2] == 6.0f && p[3] == 4.0f && color == 0xFFFF8000u);
+    });
+    s.ComOk(dst_vs11, kBufUnlock, {});
+
+    // (d) errors, each with its log line: vs_3_0 with no output declaration; DestIndex + count
+    // past the buffer; a destination that is not a vertex buffer; stream 0 with no buffer.
+    auto fails = [&s, &env](uint32_t dst_index, uint32_t count, const uint32_t& dst, const uint32_t& decl) {
+        s.Com(env.dev, kDevProcessVertices, [dst_index, count, &dst, &decl] { return std::vector<uint32_t>{0u, dst_index, count, dst, decl, 0u}; },
+              [](uint32_t hr) { assert(hr == kInvalidCall); });
+    };
+    static const uint32_t kNull = 0;
+    s.ComOk(env.dev, kSetVertexShader, [] { return std::vector<uint32_t>{vs30}; });
+    fails(0u, 1u, dst_pos, kNull);
+    fails(1u, 2u, dst_pos, decl_pos);
+    fails(0u, 1u, decl_pos, decl_pos);
+    s.ComOk(env.dev, kSetStreamSource, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    fails(0u, 1u, dst_pos, decl_pos);
+    s.ComOk(env.dev, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.Host([] {
+        const std::string log = cap.End();
+        for (const char* want : {"ProcessVertices: vs_3_0 -> output decl: FLOAT3 (2) as POSITION#0",
+                                 "ProcessVertices: vs_1_1 -> output decl: FLOAT4 (3) as POSITION#0",
+                                 "D3DERR_INVALIDCALL: vs_3_0 without an output declaration",
+                                 "D3DERR_INVALIDCALL: destination range past the buffer | DestIndex 1 + VertexCount 2",
+                                 "D3DERR_INVALIDCALL: pDestBuffer is not a vertex buffer",
+                                 "D3DERR_INVALIDCALL: input stream without a vertex buffer bound | stream 0"}) {
+            if (log.find(want) == std::string::npos) std::cerr << "[test_d3d9_bridge] missing log line: " << want << "\n" << log;
+            assert(log.find(want) != std::string::npos);
+        }
+        std::cout << "[test_d3d9_bridge] ProcessVertices output declarations: vs_3_0 POSITION (as is) / POSITIONT (viewport) + NORMAL + TEXCOORD0 "
+                     "by semantic, vs_1_1 POSITION, FLOAT16 / D3DCOLOR conversion, logged D3DERR_INVALIDCALL reasons OK.\n";
+    });
+}
+
 } // namespace pvvs
 
 // ---- FMT-01: a 4x back buffer (D3DPRESENT_PARAMETERS.MultiSampleType) with its 4x auto
@@ -5127,6 +5319,7 @@ int main(int argc, char** argv) {
     BuildPresentationScript(script, env);
     if (gpu_ok) BuildLote11bGpuScript(script, env);
     pvvs::Script_(script, env, gpu_ok);
+    pvvs::OutputDeclScript(script, env);
     if (gpu_ok) BuildCopyGpuScript(script, env);
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
