@@ -1063,7 +1063,7 @@ struct MetalBackend::Impl {
         }
         [s.queue addResidencySet:s.residency];
         MTL4ArgumentTableDescriptor* ad = [[MTL4ArgumentTableDescriptor alloc] init];
-        ad.maxBufferBindCount = 31;          // vertex: streams 0..15, constants 16..18, FF 20..21
+        ad.maxBufferBindCount = kMaxBufferSlots;          // vertex: streams 0..15, constants 16..18, FF 20..21
         ad.maxTextureBindCount = kGpuMaxSamplers;
         ad.maxSamplerStateBindCount = kGpuMaxSamplers;
         ad.initializeBindings = YES;
@@ -1119,11 +1119,14 @@ struct MetalBackend::Impl {
     // Shadow of the open encoder's fixed state: a setter whose value the encoder already holds is
     // skipped (one Objective-C message and driver dirty bit less per draw). Reset whenever an
     // encoder starts or ends (a new encoder starts from Metal's defaults, so everything is re-sent).
+    static constexpr uint32_t kMaxBufferSlots = 31;
     struct EncShadow {
         id<MTLRenderPipelineState> pipeline = nil; // strong: an address reused by a new object never matches
         id<MTLDepthStencilState> depth = nil;
         bool has_stencil_ref = false, has_winding = false, has_cull = false, has_viewport = false, has_scissor = false,
-             has_blend = false;
+             has_blend = false, has_fill = false, has_bias = false;
+        MTLTriangleFillMode fill = MTLTriangleFillModeFill;
+        float bias[2]{};
         uint32_t stencil_ref = 0;
         MTLWinding winding = MTLWindingClockwise;
         MTLCullMode cull = MTLCullModeNone;
@@ -1134,6 +1137,7 @@ struct MetalBackend::Impl {
         // most until the pass ends).
         id<MTLTexture> ftex[kGpuMaxSamplers]{};
         id<MTLSamplerState> fsmp[kGpuMaxSamplers]{};
+        uint64_t vaddr[kMaxBufferSlots]{}, faddr[kMaxBufferSlots]{}; // Metal 4: buffer addresses in the argument tables
     } enc_shadow;
     void ResetEncShadow() { enc_shadow = EncShadow{}; }
 
@@ -1196,12 +1200,22 @@ struct MetalBackend::Impl {
         MACKY_IF_M4(*this) { [M4().render setVisibilityResultMode:mode offset:offset]; return; }
         [off_encoder setVisibilityResultMode:mode offset:offset];
     }
+    API_AVAILABLE(macos(26.0)) void VertexAddress(uint64_t gpu, uint32_t index) {
+        if (enc_shadow.vaddr[index] == gpu) return;
+        enc_shadow.vaddr[index] = gpu;
+        [M4().vtable setAddress:gpu atIndex:index];
+    }
+    API_AVAILABLE(macos(26.0)) void FragmentAddress(uint64_t gpu, uint32_t index) {
+        if (enc_shadow.faddr[index] == gpu) return;
+        enc_shadow.faddr[index] = gpu;
+        [M4().ftable setAddress:gpu atIndex:index];
+    }
     void EncVertexBuffer(id<MTLBuffer> b, NSUInteger offset, uint32_t index) {
-        MACKY_IF_M4(*this) { [M4().vtable setAddress:b.gpuAddress + offset atIndex:index]; return; }
+        MACKY_IF_M4(*this) { VertexAddress(b.gpuAddress + offset, index); return; }
         [off_encoder setVertexBuffer:b offset:offset atIndex:index];
     }
     void EncFragmentBuffer(id<MTLBuffer> b, NSUInteger offset, uint32_t index) {
-        MACKY_IF_M4(*this) { [M4().ftable setAddress:b.gpuAddress + offset atIndex:index]; return; }
+        MACKY_IF_M4(*this) { FragmentAddress(b.gpuAddress + offset, index); return; }
         [off_encoder setFragmentBuffer:b offset:offset atIndex:index];
     }
     // set*Bytes does not exist in Metal 4: the bytes go to ring memory of the open command buffer.
@@ -1237,7 +1251,7 @@ struct MetalBackend::Impl {
         MACKY_IF_M4(*this) {
             const uint64_t gpu = RingBytes(vs_bytes_cache, p, len, index);
             if (!gpu) return false;
-            [M4().vtable setAddress:gpu atIndex:index];
+            VertexAddress(gpu, index);
             return true;
         }
         [off_encoder setVertexBytes:p length:len atIndex:index];
@@ -1247,7 +1261,7 @@ struct MetalBackend::Impl {
         MACKY_IF_M4(*this) {
             const uint64_t gpu = RingBytes(fs_bytes_cache, p, len, index);
             if (!gpu) return false;
-            [M4().ftable setAddress:gpu atIndex:index];
+            FragmentAddress(gpu, index);
             return true;
         }
         [off_encoder setFragmentBytes:p length:len atIndex:index];
@@ -1266,10 +1280,17 @@ struct MetalBackend::Impl {
         [off_encoder setFragmentSamplerState:st atIndex:index];
     }
     void EncFillMode(MTLTriangleFillMode f) {
+        if (enc_shadow.has_fill && enc_shadow.fill == f) return;
+        enc_shadow.has_fill = true;
+        enc_shadow.fill = f;
         MACKY_IF_M4(*this) { [M4().render setTriangleFillMode:f]; return; }
         [off_encoder setTriangleFillMode:f];
     }
     void EncDepthBias(float bias, float slope) {
+        const float v[2] = {bias, slope};
+        if (enc_shadow.has_bias && std::memcmp(enc_shadow.bias, v, sizeof(v)) == 0) return;
+        enc_shadow.has_bias = true;
+        std::memcpy(enc_shadow.bias, v, sizeof(v));
         MACKY_IF_M4(*this) { [M4().render setDepthBias:bias slopeScale:slope clamp:0.0f]; return; }
         [off_encoder setDepthBias:bias slopeScale:slope clamp:0.0f];
     }
@@ -3228,8 +3249,8 @@ bool MetalBackend::Impl::EncShaderConstants(const TranslatedShader& info, const 
             const uint32_t index = vertex ? kMslVsConstBuffer : kMslPsConstBuffer;
             const uint64_t gpu = RingBytes(vertex ? vs_bytes_cache : fs_bytes_cache, scratch, bytes, index);
             if (!gpu) return false;
-            if (vertex) [M4().vtable setAddress:gpu atIndex:index];
-            else [M4().ftable setAddress:gpu atIndex:index];
+            if (vertex) VertexAddress(gpu, index);
+            else FragmentAddress(gpu, index);
             return true;
         }
     }
