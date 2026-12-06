@@ -111,6 +111,7 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_sync.cpp
     src/x86_recomp/x86_shims_win32_wnd.cpp
     src/x86_recomp/x86_shims_kernel_misc.cpp
+    src/x86_recomp/x86_shims_time.cpp
     src/x86_recomp/x86_shims_winmm_mmio.cpp
     src/x86_recomp/x86_shims_crt_printf.cpp
     src/x86_recomp/x86_shims_dxdiag.cpp
@@ -698,6 +699,14 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_win32_cred PRIVATE -UNDEBUG)
 
     add_test(NAME win32_cred COMMAND test_win32_cred)
+
+    # ---- shims-k1 ----
+    # Lots K1 (Fls/Tls per thread, GetFileType, FlushFileBuffers, ExitProcess) and L2 (FILETIME/SYSTEMTIME,
+    # time zone, process and file times), driven by guest x86 code.
+    add_executable(test_x86_shims_k1 tests/test_x86_shims_k1.cpp)
+    target_link_libraries(test_x86_shims_k1 PRIVATE macky_core)
+    target_compile_options(test_x86_shims_k1 PRIVATE -UNDEBUG)
+    add_test(NAME x86_shims_k1 COMMAND test_x86_shims_k1)
 
     # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
     # checks, and the calls inside them, away and every test would pass without running).
