@@ -69,6 +69,7 @@ add_custom_command(
 add_library(macky_core STATIC
     src/render_core/metal_backend.mm
     src/render_core/drawable_source.mm
+    src/render_core/window_layer.mm
     src/render_core/pso_list.cpp
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
@@ -144,6 +145,7 @@ add_library(macky_core STATIC
 set_source_files_properties(
     src/render_core/metal_backend.mm
     src/render_core/drawable_source.mm
+    src/render_core/window_layer.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/dev_console/dev_console_panel.mm
@@ -803,6 +805,11 @@ if(MACKY_BUILD_TESTS)
     target_compile_definitions(test_close_request PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(test_close_request PRIVATE -UNDEBUG)
     add_test(NAME close_request COMMAND test_close_request)
+
+    add_executable(test_window_layer tests/test_window_layer.cpp)
+    target_link_libraries(test_window_layer PRIVATE macky_core)
+    target_compile_options(test_window_layer PRIVATE -UNDEBUG)
+    add_test(NAME window_layer COMMAND test_window_layer)
 
     add_executable(test_win32_keyboard
         tests/test_win32_keyboard.cpp

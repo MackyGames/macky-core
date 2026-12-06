@@ -322,6 +322,34 @@ public:
     // straight to it on the GPU (no readback); the frame callback is then only for captures.
     void SetPresentMetalLayer(void* ca_metal_layer) { present_layer_ = ca_metal_layer; }
     void* PresentMetalLayer() const { return present_layer_; }
+    // Direct presentation hand-off: with `hold`, the layer shows nothing until a frame with at
+    // least one draw has been presented (an empty first frame would flash black over whatever the
+    // host is still showing). Default off.
+    void SetPresentHoldUntilDrawn(bool hold) { present_hold_until_drawn_.store(hold, std::memory_order_relaxed); }
+    bool PresentHoldUntilDrawn() const { return present_hold_until_drawn_.load(std::memory_order_relaxed); }
+    // Present counters, readable from any thread and independent of the frame callback (so they
+    // cost no readback): every Present, the Presents that had at least one draw, and the size of
+    // the back buffer of the last one (0 before the first). Written by the D3D9 bridge.
+    struct PresentCounters {
+        uint64_t presents = 0;
+        uint64_t drawn_presents = 0;
+        uint32_t width = 0, height = 0;
+    };
+    PresentCounters PresentCountersNow() const {
+        PresentCounters c;
+        c.presents = present_count_.load(std::memory_order_acquire);
+        c.drawn_presents = drawn_present_count_.load(std::memory_order_acquire);
+        const uint64_t sz = present_size_.load(std::memory_order_relaxed);
+        c.width = static_cast<uint32_t>(sz >> 32);
+        c.height = static_cast<uint32_t>(sz);
+        return c;
+    }
+    // Called by the D3D9 bridge after each Present has reached the layer (or not, headless).
+    void NotePresent(uint32_t width, uint32_t height, bool had_draws) {
+        present_size_.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
+        if (had_draws) drawn_present_count_.fetch_add(1, std::memory_order_release);
+        present_count_.fetch_add(1, std::memory_order_release);
+    }
 
     struct HostWindowEvent {
         uint32_t message = 0;
@@ -774,6 +802,9 @@ private:
     uint32_t tls_block_size_ = 4096u;
     PresentFrameCallback present_cb_;
     void* present_layer_ = nullptr;
+    std::atomic<bool> present_hold_until_drawn_{false};
+    std::atomic<uint64_t> present_count_{0}, drawn_present_count_{0};
+    std::atomic<uint64_t> present_size_{0}; // width << 32 | height of the last Present's back buffer
     std::mutex host_events_mutex_;
     HostInputFilter host_input_filter_;
     win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_

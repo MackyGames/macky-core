@@ -6167,6 +6167,12 @@ void BuildUnlitNoDiffuseScript(Script& s, Env& env, bool gpu_ok) {
         env.e.SetPresentFrameCallback(nullptr);
         assert(got_ref);
         Check("reference", ref_px);
+        // The Present counters need no frame callback or readback: this frame drew, at W x H.
+        const auto pc = env.e.PresentCountersNow();
+        assert(pc.presents >= 1 && pc.drawn_presents >= 1 && pc.drawn_presents <= pc.presents);
+        assert(pc.width == W && pc.height == H);
+        std::cout << "[test_d3d9_bridge] present_counters: presents=" << pc.presents << " drawn=" << pc.drawn_presents
+                  << " size=" << pc.width << "x" << pc.height << " OK.\n";
     });
     if (!gpu_ok) return;
 

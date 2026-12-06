@@ -2059,7 +2059,11 @@ uint32_t PresentFrame(Bridge& b) {
     b.capturing = b.dump_capturing || b.live_capturing;
     // Next frame: a reference dump frame is drawn entirely on the CPU (unless MACKY_DUMP_GPU).
     b.frame_cpu = b.gpu && b.dump_capturing && !b.dump_gpu;
-    PresentToLayer(b);
+    // Direct presentation hand-off: with the hold on, nothing reaches the layer before the first
+    // frame that drew something, so the host's loading screen is never replaced by an empty one.
+    const bool drew = b.dev.draws > 0;
+    if (drew || !b.exec->PresentHoldUntilDrawn() || b.exec->PresentCountersNow().drawn_presents > 0) PresentToLayer(b);
+    if (const Res* bbr = b.Find(b.dev.backbuffer)) b.exec->NotePresent(bbr->width, bbr->height, drew);
     b.cpu_frame_targets.clear();
     if (b.gpu) b.gpu->Flush();
     if (!b.bb_extra.empty()) RotateChainContents(b, ImplicitChainBuffers(b)); // BackBufferCount > 1
