@@ -5,6 +5,7 @@
 #include "macky/render_core.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/pipeline_key.hpp"
+#include "macky/shader_prep.hpp"
 #include "macky/win32_system.hpp"
 
 #include <dispatch/dispatch.h>
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -82,16 +84,22 @@ struct GpuShaderEntry {
 //
 // <root>/bytecode_msl/<hash>.msl: the translated MSL of one D3D9 bytecode plus everything the
 // backend reads from TranslatedShader, keyed by HashBytecode and checked against the token
-// count, the translator version and the hash again (a stale or foreign file is a miss and gets
-// rewritten). The GPU binaries of the render pipelines live in <root>/pso_archive/ (see
+// count, the translator identity (prep::D3D9TranslatorIdentity: kTranslatorVersion plus a hash of
+// the translator sources, so an edit nobody versioned still misses) and the hash again (a stale or
+// foreign file is a miss and gets rewritten). The GPU binaries of the render pipelines live in <root>/pso_archive/ (see
 // "Pipeline archive store" in Impl) so a later launch skips the backend compile (the step that
 // stutters). Files are written to a unique .tmp, fsync'ed and renamed over the old one: a
-// crash leaves either the old file or the new one, never half of one. Failed translations are
-// not cached (translating is cheap; only success skips work).
+// crash leaves either the old file or the new one, never half of one. Failed translations go to
+// <root>/negative_msl.tsv with their reason (prep::NegativeCache, reset by a new translator).
 namespace shader_cache {
 
 constexpr const char* kMagic = "MACKYMSL";
-constexpr uint32_t kFormat = 1;
+constexpr uint32_t kFormat = 2; // 2: translator identity string instead of kTranslatorVersion
+
+const std::string& TranslatorId() {
+    static const std::string id = prep::D3D9TranslatorIdentity();
+    return id;
+}
 
 // Tokens up to and including D3DSIO_END (what HashBytecode covers).
 size_t BytecodeLength(const uint32_t* t, size_t count) {
@@ -117,7 +125,7 @@ bool WriteAtomic(const std::string& path, const std::string& data) {
 
 std::string Serialize(const TranslatedShader& s, size_t tokens) {
     std::ostringstream o;
-    o << kMagic << ' ' << kFormat << ' ' << D3D9ShaderTranslator::kTranslatorVersion << '\n'
+    o << kMagic << ' ' << kFormat << ' ' << TranslatorId() << '\n'
       << "hash " << std::hex << s.source_hash << std::dec << " tokens " << tokens << '\n'
       << "stage " << static_cast<int>(s.stage) << " version " << std::hex << s.version << " samplers " << s.sampler_mask
       << " cube " << s.sampler_cube_mask << " volume " << s.sampler_volume_mask << " texcoords " << s.texcoord_mask << std::dec << " consts " << s.float_const_count << " depth " << (s.writes_depth ? 1 : 0)
@@ -136,13 +144,13 @@ std::string Serialize(const TranslatedShader& s, size_t tokens) {
     return o.str();
 }
 
-// False = miss (absent, other translator version, other bytecode, truncated). tokens 0 = do not check the length.
+// False = miss (absent, other translator identity, other bytecode, truncated). tokens 0 = do not check the length.
 bool Deserialize(const std::string& data, uint64_t hash, size_t tokens, TranslatedShader* out) {
     std::istringstream in(data);
-    std::string magic, key;
-    uint32_t format = 0, version = 0;
+    std::string magic, key, version;
+    uint32_t format = 0;
     in >> magic >> format >> version;
-    if (!in || magic != kMagic || format != kFormat || version != D3D9ShaderTranslator::kTranslatorVersion) return false;
+    if (!in || magic != kMagic || format != kFormat || version != TranslatorId()) return false;
     TranslatedShader s;
     size_t ntok = 0;
     int stage = 0, depth = 0;
@@ -618,9 +626,11 @@ struct MetalBackend::Impl {
         if (asked == 0) return;
         std::fprintf(stderr,
                      "[macky-core] shader cache: msl_mem_hits=%u msl_disk_hits=%u msl_disk_misses=%u msl_compiles=%u "
-                     "pso_hits=%llu pso_misses=%u archive_hits=%u archive_misses=%u archive_saves=%u\n",
+                     "pso_hits=%llu pso_misses=%u archive_hits=%u archive_misses=%u archive_saves=%u msl_refusals_cached=%u "
+                     "pso_refused=%u crashes_recovered=%u pso_async=%u put_off=%u timeouts=%u\n",
                      c.msl_mem_hits, c.msl_hits, c.msl_misses, c.msl_compiles, static_cast<unsigned long long>(c.pso_hits),
-                     c.pso_misses, c.pipeline_hits, c.pipeline_misses, c.archive_saves);
+                     c.pso_misses, c.pipeline_hits, c.pipeline_misses, c.archive_saves, c.msl_negative_hits, c.pso_negative_skips,
+                     c.crash_recovered, c.pso_async_compiles, c.pso_put_off, c.pso_timeouts);
     }
 
     const std::string& CacheRoot() {
@@ -666,6 +676,7 @@ struct MetalBackend::Impl {
         std::vector<uint64_t> ids;
         id<MTLBinaryArchive> ar = nil;    // opened on first lookup
         bool open_failed = false, dead = false;
+        bool touched = false;             // mtime set to "now" this session (= last use, for pruning)
     };
     std::vector<ArchFile> arch_files;
     std::unordered_map<uint64_t, size_t> arch_of; // identity -> arch_files index
@@ -679,10 +690,14 @@ struct MetalBackend::Impl {
         return root.empty() ? "" : root + "/pso_archive";
     }
 
-    // macOS build + GPU: Metal opens an archive only on the system that wrote it.
+    // macOS build + GPU: Metal opens an archive only on the system that wrote it. The translator
+    // identity too: a new translator starts the archives over (the identities already digest the
+    // MSL bytes, so this only costs one cold prepare after an update, and it keeps a translator
+    // change that alters what the MSL means without altering its bytes from ever reusing a file).
     static std::string ArchiveStamp(id<MTLDevice> dev) {
         NSString* os = [NSProcessInfo processInfo].operatingSystemVersionString;
-        return std::string("# macky-pso-archive 1 ") + os.UTF8String + " | " + dev.name.UTF8String;
+        return std::string("# macky-pso-archive 2 ") + os.UTF8String + " | " + dev.name.UTF8String + " | tr " +
+               shader_cache::TranslatorId();
     }
 
     static uint64_t HashBytes(const void* p, size_t n, uint64_t h = 0xCBF29CE484222325ull) {
@@ -817,6 +832,51 @@ struct MetalBackend::Impl {
         af.ar = nil;
     }
 
+    // A file that served a pipeline is in use: its mtime moves to "now" when it is over a day old
+    // (at most once per session), so the age cap of PruneArchives counts from its last use and a
+    // fresh file is never written to again.
+    void TouchArchive(size_t i) {
+        ArchFile& af = arch_files[i];
+        if (af.touched || af.dead) return;
+        af.touched = true;
+        std::error_code ec;
+        const auto now = std::filesystem::file_time_type::clock::now();
+        const auto mtime = std::filesystem::last_write_time(af.path, ec);
+        if (!ec && now - mtime > std::chrono::hours(24)) std::filesystem::last_write_time(af.path, now, ec);
+    }
+
+    // Files no key of the lists reached in this prepare (their pipelines' MSL changed, or their
+    // shaders are not available yet) go once unused for kPruneAge, then oldest first while the
+    // folder is over MACKY_PSO_ARCHIVE_MAX_MB (default 1024). NX2Apple moves out files no pipeline
+    // was taken from; the age keeps a file whose shader this run could not load.
+    static constexpr std::chrono::hours kPruneAge{24 * 14};
+    uint32_t PruneArchives(const std::unordered_set<size_t>& referenced) {
+        uint64_t max_bytes = 1024ull << 20;
+        if (const char* e = std::getenv("MACKY_PSO_ARCHIVE_MAX_MB"); e && std::atoll(e) > 0) max_bytes = static_cast<uint64_t>(std::atoll(e)) << 20;
+        const auto now = std::filesystem::file_time_type::clock::now();
+        struct Cand { size_t i; std::filesystem::file_time_type mtime; uint64_t size; };
+        std::vector<Cand> cands;
+        uint64_t total = 0;
+        for (size_t i = 0; i < arch_files.size(); ++i) {
+            const ArchFile& af = arch_files[i];
+            if (af.dead) continue;
+            std::error_code ec;
+            const uint64_t size = std::filesystem::file_size(af.path, ec) + std::filesystem::file_size(af.path + ".keys", ec);
+            total += size;
+            if (referenced.count(i) || af.touched) continue;
+            cands.push_back({i, std::filesystem::last_write_time(af.path, ec), size});
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.mtime < b.mtime; });
+        uint32_t removed = 0;
+        for (const Cand& c : cands) {
+            if (now - c.mtime <= kPruneAge && total <= max_bytes) continue;
+            KillArchive(c.i);
+            total -= std::min(total, c.size);
+            ++removed;
+        }
+        return removed;
+    }
+
     // Serializes a finished (write-once) archive as the next file and indexes it. No other thread
     // may be compiling. False: nothing written.
     bool WriteArchiveFile(id<MTLBinaryArchive> ar, const std::vector<uint64_t>& ids) {
@@ -897,8 +957,14 @@ struct MetalBackend::Impl {
     // Writes this session's new pipelines as one indexed file (never an empty write). The archive
     // object is dropped afterwards: it cannot be serialized a second time. The draw thread is the
     // only compiler while playing.
-    void SaveArchive() {
+    // wait=false (Flush): with an async compile in flight nothing is written now (serializing while
+    // Metal compiles crashes Metal); a later Flush or Shutdown writes it.
+    void SaveArchive(bool wait = true) {
         if (!archive || archive_unsaved == 0) return;
+        if (async_inflight->load() > 0) {
+            if (!wait) return;
+            WaitAsyncInflight();
+        }
         if (!WriteArchiveFile(archive, archive_ids)) std::cerr << "[macky-core] shader cache: dropping this batch\n";
         archive = nil;
         archive_unsaved = 0;
@@ -907,6 +973,10 @@ struct MetalBackend::Impl {
     }
 
     void ResetArchiveStore() {
+        WaitAsyncIdle();
+        msl_negative.reset();
+        pso_negative.reset();
+        pso_guard.reset();
         archive = nil;
         archive_unsaved = 0;
         archive_ids.clear();
@@ -948,6 +1018,150 @@ struct MetalBackend::Impl {
     void CleanGpuArchiverFolders();
     int lock_fd = -1;
 
+    // ---- Negative cache and crash memory (macky/shader_prep.hpp)
+    // <root>/negative_msl.tsv: translations that failed, with their reason (reset by a new
+    // translator identity). <root>/pso_guard/: a marker on disk around every pipeline compile; a
+    // marker left by a dead process becomes a "crash" verdict for this macOS build, and that
+    // pipeline is skipped (the reference rasterizer draws it) instead of crashing every start
+    // (VIvid disk.rs / gfx.rs, NX2Apple prebuild_failed.tsv).
+    std::unique_ptr<prep::NegativeCache> msl_negative, pso_negative;
+    std::unique_ptr<prep::CompileGuard> pso_guard;
+    prep::NegativeCache* MslNegative() {
+        if (!msl_negative && !CacheRoot().empty()) {
+            msl_negative = std::make_unique<prep::NegativeCache>();
+            msl_negative->Open(CacheRoot() + "/negative_msl.tsv", shader_cache::TranslatorId(), "none");
+        }
+        return msl_negative.get();
+    }
+    prep::CompileGuard* Guard() {
+        if (!pso_guard && !CacheRoot().empty()) {
+            pso_negative = std::make_unique<prep::NegativeCache>();
+            pso_negative->Open(CacheRoot() + "/pso_guard/negative.tsv", shader_cache::TranslatorId(), "metal");
+            pso_guard = std::make_unique<prep::CompileGuard>(CacheRoot() + "/pso_guard", pso_negative.get());
+            cache_stats.crash_recovered += static_cast<uint32_t>(pso_guard->RecoverCrashes().size());
+        }
+        return pso_guard.get();
+    }
+    static std::string GuardKey(uint64_t identity) { return prep::Hex64(identity); }
+    static std::string GuardStages(const PipelineKey& k) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "vs:%016llx ps:%016llx ff:%08x", static_cast<unsigned long long>(k.vertex_shader),
+                      static_cast<unsigned long long>(k.pixel_shader), k.ff_bits);
+        return buf;
+    }
+
+    // ---- MACKY_PSO_ASYNC=1: pipelines compiled off the render thread (VIvid metal.rs L624-676,
+    // glue.rs L1724-1748). A draw whose pipeline is not ready waits for it at most kAsyncWait, and
+    // only until one draw of the frame has been put off; past that the draw is skipped ("put
+    // off", counted) and a later frame draws it. A compile past prep::CompileGuard::kCapSeconds is
+    // dropped and recorded as a "timeout" verdict. Default off: the prepare step already builds
+    // every listed pipeline, so a miss while playing is rare.
+    struct AsyncPso {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        id<MTLRenderPipelineState> state = nil;
+        std::string error;
+        prep::CompileGuard::Scope scope; // its marker, removed by the completion handler
+    };
+    struct PendingPso {
+        std::shared_ptr<AsyncPso> st;
+        MTLRenderPipelineDescriptor* pd = nil;
+        uint64_t identity = 0;
+        bool archive = false; // joins this session's archive once ready
+        std::chrono::steady_clock::time_point start;
+    };
+    enum class AsyncResult { Ready, PutOff, Failed };
+    bool pso_async = [] { const char* e = std::getenv("MACKY_PSO_ASYNC"); return e && std::strcmp(e, "1") == 0; }();
+    std::chrono::microseconds async_wait{[] {
+        const char* e = std::getenv("MACKY_PSO_ASYNC_WAIT_MS");
+        return static_cast<long long>((e && std::atof(e) >= 0 ? std::atof(e) : 20.0) * 1000.0);
+    }()};
+    std::unordered_map<PipelineKey, PendingPso, PipelineKeyHash> pending_psos;
+    std::shared_ptr<std::atomic<int>> async_inflight = std::make_shared<std::atomic<int>>(0);
+    bool frame_put_off = false; // a draw of this frame was put off: no more waiting until the next present
+
+    std::unordered_map<PipelineKey, PendingPso, PipelineKeyHash>::iterator StartAsync(const PipelineKey& key, MTLRenderPipelineDescriptor* pd,
+                                                                                      uint64_t identity, bool archive) {
+        PendingPso p;
+        p.st = std::make_shared<AsyncPso>();
+        p.pd = pd;
+        p.identity = identity;
+        p.archive = archive;
+        p.start = std::chrono::steady_clock::now();
+        if (prep::CompileGuard* g = archive ? Guard() : nullptr) p.st->scope = g->Begin(GuardKey(identity), GuardStages(key));
+        std::shared_ptr<AsyncPso> st = p.st;
+        std::shared_ptr<std::atomic<int>> inflight = async_inflight;
+        inflight->fetch_add(1);
+        ++cache_stats.pso_async_compiles;
+        [device newRenderPipelineStateWithDescriptor:pd
+                                   completionHandler:^(id<MTLRenderPipelineState> state, NSError* error) {
+                                       {
+                                           std::lock_guard<std::mutex> lock(st->mu);
+                                           st->state = state;
+                                           if (!state) st->error = error ? error.localizedDescription.UTF8String : "unknown";
+                                           st->done = true;
+                                       }
+                                       st->scope.Release();
+                                       st->cv.notify_all();
+                                       inflight->fetch_sub(1);
+                                   }];
+        return pending_psos.emplace(key, std::move(p)).first;
+    }
+
+    // Ready: *out is the pipeline (archived like a synchronous build, erased from the pending map).
+    AsyncResult PollPending(std::unordered_map<PipelineKey, PendingPso, PipelineKeyHash>::iterator it, id<MTLRenderPipelineState>* out) {
+        PendingPso& p = it->second;
+        AsyncPso& st = *p.st;
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lock(st.mu);
+            if (!st.done && !frame_put_off && async_wait.count() > 0) st.cv.wait_for(lock, async_wait, [&] { return st.done; });
+            done = st.done;
+        }
+        if (!done) {
+            const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - p.start).count();
+            if (age > prep::CompileGuard::kCapSeconds) {
+                if (prep::CompileGuard* g = p.archive ? Guard() : nullptr) g->RecordTimeout(GuardKey(p.identity), prep::CompileGuard::kCapSeconds);
+                ++cache_stats.pso_timeouts;
+                failed_pipelines.insert(it->first);
+                pending_psos.erase(it);
+                return AsyncResult::Failed;
+            }
+            frame_put_off = true;
+            ++cache_stats.pso_put_off;
+            return AsyncResult::PutOff;
+        }
+        id<MTLRenderPipelineState> state = st.state;
+        if (!state) {
+            std::cerr << "[macky-core] D3D9 pipeline failed (async): " << st.error << "\n";
+            failed_pipelines.insert(it->first);
+            pending_psos.erase(it);
+            return AsyncResult::Failed;
+        }
+        if (p.archive) {
+            ++cache_stats.pipeline_misses;
+            if (id<MTLBinaryArchive> writer = Archive()) AddToArchive(writer, p.pd, p.identity);
+        }
+        *out = state;
+        pending_psos.erase(it);
+        return AsyncResult::Ready;
+    }
+
+    // No archive may be serialized while Metal compiles on another thread: waits (at most the cap)
+    // for the async compiles still in flight.
+    void WaitAsyncInflight() {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (async_inflight->load() > 0 &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::duration<double>(prep::CompileGuard::kCapSeconds)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    void WaitAsyncIdle() {
+        WaitAsyncInflight();
+        pending_psos.clear();
+    }
+
     std::string BytecodePath(uint64_t hash) {
         const std::string& root = CacheRoot();
         return root.empty() ? "" : root + "/bytecode/" + shader_cache::HashName(hash) + ".bin";
@@ -975,8 +1189,20 @@ struct MetalBackend::Impl {
                 return s;
             }
             ++cache_stats.msl_misses;
+            // Refused before by this very translator: the reason, without translating again.
+            if (prep::NegativeCache* neg = MslNegative()) {
+                if (const std::optional<prep::NegativeEntry> e = neg->Find(shader_cache::HashName(hash))) {
+                    ++cache_stats.msl_negative_hits;
+                    s.success = false;
+                    s.error = e->reason + " (cached refusal)";
+                    return s;
+                }
+            }
         }
         s = D3D9ShaderTranslator().TranslateBytecode(tokens, count, "macky_main");
+        if (!s.success && !path.empty()) {
+            if (prep::NegativeCache* neg = MslNegative()) neg->Add(shader_cache::HashName(hash), prep::NegativeKind::Failed, s.error);
+        }
         if (!path.empty() && s.success) {
             std::error_code ec;
             std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
@@ -2627,6 +2853,7 @@ void MetalBackend::EndFrameAndPresent() {
         return;
     }
 
+    impl_->frame_put_off = false; // a new frame: a pipeline still compiling may be waited for again
     @autoreleasepool {
         [impl_->current_encoder endEncoding];
         [impl_->current_cmd_buffer presentDrawable:impl_->current_drawable];
@@ -3619,9 +3846,11 @@ void MetalBackend::Impl::Prepare() {
     cache_stats.prepare_lines = cache_stats.prepare_archive_hits = cache_stats.prepare_cold_compiles = 0;
     cache_stats.prepare_skipped = cache_stats.prepare_shaders = cache_stats.prepare_files_written = 0;
     cache_stats.prepare_unarchivable = cache_stats.prepare_retranslated = cache_stats.prepare_files_compacted = 0;
+    cache_stats.prepare_negative = cache_stats.prepare_files_pruned = 0;
 
     CleanGpuArchiverFolders();
     LoadArchiveIndex();
+    prep::CompileGuard* guard = Guard(); // recovers the markers a crashed run left
     PsoList& list = List();
     const std::vector<PipelineKey> keys = list.Keys();
     cache_stats.prepare_lines = static_cast<uint32_t>(keys.size());
@@ -3730,7 +3959,7 @@ void MetalBackend::Impl::Prepare() {
         id<MTLRenderPipelineState> state = nil;
         uint64_t identity = 0;
         long file = -1; // archive file holding it (-1: none)
-        bool skip = false, hit = false, archivable = false;
+        bool skip = false, hit = false, archivable = false, negative = false;
     };
     std::vector<PPipe> pipes(keys.size());
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -3771,6 +4000,12 @@ void MetalBackend::Impl::Prepare() {
             pipes[i].identity = Identity(k, vm, fm);
             auto it = arch_of.find(pipes[i].identity);
             if (it != arch_of.end()) pipes[i].file = static_cast<long>(it->second);
+            // Took the process down (or ran past the cap) before on this macOS build: left to the draw
+            // path, which refuses it too and lets the reference rasterizer draw it.
+            if (guard && guard->ShouldSkip(GuardKey(pipes[i].identity), nullptr)) {
+                pipes[i].skip = pipes[i].negative = true;
+                ++cache_stats.prepare_negative;
+            }
         }
     }
     {   // open, in parallel, only the files that hold something the list asks for
@@ -3787,6 +4022,9 @@ void MetalBackend::Impl::Prepare() {
         if (!p.skip) {
             MTLRenderPipelineDescriptor* pd = BuildPipelineDescriptor(keys[i], p.v, p.f);
             p.archivable = Archivable(pd);
+            // A marker on disk while Metal works: if this compile kills the process, the next start
+            // skips it instead of crashing again (prep::CompileGuard).
+            prep::CompileGuard::Scope scope = guard ? guard->Begin(GuardKey(p.identity), GuardStages(keys[i])) : prep::CompileGuard::Scope();
             if (p.file >= 0) {
                 pd.binaryArchives = @[arch_files[static_cast<size_t>(p.file)].ar]; // only the file that holds it
                 p.state = [device newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -3864,6 +4102,15 @@ void MetalBackend::Impl::Prepare() {
     if (wrote_all) { // their pipelines now live in the new files
         for (size_t i : repack_files) { KillArchive(i); ++cache_stats.prepare_files_compacted; }
     }
+    {   // files that served this list are in use; the rest age out (PruneArchives)
+        std::unordered_set<size_t> referenced;
+        for (const PPipe& p : pipes) {
+            if (p.file < 0) continue;
+            referenced.insert(static_cast<size_t>(p.file));
+            if (p.hit) TouchArchive(static_cast<size_t>(p.file));
+        }
+        cache_stats.prepare_files_pruned = PruneArchives(referenced);
+    }
 
     // ---- 4. into the caches Draw uses
     for (PShader& ps : pshaders) {
@@ -3879,9 +4126,11 @@ void MetalBackend::Impl::Prepare() {
     if (shown && prepare_progress) prepare_progress(total.load(), total.load());
     std::fprintf(stderr,
                  "[macky-core] pipeline prepare: %zu lines (%u shaders, %u re-translated; %u pipelines: %u from archives, "
-                 "%u compiled cold (%u not archivable), %u skipped) in %.3f s on %u workers; archive files: %u written, %u compacted\n",
+                 "%u compiled cold (%u not archivable), %u skipped, %u refused by the crash memory) in %.3f s on %u workers; "
+                 "archive files: %u written, %u compacted, %u pruned\n",
                  keys.size(), cache_stats.prepare_shaders, cache_stats.prepare_retranslated, hits + cold, hits, cold, unarchivable,
-                 skipped, cache_stats.prepare_seconds, workers, cache_stats.prepare_files_written, cache_stats.prepare_files_compacted);
+                 skipped, cache_stats.prepare_negative, cache_stats.prepare_seconds, workers, cache_stats.prepare_files_written,
+                 cache_stats.prepare_files_compacted, cache_stats.prepare_files_pruned);
 }
 
 bool MetalBackend::Draw(const GpuDrawDesc& d) {
@@ -4083,6 +4332,17 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             m.last_pipeline_key = key;
             m.last_pipeline = pipeline;
             ++m.cache_stats.pso_hits;
+        } else if (m.pso_async && !m.pending_psos.empty() && m.pending_psos.count(key)) {
+            // Compiling off the render thread (MACKY_PSO_ASYNC=1): ready, or this draw is put off.
+            id<MTLRenderPipelineState> ready = nil;
+            const auto r = m.PollPending(m.pending_psos.find(key), &ready);
+            if (r == Impl::AsyncResult::PutOff) return true; // skipped this frame, drawn once ready
+            if (r == Impl::AsyncResult::Failed) return false;
+            pipeline = ready;
+            m.RecordPipeline(key);
+            m.pipelines[key] = pipeline;
+            m.last_pipeline_key = key;
+            m.last_pipeline = pipeline;
         } else {
             if (m.failed_pipelines.count(key)) return false;
             ++m.cache_stats.pso_misses;
@@ -4117,11 +4377,24 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             NSError* error = nil;
             const bool cached = !m.ArchiveDir().empty();
             uint64_t identity = 0;
+            prep::CompileGuard::Scope guard_scope;
             if (cached) {
                 // The archive file whose index holds this pipeline, and only that one (Metal asks
                 // every archive attached to a descriptor); a pipeline no index holds asks none.
                 m.LoadArchiveIndex();
                 identity = m.Identity(key, vsh ? m.MslHash(*vsh) : 0, psh ? m.MslHash(*psh) : 0);
+                // Crash memory: a pipeline that took the process down on this macOS build (or ran
+                // past the cap) is refused; the reference rasterizer draws it.
+                if (prep::CompileGuard* g = m.Guard()) {
+                    std::string why;
+                    if (g->ShouldSkip(Impl::GuardKey(identity), &why)) {
+                        std::cerr << "[macky-core] D3D9 pipeline " << Impl::GuardKey(identity) << " refused: " << why << "\n";
+                        ++m.cache_stats.pso_negative_skips;
+                        m.failed_pipelines.insert(key);
+                        return false;
+                    }
+                    guard_scope = g->Begin(Impl::GuardKey(identity), Impl::GuardStages(key));
+                }
                 auto ai = m.arch_of.find(identity);
                 if (ai != m.arch_of.end()) {
                     const size_t file = ai->second;
@@ -4131,13 +4404,24 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                        reflection:nil
                                                                             error:nil];
-                        if (pipeline) ++m.cache_stats.pipeline_hits;
+                        if (pipeline) {
+                            ++m.cache_stats.pipeline_hits;
+                            m.TouchArchive(file);
+                        }
                     } else {
                         m.KillArchive(file);
                     }
                 }
             }
-            if (!pipeline) {
+            if (!pipeline && m.pso_async) {
+                pd.binaryArchives = nil;
+                guard_scope.Release(); // the async compile carries its own marker
+                id<MTLRenderPipelineState> ready = nil;
+                const auto r = m.PollPending(m.StartAsync(key, pd, identity, cached), &ready);
+                if (r == Impl::AsyncResult::PutOff) return true;
+                if (r == Impl::AsyncResult::Failed) return false;
+                pipeline = ready;
+            } else if (!pipeline) {
                 pd.binaryArchives = nil;
                 pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
                 if (pipeline && cached) {
@@ -4145,6 +4429,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     if (id<MTLBinaryArchive> writer = m.Archive()) m.AddToArchive(writer, pd, identity);
                 }
             }
+            guard_scope.Release();
             if (!pipeline) {
                 std::cerr << "[macky-core] D3D9 " << (vsh || psh ? "shader" : "FF") << " pipeline failed: "
                           << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
@@ -5124,7 +5409,7 @@ void MetalBackend::Flush() {
         // the rest is written by Shutdown.
         if (impl_->archive_unsaved >= MetalBackend::Impl::kOversize ||
             (impl_->archive_unsaved && std::chrono::steady_clock::now() - impl_->archive_saved_at > std::chrono::seconds(10))) {
-            impl_->SaveArchive();
+            impl_->SaveArchive(/*wait=*/false);
         }
     }
 }
@@ -5200,6 +5485,7 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
     Impl& m = *impl_;
     auto it = m.targets.find(rt_handle);
     if (it == m.targets.end()) return false;
+    m.frame_put_off = false; // a new frame: a pipeline still compiling may be waited for again
     @autoreleasepool {
         m.ResolvePending(rt_handle); // a clear with no draw after it still shows
         m.EndOffscreenEncoder();

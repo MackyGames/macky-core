@@ -177,6 +177,14 @@ struct GpuShaderCacheStats {
     uint32_t prepare_files_written = 0, prepare_files_compacted = 0, prepare_workers = 0;
     double prepare_seconds = 0.0;
     uint32_t list_added = 0; // keys this run appended to pso_user.tsv
+    // Negative cache and crash memory (macky/shader_prep.hpp): translations skipped because they
+    // already failed with this translator; pipelines skipped by a crash / timeout verdict for this
+    // macOS build (prepare step / draws); markers of a crashed earlier run turned into verdicts.
+    uint32_t msl_negative_hits = 0, prepare_negative = 0, pso_negative_skips = 0, crash_recovered = 0;
+    uint32_t prepare_files_pruned = 0; // archive files no list key reached, past the age or size cap
+    // MACKY_PSO_ASYNC=1: pipelines compiled off the render thread, draws put off while one was not
+    // ready (VIvid "put_off"), compiles dropped past the 60 s cap.
+    uint32_t pso_async_compiles = 0, pso_put_off = 0, pso_timeouts = 0;
 };
 
 struct GpuVertexStream {
