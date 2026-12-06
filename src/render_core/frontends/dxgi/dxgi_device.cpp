@@ -65,11 +65,11 @@ AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
     AdapterMemory m;
     if (working_set == 0) return m;
     if (physical == 0 || physical < working_set) physical = working_set;
-    // Decision 2026-12-06 (Esteban): the RAM is split in equal halves between GPU and CPU,
-    // because games like AoM Retold load both. DedicatedVideoMemory = half of the RAM, never past
-    // what Metal lets the GPU keep resident; SharedSystemMemory = what is left of that working
-    // set, so dedicated + shared never pass it. To be checked in the game (texture quality it
-    // picks, memory pressure); MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
+    // PROVISIONAL (2026-12-06), pending the analysis of how AoM Retold uses DedicatedVideoMemory,
+    // QueryVideoMemoryInfo, its quality presets and texture streaming (aomretold-mac): the RAM is
+    // split in equal halves. DedicatedVideoMemory = half of the RAM, never past what Metal lets the
+    // GPU keep resident; SharedSystemMemory = what is left of that working set, so dedicated +
+    // shared never pass it. MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
     uint64_t dedicated = std::min(physical / 2, working_set);
     if (const char* v = std::getenv("MACKY_DXGI_DEDICATED_MB")) {
         const uint64_t mb = std::strtoull(v, nullptr, 10);
