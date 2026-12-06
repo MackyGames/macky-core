@@ -5,6 +5,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
+- [ ] **`GpuDevice`: un solo command buffer abierto por allocator** (`gpu_metal4.mm`, `allocators[kFramesInFlight]`). Dos listas D3D12 grabadas a la vez revientan (assert con la capa de validación, crash en `endComputePass` sin ella); una lista retenida detrás de un Wait sigue abierta. Arreglo propuesto: pool de allocators (toma el primero libre con fence completada, crea si no hay). Después de los lotes 3 y 4, que tocan `gpu_metal4.mm`.
 - [ ] **Probar el reparto de memoria en mitades (decisión 2026-12-06):** DXGI reporta DedicatedVideoMemory = RAM/2 (tope: working set) y SharedSystemMemory = el resto del working set, porque AoM carga GPU y CPU. En la primera corrida real de AoM: calidad de texturas que elige, presión de memoria, `phys_footprint`, y comparar con `MACKY_DXGI_DEDICATED_MB` (p. ej. 2730 y el working set completo).
 ### De VIvid y MetalHorizon (2026-12-06; ver [docs/vivid-estudio.md](docs/vivid-estudio.md) y [docs/metalhorizon-estudio.md](docs/metalhorizon-estudio.md))
 - [ ] **Integridad del `.exe` propio en `win32_vfs`:** posición de lectura por handle, `GetMappedFileName` y lecturas repetidas del mismo archivo (MetalHorizon: sin eso el juego se cierra solo).
@@ -71,6 +72,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-06: **D3D12 lote 5, colas y queries:** Wait diferido sin bloquear al invitado (`D3D12QueueHub`), fences con varios eventos, timestamps con el QPC del invitado, oclusión, estadísticas en cero con log. Prueba `test_d3d12_queues` con watchdog.
 - [x] 2026-12-06: **D3D12 para AoM, esqueleto y lote 1 (createDevice no aborta):** tipos Output/Heap/QueryHeap/CommandSignature; CheckFeatureSupport de OPTIONS, OPTIONS1-5, OPTIONS7, ARCHITECTURE1, FORMAT_SUPPORT/INFO y GPU_VA (ResourceBindingTier 3, WaveOps e Int64 con MSC, ray tracing 0); DXGIGetDebugInterface; CommandSignature y QueryHeap guardan su descripción; `MACKY_DXGI_VENDOR` solo diagnóstico. Prueba `TestAomCreateDevice` sin pendientes. Riesgo: sin MSC, SHADER_MODEL 5.1 y AoM aborta: hay que empaquetar `libmetalirconverter`.
 - [x] 2026-12-06: **D3D12: ligado de la root signature en formato MSC:** top-level argument buffer en buffer(2) con versionado por draw, heaps CBV_SRV_UAV/SAMPLER de `IRDescriptorTableEntry` (24 B) en MTLBuffer, tablas sin límite, vistas CBV/SRV/UAV/Sampler y CopyDescriptors. Prueba con DXIL propio (fixture en `tests/fixtures/d3d12_root_binding/`). Falta: compute (lote 4), vistas tipadas y subrecursos, CopyTextureRegion (lote 3). Sin corrida real de AoM.
 - [x] 2026-12-06: **Presentación sin bloquear el hilo del juego (D3D9 y DXGI):** el drawable se pide en una cola de fondo (como DXMT), ventana oculta salta el cuadro, intervalo inmediato apaga vsync y 2-4 usan presentAfterMinimumDuration. Banco: us_present −24 %, drawable lento −29 %, ventana oculta 279 → 9,7 ms/cuadro. `sims2-mac` presenta por callback de CPU: no le llega hasta que pase la capa de SDL.
