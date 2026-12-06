@@ -498,10 +498,10 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME shader_aot COMMAND test_shader_aot)
 
     # macky::prep (shader_prep.hpp): runner, manifest, negative cache, crash memory, D3D9 and DXIL paths.
-    add_executable(test_shader_prep tests/test_shader_prep.cpp)
-    target_link_libraries(test_shader_prep PRIVATE macky_core)
-    target_compile_options(test_shader_prep PRIVATE -UNDEBUG)
-    add_test(NAME shader_prep COMMAND test_shader_prep)
+    add_executable(test_macky_prep tests/test_shader_prep.cpp)
+    target_link_libraries(test_macky_prep PRIVATE macky_core)
+    target_compile_options(test_macky_prep PRIVATE -UNDEBUG)
+    add_test(NAME macky_prep COMMAND test_macky_prep)
 
     add_executable(test_dinput8
         tests/test_dinput8.cpp
