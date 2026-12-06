@@ -736,16 +736,16 @@ int main() {
             assert(m.dedicated_video >= 512 * MiB && m.shared_system > 0);
             assert(m.dedicated_video + m.shared_system <= c.ws);
             assert(m.dedicated_video + m.shared_system + 64 * MiB >= c.ws);
-            assert(m.shared_system <= c.ram / 2);
+            assert(m.dedicated_video <= c.ram / 2);
             assert((m.dedicated_video & 0xFFFFFFFFull) != 0 && (m.shared_system & 0xFFFFFFFFull) != 0);
             std::printf("[test_gpu_metal4] dxgi memory: RAM %3llu GiB, working set %6.2f GiB -> dedicated %6.2f GiB, shared %6.2f GiB\n",
                         static_cast<unsigned long long>(c.ram / GiB), double(c.ws) / GiB, double(m.dedicated_video) / GiB,
                         double(m.shared_system) / GiB);
         }
         const AdapterMemory m16 = SplitAdapterMemory(10923 * MiB, 16 * GiB);
-        assert(m16.shared_system == 8 * GiB - 32 * MiB && m16.dedicated_video == 10923 * MiB - 8 * GiB);
-        const AdapterMemory tiny = SplitAdapterMemory(1 * GiB, 4 * GiB);   // floor: 512 MiB dedicated
-        assert(tiny.dedicated_video == 512 * MiB && tiny.shared_system == 512 * MiB);
+        assert(m16.dedicated_video == 8 * GiB - 32 * MiB && m16.shared_system == 10923 * MiB - 8 * GiB);
+        const AdapterMemory tiny = SplitAdapterMemory(1 * GiB, 4 * GiB);   // half the RAM passes the working set: all of it dedicated
+        assert(tiny.dedicated_video == 1 * GiB && tiny.shared_system == 0);
         const AdapterMemory none = SplitAdapterMemory(0, 16 * GiB);
         assert(none.dedicated_video == 0 && none.shared_system == 0);
         // The adapter of this Mac follows the same split.

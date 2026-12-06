@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <sys/sysctl.h>
@@ -64,15 +65,19 @@ AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
     AdapterMemory m;
     if (working_set == 0) return m;
     if (physical == 0 || physical < working_set) physical = working_set;
-    // Windows (WDDM) lets an integrated GPU share half of the RAM; Wine reports the same
-    // (wined3d/directx.c:900-905, TotalPhys / 2).
-    uint64_t shared = physical / 2;
-    // The rest of what Metal lets the GPU keep resident plays the BIOS carve-out (UMA frame
-    // buffer) of an iGPU: DedicatedVideoMemory. At least DXVK's 512 MiB, taken from the shared
-    // part, so the sum never passes the working set.
+    // Decision 2026-12-06 (Esteban): the RAM is split in equal halves between GPU and CPU,
+    // because games like AoM Retold load both. DedicatedVideoMemory = half of the RAM, never past
+    // what Metal lets the GPU keep resident; SharedSystemMemory = what is left of that working
+    // set, so dedicated + shared never pass it. To be checked in the game (texture quality it
+    // picks, memory pressure); MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
+    uint64_t dedicated = std::min(physical / 2, working_set);
+    if (const char* v = std::getenv("MACKY_DXGI_DEDICATED_MB")) {
+        const uint64_t mb = std::strtoull(v, nullptr, 10);
+        if (mb) dedicated = std::min(mb * kMiB, working_set);
+    }
     if (working_set <= kCarveOutFloor) return {working_set, 0, 0};
-    if (shared > working_set - kCarveOutFloor) shared = working_set - kCarveOutFloor;
-    uint64_t dedicated = working_set - shared;
+    dedicated = std::max(dedicated, kCarveOutFloor);
+    uint64_t shared = working_set - dedicated;
     dedicated &= ~(kMiB - 1);
     shared &= ~(kMiB - 1);
     if (dedicated && !(dedicated & 0xFFFFFFFFull)) dedicated -= kNotPow2;
