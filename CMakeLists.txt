@@ -647,6 +647,8 @@ if(MACKY_BUILD_TESTS)
     )
 
     target_compile_options(test_x64_d3d12_bridge PRIVATE -UNDEBUG)
+    target_compile_definitions(test_x64_d3d12_bridge PRIVATE
+        MACKY_D3D12_ROOT_BINDING_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_root_binding")
 
     add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
 

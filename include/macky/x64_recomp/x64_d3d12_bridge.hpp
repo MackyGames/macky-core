@@ -67,6 +67,8 @@ public:
     virtual size_t LiveObjects() const = 0;
     // Reference count of a bridged object (0 if va is not one).
     virtual uint32_t RefCount(uint64_t va) const = 0;
+    // Draws and dispatches the live devices dropped so far (D3D12DropCounter totals).
+    virtual uint64_t DroppedDraws() const = 0;
 };
 
 // Registers the exports above on `ex` and returns the bridge (kept alive by the handlers too).
