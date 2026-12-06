@@ -26,6 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace macky {
 
 namespace {
@@ -1546,8 +1549,37 @@ Impl Bridge::DeviceImpl() {
         o->fence_flags = static_cast<uint32_t>(e.Arg(2));
         return Out(o, e.Arg(3), e.Arg(4));
     };
+    // Every serialized root signature the game creates is kept in <shader cache>/rts0/<hash>.rts0
+    // (FNV-1a 64 of the blob, written once, atomically). AoM Retold builds one global bindless
+    // root signature in code (createRootSignature -> D3D12SerializeRootSignature) and its 2 542
+    // bindless shaders carry no RTS0, so the prepare step (PrepareDxil) needs this blob from a
+    // first run. It describes bindings only (no game data) and stays on the user's Mac.
+    // MACKY_D3D12_RTS0_DIR writes them to another folder instead; MACKY_D3D12_RTS0_DIR=0 turns it off.
+    auto SaveRootSignatureBlob = [this](const std::vector<uint8_t>& b) {
+        static const char* env = std::getenv("MACKY_D3D12_RTS0_DIR");
+        if (env && std::strcmp(env, "0") == 0) return;
+        const std::string dir = env && *env ? std::string(env) : (cfg_.shader_cache_dir.empty() ? std::string() : cfg_.shader_cache_dir + "/rts0");
+        if (dir.empty() || b.empty()) return;
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t c : b) { h ^= c; h *= 1099511628211ull; }
+        char name[40];
+        std::snprintf(name, sizeof(name), "%016llx.rts0", static_cast<unsigned long long>(h));
+        const std::string path = dir + "/" + name;
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0) return;
+        ::mkdir(dir.c_str(), 0755);
+        const std::string tmp = path + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+            const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+            if (std::fclose(f) == 0 && ok && ::rename(tmp.c_str(), path.c_str()) == 0) {
+                std::fprintf(stderr, "[x64 d3d12] CreateRootSignature: saved %s (%zu bytes)\n", path.c_str(), b.size());
+                return;
+            }
+            ::unlink(tmp.c_str());
+        }
+    };
     // CreateRootSignature(nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature)
-    m["CreateRootSignature"] = [this](X64HybridExecutor& e) -> uint64_t {
+    m["CreateRootSignature"] = [this, SaveRootSignatureBlob](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         const uint64_t len = e.Arg(3);
         if (!d || !e.Arg(2) || len == 0 || len > (64u << 20)) return kInvalidArg;
@@ -1565,6 +1597,7 @@ Impl Bridge::DeviceImpl() {
         if (!o) return kOutOfMemory;
         o->root_sig_obj = std::move(obj);
         o->root_sig = std::move(rs);
+        SaveRootSignatureBlob(blob);
         o->root_sig_blob = std::move(blob);
         return Out(o, e.Arg(4), e.Arg(5));
     };

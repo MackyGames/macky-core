@@ -1670,7 +1670,28 @@ void TestResourcesBridge() {
 
 } // namespace
 
+// Root signatures the game creates are kept as <dir>/<fnv64>.rts0 (AoM's global bindless root
+// signature feeds PrepareDxil on the next launch). Count them, and check one is a parseable RTS0.
+size_t CountRts0(const std::string& dir, std::string* first) {
+    size_t n = 0;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (dirent* e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name.size() > 5 && name.compare(name.size() - 5, 5, ".rts0") == 0) {
+                if (first && first->empty()) *first = dir + "/" + name;
+                ++n;
+            }
+        }
+        closedir(d);
+    }
+    return n;
+}
+
 int main() {
+    char rts0_tmpl[] = "/tmp/macky_rts0_XXXXXX";
+    const std::string rts0_dir = mkdtemp(rts0_tmpl) ? std::string(rts0_tmpl) : std::string();
+    assert(!rts0_dir.empty());
+    setenv("MACKY_D3D12_RTS0_DIR", rts0_dir.c_str(), 1);
     TestRootSignatureFormat();
     TestMetalShaderConverter();
     TestBridge();
@@ -1679,6 +1700,22 @@ int main() {
     TestDxgiSurface();
     TestAomKmtSequence();
     TestResourcesBridge();
+    {
+        std::string first;
+        const size_t n = CountRts0(rts0_dir, &first);
+        assert(n >= 1);
+        std::ifstream f(first, std::ios::binary);
+        const std::vector<uint8_t> blob((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        macky::d3d12::RootSignatureDesc rs;
+        std::string err;
+        assert(macky::d3d12::ParseRootSignature(blob.data(), blob.size(), rs, err));
+        std::cout << "[x64_d3d12_bridge] root signatures kept for the prepare step: " << n << " .rts0 file(s)" << std::endl;
+        if (DIR* d = opendir(rts0_dir.c_str())) {
+            while (dirent* e = readdir(d)) if (e->d_name[0] != '.') unlink((rts0_dir + "/" + e->d_name).c_str());
+            closedir(d);
+        }
+        rmdir(rts0_dir.c_str());
+    }
     std::cout << "[x64_d3d12_bridge] all tests passed" << std::endl;
     return 0;
 }
