@@ -576,6 +576,50 @@ void TestBridge() {
     const uint64_t bad_cso = g.R64(pso_out);
     assert(bad_cso != 0);
 
+    // ---- batch 5: queue Wait for a value nobody signaled yet, timestamps and clock calibration ----
+    {
+        constexpr int FenceSignal = 10, QueueWait = 15, QueueFrequency = 16, QueueCalibration = 17;
+        constexpr int EndQuery = 53, ResolveQueryData = 54;
+        const uint64_t wf = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+        const uint64_t wf2 = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+        assert(g.Hr(list, slot::Reset, {alloc, 0}) == S_OK);
+        g.Com(list, slot::CopyBufferRegion, {readback, 0, upload, 0, 256});
+        assert(g.Hr(list, slot::Close) == S_OK);
+        assert(g.Hr(queue, QueueWait, {wf, 100}) == S_OK);          // value 100: only the CPU will signal it
+        g.Com(queue, slot::ExecuteCommandLists, {1, g.Put(&list, 8)});
+        assert(g.Hr(queue, slot::QueueSignal, {wf2, 1}) == S_OK);
+        assert(g.Com(wf2, slot::GetCompletedValue) == 0);          // held behind the Wait
+        assert(g.Hr(wf, FenceSignal, {100}) == S_OK);                // the CPU signal releases the queue
+        assert(g.Hr(wf2, slot::SetEventOnCompletion, {1, 0}) == S_OK && g.Com(wf2, slot::GetCompletedValue) == 1);
+        for (const auto& kv : br.PendingCalls()) assert(kv.first.find("CommandQueue::Wait") == std::string::npos);
+
+        const uint64_t f64 = g.Alloc(8), gp = g.Alloc(8), cp = g.Alloc(8), qpc = g.Alloc(8);
+        assert(g.Hr(queue, QueueFrequency, {f64}) == S_OK && g.R64(f64) == 10000000ull);
+        g.Export("kernel32.dll", "QueryPerformanceCounter", {qpc});
+        const uint64_t q1 = g.R64(qpc);
+        assert(g.Hr(queue, QueueCalibration, {gp, cp}) == S_OK);
+        g.Export("kernel32.dll", "QueryPerformanceCounter", {qpc});
+        assert(g.R64(gp) == g.R64(cp) && g.R64(cp) > q1 && g.R64(cp) < g.R64(qpc));   // the guest's own clock
+
+        const uint32_t ts_desc[3] = {1, 2, 0};   // TIMESTAMP, 2 queries
+        const uint64_t qh = g.Create(dev, slot::CreateQueryHeap, {g.Put(ts_desc, 12)}, IID_ID3D12QueryHeap);
+        assert(g.Hr(list, slot::Reset, {alloc, 0}) == S_OK);
+        g.Com(list, EndQuery, {qh, 2, 0});
+        g.Com(list, EndQuery, {qh, 2, 1});
+        g.Com(list, ResolveQueryData, {qh, 2, 0, 2, readback, 0});
+        assert(g.Hr(list, slot::Close) == S_OK);
+        g.Com(queue, slot::ExecuteCommandLists, {1, g.Put(&list, 8)});
+        assert(g.Hr(queue, slot::QueueSignal, {wf2, 2}) == S_OK);
+        assert(g.Hr(wf2, slot::SetEventOnCompletion, {2, 0}) == S_OK);
+        assert(g.Hr(readback, slot::Map, {0, 0, out}) == S_OK);
+        uint64_t t[2];
+        g.ex.ReadMem(g.R64(out), t, sizeof(t));
+        assert(t[0] > g.R64(cp) && t[1] > t[0]);                   // increasing, after the calibration
+        g.Release(qh);
+        g.Release(wf2);
+        g.Release(wf);
+    }
+
     // ---- teardown: every reference released, every object gone ----
     for (uint64_t o : {bad_cso, bad_pso, blob, blob11, root_sig, sc, tex, depth, rtv_heap, dsv_heap, upload, readback, fence, list, alloc,
                        queue, cq, xq, adapter, factory})

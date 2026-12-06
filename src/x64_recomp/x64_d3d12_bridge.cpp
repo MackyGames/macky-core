@@ -240,6 +240,7 @@ struct Obj {
     // ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature: the guest descriptions as read
     // (D3D12_HEAP_DESC, D3D12_QUERY_HEAP_DESC; command signature: ByteStride + argument descs).
     std::vector<uint8_t> desc_bytes;
+    std::unique_ptr<D3D12QueryHeap> qheap;   // ID3D12QueryHeap: timestamps and visibility slots
     std::vector<uint8_t> arg_descs;
     uint64_t root_sig_of = 0;   // command signature: the root signature it was created against
     // IDXGIOutput: index in the adapter's output list.
@@ -1434,6 +1435,8 @@ Impl Bridge::DeviceImpl() {
         Obj* o = New(Kind::QueryHeap, d->va);
         if (!o) return kOutOfMemory;
         o->desc_bytes.assign(reinterpret_cast<const uint8_t*>(qd), reinterpret_cast<const uint8_t*>(qd) + sizeof(qd));
+        o->qheap = d->dev->CreateQueryHeap(qd[0], qd[1]);
+        if (!o->qheap) return kInvalidArg;
         return Out(o, e.Arg(2), e.Arg(3));
     };
     // CreateCommandSignature(pDesc {ByteStride, NumArgumentDescs, pArgumentDescs, NodeMask},
@@ -2083,15 +2086,34 @@ Impl Bridge::QueueImpl() {
         if (!FireFenceEvents()) return ~0ull;
         return hr;
     };
-    // Wait(pFence, Value): one Metal queue executes every D3D12 queue in submission order, so a
-    // value already signaled or queued by an earlier submission is satisfied. Waiting for a value
-    // only the CPU will signal later cannot be expressed yet.
+    // Wait(pFence, Value): deferred like D3D12 and vkd3d-proton's submission thread. A value already
+    // signaled or queued is ordered by the single Metal queue; a value another queue or the CPU
+    // signals later holds this queue's next work inside the core until that Signal arrives. The
+    // guest thread never blocks (see D3D12QueueHub).
     m["Wait"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* q = Get(e.Arg(0), Kind::Queue);
         Obj* f = Get(e.Arg(1), Kind::Fence);
-        if (!f) return kInvalidArg;
-        if (f->fence->GetCompletedValue() >= e.Arg(2)) return kOk;
-        if (f->fence->WaitForValue(e.Arg(2)) == dxgi::S_OK) { RefreshReadbacks(); return kOk; }
-        return Pending("ID3D12CommandQueue::Wait por un valor que aún no tiene señal encolada");
+        if (!q || !f) return kInvalidArg;
+        const auto hr = static_cast<uint32_t>(q->queue->Wait(f->fence.get(), e.Arg(2)));
+        if (!FireFenceEvents()) return ~0ull;
+        return hr;
+    };
+    m["GetTimestampFrequency"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* q = Get(e.Arg(0), Kind::Queue);
+        uint64_t hz = 0;
+        if (!q || !e.Arg(1)) return kInvalidArg;
+        const auto hr = static_cast<uint32_t>(q->queue->GetTimestampFrequency(&hz));
+        W64(e.Arg(1), hz);
+        return hr;
+    };
+    m["GetClockCalibration"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* q = Get(e.Arg(0), Kind::Queue);
+        uint64_t gpu = 0, cpu = 0;
+        if (!q || !e.Arg(1) || !e.Arg(2)) return kInvalidArg;
+        const auto hr = static_cast<uint32_t>(q->queue->GetClockCalibration(&gpu, &cpu));
+        W64(e.Arg(1), gpu);
+        W64(e.Arg(2), cpu);
+        return hr;
     };
     m["GetDesc"] = [this](X64HybridExecutor& e) -> uint64_t {   // UDT return
         const uint64_t ret = e.Arg(1);
@@ -2358,6 +2380,29 @@ Impl Bridge::ListImpl() {
         if (l && dst && src) l->CopyBufferRegion(dst, e.Arg(2), src, e.Arg(4), e.Arg(5));
         return 0;
     };
+    // BeginQuery / EndQuery(pQueryHeap, Type, Index); ResolveQueryData(pQueryHeap, Type, StartIndex,
+    // NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset). SetPredication has no effect
+    // (the predicated work always runs, which is what an occlusion result of "visible" asks for).
+    m["BeginQuery"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        Obj* h = Get(e.Arg(1), Kind::QueryHeap);
+        if (auto* l = L(e)) if (h && h->qheap) l->BeginQuery(h->qheap.get(), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    m["EndQuery"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        Obj* h = Get(e.Arg(1), Kind::QueryHeap);
+        if (auto* l = L(e)) if (h && h->qheap) l->EndQuery(h->qheap.get(), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    m["ResolveQueryData"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        Obj* h = Get(e.Arg(1), Kind::QueryHeap);
+        D3D12Resource* dst = HostResource(e.Arg(5));
+        if (auto* l = L(e))
+            if (h && h->qheap && dst)
+                l->ResolveQueryData(h->qheap.get(), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)),
+                                    static_cast<uint32_t>(e.Arg(4)), dst, e.Arg(6));
+        return 0;
+    };
+    m["SetPredication"] = [](X64HybridExecutor&) -> uint64_t { return 0; };
     m["IASetPrimitiveTopology"] = [L](X64HybridExecutor& e) -> uint64_t {
         if (auto* l = L(e)) l->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(e.Arg(1)));
         return 0;
@@ -2612,6 +2657,8 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
     Obj* o = New(Kind::Device);
     if (!o) return kOutOfMemory;
     o->dev = std::move(dev);
+    // Timestamps and GetClockCalibration read the guest's QueryPerformanceCounter timeline (10 MHz).
+    o->dev->Clock().now = [this] { return ex_.VirtualMicros() * 10; };
     const uint64_t hr = Out(o, riid, ppv);
     if (hr == kOk) live_device_ = o->va;
     // "Preparando el juego": every pipeline the game ever built is rebuilt before its first frame,

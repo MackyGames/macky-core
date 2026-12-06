@@ -579,6 +579,12 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
 
+    add_executable(test_d3d12_queues tests/test_d3d12_queues.cpp)
+    target_link_libraries(test_d3d12_queues PRIVATE macky_core)
+    target_compile_options(test_d3d12_queues PRIVATE -UNDEBUG)
+    add_test(NAME d3d12_queues COMMAND test_d3d12_queues)
+    set_tests_properties(d3d12_queues PROPERTIES TIMEOUT 60)
+
     # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
     # Compile guard tests: a small metallib stands in for converted shaders (no game files).
     set(D3D12_GUARD_TEST_AIR "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.air")

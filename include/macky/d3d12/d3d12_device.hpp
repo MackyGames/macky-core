@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -33,6 +34,54 @@ namespace macky::d3d12 {
 
 class D3D12Device;
 class D3D12GraphicsCommandList;
+class D3D12CommandQueue;
+class D3D12Fence;
+
+// ---- Timestamps ---------------------------------------------------------------------------
+// TIMESTAMP queries and GetClockCalibration read the CPU clock (as MetalHorizon's tsshim does):
+// no GPU-side counter is exposed, so a value is taken when the query is recorded. Strictly
+// increasing; `frequency` is what GetTimestampFrequency returns. The default clock is
+// steady_clock in 10 MHz ticks; a host that has its own timeline (the x64 bridge: the guest's
+// QueryPerformanceCounter) replaces `now`.
+struct D3D12TimestampClock {
+    std::function<uint64_t()> now;
+    uint64_t frequency = 10000000;
+    uint64_t Now();
+
+private:
+    uint64_t last_ = 0;
+};
+
+// ---- Query heap ---------------------------------------------------------------------------
+// D3D12_QUERY_HEAP_TYPE: 0 OCCLUSION, 1 TIMESTAMP, 2 PIPELINE_STATISTICS, 3 SO_STATISTICS.
+class D3D12QueryHeap {
+public:
+    uint32_t Type() const { return type_; }
+    uint32_t Count() const { return count_; }
+
+private:
+    friend class D3D12Device;
+    friend class D3D12GraphicsCommandList;
+    D3D12QueryHeap(uint32_t type, uint32_t count, uint32_t occlusion_base)
+        : type_(type), count_(count), occlusion_base_(occlusion_base), values_(count, 0) {}
+    uint32_t type_, count_;
+    uint32_t occlusion_base_;           // first visibility slot of an OCCLUSION heap
+    std::vector<uint64_t> values_;      // TIMESTAMP: the clock value of the last EndQuery
+};
+
+// ---- Queue scheduling ---------------------------------------------------------------------
+// Every D3D12 queue submits to the device's single Metal queue, so submission order is the only
+// order there is. A queue whose Wait names a value no one has signaled yet (another queue's
+// Signal not executed yet, or the CPU's) holds back what follows it: its operations wait in the
+// queue and are released, in order, by the fence signal that reaches the value. Nothing blocks
+// the calling thread (vkd3d-proton does the same with a submission thread; here the single
+// guest thread pumps the queues). The hub is shared by the queues and fences of one device.
+struct D3D12QueueHub {
+    std::vector<D3D12CommandQueue*> queues;
+    bool pumping = false;
+    void Pump();                          // drains every queue until none makes progress
+    void ForgetFence(D3D12Fence* fence);  // a fence is going away: queued ops that name it are dropped
+};
 
 // ---- Dropped work -------------------------------------------------------------------------
 // Draws and dispatches the slice cannot run are dropped and counted per reason (VIvid does the
@@ -191,8 +240,9 @@ public:
     D3D12Fence(const D3D12Fence&) = delete;
     D3D12Fence& operator=(const D3D12Fence&) = delete;
 
+    ~D3D12Fence();
     uint64_t GetCompletedValue();
-    HRESULT SignalFromCpu(uint64_t value);   // ID3D12Fence::Signal
+    HRESULT SignalFromCpu(uint64_t value);   // ID3D12Fence::Signal (also releases queues waiting on it)
     // Blocks until GetCompletedValue() >= value. E_FAIL if no pending signal can reach it
     // (would deadlock on Windows too). Also delivers readbacks of the waited submissions.
     HRESULT WaitForValue(uint64_t value);
@@ -200,10 +250,14 @@ public:
 private:
     friend class D3D12Device;
     friend class D3D12CommandQueue;
-    D3D12Fence(gpu::GpuDevice& device, uint64_t initial);
+    D3D12Fence(gpu::GpuDevice& device, uint64_t initial, std::shared_ptr<D3D12QueueHub> hub);
     void QueueSignal(uint64_t value, gpu::GpuTimeline t);
     void Update();
+    // A queue Wait for `value` is satisfied: completed, or signaled by a submission already on
+    // the Metal queue (everything after it executes later).
+    bool Reaches(uint64_t value);
 
+    std::shared_ptr<D3D12QueueHub> hub_;
     gpu::GpuDevice& device_;
     uint64_t value_ = 0;
     std::deque<std::pair<uint64_t, gpu::GpuTimeline>> pending_;   // in submission order
@@ -354,6 +408,14 @@ public:
     // carries this list completes; `dst` must stay valid until a fence wait on it returns.
     void ReadbackTextureForTest(D3D12Resource* texture, void* dst, size_t dst_pitch);
 
+    // Queries. TIMESTAMP (EndQuery) takes the device's timestamp clock when recorded; OCCLUSION and
+    // BINARY_OCCLUSION count with the core's visibility results; PIPELINE_STATISTICS and
+    // SO_STATISTICS resolve to zeros. ResolveQueryData copies into `dst` in list order.
+    void BeginQuery(D3D12QueryHeap* heap, uint32_t type, uint32_t index);
+    void EndQuery(D3D12QueryHeap* heap, uint32_t type, uint32_t index);
+    void ResolveQueryData(D3D12QueryHeap* heap, uint32_t type, uint32_t start, uint32_t count, D3D12Resource* dst,
+                          uint64_t dst_offset);
+
     D3D12_COMMAND_LIST_TYPE GetType() const { return type_; }
 
     // Diagnostics (tests).
@@ -417,6 +479,9 @@ private:
     D3D12DropCounter* drops_ = nullptr;   // the device's
     State state_ = State::kClosed;
     gpu::GpuCommandList* list_ = nullptr;
+    D3D12TimestampClock* clock_ = nullptr;      // the device's
+    std::vector<gpu::GpuBuffer*> staging_;      // query-resolve sources: handed to the queue on Execute
+    bool occlusion_active_ = false;
     D3D12CommandAllocator* allocator_ = nullptr;
 
     std::vector<PendingBarrier> barriers_;
@@ -468,13 +533,35 @@ public:
     // (or were already executed without a Reset) are skipped and reported on stderr.
     void ExecuteCommandLists(uint32_t count, D3D12GraphicsCommandList* const* lists);
     HRESULT Signal(D3D12Fence* fence, uint64_t value);
+    // ID3D12CommandQueue::Wait: what is executed or signaled on this queue afterwards waits until
+    // `fence` reaches `value` (see D3D12QueueHub). Never blocks the caller.
+    HRESULT Wait(D3D12Fence* fence, uint64_t value);
+    HRESULT GetTimestampFrequency(uint64_t* frequency);
+    HRESULT GetClockCalibration(uint64_t* gpu_timestamp, uint64_t* cpu_timestamp);
     const D3D12_COMMAND_QUEUE_DESC& GetDesc() const { return desc_; }
     gpu::GpuTimeline LastSubmitted() const { return last_submitted_; }
+    // Operations held back by a Wait that is not satisfied yet (diagnostics, tests).
+    size_t HeldOperations() const { return ops_.size(); }
+    ~D3D12CommandQueue();
 
 private:
     friend class D3D12Device;
-    D3D12CommandQueue(gpu::GpuDevice& device, const D3D12_COMMAND_QUEUE_DESC& desc, D3D12DropCounter* drops)
-        : device_(device), desc_(desc), drops_(drops) {}
+    friend struct D3D12QueueHub;
+    struct Op {
+        enum Kind : uint8_t { kExecute, kSignal, kWait } kind;
+        gpu::GpuCommandList* list = nullptr;
+        std::vector<gpu::GpuBuffer*> staging;
+        D3D12Fence* fence = nullptr;
+        uint64_t value = 0;
+    };
+    D3D12CommandQueue(gpu::GpuDevice& device, const D3D12_COMMAND_QUEUE_DESC& desc, D3D12DropCounter* drops,
+                      std::shared_ptr<D3D12QueueHub> hub, D3D12TimestampClock* clock)
+        : hub_(std::move(hub)), clock_(clock), device_(device), desc_(desc), drops_(drops) {}
+    bool Drain();   // runs operations until one waits; true if any ran
+    std::shared_ptr<D3D12QueueHub> hub_;
+    D3D12TimestampClock* clock_ = nullptr;
+    std::deque<Op> ops_;
+    bool waited_logged_ = false;
     gpu::GpuDevice& device_;
     D3D12_COMMAND_QUEUE_DESC desc_{};
     D3D12DropCounter* drops_ = nullptr;
@@ -536,6 +623,9 @@ public:
     void CreateDepthStencilView(D3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
                                 D3D12_CPU_DESCRIPTOR_HANDLE dest);
     std::unique_ptr<D3D12Fence> CreateFence(uint64_t initial_value, uint32_t flags);
+    // type: D3D12_QUERY_HEAP_TYPE (0..3); nullptr for an unknown type or count 0.
+    std::unique_ptr<D3D12QueryHeap> CreateQueryHeap(uint32_t type, uint32_t count);
+    D3D12TimestampClock& Clock() { return clock_; }
     // Compiles VS/PS from MSL with gpu::GpuCompiler and builds the gpu::GpuPipeline.
     // nullptr on compile error or on state this slice cannot express (logged).
     std::unique_ptr<D3D12PipelineState> CreateGraphicsPipelineStateFromMsl(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
@@ -556,10 +646,14 @@ public:
     std::unique_ptr<D3D12Resource> WrapSwapChainBackBuffer(dxgi::DxgiSwapChain& swap_chain, uint32_t index);
 
 private:
-    explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu) : gpu_(std::move(gpu)) {}
+    explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu)
+        : gpu_(std::move(gpu)), hub_(std::make_shared<D3D12QueueHub>()) {}
     void Pending(const std::string& what);   // logged once per text
     std::unique_ptr<gpu::GpuDevice> gpu_;
     D3D12DropCounter drops_;
+    std::shared_ptr<D3D12QueueHub> hub_;
+    D3D12TimestampClock clock_;
+    uint32_t next_occlusion_slot_ = 0;
     std::map<std::string, uint64_t> pending_;
 };
 
