@@ -116,6 +116,7 @@ add_library(macky_core STATIC
     src/x86_recomp/x86_shims_time.cpp
     src/x86_recomp/x86_shims_winmm_mmio.cpp
     src/x86_recomp/x86_shims_crt_printf.cpp
+    src/x86_recomp/x86_shims_locale.cpp
     src/x86_recomp/x86_shims_dxdiag.cpp
     src/x86_recomp/x86_shims_ui_system.cpp
     src/x86_recomp/x86_guest_modules.cpp
@@ -338,7 +339,7 @@ target_sources(macky_core PRIVATE
     src/boot_screen/boot_screen.mm
 )
 set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation")
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" icucore)
 
 if(MACKY_BUILD_TOOLS)
     # CLI de depuración: bar list|extract, dxbc info, dbpf list.
@@ -731,6 +732,21 @@ if(MACKY_BUILD_TESTS)
     target_include_directories(test_x86_shims_ui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(test_x86_shims_ui PRIVATE -UNDEBUG)
     add_test(NAME x86_shims_ui COMMAND test_x86_shims_ui)
+
+    # ---- shims-l1 ----
+    # NLS shims of the 32-bit guest (locale info, collation, code pages, date/time formats).
+    add_executable(test_x86_shims_locale
+        tests/test_x86_shims_locale.cpp
+    )
+
+    target_link_libraries(test_x86_shims_locale
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x86_shims_locale PRIVATE -UNDEBUG)
+
+    add_test(NAME x86_shims_locale COMMAND test_x86_shims_locale)
 
     foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge test_x86_guest_modules)
         target_compile_options(${macky_test} PRIVATE -UNDEBUG)
