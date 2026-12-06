@@ -9,8 +9,23 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **Integridad del `.exe` propio en `win32_vfs`:** posición de lectura por handle, `GetMappedFileName` y lecturas repetidas del mismo archivo (MetalHorizon: sin eso el juego se cierra solo).
 - [ ] **Medir el respaldo de traducción en estado estable:** traducciones por segundo y cola larga de cuadros en `docs/medicion.md` y `tools/macky` (el tirón de la protección viene de código reescrito en ejecución, no solo de Rosetta).
 - [ ] **Clave de caché de shaders con la identidad del conversor** (ruta, tamaño, mtime de `libmetalirconverter`) y poda de carpetas viejas (conservar las 3 últimas, nunca una usada en la última hora).
-- [ ] **Memoria de cierres del compilador de Metal:** recordar por (DXIL de la etapa, `kern.osversion`) las pipelines que lo tumban, rechazarlas al instante y no gastar el presupuesto del cuadro.
-- [ ] **Identificador de bundle por arquitectura y juego** en los CMake de los `.app` (uno compartido vacía la caché de Metal) y `recommendedMaxWorkingSetSize` en la línea de arranque de GPU.
+### Gráficos y shaders de VIvid, leído en el código (2026-12-06; detalle y archivo:línea en [docs/vivid-estudio.md §8](docs/vivid-estudio.md))
+- [ ] **D3D12 (AoM): "Preparando el juego"**: lista de pipelines con clave D3D12 (DXIL de cada etapa + root signature + estado), paso de preparación e índice `.keys`; hoy `gpu_metal4.mm:644` recorre todos los archives y el pipeline se compila en el primer draw (`d3d12_device.cpp:256`).
+- [ ] **D3D12: formatos BC4–BC7 (+ sRGB), RG11B10, RGB9E5 y enteros** en `gpu_types.hpp`/`gpu_metal4.mm`, con prueba de BC6H con y sin signo (DXGI 95 = `BC6H_RGBUfloat`; VIvid lo tuvo al revés).
+- [ ] **D3D12: errores de GPU visibles**: `MTL4CommitOptions` con `addFeedbackHandler` en `GpuDevice::Submit` (`gpu_metal4.mm:1416`), como ya hace `metal_backend.mm:1131`.
+- [ ] **D3D12: Metal Shader Converter**: un `IRCompiler` por hilo y mutex en las cachés (`dxil_translator_msc.cpp:145, 283`; hoy no falla porque se compila en un solo hilo, debe ir junto con compilar en segundo plano); flags `SamplerLODBias` y `TextureMinLODClamp` en la clave (`kCacheFormat` 2); texto de `IRErrorGetPayload` en el motivo de rechazo.
+- [ ] **D3D12: `Map` sin copias**: hoy UPLOAD y READBACK se copian enteros en cada envío y espera (`x64_d3d12_bridge.cpp:1340-1356`, `:1508-1531`); `newBufferWithBytesNoCopy` alineado a 16 KiB, si la dirección del invitado coincide con la del host (por comprobar).
+- [ ] **D3D12: resumen de lo no implementado**: un aviso por motivo y una línea periódica con `PendingCalls()` y draws descartados (hoy `d3d12_device.cpp:694` imprime uno por draw).
+- [ ] **D3D12: VRAM que reporta DXGI** en Macs de 16 GB (hoy todo `recommendedMaxWorkingSetSize` como dedicada y compartida, `dxgi_device.cpp:57-59`); medir en AoM.
+- [ ] **Ambos: línea de memoria al arrancar la GPU**: `recommendedMaxWorkingSetSize`, `hw.memsize` y `currentAllocatedSize` (hoy no se imprime en ningún backend).
+- [ ] **Ambos: pipelines fuera del hilo de render** con presupuesto por cuadro y draw aplazado contado (D3D12 primero; D3D9 compila en el draw, `metal_backend.mm:4136`), **memoria de cierres del compilador** por (build de macOS, etapas) y tope de 60 s por compilación.
+- [ ] **Ambos: barrido de shaders** con `tools/macky`: traducir una carpeta de shaders vistos y comparar dos barridos (cambiados contra regresiones); los barridos quedan fuera del repo.
+- [ ] **Ambos: presentación** sin bloquear el hilo del juego: pedir el drawable fuera de él o saltar la presentación con la ventana oculta.
+- [ ] **D3D9: versión del traductor por hash de sus fuentes** calculada por CMake (hoy `kTranslatorVersion` a mano) y caché de rechazos con su motivo.
+- [ ] **`shader_aot.mm`**: abre un archive ya escrito, le agrega y lo reescribe (VIvid midió que así se pierden pipelines); hoy solo lo usa su prueba. Borrarlo o rehacerlo: **confirmar con Esteban antes de borrar**.
+- [ ] **Herramientas sin bundle** (`d3d9_bench`, pruebas que compilan pipelines): `Info.plist` embebido con identificador propio para no compartir la caché de Metal (el `.app` de Sims 2 ya tiene el suyo y es solo arm64).
+- [ ] **Bajo**: prueba de "una alta o una baja por commit" del set de residencia; esperas de GPU que no terminan (~30 s); `CopyBufferRegion` de 0 bytes como no-op.
+
 - [ ] **Hook de política de assets** (lista blanca de tipos, tope de tamaño, sin binarios): script en `tools/`, primero en `gta6-mac`.
 - [ ] **Política `trap`/`zero` para imports sin implementar** y lista al enlazar; comparar con `macky brechas`.
 - [ ] **`shared_cache` y diagnóstico:** una sola función de redacción, ID anónimo renovable, tercer estado de consentimiento, reporte local con `--compare`.
