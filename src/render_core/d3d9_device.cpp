@@ -339,6 +339,12 @@ HRESULT IDirect3D9::GetAdapterIdentifier(UINT adapter, DWORD /*flags*/, D3DADAPT
     std::strncpy(identifier->DeviceName, "\\\\.\\DISPLAY1", sizeof(identifier->DeviceName) - 1);
     identifier->VendorId = 0x10DEu;
     identifier->DeviceId = 0x0611u;
+    // {D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}: the same GUID DxDiag reports as szDeviceIdentifier
+    // (x86_shims_dxdiag.cpp). The game parses that string with IIDFromString and compares it with
+    // this field to find the adapter's DxDiag entry (video memory); the two must stay equal.
+    static const uint8_t kAdapterGuid[16] = {0x3E, 0x1E, 0xB7, 0xD7, 0x51, 0x42, 0xCF, 0x11,
+                                             0x6A, 0x6C, 0x2A, 0x32, 0x00, 0xC2, 0xCB, 0x35};
+    std::memcpy(identifier->DeviceIdentifier, kAdapterGuid, sizeof(kAdapterGuid));
     return D3D_OK;
 }
 

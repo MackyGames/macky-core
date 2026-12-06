@@ -1,4 +1,5 @@
 #include "macky/x86_hybrid.hpp"
+#include "x86_shims_ui_system.hpp"
 #include "macky/host_cursor.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -1239,92 +1240,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     });
 
     // SHELL32
-    RegisterImportHandler("SHGetSpecialFolderLocation", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd = 0, nFolder = 0, ppidl = 0;
-        if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, nFolder) || !exec.Pop32(cpu, ppidl)) return false;
-        (void)hwnd;
-        uint32_t pidl = exec.GuestAlloc(8u);
-        if (pidl) exec.WriteGuestU32(pidl, nFolder);
-        if (ppidl) exec.WriteGuestU32(ppidl, pidl);
-        cpu.regs[0] = 0u; return true; // S_OK
-    });
-    RegisterImportHandler("SHGetPathFromIDListA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t pidl = 0, psz = 0;
-        if (!exec.Pop32(cpu, pidl) || !exec.Pop32(cpu, psz)) return false;
-        uint32_t folder = 5u;
-        if (pidl) exec.ReadGuestU32(pidl, folder);
-        const char* p = (folder == 0x1Au || folder == 0x1Cu) ? "C:\\Users\\macky\\AppData\\Local"
-                                                             : "C:\\Users\\macky\\Documents";
-        if (psz) exec.WriteGuestBytes(psz, p, std::strlen(p) + 1);
-        cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("SHGetFolderPathA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd = 0, csidl = 0, tok = 0, flags = 0, psz = 0;
-        if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, csidl) || !exec.Pop32(cpu, tok) ||
-            !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, psz)) return false;
-        (void)hwnd; (void)tok; (void)flags;
-        const uint32_t f = csidl & 0xFFu;
-        const char* p = (f == 0x1Au || f == 0x1Cu) ? "C:\\Users\\macky\\AppData\\Local"
-                                                   : "C:\\Users\\macky\\Documents";
-        if (psz) exec.WriteGuestBytes(psz, p, std::strlen(p) + 1);
-        cpu.regs[0] = 0u; return true;
-    });
-    RegisterImportHandler("SHGetFolderPathW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd = 0, csidl = 0, tok = 0, flags = 0, psz = 0;
-        if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, csidl) || !exec.Pop32(cpu, tok) ||
-            !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, psz)) return false;
-        (void)hwnd; (void)tok; (void)flags;
-        const uint32_t f = csidl & 0xFFu;
-        const char* p = (f == 0x1Au || f == 0x1Cu) ? "C:\\Users\\macky\\AppData\\Local"
-                                                   : "C:\\Users\\macky\\Documents";
-        if (psz) {
-            const size_t len = std::strlen(p);
-            std::vector<uint16_t> w(len + 1u, 0);
-            for (size_t i = 0; i < len; ++i) w[i] = static_cast<uint8_t>(p[i]);
-            exec.WriteGuestBytes(psz, w.data(), w.size() * 2u);
-        }
-        cpu.regs[0] = 0u; return true;
-    });
-    RegisterImportHandler("SHGetPathFromIDListW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t pidl = 0, psz = 0;
-        if (!exec.Pop32(cpu, pidl) || !exec.Pop32(cpu, psz)) return false;
-        uint32_t folder = 5u;
-        if (pidl) exec.ReadGuestU32(pidl, folder);
-        const char* p = (folder == 0x1Au || folder == 0x1Cu) ? "C:\\Users\\macky\\AppData\\Local"
-                                                             : "C:\\Users\\macky\\Documents";
-        if (psz) {
-            const size_t len = std::strlen(p);
-            std::vector<uint16_t> w(len + 1u, 0);
-            for (size_t i = 0; i < len; ++i) w[i] = static_cast<uint8_t>(p[i]);
-            exec.WriteGuestBytes(psz, w.data(), w.size() * 2u);
-        }
-        cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("SHGetSpecialFolderPathA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd = 0, psz = 0, csidl = 0, fCreate = 0;
-        if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, psz) || !exec.Pop32(cpu, csidl) || !exec.Pop32(cpu, fCreate)) return false;
-        (void)hwnd; (void)fCreate;
-        const uint32_t f = csidl & 0xFFu;
-        const char* p = (f == 0x1Au || f == 0x1Cu) ? "C:\\Users\\macky\\AppData\\Local"
-                                                   : "C:\\Users\\macky\\Documents";
-        if (psz) exec.WriteGuestBytes(psz, p, std::strlen(p) + 1);
-        cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("SHGetSpecialFolderPathW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t hwnd = 0, psz = 0, csidl = 0, fCreate = 0;
-        if (!exec.Pop32(cpu, hwnd) || !exec.Pop32(cpu, psz) || !exec.Pop32(cpu, csidl) || !exec.Pop32(cpu, fCreate)) return false;
-        (void)hwnd; (void)fCreate;
-        const uint32_t f = csidl & 0xFFu;
-        const char* p = (f == 0x1Au || f == 0x1Cu) ? "C:\\Users\\macky\\AppData\\Local"
-                                                   : "C:\\Users\\macky\\Documents";
-        if (psz) {
-            const size_t len = std::strlen(p);
-            std::vector<uint16_t> w(len + 1u, 0);
-            for (size_t i = 0; i < len; ++i) w[i] = static_cast<uint8_t>(p[i]);
-            exec.WriteGuestBytes(psz, w.data(), w.size() * 2u);
-        }
-        cpu.regs[0] = 1u; return true;
-    });
     RegisterImportHandler("SHGetKnownFolderPath", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t rfid = 0, flags = 0, tok = 0, ppsz = 0;
         if (!exec.Pop32(cpu, rfid) || !exec.Pop32(cpu, flags) || !exec.Pop32(cpu, tok) || !exec.Pop32(cpu, ppsz)) return false;
@@ -1339,36 +1254,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         }
         if (ppsz) exec.WriteGuestU32(ppsz, dst);
         cpu.regs[0] = 0u; return true;
-    });
-    RegisterImportHandler("SHGetMalloc", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t pp = 0; if (!exec.Pop32(cpu, pp)) return false;
-        static uint32_t s_imalloc_va = 0;
-        if (s_imalloc_va == 0) {
-            uint32_t mem = exec.GuestAlloc(128u);
-            if (mem) {
-                const uint8_t ret4[] = {0x33, 0xC0, 0xC2, 0x04, 0x00};
-                const uint8_t ret8[] = {0x33, 0xC0, 0xC2, 0x08, 0x00};
-                const uint8_t ret12[] = {0x33, 0xC0, 0xC2, 0x0C, 0x00};
-                uint32_t r4 = mem + 64u, r8 = mem + 72u, r12 = mem + 80u;
-                exec.WriteGuestBytes(r4, ret4, sizeof(ret4));
-                exec.WriteGuestBytes(r8, ret8, sizeof(ret8));
-                exec.WriteGuestBytes(r12, ret12, sizeof(ret12));
-                uint32_t vtbl = mem + 8u;
-                exec.WriteGuestU32(vtbl + 0u, r12); // QueryInterface
-                exec.WriteGuestU32(vtbl + 4u, r4);  // AddRef
-                exec.WriteGuestU32(vtbl + 8u, r4);  // Release
-                exec.WriteGuestU32(vtbl + 12u, r8); // Alloc
-                exec.WriteGuestU32(vtbl + 16u, r12);// Realloc
-                exec.WriteGuestU32(vtbl + 20u, r8); // Free
-                exec.WriteGuestU32(vtbl + 24u, r8); // GetSize
-                exec.WriteGuestU32(vtbl + 28u, r8); // DidAlloc
-                exec.WriteGuestU32(vtbl + 32u, r4); // HeapMinimize
-                exec.WriteGuestU32(mem, vtbl);
-                s_imalloc_va = mem;
-            }
-        }
-        if (pp) exec.WriteGuestU32(pp, s_imalloc_va);
-        cpu.regs[0] = s_imalloc_va ? 0u : 0x80004005u; return true;
     });
     RegisterImportHandler("ShellExecuteA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         for (int i = 0; i < 6; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
@@ -1387,26 +1272,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         }
         cpu.regs[0] = 0u; return true;
     });
-    RegisterImportHandler("IIDFromString", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t str = 0, out = 0; if (!exec.Pop32(cpu, str) || !exec.Pop32(cpu, out)) return false;
-        (void)str;
-        if (out) { std::vector<uint8_t> z(16, 0); exec.WriteGuestBytes(out, z.data(), 16); }
-        cpu.regs[0] = 0u; return true;
-    });
-    RegisterImportHandler("StringFromGUID2", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t guid = 0, sz_ptr = 0, cch = 0;
-        if (!exec.Pop32(cpu, guid) || !exec.Pop32(cpu, sz_ptr) || !exec.Pop32(cpu, cch)) return false;
-        (void)guid;
-        const char kGuid[] = "{00000000-0000-0000-0000-000000000000}";
-        const uint32_t len = static_cast<uint32_t>(sizeof(kGuid) - 1);
-        if (sz_ptr && cch > len) {
-            std::vector<uint16_t> w(len + 1u, 0);
-            for (uint32_t i = 0; i < len; ++i) w[i] = static_cast<uint8_t>(kGuid[i]);
-            exec.WriteGuestBytes(sz_ptr, w.data(), w.size() * 2u);
-        }
-        cpu.regs[0] = (cch > len) ? (len + 1u) : 0u; return true;
-    });
-
     // AVIFIL32 & MSVFW32
     RegisterImportHandler("AVIFileInit", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = 0u; return true; });
     RegisterImportHandler("AVIFileExit", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = 0u; return true; });
@@ -1465,7 +1330,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     // USER32 & GDI32 batch (leaving CreateWindowExA as milestone gate)
     constexpr uint32_t kMainHwnd = 0x00010010u;
     constexpr uint32_t kMainHdc  = 0x00020010u;
-    for (const char* u0_1 : {"WaitMessage", "EmptyClipboard", "CloseClipboard", "ReleaseCapture"}) {
+    for (const char* u0_1 : {"WaitMessage", "ReleaseCapture"}) {
         RegisterImportHandler(u0_1, [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
             cpu.regs[0] = 1u; return true;
         });
@@ -1477,17 +1342,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     }
     RegisterImportHandler("PostQuitMessage", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t c = 0; if (!exec.Pop32(cpu, c)) return false; (void)c; cpu.regs[0] = 0u; return true;
-    });
-    RegisterImportHandler("GetSystemMetrics", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
-        const DesktopSize d = HostDesktop();
-        uint32_t v = 0;
-        if (idx == 0 || idx == 16) v = d.w;      // SM_CXSCREEN, SM_CXFULLSCREEN
-        else if (idx == 1 || idx == 17) v = d.h; // SM_CYSCREEN, SM_CYFULLSCREEN
-        else if (idx == 4) v = 24u;
-        else if (idx == 32 || idx == 33) v = 4u;
-        else if (idx == 80) v = 1u; // SM_CMONITORS
-        cpu.regs[0] = v; return true;
     });
     RegisterImportHandler("RegisterWindowMessageA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t s = 0; if (!exec.Pop32(cpu, s)) return false; (void)s;
@@ -1517,13 +1371,12 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t tid = 0; if (!exec.Pop32(cpu, tid)) return false; (void)tid; cpu.regs[0] = 0x04090409u; return true;
     });
     for (const char* u1_zero : {"IsIconic", "IsZoomed", "DispatchMessageA", "TranslateMessage",
-                                "SetClipboardViewer", "IsClipboardFormatAvailable", "GetClipboardData",
                                 "GetAsyncKeyState", "GetKeyState"}) {
         RegisterImportHandler(u1_zero, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a = 0; if (!exec.Pop32(cpu, a)) return false; (void)a; cpu.regs[0] = 0u; return true;
         });
     }
-    for (const char* u1_one : {"OpenClipboard", "DestroyWindow", "UpdateWindow", "DeleteDC"}) {
+    for (const char* u1_one : {"DestroyWindow", "UpdateWindow", "DeleteDC"}) {
         RegisterImportHandler(u1_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a = 0; if (!exec.Pop32(cpu, a)) return false; (void)a; cpu.regs[0] = 1u; return true;
         });
@@ -1629,7 +1482,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t i = 0; if (!exec.Pop32(cpu, i)) return false; cpu.regs[0] = 0x6C40u + (i & 0x1Fu); return true;
     });
     for (const char* u2_one : {"ValidateRect", "SetCursorPos", "ScreenToClient", "ClientToScreen",
-                               "ChangeClipboardChain", "ReleaseDC", "SetWindowTextA", "KillTimer",
+                               "ReleaseDC", "SetWindowTextA", "KillTimer",
                                "UnregisterClassA", "ShowWindow", "EndPaint", "GetDCOrgEx"}) {
         RegisterImportHandler(u2_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false;
@@ -1666,10 +1519,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
             exec.WriteGuestU32(pl + 40u, 768u);
         }
         cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("SetClipboardData", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t fmt = 0, mem = 0; if (!exec.Pop32(cpu, fmt) || !exec.Pop32(cpu, mem)) return false;
-        (void)fmt; cpu.regs[0] = mem; return true;
     });
     RegisterImportHandler("BeginPaint", [kMainHdc](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t h = 0, ps = 0; if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, ps)) return false;
@@ -1876,20 +1725,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     RegisterImportHandler("PeekMessageA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         for (int i = 0; i < 5; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
         cpu.regs[0] = 0u; return true;
-    });
-    // SystemParametersInfoA(uiAction, uiParam, pvParam, fWinIni). Only SPI_GETWORKAREA fills its
-    // output: the multimon.h fallback (used when EnumDisplayMonitors is missing) reads the work area
-    // from here, and an unwritten RECT left the window with a garbage width.
-    RegisterImportHandler("SystemParametersInfoA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a[4]{};
-        for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
-        constexpr uint32_t kSpiGetWorkArea = 0x30u;
-        if (a[0] == kSpiGetWorkArea && a[2]) {
-            const DesktopSize d = HostDesktop();
-            const uint32_t rc[4] = {0u, 0u, d.w, d.h};
-            exec.WriteGuestBytes(a[2], rc, sizeof(rc));
-        }
-        cpu.regs[0] = 1u; return true;
     });
     // LoadImage{A,W}(hInst, name, type, cx, cy, fuLoad). Cursors and icons with LR_LOADFROMFILE
     // are decoded for real; everything else keeps the placeholder handle.
@@ -2302,6 +2137,8 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         cpu.regs[0] = 0x00010001u;
         return true;
     });
+    // System settings, metrics, clipboard, GUID strings, folders: registered last so it wins over the stubs above.
+    RegisterUiSystemShims(*this);
 }
 
 } // namespace macky
