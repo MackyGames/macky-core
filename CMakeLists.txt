@@ -95,6 +95,7 @@ add_library(macky_core STATIC
     src/x64_recomp/pe64_loader.cpp
     src/x64_recomp/x64_hybrid.cpp
     src/x64_recomp/x64_shims_crt.cpp
+    src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_printf.cpp
     src/x64_recomp/x64_paths.cpp
     src/x64_recomp/x64_time.cpp

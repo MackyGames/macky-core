@@ -1,6 +1,7 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
+#include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include "macky/x64_recomp/x64_paths.hpp"
@@ -88,7 +89,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Process } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -118,6 +119,8 @@ struct State {
         return h;
     }
     uint64_t next_handle = 0x100;
+    // The objects the pseudo handles (-1, -2) stand for, made on the first DuplicateHandle of one.
+    std::shared_ptr<KObject> self_process, self_thread;
     uint32_t next_thread_id = X64HybridExecutor::kGuestThreadId + 4;
     // Every thread of the process besides the main one, in creation order (they never exit).
     struct ThreadRecord {
@@ -2719,6 +2722,49 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     (void)kErrorFileNotFound;
+
+    // user32 monitors + DuplicateHandle (x64_shims_monitor_handle.cpp) over this handle table. A
+    // duplicate is another handle to the same KObject (shared state, name and file position); the
+    // object lives until its last handle closes.
+    X64HandleOps ops;
+    ops.is_current_process = [st](uint64_t h) {
+        if (h == kCurrentProcessPseudo) return true;
+        auto it = st->handles.find(h);
+        return it != st->handles.end() && it->second->kind == State::KObject::Process;
+    };
+    ops.duplicate = [st](uint64_t src, bool close_source, uint64_t* dst) -> uint32_t {
+        std::shared_ptr<State::KObject> obj;
+        if (src == kCurrentProcessPseudo || src == kCurrentThreadPseudo) {
+            auto& slot = src == kCurrentProcessPseudo ? st->self_process : st->self_thread;
+            if (!slot) {
+                slot = std::make_shared<State::KObject>();
+                slot->kind = src == kCurrentProcessPseudo ? State::KObject::Process : State::KObject::Thread;
+                slot->refs = 0;
+                if (src == kCurrentThreadPseudo) slot->thread_id = X64HybridExecutor::kGuestThreadId;
+            }
+            obj = slot; // a pseudo handle cannot be closed: CLOSE_SOURCE leaves it alone
+            close_source = false;
+        } else {
+            auto it = st->handles.find(src);
+            if (it == st->handles.end()) return kErrorInvalidHandle;
+            obj = it->second;
+        }
+        ++obj->refs;
+        *dst = st->NewHandle(obj);
+        if (close_source) {
+            --obj->refs;
+            st->handles.erase(src);
+        }
+        return 0;
+    };
+    ops.close = [st](uint64_t h) -> uint32_t {
+        auto it = st->handles.find(h);
+        if (it == st->handles.end()) return kErrorInvalidHandle;
+        --it->second->refs;
+        st->handles.erase(it);
+        return 0;
+    };
+    RegisterX64MonitorAndHandleShims(ex, std::move(ops));
 }
 
 } // namespace macky

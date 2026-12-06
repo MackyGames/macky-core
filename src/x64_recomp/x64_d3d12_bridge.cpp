@@ -915,14 +915,6 @@ static_assert(offsetof(dxgi::DXGI_ADAPTER_DESC1, DedicatedVideoMemory) == 272, "
 static_assert(offsetof(dxgi::DXGI_ADAPTER_DESC1, Flags) == 304, "DXGI_ADAPTER_DESC1 layout");
 static_assert(sizeof(dxgi::DXGI_SWAP_CHAIN_DESC1) == 48, "DXGI_SWAP_CHAIN_DESC1 must match Windows x64");
 
-// Name of a swap chain's frame latency semaphore (named so GetFrameLatencyWaitableObject can
-// hand out handles of their own to it).
-std::string LatencySemaphoreName(uint64_t swap_chain) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "macky_dxgi_frame_latency_%llx", static_cast<unsigned long long>(swap_chain));
-    return buf;
-}
-
 Impl Bridge::FactoryImpl() {
     Impl m;
     BaseUnknown(m);
@@ -1044,11 +1036,9 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: the latency semaphore, count = latency 1
     // (Wine dxgi/swapchain.c:3431-3435), through the kernel32 shim so the game can wait on it.
     if (d.Flags & dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
-        const uint64_t name = GuestWide(LatencySemaphoreName(o->va));
         uint64_t h = 0;
         const bool ok = CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "CreateSemaphoreW"),
-                                    {0, 1, 0x7FFFFFFFull, name}, &h);
-        ex_.HeapFree(name);
+                                    {0, 1, 0x7FFFFFFFull, 0}, &h);
         if (!ok) return ~0ull;
         o->latency_sem = h;
         o->max_latency = 1;
@@ -1336,17 +1326,19 @@ Impl Bridge::SwapChainImpl() {
         return kOk;
     };
     // GetFrameLatencyWaitableObject(): a new handle the game may wait on and close, as Windows'
-    // duplicated handle (Wine :2993). The kernel32 shim has no DuplicateHandle; opening the
-    // swap chain's named semaphore again gives the same object behind a handle of its own.
+    // duplicated handle (Wine :2993): DuplicateHandle(current process, semaphore, current process,
+    // &h, 0, FALSE, DUPLICATE_SAME_ACCESS), so closing it leaves the swap chain's own handle open.
     m["GetFrameLatencyWaitableObject"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s || !s->latency_sem) return 0;
-        const uint64_t name = GuestWide(LatencySemaphoreName(s->va));
-        uint64_t h = 0;
-        const bool ok = CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "CreateSemaphoreW"),
-                                    {0, 0, 0x7FFFFFFFull, name}, &h);
-        ex_.HeapFree(name);
-        return ok ? h : ~0ull;
+        const uint64_t out = ex_.HeapAlloc(8, true);
+        if (!out) return ~0ull;
+        uint64_t ok = 0;
+        const bool called = CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "DuplicateHandle"),
+                                        {~0ull, s->latency_sem, ~0ull, out, 0, 0, 2}, &ok);
+        const uint64_t h = (called && (ok & 0xFFFFFFFFull)) ? R64(out) : 0;
+        ex_.HeapFree(out);
+        return called ? h : ~0ull;
     };
     // CheckColorSpaceSupport(ColorSpace, UINT* flags): the layer presents sRGB only
     // (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 = 0 -> DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT).
