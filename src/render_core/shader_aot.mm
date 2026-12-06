@@ -1,9 +1,10 @@
-// "Preparando shaders": AOT compile into an MTL4Archive (Metal 4, macOS 26+) or a
-// MTLBinaryArchive (legacy) (see include/macky/shader_aot.hpp).
+// "Preparando shaders": AOT compile into write-once MTL4Archive (Metal 4, macOS 26+) or
+// MTLBinaryArchive (legacy) segment files with a .keys index (see include/macky/shader_aot.hpp).
 // Objective-C++ with ARC (-fobjc-arc), like metal_backend.mm. Built without
 // -mmacosx-version-min=26.0: every Metal 4 symbol stays behind API_AVAILABLE / @available.
 
 #include "macky/shader_aot.hpp"
+#include "macky/shader_prep.hpp"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -86,14 +87,6 @@ bool WriteFileAtomic(const std::string& path, const std::string& data) {
     return true;
 }
 
-void FsyncPath(const std::string& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        ::fsync(fd);
-        ::close(fd);
-    }
-}
-
 std::string NsError(NSError* e, const char* fallback) {
     return e ? std::string(e.localizedDescription.UTF8String) : std::string(fallback);
 }
@@ -124,25 +117,6 @@ MTLVertexFormat VertexFormatFor(MTLDataType t, uint32_t& size) {
         case MTLDataTypeUInt4: size = 16; return MTLVertexFormatUInt4;
         default: size = 0; return MTLVertexFormatInvalid;
     }
-}
-
-// Runs fn(i) for i in [0, count) on min(cores, count) threads.
-template <typename Fn>
-void ParallelFor(size_t count, Fn fn) {
-    if (count == 0) return;
-    const size_t cores = std::max<size_t>(1, std::thread::hardware_concurrency());
-    const size_t workers = std::min(cores, count);
-    std::atomic<size_t> next{0};
-    auto run = [&] {
-        for (size_t i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
-            @autoreleasepool { fn(i); }
-        }
-    };
-    std::vector<std::thread> pool;
-    pool.reserve(workers - 1);
-    for (size_t w = 1; w < workers; ++w) pool.emplace_back(run);
-    run();
-    for (std::thread& t : pool) t.join();
 }
 
 // Vertex layout packed from the function's own stage_in attributes in buffer 0 (the default
@@ -212,56 +186,10 @@ DedupedInput Dedupe(const std::vector<AotShaderEntry>& shaders_in, const std::ve
     return in;
 }
 
-// tmp in the same directory, F_FULLFSYNC (fsync alone leaves the data in the drive cache), then
-// rename: a crash leaves the old archive or the new one, never half (as gpu_metal4.mm,
-// GpuCompiler::SerializeArchive).
-bool FullSyncAndRename(const std::string& tmp, const std::string& path, std::string& error) {
-    const int fd = ::open(tmp.c_str(), O_RDONLY);
-    const bool synced = fd >= 0 && ::fcntl(fd, F_FULLFSYNC) == 0;
-    if (fd >= 0) ::close(fd);
-    if (!synced) {
-        error = "F_FULLFSYNC " + tmp + ": " + std::strerror(errno);
-        return false;
-    }
-    if (::rename(tmp.c_str(), path.c_str()) != 0) {
-        error = "rename " + tmp + " -> " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    return true;
-}
-
-// "archive <size> <fnv1a64 hex>" of the file at path, or "archive none" when it does not exist
-// (or cannot be read: then it never matches a stamp written after a successful serialize).
-std::string ArchiveStamp(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return "archive none";
-    uint64_t h = 0xcbf29ce484222325ull;
-    uint64_t size = 0;
-    char buf[1 << 16];
-    while (in) {
-        in.read(buf, sizeof(buf));
-        const std::streamsize n = in.gcount();
-        for (std::streamsize i = 0; i < n; ++i) {
-            h ^= static_cast<uint8_t>(buf[i]);
-            h *= 0x100000001b3ull;
-        }
-        size += static_cast<uint64_t>(n);
-    }
-    if (in.bad()) return "archive unreadable";
-    char hex[17];
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
-    return "archive " + std::to_string(size) + " " + hex;
-}
-
-// ---- Metal 4 backend -----------------------------------------------------------------------
+// ---- Metal 4 descriptors ------------------------------------------------------------------
 //
-// One MTL4Compiler whose MTL4PipelineDataSetSerializer (CaptureBinaries) records every
-// pipeline it builds; serializeAsArchiveAndFlushToURL writes them as an MTL4Archive. The
-// previous archive, when trusted, is a lookupArchives entry of the compile tasks, so pipelines
-// it already holds come back without a backend compile and are captured again: the new archive
-// is complete even though the serializer starts empty in every process.
-// Depth-only pipelines are built by a second compiler without serializer: the legacy archive
-// broke on them (see the MTLBinaryArchive path below) and they compile again at runtime anyway.
+// Metal 4 pipelines take depth/stencil formats from the render pass (gpu_metal4.mm), so
+// depth_stencil_format only takes part in Key().
 
 API_AVAILABLE(macos(26.0))
 MTL4RenderPipelineDescriptor* BuildMetal4Descriptor(const AotPipelineEntry& p, id<MTLLibrary> vs_lib, id<MTLFunction> vs,
@@ -298,234 +226,273 @@ MTL4RenderPipelineDescriptor* BuildMetal4Descriptor(const AotPipelineEntry& p, i
     return pd;
 }
 
-template <typename Fail>
-API_AVAILABLE(macos(26.0))
-void PrepareMetal4(id<MTLDevice> device, const std::string& fingerprint, const DedupedInput& in,
-                   const std::string& cache_dir, const AotProgressCallback& on_progress, std::mutex& mu,
-                   AotResult& res, Fail fail) {
-    res.metal4 = true;
-    const std::string archive_path = cache_dir + "/" + ShaderAotPreparer::kMetal4ArchiveName;
-    const std::string prepared_path = cache_dir + "/" + ShaderAotPreparer::kMetal4PreparedName;
-    std::error_code ec;
+// ---- MTLBinaryArchive descriptors ----------------------------------------------------------
+//
+// Defaults for state AotPipelineEntry does not carry yet (open, see shader_aot.hpp):
+// vertex layout packed from the function's own stage_in attributes in buffer 0, write mask
+// all, and with blend on the classic SRCALPHA / INVSRCALPHA add.
+MTLRenderPipelineDescriptor* BuildLegacyDescriptor(const AotPipelineEntry& p, id<MTLFunction> vs, id<MTLFunction> ps) {
+    MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
+    pd.vertexFunction = vs;
+    pd.fragmentFunction = ps;
+    pd.rasterSampleCount = std::max<uint32_t>(1, p.sample_count);
 
-    // The manifest fingerprint also carries the size and FNV-1a of the archive it describes.
-    // -[MTLDevice newArchiveWithURL:error:] does not fail cleanly on a damaged file: one that
-    // lacks the fat-binary header (0xCBFEBABE) crashes inside Metal with EXC_BAD_ACCESS in
-    // objc realizeClassWithoutSwift (macOS 27.2, reproduced with a 7-byte "garbage" file; a
-    // truncated archive with its header does return an NSError). So a file that does not match
-    // byte for byte what this module wrote is never handed to Metal.
-    auto stamp = [&] { return fingerprint + " | " + ArchiveStamp(archive_path); };
+    if (MTLVertexDescriptor* vd = PackedVertexDescriptor(vs)) pd.vertexDescriptor = vd;
 
-    // ---- Existing cache: trusted only if prepared_mtl4.tsv matches this device/OS and the
-    // archive bytes, and Metal opens the archive. Anything else is discarded and rebuilt.
-    AotManifest prepared;
-    id<MTL4Archive> old_archive = nil;
-    bool trusted = prepared.Load(prepared_path) && prepared.fingerprint == stamp();
-    if (trusted && std::filesystem::exists(archive_path, ec)) {
-        NSError* err = nil;
-        old_archive = [device newArchiveWithURL:[NSURL fileURLWithPath:@(archive_path.c_str())] error:&err];
-        trusted = old_archive != nil;
+    const auto color = static_cast<MTLPixelFormat>(p.color_format);
+    MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
+    ca.pixelFormat = color;
+    if (color != MTLPixelFormatInvalid && p.blend_enabled) {
+        ca.blendingEnabled = YES;
+        ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        ca.rgbBlendOperation = MTLBlendOperationAdd;
+        ca.sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
+        ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        ca.alphaBlendOperation = MTLBlendOperationAdd;
     }
-    if (!trusted) {
-        prepared = AotManifest{};
-        std::filesystem::remove(archive_path, ec);
-        std::filesystem::remove(prepared_path, ec);
-    }
+    const auto ds = static_cast<MTLPixelFormat>(p.depth_stencil_format);
+    if (HasDepth(ds)) pd.depthAttachmentPixelFormat = ds;
+    if (HasStencil(ds)) pd.stencilAttachmentPixelFormat = ds;
+    return pd;
+}
 
-    // ---- Plan. Nothing new: no compiler work and the archive is left untouched. A new pipeline:
-    // the archive is rewritten with every listed pipeline (cached ones come from old_archive).
-    const auto& shaders = in.shaders;
-    const auto& pipelines = in.pipelines;
-    const bool rewrite = std::any_of(pipelines.begin(), pipelines.end(),
-                                     [&](const AotPipelineEntry* p) { return !prepared.HasPipeline(*p); });
-    std::vector<bool> shader_needed(shaders.size(), false);
-    for (size_t i = 0; i < shaders.size(); ++i) shader_needed[i] = !prepared.HasShader(shaders[i]->hash_hex);
-    std::vector<bool> pipe_was_cached(pipelines.size(), false);
-    for (size_t k = 0; k < pipelines.size(); ++k) {
-        pipe_was_cached[k] = prepared.HasPipeline(*pipelines[k]);
-        if (!rewrite) continue;
-        for (const std::string* h : {&pipelines[k]->vs_hash, &pipelines[k]->ps_hash}) {
-            auto it = in.shader_index.find(*h);
-            if (it != in.shader_index.end()) shader_needed[it->second] = true;
-        }
+// tmp in the same directory, F_FULLFSYNC (fsync alone leaves the data in the drive cache), then
+// rename: a crash leaves no segment or a whole one, never half (as gpu_metal4.mm,
+// GpuCompiler::SerializeArchive).
+bool FullSyncAndRename(const std::string& tmp, const std::string& path, std::string& error) {
+    const int fd = ::open(tmp.c_str(), O_RDONLY);
+    const bool synced = fd >= 0 && ::fcntl(fd, F_FULLFSYNC) == 0;
+    if (fd >= 0) ::close(fd);
+    if (!synced) {
+        error = "F_FULLFSYNC failed: " + std::string(std::strerror(errno));
+        return false;
     }
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        error = "rename failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    return true;
+}
 
-    const size_t total = shaders.size() + pipelines.size();
-    size_t done = 0;
-    auto progress = [&](const std::string& label) { // call with mu held
-        ++done;
-        if (on_progress) on_progress(done, total, label);
-    };
-    std::vector<size_t> shader_todo;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        for (size_t i = 0; i < shaders.size(); ++i) {
-            if (shader_needed[i]) {
-                shader_todo.push_back(i);
-            } else {
-                ++res.shaders_cached;
-                progress("shader " + shaders[i]->hash_hex + " (cached)");
-            }
-        }
-        for (size_t k = 0; k < pipelines.size(); ++k) {
-            if (!pipe_was_cached[k]) continue;
-            ++res.pipelines_cached;
-            if (!rewrite) progress("pipeline " + pipelines[k]->Key() + " (cached)");
-        }
-    }
-    if (!rewrite && shader_todo.empty()) {
-        if (std::filesystem::exists(archive_path, ec)) res.archive_path = archive_path;
-        return;
-    }
-
-    // ---- Compilers.
-    NSError* err = nil;
-    MTL4PipelineDataSetSerializerDescriptor* sd = [MTL4PipelineDataSetSerializerDescriptor new];
-    sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-    id<MTL4PipelineDataSetSerializer> serializer = [device newPipelineDataSetSerializerWithDescriptor:sd];
-    MTL4CompilerDescriptor* cd = [MTL4CompilerDescriptor new];
-    cd.label = @"macky.aot.compiler";
-    cd.pipelineDataSetSerializer = serializer;
-    id<MTL4Compiler> compiler = serializer ? [device newCompilerWithDescriptor:cd error:&err] : nil;
-    MTL4CompilerDescriptor* cd_plain = [MTL4CompilerDescriptor new];
-    cd_plain.label = @"macky.aot.compiler.depth_only";
-    id<MTL4Compiler> plain = compiler ? [device newCompilerWithDescriptor:cd_plain error:&err] : nil;
-    if (!serializer || !compiler || !plain) {
-        std::lock_guard<std::mutex> lock(mu);
-        fail("cannot create MTL4Compiler: " + NsError(err, serializer ? "unknown" : "no pipeline serializer"));
-        return;
-    }
-    MTL4CompilerTaskOptions* task_options = [MTL4CompilerTaskOptions new];
-    if (old_archive) task_options.lookupArchives = @[ old_archive ];
-    MTLCompileOptions* compile_options = SafeMathCompileOptions();
-
-    // ---- Shader libraries, in parallel (MTL4Compiler is thread-safe).
-    std::vector<id<MTLLibrary>> libraries(shaders.size(), nil);
-    std::vector<id<MTLFunction>> functions(shaders.size(), nil);
-    ParallelFor(shader_todo.size(), [&](size_t k) {
-        const size_t i = shader_todo[k];
-        const AotShaderEntry& s = *shaders[i];
-        MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
-        ld.source = [[NSString alloc] initWithBytes:s.msl_source.data()
-                                             length:s.msl_source.size()
-                                           encoding:NSUTF8StringEncoding];
-        ld.options = compile_options;
-        ld.name = [NSString stringWithFormat:@"macky.aot.%s", s.hash_hex.c_str()];
-        NSError* lerr = nil;
-        id<MTLLibrary> lib = ld.source ? [compiler newLibraryWithDescriptor:ld error:&lerr] : nil;
-        id<MTLFunction> fn = lib ? [lib newFunctionWithName:@(s.entry_point.c_str())] : nil;
-        std::lock_guard<std::mutex> lock(mu);
-        if (fn) {
-            libraries[i] = lib;
-            functions[i] = fn;
-            ++res.shaders_compiled;
-            prepared.AddShader(s);
-        } else {
-            fail("shader " + s.hash_hex + ": " +
-                 (lib ? "entry point '" + s.entry_point + "' not found" : NsError(lerr, "compile failed")));
-        }
-        progress("shader " + s.hash_hex);
-    });
-    if (!rewrite) { // only new shaders: validated and recorded, the archive does not change
-        prepared.fingerprint = stamp();
-        if (!prepared.Save(prepared_path)) fail("cannot write " + prepared_path);
-        if (std::filesystem::exists(archive_path, ec)) res.archive_path = archive_path;
-        return;
-    }
-
-    // ---- Render pipelines, in parallel. The new archive holds exactly what compiles now.
-    prepared.pipelines.clear();
-    std::vector<MTL4RenderPipelineDescriptor*> archived_desc(pipelines.size(), nil);
-    size_t archived = 0;
-    ParallelFor(pipelines.size(), [&](size_t k) {
-        const AotPipelineEntry& p = *pipelines[k];
-        auto idx = [&](const std::string& h) -> long {
-            auto it = in.shader_index.find(h);
-            return it == in.shader_index.end() ? -1 : static_cast<long>(it->second);
+// Header of a Metal fat binary (what both MTL4Archive and MTLBinaryArchive serialize to). A file
+// that is not one crashes -[MTLDevice newArchiveWithURL:] / newBinaryArchiveWithDescriptor: with
+// EXC_BAD_ACCESS inside Metal (macOS 27.2, reproduced with a 7-byte "garbage" file), so it never
+// gets that far. Same check as metal_backend.mm (ArchiveFileOk).
+bool ArchiveFileOk(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const uint64_t size = static_cast<uint64_t>(f.tellg());
+    unsigned char hdr[8];
+    f.seekg(0);
+    if (size < 28 || !f.read(reinterpret_cast<char*>(hdr), 8)) return false;
+    const uint32_t magic = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+    const uint32_t narch = (hdr[4] << 24) | (hdr[5] << 16) | (hdr[6] << 8) | hdr[7];
+    const bool wide = magic == 0xCAFEBABFu;
+    if ((magic != 0xCBFEBABEu && magic != 0xCAFEBABEu && !wide) || narch == 0 || narch > 8) return false;
+    const uint32_t entry = wide ? 32u : 20u;
+    for (uint32_t i = 0; i < narch; ++i) {
+        unsigned char a[32];
+        if (!f.read(reinterpret_cast<char*>(a), entry)) return false;
+        auto be = [&a](int o) {
+            return (static_cast<uint64_t>(a[o]) << 24) | (static_cast<uint64_t>(a[o + 1]) << 16) |
+                   (static_cast<uint64_t>(a[o + 2]) << 8) | a[o + 3];
         };
-        const long vi = idx(p.vs_hash);
-        const long pi = p.ps_hash.empty() ? -1 : idx(p.ps_hash);
-        id<MTLFunction> vs = vi >= 0 ? functions[vi] : nil;
-        id<MTLFunction> ps = pi >= 0 ? functions[pi] : nil;
-        std::string problem;
-        if (!vs || vs.functionType != MTLFunctionTypeVertex) {
-            problem = "vertex shader " + p.vs_hash + " missing, failed or not a vertex function";
-        } else if (!p.ps_hash.empty() && (!ps || ps.functionType != MTLFunctionTypeFragment)) {
-            problem = "fragment shader " + p.ps_hash + " missing, failed or not a fragment function";
+        const uint64_t off = wide ? ((be(8) << 32) | be(12)) : be(8);
+        const uint64_t len = wide ? ((be(16) << 32) | be(20)) : be(12);
+        if (off + len > size || len == 0) return false;
+    }
+    return true;
+}
+
+bool EndsWith(const std::string& s, const char* suf) {
+    const size_t l = std::strlen(suf);
+    return s.size() >= l && s.compare(s.size() - l, l, suf) == 0;
+}
+
+// ---- Segment store --------------------------------------------------------------------------
+//
+// One backend folder: write-once segment files, each with its .keys index (stamp line, then one
+// AotPipelineEntry::Key() per line), plus validated.keys. The design of metal_backend.mm's
+// "Pipeline archive store" (NX2Apple: small archives with a .keys index, a lookup asks only the
+// file that holds the pipeline), applied to the AOT step.
+struct Segment {
+    std::string path;
+    std::vector<std::string> keys;
+    uint64_t size = 0;
+    std::filesystem::file_time_type mtime;
+    bool used = false, dead = false;
+};
+
+class SegmentStore {
+public:
+    SegmentStore(std::string dir, std::string ext, std::string stamp)
+        : dir_(std::move(dir)), ext_(std::move(ext)), stamp_(std::move(stamp)) {}
+
+    void Load() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(dir_, ec);
+        std::vector<std::string> names;
+        for (const auto& e : fs::directory_iterator(dir_, ec)) names.push_back(e.path().filename().string());
+        std::sort(names.begin(), names.end());
+        for (const std::string& n : names) {
+            const std::string path = dir_ + "/" + n;
+            if (n == "validated.keys" || n == "negative.tsv" || n == "guard") continue;
+            if (EndsWith(n, ".keys")) {
+                if (!fs::exists(path.substr(0, path.size() - 5), ec)) fs::remove(path, ec); // index without a file
+                continue;
+            }
+            if (!EndsWith(n, ext_.c_str())) { // .tmp leftovers of a crash mid-write, strangers
+                if (!fs::is_directory(path, ec)) fs::remove(path, ec);
+                continue;
+            }
+            Segment seg;
+            seg.path = path;
+            std::ifstream idx(path + ".keys");
+            std::string line;
+            bool ok = idx && std::getline(idx, line) && line == stamp_;
+            while (ok && std::getline(idx, line)) {
+                if (!line.empty()) seg.keys.push_back(line);
+            }
+            if (ok && seg.keys.empty()) ok = false;
+            if (ok && !ArchiveFileOk(path)) ok = false;
+            if (!ok) { // another OS build / GPU / translator, damaged index or file: gone, rebuilt from the list
+                fs::remove(path, ec);
+                fs::remove(path + ".keys", ec);
+                ++discarded;
+                continue;
+            }
+            seg.size = fs::file_size(path, ec);
+            seg.mtime = fs::last_write_time(path, ec);
+            seq_ = std::max(seq_, static_cast<uint32_t>(std::strtoul(n.c_str(), nullptr, 10)) + 1u);
+            const size_t at = segs_.size();
+            for (const std::string& k : seg.keys) where_[k] = at; // the newest file wins a duplicate
+            segs_.push_back(std::move(seg));
         }
-        MTL4RenderPipelineDescriptor* pd =
-            problem.empty() ? BuildMetal4Descriptor(p, libraries[vi], vs, pi >= 0 ? libraries[pi] : nil, ps) : nil;
-        id<MTLRenderPipelineState> state = nil;
-        if (pd) {
-            NSError* perr = nil;
-            state = [(ps ? compiler : plain) newRenderPipelineStateWithDescriptor:pd
-                                                              compilerTaskOptions:task_options
-                                                                            error:&perr];
-            if (!state) problem = NsError(perr, "pipeline compile failed");
-        }
-        std::lock_guard<std::mutex> lock(mu);
-        if (state) {
-            if (!pipe_was_cached[k]) ++res.pipelines_compiled;
-            prepared.AddPipeline(p);
-            if (ps) {
-                archived_desc[k] = pd;
-                ++archived;
+        // validated.keys: same stamp, else started over.
+        std::ifstream v(dir_ + "/validated.keys");
+        std::string line;
+        if (v && std::getline(v, line) && line == stamp_) {
+            while (std::getline(v, line)) {
+                if (line.size() > 2 && line[1] == '\t' && line[0] == 'S') ok_shaders_.insert(line.substr(2));
+                else if (line.size() > 2 && line[1] == '\t' && line[0] == 'P') ok_pipes_.insert(line.substr(2));
             }
         } else {
-            fail("pipeline " + p.Key() + ": " + problem);
+            prep::WriteFileAtomic(dir_ + "/validated.keys", stamp_ + "\n");
         }
-        progress("pipeline " + p.Key() + (pipe_was_cached[k] ? " (cached)" : ""));
-    });
-
-    // ---- Persist: archive first, then prepared_mtl4.tsv, so the manifest never claims a
-    // pipeline the archive on disk lacks. Nothing archivable: no archive at all.
-    bool archive_ok = true;
-    if (archived > 0) {
-        const std::string tmp = archive_path + ".tmp." + std::to_string(::getpid());
-        ::unlink(tmp.c_str());
-        NSError* ser_err = nil;
-        std::string why;
-        if (![serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:@(tmp.c_str())] error:&ser_err]) {
-            archive_ok = false;
-            fail("serialize " + archive_path + ": " + NsError(ser_err, "unknown"));
-        } else if (!FullSyncAndRename(tmp, archive_path, why)) {
-            archive_ok = false;
-            fail(why);
-        }
-        if (!archive_ok) ::unlink(tmp.c_str());
-    } else {
-        std::filesystem::remove(archive_path, ec);
     }
 
-    // ---- Check what was written: every archived pipeline must come back from the new file
-    // without the compiler, or the manifest would promise a hit that never happens.
-    if (archive_ok && archived > 0) {
-        NSError* open_err = nil;
-        id<MTL4Archive> written = [device newArchiveWithURL:[NSURL fileURLWithPath:@(archive_path.c_str())]
-                                                      error:&open_err];
-        if (!written) {
-            archive_ok = false;
-            fail("reopen " + archive_path + ": " + NsError(open_err, "unknown"));
-        } else {
-            for (size_t k = 0; k < pipelines.size(); ++k) {
-                if (!archived_desc[k]) continue;
-                NSError* look_err = nil;
-                if (![written newRenderPipelineStateWithDescriptor:archived_desc[k] error:&look_err]) {
-                    archive_ok = false;
-                    fail("pipeline " + pipelines[k]->Key() + " missing from " + archive_path + ": " +
-                         NsError(look_err, "lookup failed"));
-                }
+    bool HoldsPipeline(const std::string& key) const { return where_.count(key) || ok_pipes_.count(key); }
+    bool ShaderValidated(const std::string& hash) const { return ok_shaders_.count(hash) != 0; }
+    void MarkUsed(const std::string& key) {
+        auto it = where_.find(key);
+        if (it != where_.end()) segs_[it->second].used = true;
+    }
+
+    // Appends "S\t<hash>" / "P\t<key>" lines in one O_APPEND write.
+    void AppendValidated(const std::vector<std::string>& shaders, const std::vector<std::string>& pipes) {
+        std::string text;
+        for (const std::string& s : shaders) { if (ok_shaders_.insert(s).second) text += "S\t" + s + "\n"; }
+        for (const std::string& p : pipes) { if (ok_pipes_.insert(p).second) text += "P\t" + p + "\n"; }
+        if (text.empty()) return;
+        const int fd = ::open((dir_ + "/validated.keys").c_str(), O_WRONLY | O_APPEND | O_CREAT, 0644);
+        if (fd < 0) return;
+        (void)::write(fd, text.data(), text.size());
+        ::close(fd);
+    }
+
+    // The next segment's path and its tmp. Commit() after the caller serialized into tmp.
+    std::string NextPath(size_t count) {
+        char name[48];
+        std::snprintf(name, sizeof(name), "%05u-%zu", seq_++, count);
+        return dir_ + "/" + name + ext_;
+    }
+
+    // tmp holds a serialized, verified archive: rename it into place, then write its index.
+    bool Commit(const std::string& tmp, const std::string& path, const std::vector<std::string>& keys, std::string& error) {
+        if (!FullSyncAndRename(tmp, path, error)) return false;
+        std::string index = stamp_ + "\n";
+        for (const std::string& k : keys) index += k + "\n";
+        if (!prep::WriteFileAtomic(path + ".keys", index)) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            error = "cannot write the index";
+            return false;
+        }
+        Segment seg;
+        seg.path = path;
+        seg.keys = keys;
+        std::error_code ec;
+        seg.size = std::filesystem::file_size(path, ec);
+        seg.mtime = std::filesystem::file_time_type::clock::now();
+        seg.used = true;
+        const size_t at = segs_.size();
+        for (const std::string& k : keys) where_[k] = at;
+        segs_.push_back(std::move(seg));
+        return true;
+    }
+
+    // Segments this Prepare used are touched; the others go once too old, then oldest first while
+    // the folder is over the size cap. Returns how many were removed.
+    size_t Prune(const AotPruneOptions& opt) {
+        namespace fs = std::filesystem;
+        const auto now = fs::file_time_type::clock::now();
+        std::error_code ec;
+        uint64_t total = 0;
+        std::vector<size_t> unused;
+        for (size_t i = 0; i < segs_.size(); ++i) {
+            Segment& s = segs_[i];
+            if (s.dead) continue;
+            total += s.size;
+            if (s.used) {
+                fs::last_write_time(s.path, now, ec);
+                s.mtime = now;
+            } else {
+                unused.push_back(i);
             }
         }
-        if (!archive_ok) std::filesystem::remove(archive_path, ec);
+        std::sort(unused.begin(), unused.end(), [&](size_t a, size_t b) { return segs_[a].mtime < segs_[b].mtime; });
+        size_t removed = 0;
+        for (size_t i : unused) {
+            Segment& s = segs_[i];
+            const bool too_old = now - s.mtime > opt.max_age;
+            if (!too_old && total <= opt.max_bytes) continue;
+            fs::remove(s.path, ec);
+            fs::remove(s.path + ".keys", ec);
+            for (const std::string& k : s.keys) {
+                auto it = where_.find(k);
+                if (it != where_.end() && it->second == i) where_.erase(it);
+            }
+            total -= std::min(total, s.size);
+            s.dead = true;
+            ++removed;
+        }
+        return removed;
     }
-    if (archive_ok) {
-        prepared.fingerprint = stamp(); // the archive now on disk
-        if (!prepared.Save(prepared_path)) fail("cannot write " + prepared_path);
-    } else {
-        std::filesystem::remove(prepared_path, ec); // next run starts over
+
+    size_t discarded = 0;
+
+private:
+    std::string dir_, ext_, stamp_;
+    std::vector<Segment> segs_;
+    std::unordered_map<std::string, size_t> where_;
+    std::unordered_set<std::string> ok_shaders_, ok_pipes_;
+    uint32_t seq_ = 0;
+};
+
+// Pre-segment layout (one archive rewritten whole + prepared*.tsv in cache_dir): removed once.
+void RemoveOldLayout(const std::string& cache_dir) {
+    std::error_code ec;
+    for (const char* n : {"pipelines.metallib", "prepared.tsv", "pipelines_mtl4.archive", "prepared_mtl4.tsv"}) {
+        std::filesystem::remove(cache_dir + "/" + n, ec);
     }
-    if (std::filesystem::exists(archive_path, ec)) res.archive_path = archive_path;
+}
+
+uint64_t Fnv1a64(const std::string& s) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned char c : s) { h ^= c; h *= 0x100000001b3ull; }
+    return h;
 }
 
 } // namespace
@@ -629,6 +596,9 @@ bool AotManifest::Load(const std::string& path) {
 struct ShaderAotPreparer::Impl {
     id<MTLDevice> device = nil;
     AotBackend backend = AotBackend::Auto;
+    AotPruneOptions prune;
+    uint32_t workers = 0;
+    const std::atomic<bool>* cancel = nullptr;
 
     bool Metal4Available() const {
         if (!device) return false;
@@ -642,44 +612,21 @@ struct ShaderAotPreparer::Impl {
         return AotBackend::BinaryArchive;
     }
 
-    // Device + OS: an archive built for another GPU or macOS version is useless (and may be
-    // rejected or, worse, silently miss), so prepared.tsv is only trusted when this matches.
-    std::string Fingerprint() const {
-        NSString* os = [[NSProcessInfo processInfo] operatingSystemVersionString];
-        std::string fp = std::string(device.name.UTF8String) + " | " + os.UTF8String + " | aot" +
-                         std::to_string(AotManifest::kFormat);
-        std::replace(fp.begin(), fp.end(), '\t', ' ');
-        std::replace(fp.begin(), fp.end(), '\n', ' ');
-        return fp;
+    // Backend + macOS build + GPU + translator: a segment of another combination is useless (Metal
+    // rejects it or, worse, silently misses), and an AotPipelineEntry names shaders by a hash of
+    // the D3D9 program, not of the MSL, so a translator change must start over too.
+    std::string Stamp(bool metal4) const {
+        std::string s = std::string("# macky-aot-archive 2 ") + (metal4 ? "mtl4" : "legacy") + " | " + prep::OsBuild() +
+                        " | " + device.name.UTF8String + " | tr " + prep::D3D9TranslatorIdentity();
+        for (char& c : s) if (c == '\t' || c == '\n') c = ' ';
+        return s;
     }
 
-    // Defaults for state AotPipelineEntry does not carry yet (open, see shader_aot.hpp):
-    // vertex layout packed from the function's own stage_in attributes in buffer 0, write mask
-    // all, and with blend on the classic SRCALPHA / INVSRCALPHA add.
-    MTLRenderPipelineDescriptor* BuildDescriptor(const AotPipelineEntry& p, id<MTLFunction> vs, id<MTLFunction> ps) {
-        MTLRenderPipelineDescriptor* pd = [[MTLRenderPipelineDescriptor alloc] init];
-        pd.vertexFunction = vs;
-        pd.fragmentFunction = ps;
-        pd.rasterSampleCount = std::max<uint32_t>(1, p.sample_count);
-
-        if (MTLVertexDescriptor* vd = PackedVertexDescriptor(vs)) pd.vertexDescriptor = vd;
-
-        const auto color = static_cast<MTLPixelFormat>(p.color_format);
-        MTLRenderPipelineColorAttachmentDescriptor* ca = pd.colorAttachments[0];
-        ca.pixelFormat = color;
-        if (color != MTLPixelFormatInvalid && p.blend_enabled) {
-            ca.blendingEnabled = YES;
-            ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-            ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            ca.rgbBlendOperation = MTLBlendOperationAdd;
-            ca.sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
-            ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            ca.alphaBlendOperation = MTLBlendOperationAdd;
-        }
-        const auto ds = static_cast<MTLPixelFormat>(p.depth_stencil_format);
-        if (HasDepth(ds)) pd.depthAttachmentPixelFormat = ds;
-        if (HasStencil(ds)) pd.stencilAttachmentPixelFormat = ds;
-        return pd;
+    prep::RunOptions Run() const {
+        prep::RunOptions o;
+        o.workers = workers;
+        o.cancel = cancel;
+        return o;
     }
 };
 
@@ -695,13 +642,30 @@ void ShaderAotPreparer::SetBackend(AotBackend backend) { impl_->backend = backen
 
 AotBackend ShaderAotPreparer::ResolvedBackend() const { return impl_->Resolve(); }
 
+void ShaderAotPreparer::SetPruneOptions(const AotPruneOptions& prune) { impl_->prune = prune; }
+
+void ShaderAotPreparer::SetRunOptions(const prep::RunOptions& run) {
+    impl_->workers = run.workers;
+    impl_->cancel = run.cancel;
+}
+
+std::string ShaderAotPreparer::GuardKey(const AotPipelineEntry& p) {
+    return prep::Hex64(Fnv1a64(p.Key()));
+}
+
+// Plan: pipelines an index (or validated.keys) holds are cached and cost nothing; a crash / timeout
+// verdict for this OS build skips a pipeline; the rest compile in parallel, each archivable one in
+// a group of kPerFile whose segment is written once after every compile has returned (serializing
+// while another thread compiles crashed Metal for NX2Apple and metal_backend.mm). A new segment is
+// reopened and every pipeline it should hold is looked up in it before it is committed, so an
+// index never promises a hit that does not happen.
 AotResult ShaderAotPreparer::Prepare(const std::vector<AotShaderEntry>& shaders_in,
                                      const std::vector<AotPipelineEntry>& pipelines_in,
                                      const std::string& cache_dir,
                                      AotProgressCallback on_progress) {
     AotResult res;
-    std::mutex mu; // guards res, prepared, archive adds, progress
-    auto fail = [&](const std::string& msg) {
+    std::mutex mu; // guards res, progress and the per-item results below
+    auto fail = [&](const std::string& msg) { // call with mu held (or before any worker runs)
         ++res.errors;
         res.error_messages.push_back(msg);
     };
@@ -719,67 +683,49 @@ AotResult ShaderAotPreparer::Prepare(const std::vector<AotShaderEntry>& shaders_
             return res;
         }
         const DedupedInput in = Dedupe(shaders_in, pipelines_in, fail);
-
-        if (impl_->Resolve() == AotBackend::Metal4) {
-            if (@available(macOS 26.0, *)) {
-                if (impl_->Metal4Available()) {
-                    PrepareMetal4(device, impl_->Fingerprint() + " | mtl4", in, cache_dir, on_progress, mu, res, fail);
-                    return res;
-                }
-            }
+        const bool metal4 = impl_->Resolve() == AotBackend::Metal4;
+        if (metal4 && !impl_->Metal4Available()) {
             fail("Metal 4 unavailable (needs macOS 26 and an MTLGPUFamilyMetal4 device)");
             return res;
         }
-
-        // ---- MTLBinaryArchive (macOS < 26 or MACKY_GPU_LEGACY=1).
-        const std::string archive_path = cache_dir + "/" + kArchiveName;
-        const std::string prepared_path = cache_dir + "/" + kPreparedName;
-        const std::string fingerprint = impl_->Fingerprint();
-
-        // ---- Existing cache: trusted only if prepared.tsv matches this device/OS and Metal
-        // accepts the archive. Anything else is discarded and rebuilt from scratch.
-        AotManifest prepared;
-        id<MTLBinaryArchive> archive = nil;
-        MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
-        NSError* error = nil;
-        if (prepared.Load(prepared_path) && prepared.fingerprint == fingerprint &&
-            std::filesystem::exists(archive_path, ec)) {
-            ad.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:archive_path.c_str()]];
-            archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        bool m4_api = false;
+        if (@available(macOS 26.0, *)) m4_api = true;
+        if (metal4 && !m4_api) {
+            fail("Metal 4 unavailable (needs macOS 26)");
+            return res;
         }
-        if (!archive) {
-            prepared = AotManifest{};
-            std::filesystem::remove(archive_path, ec);
-            std::filesystem::remove(prepared_path, ec);
-            ad.url = nil;
-            error = nil;
-            archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
-            if (!archive) {
-                fail("cannot create MTLBinaryArchive: " + NsError(error, "unknown"));
-                return res;
-            }
-        }
-        prepared.fingerprint = fingerprint;
+        res.metal4 = metal4;
+        RemoveOldLayout(cache_dir);
+        const std::string dir = cache_dir + "/" + (metal4 ? kMetal4Dir : kLegacyDir);
+        SegmentStore store(dir, metal4 ? kMetal4Ext : kLegacyExt, impl_->Stamp(metal4));
+        store.Load();
+        res.files_discarded = store.discarded;
+        res.archive_dir = dir;
+        prep::NegativeCache negative;
+        negative.Open(dir + "/negative.tsv", prep::D3D9TranslatorIdentity(), metal4 ? "mtl4" : "legacy");
+        prep::CompileGuard guard(dir + "/guard", &negative);
+        guard.RecoverCrashes();
 
-        const std::vector<const AotShaderEntry*>& shaders = in.shaders;
-        const std::unordered_map<std::string, size_t>& shader_index = in.shader_index;
-        const std::vector<const AotPipelineEntry*>& pipelines = in.pipelines;
-
-        // ---- What is missing: pipelines not in prepared.tsv, and every shader not in it or
-        // needed to build one of those pipelines (a pipeline needs live MTLFunctions).
-        std::vector<const AotPipelineEntry*> pipe_todo;
+        const auto& shaders = in.shaders;
+        const auto& pipelines = in.pipelines;
+        enum class Plan { Cached, Skipped, Todo };
+        std::vector<Plan> plan(pipelines.size(), Plan::Todo);
         std::vector<bool> shader_needed(shaders.size(), false);
-        for (size_t i = 0; i < shaders.size(); ++i) shader_needed[i] = !prepared.HasShader(shaders[i]->hash_hex);
-        size_t pipes_cached = 0;
-        for (const AotPipelineEntry* p : pipelines) {
-            if (prepared.HasPipeline(*p)) {
-                ++pipes_cached;
+        for (size_t i = 0; i < shaders.size(); ++i) shader_needed[i] = !store.ShaderValidated(shaders[i]->hash_hex);
+        for (size_t k = 0; k < pipelines.size(); ++k) {
+            const AotPipelineEntry& p = *pipelines[k];
+            if (store.HoldsPipeline(p.Key())) {
+                plan[k] = Plan::Cached;
+                store.MarkUsed(p.Key());
                 continue;
             }
-            pipe_todo.push_back(p);
-            for (const std::string* h : {&p->vs_hash, &p->ps_hash}) {
-                auto it = shader_index.find(*h);
-                if (it != shader_index.end()) shader_needed[it->second] = true;
+            if (guard.ShouldSkip(GuardKey(p))) {
+                plan[k] = Plan::Skipped;
+                continue;
+            }
+            for (const std::string* h : {&p.vs_hash, &p.ps_hash}) {
+                auto it = in.shader_index.find(*h);
+                if (it != in.shader_index.end()) shader_needed[it->second] = true;
             }
         }
 
@@ -789,8 +735,7 @@ AotResult ShaderAotPreparer::Prepare(const std::vector<AotShaderEntry>& shaders_
             ++done;
             if (on_progress) on_progress(done, total, label);
         };
-
-        std::vector<size_t> shader_todo;
+        std::vector<size_t> shader_todo, pipe_todo;
         {
             std::lock_guard<std::mutex> lock(mu);
             for (size_t i = 0; i < shaders.size(); ++i) {
@@ -801,105 +746,288 @@ AotResult ShaderAotPreparer::Prepare(const std::vector<AotShaderEntry>& shaders_
                     progress("shader " + shaders[i]->hash_hex + " (cached)");
                 }
             }
-            for (const AotPipelineEntry* p : pipelines) {
-                if (prepared.HasPipeline(*p)) progress("pipeline " + p->Key() + " (cached)");
+            for (size_t k = 0; k < pipelines.size(); ++k) {
+                if (plan[k] == Plan::Cached) {
+                    ++res.pipelines_cached;
+                    progress("pipeline " + pipelines[k]->Key() + " (cached)");
+                } else if (plan[k] == Plan::Skipped) {
+                    ++res.pipelines_skipped;
+                    progress("pipeline " + pipelines[k]->Key() + " (skipped: crash / timeout verdict)");
+                } else {
+                    pipe_todo.push_back(k);
+                }
             }
-            res.pipelines_cached = pipes_cached;
+        }
+        const prep::RunOptions run = impl_->Run();
+
+        // ---- Compilers. Metal 4: libraries and depth-only pipelines on a plain compiler; each
+        // group of archivable pipelines on its own compiler whose serializer captures exactly
+        // that group (one segment). Legacy: MTLDevice calls (thread-safe).
+        NSError* err = nil;
+        id<MTL4Compiler> plain = nil;
+        MTL4CompilerTaskOptions* task_options = nil;
+        if (metal4) {
+            if (@available(macOS 26.0, *)) {
+                MTL4CompilerDescriptor* cd = [MTL4CompilerDescriptor new];
+                cd.label = @"macky.aot.compiler";
+                plain = [device newCompilerWithDescriptor:cd error:&err];
+                task_options = [MTL4CompilerTaskOptions new];
+            }
+            if (!plain) {
+                fail("cannot create MTL4Compiler: " + NsError(err, "unknown"));
+                return res;
+            }
+        }
+        MTLCompileOptions* compile_options = SafeMathCompileOptions();
+
+        // ---- Shader libraries, in parallel.
+        std::vector<id<MTLLibrary>> libraries(shaders.size(), nil);
+        std::vector<id<MTLFunction>> functions(shaders.size(), nil);
+        std::vector<std::string> shaders_ok;
+        prep::RunResult rr = prep::RunJobs(shader_todo.size(), [&](size_t j) {
+            @autoreleasepool {
+                const size_t i = shader_todo[j];
+                const AotShaderEntry& s = *shaders[i];
+                NSString* src = [[NSString alloc] initWithBytes:s.msl_source.data()
+                                                         length:s.msl_source.size()
+                                                       encoding:NSUTF8StringEncoding];
+                NSError* lerr = nil;
+                id<MTLLibrary> lib = nil;
+                if (src && metal4) {
+                    if (@available(macOS 26.0, *)) {
+                        MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
+                        ld.source = src;
+                        ld.options = compile_options;
+                        ld.name = [NSString stringWithFormat:@"macky.aot.%s", s.hash_hex.c_str()];
+                        lib = [plain newLibraryWithDescriptor:ld error:&lerr];
+                    }
+                } else if (src) {
+                    lib = [device newLibraryWithSource:src options:compile_options error:&lerr];
+                }
+                id<MTLFunction> fn = lib ? [lib newFunctionWithName:@(s.entry_point.c_str())] : nil;
+                std::lock_guard<std::mutex> lock(mu);
+                if (fn) {
+                    libraries[i] = lib;
+                    functions[i] = fn;
+                    ++res.shaders_compiled;
+                    shaders_ok.push_back(s.hash_hex);
+                } else {
+                    fail("shader " + s.hash_hex + ": " +
+                         (lib ? "entry point '" + s.entry_point + "' not found" : NsError(lerr, "compile failed")));
+                }
+                progress("shader " + s.hash_hex);
+            }
+        }, run);
+        store.AppendValidated(shaders_ok, {});
+        if (rr.cancelled) {
+            res.cancelled = true;
+            return res;
         }
 
-        // ---- Shader libraries, in parallel (MTLDevice compile calls are thread-safe).
-        std::vector<id<MTLFunction>> functions(shaders.size(), nil);
-        ParallelFor(shader_todo.size(), [&](size_t k) {
-            const size_t i = shader_todo[k];
-            const AotShaderEntry& s = *shaders[i];
-            MTLCompileOptions* opts = SafeMathCompileOptions();
-            NSError* err = nil;
-            id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:s.msl_source.c_str()]
-                                                      options:opts
-                                                        error:&err];
-            id<MTLFunction> fn =
-                lib ? [lib newFunctionWithName:[NSString stringWithUTF8String:s.entry_point.c_str()]] : nil;
-            std::lock_guard<std::mutex> lock(mu);
-            if (fn) {
-                functions[i] = fn;
-                ++res.shaders_compiled;
-                prepared.AddShader(s);
-            } else {
-                fail("shader " + s.hash_hex + ": " +
-                     (lib ? "entry point '" + s.entry_point + "' not found" : NsError(err, "compile failed")));
-            }
-            progress("shader " + s.hash_hex);
-        });
-
-        // ---- Render pipelines, in parallel; archive adds serialized under mu.
-        size_t archived = 0;
-        ParallelFor(pipe_todo.size(), [&](size_t k) {
-            const AotPipelineEntry& p = *pipe_todo[k];
-            auto fn_for = [&](const std::string& h) -> id<MTLFunction> {
-                auto it = shader_index.find(h);
-                return it == shader_index.end() ? nil : functions[it->second];
-            };
-            id<MTLFunction> vs = fn_for(p.vs_hash);
-            id<MTLFunction> ps = p.ps_hash.empty() ? nil : fn_for(p.ps_hash);
+        // ---- Plan the pipelines: archivable ones (vertex + fragment) in groups of kPerFile.
+        auto shader_at = [&](const std::string& h) -> long {
+            auto it = in.shader_index.find(h);
+            return it == in.shader_index.end() ? -1 : static_cast<long>(it->second);
+        };
+        struct PipeJob {
+            size_t k = 0;
+            long vi = -1, pi = -1;
+            long group = -1;       // segment group (-1: depth-only, not archivable)
             std::string problem;
-            if (!vs || vs.functionType != MTLFunctionTypeVertex) {
-                problem = "vertex shader " + p.vs_hash + " missing, failed or not a vertex function";
-            } else if (!p.ps_hash.empty() && (!ps || ps.functionType != MTLFunctionTypeFragment)) {
-                problem = "fragment shader " + p.ps_hash + " missing, failed or not a fragment function";
-            }
-            MTLRenderPipelineDescriptor* pd = problem.empty() ? impl_->BuildDescriptor(p, vs, ps) : nil;
             id<MTLRenderPipelineState> state = nil;
-            if (pd) {
-                NSError* err = nil;
-                state = [device newRenderPipelineStateWithDescriptor:pd error:&err];
-                if (!state) problem = NsError(err, "pipeline compile failed");
+            MTLRenderPipelineDescriptor* legacy_pd = nil;
+            id metal4_pd = nil;    // MTL4RenderPipelineDescriptor (kept for the lookup check)
+        };
+        std::vector<PipeJob> jobs;
+        size_t archivable = 0;
+        for (size_t k : pipe_todo) {
+            const AotPipelineEntry& p = *pipelines[k];
+            PipeJob j;
+            j.k = k;
+            j.vi = shader_at(p.vs_hash);
+            j.pi = p.ps_hash.empty() ? -1 : shader_at(p.ps_hash);
+            id<MTLFunction> vs = j.vi >= 0 ? functions[j.vi] : nil;
+            id<MTLFunction> ps = j.pi >= 0 ? functions[j.pi] : nil;
+            if (!vs || vs.functionType != MTLFunctionTypeVertex) {
+                j.problem = "vertex shader " + p.vs_hash + " missing, failed or not a vertex function";
+            } else if (!p.ps_hash.empty() && (!ps || ps.functionType != MTLFunctionTypeFragment)) {
+                j.problem = "fragment shader " + p.ps_hash + " missing, failed or not a fragment function";
             }
-            std::lock_guard<std::mutex> lock(mu);
-            if (state) {
-                ++res.pipelines_compiled;
-                // Only vertex+fragment pipelines go into the archive: a depth-only descriptor
-                // is accepted by the add but breaks the whole serialize (metal_backend.mm,
-                // AddToArchive, Sims 2 live log). Those still compiled; they are recorded so
-                // they are not retried, and compile again at runtime.
-                if (ps) {
-                    NSError* add_err = nil;
-                    if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:&add_err]) {
-                        ++archived;
-                        prepared.AddPipeline(p);
+            // Only vertex+fragment pipelines go into an archive: a depth-only descriptor is accepted
+            // by the add but breaks the whole serialize (metal_backend.mm, Archivable).
+            if (j.problem.empty() && ps) j.group = static_cast<long>(archivable++ / kPerFile);
+            jobs.push_back(std::move(j));
+        }
+        const size_t groups = (archivable + kPerFile - 1) / kPerFile;
+        std::vector<id> group_serializer(groups, nil); // id<MTL4PipelineDataSetSerializer>
+        std::vector<id> group_compiler(groups, nil);   // id<MTL4Compiler>
+        if (metal4) {
+            if (@available(macOS 26.0, *)) {
+                for (size_t g = 0; g < groups; ++g) {
+                    MTL4PipelineDataSetSerializerDescriptor* sd = [MTL4PipelineDataSetSerializerDescriptor new];
+                    // Binaries only: with descriptor capture as well it writes no archive and
+                    // reports no error (NX2Apple, kb nx2apple/pipelines-and-prewarm#pipeline-archive-files).
+                    sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+                    id<MTL4PipelineDataSetSerializer> ser = [device newPipelineDataSetSerializerWithDescriptor:sd];
+                    MTL4CompilerDescriptor* cd = [MTL4CompilerDescriptor new];
+                    cd.label = [NSString stringWithFormat:@"macky.aot.segment.%zu", g];
+                    cd.pipelineDataSetSerializer = ser;
+                    NSError* cerr = nil;
+                    id<MTL4Compiler> c = ser ? [device newCompilerWithDescriptor:cd error:&cerr] : nil;
+                    if (!c) {
+                        fail("cannot create a segment compiler: " + NsError(cerr, ser ? "unknown" : "no pipeline serializer"));
+                        return res;
+                    }
+                    group_serializer[g] = ser;
+                    group_compiler[g] = c;
+                }
+            }
+        }
+
+        // ---- Render pipelines, in parallel, each inside the crash guard.
+        rr = prep::RunJobs(jobs.size(), [&](size_t ji) {
+            @autoreleasepool {
+                PipeJob& j = jobs[ji];
+                const AotPipelineEntry& p = *pipelines[j.k];
+                id<MTLRenderPipelineState> state = nil;
+                std::string problem = j.problem;
+                if (problem.empty()) {
+                    prep::CompileGuard::Scope scope = guard.Begin(GuardKey(p), "vs:" + p.vs_hash + " ps:" + p.ps_hash);
+                    NSError* perr = nil;
+                    if (metal4) {
+                        if (@available(macOS 26.0, *)) {
+                            MTL4RenderPipelineDescriptor* pd = BuildMetal4Descriptor(
+                                p, libraries[j.vi], functions[j.vi], j.pi >= 0 ? libraries[j.pi] : nil, j.pi >= 0 ? functions[j.pi] : nil);
+                            id<MTL4Compiler> c = j.group >= 0 ? (id<MTL4Compiler>)group_compiler[j.group] : plain;
+                            state = [c newRenderPipelineStateWithDescriptor:pd compilerTaskOptions:task_options error:&perr];
+                            j.metal4_pd = pd;
+                        }
                     } else {
-                        fail("pipeline " + p.Key() + " not archived: " + NsError(add_err, "unknown"));
+                        MTLRenderPipelineDescriptor* pd =
+                            BuildLegacyDescriptor(p, functions[j.vi], j.pi >= 0 ? functions[j.pi] : nil);
+                        state = [device newRenderPipelineStateWithDescriptor:pd error:&perr];
+                        j.legacy_pd = pd;
+                    }
+                    if (!state) problem = NsError(perr, "pipeline compile failed");
+                }
+                std::lock_guard<std::mutex> lock(mu);
+                j.state = state;
+                if (!state) fail("pipeline " + p.Key() + ": " + problem);
+                progress("pipeline " + p.Key());
+            }
+        }, run);
+        if (rr.cancelled) {
+            res.cancelled = true; // nothing is written for a step the game stopped
+            return res;
+        }
+
+        // ---- Legacy: each group's archive collects its pipelines (in parallel across groups).
+        std::vector<id<MTLBinaryArchive>> legacy_archive(groups, nil);
+        if (!metal4) {
+            prep::RunJobs(groups, [&](size_t g) {
+                @autoreleasepool {
+                    MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                    NSError* aerr = nil;
+                    id<MTLBinaryArchive> ar = [device newBinaryArchiveWithDescriptor:ad error:&aerr];
+                    for (PipeJob& j : jobs) {
+                        if (!ar || j.group != static_cast<long>(g) || !j.state) continue;
+                        NSError* add_err = nil;
+                        if (![ar addRenderPipelineFunctionsWithDescriptor:j.legacy_pd error:&add_err]) {
+                            std::lock_guard<std::mutex> lock(mu);
+                            fail("pipeline " + pipelines[j.k]->Key() + " not archived: " + NsError(add_err, "unknown"));
+                            j.state = nil;
+                        }
+                    }
+                    legacy_archive[g] = ar;
+                }
+            }, run);
+        }
+
+        // ---- Write each group as a new segment, one at a time (every compile has returned).
+        std::vector<std::string> depth_only_ok;
+        for (const PipeJob& j : jobs) {
+            if (j.state && j.group < 0) {
+                depth_only_ok.push_back(pipelines[j.k]->Key());
+                ++res.pipelines_compiled;
+            }
+        }
+        store.AppendValidated({}, depth_only_ok);
+        for (size_t g = 0; g < groups; ++g) {
+            @autoreleasepool {
+                std::vector<PipeJob*> members;
+                std::vector<std::string> keys;
+                for (PipeJob& j : jobs) {
+                    if (j.group == static_cast<long>(g) && j.state) {
+                        members.push_back(&j);
+                        keys.push_back(pipelines[j.k]->Key());
+                    }
+                }
+                if (members.empty()) continue;
+                const std::string path = store.NextPath(members.size());
+                const std::string tmp = path + ".tmp";
+                ::unlink(tmp.c_str());
+                NSURL* url = [NSURL fileURLWithPath:@(tmp.c_str())];
+                NSError* ser_err = nil;
+                bool ok = false;
+                if (metal4) {
+                    if (@available(macOS 26.0, *)) {
+                        ok = [(id<MTL4PipelineDataSetSerializer>)group_serializer[g] serializeAsArchiveAndFlushToURL:url error:&ser_err];
                     }
                 } else {
-                    prepared.AddPipeline(p);
+                    ok = [legacy_archive[g] serializeToURL:url error:&ser_err];
                 }
-            } else {
-                fail("pipeline " + p.Key() + ": " + problem);
-            }
-            progress("pipeline " + p.Key());
-        });
-
-        // ---- Persist: archive first, then prepared.tsv, so prepared.tsv never claims a
-        // pipeline the archive on disk lacks. Never an empty serialize ("Nothing to serialize").
-        bool archive_ok = true;
-        if (archived > 0) {
-            const std::string tmp = archive_path + ".tmp." + std::to_string(::getpid());
-            ::unlink(tmp.c_str());
-            NSError* ser_err = nil;
-            if ([archive serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]]
-                                  error:&ser_err]) {
-                FsyncPath(tmp);
-                if (::rename(tmp.c_str(), archive_path.c_str()) != 0) {
-                    archive_ok = false;
-                    fail("rename " + tmp + " -> " + archive_path + ": " + std::strerror(errno));
+                std::string why = ok ? "" : "serialize: " + NsError(ser_err, "unknown");
+                // Check what was written: every pipeline must come back from the new file alone.
+                if (ok && !ArchiveFileOk(tmp)) {
+                    ok = false;
+                    why = "the serialized file is not a Metal archive";
                 }
-            } else {
-                archive_ok = false;
-                fail("serialize " + archive_path + ": " + NsError(ser_err, "unknown"));
+                if (ok) {
+                    NSError* open_err = nil;
+                    if (metal4) {
+                        if (@available(macOS 26.0, *)) {
+                            id<MTL4Archive> written = [device newArchiveWithURL:url error:&open_err];
+                            if (!written) { ok = false; why = "reopen: " + NsError(open_err, "unknown"); }
+                            for (PipeJob* j : members) {
+                                if (!ok) break;
+                                NSError* look_err = nil;
+                                if (![written newRenderPipelineStateWithDescriptor:(MTL4RenderPipelineDescriptor*)j->metal4_pd error:&look_err]) {
+                                    ok = false;
+                                    why = "pipeline " + pipelines[j->k]->Key() + " missing from the segment: " + NsError(look_err, "lookup failed");
+                                }
+                            }
+                        }
+                    } else {
+                        MTLBinaryArchiveDescriptor* ad = [[MTLBinaryArchiveDescriptor alloc] init];
+                        ad.url = url;
+                        id<MTLBinaryArchive> written = [device newBinaryArchiveWithDescriptor:ad error:&open_err];
+                        if (!written) { ok = false; why = "reopen: " + NsError(open_err, "unknown"); }
+                        for (PipeJob* j : members) {
+                            if (!ok) break;
+                            MTLRenderPipelineDescriptor* pd = [j->legacy_pd copy];
+                            pd.binaryArchives = @[ written ];
+                            NSError* look_err = nil;
+                            if (![device newRenderPipelineStateWithDescriptor:pd
+                                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                                   reflection:nil
+                                                                        error:&look_err]) {
+                                ok = false;
+                                why = "pipeline " + pipelines[j->k]->Key() + " missing from the segment: " + NsError(look_err, "lookup failed");
+                            }
+                        }
+                    }
+                }
+                if (ok && !store.Commit(tmp, path, keys, why)) ok = false;
+                if (!ok) {
+                    ::unlink(tmp.c_str());
+                    fail("segment " + std::filesystem::path(path).filename().string() + ": " + why);
+                    continue;
+                }
+                ++res.files_written;
+                res.pipelines_compiled += members.size();
             }
-            if (!archive_ok) ::unlink(tmp.c_str());
         }
-        if (archive_ok && !prepared.Save(prepared_path)) fail("cannot write " + prepared_path);
-        if (std::filesystem::exists(archive_path, ec)) res.archive_path = archive_path;
+        res.files_pruned = store.Prune(impl_->prune);
     }
     return res;
 }

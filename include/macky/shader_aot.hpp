@@ -10,21 +10,30 @@
 //     (the format GpuCompiler::OpenArchive in gpu_metal4.mm reads).
 //   MTLBinaryArchive (macOS < 26, or MACKY_GPU_LEGACY=1, the switch metal_backend.mm uses).
 //
-// Files in cache_dir (always ~/Library/Application Support/..., never inside the .app):
-//   pipelines.metallib     : MTLBinaryArchive with the GPU binaries (legacy backend).
-//   prepared.tsv           : AotManifest of what that archive already holds, plus the
-//                            device/OS fingerprint it was built for. A fingerprint mismatch
-//                            (other Mac, macOS update) discards the archive and starts over.
-//   pipelines_mtl4.archive : MTL4Archive (Metal 4 backend). Written whole each time a new
-//                            pipeline appears (tmp + F_FULLFSYNC + rename), with every pipeline
-//                            of that Prepare() call: pipelines a previous call archived but this
-//                            one does not list are dropped from it.
-//   prepared_mtl4.tsv      : the AotManifest of pipelines_mtl4.archive.
-// Archives and manifests depend on GPU and macOS: never committed nor shared. Both backends can
-// share one cache_dir without discarding each other's files.
+// Files (always under ~/Library/Application Support/..., never inside the .app), one folder per
+// backend so both can share a cache_dir:
+//   <cache_dir>/aot_mtl4/   (Metal 4)  and  <cache_dir>/aot_legacy/   (MTLBinaryArchive)
+//     NNNNN-<count>.mtl4archive | .binarchive : write-once segment files of at most kPerFile
+//                         pipelines. A file is never opened to be extended: new pipelines go to a
+//                         new file (VIvid measured that appending to a loaded archive and writing it
+//                         again loses pipelines; NX2Apple / MacNativeGames keep 8 per file, since
+//                         Metal's memory grows almost with the square of the pipelines per archive).
+//     <segment>.keys    : index of the segment (one AotPipelineEntry::Key() per line) behind a stamp
+//                         line: backend, macOS build, GPU and D3D9 translator identity. A stamp that
+//                         does not match, a missing index or a file that is not a Metal fat binary
+//                         discards the segment (it is never handed to Metal: a damaged file crashes
+//                         inside it). Lookups trust the index, so a warm Prepare compiles nothing.
+//     validated.keys    : shaders that compiled and pipelines that compiled but no archive can hold
+//                         (depth-only), behind the same stamp, so a warm start does not redo them.
+//     negative.tsv, guard/ : prep::NegativeCache + prep::CompileGuard (crash memory per pipeline).
+//   Pruning after every Prepare: a segment none of whose pipelines this call asked for is removed
+//   once older than AotPruneOptions::max_age, and the oldest such segments go while the folder is
+//   over max_bytes. Segments that served a pipeline are touched (mtime = last use).
+// Segments depend on GPU and macOS: never committed nor shared.
 // The community manifest (<juego>-mac/shaders/manifest.tsv) uses the same AotManifest format
 // without fingerprint: hashes and pipeline state only, never MSL nor bytecode.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -33,6 +42,10 @@
 #include <vector>
 
 namespace macky {
+
+namespace prep {
+struct RunOptions;
+} // namespace prep
 
 struct AotShaderEntry {
     std::string hash_hex;    // 16 hex digits (HashIrProgram / HashBytecode)
@@ -90,10 +103,18 @@ struct AotResult {
     size_t pipelines_cached = 0;
     size_t errors = 0;
     std::vector<std::string> error_messages;
-    bool metal4 = false;         // the Metal 4 backend did the work
-    // cache_dir/pipelines_mtl4.archive (Metal 4) or cache_dir/pipelines.metallib ("" if
-    // nothing could be written)
-    std::string archive_path;
+    size_t pipelines_skipped = 0; // a crash / timeout verdict for this OS build (CompileGuard)
+    size_t files_written = 0;     // new segment files
+    size_t files_discarded = 0;   // segments dropped at load (stamp, index or header mismatch)
+    size_t files_pruned = 0;      // segments removed by AotPruneOptions
+    bool metal4 = false;          // the Metal 4 backend did the work
+    bool cancelled = false;       // RunOptions::cancel stopped it (nothing half-written)
+    std::string archive_dir;      // <cache_dir>/aot_mtl4 or aot_legacy ("" on an early error)
+};
+
+struct AotPruneOptions {
+    uint64_t max_bytes = 512ull << 20;                         // per backend folder
+    std::chrono::hours max_age = std::chrono::hours(24 * 30); // unused this long: removed
 };
 
 enum class AotBackend : uint32_t {
@@ -116,15 +137,23 @@ public:
     // was requested but is unavailable, so that Prepare() fails instead of falling back.
     AotBackend ResolvedBackend() const;
 
+    void SetPruneOptions(const AotPruneOptions& prune);
+    // Workers and cancel of the parallel steps (prep::RunJobs); default: hw.activecpu, no cancel.
+    void SetRunOptions(const prep::RunOptions& run);
+
     AotResult Prepare(const std::vector<AotShaderEntry>& shaders,
                       const std::vector<AotPipelineEntry>& pipelines,
                       const std::string& cache_dir,
                       AotProgressCallback on_progress = nullptr);
 
-    static constexpr const char* kArchiveName = "pipelines.metallib";
-    static constexpr const char* kPreparedName = "prepared.tsv";
-    static constexpr const char* kMetal4ArchiveName = "pipelines_mtl4.archive";
-    static constexpr const char* kMetal4PreparedName = "prepared_mtl4.tsv";
+    // The CompileGuard / NegativeCache key of a pipeline (16 hex digits of its Key()).
+    static std::string GuardKey(const AotPipelineEntry& p);
+
+    static constexpr uint32_t kPerFile = 8;
+    static constexpr const char* kMetal4Dir = "aot_mtl4";
+    static constexpr const char* kLegacyDir = "aot_legacy";
+    static constexpr const char* kMetal4Ext = ".mtl4archive";
+    static constexpr const char* kLegacyExt = ".binarchive";
 
 private:
     struct Impl;
