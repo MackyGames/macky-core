@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
@@ -72,7 +73,6 @@ struct State {
     uint64_t new_handler = 0;
     uint64_t usermatherr = 0;
     uint64_t tls_exe_atexit_callback = 0;
-    uint64_t unhandled_exception_filter = 0;
     uint32_t error_mode = 0;
     // atexit lists (process-wide, _crt_atexit / _crt_at_quick_exit).
     std::vector<uint64_t> atexit_fns;
@@ -109,6 +109,7 @@ struct State {
         int refs = 1;
     };
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> handles;
+    std::vector<uint32_t> hidden_threads; // NtSetInformationThread(ThreadHideFromDebugger)
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> section_views; // view base -> section
     uint64_t NewHandle(std::shared_ptr<KObject> obj) {
         const uint64_t h = next_handle;
@@ -662,6 +663,40 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
         if (ret_p) e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
         return status;
+    });
+    // Thread handle -> thread id (the current thread's pseudo handle, or a handle CreateThread returned).
+    auto thread_id = [st](uint64_t h) -> uint32_t {
+        if (h == kCurrentThreadPseudo) return X64HybridExecutor::kGuestThreadId;
+        auto it = st->handles.find(h);
+        return it != st->handles.end() && it->second->kind == State::KObject::Thread ? it->second->thread_id : 0;
+    };
+    // NtSetInformationThread(Thread, ThreadInformationClass, Buffer, Length). ThreadHideFromDebugger (0x11, the
+    // anti-debug call AoMRT_s.exe makes from its exception hook's code, wrapper 0x1438c63c2): no buffer, Length 0,
+    // STATUS_SUCCESS (there is no debugger to hide from; the state is kept for the query); a Length other than 0 is
+    // STATUS_INFO_LENGTH_MISMATCH, as on Windows.
+    ex.RegisterSyscall("NtSetInformationThread", [st, thread_id](E& e) -> uint32_t {
+        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull;
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
+        const uint32_t tid = thread_id(e.SyscallArg(0));
+        if (tid == 0) return kStatusInvalidHandle;
+        if (cls != 0x11) { e.StopSyscall("ThreadInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
+        if (len != 0) return kStatusInfoLengthMismatch;
+        if (std::find(st->hidden_threads.begin(), st->hidden_threads.end(), tid) == st->hidden_threads.end()) st->hidden_threads.push_back(tid);
+        return kStatusSuccess;
+    });
+    // NtQueryInformationThread(Thread, ThreadInformationClass, Buffer, Length, PULONG ReturnLength):
+    // ThreadHideFromDebugger (0x11) as a BOOLEAN (Length must be 1).
+    ex.RegisterSyscall("NtQueryInformationThread", [st, thread_id](E& e) -> uint32_t {
+        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
+        const uint32_t tid = thread_id(e.SyscallArg(0));
+        if (tid == 0) return kStatusInvalidHandle;
+        if (cls != 0x11) { e.StopSyscall("ThreadInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
+        if (len != 1) return kStatusInfoLengthMismatch;
+        const uint8_t hidden = std::find(st->hidden_threads.begin(), st->hidden_threads.end(), tid) != st->hidden_threads.end() ? 1 : 0;
+        if (!e.WriteMem(out, &hidden, 1)) return kStatusAccessViolation;
+        if (ret_p) e.WriteU32(ret_p, 1);
+        return kStatusSuccess;
     });
     // NtQuerySystemInformation(SystemInformationClass, Buffer, Length, PULONG ReturnLength)
     ex.RegisterSyscall("NtQuerySystemInformation", [st](E& e) -> uint32_t {
@@ -1880,11 +1915,6 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         st->error_mode = static_cast<uint32_t>(e.Arg(0));
         return true;
     });
-    reg("SetUnhandledExceptionFilter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, st->unhandled_exception_filter);
-        st->unhandled_exception_filter = e.Arg(0);
-        return true;
-    });
     reg("IsDebuggerPresent", [](X64CpuState& cpu, X64HybridExecutor&) {
         Ret(cpu, 0);
         return true;
@@ -1959,6 +1989,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64TimeShims(ex);
     // RtlGenRandom / BCryptGenRandom / CryptGenRandom / ProcessPrng / rand_s: x64_random.cpp.
     RegisterX64RandomShims(ex, config.random_seed, [errno_va](X64HybridExecutor& e, uint32_t v) { e.WriteU32(errno_va(e), v); });
+    // Guest exceptions (KiUserExceptionDispatcher, VEH/SEH, NtContinue, SetUnhandledExceptionFilter...): x64_exceptions.cpp.
+    RegisterX64ExceptionShims(ex);
     reg("QueryPerformanceCounter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, 1);
         return e.WriteU64(e.Arg(0), VirtualMicros(*st, e) * 10); // 10 MHz

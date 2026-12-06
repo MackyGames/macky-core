@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1626,7 +1628,7 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    X64RunResult r = ex.RunFromEntry(13093122); // FileTimeToSystemTime was dispatched at step 13092855
+    X64RunResult r = ex.RunFromEntry(13152348); // FileTimeToSystemTime was dispatched at step 13152081
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -1981,6 +1983,469 @@ void TestVirtualAllocAfterFixedReservation() {
 
 } // namespace rnd
 
+// ---------------------------------------------------------------------------------------------
+// Guest exceptions (x64_exceptions.cpp): every case runs as guest code and enters through the
+// guest-visible ntdll!KiUserExceptionDispatcher, like a fault on Windows x64.
+namespace exc {
+
+using macky::X64ExceptionCounters;
+constexpr uint64_t kCounter = 0x11000, kVerdict = 0x11008, kSehCells = 0x11010, kHookCells = 0x11040, kSkip = 0x11080,
+                   kLog = 0x11100, kTable = 0x11600, kUnwind = 0x11700, kArgs = 0x11800, kSlot = 0x11900;
+constexpr uint32_t kContinueExecution = 0xFFFFFFFFu, kContinueSearch = 0;
+
+struct Env {
+    X64HybridExecutor ex;
+    uint64_t ntdll = 0, k32 = 0;
+    Code c;
+    Env() {
+        Code ret;
+        ret.Emit({0xC3});
+        Setup(ex, ret);
+        macky::X64CrtShimConfig cfg;
+        macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+        assert(ex.AddLoaderModule("ntdll.dll") && ex.AddLoaderModule("kernel32.dll"));
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flush the loader tables
+        ntdll = ex.LoaderModuleBase("ntdll.dll");
+        k32 = ex.LoaderModuleBase("kernel32.dll");
+        assert(ntdll && k32);
+    }
+    uint64_t Nt(const char* n) { const uint64_t f = FindExport(ex, ntdll, n); assert(f); return f; }
+    uint64_t K32(const char* n) { const uint64_t f = FindExport(ex, k32, n); assert(f); return f; }
+    void Load() { assert(c.b.size() < 0x1000 && ex.WriteMem(kCode, c.b.data(), c.b.size())); }
+    uint64_t U64(uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; }
+    void Put(uint64_t va, uint64_t v) { assert(ex.WriteU64(va, v)); }
+    // movabs rax, f; call rax
+    void CallAbs(uint64_t f) { c.Emit({0x48, 0xB8}); c.Imm64(f); c.Emit({0xFF, 0xD0}); }
+    // Guest PVECTORED_EXCEPTION_HANDLER: logs record + context fields (64 bytes per call at kLog:
+    // code, address, nparams, info[0], info[1], ctx.Rip, ctx.EFlags, info[2]), adds kSkip[n] to
+    // ctx.Rip, returns the dword at kVerdict.
+    uint64_t Recorder() {
+        const uint64_t at = c.Here();
+        c.Emit({0x49, 0xBB}); c.Imm64(kCounter);               // movabs r11, counter
+        c.Emit({0x4D, 0x8B, 0x0B, 0x4D, 0x89, 0xCA, 0x49, 0xC1, 0xE2, 0x06}); // mov r9,[r11]; mov r10,r9; shl r10,6
+        c.Emit({0x49, 0xBB}); c.Imm64(kLog);                   // movabs r11, log
+        c.Emit({0x4D, 0x01, 0xD3, 0x48, 0x8B, 0x01,            // add r11,r10; mov rax,[rcx] (record)
+                0x44, 0x8B, 0x10, 0x4D, 0x89, 0x13,            // code
+                0x4C, 0x8B, 0x50, 0x10, 0x4D, 0x89, 0x53, 0x08, // address
+                0x44, 0x8B, 0x50, 0x18, 0x4D, 0x89, 0x53, 0x10, // nparams
+                0x4C, 0x8B, 0x50, 0x20, 0x4D, 0x89, 0x53, 0x18, // info[0]
+                0x4C, 0x8B, 0x50, 0x28, 0x4D, 0x89, 0x53, 0x20, // info[1]
+                0x48, 0x8B, 0x51, 0x08,                        // mov rdx,[rcx+8] (context)
+                0x4C, 0x8B, 0x92, 0xF8, 0, 0, 0, 0x4D, 0x89, 0x53, 0x28, // Rip
+                0x44, 0x8B, 0x52, 0x44, 0x4D, 0x89, 0x53, 0x30, // EFlags
+                0x4C, 0x8B, 0x50, 0x30, 0x4D, 0x89, 0x53, 0x38}); // info[2]
+        c.Emit({0x49, 0xBA}); c.Imm64(kSkip);                  // movabs r10, skip
+        c.Emit({0x4F, 0x8B, 0x14, 0xCA,                        // mov r10,[r10+r9*8]
+                0x4C, 0x01, 0x92, 0xF8, 0, 0, 0,               // add [rdx+0xF8], r10
+                0x49, 0xFF, 0xC1});                            // inc r9
+        c.Emit({0x49, 0xBB}); c.Imm64(kCounter);
+        c.Emit({0x4D, 0x89, 0x0B});                            // mov [r11], r9
+        c.Emit({0x49, 0xBB}); c.Imm64(kVerdict);
+        c.Emit({0x41, 0x8B, 0x03, 0xC3});                      // mov eax,[r11]; ret
+        return at;
+    }
+    // Handler / filter taking EXCEPTION_POINTERS*: Rip += 2, EXCEPTION_CONTINUE_EXECUTION.
+    uint64_t SkipTwo() {
+        const uint64_t at = c.Here();
+        c.Emit({0x48, 0x8B, 0x41, 0x08, 0x48, 0x83, 0x80, 0xF8, 0, 0, 0, 0x02, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3});
+        return at;
+    }
+    // Language handler (rec, frame, ctx, dc): logs EstablisherFrame and a count at kSehCells,
+    // ctx.Rip += 2, ExceptionContinueExecution.
+    uint64_t SehHandler() {
+        const uint64_t at = c.Here();
+        c.Emit({0x49, 0xBB}); c.Imm64(kSehCells);
+        c.Emit({0x49, 0x89, 0x13, 0x49, 0xFF, 0x43, 0x08,      // mov [r11],rdx; inc qword [r11+8]
+                0x4D, 0x89, 0x4B, 0x10,                        // mov [r11+0x10], r9 (DispatcherContext)
+                0x49, 0x83, 0x80, 0xF8, 0, 0, 0, 0x02,         // add qword [r8+0xF8], 2
+                0x31, 0xC0, 0xC3});                            // xor eax,eax; ret
+        return at;
+    }
+    // One RUNTIME_FUNCTION at kTable for [begin, end) with `sub rsp, 0x28` as its 4-byte prolog and
+    // `handler` (RVA from kCode) as its exception handler; `data` follows as HandlerData. Registered
+    // through the guest's RtlAddFunctionTable.
+    void FunctionTable(uint64_t begin, uint64_t end, uint64_t handler, const std::vector<uint32_t>& data = {}) {
+        const uint32_t rt[3] = {static_cast<uint32_t>(begin - kCode), static_cast<uint32_t>(end - kCode),
+                                static_cast<uint32_t>(kUnwind - kCode)};
+        assert(ex.WriteMem(kTable, rt, sizeof(rt)));
+        std::vector<uint8_t> ui = {0x09, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00}; // v1|EHANDLER, prolog 4, UWOP_ALLOC_SMALL 0x28
+        const uint32_t h = static_cast<uint32_t>(handler - kCode);
+        ui.insert(ui.end(), reinterpret_cast<const uint8_t*>(&h), reinterpret_cast<const uint8_t*>(&h) + 4);
+        for (uint32_t d : data) ui.insert(ui.end(), reinterpret_cast<const uint8_t*>(&d), reinterpret_cast<const uint8_t*>(&d) + 4);
+        assert(ex.WriteMem(kUnwind, ui.data(), ui.size()));
+        assert(ex.CallGuest(Nt("RtlAddFunctionTable"), {kTable, 1, kCode}) == 1);
+    }
+    struct Log { uint32_t code; uint64_t address; uint32_t nparams; uint64_t info0, info1, rip; uint32_t eflags; uint64_t info2; };
+    Log Entry(size_t i) {
+        const uint64_t b = kLog + 64 * i;
+        return {static_cast<uint32_t>(U64(b)), U64(b + 8), static_cast<uint32_t>(U64(b + 0x10)), U64(b + 0x18), U64(b + 0x20),
+                U64(b + 0x28), static_cast<uint32_t>(U64(b + 0x30)), U64(b + 0x38)};
+    }
+    void Skips(std::initializer_list<uint64_t> s) { uint64_t at = kSkip; for (uint64_t v : s) { Put(at, v); at += 8; } }
+    void AddVeh(uint64_t handler, uint32_t verdict) {
+        assert(ex.WriteU32(kVerdict, verdict));
+        assert(ex.CallGuest(K32("AddVectoredExceptionHandler"), {1, handler}) != 0);
+    }
+};
+
+// Which undecodable bytes are guest exceptions and which are executor gaps.
+void TestClassifier() {
+    auto cls = [](std::initializer_list<uint8_t> b) { std::vector<uint8_t> v(b); return macky::X64ClassifyUndecodable(v.data(), v.size()); };
+    using namespace macky;
+    assert(cls({0x0F, 0x0B}) == kX64StatusIllegalInstruction);              // ud2
+    assert(cls({0x0F, 0xFF, 0x00}) == kX64StatusIllegalInstruction);        // ud0
+    assert(cls({0x06}) == kX64StatusIllegalInstruction);                    // push es (i64)
+    assert(cls({0xD5, 0x08, 0x5A, 0x2C}) == kX64StatusIllegalInstruction);  // AoMRT 0x143778d44 (encrypted)
+    assert(cls({0x62, 0xF1, 0x7C, 0x48, 0x58, 0xC1}) == kX64StatusIllegalInstruction); // EVEX: no AVX-512 in CPUID
+    assert(cls({0x66, 0xC5, 0xF8, 0x58, 0xC1}) == kX64StatusIllegalInstruction); // VEX after 66
+    assert(cls({0xF4}) == kX64StatusPrivilegedInstruction);                 // hlt
+    assert(cls({0xFA}) == kX64StatusPrivilegedInstruction);                 // cli
+    assert(cls({0xF3, 0x6C}) == kX64StatusPrivilegedInstruction);           // rep insb (AoMRT port-I/O trap)
+    assert(cls({0x0F, 0x20, 0xC0}) == kX64StatusPrivilegedInstruction);     // mov rax, cr0
+    assert(cls({0x0F, 0xA2}) == 0);                                         // cpuid: valid, an executor gap if missing
+    assert(cls({0xC5, 0xF8, 0x58, 0xC1}) == 0);                             // vaddps: valid
+    assert(cls({0x0F}) == 0);                                               // truncated: never guessed
+    std::cout << "[x64_hybrid] exceptions: invalid vs unsupported bytes (#UD, privileged, executor gap) OK" << std::endl;
+}
+
+// VEH takes #UD (ud2, and a one-byte opcode invalid in 64-bit mode), skips it, execution resumes.
+void TestVehIllegalInstruction() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x31, 0xC0});                 // xor eax, eax
+    const uint64_t ud = e.c.Here();
+    e.c.Emit({0x0F, 0x0B});                 // ud2
+    const uint64_t push_es = e.c.Here();
+    e.c.Emit({0x06});                       // invalid in 64-bit mode
+    e.c.Emit({0xB8}); e.c.Imm32(0x1234);    // mov eax, 0x1234
+    e.c.Emit({0xC3});
+    const uint64_t veh = e.Recorder();
+    e.Load();
+    e.Skips({2, 1});
+    e.AddVeh(veh, kContinueExecution);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x1234);
+    assert(e.U64(kCounter) == 2);
+    const auto a = e.Entry(0), b = e.Entry(1);
+    assert(a.code == macky::kX64StatusIllegalInstruction && a.address == ud && a.rip == ud && a.nparams == 0);
+    assert(b.code == macky::kX64StatusIllegalInstruction && b.address == push_es && b.rip == push_es);
+    const auto st = X64ExceptionCounters(e.ex);
+    assert(st.delivered == 2 && st.veh_handled == 2 && st.by_code.at(macky::kX64StatusIllegalInstruction) == 2);
+    std::cout << "[x64_hybrid] exceptions: VEH handles #UD and skips it OK" << std::endl;
+}
+
+// int3 / int 3 / hlt / in: codes, ExceptionAddress, Context.Rip, parameters.
+void TestBreakpointAndPrivileged() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    const uint64_t cc = e.c.Here();
+    e.c.Emit({0xCC});                       // int3
+    const uint64_t cd = e.c.Here();
+    e.c.Emit({0xCD, 0x03});                 // int 3
+    const uint64_t hlt = e.c.Here();
+    e.c.Emit({0xF4});                       // hlt
+    const uint64_t in = e.c.Here();
+    e.c.Emit({0xEC});                       // in al, dx
+    e.c.Emit({0xB8}); e.c.Imm32(0x42);
+    e.c.Emit({0xC3});
+    const uint64_t veh = e.Recorder();
+    e.Load();
+    e.Skips({1, 1, 1, 1});
+    e.AddVeh(veh, kContinueExecution);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x42);
+    assert(e.U64(kCounter) == 4);
+    const auto a = e.Entry(0), b = e.Entry(1), h = e.Entry(2), i = e.Entry(3);
+    // int3: address and Rip at the CC byte, one parameter (BREAKPOINT_BREAK = 0).
+    assert(a.code == macky::kX64StatusBreakpoint && a.address == cc && a.rip == cc && a.nparams == 1 && a.info0 == 0);
+    // int 3 (CD 03): Rip one byte in, on the 03.
+    assert(b.code == macky::kX64StatusBreakpoint && b.address == cd + 1 && b.rip == cd + 1);
+    assert(h.code == macky::kX64StatusPrivilegedInstruction && h.address == hlt && h.rip == hlt && h.nparams == 0);
+    assert(i.code == macky::kX64StatusPrivilegedInstruction && i.address == in && i.rip == in);
+    std::cout << "[x64_hybrid] exceptions: int3 / int 3 / hlt / in (codes and addresses) OK" << std::endl;
+}
+
+// Access violation: ExceptionInformation = {0 read / 1 write / 8 execute, address}.
+void TestAccessViolation() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x48, 0xB8}); e.c.Imm64(0x3008);  // movabs rax, 0x3008 (unmapped)
+    const uint64_t w = e.c.Here();
+    e.c.Emit({0x89, 0x08});                     // mov [rax], ecx
+    const uint64_t rd = e.c.Here();
+    e.c.Emit({0x8B, 0x08});                     // mov ecx, [rax]
+    e.c.Emit({0x48, 0xB8}); e.c.Imm64(0x5000);  // movabs rax, 0x5000
+    e.c.Emit({0xFF, 0xE0});                     // jmp rax (fetch from unmapped)
+    const uint64_t after = e.c.Here();
+    e.c.Emit({0xB8}); e.c.Imm32(0x77);
+    e.c.Emit({0xC3});
+    const uint64_t veh = e.Recorder();
+    e.Load();
+    e.Skips({2, 2, after - 0x5000});            // the execute fault resumes after the jmp
+    e.AddVeh(veh, kContinueExecution);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x77);
+    assert(e.U64(kCounter) == 3);
+    const auto a = e.Entry(0), b = e.Entry(1), c = e.Entry(2);
+    assert(a.code == macky::kX64StatusAccessViolation && a.address == w && a.nparams == 2 && a.info0 == 1 && a.info1 == 0x3008);
+    assert(b.code == macky::kX64StatusAccessViolation && b.address == rd && b.nparams == 2 && b.info0 == 0 && b.info1 == 0x3008);
+    assert(c.code == macky::kX64StatusAccessViolation && c.address == 0x5000 && c.rip == 0x5000 && c.info0 == 8 && c.info1 == 0x5000);
+    std::cout << "[x64_hybrid] exceptions: access violations (read / write / execute, ExceptionInformation) OK" << std::endl;
+}
+
+// Wow64PrepareForException runs first, in guest code, with (ExceptionRecord, ContextRecord) at the
+// Windows offsets (rsp + 0x4F0, rsp); then the VEH.
+void TestWow64HookFirst() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    const uint64_t ud = e.c.Here();
+    e.c.Emit({0x0F, 0x0B, 0xC3});
+    const uint64_t hook = e.c.Here();
+    e.c.Emit({0x49, 0xBB}); e.c.Imm64(kHookCells);
+    e.c.Emit({0x49, 0x89, 0x0B, 0x49, 0x89, 0x53, 0x08,   // mov [r11],rcx; mov [r11+8],rdx
+              0x48, 0x8D, 0x44, 0x24, 0x08, 0x49, 0x89, 0x43, 0x10}); // lea rax,[rsp+8]; mov [r11+0x10],rax
+    e.c.Emit({0x48, 0xB8}); e.c.Imm64(kCounter);
+    e.c.Emit({0x48, 0x8B, 0x00, 0x49, 0x89, 0x43, 0x18,   // [r11+0x18] = VEH calls so far
+              0x8B, 0x01, 0x49, 0x89, 0x43, 0x20, 0xC3}); // [r11+0x20] = record->ExceptionCode; ret
+    const uint64_t veh = e.Recorder();
+    e.Load();
+    e.Skips({2});
+    e.AddVeh(veh, kContinueExecution);
+    e.Put(e.ex.Wow64PrepareForExceptionSlot(), hook);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned);
+    const uint64_t rec = e.U64(kHookCells), ctx = e.U64(kHookCells + 8), rsp = e.U64(kHookCells + 0x10);
+    assert(rec == ctx + 0x4F0 && ctx == rsp && (ctx & 0xF) == 0);
+    assert(e.U64(kHookCells + 0x18) == 0 && e.U64(kCounter) == 1);           // before the VEH
+    assert(static_cast<uint32_t>(e.U64(kHookCells + 0x20)) == macky::kX64StatusIllegalInstruction);
+    uint64_t rip = 0;
+    assert(e.ex.ReadU64(ctx + 0xF8, rip) && rip == e.Entry(0).rip + 2 && e.Entry(0).rip == ud); // VEH wrote the same CONTEXT
+    // Machine frame above the record (the kernel's): Rip, CS 0x33, EFlags, Rsp, SS 0x2B.
+    uint64_t mf_rip = 0, mf_cs = 0;
+    assert(e.ex.ReadU64(ctx + 0x598, mf_rip) && mf_rip == ud && e.ex.ReadU64(ctx + 0x5A0, mf_cs) && mf_cs == 0x33);
+    std::cout << "[x64_hybrid] exceptions: Wow64PrepareForException hook first, (record, context) at rsp+0x4F0 / rsp OK" << std::endl;
+}
+
+// VEH returns EXCEPTION_CONTINUE_SEARCH; the frame's .pdata handler (RtlAddFunctionTable) takes it.
+// leaf = true: the fault is in a function without .pdata (a leaf), called from the one that has it.
+void TestVehThenSeh(bool leaf) {
+    Env e;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});     // sub rsp, 0x28
+    const uint64_t call_f = e.c.Here();
+    e.c.Emit({0xE8}); e.c.Imm32(0);         // call f (patched)
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t leaf_fn = e.c.Here();
+    e.c.Emit({0x0F, 0x0B, 0xC3});           // leaf: ud2; ret
+    const uint64_t f = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});     // sub rsp, 0x28 (prolog)
+    if (leaf) {
+        e.c.Emit({0xE8}); e.c.Imm32(static_cast<uint32_t>(leaf_fn - (e.c.Here() + 4)));
+    } else {
+        e.c.Emit({0x0F, 0x0B});             // ud2
+    }
+    e.c.Emit({0x49, 0xBB}); e.c.Imm64(kSehCells + 0x18);
+    e.c.Emit({0x49, 0x89, 0x23});           // mov [r11], rsp (f's frame)
+    e.c.Emit({0xB8}); e.c.Imm32(7);
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t f_end = e.c.Here();
+    const int32_t rel = static_cast<int32_t>(f - (call_f + 5));
+    std::memcpy(&e.c.b[call_f - kCode + 1], &rel, 4);
+    const uint64_t veh = e.Recorder();
+    const uint64_t seh = e.SehHandler();
+    e.Load();
+    e.Skips({0});
+    e.AddVeh(veh, kContinueSearch);
+    e.FunctionTable(f, f_end, seh);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 7);
+    assert(e.U64(kCounter) == 1 && e.U64(kSehCells + 8) == 1);
+    assert(e.U64(kSehCells) == e.U64(kSehCells + 0x18)); // EstablisherFrame = f's rsp after its prolog
+    // DISPATCHER_CONTEXT: ControlPc inside f (the call's return address for the leaf case), ImageBase, FunctionEntry.
+    const uint64_t dc = e.U64(kSehCells + 0x10);
+    assert(e.U64(dc) == (leaf ? f + 9 : f + 4) && e.U64(dc + 8) == kCode && e.U64(dc + 0x10) == kTable);
+    assert(e.Entry(0).address == (leaf ? leaf_fn : f + 4));
+    const auto st = X64ExceptionCounters(e.ex);
+    assert(st.seh_handled == 1 && st.veh_handled == 0);
+    std::cout << "[x64_hybrid] exceptions: VEH continue-search then .pdata handler" << (leaf ? " (fault in a leaf frame)" : "")
+              << " OK" << std::endl;
+}
+
+// __try / __except through __C_specific_handler: SCOPE_TABLE in HandlerData, EXCEPTION_EXECUTE_HANDLER,
+// RtlUnwindEx back into the frame, the __except block runs with the frame's rsp.
+void TestCSpecificHandler() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    const uint64_t call_g = e.c.Here();
+    e.c.Emit({0xE8}); e.c.Imm32(0);
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t thunk = e.c.Here();
+    e.c.Emit({0xFF, 0x25}); e.c.RipDisp(kSlot); // jmp [__C_specific_handler]
+    const uint64_t g = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    const uint64_t try_begin = e.c.Here();
+    e.c.Emit({0x31, 0xC9, 0xB8, 1, 0, 0, 0, 0x99, 0xF7, 0xF9}); // xor ecx,ecx; mov eax,1; cdq; idiv ecx
+    const uint64_t try_end = e.c.Here();
+    e.c.Emit({0xB8, 1, 0, 0, 0, 0xEB, 0x05});   // mov eax, 1; jmp out
+    const uint64_t except_block = e.c.Here();
+    e.c.Emit({0xB8, 0x0E, 0, 0, 0});            // __except: mov eax, 0xE
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});   // out:
+    const uint64_t g_end = e.c.Here();
+    const int32_t rel = static_cast<int32_t>(g - (call_g + 5));
+    std::memcpy(&e.c.b[call_g - kCode + 1], &rel, 4);
+    e.Load();
+    e.Put(kSlot, e.Nt("__C_specific_handler"));
+    // SCOPE_TABLE: Count 1, {BeginAddress, EndAddress, HandlerAddress = 1 (EXCEPTION_EXECUTE_HANDLER), JumpTarget}.
+    e.FunctionTable(g, g_end, thunk, {1, static_cast<uint32_t>(try_begin - kCode), static_cast<uint32_t>(try_end - kCode), 1,
+                                      static_cast<uint32_t>(except_block - kCode)});
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0xE);
+    const auto st = X64ExceptionCounters(e.ex);
+    assert(st.by_code.at(macky::kX64StatusIntegerDivideByZero) == 1 && st.unwinds == 1);
+    std::cout << "[x64_hybrid] exceptions: __try/__except (__C_specific_handler, RtlUnwindEx) on divide by zero OK" << std::endl;
+}
+
+// RaiseException(code, flags, n, args): record with parameters, ExceptionAddress = return address,
+// EXCEPTION_CONTINUE_EXECUTION returns from RaiseException.
+void TestRaiseException() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28});
+    e.c.Emit({0xB9}); e.c.Imm32(0xE0000001);    // mov ecx, code
+    e.c.Emit({0x31, 0xD2});                     // xor edx, edx
+    e.c.Emit({0x41, 0xB8}); e.c.Imm32(3);       // mov r8d, 3
+    e.c.Emit({0x49, 0xB9}); e.c.Imm64(kArgs);   // movabs r9, args
+    e.CallAbs(e.K32("RaiseException"));
+    const uint64_t after = e.c.Here();
+    e.c.Emit({0xB8}); e.c.Imm32(0x55);
+    e.c.Emit({0x48, 0x83, 0xC4, 0x28, 0xC3});
+    const uint64_t veh = e.Recorder();
+    e.Load();
+    e.Put(kArgs, 0x111); e.Put(kArgs + 8, 0x222); e.Put(kArgs + 16, 0x333);
+    e.Skips({0});
+    e.AddVeh(veh, kContinueExecution);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x55);
+    const auto a = e.Entry(0);
+    assert(a.code == 0xE0000001u && a.address == after && a.rip == after && a.nparams == 3);
+    assert(a.info0 == 0x111 && a.info1 == 0x222 && a.info2 == 0x333);
+    assert(X64ExceptionCounters(e.ex).raised == 1);
+    // Nobody handles it: the run ends with the code and address (second chance).
+    Env u;
+    u.c = e.c;
+    u.Load();
+    r = u.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::UnhandledException && r.exception_code == 0xE0000001u && r.exception_address == after);
+    std::cout << "[x64_hybrid] exceptions: RaiseException with parameters (handled, then unhandled) OK" << std::endl;
+}
+
+// A VEH that never returns: NtContinue (syscall through the ntdll stub) with a modified CONTEXT, as
+// AoMRT's hook does. Rax, a nonvolatile (R12) and Rip come from the CONTEXT.
+void TestNtContinue() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0x41, 0x54, 0x48, 0x83, 0xEC, 0x20});  // push r12; sub rsp, 0x20
+    e.c.Emit({0x31, 0xC0, 0x45, 0x31, 0xE4});        // xor eax,eax; xor r12d,r12d
+    e.c.Emit({0x0F, 0x0B});                          // ud2
+    e.c.Emit({0x4C, 0x89, 0xE2});                    // mov rdx, r12
+    e.c.Emit({0x48, 0x83, 0xC4, 0x20, 0x41, 0x5C, 0xC3});
+    const uint64_t veh = e.c.Here();
+    e.c.Emit({0x48, 0x83, 0xEC, 0x28,                // sub rsp, 0x28
+              0x48, 0x8B, 0x41, 0x08,                // mov rax, [rcx+8]
+              0x48, 0xC7, 0x40, 0x78, 0x77, 0, 0, 0, // ctx.Rax = 0x77
+              0x48, 0xC7, 0x80, 0xD8, 0, 0, 0, 0x99, 0, 0, 0, // ctx.R12 = 0x99
+              0x48, 0x83, 0x80, 0xF8, 0, 0, 0, 0x02, // ctx.Rip += 2
+              0x48, 0x89, 0xC1, 0x31, 0xD2});        // mov rcx, rax; xor edx, edx
+    e.CallAbs(e.Nt("NtContinue"));
+    e.c.Emit({0xCC});                                // never reached
+    e.Load();
+    assert(e.ex.CallGuest(e.Nt("RtlAddVectoredExceptionHandler"), {0, veh}) != 0);
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned);
+    assert(r.final_cpu.gpr[X64CpuState::RAX] == 0x77 && r.final_cpu.gpr[X64CpuState::RDX] == 0x99);
+    const auto st = X64ExceptionCounters(e.ex);
+    assert(st.nt_continue == 1 && st.veh_handled == 0);
+    std::cout << "[x64_hybrid] exceptions: NtContinue from a handler with a modified CONTEXT OK" << std::endl;
+}
+
+// Unhandled: second chance ends the run; then SetUnhandledExceptionFilter's filter fixes it.
+void TestUnhandledAndTopFilter() {
+    Env e;
+    const uint64_t main = e.c.Here();
+    const uint64_t ud = e.c.Here();
+    e.c.Emit({0x0F, 0x0B});
+    e.c.Emit({0xB8}); e.c.Imm32(0x99);
+    e.c.Emit({0xC3});
+    const uint64_t filter = e.SkipTwo();
+    e.Load();
+    X64RunResult r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::UnhandledException && r.exception_code == macky::kX64StatusIllegalInstruction &&
+           r.exception_address == ud);
+    assert(X64ExceptionCounters(e.ex).unhandled == 1);
+    assert(e.ex.CallGuest(e.K32("SetUnhandledExceptionFilter"), {filter}) == 0);
+    r = e.ex.Run(main, 10000);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x99);
+    assert(X64ExceptionCounters(e.ex).filter_handled == 1);
+    std::cout << "[x64_hybrid] exceptions: second chance stop, top-level filter OK" << std::endl;
+}
+
+// The guest reads KiUserExceptionDispatcher and finds the Windows instructions (nothing patched in).
+void TestKiBytesGuestVisible() {
+    Env e;
+    const uint64_t ki = e.Nt("KiUserExceptionDispatcher");
+    uint8_t b[0x2B] = {};
+    assert(e.ex.ReadMem(ki, b, sizeof(b)));
+    const uint8_t head[] = {0xFC, 0x48, 0x8B, 0x05};
+    const uint8_t mid[] = {0x48, 0x85, 0xC0, 0x74, 0x0D, 0x48, 0x89, 0xE2, 0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, 0xFF, 0xD0,
+                           0x48, 0x89, 0xE2, 0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, 0xE8};
+    assert(std::memcmp(b, head, 4) == 0 && std::memcmp(b + 8, mid, sizeof(mid)) == 0 && b[0x2A] == 0xCC);
+    std::cout << "[x64_hybrid] exceptions: KiUserExceptionDispatcher bytes are the real prologue OK" << std::endl;
+}
+
+// 100k #UD traps through KiUserExceptionDispatcher + one VEH: time per trap.
+void TestTrapBenchmark() {
+    Env e;
+    constexpr uint32_t kTraps = 100000;
+    const uint64_t main = e.c.Here();
+    e.c.Emit({0xB9}); e.c.Imm32(kTraps);           // mov ecx, n
+    e.c.Emit({0x0F, 0x0B, 0xFF, 0xC9, 0x75, 0xFA}); // L: ud2; dec ecx; jnz L
+    e.c.Emit({0xC3});
+    const uint64_t veh = e.SkipTwo();
+    e.Load();
+    assert(e.ex.CallGuest(e.K32("AddVectoredExceptionHandler"), {1, veh}) != 0);
+    macky::SetX64ExceptionTrace(e.ex, true, 256, false); // the AoMRT configuration: dedup keeps it O(1)
+    const auto t0 = std::chrono::steady_clock::now();
+    X64RunResult r = e.ex.Run(main, 100000000);
+    const auto t1 = std::chrono::steady_clock::now();
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RCX] == 0);
+    const auto st = X64ExceptionCounters(e.ex);
+    assert(st.delivered == kTraps && st.veh_handled == kTraps);
+    const auto tr = macky::X64ExceptionTrace(e.ex);
+    assert(tr.size() == 1 && tr[0].count == kTraps);
+    const double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / kTraps;
+    std::printf("[x64_hybrid] exceptions: %u #UD traps (Ki + VEH + NtContinue path) %.2f us/trap, %.1f guest steps/trap OK\n",
+                kTraps, us, static_cast<double>(r.steps) / kTraps);
+}
+
+void TestExceptions() {
+    TestClassifier();
+    TestVehIllegalInstruction();
+    TestBreakpointAndPrivileged();
+    TestAccessViolation();
+    TestWow64HookFirst();
+    TestVehThenSeh(false);
+    TestVehThenSeh(true);
+    TestCSpecificHandler();
+    TestRaiseException();
+    TestNtContinue();
+    TestUnhandledAndTopFilter();
+    TestKiBytesGuestVisible();
+    TestTrapBenchmark();
+}
+
+} // namespace exc
+
 // Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Entry 0x1436f9e70 calls
 // __security_init_cookie (0x1436fab38), which reads GetSystemTimeAsFileTime, GetCurrentThreadId,
 // GetCurrentProcessId and QueryPerformanceCounter, then jumps to __scrt_common_main_seh.
@@ -2034,12 +2499,25 @@ void TestVirtualAllocAfterFixedReservation() {
 //    athens.dat backwards (0x1438b7d2c) for a trailer, then keeps running initializers (RtlAllocateHeap,
 //    memcpy, strncmp loops) for ~260 M steps (about 70 s). VirtualAlloc(NULL) used to place that view below the
 //    arena, over unmapped memory, once the guest had reserved 0x147147000 (fixed: TestVirtualAllocAfterFixedReservation).
-//  - Stop (272,915,949 steps): UnsupportedInstruction at 0x143778d44, reached by the direct CALL at
-//    0x14376bf5c. The function body there is still encrypted (d5 08 5a 2c a4 95 ...; the plain code ends at
-//    0x143778d3c). The last syscalls were NtProtectVirtualMemory (0x1438b7aaa) and NtFlushInstructionCache
-//    (0x1438b7b1d), then 0x14389cf29 -> 0x14376bf4f. Not a missing import: the encrypted function is probably
-//    meant to fault (#UD) and be decrypted by a vectored exception handler (exception delivery,
-//    KiUserExceptionDispatcher / Wow64PrepareForException hook 0x143896b99).
+//  - Encrypted code, decrypted on #UD (x64_exceptions.cpp): at ~272.9 M steps the direct CALL at 0x14376bf5c
+//    (right after NtProtectVirtualMemory + NtFlushInstructionCache) lands on 0x143778d44, still encrypted
+//    (d5 08 5a 2c ...). Those bytes are invalid opcodes, so the CPU raises #UD (0xC000001D) and the kernel
+//    enters ntdll!KiUserExceptionDispatcher, which calls the Wow64PrepareForException hook first. The hook
+//    (0x143896b99, installed by 0x14376a0c6) saves the registers and calls 0x14377972c: for 0xC000001D it
+//    skips a real `0f 0b` (Rip += 2), otherwise it looks Rip up in its map ([0x1453da238]) and decrypts that
+//    function in place (0x1438975a8); 0xC0000096 with `f3 6c` at Rip is its port-I/O map ([0x1453da278]);
+//    80000003 / 80000004 / Dr7 != 0 go to its debug-register path. Then, in mode [[0x1453da1d8]] == 0, it
+//    resumes with NtContinue(Context, FALSE) through its own SYSCALL wrapper (0x14389cf18 -> 0x1438b79f1).
+//    No VEH is registered. Five such traps (0x143778d44, 0x14377965c, 0x14377966a, 0x14377966b, 0x14379f2d8),
+//    each resumed at the decrypted code. Then NtSetInformationThread(-2, ThreadHideFromDebugger, NULL, 0)
+//    (wrapper 0x1438c63c2).
+//  - Stop (273,179,125 steps; the counts before it also grew with the two syscalls and the exception exports
+//    added to ntdll, which the export walks above visit): syscall 3, NtCreateEvent (not implemented), from the
+//    `syscall; ret` gadget at 0x4000106f0 (the anti-tamper's RWX page). Arguments: &handle, EVENT_ALL_ACCESS
+//    (0x1F0003), OBJECT_ATTRIBUTES without a name (Attributes 0x20), NotificationEvent. Called by the
+//    CreateEvent-like helper 0x14389b794 (wrapper 0x1438c701a) from 0x1437a0005, in the function decrypted at
+//    0x14379f2d8, which then stores the handle at [0x1453ddc38] and calls 0x1437a0538 (still encrypted).
+//    Next subsystem: NT synchronization objects (events, then likely threads).
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -2086,6 +2564,7 @@ void TestAomRetoldPrologue() {
         assert(t.reason == X64StopReason::Returned);
     }
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
+    macky::SetX64ExceptionTrace(ex, true, 256, std::getenv("MACKY_X64_EXCEPTIONS") != nullptr);
     X64RunResult r = ex.RunFromEntry(300000000);
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
@@ -2112,6 +2591,28 @@ void TestAomRetoldPrologue() {
             std::printf("\n");
         }
     }
+    if (const char* dir = std::getenv("MACKY_X64_DUMP_DIR")) {
+        // Host-side diagnostics: the whole image as the guest sees it at the stop, plus the stack.
+        const auto dump = [&](uint64_t va, uint64_t size, const char* name) {
+            std::vector<uint8_t> buf(size);
+            for (uint64_t off = 0; off < size; off += 0x1000) ex.ReadMem(va + off, buf.data() + off, std::min<uint64_t>(0x1000, size - off));
+            FILE* f = std::fopen((std::string(dir) + "/" + name).c_str(), "wb");
+            if (f) { std::fwrite(buf.data(), 1, buf.size(), f); std::fclose(f); }
+        };
+        dump(ex.ImageBase(), 0x5400000, "image.bin");
+        dump(X64HybridExecutor::kStackLimit, 0x100000, "stack.bin");
+        for (int i = 0; i < 16; ++i) std::printf("[x64_hybrid]   r%d=0x%llx\n", i, (unsigned long long)r.final_cpu.gpr[i]);
+        const auto& log = ex.ImportLog();
+        for (size_t i = log.size() > 40 ? log.size() - 40 : 0; i < log.size(); ++i)
+            std::printf("[x64_hybrid]   log %s!%s caller 0x%llx ret 0x%llx step %llu\n", log[i].dll.c_str(), log[i].function.c_str(),
+                        (unsigned long long)log[i].caller_rip, (unsigned long long)log[i].return_address, (unsigned long long)log[i].step);
+    }
+    const macky::X64ExceptionStats exc = macky::X64ExceptionCounters(ex);
+    std::printf("[x64_hybrid]   guest exceptions: %llu delivered, %llu NtContinue, %zu distinct (code, rip):",
+                static_cast<unsigned long long>(exc.delivered), static_cast<unsigned long long>(exc.nt_continue),
+                macky::X64ExceptionTrace(ex).size());
+    for (const auto& [code, n] : exc.by_code) std::printf(" 0x%08x x%llu", code, static_cast<unsigned long long>(n));
+    std::printf("\n");
     // Distinct imports, in first-call order.
     std::vector<std::string> seen;
     for (const auto& call : ex.ImportLog()) {
@@ -2173,12 +2674,26 @@ void TestAomRetoldPrologue() {
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
                called("FileTimeToSystemTime"));
         // The random family ran (RtlGenRandom: 16 bytes into .data (0x1453e4838), twice 32 bytes on the stack, all
-        // from 0x143923601), then the 6 MB view of athens.dat was scanned. Stop: a direct CALL (0x14376bf5c) into
-        // 0x143778d44, whose first bytes are still encrypted (d5 08 5a 2c ...: invalid opcode).
+        // from 0x143923601), then the 6 MB view of athens.dat was scanned.
         assert(called("SystemFunction036"));
-        assert(r.reason == X64StopReason::UnsupportedInstruction);
-        assert(r.rip == 0x143778d44ull);
-        assert(r.steps == 272915949ull);
+        // Encrypted functions decrypted on #UD (see the comment above): five C000001D, each taken by the
+        // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
+        assert(exc.delivered == 5 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 5);
+        assert(exc.nt_continue == 5 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        const auto trace = macky::X64ExceptionTrace(ex);
+        const uint64_t first_rips[] = {0x143778d44ull, 0x14377965cull, 0x14377966aull, 0x14377966bull, 0x14379f2d8ull};
+        assert(trace.size() == 5);
+        for (size_t i = 0; i < trace.size(); ++i) {
+            assert(trace[i].rip == first_rips[i] && trace[i].count == 1);
+            assert(trace[i].handler == "Wow64PrepareForException 0x143896b99" && trace[i].outcome.rfind("NtContinue -> ", 0) == 0);
+        }
+        assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11), from 0x1438c63c2
+        // Stop: NtCreateEvent (number 3) from the anti-tamper's `syscall; ret` gadget in its RWX page, not implemented
+        // yet: the next subsystem (NT synchronization objects).
+        assert(r.reason == X64StopReason::Syscall);
+        assert(r.rip == 0x4000106f0ull);
+        assert(r.error.find("NtCreateEvent") != std::string::npos);
+        assert(r.steps == 273179125ull);
     }
 }
 
@@ -2202,6 +2717,7 @@ int main() {
     rnd::TestRandomFamily();
     rnd::TestRandomCryptoApi();
     rnd::TestVirtualAllocAfterFixedReservation();
+    exc::TestExceptions();
     TestAomRetoldPrologue();
     TestAomClockFlag();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;

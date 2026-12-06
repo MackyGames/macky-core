@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 
 #include <algorithm>
@@ -49,6 +50,7 @@ const char* X64StopReasonName(X64StopReason reason) {
         case X64StopReason::MemoryFault: return "MemoryFault";
         case X64StopReason::Breakpoint: return "Breakpoint";
         case X64StopReason::DivideError: return "DivideError";
+        case X64StopReason::UnhandledException: return "UnhandledException";
         case X64StopReason::ShimFailed: return "ShimFailed";
         case X64StopReason::ExitRequested: return "ExitRequested";
         case X64StopReason::Syscall: return "Syscall";
@@ -166,8 +168,14 @@ class X64HybridExecutor::Interp {
 public:
     Interp(X64HybridExecutor& exec) : ex_(exec), cpu_(exec.cpu_) {}
 
-    // Executes one instruction at cpu.rip. Throws Fault on a stop.
+    // Executes one instruction at cpu.rip. Throws Fault on a stop. The common guest traps (ud2, int3,
+    // int 3, undecodable bytes in the one-byte map) do not throw: Step returns with Trapped() set and
+    // the CPU untouched, because a C++ throw costs ~20 us on the host and some games trap millions of times.
     void Step();
+    bool Trapped() const { return trapped_; }
+    const X64CpuException& Trap() const { return trap_; }
+    X64StopReason TrapReason() const { return trap_reason_; }
+    const char* TrapMessage() const { return trap_message_; } // null: describe the bytes (DescribeUndecodable)
 
 private:
     using Fault = X64HybridExecutor::Fault;
@@ -198,7 +206,47 @@ private:
     X64CpuState& cpu_;
 
     [[noreturn]] void Throw(X64StopReason r, const std::string& msg) { throw Fault{r, msg}; }
+    // Non-throwing fault at instruction level (see Step): `r` / `msg` are the stop when it cannot be delivered.
+    bool trapped_ = false;
+    X64CpuException trap_{};
+    X64StopReason trap_reason_ = X64StopReason::Breakpoint;
+    const char* trap_message_ = nullptr;
+    void SetTrap(X64StopReason r, const char* msg, uint32_t code, uint64_t address, uint32_t nparams = 0) {
+        trapped_ = true;
+        trap_reason_ = r;
+        trap_message_ = msg;
+        trap_ = X64CpuException{};
+        trap_.code = code;
+        trap_.address = trap_.context_rip = address;
+        trap_.nparams = nparams;
+    }
+    // A fault the guest may handle (x64_exceptions.hpp): `reason` / `msg` are the stop when it cannot be delivered.
+    [[noreturn]] void Raise(X64StopReason r, const char* msg, uint32_t code, uint32_t nparams = 0, uint64_t p0 = 0, uint64_t p1 = 0) {
+        Fault f{r, msg};
+        f.exception.code = code;
+        f.exception.address = f.exception.context_rip = start_;
+        f.exception.nparams = nparams;
+        f.exception.params[0] = p0;
+        f.exception.params[1] = p1;
+        throw f;
+    }
     [[noreturn]] void Unsupported() {
+        // The fetch ran into unmapped memory before the instruction was complete: an execute fault there.
+        if (pos_ >= avail_ && avail_ < 15) {
+            const uint64_t va = start_ + avail_;
+            char text[128];
+            std::snprintf(text, sizeof(text), "instruction fetch at 0x%llx (rip 0x%llx)", static_cast<unsigned long long>(va),
+                          static_cast<unsigned long long>(start_));
+            Raise(X64StopReason::MemoryFault, text, kX64StatusAccessViolation, 2, 8, va);
+        }
+        // Bytes that are not a valid instruction on the CPU we report (or need CPL 0) raise #UD / #GP
+        // in the guest; anything else is valid x64 this interpreter lacks: an executor stop.
+        if (const uint32_t code = X64ClassifyUndecodable(buf_, avail_)) {
+            Fault f{X64StopReason::UnsupportedInstruction, std::string()}; // text built only if it is not delivered
+            f.exception.code = code;
+            f.exception.address = f.exception.context_rip = start_;
+            throw f;
+        }
         char text[160];
         int n = std::snprintf(text, sizeof(text), "unsupported instruction at 0x%llx:", static_cast<unsigned long long>(start_));
         for (size_t i = 0; i < std::min<size_t>(avail_, 12) && n < 150; ++i) {
@@ -210,7 +258,25 @@ private:
         char text[160];
         std::snprintf(text, sizeof(text), "%s of %zu bytes at 0x%llx (rip 0x%llx)", write ? "write" : "read", size,
                       static_cast<unsigned long long>(va), static_cast<unsigned long long>(start_));
-        Throw(X64StopReason::MemoryFault, text);
+        // EXCEPTION_ACCESS_VIOLATION: [0] = 0 read / 1 write, [1] = the first inaccessible byte.
+        uint64_t bad = va;
+        for (size_t i = 0; i < size; ++i) {
+            if (!ex_.mem_.IsMapped(va + i, 1)) { bad = va + i; break; }
+        }
+        Raise(X64StopReason::MemoryFault, text, kX64StatusAccessViolation, 2, write ? 1 : 0, bad);
+    }
+    // PAGE_GUARD: the first touch of a guard page raises STATUS_GUARD_PAGE_VIOLATION and drops the guard.
+    void GuardCheck(uint64_t va, size_t size, uint64_t kind) {
+        const uint64_t last = va + (size ? size - 1 : 0);
+        for (uint64_t page = va & ~(kPageSize - 1); page <= (last & ~(kPageSize - 1)); page += kPageSize) {
+            if (ex_.IsGuardPage(page)) {
+                ex_.UpdateGuardPages(page, page + kPageSize, 0);
+                char text[128];
+                std::snprintf(text, sizeof(text), "guard page at 0x%llx (rip 0x%llx)", static_cast<unsigned long long>(va),
+                              static_cast<unsigned long long>(start_));
+                Raise(X64StopReason::MemoryFault, text, kX64StatusGuardPageViolation, 2, kind, va);
+            }
+        }
     }
 
     // ---- fetch ----
@@ -234,15 +300,23 @@ private:
 
     // ---- memory ----
     uint64_t Load(uint64_t va, int size) {
+        if (!ex_.guard_pages_.empty()) GuardCheck(va, static_cast<size_t>(size), 0);
         uint64_t v = 0;
         if (!ex_.mem_.Read(va, &v, static_cast<size_t>(size))) MemFault(va, size, false);
         return v;
     }
     void Store(uint64_t va, uint64_t v, int size) {
+        if (!ex_.guard_pages_.empty()) GuardCheck(va, static_cast<size_t>(size), 1);
         if (!ex_.mem_.Write(va, &v, static_cast<size_t>(size))) MemFault(va, size, true);
     }
-    void LoadBytes(uint64_t va, void* dst, size_t n) { if (!ex_.mem_.Read(va, dst, n)) MemFault(va, n, false); }
-    void StoreBytes(uint64_t va, const void* src, size_t n) { if (!ex_.mem_.Write(va, src, n)) MemFault(va, n, true); }
+    void LoadBytes(uint64_t va, void* dst, size_t n) {
+        if (!ex_.guard_pages_.empty()) GuardCheck(va, n, 0);
+        if (!ex_.mem_.Read(va, dst, n)) MemFault(va, n, false);
+    }
+    void StoreBytes(uint64_t va, const void* src, size_t n) {
+        if (!ex_.guard_pages_.empty()) GuardCheck(va, n, 1);
+        if (!ex_.mem_.Write(va, src, n)) MemFault(va, n, true);
+    }
     void Push(uint64_t v) {
         cpu_.gpr[X64CpuState::RSP] -= 8;
         Store(cpu_.gpr[X64CpuState::RSP], v, 8);
@@ -537,18 +611,18 @@ void X64HybridExecutor::Interp::Group3(int size) {
         default: { // DIV / IDIV
             uint64_t d = ReadRM(size) & Mask(size);
             bool sign = (reg_ & 7) == 7;
-            if (d == 0) Throw(X64StopReason::DivideError, "divide by zero");
+            if (d == 0) Raise(X64StopReason::DivideError, "divide by zero", kX64StatusIntegerDivideByZero);
             if (size == 8) {
                 unsigned __int128 n = (static_cast<unsigned __int128>(cpu_.gpr[R::RDX]) << 64) | cpu_.gpr[R::RAX];
                 if (sign) {
                     __int128 sn = static_cast<__int128>(n);
                     __int128 q = sn / static_cast<int64_t>(d), rm = sn % static_cast<int64_t>(d);
-                    if (q > INT64_MAX || q < INT64_MIN) Throw(X64StopReason::DivideError, "idiv overflow");
+                    if (q > INT64_MAX || q < INT64_MIN) Raise(X64StopReason::DivideError, "idiv overflow", kX64StatusIntegerOverflow);
                     cpu_.gpr[R::RAX] = static_cast<uint64_t>(q);
                     cpu_.gpr[R::RDX] = static_cast<uint64_t>(rm);
                 } else {
                     unsigned __int128 q = n / d, rm = n % d;
-                    if (q >> 64) Throw(X64StopReason::DivideError, "div overflow");
+                    if (q >> 64) Raise(X64StopReason::DivideError, "div overflow", kX64StatusIntegerOverflow);
                     cpu_.gpr[R::RAX] = static_cast<uint64_t>(q);
                     cpu_.gpr[R::RDX] = static_cast<uint64_t>(rm);
                 }
@@ -561,13 +635,13 @@ void X64HybridExecutor::Interp::Group3(int size) {
                 int64_t sn = size == 1 ? static_cast<int16_t>(n) : SignExtend(n, size * 2);
                 int64_t sd = SignExtend(d, size);
                 int64_t sq = sn / sd;
-                if (sq != SignExtend(static_cast<uint64_t>(sq) & Mask(size), size)) Throw(X64StopReason::DivideError, "idiv overflow");
+                if (sq != SignExtend(static_cast<uint64_t>(sq) & Mask(size), size)) Raise(X64StopReason::DivideError, "idiv overflow", kX64StatusIntegerOverflow);
                 q = static_cast<uint64_t>(sq);
                 rm = static_cast<uint64_t>(sn % sd);
             } else {
                 q = n / d;
                 rm = n % d;
-                if (q > Mask(size)) Throw(X64StopReason::DivideError, "div overflow");
+                if (q > Mask(size)) Raise(X64StopReason::DivideError, "div overflow", kX64StatusIntegerOverflow);
             }
             if (size == 1) {
                 SetReg(2, R::RAX, ((rm & 0xFF) << 8) | (q & 0xFF));
@@ -1569,10 +1643,21 @@ void X64HybridExecutor::Interp::TwoByte() {
         return;
     }
     switch (op) {
-        case 0x0B: Throw(X64StopReason::Breakpoint, "ud2");
+        case 0x0B: SetTrap(X64StopReason::Breakpoint, "ud2", kX64StatusIllegalInstruction, start_); return; // #UD
         case 0x05: { // SYSCALL: a direct NT system call (ntdll stubs, or guest code that skips ntdll)
             std::string error;
-            if (!ex_.DispatchSyscall(start_, NextRip(), error)) Throw(X64StopReason::Syscall, error);
+            if (!ex_.DispatchSyscall(start_, NextRip(), error)) {
+                if (ex_.pending_stop_) { // StopRun from the handler (an unhandled exception): the CPU stays as it set it
+                    ex_.pending_stop_ = false;
+                    Fault f{ex_.pending_reason_, error};
+                    f.exception.code = ex_.pending_code_;
+                    f.exception.address = ex_.pending_address_;
+                    f.keep_cpu = true;
+                    throw f;
+                }
+                Throw(X64StopReason::Syscall, error);
+            }
+            if (ex_.ConsumeContextReplaced()) return; // NtContinue: rip and every register come from the CONTEXT
             break;
         }
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
@@ -1767,10 +1852,16 @@ void X64HybridExecutor::Interp::Vex(uint8_t first) {
 void X64HybridExecutor::Interp::Step() {
     using R = X64CpuState;
     start_ = cpu_.rip;
+    trapped_ = false;
     // Up to 15 bytes, fewer at the end of a segment.
     avail_ = 0;
     while (avail_ < 15 && ex_.mem_.Read(start_ + avail_, &buf_[avail_], 1)) ++avail_;
-    if (avail_ == 0) MemFault(start_, 1, false);
+    if (avail_ == 0) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "instruction fetch at 0x%llx", static_cast<unsigned long long>(start_));
+        Raise(X64StopReason::MemoryFault, text, kX64StatusAccessViolation, 2, 8, start_);
+    }
+    if (!ex_.guard_pages_.empty()) GuardCheck(start_, 1, 8);
     pos_ = 0;
     opsz16_ = addr32_ = rep_ = repne_ = false;
     seg_ = -1;
@@ -2006,7 +2097,15 @@ void X64HybridExecutor::Interp::Step() {
             cpu_.rip = NextRip();
             cpu_.gpr[R::RBP] = Pop();
             return;
-        case 0xCC: Throw(X64StopReason::Breakpoint, "int3");
+        case 0xCC: // EXCEPTION_BREAKPOINT: ExceptionAddress and CONTEXT.Rip both at the CC byte (Windows backs Rip up by one)
+            SetTrap(X64StopReason::Breakpoint, "int3", kX64StatusBreakpoint, start_, 1);
+            return;
+        case 0xCD: { // INT imm8: INT 3 (CD 03) is a breakpoint whose Rip Windows also backs up by one (the 03 byte)
+            const uint8_t vec = F8();
+            if (vec != 3) Unsupported();
+            SetTrap(X64StopReason::Breakpoint, "int 3", kX64StatusBreakpoint, NextRip() - 1, 1);
+            return;
+        }
         case 0xE8: { // CALL rel32
             int64_t rel = static_cast<int32_t>(F32());
             uint64_t ret = NextRip();
@@ -2050,7 +2149,15 @@ void X64HybridExecutor::Interp::Step() {
             }
             break;
         }
-        default: Unsupported();
+        default:
+            // Invalid one-byte opcodes (#UD / privileged): trap without throwing (Unsupported has the rules).
+            if (pos_ < avail_ || avail_ == 15) {
+                if (const uint32_t code = X64ClassifyUndecodable(buf_, avail_)) {
+                    SetTrap(X64StopReason::UnsupportedInstruction, nullptr, code, start_);
+                    return;
+                }
+            }
+            Unsupported();
     }
     cpu_.rip = NextRip();
 }
@@ -2172,6 +2279,9 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     loader_modules_.clear();
     loader_dirty_ = false;
     error_.clear();
+    guard_pages_.clear();
+    context_replaced_ = pending_stop_ = false;
+    ResetExceptions();
     return InitSystemSegments(stack_size);
 }
 
@@ -2181,7 +2291,7 @@ uint64_t X64HybridExecutor::NewTrampoline(const std::string& dll, const std::str
     if (it != trampoline_by_key_.end()) return it->second;
     const uint64_t va = kTrampolineBase + trampolines_.size() * kTrampolineStride;
     if (va >= kGuestCallSentinelBase) return 0;
-    trampolines_.push_back(Trampoline{Lower(dll), function});
+    trampolines_.push_back(Trampoline{Lower(dll), function, quiet_imports_.count(key) != 0});
     trampoline_by_key_.emplace(key, va);
     return va;
 }
@@ -2350,6 +2460,10 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
     if (const char* const* extra = X64RandomExports(m.name.c_str())) {
         for (; *extra; ++extra) m.exports.push_back(*extra);
     }
+    // Exception family (x64_exceptions.cpp): VEH, RaiseException, unwinding, NtContinue's neighbours.
+    if (const char* const* extra = X64ExceptionExports(m.name.c_str())) {
+        for (; *extra; ++extra) m.exports.push_back(*extra);
+    }
     std::sort(m.exports.begin(), m.exports.end());
     m.exports.erase(std::unique(m.exports.begin(), m.exports.end()), m.exports.end());
     const bool synthetic = m.base >= kModuleBase && m.base < kModuleBase + kModuleRegionSize;
@@ -2427,12 +2541,28 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
                 std::memcpy(stub + 4, &k, 4);
                 WriteMem(m.base + kSyscallStubRva + kSyscallStubStride * k, stub, sizeof(stub));
             }
-            // KiUserExceptionDispatcher: cld; mov rax, [rip + Wow64PrepareForException]; jmp [rip + 0] -> trampoline.
-            uint8_t ki[22] = {0xFC, 0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xFF, 0x25, 0, 0, 0, 0};
+            // KiUserExceptionDispatcher, entered with CONTEXT at rsp and EXCEPTION_RECORD at rsp + 0x4F0
+            // (x64_exceptions.cpp). Same instructions as Windows 10/11 and Wine's ntdll (byte for byte
+            // up to the dispatch call): the Wow64PrepareForException hook runs here, in guest code,
+            // with (ExceptionRecord, ContextRecord); then RtlDispatchException + NtContinue / second
+            // chance, which the import trampoline "ntdll.dll!KiUserExceptionDispatcher" implements.
+            uint8_t ki[0x2B] = {0xFC,                                           // cld
+                                0x48, 0x8B, 0x05, 0, 0, 0, 0,                   // mov rax, [rip + Wow64PrepareForException]
+                                0x48, 0x85, 0xC0,                               // test rax, rax
+                                0x74, 0x0D,                                     // je +0x0D
+                                0x48, 0x89, 0xE2,                               // mov rdx, rsp            (ContextRecord)
+                                0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, // lea rcx, [rsp + 0x4F0]  (ExceptionRecord)
+                                0xFF, 0xD0,                                     // call rax
+                                0x48, 0x89, 0xE2,                               // mov rdx, rsp
+                                0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, // lea rcx, [rsp + 0x4F0]
+                                0xE8, 0, 0, 0, 0,                               // call dispatch (trampoline)
+                                0xCC};                                          // int3 (never returns)
             const int32_t disp = static_cast<int32_t>(kWow64PrepareForExceptionRva) - static_cast<int32_t>(kKiUserExceptionDispatcherRva + 8);
             std::memcpy(ki + 4, &disp, 4);
             const uint64_t ki_tramp = NewTrampoline(m.name, "KiUserExceptionDispatcher");
-            std::memcpy(ki + 14, &ki_tramp, 8);
+            const int64_t rel = static_cast<int64_t>(ki_tramp) - static_cast<int64_t>(m.base + kKiUserExceptionDispatcherRva + 0x2A);
+            const int32_t rel32 = static_cast<int32_t>(rel);
+            std::memcpy(ki + 0x26, &rel32, 4);
             WriteMem(m.base + kKiUserExceptionDispatcherRva, ki, sizeof(ki));
         }
     } else {
@@ -2551,6 +2681,7 @@ void X64HybridExecutor::RegisterImport(const std::string& name, ImportHandler ha
     auto bang = name.find('!');
     std::string key = bang == std::string::npos ? name : Lower(name.substr(0, bang)) + name.substr(bang);
     handlers_[key] = std::move(handler);
+    ++handlers_gen_;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2576,6 +2707,9 @@ const std::vector<std::string>& X64HybridExecutor::NtSyscallNames() {
         // Appended (numbers 0x34+): file I/O that the first block's NtCreateFile / NtQueryInformationFile
         // need around them (CreateFileW-style open, ReadFile).
         "NtOpenFile", "NtReadFile",
+        // 0x36+: exception delivery (x64_exceptions.cpp). AoMRT_s.exe's exception hook resumes with a direct
+        // NtContinue (its 53rd SYSCALL wrapper, 0x1438b79f1, hash 0xea7d07e4bae3f1cc).
+        "NtContinue", "NtRaiseException",
     };
     return names;
 }
@@ -2603,7 +2737,7 @@ void X64HybridExecutor::RegisterSyscall(const std::string& nt_name, SyscallHandl
         e.syscall_stop_.clear();
         const uint32_t status = handler(e);
         if (!e.syscall_stop_.empty()) return false; // ShimFailed (the text is in the handler's case)
-        cpu.gpr[X64CpuState::RAX] = status;
+        if (!e.context_replaced_ && !e.pending_stop_) cpu.gpr[X64CpuState::RAX] = status;
         return true;
     };
     const std::string tail = nt_name.substr(2);
@@ -2653,11 +2787,18 @@ bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip,
     const uint64_t saved_rcx = cpu_.gpr[R::RCX], saved_r11 = cpu_.gpr[R::R11];
     cpu_.gpr[R::RCX] = next_rip;
     cpu_.gpr[R::R11] = cpu_.rflags;
-    uint64_t ret = 0;
-    ReadU64(cpu_.gpr[R::RSP], ret);
-    import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, steps_});
+    if (n >= quiet_syscalls_.size() || !quiet_syscalls_[n]) {
+        uint64_t ret = 0;
+        ReadU64(cpu_.gpr[R::RSP], ret);
+        import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, steps_});
+    }
     syscall_stop_.clear();
     const uint32_t status = it->second(*this);
+    if (pending_stop_) { // StopRun (second chance of an exception): the caller throws with pending_reason_
+        error = pending_error_;
+        return false;
+    }
+    if (context_replaced_) return true; // NtContinue: the CONTEXT holds RAX, RCX, R11 and rip
     if (!syscall_stop_.empty()) {
         cpu_.gpr[R::RCX] = saved_rcx;
         cpu_.gpr[R::R11] = saved_r11;
@@ -2673,10 +2814,12 @@ bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip,
 }
 
 const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Trampoline& t) const {
+    if (t.handler_gen == handlers_gen_) return t.handler;
     auto it = handlers_.find(t.dll + "!" + t.function);
-    if (it != handlers_.end()) return &it->second;
-    it = handlers_.find(t.function);
-    return it != handlers_.end() ? &it->second : nullptr;
+    if (it == handlers_.end()) it = handlers_.find(t.function);
+    t.handler = it != handlers_.end() ? &it->second : nullptr; // unordered_map nodes are stable
+    t.handler_gen = handlers_gen_;
+    return t.handler;
 }
 
 uint64_t X64HybridExecutor::Arg(int index) const {
@@ -2736,7 +2879,7 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         result.error = "unsupported import " + t.dll + "!" + t.function;
         return false;
     }
-    import_log_.push_back(X64ImportCall{t.dll, t.function, prev_rip_, ret, steps_});
+    if (!t.quiet) import_log_.push_back(X64ImportCall{t.dll, t.function, prev_rip_, ret, steps_});
     const bool ok = (*h)(cpu_, *this);
     if (guest_call_failed_) {
         // A guest function the shim called (CallGuest) stopped: report that stop, not the shim.
@@ -2752,6 +2895,19 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         if (g.reason == X64StopReason::ExitRequested) exit_requested_ = true;
         return false;
     }
+    if (pending_stop_) { // StopRun from the shim
+        pending_stop_ = false;
+        context_replaced_ = false;
+        result.reason = pending_reason_;
+        result.error = pending_error_;
+        result.exception_code = pending_code_;
+        result.exception_address = pending_address_;
+        result.import_dll = t.dll;
+        result.import_function = t.function;
+        result.import_caller_rip = prev_rip_;
+        result.import_return_address = ret;
+        return false;
+    }
     if (!ok) {
         result.reason = X64StopReason::ShimFailed;
         result.import_dll = t.dll;
@@ -2760,6 +2916,14 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         result.import_return_address = ret;
         result.error = "shim failed: " + t.dll + "!" + t.function;
         return false;
+    }
+    if (ConsumeContextReplaced()) { // NtContinue / RtlRestoreContext / RtlUnwindEx: the CPU is already where it resumes
+        if (exit_requested_) {
+            result.reason = X64StopReason::ExitRequested;
+            result.exit_code = exit_code_;
+            return false;
+        }
+        return true;
     }
     // The shim returns like a Windows x64 callee: pop the return address (args stay, caller cleans).
     uint64_t back = 0;
@@ -2794,7 +2958,14 @@ X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
     FlushLoader();
     const uint64_t first = steps_;
     step_end_ = max_steps != 0 ? steps_ + max_steps : 0;
-    RunLoop(kReturnSentinel, result);
+    for (;;) {
+        try {
+            RunLoop(kReturnSentinel, result);
+            break;
+        } catch (const GuestResume&) {
+            call_depth_ = 0; // every nested guest call was abandoned; cpu_ holds the resumed state
+        }
+    }
     result.steps = steps_ - first;
     result.rip = cpu_.rip;
     result.final_cpu = cpu_;
@@ -2834,22 +3005,116 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
             if (!DispatchImport(result)) break;
             continue;
         }
+        const uint64_t at = cpu_.rip;
+        const uint64_t rsp_before = cpu_.gpr[X64CpuState::RSP];
+        const bool trap_flag = (cpu_.rflags & x64flags::TF) != 0;
         try {
-            const uint64_t at = cpu_.rip;
             if (!rip_history_.empty()) {
                 rip_history_[rip_history_pos_] = at;
                 rip_history_pos_ = (rip_history_pos_ + 1) % rip_history_.size();
             }
             interp.Step();
+            if (interp.Trapped()) {
+                // Same as a Fault with a code below, without the C++ throw (the CPU is untouched).
+                const X64CpuException& t = interp.Trap();
+                if (DeliverException(t)) {
+                    ++steps_;
+                    continue;
+                }
+                result.reason = interp.TrapReason();
+                result.error = interp.TrapMessage() ? interp.TrapMessage() : DescribeUndecodable(at);
+                result.exception_code = t.code;
+                result.exception_address = t.address;
+                break;
+            }
             prev_rip_ = at;
             ++steps_;
         } catch (const Fault& f) {
+            if (f.exception.code != 0 && !f.keep_cpu) {
+                // A fault leaves no architectural effect: back to the instruction (a PUSH may have moved RSP).
+                cpu_.rip = at;
+                cpu_.gpr[X64CpuState::RSP] = rsp_before;
+                if (DeliverException(f.exception)) {
+                    ++steps_;
+                    continue;
+                }
+            }
             result.reason = f.reason;
-            result.error = f.message;
+            result.error = f.message.empty() ? DescribeUndecodable(at) : f.message;
+            result.exception_code = f.exception.code;
+            result.exception_address = f.exception.address;
             break;
+        }
+        // TF was set when the instruction began: single-step trap after it (EXCEPTION_SINGLE_STEP at the
+        // next instruction; Windows hands the handlers a CONTEXT with TF clear). Ignored, as before, when
+        // exceptions cannot be delivered.
+        if (trap_flag) {
+            X64CpuException e;
+            e.code = kX64StatusSingleStep;
+            e.address = e.context_rip = cpu_.rip;
+            cpu_.rflags &= ~x64flags::TF;
+            if (!DeliverException(e)) cpu_.rflags |= x64flags::TF;
         }
     }
     result.rip = cpu_.rip;
+}
+
+std::string X64HybridExecutor::DescribeUndecodable(uint64_t rip) const {
+    uint8_t b[12]{};
+    size_t n = 0;
+    while (n < sizeof(b) && mem_.Read(rip + n, &b[n], 1)) ++n;
+    char text[160];
+    int len = std::snprintf(text, sizeof(text), "unsupported instruction at 0x%llx:", static_cast<unsigned long long>(rip));
+    for (size_t i = 0; i < n && len < 150; ++i) len += std::snprintf(text + len, sizeof(text) - len, " %02x", b[i]);
+    return text;
+}
+
+void X64HybridExecutor::ResumeGuest(const X64CpuState& state) {
+    cpu_ = state;
+    // The new RSP is above the innermost CallGuest's sentinel: that call (and maybe outer ones) is over.
+    if (call_depth_ > 0 && state.gpr[X64CpuState::RSP] > guest_call_slot_[call_depth_ - 1]) throw GuestResume{state.gpr[X64CpuState::RSP]};
+    context_replaced_ = true;
+}
+
+void X64HybridExecutor::StopRun(X64StopReason reason, const std::string& why, uint32_t exception_code, uint64_t exception_address) {
+    pending_stop_ = true;
+    pending_reason_ = reason;
+    pending_error_ = why;
+    pending_code_ = exception_code;
+    pending_address_ = exception_address;
+}
+
+uint64_t X64HybridExecutor::GuestCallerRsp(int depth) const {
+    return depth >= 0 && depth < call_depth_ ? guest_call_rsp_[depth] : 0;
+}
+
+void X64HybridExecutor::SetQuietImport(const std::string& dll, const std::string& function) {
+    const std::string key = ImportKey(dll, function);
+    quiet_imports_.insert(key);
+    auto it = trampoline_by_key_.find(key);
+    if (it != trampoline_by_key_.end()) trampolines_[static_cast<size_t>((it->second - kTrampolineBase) / kTrampolineStride)].quiet = true;
+}
+
+void X64HybridExecutor::SetQuietSyscall(const std::string& nt_name) {
+    const int n = SyscallNumber(nt_name);
+    if (n < 0) return;
+    if (quiet_syscalls_.size() <= static_cast<size_t>(n)) quiet_syscalls_.resize(static_cast<size_t>(n) + 1, false);
+    quiet_syscalls_[static_cast<size_t>(n)] = true;
+}
+
+void X64HybridExecutor::UpdateGuardPages(uint64_t first, uint64_t last, uint32_t protect) {
+    for (uint64_t p = first & ~(kPageSize - 1); p < last; p += kPageSize) {
+        if (protect & kPageGuard) {
+            guard_pages_.insert(p);
+            continue;
+        }
+        if (guard_pages_.erase(p) == 0) continue;
+        // The guard dropped by an access: the page keeps the rest of its protection.
+        auto it = vregions_.upper_bound(p);
+        if (it == vregions_.begin()) continue;
+        --it;
+        if (p < it->first + it->second.size) it->second.page_protect[static_cast<size_t>((p - it->first) / kPageSize)] &= ~kPageGuard;
+    }
 }
 
 std::vector<uint64_t> X64HybridExecutor::RipHistory() const {
@@ -2897,9 +3162,23 @@ uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<ui
     if (!WriteU64(rsp, sentinel)) return fail(X64StopReason::MemoryFault, "CallGuest: stack unmapped");
     cpu_.gpr[R::RSP] = rsp;
     cpu_.rip = fn_addr;
+    guest_call_rsp_[call_depth_] = saved_rsp;
+    guest_call_slot_[call_depth_] = rsp;
     ++call_depth_;
     X64RunResult r;
-    RunLoop(sentinel, r);
+    for (;;) {
+        try {
+            RunLoop(sentinel, r);
+            break;
+        } catch (const GuestResume& g) {
+            // ResumeGuest (an unwind or NtContinue) to a frame older than this call: it is over too.
+            if (g.rsp > rsp) {
+                --call_depth_;
+                throw;
+            }
+            // Otherwise it resumes inside this call: keep running toward the same sentinel.
+        }
+    }
     --call_depth_;
     if (r.reason != X64StopReason::Returned) {
         // Keep the CPU at the stop point so Run reports where the callee actually stopped.
@@ -3067,6 +3346,7 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
         r.page_protect.assign(pages, commit ? protect : 0);
         zero_pages(base, len);
         vregions_.emplace(base, std::move(r));
+        if (commit && (protect & kPageGuard)) UpdateGuardPages(base, base + len, protect);
         return base;
     }
     // Commit inside an existing reservation.
@@ -3082,6 +3362,7 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
         it->second.page_state[idx] = kMemCommit;
         it->second.page_protect[idx] = protect;
     }
+    if ((protect & kPageGuard) || !guard_pages_.empty()) UpdateGuardPages(first, last, protect);
     return first;
 }
 
@@ -3093,6 +3374,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
     if (addr >= it->first + r.size) return false;
     if (type & kMemRelease) {
         if (size != 0 || addr != it->first) return false; // ERROR_INVALID_PARAMETER
+        if (!guard_pages_.empty()) UpdateGuardPages(it->first, it->first + r.size, 0);
         if (it->first < kVirtualBase || it->first >= kVirtualBase + kVirtualSize) {
             mem_.Unmap(it->first); // a reservation outside the arena owns its segment
         } else if (uint8_t* p = mem_.Translate(it->first, r.size)) {
@@ -3105,6 +3387,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
         const uint64_t first = addr & ~(kPageSize - 1);
         const uint64_t last = size == 0 ? it->first + r.size : ((addr + size + kPageSize - 1) & ~(kPageSize - 1));
         if (last > it->first + r.size) return false;
+        if (!guard_pages_.empty()) UpdateGuardPages(first, last, 0);
         for (uint64_t p = first; p < last; p += kPageSize) {
             const size_t idx = static_cast<size_t>((p - it->first) / kPageSize);
             r.page_state[idx] = kMemReserve;
@@ -3131,6 +3414,7 @@ bool X64HybridExecutor::VirtualProtect(uint64_t addr, uint64_t size, uint32_t pr
             }
             if (old_protect) *old_protect = r.page_protect[static_cast<size_t>((first - it->first) / kPageSize)];
             for (uint64_t p = first; p < last; p += kPageSize) r.page_protect[static_cast<size_t>((p - it->first) / kPageSize)] = protect;
+            if ((protect & kPageGuard) || !guard_pages_.empty()) UpdateGuardPages(first, last, protect);
             return true;
         }
     }
