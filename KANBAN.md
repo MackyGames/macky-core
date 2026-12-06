@@ -14,7 +14,6 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **Migrar los juegos a `macky::prep`:** `sims2-mac` solo extrae sus bloques `shaderSource` y llama `PrepareD3D9`; `aomretold-mac` usa `macky::formats::Bar`/`Dxbc` + `PrepareDxil` en el runtime ([docs/preparacion-y-cache.md](docs/preparacion-y-cache.md)).
 - [ ] **`MACKY_PSO_ASYNC=1` por defecto:** medir en Sims 2 (draws aplazados, tirones) antes de encenderlo; hoy apagado.
 - [ ] **D3D12: VRAM que reporta DXGI** en Macs de 16 GB (hoy todo `recommendedMaxWorkingSetSize` como dedicada y compartida, `dxgi_device.cpp:57-59`); medir en AoM.
-- [ ] **Ambos: barrido de shaders** con `tools/macky`: traducir una carpeta de shaders vistos y comparar dos barridos (cambiados contra regresiones); los barridos quedan fuera del repo.
 - [ ] **Ambos: presentación** sin bloquear el hilo del juego: pedir el drawable fuera de él o saltar la presentación con la ventana oculta.
 - [ ] **Bajo**: prueba de "una alta o una baja por commit" del set de residencia; esperas de GPU que no terminan (~30 s).
 
@@ -74,6 +73,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-06: **Barrido de shaders (`tools/macky barrido correr|comparar|resumen`):** traduce una carpeta de shaders D3D9 o DXIL con `macky_formatos shaders`, guarda el barrido fuera del repo y compara dos (sale con 1 si hay regresiones). Caché real de Sims 2: 611 de 611 traducen y compilan en Metal. DXIL sin probar con shaders reales de AoM.
 - [x] 2026-12-06: **`sims2-mac` sin copias propias de lo que pasó a core:** borrados su DBPF y su pantalla de carga (`4a67ffe`); usa `macky::formats` y `macky::boot_screen`.
 - [x] 2026-12-06: **Preparación y caché comunes + D3D12 (de VIvid):** módulo `macky::prep` (trabajos en paralelo, manifiesto de metadatos, caché negativa, identidad del traductor por hash de fuentes, identidad del convertidor, memoria de caídas y tope de 60 s); `shader_aot` con archivos de una sola escritura e índice `.keys`; D3D9 con rechazos guardados, `pso_guard/`, poda y pipelines en otro hilo (`MACKY_PSO_ASYNC=1`, apagado). D3D12: PSO rechazado devuelve S_OK y sus draws se cuentan por motivo (`MACKY_D3D12_STRICT_PSO=1` para lo viejo), MSC con un `IRCompiler` por hilo, banderas LOD e identidad en la llave, lista `pso_user_d3d12.tsv` con preparación y archivos `.keys`, feedback de GPU, línea de memoria, BC4–BC7 y más formatos, `Map` sin copias, `Info.plist` en herramientas. Formatos DBPF, BAR v6 y DXBC y pantalla de arranque en core (`macky/formats/`, `macky/boot_screen.hpp`, `tools/macky_formatos`). KB por versión de DirectX en `knowledge/directx-versions/`. Doc: [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md).
 - [x] 2026-12-02: **D3D9 lote 4, texturas (N-06):** A8 y A4R4G4B4 nativos en Metal; solo se sube la zona que cambió (Lock, NO_DIRTY_UPDATE, AddDirtyRect, UpdateTexture como Wine); se reusan texturas viejas (tope 8 MB). En el banco, cambiar una textura cuesta entre 43 % y 89 % menos. Riesgo a vigilar en la app: un juego que escriba fuera de la zona que bloqueó. Sin medir en la app.
