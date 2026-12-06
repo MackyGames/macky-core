@@ -326,7 +326,6 @@ void TestBridge() {
 
     // CheckFeatureSupport
     const uint64_t fd = g.Alloc(32);
-    const uint32_t qdesc_dummy[4] = {};
     g.ex.WriteU32(fd, 0x67);   // SHADER_MODEL: min(requested, translator's highest)
     const uint32_t sm = macky::d3d12::MetalShaderConverterLinked() ? 0x66 : 0x51;
     assert(g.Hr(dev, slot::CheckFeatureSupport, {7, fd, 4}) == S_OK && g.R32(fd) == sm);
@@ -344,11 +343,14 @@ void TestBridge() {
     assert(br.PendingCalls().count("ID3D12Device::CheckFeatureSupport feature 0") == 0);   // no longer pending
     assert(g.Hr(dev, slot::CheckFeatureSupport, {9999, fd, 4}) == E_INVALIDARG);   // unknown feature
     assert(br.PendingCalls().count("ID3D12Device::CheckFeatureSupport feature 9999") == 1);
-    assert(g.Hr(dev, slot::CreateHeap, {g.Put(qdesc_dummy, 16), g.Put(IID_ID3D12Heap), out}) == E_NOTIMPL);   // batch 3
-    assert(g.Hr(dev, slot::CreateHeap1, {g.Put(qdesc_dummy, 16), 0, g.Put(IID_ID3D12Heap), out}) == E_NOTIMPL);
-    assert(br.PendingCalls().at("ID3D12Device::CreateHeap") == 2 && g.R64(out) == 0);   // CreateHeap1 delegates
-    assert(g.Hr(dev, slot::CreatePlacedResource, {0, 0, 0, 0, 0, 0, 0}) == E_NOTIMPL);   // unimplemented slot
-    assert(br.PendingCalls().count("ID3D12Device5::CreatePlacedResource") == 1);
+    // Batch 3 (TestResourcesBridge): an empty heap description and a placed resource without a heap
+    // are the caller's errors now, not pending slots.
+    const uint8_t no_heap[48] = {};
+    assert(g.Hr(dev, slot::CreateHeap, {g.Put(no_heap, 48), g.Put(IID_ID3D12Heap), out}) == E_INVALIDARG);
+    assert(g.Hr(dev, slot::CreateHeap1, {g.Put(no_heap, 48), 0, g.Put(IID_ID3D12Heap), out}) == E_INVALIDARG);
+    assert(br.PendingCalls().count("ID3D12Device::CreateHeap") == 0 && g.R64(out) == 0);
+    assert(g.Hr(dev, slot::CreatePlacedResource, {0, 0, 0, 0, 0, 0, 0}) == E_INVALIDARG);
+    assert(br.PendingCalls().count("ID3D12Device5::CreatePlacedResource") == 0);
 
     // Queues of every type, allocator, list (CreateCommandList has two stack arguments).
     const uint32_t qdesc[4] = {0, 0, 0, 0};
@@ -1066,7 +1068,9 @@ void TestAomCreateDevice() {
     assert(check(3, 12) == S_OK && (g.R32(fd + 4) & 0x4));
     g.ex.WriteU32(fd, 0);
     assert(check(3, 12) == S_OK && g.R32(fd + 4) == 1);   // UNKNOWN: buffers
-    g.ex.WriteU32(fd, 1);    // R32G32B32A32_TYPELESS: no resource of it can be created yet
+    g.ex.WriteU32(fd, 1);    // R32G32B32A32_TYPELESS: a resource format since batch 3
+    assert(check(3, 12) == S_OK && (g.R32(fd + 4) & 0x20));
+    g.ex.WriteU32(fd, 66);   // R1_UNORM: no resource of it can be created
     assert(check(3, 12) == 0x80004005u);
     g.ex.WriteU32(fd, 45);
     g.ex.WriteU32(fd + 4, 0);
@@ -1492,6 +1496,169 @@ void TestAomKmtSequence() {
               << std::endl;
 }
 
+// Batch 3 through the guest ABI (docs/d3d12-aom-primera-imagen.md, "Lote 3"): heaps, placed
+// resources over the guest's UPLOAD memory, GetResourceAllocationInfo(1), GetCopyableFootprints
+// and CopyTextureRegion both ways for a texture with mips. None of it may log "pendiente:".
+void TestResourcesBridge() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: resource tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    if (g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: resource tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t dev = g.R64(out);
+    // Slots this test adds (d3d12.h order).
+    constexpr int GetResourceAllocationInfo = 25, CreateReservedResource = 30, GetCopyableFootprints = 38,
+                  GetResourceAllocationInfo1 = 56, HeapGetDesc = 8, CopyTextureRegion = 16, CopyResource = 17;
+
+    // Guest structures.
+    auto heap_desc = [&](uint64_t size, uint32_t type, uint32_t flags) {
+        uint8_t b[48] = {};
+        const uint32_t one = 1;
+        std::memcpy(b, &size, 8);
+        std::memcpy(b + 8, &type, 4);
+        std::memcpy(b + 20, &one, 4);   // CreationNodeMask
+        std::memcpy(b + 24, &one, 4);   // VisibleNodeMask
+        std::memcpy(b + 40, &flags, 4);
+        return g.Put(b, 48);
+    };
+    auto res_desc = [&](uint32_t dim, uint64_t w, uint32_t h, uint16_t mips, uint32_t fmt) {
+        uint8_t b[56] = {};
+        const uint32_t one = 1, row_major = dim == 1 ? 1u : 0u;
+        const uint16_t one16 = 1;
+        std::memcpy(b, &dim, 4);
+        std::memcpy(b + 16, &w, 8);
+        std::memcpy(b + 24, &h, 4);
+        std::memcpy(b + 28, &one16, 2);
+        std::memcpy(b + 30, &mips, 2);
+        std::memcpy(b + 32, &fmt, 4);
+        std::memcpy(b + 36, &one, 4);   // SampleDesc.Count
+        std::memcpy(b + 44, &row_major, 4);
+        return g.Put(b, 56);
+    };
+    auto sub_loc = [&](uint64_t res, uint32_t index) {
+        uint8_t b[48] = {};
+        std::memcpy(b, &res, 8);
+        std::memcpy(b + 16, &index, 4);
+        return g.Put(b, 48);
+    };
+    auto fp_loc = [&](uint64_t res, uint64_t layout) {   // layout: guest D3D12_PLACED_SUBRESOURCE_FOOTPRINT
+        uint8_t b[48] = {};
+        const uint32_t placed = 1;
+        std::memcpy(b, &res, 8);
+        std::memcpy(b + 8, &placed, 4);
+        g.ex.ReadMem(layout, b + 16, 32);
+        return g.Put(b, 48);
+    };
+
+    // Heaps: mixed buffers + textures is refused (ResourceHeapTier 1); GetDesc fills Alignment.
+    assert(g.Hr(dev, slot::CreateHeap, {heap_desc(1 << 20, 1, 0), g.Put(IID_ID3D12Heap), out}) == E_INVALIDARG);
+    assert(g.R64(out) == 0);
+    const uint64_t up_heap = g.Create(dev, slot::CreateHeap, {heap_desc(1 << 20, 2, 0xC0)}, IID_ID3D12Heap);
+    const uint64_t tex_heap = g.Create(dev, slot::CreateHeap1, {heap_desc(1 << 20, 1, 0x44), 0}, IID_ID3D12Heap);
+    const uint64_t hd = g.Alloc(48);
+    assert(g.Com(up_heap, HeapGetDesc, {hd}) == hd && g.R64(hd) == (1u << 20) && g.R32(hd + 8) == 2);
+    assert(g.R64(hd + 32) == 65536 && g.R32(hd + 40) == 0xC0);
+
+    // A 16x16 RGBA8 texture with its 5 mips: allocation info, footprints, placed in the texture heap.
+    const uint64_t tdesc = res_desc(3, 16, 16, 0, 28);
+    const uint64_t ai = g.Alloc(16), ai1 = g.Alloc(48);
+    assert(g.Com(dev, GetResourceAllocationInfo, {ai, 0, 1, tdesc}) == ai);
+    const uint64_t tex_size = g.R64(ai), tex_align = g.R64(ai + 8);
+    assert(tex_size != ~0ull && tex_size >= 7684 && tex_align >= 65536 && tex_size % tex_align == 0);
+    uint8_t two[112];
+    g.ex.ReadMem(tdesc, two, 56);
+    g.ex.ReadMem(res_desc(1, 1000, 1, 1, 0), two + 56, 56);
+    assert(g.Com(dev, GetResourceAllocationInfo1, {ai, 0, 2, g.Put(two, 112), ai1}) == ai);
+    assert(g.R64(ai1) == 0 && g.R64(ai1 + 16) == tex_size && g.R64(ai1 + 24) == tex_size && g.R64(ai1 + 40) == 65536);
+    const uint64_t layouts = g.Alloc(5 * 32), rows = g.Alloc(5 * 4), sizes = g.Alloc(5 * 8), total = g.Alloc(8);
+    g.Com(dev, GetCopyableFootprints, {tdesc, 0, 5, 0, layouts, rows, sizes, total});
+    assert(g.R64(total) == 7684 && g.R32(layouts + 12) == 16 && g.R32(layouts + 24) == 256 && g.R32(rows) == 16);
+    assert(g.R64(layouts + 32) == 4096 && g.R32(layouts + 32 + 12) == 8 && g.R64(sizes + 8) == 32);
+    assert(g.R64(layouts + 4 * 32) == 7680 && g.R32(layouts + 4 * 32 + 12) == 1);
+    g.Com(dev, GetCopyableFootprints, {tdesc, 4, 2, 0, layouts, 0, 0, total});   // past the last subresource
+    assert(g.R64(total) == ~0ull);
+    g.Com(dev, GetCopyableFootprints, {tdesc, 0, 5, 0, layouts, rows, sizes, total});
+    const uint64_t tex = g.Create(dev, slot::CreatePlacedResource, {tex_heap, tex_align, tdesc, 0x400, 0}, IID_ID3D12Resource);
+    assert(g.Hr(dev, slot::CreatePlacedResource, {tex_heap, 4096 + 512, tdesc, 0x400, 0, g.Put(IID_ID3D12Resource), out}) ==
+           E_INVALIDARG);   // offset not aligned
+    const uint64_t rd = g.Alloc(56);
+    assert(g.Com(tex, slot::ResourceGetDesc, {rd}) == rd && (g.R32(rd + 28) >> 16) == 5);   // MipLevels filled in
+
+    // Two placed buffers over the same bytes of the UPLOAD heap: one guest address, zero copies.
+    const uint64_t bdesc = res_desc(1, 8192, 1, 1, 0);
+    const uint64_t up_a = g.Create(dev, slot::CreatePlacedResource, {up_heap, 65536, bdesc, 0xAC3, 0}, IID_ID3D12Resource);
+    const uint64_t up_b = g.Create(dev, slot::CreatePlacedResource, {up_heap, 65536, bdesc, 0xAC3, 0}, IID_ID3D12Resource);
+    assert(br.RefCount(up_heap) == 3);   // the caller's reference + one per placed resource
+    assert(g.Hr(up_a, slot::Map, {0, 0, out}) == S_OK);
+    const uint64_t pa = g.R64(out);
+    assert(g.Hr(up_b, slot::Map, {0, 0, out}) == S_OK && g.R64(out) == pa && pa);
+    assert(g.Com(up_a, slot::GetGPUVirtualAddress) == g.Com(up_b, slot::GetGPUVirtualAddress));
+    std::vector<uint8_t> pattern(8192);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>(i * 5 + 17);
+    g.ex.WriteMem(pa, pattern.data(), pattern.size());
+    const uint32_t readback_heap[5] = {3, 0, 0, 1, 1};
+    const uint64_t readback = g.Create(dev, slot::CreateCommittedResource, {g.Put(readback_heap, 20), 0, bdesc, 0x400, 0},
+                                       IID_ID3D12Resource);
+    const uint64_t copy = g.Create(dev, slot::CreatePlacedResource, {tex_heap, 2 * tex_align, tdesc, 0x400, 0},
+                                   IID_ID3D12Resource);
+
+    // Upload every mip through up_b, copy the texture whole (CopyResource), read every mip back.
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, 0}, IID_ID3D12GraphicsCommandList);
+    const uint64_t fence = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+    auto transition = [&](uint64_t res, uint32_t before, uint32_t after) {
+        uint8_t b[32] = {};
+        const uint32_t all = 0xFFFFFFFFu;
+        std::memcpy(b + 8, &res, 8);
+        std::memcpy(b + 16, &all, 4);
+        std::memcpy(b + 20, &before, 4);
+        std::memcpy(b + 24, &after, 4);
+        g.Com(list, slot::ResourceBarrier, {1, g.Put(b, 32)});
+    };
+    for (uint32_t i = 0; i < 5; ++i)
+        g.Com(list, CopyTextureRegion, {sub_loc(tex, i), 0, 0, 0, fp_loc(up_b, layouts + 32 * i), 0});
+    transition(tex, 0x400, 0x800);
+    g.Com(list, CopyResource, {copy, tex});
+    transition(copy, 0x400, 0x800);
+    for (uint32_t i = 0; i < 5; ++i)
+        g.Com(list, CopyTextureRegion, {fp_loc(readback, layouts + 32 * i), 0, 0, 0, sub_loc(copy, i), 0});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    g.Com(queue, slot::ExecuteCommandLists, {1, g.Put(&list, 8)});
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 1}) == S_OK);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {1, 0}) == S_OK);
+    assert(g.Hr(readback, slot::Map, {0, 0, out}) == S_OK);
+    std::vector<uint8_t> got(8192);
+    g.ex.ReadMem(g.R64(out), got.data(), got.size());
+    for (uint32_t i = 0; i < 5; ++i) {
+        const uint64_t off = g.R64(layouts + 32 * i), row_size = g.R64(sizes + 8 * i);
+        for (uint32_t r = 0; r < g.R32(rows + 4 * i); ++r)
+            assert(std::memcmp(got.data() + off + r * 256, pattern.data() + off + r * 256, row_size) == 0);
+    }
+
+    // Tiled resources are not announced: CreateReservedResource stays a pending slot.
+    assert(g.Hr(dev, CreateReservedResource, {tdesc, 0, 0, g.Put(IID_ID3D12Resource), out}) == E_NOTIMPL);
+    for (const auto& kv : br.PendingCalls()) {
+        const std::string& k = kv.first;
+        assert(k.find("CreateHeap") == std::string::npos && k.find("CreatePlacedResource") == std::string::npos &&
+               k.find("GetCopyableFootprints") == std::string::npos && k.find("CopyTextureRegion") == std::string::npos &&
+               k.find("GetResourceAllocationInfo") == std::string::npos && k.find("CopyResource") == std::string::npos);
+    }
+    for (uint64_t o : {copy, readback, up_b, up_a, tex}) g.Release(o);
+    assert(br.RefCount(up_heap) == 1 && g.Release(up_heap) == 0 && g.Release(tex_heap) == 0);
+    std::cout << "[x64_d3d12_bridge] batch 3: heaps, placed aliases, footprints and texture copies OK" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -1502,6 +1669,7 @@ int main() {
     TestAomCreateDevice();
     TestDxgiSurface();
     TestAomKmtSequence();
+    TestResourcesBridge();
     std::cout << "[x64_d3d12_bridge] all tests passed" << std::endl;
     return 0;
 }

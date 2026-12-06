@@ -586,6 +586,19 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME d3d12_queues COMMAND test_d3d12_queues)
     set_tests_properties(d3d12_queues PROPERTIES TIMEOUT 60)
 
+    add_executable(test_d3d12_resources
+        tests/test_d3d12_resources.cpp
+    )
+
+    target_link_libraries(test_d3d12_resources
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_d3d12_resources PRIVATE -UNDEBUG)
+
+    add_test(NAME d3d12_resources COMMAND test_d3d12_resources)
+
     # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
     # Compile guard tests: a small metallib stands in for converted shaders (no game files).
     set(D3D12_GUARD_TEST_AIR "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.air")
@@ -795,7 +808,7 @@ endif()
 # cache folder with every other unbundled process (VIvid gives its tools their own identifier;
 # docs/vivid-estudio.md §8, item 7). Each target gets com.mackygames.tool.<target> in
 # __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
-foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_msc test_x64_d3d12_bridge
+foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_msc test_x64_d3d12_bridge
                     test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot)
     if(TARGET ${_macky_tool})
         set(_macky_plist "${CMAKE_CURRENT_BINARY_DIR}/info_plist/${_macky_tool}.plist")
