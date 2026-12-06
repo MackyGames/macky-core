@@ -1,7 +1,12 @@
 // render_core/gpu/ over Metal 4 (macOS 26+). Objective-C++ with ARC (-fobjc-arc).
 // Design: docs/dxmt-metal4-estudio.md, section 2.
 //
-// - One MTL4CommandQueue, kFramesInFlight MTL4CommandAllocators (one per frame slot).
+// - One MTL4CommandQueue and a pool of MTL4CommandAllocators: every open command list holds one
+//   of its own (Metal 4 allows one open command buffer per allocator), taken free and reset when
+//   its last submission has completed, created when none is; bounded and collected when idle.
+//   BeginFrame only throttles to kFramesInFlight frames. Each list has its own ring view
+//   (GpuRingBuffer) over one shared block pool, so a list kept open (a D3D12 list held behind a
+//   queue Wait) never sees its blocks retired by another list's Submit.
 // - One MTLSharedEvent as the only timeline: Submit signals ++value, Wait waits on it.
 //   Everything that must outlive the GPU (ring blocks, destroyed resources, readback
 //   staging) is released when the event passes its value.
@@ -90,6 +95,17 @@ struct RingBlock {
     size_t size = 0;
     size_t offset = 0;
     GpuTimeline retire_at = 0;
+};
+
+// One MTL4CommandAllocator of the device pool. `open`: a list is recording into it (Metal 4 allows
+// one open command buffer per allocator). `fence`: timeline of its last Submit; it may be reset
+// once Completed() reaches it. `dirty`: it holds command buffers since its last reset.
+struct AllocatorSlot {
+    id<MTL4CommandAllocator> alloc;
+    GpuTimeline fence = 0;
+    uint64_t last_use = 0;   // GpuDevice::Impl::allocator_tick when it was last taken
+    bool open = false;
+    bool dirty = false;
 };
 
 struct PendingReadback {
@@ -394,11 +410,21 @@ struct GpuComputePipeline {
 // Device state
 // ================================================================================================
 
+struct RingPool;
+
 struct GpuDevice::Impl {
     id<MTLDevice> device;
     id<MTL4CommandQueue> queue;
-    id<MTL4CommandAllocator> allocators[kFramesInFlight];
-    GpuTimeline slot_fence[kFramesInFlight] = {};
+    // Allocator pool (see AcquireAllocator). Pointers stay valid: open slots are never collected.
+    std::vector<std::unique_ptr<AllocatorSlot>> allocator_pool;
+    uint64_t allocator_tick = 0;
+    bool allocator_cap_warned = false;
+    // Up to kAllocatorSoftCap a list that finds no completed allocator gets a new one; past it, it
+    // appends to a closed in-flight one (no reset) and only an all-open pool grows further.
+    static constexpr size_t kAllocatorSoftCap = 16;
+    static constexpr size_t kAllocatorKeep = kFramesInFlight + 1;   // never collected below this
+    static constexpr uint64_t kAllocatorIdleTicks = 256;            // lists begun since its last use
+    GpuTimeline slot_fence[kFramesInFlight] = {};   // frame throttling only
     uint32_t slot = 0;
     bool frame_started = false;
 
@@ -419,7 +445,7 @@ struct GpuDevice::Impl {
 
     std::map<uint64_t, BufferRange> ranges;   // gpu base address -> buffer (resolves ring/buffer addresses)
 
-    std::unique_ptr<GpuRingBuffer> ring;
+    std::unique_ptr<RingPool> ring_pool;   // blocks shared by the per-list GpuRingBuffer views
     std::unique_ptr<GpuCompiler> compiler;
     std::vector<std::unique_ptr<GpuCommandList>> lists;   // all lists ever created
     std::vector<GpuCommandList*> free_lists;
@@ -479,18 +505,20 @@ struct GpuDevice::Impl {
     void ReleaseHeap(HeapImpl* h);
     void ProcessCompleted();
     void BeginFrame();
+    AllocatorSlot* AcquireAllocator();
+    void CollectIdleAllocator();
 };
 
 // ================================================================================================
 // GpuRingBuffer
 // ================================================================================================
 
-struct GpuRingBuffer::Impl {
+// Blocks of every list's ring view. A block belongs to one view while it is `current` or `used`
+// there, then to `retired` (timeline of that list's Submit), then to `free`.
+struct RingPool {
     GpuDevice::Impl* dev = nullptr;
     std::vector<std::unique_ptr<RingBlock>> all;
-    RingBlock* current = nullptr;
-    std::vector<RingBlock*> used;      // touched since the last Retire
-    std::deque<RingBlock*> retired;    // waiting for the GPU (monotonic retire_at)
+    std::deque<RingBlock*> retired;    // waiting for the GPU (monotonic retire_at: Submit order)
     std::vector<RingBlock*> free;
 
     RingBlock* NewBlock(size_t size) {
@@ -515,7 +543,7 @@ struct GpuRingBuffer::Impl {
         while (!retired.empty() && retired.front()->retire_at <= done) {
             RingBlock* b = retired.front();
             retired.pop_front();
-            if (b->size == kBlockSize) {
+            if (b->size == GpuRingBuffer::kBlockSize) {
                 b->offset = 0;
                 free.push_back(b);
                 continue;
@@ -529,10 +557,28 @@ struct GpuRingBuffer::Impl {
         }
     }
 
+    RingBlock* TakeBlock() {
+        Recycle();
+        if (!free.empty()) {
+            RingBlock* b = free.back();
+            free.pop_back();
+            return b;
+        }
+        return NewBlock(GpuRingBuffer::kBlockSize);
+    }
+};
+
+// The ring view of one command list: its current block and the blocks it touched since its last
+// Submit. Another list's Submit does not retire them (with one shared `used` list it did, and a
+// list kept open across that Submit had its constants overwritten once the GPU passed it).
+struct GpuRingBuffer::Impl {
+    RingPool* pool = nullptr;
+    RingBlock* current = nullptr;
+    std::vector<RingBlock*> used;      // touched since the last Retire
+
     GpuAllocation Allocate(size_t bytes, size_t align) {
         if (align == 0) align = 1;
         if (bytes == 0) bytes = 1;
-        Recycle();
         if (current) {
             const size_t off = AlignUp(current->offset, align);
             if (off + bytes <= current->size) {
@@ -541,17 +587,13 @@ struct GpuRingBuffer::Impl {
             }
         }
         if (bytes > kBlockSize) {
-            RingBlock* b = NewBlock(AlignUp(bytes, 4096));
+            pool->Recycle();
+            RingBlock* b = pool->NewBlock(AlignUp(bytes, 4096));
             b->offset = b->size;
             used.push_back(b);
             return {b->cpu, b->gpu};
         }
-        if (!free.empty()) {
-            current = free.back();
-            free.pop_back();
-        } else {
-            current = NewBlock(kBlockSize);
-        }
+        current = pool->TakeBlock();
         used.push_back(current);
         current->offset = bytes;
         return {current->cpu, current->gpu};   // block base is page aligned (>= 256)
@@ -560,7 +602,7 @@ struct GpuRingBuffer::Impl {
     void Retire(GpuTimeline t) {
         for (RingBlock* b : used) {
             b->retire_at = t;
-            retired.push_back(b);
+            pool->retired.push_back(b);
         }
         used.clear();
         current = nullptr;
@@ -571,10 +613,10 @@ GpuRingBuffer::GpuRingBuffer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)
 GpuRingBuffer::~GpuRingBuffer() = default;
 GpuAllocation GpuRingBuffer::Allocate(size_t bytes, size_t align) { return impl_->Allocate(bytes, align); }
 void GpuRingBuffer::Retire(GpuTimeline t) { impl_->Retire(t); }
-size_t GpuRingBuffer::BlockCount() const { return impl_->all.size(); }
+size_t GpuRingBuffer::BlockCount() const { return impl_->pool->all.size(); }
 size_t GpuRingBuffer::FreeBlockCount() const {
-    impl_->Recycle();
-    return impl_->free.size();
+    impl_->pool->Recycle();
+    return impl_->pool->free.size();
 }
 
 // ================================================================================================
@@ -1381,6 +1423,8 @@ struct GpuCommandList::Impl {
     MTLStages pending_after = 0;
     MTLStages pending_before = 0;
     std::vector<PendingReadback> readbacks;
+    std::unique_ptr<GpuRingBuffer> ring;     // this list's view of the device ring pool
+    AllocatorSlot* allocator = nullptr;      // held from BeginCommandList to Submit
     int64_t active_query = -1;               // occlusion query counting right now
     std::vector<uint32_t> ended_queries;     // get their timeline at Submit
     id<CAMetalDrawable> drawable;            // GpuPresenter target, presented by Submit
@@ -1683,7 +1727,7 @@ void GpuCommandList::CompactIndirectArguments(uint64_t dst, uint64_t src, uint32
     };
     const uint32_t words = arg_bytes / 4;
     const Params prm{src, dst, count_address, src_stride / 4, words, words * max_count, 0};
-    GpuAllocation a = L.dev->ring->Allocate(sizeof(prm), 16);
+    GpuAllocation a = L.ring->Allocate(sizeof(prm), 16);
     std::memcpy(a.cpu, &prm, sizeof(prm));
     L.OpenCompute();
     // The arguments and the count may come from any earlier work of this encoder.
@@ -1929,7 +1973,7 @@ void GpuCommandList::Barrier(uint8_t after_stages, uint8_t before_stages) {
     impl_->pending_before |= before;
 }
 
-GpuRingBuffer& GpuCommandList::Ring() { return *impl_->dev->ring; }
+GpuRingBuffer& GpuCommandList::Ring() { return *impl_->ring; }
 
 // ================================================================================================
 // GpuDevice
@@ -1981,7 +2025,7 @@ void GpuDevice::Impl::ProcessCompleted() {
         if (d.texture) ReleaseTexture(d.texture);
         if (d.heap) ReleaseHeap(d.heap);
     }
-    ring->impl_->Recycle();
+    ring_pool->Recycle();
     if (residency_dirty) {
         [residency commit];   // only removals of GPU-retired allocations or additions
         residency_dirty = false;
@@ -1998,8 +2042,66 @@ void GpuDevice::Impl::BeginFrame() {
                          static_cast<unsigned long long>(fence));
         }
     }
-    [allocators[slot] reset];
     ProcessCompleted();
+    CollectIdleAllocator();
+}
+
+// Pool of MTL4CommandAllocators, one per open list. Same idea as vkd3d-proton, which refuses a
+// second open list per ID3D12CommandAllocator (command.c:2230) and caches up to 8 recycled pools
+// (vkd3d_private.h:5554, command.c:2796/3177); DXMT keys reuse on the completed sequence id
+// (dxmt_ring_bump_allocator.hpp:16-35, last_used_seq_id + time to live for idle blocks).
+AllocatorSlot* GpuDevice::Impl::AcquireAllocator() {
+    ++allocator_tick;
+    const GpuTimeline done = Completed();
+    AllocatorSlot* pick = nullptr;
+    for (auto& a : allocator_pool) {   // lowest index first: the tail goes idle and is collected
+        if (!a->open && a->fence <= done) {
+            pick = a.get();
+            break;
+        }
+    }
+    if (pick && pick->dirty) {
+        [pick->alloc reset];   // every command buffer it holds has completed
+        pick->dirty = false;
+    }
+    if (!pick && allocator_pool.size() >= kAllocatorSoftCap) {
+        // At the cap: append to the closed allocator whose work ends first (no reset; Metal 4
+        // allows several command buffers per allocator, one open at a time).
+        for (auto& a : allocator_pool)
+            if (!a->open && (!pick || a->fence < pick->fence)) pick = a.get();
+    }
+    if (!pick) {
+        id<MTL4CommandAllocator> na = [device newCommandAllocator];
+        if (!na) return nullptr;
+        if (allocator_pool.size() >= kAllocatorSoftCap && !allocator_cap_warned) {
+            allocator_cap_warned = true;
+            std::fprintf(stderr, "[gpu] %zu command lists open at once: command allocator pool past %zu\n",
+                         allocator_pool.size() + 1, kAllocatorSoftCap);
+        }
+        auto slot = std::make_unique<AllocatorSlot>();
+        slot->alloc = na;
+        allocator_pool.push_back(std::move(slot));
+        pick = allocator_pool.back().get();
+    }
+    pick->open = true;
+    pick->dirty = true;
+    pick->last_use = allocator_tick;
+    CollectIdleAllocator();
+    return pick;
+}
+
+// Releases at most one allocator that is closed, completed and unused for kAllocatorIdleTicks list
+// beginnings, keeping kAllocatorKeep (a burst of open lists does not pin its memory forever).
+void GpuDevice::Impl::CollectIdleAllocator() {
+    if (allocator_pool.size() <= kAllocatorKeep) return;
+    const GpuTimeline done = Completed();
+    for (size_t i = allocator_pool.size(); i-- > 0;) {
+        const AllocatorSlot& a = *allocator_pool[i];
+        if (!a.open && a.fence <= done && allocator_tick - a.last_use > kAllocatorIdleTicks) {
+            allocator_pool.erase(allocator_pool.begin() + static_cast<std::ptrdiff_t>(i));
+            return;
+        }
+    }
 }
 
 GpuDevice::GpuDevice(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -2031,9 +2133,11 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
                          err ? err.localizedDescription.UTF8String : "unknown");
             return nullptr;
         }
-        for (uint32_t i = 0; i < kFramesInFlight; ++i) {
-            I.allocators[i] = [dev newCommandAllocator];
-            if (!I.allocators[i]) return nullptr;
+        for (size_t i = 0; i < Impl::kAllocatorKeep; ++i) {
+            auto slot = std::make_unique<AllocatorSlot>();
+            slot->alloc = [dev newCommandAllocator];
+            if (!slot->alloc) return nullptr;
+            I.allocator_pool.push_back(std::move(slot));
         }
         I.event = [dev newSharedEvent];
         I.event.signaledValue = 0;
@@ -2110,9 +2214,8 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
         ci->options.mathMode = MTLMathModeSafe;   // acción A3: IEEE semantics like D3D
         I.compiler.reset(new GpuCompiler(std::move(ci)));
 
-        auto ri = std::make_unique<GpuRingBuffer::Impl>();
-        ri->dev = &I;
-        I.ring.reset(new GpuRingBuffer(std::move(ri)));
+        I.ring_pool = std::make_unique<RingPool>();
+        I.ring_pool->dev = &I;
 
         return std::unique_ptr<GpuDevice>(new GpuDevice(std::move(impl)));
     }
@@ -2473,13 +2576,22 @@ GpuCommandList* GpuDevice::BeginCommandList() {
                          err ? err.localizedDescription.UTF8String : "unknown");
             return nullptr;
         }
+        auto ri = std::make_unique<GpuRingBuffer::Impl>();
+        ri->pool = I.ring_pool.get();
+        li->ring.reset(new GpuRingBuffer(std::move(ri)));
         I.lists.emplace_back(new GpuCommandList(std::move(li)));
         list = I.lists.back().get();
     }
     GpuCommandList::Impl& L = *list->impl_;
+    L.allocator = I.AcquireAllocator();
+    if (!L.allocator) {
+        std::fprintf(stderr, "[gpu] newCommandAllocator failed\n");
+        I.free_lists.push_back(list);
+        return nullptr;
+    }
     L.cb = [I.device newCommandBuffer];
     L.cb.label = [NSString stringWithFormat:@"macky.gpu.cb.%llu", static_cast<unsigned long long>(I.submitted + 1)];
-    [L.cb beginCommandBufferWithAllocator:I.allocators[I.slot]];
+    [L.cb beginCommandBufferWithAllocator:L.allocator->alloc];
     L.pending_after = 0;
     L.pending_before = 0;
     L.pipeline = nullptr;
@@ -2521,7 +2633,10 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     for (uint32_t q : L.ended_queries) I.query_done[q] = t;
     L.ended_queries.clear();
     I.slot_fence[I.slot] = t;
-    I.ring->Retire(t);
+    L.allocator->open = false;
+    L.allocator->fence = t;
+    L.allocator = nullptr;
+    L.ring->Retire(t);
     for (auto& rb : L.readbacks) {
         rb.t = t;
         I.readbacks.push_back(std::move(rb));
@@ -2561,6 +2676,8 @@ GpuDevice::Feedback GpuDevice::GetFeedback() const {
     return f;
 }
 size_t GpuDevice::PendingDestroyCount() const { return impl_->deferred.size(); }
+size_t GpuDevice::CommandAllocatorCount() const { return impl_->allocator_pool.size(); }
+size_t GpuDevice::RingBlockCount() const { return impl_->ring_pool->all.size(); }
 
 bool GpuDevice::ReadOcclusionResult(uint32_t index, uint64_t* samples) const {
     assert(index < kMaxOcclusionQueries && samples);

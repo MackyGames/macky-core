@@ -134,11 +134,11 @@ public:
     // get a dedicated block that is released (not recycled) when retired.
     GpuAllocation Allocate(size_t bytes, size_t align = 256);
 
-    // Closes every block used since the last Retire; they return to the free list
-    // once CompletedValue() >= t. GpuDevice::Submit calls this for you.
+    // Closes every block this ring (one per command list) used since its last Retire; they return
+    // to the device pool once CompletedValue() >= t. GpuDevice::Submit calls this for you.
     void Retire(GpuTimeline t);
 
-    // Diagnostics (tests and telemetry).
+    // Diagnostics (tests and telemetry), over the device pool shared by every list.
     size_t BlockCount() const;       // blocks alive (in use + retired + free)
     size_t FreeBlockCount() const;   // blocks ready for reuse
 
@@ -374,8 +374,10 @@ public:
 
     GpuCompiler& Compiler();
 
-    // Waits for the frame slot (kFramesInFlight in flight) and resets its allocator.
+    // Waits for the frame slot (kFramesInFlight in flight) and collects idle command allocators.
     void BeginFrame();
+    // Several lists may be open (begun, not submitted) at once, in any number: each holds its own
+    // MTL4CommandAllocator from a device pool and its own ring view. Submit them in any order.
     GpuCommandList* BeginCommandList();
     GpuTimeline Submit(GpuCommandList* list);    // commit + signalEvent(timeline)
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
@@ -387,6 +389,8 @@ public:
     bool SupportsBC() const;
 
     size_t PendingDestroyCount() const;          // diagnostics: deferred releases not yet done
+    size_t CommandAllocatorCount() const;        // diagnostics: MTL4CommandAllocators in the pool
+    size_t RingBlockCount() const;               // diagnostics: ring blocks alive (all lists)
 
     // GPU feedback of every Submit (MTL4CommitOptions feedback handler, runs on a Metal thread).
     struct Feedback {

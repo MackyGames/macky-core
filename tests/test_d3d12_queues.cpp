@@ -79,8 +79,7 @@ int main() {
     std::memcpy(src->Buffer()->cpu, pattern, 256);
     auto zero = [](D3D12Resource* r) { std::memset(r->Buffer()->cpu, 0, 256); };
 
-    // gpu::GpuDevice allows one open (recorded, not yet submitted) command buffer per command
-    // allocator, so these tests keep at most one list recorded or held by a queue at a time.
+    // Several lists recorded or held at once: tests/test_d3d12_concurrent_lists.cpp.
 
     // ---- 1. Wait copy -> direct registered BEFORE the copy queue signals ------------------------
     {

@@ -644,6 +644,13 @@ if(MACKY_BUILD_TESTS)
         MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}")
     add_test(NAME prep_dxil COMMAND test_prep_dxil)
     # ---- end prep-dxil ----
+    add_executable(test_d3d12_concurrent_lists tests/test_d3d12_concurrent_lists.cpp)
+    target_link_libraries(test_d3d12_concurrent_lists PRIVATE macky_core)
+    target_compile_options(test_d3d12_concurrent_lists PRIVATE -UNDEBUG)
+    target_compile_definitions(test_d3d12_concurrent_lists PRIVATE
+        MACKY_D3D12_COMPUTE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_compute")
+    add_test(NAME d3d12_concurrent_lists COMMAND test_d3d12_concurrent_lists)
+    set_tests_properties(d3d12_concurrent_lists PROPERTIES TIMEOUT 90)
 
     add_executable(test_steam_bridge
         tests/test_steam_bridge.cpp
