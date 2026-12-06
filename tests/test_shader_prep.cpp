@@ -149,6 +149,9 @@ void TestNegativeCache() {
         assert(n.Add("h2", NegativeKind::Crash, "boom", "OTHERBUILD"));
         assert(n.Add("h3", NegativeKind::Crash, "boom"));
         assert(n.Add("h4", NegativeKind::Timeout, "slow"));
+        // A refusal tied to an OS build (a Metal pipeline refused by that OS's compiler).
+        assert(n.Add("h6", NegativeKind::Failed, "metal says no", OsBuild()));
+        assert(n.Add("h7", NegativeKind::Failed, "metal says no", "OTHERBUILD"));
     }
     { // torn last line (a crash mid-append): the next append starts on its own line
         std::ofstream(path, std::ios::app) << "h9\tfai";
@@ -164,6 +167,9 @@ void TestNegativeCache() {
         assert(n.Find("h3") && n.Find("h3")->kind == NegativeKind::Crash && n.Find("h3")->os_build == OsBuild());
         assert(n.Find("h4") && n.Find("h4")->kind == NegativeKind::Timeout);
         assert(n.Find("h5") && !n.Find("h9"));
+        assert(n.Find("h1")->os_build.empty());                         // a plain refusal: any build
+        assert(n.Find("h6") && n.Find("h6")->os_build == OsBuild());
+        assert(!n.Find("h7"));                                         // refused on another build: retried
     }
     { // a new translator version or tool resets it
         NegativeCache n;

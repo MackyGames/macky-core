@@ -14,6 +14,9 @@ enum class ShaderStage {
     Vertex,
     Pixel,
 };
+// Unambiguous name of the D3D9 stage for files that also open macky::d3d12 (whose old
+// d3d12::ShaderStage alias names DxilShaderStage).
+using D3D9ShaderStage = ShaderStage;
 
 struct ShaderConstantDef {
     uint32_t reg_index = 0;

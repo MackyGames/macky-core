@@ -24,7 +24,8 @@
 // never inside the .app, never committed except the manifest):
 //   <cache>/msl/<translator id>/<hash>.metal     D3D9 path output (one MSL file per shader)
 //   <cache>/msl/<translator id>/negative.tsv     D3D9 failures
-//   <cache>/metallib/<converter id>/<sha256>.metallib + negative.tsv   DXIL path output
+//   <cache>/metallib/<converter id>/<key>.metallib + negative.tsv   DXIL path output (an in-process
+//                                                converter keeps the outputs in its own cache)
 //   <dir>/inflight/*.inflight                    CompileGuard markers (exist only mid-compile)
 //   <manifest_path>                              Manifest (committable)
 // Old <translator id> / <converter id> folders are pruned: the newest 3 stay, and never one
@@ -154,7 +155,8 @@ private:
 // the same key: kb macky-core:vivid/shader-translation#translation-cache-keys-and-refusals). The
 // file's header names the translator version and the tool identity it was written for; either one
 // changing resets the file, so a fixed translator or a new converter retries everything. Crash and
-// timeout entries also carry the OS build and apply only on that build (an OS update retries).
+// timeout entries also carry the OS build and apply only on that build (an OS update retries); so
+// do the refusals a caller ties to a build (Metal pipeline refusals: the OS's compiler said no).
 // Thread-safe. Each Add is one O_APPEND write: a crash leaves whole lines.
 enum class NegativeKind : uint8_t { Failed, Crash, Timeout };
 const char* NegativeKindName(NegativeKind k);
@@ -324,7 +326,7 @@ struct ConvertResult {
 // function is named `macky_<hash>`. Hash: HashBytecode for bytecode, HashSource for asm (16 hex).
 struct D3D9Input {
     std::string name;                   // the game's relative name (manifest only)
-    ShaderStage stage = ShaderStage::Unknown; // optional: the translator finds it
+    D3D9ShaderStage stage = D3D9ShaderStage::Unknown; // optional: the translator finds it
     std::string profile;                // optional: the translator finds it
     std::string asm_text;               // either this...
     std::vector<uint32_t> bytecode;     // ...or this (bytecode wins when both are set)
@@ -349,17 +351,23 @@ ConvertResult CompileMslWithMetal(const std::string& msl, const std::string& ent
 // ---- DXIL path ------------------------------------------------------------------------------
 //
 // Input: DXIL containers (DXBC with a DXIL part) the game extracted. Output:
-// <cache>/metallib/<converter id>/<sha256>.metallib, converted in parallel through a DxilConverter.
+// <cache>/metallib/<converter id>/<key>.metallib, converted in parallel through a DxilConverter
+// (key: DxilConverter::Key, the SHA-256 of the container by default), or the converter's own cache
+// when it OwnsOutput(). The negative file and the crash markers live in that folder either way.
 struct DxilInput {
     std::string name;    // the game's relative name (manifest only)
     std::string stage;   // "vs", "ps", "cs", ... (manifest only)
     std::string profile; // shader model, e.g. "6.6" (manifest only)
     std::vector<uint8_t> container;
     std::string root_signature; // optional path to a root signature JSON (CLI --root-signature)
+    // Optional serialized root signature (the RTS0 blob the game passed to CreateRootSignature),
+    // for in-process converters (d3d12::DxilTranslatorConverter). Part of their key.
+    std::vector<uint8_t> root_signature_blob;
 };
 
-// The seam between the prep step and a converter: the default runs the metal-shaderconverter CLI;
-// an in-process converter (libmetalirconverter, owned by the D3D12 frontend) plugs in here later.
+// The seam between the prep step and a converter: MscCliConverter runs the metal-shaderconverter
+// CLI; d3d12::DxilTranslatorConverter (macky/d3d12/dxil_prep_converter.hpp) runs the D3D12
+// frontend's own translator (libmetalirconverter, in process) and fills the cache the game reads.
 class DxilConverter {
 public:
     virtual ~DxilConverter() = default;
@@ -367,11 +375,24 @@ public:
     // Everything that changes the output: tool identity (ToolIdentity::Key) plus options. It names
     // the output folder and the negative cache, so changing it never serves an old metallib.
     virtual std::string Identity() const = 0;
-    // Called from several workers at once: must be thread-safe. Writes `output_path` on success.
+    // Called from several workers at once: must be thread-safe. Writes `output_path` on success
+    // (unless OwnsOutput()).
     virtual ConvertResult Convert(const DxilInput& input, const std::string& output_path) = 0;
     // True when Convert runs inside this process (a crash there kills the game): the prep step then
     // wraps it in CompileGuard. The CLI runs in a child process and reports its own crash.
     virtual bool InProcess() const { return false; }
+    // The name of `input`'s output, of its negative entry and of its crash marker; inputs with the
+    // same key are prepared once. Default: the SHA-256 of the container. A converter whose output
+    // also depends on the stage or the root signature returns the key its runtime cache uses, so
+    // what is prepared is what the game asks for later. "" = cannot key it (skipped, with a reason).
+    virtual std::string Key(const DxilInput& input) const;
+    // True when the converter keeps its outputs in its own cache (the one the game reads): Convert
+    // then ignores output_path, and a warm start asks Cached() instead of looking for a file.
+    virtual bool OwnsOutput() const { return false; }
+    virtual bool Cached(const DxilInput& input) const {
+        (void)input;
+        return false;
+    }
 };
 
 class MscCliConverter : public DxilConverter {
@@ -402,6 +423,9 @@ struct DxilOptions {
 
 PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& converter, const DxilOptions& options,
                       Manifest* manifest = nullptr);
+// <cache>/metallib/<converter id>: the identity itself when it is a short file-safe name (the
+// CLI's "msc-<hex>-os<ver>"), otherwise "id-<16 hex of its SHA-256>" (an identity that carries a
+// library path never becomes a folder name).
 std::string DxilMetallibDir(const std::string& cache_dir, const DxilConverter& converter);
 
 // ---- Small file helpers shared by the caches ------------------------------------------------

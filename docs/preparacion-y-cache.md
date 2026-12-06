@@ -51,14 +51,26 @@ prep::PrepStats st = prep::PrepareD3D9(in, opt);
 prep::MscCliConverter msc;                       // busca el CLI: $MACKY_MSC_BIN, PATH, /usr/local/bin, /opt/...
 prep::DxilOptions dopt{cache, manifest, {}};
 prep::PrepareDxil(dxil_inputs, msc, dopt);       // <cache>/metallib/<id del convertidor>/<sha256>.metallib
+
+// DXIL con el convertidor del runtime D3D12 (en el proceso): lo que se prepara es lo que el juego pide.
+auto translator = d3d12::CreateMetalShaderConverterTranslator(cache);   // el mismo que usa el juego
+d3d12::DxilTranslatorConverter conv(*translator);                       // macky/d3d12/dxil_prep_converter.hpp
+// cada entrada lleva stage ("vs", "ps", "cs"...) y root_signature_blob (el RTS0 del juego)
+prep::PrepareDxil(dxil_inputs, conv, dopt);      // queda en <cache>/dxil/<llave>.mkdx, la caché del juego
 ```
+
+**`PrepareDxil` en proceso.** `d3d12::DxilTranslatorConverter` envuelve el `DxilTranslator` del runtime: `Convert` llama a `Translate` (Metal Shader Converter en el proceso, un `IRCompiler` por hilo de trabajo), `Key()` es `DxilTranslator::TranslationKey` (la misma `DxilTranslation::hash` que calcula el juego: DXIL entero, etapa, root signature serializada, versión y ajustes del convertidor, identidad de la librería) e `Identity()` es la del traductor. La salida queda en la caché del traductor (`OwnsOutput()`), así que un traductor nuevo sobre la misma carpeta la encuentra sin convertir (`HasTranslation`): cero fallos por llave distinta. `PrepareDxil` deduplica por llave (mismo DXIL con otra root signature = otra entrada) y guarda sus rechazos y marcadores en `<cache>/metallib/id-<16 hex>/` (identidad digerida: lleva la ruta de la librería). Prueba: `tests/test_prep_dxil.cpp`.
+
+**Ajustes del convertidor en la llave.** Los que cambian el metallib (MetalHorizon `docs/PASSATION-IA.md:724-726`): mezcla de doble fuente, *depth feedback*, máscara de destinos enteros, máscara de muestras. Viven en `OutputConfig` (`dxil_translator_msc.cpp`), que se aplica antes de cada compilación (el convertidor los reinicia después de cada una) y entra completo en la llave (`kCacheFormat` 4). Hoy ninguno se fija: son los valores por defecto del convertidor, los de siempre. `SetUnorm8RTMask` no existe en MSC 4.0.3. La llave usa el contenedor DXIL entero, no la parte `HASH`: un shader reescrito es otra llave aunque nadie actualice su `HASH` (la trampa que MetalHorizon documenta para la caché de D3DMetal).
+
+**Nombres de etapa.** `macky::ShaderStage` (D3D9) y `macky::d3d12::ShaderStage` chocan cuando un archivo abre los dos `using namespace`. Usa `D3D9ShaderStage` y `DxilShaderStage`; los nombres viejos siguen como alias.
 
 Piezas sueltas para quien arme su propio paso:
 
 - `prep::RunJobs(n, job, opts)`: `hw.activecpu` hilos con QoS *user-initiated*, progreso en el hilo que llama, cancelación con `std::atomic<bool>`.
 - `prep::ScreenRule`: la pantalla aparece solo pasados 0,5 s y si quedan ≥ 0,3 s al ritmo actual. Nunca "parpadea".
 - `prep::Manifest`: TSV ordenado `hash, name, stage, profile, size, status, reason`. Limpia rutas absolutas (`<path>`) y deja solo el nombre de archivo.
-- `prep::NegativeCache`: lo que ya falló, con su razón. Se borra sola si cambia la identidad del traductor o de la herramienta. Las caídas y los tiempos agotados valen solo para el mismo build de macOS.
+- `prep::NegativeCache`: lo que ya falló, con su razón. Se borra sola si cambia la identidad del traductor o de la herramienta. Las caídas, los tiempos agotados y los pipelines que Metal rechazó valen solo para el mismo build de macOS.
 - `prep::CompileGuard`: memoria de caídas. Ver la sección D3D12 para un ejemplo completo.
 - `prep::IdentifyTool(path)`: identidad de una herramienta externa (ruta real + tamaño + mtime). Una actualización del convertidor invalida su caché sola.
 - `prep::PruneVersionDirs`: deja las 3 carpetas de versión más recientes (la actual siempre).
@@ -69,10 +81,14 @@ Un solo `CompileGuard` + `NegativeCache` por raíz de caché, en `<cache>/d3d12_
 
 1. **Arranque** (`Bridge::CreateDevice`, `x64_d3d12_bridge.cpp`): abre el guardián **antes** del paso de preparación; `RecoverCrashes()` vuelve veredicto "crash" los marcadores que dejó un proceso muerto (válido solo para ese build de macOS). Se lo pasa al traductor (`DxilTranslator::SetCompileGuard`) y al compilador (`GpuCompiler::SetCompileGuard`).
 2. **Metal Shader Converter** (`MscTranslator::Translate`, clave `msc:<hash>`; el hash ya incluye DXIL, etapa, root signature e `Identity()` del convertidor): si hay veredicto no convierte y falla con la razón guardada (`prep::RememberedReason`: un rechazo conserva su texto; una caída dice `crashed compiler (remembered)`). Si no, convierte dentro de un marcador (el convertidor corre en el proceso: una caída tumba el juego) y guarda cada rechazo con su razón. La cabecera del archivo negativo lleva `kD3D12GuardVersion` y la identidad del convertidor: si cambia la librería, todo se reintenta. La conversión es síncrona y no se puede interrumpir: si pasa de 60 s se anota "timeout" después.
-3. **Pipeline Metal** (`GpuCompiler::GetPipeline`, clave `pso:<PipelineIdentity>`): antes del archivo y del compilador consulta el veredicto; si no hay, compila en un hilo aparte dentro de `guard.Run` y espera como máximo 60 s (pasado eso graba "timeout" y sigue; una compilación que sigue viva bloquea la escritura de archivos de pipelines hasta que termine). La llamada asíncrona de `MTL4Compiler` se probó y se cayó dentro de Metal, por eso el hilo.
+3. **Pipeline Metal** (`GpuCompiler::GetPipeline`, clave `pso:<PipelineIdentity>`; compute: `GetComputePipeline`, clave `cpso:<ComputePipelineIdentity>`): antes del archivo y del compilador consulta el veredicto; si no hay, compila en un hilo aparte dentro de `guard.Run` y espera como máximo 60 s (pasado eso graba "timeout" y sigue; una compilación que sigue viva bloquea la escritura de archivos de pipelines hasta que termine). La llamada asíncrona de `MTL4Compiler` se probó y se cayó dentro de Metal, por eso el hilo. Si Metal **rechaza** el pipeline (devuelve error), el rechazo se guarda con el mensaje de Metal (`gpu pipeline build failed: <Metal>`) para este build de macOS; el siguiente arranque no lo compila y el motivo es `gpu pipeline build failed (remembered)` (`gpu compute pipeline build failed ...` en compute). Los PSO de compute pasan también por el archivo indexado (segmentos + `.keys`) y por el paso de preparación.
 4. **PSO** (`CreatePipelineStateFromMetallib`): es la misma compilación del punto 3, no se envuelve dos veces; solo pasa la razón. Un PSO con veredicto se crea **inutilizable** con esa razón y sus draws se descartan y cuentan (`D3D12DropCounter`), igual que un shader rechazado ("vertex shader rejected: crashed compiler (remembered)").
 
-El paso de preparación (`PrepareD3D12Pipelines`) cuenta aparte lo que saltó por un veredicto (`remembered`). Pruebas: `tests/test_d3d12_msc.cpp` (marcador de caída → PSO inutilizable; rechazo recordado sin reconvertir; otra identidad de herramienta lo limpia), sin archivos del juego.
+El paso de preparación (`PrepareD3D12Pipelines`) cuenta aparte lo que saltó por un veredicto (`remembered`) y construye también los PSO de compute de `pso_user_d3d12.tsv` (la línea `c` que ya escribía el puente), igual que `CreatePipelineStateFromMetallib`: misma librería, mismo `[numthreads]`, misma llave. Pruebas: `tests/test_d3d12_msc.cpp` (marcador de caída → PSO inutilizable; rechazo recordado sin reconvertir; otra identidad de herramienta lo limpia) y `tests/test_prep_dxil.cpp` (rechazos de Metal en render y compute, compute preparado y servido del archivo), sin archivos del juego.
+
+**D3D9.** `metal_backend.mm` guarda igual los pipelines que Metal rechaza (en el draw, en el modo asíncrono y en la preparación) en `pso_guard/negative.tsv`, con el motivo `metal pipeline: <Metal>` y el build de macOS; la cabecera del archivo lleva la identidad del traductor D3D9, así que un traductor nuevo los reintenta. El siguiente arranque no los prepara ni los compila y el rasterizador de referencia los dibuja.
+
+**Medir.** `macky_prep_bench [--rondas N]` (en `tools/`) arma una lista de 34 PSO (32 de render y 2 de compute) con las fixtures de las pruebas y mide `PrepareD3D12Pipelines` en frío y en caliente, como lo corre el puente.
 
 ## Archivos en disco
 
@@ -88,7 +104,8 @@ Todo vive fuera del `.app`, en la carpeta de caché del juego.
   pso_archive_d3d12/, d3d12_guard/   archivos de pipelines D3D12 y su memoria de caídas y rechazos
   aot_mtl4/, aot_legacy/    segmentos del preparador AOT (+ .keys, validated.keys, negative.tsv, guard/)
   msl/<id traductor>/       MSL de PrepareD3D9
-  metallib/<id convertidor>/ metallib de PrepareDxil
+  metallib/<id convertidor>/ metallib de PrepareDxil (en proceso: solo negative.tsv y guard/; la salida va a dxil/)
+  dxil/<llave>.mkdx         traducciones de Metal Shader Converter del runtime D3D12
 ```
 
 **Qué se puede commitear:** solo metadatos. El manifiesto de `prep::Manifest`, el `AotManifest` comunitario (`<juego>-mac/shaders/manifest.tsv`) y la lista semilla de `PsoList` (hashes y estado de pipeline). **Nunca** MSL, bytecode, metallib ni archivos de pipelines: dependen de la GPU y de macOS y contienen bytes del juego. Es la misma regla de la caché compartida (`AGENTS.md`).
@@ -121,6 +138,7 @@ Todo vive fuera del `.app`, en la carpeta de caché del juego.
 
 ## Pendiente
 
-- D3D12 usa `CompileGuard` y la caché negativa (hecho, ver arriba). Falta usar `PrepareDxil` con un `DxilConverter` en proceso que envuelva a `MscTranslator`; hoy la preparación D3D12 va por `PrepareD3D12Pipelines`.
+- `PrepareDxil` en proceso existe (`DxilTranslatorConverter`); falta que un juego D3D12 (`aomretold-mac`) lo llame con sus contenedores y el RTS0 de cada uno. La preparación de PSO sigue en `PrepareD3D12Pipelines`.
+- Los rechazos de pipelines D3D9 se guardan, pero la prueba solo cubre la lectura de veredictos (no hay un pipeline D3D9 que Metal rechace a propósito).
 - Migrar `sims2-mac` y `aomretold-mac` a este módulo (sus repos no se tocaron).
 - Barrido de shaders desde la consola (`tools/macky`) y cola LIFO de compilación asíncrona (VIvid compila primero el último pedido).

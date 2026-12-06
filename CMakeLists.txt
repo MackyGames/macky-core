@@ -243,7 +243,8 @@ target_sources(macky_core PRIVATE
 )
 set_source_files_properties(src/shader_prep/metal_compile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 # ---- D3D12 pipeline list, source store and prepare step (d3d12-msc) ----
-target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp)
+target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp
+    src/render_core/frontends/d3d12/dxil_prep_converter.cpp)
 # ---- end d3d12-msc ----
 
 # Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
@@ -635,6 +636,15 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME d3d12_compute COMMAND test_d3d12_compute)
     # ---- end d3d12-compute ----
 
+    # ---- prep-dxil: PrepareDxil in process, pipeline refusals, compute in the prepare step ----
+    add_executable(test_prep_dxil tests/test_prep_dxil.cpp "${D3D12_GUARD_TEST_METALLIB}")
+    target_link_libraries(test_prep_dxil PRIVATE macky_core)
+    target_compile_options(test_prep_dxil PRIVATE -UNDEBUG)
+    target_compile_definitions(test_prep_dxil PRIVATE MACKY_PREP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+        MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}")
+    add_test(NAME prep_dxil COMMAND test_prep_dxil)
+    # ---- end prep-dxil ----
+
     add_executable(test_steam_bridge
         tests/test_steam_bridge.cpp
     )
@@ -831,7 +841,7 @@ endif()
 # __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
 foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_msc test_x64_d3d12_bridge
                     test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot
-                    macky_prep_bench)
+                    macky_prep_bench test_prep_dxil)
     if(TARGET ${_macky_tool})
         set(_macky_plist "${CMAKE_CURRENT_BINARY_DIR}/info_plist/${_macky_tool}.plist")
         file(CONFIGURE OUTPUT "${_macky_plist}" CONTENT [[<?xml version="1.0" encoding="UTF-8"?>
