@@ -1906,6 +1906,11 @@ bool PresentToLayer(Bridge& b) {
         b.present_layer = layer;
     }
     if (!layer || !b.gpu->HasPresentLayer()) return false;
+    // PresentationInterval (pp[13]) on the real display: IMMEDIATE turns vsync off, ONE /
+    // DEFAULT one refresh, TWO / THREE / FOUR (2, 4, 8) that many. The virtual vsync of
+    // PresentFrame paces the guest clock; this paces the screen.
+    const uint32_t interval = b.dev.init.pp[13];
+    b.gpu->SetPresentInterval(interval == 0x80000000u ? 0u : interval == 2u ? 2u : interval == 4u ? 3u : interval == 8u ? 4u : 1u);
     Bridge::GpuTarget* g = SyncToGpu(b, b.dev.backbuffer);
     return g && b.gpu->PresentRenderTargetToLayer(g->handle);
 }

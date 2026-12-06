@@ -32,7 +32,21 @@ public:
     // Records the blit of `src` (mip 0) into the next drawable, letterboxed in black. Call
     // outside a render pass; the drawable is presented by the Submit of `list`.
     // false if there is no layer or no drawable is available (frame dropped).
+    // Never calls nextDrawable on the caller's thread: the next drawable is requested in the
+    // background. Hidden window (minimized, ordered out, fully occluded): skipped without
+    // asking for one. Every drawable in use: waits for one at most 100 ms
+    // (src/render_core/drawable_source.hpp).
     bool Present(GpuCommandList* list, const GpuTexture* src, GpuScale scale);
+
+    // DXGI SyncInterval: 0 = no vsync (the layer's displaySyncEnabled off), 1 = every refresh,
+    // 2..4 = the frame stays at least that many 60 Hz refreshes. Default 1.
+    void SetInterval(uint32_t sync_interval);
+    // Window state: -1 automatic (the layer's NSWindow, default), 0 visible, 1 hidden.
+    void SetWindowHidden(int hidden);
+    struct Stats {
+        uint64_t presented = 0, skipped_hidden = 0, skipped_busy = 0, waited = 0;
+    };
+    Stats GetStats() const;
 
     // Destination rectangle (x, y, w, h in drawable pixels) for a src_w x src_h image.
     static void FitRect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, GpuScale scale,

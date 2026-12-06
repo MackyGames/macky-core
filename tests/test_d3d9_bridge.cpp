@@ -2237,6 +2237,65 @@ void TestPresentToLayer(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] present_layer: render target presented to a CAMetalLayer on the GPU, no readback OK.\n";
 }
 
+// ---- present_pacing: the drawable never comes from nextDrawable on the presenting thread
+// (DrawableSource). PresentationInterval reaches the layer: IMMEDIATE turns displaySyncEnabled
+// off, ONE turns it on, TWO presents with a minimum duration. A hidden window skips the frame
+// without asking for a drawable, and the frame's draws still run (the target keeps them).
+void TestPresentPacing(macky::MetalBackend& gpu) {
+    struct Size { double w, h; }; // CGSize
+    id layer = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")), sel_registerName("new"));
+    assert(layer);
+    reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(layer, sel_registerName("setDrawableSize:"), Size{32, 24});
+    auto vsync = [&] { return reinterpret_cast<bool (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("displaySyncEnabled")); };
+    gpu.SetPresentLayer(layer);
+    assert(gpu.HasPresentLayer());
+    const uint64_t rt = gpu.CreateRenderTarget(32, 24);
+    const macky::GpuPresentStats s0 = gpu.PresentStats();
+    auto frames = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            gpu.ClearRenderTarget(rt, 1, 0xFF000000u | static_cast<uint32_t>(i * 40), 1.0f, nullptr, 0);
+            const bool presented = gpu.PresentRenderTargetToLayer(rt);
+            assert(presented);
+            gpu.Flush();
+        }
+    };
+    gpu.SetPresentInterval(1); // D3DPRESENT_INTERVAL_ONE
+    assert(vsync());
+    frames(3);
+    gpu.SetPresentInterval(0); // D3DPRESENT_INTERVAL_IMMEDIATE
+    assert(!vsync());
+    frames(3);
+    gpu.SetPresentInterval(2); // D3DPRESENT_INTERVAL_TWO: presentAfterMinimumDuration
+    assert(vsync());
+    frames(2);
+    macky::GpuPresentStats s1 = gpu.PresentStats();
+    assert(s1.presented == s0.presented + 8 && s1.skipped_hidden == s0.skipped_hidden && s1.skipped_busy == s0.skipped_busy);
+
+    // Hidden window: skipped at once, no drawable, the clear still reaches the target.
+    gpu.SetPresentWindowHidden(1);
+    for (int i = 0; i < 3; ++i) {
+        gpu.ClearRenderTarget(rt, 1, 0xFF0000FFu, 1.0f, nullptr, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool presented = gpu.PresentRenderTargetToLayer(rt);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        assert(!presented && ms < 50.0);
+        gpu.Flush();
+    }
+    const macky::GpuPresentStats s2 = gpu.PresentStats();
+    assert(s2.skipped_hidden == s1.skipped_hidden + 3 && s2.presented == s1.presented);
+    std::vector<uint32_t> px(32 * 24);
+    const bool read = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(read && px[5 * 32 + 5] == 0xFF0000FFu);
+    gpu.SetPresentWindowHidden(-1); // automatic again: a layer without a window counts as visible
+    gpu.SetPresentInterval(1);
+    frames(1);
+    assert(gpu.PresentStats().presented == s2.presented + 1);
+    gpu.SetPresentLayer(nullptr);
+    gpu.DestroyRenderTarget(rt);
+    reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
+    std::cout << "[test_d3d9_bridge] present_pacing: interval IMMEDIATE / ONE / TWO on the layer, hidden window skips without a drawable OK.\n";
+}
+
 // ---- Lote 5A on the backend: fixed-function lighting (directional, point, spot, ambient,
 // emissive, specular add) and point lists / point sprites, read back from the render target.
 
@@ -6152,6 +6211,7 @@ int main(int argc, char** argv) {
             TestBackendLodBias(gpu);
             TestRingConstantsIsolation(gpu);
             TestPresentToLayer(gpu);
+            TestPresentPacing(gpu);
             TestBackendLightingAndPoints(gpu);
             TestBackendTexgenAndTextureTransform(gpu);
             TestBackendProjectedTexcoords(gpu);

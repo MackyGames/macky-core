@@ -4,10 +4,16 @@
 //   macky_formatos bar extract <archivo.bar> <carpeta> [--filtro texto]   (carpeta fuera del repo)
 //   macky_formatos dxbc info <archivo.dxil|.hlslc>
 //   macky_formatos dbpf list <archivo.package> [--tipo 0xHEX]
+//   macky_formatos shaders d3d9|dxil <carpeta> [--tsv ARCHIVO] [--msl-dir DIR] [--metal] [--msc CLI]
+//       barrido: traduce cada shader de <carpeta> (solo lectura) y escribe un TSV por shader (ver barrido abajo)
 #include "macky/formats/bar.hpp"
 #include "macky/formats/dbpf.hpp"
 #include "macky/formats/dxbc.hpp"
+#include "macky/shader_prep.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +36,7 @@ int Usage() {
         "  macky_formatos bar extract <archivo.bar> <carpeta> [--filtro texto]\n"
         "  macky_formatos dxbc info <archivo.dxil|archivo.hlslc>\n"
         "  macky_formatos dbpf list <archivo.package> [--tipo 0xHEX]\n"
+        "  macky_formatos shaders d3d9|dxil <carpeta> [--tsv ARCHIVO] [--msl-dir DIR] [--metal] [--msc CLI]\n"
         "Solo lectura sobre las entradas. 'bar extract' escribe en <carpeta>: que quede fuera del repo.\n",
         stderr);
     return 2;
@@ -162,6 +169,169 @@ int DbpfList(int argc, char** argv) {
     return 0;
 }
 
+// ---- Barrido de shaders (macky shaders ... ; lo usa tools/macky barrido) -----------------------------
+//
+// d3d9: cada archivo de <carpeta> (recursivo) es bytecode SM1-3 (como <cache>/bytecode/<hash>.bin del
+//       puente D3D9) o asm (.asm/.txt); se traduce a MSL con D3D9ShaderTranslator, igual que el puente.
+// dxil: cada archivo es un contenedor DXBC/DXIL o un .hlslc del motor BANG; se valida con ParseDxbc y se
+//       convierte a metallib con metal-shaderconverter (MscCliConverter). Sin el CLI queda "skipped".
+// Salida TSV (solo metadatos, sin bytes del juego): hash (SHA-256 de la entrada), nombre relativo, etapa,
+// perfil, estado (ok|failed|skipped), motivo, hash de la salida (SHA-256 del MSL o del metallib), ms.
+// --msl-dir guarda las salidas (MSL / metallib) en esa carpeta: que quede fuera del repo.
+struct SweepRow {
+    std::string hash, name, stage, profile, status = "failed", reason, out_hash;
+    double ms = 0.0;
+};
+
+std::string OneLine(std::string_view s) { return macky::prep::Manifest::CleanText(s, 200); }
+
+bool IsHiddenPath(const fs::path& rel) {
+    for (const auto& part : rel)
+        if (!part.empty() && part.string()[0] == '.') return true;
+    return false;
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+int ShadersSweep(int argc, char** argv) {
+    if (argc < 4) return Usage();
+    const std::string kind = argv[2];
+    if (kind != "d3d9" && kind != "dxil") return Usage();
+    const fs::path dir = argv[3];
+    const char* tsv = FlagValue(argc, argv, "--tsv");
+    const char* msl_dir = FlagValue(argc, argv, "--msl-dir");
+    const char* msc_path = FlagValue(argc, argv, "--msc");
+    bool metal = false;
+    for (int i = 4; i < argc; ++i) if (std::strcmp(argv[i], "--metal") == 0) metal = true;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) {
+        std::fprintf(stderr, "error: no es una carpeta: %s\n", dir.string().c_str());
+        return 1;
+    }
+    std::vector<fs::path> files;
+    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const fs::path rel = fs::relative(it->path(), dir, ec);
+        if (IsHiddenPath(rel)) continue;
+        files.push_back(it->path());
+    }
+    std::sort(files.begin(), files.end());
+    if (msl_dir) fs::create_directories(msl_dir, ec);
+
+    macky::prep::MscCliConverter msc(msc_path ? msc_path : "");
+    const bool msc_ok = kind == "dxil" && msc.Available();
+    std::string tool_id = "-";
+    if (kind == "d3d9") tool_id = macky::prep::D3D9TranslatorIdentity();
+    else if (msc_ok) tool_id = msc.Identity();
+
+    std::vector<SweepRow> rows(files.size());
+    std::atomic<size_t> crashes{0};
+    macky::prep::RunJobs(files.size(), [&](size_t i) {
+        SweepRow& r = rows[i];
+        std::error_code e2;
+        r.name = fs::relative(files[i], dir, e2).generic_string();
+        std::vector<uint8_t> bytes;
+        if (!ReadFile(files[i].string(), bytes)) { r.reason = "no se pudo leer"; return; }
+        r.hash = macky::prep::Sha256Hex(bytes.data(), bytes.size());
+        const auto t0 = std::chrono::steady_clock::now();
+        auto finish = [&] {
+            r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        };
+        auto keep = [&](const std::string& data, const char* ext) {
+            if (!msl_dir) return;
+            std::ofstream f(fs::path(msl_dir) / (r.hash + ext), std::ios::binary);
+            f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        };
+        if (kind == "d3d9") {
+            const std::string ext = Lower(files[i].extension().string());
+            macky::TranslatedShader t;
+            macky::D3D9ShaderTranslator tr;
+            const bool is_asm = ext == ".asm" || ext == ".txt" || ext == ".vsa" || ext == ".psa";
+            if (is_asm) {
+                t = tr.TranslateAsm(std::string(bytes.begin(), bytes.end()), "macky_main");
+            } else {
+                uint32_t w0 = 0;
+                if (bytes.size() >= 8 && bytes.size() % 4 == 0) std::memcpy(&w0, bytes.data(), 4);
+                const uint32_t hi = w0 >> 16;
+                if (hi != 0xFFFE && hi != 0xFFFF) { r.reason = "no es bytecode D3D9 ni asm"; return; }
+                std::vector<uint32_t> tokens(bytes.size() / 4);
+                std::memcpy(tokens.data(), bytes.data(), tokens.size() * 4);
+                t = tr.TranslateBytecode(tokens.data(), tokens.size(), "macky_main");
+            }
+            r.stage = t.stage == macky::ShaderStage::Vertex ? "vs" : t.stage == macky::ShaderStage::Pixel ? "ps" : "-";
+            r.profile = t.profile.empty() ? "-" : t.profile;
+            if (!t.success) { r.reason = OneLine(t.error.empty() ? "traduccion rechazada" : t.error); finish(); return; }
+            if (metal) {
+                const macky::prep::ConvertResult c = macky::prep::CompileMslWithMetal(t.msl_source, t.entry_name);
+                if (!c.ok) {
+                    r.reason = OneLine(std::string("metal: ") + (c.timed_out ? "timeout " : "") + c.reason);
+                    finish();
+                    return;
+                }
+            }
+            r.status = "ok";
+            r.out_hash = macky::prep::Sha256Hex(t.msl_source.data(), t.msl_source.size());
+            keep(t.msl_source, ".metal");
+            finish();
+            return;
+        }
+        // dxil
+        std::vector<uint8_t> dxbc = bytes;
+        macky::formats::DxilInfo info;
+        std::string err;
+        if (macky::formats::LooksLikeDxbc(bytes.data(), bytes.size())) {
+            if (!macky::formats::ParseDxbc(bytes, info, &err)) { r.reason = OneLine(err); return; }
+        } else {
+            macky::formats::Hlslc h;
+            if (!macky::formats::ParseHlslc(bytes, h, &err)) { r.reason = "ni DXBC ni hlslc: " + OneLine(err); return; }
+            dxbc = h.dxbc;
+            info = h.info;
+        }
+        r.stage = info.stage.empty() ? "-" : info.stage;
+        r.profile = info.sm.empty() ? "-" : info.sm;
+        if (!msc_ok) { r.status = "skipped"; r.reason = "sin metal-shaderconverter"; finish(); return; }
+        macky::prep::DxilInput in;
+        in.name = r.name; in.stage = r.stage; in.profile = r.profile; in.container = std::move(dxbc);
+        const fs::path out = (msl_dir ? fs::path(msl_dir) : fs::temp_directory_path()) / (r.hash + ".metallib");
+        const macky::prep::ConvertResult c = msc.Convert(in, out.string());
+        if (!c.ok) { r.reason = OneLine(std::string(c.timed_out ? "timeout " : "") + c.reason); finish(); return; }
+        std::string lib;
+        if (!macky::prep::ReadFile(out.string(), &lib)) { r.reason = "metallib no se leyo"; finish(); return; }
+        if (!msl_dir) fs::remove(out, e2);
+        r.status = "ok";
+        r.out_hash = macky::prep::Sha256Hex(lib.data(), lib.size());
+        finish();
+    });
+
+    std::sort(rows.begin(), rows.end(), [](const SweepRow& a, const SweepRow& b) {
+        return a.name != b.name ? a.name < b.name : a.hash < b.hash;
+    });
+    std::string out = "# macky-barrido 1\n# kind " + kind + "\n# tool " + tool_id + "\n# os " + macky::prep::OsBuild() +
+                      "\nhash\tname\tstage\tprofile\tstatus\treason\tout_hash\tms\n";
+    size_t n_ok = 0, n_fail = 0, n_skip = 0;
+    for (const SweepRow& r : rows) {
+        char ms[32];
+        std::snprintf(ms, sizeof(ms), "%.2f", r.ms);
+        out += (r.hash.empty() ? "-" : r.hash) + '\t' + OneLine(r.name) + '\t' + (r.stage.empty() ? "-" : r.stage) + '\t' +
+               (r.profile.empty() ? "-" : r.profile) + '\t' + r.status + '\t' + (r.reason.empty() ? "-" : r.reason) + '\t' +
+               (r.out_hash.empty() ? "-" : r.out_hash) + '\t' + ms + '\n';
+        (r.status == "ok" ? n_ok : r.status == "skipped" ? n_skip : n_fail)++;
+    }
+    if (tsv) {
+        if (!macky::prep::WriteFileAtomic(tsv, out)) {
+            std::fprintf(stderr, "error: no se pudo escribir %s\n", tsv);
+            return 1;
+        }
+    } else {
+        std::fputs(out.c_str(), stdout);
+    }
+    std::fprintf(stderr, "barrido %s: %zu shaders, %zu ok, %zu fallan, %zu omitidos\n", kind.c_str(), rows.size(), n_ok, n_fail, n_skip);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -171,5 +341,7 @@ int main(int argc, char** argv) {
     if (group == "bar" && cmd == "extract") return BarExtract(argc, argv);
     if (group == "dxbc" && cmd == "info") return DxbcInfo(argc, argv);
     if (group == "dbpf" && cmd == "list") return DbpfList(argc, argv);
+    if (group == "shaders" && cmd == "d3d9") return ShadersSweep(argc, argv);
+    if (group == "shaders" && cmd == "dxil") return ShadersSweep(argc, argv);
     return Usage();
 }

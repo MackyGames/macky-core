@@ -7,6 +7,7 @@
 #include "macky/pipeline_key.hpp"
 #include "macky/shader_prep.hpp"
 #include "macky/win32_system.hpp"
+#include "drawable_source.hpp"
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -404,6 +405,7 @@ struct API_AVAILABLE(macos(26.0)) Metal4State {
     bool residency_dirty = false;
     MTL4CommitOptions* commit_options = nil;      // logs GPU errors of every commit
     id<CAMetalDrawable> drawable = nil;           // presented by the next Commit
+    double drawable_min_duration = 0.0;           // presentAfterMinimumDuration (interval >= 2)
     CAMetalLayer* resident_layer = nil;           // layer whose residencySet is on the queue
     std::deque<std::pair<uint64_t, std::function<void()>>> on_complete; // serial -> run once done
 };
@@ -577,6 +579,7 @@ struct MetalBackend::Impl {
 
     // ---- Direct presentation (SetPresentLayer / PresentRenderTargetToLayer)
     CAMetalLayer* present_layer = nil;
+    present::DrawableSource drawables;   // nextDrawable off the game thread, hidden window, interval
     id<MTLRenderPipelineState> present_pipeline = nil;
     MTLPixelFormat present_format = MTLPixelFormatInvalid;
     id<MTLSamplerState> present_nearest = nil, present_linear = nil;
@@ -1923,7 +1926,8 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
         [s.queue commit:bufs count:1 options:s.commit_options];
         if (drawable) {
             [s.queue signalDrawable:drawable];
-            [drawable present];
+            if (s.drawable_min_duration > 0.0) [drawable presentAfterMinimumDuration:s.drawable_min_duration];
+            else [drawable present];
         }
         [s.queue signalEvent:s.event value:serial];
         s.cb = nil;
@@ -5431,6 +5435,7 @@ void MetalBackend::SetPresentLayer(void* ca_metal_layer) {
             }
         }
         m.present_layer = layer;
+        m.drawables.SetLayer(nil); // set again once the layer is ready
         if (!layer) return;
         layer.device = m.device; // before residencySet: the layer has none without a device
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -5473,7 +5478,28 @@ void MetalBackend::SetPresentLayer(void* ca_metal_layer) {
             }
             m.present_format = layer.pixelFormat;
         }
+        m.drawables.SetLayer(layer);
+        m.drawables.Prefetch(); // the first Present finds its drawable ready
     }
+}
+
+void MetalBackend::SetPresentInterval(uint32_t refreshes) {
+    if (impl_) impl_->drawables.SetInterval(refreshes);
+}
+
+void MetalBackend::SetPresentWindowHidden(int hidden) {
+    if (impl_) impl_->drawables.SetHiddenOverride(hidden);
+}
+
+GpuPresentStats MetalBackend::PresentStats() const {
+    GpuPresentStats st;
+    if (!impl_) return st;
+    const present::DrawableSource::Stats d = impl_->drawables.GetStats();
+    st.presented = d.acquired;
+    st.skipped_hidden = d.skipped_hidden;
+    st.skipped_busy = d.skipped_busy;
+    st.waited = d.waited;
+    return st;
 }
 
 bool MetalBackend::HasPresentLayer() const {
@@ -5490,7 +5516,10 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         m.ResolvePending(rt_handle); // a clear with no draw after it still shows
         m.EndOffscreenEncoder();
         if (!m.gamma_lut && !m.RebuildGammaLut()) return false;
-        id<CAMetalDrawable> drawable = [m.present_layer nextDrawable];
+        // Never nextDrawable here: the drawable was requested in the background after the last
+        // present (DrawableSource). nil = frame skipped (hidden window, or none in time); the
+        // frame's draws are still submitted by the caller's Flush.
+        id<CAMetalDrawable> drawable = m.drawables.Acquire();
         if (!drawable) return false;
         const GpuRenderTarget& rt = it->second;
         id<MTLTexture> dst = drawable.texture;
@@ -5513,8 +5542,10 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
             [enc endEncoding];
             m.MarkUse(rt_handle);
             m.M4().drawable = drawable; // waitForDrawable / commit / signalDrawable / present
+            m.M4().drawable_min_duration = m.drawables.MinPresentDuration();
             if (m.present_readback) m.last_present = dst;
             m.Commit(m.present_readback);
+            m.drawables.Prefetch();
             return true;
         }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -5532,9 +5563,12 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
         m.MarkUse(rt_handle);
-        [cmd presentDrawable:drawable];
+        const double min_duration = m.drawables.MinPresentDuration();
+        if (min_duration > 0.0) [cmd presentDrawable:drawable afterMinimumDuration:min_duration];
+        else [cmd presentDrawable:drawable];
         if (m.present_readback) m.last_present = dst;
         m.Commit(m.present_readback);
+        m.drawables.Prefetch();
     }
     return true;
 }
@@ -5555,7 +5589,10 @@ void MetalBackend::SetPresentReadback(bool on) {
     if (!impl_) return;
     impl_->present_readback = on;
     if (!on) impl_->last_present = nil;
-    if (impl_->present_layer) impl_->present_layer.framebufferOnly = !on;
+    if (impl_->present_layer && impl_->present_layer.framebufferOnly != !on) {
+        impl_->present_layer.framebufferOnly = !on;
+        impl_->drawables.Discard(); // a prefetched drawable keeps the old framebufferOnly
+    }
 }
 
 bool MetalBackend::ReadLastPresented(uint32_t* argb, uint32_t w, uint32_t h) {
