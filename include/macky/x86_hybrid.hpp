@@ -350,6 +350,19 @@ public:
         if (had_draws) drawn_present_count_.fetch_add(1, std::memory_order_release);
         present_count_.fetch_add(1, std::memory_order_release);
     }
+    // Shown area of the back buffer (pixels): the host window is smaller than the back buffer
+    // (e.g. Sims 2 shrinks it by 10 px), so only x, y, w, h reach the screen. Clear = all of it.
+    // Applied by the bridge on every present (MetalBackend::SetPresentSourceRect).
+    void SetPresentSourceRect(int32_t x, int32_t y, int32_t w, int32_t h) {
+        present_src_ = {x, y, w, h};
+        present_src_set_ = w > 0 && h > 0;
+    }
+    void ClearPresentSourceRect() { present_src_set_ = false; }
+    bool PresentSourceRect(int32_t out[4]) const {
+        if (!present_src_set_) return false;
+        for (int i = 0; i < 4; ++i) out[i] = present_src_[i];
+        return true;
+    }
 
     struct HostWindowEvent {
         uint32_t message = 0;
@@ -805,6 +818,8 @@ private:
     std::atomic<bool> present_hold_until_drawn_{false};
     std::atomic<uint64_t> present_count_{0}, drawn_present_count_{0};
     std::atomic<uint64_t> present_size_{0}; // width << 32 | height of the last Present's back buffer
+    std::array<int32_t, 4> present_src_{};
+    bool present_src_set_ = false;
     std::mutex host_events_mutex_;
     HostInputFilter host_input_filter_;
     win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_

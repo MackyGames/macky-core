@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 
 namespace macky::d3d12 {
@@ -319,7 +320,12 @@ uint64_t D3D12RootSignature::HashLayout(const RootArgumentLayout& l) {
 // D3D12Fence
 // ================================================================================================
 
-D3D12Fence::D3D12Fence(GpuDevice& device, uint64_t initial) : device_(device), value_(initial) {}
+D3D12Fence::D3D12Fence(GpuDevice& device, uint64_t initial, std::shared_ptr<D3D12QueueHub> hub)
+    : hub_(std::move(hub)), device_(device), value_(initial) {}
+
+D3D12Fence::~D3D12Fence() {
+    if (hub_) hub_->ForgetFence(this);
+}
 
 void D3D12Fence::QueueSignal(uint64_t value, GpuTimeline t) {
     pending_.emplace_back(value, t);
@@ -339,8 +345,20 @@ uint64_t D3D12Fence::GetCompletedValue() {
     return value_;
 }
 
+bool D3D12Fence::Reaches(uint64_t value) {
+    Update();
+    if (value_ >= value) return true;
+    for (const auto& p : pending_)
+        if (p.first >= value) return true;
+    return false;
+}
+
 HRESULT D3D12Fence::SignalFromCpu(uint64_t value) {
+    Update();
     value_ = value;
+    // Queue signals the CPU value overtakes would land later and lower the value again.
+    while (!pending_.empty() && pending_.front().first <= value) pending_.pop_front();
+    if (hub_) hub_->Pump();   // queues waiting for this value continue now
     return S_OK;
 }
 
@@ -400,6 +418,7 @@ D3D12GraphicsCommandList::~D3D12GraphicsCommandList() {
         device_.Submit(list_);
         list_ = nullptr;
     }
+    for (gpu::GpuBuffer* b : staging_) device_.Destroy(b);
 }
 
 void D3D12GraphicsCommandList::ResetState() {
@@ -443,6 +462,9 @@ HRESULT D3D12GraphicsCommandList::Reset(D3D12CommandAllocator* allocator, D3D12P
         device_.Submit(list_);
         list_ = nullptr;
     }
+    for (gpu::GpuBuffer* b : staging_) device_.Destroy(b);   // that submission has carried them
+    staging_.clear();
+    occlusion_active_ = false;
     list_ = device_.BeginCommandList();
     if (!list_) return E_FAIL;
     ResetState();
@@ -1102,17 +1124,240 @@ void D3D12CommandQueue::ExecuteCommandLists(uint32_t count, D3D12GraphicsCommand
             Log("ExecuteCommandLists: list is not closed (or already executed without Reset): skipped");
             continue;
         }
-        last_submitted_ = device_.Submit(l->list_);
+        // The queue owns the recorded list from here on (the app may Reset the D3D12 list at once,
+        // even while this queue still waits on a fence).
+        Op op;
+        op.kind = Op::kExecute;
+        op.list = l->list_;
+        op.staging = std::move(l->staging_);
+        l->staging_.clear();
+        ops_.push_back(std::move(op));
         l->list_ = nullptr;
         l->state_ = D3D12GraphicsCommandList::State::kSubmitted;
     }
+    hub_->Pump();
     if (drops_) drops_->Tick();   // a summary at most once per interval, and only with news
 }
 
 HRESULT D3D12CommandQueue::Signal(D3D12Fence* fence, uint64_t value) {
     if (!fence) return E_INVALIDARG;
-    fence->QueueSignal(value, last_submitted_);
+    Op op;
+    op.kind = Op::kSignal;
+    op.fence = fence;
+    op.value = value;
+    ops_.push_back(std::move(op));
+    hub_->Pump();
     return S_OK;
+}
+
+HRESULT D3D12CommandQueue::Wait(D3D12Fence* fence, uint64_t value) {
+    if (!fence) return E_INVALIDARG;
+    if (ops_.empty() && fence->Reaches(value)) return S_OK;   // already ordered before whatever comes next
+    Op op;
+    op.kind = Op::kWait;
+    op.fence = fence;
+    op.value = value;
+    ops_.push_back(std::move(op));
+    hub_->Pump();
+    if (!ops_.empty() && !waited_logged_) {
+        waited_logged_ = true;
+        Log("Wait: the queue holds its next work until another queue or the CPU signals the fence");
+    }
+    return S_OK;
+}
+
+bool D3D12CommandQueue::Drain() {
+    bool progress = false;
+    while (!ops_.empty()) {
+        Op& op = ops_.front();
+        if (op.kind == Op::kWait) {
+            if (!op.fence->Reaches(op.value)) break;
+        } else if (op.kind == Op::kSignal) {
+            // Paired with the last submission of the whole device: the one Metal queue runs every
+            // D3D12 queue's work in submission order, so this is after everything released so far.
+            op.fence->QueueSignal(op.value, device_.SubmittedValue());
+        } else {
+            last_submitted_ = device_.Submit(op.list);
+            for (gpu::GpuBuffer* b : op.staging) device_.Destroy(b);   // deferred past this Submit
+        }
+        ops_.pop_front();
+        progress = true;
+    }
+    return progress;
+}
+
+D3D12CommandQueue::~D3D12CommandQueue() {
+    // Waits that can never be satisfied must not strand recorded work: release it in order.
+    for (Op& op : ops_) {
+        if (op.kind == Op::kExecute) {
+            device_.Submit(op.list);
+            for (gpu::GpuBuffer* b : op.staging) device_.Destroy(b);
+        } else if (op.kind == Op::kSignal) {
+            op.fence->QueueSignal(op.value, device_.SubmittedValue());
+        }
+    }
+    ops_.clear();
+    if (hub_) {
+        auto& q = hub_->queues;
+        q.erase(std::remove(q.begin(), q.end(), this), q.end());
+    }
+}
+
+HRESULT D3D12CommandQueue::GetTimestampFrequency(uint64_t* frequency) {
+    if (!frequency) return E_INVALIDARG;
+    *frequency = clock_ ? clock_->frequency : 10000000ull;
+    return S_OK;
+}
+
+HRESULT D3D12CommandQueue::GetClockCalibration(uint64_t* gpu_timestamp, uint64_t* cpu_timestamp) {
+    if (!gpu_timestamp || !cpu_timestamp) return E_INVALIDARG;
+    // The "GPU" timestamps are the same CPU clock, so both counters are one reading.
+    const uint64_t t = clock_ ? clock_->Now() : 0;
+    *gpu_timestamp = *cpu_timestamp = t;
+    return S_OK;
+}
+
+void D3D12QueueHub::Pump() {
+    if (pumping) return;   // a drain that released a signal is already looping
+    pumping = true;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        for (size_t i = 0; i < queues.size(); ++i)
+            if (queues[i]->Drain()) progress = true;
+    }
+    pumping = false;
+}
+
+void D3D12QueueHub::ForgetFence(D3D12Fence* fence) {
+    for (D3D12CommandQueue* q : queues) {
+        for (auto it = q->ops_.begin(); it != q->ops_.end();) {
+            if (it->kind != D3D12CommandQueue::Op::kExecute && it->fence == fence) it = q->ops_.erase(it);
+            else ++it;
+        }
+    }
+    Pump();
+}
+
+uint64_t D3D12TimestampClock::Now() {
+    uint64_t t;
+    if (now) {
+        t = now();
+    } else {
+        using namespace std::chrono;
+        t = static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count() / 100);
+    }
+    if (t <= last_) t = last_ + 1;   // strictly increasing, as the app compares successive reads
+    return last_ = t;
+}
+
+// ================================================================================================
+// Queries
+// ================================================================================================
+
+namespace {
+// D3D12_QUERY_TYPE: 0 OCCLUSION, 1 BINARY_OCCLUSION, 2 TIMESTAMP, 3 PIPELINE_STATISTICS, 4..7 SO_STATISTICS_STREAMn.
+constexpr uint32_t kQueryOcclusion = 0, kQueryBinaryOcclusion = 1, kQueryTimestamp = 2, kQueryPipelineStats = 3;
+bool QueryTypeFitsHeap(uint32_t query_type, uint32_t heap_type) {
+    switch (heap_type) {
+        case 0: return query_type == kQueryOcclusion || query_type == kQueryBinaryOcclusion;
+        case 1: return query_type == kQueryTimestamp;
+        case 2: return query_type == kQueryPipelineStats;
+        case 3: return query_type >= 4 && query_type <= 7;
+        default: return false;
+    }
+}
+size_t QueryResultBytes(uint32_t query_type) {
+    if (query_type == kQueryPipelineStats) return 11 * 8;   // D3D12_QUERY_DATA_PIPELINE_STATISTICS
+    if (query_type >= 4) return 2 * 8;                      // D3D12_QUERY_DATA_SO_STATISTICS
+    return 8;
+}
+void LogOnce(const char* what) {
+    static std::set<std::string> seen;
+    if (seen.insert(what).second) std::fprintf(stderr, "[d3d12] %s\n", what);
+}
+}  // namespace
+
+void D3D12GraphicsCommandList::BeginQuery(D3D12QueryHeap* heap, uint32_t type, uint32_t index) {
+    if (!Recording("BeginQuery") || !heap) return;
+    if (!QueryTypeFitsHeap(type, heap->type_) || index >= heap->count_ || type == kQueryTimestamp) {
+        Log("BeginQuery: type does not fit the heap, index out of range or TIMESTAMP (EndQuery only): ignored");
+        return;
+    }
+    if (type == kQueryPipelineStats || type >= 4) {
+        LogOnce("PIPELINE_STATISTICS / SO_STATISTICS queries are not measured: they resolve to zeros");
+        return;
+    }
+    if (occlusion_active_) {
+        Log("BeginQuery: an occlusion query is already active on this list: ignored");
+        return;
+    }
+    const uint32_t slot = (heap->occlusion_base_ + index) % gpu::kMaxOcclusionQueries;
+    list_->BeginOcclusionQuery(slot);
+    occlusion_active_ = true;
+}
+
+void D3D12GraphicsCommandList::EndQuery(D3D12QueryHeap* heap, uint32_t type, uint32_t index) {
+    if (!Recording("EndQuery") || !heap) return;
+    if (!QueryTypeFitsHeap(type, heap->type_) || index >= heap->count_) {
+        Log("EndQuery: type does not fit the heap or index out of range: ignored");
+        return;
+    }
+    if (type == kQueryTimestamp) {
+        heap->values_[index] = clock_ ? clock_->Now() : 0;
+        return;
+    }
+    if (type == kQueryPipelineStats || type >= 4) return;
+    if (!occlusion_active_) {
+        Log("EndQuery: no active occlusion query: ignored");
+        return;
+    }
+    list_->EndOcclusionQuery();
+    occlusion_active_ = false;
+}
+
+void D3D12GraphicsCommandList::ResolveQueryData(D3D12QueryHeap* heap, uint32_t type, uint32_t start, uint32_t count,
+                                                D3D12Resource* dst, uint64_t dst_offset) {
+    if (!Recording("ResolveQueryData") || !heap || !dst || !dst->Buffer() || count == 0) return;
+    if (!QueryTypeFitsHeap(type, heap->type_) || start >= heap->count_ || count > heap->count_ - start ||
+        (dst_offset & 7u) != 0) {
+        Log("ResolveQueryData: type does not fit the heap, range out of the heap or unaligned offset: ignored");
+        return;
+    }
+    const size_t each = QueryResultBytes(type), bytes = each * count;
+    if (dst_offset + bytes > dst->Buffer()->size) {
+        Log("ResolveQueryData: destination too small");
+        return;
+    }
+    GpuBuffer* stage = device_.CreateBuffer(bytes, true);
+    if (!stage || !stage->cpu) {
+        Log("ResolveQueryData: no staging buffer");
+        return;
+    }
+    std::memset(stage->cpu, 0, bytes);
+    auto* out = static_cast<uint64_t*>(stage->cpu);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t q = start + i;
+        if (type == kQueryTimestamp) {
+            out[i] = heap->values_[q];
+        } else if (type == kQueryOcclusion || type == kQueryBinaryOcclusion) {
+            // The core's counters are readable once the Submit that ended the query has completed;
+            // a resolve in the same list cannot see them yet: report "visible" (one sample), the
+            // safe answer for culling, and say so once.
+            uint64_t samples = 0;
+            if (!device_.ReadOcclusionResult((heap->occlusion_base_ + q) % gpu::kMaxOcclusionQueries, &samples)) {
+                LogOnce("occlusion result not ready at ResolveQueryData: resolved as 1 sample (visible)");
+                samples = 1;
+            }
+            out[i] = type == kQueryBinaryOcclusion ? (samples != 0) : samples;
+        }   // PIPELINE_STATISTICS / SO_STATISTICS: zeros
+    }
+    if (type == kQueryPipelineStats || type >= 4)
+        LogOnce("PIPELINE_STATISTICS / SO_STATISTICS queries are not measured: they resolve to zeros");
+    FlushBarriers();
+    EndPass();
+    list_->CopyBuffer(dst->GetGPUVirtualAddress() + dst_offset, stage->gpu_address, bytes);
+    staging_.push_back(stage);   // freed after the Submit that carries this list
 }
 
 // ================================================================================================
@@ -1136,7 +1381,9 @@ std::unique_ptr<D3D12CommandQueue> D3D12Device::CreateCommandQueue(const D3D12_C
         Log("CreateCommandQueue: BUNDLE (or an unknown type) is not a queue type");
         return nullptr;
     }
-    return std::unique_ptr<D3D12CommandQueue>(new D3D12CommandQueue(*gpu_, desc, &drops_));
+    auto* q = new D3D12CommandQueue(*gpu_, desc, &drops_, hub_, &clock_);
+    hub_->queues.push_back(q);
+    return std::unique_ptr<D3D12CommandQueue>(q);
 }
 
 std::unique_ptr<D3D12CommandAllocator> D3D12Device::CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type) {
@@ -1149,7 +1396,15 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_
                                                                          D3D12PipelineState* initial_state) {
     if (!IsQueueType(type) || !allocator) return nullptr;
     std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
+    l->clock_ = &clock_;
     if (l->Reset(allocator, initial_state) != S_OK) return nullptr;
+    return l;
+}
+
+std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateClosedCommandList(D3D12_COMMAND_LIST_TYPE type) {
+    if (!IsQueueType(type)) return nullptr;
+    std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
+    l->clock_ = &clock_;
     return l;
 }
 
@@ -1433,7 +1688,17 @@ void D3D12Device::CreateDepthStencilView(D3D12Resource* resource, const D3D12_DE
 }
 
 std::unique_ptr<D3D12Fence> D3D12Device::CreateFence(uint64_t initial_value, uint32_t) {
-    return std::unique_ptr<D3D12Fence>(new D3D12Fence(*gpu_, initial_value));
+    return std::unique_ptr<D3D12Fence>(new D3D12Fence(*gpu_, initial_value, hub_));
+}
+
+std::unique_ptr<D3D12QueryHeap> D3D12Device::CreateQueryHeap(uint32_t type, uint32_t count) {
+    if (type > 3 || count == 0) return nullptr;
+    uint32_t base = 0;
+    if (type == 0) {   // visibility slots are device-wide: each OCCLUSION heap gets its own run
+        base = next_occlusion_slot_ % gpu::kMaxOcclusionQueries;
+        next_occlusion_slot_ += count;
+    }
+    return std::unique_ptr<D3D12QueryHeap>(new D3D12QueryHeap(type, count, base));
 }
 
 std::unique_ptr<D3D12PipelineState> D3D12Device::CreateGraphicsPipelineStateFromMsl(

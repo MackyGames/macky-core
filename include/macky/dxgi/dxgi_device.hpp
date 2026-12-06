@@ -18,7 +18,7 @@ namespace macky::dxgi {
 // Threading: same rule as gpu::GpuDevice (single-threaded).
 
 // ---- Adapter memory --------------------------------------------------------------------------
-// DXGI_ADAPTER_DESC1 memory of Apple Silicon (decision 2026-12-06, to be tested in the game): the
+// DXGI_ADAPTER_DESC1 memory of Apple Silicon (PROVISIONAL 2026-12-06, pending the AoM analysis in aomretold-mac): the
 // RAM is split in equal halves between GPU and CPU. DedicatedVideoMemory = RAM / 2, capped at
 // recommendedMaxWorkingSetSize (at least 512 MiB, DXVK :471-474); SharedSystemMemory = the rest
 // of the working set; DedicatedSystemMemory = 0 (DXVK dxgi_adapter.cpp:509, Wine

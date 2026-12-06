@@ -106,10 +106,29 @@ const Iid kIidSwapChain = MakeIid(0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 
 const Iid kIidSwapChain1 = MakeIid(0x790a45f7, 0x0d42, 0x4876, 0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa);
 const Iid kIidSwapChain2 = MakeIid(0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
 const Iid kIidSwapChain3 = MakeIid(0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
+// Interfaces whose vtable slots exist (EnsureVtables) but whose QueryInterface the later batches
+// open (docs/d3d12-aom-primera-imagen.md, "Lotes"). Values from Wine's dxgi1_2..6.idl / d3d12.idl.
+[[maybe_unused]] const Iid kIidAdapter2 = MakeIid(0x0aa1ae0a, 0xfa0e, 0x4b84, 0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5);
+[[maybe_unused]] const Iid kIidAdapter3 = MakeIid(0x645967a4, 0x1392, 0x4310, 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd);
+[[maybe_unused]] const Iid kIidAdapter4 = MakeIid(0x3c8d99d1, 0x4fbf, 0x4181, 0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e);
+[[maybe_unused]] const Iid kIidSwapChain4 = MakeIid(0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
+const Iid kIidOutput = MakeIid(0xae02eedb, 0xc735, 0x4690, 0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa);
+const Iid kIidOutput1 = MakeIid(0x00cddea8, 0x939b, 0x4b83, 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc);
+const Iid kIidOutput2 = MakeIid(0x595e39d1, 0x2724, 0x4663, 0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64);
+const Iid kIidOutput3 = MakeIid(0x8a6bb301, 0x7e7e, 0x41f4, 0xa8, 0xe0, 0x5b, 0x32, 0xf7, 0xf9, 0x9b, 0x18);
+const Iid kIidOutput4 = MakeIid(0xdc7dca35, 0x2196, 0x414d, 0x9f, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2a, 0x60);
+const Iid kIidOutput5 = MakeIid(0x80a07424, 0xab52, 0x42eb, 0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98);
+const Iid kIidOutput6 = MakeIid(0x068346e8, 0xaaec, 0x4b84, 0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1);
+const Iid kIidHeap = MakeIid(0x6b3b2502, 0x6e51, 0x45b3, 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3);
+const Iid kIidHeap1 = MakeIid(0x572f7389, 0x2168, 0x49e3, 0x96, 0x93, 0xd6, 0xdf, 0x58, 0x71, 0xbf, 0x6d);
+const Iid kIidQueryHeap = MakeIid(0x0d9658ae, 0xed45, 0x469e, 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4);
+const Iid kIidCommandSignature = MakeIid(0xc36a797c, 0xec80, 0x4f0a, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1);
 
 // ---- Objects --------------------------------------------------------------------------------
 enum class Kind : uint8_t {
     Factory, Adapter, Device, Queue, Allocator, List, Fence, DescHeap, RootSig, Pso, Resource, Blob, SwapChain,
+    Output, Heap, QueryHeap, CommandSignature,
+    Count_,   // number of kinds (size of vtbl_)
 };
 
 const char* KindInterface(Kind k) {
@@ -127,6 +146,11 @@ const char* KindInterface(Kind k) {
         case Kind::Resource: return "ID3D12Resource";
         case Kind::Blob: return "ID3DBlob";
         case Kind::SwapChain: return "IDXGISwapChain3";
+        case Kind::Output: return "IDXGIOutput6";
+        case Kind::Heap: return "ID3D12Heap1";
+        case Kind::QueryHeap: return "ID3D12QueryHeap";
+        case Kind::CommandSignature: return "ID3D12CommandSignature";
+        case Kind::Count_: break;
     }
     return "?";
 }
@@ -160,6 +184,13 @@ std::vector<Iid> KindIids(Kind k) {
         case Kind::Pso: return with(d3d12_base, {kIidPageable, kIidPipelineState});
         case Kind::Resource: return with(d3d12_base, {kIidPageable, kIidResource});
         case Kind::Blob: return {kIidUnknown, kIidBlob};
+        case Kind::Output:
+            return {kIidUnknown, kIidDxgiObject, kIidOutput, kIidOutput1, kIidOutput2, kIidOutput3, kIidOutput4,
+                    kIidOutput5, kIidOutput6};
+        case Kind::Heap: return with(d3d12_base, {kIidPageable, kIidHeap, kIidHeap1});
+        case Kind::QueryHeap: return with(d3d12_base, {kIidPageable, kIidQueryHeap});
+        case Kind::CommandSignature: return with(d3d12_base, {kIidPageable, kIidCommandSignature});
+        case Kind::Count_: break;
     }
     return {kIidUnknown};
 }
@@ -206,6 +237,14 @@ struct Obj {
     uint64_t data = 0, size = 0;
     // Command list bindings the slice does not consume yet (kept for the translator path).
     uint64_t graphics_root_sig = 0;
+    // ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature: the guest descriptions as read
+    // (D3D12_HEAP_DESC, D3D12_QUERY_HEAP_DESC; command signature: ByteStride + argument descs).
+    std::vector<uint8_t> desc_bytes;
+    std::unique_ptr<D3D12QueryHeap> qheap;   // ID3D12QueryHeap: timestamps and visibility slots
+    std::vector<uint8_t> arg_descs;
+    uint64_t root_sig_of = 0;   // command signature: the root signature it was created against
+    // IDXGIOutput: index in the adapter's output list.
+    uint32_t output_index = 0;
 };
 
 using Body = std::function<uint64_t(X64HybridExecutor& e)>;
@@ -400,6 +439,10 @@ private:
     Impl DescHeapImpl();
     Impl ResourceImpl();
     Impl BlobImpl();
+    Impl OutputImpl();
+    Impl HeapImpl();
+    Impl QueryHeapImpl();
+    Impl CommandSignatureImpl();
 
     // ---- exports ------------------------------------------------------------------------------
     uint64_t CreateFactory(uint32_t flags, uint64_t riid, uint64_t ppv);
@@ -413,6 +456,23 @@ private:
                              uint64_t pp);
     uint64_t CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid, uint64_t ppv, bool compute);
     D3D12PsoState ReadGraphicsState(uint64_t desc);
+    // DXGI_ADAPTER_DESC1 of an adapter object. MACKY_DXGI_VENDOR=<id> (hex 0x10DE or decimal) replaces
+    // VendorId for diagnosis only (does the game branch on the vendor?); the default stays Apple 0x106B.
+    void AdapterDesc(const Obj& a, dxgi::DXGI_ADAPTER_DESC1& d) {
+        a.adapter->GetDesc1(&d);
+        static const long vendor = [] {
+            const char* v = std::getenv("MACKY_DXGI_VENDOR");
+            char* end = nullptr;
+            const long id = v && *v ? std::strtol(v, &end, 0) : -1;
+            if (v && *v && (id < 0 || id > 0xFFFF || (end && *end))) {
+                std::fprintf(stderr, "[x64 d3d12] MACKY_DXGI_VENDOR=%s ignored (expected 0x0000..0xFFFF)\n", v);
+                return -1L;
+            }
+            if (id >= 0) std::fprintf(stderr, "[x64 d3d12] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostico; por defecto 0x106B)\n", id);
+            return id;
+        }();
+        if (vendor >= 0) d.VendorId = static_cast<uint32_t>(vendor);
+    }
     D3D12Resource* HostResource(uint64_t va) {
         Obj* o = Get(va, Kind::Resource);
         return o ? o->res.get() : nullptr;
@@ -458,7 +518,7 @@ private:
     std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
     std::unordered_map<uint64_t, std::unique_ptr<Obj>> objs_;
     std::map<std::string, uint64_t> pending_;
-    std::array<uint64_t, 13> vtbl_{};
+    std::array<uint64_t, static_cast<size_t>(Kind::Count_)> vtbl_{};
     uint64_t vtbl_check_ = 0;   // trampoline of IUnknown::QueryInterface when the vtables were built
     uint64_t live_device_ = 0;  // D3D12CreateDevice returns the same device while it lives
     struct FenceEvent {
@@ -594,7 +654,22 @@ const std::vector<std::string> kFactory = {
     "UnregisterOcclusionStatus", "CreateSwapChainForComposition",
     // IDXGIFactory3..6
     "GetCreationFlags", "EnumAdapterByLuid", "EnumWarpAdapter", "CheckFeatureSupport", "EnumAdapterByGpuPreference"};
-const std::vector<std::string> kAdapter = {"EnumOutputs", "GetDesc", "CheckInterfaceSupport", "GetDesc1"};
+const std::vector<std::string> kAdapter = {
+    "EnumOutputs", "GetDesc", "CheckInterfaceSupport", "GetDesc1",
+    // IDXGIAdapter2 / 3 / 4 (slots ready; QueryInterface to them opens with batch 2)
+    "GetDesc2", "RegisterHardwareContentProtectionTeardownStatusEvent",
+    "UnregisterHardwareContentProtectionTeardownStatus", "QueryVideoMemoryInfo", "SetVideoMemoryReservation",
+    "RegisterVideoMemoryBudgetChangeNotificationEvent", "UnregisterVideoMemoryBudgetChangeNotification", "GetDesc3"};
+const std::vector<std::string> kOutput = {
+    "GetDesc", "GetDisplayModeList", "FindClosestMatchingMode", "WaitForVBlank", "TakeOwnership",
+    "ReleaseOwnership", "GetGammaControlCapabilities", "SetGammaControl", "GetGammaControl", "SetDisplaySurface",
+    "GetDisplaySurfaceData", "GetFrameStatistics",
+    // IDXGIOutput1
+    "GetDisplayModeList1", "FindClosestMatchingMode1", "GetDisplaySurfaceData1", "DuplicateOutput",
+    // IDXGIOutput2..5
+    "SupportsOverlays", "CheckOverlaySupport", "CheckOverlayColorSpaceSupport", "DuplicateOutput1",
+    // IDXGIOutput6
+    "GetDesc1", "CheckHardwareCompositionSupport"};
 const std::vector<std::string> kSwapChain = {
     "GetDevice",   // IDXGIDeviceSubObject
     "Present", "GetBuffer", "SetFullscreenState", "GetFullscreenState", "GetDesc", "ResizeBuffers", "ResizeTarget",
@@ -606,7 +681,9 @@ const std::vector<std::string> kSwapChain = {
     "SetSourceSize", "GetSourceSize", "SetMaximumFrameLatency", "GetMaximumFrameLatency",
     "GetFrameLatencyWaitableObject", "SetMatrixTransform", "GetMatrixTransform",
     // IDXGISwapChain3
-    "GetCurrentBackBufferIndex", "CheckColorSpaceSupport", "SetColorSpace1", "ResizeBuffers1"};
+    "GetCurrentBackBufferIndex", "CheckColorSpaceSupport", "SetColorSpace1", "ResizeBuffers1",
+    // IDXGISwapChain4 (slot ready; QueryInterface to it opens with batch 2)
+    "SetHDRMetaData"};
 const std::vector<std::string> kDevice = {
     "GetNodeCount", "CreateCommandQueue", "CreateCommandAllocator", "CreateGraphicsPipelineState",
     "CreateComputePipelineState", "CreateCommandList", "CheckFeatureSupport", "CreateDescriptorHeap",
@@ -662,6 +739,7 @@ const std::vector<std::string> kFence = {"GetCompletedValue", "SetEventOnComplet
 const std::vector<std::string> kDescHeap = {"GetDesc", "GetCPUDescriptorHandleForHeapStart",
                                             "GetGPUDescriptorHandleForHeapStart"};
 const std::vector<std::string> kPso = {"GetCachedBlob"};
+const std::vector<std::string> kHeap = {"GetDesc", "GetProtectedResourceSession"};   // ID3D12Heap, ID3D12Heap1
 const std::vector<std::string> kResource = {"Map", "Unmap", "GetDesc", "GetGPUVirtualAddress", "WriteToSubresource",
                                             "ReadFromSubresource", "GetHeapProperties"};
 const std::vector<std::string> kBlob = {"GetBufferPointer", "GetBufferSize"};
@@ -698,6 +776,10 @@ void Bridge::EnsureVtables() {
     put(Kind::Pso, Cat({&d3d12, &kPso}), base);
     put(Kind::Resource, Cat({&d3d12, &kResource}), ResourceImpl());
     put(Kind::Blob, Cat({&kUnknown, &kBlob}), BlobImpl());
+    put(Kind::Output, Cat({&kUnknown, &kDxgiObject, &kOutput}), OutputImpl());
+    put(Kind::Heap, Cat({&d3d12, &kHeap}), HeapImpl());
+    put(Kind::QueryHeap, d3d12, QueryHeapImpl());
+    put(Kind::CommandSignature, d3d12, CommandSignatureImpl());
     vtbl_check_ = ex_.TrampolineFor(kDll, "IDXGIFactory6::QueryInterface");
 }
 
@@ -934,7 +1016,7 @@ Impl Bridge::AdapterImpl() {
         Obj* a = Get(e.Arg(0), Kind::Adapter);
         if (!a || !e.Arg(1)) return kInvalidArg;
         dxgi::DXGI_ADAPTER_DESC1 d{};
-        a->adapter->GetDesc1(&d);
+        AdapterDesc(*a, d);
         e.WriteMem(e.Arg(1), &d, sizeof(d));
         return kOk;
     };
@@ -942,7 +1024,7 @@ Impl Bridge::AdapterImpl() {
         Obj* a = Get(e.Arg(0), Kind::Adapter);
         if (!a || !e.Arg(1)) return kInvalidArg;
         dxgi::DXGI_ADAPTER_DESC1 d{};
-        a->adapter->GetDesc1(&d);
+        AdapterDesc(*a, d);
         e.WriteMem(e.Arg(1), &d, offsetof(dxgi::DXGI_ADAPTER_DESC1, Flags));
         return kOk;
     };
@@ -1073,9 +1155,83 @@ static_assert(sizeof(D3D12_VIEWPORT) == 24 && sizeof(D3D12_RECT) == 16, "viewpor
 static_assert(sizeof(D3D12_VERTEX_BUFFER_VIEW) == 16 && sizeof(D3D12_INDEX_BUFFER_VIEW) == 16, "view layout");
 static_assert(sizeof(D3D12_DEPTH_STENCIL_VIEW_DESC) == 16, "DSV desc: Format, ViewDimension, Flags, MipSlice");
 
-// D3D12_FEATURE values used below.
-constexpr uint32_t kFeatureArchitecture = 1, kFeatureFeatureLevels = 2, kFeatureShaderModel = 7,
-                   kFeatureRootSignature = 12;
+// D3D12_FEATURE values used below (d3d12.h; Wine d3d12.idl, enum D3D12_FEATURE).
+constexpr uint32_t kFeatureOptions = 0, kFeatureArchitecture = 1, kFeatureFeatureLevels = 2, kFeatureFormatSupport = 3,
+                   kFeatureMultisampleQualityLevels = 4, kFeatureFormatInfo = 5, kFeatureGpuVaSupport = 6,
+                   kFeatureShaderModel = 7, kFeatureOptions1 = 8, kFeatureRootSignature = 12,
+                   kFeatureArchitecture1 = 16, kFeatureOptions2 = 18, kFeatureOptions3 = 21, kFeatureOptions4 = 23,
+                   kFeatureOptions5 = 27, kFeatureOptions7 = 32;
+
+// D3D12_FORMAT_SUPPORT1 / 2 bits (d3d12.h).
+constexpr uint32_t kFs1Buffer = 0x1, kFs1IaVertexBuffer = 0x2, kFs1IaIndexBuffer = 0x4, kFs1Texture2D = 0x20,
+                   kFs1Texture3D = 0x40, kFs1TextureCube = 0x80, kFs1ShaderLoad = 0x100, kFs1ShaderSample = 0x200,
+                   kFs1ShaderSampleComparison = 0x400, kFs1Mip = 0x1000, kFs1RenderTarget = 0x4000,
+                   kFs1Blendable = 0x8000, kFs1DepthStencil = 0x10000, kFs1Display = 0x80000,
+                   kFs1ShaderGather = 0x800000, kFs1TypedUav = 0x2000000, kFs1ShaderGatherComparison = 0x4000000;
+constexpr uint32_t kFs2UavAtomics = 0x3F, kFs2UavTypedLoad = 0x40, kFs2UavTypedStore = 0x80;
+
+// Highest DXGI_FORMAT value a D3D12 runtime knows (DXGI_FORMAT_A4B4G4R4_UNORM = 191).
+constexpr uint32_t kDxgiFormatMax = 191;
+
+// D3D12_FEATURE_DATA_FORMAT_SUPPORT for what this device creates today: the formats of
+// ToGpuFormat (dxgi_types.hpp) as 2D/3D/cube textures (no 1D, no MSAA: CreateCommittedResource),
+// ToGpuVertexFormat as vertex buffers and R16/R32_UINT as index buffers. UAV bits follow Metal's
+// read_write textures on Apple GPUs: typed stores for non-sRGB colour formats, typed loads only for
+// R32 (TypedUAVLoadAdditionalFormats = FALSE) and atomics on R32_UINT. Returns false when the
+// format is unknown to the device (vkd3d-proton answers E_FAIL there, libs/vkd3d/device.c:4329).
+bool FormatSupport(uint32_t format, uint32_t& s1, uint32_t& s2) {
+    using dxgi::DXGI_FORMAT;
+    s1 = s2 = 0;
+    if (format == 0) { s1 = kFs1Buffer; return true; }   // DXGI_FORMAT_UNKNOWN: raw / structured buffers
+    const auto f = static_cast<DXGI_FORMAT>(format);
+    if (dxgi::ToGpuVertexFormat(f) != gpu::GpuVertexFormat::Invalid) s1 |= kFs1Buffer | kFs1IaVertexBuffer;
+    if (f == dxgi::DXGI_FORMAT_R16_UINT || f == dxgi::DXGI_FORMAT_R32_UINT) s1 |= kFs1Buffer | kFs1IaIndexBuffer;
+    const gpu::GpuFormat g = dxgi::ToGpuFormat(f);
+    if (g == gpu::GpuFormat::Invalid) return s1 != 0;
+    s1 |= kFs1Texture2D | kFs1TextureCube | kFs1Mip;
+    if (g == gpu::GpuFormat::D32Float || g == gpu::GpuFormat::D32Float_S8) {
+        s1 |= kFs1DepthStencil;   // sampled through an R32 / R32_X8X24 view, as on Windows
+        return true;
+    }
+    s1 |= kFs1Texture3D | kFs1ShaderLoad;
+    if (gpu::IsBlockCompressed(g)) {
+        s1 |= kFs1ShaderSample | kFs1ShaderGather;
+        return true;
+    }
+    const bool integer = g == gpu::GpuFormat::R8Uint || g == gpu::GpuFormat::R16Uint || g == gpu::GpuFormat::R32Uint;
+    const bool srgb = g == gpu::GpuFormat::RGBA8_sRGB || g == gpu::GpuFormat::BGRA8_sRGB;
+    s1 |= kFs1Buffer;
+    if (!integer) s1 |= kFs1ShaderSample | kFs1ShaderGather;
+    if (g == gpu::GpuFormat::R32Float) s1 |= kFs1ShaderSampleComparison | kFs1ShaderGatherComparison;
+    if (g != gpu::GpuFormat::RGB9E5Float) {
+        s1 |= kFs1RenderTarget;
+        if (!integer) s1 |= kFs1Blendable;
+    }
+    if (g == gpu::GpuFormat::BGRA8 || g == gpu::GpuFormat::BGRA8_sRGB || g == gpu::GpuFormat::RGBA8 ||
+        g == gpu::GpuFormat::RGBA8_sRGB || g == gpu::GpuFormat::RGBA16Float || g == gpu::GpuFormat::RGB10A2Unorm)
+        s1 |= kFs1Display;
+    if (!srgb && g != gpu::GpuFormat::RGB9E5Float) {
+        s1 |= kFs1TypedUav;
+        s2 |= kFs2UavTypedStore;
+        if (g == gpu::GpuFormat::R32Float || g == gpu::GpuFormat::R32Uint) s2 |= kFs2UavTypedLoad;
+        if (g == gpu::GpuFormat::R32Uint) s2 |= kFs2UavAtomics;
+    }
+    return true;
+}
+
+// Planes of a DXGI format (D3D12_FEATURE_DATA_FORMAT_INFO): depth + stencil and the 4:2:0 / 4:1:1
+// video layouts have two, every other known format one. 0 = not a DXGI format.
+uint8_t FormatPlaneCount(uint32_t format) {
+    if (format > kDxgiFormatMax) return 0;
+    switch (format) {
+        case 19: case 20: case 21: case 22:    // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24, X32_G8X24
+        case 44: case 45: case 46: case 47:    // R24G8_TYPELESS, D24_UNORM_S8_UINT, R24_UNORM_X8, X24_G8_UINT
+        case 103: case 104: case 105: case 106: case 110:   // NV12, P010, P016, 420_OPAQUE, NV11
+            return 2;
+        default:
+            return 1;
+    }
+}
 
 Impl Bridge::DeviceImpl() {
     Impl m;
@@ -1176,7 +1332,9 @@ Impl Bridge::DeviceImpl() {
     };
     // CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState,
     //                         pOptimizedClearValue, riidResource, ppvResource)
-    m["CreateCommittedResource"] = [this](X64HybridExecutor& e) -> uint64_t {
+    // CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialState, pOptimizedClearValue,
+    // riid, ppv); CreateCommittedResource1 has pProtectedSession before riid.
+    auto committed = [this](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d || !e.Arg(1) || !e.Arg(3)) return kInvalidArg;
         D3D12_HEAP_PROPERTIES hp{};
@@ -1227,7 +1385,106 @@ Impl Bridge::DeviceImpl() {
         o->res = std::move(r);
         o->guest_block = block;
         o->shadow = aligned;
-        return Out(o, e.Arg(6), e.Arg(7));
+        return Out(o, riid, ppv);
+    };
+    m["CreateCommittedResource"] = [committed](X64HybridExecutor& e) { return committed(e, e.Arg(6), e.Arg(7)); };
+    m["CreateCommittedResource1"] = [this, committed](X64HybridExecutor& e) -> uint64_t {
+        if (e.Arg(6)) {   // protected sessions do not exist here (CreateProtectedResourceSession)
+            if (e.Arg(8)) W64(e.Arg(8), 0);
+            return Pending("ID3D12Device4::CreateCommittedResource1 protected session", kInvalidArg);
+        }
+        return committed(e, e.Arg(7), e.Arg(8));
+    };
+    // CreateHeap(pDesc, riid, ppvHeap) / CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap): both
+    // land here. Placed resources on an MTLHeap are batch 3; until then the heap is pending.
+    auto create_heap = [this](X64HybridExecutor& e, uint64_t /*riid*/, uint64_t ppv) -> uint64_t {
+        if (ppv) W64(ppv, 0);
+        if (!Get(e.Arg(0), Kind::Device) || !e.Arg(1)) return kInvalidArg;
+        return Pending("ID3D12Device::CreateHeap");
+    };
+    m["CreateHeap"] = [create_heap](X64HybridExecutor& e) { return create_heap(e, e.Arg(2), e.Arg(3)); };
+    m["CreateHeap1"] = [this, create_heap](X64HybridExecutor& e) -> uint64_t {
+        if (e.Arg(2)) {
+            if (e.Arg(4)) W64(e.Arg(4), 0);
+            return Pending("ID3D12Device4::CreateHeap1 protected session", kInvalidArg);
+        }
+        return create_heap(e, e.Arg(3), e.Arg(4));
+    };
+    // CreateCommandList1(nodeMask, type, flags, riid, ppCommandList): a closed list, no allocator.
+    m["CreateCommandList1"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        if (!d || e.Arg(3) != 0) return kInvalidArg;   // D3D12_COMMAND_LIST_FLAG_NONE is the only flag
+        auto l = d->dev->CreateClosedCommandList(static_cast<D3D12_COMMAND_LIST_TYPE>(e.Arg(2)));
+        if (!l) return kInvalidArg;
+        Obj* o = New(Kind::List, d->va);
+        if (!o) return kOutOfMemory;
+        o->list = std::move(l);
+        return Out(o, e.Arg(4), e.Arg(5));
+    };
+    // CreateQueryHeap(pDesc {Type, Count, NodeMask}, riid, ppvHeap): the object keeps its
+    // description; Begin/EndQuery and ResolveQueryData are batch 5.
+    m["CreateQueryHeap"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        if (e.Arg(3)) W64(e.Arg(3), 0);
+        if (!d || !e.Arg(1)) return kInvalidArg;
+        uint32_t qd[3] = {};
+        e.ReadMem(e.Arg(1), qd, sizeof(qd));
+        // OCCLUSION, TIMESTAMP, PIPELINE_STATISTICS, SO_STATISTICS. COPY_QUEUE_TIMESTAMP (5) needs
+        // OPTIONS3.CopyQueueTimestampQueriesSupported (FALSE); video and PIPELINE_STATISTICS1 do not exist here.
+        if (qd[1] == 0 || qd[0] > 3) return kInvalidArg;
+        Obj* o = New(Kind::QueryHeap, d->va);
+        if (!o) return kOutOfMemory;
+        o->desc_bytes.assign(reinterpret_cast<const uint8_t*>(qd), reinterpret_cast<const uint8_t*>(qd) + sizeof(qd));
+        o->qheap = d->dev->CreateQueryHeap(qd[0], qd[1]);
+        if (!o->qheap) return kInvalidArg;
+        return Out(o, e.Arg(2), e.Arg(3));
+    };
+    // CreateCommandSignature(pDesc {ByteStride, NumArgumentDescs, pArgumentDescs, NodeMask},
+    // pRootSignature, riid, ppv). Validated as the D3D12 runtime does: one draw / dispatch, last;
+    // a stride of at least the arguments' size, 4-aligned; a root signature when an argument
+    // changes root state. The object keeps the description; ExecuteIndirect is batch 4.
+    m["CreateCommandSignature"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const uint64_t ppv = e.Arg(4);
+        if (ppv) W64(ppv, 0);
+        if (!d || !e.Arg(1)) return kInvalidArg;
+        const uint32_t stride = R32(e.Arg(1)), count = R32(e.Arg(1) + 4);
+        const uint64_t args = R64(e.Arg(1) + 8);
+        if (!count || count > 64 || !args) return kInvalidArg;
+        std::vector<uint8_t> raw(16ull * count);   // D3D12_INDIRECT_ARGUMENT_DESC: Type + 12-byte union
+        e.ReadMem(args, raw.data(), raw.size());
+        uint32_t bytes = 0, draws = 0;
+        bool needs_root_sig = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t t = 0, num32 = 0;
+            std::memcpy(&t, &raw[16 * i], 4);
+            std::memcpy(&num32, &raw[16 * i + 12], 4);   // CONSTANT: {RootParameterIndex, DestOffset, Num32BitValues}
+            uint32_t sz = 0;
+            switch (t) {
+                case 0: sz = 16; ++draws; break;          // DRAW: D3D12_DRAW_ARGUMENTS
+                case 1: sz = 20; ++draws; break;          // DRAW_INDEXED
+                case 2: sz = 12; ++draws; break;          // DISPATCH
+                case 3: case 4: sz = 16; break;           // VERTEX_BUFFER_VIEW, INDEX_BUFFER_VIEW
+                case 5: sz = 4 * num32; needs_root_sig = true; break;   // CONSTANT
+                case 6: case 7: case 8: sz = 8; needs_root_sig = true; break;   // CBV / SRV / UAV address
+                default:   // DISPATCH_RAYS / DISPATCH_MESH: neither ray tracing nor mesh shaders are reported
+                    return Pending("ID3D12Device::CreateCommandSignature argument type " + std::to_string(t),
+                                   kInvalidArg);
+            }
+            if (t <= 2 && i != count - 1) return kInvalidArg;   // the draw / dispatch goes last
+            bytes += sz;
+        }
+        if (draws != 1 || stride < bytes || stride % 4) return kInvalidArg;
+        Obj* rs = e.Arg(2) ? Get(e.Arg(2), Kind::RootSig) : nullptr;
+        if (needs_root_sig && !rs) return kInvalidArg;
+        Obj* o = New(Kind::CommandSignature, d->va);
+        if (!o) return kOutOfMemory;
+        o->desc_bytes.resize(8);
+        std::memcpy(o->desc_bytes.data(), &stride, 4);
+        std::memcpy(o->desc_bytes.data() + 4, &count, 4);
+        o->arg_descs = std::move(raw);
+        if (rs) { o->root_sig_of = rs->va; Hold(o, rs->va); }
+        return Out(o, e.Arg(3), ppv);
     };
     // CreateRenderTargetView(pResource, pDesc, DestDescriptor)
     m["CreateRenderTargetView"] = [this](X64HybridExecutor& e) -> uint64_t {
@@ -1355,12 +1612,104 @@ Impl Bridge::DeviceImpl() {
         d->dev->CreateSampler(desc, {dest});
         return 0;
     };
-    // CheckFeatureSupport(Feature, pFeatureSupportData, FeatureSupportDataSize)
+    // CheckFeatureSupport(Feature, pFeatureSupportData, FeatureSupportDataSize). Every structure
+    // is checked against its exact size (E_INVALIDARG otherwise, as the D3D12 runtime and
+    // vkd3d-proton do). The values describe Metal 4 on Apple Silicon *and* what this bridge plus
+    // Metal Shader Converter really do today, field by field below, compared with vkd3d-proton
+    // (referentes/vkd3d-proton/libs/vkd3d/device.c).
     m["CheckFeatureSupport"] = [this](X64HybridExecutor& e) -> uint64_t {
         const auto feature = static_cast<uint32_t>(e.Arg(1));
         const uint64_t p = e.Arg(2), size = e.Arg(3) & 0xFFFFFFFFu;
         if (!p) return kInvalidArg;
+        auto put = [&](std::initializer_list<uint32_t> v) {   // whole structure, 4-byte fields
+            uint64_t a = p;
+            for (uint32_t x : v) { W32(a, x); a += 4; }
+            return kOk;
+        };
+        // DXIL features exist only with a DXIL translator (SM 6.0+): Metal Shader Converter lowers
+        // wave intrinsics to simdgroup functions (32 lanes) and keeps 64-bit integers. vkd3d-proton
+        // ties WaveOps to SM 6.0 the same way (device.c:9341).
+        const bool dxil = translator_->HighestShaderModel() >= 0x60;
         switch (feature) {
+            case kFeatureOptions: {   // D3D12_FEATURE_DATA_D3D12_OPTIONS (15 x 4 bytes)
+                if (size != 60) return kInvalidArg;
+                return put({0,       // DoublePrecisionFloatShaderOps: Metal has no FP64 in shaders
+                            0,       // OutputMergerLogicOp: no logic ops in Metal blending
+                            2,       // MinPrecisionSupport = 16_BIT: Apple GPUs run half natively
+                            0,       // TiledResourcesTier: no reserved resources / tile mappings yet
+                            3,       // ResourceBindingTier 3: bindless, unbounded tables (argument buffers)
+                            0,       // PSSpecifiedStencilRefSupported: not wired through MSC yet
+                            0,       // TypedUAVLoadAdditionalFormats: Metal RW tier 2 lacks RG16/RG32/R11G11B10
+                            0,       // ROVsSupported: raster order groups not wired
+                            0,       // ConservativeRasterizationTier: Metal has none
+                            40,      // MaxGPUVirtualAddressBitsPerResource (vkd3d-proton: 40)
+                            0, 0, 0, // StandardSwizzle64KB, CrossNodeSharingTier, CrossAdapterRowMajorTexture
+                            0,       // VPAndRTArrayIndexFromAnyShader...: not wired
+                            1});     // ResourceHeapTier 1: no heaps yet (CreateHeap is batch 3)
+            }
+            case kFeatureOptions1: {   // {WaveOps, WaveLaneCountMin, Max, TotalLaneCount, ExpandedCRS, Int64}
+                if (size != 24) return kInvalidArg;
+                // TotalLaneCount: Metal does not expose the core count; 32 x 32, vkd3d-proton's fallback.
+                return put({dxil ? 1u : 0u, 32, 32, 32 * 32, 1, dxil ? 1u : 0u});
+            }
+            case kFeatureOptions2: {   // {DepthBoundsTestSupported, ProgrammableSamplePositionsTier}
+                if (size != 8) return kInvalidArg;
+                return put({0, 0});   // no depth bounds in Metal; sample positions not wired
+            }
+            case kFeatureOptions3: {   // {CopyQueueTimestamps, CastingFullyTypedFormat, WriteBufferImmediate
+                                       //  flags, ViewInstancingTier, BarycentricsSupported}
+                if (size != 20) return kInvalidArg;
+                return put({0, 0, 0, 0, 0});   // queries, format views, WriteBufferImmediate: not yet
+            }
+            case kFeatureOptions4: {   // {MSAA64KBAlignedTexture, SharedResourceCompatibilityTier, Native16Bit}
+                if (size != 12) return kInvalidArg;
+                return put({0, 0, dxil ? 1u : 0u});   // MSC keeps 16-bit types; Apple GPUs have half / short
+            }
+            case kFeatureOptions5: {   // {SRVOnlyTiledResourceTier3, RenderPassesTier, RaytracingTier}
+                if (size != 12) return kInvalidArg;
+                return put({0, 0, 0});   // no render passes (List4), RaytracingTier NOT_SUPPORTED
+            }
+            case kFeatureOptions7: {   // {MeshShaderTier, SamplerFeedbackTier}
+                if (size != 8) return kInvalidArg;
+                return put({0, 0});   // no mesh pipelines (CreatePipelineState streams), no sampler feedback
+            }
+            case kFeatureArchitecture1: {   // {NodeIndex, TileBasedRenderer, UMA, CacheCoherentUMA, IsolatedMMU}
+                if (size != 20 || R32(p) != 0) return kInvalidArg;
+                W32(p + 4, 1);    // as ARCHITECTURE: Apple GPUs are TBDR on unified, coherent memory
+                W32(p + 8, 1);
+                W32(p + 12, 1);
+                W32(p + 16, 1);   // IsolatedMMU (vkd3d-proton: TRUE, device.c:4899)
+                return kOk;
+            }
+            case kFeatureGpuVaSupport: {   // {MaxGPUVirtualAddressBitsPerResource, PerProcess}
+                if (size != 8) return kInvalidArg;
+                return put({40, 40});   // vkd3d-proton reports 40 / 40 (device.c:4788)
+            }
+            case kFeatureFormatSupport: {   // {Format, Support1, Support2}
+                if (size != 12) return kInvalidArg;
+                const uint32_t f = R32(p);
+                if (f > kDxgiFormatMax) return kInvalidArg;
+                uint32_t s1 = 0, s2 = 0;
+                const bool known = FormatSupport(f, s1, s2);
+                W32(p + 4, s1);
+                W32(p + 8, s2);
+                return known ? kOk : kFail;
+            }
+            case kFeatureFormatInfo: {   // {Format, PlaneCount (UINT8), pad}
+                if (size != 8) return kInvalidArg;
+                const uint8_t planes = FormatPlaneCount(R32(p));
+                if (!planes) return kInvalidArg;
+                e.WriteMem(p + 4, &planes, 1);
+                return kOk;
+            }
+            case kFeatureMultisampleQualityLevels: {   // {Format, SampleCount, Flags, NumQualityLevels}
+                if (size != 16) return kInvalidArg;
+                uint32_t s1 = 0, s2 = 0;
+                const bool texture = FormatSupport(R32(p), s1, s2) && (s1 & kFs1Texture2D);
+                // Single-sampled only: CreateCommittedResource has no MSAA yet.
+                W32(p + 12, texture && R32(p + 4) == 1 ? 1u : 0u);
+                return kOk;
+            }
             case kFeatureArchitecture: {   // {NodeIndex, TileBasedRenderer, UMA, CacheCoherentUMA}
                 if (size != 16 || R32(p) != 0) return kInvalidArg;
                 // Apple GPUs are tile-based deferred renderers on unified, cache-coherent memory.
@@ -1395,8 +1744,8 @@ Impl Bridge::DeviceImpl() {
                 W32(p, std::min(v, kRootSignatureVersion1_1));
                 return kOk;
             }
-            default:
-                return Pending("ID3D12Device::CheckFeatureSupport feature " + std::to_string(feature));
+            default:   // the D3D12 runtime answers E_INVALIDARG for a feature it does not know
+                return Pending("ID3D12Device::CheckFeatureSupport feature " + std::to_string(feature), kInvalidArg);
         }
     };
     // UDT returns (C++ member functions): RCX = this, RDX = hidden result pointer, args shift by one.
@@ -1737,15 +2086,34 @@ Impl Bridge::QueueImpl() {
         if (!FireFenceEvents()) return ~0ull;
         return hr;
     };
-    // Wait(pFence, Value): one Metal queue executes every D3D12 queue in submission order, so a
-    // value already signaled or queued by an earlier submission is satisfied. Waiting for a value
-    // only the CPU will signal later cannot be expressed yet.
+    // Wait(pFence, Value): deferred like D3D12 and vkd3d-proton's submission thread. A value already
+    // signaled or queued is ordered by the single Metal queue; a value another queue or the CPU
+    // signals later holds this queue's next work inside the core until that Signal arrives. The
+    // guest thread never blocks (see D3D12QueueHub).
     m["Wait"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* q = Get(e.Arg(0), Kind::Queue);
         Obj* f = Get(e.Arg(1), Kind::Fence);
-        if (!f) return kInvalidArg;
-        if (f->fence->GetCompletedValue() >= e.Arg(2)) return kOk;
-        if (f->fence->WaitForValue(e.Arg(2)) == dxgi::S_OK) { RefreshReadbacks(); return kOk; }
-        return Pending("ID3D12CommandQueue::Wait por un valor que aún no tiene señal encolada");
+        if (!q || !f) return kInvalidArg;
+        const auto hr = static_cast<uint32_t>(q->queue->Wait(f->fence.get(), e.Arg(2)));
+        if (!FireFenceEvents()) return ~0ull;
+        return hr;
+    };
+    m["GetTimestampFrequency"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* q = Get(e.Arg(0), Kind::Queue);
+        uint64_t hz = 0;
+        if (!q || !e.Arg(1)) return kInvalidArg;
+        const auto hr = static_cast<uint32_t>(q->queue->GetTimestampFrequency(&hz));
+        W64(e.Arg(1), hz);
+        return hr;
+    };
+    m["GetClockCalibration"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* q = Get(e.Arg(0), Kind::Queue);
+        uint64_t gpu = 0, cpu = 0;
+        if (!q || !e.Arg(1) || !e.Arg(2)) return kInvalidArg;
+        const auto hr = static_cast<uint32_t>(q->queue->GetClockCalibration(&gpu, &cpu));
+        W64(e.Arg(1), gpu);
+        W64(e.Arg(2), cpu);
+        return hr;
     };
     m["GetDesc"] = [this](X64HybridExecutor& e) -> uint64_t {   // UDT return
         const uint64_t ret = e.Arg(1);
@@ -1918,6 +2286,37 @@ Impl Bridge::BlobImpl() {
     return m;
 }
 
+// ---- IDXGIOutput / ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature -----------------------
+// Skeleton (docs/d3d12-aom-primera-imagen.md, "Lotes"): the base interfaces answer; every other
+// slot logs "pendiente:" and returns E_NOTIMPL until its batch fills it in.
+Impl Bridge::OutputImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseDxgiObject(m);
+    return m;
+}
+
+Impl Bridge::HeapImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseD3D12Object(m);
+    return m;
+}
+
+Impl Bridge::QueryHeapImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseD3D12Object(m);
+    return m;
+}
+
+Impl Bridge::CommandSignatureImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseD3D12Object(m);
+    return m;
+}
+
 uint64_t Bridge::NewBlob(const void* data, size_t size) {
     Obj* o = New(Kind::Blob);
     if (!o) return 0;
@@ -1981,6 +2380,29 @@ Impl Bridge::ListImpl() {
         if (l && dst && src) l->CopyBufferRegion(dst, e.Arg(2), src, e.Arg(4), e.Arg(5));
         return 0;
     };
+    // BeginQuery / EndQuery(pQueryHeap, Type, Index); ResolveQueryData(pQueryHeap, Type, StartIndex,
+    // NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset). SetPredication has no effect
+    // (the predicated work always runs, which is what an occlusion result of "visible" asks for).
+    m["BeginQuery"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        Obj* h = Get(e.Arg(1), Kind::QueryHeap);
+        if (auto* l = L(e)) if (h && h->qheap) l->BeginQuery(h->qheap.get(), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    m["EndQuery"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        Obj* h = Get(e.Arg(1), Kind::QueryHeap);
+        if (auto* l = L(e)) if (h && h->qheap) l->EndQuery(h->qheap.get(), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    m["ResolveQueryData"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        Obj* h = Get(e.Arg(1), Kind::QueryHeap);
+        D3D12Resource* dst = HostResource(e.Arg(5));
+        if (auto* l = L(e))
+            if (h && h->qheap && dst)
+                l->ResolveQueryData(h->qheap.get(), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)),
+                                    static_cast<uint32_t>(e.Arg(4)), dst, e.Arg(6));
+        return 0;
+    };
+    m["SetPredication"] = [](X64HybridExecutor&) -> uint64_t { return 0; };
     m["IASetPrimitiveTopology"] = [L](X64HybridExecutor& e) -> uint64_t {
         if (auto* l = L(e)) l->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(e.Arg(1)));
         return 0;
@@ -2235,6 +2657,8 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
     Obj* o = New(Kind::Device);
     if (!o) return kOutOfMemory;
     o->dev = std::move(dev);
+    // Timestamps and GetClockCalibration read the guest's QueryPerformanceCounter timeline (10 MHz).
+    o->dev->Clock().now = [this] { return ex_.VirtualMicros() * 10; };
     const uint64_t hr = Out(o, riid, ppv);
     if (hr == kOk) live_device_ = o->va;
     // "Preparando el juego": every pipeline the game ever built is rebuilt before its first frame,
@@ -2378,6 +2802,13 @@ void Bridge::RegisterExports(const std::shared_ptr<Bridge>& self) {
     };
     for (const char* n : {"d3d12.dll!D3D12CreateDevice", "d3d12.dll!#101"}) reg(n, create_device);
     for (const char* n : {"d3d12.dll!D3D12GetDebugInterface", "d3d12.dll!#102"}) reg(n, get_debug);
+    // DXGIGetDebugInterface(riid, ppDebug) (dxgidebug.dll, imported by AoMRT from dxgi.dll) and
+    // DXGIGetDebugInterface1(Flags, riid, ppDebug): no DXGI debug layer either.
+    for (const char* n : {"dxgi.dll!DXGIGetDebugInterface", "dxgidebug.dll!DXGIGetDebugInterface"}) reg(n, get_debug);
+    reg("dxgi.dll!DXGIGetDebugInterface1", [this](X64HybridExecutor& e) -> uint64_t {
+        if (e.Arg(2)) W64(e.Arg(2), 0);
+        return kDxgiSdkMissing;
+    });
     // D3D12SerializeRootSignature(pRootSignature, Version, ppBlob, ppErrorBlob)
     reg("d3d12.dll!D3D12SerializeRootSignature", [this](X64HybridExecutor& e) {
         return SerializeRootSig(e.Arg(0), static_cast<uint32_t>(e.Arg(1)), false, e.Arg(2), e.Arg(3));
