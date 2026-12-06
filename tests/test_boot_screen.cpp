@@ -1,0 +1,128 @@
+// Tests of the generic boot screen: renders into plain memory (no window needed).
+#include "macky/boot_screen.hpp"
+
+#include <cassert>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+using namespace macky::boot_screen;
+
+namespace {
+
+constexpr uint32_t kW = 640, kH = 400;
+
+struct Frame {
+    std::vector<uint32_t> px;
+    Frame() : px(static_cast<size_t>(kW) * kH, 0) {}
+    uint32_t at(uint32_t x, uint32_t y) const { return px[static_cast<size_t>(y) * kW + x]; }
+};
+
+Frame Draw(const Style& style, const State& state, float scale = 1.0f) {
+    Frame f;
+    Render(style, state, kW, kH, f.px.data(), kW * 4, scale);
+    return f;
+}
+
+size_t Diff(const Frame& a, const Frame& b) {
+    size_t n = 0;
+    for (size_t i = 0; i < a.px.size(); ++i) n += a.px[i] != b.px[i];
+    return n;
+}
+
+Style MakeStyle() {
+    Style s;
+    s.title = "Test Game";
+    s.subtitle = "MackyGames";
+    return s;
+}
+
+void TestPaintsOpaqueBackground() {
+    const Frame f = Draw(MakeStyle(), State{"Preparing", "/Users/x/Game", 0.5f, 0.0f});
+    // Every pixel is fully opaque (alpha in the top byte of BGRA little-endian) and the
+    // background is not a flat color.
+    for (uint32_t p : f.px) assert((p >> 24) == 0xFF);
+    assert(f.at(2, 2) != f.at(kW / 2, kH / 2));
+}
+
+void TestProgressAndTextChangeTheImage() {
+    const Style s = MakeStyle();
+    const Frame a = Draw(s, State{"Preparing", "", 0.0f, 0.0f});
+    const Frame b = Draw(s, State{"Preparing", "", 0.6f, 0.0f});
+    const Frame c = Draw(s, State{"Other text", "", 0.0f, 0.0f});
+    const Frame d = Draw(s, State{"Preparing", "", 0.0f, 0.0f});
+    assert(Diff(a, b) > 1000);   // bar fill + cleared tiles
+    assert(Diff(a, c) > 100);    // status text
+    assert(Diff(a, d) == 0);     // deterministic
+    // Out-of-range values clamp instead of misbehaving.
+    assert(Diff(Draw(s, State{"", "", 5.0f, 9.0f}), Draw(s, State{"", "", 1.0f, 1.0f})) == 0);
+    assert(Diff(Draw(s, State{"", "", -3.0f, -1.0f}), Draw(s, State{"", "", 0.0f, 0.0f})) == 0);
+}
+
+void TestLogoCallback() {
+    Style s = MakeStyle();
+    int calls = 0;
+    LogoArea seen;
+    s.draw_logo = [&](const LogoArea& area) {
+        ++calls;
+        seen = area;
+    };
+    Draw(s, State{"x", "y", 0.3f, 0.0f}, 2.0f);
+    assert(calls == 1);
+    assert(seen.cg_context != nullptr);
+    assert(seen.scale == 2.0);
+    assert(seen.width > 0 && seen.height > seen.width);
+    // Centered horizontally, inside the buffer.
+    assert(seen.cx == kW / 2.0 && seen.cy > 0 && seen.cy < kH);
+}
+
+void TestPaletteIsUsed() {
+    Style s = MakeStyle();
+    const Frame navy = Draw(s, State{"", "", 0.0f, 0.0f});
+    s.palette.bg_bottom = s.palette.bg_middle = s.palette.bg_top = {0.9f, 0.1f, 0.1f, 1.0f};
+    s.palette.glow.a = 0.0f;
+    const Frame red = Draw(s, State{"", "", 0.0f, 0.0f});
+    const uint32_t p = red.at(2, 2); // BGRA: B G R A
+    const uint32_t r = (p >> 16) & 0xFF, b = p & 0xFF;
+    assert(r > 200 && b < 60);
+    assert(Diff(navy, red) > kW * kH / 2);
+}
+
+void TestEdgeCases() {
+    const Style s = MakeStyle();
+    State st{"Preparing", "/very/long/path/that/keeps/going/and/going/and/going/and/going/and/going/and/going/forever/and/ever", 0.2f, 0.0f};
+    Render(s, st, kW, kH, nullptr, kW * 4, 1.0f);                // null buffer: no crash
+    std::vector<uint32_t> buf(16, 0);
+    Render(s, st, 0, 0, buf.data(), 0, 1.0f);                    // empty size: nothing drawn
+    for (uint32_t p : buf) assert(p == 0);
+    Draw(s, st, 0.0f);                                           // bad scales fall back to 1
+    Draw(s, st, -1.0f);
+    Style grid = s;
+    grid.cols = 0;
+    grid.rows = 1000; // clamped
+    Draw(grid, st);
+    Render(s, st, 40, 30, std::vector<uint32_t>(40 * 30).data(), 40 * 4, 1.0f); // tiny window
+    Style no_title;
+    Draw(no_title, State{});                                     // empty texts
+}
+
+void TestSameInputSameOutputAcrossScales() {
+    const Style s = MakeStyle();
+    const State st{"a", "b", 0.4f, 0.5f};
+    Frame x1 = Draw(s, st, 1.0f);
+    Frame x2 = Draw(s, st, 2.0f);
+    assert(Diff(x1, x2) > 0); // the scale changes the layout
+}
+
+} // namespace
+
+int main() {
+    TestPaintsOpaqueBackground();
+    TestProgressAndTextChangeTheImage();
+    TestLogoCallback();
+    TestPaletteIsUsed();
+    TestEdgeCases();
+    TestSameInputSameOutputAcrossScales();
+    std::cout << "[test_boot_screen] All boot screen tests passed.\n";
+    return 0;
+}

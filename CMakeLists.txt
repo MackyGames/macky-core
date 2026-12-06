@@ -280,6 +280,24 @@ if(MACKY_BUILD_TOOLS)
 
 endif()
 
+# --- Formatos reutilizables (macky::formats) y pantalla de arranque genérica ---
+# DBPF (EA .package), BAR v6 + DXBC/hlslc (BANG), macky::boot_screen. Las pruebas y macky_formatos
+# se registran más abajo, en los bloques de MACKY_BUILD_TOOLS / MACKY_BUILD_TESTS de "formatos".
+target_sources(macky_core PRIVATE
+    src/formats/dbpf.cpp
+    src/formats/bar.cpp
+    src/formats/dxbc.cpp
+    src/boot_screen/boot_screen.mm
+)
+set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation")
+
+if(MACKY_BUILD_TOOLS)
+    # CLI de depuración: bar list|extract, dxbc info, dbpf list.
+    add_executable(macky_formatos tools/macky_formatos.cpp)
+    target_link_libraries(macky_formatos PRIVATE macky_core)
+endif()
+
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
 # Resources/locale/macky and the game's to Resources/locale (what macky::locale::Init reads by default).
 function(macky_bundle_locale target)
@@ -659,6 +677,14 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_seed_update PRIVATE macky_core)
     target_compile_options(test_seed_update PRIVATE -UNDEBUG)
     add_test(NAME seed_update COMMAND test_seed_update)
+
+    # Formatos: DBPF, BAR/DXBC/hlslc y pantalla de arranque (solo datos sintéticos).
+    foreach(_fmt_test dbpf formats_bar_dxbc boot_screen)
+        add_executable(test_${_fmt_test} tests/test_${_fmt_test}.cpp)
+        target_link_libraries(test_${_fmt_test} PRIVATE macky_core)
+        target_compile_options(test_${_fmt_test} PRIVATE -UNDEBUG)
+        add_test(NAME ${_fmt_test} COMMAND test_${_fmt_test})
+    endforeach()
 
     # Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
     find_package(Python3 COMPONENTS Interpreter)

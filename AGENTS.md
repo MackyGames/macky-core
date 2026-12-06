@@ -15,7 +15,9 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | `src/render_core`, `include/macky/gpu/` | Bridge D3D9, traductor de shaders SM1–3, DDraw, DXGI/D3D12 y backend Metal |
 | `src/win32_shims` | Shims de Win32, VFS y `ConfigureGameSaveRoot` (`win32_vfs.hpp`) |
 | `src/steam_bridge` | Conector Steam nativo sobre `steamclient.dylib` |
-| `tools/` | `macky_recomp` (genera el `.dylib` nativo), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
+| `src/formats`, `include/macky/formats/` | Lectores de formatos de archivo reutilizables (`macky::formats`): `DbpfArchive` (EA `.package`), `Bar` (BAR v6 del motor BANG), `ParseDxbc` / `ParseHlslc` (contenedor DXBC/DXIL y `.hlslc`). Pruebas con datos sintéticos; CLI de depuración `macky_formatos` |
+| `src/boot_screen`, `include/macky/boot_screen.hpp` | Pantalla genérica "Preparando el juego": el juego pasa título, colores y un callback opcional para dibujar su logo; los textos vienen ya traducidos (`macky::L`) |
+| `tools/` | `macky_formatos` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (genera el `.dylib` nativo), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
 
 ## Por dónde empezar aquí
 
