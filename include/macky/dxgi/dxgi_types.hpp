@@ -53,8 +53,20 @@ enum DXGI_FORMAT : uint32_t {
     DXGI_FORMAT_BC2_UNORM_SRGB = 75,
     DXGI_FORMAT_BC3_UNORM = 77,
     DXGI_FORMAT_BC3_UNORM_SRGB = 78,
+    DXGI_FORMAT_R11G11B10_FLOAT = 26,
+    DXGI_FORMAT_R8G8_UNORM = 49,
+    DXGI_FORMAT_R8_UNORM = 61,
+    DXGI_FORMAT_R9G9B9E5_SHAREDEXP = 67,
+    DXGI_FORMAT_BC4_UNORM = 80,
+    DXGI_FORMAT_BC4_SNORM = 81,
+    DXGI_FORMAT_BC5_UNORM = 83,
+    DXGI_FORMAT_BC5_SNORM = 84,
     DXGI_FORMAT_B8G8R8A8_UNORM = 87,
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB = 91,
+    DXGI_FORMAT_BC6H_UF16 = 95,   // unsigned half float: MTLPixelFormatBC6H_RGBUfloat (VIvid had the two swapped)
+    DXGI_FORMAT_BC6H_SF16 = 96,   // signed: MTLPixelFormatBC6H_RGBFloat
+    DXGI_FORMAT_BC7_UNORM = 98,
+    DXGI_FORMAT_BC7_UNORM_SRGB = 99,
 };
 
 // Texture/render-target format. Invalid when the core has no equivalent. Apple GPUs have no
@@ -83,6 +95,21 @@ constexpr gpu::GpuFormat ToGpuFormat(DXGI_FORMAT f) {
         case DXGI_FORMAT_BC2_UNORM_SRGB: return gpu::GpuFormat::BC2_sRGB;
         case DXGI_FORMAT_BC3_UNORM: return gpu::GpuFormat::BC3;
         case DXGI_FORMAT_BC3_UNORM_SRGB: return gpu::GpuFormat::BC3_sRGB;
+        case DXGI_FORMAT_BC4_UNORM: return gpu::GpuFormat::BC4;
+        case DXGI_FORMAT_BC4_SNORM: return gpu::GpuFormat::BC4_Snorm;
+        case DXGI_FORMAT_BC5_UNORM: return gpu::GpuFormat::BC5;
+        case DXGI_FORMAT_BC5_SNORM: return gpu::GpuFormat::BC5_Snorm;
+        case DXGI_FORMAT_BC6H_UF16: return gpu::GpuFormat::BC6H_Ufloat;
+        case DXGI_FORMAT_BC6H_SF16: return gpu::GpuFormat::BC6H_Sfloat;
+        case DXGI_FORMAT_BC7_UNORM: return gpu::GpuFormat::BC7;
+        case DXGI_FORMAT_BC7_UNORM_SRGB: return gpu::GpuFormat::BC7_sRGB;
+        case DXGI_FORMAT_R11G11B10_FLOAT: return gpu::GpuFormat::RG11B10Float;
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP: return gpu::GpuFormat::RGB9E5Float;
+        case DXGI_FORMAT_R8_UNORM: return gpu::GpuFormat::R8Unorm;
+        case DXGI_FORMAT_R8G8_UNORM: return gpu::GpuFormat::RG8Unorm;
+        case DXGI_FORMAT_R32_UINT: return gpu::GpuFormat::R32Uint;
+        case DXGI_FORMAT_R32G32_FLOAT: return gpu::GpuFormat::RG32Float;
+        case DXGI_FORMAT_R16G16B16A16_UNORM: return gpu::GpuFormat::RGBA16Unorm;
         default: return gpu::GpuFormat::Invalid;
     }
 }
@@ -108,6 +135,21 @@ constexpr DXGI_FORMAT FromGpuFormat(gpu::GpuFormat f) {
         case gpu::GpuFormat::BC2_sRGB: return DXGI_FORMAT_BC2_UNORM_SRGB;
         case gpu::GpuFormat::BC3: return DXGI_FORMAT_BC3_UNORM;
         case gpu::GpuFormat::BC3_sRGB: return DXGI_FORMAT_BC3_UNORM_SRGB;
+        case gpu::GpuFormat::BC4: return DXGI_FORMAT_BC4_UNORM;
+        case gpu::GpuFormat::BC4_Snorm: return DXGI_FORMAT_BC4_SNORM;
+        case gpu::GpuFormat::BC5: return DXGI_FORMAT_BC5_UNORM;
+        case gpu::GpuFormat::BC5_Snorm: return DXGI_FORMAT_BC5_SNORM;
+        case gpu::GpuFormat::BC6H_Ufloat: return DXGI_FORMAT_BC6H_UF16;
+        case gpu::GpuFormat::BC6H_Sfloat: return DXGI_FORMAT_BC6H_SF16;
+        case gpu::GpuFormat::BC7: return DXGI_FORMAT_BC7_UNORM;
+        case gpu::GpuFormat::BC7_sRGB: return DXGI_FORMAT_BC7_UNORM_SRGB;
+        case gpu::GpuFormat::RG11B10Float: return DXGI_FORMAT_R11G11B10_FLOAT;
+        case gpu::GpuFormat::RGB9E5Float: return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        case gpu::GpuFormat::R8Unorm: return DXGI_FORMAT_R8_UNORM;
+        case gpu::GpuFormat::RG8Unorm: return DXGI_FORMAT_R8G8_UNORM;
+        case gpu::GpuFormat::R32Uint: return DXGI_FORMAT_R32_UINT;
+        case gpu::GpuFormat::RG32Float: return DXGI_FORMAT_R32G32_FLOAT;
+        case gpu::GpuFormat::RGBA16Unorm: return DXGI_FORMAT_R16G16B16A16_UNORM;
         case gpu::GpuFormat::D32Float: return DXGI_FORMAT_D32_FLOAT;
         case gpu::GpuFormat::D32Float_S8: return DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         default: return DXGI_FORMAT_UNKNOWN;   // Invalid, BGR10A2Unorm (no DXGI equivalent)

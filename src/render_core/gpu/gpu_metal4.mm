@@ -14,6 +14,10 @@
 //   in Accumulate mode; BeginOcclusionQuery zeroes its counter on the CPU.
 // - GpuPresenter renders into a CAMetalDrawable inside the caller's list; Submit brackets the
 //   commit with waitForDrawable / signalDrawable and presents.
+// - Every commit carries MTL4CommitOptions with a feedback handler: GPU time and GPU errors are
+//   counted (GetFeedback) and errors logged, as the D3D9 backend does (metal_backend.mm).
+// - Pipeline archives: indexed write-once MTL4Archive segments (OpenArchiveStore); a lookup asks
+//   only the segment whose .keys index names the pipeline, never every archive.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -23,16 +27,21 @@
 #include "macky/gpu/gpu_presenter.hpp"
 
 #include <fcntl.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -125,6 +134,21 @@ MTLPixelFormat ToMtlFormat(GpuFormat f) {
         case GpuFormat::BC3_sRGB: return MTLPixelFormatBC3_RGBA_sRGB;
         case GpuFormat::D32Float: return MTLPixelFormatDepth32Float;
         case GpuFormat::D32Float_S8: return MTLPixelFormatDepth32Float_Stencil8;
+        case GpuFormat::BC4: return MTLPixelFormatBC4_RUnorm;
+        case GpuFormat::BC4_Snorm: return MTLPixelFormatBC4_RSnorm;
+        case GpuFormat::BC5: return MTLPixelFormatBC5_RGUnorm;
+        case GpuFormat::BC5_Snorm: return MTLPixelFormatBC5_RGSnorm;
+        case GpuFormat::BC6H_Ufloat: return MTLPixelFormatBC6H_RGBUfloat;
+        case GpuFormat::BC6H_Sfloat: return MTLPixelFormatBC6H_RGBFloat;
+        case GpuFormat::BC7: return MTLPixelFormatBC7_RGBAUnorm;
+        case GpuFormat::BC7_sRGB: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+        case GpuFormat::RG11B10Float: return MTLPixelFormatRG11B10Float;
+        case GpuFormat::RGB9E5Float: return MTLPixelFormatRGB9E5Float;
+        case GpuFormat::R8Unorm: return MTLPixelFormatR8Unorm;
+        case GpuFormat::RG8Unorm: return MTLPixelFormatRG8Unorm;
+        case GpuFormat::R32Uint: return MTLPixelFormatR32Uint;
+        case GpuFormat::RG32Float: return MTLPixelFormatRG32Float;
+        case GpuFormat::RGBA16Unorm: return MTLPixelFormatRGBA16Unorm;
         case GpuFormat::Invalid: break;
     }
     return MTLPixelFormatInvalid;
@@ -133,9 +157,14 @@ MTLPixelFormat ToMtlFormat(GpuFormat f) {
 // Bytes per pixel for uncompressed formats; 0 for block-compressed / depth.
 uint32_t BytesPerPixel(GpuFormat f) {
     switch (f) {
-        case GpuFormat::R8Uint: return 1;
+        case GpuFormat::R8Uint:
+        case GpuFormat::R8Unorm: return 1;
         case GpuFormat::R16Uint:
-        case GpuFormat::R16Float: return 2;
+        case GpuFormat::R16Float:
+        case GpuFormat::RG8Unorm: return 2;
+        case GpuFormat::RG11B10Float:
+        case GpuFormat::RGB9E5Float:
+        case GpuFormat::R32Uint:
         case GpuFormat::BGRA8:
         case GpuFormat::BGRA8_sRGB:
         case GpuFormat::RGBA8:
@@ -144,7 +173,9 @@ uint32_t BytesPerPixel(GpuFormat f) {
         case GpuFormat::R32Float:
         case GpuFormat::BGR10A2Unorm:
         case GpuFormat::RGB10A2Unorm: return 4;
-        case GpuFormat::RGBA16Float: return 8;
+        case GpuFormat::RGBA16Float:
+        case GpuFormat::RG32Float:
+        case GpuFormat::RGBA16Unorm: return 8;
         case GpuFormat::RGBA32Float: return 16;
         default: return 0;
     }
@@ -165,6 +196,8 @@ MTLPixelFormat SrgbVariant(GpuFormat f) {
         case GpuFormat::BC2_sRGB: return MTLPixelFormatBC2_RGBA_sRGB;
         case GpuFormat::BC3:
         case GpuFormat::BC3_sRGB: return MTLPixelFormatBC3_RGBA_sRGB;
+        case GpuFormat::BC7:
+        case GpuFormat::BC7_sRGB: return MTLPixelFormatBC7_RGBAUnorm_sRGB;
         default: return MTLPixelFormatInvalid;
     }
 }
@@ -355,6 +388,15 @@ struct GpuDevice::Impl {
 
     id<MTLResidencySet> residency;
     bool residency_dirty = false;
+    uint64_t resident_bytes = 0;              // allocatedSize of everything in `residency`
+    bool working_set_warned = false;
+
+    MTL4CommitOptions* commit_options;        // feedback handler: GPU time + errors
+    struct FeedbackCounters {
+        std::atomic<uint64_t> completed{0}, errors{0}, ns_last{0}, ns_total{0};
+    };
+    // Shared with the handler block: feedback may arrive after the device is gone.
+    std::shared_ptr<FeedbackCounters> fb = std::make_shared<FeedbackCounters>();
 
     std::map<uint64_t, BufferRange> ranges;   // gpu base address -> buffer (resolves ring/buffer addresses)
 
@@ -379,10 +421,20 @@ struct GpuDevice::Impl {
     void AddResident(id<MTLAllocation> a) {
         [residency addAllocation:a];
         residency_dirty = true;
+        resident_bytes += a.allocatedSize;
+        if (!working_set_warned && resident_bytes > device.recommendedMaxWorkingSetSize) {
+            working_set_warned = true;
+            std::fprintf(stderr,
+                         "[gpu] resident memory %.1f MiB passed recommendedMaxWorkingSetSize %.1f MiB "
+                         "(one residency set for everything: consider per-command-buffer sets)\n",
+                         resident_bytes / 1048576.0, device.recommendedMaxWorkingSetSize / 1048576.0);
+        }
     }
     void RemoveResident(id<MTLAllocation> a) {
         [residency removeAllocation:a];
         residency_dirty = true;
+        const uint64_t n = a.allocatedSize;
+        resident_bytes = resident_bytes > n ? resident_bytes - n : 0;
     }
     void AddRange(id<MTLBuffer> b) {
         BufferRange r;
@@ -512,13 +564,30 @@ struct GpuCompiler::Impl {
     GpuDevice::Impl* dev = nullptr;
     id<MTL4Compiler> compiler;
     id<MTL4PipelineDataSetSerializer> serializer;   // captures every pipeline binary
-    MTL4CompilerTaskOptions* task_options;          // lookupArchives = opened archives
+    MTL4CompilerTaskOptions* task_options;          // lookupArchives = OpenArchive'd files (no index)
     NSMutableArray<id<MTL4Archive>>* archives;
-    size_t archive_hits = 0;
     MTLCompileOptions* options;
+
+    // Everything below is guarded by `mu`; Metal compiles run outside it.
+    mutable std::mutex mu;
     std::unordered_map<uint64_t, std::unique_ptr<GpuShader>> shaders;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> pipelines;
     size_t pipeline_count = 0;
+    size_t archive_hits = 0;
+
+    // ---- indexed archive store ----
+    struct Segment {
+        std::string path;                 // .mtl4archive (index: path + ".keys")
+        std::vector<uint64_t> ids;
+        id<MTL4Archive> ar = nil;         // opened on first lookup
+        bool open_failed = false;
+    };
+    std::string store_dir;
+    std::string store_stamp;
+    std::vector<Segment> segments;
+    std::unordered_map<uint64_t, size_t> segment_of;   // identity -> segments index
+    std::vector<uint64_t> unsaved;                     // compiled this session, in no segment
+    uint32_t seq = 0;
 
     MTL4FunctionDescriptor* FunctionDesc(GpuShader* s, uint32_t specialization) {
         MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
@@ -532,15 +601,106 @@ struct GpuCompiler::Impl {
         sd.constantValues = cv;
         return sd;
     }
+
+    GpuShader* Keep(uint64_t hash, id<MTLLibrary> lib, NSString* entry) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = shaders.find(hash);
+        if (it != shaders.end()) return it->second.get();   // another thread won the race
+        auto sh = std::make_unique<GpuShader>();
+        sh->hash = hash;
+        sh->library = lib;
+        sh->entry = entry;
+        GpuShader* out = sh.get();
+        shaders.emplace(hash, std::move(sh));
+        return out;
+    }
+
+    // The segment holding `id`, opened (nil: none, or Metal rejected it). mu held.
+    id<MTL4Archive> SegmentFor(uint64_t id) {
+        auto it = segment_of.find(id);
+        if (it == segment_of.end()) return nil;
+        Segment& sg = segments[it->second];
+        if (sg.ar || sg.open_failed) return sg.ar;
+        NSError* err = nil;
+        sg.ar = [dev->device newArchiveWithURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:sg.path.c_str()]]
+                                         error:&err];
+        if (!sg.ar) {
+            sg.open_failed = true;
+            std::fprintf(stderr, "[gpu] archive segment %s rejected by Metal (%s): removed\n", sg.path.c_str(),
+                         err ? err.localizedDescription.UTF8String : "unknown");
+            std::error_code ec;
+            std::filesystem::remove(sg.path, ec);
+            std::filesystem::remove(sg.path + ".keys", ec);
+            for (uint64_t x : sg.ids) {
+                auto j = segment_of.find(x);
+                if (j != segment_of.end() && j->second == it->second) segment_of.erase(j);
+            }
+        }
+        return sg.ar;
+    }
+
+    std::string FullStamp() const {
+        NSString* os = [NSProcessInfo processInfo].operatingSystemVersionString;
+        return std::string("# macky-gpu-archive 1 ") + os.UTF8String + " | " + dev->device.name.UTF8String + " | " +
+               store_stamp;
+    }
 };
+
+namespace {
+
+// Mach-O fat header check (what Metal writes): a file that is not one can crash Metal when opened
+// (metal_backend.mm ArchiveFileOk documents the same check for the D3D9 store).
+bool ArchiveFileLooksValid(const std::string& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    const uint64_t size = static_cast<uint64_t>(f.tellg());
+    unsigned char hdr[8];
+    f.seekg(0);
+    if (size < 28 || !f.read(reinterpret_cast<char*>(hdr), 8)) return false;
+    const uint32_t magic = (uint32_t(hdr[0]) << 24) | (uint32_t(hdr[1]) << 16) | (uint32_t(hdr[2]) << 8) | hdr[3];
+    const uint32_t narch = (uint32_t(hdr[4]) << 24) | (uint32_t(hdr[5]) << 16) | (uint32_t(hdr[6]) << 8) | hdr[7];
+    const bool wide = magic == 0xCAFEBABFu;
+    if ((magic != 0xCBFEBABEu && magic != 0xCAFEBABEu && !wide) || narch == 0 || narch > 8) return false;
+    const uint32_t entry = wide ? 32u : 20u;
+    for (uint32_t i = 0; i < narch; ++i) {
+        unsigned char a[32];
+        if (!f.read(reinterpret_cast<char*>(a), entry)) return false;
+        auto be = [&a](int o) {
+            return (uint64_t(a[o]) << 24) | (uint64_t(a[o + 1]) << 16) | (uint64_t(a[o + 2]) << 8) | a[o + 3];
+        };
+        const uint64_t off = wide ? ((be(8) << 32) | be(12)) : be(8);
+        const uint64_t len = wide ? ((be(16) << 32) | be(20)) : be(12);
+        if (off + len > size || len == 0) return false;
+    }
+    return true;
+}
+
+bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
+    const std::string tmp = path + ".tmp";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    bool ok = ::write(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size());
+    ok = ok && ::fcntl(fd, F_FULLFSYNC) == 0;
+    ::close(fd);
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 GpuCompiler::GpuCompiler(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 GpuCompiler::~GpuCompiler() = default;
 
 GpuShader* GpuCompiler::CompileMsl(const std::string& msl, const char* entry, uint64_t hash) {
     @autoreleasepool {
-        auto it = impl_->shaders.find(hash);
-        if (it != impl_->shaders.end()) return it->second.get();
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            auto it = impl_->shaders.find(hash);
+            if (it != impl_->shaders.end()) return it->second.get();
+        }
 
         MTL4LibraryDescriptor* ld = [MTL4LibraryDescriptor new];
         ld.source = [[NSString alloc] initWithBytes:msl.data() length:msl.size() encoding:NSUTF8StringEncoding];
@@ -559,43 +719,76 @@ GpuShader* GpuCompiler::CompileMsl(const std::string& msl, const char* entry, ui
                          static_cast<unsigned long long>(hash), entry);
             return nullptr;
         }
-        auto sh = std::make_unique<GpuShader>();
-        sh->hash = hash;
-        sh->library = lib;
-        sh->entry = name;
-        GpuShader* out = sh.get();
-        impl_->shaders.emplace(hash, std::move(sh));
-        return out;
+        return impl_->Keep(hash, lib, name);
     }
+}
+
+GpuShader* GpuCompiler::LoadLibrary(const void* metallib, size_t size, const char* entry, uint64_t hash) {
+    @autoreleasepool {
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            auto it = impl_->shaders.find(hash);
+            if (it != impl_->shaders.end()) return it->second.get();
+        }
+        if (!metallib || !size || !entry) return nullptr;
+        dispatch_data_t data = dispatch_data_create(metallib, size, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        NSError* err = nil;
+        id<MTLLibrary> lib = [impl_->dev->device newLibraryWithData:data error:&err];
+        if (!lib) {
+            std::fprintf(stderr, "[gpu] LoadLibrary %016llx failed: %s\n", static_cast<unsigned long long>(hash),
+                         err ? err.localizedDescription.UTF8String : "unknown");
+            return nullptr;
+        }
+        NSString* name = [NSString stringWithUTF8String:entry];
+        if (![lib.functionNames containsObject:name]) {
+            std::fprintf(stderr, "[gpu] LoadLibrary %016llx: entry '%s' not found\n",
+                         static_cast<unsigned long long>(hash), entry);
+            return nullptr;
+        }
+        return impl_->Keep(hash, lib, name);
+    }
+}
+
+bool GpuCompiler::HasShader(uint64_t hash) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->shaders.count(hash) != 0;
+}
+
+uint64_t GpuCompiler::PipelineIdentity(const GpuPipelineDesc& desc) {
+    return HashBytesFnv1a(&desc, sizeof(desc)) | 1u;
 }
 
 GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
     @autoreleasepool {
         const uint64_t key = HashBytesFnv1a(&desc, sizeof(desc));
-        auto& bucket = impl_->pipelines[key];
-        for (auto& p : bucket) {
-            if (p->desc == desc) return p.get();
-        }
-
-        auto vs = impl_->shaders.find(desc.vertex_shader);
-        if (vs == impl_->shaders.end()) {
-            std::fprintf(stderr, "[gpu] GetPipeline: vertex shader %016llx not compiled\n",
-                         static_cast<unsigned long long>(desc.vertex_shader));
-            return nullptr;
-        }
+        GpuShader* vs = nullptr;
         GpuShader* fs = nullptr;
-        if (desc.fragment_shader != 0) {
-            auto f = impl_->shaders.find(desc.fragment_shader);
-            if (f == impl_->shaders.end()) {
-                std::fprintf(stderr, "[gpu] GetPipeline: fragment shader %016llx not compiled\n",
-                             static_cast<unsigned long long>(desc.fragment_shader));
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            auto& bucket = impl_->pipelines[key];
+            for (auto& p : bucket) {
+                if (p->desc == desc) return p.get();
+            }
+            auto v = impl_->shaders.find(desc.vertex_shader);
+            if (v == impl_->shaders.end()) {
+                std::fprintf(stderr, "[gpu] GetPipeline: vertex shader %016llx not compiled\n",
+                             static_cast<unsigned long long>(desc.vertex_shader));
                 return nullptr;
             }
-            fs = f->second.get();
+            vs = v->second.get();
+            if (desc.fragment_shader != 0) {
+                auto f = impl_->shaders.find(desc.fragment_shader);
+                if (f == impl_->shaders.end()) {
+                    std::fprintf(stderr, "[gpu] GetPipeline: fragment shader %016llx not compiled\n",
+                                 static_cast<unsigned long long>(desc.fragment_shader));
+                    return nullptr;
+                }
+                fs = f->second.get();
+            }
         }
 
         MTL4RenderPipelineDescriptor* pd = [MTL4RenderPipelineDescriptor new];
-        pd.vertexFunctionDescriptor = impl_->FunctionDesc(vs->second.get(), desc.specialization);
+        pd.vertexFunctionDescriptor = impl_->FunctionDesc(vs, desc.specialization);
         if (fs) {
             pd.fragmentFunctionDescriptor = impl_->FunctionDesc(fs, desc.specialization);
         } else {
@@ -641,18 +834,33 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
         // Metal 4 pipelines take depth/stencil formats from the render pass, so
         // desc.depth_stencil_format only participates in the cache key.
 
-        // Fast path: a pipeline an earlier run serialized. A miss returns nil and falls through
-        // to the compiler, which still searches the same archives for its functions.
+        // Fast path: the one segment whose index names this pipeline (never a loop over every
+        // archive: Metal pays per archive asked). A miss falls through to the compiler.
+        const uint64_t identity = PipelineIdentity(desc);
+        id<MTL4Archive> segment = nil;
+        NSArray<id<MTL4Archive>>* explicit_archives = nil;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            segment = impl_->SegmentFor(identity);
+            if (!segment && impl_->archives.count) explicit_archives = [impl_->archives copy];
+        }
         id<MTLRenderPipelineState> pso = nil;
-        for (id<MTL4Archive> archive in impl_->archives) {
+        bool from_archive = false;
+        if (segment) {
+            pso = [segment newRenderPipelineStateWithDescriptor:pd error:nil];
+            from_archive = pso != nil;
+        }
+        // Un-indexed files the caller named with OpenArchive (whole-archive API, e.g. an AOT
+        // archive): asked directly, as the caller chose them. The indexed store never loops.
+        for (id<MTL4Archive> archive in explicit_archives) {
+            if (pso) break;
             pso = [archive newRenderPipelineStateWithDescriptor:pd error:nil];
-            if (pso) {
-                ++impl_->archive_hits;
-                break;
-            }
+            from_archive = pso != nil;
         }
         NSError* err = nil;
         if (!pso) {
+            // prep-hook: crash memory + 60 s cap (macky::prep) wrap this Metal pipeline compile;
+            // key: `identity` (desc digest; shader hashes name their content).
             pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
                                                     compilerTaskOptions:impl_->task_options
                                                                   error:&err];
@@ -661,6 +869,16 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
             std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n",
                          err ? err.localizedDescription.UTF8String : "unknown");
             return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto& bucket = impl_->pipelines[key];
+        for (auto& p : bucket) {
+            if (p->desc == desc) return p.get();   // another thread built it meanwhile
+        }
+        if (from_archive) {
+            ++impl_->archive_hits;
+        } else if (!impl_->store_dir.empty() && !impl_->segment_of.count(identity)) {
+            impl_->unsaved.push_back(identity);
         }
         auto p = std::make_unique<GpuPipeline>();
         p->desc = desc;
@@ -673,7 +891,10 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
     }
 }
 
-size_t GpuCompiler::PrecompiledCount() const { return impl_->pipeline_count; }
+size_t GpuCompiler::PrecompiledCount() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->pipeline_count;
+}
 
 bool GpuCompiler::OpenArchive(const std::string& path) {
     @autoreleasepool {
@@ -686,6 +907,7 @@ bool GpuCompiler::OpenArchive(const std::string& path) {
             return false;
         }
         archive.label = url.lastPathComponent;
+        std::lock_guard<std::mutex> lock(impl_->mu);
         [impl_->archives addObject:archive];
         impl_->task_options.lookupArchives = impl_->archives;
         return true;
@@ -718,8 +940,138 @@ bool GpuCompiler::SerializeArchive(const std::string& path) {
     }
 }
 
-size_t GpuCompiler::ArchiveCount() const { return impl_->archives.count; }
-size_t GpuCompiler::ArchiveHitCount() const { return impl_->archive_hits; }
+bool GpuCompiler::OpenArchiveStore(const std::string& dir, const std::string& stamp) {
+    if (dir.empty()) return false;
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    Impl& I = *impl_;
+    I.store_dir = dir;
+    I.store_stamp = stamp;
+    I.segments.clear();
+    I.segment_of.clear();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string full = I.FullStamp();
+    std::vector<std::string> names;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) names.push_back(e.path().filename().string());
+    std::sort(names.begin(), names.end());
+    auto ends = [](const std::string& n, const char* suf) {
+        const size_t l = std::strlen(suf);
+        return n.size() >= l && n.compare(n.size() - l, l, suf) == 0;
+    };
+    size_t removed = 0;
+    for (const std::string& n : names) {
+        const std::string path = dir + "/" + n;
+        if (ends(n, ".mtl4archive.keys")) {
+            if (!std::filesystem::exists(path.substr(0, path.size() - 5))) {
+                std::filesystem::remove(path, ec);
+                ++removed;
+            }
+            continue;
+        }
+        if (!ends(n, ".mtl4archive")) {   // leftovers (.tmp) of an interrupted write
+            if (ends(n, ".tmp")) {
+                std::filesystem::remove(path, ec);
+                ++removed;
+            }
+            continue;
+        }
+        Impl::Segment sg;
+        sg.path = path;
+        std::ifstream idx(path + ".keys");
+        std::string line;
+        bool ok = idx && std::getline(idx, line) && line == full;
+        while (ok && std::getline(idx, line)) {
+            if (line.empty()) continue;
+            char* end = nullptr;
+            const uint64_t id = std::strtoull(line.c_str(), &end, 16);
+            if (end == line.c_str() || *end != '\0') ok = false;
+            else sg.ids.push_back(id);
+        }
+        if (ok && (sg.ids.empty() || !ArchiveFileLooksValid(path))) ok = false;
+        if (!ok) {   // another macOS build / GPU / translator, or damaged: the list rebuilds it
+            std::filesystem::remove(path, ec);
+            std::filesystem::remove(path + ".keys", ec);
+            ++removed;
+            continue;
+        }
+        I.seq = std::max(I.seq, static_cast<uint32_t>(std::strtoul(n.c_str(), nullptr, 10)) + 1u);
+        const size_t at = I.segments.size();
+        for (uint64_t id : sg.ids) I.segment_of[id] = at;   // the newest segment wins a duplicate
+        I.segments.push_back(std::move(sg));
+    }
+    std::fprintf(stderr, "[gpu] archive store %s: %zu segments, %zu pipelines indexed, %zu stale files removed\n",
+                 dir.c_str(), I.segments.size(), I.segment_of.size(), removed);
+    return true;
+}
+
+bool GpuCompiler::FlushArchiveStore() {
+    @autoreleasepool {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        Impl& I = *impl_;
+        if (I.store_dir.empty() || I.unsaved.empty() || !I.serializer) return false;
+        char name[48];
+        std::snprintf(name, sizeof(name), "%05u-%zu.mtl4archive", I.seq++, I.unsaved.size());
+        const std::string path = I.store_dir + "/" + name, tmp = path + ".tmp";
+        ::unlink(tmp.c_str());
+        NSError* err = nil;
+        // Write-once segment: the serializer flushes what it captured since the last flush.
+        if (![I.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]]
+                                                     error:&err]) {
+            std::fprintf(stderr, "[gpu] archive segment %s not written (%s); its pipelines stay in the list\n",
+                         path.c_str(), err ? err.localizedDescription.UTF8String : "unknown");
+            ::unlink(tmp.c_str());
+            I.unsaved.clear();
+            return false;
+        }
+        const int fd = ::open(tmp.c_str(), O_RDONLY);
+        const bool synced = fd >= 0 && ::fcntl(fd, F_FULLFSYNC) == 0;
+        if (fd >= 0) ::close(fd);
+        if (!synced || std::rename(tmp.c_str(), path.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            I.unsaved.clear();
+            return false;
+        }
+        std::string index = I.FullStamp() + "\n";
+        char buf[24];
+        for (uint64_t id : I.unsaved) {
+            std::snprintf(buf, sizeof(buf), "%016llx\n", static_cast<unsigned long long>(id));
+            index += buf;
+        }
+        if (!WriteFileAtomic(path + ".keys", index)) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            I.unsaved.clear();
+            return false;
+        }
+        Impl::Segment sg;
+        sg.path = path;
+        sg.ids = I.unsaved;
+        const size_t at = I.segments.size();
+        for (uint64_t id : sg.ids) I.segment_of[id] = at;
+        I.segments.push_back(std::move(sg));
+        I.unsaved.clear();
+        return true;
+    }
+}
+
+size_t GpuCompiler::ArchiveSegmentCount() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->segments.size();
+}
+
+bool GpuCompiler::ArchiveHasPipeline(const GpuPipelineDesc& desc) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->segment_of.count(PipelineIdentity(desc)) != 0;
+}
+
+size_t GpuCompiler::ArchiveCount() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->archives.count + impl_->segments.size();
+}
+size_t GpuCompiler::ArchiveHitCount() const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->archive_hits;
+}
 
 // ================================================================================================
 // GpuCommandList
@@ -1137,6 +1489,38 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
         I.event.signaledValue = 0;
         I.event.label = @"macky.gpu.timeline";
 
+        // GPU feedback (VIvid gfx.rs L2224-2275 logs and counts failed command buffers; without a
+        // handler a GPU fault on this path is invisible). The handler runs on a Metal thread.
+        I.commit_options = [MTL4CommitOptions new];
+        {
+            std::shared_ptr<Impl::FeedbackCounters> counters = I.fb;
+            [I.commit_options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+                const double s = fb.GPUEndTime - fb.GPUStartTime;
+                const uint64_t ns = s > 0 ? static_cast<uint64_t>(s * 1e9) : 0;
+                counters->ns_last.store(ns, std::memory_order_relaxed);
+                counters->ns_total.fetch_add(ns, std::memory_order_relaxed);
+                counters->completed.fetch_add(1, std::memory_order_relaxed);
+                if (fb.error) {
+                    const uint64_t n = counters->errors.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (n <= 16 || (n & (n - 1)) == 0)
+                        std::fprintf(stderr, "[gpu] command buffer failed on the GPU (%llu so far): %s\n",
+                                     static_cast<unsigned long long>(n), fb.error.localizedDescription.UTF8String);
+                }
+            }];
+        }
+
+        // Memory line at start (VIvid glue.rs L231-262): what Metal recommends vs what the Mac has.
+        {
+            uint64_t memsize = 0;
+            size_t len = sizeof(memsize);
+            sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0);
+            std::fprintf(stderr,
+                         "[gpu] %s: recommendedMaxWorkingSetSize %.0f MiB, hw.memsize %.0f MiB, "
+                         "currentAllocatedSize %.0f MiB\n",
+                         dev.name.UTF8String, dev.recommendedMaxWorkingSetSize / 1048576.0, memsize / 1048576.0,
+                         dev.currentAllocatedSize / 1048576.0);
+        }
+
         MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
         rd.label = @"macky.gpu.residency";
         rd.initialCapacity = 256;
@@ -1193,6 +1577,28 @@ GpuBuffer* GpuDevice::CreateBuffer(size_t bytes, bool cpu_visible) {
     if (!b->buf) return nullptr;
     b->gpu_address = b->buf.gpuAddress;
     b->cpu = cpu_visible ? b->buf.contents : nullptr;
+    b->size = bytes;
+    I.AddResident(b->buf);
+    I.AddRange(b->buf);
+    I.buffers.push_back(std::move(b));
+    return I.buffers.back().get();
+}
+
+size_t GpuDevice::HostPageSize() { return static_cast<size_t>(getpagesize()); }
+
+GpuBuffer* GpuDevice::CreateBufferNoCopy(void* host, size_t bytes) {
+    Impl& I = *impl_;
+    const size_t page = HostPageSize();
+    if (!host || !bytes || reinterpret_cast<uintptr_t>(host) % page || bytes % page) return nullptr;
+    auto b = std::make_unique<BufferImpl>();
+    b->buf = [I.device newBufferWithBytesNoCopy:host
+                                         length:bytes
+                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                    deallocator:nil];   // the caller owns the memory
+    if (!b->buf) return nullptr;
+    b->buf.label = @"macky.gpu.nocopy";
+    b->gpu_address = b->buf.gpuAddress;
+    b->cpu = b->buf.contents;
     b->size = bytes;
     I.AddResident(b->buf);
     I.AddRange(b->buf);
@@ -1385,6 +1791,7 @@ GpuCommandList* GpuDevice::BeginCommandList() {
     }
     GpuCommandList::Impl& L = *list->impl_;
     L.cb = [I.device newCommandBuffer];
+    L.cb.label = [NSString stringWithFormat:@"macky.gpu.cb.%llu", static_cast<unsigned long long>(I.submitted + 1)];
     [L.cb beginCommandBufferWithAllocator:I.allocators[I.slot]];
     L.pending_after = 0;
     L.pending_before = 0;
@@ -1413,7 +1820,7 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     }
     id<MTL4CommandBuffer> bufs[1] = {L.cb};
     if (L.drawable) [I.queue waitForDrawable:L.drawable];
-    [I.queue commit:bufs count:1];
+    [I.queue commit:bufs count:1 options:I.commit_options];
     if (L.drawable) {
         [I.queue signalDrawable:L.drawable];
         [L.drawable present];
@@ -1437,6 +1844,7 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
 }
 
 GpuTimeline GpuDevice::CompletedValue() const { return impl_->Completed(); }
+GpuTimeline GpuDevice::SubmittedValue() const { return impl_->submitted; }
 
 void GpuDevice::Wait(GpuTimeline t) {
     Impl& I = *impl_;
@@ -1452,6 +1860,16 @@ void GpuDevice::Wait(GpuTimeline t) {
 std::string GpuDevice::Name() const { return impl_->device.name.UTF8String; }
 uint64_t GpuDevice::RecommendedWorkingSet() const { return impl_->device.recommendedMaxWorkingSetSize; }
 bool GpuDevice::SupportsBC() const { return impl_->device.supportsBCTextureCompression; }
+
+GpuDevice::Feedback GpuDevice::GetFeedback() const {
+    Feedback f;
+    const Impl::FeedbackCounters& c = *impl_->fb;
+    f.completed = c.completed.load(std::memory_order_relaxed);
+    f.errors = c.errors.load(std::memory_order_relaxed);
+    f.gpu_ms_last = c.ns_last.load(std::memory_order_relaxed) / 1e6;
+    f.gpu_ms_total = c.ns_total.load(std::memory_order_relaxed) / 1e6;
+    return f;
+}
 size_t GpuDevice::PendingDestroyCount() const { return impl_->deferred.size(); }
 
 bool GpuDevice::ReadOcclusionResult(uint32_t index, uint64_t* samples) const {
