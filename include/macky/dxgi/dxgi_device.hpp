@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace macky::gpu {
 class GpuPresenter;
@@ -26,16 +27,57 @@ namespace macky::dxgi {
 // of two past 4 GiB (DXVK :478-485). 16 GB Mac (working set ~10.7 GiB): 8 GiB - 32 MiB
 // dedicated, ~2.6 GiB shared. MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
 // D3D9 (GetAvailableTextureMem, GetAdapterIdentifier) does not use this.
-// IDXGIAdapter3::QueryVideoMemoryInfo is not implemented yet; when it is, Budget must be
-// dedicated_video (LOCAL) and shared_system (NON_LOCAL) so "Dedicated VRAM", AvailableVRAM and
-// DeviceVRAM agree, and CurrentUsage must come from phys_footprint, not virtual_size
-// (MetalHorizon, tools/forza-patches/0018: virtual_size showed "87 GB / 32 GB").
+// DxgiAdapter::QueryVideoMemoryInfo reports Budget = dedicated_video (LOCAL) and shared_system
+// (NON_LOCAL), so "Dedicated VRAM", AvailableVRAM and DeviceVRAM agree, and CurrentUsage from
+// phys_footprint, not virtual_size (MetalHorizon, tools/forza-patches/0018: virtual_size showed
+// "87 GB / 32 GB").
 struct AdapterMemory {
     uint64_t dedicated_video = 0;
     uint64_t dedicated_system = 0;
     uint64_t shared_system = 0;
 };
 AdapterMemory SplitAdapterMemory(uint64_t recommended_working_set, uint64_t physical_memory);
+
+// The process's physical footprint (task_info TASK_VM_INFO phys_footprint: dirty + compressed
+// pages, what Activity Monitor shows). On unified memory it includes every Metal allocation. 0 if
+// the kernel does not answer.
+uint64_t ProcessPhysFootprint();
+
+// LUID of the single Metal adapter. Windows hands out small non-zero LUIDs per boot; a fixed one
+// keeps DXGI (DXGI_ADAPTER_DESC1, EnumAdapterByLuid, ID3D12Device::GetAdapterLuid) and D3DKMT
+// (D3DKMTEnumAdapters2/3, x64_d3d12_bridge) pointing at the same adapter.
+constexpr LUID kAdapterLuid{0x00004D4Bu, 0};
+
+// ---- Outputs: the Mac's displays, main display first ---------------------------------------
+// One per active CGDisplay (CGGetActiveDisplayList; CGMainDisplayID first). Coordinates and
+// modes are in pixels: the desktop rectangle scales CGDisplayBounds (points) by the current
+// mode's pixel/point ratio. Without any display (headless CI) a single 1920x1080@60 output stands
+// in, flagged `synthetic`. Nothing here changes the Mac's display mode.
+struct DxgiOutputInfo {
+    std::string device_name;            // "\\.\DISPLAY1", as GetMonitorInfo's szDevice
+    uint32_t display_id = 0;            // CGDirectDisplayID (0 when synthetic)
+    int32_t left = 0, top = 0, right = 0, bottom = 0;
+    uint32_t rotation = DXGI_MODE_ROTATION_IDENTITY;
+    uint64_t monitor = 0;               // HMONITOR: 0x00010001 + index, as the user32 shims
+    uint32_t width = 0, height = 0;     // current mode, pixels
+    DXGI_RATIONAL refresh{60, 1};       // current mode
+    uint32_t bits_per_color = 8;
+    bool synthetic = false;
+    std::vector<DXGI_MODE_DESC1> modes; // Format UNKNOWN; sorted by width, height, refresh
+};
+std::vector<DxgiOutputInfo> EnumerateOutputs();
+
+// IDXGIOutput::GetDisplayModeList(1) for `format`: the output's modes with that format
+// (scanline PROGRESSIVE, scaling UNSPECIFIED; with DXGI_ENUM_MODES_SCALING also CENTERED and
+// STRETCHED copies), or none for a format the layer cannot scan out.
+std::vector<DXGI_MODE_DESC1> OutputModes(const DxgiOutputInfo& o, DXGI_FORMAT format, uint32_t flags);
+// IDXGIOutput1::FindClosestMatchingMode1, DXVK's rules (dxgi_output.cpp:113-200, 557-640):
+// unspecified fields take the current mode's, then closest resolution, then closest refresh.
+HRESULT FindClosestMatchingMode(const DxgiOutputInfo& o, const DXGI_MODE_DESC1& want, bool has_device,
+                                DXGI_MODE_DESC1* out);
+// IDXGIOutput::WaitForVBlank: sleeps to the next refresh boundary of the output's current mode,
+// never longer than one refresh period.
+void WaitForVBlank(const DxgiOutputInfo& o);
 
 // ---- Adapter: snapshot of the Metal 4 GPU behind a gpu::GpuDevice ---------------------------
 class DxgiAdapter {
@@ -45,10 +87,21 @@ public:
     HRESULT GetDesc1(DXGI_ADAPTER_DESC1* out) const;
     const std::string& Name() const { return name_; }              // UTF-8, e.g. "Apple M3 Max"
     uint64_t DedicatedVideoMemory() const { return desc_.DedicatedVideoMemory; }
+    uint64_t SharedSystemMemory() const { return desc_.SharedSystemMemory; }
+
+    // IDXGIAdapter3::QueryVideoMemoryInfo(NodeIndex, MemorySegmentGroup): Budget = the LOCAL /
+    // NON_LOCAL halves of DXGI_ADAPTER_DESC1; CurrentUsage (LOCAL) = ProcessPhysFootprint(), NON_LOCAL
+    // 0 (one pool: everything counts against the dedicated half); AvailableForReservation = Budget / 2
+    // (DXVK dxgi_adapter.cpp:315). E_INVALIDARG for node > 0 or an unknown group (DXVK :287-292).
+    HRESULT QueryVideoMemoryInfo(uint32_t node, uint32_t group, DXGI_QUERY_VIDEO_MEMORY_INFO* out) const;
+    // Stored and echoed as CurrentReservation; more than AvailableForReservation is
+    // DXGI_ERROR_INVALID_CALL (DXVK dxgi_adapter.cpp:327-345).
+    HRESULT SetVideoMemoryReservation(uint32_t node, uint32_t group, uint64_t reservation);
 
 private:
     std::string name_;
     DXGI_ADAPTER_DESC1 desc_{};
+    uint64_t reservation_[2]{};
 };
 
 // ---- Swap chain: N back buffers (gpu::GpuTexture) + optional CAMetalLayer -------------------

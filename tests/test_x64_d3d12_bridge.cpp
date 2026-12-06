@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -284,8 +285,8 @@ void TestBridge() {
     assert(br.RefCount(factory) == 2 && g.Release(factory) == 1);
     assert(g.Hr(factory, slot::QI, {g.Put(IID_IDXGIFactory7), out}) == E_NOINTERFACE && g.R64(out) == 0);
     assert(g.Hr(factory, slot::GetCreationFlags) == 0);
-    const uint64_t tearing = g.Alloc(4);
-    assert(g.Hr(factory, slot::FactoryCheckFeatureSupport, {0, tearing, 4}) == S_OK && g.R32(tearing) == 0);
+    const uint64_t tearing = g.Alloc(4);   // PRESENT_ALLOW_TEARING: SyncInterval 0 turns vsync off
+    assert(g.Hr(factory, slot::FactoryCheckFeatureSupport, {0, tearing, 4}) == S_OK && g.R32(tearing) == 1);
 
     assert(g.Hr(factory, slot::EnumAdapters1, {1, out}) == DXGI_ERROR_NOT_FOUND);
     if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
@@ -1189,6 +1190,308 @@ void TestAomCreateDevice() {
     std::cout << "[x64_d3d12_bridge] AoM createDevice sequence OK (no pending calls)" << std::endl;
 }
 
+// Lote 2 (docs/d3d12-aom-primera-imagen.md): the DXGI surface AoM touches around createDevice and
+// start: Adapter3 video memory, outputs and modes, the swap chain's latency object and resize,
+// and the D3DKMT driver check it resolves through GetProcAddress on gdi32.dll.
+const Iid IID_IDXGIAdapter3 = MakeIid(0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd});
+const Iid IID_IDXGIAdapter4 = MakeIid(0x3c8d99d1, 0x4fbf, 0x4181, {0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e});
+const Iid IID_IDXGIOutput1 = MakeIid(0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc});
+const Iid IID_IDXGIOutput6 = MakeIid(0x068346e8, 0xaaec, 0x4b84, {0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1});
+const Iid IID_IDXGISwapChain4 = MakeIid(0x3d585d5a, 0xbd4a, 0x489e, {0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb});
+
+namespace slot2 {
+// IDXGIAdapter4
+constexpr int EnumOutputs = 7, AdapterGetDesc = 8, GetDesc2 = 11, QueryVideoMemoryInfo = 14,
+              SetVideoMemoryReservation = 15, RegisterBudgetEvent = 16, UnregisterBudgetEvent = 17, GetDesc3 = 18;
+// IDXGIOutput6
+constexpr int OutGetDesc = 7, GetDisplayModeList = 8, FindClosestMatchingMode = 9, WaitForVBlank = 10,
+              GetDisplayModeList1 = 19, FindClosestMatchingMode1 = 20, OutGetDesc1 = 27;
+// IDXGISwapChain4
+constexpr int SetFullscreenState = 10, GetFullscreenState = 11, SwapGetDesc = 12, GetContainingOutput = 15,
+              SetMaximumFrameLatency = 31, GetMaximumFrameLatency = 32, GetFrameLatencyWaitableObject = 33,
+              ResizeBuffers1 = 39, SetHDRMetaData = 40;
+} // namespace slot2
+
+constexpr uint32_t WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 0x102;
+constexpr uint32_t STATUS_SUCCESS = 0, STATUS_INVALID_PARAMETER = 0xC000000Du, STATUS_BUFFER_TOO_SMALL = 0xC0000023u,
+                   STATUS_NOT_SUPPORTED = 0xC00000BBu;
+
+void TestDxgiSurface() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    const uint64_t tearing = g.Alloc(4);
+    assert(g.Hr(factory, slot::FactoryCheckFeatureSupport, {0, tearing, 4}) == S_OK && g.R32(tearing) == 1);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: DXGI surface tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    assert(g.Hr(adapter, slot::QI, {g.Put(IID_IDXGIAdapter3), out}) == S_OK && g.R64(out) == adapter);
+    assert(g.Hr(adapter, slot::QI, {g.Put(IID_IDXGIAdapter4), out}) == S_OK && g.R64(out) == adapter);
+    g.Release(adapter);
+    g.Release(adapter);
+
+    // ---- GetDesc1 / GetDesc2 / GetDesc3 and the LUID ----
+    const uint64_t desc1 = g.Alloc(312), desc2 = g.Alloc(320), desc3 = g.Alloc(320);
+    assert(g.Hr(adapter, slot::AdapterGetDesc1, {desc1}) == S_OK);
+    assert(g.Hr(adapter, slot2::GetDesc2, {desc2}) == S_OK && g.Hr(adapter, slot2::GetDesc3, {desc3}) == S_OK);
+    std::vector<uint8_t> b1(312), b2(320), b3(320);
+    g.ex.ReadMem(desc1, b1.data(), b1.size());
+    g.ex.ReadMem(desc2, b2.data(), b2.size());
+    g.ex.ReadMem(desc3, b3.data(), b3.size());
+    assert(std::memcmp(b1.data(), b2.data(), 308) == 0 && std::memcmp(b1.data(), b3.data(), 308) == 0);
+    const uint32_t luid_low = g.R32(desc1 + 296), luid_high = g.R32(desc1 + 300);
+    assert(luid_low != 0 || luid_high != 0);   // a real LUID, shared with D3DKMT below
+    const uint64_t dedicated = g.R64(desc1 + 272), shared = g.R64(desc1 + 288);
+    assert(dedicated > 0);
+
+    // ---- QueryVideoMemoryInfo: Budget LOCAL = dedicated, NON_LOCAL = shared, usage = footprint ----
+    const uint64_t vm = g.Alloc(32);
+    assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 0, vm}) == S_OK);
+    assert(g.R64(vm) == dedicated && g.R64(vm + 8) > 0 && g.R64(vm + 16) == dedicated / 2 && g.R64(vm + 24) == 0);
+    const uint64_t local_usage = g.R64(vm + 8);
+    assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 1, vm}) == S_OK);
+    assert(g.R64(vm) == shared && g.R64(vm + 8) == 0);
+    assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {1, 0, vm}) == E_INVALIDARG);
+    assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 2, vm}) == E_INVALIDARG);
+    assert(g.Hr(adapter, slot2::SetVideoMemoryReservation, {0, 0, dedicated / 2 + 1}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Hr(adapter, slot2::SetVideoMemoryReservation, {0, 0, 64ull << 20}) == S_OK);
+    assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 0, vm}) == S_OK && g.R64(vm + 24) == (64ull << 20));
+    // The budget notification event is set at once (and never again: the budgets are fixed).
+    const uint64_t ev = g.Export("kernel32.dll", "CreateEventW", {0, 0, 0, 0});
+    const uint64_t cookie = g.Alloc(4);
+    assert(ev && g.Hr(adapter, slot2::RegisterBudgetEvent, {ev, cookie}) == S_OK && g.R32(cookie) != 0);
+    assert(g.Export("kernel32.dll", "WaitForSingleObject", {ev, 0}) == WAIT_OBJECT_0);
+    g.Com(adapter, slot2::UnregisterBudgetEvent, {g.R32(cookie)});
+    std::cout << "[x64_d3d12_bridge] DXGI VRAM: dedicated " << (dedicated >> 20) << " MiB, shared " << (shared >> 20)
+              << " MiB, LOCAL usage (phys_footprint) " << (local_usage >> 20) << " MiB" << std::endl;
+
+    // ---- EnumOutputs: every display, then DXGI_ERROR_NOT_FOUND ----
+    std::vector<uint64_t> outputs;
+    for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t hr = g.Hr(adapter, slot2::EnumOutputs, {i, out});
+        if (hr == DXGI_ERROR_NOT_FOUND) { assert(g.R64(out) == 0); break; }
+        assert(hr == S_OK);
+        outputs.push_back(g.R64(out));
+    }
+    assert(!outputs.empty() && outputs.size() < 16);
+    const uint64_t output = outputs[0];
+    assert(g.Hr(output, slot::QI, {g.Put(IID_IDXGIOutput6), out}) == S_OK && g.R64(out) == output);
+    g.Release(output);
+    assert(g.Hr(output, slot::GetParent, {g.Put(IID_IDXGIAdapter1), out}) == S_OK && g.R64(out) == adapter);
+    g.Release(adapter);
+    const uint64_t od = g.Alloc(152);
+    assert(g.Hr(output, slot2::OutGetDesc, {od}) == S_OK);
+    uint16_t name[13] = {};
+    g.ex.ReadMem(od, name, sizeof(name));
+    const char* want_name = "\\\\.\\DISPLAY1";
+    for (int i = 0; i < 12; ++i) assert(name[i] == static_cast<uint16_t>(want_name[i]));
+    const int32_t left = static_cast<int32_t>(g.R32(od + 64)), top = static_cast<int32_t>(g.R32(od + 68));
+    const int32_t right = static_cast<int32_t>(g.R32(od + 72)), bottom = static_cast<int32_t>(g.R32(od + 76));
+    const uint32_t cur_w = static_cast<uint32_t>(right - left), cur_h = static_cast<uint32_t>(bottom - top);
+    assert(cur_w > 0 && cur_h > 0 && g.R32(od + 80) == 1 && g.R32(od + 84) >= 1 && g.R64(od + 88) == 0x00010001u);
+    assert(g.Hr(output, slot2::OutGetDesc1, {od}) == S_OK && g.R32(od + 96) == 8 && g.R32(od + 100) == 0);
+    float white[2];
+    g.ex.ReadMem(od + 128, white, 8);
+    assert(white[0] > 0.31f && white[0] < 0.32f);   // D65
+
+    // Modes in pixels: count, fetch, MORE_DATA when short, none for a non-scanout format.
+    const uint64_t num = g.Alloc(4);
+    assert(g.Hr(output, slot2::GetDisplayModeList, {87, 0, num, 0}) == S_OK);   // B8G8R8A8_UNORM
+    const uint32_t nmodes = g.R32(num);
+    assert(nmodes >= 1);
+    const uint64_t modes = g.Alloc(32 * nmodes);
+    assert(g.Hr(output, slot2::GetDisplayModeList, {87, 0, num, modes}) == S_OK && g.R32(num) == nmodes);
+    bool has_current = false;
+    for (uint32_t i = 0; i < nmodes; ++i) {
+        const uint64_t m = modes + 28 * i;
+        assert(g.R32(m) > 0 && g.R32(m + 4) > 0 && g.R32(m + 12) > 0 && g.R32(m + 16) == 87 && g.R32(m + 20) == 1);
+        if (i) assert(g.R32(m) >= g.R32(m - 28));   // sorted by width
+        has_current |= g.R32(m) == cur_w && g.R32(m + 4) == cur_h;
+    }
+    assert(has_current);
+    if (nmodes > 1) {
+        g.ex.WriteU32(num, nmodes - 1);
+        assert(g.Hr(output, slot2::GetDisplayModeList, {87, 0, num, modes}) == 0x887A0003u && g.R32(num) == nmodes - 1);
+    }
+    assert(g.Hr(output, slot2::GetDisplayModeList1, {28, 2, num, 0}) == S_OK && g.R32(num) == 3 * nmodes);   // + SCALING
+    assert(g.Hr(output, slot2::GetDisplayModeList, {41, 0, num, 0}) == S_OK && g.R32(num) == 0);           // R32_FLOAT
+    // FindClosestMatchingMode: all unspecified -> the current mode; 640x480@60 -> some listed mode.
+    uint32_t want[8] = {0, 0, 0, 0, 87, 0, 0, 0};
+    const uint64_t got = g.Alloc(32);
+    assert(g.Hr(output, slot2::FindClosestMatchingMode, {g.Put(want, 28), got, 0}) == S_OK);
+    assert(g.R32(got) == cur_w && g.R32(got + 4) == cur_h && g.R32(got + 16) == 87);
+    const uint32_t want640[8] = {640, 480, 60, 1, 87, 0, 0, 0};
+    assert(g.Hr(output, slot2::FindClosestMatchingMode1, {g.Put(want640, 32), got, 0}) == S_OK && g.R32(got) > 0);
+    want[4] = 0;   // UNKNOWN format without a device
+    assert(g.Hr(output, slot2::FindClosestMatchingMode, {g.Put(want, 28), got, 0}) == DXGI_ERROR_INVALID_CALL);
+    // WaitForVBlank: at most one refresh period.
+    const auto t0 = std::chrono::steady_clock::now();
+    assert(g.Hr(output, slot2::WaitForVBlank) == S_OK);
+    assert(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(60));
+
+    // ---- device, queue and two swap chains (one with the frame latency waitable object) ----
+    const uint32_t dhr = static_cast<uint32_t>(g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}));
+    if (dhr == DXGI_ERROR_UNSUPPORTED) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: swap chain tests skipped" << std::endl;
+        return;
+    }
+    assert(dhr == S_OK);
+    const uint64_t dev = g.R64(out);
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+    uint32_t sc_desc[12] = {64, 64, 87, 0, 1, 0, 0x20, 2, 0, 4, 0, 0x40};   // FRAME_LATENCY_WAITABLE_OBJECT
+    assert(g.Hr(factory, slot::CreateSwapChainForHwnd, {queue, 0x1234, g.Put(sc_desc, 48), 0, 0, out}) == S_OK);
+    const uint64_t sc = g.R64(out);
+    assert(g.Hr(sc, slot::QI, {g.Put(IID_IDXGISwapChain4), out}) == S_OK && g.R64(out) == sc);
+    g.Release(sc);
+    assert(g.Hr(sc, slot2::SetHDRMetaData, {0, 0, 0}) == S_OK);
+
+    // Waitable object: count = latency (1), +1 per Present, +n when the latency grows.
+    auto wait = [&g](uint64_t h) { return static_cast<uint32_t>(g.Export("kernel32.dll", "WaitForSingleObject", {h, 0})); };
+    const uint64_t lat = g.Com(sc, slot2::GetFrameLatencyWaitableObject);
+    assert(lat && wait(lat) == WAIT_OBJECT_0 && wait(lat) == WAIT_TIMEOUT);
+    assert(g.Hr(sc, slot::Present, {0, 0}) == S_OK);
+    assert(wait(lat) == WAIT_OBJECT_0 && wait(lat) == WAIT_TIMEOUT);
+    assert(g.Hr(sc, slot::Present, {0, 1}) == S_OK && wait(lat) == WAIT_TIMEOUT);   // DXGI_PRESENT_TEST: no frame
+    const uint64_t maxlat = g.Alloc(4);
+    assert(g.Hr(sc, slot2::GetMaximumFrameLatency, {maxlat}) == S_OK && g.R32(maxlat) == 1);
+    assert(g.Hr(sc, slot2::SetMaximumFrameLatency, {0}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Hr(sc, slot2::SetMaximumFrameLatency, {3}) == S_OK);
+    assert(wait(lat) == WAIT_OBJECT_0 && wait(lat) == WAIT_OBJECT_0 && wait(lat) == WAIT_TIMEOUT);
+    assert(g.Hr(sc, slot2::GetMaximumFrameLatency, {maxlat}) == S_OK && g.R32(maxlat) == 3);
+    // The game may close its handle; a new one still sees the frames.
+    assert(g.Export("kernel32.dll", "CloseHandle", {lat}) == 1);
+    const uint64_t lat2 = g.Com(sc, slot2::GetFrameLatencyWaitableObject);
+    assert(lat2 && lat2 != lat && wait(lat2) == WAIT_TIMEOUT);
+    assert(g.Hr(sc, slot::Present, {1, 0}) == S_OK && wait(lat2) == WAIT_OBJECT_0);
+
+    // Fullscreen state is remembered; the Mac's display mode is not touched.
+    const uint64_t fs = g.Alloc(4), scd = g.Alloc(72);
+    assert(g.Hr(sc, slot2::SetFullscreenState, {1, 0}) == S_OK);
+    assert(g.Hr(sc, slot2::GetFullscreenState, {fs, out}) == S_OK && g.R32(fs) == 1 && g.R64(out));
+    assert(g.Release(g.R64(out)) == 0);
+    assert(g.Hr(sc, slot2::SwapGetDesc, {scd}) == S_OK && g.R32(scd + 56) == 0);   // Windowed = FALSE
+    assert(g.Hr(sc, slot2::SetFullscreenState, {0, 0}) == S_OK);
+    assert(g.Hr(sc, slot2::GetFullscreenState, {fs, out}) == S_OK && g.R32(fs) == 0 && g.R64(out) == 0);
+    assert(g.Hr(sc, slot2::GetContainingOutput, {out}) == S_OK && g.R64(out));
+    assert(g.Release(g.R64(out)) == 0);
+
+    // ResizeBuffers after GetBuffer + Release: refused while a buffer is held, then the new size.
+    const uint64_t bb0 = g.Create(sc, slot::GetBuffer, {0}, IID_ID3D12Resource);
+    const uint64_t bb1 = g.Create(sc, slot::GetBuffer, {1}, IID_ID3D12Resource);
+    assert(g.Release(bb0) == 0);
+    assert(g.Hr(sc, slot::ResizeBuffers, {0, 256, 128, 0, 0x40}) == DXGI_ERROR_INVALID_CALL);   // bb1 still held
+    assert(g.Release(bb1) == 0);
+    assert(g.Hr(sc, slot::ResizeBuffers, {0, 256, 128, 0, 0x40}) == S_OK);
+    const uint64_t nb0 = g.Create(sc, slot::GetBuffer, {0}, IID_ID3D12Resource);
+    const uint64_t rdesc = g.Alloc(56);
+    assert(g.Com(nb0, slot::ResourceGetDesc, {rdesc}) == rdesc && g.R64(rdesc + 16) == 256 && g.R32(rdesc + 24) == 128);
+    assert(g.Release(nb0) == 0);
+    assert(g.Hr(sc, slot2::ResizeBuffers1, {0, 320, 200, 0, 0x40, 0, 0}) == S_OK);
+    const uint64_t sc1d = g.Alloc(48);
+    assert(g.Hr(sc, slot::GetDesc1, {sc1d}) == S_OK && g.R32(sc1d) == 320 && g.R32(sc1d + 4) == 200);
+
+    // Without the flag: no waitable object, SetMaximumFrameLatency refused (Wine swapchain.c:2944).
+    sc_desc[11] = 0;
+    assert(g.Hr(factory, slot::CreateSwapChainForHwnd, {queue, 0x1234, g.Put(sc_desc, 48), 0, 0, out}) == S_OK);
+    const uint64_t sc_plain = g.R64(out);
+    assert(g.Com(sc_plain, slot2::GetFrameLatencyWaitableObject) == 0);
+    assert(g.Hr(sc_plain, slot2::SetMaximumFrameLatency, {2}) == DXGI_ERROR_INVALID_CALL);
+
+    for (uint64_t o : outputs) assert(g.Release(o) == 0);
+    assert(g.Release(sc_plain) == 0);
+    assert(g.Release(sc) == 0);
+    assert(g.Release(queue) == 0);
+    assert(g.Release(dev) == 0);
+    assert(g.Release(adapter) == 0);
+    assert(g.Release(factory) == 0);
+    assert(br.LiveObjects() == 0);
+    for (const auto& kv : br.PendingCalls())
+        assert(kv.first.find("IDXGIAdapter4::") == std::string::npos && kv.first.find("IDXGIOutput6::") == std::string::npos &&
+               kv.first.find("IDXGISwapChain4::") == std::string::npos);
+    std::cout << "[x64_d3d12_bridge] DXGI surface OK: " << outputs.size() << " output(s), " << nmodes << " modes, current "
+              << cur_w << "x" << cur_h << std::endl;
+}
+
+// AoM's driver check: LoadLibrary("gdi32.dll") (an import of the exe, so the module is loaded),
+// GetProcAddress of D3DKMTEnumAdapters3 / 2 and D3DKMTQueryAdapterInfo, EnumAdapters3 first;
+// LoadLibrary("Setupapi.dll") must fail so the game takes its other path.
+void TestAomKmtSequence() {
+    Guest g;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: D3DKMT sequence skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    const uint64_t desc1 = g.Alloc(312);
+    assert(g.Hr(adapter, slot::AdapterGetDesc1, {desc1}) == S_OK);
+
+    auto cstr = [&g](const char* s) { return g.Put(s, std::strlen(s) + 1); };
+    assert(g.Export("kernel32.dll", "LoadLibraryA", {cstr("Setupapi.dll")}) == 0);
+    g.ex.AddLoaderModule("gdi32.dll");   // AoMRT_s.exe imports gdi32.dll
+    const uint64_t gdi32 = g.Export("kernel32.dll", "LoadLibraryA", {cstr("gdi32.dll")});
+    assert(gdi32);
+    const uint64_t enum3 = g.Export("kernel32.dll", "GetProcAddress", {gdi32, cstr("D3DKMTEnumAdapters3")});
+    const uint64_t enum2 = g.Export("kernel32.dll", "GetProcAddress", {gdi32, cstr("D3DKMTEnumAdapters2")});
+    const uint64_t query = g.Export("kernel32.dll", "GetProcAddress", {gdi32, cstr("D3DKMTQueryAdapterInfo")});
+    assert(enum3 && enum2 && query);
+    auto call = [&g](uint64_t fn, uint64_t arg) { return static_cast<uint32_t>(g.Run(false, fn, 0, {arg}, nullptr)); };
+
+    // EnumAdapters3: count, then the array; a short array is STATUS_BUFFER_TOO_SMALL.
+    const uint64_t ea3 = g.Alloc(24), infos = g.Alloc(20 * 4);
+    assert(call(enum3, ea3) == STATUS_SUCCESS && g.R32(ea3 + 8) == 1);
+    g.ex.WriteU64(ea3 + 16, infos);
+    g.ex.WriteU32(ea3 + 8, 0);
+    assert(call(enum3, ea3) == STATUS_BUFFER_TOO_SMALL && g.R32(ea3 + 8) == 1);
+    g.ex.WriteU32(ea3 + 8, 4);
+    assert(call(enum3, ea3) == STATUS_SUCCESS && g.R32(ea3 + 8) == 1);
+    const uint32_t handle = g.R32(infos);
+    assert(handle != 0);
+    assert(g.R32(infos + 4) == g.R32(desc1 + 296) && g.R32(infos + 8) == g.R32(desc1 + 300));   // DXGI's LUID
+    assert(g.R32(infos + 12) >= 1);   // NumOfSources: the displays
+    // EnumAdapters2 sees the same adapter.
+    const uint64_t ea2 = g.Alloc(16), infos2 = g.Alloc(20);
+    g.ex.WriteU32(ea2, 1);
+    g.ex.WriteU64(ea2 + 8, infos2);
+    assert(call(enum2, ea2) == STATUS_SUCCESS && g.R32(ea2) == 1 && g.R32(infos2) == handle);
+    assert(g.R32(infos2 + 4) == g.R32(desc1 + 296));
+
+    // QueryAdapterInfo: the usual four answer, the rest STATUS_NOT_SUPPORTED (each logged once).
+    const uint64_t qai = g.Alloc(24), data = g.Alloc(2080);
+    auto q = [&](uint32_t h, uint32_t type, uint32_t size) {
+        g.ex.WriteU32(qai, h);
+        g.ex.WriteU32(qai + 4, type);
+        g.ex.WriteU64(qai + 8, data);
+        g.ex.WriteU32(qai + 16, size);
+        return call(query, qai);
+    };
+    g.ex.WriteU32(data, 3);   // KMTUMDVERSION_DX12
+    assert(q(handle, 1, 524) == STATUS_SUCCESS && (g.R32(data + 4) & 0xFFFF) == 'C');            // UMDRIVERNAME
+    assert(q(handle, 8, 2080) == STATUS_SUCCESS && (g.R32(data) & 0xFFFF) == 'A');               // ADAPTERREGISTRYINFO: "Apple..."
+    assert(q(handle, 13, 4) == STATUS_SUCCESS && g.R32(data) >= 2000 && g.R32(data) <= 3100);   // DRIVERVERSION (WDDM 2.x)
+    assert(q(handle, 15, 4) == STATUS_SUCCESS && (g.R32(data) & 0x3) == 0x3 && !(g.R32(data) & 0x4));   // render + display, not software
+    assert(q(handle, 18, 8) == STATUS_NOT_SUPPORTED);                                // UMD_DRIVER_VERSION
+    assert(q(handle, 13, 2) == STATUS_INVALID_PARAMETER);
+    assert(q(handle + 4, 13, 4) == STATUS_INVALID_PARAMETER);
+    // win32u carries the same entry points.
+    g.ex.WriteU32(qai, handle);
+    g.ex.WriteU32(qai + 4, 15);
+    g.ex.WriteU32(qai + 16, 4);
+    assert(g.Export("win32u.dll", "NtGdiDdDDIQueryAdapterInfo", {qai}) == STATUS_SUCCESS);
+    assert(g.Export("win32u.dll", "D3DKMTEnumAdapters3", {ea3}) == STATUS_SUCCESS);
+
+    assert(g.Release(adapter) == 0 && g.Release(factory) == 0);
+    std::cout << "[x64_d3d12_bridge] AoM D3DKMT sequence OK (EnumAdapters3/2, QueryAdapterInfo 1/8/13/15, Setupapi NULL)"
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -1197,6 +1500,8 @@ int main() {
     TestBridge();
     TestRootBindingBridge();
     TestAomCreateDevice();
+    TestDxgiSurface();
+    TestAomKmtSequence();
     std::cout << "[x64_d3d12_bridge] all tests passed" << std::endl;
     return 0;
 }

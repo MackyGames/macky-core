@@ -16,6 +16,7 @@ constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057u);
 constexpr HRESULT E_OUTOFMEMORY = static_cast<HRESULT>(0x8007000Eu);
 constexpr HRESULT DXGI_ERROR_INVALID_CALL = static_cast<HRESULT>(0x887A0001u);
 constexpr HRESULT DXGI_ERROR_NOT_FOUND = static_cast<HRESULT>(0x887A0002u);
+constexpr HRESULT DXGI_ERROR_MORE_DATA = static_cast<HRESULT>(0x887A0003u);
 constexpr HRESULT DXGI_ERROR_UNSUPPORTED = static_cast<HRESULT>(0x887A0004u);
 constexpr HRESULT DXGI_STATUS_OCCLUDED = static_cast<HRESULT>(0x087A0001u);
 
@@ -238,7 +239,38 @@ constexpr uint32_t DXGI_PRESENT_DO_NOT_WAIT = 0x00000008u;
 constexpr uint32_t DXGI_PRESENT_ALLOW_TEARING = 0x00000200u;
 
 // DXGI_SWAP_CHAIN_FLAG
+constexpr uint32_t DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 64u;
 constexpr uint32_t DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING = 2048u;
+
+// ---- Outputs (dxgi1_2.h): DXGI_MODE_DESC1 has the Windows x64 layout (32 bytes); its first
+// 28 bytes are a DXGI_MODE_DESC. ----
+struct DXGI_RATIONAL {
+    uint32_t Numerator = 0;
+    uint32_t Denominator = 0;
+};
+constexpr uint32_t DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED = 0, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE = 1;
+constexpr uint32_t DXGI_MODE_SCALING_UNSPECIFIED = 0, DXGI_MODE_SCALING_CENTERED = 1, DXGI_MODE_SCALING_STRETCHED = 2;
+constexpr uint32_t DXGI_MODE_ROTATION_IDENTITY = 1, DXGI_MODE_ROTATION_ROTATE90 = 2, DXGI_MODE_ROTATION_ROTATE180 = 3,
+                   DXGI_MODE_ROTATION_ROTATE270 = 4;
+constexpr uint32_t DXGI_ENUM_MODES_INTERLACED = 1u, DXGI_ENUM_MODES_SCALING = 2u, DXGI_ENUM_MODES_STEREO = 4u;
+struct DXGI_MODE_DESC1 {
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    DXGI_RATIONAL RefreshRate{};
+    DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+    uint32_t ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+    uint32_t Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    int32_t Stereo = 0;   // BOOL
+};
+
+// ---- IDXGIAdapter3::QueryVideoMemoryInfo ----
+constexpr uint32_t DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL = 1;
+struct DXGI_QUERY_VIDEO_MEMORY_INFO {
+    uint64_t Budget = 0;
+    uint64_t CurrentUsage = 0;
+    uint64_t AvailableForReservation = 0;
+    uint64_t CurrentReservation = 0;
+};
 
 struct DXGI_SWAP_CHAIN_DESC1 {
     uint32_t Width = 0;
