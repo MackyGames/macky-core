@@ -17,6 +17,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | `src/steam_bridge` | Conector Steam nativo sobre `steamclient.dylib` |
 | `src/formats`, `include/macky/formats/` | Lectores de formatos de archivo reutilizables (`macky::formats`): `DbpfArchive` (EA `.package`), `Bar` (BAR v6 del motor BANG), `ParseDxbc` / `ParseHlslc` (contenedor DXBC/DXIL y `.hlslc`). Pruebas con datos sintéticos; CLI de depuración `macky_formatos` |
 | `src/boot_screen`, `include/macky/boot_screen.hpp` | Pantalla genérica "Preparando el juego": el juego pasa título, colores y un callback opcional para dibujar su logo; los textos vienen ya traducidos (`macky::L`) |
+| `src/shader_prep`, `include/macky/shader_prep.hpp` | "Preparando el juego" común (`macky::prep`): trabajos en paralelo, manifiesto de metadatos, caché negativa, memoria de caídas del compilador con tope de 60 s, identidad del traductor y del convertidor; caminos D3D9 (MSL) y DXIL. Guía: [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
 | `tools/` | `macky_formatos` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (genera el `.dylib` nativo), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
 
 ## Por dónde empezar aquí
@@ -25,6 +26,8 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 |---|---|
 | Qué falta o qué sigue | [KANBAN.md](KANBAN.md) |
 | Arquitectura, traducción de CPU y fases | [PLAN.md](PLAN.md) |
+| Portar un juego nuevo: qué hay y qué falta de su versión de DirectX | `knowledge/directx-versions/` (`ddraw-d3d7`, `d3d8`, `d3d9`, `d3d10-11`, `dxgi-d3d12`); `kb search "d3d9 gaps"` |
+| Preparar shaders y caché de pipelines de un juego | [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
 | Diseño de DirectX sobre Metal | [docs/directx-arquitectura.md](docs/directx-arquitectura.md) y [docs/dxmt-metal4-estudio.md](docs/dxmt-metal4-estudio.md) |
 | Preparar un clon, analizar un `.exe`, resumir un log, leer una función o correr pruebas con poca salida | [tools/README.md](tools/README.md): `tools/preparar.sh` y `tools/macky` |
 | Medir rendimiento | [docs/medicion.md](docs/medicion.md) |
@@ -40,6 +43,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 - **Lo usan varios juegos a la vez.** Las sesiones de `sims2-mac`, `aomretold-mac` y otros commitean aquí en paralelo: aplica la regla de [varias sesiones sobre el mismo repo](../AGENTS.md#cómo-trabajamos-sesiones-y-agentes) con especial cuidado.
 - **Avisa a los juegos.** Cuando aterrice algo que un juego pidió, deja el hash y el resultado de `ctest` para que ese juego recompile.
 - **Antes de leer un log entero o correr pruebas a mano, usa `tools/macky log` y `tools/macky probar`.** Herramientas nuevas van en `tools/`, no en otro repo; las externas, fijadas en `tools/externas.lock`.
+- **Lo reutilizable va aquí, no en el juego.** Lectores de formatos, preparación de shaders, pantallas de estado y herramientas los usan varios juegos: se escriben en macky-core y el juego deja solo lo propio (qué archivos lee, su logo, sus textos). Lo específico de una versión de DirectX va a `knowledge/directx-versions/`.
 - **`docs/sintomas.md` vive aquí pero es de todo el org:** cualquier repo agrega filas.
 
 ## Caché compartida y semillas firmadas (para todos los juegos)
