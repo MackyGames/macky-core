@@ -9,6 +9,7 @@
 #include "x86_shims_winmm_mmio.hpp"
 #include "x86_shims_crt_printf.hpp"
 #include "x86_shims_dxdiag.hpp"
+#include "x86_shims_locale.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
@@ -1167,6 +1168,7 @@ void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterDirectXShims();
     RegisterSyncShims(*this);
     RegisterChangeNotificationShims(); // waitable, never-signaled handles: replaces the misc stubs above
+    RegisterLocaleShims(*this); // NLS (locale info, collation, code pages, date/time formats): last, so it wins over the kernel/misc versions
     // A CallGuest target returns here: restore the caller's stack, run the continuation and
     // make the interrupted import return (or chain the next guest call).
     guest_call_tramp_ = RegisterSyntheticTrampoline("__macky_guest_call_return", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
