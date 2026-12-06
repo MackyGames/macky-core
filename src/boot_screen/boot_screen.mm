@@ -148,6 +148,16 @@ void Render(const Style& style, const State& state, uint32_t width, uint32_t hei
         return;
     }
     const CGFloat s = (std::isfinite(scale) && scale > 0.0f) ? scale : 1.0;
+    if (style.render) {
+        RenderTarget target;
+        target.pixels = out_bgra_pixels;
+        target.width = width;
+        target.height = height;
+        target.pitch_bytes = pitch_bytes;
+        target.scale = static_cast<float>(s);
+        style.render(target, state);
+        return;
+    }
     const int kCols = std::clamp(style.cols, 1, 64);
     const int kRows = std::clamp(style.rows, 1, 64);
     const int kTiles = kCols * kRows;

@@ -45,6 +45,19 @@ struct LogoArea {
 };
 using LogoDrawer = std::function<void(const LogoArea&)>;
 
+struct State;
+
+/// The BGRA8888 premultiplied little-endian buffer a full-screen renderer draws into.
+/// `scale` is pixels per window point (2.0 on Retina). Rows are `pitch_bytes` apart.
+struct RenderTarget {
+    void* pixels = nullptr;
+    uint32_t width = 0, height = 0; // pixels
+    uint32_t pitch_bytes = 0;
+    float scale = 1.0f;
+};
+/// Full-screen renderer: draws everything (background, layout, fonts, bar, texts) from `state`.
+using ScreenRenderer = std::function<void(const RenderTarget&, const State&)>;
+
 /// What the game supplies once: look and fixed texts. Title and subtitle are not translated
 /// (names), so they are plain strings; translated texts go in State.
 struct Style {
@@ -54,6 +67,9 @@ struct Style {
     LogoDrawer draw_logo; // optional; empty = no logo
     int cols = 7;         // tile grid
     int rows = 5;
+    // Full customization: when set, Render hands the whole screen to this callback and ignores
+    // everything above (palette, logo, title, grid). Empty = the generic drawing below.
+    ScreenRenderer render;
 };
 
 /// What changes while it runs. The caller translates the texts (macky::L).
@@ -71,7 +87,8 @@ struct State {
  * and status / detail text below it. Nothing is loaded from the game's files.
  * `width` x `height` are pixels; `scale` is pixels per window point (2.0 on Retina), so text,
  * bar and margins keep the same size in points. Does nothing on a null buffer or an empty size.
- * Needs CoreGraphics / CoreText (macOS); safe to call from any thread.
+ * If `style.render` is set, only that callback draws (the game owns every pixel); the argument
+ * checks above still apply. Needs CoreGraphics / CoreText (macOS); safe to call from any thread.
  */
 void Render(const Style& style, const State& state, uint32_t width, uint32_t height,
             void* out_bgra_pixels, uint32_t pitch_bytes, float scale = 1.0f);
