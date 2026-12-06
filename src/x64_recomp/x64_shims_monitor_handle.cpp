@@ -43,7 +43,11 @@ struct Monitor {
     int32_t rect[4] = {}; // left, top, right, bottom (pixels, virtual desktop)
 };
 
-// EnumerateOutputs() copies every display mode list: keep one snapshot and refresh it once a
+// The only place that reads the screen list: dxgi::EnumerateOutputs() today. When DXGI moves the
+// list to a shared helper, replace the call on the first line of this function.
+std::vector<dxgi::DxgiOutputInfo> ScreenSource() { return dxgi::EnumerateOutputs(); }
+
+// ScreenSource() may copy every display mode list: keep one snapshot and refresh it once a
 // second so per-frame MonitorFromWindow calls stay cheap yet a plugged-in display shows up.
 class MonitorList {
 public:
@@ -51,7 +55,7 @@ public:
         const auto now = std::chrono::steady_clock::now();
         if (monitors_.empty() || now - taken_ > std::chrono::seconds(1)) {
             monitors_.clear();
-            for (const dxgi::DxgiOutputInfo& o : dxgi::EnumerateOutputs()) {
+            for (const dxgi::DxgiOutputInfo& o : ScreenSource()) {
                 Monitor m;
                 m.handle = o.monitor;
                 m.device = o.device_name;
