@@ -118,6 +118,95 @@ constexpr const char* kDropComputeRootSignatureMismatch =
 constexpr const char* kDropIndirectRootChanges =
     "ExecuteIndirect: command signature changes root arguments or views per command (not implemented)";
 
+// ---- Heaps, footprints and copy locations (d3d12.h layouts, x64) ---------------------------
+// D3D12_HEAP_FLAGS bits the slice reads. ResourceHeapTier 1: a heap holds buffers, non-RT/DS
+// textures or RT/DS textures, never buffers and textures together (CreateHeap refuses that).
+constexpr uint32_t D3D12_HEAP_FLAG_DENY_BUFFERS = 0x4;
+constexpr uint32_t D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES = 0x40;
+constexpr uint32_t D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES = 0x80;
+constexpr uint32_t D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS = 0xC0;
+
+constexpr uint64_t D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT = 65536;
+constexpr uint64_t D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT = 4194304;
+constexpr uint64_t D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT = 4096;
+constexpr uint32_t D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256;
+constexpr uint32_t D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT = 512;
+
+struct D3D12_HEAP_DESC {   // 48 bytes
+    uint64_t SizeInBytes = 0;
+    D3D12_HEAP_PROPERTIES Properties{};
+    uint64_t Alignment = 0;
+    uint32_t Flags = 0;   // D3D12_HEAP_FLAGS
+};
+
+struct D3D12_RESOURCE_ALLOCATION_INFO {
+    uint64_t SizeInBytes = 0;
+    uint64_t Alignment = 0;
+};
+
+struct D3D12_RESOURCE_ALLOCATION_INFO1 {
+    uint64_t Offset = 0;
+    uint64_t Alignment = 0;
+    uint64_t SizeInBytes = 0;
+};
+
+struct D3D12_SUBRESOURCE_FOOTPRINT {   // 20 bytes
+    DXGI_FORMAT Format = dxgi::DXGI_FORMAT_UNKNOWN;
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint32_t Depth = 0;
+    uint32_t RowPitch = 0;
+};
+
+struct D3D12_PLACED_SUBRESOURCE_FOOTPRINT {   // 32 bytes
+    uint64_t Offset = 0;
+    D3D12_SUBRESOURCE_FOOTPRINT Footprint{};
+};
+
+enum D3D12_TEXTURE_COPY_TYPE : uint32_t {
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX = 0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT = 1,
+};
+
+struct D3D12_TEXTURE_COPY_LOCATION {
+    D3D12Resource* pResource = nullptr;
+    D3D12_TEXTURE_COPY_TYPE Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT PlacedFootprint{};   // PLACED_FOOTPRINT (buffers)
+    uint32_t SubresourceIndex = 0;                          // SUBRESOURCE_INDEX (textures)
+};
+
+struct D3D12_BOX {
+    uint32_t left = 0, top = 0, front = 0, right = 0, bottom = 0, back = 0;
+};
+
+// Subresources of a resource: mips x array slices x planes (depth-stencil formats have two).
+uint32_t D3D12SubresourceCount(const D3D12_RESOURCE_DESC& desc);
+// ID3D12Device::GetCopyableFootprints, laid out as vkd3d-proton does (libs/vkd3d/device.c:8360):
+// rows of RowPitch (256-aligned; 512 for depth-stencil formats), subresources 512-aligned, BC
+// footprints in whole 4x4 blocks. MipLevels 0 means the full chain. Any output may be null. False
+// (outputs filled with ~0, *total = UINT64_MAX) for a bad format or subresource range.
+bool D3D12GetCopyableFootprints(const D3D12_RESOURCE_DESC& desc, uint32_t first, uint32_t count, uint64_t base_offset,
+                                D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, uint32_t* num_rows,
+                                uint64_t* row_sizes, uint64_t* total_bytes);
+
+class D3D12Heap {
+public:
+    ~D3D12Heap();
+    D3D12Heap(const D3D12Heap&) = delete;
+    D3D12Heap& operator=(const D3D12Heap&) = delete;
+
+    const D3D12_HEAP_DESC& GetDesc() const { return desc_; }
+    gpu::GpuHeap* Gpu() const { return heap_; }
+    bool HoldsBuffers() const { return !(desc_.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS); }
+
+private:
+    friend class D3D12Device;
+    D3D12Heap(gpu::GpuDevice& device, const D3D12_HEAP_DESC& desc) : device_(device), desc_(desc) {}
+    gpu::GpuDevice& device_;
+    D3D12_HEAP_DESC desc_{};
+    gpu::GpuHeap* heap_ = nullptr;
+};
+
 // ---- Resource -----------------------------------------------------------------------------
 class D3D12Resource {
 public:
@@ -136,6 +225,11 @@ public:
 
     gpu::GpuBuffer* Buffer() const { return buffer_; }
     gpu::GpuTexture* Texture() const { return texture_; }
+    // Placed resources: the heap (must outlive the resource) and the offset in it.
+    D3D12Heap* Heap() const { return placed_heap_; }
+    uint64_t HeapOffset() const { return heap_offset_; }
+    // pOptimizedClearValue of a render-target / depth-stencil texture (nullptr when none was given).
+    const D3D12_CLEAR_VALUE* OptimizedClearValue() const { return has_clear_ ? &clear_ : nullptr; }
     // false for swap chain back buffers: the DxgiSwapChain owns the gpu::GpuTexture.
     bool OwnsGpuResource() const { return owns_gpu_resource_; }
     uint32_t MapCount() const { return map_count_; }
@@ -152,6 +246,10 @@ private:
     bool owns_gpu_resource_ = true;
     dxgi::DxgiSwapChain* swap_chain_ = nullptr;   // back buffer reference to release
     uint32_t map_count_ = 0;
+    D3D12Heap* placed_heap_ = nullptr;
+    uint64_t heap_offset_ = 0;
+    D3D12_CLEAR_VALUE clear_{};
+    bool has_clear_ = false;
 };
 
 // ---- Descriptors --------------------------------------------------------------------------
@@ -432,8 +530,18 @@ public:
                          uint64_t args_offset, D3D12Resource* count, uint64_t count_offset);
     void CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src, uint64_t src_offset,
                           uint64_t bytes);
-    // CopyTextureRegion from a placed footprint into a whole subresource (DstX/Y/Z = 0, no source
-    // box): rows of `row_pitch` bytes at `src_offset` of a buffer. Other shapes are open.
+    // CopyTextureRegion: buffer (placed footprint) -> texture subresource, texture -> buffer and
+    // texture -> texture, with an optional source box (texels; whole 4x4 blocks for BC) and
+    // destination origin. Clears pending on either texture are materialized first. Depth uploads
+    // into the widened formats (D24 and D16 stored as Depth32Float) are converted on the CPU when
+    // the source buffer is CPU-visible (read at record time); the reverse direction is not
+    // converted (logged once).
+    void CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION& dst, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+                           const D3D12_TEXTURE_COPY_LOCATION& src, const D3D12_BOX* src_box);
+    // Whole resource: buffers of the same size, textures of the same layout.
+    void CopyResource(D3D12Resource* dst, D3D12Resource* src);
+    // CopyTextureRegion from a placed footprint into a whole subresource: rows of `row_pitch` bytes
+    // at `src_offset` of a buffer.
     void CopyBufferToTexture(D3D12Resource* dst, uint32_t subresource, D3D12Resource* src, uint64_t src_offset,
                              uint32_t row_pitch);
     // Copies mip 0 of a texture into `dst` (rows of `dst_pitch` bytes) once the submission that
@@ -634,6 +742,23 @@ public:
                                                                      const D3D12_RESOURCE_DESC& desc,
                                                                      uint32_t initial_state, void* host,
                                                                      size_t host_bytes);
+    // Heaps for placed resources (see D3D12Heap). Buffer heaps are one MTLBuffer, texture heaps a
+    // placement MTLHeap. nullptr (logged) for CUSTOM heaps, buffers and textures in one heap
+    // (ResourceHeapTier 1) or textures in UPLOAD / READBACK heaps.
+    std::unique_ptr<D3D12Heap> CreateHeap(const D3D12_HEAP_DESC& desc);
+    // UPLOAD / READBACK heap over caller memory (zero copies, like CreateCommittedBufferOnHostMemory).
+    std::unique_ptr<D3D12Heap> CreateHeapOnHostMemory(const D3D12_HEAP_DESC& desc, void* host, size_t host_bytes);
+    // Placed resources alias whatever else covers their bytes; an ALIASING barrier orders the switch.
+    // Same rules as CreateCommittedResource, plus D3D12's: the offset is aligned to the resource's
+    // placement alignment (GetResourceAllocationInfo) and the resource fits in the heap.
+    std::unique_ptr<D3D12Resource> CreatePlacedResource(D3D12Heap* heap, uint64_t offset, const D3D12_RESOURCE_DESC& desc,
+                                                        uint32_t initial_state, const D3D12_CLEAR_VALUE* optimized_clear);
+    // Size and alignment of each resource in a heap and of all of them together (`infos`, may be
+    // null, gets one entry per desc). Textures: the larger of D3D12's footprint size and Metal's
+    // heapTextureSizeAndAlign, aligned to 64 KiB (4 MiB for MSAA, 4 KiB for small textures that
+    // ask for it and fit). SizeInBytes = UINT64_MAX for a desc the device cannot create.
+    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo(uint32_t count, const D3D12_RESOURCE_DESC* descs,
+                                                             D3D12_RESOURCE_ALLOCATION_INFO1* infos);
     std::unique_ptr<D3D12DescriptorHeap> CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
     uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const;
     // nullptr when the layout does not fit kMaxRootArgumentBytes (logged).
@@ -684,6 +809,8 @@ private:
     explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu)
         : gpu_(std::move(gpu)), hub_(std::make_shared<D3D12QueueHub>()) {}
     void Pending(const std::string& what);   // logged once per text
+    // Texture description of a D3D12 texture desc (TYPELESS, 1D as 2D, MSAA). False with `why`.
+    bool TextureDescFor(const D3D12_RESOURCE_DESC& desc, gpu::GpuTextureDesc* out, const char** why) const;
     std::unique_ptr<gpu::GpuDevice> gpu_;
     D3D12DropCounter drops_;
     std::shared_ptr<D3D12QueueHub> hub_;

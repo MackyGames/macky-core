@@ -238,6 +238,8 @@ struct Obj {
     std::unique_ptr<D3D12Resource> res;
     uint64_t shadow = 0;     // guest address Map returns for an UPLOAD / READBACK buffer (see Map)
     uint64_t guest_block = 0;   // zero-copy: the guest heap block whose page-aligned part backs the MTLBuffer
+    bool shadow_borrowed = false;   // placed buffer: `shadow` points into its heap's guest block (zero-copy, not freed)
+    std::unique_ptr<D3D12Heap> mem_heap;   // ID3D12Heap (placed resources)
     uint64_t back_buffer_of = 0;
     uint32_t back_buffer_index = 0;
     // Blob
@@ -579,6 +581,7 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
                             fence_events_.end());
     // Host objects in dependency order (resources reference swap chains, lists their allocator).
     o->res.reset();
+    o->mem_heap.reset();   // after its placed resources (they hold a reference on the heap object)
     o->pso.reset();
     o->list.reset();
     o->alloc.reset();
@@ -598,7 +601,7 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
             Obj* dev = Find(o->device);
             const gpu::GpuTimeline t = dev && dev->dev ? dev->dev->Gpu().SubmittedValue() : 0;
             deferred_guest_free_.push_back({o->guest_block, t});
-        } else if (o->shadow) {
+        } else if (o->shadow && !o->shadow_borrowed) {
             ex_.HeapFree(o->shadow);
         }
         if (o->data) ex_.HeapFree(o->data);
@@ -1555,11 +1558,36 @@ Impl Bridge::DeviceImpl() {
         o->root_sig_blob = std::move(blob);
         return Out(o, e.Arg(4), e.Arg(5));
     };
-    // CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState,
-    //                         pOptimizedClearValue, riidResource, ppvResource)
+    // D3D12_CLEAR_VALUE {DXGI_FORMAT; union {FLOAT Color[4]; {FLOAT Depth; UINT8 Stencil}}} from the guest.
+    auto read_clear = [this](X64HybridExecutor& e, uint64_t c, D3D12_CLEAR_VALUE& cv) -> const D3D12_CLEAR_VALUE* {
+        if (!c) return nullptr;
+        cv.Format = static_cast<dxgi::DXGI_FORMAT>(R32(c));
+        for (int i = 0; i < 4; ++i) cv.Color[i] = RF(c + 4 + 4 * i);
+        cv.Depth = RF(c + 4);
+        uint8_t st = 0;
+        e.ReadMem(c + 8, &st, 1);
+        cv.Stencil = st;
+        return &cv;
+    };
+    // UPLOAD / READBACK buffers (committed) and buffer heaps live in the guest heap itself when the
+    // host pointer of a page-aligned guest address is page-aligned too (the heap's chunks are): the
+    // MTLBuffer is created over that memory (newBufferWithBytesNoCopy) and Map hands out the guest
+    // address, so nothing is copied before submissions or after waits (VIvid wraps title pools the
+    // same way, metal.rs L825-848). Returns the host pointer (block / aligned set) or nullptr.
+    auto guest_backing = [this](uint64_t width, uint64_t& block, uint64_t& aligned, uint64_t& bytes) -> uint8_t* {
+        block = aligned = bytes = 0;
+        if (width == 0 || width >= (1ull << 32)) return nullptr;
+        const uint64_t page = gpu::GpuDevice::HostPageSize();
+        bytes = (width + page - 1) / page * page;
+        block = ex_.HeapAlloc(bytes + page, true);
+        aligned = block ? (block + page - 1) / page * page : 0;
+        uint8_t* host = aligned ? ex_.Memory().Translate(aligned, bytes) : nullptr;
+        return host && reinterpret_cast<uintptr_t>(host) % page == 0 ? host : nullptr;
+    };
     // CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialState, pOptimizedClearValue,
-    // riid, ppv); CreateCommittedResource1 has pProtectedSession before riid.
-    auto committed = [this](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
+    // riid, ppv); CreateCommittedResource1 has pProtectedSession before riid. Textures: TYPELESS, 1D
+    // (as 2D), MSAA and the optimized clear value are the frontend's (D3D12Device::TextureDescFor).
+    auto committed = [this, read_clear, guest_backing](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d || !e.Arg(1) || !e.Arg(3)) return kInvalidArg;
         D3D12_HEAP_PROPERTIES hp{};
@@ -1567,32 +1595,13 @@ Impl Bridge::DeviceImpl() {
         e.ReadMem(e.Arg(1), &hp, sizeof(hp));
         e.ReadMem(e.Arg(3), &rd, sizeof(rd));
         D3D12_CLEAR_VALUE cv{};
-        const D3D12_CLEAR_VALUE* pcv = nullptr;
-        if (const uint64_t c = e.Arg(5)) {   // DXGI_FORMAT, then FLOAT Color[4] | { FLOAT Depth; UINT8 Stencil }
-            cv.Format = static_cast<dxgi::DXGI_FORMAT>(R32(c));
-            for (int i = 0; i < 4; ++i) cv.Color[i] = RF(c + 4 + 4 * i);
-            cv.Depth = RF(c + 4);
-            uint8_t st = 0;
-            e.ReadMem(c + 8, &st, 1);
-            cv.Stencil = st;
-            pcv = &cv;
-        }
-        // UPLOAD / READBACK buffers live in the guest heap itself when the host pointer of a
-        // page-aligned guest address is page-aligned too (the heap's chunks are): the MTLBuffer is
-        // created over that memory (newBufferWithBytesNoCopy) and Map hands out the guest address,
-        // so nothing is copied before submissions or after waits (VIvid wraps title pools the same
-        // way, metal.rs L825-848). Otherwise the mirror path below is kept.
-        uint64_t block = 0, aligned = 0;
+        const D3D12_CLEAR_VALUE* pcv = read_clear(e, e.Arg(5), cv);
+        uint64_t block = 0, aligned = 0, bytes = 0;
         std::unique_ptr<D3D12Resource> r;
         const bool cpu_buffer = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                                 (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK);
-        if (cpu_buffer && rd.Width > 0 && rd.Width < (1ull << 32)) {
-            const uint64_t page = gpu::GpuDevice::HostPageSize();
-            const uint64_t bytes = (rd.Width + page - 1) / page * page;
-            block = ex_.HeapAlloc(bytes + page, true);
-            aligned = block ? (block + page - 1) / page * page : 0;
-            uint8_t* host = aligned ? ex_.Memory().Translate(aligned, bytes) : nullptr;
-            if (host && reinterpret_cast<uintptr_t>(host) % page == 0)
+        if (cpu_buffer) {
+            if (uint8_t* host = guest_backing(rd.Width, block, aligned, bytes))
                 r = d->dev->CreateCommittedBufferOnHostMemory(hp, rd, static_cast<uint32_t>(e.Arg(4)), host, bytes);
             if (!r && block) {
                 ex_.HeapFree(block);
@@ -1620,12 +1629,48 @@ Impl Bridge::DeviceImpl() {
         }
         return committed(e, e.Arg(7), e.Arg(8));
     };
-    // CreateHeap(pDesc, riid, ppvHeap) / CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap): both
-    // land here. Placed resources on an MTLHeap are batch 3; until then the heap is pending.
-    auto create_heap = [this](X64HybridExecutor& e, uint64_t /*riid*/, uint64_t ppv) -> uint64_t {
-        if (ppv) W64(ppv, 0);
-        if (!Get(e.Arg(0), Kind::Device) || !e.Arg(1)) return kInvalidArg;
-        return Pending("ID3D12Device::CreateHeap");
+    // CreateHeap(pDesc, riid, ppvHeap) / CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap).
+    // D3D12_HEAP_DESC (48 bytes). Buffer heaps of UPLOAD / READBACK memory are zero-copy over the
+    // guest heap like committed buffers; their placed buffers Map to guest_block + offset.
+    static_assert(sizeof(D3D12_HEAP_DESC) == 48, "D3D12_HEAP_DESC is 48 bytes on x64");
+    auto create_heap = [this, guest_backing](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        if (!d || !e.Arg(1)) {
+            if (ppv) W64(ppv, 0);
+            return kInvalidArg;
+        }
+        D3D12_HEAP_DESC hd{};
+        e.ReadMem(e.Arg(1), &hd, sizeof(hd));
+        if (hd.Alignment == 0) hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;   // what GetDesc reports
+        uint64_t block = 0, aligned = 0, bytes = 0;
+        std::unique_ptr<D3D12Heap> h;
+        const bool cpu = (hd.Properties.Type == D3D12_HEAP_TYPE_UPLOAD || hd.Properties.Type == D3D12_HEAP_TYPE_READBACK) &&
+                         !(hd.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS);
+        if (cpu) {
+            if (uint8_t* host = guest_backing(hd.SizeInBytes, block, aligned, bytes))
+                h = d->dev->CreateHeapOnHostMemory(hd, host, bytes);
+            if (!h && block) {
+                ex_.HeapFree(block);
+                block = aligned = 0;
+                Pending("ID3D12Device::CreateHeap sin cero copias (sus buffers usan espejo)", 0);
+            }
+        }
+        if (!h) h = d->dev->CreateHeap(hd);
+        if (!h) {
+            if (ppv) W64(ppv, 0);
+            return kInvalidArg;
+        }
+        Obj* o = New(Kind::Heap, d->va);
+        if (!o) {
+            if (block) ex_.HeapFree(block);
+            return kOutOfMemory;
+        }
+        o->mem_heap = std::move(h);
+        o->guest_block = block;
+        o->shadow = aligned;
+        o->desc_bytes.resize(sizeof(hd));
+        std::memcpy(o->desc_bytes.data(), &hd, sizeof(hd));
+        return Out(o, riid, ppv);
     };
     m["CreateHeap"] = [create_heap](X64HybridExecutor& e) { return create_heap(e, e.Arg(2), e.Arg(3)); };
     m["CreateHeap1"] = [this, create_heap](X64HybridExecutor& e) -> uint64_t {
@@ -1634,6 +1679,37 @@ Impl Bridge::DeviceImpl() {
             return Pending("ID3D12Device4::CreateHeap1 protected session", kInvalidArg);
         }
         return create_heap(e, e.Arg(3), e.Arg(4));
+    };
+    // CreatePlacedResource(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppv).
+    // The resource keeps a reference on the heap object (D3D12 does the same). Aliasing: resources
+    // over the same bytes share the memory (gpu_device.hpp, GpuHeap); ALIASING barriers go through
+    // ResourceBarrier. CreateReservedResource stays pending: tiled resources are not announced
+    // (OPTIONS.TiledResourcesTier 0), so a first frame does not need them.
+    m["CreatePlacedResource"] = [this, read_clear](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        Obj* h = Get(e.Arg(1), Kind::Heap);
+        if (!d || !h || !h->mem_heap || !e.Arg(3)) {
+            if (e.Arg(7)) W64(e.Arg(7), 0);
+            return kInvalidArg;
+        }
+        D3D12_RESOURCE_DESC rd{};
+        e.ReadMem(e.Arg(3), &rd, sizeof(rd));
+        D3D12_CLEAR_VALUE cv{};
+        const D3D12_CLEAR_VALUE* pcv = read_clear(e, e.Arg(5), cv);
+        auto r = d->dev->CreatePlacedResource(h->mem_heap.get(), e.Arg(2), rd, static_cast<uint32_t>(e.Arg(4)), pcv);
+        if (!r) {
+            if (e.Arg(7)) W64(e.Arg(7), 0);
+            return kInvalidArg;
+        }
+        Obj* o = New(Kind::Resource, d->va);
+        if (!o) return kOutOfMemory;
+        o->res = std::move(r);
+        Hold(o, h->va);
+        if (h->guest_block && rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            o->shadow = h->shadow + e.Arg(2);
+            o->shadow_borrowed = true;
+        }
+        return Out(o, e.Arg(6), e.Arg(7));
     };
     // CreateCommandList1(nodeMask, type, flags, riid, ppCommandList): a closed list, no allocator.
     m["CreateCommandList1"] = [this](X64HybridExecutor& e) -> uint64_t {
@@ -1999,55 +2075,58 @@ Impl Bridge::DeviceImpl() {
         e.WriteMem(ret, v, sizeof(v));
         return ret;
     };
-    // GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs) -> {Size, Alignment}.
-    // Buffers: 64 KiB placement alignment (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT); textures
-    // need the format tables the slice does not have yet (UINT64_MAX size, the documented error).
-    m["GetResourceAllocationInfo"] = [this](X64HybridExecutor& e) -> uint64_t {
+    // GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs) -> {Size, Alignment}
+    // through the hidden return pointer; GetResourceAllocationInfo1 adds pResourceAllocationInfo1
+    // (one {Offset, Alignment, SizeInBytes} per desc). D3D12Device::GetResourceAllocationInfo has
+    // the rules (64 KiB, 4 MiB MSAA, 4 KiB small textures, never below Metal's heap size/alignment).
+    static_assert(sizeof(D3D12_RESOURCE_DESC) == 56, "D3D12_RESOURCE_DESC is 56 bytes on x64");
+    auto alloc_info = [this](X64HybridExecutor& e, uint64_t infos1) -> uint64_t {
         const uint64_t ret = e.Arg(1);
         if (!ret) return ret;
-        const uint64_t n = e.Arg(3) & 0xFFFFFFFFu, descs = e.Arg(4);
-        constexpr uint64_t kAlign = 65536;
-        uint64_t size = 0;
-        bool ok = descs != 0;
-        for (uint64_t i = 0; ok && i < n; ++i) {
-            D3D12_RESOURCE_DESC rd{};
-            e.ReadMem(descs + i * sizeof(rd), &rd, sizeof(rd));
-            if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                Pending("ID3D12Device::GetResourceAllocationInfo texture", 0);
-                ok = false;
-                break;
-            }
-            size = (size + kAlign - 1) / kAlign * kAlign + (rd.Width + kAlign - 1) / kAlign * kAlign;
-        }
-        W64(ret, ok ? size : ~0ull);
-        W64(ret + 8, kAlign);
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(e.Arg(3) & 0xFFFFFFFFu, 65536));
+        std::vector<D3D12_RESOURCE_DESC> descs(n);
+        if (n && e.Arg(4)) e.ReadMem(e.Arg(4), descs.data(), sizeof(D3D12_RESOURCE_DESC) * n);
+        std::vector<D3D12_RESOURCE_ALLOCATION_INFO1> out(n);
+        D3D12_RESOURCE_ALLOCATION_INFO info{~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
+        if (d && (e.Arg(4) || !n)) info = d->dev->GetResourceAllocationInfo(n, descs.data(), out.data());
+        W64(ret, info.SizeInBytes);
+        W64(ret + 8, info.Alignment);
+        if (infos1 && n) e.WriteMem(infos1, out.data(), sizeof(D3D12_RESOURCE_ALLOCATION_INFO1) * n);
         return ret;
     };
+    m["GetResourceAllocationInfo"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, 0); };
+    m["GetResourceAllocationInfo1"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, e.Arg(5)); };
     // GetCopyableFootprints(pResourceDesc, FirstSubresource, NumSubresources, BaseOffset, pLayouts,
-    //                       pNumRows, pRowSizeInBytes, pTotalBytes). Buffers only for now.
-    m["GetCopyableFootprints"] = [this](X64HybridExecutor& e) -> uint64_t {
-        if (!e.Arg(1)) return 0;
-        D3D12_RESOURCE_DESC rd{};
-        e.ReadMem(e.Arg(1), &rd, sizeof(rd));
+    // pNumRows, pRowSizeInBytes, pTotalBytes): D3D12GetCopyableFootprints (buffers, 1D/2D/3D, arrays,
+    // mips, BC blocks, depth-stencil planes). GetCopyableFootprints1 (ID3D12Device8) takes a
+    // D3D12_RESOURCE_DESC1, whose first 56 bytes are the same; the body is ready for when the
+    // vtable reaches Device8.
+    static_assert(sizeof(D3D12_PLACED_SUBRESOURCE_FOOTPRINT) == 32, "D3D12_PLACED_SUBRESOURCE_FOOTPRINT is 32 bytes");
+    auto footprints = [this](X64HybridExecutor& e) -> uint64_t {
         const uint64_t layouts = e.Arg(5), rows = e.Arg(6), row_size = e.Arg(7), total = e.Arg(8);
-        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || e.Arg(2) != 0 || (e.Arg(3) & 0xFFFFFFFFu) != 1) {
-            Pending("ID3D12Device::GetCopyableFootprints texture", 0);
-            if (total) W64(total, ~0ull);
-            return 0;
-        }
-        if (layouts) {   // D3D12_PLACED_SUBRESOURCE_FOOTPRINT {Offset; {Format, Width, Height, Depth, RowPitch}}
-            W64(layouts, e.Arg(4));
-            W32(layouts + 8, 0);
-            W32(layouts + 12, static_cast<uint32_t>(rd.Width));
-            W32(layouts + 16, 1);
-            W32(layouts + 20, 1);
-            W32(layouts + 24, static_cast<uint32_t>((rd.Width + 255) / 256 * 256));
-        }
-        if (rows) W32(rows, 1);
-        if (row_size) W64(row_size, rd.Width);
-        if (total) W64(total, rd.Width);
+        D3D12_RESOURCE_DESC rd{};
+        if (e.Arg(1)) e.ReadMem(e.Arg(1), &rd, sizeof(rd));
+        const uint32_t first = static_cast<uint32_t>(e.Arg(2));
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(e.Arg(3) & 0xFFFFFFFFu, 1u << 20));
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> l(layouts ? n : 0);
+        std::vector<uint32_t> r(rows ? n : 0);
+        std::vector<uint64_t> s(row_size ? n : 0);
+        uint64_t t = ~0ull;
+        const bool ok = e.Arg(1) && D3D12GetCopyableFootprints(rd, first, n, e.Arg(4), layouts ? l.data() : nullptr,
+                                                               rows ? r.data() : nullptr, row_size ? s.data() : nullptr, &t);
+        // A subresource range past the end is the caller's error (UINT64_MAX, as on Windows); a
+        // texture format without a copy layout is ours.
+        if (!ok && e.Arg(1) && rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !dxgi::DxgiPlane(rd.Format, 0).bytes)
+            Pending("ID3D12Device::GetCopyableFootprints formato " + std::to_string(rd.Format) + " sin tabla de copia", 0);
+        if (layouts && n) e.WriteMem(layouts, l.data(), sizeof(l[0]) * n);
+        if (rows && n) e.WriteMem(rows, r.data(), sizeof(r[0]) * n);
+        if (row_size && n) e.WriteMem(row_size, s.data(), sizeof(s[0]) * n);
+        if (total) W64(total, t);
         return 0;
     };
+    m["GetCopyableFootprints"] = footprints;
+    m["GetCopyableFootprints1"] = footprints;
     m["CreateGraphicsPipelineState"] = [this](X64HybridExecutor& e) {
         return CreatePipelineState(e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), false);
     };
@@ -2249,7 +2328,9 @@ void Bridge::FreeRetiredGuestBlocks() {
 void Bridge::FlushUploads() {
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
-        if (o->kind != Kind::Resource || o->guest_block || !o->shadow || !o->res || o->res->HeapType() != D3D12_HEAP_TYPE_UPLOAD) continue;
+        if (o->kind != Kind::Resource || o->guest_block || o->shadow_borrowed || !o->shadow || !o->res ||
+            o->res->HeapType() != D3D12_HEAP_TYPE_UPLOAD)
+            continue;
         gpu::GpuBuffer* b = o->res->Buffer();
         if (b && b->cpu) ex_.ReadMem(o->shadow, b->cpu, b->size);
     }
@@ -2258,7 +2339,7 @@ void Bridge::FlushUploads() {
 void Bridge::RefreshReadbacks() {
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
-        if (o->kind != Kind::Resource || o->guest_block || !o->shadow || !o->res ||
+        if (o->kind != Kind::Resource || o->guest_block || o->shadow_borrowed || !o->shadow || !o->res ||
             o->res->HeapType() != D3D12_HEAP_TYPE_READBACK)
             continue;
         gpu::GpuBuffer* b = o->res->Buffer();
@@ -2452,7 +2533,7 @@ Impl Bridge::ResourceImpl() {
             if (e.Arg(3)) W64(e.Arg(3), 0);
             return static_cast<uint32_t>(hr);
         }
-        if (o->guest_block) {
+        if (o->guest_block || o->shadow_borrowed) {
             if (e.Arg(3)) W64(e.Arg(3), o->shadow);
             return kOk;
         }
@@ -2470,7 +2551,7 @@ Impl Bridge::ResourceImpl() {
     m["Unmap"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* o = Get(e.Arg(0), Kind::Resource);
         if (!o) return 0;
-        if (!o->guest_block && o->shadow && o->res->HeapType() == D3D12_HEAP_TYPE_UPLOAD) {
+        if (!o->guest_block && !o->shadow_borrowed && o->shadow && o->res->HeapType() == D3D12_HEAP_TYPE_UPLOAD) {
             gpu::GpuBuffer* b = o->res->Buffer();
             if (b && b->cpu) ex_.ReadMem(o->shadow, b->cpu, b->size);
         }
@@ -2618,6 +2699,13 @@ Impl Bridge::HeapImpl() {
     Impl m;
     BaseUnknown(m);
     BaseD3D12Object(m);
+    // GetDesc returns D3D12_HEAP_DESC through the hidden pointer (as created, Alignment filled in).
+    m["GetDesc"] = [this](X64HybridExecutor& e) -> uint64_t {
+        const uint64_t ret = e.Arg(1);
+        Obj* o = Get(e.Arg(0), Kind::Heap);
+        if (o && ret && !o->desc_bytes.empty()) e.WriteMem(ret, o->desc_bytes.data(), o->desc_bytes.size());
+        return ret;
+    };
     return m;
 }
 
@@ -2753,6 +2841,46 @@ Impl Bridge::ListImpl() {
         return 0;
     };
     m["SetPredication"] = [](X64HybridExecutor&) -> uint64_t { return 0; };
+    // CopyTextureRegion(pDst, DstX, DstY, DstZ, pSrc, pSrcBox). D3D12_TEXTURE_COPY_LOCATION (x64):
+    // pResource @0, Type @8, union @16 {PlacedFootprint {Offset; Format, Width, Height, Depth,
+    // RowPitch} | SubresourceIndex}. D3D12_BOX: six UINTs.
+    auto location = [this](uint64_t va, D3D12_TEXTURE_COPY_LOCATION& out) -> bool {
+        if (!va) return false;
+        out.pResource = HostResource(R64(va));
+        out.Type = static_cast<D3D12_TEXTURE_COPY_TYPE>(R32(va + 8));
+        if (out.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            out.PlacedFootprint.Offset = R64(va + 16);
+            out.PlacedFootprint.Footprint = {static_cast<dxgi::DXGI_FORMAT>(R32(va + 24)), R32(va + 28), R32(va + 32),
+                                             R32(va + 36), R32(va + 40)};
+        } else {
+            out.SubresourceIndex = R32(va + 16);
+        }
+        return out.pResource != nullptr;
+    };
+    m["CopyTextureRegion"] = [this, L, location](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        D3D12_TEXTURE_COPY_LOCATION dst, src;
+        if (!l) return 0;
+        if (!location(e.Arg(1), dst) || !location(e.Arg(5), src)) {
+            Pending("ID3D12GraphicsCommandList::CopyTextureRegion con un recurso no puenteado", 0);
+            return 0;
+        }
+        D3D12_BOX box;
+        const bool has_box = e.Arg(6) != 0;
+        if (has_box) e.ReadMem(e.Arg(6), &box, sizeof(box));
+        l->CopyTextureRegion(dst, static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)),
+                             static_cast<uint32_t>(e.Arg(4)), src, has_box ? &box : nullptr);
+        return 0;
+    };
+    // CopyResource(pDstResource, pSrcResource)
+    m["CopyResource"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        D3D12Resource* dst = HostResource(e.Arg(1));
+        D3D12Resource* src = HostResource(e.Arg(2));
+        if (l && dst && src) l->CopyResource(dst, src);
+        else if (l) Pending("ID3D12GraphicsCommandList::CopyResource con un recurso no puenteado", 0);
+        return 0;
+    };
     m["IASetPrimitiveTopology"] = [L](X64HybridExecutor& e) -> uint64_t {
         if (auto* l = L(e)) l->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(e.Arg(1)));
         return 0;

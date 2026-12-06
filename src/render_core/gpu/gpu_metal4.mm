@@ -64,11 +64,18 @@ namespace {
 
 struct BufferImpl : GpuBuffer {
     id<MTLBuffer> buf;
+    bool placed = false;   // a range of a heap's MTLBuffer: no residency or address range of its own
 };
 
 struct TextureImpl : GpuTexture {
     id<MTLTexture> tex;
     id<MTLTexture> srgb;   // view of `tex` (desc.srgb_view); shares its allocation
+    bool placed = false;   // lives in a placement MTLHeap, which is the resident allocation
+};
+
+struct HeapImpl : GpuHeap {
+    id<MTLBuffer> buf;     // Buffers / SharedBuffers
+    id<MTLHeap> heap;      // Textures (MTLHeapTypePlacement)
 };
 
 struct SamplerImpl : GpuSampler {
@@ -99,6 +106,7 @@ struct Deferred {
     GpuTimeline t = 0;
     BufferImpl* buffer = nullptr;
     TextureImpl* texture = nullptr;
+    HeapImpl* heap = nullptr;
 };
 
 struct BufferRange {
@@ -418,6 +426,7 @@ struct GpuDevice::Impl {
 
     std::vector<std::unique_ptr<BufferImpl>> buffers;
     std::vector<std::unique_ptr<TextureImpl>> textures;
+    std::vector<std::unique_ptr<HeapImpl>> heaps;
     std::deque<Deferred> deferred;
     std::deque<PendingReadback> readbacks;
 
@@ -467,6 +476,7 @@ struct GpuDevice::Impl {
 
     void ReleaseBuffer(BufferImpl* b);
     void ReleaseTexture(TextureImpl* t);
+    void ReleaseHeap(HeapImpl* h);
     void ProcessCompleted();
     void BeginFrame();
 };
@@ -1639,6 +1649,111 @@ void GpuCommandList::CopyBuffer(uint64_t dst, uint64_t src, size_t bytes) {
     [impl_->blit copyFromBuffer:sbuf sourceOffset:soff toBuffer:dbuf destinationOffset:doff size:bytes];
 }
 
+namespace {
+
+// Depth and stencil of a combined format travel separately to and from buffers.
+MTLBlitOption PlaneOption(const GpuTexture* t, bool stencil) {
+    if (!HasStencil(t->desc.format)) return MTLBlitOptionNone;
+    return stencil ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+}
+
+bool RegionFits(const GpuTexture* t, const GpuTextureRegion& r) {
+    const GpuTextureDesc& d = t->desc;
+    if (r.level >= std::max(1u, d.mip_levels) || !r.w || !r.h || !r.d) return false;
+    const uint32_t w = std::max(1u, d.width >> r.level), h = std::max(1u, d.height >> r.level);
+    const bool is3d = d.type == GpuTextureType::Tex3D;
+    const uint32_t depth = is3d ? std::max(1u, d.depth >> r.level) : 1u;
+    const uint32_t slices = d.type == GpuTextureType::Cube ? 6u : d.type == GpuTextureType::Tex2DArray ? std::max(1u, d.depth) : 1u;
+    return r.slice < slices && r.x <= w && r.w <= w - r.x && r.y <= h && r.h <= h - r.y && r.z <= depth &&
+           r.d <= depth - r.z;
+}
+
+} // namespace
+
+void GpuCommandList::CopyBufferToTexture(uint64_t src, uint32_t pitch, uint32_t image_pitch, GpuTexture* dst,
+                                         const GpuTextureRegion& r) {
+    assert(dst);
+    size_t offset = 0;
+    id<MTLBuffer> buf = impl_->dev->Resolve(src, &offset);
+    assert(buf && "CopyBufferToTexture: source is not a GPU allocation of this device");
+    assert(RegionFits(dst, r) && "CopyBufferToTexture: region outside the subresource");
+    if (!buf || !RegionFits(dst, r)) return;
+    const bool is3d = dst->desc.type == GpuTextureType::Tex3D;
+    impl_->EnsureBlit();
+    [impl_->blit copyFromBuffer:buf
+                   sourceOffset:offset
+              sourceBytesPerRow:pitch
+            sourceBytesPerImage:(is3d ? image_pitch : 0)
+                     sourceSize:MTLSizeMake(r.w, r.h, is3d ? r.d : 1)
+                      toTexture:static_cast<TextureImpl*>(dst)->tex
+               destinationSlice:(is3d ? 0 : r.slice)
+               destinationLevel:r.level
+              destinationOrigin:MTLOriginMake(r.x, r.y, is3d ? r.z : 0)
+                        options:PlaneOption(dst, r.stencil)];
+}
+
+void GpuCommandList::CopyTextureToBuffer(GpuTexture* src, const GpuTextureRegion& r, uint64_t dst, uint32_t pitch,
+                                         uint32_t image_pitch) {
+    assert(src);
+    size_t offset = 0;
+    id<MTLBuffer> buf = impl_->dev->Resolve(dst, &offset);
+    assert(buf && "CopyTextureToBuffer: destination is not a GPU allocation of this device");
+    assert(RegionFits(src, r) && "CopyTextureToBuffer: region outside the subresource");
+    if (!buf || !RegionFits(src, r)) return;
+    const bool is3d = src->desc.type == GpuTextureType::Tex3D;
+    const uint32_t rows = IsBlockCompressed(src->desc.format) ? (r.h + 3) / 4 : r.h;
+    impl_->EnsureBlit();
+    [impl_->blit copyFromTexture:static_cast<TextureImpl*>(src)->tex
+                     sourceSlice:(is3d ? 0 : r.slice)
+                     sourceLevel:r.level
+                    sourceOrigin:MTLOriginMake(r.x, r.y, is3d ? r.z : 0)
+                      sourceSize:MTLSizeMake(r.w, r.h, is3d ? r.d : 1)
+                        toBuffer:buf
+               destinationOffset:offset
+          destinationBytesPerRow:pitch
+        destinationBytesPerImage:(is3d ? image_pitch : static_cast<NSUInteger>(pitch) * rows)
+                         options:PlaneOption(src, r.stencil)];
+}
+
+void GpuCommandList::CopyTextureToTexture(GpuTexture* src, const GpuTextureRegion& r, GpuTexture* dst,
+                                          uint32_t dst_level, uint32_t dst_slice, uint32_t dst_x, uint32_t dst_y,
+                                          uint32_t dst_z) {
+    assert(src && dst);
+    auto* s = static_cast<TextureImpl*>(src);
+    auto* d = static_cast<TextureImpl*>(dst);
+    id<MTLTexture> from = s->tex, to = d->tex;
+    if (from.pixelFormat != to.pixelFormat) {   // sRGB / linear pair through the view that matches
+        if (s->srgb && s->srgb.pixelFormat == to.pixelFormat) from = s->srgb;
+        else if (d->srgb && d->srgb.pixelFormat == from.pixelFormat) to = d->srgb;
+    }
+    GpuTextureRegion dr = r;
+    dr.level = dst_level;
+    dr.slice = dst_slice;
+    dr.x = dst_x;
+    dr.y = dst_y;
+    dr.z = dst_z;
+    const bool fits = RegionFits(src, r) && RegionFits(dst, dr) && from.pixelFormat == to.pixelFormat;
+    assert(fits && "CopyTextureToTexture: region outside a subresource or formats differ");
+    if (!fits) return;
+    const bool src3d = src->desc.type == GpuTextureType::Tex3D, dst3d = dst->desc.type == GpuTextureType::Tex3D;
+    impl_->EnsureBlit();
+    [impl_->blit copyFromTexture:from
+                     sourceSlice:(src3d ? 0 : r.slice)
+                     sourceLevel:r.level
+                    sourceOrigin:MTLOriginMake(r.x, r.y, src3d ? r.z : 0)
+                      sourceSize:MTLSizeMake(r.w, r.h, src3d ? r.d : 1)
+                       toTexture:to
+                destinationSlice:(dst3d ? 0 : dst_slice)
+                destinationLevel:dst_level
+               destinationOrigin:MTLOriginMake(dst_x, dst_y, dst3d ? dst_z : 0)];
+}
+
+void GpuCommandList::CopyTexture(GpuTexture* src, GpuTexture* dst) {
+    assert(src && dst);
+    impl_->EnsureBlit();
+    [impl_->blit copyFromTexture:static_cast<TextureImpl*>(src)->tex toTexture:static_cast<TextureImpl*>(dst)->tex];
+}
+
 void GpuCommandList::ReadbackTexture(GpuTexture* tex, void* dst, size_t dst_pitch, uint32_t level,
                                      uint32_t slice) {
     assert(tex && dst);
@@ -1694,18 +1809,31 @@ GpuRingBuffer& GpuCommandList::Ring() { return *impl_->dev->ring; }
 // ================================================================================================
 
 void GpuDevice::Impl::ReleaseBuffer(BufferImpl* b) {
-    RemoveResident(b->buf);
-    RemoveRange(b->buf);
+    if (!b->placed) {
+        RemoveResident(b->buf);
+        RemoveRange(b->buf);
+    }
     buffers.erase(std::remove_if(buffers.begin(), buffers.end(),
                                  [b](const std::unique_ptr<BufferImpl>& p) { return p.get() == b; }),
                   buffers.end());
 }
 
 void GpuDevice::Impl::ReleaseTexture(TextureImpl* t) {
-    RemoveResident(t->tex);
+    if (!t->placed) RemoveResident(t->tex);
     textures.erase(std::remove_if(textures.begin(), textures.end(),
                                   [t](const std::unique_ptr<TextureImpl>& p) { return p.get() == t; }),
                    textures.end());
+}
+
+void GpuDevice::Impl::ReleaseHeap(HeapImpl* h) {
+    if (h->buf) {
+        RemoveResident(h->buf);
+        RemoveRange(h->buf);
+    }
+    if (h->heap) RemoveResident(h->heap);
+    heaps.erase(std::remove_if(heaps.begin(), heaps.end(),
+                               [h](const std::unique_ptr<HeapImpl>& p) { return p.get() == h; }),
+                heaps.end());
 }
 
 void GpuDevice::Impl::ProcessCompleted() {
@@ -1724,6 +1852,7 @@ void GpuDevice::Impl::ProcessCompleted() {
         deferred.pop_front();
         if (d.buffer) ReleaseBuffer(d.buffer);
         if (d.texture) ReleaseTexture(d.texture);
+        if (d.heap) ReleaseHeap(d.heap);
     }
     ring->impl_->Recycle();
     if (residency_dirty) {
@@ -1900,71 +2029,193 @@ GpuBuffer* GpuDevice::CreateBufferNoCopy(void* host, size_t bytes) {
     return I.buffers.back().get();
 }
 
+namespace {
+
+// Metal descriptor of a GpuTextureDesc (private, untracked). nil when Metal has no equivalent.
+// `srgb_format` receives the sRGB view format when d.srgb_view (Invalid otherwise).
+MTLTextureDescriptor* MakeTextureDescriptor(const GpuTextureDesc& d, MTLPixelFormat* srgb_format) {
+    *srgb_format = MTLPixelFormatInvalid;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+    switch (d.type) {
+        case GpuTextureType::Tex2D:
+            td.textureType = d.sample_count > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+            break;
+        case GpuTextureType::Tex2DArray:
+            td.textureType = MTLTextureType2DArray;
+            td.arrayLength = std::max(1u, d.depth);
+            break;
+        case GpuTextureType::Cube:
+            if (d.width != d.height) {
+                std::fprintf(stderr, "[gpu] CreateTexture: cube faces must be square (%ux%u)\n", d.width, d.height);
+                return nil;
+            }
+            td.textureType = MTLTextureTypeCube;
+            break;
+        case GpuTextureType::Tex3D:
+            td.textureType = MTLTextureType3D;
+            td.depth = std::max(1u, d.depth);
+            break;
+    }
+    if (d.sample_count > 1 && (d.type != GpuTextureType::Tex2D || d.mip_levels > 1)) {
+        std::fprintf(stderr, "[gpu] CreateTexture: multisampled textures are single 2D levels\n");
+        return nil;
+    }
+    td.pixelFormat = ToMtlFormat(d.format);
+    if (td.pixelFormat == MTLPixelFormatInvalid) return nil;
+    td.width = std::max(1u, d.width);
+    td.height = std::max(1u, d.height);
+    td.mipmapLevelCount = std::max(1u, d.mip_levels);
+    td.sampleCount = std::max<uint8_t>(1, d.sample_count);
+    MTLTextureUsage usage = 0;
+    if (d.usage & kUsageSampled) usage |= MTLTextureUsageShaderRead;
+    if (d.usage & kUsageRenderTarget) usage |= MTLTextureUsageRenderTarget;
+    if (d.usage & kUsageStorage) usage |= MTLTextureUsageShaderWrite;
+    td.usage = usage ? usage : MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModePrivate;
+    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    if (d.srgb_view) {
+        *srgb_format = SrgbVariant(d.format);
+        if (*srgb_format == MTLPixelFormatInvalid) {
+            std::fprintf(stderr, "[gpu] CreateTexture: srgb_view on a format without an sRGB variant\n");
+            return nil;
+        }
+        if (*srgb_format != td.pixelFormat) td.usage |= MTLTextureUsagePixelFormatView;
+    }
+    return td;
+}
+
+// Fills the public fields of `t` (whose `tex` is set) and its sRGB view. false if the view fails.
+bool FinishTexture(TextureImpl* t, const GpuTextureDesc& d, MTLPixelFormat srgb_format) {
+    t->resource_id = t->tex.gpuResourceID._impl;
+    if (d.srgb_view) {
+        if (srgb_format == t->tex.pixelFormat) {
+            t->srgb_resource_id = t->resource_id;
+        } else {
+            t->srgb = [t->tex newTextureViewWithPixelFormat:srgb_format];
+            if (!t->srgb) return false;
+            t->srgb_resource_id = t->srgb.gpuResourceID._impl;
+        }
+    }
+    t->desc = d;
+    return true;
+}
+
+} // namespace
+
 GpuTexture* GpuDevice::CreateTexture(const GpuTextureDesc& d) {
     Impl& I = *impl_;
     @autoreleasepool {
-        MTLTextureDescriptor* td = [MTLTextureDescriptor new];
-        switch (d.type) {
-            case GpuTextureType::Tex2D:
-                td.textureType = d.sample_count > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
-                break;
-            case GpuTextureType::Tex2DArray:
-                td.textureType = MTLTextureType2DArray;
-                td.arrayLength = std::max(1u, d.depth);
-                break;
-            case GpuTextureType::Cube:
-                if (d.width != d.height) {
-                    std::fprintf(stderr, "[gpu] CreateTexture: cube faces must be square (%ux%u)\n", d.width, d.height);
-                    return nullptr;
-                }
-                td.textureType = MTLTextureTypeCube;
-                break;
-            case GpuTextureType::Tex3D:
-                td.textureType = MTLTextureType3D;
-                td.depth = std::max(1u, d.depth);
-                break;
-        }
-        td.pixelFormat = ToMtlFormat(d.format);
-        if (td.pixelFormat == MTLPixelFormatInvalid) return nullptr;
-        td.width = std::max(1u, d.width);
-        td.height = std::max(1u, d.height);
-        td.mipmapLevelCount = std::max(1u, d.mip_levels);
-        td.sampleCount = std::max<uint8_t>(1, d.sample_count);
-        MTLTextureUsage usage = 0;
-        if (d.usage & kUsageSampled) usage |= MTLTextureUsageShaderRead;
-        if (d.usage & kUsageRenderTarget) usage |= MTLTextureUsageRenderTarget;
-        if (d.usage & kUsageStorage) usage |= MTLTextureUsageShaderWrite;
-        td.usage = usage ? usage : MTLTextureUsageShaderRead;
-        td.storageMode = MTLStorageModePrivate;
-        td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        MTLPixelFormat srgb_format = MTLPixelFormatInvalid;
-        if (d.srgb_view) {
-            srgb_format = SrgbVariant(d.format);
-            if (srgb_format == MTLPixelFormatInvalid) {
-                std::fprintf(stderr, "[gpu] CreateTexture: srgb_view on a format without an sRGB variant\n");
-                return nullptr;
-            }
-            if (srgb_format != td.pixelFormat) td.usage |= MTLTextureUsagePixelFormatView;
-        }
-
+        MTLPixelFormat srgb_format;
+        MTLTextureDescriptor* td = MakeTextureDescriptor(d, &srgb_format);
+        if (!td) return nullptr;
         auto t = std::make_unique<TextureImpl>();
         t->tex = [I.device newTextureWithDescriptor:td];
-        if (!t->tex) return nullptr;
-        t->resource_id = t->tex.gpuResourceID._impl;
-        if (d.srgb_view) {
-            if (srgb_format == td.pixelFormat) {
-                t->srgb_resource_id = t->resource_id;
-            } else {
-                t->srgb = [t->tex newTextureViewWithPixelFormat:srgb_format];
-                if (!t->srgb) return nullptr;
-                t->srgb_resource_id = t->srgb.gpuResourceID._impl;
-            }
-        }
-        t->desc = d;
+        if (!t->tex || !FinishTexture(t.get(), d, srgb_format)) return nullptr;
         I.AddResident(t->tex);
         I.textures.push_back(std::move(t));
         return I.textures.back().get();
     }
+}
+
+GpuHeap* GpuDevice::CreateHeap(GpuHeapKind kind, size_t bytes) {
+    Impl& I = *impl_;
+    if (!bytes) return nullptr;
+    auto h = std::make_unique<HeapImpl>();
+    h->kind = kind;
+    if (kind == GpuHeapKind::Textures) {
+        MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypePlacement;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        hd.size = bytes;
+        h->heap = [I.device newHeapWithDescriptor:hd];
+        if (!h->heap) return nullptr;
+        h->heap.label = @"macky.gpu.heap.textures";
+        h->size = bytes;
+        I.AddResident(h->heap);
+    } else {
+        const bool shared = kind == GpuHeapKind::SharedBuffers;
+        h->buf = [I.device newBufferWithLength:AlignUp(bytes, 16)
+                                       options:(shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate) |
+                                               MTLResourceHazardTrackingModeUntracked];
+        if (!h->buf) return nullptr;
+        h->buf.label = shared ? @"macky.gpu.heap.shared" : @"macky.gpu.heap.buffers";
+        h->size = bytes;
+        h->gpu_address = h->buf.gpuAddress;
+        h->cpu = shared ? h->buf.contents : nullptr;
+        I.AddResident(h->buf);
+        I.AddRange(h->buf);
+    }
+    I.heaps.push_back(std::move(h));
+    return I.heaps.back().get();
+}
+
+GpuHeap* GpuDevice::CreateHeapNoCopy(void* host, size_t bytes) {
+    Impl& I = *impl_;
+    const size_t page = HostPageSize();
+    if (!host || !bytes || reinterpret_cast<uintptr_t>(host) % page || bytes % page) return nullptr;
+    auto h = std::make_unique<HeapImpl>();
+    h->kind = GpuHeapKind::SharedBuffers;
+    h->buf = [I.device newBufferWithBytesNoCopy:host
+                                         length:bytes
+                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                    deallocator:nil];   // the caller owns the memory
+    if (!h->buf) return nullptr;
+    h->buf.label = @"macky.gpu.heap.nocopy";
+    h->size = bytes;
+    h->gpu_address = h->buf.gpuAddress;
+    h->cpu = h->buf.contents;
+    I.AddResident(h->buf);
+    I.AddRange(h->buf);
+    I.heaps.push_back(std::move(h));
+    return I.heaps.back().get();
+}
+
+GpuBuffer* GpuDevice::CreatePlacedBuffer(GpuHeap* heap, size_t offset, size_t bytes) {
+    Impl& I = *impl_;
+    auto* h = static_cast<HeapImpl*>(heap);
+    if (!h || !h->buf || !bytes || offset > h->size || bytes > h->size - offset) return nullptr;
+    auto b = std::make_unique<BufferImpl>();
+    b->buf = h->buf;
+    b->placed = true;
+    b->gpu_address = h->gpu_address + offset;
+    b->cpu = h->cpu ? static_cast<uint8_t*>(h->cpu) + offset : nullptr;
+    b->size = bytes;
+    I.buffers.push_back(std::move(b));
+    return I.buffers.back().get();
+}
+
+GpuTexture* GpuDevice::CreatePlacedTexture(GpuHeap* heap, size_t offset, const GpuTextureDesc& d) {
+    Impl& I = *impl_;
+    auto* h = static_cast<HeapImpl*>(heap);
+    if (!h || !h->heap) return nullptr;
+    @autoreleasepool {
+        MTLPixelFormat srgb_format;
+        MTLTextureDescriptor* td = MakeTextureDescriptor(d, &srgb_format);
+        if (!td) return nullptr;
+        const MTLSizeAndAlign sa = [I.device heapTextureSizeAndAlignWithDescriptor:td];
+        if (!sa.align || offset % sa.align || offset > h->size || sa.size > h->size - offset) return nullptr;
+        auto t = std::make_unique<TextureImpl>();
+        t->tex = [h->heap newTextureWithDescriptor:td offset:offset];
+        if (!t->tex || !FinishTexture(t.get(), d, srgb_format)) return nullptr;
+        t->placed = true;
+        I.textures.push_back(std::move(t));
+        return I.textures.back().get();
+    }
+}
+
+GpuSizeAndAlign GpuDevice::TextureSizeAndAlign(const GpuTextureDesc& d) const {
+    @autoreleasepool {
+        MTLPixelFormat srgb_format;
+        MTLTextureDescriptor* td = MakeTextureDescriptor(d, &srgb_format);
+        if (!td) return {};
+        const MTLSizeAndAlign sa = [impl_->device heapTextureSizeAndAlignWithDescriptor:td];
+        return {sa.size, sa.align};
+    }
+}
+
+bool GpuDevice::SupportsSampleCount(uint32_t count) const {
+    return count >= 1 && [impl_->device supportsTextureSampleCount:count];
 }
 
 GpuSampler* GpuDevice::GetSampler(const GpuSamplerDesc& d) {
@@ -2046,6 +2297,14 @@ void GpuDevice::Destroy(GpuTexture* texture) {
     Deferred d;
     d.t = impl_->submitted + 1;
     d.texture = static_cast<TextureImpl*>(texture);
+    impl_->deferred.push_back(d);
+}
+
+void GpuDevice::Destroy(GpuHeap* heap) {
+    if (!heap) return;
+    Deferred d;
+    d.t = impl_->submitted + 1;
+    d.heap = static_cast<HeapImpl*>(heap);
     impl_->deferred.push_back(d);
 }
 

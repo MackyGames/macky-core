@@ -67,6 +67,41 @@ struct GpuAllocation {
     uint64_t gpu_address = 0;
 };
 
+// Memory that placed resources share (D3D12 heaps). A buffer heap is one MTLBuffer: a placed
+// buffer is a range of it (gpu_address = heap gpu_address + offset), so buffers at overlapping
+// offsets alias exactly, GPU addresses included. A texture heap is an MTLHeap of type Placement:
+// textures land at the offset given (aligned to TextureSizeAndAlign) and alias whatever else
+// covers those bytes. The heap is resident as a whole; its placed resources are not added again.
+enum class GpuHeapKind : uint8_t {
+    Buffers = 0,   // private MTLBuffer (D3D12 DEFAULT heaps that hold buffers)
+    SharedBuffers, // CPU-visible MTLBuffer (UPLOAD / READBACK heaps)
+    Textures,      // private MTLHeap, MTLHeapTypePlacement
+};
+
+struct GpuHeap {
+    GpuHeapKind kind = GpuHeapKind::Buffers;
+    size_t size = 0;
+    uint64_t gpu_address = 0;   // buffer heaps
+    void* cpu = nullptr;        // SharedBuffers heaps
+};
+
+struct GpuSizeAndAlign {
+    uint64_t size = 0;
+    uint64_t align = 0;
+};
+
+// One region of a texture subresource for copies. `slice` is the array layer (0 for Tex3D, whose
+// depth range is z..z+d); `stencil` picks the stencil plane of a depth-stencil format (otherwise
+// the depth or colour data). Sizes are in texels; for block-compressed formats they may stop at the
+// mip edge instead of a block boundary.
+struct GpuTextureRegion {
+    uint32_t level = 0;
+    uint32_t slice = 0;
+    uint32_t x = 0, y = 0, z = 0;
+    uint32_t w = 1, h = 1, d = 1;
+    bool stencil = false;
+};
+
 // ---- Render pass ----------------------------------------------------------------------------
 struct GpuRenderPassDesc {
     struct Color {
@@ -259,6 +294,21 @@ public:
     // Fills mips 1..N-1 from mip 0 (color-filterable formats; not BC).
     void GenerateMipmaps(GpuTexture* tex);
     void CopyBuffer(uint64_t dst, uint64_t src, size_t bytes);
+    // Region copies between buffers (GPU addresses of this device) and textures, in the order they
+    // are recorded relative to the render passes around them (each transfer encoder opens with a
+    // queue barrier). `pitch` is the bytes of one row of texels (of 4x4 blocks for BC) and
+    // `image_pitch` of one depth slice (Tex3D; ignored otherwise). Commands of one transfer encoder
+    // may overlap: a copy that reads what an earlier one wrote needs Barrier(kStageBlit, kStageBlit).
+    void CopyBufferToTexture(uint64_t src, uint32_t pitch, uint32_t image_pitch, GpuTexture* dst,
+                             const GpuTextureRegion& region);
+    void CopyTextureToBuffer(GpuTexture* src, const GpuTextureRegion& region, uint64_t dst, uint32_t pitch,
+                             uint32_t image_pitch);
+    // `src_region` of `src` into `dst` at (dst_level, dst_slice, dst_x, dst_y, dst_z). Same pixel
+    // format, or the sRGB / linear pair of a texture with srgb_view (its view is used).
+    void CopyTextureToTexture(GpuTexture* src, const GpuTextureRegion& src_region, GpuTexture* dst,
+                              uint32_t dst_level, uint32_t dst_slice, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z);
+    // Every level and slice; same type, size, sample count and format.
+    void CopyTexture(GpuTexture* src, GpuTexture* dst);
     // Copies `level` / `slice` into `dst` (rows of dst_pitch bytes) once the GPU passes
     // the timeline of the Submit that carries this list. `dst` must stay valid until
     // Wait() on that timeline (or a later BeginFrame) returns. Uncompressed formats only.
@@ -295,12 +345,25 @@ public:
     GpuBuffer* CreateBufferNoCopy(void* host, size_t bytes);
     static size_t HostPageSize();
     GpuTexture* CreateTexture(const GpuTextureDesc& desc);
+    // Placed resources (see GpuHeap). nullptr when Metal refuses (offset not aligned, range past the
+    // heap, wrong heap kind). `bytes` of a buffer heap is rounded up to 16. A placed buffer has the
+    // heap's storage (cpu != nullptr in SharedBuffers heaps) and needs no residency of its own.
+    GpuHeap* CreateHeap(GpuHeapKind kind, size_t bytes);
+    // SharedBuffers heap over caller memory, like CreateBufferNoCopy (same rules and lifetime).
+    GpuHeap* CreateHeapNoCopy(void* host, size_t bytes);
+    GpuBuffer* CreatePlacedBuffer(GpuHeap* heap, size_t offset, size_t bytes);
+    GpuTexture* CreatePlacedTexture(GpuHeap* heap, size_t offset, const GpuTextureDesc& desc);
+    // Size and alignment a texture needs inside a Textures heap ({0, 0} if Metal cannot create it).
+    GpuSizeAndAlign TextureSizeAndAlign(const GpuTextureDesc& desc) const;
+    bool SupportsSampleCount(uint32_t count) const;
     GpuSampler* GetSampler(const GpuSamplerDesc& desc);
     GpuDepthStencilState* GetDepthStencil(const GpuDepthStencilDesc& desc);
     // Deferred: released (and removed from the residency set) once the GPU passes the
     // next Submit. Safe to call while the resource is still in flight.
     void Destroy(GpuBuffer* buffer);
     void Destroy(GpuTexture* texture);
+    // Deferred like the others. Placed resources go first (they reference the heap's memory).
+    void Destroy(GpuHeap* heap);
 
     GpuCompiler& Compiler();
 
