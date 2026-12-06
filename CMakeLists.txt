@@ -604,6 +604,15 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
     # ---- end d3d12-msc ----
 
+    # ---- d3d12-compute: compute, ExecuteIndirect, StartInstance (batch 4) ----
+    add_executable(test_d3d12_compute tests/test_d3d12_compute.cpp)
+    target_link_libraries(test_d3d12_compute PRIVATE macky_core)
+    target_compile_options(test_d3d12_compute PRIVATE -UNDEBUG)
+    target_compile_definitions(test_d3d12_compute PRIVATE
+        MACKY_D3D12_COMPUTE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_compute")
+    add_test(NAME d3d12_compute COMMAND test_d3d12_compute)
+    # ---- end d3d12-compute ----
+
     add_executable(test_steam_bridge
         tests/test_steam_bridge.cpp
     )

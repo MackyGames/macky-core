@@ -1978,7 +1978,12 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
     if (!reason.empty()) {
         pso = d->dev->CreateUnusablePipelineState(compute, type, reason);
     } else if (compute) {
-        pso = d->dev->CreateUnusablePipelineState(true, type, kDropComputeNotImplemented);
+        // MSC compute kernel + [numthreads] from its reflection (D3D12Device::CreatePipelineStateFromMetallib).
+        D3D12MetallibPipelineDesc md;
+        md.cs = &t[0];
+        md.state = key.state;
+        md.root_signature = rs ? &rs->root_sig : nullptr;
+        pso = d->dev->CreatePipelineStateFromMetallib(md);
     } else {
         D3D12MetallibPipelineDesc md;
         md.vs = t[0].ok ? &t[0] : nullptr;
@@ -2367,9 +2372,41 @@ Impl Bridge::ListImpl() {
                                     static_cast<uint32_t>(e.Arg(5)));
         return 0;
     };
-    m["Dispatch"] = [L](X64HybridExecutor& e) -> uint64_t {   // dropped and counted (no compute yet)
+    m["Dispatch"] = [L](X64HybridExecutor& e) -> uint64_t {
         if (auto* l = L(e))
             l->Dispatch(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    // ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
+    // pCountBuffer, CountBufferOffset). The signature's argument descs were validated at creation
+    // (one draw / dispatch, last); anything before it (constants, views, VB/IB) is reported to the
+    // list, which drops such calls (D3D12IndirectSignature::other_arguments).
+    m["ExecuteIndirect"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        Obj* cs = Get(e.Arg(1), Kind::CommandSignature);
+        if (!l || !cs || cs->desc_bytes.size() < 8 || cs->arg_descs.empty()) return 0;
+        D3D12IndirectSignature sig;
+        uint32_t n = 0;
+        std::memcpy(&sig.stride, cs->desc_bytes.data(), 4);
+        std::memcpy(&n, cs->desc_bytes.data() + 4, 4);
+        if (!n || cs->arg_descs.size() < 16ull * n) return 0;
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t t = 0, num32 = 0;
+            std::memcpy(&t, &cs->arg_descs[16 * i], 4);
+            std::memcpy(&num32, &cs->arg_descs[16 * i + 12], 4);
+            switch (t) {
+                case 0: sig.kind = D3D12IndirectSignature::kDraw; break;
+                case 1: sig.kind = D3D12IndirectSignature::kDrawIndexed; break;
+                case 2: sig.kind = D3D12IndirectSignature::kDispatch; break;
+                case 3: case 4: offset += 16; sig.other_arguments = true; break;   // VBV {address, size, stride} / IBV
+                case 5: offset += 4 * num32; sig.other_arguments = true; break;    // root constants
+                default: offset += 8; sig.other_arguments = true; break;           // root CBV / SRV / UAV address
+            }
+        }
+        sig.arg_offset = offset;
+        l->ExecuteIndirect(sig, static_cast<uint32_t>(e.Arg(2)), HostResource(e.Arg(3)), e.Arg(4),
+                           e.Arg(5) ? HostResource(e.Arg(5)) : nullptr, e.Arg(6));
         return 0;
     };
     // CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes)

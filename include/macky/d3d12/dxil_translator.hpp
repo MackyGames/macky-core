@@ -46,6 +46,7 @@ struct DxilTranslation {
     uint64_t hash = 0;              // cache key: DXIL + stage + root signature + converter identity
     uint64_t dxil_hash = 0;         // FNV-1a of the DXIL bytes alone (content hash, list files)
     std::vector<DxilVertexInput> vertex_inputs;   // vertex stage only
+    uint32_t threadgroup_size[3] = {0, 0, 0};     // compute stage only: [numthreads] (reflection)
 };
 
 class DxilTranslator {

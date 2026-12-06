@@ -184,7 +184,7 @@ constexpr int GetCPUDescriptorHandleForHeapStart = 9;
 constexpr int Map = 8, ResourceGetDesc = 10, GetGPUVirtualAddress = 11;
 // ID3D12GraphicsCommandList
 constexpr int GetType = 8, Close = 9, Reset = 10, DrawInstanced = 12, Dispatch = 14, CopyBufferRegion = 15, ResourceBarrier = 26,
-              OMSetRenderTargets = 46, ClearDepthStencilView = 47, ClearRenderTargetView = 48;
+              ExecuteIndirect = 59, OMSetRenderTargets = 46, ClearDepthStencilView = 47, ClearRenderTargetView = 48;
 // IDXGISwapChain3
 constexpr int Present = 8, GetBuffer = 9, ResizeBuffers = 13, GetDesc1 = 18, GetCurrentBackBufferIndex = 36;
 // ID3DBlob
@@ -567,7 +567,7 @@ void TestBridge() {
     g.Com(list, slot::DrawInstanced, {3, 1, 0, 0});
     g.Com(list, slot::Dispatch, {1, 1, 1});
     assert(g.Hr(list, slot::Close) == S_OK);
-    // Compute PSOs are created too (no compute in the gpu core yet: unusable).
+    // Compute PSOs are created too (this DXIL is fake: unusable).
     uint8_t cso[56] = {};
     std::memcpy(cso, &root_sig, 8);
     std::memcpy(cso + 8, &fake_dxil, 8);
@@ -1168,6 +1168,11 @@ void TestAomCreateDevice() {
     std::memcpy(buf_desc + 44, &row_major, 4);
     const uint64_t buffer = g.Create(dev, slot::CreateCommittedResource1,
                                      {g.Put(default_heap, 20), 0, g.Put(buf_desc, 56), 0, 0, 0}, IID_ID3D12Resource);
+    // ExecuteIndirect(signature, MaxCommandCount, args, offset, count, offset) reaches the list (batch 4):
+    // without a PSO it is dropped and counted, not a pending call.
+    assert(g.Hr(list1, slot::Reset, {alloc, 0}) == S_OK);
+    g.Com(list1, slot::ExecuteIndirect, {dispatch_sig, 4, buffer, 0, buffer, 64});
+    assert(g.Hr(list1, slot::Close) == S_OK);
 
     if (!br.PendingCalls().empty()) {
         for (const auto& kv : br.PendingCalls()) std::fprintf(stderr, "pendiente: %s\n", kv.first.c_str());

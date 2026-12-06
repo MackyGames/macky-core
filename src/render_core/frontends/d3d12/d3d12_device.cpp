@@ -447,6 +447,7 @@ void D3D12GraphicsCommandList::ResetState() {
     compute_ = RootBindings{};
     heaps_[0] = heaps_[1] = nullptr;
     heaps_dirty_ = false;
+    compute_heaps_dirty_ = true;
     converter_model_bound_ = false;
     barrier_batches_ = folded_barriers_ = render_passes_ = skipped_draws_ = argument_uploads_ = 0;
 }
@@ -800,6 +801,7 @@ void D3D12GraphicsCommandList::SetDescriptorHeaps(uint32_t count, D3D12Descripto
     heaps_[0] = next[0];
     heaps_[1] = next[1];
     heaps_dirty_ = true;
+    compute_heaps_dirty_ = true;
 }
 
 void D3D12GraphicsCommandList::SetRootSignature(RootBindings& b, const D3D12RootSignature* sig) {
@@ -934,7 +936,7 @@ void D3D12GraphicsCommandList::IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* v
     ib_ = view ? *view : D3D12_INDEX_BUFFER_VIEW{};
 }
 
-bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
+bool D3D12GraphicsCommandList::PrepareDraw() {
     auto skip = [&](const char* why) { return Drop(why); };
     if (!pso_) return skip("no pipeline state");
     if (pso_->IsCompute()) return skip("compute pipeline state bound at a draw");
@@ -946,7 +948,6 @@ bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
     // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
     // the hardware rasterizes nothing.
     if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
-    if (start_instance != 0) return skip("StartInstanceLocation != 0 (not in gpu::GpuCommandList yet)");
     GpuPrimitive prim;
     if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
     GpuPipeline* p = pso_->Pipeline(prim);
@@ -1009,7 +1010,7 @@ void D3D12GraphicsCommandList::BindConverterArguments() {
 }
 
 void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start,
-                                              int32_t base_vertex, bool index32) {
+                                              int32_t base_vertex, bool index32, uint32_t start_instance) {
     // IRRuntimeDrawParams at kIRArgumentBufferDrawArgumentsBindPoint (4) and the index type at
     // kIRArgumentBufferUniformsBindPoint (5), what IRRuntimeDrawPrimitives / DrawIndexedPrimitives
     // set before each draw (metal_irconverter_runtime.h). Shaders reading SV_VertexID /
@@ -1019,7 +1020,14 @@ void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint
     dp[0] = count;
     dp[1] = instances;
     dp[2] = start;
-    if (indexed) std::memcpy(&dp[3], &base_vertex, 4);   // drawIndexed.baseVertexLocation; start instance 0
+    // IRRuntimeDrawArgument {count, instances, start vertex, start instance} or
+    // IRRuntimeDrawIndexedArgument {count, instances, start index, base vertex, start instance}.
+    if (indexed) {
+        std::memcpy(&dp[3], &base_vertex, 4);
+        dp[4] = start_instance;
+    } else {
+        dp[3] = start_instance;
+    }
     std::memcpy(a.cpu, dp, sizeof(dp));
     const uint16_t index_type = indexed ? (index32 ? 2 : 1) : 0;   // IRMetalIndexToIRIndex; kIRNonIndexedDraw
     std::memcpy(static_cast<uint8_t*>(a.cpu) + 32, &index_type, 2);
@@ -1030,9 +1038,10 @@ void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint
 void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex,
                                              uint32_t start_instance) {
     if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
-    if (!PrepareDraw(start_instance)) return;
-    if (pso_->FromMetallib()) BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false);
-    list_->Draw(start_vertex, vertex_count, instance_count);
+    if (!PrepareDraw()) return;
+    if (pso_->FromMetallib())
+        BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
+    list_->Draw(start_vertex, vertex_count, instance_count, start_instance);
 }
 
 void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count,
@@ -1048,23 +1057,123 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
         Drop("DrawIndexedInstanced: index format must be R16_UINT or R32_UINT");
         return;
     }
-    if (!PrepareDraw(start_instance)) return;
-    if (pso_->FromMetallib()) BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32);
+    if (!PrepareDraw()) return;
+    if (pso_->FromMetallib())
+        BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
     const uint64_t addr = ib_.BufferLocation + uint64_t(start_index) * (index32 ? 4u : 2u);
-    list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count);
+    list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count, start_instance);
+}
+
+bool D3D12GraphicsCommandList::PrepareDispatch() {
+    if (!pso_) return Drop("Dispatch without a pipeline state");
+    if (!pso_->IsCompute()) return Drop("Dispatch with a graphics pipeline state bound");
+    if (!pso_->Usable()) return Drop(pso_->UnusableReason());
+    GpuComputePipeline* p = pso_->ComputePipeline();
+    if (!p) return Drop("compute pipeline state without a gpu pipeline");
+    const bool converted = pso_->FromMetallib();
+    if (converted && !compute_.sig) return Drop(kDropNoComputeRootSignature);
+    if (converted && pso_->RootLayoutHash() && pso_->RootLayoutHash() != compute_.sig->LayoutHash())
+        return Drop(kDropComputeRootSignatureMismatch);
+    // Pending barriers first (UAV and transitions batch into encoder barriers, FlushBarriers); a
+    // dispatch is never inside a render pass: the compute encoder opens behind a queue barrier.
+    FlushBarriers();
+    EndPass();
+    list_->SetComputePipeline(p);
+    if (converted) BindComputeArguments();
+    return true;
+}
+
+void D3D12GraphicsCommandList::BindComputeArguments() {
+    // Same model as BindConverterArguments, on the compute stage's own table: the heaps at
+    // kIRDescriptorHeapBindPoint / kIRSamplerHeapBindPoint, the top-level argument buffer at
+    // kIRArgumentBufferBindPoint (MSC binds these three for compute too, manual 4.0 p. 8).
+    if (compute_heaps_dirty_) {
+        for (uint32_t i = 0; i < 2; ++i)
+            if (heaps_[i])
+                list_->SetBuffer(kStageCompute, kMscHeapBindPoint[i], heaps_[i]->GetGPUDescriptorHandleForHeapStart().ptr);
+        compute_heaps_dirty_ = false;
+    }
+    if (compute_.dirty) {
+        // A fresh copy per change: dispatches already recorded keep theirs (D3D12 versioning).
+        const uint32_t bytes = std::max<uint32_t>(8u, compute_.sig->Layout().size);
+        GpuAllocation a = list_->Ring().Allocate(bytes, 16);
+        std::memcpy(a.cpu, compute_.args, bytes);
+        list_->SetBuffer(kStageCompute, kMscArgumentBufferBindPoint, a.gpu_address);
+        compute_.dirty = false;
+        ++argument_uploads_;
+    }
 }
 
 void D3D12GraphicsCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!Recording("Dispatch") || !x || !y || !z) return;
-    if (!pso_) {
-        Drop("Dispatch without a pipeline state");
+    if (!PrepareDispatch()) return;
+    list_->Dispatch(x, y, z);
+}
+
+void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig, uint32_t max_count,
+                                               D3D12Resource* args, uint64_t args_offset, D3D12Resource* count,
+                                               uint64_t count_offset) {
+    if (!Recording("ExecuteIndirect") || max_count == 0) return;
+    const uint32_t bytes = D3D12IndirectSignature::ArgumentBytes(sig.kind);
+    const GpuBuffer* ab = args ? args->Buffer() : nullptr;
+    if (!ab || (args_offset & 3) || sig.stride < sig.arg_offset + bytes || (sig.stride & 3) || (sig.arg_offset & 3) ||
+        args_offset + uint64_t(max_count - 1) * sig.stride + sig.arg_offset + bytes > ab->size) {
+        Log("ExecuteIndirect: argument buffer missing, misaligned or too small: ignored");
         return;
     }
-    if (!pso_->IsCompute()) {
-        Drop("Dispatch with a graphics pipeline state bound");
+    const GpuBuffer* cb = count ? count->Buffer() : nullptr;
+    if (count && (!cb || (count_offset & 3) || count_offset + 4 > cb->size)) {
+        Log("ExecuteIndirect: count buffer missing, misaligned or too small: ignored");
         return;
     }
-    Drop(pso_->Usable() ? std::string(kDropComputeNotImplemented) : pso_->UnusableReason());
+    if (sig.other_arguments) {
+        Drop(kDropIndirectRootChanges);
+        return;
+    }
+    const bool dispatch = sig.kind == D3D12IndirectSignature::kDispatch;
+    const bool indexed = sig.kind == D3D12IndirectSignature::kDrawIndexed;
+    const bool index32 = ib_.Format == dxgi::DXGI_FORMAT_R32_UINT;
+    if (indexed && (!ib_.BufferLocation || (!index32 && ib_.Format != dxgi::DXGI_FORMAT_R16_UINT))) {
+        Drop("ExecuteIndirect DrawIndexed without an R16_UINT / R32_UINT index buffer");
+        return;
+    }
+    // Records the GPU reads: the app's buffer, or with a count buffer a compacted copy whose
+    // records past the count are zero (a zero draw / dispatch does nothing), made on the GPU at
+    // this point of the list so it sees whatever earlier work wrote (after the app's barrier to
+    // INDIRECT_ARGUMENT, flushed here).
+    uint64_t base = ab->gpu_address + args_offset + sig.arg_offset;
+    uint64_t step = sig.stride;
+    if (cb) {
+        FlushBarriers();
+        EndPass();
+        GpuAllocation scratch = list_->Ring().Allocate(size_t(bytes) * max_count, 16);
+        list_->CompactIndirectArguments(scratch.gpu_address, base, sig.stride, bytes, max_count,
+                                        cb->gpu_address + count_offset);
+        base = scratch.gpu_address;
+        step = bytes;
+    }
+    if (dispatch) {
+        if (!PrepareDispatch()) return;
+        for (uint32_t i = 0; i < max_count; ++i) list_->DispatchIndirect(base + i * step);
+        return;
+    }
+    if (!PrepareDraw()) return;
+    const bool converted = pso_->FromMetallib();
+    if (converted) {
+        // The converter's draw parameters (buffer 4) have the D3D12 argument layout
+        // (IRRuntimeDrawArgument / IRRuntimeDrawIndexedArgument): each draw points at its record,
+        // as IRRuntimeDrawIndexedPrimitives does for an indirect draw (metal_irconverter_runtime.h).
+        GpuAllocation a = list_->Ring().Allocate(16, 16);
+        const uint16_t index_type = indexed ? (index32 ? 2 : 1) : 0;
+        std::memcpy(a.cpu, &index_type, 2);
+        list_->SetBuffer(kStageVertex, kMscUniformsBindPoint, a.gpu_address);
+    }
+    for (uint32_t i = 0; i < max_count; ++i) {
+        const uint64_t rec = base + i * step;
+        if (converted) list_->SetBuffer(kStageVertex, kMscDrawArgumentsBindPoint, rec);
+        if (indexed) list_->DrawIndexedIndirect(ib_.BufferLocation, index32, ib_.SizeInBytes, rec);
+        else list_->DrawIndirect(rec);
+    }
 }
 
 void D3D12GraphicsCommandList::CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src,
@@ -1845,7 +1954,7 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
         return false;
     };
     const D3D12PsoState& s = d.state;
-    if (s.compute) return fail(kDropComputeNotImplemented);
+    if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
     if (d.other_stages) return fail("hull/domain/geometry stages not implemented in the gpu core");
     if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
     if (s.num_render_targets > kMaxRenderTargets) return fail("more than 4 render targets");
@@ -1926,6 +2035,29 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
 
 std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& d) {
     const auto type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(d.state.topology_type);
+    if (d.state.compute) {
+        // Compute: the metallib's kernel with the [numthreads] size of its reflection. Root
+        // arguments bind like graphics ones, on the compute table (BindComputeArguments).
+        const DxilTranslation* cs = d.cs ? d.cs : d.vs;
+        if (!cs || !cs->ok) return CreateUnusablePipelineState(true, type, "compute shader missing");
+        GpuCompiler& comp = gpu_->Compiler();
+        if (!comp.LoadLibrary(cs->metallib.data(), cs->metallib.size(), cs->entry.c_str(), cs->hash))
+            return CreateUnusablePipelineState(true, type, "compute metallib rejected by Metal");
+        std::string build_why;
+        GpuComputePipeline* cp = comp.GetComputePipeline(cs->hash, cs->threadgroup_size, &build_why);
+        if (!cp)
+            return CreateUnusablePipelineState(true, type,
+                                               build_why.empty() ? std::string("gpu compute pipeline build failed")
+                                                                 : build_why);
+        std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
+        pso->compute_ = true;
+        pso->metallib_ = true;
+        pso->topology_type_ = type;
+        pso->compute_pipeline_ = cp;
+        if (d.root_signature)
+            pso->root_layout_hash_ = D3D12RootSignature::HashLayout(ComputeRootArgumentLayout(*d.root_signature));
+        return pso;
+    }
     std::string why;
     GpuPipelineDesc pd;
     if (!BuildMetallibPipelineDesc(d, &pd, &why)) return CreateUnusablePipelineState(d.state.compute != 0, type, why);

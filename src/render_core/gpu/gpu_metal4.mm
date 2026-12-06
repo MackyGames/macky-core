@@ -7,7 +7,9 @@
 //   staging) is released when the event passes its value.
 // - One long-lived MTLResidencySet attached to the queue: every buffer, texture and
 //   ring block enters on creation and leaves on deferred release.
-// - MTL4ArgumentTable per stage (vertex, fragment); vertex streams use dynamic strides.
+// - MTL4ArgumentTable per stage (vertex, fragment, compute); vertex streams use dynamic strides.
+// - Transfers and compute dispatches share one MTL4ComputeCommandEncoder, in recording order;
+//   inside it a transfer after a dispatch (or the reverse) gets an encoder barrier.
 // - Metal 4 does not track hazards: every encoder opens with a conservative queue
 //   barrier (all prior work -> this encoder's stages). Tighten with Metal System Trace.
 // - One device visibility buffer (kMaxOcclusionQueries x 8 B) attached to every render pass
@@ -374,6 +376,12 @@ struct GpuPipeline {
     MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
 };
 
+struct GpuComputePipeline {
+    uint64_t shader = 0;
+    uint32_t threads[3] = {1, 1, 1};
+    id<MTLComputePipelineState> pso;
+};
+
 // ================================================================================================
 // Device state
 // ================================================================================================
@@ -575,6 +583,7 @@ struct GpuCompiler::Impl {
     mutable std::mutex mu;
     std::unordered_map<uint64_t, std::unique_ptr<GpuShader>> shaders;
     std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuPipeline>>> pipelines;
+    std::unordered_map<uint64_t, std::vector<std::unique_ptr<GpuComputePipeline>>> compute_pipelines;
     size_t pipeline_count = 0;
     size_t archive_hits = 0;
 
@@ -974,6 +983,59 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
     }
 }
 
+GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint32_t threads_per_group[3],
+                                                    std::string* why) {
+    @autoreleasepool {
+        if (why) why->clear();
+        uint32_t t[3];
+        for (int i = 0; i < 3; ++i) t[i] = threads_per_group && threads_per_group[i] ? threads_per_group[i] : 1u;
+        const uint64_t key = HashBytesFnv1a(t, sizeof(t)) ^ (shader * 0x100000001b3ull);
+        GpuShader* cs = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            for (auto& p : impl_->compute_pipelines[key])
+                if (p->shader == shader && std::equal(t, t + 3, p->threads)) return p.get();
+            auto s = impl_->shaders.find(shader);
+            if (s == impl_->shaders.end()) {
+                if (why) *why = "compute shader not loaded";
+                return nullptr;
+            }
+            cs = s->second.get();
+        }
+        MTL4ComputePipelineDescriptor* pd = [MTL4ComputePipelineDescriptor new];
+        pd.computeFunctionDescriptor = impl_->FunctionDesc(cs, 0);
+        // The size is fixed by the shader ([numthreads]); telling Metal lets it check and optimize.
+        pd.requiredThreadsPerThreadgroup = MTLSizeMake(t[0], t[1], t[2]);
+        NSError* err = nil;
+        id<MTLComputePipelineState> pso = [impl_->compiler newComputePipelineStateWithDescriptor:pd
+                                                                             compilerTaskOptions:impl_->task_options
+                                                                                           error:&err];
+        if (!pso) {
+            std::fprintf(stderr, "[gpu] GetComputePipeline %016llx failed: %s\n",
+                         static_cast<unsigned long long>(shader), err ? err.localizedDescription.UTF8String : "unknown");
+            if (why) *why = "gpu compute pipeline build failed";
+            return nullptr;
+        }
+        if (uint64_t(t[0]) * t[1] * t[2] > pso.maxTotalThreadsPerThreadgroup) {
+            std::fprintf(stderr, "[gpu] GetComputePipeline %016llx: %ux%ux%u threads > %lu per threadgroup\n",
+                         static_cast<unsigned long long>(shader), t[0], t[1], t[2],
+                         static_cast<unsigned long>(pso.maxTotalThreadsPerThreadgroup));
+            if (why) *why = "threadgroup larger than the pipeline allows";
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto& bucket = impl_->compute_pipelines[key];
+        for (auto& p : bucket)
+            if (p->shader == shader && std::equal(t, t + 3, p->threads)) return p.get();   // built meanwhile
+        auto p = std::make_unique<GpuComputePipeline>();
+        p->shader = shader;
+        std::copy(t, t + 3, p->threads);
+        p->pso = pso;
+        bucket.push_back(std::move(p));
+        return bucket.back().get();
+    }
+}
+
 size_t GpuCompiler::PrecompiledCount() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->pipeline_count;
@@ -1172,7 +1234,13 @@ struct GpuCommandList::Impl {
     id<MTL4ComputeCommandEncoder> blit;
     id<MTL4ArgumentTable> vtable;   // supportAttributeStrides: vertex streams + vertex-stage buffers
     id<MTL4ArgumentTable> ftable;
+    id<MTL4ArgumentTable> ctable;   // compute stage (the caller's bindings)
+    id<MTL4ArgumentTable> itable;   // internal kernels (CompactIndirectArguments)
     GpuPipeline* pipeline = nullptr;
+    GpuComputePipeline* compute = nullptr;          // set by SetComputePipeline
+    GpuComputePipeline* encoder_compute = nullptr;  // the one set on `blit`
+    bool ctable_set = false;                        // ctable bound on `blit`
+    MTLStages encoder_work = 0;   // Blit / Dispatch work in `blit` since its last barrier
     MTLStages pending_after = 0;
     MTLStages pending_before = 0;
     std::vector<PendingReadback> readbacks;
@@ -1197,11 +1265,44 @@ struct GpuCommandList::Impl {
         }
     }
 
-    void EnsureBlit() {
-        assert(!render && "transfer commands are not allowed inside a render pass");
+    // The shared transfer / compute encoder, opened after a queue barrier.
+    void OpenCompute() {
+        assert(!render && "transfer and compute commands are not allowed inside a render pass");
         if (blit) return;
         blit = [cb computeCommandEncoder];
         OpenBarrier(blit, MTLStageBlit | MTLStageDispatch);
+        encoder_work = 0;
+        encoder_compute = nullptr;
+        ctable_set = false;
+    }
+
+    // Orders `next` (Blit or Dispatch) after work of the other kind already in the encoder.
+    void OrderAfterOtherWork(MTLStages next) {
+        const MTLStages other = encoder_work & ~next;
+        if (other) {
+            [blit barrierAfterEncoderStages:other beforeEncoderStages:next visibilityOptions:MTL4VisibilityOptionDevice];
+            encoder_work = 0;
+        }
+        encoder_work |= next;
+    }
+
+    void EnsureBlit() {
+        OpenCompute();
+        OrderAfterOtherWork(MTLStageBlit);
+    }
+
+    // Ready for a dispatch of `p` with the caller's compute table.
+    void EnsureDispatch(GpuComputePipeline* p) {
+        OpenCompute();
+        OrderAfterOtherWork(MTLStageDispatch);
+        if (!ctable_set) {
+            [blit setArgumentTable:ctable];
+            ctable_set = true;
+        }
+        if (encoder_compute != p) {
+            [blit setComputePipelineState:p->pso];
+            encoder_compute = p;
+        }
     }
 
     // Metal 4 runs commands of one encoder concurrently: order dependent transfers.
@@ -1324,6 +1425,7 @@ void GpuCommandList::SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_addre
     if (stages & kStageVertex)
         [impl_->vtable setAddress:gpu_address attributeStride:MTLAttributeStrideStatic atIndex:slot];
     if (stages & kStageFragment) [impl_->ftable setAddress:gpu_address atIndex:slot];
+    if (stages & kStageCompute) [impl_->ctable setAddress:gpu_address atIndex:slot];
 }
 
 void GpuCommandList::SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb) {
@@ -1341,16 +1443,17 @@ void GpuCommandList::SetSampler(uint8_t stages, uint32_t slot, const GpuSampler*
     if (stages & kStageFragment) [impl_->ftable setSamplerState:id atIndex:slot];
 }
 
-void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances) {
+void GpuCommandList::Draw(uint32_t first, uint32_t count, uint32_t instances, uint32_t base_instance) {
     assert(impl_->render && impl_->pipeline);
     [impl_->render drawPrimitives:impl_->pipeline->primitive
                       vertexStart:first
                       vertexCount:count
-                    instanceCount:instances];
+                    instanceCount:instances
+                     baseInstance:base_instance];
 }
 
 void GpuCommandList::DrawIndexed(uint64_t index_address, bool index32, uint32_t count, int32_t base_vertex,
-                                 uint32_t instances) {
+                                 uint32_t instances, uint32_t base_instance) {
     assert(impl_->render && impl_->pipeline);
     [impl_->render drawIndexedPrimitives:impl_->pipeline->primitive
                               indexCount:count
@@ -1359,7 +1462,108 @@ void GpuCommandList::DrawIndexed(uint64_t index_address, bool index32, uint32_t 
                        indexBufferLength:static_cast<NSUInteger>(count) * (index32 ? 4u : 2u)
                            instanceCount:instances
                               baseVertex:base_vertex
-                            baseInstance:0];
+                            baseInstance:base_instance];
+}
+
+void GpuCommandList::DrawIndirect(uint64_t args) {
+    assert(impl_->render && impl_->pipeline && (args & 3) == 0);
+    [impl_->render drawPrimitives:impl_->pipeline->primitive indirectBuffer:args];
+}
+
+void GpuCommandList::DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args) {
+    assert(impl_->render && impl_->pipeline && (args & 3) == 0);
+    [impl_->render drawIndexedPrimitives:impl_->pipeline->primitive
+                               indexType:index32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
+                             indexBuffer:index_address
+                       indexBufferLength:static_cast<NSUInteger>(index_bytes & ~uint64_t(index32 ? 3 : 1))
+                          indirectBuffer:args];
+}
+
+void GpuCommandList::SetComputePipeline(GpuComputePipeline* pipeline) {
+    assert(pipeline);
+    impl_->compute = pipeline;
+}
+
+void GpuCommandList::Dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
+    Impl& L = *impl_;
+    assert(L.compute && "Dispatch without SetComputePipeline");
+    if (!L.compute || !groups_x || !groups_y || !groups_z) return;
+    L.EnsureDispatch(L.compute);
+    const uint32_t* t = L.compute->threads;
+    [L.blit dispatchThreadgroups:MTLSizeMake(groups_x, groups_y, groups_z)
+           threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
+}
+
+void GpuCommandList::DispatchIndirect(uint64_t args) {
+    Impl& L = *impl_;
+    assert(L.compute && (args & 3) == 0);
+    if (!L.compute) return;
+    L.EnsureDispatch(L.compute);
+    const uint32_t* t = L.compute->threads;
+    [L.blit dispatchThreadgroupsWithIndirectBuffer:args threadsPerThreadgroup:MTLSizeMake(t[0], t[1], t[2])];
+}
+
+namespace {
+
+// dst[i] = i < count ? src[i] : 0, one thread per 32-bit word of the packed output.
+const char* kCompactIndirectMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct Params {
+    device const uint* src;
+    device uint* dst;
+    device const uint* count;
+    uint src_stride_words;
+    uint words;
+    uint total;
+};
+kernel void macky_compact_indirect(constant Params& p [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.total) return;
+    const uint i = gid / p.words, w = gid % p.words;
+    p.dst[gid] = i < p.count[0] ? p.src[i * p.src_stride_words + w] : 0u;
+}
+)MSL";
+constexpr uint64_t kCompactIndirectHash = 0x6d61636b79636d70ull;   // fixed key: the source never changes
+constexpr uint32_t kCompactThreads = 64;
+
+} // namespace
+
+void GpuCommandList::CompactIndirectArguments(uint64_t dst, uint64_t src, uint32_t src_stride, uint32_t arg_bytes,
+                                              uint32_t max_count, uint64_t count_address) {
+    Impl& L = *impl_;
+    assert(!(src & 3) && !(dst & 3) && !(count_address & 3) && !(src_stride & 3) && !(arg_bytes & 3));
+    if (!max_count || !arg_bytes) return;
+    GpuCompiler& c = *L.dev->compiler;
+    const uint32_t threads[3] = {kCompactThreads, 1, 1};
+    GpuComputePipeline* p = nullptr;
+    if (c.CompileMsl(kCompactIndirectMsl, "macky_compact_indirect", kCompactIndirectHash))
+        p = c.GetComputePipeline(kCompactIndirectHash, threads);
+    assert(p && "CompactIndirectArguments: internal kernel failed to build");
+    if (!p) return;
+    struct Params {
+        uint64_t src, dst, count;
+        uint32_t src_stride_words, words, total, pad;
+    };
+    const uint32_t words = arg_bytes / 4;
+    const Params prm{src, dst, count_address, src_stride / 4, words, words * max_count, 0};
+    GpuAllocation a = L.dev->ring->Allocate(sizeof(prm), 16);
+    std::memcpy(a.cpu, &prm, sizeof(prm));
+    L.OpenCompute();
+    // The arguments and the count may come from any earlier work of this encoder.
+    [L.blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                  beforeEncoderStages:MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    [L.itable setAddress:a.gpu_address atIndex:0];
+    [L.blit setArgumentTable:L.itable];
+    [L.blit setComputePipelineState:p->pso];
+    [L.blit dispatchThreads:MTLSizeMake(prm.total, 1, 1) threadsPerThreadgroup:MTLSizeMake(kCompactThreads, 1, 1)];
+    // Indirect commands later in this encoder read `dst`; draws get the next pass's queue barrier.
+    [L.blit barrierAfterEncoderStages:MTLStageDispatch
+                  beforeEncoderStages:MTLStageBlit | MTLStageDispatch
+                    visibilityOptions:MTL4VisibilityOptionDevice];
+    L.encoder_work = 0;
+    L.ctable_set = false;
+    L.encoder_compute = nullptr;
 }
 
 void GpuCommandList::EndRenderPass() {
@@ -1476,6 +1680,7 @@ void GpuCommandList::Barrier(uint8_t after_stages, uint8_t before_stages) {
                                                : (id<MTL4CommandEncoder>)impl_->blit;
     if (enc) {
         [enc barrierAfterEncoderStages:after beforeEncoderStages:before visibilityOptions:MTL4VisibilityOptionDevice];
+        if (!impl_->render) impl_->encoder_work &= ~after;
     }
     // Also carried to the next encoder as a queue barrier.
     impl_->pending_after |= after;
@@ -1870,7 +2075,14 @@ GpuCommandList* GpuDevice::BeginCommandList() {
         ad.supportAttributeStrides = NO;
         ad.label = @"macky.gpu.ftable";
         li->ftable = [I.device newArgumentTableWithDescriptor:ad error:&err];
-        if (!li->vtable || !li->ftable) {
+        ad.label = @"macky.gpu.ctable";
+        li->ctable = [I.device newArgumentTableWithDescriptor:ad error:&err];
+        ad.maxBufferBindCount = 1;
+        ad.maxTextureBindCount = 0;
+        ad.maxSamplerStateBindCount = 0;
+        ad.label = @"macky.gpu.itable";
+        li->itable = [I.device newArgumentTableWithDescriptor:ad error:&err];
+        if (!li->vtable || !li->ftable || !li->ctable || !li->itable) {
             std::fprintf(stderr, "[gpu] newArgumentTable failed: %s\n",
                          err ? err.localizedDescription.UTF8String : "unknown");
             return nullptr;
@@ -1885,6 +2097,7 @@ GpuCommandList* GpuDevice::BeginCommandList() {
     L.pending_after = 0;
     L.pending_before = 0;
     L.pipeline = nullptr;
+    L.compute = nullptr;
     return list;
 }
 

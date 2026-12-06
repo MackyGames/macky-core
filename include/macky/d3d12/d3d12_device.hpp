@@ -29,8 +29,9 @@ namespace macky::d3d12 {
 // device must outlive everything it creates. Single-threaded, like gpu::GpuDevice.
 //
 // Root signatures and shader-visible descriptors follow Metal Shader Converter's explicit layout
-// (see "Root arguments" below). Open (documented, not filled in): compute, bundles, per-instance input data and StartInstanceLocation != 0, rect clears,
-// re-executing a closed list without Reset, D3D12_RESOURCE_BARRIER split barriers.
+// (see "Root arguments" below). Open (documented, not filled in): bundles, per-instance input data, rect clears,
+// re-executing a closed list without Reset, D3D12_RESOURCE_BARRIER split barriers, command signatures
+// that change root arguments or views per command.
 
 class D3D12Device;
 class D3D12GraphicsCommandList;
@@ -109,7 +110,13 @@ private:
 constexpr const char* kDropNoRootSignature = "converted shaders drawn without a graphics root signature";
 constexpr const char* kDropRootSignatureMismatch =
     "graphics root signature bound at the draw has another layout than the PSO's";
+// No longer produced by the frontend (compute runs since batch 4); kept as a reason text for callers.
 constexpr const char* kDropComputeNotImplemented = "compute pipelines not implemented in the gpu core";
+constexpr const char* kDropNoComputeRootSignature = "converted compute shader dispatched without a compute root signature";
+constexpr const char* kDropComputeRootSignatureMismatch =
+    "compute root signature bound at the dispatch has another layout than the PSO's";
+constexpr const char* kDropIndirectRootChanges =
+    "ExecuteIndirect: command signature changes root arguments or views per command (not implemented)";
 
 // ---- Resource -----------------------------------------------------------------------------
 class D3D12Resource {
@@ -300,6 +307,8 @@ public:
     bool Usable() const { return unusable_reason_.empty(); }
     const std::string& UnusableReason() const { return unusable_reason_; }
     bool IsCompute() const { return compute_; }
+    // Usable compute PSOs: the gpu pipeline (threadgroup size from the shader's reflection).
+    gpu::GpuComputePipeline* ComputePipeline() const { return compute_pipeline_; }
     bool FromMetallib() const { return metallib_; }
     // D3D12RootSignature::LayoutHash of the root signature the shaders were converted with (0 when
     // the PSO named none: its shaders carry their own RTS0 and nothing is checked at the draw).
@@ -317,6 +326,7 @@ private:
     gpu::GpuCompiler& compiler_;
     gpu::GpuPipelineDesc desc_{};
     gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
+    gpu::GpuComputePipeline* compute_pipeline_ = nullptr;
     gpu::GpuDepthStencilState* depth_stencil_ = nullptr;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type_ = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     std::string unusable_reason_;
@@ -325,13 +335,27 @@ private:
     uint64_t root_layout_hash_ = 0;
 };
 
-// A graphics PSO from translated DXIL (Metal Shader Converter output) plus the normalized state.
+// A PSO from translated DXIL (Metal Shader Converter output) plus the normalized state. Compute
+// (state.compute != 0): only `cs` (or `vs`, as the pipeline list's prepare step fills it) is read.
 struct D3D12MetallibPipelineDesc {
+    const DxilTranslation* cs = nullptr;
     const DxilTranslation* vs = nullptr;
     const DxilTranslation* ps = nullptr;   // may be null (depth-only)
     bool other_stages = false;             // HS / DS / GS present
     D3D12PsoState state;
     const RootSignatureDesc* root_signature = nullptr;   // the one the shaders were converted with
+};
+
+// ---- Indirect commands (ID3D12CommandSignature) ------------------------------------------
+// What ExecuteIndirect needs from a command signature: the draw / dispatch argument (always the
+// last one, D3D12 rule), where it sits in each record and whether other arguments precede it.
+struct D3D12IndirectSignature {
+    enum Kind : uint8_t { kDraw, kDrawIndexed, kDispatch };
+    Kind kind = kDraw;
+    uint32_t stride = 0;              // ByteStride
+    uint32_t arg_offset = 0;          // byte offset of the draw / dispatch arguments in a record
+    bool other_arguments = false;     // CONSTANT / VBV / IBV / CBV / SRV / UAV before it
+    static uint32_t ArgumentBytes(Kind k) { return k == kDraw ? 16u : k == kDrawIndexed ? 20u : 12u; }
 };
 
 // ---- Graphics command list ----------------------------------------------------------------
@@ -396,8 +420,16 @@ public:
     void DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex, uint32_t start_instance);
     void DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count, uint32_t start_index, int32_t base_vertex,
                               uint32_t start_instance);
-    // No compute in the gpu core yet: every dispatch is dropped and counted.
+    // Compute PSOs bind the compute root arguments the way draws bind the graphics ones: a fresh
+    // copy of the top-level argument buffer at buffer(2) when it changed, the heaps at buffer(0/1).
     void Dispatch(uint32_t x, uint32_t y, uint32_t z);
+    // `max_count` records of sig.stride bytes from `args` + args_offset. With a count buffer the
+    // command count is min(max_count, *count) read by the GPU when the list runs (the records are
+    // copied into ring memory with the ones past the count zeroed: gpu::CompactIndirectArguments),
+    // without one it is max_count. Each record becomes one Metal indirect draw / dispatch, in order.
+    // Signatures with other arguments (root constants, views, VB/IB) are dropped and counted.
+    void ExecuteIndirect(const D3D12IndirectSignature& sig, uint32_t max_count, D3D12Resource* args,
+                         uint64_t args_offset, D3D12Resource* count, uint64_t count_offset);
     void CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src, uint64_t src_offset,
                           uint64_t bytes);
     // CopyTextureRegion from a placed footprint into a whole subresource (DstX/Y/Z = 0, no source
@@ -440,7 +472,8 @@ private:
     bool EnsurePass();
     void EndPass();
     void ApplyPassState();
-    bool PrepareDraw(uint32_t start_instance);
+    bool PrepareDraw();
+    bool PrepareDispatch();
     struct RootBindings {
         const D3D12RootSignature* sig = nullptr;
         bool dirty = true;
@@ -451,8 +484,9 @@ private:
                            uint32_t bytes, const char* what);
     void SetRootSignature(RootBindings& b, const D3D12RootSignature* sig);
     void BindConverterArguments();
+    void BindComputeArguments();
     void BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
-                        bool index32);
+                        bool index32, uint32_t start_instance);
     bool InPass(const gpu::GpuTexture* t) const;
 
     struct PendingBarrier {
@@ -514,6 +548,7 @@ private:
     RootBindings compute_;
     D3D12DescriptorHeap* heaps_[2]{};   // [0] CBV_SRV_UAV, [1] SAMPLER
     bool heaps_dirty_ = false;
+    bool compute_heaps_dirty_ = true;   // the compute table's buffers 0/1 (separate from the graphics ones)
     bool converter_model_bound_ = false;   // buffers 0..5 hold the converter's bindings
     uint32_t argument_uploads_ = 0;
 

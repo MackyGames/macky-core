@@ -60,6 +60,7 @@ struct GpuSampler {
 struct GpuDepthStencilState;      // cached per GpuDepthStencilDesc
 struct GpuShader;                 // MTLLibrary + entry point, keyed by hash
 struct GpuPipeline;               // MTLRenderPipelineState, cached per GpuPipelineDesc
+struct GpuComputePipeline;        // MTLComputePipelineState + threads per threadgroup, cached per shader
 
 struct GpuAllocation {
     void* cpu = nullptr;
@@ -145,6 +146,13 @@ public:
     void SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard);
     static std::string GuardKey(const GpuPipelineDesc& desc);   // "pso:<PipelineIdentity hex>"
 
+    // Compute pipeline for `shader` (a CompileMsl / LoadLibrary hash) with the threadgroup size the
+    // shader declares ([numthreads], from the converter's reflection). Cached per (shader, size).
+    // Synchronous and outside the compile guard and the archive store (open: compute PSOs are few
+    // next to the render ones). nullptr on failure, `why` (optional) then says why.
+    GpuComputePipeline* GetComputePipeline(uint64_t shader, const uint32_t threads_per_group[3],
+                                           std::string* why = nullptr);
+
     size_t PrecompiledCount() const;   // render pipelines built so far
 
     // Pipeline cache on disk (MTL4Archive). The compiler captures the binaries of every
@@ -202,14 +210,39 @@ public:
     void SetViewport(const float xywh_znear_zfar[6]);
     void SetScissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
     void SetVertexBuffer(uint32_t stream, uint64_t gpu_address, uint32_t stride);
+    // stages: kStageVertex / kStageFragment / kStageCompute (each stage has its own table).
     void SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_address);
     // use_srgb binds srgb_resource_id (falls back to resource_id when there is no view).
     void SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb = false);
     void SetSampler(uint8_t stages, uint32_t slot, const GpuSampler* sampler);
-    void Draw(uint32_t first, uint32_t count, uint32_t instances = 1);
+    // base_instance: the first instance_id ([[instance_id]] counts from it, D3D12 StartInstanceLocation).
+    void Draw(uint32_t first, uint32_t count, uint32_t instances = 1, uint32_t base_instance = 0);
     void DrawIndexed(uint64_t index_address, bool index32, uint32_t count, int32_t base_vertex,
-                     uint32_t instances = 1);
+                     uint32_t instances = 1, uint32_t base_instance = 0);
+    // Indirect draws: `args` (4-byte aligned GPU address) holds MTLDrawPrimitivesIndirectArguments /
+    // MTLDrawIndexedPrimitivesIndirectArguments, the layouts of D3D12_DRAW_ARGUMENTS /
+    // D3D12_DRAW_INDEXED_ARGUMENTS. Indexed: the index buffer starts at `index_address` and is
+    // `index_bytes` long; the arguments' start index is relative to it.
+    void DrawIndirect(uint64_t args);
+    void DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args);
     void EndRenderPass();
+
+    // ---- Compute (outside a render pass) ----
+    // Compute work shares the transfer encoder (an MTL4ComputeCommandEncoder), so it stays in
+    // recording order with copies and, through the pass-boundary barriers, with render passes.
+    // Inside the encoder Metal 4 overlaps commands: a dispatch after a transfer (and a transfer after
+    // a dispatch) gets a barrier here; dispatch after dispatch only through Barrier(), as D3D12 asks
+    // for a UAV barrier between them.
+    void SetComputePipeline(GpuComputePipeline* pipeline);
+    void Dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+    // `args` holds MTLDispatchThreadgroupsIndirectArguments (= D3D12_DISPATCH_ARGUMENTS).
+    void DispatchIndirect(uint64_t args);
+    // GPU-side copy of indirect arguments for a count buffer (D3D12 ExecuteIndirect): record i of
+    // `max_count` at src + i * src_stride (arg_bytes, 4-aligned) goes to dst + i * arg_bytes when
+    // i < *(uint32_t*)count_address, and as zeros otherwise (a zero draw / dispatch does nothing).
+    // Runs in order on the GPU, with barriers so later indirect commands read the result.
+    void CompactIndirectArguments(uint64_t dst, uint64_t src, uint32_t src_stride, uint32_t arg_bytes,
+                                  uint32_t max_count, uint64_t count_address);
 
     // Occlusion query `index` (< kMaxOcclusionQueries) counts samples passing depth/stencil
     // between Begin and End (MTLVisibilityResultModeCounting). It may span render passes of

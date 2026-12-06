@@ -49,7 +49,8 @@ namespace {
 constexpr const char* kDeploymentTarget = "15.0.0";
 // Bump when the key or the file format changes (also folds in the converter version).
 // 2: compatibility flags in the key, converter identity in the key, vertex inputs in the file.
-constexpr uint32_t kCacheFormat = 2;
+// 3: compute threadgroup size in the file.
+constexpr uint32_t kCacheFormat = 3;
 constexpr uint32_t kCompatibilityFlags = IRCompatibilityFlagSamplerLODBias | IRCompatibilityFlagTextureMinLODClamp;
 static_assert(IR_VERSION_MAJOR >= 3, "Metal Shader Converter 3.0 is the floor (texture arrays, manual 4.0 p. 6-7)");
 constexpr uint32_t kCacheMagic = 0x58444B4Du;   // "MKDX"
@@ -372,10 +373,27 @@ public:
                     IRShaderReflectionReleaseVertexInfo(&vs);
                 }
             }
+            if (stage == ShaderStage::Compute) {
+                // [numthreads]: Metal takes the threadgroup size at dispatch, not from the function.
+                IRVersionedCSInfo cs{};
+                if (IRShaderReflectionCopyComputeInfo(refl, IRReflectionVersion_1_0, &cs)) {
+                    for (int i = 0; i < 3; ++i) t.threadgroup_size[i] = cs.info_1_0.tg_size[i];
+                    IRShaderReflectionReleaseComputeInfo(&cs);
+                }
+            }
         }
         IRShaderReflectionDestroy(refl);
         IRMetalLibBinaryDestroy(lib);
         IRObjectDestroy(out);
+        if (stage == ShaderStage::Compute && !t.metallib.empty() && !t.entry.empty() &&
+            !(t.threadgroup_size[0] && t.threadgroup_size[1] && t.threadgroup_size[2])) {
+            // Metal takes the size at each dispatch: without it the kernel cannot run.
+            t.metallib.clear();
+            t.error = "no threadgroup size in the compute reflection";
+            t.reason = "compute: no threadgroup size";
+            Log(stage, size, t.error);
+            return refuse(t);
+        }
         if (t.metallib.empty() || t.entry.empty()) {
             t.metallib.clear();
             t.vertex_inputs.clear();
@@ -403,9 +421,9 @@ private:
         std::snprintf(name, sizeof(name), "/%016llx.mkdx", static_cast<unsigned long long>(key));
         return cache_dir_ + name;
     }
-    // File: magic, format, u32 entry length, u32 vertex input count, entry, inputs (u32 attribute,
-    // u32 name length, name), metallib bytes. Only what the converter produced from the user's own
-    // copy; it lives in Application Support, never in the repo.
+    // File: magic, format, u32 entry length, u32 vertex input count, u32 threadgroup size[3], entry,
+    // inputs (u32 attribute, u32 name length, name), metallib bytes. Only what the converter
+    // produced from the user's own copy; it lives in Application Support, never in the repo.
     bool LoadDisk(uint64_t key, DxilTranslation& t) const {
         if (cache_dir_.empty()) return false;
         std::ifstream f(PathFor(key), std::ios::binary);
@@ -416,6 +434,10 @@ private:
         std::memcpy(h, b.data(), sizeof(h));
         if (h[0] != kCacheMagic || h[1] != kCacheFormat || h[3] > 64) return false;
         size_t at = sizeof(h);
+        uint32_t tg[3];
+        if (b.size() < at + sizeof(tg)) return false;
+        std::memcpy(tg, b.data() + at, sizeof(tg));
+        at += sizeof(tg);
         if (b.size() < at + h[2]) return false;
         std::string entry(reinterpret_cast<const char*>(b.data() + at), h[2]);
         at += h[2];
@@ -432,6 +454,7 @@ private:
         if (b.size() <= at) return false;
         t.entry = std::move(entry);
         t.vertex_inputs = std::move(inputs);
+        std::memcpy(t.threadgroup_size, tg, sizeof(tg));
         t.metallib.assign(b.begin() + static_cast<long>(at), b.end());
         t.ok = true;
         return true;
@@ -443,6 +466,7 @@ private:
         const uint32_t h[4] = {kCacheMagic, kCacheFormat, static_cast<uint32_t>(t.entry.size()),
                                static_cast<uint32_t>(t.vertex_inputs.size())};
         blob.append(reinterpret_cast<const char*>(h), sizeof(h));
+        blob.append(reinterpret_cast<const char*>(t.threadgroup_size), sizeof(t.threadgroup_size));
         blob += t.entry;
         for (const DxilVertexInput& v : t.vertex_inputs) {
             const uint32_t x[2] = {v.attribute, static_cast<uint32_t>(v.name.size())};
