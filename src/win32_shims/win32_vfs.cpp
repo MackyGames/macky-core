@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 #ifdef __APPLE__
+#include <sys/attr.h>
 #include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -1173,6 +1174,125 @@ BOOL CloseHandle(HANDLE object) {
     }
     if (handle->map_fd >= 0) ::close(handle->map_fd);
     delete handle;
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+// ---- Handle-level queries: GetFileType, FlushFileBuffers, file times (shims-k1) ----
+namespace {
+constexpr int64_t kFileTimeUnixEpoch = 116444736000000000ll; // 1970-01-01 as FILETIME (100 ns since 1601)
+
+// The FileHandle behind a host HANDLE when it is an open disk file (not a mapping object).
+FileHandle* AsDiskFile(HANDLE h) {
+    if (!h || h == INVALID_HANDLE_VALUE) return nullptr;
+    auto* f = static_cast<FileHandle*>(h);
+    return (f->fp && !f->is_mapping) ? f : nullptr;
+}
+
+uint64_t TimespecToFileTime(const timespec& ts) {
+    return static_cast<uint64_t>(kFileTimeUnixEpoch + static_cast<int64_t>(ts.tv_sec) * 10000000ll + ts.tv_nsec / 100);
+}
+
+timespec FileTimeToTimespec(uint64_t ft) {
+    const int64_t ticks = static_cast<int64_t>(ft) - kFileTimeUnixEpoch; // 100 ns since 1970, may be negative
+    int64_t sec = ticks / 10000000ll;
+    int64_t rem = ticks % 10000000ll;
+    if (rem < 0) { rem += 10000000ll; --sec; }
+    timespec ts{};
+    ts.tv_sec = static_cast<time_t>(sec);
+    ts.tv_nsec = static_cast<long>(rem * 100);
+    return ts;
+}
+} // namespace
+
+DWORD GetFileTypeHost(HANDLE file) {
+    return AsDiskFile(file) ? 1u /* FILE_TYPE_DISK */ : 0u /* FILE_TYPE_UNKNOWN */;
+}
+
+BOOL FlushFileBuffersHost(HANDLE file) {
+    FileHandle* f = AsDiskFile(file);
+    if (!f) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return WIN32_FALSE;
+    }
+    if (!f->writable) { // Windows needs GENERIC_WRITE on the handle
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    if (std::fflush(f->fp) != 0 || ::fsync(fileno(f->fp)) != 0) {
+        SetLastError(MapErrnoToWin32(errno));
+        return WIN32_FALSE;
+    }
+    SetLastError(ERROR_SUCCESS);
+    return WIN32_TRUE;
+}
+
+bool QueryFileInfoHost(HANDLE file, HostFileInfo* out) {
+    FileHandle* f = AsDiskFile(file);
+    if (!f) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    std::fflush(f->fp); // size and mtime must include what stdio still buffers
+    struct stat st{};
+    if (::fstat(fileno(f->fp), &st) != 0) {
+        SetLastError(MapErrnoToWin32(errno));
+        return false;
+    }
+    if (out) {
+        out->is_directory = S_ISDIR(st.st_mode);
+        out->read_only = (st.st_mode & S_IWUSR) == 0;
+        out->creation_time = TimespecToFileTime(st.st_birthtimespec);
+        out->access_time = TimespecToFileTime(st.st_atimespec);
+        out->write_time = TimespecToFileTime(st.st_mtimespec);
+        out->size = static_cast<uint64_t>(st.st_size);
+        out->links = static_cast<uint32_t>(st.st_nlink);
+        out->volume_serial = static_cast<uint32_t>(st.st_dev);
+        out->file_index = static_cast<uint64_t>(st.st_ino);
+    }
+    SetLastError(ERROR_SUCCESS);
+    return true;
+}
+
+BOOL SetFileTimeHost(HANDLE file, const uint64_t* creation, const uint64_t* access, const uint64_t* write) {
+    FileHandle* f = AsDiskFile(file);
+    if (!f) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return WIN32_FALSE;
+    }
+    if (!f->writable) { // FILE_WRITE_ATTRIBUTES comes with GENERIC_WRITE
+        SetLastError(ERROR_ACCESS_DENIED);
+        return WIN32_FALSE;
+    }
+    // Buffered data first: stdio would otherwise write it at close and move the mtime again.
+    if (std::fflush(f->fp) != 0) {
+        SetLastError(MapErrnoToWin32(errno));
+        return WIN32_FALSE;
+    }
+    const int fd = fileno(f->fp);
+    // 0xFFFFFFFFFFFFFFFF = "leave this one" (the Win32 convention for a suspended update).
+    auto used = [](const uint64_t* v) { return v && *v != ~0ull; };
+    if (used(creation)) { // birth time: only setattrlist can set it
+        struct attrlist al{};
+        al.bitmapcount = ATTR_BIT_MAP_COUNT;
+        al.commonattr = ATTR_CMN_CRTIME;
+        timespec ts = FileTimeToTimespec(*creation);
+        if (::fsetattrlist(fd, &al, &ts, sizeof(ts), 0) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return WIN32_FALSE;
+        }
+    }
+    if (used(access) || used(write)) {
+        timespec times[2];
+        times[0].tv_sec = 0; times[0].tv_nsec = UTIME_OMIT; // atime
+        times[1].tv_sec = 0; times[1].tv_nsec = UTIME_OMIT; // mtime
+        if (used(access)) times[0] = FileTimeToTimespec(*access);
+        if (used(write)) times[1] = FileTimeToTimespec(*write);
+        if (::futimens(fd, times) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return WIN32_FALSE;
+        }
+    }
     SetLastError(ERROR_SUCCESS);
     return WIN32_TRUE;
 }
