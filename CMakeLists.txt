@@ -699,6 +699,12 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME win32_cred COMMAND test_win32_cred)
 
+    # ---- shims-w ----
+    add_executable(test_x86_shims_wnd tests/test_x86_shims_wnd.cpp)
+    target_link_libraries(test_x86_shims_wnd PRIVATE macky_core)
+    target_compile_options(test_x86_shims_wnd PRIVATE -UNDEBUG)
+    add_test(NAME x86_shims_wnd COMMAND test_x86_shims_wnd)
+
     # Tests rely on assert(); keep it active even in Release (-DNDEBUG would compile the
     # checks, and the calls inside them, away and every test would pass without running).
     foreach(macky_test test_win32_vfs test_x86_recomp test_shader_translator test_audio_winmm test_win32_system test_x86_hybrid test_ddraw_blit test_d3d9_bridge test_ddraw test_ddraw_presenter test_shader_aot test_dinput8 test_d3d9_to_gpu test_gpu_metal4 test_d3d9_gpu_vs_ref test_steam_bridge test_x86_guest_modules)
