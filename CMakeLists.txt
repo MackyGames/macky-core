@@ -92,6 +92,9 @@ add_library(macky_core STATIC
     src/win32_shims/winmm.cpp
     src/win32_shims/host_dialog.cpp
     src/win32_shims/win32_keyboard.cpp
+    src/win32_shims/win32_window.cpp
+    src/win32_shims/win32_clipboard.mm
+    src/win32_shims/host_cursor.cpp
     src/win32_shims/host_dialog.mm
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
@@ -99,6 +102,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
+    src/x64_recomp/x64_shims_user32_windows.cpp
     src/x64_recomp/x64_printf.cpp
     src/x64_recomp/x64_paths.cpp
     src/x64_recomp/x64_time.cpp
@@ -146,6 +150,7 @@ set_source_files_properties(
     src/diag_export/diag_export.mm
     src/shared_cache/shared_cache.mm
     src/win32_shims/host_dialog.mm
+    src/win32_shims/win32_clipboard.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
 )

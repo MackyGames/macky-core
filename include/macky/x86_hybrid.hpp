@@ -2,6 +2,7 @@
 
 #include "macky/pe_loader.hpp"
 #include "macky/win32_keyboard.hpp"
+#include "macky/win32_window.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -258,44 +259,26 @@ public:
         uint32_t wparam = 0;
         uint32_t lparam = 0;
     };
+    // Host input lives in the USER32 model shared with the x64 executor (macky/win32_window.hpp).
     void PostHostWindowEvent(uint32_t message, uint32_t wparam, uint32_t lparam) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        host_events_.push_back(HostWindowEvent{message, wparam, lparam});
-        async_keys_.OnInputMessage(message, wparam, lparam); // real-time state (GetAsyncKeyState)
-        has_host_events_.store(true, std::memory_order_release);
+        host_input_.Post(message, wparam, lparam); // also updates the real-time (GetAsyncKeyState) table
     }
     // Keyboard state as the guest sees it. GetAsyncKeyState reads the real-time table (updated when
     // the host posts); GetKeyState/GetKeyboardState read the synchronized one, which the window
     // manager advances as the guest retrieves each key message, like Windows' input-synchronized state.
-    int16_t AsyncKeyState(uint32_t vk) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        return async_keys_.GetKeyState(vk);
-    }
-    int16_t SyncKeyState(uint32_t vk) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        return sync_keys_.GetKeyState(vk);
-    }
-    void SyncKeyboardState(uint8_t out[256]) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        sync_keys_.GetKeyboardState(out);
-    }
-    void AdvanceSyncKeys(uint32_t message, uint32_t wparam, uint32_t lparam) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        sync_keys_.OnInputMessage(message, wparam, lparam);
-    }
+    int16_t AsyncKeyState(uint32_t vk) { return host_input_.AsyncKeyState(vk); }
+    int16_t SyncKeyState(uint32_t vk) { return host_input_.SyncKeyState(vk); }
+    void SyncKeyboardState(uint8_t out[256]) { host_input_.SyncKeyboardState(out); }
+    void AdvanceSyncKeys(uint32_t message, uint32_t wparam, uint32_t lparam) { host_input_.AdvanceSync(message, wparam, lparam); }
     // Caps/Num/Scroll lock as the host reports it (SDL_GetModState), in both tables.
-    void SetHostKeyToggle(uint32_t vk, bool on) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        async_keys_.SetToggle(vk, on);
-        sync_keys_.SetToggle(vk, on);
-    }
+    void SetHostKeyToggle(uint32_t vk, bool on) { host_input_.SetToggle(vk, on); }
     void DrainHostWindowEvents(std::vector<HostWindowEvent>& out) {
-        if (!has_host_events_.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        out.insert(out.end(), host_events_.begin(), host_events_.end());
-        host_events_.clear();
-        has_host_events_.store(false, std::memory_order_release);
+        std::vector<win32wnd::HostInput::Event> ev;
+        host_input_.Drain(ev);
+        for (const auto& e : ev)
+            out.push_back(HostWindowEvent{e.message, static_cast<uint32_t>(e.wparam), static_cast<uint32_t>(e.lparam)});
     }
+    win32wnd::HostInput& HostInput() { return host_input_; }
 
     void RequestStop() { stop_requested_.store(true, std::memory_order_relaxed); }
     bool StopRequested() const { return stop_requested_.load(std::memory_order_relaxed); }
@@ -618,11 +601,7 @@ private:
     void* present_layer_ = nullptr;
     std::array<int32_t, 4> present_src_{};
     bool present_src_set_ = false;
-    std::mutex host_events_mutex_;
-    win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_
-    win32kbd::KeyStateTable sync_keys_;  // guarded by host_events_mutex_
-    std::vector<HostWindowEvent> host_events_;
-    std::atomic<bool> has_host_events_{false};
+    win32wnd::HostInput host_input_;
     std::atomic<bool> stop_requested_{false};
 
     std::unordered_map<uint32_t, LiftedCallFn> lifted_fns_;

@@ -1,0 +1,1581 @@
+// USER32 windows, messages, input, cursor, clipboard and MessageBox for PE32+ guests (see the
+// header). The model (classes, HWNDs, per-thread queues, focus, host input, cursor, clipboard) is
+// macky/win32_window.hpp, shared with the x86 executor; this file moves arguments between guest
+// memory (Win64 ABI, UTF-16) and it, and runs window procedures with the synchronous CallGuest.
+//
+// Structure layouts are the x64 ones from winuser.h: MSG 48 bytes (hwnd 0, message 8, wParam 16,
+// lParam 24, time 32, pt 36, lPrivate 44); WNDCLASSEXW 80 (lpfnWndProc 8, cbClsExtra 16,
+// cbWndExtra 20, hInstance 24, hIcon 32, hCursor 40, hbrBackground 48, lpszMenuName 56,
+// lpszClassName 64, hIconSm 72); WNDCLASSW 72 (same offsets, style at 0); CREATESTRUCTW 80
+// (lpCreateParams 0, hInstance 8, hMenu 16, hwndParent 24, cy 32, cx 36, y 40, x 44, style 48,
+// lpszName 56, lpszClass 64, dwExStyle 72); PAINTSTRUCT 72 (hdc 0, fErase 8, rcPaint 12);
+// WINDOWPLACEMENT 44; INPUT 40 (type 0, union 8).
+
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
+
+#include "macky/dxgi/dxgi_device.hpp"
+#include "macky/host_dialog.hpp"
+#include "macky/win32_keyboard.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace macky {
+
+using namespace win32wnd;
+
+// ---- X64Windowing ----------------------------------------------------------------------------------
+
+void X64Windowing::SetHost(HostWindowHooks hooks) { windows.SetHooks(std::move(hooks)); }
+
+void X64Windowing::SetKeyToggle(uint32_t vk, bool on) {
+    input.SetToggle(vk, on);
+    windows.SetSyncToggle(vk, on);
+}
+
+void X64Windowing::SetAppActive(bool active) { input.Post(WM_ACTIVATEAPP, active ? 1 : 0, 0); }
+
+bool X64Windowing::WindowRect(uint64_t hwnd, int32_t r[4]) {
+    Window w;
+    if (!windows.Snapshot(hwnd, &w)) return false;
+    r[0] = w.x;
+    r[1] = w.y;
+    r[2] = w.x + w.w;
+    r[3] = w.y + w.h;
+    return true;
+}
+
+bool X64Windowing::ClientScreenRect(uint64_t hwnd, int32_t r[4]) {
+    Window w;
+    if (!windows.Snapshot(hwnd, &w)) return false;
+    w.ClientOrigin(&r[0], &r[1]);
+    r[2] = r[0] + w.ClientW();
+    r[3] = r[1] + w.ClientH();
+    return true;
+}
+
+void X64Windowing::SetThreadsRunConcurrently(bool on) {
+    std::lock_guard<std::mutex> lock(mu_);
+    concurrent_ = on;
+}
+bool X64Windowing::ThreadsRunConcurrently() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return concurrent_;
+}
+
+namespace {
+
+std::mutex g_of_mu;
+std::map<const X64HybridExecutor*, std::weak_ptr<X64Windowing>> g_of;
+
+using R = X64CpuState;
+
+constexpr uint64_t kTebLastError = 0x68;
+constexpr uint64_t kTebClientIdThread = 0x48;
+constexpr uint32_t kErrorAccessDenied = 5, kErrorInvalidHandle = 6, kErrorInvalidParameter = 87,
+                   kErrorInsufficientBuffer = 122, kErrorNoAccess = 998, kErrorInvalidWindowHandle = 1400,
+                   kErrorInvalidMenuHandle = 1401, kErrorCannotFindWndClass = 1407, kErrorClassAlreadyExists = 1410,
+                   kErrorInvalidIndex = 1413, kErrorClipboardNotOpen = 1418, kErrorControlIdNotFound = 1421,
+                   kErrorInvalidThreadId = 1444, kErrorNoScrollbars = 1447, kErrorResourceTypeNotFound = 1813,
+                   kErrorResourceNameNotFound = 1814, kErrorNoneMapped = 1332;
+constexpr uint64_t kHdcBase = 0x0D000000u;
+constexpr uint64_t kIconBase = 0x00C30000u;
+constexpr uint64_t kWindowStation = 0x000000A0u;
+constexpr uint32_t WM_MOUSEACTIVATE = 0x0021, SC_CLOSE = 0xF060, VK_F4 = 0x73;
+constexpr uint32_t TME_HOVER = 1, TME_LEAVE = 2, TME_QUERY = 0x40000000u, TME_CANCEL = 0x80000000u;
+constexpr int32_t GWLP_WNDPROC = -4, GWLP_HINSTANCE = -6, GWLP_HWNDPARENT = -8, GWLP_ID = -12, GWL_STYLE = -16,
+                  GWL_EXSTYLE = -20, GWLP_USERDATA = -21;
+constexpr uint32_t WS_EX_LAYERED = 0x00080000u;
+
+void Ret(X64CpuState& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; }
+
+uint64_t Teb(const X64CpuState& cpu) { return cpu.gs_base ? cpu.gs_base : X64HybridExecutor::kTebVa; }
+void SetLastError(X64CpuState& cpu, X64HybridExecutor& e, uint32_t code) { e.WriteU32(Teb(cpu) + kTebLastError, code); }
+
+// GetCurrentThreadId of the calling guest thread: TEB.ClientId.UniqueThread.
+uint32_t Tid(const X64CpuState& cpu, const X64HybridExecutor& e) {
+    uint64_t t = 0;
+    if (!e.ReadU64(Teb(cpu) + kTebClientIdThread, t) || t == 0) return X64HybridExecutor::kGuestThreadId;
+    return static_cast<uint32_t>(t);
+}
+
+std::u16string ReadW(const X64HybridExecutor& e, uint64_t va, size_t max_len = 32768) {
+    std::u16string s;
+    for (size_t i = 0; va && i < max_len; ++i) {
+        char16_t c = 0;
+        if (!e.ReadMem(va + 2 * i, &c, 2) || c == 0) break;
+        s.push_back(c);
+    }
+    return s;
+}
+
+// Copies s (truncated to cch - 1) plus NUL; returns the characters copied.
+uint64_t WriteW(X64HybridExecutor& e, uint64_t va, const std::u16string& s, uint64_t cch) {
+    if (!va || cch == 0) return 0;
+    const size_t n = std::min<uint64_t>(s.size(), cch - 1);
+    std::u16string t = s.substr(0, n);
+    t.push_back(0);
+    e.WriteMem(va, t.data(), 2 * t.size());
+    return n;
+}
+
+// Class name argument: an atom (<= 0xFFFF) or a UTF-16 string.
+std::string ClassArg(const X64HybridExecutor& e, uint64_t v, bool* is_atom) {
+    *is_atom = v <= 0xFFFF;
+    if (*is_atom) return std::to_string(v);
+    return Utf16ToUtf8(ReadW(e, v, 256));
+}
+
+struct PrimaryRect {
+    int32_t r[4] = {0, 0, 1920, 1080};
+    PrimaryRect() {
+        const auto outs = dxgi::EnumerateOutputs();
+        if (!outs.empty()) {
+            r[0] = outs.front().left;
+            r[1] = outs.front().top;
+            r[2] = outs.front().right;
+            r[3] = outs.front().bottom;
+        }
+    }
+};
+
+// Per-executor state beyond the shared model.
+struct State {
+    std::shared_ptr<X64Windowing> w;
+    std::mutex mu;
+    std::set<std::string> logged;
+    std::map<uint64_t, uint32_t> tracking;       // TrackMouseEvent flags per window
+    std::map<uint32_t, uint64_t> clip_handles;   // GetClipboardData blocks the clipboard owns
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> layered; // SetLayeredWindowAttributes
+    uint32_t sticky = 6, toggle = 6, filter = 6; // SKF/TKF/FKF_AVAILABLE | _HOTKEYACTIVE
+    bool screensaver = false;
+    std::unique_ptr<PrimaryRect> primary;
+
+    void LogOnce(const std::string& what) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (logged.insert(what).second) std::fprintf(stderr, "[x64 user32] %s\n", what.c_str());
+    }
+    void Primary(int32_t r[4]) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!primary) primary = std::make_unique<PrimaryRect>();
+        std::memcpy(r, primary->r, 16);
+    }
+};
+
+// One import call: the executor, the shared state, and whether a guest call stopped the run.
+struct Ctx {
+    X64HybridExecutor& e;
+    X64CpuState& cpu;
+    State& s;
+    uint32_t tid;
+    bool failed = false;
+    WindowManager& wm() { return s.w->windows; }
+};
+
+uint64_t DefProc(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);
+uint64_t Send(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);
+bool DestroyWindowImpl(Ctx& c, uint64_t hwnd);
+
+uint64_t CallProc(Ctx& c, uint64_t proc, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    if (c.failed) return 0;
+    if (!proc) return DefProc(c, hwnd, msg, wp, lp);
+    if (c.wm().Trace())
+        std::fprintf(stderr, "[wnd] send hwnd=0x%llx msg=0x%x wp=0x%llx lp=0x%llx\n", static_cast<unsigned long long>(hwnd), msg,
+                     static_cast<unsigned long long>(wp), static_cast<unsigned long long>(lp));
+    const uint64_t r = c.e.CallGuest(proc, {hwnd, msg, wp, lp});
+    if (c.e.GuestCallFailed()) c.failed = true;
+    return r;
+}
+
+// Runs the messages other threads sent to the calling thread's windows (before its posted ones).
+void ProcessSent(Ctx& c) {
+    while (!c.failed) {
+        auto sm = c.wm().TakeSent(c.tid);
+        if (!sm) return;
+        Window w;
+        const uint64_t r = c.wm().Snapshot(sm->msg.hwnd, &w)
+                               ? CallProc(c, w.wndproc, sm->msg.hwnd, sm->msg.message, sm->msg.wparam, sm->msg.lparam)
+                               : 0;
+        sm->Complete(r);
+    }
+}
+
+uint64_t Send(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    if (c.failed) return 0;
+    Window w;
+    if (!c.wm().Snapshot(hwnd, &w)) return 0;
+    if (w.owner_tid != c.tid) {
+        Message m;
+        m.hwnd = hwnd;
+        m.message = msg;
+        m.wparam = wp;
+        m.lparam = lp;
+        auto sm = c.wm().QueueSent(w.owner_tid, m);
+        if (!c.s.w->ThreadsRunConcurrently()) {
+            c.s.LogOnce("SendMessage a una ventana de otro hilo (tid " + std::to_string(w.owner_tid) +
+                        "): encolado para su dueño; sin hilos concurrentes el remitente no puede esperar y recibe 0");
+            return 0;
+        }
+        uint64_t r = 0;
+        while (!sm->Wait(5, &r)) {
+            ProcessSent(c); // a thread waiting in SendMessage still answers the messages sent to it
+            if (c.failed) return 0;
+        }
+        return r;
+    }
+    return CallProc(c, w.wndproc, hwnd, msg, wp, lp);
+}
+
+void SendShow(Ctx& c, const Window& w, bool activate, bool with_size) {
+    for (const Message& m : WindowManager::ShowMessages(w, c.tid, activate, with_size)) {
+        Send(c, w.hwnd, m.message, m.wparam, m.lparam);
+        if (c.failed) return;
+    }
+}
+
+// ShowWindow(hwnd, nCmdShow) body: returns whether the window was visible before.
+bool ShowImpl(Ctx& c, uint64_t hwnd, uint32_t cmd) {
+    const bool show = cmd != 0; // SW_HIDE
+    const bool activate = cmd != 4 && cmd != 7 && cmd != 8; // SW_SHOWNOACTIVATE / SHOWMINNOACTIVE / SHOWNA
+    bool was = false, with_size = false;
+    Window snap;
+    {
+        std::lock_guard<std::mutex> lock(c.wm().Mutex());
+        Window* w = c.wm().FindLocked(hwnd);
+        if (!w) return false;
+        was = w->visible;
+        w->visible = show;
+        if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
+        if (show && !was) w->invalid = true;
+        with_size = show && !w->size_sent;
+        if (with_size) w->size_sent = true;
+        snap = *w;
+    }
+    const HostWindowHooks hooks = c.wm().Hooks();
+    if (show != was && hooks.show && snap.layer) hooks.show(hwnd, show);
+    if (show && !was) {
+        if (activate && snap.parent == 0) {
+            c.wm().SetActive(hwnd);
+            if (hooks.activate && snap.layer) hooks.activate(hwnd);
+        }
+        SendShow(c, snap, activate, with_size);
+    } else if (!show && was) {
+        Send(c, hwnd, WM_SHOWWINDOW, 0, 0);
+    }
+    return was;
+}
+
+// Moves / resizes (screen pixels for top-level windows) and sends WM_MOVE / WM_SIZE.
+void MoveImpl(Ctx& c, uint64_t hwnd, bool move, int32_t x, int32_t y, bool size, int32_t cx, int32_t cy, bool repaint) {
+    Window snap;
+    bool moved = false, resized = false;
+    {
+        std::lock_guard<std::mutex> lock(c.wm().Mutex());
+        Window* w = c.wm().FindLocked(hwnd);
+        if (!w) return;
+        if (move && (w->x != x || w->y != y)) { w->x = x; w->y = y; moved = true; }
+        if (size && (w->w != cx || w->h != cy)) { w->w = std::max(0, cx); w->h = std::max(0, cy); resized = true; }
+        if ((resized || repaint) && w->visible) w->invalid = true;
+        snap = *w;
+    }
+    if (!moved && !resized) return;
+    const HostWindowHooks hooks = c.wm().Hooks();
+    if (hooks.move && snap.layer) hooks.move(hwnd, snap.x, snap.y, snap.w, snap.h, snap.ClientW(), snap.ClientH());
+    if (moved) {
+        int32_t ox, oy;
+        snap.ClientOrigin(&ox, &oy);
+        Send(c, hwnd, WM_MOVE, 0, WindowManager::SizeLParam(ox, oy));
+    }
+    if (resized) Send(c, hwnd, WM_SIZE, 0, WindowManager::SizeLParam(snap.ClientW(), snap.ClientH()));
+}
+
+bool DestroyWindowImpl(Ctx& c, uint64_t hwnd) {
+    Window w;
+    if (!c.wm().Snapshot(hwnd, &w)) {
+        SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+        return false;
+    }
+    if (w.owner_tid != c.tid) {
+        SetLastError(c.cpu, c.e, kErrorAccessDenied); // another thread's window
+        return false;
+    }
+    const HostWindowHooks hooks = c.wm().Hooks();
+    if (w.visible && hooks.show && w.layer) hooks.show(hwnd, false);
+    Send(c, hwnd, WM_DESTROY, 0, 0);
+    for (uint64_t child : c.wm().Children(hwnd)) {
+        if (c.failed) break;
+        DestroyWindowImpl(c, child);
+    }
+    Send(c, hwnd, WM_NCDESTROY, 0, 0);
+    if (hooks.destroy && w.layer) hooks.destroy(hwnd);
+    c.wm().RemoveWindow(hwnd);
+    if (c.wm().Trace()) std::fprintf(stderr, "[wnd] DestroyWindow hwnd=0x%llx\n", static_cast<unsigned long long>(hwnd));
+    return true;
+}
+
+void SetTitle(Ctx& c, uint64_t hwnd, const std::u16string& t) {
+    bool has_layer = false;
+    {
+        std::lock_guard<std::mutex> lock(c.wm().Mutex());
+        Window* w = c.wm().FindLocked(hwnd);
+        if (!w) return;
+        w->title = t;
+        has_layer = w->layer != nullptr;
+    }
+    const HostWindowHooks hooks = c.wm().Hooks();
+    if (hooks.set_title && has_layer) hooks.set_title(hwnd, Utf16ToUtf8(t));
+}
+
+// DefWindowProcW: what the defaults of a window class do (winuser.h DefWindowProc remarks).
+uint64_t DefProc(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    switch (msg) {
+        case WM_NCCREATE: {
+            uint64_t name = 0;
+            if (lp && c.e.ReadU64(lp + 56, name) && name) SetTitle(c, hwnd, ReadW(c.e, name, 4096));
+            return 1;
+        }
+        case WM_CLOSE: DestroyWindowImpl(c, hwnd); return 0;
+        case WM_PAINT: c.wm().Validate(hwnd); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_NCACTIVATE: return 1;
+        case WM_NCHITTEST: return HTCLIENT;
+        case WM_MOUSEACTIVATE: return 1; // MA_ACTIVATE
+        case WM_SETCURSOR: {
+            Window w;
+            if ((lp & 0xFFFF) == HTCLIENT && c.wm().Snapshot(hwnd, &w) && w.class_cursor) {
+                c.s.w->cursor.Set(w.class_cursor);
+                return 1;
+            }
+            return 0;
+        }
+        case WM_ACTIVATE:
+            if ((wp & 0xFFFF) != 0) c.wm().SetFocus(hwnd);
+            return 0;
+        case WM_SETTEXT: SetTitle(c, hwnd, ReadW(c.e, lp, 4096)); return 1;
+        case WM_GETTEXT: {
+            Window w;
+            return c.wm().Snapshot(hwnd, &w) ? WriteW(c.e, lp, w.title, wp) : 0;
+        }
+        case WM_GETTEXTLENGTH: {
+            Window w;
+            return c.wm().Snapshot(hwnd, &w) ? w.title.size() : 0;
+        }
+        case WM_SYSCOMMAND:
+            if ((wp & 0xFFF0) == SC_CLOSE) Send(c, hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        case WM_SYSKEYDOWN:
+            if (wp == VK_F4 && (lp & (1ull << 29))) { // Alt+F4
+                Message m;
+                m.hwnd = hwnd;
+                m.message = WM_SYSCOMMAND;
+                m.wparam = SC_CLOSE;
+                c.wm().PostToWindow(c.tid, m);
+            }
+            return 0;
+        default: return 0;
+    }
+}
+
+void WriteMsg(X64HybridExecutor& e, uint64_t va, const Message& m, uint32_t time) {
+    if (!va) return;
+    uint8_t b[48] = {};
+    std::memcpy(b + 0, &m.hwnd, 8);
+    std::memcpy(b + 8, &m.message, 4);
+    std::memcpy(b + 16, &m.wparam, 8);
+    std::memcpy(b + 24, &m.lparam, 8);
+    std::memcpy(b + 32, &time, 4);
+    std::memcpy(b + 36, &m.pt_x, 4);
+    std::memcpy(b + 40, &m.pt_y, 4);
+    e.WriteMem(va, b, sizeof(b));
+}
+
+// WM_MOUSELEAVE / WM_MOUSEHOVER from the host reach a window only while TrackMouseEvent asked for
+// them, once per request (TrackMouseEvent remarks).
+bool TrackingAllows(State& s, const Message& m) {
+    if (m.message != WM_MOUSELEAVE && m.message != WM_MOUSEHOVER) return true;
+    if (!m.hw) return true;
+    std::lock_guard<std::mutex> lock(s.mu);
+    auto it = s.tracking.find(m.hwnd);
+    const uint32_t need = m.message == WM_MOUSELEAVE ? TME_LEAVE : TME_HOVER;
+    if (it == s.tracking.end() || !(it->second & need)) return false;
+    it->second &= ~need;
+    if (!it->second) s.tracking.erase(it);
+    return true;
+}
+
+bool Next(Ctx& c, uint64_t filter, uint32_t lo, uint32_t hi, bool remove, Message& m) {
+    for (;;) {
+        if (!c.wm().NextMessage(c.tid, filter, lo, hi, remove, c.e.VirtualMicros(), &c.s.w->input, m)) return false;
+        if (!remove || TrackingAllows(c.s, m)) return true;
+    }
+}
+
+uint64_t FilterArg(uint64_t h) { return (h == ~0ull || h == 0xFFFFFFFFull) ? ~0ull : h; }
+
+// GWL indices as the LONG / LONG_PTR the guest passes.
+int32_t Index(uint64_t v) { return static_cast<int32_t>(static_cast<uint32_t>(v)); }
+
+// ---- SID helpers (advapi32) -----------------------------------------------------------------------
+
+// The one local user (GetUserName "macky"): S-1-5-21-0-0-0-1000, as an unjoined machine's first user.
+std::vector<uint8_t> UserSid() {
+    std::vector<uint8_t> sid = {1, 5, 0, 0, 0, 0, 0, 5};
+    for (uint32_t sub : {21u, 0u, 0u, 0u, 1000u})
+        for (int i = 0; i < 4; ++i) sid.push_back(static_cast<uint8_t>(sub >> (8 * i)));
+    return sid;
+}
+
+} // namespace
+
+std::shared_ptr<X64Windowing> X64WindowingOf(const X64HybridExecutor& ex) {
+    std::lock_guard<std::mutex> lock(g_of_mu);
+    auto it = g_of.find(&ex);
+    return it == g_of.end() ? nullptr : it->second.lock();
+}
+
+std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex) {
+    auto st = std::make_shared<State>();
+    st->w = std::make_shared<X64Windowing>();
+    {
+        std::lock_guard<std::mutex> lock(g_of_mu);
+        g_of[&ex] = st->w;
+    }
+    std::weak_ptr<X64Windowing> weak = st->w;
+    st->w->input.SetWake([weak] {
+        if (auto w = weak.lock()) w->windows.Wake();
+    });
+
+    using H = std::function<bool(Ctx&)>;
+    auto reg = [&ex, st](const char* name, H body, const char* dll = "user32.dll") {
+        X64HybridExecutor::ImportHandler h = [st, body](X64CpuState& cpu, X64HybridExecutor& e) {
+            Ctx c{e, cpu, *st, Tid(cpu, e)};
+            const bool ok = body(c);
+            return ok && !c.failed;
+        };
+        ex.RegisterImport(name, h);
+        ex.RegisterImport(std::string(dll) + "!" + name, h);
+    };
+    auto A = [](Ctx& c, int i) { return c.e.Arg(i); };
+
+    // ---- classes ----
+    // ATOM RegisterClassExW(const WNDCLASSEXW*) / RegisterClassW(const WNDCLASSW*)
+    auto register_class = [A](bool ex_form) {
+        return [A, ex_form](Ctx& c) {
+            const uint64_t p = A(c, 0);
+            uint32_t cb = 0, style = 0, cls_extra = 0, wnd_extra = 0;
+            uint64_t proc = 0, inst = 0, icon = 0, cursor = 0, brush = 0, name = 0;
+            if (!p || (ex_form && (!c.e.ReadU32(p, cb) || cb != 80))) {
+                SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+                Ret(c.cpu, 0);
+                return true;
+            }
+            c.e.ReadU32(p + (ex_form ? 4 : 0), style);
+            c.e.ReadU64(p + 8, proc);
+            c.e.ReadU32(p + 16, cls_extra);
+            c.e.ReadU32(p + 20, wnd_extra);
+            c.e.ReadU64(p + 24, inst);
+            c.e.ReadU64(p + 32, icon);
+            c.e.ReadU64(p + 40, cursor);
+            c.e.ReadU64(p + 48, brush);
+            c.e.ReadU64(p + 64, name);
+            WndClass k;
+            k.style = style;
+            k.wndproc = proc;
+            k.cls_extra = cls_extra;
+            k.wnd_extra = std::min<uint32_t>(wnd_extra, 40000);
+            k.hinstance = inst;
+            k.icon = icon;
+            k.cursor = cursor;
+            k.background = brush;
+            bool is_atom = false;
+            const std::string n = ClassArg(c.e, name, &is_atom);
+            const uint16_t atom = c.wm().RegisterClass(n, is_atom, k);
+            if (!atom) SetLastError(c.cpu, c.e, kErrorClassAlreadyExists);
+            Ret(c.cpu, atom);
+            return true;
+        };
+    };
+    reg("RegisterClassExW", register_class(true));
+    reg("RegisterClassW", register_class(false));
+    reg("UnregisterClassW", [A](Ctx& c) {
+        bool is_atom = false;
+        const std::string n = ClassArg(c.e, A(c, 0), &is_atom);
+        const bool ok = c.wm().UnregisterClass(n, is_atom);
+        if (!ok) SetLastError(c.cpu, c.e, kErrorCannotFindWndClass);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+
+    // ---- windows ----
+    // HWND CreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight,
+    //                      hWndParent, hMenu, hInstance, lpParam)
+    reg("CreateWindowExW", [A](Ctx& c) {
+        bool is_atom = false;
+        const std::string cname = ClassArg(c.e, A(c, 1), &is_atom);
+        WndClass cls;
+        if (!c.wm().FindClass(cname, is_atom, &cls)) {
+            SetLastError(c.cpu, c.e, kErrorCannotFindWndClass);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        Window w;
+        w.wndproc = cls.wndproc;
+        w.class_key = cls.key;
+        w.class_cursor = cls.cursor;
+        w.extra.assign(cls.wnd_extra, 0);
+        w.ex_style = static_cast<uint32_t>(A(c, 0));
+        w.style = static_cast<uint32_t>(A(c, 3)) & ~WS_VISIBLE; // shown after WM_CREATE
+        const bool want_visible = (static_cast<uint32_t>(A(c, 3)) & WS_VISIBLE) != 0;
+        const auto x = static_cast<int32_t>(A(c, 4)), y = static_cast<int32_t>(A(c, 5));
+        const auto cx = static_cast<int32_t>(A(c, 6)), cy = static_cast<int32_t>(A(c, 7));
+        int32_t pr[4];
+        c.s.Primary(pr);
+        // CW_USEDEFAULT: the primary monitor's origin and 3/4 of its size.
+        w.x = x == kCwUseDefault ? pr[0] : x;
+        w.y = x == kCwUseDefault ? pr[1] : y;
+        w.w = cx == kCwUseDefault ? (pr[2] - pr[0]) * 3 / 4 : cx;
+        w.h = cx == kCwUseDefault ? (pr[3] - pr[1]) * 3 / 4 : cy;
+        w.parent = A(c, 8);
+        if (w.parent && !(w.style & WS_CHILD)) { w.owner = w.parent; w.parent = 0; } // owned popup
+        w.id = A(c, 9);
+        w.hinstance = A(c, 10);
+        w.owner_tid = c.tid;
+        w.unicode = true;
+        if (w.parent && !c.wm().Exists(w.parent)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        const uint64_t name_va = A(c, 2);
+        w.title = (name_va && name_va > 0xFFFF) ? ReadW(c.e, name_va, 4096) : std::u16string();
+        const uint64_t hwnd = c.wm().CreateWindow(w);
+        std::fprintf(stderr, "[x64 CreateWindowExW] class='%s' title='%s' style=0x%x ex=0x%x %dx%d at %d,%d -> hwnd=0x%llx\n",
+                     cls.name_utf8.c_str(), Utf16ToUtf8(w.title).c_str(), static_cast<uint32_t>(A(c, 3)), w.ex_style, w.w,
+                     w.h, w.x, w.y, static_cast<unsigned long long>(hwnd));
+
+        // The host's window (top-level only), before the procedure sees the window.
+        const HostWindowHooks hooks = c.wm().Hooks();
+        if (!(w.style & WS_CHILD) && hooks.create) {
+            HostWindowDesc d;
+            d.hwnd = hwnd;
+            d.title_utf8 = Utf16ToUtf8(w.title);
+            d.class_utf8 = cls.name_utf8;
+            d.x = w.x; d.y = w.y; d.width = w.w; d.height = w.h;
+            d.client_width = w.ClientW();
+            d.client_height = w.ClientH();
+            d.style = w.style; d.ex_style = w.ex_style; d.parent = w.owner;
+            void* layer = hooks.create(d);
+            std::lock_guard<std::mutex> lock(c.wm().Mutex());
+            if (Window* p = c.wm().FindLocked(hwnd)) p->layer = layer;
+        }
+
+        // WM_NCCREATE / WM_CREATE with a CREATESTRUCTW in guest memory (freed afterwards).
+        const uint64_t cs = c.e.HeapAlloc(80, true);
+        if (cs) {
+            c.e.WriteU64(cs + 0, A(c, 11));
+            c.e.WriteU64(cs + 8, w.hinstance);
+            c.e.WriteU64(cs + 16, w.id);
+            c.e.WriteU64(cs + 24, A(c, 8));
+            c.e.WriteU32(cs + 32, static_cast<uint32_t>(w.h));
+            c.e.WriteU32(cs + 36, static_cast<uint32_t>(w.w));
+            c.e.WriteU32(cs + 40, static_cast<uint32_t>(w.y));
+            c.e.WriteU32(cs + 44, static_cast<uint32_t>(w.x));
+            c.e.WriteU32(cs + 48, static_cast<uint32_t>(A(c, 3)));
+            c.e.WriteU64(cs + 56, name_va);
+            c.e.WriteU64(cs + 64, A(c, 1));
+            c.e.WriteU32(cs + 72, w.ex_style);
+        }
+        bool ok = Send(c, hwnd, WM_NCCREATE, 0, cs) != 0;
+        if (ok && !c.failed) ok = static_cast<int64_t>(Send(c, hwnd, WM_CREATE, 0, cs)) != -1;
+        if (cs) c.e.HeapFree(cs);
+        if (c.failed) return false;
+        if (!ok || !c.wm().Exists(hwnd)) {
+            if (c.wm().Exists(hwnd)) DestroyWindowImpl(c, hwnd);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        // WM_SIZE + WM_MOVE, then the WS_VISIBLE show.
+        Window snap;
+        if (c.wm().Snapshot(hwnd, &snap)) {
+            {
+                std::lock_guard<std::mutex> lock(c.wm().Mutex());
+                if (Window* p = c.wm().FindLocked(hwnd)) p->size_sent = true;
+            }
+            Send(c, hwnd, WM_SIZE, 0, WindowManager::SizeLParam(snap.ClientW(), snap.ClientH()));
+            int32_t ox, oy;
+            snap.ClientOrigin(&ox, &oy);
+            Send(c, hwnd, WM_MOVE, 0, WindowManager::SizeLParam(ox, oy));
+        }
+        if (want_visible && c.wm().Exists(hwnd)) ShowImpl(c, hwnd, 5); // SW_SHOW
+        Ret(c.cpu, c.wm().Exists(hwnd) ? hwnd : 0);
+        return true;
+    });
+    reg("DestroyWindow", [A](Ctx& c) {
+        Ret(c.cpu, DestroyWindowImpl(c, A(c, 0)) ? 1 : 0);
+        return true;
+    });
+    reg("DefWindowProcW", [A](Ctx& c) {
+        Ret(c.cpu, DefProc(c, A(c, 0), static_cast<uint32_t>(A(c, 1)), A(c, 2), A(c, 3)));
+        return true;
+    });
+    reg("ShowWindow", [A](Ctx& c) {
+        if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, ShowImpl(c, A(c, 0), static_cast<uint32_t>(A(c, 1))) ? 1 : 0);
+        return true;
+    });
+    reg("UpdateWindow", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        if (w.visible && w.invalid) Send(c, w.hwnd, WM_PAINT, 0, 0);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("InvalidateRect", [A](Ctx& c) {
+        if (A(c, 0) && !c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        c.wm().Invalidate(A(c, 0));
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // HDC BeginPaint(HWND, LPPAINTSTRUCT): validates the window; rcPaint = the client area.
+    reg("BeginPaint", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { Ret(c.cpu, 0); return true; }
+        c.wm().Validate(w.hwnd);
+        const uint64_t hdc = kHdcBase | (w.hwnd & 0xFFFFFF);
+        if (const uint64_t ps = A(c, 1)) {
+            uint8_t b[72] = {};
+            std::memcpy(b, &hdc, 8);
+            const uint32_t erase = 1;
+            std::memcpy(b + 8, &erase, 4);
+            const int32_t rc[4] = {0, 0, w.ClientW(), w.ClientH()};
+            std::memcpy(b + 12, rc, 16);
+            c.e.WriteMem(ps, b, sizeof(b));
+        }
+        Ret(c.cpu, hdc);
+        return true;
+    });
+    reg("EndPaint", [](Ctx& c) { Ret(c.cpu, 1); return true; });
+    // HDC GetDC(HWND): a DC handle per window (GDI drawing is not modelled; D3D presents).
+    reg("GetDC", [A](Ctx& c) {
+        if (A(c, 0) && !c.wm().Exists(A(c, 0))) { Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, kHdcBase | (A(c, 0) & 0xFFFFFF) | (A(c, 0) ? 0 : 1));
+        return true;
+    });
+    reg("ReleaseDC", [](Ctx& c) { Ret(c.cpu, 1); return true; });
+    // BOOL MoveWindow(hWnd, X, Y, nWidth, nHeight, bRepaint)
+    reg("MoveWindow", [A](Ctx& c) {
+        if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        MoveImpl(c, A(c, 0), true, static_cast<int32_t>(A(c, 1)), static_cast<int32_t>(A(c, 2)), true,
+                 static_cast<int32_t>(A(c, 3)), static_cast<int32_t>(A(c, 4)), A(c, 5) != 0);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // BOOL SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags)
+    reg("SetWindowPos", [A](Ctx& c) {
+        const uint64_t h = A(c, 0);
+        if (!c.wm().Exists(h)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const auto flags = static_cast<uint32_t>(A(c, 6));
+        if (!(flags & SWP_NOZORDER)) c.wm().BringToTop(h);
+        MoveImpl(c, h, !(flags & SWP_NOMOVE), static_cast<int32_t>(A(c, 2)), static_cast<int32_t>(A(c, 3)), !(flags & SWP_NOSIZE),
+                 static_cast<int32_t>(A(c, 4)), static_cast<int32_t>(A(c, 5)), false);
+        if (flags & SWP_SHOWWINDOW) ShowImpl(c, h, (flags & SWP_NOACTIVATE) ? 8 : 5);
+        else if (flags & SWP_HIDEWINDOW) ShowImpl(c, h, 0);
+        else if (!(flags & SWP_NOACTIVATE) && !(flags & SWP_NOZORDER)) c.wm().SetActive(h);
+        Ret(c.cpu, 1);
+        return true;
+    });
+
+    // LONG_PTR GetWindowLongPtrW / SetWindowLongPtrW, LONG GetWindowLongW / SetWindowLongW
+    auto window_long = [A](bool set, bool ptr) {
+        return [A, set, ptr](Ctx& c) {
+            const uint64_t h = A(c, 0);
+            const int32_t idx = Index(A(c, 1));
+            const uint64_t v = ptr ? A(c, 2) : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(A(c, 2))));
+            uint64_t prev = 0;
+            bool ok = true, style_changed = false;
+            Window snap;
+            {
+                std::lock_guard<std::mutex> lock(c.wm().Mutex());
+                Window* w = c.wm().FindLocked(h);
+                if (!w) {
+                    SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+                    Ret(c.cpu, 0);
+                    return true;
+                }
+                switch (idx) {
+                    case GWLP_WNDPROC: prev = w->wndproc; if (set) w->wndproc = v; break;
+                    case GWLP_HINSTANCE: prev = w->hinstance; if (set) w->hinstance = v; break;
+                    case GWLP_HWNDPARENT: prev = w->parent ? w->parent : w->owner; if (set) w->owner = v; break;
+                    case GWLP_ID: prev = w->id; if (set) w->id = v; break;
+                    case GWL_STYLE:
+                        prev = w->style;
+                        if (set) { w->style = static_cast<uint32_t>(v); w->visible = (w->style & WS_VISIBLE) != 0; style_changed = true; }
+                        break;
+                    case GWL_EXSTYLE: prev = w->ex_style; if (set) { w->ex_style = static_cast<uint32_t>(v); style_changed = true; } break;
+                    case GWLP_USERDATA: prev = w->userdata; if (set) w->userdata = v; break;
+                    default: {
+                        const size_t n = ptr ? 8 : 4;
+                        if (idx < 0 || static_cast<size_t>(idx) + n > w->extra.size()) { ok = false; break; }
+                        std::memcpy(&prev, w->extra.data() + idx, n);
+                        if (set) std::memcpy(w->extra.data() + idx, &v, n);
+                    }
+                }
+                snap = *w;
+            }
+            if (!ok) {
+                SetLastError(c.cpu, c.e, kErrorInvalidIndex);
+                Ret(c.cpu, 0);
+                return true;
+            }
+            if (style_changed) {
+                const HostWindowHooks hooks = c.wm().Hooks();
+                if (hooks.set_style && snap.layer) hooks.set_style(h, snap.style, snap.ex_style);
+            }
+            SetLastError(c.cpu, c.e, 0); // a previous value of 0 is told apart from failure this way
+            Ret(c.cpu, ptr ? prev : (prev & 0xFFFFFFFFull));
+            return true;
+        };
+    };
+    reg("GetWindowLongPtrW", window_long(false, true));
+    reg("SetWindowLongPtrW", window_long(true, true));
+    reg("GetWindowLongW", window_long(false, false));
+    reg("SetWindowLongW", window_long(true, false));
+
+    // BOOL GetWindowPlacement(HWND, WINDOWPLACEMENT*): length, flags, showCmd, ptMinPosition,
+    // ptMaxPosition, rcNormalPosition (screen = workspace here: no taskbar).
+    reg("GetWindowPlacement", [A](Ctx& c) {
+        Window w;
+        const uint64_t p = A(c, 1);
+        if (!c.wm().Snapshot(A(c, 0), &w) || !p) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const int32_t v[11] = {44, 0, 1 /*SW_SHOWNORMAL*/, -1, -1, -1, -1, w.x, w.y, w.x + w.w, w.y + w.h};
+        c.e.WriteMem(p, v, sizeof(v));
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("SetWindowPlacement", [A](Ctx& c) {
+        int32_t v[11] = {};
+        const uint64_t h = A(c, 0);
+        if (!c.wm().Exists(h) || !A(c, 1) || !c.e.ReadMem(A(c, 1), v, sizeof(v))) {
+            SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        MoveImpl(c, h, true, v[7], v[8], true, v[9] - v[7], v[10] - v[8], false);
+        ShowImpl(c, h, static_cast<uint32_t>(v[2]));
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // int GetWindowTextW(hWnd, lpString, nMaxCount) / BOOL SetWindowTextW(hWnd, lpString): through
+    // WM_GETTEXT / WM_SETTEXT, as for a window of this process.
+    reg("GetWindowTextW", [A](Ctx& c) {
+        if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const auto max = static_cast<int32_t>(A(c, 2));
+        Ret(c.cpu, max > 0 ? Send(c, A(c, 0), WM_GETTEXT, static_cast<uint64_t>(max), A(c, 1)) : 0);
+        return true;
+    });
+    reg("SetWindowTextW", [A](Ctx& c) {
+        if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Send(c, A(c, 0), WM_SETTEXT, 0, A(c, 1));
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("IsWindow", [A](Ctx& c) { Ret(c.cpu, c.wm().Exists(A(c, 0)) ? 1 : 0); return true; });
+    reg("IsWindowUnicode", [A](Ctx& c) {
+        Window w;
+        Ret(c.cpu, c.wm().Snapshot(A(c, 0), &w) && w.unicode ? 1 : 0);
+        return true;
+    });
+    reg("IsChild", [A](Ctx& c) {
+        uint64_t h = A(c, 1);
+        for (int i = 0; i < 64 && h; ++i) {
+            Window w;
+            if (!c.wm().Snapshot(h, &w) || !(w.style & WS_CHILD)) break;
+            if (w.parent == A(c, 0)) { Ret(c.cpu, 1); return true; }
+            h = w.parent;
+        }
+        Ret(c.cpu, 0);
+        return true;
+    });
+    // BOOL EnableWindow(hWnd, bEnable): nonzero when the window was disabled before.
+    reg("EnableWindow", [A](Ctx& c) {
+        bool was_disabled = false, changed = false;
+        const bool en = A(c, 1) != 0;
+        {
+            std::lock_guard<std::mutex> lock(c.wm().Mutex());
+            Window* w = c.wm().FindLocked(A(c, 0));
+            if (!w) { Ret(c.cpu, 0); return true; }
+            was_disabled = !w->enabled;
+            changed = w->enabled != en;
+            w->enabled = en;
+            if (en) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
+        }
+        if (changed) Send(c, A(c, 0), WM_ENABLE, en ? 1 : 0, 0);
+        Ret(c.cpu, was_disabled ? 1 : 0);
+        return true;
+    });
+    reg("BringWindowToTop", [A](Ctx& c) {
+        if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        c.wm().BringToTop(A(c, 0));
+        c.wm().SetActive(A(c, 0));
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // HWND FindWindowW(lpClassName, lpWindowName): top-level windows of this process.
+    reg("FindWindowW", [A](Ctx& c) {
+        std::string key;
+        if (A(c, 0)) {
+            bool is_atom = false;
+            const std::string n = ClassArg(c.e, A(c, 0), &is_atom);
+            key = WindowManager::ClassKey(n, is_atom);
+        }
+        std::u16string title;
+        if (A(c, 1)) title = ReadW(c.e, A(c, 1), 4096);
+        const uint64_t h = c.wm().FindWindowByName(key, A(c, 1) ? &title : nullptr);
+        if (!h) SetLastError(c.cpu, c.e, 2); // ERROR_FILE_NOT_FOUND, as FindWindow leaves it
+        Ret(c.cpu, h);
+        return true;
+    });
+    // BOOL FlashWindowEx(PFLASHWINFO): the Dock is not bounced; returns "was not active" (0).
+    reg("FlashWindowEx", [](Ctx& c) { Ret(c.cpu, 0); return true; });
+    reg("GetLastActivePopup", [A](Ctx& c) { Ret(c.cpu, c.wm().Exists(A(c, 0)) ? A(c, 0) : 0); return true; });
+    reg("GetMenu", [](Ctx& c) { Ret(c.cpu, 0); return true; }); // no window has a menu bar
+    reg("DestroyMenu", [](Ctx& c) {
+        SetLastError(c.cpu, c.e, kErrorInvalidMenuHandle); // no menus are ever created
+        Ret(c.cpu, 0);
+        return true;
+    });
+    reg("GetScrollPos", [](Ctx& c) {
+        SetLastError(c.cpu, c.e, kErrorNoScrollbars);
+        Ret(c.cpu, 0);
+        return true;
+    });
+    // BOOL SetLayeredWindowAttributes(hwnd, crKey, bAlpha, dwFlags): needs WS_EX_LAYERED.
+    reg("SetLayeredWindowAttributes", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w) || !(w.ex_style & WS_EX_LAYERED)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            c.s.layered[w.hwnd] = {static_cast<uint32_t>(A(c, 1)), static_cast<uint32_t>(A(c, 2) & 0xFF)};
+        }
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // HWND WindowFromPoint(POINT): the POINT arrives by value in RCX (x low, y high).
+    reg("WindowFromPoint", [A](Ctx& c) {
+        const uint64_t p = A(c, 0);
+        Ret(c.cpu, c.wm().WindowFromPoint(static_cast<int32_t>(p & 0xFFFFFFFF), static_cast<int32_t>(p >> 32)));
+        return true;
+    });
+
+    // ---- activation, focus, capture ----
+    reg("GetActiveWindow", [](Ctx& c) { Ret(c.cpu, c.wm().ActiveWindow()); return true; });
+    reg("GetForegroundWindow", [](Ctx& c) { Ret(c.cpu, c.wm().ActiveWindow()); return true; });
+    reg("SetForegroundWindow", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { Ret(c.cpu, 0); return true; }
+        c.wm().SetActive(w.hwnd);
+        const HostWindowHooks hooks = c.wm().Hooks();
+        if (hooks.activate && w.layer) hooks.activate(w.hwnd);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("GetFocus", [](Ctx& c) { Ret(c.cpu, c.wm().FocusWindow()); return true; });
+    // HWND SetFocus(hWnd): WM_KILLFOCUS to the old window, WM_SETFOCUS to the new one.
+    reg("SetFocus", [A](Ctx& c) {
+        const uint64_t h = A(c, 0);
+        if (h && !c.wm().Exists(h)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const uint64_t prev = c.wm().SetFocus(h);
+        if (prev != h) {
+            if (prev) Send(c, prev, WM_KILLFOCUS, h, 0);
+            if (h) Send(c, h, WM_SETFOCUS, prev, 0);
+        }
+        Ret(c.cpu, prev);
+        return true;
+    });
+    reg("GetCapture", [](Ctx& c) { Ret(c.cpu, c.wm().Capture()); return true; });
+    reg("SetCapture", [A](Ctx& c) {
+        const uint64_t prev = c.wm().SetCapture(A(c, 0));
+        if (prev && prev != A(c, 0)) Send(c, prev, WM_CAPTURECHANGED, 0, A(c, 0));
+        Ret(c.cpu, prev);
+        return true;
+    });
+    reg("ReleaseCapture", [](Ctx& c) {
+        const uint64_t prev = c.wm().ReleaseCapture();
+        if (prev) Send(c, prev, WM_CAPTURECHANGED, 0, 0);
+        Ret(c.cpu, 1);
+        return true;
+    });
+
+    // ---- message loop ----
+    // BOOL PeekMessageW(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg)
+    reg("PeekMessageW", [A](Ctx& c) {
+        ProcessSent(c);
+        if (c.failed) return false;
+        Message m;
+        if (!Next(c, FilterArg(A(c, 1)), static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)),
+                  (A(c, 4) & PM_REMOVE) != 0, m)) {
+            Ret(c.cpu, 0);
+            return true;
+        }
+        WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // BOOL GetMessageW(lpMsg, hWnd, min, max): 0 for WM_QUIT, -1 for an invalid window. With
+    // nothing queued: a due timer advances the guest clock (as a timed-out wait does); a host
+    // window or concurrent threads can still post, so the thread waits for them; otherwise the
+    // thread would wait forever and the run stops saying so.
+    reg("GetMessageW", [A](Ctx& c) {
+        const uint64_t filter = FilterArg(A(c, 1));
+        if (filter && filter != ~0ull && !c.wm().Exists(filter)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, ~0ull);
+            return true;
+        }
+        for (;;) {
+            ProcessSent(c);
+            if (c.failed) return false;
+            Message m;
+            if (Next(c, filter, static_cast<uint32_t>(A(c, 2)), static_cast<uint32_t>(A(c, 3)), true, m)) {
+                WriteMsg(c.e, A(c, 0), m, static_cast<uint32_t>(c.e.VirtualMicros() / 1000));
+                Ret(c.cpu, m.message == WM_QUIT ? 0 : 1);
+                return true;
+            }
+            const uint64_t due = c.wm().NextTimerDue(c.tid);
+            if (due != UINT64_MAX) {
+                const uint64_t now = c.e.VirtualMicros();
+                if (due > now) c.e.AdvanceVirtualClock(due - now);
+                continue;
+            }
+            if (c.wm().Hooks().create || c.s.w->ThreadsRunConcurrently()) {
+                c.wm().WaitForWork(c.tid, 50);
+                continue;
+            }
+            c.e.StopRun(X64StopReason::ShimFailed,
+                        "GetMessageW: cola vacía sin anfitrión, sin temporizadores ni otros hilos (esperaría para siempre)");
+            Ret(c.cpu, 0);
+            return true;
+        }
+    });
+    // LRESULT DispatchMessageW(const MSG*): the window procedure, or a WM_TIMER callback.
+    reg("DispatchMessageW", [A](Ctx& c) {
+        const uint64_t p = A(c, 0);
+        uint64_t hwnd = 0, wp = 0, lp = 0;
+        uint32_t msg = 0, time = 0;
+        if (!p || !c.e.ReadU64(p, hwnd) || !c.e.ReadU32(p + 8, msg) || !c.e.ReadU64(p + 16, wp) || !c.e.ReadU64(p + 24, lp)) {
+            Ret(c.cpu, 0);
+            return true;
+        }
+        c.e.ReadU32(p + 32, time);
+        if (msg == WM_TIMER && lp) {
+            const uint64_t r = c.e.CallGuest(lp, {hwnd, WM_TIMER, wp, time});
+            if (c.e.GuestCallFailed()) return false;
+            Ret(c.cpu, r);
+            return true;
+        }
+        Window w;
+        if (!hwnd || !c.wm().Snapshot(hwnd, &w)) { Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, CallProc(c, w.wndproc, hwnd, msg, wp, lp));
+        return true;
+    });
+    // BOOL TranslateMessage(const MSG*): the host already posts WM_CHAR from the text the OS
+    // composed (macky/win32_keyboard.hpp), so nothing is posted here; nonzero for key messages.
+    reg("TranslateMessage", [A](Ctx& c) {
+        uint32_t msg = 0;
+        Ret(c.cpu, A(c, 0) && c.e.ReadU32(A(c, 0) + 8, msg) && msg >= WM_KEYDOWN && msg <= WM_SYSKEYUP ? 1 : 0);
+        return true;
+    });
+    auto post = [A](Ctx& c) {
+        Message m;
+        m.hwnd = A(c, 0);
+        m.message = static_cast<uint32_t>(A(c, 1));
+        m.wparam = A(c, 2);
+        m.lparam = A(c, 3);
+        m.time = static_cast<uint32_t>(c.e.VirtualMicros() / 1000);
+        if (m.hwnd == 0xFFFF) { // HWND_BROADCAST: every top-level window
+            for (uint64_t h : c.wm().TopLevelWindows()) { m.hwnd = h; c.wm().PostToWindow(c.tid, m); }
+            Ret(c.cpu, 1);
+            return true;
+        }
+        if (!c.wm().PostToWindow(c.tid, m)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, 1);
+        return true;
+    };
+    reg("PostMessageW", post);
+    reg("PostMessageA", post);
+    // BOOL PostThreadMessageW(idThread, Msg, wParam, lParam): fails for a thread without a queue
+    // (a thread gets one with its first message call, e.g. PeekMessage).
+    reg("PostThreadMessageW", [A](Ctx& c) {
+        Message m;
+        m.message = static_cast<uint32_t>(A(c, 1));
+        m.wparam = A(c, 2);
+        m.lparam = A(c, 3);
+        m.time = static_cast<uint32_t>(c.e.VirtualMicros() / 1000);
+        const bool ok = c.wm().PostToThread(static_cast<uint32_t>(A(c, 0)), m, false);
+        if (!ok) SetLastError(c.cpu, c.e, kErrorInvalidThreadId);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    reg("PostQuitMessage", [A](Ctx& c) {
+        c.wm().PostQuit(c.tid, A(c, 0) & 0xFFFFFFFF);
+        Ret(c.cpu, 0);
+        return true;
+    });
+    auto send = [A](Ctx& c) {
+        Ret(c.cpu, Send(c, A(c, 0), static_cast<uint32_t>(A(c, 1)), A(c, 2), A(c, 3)));
+        return true;
+    };
+    reg("SendMessageW", send);
+    reg("SendMessageA", send);
+
+    // ---- dialog boxes from templates: not modelled, they fail as for a missing template ----
+    auto pending = [](const char* what, uint64_t ret, uint32_t err) {
+        return [what, ret, err](Ctx& c) {
+            c.s.LogOnce(std::string("pendiente: ") + what);
+            if (err) SetLastError(c.cpu, c.e, err);
+            Ret(c.cpu, ret);
+            return true;
+        };
+    };
+    reg("DialogBoxParamW", pending("DialogBoxParamW (plantillas de diálogo)", ~0ull, kErrorResourceNameNotFound));
+    reg("DialogBoxIndirectParamW", pending("DialogBoxIndirectParamW (plantillas de diálogo)", ~0ull, kErrorInvalidParameter));
+    reg("EndDialog", pending("EndDialog", 0, kErrorInvalidWindowHandle));
+    reg("GetDlgItem", pending("GetDlgItem", 0, kErrorControlIdNotFound));
+    reg("SetDlgItemTextW", pending("SetDlgItemTextW", 0, kErrorControlIdNotFound));
+    reg("SendDlgItemMessageW", pending("SendDlgItemMessageW", 0, kErrorControlIdNotFound));
+
+    // ---- keyboard and mouse ----
+    reg("GetAsyncKeyState", [A](Ctx& c) {
+        Ret(c.cpu, static_cast<uint16_t>(c.s.w->input.AsyncKeyState(static_cast<uint32_t>(A(c, 0)) & 0xFF)));
+        return true;
+    });
+    reg("GetKeyState", [A](Ctx& c) {
+        Ret(c.cpu, static_cast<uint16_t>(c.wm().SyncKeyState(c.tid, static_cast<uint32_t>(A(c, 0)) & 0xFF)));
+        return true;
+    });
+    auto map_vk = [A](Ctx& c) {
+        Ret(c.cpu, win32kbd::MapVirtualKeyUs(static_cast<uint32_t>(A(c, 0)), static_cast<uint32_t>(A(c, 1))));
+        return true;
+    };
+    reg("MapVirtualKeyW", map_vk);
+    reg("MapVirtualKeyA", map_vk);
+    // int GetKeyNameTextW(lParam, lpString, cchSize): bits 16-23 scancode, 24 extended.
+    reg("GetKeyNameTextW", [A](Ctx& c) {
+        const uint64_t lp = A(c, 0);
+        const uint32_t dik = static_cast<uint32_t>((lp >> 16) & 0xFF) | (((lp >> 24) & 1) ? 0x80u : 0u);
+        const std::string n = win32kbd::KeyNameUs(dik);
+        const auto cch = static_cast<int32_t>(A(c, 2));
+        Ret(c.cpu, cch > 0 ? WriteW(c.e, A(c, 1), Utf8ToUtf16(n), static_cast<uint64_t>(cch)) : 0);
+        return true;
+    });
+    // US layout, the one win32_keyboard models (as x86's GetKeyboardLayout).
+    reg("GetKeyboardLayout", [](Ctx& c) { Ret(c.cpu, 0x04090409u); return true; });
+    reg("GetKeyboardLayoutList", [A](Ctx& c) {
+        const auto n = static_cast<int32_t>(A(c, 0));
+        if (n > 0 && A(c, 1)) c.e.WriteU64(A(c, 1), 0x04090409u);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // UINT SendInput(cInputs, pInputs, cbSize): keyboard and mouse input go through the same path
+    // as the host's (HostInput), to the focus / active window.
+    reg("SendInput", [A](Ctx& c) {
+        const auto n = static_cast<uint32_t>(A(c, 0));
+        const uint64_t p = A(c, 1);
+        if (static_cast<uint32_t>(A(c, 2)) != 40 || !p) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        uint32_t done = 0;
+        for (uint32_t i = 0; i < n && i < 4096; ++i) {
+            uint8_t b[40] = {};
+            if (!c.e.ReadMem(p + 40ull * i, b, 40)) break;
+            uint32_t type = 0;
+            std::memcpy(&type, b, 4);
+            if (type == 1) { // INPUT_KEYBOARD: wVk, wScan, dwFlags
+                uint16_t vk = 0, scan = 0;
+                uint32_t flags = 0;
+                std::memcpy(&vk, b + 8, 2);
+                std::memcpy(&scan, b + 10, 2);
+                std::memcpy(&flags, b + 12, 4);
+                const bool up = flags & 2, ext = flags & 1;
+                if (flags & 4) { // KEYEVENTF_UNICODE: the character itself
+                    if (!up) c.s.w->input.Post(WM_CHAR, scan, 1);
+                } else {
+                    if (!vk) vk = static_cast<uint16_t>(win32kbd::MapVirtualKeyUs(scan, 1));
+                    if (!scan) scan = static_cast<uint16_t>(win32kbd::MapVirtualKeyUs(vk, 0));
+                    const bool was_down = c.s.w->input.AsyncKeyState(vk) < 0;
+                    const bool alt = c.s.w->input.AsyncKeyState(win32kbd::VK_MENU) < 0;
+                    const bool ctrl = c.s.w->input.AsyncKeyState(win32kbd::VK_CONTROL) < 0;
+                    const bool sys = (alt && !ctrl) || vk == win32kbd::VK_MENU || vk == win32kbd::VK_F10;
+                    const uint32_t msg = up ? (sys ? WM_SYSKEYUP : WM_KEYUP) : (sys ? WM_SYSKEYDOWN : WM_KEYDOWN);
+                    c.s.w->input.Post(msg, vk, win32kbd::MakeKeyLParam(1, static_cast<uint8_t>(scan), ext, alt, up || was_down, up));
+                }
+            } else if (type == 0) { // INPUT_MOUSE: dx, dy, mouseData, dwFlags
+                int32_t dx = 0, dy = 0;
+                uint32_t data = 0, flags = 0;
+                std::memcpy(&dx, b + 8, 4);
+                std::memcpy(&dy, b + 12, 4);
+                std::memcpy(&data, b + 16, 4);
+                std::memcpy(&flags, b + 20, 4);
+                int32_t x, y;
+                c.s.w->input.CursorPos(&x, &y);
+                if (flags & 1) { // MOUSEEVENTF_MOVE
+                    if (flags & 0x8000) { // ABSOLUTE: 0..65535 over the primary monitor
+                        int32_t pr[4];
+                        c.s.Primary(pr);
+                        x = pr[0] + static_cast<int32_t>(static_cast<int64_t>(dx) * (pr[2] - pr[0]) / 65536);
+                        y = pr[1] + static_cast<int32_t>(static_cast<int64_t>(dy) * (pr[3] - pr[1]) / 65536);
+                    } else {
+                        x += dx;
+                        y += dy;
+                    }
+                    c.s.w->input.SetCursorPos(x, y);
+                }
+                uint64_t target = c.wm().Capture();
+                if (!target) target = c.wm().ActiveWindow();
+                int32_t cr[4] = {};
+                c.s.w->ClientScreenRect(target, cr);
+                const uint64_t lp = WindowManager::SizeLParam(x - cr[0], y - cr[1]);
+                auto post_mouse = [&](uint32_t m, uint64_t wp) { c.s.w->input.Post(m, wp, lp); };
+                if (flags & 1) post_mouse(WM_MOUSEMOVE, 0);
+                if (flags & 0x02) post_mouse(WM_LBUTTONDOWN, 1);
+                if (flags & 0x04) post_mouse(WM_LBUTTONUP, 0);
+                if (flags & 0x08) post_mouse(WM_RBUTTONDOWN, 2);
+                if (flags & 0x10) post_mouse(WM_RBUTTONUP, 0);
+                if (flags & 0x20) post_mouse(WM_MBUTTONDOWN, 0x10);
+                if (flags & 0x40) post_mouse(WM_MBUTTONUP, 0);
+                if (flags & 0x800) c.s.w->input.Post(WM_MOUSEWHEEL, static_cast<uint64_t>(data & 0xFFFF) << 16,
+                                                     WindowManager::SizeLParam(x, y));
+            }
+            ++done;
+        }
+        Ret(c.cpu, done);
+        return true;
+    });
+    // BOOL TrackMouseEvent(LPTRACKMOUSEEVENT): cbSize, dwFlags, hwndTrack, dwHoverTime.
+    reg("TrackMouseEvent", [A](Ctx& c) {
+        const uint64_t p = A(c, 0);
+        uint32_t cb = 0, flags = 0;
+        uint64_t hwnd = 0;
+        if (!p || !c.e.ReadU32(p, cb) || cb != 24 || !c.e.ReadU32(p + 4, flags) || !c.e.ReadU64(p + 8, hwnd)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(c.s.mu);
+        if (flags & TME_QUERY) {
+            uint32_t f = 0;
+            uint64_t h = 0;
+            for (const auto& [th, tf] : c.s.tracking) { h = th; f = tf; break; }
+            c.e.WriteU32(p + 4, f);
+            c.e.WriteU64(p + 8, h);
+        } else if (flags & TME_CANCEL) {
+            auto it = c.s.tracking.find(hwnd);
+            if (it != c.s.tracking.end() && !(it->second &= ~(flags & (TME_HOVER | TME_LEAVE)))) c.s.tracking.erase(it);
+        } else if (!c.wm().Exists(hwnd)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, 0);
+            return true;
+        } else {
+            c.s.tracking[hwnd] |= flags & (TME_HOVER | TME_LEAVE);
+        }
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("GetDoubleClickTime", [](Ctx& c) { Ret(c.cpu, 500); return true; });  // Windows default
+    reg("GetCaretBlinkTime", [](Ctx& c) { Ret(c.cpu, 530); return true; });   // Windows default
+    reg("MessageBeep", [](Ctx& c) { Ret(c.cpu, 1); return true; });
+
+    // ---- cursor ----
+    reg("GetCursorPos", [A](Ctx& c) {
+        if (!A(c, 0)) { SetLastError(c.cpu, c.e, kErrorNoAccess); Ret(c.cpu, 0); return true; }
+        int32_t p[2];
+        c.s.w->input.CursorPos(&p[0], &p[1]);
+        int32_t clip[4];
+        if (c.s.w->cursor.Clip(clip)) {
+            p[0] = std::clamp(p[0], clip[0], std::max(clip[0], clip[2] - 1));
+            p[1] = std::clamp(p[1], clip[1], std::max(clip[1], clip[3] - 1));
+        }
+        c.e.WriteMem(A(c, 0), p, 8);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("SetCursorPos", [A](Ctx& c) {
+        auto x = static_cast<int32_t>(A(c, 0)), y = static_cast<int32_t>(A(c, 1));
+        int32_t clip[4];
+        if (c.s.w->cursor.Clip(clip)) {
+            x = std::clamp(x, clip[0], std::max(clip[0], clip[2] - 1));
+            y = std::clamp(y, clip[1], std::max(clip[1], clip[3] - 1));
+        }
+        c.s.w->input.SetCursorPos(x, y);
+        const HostWindowHooks hooks = c.wm().Hooks();
+        if (hooks.set_cursor_pos) hooks.set_cursor_pos(x, y);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // BOOL ClipCursor(const RECT*): NULL frees the cursor.
+    reg("ClipCursor", [A](Ctx& c) {
+        int32_t r[4] = {};
+        const bool clipped = A(c, 0) != 0;
+        if (clipped && !c.e.ReadMem(A(c, 0), r, 16)) { SetLastError(c.cpu, c.e, kErrorNoAccess); Ret(c.cpu, 0); return true; }
+        c.s.w->cursor.SetClip(clipped, r);
+        const HostWindowHooks hooks = c.wm().Hooks();
+        if (hooks.clip_cursor) hooks.clip_cursor(clipped, r[0], r[1], r[2], r[3]);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("ShowCursor", [A](Ctx& c) {
+        Ret(c.cpu, static_cast<uint64_t>(static_cast<int64_t>(c.s.w->cursor.Show(static_cast<uint32_t>(A(c, 0)) != 0))));
+        return true;
+    });
+    // HCURSOR LoadCursorW(hInstance, lpCursorName): system cursors (hInstance NULL, IDC_*).
+    reg("LoadCursorW", [A](Ctx& c) {
+        if (A(c, 0) == 0 && A(c, 1) <= 0xFFFF) {
+            const uint64_t h = c.s.w->cursor.LoadSystem(static_cast<uint32_t>(A(c, 1)));
+            if (!h) SetLastError(c.cpu, c.e, kErrorResourceNameNotFound);
+            Ret(c.cpu, h);
+            return true;
+        }
+        c.s.LogOnce("pendiente: LoadCursorW desde recursos del módulo");
+        SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
+        Ret(c.cpu, 0);
+        return true;
+    });
+    // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518).
+    reg("LoadIconW", [A](Ctx& c) {
+        if (A(c, 0) == 0 && A(c, 1) >= 32512 && A(c, 1) <= 32518) { Ret(c.cpu, kIconBase + A(c, 1)); return true; }
+        c.s.LogOnce("pendiente: LoadIconW desde recursos del módulo");
+        SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
+        Ret(c.cpu, 0);
+        return true;
+    });
+    reg("SetCursor", [A](Ctx& c) { Ret(c.cpu, c.s.w->cursor.Set(A(c, 0))); return true; });
+    reg("DestroyCursor", [A](Ctx& c) {
+        const bool ok = c.s.w->cursor.Destroy(A(c, 0));
+        if (!ok) SetLastError(c.cpu, c.e, kErrorInvalidHandle);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    // HICON CreateIconFromResourceEx(presbits, dwResSize, fIcon, dwVer, cxDesired, cyDesired, Flags)
+    reg("CreateIconFromResourceEx", [A](Ctx& c) {
+        const auto n = static_cast<uint32_t>(A(c, 1));
+        std::vector<uint8_t> bits(std::min<uint32_t>(n, 4u << 20));
+        auto cur = std::make_shared<DecodedWinCursor>();
+        if (!A(c, 0) || bits.empty() || !c.e.ReadMem(A(c, 0), bits.data(), bits.size()) ||
+            !DecodeIconResource(bits.data(), bits.size(), A(c, 2) != 0, *cur)) {
+            c.s.LogOnce("CreateIconFromResourceEx: recurso no soportado (¿PNG?)");
+            SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        Ret(c.cpu, c.s.w->cursor.AddImage(std::move(cur)));
+        return true;
+    });
+
+    // ---- clipboard ----
+    reg("OpenClipboard", [A](Ctx& c) {
+        const bool ok = c.s.w->clipboard.Open(A(c, 0), c.tid);
+        if (!ok) SetLastError(c.cpu, c.e, kErrorAccessDenied);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    reg("CloseClipboard", [](Ctx& c) {
+        const bool ok = c.s.w->clipboard.Close(c.tid);
+        if (!ok) SetLastError(c.cpu, c.e, kErrorClipboardNotOpen);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    reg("EmptyClipboard", [](Ctx& c) {
+        const bool ok = c.s.w->clipboard.Empty(c.tid);
+        if (!ok) { SetLastError(c.cpu, c.e, kErrorClipboardNotOpen); Ret(c.cpu, 0); return true; }
+        const HostWindowHooks hooks = c.wm().Hooks();
+        c.s.w->clipboard.SetText(u"", hooks);
+        Ret(c.cpu, 1);
+        return true;
+    });
+    reg("IsClipboardFormatAvailable", [A](Ctx& c) {
+        const auto f = static_cast<uint32_t>(A(c, 0));
+        const bool text = f == Clipboard::CF_UNICODETEXT || f == Clipboard::CF_TEXT || f == Clipboard::CF_OEMTEXT;
+        std::u16string t;
+        const bool ok = text ? (c.s.w->clipboard.GetText(&t, c.wm().Hooks()) && !t.empty()) : c.s.w->clipboard.HasFormat(f);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    // HANDLE GetClipboardData(uFormat): a block the clipboard owns (valid until it changes).
+    reg("GetClipboardData", [A](Ctx& c) {
+        if (!c.s.w->clipboard.IsOpenBy(c.tid)) { SetLastError(c.cpu, c.e, kErrorClipboardNotOpen); Ret(c.cpu, 0); return true; }
+        const auto f = static_cast<uint32_t>(A(c, 0));
+        std::vector<uint8_t> bytes;
+        if (f == Clipboard::CF_UNICODETEXT || f == Clipboard::CF_TEXT || f == Clipboard::CF_OEMTEXT) {
+            std::u16string t;
+            if (!c.s.w->clipboard.GetText(&t, c.wm().Hooks()) || t.empty()) { Ret(c.cpu, 0); return true; }
+            if (f == Clipboard::CF_UNICODETEXT) {
+                t.push_back(0);
+                bytes.assign(reinterpret_cast<const uint8_t*>(t.data()), reinterpret_cast<const uint8_t*>(t.data() + t.size()));
+            } else {
+                for (char16_t ch : t) {
+                    uint8_t b = '?';
+                    if (!win32kbd::Utf16ToCp1252(ch, b)) b = '?';
+                    bytes.push_back(b);
+                }
+                bytes.push_back(0);
+            }
+        } else if (!c.s.w->clipboard.GetData(f, &bytes)) {
+            Ret(c.cpu, 0);
+            return true;
+        }
+        const uint64_t h = c.e.HeapAlloc(std::max<size_t>(bytes.size(), 1), true);
+        if (h && !bytes.empty()) c.e.WriteMem(h, bytes.data(), bytes.size());
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            auto it = c.s.clip_handles.find(f);
+            if (it != c.s.clip_handles.end()) c.e.HeapFree(it->second);
+            c.s.clip_handles[f] = h;
+        }
+        Ret(c.cpu, h);
+        return true;
+    });
+    // HANDLE SetClipboardData(uFormat, hMem): the clipboard takes the block (freed here after the copy).
+    reg("SetClipboardData", [A](Ctx& c) {
+        if (!c.s.w->clipboard.IsOpenBy(c.tid)) { SetLastError(c.cpu, c.e, kErrorClipboardNotOpen); Ret(c.cpu, 0); return true; }
+        const auto f = static_cast<uint32_t>(A(c, 0));
+        const uint64_t h = A(c, 1);
+        const uint64_t size = h ? c.e.HeapSize(h) : ~0ull;
+        if (!h || size == ~0ull) { SetLastError(c.cpu, c.e, kErrorInvalidHandle); Ret(c.cpu, 0); return true; }
+        std::vector<uint8_t> bytes(std::min<uint64_t>(size, 64ull << 20));
+        if (!bytes.empty()) c.e.ReadMem(h, bytes.data(), bytes.size());
+        bool ok = true;
+        if (f == Clipboard::CF_UNICODETEXT) {
+            std::u16string t;
+            for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
+                const char16_t ch = static_cast<char16_t>(bytes[i] | (bytes[i + 1] << 8));
+                if (!ch) break;
+                t.push_back(ch);
+            }
+            ok = c.s.w->clipboard.SetText(t, c.wm().Hooks());
+        } else if (f == Clipboard::CF_TEXT || f == Clipboard::CF_OEMTEXT) {
+            std::u16string t;
+            for (uint8_t b : bytes) {
+                if (!b) break;
+                t.push_back(static_cast<char16_t>(win32kbd::Cp1252ToUtf16(b)));
+            }
+            ok = c.s.w->clipboard.SetText(t, c.wm().Hooks());
+        } else {
+            c.s.w->clipboard.SetData(f, std::move(bytes));
+        }
+        c.e.HeapFree(h);
+        Ret(c.cpu, ok ? h : 0);
+        return true;
+    });
+
+    // ---- kernel32 global memory (clipboard blocks): fixed blocks, the handle is the pointer ----
+    auto kreg = [&reg](const char* name, H body) { reg(name, std::move(body), "kernel32.dll"); };
+    kreg("GlobalAlloc", [A](Ctx& c) {
+        const uint64_t p = c.e.HeapAlloc(std::max<uint64_t>(A(c, 1), 1), (A(c, 0) & 0x40) != 0); // GMEM_ZEROINIT
+        if (!p) SetLastError(c.cpu, c.e, 8); // ERROR_NOT_ENOUGH_MEMORY
+        Ret(c.cpu, p);
+        return true;
+    });
+    kreg("GlobalLock", [A](Ctx& c) {
+        const bool live = A(c, 0) && c.e.HeapSize(A(c, 0)) != ~0ull;
+        if (!live) SetLastError(c.cpu, c.e, kErrorInvalidHandle);
+        Ret(c.cpu, live ? A(c, 0) : 0);
+        return true;
+    });
+    kreg("GlobalUnlock", [](Ctx& c) {
+        SetLastError(c.cpu, c.e, 0); // NO_ERROR: the block is unlocked (lock count 0)
+        Ret(c.cpu, 0);
+        return true;
+    });
+    kreg("GlobalFree", [A](Ctx& c) {
+        const uint64_t p = A(c, 0);
+        const bool ok = !p || c.e.HeapFree(p);
+        if (!ok) SetLastError(c.cpu, c.e, kErrorInvalidHandle);
+        Ret(c.cpu, ok ? 0 : p);
+        return true;
+    });
+    kreg("GlobalSize", [A](Ctx& c) {
+        const uint64_t s = A(c, 0) ? c.e.HeapSize(A(c, 0)) : ~0ull;
+        Ret(c.cpu, s == ~0ull ? 0 : s);
+        return true;
+    });
+    kreg("GlobalReAlloc", [A](Ctx& c) {
+        const uint64_t p = c.e.HeapReAlloc(A(c, 0), std::max<uint64_t>(A(c, 1), 1), (A(c, 2) & 0x40) != 0);
+        if (!p) SetLastError(c.cpu, c.e, 8);
+        Ret(c.cpu, p);
+        return true;
+    });
+
+    // ---- MessageBox (host_dialog: NSAlert, or MACKY_MSGBOX for tests and unattended runs) ----
+    reg("MessageBoxW", [A](Ctx& c) {
+        const std::string text = Utf16ToUtf8(ReadW(c.e, A(c, 1))), cap = Utf16ToUtf8(ReadW(c.e, A(c, 2)));
+        const auto type = static_cast<uint32_t>(A(c, 3));
+        std::fprintf(stderr, "[x64 MessageBoxW] %s: %s (uType 0x%x)\n", cap.c_str(), text.c_str(), type);
+        Ret(c.cpu, static_cast<uint32_t>(HostMessageBox(text, cap, type)));
+        return true;
+    });
+    reg("MessageBoxA", [A](Ctx& c) {
+        const std::string text = AnsiToUtf8(A(c, 1) ? c.e.ReadCString(A(c, 1), 65536) : "");
+        const std::string cap = AnsiToUtf8(A(c, 2) ? c.e.ReadCString(A(c, 2), 4096) : "");
+        const auto type = static_cast<uint32_t>(A(c, 3));
+        std::fprintf(stderr, "[x64 MessageBoxA] %s: %s (uType 0x%x)\n", cap.c_str(), text.c_str(), type);
+        Ret(c.cpu, static_cast<uint32_t>(HostMessageBox(text, cap, type)));
+        return true;
+    });
+
+    // ---- system parameters, window station ----
+    // BOOL SystemParametersInfoW(uiAction, uiParam, pvParam, fWinIni)
+    reg("SystemParametersInfoW", [A](Ctx& c) {
+        const auto action = static_cast<uint32_t>(A(c, 0));
+        const uint64_t pv = A(c, 2);
+        auto put32 = [&](uint32_t v) { return pv && c.e.WriteU32(pv, v); };
+        bool ok = true;
+        switch (action) {
+            case 0x0030: { // SPI_GETWORKAREA: the primary monitor (no taskbar / Dock area reserved)
+                int32_t r[4];
+                c.s.Primary(r);
+                ok = pv && c.e.WriteMem(pv, r, 16);
+                break;
+            }
+            case 0x0010: ok = put32(c.s.screensaver ? 1 : 0); break; // SPI_GETSCREENSAVEACTIVE
+            case 0x0011: c.s.screensaver = A(c, 1) != 0; break;      // SPI_SETSCREENSAVEACTIVE
+            case 0x003A: case 0x0034: case 0x0032: { // SPI_GETSTICKYKEYS / TOGGLEKEYS / FILTERKEYS
+                const uint32_t size = action == 0x0032 ? 24 : 8;
+                uint32_t cb = 0;
+                if (!pv || !c.e.ReadU32(pv, cb) || cb != size) { ok = false; break; }
+                std::vector<uint8_t> z(size, 0);
+                c.e.WriteMem(pv, z.data(), size);
+                c.e.WriteU32(pv, size);
+                c.e.WriteU32(pv + 4, action == 0x003A ? c.s.sticky : action == 0x0034 ? c.s.toggle : c.s.filter);
+                break;
+            }
+            case 0x003B: case 0x0035: case 0x0033: { // SPI_SET...
+                uint32_t flags = 0;
+                if (!pv || !c.e.ReadU32(pv + 4, flags)) { ok = false; break; }
+                (action == 0x003B ? c.s.sticky : action == 0x0035 ? c.s.toggle : c.s.filter) = flags;
+                break;
+            }
+            case 0x0068: ok = put32(3); break;   // SPI_GETWHEELSCROLLLINES
+            case 0x0070: ok = put32(10); break;  // SPI_GETMOUSESPEED
+            case 0x0016: ok = put32(1); break;   // SPI_GETKEYBOARDDELAY
+            case 0x000A: ok = put32(31); break;  // SPI_GETKEYBOARDSPEED
+            case 0x0003: { // SPI_GETMOUSE: thresholds and acceleration
+                const int32_t v[3] = {6, 10, 1};
+                ok = pv && c.e.WriteMem(pv, v, 12);
+                break;
+            }
+            default:
+                c.s.LogOnce("pendiente: SystemParametersInfoW acción 0x" + [&] {
+                    char b[16];
+                    std::snprintf(b, sizeof(b), "%x", action);
+                    return std::string(b);
+                }());
+                ok = false;
+        }
+        if (!ok) SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    reg("GetProcessWindowStation", [](Ctx& c) { Ret(c.cpu, kWindowStation); return true; });
+    // BOOL GetUserObjectInformationW(hObj, nIndex, pvInfo, nLength, lpnLengthNeeded): the
+    // interactive station "WinSta0" (WSF_VISIBLE), what an application started by a user sees.
+    reg("GetUserObjectInformationW", [A](Ctx& c) {
+        if (A(c, 0) != kWindowStation) { SetLastError(c.cpu, c.e, kErrorInvalidHandle); Ret(c.cpu, 0); return true; }
+        const auto index = static_cast<uint32_t>(A(c, 1));
+        std::vector<uint8_t> out;
+        auto str = [&](const char16_t* s) {
+            const std::u16string t = std::u16string(s) + u'\0';
+            out.assign(reinterpret_cast<const uint8_t*>(t.data()), reinterpret_cast<const uint8_t*>(t.data() + t.size()));
+        };
+        switch (index) {
+            case 1: out = {0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0}; break; // UOI_FLAGS: fInherit, fReserved, WSF_VISIBLE
+            case 2: str(u"WinSta0"); break;                              // UOI_NAME
+            case 3: str(u"WindowStation"); break;                        // UOI_TYPE
+            case 4: break;                                               // UOI_USER_SID: none
+            default: SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true;
+        }
+        if (A(c, 4)) c.e.WriteU32(A(c, 4), static_cast<uint32_t>(out.size()));
+        if (static_cast<uint32_t>(A(c, 3)) < out.size() || (!out.empty() && !A(c, 2))) {
+            SetLastError(c.cpu, c.e, kErrorInsufficientBuffer);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        if (!out.empty()) c.e.WriteMem(A(c, 2), out.data(), out.size());
+        Ret(c.cpu, 1);
+        return true;
+    });
+
+    // ---- advapi32: the local account ----
+    // BOOL LookupAccountNameW(lpSystemName, lpAccountName, Sid, cbSid*, ReferencedDomainName,
+    //                         cchReferencedDomainName*, peUse*): only this machine's user, "macky"
+    //   (GetUserName) or "MACKY-MAC\macky" (GetComputerName as the x86 shim reports it).
+    auto areg = [&reg](const char* name, H body) { reg(name, std::move(body), "advapi32.dll"); };
+    areg("LookupAccountNameW", [A](Ctx& c) {
+        std::u16string name = ReadW(c.e, A(c, 1), 512);
+        for (char16_t& ch : name) if (ch >= u'A' && ch <= u'Z') ch = static_cast<char16_t>(ch - u'A' + u'a');
+        if (A(c, 0) && !ReadW(c.e, A(c, 0), 256).empty()) { SetLastError(c.cpu, c.e, kErrorNoneMapped); Ret(c.cpu, 0); return true; }
+        if (name != u"macky" && name != u"macky-mac\\macky") { SetLastError(c.cpu, c.e, kErrorNoneMapped); Ret(c.cpu, 0); return true; }
+        const std::vector<uint8_t> sid = UserSid();
+        const std::u16string domain = u"MACKY-MAC";
+        uint32_t cb = 0, cch = 0;
+        if (!A(c, 3) || !A(c, 5) || !c.e.ReadU32(A(c, 3), cb) || !c.e.ReadU32(A(c, 5), cch)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        const bool fits = cb >= sid.size() && A(c, 2) && cch > domain.size() && A(c, 4);
+        c.e.WriteU32(A(c, 3), static_cast<uint32_t>(sid.size()));
+        if (!fits) {
+            c.e.WriteU32(A(c, 5), static_cast<uint32_t>(domain.size() + 1));
+            SetLastError(c.cpu, c.e, kErrorInsufficientBuffer);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        c.e.WriteMem(A(c, 2), sid.data(), sid.size());
+        WriteW(c.e, A(c, 4), domain, cch);
+        c.e.WriteU32(A(c, 5), static_cast<uint32_t>(domain.size()));
+        if (A(c, 6)) c.e.WriteU32(A(c, 6), 1); // SidTypeUser
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // BOOL ConvertSidToStringSidW(PSID, LPWSTR*): "S-1-<authority>-<sub>..." in a LocalAlloc block.
+    areg("ConvertSidToStringSidW", [A](Ctx& c) {
+        uint8_t hdr[8] = {};
+        if (!A(c, 0) || !A(c, 1) || !c.e.ReadMem(A(c, 0), hdr, 8) || hdr[0] != 1 || hdr[1] > 15) {
+            SetLastError(c.cpu, c.e, 1337); // ERROR_INVALID_SID
+            Ret(c.cpu, 0);
+            return true;
+        }
+        uint64_t auth = 0;
+        for (int i = 2; i < 8; ++i) auth = (auth << 8) | hdr[i];
+        std::string s = "S-1-";
+        if (auth >= (1ull << 32)) {
+            char b[24];
+            std::snprintf(b, sizeof(b), "0x%012llX", static_cast<unsigned long long>(auth));
+            s += b;
+        } else {
+            s += std::to_string(auth);
+        }
+        for (uint8_t i = 0; i < hdr[1]; ++i) {
+            uint32_t sub = 0;
+            if (!c.e.ReadU32(A(c, 0) + 8 + 4ull * i, sub)) { SetLastError(c.cpu, c.e, 1337); Ret(c.cpu, 0); return true; }
+            s += "-" + std::to_string(sub);
+        }
+        const std::u16string w = Utf8ToUtf16(s) + u'\0';
+        const uint64_t p = c.e.HeapAlloc(2 * w.size(), false); // LocalAlloc block (LocalFree frees it)
+        if (!p) { SetLastError(c.cpu, c.e, 8); Ret(c.cpu, 0); return true; }
+        c.e.WriteMem(p, w.data(), 2 * w.size());
+        c.e.WriteU64(A(c, 1), p);
+        Ret(c.cpu, 1);
+        return true;
+    });
+
+    return st->w;
+}
+
+} // namespace macky

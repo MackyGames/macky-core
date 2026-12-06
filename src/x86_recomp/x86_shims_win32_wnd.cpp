@@ -1,5 +1,6 @@
-// USER32 window manager for guest code: window classes, windows with real window procedures,
-// per-thread message queues, WM_PAINT, timers and DefWindowProc.
+// USER32 window manager for x86 guest code: window classes, windows with real window procedures,
+// per-thread message queues, WM_PAINT, timers and DefWindowProc, over the model shared with the
+// x64 executor (macky/win32_window.hpp).
 //
 // Window procedures are guest code, so every "send" (SendMessage, UpdateWindow, ShowWindow,
 // DispatchMessage, CallWindowProc) uses X86HybridExecutor::CallGuest: the import returns only
@@ -13,6 +14,7 @@
 #include "macky/win32_keyboard.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -26,91 +28,38 @@ namespace {
 constexpr uint32_t kFirstHwnd = 0x00010010u; // the first window keeps the hwnd older shims return
 constexpr uint32_t kHwndStep = 0x10u;
 constexpr uint32_t kMainHdc = 0x00020010u;
-constexpr uint32_t kCwUseDefault = 0x80000000u;
+constexpr uint32_t kCwUseDefault32 = 0x80000000u;
 
-constexpr uint32_t WM_KEYDOWN = 0x0100, WM_SYSCHAR = 0x0106;
-constexpr uint32_t WM_MOVE = 0x0003, WM_SIZE = 0x0005, WM_ACTIVATE = 0x0006, WM_SETFOCUS = 0x0007,
-                   WM_PAINT = 0x000F, WM_CLOSE = 0x0010, WM_QUIT = 0x0012, WM_ERASEBKGND = 0x0014,
-                   WM_SHOWWINDOW = 0x0018, WM_ACTIVATEAPP = 0x001C, WM_NCCREATE = 0x0081,
-                   WM_NCHITTEST = 0x0084, WM_NCACTIVATE = 0x0086, WM_TIMER = 0x0113;
+using win32wnd::Message;
+using win32wnd::Window;
+using win32wnd::WindowManager;
+using namespace win32wnd; // WM_*, SWP_*
+
 constexpr uint32_t kGwlWndProc = 0xFFFFFFFCu, kGwlHInstance = 0xFFFFFFFAu, kGwlId = 0xFFFFFFF4u,
                    kGwlStyle = 0xFFFFFFF0u, kGwlExStyle = 0xFFFFFFECu, kGwlUserData = 0xFFFFFFEBu;
 constexpr uint32_t kWsVisible = 0x10000000u;
 constexpr uint32_t kSwpNoSize = 0x0001u, kSwpNoMove = 0x0002u, kSwpShowWindow = 0x0040u, kSwpHideWindow = 0x0080u;
 
-bool TraceWnd() {
-    static const bool on = std::getenv("MACKY_TRACE_WND") != nullptr;
-    return on;
+// The table, queues and focus are the shared USER32 model (macky/win32_window.hpp); this file only
+// moves arguments between the 32-bit guest stack and it, and runs window procedures with the
+// x86 continuation CallGuest.
+
+// Before any window existed GetActiveWindow returned the first hwnd; kept for the old callers.
+uint32_t ActiveOrFirst(WindowManager& wm) {
+    if (!wm.AppActive()) return 0u;
+    const uint64_t a = wm.ActiveWindow();
+    return a ? static_cast<uint32_t>(a) : kFirstHwnd;
+}
+uint32_t FocusOrFirst(WindowManager& wm) {
+    if (!wm.AppActive()) return 0u;
+    const uint64_t f = wm.FocusWindow();
+    return f ? static_cast<uint32_t>(f) : kFirstHwnd;
 }
 
-struct WndClass {
-    uint32_t wndproc = 0;
-    uint32_t style = 0;
-    uint32_t extra_bytes = 0;
-};
-
-struct Window {
-    uint32_t hwnd = 0;
-    uint32_t wndproc = 0;
-    uint32_t style = 0, ex_style = 0;
-    uint32_t parent = 0, id = 0, hinstance = 0, userdata = 0;
-    int32_t x = 0, y = 0, w = 1024, h = 768;
-    uint32_t owner_tid = 0;
-    bool visible = false;
-    bool invalid = false; // update region not empty
-    bool destroyed = false;
-    std::map<uint32_t, uint32_t> extra; // SetWindowLong with a byte offset >= 0
-};
-
-struct Msg {
-    uint32_t hwnd = 0, message = 0, wparam = 0, lparam = 0;
-    bool hw = false; // came from the host's input (advances GetKeyState when retrieved), not PostMessage
-};
-
-struct Timer {
-    uint32_t hwnd = 0, id = 0, proc = 0, owner_tid = 0;
-    uint64_t interval_us = 0, due_us = 0;
-};
-
-struct WindowManager {
-    std::map<std::string, WndClass> classes; // by lower-case name, or "#atom"
-    std::map<uint32_t, std::string> atoms;
-    uint32_t next_atom = 0xC100u;
-    std::map<uint32_t, Window> windows;
-    uint32_t next_hwnd = kFirstHwnd;
-    std::map<uint32_t, std::vector<Msg>> posted; // tid -> FIFO of posted messages
-    std::vector<Timer> timers;
-    uint32_t next_timer_id = 0x7F00u;
-    // Activation and keyboard focus. The host app being active (WM_ACTIVATEAPP from the host) gates
-    // GetFocus/GetActiveWindow/GetForegroundWindow like Windows does for a background app.
-    bool app_active = true;
-    uint32_t active_hwnd = 0, focus_hwnd = 0;
-
-    // Active top-level window; before any ShowWindow activated one, the first window created
-    // (what GetActiveWindow always returned before this was tracked), or kFirstHwnd without windows.
-    uint32_t ActiveWindow() {
-        if (!app_active) return 0;
-        if (Find(active_hwnd)) return active_hwnd;
-        for (const auto& [h, w] : windows) if (!w.destroyed && w.parent == 0) return h;
-        return kFirstHwnd;
-    }
-    uint32_t FocusWindow() {
-        if (!app_active) return 0;
-        if (Find(focus_hwnd)) return focus_hwnd;
-        return ActiveWindow();
-    }
-
-    Window* Find(uint32_t hwnd) {
-        auto it = windows.find(hwnd);
-        return (it == windows.end() || it->second.destroyed) ? nullptr : &it->second;
-    }
-};
-
-std::string ClassKey(X86HybridExecutor& e, uint32_t name_or_atom) {
-    if (name_or_atom <= 0xFFFFu) return "#" + std::to_string(name_or_atom);
-    std::string s = e.ReadGuestCString(name_or_atom, 256);
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
+std::string ClassName(X86HybridExecutor& e, uint32_t name_or_atom, bool* is_atom) {
+    *is_atom = name_or_atom <= 0xFFFFu;
+    if (*is_atom) return std::to_string(name_or_atom);
+    return e.ReadGuestCString(name_or_atom, 256);
 }
 
 bool PopN(HybridCpuState& cpu, X86HybridExecutor& e, uint32_t* out, int n) {
@@ -120,24 +69,35 @@ bool PopN(HybridCpuState& cpu, X86HybridExecutor& e, uint32_t* out, int n) {
     return true;
 }
 
-void WriteMsg(X86HybridExecutor& e, uint32_t va, const Msg& m) {
+void WriteMsg(X86HybridExecutor& e, uint32_t va, const Message& m) {
     if (!va) return;
-    const uint32_t words[7] = {m.hwnd, m.message, m.wparam, m.lparam,
-                               static_cast<uint32_t>(e.PeekVirtualMicros() / 1000u), 0u, 0u};
+    const uint32_t words[7] = {static_cast<uint32_t>(m.hwnd), m.message, static_cast<uint32_t>(m.wparam),
+                               static_cast<uint32_t>(m.lparam), static_cast<uint32_t>(e.PeekVirtualMicros() / 1000u), 0u, 0u};
     e.WriteGuestBytes(va, words, sizeof(words));
+}
+
+Message Msg(uint32_t hwnd, uint32_t message, uint32_t wparam, uint32_t lparam) {
+    Message m;
+    m.hwnd = hwnd;
+    m.message = message;
+    m.wparam = wparam;
+    m.lparam = lparam;
+    return m;
 }
 
 // Calls the window procedure of `hwnd` with each message in turn, then sets EAX to `result`
 // (or, with result_from_last, leaves the last procedure's return value).
 void SendChain(X86HybridExecutor& e, HybridCpuState& cpu, std::shared_ptr<WindowManager> wm, uint32_t hwnd,
-               std::shared_ptr<std::vector<Msg>> msgs, size_t index, uint32_t result, bool result_from_last) {
+               std::shared_ptr<std::vector<Message>> msgs, size_t index, uint32_t result, bool result_from_last) {
     while (index < msgs->size()) {
-        Window* w = wm->Find(hwnd);
-        if (!w) break;
-        if (!w->wndproc) { ++index; continue; }
-        const Msg m = (*msgs)[index];
-        if (TraceWnd()) std::fprintf(stderr, "[wnd] send hwnd=0x%x msg=0x%x wp=0x%x lp=0x%x\n", hwnd, m.message, m.wparam, m.lparam);
-        e.CallGuest(w->wndproc, {hwnd, m.message, m.wparam, m.lparam},
+        Window w;
+        if (!wm->Snapshot(hwnd, &w)) break;
+        if (!w.wndproc) { ++index; continue; }
+        const Message m = (*msgs)[index];
+        if (wm->Trace()) std::fprintf(stderr, "[wnd] send hwnd=0x%x msg=0x%x wp=0x%x lp=0x%x\n", hwnd, m.message,
+                                      static_cast<uint32_t>(m.wparam), static_cast<uint32_t>(m.lparam));
+        e.CallGuest(static_cast<uint32_t>(w.wndproc),
+                    {hwnd, m.message, static_cast<uint32_t>(m.wparam), static_cast<uint32_t>(m.lparam)},
                     [wm, hwnd, msgs, index, result, result_from_last](HybridCpuState& c, X86HybridExecutor& ex) {
                         if (index + 1 >= msgs->size()) {
                             if (!result_from_last) c.regs[0] = result;
@@ -150,126 +110,56 @@ void SendChain(X86HybridExecutor& e, HybridCpuState& cpu, std::shared_ptr<Window
     cpu.regs[0] = result_from_last ? 0u : result;
 }
 
-void SendOne(X86HybridExecutor& e, HybridCpuState& cpu, std::shared_ptr<WindowManager> wm, const Msg& m) {
-    auto msgs = std::make_shared<std::vector<Msg>>(std::vector<Msg>{m});
-    SendChain(e, cpu, wm, m.hwnd, msgs, 0, 0, true);
+void SendOne(X86HybridExecutor& e, HybridCpuState& cpu, std::shared_ptr<WindowManager> wm, const Message& m) {
+    auto msgs = std::make_shared<std::vector<Message>>(std::vector<Message>{m});
+    SendChain(e, cpu, wm, static_cast<uint32_t>(m.hwnd), msgs, 0, 0, true);
 }
 
-// Messages a window gets when it becomes visible as the active top-level window.
-std::vector<Msg> ShowMessages(const Window& w, uint32_t tid, bool activate) {
-    std::vector<Msg> v;
-    v.push_back({w.hwnd, WM_SHOWWINDOW, 1u, 0u});
-    if (activate && w.parent == 0) {
-        v.push_back({w.hwnd, WM_ACTIVATEAPP, 1u, tid});
-        v.push_back({w.hwnd, WM_NCACTIVATE, 1u, 0u});
-        v.push_back({w.hwnd, WM_ACTIVATE, 1u, 0u}); // WA_ACTIVE
-        v.push_back({w.hwnd, WM_SETFOCUS, 0u, 0u});
-    }
-    v.push_back({w.hwnd, WM_SIZE, 0u, (static_cast<uint32_t>(w.h & 0xFFFF) << 16) | static_cast<uint32_t>(w.w & 0xFFFF)});
-    v.push_back({w.hwnd, WM_MOVE, 0u, (static_cast<uint32_t>(w.y & 0xFFFF) << 16) | static_cast<uint32_t>(w.x & 0xFFFF)});
-    return v;
-}
-
-bool MatchesFilter(const Msg& m, uint32_t hwnd_filter, uint32_t lo, uint32_t hi) {
-    if (hwnd_filter == 0xFFFFFFFFu) { if (m.hwnd != 0) return false; }
-    else if (hwnd_filter != 0 && m.hwnd != hwnd_filter) return false;
-    if (lo == 0 && hi == 0) return true;
-    return m.message >= lo && m.message <= hi;
-}
-
-// Next message for thread `tid` in Windows order: posted, then WM_PAINT, then WM_TIMER.
-// `remove` takes posted messages off the queue and re-arms due timers; WM_PAINT stays until
-// the window is validated (BeginPaint/ValidateRect/DefWindowProc).
+// Next message for the calling thread; host input is routed through the shared model and, once
+// removed, also advances the executor's synchronized key table (GetKeyState).
 bool NextMessage(X86HybridExecutor& e, WindowManager& wm, uint32_t tid, uint32_t hwnd_filter, uint32_t lo, uint32_t hi,
-                 bool remove, Msg& out) {
-    // Route any pending host SDL input events to the first visible window owned by `tid`.
-    uint32_t target_hwnd = 0;
-    for (const auto& [h, w] : wm.windows) {
-        if (!w.destroyed && w.owner_tid == tid && w.visible) {
-            target_hwnd = h;
-            break;
-        }
-    }
-    if (target_hwnd != 0) {
-        std::vector<X86HybridExecutor::HostWindowEvent> host_ev;
-        e.DrainHostWindowEvents(host_ev);
-        if (!host_ev.empty()) {
-            auto& q_in = wm.posted[tid];
-            // Keyboard messages go to the window with the focus (WM_KEYDOWN..WM_SYSCHAR), the rest to
-            // the first visible window as before.
-            uint32_t key_target = wm.FocusWindow();
-            if (key_target == 0 || !wm.Find(key_target)) key_target = target_hwnd;
-            for (const auto& ev : host_ev) {
-                const bool is_key = ev.message >= WM_KEYDOWN && ev.message <= WM_SYSCHAR;
-                if (ev.message == WM_ACTIVATEAPP) wm.app_active = ev.wparam != 0;
-                Msg m{is_key ? key_target : target_hwnd, ev.message, ev.wparam, ev.lparam};
-                m.hw = true;
-                q_in.push_back(m);
-            }
-        }
-    }
-    auto& q = wm.posted[tid];
-    for (size_t i = 0; i < q.size(); ++i) {
-        if (!MatchesFilter(q[i], hwnd_filter, lo, hi)) continue;
-        out = q[i];
-        if (remove) {
-            q.erase(q.begin() + static_cast<std::ptrdiff_t>(i));
-            if (out.hw) e.AdvanceSyncKeys(out.message, out.wparam, out.lparam);
-        }
-        return true;
-    }
-    for (auto& [h, w] : wm.windows) {
-        if (w.destroyed || w.owner_tid != tid || !w.visible || !w.invalid) continue;
-        const Msg m{h, WM_PAINT, 0u, 0u};
-        if (!MatchesFilter(m, hwnd_filter, lo, hi)) continue;
-        out = m;
-        return true;
-    }
-    const uint64_t now = e.PeekVirtualMicros();
-    for (Timer& t : wm.timers) {
-        if (t.owner_tid != tid || now < t.due_us) continue;
-        const Msg m{t.hwnd, WM_TIMER, t.id, t.proc};
-        if (!MatchesFilter(m, hwnd_filter, lo, hi)) continue;
-        out = m;
-        if (remove) t.due_us = now + t.interval_us;
-        return true;
-    }
-    return false;
-}
-
-uint64_t NextTimerDue(const WindowManager& wm, uint32_t tid) {
-    uint64_t due = UINT64_MAX;
-    for (const Timer& t : wm.timers) {
-        if (t.owner_tid == tid && t.due_us < due) due = t.due_us;
-    }
-    return due;
+                 bool remove, Message& out) {
+    const uint64_t filter = hwnd_filter == 0xFFFFFFFFu ? ~0ull : hwnd_filter;
+    if (!wm.NextMessage(tid, filter, lo, hi, remove, e.PeekVirtualMicros(), &e.HostInput(), out)) return false;
+    if (remove && out.hw) e.AdvanceSyncKeys(out.message, static_cast<uint32_t>(out.wparam), static_cast<uint32_t>(out.lparam));
+    return true;
 }
 
 } // namespace
 
 void RegisterWindowShims(X86HybridExecutor& exec) {
-    auto wm = std::make_shared<WindowManager>();
+    auto wm = std::make_shared<WindowManager>(kFirstHwnd, kHwndStep);
 
     // RegisterClassA(const WNDCLASSA*): style, lpfnWndProc, cbClsExtra, cbWndExtra, hInstance,
     // hIcon, hCursor, hbrBackground, lpszMenuName, lpszClassName.
     // RegisterClassExA(const WNDCLASSEXA*): cbSize first, then the same fields (+ hIconSm).
+    // Registering a name again replaces the class (what these games relied on before).
     for (bool ex : {false, true}) {
         exec.RegisterImportHandler(ex ? "RegisterClassExA" : "RegisterClassA", [wm, ex](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
             uint32_t p = 0;
             if (!e.Pop32(cpu, p)) return false;
             const uint32_t base = p + (ex ? 4u : 0u);
-            WndClass c;
-            uint32_t name = 0;
-            e.ReadGuestU32(base + 0u, c.style);
-            e.ReadGuestU32(base + 4u, c.wndproc);
-            e.ReadGuestU32(base + 12u, c.extra_bytes);
+            win32wnd::WndClass c;
+            uint32_t style = 0, proc = 0, extra = 0, inst = 0, cursor = 0, name = 0;
+            e.ReadGuestU32(base + 0u, style);
+            e.ReadGuestU32(base + 4u, proc);
+            e.ReadGuestU32(base + 12u, extra);
+            e.ReadGuestU32(base + 16u, inst);
+            e.ReadGuestU32(base + 24u, cursor);
             e.ReadGuestU32(base + 36u, name);
-            const uint32_t atom = wm->next_atom++;
-            const std::string key = ClassKey(e, name);
-            wm->classes[key] = c;
-            wm->classes["#" + std::to_string(atom)] = c;
-            wm->atoms[atom] = key;
-            if (TraceWnd()) std::fprintf(stderr, "[wnd] class '%s' atom=0x%x wndproc=0x%08x\n", key.c_str(), atom, c.wndproc);
+            c.style = style;
+            c.wndproc = proc;
+            c.wnd_extra = extra;
+            c.hinstance = inst;
+            c.cursor = cursor;
+            c.unicode = false;
+            bool is_atom = false;
+            const std::string n = ClassName(e, name, &is_atom);
+            uint16_t atom = wm->RegisterClass(n, is_atom, c);
+            if (!atom) {
+                wm->UnregisterClass(n, is_atom);
+                atom = wm->RegisterClass(n, is_atom, c);
+            }
             cpu.regs[0] = atom;
             return true;
         });
@@ -277,7 +167,9 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("UnregisterClassA", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{};
         if (!PopN(cpu, e, a, 2)) return false;
-        cpu.regs[0] = wm->classes.erase(ClassKey(e, a[0])) ? 1u : 0u;
+        bool is_atom = false;
+        const std::string n = ClassName(e, a[0], &is_atom);
+        cpu.regs[0] = wm->UnregisterClass(n, is_atom) ? 1u : 0u;
         return true;
     });
 
@@ -289,83 +181,113 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
         uint32_t a[12]{};
         if (!PopN(cpu, e, a, 12)) return false;
         Window w;
-        w.hwnd = wm->next_hwnd;
-        wm->next_hwnd += kHwndStep;
-        auto cls = wm->classes.find(ClassKey(e, a[1]));
-        w.wndproc = (cls != wm->classes.end()) ? cls->second.wndproc : 0u;
+        bool is_atom = false;
+        const std::string cname = ClassName(e, a[1], &is_atom);
+        win32wnd::WndClass cls;
+        if (wm->FindClass(cname, is_atom, &cls)) {
+            w.wndproc = cls.wndproc;
+            w.class_key = cls.key;
+            w.class_cursor = cls.cursor;
+        }
+        w.client_is_window = true;
+        w.unicode = false;
         w.ex_style = a[0];
         w.style = a[3];
-        if (a[4] != kCwUseDefault) w.x = static_cast<int32_t>(a[4]);
-        if (a[5] != kCwUseDefault) w.y = static_cast<int32_t>(a[5]);
-        if (a[6] != kCwUseDefault) w.w = static_cast<int32_t>(a[6]);
-        if (a[7] != kCwUseDefault) w.h = static_cast<int32_t>(a[7]);
+        w.w = 1024;
+        w.h = 768;
+        if (a[4] != kCwUseDefault32) w.x = static_cast<int32_t>(a[4]);
+        if (a[5] != kCwUseDefault32) w.y = static_cast<int32_t>(a[5]);
+        if (a[6] != kCwUseDefault32) w.w = static_cast<int32_t>(a[6]);
+        if (a[7] != kCwUseDefault32) w.h = static_cast<int32_t>(a[7]);
         w.parent = a[8];
         w.id = a[9];
         w.hinstance = a[10];
         w.owner_tid = e.CurrentThreadId();
         w.visible = (w.style & kWsVisible) != 0;
         w.invalid = w.visible;
-        const std::string cls_name = (a[1] > 0xFFFFu) ? e.ReadGuestCString(a[1]) : ClassKey(e, a[1]);
         const std::string title = a[2] ? e.ReadGuestCString(a[2]) : "";
+        for (char ch : title) w.title.push_back(static_cast<char16_t>(static_cast<uint8_t>(ch)));
+        const uint32_t hwnd = static_cast<uint32_t>(wm->CreateWindow(w));
+        const std::string shown = is_atom ? "#" + cname : cname;
         std::printf("[x86 CreateWindowExA] class='%s' title='%s' style=0x%x size=%dx%d wndproc=0x%08x -> hwnd=0x%08x\n",
-                    cls_name.c_str(), title.c_str(), w.style, w.w, w.h, w.wndproc, w.hwnd);
-        wm->windows[w.hwnd] = w;
-        cpu.regs[0] = w.hwnd;
+                    shown.c_str(), title.c_str(), w.style, w.w, w.h, static_cast<uint32_t>(w.wndproc), hwnd);
+        cpu.regs[0] = hwnd;
         return true;
     });
     exec.RegisterImportHandler("DestroyWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        Window* w = wm->Find(h);
-        if (w) w->destroyed = true;
-        cpu.regs[0] = w ? 1u : 0u;
+        const bool found = wm->Exists(h);
+        if (found) wm->RemoveWindow(h);
+        cpu.regs[0] = found ? 1u : 0u;
         return true;
     });
     exec.RegisterImportHandler("IsWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        cpu.regs[0] = wm->Find(h) ? 1u : 0u;
+        cpu.regs[0] = wm->Exists(h) ? 1u : 0u;
         return true;
     });
     exec.RegisterImportHandler("IsWindowVisible", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        Window* w = wm->Find(h);
-        cpu.regs[0] = (w && w->visible) ? 1u : 0u;
+        Window w;
+        cpu.regs[0] = (wm->Snapshot(h, &w) && w.visible) ? 1u : 0u;
         return true;
     });
 
-    // GetWindowLongA / SetWindowLongA (SetWindowLong returns the previous value).
-    auto long_slot = [](Window& w, uint32_t idx) -> uint32_t* {
+    // GetWindowLongA / SetWindowLongA (SetWindowLong returns the previous value). A byte offset
+    // >= 0 reads / writes the window's extra bytes (grown on demand, as before the shared table).
+    auto long_get = [](Window& w, uint32_t idx, uint32_t* v) -> bool {
         switch (idx) {
-            case kGwlWndProc: return &w.wndproc;
-            case kGwlHInstance: return &w.hinstance;
-            case kGwlId: return &w.id;
-            case kGwlStyle: return &w.style;
-            case kGwlExStyle: return &w.ex_style;
-            case kGwlUserData: return &w.userdata;
-            default: return (idx < 0x10000u) ? &w.extra[idx] : nullptr;
+            case kGwlWndProc: *v = static_cast<uint32_t>(w.wndproc); return true;
+            case kGwlHInstance: *v = static_cast<uint32_t>(w.hinstance); return true;
+            case kGwlId: *v = static_cast<uint32_t>(w.id); return true;
+            case kGwlStyle: *v = w.style; return true;
+            case kGwlExStyle: *v = w.ex_style; return true;
+            case kGwlUserData: *v = static_cast<uint32_t>(w.userdata); return true;
+            default:
+                if (idx >= 0x10000u) return false;
+                *v = 0;
+                if (idx + 4u <= w.extra.size()) std::memcpy(v, w.extra.data() + idx, 4);
+                return true;
         }
     };
-    exec.RegisterImportHandler("GetWindowLongA", [wm, long_slot](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+    auto long_set = [](Window& w, uint32_t idx, uint32_t v) {
+        switch (idx) {
+            case kGwlWndProc: w.wndproc = v; break;
+            case kGwlHInstance: w.hinstance = v; break;
+            case kGwlId: w.id = v; break;
+            case kGwlStyle: w.style = v; if (v & kWsVisible) w.visible = true; break;
+            case kGwlExStyle: w.ex_style = v; break;
+            case kGwlUserData: w.userdata = v; break;
+            default:
+                if (idx >= 0x10000u) return;
+                if (w.extra.size() < idx + 4u) w.extra.resize(idx + 4u, 0);
+                std::memcpy(w.extra.data() + idx, &v, 4);
+        }
+    };
+    exec.RegisterImportHandler("GetWindowLongA", [wm, long_get](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{};
         if (!PopN(cpu, e, a, 2)) return false;
-        Window* w = wm->Find(a[0]);
-        uint32_t* slot = w ? long_slot(*w, a[1]) : nullptr;
-        cpu.regs[0] = slot ? *slot : 0u;
+        std::lock_guard<std::mutex> lock(wm->Mutex());
+        Window* w = wm->FindLocked(a[0]);
+        uint32_t v = 0;
+        cpu.regs[0] = (w && long_get(*w, a[1], &v)) ? v : 0u;
         return true;
     });
-    exec.RegisterImportHandler("SetWindowLongA", [wm, long_slot](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+    exec.RegisterImportHandler("SetWindowLongA", [wm, long_get, long_set](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[3]{};
         if (!PopN(cpu, e, a, 3)) return false;
-        Window* w = wm->Find(a[0]);
-        uint32_t* slot = w ? long_slot(*w, a[1]) : nullptr;
-        cpu.regs[0] = slot ? *slot : 0u;
-        if (slot) {
-            *slot = a[2];
-            if (a[1] == kGwlStyle) w->visible = (a[2] & kWsVisible) != 0 ? true : w->visible;
+        {
+            std::lock_guard<std::mutex> lock(wm->Mutex());
+            Window* w = wm->FindLocked(a[0]);
+            uint32_t prev = 0;
+            const bool ok = w && long_get(*w, a[1], &prev);
+            cpu.regs[0] = ok ? prev : 0u;
+            if (ok) long_set(*w, a[1], a[2]);
         }
-        if (TraceWnd()) std::fprintf(stderr, "[wnd] SetWindowLong hwnd=0x%x idx=%d val=0x%x\n", a[0], static_cast<int32_t>(a[1]), a[2]);
+        if (wm->Trace()) std::fprintf(stderr, "[wnd] SetWindowLong hwnd=0x%x idx=%d val=0x%x\n", a[0], static_cast<int32_t>(a[1]), a[2]);
         return true;
     });
 
@@ -373,21 +295,27 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("ShowWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{};
         if (!PopN(cpu, e, a, 2)) return false;
-        Window* w = wm->Find(a[0]);
-        if (!w) { cpu.regs[0] = 0u; return true; }
-        const bool was = w->visible;
         const bool show = a[1] != 0u; // SW_HIDE = 0
         const bool activate = a[1] != 4u && a[1] != 7u && a[1] != 8u; // SW_SHOWNOACTIVATE/MINNOACTIVE/SHOWNA
-        if (TraceWnd()) std::fprintf(stderr, "[wnd] ShowWindow hwnd=0x%x cmd=%u (was %d)\n", a[0], a[1], was);
-        w->visible = show;
-        if (show) w->style |= kWsVisible; else w->style &= ~kWsVisible;
+        bool was = false;
+        Window snap;
+        {
+            std::lock_guard<std::mutex> lock(wm->Mutex());
+            Window* w = wm->FindLocked(a[0]);
+            if (!w) { cpu.regs[0] = 0u; return true; }
+            was = w->visible;
+            w->visible = show;
+            if (show) w->style |= kWsVisible; else w->style &= ~kWsVisible;
+            if (show && !was) w->invalid = true;
+            snap = *w;
+        }
+        if (wm->Trace()) std::fprintf(stderr, "[wnd] ShowWindow hwnd=0x%x cmd=%u (was %d)\n", a[0], a[1], was);
         if (show && !was) {
-            w->invalid = true;
-            if (activate && w->parent == 0) wm->active_hwnd = wm->focus_hwnd = a[0];
-            auto msgs = std::make_shared<std::vector<Msg>>(ShowMessages(*w, e.CurrentThreadId(), activate));
+            if (activate && snap.parent == 0) wm->SetActive(a[0]);
+            auto msgs = std::make_shared<std::vector<Message>>(WindowManager::ShowMessages(snap, e.CurrentThreadId(), activate, true));
             SendChain(e, cpu, wm, a[0], msgs, 0, 0u, false);
         } else if (!show && was) {
-            auto msgs = std::make_shared<std::vector<Msg>>(std::vector<Msg>{{a[0], WM_SHOWWINDOW, 0u, 0u}});
+            auto msgs = std::make_shared<std::vector<Message>>(std::vector<Message>{Msg(a[0], WM_SHOWWINDOW, 0u, 0u)});
             SendChain(e, cpu, wm, a[0], msgs, 0, 1u, false);
         } else {
             cpu.regs[0] = was ? 1u : 0u;
@@ -398,34 +326,38 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("SetWindowPos", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[7]{};
         if (!PopN(cpu, e, a, 7)) return false;
-        Window* w = wm->Find(a[0]);
-        if (!w) { cpu.regs[0] = 0u; return true; }
-        const bool resized = !(a[6] & kSwpNoSize) && (w->w != static_cast<int32_t>(a[4]) || w->h != static_cast<int32_t>(a[5]));
-        if (!(a[6] & kSwpNoMove)) { w->x = static_cast<int32_t>(a[2]); w->y = static_cast<int32_t>(a[3]); }
-        if (!(a[6] & kSwpNoSize)) { w->w = static_cast<int32_t>(a[4]); w->h = static_cast<int32_t>(a[5]); }
-        if (TraceWnd()) std::fprintf(stderr, "[wnd] SetWindowPos hwnd=0x%x %dx%d at %d,%d flags=0x%x\n", a[0], w->w, w->h, w->x, w->y, a[6]);
-        std::vector<Msg> v;
-        if ((a[6] & kSwpShowWindow) && !w->visible) {
-            w->visible = true;
-            w->style |= kWsVisible;
-            w->invalid = true;
-            v = ShowMessages(*w, e.CurrentThreadId(), true);
-        } else if ((a[6] & kSwpHideWindow) && w->visible) {
-            w->visible = false;
-            w->style &= ~kWsVisible;
-            v.push_back({a[0], WM_SHOWWINDOW, 0u, 0u});
-        } else if (resized) {
-            w->invalid = w->visible;
-            v.push_back({a[0], WM_SIZE, 0u, (static_cast<uint32_t>(w->h & 0xFFFF) << 16) | static_cast<uint32_t>(w->w & 0xFFFF)});
+        std::vector<Message> v;
+        {
+            std::lock_guard<std::mutex> lock(wm->Mutex());
+            Window* w = wm->FindLocked(a[0]);
+            if (!w) { cpu.regs[0] = 0u; return true; }
+            const bool resized = !(a[6] & kSwpNoSize) && (w->w != static_cast<int32_t>(a[4]) || w->h != static_cast<int32_t>(a[5]));
+            if (!(a[6] & kSwpNoMove)) { w->x = static_cast<int32_t>(a[2]); w->y = static_cast<int32_t>(a[3]); }
+            if (!(a[6] & kSwpNoSize)) { w->w = static_cast<int32_t>(a[4]); w->h = static_cast<int32_t>(a[5]); }
+            if (wm->Trace()) std::fprintf(stderr, "[wnd] SetWindowPos hwnd=0x%x %dx%d at %d,%d flags=0x%x\n", a[0], w->w, w->h, w->x, w->y, a[6]);
+            if ((a[6] & kSwpShowWindow) && !w->visible) {
+                w->visible = true;
+                w->style |= kWsVisible;
+                w->invalid = true;
+                v = WindowManager::ShowMessages(*w, e.CurrentThreadId(), true, true);
+            } else if ((a[6] & kSwpHideWindow) && w->visible) {
+                w->visible = false;
+                w->style &= ~kWsVisible;
+                v.push_back(Msg(a[0], WM_SHOWWINDOW, 0u, 0u));
+            } else if (resized) {
+                w->invalid = w->visible;
+                v.push_back(Msg(a[0], WM_SIZE, 0u, static_cast<uint32_t>(WindowManager::SizeLParam(w->w, w->h))));
+            }
         }
         if (v.empty()) { cpu.regs[0] = 1u; return true; }
-        SendChain(e, cpu, wm, a[0], std::make_shared<std::vector<Msg>>(std::move(v)), 0, 1u, false);
+        SendChain(e, cpu, wm, a[0], std::make_shared<std::vector<Message>>(std::move(v)), 0, 1u, false);
         return true;
     });
     exec.RegisterImportHandler("MoveWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[6]{};
         if (!PopN(cpu, e, a, 6)) return false;
-        Window* w = wm->Find(a[0]);
+        std::lock_guard<std::mutex> lock(wm->Mutex());
+        Window* w = wm->FindLocked(a[0]);
         if (w) {
             w->x = static_cast<int32_t>(a[1]); w->y = static_cast<int32_t>(a[2]);
             w->w = static_cast<int32_t>(a[3]); w->h = static_cast<int32_t>(a[4]);
@@ -438,9 +370,10 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
         exec.RegisterImportHandler(client ? "GetClientRect" : "GetWindowRect", [wm, client](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
             uint32_t a[2]{};
             if (!PopN(cpu, e, a, 2)) return false;
-            Window* w = wm->Find(a[0]);
-            const int32_t x = (w && !client) ? w->x : 0, y = (w && !client) ? w->y : 0;
-            const int32_t cw = w ? w->w : 1024, ch = w ? w->h : 768;
+            Window w;
+            const bool found = wm->Snapshot(a[0], &w);
+            const int32_t x = (found && !client) ? w.x : 0, y = (found && !client) ? w.y : 0;
+            const int32_t cw = found ? w.w : 1024, ch = found ? w.h : 768;
             if (a[1]) {
                 const int32_t r[4] = {x, y, x + cw, y + ch};
                 e.WriteGuestBytes(a[1], r, sizeof(r));
@@ -455,28 +388,24 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("InvalidateRect", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[3]{};
         if (!PopN(cpu, e, a, 3)) return false;
-        if (a[0] == 0) {
-            for (auto& [h, w] : wm->windows) w.invalid = true;
-        } else if (Window* w = wm->Find(a[0])) {
-            w->invalid = true;
-        }
+        wm->Invalidate(a[0]);
         cpu.regs[0] = 1u;
         return true;
     });
     exec.RegisterImportHandler("ValidateRect", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{};
         if (!PopN(cpu, e, a, 2)) return false;
-        if (Window* w = wm->Find(a[0])) w->invalid = false;
+        wm->Validate(a[0]);
         cpu.regs[0] = 1u;
         return true;
     });
     exec.RegisterImportHandler("UpdateWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        Window* w = wm->Find(h);
-        if (!w) { cpu.regs[0] = 0u; return true; }
-        if (w->visible && w->invalid && w->wndproc) {
-            auto msgs = std::make_shared<std::vector<Msg>>(std::vector<Msg>{{h, WM_PAINT, 0u, 0u}});
+        Window w;
+        if (!wm->Snapshot(h, &w)) { cpu.regs[0] = 0u; return true; }
+        if (w.visible && w.invalid && w.wndproc) {
+            auto msgs = std::make_shared<std::vector<Message>>(std::vector<Message>{Msg(h, WM_PAINT, 0u, 0u)});
             SendChain(e, cpu, wm, h, msgs, 0, 1u, false);
             return true;
         }
@@ -487,14 +416,15 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("BeginPaint", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{};
         if (!PopN(cpu, e, a, 2)) return false;
-        Window* w = wm->Find(a[0]);
-        if (w) w->invalid = false;
+        Window w;
+        const bool found = wm->Snapshot(a[0], &w);
+        if (found) wm->Validate(a[0]);
         if (a[1]) {
             std::vector<uint8_t> z(64, 0);
             e.WriteGuestBytes(a[1], z.data(), z.size());
             e.WriteGuestU32(a[1], kMainHdc);
-            e.WriteGuestU32(a[1] + 16u, static_cast<uint32_t>(w ? w->w : 1024));
-            e.WriteGuestU32(a[1] + 20u, static_cast<uint32_t>(w ? w->h : 768));
+            e.WriteGuestU32(a[1] + 16u, static_cast<uint32_t>(found ? w.w : 1024));
+            e.WriteGuestU32(a[1] + 20u, static_cast<uint32_t>(found ? w.h : 768));
         }
         cpu.regs[0] = kMainHdc;
         return true;
@@ -506,11 +436,12 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
         return true;
     });
 
-    // Sending: the window procedure runs before the call returns.
+    // Sending: the window procedure runs before the call returns. The x86 executor runs its guest
+    // threads cooperatively on one host thread, so a send to another thread's window runs here.
     exec.RegisterImportHandler("SendMessageA", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[4]{};
         if (!PopN(cpu, e, a, 4)) return false;
-        SendOne(e, cpu, wm, Msg{a[0], a[1], a[2], a[3]});
+        SendOne(e, cpu, wm, Msg(a[0], a[1], a[2], a[3]));
         return true;
     });
     exec.RegisterImportHandler("CallWindowProcA", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
@@ -530,12 +461,8 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
             case WM_ERASEBKGND: r = 1u; break;
             case WM_NCACTIVATE: r = 1u; break;
             case WM_NCHITTEST: r = 1u; break; // HTCLIENT
-            case WM_PAINT:
-                if (Window* w = wm->Find(a[0])) w->invalid = false;
-                break;
-            case WM_CLOSE:
-                if (Window* w = wm->Find(a[0])) w->destroyed = true;
-                break;
+            case WM_PAINT: wm->Validate(a[0]); break;
+            case WM_CLOSE: if (wm->Exists(a[0])) wm->RemoveWindow(a[0]); break;
             default: break;
         }
         cpu.regs[0] = r;
@@ -546,9 +473,7 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("PostMessageA", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[4]{};
         if (!PopN(cpu, e, a, 4)) return false;
-        Window* w = a[0] ? wm->Find(a[0]) : nullptr;
-        if (a[0] && !w) { cpu.regs[0] = 0u; return true; }
-        wm->posted[w ? w->owner_tid : e.CurrentThreadId()].push_back(Msg{a[0], a[1], a[2], a[3]});
+        if (!wm->PostToWindow(e.CurrentThreadId(), Msg(a[0], a[1], a[2], a[3]))) { cpu.regs[0] = 0u; return true; }
         e.RequestYield();
         cpu.regs[0] = 1u;
         return true;
@@ -556,7 +481,7 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("PostQuitMessage", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t code = 0;
         if (!e.Pop32(cpu, code)) return false;
-        wm->posted[e.CurrentThreadId()].push_back(Msg{0u, WM_QUIT, code, 0u});
+        wm->PostQuit(e.CurrentThreadId(), code);
         cpu.regs[0] = 0u;
         return true;
     });
@@ -564,7 +489,7 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("PeekMessageA", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[5]{};
         if (!PopN(cpu, e, a, 5)) return false;
-        Msg m;
+        Message m;
         if (!NextMessage(e, *wm, e.CurrentThreadId(), a[1], a[2], a[3], (a[4] & 1u) != 0, m)) {
             cpu.regs[0] = 0u;
             return true;
@@ -577,10 +502,10 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("GetMessageA", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[4]{};
         if (!PopN(cpu, e, a, 4)) return false;
-        Msg m;
+        Message m;
         const uint32_t tid = e.CurrentThreadId();
         if (!NextMessage(e, *wm, tid, a[1], a[2], a[3], true, m)) {
-            e.BlockAndRetryImport(NextTimerDue(*wm, tid));
+            e.BlockAndRetryImport(wm->NextTimerDue(tid));
             return true;
         }
         WriteMsg(e, a[0], m);
@@ -589,10 +514,10 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     });
     // WaitMessage: blocks the thread until its queue has something (or a timer is due).
     exec.RegisterImportHandler("WaitMessage", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-        Msg m;
+        Message m;
         const uint32_t tid = e.CurrentThreadId();
         if (!NextMessage(e, *wm, tid, 0u, 0u, 0u, false, m)) {
-            e.BlockAndRetryImport(NextTimerDue(*wm, tid));
+            e.BlockAndRetryImport(wm->NextTimerDue(tid));
             return true;
         }
         cpu.regs[0] = 1u;
@@ -602,19 +527,19 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("DispatchMessageA", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t p = 0;
         if (!e.Pop32(cpu, p)) return false;
-        Msg m;
+        uint32_t f[4] = {};
         uint32_t time = 0;
-        if (!p || !e.ReadGuestU32(p, m.hwnd) || !e.ReadGuestU32(p + 4u, m.message) || !e.ReadGuestU32(p + 8u, m.wparam) ||
-            !e.ReadGuestU32(p + 12u, m.lparam)) {
+        if (!p || !e.ReadGuestU32(p, f[0]) || !e.ReadGuestU32(p + 4u, f[1]) || !e.ReadGuestU32(p + 8u, f[2]) ||
+            !e.ReadGuestU32(p + 12u, f[3])) {
             cpu.regs[0] = 0u;
             return true;
         }
         e.ReadGuestU32(p + 16u, time);
-        if (m.message == WM_TIMER && m.lparam) {
-            e.CallGuest(m.lparam, {m.hwnd, WM_TIMER, m.wparam, time});
+        if (f[1] == WM_TIMER && f[3]) {
+            e.CallGuest(f[3], {f[0], WM_TIMER, f[2], time});
             return true;
         }
-        SendOne(e, cpu, wm, m);
+        SendOne(e, cpu, wm, Msg(f[0], f[1], f[2], f[3]));
         return true;
     });
 
@@ -655,12 +580,12 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     // Focus and activation: the first window and "no window" while the host app is in background.
     for (const char* name : {"GetActiveWindow", "GetForegroundWindow"}) {
         exec.RegisterImportHandler(name, [wm](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-            cpu.regs[0] = wm->ActiveWindow();
+            cpu.regs[0] = ActiveOrFirst(*wm);
             return true;
         });
     }
     exec.RegisterImportHandler("GetFocus", [wm](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = wm->FocusWindow();
+        cpu.regs[0] = FocusOrFirst(*wm);
         return true;
     });
     // SetActiveWindow / SetFocus return the previous one. State only: the WM_ACTIVATE / WM_SETFOCUS /
@@ -668,21 +593,21 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("SetActiveWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        cpu.regs[0] = wm->ActiveWindow();
-        if (wm->Find(h)) { wm->active_hwnd = h; wm->focus_hwnd = h; }
+        cpu.regs[0] = ActiveOrFirst(*wm);
+        wm->SetActive(h);
         return true;
     });
     exec.RegisterImportHandler("SetFocus", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        cpu.regs[0] = wm->FocusWindow();
-        if (wm->Find(h)) wm->focus_hwnd = h;
+        cpu.regs[0] = FocusOrFirst(*wm);
+        if (h) wm->SetFocus(h);
         return true;
     });
     exec.RegisterImportHandler("SetForegroundWindow", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t h = 0;
         if (!e.Pop32(cpu, h)) return false;
-        if (wm->Find(h)) { wm->active_hwnd = h; wm->focus_hwnd = h; }
+        wm->SetActive(h);
         cpu.regs[0] = 1u;
         return true;
     });
@@ -735,30 +660,13 @@ void RegisterWindowShims(X86HybridExecutor& exec) {
     exec.RegisterImportHandler("SetTimer", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[4]{};
         if (!PopN(cpu, e, a, 4)) return false;
-        const uint32_t id = a[0] ? a[1] : wm->next_timer_id++;
-        for (auto it = wm->timers.begin(); it != wm->timers.end(); ++it) {
-            if (it->hwnd == a[0] && it->id == id) { wm->timers.erase(it); break; }
-        }
-        Timer t;
-        t.hwnd = a[0];
-        t.id = id;
-        t.proc = a[3];
-        t.owner_tid = e.CurrentThreadId();
-        t.interval_us = static_cast<uint64_t>(a[2] < 10u ? 10u : a[2]) * 1000u; // USER_TIMER_MINIMUM
-        t.due_us = e.PeekVirtualMicros() + t.interval_us;
-        wm->timers.push_back(t);
-        if (TraceWnd()) std::fprintf(stderr, "[wnd] SetTimer hwnd=0x%x id=0x%x ms=%u proc=0x%08x\n", a[0], id, a[2], a[3]);
-        cpu.regs[0] = id ? id : 1u;
+        cpu.regs[0] = static_cast<uint32_t>(wm->SetTimer(e.CurrentThreadId(), a[0], a[1], a[2], a[3], e.PeekVirtualMicros()));
         return true;
     });
     exec.RegisterImportHandler("KillTimer", [wm](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{};
         if (!PopN(cpu, e, a, 2)) return false;
-        bool found = false;
-        for (auto it = wm->timers.begin(); it != wm->timers.end(); ++it) {
-            if (it->hwnd == a[0] && it->id == a[1]) { wm->timers.erase(it); found = true; break; }
-        }
-        cpu.regs[0] = found ? 1u : 0u;
+        cpu.regs[0] = wm->KillTimer(a[0], a[1]) ? 1u : 0u;
         return true;
     });
 }

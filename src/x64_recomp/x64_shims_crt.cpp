@@ -3365,6 +3365,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     };
     RegisterX64MonitorAndHandleShims(ex, std::move(ops));
     RegisterX64User32AndRegistryShims(ex); // advapi32 registry + user32 window / DPI
+    RegisterX64User32WindowShims(ex);      // user32 windows, messages, input, cursor, clipboard
 }
 
 } // namespace macky

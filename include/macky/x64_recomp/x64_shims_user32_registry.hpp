@@ -3,6 +3,7 @@
 #include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 
 #include <functional>
 

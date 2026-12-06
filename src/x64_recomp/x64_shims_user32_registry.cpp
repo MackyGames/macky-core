@@ -441,7 +441,10 @@ void RegisterUser32(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     auto rect = [ui](bool client) {
         return [ui, client](X64CpuState& cpu, X64HybridExecutor& e) {
             int32_t r[4];
-            if (!ui->WindowRect(e.Arg(0), r)) { SetLastError(e, kErrorInvalidWindowHandle); Ret(cpu, 0); return true; }
+            // A window of the user32 table (x64_shims_user32_windows): its real rectangle / client area.
+            const auto table = X64WindowingOf(e);
+            const bool known = table && (client ? table->ClientScreenRect(e.Arg(0), r) : table->WindowRect(e.Arg(0), r));
+            if (!known && !ui->WindowRect(e.Arg(0), r)) { SetLastError(e, kErrorInvalidWindowHandle); Ret(cpu, 0); return true; }
             if (client) {
                 r[2] -= r[0];
                 r[3] -= r[1];
@@ -456,8 +459,14 @@ void RegisterUser32(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     reg("GetClientRect", rect(true));
 
     // Client origin in screen pixels (no frame: the window's top-left). NULL = the desktop (0, 0).
-    auto origin = [ui](uint64_t hwnd, int32_t* x, int32_t* y) {
+    auto origin = [ui](const X64HybridExecutor& e, uint64_t hwnd, int32_t* x, int32_t* y) {
         int32_t r[4] = {};
+        const auto table = X64WindowingOf(e);
+        if (table && table->ClientScreenRect(hwnd, r)) {
+            *x = r[0];
+            *y = r[1];
+            return;
+        }
         if (hwnd && hwnd != kDesktopHwnd) ui->WindowRect(hwnd, r);
         *x = hwnd == kDesktopHwnd ? 0 : r[0];
         *y = hwnd == kDesktopHwnd ? 0 : r[1];
@@ -468,7 +477,7 @@ void RegisterUser32(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
             int32_t p[2];
             if (!e.Arg(0) || !e.Arg(1) || !e.ReadMem(e.Arg(1), p, 8)) { Ret(cpu, 0); return true; }
             int32_t x, y;
-            origin(e.Arg(0), &x, &y);
+            origin(e, e.Arg(0), &x, &y);
             p[0] += sign * x;
             p[1] += sign * y;
             e.WriteMem(e.Arg(1), p, 8);
@@ -481,8 +490,8 @@ void RegisterUser32(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     // int MapWindowPoints(hFrom, hTo, LPPOINT, cPoints): MAKELONG(dx, dy).
     reg("MapWindowPoints", [origin](X64CpuState& cpu, X64HybridExecutor& e) {
         int32_t fx, fy, tx, ty;
-        origin(e.Arg(0), &fx, &fy);
-        origin(e.Arg(1), &tx, &ty);
+        origin(e, e.Arg(0), &fx, &fy);
+        origin(e, e.Arg(1), &tx, &ty);
         const int32_t dx = fx - tx, dy = fy - ty;
         const uint64_t pts = e.Arg(2);
         const auto n = static_cast<uint32_t>(e.Arg(3));

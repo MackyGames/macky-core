@@ -47,6 +47,10 @@ struct DecodedWinCursor {
 // with the most colors (what LoadImage(LR_DEFAULTSIZE) and LoadCursorFromFile select on a
 // standard-DPI desktop). PNG-compressed entries are not supported (Vista+ format).
 bool DecodeWindowsCursor(const uint8_t* data, size_t size, DecodedWinCursor& out);
+// One icon / cursor image as a resource holds it (CreateIconFromResourceEx): a DIB
+// (BITMAPINFOHEADER + XOR + AND), preceded for a cursor by WORD xHotspot, WORD yHotspot.
+// PNG-compressed resources are not supported.
+bool DecodeIconResource(const uint8_t* bits, size_t size, bool is_icon, DecodedWinCursor& out);
 
 // Windows system cursors (IDC_* from LoadCursorA(NULL, id)) and the kind of macOS cursor that
 // stands for each one.
