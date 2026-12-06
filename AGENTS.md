@@ -16,7 +16,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | `src/win32_shims` | Shims de Win32, VFS y `ConfigureGameSaveRoot` (`win32_vfs.hpp`) |
 | `src/steam_bridge` | Conector Steam nativo sobre `steamclient.dylib` |
 | `src/formats`, `include/macky/formats/` | Lectores de formatos de archivo reutilizables (`macky::formats`): `DbpfArchive` (EA `.package`), `Bar` (BAR v6 del motor BANG), `ParseDxbc` / `ParseHlslc` (contenedor DXBC/DXIL y `.hlslc`). Pruebas con datos sintéticos; CLI de depuración `macky_formatos` |
-| `src/boot_screen`, `include/macky/boot_screen.hpp` | Pantalla genérica "Preparando el juego": el juego pasa título, colores y un callback opcional para dibujar su logo; los textos vienen ya traducidos (`macky::L`) |
+| `src/boot_screen`, `include/macky/boot_screen.hpp` | Pantalla genérica "Preparando el juego": el juego pasa título, colores y un callback opcional para dibujar su logo; los textos vienen ya traducidos (`macky::L`). **Personalización total:** `Style::render` (`ScreenRenderer`, recibe `RenderTarget` BGRA + `State`) sustituye todo el dibujo genérico (fondo, distribución, fuentes, barra); vacío = dibujo genérico |
 | `src/shader_prep`, `include/macky/shader_prep.hpp` | "Preparando el juego" común (`macky::prep`): trabajos en paralelo, manifiesto de metadatos, caché negativa, memoria de caídas del compilador con tope de 60 s, identidad del traductor y del convertidor; caminos D3D9 (MSL) y DXIL. Guía: [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
 | `tools/` | `macky_formatos` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (genera el `.dylib` nativo), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
 

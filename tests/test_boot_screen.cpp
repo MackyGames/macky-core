@@ -114,6 +114,37 @@ void TestSameInputSameOutputAcrossScales() {
     assert(Diff(x1, x2) > 0); // the scale changes the layout
 }
 
+void TestFullRenderHook() {
+    Style s = MakeStyle();
+    const State st{"hook", "d", 0.4f, 0.2f};
+    const Frame generic = Draw(s, st, 2.0f);
+
+    int calls = 0;
+    RenderTarget seen;
+    State seen_state;
+    s.render = [&](const RenderTarget& t, const State& state) {
+        ++calls;
+        seen = t;
+        seen_state = state;
+        auto* px = static_cast<uint32_t*>(t.pixels);
+        for (uint32_t y = 0; y < t.height; ++y)
+            for (uint32_t x = 0; x < t.width; ++x) px[y * (t.pitch_bytes / 4) + x] = 0xFF123456;
+    };
+    const Frame hooked = Draw(s, st, 2.0f);
+    assert(calls == 1);
+    assert(seen.width == kW && seen.height == kH && seen.pitch_bytes == kW * 4 && seen.scale == 2.0f);
+    assert(seen_state.status == "hook" && seen_state.progress == 0.4f);
+    for (uint32_t p : hooked.px) assert(p == 0xFF123456); // the game owns every pixel
+    // Bad arguments never reach the hook.
+    Render(s, st, kW, kH, nullptr, kW * 4, 1.0f);
+    Frame scratch;
+    Render(s, st, 0, 0, scratch.px.data(), 0, 1.0f);
+    assert(calls == 1);
+    // Without the hook the generic drawing is untouched.
+    s.render = nullptr;
+    assert(Diff(Draw(s, st, 2.0f), generic) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -123,6 +154,7 @@ int main() {
     TestPaletteIsUsed();
     TestEdgeCases();
     TestSameInputSameOutputAcrossScales();
+    TestFullRenderHook();
     std::cout << "[test_boot_screen] All boot screen tests passed.\n";
     return 0;
 }
