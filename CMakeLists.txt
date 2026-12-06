@@ -641,7 +641,8 @@ if(MACKY_BUILD_TESTS)
     add_executable(test_d3d12_msc tests/test_d3d12_msc.cpp "${D3D12_GUARD_TEST_METALLIB}")
     target_link_libraries(test_d3d12_msc PRIVATE macky_core)
     target_compile_options(test_d3d12_msc PRIVATE -UNDEBUG)
-    target_compile_definitions(test_d3d12_msc PRIVATE MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}")
+    target_compile_definitions(test_d3d12_msc PRIVATE MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}"
+        MACKY_D3D12_ROOT_BINDING_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_root_binding")
     add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
     # ---- end d3d12-msc ----
 
@@ -694,6 +695,8 @@ if(MACKY_BUILD_TESTS)
     )
 
     target_compile_options(test_x64_d3d12_bridge PRIVATE -UNDEBUG)
+    target_compile_definitions(test_x64_d3d12_bridge PRIVATE
+        MACKY_D3D12_ROOT_BINDING_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_root_binding")
 
     add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
 

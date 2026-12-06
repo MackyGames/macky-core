@@ -139,6 +139,35 @@ uint32_t FullMipCount(uint64_t w, uint32_t h, uint32_t d) {
 
 constexpr uint32_t kRootConstBytes = kMaxRoot32BitConstants * 4u;
 
+// Buffer indices of the converter's runtime (metal_irconverter_runtime.h: kIRDescriptorHeapBindPoint
+// 0, kIRSamplerHeapBindPoint 1, kIRArgumentBufferBindPoint 2, kIRArgumentBufferDrawArgumentsBindPoint
+// 4, kIRArgumentBufferUniformsBindPoint 5). This header stays free of the converter's headers.
+constexpr uint32_t kMscHeapBindPoint[2] = {0, 1};
+constexpr uint32_t kMscArgumentBufferBindPoint = 2;
+constexpr uint32_t kMscDrawArgumentsBindPoint = 4;
+constexpr uint32_t kMscUniformsBindPoint = 5;
+
+static_assert(sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC) == 40, "D3D12_SHADER_RESOURCE_VIEW_DESC is 40 bytes on x64");
+static_assert(sizeof(D3D12_UNORDERED_ACCESS_VIEW_DESC) == 40, "D3D12_UNORDERED_ACCESS_VIEW_DESC is 40 bytes on x64");
+static_assert(sizeof(D3D12_SAMPLER_DESC) == 52, "D3D12_SAMPLER_DESC is 52 bytes");
+static_assert(sizeof(D3D12_CONSTANT_BUFFER_VIEW_DESC) == 16, "D3D12_CONSTANT_BUFFER_VIEW_DESC is 16 bytes");
+
+GpuAddress ToAddress(D3D12_TEXTURE_ADDRESS_MODE m) {
+    switch (m) {
+        case D3D12_TEXTURE_ADDRESS_MODE_MIRROR: return GpuAddress::MirrorRepeat;
+        case D3D12_TEXTURE_ADDRESS_MODE_CLAMP: return GpuAddress::ClampToEdge;
+        case D3D12_TEXTURE_ADDRESS_MODE_BORDER: return GpuAddress::ClampToBorder;
+        case D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: return GpuAddress::MirrorClampToEdge;
+        default: return GpuAddress::Repeat;
+    }
+}
+
+uint64_t FloatBits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+
 } // namespace
 
 // ================================================================================================
@@ -209,30 +238,81 @@ D3D12_GPU_VIRTUAL_ADDRESS D3D12Resource::GetGPUVirtualAddress() const {
 // D3D12DescriptorHeap
 // ================================================================================================
 
-D3D12DescriptorHeap::D3D12DescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc)
-    : desc_(desc), slots_(desc.NumDescriptors) {}
+D3D12DescriptorHeap::D3D12DescriptorHeap(GpuDevice& device, const D3D12_DESCRIPTOR_HEAP_DESC& desc)
+    : device_(device), desc_(desc) {
+    if (!HoldsViews()) {
+        slots_.resize(desc.NumDescriptors);
+    } else if (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+        views_ = device_.CreateBuffer(size_t(desc.NumDescriptors) * sizeof(D3D12GpuDescriptor), true);
+        if (views_) std::memset(views_->cpu, 0, views_->size);   // null descriptors until written
+    } else {
+        host_views_.resize(desc.NumDescriptors);
+    }
+}
+
+D3D12DescriptorHeap::~D3D12DescriptorHeap() {
+    if (views_) device_.Destroy(views_);   // deferred past the next Submit
+}
+
+bool D3D12DescriptorHeap::HoldsViews() const {
+    return desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || desc_.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+}
+
+uint8_t* D3D12DescriptorHeap::Base() const {
+    if (!HoldsViews()) return reinterpret_cast<uint8_t*>(const_cast<D3D12Descriptor*>(slots_.data()));
+    if (views_) return static_cast<uint8_t*>(views_->cpu);
+    return reinterpret_cast<uint8_t*>(const_cast<D3D12GpuDescriptor*>(host_views_.data()));
+}
 
 D3D12_CPU_DESCRIPTOR_HANDLE D3D12DescriptorHeap::GetCPUDescriptorHandleForHeapStart() const {
-    return {reinterpret_cast<size_t>(slots_.data())};
+    return {reinterpret_cast<size_t>(Base())};
 }
-
 D3D12_GPU_DESCRIPTOR_HANDLE D3D12DescriptorHeap::GetGPUDescriptorHandleForHeapStart() const {
-    if (!(desc_.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) return {0};
-    // Descriptor tables are open in this slice: the GPU handle mirrors the CPU one so offsets
-    // computed by the app stay comparable.
-    return {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(slots_.data()))};
+    // Shader-visible view heaps only: the GPU address of the first IRDescriptorTableEntry, so a
+    // descriptor table handle is the table address the converted shaders read.
+    return {views_ ? views_->gpu_address : 0};
 }
-
 uint32_t D3D12DescriptorHeap::GetDescriptorHandleIncrementSize() const {
-    return static_cast<uint32_t>(sizeof(D3D12Descriptor));
+    return static_cast<uint32_t>(HoldsViews() ? sizeof(D3D12GpuDescriptor) : sizeof(D3D12Descriptor));
+}
+bool D3D12DescriptorHeap::Contains(D3D12_CPU_DESCRIPTOR_HANDLE h, uint32_t count) const {
+    const size_t base = reinterpret_cast<size_t>(Base());
+    const size_t inc = GetDescriptorHandleIncrementSize();
+    if (!base || h.ptr < base || count == 0) return false;
+    const size_t off = h.ptr - base;
+    return off % inc == 0 && off / inc + count <= desc_.NumDescriptors;
+}
+bool D3D12DescriptorHeap::ContainsGpu(D3D12_GPU_DESCRIPTOR_HANDLE h) const {
+    if (!views_ || h.ptr < views_->gpu_address) return false;
+    const uint64_t off = h.ptr - views_->gpu_address;
+    return off % sizeof(D3D12GpuDescriptor) == 0 && off / sizeof(D3D12GpuDescriptor) < desc_.NumDescriptors;
+}
+D3D12Descriptor* D3D12DescriptorHeap::Resolve(D3D12_CPU_DESCRIPTOR_HANDLE h) const {
+    if (HoldsViews() || !Contains(h)) return nullptr;
+    return reinterpret_cast<D3D12Descriptor*>(h.ptr);
+}
+D3D12GpuDescriptor* D3D12DescriptorHeap::ResolveView(D3D12_CPU_DESCRIPTOR_HANDLE h) const {
+    if (!HoldsViews() || !Contains(h)) return nullptr;
+    return reinterpret_cast<D3D12GpuDescriptor*>(h.ptr);
 }
 
-D3D12Descriptor* D3D12DescriptorHeap::Resolve(D3D12_CPU_DESCRIPTOR_HANDLE h) const {
-    const size_t base = reinterpret_cast<size_t>(slots_.data());
-    if (slots_.empty() || h.ptr < base) return nullptr;
-    const size_t off = h.ptr - base;
-    if (off % sizeof(D3D12Descriptor) || off / sizeof(D3D12Descriptor) >= slots_.size()) return nullptr;
-    return const_cast<D3D12Descriptor*>(&slots_[off / sizeof(D3D12Descriptor)]);
+// ================================================================================================
+// D3D12RootSignature
+// ================================================================================================
+
+D3D12RootSignature::D3D12RootSignature(RootSignatureDesc desc)
+    : desc_(std::move(desc)), layout_(ComputeRootArgumentLayout(desc_)), layout_hash_(HashLayout(layout_)) {}
+
+uint64_t D3D12RootSignature::HashLayout(const RootArgumentLayout& l) {
+    std::vector<uint32_t> words;
+    words.push_back(l.size);
+    for (const RootArgumentLayout::Param& p : l.params) {
+        words.push_back(p.type);
+        words.push_back(p.offset);
+        words.push_back(p.size);
+    }
+    const uint64_t h = HashBytesFnv1a(words.data(), words.size() * sizeof(uint32_t));
+    return h ? h : 1;   // 0 means "no root signature"
 }
 
 // ================================================================================================
@@ -344,7 +424,12 @@ void D3D12GraphicsCommandList::ResetState() {
     ib_ = {};
     std::memset(root_consts_, 0, sizeof(root_consts_));
     root_const_dirty_ = 0;
-    barrier_batches_ = folded_barriers_ = render_passes_ = skipped_draws_ = 0;
+    graphics_ = RootBindings{};
+    compute_ = RootBindings{};
+    heaps_[0] = heaps_[1] = nullptr;
+    heaps_dirty_ = false;
+    converter_model_bound_ = false;
+    barrier_batches_ = folded_barriers_ = render_passes_ = skipped_draws_ = argument_uploads_ = 0;
 }
 
 HRESULT D3D12GraphicsCommandList::Reset(D3D12CommandAllocator* allocator, D3D12PipelineState* initial_state) {
@@ -676,9 +761,105 @@ void D3D12GraphicsCommandList::SetPipelineState(D3D12PipelineState* pso) {
     }
 }
 
+void D3D12GraphicsCommandList::SetDescriptorHeaps(uint32_t count, D3D12DescriptorHeap* const* heaps) {
+    if (!Recording("SetDescriptorHeaps")) return;
+    // D3D12: at most one CBV_SRV_UAV and one SAMPLER heap, both shader visible; the call replaces
+    // the previous pair.
+    D3D12DescriptorHeap* next[2] = {};
+    for (uint32_t i = 0; heaps && i < count; ++i) {
+        D3D12DescriptorHeap* h = heaps[i];
+        if (!h || !h->HoldsViews() || !(h->GetDesc().Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)) {
+            Log("SetDescriptorHeaps: a heap is not a shader-visible CBV_SRV_UAV / SAMPLER heap: ignored");
+            continue;
+        }
+        next[h->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0] = h;
+    }
+    if (next[0] == heaps_[0] && next[1] == heaps_[1]) return;
+    heaps_[0] = next[0];
+    heaps_[1] = next[1];
+    heaps_dirty_ = true;
+}
+
+void D3D12GraphicsCommandList::SetRootSignature(RootBindings& b, const D3D12RootSignature* sig) {
+    if (b.sig == sig) return;   // vkd3d-proton: same root signature, arguments kept
+    b.sig = sig;
+    std::memset(b.args, 0, sizeof(b.args));
+    b.dirty = true;
+}
+
+void D3D12GraphicsCommandList::SetGraphicsRootSignature(const D3D12RootSignature* root_signature) {
+    if (!Recording("SetGraphicsRootSignature")) return;
+    SetRootSignature(graphics_, root_signature);
+}
+
+void D3D12GraphicsCommandList::SetComputeRootSignature(const D3D12RootSignature* root_signature) {
+    if (!Recording("SetComputeRootSignature")) return;
+    SetRootSignature(compute_, root_signature);
+}
+
+void D3D12GraphicsCommandList::WriteRootArgument(RootBindings& b, uint32_t index, uint32_t type, uint32_t offset,
+                                                 const void* data, uint32_t bytes, const char* what) {
+    if (!Recording(what)) return;
+    if (!b.sig) {
+        std::fprintf(stderr, "[d3d12] %s without a root signature: ignored\n", what);
+        return;
+    }
+    const RootArgumentLayout& l = b.sig->Layout();
+    if (index >= l.params.size()) {
+        std::fprintf(stderr, "[d3d12] %s: root parameter %u out of range (%zu): ignored\n", what, index,
+                     l.params.size());
+        return;
+    }
+    const RootArgumentLayout::Param& p = l.params[index];
+    if (p.type != type || offset + bytes > p.size) {
+        std::fprintf(stderr, "[d3d12] %s: root parameter %u has type %u / %u bytes: ignored\n", what, index, p.type,
+                     p.size);
+        return;
+    }
+    if (std::memcmp(b.args + p.offset + offset, data, bytes) == 0) return;
+    std::memcpy(b.args + p.offset + offset, data, bytes);
+    b.dirty = true;
+}
+
+void D3D12GraphicsCommandList::SetGraphicsRootDescriptorTable(uint32_t root_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+    WriteRootArgument(graphics_, root_index, kRootParamDescriptorTable, 0, &base.ptr, 8, "SetGraphicsRootDescriptorTable");
+}
+void D3D12GraphicsCommandList::SetComputeRootDescriptorTable(uint32_t root_index, D3D12_GPU_DESCRIPTOR_HANDLE base) {
+    WriteRootArgument(compute_, root_index, kRootParamDescriptorTable, 0, &base.ptr, 8, "SetComputeRootDescriptorTable");
+}
+void D3D12GraphicsCommandList::SetComputeRoot32BitConstants(uint32_t root_index, uint32_t count, const void* data,
+                                                            uint32_t dest_offset) {
+    if (!data) return;
+    WriteRootArgument(compute_, root_index, kRootParam32BitConstants, dest_offset * 4u, data, count * 4u,
+                      "SetComputeRoot32BitConstants");
+}
+void D3D12GraphicsCommandList::SetComputeRoot32BitConstant(uint32_t root_index, uint32_t value, uint32_t dest_offset) {
+    SetComputeRoot32BitConstants(root_index, 1, &value, dest_offset);
+}
+void D3D12GraphicsCommandList::SetComputeRootConstantBufferView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS a) {
+    WriteRootArgument(compute_, root_index, kRootParamCbv, 0, &a, 8, "SetComputeRootConstantBufferView");
+}
+void D3D12GraphicsCommandList::SetGraphicsRootShaderResourceView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS a) {
+    WriteRootArgument(graphics_, root_index, kRootParamSrv, 0, &a, 8, "SetGraphicsRootShaderResourceView");
+}
+void D3D12GraphicsCommandList::SetComputeRootShaderResourceView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS a) {
+    WriteRootArgument(compute_, root_index, kRootParamSrv, 0, &a, 8, "SetComputeRootShaderResourceView");
+}
+void D3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS a) {
+    WriteRootArgument(graphics_, root_index, kRootParamUav, 0, &a, 8, "SetGraphicsRootUnorderedAccessView");
+}
+void D3D12GraphicsCommandList::SetComputeRootUnorderedAccessView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS a) {
+    WriteRootArgument(compute_, root_index, kRootParamUav, 0, &a, 8, "SetComputeRootUnorderedAccessView");
+}
+
 void D3D12GraphicsCommandList::SetGraphicsRoot32BitConstants(uint32_t root_index, uint32_t count, const void* data,
                                                              uint32_t dest_offset) {
     if (!Recording("SetGraphicsRoot32BitConstants") || !data) return;
+    if (graphics_.sig) {
+        WriteRootArgument(graphics_, root_index, kRootParam32BitConstants, dest_offset * 4u, data, count * 4u,
+                          "SetGraphicsRoot32BitConstants");
+        return;
+    }
     if (root_index >= kMaxRootParameters || dest_offset + count > kMaxRoot32BitConstants) {
         Log("SetGraphicsRoot32BitConstants: root index or range out of bounds");
         return;
@@ -695,6 +876,10 @@ void D3D12GraphicsCommandList::SetGraphicsRoot32BitConstant(uint32_t root_index,
 void D3D12GraphicsCommandList::SetGraphicsRootConstantBufferView(uint32_t root_index,
                                                                  D3D12_GPU_VIRTUAL_ADDRESS address) {
     if (!Recording("SetGraphicsRootConstantBufferView")) return;
+    if (graphics_.sig) {
+        WriteRootArgument(graphics_, root_index, kRootParamCbv, 0, &address, 8, "SetGraphicsRootConstantBufferView");
+        return;
+    }
     if (root_index >= kMaxRootParameters) {
         Log("SetGraphicsRootConstantBufferView: root index out of bounds");
         return;
@@ -732,6 +917,10 @@ bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
     if (!pso_) return skip("no pipeline state");
     if (pso_->IsCompute()) return skip("compute pipeline state bound at a draw");
     if (!pso_->Usable()) return Drop(pso_->UnusableReason());
+    const bool converted = pso_->FromMetallib();
+    if (converted && !graphics_.sig) return skip(kDropNoRootSignature);
+    if (converted && pso_->RootLayoutHash() && pso_->RootLayoutHash() != graphics_.sig->LayoutHash())
+        return skip(kDropRootSignatureMismatch);
     // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
     // the hardware rasterizes nothing.
     if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
@@ -752,6 +941,15 @@ bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
         list_->SetVertexBuffer(s, vbs_[s].BufferLocation, vbs_[s].StrideInBytes);
         vb_dirty_ &= static_cast<uint16_t>(~(1u << s));
     }
+    if (converted) {
+        BindConverterArguments();
+        return true;
+    }
+    if (converter_model_bound_) {
+        // Buffers 0..5 held the converter's bindings: the MSL slice's root constants go back.
+        converter_model_bound_ = false;
+        root_const_dirty_ = 0xFFFFu;
+    }
     for (uint32_t r = 0; root_const_dirty_ && r < kMaxRootParameters; ++r) {
         if (!(root_const_dirty_ & (1u << r))) continue;
         GpuAllocation a = list_->Ring().Allocate(kRootConstBytes);
@@ -762,10 +960,56 @@ bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
     return true;
 }
 
+void D3D12GraphicsCommandList::BindConverterArguments() {
+    if (!converter_model_bound_) {
+        converter_model_bound_ = true;
+        graphics_.dirty = true;
+        heaps_dirty_ = true;
+    }
+    constexpr uint8_t kVF = kStageVertex | kStageFragment;
+    if (heaps_dirty_) {
+        // SM 6.6 ResourceDescriptorHeap / SamplerDescriptorHeap (kIRDescriptorHeapBindPoint = 0,
+        // kIRSamplerHeapBindPoint = 1, manual 4.0 p. 8, 27). Tables do not need them: their
+        // addresses are already inside the top-level buffer.
+        for (uint32_t i = 0; i < 2; ++i)
+            if (heaps_[i]) list_->SetBuffer(kVF, kMscHeapBindPoint[i], heaps_[i]->GetGPUDescriptorHandleForHeapStart().ptr);
+        heaps_dirty_ = false;
+    }
+    if (graphics_.dirty) {
+        // A fresh copy per change: draws already recorded keep pointing at theirs.
+        const uint32_t bytes = std::max<uint32_t>(8u, graphics_.sig->Layout().size);
+        GpuAllocation a = list_->Ring().Allocate(bytes, 16);
+        std::memcpy(a.cpu, graphics_.args, bytes);
+        list_->SetBuffer(kVF, kMscArgumentBufferBindPoint, a.gpu_address);
+        graphics_.dirty = false;
+        ++argument_uploads_;
+    }
+}
+
+void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start,
+                                              int32_t base_vertex, bool index32) {
+    // IRRuntimeDrawParams at kIRArgumentBufferDrawArgumentsBindPoint (4) and the index type at
+    // kIRArgumentBufferUniformsBindPoint (5), what IRRuntimeDrawPrimitives / DrawIndexedPrimitives
+    // set before each draw (metal_irconverter_runtime.h). Shaders reading SV_VertexID /
+    // SV_InstanceID need them (needs_draw_params); the rest ignore them.
+    GpuAllocation a = list_->Ring().Allocate(48, 16);
+    uint32_t dp[8] = {};
+    dp[0] = count;
+    dp[1] = instances;
+    dp[2] = start;
+    if (indexed) std::memcpy(&dp[3], &base_vertex, 4);   // drawIndexed.baseVertexLocation; start instance 0
+    std::memcpy(a.cpu, dp, sizeof(dp));
+    const uint16_t index_type = indexed ? (index32 ? 2 : 1) : 0;   // IRMetalIndexToIRIndex; kIRNonIndexedDraw
+    std::memcpy(static_cast<uint8_t*>(a.cpu) + 32, &index_type, 2);
+    list_->SetBuffer(kStageVertex, kMscDrawArgumentsBindPoint, a.gpu_address);
+    list_->SetBuffer(kStageVertex, kMscUniformsBindPoint, a.gpu_address + 32);
+}
+
 void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex,
                                              uint32_t start_instance) {
     if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
     if (!PrepareDraw(start_instance)) return;
+    if (pso_->FromMetallib()) BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false);
     list_->Draw(start_vertex, vertex_count, instance_count);
 }
 
@@ -783,6 +1027,7 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
         return;
     }
     if (!PrepareDraw(start_instance)) return;
+    if (pso_->FromMetallib()) BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32);
     const uint64_t addr = ib_.BufferLocation + uint64_t(start_index) * (index32 ? 4u : 2u);
     list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count);
 }
@@ -812,6 +1057,30 @@ void D3D12GraphicsCommandList::CopyBufferRegion(D3D12Resource* dst, uint64_t dst
     EndPass();
     list_->CopyBuffer(dst->GetGPUVirtualAddress() + dst_offset, src->GetGPUVirtualAddress() + src_offset,
                       static_cast<size_t>(bytes));
+}
+
+void D3D12GraphicsCommandList::CopyBufferToTexture(D3D12Resource* dst, uint32_t subresource, D3D12Resource* src,
+                                                   uint64_t src_offset, uint32_t row_pitch) {
+    if (!Recording("CopyBufferToTexture")) return;
+    if (!dst || !dst->Texture() || !src || !src->Buffer() || src_offset >= src->Buffer()->size) {
+        Log("CopyBufferToTexture: invalid resources");
+        return;
+    }
+    const GpuTextureDesc& td = dst->Texture()->desc;
+    const uint32_t mips = std::max(1u, td.mip_levels);
+    const uint32_t level = subresource % mips, slice = subresource / mips;
+    const uint32_t slices = td.type == GpuTextureType::Cube ? 6u : td.type == GpuTextureType::Tex2DArray ? td.depth : 1u;
+    if (slice >= slices) {
+        Log("CopyBufferToTexture: subresource out of range");
+        return;
+    }
+    const uint32_t h = std::max(1u, td.height >> level);
+    const uint32_t rows = IsBlockCompressed(td.format) ? (h + 3) / 4 : h;
+    FlushBarriers();
+    EndPass();
+    GpuAllocation a;
+    a.gpu_address = src->GetGPUVirtualAddress() + src_offset;
+    list_->UploadTexture(dst->Texture(), level, slice, a, row_pitch, row_pitch * rows);
 }
 
 void D3D12GraphicsCommandList::ReadbackTextureForTest(D3D12Resource* texture, void* dst, size_t dst_pitch) {
@@ -958,11 +1227,163 @@ std::unique_ptr<D3D12DescriptorHeap> D3D12Device::CreateDescriptorHeap(const D3D
     if ((desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV || desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV) &&
         (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
         return nullptr;
-    return std::unique_ptr<D3D12DescriptorHeap>(new D3D12DescriptorHeap(desc));
+    std::unique_ptr<D3D12DescriptorHeap> h(new D3D12DescriptorHeap(*gpu_, desc));
+    if (h->HoldsViews() && (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) && !h->views_) return nullptr;
+    return h;
 }
 
-uint32_t D3D12Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) const {
-    return static_cast<uint32_t>(sizeof(D3D12Descriptor));
+uint32_t D3D12Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const {
+    return static_cast<uint32_t>(type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                                     ? sizeof(D3D12GpuDescriptor)
+                                     : sizeof(D3D12Descriptor));
+}
+
+void D3D12Device::Pending(const std::string& what) {
+    if (pending_[what]++ == 0) std::fprintf(stderr, "[d3d12] pendiente (una vez): %s\n", what.c_str());
+}
+
+std::unique_ptr<D3D12RootSignature> D3D12Device::CreateRootSignature(const RootSignatureDesc& desc) {
+    std::unique_ptr<D3D12RootSignature> r(new D3D12RootSignature(desc));
+    if (r->Layout().size > kMaxRootArgumentBytes) {
+        std::fprintf(stderr, "[d3d12] CreateRootSignature: top-level argument buffer of %u bytes (max %u)\n",
+                     r->Layout().size, kMaxRootArgumentBytes);
+        return nullptr;
+    }
+    return r;
+}
+
+void D3D12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
+    if (!e) return;
+    *e = {};
+    if (!desc) return;   // null CBV
+    // IRDescriptorTableSetBuffer(entry, gpu_va, metadata = size).
+    e->gpu_va = desc->BufferLocation;
+    e->metadata = desc->SizeInBytes;
+}
+
+void D3D12Device::CreateShaderResourceView(D3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
+    if (!e) return;
+    *e = {};
+    if (!resource) return;   // null descriptor
+    if (GpuBuffer* b = resource->Buffer()) {
+        if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+            Pending("CreateShaderResourceView: buffer without a BUFFER view description");
+            return;
+        }
+        const bool raw = desc->BufferFlags() & D3D12_BUFFER_SRV_FLAG_RAW;
+        const uint32_t stride = raw ? 4u : desc->BufferStride();
+        if (!stride) {
+            Pending("CreateShaderResourceView: typed buffer views (texture buffer) not implemented");
+            return;
+        }
+        const uint64_t first = desc->BufferFirstElement() * stride;
+        const uint64_t bytes = uint64_t(desc->BufferNumElements()) * stride;
+        if (first + bytes > b->size) {
+            Log("CreateShaderResourceView: buffer view out of range");
+            return;
+        }
+        e->gpu_va = b->gpu_address + first;
+        e->metadata = bytes & 0xFFFFFFFFu;   // IRDescriptorTableGetBufferMetadata, untyped
+        return;
+    }
+    const GpuTexture* t = resource->Texture();
+    if (!t) return;
+    bool srgb = false;
+    float min_lod = 0.0f;
+    if (desc) {
+        if (desc->Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+            Pending("CreateShaderResourceView: component swizzle not implemented (identity used)");
+        const uint32_t mips = desc->MipLevels();
+        if (desc->MostDetailedMip() != 0 || (mips != 0xFFFFFFFFu && mips != 0 && mips < t->desc.mip_levels))
+            Pending("CreateShaderResourceView: mip subset not implemented (whole chain bound)");
+        if (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) std::memcpy(&min_lod, &desc->u[3], 4);
+        const GpuFormat vf = desc->Format == dxgi::DXGI_FORMAT_UNKNOWN ? t->desc.format : dxgi::ToGpuFormat(desc->Format);
+        if (vf != t->desc.format) {
+            srgb = t->srgb_resource_id != 0;
+            if (!srgb) Pending("CreateShaderResourceView: format reinterpretation not implemented (resource format used)");
+        }
+    }
+    // IRDescriptorTableSetTexture(entry, texture, minLODClamp, 0).
+    e->texture_view_id = srgb ? t->srgb_resource_id : t->resource_id;
+    e->metadata = FloatBits(min_lod);
+}
+
+void D3D12Device::CreateUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                            D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
+    if (!e) return;
+    *e = {};
+    if (!resource) return;
+    if (GpuBuffer* b = resource->Buffer()) {
+        if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+            Pending("CreateUnorderedAccessView: buffer without a BUFFER view description");
+            return;
+        }
+        const bool raw = desc->BufferFlags() & D3D12_BUFFER_UAV_FLAG_RAW;
+        const uint32_t stride = raw ? 4u : desc->BufferStride();
+        if (!stride) {
+            Pending("CreateUnorderedAccessView: typed buffer views (texture buffer) not implemented");
+            return;
+        }
+        const uint64_t first = desc->BufferFirstElement() * stride;
+        const uint64_t bytes = uint64_t(desc->BufferNumElements()) * stride;
+        if (first + bytes > b->size) {
+            Log("CreateUnorderedAccessView: buffer view out of range");
+            return;
+        }
+        e->gpu_va = b->gpu_address + first;
+        e->metadata = bytes & 0xFFFFFFFFu;
+        return;
+    }
+    const GpuTexture* t = resource->Texture();
+    if (!t) return;
+    if (!(t->desc.usage & kUsageStorage)) Log("CreateUnorderedAccessView: texture without ALLOW_UNORDERED_ACCESS");
+    if (desc && desc->MipSlice() != 0) Pending("CreateUnorderedAccessView: mip slice != 0 not implemented (mip 0 bound)");
+    e->texture_view_id = t->resource_id;
+}
+
+void D3D12Device::CreateSampler(const D3D12_SAMPLER_DESC& d, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto* e = reinterpret_cast<D3D12GpuDescriptor*>(dest.ptr);
+    if (!e) return;
+    *e = {};
+    GpuSamplerDesc sd;
+    const bool aniso = (d.Filter & 0x40) != 0;
+    sd.mip = (d.Filter & 0x1) || aniso ? GpuMipFilter::Linear : GpuMipFilter::Nearest;
+    sd.mag = (d.Filter & 0x4) || aniso ? GpuFilter::Linear : GpuFilter::Nearest;
+    sd.min = (d.Filter & 0x10) || aniso ? GpuFilter::Linear : GpuFilter::Nearest;
+    sd.max_anisotropy = static_cast<uint8_t>(aniso ? std::min(16u, std::max(1u, d.MaxAnisotropy)) : 1u);
+    const uint32_t reduction = (d.Filter >> 7) & 3u;
+    if (reduction == 1) {
+        if (!ToCompare(static_cast<D3D12_COMPARISON_FUNC>(d.ComparisonFunc), &sd.compare)) sd.compare = GpuCompare::Never;
+    } else if (reduction > 1) {
+        Pending("CreateSampler: minimum/maximum reduction filters not implemented (plain filtering)");
+    }
+    sd.u = ToAddress(d.AddressU);
+    sd.v = ToAddress(d.AddressV);
+    sd.w = ToAddress(d.AddressW);
+    sd.lod_min_clamp = std::max(0.0f, d.MinLOD);
+    // The LOD bias goes in the entry (the converter applies it: IRCompatibilityFlagSamplerLODBias),
+    // not in the Metal sampler, or it would count twice.
+    sd.lod_bias = 0.0f;
+    auto byte = [](float f) { return static_cast<uint32_t>(std::min(1.0f, std::max(0.0f, f)) * 255.0f + 0.5f); };
+    sd.border_rgba = byte(d.BorderColor[0]) | byte(d.BorderColor[1]) << 8 | byte(d.BorderColor[2]) << 16 |
+                     byte(d.BorderColor[3]) << 24;
+    const GpuSampler* s = gpu_->GetSampler(sd);
+    if (!s) return;
+    // IRDescriptorTableSetSampler(entry, sampler, lodBias).
+    e->gpu_va = s->resource_id;
+    e->metadata = FloatBits(d.MipLODBias);
+}
+
+void D3D12Device::CopyDescriptorsSimple(uint32_t count, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src,
+                                        D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    if (!count || !dest.ptr || !src.ptr || dest.ptr == src.ptr) return;
+    // Entries are plain data (no references held), so a copy is a byte copy, as on Windows.
+    std::memmove(reinterpret_cast<void*>(dest.ptr), reinterpret_cast<const void*>(src.ptr),
+                 size_t(count) * GetDescriptorHandleIncrementSize(type));
 }
 
 void D3D12Device::CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
@@ -1247,6 +1668,8 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
     pso->desc_ = pd;
     pso->topology_type_ = type;
     pso->metallib_ = true;
+    if (d.root_signature)
+        pso->root_layout_hash_ = D3D12RootSignature::HashLayout(ComputeRootArgumentLayout(*d.root_signature));
 
     const D3D12PsoState& s = d.state;
     GpuDepthStencilDesc dsd;
@@ -1289,10 +1712,7 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
         pso->unusable_reason_ = build_why.empty() ? std::string("gpu pipeline build failed") : build_why;
         return pso;
     }
-    // The pipeline exists, but nothing binds the converter's top-level argument buffer yet
-    // (buffer(2), root signature layout): drawing would read garbage addresses.
-    pso->unusable_reason_ = kDropNoArgumentBuffers;
-    return pso;
+    return pso;   // usable: the list binds the root arguments at each draw (BindConverterArguments)
 }
 
 std::unique_ptr<D3D12Resource> D3D12Device::WrapSwapChainBackBuffer(dxgi::DxgiSwapChain& swap_chain, uint32_t index) {

@@ -195,6 +195,7 @@ struct Obj {
     std::unique_ptr<D3D12DescriptorHeap> heap;
     RootSignatureDesc root_sig;
     std::vector<uint8_t> root_sig_blob;
+    std::unique_ptr<D3D12RootSignature> root_sig_obj;   // layout of the top-level argument buffer
     std::unique_ptr<D3D12PipelineState> pso;
     std::unique_ptr<D3D12Resource> res;
     uint64_t shadow = 0;     // guest address Map returns for an UPLOAD / READBACK buffer (see Map)
@@ -233,6 +234,12 @@ public:
 
     const std::map<std::string, uint64_t>& PendingCalls() const override { return pending_; }
     size_t LiveObjects() const override { return objs_.size(); }
+    uint64_t DroppedDraws() const override {
+        uint64_t n = 0;
+        for (const auto& kv : objs_)
+            if (kv.second->kind == Kind::Device && kv.second->dev) n += kv.second->dev->Drops().Total();
+        return n;
+    }
     uint32_t RefCount(uint64_t va) const override {
         auto it = objs_.find(va);
         return it == objs_.end() ? 0u : it->second->refs;
@@ -420,11 +427,23 @@ private:
     void FlushUploads();      // guest shadows -> Metal buffers (before a submission)
     void RefreshReadbacks();  // Metal buffers -> guest shadows (after GPU completion)
     bool FireFenceEvents();   // SetEventOnCompletion events whose value was reached
-    D3D12Descriptor* ResolveDescriptor(uint64_t handle) {
+    // The live heap whose CPU handles cover [handle, handle + count), or nullptr.
+    D3D12DescriptorHeap* HeapOf(uint64_t handle, uint32_t count = 1) {
         for (auto& kv : objs_)
-            if (kv.second->kind == Kind::DescHeap && kv.second->heap)
-                if (D3D12Descriptor* d = kv.second->heap->Resolve({static_cast<size_t>(handle)})) return d;
+            if (kv.second->kind == Kind::DescHeap && kv.second->heap &&
+                kv.second->heap->Contains({static_cast<size_t>(handle)}, count))
+                return kv.second->heap.get();
         return nullptr;
+    }
+    // A CPU handle of a live CBV_SRV_UAV (sampler: SAMPLER) heap, or 0 (logged as pending).
+    size_t ViewHandle(uint64_t handle, bool sampler, const char* method) {
+        D3D12DescriptorHeap* h = HeapOf(handle);
+        const auto want = sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        if (!h || h->GetDesc().Type != want) {
+            Pending(std::string("ID3D12Device::") + method + " con un handle fuera de un heap vivo del tipo correcto", 0);
+            return 0;
+        }
+        return static_cast<size_t>(handle);
     }
 
     X64HybridExecutor& ex_;
@@ -1146,8 +1165,11 @@ Impl Bridge::DeviceImpl() {
             std::fprintf(stderr, "[x64 d3d12] CreateRootSignature: %s\n", err.c_str());
             return kInvalidArg;
         }
+        std::unique_ptr<D3D12RootSignature> obj = d->dev->CreateRootSignature(rs);
+        if (!obj) return kInvalidArg;
         Obj* o = New(Kind::RootSig, d->va);
         if (!o) return kOutOfMemory;
+        o->root_sig_obj = std::move(obj);
         o->root_sig = std::move(rs);
         o->root_sig_blob = std::move(blob);
         return Out(o, e.Arg(4), e.Arg(5));
@@ -1248,21 +1270,91 @@ Impl Bridge::DeviceImpl() {
     m["CopyDescriptorsSimple"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d) return 0;
-        const uint32_t inc = d->dev->GetDescriptorHandleIncrementSize(static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(e.Arg(4)));
-        for (uint64_t i = 0; i < (e.Arg(1) & 0xFFFFFFFFu); ++i) {
-            D3D12Descriptor* dst = ResolveDescriptor(e.Arg(2) + i * inc);
-            D3D12Descriptor* src = ResolveDescriptor(e.Arg(3) + i * inc);
-            if (!dst || !src) { Pending("ID3D12Device::CopyDescriptorsSimple handle outside a live heap", 0); break; }
-            *dst = *src;
+        const auto n = static_cast<uint32_t>(e.Arg(1));
+        const auto type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(e.Arg(4));
+        D3D12DescriptorHeap* dst = HeapOf(e.Arg(2), n);
+        D3D12DescriptorHeap* src = HeapOf(e.Arg(3), n);
+        if (!n) return 0;
+        if (!dst || !src || dst->GetDesc().Type != type || src->GetDesc().Type != type) {
+            Pending("ID3D12Device::CopyDescriptorsSimple handle outside a live heap", 0);
+            return 0;
+        }
+        d->dev->CopyDescriptorsSimple(n, {static_cast<size_t>(e.Arg(2))}, {static_cast<size_t>(e.Arg(3))}, type);
+        return 0;
+    };
+    // CopyDescriptors(NumDestDescriptorRanges, pDestDescriptorRangeStarts, pDestDescriptorRangeSizes,
+    //                 NumSrcDescriptorRanges, pSrcDescriptorRangeStarts, pSrcDescriptorRangeSizes, HeapType):
+    // the two range lists are walked in step, one descriptor at a time (sizes null = 1 each).
+    m["CopyDescriptors"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        if (!d) return 0;
+        const auto type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(e.Arg(7));
+        const uint32_t inc = d->dev->GetDescriptorHandleIncrementSize(type);
+        const auto nd = static_cast<uint32_t>(e.Arg(1)), ns = static_cast<uint32_t>(e.Arg(4));
+        uint32_t di = 0, si = 0, doff = 0, soff = 0;
+        while (di < nd && si < ns) {
+            const uint32_t dsize = e.Arg(3) ? R32(e.Arg(3) + 4 * di) : 1u;
+            const uint32_t ssize = e.Arg(6) ? R32(e.Arg(6) + 4 * si) : 1u;
+            if (doff >= dsize) { ++di; doff = 0; continue; }
+            if (soff >= ssize) { ++si; soff = 0; continue; }
+            const uint32_t run = std::min(dsize - doff, ssize - soff);
+            const uint64_t dh = R64(e.Arg(2) + 8 * di) + uint64_t(doff) * inc;
+            const uint64_t sh = R64(e.Arg(5) + 8 * si) + uint64_t(soff) * inc;
+            D3D12DescriptorHeap* dst = HeapOf(dh, run);
+            D3D12DescriptorHeap* src = HeapOf(sh, run);
+            if (!dst || !src || dst->GetDesc().Type != type || src->GetDesc().Type != type) {
+                Pending("ID3D12Device::CopyDescriptors handle outside a live heap", 0);
+                return 0;
+            }
+            d->dev->CopyDescriptorsSimple(run, {static_cast<size_t>(dh)}, {static_cast<size_t>(sh)}, type);
+            doff += run;
+            soff += run;
         }
         return 0;
     };
-    // Views the slice cannot express yet (descriptor tables are open in the native frontend).
-    for (const char* n : {"CreateConstantBufferView", "CreateShaderResourceView", "CreateUnorderedAccessView",
-                          "CreateSampler", "CopyDescriptors"}) {
-        const std::string full = std::string("ID3D12Device::") + n;
-        m[n] = [this, full](X64HybridExecutor&) -> uint64_t { Pending(full, 0); return 0; };
-    }
+    // CreateConstantBufferView(pDesc, DestDescriptor)
+    m["CreateConstantBufferView"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const size_t dest = d ? ViewHandle(e.Arg(2), false, "CreateConstantBufferView") : 0;
+        if (!dest) return 0;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC desc{};
+        if (e.Arg(1)) e.ReadMem(e.Arg(1), &desc, sizeof(desc));
+        d->dev->CreateConstantBufferView(e.Arg(1) ? &desc : nullptr, {dest});
+        return 0;
+    };
+    // CreateShaderResourceView(pResource, pDesc, DestDescriptor)
+    m["CreateShaderResourceView"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const size_t dest = d ? ViewHandle(e.Arg(3), false, "CreateShaderResourceView") : 0;
+        if (!dest) return 0;
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        if (e.Arg(2)) e.ReadMem(e.Arg(2), &desc, sizeof(desc));
+        if (e.Arg(2) && desc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
+            Pending("ID3D12Device::CreateShaderResourceView RAYTRACING_ACCELERATION_STRUCTURE", 0);
+        d->dev->CreateShaderResourceView(HostResource(e.Arg(1)), e.Arg(2) ? &desc : nullptr, {dest});
+        return 0;
+    };
+    // CreateUnorderedAccessView(pResource, pCounterResource, pDesc, DestDescriptor)
+    m["CreateUnorderedAccessView"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const size_t dest = d ? ViewHandle(e.Arg(4), false, "CreateUnorderedAccessView") : 0;
+        if (!dest) return 0;
+        if (e.Arg(2)) Pending("ID3D12Device::CreateUnorderedAccessView con contador (append/consume)", 0);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+        if (e.Arg(3)) e.ReadMem(e.Arg(3), &desc, sizeof(desc));
+        d->dev->CreateUnorderedAccessView(HostResource(e.Arg(1)), e.Arg(3) ? &desc : nullptr, {dest});
+        return 0;
+    };
+    // CreateSampler(pDesc, DestDescriptor)
+    m["CreateSampler"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const size_t dest = d && e.Arg(1) ? ViewHandle(e.Arg(2), true, "CreateSampler") : 0;
+        if (!dest) return 0;
+        D3D12_SAMPLER_DESC desc{};
+        e.ReadMem(e.Arg(1), &desc, sizeof(desc));
+        d->dev->CreateSampler(desc, {dest});
+        return 0;
+    };
     // CheckFeatureSupport(Feature, pFeatureSupportData, FeatureSupportDataSize)
     m["CheckFeatureSupport"] = [this](X64HybridExecutor& e) -> uint64_t {
         const auto feature = static_cast<uint32_t>(e.Arg(1));
@@ -1544,6 +1636,7 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
         md.ps = t[1].ok ? &t[1] : nullptr;
         md.other_stages = t[2].ok || t[3].ok || t[4].ok;
         md.state = key.state;
+        md.root_signature = rs ? &rs->root_sig : nullptr;
         pso = d->dev->CreatePipelineStateFromMetallib(md);
     }
     if (!pso->Usable()) {
@@ -1951,12 +2044,77 @@ Impl Bridge::ListImpl() {
         if (!bs.empty()) l->ResourceBarrier(static_cast<uint32_t>(bs.size()), bs.data());
         return 0;
     };
-    m["SetGraphicsRootSignature"] = [this](X64HybridExecutor& e) -> uint64_t {
+    // Root signatures, heaps and root arguments: the frontend keeps the top-level argument buffer
+    // (D3D12GraphicsCommandList, "Root arguments"). A null or foreign root signature unbinds.
+    auto root_sig = [this](uint64_t va) -> const D3D12RootSignature* {
+        Obj* r = va ? Get(va, Kind::RootSig) : nullptr;
+        return r ? r->root_sig_obj.get() : nullptr;
+    };
+    m["SetGraphicsRootSignature"] = [this, L, root_sig](X64HybridExecutor& e) -> uint64_t {
         if (Obj* o = Get(e.Arg(0), Kind::List)) o->graphics_root_sig = e.Arg(1);
+        if (auto* l = L(e)) l->SetGraphicsRootSignature(root_sig(e.Arg(1)));
         return 0;
     };
-    m["SetDescriptorHeaps"] = [this](X64HybridExecutor&) -> uint64_t {
-        Pending("ID3D12GraphicsCommandList::SetDescriptorHeaps (tablas de descriptores abiertas)", 0);
+    m["SetComputeRootSignature"] = [L, root_sig](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetComputeRootSignature(root_sig(e.Arg(1)));
+        return 0;
+    };
+    // SetDescriptorHeaps(NumDescriptorHeaps, ppDescriptorHeaps)
+    m["SetDescriptorHeaps"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        const uint64_t n = std::min<uint64_t>(e.Arg(1) & 0xFFFFFFFFu, 2);
+        if (!l) return 0;
+        D3D12DescriptorHeap* hs[2] = {};
+        for (uint64_t i = 0; i < n && e.Arg(2); ++i) {
+            Obj* h = Get(R64(e.Arg(2) + 8 * i), Kind::DescHeap);
+            hs[i] = h ? h->heap.get() : nullptr;
+        }
+        l->SetDescriptorHeaps(static_cast<uint32_t>(n), hs);
+        return 0;
+    };
+    // Set*RootDescriptorTable(RootParameterIndex, BaseDescriptor): the handle travels by value.
+    m["SetGraphicsRootDescriptorTable"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetGraphicsRootDescriptorTable(static_cast<uint32_t>(e.Arg(1)), {e.Arg(2)});
+        return 0;
+    };
+    m["SetComputeRootDescriptorTable"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetComputeRootDescriptorTable(static_cast<uint32_t>(e.Arg(1)), {e.Arg(2)});
+        return 0;
+    };
+    m["SetComputeRoot32BitConstant"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e))
+            l->SetComputeRoot32BitConstant(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)),
+                                           static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    m["SetComputeRoot32BitConstants"] = [L](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        const uint64_t n = e.Arg(2) & 0xFFFFFFFFu;
+        if (!l || !e.Arg(3) || n > kMaxRoot32BitConstants) return 0;
+        uint32_t v[kMaxRoot32BitConstants];
+        e.ReadMem(e.Arg(3), v, 4 * n);
+        l->SetComputeRoot32BitConstants(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(n), v,
+                                        static_cast<uint32_t>(e.Arg(4)));
+        return 0;
+    };
+    m["SetComputeRootConstantBufferView"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetComputeRootConstantBufferView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
+        return 0;
+    };
+    m["SetGraphicsRootShaderResourceView"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetGraphicsRootShaderResourceView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
+        return 0;
+    };
+    m["SetComputeRootShaderResourceView"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetComputeRootShaderResourceView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
+        return 0;
+    };
+    m["SetGraphicsRootUnorderedAccessView"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetGraphicsRootUnorderedAccessView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
+        return 0;
+    };
+    m["SetComputeRootUnorderedAccessView"] = [L](X64HybridExecutor& e) -> uint64_t {
+        if (auto* l = L(e)) l->SetComputeRootUnorderedAccessView(static_cast<uint32_t>(e.Arg(1)), e.Arg(2));
         return 0;
     };
     m["SetGraphicsRoot32BitConstant"] = [L](X64HybridExecutor& e) -> uint64_t {

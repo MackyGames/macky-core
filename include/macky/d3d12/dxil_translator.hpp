@@ -92,6 +92,10 @@ std::unique_ptr<DxilTranslator> CreateMetalShaderConverterTranslator(const std::
 // converter's own D3D12 blob import, IRVersionedRootSignatureDescriptorCreateFromBlob (true).
 // Both must match. "" when the converter is not linked or rejects the description.
 std::string MetalShaderConverterRootSignatureJson(const RootSignatureDesc& desc, bool via_blob_import);
+// Diagnostics: the top-level argument buffer layout as the converter computes it
+// (IRRootSignatureGetResourceLocations), to check ComputeRootArgumentLayout against. False when
+// the converter is not linked or rejects the description.
+bool MetalShaderConverterRootLayout(const RootSignatureDesc& desc, RootArgumentLayout* out);
 // The best translator this build has (Metal Shader Converter if linked, else the fallback).
 std::unique_ptr<DxilTranslator> CreateDefaultDxilTranslator(const std::string& cache_dir = "");
 

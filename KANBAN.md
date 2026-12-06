@@ -5,12 +5,12 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
+- [ ] **Probar el reparto de memoria en mitades (decisión 2026-12-06):** DXGI reporta DedicatedVideoMemory = RAM/2 (tope: working set) y SharedSystemMemory = el resto del working set, porque AoM carga GPU y CPU. En la primera corrida real de AoM: calidad de texturas que elige, presión de memoria, `phys_footprint`, y comparar con `MACKY_DXGI_DEDICATED_MB` (p. ej. 2730 y el working set completo).
 ### De VIvid y MetalHorizon (2026-12-06; ver [docs/vivid-estudio.md](docs/vivid-estudio.md) y [docs/metalhorizon-estudio.md](docs/metalhorizon-estudio.md))
 - [ ] **Integridad del `.exe` propio en `win32_vfs`:** posición de lectura por handle, `GetMappedFileName` y lecturas repetidas del mismo archivo (MetalHorizon: sin eso el juego se cierra solo).
 - [ ] **Medir el respaldo de traducción en estado estable:** traducciones por segundo y cola larga de cuadros en `docs/medicion.md` y `tools/macky` (el tirón de la protección viene de código reescrito en ejecución, no solo de Rosetta).
 - [ ] **Clave de caché de shaders con la identidad del conversor** (ruta, tamaño, mtime de `libmetalirconverter`) y poda de carpetas viejas (conservar las 3 últimas, nunca una usada en la última hora).
 ### Gráficos y shaders de VIvid, leído en el código (2026-12-06; detalle y archivo:línea en [docs/vivid-estudio.md §8](docs/vivid-estudio.md))
-- [ ] **D3D12 (AoM): ligar los argument buffers de la root signature.** Hoy todo PSO de DXIL compila y se archiva pero queda "sin uso" y sus draws/dispatches se descartan y cuentan: sin ese ligado la GPU leería direcciones basura. Es lo que falta para la primera imagen de AoM.
 - [ ] **Migrar los juegos a `macky::prep`:** `sims2-mac` solo extrae sus bloques `shaderSource` y llama `PrepareD3D9`; `aomretold-mac` usa `macky::formats::Bar`/`Dxbc` + `PrepareDxil` en el runtime ([docs/preparacion-y-cache.md](docs/preparacion-y-cache.md)).
 - [ ] **`MACKY_PSO_ASYNC=1` por defecto:** medir en Sims 2 (draws aplazados, tirones) antes de encenderlo; hoy apagado.
 - [ ] **Bajo**: prueba de "una alta o una baja por commit" del set de residencia; esperas de GPU que no terminan (~30 s).
@@ -71,6 +71,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-06: **D3D12: ligado de la root signature en formato MSC:** top-level argument buffer en buffer(2) con versionado por draw, heaps CBV_SRV_UAV/SAMPLER de `IRDescriptorTableEntry` (24 B) en MTLBuffer, tablas sin límite, vistas CBV/SRV/UAV/Sampler y CopyDescriptors. Prueba con DXIL propio (fixture en `tests/fixtures/d3d12_root_binding/`). Falta: compute (lote 4), vistas tipadas y subrecursos, CopyTextureRegion (lote 3). Sin corrida real de AoM.
 - [x] 2026-12-06: **Presentación sin bloquear el hilo del juego (D3D9 y DXGI):** el drawable se pide en una cola de fondo (como DXMT), ventana oculta salta el cuadro, intervalo inmediato apaga vsync y 2-4 usan presentAfterMinimumDuration. Banco: us_present −24 %, drawable lento −29 %, ventana oculta 279 → 9,7 ms/cuadro. `sims2-mac` presenta por callback de CPU: no le llega hasta que pase la capa de SDL.
 - [x] 2026-12-06: **VRAM de DXGI como GPU integrada:** compartida = RAM/2, DedicatedSystemMemory = 0, dedicada = resto del working set (16 GB → 2,67 GiB dedicada + 7,97 compartida; antes el working set se reportaba dos veces). `QueryVideoMemoryInfo` sigue sin implementar (lote 2). Por confirmar en AoM qué calidad elige.
 - [x] 2026-12-06: **Barrido de shaders (`tools/macky barrido correr|comparar|resumen`):** traduce una carpeta de shaders D3D9 o DXIL con `macky_formatos shaders`, guarda el barrido fuera del repo y compara dos (sale con 1 si hay regresiones). Caché real de Sims 2: 611 de 611 traducen y compilan en Metal. DXIL sin probar con shaders reales de AoM.

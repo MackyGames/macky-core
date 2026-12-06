@@ -18,13 +18,13 @@ namespace macky::dxgi {
 // Threading: same rule as gpu::GpuDevice (single-threaded).
 
 // ---- Adapter memory --------------------------------------------------------------------------
-// DXGI_ADAPTER_DESC1 memory of Apple Silicon, reported as Windows reports an integrated GPU:
-// SharedSystemMemory = half of the RAM (WDDM; Wine wined3d/directx.c:905), DedicatedSystemMemory
-// = 0 (DXVK dxgi_adapter.cpp:509, Wine dxgi/adapter.c:186) and DedicatedVideoMemory = the rest
-// of recommendedMaxWorkingSetSize, the iGPU's carve-out (at least 512 MiB, DXVK :471-474).
-// Dedicated + shared = the working set: a game never adds up more memory than the GPU may keep
-// resident (before: dedicated = shared = working set, 2x). No exact power of two past 4 GiB
-// (DXVK :478-485). 16 GB Mac (working set ~10.7 GiB): ~2.6 GiB dedicated, ~8 GiB shared.
+// DXGI_ADAPTER_DESC1 memory of Apple Silicon (decision 2026-12-06, to be tested in the game): the
+// RAM is split in equal halves between GPU and CPU. DedicatedVideoMemory = RAM / 2, capped at
+// recommendedMaxWorkingSetSize (at least 512 MiB, DXVK :471-474); SharedSystemMemory = the rest
+// of the working set; DedicatedSystemMemory = 0 (DXVK dxgi_adapter.cpp:509, Wine
+// dxgi/adapter.c:186). Dedicated + shared = the working set, never the RAM twice. No exact power
+// of two past 4 GiB (DXVK :478-485). 16 GB Mac (working set ~10.7 GiB): 8 GiB - 32 MiB
+// dedicated, ~2.6 GiB shared. MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
 // D3D9 (GetAvailableTextureMem, GetAdapterIdentifier) does not use this.
 // IDXGIAdapter3::QueryVideoMemoryInfo is not implemented yet; when it is, Budget must be
 // dedicated_video (LOCAL) and shared_system (NON_LOCAL) so "Dedicated VRAM", AvailableVRAM and

@@ -67,6 +67,7 @@ std::unique_ptr<DxilTranslator> CreateMetalShaderConverterTranslator(const std::
     return CreateUnavailableDxilTranslator();
 }
 std::string MetalShaderConverterRootSignatureJson(const RootSignatureDesc&, bool) { return {}; }
+bool MetalShaderConverterRootLayout(const RootSignatureDesc&, RootArgumentLayout*) { return false; }
 #endif
 
 std::unique_ptr<DxilTranslator> CreateDefaultDxilTranslator(const std::string& cache_dir) {

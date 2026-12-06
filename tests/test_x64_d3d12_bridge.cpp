@@ -713,12 +713,233 @@ void TestMetalShaderConverter() {
     std::cout << "[x64_d3d12_bridge] Metal Shader Converter translator OK" << std::endl;
 }
 
+// The game's path end to end through the COM bridge: root signature from a serialized blob (as AoM
+// creates its global one with D3D12SerializeRootSignature), shader-visible heaps, SRV / CBV /
+// sampler views, CopyDescriptorsSimple, a PSO from real DXIL (tests/fixtures/d3d12_root_binding),
+// root constants, root CBV and two descriptor tables, then draws that the frontend does not drop.
+// Pixels are checked in test_d3d12_msc (TestRootBinding); here the bridge plumbing is.
+void TestRootBindingBridge() {
+    using namespace macky::d3d12;
+    if (!MetalShaderConverterLinked()) {
+        std::cout << "[x64_d3d12_bridge] Metal Shader Converter not linked: root binding skipped" << std::endl;
+        return;
+    }
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) return;
+    const uint64_t adapter = g.R64(out);
+    if (g.Export("d3d12.dll", "#101", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) return;
+    const uint64_t dev = g.R64(out);
+    constexpr int kCreateCbv = 17, kCreateSrv = 18, kCreateSampler = 22, kCopySimple = 24, kGpuStart = 10;
+    constexpr int kTopology = 20, kViewports = 21, kScissors = 22, kSetPso = 25, kSetHeaps = 28, kSetGfxRs = 30,
+                  kSetGfxTable = 32, kSetGfxConst = 34, kSetGfxConsts = 36, kSetGfxCbv = 38, kSetVbs = 44;
+
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t fence = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+
+    // Root signature through a serialized blob.
+    RootSignatureDesc rsd;
+    rsd.version = kRootSignatureVersion1_1;
+    rsd.flags = 0x1;
+    RootParameter c, cbv, srv, smp;
+    c.type = kRootParam32BitConstants;
+    c.num_32bit_values = 4;
+    cbv.type = kRootParamCbv;
+    cbv.shader_register = 1;
+    srv.visibility = smp.visibility = 5;
+    srv.ranges.push_back({kRangeSrv, 0xFFFFFFFFu, 0, 0, 0x1, 1});
+    smp.ranges.push_back({kRangeSampler, 1, 0, 0, 0, 0});
+    rsd.params = {c, cbv, srv, smp};
+    std::vector<uint8_t> blob;
+    std::string err;
+    assert(SerializeRootSignature(rsd, blob, err));
+    const uint64_t root_sig =
+        g.Create(dev, slot::CreateRootSignature, {0, g.Put(blob.data(), blob.size()), blob.size()}, IID_ID3D12RootSignature);
+
+    // Heaps: views (4, shader visible), samplers (2, shader visible), CPU-only staging, RTVs (2).
+    const uint32_t views_desc[4] = {0, 4, 1, 0}, smp_desc[4] = {1, 2, 1, 0}, staging_desc[4] = {0, 2, 0, 0},
+                   rtv_desc[4] = {2, 2, 0, 0};
+    const uint64_t views = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(views_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t samplers = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(smp_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t staging = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(staging_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t rtvs = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(rtv_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint32_t inc = static_cast<uint32_t>(g.Com(dev, slot::GetDescriptorHandleIncrementSize, {0}));
+    assert(inc == 24 && g.Com(dev, slot::GetDescriptorHandleIncrementSize, {1}) == 24);
+    const uint32_t rtv_inc = static_cast<uint32_t>(g.Com(dev, slot::GetDescriptorHandleIncrementSize, {2}));
+    const uint64_t h = g.Alloc(8);
+    auto cpu = [&](uint64_t heap) { g.Com(heap, slot::GetCPUDescriptorHandleForHeapStart, {h}); return g.R64(h); };
+    auto gpu = [&](uint64_t heap) { g.Com(heap, kGpuStart, {h}); return g.R64(h); };
+    const uint64_t views_cpu = cpu(views), views_gpu = gpu(views), smp_cpu = cpu(samplers), smp_gpu = gpu(samplers);
+    assert(views_gpu != 0 && smp_gpu != 0 && gpu(staging) == 0);
+
+    // Resources: a 2x1 texture (cleared as a render target, then sampled), an 8x4 target, buffers.
+    const uint32_t default_heap[5] = {1, 0, 0, 1, 1}, upload_heap[5] = {2, 0, 0, 1, 1};
+    auto tex_desc = [&](uint64_t w, uint32_t hgt) {
+        uint8_t d[56] = {};
+        const uint32_t dim = 3, fmt = 28, one = 1, rt_flag = 1;
+        const uint16_t one16 = 1;
+        std::memcpy(d, &dim, 4);
+        std::memcpy(d + 16, &w, 8);
+        std::memcpy(d + 24, &hgt, 4);
+        std::memcpy(d + 28, &one16, 2);
+        std::memcpy(d + 30, &one16, 2);
+        std::memcpy(d + 32, &fmt, 4);
+        std::memcpy(d + 36, &one, 4);
+        std::memcpy(d + 48, &rt_flag, 4);
+        return g.Put(d, 56);
+    };
+    auto buf_desc = [&](uint64_t w) {
+        uint8_t d[56] = {};
+        const uint32_t dim = 1, one = 1, row_major = 1;
+        const uint16_t one16 = 1;
+        std::memcpy(d, &dim, 4);
+        std::memcpy(d + 16, &w, 8);
+        std::memcpy(d + 24, &one, 4);
+        std::memcpy(d + 28, &one16, 2);
+        std::memcpy(d + 30, &one16, 2);
+        std::memcpy(d + 36, &one, 4);
+        std::memcpy(d + 44, &row_major, 4);
+        return g.Put(d, 56);
+    };
+    const uint64_t tex = g.Create(dev, slot::CreateCommittedResource, {g.Put(default_heap, 20), 0, tex_desc(2, 1), 0x4, 0},
+                                  IID_ID3D12Resource);
+    const uint64_t rt = g.Create(dev, slot::CreateCommittedResource, {g.Put(default_heap, 20), 0, tex_desc(8, 4), 0x4, 0},
+                                 IID_ID3D12Resource);
+    const uint64_t vb = g.Create(dev, slot::CreateCommittedResource, {g.Put(upload_heap, 20), 0, buf_desc(96), 0xAC3, 0},
+                                 IID_ID3D12Resource);
+    const uint64_t cb = g.Create(dev, slot::CreateCommittedResource, {g.Put(upload_heap, 20), 0, buf_desc(512), 0xAC3, 0},
+                                 IID_ID3D12Resource);
+    assert(g.Hr(vb, slot::Map, {0, 0, out}) == S_OK);
+    const float quad[6][4] = {{0, 0, 0, 1}, {1, 0, 1, 1}, {0, 1, 0, 0}, {1, 0, 1, 1}, {1, 1, 1, 0}, {0, 1, 0, 0}};
+    g.ex.WriteMem(g.R64(out), quad, sizeof(quad));
+    assert(g.Hr(cb, slot::Map, {0, 0, out}) == S_OK);
+    const float xform[4] = {-1, -1, 2, 2};
+    g.ex.WriteMem(g.R64(out), xform, sizeof(xform));
+    const uint64_t vb_va = g.Com(vb, slot::GetGPUVirtualAddress), cb_va = g.Com(cb, slot::GetGPUVirtualAddress);
+
+    const size_t pending_before = br.PendingCalls().size();
+    // Views: the SRV is written to the staging heap and copied; t0 gets one directly; a CBV in 0.
+    const uint64_t staging_cpu = cpu(staging);
+    g.Com(dev, kCreateSrv, {tex, 0, staging_cpu});
+    g.Com(dev, kCopySimple, {1, views_cpu + 3 * inc, staging_cpu, 0});
+    g.Com(dev, kCreateSrv, {tex, 0, views_cpu + 2 * inc});
+    const uint64_t cbv_desc[2] = {cb_va, 256};
+    g.Com(dev, kCreateCbv, {g.Put(cbv_desc, 16), views_cpu});
+    uint8_t sd[52] = {};
+    const uint32_t clamp = 3;
+    for (int i = 0; i < 3; ++i) std::memcpy(sd + 4 + 4 * i, &clamp, 4);
+    g.Com(dev, kCreateSampler, {g.Put(sd, 52), smp_cpu + 24});
+    const uint64_t rtv_cpu = cpu(rtvs);
+    g.Com(dev, slot::CreateRenderTargetView, {rt, 0, rtv_cpu});
+    g.Com(dev, slot::CreateRenderTargetView, {tex, 0, rtv_cpu + rtv_inc});
+
+    // PSO from the fixture DXIL with this root signature.
+    const std::string dir = MACKY_D3D12_ROOT_BINDING_DIR;
+    auto read = [](const std::string& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {});
+    };
+    const std::vector<uint8_t> vs = read(dir + "/root_binding_vs.dxil"), ps = read(dir + "/root_binding_ps.dxil");
+    assert(!vs.empty() && !ps.empty());
+    uint8_t pso[656] = {};
+    const uint64_t vs_va = g.Put(vs.data(), vs.size()), ps_va = g.Put(ps.data(), ps.size());
+    const uint64_t vs_len = vs.size(), ps_len = ps.size();
+    std::memcpy(pso, &root_sig, 8);
+    std::memcpy(pso + 8, &vs_va, 8);
+    std::memcpy(pso + 16, &vs_len, 8);
+    std::memcpy(pso + 24, &ps_va, 8);
+    std::memcpy(pso + 32, &ps_len, 8);
+    const uint32_t mask = 0xF, all = 0xFFFFFFFFu, solid = 3, none = 1, tri = 3, one = 1, rgba8 = 28, rg32f = 16;
+    std::memcpy(pso + 128 + 36, &mask, 4);
+    std::memcpy(pso + 448, &all, 4);
+    std::memcpy(pso + 452, &solid, 4);
+    std::memcpy(pso + 456, &none, 4);
+    std::memcpy(pso + 452 + 24, &one, 4);   // DepthClipEnable
+    uint8_t elems[2][32] = {};
+    const uint64_t pos_name = g.Put("POSITION", 9), uv_name = g.Put("TEXCOORD", 9);
+    const uint32_t eight = 8;
+    std::memcpy(elems[0], &pos_name, 8);
+    std::memcpy(elems[0] + 12, &rg32f, 4);
+    std::memcpy(elems[1], &uv_name, 8);
+    std::memcpy(elems[1] + 12, &rg32f, 4);
+    std::memcpy(elems[1] + 20, &eight, 4);
+    const uint64_t elems_va = g.Put(elems, sizeof(elems));
+    const uint32_t two = 2;
+    std::memcpy(pso + 552, &elems_va, 8);
+    std::memcpy(pso + 560, &two, 4);
+    std::memcpy(pso + 572, &tri, 4);
+    std::memcpy(pso + 576, &one, 4);
+    std::memcpy(pso + 580, &rgba8, 4);
+    std::memcpy(pso + 616, &one, 4);
+    const uint64_t pipeline = g.Create(dev, slot::CreateGraphicsPipelineState, {g.Put(pso, sizeof(pso))}, IID_ID3D12PipelineState);
+    assert(br.PendingCalls().size() == pending_before);   // usable: no "creado sin poder dibujar"
+
+    // Record: clear the texture as a target, sample it into the 8x4 target with two draws.
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, pipeline}, IID_ID3D12GraphicsCommandList);
+    const float color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    g.Com(list, slot::ClearRenderTargetView, {rtv_cpu + rtv_inc, g.Put(color, 16), 0, 0});
+    uint8_t barrier[32] = {};
+    const uint32_t st_rt = 0x4, st_ps = 0x80;
+    std::memcpy(barrier + 8, &tex, 8);
+    std::memcpy(barrier + 16, &all, 4);
+    std::memcpy(barrier + 20, &st_rt, 4);
+    std::memcpy(barrier + 24, &st_ps, 4);
+    g.Com(list, slot::ResourceBarrier, {1, g.Put(barrier, 32)});
+    g.Com(list, slot::OMSetRenderTargets, {1, g.Put(&rtv_cpu, 8), 0, 0});
+    const float vp[6] = {0, 0, 8, 4, 0, 1};
+    const int32_t rect[4] = {0, 0, 8, 4};
+    g.Com(list, kViewports, {1, g.Put(vp, 24)});
+    g.Com(list, kScissors, {1, g.Put(rect, 16)});
+    g.Com(list, kTopology, {4});
+    const uint64_t vbv[2] = {vb_va, (16ull << 32) | 96};
+    g.Com(list, kSetVbs, {0, 1, g.Put(vbv, 16)});
+    const uint64_t heaps[2] = {views, samplers};
+    g.Com(list, kSetHeaps, {2, g.Put(heaps, 16)});
+    g.Com(list, kSetGfxRs, {root_sig});
+    const float white[4] = {1, 1, 1, 1};
+    g.Com(list, kSetGfxConsts, {0, 4, g.Put(white, 16), 0});
+    g.Com(list, kSetGfxCbv, {1, cb_va});
+    g.Com(list, kSetGfxTable, {2, views_gpu + inc});
+    g.Com(list, kSetGfxTable, {3, smp_gpu + 24});
+    g.Com(list, kSetPso, {pipeline});
+    g.Com(list, slot::DrawInstanced, {6, 1, 0, 0});
+    const float half = 0.5f;
+    uint32_t half_bits;
+    std::memcpy(&half_bits, &half, 4);
+    g.Com(list, kSetGfxConst, {0, half_bits, 0});
+    g.Com(list, slot::DrawInstanced, {6, 1, 0, 0});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    g.Com(queue, slot::ExecuteCommandLists, {1, g.Put(&list, 8)});
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 1}) == S_OK);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {1, 0}) == S_OK);
+    for (const auto& kv : br.PendingCalls())
+        if (kv.first.find("Root") != std::string::npos || kv.first.find("View") != std::string::npos ||
+            kv.first.find("Descriptor") != std::string::npos || kv.first.find("Sampler") != std::string::npos)
+            std::fprintf(stderr, "pending: %s\n", kv.first.c_str());
+    assert(br.PendingCalls().size() == pending_before);
+    assert(br.DroppedDraws() == 0);
+
+    for (uint64_t o : {list, pipeline, tex, rt, vb, cb, views, samplers, staging, rtvs, root_sig, fence, alloc, queue})
+        assert(g.Release(o) == 0);
+    assert(g.Release(dev) == 0);
+    g.Release(adapter);
+    g.Release(factory);
+    std::cout << "[x64_d3d12_bridge] root binding through COM (views, heaps, tables, constants, CBV): draws kept OK"
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
     TestRootSignatureFormat();
     TestMetalShaderConverter();
     TestBridge();
+    TestRootBindingBridge();
     std::cout << "[x64_d3d12_bridge] all tests passed" << std::endl;
     return 0;
 }

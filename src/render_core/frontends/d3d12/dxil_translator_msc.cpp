@@ -26,6 +26,7 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -498,6 +499,33 @@ std::string MetalShaderConverterRootSignatureJson(const RootSignatureDesc& desc,
         IRVersionedRootSignatureDescriptorReleaseString(j);
     }
     return out;
+}
+
+bool MetalShaderConverterRootLayout(const RootSignatureDesc& desc, RootArgumentLayout* out) {
+    IrRootSignatureBuilder b(desc);
+    IRError* e = nullptr;
+    IRRootSignature* rs = IRRootSignatureCreateFromDescriptor(&b.Get(), &e);
+    if (!rs) {
+        if (e) IRErrorDestroy(e);
+        return false;
+    }
+    // One location per root parameter, in parameter order (measured with MSC 4.0.3).
+    std::vector<IRResourceLocation> loc(IRRootSignatureGetResourceCount(rs));
+    IRRootSignatureGetResourceLocations(rs, loc.data());
+    IRRootSignatureDestroy(rs);
+    RootArgumentLayout l;
+    uint32_t end = 0;
+    for (size_t i = 0; i < loc.size(); ++i) {
+        RootArgumentLayout::Param p;
+        p.type = i < desc.params.size() ? desc.params[i].type : ~0u;
+        p.offset = loc[i].topLevelOffset;
+        p.size = static_cast<uint32_t>(loc[i].sizeBytes);
+        end = std::max(end, p.offset + p.size);
+        l.params.push_back(p);
+    }
+    l.size = (end + 7u) & ~7u;
+    *out = std::move(l);
+    return true;
 }
 
 std::unique_ptr<DxilTranslator> CreateMetalShaderConverterTranslator(const std::string& cache_dir) {
