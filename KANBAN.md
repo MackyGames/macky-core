@@ -5,6 +5,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
+- [ ] **Probar el reparto de memoria en mitades (decisión 2026-12-06):** DXGI reporta DedicatedVideoMemory = RAM/2 (tope: working set) y SharedSystemMemory = el resto del working set, porque AoM carga GPU y CPU. En la primera corrida real de AoM: calidad de texturas que elige, presión de memoria, `phys_footprint`, y comparar con `MACKY_DXGI_DEDICATED_MB` (p. ej. 2730 y el working set completo).
 ### De VIvid y MetalHorizon (2026-12-06; ver [docs/vivid-estudio.md](docs/vivid-estudio.md) y [docs/metalhorizon-estudio.md](docs/metalhorizon-estudio.md))
 - [ ] **Integridad del `.exe` propio en `win32_vfs`:** posición de lectura por handle, `GetMappedFileName` y lecturas repetidas del mismo archivo (MetalHorizon: sin eso el juego se cierra solo).
 - [ ] **Medir el respaldo de traducción en estado estable:** traducciones por segundo y cola larga de cuadros en `docs/medicion.md` y `tools/macky` (el tirón de la protección viene de código reescrito en ejecución, no solo de Rosetta).
