@@ -14,11 +14,16 @@
 // --runs N repeats the whole run in N fresh processes and prints median, min and max of every
 // field; --against BIN alternates those runs with another d3d9_bench binary.
 //
+// --layer presents into a CAMetalLayer (no window) so us_present includes the drawable; with
+// --slow-drawable MS and --hidden it simulates a slow display and a hidden window
+// (d3d9_bench_layer.mm).
+//
 // Usage: d3d9_bench [--pv | --lock | --tex | --ffp] [--draws N] [--frames F] [--warmup W] [--runs N] [--verbose]
 // Output: a table, then one parseable line:
 //   BENCH\tdraws=..\tframes=..\t...\tus_per_draw=..\trss_mb=..
 // See docs/medicion.md for how to compare two commits.
 
+#include "d3d9_bench_layer.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/x86_hybrid.hpp"
 
@@ -352,6 +357,9 @@ struct Options {
     // repetition
     uint32_t runs = 1;
     std::string against;
+    // --layer: direct presentation into a CAMetalLayer
+    bool layer = false, hidden = false;
+    uint32_t interval = 0, slow_ms = 0; // interval: 0 IMMEDIATE, 1..4 refreshes
 };
 
 struct TexFormat { const char* name; uint32_t fmt, block_dim, block_bytes; };
@@ -492,7 +500,9 @@ private:
                 ps_consts_ = Alloc(kConstSlots * 16u);
                 if (failed_) return;
                 // Windowed, auto D24S8, PresentationInterval IMMEDIATE (no virtual vsync wait).
-                const uint32_t p[14] = {kWidth, kHeight, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0x80000000u};
+                // --interval n: D3DPRESENT_INTERVAL_ONE / TWO / THREE / FOUR = 1, 2, 4, 8.
+                const uint32_t interval = o_.interval == 0u ? 0x80000000u : 1u << (o_.interval - 1u);
+                const uint32_t p[14] = {kWidth, kHeight, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, interval};
                 e_.WriteGuestBytes(pp_, p, sizeof(p));
                 // Constant pool: slot k = a translation of the whole grid (rows of a 4x4) and a tint.
                 for (uint32_t k = 0; k < kConstSlots; ++k) {
@@ -998,6 +1008,10 @@ void Usage(const char* argv0) {
                 "  --runs N     repeat in N new processes: median, min and max of every field\n"
                 "  --against B  with --runs: alternate every run with the d3d9_bench binary B and compare\n"
                 "  --verbose    leave the bridge log on the terminal instead of capturing it\n"
+                "  --layer      present into a CAMetalLayer (us_present includes the drawable)\n"
+                "  --interval N PresentationInterval: 0 IMMEDIATE (default), 1..4 ONE..FOUR\n"
+                "  --slow-drawable MS  with --layer: every nextDrawable takes MS more\n"
+                "  --hidden     with --layer: window never shown; nextDrawable blocks (250 ms or --slow-drawable) and gives nil\n"
                 "--pv: ProcessVertices with a skinning vertex shader, then a draw of the result (20 per frame)\n"
                 "  --pv-verts N   vertices per call (500)      --pv-vs 11|20|30  shader model (11)\n"
                 "  --pv-bones N   bones in the palette, 1..80 (60)\n"
@@ -1140,6 +1154,10 @@ int main(int argc, char** argv) {
         else if (a == "--verbose") o.verbose = true;
         else if (a == "--runs") { ok = value(o.runs, false); child = false; }
         else if (a == "--against") { ok = text(o.against); child = false; }
+        else if (a == "--layer") o.layer = true;
+        else if (a == "--interval") ok = value(o.interval, true) && o.interval <= 4u;
+        else if (a == "--slow-drawable") ok = value(o.slow_ms, true) && o.slow_ms <= 2000u;
+        else if (a == "--hidden") o.hidden = true;
         else if (a == "--pv") ok = mode(Mode::Pv);
         else if (a == "--lock") ok = mode(Mode::Lock);
         else if (a == "--tex") ok = mode(Mode::Tex);
@@ -1182,6 +1200,10 @@ int main(int argc, char** argv) {
         if (!warmup_set) o.warmup = 5u;
     }
     if (o.pv_probe) o.pv_verts = 1u;
+    if ((o.slow_ms || o.hidden) && !o.layer) {
+        std::fprintf(stderr, "d3d9_bench: --slow-drawable and --hidden need --layer\n");
+        return 64;
+    }
     if (o.runs > 1u || !o.against.empty()) return RunMany(o, child_args);
 
     // Real GPU, no virtual vsync, no reference-rasterizer capture frames.
@@ -1201,6 +1223,7 @@ int main(int argc, char** argv) {
         return true;
     });
     if (!exec.LoadPe(pe)) { std::fprintf(stderr, "d3d9_bench: LoadPe failed\n"); return 1; }
+    if (o.layer) exec.SetPresentMetalLayer(BenchCreateLayer(kWidth, kHeight, BenchLayerOptions{o.slow_ms, o.hidden}));
 
     OutputCapture cap;
     if (!o.verbose) cap.Begin();
@@ -1259,6 +1282,11 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(ls.logged_fallbacks));
 
     std::string extra;
+    if (o.layer && o.mode == Mode::Default && bench.calls_[kCatPresent]) {
+        char b[64];
+        std::snprintf(b, sizeof(b), "\tus_present=%.3f", static_cast<double>(bench.ns_[kCatPresent]) / 1000.0 / static_cast<double>(bench.calls_[kCatPresent]));
+        extra = b;
+    }
     if (o.mode != Mode::Default) {
         char b[128];
         std::snprintf(b, sizeof(b), "\tmode=%s", kModeName[static_cast<uint32_t>(o.mode)]);

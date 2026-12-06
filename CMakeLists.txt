@@ -312,7 +312,8 @@ if(MACKY_BUILD_TOOLS)
     target_link_libraries(x86_difftest_fp PRIVATE macky_core)
 
     # Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
-    add_executable(d3d9_bench tools/d3d9_bench.cpp)
+    add_executable(d3d9_bench tools/d3d9_bench.cpp tools/d3d9_bench_layer.mm)
+    set_source_files_properties(tools/d3d9_bench_layer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(d3d9_bench PRIVATE macky_core)
 
 endif()
