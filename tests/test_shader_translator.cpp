@@ -3,10 +3,12 @@
 #include "macky/d3d9_softraster.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/render_core.hpp"
+#include "macky/shader_prep.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1568,6 +1570,155 @@ void TestPsoPrepare(const std::string& metallib) {
     std::cout << "[gpu] pso prepare: " << kN << " sessions, files of 8, 0 cold compiles on the second start passed\n";
 }
 
+// Crash memory, cached refusals, MACKY_PSO_ASYNC and archive pruning (macky/shader_prep.hpp in
+// metal_backend.mm): a refused translation is not retried by the next start; a marker left by a
+// "crashed" compile makes the next start refuse that pipeline (the draw falls back) instead of
+// crashing again; an async compile puts draws off until it is ready and still lands in an
+// archive; a file no listed pipeline reaches is pruned once old; the archive stamp carries the
+// translator identity.
+void TestPsoGuard(const std::string& metallib) {
+    const char* prev_env = std::getenv("MACKY_NO_SHADER_CACHE");
+    const std::string saved = prev_env ? prev_env : "";
+    unsetenv("MACKY_NO_SHADER_CACHE");
+    unsetenv("MACKY_PSO_PREPARE");
+    unsetenv("MACKY_PSO_ASYNC");
+    const fs::path root = fs::temp_directory_path() / ("macky_pso_guard_test_" + std::to_string(getpid()));
+    fs::remove_all(root);
+    const std::vector<uint32_t> ps = PsClassify(6, false);
+    auto archives = [&]() {
+        std::vector<fs::path> v;
+        if (fs::exists(root / "pso_archive"))
+            for (const auto& e : fs::directory_iterator(root / "pso_archive"))
+                if (e.path().extension() == ".binarchive") v.push_back(e.path());
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+    // One draw of the passthrough vs + `p` on an 8x8 target: Draw()'s answer, and the pixel.
+    auto draw = [&](MetalBackend& gpu, const std::vector<uint32_t>& p, uint32_t* pixel) {
+        const uint64_t vsh = gpu.CreateShader(PassthroughVs().data(), PassthroughVs().size());
+        const uint64_t psh = gpu.CreateShader(p.data(), p.size());
+        assert(vsh && psh);
+        struct Vtx { float x, y, z; };
+        const Vtx quad[4] = {{-1, 1, 0.5f}, {1, 1, 0.5f}, {-1, -1, 0.5f}, {1, -1, 0.5f}};
+        const uint64_t rt = gpu.CreateRenderTarget(8, 8);
+        gpu.ClearRenderTarget(rt, 1, 0xFF00FF00u, 1.0f, nullptr, 0);
+        GpuDrawDesc g;
+        g.target = rt;
+        g.primitive = macky::GpuPrimitive::TriangleStrip;
+        g.vertex_shader = vsh;
+        g.pixel_shader = psh;
+        g.elements[0] = {macky::GpuVertexFormat::Float3, 0, 0, 0, 0};
+        g.element_count = 1;
+        g.streams[0] = {0, quad, sizeof(quad), 0, sizeof(Vtx)};
+        g.count = 4;
+        GpuViewport(g, 8, 8);
+        const ShaderBanks banks = ClassifyBanks(0.0f); // Bind keeps pointers into it
+        banks.Bind(g);
+        const bool ok = gpu.Draw(g);
+        if (pixel) *pixel = ReadColor(gpu, rt, 8, 8)[0];
+        gpu.DestroyRenderTarget(rt);
+        return ok;
+    };
+
+    { // 1. Cold: one pipeline, one archive file whose stamp names this translator.
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        uint32_t px = 0;
+        assert(draw(gpu, ps, &px));
+        ExpectPixel(px, 0xFFFFFF80u, "guard cold");
+        gpu.Shutdown();
+        assert(archives().size() == 1);
+        std::ifstream idx(archives()[0].string() + ".keys");
+        std::string stamp;
+        std::getline(idx, stamp);
+        assert(stamp.find("| tr " + macky::prep::D3D9TranslatorIdentity()) != std::string::npos);
+    }
+    { // 2. A refused translation: the reason is cached, the next start does not translate again.
+        using namespace bc;
+        const std::vector<uint32_t> bad = {0xFFFF0101u, 66, Dst(kTex, 0), 69, Dst(kTex, 1), Src(kTex, 0), 1, Dst(kTemp, 0), Src(kTex, 1), kEnd};
+        for (int run = 0; run < 2; ++run) {
+            MetalBackend gpu;
+            assert(gpu.InitializeHeadless(metallib));
+            gpu.SetShaderCacheDir(root.string());
+            assert(gpu.CreateShader(bad.data(), bad.size()) == 0);
+            assert(gpu.ShaderCacheStats().msl_negative_hits == (run == 0 ? 0u : 1u));
+        }
+        assert(fs::exists(root / "negative_msl.tsv"));
+    }
+    { // 3. A marker left by a compile that took the process down: the next start turns it into a
+      //    "crash" verdict for this macOS build; prepare and draw refuse that pipeline.
+        std::ifstream idx(archives()[0].string() + ".keys");
+        std::string stamp, id;
+        std::getline(idx, stamp);
+        std::getline(idx, id);
+        assert(id.size() == 16);
+        fs::create_directories(root / "pso_guard" / "inflight");
+        std::ofstream(root / "pso_guard" / "inflight" / "dead-1-0.inflight") << id << '\t' << macky::prep::OsBuild() << "\tvs ps\n";
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.crash_recovered == 1 && st.prepare_negative == 1 && st.prepare_archive_hits == 0);
+        assert(!draw(gpu, ps, nullptr)); // the reference rasterizer's turn
+        st = gpu.ShaderCacheStats();
+        assert(st.pso_negative_skips == 1);
+        assert(fs::is_empty(root / "pso_guard" / "inflight"));
+        gpu.Shutdown();
+        fs::remove_all(root / "pso_guard"); // a fixed Metal (here: the test) forgets the verdict
+    }
+    { // 4. MACKY_PSO_ASYNC=1 without waiting: a draw whose pipeline is still compiling is put off
+      //    (true, nothing drawn) and a later draw finds it ready; it joins an archive on Shutdown.
+        setenv("MACKY_PSO_ASYNC", "1", 1);
+        setenv("MACKY_PSO_ASYNC_WAIT_MS", "0", 1);
+        const std::vector<uint32_t> ps2 = PsClassify(7, false);
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        uint32_t px = 0;
+        int tries = 0;
+        for (;; ++tries) {
+            assert(draw(gpu, ps2, &px));
+            if (gpu.ShaderCacheStats().pipeline_misses == 1) break; // drawn this time
+            assert(tries < 2000);
+            usleep(5000);
+        }
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        std::cout << "[gpu] pso async: " << st.pso_put_off << " draws put off before the pipeline was ready\n";
+        assert(st.pso_async_compiles == 1 && st.pso_put_off == static_cast<uint32_t>(tries) && st.pso_timeouts == 0);
+        assert(px != 0xFF00FF00u); // drawn: the clear colour is gone
+        gpu.Shutdown();
+        assert(gpu.ShaderCacheStats().archive_saves == 1 && archives().size() == 2);
+        unsetenv("MACKY_PSO_ASYNC");
+        unsetenv("MACKY_PSO_ASYNC_WAIT_MS");
+    }
+    { // 5. Pruning: the second file's pipeline leaves the list and the file is a month old: gone.
+        const fs::path list = root / "pso_user.tsv";
+        std::vector<std::string> lines;
+        {
+            std::ifstream f(list);
+            for (std::string l; std::getline(f, l);) lines.push_back(l);
+        }
+        assert(!lines.empty() && lines.back()[0] != '#');
+        lines.pop_back(); // the async pipeline (appended last)
+        {
+            std::ofstream f(list, std::ios::trunc);
+            for (const std::string& l : lines) f << l << '\n';
+        }
+        const fs::path old = archives()[1];
+        fs::last_write_time(old, fs::file_time_type::clock::now() - std::chrono::hours(24 * 30));
+        MetalBackend gpu;
+        assert(gpu.InitializeHeadless(metallib));
+        gpu.SetShaderCacheDir(root.string());
+        const macky::GpuShaderCacheStats st = gpu.ShaderCacheStats();
+        assert(st.prepare_files_pruned == 1 && st.prepare_archive_hits == 1);
+        assert(!fs::exists(old) && !fs::exists(old.string() + ".keys") && archives().size() == 1);
+    }
+    if (prev_env) setenv("MACKY_NO_SHADER_CACHE", saved.c_str(), 1);
+    fs::remove_all(root);
+    std::cout << "[gpu] pso guard: cached refusal, crash memory, async put-off, pruning passed\n";
+}
+
 void TestGpuShaderCache(const std::string& metallib) {
     const char* prev_env = std::getenv("MACKY_NO_SHADER_CACHE");
     const std::string saved = prev_env ? prev_env : "";
@@ -2064,6 +2215,7 @@ void TestGpuFixedFunction(const char* argv0) {
     gpu.Flush();
     TestGpuShaderCache(metallib);
     TestPsoPrepare(metallib);
+    TestPsoGuard(metallib);
 }
 
 } // namespace

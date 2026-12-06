@@ -203,6 +203,40 @@ else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
 endif()
 
+# ---- macky::prep: generic "Preparando el juego" (include/macky/shader_prep.hpp) ----------------
+# The D3D9 translator identity is a hash of its sources, regenerated whenever one of them changes
+# (cmake/translator_identity.cmake): cached MSL and pipeline archives are keyed by it instead of a
+# version bumped by hand.
+set(MACKY_TRANSLATOR_SOURCES
+    src/render_core/d3d9_shader_translator.cpp
+    src/render_core/shader_ir_msl.cpp
+    include/macky/d3d9_shader_translator.hpp
+    include/macky/shader_ir.hpp
+)
+set(MACKY_TRANSLATOR_ID_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/macky/translator_identity.hpp")
+set(_macky_translator_deps "")
+foreach(_f IN LISTS MACKY_TRANSLATOR_SOURCES)
+    list(APPEND _macky_translator_deps "${CMAKE_CURRENT_SOURCE_DIR}/${_f}")
+endforeach()
+string(JOIN "|" _macky_translator_files ${MACKY_TRANSLATOR_SOURCES})
+add_custom_command(
+    OUTPUT "${MACKY_TRANSLATOR_ID_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -DOUT="${MACKY_TRANSLATOR_ID_HEADER}" -DROOT="${CMAKE_CURRENT_SOURCE_DIR}"
+            -DFILES="${_macky_translator_files}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator_identity.cmake"
+    DEPENDS ${_macky_translator_deps} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator_identity.cmake"
+    COMMENT "Hashing the D3D9 translator sources (translator identity)"
+)
+target_sources(macky_core PRIVATE
+    src/shader_prep/common.cpp
+    src/shader_prep/manifest.cpp
+    src/shader_prep/compile_guard.cpp
+    src/shader_prep/d3d9_prep.cpp
+    src/shader_prep/dxil_prep.cpp
+    src/shader_prep/metal_compile.mm
+    "${MACKY_TRANSLATOR_ID_HEADER}"
+)
+set_source_files_properties(src/shader_prep/metal_compile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+
 # Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
 # add_subdirectory desde un juego quedan OFF (el juego solo necesita la librería, los shaders y
 # macky_bundle_locale, que siempre se definen). Se pueden forzar con -DMACKY_BUILD_TOOLS=ON/OFF.
@@ -459,6 +493,12 @@ if(MACKY_BUILD_TESTS)
     )
 
     add_test(NAME shader_aot COMMAND test_shader_aot)
+
+    # macky::prep (shader_prep.hpp): runner, manifest, negative cache, crash memory, D3D9 and DXIL paths.
+    add_executable(test_shader_prep tests/test_shader_prep.cpp)
+    target_link_libraries(test_shader_prep PRIVATE macky_core)
+    target_compile_options(test_shader_prep PRIVATE -UNDEBUG)
+    add_test(NAME shader_prep COMMAND test_shader_prep)
 
     add_executable(test_dinput8
         tests/test_dinput8.cpp
