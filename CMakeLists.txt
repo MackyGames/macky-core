@@ -71,6 +71,7 @@ add_library(macky_core STATIC
     src/render_core/drawable_source.mm
     src/render_core/window_layer.mm
     src/render_core/direct_present.cpp
+    src/render_core/window_size.cpp
     src/render_core/pso_list.cpp
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
@@ -815,6 +816,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_window_layer PRIVATE macky_core)
     target_compile_options(test_window_layer PRIVATE -UNDEBUG)
     add_test(NAME window_layer COMMAND test_window_layer)
+
+    add_executable(test_window_size tests/test_window_size.cpp)
+    target_link_libraries(test_window_size PRIVATE macky_core)
+    target_compile_options(test_window_size PRIVATE -UNDEBUG)
+    add_test(NAME window_size COMMAND test_window_size)
 
     add_executable(test_win32_keyboard
         tests/test_win32_keyboard.cpp
