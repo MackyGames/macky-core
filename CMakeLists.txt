@@ -87,6 +87,7 @@ add_library(macky_core STATIC
     src/render_core/ddraw_blit.cpp
     src/win32_shims/win32_vfs.cpp
     src/win32_shims/win32_system.cpp
+    src/win32_shims/win32_registry.cpp
     src/win32_shims/dsound_coreaudio.cpp
     src/win32_shims/winmm.cpp
     src/win32_shims/host_dialog.cpp
@@ -97,6 +98,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_hybrid.cpp
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
+    src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_printf.cpp
     src/x64_recomp/x64_paths.cpp
     src/x64_recomp/x64_time.cpp
@@ -718,6 +720,19 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_x64_monitor_handle PRIVATE -UNDEBUG)
 
     add_test(NAME x64_monitor_handle COMMAND test_x64_monitor_handle)
+
+    add_executable(test_x64_user32_registry
+        tests/test_x64_user32_registry.cpp
+    )
+
+    target_link_libraries(test_x64_user32_registry
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_user32_registry PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_user32_registry COMMAND test_x64_user32_registry)
 
     add_executable(test_win32_cred
         tests/test_win32_cred.cpp

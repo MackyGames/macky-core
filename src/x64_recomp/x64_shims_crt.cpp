@@ -2,6 +2,7 @@
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
+#include "macky/x64_recomp/x64_shims_user32_registry.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include "macky/x64_recomp/x64_paths.hpp"
@@ -3363,6 +3364,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return 0;
     };
     RegisterX64MonitorAndHandleShims(ex, std::move(ops));
+    RegisterX64User32AndRegistryShims(ex); // advapi32 registry + user32 window / DPI
 }
 
 } // namespace macky
