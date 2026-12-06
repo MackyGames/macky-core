@@ -682,6 +682,19 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
 
+    add_executable(test_x64_monitor_handle
+        tests/test_x64_monitor_handle.cpp
+    )
+
+    target_link_libraries(test_x64_monitor_handle
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_monitor_handle PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_monitor_handle COMMAND test_x64_monitor_handle)
+
     add_executable(test_win32_cred
         tests/test_win32_cred.cpp
     )
