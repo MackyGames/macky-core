@@ -99,6 +99,27 @@ bool TraceFiles() {
 }
 constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
 
+// FILETIME (100 ns since 1601) of a host timespec.
+uint64_t TimespecToFileTime(const timespec& ts) {
+    return static_cast<uint64_t>(116444736000000000ll + static_cast<int64_t>(ts.tv_sec) * 10000000ll + ts.tv_nsec / 100);
+}
+
+// Runs (callback, value) pairs one after the other with CallGuest, then `last`. Used for the FlsAlloc
+// callbacks (thread exit, FlsFree). Each step is chained from the previous one's `done`, as CallGuest allows.
+struct FlsCallbackRun {
+    std::vector<std::pair<uint32_t, uint32_t>> items;
+    size_t next = 0;
+    X86HybridExecutor::GuestCallDone last;
+};
+void StepFlsCallbackRun(const std::shared_ptr<FlsCallbackRun>& run, HybridCpuState& cpu, X86HybridExecutor& exec) {
+    if (run->next >= run->items.size()) {
+        if (run->last) run->last(cpu, exec);
+        return;
+    }
+    const auto [fn, value] = run->items[run->next++];
+    exec.CallGuest(fn, {value}, [run](HybridCpuState& c, X86HybridExecutor& e) { StepFlsCallbackRun(run, c, e); });
+}
+
 // MACKY_TRACE_VALLOC_BT=<step>: from that virtual step on, every VirtualAlloc and every
 // HeapAlloc/HeapReAlloc of 64 KB or more prints its guest call stack (ebp chain, then a raw scan
 // for image return addresses, which also crosses lifted frames), and the address space stats
@@ -201,6 +222,53 @@ std::vector<uint16_t> Utf8ToUtf16(const std::string& s) {
 
 // The LoadLibrary / GetModuleHandle / GetProcAddress family lives in x86_guest_modules.cpp.
 } // namespace
+
+uint8_t* X86HybridExecutor::ThreadTebBytes(size_t idx) {
+    if (idx >= threads_.size()) return nullptr;
+    if (idx == current_thread_idx_) return TebHost();
+    auto& page = threads_[idx].teb_page; // empty = a thread that never ran apart from the live page
+    return page.size() == kTebPageSize ? page.data() : nullptr;
+}
+
+void X86HybridExecutor::ClearFlsSlotInAllThreads(uint32_t index) {
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        const uint8_t* teb = ThreadTebBytes(i);
+        if (!teb) continue;
+        uint32_t arr = 0;
+        std::memcpy(&arr, teb + kTebFlsData, 4);
+        if (arr) WriteGuestU32(arr + index * 4u, 0u);
+    }
+}
+
+void X86HybridExecutor::ClearTlsSlotInAllThreads(uint32_t index) {
+    for (size_t i = 0; i < threads_.size(); ++i) {
+        uint8_t* teb = ThreadTebBytes(i);
+        if (!teb) continue;
+        const uint32_t zero = 0;
+        std::memcpy(teb + kTebTlsSlots + index * 4u, &zero, 4);
+    }
+}
+
+bool X86HybridExecutor::StartFlsThreadExitCallbacks(HybridCpuState& cpu) {
+    const uint8_t* teb = ThreadTebBytes(current_thread_idx_);
+    if (!teb) return false;
+    uint32_t arr = 0;
+    std::memcpy(&arr, teb + kTebFlsData, 4);
+    if (!arr) return false;
+    auto run = std::make_shared<FlsCallbackRun>();
+    for (uint32_t i = 0; i < kFlsSlots; ++i) {
+        uint32_t v = 0;
+        if (!ReadGuestU32(arr + i * 4u, v) || v == 0) continue;
+        WriteGuestU32(arr + i * 4u, 0u); // Windows clears the value before it calls the callback
+        if (fls_.used[i] && fls_.callback[i]) run->items.emplace_back(fls_.callback[i], v);
+    }
+    if (run->items.empty()) return false;
+    const uint32_t eax = cpu.regs[0]; // the thread's exit code survives the callbacks
+    run->last = [eax](HybridCpuState& c, X86HybridExecutor&) { c.regs[0] = eax; };
+    StepFlsCallbackRun(run, cpu, *this); // queues the first CallGuest
+    FinishImportReturn(cpu, kReturnSentinel); // runs it; after the last one the thread is back at the sentinel
+    return true;
+}
 
 void X86HybridExecutor::RegisterKernelShims() {
     RegisterImportHandler("CreateFileA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -380,7 +448,16 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
-    RegisterImportHandler("ExitProcess", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
+    // ExitProcess(uExitCode): ends the whole run with that code from whichever thread calls it (before,
+    // from a worker it ended only that thread and the process lived on). RunLoop turns the sentinel into
+    // the run's result when process_exit_requested_ is set. Like Windows, no FLS callbacks run for the
+    // threads that are cut short.
+    RegisterImportHandler("ExitProcess", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t code = 0;
+        if (!exec.Pop32(cpu, code)) return false;
+        exec.process_exit_requested_ = true;
+        exec.process_exit_code_ = code;
+        cpu.regs[0] = code;
         cpu.eip = kReturnSentinel;
         return true;
     });
@@ -884,26 +961,40 @@ void X86HybridExecutor::RegisterKernelShims() {
         cpu.regs[0] = 0; return true;
     });
 
-    auto tls_next = std::make_shared<uint32_t>(0);
-    RegisterImportHandler("TlsAlloc", [tls_next](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-        cpu.regs[0] = (*tls_next < 64) ? (*tls_next)++ : 0xFFFFFFFFu;
+    // TLS slots live in the running thread's TEB (TEB.TlsSlots at +0xE10), as on Windows. TlsAlloc hands out
+    // the lowest free index and TlsFree releases it; both zero the slot in every thread.
+    RegisterImportHandler("TlsAlloc", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t idx = 0;
+        while (idx < 64u && (exec.tls_used_ >> idx & 1u)) ++idx;
+        if (idx == 64u) { SetLastError(259u); cpu.regs[0] = 0xFFFFFFFFu; return true; } // ERROR_NO_MORE_ITEMS, TLS_OUT_OF_INDEXES
+        exec.tls_used_ |= 1ull << idx;
+        exec.ClearTlsSlotInAllThreads(idx);
+        SetLastError(0u);
+        cpu.regs[0] = idx;
         return true;
     });
     RegisterImportHandler("TlsFree", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false; (void)idx; cpu.regs[0] = 1; return true;
+        uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
+        if (idx >= 64u || !(exec.tls_used_ >> idx & 1u)) { SetLastError(87u); cpu.regs[0] = 0; return true; } // ERROR_INVALID_PARAMETER
+        exec.tls_used_ &= ~(1ull << idx);
+        exec.ClearTlsSlotInAllThreads(idx);
+        SetLastError(0u);
+        cpu.regs[0] = 1;
+        return true;
     });
-    // TLS slots live in the running thread's TEB (TEB.TlsSlots at +0xE10), as on Windows.
     RegisterImportHandler("TlsGetValue", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
         uint32_t v = 0;
-        if (idx < 64u) exec.ReadGuestU32(0x7FFDE000u + 0xE10u + idx * 4u, v);
+        if (idx >= 64u) { SetLastError(87u); cpu.regs[0] = 0; return true; }
+        exec.ReadGuestU32(0x7FFDE000u + 0xE10u + idx * 4u, v);
         SetLastError(0u); // TlsGetValue clears the error so callers can tell 0 from failure
         cpu.regs[0] = v;
         return true;
     });
     RegisterImportHandler("TlsSetValue", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t idx = 0, val = 0; if (!exec.Pop32(cpu, idx) || !exec.Pop32(cpu, val)) return false;
-        if (idx < 64u) { exec.WriteGuestU32(0x7FFDE000u + 0xE10u + idx * 4u, val); cpu.regs[0] = 1; } else cpu.regs[0] = 0;
+        if (idx < 64u) { exec.WriteGuestU32(0x7FFDE000u + 0xE10u + idx * 4u, val); cpu.regs[0] = 1; }
+        else { SetLastError(87u); cpu.regs[0] = 0; }
         return true;
     });
 
@@ -1055,8 +1146,19 @@ void X86HybridExecutor::RegisterKernelShims() {
     RegisterImportHandler("GetStdHandle", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t n = 0; if (!exec.Pop32(cpu, n)) return false; cpu.regs[0] = 0x10u + (n & 0xFu); return true;
     });
+    // GetFileType: DISK for an open VFS file, CHAR for the standard-handle pseudo handles (GetStdHandle gives
+    // 0x10..0x1F), PIPE for the named-pipe handle, UNKNOWN + ERROR_INVALID_HANDLE for everything else
+    // (invalid, closed, mapping objects, events, threads). It was CHAR for all of them, which made STLport
+    // think no file is regular (no mapping, size 0) and the CRT flag every file as a device.
     RegisterImportHandler("GetFileType", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false; (void)h; cpu.regs[0] = 2u; return true; // FILE_TYPE_CHAR
+        uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false;
+        DWORD type = 0; // FILE_TYPE_UNKNOWN
+        if (h >= 0x10u && h < 0x20u) type = 2u;                           // FILE_TYPE_CHAR
+        else if (h == 0x310u) type = 3u;                                   // FILE_TYPE_PIPE (CreateNamedPipe)
+        else if (h != 0u && h != 0xFFFFFFFFu) type = GetFileTypeHost(LookupGuestHandle(h)); // FILE_TYPE_DISK
+        SetLastError(type ? 0u : 6u); // NO_ERROR / ERROR_INVALID_HANDLE
+        cpu.regs[0] = type;
+        return true;
     });
     RegisterImportHandler("GetVersion", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = 0x1DB10106u; return true; });
     RegisterImportHandler("GetVersionExA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -1114,24 +1216,73 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
-    auto fls_slots = std::make_shared<std::vector<uint32_t>>(64, 0);
-    auto fls_next = std::make_shared<uint32_t>(0);
-    RegisterImportHandler("FlsAlloc", [fls_next](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t cb = 0; if (!exec.Pop32(cpu, cb)) return false; (void)cb;
-        cpu.regs[0] = (*fls_next < 64) ? (*fls_next)++ : 0xFFFFFFFFu;
+    // Fiber-local storage, per thread: the slot table (index -> callback) is process-wide, the values live in
+    // an array of kFlsSlots dwords that TEB.FlsData points to (allocated by the thread's first FlsSetValue). The
+    // static CRT keeps its _tiddata (errno, strtok, locale, exception in flight) here, so a shared value
+    // would hand every thread the same one. FlsGetValue / FlsSetValue only read and write guest memory and
+    // stay leaf imports (IsLeafImport); the callbacks run from FlsFree and when a thread ends.
+    RegisterImportHandler("FlsAlloc", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t cb = 0; if (!exec.Pop32(cpu, cb)) return false;
+        uint32_t idx = 0;
+        while (idx < kFlsSlots && exec.fls_.used[idx]) ++idx;
+        if (idx == kFlsSlots) { SetLastError(8u); cpu.regs[0] = 0xFFFFFFFFu; return true; } // ERROR_NOT_ENOUGH_MEMORY, FLS_OUT_OF_INDEXES
+        exec.fls_.used[idx] = true;
+        exec.fls_.callback[idx] = cb;
+        exec.ClearFlsSlotInAllThreads(idx);
+        SetLastError(0u);
+        cpu.regs[0] = idx;
         return true;
     });
     RegisterImportHandler("FlsFree", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false; (void)idx; cpu.regs[0] = 1; return true;
-    });
-    RegisterImportHandler("FlsGetValue", [fls_slots](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
-        cpu.regs[0] = (idx < fls_slots->size()) ? (*fls_slots)[idx] : 0u;
+        if (idx >= kFlsSlots || !exec.fls_.used[idx]) { SetLastError(87u); cpu.regs[0] = 0; return true; } // ERROR_INVALID_PARAMETER
+        // The callback sees the value of every thread that stored one (Windows runs it for each fiber).
+        auto run = std::make_shared<FlsCallbackRun>();
+        const uint32_t cb = exec.fls_.callback[idx];
+        for (size_t t = 0; t < exec.threads_.size(); ++t) {
+            const uint8_t* teb = exec.ThreadTebBytes(t);
+            if (!teb) continue;
+            uint32_t arr = 0, v = 0;
+            std::memcpy(&arr, teb + kTebFlsData, 4);
+            if (!arr || !exec.ReadGuestU32(arr + idx * 4u, v) || v == 0) continue;
+            exec.WriteGuestU32(arr + idx * 4u, 0u);
+            if (cb) run->items.emplace_back(cb, v);
+        }
+        exec.fls_.used[idx] = false;
+        exec.fls_.callback[idx] = 0;
+        SetLastError(0u);
+        cpu.regs[0] = 1;
+        if (!run->items.empty()) {
+            run->last = [](HybridCpuState& c, X86HybridExecutor&) { c.regs[0] = 1; };
+            StepFlsCallbackRun(run, cpu, exec);
+        }
         return true;
     });
-    RegisterImportHandler("FlsSetValue", [fls_slots](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("FlsGetValue", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
+        if (idx >= kFlsSlots || !exec.fls_.used[idx]) { SetLastError(87u); cpu.regs[0] = 0; return true; } // ERROR_INVALID_PARAMETER
+        uint32_t arr = 0, v = 0;
+        exec.ReadGuestU32(kTebBase + kTebFlsData, arr);
+        if (arr) exec.ReadGuestU32(arr + idx * 4u, v);
+        SetLastError(0u); // success clears the error, as the docs say
+        cpu.regs[0] = v;
+        return true;
+    });
+    RegisterImportHandler("FlsSetValue", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t idx = 0, val = 0; if (!exec.Pop32(cpu, idx) || !exec.Pop32(cpu, val)) return false;
-        if (idx < fls_slots->size()) { (*fls_slots)[idx] = val; cpu.regs[0] = 1; } else cpu.regs[0] = 0;
+        if (idx >= kFlsSlots || !exec.fls_.used[idx]) { SetLastError(87u); cpu.regs[0] = 0; return true; }
+        uint32_t arr = 0;
+        exec.ReadGuestU32(kTebBase + kTebFlsData, arr);
+        if (!arr) {
+            arr = exec.GuestAlloc(kFlsSlots * 4u);
+            if (!arr) { SetLastError(8u); cpu.regs[0] = 0; return true; } // ERROR_NOT_ENOUGH_MEMORY
+            const std::vector<uint8_t> zeros(kFlsSlots * 4u, 0);
+            exec.WriteGuestBytes(arr, zeros.data(), zeros.size());
+            exec.WriteGuestU32(kTebBase + kTebFlsData, arr);
+        }
+        exec.WriteGuestU32(arr + idx * 4u, val);
+        SetLastError(0u);
+        cpu.regs[0] = 1;
         return true;
     });
 
@@ -1641,11 +1792,15 @@ void X86HybridExecutor::RegisterKernelShims() {
         if (TraceFiles()) std::fprintf(stderr, "[file] SetEndOfFile 0x%x -> %u (err %u)\n", h, cpu.regs[0], GetLastError());
         return true;
     });
+    // FlushFileBuffers: writes the VFS file's stdio buffer out and fsyncs it (the save loop relies on it and it
+    // used to return TRUE without doing anything). The std pseudo handles have nothing to flush: TRUE.
+    // Invalid handle: FALSE + ERROR_INVALID_HANDLE; not opened for writing: FALSE + ERROR_ACCESS_DENIED.
     RegisterImportHandler("FlushFileBuffers", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t h = 0;
         if (!exec.Pop32(cpu, h)) return false;
-        (void)h;
-        cpu.regs[0] = 1u;
+        if (h >= 0x10u && h < 0x20u) { SetLastError(0u); cpu.regs[0] = 1u; return true; }
+        cpu.regs[0] = (h != 0u && h != 0xFFFFFFFFu) ? static_cast<uint32_t>(FlushFileBuffersHost(LookupGuestHandle(h)))
+                                                    : (SetLastError(6u), 0u);
         return true;
     });
     // DeleteFile{A,W} / MoveFile{,Ex}{A,W}: the VFS ones (real disk changes, Win32 LastError).
@@ -2266,6 +2421,12 @@ void X86HybridExecutor::RegisterKernelShims() {
             std::vector<uint8_t> fad(36, 0);
             exec.WriteGuestBytes(info_va, fad.data(), fad.size());
             exec.WriteGuestU32(info_va, static_cast<uint32_t>(attrs));
+            struct stat sb{};
+            if (::stat(Win32Vfs::Instance().ResolvePath(p, false).c_str(), &sb) == 0) { // real dates (they were 0)
+                const uint64_t times[3] = {TimespecToFileTime(sb.st_birthtimespec), TimespecToFileTime(sb.st_atimespec),
+                                           TimespecToFileTime(sb.st_mtimespec)};
+                exec.WriteGuestBytes(info_va + 4u, times, sizeof(times));
+            }
             if ((attrs & 0x10u) == 0) {
                 HANDLE h = CreateFileA(p.c_str(), 0x80000000u, 1u, nullptr, 3u, 0u, nullptr);
                 if (h != nullptr && h != reinterpret_cast<HANDLE>(static_cast<intptr_t>(-1))) {
@@ -2304,28 +2465,45 @@ void X86HybridExecutor::RegisterKernelShims() {
         cpu.regs[0] = fill_attr_data(exec, p, info_va);
         return true;
     });
+    // BY_HANDLE_FILE_INFORMATION (52 bytes) from fstat: attributes, the three FILETIMEs, volume serial, size,
+    // link count and file index. An invalid or non-file handle fails with ERROR_INVALID_HANDLE (it was TRUE
+    // with zero dates).
     RegisterImportHandler("GetFileInformationByHandle", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t h = 0, info_va = 0;
         if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, info_va)) return false;
-        if (info_va) {
-            std::vector<uint8_t> zeros(52, 0);
-            exec.WriteGuestBytes(info_va, zeros.data(), zeros.size());
-            exec.WriteGuestU32(info_va, 0x80u); // FILE_ATTRIBUTE_NORMAL
-            DWORD hi = 0;
-            DWORD lo = GetFileSize(LookupGuestHandle(h), &hi);
-            if (lo != 0xFFFFFFFFu) {
-                exec.WriteGuestU32(info_va + 32u, static_cast<uint32_t>(hi));
-                exec.WriteGuestU32(info_va + 36u, static_cast<uint32_t>(lo));
-            }
-            exec.WriteGuestU32(info_va + 40u, 1u);
+        HostFileInfo fi;
+        if (h == 0u || h == 0xFFFFFFFFu || !QueryFileInfoHost(LookupGuestHandle(h), &fi)) {
+            if (h == 0u || h == 0xFFFFFFFFu) SetLastError(6u);
+            cpu.regs[0] = 0u;
+            return true;
         }
-        cpu.regs[0] = 1u; return true;
+        if (info_va) {
+            uint8_t buf[52] = {};
+            auto put32 = [&](size_t off, uint32_t v) { std::memcpy(buf + off, &v, 4); };
+            auto put64 = [&](size_t off, uint64_t v) { std::memcpy(buf + off, &v, 8); };
+            put32(0, (fi.is_directory ? 0x10u : 0x20u) | (fi.read_only ? 0x1u : 0u)); // as FindFirstFile reports them
+            put64(4, fi.creation_time);
+            put64(12, fi.access_time);
+            put64(20, fi.write_time);
+            put32(28, fi.volume_serial);
+            put32(32, static_cast<uint32_t>(fi.size >> 32));
+            put32(36, static_cast<uint32_t>(fi.size));
+            put32(40, fi.links);
+            put32(44, static_cast<uint32_t>(fi.file_index >> 32));
+            put32(48, static_cast<uint32_t>(fi.file_index));
+            exec.WriteGuestBytes(info_va, buf, sizeof(buf));
+        }
+        cpu.regs[0] = 1u;
+        return true;
     });
     struct FindEntry {
         std::string name;
         bool is_dir = false;
         uint64_t size = 0;
         uint64_t mtime = 0x01DB000000000000ull; // FILETIME (100 ns since 1601)
+        uint64_t ctime = 0; // creation / last access; 0 = same as mtime
+        uint64_t atime = 0;
+        bool read_only = false;
     };
     struct FindSearchState {
         std::vector<FindEntry> entries;
@@ -2362,13 +2540,15 @@ void X86HybridExecutor::RegisterKernelShims() {
         const uint32_t total = wide ? 592u : 320u;
         std::vector<uint8_t> buf(total, 0);
         // FILE_ATTRIBUTE_DIRECTORY, or FILE_ATTRIBUTE_ARCHIVE as NTFS reports installed/copied files.
-        const uint32_t attrs = ent.is_dir ? 0x10u : 0x20u;
+        const uint32_t attrs = (ent.is_dir ? 0x10u : 0x20u) | (ent.read_only ? 0x1u : 0u);
         const uint32_t sz_lo = static_cast<uint32_t>(ent.size & 0xFFFFFFFFull);
         const uint32_t sz_hi = static_cast<uint32_t>(ent.size >> 32);
         const uint64_t ft = ent.mtime;
+        const uint64_t ct = ent.ctime ? ent.ctime : ft;
+        const uint64_t at = ent.atime ? ent.atime : ft;
         std::memcpy(buf.data() + 0, &attrs, 4);
-        std::memcpy(buf.data() + 4, &ft, 8);
-        std::memcpy(buf.data() + 12, &ft, 8);
+        std::memcpy(buf.data() + 4, &ct, 8);
+        std::memcpy(buf.data() + 12, &at, 8);
         std::memcpy(buf.data() + 20, &ft, 8);
         std::memcpy(buf.data() + 28, &sz_hi, 4);
         std::memcpy(buf.data() + 32, &sz_lo, 4);
@@ -2422,8 +2602,10 @@ void X86HybridExecutor::RegisterKernelShims() {
             FindEntry fe{fname, is_dir, fsz};
             struct stat sb{};
             if (::stat(entry.path().c_str(), &sb) == 0) {
-                fe.mtime = (static_cast<uint64_t>(sb.st_mtimespec.tv_sec) + 11644473600ull) * 10000000ull +
-                           static_cast<uint64_t>(sb.st_mtimespec.tv_nsec) / 100u;
+                fe.mtime = TimespecToFileTime(sb.st_mtimespec);
+                fe.ctime = TimespecToFileTime(sb.st_birthtimespec);
+                fe.atime = TimespecToFileTime(sb.st_atimespec);
+                fe.read_only = !is_dir && (sb.st_mode & S_IWUSR) == 0;
             }
             st.entries.push_back(std::move(fe));
         }
