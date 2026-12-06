@@ -11,15 +11,26 @@
 //
 // Minimum deployment target macOS 15.0.0: without it the converter rejects dx.op.atomicBinOp on
 // globallycoherent textures (measured on AoMRT; manual: globally-coherent memory requires macOS 15).
+//
+// Threading: the manual says an IRCompiler is not reentrant, so every thread gets its own
+// (VIvid creates one per conversion, crates/victory-metal/src/msc.rs L580-620); the memory cache
+// and the root signature cache are behind one mutex. Compatibility flags SamplerLODBias and
+// TextureMinLODClamp are always on, as in VIvid (msc.rs L86-95, L616): without them the converter
+// ignores the LOD bias and min-LOD clamp carried by descriptor entries. They are part of the key.
 
 #include "macky/d3d12/dxil_translator.hpp"
 
 #include <metal_irconverter/ir_version.h>
 #include <metal_irconverter/metal_irconverter.h>
 
+#include <dlfcn.h>
+
+#include <atomic>
+
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <fstream>
 #include <iterator>
 #include <sys/stat.h>
@@ -32,7 +43,10 @@ namespace {
 
 constexpr const char* kDeploymentTarget = "15.0.0";
 // Bump when the key or the file format changes (also folds in the converter version).
-constexpr uint32_t kCacheFormat = 1;
+// 2: compatibility flags in the key, converter identity in the key, vertex inputs in the file.
+constexpr uint32_t kCacheFormat = 2;
+constexpr uint32_t kCompatibilityFlags = IRCompatibilityFlagSamplerLODBias | IRCompatibilityFlagTextureMinLODClamp;
+static_assert(IR_VERSION_MAJOR >= 3, "Metal Shader Converter 3.0 is the floor (texture arrays, manual 4.0 p. 6-7)");
 constexpr uint32_t kCacheMagic = 0x58444B4Du;   // "MKDX"
 
 uint64_t Fnv(uint64_t h, const void* p, size_t n) {
@@ -67,12 +81,69 @@ const char* ErrorName(uint32_t code) {
     return code < sizeof(kNames) / sizeof(kNames[0]) ? kNames[code] : "Unknown";
 }
 
-std::string Describe(IRError* err) {
-    if (!err) return "no error object";
+// `err` is destroyed. `with_payload`: the error came from IRCompilerAllocCompileAndLink, whose
+// payload is the converter's message as a C string ("<Name> : <detail>", what the CLI prints;
+// VIvid reads it the same way, msc.rs L630-645). Other calls' payloads are typed structs.
+// `reason` gets the grouping text: the code name plus the first line of the message.
+std::string Describe(IRError* err, bool with_payload, std::string* reason) {
+    if (!err) {
+        if (reason) *reason = "no error object";
+        return "no error object";
+    }
     const uint32_t code = IRErrorGetCode(err);
     std::string s = std::string("IRErrorCode") + ErrorName(code) + " (" + std::to_string(code) + ")";
+    std::string r = std::string("IRErrorCode") + ErrorName(code);
+    if (with_payload) {
+        if (const auto* p = static_cast<const char*>(IRErrorGetPayload(err))) {
+            const std::string msg(p, strnlen(p, 4096));
+            if (!msg.empty()) {
+                s += ": " + msg;
+                std::string first = msg.substr(0, msg.find('\n'));
+                if (first.size() > 160) first.resize(160);
+                r += ": " + first;
+            }
+        }
+    }
     IRErrorDestroy(err);
+    if (reason) *reason = r;
     return s;
+}
+
+// The loaded converter: install path, size and mtime of the image that holds IRCompilerCreate.
+// A converter update changes it even when IR_VERSION_* (the headers we built with) does not.
+std::string ConverterIdentity() {
+    std::string id = "msc " + std::to_string(IR_VERSION_MAJOR) + "." + std::to_string(IR_VERSION_MINOR) + "." +
+                     std::to_string(IR_VERSION_PATCH);
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&IRCompilerCreate), &info) && info.dli_fname) {
+        id += std::string(" ") + info.dli_fname;
+        struct stat st{};
+        if (::stat(info.dli_fname, &st) == 0)
+            id += " " + std::to_string(static_cast<long long>(st.st_size)) + " " +
+                  std::to_string(static_cast<long long>(st.st_mtimespec.tv_sec));
+    }
+    return id;
+}
+
+// One IRCompiler per thread, configured once; destroyed when the thread ends.
+struct ThreadCompiler {
+    IRCompiler* c = nullptr;
+    ThreadCompiler() {
+        c = IRCompilerCreate();
+        if (!c) return;
+        IRCompilerSetMinimumDeploymentTarget(c, IROperatingSystem_macOS, kDeploymentTarget);
+        IRCompilerSetCompatibilityFlags(c, static_cast<IRCompatibilityFlags>(kCompatibilityFlags));
+    }
+    ~ThreadCompiler() {
+        if (c) IRCompilerDestroy(c);
+    }
+    ThreadCompiler(const ThreadCompiler&) = delete;
+    ThreadCompiler& operator=(const ThreadCompiler&) = delete;
+};
+
+IRCompiler* CompilerForThisThread() {
+    thread_local ThreadCompiler tc;
+    return tc.c;
 }
 
 // RootSignatureDesc (D3D12 RTS0 contents) -> the converter's descriptor, always version 1.1:
@@ -141,9 +212,8 @@ private:
 
 class MscTranslator final : public DxilTranslator {
 public:
-    explicit MscTranslator(std::string cache_dir) : cache_dir_(std::move(cache_dir)) {
-        compiler_ = IRCompilerCreate();
-        if (compiler_) IRCompilerSetMinimumDeploymentTarget(compiler_, IROperatingSystem_macOS, kDeploymentTarget);
+    explicit MscTranslator(std::string cache_dir) : cache_dir_(std::move(cache_dir)), identity_(ConverterIdentity()) {
+        available_ = CompilerForThisThread() != nullptr;
         if (!cache_dir_.empty()) {
             ::mkdir(cache_dir_.c_str(), 0755);   // parent (…/MackyGames/<Game>) is the caller's
             cache_dir_ += "/dxil";
@@ -151,63 +221,91 @@ public:
         }
     }
     ~MscTranslator() override {
+        // Thread compilers may still name a root signature as their global one; it is always
+        // replaced before the next compile, so only the objects are released here.
         for (auto& kv : root_sigs_) IRRootSignatureDestroy(kv.second);
-        if (compiler_) IRCompilerDestroy(compiler_);
     }
 
     const char* Name() const override { return "metal-shader-converter"; }
-    bool Available() const override { return compiler_ != nullptr; }
+    bool Available() const override { return available_; }
     // The converter's feature matrix lists SM 6.0 .. 6.6 (with partial features); D3D_SHADER_MODEL_6_6.
     uint32_t HighestShaderModel() const override { return 0x66; }
+    std::string Identity() const override { return identity_; }
 
     DxilTranslation Translate(const uint8_t* dxil, size_t size, ShaderStage stage,
                               const RootSignatureDesc* rs) override {
         DxilTranslation t;
-        if (!compiler_) { t.error = "IRCompilerCreate failed"; return t; }
+        t.dxil_hash = DxilContentHash(dxil, size);
+        IRCompiler* compiler = CompilerForThisThread();
+        if (!compiler) {
+            t.error = t.reason = "IRCompilerCreate failed";
+            return t;
+        }
         std::vector<uint8_t> rs_blob;
         std::string err;
-        if (rs && !SerializeRootSignature(*rs, rs_blob, err)) { t.error = "root signature: " + err; return t; }
+        if (rs && !SerializeRootSignature(*rs, rs_blob, err)) {
+            t.error = "root signature: " + err;
+            t.reason = "root signature: serialize";
+            return t;
+        }
         uint64_t key = Fnv(0xcbf29ce484222325ull, dxil, size);
         const auto st = static_cast<uint8_t>(stage);
         key = Fnv(key, &st, 1);
         key = Fnv(key, rs_blob.data(), rs_blob.size());
         key = Fnv(key, &kCacheFormat, sizeof(kCacheFormat));
+        key = Fnv(key, &kCompatibilityFlags, sizeof(kCompatibilityFlags));
         const int ver[3] = {IR_VERSION_MAJOR, IR_VERSION_MINOR, IR_VERSION_PATCH};
         key = Fnv(key, ver, sizeof(ver));
         key = Fnv(key, kDeploymentTarget, std::strlen(kDeploymentTarget));
+        key = Fnv(key, identity_.data(), identity_.size());
         t.hash = key;
-        if (auto it = memory_.find(key); it != memory_.end()) return it->second;
-        if (LoadDisk(key, t)) { memory_[key] = t; ++disk_hits_; return t; }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (auto it = memory_.find(key); it != memory_.end()) return it->second;
+        }
+        if (LoadDisk(key, t)) {
+            std::lock_guard<std::mutex> lock(mu_);
+            memory_[key] = t;
+            ++disk_hits_;
+            return t;
+        }
 
         IRRootSignature* root = nullptr;
         if (rs) {
             const uint64_t rk = Fnv(0xcbf29ce484222325ull, rs_blob.data(), rs_blob.size());
+            std::lock_guard<std::mutex> lock(mu_);
             auto it = root_sigs_.find(rk);
             if (it == root_sigs_.end()) {
                 IrRootSignatureBuilder b(*rs);
                 IRError* e = nullptr;
                 root = IRRootSignatureCreateFromDescriptor(&b.Get(), &e);
                 if (!root) {
-                    t.error = "IRRootSignatureCreateFromDescriptor: " + Describe(e);
+                    std::string why;
+                    t.error = "IRRootSignatureCreateFromDescriptor: " + Describe(e, false, &why);
+                    t.reason = "root signature: " + why;
                     Log(stage, size, t.error);
                     return t;
                 }
-                root_sigs_.emplace(rk, root);
+                root_sigs_.emplace(rk, root);   // lives as long as the translator (shared by threads)
             } else {
                 root = it->second;
             }
         }
         // As vkd3d-proton (knowledge/directx/vkd3d-proton-d3d12.md): the PSO's root signature wins and
         // an RTS0 embedded in the DXIL is only used when the PSO brings none.
-        IRCompilerSetGlobalRootSignature(compiler_, root);
-        IRCompilerIgnoreRootSignature(compiler_, root != nullptr);
+        IRCompilerSetGlobalRootSignature(compiler, root);
+        IRCompilerIgnoreRootSignature(compiler, root != nullptr);
 
+        // prep-hook: crash memory + negative cache + 60 s cap (macky::prep) wrap this compile.
+        // Key: t.hash (already folds DXIL, stage, root signature and Identity()).
         IRObject* in = IRObjectCreateFromDXIL(dxil, size, IRBytecodeOwnershipNone);
         IRError* e = nullptr;
-        IRObject* out = in ? IRCompilerAllocCompileAndLink(compiler_, nullptr, in, &e) : nullptr;
+        IRObject* out = in ? IRCompilerAllocCompileAndLink(compiler, nullptr, in, &e) : nullptr;
         if (in) IRObjectDestroy(in);
         if (!out) {
-            t.error = "IRCompilerAllocCompileAndLink: " + Describe(e);
+            std::string why;
+            t.error = "IRCompilerAllocCompileAndLink: " + Describe(e, true, &why);
+            t.reason = why;
             Log(stage, size, t.error);
             return t;
         }
@@ -218,73 +316,116 @@ public:
             t.metallib.resize(IRMetalLibGetBytecodeSize(lib));
             IRMetalLibGetBytecode(lib, t.metallib.data());
         }
-        if (IRObjectGetReflection(out, irs, refl))
+        if (IRObjectGetReflection(out, irs, refl)) {
             if (const char* n = IRShaderReflectionGetEntryPointFunctionName(refl)) t.entry = n;
+            if (stage == ShaderStage::Vertex) {
+                IRVersionedVSInfo vs{};
+                if (IRShaderReflectionCopyVertexInfo(refl, IRReflectionVersion_1_0, &vs)) {
+                    for (size_t i = 0; i < vs.info_1_0.num_vertex_inputs; ++i) {
+                        const IRVertexInputInfo_1_0& v = vs.info_1_0.vertex_inputs[i];
+                        t.vertex_inputs.push_back({v.name ? v.name : "", v.attributeIndex});
+                    }
+                    IRShaderReflectionReleaseVertexInfo(&vs);
+                }
+            }
+        }
         IRShaderReflectionDestroy(refl);
         IRMetalLibBinaryDestroy(lib);
         IRObjectDestroy(out);
         if (t.metallib.empty() || t.entry.empty()) {
             t.metallib.clear();
+            t.vertex_inputs.clear();
             t.error = std::string("no metallib/entry point for the ") + ShaderStageName(stage) +
                       " stage (shader of another stage?)";
+            t.reason = "stage mismatch";
             Log(stage, size, t.error);
             return t;
         }
         t.ok = true;
         SaveDisk(key, t);
+        std::lock_guard<std::mutex> lock(mu_);
         memory_[key] = t;
         return t;
     }
 
 private:
     void Log(ShaderStage stage, size_t size, const std::string& why) {
-        if (logged_ < 16) {
-            ++logged_;
+        if (logged_.fetch_add(1) < 16)
             std::fprintf(stderr, "[dxil] %s shader (%zu bytes) sin traducir: %s\n", ShaderStageName(stage), size,
                          why.c_str());
-        }
     }
     std::string PathFor(uint64_t key) const {
         char name[32];
         std::snprintf(name, sizeof(name), "/%016llx.mkdx", static_cast<unsigned long long>(key));
         return cache_dir_ + name;
     }
-    // File: magic, format, u32 entry length, entry, metallib bytes. Only metadata the converter
-    // produced from the user's own copy; it lives in Application Support, never in the repo.
+    // File: magic, format, u32 entry length, u32 vertex input count, entry, inputs (u32 attribute,
+    // u32 name length, name), metallib bytes. Only what the converter produced from the user's own
+    // copy; it lives in Application Support, never in the repo.
     bool LoadDisk(uint64_t key, DxilTranslation& t) const {
         if (cache_dir_.empty()) return false;
         std::ifstream f(PathFor(key), std::ios::binary);
         if (!f) return false;
         std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), {});
-        uint32_t h[3];
+        uint32_t h[4];
         if (b.size() < sizeof(h)) return false;
         std::memcpy(h, b.data(), sizeof(h));
-        if (h[0] != kCacheMagic || h[1] != kCacheFormat || b.size() < sizeof(h) + h[2] + 1) return false;
-        t.entry.assign(reinterpret_cast<const char*>(b.data() + sizeof(h)), h[2]);
-        t.metallib.assign(b.begin() + static_cast<long>(sizeof(h) + h[2]), b.end());
+        if (h[0] != kCacheMagic || h[1] != kCacheFormat || h[3] > 64) return false;
+        size_t at = sizeof(h);
+        if (b.size() < at + h[2]) return false;
+        std::string entry(reinterpret_cast<const char*>(b.data() + at), h[2]);
+        at += h[2];
+        std::vector<DxilVertexInput> inputs;
+        for (uint32_t i = 0; i < h[3]; ++i) {
+            uint32_t v[2];
+            if (b.size() < at + sizeof(v)) return false;
+            std::memcpy(v, b.data() + at, sizeof(v));
+            at += sizeof(v);
+            if (v[1] > 256 || b.size() < at + v[1]) return false;
+            inputs.push_back({std::string(reinterpret_cast<const char*>(b.data() + at), v[1]), v[0]});
+            at += v[1];
+        }
+        if (b.size() <= at) return false;
+        t.entry = std::move(entry);
+        t.vertex_inputs = std::move(inputs);
+        t.metallib.assign(b.begin() + static_cast<long>(at), b.end());
         t.ok = true;
         return true;
     }
-    // Atomic: write <file>.tmp, fsync, rename.
+    // Atomic: write <file>.tmp.<thread>, fsync, rename (two threads may save the same key).
     void SaveDisk(uint64_t key, const DxilTranslation& t) const {
         if (cache_dir_.empty()) return;
-        const std::string path = PathFor(key), tmp = path + ".tmp";
+        std::string blob;
+        const uint32_t h[4] = {kCacheMagic, kCacheFormat, static_cast<uint32_t>(t.entry.size()),
+                               static_cast<uint32_t>(t.vertex_inputs.size())};
+        blob.append(reinterpret_cast<const char*>(h), sizeof(h));
+        blob += t.entry;
+        for (const DxilVertexInput& v : t.vertex_inputs) {
+            const uint32_t x[2] = {v.attribute, static_cast<uint32_t>(v.name.size())};
+            blob.append(reinterpret_cast<const char*>(x), sizeof(x));
+            blob += v.name;
+        }
+        blob.append(reinterpret_cast<const char*>(t.metallib.data()), t.metallib.size());
+        const std::string path = PathFor(key);
+        char suffix[40];
+        std::snprintf(suffix, sizeof(suffix), ".tmp.%llx",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&blob)));
+        const std::string tmp = path + suffix;
         const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) return;
-        const uint32_t h[3] = {kCacheMagic, kCacheFormat, static_cast<uint32_t>(t.entry.size())};
-        bool ok = ::write(fd, h, sizeof(h)) == static_cast<ssize_t>(sizeof(h)) &&
-                  ::write(fd, t.entry.data(), t.entry.size()) == static_cast<ssize_t>(t.entry.size()) &&
-                  ::write(fd, t.metallib.data(), t.metallib.size()) == static_cast<ssize_t>(t.metallib.size());
+        bool ok = ::write(fd, blob.data(), blob.size()) == static_cast<ssize_t>(blob.size());
         ok = ok && ::fsync(fd) == 0;
         ::close(fd);
         if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
     }
 
-    IRCompiler* compiler_ = nullptr;
     std::string cache_dir_;
+    const std::string identity_;
+    bool available_ = false;
+    std::mutex mu_;   // root_sigs_, memory_, disk_hits_
     std::unordered_map<uint64_t, IRRootSignature*> root_sigs_;
     std::unordered_map<uint64_t, DxilTranslation> memory_;
-    int logged_ = 0;
+    std::atomic<int> logged_{0};
     int disk_hits_ = 0;
 };
 

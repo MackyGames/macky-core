@@ -166,7 +166,7 @@ constexpr int GetParent = 6, EnumAdapters1 = 12, CreateSwapChainForHwnd = 15, Ge
 constexpr int AdapterGetDesc1 = 10;
 // ID3D12Device
 constexpr int GetNodeCount = 7, CreateCommandQueue = 8, CreateCommandAllocator = 9, CreateGraphicsPipelineState = 10,
-              CreateCommandList = 12, CheckFeatureSupport = 13, CreateDescriptorHeap = 14,
+              CreateComputePipelineState = 11, CreateCommandList = 12, CheckFeatureSupport = 13, CreateDescriptorHeap = 14,
               GetDescriptorHandleIncrementSize = 15, CreateRootSignature = 16, CreateRenderTargetView = 20,
               CreateDepthStencilView = 21, CreateCommittedResource = 27, CreateHeap = 28, CreateFence = 36,
               GetAdapterLuid = 43;
@@ -176,7 +176,7 @@ constexpr int GetCompletedValue = 8, SetEventOnCompletion = 9;
 constexpr int GetCPUDescriptorHandleForHeapStart = 9;
 constexpr int Map = 8, ResourceGetDesc = 10, GetGPUVirtualAddress = 11;
 // ID3D12GraphicsCommandList
-constexpr int GetType = 8, Close = 9, Reset = 10, CopyBufferRegion = 15, ResourceBarrier = 26,
+constexpr int GetType = 8, Close = 9, Reset = 10, DrawInstanced = 12, Dispatch = 14, CopyBufferRegion = 15, ResourceBarrier = 26,
               OMSetRenderTargets = 46, ClearDepthStencilView = 47, ClearRenderTargetView = 48;
 // IDXGISwapChain3
 constexpr int Present = 8, GetBuffer = 9, ResizeBuffers = 13, GetDesc1 = 18, GetCurrentBackBufferIndex = 36;
@@ -533,7 +533,8 @@ void TestBridge() {
     uint8_t junk[64] = {'D', 'X', 'B', 'C'};
     assert(g.Hr(dev, slot::CreateRootSignature, {0, g.Put(junk, 64), 64, g.Put(IID_ID3D12RootSignature), out}) == E_INVALIDARG);
 
-    // ---- pipeline state: DXIL translation is the explicit pending point without a translator ----
+    // ---- pipeline state: a shader the converter rejects does not fail the PSO (VIvid behaviour):
+    // S_OK with an unusable PSO; its draws and dispatches are dropped and counted ----
     uint8_t pso[656] = {};
     std::memcpy(pso, &root_sig, 8);
     const uint64_t fake_dxil = g.Put(junk, 64), fake_len = 64;
@@ -541,13 +542,28 @@ void TestBridge() {
     std::memcpy(pso + 16, &fake_len, 8);
     const uint64_t pso_out = g.Alloc(8);
     const uint32_t pso_hr = g.Hr(dev, slot::CreateGraphicsPipelineState, {g.Put(pso, sizeof(pso)), g.Put(IID_ID3D12PipelineState), pso_out});
-    assert(pso_hr == E_NOTIMPL && g.R64(pso_out) == 0);
+    assert(pso_hr == S_OK && g.R64(pso_out) != 0);
+    const uint64_t bad_pso = g.R64(pso_out);
     bool pso_pending = false;
-    for (const auto& kv : br.PendingCalls()) pso_pending |= kv.first.find("CreateGraphicsPipelineState") != std::string::npos;
+    for (const auto& kv : br.PendingCalls())
+        pso_pending |= kv.first.find("CreateGraphicsPipelineState creado sin poder dibujar") != std::string::npos;
     assert(pso_pending);
+    // Drawing and dispatching with it is dropped (counted by the frontend), never a crash.
+    assert(g.Hr(list, slot::Reset, {alloc, bad_pso}) == S_OK);
+    g.Com(list, slot::DrawInstanced, {3, 1, 0, 0});
+    g.Com(list, slot::Dispatch, {1, 1, 1});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    // Compute PSOs are created too (no compute in the gpu core yet: unusable).
+    uint8_t cso[56] = {};
+    std::memcpy(cso, &root_sig, 8);
+    std::memcpy(cso + 8, &fake_dxil, 8);
+    std::memcpy(cso + 16, &fake_len, 8);
+    assert(g.Hr(dev, slot::CreateComputePipelineState, {g.Put(cso, sizeof(cso)), g.Put(IID_ID3D12PipelineState), pso_out}) == S_OK);
+    const uint64_t bad_cso = g.R64(pso_out);
+    assert(bad_cso != 0);
 
     // ---- teardown: every reference released, every object gone ----
-    for (uint64_t o : {blob, blob11, root_sig, sc, tex, depth, rtv_heap, dsv_heap, upload, readback, fence, list, alloc,
+    for (uint64_t o : {bad_cso, bad_pso, blob, blob11, root_sig, sc, tex, depth, rtv_heap, dsv_heap, upload, readback, fence, list, alloc,
                        queue, cq, xq, adapter, factory})
         assert(g.Release(o) == 0);
     assert(br.RefCount(dev) == 1);

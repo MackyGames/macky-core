@@ -1,5 +1,6 @@
 #include "macky/d3d12/dxil_translator.hpp"
 
+#include <atomic>
 #include <cstdio>
 
 namespace macky::d3d12 {
@@ -18,6 +19,13 @@ const char* ShaderStageName(ShaderStage stage) {
     return "?";
 }
 
+uint64_t DxilContentHash(const void* data, size_t size) {
+    const auto* b = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < size; ++i) { h ^= b[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
 namespace {
 
 class UnavailableDxilTranslator final : public DxilTranslator {
@@ -29,8 +37,8 @@ public:
     DxilTranslation Translate(const uint8_t*, size_t size, ShaderStage stage, const RootSignatureDesc*) override {
         DxilTranslation t;
         t.error = "DXIL -> Metal translator not available in this build (Metal Shader Converter not linked)";
-        if (logged_ < 8) {
-            ++logged_;
+        t.reason = "translator unavailable";
+        if (logged_.fetch_add(1) < 8) {
             std::fprintf(stderr, "[dxil] pendiente: %s shader (%zu bytes) sin traducir: %s\n", ShaderStageName(stage),
                          size, t.error.c_str());
         }
@@ -38,7 +46,7 @@ public:
     }
 
 private:
-    int logged_ = 0;
+    std::atomic<int> logged_{0};
 };
 
 } // namespace

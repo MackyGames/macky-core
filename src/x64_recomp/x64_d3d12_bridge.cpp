@@ -10,13 +10,16 @@
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 
 #include "macky/d3d12/d3d12_device.hpp"
+#include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/dxgi/dxgi_device.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
 #include <utility>
@@ -194,7 +197,8 @@ struct Obj {
     std::vector<uint8_t> root_sig_blob;
     std::unique_ptr<D3D12PipelineState> pso;
     std::unique_ptr<D3D12Resource> res;
-    uint64_t shadow = 0;     // guest mirror of an UPLOAD / READBACK buffer (see Map)
+    uint64_t shadow = 0;     // guest address Map returns for an UPLOAD / READBACK buffer (see Map)
+    uint64_t guest_block = 0;   // zero-copy: the guest heap block whose page-aligned part backs the MTLBuffer
     uint64_t back_buffer_of = 0;
     uint32_t back_buffer_index = 0;
     // Blob
@@ -210,6 +214,21 @@ class Bridge final : public X64D3d12Bridge {
 public:
     Bridge(X64HybridExecutor& ex, const X64D3d12BridgeConfig& cfg) : ex_(ex), cfg_(cfg) {
         translator_ = cfg.translator ? cfg.translator : std::shared_ptr<DxilTranslator>(CreateDefaultDxilTranslator(cfg.shader_cache_dir));
+        // MACKY_D3D12_STRICT_PSO=1: a PSO the slice cannot draw with fails creation (E_NOTIMPL) as
+        // before, instead of succeeding and dropping its draws (debugging only).
+        const char* strict = std::getenv("MACKY_D3D12_STRICT_PSO");
+        strict_pso_ = strict && strict[0] == '1';
+        if (!cfg.shader_cache_dir.empty()) {
+            sources_ = DxilSourceStore(cfg.shader_cache_dir + "/dxil_src");
+            pso_list_.Open(cfg.shader_cache_dir + "/pso_user_d3d12.tsv");
+        }
+    }
+    ~Bridge() override {
+        // Objects still alive at exit: write this session's pipelines and say what was pending.
+        if (Obj* d = Find(live_device_)) {
+            if (d->dev) d->dev->Gpu().Compiler().FlushArchiveStore();
+        }
+        PendingSummary(true);
     }
 
     const std::map<std::string, uint64_t>& PendingCalls() const override { return pending_; }
@@ -236,7 +255,37 @@ private:
         if (pending_[what]++ == 0)
             std::fprintf(stderr, "[x64 d3d12] pendiente: %s -> 0x%08llx\n", what.c_str(),
                          static_cast<unsigned long long>(hr));
+        ++pending_total_;
         return hr;
+    }
+    // One line with the totals of PendingCalls(): every minute while new calls arrive, and at exit.
+    void PendingSummary(bool final) {
+        if (pending_total_ == 0 || (!final && pending_total_ == pending_at_summary_)) return;
+        std::string top;
+        std::vector<std::pair<uint64_t, std::string>> v;
+        for (const auto& kv : pending_) v.emplace_back(kv.second, kv.first);
+        std::sort(v.rbegin(), v.rend());
+        for (size_t i = 0; i < v.size() && i < 5; ++i)
+            top += (i ? "; " : "") + v[i].second + " x " + std::to_string(v[i].first);
+        std::fprintf(stderr, "[x64 d3d12] %s: %llu calls to %zu pending entries (top: %s)\n",
+                     final ? "pendientes al salir" : "pendientes", static_cast<unsigned long long>(pending_total_),
+                     pending_.size(), top.c_str());
+        pending_at_summary_ = pending_total_;
+    }
+    // Called at every Present: periodic summaries and archive segments (the guest is single-
+    // threaded and the prepare step has finished, so no compile overlaps the flush).
+    void OnPresent() {
+        FreeRetiredGuestBlocks();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_flush_ >= std::chrono::seconds(30)) {
+            last_flush_ = now;
+            if (Obj* d = Find(live_device_))
+                if (d->dev) d->dev->Gpu().Compiler().FlushArchiveStore();
+        }
+        if (now - last_pending_summary_ >= std::chrono::seconds(60)) {
+            last_pending_summary_ = now;
+            PendingSummary(false);
+        }
     }
 
     // ---- objects ------------------------------------------------------------------------------
@@ -356,10 +405,18 @@ private:
     uint64_t CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd, const dxgi::DXGI_SWAP_CHAIN_DESC1& d,
                              uint64_t pp);
     uint64_t CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid, uint64_t ppv, bool compute);
+    D3D12PsoState ReadGraphicsState(uint64_t desc);
     D3D12Resource* HostResource(uint64_t va) {
         Obj* o = Get(va, Kind::Resource);
         return o ? o->res.get() : nullptr;
     }
+    // Zero-copy blocks whose MTLBuffer is gone once the GPU passes `t`.
+    struct GuestFree {
+        uint64_t va;
+        gpu::GpuTimeline t;
+    };
+    std::vector<GuestFree> deferred_guest_free_;
+    void FreeRetiredGuestBlocks();
     void FlushUploads();      // guest shadows -> Metal buffers (before a submission)
     void RefreshReadbacks();  // Metal buffers -> guest shadows (after GPU completion)
     bool FireFenceEvents();   // SetEventOnCompletion events whose value was reached
@@ -373,6 +430,12 @@ private:
     X64HybridExecutor& ex_;
     X64D3d12BridgeConfig cfg_;
     std::shared_ptr<DxilTranslator> translator_;
+    bool strict_pso_ = false;
+    D3D12PsoList pso_list_;          // <cache>/pso_user_d3d12.tsv (empty path: in memory only)
+    DxilSourceStore sources_;        // <cache>/dxil_src
+    uint64_t pending_total_ = 0, pending_at_summary_ = 0;
+    std::chrono::steady_clock::time_point last_flush_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
     std::unordered_map<uint64_t, std::unique_ptr<Obj>> objs_;
     std::map<std::string, uint64_t> pending_;
     std::array<uint64_t, 13> vtbl_{};
@@ -427,7 +490,15 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
     if (guest_alive) {
         for (auto& kv : o->priv)
             if (kv.second.iface) GuestAddRefRelease(kv.second.iface, 2);
-        if (o->shadow) ex_.HeapFree(o->shadow);
+        if (o->guest_block) {
+            // The MTLBuffer over this block is released after the next Submit completes: the block
+            // stays allocated until the GPU is past it.
+            Obj* dev = Find(o->device);
+            const gpu::GpuTimeline t = dev && dev->dev ? dev->dev->Gpu().SubmittedValue() : 0;
+            deferred_guest_free_.push_back({o->guest_block, t});
+        } else if (o->shadow) {
+            ex_.HeapFree(o->shadow);
+        }
         if (o->data) ex_.HeapFree(o->data);
         W64(o->va, 0);   // a stale pointer now faults on its vtable instead of reaching a dead object
         ex_.HeapFree(o->va);
@@ -871,12 +942,14 @@ Impl Bridge::SwapChainImpl() {
     m["Present"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
+        OnPresent();
         return static_cast<uint32_t>(s->swap->Present(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2))));
     };
     m["Present1"] = [this](X64HybridExecutor& e) -> uint64_t {   // (SyncInterval, Flags, pPresentParameters)
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
         if (e.Arg(3) && R32(e.Arg(3)) != 0) Pending("IDXGISwapChain1::Present1 dirty rects (full present)", kOk);
+        OnPresent();
         return static_cast<uint32_t>(s->swap->Present(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2))));
     };
     // GetBuffer(Buffer, riid, ppSurface): the same ID3D12Resource object while the game holds it.
@@ -1098,11 +1171,39 @@ Impl Bridge::DeviceImpl() {
             cv.Stencil = st;
             pcv = &cv;
         }
-        auto r = d->dev->CreateCommittedResource(hp, static_cast<uint32_t>(e.Arg(2)), rd, static_cast<uint32_t>(e.Arg(4)), pcv);
+        // UPLOAD / READBACK buffers live in the guest heap itself when the host pointer of a
+        // page-aligned guest address is page-aligned too (the heap's chunks are): the MTLBuffer is
+        // created over that memory (newBufferWithBytesNoCopy) and Map hands out the guest address,
+        // so nothing is copied before submissions or after waits (VIvid wraps title pools the same
+        // way, metal.rs L825-848). Otherwise the mirror path below is kept.
+        uint64_t block = 0, aligned = 0;
+        std::unique_ptr<D3D12Resource> r;
+        const bool cpu_buffer = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK);
+        if (cpu_buffer && rd.Width > 0 && rd.Width < (1ull << 32)) {
+            const uint64_t page = gpu::GpuDevice::HostPageSize();
+            const uint64_t bytes = (rd.Width + page - 1) / page * page;
+            block = ex_.HeapAlloc(bytes + page, true);
+            aligned = block ? (block + page - 1) / page * page : 0;
+            uint8_t* host = aligned ? ex_.Memory().Translate(aligned, bytes) : nullptr;
+            if (host && reinterpret_cast<uintptr_t>(host) % page == 0)
+                r = d->dev->CreateCommittedBufferOnHostMemory(hp, rd, static_cast<uint32_t>(e.Arg(4)), host, bytes);
+            if (!r && block) {
+                ex_.HeapFree(block);
+                block = aligned = 0;
+                Pending("ID3D12Device::CreateCommittedResource sin cero copias (espejo en el heap del invitado)", 0);
+            }
+        }
+        if (!r) r = d->dev->CreateCommittedResource(hp, static_cast<uint32_t>(e.Arg(2)), rd, static_cast<uint32_t>(e.Arg(4)), pcv);
         if (!r) return kInvalidArg;
         Obj* o = New(Kind::Resource, d->va);
-        if (!o) return kOutOfMemory;
+        if (!o) {
+            if (block) ex_.HeapFree(block);
+            return kOutOfMemory;
+        }
         o->res = std::move(r);
+        o->guest_block = block;
+        o->shadow = aligned;
         return Out(o, e.Arg(6), e.Arg(7));
     };
     // CreateRenderTargetView(pResource, pDesc, DestDescriptor)
@@ -1301,13 +1402,100 @@ static bool ReadBytecode(X64HybridExecutor& e, uint64_t va, std::vector<uint8_t>
     return e.ReadMem(p, out.data(), n);
 }
 
+// D3D12_GRAPHICS_PIPELINE_STATE_DESC (x64, 656 bytes) -> normalized D3D12PsoState.
+// StreamOutput @88, BlendState @120 (AlphaToCoverage, IndependentBlend, 8 x 40-byte RT descs),
+// SampleMask @448, RasterizerState @452 (11 dwords), DepthStencilState @496 (52 bytes),
+// InputLayout @552 (pointer, count), IBStripCutValue @568, PrimitiveTopologyType @572,
+// NumRenderTargets @576, RTVFormats @580, DSVFormat @612, SampleDesc @616.
+D3D12PsoState Bridge::ReadGraphicsState(uint64_t desc) {
+    D3D12PsoState st;
+    st.alpha_to_coverage = R32(desc + 120);
+    st.independent_blend = R32(desc + 124);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint64_t b = desc + 128 + 40ull * i;
+        D3D12PsoBlend& x = st.blend[i];
+        x.enable = R32(b);
+        x.logic_enable = R32(b + 4);
+        x.src = R32(b + 8);
+        x.dst = R32(b + 12);
+        x.op = R32(b + 16);
+        x.src_alpha = R32(b + 20);
+        x.dst_alpha = R32(b + 24);
+        x.op_alpha = R32(b + 28);
+        x.logic_op = R32(b + 32);
+        x.write_mask = R32(b + 36) & 0xFFu;
+    }
+    st.sample_mask = R32(desc + 448);
+    const uint64_t r = desc + 452;
+    st.fill_mode = R32(r);
+    st.cull_mode = R32(r + 4);
+    st.front_ccw = R32(r + 8);
+    st.depth_bias = R32(r + 12);
+    st.depth_bias_clamp = R32(r + 16);
+    st.slope_scaled_depth_bias = R32(r + 20);
+    st.depth_clip = R32(r + 24);
+    st.multisample = R32(r + 28);
+    st.antialiased_line = R32(r + 32);
+    st.forced_sample_count = R32(r + 36);
+    st.conservative = R32(r + 40);
+    const uint64_t ds = desc + 496;
+    st.depth_enable = R32(ds);
+    st.depth_write_mask = R32(ds + 4);
+    st.depth_func = R32(ds + 8);
+    st.stencil_enable = R32(ds + 12);
+    const uint32_t masks = R32(ds + 16);
+    st.stencil_read_mask = masks & 0xFFu;
+    st.stencil_write_mask = (masks >> 8) & 0xFFu;
+    for (int k = 0; k < 4; ++k) {
+        st.front_face[k] = R32(ds + 20 + 4 * k);
+        st.back_face[k] = R32(ds + 36 + 4 * k);
+    }
+    const uint64_t elems = R64(desc + 552);
+    const uint32_t count = R32(desc + 560);
+    st.num_elements = std::min<uint32_t>(count, kPsoMaxInputElements);
+    if (count > kPsoMaxInputElements) Pending("CreateGraphicsPipelineState con más de 16 input elements", 0);
+    uint32_t slot_offset[32] = {};
+    for (uint32_t i = 0; elems && i < st.num_elements; ++i) {
+        const uint64_t e = elems + 32ull * i;   // D3D12_INPUT_ELEMENT_DESC (x64): 32 bytes
+        char name[64] = {};
+        const uint64_t name_va = R64(e);
+        for (size_t c = 0; name_va && c + 1 < sizeof(name); ++c) {
+            uint8_t ch = 0;
+            if (!ex_.ReadMem(name_va + c, &ch, 1) || ch == 0) break;
+            name[c] = static_cast<char>(ch);
+        }
+        D3D12PsoElement& x = st.elements[i];
+        x.semantic_hash = SemanticHash(name);
+        x.semantic_index = R32(e + 8);
+        x.format = R32(e + 12);
+        x.slot = R32(e + 16) & 31u;
+        const uint32_t off = R32(e + 20);
+        x.offset = off == D3D12_APPEND_ALIGNED_ELEMENT ? slot_offset[x.slot] : off;
+        slot_offset[x.slot] = x.offset + dxgi::VertexFormatSize(static_cast<DXGI_FORMAT>(x.format));
+        x.per_instance = R32(e + 24);
+        x.step_rate = R32(e + 28);
+    }
+    st.ib_strip_cut = R32(desc + 568);
+    st.topology_type = R32(desc + 572);
+    st.num_render_targets = R32(desc + 576);
+    for (uint32_t i = 0; i < 8; ++i) st.rtv_formats[i] = R32(desc + 580 + 4ull * i);
+    st.dsv_format = R32(desc + 612);
+    st.sample_count = R32(desc + 616);
+    st.sample_quality = R32(desc + 620);
+    NormalizePsoState(&st);
+    return st;
+}
+
+// A shader the converter rejects does not fail the PSO (VIvid, glue.rs L3683-3689: most D3D12
+// engines treat a failed PSO as fatal, while a missing draw is visible and counted). The PSO is
+// created unusable with the reason; its draws and dispatches are dropped and counted per reason
+// by the D3D12 frontend. MACKY_D3D12_STRICT_PSO=1 keeps the old E_NOTIMPL for debugging.
 uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid, uint64_t ppv, bool compute) {
-    (void)riid;
     if (ppv) W64(ppv, 0);
     Obj* d = Get(self, Kind::Device);
     if (!d || !desc) return kInvalidArg;
-    // D3D12_GRAPHICS_PIPELINE_STATE_DESC (656 bytes): pRootSignature @0, VS @8, PS @24, DS @40,
-    // HS @56, GS @72. D3D12_COMPUTE_PIPELINE_STATE_DESC: pRootSignature @0, CS @8.
+    // D3D12_GRAPHICS_PIPELINE_STATE_DESC: pRootSignature @0, VS @8, PS @24, DS @40, HS @56, GS @72.
+    // D3D12_COMPUTE_PIPELINE_STATE_DESC: pRootSignature @0, CS @8.
     Obj* rs = Get(R64(desc), Kind::RootSig);
     struct StageAt {
         ShaderStage stage;
@@ -1318,29 +1506,77 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
     else stages = {{ShaderStage::Vertex, 8}, {ShaderStage::Pixel, 24}, {ShaderStage::Domain, 40},
                    {ShaderStage::Hull, 56}, {ShaderStage::Geometry, 72}};
     const char* method = compute ? "ID3D12Device::CreateComputePipelineState" : "ID3D12Device::CreateGraphicsPipelineState";
+
+    D3D12PsoKey key;
+    if (compute) key.state.compute = 1;
+    else key.state = ReadGraphicsState(desc);
+    if (rs && !rs->root_sig_blob.empty()) {
+        key.root_signature = DxilContentHash(rs->root_sig_blob.data(), rs->root_sig_blob.size());
+        sources_.PutRootSignature(key.root_signature, rs->root_sig_blob);
+    }
     std::vector<uint8_t> code;
+    DxilTranslation t[5];
     size_t translated = 0;
-    for (const StageAt& s : stages) {
-        if (!ReadBytecode(ex_, desc + s.off, code)) continue;
-        const DxilTranslation t = translator_->Translate(code.data(), code.size(), s.stage, rs ? &rs->root_sig : nullptr);
-        if (!t.ok)
-            return Pending(std::string(method) + " (traducción DXIL: " + translator_->Name() + ")", kNotImpl);
+    std::string reason;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        if (!ReadBytecode(ex_, desc + stages[i].off, code)) continue;
+        key.shaders[i] = DxilContentHash(code.data(), code.size());
+        sources_.PutShader(key.shaders[i], code.data(), code.size());
+        t[i] = translator_->Translate(code.data(), code.size(), stages[i].stage, rs ? &rs->root_sig : nullptr);
+        if (!t[i].ok && reason.empty())
+            reason = std::string(ShaderStageName(stages[i].stage)) + " shader rejected: " +
+                     (t[i].reason.empty() ? t[i].error : t[i].reason);
         ++translated;
     }
     if (!translated) return kInvalidArg;
-    // The native slice builds pipelines from MSL only; a pipeline from translated metallibs with
-    // the root signature's argument-buffer layout is the next step of the gpu core.
-    return Pending(std::string(method) + " (pipeline desde metallib sin implementar en gpu core)", kNotImpl);
+    pso_list_.Add(key);   // recorded even when rejected: a later converter may accept it
+
+    const auto type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(key.state.topology_type);
+    std::unique_ptr<D3D12PipelineState> pso;
+    if (!reason.empty()) {
+        pso = d->dev->CreateUnusablePipelineState(compute, type, reason);
+    } else if (compute) {
+        pso = d->dev->CreateUnusablePipelineState(true, type, kDropComputeNotImplemented);
+    } else {
+        D3D12MetallibPipelineDesc md;
+        md.vs = t[0].ok ? &t[0] : nullptr;
+        md.ps = t[1].ok ? &t[1] : nullptr;
+        md.other_stages = t[2].ok || t[3].ok || t[4].ok;
+        md.state = key.state;
+        pso = d->dev->CreatePipelineStateFromMetallib(md);
+    }
+    if (!pso->Usable()) {
+        if (strict_pso_) return Pending(std::string(method) + " (" + pso->UnusableReason() + ")", kNotImpl);
+        Pending(std::string(method) + " creado sin poder dibujar: " + pso->UnusableReason(), kOk);
+    }
+    Obj* o = New(Kind::Pso, d->va);
+    if (!o) return kOutOfMemory;
+    o->pso = std::move(pso);
+    return Out(o, riid, ppv);
 }
 
 // ================================================================================================
 // Queue / allocator / fence / heap / resource
 // ================================================================================================
 
+void Bridge::FreeRetiredGuestBlocks() {
+    if (deferred_guest_free_.empty()) return;
+    Obj* d = Find(live_device_);
+    const gpu::GpuTimeline done = d && d->dev ? d->dev->Gpu().CompletedValue() : ~gpu::GpuTimeline(0);
+    auto keep = std::remove_if(deferred_guest_free_.begin(), deferred_guest_free_.end(), [&](const GuestFree& g) {
+        if (g.t > done) return false;
+        ex_.HeapFree(g.va);
+        return true;
+    });
+    deferred_guest_free_.erase(keep, deferred_guest_free_.end());
+}
+
+// Mirror path only (zero-copy buffers have guest_block set and need no copies). A mirror cannot
+// know which bytes a persistently mapped buffer changed, so it still copies the whole buffer.
 void Bridge::FlushUploads() {
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
-        if (o->kind != Kind::Resource || !o->shadow || !o->res || o->res->HeapType() != D3D12_HEAP_TYPE_UPLOAD) continue;
+        if (o->kind != Kind::Resource || o->guest_block || !o->shadow || !o->res || o->res->HeapType() != D3D12_HEAP_TYPE_UPLOAD) continue;
         gpu::GpuBuffer* b = o->res->Buffer();
         if (b && b->cpu) ex_.ReadMem(o->shadow, b->cpu, b->size);
     }
@@ -1349,7 +1585,9 @@ void Bridge::FlushUploads() {
 void Bridge::RefreshReadbacks() {
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
-        if (o->kind != Kind::Resource || !o->shadow || !o->res || o->res->HeapType() != D3D12_HEAP_TYPE_READBACK) continue;
+        if (o->kind != Kind::Resource || o->guest_block || !o->shadow || !o->res ||
+            o->res->HeapType() != D3D12_HEAP_TYPE_READBACK)
+            continue;
         gpu::GpuBuffer* b = o->res->Buffer();
         if (b && b->cpu) ex_.WriteMem(o->shadow, b->cpu, b->size);
     }
@@ -1394,6 +1632,7 @@ Impl Bridge::QueueImpl() {
         }
         FlushUploads();
         q->queue->ExecuteCommandLists(static_cast<uint32_t>(lists.size()), lists.data());
+        FreeRetiredGuestBlocks();
         return 0;
     };
     m["Signal"] = [this](X64HybridExecutor& e) -> uint64_t {
@@ -1508,10 +1747,10 @@ Impl Bridge::ResourceImpl() {
     Impl m;
     BaseUnknown(m);
     BaseD3D12Object(m);
-    // Map(Subresource, pReadRange, ppData). The Metal buffer is not in the guest address space:
-    // the guest gets a mirror block in its own heap. UPLOAD mirrors are copied to the buffer before
-    // every ExecuteCommandLists; READBACK mirrors are refreshed after fence waits and on Map.
-    // Pending performance work: back the guest segment with the MTLBuffer itself (zero copies).
+    // Map(Subresource, pReadRange, ppData). Zero-copy buffers (CreateCommittedResource) return
+    // the guest address that backs the MTLBuffer: no copies at all. Otherwise the guest gets a
+    // mirror block in its own heap: UPLOAD mirrors are copied to the buffer before every
+    // ExecuteCommandLists, READBACK mirrors refreshed after fence waits and on Map.
     m["Map"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* o = Get(e.Arg(0), Kind::Resource);
         if (!o) return kInvalidArg;
@@ -1520,6 +1759,10 @@ Impl Bridge::ResourceImpl() {
         if (hr != dxgi::S_OK) {
             if (e.Arg(3)) W64(e.Arg(3), 0);
             return static_cast<uint32_t>(hr);
+        }
+        if (o->guest_block) {
+            if (e.Arg(3)) W64(e.Arg(3), o->shadow);
+            return kOk;
         }
         gpu::GpuBuffer* b = o->res->Buffer();
         if (!o->shadow) {
@@ -1535,7 +1778,7 @@ Impl Bridge::ResourceImpl() {
     m["Unmap"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* o = Get(e.Arg(0), Kind::Resource);
         if (!o) return 0;
-        if (o->shadow && o->res->HeapType() == D3D12_HEAP_TYPE_UPLOAD) {
+        if (!o->guest_block && o->shadow && o->res->HeapType() == D3D12_HEAP_TYPE_UPLOAD) {
             gpu::GpuBuffer* b = o->res->Buffer();
             if (b && b->cpu) ex_.ReadMem(o->shadow, b->cpu, b->size);
         }
@@ -1629,6 +1872,11 @@ Impl Bridge::ListImpl() {
             l->DrawIndexedInstanced(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)),
                                     static_cast<uint32_t>(e.Arg(3)), static_cast<int32_t>(e.Arg(4)),
                                     static_cast<uint32_t>(e.Arg(5)));
+        return 0;
+    };
+    m["Dispatch"] = [L](X64HybridExecutor& e) -> uint64_t {   // dropped and counted (no compute yet)
+        if (auto* l = L(e))
+            l->Dispatch(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
         return 0;
     };
     // CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes)
@@ -1830,6 +2078,14 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
     o->dev = std::move(dev);
     const uint64_t hr = Out(o, riid, ppv);
     if (hr == kOk) live_device_ = o->va;
+    // "Preparando el juego": every pipeline the game ever built is rebuilt before its first frame,
+    // in parallel, from the list + the local DXIL sources, into the indexed archive store.
+    if (hr == kOk && !cfg_.shader_cache_dir.empty()) {
+        gpu::GpuCompiler& comp = o->dev->Gpu().Compiler();
+        comp.OpenArchiveStore(cfg_.shader_cache_dir + "/pso_archive_d3d12", "d3d12 1 | " + translator_->Identity());
+        // prep-hook: crash memory of the previous prepare (macky::prep) decides what to skip here.
+        if (translator_->Available() && pso_list_.Size()) PrepareD3D12Pipelines(*o->dev, *translator_, pso_list_, sources_);
+    }
     return hr;
 }
 
