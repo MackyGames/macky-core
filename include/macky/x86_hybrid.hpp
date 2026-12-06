@@ -642,6 +642,26 @@ private:
     static constexpr uint32_t kTebSize = 0x4000u;
     static constexpr uint32_t kTebPageSize = 0x1000u; // the TEB proper; PEB and loader data follow
     static constexpr uint32_t kTebTlsSlots = 0xE10u;  // TEB.TlsSlots[64]
+    static constexpr uint32_t kTebFlsData = 0xFB4u;   // TEB.FlsData: this thread's array of kFlsSlots values (0 = none yet)
+    static constexpr uint32_t kFlsSlots = 128u;       // FLS_MAXIMUM_AVAILABLE
+    // FLS (FlsAlloc family): the slot table is process-wide, the values are per thread (FlsData).
+    struct FlsTable {
+        bool used[kFlsSlots] = {};
+        uint32_t callback[kFlsSlots] = {};            // PFLS_CALLBACK_FUNCTION, 0 = none
+    } fls_;
+    uint64_t tls_used_ = 0;                           // TlsAlloc bitmap (64 TEB.TlsSlots)
+    // ExitProcess from any thread ends the whole run: the sentinel then stops RunLoop whichever thread hit it.
+    bool process_exit_requested_ = false;
+    uint32_t process_exit_code_ = 0;
+    // TEB page bytes of thread `idx` (the live page for the running one); nullptr when it has none.
+    uint8_t* ThreadTebBytes(size_t idx);
+    // Writes `value` to slot `index` of every thread's FLS array / TEB TLS slots (alloc and free reset it).
+    void ClearFlsSlotInAllThreads(uint32_t index);
+    void ClearTlsSlotInAllThreads(uint32_t index);
+    // A thread that ends (ExitThread or return from its start routine) runs the FlsAlloc callbacks for its
+    // non-null values first. True when it started the first callback: the caller resumes the run loop and
+    // the thread reaches the sentinel again, with EAX kept, once the last one returned.
+    bool StartFlsThreadExitCallbacks(HybridCpuState& cpu);
     // The live TEB/PEB pages inside the flat space (fs: base); nullptr before LoadPe.
     uint8_t* TebHost() { return teb_committed_ ? memory_.data() + kTebBase : nullptr; }
     bool teb_committed_ = false;

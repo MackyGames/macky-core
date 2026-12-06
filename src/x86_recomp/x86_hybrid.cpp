@@ -9,6 +9,7 @@
 #include "x86_shims_winmm_mmio.hpp"
 #include "x86_shims_crt_printf.hpp"
 #include "x86_shims_dxdiag.hpp"
+#include "x86_shims_time.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
@@ -1167,6 +1168,7 @@ void X86HybridExecutor::RegisterBuiltinShims() {
     RegisterDirectXShims();
     RegisterSyncShims(*this);
     RegisterChangeNotificationShims(); // waitable, never-signaled handles: replaces the misc stubs above
+    RegisterTimeShims(*this); // last: real FILETIME/SYSTEMTIME, time zone, process and file times replace the older stubs
     // A CallGuest target returns here: restore the caller's stack, run the continuation and
     // make the interrupted import return (or chain the next guest call).
     guest_call_tramp_ = RegisterSyntheticTrampoline("__macky_guest_call_return", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -1503,6 +1505,7 @@ uint32_t X86HybridExecutor::SpawnThread(uint32_t start_va, uint32_t param, uint3
     put(0x24u, t.tid);                 // ClientId.UniqueThread
     put(0x34u, 0u);                    // LastErrorValue
     std::memset(t.teb_page.data() + kTebTlsSlots, 0, 64u * 4u);
+    put(kTebFlsData, 0u);              // FlsData: the thread's first FlsSetValue allocates its own array
     // Implicit TLS: a fresh copy of the template block behind a one-entry pointer array.
     // Slot 0 is the exe's; guest DLLs with implicit TLS (LoadGuestDll) have their own index after it.
     const uint32_t tls_slots = std::max<uint32_t>(4u, next_dll_tls_index_);
@@ -2778,9 +2781,9 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 res.steps_executed = step;
                 return res;
             }
-            if (current_thread_idx_ == 0) {
+            if (current_thread_idx_ == 0 || process_exit_requested_) { // main thread, or ExitProcess from any thread
                 res.halted_cleanly = true;
-                res.exit_eax = cpu.regs[0];
+                res.exit_eax = process_exit_requested_ ? process_exit_code_ : cpu.regs[0];
                 res.steps_executed = step;
                 res.decrypted_code_detected = text_modified_;
                 if (text_modified_) {
@@ -2788,6 +2791,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 }
                 return res;
             }
+            if (StartFlsThreadExitCallbacks(cpu)) continue; // FlsAlloc callbacks first (CRT frees its _tiddata here)
             threads_[current_thread_idx_].finished = true;
             threads_[current_thread_idx_].exit_code = cpu.regs[0]; // start routine's return value / ExitThread code
             if (TraceThreads()) std::fprintf(stderr, "[thread] exit tid=%u code=%u\n", threads_[current_thread_idx_].tid, cpu.regs[0]);

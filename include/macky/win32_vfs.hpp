@@ -218,6 +218,29 @@ bool QueryFileMapping(HANDLE mapping, FileMappingInfo* out);
 // closed); -1 for an anonymous mapping or a bad handle. The caller close()s it.
 int DupFileMappingFd(HANDLE mapping);
 
+// Handle-level queries over an open VFS file (the HANDLE behind a guest handle). All fail with
+// ERROR_INVALID_HANDLE for anything that is not an open disk file (mapping objects included).
+// GetFileTypeHost: FILE_TYPE_DISK (1) for a disk file, FILE_TYPE_UNKNOWN (0) otherwise (no last error).
+DWORD GetFileTypeHost(HANDLE file);
+// FlushFileBuffers: fflush + fsync of the file. ERROR_ACCESS_DENIED on a handle not opened for writing.
+BOOL FlushFileBuffersHost(HANDLE file);
+// What GetFileInformationByHandle needs, from fstat (buffered writes are flushed first). Times are FILETIME.
+struct HostFileInfo {
+    bool is_directory = false;
+    bool read_only = false;
+    uint64_t creation_time = 0;
+    uint64_t access_time = 0;
+    uint64_t write_time = 0;
+    uint64_t size = 0;
+    uint32_t links = 1;
+    uint32_t volume_serial = 0;
+    uint64_t file_index = 0;
+};
+bool QueryFileInfoHost(HANDLE file, HostFileInfo* out);
+// SetFileTime: null pointer or 0xFFFFFFFFFFFFFFFF leaves that time alone. Needs a handle opened for writing
+// (ERROR_ACCESS_DENIED otherwise). Pending buffered writes are flushed first so the mtime sticks.
+BOOL SetFileTimeHost(HANDLE file, const uint64_t* creation, const uint64_t* access, const uint64_t* write);
+
 // 32-bit guest handle table for x86 static recompilation (avoids 64-bit pointer truncation)
 uint32_t RegisterGuestHandle(HANDLE host_handle);
 HANDLE LookupGuestHandle(uint32_t guest_handle);
