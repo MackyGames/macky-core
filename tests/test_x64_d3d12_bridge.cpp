@@ -64,6 +64,7 @@ const Iid IID_ID3D12DescriptorHeap = MakeIid(0x8efb471d, 0x616c, 0x4f49, {0x90, 
 const Iid IID_ID3D12Resource = MakeIid(0x696442be, 0xa72e, 0x4059, {0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad});
 const Iid IID_ID3D12RootSignature = MakeIid(0xc54a6b66, 0x72df, 0x4ee8, {0x8b, 0xe5, 0xa9, 0x46, 0xa1, 0x42, 0x92, 0x14});
 const Iid IID_ID3D12PipelineState = MakeIid(0x765a30f3, 0xf624, 0x4c6f, {0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45});
+const Iid IID_ID3D12Heap = MakeIid(0x6b3b2502, 0x6e51, 0x45b3, {0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3});
 const Iid IID_ID3D12Debug = MakeIid(0x344488b7, 0x6846, 0x474b, {0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0});
 
 struct Guest {
@@ -168,8 +169,10 @@ constexpr int AdapterGetDesc1 = 10;
 constexpr int GetNodeCount = 7, CreateCommandQueue = 8, CreateCommandAllocator = 9, CreateGraphicsPipelineState = 10,
               CreateComputePipelineState = 11, CreateCommandList = 12, CheckFeatureSupport = 13, CreateDescriptorHeap = 14,
               GetDescriptorHandleIncrementSize = 15, CreateRootSignature = 16, CreateRenderTargetView = 20,
-              CreateDepthStencilView = 21, CreateCommittedResource = 27, CreateHeap = 28, CreateFence = 36,
-              GetAdapterLuid = 43;
+              CreateDepthStencilView = 21, CreateCommittedResource = 27, CreateHeap = 28, CreatePlacedResource = 29,
+              CreateFence = 36, CreateQueryHeap = 39, CreateCommandSignature = 41, GetAdapterLuid = 43,
+              CreateCommandList1 = 51, CreateCommittedResource1 = 53, CreateHeap1 = 54;
+constexpr int SetName = 6;   // ID3D12Object
 // ID3D12CommandQueue / Allocator / Fence / DescriptorHeap / Resource
 constexpr int ExecuteCommandLists = 10, QueueSignal = 14, QueueGetDesc = 18;
 constexpr int GetCompletedValue = 8, SetEventOnCompletion = 9;
@@ -318,6 +321,7 @@ void TestBridge() {
 
     // CheckFeatureSupport
     const uint64_t fd = g.Alloc(32);
+    const uint32_t qdesc_dummy[4] = {};
     g.ex.WriteU32(fd, 0x67);   // SHADER_MODEL: min(requested, translator's highest)
     const uint32_t sm = macky::d3d12::MetalShaderConverterLinked() ? 0x66 : 0x51;
     assert(g.Hr(dev, slot::CheckFeatureSupport, {7, fd, 4}) == S_OK && g.R32(fd) == sm);
@@ -330,10 +334,16 @@ void TestBridge() {
     g.ex.WriteU32(fd, 2);
     g.ex.WriteU64(fd + 8, lv);
     assert(g.Hr(dev, slot::CheckFeatureSupport, {2, fd, 24}) == S_OK && g.R32(fd + 16) == 0xb000);
-    assert(g.Hr(dev, slot::CheckFeatureSupport, {0, fd, 32}) == E_NOTIMPL);                  // OPTIONS: pending
-    assert(br.PendingCalls().count("ID3D12Device::CheckFeatureSupport feature 0") == 1);
-    assert(g.Hr(dev, slot::CreateHeap, {0, 0, 0}) == E_NOTIMPL);                             // unimplemented slot
-    assert(br.PendingCalls().count("ID3D12Device5::CreateHeap") == 1);
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {0, fd, 32}) == E_INVALIDARG);   // OPTIONS: wrong size (60)
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {8, fd, 20}) == E_INVALIDARG);   // OPTIONS1: wrong size (24)
+    assert(br.PendingCalls().count("ID3D12Device::CheckFeatureSupport feature 0") == 0);   // no longer pending
+    assert(g.Hr(dev, slot::CheckFeatureSupport, {9999, fd, 4}) == E_INVALIDARG);   // unknown feature
+    assert(br.PendingCalls().count("ID3D12Device::CheckFeatureSupport feature 9999") == 1);
+    assert(g.Hr(dev, slot::CreateHeap, {g.Put(qdesc_dummy, 16), g.Put(IID_ID3D12Heap), out}) == E_NOTIMPL);   // batch 3
+    assert(g.Hr(dev, slot::CreateHeap1, {g.Put(qdesc_dummy, 16), 0, g.Put(IID_ID3D12Heap), out}) == E_NOTIMPL);
+    assert(br.PendingCalls().at("ID3D12Device::CreateHeap") == 2 && g.R64(out) == 0);   // CreateHeap1 delegates
+    assert(g.Hr(dev, slot::CreatePlacedResource, {0, 0, 0, 0, 0, 0, 0}) == E_NOTIMPL);   // unimplemented slot
+    assert(br.PendingCalls().count("ID3D12Device5::CreatePlacedResource") == 1);
 
     // Queues of every type, allocator, list (CreateCommandList has two stack arguments).
     const uint32_t qdesc[4] = {0, 0, 0, 0};

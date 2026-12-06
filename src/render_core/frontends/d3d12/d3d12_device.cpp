@@ -1153,6 +1153,11 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_
     return l;
 }
 
+std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateClosedCommandList(D3D12_COMMAND_LIST_TYPE type) {
+    if (!IsQueueType(type)) return nullptr;
+    return std::unique_ptr<D3D12GraphicsCommandList>(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
+}
+
 std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedResource(const D3D12_HEAP_PROPERTIES& heap, uint32_t,
                                                                     const D3D12_RESOURCE_DESC& desc,
                                                                     uint32_t initial_state,

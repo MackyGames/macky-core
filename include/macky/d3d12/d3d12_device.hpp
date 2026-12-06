@@ -499,6 +499,8 @@ public:
     std::unique_ptr<D3D12GraphicsCommandList> CreateCommandList(uint32_t node_mask, D3D12_COMMAND_LIST_TYPE type,
                                                                 D3D12CommandAllocator* allocator,
                                                                 D3D12PipelineState* initial_state);
+    // ID3D12Device4::CreateCommandList1: created closed, with no allocator; the first Reset binds one.
+    std::unique_ptr<D3D12GraphicsCommandList> CreateClosedCommandList(D3D12_COMMAND_LIST_TYPE type);
     std::unique_ptr<D3D12Resource> CreateCommittedResource(const D3D12_HEAP_PROPERTIES& heap, uint32_t heap_flags,
                                                            const D3D12_RESOURCE_DESC& desc, uint32_t initial_state,
                                                            const D3D12_CLEAR_VALUE* optimized_clear);
