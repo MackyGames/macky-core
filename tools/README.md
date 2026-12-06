@@ -20,10 +20,32 @@ tools/preparar.sh --instalar
 | `macky brechas <exe>` | Imports contra los shims reales. "Implementado" = hay manejador, no que sea fiel; no ve COM ni `GetProcAddress` |
 | `macky log <archivo>` | Agrupa un log y sugiere filas de `docs/sintomas.md` (candidatas) |
 | `macky funcion 0x… --re <juego>/re` | Función, quién la llama, a quién llama, textos |
+| `macky barrido correr\|resumen\|comparar` | Barrido de shaders D3D9 o DXIL de una carpeta y comparación de dos barridos (ver abajo) |
 | `macky probar` | Compila y corre `ctest` en los tres modos; toma `/tmp/macky_bench.lock` |
 | `macky nuevo <juego>` | Carpeta base de un juego, sin `git init` |
 
 Un comando nuevo es un archivo en `macky_cli/` con `AYUDA`, `configurar(parser)` y `ejecutar(args)`.
+
+### `macky barrido`: qué cambió y qué se rompió entre dos versiones de macky-core
+
+Traduce una carpeta de shaders ya vistos por un juego y guarda un TSV por barrido (solo metadatos: SHA-256 de la entrada, nombre, etapa, perfil, estado `ok|failed|skipped`, motivo, SHA-256 del MSL o metallib, ms). Los barridos van **fuera del repo**: por defecto en `~/Library/Application Support/MackyGames/barridos/<juego>/<etiqueta>.tsv`, y la herramienta se niega a escribir dentro del checkout. Los bytes del juego solo se leen.
+
+```bash
+cmake --build build --target macky_formatos          # el motor del barrido: macky_formatos shaders d3d9|dxil <carpeta>
+# D3D9 (bytecode SM1-3 o asm): la caché del puente guarda el bytecode en <caché>/bytecode/<hash>.bin
+tools/macky barrido correr d3d9 "$HOME/Library/Application Support/MackyGames/The Sims 2/shader_cache/bytecode" --juego sims2 --etiqueta antes
+#   ...cambia macky-core, recompila macky_formatos...
+tools/macky barrido correr d3d9 <la misma carpeta> --juego sims2 --etiqueta despues [--metal]
+tools/macky barrido comparar antes despues --juego sims2      # sin argumentos: los dos más recientes de --juego
+tools/macky barrido resumen antes --juego sims2               # por estado y motivo
+# DXIL / DXBC / .hlslc (AoM): convierte con metal-shaderconverter (no hay CLI: queda "skipped")
+tools/macky barrido correr dxil <carpeta> --juego aom --etiqueta antes [--msc <ruta>]
+```
+
+- **`comparar`** agrupa por hash de entrada: regresiones (traducía y ahora falla), arreglados, fallos nuevos (no estaban antes), salida cambiada (MSL o metallib distinto), motivo cambiado, omitidos, solo en uno de los dos e iguales. **Sale con 1 si hay regresiones**, 2 si los archivos no sirven (otro tipo, otro formato). `--completo`, `--json`, `--salida` como en los demás comandos.
+- `--metal` (D3D9) además compila cada MSL con Metal en el mismo proceso: un fallo ahí cuenta como `failed` con el motivo `metal: ...`. `--msl-dir <carpeta>` guarda cada MSL o metallib (fuera del repo).
+- Mismo traductor (`# tool` igual en los dos barridos) y MSL distinto significa que algo no es determinista: míralo. El hash del metallib depende de la versión del convertidor.
+- El binario se busca en `--bin`, `$MACKY_FORMATOS_BIN` y `build/macky_formatos`.
 
 ## Ghidra
 

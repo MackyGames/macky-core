@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(RAIZ, "tools"))
 sys.dont_write_bytecode = True
 warnings.simplefilter("ignore", ResourceWarning)
 
-from macky_cli import analizar, brechas, comun, log, nuevo, pe, probar, shims  # noqa: E402
+from macky_cli import analizar, barrido, brechas, comun, log, nuevo, pe, probar, shims  # noqa: E402
 
 MACKY = os.path.join(RAIZ, "tools", "macky")
 
@@ -503,10 +503,133 @@ class TestNuevo(Base):
         self.assertEqual(os.listdir(d), [])
 
 
+def tsv_barrido(filas, kind="d3d9", tool="8-aaaa"):
+    """Barrido sintético: filas = [(hash, nombre, estado, motivo, out_hash)]."""
+    t = "# macky-barrido 1\n# kind %s\n# tool %s\n# os 26A\n%s\n" % (kind, tool, "\t".join(barrido.COLUMNAS))
+    for h, n, st, mo, o in filas:
+        t += "\t".join([h, n, "vs", "vs_1_1", st, mo or "-", o or "-", "1.50"]) + "\n"
+    return t
+
+
+def palabras(*t):
+    return b"".join(struct.pack("<I", x) for x in t)
+
+
+class TestBarrido(Base):
+    def escribir(self, nombre, texto):
+        ruta = os.path.join(self.tmp(), nombre)
+        with open(ruta, "w") as f:
+            f.write(texto)
+        return ruta
+
+    def test_comparar_clasifica_y_falla_con_regresiones(self):
+        antes = self.escribir("a.tsv", tsv_barrido([
+            ("h1", "uno", "ok", "", "m1"), ("h2", "dos", "ok", "", "m2"), ("h3", "tres", "failed", "op 7", ""),
+            ("h4", "cuatro", "ok", "", "m4"), ("h5", "cinco", "failed", "op 8", ""), ("h6", "seis", "ok", "", "m6")]))
+        desp = self.escribir("b.tsv", tsv_barrido([
+            ("h1", "uno", "ok", "", "m1"), ("h2", "dos", "failed", "op 9", ""), ("h3", "tres", "ok", "", "m3"),
+            ("h4", "cuatro", "ok", "", "m4bis"), ("h5", "cinco", "failed", "op 11", ""), ("h7", "siete", "failed", "x", "")]))
+        c, out, _ = self.macky("barrido", "comparar", antes, desp)
+        self.assertEqual(c, 1, out)
+        self.assertIn("regresiones 1, arreglados 1, fallos nuevos 1, MSL cambiado 1, iguales 1", out)
+        self.assertIn("REGRESIONES", out)
+        self.assertIn("dos  op 9", out)
+        self.assertIn("Motivo de fallo cambiado", out)
+        self.assertIn("Solo en ANTES (1)", out)
+        c, out, _ = self.macky("barrido", "comparar", antes, desp, "--json")
+        datos = __import__("json").loads(out)
+        self.assertEqual(datos["cuentas"]["regresiones"], 1)
+
+    def test_comparar_sin_regresiones_sale_0(self):
+        a = self.escribir("a.tsv", tsv_barrido([("h1", "uno", "failed", "op 7", ""), ("h2", "dos", "ok", "", "m")]))
+        b = self.escribir("b.tsv", tsv_barrido([("h1", "uno", "ok", "", "m1"), ("h2", "dos", "ok", "", "m")]))
+        c, out, _ = self.macky("barrido", "comparar", a, b)
+        self.assertEqual(c, 0, out)
+        self.assertIn("arreglados 1", out)
+
+    def test_comparar_tipos_distintos_o_archivo_ajeno(self):
+        a = self.escribir("a.tsv", tsv_barrido([("h1", "uno", "ok", "", "m")]))
+        b = self.escribir("b.tsv", tsv_barrido([("h1", "uno", "ok", "", "m")], kind="dxil"))
+        self.assertEqual(self.macky("barrido", "comparar", a, b)[0], 2)
+        x = self.escribir("x.tsv", "hola\n")
+        self.assertEqual(self.macky("barrido", "comparar", a, x)[0], 2)
+
+    def test_resumen_agrupa_motivos(self):
+        a = self.escribir("a.tsv", tsv_barrido([("h1", "uno", "ok", "", "m"), ("h2", "dos", "failed", "opcode 7 @12", ""),
+                                                ("h3", "tres", "failed", "opcode 9 @40", "")]))
+        c, out, _ = self.macky("barrido", "resumen", a)
+        self.assertEqual(c, 0)
+        self.assertIn("3 shaders", out)
+        self.assertRegex(out, r"2 failed\s+opcode <n> @<n>")
+
+    def test_motivos_sin_numeros(self):
+        self.assertEqual(barrido.normalizar_motivo("op 0x1F en 123"), "op <hex> en <n>")
+
+    def test_destino_dentro_del_repo_se_rechaza(self):
+        carpeta = self.tmp()
+        c, _, err = self.macky("barrido", "correr", "d3d9", carpeta, "--destino", os.path.join(RAIZ, "barridos_prueba"))
+        self.assertEqual(c, 2)
+        self.assertIn("fuera del repo", err)
+        self.assertFalse(os.path.exists(os.path.join(RAIZ, "barridos_prueba")))
+
+    def test_correr_y_comparar_de_punta_a_punta(self):
+        if not barrido.buscar_formatos():
+            self.skipTest("macky_formatos no está compilado")
+        shaders, dest = self.tmp(), self.tmp()
+        ok = palabras(0xFFFE0101, 1, 0xC00F0000, 0x90E40000, 0xFFFF)
+        malo = palabras(0xFFFE0101, 0x7F, 0xC00F0000, 0x90E40000, 0xFFFF)  # opcode que el traductor rechaza
+        datos = {"a.bin": ok, "b.bin": palabras(0xFFFF0300, 0xFFFF), "c.bin": malo, "e.bin": b"no soy un shader"}
+        for n, d in datos.items():
+            with open(os.path.join(shaders, n), "wb") as f:
+                f.write(d)
+        c, out, err = self.macky("barrido", "correr", "d3d9", shaders, "--destino", dest, "--etiqueta", "uno")
+        self.assertEqual(c, 0, out + err)
+        self.assertIn("4 shaders", out)
+        meta, filas = barrido.leer_barrido(os.path.join(dest, "uno.tsv"))
+        self.assertEqual(meta["kind"], "d3d9")
+        estados = {f["name"]: f["status"] for f in filas}
+        self.assertEqual(estados, {"a.bin": "ok", "b.bin": "ok", "c.bin": "failed", "e.bin": "failed"})
+        self.assertTrue(all(len(f["hash"]) == 64 for f in filas))
+        self.assertTrue(all(len(f["out_hash"]) == 64 for f in filas if f["status"] == "ok"))
+        # Mismo contenido, mismo traductor: nada cambió.
+        self.assertEqual(self.macky("barrido", "correr", "d3d9", shaders, "--destino", dest, "--etiqueta", "dos")[0], 0)
+        c, out, _ = self.macky("barrido", "comparar", "uno", "dos", "--destino", dest)
+        self.assertEqual(c, 0, out)
+        self.assertIn("regresiones 0, arreglados 0, fallos nuevos 0, MSL cambiado 0, iguales 4", out)
+        # Un tercer barrido simulado: a.bin ya no traduce (regresión) y c.bin cambia de salida.
+        with open(os.path.join(dest, "uno.tsv")) as f:
+            texto = f.read()
+        lineas = []
+        for l in texto.split("\n"):
+            cel = l.split("\t")
+            if len(cel) == 8 and cel[1] == "a.bin":
+                cel[4], cel[5], cel[6] = "failed", "rompió", "-"
+            if len(cel) == 8 and cel[1] == "b.bin":
+                cel[6] = "0" * 64
+            lineas.append("\t".join(cel))
+        with open(os.path.join(dest, "tres.tsv"), "w") as f:
+            f.write("\n".join(lineas))
+        c, out, _ = self.macky("barrido", "comparar", "uno", "tres", "--destino", dest)
+        self.assertEqual(c, 1, out)
+        self.assertIn("a.bin  rompió", out)
+        self.assertIn("MSL cambiado 1", out)
+
+    def test_dxil_sin_dxbc_falla_por_archivo_no_por_barrido(self):
+        if not barrido.buscar_formatos():
+            self.skipTest("macky_formatos no está compilado")
+        shaders, dest = self.tmp(), self.tmp()
+        with open(os.path.join(shaders, "x.dxil"), "wb") as f:
+            f.write(b"no es DXBC ni hlslc")
+        c, out, err = self.macky("barrido", "correr", "dxil", shaders, "--destino", dest, "--etiqueta", "d")
+        self.assertEqual(c, 0, out + err)
+        _, filas = barrido.leer_barrido(os.path.join(dest, "d.tsv"))
+        self.assertEqual(filas[0]["status"], "failed")
+
+
 class TestLanzador(Base):
     def test_descubre_subcomandos(self):
         c, out, _ = self.macky("--help")
-        for s in ("analizar", "brechas", "log", "probar", "nuevo"):
+        for s in ("analizar", "barrido", "brechas", "log", "probar", "nuevo"):
             self.assertIn(s, out)
 
     def test_subcomando_roto_no_tumba_a_los_demas(self):
