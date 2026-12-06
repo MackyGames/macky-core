@@ -68,6 +68,7 @@ add_custom_command(
 
 add_library(macky_core STATIC
     src/render_core/metal_backend.mm
+    src/render_core/drawable_source.mm
     src/render_core/pso_list.cpp
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
@@ -131,6 +132,7 @@ add_library(macky_core STATIC
 
 set_source_files_properties(
     src/render_core/metal_backend.mm
+    src/render_core/drawable_source.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/dev_console/dev_console_panel.mm

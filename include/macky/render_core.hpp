@@ -158,6 +158,14 @@ struct GpuShaderInfo {
 // D3DQUERYTYPE_OCCLUSION / D3DQUERYTYPE_EVENT (CreateQuery).
 enum class GpuQueryType : uint8_t { Occlusion, Event };
 
+// Direct presentation counters since the backend was created (MetalBackend::PresentStats).
+struct GpuPresentStats {
+    uint64_t presented = 0;       // drawables handed to a present
+    uint64_t skipped_hidden = 0;  // frames not shown: window hidden, no drawable requested
+    uint64_t skipped_busy = 0;    // frames not shown: no drawable in time
+    uint64_t waited = 0;          // presents that found the prefetch still running
+};
+
 // On-disk shader cache counters since the backend was created.
 struct GpuShaderCacheStats {
     uint32_t msl_hits = 0, msl_misses = 0, msl_writes = 0; // bytecode_msl/<hash>.msl
@@ -580,7 +588,19 @@ public:
     // Draws render target `rt_handle` into the layer's next drawable on the GPU (scaled to the
     // drawable size), after every draw already recorded, and presents it. No ReadRenderTarget,
     // no waitUntilCompleted. False: no layer, unknown target, or no drawable available.
+    // The game thread never calls nextDrawable: the next drawable is requested on a background
+    // queue after each present. A hidden window (minimized, ordered out, fully occluded) skips
+    // the frame without asking for one; with every drawable in use it waits for one at most
+    // 100 ms, never the 1 s of nextDrawable (src/render_core/drawable_source.hpp).
     bool PresentRenderTargetToLayer(uint64_t rt_handle);
+    // Vsync the game asked for, in refreshes: 0 = D3DPRESENT_INTERVAL_IMMEDIATE (the layer's
+    // displaySyncEnabled off), 1 = ONE / DEFAULT, 2..4 = TWO..FOUR (the drawable stays at least
+    // that many 60 Hz refreshes). Default 1.
+    void SetPresentInterval(uint32_t refreshes);
+    // Window state for the direct presentation: -1 automatic (the layer's NSWindow, default),
+    // 0 visible, 1 hidden (a host that knows better, tests).
+    void SetPresentWindowHidden(int hidden);
+    GpuPresentStats PresentStats() const;
     // IDirect3DDevice9::SetGammaRamp: D3DGAMMARAMP (red[256], green[256], blue[256] WORDs) the
     // direct presentation maps every channel through. nullptr = identity.
     void SetGammaRamp(const uint16_t* ramp);

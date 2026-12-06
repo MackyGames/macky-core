@@ -17,6 +17,26 @@ namespace macky::dxgi {
 // creation returns std::unique_ptr / HRESULT, Release is the destructor.
 // Threading: same rule as gpu::GpuDevice (single-threaded).
 
+// ---- Adapter memory --------------------------------------------------------------------------
+// DXGI_ADAPTER_DESC1 memory of Apple Silicon, reported as Windows reports an integrated GPU:
+// SharedSystemMemory = half of the RAM (WDDM; Wine wined3d/directx.c:905), DedicatedSystemMemory
+// = 0 (DXVK dxgi_adapter.cpp:509, Wine dxgi/adapter.c:186) and DedicatedVideoMemory = the rest
+// of recommendedMaxWorkingSetSize, the iGPU's carve-out (at least 512 MiB, DXVK :471-474).
+// Dedicated + shared = the working set: a game never adds up more memory than the GPU may keep
+// resident (before: dedicated = shared = working set, 2x). No exact power of two past 4 GiB
+// (DXVK :478-485). 16 GB Mac (working set ~10.7 GiB): ~2.6 GiB dedicated, ~8 GiB shared.
+// D3D9 (GetAvailableTextureMem, GetAdapterIdentifier) does not use this.
+// IDXGIAdapter3::QueryVideoMemoryInfo is not implemented yet; when it is, Budget must be
+// dedicated_video (LOCAL) and shared_system (NON_LOCAL) so "Dedicated VRAM", AvailableVRAM and
+// DeviceVRAM agree, and CurrentUsage must come from phys_footprint, not virtual_size
+// (MetalHorizon, tools/forza-patches/0018: virtual_size showed "87 GB / 32 GB").
+struct AdapterMemory {
+    uint64_t dedicated_video = 0;
+    uint64_t dedicated_system = 0;
+    uint64_t shared_system = 0;
+};
+AdapterMemory SplitAdapterMemory(uint64_t recommended_working_set, uint64_t physical_memory);
+
 // ---- Adapter: snapshot of the Metal 4 GPU behind a gpu::GpuDevice ---------------------------
 class DxgiAdapter {
 public:
@@ -48,8 +68,11 @@ public:
     // With a layer attached the blit goes through gpu::GpuPresenter: recorded into `list` when
     // given (the caller submits it), otherwise into a list of its own that is submitted here.
     // Headless (no layer): only the index rotates. Ends the frame (gpu::GpuDevice::BeginFrame).
-    // sync_interval > 0 cannot reach CAMetalLayer.displaySyncEnabled through GpuPresenter yet:
-    // vsync follows the layer's own setting (open, see docs of the D3D12 frontend).
+    // sync_interval goes to GpuPresenter::SetInterval: 0 turns the layer's displaySyncEnabled
+    // off, 2..4 keep the frame that many refreshes. The calling thread never waits for
+    // nextDrawable; a hidden window or no drawable in time drops the frame (DroppedFrames) and
+    // the Present still counts (PresentCount), with S_OK: flip model swap chains do not get
+    // DXGI_STATUS_OCCLUDED (MSDN IDXGISwapChain::Present; DXMT d3d11_swapchain.cpp:746-748).
     HRESULT Present(uint32_t sync_interval, uint32_t flags, gpu::GpuCommandList* list = nullptr);
 
     // Recreates the back buffers. 0 keeps the current count/size, UNKNOWN keeps the format.
@@ -66,7 +89,8 @@ public:
     gpu::GpuDevice& Device() const { return device_; }
     bool HasLayer() const { return presenter_ != nullptr; }
     uint64_t PresentCount() const { return present_count_; }
-    uint64_t DroppedFrames() const { return dropped_frames_; }   // no drawable available
+    uint64_t DroppedFrames() const { return dropped_frames_; }   // hidden window / no drawable in time
+    gpu::GpuPresenter* Presenter() const { return presenter_.get(); }
     gpu::GpuTimeline LastPresentTimeline() const { return last_present_timeline_; }
 
 private:

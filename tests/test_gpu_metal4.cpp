@@ -17,8 +17,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "macky/dxgi/dxgi_device.hpp"
 #include "macky/gpu/gpu_device.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
+
+#include <chrono>
 
 using namespace macky::gpu;
 
@@ -654,7 +657,103 @@ int main() {
             dev->Wait(dev->Submit(cl));
         }
         std::printf("[test_gpu_metal4] presenter: 3 frames presented\n");
+
+        // SyncInterval reaches displaySyncEnabled; a hidden window skips without a drawable.
+        auto vsync = [&] { return reinterpret_cast<bool (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("displaySyncEnabled")); };
+        auto present = [&](uint32_t interval) {
+            presenter.SetInterval(interval);
+            dev->BeginFrame();
+            GpuCommandList* cl = dev->BeginCommandList();
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = presenter.Present(cl, rt, GpuScale::Nearest);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            dev->Wait(dev->Submit(cl));
+            return std::make_pair(ok, ms);
+        };
+        const GpuPresenter::Stats p0 = presenter.GetStats();
+        assert(present(0).first && !vsync());   // immediate
+        assert(present(1).first && vsync());    // every refresh
+        assert(present(3).first && vsync());    // presentAfterMinimumDuration(3 / 60 s)
+        presenter.SetWindowHidden(1);
+        const auto hidden = present(1);
+        assert(!hidden.first && hidden.second < 50.0);
+        const GpuPresenter::Stats p1 = presenter.GetStats();
+        assert(p1.presented == p0.presented + 3 && p1.skipped_hidden == p0.skipped_hidden + 1);
+        presenter.SetWindowHidden(-1);
+        assert(present(1).first);
+        std::printf("[test_gpu_metal4] presenter: SyncInterval 0 / 1 / 3 and hidden window OK\n");
         reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
+    }
+
+    // ---- 16) Hidden window detected from AppKit: a layer-backed view (as SDL's Metal view) in a
+    // window never ordered front. Main thread: DrawableSource reads the window directly.
+    {
+        using MsgId = id (*)(id, SEL);
+        struct Rect { double x, y, w, h; };
+        struct Size { double w, h; };
+        id app = reinterpret_cast<MsgId>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSApplication")), sel_registerName("sharedApplication"));
+        static id g_layer = nil;
+        g_layer = reinterpret_cast<MsgId>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")), sel_registerName("new"));
+        reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(g_layer, sel_registerName("setDrawableSize:"), Size{64.0, 64.0});
+        Class view_class = objc_allocateClassPair(objc_getClass("NSView"), "MackyTestMetalView", 0);
+        class_addMethod(view_class, sel_registerName("makeBackingLayer"),
+                        reinterpret_cast<IMP>(+[](id, SEL) -> id { return g_layer; }), "@@:");
+        objc_registerClassPair(view_class);
+        id win = reinterpret_cast<MsgId>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("NSWindow")), sel_registerName("alloc"));
+        win = reinterpret_cast<id (*)(id, SEL, Rect, unsigned long, unsigned long, bool)>(objc_msgSend)(
+            win, sel_registerName("initWithContentRect:styleMask:backing:defer:"), Rect{0, 0, 64, 64}, 1ul, 2ul, false);
+        if (app && win) {
+            reinterpret_cast<void (*)(id, SEL, bool)>(objc_msgSend)(win, sel_registerName("setReleasedWhenClosed:"), false);
+            id view = reinterpret_cast<MsgId>(objc_msgSend)(reinterpret_cast<id>(view_class), sel_registerName("alloc"));
+            view = reinterpret_cast<id (*)(id, SEL, Rect)>(objc_msgSend)(view, sel_registerName("initWithFrame:"), Rect{0, 0, 64, 64});
+            reinterpret_cast<void (*)(id, SEL, bool)>(objc_msgSend)(view, sel_registerName("setWantsLayer:"), true);
+            reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(win, sel_registerName("setContentView:"), view);
+            GpuPresenter presenter(*dev);
+            assert(presenter.Attach(g_layer));
+            dev->BeginFrame();
+            GpuCommandList* cl = dev->BeginCommandList();
+            const bool shown = presenter.Present(cl, rt, GpuScale::Nearest);
+            dev->Wait(dev->Submit(cl));
+            assert(!shown && presenter.GetStats().skipped_hidden == 1 && presenter.GetStats().presented == 0);
+            std::printf("[test_gpu_metal4] presenter: window never shown -> frame skipped without a drawable\n");
+        } else {
+            std::printf("[test_gpu_metal4] presenter: no window server, hidden-window check skipped\n");
+        }
+    }
+
+    // ---- 17) DXGI adapter memory: reported as an integrated GPU, dedicated + shared = the
+    // working set (never the RAM twice), no exact power of two past 4 GiB.
+    {
+        using macky::dxgi::AdapterMemory;
+        using macky::dxgi::SplitAdapterMemory;
+        constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
+        struct Case { uint64_t ram, ws; };
+        // recommendedMaxWorkingSetSize of real Macs: 2/3 of the RAM up to 32 GB, 3/4 above.
+        for (const Case c : {Case{8 * GiB, 5461 * MiB}, Case{16 * GiB, 10923 * MiB}, Case{24 * GiB, 16384 * MiB},
+                             Case{64 * GiB, 48 * GiB}, Case{128 * GiB, 96 * GiB}}) {
+            const AdapterMemory m = SplitAdapterMemory(c.ws, c.ram);
+            assert(m.dedicated_system == 0);
+            assert(m.dedicated_video >= 512 * MiB && m.shared_system > 0);
+            assert(m.dedicated_video + m.shared_system <= c.ws);
+            assert(m.dedicated_video + m.shared_system + 64 * MiB >= c.ws);
+            assert(m.shared_system <= c.ram / 2);
+            assert((m.dedicated_video & 0xFFFFFFFFull) != 0 && (m.shared_system & 0xFFFFFFFFull) != 0);
+            std::printf("[test_gpu_metal4] dxgi memory: RAM %3llu GiB, working set %6.2f GiB -> dedicated %6.2f GiB, shared %6.2f GiB\n",
+                        static_cast<unsigned long long>(c.ram / GiB), double(c.ws) / GiB, double(m.dedicated_video) / GiB,
+                        double(m.shared_system) / GiB);
+        }
+        const AdapterMemory m16 = SplitAdapterMemory(10923 * MiB, 16 * GiB);
+        assert(m16.shared_system == 8 * GiB - 32 * MiB && m16.dedicated_video == 10923 * MiB - 8 * GiB);
+        const AdapterMemory tiny = SplitAdapterMemory(1 * GiB, 4 * GiB);   // floor: 512 MiB dedicated
+        assert(tiny.dedicated_video == 512 * MiB && tiny.shared_system == 512 * MiB);
+        const AdapterMemory none = SplitAdapterMemory(0, 16 * GiB);
+        assert(none.dedicated_video == 0 && none.shared_system == 0);
+        // The adapter of this Mac follows the same split.
+        macky::dxgi::DxgiAdapter adapter(*dev);
+        macky::dxgi::DXGI_ADAPTER_DESC1 ad{};
+        assert(adapter.GetDesc1(&ad) == macky::dxgi::S_OK);
+        assert(ad.DedicatedSystemMemory == 0 && ad.DedicatedVideoMemory > 0 && ad.SharedSystemMemory > 0);
+        assert(ad.DedicatedVideoMemory + ad.SharedSystemMemory <= dev->RecommendedWorkingSet());
     }
 
     std::printf("[test_gpu_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(dev->CompletedValue()));

@@ -17,6 +17,15 @@
 #include <chrono>
 #include <thread>
 
+// Layer-backed view whose backing layer is the CAMetalLayer, as SDL2's SDL_cocoametalview: the
+// view is the layer's delegate.
+@interface MackyBenchMetalView : NSView
+@property(nonatomic, strong) CAMetalLayer* metalLayer;
+@end
+@implementation MackyBenchMetalView
+- (CALayer*)makeBackingLayer { return self.metalLayer; }
+@end
+
 namespace {
 
 std::atomic<uint32_t> g_delay_ms{0};
@@ -49,9 +58,9 @@ void* BenchCreateLayer(uint32_t width, uint32_t height, const BenchLayerOptions&
                                                         backing:NSBackingStoreBuffered
                                                           defer:NO];
             w.releasedWhenClosed = NO;
-            NSView* v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
-            v.layer = layer; // layer-hosting view: the layer's delegate is the view
-            v.wantsLayer = YES;
+            MackyBenchMetalView* v = [[MackyBenchMetalView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+            v.metalLayer = layer;
+            v.wantsLayer = YES; // layer-backed: makeBackingLayer, the view is the delegate
             w.contentView = v;
             // Never ordered front: isVisible NO. Kept alive for the whole run.
             static NSWindow* keep = nil;

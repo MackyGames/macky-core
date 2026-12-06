@@ -2,8 +2,11 @@
 
 #include "macky/gpu/gpu_presenter.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+#include <sys/sysctl.h>
 
 namespace macky::dxgi {
 
@@ -45,7 +48,40 @@ gpu::GpuScale ToGpuScale(DXGI_SCALING s) {
 
 constexpr uint32_t kApplePciVendor = 0x106Bu;
 
+uint64_t PhysicalMemory() {
+    uint64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0) != 0) return 0;
+    return bytes;
+}
+
 } // namespace
+
+AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kCarveOutFloor = 512ull * kMiB;   // DXVK's iGPU carve-out (dxgi_adapter.cpp:471-474)
+    constexpr uint64_t kNotPow2 = 32ull * kMiB;          // DXVK: no exact power of two past 4 GiB (:478-485)
+    AdapterMemory m;
+    if (working_set == 0) return m;
+    if (physical == 0 || physical < working_set) physical = working_set;
+    // Windows (WDDM) lets an integrated GPU share half of the RAM; Wine reports the same
+    // (wined3d/directx.c:900-905, TotalPhys / 2).
+    uint64_t shared = physical / 2;
+    // The rest of what Metal lets the GPU keep resident plays the BIOS carve-out (UMA frame
+    // buffer) of an iGPU: DedicatedVideoMemory. At least DXVK's 512 MiB, taken from the shared
+    // part, so the sum never passes the working set.
+    if (working_set <= kCarveOutFloor) return {working_set, 0, 0};
+    if (shared > working_set - kCarveOutFloor) shared = working_set - kCarveOutFloor;
+    uint64_t dedicated = working_set - shared;
+    dedicated &= ~(kMiB - 1);
+    shared &= ~(kMiB - 1);
+    if (dedicated && !(dedicated & 0xFFFFFFFFull)) dedicated -= kNotPow2;
+    if (shared && !(shared & 0xFFFFFFFFull)) shared -= kNotPow2;
+    m.dedicated_video = dedicated;
+    m.dedicated_system = 0;   // as every iGPU, DXVK and Wine (dxgi/adapter.c:186)
+    m.shared_system = shared;
+    return m;
+}
 
 // ================================================================================================
 // DxgiAdapter
@@ -54,9 +90,12 @@ constexpr uint32_t kApplePciVendor = 0x106Bu;
 DxgiAdapter::DxgiAdapter(const gpu::GpuDevice& device) : name_(device.Name()) {
     Utf8ToUtf16(name_, desc_.Description, sizeof(desc_.Description) / sizeof(desc_.Description[0]));
     desc_.VendorId = kApplePciVendor;
-    // Unified memory: Metal's recommendedMaxWorkingSetSize is the budget a game should plan for.
-    desc_.DedicatedVideoMemory = device.RecommendedWorkingSet();
-    desc_.SharedSystemMemory = device.RecommendedWorkingSet();
+    // Unified memory reported as an integrated GPU (SplitAdapterMemory): dedicated + shared =
+    // recommendedMaxWorkingSetSize, never the RAM twice.
+    const AdapterMemory mem = SplitAdapterMemory(device.RecommendedWorkingSet(), PhysicalMemory());
+    desc_.DedicatedVideoMemory = mem.dedicated_video;
+    desc_.DedicatedSystemMemory = mem.dedicated_system;
+    desc_.SharedSystemMemory = mem.shared_system;
     desc_.Flags = DXGI_ADAPTER_FLAG_NONE;
 }
 
@@ -118,6 +157,7 @@ HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuC
     if (flags & DXGI_PRESENT_TEST) return S_OK;   // occlusion probe: nothing is presented
 
     if (presenter_) {
+        presenter_->SetInterval(sync_interval);
         gpu::GpuTexture* src = buffers_[index_];
         if (list) {
             if (!presenter_->Present(list, src, ToGpuScale(desc_.Scaling))) ++dropped_frames_;

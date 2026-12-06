@@ -26,6 +26,7 @@
 #include "macky/gpu/gpu_device.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
 #include "macky/shader_prep.hpp"
+#include "../drawable_source.hpp"
 
 #include <fcntl.h>
 #include <sys/sysctl.h>
@@ -1178,6 +1179,7 @@ struct GpuCommandList::Impl {
     int64_t active_query = -1;               // occlusion query counting right now
     std::vector<uint32_t> ended_queries;     // get their timeline at Submit
     id<CAMetalDrawable> drawable;            // GpuPresenter target, presented by Submit
+    double drawable_min_duration = 0.0;      // presentAfterMinimumDuration (SyncInterval >= 2)
 
     void OpenBarrier(id<MTL4CommandEncoder> enc, MTLStages before) {
         // Conservative: wait for all prior queue work before this encoder's stages.
@@ -1910,8 +1912,10 @@ GpuTimeline GpuDevice::Submit(GpuCommandList* list) {
     [I.queue commit:bufs count:1 options:I.commit_options];
     if (L.drawable) {
         [I.queue signalDrawable:L.drawable];
-        [L.drawable present];
+        if (L.drawable_min_duration > 0.0) [L.drawable presentAfterMinimumDuration:L.drawable_min_duration];
+        else [L.drawable present];
         L.drawable = nil;
+        L.drawable_min_duration = 0.0;
     }
     const GpuTimeline t = ++I.submitted;
     [I.queue signalEvent:I.event value:t];
@@ -2002,6 +2006,7 @@ struct GpuPresenter::Impl {
     const GpuSampler* nearest = nullptr;
     const GpuSampler* linear = nullptr;
     std::unordered_map<NSUInteger, id<MTLRenderPipelineState>> pipelines;   // by drawable format
+    present::DrawableSource drawables;   // nextDrawable off the caller's thread, hidden window, interval
 
     explicit Impl(GpuDevice& d) : device(d) {}
 };
@@ -2009,6 +2014,7 @@ struct GpuPresenter::Impl {
 GpuPresenter::GpuPresenter(GpuDevice& device) : impl_(std::make_unique<Impl>(device)) {}
 
 GpuPresenter::~GpuPresenter() {
+    impl_->drawables.SetLayer(nil);
     if (!impl_->layer) return;
     GpuDevice::Impl& D = *impl_->device.impl_;
     if (D.submitted) impl_->device.Wait(D.submitted);   // drawables still in flight use the set
@@ -2056,6 +2062,8 @@ bool GpuPresenter::Attach(void* ca_metal_layer) {
         layer.device = D.device;
         impl_->layer = layer;
         [D.queue addResidencySet:layer.residencySet];   // Metal 4: drawables are not implicit
+        impl_->drawables.SetLayer(layer);
+        impl_->drawables.Prefetch();   // the first Present finds its drawable ready
     }
     return true;
 }
@@ -2087,8 +2095,12 @@ bool GpuPresenter::Present(GpuCommandList* list, const GpuTexture* src, GpuScale
     assert(!L.drawable && "one Present per command list");
     if (L.render || L.drawable) return false;
     @autoreleasepool {
-        id<CAMetalDrawable> drawable = [P.layer nextDrawable];
+        // Never nextDrawable on the caller's thread (DrawableSource): nil = frame skipped
+        // (hidden window, or no drawable in time). The next one is requested right away in the
+        // background; it does not depend on this list's Submit.
+        id<CAMetalDrawable> drawable = P.drawables.Acquire();
         if (!drawable) return false;
+        P.drawables.Prefetch();
         id<MTLTexture> target = drawable.texture;
 
         __strong id<MTLRenderPipelineState>& pso = P.pipelines[target.pixelFormat];
@@ -2139,8 +2151,18 @@ bool GpuPresenter::Present(GpuCommandList* list, const GpuTexture* src, GpuScale
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
         L.drawable = drawable;
+        L.drawable_min_duration = P.drawables.MinPresentDuration();
     }
     return true;
+}
+
+void GpuPresenter::SetInterval(uint32_t sync_interval) { impl_->drawables.SetInterval(sync_interval); }
+
+void GpuPresenter::SetWindowHidden(int hidden) { impl_->drawables.SetHiddenOverride(hidden); }
+
+GpuPresenter::Stats GpuPresenter::GetStats() const {
+    const present::DrawableSource::Stats d = impl_->drawables.GetStats();
+    return {d.acquired, d.skipped_hidden, d.skipped_busy, d.waited};
 }
 
 } // namespace macky::gpu
