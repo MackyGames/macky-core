@@ -2710,6 +2710,10 @@ const std::vector<std::string>& X64HybridExecutor::NtSyscallNames() {
         // 0x36+: exception delivery (x64_exceptions.cpp). AoMRT_s.exe's exception hook resumes with a direct
         // NtContinue (its 53rd SYSCALL wrapper, 0x1438b79f1, hash 0xea7d07e4bae3f1cc).
         "NtContinue", "NtRaiseException",
+        // 0x38+: the rest of the NT synchronization family around the first block's NtCreateEvent /
+        // NtCreateSemaphore / NtWaitFor* (x64_shims_crt.cpp, RegisterNtSync).
+        "NtDelayExecution", "NtOpenEvent", "NtClearEvent", "NtPulseEvent", "NtQueryEvent", "NtOpenSemaphore",
+        "NtQuerySemaphore", "NtCreateMutant", "NtOpenMutant", "NtReleaseMutant", "NtQueryMutant",
     };
     return names;
 }

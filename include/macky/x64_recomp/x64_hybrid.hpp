@@ -307,6 +307,9 @@ public:
     // Virtual clock shared by the time shims and KUSER_SHARED_DATA: 100 executed steps per
     // microsecond, strictly increasing across reads (deterministic runs).
     uint64_t VirtualMicros();
+    // A guest wait that times out (NtWaitFor*, NtDelayExecution): the guest's clock moves on by the
+    // time it would have slept, as no other thread can run meanwhile. Keeps VirtualMicros monotonic.
+    void AdvanceVirtualClock(uint64_t micros) { clock_bump_ += micros; RefreshSharedData(); }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock

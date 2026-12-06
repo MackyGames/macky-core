@@ -95,6 +95,7 @@ struct State {
         int64_t count = 0, max_count = 0; // semaphore
         uint32_t owner = 0, recursion = 0; // mutex
         uint32_t thread_id = 0;            // thread
+        uint32_t suspend_count = 0;        // thread (CREATE_SUSPENDED / NtSuspendThread)
         // Section backed by the paging file: contents live here while no view is mapped.
         std::vector<uint8_t> section_bytes;
         uint32_t section_protect = 0;
@@ -132,6 +133,21 @@ struct State {
     // The one guest-name -> host translation (Win32 and NT file shims alike).
     GuestPathMap paths;
 };
+
+// A thread the guest creates (CreateThread, _beginthreadex, NtCreateThreadEx): recorded with a
+// handle and an id, never scheduled (the executor runs one thread). Returns the handle.
+uint64_t NewGuestThread(State& st, X64CrtShimStats* stats, uint64_t start, uint64_t param, uint32_t* id_out) {
+    auto o = std::make_shared<State::KObject>();
+    o->kind = State::KObject::Thread;
+    const uint64_t h = st.NewHandle(o);
+    const uint32_t id = st.next_thread_id;
+    st.next_thread_id += 4;
+    o->thread_id = id;
+    if (id_out) *id_out = id;
+    if (stats) stats->threads.push_back({start, param, h, id});
+    st.threads.push_back({id, start});
+    return h;
+}
 
 // ---- guest memory helpers ----
 
@@ -1040,6 +1056,572 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         if (static_cast<int64_t>(pos) < 0) return kStatusInvalidParameter;
         o->file_position = pos;
         if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 0);
+        return kStatusSuccess;
+    });
+}
+
+
+// ---- NT synchronization objects (events, semaphores, mutants) and waits ----
+// The objects live in State::handles beside the Win32 shims' (CreateEventW & co.): one table, one
+// KObject per object, so an event made with NtCreateEvent is waited on with WaitForSingleObject,
+// duplicated with DuplicateHandle and closed with CloseHandle, and the other way round.
+//
+// Thread model (the executor's, unchanged): one guest thread runs; threads the guest creates are
+// recorded, never scheduled. So nothing but the running thread can signal an object, no APC is
+// ever queued (an alertable wait never returns STATUS_USER_APC) and no mutant is ever abandoned.
+// A wait that cannot be satisfied now either times out at once, the guest clock moving on by the
+// timeout (X64HybridExecutor::AdvanceVirtualClock), or, with no timeout, stops the run naming the
+// handles: it would block forever.
+
+constexpr uint32_t kStatusTimeout = 0x00000102;
+constexpr uint32_t kStatusObjectNameExists = 0x40000000;
+constexpr uint32_t kStatusNoYieldPerformed = 0x40000024;
+constexpr uint32_t kStatusInvalidInfoClass = 0xC0000003;
+constexpr uint32_t kStatusInvalidParameterMix = 0xC0000030;
+constexpr uint32_t kStatusMutantNotOwned = 0xC0000046;
+constexpr uint32_t kStatusSemaphoreLimitExceeded = 0xC0000047;
+constexpr uint32_t kStatusInvalidParameter1 = 0xC00000EF;
+constexpr uint32_t kStatusInvalidParameter3 = 0xC00000F1;
+
+// Returned by a helper after StopSyscall: the caller passes it up and does nothing else (the run
+// stops, the value never reaches the guest).
+constexpr uint32_t kSyscallStopped = 0xFFFFFFFF;
+
+// OBJECT_ATTRIBUTES.Attributes
+constexpr uint32_t kObjCaseInsensitive = 0x40;
+constexpr uint32_t kObjOpenIf = 0x80;
+
+// Kernel32 places named objects of an interactive process in its session's directory; "Global\"
+// names in \BaseNamedObjects. Every name is kept in that NT form (KObject::name), so Win32 and NT
+// callers find each other's objects. The guest runs in session 1.
+const char kSessionObjects[] = "\\Sessions\\1\\BaseNamedObjects\\";
+const char kGlobalObjects[] = "\\BaseNamedObjects\\";
+
+std::string Win32ObjectName(const std::string& n) {
+    if (n.empty()) return n;
+    if (n.rfind("Global\\", 0) == 0) return kGlobalObjects + n.substr(7);
+    if (n.rfind("Local\\", 0) == 0) return kSessionObjects + n.substr(6);
+    return kSessionObjects + n;
+}
+
+// The canonical form of an absolute NT object name, or "" when it is outside the two object
+// directories modelled (\BaseNamedObjects and \Sessions\<n>\BaseNamedObjects, with their Global /
+// Local / Session links).
+std::string CanonicalNtObjectName(const std::string& nt) {
+    auto strip = [&](const std::string& dir, std::string& rest) {
+        if (nt.size() <= dir.size() || nt.compare(0, dir.size(), dir) != 0) return false;
+        rest = nt.substr(dir.size());
+        return true;
+    };
+    std::string rest;
+    bool session = false;
+    if (strip(kGlobalObjects, rest)) {
+    } else if (strip(kSessionObjects, rest)) {
+        session = true;
+    } else {
+        return "";
+    }
+    if (rest.rfind("Global\\", 0) == 0) { rest = rest.substr(7); session = false; }
+    else if (rest.rfind("Local\\", 0) == 0) { rest = rest.substr(6); }
+    if (rest.empty() || rest.find('\\') != std::string::npos) return "";
+    return (session ? kSessionObjects : kGlobalObjects) + rest;
+}
+
+bool SameObjectName(const std::string& a, const std::string& b, bool case_insensitive) {
+    return case_insensitive ? Lower(a) == Lower(b) : a == b;
+}
+
+// The object of any kind that holds `name` (it lives while a handle to it is open).
+std::shared_ptr<State::KObject> FindNamedObject(State& st, const std::string& name, bool case_insensitive) {
+    if (name.empty()) return nullptr;
+    for (auto& [h, o] : st.handles) {
+        if (!o->name.empty() && SameObjectName(o->name, name, case_insensitive)) return o;
+    }
+    return nullptr;
+}
+
+// Dispatcher state as the waiting (only running) thread sees it. Threads and the process never
+// signal: they are running, or never ran.
+bool IsSignaledFor(const State::KObject& o, uint32_t tid) {
+    switch (o.kind) {
+        case State::KObject::Event: return o.signaled;
+        case State::KObject::Semaphore: return o.count > 0;
+        case State::KObject::Mutex: return o.owner == 0 || o.owner == tid;
+        default: return false;
+    }
+}
+
+// The side effect of a satisfied wait (auto-reset events reset, semaphores count down, mutants
+// are acquired or their recursion grows).
+void SatisfyWait(State::KObject& o, uint32_t tid) {
+    switch (o.kind) {
+        case State::KObject::Event:
+            if (!o.manual_reset) o.signaled = false;
+            break;
+        case State::KObject::Semaphore: --o.count; break;
+        case State::KObject::Mutex:
+            o.owner = tid;
+            ++o.recursion;
+            o.signaled = false;
+            break;
+        default: break;
+    }
+}
+
+const char* KindName(State::KObject::Kind k) {
+    switch (k) {
+        case State::KObject::Event: return "event";
+        case State::KObject::Mutex: return "mutant";
+        case State::KObject::Semaphore: return "semaphore";
+        case State::KObject::Thread: return "thread";
+        case State::KObject::Section: return "section";
+        case State::KObject::File: return "file";
+        case State::KObject::Process: return "process";
+    }
+    return "object";
+}
+
+void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64CrtShimStats* stats) {
+    using E = X64HybridExecutor;
+    using K = State::KObject;
+    constexpr uint32_t kTid = E::kGuestThreadId;
+
+    // OBJECT_ATTRIBUTES (x64: Length, RootDirectory +8, ObjectName +0x10, Attributes +0x18). `name`
+    // is the canonical object name, "" for an unnamed object. Returns an NTSTATUS; a case that is not
+    // modelled (a RootDirectory, a directory other than BaseNamedObjects) stops the run (kSyscallStopped).
+    struct ObjName {
+        std::string name;
+        bool case_insensitive = false;
+        bool open_if = false;
+    };
+    auto read_attributes = [](E& e, uint64_t oa, ObjName& out) -> uint32_t {
+        out = ObjName{};
+        if (oa == 0) return kStatusSuccess;
+        uint32_t len = 0, attrs = 0;
+        uint64_t root = 0, name_p = 0;
+        if (!e.ReadU32(oa, len) || !e.ReadU64(oa + 8, root) || !e.ReadU64(oa + 0x10, name_p) || !e.ReadU32(oa + 0x18, attrs))
+            return kStatusAccessViolation;
+        if (len != 0x30) return kStatusInvalidParameter;
+        out.case_insensitive = (attrs & kObjCaseInsensitive) != 0;
+        out.open_if = (attrs & kObjOpenIf) != 0;
+        uint16_t name_len = 0;
+        uint64_t name_buf = 0;
+        if (name_p != 0 && (!e.ReadMem(name_p, &name_len, 2) || !e.ReadU64(name_p + 8, name_buf))) return kStatusAccessViolation;
+        if (root != 0) {
+            e.StopSyscall("OBJECT_ATTRIBUTES.RootDirectory " + Hex(root) + " not modelled (no object directory handles)");
+            return kSyscallStopped;
+        }
+        if (name_p == 0 || name_len == 0) return kStatusSuccess; // unnamed
+        if (name_len & 1) return kStatusObjectNameInvalid;
+        const std::string nt = Utf16ToUtf8(ReadWN(e, name_buf, name_len / 2));
+        if (nt.empty() || nt[0] != '\\') return kStatusObjectPathSyntaxBad;
+        out.name = CanonicalNtObjectName(nt);
+        if (out.name.empty()) {
+            e.StopSyscall("object name " + nt + " outside \\BaseNamedObjects not modelled");
+            return kSyscallStopped;
+        }
+        return kStatusSuccess;
+    };
+
+    // NtCreateEvent / NtCreateSemaphore / NtCreateMutant: a new object, or, for a name that exists,
+    // STATUS_OBJECT_NAME_COLLISION (OBJ_OPENIF: a handle to it and STATUS_OBJECT_NAME_EXISTS;
+    // another type: STATUS_OBJECT_TYPE_MISMATCH).
+    auto create = [st, read_attributes](E& e, uint64_t handle_p, uint64_t oa, std::shared_ptr<K> fresh) -> uint32_t {
+        ObjName n;
+        uint32_t status = read_attributes(e, oa, n);
+        if (status != kStatusSuccess) return status;
+        std::shared_ptr<K> obj = fresh;
+        if (auto existing = FindNamedObject(*st, n.name, n.case_insensitive)) {
+            if (!n.open_if) return kStatusObjectNameCollision;
+            if (existing->kind != fresh->kind) return kStatusObjectTypeMismatch;
+            obj = existing;
+            ++obj->refs;
+            status = kStatusObjectNameExists;
+        } else {
+            obj->name = n.name;
+        }
+        const uint64_t h = st->NewHandle(obj);
+        if (!e.WriteU64(handle_p, h)) {
+            --obj->refs;
+            st->handles.erase(h);
+            return kStatusAccessViolation;
+        }
+        return status;
+    };
+    // NtOpenEvent / NtOpenSemaphore / NtOpenMutant(PHANDLE, DesiredAccess, ObjectAttributes)
+    auto open = [st, read_attributes](E& e, K::Kind kind) -> uint32_t {
+        const uint64_t handle_p = e.SyscallArg(0), oa = e.SyscallArg(2);
+        if (oa == 0) return kStatusInvalidParameter;
+        ObjName n;
+        const uint32_t status = read_attributes(e, oa, n);
+        if (status != kStatusSuccess) return status;
+        if (n.name.empty()) return kStatusObjectPathSyntaxBad; // no name to look up
+        auto o = FindNamedObject(*st, n.name, n.case_insensitive);
+        if (!o) return kStatusObjectNameNotFound;
+        if (o->kind != kind) return kStatusObjectTypeMismatch;
+        ++o->refs;
+        const uint64_t h = st->NewHandle(o);
+        if (!e.WriteU64(handle_p, h)) {
+            --o->refs;
+            st->handles.erase(h);
+            return kStatusAccessViolation;
+        }
+        return kStatusSuccess;
+    };
+    // The object of a given kind behind a handle.
+    auto get = [st](uint64_t h, K::Kind kind, uint32_t& status) -> std::shared_ptr<K> {
+        auto it = st->handles.find(h);
+        if (it == st->handles.end()) { status = kStatusInvalidHandle; return nullptr; }
+        if (it->second->kind != kind) { status = kStatusObjectTypeMismatch; return nullptr; }
+        status = kStatusSuccess;
+        return it->second;
+    };
+    // Optional LONG out-parameter (PreviousState / PreviousCount).
+    auto put_long = [](E& e, uint64_t p, int64_t v) { return p == 0 || e.WriteU32(p, static_cast<uint32_t>(static_cast<int32_t>(v))); };
+    // Fixed-size query buffers (EVENT/SEMAPHORE/MUTANT_BASIC_INFORMATION, 8 bytes each).
+    auto query = [](E& e, uint64_t cls, const uint8_t (&data)[8]) -> uint32_t {
+        const uint64_t out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
+        if (cls != 0) return kStatusInvalidInfoClass; // only *BasicInformation exists
+        if (len != sizeof(data)) return kStatusInfoLengthMismatch;
+        if (!e.WriteMem(out, data, sizeof(data))) return kStatusAccessViolation;
+        if (ret_p) e.WriteU32(ret_p, sizeof(data));
+        return kStatusSuccess;
+    };
+
+    // ---- events ----
+    // NtCreateEvent(PHANDLE, DesiredAccess, ObjectAttributes, EVENT_TYPE, BOOLEAN InitialState):
+    // NotificationEvent (0) is manual-reset, SynchronizationEvent (1) auto-reset.
+    ex.RegisterSyscall("NtCreateEvent", [create](E& e) -> uint32_t {
+        const uint32_t type = static_cast<uint32_t>(e.SyscallArg(3));
+        if (type > 1) return kStatusInvalidParameter;
+        auto o = std::make_shared<K>();
+        o->kind = K::Event;
+        o->manual_reset = type == 0;
+        o->signaled = (e.SyscallArg(4) & 0xFF) != 0;
+        return create(e, e.SyscallArg(0), e.SyscallArg(2), o);
+    });
+    ex.RegisterSyscall("NtOpenEvent", [open](E& e) -> uint32_t { return open(e, K::Event); });
+    // NtSetEvent / NtResetEvent / NtPulseEvent(Handle, PLONG PreviousState), NtClearEvent(Handle).
+    // A pulse releases the threads already waiting (none can be) and leaves the event reset.
+    auto event_op = [get, put_long](E& e, bool end_signaled, bool has_previous) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get(e.SyscallArg(0), K::Event, status);
+        if (!o) return status;
+        const bool before = o->signaled;
+        o->signaled = end_signaled;
+        if (has_previous && !put_long(e, e.SyscallArg(1), before ? 1 : 0)) return kStatusAccessViolation;
+        return kStatusSuccess;
+    };
+    ex.RegisterSyscall("NtSetEvent", [event_op](E& e) -> uint32_t { return event_op(e, true, true); });
+    ex.RegisterSyscall("NtResetEvent", [event_op](E& e) -> uint32_t { return event_op(e, false, true); });
+    ex.RegisterSyscall("NtClearEvent", [event_op](E& e) -> uint32_t { return event_op(e, false, false); });
+    ex.RegisterSyscall("NtPulseEvent", [event_op](E& e) -> uint32_t { return event_op(e, false, true); });
+    // NtQueryEvent(Handle, EventBasicInformation (0), Buffer, Length, PULONG ReturnLength):
+    // EVENT_BASIC_INFORMATION { EVENT_TYPE EventType; LONG EventState; }.
+    ex.RegisterSyscall("NtQueryEvent", [get, query](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get(e.SyscallArg(0), K::Event, status);
+        if (!o) return status;
+        uint8_t d[8] = {};
+        d[0] = o->manual_reset ? 0 : 1;
+        d[4] = o->signaled ? 1 : 0;
+        return query(e, e.SyscallArg(1) & 0xFFFFFFFFull, d);
+    });
+
+    // ---- semaphores ----
+    // NtCreateSemaphore(PHANDLE, DesiredAccess, ObjectAttributes, LONG InitialCount, LONG MaximumCount)
+    ex.RegisterSyscall("NtCreateSemaphore", [create](E& e) -> uint32_t {
+        const int64_t initial = static_cast<int32_t>(e.SyscallArg(3)), max = static_cast<int32_t>(e.SyscallArg(4));
+        if (max <= 0 || initial < 0 || initial > max) return kStatusInvalidParameter;
+        auto o = std::make_shared<K>();
+        o->kind = K::Semaphore;
+        o->count = initial;
+        o->max_count = max;
+        return create(e, e.SyscallArg(0), e.SyscallArg(2), o);
+    });
+    ex.RegisterSyscall("NtOpenSemaphore", [open](E& e) -> uint32_t { return open(e, K::Semaphore); });
+    // NtReleaseSemaphore(Handle, LONG ReleaseCount, PLONG PreviousCount)
+    ex.RegisterSyscall("NtReleaseSemaphore", [get, put_long](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get(e.SyscallArg(0), K::Semaphore, status);
+        if (!o) return status;
+        const int64_t n = static_cast<int32_t>(e.SyscallArg(1));
+        if (n <= 0) return kStatusInvalidParameter;
+        if (o->count + n > o->max_count) return kStatusSemaphoreLimitExceeded;
+        if (!put_long(e, e.SyscallArg(2), o->count)) return kStatusAccessViolation;
+        o->count += n;
+        return kStatusSuccess;
+    });
+    // NtQuerySemaphore: SEMAPHORE_BASIC_INFORMATION { LONG CurrentCount; LONG MaximumCount; }.
+    ex.RegisterSyscall("NtQuerySemaphore", [get, query](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get(e.SyscallArg(0), K::Semaphore, status);
+        if (!o) return status;
+        uint8_t d[8] = {};
+        const int32_t c = static_cast<int32_t>(o->count), m = static_cast<int32_t>(o->max_count);
+        std::memcpy(d, &c, 4);
+        std::memcpy(d + 4, &m, 4);
+        return query(e, e.SyscallArg(1) & 0xFFFFFFFFull, d);
+    });
+
+    // ---- mutants (kernel32's mutexes) ----
+    // NtCreateMutant(PHANDLE, DesiredAccess, ObjectAttributes, BOOLEAN InitialOwner)
+    ex.RegisterSyscall("NtCreateMutant", [create, kTid](E& e) -> uint32_t {
+        auto o = std::make_shared<K>();
+        o->kind = K::Mutex;
+        const bool owned = (e.SyscallArg(3) & 0xFF) != 0;
+        o->signaled = !owned;
+        if (owned) { o->owner = kTid; o->recursion = 1; }
+        return create(e, e.SyscallArg(0), e.SyscallArg(2), o);
+    });
+    ex.RegisterSyscall("NtOpenMutant", [open](E& e) -> uint32_t { return open(e, K::Mutex); });
+    // NtReleaseMutant(Handle, PLONG PreviousCount): the count is 1 when free, 1 - recursion when owned.
+    ex.RegisterSyscall("NtReleaseMutant", [get, put_long, kTid](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get(e.SyscallArg(0), K::Mutex, status);
+        if (!o) return status;
+        if (o->owner != kTid) return kStatusMutantNotOwned;
+        if (!put_long(e, e.SyscallArg(1), 1 - static_cast<int64_t>(o->recursion))) return kStatusAccessViolation;
+        if (--o->recursion == 0) { o->owner = 0; o->signaled = true; }
+        return kStatusSuccess;
+    });
+    // NtQueryMutant: MUTANT_BASIC_INFORMATION { LONG CurrentCount; BOOLEAN OwnedByCaller; BOOLEAN AbandonedState; }.
+    ex.RegisterSyscall("NtQueryMutant", [get, query, kTid](E& e) -> uint32_t {
+        uint32_t status = 0;
+        auto o = get(e.SyscallArg(0), K::Mutex, status);
+        if (!o) return status;
+        uint8_t d[8] = {};
+        const int32_t c = o->owner == 0 ? 1 : 1 - static_cast<int32_t>(o->recursion);
+        std::memcpy(d, &c, 4);
+        d[4] = o->owner == kTid ? 1 : 0;
+        return query(e, e.SyscallArg(1) & 0xFFFFFFFFull, d);
+    });
+
+    // ---- waits ----
+    // PLARGE_INTEGER Timeout: NULL = infinite; negative = relative, in 100 ns; positive = absolute
+    // system time (FILETIME); 0 = poll. Gives the microseconds to wait (rounded up).
+    auto read_timeout = [](E& e, uint64_t p, bool& infinite, uint64_t& micros) -> bool {
+        infinite = p == 0;
+        micros = 0;
+        if (infinite) return true;
+        uint64_t raw = 0;
+        if (!e.ReadU64(p, raw)) return false;
+        const int64_t v = static_cast<int64_t>(raw);
+        if (raw == (1ull << 63)) { // the most negative interval: kernel32's Sleep(INFINITE)
+            infinite = true;
+        } else if (v < 0) {
+            const uint64_t ticks = static_cast<uint64_t>(-v);
+            micros = ticks / 10 + (ticks % 10 ? 1 : 0);
+        } else if (v > 0) {
+            const uint64_t now = e.SystemFileTime();
+            if (static_cast<uint64_t>(v) > now) micros = (static_cast<uint64_t>(v) - now + 9) / 10;
+        }
+        return true;
+    };
+    // A waitable object behind a handle. The pseudo handles stand for the running process and
+    // thread, which are never signaled while the wait runs.
+    struct Waitable {
+        std::shared_ptr<K> obj; // null: a pseudo handle (never signaled)
+        uint64_t handle = 0;
+    };
+    auto resolve = [st](E& e, uint64_t h, Waitable& w) -> uint32_t {
+        w.handle = h;
+        w.obj = nullptr;
+        if (h == kCurrentProcessPseudo || h == kCurrentThreadPseudo) return kStatusSuccess;
+        auto it = st->handles.find(h);
+        if (it == st->handles.end()) return kStatusInvalidHandle;
+        switch (it->second->kind) {
+            case K::Section: return kStatusObjectTypeMismatch; // not a dispatcher object
+            case K::File:
+                e.StopSyscall("waiting on a file object (" + Hex(h) + ") not modelled");
+                return kSyscallStopped;
+            default: break;
+        }
+        w.obj = it->second;
+        return kStatusSuccess;
+    };
+    auto describe = [](const std::vector<Waitable>& ws) {
+        std::string s;
+        for (const Waitable& w : ws) {
+            if (!s.empty()) s += ", ";
+            s += Hex(w.handle) + " (";
+            if (!w.obj) {
+                s += w.handle == kCurrentProcessPseudo ? "current process" : "current thread";
+            } else {
+                s += KindName(w.obj->kind);
+                if (!w.obj->name.empty()) s += " " + w.obj->name;
+            }
+            s += ")";
+        }
+        return s;
+    };
+    // The common path once every handle resolved: wait_all needs every object at once, otherwise
+    // the first signaled one (lowest index) satisfies the wait and gives STATUS_WAIT_0 + index.
+    auto wait = [describe](E& e, const char* service, std::vector<Waitable>& ws, bool wait_all, uint64_t timeout_p,
+                           const auto& read_timeout_fn) -> uint32_t {
+        bool infinite = false;
+        uint64_t micros = 0;
+        if (!read_timeout_fn(e, timeout_p, infinite, micros)) return kStatusAccessViolation;
+        if (wait_all) {
+            bool all = true;
+            for (const Waitable& w : ws) all = all && w.obj && IsSignaledFor(*w.obj, kTid);
+            if (all) {
+                for (Waitable& w : ws) SatisfyWait(*w.obj, kTid);
+                return 0; // STATUS_WAIT_0
+            }
+        } else {
+            for (size_t i = 0; i < ws.size(); ++i) {
+                if (ws[i].obj && IsSignaledFor(*ws[i].obj, kTid)) {
+                    SatisfyWait(*ws[i].obj, kTid);
+                    return static_cast<uint32_t>(i); // STATUS_WAIT_0 + i
+                }
+            }
+        }
+        if (infinite) {
+            e.StopSyscall(std::string(service) + " with no timeout on " + describe(ws) +
+                          ": not signaled, and no other guest thread runs to signal it (it would block forever)");
+            return 0;
+        }
+        if (micros) e.AdvanceVirtualClock(micros);
+        return kStatusTimeout;
+    };
+    // NtWaitForSingleObject(Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
+    ex.RegisterSyscall("NtWaitForSingleObject", [resolve, wait, read_timeout](E& e) -> uint32_t {
+        std::vector<Waitable> ws(1);
+        const uint32_t status = resolve(e, e.SyscallArg(0), ws[0]);
+        if (status != kStatusSuccess) return status;
+        return wait(e, "NtWaitForSingleObject", ws, false, e.SyscallArg(2), read_timeout);
+    });
+    // NtWaitForMultipleObjects(Count, PHANDLE Handles, WAIT_TYPE (WaitAll 0, WaitAny 1), BOOLEAN Alertable,
+    //                          PLARGE_INTEGER Timeout). At most MAXIMUM_WAIT_OBJECTS (64) handles; WaitAll on
+    // one object twice is STATUS_INVALID_PARAMETER_MIX.
+    ex.RegisterSyscall("NtWaitForMultipleObjects", [resolve, wait, read_timeout](E& e) -> uint32_t {
+        const uint32_t count = static_cast<uint32_t>(e.SyscallArg(0));
+        const uint64_t handles = e.SyscallArg(1);
+        const uint32_t type = static_cast<uint32_t>(e.SyscallArg(2));
+        if (count == 0 || count > 64) return kStatusInvalidParameter1;
+        if (type > 1) return kStatusInvalidParameter3;
+        std::vector<Waitable> ws(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t h = 0;
+            if (!e.ReadU64(handles + 8ull * i, h)) return kStatusAccessViolation;
+            const uint32_t status = resolve(e, h, ws[i]);
+            if (status != kStatusSuccess) return status;
+        }
+        const bool wait_all = type == 0;
+        if (wait_all) {
+            for (uint32_t i = 0; i < count; ++i)
+                for (uint32_t j = i + 1; j < count; ++j)
+                    if ((ws[i].obj && ws[i].obj == ws[j].obj) || (!ws[i].obj && ws[i].handle == ws[j].handle))
+                        return kStatusInvalidParameterMix;
+        }
+        return wait(e, "NtWaitForMultipleObjects", ws, wait_all, e.SyscallArg(4), read_timeout);
+    });
+    // NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval): the guest clock moves on
+    // by the interval (relative or absolute, as a wait's timeout).
+    ex.RegisterSyscall("NtDelayExecution", [read_timeout](E& e) -> uint32_t {
+        bool infinite = false;
+        uint64_t micros = 0;
+        if (e.SyscallArg(1) == 0) return kStatusAccessViolation; // DelayInterval is required
+        if (!read_timeout(e, e.SyscallArg(1), infinite, micros)) return kStatusAccessViolation;
+        if (infinite) {
+            e.StopSyscall("NtDelayExecution forever: no other guest thread runs, the process would hang");
+            return 0;
+        }
+        if (micros) e.AdvanceVirtualClock(micros);
+        return kStatusSuccess;
+    });
+    // NtYieldExecution(): no other thread is ready to run.
+    ex.RegisterSyscall("NtYieldExecution", [](E&) -> uint32_t { return kStatusNoYieldPerformed; });
+
+    // ---- threads (recorded, never scheduled: NewGuestThread) ----
+    // NtCreateThreadEx(PHANDLE, DesiredAccess, ObjectAttributes, ProcessHandle, StartRoutine, Argument,
+    //                  CreateFlags, ZeroBits, StackSize, MaximumStackSize, PPS_ATTRIBUTE_LIST)
+    // The same thread record as CreateThread. CreateFlags: CREATE_SUSPENDED (1) sets the suspend count
+    // to 1, HIDE_FROM_DEBUGGER (4) is ThreadHideFromDebugger from the start; the others (skip thread
+    // attach, loader worker...) change nothing for a thread that never runs. Attribute list: the
+    // CLIENT_ID out-attribute (PsAttributeClientId); a TEB address does not exist for such a thread.
+    ex.RegisterSyscall("NtCreateThreadEx", [st, stats](E& e) -> uint32_t {
+        const uint64_t handle_p = e.SyscallArg(0), oa = e.SyscallArg(2), process = e.SyscallArg(3), start = e.SyscallArg(4),
+                       param = e.SyscallArg(5), list = e.SyscallArg(10);
+        const uint32_t flags = static_cast<uint32_t>(e.SyscallArg(6));
+        if (process != kCurrentProcessPseudo) {
+            auto it = st->handles.find(process);
+            if (it == st->handles.end()) return kStatusInvalidHandle;
+            if (it->second->kind != K::Process) return kStatusObjectTypeMismatch;
+        }
+        if (start == 0) return kStatusInvalidParameter;
+        if (oa != 0) {
+            uint64_t name_p = 0;
+            if (!e.ReadU64(oa + 0x10, name_p)) return kStatusAccessViolation;
+            if (name_p != 0) return kStatusObjectNameInvalid; // threads have no name
+        }
+        // Validate the attribute list before creating anything.
+        uint64_t client_id_p = 0;
+        if (list != 0) {
+            uint64_t total = 0;
+            if (!e.ReadU64(list, total)) return kStatusAccessViolation;
+            if (total < 8 || (total - 8) % 0x20 != 0) return kStatusInvalidParameter;
+            for (uint64_t a = list + 8; a < list + total; a += 0x20) {
+                uint64_t attr = 0, size = 0, value = 0;
+                if (!e.ReadU64(a, attr) || !e.ReadU64(a + 8, size) || !e.ReadU64(a + 0x10, value)) return kStatusAccessViolation;
+                if ((attr & 0xFFFF) == 3 && size >= 16) { // PsAttributeClientId (0x10003, output)
+                    client_id_p = value;
+                    continue;
+                }
+                e.StopSyscall("PS_ATTRIBUTE " + Hex(attr) + " (size " + Hex(size) + ") not modelled");
+                return 0;
+            }
+        }
+        uint32_t id = 0;
+        const uint64_t h = NewGuestThread(*st, stats, start, param, &id);
+        auto o = st->handles.at(h);
+        o->suspend_count = (flags & 1) ? 1 : 0;
+        if ((flags & 4) && std::find(st->hidden_threads.begin(), st->hidden_threads.end(), id) == st->hidden_threads.end())
+            st->hidden_threads.push_back(id);
+        if (!e.WriteU64(handle_p, h)) return kStatusAccessViolation; // the thread exists, as on Windows
+        if (client_id_p) {
+            e.WriteU64(client_id_p, E::kGuestProcessId);
+            e.WriteU64(client_id_p + 8, id);
+        }
+        return kStatusSuccess;
+    });
+    // NtSuspendThread / NtResumeThread(Handle, PULONG PreviousSuspendCount). A recorded thread only
+    // keeps its count; suspending the running thread would never return.
+    auto thread_of = [st](uint64_t h, uint32_t& status) -> std::shared_ptr<K> {
+        auto it = st->handles.find(h);
+        if (it == st->handles.end()) { status = kStatusInvalidHandle; return nullptr; }
+        if (it->second->kind != K::Thread) { status = kStatusObjectTypeMismatch; return nullptr; }
+        status = kStatusSuccess;
+        return it->second;
+    };
+    ex.RegisterSyscall("NtSuspendThread", [thread_of](E& e) -> uint32_t {
+        const uint64_t h = e.SyscallArg(0);
+        uint32_t status = 0;
+        auto o = h == kCurrentThreadPseudo ? nullptr : thread_of(h, status);
+        if (h == kCurrentThreadPseudo || (o && o->thread_id == kTid)) {
+            e.StopSyscall("NtSuspendThread on the running thread: no other guest thread runs to resume it");
+            return 0;
+        }
+        if (!o) return status;
+        if (o->suspend_count >= 127) return 0xC000004A; // STATUS_SUSPEND_COUNT_EXCEEDED (MAXIMUM_SUSPEND_COUNT)
+        if (e.SyscallArg(1) && !e.WriteU32(e.SyscallArg(1), o->suspend_count)) return kStatusAccessViolation;
+        ++o->suspend_count;
+        return kStatusSuccess;
+    });
+    ex.RegisterSyscall("NtResumeThread", [thread_of](E& e) -> uint32_t {
+        const uint64_t h = e.SyscallArg(0);
+        uint32_t status = 0;
+        std::shared_ptr<K> o;
+        uint32_t previous = 0; // the running thread is not suspended
+        if (h != kCurrentThreadPseudo) {
+            o = thread_of(h, status);
+            if (!o) return status;
+            previous = o->suspend_count;
+        }
+        if (e.SyscallArg(1) && !e.WriteU32(e.SyscallArg(1), previous)) return kStatusAccessViolation;
+        if (o && o->suspend_count > 0) --o->suspend_count;
         return kStatusSuccess;
     });
 }
@@ -2175,6 +2757,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 
     RegisterNtSyscalls(ex, st);
     RegisterNtFileIo(ex, st);
+    RegisterNtSync(ex, st, config.stats);
 
     // ---- TLS (TEB inline slots) ----
     reg("TlsAlloc", [st](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -2340,7 +2923,14 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return nullptr;
     };
     constexpr uint32_t kErrorAlreadyExists = 183;
-    auto create_event = [new_handle, find_named](X64CpuState& cpu, X64HybridExecutor& e, bool manual, bool initial, const std::string& name) {
+    auto create_event = [st, new_handle, find_named](X64CpuState& cpu, X64HybridExecutor& e, bool manual, bool initial, const std::string& win32_name) {
+        const std::string name = Win32ObjectName(win32_name);
+        // A name another type of object holds: ERROR_INVALID_HANDLE (STATUS_OBJECT_TYPE_MISMATCH).
+        if (auto other = FindNamedObject(*st, name, false); other && other->kind != State::KObject::Event) {
+            SetLastError(e, kErrorInvalidHandle);
+            Ret(cpu, 0);
+            return true;
+        }
         if (auto o = find_named(name, State::KObject::Event)) {
             ++o->refs;
             Ret(cpu, new_handle(o));
@@ -2357,7 +2947,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     };
     reg("CreateEventW", [create_event](X64CpuState& cpu, X64HybridExecutor& e) {
-        const std::string name = e.Arg(3) ? Narrow(ReadW(e, e.Arg(3))) : std::string();
+        const std::string name = e.Arg(3) ? Utf16ToUtf8(ReadW(e, e.Arg(3))) : std::string();
         return create_event(cpu, e, e.Arg(1) != 0, e.Arg(2) != 0, name);
     });
     reg("CreateEventA", [create_event](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -2365,11 +2955,18 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return create_event(cpu, e, e.Arg(1) != 0, e.Arg(2) != 0, name);
     });
     reg("CreateEventExW", [create_event](X64CpuState& cpu, X64HybridExecutor& e) {
-        const std::string name = e.Arg(1) ? Narrow(ReadW(e, e.Arg(1))) : std::string();
+        const std::string name = e.Arg(1) ? Utf16ToUtf8(ReadW(e, e.Arg(1))) : std::string();
         const uint64_t flags = e.Arg(2); // CREATE_EVENT_MANUAL_RESET 1, CREATE_EVENT_INITIAL_SET 2
         return create_event(cpu, e, (flags & 1) != 0, (flags & 2) != 0, name);
     });
-    auto create_mutex = [new_handle, find_named](X64CpuState& cpu, X64HybridExecutor& e, bool owned, const std::string& name) {
+    auto create_mutex = [st, new_handle, find_named](X64CpuState& cpu, X64HybridExecutor& e, bool owned, const std::string& win32_name) {
+        const std::string name = Win32ObjectName(win32_name);
+        // A name another type of object holds: ERROR_INVALID_HANDLE (STATUS_OBJECT_TYPE_MISMATCH).
+        if (auto other = FindNamedObject(*st, name, false); other && other->kind != State::KObject::Mutex) {
+            SetLastError(e, kErrorInvalidHandle);
+            Ret(cpu, 0);
+            return true;
+        }
         if (auto o = find_named(name, State::KObject::Mutex)) {
             ++o->refs;
             Ret(cpu, new_handle(o));
@@ -2386,12 +2983,19 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     };
     reg("CreateMutexW", [create_mutex](X64CpuState& cpu, X64HybridExecutor& e) {
-        return create_mutex(cpu, e, e.Arg(1) != 0, e.Arg(2) ? Narrow(ReadW(e, e.Arg(2))) : std::string());
+        return create_mutex(cpu, e, e.Arg(1) != 0, e.Arg(2) ? Utf16ToUtf8(ReadW(e, e.Arg(2))) : std::string());
     });
     reg("CreateMutexA", [create_mutex](X64CpuState& cpu, X64HybridExecutor& e) {
         return create_mutex(cpu, e, e.Arg(1) != 0, e.Arg(2) ? e.ReadCString(e.Arg(2)) : std::string());
     });
-    auto create_semaphore = [new_handle, find_named](X64CpuState& cpu, X64HybridExecutor& e, int64_t initial, int64_t max, const std::string& name) {
+    auto create_semaphore = [st, new_handle, find_named](X64CpuState& cpu, X64HybridExecutor& e, int64_t initial, int64_t max, const std::string& win32_name) {
+        const std::string name = Win32ObjectName(win32_name);
+        // A name another type of object holds: ERROR_INVALID_HANDLE (STATUS_OBJECT_TYPE_MISMATCH).
+        if (auto other = FindNamedObject(*st, name, false); other && other->kind != State::KObject::Semaphore) {
+            SetLastError(e, kErrorInvalidHandle);
+            Ret(cpu, 0);
+            return true;
+        }
         if (max <= 0 || initial < 0 || initial > max) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
         if (auto o = find_named(name, State::KObject::Semaphore)) {
             ++o->refs;
@@ -2409,7 +3013,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     };
     reg("CreateSemaphoreW", [create_semaphore](X64CpuState& cpu, X64HybridExecutor& e) {
-        return create_semaphore(cpu, e, static_cast<int32_t>(e.Arg(1)), static_cast<int32_t>(e.Arg(2)), e.Arg(3) ? Narrow(ReadW(e, e.Arg(3))) : std::string());
+        return create_semaphore(cpu, e, static_cast<int32_t>(e.Arg(1)), static_cast<int32_t>(e.Arg(2)), e.Arg(3) ? Utf16ToUtf8(ReadW(e, e.Arg(3))) : std::string());
     });
     reg("CreateSemaphoreA", [create_semaphore](X64CpuState& cpu, X64HybridExecutor& e) {
         return create_semaphore(cpu, e, static_cast<int32_t>(e.Arg(1)), static_cast<int32_t>(e.Arg(2)), e.Arg(3) ? e.ReadCString(e.Arg(3)) : std::string());
@@ -2500,16 +3104,10 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
 
     // ---- threads: recorded, never scheduled (single-threaded executor) ----
-    auto create_thread = [st, stats, new_handle](X64HybridExecutor& e, uint64_t start, uint64_t param, uint64_t tid_out) {
-        auto o = std::make_shared<State::KObject>();
-        o->kind = State::KObject::Thread;
-        const uint64_t h = new_handle(o);
-        const uint32_t id = st->next_thread_id;
-        st->next_thread_id += 4;
-        o->thread_id = id;
+    auto create_thread = [st, stats](X64HybridExecutor& e, uint64_t start, uint64_t param, uint64_t tid_out) {
+        uint32_t id = 0;
+        const uint64_t h = NewGuestThread(*st, stats, start, param, &id);
         if (tid_out) e.WriteU32(tid_out, id);
-        if (stats) stats->threads.push_back({start, param, h, id});
-        st->threads.push_back({id, start});
         return h;
     };
     reg("CreateThread", [create_thread](X64CpuState& cpu, X64HybridExecutor& e) {

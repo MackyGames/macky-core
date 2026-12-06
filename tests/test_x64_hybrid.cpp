@@ -15,8 +15,10 @@
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
+#include <utility>
 #include <set>
 #include <vector>
 #include <ctime>
@@ -1148,6 +1150,323 @@ void TestNtFileIo() {
                  "GLOBALROOT, NTSTATUS) OK" << std::endl;
 }
 
+// ---- NT synchronization objects (x64_shims_crt.cpp, RegisterNtSync) ----
+// Events (manual / auto), semaphores, mutants, waits (single, WaitAny, WaitAll, timeouts that move the
+// guest clock, the infinite wait that stops the run), names shared with kernel32, DuplicateHandle and
+// NtCreateThreadEx, called as a guest does: through the ntdll stub (SYSCALL) or the ntdll import.
+void TestNtSync() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::RegisterX64CrtAndKernelBaseShims(ex);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader's export tables
+    assert(E::SyscallNumber("NtCreateEvent") == 3 && E::SyscallNumber("NtCreateThreadEx") == 7);
+    assert(E::SyscallNumber("NtDelayExecution") == 0x38 && E::SyscallNumber("NtQueryMutant") == 0x42);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    for (const char* f : {"NtCreateEvent", "ZwOpenEvent", "NtWaitForMultipleObjects", "NtDelayExecution", "ZwReleaseMutant"})
+        assert(FindExport(ex, ntdll, f) == ex.SyscallStub(f));
+
+    const uint64_t kH = kData, kH2 = kData + 8, kPrev = kData + 0x10, kTimeout = kData + 0x18, kInfo = kData + 0x20,
+                   kRet = kData + 0x28, kOa = kData + 0x80, kUstr = kData + 0xC0, kWide = kData + 0x100,
+                   kHandles = kData + 0x300, kAttr = kData + 0x400, kCid = kData + 0x440;
+    bool via_stub = true; // alternates: SYSCALL through the stub, or the ntdll import (ZwXxx)
+    auto sys = [&](const char* nt_name, std::initializer_list<uint64_t> args) {
+        const std::string n = nt_name;
+        via_stub = !via_stub;
+        const uint64_t target = via_stub ? ex.SyscallStub(n) : ex.AddImportTrampoline("ntdll.dll", "Zw" + n.substr(2));
+        return static_cast<uint32_t>(ex.CallGuest(target, args));
+    };
+    auto k32 = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        return ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+    };
+    auto u64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+    auto i32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return static_cast<int32_t>(v); };
+    auto last_error = [&] { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+    auto put_wide = [&](uint64_t va, const std::string& s) {
+        std::u16string w = macky::Utf8ToUtf16(s);
+        w.push_back(0);
+        assert(ex.WriteMem(va, w.data(), 2 * w.size()));
+    };
+    // OBJECT_ATTRIBUTES at kOa; an empty name = unnamed (ObjectName NULL).
+    auto set_oa = [&](const std::string& name, uint32_t attrs) {
+        uint8_t oa[0x30] = {};
+        const uint32_t len = 0x30;
+        std::memcpy(oa, &len, 4);
+        std::memcpy(oa + 0x18, &attrs, 4);
+        if (!name.empty()) {
+            const std::u16string w = macky::Utf8ToUtf16(name);
+            assert(ex.WriteMem(kWide, w.data(), 2 * w.size()));
+            const uint16_t l = static_cast<uint16_t>(2 * w.size());
+            ex.WriteMem(kUstr, &l, 2);
+            ex.WriteMem(kUstr + 2, &l, 2);
+            ex.WriteU64(kUstr + 8, kWide);
+            const uint64_t p = kUstr;
+            std::memcpy(oa + 0x10, &p, 8);
+        }
+        assert(ex.WriteMem(kOa, oa, sizeof(oa)));
+        return kOa;
+    };
+    constexpr uint64_t kAll = 0x1F0003; // EVENT_ALL_ACCESS
+    constexpr uint32_t kTimeoutStatus = 0x102;
+    auto new_event = [&](uint64_t type, bool initial) {
+        assert(sys("NtCreateEvent", {kH, kAll, 0, type, initial ? 1u : 0u}) == 0);
+        return u64(kH);
+    };
+    auto poll = [&](uint64_t h) { // NtWaitForSingleObject with a zero timeout
+        ex.WriteU64(kTimeout, 0);
+        return sys("NtWaitForSingleObject", {h, 0, kTimeout});
+    };
+    auto query_event = [&](uint64_t h, int32_t& type, int32_t& state) {
+        assert(sys("NtQueryEvent", {h, 0, kInfo, 8, kRet}) == 0 && i32(kRet) == 8);
+        type = i32(kInfo);
+        state = i32(kInfo + 4);
+    };
+
+    // 1. Manual-reset (NotificationEvent): stays signaled through waits; Set/Reset/Pulse/Clear report
+    //    the previous state; NtQueryEvent's EVENT_BASIC_INFORMATION.
+    {
+        const uint64_t h = new_event(0, false);
+        assert(h != 0 && poll(h) == kTimeoutStatus);
+        ex.WriteU32(kPrev, 7);
+        assert(sys("NtSetEvent", {h, kPrev}) == 0 && i32(kPrev) == 0);
+        assert(poll(h) == 0 && poll(h) == 0);
+        int32_t type = -1, state = -1;
+        query_event(h, type, state);
+        assert(type == 0 && state == 1);
+        assert(sys("NtQueryEvent", {h, 0, kInfo, 4, 0}) == 0xC0000004); // STATUS_INFO_LENGTH_MISMATCH
+        assert(sys("NtQueryEvent", {h, 1, kInfo, 8, 0}) == 0xC0000003); // STATUS_INVALID_INFO_CLASS
+        assert(sys("NtResetEvent", {h, kPrev}) == 0 && i32(kPrev) == 1 && poll(h) == kTimeoutStatus);
+        assert(sys("NtSetEvent", {h, 0}) == 0 && sys("NtClearEvent", {h}) == 0 && poll(h) == kTimeoutStatus);
+        assert(sys("NtSetEvent", {h, 0}) == 0 && sys("NtPulseEvent", {h, kPrev}) == 0 && i32(kPrev) == 1);
+        query_event(h, type, state);
+        assert(state == 0); // a pulse with no waiter leaves the event reset
+        assert(sys("NtClose", {h}) == 0 && sys("NtSetEvent", {h, 0}) == 0xC0000008); // STATUS_INVALID_HANDLE
+        assert(sys("NtCreateEvent", {kH, kAll, 0, 2, 0}) == 0xC000000D); // no such EVENT_TYPE
+    }
+    // 2. Auto-reset (SynchronizationEvent): one wait consumes the signal.
+    {
+        const uint64_t h = new_event(1, true);
+        int32_t type = -1, state = -1;
+        query_event(h, type, state);
+        assert(type == 1 && state == 1);
+        assert(poll(h) == 0 && poll(h) == kTimeoutStatus);
+        assert(sys("NtSetEvent", {h, 0}) == 0 && poll(h) == 0 && poll(h) == kTimeoutStatus);
+        // A semaphore handle where an event is expected: STATUS_OBJECT_TYPE_MISMATCH.
+        assert(sys("NtCreateSemaphore", {kH2, 0x1F0003, 0, 0, 1}) == 0);
+        assert(sys("NtSetEvent", {u64(kH2), 0}) == 0xC0000024);
+        assert(sys("NtClose", {u64(kH2)}) == 0 && sys("NtClose", {h}) == 0);
+    }
+    // 3. Timeouts move the guest clock: relative (negative, 100 ns units), absolute (a FILETIME), and
+    //    NtDelayExecution; NtYieldExecution has no other thread to run.
+    {
+        const uint64_t h = new_event(0, false);
+        const uint64_t t0 = k32("GetTickCount64", {});
+        ex.WriteU64(kTimeout, static_cast<uint64_t>(-10000000ll)); // 1 s
+        assert(sys("NtWaitForSingleObject", {h, 1 /* alertable: no APC is ever queued */, kTimeout}) == kTimeoutStatus);
+        const uint64_t t1 = k32("GetTickCount64", {});
+        assert(t1 - t0 >= 1000 && t1 - t0 < 1100);
+        k32("GetSystemTimeAsFileTime", {kRet});
+        ex.WriteU64(kTimeout, u64(kRet) + 50000000ull); // now + 5 s, absolute
+        assert(sys("NtWaitForSingleObject", {h, 0, kTimeout}) == kTimeoutStatus);
+        const uint64_t t2 = k32("GetTickCount64", {});
+        assert(t2 - t1 >= 5000 && t2 - t1 < 5100);
+        ex.WriteU64(kTimeout, u64(kRet)); // a deadline already past: an immediate timeout
+        assert(sys("NtWaitForSingleObject", {h, 0, kTimeout}) == kTimeoutStatus);
+        ex.WriteU64(kTimeout, static_cast<uint64_t>(-20000000ll)); // 2 s
+        assert(sys("NtDelayExecution", {0, kTimeout}) == 0);
+        const uint64_t t3 = k32("GetTickCount64", {});
+        assert(t3 - t2 >= 2000 && t3 - t2 < 2100);
+        assert(sys("NtYieldExecution", {}) == 0x40000024); // STATUS_NO_YIELD_PERFORMED
+        // The pseudo handles: the running process and thread are never signaled.
+        assert(poll(~0ull) == kTimeoutStatus && poll(~0ull - 1) == kTimeoutStatus);
+        assert(poll(0x7777770) == 0xC0000008);
+        sys("NtClose", {h});
+    }
+    // 4. WaitAny (first signaled in array order, STATUS_WAIT_0 + index) and WaitAll (all at once, or
+    //    nothing changes).
+    {
+        const uint64_t manual = new_event(0, false), autoe = new_event(1, true);
+        assert(sys("NtCreateSemaphore", {kH, 0x1F0003, 0, 1, 2}) == 0);
+        const uint64_t sem = u64(kH);
+        auto set_handles = [&](std::initializer_list<uint64_t> hs) {
+            uint64_t at = kHandles;
+            for (uint64_t h : hs) { ex.WriteU64(at, h); at += 8; }
+        };
+        auto wait_n = [&](uint64_t n, uint64_t type) {
+            ex.WriteU64(kTimeout, 0);
+            return sys("NtWaitForMultipleObjects", {n, kHandles, type, 0, kTimeout});
+        };
+        auto sem_count = [&] {
+            assert(sys("NtQuerySemaphore", {sem, 0, kInfo, 8, 0}) == 0);
+            return i32(kInfo);
+        };
+        set_handles({manual, sem, autoe});
+        assert(wait_n(3, 1) == 1 && sem_count() == 0); // the semaphore (index 1) counts down
+        assert(wait_n(3, 1) == 2);                     // then the auto-reset event, which resets
+        assert(wait_n(3, 1) == kTimeoutStatus);
+        assert(sys("NtReleaseSemaphore", {sem, 1, kPrev}) == 0 && i32(kPrev) == 0 && sem_count() == 1);
+        assert(wait_n(3, 0) == kTimeoutStatus && sem_count() == 1); // WaitAll: manual not set, nothing taken
+        assert(sys("NtSetEvent", {manual, 0}) == 0);
+        assert(wait_n(2, 0) == 0 && sem_count() == 0); // manual + semaphore together
+        assert(sys("NtSetEvent", {autoe, 0}) == 0);
+        assert(sys("NtReleaseSemaphore", {sem, 1, 0}) == 0);
+        assert(wait_n(3, 0) == 0 && sem_count() == 0 && poll(autoe) == kTimeoutStatus && poll(manual) == 0);
+        set_handles({manual, manual});
+        assert(wait_n(2, 0) == 0xC0000030); // STATUS_INVALID_PARAMETER_MIX: one object twice in WaitAll
+        assert(wait_n(2, 1) == 0);           // WaitAny accepts it
+        assert(wait_n(0, 1) == 0xC00000EF && wait_n(65, 1) == 0xC00000EF); // STATUS_INVALID_PARAMETER_1
+        assert(wait_n(1, 2) == 0xC00000F1);                                // STATUS_INVALID_PARAMETER_3
+        set_handles({manual, 0x7777770});
+        assert(wait_n(2, 1) == 0xC0000008);
+        // Semaphore limits.
+        assert(sys("NtReleaseSemaphore", {sem, 3, 0}) == 0xC0000047); // STATUS_SEMAPHORE_LIMIT_EXCEEDED
+        assert(sys("NtReleaseSemaphore", {sem, 0, 0}) == 0xC000000D);
+        assert(sys("NtCreateSemaphore", {kH, 0x1F0003, 0, 3, 2}) == 0xC000000D);
+        for (uint64_t h : {manual, autoe, sem}) assert(sys("NtClose", {h}) == 0);
+    }
+    // 5. Mutants: recursive ownership, MUTANT_BASIC_INFORMATION, release by a non-owner.
+    {
+        assert(sys("NtCreateMutant", {kH, 0x1F0001, 0, 1}) == 0);
+        const uint64_t m = u64(kH);
+        auto info = [&](int32_t& count, int owned) {
+            assert(sys("NtQueryMutant", {m, 0, kInfo, 8, 0}) == 0);
+            count = i32(kInfo);
+            uint8_t o = 9;
+            ex.ReadMem(kInfo + 4, &o, 1);
+            assert(o == owned);
+        };
+        int32_t count = 0;
+        info(count, 1);
+        assert(count == 0);
+        assert(poll(m) == 0); // the owner waits again: recursion 2
+        info(count, 1);
+        assert(count == -1);
+        assert(sys("NtReleaseMutant", {m, kPrev}) == 0 && i32(kPrev) == -1);
+        assert(sys("NtReleaseMutant", {m, kPrev}) == 0 && i32(kPrev) == 0);
+        info(count, 0);
+        assert(count == 1);
+        assert(sys("NtReleaseMutant", {m, 0}) == 0xC0000046); // STATUS_MUTANT_NOT_OWNED
+        // kernel32's ReleaseMutex / WaitForSingleObject on the same object.
+        assert(k32("WaitForSingleObject", {m, 0}) == 0 && k32("ReleaseMutex", {m}) == 1);
+        assert(sys("NtClose", {m}) == 0);
+    }
+    // 6. NT <-> Win32 on one object table: handles, waits and names.
+    {
+        // An NT event signaled and waited on by kernel32, and the other way round.
+        const uint64_t nt_ev = new_event(1, false);
+        assert(k32("SetEvent", {nt_ev}) == 1 && poll(nt_ev) == 0);
+        assert(sys("NtSetEvent", {nt_ev, 0}) == 0 && k32("WaitForSingleObject", {nt_ev, 0}) == 0);
+        assert(k32("WaitForSingleObject", {nt_ev, 0}) == kTimeoutStatus); // WAIT_TIMEOUT
+        const uint64_t w32_ev = k32("CreateEventW", {0, 1, 0, 0});
+        assert(w32_ev != 0 && sys("NtSetEvent", {w32_ev, 0}) == 0 && poll(w32_ev) == 0);
+        int32_t type = -1, state = -1;
+        query_event(w32_ev, type, state);
+        assert(type == 0 && state == 1);
+        assert(sys("NtClose", {w32_ev}) == 0 && k32("CloseHandle", {nt_ev}) == 1);
+        assert(k32("CloseHandle", {nt_ev}) == 0 && last_error() == 6);
+
+        // A kernel32 name ("Local" = the session's BaseNamedObjects) opened by its NT name.
+        put_wide(kWide + 0x100, "MackyEvent");
+        const uint64_t named = k32("CreateEventW", {0, 1, 0, kWide + 0x100});
+        assert(named != 0 && last_error() == 0);
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("\\Sessions\\1\\BaseNamedObjects\\MackyEvent", 0)}) == 0);
+        const uint64_t opened = u64(kH);
+        assert(opened != named && sys("NtSetEvent", {opened, 0}) == 0 && k32("WaitForSingleObject", {named, 0}) == 0);
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("\\Sessions\\1\\BaseNamedObjects\\Local\\MackyEvent", 0)}) == 0);
+        sys("NtClose", {u64(kH)});
+        // Names are case-sensitive unless OBJ_CASE_INSENSITIVE.
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("\\Sessions\\1\\BaseNamedObjects\\mackyevent", 0)}) == 0xC0000034);
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("\\Sessions\\1\\BaseNamedObjects\\mackyevent", 0x40)}) == 0);
+        sys("NtClose", {u64(kH)});
+        // Creating an existing name: STATUS_OBJECT_NAME_COLLISION, or with OBJ_OPENIF the same object and
+        // STATUS_OBJECT_NAME_EXISTS; another type: STATUS_OBJECT_TYPE_MISMATCH.
+        const uint64_t name_oa = set_oa("\\Sessions\\1\\BaseNamedObjects\\MackyEvent", 0);
+        assert(sys("NtCreateEvent", {kH, kAll, name_oa, 0, 0}) == 0xC0000035);
+        assert(sys("NtCreateEvent", {kH, kAll, set_oa("\\Sessions\\1\\BaseNamedObjects\\MackyEvent", 0x80), 0, 0}) == 0x40000000);
+        const uint64_t same = u64(kH);
+        assert(sys("NtSetEvent", {same, 0}) == 0 && poll(named) == 0);
+        assert(sys("NtCreateSemaphore", {kH, 0x1F0003, set_oa("\\Sessions\\1\\BaseNamedObjects\\MackyEvent", 0x80), 0, 1}) == 0xC0000024);
+        assert(sys("NtOpenSemaphore", {kH, 0x1F0003, set_oa("\\Sessions\\1\\BaseNamedObjects\\MackyEvent", 0)}) == 0xC0000024);
+        // An NT name in \BaseNamedObjects is kernel32's "Global\" name.
+        assert(sys("NtCreateEvent", {kH, kAll, set_oa("\\BaseNamedObjects\\MackyGlobal", 0), 0, 1}) == 0);
+        const uint64_t global_nt = u64(kH);
+        put_wide(kWide + 0x100, "Global\\MackyGlobal");
+        const uint64_t global_w32 = k32("CreateEventW", {0, 1, 0, kWide + 0x100});
+        assert(global_w32 != 0 && last_error() == 183); // ERROR_ALREADY_EXISTS
+        assert(k32("WaitForSingleObject", {global_w32, 0}) == 0);
+        put_wide(kWide + 0x100, "MackyGlobal"); // the session's namespace: another object
+        const uint64_t local_w32 = k32("CreateEventW", {0, 1, 0, kWide + 0x100});
+        assert(local_w32 != 0 && last_error() == 0);
+        // kernel32 on a name held by another type of object: ERROR_INVALID_HANDLE.
+        put_wide(kWide + 0x100, "Global\\MackyGlobal");
+        assert(k32("CreateMutexW", {0, 0, kWide + 0x100}) == 0 && last_error() == 6);
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("\\BaseNamedObjects\\Nobody", 0)}) == 0xC0000034); // NAME_NOT_FOUND
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("relative", 0)}) == 0xC000003B);              // PATH_SYNTAX_BAD
+        // The name goes with the last handle.
+        for (uint64_t h : {global_nt, global_w32}) assert(sys("NtClose", {h}) == 0);
+        assert(sys("NtOpenEvent", {kH, kAll, set_oa("\\BaseNamedObjects\\MackyGlobal", 0)}) == 0xC0000034);
+        for (uint64_t h : {named, opened, same, local_w32}) assert(sys("NtClose", {h}) == 0);
+    }
+    // 7. DuplicateHandle / NtDuplicateObject on an NT event: both handles name one object.
+    {
+        const uint64_t h = new_event(1, false);
+        assert(k32("DuplicateHandle", {~0ull, h, ~0ull, kH2, 0, 0, 2 /* DUPLICATE_SAME_ACCESS */}) == 1);
+        const uint64_t dup = u64(kH2);
+        assert(dup != h && sys("NtSetEvent", {dup, 0}) == 0 && poll(h) == 0 && poll(dup) == kTimeoutStatus);
+        assert(sys("NtDuplicateObject", {~0ull, h, ~0ull, kH2, 0, 0, 2}) == 0);
+        const uint64_t dup2 = u64(kH2);
+        assert(sys("NtClose", {h}) == 0); // the duplicates keep the object
+        assert(sys("NtSetEvent", {dup2, 0}) == 0 && k32("WaitForSingleObject", {dup, 0}) == 0);
+        assert(sys("NtClose", {dup}) == 0 && sys("NtClose", {dup2}) == 0);
+    }
+    // 8. NtCreateThreadEx: the same record as CreateThread (never scheduled), CLIENT_ID through the
+    //    attribute list, CREATE_SUSPENDED + NtResumeThread / NtSuspendThread counts.
+    {
+        // PS_ATTRIBUTE_LIST { TotalLength; PS_ATTRIBUTE { Attribute, Size, ValuePtr, ReturnLength } }
+        ex.WriteU64(kAttr, 8 + 0x20);
+        ex.WriteU64(kAttr + 8, 0x10003); // PsAttributeClientId
+        ex.WriteU64(kAttr + 0x10, 16);
+        ex.WriteU64(kAttr + 0x18, kCid);
+        ex.WriteU64(kAttr + 0x20, 0);
+        assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, ~0ull, kCode, 0x2710, 0x45, 0, 0, 0, kAttr}) == 0);
+        const uint64_t t = u64(kH);
+        assert(u64(kCid) == E::kGuestProcessId && u64(kCid + 8) == k32("GetThreadId", {t}));
+        assert(sys("NtQueryInformationThread", {t, 0x11, kInfo, 1, 0}) == 0);
+        uint8_t hidden = 0;
+        ex.ReadMem(kInfo, &hidden, 1);
+        assert(hidden == 1); // THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER (4)
+        assert(sys("NtResumeThread", {t, kPrev}) == 0 && i32(kPrev) == 1); // created suspended (1)
+        assert(sys("NtResumeThread", {t, kPrev}) == 0 && i32(kPrev) == 0);
+        assert(sys("NtSuspendThread", {t, kPrev}) == 0 && i32(kPrev) == 0);
+        assert(sys("NtResumeThread", {t, kPrev}) == 0 && i32(kPrev) == 1);
+        assert(poll(t) == kTimeoutStatus); // never runs, never exits
+        assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, 0x7777770, kCode, 0, 0, 0, 0, 0, 0}) == 0xC0000008);
+        assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, ~0ull, 0, 0, 0, 0, 0, 0, 0}) == 0xC000000D);
+        assert(k32("CloseHandle", {t}) == 1);
+    }
+    // 9. An infinite wait nothing can satisfy stops the run (one guest thread: it would block forever).
+    {
+        const uint64_t h = new_event(0, false);
+        Code d;
+        d.Emit({0x48, 0xB9}); d.Imm64(h);                                                   // mov rcx, h
+        d.Emit({0x31, 0xD2, 0x45, 0x31, 0xC0});                                             // xor edx, edx; xor r8d, r8d
+        d.Emit({0x4C, 0x8B, 0xD1});                                                         // mov r10, rcx
+        d.Emit({0xB8}); d.Imm32(static_cast<uint32_t>(E::SyscallNumber("NtWaitForSingleObject"))); // mov eax, n
+        d.Emit({0x0F, 0x05, 0xC3});                                                         // syscall; ret
+        assert(ex.WriteMem(kCode, d.b.data(), d.b.size()));
+        X64RunResult r = ex.Run(kCode, 100);
+        assert(r.reason == X64StopReason::Syscall && r.error.find("NtWaitForSingleObject") != std::string::npos);
+        assert(r.error.find("block forever") != std::string::npos && r.error.find("event") != std::string::npos);
+        // Once set, the same SYSCALL returns STATUS_WAIT_0.
+        assert(sys("NtSetEvent", {h, 0}) == 0);
+        r = ex.Run(kCode, 100);
+        assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0);
+    }
+    std::cout << "[x64_hybrid] NT sync objects (events, semaphores, mutants, waits, names, Win32 interop, threads) OK" << std::endl;
+}
+
 // ---- SYSTEMTIME / FILETIME family and time zones (x64_time.cpp) ----
 // Calls the functions the way a guest that resolves them by hash does: through the export tables of
 // the synthetic kernel32 / kernelbase / ntdll (FindExport) with CallGuest, so the Windows x64 ABI,
@@ -1628,7 +1947,7 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    X64RunResult r = ex.RunFromEntry(13152348); // FileTimeToSystemTime was dispatched at step 13152081
+    X64RunResult r = ex.RunFromEntry(13216999); // FileTimeToSystemTime is dispatched at step 13216732
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -2511,13 +2830,21 @@ void TestExceptions() {
 //    No VEH is registered. Five such traps (0x143778d44, 0x14377965c, 0x14377966a, 0x14377966b, 0x14379f2d8),
 //    each resumed at the decrypted code. Then NtSetInformationThread(-2, ThreadHideFromDebugger, NULL, 0)
 //    (wrapper 0x1438c63c2).
-//  - Stop (273,179,125 steps; the counts before it also grew with the two syscalls and the exception exports
-//    added to ntdll, which the export walks above visit): syscall 3, NtCreateEvent (not implemented), from the
-//    `syscall; ret` gadget at 0x4000106f0 (the anti-tamper's RWX page). Arguments: &handle, EVENT_ALL_ACCESS
-//    (0x1F0003), OBJECT_ATTRIBUTES without a name (Attributes 0x20), NotificationEvent. Called by the
-//    CreateEvent-like helper 0x14389b794 (wrapper 0x1438c701a) from 0x1437a0005, in the function decrypted at
-//    0x14379f2d8, which then stores the handle at [0x1453ddc38] and calls 0x1437a0538 (still encrypted).
-//    Next subsystem: NT synchronization objects (events, then likely threads).
+//  - NtCreateEvent (number 3) from the `syscall; ret` gadget at 0x4000106f0 (the anti-tamper's RWX page):
+//    &handle, EVENT_ALL_ACCESS (0x1F0003), OBJECT_ATTRIBUTES without a name (Attributes 0x20), NotificationEvent.
+//    Called by the CreateEvent-like helper 0x14389b794 (wrapper 0x1438c701a) from 0x1437a0005, in the function
+//    decrypted at 0x14379f2d8, which stores the handle at [0x1453ddc38] and calls 0x1437a0538 (decrypted on #UD
+//    next). NT synchronization objects share State::handles with kernel32's (RegisterNtSync). Then NtSetEvent and
+//    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
+//    an attribute list with the CLIENT_ID): start 0x1437afe08 (param 0) and 0x1437abd74 (param 0x2710), recorded and
+//    never scheduled, like the two worker threads. No NT wait so far. Thirteen distinct #UD traps in all (eighteen
+//    deliveries: five functions are decrypted twice), every one resumed by the hook with NtContinue.
+//  - Stop (277,831,813 steps; 273,179,125 before NtCreateEvent, with the services appended to ntdll at 0x38+):
+//    UnsupportedInstruction at 0x1436f7455, `66 0f 38 10 d1` = PBLENDVB xmm2, xmm1 (SSE4.1, non-VEX, implicit XMM0
+//    mask). It is the SSE4.2 path of an MSVC STL vectorized minimum over uint64 (psubq bias + pcmpgtq + pblendvb;
+//    0x1436f73e0, reached through the jmp at 0x1436f8670; the ISA flags at [0x1450dad1c] choose AVX2 (0x20) or
+//    SSE4.2 (4)), called from 0x14379ccdf (decrypted code) on four addresses stored at [rbp+0x50..0x68].
+//    Next subsystem: the interpreter's SSE4.1 variable blends (PBLENDVB / BLENDVPS / BLENDVPD, 66 0F 38 10/14/15).
 //  - WinMain (0x1401221b0) is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -2676,24 +3003,29 @@ void TestAomRetoldPrologue() {
         // The random family ran (RtlGenRandom: 16 bytes into .data (0x1453e4838), twice 32 bytes on the stack, all
         // from 0x143923601), then the 6 MB view of athens.dat was scanned.
         assert(called("SystemFunction036"));
-        // Encrypted functions decrypted on #UD (see the comment above): five C000001D, each taken by the
+        // Encrypted functions decrypted on #UD (see the comment above): C000001D only, each taken by the
         // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
-        assert(exc.delivered == 5 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 5);
-        assert(exc.nt_continue == 5 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        assert(exc.delivered == 18 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 18);
+        assert(exc.nt_continue == 18 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
-        const uint64_t first_rips[] = {0x143778d44ull, 0x14377965cull, 0x14377966aull, 0x14377966bull, 0x14379f2d8ull};
-        assert(trace.size() == 5);
+        const std::pair<uint64_t, uint64_t> traps[] = {
+            {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1},
+            {0x1437a0538ull, 1}, {0x1437a0f58ull, 1}, {0x1437b06f4ull, 2}, {0x1437b0729ull, 2}, {0x1437b0730ull, 2},
+            {0x1437b0933ull, 2}, {0x1437b072aull, 2}, {0x1437a0534ull, 1}};
+        assert(trace.size() == std::size(traps));
         for (size_t i = 0; i < trace.size(); ++i) {
-            assert(trace[i].rip == first_rips[i] && trace[i].count == 1);
+            assert(trace[i].rip == traps[i].first && trace[i].count == traps[i].second);
             assert(trace[i].handler == "Wow64PrepareForException 0x143896b99" && trace[i].outcome.rfind("NtContinue -> ", 0) == 0);
         }
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11), from 0x1438c63c2
-        // Stop: NtCreateEvent (number 3) from the anti-tamper's `syscall; ret` gadget in its RWX page, not implemented
-        // yet: the next subsystem (NT synchronization objects).
-        assert(r.reason == X64StopReason::Syscall);
-        assert(r.rip == 0x4000106f0ull);
-        assert(r.error.find("NtCreateEvent") != std::string::npos);
-        assert(r.steps == 273179125ull);
+        // NT synchronization objects and threads (see the comment above).
+        assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
+        assert(stats.threads.size() == 4 && stats.threads[2].start == 0x1437afe08ull && stats.threads[2].param == 0 &&
+               stats.threads[3].start == 0x1437abd74ull && stats.threads[3].param == 0x2710);
+        // Stop: PBLENDVB (SSE4.1) in the STL's vectorized uint64 minimum, not implemented by the interpreter yet.
+        assert(r.reason == X64StopReason::UnsupportedInstruction);
+        assert(r.rip == 0x1436f7455ull);
+        assert(r.steps == 277831813ull);
     }
 }
 
@@ -2711,6 +3043,7 @@ int main() {
     TestPrintfFormatter();
     TestPrintfFamily();
     TestNtFileIo();
+    TestNtSync();
     TestTimeConversions();
     TestTimeClockAndZones();
     TestHostTimeZone();
