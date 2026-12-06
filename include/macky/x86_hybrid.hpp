@@ -239,6 +239,19 @@ public:
     // straight to it on the GPU (no readback); the frame callback is then only for captures.
     void SetPresentMetalLayer(void* ca_metal_layer) { present_layer_ = ca_metal_layer; }
     void* PresentMetalLayer() const { return present_layer_; }
+    // Shown area of the back buffer (pixels): the host window is smaller than the back buffer
+    // (e.g. Sims 2 shrinks it by 10 px), so only x, y, w, h reach the screen. Clear = all of it.
+    // Applied by the bridge on every present (MetalBackend::SetPresentSourceRect).
+    void SetPresentSourceRect(int32_t x, int32_t y, int32_t w, int32_t h) {
+        present_src_ = {x, y, w, h};
+        present_src_set_ = w > 0 && h > 0;
+    }
+    void ClearPresentSourceRect() { present_src_set_ = false; }
+    bool PresentSourceRect(int32_t out[4]) const {
+        if (!present_src_set_) return false;
+        for (int i = 0; i < 4; ++i) out[i] = present_src_[i];
+        return true;
+    }
 
     struct HostWindowEvent {
         uint32_t message = 0;
@@ -603,6 +616,8 @@ private:
     uint32_t tls_block_size_ = 4096u;
     PresentFrameCallback present_cb_;
     void* present_layer_ = nullptr;
+    std::array<int32_t, 4> present_src_{};
+    bool present_src_set_ = false;
     std::mutex host_events_mutex_;
     win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_
     win32kbd::KeyStateTable sync_keys_;  // guarded by host_events_mutex_

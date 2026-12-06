@@ -2237,6 +2237,83 @@ void TestPresentToLayer(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] present_layer: render target presented to a CAMetalLayer on the GPU, no readback OK.\n";
 }
 
+// ---- present_source_rect: SetPresentSourceRect crops the shown area (the host window is smaller than
+// the back buffer: no strip of the clear color). The drawable is read back (SetPresentReadback); each size gets its own layer because a
+// prefetched drawable keeps the size it was requested with.
+void TestPresentSourceRect(macky::MetalBackend& gpu) {
+    struct Size { double w, h; };
+    constexpr uint32_t kBg = 0xFF404080u, kGreen = 0xFF00FF00u, kRed = 0xFFFF0000u;
+    auto present = [&](uint64_t rt, uint32_t dw, uint32_t dh) {
+        id layer = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")), sel_registerName("new"));
+        assert(layer);
+        reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(layer, sel_registerName("setDrawableSize:"), Size{double(dw), double(dh)});
+        gpu.SetPresentLayer(layer);
+        assert(gpu.HasPresentLayer());
+        gpu.SetPresentReadback(true);
+        const bool presented = gpu.PresentRenderTargetToLayer(rt);
+        assert(presented);
+        std::vector<uint32_t> px(size_t(dw) * dh);
+        const bool ok = gpu.ReadLastPresented(px.data(), dw, dh);
+        assert(ok);
+        gpu.SetPresentReadback(false);
+        gpu.SetPresentLayer(nullptr);
+        reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
+        return px;
+    };
+    const uint64_t rt = gpu.CreateRenderTarget(64, 48);
+    // Back buffer 64x48 of the clear color; the "window" is its 54x38 top-left corner (green) and a
+    // red 4x4 marks (10, 10).
+    gpu.ClearRenderTarget(rt, 1, kBg, 1.0f, nullptr, 0);
+    const int32_t window[4] = {0, 0, 54, 38};
+    gpu.ClearRenderTarget(rt, 1, kGreen, 1.0f, window, 1);
+    const int32_t mark[4] = {10, 10, 14, 14};
+    gpu.ClearRenderTarget(rt, 1, kRed, 1.0f, mark, 1);
+
+    // Without a rectangle: the whole back buffer, 1:1 (as before); the full rectangle is the same.
+    std::vector<uint32_t> px = present(rt, 64, 48);
+    ExpectSample("whole target, 1:1: window", px[5 * 64 + 5], kGreen, 0);
+    ExpectSample("whole target, 1:1: strip right", px[5 * 64 + 60], kBg, 0);
+    ExpectSample("whole target, 1:1: strip bottom", px[44 * 64 + 5], kBg, 0);
+    gpu.SetPresentSourceRect(0, 0, 64, 48);
+    const std::vector<uint32_t> full = present(rt, 64, 48);
+    assert(full == px);
+    gpu.ClearPresentSourceRect();
+    assert(present(rt, 64, 48) == px);
+
+    // Stretched into the shrunken window without a rectangle: the strip leaks into the last column.
+    px = present(rt, 54, 38);
+    assert(px[37 * 54 + 53] != kGreen);
+    // With the rectangle: only the window, 1:1, no strip.
+    gpu.SetPresentSourceRect(0, 0, 54, 38);
+    px = present(rt, 54, 38);
+    for (uint32_t y = 0; y < 38; ++y) {
+        for (uint32_t x = 0; x < 54; ++x) {
+            const bool in_mark = x >= 10 && x < 14 && y >= 10 && y < 14;
+            assert(px[y * 54 + x] == (in_mark ? kRed : kGreen));
+        }
+    }
+    // An offset rectangle: (10, 10, 20, 20) starts at the red mark.
+    gpu.SetPresentSourceRect(10, 10, 20, 20);
+    px = present(rt, 20, 20);
+    ExpectSample("offset rect: mark", px[0], kRed, 0);
+    ExpectSample("offset rect: mark end", px[3 * 20 + 3], kRed, 0);
+    ExpectSample("offset rect: after the mark", px[4 * 20 + 4], kGreen, 0);
+    // Scaled (2x, linear): the corner still comes from the rectangle.
+    px = present(rt, 40, 40);
+    ExpectSample("offset rect x2: mark", px[1 * 40 + 1], kRed, 0);
+    ExpectSample("offset rect x2: far corner", px[38 * 40 + 38], kGreen, 0);
+    // A rectangle beyond the target is clamped (here to the strip); an empty one counts as none.
+    gpu.SetPresentSourceRect(56, 40, 100, 100);
+    px = present(rt, 16, 16);
+    ExpectSample("clamped rect: strip", px[8 * 16 + 8], kBg, 0);
+    gpu.SetPresentSourceRect(5, 5, 0, 0);
+    assert(present(rt, 64, 48) == full);
+    gpu.ClearPresentSourceRect();
+
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] present_source_rect: the rectangle crops the strip, no rectangle (or the full one) leaves the output unchanged OK.\n";
+}
+
 // ---- present_pacing: the drawable never comes from nextDrawable on the presenting thread
 // (DrawableSource). PresentationInterval reaches the layer: IMMEDIATE turns displaySyncEnabled
 // off, ONE turns it on, TWO presents with a minimum duration. A hidden window skips the frame
@@ -6212,6 +6289,7 @@ int main(int argc, char** argv) {
             TestRingConstantsIsolation(gpu);
             TestPresentToLayer(gpu);
             TestPresentPacing(gpu);
+            TestPresentSourceRect(gpu);
             TestBackendLightingAndPoints(gpu);
             TestBackendTexgenAndTextureTransform(gpu);
             TestBackendProjectedTexcoords(gpu);

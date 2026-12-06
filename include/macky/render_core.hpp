@@ -601,6 +601,13 @@ public:
     // 0 visible, 1 hidden (a host that knows better, tests).
     void SetPresentWindowHidden(int hidden);
     GpuPresentStats PresentStats() const;
+    // Source rectangle (x, y, w, h in pixels of the presented target, i.e. the back buffer):
+    // only that area is shown, stretched over the whole drawable (gamma and
+    // filter as always: nearest when 1:1, linear when scaled). The rectangle is clamped to the target;
+    // an empty one counts as none. ClearPresentSourceRect (or never calling it) shows the whole
+    // target, as before. Takes effect on the next PresentRenderTargetToLayer.
+    void SetPresentSourceRect(int32_t x, int32_t y, int32_t w, int32_t h);
+    void ClearPresentSourceRect();
     // IDirect3DDevice9::SetGammaRamp: D3DGAMMARAMP (red[256], green[256], blue[256] WORDs) the
     // direct presentation maps every channel through. nullptr = identity.
     void SetGammaRamp(const uint16_t* ramp);

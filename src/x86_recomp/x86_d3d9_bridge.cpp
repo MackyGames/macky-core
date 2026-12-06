@@ -1911,6 +1911,9 @@ bool PresentToLayer(Bridge& b) {
     // PresentFrame paces the guest clock; this paces the screen.
     const uint32_t interval = b.dev.init.pp[13];
     b.gpu->SetPresentInterval(interval == 0x80000000u ? 0u : interval == 2u ? 2u : interval == 4u ? 3u : interval == 8u ? 4u : 1u);
+    int32_t src[4];
+    if (b.exec->PresentSourceRect(src)) b.gpu->SetPresentSourceRect(src[0], src[1], src[2], src[3]);
+    else b.gpu->ClearPresentSourceRect();
     Bridge::GpuTarget* g = SyncToGpu(b, b.dev.backbuffer);
     return g && b.gpu->PresentRenderTargetToLayer(g->handle);
 }

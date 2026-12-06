@@ -588,6 +588,46 @@ struct MetalBackend::Impl {
     uint16_t gamma_ramp[3 * 256] = {};
     bool gamma_custom = false;
     bool present_readback = false;       // SetPresentReadback (tests)
+    bool present_has_src = false;        // SetPresentSourceRect (x, y, w, h in target pixels)
+    int32_t present_src[4] = {0, 0, 0, 0};
+
+    // Viewport / scissor of the presentation pass. `plain` = whole target over the whole drawable
+    // (no source rectangle: the pass keeps the default viewport, exactly as before). Otherwise the
+    // viewport maps the whole target so that the source rectangle fills the drawable, and the
+    // scissor keeps it inside (the fragment's uv is the same interpolation as the shader's: pixel
+    // center over the viewport).
+    struct PresentGeometry {
+        bool plain = true;
+        MTLViewport viewport{};
+        MTLScissorRect scissor{};
+        bool scaled = false;    // the shown area is resampled (linear) instead of 1:1 (nearest)
+    };
+    PresentGeometry ComputePresentGeometry(uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh) const {
+        PresentGeometry g;
+        int64_t sx = 0, sy = 0, sw = tw, sh = th;
+        if (present_has_src) {
+            const int64_t x0 = std::clamp<int64_t>(present_src[0], 0, tw), y0 = std::clamp<int64_t>(present_src[1], 0, th);
+            const int64_t x1 = std::clamp<int64_t>(int64_t(present_src[0]) + present_src[2], 0, tw);
+            const int64_t y1 = std::clamp<int64_t>(int64_t(present_src[1]) + present_src[3], 0, th);
+            if (x1 > x0 && y1 > y0) { sx = x0; sy = y0; sw = x1 - x0; sh = y1 - y0; }
+        }
+        const int64_t ox = 0, oy = 0, ow = dw, oh = dh; // the rectangle fills the drawable
+        g.scaled = ow != sw || oh != sh;
+        const bool full_src = sx == 0 && sy == 0 && sw == int64_t(tw) && sh == int64_t(th);
+        if (full_src) return g; // identical to the old path
+        // Viewport of the whole target so that [sx, sx + sw) x [sy, sy + sh) maps onto the destination.
+        const double kx = double(ow) / double(sw), ky = double(oh) / double(sh);
+        g.viewport = {double(ox) - double(sx) * kx, double(oy) - double(sy) * ky, double(tw) * kx, double(th) * ky, 0.0, 1.0};
+        if (std::fabs(g.viewport.originX) > 16000.0 || std::fabs(g.viewport.originY) > 16000.0 ||
+            g.viewport.width > 16000.0 || g.viewport.height > 16000.0) {
+            // Beyond the viewport limit (a source rect of a few pixels): show the area stretched
+            // over the destination without cropping instead of a broken frame.
+            g.viewport = {double(ox), double(oy), double(ow), double(oh), 0.0, 1.0};
+        }
+        g.scissor = {NSUInteger(ox), NSUInteger(oy), NSUInteger(ow), NSUInteger(oh)};
+        g.plain = false;
+        return g;
+    }
     id<MTLTexture> last_present = nil;   // the last presented drawable's texture while present_readback
 
     // Builds a new LUT texture from `gamma_ramp` (or identity) and retires the old one: a present
@@ -5502,6 +5542,16 @@ GpuPresentStats MetalBackend::PresentStats() const {
     return st;
 }
 
+void MetalBackend::SetPresentSourceRect(int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!impl_) return;
+    impl_->present_has_src = w > 0 && h > 0;
+    impl_->present_src[0] = x; impl_->present_src[1] = y; impl_->present_src[2] = w; impl_->present_src[3] = h;
+}
+
+void MetalBackend::ClearPresentSourceRect() {
+    if (impl_) impl_->present_has_src = false;
+}
+
 bool MetalBackend::HasPresentLayer() const {
     return impl_ && impl_->present_layer && impl_->present_pipeline;
 }
@@ -5523,7 +5573,8 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         if (!drawable) return false;
         const GpuRenderTarget& rt = it->second;
         id<MTLTexture> dst = drawable.texture;
-        const bool scaled_m4 = dst.width != rt.width || dst.height != rt.height; // Retina / resized window
+        const Impl::PresentGeometry geo = m.ComputePresentGeometry(rt.width, rt.height, uint32_t(dst.width), uint32_t(dst.height));
+        const bool scaled_m4 = geo.scaled; // Retina / resized window / source rect
         MACKY_IF_M4(m) {
             MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
             pass.colorAttachments[0].texture = dst;
@@ -5535,6 +5586,7 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
             id<MTL4RenderCommandEncoder> enc = m.M4RenderEncoder(pass);
             if (!enc) return false;
             [enc setRenderPipelineState:m.present_pipeline];
+            if (!geo.plain) { [enc setViewport:geo.viewport]; [enc setScissorRect:geo.scissor]; }
             [m.M4().ftable setTexture:rt.color.gpuResourceID atIndex:0];
             [m.M4().ftable setTexture:m.gamma_lut.gpuResourceID atIndex:1];
             [m.M4().ftable setSamplerState:(scaled_m4 ? m.present_linear : m.present_nearest).gpuResourceID atIndex:0];
@@ -5556,9 +5608,10 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         id<MTLCommandBuffer> cmd = m.OffscreenCommands();
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         [enc setRenderPipelineState:m.present_pipeline];
+        if (!geo.plain) { [enc setViewport:geo.viewport]; [enc setScissorRect:geo.scissor]; }
         [enc setFragmentTexture:rt.color atIndex:0];
         [enc setFragmentTexture:m.gamma_lut atIndex:1];
-        const bool scaled = dst.width != rt.width || dst.height != rt.height; // Retina / resized window
+        const bool scaled = geo.scaled; // Retina / resized window / source rect
         [enc setFragmentSamplerState:scaled ? m.present_linear : m.present_nearest atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
