@@ -106,10 +106,29 @@ const Iid kIidSwapChain = MakeIid(0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 
 const Iid kIidSwapChain1 = MakeIid(0x790a45f7, 0x0d42, 0x4876, 0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa);
 const Iid kIidSwapChain2 = MakeIid(0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
 const Iid kIidSwapChain3 = MakeIid(0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
+// Interfaces whose vtable slots exist (EnsureVtables) but whose QueryInterface the later batches
+// open (docs/d3d12-aom-primera-imagen.md, "Lotes"). Values from Wine's dxgi1_2..6.idl / d3d12.idl.
+[[maybe_unused]] const Iid kIidAdapter2 = MakeIid(0x0aa1ae0a, 0xfa0e, 0x4b84, 0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5);
+[[maybe_unused]] const Iid kIidAdapter3 = MakeIid(0x645967a4, 0x1392, 0x4310, 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd);
+[[maybe_unused]] const Iid kIidAdapter4 = MakeIid(0x3c8d99d1, 0x4fbf, 0x4181, 0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e);
+[[maybe_unused]] const Iid kIidSwapChain4 = MakeIid(0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
+const Iid kIidOutput = MakeIid(0xae02eedb, 0xc735, 0x4690, 0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa);
+const Iid kIidOutput1 = MakeIid(0x00cddea8, 0x939b, 0x4b83, 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc);
+const Iid kIidOutput2 = MakeIid(0x595e39d1, 0x2724, 0x4663, 0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64);
+const Iid kIidOutput3 = MakeIid(0x8a6bb301, 0x7e7e, 0x41f4, 0xa8, 0xe0, 0x5b, 0x32, 0xf7, 0xf9, 0x9b, 0x18);
+const Iid kIidOutput4 = MakeIid(0xdc7dca35, 0x2196, 0x414d, 0x9f, 0x53, 0x61, 0x78, 0x84, 0x03, 0x2a, 0x60);
+const Iid kIidOutput5 = MakeIid(0x80a07424, 0xab52, 0x42eb, 0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98);
+const Iid kIidOutput6 = MakeIid(0x068346e8, 0xaaec, 0x4b84, 0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1);
+const Iid kIidHeap = MakeIid(0x6b3b2502, 0x6e51, 0x45b3, 0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3);
+const Iid kIidHeap1 = MakeIid(0x572f7389, 0x2168, 0x49e3, 0x96, 0x93, 0xd6, 0xdf, 0x58, 0x71, 0xbf, 0x6d);
+const Iid kIidQueryHeap = MakeIid(0x0d9658ae, 0xed45, 0x469e, 0xa6, 0x1d, 0x97, 0x0e, 0xc5, 0x83, 0xca, 0xb4);
+const Iid kIidCommandSignature = MakeIid(0xc36a797c, 0xec80, 0x4f0a, 0x89, 0x85, 0xa7, 0xb2, 0x47, 0x50, 0x82, 0xd1);
 
 // ---- Objects --------------------------------------------------------------------------------
 enum class Kind : uint8_t {
     Factory, Adapter, Device, Queue, Allocator, List, Fence, DescHeap, RootSig, Pso, Resource, Blob, SwapChain,
+    Output, Heap, QueryHeap, CommandSignature,
+    Count_,   // number of kinds (size of vtbl_)
 };
 
 const char* KindInterface(Kind k) {
@@ -127,6 +146,11 @@ const char* KindInterface(Kind k) {
         case Kind::Resource: return "ID3D12Resource";
         case Kind::Blob: return "ID3DBlob";
         case Kind::SwapChain: return "IDXGISwapChain3";
+        case Kind::Output: return "IDXGIOutput6";
+        case Kind::Heap: return "ID3D12Heap1";
+        case Kind::QueryHeap: return "ID3D12QueryHeap";
+        case Kind::CommandSignature: return "ID3D12CommandSignature";
+        case Kind::Count_: break;
     }
     return "?";
 }
@@ -160,6 +184,13 @@ std::vector<Iid> KindIids(Kind k) {
         case Kind::Pso: return with(d3d12_base, {kIidPageable, kIidPipelineState});
         case Kind::Resource: return with(d3d12_base, {kIidPageable, kIidResource});
         case Kind::Blob: return {kIidUnknown, kIidBlob};
+        case Kind::Output:
+            return {kIidUnknown, kIidDxgiObject, kIidOutput, kIidOutput1, kIidOutput2, kIidOutput3, kIidOutput4,
+                    kIidOutput5, kIidOutput6};
+        case Kind::Heap: return with(d3d12_base, {kIidPageable, kIidHeap, kIidHeap1});
+        case Kind::QueryHeap: return with(d3d12_base, {kIidPageable, kIidQueryHeap});
+        case Kind::CommandSignature: return with(d3d12_base, {kIidPageable, kIidCommandSignature});
+        case Kind::Count_: break;
     }
     return {kIidUnknown};
 }
@@ -206,6 +237,13 @@ struct Obj {
     uint64_t data = 0, size = 0;
     // Command list bindings the slice does not consume yet (kept for the translator path).
     uint64_t graphics_root_sig = 0;
+    // ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature: the guest descriptions as read
+    // (D3D12_HEAP_DESC, D3D12_QUERY_HEAP_DESC; command signature: ByteStride + argument descs).
+    std::vector<uint8_t> desc_bytes;
+    std::vector<uint8_t> arg_descs;
+    uint64_t root_sig_of = 0;   // command signature: the root signature it was created against
+    // IDXGIOutput: index in the adapter's output list.
+    uint32_t output_index = 0;
 };
 
 using Body = std::function<uint64_t(X64HybridExecutor& e)>;
@@ -400,6 +438,10 @@ private:
     Impl DescHeapImpl();
     Impl ResourceImpl();
     Impl BlobImpl();
+    Impl OutputImpl();
+    Impl HeapImpl();
+    Impl QueryHeapImpl();
+    Impl CommandSignatureImpl();
 
     // ---- exports ------------------------------------------------------------------------------
     uint64_t CreateFactory(uint32_t flags, uint64_t riid, uint64_t ppv);
@@ -458,7 +500,7 @@ private:
     std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
     std::unordered_map<uint64_t, std::unique_ptr<Obj>> objs_;
     std::map<std::string, uint64_t> pending_;
-    std::array<uint64_t, 13> vtbl_{};
+    std::array<uint64_t, static_cast<size_t>(Kind::Count_)> vtbl_{};
     uint64_t vtbl_check_ = 0;   // trampoline of IUnknown::QueryInterface when the vtables were built
     uint64_t live_device_ = 0;  // D3D12CreateDevice returns the same device while it lives
     struct FenceEvent {
@@ -594,7 +636,22 @@ const std::vector<std::string> kFactory = {
     "UnregisterOcclusionStatus", "CreateSwapChainForComposition",
     // IDXGIFactory3..6
     "GetCreationFlags", "EnumAdapterByLuid", "EnumWarpAdapter", "CheckFeatureSupport", "EnumAdapterByGpuPreference"};
-const std::vector<std::string> kAdapter = {"EnumOutputs", "GetDesc", "CheckInterfaceSupport", "GetDesc1"};
+const std::vector<std::string> kAdapter = {
+    "EnumOutputs", "GetDesc", "CheckInterfaceSupport", "GetDesc1",
+    // IDXGIAdapter2 / 3 / 4 (slots ready; QueryInterface to them opens with batch 2)
+    "GetDesc2", "RegisterHardwareContentProtectionTeardownStatusEvent",
+    "UnregisterHardwareContentProtectionTeardownStatus", "QueryVideoMemoryInfo", "SetVideoMemoryReservation",
+    "RegisterVideoMemoryBudgetChangeNotificationEvent", "UnregisterVideoMemoryBudgetChangeNotification", "GetDesc3"};
+const std::vector<std::string> kOutput = {
+    "GetDesc", "GetDisplayModeList", "FindClosestMatchingMode", "WaitForVBlank", "TakeOwnership",
+    "ReleaseOwnership", "GetGammaControlCapabilities", "SetGammaControl", "GetGammaControl", "SetDisplaySurface",
+    "GetDisplaySurfaceData", "GetFrameStatistics",
+    // IDXGIOutput1
+    "GetDisplayModeList1", "FindClosestMatchingMode1", "GetDisplaySurfaceData1", "DuplicateOutput",
+    // IDXGIOutput2..5
+    "SupportsOverlays", "CheckOverlaySupport", "CheckOverlayColorSpaceSupport", "DuplicateOutput1",
+    // IDXGIOutput6
+    "GetDesc1", "CheckHardwareCompositionSupport"};
 const std::vector<std::string> kSwapChain = {
     "GetDevice",   // IDXGIDeviceSubObject
     "Present", "GetBuffer", "SetFullscreenState", "GetFullscreenState", "GetDesc", "ResizeBuffers", "ResizeTarget",
@@ -606,7 +663,9 @@ const std::vector<std::string> kSwapChain = {
     "SetSourceSize", "GetSourceSize", "SetMaximumFrameLatency", "GetMaximumFrameLatency",
     "GetFrameLatencyWaitableObject", "SetMatrixTransform", "GetMatrixTransform",
     // IDXGISwapChain3
-    "GetCurrentBackBufferIndex", "CheckColorSpaceSupport", "SetColorSpace1", "ResizeBuffers1"};
+    "GetCurrentBackBufferIndex", "CheckColorSpaceSupport", "SetColorSpace1", "ResizeBuffers1",
+    // IDXGISwapChain4 (slot ready; QueryInterface to it opens with batch 2)
+    "SetHDRMetaData"};
 const std::vector<std::string> kDevice = {
     "GetNodeCount", "CreateCommandQueue", "CreateCommandAllocator", "CreateGraphicsPipelineState",
     "CreateComputePipelineState", "CreateCommandList", "CheckFeatureSupport", "CreateDescriptorHeap",
@@ -662,6 +721,7 @@ const std::vector<std::string> kFence = {"GetCompletedValue", "SetEventOnComplet
 const std::vector<std::string> kDescHeap = {"GetDesc", "GetCPUDescriptorHandleForHeapStart",
                                             "GetGPUDescriptorHandleForHeapStart"};
 const std::vector<std::string> kPso = {"GetCachedBlob"};
+const std::vector<std::string> kHeap = {"GetDesc", "GetProtectedResourceSession"};   // ID3D12Heap, ID3D12Heap1
 const std::vector<std::string> kResource = {"Map", "Unmap", "GetDesc", "GetGPUVirtualAddress", "WriteToSubresource",
                                             "ReadFromSubresource", "GetHeapProperties"};
 const std::vector<std::string> kBlob = {"GetBufferPointer", "GetBufferSize"};
@@ -698,6 +758,10 @@ void Bridge::EnsureVtables() {
     put(Kind::Pso, Cat({&d3d12, &kPso}), base);
     put(Kind::Resource, Cat({&d3d12, &kResource}), ResourceImpl());
     put(Kind::Blob, Cat({&kUnknown, &kBlob}), BlobImpl());
+    put(Kind::Output, Cat({&kUnknown, &kDxgiObject, &kOutput}), OutputImpl());
+    put(Kind::Heap, Cat({&d3d12, &kHeap}), HeapImpl());
+    put(Kind::QueryHeap, d3d12, QueryHeapImpl());
+    put(Kind::CommandSignature, d3d12, CommandSignatureImpl());
     vtbl_check_ = ex_.TrampolineFor(kDll, "IDXGIFactory6::QueryInterface");
 }
 
@@ -1915,6 +1979,37 @@ Impl Bridge::BlobImpl() {
         Obj* o = Get(e.Arg(0), Kind::Blob);
         return o ? o->size : 0;
     };
+    return m;
+}
+
+// ---- IDXGIOutput / ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature -----------------------
+// Skeleton (docs/d3d12-aom-primera-imagen.md, "Lotes"): the base interfaces answer; every other
+// slot logs "pendiente:" and returns E_NOTIMPL until its batch fills it in.
+Impl Bridge::OutputImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseDxgiObject(m);
+    return m;
+}
+
+Impl Bridge::HeapImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseD3D12Object(m);
+    return m;
+}
+
+Impl Bridge::QueryHeapImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseD3D12Object(m);
+    return m;
+}
+
+Impl Bridge::CommandSignatureImpl() {
+    Impl m;
+    BaseUnknown(m);
+    BaseD3D12Object(m);
     return m;
 }
 
