@@ -739,6 +739,19 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME x64_user32_registry COMMAND test_x64_user32_registry)
 
+    add_executable(test_x64_user32_windows
+        tests/test_x64_user32_windows.cpp
+    )
+
+    target_link_libraries(test_x64_user32_windows
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_user32_windows PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_user32_windows COMMAND test_x64_user32_windows)
+
     add_executable(test_win32_cred
         tests/test_win32_cred.cpp
     )

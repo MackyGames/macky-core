@@ -1,0 +1,502 @@
+// x64 user32 windows, messages, input, cursor, clipboard and MessageBox (x64_shims_user32_windows)
+// on the window model shared with x86 (macky/win32_window.hpp). Calls go through import
+// trampolines with CallGuest, as a guest CALL reaches them; the window procedure is real x64 code
+// that counts every message it gets and tail-jumps to DefWindowProcW.
+
+#include "macky/host_cursor.hpp"
+#include "macky/win32_keyboard.hpp"
+#include "macky/win32_window.hpp"
+#include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
+
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+using macky::X64HybridExecutor;
+using macky::X64StopReason;
+namespace w32 = macky::win32wnd;
+
+namespace {
+
+constexpr uint64_t kCode = 0x10000;
+constexpr uint64_t kData = 0x20000;
+constexpr uint64_t kCounters = 0x30000; // uint32 per message id < 0x1000, written by the WndProc
+constexpr uint64_t kDataSize = 0x20000;
+constexpr uint64_t kWndProc = kCode + 0x100;
+constexpr uint32_t kTidA = X64HybridExecutor::kGuestThreadId, kTidB = 0x2008;
+constexpr uint32_t WS_OVERLAPPEDWINDOW = 0x00CF0000u, WS_VISIBLE = 0x10000000u, WS_POPUP = 0x80000000u;
+
+struct Guest {
+    X64HybridExecutor ex;
+    std::shared_ptr<macky::X64Windowing> win;
+    uint64_t next = kData;
+
+    Guest() {
+        assert(ex.Reset());
+        assert(ex.MapRegion(kCode, 0x1000, "code"));
+        assert(ex.MapRegion(kData, kDataSize, "data"));
+        macky::RegisterX64CrtAndKernelBaseShims(ex); // registers the user32 window shims too
+        win = macky::X64WindowingOf(ex);
+        assert(win);
+        const uint8_t ret = 0xC3;
+        assert(ex.WriteMem(kCode, &ret, 1));
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+        // WndProc(hwnd, msg, wp, lp): ++counters[msg] (msg < 0x1000); msg 0x400 returns wp * 2;
+        // everything else tail-jumps to DefWindowProcW.
+        const uint64_t def = ex.AddImportTrampoline("user32.dll", "DefWindowProcW");
+        std::vector<uint8_t> p = {0x89, 0xD0,                         // mov eax, edx
+                                  0x3D, 0x00, 0x10, 0x00, 0x00,       // cmp eax, 0x1000
+                                  0x73, 0x07,                         // jae +7
+                                  0xFF, 0x04, 0x85};                  // inc dword [rax*4 + kCounters]
+        for (int i = 0; i < 4; ++i) p.push_back(static_cast<uint8_t>(kCounters >> (8 * i)));
+        const uint8_t tail[] = {0x81, 0xFA, 0x00, 0x04, 0x00, 0x00, // cmp edx, 0x400
+                                0x75, 0x07,                         // jne +7
+                                0x4C, 0x89, 0xC0,                   // mov rax, r8
+                                0x48, 0x01, 0xC0,                   // add rax, rax
+                                0xC3,                               // ret
+                                0x48, 0xB8};                        // mov rax, imm64
+        p.insert(p.end(), tail, tail + sizeof(tail));
+        for (int i = 0; i < 8; ++i) p.push_back(static_cast<uint8_t>(def >> (8 * i)));
+        p.push_back(0xFF);
+        p.push_back(0xE0); // jmp rax
+        assert(ex.WriteMem(kWndProc, p.data(), p.size()));
+    }
+    uint64_t Call(const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    }
+    uint64_t U(const char* fn, std::initializer_list<uint64_t> args) { return Call("user32.dll", fn, args); }
+    uint64_t K(const char* fn, std::initializer_list<uint64_t> args) { return Call("kernel32.dll", fn, args); }
+    uint64_t Alloc(size_t n) {
+        const uint64_t va = next;
+        next += (n + 15) & ~size_t(15);
+        assert(next <= kCounters);
+        std::vector<uint8_t> z(n, 0);
+        ex.WriteMem(va, z.data(), n);
+        return va;
+    }
+    uint64_t W(const std::u16string& s) {
+        const uint64_t va = Alloc(2 * (s.size() + 1));
+        ex.WriteMem(va, s.c_str(), 2 * (s.size() + 1));
+        return va;
+    }
+    uint64_t A(const std::string& s) {
+        const uint64_t va = Alloc(s.size() + 1);
+        ex.WriteMem(va, s.c_str(), s.size() + 1);
+        return va;
+    }
+    uint64_t R64(uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; }
+    uint32_t R32(uint64_t va) { uint32_t v = 0; ex.ReadU32(va, v); return v; }
+    int32_t I32(uint64_t va) { return static_cast<int32_t>(R32(va)); }
+    uint32_t Count(uint32_t msg) { return R32(kCounters + 4ull * msg); }
+    uint32_t LastError() { return R32(X64HybridExecutor::kTebVa + 0x68); }
+    std::u16string RW(uint64_t va, size_t max = 512) {
+        std::u16string s;
+        for (size_t i = 0; i < max; ++i) {
+            char16_t c = 0;
+            ex.ReadMem(va + 2 * i, &c, 2);
+            if (!c) break;
+            s.push_back(c);
+        }
+        return s;
+    }
+    // The calling guest thread is TEB.ClientId.UniqueThread (what GetCurrentThreadId reports).
+    void AsThread(uint32_t tid) { assert(ex.WriteU64(X64HybridExecutor::kTebVa + 0x48, tid)); }
+
+    uint64_t RegisterClass(const std::u16string& name) {
+        const uint64_t wc = Alloc(80);
+        ex.WriteU32(wc, 80);
+        ex.WriteU64(wc + 8, kWndProc);
+        ex.WriteU32(wc + 20, 16); // cbWndExtra
+        ex.WriteU64(wc + 40, U("LoadCursorW", {0, 0x7F00})); // IDC_ARROW
+        ex.WriteU64(wc + 64, W(name));
+        return U("RegisterClassExW", {wc});
+    }
+    uint64_t Create(const std::u16string& cls, const std::u16string& title, uint32_t style, int32_t x, int32_t y,
+                    int32_t cx, int32_t cy) {
+        return U("CreateWindowExW", {0, W(cls), W(title), style, static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                                     static_cast<uint32_t>(cx), static_cast<uint32_t>(cy), 0, 0, 0, 0});
+    }
+    // PeekMessageW(PM_REMOVE) into a MSG; false when the queue is empty.
+    bool Peek(uint64_t msg, uint64_t hwnd = 0, uint32_t remove = 1) { return U("PeekMessageW", {msg, hwnd, 0, 0, remove}) != 0; }
+};
+
+// ---- window creation, the WndProc and the message loop -------------------------------------------
+
+void TestWindowLifecycle() {
+    Guest g;
+    struct HostLog { int created = 0, shown = 0, moved = 0, destroyed = 0; uint64_t hwnd = 0; std::string title; } host;
+    w32::HostWindowHooks hooks;
+    hooks.create = [&](const w32::HostWindowDesc& d) {
+        ++host.created;
+        host.hwnd = d.hwnd;
+        host.title = d.title_utf8;
+        assert(d.width == 800 && d.height == 600 && d.client_width == 792 && d.client_height == 568);
+        return reinterpret_cast<void*>(0xCA11AB1Eull); // the CAMetalLayer the swap chain gets
+    };
+    hooks.show = [&](uint64_t, bool v) { host.shown += v ? 1 : -1; };
+    hooks.move = [&](uint64_t, int32_t, int32_t, int32_t w, int32_t h, int32_t, int32_t) { ++host.moved; assert(w == 1024 && h == 768); };
+    hooks.destroy = [&](uint64_t) { ++host.destroyed; };
+    g.win->SetHost(hooks);
+
+    const uint64_t atom = g.RegisterClass(u"AoMClass");
+    assert(atom >= 0xC000);
+    assert(g.RegisterClass(u"aomclass") == 0 && g.LastError() == 1410); // ERROR_CLASS_ALREADY_EXISTS (names are case-insensitive)
+    assert(g.Create(u"NoSuchClass", u"x", 0, 0, 0, 10, 10) == 0 && g.LastError() == 1407);
+
+    const uint64_t hwnd = g.Create(u"AoMClass", u"Age of Mythology: Retold", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 50, 800, 600);
+    assert(hwnd == macky::X64Windowing::kFirstHwnd);
+    // Creation: WM_NCCREATE, WM_CREATE, WM_SIZE, WM_MOVE, then the WS_VISIBLE show and activation.
+    assert(g.Count(w32::WM_NCCREATE) == 1 && g.Count(w32::WM_CREATE) == 1);
+    assert(g.Count(w32::WM_SIZE) == 1 && g.Count(w32::WM_MOVE) == 1);
+    assert(g.Count(w32::WM_SHOWWINDOW) == 1 && g.Count(w32::WM_ACTIVATE) == 1 && g.Count(w32::WM_SETFOCUS) == 1);
+    assert(host.created == 1 && host.hwnd == hwnd && host.title == "Age of Mythology: Retold" && host.shown == 1);
+    assert(g.win->LayerForHwnd(hwnd) == reinterpret_cast<void*>(0xCA11AB1Eull));
+    assert(g.U("IsWindow", {hwnd}) == 1 && g.U("IsWindowUnicode", {hwnd}) == 1);
+    assert(g.U("GetActiveWindow", {}) == hwnd && g.U("GetFocus", {}) == hwnd && g.U("GetForegroundWindow", {}) == hwnd);
+
+    // Rectangles: the frame of WS_OVERLAPPEDWINDOW (4 px, 24 px caption) is outside the client area.
+    const uint64_t rc = g.Alloc(16);
+    assert(g.U("GetWindowRect", {hwnd, rc}) == 1 && g.I32(rc) == 100 && g.I32(rc + 4) == 50 && g.I32(rc + 8) == 900);
+    assert(g.U("GetClientRect", {hwnd, rc}) == 1 && g.I32(rc) == 0 && g.I32(rc + 8) == 792 && g.I32(rc + 12) == 568);
+    const uint64_t pt = g.Alloc(8);
+    g.ex.WriteU32(pt, 0);
+    g.ex.WriteU32(pt + 4, 0);
+    assert(g.U("ClientToScreen", {hwnd, pt}) == 1 && g.I32(pt) == 104 && g.I32(pt + 4) == 78);
+
+    // Title through WM_GETTEXT / WM_SETTEXT handled by DefWindowProcW.
+    const uint64_t buf = g.Alloc(128);
+    assert(g.U("GetWindowTextW", {hwnd, buf, 64}) == 24 && g.RW(buf) == u"Age of Mythology: Retold");
+    assert(g.U("GetWindowTextW", {hwnd, buf, 4}) == 3 && g.RW(buf) == u"Age");
+    assert(g.U("SetWindowTextW", {hwnd, g.W(u"AoM")}) == 1 && g.Count(w32::WM_SETTEXT) == 1);
+
+    // Window longs: user data, the extra bytes of cbWndExtra, the style.
+    assert(g.U("SetWindowLongPtrW", {hwnd, static_cast<uint64_t>(-21), 0x123456789ull}) == 0);
+    assert(g.U("GetWindowLongPtrW", {hwnd, static_cast<uint64_t>(-21)}) == 0x123456789ull);
+    assert(g.U("SetWindowLongPtrW", {hwnd, 8, 0xABCDEF0011ull}) == 0 && g.U("GetWindowLongPtrW", {hwnd, 8}) == 0xABCDEF0011ull);
+    assert(g.U("GetWindowLongPtrW", {hwnd, 12}) == 0 && g.LastError() == 1413); // past cbWndExtra
+    assert(g.U("GetWindowLongW", {hwnd, static_cast<uint64_t>(-16)}) == (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+    assert(g.U("GetWindowLongPtrW", {hwnd, static_cast<uint64_t>(-4)}) == kWndProc);
+
+    // Message loop: the invalid visible window gets WM_PAINT, DefWindowProcW validates it.
+    const uint64_t msg = g.Alloc(48);
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_PAINT && g.R64(msg) == hwnd);
+    g.U("DispatchMessageW", {msg});
+    assert(g.Count(w32::WM_PAINT) == 1);
+    assert(!g.Peek(msg));
+    // Posted message: PeekMessage + DispatchMessage reach the procedure and return its result.
+    assert(g.U("PostMessageW", {hwnd, 0x400, 7, 0x55}) == 1);
+    assert(g.Peek(msg, 0, 0) && g.R32(msg + 8) == 0x400); // PM_NOREMOVE leaves it queued
+    assert(g.Peek(msg) && g.R64(msg + 16) == 7 && g.R64(msg + 24) == 0x55);
+    assert(g.U("DispatchMessageW", {msg}) == 14 && g.Count(0x400) == 1);
+    assert(g.U("SendMessageW", {hwnd, 0x400, 21, 0}) == 42 && g.Count(0x400) == 2);
+    // InvalidateRect + UpdateWindow: WM_PAINT sent at once.
+    assert(g.U("InvalidateRect", {hwnd, 0, 1}) == 1 && g.U("UpdateWindow", {hwnd}) == 1 && g.Count(w32::WM_PAINT) == 2);
+    // SetWindowPos resizes: WM_SIZE with the new client size, the host window follows.
+    assert(g.U("SetWindowPos", {hwnd, 0, 0, 0, 1024, 768, w32::SWP_NOMOVE | w32::SWP_NOZORDER}) == 1);
+    assert(g.Count(w32::WM_SIZE) == 2 && host.moved == 1);
+    assert(g.U("GetClientRect", {hwnd, rc}) == 1 && g.I32(rc + 8) == 1016 && g.I32(rc + 12) == 736);
+
+    // A child window, destroyed with its parent.
+    const uint64_t child = g.U("CreateWindowExW", {0, g.W(u"AoMClass"), 0, w32::WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, 1, 0, 0});
+    assert(child && g.U("IsChild", {hwnd, child}) == 1 && host.created == 1); // only top-level windows reach the host
+    assert(g.U("FindWindowW", {g.W(u"aomclass"), 0}) == hwnd);
+    assert(g.U("FindWindowW", {0, g.W(u"AoM")}) == hwnd);
+
+    // WM_CLOSE -> DefWindowProcW -> DestroyWindow: WM_DESTROY / WM_NCDESTROY for both windows.
+    assert(g.U("SendMessageW", {hwnd, w32::WM_CLOSE, 0, 0}) == 0);
+    assert(g.Count(w32::WM_DESTROY) == 2 && g.Count(w32::WM_NCDESTROY) == 2);
+    assert(g.U("IsWindow", {hwnd}) == 0 && g.U("IsWindow", {child}) == 0 && host.destroyed == 1 && host.shown == 0);
+    assert(g.win->LayerForHwnd(hwnd) == nullptr);
+
+    // PostQuitMessage: GetMessageW returns 0 with WM_QUIT and its exit code.
+    g.U("PostQuitMessage", {3});
+    assert(g.U("GetMessageW", {msg, 0, 0, 0}) == 0 && g.R32(msg + 8) == w32::WM_QUIT && g.R64(msg + 16) == 3);
+    std::puts("[test_x64_user32_windows] window lifecycle, WndProc and message loop OK");
+}
+
+// ---- per-thread queues -----------------------------------------------------------------------------
+
+void TestThreadQueues() {
+    Guest g;
+    g.RegisterClass(u"Q");
+    const uint64_t msg = g.Alloc(48);
+    g.AsThread(kTidA);
+    const uint64_t hwnd = g.Create(u"Q", u"A", WS_POPUP | WS_VISIBLE, 0, 0, 320, 200);
+    assert(hwnd);
+    // Thread B gets its queue with its first PeekMessage and sees nothing of thread A's window.
+    g.AsThread(kTidB);
+    assert(!g.Peek(msg, 0, 0));
+    // A posts to B by id; an unknown thread fails with ERROR_INVALID_THREAD_ID.
+    g.AsThread(kTidA);
+    assert(g.U("PostThreadMessageW", {kTidB, 0x401, 1, 2}) == 1);
+    assert(g.U("PostThreadMessageW", {0x7777, 0x401, 1, 2}) == 0 && g.LastError() == 1444);
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_PAINT); // A only has its own WM_PAINT
+    g.U("DispatchMessageW", {msg});
+    assert(!g.Peek(msg));
+    g.AsThread(kTidB);
+    assert(g.Peek(msg) && g.R32(msg + 8) == 0x401 && g.R64(msg) == 0 && g.R64(msg + 16) == 1 && g.R64(msg + 24) == 2);
+    assert(!g.Peek(msg));
+    // PostMessage from B to A's window lands in A's queue.
+    assert(g.U("PostMessageW", {hwnd, 0x402, 0, 0}) == 1 && !g.Peek(msg));
+    // SendMessage from B to A's window is delivered on A, inside A's next PeekMessage. Without
+    // concurrent host threads the sender cannot wait: it gets 0.
+    assert(g.U("SendMessageW", {hwnd, 0x400, 5, 0}) == 0 && g.Count(0x400) == 0);
+    g.AsThread(kTidA);
+    assert(g.Peek(msg) && g.R32(msg + 8) == 0x402); // the sent message ran first
+    assert(g.Count(0x400) == 1);
+    // Each thread has its own WM_QUIT.
+    g.U("PostQuitMessage", {9});
+    g.AsThread(kTidB);
+    assert(!g.Peek(msg));
+    g.AsThread(kTidA);
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_QUIT && g.R64(msg + 16) == 9);
+
+    // The model itself with two native threads: a cross-thread send waits for the owner's answer.
+    w32::WindowManager wm;
+    w32::Window win;
+    win.owner_tid = 1;
+    const uint64_t h = wm.CreateWindow(win);
+    std::atomic<bool> stop{false};
+    std::thread owner([&] {
+        while (!stop.load()) {
+            if (auto s = wm.TakeSent(1)) s->Complete(s->msg.wparam + 1000);
+            w32::Message m;
+            if (wm.NextMessage(1, 0, 0, 0, true, 0, nullptr, m) && m.message == 0x405) stop = true;
+            else wm.WaitForWork(1, 5);
+        }
+    });
+    w32::Message m;
+    m.hwnd = h;
+    m.message = 0x400;
+    m.wparam = 7;
+    uint64_t r = 0;
+    assert(wm.QueueSent(wm.OwnerThread(h), m)->Wait(5000, &r) && r == 1007);
+    m.message = 0x405;
+    assert(wm.PostToThread(1, m, false));
+    owner.join();
+    std::puts("[test_x64_user32_windows] per-thread queues, PostThreadMessage, cross-thread SendMessage OK");
+}
+
+// ---- input from the host ---------------------------------------------------------------------------
+
+void TestInput() {
+    using namespace macky::win32kbd;
+    Guest g;
+    g.RegisterClass(u"In");
+    const uint64_t hwnd = g.Create(u"In", u"in", WS_POPUP | WS_VISIBLE, 200, 100, 640, 480);
+    const uint64_t msg = g.Alloc(48);
+    while (g.Peek(msg)) g.U("DispatchMessageW", {msg}); // WM_PAINT
+
+    // Key down 'A' and Caps Lock on: the async state at once, GetKeyState once the message is read.
+    g.win->input.Post(WM_KEYDOWN, 'A', MakeKeyLParam(1, 0x1E, false, false, false, false));
+    g.win->SetKeyToggle(VK_CAPITAL, true);
+    assert((g.U("GetAsyncKeyState", {'A'}) & 0x8000) != 0);
+    assert((g.U("GetKeyState", {'A'}) & 0x8000) == 0);
+    assert((g.U("GetKeyState", {VK_CAPITAL}) & 1) == 1);
+    assert(g.Peek(msg) && g.R32(msg + 8) == WM_KEYDOWN && g.R64(msg) == hwnd && g.R64(msg + 16) == 'A');
+    assert(g.U("TranslateMessage", {msg}) == 1);
+    g.U("DispatchMessageW", {msg});
+    assert(g.Count(WM_KEYDOWN) == 1);
+    assert((g.U("GetKeyState", {'A'}) & 0x8000) != 0);
+    // Another guest thread has its own synchronized state (nothing retrieved there).
+    g.AsThread(kTidB);
+    assert((g.U("GetKeyState", {'A'}) & 0x8000) == 0 && (g.U("GetKeyState", {VK_CAPITAL}) & 1) == 1);
+    g.AsThread(kTidA);
+
+    // Mouse: client coordinates in lParam; GetCursorPos reports the screen point.
+    g.win->input.Post(w32::WM_MOUSEMOVE, 0, w32::WindowManager::SizeLParam(10, 20));
+    g.win->input.Post(w32::WM_LBUTTONDOWN, 1, w32::WindowManager::SizeLParam(10, 20));
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_MOUSEMOVE && g.I32(msg + 36) == 210 && g.I32(msg + 40) == 120);
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_LBUTTONDOWN);
+    assert((g.U("GetKeyState", {VK_LBUTTON}) & 0x8000) != 0);
+    const uint64_t pt = g.Alloc(8);
+    assert(g.U("GetCursorPos", {pt}) == 1 && g.I32(pt) == 210 && g.I32(pt + 4) == 120);
+    // SetCursorPos / ClipCursor go to the host; the clip rectangle bounds the position.
+    int warps = 0, clips = 0;
+    w32::HostWindowHooks hooks;
+    hooks.set_cursor_pos = [&](int32_t x, int32_t y) { ++warps; assert(x == 300 && y == 150); };
+    hooks.clip_cursor = [&](bool on, int32_t, int32_t, int32_t, int32_t) { clips += on ? 1 : -1; };
+    g.win->SetHost(hooks);
+    const uint64_t rc = g.Alloc(16);
+    const int32_t clip[4] = {200, 100, 840, 580};
+    g.ex.WriteMem(rc, clip, 16);
+    assert(g.U("ClipCursor", {rc}) == 1 && clips == 1);
+    assert(g.U("SetCursorPos", {300, 150}) == 1 && warps == 1);
+    g.win->input.SetCursorPos(5000, 5000);
+    assert(g.U("GetCursorPos", {pt}) == 1 && g.I32(pt) == 839 && g.I32(pt + 4) == 579);
+    assert(g.U("ClipCursor", {0}) == 1 && clips == 0);
+
+    // Capture: mouse input goes to the capture window.
+    assert(g.U("SetCapture", {hwnd}) == 0 && g.U("GetCapture", {}) == hwnd);
+    assert(g.U("ReleaseCapture", {}) == 1 && g.U("GetCapture", {}) == 0 && g.Count(w32::WM_CAPTURECHANGED) == 1);
+
+    // WM_MOUSELEAVE only while TrackMouseEvent(TME_LEAVE) asked for it, once.
+    g.win->input.Post(w32::WM_MOUSELEAVE, 0, 0);
+    assert(!g.Peek(msg));
+    const uint64_t tme = g.Alloc(24);
+    g.ex.WriteU32(tme, 24);
+    g.ex.WriteU32(tme + 4, 2); // TME_LEAVE
+    g.ex.WriteU64(tme + 8, hwnd);
+    assert(g.U("TrackMouseEvent", {tme}) == 1);
+    g.win->input.Post(w32::WM_MOUSELEAVE, 0, 0);
+    g.win->input.Post(w32::WM_MOUSELEAVE, 0, 0);
+    assert(g.Peek(msg) && g.R32(msg + 8) == w32::WM_MOUSELEAVE && !g.Peek(msg));
+
+    // Layout helpers (US layout, win32_keyboard).
+    assert(g.U("MapVirtualKeyW", {'A', 0}) == 0x1E && g.U("MapVirtualKeyA", {0x1E, 1}) == 'A');
+    const uint64_t name = g.Alloc(64);
+    assert(g.U("GetKeyNameTextW", {0x001E0001, name, 32}) == 1 && g.RW(name) == u"A");
+    assert(g.U("GetKeyNameTextW", {0x011D0001, name, 32}) == 10 && g.RW(name) == u"Right Ctrl");
+    assert(g.U("GetKeyboardLayout", {0}) == 0x04090409u);
+    assert(g.U("GetKeyboardLayoutList", {0, 0}) == 1);
+
+    // SendInput (INPUT_KEYBOARD, 40 bytes): the same path as the host's keys.
+    const uint64_t in = g.Alloc(80);
+    g.ex.WriteU32(in, 1);
+    g.ex.WriteMem(in + 8, "\x42\x00", 2); // wVk 'B'
+    g.ex.WriteU32(in + 40, 1);
+    g.ex.WriteMem(in + 48, "\x42\x00", 2);
+    g.ex.WriteU32(in + 52, 2); // KEYEVENTF_KEYUP
+    assert(g.U("SendInput", {1, in, 40}) == 1 && (g.U("GetAsyncKeyState", {'B'}) & 0x8000) != 0);
+    assert(g.U("SendInput", {1, in + 40, 40}) == 1 && (g.U("GetAsyncKeyState", {'B'}) & 0x8000) == 0);
+    assert(g.Peek(msg) && g.R32(msg + 8) == WM_KEYDOWN && g.R64(msg + 16) == 'B');
+    assert(g.Peek(msg) && g.R32(msg + 8) == WM_KEYUP);
+    std::puts("[test_x64_user32_windows] host keys and mouse, cursor position, capture, TrackMouseEvent OK");
+}
+
+// ---- cursor shapes ---------------------------------------------------------------------------------
+
+void TestCursor() {
+    Guest g;
+    const uint64_t hand = g.U("LoadCursorW", {0, 0x7F89}); // IDC_HAND
+    assert(hand);
+    assert(g.U("LoadCursorW", {0, 0x1234}) == 0);
+    const uint64_t prev = g.U("SetCursor", {hand});
+    assert(prev == g.U("LoadCursorW", {0, 0x7F00})); // the arrow before
+    assert(!macky::GetHostCursor().custom && macky::GetHostCursor().system_id == 0x7F89);
+    assert(static_cast<int32_t>(g.U("ShowCursor", {0})) == -1);
+    assert(static_cast<int32_t>(g.U("ShowCursor", {1})) == 0);
+
+    // CreateIconFromResourceEx: a 2x2 32-bpp cursor resource (hotspot words + DIB, height = 2 * 2).
+    std::vector<uint8_t> res = {1, 0, 1, 0};
+    const uint32_t bih[10] = {40, 2, 4, 0x00200001u, 0, 0, 0, 0, 0, 0}; // biPlanes 1, biBitCount 32
+    res.insert(res.end(), reinterpret_cast<const uint8_t*>(bih), reinterpret_cast<const uint8_t*>(bih) + 40);
+    for (int i = 0; i < 4; ++i) { res.push_back(0x10); res.push_back(0x20); res.push_back(0x30); res.push_back(0xFF); }
+    for (int i = 0; i < 8; ++i) res.push_back(0); // AND mask: 2 rows of 4 bytes
+    const uint64_t bits = g.Alloc(res.size());
+    g.ex.WriteMem(bits, res.data(), res.size());
+    const uint64_t cur = g.U("CreateIconFromResourceEx", {bits, res.size(), 0, 0x30000, 0, 0, 0});
+    assert(cur);
+    g.U("SetCursor", {cur});
+    const macky::HostCursorState s = macky::GetHostCursor();
+    assert(s.custom && s.image.width == 2 && s.image.height == 2 && s.image.hot_x == 1 && s.visible);
+    assert(g.U("DestroyCursor", {cur}) == 0);  // the cursor in use cannot be destroyed
+    g.U("SetCursor", {hand});
+    assert(g.U("DestroyCursor", {cur}) == 1);
+    std::puts("[test_x64_user32_windows] cursor shapes OK");
+}
+
+// ---- clipboard round trip ---------------------------------------------------------------------------
+
+void TestClipboard() {
+    Guest g;
+    std::u16string board = u"del Mac";
+    w32::HostWindowHooks hooks; // memory pasteboard: the test never touches the user's clipboard
+    hooks.get_clipboard_text = [&](std::u16string* out) { *out = board; return true; };
+    hooks.set_clipboard_text = [&](const std::u16string& t) { board = t; return true; };
+    g.win->SetHost(hooks);
+    g.RegisterClass(u"C");
+    const uint64_t hwnd = g.Create(u"C", u"c", WS_POPUP, 0, 0, 10, 10);
+
+    assert(g.U("GetClipboardData", {13}) == 0 && g.LastError() == 1418); // not open
+    assert(g.U("OpenClipboard", {hwnd}) == 1);
+    assert(g.U("IsClipboardFormatAvailable", {13}) == 1);
+    const uint64_t h = g.U("GetClipboardData", {13});
+    assert(h && g.RW(g.K("GlobalLock", {h})) == u"del Mac");
+    // Guest -> host: GlobalAlloc + SetClipboardData(CF_UNICODETEXT).
+    const std::u16string text = u"Hola ñandú €";
+    assert(g.U("EmptyClipboard", {}) == 1);
+    const uint64_t mem = g.K("GlobalAlloc", {0x2, 2 * (text.size() + 1)}); // GMEM_MOVEABLE
+    const uint64_t p = g.K("GlobalLock", {mem});
+    assert(p && g.ex.WriteMem(p, text.c_str(), 2 * (text.size() + 1)));
+    g.K("GlobalUnlock", {mem});
+    assert(g.U("SetClipboardData", {13, mem}) == mem);
+    assert(g.U("CloseClipboard", {}) == 1);
+    assert(board == text);
+    // Back, also as CF_TEXT (cp1252: ñ = 0xF1, € = 0x80).
+    assert(g.U("OpenClipboard", {hwnd}) == 1);
+    assert(g.RW(g.U("GetClipboardData", {13})) == text);
+    const uint64_t a = g.U("GetClipboardData", {1});
+    uint8_t bytes[16] = {};
+    g.ex.ReadMem(a, bytes, 13);
+    assert(std::memcmp(bytes, "Hola \xF1" "and\xFA" " \x80", 13) == 0);
+    // Another thread cannot open it while this one has it.
+    g.AsThread(kTidB);
+    assert(g.U("OpenClipboard", {0}) == 0);
+    g.AsThread(kTidA);
+    assert(g.U("CloseClipboard", {}) == 1 && g.U("CloseClipboard", {}) == 0);
+    std::puts("[test_x64_user32_windows] clipboard round trip OK");
+}
+
+// ---- MessageBox, window station, accounts ---------------------------------------------------------
+
+void TestMessageBoxAndSecurity() {
+    Guest g;
+    setenv("MACKY_MSGBOX", "no", 1); // test mode: no UI, answer "No" where it exists
+    assert(g.U("MessageBoxW", {0, g.W(u"¿Salir?"), g.W(u"AoM"), 4 /*MB_YESNO*/}) == 7);     // IDNO
+    assert(g.U("MessageBoxA", {0, g.A("Error"), g.A("AoM"), 0 /*MB_OK*/}) == 1);          // IDOK
+    unsetenv("MACKY_MSGBOX");
+
+    // Window station: the interactive "WinSta0".
+    const uint64_t ws = g.U("GetProcessWindowStation", {});
+    const uint64_t buf = g.Alloc(64), need = g.Alloc(4);
+    assert(ws && g.U("GetUserObjectInformationW", {ws, 2, buf, 4, need}) == 0 && g.R32(need) == 16 && g.LastError() == 122);
+    assert(g.U("GetUserObjectInformationW", {ws, 2, buf, 64, need}) == 1 && g.RW(buf) == u"WinSta0");
+    assert(g.U("GetUserObjectInformationW", {ws, 1, buf, 64, need}) == 1 && g.R32(buf + 8) == 1); // WSF_VISIBLE
+
+    // LookupAccountNameW: size probe, then the SID and domain of the local user.
+    const uint64_t cb = g.Alloc(4), cch = g.Alloc(4), sid = g.Alloc(64), dom = g.Alloc(64), use = g.Alloc(4);
+    assert(g.Call("advapi32.dll", "LookupAccountNameW", {0, g.W(u"macky"), 0, cb, 0, cch, use}) == 0);
+    assert(g.LastError() == 122 && g.R32(cb) == 28 && g.R32(cch) == 10);
+    assert(g.Call("advapi32.dll", "LookupAccountNameW", {0, g.W(u"MACKY"), sid, cb, dom, cch, use}) == 1);
+    assert(g.RW(dom) == u"MACKY-MAC" && g.R32(use) == 1);
+    assert(g.Call("advapi32.dll", "LookupAccountNameW", {0, g.W(u"otro"), sid, cb, dom, cch, use}) == 0 && g.LastError() == 1332);
+    const uint64_t out = g.Alloc(8);
+    assert(g.Call("advapi32.dll", "ConvertSidToStringSidW", {sid, out}) == 1);
+    assert(g.RW(g.R64(out)) == u"S-1-5-21-0-0-0-1000");
+    assert(g.K("LocalFree", {g.R64(out)}) == 0);
+
+    // SystemParametersInfoW(SPI_GETWORKAREA) and the accessibility shortcuts games turn off.
+    const uint64_t rc = g.Alloc(24);
+    assert(g.U("SystemParametersInfoW", {0x30, 0, rc, 0}) == 1 && g.I32(rc + 8) > g.I32(rc));
+    g.ex.WriteU32(rc, 8);
+    assert(g.U("SystemParametersInfoW", {0x3A, 8, rc, 0}) == 1 && (g.R32(rc + 4) & 4) != 0); // SKF_HOTKEYACTIVE
+    g.ex.WriteU32(rc + 4, 2);
+    assert(g.U("SystemParametersInfoW", {0x3B, 8, rc, 0}) == 1);
+    g.ex.WriteU32(rc + 4, 0);
+    assert(g.U("SystemParametersInfoW", {0x3A, 8, rc, 0}) == 1 && g.R32(rc + 4) == 2);
+    std::puts("[test_x64_user32_windows] MessageBox, window station, LookupAccountNameW / ConvertSidToStringSidW OK");
+}
+
+} // namespace
+
+int main() {
+    TestWindowLifecycle();
+    TestThreadQueues();
+    TestInput();
+    TestCursor();
+    TestClipboard();
+    TestMessageBoxAndSecurity();
+    std::puts("[test_x64_user32_windows] OK");
+    return 0;
+}

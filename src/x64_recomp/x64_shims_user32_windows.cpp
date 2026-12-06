@@ -172,6 +172,8 @@ struct Ctx {
     X64CpuState& cpu;
     State& s;
     uint32_t tid;
+    // The arguments, read at entry: a window procedure run through CallGuest clobbers RCX..R9.
+    uint64_t args[12] = {};
     bool failed = false;
     WindowManager& wm() { return s.w->windows; }
 };
@@ -453,13 +455,14 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     auto reg = [&ex, st](const char* name, H body, const char* dll = "user32.dll") {
         X64HybridExecutor::ImportHandler h = [st, body](X64CpuState& cpu, X64HybridExecutor& e) {
             Ctx c{e, cpu, *st, Tid(cpu, e)};
+            for (int i = 0; i < 12; ++i) c.args[i] = e.Arg(i);
             const bool ok = body(c);
             return ok && !c.failed;
         };
         ex.RegisterImport(name, h);
         ex.RegisterImport(std::string(dll) + "!" + name, h);
     };
-    auto A = [](Ctx& c, int i) { return c.e.Arg(i); };
+    auto A = [](Ctx& c, int i) { return c.args[i]; };
 
     // ---- classes ----
     // ATOM RegisterClassExW(const WNDCLASSEXW*) / RegisterClassW(const WNDCLASSW*)
