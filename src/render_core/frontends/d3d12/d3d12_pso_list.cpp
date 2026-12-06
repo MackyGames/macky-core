@@ -2,6 +2,7 @@
 
 #include "macky/d3d12/d3d12_device.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/shader_prep.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -314,6 +315,26 @@ bool DxilSourceStore::GetRootSignature(uint64_t hash, std::vector<uint8_t>& out)
     return DxilContentHash(out.data(), out.size()) == hash;
 }
 
+std::shared_ptr<prep::CompileGuard> OpenD3D12CompileGuard(const std::string& cache_dir, const std::string& tool_identity,
+                                                          size_t* recovered) {
+    if (recovered) *recovered = 0;
+    if (cache_dir.empty()) return nullptr;
+    struct Holder {
+        prep::NegativeCache negative;
+        std::unique_ptr<prep::CompileGuard> guard;
+    };
+    auto h = std::make_shared<Holder>();
+    const std::string dir = cache_dir + "/d3d12_guard";
+    h->guard = std::make_unique<prep::CompileGuard>(dir, &h->negative);   // creates dir/inflight
+    h->negative.Open(dir + "/negative.tsv", kD3D12GuardVersion, tool_identity);
+    const size_t n = h->guard->RecoverCrashes().size();
+    if (recovered) *recovered = n;
+    if (h->negative.WasReset())
+        std::fprintf(stderr, "[d3d12] compile guard: another converter, earlier verdicts discarded\n");
+    prep::CompileGuard* g = h->guard.get();
+    return std::shared_ptr<prep::CompileGuard>(std::move(h), g);   // keeps the negative cache alive
+}
+
 D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& translator, const D3D12PsoList& list,
                                         const DxilSourceStore& sources, unsigned threads) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -329,7 +350,9 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
     gpu::GpuCompiler& compiler = device.Gpu().Compiler();
 
     std::atomic<size_t> next{0};
-    std::atomic<uint32_t> translated{0}, built{0}, from_archive{0}, missing{0}, rejected{0}, not_buildable{0};
+    std::atomic<uint32_t> translated{0}, built{0}, from_archive{0}, missing{0}, rejected{0}, not_buildable{0},
+        remembered{0};
+    auto is_remembered = [](const std::string& why) { return why.find("(remembered") != std::string::npos; };
     auto work = [&]() {
         for (size_t i = next.fetch_add(1); i < keys.size(); i = next.fetch_add(1)) {
             const D3D12PsoKey& k = keys[i];
@@ -360,6 +383,7 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
                 const ShaderStage stage = k.state.compute ? ShaderStage::Compute : kGraphics[s];
                 t[s] = translator.Translate(dxil.data(), dxil.size(), stage, have_rs ? &rs : nullptr);
                 ok = t[s].ok;
+                if (!ok && is_remembered(t[s].error)) ++remembered;
             }
             if (miss) {
                 ++missing;
@@ -382,9 +406,12 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
                 continue;
             }
             const bool archived = compiler.ArchiveHasPipeline(pd);
-            if (compiler.GetPipeline(pd)) {
+            std::string build_why;
+            if (compiler.GetPipeline(pd, &build_why)) {
                 ++built;
                 if (archived) ++from_archive;
+            } else if (is_remembered(build_why)) {
+                ++remembered;
             }
         }
     };
@@ -400,12 +427,13 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
     st.missing_source = missing;
     st.rejected = rejected;
     st.not_buildable = not_buildable;
+    st.remembered = remembered;
     st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
                  "[d3d12] prepare: %u listed, %u translated, %u built (%u from the archive), %u rejected, "
-                 "%u not buildable yet, %u without source, %.2f s on %u threads\n",
+                 "%u not buildable yet, %u without source, %u skipped by a remembered verdict, %.2f s on %u threads\n",
                  st.listed, st.translated, st.built, st.from_archive, st.rejected, st.not_buildable,
-                 st.missing_source, st.seconds, threads);
+                 st.missing_source, st.remembered, st.seconds, threads);
     return st;
 }
 

@@ -433,6 +433,7 @@ private:
     bool strict_pso_ = false;
     D3D12PsoList pso_list_;          // <cache>/pso_user_d3d12.tsv (empty path: in memory only)
     DxilSourceStore sources_;        // <cache>/dxil_src
+    std::shared_ptr<prep::CompileGuard> guard_;   // <cache>/d3d12_guard (opened with the first device)
     uint64_t pending_total_ = 0, pending_at_summary_ = 0;
     std::chrono::steady_clock::time_point last_flush_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
@@ -2082,8 +2083,19 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
     // in parallel, from the list + the local DXIL sources, into the indexed archive store.
     if (hr == kOk && !cfg_.shader_cache_dir.empty()) {
         gpu::GpuCompiler& comp = o->dev->Gpu().Compiler();
+        // Crash memory first (macky::prep): markers a crashed earlier run left become verdicts for
+        // this macOS build, so neither the prepare step nor the game compiles those keys again
+        // (their PSOs are created unusable with the remembered reason).
+        if (!guard_) {
+            size_t recovered = 0;
+            guard_ = OpenD3D12CompileGuard(cfg_.shader_cache_dir, translator_->Identity(), &recovered);
+            if (recovered)
+                std::fprintf(stderr, "[x64 d3d12] compile guard: %zu compile(s) of an earlier run crashed; skipped on this macOS build\n",
+                             recovered);
+            translator_->SetCompileGuard(guard_);
+        }
+        comp.SetCompileGuard(guard_);
         comp.OpenArchiveStore(cfg_.shader_cache_dir + "/pso_archive_d3d12", "d3d12 1 | " + translator_->Identity());
-        // prep-hook: crash memory of the previous prepare (macky::prep) decides what to skip here.
         if (translator_->Available() && pso_list_.Size()) PrepareD3D12Pipelines(*o->dev, *translator_, pso_list_, sources_);
     }
     return hr;

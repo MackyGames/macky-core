@@ -1,6 +1,6 @@
 # Preparación de shaders y caché de pipelines
 
-Un solo módulo para "Preparando el juego": traducir y compilar todo lo conocido antes de jugar, recordarlo en disco y no repetir lo que ya falló. Hoy lo usan el puente D3D9 (`metal_backend.mm`) y el preparador AOT (`shader_aot.mm`); el camino DXIL queda listo para D3D12.
+Un solo módulo para "Preparando el juego": traducir y compilar todo lo conocido antes de jugar, recordarlo en disco y no repetir lo que ya falló. Hoy lo usan el puente D3D9 (`metal_backend.mm`), el preparador AOT (`shader_aot.mm`) y el camino D3D12 (Metal Shader Converter y pipelines Metal del puente x64).
 
 | Pieza | Archivo | Para qué |
 |---|---|---|
@@ -59,19 +59,20 @@ Piezas sueltas para quien arme su propio paso:
 - `prep::ScreenRule`: la pantalla aparece solo pasados 0,5 s y si quedan ≥ 0,3 s al ritmo actual. Nunca "parpadea".
 - `prep::Manifest`: TSV ordenado `hash, name, stage, profile, size, status, reason`. Limpia rutas absolutas (`<path>`) y deja solo el nombre de archivo.
 - `prep::NegativeCache`: lo que ya falló, con su razón. Se borra sola si cambia la identidad del traductor o de la herramienta. Las caídas y los tiempos agotados valen solo para el mismo build de macOS.
-- `prep::CompileGuard`: memoria de caídas. Ver la sección D3D12.
+- `prep::CompileGuard`: memoria de caídas. Ver la sección D3D12 para un ejemplo completo.
 - `prep::IdentifyTool(path)`: identidad de una herramienta externa (ruta real + tamaño + mtime). Una actualización del convertidor invalida su caché sola.
 - `prep::PruneVersionDirs`: deja las 3 carpetas de versión más recientes (la actual siempre).
 
-### Para el agente de D3D12 (sin cablear todavía)
+### D3D12 (cableado)
 
-`src/render_core/frontends/d3d12/*` no se tocó. Para cablearlo:
+Un solo `CompileGuard` + `NegativeCache` por raíz de caché, en `<cache>/d3d12_guard/` (al lado de `pso_archive_d3d12`), abierto con `d3d12::OpenD3D12CompileGuard(cache, translator->Identity())` (`d3d12_pso_list.hpp`). Lo comparten el convertidor y el núcleo GPU; las claves llevan prefijo:
 
-1. Al crear un PSO, clave = hash de los DXIL de cada etapa + estado. `CompileGuard guard(dir + "/guard", &negative)` una vez; `guard.RecoverCrashes()` al arrancar.
-2. Antes de compilar: `if (guard.ShouldSkip(key, &why))` → no compilar, contar y soltar el draw (como VIvid).
-3. Compilación síncrona: `auto s = guard.Begin(key, "vs:<h> ps:<h>");` … compila … `s.Release();`. Si el proceso muere en medio, el marcador queda y el próximo arranque lo vuelve veredicto "crash" para ese build de macOS.
-4. Compilación asíncrona: `guard.Run(key, stages, [&](CompileGuard::Done done){ ...completionHandler: done(ok, error) }, &why)` espera hasta `kCapSeconds` (60 s); pasado eso graba "timeout" y sigue.
-5. Conversión DXIL ahead-of-time: `PrepareDxil` con un `DxilConverter` propio si se usa la librería en proceso (`InProcess() = true` activa la memoria de caídas también ahí).
+1. **Arranque** (`Bridge::CreateDevice`, `x64_d3d12_bridge.cpp`): abre el guardián **antes** del paso de preparación; `RecoverCrashes()` vuelve veredicto "crash" los marcadores que dejó un proceso muerto (válido solo para ese build de macOS). Se lo pasa al traductor (`DxilTranslator::SetCompileGuard`) y al compilador (`GpuCompiler::SetCompileGuard`).
+2. **Metal Shader Converter** (`MscTranslator::Translate`, clave `msc:<hash>`; el hash ya incluye DXIL, etapa, root signature e `Identity()` del convertidor): si hay veredicto no convierte y falla con la razón guardada (`prep::RememberedReason`: un rechazo conserva su texto; una caída dice `crashed compiler (remembered)`). Si no, convierte dentro de un marcador (el convertidor corre en el proceso: una caída tumba el juego) y guarda cada rechazo con su razón. La cabecera del archivo negativo lleva `kD3D12GuardVersion` y la identidad del convertidor: si cambia la librería, todo se reintenta. La conversión es síncrona y no se puede interrumpir: si pasa de 60 s se anota "timeout" después.
+3. **Pipeline Metal** (`GpuCompiler::GetPipeline`, clave `pso:<PipelineIdentity>`): antes del archivo y del compilador consulta el veredicto; si no hay, compila en un hilo aparte dentro de `guard.Run` y espera como máximo 60 s (pasado eso graba "timeout" y sigue; una compilación que sigue viva bloquea la escritura de archivos de pipelines hasta que termine). La llamada asíncrona de `MTL4Compiler` se probó y se cayó dentro de Metal, por eso el hilo.
+4. **PSO** (`CreatePipelineStateFromMetallib`): es la misma compilación del punto 3, no se envuelve dos veces; solo pasa la razón. Un PSO con veredicto se crea **inutilizable** con esa razón y sus draws se descartan y cuentan (`D3D12DropCounter`), igual que un shader rechazado ("vertex shader rejected: crashed compiler (remembered)").
+
+El paso de preparación (`PrepareD3D12Pipelines`) cuenta aparte lo que saltó por un veredicto (`remembered`). Pruebas: `tests/test_d3d12_msc.cpp` (marcador de caída → PSO inutilizable; rechazo recordado sin reconvertir; otra identidad de herramienta lo limpia), sin archivos del juego.
 
 ## Archivos en disco
 
@@ -84,6 +85,7 @@ Todo vive fuera del `.app`, en la carpeta de caché del juego.
   negative_msl.tsv          traducciones rechazadas, con razón
   pso_archive/NNNNN-n.binarchive (+ .keys)   archivos de ≤ 8 pipelines, una sola escritura
   pso_guard/negative.tsv, pso_guard/inflight/ memoria de caídas del puente
+  pso_archive_d3d12/, d3d12_guard/   archivos de pipelines D3D12 y su memoria de caídas y rechazos
   aot_mtl4/, aot_legacy/    segmentos del preparador AOT (+ .keys, validated.keys, negative.tsv, guard/)
   msl/<id traductor>/       MSL de PrepareD3D9
   metallib/<id convertidor>/ metallib de PrepareDxil
@@ -119,6 +121,6 @@ Todo vive fuera del `.app`, en la carpeta de caché del juego.
 
 ## Pendiente
 
-- Cablear `PrepareDxil` y `CompileGuard` en el frontend D3D12 (lo hace el agente de D3D12).
+- D3D12 usa `CompileGuard` y la caché negativa (hecho, ver arriba). Falta usar `PrepareDxil` con un `DxilConverter` en proceso que envuelva a `MscTranslator`; hoy la preparación D3D12 va por `PrepareD3D12Pipelines`.
 - Migrar `sims2-mac` y `aomretold-mac` a este módulo (sus repos no se tocaron).
 - Barrido de shaders desde la consola (`tools/macky`) y cola LIFO de compilación asíncrona (VIvid compila primero el último pedido).

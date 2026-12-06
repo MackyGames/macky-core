@@ -79,6 +79,15 @@ std::vector<std::string> CompileGuard::RecoverCrashes() {
     return keys;
 }
 
+std::string RememberedReason(const NegativeEntry& e) {
+    switch (e.kind) {
+        case NegativeKind::Crash: return "crashed compiler (remembered)";
+        case NegativeKind::Timeout: return "compile timed out (remembered)";
+        case NegativeKind::Failed: break;
+    }
+    return e.reason.empty() ? std::string("refused (remembered)") : e.reason;
+}
+
 bool CompileGuard::ShouldSkip(const std::string& key, std::string* reason) const {
     if (!negative_) return false;
     const std::optional<NegativeEntry> e = negative_->Find(key);

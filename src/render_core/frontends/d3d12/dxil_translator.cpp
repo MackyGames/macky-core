@@ -1,4 +1,5 @@
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/shader_prep.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -25,6 +26,8 @@ uint64_t DxilContentHash(const void* data, size_t size) {
     for (size_t i = 0; i < size; ++i) { h ^= b[i]; h *= 0x100000001b3ull; }
     return h;
 }
+
+std::string DxilGuardKey(uint64_t translation_hash) { return "msc:" + prep::Hex64(translation_hash); }
 
 namespace {
 

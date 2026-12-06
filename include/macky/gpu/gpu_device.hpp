@@ -7,6 +7,10 @@
 #include <memory>
 #include <string>
 
+namespace macky::prep {
+class CompileGuard;
+}
+
 namespace macky::gpu {
 
 // Neutral GPU core over Metal 4 (docs/dxmt-metal4-estudio.md, section 2).
@@ -128,7 +132,18 @@ public:
 
     // Pipeline for desc.vertex_shader / desc.fragment_shader (shader hashes). Cached.
     // desc.specialization != 0 is passed as function constant uint at index 0.
-    GpuPipeline* GetPipeline(const GpuPipelineDesc& desc);
+    // nullptr on failure; `why` (optional) then says why: a remembered verdict of the compile
+    // guard (prep::RememberedReason), "compile timed out" or "gpu pipeline build failed".
+    GpuPipeline* GetPipeline(const GpuPipelineDesc& desc, std::string* why = nullptr);
+
+    // Crash memory and the 60 s cap around pipeline compiles (macky::prep, shader_prep.hpp). With a
+    // guard set, a pipeline that is neither cached nor in an archive is compiled on a helper thread
+    // inside guard->Run (marker on disk while it runs; the caller waits at most
+    // prep::CompileGuard::kCapSeconds, then records a "timeout" verdict), and a key with a verdict
+    // for this macOS build is not compiled at all. Keys: GuardKey(desc). nullptr: no guard (the
+    // plain synchronous compile). Set it before the first GetPipeline.
+    void SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard);
+    static std::string GuardKey(const GpuPipelineDesc& desc);   // "pso:<PipelineIdentity hex>"
 
     size_t PrecompiledCount() const;   // render pipelines built so far
 
@@ -153,7 +168,8 @@ public:
     // `stamp` should carry whatever changes the binaries (translator / converter identity).
     bool OpenArchiveStore(const std::string& dir, const std::string& stamp);
     // Writes the pipelines built since the last flush that no segment holds as one new segment.
-    // Must not overlap a compile. False when nothing was written (nothing new, or an error: logged).
+    // Must not overlap a compile. False when nothing was written (nothing new, an error, or a
+    // compile past the cap still running in Metal: logged; the next flush writes them).
     bool FlushArchiveStore();
     size_t ArchiveSegmentCount() const;
     bool ArchiveHasPipeline(const GpuPipelineDesc& desc) const;

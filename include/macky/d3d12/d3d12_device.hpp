@@ -182,7 +182,8 @@ public:
 
     // Pipeline for the IA topology. gpu::GpuCommandList::Draw takes the primitive from the
     // pipeline, so list/strip variants are separate gpu::GpuPipeline objects (cached by the core).
-    gpu::GpuPipeline* Pipeline(gpu::GpuPrimitive prim);
+    // `why` (optional): the core's reason when the build fails (gpu::GpuCompiler::GetPipeline).
+    gpu::GpuPipeline* Pipeline(gpu::GpuPrimitive prim, std::string* why = nullptr);
     gpu::GpuDepthStencilState* DepthStencil() const { return depth_stencil_; }
     D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType() const { return topology_type_; }
 

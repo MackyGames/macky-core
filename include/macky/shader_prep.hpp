@@ -165,6 +165,11 @@ struct NegativeEntry {
     std::string reason;
 };
 
+// The reason a caller shows for a key it skips because of a remembered verdict: a crash or a
+// timeout reads "crashed compiler (remembered)" / "compile timed out (remembered)", a refusal keeps
+// its own reason (so a PSO dropped for it is counted under the same text on every start).
+std::string RememberedReason(const NegativeEntry& e);
+
 class NegativeCache {
 public:
     // Reads `path` (absent is fine). Returns false only when the file cannot be created.

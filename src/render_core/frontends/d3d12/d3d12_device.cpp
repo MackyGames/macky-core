@@ -286,13 +286,13 @@ HRESULT D3D12CommandAllocator::Reset() {
     return S_OK;
 }
 
-GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim) {
+GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim, std::string* why) {
     const auto i = static_cast<size_t>(prim);
     if (i >= 5 || TypeOf(prim) != topology_type_) return nullptr;
     if (!variants_[i]) {
         GpuPipelineDesc d = desc_;
         d.topology = prim;
-        variants_[i] = compiler_.GetPipeline(d);
+        variants_[i] = compiler_.GetPipeline(d, why);
     }
     return variants_[i];
 }
@@ -1281,9 +1281,12 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
     pso->wireframe = s.fill_mode == D3D12_FILL_MODE_WIREFRAME;
 
     // Build the base variant now: compile errors surface at creation, and it joins the archive.
-    // prep-hook: pipeline creation (crash memory / negative cache) wraps this build.
-    if (!pso->Pipeline(pd.topology)) {
-        pso->unusable_reason_ = "gpu pipeline build failed";
+    // The compile guard (crash memory, 60 s cap, remembered verdicts) lives in the gpu core
+    // (GpuCompiler::SetCompileGuard), so this build and the prepare step share it; a key it skips
+    // makes the PSO unusable with the remembered reason ("crashed compiler (remembered)").
+    std::string build_why;
+    if (!pso->Pipeline(pd.topology, &build_why)) {
+        pso->unusable_reason_ = build_why.empty() ? std::string("gpu pipeline build failed") : build_why;
         return pso;
     }
     // The pipeline exists, but nothing binds the converter's top-level argument buffer yet

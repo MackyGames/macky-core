@@ -19,6 +19,7 @@
 // ignores the LOD bias and min-LOD clamp carried by descriptor entries. They are part of the key.
 
 #include "macky/d3d12/dxil_translator.hpp"
+#include "macky/shader_prep.hpp"
 
 #include <metal_irconverter/ir_version.h>
 #include <metal_irconverter/metal_irconverter.h>
@@ -26,6 +27,9 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
 
 #include <cstdio>
 #include <cstring>
@@ -231,6 +235,10 @@ public:
     // The converter's feature matrix lists SM 6.0 .. 6.6 (with partial features); D3D_SHADER_MODEL_6_6.
     uint32_t HighestShaderModel() const override { return 0x66; }
     std::string Identity() const override { return identity_; }
+    void SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        guard_ = std::move(guard);
+    }
 
     DxilTranslation Translate(const uint8_t* dxil, size_t size, ShaderStage stage,
                               const RootSignatureDesc* rs) override {
@@ -270,6 +278,39 @@ public:
             return t;
         }
 
+        // Compile guard (macky::prep): a verdict of an earlier run skips the converter. A refusal
+        // keeps its reason (the PSO is dropped under the same text every start); a crash or a
+        // timeout on this macOS build reads "crashed compiler (remembered)" / "... timed out ...".
+        std::shared_ptr<prep::CompileGuard> guard;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            guard = guard_;
+        }
+        const std::string guard_key = guard ? DxilGuardKey(key) : std::string();
+        if (guard && guard->Negative()) {
+            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
+                t.reason = prep::RememberedReason(*e);
+                t.error = t.reason + " (remembered verdict, not converted again)";
+                Log(stage, size, t.error);
+                return t;
+            }
+        }
+        // The converter runs in this process: a crash in it takes the game down. The marker stays
+        // on disk until this translation returns, so the next start skips it instead of crashing
+        // again. Refusals are recorded with their reason (reset when Identity() changes).
+        prep::CompileGuard::Scope scope;
+        if (guard) {
+            char stages[48];
+            std::snprintf(stages, sizeof(stages), "%s:%016llx", ShaderStageName(stage),
+                          static_cast<unsigned long long>(t.dxil_hash));
+            scope = guard->Begin(guard_key, stages);
+        }
+        const auto started = std::chrono::steady_clock::now();
+        auto refuse = [&](DxilTranslation& r) -> DxilTranslation& {
+            if (guard && guard->Negative()) guard->Negative()->Add(guard_key, prep::NegativeKind::Failed, r.reason);
+            return r;
+        };
+
         IRRootSignature* root = nullptr;
         if (rs) {
             const uint64_t rk = Fnv(0xcbf29ce484222325ull, rs_blob.data(), rs_blob.size());
@@ -284,7 +325,7 @@ public:
                     t.error = "IRRootSignatureCreateFromDescriptor: " + Describe(e, false, &why);
                     t.reason = "root signature: " + why;
                     Log(stage, size, t.error);
-                    return t;
+                    return refuse(t);
                 }
                 root_sigs_.emplace(rk, root);   // lives as long as the translator (shared by threads)
             } else {
@@ -296,19 +337,21 @@ public:
         IRCompilerSetGlobalRootSignature(compiler, root);
         IRCompilerIgnoreRootSignature(compiler, root != nullptr);
 
-        // prep-hook: crash memory + negative cache + 60 s cap (macky::prep) wrap this compile.
-        // Key: t.hash (already folds DXIL, stage, root signature and Identity()).
+        // Guarded by `scope` above. The compile is synchronous and in-process, so the 60 s cap
+        // cannot interrupt it: one that ran past it is recorded as a "timeout" verdict afterwards.
         IRObject* in = IRObjectCreateFromDXIL(dxil, size, IRBytecodeOwnershipNone);
         IRError* e = nullptr;
         IRObject* out = in ? IRCompilerAllocCompileAndLink(compiler, nullptr, in, &e) : nullptr;
         if (in) IRObjectDestroy(in);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         if (!out) {
             std::string why;
             t.error = "IRCompilerAllocCompileAndLink: " + Describe(e, true, &why);
             t.reason = why;
             Log(stage, size, t.error);
-            return t;
+            return refuse(t);
         }
+        if (guard && seconds > prep::CompileGuard::kCapSeconds) guard->RecordTimeout(guard_key, seconds);
         IRMetalLibBinary* lib = IRMetalLibBinaryCreate();
         IRShaderReflection* refl = IRShaderReflectionCreate();
         const IRShaderStage irs = ToIrStage(stage);
@@ -339,7 +382,7 @@ public:
                       " stage (shader of another stage?)";
             t.reason = "stage mismatch";
             Log(stage, size, t.error);
-            return t;
+            return refuse(t);
         }
         t.ok = true;
         SaveDisk(key, t);
@@ -422,7 +465,8 @@ private:
     std::string cache_dir_;
     const std::string identity_;
     bool available_ = false;
-    std::mutex mu_;   // root_sigs_, memory_, disk_hits_
+    std::mutex mu_;   // root_sigs_, memory_, disk_hits_, guard_
+    std::shared_ptr<prep::CompileGuard> guard_;
     std::unordered_map<uint64_t, IRRootSignature*> root_sigs_;
     std::unordered_map<uint64_t, DxilTranslation> memory_;
     std::atomic<int> logged_{0};

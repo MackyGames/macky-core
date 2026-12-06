@@ -25,6 +25,7 @@
 
 #include "macky/gpu/gpu_device.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
+#include "macky/shader_prep.hpp"
 
 #include <fcntl.h>
 #include <sys/sysctl.h>
@@ -38,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -589,6 +591,12 @@ struct GpuCompiler::Impl {
     std::vector<uint64_t> unsaved;                     // compiled this session, in no segment
     uint32_t seq = 0;
 
+    // ---- compile guard (macky::prep): crash memory + 60 s cap, SetCompileGuard ----
+    std::shared_ptr<prep::CompileGuard> guard;
+    // Guarded compiles still running in Metal (a compile past the cap keeps running after
+    // GetPipeline gave up on it): no archive is serialized while any runs.
+    std::shared_ptr<std::atomic<int>> inflight = std::make_shared<std::atomic<int>>(0);
+
     MTL4FunctionDescriptor* FunctionDesc(GpuShader* s, uint32_t specialization) {
         MTL4LibraryFunctionDescriptor* fd = [MTL4LibraryFunctionDescriptor new];
         fd.name = s->entry;
@@ -758,8 +766,18 @@ uint64_t GpuCompiler::PipelineIdentity(const GpuPipelineDesc& desc) {
     return HashBytesFnv1a(&desc, sizeof(desc)) | 1u;
 }
 
-GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
+void GpuCompiler::SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard) {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->guard = std::move(guard);
+}
+
+std::string GpuCompiler::GuardKey(const GpuPipelineDesc& desc) {
+    return "pso:" + prep::Hex64(PipelineIdentity(desc));
+}
+
+GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* why) {
     @autoreleasepool {
+        if (why) why->clear();
         const uint64_t key = HashBytesFnv1a(&desc, sizeof(desc));
         GpuShader* vs = nullptr;
         GpuShader* fs = nullptr;
@@ -839,10 +857,21 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
         const uint64_t identity = PipelineIdentity(desc);
         id<MTL4Archive> segment = nil;
         NSArray<id<MTL4Archive>>* explicit_archives = nil;
+        std::shared_ptr<prep::CompileGuard> guard;
         {
             std::lock_guard<std::mutex> lock(impl_->mu);
+            guard = impl_->guard;
             segment = impl_->SegmentFor(identity);
             if (!segment && impl_->archives.count) explicit_archives = [impl_->archives copy];
+        }
+        // A verdict of an earlier run on this macOS build (the compile crashed the process, ran
+        // past the cap, or was refused): not compiled again, not even looked up.
+        const std::string guard_key = guard ? GuardKey(desc) : std::string();
+        if (guard && guard->Negative()) {
+            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
+                if (why) *why = prep::RememberedReason(*e);
+                return nullptr;
+            }
         }
         id<MTLRenderPipelineState> pso = nil;
         bool from_archive = false;
@@ -858,16 +887,69 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc) {
             from_archive = pso != nil;
         }
         NSError* err = nil;
-        if (!pso) {
-            // prep-hook: crash memory + 60 s cap (macky::prep) wrap this Metal pipeline compile;
-            // key: `identity` (desc digest; shader hashes name their content).
+        std::string guard_error;
+        if (!pso && guard) {
+            // Guarded compile (macky::prep): a marker on disk while Metal compiles (a crash leaves
+            // it, and the next start skips this key on this macOS build), and the wait stops at the
+            // cap. The synchronous call runs on its own thread so a hung compile only costs that
+            // thread; a late result is dropped. (The async MTL4Compiler call crashed inside Metal's
+            // request hashing in testing (macOS 26, build 26C5056a), so it is not used.)
+            struct Box {
+                std::mutex mu;
+                id<MTLRenderPipelineState> pso = nil;
+            };
+            auto box = std::make_shared<Box>();
+            std::shared_ptr<std::atomic<int>> inflight = impl_->inflight;
+            char stages[64];
+            std::snprintf(stages, sizeof(stages), "vs:%016llx fs:%016llx",
+                          static_cast<unsigned long long>(desc.vertex_shader),
+                          static_cast<unsigned long long>(desc.fragment_shader));
+            const prep::CompileGuard::Outcome outcome = guard->Run(
+                guard_key, stages,
+                [&](prep::CompileGuard::Done done) {
+                    inflight->fetch_add(1);
+                    id<MTL4Compiler> compiler = impl_->compiler;
+                    MTL4CompilerTaskOptions* options = impl_->task_options;
+                    MTL4RenderPipelineDescriptor* desc_copy = pd;
+                    std::thread([compiler, options, desc_copy, box, inflight, done] {
+                        @autoreleasepool {
+                            NSError* error = nil;
+                            id<MTLRenderPipelineState> state = [compiler newRenderPipelineStateWithDescriptor:desc_copy
+                                                                                          compilerTaskOptions:options
+                                                                                                        error:&error];
+                            {
+                                std::lock_guard<std::mutex> lock(box->mu);
+                                box->pso = state;
+                            }
+                            inflight->fetch_sub(1);   // before done(): a flush may follow it
+                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
+                        }
+                    }).detach();
+                },
+                &guard_error);
+            if (outcome == prep::CompileGuard::Outcome::Ok) {
+                std::lock_guard<std::mutex> lock(box->mu);
+                pso = box->pso;
+            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
+                std::fprintf(stderr, "[gpu] GetPipeline %s: compile past %.0f s, skipped on this macOS build\n",
+                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
+                if (why) *why = "compile timed out";
+                return nullptr;
+            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
+                if (why) *why = "skipped by the compile guard";   // a verdict landed meanwhile
+                return nullptr;
+            }
+        } else if (!pso) {
             pso = [impl_->compiler newRenderPipelineStateWithDescriptor:pd
                                                     compilerTaskOptions:impl_->task_options
                                                                   error:&err];
         }
         if (!pso) {
             std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n",
-                         err ? err.localizedDescription.UTF8String : "unknown");
+                         !guard_error.empty() ? guard_error.c_str()
+                         : err               ? err.localizedDescription.UTF8String
+                                             : "unknown");
+            if (why) *why = "gpu pipeline build failed";
             return nullptr;
         }
         std::lock_guard<std::mutex> lock(impl_->mu);
@@ -916,7 +998,7 @@ bool GpuCompiler::OpenArchive(const std::string& path) {
 
 bool GpuCompiler::SerializeArchive(const std::string& path) {
     @autoreleasepool {
-        if (!impl_->serializer) return false;
+        if (!impl_->serializer || impl_->inflight->load() > 0) return false;   // not mid-compile
         const std::string tmp = path + ".tmp";
         ::unlink(tmp.c_str());
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
@@ -1009,6 +1091,11 @@ bool GpuCompiler::FlushArchiveStore() {
         std::lock_guard<std::mutex> lock(impl_->mu);
         Impl& I = *impl_;
         if (I.store_dir.empty() || I.unsaved.empty() || !I.serializer) return false;
+        if (I.inflight->load() > 0) {   // Metal crashes when a serializer flushes mid-compile
+            std::fprintf(stderr, "[gpu] archive segment deferred: %d compile(s) past the cap still running\n",
+                         I.inflight->load());
+            return false;
+        }
         char name[48];
         std::snprintf(name, sizeof(name), "%05u-%zu.mtl4archive", I.seq++, I.unsaved.size());
         const std::string path = I.store_dir + "/" + name, tmp = path + ".tmp";

@@ -3,7 +3,11 @@
 //  - unusable PSOs: draws and dispatches dropped and counted per reason;
 //  - BC4..BC7 and the other added formats (DXGI <-> GpuFormat <-> Metal textures);
 //  - gpu core: indexed archive store (segments + .keys), GPU feedback, zero-copy buffers;
-//  - Metal Shader Converter from several threads (same bytes), error payload text.
+//  - Metal Shader Converter from several threads (same bytes), error payload text;
+//  - compile guard (macky::prep, <cache>/d3d12_guard): a crash marker left by an earlier run makes
+//    the next PSO unusable with "crashed compiler (remembered)"; a converter refusal is remembered
+//    and not converted again; another tool identity clears the verdicts. The PSO half uses a
+//    metallib built from tests/d3d12_guard_test.metal (no game files).
 // Optional: MACKY_DXIL_FIXTURES=<dir with tri_vs.dxil and tri_ps.dxil> (a VS with POSITION float2,
 // TEXCOORD float2, COLOR float4 and a PS) builds a real metallib pipeline, archives it and finds
 // it again from the archive in a fresh device.
@@ -19,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,12 +34,15 @@
 #include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/dxgi/dxgi_types.hpp"
+#include "macky/shader_prep.hpp"
 
 using namespace macky;
 using namespace macky::d3d12;
 using namespace macky::dxgi;
 
 namespace {
+
+using macky::d3d12::ShaderStage;   // shader_prep.hpp also brings macky::ShaderStage (D3D9)
 
 std::string TempDir(const char* tag) {
     std::string t = std::string("/tmp/macky_") + tag + "_XXXXXX";
@@ -370,6 +378,158 @@ void TestConverter() {
     std::printf("[test_d3d12_msc] metallib pipeline: built, archived, prepared from the list OK\n");
 }
 
+size_t InflightMarkers(const std::string& cache) {
+    size_t n = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(cache + "/d3d12_guard/inflight", ec))
+        n += e.path().extension() == ".inflight";
+    return n;
+}
+
+// What a process that died mid-compile leaves: the marker its Scope never removed. The Scope is
+// leaked on purpose (its destructor would remove the marker); the guard is closed afterwards.
+void LeaveCrashMarker(const std::string& cache, const std::string& tool, const std::string& key) {
+    std::shared_ptr<prep::CompileGuard> g = OpenD3D12CompileGuard(cache, tool);
+    assert(g);
+    auto* leaked = new prep::CompileGuard::Scope(g->Begin(key, "test: died mid-compile"));
+    assert(leaked->Active());
+}
+
+// Crash memory around the Metal pipeline compile (gpu::GpuCompiler::SetCompileGuard).
+void TestPipelineGuard() {
+    std::vector<uint8_t> lib = ReadFile(MACKY_D3D12_GUARD_METALLIB);
+    assert(!lib.empty());
+    DxilTranslation tv, tp;
+    tv.ok = tp.ok = true;
+    tv.metallib = tp.metallib = lib;
+    tv.entry = "guard_vs";
+    tp.entry = "guard_ps";
+    tv.hash = 0x6a11a5e000000001ull;
+    tp.hash = 0x6a11a5e000000002ull;
+    tv.vertex_inputs = {{"POSITION", 0}};
+    D3D12MetallibPipelineDesc md;
+    md.vs = &tv;
+    md.ps = &tp;
+    D3D12PsoState& s = md.state;
+    s.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    s.num_render_targets = 1;
+    s.rtv_formats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+    s.sample_count = 1;
+    s.blend[0].write_mask = 0xF;
+    s.cull_mode = D3D12_CULL_MODE_NONE;
+    s.num_elements = 1;
+    s.elements[0] = {SemanticHash("POSITION"), 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, 0, 0};
+    NormalizePsoState(&s);
+
+    const std::string cache = TempDir("d3d12_guard");
+    std::string key;
+    {
+        // Clean run: built through the guard (async compile under the cap), no marker left.
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool A");
+        auto dev = D3D12Device::Create();
+        dev->Gpu().Compiler().SetCompileGuard(guard);
+        std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+        assert(pso->FromMetallib() && pso->UnusableReason() == kDropNoArgumentBuffers);
+        assert(pso->Pipeline(gpu::GpuPrimitive::Triangles));
+        gpu::GpuPipelineDesc pd;
+        std::string why;
+        assert(dev->BuildMetallibPipelineDesc(md, &pd, &why));
+        key = gpu::GpuCompiler::GuardKey(pd);
+        assert(key.rfind("pso:", 0) == 0);
+        assert(InflightMarkers(cache) == 0);
+    }
+    // The process died while Metal compiled this pipeline.
+    LeaveCrashMarker(cache, "tool A", key);
+    assert(InflightMarkers(cache) == 1);
+    {
+        // Next start: the marker becomes a verdict for this macOS build and the PSO is created
+        // unusable with the remembered reason; its draws are dropped and counted under it.
+        size_t recovered = 0;
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool A", &recovered);
+        assert(recovered == 1 && InflightMarkers(cache) == 0);
+        std::string why;
+        assert(guard->ShouldSkip(key, &why) && why.rfind("crash: ", 0) == 0);
+        auto dev = D3D12Device::Create();
+        dev->Gpu().Compiler().SetCompileGuard(guard);
+        std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+        assert(!pso->Usable() && pso->UnusableReason() == "crashed compiler (remembered)");
+        assert(dev->Gpu().Compiler().PrecompiledCount() == 0);   // not compiled again
+        auto alloc = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        auto list = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.get(), pso.get());
+        list->DrawInstanced(3, 1, 0, 0);
+        assert(dev->Drops().Counts().at("crashed compiler (remembered)") == 1);
+        assert(list->Close() == S_OK);
+    }
+    {
+        // Another converter (tool identity): earlier verdicts no longer apply.
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool B");
+        assert(!guard->ShouldSkip(key));
+        auto dev = D3D12Device::Create();
+        dev->Gpu().Compiler().SetCompileGuard(guard);
+        std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+        assert(pso->UnusableReason() == kDropNoArgumentBuffers);
+    }
+    std::filesystem::remove_all(cache);
+    std::printf("[test_d3d12_msc] compile guard: crash marker -> PSO unusable (remembered), new tool retries OK\n");
+}
+
+// Refusals and crashes of the in-process converter (DxilTranslator::SetCompileGuard).
+void TestConverterGuard() {
+    if (!MetalShaderConverterLinked()) {
+        std::printf("[test_d3d12_msc] Metal Shader Converter not linked: converter guard test skipped\n");
+        return;
+    }
+    const std::string cache = TempDir("d3d12_msc_guard");
+    const uint8_t junk[64] = {'D', 'X', 'B', 'C', 7};
+    std::string key, real_reason;
+    {
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool A");
+        auto tr = CreateMetalShaderConverterTranslator("");
+        tr->SetCompileGuard(guard);
+        const DxilTranslation bad = tr->Translate(junk, sizeof(junk), ShaderStage::Pixel, nullptr);
+        assert(!bad.ok && bad.reason.find("IRErrorCodeUnrecognizedDXILHeader: ") == 0);
+        real_reason = bad.reason;
+        key = DxilGuardKey(bad.hash);
+        const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(key);
+        assert(e && e->kind == prep::NegativeKind::Failed && e->reason == bad.reason);
+        assert(InflightMarkers(cache) == 0);
+        // Mark the verdict so a skipped conversion is told apart from a repeated one.
+        guard->Negative()->Add(key, prep::NegativeKind::Failed, "test: remembered refusal");
+    }
+    {
+        // Next start: the refusal is not converted again; the PSO would carry the cached reason.
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool A");
+        auto tr = CreateMetalShaderConverterTranslator("");
+        tr->SetCompileGuard(guard);
+        const DxilTranslation r = tr->Translate(junk, sizeof(junk), ShaderStage::Pixel, nullptr);
+        assert(!r.ok && r.reason == "test: remembered refusal");
+        assert(r.error.find("remembered verdict") != std::string::npos);
+    }
+    // A conversion that took the process down is skipped as a crash on this macOS build.
+    LeaveCrashMarker(cache, "tool A", key);
+    {
+        size_t recovered = 0;
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool A", &recovered);
+        assert(recovered == 1);
+        auto tr = CreateMetalShaderConverterTranslator("");
+        tr->SetCompileGuard(guard);
+        const DxilTranslation r = tr->Translate(junk, sizeof(junk), ShaderStage::Pixel, nullptr);
+        assert(!r.ok && r.reason == "crashed compiler (remembered)");
+    }
+    {
+        // Another tool identity (a converter update): the negative file starts over and the
+        // converter runs again (its own reason comes back).
+        std::shared_ptr<prep::CompileGuard> guard = OpenD3D12CompileGuard(cache, "tool B");
+        assert(guard->Negative()->WasReset() && guard->Negative()->Size() == 0);
+        auto tr = CreateMetalShaderConverterTranslator("");
+        tr->SetCompileGuard(guard);
+        const DxilTranslation r = tr->Translate(junk, sizeof(junk), ShaderStage::Pixel, nullptr);
+        assert(!r.ok && r.reason == real_reason);
+    }
+    std::filesystem::remove_all(cache);
+    std::printf("[test_d3d12_msc] compile guard: converter refusal remembered, crash skipped, new tool retries OK\n");
+}
+
 } // namespace
 
 int main() {
@@ -377,12 +537,14 @@ int main() {
     std::unique_ptr<D3D12Device> dev = D3D12Device::Create();
     TestFormats(dev ? &dev->Gpu() : nullptr);
     TestConverter();
+    TestConverterGuard();
     if (!dev) {
         std::printf("[test_d3d12_msc] no Metal 4 device: GPU tests skipped\n");
         return 0;
     }
     TestDrops(*dev);
     TestArchiveStore();
+    TestPipelineGuard();
     TestNoCopyAndFeedback();
     std::printf("[test_d3d12_msc] all tests passed\n");
     return 0;

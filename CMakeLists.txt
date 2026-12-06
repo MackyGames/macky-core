@@ -577,9 +577,20 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
 
     # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
-    add_executable(test_d3d12_msc tests/test_d3d12_msc.cpp)
+    # Compile guard tests: a small metallib stands in for converted shaders (no game files).
+    set(D3D12_GUARD_TEST_AIR "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.air")
+    set(D3D12_GUARD_TEST_METALLIB "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.metallib")
+    add_custom_command(
+        OUTPUT "${D3D12_GUARD_TEST_METALLIB}"
+        COMMAND xcrun -sdk macosx metal -c "${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d12_guard_test.metal" -o "${D3D12_GUARD_TEST_AIR}"
+        COMMAND xcrun -sdk macosx metallib "${D3D12_GUARD_TEST_AIR}" -o "${D3D12_GUARD_TEST_METALLIB}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d12_guard_test.metal"
+        COMMENT "Compiling d3d12_guard_test.metallib"
+    )
+    add_executable(test_d3d12_msc tests/test_d3d12_msc.cpp "${D3D12_GUARD_TEST_METALLIB}")
     target_link_libraries(test_d3d12_msc PRIVATE macky_core)
     target_compile_options(test_d3d12_msc PRIVATE -UNDEBUG)
+    target_compile_definitions(test_d3d12_msc PRIVATE MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}")
     add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
     # ---- end d3d12-msc ----
 

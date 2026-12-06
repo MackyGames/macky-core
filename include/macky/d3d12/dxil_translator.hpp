@@ -8,6 +8,10 @@
 #include <string>
 #include <vector>
 
+namespace macky::prep {
+class CompileGuard;
+}
+
 namespace macky::d3d12 {
 
 // The DXIL -> Metal translation point of the D3D12 path (pure C++17 interface).
@@ -62,7 +66,16 @@ public:
     // (path, size, mtime), so caches and pipeline archives built by another converter are not
     // reused. Stable for the life of the process.
     virtual std::string Identity() const { return Name(); }
+    // Crash memory and refusals for an in-process converter (macky::prep; OpenD3D12CompileGuard).
+    // With a guard, each compile runs inside a marker (a crash is remembered for this macOS build),
+    // a refusal is recorded under "msc:<hash hex>" with its reason, and a key with a verdict is not
+    // compiled again: Translate fails with prep::RememberedReason. Default: ignored.
+    virtual void SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard) { (void)guard; }
 };
+
+// Compile-guard key of a translation (DxilTranslation::hash, which already folds the DXIL, stage,
+// root signature and the translator's Identity()).
+std::string DxilGuardKey(uint64_t translation_hash);   // "msc:<16 hex>"
 
 // FNV-1a 64 of `size` bytes (the DXIL content hash used by the list and the source store).
 uint64_t DxilContentHash(const void* data, size_t size);
