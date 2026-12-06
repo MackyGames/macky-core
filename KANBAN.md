@@ -5,6 +5,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
+- [ ] **x64: capa de ventanas y mensajes de user32 para AoM (98 imports sin cubrir de USER32/ADVAPI32):** CreateWindowExW, RegisterClassExW, DefWindowProcW, bucle de mensajes, SetWindowPos/LongPtr, entrada (GetAsyncKeyState, MapVirtualKey…), cursor, portapapeles, MessageBox. Reusar la capa de ventanas de x86 (`x86_shims_win32_ui.cpp`) como se hizo con el registro. También: conectar NtOpenKey/NtQueryValueKey/NtEnumerateKey del anti-tamper a `win32_registry`.
 - [ ] **VRAM y resolución de AoM: PROVISIONAL, falta ajustar con el juego corriendo** (`aomretold-mac/docs/vram-analisis.md` §6/§6b/§7; tarea de aomretold-mac): probar varias configuraciones de memoria y medir calidad y jugabilidad.
 ### De VIvid y MetalHorizon (2026-12-06; ver [docs/vivid-estudio.md](docs/vivid-estudio.md) y [docs/metalhorizon-estudio.md](docs/metalhorizon-estudio.md))
 - [ ] **Integridad del `.exe` propio en `win32_vfs`:** posición de lectura por handle, `GetMappedFileName` y lecturas repetidas del mismo archivo (MetalHorizon: sin eso el juego se cierra solo).
@@ -71,6 +72,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] 2026-12-06: **Registro emulado único (x86 y x64) y user32 x64 de ventana y DPI:** `win32_registry` común con API W, enumeración real y log `[registro] falta …`; claves de AoM coherentes con D3DKMT/DXGI (DirectX, CurrentVersion 19045/22H2, Class\{4d36e968…}\0000, Khronos vacías, CentralProcessor). user32 x64: SetProcessDPIAware/DpiAwarenessContext, GetDpiFor*, GetClientRect/GetWindowRect y mapeos de puntos sobre `X64WindowRectFn`. shcore en NULL.
 - [x] 2026-12-06: **Objetos de sincronización NT x64 (`f3d90b8`):** eventos, semáforos y mutantes NT sobre la misma tabla de handles que Win32 (nombres en forma NT, `OBJ_OPENIF`), `NtWaitForSingle/MultipleObjects` con timeouts que adelantan el reloj virtual (un solo hilo invitado), `NtDelayExecution`, `NtCreateThreadEx` (registra, no ejecuta); syscalls nuevas 0x38–0x42. AoMRT: de 273 179 125 a **277 831 813 pasos**, para en `PBLENDVB` SSE4.1 sin VEX (`0x1436f7455`). `ctest` 49/49 en las tres variantes.
 - [x] 2026-12-06: **Root signatures guardadas para la preparación de AoM:** cada blob de CreateRootSignature queda en `<shader cache>/rts0/<fnv64>.rts0` (una vez, atómico; `MACKY_D3D12_RTS0_DIR` cambia la carpeta, `=0` lo apaga). Así `PrepareDxil` puede usar la root signature global bindless de AoM desde la segunda corrida.
 - [x] 2026-12-06: **`GpuDevice` con pool de allocators y ring por lista:** varias listas D3D12 abiertas a la vez (también retenidas por un Wait) sin el assert ni el crash de `endComputePass`; el ring ya no se pisaba entre listas (antes un `Submit` retiraba bloques de otra lista abierta). Tope de 16 allocators con aviso, recogida de ociosos. Prueba `test_d3d12_concurrent_lists`; sin cambio de tiempo.
