@@ -1252,26 +1252,33 @@ void TestDxgiSurface() {
     const uint64_t dedicated = g.R64(desc1 + 272), shared = g.R64(desc1 + 288);
     assert(dedicated > 0);
 
-    // ---- QueryVideoMemoryInfo: Budget LOCAL = dedicated, NON_LOCAL = shared, usage = footprint ----
+    // ---- QueryVideoMemoryInfo, PROVISIONAL (aomretold-mac/docs/vram-analisis.md §6): LOCAL = the
+    // whole UMA pool, usage = currentAllocatedSize, usage + 256 MiB <= Budget <= WS (dedicated +
+    // shared); NON_LOCAL all zero ----
+    constexpr uint64_t kMiB = 1ull << 20;
     const uint64_t vm = g.Alloc(32);
     assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 0, vm}) == S_OK);
-    assert(g.R64(vm) == dedicated && g.R64(vm + 8) > 0 && g.R64(vm + 16) == dedicated / 2 && g.R64(vm + 24) == 0);
-    const uint64_t local_usage = g.R64(vm + 8);
+    const uint64_t budget = g.R64(vm), local_usage = g.R64(vm + 8);
+    assert(local_usage > 0 && budget >= local_usage + 256 * kMiB && budget >= dedicated);
+    assert(budget <= dedicated + shared + 64 * kMiB || budget == local_usage + 256 * kMiB);
+    assert(g.R64(vm + 16) == budget && g.R64(vm + 24) == 0);
     assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 1, vm}) == S_OK);
-    assert(g.R64(vm) == shared && g.R64(vm + 8) == 0);
+    assert(g.R64(vm) == 0 && g.R64(vm + 8) == 0 && g.R64(vm + 16) == 0 && g.R64(vm + 24) == 0);
     assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {1, 0, vm}) == E_INVALIDARG);
     assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 2, vm}) == E_INVALIDARG);
-    assert(g.Hr(adapter, slot2::SetVideoMemoryReservation, {0, 0, dedicated / 2 + 1}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Hr(adapter, slot2::SetVideoMemoryReservation, {0, 0, 1ull << 50}) == DXGI_ERROR_INVALID_CALL);
+    assert(g.Hr(adapter, slot2::SetVideoMemoryReservation, {0, 1, 1}) == DXGI_ERROR_INVALID_CALL);   // NON_LOCAL: nothing
     assert(g.Hr(adapter, slot2::SetVideoMemoryReservation, {0, 0, 64ull << 20}) == S_OK);
     assert(g.Hr(adapter, slot2::QueryVideoMemoryInfo, {0, 0, vm}) == S_OK && g.R64(vm + 24) == (64ull << 20));
-    // The budget notification event is set at once (and never again: the budgets are fixed).
+    // The budget notification event is set at once (and never again: the Budget never drops below the usage).
     const uint64_t ev = g.Export("kernel32.dll", "CreateEventW", {0, 0, 0, 0});
     const uint64_t cookie = g.Alloc(4);
     assert(ev && g.Hr(adapter, slot2::RegisterBudgetEvent, {ev, cookie}) == S_OK && g.R32(cookie) != 0);
     assert(g.Export("kernel32.dll", "WaitForSingleObject", {ev, 0}) == WAIT_OBJECT_0);
     g.Com(adapter, slot2::UnregisterBudgetEvent, {g.R32(cookie)});
     std::cout << "[x64_d3d12_bridge] DXGI VRAM: dedicated " << (dedicated >> 20) << " MiB, shared " << (shared >> 20)
-              << " MiB, LOCAL usage (phys_footprint) " << (local_usage >> 20) << " MiB" << std::endl;
+              << " MiB, LOCAL budget " << (budget >> 20) << " MiB, usage (currentAllocatedSize) " << (local_usage >> 20)
+              << " MiB" << std::endl;
 
     // ---- EnumOutputs: every display, then DXGI_ERROR_NOT_FOUND ----
     std::vector<uint64_t> outputs;
@@ -1315,6 +1322,8 @@ void TestDxgiSurface() {
         assert(g.R32(m) > 0 && g.R32(m + 4) > 0 && g.R32(m + 12) > 0 && g.R32(m + 16) == 87 && g.R32(m + 20) == 1);
         if (i) assert(g.R32(m) >= g.R32(m - 28));   // sorted by width
         has_current |= g.R32(m) == cur_w && g.R32(m + 4) == cur_h;
+        // The current mode is the panel's native one (vram-analisis.md §6b): nothing above it.
+        assert(g.R32(m) <= cur_w && g.R32(m + 4) <= cur_h);
     }
     assert(has_current);
     if (nmodes > 1) {

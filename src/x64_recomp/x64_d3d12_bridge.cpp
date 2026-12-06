@@ -539,6 +539,7 @@ private:
     // notification cookies (IDXGIAdapter3).
     std::vector<dxgi::DxgiOutputInfo> outputs_;
     uint32_t budget_cookie_ = 0;
+    uint32_t vram_logged_ = 0;   // QueryVideoMemoryInfo groups already logged (bit per group)
     // D3DKMT (gdi32 / win32u): the adapter it describes and the query types already logged.
     std::unique_ptr<DxgiAdapter> kmt_adapter_;
     std::set<std::string> kmt_logged_;
@@ -1085,15 +1086,29 @@ Impl Bridge::AdapterImpl() {
     m["GetDesc3"] = desc2;
     // CheckInterfaceSupport only answers Direct3D 10 device interfaces; none exist here.
     m["CheckInterfaceSupport"] = [](X64HybridExecutor&) -> uint64_t { return kDxgiUnsupported; };
-    // QueryVideoMemoryInfo(NodeIndex, MemorySegmentGroup, DXGI_QUERY_VIDEO_MEMORY_INFO*): the halves
-    // of DXGI_ADAPTER_DESC1 as budgets, phys_footprint as LOCAL usage (DxgiAdapter).
+    // QueryVideoMemoryInfo(NodeIndex, MemorySegmentGroup, DXGI_QUERY_VIDEO_MEMORY_INFO*): PROVISIONAL
+    // (aomretold-mac/docs/vram-analisis.md §6). LOCAL = the whole UMA pool (currentAllocatedSize as
+    // usage, a Budget that follows free memory and never drops below the usage), NON_LOCAL = 0.
+    // The first call of each group is logged with its caller (§7.1).
     m["QueryVideoMemoryInfo"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* a = Get(e.Arg(0), Kind::Adapter);
         if (!a) return kInvalidArg;
         dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO info;
-        const auto hr = a->adapter->QueryVideoMemoryInfo(static_cast<uint32_t>(e.Arg(1)),
-                                                         static_cast<uint32_t>(e.Arg(2)), e.Arg(3) ? &info : nullptr);
-        if (hr == dxgi::S_OK) e.WriteMem(e.Arg(3), &info, sizeof(info));
+        const auto group = static_cast<uint32_t>(e.Arg(2));
+        const auto hr = a->adapter->QueryVideoMemoryInfo(static_cast<uint32_t>(e.Arg(1)), group, e.Arg(3) ? &info : nullptr);
+        if (hr == dxgi::S_OK) {
+            e.WriteMem(e.Arg(3), &info, sizeof(info));
+            if (group < 2 && !(vram_logged_ & (1u << group))) {
+                vram_logged_ |= 1u << group;
+                std::fprintf(stderr,
+                             "[x64 d3d12] QueryVideoMemoryInfo(%s): Budget %llu MiB, CurrentUsage %llu MiB, "
+                             "phys_footprint %llu MiB (provisional, vram-analisis.md), caller 0x%llx\n",
+                             group ? "NON_LOCAL" : "LOCAL", static_cast<unsigned long long>(info.Budget >> 20),
+                             static_cast<unsigned long long>(info.CurrentUsage >> 20),
+                             static_cast<unsigned long long>(dxgi::ProcessPhysFootprint() >> 20),
+                             static_cast<unsigned long long>(R64(e.Cpu().gpr[X64CpuState::RSP])));
+            }
+        }
         return static_cast<uint32_t>(hr);
     };
     // SetVideoMemoryReservation(NodeIndex, MemorySegmentGroup, Reservation)
@@ -1104,8 +1119,9 @@ Impl Bridge::AdapterImpl() {
             static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), e.Arg(3)));
     };
     // RegisterVideoMemoryBudgetChangeNotificationEvent(hEvent, pdwCookie): the event is set at
-    // once, as Windows does (DXVK dxgi_adapter.cpp:356-372); the budgets never change afterwards
-    // (fixed halves of the RAM), so it is never set again.
+    // once, as Windows does (DXVK dxgi_adapter.cpp:356-372). The LOCAL Budget now follows free
+    // memory but is never signalled again: it never drops below the usage, so nothing needs trimming
+    // (vram-analisis.md §5; whether AoM listens is measured in §7.2).
     m["RegisterVideoMemoryBudgetChangeNotificationEvent"] = [this](X64HybridExecutor& e) -> uint64_t {
         if (!e.Arg(1) || !e.Arg(2)) return kDxgiInvalidCall;
         W32(e.Arg(2), ++budget_cookie_);
@@ -1125,10 +1141,12 @@ Impl Bridge::AdapterImpl() {
         if (first) {
             for (size_t i = 0; i < outputs_.size(); ++i) {
                 const dxgi::DxgiOutputInfo& o = outputs_[i];
-                std::fprintf(stderr, "[x64 d3d12] IDXGIOutput %zu: %s %ux%u @ %.2f Hz, %zu modos%s\n", i,
+                std::fprintf(stderr, "[x64 d3d12] IDXGIOutput %zu: %s %ux%u nativo @ %.2f Hz, %u dpi, %zu modos (%ux%u..%ux%u)%s\n", i,
                              o.device_name.c_str(), o.width, o.height,
                              o.refresh.Denominator ? double(o.refresh.Numerator) / o.refresh.Denominator : 0.0,
-                             o.modes.size(), o.synthetic ? " (sin pantalla: salida sintetica)" : "");
+                             o.dpi, o.modes.size(), o.modes.empty() ? 0 : o.modes.front().Width,
+                             o.modes.empty() ? 0 : o.modes.front().Height, o.modes.empty() ? 0 : o.modes.back().Width,
+                             o.modes.empty() ? 0 : o.modes.back().Height, o.synthetic ? " (sin pantalla: salida sintetica)" : "");
             }
         }
         if (index >= outputs_.size()) return kDxgiNotFound;

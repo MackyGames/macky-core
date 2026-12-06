@@ -19,24 +19,42 @@ namespace macky::dxgi {
 // Threading: same rule as gpu::GpuDevice (single-threaded).
 
 // ---- Adapter memory --------------------------------------------------------------------------
-// DXGI_ADAPTER_DESC1 memory of Apple Silicon (PROVISIONAL 2026-12-06, pending the AoM analysis in aomretold-mac): the
-// RAM is split in equal halves between GPU and CPU. DedicatedVideoMemory = RAM / 2, capped at
-// recommendedMaxWorkingSetSize (at least 512 MiB, DXVK :471-474); SharedSystemMemory = the rest
-// of the working set; DedicatedSystemMemory = 0 (DXVK dxgi_adapter.cpp:509, Wine
-// dxgi/adapter.c:186). Dedicated + shared = the working set, never the RAM twice. No exact power
-// of two past 4 GiB (DXVK :478-485). 16 GB Mac (working set ~10.7 GiB): 8 GiB - 32 MiB
-// dedicated, ~2.6 GiB shared. MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
-// D3D9 (GetAvailableTextureMem, GetAdapterIdentifier) does not use this.
-// DxgiAdapter::QueryVideoMemoryInfo reports Budget = dedicated_video (LOCAL) and shared_system
-// (NON_LOCAL), so "Dedicated VRAM", AvailableVRAM and DeviceVRAM agree, and CurrentUsage from
-// phys_footprint, not virtual_size (MetalHorizon, tools/forza-patches/0018: virtual_size showed
-// "87 GB / 32 GB").
+// DXGI_ADAPTER_DESC1 memory of Apple Silicon. PROVISIONAL recommendation for AoM Retold
+// (aomretold-mac/docs/vram-analisis.md §6, approved to try; the final numbers come out of runs
+// with the game, §7). WS = recommendedMaxWorkingSetSize, GiB = 2^30 bytes:
+//   DedicatedVideoMemory  = clamp(RAM - 8 GiB, 2 GiB, min(16 GiB, WS - 2 GiB))
+//   SharedSystemMemory    = WS - DedicatedVideoMemory
+//   DedicatedSystemMemory = 0 (DXVK dxgi_adapter.cpp:509, Wine dxgi/adapter.c:186)
+// RAM - 8 GiB keeps what macOS, the game's CPU side and the translator really use; the 2 GiB
+// floor is the official minimum (GTX 645 2 GB); the 16 GiB cap is past anything AoM asks for;
+// WS - 2 GiB keeps a shared part. Dedicated + shared = the working set, never the RAM twice. No
+// exact multiple of 4 GiB (DXVK :478-485: minus 32 MiB). Example with the WS of real Macs: 8 GB
+// -> 2, 16 GB -> 8, 24 GB -> 16, 32 GB -> 16, 64 GB -> 16 GiB dedicated. Below 4 GiB of working
+// set (no shipping Mac) it is split in halves. MACKY_DXGI_DEDICATED_MB overrides the dedicated
+// part for tests (§7.8). D3D9 (GetAvailableTextureMem, GetAdapterIdentifier) does not use this.
 struct AdapterMemory {
     uint64_t dedicated_video = 0;
     uint64_t dedicated_system = 0;
     uint64_t shared_system = 0;
 };
 AdapterMemory SplitAdapterMemory(uint64_t recommended_working_set, uint64_t physical_memory);
+
+// QueryVideoMemoryInfo(LOCAL).Budget, PROVISIONAL (vram-analisis.md §5-§6). The bridge declares
+// UMA = 1, so LOCAL is the whole unified pool and NON_LOCAL is empty (what D3D12MA and a Windows
+// iGPU see):
+//   cpu    = max(footprint - usage, 0)   (the process's CPU-side memory)
+//   Budget = clamp(RAM - 3 GiB - cpu, max(dedicated, usage + 256 MiB), WS)
+// The lower bound wins over WS: the Budget never drops below the usage (a game that does not
+// trim would only get E_OUTOFMEMORY from D3D12MA's WITHIN_BUDGET, §5).
+uint64_t LocalVideoMemoryBudget(uint64_t physical_memory, uint64_t working_set, uint64_t dedicated,
+                                uint64_t usage, uint64_t footprint);
+
+// MTLDevice.currentAllocatedSize of the system default device, the one gpu::GpuDevice uses
+// (MTLCreateSystemDefaultDevice hands out the same object). dxgi_metal.mm.
+uint64_t MetalCurrentAllocatedSize();
+
+// hw.memsize. 0 if sysctl fails.
+uint64_t PhysicalMemory();
 
 // The process's physical footprint (task_info TASK_VM_INFO phys_footprint: dirty + compressed
 // pages, what Activity Monitor shows). On unified memory it includes every Metal allocation. 0 if
@@ -49,10 +67,26 @@ uint64_t ProcessPhysFootprint();
 constexpr LUID kAdapterLuid{0x00004D4Bu, 0};
 
 // ---- Outputs: the Mac's displays, main display first ---------------------------------------
-// One per active CGDisplay (CGGetActiveDisplayList; CGMainDisplayID first). Coordinates and
-// modes are in pixels: the desktop rectangle scales CGDisplayBounds (points) by the current
-// mode's pixel/point ratio. Without any display (headless CI) a single 1920x1080@60 output stands
-// in, flagged `synthetic`. Nothing here changes the Mac's display mode.
+// EnumerateOutputs() is the single display source of the x64 runtime: IDXGIOutput here and the
+// user32 monitor shims (MonitorFrom*, GetMonitorInfo*, EnumDisplayMonitors, GetSystemMetrics) read
+// it, so HMONITOR, szDevice, rcMonitor and the DXGI desktop rectangle always agree.
+// One per active CGDisplay (CGGetActiveDisplayList; CGMainDisplayID first). Everything is in
+// physical panel pixels, the way a DPI-aware process sees a 200 % laptop on Windows
+// (PROVISIONAL, aomretold-mac/docs/vram-analisis.md §6b):
+//  - current mode = the panel's native mode: the CGDisplayMode flagged kDisplayModeNativeFlag
+//    (IOKit IOGraphicsTypes.h) in CGDisplayCopyAllDisplayModes with
+//    kCGDisplayShowDuplicateLowResolutionModes. Not the largest pixel size: the scaled backing
+//    stores ("More space": 3600x2338 on the 14" panel of 3024x1964) are larger than the panel.
+//    Without the flag, the largest 1:1 mode (pixels = points, never above the panel); without
+//    one, the desktop's current mode. 14" -> 3024x1964, 16" -> 3456x2234, 4K -> 3840x2160,
+//    5K -> 5120x2880. Refresh: the desktop's current one (120 Hz ProMotion).
+//  - desktop rectangle: CGDisplayBounds (points) scaled by native pixels / points.
+//  - modes: from the native one down, never above it, only with the panel's aspect (within
+//    1 %), plus 1920x1080 and 1280x720 when the panel is 16:9; every rate macOS offers. No mode
+//    is lowered to buy speed: the game has its own render scale and FSR 2.
+//  - dpi: 96 x the desktop's backing scale (192 on Retina), for GetDpiForMonitor.
+// Without any display (headless CI) a single 1920x1080@60 output stands in, flagged `synthetic`.
+// Nothing here changes the Mac's display mode.
 struct DxgiOutputInfo {
     std::string device_name;            // "\\.\DISPLAY1", as GetMonitorInfo's szDevice
     uint32_t display_id = 0;            // CGDirectDisplayID (0 when synthetic)
@@ -62,6 +96,7 @@ struct DxgiOutputInfo {
     uint32_t width = 0, height = 0;     // current mode, pixels
     DXGI_RATIONAL refresh{60, 1};       // current mode
     uint32_t bits_per_color = 8;
+    uint32_t dpi = 96;                  // 96 x backingScaleFactor: 192 on Retina
     bool synthetic = false;
     std::vector<DXGI_MODE_DESC1> modes; // Format UNKNOWN; sorted by width, height, refresh
 };
@@ -89,10 +124,11 @@ public:
     uint64_t DedicatedVideoMemory() const { return desc_.DedicatedVideoMemory; }
     uint64_t SharedSystemMemory() const { return desc_.SharedSystemMemory; }
 
-    // IDXGIAdapter3::QueryVideoMemoryInfo(NodeIndex, MemorySegmentGroup): Budget = the LOCAL /
-    // NON_LOCAL halves of DXGI_ADAPTER_DESC1; CurrentUsage (LOCAL) = ProcessPhysFootprint(), NON_LOCAL
-    // 0 (one pool: everything counts against the dedicated half); AvailableForReservation = Budget / 2
-    // (DXVK dxgi_adapter.cpp:315). E_INVALIDARG for node > 0 or an unknown group (DXVK :287-292).
+    // IDXGIAdapter3::QueryVideoMemoryInfo(NodeIndex, MemorySegmentGroup), recomputed on every
+    // call (PROVISIONAL, vram-analisis.md §6). LOCAL: CurrentUsage = MetalCurrentAllocatedSize(),
+    // Budget = LocalVideoMemoryBudget(RAM, WS, dedicated, usage, ProcessPhysFootprint()),
+    // AvailableForReservation = Budget. NON_LOCAL: all zero (UMA = 1: everything is LOCAL, as
+    // D3D12MA counts it). E_INVALIDARG for node > 0 or an unknown group (DXVK :287-292).
     HRESULT QueryVideoMemoryInfo(uint32_t node, uint32_t group, DXGI_QUERY_VIDEO_MEMORY_INFO* out) const;
     // Stored and echoed as CurrentReservation; more than AvailableForReservation is
     // DXGI_ERROR_INVALID_CALL (DXVK dxgi_adapter.cpp:327-345).
@@ -101,6 +137,7 @@ public:
 private:
     std::string name_;
     DXGI_ADAPTER_DESC1 desc_{};
+    uint64_t physical_ = 0, working_set_ = 0;
     uint64_t reservation_[2]{};
 };
 

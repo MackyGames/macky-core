@@ -11,6 +11,7 @@
 #include <thread>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 
@@ -53,6 +54,10 @@ gpu::GpuScale ToGpuScale(DXGI_SCALING s) {
 }
 
 constexpr uint32_t kApplePciVendor = 0x106Bu;
+constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kGiB = 1ull << 30;
+
+} // namespace
 
 uint64_t PhysicalMemory() {
     uint64_t bytes = 0;
@@ -61,27 +66,22 @@ uint64_t PhysicalMemory() {
     return bytes;
 }
 
-} // namespace
-
 AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
-    constexpr uint64_t kMiB = 1ull << 20;
-    constexpr uint64_t kCarveOutFloor = 512ull * kMiB;   // DXVK's iGPU carve-out (dxgi_adapter.cpp:471-474)
-    constexpr uint64_t kNotPow2 = 32ull * kMiB;          // DXVK: no exact power of two past 4 GiB (:478-485)
+    constexpr uint64_t kNotPow2 = 32ull * kMiB;   // DXVK: no exact multiple of 4 GiB (dxgi_adapter.cpp:478-485)
     AdapterMemory m;
     if (working_set == 0) return m;
     if (physical == 0 || physical < working_set) physical = working_set;
-    // PROVISIONAL (2026-12-06), pending the analysis of how AoM Retold uses DedicatedVideoMemory,
-    // QueryVideoMemoryInfo, its quality presets and texture streaming (aomretold-mac): the RAM is
-    // split in equal halves. DedicatedVideoMemory = half of the RAM, never past what Metal lets the
-    // GPU keep resident; SharedSystemMemory = what is left of that working set, so dedicated +
-    // shared never pass it. MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
-    uint64_t dedicated = std::min(physical / 2, working_set);
+    // PROVISIONAL (aomretold-mac/docs/vram-analisis.md §6; tuned in runs with the game):
+    // clamp(RAM - 8 GiB, 2 GiB, min(16 GiB, WS - 2 GiB)). Under 4 GiB of working set the floor and
+    // the 2 GiB kept shared cannot both hold: halves.
+    const uint64_t upper = working_set > 4 * kGiB ? std::min(16 * kGiB, working_set - 2 * kGiB) : working_set / 2;
+    const uint64_t lower = std::min(2 * kGiB, upper);
+    const uint64_t wanted = physical > 8 * kGiB ? physical - 8 * kGiB : 0;
+    uint64_t dedicated = std::clamp(wanted, lower, upper);
     if (const char* v = std::getenv("MACKY_DXGI_DEDICATED_MB")) {
         const uint64_t mb = std::strtoull(v, nullptr, 10);
         if (mb) dedicated = std::min(mb * kMiB, working_set);
     }
-    if (working_set <= kCarveOutFloor) return {working_set, 0, 0};
-    dedicated = std::max(dedicated, kCarveOutFloor);
     uint64_t shared = working_set - dedicated;
     dedicated &= ~(kMiB - 1);
     shared &= ~(kMiB - 1);
@@ -91,6 +91,17 @@ AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
     m.dedicated_system = 0;   // as every iGPU, DXVK and Wine (dxgi/adapter.c:186)
     m.shared_system = shared;
     return m;
+}
+
+uint64_t LocalVideoMemoryBudget(uint64_t physical, uint64_t working_set, uint64_t dedicated, uint64_t usage,
+                                uint64_t footprint) {
+    // PROVISIONAL (vram-analisis.md §6): clamp(RAM - 3 GiB - cpu, max(dedicated, usage + 256 MiB), WS),
+    // cpu = phys_footprint - currentAllocatedSize. The floor beats the WS cap (§5).
+    const uint64_t cpu = footprint > usage ? footprint - usage : 0;
+    const uint64_t reserve = 3 * kGiB + cpu;
+    const uint64_t raw = physical > reserve ? physical - reserve : 0;
+    const uint64_t floor = std::max(dedicated, usage + 256 * kMiB);
+    return std::max(std::min(raw, working_set), floor);
 }
 
 uint64_t ProcessPhysFootprint() {
@@ -156,17 +167,52 @@ DXGI_MODE_DESC1 Mode(uint32_t w, uint32_t h, DXGI_RATIONAL r) {
     return d;
 }
 
+// Same aspect ratio within 1 % (the HiDPI presets of a panel round to whole pixels).
+bool SameAspect(uint32_t w, uint32_t h, uint32_t pw, uint32_t ph) {
+    return std::fabs(double(w) * ph - double(pw) * h) <= 0.01 * double(pw) * h;
+}
+
 DxgiOutputInfo ReadDisplay(CGDirectDisplayID id, uint32_t index) {
     DxgiOutputInfo o;
     o.display_id = id;
     o.device_name = DisplayName(index);
     o.monitor = 0x00010001ull + index;
+    double backing = 1.0;
     if (CGDisplayModeRef cur = CGDisplayCopyDisplayMode(id)) {
         o.width = static_cast<uint32_t>(CGDisplayModeGetPixelWidth(cur));
         o.height = static_cast<uint32_t>(CGDisplayModeGetPixelHeight(cur));
         o.refresh = Rational(CGDisplayModeGetRefreshRate(cur));
+        if (const size_t pts = CGDisplayModeGetWidth(cur)) backing = double(o.width) / double(pts);
         CGDisplayModeRelease(cur);
     }
+    o.dpi = static_cast<uint32_t>(std::lround(96.0 * std::max(1.0, backing)));
+    // Every pixel mode (kCGDisplayShowDuplicateLowResolutionModes also lists the HiDPI ones) that
+    // macOS offers for the desktop; the panel's native one carries kDisplayModeNativeFlag.
+    struct Px { uint32_t w, h; DXGI_RATIONAL r; bool native, one_to_one; };
+    std::vector<Px> all;
+    const void* keys[] = {kCGDisplayShowDuplicateLowResolutionModes};
+    const void* values[] = {kCFBooleanTrue};
+    CFDictionaryRef opts = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    if (CFArrayRef list = CGDisplayCopyAllDisplayModes(id, opts)) {
+        for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
+            auto m = static_cast<CGDisplayModeRef>(const_cast<void*>(CFArrayGetValueAtIndex(list, i)));
+            if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
+            const auto w = static_cast<uint32_t>(CGDisplayModeGetPixelWidth(m));
+            const auto h = static_cast<uint32_t>(CGDisplayModeGetPixelHeight(m));
+            if (!w || !h) continue;
+            all.push_back({w, h, Rational(CGDisplayModeGetRefreshRate(m)),
+                           (CGDisplayModeGetIOFlags(m) & kDisplayModeNativeFlag) != 0, CGDisplayModeGetWidth(m) == w});
+        }
+        CFRelease(list);
+    }
+    if (opts) CFRelease(opts);
+    // The panel: the native-flagged mode, else the largest 1:1 one, else the desktop's mode.
+    uint32_t nw = 0, nh = 0;
+    for (int pass = 0; pass < 2 && !nw; ++pass)
+        for (const Px& p : all)
+            if ((pass == 0 ? p.native : p.one_to_one) && uint64_t(p.w) * p.h > uint64_t(nw) * nh) { nw = p.w; nh = p.h; }
+    if (nw) { o.width = nw; o.height = nh; }
     const CGRect b = CGDisplayBounds(id);
     const double scale = b.size.width > 0 && o.width ? o.width / b.size.width : 1.0;
     o.left = static_cast<int32_t>(std::lround(b.origin.x * scale));
@@ -178,24 +224,21 @@ DxgiOutputInfo ReadDisplay(CGDirectDisplayID id, uint32_t index) {
                  : rot == 180.0 ? DXGI_MODE_ROTATION_ROTATE180
                  : rot == 270.0 ? DXGI_MODE_ROTATION_ROTATE270
                                 : DXGI_MODE_ROTATION_IDENTITY;
-    // Pixel modes (kCGDisplayShowDuplicateLowResolutionModes also lists the HiDPI backing
-    // resolutions), only those macOS offers for the desktop.
-    const void* keys[] = {kCGDisplayShowDuplicateLowResolutionModes};
-    const void* values[] = {kCFBooleanTrue};
-    CFDictionaryRef opts = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
-                                              &kCFTypeDictionaryValueCallBacks);
-    if (CFArrayRef all = CGDisplayCopyAllDisplayModes(id, opts)) {
-        for (CFIndex i = 0; i < CFArrayGetCount(all); ++i) {
-            auto m = static_cast<CGDisplayModeRef>(const_cast<void*>(CFArrayGetValueAtIndex(all, i)));
-            if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
-            const auto w = static_cast<uint32_t>(CGDisplayModeGetPixelWidth(m));
-            const auto h = static_cast<uint32_t>(CGDisplayModeGetPixelHeight(m));
-            if (w && h) o.modes.push_back(Mode(w, h, Rational(CGDisplayModeGetRefreshRate(m))));
+    // From the panel down with its aspect; 1920x1080 and 1280x720 on a 16:9 panel.
+    if (o.width && o.height) {
+        std::vector<DXGI_RATIONAL> rates;
+        for (const Px& p : all) {
+            if (p.w > o.width || p.h > o.height || !SameAspect(p.w, p.h, o.width, o.height)) continue;
+            o.modes.push_back(Mode(p.w, p.h, p.r));
+            if (p.w == o.width && p.h == o.height) rates.push_back(p.r);
         }
-        CFRelease(all);
+        o.modes.push_back(Mode(o.width, o.height, o.refresh));   // always listed
+        if (rates.empty()) rates.push_back(o.refresh);
+        if (SameAspect(16, 9, o.width, o.height))
+            for (const auto& [w, h] : {std::pair<uint32_t, uint32_t>{1920, 1080}, {1280, 720}})
+                if (w <= o.width && h <= o.height)
+                    for (const DXGI_RATIONAL& r : rates) o.modes.push_back(Mode(w, h, r));
     }
-    if (opts) CFRelease(opts);
-    if (o.width && o.height) o.modes.push_back(Mode(o.width, o.height, o.refresh));   // always listed
     std::sort(o.modes.begin(), o.modes.end(), ModeLess);
     o.modes.erase(std::unique(o.modes.begin(), o.modes.end(), SameMode), o.modes.end());
     return o;
@@ -325,7 +368,9 @@ DxgiAdapter::DxgiAdapter(const gpu::GpuDevice& device) : name_(device.Name()) {
     desc_.VendorId = kApplePciVendor;
     // Unified memory reported as an integrated GPU (SplitAdapterMemory): dedicated + shared =
     // recommendedMaxWorkingSetSize, never the RAM twice.
-    const AdapterMemory mem = SplitAdapterMemory(device.RecommendedWorkingSet(), PhysicalMemory());
+    working_set_ = device.RecommendedWorkingSet();
+    physical_ = std::max(PhysicalMemory(), working_set_);
+    const AdapterMemory mem = SplitAdapterMemory(working_set_, physical_);
     desc_.DedicatedVideoMemory = mem.dedicated_video;
     desc_.DedicatedSystemMemory = mem.dedicated_system;
     desc_.SharedSystemMemory = mem.shared_system;
@@ -336,10 +381,13 @@ DxgiAdapter::DxgiAdapter(const gpu::GpuDevice& device) : name_(device.Name()) {
 HRESULT DxgiAdapter::QueryVideoMemoryInfo(uint32_t node, uint32_t group, DXGI_QUERY_VIDEO_MEMORY_INFO* out) const {
     if (node > 0 || !out) return E_INVALIDARG;
     if (group != DXGI_MEMORY_SEGMENT_GROUP_LOCAL && group != DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) return E_INVALIDARG;
-    const bool local = group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL;
-    out->Budget = local ? desc_.DedicatedVideoMemory : desc_.SharedSystemMemory;
-    out->CurrentUsage = local ? ProcessPhysFootprint() : 0;
-    out->AvailableForReservation = out->Budget / 2;
+    *out = DXGI_QUERY_VIDEO_MEMORY_INFO{};
+    if (group == DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) return S_OK;   // UMA: no non-local segment
+    // PROVISIONAL (vram-analisis.md §6), recomputed on every call.
+    out->CurrentUsage = MetalCurrentAllocatedSize();
+    out->Budget = LocalVideoMemoryBudget(physical_, working_set_, desc_.DedicatedVideoMemory, out->CurrentUsage,
+                                         ProcessPhysFootprint());
+    out->AvailableForReservation = out->Budget;
     out->CurrentReservation = reservation_[group];
     return S_OK;
 }

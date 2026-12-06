@@ -75,6 +75,7 @@ add_library(macky_core STATIC
     src/render_core/gpu/gpu_metal4.mm
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/frontends/dxgi/dxgi_device.cpp
+    src/render_core/frontends/dxgi/dxgi_metal.mm
     src/render_core/frontends/d3d12/d3d12_device.cpp
     src/render_core/frontends/d3d12/d3d12_root_signature.cpp
     src/render_core/frontends/d3d12/dxil_translator.cpp
@@ -137,6 +138,7 @@ set_source_files_properties(
     src/render_core/drawable_source.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
+    src/render_core/frontends/dxgi/dxgi_metal.mm
     src/dev_console/dev_console_panel.mm
     src/locale/locale.mm
     src/diag_export/diag_export.mm
