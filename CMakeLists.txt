@@ -70,6 +70,7 @@ add_library(macky_core STATIC
     src/render_core/metal_backend.mm
     src/render_core/drawable_source.mm
     src/render_core/window_layer.mm
+    src/render_core/direct_present.cpp
     src/render_core/pso_list.cpp
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
@@ -806,7 +807,8 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_close_request PRIVATE -UNDEBUG)
     add_test(NAME close_request COMMAND test_close_request)
 
-    add_executable(test_window_layer tests/test_window_layer.cpp)
+    add_executable(test_window_layer tests/test_window_layer.mm)
+    set_source_files_properties(tests/test_window_layer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(test_window_layer PRIVATE macky_core)
     target_compile_options(test_window_layer PRIVATE -UNDEBUG)
     add_test(NAME window_layer COMMAND test_window_layer)
