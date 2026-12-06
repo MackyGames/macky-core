@@ -203,6 +203,10 @@ else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
 endif()
 
+# ---- D3D12 pipeline list, source store and prepare step (d3d12-msc) ----
+target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp)
+# ---- end d3d12-msc ----
+
 # Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
 # add_subdirectory desde un juego quedan OFF (el juego solo necesita la librería, los shaders y
 # macky_bundle_locale, que siempre se definen). Se pueden forzar con -DMACKY_BUILD_TOOLS=ON/OFF.
@@ -515,6 +519,13 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME d3d12_metal4 COMMAND test_d3d12_metal4)
 
+    # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
+    add_executable(test_d3d12_msc tests/test_d3d12_msc.cpp)
+    target_link_libraries(test_d3d12_msc PRIVATE macky_core)
+    target_compile_options(test_d3d12_msc PRIVATE -UNDEBUG)
+    add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
+    # ---- end d3d12-msc ----
+
     add_executable(test_steam_bridge
         tests/test_steam_bridge.cpp
     )
@@ -680,3 +691,31 @@ if(MACKY_BUILD_TESTS)
         endforeach()
     endif()
 endif()
+
+# ---- d3d12-msc: embedded Info.plist for unbundled binaries that compile Metal pipelines ----
+# Metal keys its on-disk shader cache by bundle identifier; a process without a bundle shares one
+# cache folder with every other unbundled process (VIvid gives its tools their own identifier;
+# docs/vivid-estudio.md §8, item 7). Each target gets com.mackygames.tool.<target> in
+# __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
+foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_msc test_x64_d3d12_bridge
+                    test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot)
+    if(TARGET ${_macky_tool})
+        set(_macky_plist "${CMAKE_CURRENT_BINARY_DIR}/info_plist/${_macky_tool}.plist")
+        file(CONFIGURE OUTPUT "${_macky_plist}" CONTENT [[<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.mackygames.tool.@_macky_tool@</string>
+    <key>CFBundleName</key>
+    <string>@_macky_tool@</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+</dict>
+</plist>
+]] @ONLY)
+        target_link_options(${_macky_tool} PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${_macky_plist}")
+        set_property(TARGET ${_macky_tool} APPEND PROPERTY LINK_DEPENDS "${_macky_plist}")
+    endif()
+endforeach()
+# ---- end d3d12-msc ----
