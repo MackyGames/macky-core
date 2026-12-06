@@ -5,6 +5,16 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Backlog
 
+### De VIvid y MetalHorizon (2026-12-06; ver [docs/vivid-estudio.md](docs/vivid-estudio.md) y [docs/metalhorizon-estudio.md](docs/metalhorizon-estudio.md))
+- [ ] **Integridad del `.exe` propio en `win32_vfs`:** posición de lectura por handle, `GetMappedFileName` y lecturas repetidas del mismo archivo (MetalHorizon: sin eso el juego se cierra solo).
+- [ ] **Medir el respaldo de traducción en estado estable:** traducciones por segundo y cola larga de cuadros en `docs/medicion.md` y `tools/macky` (el tirón de la protección viene de código reescrito en ejecución, no solo de Rosetta).
+- [ ] **Clave de caché de shaders con la identidad del conversor** (ruta, tamaño, mtime de `libmetalirconverter`) y poda de carpetas viejas (conservar las 3 últimas, nunca una usada en la última hora).
+- [ ] **Memoria de cierres del compilador de Metal:** recordar por (DXIL de la etapa, `kern.osversion`) las pipelines que lo tumban, rechazarlas al instante y no gastar el presupuesto del cuadro.
+- [ ] **Identificador de bundle por arquitectura y juego** en los CMake de los `.app` (uno compartido vacía la caché de Metal) y `recommendedMaxWorkingSetSize` en la línea de arranque de GPU.
+- [ ] **Hook de política de assets** (lista blanca de tipos, tope de tamaño, sin binarios): script en `tools/`, primero en `gta6-mac`.
+- [ ] **Política `trap`/`zero` para imports sin implementar** y lista al enlazar; comparar con `macky brechas`.
+- [ ] **`shared_cache` y diagnóstico:** una sola función de redacción, ID anónimo renovable, tercer estado de consentimiento, reporte local con `--compare`.
+
 - [ ] **PE32: `pe_loader.cpp` no lee imports delay-load** (el x64 sí; lo encontró `macky brechas`).
 - [ ] **Regenerar `xrefs.sqlite` de Sims 2** con `tools/ghidra/completar.sh --solo-exportar` (tabla `ranges`) y probar `importar.sh` completo sobre un juego grande.
 - [ ] **Velocidad de Sims 2 (2026-12-02): comparación anulada.** El build lento de `sims2-mac` no tenía optimización (`CMAKE_BUILD_TYPE` vacío) y el rápido (`7c26942`) era Release, así que 820-863M contra 120-150M no acusa a ningún commit de D3D9 ni a los 8192 registros. Falta medir en Release, misma escena quieta, mismo reloj.

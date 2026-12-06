@@ -27,7 +27,8 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | Preparar un clon, analizar un `.exe`, resumir un log, leer una función o correr pruebas con poca salida | [tools/README.md](tools/README.md): `tools/preparar.sh` y `tools/macky` |
 | Medir rendimiento | [docs/medicion.md](docs/medicion.md) |
 | Un síntoma que ya pudo salir en otro juego | [docs/sintomas.md](docs/sintomas.md) |
-| Código de un referente (Wine, vkd3d, vkd3d-proton, DXVK, DXMT, MoltenVK, Proton, NotProton, cnc-ddraw, DDrawCompat, x86recomp, MacBox, nativeps5) | `referentes/<nombre>/`, clones de solo lectura fuera de git. `tools/referentes.sh` los clona o actualiza (agrega un repo nuevo a su lista). Se estudian mecanismos y se citan; nunca se compila ni se copia código de ahí |
+| Código de un referente (Wine, vkd3d, vkd3d-proton, DXVK, DXMT, MoltenVK, Proton, NotProton, cnc-ddraw, DDrawCompat, x86recomp, MacBox, nativeps5, MetalHorizon) | `referentes/<nombre>/`, clones de solo lectura fuera de git. `tools/referentes.sh` los clona o actualiza (agrega un repo nuevo a su lista). Se estudian mecanismos y se citan; nunca se compila ni se copia código de ahí |
+| Referentes de GTA VI (VIvid, BareMetalVI, MetalVI, Mandy-MacOS, VIctory-macOS) | `../gta6-mac/referentes/<nombre>/`, mismas reglas; estudio de VIvid en [docs/vivid-estudio.md](docs/vivid-estudio.md) |
 | Conocimiento curado (DirectX, Metal, referentes, NX2Apple) | La KB de MackyGames en [knowledge/](knowledge/): `kb search "<tema>"` desde esta carpeta, igual en Claude Code y en Antigravity. Sin `kb`, lee su `INDEX.md` |
 
 ## Reglas de este repo
