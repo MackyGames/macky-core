@@ -1,0 +1,496 @@
+// shims-u1: SystemParametersInfo, GetSystemMetrics, clipboard, GUID strings, special folders and
+// IMalloc, driven through real guest code (call [IAT]) so the stdcall stack handling is covered too.
+// The clipboard tests use a private pasteboard: the user's real clipboard is never touched.
+
+#include "macky/d3d9.hpp"
+#include "macky/pe_loader.hpp"
+#include "macky/win32_system.hpp"
+#include "macky/win32_ui_system.hpp"
+#include "macky/win32_vfs.hpp"
+#include "macky/x86_hybrid.hpp"
+#include "x86_recomp/x86_shims_ui_system.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kResults = 0x00402000u; // dword per step
+constexpr uint32_t kArgs = 0x00402200u;    // argument table, filled by the host after LoadPe
+constexpr uint32_t kIat = 0x00403200u;
+
+void W16(std::vector<uint8_t>& b, size_t o, uint16_t v) { std::memcpy(b.data() + o, &v, 2); }
+void W32(std::vector<uint8_t>& b, size_t o, uint32_t v) { std::memcpy(b.data() + o, &v, 4); }
+
+// A guest program that is a list of imported calls. Every argument is a slot of the argument table
+// (pushed from memory), every result lands in the result table; the host fills both around the run.
+class Harness {
+public:
+    struct Step { std::string name; std::vector<int> args; std::vector<uint8_t> raw; };
+
+    int Call(const std::string& name, std::vector<int> args = {}) {
+        steps_.push_back(Step{name, std::move(args), {}});
+        Import(name);
+        return static_cast<int>(steps_.size()) - 1;
+    }
+    // Raw machine code that must leave its result in EAX (stored in the result slot).
+    int Raw(std::vector<uint8_t> code) {
+        steps_.push_back(Step{"", {}, std::move(code)});
+        return static_cast<int>(steps_.size()) - 1;
+    }
+
+    // Loads the program; the caller then fills the argument table and calls Run().
+    void Load() {
+        std::vector<uint8_t> code;
+        for (size_t k = 0; k < steps_.size(); ++k) {
+            const Step& s = steps_[k];
+            if (!s.raw.empty()) {
+                code.insert(code.end(), s.raw.begin(), s.raw.end());
+            } else {
+                for (size_t i = s.args.size(); i-- > 0;) { // stdcall: last argument first
+                    code.push_back(0xFF); code.push_back(0x35); // push dword ptr [abs]
+                    Push32(code, kArgs + 4u * static_cast<uint32_t>(s.args[i]));
+                }
+                code.push_back(0xFF); code.push_back(0x15); // call dword ptr [IAT slot]
+                Push32(code, kIat + 4u * static_cast<uint32_t>(import_idx_[s.name]));
+            }
+            code.push_back(0xA3); // mov [abs], eax
+            Push32(code, kResults + 4u * static_cast<uint32_t>(k));
+        }
+        code.push_back(0xC3);
+        assert(code.size() < 0x800);
+        bytes_ = BuildPe(code);
+        assert(pe_.LoadFromBytes(bytes_)); // the executor keeps a pointer to it: it must outlive Run()
+        assert(exec.LoadPe(pe_));
+    }
+    void SetArg(int i, uint32_t v) { assert(exec.WriteGuestU32(kArgs + 4u * static_cast<uint32_t>(i), v)); }
+    void Run() {
+        const auto res = exec.RunFromEntry();
+        if (!res.halted_cleanly) std::fprintf(stderr, "run failed: %s\n", res.error.c_str());
+        assert(res.halted_cleanly);
+    }
+    uint32_t Result(int step) {
+        uint32_t v = 0;
+        assert(exec.ReadGuestU32(kResults + 4u * static_cast<uint32_t>(step), v));
+        return v;
+    }
+
+    uint32_t Alloc(uint32_t n) { return exec.HeapAllocBlock(n, true); }
+    uint32_t AllocStr(const std::string& s) {
+        const uint32_t h = Alloc(static_cast<uint32_t>(s.size()) + 1u);
+        exec.WriteGuestBytes(h, s.c_str(), s.size() + 1);
+        return h;
+    }
+    uint32_t AllocWide(const std::u16string& s) {
+        const uint32_t h = Alloc(static_cast<uint32_t>(s.size() + 1) * 2u);
+        exec.WriteGuestBytes(h, s.c_str(), (s.size() + 1) * 2);
+        return h;
+    }
+    uint32_t Rd(uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; }
+    std::string RdStr(uint32_t va) { return exec.ReadGuestCString(va, 512); }
+    std::u16string RdWide(uint32_t va) {
+        std::u16string s;
+        for (int i = 0; i < 256; ++i) {
+            uint16_t c = 0;
+            assert(exec.ReadGuestBytes(va + static_cast<uint32_t>(i) * 2u, &c, 2));
+            if (!c) break;
+            s.push_back(static_cast<char16_t>(c));
+        }
+        return s;
+    }
+
+    macky::X86HybridExecutor exec;
+
+private:
+    static void Push32(std::vector<uint8_t>& c, uint32_t v) {
+        for (int i = 0; i < 4; ++i) c.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    }
+    void Import(const std::string& n) {
+        if (!import_idx_.count(n)) { import_idx_[n] = static_cast<int>(names_.size()); names_.push_back(n); }
+    }
+    std::vector<uint8_t> BuildPe(const std::vector<uint8_t>& code) const {
+        std::vector<uint8_t> pe(0x1C00, 0);
+        W16(pe, 0x00, 0x5A4Du);
+        W32(pe, 0x3C, 0x80u);
+        W32(pe, 0x80, 0x00004550u);
+        W16(pe, 0x84, 0x014Cu);
+        W16(pe, 0x86, 3u);
+        W16(pe, 0x94, 0xE0u);
+        W16(pe, 0x98, 0x010Bu);
+        W32(pe, 0x98 + 16, 0x1000u);
+        W32(pe, 0x98 + 28, 0x00400000u);
+        W32(pe, 0x98 + 56, 0x4000u);
+        W32(pe, 0x98 + 92, 16u);
+        W32(pe, 0x98 + 104, 0x3000u); // import directory
+        W32(pe, 0x98 + 108, 40u);
+        auto sec = [&](size_t idx, const char* name, uint32_t vsize, uint32_t va, uint32_t rsize, uint32_t roff, uint32_t chars) {
+            const size_t off = 0x178 + idx * 40;
+            std::memcpy(pe.data() + off, name, std::strlen(name));
+            W32(pe, off + 8, vsize); W32(pe, off + 12, va); W32(pe, off + 16, rsize);
+            W32(pe, off + 20, roff); W32(pe, off + 36, chars);
+        };
+        sec(0, ".text", 0x800, 0x1000, 0x800, 0x400, 0x60000020u);
+        sec(1, ".data", 0x400, 0x2000, 0x400, 0xC00, 0xC0000040u);
+        sec(2, ".idata", 0xC00, 0x3000, 0xC00, 0x1000, 0xC0000040u);
+        std::memcpy(pe.data() + 0x400, code.data(), code.size());
+        const size_t id = 0x1000; // .idata in the file
+        W32(pe, id + 0, 0x3100u);  // OriginalFirstThunk
+        W32(pe, id + 12, 0x3300u); // DLL name
+        W32(pe, id + 16, 0x3200u); // FirstThunk (IAT = kIat)
+        std::memcpy(pe.data() + id + 0x300, "KERNEL32.dll", 13);
+        uint32_t hint = 0x3400u;
+        for (size_t i = 0; i < names_.size(); ++i) {
+            W32(pe, id + 0x100 + i * 4, hint);
+            W32(pe, id + 0x200 + i * 4, hint);
+            std::memcpy(pe.data() + id + (hint - 0x3000u) + 2, names_[i].c_str(), names_[i].size() + 1);
+            hint += static_cast<uint32_t>((2 + names_[i].size() + 1 + 1) & ~size_t{1});
+        }
+        assert(hint < 0x3C00u);
+        return pe;
+    }
+
+    std::vector<Step> steps_;
+    std::vector<std::string> names_;
+    std::map<std::string, int> import_idx_;
+    std::vector<uint8_t> bytes_;
+    macky::PeImage pe_;
+};
+
+constexpr uint32_t kEInvalidArg = 0x80070057u;
+
+void TestPureHelpers() {
+    // Metrics: screen-dependent values follow the desktop, the rest are Windows 10 at 96 dpi.
+    assert(macky::GuestSystemMetric(0, 1512, 982) == 1512u);
+    assert(macky::GuestSystemMetric(1, 1512, 982) == 982u);
+    assert(macky::GuestSystemMetric(78, 1512, 982) == 1512u);
+    assert(macky::GuestSystemMetric(79, 1512, 982) == 982u);
+    assert(macky::GuestSystemMetric(80, 1512, 982) == 1u);
+    assert(macky::GuestSystemMetric(75, 1512, 982) == 1u);   // SM_MOUSEWHEELPRESENT
+    assert(macky::GuestSystemMetric(23, 1512, 982) == 0u);   // SM_SWAPBUTTON
+    assert(macky::GuestSystemMetric(36, 1512, 982) == 4u);   // SM_CXDOUBLECLK
+    assert(macky::GuestSystemMetric(68, 1512, 982) == 4u);   // SM_CXDRAG
+    assert(macky::GuestSystemMetric(4, 1512, 982) == 23u);   // SM_CYCAPTION
+    assert(macky::GuestSystemMetric(17, 1512, 982) == 982u - 23u); // SM_CYFULLSCREEN
+    assert(macky::GuestSystemMetric(5, 1512, 982) == 1u);    // SM_CXBORDER
+    assert(macky::GuestSystemMetric(32, 1512, 982) == 4u);   // SM_CXSIZEFRAME
+    assert(macky::GuestSystemMetric(9999, 1512, 982) == 0u); // unknown
+
+    // GUID strings: braces, upper case out, any case in, strict length and separators.
+    uint8_t g[16];
+    assert(macky::ParseGuidString(u"{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}", g));
+    const uint8_t want[16] = {0x3E, 0x1E, 0xB7, 0xD7, 0x51, 0x42, 0xCF, 0x11, 0x6A, 0x6C, 0x2A, 0x32, 0x00, 0xC2, 0xCB, 0x35};
+    assert(std::memcmp(g, want, 16) == 0);
+    assert(macky::FormatGuid(g) == u"{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}");
+    assert(macky::ParseGuidString(u"{d7b71e3e-4251-11cf-6a6c-2a3200c2cb35}", g));
+    assert(std::memcmp(g, want, 16) == 0);
+    assert(!macky::ParseGuidString(u"D7B71E3E-4251-11CF-6A6C-2A3200C2CB35", g));     // no braces
+    assert(!macky::ParseGuidString(u"{D7B71E3E-4251-11CF-6A6C-2A3200C2CB3}", g));    // short
+    assert(!macky::ParseGuidString(u"{D7B71E3E-4251-11CF-6A6C-2A3200C2CB3G}", g));   // not hex
+    assert(!macky::ParseGuidString(u"{D7B71E3E_4251-11CF-6A6C-2A3200C2CB35}", g));   // separator
+
+    // The D3D9 adapter identifier must equal the GUID DxDiag reports as szDeviceIdentifier: the game
+    // parses that string with IIDFromString and compares it with this field.
+    macky::IDirect3D9 d3d;
+    macky::D3DADAPTER_IDENTIFIER9 ident{};
+    assert(d3d.GetAdapterIdentifier(0, 0, &ident) == macky::D3D_OK);
+    assert(std::memcmp(ident.DeviceIdentifier, want, 16) == 0);
+
+    std::string p;
+    assert(macky::GuestSpecialFolderPath(0x05, p) && p == "C:\\Users\\macky\\Documents");
+    assert(macky::GuestSpecialFolderPath(0x8005, p) && p == "C:\\Users\\macky\\Documents"); // CSIDL_FLAG_CREATE ignored
+    assert(macky::GuestSpecialFolderPath(0x1C, p) && p == "C:\\Users\\macky\\AppData\\Local");
+    assert(macky::GuestSpecialFolderPath(0x24, p) && p == "C:\\Windows");
+    assert(!macky::GuestSpecialFolderPath(0x77, p));
+    std::cout << "[test_x86_shims_ui] metrics, GUID and folder tables OK.\n";
+}
+
+void TestSpiAndMetrics() {
+    macky::ResetUiSystemStateForTests();
+    macky::SetHostPrimaryDisplaySize(1512, 982);
+    Harness h;
+    const int a_action = 0, a_param = 1, a_pv = 2, a_flags = 3, a_idx = 4;
+    const int s_wheel = h.Call("SystemParametersInfoA", {a_action, a_param, a_pv, a_flags});
+    const int s_wheel_err = h.Call("GetLastError");
+    // Work area, sticky keys get/set/get, screensaver, unknown action, bad cbSize.
+    const int b_action = 5, b_param = 6, b_pv = 7, b_flags = 8;
+    const int s_area = h.Call("SystemParametersInfoA", {b_action, b_param, b_pv, b_flags});
+    const int c_action = 9, c_param = 10, c_pv = 11;
+    const int s_sticky_get = h.Call("SystemParametersInfoA", {c_action, c_param, c_pv, a_flags});
+    const int d_action = 12;
+    const int s_sticky_set = h.Call("SystemParametersInfoA", {d_action, c_param, c_pv, a_flags});
+    const int s_sticky_get2 = h.Call("SystemParametersInfoA", {c_action, c_param, c_pv, a_flags});
+    const int e_action = 13, e_param = 14;
+    const int s_unknown = h.Call("SystemParametersInfoA", {e_action, e_param, a_pv, a_flags});
+    const int s_unknown_err = h.Call("GetLastError");
+    const int f_param = 15; // wrong cbSize
+    const int s_badsize = h.Call("SystemParametersInfoA", {c_action, f_param, c_pv, a_flags});
+    const int s_screensave = h.Call("SystemParametersInfoA", {16, a_param, 19, a_flags}); // slot 16 holds action 0x10
+    const int m_cx = h.Call("GetSystemMetrics", {a_idx});
+    const int m_wheel = h.Call("GetSystemMetrics", {17});
+    const int m_vs = h.Call("GetSystemMetrics", {18});
+    h.Load();
+
+    const uint32_t buf = h.Alloc(64), area = h.Alloc(16), sticky = h.Alloc(8), bad = h.Alloc(8);
+    h.SetArg(a_action, 0x68); h.SetArg(a_param, 0); h.SetArg(a_pv, buf); h.SetArg(a_flags, 0);
+    h.SetArg(b_action, 0x30); h.SetArg(b_param, 0); h.SetArg(b_pv, area); h.SetArg(b_flags, 0);
+    h.SetArg(c_action, 0x3A); h.SetArg(c_param, 8); h.SetArg(c_pv, sticky);
+    h.SetArg(d_action, 0x3B);
+    h.SetArg(e_action, 0x9999); h.SetArg(e_param, 0);
+    h.SetArg(f_param, 12);
+    h.SetArg(16, 0x10); h.SetArg(19, h.Alloc(4));
+    h.SetArg(a_idx, 0); h.SetArg(17, 75); h.SetArg(18, 78);
+    h.exec.WriteGuestU32(sticky, 8u); // STICKYKEYS.cbSize
+    h.exec.WriteGuestU32(buf, 0xDEADBEEFu);
+    (void)bad;
+    // The sticky-keys round trip: the game clears HOTKEYACTIVE (bit 1) and expects to read it back.
+    h.Run();
+
+    assert(h.Result(s_wheel) == 1u);
+    assert(h.Rd(buf) == 3u);                   // wheel: 3 lines per notch
+    (void)s_wheel_err;
+    assert(h.Result(s_area) == 1u);
+    assert(h.Rd(area + 0) == 0u && h.Rd(area + 4) == 0u && h.Rd(area + 8) == 1512u && h.Rd(area + 12) == 982u);
+    assert(h.Result(s_sticky_get) == 1u);
+    assert(h.Result(s_sticky_set) == 1u);      // writes back the same flags we just read
+    assert(h.Result(s_sticky_get2) == 1u);
+    assert(h.Rd(sticky + 4) == 0x1FEu);
+    assert(h.Result(s_unknown) == 0u && h.Result(s_unknown_err) == 87u);
+    assert(h.Result(s_badsize) == 0u);
+    assert(h.Result(s_screensave) == 1u);
+    assert(h.Result(m_cx) == 1512u);
+    assert(h.Result(m_wheel) == 1u);
+    assert(h.Result(m_vs) == 1512u);
+    macky::SetHostPrimaryDisplaySize(0, 0);
+    std::cout << "[test_x86_shims_ui] SystemParametersInfoA / GetSystemMetrics through guest calls OK.\n";
+}
+
+void TestSpiStoresWhatTheGameWrites() {
+    macky::ResetUiSystemStateForTests();
+    Harness h;
+    // set filter keys, read back; set wheel to 7, read back.
+    const int set_fk = h.Call("SystemParametersInfoA", {0, 1, 2, 3});
+    const int get_fk = h.Call("SystemParametersInfoA", {4, 1, 5, 3});
+    const int set_wh = h.Call("SystemParametersInfoA", {6, 7, 8, 3});
+    const int get_wh = h.Call("SystemParametersInfoA", {9, 3, 10, 3});
+    h.Load();
+    const uint32_t w = h.Alloc(24), r = h.Alloc(24), out = h.Alloc(4);
+    const uint32_t fk[6] = {24, 0x7Fu, 100, 200, 300, 400};
+    h.exec.WriteGuestBytes(w, fk, sizeof(fk));
+    const uint32_t blank[6] = {24, 0, 0, 0, 0, 0};
+    h.exec.WriteGuestBytes(r, blank, sizeof(blank));
+    h.SetArg(0, 0x33); h.SetArg(1, 24); h.SetArg(2, w); h.SetArg(3, 0);
+    h.SetArg(4, 0x32); h.SetArg(5, r);
+    h.SetArg(6, 0x69); h.SetArg(7, 7); h.SetArg(8, 0);
+    h.SetArg(9, 0x68); h.SetArg(10, out);
+    h.Run();
+    assert(h.Result(set_fk) == 1u && h.Result(get_fk) == 1u);
+    for (int i = 1; i < 6; ++i) assert(h.Rd(r + 4u * static_cast<uint32_t>(i)) == fk[i]);
+    assert(h.Result(set_wh) == 1u && h.Result(get_wh) == 1u && h.Rd(out) == 7u);
+    macky::ResetUiSystemStateForTests();
+    std::cout << "[test_x86_shims_ui] SPI set/get keeps what the game writes OK.\n";
+}
+
+void TestGuidStrings() {
+    macky::ResetUiSystemStateForTests();
+    Harness h;
+    const int iid_ok = h.Call("IIDFromString", {0, 1});
+    const int iid_lower = h.Call("IIDFromString", {2, 3});
+    const int iid_bad = h.Call("IIDFromString", {4, 5});
+    const int iid_null = h.Call("IIDFromString", {6, 7});
+    const int clsid_bad = h.Call("CLSIDFromString", {8, 9});
+    const int clsid_ok = h.Call("CLSIDFromString", {0, 10});
+    const int fmt_ok = h.Call("StringFromGUID2", {1, 11, 12});
+    const int fmt_small = h.Call("StringFromGUID2", {1, 13, 14});
+    h.Load();
+    const uint32_t s_ok = h.AllocWide(u"{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}");
+    const uint32_t s_lower = h.AllocWide(u"{d7b71e3e-4251-11cf-6a6c-2a3200c2cb35}");
+    const uint32_t s_bad = h.AllocWide(u"not a guid");
+    const uint32_t g_ok = h.Alloc(16), g_lower = h.Alloc(16), g_bad = h.Alloc(16), g_null = h.Alloc(16), g_cbad = h.Alloc(16),
+                   g_cok = h.Alloc(16), text = h.Alloc(128), text_small = h.Alloc(128);
+    std::vector<uint8_t> ff(16, 0xFF);
+    h.exec.WriteGuestBytes(g_bad, ff.data(), 16);
+    h.exec.WriteGuestBytes(g_null, ff.data(), 16);
+    h.exec.WriteGuestBytes(g_cbad, ff.data(), 16);
+    h.SetArg(0, s_ok); h.SetArg(1, g_ok);
+    h.SetArg(2, s_lower); h.SetArg(3, g_lower);
+    h.SetArg(4, s_bad); h.SetArg(5, g_bad);
+    h.SetArg(6, 0); h.SetArg(7, g_null);
+    h.SetArg(8, s_bad); h.SetArg(9, g_cbad);
+    h.SetArg(10, g_cok);
+    h.SetArg(11, text); h.SetArg(12, 39);
+    h.SetArg(13, text_small); h.SetArg(14, 38);
+    h.Run();
+    const uint8_t want[16] = {0x3E, 0x1E, 0xB7, 0xD7, 0x51, 0x42, 0xCF, 0x11, 0x6A, 0x6C, 0x2A, 0x32, 0x00, 0xC2, 0xCB, 0x35};
+    uint8_t got[16];
+    assert(h.Result(iid_ok) == 0u);
+    h.exec.ReadGuestBytes(g_ok, got, 16); assert(std::memcmp(got, want, 16) == 0);
+    assert(h.Result(iid_lower) == 0u);
+    h.exec.ReadGuestBytes(g_lower, got, 16); assert(std::memcmp(got, want, 16) == 0);
+    assert(h.Result(iid_bad) == 0x80040151u); // CO_E_IIDSTRING, output zeroed
+    h.exec.ReadGuestBytes(g_bad, got, 16); for (uint8_t b : got) assert(b == 0);
+    assert(h.Result(iid_null) == 0u);          // NULL string: GUID_NULL
+    h.exec.ReadGuestBytes(g_null, got, 16); for (uint8_t b : got) assert(b == 0);
+    assert(h.Result(clsid_bad) == 0x800401F3u); // CO_E_CLASSSTRING
+    assert(h.Result(clsid_ok) == 0u);
+    h.exec.ReadGuestBytes(g_cok, got, 16); assert(std::memcmp(got, want, 16) == 0);
+    assert(h.Result(fmt_ok) == 39u);
+    assert(h.RdWide(text) == u"{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}");
+    assert(h.Result(fmt_small) == 0u);          // buffer too small: nothing written
+    assert(h.RdWide(text_small).empty());
+    (void)kEInvalidArg;
+    std::cout << "[test_x86_shims_ui] IIDFromString / CLSIDFromString / StringFromGUID2 OK.\n";
+}
+
+void TestFoldersAndMalloc() {
+    macky::ResetUiSystemStateForTests();
+    Harness h;
+    const int docs = h.Call("SHGetFolderPathA", {0, 1, 2, 3, 4});
+    const int local = h.Call("SHGetFolderPathW", {0, 5, 2, 3, 6});
+    const int bad = h.Call("SHGetFolderPathA", {0, 7, 2, 3, 4});
+    const int special = h.Call("SHGetSpecialFolderPathA", {0, 8, 9, 3});
+    const int special_bad = h.Call("SHGetSpecialFolderPathA", {0, 8, 7, 3});
+    const int loc = h.Call("SHGetSpecialFolderLocation", {0, 1, 10});
+    const int sh_malloc = h.Call("SHGetMalloc", {13});
+    // pMalloc->Alloc(0x100) through the vtable: eax = [slot13] (= &pMalloc); eax = [eax]; ecx = [eax];
+    // push 0x100; push eax; call [ecx + 0xC].
+    std::vector<uint8_t> alloc = {0xA1};
+    for (int i = 0; i < 4; ++i) alloc.push_back(static_cast<uint8_t>((kArgs + 4u * 13u) >> (8 * i)));
+    for (uint8_t c : {0x8B, 0x00, 0x8B, 0x08, 0x68, 0x00, 0x01, 0x00, 0x00, 0x50, 0xFF, 0x51, 0x0C}) alloc.push_back(c);
+    const int m_alloc = h.Raw(alloc);
+    h.Load();
+    const uint32_t dst = h.Alloc(260), dst2 = h.Alloc(260), dstw = h.Alloc(520), pidl_out = h.Alloc(4), mal_out = h.Alloc(4);
+    h.SetArg(0, 0); h.SetArg(1, 5); h.SetArg(2, 0); h.SetArg(3, 0); h.SetArg(4, dst);
+    h.SetArg(5, 0x1C); h.SetArg(6, dstw);
+    h.SetArg(7, 0x99); h.SetArg(8, dst2); h.SetArg(9, 0x24);
+    h.SetArg(10, pidl_out); h.SetArg(13, mal_out);
+    h.Run();
+
+    assert(h.Result(docs) == 0u && h.RdStr(dst) == "C:\\Users\\macky\\Documents");
+    assert(h.Result(local) == 0u && h.RdWide(dstw) == u"C:\\Users\\macky\\AppData\\Local");
+    assert(h.Result(bad) == kEInvalidArg);
+    assert(h.Result(special) == 1u);
+    assert(h.RdStr(dst2) == "C:\\Windows");
+    assert(h.Result(special_bad) == 0u);
+    assert(h.Result(loc) == 0u && h.Rd(pidl_out) != 0u);
+    assert(h.Rd(h.Rd(pidl_out)) == 5u);
+    assert(h.Result(sh_malloc) == 0u && h.Rd(mal_out) != 0u);
+    const uint32_t block = h.Result(m_alloc);
+    assert(block != 0u && h.exec.HeapBlockSize(block) == 0x100u);
+    std::cout << "[test_x86_shims_ui] SHGetFolderPath*, SHGetSpecialFolder*, SHGetMalloc/IMalloc::Alloc OK.\n";
+}
+
+void TestClipboardCopyFromGame() {
+    macky::ResetUiSystemStateForTests();
+    auto board = macky::MakePrivateClipboard();
+    macky::SetHostClipboard(board);
+    Harness h;
+    const int empty_closed = h.Call("EmptyClipboard");
+    const int empty_err = h.Call("GetLastError");
+    const int close_closed = h.Call("CloseClipboard");
+    const int open = h.Call("OpenClipboard", {0});
+    const int empty = h.Call("EmptyClipboard");
+    const int set_a = h.Call("SetClipboardData", {1, 2});
+    const int set_w = h.Call("SetClipboardData", {3, 4});
+    const int avail_text = h.Call("IsClipboardFormatAvailable", {1});
+    const int avail_other = h.Call("IsClipboardFormatAvailable", {5});
+    const int close = h.Call("CloseClipboard");
+    h.Load();
+    // cp1252 bytes: "Hola\r\nmundo \xF1 \x80" (n tilde, euro sign)
+    const uint32_t ansi = h.AllocStr("Hola\r\nmundo \xF1 \x80");
+    const uint32_t wide = h.AllocWide(u"Hola\r\nmundo \u00F1 \u20AC");
+    h.SetArg(0, 0); h.SetArg(1, 1); h.SetArg(2, ansi); h.SetArg(3, 13); h.SetArg(4, wide); h.SetArg(5, 49161); // custom format id
+    const int64_t before = board->ChangeCount();
+    h.Run();
+    assert(h.Result(empty_closed) == 0u && h.Result(empty_err) == 1418u);
+    assert(h.Result(close_closed) == 0u);
+    assert(h.Result(open) == 1u && h.Result(empty) == 1u);
+    assert(h.Result(set_a) == ansi && h.Result(set_w) == wide);
+    assert(h.Result(avail_text) == 1u && h.Result(avail_other) == 0u);
+    assert(h.Result(close) == 1u);
+    std::string got;
+    assert(board->GetText(got));
+    assert(got == "Hola\nmundo \xC3\xB1 \xE2\x82\xAC"); // LF on the Mac side, UTF-8
+    assert(board->ChangeCount() > before);
+    macky::SetHostClipboard(nullptr);
+    std::cout << "[test_x86_shims_ui] clipboard: the game copies text (CF_TEXT + CF_UNICODETEXT) OK.\n";
+}
+
+void TestClipboardPasteIntoGame() {
+    macky::ResetUiSystemStateForTests();
+    auto board = macky::MakePrivateClipboard();
+    macky::SetHostClipboard(board);
+    board->SetText("Pega \xC3\xA9 \xE2\x82\xAC\nlinea");
+    Harness h;
+    const int avail_a = h.Call("IsClipboardFormatAvailable", {0});
+    const int avail_w = h.Call("IsClipboardFormatAvailable", {1});
+    const int avail_bmp = h.Call("IsClipboardFormatAvailable", {2});
+    const int get_closed = h.Call("GetClipboardData", {1});
+    const int get_closed_err = h.Call("GetLastError");
+    const int open = h.Call("OpenClipboard", {3});
+    const int get_w = h.Call("GetClipboardData", {1});
+    const int get_a = h.Call("GetClipboardData", {0});
+    const int get_bmp = h.Call("GetClipboardData", {2});
+    const int close = h.Call("CloseClipboard");
+    const int viewer1 = h.Call("SetClipboardViewer", {4});
+    const int viewer2 = h.Call("SetClipboardViewer", {5});
+    const int chain = h.Call("ChangeClipboardChain", {5, 4});
+    const int chain_missing = h.Call("ChangeClipboardChain", {6, 4});
+    h.Load();
+    h.SetArg(0, 1); h.SetArg(1, 13); h.SetArg(2, 2); h.SetArg(3, 0); h.SetArg(4, 0x1111); h.SetArg(5, 0x2222); h.SetArg(6, 0x3333);
+    h.Run();
+    assert(h.Result(avail_a) == 1u && h.Result(avail_w) == 1u && h.Result(avail_bmp) == 0u);
+    assert(h.Result(get_closed) == 0u && h.Result(get_closed_err) == 1418u);
+    assert(h.Result(open) == 1u);
+    const uint32_t hw = h.Result(get_w), ha = h.Result(get_a);
+    assert(hw != 0u && ha != 0u && h.Result(get_bmp) == 0u);
+    assert(h.RdWide(hw) == u"Pega \u00E9 \u20AC\r\nlinea");     // CRLF for Windows
+    assert(h.RdStr(ha) == "Pega \xE9 \x80\r\nlinea");           // cp1252
+    assert(h.Result(close) == 1u);
+    assert(h.Result(viewer1) == 0u && h.Result(viewer2) == 0x1111u); // returns the next viewer in the chain
+    assert(h.Result(chain) == 1u && h.Result(chain_missing) == 0u);
+    // SetClipboardViewer posted WM_DRAWCLIPBOARD (Windows does too, on registration).
+    std::vector<macky::X86HybridExecutor::HostWindowEvent> ev;
+    h.exec.DrainHostWindowEvents(ev);
+    bool saw = false;
+    for (const auto& e : ev) saw = saw || e.message == 0x0308u;
+    assert(saw);
+    macky::SetHostClipboard(nullptr);
+    std::cout << "[test_x86_shims_ui] clipboard: the game pastes text (conversion, formats, viewer chain) OK.\n";
+}
+
+void TestClipboardHandleFromPasteboard() {
+    macky::ResetUiSystemStateForTests();
+    auto board = macky::MakePrivateClipboard();
+    macky::SetHostClipboard(board);
+    board->SetText("uno");
+    Harness h;
+    h.Call("OpenClipboard", {0});
+    const int first = h.Call("GetClipboardData", {1});
+    h.Call("CloseClipboard");
+    h.Load();
+    h.SetArg(0, 0); h.SetArg(1, 13);
+    h.Run();
+    assert(h.RdWide(h.Result(first)) == u"uno");
+    macky::SetHostClipboard(nullptr);
+    std::cout << "[test_x86_shims_ui] clipboard: handles built from the pasteboard OK.\n";
+}
+
+} // namespace
+
+int main() {
+    TestPureHelpers();
+    TestSpiAndMetrics();
+    TestSpiStoresWhatTheGameWrites();
+    TestGuidStrings();
+    TestFoldersAndMalloc();
+    TestClipboardCopyFromGame();
+    TestClipboardPasteIntoGame();
+    TestClipboardHandleFromPasteboard();
+    std::cout << "[test_x86_shims_ui] all OK.\n";
+    return 0;
+}
