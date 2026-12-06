@@ -1,6 +1,7 @@
 #pragma once
 
 #include "macky/d3d12/d3d12_pso_list.hpp"
+#include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/d3d12_types.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/gpu/gpu_device.hpp"
@@ -26,8 +27,8 @@ namespace macky::d3d12 {
 // Objects are plain C++ owners instead of COM (std::unique_ptr; Release = destructor). The
 // device must outlive everything it creates. Single-threaded, like gpu::GpuDevice.
 //
-// Open (documented, not filled in): root signatures and descriptor tables, SRV/UAV/samplers,
-// compute, bundles, per-instance input data and StartInstanceLocation != 0, rect clears,
+// Root signatures and shader-visible descriptors follow Metal Shader Converter's explicit layout
+// (see "Root arguments" below). Open (documented, not filled in): compute, bundles, per-instance input data and StartInstanceLocation != 0, rect clears,
 // re-executing a closed list without Reset, D3D12_RESOURCE_BARRIER split barriers.
 
 class D3D12Device;
@@ -56,8 +57,9 @@ private:
 };
 
 // Reasons used by the slice (other reasons come from the converter or the pipeline build).
-constexpr const char* kDropNoArgumentBuffers =
-    "root signature bindings for converted shaders (argument buffers) not implemented";
+constexpr const char* kDropNoRootSignature = "converted shaders drawn without a graphics root signature";
+constexpr const char* kDropRootSignatureMismatch =
+    "graphics root signature bound at the draw has another layout than the PSO's";
 constexpr const char* kDropComputeNotImplemented = "compute pipelines not implemented in the gpu core";
 
 // ---- Resource -----------------------------------------------------------------------------
@@ -107,8 +109,25 @@ struct D3D12Descriptor {
     DXGI_FORMAT format = dxgi::DXGI_FORMAT_UNKNOWN;
 };
 
+// A CBV / SRV / UAV / sampler descriptor exactly as converted shaders read it: Metal Shader
+// Converter's IRDescriptorTableEntry (metal_irconverter_runtime.h, IRDescriptorTableSetBuffer /
+// SetTexture / SetSampler). A descriptor table is the GPU address of its first entry.
+struct D3D12GpuDescriptor {
+    uint64_t gpu_va = 0;            // buffers: address; samplers: the sampler's MTLResourceID
+    uint64_t texture_view_id = 0;   // textures: MTLResourceID
+    uint64_t metadata = 0;          // buffers: size in bytes (low 32 bits); textures: min LOD clamp
+                                    // (float bits); samplers: LOD bias (float bits)
+};
+static_assert(sizeof(D3D12GpuDescriptor) == 24, "IRDescriptorTableEntry is three uint64_t");
+
+// RTV / DSV heaps hold D3D12Descriptor slots (CPU handles are their addresses). CBV_SRV_UAV and
+// SAMPLER heaps hold D3D12GpuDescriptor entries (increment 24): a shader-visible one keeps them in
+// a CPU-visible GPU buffer, so the CPU handle is the entry's mapped address and the GPU handle its
+// GPU address (vkd3d-proton's descriptor-buffer model); a CPU-only one keeps them in host memory
+// for CopyDescriptors. Writing an entry the GPU is still reading is the app's race, as on Windows.
 class D3D12DescriptorHeap {
 public:
+    ~D3D12DescriptorHeap();
     D3D12DescriptorHeap(const D3D12DescriptorHeap&) = delete;
     D3D12DescriptorHeap& operator=(const D3D12DescriptorHeap&) = delete;
 
@@ -117,17 +136,52 @@ public:
     // Shader-visible CBV_SRV_UAV / SAMPLER heaps only ({0} otherwise, as on Windows).
     D3D12_GPU_DESCRIPTOR_HANDLE GetGPUDescriptorHandleForHeapStart() const;
     uint32_t GetDescriptorHandleIncrementSize() const;
+    bool HoldsViews() const;   // CBV_SRV_UAV or SAMPLER
 
-    // The descriptor a handle points to, or nullptr if the handle is not inside a live heap slot
-    // of the right type (checked against the heap the caller names).
+    // RTV / DSV: the descriptor a handle points to, or nullptr if the handle is not inside a live
+    // heap slot of the right type (checked against the heap the caller names).
     D3D12Descriptor* Resolve(D3D12_CPU_DESCRIPTOR_HANDLE h) const;
+    // CBV_SRV_UAV / SAMPLER: same, for an entry.
+    D3D12GpuDescriptor* ResolveView(D3D12_CPU_DESCRIPTOR_HANDLE h) const;
+    // True when [h, h + count descriptors) lies inside this heap (CPU handle).
+    bool Contains(D3D12_CPU_DESCRIPTOR_HANDLE h, uint32_t count = 1) const;
+    // True when a GPU handle points at an entry of this (shader-visible) heap.
+    bool ContainsGpu(D3D12_GPU_DESCRIPTOR_HANDLE h) const;
 
 private:
     friend class D3D12Device;
-    explicit D3D12DescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
+    D3D12DescriptorHeap(gpu::GpuDevice& device, const D3D12_DESCRIPTOR_HEAP_DESC& desc);
+    uint8_t* Base() const;
+    gpu::GpuDevice& device_;
     D3D12_DESCRIPTOR_HEAP_DESC desc_{};
-    std::vector<D3D12Descriptor> slots_;   // never resized: handles stay valid
+    std::vector<D3D12Descriptor> slots_;           // RTV / DSV; never resized: handles stay valid
+    std::vector<D3D12GpuDescriptor> host_views_;   // CBV_SRV_UAV / SAMPLER, not shader visible
+    gpu::GpuBuffer* views_ = nullptr;              // CBV_SRV_UAV / SAMPLER, shader visible
 };
+
+// ---- Root signature -----------------------------------------------------------------------
+// The parsed description plus its top-level argument buffer layout (RootArgumentLayout).
+class D3D12RootSignature {
+public:
+    D3D12RootSignature(const D3D12RootSignature&) = delete;
+    D3D12RootSignature& operator=(const D3D12RootSignature&) = delete;
+    const RootSignatureDesc& Desc() const { return desc_; }
+    const RootArgumentLayout& Layout() const { return layout_; }
+    // Identity of the layout: two root signatures with the same one are interchangeable for a PSO.
+    uint64_t LayoutHash() const { return layout_hash_; }
+    static uint64_t HashLayout(const RootArgumentLayout& layout);
+
+private:
+    friend class D3D12Device;
+    explicit D3D12RootSignature(RootSignatureDesc desc);
+    RootSignatureDesc desc_;
+    RootArgumentLayout layout_;
+    uint64_t layout_hash_ = 0;
+};
+
+// Largest top-level argument buffer: D3D12 caps a root signature at 64 DWORDs and every
+// parameter takes at most 8 bytes per DWORD of cost in the converter's layout.
+constexpr uint32_t kMaxRootArgumentBytes = 512;
 
 // ---- Fence --------------------------------------------------------------------------------
 // App-chosen 64-bit values over the device's single gpu::GpuTimeline: a queue Signal(v) pairs v
@@ -193,6 +247,9 @@ public:
     const std::string& UnusableReason() const { return unusable_reason_; }
     bool IsCompute() const { return compute_; }
     bool FromMetallib() const { return metallib_; }
+    // D3D12RootSignature::LayoutHash of the root signature the shaders were converted with (0 when
+    // the PSO named none: its shaders carry their own RTS0 and nothing is checked at the draw).
+    uint64_t RootLayoutHash() const { return root_layout_hash_; }
 
     gpu::GpuCull cull = gpu::GpuCull::Back;
     gpu::GpuWinding winding = gpu::GpuWinding::Clockwise;
@@ -211,6 +268,7 @@ private:
     std::string unusable_reason_;
     bool compute_ = false;
     bool metallib_ = false;
+    uint64_t root_layout_hash_ = 0;
 };
 
 // A graphics PSO from translated DXIL (Metal Shader Converter output) plus the normalized state.
@@ -219,6 +277,7 @@ struct D3D12MetallibPipelineDesc {
     const DxilTranslation* ps = nullptr;   // may be null (depth-only)
     bool other_stages = false;             // HS / DS / GS present
     D3D12PsoState state;
+    const RootSignatureDesc* root_signature = nullptr;   // the one the shaders were converted with
 };
 
 // ---- Graphics command list ----------------------------------------------------------------
@@ -248,9 +307,35 @@ public:
     void RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports);   // viewport 0 is used
     void RSSetScissorRects(uint32_t count, const D3D12_RECT* rects);        // rect 0 is used
     void SetPipelineState(D3D12PipelineState* pso);
+
+    // ---- Root arguments ----
+    // With a root signature bound, every Set*Root* call writes the list's copy of the top-level
+    // argument buffer (RootArgumentLayout). A draw that finds it changed copies it into ring memory
+    // and binds that copy at buffer(2) for the vertex and fragment stages, so each draw keeps the
+    // arguments it was recorded with (D3D12 versioning: root arguments are captured per draw,
+    // descriptor heap contents are read when the GPU runs). The bound heaps bind at buffer(0)
+    // (CBV_SRV_UAV) and buffer(1) (SAMPLER) for SM 6.6 heap indexing, and every draw gets the
+    // converter's draw parameters at buffer(4) / buffer(5). Residency: heaps, ring blocks, buffers
+    // and textures all live in the device's residency set (gpu_device.hpp), so whatever an entry or
+    // argument names is resident. Without a root signature (the MSL slice) root parameter N binds
+    // at buffer(N) instead (kMaxRootParameters).
+    void SetDescriptorHeaps(uint32_t count, D3D12DescriptorHeap* const* heaps);
+    // Changing the root signature leaves every root argument undefined (zeroed here), as
+    // vkd3d-proton invalidates them (libs/vkd3d/command.c:14619-14631); the same one is a no-op.
+    void SetGraphicsRootSignature(const D3D12RootSignature* root_signature);
+    void SetComputeRootSignature(const D3D12RootSignature* root_signature);
+    void SetGraphicsRootDescriptorTable(uint32_t root_index, D3D12_GPU_DESCRIPTOR_HANDLE base);
+    void SetComputeRootDescriptorTable(uint32_t root_index, D3D12_GPU_DESCRIPTOR_HANDLE base);
     void SetGraphicsRoot32BitConstants(uint32_t root_index, uint32_t count, const void* data, uint32_t dest_offset);
     void SetGraphicsRoot32BitConstant(uint32_t root_index, uint32_t value, uint32_t dest_offset);
+    void SetComputeRoot32BitConstants(uint32_t root_index, uint32_t count, const void* data, uint32_t dest_offset);
+    void SetComputeRoot32BitConstant(uint32_t root_index, uint32_t value, uint32_t dest_offset);
     void SetGraphicsRootConstantBufferView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
+    void SetComputeRootConstantBufferView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
+    void SetGraphicsRootShaderResourceView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
+    void SetComputeRootShaderResourceView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
+    void SetGraphicsRootUnorderedAccessView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
+    void SetComputeRootUnorderedAccessView(uint32_t root_index, D3D12_GPU_VIRTUAL_ADDRESS address);
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology);
     void IASetVertexBuffers(uint32_t start_slot, uint32_t count, const D3D12_VERTEX_BUFFER_VIEW* views);
     void IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* view);
@@ -261,6 +346,10 @@ public:
     void Dispatch(uint32_t x, uint32_t y, uint32_t z);
     void CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src, uint64_t src_offset,
                           uint64_t bytes);
+    // CopyTextureRegion from a placed footprint into a whole subresource (DstX/Y/Z = 0, no source
+    // box): rows of `row_pitch` bytes at `src_offset` of a buffer. Other shapes are open.
+    void CopyBufferToTexture(D3D12Resource* dst, uint32_t subresource, D3D12Resource* src, uint64_t src_offset,
+                             uint32_t row_pitch);
     // Copies mip 0 of a texture into `dst` (rows of `dst_pitch` bytes) once the submission that
     // carries this list completes; `dst` must stay valid until a fence wait on it returns.
     void ReadbackTextureForTest(D3D12Resource* texture, void* dst, size_t dst_pitch);
@@ -273,6 +362,7 @@ public:
     uint32_t FoldedBarriers() const { return folded_barriers_; }   // barriers absorbed by folding
     uint32_t RenderPasses() const { return render_passes_; }       // gpu render passes opened
     uint32_t SkippedDraws() const { return skipped_draws_; }
+    uint32_t ArgumentBufferUploads() const { return argument_uploads_; }   // top-level copies since Reset
 
 private:
     friend class D3D12Device;
@@ -289,6 +379,18 @@ private:
     void EndPass();
     void ApplyPassState();
     bool PrepareDraw(uint32_t start_instance);
+    struct RootBindings {
+        const D3D12RootSignature* sig = nullptr;
+        bool dirty = true;
+        alignas(8) uint8_t args[kMaxRootArgumentBytes]{};
+    };
+    // Writes `bytes` at `offset` inside root parameter `index` (type checked against the layout).
+    void WriteRootArgument(RootBindings& b, uint32_t index, uint32_t type, uint32_t offset, const void* data,
+                           uint32_t bytes, const char* what);
+    void SetRootSignature(RootBindings& b, const D3D12RootSignature* sig);
+    void BindConverterArguments();
+    void BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
+                        bool index32);
     bool InPass(const gpu::GpuTexture* t) const;
 
     struct PendingBarrier {
@@ -342,6 +444,13 @@ private:
 
     uint32_t root_consts_[kMaxRootParameters][kMaxRoot32BitConstants]{};
     uint16_t root_const_dirty_ = 0;
+
+    RootBindings graphics_;
+    RootBindings compute_;
+    D3D12DescriptorHeap* heaps_[2]{};   // [0] CBV_SRV_UAV, [1] SAMPLER
+    bool heaps_dirty_ = false;
+    bool converter_model_bound_ = false;   // buffers 0..5 hold the converter's bindings
+    uint32_t argument_uploads_ = 0;
 
     uint32_t barrier_batches_ = 0;
     uint32_t folded_barriers_ = 0;
@@ -403,6 +512,21 @@ public:
                                                                      size_t host_bytes);
     std::unique_ptr<D3D12DescriptorHeap> CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
     uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const;
+    // nullptr when the layout does not fit kMaxRootArgumentBytes (logged).
+    std::unique_ptr<D3D12RootSignature> CreateRootSignature(const RootSignatureDesc& desc);
+    // Shader-visible views, written as D3D12GpuDescriptor entries at `dest` (a CBV_SRV_UAV or
+    // SAMPLER heap handle). `desc` may be null where D3D12 allows it (SRV/UAV: whole resource with
+    // its format); a null resource writes a null descriptor. What the gpu core cannot express yet
+    // (typed buffers, mip / array subsets, swizzles) is approximated and logged once per reason.
+    void CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+    void CreateShaderResourceView(D3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dest);
+    void CreateUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                   D3D12_CPU_DESCRIPTOR_HANDLE dest);
+    void CreateSampler(const D3D12_SAMPLER_DESC& desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+    // Copies `count` descriptors of `type` (handles already validated by the caller).
+    void CopyDescriptorsSimple(uint32_t count, D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE src,
+                               D3D12_DESCRIPTOR_HEAP_TYPE type);
     // `desc` may be nullptr (format and mip 0 of the resource). Mip/array slices other than 0
     // are not supported by gpu::GpuRenderPassDesc yet: the slot is left empty and reported.
     void CreateRenderTargetView(D3D12Resource* resource, const D3D12_RENDER_TARGET_VIEW_DESC* desc,
@@ -414,8 +538,8 @@ public:
     // nullptr on compile error or on state this slice cannot express (logged).
     std::unique_ptr<D3D12PipelineState> CreateGraphicsPipelineStateFromMsl(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
     // Never null: a PSO the slice cannot draw with comes back unusable, with the reason (logged
-    // once per reason). Built ones are still unusable for draws (kDropNoArgumentBuffers) until the
-    // root signature binding model lands, but their Metal pipeline exists (and is archived).
+    // once per reason). A built one draws with the root arguments of the list (see "Root arguments"
+    // in D3D12GraphicsCommandList); its Metal pipeline exists and is archived.
     std::unique_ptr<D3D12PipelineState> CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& desc);
     std::unique_ptr<D3D12PipelineState> CreateUnusablePipelineState(bool compute, D3D12_PRIMITIVE_TOPOLOGY_TYPE type,
                                                                     std::string reason);
@@ -431,8 +555,10 @@ public:
 
 private:
     explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu) : gpu_(std::move(gpu)) {}
+    void Pending(const std::string& what);   // logged once per text
     std::unique_ptr<gpu::GpuDevice> gpu_;
     D3D12DropCounter drops_;
+    std::map<std::string, uint64_t> pending_;
 };
 
 } // namespace macky::d3d12

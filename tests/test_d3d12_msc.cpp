@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -343,8 +344,8 @@ void TestConverter() {
         auto dev = D3D12Device::Create();
         assert(dev->Gpu().Compiler().OpenArchiveStore(cache + "/pso_archive_d3d12", tr->Identity()));
         std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
-        // Built (so it is archived), but not drawable until argument buffers are bound.
-        assert(pso->FromMetallib() && pso->UnusableReason() == kDropNoArgumentBuffers);
+        // Built (so it is archived) and drawable: the list binds the root arguments.
+        assert(pso->FromMetallib() && pso->Usable());
         std::string why;
         assert(dev->BuildMetallibPipelineDesc(md, &pd, &why));
         assert(dev->Gpu().Compiler().FlushArchiveStore());
@@ -429,7 +430,7 @@ void TestPipelineGuard() {
         auto dev = D3D12Device::Create();
         dev->Gpu().Compiler().SetCompileGuard(guard);
         std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
-        assert(pso->FromMetallib() && pso->UnusableReason() == kDropNoArgumentBuffers);
+        assert(pso->FromMetallib() && pso->Usable());
         assert(pso->Pipeline(gpu::GpuPrimitive::Triangles));
         gpu::GpuPipelineDesc pd;
         std::string why;
@@ -467,7 +468,7 @@ void TestPipelineGuard() {
         auto dev = D3D12Device::Create();
         dev->Gpu().Compiler().SetCompileGuard(guard);
         std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
-        assert(pso->UnusableReason() == kDropNoArgumentBuffers);
+        assert(pso->Usable());
     }
     std::filesystem::remove_all(cache);
     std::printf("[test_d3d12_msc] compile guard: crash marker -> PSO unusable (remembered), new tool retries OK\n");
@@ -532,8 +533,230 @@ void TestConverterGuard() {
 
 } // namespace
 
+// ---- Root signature binding with real DXIL (tests/fixtures/d3d12_root_binding) -----------------
+// The root signature of root_binding.hlsl, built in code as AoM Retold builds its own:
+// 4 root constants b0, root CBV b1, an unbounded SRV table starting at offset 1 (t0.., pixel), and
+// a sampler table (s0, pixel). `consts` changes the constant count to build a mismatching layout.
+RootSignatureDesc BindingRootSignature(uint32_t consts = 4) {
+    RootSignatureDesc d;
+    d.version = kRootSignatureVersion1_1;
+    d.flags = 0x1;   // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    RootParameter c;
+    c.type = kRootParam32BitConstants;
+    c.shader_register = 0;
+    c.num_32bit_values = consts;
+    RootParameter cbv;
+    cbv.type = kRootParamCbv;
+    cbv.shader_register = 1;
+    RootParameter srv;
+    srv.visibility = 5;   // PIXEL
+    srv.ranges.push_back({kRangeSrv, 0xFFFFFFFFu, 0, 0, 0x1 /*DESCRIPTORS_VOLATILE*/, 1});
+    RootParameter smp;
+    smp.visibility = 5;
+    smp.ranges.push_back({kRangeSampler, 1, 0, 0, 0, 0});
+    d.params = {c, cbv, srv, smp};
+    return d;
+}
+
+std::unique_ptr<D3D12Resource> UploadBuffer(D3D12Device& dev, size_t bytes, void** cpu) {
+    D3D12_HEAP_PROPERTIES hp;
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC rd;
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    auto r = dev.CreateCommittedResource(hp, 0, rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr);
+    assert(r && r->Map(0, nullptr, cpu) == S_OK);
+    return r;
+}
+
+void TestRootBinding() {
+    const char* dir = MACKY_D3D12_ROOT_BINDING_DIR;
+    const std::vector<uint8_t> vs = ReadFile(std::string(dir) + "/root_binding_vs.dxil");
+    const std::vector<uint8_t> ps = ReadFile(std::string(dir) + "/root_binding_ps.dxil");
+    assert(!vs.empty() && !ps.empty());
+    const RootSignatureDesc rsd = BindingRootSignature();
+    // Our layout is the converter's (IRRootSignatureGetResourceLocations): 0 / 16 / 24 / 32.
+    const RootArgumentLayout layout = ComputeRootArgumentLayout(rsd);
+    assert(layout.params.size() == 4 && layout.params[1].offset == 16 && layout.params[3].offset == 32 &&
+           layout.size == 40);
+    RootSignatureDesc odd = BindingRootSignature(3);   // 3 constants: the CBV still starts at 16
+    assert(ComputeRootArgumentLayout(odd).params[1].offset == 16);
+    if (!MetalShaderConverterLinked()) {
+        std::printf("[test_d3d12_msc] Metal Shader Converter not linked: root binding test skipped\n");
+        return;
+    }
+    RootArgumentLayout msc;
+    assert(MetalShaderConverterRootLayout(rsd, &msc) && msc == layout);
+    assert(MetalShaderConverterRootLayout(odd, &msc) && msc == ComputeRootArgumentLayout(odd));
+
+    auto tr = CreateMetalShaderConverterTranslator("");
+    const DxilTranslation tv = tr->Translate(vs.data(), vs.size(), d3d12::ShaderStage::Vertex, &rsd);
+    const DxilTranslation tp = tr->Translate(ps.data(), ps.size(), d3d12::ShaderStage::Pixel, &rsd);
+    if (!tv.ok || !tp.ok) std::fprintf(stderr, "vs: %s\nps: %s\n", tv.error.c_str(), tp.error.c_str());
+    assert(tv.ok && tp.ok && tv.vertex_inputs.size() == 2);
+
+    auto dev = D3D12Device::Create();
+    if (!dev) return;
+    D3D12MetallibPipelineDesc md;
+    md.vs = &tv;
+    md.ps = &tp;
+    md.root_signature = &rsd;
+    D3D12PsoState& s = md.state;
+    s.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    s.num_render_targets = 1;
+    s.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    s.sample_count = 1;
+    s.blend[0].write_mask = 0xF;
+    s.cull_mode = D3D12_CULL_MODE_NONE;
+    s.num_elements = 2;
+    s.elements[0] = {SemanticHash("POSITION"), 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, 0, 0};
+    s.elements[1] = {SemanticHash("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, 0, 0};
+    NormalizePsoState(&s);
+    std::unique_ptr<D3D12PipelineState> pso = dev->CreatePipelineStateFromMetallib(md);
+    assert(pso->FromMetallib() && pso->Usable() && pso->RootLayoutHash() != 0);
+    auto root = dev->CreateRootSignature(rsd);
+    auto other_root = dev->CreateRootSignature(BindingRootSignature(8));
+    assert(root && other_root && root->LayoutHash() == pso->RootLayoutHash());
+    assert(other_root->LayoutHash() != root->LayoutHash());
+
+    // Resources: an 8x4 RGBA8 target, a 2x1 texture (red | green), vertices, two CBV slots.
+    constexpr uint32_t kW = 8, kH = 4;
+    D3D12_HEAP_PROPERTIES def;
+    D3D12_RESOURCE_DESC td;
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = kW;
+    td.Height = kH;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    auto rt = dev->CreateCommittedResource(def, 0, td, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr);
+    td.Width = 2;
+    td.Height = 1;
+    td.Flags = D3D12_RESOURCE_FLAG_NONE;
+    auto tex = dev->CreateCommittedResource(def, 0, td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr);
+    assert(rt && tex);
+    void* p = nullptr;
+    auto texels = UploadBuffer(*dev, 256, &p);
+    const uint32_t two[2] = {0xFF0000FFu, 0xFF00FF00u};   // R8G8B8A8 in memory: red, green
+    std::memcpy(p, two, sizeof(two));
+    auto vb = UploadBuffer(*dev, 6 * 16, &p);
+    const float quad[6][4] = {{0, 0, 0, 1}, {1, 0, 1, 1}, {0, 1, 0, 0}, {1, 0, 1, 1}, {1, 1, 1, 0}, {0, 1, 0, 0}};
+    std::memcpy(p, quad, sizeof(quad));
+    auto cb = UploadBuffer(*dev, 512, &p);
+    const float xform[2][4] = {{-1, -1, 1, 2}, {0, -1, 1, 2}};   // xy offset, zw scale: left / right half
+    std::memcpy(p, xform[0], 16);
+    std::memcpy(static_cast<uint8_t*>(p) + 256, xform[1], 16);
+
+    // Heaps: the SRV is written into a CPU-only heap and copied into the shader-visible one at index
+    // 3 (table base 1 + range offset 1 + register t1); index 2 (t0) gets the same texture.
+    D3D12_DESCRIPTOR_HEAP_DESC hd;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = 4;
+    auto staging = dev->CreateDescriptorHeap(hd);
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    auto views = dev->CreateDescriptorHeap(hd);
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    hd.NumDescriptors = 2;
+    auto samplers = dev->CreateDescriptorHeap(hd);
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    hd.NumDescriptors = 1;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    auto rtvs = dev->CreateDescriptorHeap(hd);
+    assert(staging && views && samplers && rtvs);
+    const uint32_t inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    assert(inc == 24 && views->GetDescriptorHandleIncrementSize() == 24);
+    assert(views->GetGPUDescriptorHandleForHeapStart().ptr != 0 && staging->GetGPUDescriptorHandleForHeapStart().ptr == 0);
+    dev->CreateShaderResourceView(tex.get(), nullptr, staging->GetCPUDescriptorHandleForHeapStart());
+    dev->CopyDescriptorsSimple(1, views->GetCPUDescriptorHandleForHeapStart().Offset(3, inc),
+                               staging->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    dev->CreateShaderResourceView(tex.get(), nullptr, views->GetCPUDescriptorHandleForHeapStart().Offset(2, inc));
+    const D3D12GpuDescriptor* e = views->ResolveView(views->GetCPUDescriptorHandleForHeapStart().Offset(3, inc));
+    assert(e && e->texture_view_id == tex->Texture()->resource_id && e->gpu_va == 0);
+    D3D12_SAMPLER_DESC sd;
+    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    dev->CreateSampler(sd, samplers->GetCPUDescriptorHandleForHeapStart().Offset(1, 24));
+    assert(samplers->ResolveView(samplers->GetCPUDescriptorHandleForHeapStart().Offset(1, 24))->gpu_va != 0);
+    dev->CreateRenderTargetView(rt.get(), nullptr, rtvs->GetCPUDescriptorHandleForHeapStart());
+
+    auto alloc = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    auto list = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.get(), pso.get());
+    list->CopyBufferToTexture(tex.get(), 0, texels.get(), 0, 256);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {tex.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    list->ResourceBarrier(1, &b);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    list->OMSetRenderTargets(1, &rtv, false, nullptr);
+    const float black[4] = {0, 0, 0, 0};
+    list->ClearRenderTargetView(rtv, black, 0, nullptr);
+    D3D12_VIEWPORT vp;
+    vp.Width = kW;
+    vp.Height = kH;
+    D3D12_RECT sc;
+    sc.right = kW;
+    sc.bottom = kH;
+    list->RSSetViewports(1, &vp);
+    list->RSSetScissorRects(1, &sc);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), 6 * 16, 16};
+    list->IASetVertexBuffers(0, 1, &vbv);
+    const uint64_t drops_before = dev->Drops().Total();
+
+    // No root signature yet: dropped and counted, never a draw over garbage addresses.
+    list->DrawInstanced(6, 1, 0, 0);
+    assert(dev->Drops().Counts().at(kDropNoRootSignature) == 1);
+    // Another layout bound: dropped too.
+    list->SetGraphicsRootSignature(other_root.get());
+    list->DrawInstanced(6, 1, 0, 0);
+    assert(dev->Drops().Counts().at(kDropRootSignatureMismatch) == 1);
+
+    D3D12DescriptorHeap* hs[2] = {views.get(), samplers.get()};
+    list->SetDescriptorHeaps(2, hs);
+    list->SetGraphicsRootSignature(root.get());
+    const float white[4] = {1, 1, 1, 1};
+    list->SetGraphicsRoot32BitConstants(0, 4, white, 0);
+    list->SetGraphicsRootConstantBufferView(1, cb->GetGPUVirtualAddress());
+    list->SetGraphicsRootDescriptorTable(2, {views->GetGPUDescriptorHandleForHeapStart().ptr + 1 * inc});
+    list->SetGraphicsRootDescriptorTable(3, {samplers->GetGPUDescriptorHandleForHeapStart().ptr + 24});
+    list->DrawInstanced(6, 1, 0, 0);   // left half, tint 1
+    // Second draw: half red and the other CBV. The first keeps the arguments it was recorded with.
+    const float half = 0.5f;
+    uint32_t half_bits;
+    std::memcpy(&half_bits, &half, 4);
+    list->SetGraphicsRoot32BitConstant(0, half_bits, 0);
+    list->SetGraphicsRootConstantBufferView(1, cb->GetGPUVirtualAddress() + 256);
+    list->DrawInstanced(6, 1, 0, 0);   // right half
+    list->DrawInstanced(6, 1, 0, 0);   // same arguments: no new copy
+    assert(list->ArgumentBufferUploads() == 2);
+    assert(dev->Drops().Total() == drops_before + 2);
+
+    std::vector<uint32_t> px(kW * kH, 0xDEADBEEFu);
+    list->ReadbackTextureForTest(rt.get(), px.data(), kW * 4);
+    assert(list->Close() == S_OK);
+    auto queue = dev->CreateCommandQueue(D3D12_COMMAND_QUEUE_DESC{});
+    D3D12GraphicsCommandList* l = list.get();
+    queue->ExecuteCommandLists(1, &l);
+    dev->Gpu().Wait(queue->LastSubmitted());
+    // Columns 0-1 / 4-5 sample the red texel, 2-3 / 6-7 the green one (point filter).
+    const uint32_t want[kW] = {0xFF0000FFu, 0xFF0000FFu, 0xFF00FF00u, 0xFF00FF00u,
+                               0xFF000080u, 0xFF000080u, 0xFF00FF00u, 0xFF00FF00u};
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x) {
+            const uint32_t got = px[y * kW + x], w = want[x];
+            bool near = true;
+            for (int c = 0; c < 32; c += 8)
+                near &= std::abs(int((got >> c) & 0xFF) - int((w >> c) & 0xFF)) <= 1;
+            if (!near) std::fprintf(stderr, "pixel %u,%u = %08x, want %08x\n", x, y, got, w);
+            assert(near);
+        }
+    assert(dev->Gpu().GetFeedback().errors == 0);
+    std::printf("[test_d3d12_msc] root binding: constants, root CBV, SRV table (unbounded), sampler table; "
+                "per-draw versioning and pixels OK\n");
+}
+
 int main() {
     TestPsoList();
+    TestRootBinding();
     std::unique_ptr<D3D12Device> dev = D3D12Device::Create();
     TestFormats(dev ? &dev->Gpu() : nullptr);
     TestConverter();

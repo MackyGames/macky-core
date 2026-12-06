@@ -104,6 +104,26 @@ bool SerializeRootSignature(const RootSignatureDesc& desc, std::vector<uint8_t>&
 // or a bare RTS0 part. false (error set) on malformed data or a container without RTS0.
 bool ParseRootSignature(const uint8_t* data, size_t size, RootSignatureDesc& out, std::string& error);
 
+// ---- Top-level argument buffer (Metal Shader Converter explicit layout) ---------------------
+// Shaders converted with a root signature read one buffer, the top-level argument buffer bound
+// at buffer(2) (kIRArgumentBufferBindPoint), holding the root arguments in root parameter order
+// (manual 4.0 p. 4, 27): 32-bit constants as N x 4 bytes (4-byte aligned), root CBV/SRV/UAV as an
+// 8-byte GPU address, descriptor tables as the 8-byte GPU address of their first
+// IRDescriptorTableEntry (8-byte aligned). Static samplers take no space. The offsets are the ones
+// IRRootSignatureGetResourceLocations reports (checked by test_d3d12_msc for MSC 4.0.3).
+struct RootArgumentLayout {
+    struct Param {
+        uint32_t type = kRootParamDescriptorTable;   // RootParameterType
+        uint32_t offset = 0;                         // bytes from the start of the buffer
+        uint32_t size = 0;                           // bytes
+    };
+    std::vector<Param> params;
+    uint32_t size = 0;   // whole buffer, rounded up to 8 bytes
+    bool operator==(const RootArgumentLayout& o) const;
+    bool operator!=(const RootArgumentLayout& o) const { return !(*this == o); }
+};
+RootArgumentLayout ComputeRootArgumentLayout(const RootSignatureDesc& desc);
+
 // ---- DXBC container helpers ----------------------------------------------------------------
 constexpr uint32_t FourCC(char a, char b, char c, char d) {
     return static_cast<uint32_t>(static_cast<uint8_t>(a)) | (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |

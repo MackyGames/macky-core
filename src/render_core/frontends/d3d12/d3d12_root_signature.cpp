@@ -358,4 +358,33 @@ bool ParseRootSignature(const uint8_t* data, size_t size, RootSignatureDesc& out
     return ParseRts0(data, size, out, error);
 }
 
+bool RootArgumentLayout::operator==(const RootArgumentLayout& o) const {
+    if (size != o.size || params.size() != o.params.size()) return false;
+    for (size_t i = 0; i < params.size(); ++i)
+        if (params[i].type != o.params[i].type || params[i].offset != o.params[i].offset ||
+            params[i].size != o.params[i].size)
+            return false;
+    return true;
+}
+
+RootArgumentLayout ComputeRootArgumentLayout(const RootSignatureDesc& desc) {
+    RootArgumentLayout l;
+    uint32_t at = 0;
+    for (const RootParameter& p : desc.params) {
+        RootArgumentLayout::Param x;
+        x.type = p.type;
+        if (p.type == kRootParam32BitConstants) {
+            x.offset = (at + 3u) & ~3u;
+            x.size = 4u * p.num_32bit_values;
+        } else {   // table or root descriptor: one 64-bit GPU address
+            x.offset = (at + 7u) & ~7u;
+            x.size = 8;
+        }
+        at = x.offset + x.size;
+        l.params.push_back(x);
+    }
+    l.size = (at + 7u) & ~7u;
+    return l;
+}
+
 } // namespace macky::d3d12

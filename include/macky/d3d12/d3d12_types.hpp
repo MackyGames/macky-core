@@ -208,6 +208,101 @@ struct D3D12_DEPTH_STENCIL_VIEW_DESC {
     uint32_t MipSlice = 0;
 };
 
+// ---- Shader-visible views (CBV / SRV / UAV / sampler), Windows x64 layouts -------------------
+struct D3D12_CONSTANT_BUFFER_VIEW_DESC {   // 16 bytes
+    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation = 0;
+    uint32_t SizeInBytes = 0;
+    uint32_t pad = 0;
+};
+
+enum D3D12_SRV_DIMENSION : uint32_t {
+    D3D12_SRV_DIMENSION_UNKNOWN = 0,
+    D3D12_SRV_DIMENSION_BUFFER = 1,
+    D3D12_SRV_DIMENSION_TEXTURE1D = 2,
+    D3D12_SRV_DIMENSION_TEXTURE1DARRAY = 3,
+    D3D12_SRV_DIMENSION_TEXTURE2D = 4,
+    D3D12_SRV_DIMENSION_TEXTURE2DARRAY = 5,
+    D3D12_SRV_DIMENSION_TEXTURE2DMS = 6,
+    D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY = 7,
+    D3D12_SRV_DIMENSION_TEXTURE3D = 8,
+    D3D12_SRV_DIMENSION_TEXTURECUBE = 9,
+    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY = 10,
+    D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE = 11,
+};
+
+constexpr uint32_t D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING = 0x1688;   // R, G, B, A
+constexpr uint32_t D3D12_BUFFER_SRV_FLAG_RAW = 0x1;
+constexpr uint32_t D3D12_BUFFER_UAV_FLAG_RAW = 0x1;
+
+// The union starts at +16 (D3D12_BUFFER_SRV has a UINT64). `u` keeps it raw; the accessors name
+// the fields the frontend reads. Buffer: FirstElement (u64), NumElements, StructureByteStride,
+// Flags. Texture1D/3D/Cube: MostDetailedMip, MipLevels, ResourceMinLODClamp. Texture2D:
+// MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp. Texture2DArray: MostDetailedMip,
+// MipLevels, FirstArraySlice, ArraySize, PlaneSlice, ResourceMinLODClamp.
+struct D3D12_SHADER_RESOURCE_VIEW_DESC {   // 40 bytes
+    DXGI_FORMAT Format = dxgi::DXGI_FORMAT_UNKNOWN;
+    D3D12_SRV_DIMENSION ViewDimension = D3D12_SRV_DIMENSION_UNKNOWN;
+    uint32_t Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    uint32_t pad = 0;
+    uint32_t u[6]{};
+    uint64_t BufferFirstElement() const { return u[0] | (static_cast<uint64_t>(u[1]) << 32); }
+    uint32_t BufferNumElements() const { return u[2]; }
+    uint32_t BufferStride() const { return u[3]; }
+    uint32_t BufferFlags() const { return u[4]; }
+    uint32_t MostDetailedMip() const { return u[0]; }
+    uint32_t MipLevels() const { return u[1]; }
+};
+
+enum D3D12_UAV_DIMENSION : uint32_t {
+    D3D12_UAV_DIMENSION_UNKNOWN = 0,
+    D3D12_UAV_DIMENSION_BUFFER = 1,
+    D3D12_UAV_DIMENSION_TEXTURE1D = 2,
+    D3D12_UAV_DIMENSION_TEXTURE1DARRAY = 3,
+    D3D12_UAV_DIMENSION_TEXTURE2D = 4,
+    D3D12_UAV_DIMENSION_TEXTURE2DARRAY = 5,
+    D3D12_UAV_DIMENSION_TEXTURE3D = 8,
+};
+
+// Union at +8. Buffer: FirstElement (u64 at u[0..1]), NumElements u[2], StructureByteStride u[3],
+// CounterOffsetInBytes (u64 at u[4..5]), Flags u[6]. Texture*: MipSlice u[0], ...
+struct D3D12_UNORDERED_ACCESS_VIEW_DESC {   // 40 bytes
+    DXGI_FORMAT Format = dxgi::DXGI_FORMAT_UNKNOWN;
+    D3D12_UAV_DIMENSION ViewDimension = D3D12_UAV_DIMENSION_UNKNOWN;
+    uint32_t u[8]{};
+    uint64_t BufferFirstElement() const { return u[0] | (static_cast<uint64_t>(u[1]) << 32); }
+    uint32_t BufferNumElements() const { return u[2]; }
+    uint32_t BufferStride() const { return u[3]; }
+    uint32_t BufferFlags() const { return u[6]; }
+    uint32_t MipSlice() const { return u[0]; }
+};
+
+enum D3D12_TEXTURE_ADDRESS_MODE : uint32_t {
+    D3D12_TEXTURE_ADDRESS_MODE_WRAP = 1,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR = 2,
+    D3D12_TEXTURE_ADDRESS_MODE_CLAMP = 3,
+    D3D12_TEXTURE_ADDRESS_MODE_BORDER = 4,
+    D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE = 5,
+};
+
+// D3D12_FILTER bits: mip linear 0x1, mag linear 0x4, min linear 0x10, anisotropic 0x40, reduction
+// type in bits 7-8 (1 = comparison, 2 = minimum, 3 = maximum).
+constexpr uint32_t D3D12_FILTER_MIN_MAG_MIP_POINT = 0x0;
+constexpr uint32_t D3D12_FILTER_MIN_MAG_MIP_LINEAR = 0x15;
+constexpr uint32_t D3D12_FILTER_ANISOTROPIC = 0x55;
+
+struct D3D12_SAMPLER_DESC {   // 52 bytes
+    uint32_t Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    D3D12_TEXTURE_ADDRESS_MODE AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    D3D12_TEXTURE_ADDRESS_MODE AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    D3D12_TEXTURE_ADDRESS_MODE AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    float MipLODBias = 0.0f;
+    uint32_t MaxAnisotropy = 1;
+    uint32_t ComparisonFunc = 0;   // D3D12_COMPARISON_FUNC (0 = none)
+    float BorderColor[4]{};
+    float MinLOD = 0.0f;
+    float MaxLOD = 3.402823466e+38f;
+};
+
 enum D3D12_CLEAR_FLAGS : uint32_t {
     D3D12_CLEAR_FLAG_DEPTH = 0x1,
     D3D12_CLEAR_FLAG_STENCIL = 0x2,
