@@ -717,6 +717,23 @@ bool WriteFileAtomic(const std::string& path, const std::string& bytes) {
     return true;
 }
 
+// A pipeline Metal refused with an error is remembered for this macOS build under its guard key,
+// with `what` (the stable text callers group drops by) and Metal's message, so the next start
+// neither prepares nor compiles it again. A new converter identity (the negative file's header)
+// or another macOS build retries it.
+void RecordPipelineRefusal(prep::CompileGuard* guard, const std::string& key, const char* what,
+                           const std::string& metal_error) {
+    if (!guard || !guard->Negative() || key.empty()) return;
+    guard->Negative()->Add(key, prep::NegativeKind::Failed, std::string(what) + ": " + metal_error, prep::OsBuild());
+}
+
+// What a caller sees for a remembered verdict: crash / timeout as prep::RememberedReason says, a
+// refusal as the same stable text a fresh refusal gives, marked "(remembered)".
+std::string RememberedPipelineReason(const prep::NegativeEntry& e, const char* what) {
+    if (e.kind != prep::NegativeKind::Failed) return prep::RememberedReason(e);
+    return std::string(what) + " (remembered)";
+}
+
 } // namespace
 
 GpuCompiler::GpuCompiler(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -889,7 +906,7 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         const std::string guard_key = guard ? GuardKey(desc) : std::string();
         if (guard && guard->Negative()) {
             if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
-                if (why) *why = prep::RememberedReason(*e);
+                if (why) *why = RememberedPipelineReason(*e, "gpu pipeline build failed");
                 return nullptr;
             }
         }
@@ -965,10 +982,11 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
                                                                   error:&err];
         }
         if (!pso) {
-            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n",
-                         !guard_error.empty() ? guard_error.c_str()
-                         : err               ? err.localizedDescription.UTF8String
-                                             : "unknown");
+            const std::string metal_error = !guard_error.empty() ? guard_error
+                                            : err               ? std::string(err.localizedDescription.UTF8String)
+                                                                : std::string("unknown");
+            std::fprintf(stderr, "[gpu] GetPipeline failed: %s\n", metal_error.c_str());
+            RecordPipelineRefusal(guard.get(), guard_key, "gpu pipeline build failed", metal_error);
             if (why) *why = "gpu pipeline build failed";
             return nullptr;
         }
@@ -991,6 +1009,20 @@ GpuPipeline* GpuCompiler::GetPipeline(const GpuPipelineDesc& desc, std::string* 
         ++impl_->pipeline_count;
         return out;
     }
+}
+
+uint64_t GpuCompiler::ComputePipelineIdentity(uint64_t shader, const uint32_t threads_per_group[3]) {
+    struct {
+        uint64_t tag;   // keeps compute identities apart from render ones in the same store
+        uint64_t shader;
+        uint32_t t[4];
+    } k{0x6d61636b79637330ull /* "mackycs0" */, shader, {1, 1, 1, 0}};
+    for (int i = 0; i < 3; ++i) k.t[i] = threads_per_group && threads_per_group[i] ? threads_per_group[i] : 1u;
+    return HashBytesFnv1a(&k, sizeof(k)) | 1u;
+}
+
+std::string GpuCompiler::ComputeGuardKey(uint64_t shader, const uint32_t threads_per_group[3]) {
+    return "cpso:" + prep::Hex64(ComputePipelineIdentity(shader, threads_per_group));
 }
 
 GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint32_t threads_per_group[3],
@@ -1016,13 +1048,96 @@ GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint3
         pd.computeFunctionDescriptor = impl_->FunctionDesc(cs, 0);
         // The size is fixed by the shader ([numthreads]); telling Metal lets it check and optimize.
         pd.requiredThreadsPerThreadgroup = MTLSizeMake(t[0], t[1], t[2]);
+
+        // Same path as GetPipeline: the indexed segment that names it, the verdicts of the compile
+        // guard, then a guarded compile the serializer captures for the next segment.
+        const uint64_t identity = ComputePipelineIdentity(shader, t);
+        id<MTL4Archive> segment = nil;
+        NSArray<id<MTL4Archive>>* explicit_archives = nil;
+        std::shared_ptr<prep::CompileGuard> guard;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            guard = impl_->guard;
+            segment = impl_->SegmentFor(identity);
+            if (!segment && impl_->archives.count) explicit_archives = [impl_->archives copy];
+        }
+        const std::string guard_key = guard ? ComputeGuardKey(shader, t) : std::string();
+        if (guard && guard->Negative()) {
+            if (const std::optional<prep::NegativeEntry> e = guard->Negative()->Find(guard_key)) {
+                if (why) *why = RememberedPipelineReason(*e, "gpu compute pipeline build failed");
+                return nullptr;
+            }
+        }
+        id<MTLComputePipelineState> pso = nil;
+        bool from_archive = false;
+        if (segment) {
+            pso = [segment newComputePipelineStateWithDescriptor:pd error:nil];
+            from_archive = pso != nil;
+        }
+        for (id<MTL4Archive> archive in explicit_archives) {
+            if (pso) break;
+            pso = [archive newComputePipelineStateWithDescriptor:pd error:nil];
+            from_archive = pso != nil;
+        }
         NSError* err = nil;
-        id<MTLComputePipelineState> pso = [impl_->compiler newComputePipelineStateWithDescriptor:pd
-                                                                             compilerTaskOptions:impl_->task_options
-                                                                                           error:&err];
+        std::string guard_error;
+        if (!pso && guard) {
+            // As in GetPipeline: marker on disk, synchronous compile on its own thread, wait capped.
+            struct Box {
+                std::mutex mu;
+                id<MTLComputePipelineState> pso = nil;
+            };
+            auto box = std::make_shared<Box>();
+            std::shared_ptr<std::atomic<int>> inflight = impl_->inflight;
+            char stages[48];
+            std::snprintf(stages, sizeof(stages), "cs:%016llx", static_cast<unsigned long long>(shader));
+            const prep::CompileGuard::Outcome outcome = guard->Run(
+                guard_key, stages,
+                [&](prep::CompileGuard::Done done) {
+                    inflight->fetch_add(1);
+                    id<MTL4Compiler> compiler = impl_->compiler;
+                    MTL4CompilerTaskOptions* options = impl_->task_options;
+                    MTL4ComputePipelineDescriptor* desc_copy = pd;
+                    std::thread([compiler, options, desc_copy, box, inflight, done] {
+                        @autoreleasepool {
+                            NSError* error = nil;
+                            id<MTLComputePipelineState> state = [compiler newComputePipelineStateWithDescriptor:desc_copy
+                                                                                            compilerTaskOptions:options
+                                                                                                          error:&error];
+                            {
+                                std::lock_guard<std::mutex> lock(box->mu);
+                                box->pso = state;
+                            }
+                            inflight->fetch_sub(1);   // before done(): a flush may follow it
+                            done(state != nil, error ? error.localizedDescription.UTF8String : "unknown");
+                        }
+                    }).detach();
+                },
+                &guard_error);
+            if (outcome == prep::CompileGuard::Outcome::Ok) {
+                std::lock_guard<std::mutex> lock(box->mu);
+                pso = box->pso;
+            } else if (outcome == prep::CompileGuard::Outcome::Timeout) {
+                std::fprintf(stderr, "[gpu] GetComputePipeline %s: compile past %.0f s, skipped on this macOS build\n",
+                             guard_key.c_str(), prep::CompileGuard::kCapSeconds);
+                if (why) *why = "compile timed out";
+                return nullptr;
+            } else if (outcome == prep::CompileGuard::Outcome::Skipped) {
+                if (why) *why = "skipped by the compile guard";
+                return nullptr;
+            }
+        } else if (!pso) {
+            pso = [impl_->compiler newComputePipelineStateWithDescriptor:pd
+                                                     compilerTaskOptions:impl_->task_options
+                                                                   error:&err];
+        }
         if (!pso) {
-            std::fprintf(stderr, "[gpu] GetComputePipeline %016llx failed: %s\n",
-                         static_cast<unsigned long long>(shader), err ? err.localizedDescription.UTF8String : "unknown");
+            const std::string metal_error = !guard_error.empty() ? guard_error
+                                            : err               ? std::string(err.localizedDescription.UTF8String)
+                                                                : std::string("unknown");
+            std::fprintf(stderr, "[gpu] GetComputePipeline %016llx failed: %s\n", static_cast<unsigned long long>(shader),
+                         metal_error.c_str());
+            RecordPipelineRefusal(guard.get(), guard_key, "gpu compute pipeline build failed", metal_error);
             if (why) *why = "gpu compute pipeline build failed";
             return nullptr;
         }
@@ -1030,6 +1145,8 @@ GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint3
             std::fprintf(stderr, "[gpu] GetComputePipeline %016llx: %ux%ux%u threads > %lu per threadgroup\n",
                          static_cast<unsigned long long>(shader), t[0], t[1], t[2],
                          static_cast<unsigned long>(pso.maxTotalThreadsPerThreadgroup));
+            RecordPipelineRefusal(guard.get(), guard_key, "gpu compute pipeline build failed",
+                                  "threadgroup larger than the pipeline allows");
             if (why) *why = "threadgroup larger than the pipeline allows";
             return nullptr;
         }
@@ -1037,6 +1154,11 @@ GpuComputePipeline* GpuCompiler::GetComputePipeline(uint64_t shader, const uint3
         auto& bucket = impl_->compute_pipelines[key];
         for (auto& p : bucket)
             if (p->shader == shader && std::equal(t, t + 3, p->threads)) return p.get();   // built meanwhile
+        if (from_archive) {
+            ++impl_->archive_hits;
+        } else if (!impl_->store_dir.empty() && !impl_->segment_of.count(identity)) {
+            impl_->unsaved.push_back(identity);
+        }
         auto p = std::make_unique<GpuComputePipeline>();
         p->shader = shader;
         std::copy(t, t + 3, p->threads);
@@ -1222,6 +1344,11 @@ size_t GpuCompiler::ArchiveSegmentCount() const {
 bool GpuCompiler::ArchiveHasPipeline(const GpuPipelineDesc& desc) const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->segment_of.count(PipelineIdentity(desc)) != 0;
+}
+
+bool GpuCompiler::ArchiveHasComputePipeline(uint64_t shader, const uint32_t threads_per_group[3]) const {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->segment_of.count(ComputePipelineIdentity(shader, threads_per_group)) != 0;
 }
 
 size_t GpuCompiler::ArchiveCount() const {

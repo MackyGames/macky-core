@@ -340,6 +340,11 @@ if(MACKY_BUILD_TOOLS)
     # CLI de depuración: bar list|extract, dxbc info, dbpf list.
     add_executable(macky_formatos tools/macky_formatos.cpp)
     target_link_libraries(macky_formatos PRIVATE macky_core)
+    # Tiempo del paso de preparación D3D12 con las fixtures de las pruebas (docs/preparacion-y-cache.md).
+    add_executable(macky_prep_bench tools/prep_bench.cpp)
+    target_link_libraries(macky_prep_bench PRIVATE macky_core)
+    target_compile_definitions(macky_prep_bench PRIVATE
+        MACKY_PREP_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
@@ -825,7 +830,8 @@ endif()
 # docs/vivid-estudio.md §8, item 7). Each target gets com.mackygames.tool.<target> in
 # __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
 foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_msc test_x64_d3d12_bridge
-                    test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot)
+                    test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot
+                    macky_prep_bench)
     if(TARGET ${_macky_tool})
         set(_macky_plist "${CMAKE_CURRENT_BINARY_DIR}/info_plist/${_macky_tool}.plist")
         file(CONFIGURE OUTPUT "${_macky_plist}" CONTENT [[<?xml version="1.0" encoding="UTF-8"?>

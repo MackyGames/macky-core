@@ -161,7 +161,7 @@ const char* NegativeKindName(NegativeKind k);
 
 struct NegativeEntry {
     NegativeKind kind = NegativeKind::Failed;
-    std::string os_build; // "" for Failed (any build)
+    std::string os_build; // "" = any build (a Failed entry unless its caller tied it to one build)
     std::string reason;
 };
 
@@ -177,8 +177,10 @@ public:
     bool WasReset() const { return reset_; } // an older file of another version / tool was discarded
     // The entry for `key` that applies on this OS build, if any.
     std::optional<NegativeEntry> Find(const std::string& key) const;
+    // os_build "": OsBuild() for Crash/Timeout, any build for Failed. A Failed entry with an
+    // os_build (e.g. OsBuild() for a pipeline Metal's compiler refused) applies only on that build.
     bool Add(const std::string& key, NegativeKind kind, const std::string& reason,
-             const std::string& os_build = ""); // os_build "" = OsBuild() for Crash/Timeout
+             const std::string& os_build = "");
     size_t Size() const;
     const std::string& Path() const { return path_; }
 

@@ -169,7 +169,9 @@ public:
     // Pipeline for desc.vertex_shader / desc.fragment_shader (shader hashes). Cached.
     // desc.specialization != 0 is passed as function constant uint at index 0.
     // nullptr on failure; `why` (optional) then says why: a remembered verdict of the compile
-    // guard (prep::RememberedReason), "compile timed out" or "gpu pipeline build failed".
+    // guard (prep::RememberedReason; a remembered Metal refusal reads "gpu pipeline build failed
+    // (remembered)"), "compile timed out" or "gpu pipeline build failed". With a guard, a Metal
+    // refusal is recorded (key GuardKey, reason with Metal's message, this macOS build only).
     GpuPipeline* GetPipeline(const GpuPipelineDesc& desc, std::string* why = nullptr);
 
     // Crash memory and the 60 s cap around pipeline compiles (macky::prep, shader_prep.hpp). With a
@@ -183,10 +185,14 @@ public:
 
     // Compute pipeline for `shader` (a CompileMsl / LoadLibrary hash) with the threadgroup size the
     // shader declares ([numthreads], from the converter's reflection). Cached per (shader, size).
-    // Synchronous and outside the compile guard and the archive store (open: compute PSOs are few
-    // next to the render ones). nullptr on failure, `why` (optional) then says why.
+    // Same path as GetPipeline: the indexed archive segment that names it (identity
+    // ComputePipelineIdentity), the compile guard's verdicts (key ComputeGuardKey, "cpso:<hex>"),
+    // then a guarded compile captured for the next segment. nullptr on failure, `why` (optional)
+    // then says why ("gpu compute pipeline build failed", "... (remembered)", "compile timed out").
     GpuComputePipeline* GetComputePipeline(uint64_t shader, const uint32_t threads_per_group[3],
                                            std::string* why = nullptr);
+    static uint64_t ComputePipelineIdentity(uint64_t shader, const uint32_t threads_per_group[3]);
+    static std::string ComputeGuardKey(uint64_t shader, const uint32_t threads_per_group[3]);
 
     size_t PrecompiledCount() const;   // render pipelines built so far
 
@@ -216,6 +222,7 @@ public:
     bool FlushArchiveStore();
     size_t ArchiveSegmentCount() const;
     bool ArchiveHasPipeline(const GpuPipelineDesc& desc) const;
+    bool ArchiveHasComputePipeline(uint64_t shader, const uint32_t threads_per_group[3]) const;
     // Identity of a pipeline in the store: its desc (shader hashes name content) digested.
     static uint64_t PipelineIdentity(const GpuPipelineDesc& desc);
 

@@ -12,14 +12,16 @@
 //   playing (the user's own copy, Application Support only, never in a repo) so the prepare step
 //   can translate again after a converter change.
 // - Prepare (every start, before the first frame): translate every listed pipeline in parallel
-//   (warms the converter cache) and build its Metal pipeline into the indexed archive store
+//   (warms the converter cache) and build its Metal pipeline, render or compute, into the indexed
+//   archive store
 //   (gpu::GpuCompiler::OpenArchiveStore, <cache>/pso_archive_d3d12, stamped with the translator
 //   identity).
 // - <cache>/d3d12_guard/: crash memory and verdicts of the D3D12 compiles (macky::prep
 //   CompileGuard; OpenD3D12CompileGuard below): inflight/*.inflight markers around each Metal
 //   Shader Converter translation and each Metal pipeline compile, and negative.tsv with the
-//   refusals ("msc:<hash>") and the crashes / timeouts ("msc:..." or "pso:<identity>") per macOS
-//   build. Metadata only (keys, reasons, OS build).
+//   refusals ("msc:<hash>"), the Metal pipeline refusals ("pso:<identity>", "cpso:<identity>" for
+//   compute; per macOS build) and the crashes / timeouts of either, per macOS build. Metadata
+//   only (keys, reasons, OS build).
 
 #include "macky/d3d12/d3d12_root_signature.hpp"
 
@@ -151,7 +153,7 @@ struct D3D12PrepareStats {
     uint32_t from_archive = 0;
     uint32_t missing_source = 0;   // DXIL or root signature not in the source store
     uint32_t rejected = 0;    // a stage the converter refused
-    uint32_t not_buildable = 0;   // translated, but the gpu core cannot build it (compute, tessellation ...)
+    uint32_t not_buildable = 0;   // translated, but the gpu core cannot build it (tessellation, geometry ...)
     uint32_t remembered = 0;  // skipped by a verdict of an earlier run (crash, timeout, refusal), any stage
     double seconds = 0.0;
 };

@@ -394,6 +394,24 @@ D3D12PrepareStats PrepareD3D12Pipelines(D3D12Device& device, DxilTranslator& tra
                 continue;
             }
             ++translated;
+            if (k.state.compute) {
+                // What D3D12Device::CreatePipelineStateFromMetallib does for a compute PSO (same
+                // library hash, same [numthreads]), so the game's own call finds it ready.
+                const DxilTranslation& cs = t[0];
+                if (!compiler.LoadLibrary(cs.metallib.data(), cs.metallib.size(), cs.entry.c_str(), cs.hash)) {
+                    ++not_buildable;
+                    continue;
+                }
+                const bool archived = compiler.ArchiveHasComputePipeline(cs.hash, cs.threadgroup_size);
+                std::string build_why;
+                if (compiler.GetComputePipeline(cs.hash, cs.threadgroup_size, &build_why)) {
+                    ++built;
+                    if (archived) ++from_archive;
+                } else if (is_remembered(build_why)) {
+                    ++remembered;
+                }
+                continue;
+            }
             D3D12MetallibPipelineDesc d;
             d.vs = &t[0];
             d.ps = k.shaders[1] ? &t[1] : nullptr;
