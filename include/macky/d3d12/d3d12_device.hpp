@@ -1,11 +1,16 @@
 #pragma once
 
+#include "macky/d3d12/d3d12_pso_list.hpp"
 #include "macky/d3d12/d3d12_types.hpp"
+#include "macky/d3d12/dxil_translator.hpp"
 #include "macky/gpu/gpu_device.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,6 +32,33 @@ namespace macky::d3d12 {
 
 class D3D12Device;
 class D3D12GraphicsCommandList;
+
+// ---- Dropped work -------------------------------------------------------------------------
+// Draws and dispatches the slice cannot run are dropped and counted per reason (VIvid does the
+// same, glue.rs L2036-2054 and L3683-3689): the first drop of a reason is logged once, then one
+// summary line every `interval` and one when the device goes away, instead of a line per draw.
+class D3D12DropCounter {
+public:
+    void Note(const std::string& reason);
+    // Logs "[d3d12] dropped: N total (reason x n, ...)" if anything was dropped since the last
+    // summary (final: always when anything was ever dropped).
+    void Summary(bool final);
+    void Tick();   // Summary(false) once `interval` has passed since the last one
+    uint64_t Total() const { return total_; }
+    const std::map<std::string, uint64_t>& Counts() const { return counts_; }
+    std::chrono::steady_clock::duration interval = std::chrono::seconds(10);
+
+private:
+    std::map<std::string, uint64_t> counts_;
+    uint64_t total_ = 0;
+    uint64_t total_at_summary_ = 0;
+    std::chrono::steady_clock::time_point last_summary_ = std::chrono::steady_clock::now();
+};
+
+// Reasons used by the slice (other reasons come from the converter or the pipeline build).
+constexpr const char* kDropNoArgumentBuffers =
+    "root signature bindings for converted shaders (argument buffers) not implemented";
+constexpr const char* kDropComputeNotImplemented = "compute pipelines not implemented in the gpu core";
 
 // ---- Resource -----------------------------------------------------------------------------
 class D3D12Resource {
@@ -150,9 +182,17 @@ public:
 
     // Pipeline for the IA topology. gpu::GpuCommandList::Draw takes the primitive from the
     // pipeline, so list/strip variants are separate gpu::GpuPipeline objects (cached by the core).
-    gpu::GpuPipeline* Pipeline(gpu::GpuPrimitive prim);
+    // `why` (optional): the core's reason when the build fails (gpu::GpuCompiler::GetPipeline).
+    gpu::GpuPipeline* Pipeline(gpu::GpuPrimitive prim, std::string* why = nullptr);
     gpu::GpuDepthStencilState* DepthStencil() const { return depth_stencil_; }
     D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType() const { return topology_type_; }
+
+    // A PSO can exist without being drawable: Create*PipelineState succeeds (as VIvid does) and
+    // every draw or dispatch that uses it is dropped and counted under this reason. Empty = usable.
+    bool Usable() const { return unusable_reason_.empty(); }
+    const std::string& UnusableReason() const { return unusable_reason_; }
+    bool IsCompute() const { return compute_; }
+    bool FromMetallib() const { return metallib_; }
 
     gpu::GpuCull cull = gpu::GpuCull::Back;
     gpu::GpuWinding winding = gpu::GpuWinding::Clockwise;
@@ -168,6 +208,17 @@ private:
     gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
     gpu::GpuDepthStencilState* depth_stencil_ = nullptr;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type_ = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    std::string unusable_reason_;
+    bool compute_ = false;
+    bool metallib_ = false;
+};
+
+// A graphics PSO from translated DXIL (Metal Shader Converter output) plus the normalized state.
+struct D3D12MetallibPipelineDesc {
+    const DxilTranslation* vs = nullptr;
+    const DxilTranslation* ps = nullptr;   // may be null (depth-only)
+    bool other_stages = false;             // HS / DS / GS present
+    D3D12PsoState state;
 };
 
 // ---- Graphics command list ----------------------------------------------------------------
@@ -206,6 +257,8 @@ public:
     void DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex, uint32_t start_instance);
     void DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count, uint32_t start_index, int32_t base_vertex,
                               uint32_t start_instance);
+    // No compute in the gpu core yet: every dispatch is dropped and counted.
+    void Dispatch(uint32_t x, uint32_t y, uint32_t z);
     void CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src, uint64_t src_offset,
                           uint64_t bytes);
     // Copies mip 0 of a texture into `dst` (rows of `dst_pitch` bytes) once the submission that
@@ -226,8 +279,9 @@ private:
     friend class D3D12CommandQueue;
     enum class State : uint8_t { kClosed, kRecording, kExecutable, kSubmitted };
 
-    D3D12GraphicsCommandList(gpu::GpuDevice& device, D3D12_COMMAND_LIST_TYPE type);
+    D3D12GraphicsCommandList(gpu::GpuDevice& device, D3D12_COMMAND_LIST_TYPE type, D3D12DropCounter* drops);
     void ResetState();
+    bool Drop(const std::string& reason);
     bool Recording(const char* what);
     void FlushBarriers();
     void MaterializeClears(const gpu::GpuTexture* only);
@@ -258,6 +312,7 @@ private:
 
     gpu::GpuDevice& device_;
     D3D12_COMMAND_LIST_TYPE type_;
+    D3D12DropCounter* drops_ = nullptr;   // the device's
     State state_ = State::kClosed;
     gpu::GpuCommandList* list_ = nullptr;
     D3D12CommandAllocator* allocator_ = nullptr;
@@ -309,9 +364,11 @@ public:
 
 private:
     friend class D3D12Device;
-    D3D12CommandQueue(gpu::GpuDevice& device, const D3D12_COMMAND_QUEUE_DESC& desc) : device_(device), desc_(desc) {}
+    D3D12CommandQueue(gpu::GpuDevice& device, const D3D12_COMMAND_QUEUE_DESC& desc, D3D12DropCounter* drops)
+        : device_(device), desc_(desc), drops_(drops) {}
     gpu::GpuDevice& device_;
     D3D12_COMMAND_QUEUE_DESC desc_{};
+    D3D12DropCounter* drops_ = nullptr;
     gpu::GpuTimeline last_submitted_ = 0;
 };
 
@@ -336,6 +393,14 @@ public:
     std::unique_ptr<D3D12Resource> CreateCommittedResource(const D3D12_HEAP_PROPERTIES& heap, uint32_t heap_flags,
                                                            const D3D12_RESOURCE_DESC& desc, uint32_t initial_state,
                                                            const D3D12_CLEAR_VALUE* optimized_clear);
+    // UPLOAD / READBACK buffer whose memory is `host` (zero copies: Map returns `host`). `host`
+    // and `host_bytes` must be multiples of gpu::GpuDevice::HostPageSize() and host_bytes >=
+    // desc.Width. The caller keeps the memory alive until the GPU is past the Submit that follows
+    // the resource's destruction. nullptr if the heap/desc is not a CPU buffer or Metal refuses.
+    std::unique_ptr<D3D12Resource> CreateCommittedBufferOnHostMemory(const D3D12_HEAP_PROPERTIES& heap,
+                                                                     const D3D12_RESOURCE_DESC& desc,
+                                                                     uint32_t initial_state, void* host,
+                                                                     size_t host_bytes);
     std::unique_ptr<D3D12DescriptorHeap> CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
     uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const;
     // `desc` may be nullptr (format and mip 0 of the resource). Mip/array slices other than 0
@@ -348,6 +413,18 @@ public:
     // Compiles VS/PS from MSL with gpu::GpuCompiler and builds the gpu::GpuPipeline.
     // nullptr on compile error or on state this slice cannot express (logged).
     std::unique_ptr<D3D12PipelineState> CreateGraphicsPipelineStateFromMsl(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
+    // Never null: a PSO the slice cannot draw with comes back unusable, with the reason (logged
+    // once per reason). Built ones are still unusable for draws (kDropNoArgumentBuffers) until the
+    // root signature binding model lands, but their Metal pipeline exists (and is archived).
+    std::unique_ptr<D3D12PipelineState> CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& desc);
+    std::unique_ptr<D3D12PipelineState> CreateUnusablePipelineState(bool compute, D3D12_PRIMITIVE_TOPOLOGY_TYPE type,
+                                                                    std::string reason);
+    // The gpu pipeline description of a metallib PSO (loads the libraries into the compiler).
+    // Thread-safe (the prepare step runs it from several threads). False with `why` when the
+    // slice cannot express it.
+    bool BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& desc, gpu::GpuPipelineDesc* out,
+                                   std::string* why);
+    D3D12DropCounter& Drops() { return drops_; }
     // IDXGISwapChain::GetBuffer(index, ID3D12Resource): non-owning wrapper; while it lives the
     // swap chain refuses ResizeBuffers (DXGI_ERROR_INVALID_CALL).
     std::unique_ptr<D3D12Resource> WrapSwapChainBackBuffer(dxgi::DxgiSwapChain& swap_chain, uint32_t index);
@@ -355,6 +432,7 @@ public:
 private:
     explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu) : gpu_(std::move(gpu)) {}
     std::unique_ptr<gpu::GpuDevice> gpu_;
+    D3D12DropCounter drops_;
 };
 
 } // namespace macky::d3d12

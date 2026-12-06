@@ -416,6 +416,257 @@ void TestUnsupported() {
     Expect(sh.out[1], {0.0f, 1.0f, 1.0f, 1.0f}, "hand-built IR mad + saturate");
 }
 
+// ---- Differential: IrVertexBatch against IrVertexRunner::Run, byte by byte ----------------------
+
+struct Rng {
+    uint64_t s;
+    uint32_t Next() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return static_cast<uint32_t>(s >> 16); }
+    uint32_t Below(uint32_t n) { return Next() % n; }
+    bool One(uint32_t in) { return Below(in) == 0; }
+};
+
+// Ordinary values mixed with zeros, infinities, NaNs, denormals, huge numbers and raw bits.
+float Wild(Rng& r) {
+    static const uint32_t kSpecial[] = {0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0xFF800000u, 0xFFC12345u,
+                                        0x00000001u, 0x807FFFFFu, 0x00800000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x3F000000u, 0x4F000000u,
+                                        0xCF000000u, 0x4E800000u, 0x7F812345u};
+    uint32_t bits;
+    switch (r.Below(8)) {
+        case 0: bits = kSpecial[r.Below(17)]; break;
+        case 1: bits = r.Next(); break;
+        case 2: return static_cast<float>(static_cast<int>(r.Below(600)) - 300); // palette indices, some out of range
+        default: return (static_cast<float>(r.Below(20001)) - 10000.0f) / 1000.0f;
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+struct DiffCount { uint64_t programs = 0, vertices = 0, batched = 0, failed = 0; };
+
+// Every lane count from 1 to kWidth, twice (the second run must not see the first one's state).
+void Compare(const macky::ir::IrProgram& prog, Rng& r, DiffCount& n, const char* what, bool must_batch) {
+    using macky::ir::IrVertexBatch;
+    macky::ir::IrVertexRunner runner(prog);
+    if (!runner.Unsupported().empty()) std::cerr << what << ": " << runner.Unsupported() << "\n";
+    assert(runner.Unsupported().empty());
+    IrVertexBatch batch(runner);
+    ++n.programs;
+    if (!batch.Supported()) {
+        if (must_batch) std::cerr << what << " not batched: " << batch.Unsupported() << "\n";
+        assert(!must_batch);
+        return;
+    }
+    ++n.batched;
+    Consts c;
+    for (float& f : c.f) f = Wild(r);
+    for (auto& i : c.i) { i[0] = static_cast<int32_t>(r.Below(5)); i[1] = static_cast<int32_t>(r.Below(300)) - 20; i[2] = static_cast<int32_t>(r.Below(5)) - 2; i[3] = 0; }
+    for (uint32_t& b : c.b) b = r.Below(2);
+    macky::ir::IrInterpState base = Fresh(c);
+    if (r.One(4)) base.const_f_count = 40; // reads past the application's constants
+    if (r.One(8)) base.const_f = nullptr;
+    const uint32_t first = r.One(4) ? r.Below(IrVertexBatch::kWidth) + 1u : IrVertexBatch::kWidth;
+    batch.Begin(base, first);
+    for (uint32_t round = 0; round < 3; ++round) {
+        const uint32_t lanes = round == 2 ? r.Below(first) + 1u : first;
+        std::vector<macky::ir::IrInterpState> want(lanes, base);
+        for (uint32_t v = 0; v < lanes; ++v)
+            for (uint32_t reg = 0; reg < 16; ++reg)
+                for (uint32_t k = 0; k < 4; ++k) want[v].in[reg][k] = batch.In(reg, k)[v] = Wild(r);
+        std::string err_b;
+        const bool ok_b = batch.Run(lanes, &err_b);
+        for (uint32_t v = 0; v < lanes; ++v) {
+            std::string err_s;
+            const bool ok_s = runner.Run(want[v], &err_s);
+            assert(ok_s == ok_b && err_s == err_b);
+            if (!ok_s) { ++n.failed; continue; }
+            ++n.vertices;
+            for (uint32_t reg = 0; reg < 16; ++reg) {
+                for (uint32_t k = 0; k < 4; ++k) {
+                    uint32_t g, w;
+                    std::memcpy(&g, batch.Out(reg, k) + v, 4);
+                    std::memcpy(&w, &want[v].out[reg][k], 4);
+                    if (g == w) continue;
+                    std::cerr << "[test_shader_ir_interp] batch differs: " << what << " program " << n.programs << " lane " << v << "/" << lanes << " o" << reg
+                              << "[" << k << "] got 0x" << std::hex << g << " want 0x" << w << std::dec << "\n";
+                    for (const macky::ir::IrInstruction& in : prog.code)
+                        std::cerr << "  op " << static_cast<int>(in.op) << " dst " << static_cast<int>(in.dst.file) << ":" << in.dst.index << " m"
+                                  << static_cast<int>(in.dst.write_mask) << " src0 " << static_cast<int>(in.src[0].file) << ":" << in.src[0].index << "\n";
+                    assert(false);
+                }
+            }
+        }
+    }
+}
+
+// Random program of every batched instruction: source files, swizzles, modifiers, relative
+// constants, masks, saturate, shift, predicates, a0 writes and (uniform) flow control.
+macky::ir::IrProgram RandomProgram(Rng& r, uint8_t major) {
+    using namespace macky::ir;
+    IrProgram p;
+    p.stage = ShaderStage::Vertex;
+    p.model_major = major;
+    p.temp_count = 6;
+    p.float_const_count = 256;
+    auto operand = [&](IrRegFile f, uint32_t i) { IrOperand o; o.file = f; o.index = i; return o; };
+    for (uint32_t k = r.Below(3); k > 0; --k) {
+        IrConstDef d;
+        d.file = IrRegFile::ConstFloat;
+        d.index = r.Below(40);
+        for (uint32_t& b : d.bits) { const float f = Wild(r); std::memcpy(&b, &f, 4); }
+        p.constants.push_back(d);
+    }
+    auto source = [&] {
+        IrOperand o;
+        switch (r.Below(16)) {
+            case 0: case 1: case 2: case 3: case 4: o = operand(IrRegFile::Temp, r.Below(6)); break;
+            case 5: case 6: case 7: o = operand(IrRegFile::Input, r.Below(17)); break;
+            case 8: case 9: o = operand(IrRegFile::ConstFloat, r.Below(r.One(10) ? 300 : 60)); break;
+            case 10: case 11:
+                o = operand(IrRegFile::ConstFloat, r.Below(60));
+                o.relative = true;
+                o.rel_file = r.One(3) ? IrRegFile::Loop : IrRegFile::Address;
+                o.rel_component = static_cast<uint8_t>(r.Below(4));
+                break;
+            case 12: o = operand(IrRegFile::Output, r.Below(17)); break;
+            case 13: o = operand(r.One(2) ? IrRegFile::ConstInt : IrRegFile::ConstBool, r.Below(17)); break;
+            case 14: o = operand(r.One(2) ? IrRegFile::Address : IrRegFile::Loop, 0); break;
+            default:
+                o = operand(IrRegFile::Immediate, 0);
+                for (uint32_t& b : o.imm) { const float f = Wild(r); std::memcpy(&b, &f, 4); }
+                break;
+        }
+        if (!r.One(2)) for (uint8_t& s : o.swizzle) s = static_cast<uint8_t>(r.Below(4));
+        o.negate = r.One(4);
+        o.abs = r.One(8);
+        if (r.One(6)) o.mod = static_cast<IrSrcMod>(r.Below(8));
+        return o;
+    };
+    static const IrOp kOps[] = {IrOp::Mov, IrOp::Add, IrOp::Sub, IrOp::Mul, IrOp::Mad, IrOp::Dp3, IrOp::Dp4, IrOp::Rcp, IrOp::Rsq, IrOp::Min, IrOp::Max,
+                                IrOp::Frac, IrOp::Exp, IrOp::Log, IrOp::Pow, IrOp::Slt, IrOp::Sge, IrOp::Cmp, IrOp::Lrp, IrOp::Nrm, IrOp::ExpP, IrOp::Lit,
+                                IrOp::Dst, IrOp::Crs, IrOp::Sgn, IrOp::Abs, IrOp::SinCos, IrOp::Cnd, IrOp::Dp2Add, IrOp::M4x4, IrOp::M4x3, IrOp::M3x4,
+                                IrOp::M3x3, IrOp::M3x2, IrOp::Mov, IrOp::Mad, IrOp::Dp4, IrOp::Setp};
+    auto math = [&](bool to_output) {
+        IrInstruction in;
+        in.op = kOps[r.Below(sizeof(kOps) / sizeof(kOps[0]))];
+        if (to_output && in.op == IrOp::Setp) in.op = IrOp::Add;
+        in.src_count = 3;
+        for (size_t s = 0; s < 3; ++s) in.src[s] = source();
+        in.dst = to_output ? operand(IrRegFile::Output, r.Below(12))
+                 : r.One(8) ? operand(IrRegFile::Address, 0)
+                            : operand(IrRegFile::Temp, r.Below(6));
+        if (in.op == IrOp::Setp) {
+            in.dst = operand(IrRegFile::Predicate, 0);
+            in.cond = static_cast<IrCond>(static_cast<int>(IrCond::Gt) + static_cast<int>(r.Below(6)));
+        }
+        in.dst.write_mask = static_cast<uint8_t>(r.One(2) ? 0xFu : r.Below(16));
+        in.saturate = r.One(8);
+        if (r.One(8)) in.shift = static_cast<int8_t>(static_cast<int>(r.Below(7)) - 3);
+        if (r.One(5)) {
+            in.predicated = true;
+            in.predicate = operand(IrRegFile::Predicate, 0);
+            for (uint8_t& s : in.predicate.swizzle) s = static_cast<uint8_t>(r.Below(4));
+            if (r.One(3)) in.predicate.mod = IrSrcMod::Not;
+        }
+        p.code.push_back(in);
+    };
+    auto flow = [&](IrOp op, IrOperand a = {}, IrOperand b = {}) {
+        IrInstruction in;
+        in.op = op;
+        in.src[0] = a;
+        in.src[1] = b;
+        in.src_count = 2;
+        if (op == IrOp::If) in.cond = IrCond::NonZero;
+        p.code.push_back(in);
+    };
+    // Palette indices for the relative reads.
+    IrInstruction mova;
+    mova.op = IrOp::Mov;
+    mova.src_count = 1;
+    mova.src[0] = operand(IrRegFile::Input, 0);
+    mova.dst = operand(IrRegFile::Address, 0);
+    p.code.push_back(mova);
+    for (uint32_t block = 1 + r.Below(4); block > 0; --block) {
+        for (uint32_t k = 2 + r.Below(5); k > 0; --k) math(r.One(4));
+        const bool b = r.One(2);
+        switch (r.Below(5)) {
+            case 0:
+                flow(IrOp::If, operand(IrRegFile::ConstBool, r.Below(16)));
+                math(b); math(false);
+                if (r.One(2)) { flow(IrOp::Else); math(b); }
+                flow(IrOp::EndIf);
+                break;
+            case 1: flow(IrOp::Rep, operand(IrRegFile::ConstInt, r.Below(16))); math(b); math(false); flow(IrOp::EndRep); break;
+            case 2:
+                flow(IrOp::Loop, operand(IrRegFile::Loop, 0), operand(IrRegFile::ConstInt, r.Below(16)));
+                math(b);
+                if (r.One(3)) {
+                    flow(IrOp::If, operand(IrRegFile::ConstBool, r.Below(16)));
+                    flow(r.One(4) ? IrOp::Ret : IrOp::Break);
+                    flow(IrOp::EndIf);
+                }
+                math(false);
+                flow(IrOp::EndLoop);
+                break;
+            case 3: flow(b ? IrOp::Call : IrOp::CallNZ, operand(IrRegFile::Label, 1), operand(IrRegFile::ConstBool, r.Below(16))); break;
+            default: break;
+        }
+    }
+    for (int k = 0; k < 4; ++k) math(true);
+    flow(IrOp::Ret);
+    flow(IrOp::Label, operand(IrRegFile::Label, 1));
+    math(false); math(true);
+    if (r.One(50)) flow(IrOp::Call, operand(IrRegFile::Label, 1)); // recursion: too deep, the same error
+    flow(IrOp::Ret);
+    return p;
+}
+
+// Three bone skinning (9 instructions per bone) as the game's preprocess programs, per model.
+std::vector<uint32_t> SkinProgram(uint32_t version) {
+    const bool sm1 = version == kVs11, sm3 = version == kVs30;
+    B b(version);
+    b.Dcl(Usage(kU_Pos), D(kInput, 0)).Dcl(Usage(kU_BlendW), D(kInput, 1)).Dcl(Usage(kU_BlendI), D(kInput, 2)).Dcl(Usage(kU_Normal), D(kInput, 3)).Dcl(Usage(kU_Tex), D(kInput, 4));
+    if (sm3) b.Dcl(Usage(kU_Pos), D(kOutput, 0)).Dcl(Usage(kU_Normal), D(kOutput, 1)).Dcl(Usage(kU_Tex), D(kOutput, 2));
+    for (uint32_t bone = 0; bone < 3; ++bone) {
+        const uint32_t sw = Sw(bone, bone, bone, bone);
+        b.I(sm1 ? 1 : 46, {D(kAddr, 0, 0x1), S(kInput, 2, sw)});
+        for (uint32_t part = 0; part < 2; ++part) {
+            for (uint32_t row = 0; row < 3; ++row) {
+                const uint32_t dst = D(kTemp, part ? 3 : 1, 1u << row), in = S(kInput, part ? 3 : 0), m = SR(kConst, 10 + row);
+                if (sm1) b.I(part ? 8 : 9, {dst, in, m});
+                else b.I(part ? 8 : 9, {dst, in, m, Rel(kAddr, 0, 0)});
+            }
+            const uint32_t acc = part ? 2 : 0, t = S(kTemp, part ? 3 : 1), w = S(kInput, 1, sw);
+            if (bone == 0) b.I(5, {D(kTemp, acc, 0x7), t, w});
+            else b.I(4, {D(kTemp, acc, 0x7), t, w, S(kTemp, acc)});
+        }
+    }
+    b.I(1, {D(kTemp, 0, 0x8), S(kConst, 0, Sw(3, 3, 3, 3))});
+    b.I(1, {sm3 ? D(kOutput, 0) : D(kRastOut, 0), S(kTemp, 0)});
+    b.I(8, {D(kTemp, 4, 0x1), S(kTemp, 2), S(kTemp, 2)}).I(7, {D(kTemp, 4, 0x1), S(kTemp, 4, Sw(0, 0, 0, 0))});
+    b.I(5, {sm3 ? D(kOutput, 1) : D(sm1 ? kTex : kOutput, 1), S(kTemp, 2, Sw(0, 1, 2, 2)), S(kTemp, 4, Sw(0, 0, 0, 0))});
+    b.I(1, {sm3 ? D(kOutput, 2) : D(kOutput, 0), S(kInput, 4)});
+    return b.End();
+}
+
+void TestBatchDifferential() {
+    Rng r{0x9E3779B97F4A7C15ull};
+    DiffCount skin, rnd;
+    for (uint32_t version : {kVs11, kVs20, kVs30}) {
+        const Lowered l = Lower(SkinProgram(version));
+        for (int k = 0; k < 300; ++k) Compare(l.prog, r, skin, "three bone skinning", true);
+    }
+    for (int k = 0; k < 20000; ++k) Compare(RandomProgram(r, static_cast<uint8_t>(1 + k % 3)), r, rnd, "random", true);
+    // A per-vertex branch is not batched (the caller keeps the scalar interpreter).
+    const Lowered l = Lower(B(kVs2x).Dcl(Usage(kU_Pos), D(kInput, 0))
+        .I(41, {S(kInput, 0, Sw(0, 0, 0, 0)), S(kConst, 0, Sw(0, 0, 0, 0))}, 1).I(1, {D(kTemp, 0), S(kConst, 1)}).I(43, {})
+        .I(1, {D(kRastOut, 0), S(kTemp, 0)}).End());
+    const macky::ir::IrVertexRunner runner(l.prog);
+    assert(runner.Unsupported().empty() && !macky::ir::IrVertexBatch(runner).Supported());
+    std::cout << "[test_shader_ir_interp] IrVertexBatch == IrVertexRunner byte by byte: skinning " << skin.vertices << " vertices; random " << rnd.batched
+              << " programs, " << rnd.vertices << " vertices, " << rnd.failed << " equal failures OK.\n";
+}
+
 } // namespace
 
 int main() {
@@ -426,6 +677,7 @@ int main() {
     TestVs30Outputs();
     TestVs11();
     TestUnsupported();
+    TestBatchDifferential();
     std::cout << "[test_shader_ir_interp] interpreter OK: skinning palette via a0, math, flow, predication, vs_1_1 / vs_3_0, unsupported ops.\n";
     return 0;
 }

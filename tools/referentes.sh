@@ -4,7 +4,9 @@
 # compila ni se copia código de ahí; se estudian mecanismos y se citan.
 # Uso: tools/referentes.sh [nombre ...]   (sin argumentos: todos)
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)/referentes"
+# Siempre en el checkout principal (git-common-dir), aunque se corra desde un worktree.
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(git -C "$REPO" rev-parse --git-common-dir)/.." && pwd)/referentes"
 mkdir -p "$ROOT"
 
 # nombre | url | sparse (vacío = repo completo)
@@ -22,6 +24,7 @@ REPOS=(
   "x86recomp|https://github.com/JTM-rootstorm/x86recomp.git|"
   "MacBox|https://github.com/aykhanium/MacBox.git|"
   "nativeps5|https://github.com/computerguy526/nativeps5.git|"
+  "MetalHorizon|https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher.git|"
 )
 
 want() { local n=$1; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }

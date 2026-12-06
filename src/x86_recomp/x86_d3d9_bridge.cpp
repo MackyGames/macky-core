@@ -34,6 +34,11 @@
 
 namespace macky {
 
+// Test switch (test_d3d9_bridge): ProcessVertices with a vertex shader goes one vertex at a time
+// even when the shader can be batched.
+extern bool g_d3d9_pv_scalar;
+bool g_d3d9_pv_scalar = false;
+
 namespace {
 
 using Handler = X86HybridExecutor::ImportHandler;
@@ -157,12 +162,28 @@ struct Res {
     // else changed `host` after dirty_gen).
     uint32_t lock_lo = 0, lock_hi = 0, lock_flags = 0;
     bool lock_readonly = false;
+    // Staging block kept between locks (0 = none) and the range of it that equals `host` at
+    // `kept_gen`: the last one Unlock copied back, never bytes the game may have touched since.
+    uint32_t kept_va = 0, kept_lo = 0, kept_hi = 0;
+    uint64_t kept_gen = 0;
     uint32_t dirty_lo = 0, dirty_hi = 0;
     MetalBackend::BufferUpdate dirty_mode = MetalBackend::BufferUpdate::Preserve;
     uint64_t dirty_base = 0, dirty_gen = 0;
+    // Textures (N-06). D3D9's dirty region, in level 0 texels, one list per face: LockRect without
+    // READONLY / NO_DIRTY_UPDATE, AddDirtyRect and UpdateTexture add to it; UpdateTexture clears a
+    // SYSTEMMEM source's, the upload to the GPU clears the others'. It is complete only while
+    // tex_gen == gen: any other write to `host` (or a new texture) means "everything is dirty".
+    std::vector<std::vector<GpuTextureBox>> tex_boxes;
+    std::vector<uint8_t> tex_written; // per subresource: changed since the last upload
+    uint64_t tex_gen = 0;             // `gen` the region describes
+    uint64_t tex_base = 0;            // `gen` of the last upload
+    bool tex_hidden = false;          // `host` has bytes the game wrote without marking them dirty
+    bool tex_decode = false;          // must be a 32-bit texture on the GPU (border colour or sRGB)
+    struct TexLock { GpuTextureBox box; bool readonly = false, no_dirty = false; };
+    std::vector<TexLock> tex_locks;   // per subresource, while locked
 };
 
-constexpr uint32_t kLockReadOnly = 0x10u, kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u; // D3DLOCK_*
+constexpr uint32_t kLockReadOnly = 0x10u, kLockNoOverwrite = 0x1000u, kLockDiscard = 0x2000u, kLockNoDirtyUpdate = 0x8000u; // D3DLOCK_*
 
 // D3DRENDERSTATETYPE goes up to 209 (D3DRS_BLENDOPALPHA), so a flat array covers every valid
 // state; `set` keeps "never written" apart from "written 0" (RsOr falls back to its default,
@@ -393,6 +414,21 @@ enum DirtyBits : uint32_t {
 // Vertex elements of the current FVF or declaration (same reading as the reference rasterizer).
 struct VertexElement { uint32_t stream, offset, type, usage, index; };
 
+// ProcessVertices with a vertex shader: what follows from the input layout, the output layout
+// and the shader, worked out once (kept in SwVertexShader; found by comparing both layouts).
+struct PvPlan {
+    enum class Kind : uint8_t { Position, PositionT, Color, Fog, PointSize, Plain };
+    struct Route { VertexElement el; int reg; Kind kind; };  // reg -1: position never written (0, 0, 0, 1)
+    struct Fetch { VertexElement el; uint32_t reg; };
+    std::vector<VertexElement> in_els, out_els;
+    uint32_t stride = 0;
+    std::vector<Route> routes;
+    std::vector<Fetch> fetches;                              // shader input <- input element
+    std::vector<VertexElement> copied;                       // output elements no shader output feeds
+    std::string unfed;                                       // the same, for the log
+    bool said[2][2] = {};                                    // logged, by [D3DPV_DONOTCOPYDATA][output declaration]
+};
+
 // The state-derived part of the GPU draw descriptor, kept between draws (see DirtyBits).
 // `base` never holds per-draw fields (streams, indices, counts, textures, targets): each draw
 // copies it and fills those on the copy.
@@ -524,6 +560,9 @@ struct Bridge {
         std::unique_ptr<ir::IrVertexRunner> runner; // null: `error` says why
         std::string error;
         uint32_t written = 0;                       // output registers the shader writes
+        std::unique_ptr<ir::IrVertexBatch> batch;   // many vertices at a time; null: `runner` only
+        std::vector<std::shared_ptr<PvPlan>> plans; // last input / output layouts used with it
+        size_t next_plan = 0;
     };
     std::unordered_map<uint32_t, std::shared_ptr<SwVertexShader>> sw_vs;
     std::unordered_map<uint32_t, uint64_t> gpu_queries;  // EVENT / OCCLUSION query object -> backend query
@@ -691,6 +730,11 @@ struct Bridge {
         dirty = kDirtyAll; // the cache may point at this object (shader, declaration), and its id is reused
         vram_used -= std::min(vram_used, r->vram_bytes);
         if (r->container == 0) {
+            if (r->kept_va) { // the same block as mem[0] while locked
+                FreeMem(r->kept_va, std::max(1u, r->size));
+                kept_staging -= r->size;
+                r->mem[0] = 0;
+            }
             for (size_t i = 0; i < r->mem.size(); ++i) FreeMem(r->mem[i], SubresourceBytes(*r, static_cast<uint32_t>(i)));
         }
         res.erase(obj);
@@ -770,12 +814,22 @@ struct Bridge {
         return va;
     }
 
+    // A buffer locked again and again keeps its staging block (Res::kept_va), so a Lock of the range
+    // it last wrote copies nothing. Past this much guest address space they share free_blocks.
+    static constexpr uint32_t kKeptStagingBudget = 16u << 20;
+    uint32_t kept_staging = 0;
+
     // Vertex / index buffer Lock(OffsetToLock, SizeToLock, Flags). The staging block spans the
     // whole buffer (a nested lock of another range points into the same block), but only the
     // locked range is copied in, and nothing under D3DLOCK_DISCARD (its contents are undefined).
     // Returns the staging base (0 = out of memory).
     uint32_t LockBuffer(Res& r, uint32_t offset, uint32_t size, uint32_t flags) {
         ++r.dbg_locks;
+        // D3DLOCK_DISCARD drops the contents only in D3DPOOL_DEFAULT: MANAGED and SYSTEMMEM keep
+        // them (Wine dlls/d3d9/tests/device.c, relock of MANAGED / SYSTEMMEM buffers, and
+        // wined3d/buffer.c pin_sysmem; DXVK D3D9DeviceEx::LockBuffer). With READONLY or
+        // NOOVERWRITE it is ignored too (DXVK). NOOVERWRITE stays a hint in every pool.
+        if (r.pool != 0u || (flags & (kLockReadOnly | kLockNoOverwrite))) flags &= ~kLockDiscard;
         if (r.mem.empty()) { r.mem.assign(1, 0u); r.host.resize(1); }
         // SizeToLock 0 = to the end of the buffer (0, 0 = all of it).
         const uint32_t lo = std::min(offset, r.size);
@@ -790,14 +844,15 @@ struct Bridge {
             if (z > za) ZeroGuest(r.mem[0] + za, z - za);
         };
         if (!r.mem[0]) {
-            const uint32_t va = AllocMem(std::max(1u, r.size), false);
+            const uint32_t va = r.kept_va ? r.kept_va : AllocMem(std::max(1u, r.size), false);
             if (!va) return 0;
+            const bool held = r.kept_va && r.kept_gen == r.gen && r.kept_lo <= lo && hi <= r.kept_hi;
             r.mem[0] = va;
             r.lock_lo = lo;
             r.lock_hi = hi;
             r.lock_flags = flags;
             r.lock_readonly = (flags & kLockReadOnly) != 0;
-            if (!(flags & kLockDiscard)) copy_in(lo, hi);
+            if (!held && !(flags & kLockDiscard)) copy_in(lo, hi);
             return va;
         }
         // Nested lock: the staging block grows to the union; whatever it did not hold yet
@@ -840,10 +895,114 @@ struct Bridge {
             ++r.gen;
             r.dirty_gen = r.gen;
         }
-        FreeMem(r.mem[0], std::max(1u, r.size));
+        if (!r.kept_va && r.dbg_locks >= 3u && r.size <= kKeptStagingBudget - kept_staging) {
+            r.kept_va = r.mem[0];
+            kept_staging += r.size;
+        }
+        if (r.kept_va) {
+            // A READONLY lock may leave scribbles in the block that never reach `host`.
+            r.kept_gen = r.lock_readonly ? 0 : r.gen;
+            r.kept_lo = r.lock_lo;
+            r.kept_hi = r.lock_hi;
+        } else {
+            FreeMem(r.mem[0], std::max(1u, r.size));
+        }
         r.mem[0] = 0;
         r.lock_lo = r.lock_hi = r.lock_flags = 0;
         r.lock_readonly = false;
+    }
+
+    static bool IsTexture(const Res& r) {
+        return r.kind == Kind::Texture || r.kind == Kind::CubeTexture || r.kind == Kind::VolumeTexture;
+    }
+    static GpuTextureBox LevelBox(const Res& r, uint32_t level) {
+        return {0, 0, 0, LevelDim(r.width, level), LevelDim(r.height, level), r.kind == Kind::VolumeTexture ? LevelDim(r.depth, level) : 1u};
+    }
+    static void AddTexBox(Res& r, uint32_t face, const GpuTextureBox& b) {
+        if (face >= r.tex_boxes.size()) r.tex_boxes.resize(face + 1u);
+        auto& list = r.tex_boxes[face];
+        for (const GpuTextureBox& o : list) if (o.Covers(b)) return;
+        list.push_back(b);
+        if (list.size() <= 8u) return;
+        GpuTextureBox all;
+        for (const GpuTextureBox& o : list) all.Add(o);
+        list.assign(1, all);
+    }
+    static void MarkWritten(Res& r, uint32_t sub) {
+        if (sub >= r.tex_written.size()) r.tex_written.resize(sub + 1u, 0u);
+        r.tex_written[sub] = 1;
+    }
+    // A box of level `level` in level 0 texels (DXVK D3D9DeviceEx::LockImage; a side on the
+    // level's edge goes to level 0's edge, so odd sizes lose nothing).
+    static GpuTextureBox ToLevel0(const Res& r, uint32_t level, const GpuTextureBox& b) {
+        const GpuTextureBox lv = LevelBox(r, level), w = LevelBox(r, 0);
+        return {b.x0 << level, b.y0 << level, b.z0 << level, b.x1 >= lv.x1 ? w.x1 : std::min(b.x1 << level, w.x1),
+                b.y1 >= lv.y1 ? w.y1 : std::min(b.y1 << level, w.y1), b.z1 >= lv.z1 ? w.z1 : std::min(b.z1 << level, w.z1)};
+    }
+    // The other way (Wine wined3d_device_update_texture): rounded outwards, on block edges.
+    static GpuTextureBox ToLevel(const Res& r, uint32_t level, const GpuTextureBox& b) {
+        const GpuTextureBox lv = LevelBox(r, level);
+        const uint32_t bd = GetFormatInfo(r.format).block_dim;
+        auto lo = [&](uint32_t v, uint32_t n, uint32_t a) { return std::min(v >> level, n - 1u) / a * a; };
+        auto hi = [&](uint32_t v, uint32_t n, uint32_t a) {
+            const uint32_t c = std::max(1u, (v + (1u << level) - 1u) >> level);
+            return std::min((c + a - 1u) / a * a, n);
+        };
+        return {lo(b.x0, lv.x1, bd), lo(b.y0, lv.y1, bd), lo(b.z0, lv.z1, 1u), hi(b.x1, lv.x1, bd), hi(b.y1, lv.y1, bd), hi(b.z1, lv.z1, 1u)};
+    }
+    // The GPU copy or the UpdateTexture destination has the whole region now.
+    static void ClearTexDirty(Res& r) {
+        for (auto& l : r.tex_boxes) l.clear();
+        std::fill(r.tex_written.begin(), r.tex_written.end(), uint8_t{0});
+        r.tex_gen = r.gen;
+    }
+    // LockRect / LockBox: `box` in texels of the level, null = all of it.
+    void NoteTexLock(Res& r, uint32_t sub, const GpuTextureBox* box, uint32_t flags) {
+        if (!IsTexture(r)) return;
+        if (sub >= r.tex_locks.size()) r.tex_locks.resize(sub + 1u);
+        Res::TexLock& k = r.tex_locks[sub];
+        const GpuTextureBox whole = LevelBox(r, r.levels ? sub % r.levels : 0u);
+        const bool first = k.box.Empty();
+        // A rectangle outside the level locks, as in D3D9, and counts as all of it.
+        k.box.Add(box && !box->Empty() && whole.Covers(*box) ? *box : whole);
+        const bool ro = (flags & kLockReadOnly) != 0, nd = (flags & kLockNoDirtyUpdate) != 0;
+        k.readonly = ro && (first || k.readonly);
+        k.no_dirty = nd && (first || k.no_dirty);
+    }
+    // What an Unlock of a texture level changes for the GPU copy and for UpdateTexture (Wine
+    // d3d9/tests/visual.c add_dirty_rect_test): READONLY and, outside D3DPOOL_DEFAULT,
+    // NO_DIRTY_UPDATE keep the bytes without marking them.
+    void NoteTexUnlock(Res& r, uint32_t sub) {
+        Res::TexLock k;
+        if (sub < r.tex_locks.size()) std::swap(k, r.tex_locks[sub]);
+        const uint32_t level = r.levels ? sub % r.levels : 0u, face = r.levels ? sub / r.levels : 0u;
+        if (k.box.Empty()) k.box = LevelBox(r, level);
+        const bool known = r.tex_gen == r.gen, sysmem = r.pool >= 2u;
+        const bool silent = k.readonly || (k.no_dirty && r.pool != 0u);
+        if (silent && !sysmem) {
+            r.tex_hidden = true;
+            if (!k.readonly) MarkWritten(r, sub); // uploaded when a later dirty region covers it
+            return;
+        }
+        ++r.gen; // a SYSTEMMEM texture drawn directly shows every write
+        if (!known) return;
+        r.tex_gen = r.gen;
+        if (silent) return;
+        AddTexBox(r, face, ToLevel0(r, level, k.box));
+        MarkWritten(r, sub);
+    }
+    // AddDirtyRect / AddDirtyBox: `box` in level 0 texels, null = all. Nothing on D3DPOOL_DEFAULT.
+    uint32_t AddDirty(Res& r, uint32_t face, const GpuTextureBox* box) {
+        const GpuTextureBox whole = LevelBox(r, 0);
+        if (face > (r.kind == Kind::CubeTexture ? 5u : 0u) || (box && (box->Empty() || !whole.Covers(*box)))) return kInvalidCall;
+        if (r.pool == 0u) return kOk;
+        const bool known = r.tex_gen == r.gen;
+        if (r.pool == 1u) ++r.gen;
+        if (!known) return kOk;
+        r.tex_gen = r.gen;
+        AddTexBox(r, face, box ? *box : whole);
+        for (uint32_t l = 0; l < r.levels; ++l) MarkWritten(r, face * r.levels + l);
+        return kOk;
     }
 
     // Unlock: keep the contents on the host and give the staging block back.
@@ -853,7 +1012,8 @@ struct Bridge {
         auto& h = r.host[sub];
         h.resize(bytes);
         exec->ReadGuestBytes(r.mem[sub], h.data(), bytes);
-        ++r.gen;
+        if (IsTexture(r)) NoteTexUnlock(r, sub);
+        else ++r.gen;
         static int trace_unlocks = std::getenv("MACKY_TRACE_UNLOCK") ? std::atoi(std::getenv("MACKY_TRACE_UNLOCK")) : 0;
         if (trace_unlocks > 0 && r.kind == Kind::Texture) {
             --trace_unlocks;
@@ -886,6 +1046,95 @@ Handler Ret(size_t nargs, uint32_t value) {
     return Method(nargs, [value](X86HybridExecutor&, const uint32_t*) { return value; });
 }
 
+// ---- per-method error log and cost counters ---------------------------------------------------
+// One record per COM method ("IDirect3DDevice9::slot85"), shared by every device.
+struct MethodStats {
+    std::string name;
+    uint32_t logged_failures = 0;             // always on: the log limit is per method (N-02)
+    uint64_t calls = 0, ns = 0, failures = 0; // MACKY_D3D9_STATS only
+};
+
+// MACKY_D3D9_STATS=N prints, every N Presents, calls / ms per frame of each method (see
+// docs/medicion.md). Read when the vtables are built: off = the timing wrapper is not installed.
+struct D3d9Stats {
+    uint32_t every = 0; // 0 = off
+    std::map<std::string, std::unique_ptr<MethodStats>> methods;
+    uint64_t frames = 0, window_t0 = 0, draws = 0;
+    uint64_t pv_vertices = 0, buf_lock_bytes = 0, buf_up_count = 0, buf_up_bytes = 0, tex_up_count = 0, tex_up_bytes = 0;
+
+    static uint64_t Now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+    MethodStats* Find(const std::string& name) {
+        std::unique_ptr<MethodStats>& m = methods[name];
+        if (!m) { m = std::make_unique<MethodStats>(); m->name = name; }
+        return m.get();
+    }
+    void Frame(uint64_t frame_draws);
+};
+
+// Namespace scope, not a function static: reading `every` on a hot path is one load (no guard).
+D3d9Stats g_d3d9_stats;
+
+const char* MethodLabel(const std::string& name) { // the rest print their slot
+    static const std::map<std::string, const char*> k = {
+        {"IDirect3DDevice9::slot17", "Present"},           {"IDirect3DDevice9::slot30", "UpdateSurface"},
+        {"IDirect3DDevice9::slot31", "UpdateTexture"},     {"IDirect3DDevice9::slot32", "GetRenderTargetData"},
+        {"IDirect3DDevice9::slot34", "StretchRect"},       {"IDirect3DDevice9::slot37", "SetRenderTarget"},
+        {"IDirect3DDevice9::slot57", "SetRenderState"},    {"IDirect3DDevice9::slot65", "SetTexture"},
+        {"IDirect3DDevice9::slot67", "SetTextureStageState"}, {"IDirect3DDevice9::slot69", "SetSamplerState"},
+        {"IDirect3DDevice9::slot81", "DrawPrimitive"},     {"IDirect3DDevice9::slot82", "DrawIndexedPrimitive"},
+        {"IDirect3DDevice9::slot83", "DrawPrimitiveUP"},   {"IDirect3DDevice9::slot84", "DrawIndexedPrimitiveUP"},
+        {"IDirect3DDevice9::slot85", "ProcessVertices"},   {"IDirect3DDevice9::slot94", "SetVertexShaderConstantF"},
+        {"IDirect3DDevice9::slot109", "SetPixelShaderConstantF"},
+        {"IDirect3DVertexBuffer9::slot11", "Lock"},        {"IDirect3DVertexBuffer9::slot12", "Unlock"},
+        {"IDirect3DIndexBuffer9::slot11", "Lock"},         {"IDirect3DIndexBuffer9::slot12", "Unlock"},
+        {"IDirect3DTexture9::slot19", "LockRect"},         {"IDirect3DTexture9::slot20", "UnlockRect"},
+        {"IDirect3DSurface9::slot13", "LockRect"},         {"IDirect3DSurface9::slot14", "UnlockRect"},
+    };
+    const auto it = k.find(name);
+    return it == k.end() ? "" : it->second;
+}
+
+void D3d9Stats::Frame(uint64_t frame_draws) {
+    const uint64_t now = Now();
+    if (!window_t0) { // first Present: the window starts here (device creation is not a frame)
+        for (auto& [name, m] : methods) m->calls = m->ns = m->failures = 0;
+        pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
+        window_t0 = now;
+        return;
+    }
+    draws += frame_draws; // DeviceState::draws starts again at every Present
+    if (++frames < every) return;
+    const double f = static_cast<double>(frames);
+    std::vector<MethodStats*> top;
+    uint64_t total = 0, total_calls = 0;
+    for (auto& [name, m] : methods) {
+        if (!m->calls) continue;
+        total += m->ns;
+        total_calls += m->calls;
+        top.push_back(m.get());
+    }
+    std::sort(top.begin(), top.end(), [](const MethodStats* a, const MethodStats* b) { return a->ns > b->ns; });
+    auto per = [f](uint64_t v, double unit) { return static_cast<double>(v) / unit / f; };
+    std::fprintf(stderr,
+                 "[x86 D3D9 stats] frames=%llu ms/frame=%.3f bridge_ms/frame=%.3f calls/frame=%.1f draws/frame=%.1f "
+                 "pv_vertices/frame=%.1f buf_lock_kb/frame=%.1f buf_uploads/frame=%.1f buf_upload_kb/frame=%.1f "
+                 "tex_uploads/frame=%.1f tex_upload_kb/frame=%.1f\n",
+                 static_cast<unsigned long long>(frames), per(now - window_t0, 1e6), per(total, 1e6), per(total_calls, 1),
+                 per(draws, 1), per(pv_vertices, 1), per(buf_lock_bytes, 1024), per(buf_up_count, 1), per(buf_up_bytes, 1024),
+                 per(tex_up_count, 1), per(tex_up_bytes, 1024));
+    for (size_t i = 0; i < top.size() && i < 16; ++i) {
+        const MethodStats& m = *top[i];
+        std::fprintf(stderr, "[x86 D3D9 stats]   %-31s %-24s calls/frame=%.1f ms/frame=%.4f us/call=%.3f failures=%llu\n", m.name.c_str(),
+                     MethodLabel(m.name), per(m.calls, 1), per(m.ns, 1e6), static_cast<double>(m.ns) / 1e3 / static_cast<double>(m.calls),
+                     static_cast<unsigned long long>(m.failures));
+    }
+    for (auto& [name, m] : methods) m->calls = m->ns = m->failures = 0;
+    frames = draws = pv_vertices = buf_lock_bytes = buf_up_count = buf_up_bytes = tex_up_count = tex_up_bytes = 0;
+    window_t0 = Now(); // the report itself is not a frame
+}
+
+constexpr uint32_t kLoggedFailuresPerMethod = 40;
+
 uint32_t BuildTable(X86HybridExecutor& exec, const std::string& prefix, std::vector<Handler>& slots) {
     const uint32_t table = exec.GuestAlloc(static_cast<uint32_t>(slots.size() * 4u));
     if (!table) return 0;
@@ -894,15 +1143,28 @@ uint32_t BuildTable(X86HybridExecutor& exec, const std::string& prefix, std::vec
         Handler h = slots[i] ? slots[i] : Handler([](HybridCpuState&, X86HybridExecutor&) { return false; });
         const std::string name = prefix + "::slot" + std::to_string(i);
         // Log the first failing HRESULTs: a failure the game does not expect leaves it half-initialized.
-        Handler logged = [h, name](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
-            static uint32_t logged_failures = 0;
+        // The limit is per method: 38 failures of ProcessVertices used to eat a limit of 40 shared
+        // by the whole of D3D9 and hid whatever failed afterwards.
+        MethodStats* m = g_d3d9_stats.Find(name);
+        Handler logged = [h, m](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
             const bool ok = h(cpu, e);
-            if (ok && (cpu.regs[0] & 0x80000000u) && logged_failures < 40) {
-                ++logged_failures;
-                std::printf("[x86 D3D9 bridge] %s -> hr=0x%08x\n", name.c_str(), cpu.regs[0]);
+            if (ok && (cpu.regs[0] & 0x80000000u) && m->logged_failures < kLoggedFailuresPerMethod) {
+                const bool last = ++m->logged_failures == kLoggedFailuresPerMethod;
+                std::printf("[x86 D3D9 bridge] %s -> hr=0x%08x%s\n", m->name.c_str(), cpu.regs[0],
+                            last ? " (more failures of this method are not logged)" : "");
             }
             return ok;
         };
+        if (g_d3d9_stats.every) {
+            logged = [inner = logged, m](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+                const uint64_t t0 = D3d9Stats::Now();
+                const bool ok = inner(cpu, e);
+                m->ns += D3d9Stats::Now() - t0;
+                ++m->calls;
+                if (ok && (cpu.regs[0] & 0x80000000u)) ++m->failures;
+                return ok;
+            };
+        }
         const uint32_t tramp = exec.RegisterSyntheticTrampoline(name, logged);
         exec.WriteGuestU32(table + static_cast<uint32_t>(i * 4u), tramp);
     }
@@ -1151,7 +1413,7 @@ struct SubRef {
 };
 
 SubRef SurfaceSub(Bridge& b, uint32_t surface);
-std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s);
+std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s, bool write = true);
 void SubCommit(Bridge& b, const SubRef& s);
 void ResolveReadback(Bridge& b, Res& r, uint32_t sub);
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
@@ -1172,14 +1434,20 @@ uint32_t LockRectAt(X86HybridExecutor& e, Bridge& b, Res& r, uint32_t sub, uint3
     const uint32_t mem = b.LockSub(r, sub, flags);
     if (!mem) return kOutOfVideoMemory;
     uint32_t off = 0;
+    GpuTextureBox box;
     if (rect_va) {
         int32_t left = 0, top = 0;
+        int32_t right = 0, bottom = 0;
         e.ReadGuestBytes(rect_va, &left, 4);
         e.ReadGuestBytes(rect_va + 4u, &top, 4);
+        e.ReadGuestBytes(rect_va + 8u, &right, 4);
+        e.ReadGuestBytes(rect_va + 12u, &bottom, 4);
+        box = GpuTextureBox{static_cast<uint32_t>(left), static_cast<uint32_t>(top), 0u, static_cast<uint32_t>(right), static_cast<uint32_t>(bottom), 1u};
         const FormatInfo fi = GetFormatInfo(r.format);
         off = static_cast<uint32_t>(top / static_cast<int32_t>(fi.block_dim)) * l.pitch +
               static_cast<uint32_t>(left / static_cast<int32_t>(fi.block_dim)) * fi.block_bytes;
     }
+    b.NoteTexLock(r, sub, rect_va ? &box : nullptr, flags);
     e.WriteGuestU32(locked_va, l.pitch);
     e.WriteGuestU32(locked_va + 4u, mem + off);
     return kOk;
@@ -1220,15 +1488,18 @@ uint32_t LockBoxAt(X86HybridExecutor& e, Bridge& b, Res& t, uint32_t level, uint
     const uint32_t w = LevelDim(t.width, level), h = LevelDim(t.height, level), d = LevelDim(t.depth, level);
     const SurfaceLayout l = Layout(t.format, w, h);
     uint32_t off = 0;
+    GpuTextureBox box;
     if (box_va) {
         uint32_t bx[6]{};
         if (!e.ReadGuestBytes(box_va, bx, sizeof(bx))) return kInvalidCall;
         if (bx[0] >= bx[2] || bx[2] > w || bx[1] >= bx[3] || bx[3] > h || bx[4] >= bx[5] || bx[5] > d) return kInvalidCall;
         const FormatInfo fi = GetFormatInfo(t.format);
+        box = GpuTextureBox{bx[0], bx[1], bx[4], bx[2], bx[3], bx[5]};
         off = bx[4] * l.bytes + (bx[1] / fi.block_dim) * l.pitch + (bx[0] / fi.block_dim) * fi.block_bytes;
     }
     const uint32_t mem = b.LockSub(t, level, flags);
     if (!mem) return kOutOfVideoMemory;
+    b.NoteTexLock(t, level, box_va ? &box : nullptr, flags);
     e.WriteGuestU32(locked_va, l.pitch);
     e.WriteGuestU32(locked_va + 4u, l.bytes);
     e.WriteGuestU32(locked_va + 8u, mem + off);
@@ -1374,7 +1645,14 @@ void BuildTextureVtable(const std::shared_ptr<Bridge>& b) {
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1]);
         return kOk;
     });
-    s[21] = Ret(2, kOk); // AddDirtyRect(pDirtyRect)
+    s[21] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // AddDirtyRect(pDirtyRect)
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        uint32_t rc[4]{};
+        if (a[1] && !e.ReadGuestBytes(a[1], rc, sizeof(rc))) return kInvalidCall;
+        const GpuTextureBox box{rc[0], rc[1], 0u, rc[2], rc[3], 1u};
+        return b->AddDirty(*r, 0u, a[1] ? &box : nullptr);
+    });
     b->vtables[Kind::Texture] = BuildTable(*b->exec, "IDirect3DTexture9", s);
 }
 
@@ -1405,7 +1683,14 @@ void BuildCubeTextureVtable(const std::shared_ptr<Bridge>& b) {
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1] * r->levels + a[2]);
         return kOk;
     });
-    s[21] = Ret(3, kOk); // AddDirtyRect(FaceType, pDirtyRect)
+    s[21] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // AddDirtyRect(FaceType, pDirtyRect)
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        uint32_t rc[4]{};
+        if (a[2] && !e.ReadGuestBytes(a[2], rc, sizeof(rc))) return kInvalidCall;
+        const GpuTextureBox box{rc[0], rc[1], 0u, rc[2], rc[3], 1u};
+        return b->AddDirty(*r, a[1], a[2] ? &box : nullptr);
+    });
     b->vtables[Kind::CubeTexture] = BuildTable(*b->exec, "IDirect3DCubeTexture9", s);
 }
 
@@ -1437,7 +1722,14 @@ void BuildVolumeTextureVtable(const std::shared_ptr<Bridge>& b) {
         if (Res* r = b->Find(a[0])) b->UnlockSub(*r, a[1]);
         return kOk;
     });
-    s[21] = Ret(2, kOk);
+    s[21] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // AddDirtyBox(pDirtyBox)
+        Res* r = b->Find(a[0]);
+        if (!r) return kInvalidCall;
+        uint32_t bx[6]{};
+        if (a[1] && !e.ReadGuestBytes(a[1], bx, sizeof(bx))) return kInvalidCall;
+        const GpuTextureBox box{bx[0], bx[1], bx[4], bx[2], bx[3], bx[5]};
+        return b->AddDirty(*r, 0u, a[1] ? &box : nullptr);
+    });
     b->vtables[Kind::VolumeTexture] = BuildTable(*b->exec, "IDirect3DVolumeTexture9", s);
 }
 
@@ -1451,6 +1743,7 @@ void BuildBufferVtable(const std::shared_ptr<Bridge>& b, Kind kind) {
         if (!r || !a[3] || a[1] > r->size) return kInvalidCall;
         const uint32_t mem = b->LockBuffer(*r, a[1], a[2], a[4]);
         if (!mem) return kOutOfVideoMemory;
+        if (g_d3d9_stats.every) g_d3d9_stats.buf_lock_bytes += a[2] ? std::min(a[2], r->size - a[1]) : r->size - a[1];
         e.WriteGuestU32(a[3], mem + a[1]);
         return kOk;
     });
@@ -1734,6 +2027,7 @@ void ResizeImplicitChain(Bridge& b, uint32_t count) {
 
 uint32_t PresentFrame(Bridge& b) {
     ++b.dev.frames;
+    if (g_d3d9_stats.every) g_d3d9_stats.Frame(b.dev.draws);
     const auto now = std::chrono::steady_clock::now();
     // GPU -> CPU readback only for a capture (MACKY_DUMP_FRAMES) or the frame callback; the
     // screen itself is fed by PresentToLayer below.
@@ -2226,11 +2520,12 @@ void MarkCpuWrite(Bridge& b, uint32_t surface);
 
 // Host bytes of a subresource, brought up to date with a pending lock and with the software
 // render target (when the surface was rendered to by the capture rasterizer or the GPU).
-std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s) {
+// `write` false: the caller only reads (the GPU copy and the dirty region stay as they are).
+std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s, bool write) {
     if (s.surface) SyncToCpu(b, s.surface);
     ResolveReadback(b, *s.owner, s.sub);
     Res& r = *s.owner;
-    ++r.gen; // callers write through the returned reference
+    if (write) ++r.gen; // callers write through the returned reference
     if (s.sub >= r.host.size()) { r.host.resize(s.sub + 1u); r.mem.resize(std::max<size_t>(r.mem.size(), s.sub + 1u), 0u); }
     auto& h = r.host[s.sub];
     const uint32_t bytes = b.SubresourceBytes(r, s.sub);
@@ -2319,7 +2614,7 @@ bool GpuSurfaceCopy(Bridge& b, const SubRef& src, const int32_t sr[4], const Sub
     } else {
         const uint32_t f = CopyFormat(src);
         if (f != 21u && f != 22u) return false;
-        const std::vector<uint8_t>& bytes = SubHost(b, src);
+        const std::vector<uint8_t>& bytes = SubHost(b, src, false);
         if (bytes.size() < static_cast<size_t>(src.width) * src.height * 4u) return false;
         temp = b.gpu->CreateTexture(src.width, src.height, f == 21u ? GpuTextureFormat::BGRA8 : GpuTextureFormat::BGRX8);
         if (!temp) return false;
@@ -2338,7 +2633,7 @@ void CopyRect(Bridge& b, const SubRef& src, int32_t sx, int32_t sy, const SubRef
     if (!src.owner || !dst.owner || src.format != dst.format) return;
     const FormatInfo fi = GetFormatInfo(src.format);
     const SurfaceLayout ls = Layout(src.format, src.width, src.height), ld = Layout(dst.format, dst.width, dst.height);
-    std::vector<uint8_t> tmp = SubHost(b, src); // copy: src and dst may be the same subresource
+    std::vector<uint8_t> tmp = SubHost(b, src, false); // copy: src and dst may be the same subresource
     std::vector<uint8_t>& out = SubHost(b, dst);
     const int32_t bd = static_cast<int32_t>(fi.block_dim);
     const int32_t rows = (h + bd - 1) / bd, cols = (w + bd - 1) / bd;
@@ -2555,8 +2850,19 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
     }
     bool locked = false;
     for (uint32_t m : tex->mem) locked |= m != 0;
+    // A8 and A4R4G4B4 are native, but Metal has no sRGB A4R4G4B4 and gives those formats another
+    // border colour: a texture sampled with either stays a 32-bit one from then on.
+    const bool small_format = tex->format == 28u || tex->format == 26u;
+    if (small_format && !tex->tex_decode) {
+        for (uint32_t s = 0; s < 16u; ++s) {
+            if (b.dev.textures[s] != tex_obj) continue;
+            const auto& smp = b.dev.sampler[s];
+            if (smp[1] == 4u || smp[2] == 4u || smp[3] == 4u || (tex->format == 26u && smp[11])) tex->tex_decode = true;
+        }
+    }
+    const bool native = small_format && !tex->tex_decode && !(tex->usage & kUsageAutoGenMipmap);
     Bridge::GpuTex& g = b.gpu_textures[tex_obj];
-    if (g.handle && g.gen == tex->gen && !locked) return g.handle;
+    if (g.handle && g.gen == tex->gen && !locked && !(tex->tex_decode && g.fmt != GpuTextureFormat::BGRA8)) return g.handle;
 
     const GpuTextureType type = GpuTypeOf(tex->kind);
     const bool volume = type == GpuTextureType::Volume;
@@ -2570,7 +2876,8 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
     else if (bc && fmt == FourCC('D', 'X', 'T', '1')) gf = GpuTextureFormat::BC1;
     else if (bc && (fmt == FourCC('D', 'X', 'T', '2') || fmt == FourCC('D', 'X', 'T', '3'))) gf = GpuTextureFormat::BC2;
     else if (bc && (fmt == FourCC('D', 'X', 'T', '4') || fmt == FourCC('D', 'X', 'T', '5'))) gf = GpuTextureFormat::BC3;
-    else decode = true; // 16-bit, luminance, A8...: decoded once per change, as the reference rasterizer reads them
+    else if (native) gf = fmt == 28u ? GpuTextureFormat::A8 : GpuTextureFormat::BGRA4;
+    else decode = true; // other 16-bit, luminance, R8G8B8...: decoded once per change, as the reference rasterizer reads them
     const bool autogen = (tex->usage & kUsageAutoGenMipmap) && !volume && gf != GpuTextureFormat::BC1 &&
                          gf != GpuTextureFormat::BC2 && gf != GpuTextureFormat::BC3;
 
@@ -2590,36 +2897,67 @@ uint64_t GpuTextureFor(Bridge& b, uint32_t tex_obj) {
         if (!g.handle) return 0;
         g.w = w; g.h = h; g.depth = depth; g.levels = levels; g.fmt = gf; g.type = type; g.autogen = autogen;
     }
-    std::vector<uint32_t> decoded;
+    // Only the dirty region, in the levels that changed, when the GPU copy is at the state the
+    // region starts from; else everything.
+    const bool partial = !locked && tex->pool < 2u && g.gen != 0u && g.gen == tex->tex_base && tex->tex_gen == tex->gen;
+    static const std::vector<GpuTextureBox> kNone;
+    const FormatInfo fi = GetFormatInfo(fmt);
+    std::vector<uint8_t> packed;
+    std::vector<uint32_t> decoded, px;
     for (uint32_t f = 0; f < faces; ++f) {
         for (uint32_t l = 0; l < levels; ++l) {
-            const std::vector<uint8_t>* data = SubData(b, *tex, f * levels + l, keep);
+            const uint32_t sub = f * levels + l;
+            if (partial && (sub >= tex->tex_written.size() || !tex->tex_written[sub])) continue;
+            const std::vector<uint8_t>* data = SubData(b, *tex, sub, keep);
             if (!data) continue; // never written: left as it was (undefined, as in D3D9)
-            const uint32_t lw = LevelDim(w, l), lh = LevelDim(h, l), ld = volume ? LevelDim(depth, l) : 1u;
-            const SurfaceLayout lay = Layout(fmt, lw, lh);
-            if (data->size() < static_cast<size_t>(lay.bytes) * ld) continue;
-            if (!decode) {
-                b.gpu->UploadTextureLevel(g.handle, l, f, data->data(), lay.pitch, lay.bytes);
+            const GpuTextureBox whole = Bridge::LevelBox(*tex, l);
+            const SurfaceLayout lay = Layout(fmt, whole.x1, whole.y1);
+            if (data->size() < static_cast<size_t>(lay.bytes) * whole.z1) continue;
+            auto upload = [&](const GpuTextureBox& bx) -> bool {
+                const uint32_t bw = bx.x1 - bx.x0, bh = bx.y1 - bx.y0, bd = bx.z1 - bx.z0;
+                if (g_d3d9_stats.every) {
+                    ++g_d3d9_stats.tex_up_count;
+                    g_d3d9_stats.tex_up_bytes += decode ? uint64_t{bw} * bh * bd * 4u : uint64_t{Layout(fmt, bw, bh).bytes} * bd;
+                }
+                const uint8_t* first = data->data() + static_cast<size_t>(bx.z0) * lay.bytes +
+                                       static_cast<size_t>(bx.y0 / fi.block_dim) * lay.pitch + static_cast<size_t>(bx.x0 / fi.block_dim) * fi.block_bytes;
+                if (!decode) {
+                    b.gpu->UploadTextureRegion(g.handle, l, f, bx, first, lay.pitch, lay.bytes);
+                    return true;
+                }
+                const SurfaceLayout bl = Layout(fmt, bw, bh); // the box on its own, tightly packed
+                const size_t slice_px = static_cast<size_t>(bw) * bh;
+                decoded.clear();
+                for (uint32_t z = 0; z < bd; ++z) {
+                    const uint8_t* src = first + static_cast<size_t>(z) * lay.bytes;
+                    if (bl.pitch != lay.pitch) {
+                        packed.resize(bl.bytes);
+                        for (uint32_t y = 0; y < bl.rows; ++y) std::memcpy(packed.data() + size_t{y} * bl.pitch, src + size_t{y} * lay.pitch, bl.pitch);
+                        src = packed.data();
+                    }
+                    if (!softraster::DecodeTexture(softraster::Texture{bw, bh, fmt, src, bl.bytes}, px) || px.size() < slice_px) return false;
+                    if (bd > 1u) decoded.insert(decoded.end(), px.begin(), px.begin() + static_cast<std::ptrdiff_t>(slice_px));
+                }
+                b.gpu->UploadTextureRegion(g.handle, l, f, bx, bd > 1u ? decoded.data() : px.data(), bw * 4u, static_cast<uint32_t>(slice_px * 4u));
+                return true;
+            };
+            // The whole level when that is cheaper, unless it would show bytes the game did not mark.
+            if (!partial || (!tex->tex_hidden && !b.gpu->TextureRegionIsCheap(g.handle))) {
+                if (!upload(whole) && l == 0 && f == 0) return 0;
                 continue;
             }
-            decoded.clear();
-            const size_t slice_px = static_cast<size_t>(lw) * lh;
-            bool ok = true;
-            for (uint32_t z = 0; z < ld && ok; ++z) {
-                std::vector<uint32_t> px;
-                const softraster::Texture st{lw, lh, fmt, data->data() + static_cast<size_t>(z) * lay.bytes, lay.bytes};
-                ok = softraster::DecodeTexture(st, px) && px.size() >= slice_px;
-                if (ok) decoded.insert(decoded.end(), px.begin(), px.begin() + static_cast<std::ptrdiff_t>(slice_px));
-            }
-            if (!ok) {
-                if (l == 0 && f == 0) return 0;
-                continue;
-            }
-            b.gpu->UploadTextureLevel(g.handle, l, f, decoded.data(), lw * 4u, static_cast<uint32_t>(slice_px * 4u));
+            const std::vector<GpuTextureBox>& boxes = f < tex->tex_boxes.size() ? tex->tex_boxes[f] : kNone;
+            for (const GpuTextureBox& bx : boxes) upload(Bridge::ToLevel(*tex, l, bx));
         }
     }
     if (autogen) b.gpu->GenerateMipmaps(g.handle);
     g.gen = tex->gen;
+    if (tex->pool < 2u) {
+        if (!partial) tex->tex_hidden = false;
+        Bridge::ClearTexDirty(*tex);
+        tex->tex_base = tex->gen;
+        if (locked) tex->tex_gen = 0; // staging bytes went up: the next Unlock uploads everything
+    }
     return g.handle;
 }
 
@@ -2661,7 +2999,14 @@ bool GpuBufferFor(Bridge& b, uint32_t obj, std::vector<std::vector<uint8_t>>& ke
         // Only the range locked since the last upload, with the game's DISCARD / NOOVERWRITE
         // hint; a full upload when the GPU copy is older than that run of writes.
         const bool partial = g.gen == r->dirty_base && r->gen == r->dirty_gen && r->dirty_hi > r->dirty_lo && r->dirty_hi <= h.size();
-        if (partial) b.gpu->UpdateBufferRange(g.handle, r->dirty_lo, h.data() + r->dirty_lo, r->dirty_hi - r->dirty_lo, r->dirty_mode);
+        if (g_d3d9_stats.every) {
+            ++g_d3d9_stats.buf_up_count;
+            g_d3d9_stats.buf_up_bytes += partial ? r->dirty_hi - r->dirty_lo : h.size();
+        }
+        // Every byte is new: a rename has nothing to keep, so it need not copy the old storage.
+        using U = MetalBackend::BufferUpdate;
+        const bool whole = partial && r->dirty_mode == U::Preserve && r->dirty_lo == 0 && r->dirty_hi == h.size();
+        if (partial) b.gpu->UpdateBufferRange(g.handle, r->dirty_lo, h.data() + r->dirty_lo, r->dirty_hi - r->dirty_lo, whole ? U::Discard : r->dirty_mode);
         else b.gpu->UpdateBuffer(g.handle, h.data(), h.size());
         g.gen = r->gen;
         r->dirty_lo = r->dirty_hi = 0;
@@ -2959,20 +3304,22 @@ uint32_t PvOutputLayout(Bridge& b, const Res& dst, uint32_t decl_obj, uint32_t d
     } else {
         return PvFail("no output declaration and the destination buffer has no FVF", "dst size " + std::to_string(dst.size));
     }
-    const std::string where = decl ? "output decl: " + ElementList(L.els) : "dst FVF " + std::to_string(dst.fvf) + ": " + ElementList(L.els);
+    auto where = [&] { // only for the failures: this runs on every call
+        return decl ? "output decl: " + ElementList(L.els) : "dst FVF " + std::to_string(dst.fvf) + ": " + ElementList(L.els);
+    };
     if (need_positiont) {
         const VertexElement* p = FindElement(L.els, 9, 0); // POSITIONT
-        if (!p) return PvFail("fixed function: output layout without POSITIONT#0", where);
-        if (p->stream != 0) return PvFail("fixed function: output POSITIONT#0 not in stream 0", where);
-        if (p->type != 3) return PvFail("fixed function: output POSITIONT#0 is not FLOAT4", where);
+        if (!p) return PvFail("fixed function: output layout without POSITIONT#0", where());
+        if (p->stream != 0) return PvFail("fixed function: output POSITIONT#0 not in stream 0", where());
+        if (p->type != 3) return PvFail("fixed function: output POSITIONT#0 is not FLOAT4", where());
         L.pos = *p;
     }
-    if (L.stride == 0) return PvFail("output layout with stride 0", where);
+    if (L.stride == 0) return PvFail("output layout with stride 0", where());
     if (uint64_t{dst_index} + count > dst.size / L.stride)
         return PvFail("destination range past the buffer",
                       "DestIndex " + std::to_string(dst_index) + " + VertexCount " + std::to_string(count) + " vertices x stride " +
                           std::to_string(L.stride) + " = " + std::to_string((uint64_t{dst_index} + count) * L.stride) + " bytes > buffer " +
-                          std::to_string(dst.size) + "; " + where);
+                          std::to_string(dst.size) + "; " + where());
     return kOk;
 }
 
@@ -2984,6 +3331,8 @@ struct PvSource {
 
     bool Bind(Bridge& b, const std::vector<VertexElement>& els) {
         d = &b.dev;
+        keep.clear();
+        std::fill(std::begin(data), std::end(data), nullptr);
         keep.reserve(20); // SubData hands out pointers into `keep`: it must never reallocate
         for (const VertexElement& el : els) {
             if (el.stream >= 16 || data[el.stream]) continue;
@@ -3011,27 +3360,30 @@ struct PvSource {
 
 // What the destination buffer holds at [dst_index, dst_index + count), the starting point of the
 // output (elements nobody writes keep their bytes).
-std::vector<uint8_t> PvStartBytes(Bridge& b, Res& dst, uint32_t dst_index, uint32_t count, uint32_t stride) {
-    std::vector<uint8_t> out(static_cast<size_t>(count) * stride, 0u);
+void PvStartBytes(Bridge& b, Res& dst, uint32_t dst_index, uint32_t count, uint32_t stride, std::vector<uint8_t>& out) {
+    out.resize(static_cast<size_t>(count) * stride);
+    size_t have = 0;
     std::vector<std::vector<uint8_t>> keep;
-    keep.reserve(2);
     if (const std::vector<uint8_t>* cur = SubData(b, dst, 0, keep)) {
         const size_t o = static_cast<size_t>(dst_index) * stride;
-        if (o < cur->size()) std::memcpy(out.data(), cur->data() + o, std::min(out.size(), cur->size() - o));
+        if (o < cur->size()) {
+            have = std::min(out.size(), cur->size() - o);
+            std::memcpy(out.data(), cur->data() + o, have);
+        }
     }
-    return out;
+    if (have < out.size()) std::memset(out.data() + have, 0, out.size() - have);
 }
 
 // Copies the non-position elements of the destination layout from the source vertex (same usage
 // and index), converting FLOAT / D3DCOLOR between types. Colours the source lacks default to
 // opaque white / 0. `tween`: D3DVBF_TWEENING, NORMAL0 is lerped with NORMAL1 like POSITION
 // (the GPU path interpolates position and normal, basic.metal kTween).
-void PvCopyData(const PvLayout& L, const std::vector<VertexElement>& in_els, const PvSource& src, uint32_t sv, uint8_t* ov,
-                bool tween, float tween_factor) {
-    for (const VertexElement& oe : L.els) {
+void PvCopyData(const std::vector<VertexElement>& out_els, uint32_t stride, const std::vector<VertexElement>& in_els, const PvSource& src,
+                uint32_t sv, uint8_t* ov, bool tween, float tween_factor) {
+    for (const VertexElement& oe : out_els) {
         if (oe.usage == 9 || oe.stream != 0) continue;
         uint8_t* op = ov + oe.offset;
-        if (oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
+        if (oe.offset + DeclTypeBytes(oe.type) > stride) continue;
         const VertexElement* ie = FindElement(in_els, oe.usage, oe.index);
         const uint8_t* ip = ie ? src.At(*ie, sv) : nullptr;
         if (tween && oe.usage == 3 && oe.index == 0 && ip && oe.type <= 3) {
@@ -3057,7 +3409,8 @@ void PvCopyData(const PvLayout& L, const std::vector<VertexElement>& in_els, con
 }
 
 // Clip-space position -> POSITIONT (x, y, z, rhw) through the viewport (Wine process_vertices_strided).
-void PvViewport(const DeviceState& d, const float clip[4], float t[4]) {
+// Not inlined: every caller must get the same bits, also for which of two NaNs comes out.
+__attribute__((noinline)) void PvViewport(const DeviceState& d, const float clip[4], float t[4]) {
     const float vx = static_cast<float>(d.viewport[0]), vy = static_cast<float>(d.viewport[1]);
     const float vw = static_cast<float>(d.viewport[2]), vh = static_cast<float>(d.viewport[3]);
     float min_z, max_z;
@@ -3105,6 +3458,134 @@ ir::IrSemantic PvUsageSemantic(uint32_t usage) {
     return usage < 14 ? k[usage] : ir::IrSemantic::Generic;
 }
 
+constexpr const char* kPvBadInput = "vertex shader input in an unsupported declaration type (UDEC3 / DEC3N)";
+constexpr const char* kPvBadOutput = "output element in an unknown declaration type";
+
+bool SameElements(const std::vector<VertexElement>& a, const std::vector<VertexElement>& b) {
+    static_assert(sizeof(VertexElement) == 5 * sizeof(uint32_t), "VertexElement compares as bytes");
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(VertexElement)) == 0);
+}
+
+// Routes, fetches and copies for this pair of layouts (the last 8 pairs of a shader are kept).
+std::shared_ptr<PvPlan> PvPlanFor(Bridge::SwVertexShader& sw, const std::vector<VertexElement>& in_els, const PvLayout& L) {
+    for (const std::shared_ptr<PvPlan>& p : sw.plans)
+        if (p->stride == L.stride && SameElements(p->in_els, in_els) && SameElements(p->out_els, L.els)) return p;
+    auto plan = std::make_shared<PvPlan>();
+    plan->in_els = in_els;
+    plan->out_els = L.els;
+    plan->stride = L.stride;
+    using Kind = PvPlan::Kind;
+    for (const VertexElement& oe : L.els) {
+        if (oe.stream != 0 || oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
+        const bool pos = oe.index == 0 && (oe.usage == 0 || oe.usage == 9);
+        const ir::IrSemantic want = PvUsageSemantic(oe.usage);
+        int reg = -1;
+        for (const ir::IrIoDecl& io : sw.prog.io) {
+            if (io.file != ir::IrRegFile::Output || io.reg >= 16 || !(sw.written & (1u << io.reg))) continue;
+            const bool match = pos ? (io.semantic_index == 0 && (io.semantic == ir::IrSemantic::Position || io.semantic == ir::IrSemantic::PositionT))
+                                   : (io.semantic == want && io.semantic_index == oe.index);
+            if (match) { reg = static_cast<int>(io.reg); break; }
+        }
+        Kind kind = Kind::Plain;
+        if (pos) kind = oe.usage == 9 ? Kind::PositionT : Kind::Position;
+        else if (want == ir::IrSemantic::Color) kind = Kind::Color;
+        else if (want == ir::IrSemantic::Fog) kind = Kind::Fog;
+        else if (want == ir::IrSemantic::PointSize) kind = Kind::PointSize;
+        if (reg < 0 && !pos) {
+            plan->unfed += (plan->unfed.empty() ? "" : "; ") + ElementDescription(oe);
+            plan->copied.push_back(oe); // the others would be copied and then overwritten by their route
+            continue;
+        }
+        plan->routes.push_back({oe, reg, kind});
+    }
+    for (const ShaderInputDecl& in : sw.info.inputs) {
+        if (in.reg >= 16) continue;
+        if (const VertexElement* el = FindElement(in_els, in.usage, in.usage_index)) plan->fetches.push_back({*el, in.reg});
+    }
+    constexpr size_t kMaxPlans = 8;
+    if (sw.plans.size() < kMaxPlans) sw.plans.push_back(plan);
+    else sw.plans[sw.next_plan++ % kMaxPlans] = plan;
+    return plan;
+}
+
+// Shader output -> the float4 the output element stores.
+inline void PvRouteValue(const DeviceState& d, PvPlan::Kind kind, const float o[4], bool clamp_colors, float val[4]) {
+    switch (kind) {
+        case PvPlan::Kind::PositionT: PvViewport(d, o, val); break;
+        case PvPlan::Kind::Color: for (int k = 0; k < 4; ++k) val[k] = clamp_colors ? std::clamp(o[k], 0.0f, 1.0f) : o[k]; break;
+        case PvPlan::Kind::Fog: val[0] = clamp_colors ? std::clamp(o[0], 0.0f, 1.0f) : o[0]; val[1] = val[2] = 0; val[3] = 1; break;
+        case PvPlan::Kind::PointSize: val[0] = o[0]; val[1] = val[2] = 0; val[3] = 1; break;
+        default: std::memcpy(val, o, 16); break;
+    }
+}
+
+// Lanes [0, n) of a shader input from an element whose vertices sit `step` bytes apart.
+void PvLoadLanes(const uint8_t* p, size_t step, uint32_t type, uint32_t n, float* const c[4]) {
+    if (type <= 3) { // FLOAT1..4
+        for (uint32_t k = 0; k < 4; ++k) {
+            const float missing = k == 3 ? 1.0f : 0.0f;
+            if (k <= type) for (uint32_t i = 0; i < n; ++i) std::memcpy(c[k] + i, p + i * step + k * 4u, 4);
+            else for (uint32_t i = 0; i < n; ++i) c[k][i] = missing;
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        float v[4];
+        if (!ReadDeclElement(p + i * step, type, v)) LogOncePv(kPvBadInput);
+        for (uint32_t k = 0; k < 4; ++k) c[k][i] = v[k];
+    }
+}
+
+// ProcessVerticesVs in batches of IrVertexBatch::kWidth, into the output bytes.
+bool PvRunBatches(const DeviceState& d, Bridge::SwVertexShader& sw, const PvPlan& plan, const PvSource& src, const ir::IrInterpState& consts,
+                  uint32_t src_start, uint32_t count, bool no_copy, uint8_t* out) {
+    constexpr uint32_t kW = ir::IrVertexBatch::kWidth;
+    ir::IrVertexBatch& batch = *sw.batch;
+    const bool clamp_colors = sw.prog.model_major < 3;
+    batch.Begin(consts, count);
+    for (uint32_t done = 0; done < count; done += kW) {
+        const uint32_t n = std::min(kW, count - done), sv = src_start + done;
+        for (const PvPlan::Fetch& f : plan.fetches) {
+            float* const c[4] = {batch.In(f.reg, 0), batch.In(f.reg, 1), batch.In(f.reg, 2), batch.In(f.reg, 3)};
+            // A vertex past the end of its stream reads zeros. Offsets only grow with the vertex.
+            const uint8_t* p = src.At(f.el, sv);
+            uint32_t valid = n;
+            while (valid && !src.At(f.el, sv + valid - 1u)) --valid;
+            if (valid < n) {
+                // Two declarations can name one register: keep what the earlier one read there.
+                bool first = true;
+                for (const PvPlan::Fetch& g : plan.fetches) { if (&g == &f) break; first &= g.reg != f.reg; }
+                if (first) for (float* x : c) std::memset(x + valid, 0, (n - valid) * sizeof(float));
+            }
+            if (valid) PvLoadLanes(p, d.streams[f.el.stream][2], f.el.type, valid, c);
+        }
+        std::string err;
+        if (!batch.Run(n, &err)) { PvFail("vertex shader failed on the CPU", err); return false; }
+        uint8_t* ov = out + static_cast<size_t>(done) * plan.stride;
+        if (!no_copy && !plan.copied.empty())
+            for (uint32_t i = 0; i < n; ++i) PvCopyData(plan.copied, plan.stride, plan.in_els, src, sv + i, ov + size_t{i} * plan.stride, false, 0.0f);
+        for (const PvPlan::Route& r : plan.routes) {
+            uint8_t* op = ov + r.el.offset;
+            static const std::array<float, kW> kZeros{};
+            static const std::array<float, kW> kOnes = [] { std::array<float, kW> x; x.fill(1.0f); return x; }();
+            const float* o[4] = {kZeros.data(), kZeros.data(), kZeros.data(), kOnes.data()}; // a position the shader never wrote
+            if (r.reg >= 0) for (uint32_t k = 0; k < 4; ++k) o[k] = batch.Out(static_cast<uint32_t>(r.reg), k);
+            if (r.el.type <= 3 && (r.kind == PvPlan::Kind::Plain || r.kind == PvPlan::Kind::Position)) {
+                for (uint32_t k = 0; k <= r.el.type; ++k)
+                    for (uint32_t i = 0; i < n; ++i) std::memcpy(op + size_t{i} * plan.stride + k * 4u, o[k] + i, 4);
+                continue;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                const float in[4] = {o[0][i], o[1][i], o[2][i], o[3][i]};
+                float val[4];
+                PvRouteValue(d, r.kind, in, clamp_colors, val);
+                if (!WriteDeclElement(op + size_t{i} * plan.stride, r.el.type, val)) LogOncePv(kPvBadOutput);
+            }
+        }
+    }
+    return true;
+}
+
 // ProcessVertices with a vertex shader bound: the shader runs on the CPU (macky::ir interpreter,
 // the same IR the GPU path translates to MSL) over the bound streams. Each element of the output
 // layout (stream 0) takes the shader output of the same semantic and index, as DXVK's
@@ -3138,87 +3619,73 @@ uint32_t ProcessVerticesVs(Bridge& b, const uint32_t* a, Res& dst) {
             err = slot->runner->Unsupported();
         }
         if (!err.empty()) { slot->runner.reset(); slot->error = err; }
-        else slot->written = ir::IrWrittenOutputs(slot->prog);
+        else {
+            slot->written = ir::IrWrittenOutputs(slot->prog);
+            slot->batch = std::make_unique<ir::IrVertexBatch>(*slot->runner);
+            if (!slot->batch->Supported()) {
+                std::fprintf(stderr, "[x86 D3D9] ProcessVertices: vertex shader runs one vertex at a time (%s)\n", slot->batch->Unsupported().c_str());
+                slot->batch.reset();
+            }
+        }
     }
     if (!slot->runner) return PvFail("vertex shader cannot run on the CPU", slot->error);
-    const Bridge::SwVertexShader& sw = *slot;
-    const std::string model = "vs_" + std::to_string(sw.prog.model_major) + "_" + std::to_string(sw.prog.model_minor);
+    Bridge::SwVertexShader& sw = *slot;
     if (sw.prog.model_major >= 3 && !decl_obj) return PvFail("vs_3_0 without an output declaration (pVertexDecl NULL)");
 
-    PvLayout L;
+    // Kept between calls (one guest thread): the layouts and the output bytes.
+    static thread_local PvLayout L;
+    static thread_local std::vector<VertexElement> in_els;
+    static thread_local PvSource src;
+    static thread_local std::vector<uint8_t> out;
+    L.els.clear();
+    L.stride = 0;
     if (PvOutputLayout(b, dst, decl_obj, dst_index, count, L, false) != kOk) return kInvalidCall;
-
-    std::vector<VertexElement> in_els;
     CurrentElements(b, in_els);
-    PvSource src;
     if (!src.Bind(b, in_els)) return kInvalidCall;
 
-    // Output element -> shader output register (-1: the position the shader never wrote, 0 0 0 1).
-    enum class Route_ : uint8_t { Position, PositionT, Color, Fog, PointSize, Plain };
-    struct Route { const VertexElement* el; int reg; Route_ kind; };
-    std::vector<Route> routes;
-    std::string unfed;
-    for (const VertexElement& oe : L.els) {
-        if (oe.stream != 0 || oe.offset + DeclTypeBytes(oe.type) > L.stride) continue;
-        const bool pos = oe.index == 0 && (oe.usage == 0 || oe.usage == 9);
-        const ir::IrSemantic want = PvUsageSemantic(oe.usage);
-        int reg = -1;
-        for (const ir::IrIoDecl& io : sw.prog.io) {
-            if (io.file != ir::IrRegFile::Output || io.reg >= 32 || !(sw.written & (1u << io.reg))) continue;
-            const bool match = pos ? (io.semantic_index == 0 && (io.semantic == ir::IrSemantic::Position || io.semantic == ir::IrSemantic::PositionT))
-                                   : (io.semantic == want && io.semantic_index == oe.index);
-            if (match) { reg = static_cast<int>(io.reg); break; }
-        }
-        Route_ kind = Route_::Plain;
-        if (pos) kind = oe.usage == 9 ? Route_::PositionT : Route_::Position;
-        else if (want == ir::IrSemantic::Color) kind = Route_::Color;
-        else if (want == ir::IrSemantic::Fog) kind = Route_::Fog;
-        else if (want == ir::IrSemantic::PointSize) kind = Route_::PointSize;
-        if (reg < 0 && !pos) { unfed += (unfed.empty() ? "" : "; ") + ElementDescription(oe); continue; }
-        routes.push_back({&oe, reg, kind});
-    }
-    {
+    const std::shared_ptr<PvPlan> plan_ref = PvPlanFor(sw, in_els, L);
+    PvPlan& plan = *plan_ref;
+    const bool no_copy = (flags & kPvDoNotCopyData) != 0;
+    if (bool& said_plan = plan.said[no_copy][decl_obj != 0]; !said_plan) {
+        said_plan = true;
         // Once per shader model and layout: what the next run's log confirms (POSITION as is).
         static std::set<std::string> said;
-        std::string what = model + " -> " + (decl_obj ? "output decl: " : "dst FVF: ") + ElementList(L.els);
-        if (!unfed.empty())
-            what += " | not written by the shader (" + std::string(flags & kPvDoNotCopyData ? "left as is" : "copied from the input") + "): " + unfed;
+        std::string what = "vs_" + std::to_string(sw.prog.model_major) + "_" + std::to_string(sw.prog.model_minor) + " -> " +
+                           (decl_obj ? "output decl: " : "dst FVF: ") + ElementList(L.els);
+        if (!plan.unfed.empty())
+            what += " | not written by the shader (" + std::string(no_copy ? "left as is" : "copied from the input") + "): " + plan.unfed;
         if (said.insert(what).second) std::fprintf(stderr, "[x86 D3D9] ProcessVertices: %s\n", what.c_str());
     }
     const bool clamp_colors = sw.prog.model_major < 3; // oD# / oFog saturate in vs_1_x / vs_2_x
 
-    std::vector<uint8_t> out = PvStartBytes(b, dst, dst_index, count, L.stride);
+    PvStartBytes(b, dst, dst_index, count, L.stride, out);
     ir::IrInterpState st;
     st.const_f = d.vs_f.data();
     st.const_f_count = static_cast<uint32_t>(d.vs_f.size() / 4);
     st.const_i = d.vs_i;
     st.const_b = d.vs_b;
+    if (sw.batch && !g_d3d9_pv_scalar && uint64_t{src_start} + count <= 0x100000000ull) {
+        if (!PvRunBatches(d, sw, plan, src, st, src_start, count, no_copy, out.data())) return kInvalidCall;
+        PvCommit(b, dst, out, dst_index, L.stride);
+        return kOk;
+    }
     for (uint32_t v = 0; v < count; ++v) {
         const uint32_t sv = src_start + v;
         std::memset(st.in, 0, sizeof(st.in));
         std::memset(st.out, 0, sizeof(st.out));
-        for (const ShaderInputDecl& in : sw.info.inputs) {
-            if (in.reg >= 16) continue;
-            const VertexElement* el = FindElement(in_els, in.usage, in.usage_index);
-            const uint8_t* p = el ? src.At(*el, sv) : nullptr;
-            if (p && !ReadDeclElement(p, el->type, st.in[in.reg])) LogOncePv("vertex shader input in an unsupported declaration type (UDEC3 / DEC3N)");
+        for (const PvPlan::Fetch& f : plan.fetches) {
+            const uint8_t* p = src.At(f.el, sv);
+            if (p && !ReadDeclElement(p, f.el.type, st.in[f.reg])) LogOncePv(kPvBadInput);
         }
         std::string err;
         if (!sw.runner->Run(st, &err)) return PvFail("vertex shader failed on the CPU", err);
         uint8_t* ov = out.data() + static_cast<size_t>(v) * L.stride;
-        if (!(flags & kPvDoNotCopyData)) PvCopyData(L, in_els, src, sv, ov, false, 0.0f);
-        for (const Route& r : routes) {
+        if (!no_copy) PvCopyData(plan.copied, L.stride, in_els, src, sv, ov, false, 0.0f);
+        for (const PvPlan::Route& r : plan.routes) {
             static const float kNoPos[4] = {0, 0, 0, 1};
-            const float* o = r.reg >= 0 ? st.out[r.reg] : kNoPos;
             float val[4];
-            switch (r.kind) {
-                case Route_::PositionT: PvViewport(d, o, val); break;
-                case Route_::Color: for (int k = 0; k < 4; ++k) val[k] = clamp_colors ? std::clamp(o[k], 0.0f, 1.0f) : o[k]; break;
-                case Route_::Fog: val[0] = clamp_colors ? std::clamp(o[0], 0.0f, 1.0f) : o[0]; val[1] = val[2] = 0; val[3] = 1; break;
-                case Route_::PointSize: val[0] = o[0]; val[1] = val[2] = 0; val[3] = 1; break;
-                default: std::memcpy(val, o, 16); break;
-            }
-            if (!WriteDeclElement(ov + r.el->offset, r.el->type, val)) LogOncePv("output element in an unknown declaration type");
+            PvRouteValue(d, r.kind, r.reg >= 0 ? st.out[r.reg] : kNoPos, clamp_colors, val);
+            if (!WriteDeclElement(ov + r.el.offset, r.el.type, val)) LogOncePv(kPvBadOutput);
         }
     }
     PvCommit(b, dst, out, dst_index, L.stride);
@@ -3263,7 +3730,8 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
     float vp_mat[16];
     MatMul4(Transform(d, 2).data(), Transform(d, 3).data(), vp_mat); // view * projection
 
-    std::vector<uint8_t> out = PvStartBytes(b, *dst, dst_index, count, L.stride);
+    std::vector<uint8_t> out;
+    PvStartBytes(b, *dst, dst_index, count, L.stride, out);
     for (uint32_t v = 0; v < count; ++v) {
         const uint32_t sv = src_start + v;
         const uint8_t* pp = elem_ptr(*in_pos, sv);
@@ -3306,7 +3774,7 @@ uint32_t ProcessVerticesImpl(Bridge& b, const uint32_t* a) {
         uint8_t* ov = out.data() + static_cast<size_t>(v) * L.stride;
         std::memcpy(ov + L.pos.offset, t, 16);
         if (flags & kPvDoNotCopyData) continue;
-        PvCopyData(L, in_els, src, sv, ov, blend == 255u, tween);
+        PvCopyData(L.els, L.stride, in_els, src, sv, ov, blend == 255u, tween);
     }
     PvCommit(b, *dst, out, dst_index, L.stride);
     return kOk;
@@ -4269,7 +4737,11 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
                                        b->exec->ImportReturnAddress());
         return static_cast<uint32_t>(left & ~0xFFFFFull);
     });
-    s[5] = Ret(1, kOk);                          // EvictManagedResources
+    s[5] = Method(1, [b](X86HybridExecutor&, const uint32_t*) { // EvictManagedResources
+        // The next draw uploads managed textures again: writes made without a dirty region show up.
+        for (auto& [id, r] : b->res) if (r.tex_hidden && r.pool == 1u) ++r.gen;
+        return kOk;
+    });
     s[6] = Method(2, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDirect3D(ppD3D9)
         if (!a[1]) return kInvalidCall;
         e.WriteGuestU32(a[1], b->dev.init.d3d9_self);
@@ -4281,10 +4753,19 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         b->dev.init.write_caps(e, a[1]);
         // MaxVertexShaderConst stays 256 also under SetSoftwareVertexProcessing(TRUE), although
         // native d3d9 / DXVK say 8192 there (d3d9_device.cpp GetDeviceCaps, m_isSWVP) and the
-        // device accepts that many (VsConstFRegs). Announcing 8192 (b054fa8) made Sims2EP9.exe
-        // (0x6b2b21..0x6b2b53, clamp to 1024 at 0x6b0b40) take a path that dropped the
-        // neighbourhood from 820-863M to 120-150M steps/s (47-56 -> 36-41 FPS, dips to 2) and did
-        // not fix the red T-pose portraits (sims2-mac, 2026-12-01). Open: which path, and why.
+        // device accepts that many (VsConstFRegs). Announcing 8192 (4989807) was reverted after a
+        // Sims 2 slowdown in the neighbourhood (820-863M -> 120-150M steps/s, 47-56 -> 36-41 FPS,
+        // dips to 2; sims2-mac, 2026-12-01), but that it was the cause is not proven: what was
+        // measured is build 7c26942 (fast) against one with four more commits, fb712c9, 28bed9a,
+        // a6e5bc5 and 4989807, and which of them did it was not isolated (docs/d3d9-brechas.md,
+        // audit 2026-12-02, case (a)). Diagnosis only: MACKY_D3D9_SWVP_CONSTS=256..8192 is the
+        // value announced while software vertex processing is on.
+        if (b->dev.sw_vp && b->dev.vs_f_max > 256u) {
+            if (const char* v = std::getenv("MACKY_D3D9_SWVP_CONSTS")) {
+                const long n = std::strtol(v, nullptr, 10);
+                if (n >= 256 && n <= static_cast<long>(b->dev.vs_f_max)) e.WriteGuestU32(a[1] + 200u, static_cast<uint32_t>(n));
+            }
+        }
         return kOk;
     });
     s[8] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // GetDisplayMode(iSwapChain, pMode)
@@ -4589,19 +5070,47 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
         // "If the source texture has fewer levels than the destination, the method fails."
         if (skip >= sl || LevelDim(src->width, skip) != dst->width || LevelDim(src->height, skip) != dst->height || sl - skip < dl)
             return kInvalidCall;
+        // Copies the source's dirty region and clears it (Wine d3d9/tests/visual.c
+        // add_dirty_rect_test): with nothing dirty nothing is copied. The region belongs to level
+        // 0; the other levels copy it scaled.
+        if (src->readback) ResolveReadback(*b, *src, src->readback_sub);
+        const bool all = src->tex_gen != src->gen;
+        const std::vector<GpuTextureBox> everything{Bridge::LevelBox(*src, 0)};
         for (uint32_t f = 0; f < faces; ++f) {
+            const std::vector<GpuTextureBox> boxes = all ? everything : f < src->tex_boxes.size() ? src->tex_boxes[f] : std::vector<GpuTextureBox>{};
             for (uint32_t l = 0; l < dl && skip + l < sl; ++l) {
                 SubRef s1{src, f * sl + skip + l, LevelDim(src->width, skip + l), LevelDim(src->height, skip + l), src->format, 0};
                 SubRef d1{dst, f * dl + l, LevelDim(dst->width, l), LevelDim(dst->height, l), dst->format, 0};
                 if (dst->kind == Kind::Texture && l < dst->children.size()) d1.surface = dst->children[l];
-                // A render-target level the GPU draws: copied on the GPU, in order with the draws.
-                const int32_t whole[4] = {0, 0, static_cast<int32_t>(d1.width), static_cast<int32_t>(d1.height)};
-                if (GpuSurfaceCopy(*b, s1, whole, d1, whole, 0u)) { ++dst->dbg_updates; continue; }
-                const std::vector<uint8_t>& sh = SubHost(*b, s1);
-                std::vector<uint8_t>& dh = SubHost(*b, d1);
-                if (sh.size() == dh.size()) { dh = sh; SubCommit(*b, d1); ++dst->dbg_updates; }
+                const GpuTextureBox level = Bridge::LevelBox(*dst, l);
+                for (const GpuTextureBox& b0 : boxes) {
+                    const GpuTextureBox bx = Bridge::ToLevel(*src, skip + l, b0);
+                    if (!level.Covers(bx)) continue;
+                    // A render-target level the GPU draws: copied on the GPU, in order with the draws.
+                    const int32_t rc[4] = {static_cast<int32_t>(bx.x0), static_cast<int32_t>(bx.y0), static_cast<int32_t>(bx.x1), static_cast<int32_t>(bx.y1)};
+                    if (GpuSurfaceCopy(*b, s1, rc, d1, rc, 0u)) { ++dst->dbg_updates; continue; }
+                    const std::vector<uint8_t>& sh = SubHost(*b, s1, false);
+                    const bool known = dst->tex_gen == dst->gen && !(dst->usage & kUsageRenderTarget);
+                    std::vector<uint8_t>& dh = SubHost(*b, d1);
+                    if (sh.size() != dh.size()) continue;
+                    const SurfaceLayout lay = Layout(src->format, level.x1, level.y1), row = Layout(src->format, bx.x1 - bx.x0, bx.y1 - bx.y0);
+                    const FormatInfo fi = GetFormatInfo(src->format);
+                    for (uint32_t z = bx.z0; z < bx.z1; ++z) {
+                        const size_t off = size_t{z} * lay.bytes + size_t{bx.y0 / fi.block_dim} * lay.pitch + size_t{bx.x0 / fi.block_dim} * fi.block_bytes;
+                        for (uint32_t y = 0; y < row.rows; ++y)
+                            std::memcpy(dh.data() + off + size_t{y} * lay.pitch, sh.data() + off + size_t{y} * lay.pitch, row.pitch);
+                    }
+                    SubCommit(*b, d1);
+                    if (known) { // the GPU copy of the destination takes only this
+                        Bridge::AddTexBox(*dst, f, Bridge::ToLevel0(*dst, l, bx));
+                        Bridge::MarkWritten(*dst, d1.sub);
+                        dst->tex_gen = dst->gen;
+                    }
+                    ++dst->dbg_updates;
+                }
             }
         }
+        Bridge::ClearTexDirty(*src);
         return kOk;
     });
     s[32] = Method(3, [b](X86HybridExecutor&, const uint32_t* a) { // GetRenderTargetData(rt, dst)
@@ -5114,7 +5623,10 @@ void BuildDeviceVtable(const std::shared_ptr<Bridge>& b) {
     s[82] = Method(7, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIP", a, 7); return DeviceDraw(*b, 1, a); });
     s[83] = Method(5, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DPUP", a, 5); return DeviceDraw(*b, 2, a); });
     s[84] = Method(9, [b, trace_draw](X86HybridExecutor&, const uint32_t* a) { ++b->dev.draws; trace_draw("DIPUP", a, 9); return DeviceDraw(*b, 3, a); });
-    s[85] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) { return ProcessVerticesImpl(*b, a); }); // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
+    s[85] = Method(7, [b](X86HybridExecutor&, const uint32_t* a) {
+        if (g_d3d9_stats.every) g_d3d9_stats.pv_vertices += a[3];
+        return ProcessVerticesImpl(*b, a);
+    }); // ProcessVertices(SrcStart, DestIndex, VertexCount, pDestBuffer, pDecl, Flags)
     s[86] = Method(3, [b](X86HybridExecutor& e, const uint32_t* a) { // CreateVertexDeclaration(pElements, pp)
         if (!a[1] || !a[2]) return kInvalidCall;
         Res r;
@@ -5331,6 +5843,8 @@ uint32_t CreateGuestD3d9Device(X86HybridExecutor& exec, const GuestD3d9DeviceIni
     auto b = std::make_shared<Bridge>();
     b->exec = &exec;
     b->dev.init = init;
+    // Before the vtables: BuildTable installs the timing wrapper only when this is on.
+    if (const char* st = std::getenv("MACKY_D3D9_STATS")) g_d3d9_stats.every = static_cast<uint32_t>(std::max(0, std::atoi(st)));
 
     BuildSurfaceVtable(b);
     BuildVolumeVtable(b);

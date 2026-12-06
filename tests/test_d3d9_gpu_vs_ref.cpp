@@ -790,12 +790,16 @@ void TestTextureFormats(macky::MetalBackend& gpu4, const std::string& metallib) 
     unsetenv("MACKY_GPU_LEGACY");
     const uint32_t bgra[4] = {0x80FF4020u, 0x80FF4020u, 0x80FF4020u, 0x80FF4020u};
     // BC1 block: both colours 0xF800 (pure red), all indices 0; BC2 adds 4-bit alpha 0x8; BC3 alpha 0x80 endpoints.
+    const uint8_t a8[4] = {0x80, 0x80, 0x80, 0x80};
+    const uint16_t bgra4[4] = {0x8F40, 0x8F40, 0x8F40, 0x8F40};
     const uint8_t bc1[8] = {0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
     uint8_t bc2[16] = {0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
     uint8_t bc3[16] = {0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x00, 0xF8, 0x00, 0xF8, 0, 0, 0, 0};
     struct Case { const char* name; macky::GpuTextureFormat f; const void* d; uint32_t pitch, w, h; uint32_t want; } cases[] = {
         {"BGRA8", macky::GpuTextureFormat::BGRA8, bgra, 8, 2, 2, 0x80FF4020u},
         {"BGRX8", macky::GpuTextureFormat::BGRX8, bgra, 8, 2, 2, 0xFFFF4020u},
+        {"A8", macky::GpuTextureFormat::A8, a8, 2, 2, 2, 0x80000000u},
+        {"BGRA4", macky::GpuTextureFormat::BGRA4, bgra4, 4, 2, 2, 0x88FF4400u},
         {"BC1", macky::GpuTextureFormat::BC1, bc1, 8, 4, 4, 0xFFFF0000u},
         {"BC2", macky::GpuTextureFormat::BC2, bc2, 16, 4, 4, 0x88FF0000u},
         {"BC3", macky::GpuTextureFormat::BC3, bc3, 16, 4, 4, 0x80FF0000u},

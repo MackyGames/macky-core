@@ -120,7 +120,7 @@ else
 fi
 
 # 1) construir lo que hace falta (macky_pso_seed, macky_semilla, tests) en el worktree
-cmake -S "$WT_GAME" -B "$WT_GAME/build" -G Ninja >/dev/null
+cmake -S "$WT_GAME" -B "$WT_GAME/build" -G Ninja -DMACKY_BUILD_TOOLS=ON -DMACKY_BUILD_TESTS=ON >/dev/null
 cmake --build "$WT_GAME/build" -j 8
 SEED_TOOL="$WT_GAME/build/macky_core/macky_pso_seed"
 

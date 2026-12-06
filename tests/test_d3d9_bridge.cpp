@@ -40,6 +40,8 @@
 #include <objc/runtime.h>
 #include <unistd.h>
 
+namespace macky { extern bool g_d3d9_pv_scalar; } // x86_d3d9_bridge.cpp: ProcessVertices one vertex at a time
+
 namespace {
 
 constexpr uint32_t kOk = 0u;
@@ -495,6 +497,8 @@ void BuildCapsScript(Script& s, Env& env) {
     ExpectFormat(s, env, kUsageRt, kRtypeSurface, 114u, kOk);   // R32F
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, 35u, kOk);    // A2R10G10B10
     ExpectFormat(s, env, kUsageRt | 0x80000u, kRtypeTexture, 114u, kNotAvailable); // R32F + QUERY_POSTPIXELSHADER_BLENDING
+    ExpectFormat(s, env, kUsageRt, kRtypeTexture, 114u, kOk);                      // R32F: Sims2EP9 0xf48a23 (class 8)
+    ExpectFormat(s, env, kUsageRt | 0x20000u, kRtypeTexture, 114u, kNotAvailable); // R32F + QUERY_FILTER: 0xecf730 (N-07)
     ExpectFormat(s, env, kUsageRt, kRtypeTexture, 116u, kNotAvailable);            // A32B32G32R32F: not yet
     // Not on the GPU yet: depth textures, cube / volume render targets, autogen on volumes,
     // vertex texture fetch.
@@ -912,6 +916,105 @@ void LockDiscardFrame(Script& s, Env& env, Lot4& lot) {
         std::cout << "[test_d3d9_bridge] lock_discard_nooverwrite: DISCARD / NOOVERWRITE in one frame keep every recorded draw on Metal OK.\n";
     });
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+}
+
+// lock_managed (N-04, N-05): MANAGED buffers (pool 1, SOFTWAREPROCESSING, as Sims 2 creates them)
+// keep their contents through DISCARD, and a Lock never shows bytes of another resource or bytes
+// the game wrote where it must not, although the staging block is kept between locks.
+void LockManagedFrame(Script& s, Env& env, Lot4& lot) {
+    struct Ids { uint32_t a = 0, b = 0; };
+    auto ids = std::make_shared<Ids>();
+    for (uint32_t* dst : {&ids->a, &ids->b}) {
+        s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{240u, 0x10u, 0x44u, 1u, env.out, 0u}; });
+        s.Host([&env, ids, dst] { *dst = env.U32(env.out); assert(*dst); });
+    }
+    auto fill = [&env](uint32_t p, uint32_t n, uint8_t v) {
+        const std::vector<uint8_t> d(n, v);
+        env.e.WriteGuestBytes(p, d.data(), d.size());
+    };
+    // Lock(off, size, flags): the n bytes there are all `want`.
+    auto expect = [&s, &env, ids](uint32_t off, uint32_t n, uint32_t flags, std::function<uint8_t(uint32_t)> want, const char* what) {
+        s.ComOk(ids->a, kBufLock, [&env, off, n, flags] { return std::vector<uint32_t>{off, n, env.out, flags}; });
+        s.Host([&env, off, n, want, what] {
+            std::vector<uint8_t> d(n);
+            env.e.ReadGuestBytes(env.U32(env.out), d.data(), n);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (d[i] != want(off + i)) std::cerr << "[test_d3d9_bridge] lock_managed " << what << ": byte " << off + i << " = " << int(d[i]) << "\n";
+                assert(d[i] == want(off + i));
+            }
+        });
+        s.ComOk(ids->a, kBufUnlock, {});
+    };
+    auto all = [](uint8_t v) { return [v](uint32_t) { return v; }; };
+
+    LockWrite(s, env, ids->b, 0, 0, 0, [fill](uint32_t p) { fill(p, 240u, 0xEE); }); // junk in the free block
+    expect(0, 240, kLockDiscard, all(0), "DISCARD of a buffer never written");
+    LockWrite(s, env, ids->a, 0, 0, 0, [fill](uint32_t p) { fill(p, 240u, 0x11); });
+    LockWrite(s, env, ids->b, 0, 0, 0, [fill](uint32_t p) { fill(p, 240u, 0xEE); });
+    expect(0, 240, kLockDiscard, all(0x11), "DISCARD keeps the contents");
+    expect(80, 80, kLockDiscard, all(0x11), "partial DISCARD keeps the contents");
+    // Written through a partial lock: the rest of the buffer stays.
+    LockWrite(s, env, ids->a, 80, 80, kLockDiscard, [fill](uint32_t p) { fill(p, 40u, 0x22); });
+    auto two = [](uint32_t i) { return static_cast<uint8_t>(i >= 80u && i < 120u ? 0x22 : 0x11); };
+    expect(0, 240, 0, two, "after a partial DISCARD write");
+    LockWrite(s, env, ids->a, 120, 20, kLockNoOverwrite, [fill](uint32_t p) { fill(p, 20u, 0x33); });
+    auto three = [two](uint32_t i) { return i >= 120u && i < 140u ? uint8_t{0x33} : two(i); };
+    expect(0, 240, kLockNoOverwrite | kLockDiscard, three, "NOOVERWRITE append (DISCARD with it is ignored)");
+    // READONLY scribbles and writes outside the range never reach the buffer, now or later.
+    LockWrite(s, env, ids->a, 0, 0, kLockReadOnly, [fill](uint32_t p) { fill(p, 240u, 0x99); });
+    expect(0, 240, 0, three, "after a READONLY scribble");
+    LockWrite(s, env, ids->a, 120, 20, 0, [fill](uint32_t p) { fill(p - 120u, 120u, 0x88); fill(p + 20u, 100u, 0x88); });
+    expect(60, 30, 0, three, "after writes outside the range");
+    expect(0, 240, kLockReadOnly, three, "after writes outside the range, READONLY");
+    // Nested locks: the gap between both ranges is the buffer's, and READONLY + plain writes back.
+    s.ComOk(ids->a, kBufLock, [&env] { return std::vector<uint32_t>{0u, 20u, env.out, kLockReadOnly}; });
+    s.ComOk(ids->a, kBufLock, [&env] { return std::vector<uint32_t>{200u, 20u, env.out, 0u}; });
+    s.Host([&env, fill] { fill(env.U32(env.out), 20u, 0x44); });
+    s.ComOk(ids->a, kBufUnlock, {});
+    auto four = [three](uint32_t i) { return i >= 200u && i < 220u ? uint8_t{0x44} : three(i); };
+    expect(0, 240, 0, four, "after nested locks");
+    // A released buffer gives its block back; the next one of that size does not see its bytes.
+    s.Com(ids->a, 2u, {});
+    s.ComOk(env.dev_gpu, kCreateVertexBuffer, [&env] { return std::vector<uint32_t>{240u, 0x10u, 0x44u, 1u, env.out, 0u}; });
+    s.Host([&env, ids] { ids->a = env.U32(env.out); assert(ids->a); });
+    expect(0, 240, 0, all(0), "new buffer in a reused block");
+
+    // On Metal: three quads, then whole-buffer rewrites and a partial DISCARD, each with draws
+    // recorded before it. Every draw keeps its vertices; untouched quads stay.
+    auto quads = [&env](float y, uint32_t rgb) {
+        return [&env, y, rgb](uint32_t p) {
+            TVtx v[12];
+            for (int q = 0; q < 3; ++q) QuadVerts(&v[q * 4], 10.0f + 40.0f * q, y, rgb);
+            env.e.WriteGuestBytes(p, v, sizeof(v));
+        };
+    };
+    s.ComOk(env.dev_gpu, kSetStreamSource, [ids] { return std::vector<uint32_t>{0u, ids->a, 0u, 20u}; });
+    s.ComOk(env.dev_gpu, kBeginScene, {});
+    s.ComOk(env.dev_gpu, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    auto draw3 = [&s, &env] {
+        for (uint32_t q = 0; q < 3; ++q) s.ComOk(env.dev_gpu, kDrawPrimitive, [q] { return std::vector<uint32_t>{5u, q * 4u, 2u}; });
+    };
+    LockWrite(s, env, ids->a, 0, 0, 0, quads(10.0f, kRed));
+    draw3();
+    LockWrite(s, env, ids->a, 0, 0, 0, quads(60.0f, kGreen));
+    draw3();
+    LockWrite(s, env, ids->a, 80, 80, kLockDiscard, [&env](uint32_t p) {
+        TVtx v[4];
+        QuadVerts(v, 50.0f, 110.0f, kBlue);
+        env.e.WriteGuestBytes(p, v, sizeof(v));
+    });
+    draw3();
+    s.ComOk(env.dev_gpu, kEndScene, {});
+    ReadBack(s, env, lot);
+    s.Host([&lot] {
+        for (uint32_t x : {25u, 65u, 105u}) {
+            ExpectPx(lot, "lock_managed first draws", x, 25, kRed);
+            ExpectPx(lot, "lock_managed whole rewrite", x, 75, kGreen);
+        }
+        ExpectPx(lot, "lock_managed partial DISCARD", 65, 125, kBlue);
+        ExpectPx(lot, "lock_managed outside the DISCARD", 25, 125, 0u);
+        std::cout << "[test_d3d9_bridge] lock_managed: MANAGED DISCARD keeps contents, no stale staging bytes OK.\n";
+    });
 }
 
 // ---- Lote 5A through the guest vtables on Metal: fixed-function lighting (SetMaterial,
@@ -1569,6 +1672,7 @@ void BuildStencilScript(Script& s, Env& env, bool gpu, StderrCapture& cap, std::
     Lot4Setup(s, env, lot);
     LockRangeFrame(s, env, lot);
     LockDiscardFrame(s, env, lot);
+    LockManagedFrame(s, env, lot);
     LightPointFrame(s, env, lot);
     P1Frame(s, env, lot);
     Lote12Frame(s, env, lot);
@@ -2698,6 +2802,65 @@ void TestBackendMrtAndFloatTargets(macky::MetalBackend& gpu) {
     gpu.DestroyRenderTarget(rt1);
     gpu.DestroyRenderTarget(rt0);
     std::cout << "[test_d3d9_bridge] mrt_float: oC0/oC1 to two targets, RGBA16F unclamped (2.5), A2R10G10B10, R16F sampling on Metal OK.\n";
+}
+
+// N-07: what Metal does with R32F, the evidence for CheckDeviceFormat(R32F + QUERY_FILTER /
+// QUERY_POSTPIXELSHADER_BLENDING). The GPU does both on Apple Silicon; the answer stays NOTAVAILABLE
+// because Sims2EP9 0xecfa30 switches R32F samplers to POINT on that "no" (docs/d3d9-brechas.md N-07).
+void TestBackendR32fFilterAndBlend(macky::MetalBackend& gpu) {
+    constexpr uint32_t W = 8, H = 8;
+    const uint64_t rt32 = gpu.CreateRenderTarget(2, 1, macky::GpuTextureFormat::R32F);
+    const uint64_t out = gpu.CreateRenderTarget(W, H);
+    assert(rt32 && out);
+    const auto read32 = [&](float (&v)[2]) { const bool ok = gpu.ReadRenderTargetRaw(rt32, v, sizeof(v)); assert(ok); };
+    const auto no_depth = [](macky::GpuDrawDesc& d) { d.depth_test = d.depth_write = false; };
+
+    // Blending ONE + ONE: 64/255 drawn twice gives 128/255.
+    gpu.ClearRenderTarget(rt32, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    for (int i = 0; i < 2; ++i) {
+        const bool ok = DrawQuad(gpu, rt32, 0, 0, 0, 2, 1, 0.5f, 0xFF400000u, [&](macky::GpuDrawDesc& d) {
+            no_depth(d);
+            d.blend = true; d.src_blend = 2; d.dst_blend = 2;
+        });
+        assert(ok);
+    }
+    float v[2] = {};
+    read32(v);
+    assert(std::abs(v[0] - 128.0f / 255.0f) < 1e-3f && std::abs(v[1] - 128.0f / 255.0f) < 1e-3f);
+
+    // Filtering: texels 0 and 1, sampled half way between their centres: LINEAR 0.5, POINT 0 or 1.
+    gpu.ClearRenderTarget(rt32, 1, 0xFF000000u, 1.0f, nullptr, 0);
+    bool ok = DrawQuad(gpu, rt32, 0, 1, 0, 2, 1, 0.5f, 0xFFFF0000u, no_depth);
+    assert(ok);
+    read32(v);
+    assert(v[0] == 0.0f && v[1] == 1.0f);
+    const auto sample = [&](uint32_t filter) {
+        struct TVtx { float x, y, z, w; uint32_t c; float u, v; };
+        const float fw = float(W), fh = float(H);
+        const TVtx q[6] = {{0, 0, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}, {fw, 0, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f},
+                           {0, fh, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}, {fw, 0, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f},
+                           {fw, fh, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}, {0, fh, 0.5f, 1, 0xFFFFFFFFu, 0.5f, 0.5f}};
+        const bool drawn = DrawQuad(gpu, out, 0, 0, 0, fw, fh, 0.5f, 0xFFFFFFFFu, [&](macky::GpuDrawDesc& d) {
+            no_depth(d);
+            d.streams[0].data = q; d.streams[0].size = sizeof(q); d.streams[0].stride = sizeof(TVtx);
+            d.attrs[macky::kGpuAttrTex0] = {macky::GpuVertexFormat::Float2, 0, 20};
+            d.stages[0].color_op = 2; d.stages[0].color_arg1 = 2;
+            d.stages[0].texture = rt32;
+            d.stages[0].mag_filter = d.stages[0].min_filter = filter;
+        });
+        assert(drawn);
+        std::vector<uint32_t> px(W * H);
+        const bool read = gpu.ReadRenderTarget(out, px.data(), nullptr);
+        assert(read);
+        return (px[4 * W + 4] >> 16) & 0xFFu;
+    };
+    const uint32_t linear = sample(2), point = sample(1);
+    if (linear < 127 || linear > 128) std::cerr << "[test_d3d9_bridge] R32F linear red " << linear << "\n";
+    assert(linear >= 127 && linear <= 128);
+    assert(point == 0 || point == 255);
+    gpu.DestroyRenderTarget(out);
+    gpu.DestroyRenderTarget(rt32);
+    std::cout << "[test_d3d9_bridge] r32f: additive blending and linear filtering on Metal OK (not announced, N-07).\n";
 }
 
 void TestBackendFog(macky::MetalBackend& gpu) {
@@ -4477,6 +4640,21 @@ void Script_(Script& s, Env& env, bool gpu_ok) {
         CheckSkinned(o, "ProcessVertices + vs_2_0 skinning");
     });
     s.ComOk(st->dst, kBufUnlock, {});
+    // Locked for writing until its staging block is kept (N-05), then written by ProcessVertices:
+    // a Lock shows the new vertices, not the kept block.
+    for (int i = 0; i < 4; ++i)
+        LockWrite(s, env, st->dst, 0, 0, 0, [&env](uint32_t p) {
+            const std::vector<uint8_t> junk(3u * 28u, 0xEE);
+            env.e.WriteGuestBytes(p, junk.data(), junk.size());
+        });
+    s.ComOk(env.dev, kDevProcessVertices, [st] { return std::vector<uint32_t>{0u, 0u, 3u, st->dst, 0u, 0u}; });
+    s.ComOk(st->dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, 0u}; });
+    s.Host([&env] {
+        DstV o[3];
+        env.e.ReadGuestBytes(env.U32(env.out), o, sizeof(o));
+        CheckSkinned(o, "ProcessVertices into a kept staging block");
+    });
+    s.ComOk(st->dst, kBufUnlock, {});
     // DestIndex / count / SrcStartIndex are honoured: vertex 1 of the source into slot 2.
     s.ComOk(env.dev, kDevProcessVertices, [st] { return std::vector<uint32_t>{1u, 2u, 1u, st->dst, 0u, 0u}; });
     s.ComOk(st->dst, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
@@ -4640,11 +4818,22 @@ void SwvpScript(Script& s, Env& env) {
         const float v[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         env.e.WriteGuestBytes(vecs, v, sizeof(v));
     });
-    // (a) caps say 256 in both modes: announcing 8192 under software vertex processing (as native
-    // d3d9 does) slowed Sims 2 down ~6x in the neighbourhood (see GetDeviceCaps in the bridge).
+    // (a) caps say 256 in both modes. 8192 under software vertex processing (as native d3d9 does)
+    // was announced by 4989807 and reverted after a Sims 2 slowdown. The cause is not proven: the
+    // measurement compared build 7c26942 (fast) with one that had four more commits (fb712c9,
+    // 28bed9a, a6e5bc5, 4989807) and did not isolate which one did it.
+    // MACKY_D3D9_SWVP_CONSTS changes the announced value, for diagnosis only (N-11).
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
-    caps_vs_const(env.dev, 256u, "software vertex processing (kept at 256 on purpose)");
+    s.Host([] { unsetenv("MACKY_D3D9_SWVP_CONSTS"); });
+    caps_vs_const(env.dev, 256u, "software vertex processing (256 without the switch)");
+    for (const auto& [text, want] : {std::pair<const char*, uint32_t>{"8192", 8192u}, {"1024", 1024u}, {"8193", 256u}, {"12", 256u}, {"x", 256u}}) {
+        s.Host([text = text] { setenv("MACKY_D3D9_SWVP_CONSTS", text, 1); });
+        caps_vs_const(env.dev, want, "MACKY_D3D9_SWVP_CONSTS");
+    }
+    s.Host([] { setenv("MACKY_D3D9_SWVP_CONSTS", "8192", 1); });
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{0u}; });
+    caps_vs_const(env.dev, 256u, "MACKY_D3D9_SWVP_CONSTS under hardware vertex processing");
+    s.Host([] { unsetenv("MACKY_D3D9_SWVP_CONSTS"); });
     caps_vs_const(env.dev, 256u, "hardware vertex processing on a software-capable device");
     s.ComOk(env.dev, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
 
@@ -4690,11 +4879,38 @@ void SwvpScript(Script& s, Env& env) {
     s.Host([&env] { hw = env.U32(env.out); assert(hw); });
     caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device");
     s.ComOk(hw, kDevSetSoftwareVp, [] { return std::vector<uint32_t>{1u}; });
+    s.Host([] { setenv("MACKY_D3D9_SWVP_CONSTS", "8192", 1); });
     caps_vs_const(hw, 256u, "HARDWARE_VERTEXPROCESSING device with the switch on");
+    s.Host([] { unsetenv("MACKY_D3D9_SWVP_CONSTS"); });
     s.ComOk(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{255u, vecs, 1u}; });
     s.Com(hw, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{256u, vecs, 1u}; },
           [](uint32_t hr) { assert(hr == kInvalidCall); });
     s.Host([] { std::cout << "[test_d3d9_bridge] software vertex processing: 8192 VS float constants (caps per mode, state block, ProcessVertices palette at c600), 256 on a HW device OK.\n"; });
+}
+
+// ---- N-02: the failing-HRESULT log has a limit per method. 45 failures of one method log at most
+// 40 lines, and a different method that fails afterwards is still logged.
+void FailureLogScript(Script& s, Env& env) {
+    constexpr uint32_t kDevGetSwapChain = 14;
+    static StderrCapture cap;
+    s.Host([] { cap.Begin(); });
+    for (int i = 0; i < 45; ++i)
+        s.Com(env.dev, kDevGetSwapChain, [&env] { return std::vector<uint32_t>{99u, env.out}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Com(env.dev, kSetVertexShaderConstantF, [] { return std::vector<uint32_t>{8192u, 0u, 1u}; }, [](uint32_t hr) { assert(hr == kInvalidCall); });
+    s.Host([] {
+        const std::string log = cap.End();
+        auto count = [&log](const std::string& what) {
+            size_t n = 0;
+            for (size_t p = log.find(what); p != std::string::npos; p = log.find(what, p + 1)) ++n;
+            return n;
+        };
+        const size_t first = count("IDirect3DDevice9::slot14 -> hr="), closing = count("slot14 -> hr=0x8876086c (more failures of this method");
+        const size_t other = count("IDirect3DDevice9::slot94 -> hr=");
+        if (first > 40 || first < 30 || closing != 1 || other != 1)
+            std::cerr << "[test_d3d9_bridge] failure log: slot14 " << first << " lines (" << closing << " closing), slot94 " << other << "\n" << log;
+        assert(first <= 40 && first >= 30 && closing == 1 && other == 1);
+        std::cout << "[test_d3d9_bridge] failing HRESULT log: limit per method OK.\n";
+    });
 }
 
 // ---- ProcessVertices output declarations with a vertex shader (DXVK d3d9_swvp_emu.cpp): every
@@ -4886,6 +5102,146 @@ void OutputDeclScript(Script& s, Env& env) {
         }
         std::cout << "[test_d3d9_bridge] ProcessVertices output declarations: vs_3_0 POSITION (as is) / POSITIONT (viewport) + NORMAL + TEXCOORD0 "
                      "by semantic, vs_1_1 POSITION, FLOAT16 / D3DCOLOR conversion, logged D3DERR_INVALIDCALL reasons OK.\n";
+    });
+}
+
+// ProcessVertices in batches against one vertex at a time, byte by byte: random input and output
+// declarations, random bytes in the source (NaN, infinities, denormals, palette indices out of
+// range), sources that end before the last vertex, elements the shader does not write, both
+// flag values. The case of Sims 2 (vs_3_0 -> POSITION FLOAT3 + NORMAL FLOAT3 + TEXCOORD0 FLOAT2)
+// is case 0 of vs_3_0.
+void BatchDifferentialScript(Script& s, Env& env) {
+    constexpr uint32_t kCases = 240, kVerts = 41, kConsts = 60;
+    struct Case {
+        std::vector<uint8_t> in_decl, out_decl, src, dst;
+        std::vector<float> consts;
+        uint32_t shader = 0, in_stride = 0, src_size = 0, start = 0, dst_index = 0, count = 0, flags = 0;
+        uint32_t m_in = 0, m_out = 0, m_consts = 0, in_obj = 0, out_obj = 0, src_obj = 0, dst_obj = 0;
+        std::vector<uint8_t> got[2];
+    };
+    struct All { uint32_t vs[3] = {}, mem[3] = {}; uint64_t hash = 0xcbf29ce484222325ull; };
+    auto all = std::make_shared<All>();
+    auto seed = std::make_shared<uint64_t>(0x9E3779B97F4A7C15ull);
+    auto rnd = [seed](uint32_t n) { uint64_t& x = *seed; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return static_cast<uint32_t>(x >> 20) % n; };
+    auto wild = [rnd]() -> float {
+        static const uint32_t k[] = {0u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC12345u, 0x7F812345u, 1u, 0x807FFFFFu, 0x7F7FFFFFu};
+        uint32_t bits;
+        if (rnd(12) == 0) bits = k[rnd(10)];
+        else if (rnd(12) == 0) bits = rnd(0xFFFFFFFFu);
+        else return (static_cast<float>(rnd(20001)) - 10000.0f) / 2500.0f;
+        float f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    };
+    auto bytes = [](uint32_t t) -> uint32_t {
+        static const uint8_t k[17] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8};
+        return k[t];
+    };
+    static const uint8_t kAny[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    auto element = [bytes](std::vector<uint8_t>& d, uint32_t& off, uint8_t type, uint8_t usage, uint8_t index = 0) {
+        for (uint8_t b : {uint8_t{0}, uint8_t{0}, static_cast<uint8_t>(off), uint8_t{0}, type, uint8_t{0}, usage, index}) d.push_back(b);
+        off += bytes(type);
+    };
+    auto end = [](std::vector<uint8_t>& d) { for (uint8_t b : {0xFF, 0, 0, 0, 17, 0, 0, 0}) d.push_back(b); };
+    s.Host([&env, all] {
+        const std::vector<uint32_t> t[3] = {PosVs11(), SkinVs(10), SkinVs30(10)};
+        for (int k = 0; k < 3; ++k) {
+            all->mem[k] = env.e.GuestAlloc(static_cast<uint32_t>(t[k].size() * 4u));
+            env.e.WriteGuestBytes(all->mem[k], t[k].data(), t[k].size() * 4u);
+        }
+    });
+    for (int k = 0; k < 3; ++k) {
+        s.ComOk(env.dev, kCreateVertexShader, [&env, all, k] { return std::vector<uint32_t>{all->mem[k], env.out}; });
+        s.Host([&env, all, k] { all->vs[k] = env.U32(env.out); assert(all->vs[k]); });
+    }
+    for (uint32_t n = 0; n < kCases; ++n) {
+        auto c = std::make_shared<Case>();
+        c->shader = n % 3;
+        const bool game = n == 2; // the layouts of the game
+        auto pick = [&](uint8_t usual) { return game || rnd(2) ? usual : kAny[rnd(17)]; };
+        uint32_t off = 0;
+        element(c->in_decl, off, pick(2), 0);                            // POSITION FLOAT3
+        element(c->in_decl, off, game || rnd(3) ? 5 : kAny[rnd(17)], 2); // BLENDINDICES UBYTE4
+        element(c->in_decl, off, pick(2), 3);                            // NORMAL FLOAT3
+        element(c->in_decl, off, pick(1), 5);                            // TEXCOORD0 FLOAT2
+        if (rnd(2)) element(c->in_decl, off, pick(4), 10);               // COLOR0 D3DCOLOR
+        if (rnd(2)) element(c->in_decl, off, pick(2), 6);                // TANGENT
+        end(c->in_decl);
+        c->in_stride = off;
+        off = 0;
+        const bool post = !game && rnd(3) == 0;
+        element(c->out_decl, off, post ? pick(3) : pick(2), post ? 9 : 0); // POSITIONT / POSITION
+        element(c->out_decl, off, pick(2), 3);
+        element(c->out_decl, off, pick(1), 5);
+        if (!game) {
+            if (rnd(2)) element(c->out_decl, off, pick(4), 10);
+            if (rnd(2)) element(c->out_decl, off, pick(2), 6); // no shader writes it: copied from the input
+            if (rnd(3) == 0) element(c->out_decl, off, pick(2), 7); // not in the input either
+        }
+        end(c->out_decl);
+        c->count = 1u + rnd(kVerts);
+        c->start = rnd(4);
+        c->dst_index = rnd(4);
+        c->flags = rnd(2);
+        const uint32_t have = rnd(3) ? c->start + c->count : std::max(1u, c->start + rnd(c->count)); // sometimes short
+        c->src_size = have * c->in_stride;
+        for (uint32_t k = 0; k < c->src_size / 4u; ++k) {
+            float f = wild();
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&f);
+            c->src.insert(c->src.end(), p, p + 4);
+        }
+        for (uint32_t v = 0; v < have; ++v) // small palette indices, mostly in range
+            if (c->in_decl[12] == 5) c->src[v * c->in_stride + c->in_decl[10]] = static_cast<uint8_t>(rnd(rnd(8) ? 45 : 256));
+        for (uint32_t k = 0; k < (c->dst_index + c->count) * off; ++k) c->dst.push_back(static_cast<uint8_t>(rnd(256)));
+        for (uint32_t k = 0; k < kConsts * 4u; ++k) c->consts.push_back(wild());
+        s.Host([&env, c] {
+            auto put = [&env](const void* p, size_t size) {
+                const uint32_t m = env.e.GuestAlloc(static_cast<uint32_t>(size));
+                assert(m);
+                env.e.WriteGuestBytes(m, p, size);
+                return m;
+            };
+            c->m_in = put(c->in_decl.data(), c->in_decl.size());
+            c->m_out = put(c->out_decl.data(), c->out_decl.size());
+            c->m_consts = put(c->consts.data(), c->consts.size() * 4u);
+        });
+        s.ComOk(env.dev, kCreateVertexDeclaration, [&env, c] { return std::vector<uint32_t>{c->m_in, env.out}; });
+        s.Host([&env, c] { c->in_obj = env.U32(env.out); });
+        s.ComOk(env.dev, kCreateVertexDeclaration, [&env, c] { return std::vector<uint32_t>{c->m_out, env.out}; });
+        s.Host([&env, c] { c->out_obj = env.U32(env.out); });
+        s.ComOk(env.dev, kCreateVertexBuffer, [&env, c] { return std::vector<uint32_t>{c->src_size, 0x8u, 0u, 2u, env.out, 0u}; });
+        s.Host([&env, c] { c->src_obj = env.U32(env.out); });
+        s.ComOk(env.dev, kCreateVertexBuffer, [&env, c] { return std::vector<uint32_t>{static_cast<uint32_t>(c->dst.size()), 0x8u, 0u, 2u, env.out, 0u}; });
+        s.Host([&env, c] { c->dst_obj = env.U32(env.out); });
+        LockWrite(s, env, c->src_obj, 0, 0, 0, [&env, c](uint32_t p) { env.e.WriteGuestBytes(p, c->src.data(), c->src.size()); });
+        s.ComOk(env.dev, kSetVertexShaderConstantF, [c] { return std::vector<uint32_t>{0u, c->m_consts, kConsts}; });
+        s.ComOk(env.dev, kSetVertexDeclaration, [c] { return std::vector<uint32_t>{c->in_obj}; });
+        s.ComOk(env.dev, kSetStreamSource, [c] { return std::vector<uint32_t>{0u, c->src_obj, 0u, c->in_stride}; });
+        s.ComOk(env.dev, kSetVertexShader, [all, c] { return std::vector<uint32_t>{all->vs[c->shader]}; });
+        for (int scalar = 0; scalar < 2; ++scalar) {
+            LockWrite(s, env, c->dst_obj, 0, 0, 0, [&env, c](uint32_t p) { env.e.WriteGuestBytes(p, c->dst.data(), c->dst.size()); });
+            s.Host([scalar] { macky::g_d3d9_pv_scalar = scalar != 0; });
+            s.ComOk(env.dev, kDevProcessVertices,
+                    [c] { return std::vector<uint32_t>{c->start, c->dst_index, c->count, c->dst_obj, c->out_obj, c->flags}; });
+            s.ComOk(c->dst_obj, kBufLock, [&env] { return std::vector<uint32_t>{0u, 0u, env.out, kLockReadOnly}; });
+            s.Host([&env, c, scalar] {
+                macky::g_d3d9_pv_scalar = false;
+                c->got[scalar].resize(c->dst.size());
+                env.e.ReadGuestBytes(env.U32(env.out), c->got[scalar].data(), c->dst.size());
+            });
+            s.ComOk(c->dst_obj, kBufUnlock, {});
+        }
+        s.Host([c, all, n] {
+            if (c->got[0] != c->got[1]) std::cerr << "[test_d3d9_bridge] ProcessVertices batch differs from one vertex at a time: case " << n << "\n";
+            assert(c->got[0] == c->got[1]);
+            for (uint8_t b : c->got[0]) { all->hash ^= b; all->hash *= 0x100000001b3ull; }
+        });
+    }
+    s.ComOk(env.dev, kSetVertexShader, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(env.dev, kSetStreamSource, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([all] {
+        std::cout << "[test_d3d9_bridge] ProcessVertices in batches == one vertex at a time: 240 random layouts byte by byte (hash " << std::hex << all->hash
+                  << std::dec << ") OK.\n";
     });
 }
 
@@ -5170,6 +5526,521 @@ void BuildTextureFormatGpuScript(Script& s, Env& env) {
     s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
 }
 
+// ---- What MetalBackend remembers per encoder (textures, samplers, buffer addresses, fill mode,
+// depth bias; N-08). Every draw changes one of them against the previous draw of the same pass:
+// FF cube / 2D / no texture / ps_2_0 reading s8 (the slot of the FF cube of stage 0), sampler only,
+// textures destroyed and created between draws, fill mode and depth bias, and a state kept across
+// a change of render target (new encoder).
+void BuildBindShadowGpuScript(Script& s, Env& env) {
+    using namespace texfmt;
+    constexpr uint32_t kRelease = 2;
+    static uint32_t dev = 0, rt = 0, rt2 = 0, sys = 0, quads = 0, red = 0, green = 0, two = 0, cube = 0, ps = 0, code = 0, tmp = 0;
+    static std::vector<uint32_t> px(W * H, 0u);
+    static uint32_t next_quad = 0;
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(static_cast<uint32_t>(64u * 6u * sizeof(Q)));
+        using namespace bc;
+        const std::vector<uint32_t> tokens = {0xFFFF0200u, Ins(31, 2), 0x80000000u, Dst(kTex, 0), Ins(31, 2), SamplerType(2), Dst(kSampler, 8),
+                                              Ins(66, 3), Dst(kTemp, 0), Src(kTex, 0), Src(kSampler, 8),
+                                              Ins(1, 2), Dst(kColorOut, 0), Src(kTemp, 0), kEnd};
+        code = env.e.GuestAlloc(static_cast<uint32_t>(tokens.size() * 4u));
+        assert(quads && code);
+        env.e.WriteGuestBytes(code, tokens.data(), tokens.size() * 4u);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    auto created = [&s, &env](uint32_t& obj) { s.Host([&env, &obj] { obj = env.U32(env.out); assert(obj); }); };
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    created(rt);
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    created(rt2);
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    created(sys);
+    s.ComOk(dev, kCreatePixelShader, [&env] { return std::vector<uint32_t>{code, env.out}; });
+    created(ps);
+    auto texture = [&s, &env, &created](uint32_t& obj, uint32_t w, uint32_t argb) {
+        s.ComOk(dev, kCreateTexture, [&env, w] { return std::vector<uint32_t>{w, 4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+        created(obj);
+        FillLevel(s, env, obj, {0u}, w, 4u, argb);
+    };
+    texture(red, 4u, 0xFFFF0000u);
+    texture(green, 4u, 0xFF00FF00u);
+    texture(two, 2u, 0xFFFF0000u); // left texel red, right texel blue
+    s.ComOk(two, kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u), blue = 0xFF0000FFu;
+        for (uint32_t y = 0; y < 4; ++y) env.e.WriteGuestBytes(bits + y * pitch + 4u, &blue, 4u);
+    });
+    s.ComOk(two, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{4u, 1u, 0u, kFmtA8R8G8B8, 1u, env.out, 0u}; });
+    created(cube);
+    static const uint32_t faces[6] = {0xFFFF00FFu, 0xFF010203u, 0xFF040506u, 0xFF070809u, 0xFF00FFFFu, 0xFF0A0B0Cu};
+    for (uint32_t f = 0; f < 6; ++f) FillLevel(s, env, cube, {f, 0u}, 4u, 4u, faces[f]);
+
+    auto rs = [&s](uint32_t state, uint32_t v) { s.ComOk(dev, kSetRenderState, [state, v] { return std::vector<uint32_t>{state, v}; }); };
+    auto smp = [&s](uint32_t sampler, uint32_t type, uint32_t v) {
+        s.ComOk(dev, kSetSamplerState, [sampler, type, v] { return std::vector<uint32_t>{sampler, type, v}; });
+    };
+    auto tex = [&s](uint32_t stage, const uint32_t& obj) { const uint32_t* o = &obj; s.ComOk(dev, kSetTexture, [stage, o] { return std::vector<uint32_t>{stage, *o}; }); };
+    static const uint32_t kNone = 0;
+    // One 8 x 8 quad at cell (cx, cy).
+    auto draw = [&s, &env](uint32_t cx, uint32_t cy, float u, float v, float w) {
+        const uint32_t off = next_quad++ * 6u * static_cast<uint32_t>(sizeof(Q));
+        assert(off < 64u * 6u * sizeof(Q));
+        s.Host([&env, off, cx, cy, u, v, w] { WriteQuad(env, quads + off, static_cast<float>(cx * 8u), static_cast<float>(cy * 8u), u, v, w); });
+        s.ComOk(dev, kDrawPrimitiveUP, [off] { return std::vector<uint32_t>{4u, 2u, quads + off, static_cast<uint32_t>(sizeof(Q))}; });
+    };
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt2}; });
+    s.ComOk(dev, kBeginScene, {});
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF000000u, FloatBits(1.0f), 0u}; });
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 3u, 0xFF123456u, FloatBits(1.0f), 0u}; });
+    for (const auto& st : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}, {8u, 3u}, {195u, 0u}}) rs(st.first, st.second);
+    for (const auto& ts : {std::array<uint32_t, 3>{0u, 1u, 2u}, {0u, 2u, 2u}, {0u, 4u, 2u}, {0u, 5u, 2u}, {1u, 1u, 1u}})
+        s.ComOk(dev, kSetTextureStageState, [ts] { return std::vector<uint32_t>{ts[0], ts[1], ts[2]}; });
+    for (uint32_t k : {0u, 8u})
+        for (const auto& sm : {std::pair<uint32_t, uint32_t>{5u, 1u}, {6u, 1u}, {7u, 0u}, {1u, 3u}, {2u, 3u}}) smp(k, sm.first, sm.second);
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x004u | 0x100u | 0x10000u}; });
+
+    // Row 0: cube, 2D, none, pixel shader on s8, cube, 2D, pixel shader, cube.
+    tex(8, green);
+    auto shader = [&s](const uint32_t& o) { const uint32_t* p = &o; s.ComOk(dev, kSetPixelShader, [p] { return std::vector<uint32_t>{*p}; }); };
+    tex(0, cube); draw(0, 0, 1, 0, 0);
+    tex(0, red); draw(1, 0, 0.5f, 0.5f, 0);
+    tex(0, kNone); draw(2, 0, 0.5f, 0.5f, 0);
+    shader(ps); draw(3, 0, 0.5f, 0.5f, 0);
+    shader(kNone); tex(0, cube); draw(4, 0, 0, 0, 1);
+    tex(0, red); draw(5, 0, 0.5f, 0.5f, 0);
+    shader(ps); draw(6, 0, 0.5f, 0.5f, 0);
+    shader(kNone); tex(0, cube); draw(7, 0, 1, 0, 0);
+    // Row 1: one texture, only the sampler changes: clamp, wrap, clamp; point, linear, point.
+    tex(0, two);
+    draw(0, 1, 1.25f, 0.5f, 0);
+    smp(0, 1, 1); draw(1, 1, 1.25f, 0.5f, 0);
+    smp(0, 1, 3); draw(2, 1, 1.25f, 0.5f, 0);
+    draw(3, 1, 0.5f, 0.5f, 0);
+    smp(0, 5, 2); smp(0, 6, 2); draw(4, 1, 0.5f, 0.5f, 0);
+    smp(0, 5, 1); smp(0, 6, 1); draw(5, 1, 0.5f, 0.5f, 0);
+    // Row 2: a texture created, drawn and destroyed per draw.
+    static const uint32_t colors[8] = {0xFF102030u, 0xFF405060u, 0xFF708090u, 0xFFA0B0C0u, 0xFFD0E0F0u, 0xFF0F1E2Du, 0xFF3C4B5Au, 0xFF697887u};
+    for (uint32_t k = 0; k < 8; ++k) {
+        texture(tmp, 4u, colors[k]);
+        tex(0, tmp); draw(k, 2, 0.5f, 0.5f, 0);
+        tex(0, kNone);
+        s.Com(tmp, kRelease, {}, [](uint32_t rc) { assert(rc == 0u); });
+    }
+    // Row 3: fill mode solid, wireframe, solid.
+    tex(0, red);
+    draw(0, 3, 0.5f, 0.5f, 0);
+    rs(8, 2); draw(1, 3, 0.5f, 0.5f, 0);
+    rs(8, 3); draw(2, 3, 0.5f, 0.5f, 0);
+    // Row 4: depth bias (LESS). Cell 0: equal depth fails, biased passes. Cell 1: bias back to 0
+    // (depth 0.5), then -0.005 passes: it would not over a stale -0.01.
+    rs(7, 1); rs(14, 1); rs(23, 2);
+    const auto bias = [&rs](float v) { rs(195, FloatBits(v)); };
+    draw(0, 4, 0.5f, 0.5f, 0);
+    tex(0, green); draw(0, 4, 0.5f, 0.5f, 0);
+    draw(2, 4, 0.5f, 0.5f, 0);
+    bias(-0.01f); tex(0, cube); draw(0, 4, 1, 0, 0);
+    bias(0.0f); tex(0, red); draw(1, 4, 0.5f, 0.5f, 0);
+    bias(-0.005f); tex(0, green); draw(1, 4, 0.5f, 0.5f, 0);
+    bias(0.0f); rs(7, 0); rs(14, 0);
+    // Row 5: wireframe, texture, sampler and no change of state across two changes of encoder.
+    tex(0, two); smp(0, 1, 1); rs(8, 2);
+    draw(0, 5, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt2}; });
+    draw(0, 0, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    draw(1, 5, 1.25f, 0.5f, 0);
+    rs(8, 3); draw(2, 5, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt2}; });
+    draw(1, 0, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    draw(3, 5, 1.25f, 0.5f, 0);
+    s.ComOk(dev, kEndScene, {});
+
+    s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+    s.ComOk(sys, kSurfLockRect, [&env] { return std::vector<uint32_t>{env.out, 0u, kLockReadOnly}; });
+    s.Host([&env] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        for (uint32_t y = 0; y < H; ++y) env.e.ReadGuestBytes(bits + y * pitch, &px[y * W], W * 4u);
+    });
+    s.ComOk(sys, kSurfUnlockRect, {});
+    s.Host([] {
+        bool ok = true;
+        // Pixel (2, 2) of the cell: inside the quad, off its edges and its diagonal (x + y = 7).
+        auto expect = [&ok](const char* what, uint32_t cx, uint32_t cy, uint32_t want, int tol = 0) {
+            const uint32_t got = px[(cy * 8u + 2u) * W + cx * 8u + 2u];
+            if (NearArgb(got, want, tol)) return;
+            std::cerr << "[test_d3d9_bridge] bind shadow, " << what << " (cell " << cx << ", " << cy << "): 0x" << std::hex << got << " want 0x" << want << std::dec << "\n";
+            ok = false;
+        };
+        constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kBack = 0xFF123456u;
+        expect("cube", 0, 0, faces[0]);
+        expect("2D after cube", 1, 0, kRed);
+        expect("no texture", 2, 0, 0xFFFFFFFFu);
+        expect("pixel shader s8", 3, 0, kGreen);
+        expect("cube after s8", 4, 0, faces[4]);
+        expect("2D after cube", 5, 0, kRed);
+        expect("pixel shader s8 after cube", 6, 0, kGreen);
+        expect("cube after s8", 7, 0, faces[0]);
+        expect("clamp", 0, 1, kBlue);
+        expect("wrap", 1, 1, kRed);
+        expect("clamp again", 2, 1, kBlue);
+        expect("point", 3, 1, kBlue);
+        expect("linear", 4, 1, 0xFF800080u, 2);
+        expect("point again", 5, 1, kBlue);
+        for (uint32_t k = 0; k < 8; ++k) expect("texture created after a destroy", k, 2, colors[k]);
+        expect("solid", 0, 3, kRed);
+        expect("wireframe", 1, 3, kBack);
+        expect("solid again", 2, 3, kRed);
+        expect("depth bias", 0, 4, faces[0]);
+        expect("depth bias back to 0", 1, 4, kGreen);
+        expect("wireframe, pass 1", 0, 5, kBack);
+        expect("wireframe kept in a new encoder", 1, 5, kBack);
+        expect("solid, wrap", 2, 5, kRed);
+        expect("texture and wrap kept in a new encoder", 3, 5, kRed);
+        assert(ok);
+        std::cout << "[test_d3d9_bridge] N-08 bindings changed between draws of one pass on Metal OK.\n";
+    });
+    s.Host([] { setenv("MACKY_USE_SOFTRASTER", "1", 1); });
+}
+
+// ---- Dirty regions and native small formats (N-06) -------------------------------------------
+// Directed part: the rules of Wine d3d9/tests/visual.c add_dirty_rect_test (READONLY,
+// NO_DIRTY_UPDATE, AddDirtyRect, UpdateTexture, EvictManagedResources), border colour and sRGB of
+// the native formats. Random part: LockRect of random rectangles and levels, many times per frame
+// and across frames (renamed and reused storages), every texel read against the decoded bytes the
+// game wrote.
+namespace texdirty {
+using texfmt::Q;
+constexpr uint32_t W = 64, H = 64, kSlots = 64, kUpdateTexture = 31, kEvict = 5, kAddDirtyRect = 21, kNoDirty = 0x8000u;
+uint32_t dev = 0, rt = 0, sys = 0, quads = 0, rect = 0;
+
+struct Check { const char* what; uint32_t want; int tol; };
+struct Batch {
+    Script& s;
+    Env& env;
+    std::shared_ptr<std::vector<Check>> checks = std::make_shared<std::vector<Check>>();
+    uint32_t n = 0;
+
+    void Begin() {
+        s.ComOk(dev, kBeginScene, {});
+        s.ComOk(dev, kClear, [] { return std::vector<uint32_t>{0u, 0u, 1u, 0xFF123456u, FloatBits(1.0f), 0u}; });
+    }
+    // Draws one 8x8 cell that samples `tex` at (u, v, w); `want` is read when the script runs.
+    void Draw(const char* what, const uint32_t& tex, float u, float v, float w, std::function<uint32_t()> want, int tol = 1) {
+        assert(n < kSlots);
+        const uint32_t i = n++, va_off = i * 6u * static_cast<uint32_t>(sizeof(Q));
+        s.Host([this_env = &env, c = checks, what, want, tol, va_off, i, u, v, w] {
+            texfmt::WriteQuad(*this_env, quads + va_off, static_cast<float>((i % 8) * 8), static_cast<float>((i / 8) * 8), u, v, w);
+            c->push_back({what, want(), tol});
+        });
+        s.ComOk(dev, kSetTexture, [&tex] { return std::vector<uint32_t>{0u, tex}; });
+        s.ComOk(dev, kDrawPrimitiveUP, [va_off] { return std::vector<uint32_t>{4u, 2u, quads + va_off, static_cast<uint32_t>(sizeof(Q))}; });
+    }
+    void End() {
+        s.ComOk(dev, kEndScene, {});
+        s.ComOk(dev, kGetRenderTargetData, [] { return std::vector<uint32_t>{rt, sys}; });
+        s.ComOk(sys, kSurfLockRect, [e = &env] { return std::vector<uint32_t>{e->out, 0u, kLockReadOnly}; });
+        s.Host([e = &env, c = checks] {
+            const uint32_t pitch = e->U32(e->out), bits = e->U32(e->out + 4u);
+            bool ok = true;
+            for (size_t i = 0; i < c->size(); ++i) {
+                const uint32_t x = static_cast<uint32_t>((i % 8) * 8 + 4), y = static_cast<uint32_t>((i / 8) * 8 + 4);
+                const uint32_t got = e->U32(bits + y * pitch + x * 4u);
+                if (texfmt::NearArgb(got, (*c)[i].want, (*c)[i].tol)) continue;
+                std::cerr << "[test_d3d9_bridge] texdirty " << (*c)[i].what << " #" << i << ": 0x" << std::hex << got << " want 0x" << (*c)[i].want << std::dec << "\n";
+                ok = false;
+            }
+            assert(ok);
+            c->clear();
+        });
+        s.ComOk(sys, kSurfUnlockRect, {});
+        n = 0;
+    }
+};
+
+void Create(Script& s, Env& env, uint32_t& tex, uint32_t size, uint32_t levels, uint32_t fmt, uint32_t pool, uint32_t usage = 0) {
+    s.ComOk(dev, kCreateTexture, [&env, size, levels, fmt, pool, usage] { return std::vector<uint32_t>{size, size, levels, usage, fmt, pool, env.out, 0u}; });
+    s.Host([&env, &tex] { tex = env.U32(env.out); assert(tex); });
+}
+
+// Locks [x0, x1) x [y0, y1) (x1 = 0: whole level of `size`) and writes 32-bit `argb`.
+void Fill(Script& s, Env& env, const uint32_t& tex, uint32_t level, uint32_t size, uint32_t argb, uint32_t flags, uint32_t x0 = 0, uint32_t y0 = 0, uint32_t x1 = 0, uint32_t y1 = 0) {
+    const bool part = x1 != 0;
+    s.ComOk(tex, kTexLockRect, [&env, level, flags, part, x0, y0, x1, y1] {
+        const uint32_t rc[4] = {x0, y0, x1, y1};
+        env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+        return std::vector<uint32_t>{level, env.out, part ? rect : 0u, flags};
+    });
+    s.Host([&env, size, argb, part, x0, y0, x1, y1] {
+        const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+        const std::vector<uint32_t> row(part ? x1 - x0 : size, argb);
+        for (uint32_t y = 0; y < (part ? y1 - y0 : size); ++y) env.e.WriteGuestBytes(bits + y * pitch, row.data(), row.size() * 4u);
+    });
+    s.ComOk(tex, kTexUnlockRect, [level] { return std::vector<uint32_t>{level}; });
+}
+
+void AddDirty(Script& s, Env& env, const uint32_t& tex, bool part, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t want = kOk) {
+    s.Com(tex, kAddDirtyRect, [&env, part, x0, y0, x1, y1] {
+        const uint32_t rc[4] = {x0, y0, x1, y1};
+        env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+        return std::vector<uint32_t>{part ? rect : 0u};
+    }, [want](uint32_t hr) { assert(hr == want); });
+}
+
+void Update(Script& s, const uint32_t& src, const uint32_t& dst) {
+    s.ComOk(dev, kUpdateTexture, [&src, &dst] { return std::vector<uint32_t>{src, dst}; });
+}
+
+void Sampler(Script& s, uint32_t state, uint32_t value) {
+    s.ComOk(dev, kSetSamplerState, [state, value] { return std::vector<uint32_t>{0u, state, value}; });
+}
+
+// Random part: one 32x32 texture with 3 levels per format.
+struct Rnd {
+    uint32_t fmt, bytes, dim;
+    uint32_t tex = 0, stage = 0;                     // stage: SYSTEMMEM twin (UpdateTexture) or 0
+    std::vector<uint8_t> host[3];
+};
+std::vector<Rnd> rnd;
+
+uint32_t Texel(const Rnd& r, uint32_t level, uint32_t x, uint32_t y) {
+    std::vector<uint32_t> dec;
+    const uint32_t n = 32u >> level;
+    const macky::softraster::Texture st{n, n, r.fmt, r.host[level].data(), static_cast<uint32_t>(r.host[level].size())};
+    assert(macky::softraster::DecodeTexture(st, dec));
+    return dec[size_t{y} * n + x];
+}
+} // namespace texdirty
+
+void BuildTextureDirtyGpuScript(Script& s, Env& env) {
+    using namespace texdirty;
+    s.Host([&env] {
+        unsetenv("MACKY_USE_SOFTRASTER");
+        const uint32_t p[14] = {W, H, kFmtX8R8G8B8, 1u, 0u, 0u, 1u, 0u, 1u, 1u, kFmtD24S8, 0u, 0u, 0u};
+        env.e.WriteGuestBytes(env.pp, p, sizeof(p));
+        quads = env.e.GuestAlloc(static_cast<uint32_t>(kSlots * 6u * sizeof(Q)));
+        rect = env.e.GuestAlloc(32u);
+        assert(quads && rect);
+    });
+    s.ComOk(env.d3d9, kD3d9CreateDevice, [&env] { return std::vector<uint32_t>{0u, 1u, 0u, 0x20u, env.pp, env.out}; });
+    s.Host([&env] { dev = env.U32(env.out); assert(dev); });
+    s.ComOk(dev, kCreateRenderTarget, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 0u, 0u, 0u, env.out, 0u}; });
+    s.Host([&env] { rt = env.U32(env.out); assert(rt); });
+    s.ComOk(dev, kCreateOffscreenPlainSurface, [&env] { return std::vector<uint32_t>{W, H, kFmtA8R8G8B8, 2u, env.out, 0u}; });
+    s.Host([&env] { sys = env.U32(env.out); assert(sys); });
+    s.ComOk(dev, kSetRenderTarget, [] { return std::vector<uint32_t>{0u, rt}; });
+    for (const auto& rs : {std::pair<uint32_t, uint32_t>{7u, 0u}, {14u, 0u}, {22u, 1u}, {137u, 0u}, {27u, 0u}, {15u, 0u}, {52u, 0u}})
+        s.ComOk(dev, kSetRenderState, [rs] { return std::vector<uint32_t>{rs.first, rs.second}; });
+    for (const auto& ts : {std::array<uint32_t, 3>{0u, 1u, 2u}, {0u, 2u, 2u}, {0u, 4u, 2u}, {0u, 5u, 2u}, {1u, 1u, 1u}})
+        s.ComOk(dev, kSetTextureStageState, [ts] { return std::vector<uint32_t>{ts[0], ts[1], ts[2]}; });
+    for (const auto& sm : {std::pair<uint32_t, uint32_t>{5u, 1u}, {6u, 1u}, {7u, 1u}, {1u, 3u}, {2u, 3u}}) Sampler(s, sm.first, sm.second);
+    s.ComOk(dev, kSetFVF, [] { return std::vector<uint32_t>{0x004u | 0x100u | 0x10000u}; });
+
+    Batch b{s, env};
+    auto is = [](uint32_t c) { return [c] { return c; }; };
+    constexpr uint32_t kRed = 0xFFFF0000u, kGreen = 0xFF00FF00u, kBlue = 0xFF0000FFu, kWhite = 0xFFFFFFFFu, kPink = 0xFFFF00FFu;
+    // Texel centres of a 16x16 texture: the middle (inside the part rectangle) and the corner.
+    constexpr float kMid = 8.5f / 16.0f, kCorner = 0.5f / 16.0f;
+    static uint32_t man = 0, red = 0, green = 0, dst = 0, dst2 = 0, dyn = 0;
+    Create(s, env, man, 16u, 2u, kFmtA8R8G8B8, 1u);
+    Create(s, env, red, 16u, 1u, kFmtA8R8G8B8, 2u);
+    Create(s, env, green, 16u, 1u, kFmtA8R8G8B8, 2u);
+    Create(s, env, dst, 16u, 1u, kFmtA8R8G8B8, 0u);
+    Create(s, env, dst2, 16u, 1u, kFmtA8R8G8B8, 0u);
+    Create(s, env, dyn, 16u, 1u, kFmtA8R8G8B8, 0u, 0x200u);
+    b.Begin();
+    // MANAGED.
+    Fill(s, env, man, 0, 16, kRed, 0);
+    Fill(s, env, man, 1, 8, kGreen, 0);
+    b.Draw("managed first upload", man, kMid, kMid, 0, is(kRed));
+    Fill(s, env, man, 0, 16, kBlue, kLockReadOnly);
+    Fill(s, env, man, 1, 8, kBlue, kLockReadOnly);
+    b.Draw("managed READONLY not uploaded", man, kMid, kMid, 0, is(kRed));
+    Fill(s, env, man, 0, 16, kWhite, kNoDirty);
+    Fill(s, env, man, 1, 8, kWhite, kNoDirty);
+    b.Draw("managed NO_DIRTY_UPDATE not uploaded", man, kMid, kMid, 0, is(kRed));
+    AddDirty(s, env, man, true, 6, 6, 12, 12);
+    b.Draw("managed AddDirtyRect inside", man, kMid, kMid, 0, is(kWhite));
+    b.Draw("managed AddDirtyRect outside", man, kCorner, kCorner, 0, is(kRed));
+    Sampler(s, 9u, 1u);
+    b.Draw("managed AddDirtyRect level 1 inside", man, 4.5f / 8.0f, 4.5f / 8.0f, 0, is(kWhite));
+    b.Draw("managed AddDirtyRect level 1 outside", man, 0.5f / 8.0f, 0.5f / 8.0f, 0, is(kGreen));
+    Sampler(s, 9u, 0u);
+    AddDirty(s, env, man, false, 0, 0, 0, 0);
+    b.Draw("managed AddDirtyRect(NULL)", man, kCorner, kCorner, 0, is(kWhite));
+    Fill(s, env, man, 0, 16, kPink, 0, 4, 4, 12, 12);
+    Fill(s, env, man, 0, 16, kGreen, 0, 0, 0, 2, 2);
+    b.Draw("managed two rectangles, middle", man, kMid, kMid, 0, is(kPink));
+    b.Draw("managed two rectangles, corner", man, kCorner, kCorner, 0, is(kGreen));
+    b.Draw("managed two rectangles, rest", man, 15.5f / 16.0f, kCorner, 0, is(kWhite));
+    Fill(s, env, man, 0, 16, kBlue, kNoDirty);
+    s.ComOk(dev, kEvict, {});
+    b.Draw("managed EvictManagedResources", man, kCorner, kCorner, 0, is(kBlue));
+    AddDirty(s, env, man, true, 0, 0, 16, 17, kInvalidCall);
+    AddDirty(s, env, man, true, 4, 4, 2, 2, kInvalidCall);
+    // UpdateTexture.
+    Fill(s, env, red, 0, 16, kRed, 0);
+    Fill(s, env, green, 0, 16, kGreen, 0);
+    Update(s, green, dst);
+    Update(s, red, dst2);
+    Update(s, green, dst2); // green is clean: nothing copied
+    b.Draw("UpdateTexture dst", dst, kMid, kMid, 0, is(kGreen));
+    b.Draw("UpdateTexture clean source", dst2, kMid, kMid, 0, is(kRed));
+    AddDirty(s, env, dst2, false, 0, 0, 0, 0); // ignored on the destination
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture AddDirtyRect on dst", dst2, kMid, kMid, 0, is(kRed));
+    AddDirty(s, env, green, true, 6, 6, 12, 12);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture part inside", dst2, kMid, kMid, 0, is(kGreen));
+    b.Draw("UpdateTexture part outside", dst2, kCorner, kCorner, 0, is(kRed));
+    Fill(s, env, green, 0, 16, kBlue, kNoDirty);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture after NO_DIRTY_UPDATE", dst2, kMid, kMid, 0, is(kGreen));
+    Fill(s, env, green, 0, 16, kPink, kLockReadOnly); // SYSTEMMEM keeps the bytes
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture after READONLY", dst2, kMid, kMid, 0, is(kGreen));
+    AddDirty(s, env, green, false, 0, 0, 0, 0);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture READONLY bytes after AddDirtyRect", dst2, kCorner, kCorner, 0, is(kPink));
+    Fill(s, env, green, 0, 16, kWhite, 0, 4, 4, 12, 12);
+    Update(s, green, dst2);
+    b.Draw("UpdateTexture part lock inside", dst2, kMid, kMid, 0, is(kWhite));
+    b.Draw("UpdateTexture part lock outside", dst2, kCorner, kCorner, 0, is(kPink));
+    Fill(s, env, green, 0, 16, kBlue, kNoDirty);
+    b.Draw("SYSTEMMEM drawn directly", green, kMid, kMid, 0, is(kBlue));
+    // A dynamic DEFAULT texture ignores NO_DIRTY_UPDATE.
+    Fill(s, env, dyn, 0, 16, kRed, 0);
+    b.Draw("dynamic", dyn, kMid, kMid, 0, is(kRed));
+    Fill(s, env, dyn, 0, 16, kGreen, kNoDirty);
+    b.Draw("dynamic NO_DIRTY_UPDATE", dyn, kMid, kMid, 0, is(kGreen));
+    // Native formats: border colour, sRGB and a cube face written with a rectangle.
+    static uint32_t a8 = 0, a4 = 0, cube = 0;
+    Create(s, env, a8, 4u, 1u, 28u, 1u);
+    Create(s, env, a4, 4u, 1u, 26u, 1u);
+    for (uint32_t k = 0; k < 2; ++k) {
+        const uint32_t& tx = k ? a4 : a8;
+        s.ComOk(tx, kTexLockRect, [&env] { return std::vector<uint32_t>{0u, env.out, 0u, 0u}; });
+        s.Host([&env, k] {
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x) {
+                    const uint8_t v[2] = {static_cast<uint8_t>(k ? 0x40 : 0x80), 0x8F};
+                    env.e.WriteGuestBytes(bits + y * pitch + x * (k + 1u), v, k + 1u);
+                }
+        });
+        s.ComOk(tx, kTexUnlockRect, [] { return std::vector<uint32_t>{0u}; });
+        const uint32_t texel = k ? 0x88FF4400u : 0x80000000u;
+        b.Draw("native", tx, 0.5f, 0.5f, 0, is(texel));
+        if (k) {
+            Sampler(s, 11u, 1u);
+            b.Draw("A4R4G4B4 sRGB", tx, 0.5f, 0.5f, 0, is(0x88FF0F00u)); // 0x44 = 0.2667 -> 0.0578 = 0x0F
+            Sampler(s, 11u, 0u);
+        }
+        Sampler(s, 1u, 4u);
+        for (const uint32_t border : {0xFFFFFFFFu, 0xFF000000u, 0u}) {
+            Sampler(s, 4u, border);
+            b.Draw("border colour", tx, -0.5f, 0.5f, 0, is(border));
+            b.Draw("inside with border", tx, 0.5f, 0.5f, 0, is(texel));
+        }
+        Sampler(s, 1u, 3u);
+        b.Draw("after border", tx, 0.5f, 0.5f, 0, is(texel));
+    }
+    s.ComOk(dev, kCreateCubeTexture, [&env] { return std::vector<uint32_t>{8u, 1u, 0u, 28u, 1u, env.out, 0u}; });
+    s.Host([&env] { cube = env.U32(env.out); assert(cube); });
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (uint32_t f = 0; f < (pass ? 1u : 6u); ++f) {
+            s.ComOk(cube, kTexLockRect, [&env, f, pass] {
+                const uint32_t rc[4] = {3, 3, 6, 6};
+                env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+                return std::vector<uint32_t>{f, 0u, env.out, pass ? rect : 0u, 0u};
+            });
+            s.Host([&env, f, pass] {
+                const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u), n = pass ? 3u : 8u;
+                const std::vector<uint8_t> row(n, static_cast<uint8_t>(pass ? 0xF0 : 0x20 * (f + 1)));
+                for (uint32_t y = 0; y < n; ++y) env.e.WriteGuestBytes(bits + y * pitch, row.data(), n);
+            });
+            s.ComOk(cube, kTexUnlockRect, [f] { return std::vector<uint32_t>{f, 0u}; });
+        }
+        b.Draw("cube A8 +X", cube, 1, 0.05f, 0.05f, is(pass ? 0xF0000000u : 0x20000000u));
+        b.Draw("cube A8 +X edge", cube, 1, 0.95f, 0.95f, is(0x20000000u));
+        b.Draw("cube A8 -Z", cube, 0.05f, 0.05f, -1, is(0xC0000000u));
+    }
+    b.End();
+
+    // Random locks. 24 rounds of 60 draws; some rounds do not read back in the middle of the frame.
+    rnd = {{21u, 4, 1}, {22u, 4, 1}, {28u, 1, 1}, {26u, 2, 1}, {20u, 3, 1}, {23u, 2, 1},
+           {texfmt::kFourCcDxt1, 8, 4}, {texfmt::kFourCcDxt3, 16, 4}, {texfmt::kFourCcDxt5, 16, 4}};
+    const size_t formats = rnd.size();
+    for (size_t i = 0; i < formats; ++i) rnd.push_back(rnd[i]); // second half: DEFAULT fed by UpdateTexture
+    uint32_t seed = 12345;
+    auto next = [&seed](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+    auto write = [&](size_t i, uint32_t level, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, bool whole, uint32_t sd) {
+        const uint32_t& lk = i < formats ? rnd[i].tex : rnd[i].stage;
+        s.ComOk(lk, kTexLockRect, [&env, level, x0, y0, x1, y1, whole] {
+            const uint32_t rc[4] = {x0, y0, x1, y1};
+            env.e.WriteGuestBytes(rect, rc, sizeof(rc));
+            return std::vector<uint32_t>{level, env.out, whole ? 0u : rect, 0u};
+        });
+        s.Host([&env, i, level, x0, y0, x1, y1, sd] {
+            Rnd& r = rnd[i];
+            const uint32_t pitch = env.U32(env.out), bits = env.U32(env.out + 4u);
+            const uint32_t n = 32u >> level, hp = std::max(1u, n / r.dim) * r.bytes;
+            r.host[level].resize(size_t{hp} * std::max(1u, n / r.dim));
+            assert(pitch == hp);
+            uint32_t q = sd;
+            for (uint32_t y = y0 / r.dim; y < (y1 + r.dim - 1) / r.dim; ++y) {
+                std::vector<uint8_t> row((x1 - x0 + r.dim - 1) / r.dim * r.bytes);
+                for (uint8_t& v : row) { q = q * 1664525u + 1013904223u; v = static_cast<uint8_t>(q >> 16); }
+                env.e.WriteGuestBytes(bits + (y - y0 / r.dim) * pitch, row.data(), row.size());
+                std::memcpy(r.host[level].data() + size_t{y} * hp + x0 / r.dim * r.bytes, row.data(), row.size());
+            }
+        });
+        s.ComOk(lk, kTexUnlockRect, [level] { return std::vector<uint32_t>{level}; });
+        if (i >= formats) Update(s, rnd[i].stage, rnd[i].tex);
+    };
+    for (size_t i = 0; i < rnd.size(); ++i) {
+        Create(s, env, rnd[i].tex, 32u, 3u, rnd[i].fmt, i < formats ? 1u : 0u);
+        if (i >= formats) Create(s, env, rnd[i].stage, 32u, 3u, rnd[i].fmt, 2u);
+        for (uint32_t l = 0; l < 3; ++l) write(i, l, 0, 0, 32u >> l, 32u >> l, true, next(1u << 20));
+    }
+    for (uint32_t round = 0; round < 24; ++round) {
+        b.Begin();
+        while (b.n < 60) {
+            const size_t i = next(static_cast<uint32_t>(rnd.size()));
+            const uint32_t level = next(3), n = 32u >> level, bd = rnd[i].dim;
+            for (uint32_t k = 1 + next(3); k; --k) { // one to three locks per draw
+                const uint32_t g = n / bd;
+                const uint32_t ax = next(g), ay = next(g), bx = ax + 1 + next(g - ax), by = ay + 1 + next(g - ay);
+                write(i, level, ax * bd, ay * bd, bx * bd, by * bd, false, next(1u << 20));
+            }
+            Sampler(s, 9u, level);
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t x = next(n), y = next(n);
+                b.Draw("random lock", rnd[i].tex, (static_cast<float>(x) + 0.5f) / static_cast<float>(n), (static_cast<float>(y) + 0.5f) / static_cast<float>(n), 0,
+                       [i, level, x, y] { return Texel(rnd[i], level, x, y); }, rnd[i].dim == 4 ? 4 : 1);
+            }
+            // Another level of the same texture must not have moved.
+            const uint32_t ol = (level + 1) % 3, on = 32u >> ol, ox = next(on), oy = next(on);
+            Sampler(s, 9u, ol);
+            b.Draw("random lock, other level", rnd[i].tex, (static_cast<float>(ox) + 0.5f) / static_cast<float>(on), (static_cast<float>(oy) + 0.5f) / static_cast<float>(on), 0,
+                   [i, ol, ox, oy] { return Texel(rnd[i], ol, ox, oy); }, rnd[i].dim == 4 ? 4 : 1);
+        }
+        b.End();
+        if (round % 3 == 2) s.ComOk(dev, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    }
+    Sampler(s, 9u, 0u);
+    s.Host([] {
+        std::cout << "[test_d3d9_bridge] texdirty: dirty regions, UpdateTexture, native A8 / A4R4G4B4 and random locks on Metal OK.\n";
+        setenv("MACKY_USE_SOFTRASTER", "1", 1);
+    });
+}
+
 // ---- Fixed function without COLOR0 and LIGHTING off (sims2-mac, Riverblossom Hills: black silo,
 // light-blue barn roof drawn the same by Metal and by the reference rasterizer). D3D9 gives such
 // a vertex opaque white diffuse; the material only enters the lighting equation (Wine
@@ -5285,6 +6156,7 @@ int main(int argc, char** argv) {
             TestBackendTexgenAndTextureTransform(gpu);
             TestBackendProjectedTexcoords(gpu);
             TestBackendMrtAndFloatTargets(gpu);
+            TestBackendR32fFilterAndBlend(gpu);
             TestBackendFog(gpu);
             TestBackendClipPlanes(gpu);
             TestBackendQueries(gpu);
@@ -5320,11 +6192,15 @@ int main(int argc, char** argv) {
     if (gpu_ok) BuildLote11bGpuScript(script, env);
     pvvs::Script_(script, env, gpu_ok);
     pvvs::OutputDeclScript(script, env);
+    pvvs::BatchDifferentialScript(script, env);
     if (gpu_ok) BuildCopyGpuScript(script, env);
     BuildStretchDepthQueryScript(script, env, gpu_ok);
     if (gpu_ok) BuildMsaaGpuScript(script, env);
     if (gpu_ok) BuildTextureFormatGpuScript(script, env);
+    if (gpu_ok) BuildTextureDirtyGpuScript(script, env);
+    if (gpu_ok) BuildBindShadowGpuScript(script, env);
     pvvs::SwvpScript(script, env);
+    pvvs::FailureLogScript(script, env);
     BuildUnlitNoDiffuseScript(script, env, gpu_ok);
 
     const auto res = exec.RunFromEntry(10000000);
@@ -5342,6 +6218,7 @@ int main(int argc, char** argv) {
         // logged; no fallback anywhere is asserted above).
         const bool lock_range = gpu_log.find("lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.") != std::string::npos &&
                                 gpu_log.find("Present #3] draws=9 gpu=9 cpu=0 fallbacks=0") != std::string::npos;
+        const bool lock_managed = gpu_log.find("lock_managed: MANAGED DISCARD keeps contents") != std::string::npos;
         const bool lock_discard = gpu_log.find("lock_discard_nooverwrite: DISCARD / NOOVERWRITE in one frame") != std::string::npos;
         // Lote 5A frame: lit triangles + point list drawn (pixels checked) with no point list
         // fallback or dropped draw.
@@ -5361,7 +6238,7 @@ int main(int argc, char** argv) {
                      std::sscanf(gpu_log.c_str() + at, "Present #6] draws=%llu gpu=%llu cpu=%llu fallbacks=%llu", &draws, &on_gpu, &cpu, &fb) == 4 &&
                      on_gpu > 0 && on_gpu == draws && cpu == 0 && fb == 0;
         }
-        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !light_point || !p1 || !lote12)
+        if (!on_metal || fell_back || !both_on_gpu || !mip_cube_on_gpu || non2d || !lock_range || !lock_discard || !lock_managed || !light_point || !p1 || !lote12)
             std::cerr << "[test_d3d9_bridge] GPU device log:\n" << gpu_log;
         assert(on_metal);
         assert(!fell_back);
@@ -5370,6 +6247,7 @@ int main(int argc, char** argv) {
         assert(!non2d);
         assert(lock_range);
         assert(lock_discard);
+        assert(lock_managed);
         assert(light_point);
         assert(p1);
         assert(lote12);

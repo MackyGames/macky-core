@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -141,6 +142,37 @@ constexpr uint32_t kRootConstBytes = kMaxRoot32BitConstants * 4u;
 } // namespace
 
 // ================================================================================================
+// D3D12DropCounter
+// ================================================================================================
+
+void D3D12DropCounter::Note(const std::string& reason) {
+    if (counts_[reason]++ == 0)
+        std::fprintf(stderr, "[d3d12] dropped (first time; counted, summary every %llds): %s\n",
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(interval).count()),
+                     reason.c_str());
+    ++total_;
+    Tick();
+}
+
+void D3D12DropCounter::Tick() {
+    if (std::chrono::steady_clock::now() - last_summary_ >= interval) Summary(false);
+}
+
+void D3D12DropCounter::Summary(bool final) {
+    last_summary_ = std::chrono::steady_clock::now();
+    if (total_ == 0 || (!final && total_ == total_at_summary_)) return;
+    std::string line;
+    for (const auto& kv : counts_) {
+        if (!line.empty()) line += "; ";
+        line += kv.first + " x " + std::to_string(kv.second);
+    }
+    std::fprintf(stderr, "[d3d12] %s: %llu draws/dispatches dropped (%llu new): %s\n",
+                 final ? "dropped at exit" : "dropped", static_cast<unsigned long long>(total_),
+                 static_cast<unsigned long long>(total_ - total_at_summary_), line.c_str());
+    total_at_summary_ = total_;
+}
+
+// ================================================================================================
 // D3D12Resource
 // ================================================================================================
 
@@ -254,13 +286,13 @@ HRESULT D3D12CommandAllocator::Reset() {
     return S_OK;
 }
 
-GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim) {
+GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim, std::string* why) {
     const auto i = static_cast<size_t>(prim);
     if (i >= 5 || TypeOf(prim) != topology_type_) return nullptr;
     if (!variants_[i]) {
         GpuPipelineDesc d = desc_;
         d.topology = prim;
-        variants_[i] = compiler_.GetPipeline(d);
+        variants_[i] = compiler_.GetPipeline(d, why);
     }
     return variants_[i];
 }
@@ -269,8 +301,15 @@ GpuPipeline* D3D12PipelineState::Pipeline(GpuPrimitive prim) {
 // D3D12GraphicsCommandList
 // ================================================================================================
 
-D3D12GraphicsCommandList::D3D12GraphicsCommandList(GpuDevice& device, D3D12_COMMAND_LIST_TYPE type)
-    : device_(device), type_(type) {}
+D3D12GraphicsCommandList::D3D12GraphicsCommandList(GpuDevice& device, D3D12_COMMAND_LIST_TYPE type,
+                                                   D3D12DropCounter* drops)
+    : device_(device), type_(type), drops_(drops) {}
+
+bool D3D12GraphicsCommandList::Drop(const std::string& reason) {
+    ++skipped_draws_;
+    if (drops_) drops_->Note(reason);
+    return false;
+}
 
 D3D12GraphicsCommandList::~D3D12GraphicsCommandList() {
     if (allocator_ && allocator_->recording_ == this) allocator_->recording_ = nullptr;
@@ -689,12 +728,10 @@ void D3D12GraphicsCommandList::IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* v
 }
 
 bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
-    auto skip = [&](const char* why) {
-        ++skipped_draws_;
-        std::fprintf(stderr, "[d3d12] draw skipped: %s\n", why);
-        return false;
-    };
+    auto skip = [&](const char* why) { return Drop(why); };
     if (!pso_) return skip("no pipeline state");
+    if (pso_->IsCompute()) return skip("compute pipeline state bound at a draw");
+    if (!pso_->Usable()) return Drop(pso_->UnusableReason());
     // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
     // the hardware rasterizes nothing.
     if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
@@ -737,14 +774,12 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
                                                     uint32_t start_instance) {
     if (!Recording("DrawIndexedInstanced") || !index_count || !instance_count) return;
     if (!ib_.BufferLocation) {
-        ++skipped_draws_;
-        Log("DrawIndexedInstanced without an index buffer: skipped");
+        Drop("DrawIndexedInstanced without an index buffer");
         return;
     }
     const bool index32 = ib_.Format == dxgi::DXGI_FORMAT_R32_UINT;
     if (!index32 && ib_.Format != dxgi::DXGI_FORMAT_R16_UINT) {
-        ++skipped_draws_;
-        Log("DrawIndexedInstanced: index format must be R16_UINT or R32_UINT");
+        Drop("DrawIndexedInstanced: index format must be R16_UINT or R32_UINT");
         return;
     }
     if (!PrepareDraw(start_instance)) return;
@@ -752,9 +787,22 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
     list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count);
 }
 
+void D3D12GraphicsCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
+    if (!Recording("Dispatch") || !x || !y || !z) return;
+    if (!pso_) {
+        Drop("Dispatch without a pipeline state");
+        return;
+    }
+    if (!pso_->IsCompute()) {
+        Drop("Dispatch with a graphics pipeline state bound");
+        return;
+    }
+    Drop(pso_->Usable() ? std::string(kDropComputeNotImplemented) : pso_->UnusableReason());
+}
+
 void D3D12GraphicsCommandList::CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src,
                                                 uint64_t src_offset, uint64_t bytes) {
-    if (!Recording("CopyBufferRegion")) return;
+    if (!Recording("CopyBufferRegion") || bytes == 0) return;   // a 0-byte copy is a no-op (Metal rejects it)
     if (!dst || !src || !dst->Buffer() || !src->Buffer() || dst_offset + bytes > dst->Buffer()->size ||
         src_offset + bytes > src->Buffer()->size) {
         Log("CopyBufferRegion: invalid resources or range");
@@ -789,6 +837,7 @@ void D3D12CommandQueue::ExecuteCommandLists(uint32_t count, D3D12GraphicsCommand
         l->list_ = nullptr;
         l->state_ = D3D12GraphicsCommandList::State::kSubmitted;
     }
+    if (drops_) drops_->Tick();   // a summary at most once per interval, and only with news
 }
 
 HRESULT D3D12CommandQueue::Signal(D3D12Fence* fence, uint64_t value) {
@@ -808,7 +857,7 @@ std::unique_ptr<D3D12Device> D3D12Device::Create(std::unique_ptr<GpuDevice> gpu)
     return std::unique_ptr<D3D12Device>(new D3D12Device(std::move(gpu)));
 }
 
-D3D12Device::~D3D12Device() = default;
+D3D12Device::~D3D12Device() { drops_.Summary(true); }
 
 std::unique_ptr<D3D12CommandQueue> D3D12Device::CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC& desc) {
     // DIRECT, COMPUTE and COPY queues all submit to the device's single MTL4CommandQueue: D3D12
@@ -818,7 +867,7 @@ std::unique_ptr<D3D12CommandQueue> D3D12Device::CreateCommandQueue(const D3D12_C
         Log("CreateCommandQueue: BUNDLE (or an unknown type) is not a queue type");
         return nullptr;
     }
-    return std::unique_ptr<D3D12CommandQueue>(new D3D12CommandQueue(*gpu_, desc));
+    return std::unique_ptr<D3D12CommandQueue>(new D3D12CommandQueue(*gpu_, desc, &drops_));
 }
 
 std::unique_ptr<D3D12CommandAllocator> D3D12Device::CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE type) {
@@ -830,7 +879,7 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateCommandList(uint32_
                                                                          D3D12CommandAllocator* allocator,
                                                                          D3D12PipelineState* initial_state) {
     if (!IsQueueType(type) || !allocator) return nullptr;
-    std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type));
+    std::unique_ptr<D3D12GraphicsCommandList> l(new D3D12GraphicsCommandList(*gpu_, type, &drops_));
     if (l->Reset(allocator, initial_state) != S_OK) return nullptr;
     return l;
 }
@@ -884,6 +933,22 @@ std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedResource(const D3D12_
     if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.usage |= kUsageStorage;
     r->texture_ = gpu_->CreateTexture(td);
     if (!r->texture_) return nullptr;
+    return r;
+}
+
+std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedBufferOnHostMemory(const D3D12_HEAP_PROPERTIES& heap,
+                                                                              const D3D12_RESOURCE_DESC& desc,
+                                                                              uint32_t initial_state, void* host,
+                                                                              size_t host_bytes) {
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width == 0 || desc.Width > host_bytes ||
+        desc.Format != dxgi::DXGI_FORMAT_UNKNOWN)
+        return nullptr;
+    if (heap.Type == D3D12_HEAP_TYPE_UPLOAD && initial_state != D3D12_RESOURCE_STATE_GENERIC_READ) return nullptr;
+    if (heap.Type == D3D12_HEAP_TYPE_READBACK && initial_state != D3D12_RESOURCE_STATE_COPY_DEST) return nullptr;
+    if (heap.Type != D3D12_HEAP_TYPE_UPLOAD && heap.Type != D3D12_HEAP_TYPE_READBACK) return nullptr;
+    std::unique_ptr<D3D12Resource> r(new D3D12Resource(*gpu_, desc, heap.Type));
+    r->buffer_ = gpu_->CreateBufferNoCopy(host, host_bytes);
+    if (!r->buffer_) return nullptr;
     return r;
 }
 
@@ -1058,6 +1123,175 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreateGraphicsPipelineStateFrom
     // Build the base variant now so compile errors surface at creation, as on Windows.
     GpuPrimitive base = pd.topology;
     if (!pso->Pipeline(base)) return fail("gpu pipeline build failed");
+    return pso;
+}
+
+std::unique_ptr<D3D12PipelineState> D3D12Device::CreateUnusablePipelineState(bool compute,
+                                                                         D3D12_PRIMITIVE_TOPOLOGY_TYPE type,
+                                                                         std::string reason) {
+    std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
+    pso->compute_ = compute;
+    pso->topology_type_ = type;
+    pso->unusable_reason_ = reason.empty() ? std::string("unusable pipeline state") : std::move(reason);
+    return pso;
+}
+
+namespace {
+
+// The converter's vertex input name ("texcoord1") -> (SemanticHash("TEXCOORD"), 1).
+void SplitSemantic(const std::string& name, uint32_t* hash, uint32_t* index) {
+    size_t end = name.size();
+    while (end > 0 && name[end - 1] >= '0' && name[end - 1] <= '9') --end;
+    *index = end < name.size() ? static_cast<uint32_t>(std::strtoul(name.c_str() + end, nullptr, 10)) : 0u;
+    *hash = SemanticHash(std::string_view(name.data(), end));
+}
+
+// Metal Shader Converter stage-in functions read input n at [[attribute(11 + n)]]
+// (kIRStageInAttributeStartIndex, metal_irconverter_runtime.h).
+constexpr uint32_t kMscStageInAttributeBase = 11;
+
+} // namespace
+
+bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuPipelineDesc* out,
+                                            std::string* why) {
+    auto fail = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    const D3D12PsoState& s = d.state;
+    if (s.compute) return fail(kDropComputeNotImplemented);
+    if (d.other_stages) return fail("hull/domain/geometry stages not implemented in the gpu core");
+    if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
+    if (s.num_render_targets > kMaxRenderTargets) return fail("more than 4 render targets");
+    if (s.sample_count > 1) return fail("MSAA pipelines are not supported yet");
+    if (s.alpha_to_coverage) return fail("AlphaToCoverageEnable is not supported yet");
+
+    GpuCompiler& comp = gpu_->Compiler();
+    GpuPipelineDesc pd;
+    if (!comp.LoadLibrary(d.vs->metallib.data(), d.vs->metallib.size(), d.vs->entry.c_str(), d.vs->hash))
+        return fail("vertex metallib rejected by Metal");
+    pd.vertex_shader = d.vs->hash;
+    if (d.ps && d.ps->ok) {
+        if (!comp.LoadLibrary(d.ps->metallib.data(), d.ps->metallib.size(), d.ps->entry.c_str(), d.ps->hash))
+            return fail("pixel metallib rejected by Metal");
+        pd.fragment_shader = d.ps->hash;
+    }
+
+    pd.color_count = static_cast<uint8_t>(s.num_render_targets);
+    pd.sample_count = 1;
+    for (uint32_t i = 0; i < s.num_render_targets; ++i) {
+        GpuColorAttachmentDesc& c = pd.color[i];
+        c.format = dxgi::ToGpuFormat(static_cast<DXGI_FORMAT>(s.rtv_formats[i]));
+        if (c.format == GpuFormat::Invalid) return fail("unsupported RTV format " + std::to_string(s.rtv_formats[i]));
+        const D3D12PsoBlend& b = s.blend[i];
+        if (b.logic_enable) return fail("logic ops are not supported by Metal");
+        c.blend_enable = b.enable ? 1 : 0;
+        if (b.enable) {
+            if (!ToBlend(static_cast<D3D12_BLEND>(b.src), &c.src_rgb) ||
+                !ToBlend(static_cast<D3D12_BLEND>(b.dst), &c.dst_rgb) ||
+                !ToBlend(static_cast<D3D12_BLEND>(b.src_alpha), &c.src_alpha) ||
+                !ToBlend(static_cast<D3D12_BLEND>(b.dst_alpha), &c.dst_alpha) ||
+                !ToBlendOp(static_cast<D3D12_BLEND_OP>(b.op), &c.op_rgb) ||
+                !ToBlendOp(static_cast<D3D12_BLEND_OP>(b.op_alpha), &c.op_alpha))
+                return fail("unsupported blend factor or op (dual source?)");
+        }
+        c.write_mask = static_cast<uint8_t>(b.write_mask & 0xFu);
+    }
+    if (s.dsv_format != dxgi::DXGI_FORMAT_UNKNOWN) {
+        pd.depth_stencil_format = dxgi::ToGpuFormat(static_cast<DXGI_FORMAT>(s.dsv_format));
+        if (pd.depth_stencil_format != GpuFormat::D32Float && pd.depth_stencil_format != GpuFormat::D32Float_S8)
+            return fail("unsupported DSV format " + std::to_string(s.dsv_format));
+    }
+
+    // Vertex inputs the shader reads, matched to input elements by semantic.
+    uint32_t n = 0;
+    for (const DxilVertexInput& in : d.vs->vertex_inputs) {
+        uint32_t hash = 0, index = 0;
+        SplitSemantic(in.name, &hash, &index);
+        const D3D12PsoElement* e = nullptr;
+        for (uint32_t k = 0; k < s.num_elements && k < kPsoMaxInputElements; ++k)
+            if (s.elements[k].semantic_hash == hash && s.elements[k].semantic_index == index) e = &s.elements[k];
+        if (!e) return fail("vertex input " + in.name + " has no input element");
+        if (e->per_instance) return fail("per-instance input data is not in gpu::GpuVertexLayout yet");
+        if (e->slot >= kMaxVertexStreams) return fail("InputSlot >= 15");
+        const GpuVertexFormat vf = dxgi::ToGpuVertexFormat(static_cast<DXGI_FORMAT>(e->format));
+        if (vf == GpuVertexFormat::Invalid) return fail("unsupported input element format " + std::to_string(e->format));
+        if (e->offset > 0xFFFFu || n >= 16) return fail("input layout out of range");
+        const uint32_t location = kMscStageInAttributeBase + in.attribute;
+        if (location > 30) return fail("vertex attribute index out of range");
+        GpuVertexAttr& a = pd.layout.attrs[n++];
+        a.location = static_cast<uint8_t>(location);
+        a.stream = static_cast<uint8_t>(e->slot);
+        a.format = vf;
+        a.offset = static_cast<uint16_t>(e->offset);
+        pd.layout.stream_mask |= static_cast<uint16_t>(1u << e->slot);
+    }
+    pd.layout.attr_count = static_cast<uint8_t>(n);
+
+    switch (s.topology_type) {
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: pd.topology = GpuPrimitive::Points; break;
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: pd.topology = GpuPrimitive::Lines; break;
+        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: pd.topology = GpuPrimitive::Triangles; break;
+        default: return fail("topology type must be POINT, LINE or TRIANGLE (patches: tessellation)");
+    }
+    *out = pd;
+    return true;
+}
+
+std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& d) {
+    const auto type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(d.state.topology_type);
+    std::string why;
+    GpuPipelineDesc pd;
+    if (!BuildMetallibPipelineDesc(d, &pd, &why)) return CreateUnusablePipelineState(d.state.compute != 0, type, why);
+    std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
+    pso->desc_ = pd;
+    pso->topology_type_ = type;
+    pso->metallib_ = true;
+
+    const D3D12PsoState& s = d.state;
+    GpuDepthStencilDesc dsd;
+    dsd.depth_test = s.depth_enable != 0;
+    dsd.depth_write = s.depth_enable && s.depth_write_mask == D3D12_DEPTH_WRITE_MASK_ALL;
+    if (s.depth_enable && !ToCompare(static_cast<D3D12_COMPARISON_FUNC>(s.depth_func), &dsd.depth_compare))
+        return CreateUnusablePipelineState(false, type, "invalid DepthFunc");
+    if (!s.depth_enable) dsd.depth_compare = GpuCompare::Always;
+    dsd.stencil_enable = s.stencil_enable != 0;
+    if (dsd.stencil_enable) {
+        dsd.stencil_read_mask = static_cast<uint8_t>(s.stencil_read_mask);
+        dsd.stencil_write_mask = static_cast<uint8_t>(s.stencil_write_mask);
+        D3D12_DEPTH_STENCILOP_DESC f{}, b{};
+        f.StencilFailOp = static_cast<D3D12_STENCIL_OP>(s.front_face[0]);
+        f.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(s.front_face[1]);
+        f.StencilPassOp = static_cast<D3D12_STENCIL_OP>(s.front_face[2]);
+        f.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(s.front_face[3]);
+        b.StencilFailOp = static_cast<D3D12_STENCIL_OP>(s.back_face[0]);
+        b.StencilDepthFailOp = static_cast<D3D12_STENCIL_OP>(s.back_face[1]);
+        b.StencilPassOp = static_cast<D3D12_STENCIL_OP>(s.back_face[2]);
+        b.StencilFunc = static_cast<D3D12_COMPARISON_FUNC>(s.back_face[3]);
+        if (!ToStencilFace(f, &dsd.front) || !ToStencilFace(b, &dsd.back))
+            return CreateUnusablePipelineState(false, type, "invalid stencil op");
+    }
+    pso->depth_stencil_ = gpu_->GetDepthStencil(dsd);
+    pso->cull = s.cull_mode == D3D12_CULL_MODE_FRONT  ? GpuCull::Front
+                : s.cull_mode == D3D12_CULL_MODE_BACK ? GpuCull::Back
+                                                      : GpuCull::None;
+    pso->winding = s.front_ccw ? GpuWinding::CounterClockwise : GpuWinding::Clockwise;
+    pso->depth_bias = static_cast<float>(static_cast<int32_t>(s.depth_bias));
+    std::memcpy(&pso->slope_bias, &s.slope_scaled_depth_bias, sizeof(float));
+    pso->wireframe = s.fill_mode == D3D12_FILL_MODE_WIREFRAME;
+
+    // Build the base variant now: compile errors surface at creation, and it joins the archive.
+    // The compile guard (crash memory, 60 s cap, remembered verdicts) lives in the gpu core
+    // (GpuCompiler::SetCompileGuard), so this build and the prepare step share it; a key it skips
+    // makes the PSO unusable with the remembered reason ("crashed compiler (remembered)").
+    std::string build_why;
+    if (!pso->Pipeline(pd.topology, &build_why)) {
+        pso->unusable_reason_ = build_why.empty() ? std::string("gpu pipeline build failed") : build_why;
+        return pso;
+    }
+    // The pipeline exists, but nothing binds the converter's top-level argument buffer yet
+    // (buffer(2), root signature layout): drawing would read garbage addresses.
+    pso->unusable_reason_ = kDropNoArgumentBuffers;
     return pso;
 }
 

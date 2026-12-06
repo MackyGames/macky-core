@@ -132,6 +132,7 @@ Clave de firma (**no se ha generado la real**):
 
 ```bash
 # Genera la clave privada fuera de cualquier repo (0600, no sobrescribe) y muestra la pública
+cmake --build build --target macky_semilla       # los juegos no la compilan por defecto
 build/macky_core/macky_semilla keygen          # por defecto ~/Library/Application Support/MackyGames/keys/semilla.key
 # Pega la pública (64 hex) en kSeedPublicKeyHex de src/main.cpp del juego (o en su Options)
 build/macky_core/macky_semilla clave-publica

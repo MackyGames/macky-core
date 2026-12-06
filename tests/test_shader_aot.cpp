@@ -1,6 +1,8 @@
-// Shader IR hash + AOT "Preparando shaders" pipeline, on the real Metal device (headless).
+// Shader IR hash + AOT "Preparando shaders" write-once segments, on the real Metal device (headless).
 
 #undef NDEBUG
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -8,10 +10,12 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
 #include "macky/shader_aot.hpp"
+#include "macky/shader_prep.hpp"
 #include "macky/shader_ir.hpp"
 
 using namespace macky;
@@ -174,78 +178,146 @@ void PrintErrors(const AotResult& r) {
 }
 
 bool NoTmpLeft(const fs::path& dir) {
+    if (!fs::exists(dir)) return true;
     for (const auto& entry : fs::directory_iterator(dir)) {
         if (entry.path().filename().string().find(".tmp") != std::string::npos) return false;
     }
     return true;
 }
 
-// The same four steps on either backend: first build, cache hit, corrupt archive, new pipeline.
+// Segment files of one backend folder, sorted by name (each must have its .keys index).
+std::vector<fs::path> Segments(const fs::path& dir, const char* ext) {
+    std::vector<fs::path> v;
+    if (!fs::exists(dir)) return v;
+    for (const auto& e : fs::directory_iterator(dir)) {
+        if (e.path().extension() == ext) {
+            assert(fs::exists(e.path().string() + ".keys"));
+            v.push_back(e.path());
+        }
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+// The same steps on either backend: first build, cache hit, corrupt segment, new pipeline in a new
+// write-once file, stamp mismatch, crash memory, pruning.
 void TestPrepareBackend(ShaderAotPreparer& prep, const fs::path& dir, bool metal4) {
     const char* tag = metal4 ? "metal4" : "legacy";
     assert((prep.ResolvedBackend() == AotBackend::Metal4) == metal4);
-    const std::string cache = (dir / (std::string("shader_cache_") + tag)).string();
-    const fs::path archive = fs::path(cache) / (metal4 ? ShaderAotPreparer::kMetal4ArchiveName : ShaderAotPreparer::kArchiveName);
-    const fs::path prepared = fs::path(cache) / (metal4 ? ShaderAotPreparer::kMetal4PreparedName : ShaderAotPreparer::kPreparedName);
-    const fs::path other_archive =
-        fs::path(cache) / (metal4 ? ShaderAotPreparer::kArchiveName : ShaderAotPreparer::kMetal4ArchiveName);
+    const fs::path cache = dir / (std::string("shader_cache_") + tag);
+    const fs::path seg_dir = cache / (metal4 ? ShaderAotPreparer::kMetal4Dir : ShaderAotPreparer::kLegacyDir);
+    const fs::path other_dir = cache / (metal4 ? ShaderAotPreparer::kLegacyDir : ShaderAotPreparer::kMetal4Dir);
+    const char* ext = metal4 ? ShaderAotPreparer::kMetal4Ext : ShaderAotPreparer::kLegacyExt;
+
+    // A pre-segment archive left by the old layout is removed.
+    fs::create_directories(cache);
+    std::ofstream(cache / "pipelines_mtl4.archive") << "old";
+    std::ofstream(cache / "prepared.tsv") << "old";
 
     ProgressLog log1;
-    const AotResult r1 = RunPrepare(prep, cache, log1);
+    const AotResult r1 = RunPrepare(prep, cache.string(), log1);
     PrintErrors(r1);
-    assert(r1.errors == 0);
-    assert(r1.metal4 == metal4);
+    assert(r1.errors == 0 && r1.metal4 == metal4);
     assert(r1.shaders_compiled == 2 && r1.shaders_cached == 0);
-    assert(r1.pipelines_compiled == 1 && r1.pipelines_cached == 0);
+    assert(r1.pipelines_compiled == 1 && r1.pipelines_cached == 0 && r1.files_written == 1);
     assert(log1.monotonic && log1.calls == 3 && log1.last_done == log1.last_total && log1.last_total == 3);
-    assert(r1.archive_path == archive.string());
-    assert(fs::exists(archive) && fs::file_size(archive) > 0);
-    assert(fs::exists(prepared));
-    assert(!fs::exists(other_archive)); // one backend never writes the other's archive
-    assert(NoTmpLeft(cache));
-    const auto mtime1 = fs::last_write_time(archive);
-    std::printf("[%s] prepare 1: compiled %zu shaders, %zu pipelines, archive %ju bytes\n", tag, r1.shaders_compiled,
-                r1.pipelines_compiled, static_cast<uintmax_t>(fs::file_size(archive)));
+    assert(r1.archive_dir == seg_dir.string());
+    assert(Segments(seg_dir, ext).size() == 1 && fs::file_size(Segments(seg_dir, ext)[0]) > 0);
+    assert(!fs::exists(other_dir)); // one backend never writes the other's folder
+    assert(!fs::exists(cache / "pipelines_mtl4.archive") && !fs::exists(cache / "prepared.tsv"));
+    assert(NoTmpLeft(seg_dir));
+    const fs::path first = Segments(seg_dir, ext)[0];
+    std::printf("[%s] prepare 1: compiled %zu shaders, %zu pipelines, segment %ju bytes\n", tag, r1.shaders_compiled,
+                r1.pipelines_compiled, static_cast<uintmax_t>(fs::file_size(first)));
 
-    // Second run on the same cache: everything comes from the archive, nothing is rewritten.
+    // Second run: the index says it all, nothing compiles, nothing is written.
+    const auto size1 = fs::file_size(first);
     ProgressLog log2;
-    const AotResult r2 = RunPrepare(prep, cache, log2);
+    const AotResult r2 = RunPrepare(prep, cache.string(), log2);
     PrintErrors(r2);
-    assert(r2.errors == 0);
-    assert(r2.shaders_compiled == 0 && r2.shaders_cached == 2);
-    assert(r2.pipelines_compiled == 0 && r2.pipelines_cached == 1);
+    assert(r2.errors == 0 && r2.shaders_compiled == 0 && r2.shaders_cached == 2);
+    assert(r2.pipelines_compiled == 0 && r2.pipelines_cached == 1 && r2.files_written == 0);
     assert(log2.monotonic && log2.last_done == log2.last_total && log2.last_total == 3);
-    assert(r2.archive_path == archive.string());
-    assert(fs::last_write_time(archive) == mtime1);
-    std::printf("[%s] prepare 2: reused archive, %zu shaders + %zu pipelines cached\n", tag, r2.shaders_cached,
-                r2.pipelines_cached);
+    assert(Segments(seg_dir, ext).size() == 1 && fs::file_size(first) == size1);
+    std::printf("[%s] prepare 2: %zu shaders + %zu pipelines from the index\n", tag, r2.shaders_cached, r2.pipelines_cached);
 
-    // A corrupt archive is discarded and rebuilt, not trusted.
-    std::ofstream(archive, std::ios::binary | std::ios::trunc) << "garbage";
+    // A corrupt segment never reaches Metal: discarded with its index, its pipeline rebuilt.
+    std::ofstream(first, std::ios::binary | std::ios::trunc) << "garbage";
     ProgressLog log3;
-    const AotResult r3 = RunPrepare(prep, cache, log3);
+    const AotResult r3 = RunPrepare(prep, cache.string(), log3);
     PrintErrors(r3);
-    assert(r3.errors == 0 && r3.shaders_compiled == 2 && r3.pipelines_compiled == 1 && r3.pipelines_cached == 0);
-    assert(fs::file_size(archive) > 7);
-    assert(NoTmpLeft(cache));
-    std::printf("[%s] prepare 3: corrupt archive rebuilt (%ju bytes)\n", tag, static_cast<uintmax_t>(fs::file_size(archive)));
+    assert(r3.errors == 0 && r3.files_discarded == 1 && r3.pipelines_compiled == 1 && r3.files_written == 1);
+    assert(r3.shaders_compiled == 2); // the pipeline needs live functions
+    assert(Segments(seg_dir, ext).size() == 1 && fs::file_size(Segments(seg_dir, ext)[0]) > 7);
+    assert(NoTmpLeft(seg_dir));
+    std::printf("[%s] prepare 3: corrupt segment discarded and rebuilt\n", tag);
 
-    // A new pipeline next to the cached one: only it compiles; the rewritten archive holds both
-    // (Metal 4 checks every archived pipeline against the new file inside Prepare).
-    // OPEN (legacy only): adding a pipeline to an MTLBinaryArchive loaded from disk makes
-    // serializeToURL fail with "expecting 'fragment' stage in pipeline no. '1'" (macOS 27.2).
-    // The legacy path is kept as is in this change; the step runs on Metal 4 only.
-    if (!metal4) return;
+    // A new pipeline next to the cached one: only it compiles, into a NEW file; the old file is
+    // never reopened for writing (same bytes, same mtime).
+    const fs::path seg_a = Segments(seg_dir, ext)[0];
+    const auto bytes_a = fs::file_size(seg_a);
+    const auto mtime_a = fs::last_write_time(seg_a);
     ProgressLog log4;
-    const AotResult r4 = RunPrepare(prep, cache, log4, {SamplePipeline(true), SamplePipeline(false)});
+    const AotResult r4 = RunPrepare(prep, cache.string(), log4, {SamplePipeline(true), SamplePipeline(false)});
     PrintErrors(r4);
-    assert(r4.errors == 0 && r4.pipelines_compiled == 1 && r4.pipelines_cached == 1);
+    assert(r4.errors == 0 && r4.pipelines_compiled == 1 && r4.pipelines_cached == 1 && r4.files_written == 1);
     assert(log4.monotonic && log4.last_done == log4.last_total && log4.last_total == 4);
+    assert(Segments(seg_dir, ext).size() == 2 && fs::file_size(seg_a) == bytes_a);
+    (void)mtime_a; // touched as "used" (mtime = last use), never rewritten
     ProgressLog log5;
-    const AotResult r5 = RunPrepare(prep, cache, log5, {SamplePipeline(true), SamplePipeline(false)});
+    const AotResult r5 = RunPrepare(prep, cache.string(), log5, {SamplePipeline(true), SamplePipeline(false)});
     PrintErrors(r5);
     assert(r5.errors == 0 && r5.shaders_compiled == 0 && r5.pipelines_compiled == 0 && r5.pipelines_cached == 2);
-    std::printf("[%s] prepare 4-5: added pipeline archived next to the cached one, then both cached\n", tag);
+    std::printf("[%s] prepare 4-5: new pipeline in its own segment, then both cached\n", tag);
+
+    // A stamp of another macOS build / GPU / translator discards that segment only.
+    {
+        const fs::path keys = Segments(seg_dir, ext)[1].string() + ".keys";
+        std::ifstream in(keys);
+        std::string first_line, rest, line;
+        std::getline(in, first_line);
+        while (std::getline(in, line)) rest += line + "\n";
+        in.close();
+        std::ofstream(keys, std::ios::trunc) << first_line << "-other-build\n" << rest;
+    }
+    ProgressLog log6;
+    const AotResult r6 = RunPrepare(prep, cache.string(), log6, {SamplePipeline(true), SamplePipeline(false)});
+    PrintErrors(r6);
+    assert(r6.errors == 0 && r6.files_discarded == 1 && r6.pipelines_compiled == 1 && r6.pipelines_cached == 1);
+    assert(Segments(seg_dir, ext).size() == 2);
+
+    // Crash memory: a process that died compiling a pipeline leaves its marker; the next Prepare
+    // turns it into a verdict for this OS build and skips that pipeline (no error, no compile).
+    const AotPipelineEntry crashing = [] { AotPipelineEntry p = SamplePipeline(true); p.sample_count = 4; return p; }();
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        prep::NegativeCache n;
+        n.Open((seg_dir / "negative.tsv").string(), "x", "y");
+        prep::CompileGuard g((seg_dir / "guard").string(), &n);
+        prep::CompileGuard::Scope s = g.Begin(ShaderAotPreparer::GuardKey(crashing), "vs ps");
+        ::_exit(9);
+    }
+    int status = 0;
+    ::waitpid(pid, &status, 0);
+    ProgressLog log7;
+    const AotResult r7 = RunPrepare(prep, cache.string(), log7, {SamplePipeline(true), crashing});
+    PrintErrors(r7);
+    assert(r7.errors == 0 && r7.pipelines_skipped == 1 && r7.pipelines_compiled == 0 && r7.pipelines_cached == 1);
+    std::printf("[%s] prepare 7: crashed pipeline skipped on this OS build\n", tag);
+
+    // Pruning: over the size cap, a segment this call did not use goes; the used one stays.
+    AotPruneOptions tight;
+    tight.max_bytes = 1;
+    prep.SetPruneOptions(tight);
+    ProgressLog log8;
+    const AotResult r8 = RunPrepare(prep, cache.string(), log8, {SamplePipeline(true)});
+    PrintErrors(r8);
+    assert(r8.errors == 0 && r8.files_pruned == 1 && Segments(seg_dir, ext).size() == 1);
+    prep.SetPruneOptions(AotPruneOptions{});
+    ProgressLog log9;
+    const AotResult r9 = RunPrepare(prep, cache.string(), log9, {SamplePipeline(true)});
+    assert(r9.errors == 0 && r9.pipelines_cached == 1 && r9.pipelines_compiled == 0);
+    std::printf("[%s] prepare 8-9: unused segment pruned, the used one kept\n", tag);
 }
 
 void TestPrepare(const fs::path& dir) {
@@ -256,6 +328,8 @@ void TestPrepare(const fs::path& dir) {
     }
 
     // Default backend: Metal 4 on macOS 26+ (MACKY_GPU_LEGACY unset).
+    const char* legacy_env = std::getenv("MACKY_GPU_LEGACY");
+    const std::string saved = legacy_env ? legacy_env : "";
     ::unsetenv("MACKY_GPU_LEGACY");
     const bool has_metal4 = prep.ResolvedBackend() == AotBackend::Metal4;
     if (has_metal4) {
@@ -265,11 +339,11 @@ void TestPrepare(const fs::path& dir) {
         prep.SetBackend(AotBackend::Metal4);
         ProgressLog log;
         const AotResult r = RunPrepare(prep, (dir / "shader_cache_forced").string(), log);
-        assert(r.errors == 1 && r.archive_path.empty()); // asked for, unavailable: error, no fallback
+        assert(r.errors == 1 && r.archive_dir.empty()); // asked for, unavailable: error, no fallback
         prep.SetBackend(AotBackend::Auto);
     }
 
-    // MACKY_GPU_LEGACY=1: the MTLBinaryArchive path, unchanged.
+    // MACKY_GPU_LEGACY=1: the MTLBinaryArchive path.
     ::setenv("MACKY_GPU_LEGACY", "1", 1);
     TestPrepareBackend(prep, dir, false);
     ::unsetenv("MACKY_GPU_LEGACY");
@@ -293,7 +367,20 @@ void TestPrepare(const fs::path& dir) {
         assert(again.errors == 0 && again.pipelines_cached == 1 && again.pipelines_compiled == 0);
         std::printf("prepare: Metal 4 and MTLBinaryArchive caches coexist in one directory\n");
     }
+
+    // Cancelled before it starts: nothing is written.
+    {
+        std::atomic<bool> cancel{true};
+        prep::RunOptions run;
+        run.cancel = &cancel;
+        prep.SetRunOptions(run);
+        ProgressLog log;
+        const AotResult r = RunPrepare(prep, (dir / "shader_cache_cancel").string(), log);
+        assert(r.cancelled && r.files_written == 0);
+        prep.SetRunOptions(prep::RunOptions{});
+    }
     prep.SetBackend(AotBackend::Auto);
+    if (legacy_env) ::setenv("MACKY_GPU_LEGACY", saved.c_str(), 1);
 }
 
 } // namespace

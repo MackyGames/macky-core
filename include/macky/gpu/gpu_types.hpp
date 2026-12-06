@@ -32,7 +32,42 @@ enum class GpuFormat : uint16_t {
     BC3_sRGB,
     D32Float,
     D32Float_S8,
+    // Appended (values are part of pipeline identities): D3D12 / DXGI formats.
+    BC4,            // BC4_UNORM
+    BC4_Snorm,
+    BC5,            // BC5_UNORM
+    BC5_Snorm,
+    BC6H_Ufloat,    // DXGI_FORMAT_BC6H_UF16 (95)
+    BC6H_Sfloat,    // DXGI_FORMAT_BC6H_SF16 (96)
+    BC7,
+    BC7_sRGB,
+    RG11B10Float,
+    RGB9E5Float,
+    R8Unorm,
+    RG8Unorm,
+    R32Uint,
+    RG32Float,
+    RGBA16Unorm,
 };
+
+// Block-compressed (4x4 blocks): BC1..BC7.
+constexpr bool IsBlockCompressed(GpuFormat f) {
+    switch (f) {
+        case GpuFormat::BC1: case GpuFormat::BC1_sRGB: case GpuFormat::BC2: case GpuFormat::BC2_sRGB:
+        case GpuFormat::BC3: case GpuFormat::BC3_sRGB: case GpuFormat::BC4: case GpuFormat::BC4_Snorm:
+        case GpuFormat::BC5: case GpuFormat::BC5_Snorm: case GpuFormat::BC6H_Ufloat: case GpuFormat::BC6H_Sfloat:
+        case GpuFormat::BC7: case GpuFormat::BC7_sRGB: return true;
+        default: return false;
+    }
+}
+
+// Bytes per 4x4 block of a block-compressed format (BC1/BC4: 8, the rest: 16); 0 otherwise.
+constexpr uint32_t BlockBytes(GpuFormat f) {
+    switch (f) {
+        case GpuFormat::BC1: case GpuFormat::BC1_sRGB: case GpuFormat::BC4: case GpuFormat::BC4_Snorm: return 8;
+        default: return IsBlockCompressed(f) ? 16u : 0u;
+    }
+}
 
 enum class GpuVertexFormat : uint8_t {
     Invalid = 0,

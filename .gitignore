@@ -10,5 +10,8 @@ build/
 # Clones de solo lectura de proyectos de referencia (tools/referentes.sh)
 /referentes/
 
+# Herramientas externas descargadas por tools/preparar.sh (Ghidra, etc.)
+/.externas/
+
 # Python
 __pycache__/

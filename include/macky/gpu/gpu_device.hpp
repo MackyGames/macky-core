@@ -7,14 +7,29 @@
 #include <memory>
 #include <string>
 
+namespace macky::prep {
+class CompileGuard;
+}
+
 namespace macky::gpu {
 
 // Neutral GPU core over Metal 4 (docs/dxmt-metal4-estudio.md, section 2).
 // Pure C++17: no Objective-C, no Metal and no Direct3D types. The implementation
 // lives in src/render_core/gpu/gpu_metal4.mm (Objective-C++ with ARC).
 //
-// Threading: a GpuDevice and the command lists it hands out are single-threaded.
+// Threading: a GpuDevice and the command lists it hands out are single-threaded. GpuCompiler is
+// the exception: CompileMsl, LoadLibrary and GetPipeline may run on several threads at once (the
+// pipeline prepare step); the archive calls must not overlap a compile (Metal crashes when a
+// serializer flushes while another thread compiles, NX2Apple/MacNativeGames).
 // Lifetime: every object returned by GpuDevice/GpuCompiler is owned by the device.
+//
+// Residency: one long-lived MTLResidencySet on the queue holds every allocation. VIvid keeps a
+// set per heap only on Macs with >= 32 GiB and binds per encoder (useResource) below that,
+// because Xbox titles map ~17 GB of pools (crates/victory-metal/src/metal.rs L443-466). That does
+// not carry over here: MTL4 encoders have no useResource (Metal 4 binds residency per queue or
+// per command buffer only) and our titles (AoM, Sims 2) stay far below the working set. The
+// device logs recommendedMaxWorkingSetSize at creation and warns once if the resident bytes pass
+// it; per-command-buffer sets are the step to take if that warning ever shows up.
 
 // Binding layout shared by every pipeline (argument table slots).
 constexpr uint32_t kMaxBufferSlots = 31;        // MTL4ArgumentTable maxBufferBindCount
@@ -110,10 +125,25 @@ public:
     // Compiles MSL source and keeps the entry point under `hash`. Returns the cached
     // shader if `hash` was already compiled. nullptr on compile error (logged).
     GpuShader* CompileMsl(const std::string& msl, const char* entry, uint64_t hash);
+    // Loads a compiled Metal library (metallib bytes, e.g. from Metal Shader Converter) and keeps
+    // `entry` under `hash`, like CompileMsl. The hash must identify the bytes (translation key).
+    GpuShader* LoadLibrary(const void* metallib, size_t size, const char* entry, uint64_t hash);
+    bool HasShader(uint64_t hash) const;
 
     // Pipeline for desc.vertex_shader / desc.fragment_shader (shader hashes). Cached.
     // desc.specialization != 0 is passed as function constant uint at index 0.
-    GpuPipeline* GetPipeline(const GpuPipelineDesc& desc);
+    // nullptr on failure; `why` (optional) then says why: a remembered verdict of the compile
+    // guard (prep::RememberedReason), "compile timed out" or "gpu pipeline build failed".
+    GpuPipeline* GetPipeline(const GpuPipelineDesc& desc, std::string* why = nullptr);
+
+    // Crash memory and the 60 s cap around pipeline compiles (macky::prep, shader_prep.hpp). With a
+    // guard set, a pipeline that is neither cached nor in an archive is compiled on a helper thread
+    // inside guard->Run (marker on disk while it runs; the caller waits at most
+    // prep::CompileGuard::kCapSeconds, then records a "timeout" verdict), and a key with a verdict
+    // for this macOS build is not compiled at all. Keys: GuardKey(desc). nullptr: no guard (the
+    // plain synchronous compile). Set it before the first GetPipeline.
+    void SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard);
+    static std::string GuardKey(const GpuPipelineDesc& desc);   // "pso:<PipelineIdentity hex>"
 
     size_t PrecompiledCount() const;   // render pipelines built so far
 
@@ -122,10 +152,29 @@ public:
     // `path` atomically (path.tmp, fsync, rename). OpenArchive adds an archive written by a
     // previous run to the lookup list so GetPipeline skips the backend compile on a hit.
     // Both return false (logged) on error; a stale or foreign archive only costs a miss.
+    // OpenArchive'd files have no index: each is asked directly for pipelines no indexed segment
+    // holds (keep them few; the indexed store below is the path for growing caches).
     bool OpenArchive(const std::string& path);
     bool SerializeArchive(const std::string& path);
-    size_t ArchiveCount() const;       // archives opened so far
-    size_t ArchiveHitCount() const;    // pipelines created straight from an opened archive
+    size_t ArchiveCount() const;       // archives opened so far (OpenArchive + indexed segments)
+    size_t ArchiveHitCount() const;    // pipelines created straight from an archive segment
+
+    // Indexed archive store (the D3D9 backend's design over MTL4Archive, metal_backend.mm
+    // "Pipeline archive store"): `dir` holds write-once segments NNNNN-<count>.mtl4archive, each
+    // with a <segment>.keys index (first line: stamp = macOS build | GPU | `stamp`, then one
+    // pipeline identity per line). A pipeline the index names is created from THAT segment only;
+    // one no index names asks no archive. Segments with another stamp, a damaged index or a file
+    // that is not a Mach-O are removed (their pipelines come back from the pipeline list).
+    // `stamp` should carry whatever changes the binaries (translator / converter identity).
+    bool OpenArchiveStore(const std::string& dir, const std::string& stamp);
+    // Writes the pipelines built since the last flush that no segment holds as one new segment.
+    // Must not overlap a compile. False when nothing was written (nothing new, an error, or a
+    // compile past the cap still running in Metal: logged; the next flush writes them).
+    bool FlushArchiveStore();
+    size_t ArchiveSegmentCount() const;
+    bool ArchiveHasPipeline(const GpuPipelineDesc& desc) const;
+    // Identity of a pipeline in the store: its desc (shader hashes name content) digested.
+    static uint64_t PipelineIdentity(const GpuPipelineDesc& desc);
 
 private:
     friend class GpuDevice;
@@ -206,6 +255,12 @@ public:
     GpuDevice& operator=(const GpuDevice&) = delete;
 
     GpuBuffer* CreateBuffer(size_t bytes, bool cpu_visible);
+    // CPU-visible buffer over caller memory (newBufferWithBytesNoCopy, no deallocator): `host`
+    // and `bytes` must be multiples of HostPageSize(). The caller keeps the memory alive until
+    // the deferred Destroy has run (CompletedValue() past the Submit after Destroy).
+    // nullptr if Metal refuses it.
+    GpuBuffer* CreateBufferNoCopy(void* host, size_t bytes);
+    static size_t HostPageSize();
     GpuTexture* CreateTexture(const GpuTextureDesc& desc);
     GpuSampler* GetSampler(const GpuSamplerDesc& desc);
     GpuDepthStencilState* GetDepthStencil(const GpuDepthStencilDesc& desc);
@@ -221,6 +276,7 @@ public:
     GpuCommandList* BeginCommandList();
     GpuTimeline Submit(GpuCommandList* list);    // commit + signalEvent(timeline)
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
+    GpuTimeline SubmittedValue() const;          // timeline of the last Submit
     void Wait(GpuTimeline t);                    // readback and tests only
 
     std::string Name() const;
@@ -228,6 +284,15 @@ public:
     bool SupportsBC() const;
 
     size_t PendingDestroyCount() const;          // diagnostics: deferred releases not yet done
+
+    // GPU feedback of every Submit (MTL4CommitOptions feedback handler, runs on a Metal thread).
+    struct Feedback {
+        uint64_t completed = 0;      // command buffers whose feedback arrived
+        uint64_t errors = 0;         // of those, failed on the GPU (each logged, first 16 in full)
+        double gpu_ms_last = 0.0;    // GPUEndTime - GPUStartTime of the last one
+        double gpu_ms_total = 0.0;
+    };
+    Feedback GetFeedback() const;
 
     // Samples counted by occlusion query `index`. false while the Submit that ended it has not
     // completed on the GPU (or the query was never ended).
