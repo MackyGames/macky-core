@@ -538,6 +538,10 @@ public:
     // host side only: the virtual clock and the guest state are untouched) until the FIFO is
     // below the high-water mark. While the device is priming the producer never waits below the
     // prebuffer (WaitForRoom), so the mark does not need to cover prebuffer + a full step.
+    // That wait is only for a guest clock that can run ahead of real time (deterministic policy).
+    // Under the executor's wall-sync policy the clock already follows real time, and the guest's
+    // threads are fibers on one host thread: the same wait froze every guest thread (65-85 % of the
+    // host in this sleep while Sims 2 opened a panel). The x86 bridge then uses AdvanceNoWait.
     static constexpr uint32_t kHighWaterFrames = 3528; // 80 ms
     static_assert(kHighWaterFrames > kPrebufferFrames, "high-water mark below the prebuffer");
     static_assert(kPrebufferFrames + kMaxMixStepFrames <= kFifoFrames, "FIFO cannot hold a priming step");
@@ -644,12 +648,42 @@ public:
     // advances the buffers, as a real device would keep playing while nobody listens.
     void Advance(uint32_t frames) {
         WaitForRoom(std::min(frames, kMaxMixStepFrames));
+        MixOrSkip(frames, kFifoFrames);
+    }
+
+    // Producer side, never waits (IDirectSound::AdvanceClockNoWait): mixes what fits under the
+    // high-water mark and returns how many frames it consumed; the caller keeps the rest pending.
+    // When more than `max_pending` would be left, the excess is consumed too, skipped as in a cut
+    // (fade-out on what was mixed, fade-in on the next segment). A cut needs mixed frames to carry
+    // the fade-out, so it may go up to kFadeFrames past the mark (the FIFO holds 150 ms).
+    uint32_t AdvanceNoWait(uint32_t frames, uint32_t max_pending) {
+        if (frames == 0) return 0;
+        if (!consumer_live_.load(std::memory_order_acquire)) { // headless: nobody drains, as Advance
+            MixOrSkip(frames, kFifoFrames);
+            return frames;
+        }
+        const uint64_t queued = fifo_write_.load(std::memory_order_relaxed) - fifo_read_.load(std::memory_order_acquire);
+        const uint32_t below_mark = queued < kHighWaterFrames ? kHighWaterFrames - static_cast<uint32_t>(queued) : 0u;
+        const uint32_t fit = std::min({frames, below_mark, kMaxMixStepFrames});
+        if (frames - fit <= max_pending) {
+            if (fit > 0) MixOrSkip(fit, fit);
+            return fit;
+        }
+        const uint32_t consume = frames - max_pending;
+        MixOrSkip(consume, std::max(fit, kFadeFrames));
+        return consume;
+    }
+
+private:
+    // Mixes min(frames, FIFO room, mix_limit, one step) into the FIFO and moves the buffers past
+    // the rest without mixing it (a cut, with fades).
+    void MixOrSkip(uint32_t frames, uint32_t mix_limit) {
         const ListenerState listener = GetListener();
         std::lock_guard<std::mutex> lock(list_mutex_); // never taken by the callback in external mode
         const uint64_t w = fifo_write_.load(std::memory_order_relaxed);
         const uint64_t r = fifo_read_.load(std::memory_order_acquire);
         const uint32_t room = kFifoFrames - static_cast<uint32_t>(w - r);
-        const uint32_t mix_frames = std::min({frames, room, kMaxMixStepFrames});
+        const uint32_t mix_frames = std::min({frames, room, kMaxMixStepFrames, mix_limit});
         st_produced_.fetch_add(frames, std::memory_order_relaxed);
         st_drop_full_.fetch_add(std::min(frames, kMaxMixStepFrames) - mix_frames, std::memory_order_relaxed);
         st_drop_cap_.fetch_add(frames - std::min(frames, kMaxMixStepFrames), std::memory_order_relaxed);
@@ -696,6 +730,7 @@ public:
         }
     }
 
+public:
     uint32_t ReadHeadless(float* out, uint32_t frames) {
         if (queue_ || !out) return 0;
         return PopFifo(out, frames);
@@ -1088,6 +1123,9 @@ public:
     void UseExternalClock() override { mixer_->SetExternal(); }
     void AdvanceClock(uint32_t output_frames) override {
         if (output_frames > 0) mixer_->Advance(output_frames);
+    }
+    uint32_t AdvanceClockNoWait(uint32_t output_frames, uint32_t max_pending) override {
+        return mixer_->AdvanceNoWait(output_frames, max_pending);
     }
     uint32_t OutputSampleRate() const override { return CoreAudioMixer::kSampleRate; }
     uint32_t OutputChannels() const override { return mixer_->OutputChannels(); }

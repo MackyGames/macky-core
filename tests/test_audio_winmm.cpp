@@ -493,46 +493,42 @@ void TestTwoDirectSoundInstances() {
     b->Release();
 }
 
-// Guest clock faster than real time (the Sims 2 main menu runs its virtual clock at ~1.6x):
-// with a live device the producer must wait for it, never drop. Before the fix the FIFO filled
-// in 400 ms and ~40% of the music was skipped in spliced chunks. MACKY_DUMP_AUDIO gives the
-// headless mixer a fake device that drains on the wall clock and records what it plays.
-// A sawtooth ring (period 4096 frames, +16 per frame) makes any skipped frame a broken step.
-void TestFastGuestClockBackpressure(const fs::path& tmp) {
-    const fs::path wav = tmp / "heard.wav";
-    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+// MACKY_DUMP_AUDIO gives the headless mixer a fake device that drains on the wall clock and
+// records what it plays. The ring is a mono sawtooth (period 4096 frames, +16 per frame), so any
+// skipped or repeated frame is a broken step in what the device played.
+struct SawtoothRig {
     macky::IDirectSound* ds = nullptr;
-    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    macky::IDirectSoundBuffer* ring = nullptr;
+    fs::path wav; // MACKY_DUMP_AUDIO base: the mixer names later instances "<base>.<n>.wav"
+};
+
+SawtoothRig StartSawtooth(const fs::path& wav) {
+    SawtoothRig rig;
+    rig.wav = wav;
+    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+    CHECK(macky::DirectSoundCreate(nullptr, &rig.ds, nullptr) == macky::DS_OK);
     unsetenv("MACKY_DUMP_AUDIO");
-    ds->UseExternalClock();
+    rig.ds->UseExternalClock();
     macky::WAVEFORMATEX mono = Pcm(1, 44100, 16);
-    macky::IDirectSoundBuffer* ring = MakeBuffer(ds, mono, 8192);
-    {
-        void* p = nullptr;
-        macky::DWORD n = 0;
-        CHECK(ring->Lock(0, 0, &p, &n, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
-        auto* s = static_cast<int16_t*>(p);
-        for (macky::DWORD i = 0; i < n / 2; ++i) s[i] = static_cast<int16_t>((static_cast<int>(i) - 2048) * 16);
-        CHECK(ring->Unlock(p, n, nullptr, 0) == macky::DS_OK);
-    }
-    CHECK(ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    rig.ring = MakeBuffer(rig.ds, mono, 8192);
+    void* p = nullptr;
+    macky::DWORD n = 0;
+    CHECK(rig.ring->Lock(0, 0, &p, &n, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+    auto* s = static_cast<int16_t*>(p);
+    for (macky::DWORD i = 0; i < n / 2; ++i) s[i] = static_cast<int16_t>((static_cast<int>(i) - 2048) * 16);
+    CHECK(rig.ring->Unlock(p, n, nullptr, 0) == macky::DS_OK);
+    CHECK(rig.ring->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    return rig;
+}
 
-    constexpr uint32_t kTick = 441;
-    constexpr uint32_t kTicks = 150; // 1.5 s of guest audio, produced as fast as the CPU allows
-    const auto t0 = std::chrono::steady_clock::now();
-    for (uint32_t i = 0; i < kTicks; ++i) ds->AdvanceClock(kTick);
-    const double produce_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    // Without backpressure this loop takes microseconds. With it, the producer can only get
-    // 80 ms (high-water mark) ahead of a device that starts after the 50 ms prebuffer: that lead
-    // is the latency a click hears on top of the AudioQueue, so it is checked tightly.
-    CHECK(produce_s >= 1.5 - 0.08 - 0.06);
-    // ...and it never stalls on a timeout (each one is 250 ms of frozen guest).
-    CHECK(produce_s <= 1.5 + 0.20);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // let the device drain the rest
-    ring->Release();
-    ds->Release(); // joins the fake device and closes the WAV
-
-    std::ifstream in(wav, std::ios::binary);
+// Lets the device drain the rest, closes the WAV and returns its left channel.
+std::vector<int16_t> StopSawtooth(SawtoothRig& rig) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    rig.ring->Release();
+    rig.ds->Release(); // joins the fake device and closes the WAV
+    fs::path path = rig.wav;
+    for (int n = 1; !fs::exists(path) && n < 64; ++n) path = rig.wav.string() + "." + std::to_string(n) + ".wav";
+    std::ifstream in(path, std::ios::binary);
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(bytes.size() > 44);
     std::vector<int16_t> left;
@@ -541,12 +537,17 @@ void TestFastGuestClockBackpressure(const fs::path& tmp) {
         std::memcpy(&l, bytes.data() + off, 2);
         left.push_back(l);
     }
+    return left;
+}
+
+// Every one of the `produced` frames reached the device in order (fades eat at most 10 ms at each
+// end): no frame skipped, none repeated.
+void CheckSawtoothIntact(const std::vector<int16_t>& left, size_t produced) {
     size_t first = 0, last = left.size();
     while (first < last && left[first] == 0) ++first;
     while (last > first && left[last - 1] == 0) --last;
-    // Every frame the guest produced reaches the device (fades eat at most 10 ms at each end).
-    CHECK(last - first + 2 >= kTicks * kTick - 2);
-    CHECK(last - first <= kTicks * kTick + 2);
+    CHECK(last - first + 2 >= produced - 2);
+    CHECK(last - first <= produced + 2);
     // Between the fades the sawtooth is intact: +16 per frame (+-1 rounding), or one wrap.
     size_t wraps = 0;
     for (size_t i = first + 441 + 1; i + 441 < last; ++i) {
@@ -554,7 +555,83 @@ void TestFastGuestClockBackpressure(const fs::path& tmp) {
         if (d < -60000) { ++wraps; continue; }
         CHECK(d >= 14 && d <= 18);
     }
-    CHECK(wraps + 1 >= (kTicks * kTick - 2 * 441) / 4096);
+    CHECK(wraps + 1 >= (produced - 2 * 441) / 4096);
+}
+
+// Guest clock faster than real time (the Sims 2 main menu ran its deterministic virtual clock at
+// ~1.6x): with a live device AdvanceClock waits for it, never drops. Before the fix the FIFO filled
+// in 400 ms and ~40% of the music was skipped in spliced chunks.
+void TestFastGuestClockBackpressure(const fs::path& tmp) {
+    SawtoothRig rig = StartSawtooth(tmp / "heard.wav");
+    constexpr uint32_t kTick = 441;
+    constexpr uint32_t kTicks = 150; // 1.5 s of guest audio, produced as fast as the CPU allows
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < kTicks; ++i) rig.ds->AdvanceClock(kTick);
+    const double produce_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    // Without backpressure this loop takes microseconds. With it, the producer can only get
+    // 80 ms (high-water mark) ahead of a device that starts after the 50 ms prebuffer: that lead
+    // is the latency a click hears on top of the AudioQueue, so it is checked tightly.
+    CHECK(produce_s >= 1.5 - 0.08 - 0.06);
+    // ...and it never stalls on a timeout (each one is 250 ms of frozen guest).
+    CHECK(produce_s <= 1.5 + 0.20);
+    CheckSawtoothIntact(StopSawtooth(rig), kTicks * kTick);
+}
+
+// Wall-synced guest clock (the x86 bridge under ClockPolicy::kWallSync): AdvanceClockNoWait never
+// sleeps, even with the FIFO at the high-water mark for the whole run, and still nothing is
+// skipped. Here the guest is 100 ms ahead of the device: 80 ms fit under the mark, the other 20 ms
+// stay pending in the caller and go in as the device drains. With AdvanceClock's wait this is
+// where every guest fiber froze (Sims 2 opening the family panel, 2026-12-06).
+void TestWallClockNoWaitKeepsCadence(const fs::path& tmp) {
+    SawtoothRig rig = StartSawtooth(tmp / "nowait.wav");
+    constexpr uint32_t kMaxPending = 2205;          // what the x86 bridge passes: 50 ms
+    constexpr uint64_t kLead = 4410;                // guest 100 ms ahead of the device
+    constexpr uint64_t kRun = 44100 + 22050;        // 1.5 s of guest audio
+    const auto t0 = std::chrono::steady_clock::now();
+    auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    uint64_t consumed = 0, max_pending_seen = 0;
+    size_t full_calls = 0;
+    double worst_call_ms = 0.0;
+    for (;;) {
+        const uint64_t target = std::min<uint64_t>(static_cast<uint64_t>(since() * 44100.0) + kLead, kRun);
+        while (consumed < target) {
+            const auto c0 = std::chrono::steady_clock::now();
+            const uint32_t done = rig.ds->AdvanceClockNoWait(static_cast<uint32_t>(target - consumed), kMaxPending);
+            worst_call_ms = std::max(worst_call_ms, std::chrono::duration<double, std::milli>(
+                                                        std::chrono::steady_clock::now() - c0).count());
+            if (done == 0) { ++full_calls; break; } // FIFO at the mark: the rest stays pending
+            consumed += done;
+        }
+        max_pending_seen = std::max(max_pending_seen, target - consumed);
+        if (consumed == kRun) break;
+        CHECK(since() < 5.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2)); // the guest's other work between calls
+    }
+    CHECK(worst_call_ms < 5.0);              // one call mixes at most 50 ms: microseconds, never a wait
+    CHECK(full_calls > 10);                  // the FIFO really was full (AdvanceClock would have slept)
+    CHECK(max_pending_seen <= kMaxPending);  // so nothing was skipped...
+    CheckSawtoothIntact(StopSawtooth(rig), kRun); // ...and the device heard every frame, in order
+}
+
+// Only the excess over max_pending is skipped, at once: a 1 s jump with a full FIFO (a host hitch
+// the executor's catch-up hands over in one piece) leaves exactly 50 ms pending, so the extra
+// latency it adds is bounded, and the call still returns without waiting.
+void TestNoWaitSkipsOnlyBeyondPending(const fs::path& tmp) {
+    SawtoothRig rig = StartSawtooth(tmp / "skip.wav");
+    constexpr uint32_t kMaxPending = 2205;
+    uint32_t filled = 0;
+    for (uint32_t d = 0; (d = rig.ds->AdvanceClockNoWait(4410 - filled, kMaxPending)) > 0;) filled += d;
+    CHECK(filled >= 3528 - 512 && filled <= 4410); // up to the 80 ms mark (the device may have drained a bit)
+    const uint32_t offered = (4410 - filled) + 44100;
+    const auto c0 = std::chrono::steady_clock::now();
+    const uint32_t done = rig.ds->AdvanceClockNoWait(offered, kMaxPending);
+    const double call_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+    CHECK(call_ms < 5.0);
+    CHECK(done == offered - kMaxPending);
+    macky::DWORD play = 0;
+    CHECK(rig.ring->GetCurrentPosition(&play, nullptr) == macky::DS_OK);
+    CHECK(play == ((filled + done) * 2u) % 8192u); // the cursor moved past the skipped frames
+    StopSawtooth(rig);
 }
 
 } // namespace
@@ -575,6 +652,8 @@ int main() {
     TestLargeClockJump();
     TestTwoDirectSoundInstances();
     TestFastGuestClockBackpressure(tmp);
+    TestWallClockNoWaitKeepsCadence(tmp);
+    TestNoWaitSkipsOnlyBeyondPending(tmp);
 
     fs::remove_all(tmp);
     std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";
