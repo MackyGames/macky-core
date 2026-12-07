@@ -15,6 +15,7 @@
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/dxgi/dxgi_device.hpp"
 #include "macky/dev_console.hpp"
+#include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 
 #include <algorithm>
@@ -476,22 +477,11 @@ private:
                              uint64_t pp);
     uint64_t CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid, uint64_t ppv, bool compute);
     D3D12PsoState ReadGraphicsState(uint64_t desc);
-    // DXGI_ADAPTER_DESC1 of an adapter object. MACKY_DXGI_VENDOR=<id> (hex 0x10DE or decimal) replaces
-    // VendorId for diagnosis only (does the game branch on the vendor?); the default stays Apple 0x106B.
+    // DXGI_ADAPTER_DESC1 of an adapter object. MACKY_DXGI_VENDOR replaces VendorId for diagnosis
+    // only, the same override every API applies (GpuVendorOverride, win32_registry.hpp).
     void AdapterDesc(const Obj& a, dxgi::DXGI_ADAPTER_DESC1& d) {
         a.adapter->GetDesc1(&d);
-        static const long vendor = [] {
-            const char* v = std::getenv("MACKY_DXGI_VENDOR");
-            char* end = nullptr;
-            const long id = v && *v ? std::strtol(v, &end, 0) : -1;
-            if (v && *v && (id < 0 || id > 0xFFFF || (end && *end))) {
-                std::fprintf(stderr, "[x64 d3d12] MACKY_DXGI_VENDOR=%s ignored (expected 0x0000..0xFFFF)\n", v);
-                return -1L;
-            }
-            if (id >= 0) std::fprintf(stderr, "[x64 d3d12] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostico; por defecto 0x106B)\n", id);
-            return id;
-        }();
-        if (vendor >= 0) d.VendorId = static_cast<uint32_t>(vendor);
+        if (const long vendor = GpuVendorOverride(); vendor >= 0) d.VendorId = static_cast<uint32_t>(vendor);
     }
     D3D12Resource* HostResource(uint64_t va) {
         Obj* o = Get(va, Kind::Resource);
@@ -3325,7 +3315,6 @@ uint64_t Bridge::SerializeRootSig(uint64_t desc_va, uint32_t version, bool versi
 constexpr uint32_t kStatusSuccess = 0, kStatusInvalidParameter = 0xC000000Du, kStatusBufferTooSmall = 0xC0000023u,
                    kStatusNotSupported = 0xC00000BBu;
 constexpr uint32_t kKmtAdapterHandle = 0x40000040u;   // D3DKMT_HANDLE of the one adapter
-constexpr uint32_t kKmtDriverVersion = 2700;          // KMT_DRIVERVERSION_WDDM_2_7
 
 const char* KmtTypeName(uint32_t t) {
     switch (t) {
@@ -3399,18 +3388,18 @@ uint64_t Bridge::KmtQueryAdapterInfo(uint64_t desc) {
         switch (type) {
             case 1:   // UMDRIVERNAME: D3DKMT_UMDFILENAMEINFO {KMTUMDVERSION Version; WCHAR UmdFileName[260]}
                 if (size < 4 + 520 || R32(data) > 3) { st = kStatusInvalidParameter; break; }
-                put_wide(data + 4, "C:\\Windows\\System32\\macky_metal_umd64.dll", 260);
+                put_wide(data + 4, kUmdPath64, 260);
                 break;
             case 8:   // ADAPTERREGISTRYINFO: AdapterString, BiosString, DacType, ChipType (WCHAR[260] each)
                 if (size < 4 * 520) { st = kStatusInvalidParameter; break; }
                 put_wide(data, a->Name(), 260);
-                put_wide(data + 520, "Apple Silicon", 260);
-                put_wide(data + 1040, "Integrated RAMDAC", 260);
+                put_wide(data + 520, kAdapterBiosString, 260);
+                put_wide(data + 1040, kAdapterDacType, 260);
                 put_wide(data + 1560, a->Name(), 260);
                 break;
             case 13:   // DRIVERVERSION: D3DKMT_DRIVERVERSION
                 if (size < 4) { st = kStatusInvalidParameter; break; }
-                W32(data, kKmtDriverVersion);
+                W32(data, kWddmDriverVersion);   // KMT_DRIVERVERSION_WDDM_2_7
                 break;
             case 15:   // ADAPTERTYPE: RenderSupported | DisplaySupported (an integrated GPU with displays)
                 if (size < 4) { st = kStatusInvalidParameter; break; }
@@ -3442,7 +3431,7 @@ void Bridge::RegisterKmtExports() {
         if (kmt_logged_.insert(fn).second)
             std::fprintf(stderr, "[x64 d3d12] %s: %u adaptador(es), LUID %08x:%08x, WDDM %u.%u -> 0x%08x\n",
                          fn.c_str(), KmtAdapter() ? 1u : 0u, static_cast<uint32_t>(dxgi::kAdapterLuid.HighPart),
-                         dxgi::kAdapterLuid.LowPart, kKmtDriverVersion / 1000, kKmtDriverVersion % 1000 / 100, st);
+                         dxgi::kAdapterLuid.LowPart, kWddmDriverVersion / 1000, kWddmDriverVersion % 1000 / 100, st);
     };
     // D3DKMTEnumAdapters2(D3DKMT_ENUMADAPTERS2*): NumAdapters (0), pAdapters (8)
     Body enum2 = [this, log_once](X64HybridExecutor& e) -> uint64_t {

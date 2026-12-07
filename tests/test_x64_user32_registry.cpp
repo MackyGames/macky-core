@@ -157,7 +157,7 @@ void TestAomKeys() {
     assert(N(g.QueryW(cls, u"DriverSupportModulesWow")) == macky::kUmdPathWow);
     const std::string drv = N(g.QueryW(cls, u"DriverVersion"));
     assert(std::stoi(drv.substr(0, drv.find('.'))) == static_cast<int>(macky::kWddmDriverVersion / 100)); // 27 = WDDM 2.7
-    assert(g.QueryW(cls, u"VendorId") == u"0x106B");
+    assert(g.QueryW(cls, u"VendorId") == u"0x106B" || std::getenv("MACKY_DXGI_VENDOR")); // the override reaches the registry too
     const std::string desc = N(g.QueryW(cls, u"DriverDesc"));
 
     // D3DKMT through the bridge: EnumAdapters2 -> handle, QueryAdapterInfo 1 / 8 / 13.

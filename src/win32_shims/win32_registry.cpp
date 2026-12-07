@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -772,11 +773,10 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
         SeedMultiSz(k, "UserModeDListDriverNameWow", {kUmdPathWow});
         SeedMultiSz(k, "DriverSupportModules", {kUmdPath64});
         SeedMultiSz(k, "DriverSupportModulesWow", {kUmdPathWow});
-        SeedSz(k, "DriverVersion", std::to_string(kWddmDriverVersion / 100) + ".20.100." +
-                                       std::to_string(kWddmDriverVersion));
+        SeedSz(k, "DriverVersion", AdapterDriverVersionString());
         SeedSz(k, "VendorId", vendor);
         SeedSz(k, "DriverDesc", id.gpu_name);
-        SeedSz(k, "ProviderName", "Apple");
+        SeedSz(k, "ProviderName", kAdapterManufacturer);
         RegCloseKey(k);
     }
     // The CPU the running executor's CPUID describes: GenuineIntel (leaf 0 of both) and the leaf 1
@@ -784,8 +784,7 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
     // so ProcessorNameString is the host's brand; ~MHz has no CPUID source either (no leaf 0x16).
     if (HKEY k = SeedKey("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0")) {
         const uint32_t sig = id.arch == WindowsGuestArch::X86 ? kX86CpuidSignature : kX64CpuidSignature;
-        const std::string brand = id.cpu_name.empty() ? Sysctl("machdep.cpu.brand_string") : id.cpu_name;
-        SeedSz(k, "ProcessorNameString", brand.empty() ? "Apple Silicon" : brand);
+        SeedSz(k, "ProcessorNameString", id.cpu_name.empty() ? HostCpuName() : id.cpu_name);
         SeedSz(k, "VendorIdentifier", "GenuineIntel");
         SeedSz(k, "Identifier", WindowsCpuIdentifier(sig));
         SeedDword(k, "~MHz", 3200); // PROVISIONAL: Apple Silicon does not publish a clock
@@ -840,15 +839,79 @@ std::string WindowsCpuIdentifier(uint32_t sig) {
 WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch) {
     WindowsRegistryIdentity id;
     id.arch = arch;
-    dxgi::DxgiFactory f;
-    std::unique_ptr<dxgi::DxgiAdapter> a;
-    if (f.EnumAdapters(0, &a) == dxgi::S_OK && a) {
-        dxgi::DXGI_ADAPTER_DESC1 d{};
-        a->GetDesc1(&d);
-        id.gpu_name = a->Name();
-        id.gpu_vendor_id = d.VendorId;
-    }
+    const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
+    id.gpu_name = gpu.name;
+    id.gpu_vendor_id = gpu.vendor_id;
     return id;
+}
+
+// ---- GPU identity ------------------------------------------------------------------------------
+
+std::string AdapterDriverVersionString() {
+    const uint16_t* v = kDriverVersionParts;
+    return std::to_string(v[0]) + "." + std::to_string(v[1]) + "." + std::to_string(v[2]) + "." +
+           std::to_string(v[3]);
+}
+
+uint64_t AdapterDriverVersionQuad() {
+    const uint16_t* v = kDriverVersionParts;
+    return (uint64_t{v[0]} << 48) | (uint64_t{v[1]} << 32) | (uint64_t{v[2]} << 16) | uint64_t{v[3]};
+}
+
+std::string AdapterDeviceIdentifierString() {
+    // GUID text: Data1 (LE u32), Data2, Data3 (LE u16), then Data4 bytes in order.
+    const uint8_t* g = kAdapterDeviceIdentifier;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g[3],
+                  g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    return buf;
+}
+
+long GpuVendorOverride() {
+    static const long vendor = [] {
+        const char* v = std::getenv("MACKY_DXGI_VENDOR");
+        if (!v || !*v) return -1L;
+        char* end = nullptr;
+        const long id = std::strtol(v, &end, 0);
+        if (id < 0 || id > 0xFFFF || (end && *end)) {
+            std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR=%s ignored (expected 0x0000..0xFFFF)\n", v);
+            return -1L;
+        }
+        std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostico; por defecto 0x106B)\n", id);
+        return id;
+    }();
+    return vendor;
+}
+
+const GpuAdapterIdentity& HostGpuAdapterIdentity() {
+    static const GpuAdapterIdentity identity = [] {
+        GpuAdapterIdentity id;
+        dxgi::DxgiFactory f;
+        std::unique_ptr<dxgi::DxgiAdapter> a;
+        if (f.EnumAdapters(0, &a) == dxgi::S_OK && a) {
+            dxgi::DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            id.name = a->Name();
+            id.vendor_id = d.VendorId;
+            id.device_id = d.DeviceId;
+            id.subsys_id = d.SubSysId;
+            id.revision = d.Revision;
+        }
+        if (const long v = GpuVendorOverride(); v >= 0) id.vendor_id = static_cast<uint32_t>(v);
+        return id;
+    }();
+    return identity;
+}
+
+std::string UmdFileName(const char* umd_path) {
+    const std::string p = umd_path ? umd_path : "";
+    const size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? p : p.substr(slash + 1);
+}
+
+std::string HostCpuName() {
+    const std::string brand = Sysctl("machdep.cpu.brand_string");
+    return brand.empty() ? "Apple Silicon" : brand;
 }
 
 // ---- A API -------------------------------------------------------------------------------------

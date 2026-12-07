@@ -3,6 +3,9 @@
 #include "macky/ddraw_presenter.hpp"
 #include "macky/x86_hybrid.hpp"
 
+#include <cstdint>
+#include <vector>
+
 namespace macky {
 
 /**
@@ -16,6 +19,10 @@ namespace macky {
  * and after writes to it. Call after LoadPe (LoadPe resets the trampoline space).
  */
 void RegisterDDrawShims(X86HybridExecutor& exec);
+
+// DDDEVICEIDENTIFIER (v2 = false, 1064 bytes) or DDDEVICEIDENTIFIER2 (v2 = true, 1068) as
+// IDirectDraw4/7::GetDeviceIdentifier writes it: the Mac's GPU (HostGpuAdapterIdentity).
+std::vector<uint8_t> DDrawDeviceIdentifierBytes(bool v2);
 
 // Where a connected DDrawPresenter puts the frame.
 enum class DDrawPresentTarget : uint32_t {

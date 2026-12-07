@@ -5,6 +5,7 @@
 
 #include "x86_shims_dxdiag.hpp"
 
+#include "macky/win32_registry.hpp"
 #include "macky/win32_system.hpp"
 
 #include <cstdio>
@@ -91,20 +92,28 @@ std::shared_ptr<DxDiag> BuildTree() {
     const int sys = d->Add(root, "DxDiag_SystemInfo");
     d->U4(sys, "dwOSMajorVersion", 6); d->U4(sys, "dwOSMinorVersion", 1); d->U4(sys, "dwOSBuildNumber", 7601);
     d->U4(sys, "dwDirectXVersionMajor", 9); d->U4(sys, "dwDirectXVersionMinor", 0); d->Str(sys, "szDirectXVersionLetter", "c");
-    d->Str(sys, "szDirectXVersionEnglish", "DirectX 9.0c"); d->Str(sys, "szProcessorEnglish", "Intel(R) Core(TM)2 CPU");
+    d->Str(sys, "szDirectXVersionEnglish", "DirectX 9.0c"); d->Str(sys, "szProcessorEnglish", HostCpuName()); // = registry ProcessorNameString
     d->Str(sys, "szPhysicalMemoryEnglish", "4096MB RAM"); // matches GlobalMemoryStatus (4095 MB) d->Str(sys, "szOSEnglish", "Windows 7");
     const int disp = d->Add(root, "DxDiag_DisplayDevices");
     const int dev = d->Add(disp, "0");
     const std::string vram_text = std::to_string(macky::kMax32BitReportedVramMB) + ".0 MB";
-    // Consistent with the D3D9 adapter identifier the bridge reports (vendor 10de, device 0611).
-    d->Str(dev, "szDescription", "NVIDIA GeForce 8800 GT"); d->Str(dev, "szManufacturer", "NVIDIA");
-    d->Str(dev, "szChipType", "GeForce 8800 GT"); d->Str(dev, "szDACType", "Integrated RAMDAC");
+    // The Mac's GPU as D3D9 GetAdapterIdentifier, DirectDraw, DXGI and the registry report it
+    // (HostGpuAdapterIdentity, win32_registry.hpp). Only the memory is capped for 32-bit games.
+    const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
+    char vendor[16], device[16], subsys[16], revision[16];
+    std::snprintf(vendor, sizeof(vendor), "0x%04X", gpu.vendor_id);
+    std::snprintf(device, sizeof(device), "0x%04X", gpu.device_id);
+    std::snprintf(subsys, sizeof(subsys), "0x%08X", gpu.subsys_id);
+    std::snprintf(revision, sizeof(revision), "0x%04X", gpu.revision);
+    d->Str(dev, "szDescription", gpu.name); d->Str(dev, "szManufacturer", kAdapterManufacturer);
+    d->Str(dev, "szChipType", gpu.name); d->Str(dev, "szDACType", kAdapterDacType);
     d->Str(dev, "szDisplayMemoryEnglish", vram_text.c_str()); d->Str(dev, "szDisplayMemoryLocalized", vram_text.c_str());
     d->U4(dev, "dwDisplayMemory", static_cast<uint32_t>(macky::kMax32BitReportedVramBytes));
     d->Str(dev, "szDedicatedMemoryEnglish", vram_text.c_str()); d->Str(dev, "szDedicatedMemoryLocalized", vram_text.c_str());
-    d->Str(dev, "szVendorId", "0x10DE"); d->Str(dev, "szDeviceId", "0x0611"); d->Str(dev, "szSubSysId", "0x00000000");
-    d->Str(dev, "szDeviceIdentifier", "{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}");
-    d->Str(dev, "szRevisionId", "0x00A2"); d->Str(dev, "szDriverName", "nvd3dum.dll"); d->Str(dev, "szDriverVersion", "8.17.12.6099");
+    d->Str(dev, "szVendorId", vendor); d->Str(dev, "szDeviceId", device); d->Str(dev, "szSubSysId", subsys);
+    d->Str(dev, "szDeviceIdentifier", AdapterDeviceIdentifierString());
+    d->Str(dev, "szRevisionId", revision); d->Str(dev, "szDriverName", UmdFileName(kUmdPathWow));
+    d->Str(dev, "szDriverVersion", AdapterDriverVersionString());
     d->Str(dev, "szDisplayModeEnglish", "800 x 600 (32 bit) (60Hz)"); d->U4(dev, "dwWidth", 800); d->U4(dev, "dwHeight", 600);
     d->U4(dev, "dwBpp", 32); d->U4(dev, "dwRefreshRate", 60); d->Str(dev, "szMonitorName", "Generic PnP Monitor");
     d->Bool(dev, "bDDAccelerationEnabled", true); d->Bool(dev, "b3DAccelerationExists", true); d->Bool(dev, "b3DAccelerationEnabled", true);
@@ -117,6 +126,24 @@ std::shared_ptr<DxDiag> BuildTree() {
 }
 
 } // namespace
+
+std::map<std::string, std::string> DxDiagStringProps(const std::string& path) {
+    const auto d = BuildTree();
+    int node = 0;
+    size_t pos = 0;
+    while (pos < path.size()) {
+        const size_t dot = path.find('.', pos);
+        const std::string name = path.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        int next = -1;
+        for (const auto& c : d->nodes[node].children) if (c.first == name) next = c.second;
+        if (next < 0) return {};
+        node = next;
+        pos = dot == std::string::npos ? path.size() : dot + 1;
+    }
+    std::map<std::string, std::string> out;
+    for (const auto& p : d->nodes[node].props) if (p.second.type == Prop::kStr) out[p.first] = p.second.str;
+    return out;
+}
 
 void RegisterDxDiagShims(X86HybridExecutor& exec) {
     auto d = BuildTree();

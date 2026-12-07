@@ -135,6 +135,53 @@ inline constexpr const char* kUmdPathWow = "C:\\Windows\\SysWOW64\\macky_metal_u
 inline constexpr const char* kDisplayClassKey =
     "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
 
+// ---- The one identity of the Mac's GPU -----------------------------------------------------
+// Every API that names the adapter answers from here: DXGI_ADAPTER_DESC1 and D3DKMT (x64),
+// IDirect3D9::GetAdapterIdentifier, DDDEVICEIDENTIFIER and DxDiag_DisplayDevices.0 (x86) and the
+// display class key of the registry. Apple, as it is: no other vendor is faked (policy "identidad
+// de GPU"); the game's minimums are met by caps and memory, not by a borrowed card name.
+
+// Driver version of the display class key, "27.20.100.2700": product 27 (= WDDM 2.7, the D3DKMT
+// DRIVERVERSION), version 20, subversion 100, build 2700. D3D9 packs it in LARGE_INTEGER
+// DriverVersion as HIWORD/LOWORD(HighPart) = product/version, HIWORD/LOWORD(LowPart) =
+// subversion/build (d3d9types.h, D3DADAPTER_IDENTIFIER9); DDDEVICEIDENTIFIER the same.
+inline constexpr uint16_t kDriverVersionParts[4] = {static_cast<uint16_t>(kWddmDriverVersion / 100), 20, 100,
+                                                     static_cast<uint16_t>(kWddmDriverVersion)};
+std::string AdapterDriverVersionString();   // "27.20.100.2700"
+uint64_t AdapterDriverVersionQuad();        // D3D9 / DirectDraw LARGE_INTEGER
+
+// Adapter GUID: D3D9 DeviceIdentifier, DirectDraw guidDeviceIdentifier and DxDiag
+// szDeviceIdentifier. The Sims 2 parses the DxDiag string with IIDFromString and compares it with
+// the D3D9 field to find the adapter's video memory: the three must stay equal. Memory order.
+inline constexpr uint8_t kAdapterDeviceIdentifier[16] = {0x3E, 0x1E, 0xB7, 0xD7, 0x51, 0x42, 0xCF, 0x11,
+                                                         0x6A, 0x6C, 0x2A, 0x32, 0x00, 0xC2, 0xCB, 0x35};
+std::string AdapterDeviceIdentifierString();   // "{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}"
+
+struct GpuAdapterIdentity {
+    std::string name = "Apple GPU";   // DxgiAdapter::Name() ("Apple M4 Max"); "Apple GPU" without Metal
+    uint32_t vendor_id = 0x106Bu;     // DXGI_ADAPTER_DESC1::VendorId (MACKY_DXGI_VENDOR replaces it)
+    uint32_t device_id = 0;           // DXGI_ADAPTER_DESC1::DeviceId: Metal publishes no PCI device id
+    uint32_t subsys_id = 0;           // DXGI_ADAPTER_DESC1::SubSysId
+    uint32_t revision = 0;            // DXGI_ADAPTER_DESC1::Revision
+};
+inline constexpr const char* kAdapterManufacturer = "Apple";            // ProviderName, szManufacturer
+inline constexpr const char* kAdapterBiosString = "Apple Silicon";      // KMTQAITYPE 8 BiosString
+inline constexpr const char* kAdapterDacType = "Integrated RAMDAC";     // KMTQAITYPE 8 DacType, szDACType
+inline constexpr const char* kAdapterDeviceName = "\\\\.\\DISPLAY1";   // D3D9 DeviceName
+
+// DXGI adapter 0 (DxgiFactory::EnumAdapters(0)), read once per process, with GpuVendorOverride()
+// applied. Thread-safe.
+const GpuAdapterIdentity& HostGpuAdapterIdentity();
+// MACKY_DXGI_VENDOR=<id> (hex 0x10DE or decimal, 0..0xFFFF): the VendorId every API reports, for
+// diagnosis only (does the game branch on the vendor?). -1 when unset or invalid (logged once).
+long GpuVendorOverride();
+// "macky_metal_umd32.dll": file name of a UMD path. The D3D9 / DirectDraw Driver field and DxDiag
+// szDriverName of a 32-bit guest are kUmdPathWow's, the UMD a WOW64 process loads.
+std::string UmdFileName(const char* umd_path);
+// The CPU brand of ProcessorNameString and DxDiag szProcessorEnglish: machdep.cpu.brand_string
+// ("Apple M4 Max"), "Apple Silicon" when the host does not say.
+std::string HostCpuName();
+
 // "Intel64 Family 6 Model 60 Stepping 3": CentralProcessor\0 Identifier for a CPUID leaf 1 EAX, as
 // 64-bit Windows writes it (a WOW64 process reads the same, HARDWARE is not redirected).
 std::string WindowsCpuIdentifier(uint32_t cpuid_signature);

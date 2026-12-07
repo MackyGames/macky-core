@@ -296,7 +296,7 @@ void TestBridge() {
     const uint64_t adapter = g.R64(out);
     const uint64_t desc1 = g.Alloc(312);
     assert(g.Hr(adapter, slot::AdapterGetDesc1, {desc1}) == S_OK);
-    assert(g.R32(desc1 + 256) == 0x106B);   // VendorId: Apple
+    assert(g.R32(desc1 + 256) == 0x106B || std::getenv("MACKY_DXGI_VENDOR"));   // VendorId: Apple
     uint16_t c0 = 0;
     g.ex.ReadMem(desc1, &c0, 2);
     assert(c0 == 'A');                      // "Apple M..." in UTF-16

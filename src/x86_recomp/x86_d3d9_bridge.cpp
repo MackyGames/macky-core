@@ -1845,9 +1845,9 @@ void BuildQueryVtable(const std::shared_ptr<Bridge>& b) {
             if (r->query_type == 8 && a[2] >= 4) out[0] = 1;                  // EVENT: TRUE
             if (r->query_type == 9 && a[2] >= 4) { uint32_t px = 1000; std::memcpy(out.data(), &px, 4); } // OCCLUSION
             if (r->query_type == 4) {
-                // D3DDEVINFO_VCACHE: what DXVK answers on an NVIDIA adapter (the one GetAdapterIdentifier
-                // reports, VendorId 0x10DE): Pattern 'CACH', OptMethod 1 (vertex cache), CacheSize 16,
-                // MagicNumber 7 (d3d9_query.cpp, D3D9Query::GetData). D3DX OptimizeMesh asks for it.
+                // D3DDEVINFO_VCACHE: what DXVK answers on any adapter: Pattern 'CACH', OptMethod 1
+                // (vertex cache), CacheSize 16, MagicNumber 7 (d3d9_query.cpp, D3D9Query::GetData).
+                // D3DX OptimizeMesh asks for it.
                 const uint32_t vc[4] = {0x48434143u, 1u, 16u, 7u};
                 std::memcpy(out.data(), vc, std::min<size_t>(out.size(), sizeof(vc)));
             }

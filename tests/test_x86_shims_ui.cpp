@@ -3,6 +3,7 @@
 // The clipboard tests use a private pasteboard: the user's real clipboard is never touched.
 
 #include "macky/d3d9.hpp"
+#include "macky/dxgi/dxgi_device.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/win32_registry.hpp"
 #include "macky/win32_system.hpp"
@@ -10,16 +11,20 @@
 #include "macky/win32_vfs.hpp"
 #include "macky/win32_window.hpp"
 #include "macky/x86_hybrid.hpp"
+#include "x86_recomp/x86_ddraw.hpp"
+#include "x86_recomp/x86_shims_dxdiag.hpp"
 #include "x86_recomp/x86_shims_ui_system.hpp"
 
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -596,6 +601,104 @@ void TestRegistrySeedX86() {
     std::cout << "[test_x86_shims_ui] registry seed for an x86 guest OK.\n";
 }
 
+// One GPU identity in every place an x86 guest can read it: D3D9 GetAdapterIdentifier, DirectDraw
+// GetDeviceIdentifier (v1 and v2), DxDiag_DisplayDevices.0, the registry's display class key and
+// DXGI adapter 0. Apple as it is (policy "identidad de GPU"): no NVIDIA name or vendor anywhere.
+void TestGpuIdentityCoherence() {
+    const macky::GpuAdapterIdentity& gpu = macky::HostGpuAdapterIdentity();
+    assert(!gpu.name.empty() && gpu.name.find("NVIDIA") == std::string::npos);
+    assert(gpu.vendor_id == 0x106Bu || std::getenv("MACKY_DXGI_VENDOR"));
+    const std::string driver = macky::UmdFileName(macky::kUmdPathWow);
+    assert(driver == "macky_metal_umd32.dll");
+    assert(macky::AdapterDriverVersionString() == "27.20.100.2700");
+    assert(macky::AdapterDriverVersionQuad() == 0x001B001400640A8Cull);
+    assert(macky::AdapterDeviceIdentifierString() == "{D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}");
+    char hex[16];
+
+    // DXGI adapter 0: the source.
+    {
+        macky::dxgi::DxgiFactory f;
+        std::unique_ptr<macky::dxgi::DxgiAdapter> a;
+        if (f.EnumAdapters(0, &a) == macky::dxgi::S_OK && a) {
+            macky::dxgi::DXGI_ADAPTER_DESC1 d{};
+            a->GetDesc1(&d);
+            assert(a->Name() == gpu.name && d.DeviceId == gpu.device_id && d.SubSysId == gpu.subsys_id);
+            assert(d.VendorId == 0x106Bu);   // DXGI itself; the override is applied by the bridges
+        }
+    }
+
+    // D3D9.
+    macky::IDirect3D9 d3d;
+    macky::D3DADAPTER_IDENTIFIER9 ident{};
+    assert(d3d.GetAdapterIdentifier(0, 0, &ident) == macky::D3D_OK);
+    assert(ident.Driver == driver && ident.Description == gpu.name);
+    assert(std::string(ident.DeviceName) == "\\\\.\\DISPLAY1");
+    assert(ident.VendorId == gpu.vendor_id && ident.DeviceId == gpu.device_id);
+    assert(ident.SubSysId == gpu.subsys_id && ident.Revision == gpu.revision);
+    assert(ident.DriverVersion == macky::AdapterDriverVersionQuad());
+    assert(std::memcmp(ident.DeviceIdentifier, macky::kAdapterDeviceIdentifier, 16) == 0);
+
+    // DirectDraw (DDDEVICEIDENTIFIER / DDDEVICEIDENTIFIER2): the same adapter field by field.
+    for (bool v2 : {false, true}) {
+        const std::vector<uint8_t> b = macky::DDrawDeviceIdentifierBytes(v2);
+        assert(b.size() == (v2 ? 1068u : 1064u));
+        assert(std::string(reinterpret_cast<const char*>(b.data())) == driver);
+        assert(std::string(reinterpret_cast<const char*>(b.data() + 512)) == gpu.name);
+        uint64_t ver = 0;
+        uint32_t vendor = 0, device = 0, subsys = 0, rev = 0;
+        std::memcpy(&ver, b.data() + 1024, 8);
+        std::memcpy(&vendor, b.data() + 1032, 4);
+        std::memcpy(&device, b.data() + 1036, 4);
+        std::memcpy(&subsys, b.data() + 1040, 4);
+        std::memcpy(&rev, b.data() + 1044, 4);
+        assert(ver == ident.DriverVersion && vendor == ident.VendorId && device == ident.DeviceId);
+        assert(subsys == ident.SubSysId && rev == ident.Revision);
+        assert(std::memcmp(b.data() + 1048, ident.DeviceIdentifier, 16) == 0);
+    }
+
+    // DxDiag: the strings the game reads, and the GUID it parses back with IIDFromString.
+    auto dev = macky::DxDiagStringProps("DxDiag_DisplayDevices.0");
+    assert(dev["szDescription"] == gpu.name && dev["szChipType"] == gpu.name);
+    assert(dev["szManufacturer"] == "Apple" && dev["szDACType"] == "Integrated RAMDAC");
+    std::snprintf(hex, sizeof(hex), "0x%04X", ident.VendorId);
+    assert(dev["szVendorId"] == hex);
+    std::snprintf(hex, sizeof(hex), "0x%04X", ident.DeviceId);
+    assert(dev["szDeviceId"] == hex);
+    assert(dev["szDriverName"] == driver && dev["szDriverVersion"] == "27.20.100.2700");
+    uint8_t g[16];
+    assert(macky::ParseGuidString(macky::RegistryWiden(dev["szDeviceIdentifier"]), g));
+    assert(std::memcmp(g, ident.DeviceIdentifier, 16) == 0);
+    // Video memory is unchanged: the 32-bit cap.
+    assert(dev["szDisplayMemoryEnglish"] == std::to_string(macky::kMax32BitReportedVramMB) + ".0 MB");
+    assert(macky::kMax32BitReportedVramMB == 2047u);
+
+    // Registry: display class key and CentralProcessor\0, as an x86 executor seeds them.
+    macky::Win32Registry::Instance().Clear();
+    macky::SeedWindowsRegistry(macky::DefaultWindowsRegistryIdentity(macky::WindowsGuestArch::X86));
+    auto query = [](const char* path, const char* name) {
+        macky::HKEY k = nullptr;
+        assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, path, 0, macky::KEY_READ, &k) == 0);
+        char buf[512] = {};
+        macky::DWORD cb = sizeof(buf) - 2, type = 0;
+        assert(macky::RegQueryValueExA(k, name, nullptr, &type, reinterpret_cast<macky::BYTE*>(buf), &cb) == 0);
+        macky::RegCloseKey(k);
+        return std::string(buf);   // REG_MULTI_SZ: its first string
+    };
+    assert(query(macky::kDisplayClassKey, "DriverDesc") == gpu.name);
+    std::snprintf(hex, sizeof(hex), "0x%04X", ident.VendorId);
+    assert(query(macky::kDisplayClassKey, "VendorId") == hex);
+    assert(query(macky::kDisplayClassKey, "DriverVersion") == dev["szDriverVersion"]);
+    assert(query(macky::kDisplayClassKey, "ProviderName") == dev["szManufacturer"]);
+    assert(macky::UmdFileName(query(macky::kDisplayClassKey, "UserModeDriverNameWow").c_str()) == driver);
+    const std::string cpu = query("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString");
+    assert(cpu == macky::HostCpuName());
+    assert(macky::DxDiagStringProps("DxDiag_SystemInfo")["szProcessorEnglish"] == cpu);
+    macky::Win32Registry::Instance().Clear();
+    std::cout << "[test_x86_shims_ui] GPU identity: \"" << gpu.name << "\" vendor " << dev["szVendorId"] << " device "
+              << dev["szDeviceId"] << ", " << driver << " " << dev["szDriverVersion"] << ", CPU \"" << cpu
+              << "\", same in D3D9, DirectDraw, DxDiag, DXGI and the registry OK.\n";
+}
+
 int main() {
     TestPureHelpers();
     TestSpiAndMetrics();
@@ -606,6 +709,7 @@ int main() {
     TestClipboardPasteIntoGame();
     TestClipboardHandleFromPasteboard();
     TestRegistrySeedX86();
+    TestGpuIdentityCoherence();
     std::cout << "[test_x86_shims_ui] all OK.\n";
     return 0;
 }

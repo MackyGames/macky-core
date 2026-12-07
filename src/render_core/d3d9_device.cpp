@@ -1,5 +1,6 @@
 #include "macky/d3d9.hpp"
 #include "macky/render_core.hpp"
+#include "macky/win32_registry.hpp"
 
 #include <cstring>
 #include <vector>
@@ -333,18 +334,21 @@ HRESULT IDirect3D9::GetAdapterIdentifier(UINT adapter, DWORD /*flags*/, D3DADAPT
         return D3DERR_INVALIDCALL;
     }
     std::memset(identifier, 0, sizeof(D3DADAPTER_IDENTIFIER9));
-    // Report a high-end D3D9 GPU profile recognized by classic games like The Sims 2 (Video Cards.sgr)
-    std::strncpy(identifier->Driver, "nvd3dum.dll", sizeof(identifier->Driver) - 1);
-    std::strncpy(identifier->Description, "NVIDIA GeForce 8800 GT (MackyCore Metal)", sizeof(identifier->Description) - 1);
-    std::strncpy(identifier->DeviceName, "\\\\.\\DISPLAY1", sizeof(identifier->DeviceName) - 1);
-    identifier->VendorId = 0x10DEu;
-    identifier->DeviceId = 0x0611u;
-    // {D7B71E3E-4251-11CF-6A6C-2A3200C2CB35}: the same GUID DxDiag reports as szDeviceIdentifier
-    // (x86_shims_dxdiag.cpp). The game parses that string with IIDFromString and compares it with
-    // this field to find the adapter's DxDiag entry (video memory); the two must stay equal.
-    static const uint8_t kAdapterGuid[16] = {0x3E, 0x1E, 0xB7, 0xD7, 0x51, 0x42, 0xCF, 0x11,
-                                             0x6A, 0x6C, 0x2A, 0x32, 0x00, 0xC2, 0xCB, 0x35};
-    std::memcpy(identifier->DeviceIdentifier, kAdapterGuid, sizeof(kAdapterGuid));
+    // The Mac's GPU as it is (HostGpuAdapterIdentity): the same name, vendor, device, driver and
+    // GUID as DirectDraw, DxDiag, DXGI and the registry's display class key. Driver is the 32-bit
+    // UMD the registry lists for WOW64 (kUmdPathWow). DeviceIdentifier equals DxDiag
+    // szDeviceIdentifier: The Sims 2 parses that string with IIDFromString and compares it with
+    // this field to find the adapter's DxDiag entry (video memory).
+    const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
+    std::strncpy(identifier->Driver, UmdFileName(kUmdPathWow).c_str(), sizeof(identifier->Driver) - 1);
+    std::strncpy(identifier->Description, gpu.name.c_str(), sizeof(identifier->Description) - 1);
+    std::strncpy(identifier->DeviceName, kAdapterDeviceName, sizeof(identifier->DeviceName) - 1);
+    identifier->DriverVersion = AdapterDriverVersionQuad();
+    identifier->VendorId = gpu.vendor_id;
+    identifier->DeviceId = gpu.device_id;
+    identifier->SubSysId = gpu.subsys_id;
+    identifier->Revision = gpu.revision;
+    std::memcpy(identifier->DeviceIdentifier, kAdapterDeviceIdentifier, sizeof(kAdapterDeviceIdentifier));
     return D3D_OK;
 }
 

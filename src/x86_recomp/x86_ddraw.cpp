@@ -11,6 +11,7 @@
 
 #include "macky/ddraw_blit.hpp"
 #include "macky/ddraw_types.hpp"
+#include "macky/win32_registry.hpp"
 #include "macky/win32_system.hpp"
 
 #include <algorithm>
@@ -770,17 +771,11 @@ void WriteCaps(State& st, uint32_t va) {
 
 // DDDEVICEIDENTIFIER (IDirectDraw4, 1064 bytes) / DDDEVICEIDENTIFIER2 (IDirectDraw7, 1068):
 // szDriver[512], szDescription[512], liDriverVersion, dwVendorId, dwDeviceId, dwSubSysId,
-// dwRevision, guidDeviceIdentifier (+ dwWHQLLevel). Same adapter as IDirect3D9::GetAdapterIdentifier.
+// dwRevision, guidDeviceIdentifier (+ dwWHQLLevel). Same adapter as IDirect3D9::GetAdapterIdentifier
+// (HostGpuAdapterIdentity, win32_registry.hpp).
 uint32_t WriteDeviceIdentifier(State& st, uint32_t va, bool v2) {
     if (!va) return H(DDERR_INVALIDPARAMS);
-    std::vector<uint8_t> buf(v2 ? 1068u : 1064u, 0);
-    const char driver[] = "nvd3dum.dll";
-    const char desc[] = "NVIDIA GeForce 8800 GT (MackyCore Metal)";
-    std::memcpy(buf.data(), driver, sizeof(driver));
-    std::memcpy(buf.data() + 512, desc, sizeof(desc));
-    const uint32_t vendor = 0x10DEu, device = 0x0611u;
-    std::memcpy(buf.data() + 1032, &vendor, 4);
-    std::memcpy(buf.data() + 1036, &device, 4);
+    const std::vector<uint8_t> buf = DDrawDeviceIdentifierBytes(v2);
     st.E().WriteGuestBytes(va, buf.data(), buf.size());
     return H(DD_OK);
 }
@@ -1500,6 +1495,22 @@ bool SetDDrawPresenter(X86HybridExecutor& exec, ddraw::DDrawPresenter* presenter
         if (State::IsVisiblePrimary(s)) st->PresentToPresenter(s);
     }
     return true;
+}
+
+std::vector<uint8_t> DDrawDeviceIdentifierBytes(bool v2) {
+    std::vector<uint8_t> buf(v2 ? 1068u : 1064u, 0);
+    const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
+    const std::string driver = UmdFileName(kUmdPathWow);
+    std::memcpy(buf.data(), driver.c_str(), std::min<size_t>(driver.size(), 511));
+    std::memcpy(buf.data() + 512, gpu.name.c_str(), std::min<size_t>(gpu.name.size(), 511));
+    const uint64_t version = AdapterDriverVersionQuad();
+    std::memcpy(buf.data() + 1024, &version, 8);
+    std::memcpy(buf.data() + 1032, &gpu.vendor_id, 4);
+    std::memcpy(buf.data() + 1036, &gpu.device_id, 4);
+    std::memcpy(buf.data() + 1040, &gpu.subsys_id, 4);
+    std::memcpy(buf.data() + 1044, &gpu.revision, 4);
+    std::memcpy(buf.data() + 1048, kAdapterDeviceIdentifier, 16);
+    return buf;
 }
 
 } // namespace macky
