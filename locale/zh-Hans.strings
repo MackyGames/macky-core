@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {1} 帧中 {0} 帧超过 {2} ms · 最差 +{3} 
 macky.devconsole.value.frozen = {0} 帧超过 700 ms
 macky.devconsole.value.no_frames = 尚未呈现任何帧
 macky.devconsole.budget.auto = 显示器（{0} Hz）
+macky.devconsole.budget.game = 游戏（{0} Hz）
 macky.devconsole.counters.title = 计数器
 macky.devconsole.counters.empty_title = 没有计数器
 macky.devconsole.counters.empty_body = 图形桥发布数据后会显示在这里。

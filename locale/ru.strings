@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} из {1} дольше {2} мс · худш�
 macky.devconsole.value.frozen = {0} дольше 700 мс
 macky.devconsole.value.no_frames = ещё ни один кадр не показан
 macky.devconsole.budget.auto = Экран ({0} Гц)
+macky.devconsole.budget.game = Игра ({0} Гц)
 macky.devconsole.counters.title = Счётчики
 macky.devconsole.counters.empty_title = Нет счётчиков
 macky.devconsole.counters.empty_body = Появляются, когда графический мост публикует данные.

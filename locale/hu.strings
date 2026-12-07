@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {1}-ból {0} több mint {2} ms · legrosszabb +
 macky.devconsole.value.frozen = {0} 700 ms felett
 macky.devconsole.value.no_frames = még nem jelent meg képkocka
 macky.devconsole.budget.auto = Kijelző ({0} Hz)
+macky.devconsole.budget.game = Játék ({0} Hz)
 macky.devconsole.counters.title = Számlálók
 macky.devconsole.counters.empty_title = Nincsenek számlálók
 macky.devconsole.counters.empty_body = Akkor jelennek meg, amikor egy grafikus híd adatot közöl.

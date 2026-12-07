@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {1}개 중 {0}개가 {2} ms 초과 · 최악 +{
 macky.devconsole.value.frozen = 700 ms 초과 {0}개
 macky.devconsole.value.no_frames = 아직 표시된 프레임이 없어요
 macky.devconsole.budget.auto = 디스플레이 ({0} Hz)
+macky.devconsole.budget.game = 게임 ({0} Hz)
 macky.devconsole.counters.title = 카운터
 macky.devconsole.counters.empty_title = 카운터 없음
 macky.devconsole.counters.empty_body = 그래픽 브리지가 데이터를 게시하면 나타나요.

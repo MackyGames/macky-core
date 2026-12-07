@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0}/{1} yli {2} ms · pahin +{3} ms · {4} ms/s
 macky.devconsole.value.frozen = {0} yli 700 ms
 macky.devconsole.value.no_frames = yhtään kuvaa ei ole vielä esitetty
 macky.devconsole.budget.auto = Näyttö ({0} Hz)
+macky.devconsole.budget.game = Peli ({0} Hz)
 macky.devconsole.counters.title = Laskurit
 macky.devconsole.counters.empty_title = Ei laskureita
 macky.devconsole.counters.empty_body = Ne näkyvät, kun grafiikkasilta julkaisee tietoja.

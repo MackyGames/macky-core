@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} van {1} boven {2} ms · ergste +{3} ms · {
 macky.devconsole.value.frozen = {0} boven 700 ms
 macky.devconsole.value.no_frames = nog geen frame getoond
 macky.devconsole.budget.auto = Scherm ({0} Hz)
+macky.devconsole.budget.game = Spel ({0} Hz)
 macky.devconsole.counters.title = Tellers
 macky.devconsole.counters.empty_title = Geen tellers
 macky.devconsole.counters.empty_body = Ze verschijnen zodra een grafische brug gegevens publiceert.

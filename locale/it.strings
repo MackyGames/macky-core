@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} su {1} oltre {2} ms · peggiore +{3} ms · 
 macky.devconsole.value.frozen = {0} oltre 700 ms
 macky.devconsole.value.no_frames = nessun frame presentato finora
 macky.devconsole.budget.auto = Schermo ({0} Hz)
+macky.devconsole.budget.game = Gioco ({0} Hz)
 macky.devconsole.counters.title = Contatori
 macky.devconsole.counters.empty_title = Nessun contatore
 macky.devconsole.counters.empty_body = Compaiono quando un bridge grafico pubblica dati.

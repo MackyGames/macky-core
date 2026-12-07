@@ -374,6 +374,7 @@ struct PanelHooks {
     std::function<Snapshot()> poll;               // takes a fresh sample and returns the snapshot
     LogRing* log = nullptr;
     std::string title;
+    double game_budget_ms = 0.0;  // Options::frame_budget_ms (> 0: the game fixed it; the selector's first item says so)
 };
 void InstallMenuAndPanel(const PanelHooks& hooks);
 // Refresh rate of the main display in Hz (0 if unknown). Main thread.

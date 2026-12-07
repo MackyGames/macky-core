@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {1} 個影格中 {0} 個超過 {2} ms · 最差
 macky.devconsole.value.frozen = {0} 個超過 700 ms
 macky.devconsole.value.no_frames = 尚未呈現任何影格
 macky.devconsole.budget.auto = 顯示器（{0} Hz）
+macky.devconsole.budget.game = 遊戲（{0} Hz）
 macky.devconsole.counters.title = 計數器
 macky.devconsole.counters.empty_title = 沒有計數器
 macky.devconsole.counters.empty_body = 圖形橋接發布資料後會顯示在這裡。

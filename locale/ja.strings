@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {1} 中 {0} が {2} ms 超過 · 最悪 +{3} ms
 macky.devconsole.value.frozen = 700 ms 超が {0}
 macky.devconsole.value.no_frames = まだフレームが表示されていません
 macky.devconsole.budget.auto = ディスプレイ ({0} Hz)
+macky.devconsole.budget.game = ゲーム ({0} Hz)
 macky.devconsole.counters.title = カウンタ
 macky.devconsole.counters.empty_title = カウンタなし
 macky.devconsole.counters.empty_body = グラフィックスブリッジがデータを公開すると表示されます。

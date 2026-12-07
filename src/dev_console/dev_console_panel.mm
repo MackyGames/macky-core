@@ -260,8 +260,15 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
     _budget = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     _budget.controlSize = NSControlSizeSmall;
     _budget.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    const double hz = macky::devconsole::ui::MainDisplayRefreshHz();
-    [_budget addItemWithTitle:NS(macky::L("macky.devconsole.budget.auto", {static_cast<long long>(hz > 1 ? hz + 0.5 : 60)}))];
+    // First item = what the budget is when nothing is pinned: the game's own (Options::frame_budget_ms)
+    // when it set one, otherwise the display refresh. It must name the rate actually used.
+    if (_hooks.game_budget_ms > 0.0) {
+        [_budget addItemWithTitle:NS(macky::L("macky.devconsole.budget.game",
+                                              {static_cast<long long>(1000.0 / _hooks.game_budget_ms + 0.5)}))];
+    } else {
+        const double hz = macky::devconsole::ui::MainDisplayRefreshHz();
+        [_budget addItemWithTitle:NS(macky::L("macky.devconsole.budget.auto", {static_cast<long long>(hz > 1 ? hz + 0.5 : 60)}))];
+    }
     for (NSNumber* n in @[@30, @60, @90, @120])
         [_budget addItemWithTitle:[NSString stringWithFormat:@"%@ Hz  (%.1f ms)", n, 1000.0 / n.doubleValue]];
     _budget.target = self;

@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} z {1} powyżej {2} ms · najgorsza +{3} ms 
 macky.devconsole.value.frozen = {0} powyżej 700 ms
 macky.devconsole.value.no_frames = nie wyświetlono jeszcze żadnej klatki
 macky.devconsole.budget.auto = Ekran ({0} Hz)
+macky.devconsole.budget.game = Gra ({0} Hz)
 macky.devconsole.counters.title = Liczniki
 macky.devconsole.counters.empty_title = Brak liczników
 macky.devconsole.counters.empty_body = Pojawiają się, gdy most graficzny publikuje dane.

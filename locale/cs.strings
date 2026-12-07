@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} z {1} přes {2} ms · nejhorší +{3} ms ·
 macky.devconsole.value.frozen = {0} přes 700 ms
 macky.devconsole.value.no_frames = zatím nebyl zobrazen žádný snímek
 macky.devconsole.budget.auto = Displej ({0} Hz)
+macky.devconsole.budget.game = Hra ({0} Hz)
 macky.devconsole.counters.title = Čítače
 macky.devconsole.counters.empty_title = Žádné čítače
 macky.devconsole.counters.empty_body = Objeví se, když grafický most zveřejní data.

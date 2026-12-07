@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} av {1} over {2} ms · verste +{3} ms · {4}
 macky.devconsole.value.frozen = {0} over 700 ms
 macky.devconsole.value.no_frames = ingen bilder vist ennå
 macky.devconsole.budget.auto = Skjerm ({0} Hz)
+macky.devconsole.budget.game = Spill ({0} Hz)
 macky.devconsole.counters.title = Tellere
 macky.devconsole.counters.empty_title = Ingen tellere
 macky.devconsole.counters.empty_body = De vises når en grafikkbro publiserer data.

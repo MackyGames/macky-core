@@ -30,6 +30,7 @@ macky.devconsole.value.hitches = {0} จาก {1} เกิน {2} ms · แย
 macky.devconsole.value.frozen = {0} เกิน 700 ms
 macky.devconsole.value.no_frames = ยังไม่มีเฟรมที่แสดง
 macky.devconsole.budget.auto = หน้าจอ ({0} Hz)
+macky.devconsole.budget.game = เกม ({0} Hz)
 macky.devconsole.counters.title = ตัวนับ
 macky.devconsole.counters.empty_title = ไม่มีตัวนับ
 macky.devconsole.counters.empty_body = จะแสดงเมื่อบริดจ์กราฟิกเผยแพร่ข้อมูล

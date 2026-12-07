@@ -594,6 +594,7 @@ bool Install(const Options& opt) {
     ui::PanelHooks hooks;
     hooks.log = ring;
     hooks.title = L("macky.devconsole.title", {opt.app_name});
+    hooks.game_budget_ms = option_budget;
     hooks.poll = [agg, frames, counters, probe, t0, option_budget]() {
         Sample s;
         s.t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
