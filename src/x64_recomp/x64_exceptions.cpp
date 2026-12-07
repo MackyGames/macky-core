@@ -167,8 +167,16 @@ struct X64ExceptionState {
     std::vector<FunctionTable> tables;
     uint64_t pdata_image = 0, pdata_va = 0;
     uint32_t pdata_count = 0;
-    std::vector<Dispatch> dispatches;
-    std::vector<Active> active;
+    // Deliveries in progress belong to the thread that faulted (two guest threads may each be inside a handler):
+    // keyed by guest thread id, read through Local().
+    struct PerThread {
+        std::vector<Dispatch> dispatches;
+        std::vector<Active> active;
+    };
+    std::unordered_map<uint32_t, PerThread> per_thread;
+    const X64HybridExecutor* owner = nullptr;
+    PerThread& Local() { return per_thread[owner ? owner->CurrentThreadId() : 0]; }
+    const PerThread& Local() const { return const_cast<X64ExceptionState*>(this)->Local(); }
     X64ExceptionStats stats;
     // trace
     bool trace_on = false, trace_print = true;
@@ -311,21 +319,21 @@ void TraceDeliver(X64HybridExecutor& ex, X64ExceptionState& st, uint32_t code, u
             ++st.trace_dropped;
         }
     }
-    if (st.active.size() < 64) st.active.push_back(std::move(a));
+    if (st.Local().active.size() < 64) st.Local().active.push_back(std::move(a));
 }
 
 // Whether the innermost delivery opened a new log entry: only then are handler / outcome strings built,
 // so repeated traps at the same (code, rip) allocate nothing.
-bool TraceWants(const X64ExceptionState& st) { return st.trace_on && !st.active.empty() && st.active.back().trace >= 0; }
+bool TraceWants(const X64ExceptionState& st) { return st.trace_on && !st.Local().active.empty() && st.Local().active.back().trace >= 0; }
 
 void TraceHandler(X64ExceptionState& st, const std::string& handler) {
-    if (TraceWants(st)) st.active.back().handler = handler;
+    if (TraceWants(st)) st.Local().active.back().handler = handler;
 }
 
 void TraceResolve(X64ExceptionState& st, const char* outcome, uint64_t rip) {
-    if (st.active.empty()) return;
-    X64ExceptionState::Active a = std::move(st.active.back());
-    st.active.pop_back();
+    if (st.Local().active.empty()) return;
+    X64ExceptionState::Active a = std::move(st.Local().active.back());
+    st.Local().active.pop_back();
     if (a.trace < 0) return;
     X64ExceptionTraceEntry& e = st.trace[static_cast<size_t>(a.trace)];
     e.handler = a.handler.empty() ? "none" : a.handler;
@@ -591,7 +599,7 @@ bool VirtualUnwind(const X64HybridExecutor& ex, uint32_t type, uint64_t base, ui
 // The caller frame of a guest call made by a shim (CallGuest sentinel at `depth`): the shim's own caller,
 // or, for the handlers of an exception being dispatched, the faulting context itself.
 bool CrossGuestCall(X64HybridExecutor& ex, X64ExceptionState& st, int depth, X64CpuState& ctx) {
-    for (auto it = st.dispatches.rbegin(); it != st.dispatches.rend(); ++it) {
+    for (auto it = st.Local().dispatches.rbegin(); it != st.Local().dispatches.rend(); ++it) {
         if (it->handler_depth == depth) return X64ReadContext(ex, it->ctx_va, ctx);
     }
     const uint64_t rsp = ex.GuestCallerRsp(depth);
@@ -616,8 +624,8 @@ uint64_t Reserve(X64HybridExecutor& ex, uint64_t bytes, uint64_t& base) {
 
 struct DispatchScope {
     X64ExceptionState& st;
-    DispatchScope(X64ExceptionState& s, int depth, uint64_t ctx, uint64_t rec) : st(s) { st.dispatches.push_back({depth, ctx, rec}); }
-    ~DispatchScope() { st.dispatches.pop_back(); }
+    DispatchScope(X64ExceptionState& s, int depth, uint64_t ctx, uint64_t rec) : st(s) { st.Local().dispatches.push_back({depth, ctx, rec}); }
+    ~DispatchScope() { st.Local().dispatches.pop_back(); }
 };
 
 enum class Outcome { Handled, Unhandled, Stopped, Exited };
@@ -1054,8 +1062,7 @@ void X64HybridExecutor::ResetExceptions() {
     st.tables.clear();
     st.pdata_image = st.pdata_va = 0;
     st.pdata_count = 0;
-    st.dispatches.clear();
-    st.active.clear();
+    st.per_thread.clear();
 }
 
 bool X64HybridExecutor::DeliverException(const X64CpuException& e) {
@@ -1067,7 +1074,7 @@ bool X64HybridExecutor::DeliverException(const X64CpuException& e) {
     rec.nparams = e.nparams;
     rec.info[0] = e.params[0];
     rec.info[1] = e.params[1];
-    X64CpuState ctx = cpu_;
+    X64CpuState ctx = T().cpu;
     ctx.rip = e.context_rip;
     X64CpuState entry;
     if (!BuildDispatchFrame(*this, *st, rec, ctx, entry)) return false;
@@ -1076,7 +1083,7 @@ bool X64HybridExecutor::DeliverException(const X64CpuException& e) {
     uint64_t hook = 0;
     if (st->trace_on) ReadU64(Wow64PrepareForExceptionSlot(), hook); // only the log names it
     TraceDeliver(*this, *st, e.code, e.address, hook);
-    cpu_ = entry;
+    T().cpu = entry;
     return true;
 }
 
@@ -1092,6 +1099,7 @@ void RegisterX64ExceptionShims(X64HybridExecutor& ex) {
     }
     X64ExceptionState* st = ex.ExceptionState();
     st->installed = true;
+    st->owner = &ex;
     auto ret = [](X64CpuState& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; };
     // Per-trap traffic stays out of the import log (diagnostics: SetX64ExceptionTrace / X64ExceptionCounters).
     ex.SetQuietImport("ntdll.dll", "KiUserExceptionDispatcher");

@@ -33,7 +33,7 @@ constexpr uint32_t kStatusInvalidHandle = 0xC0000008;
 constexpr uint32_t kStatusInvalidParameter = 0xC000000D;
 constexpr uint32_t kStatusAccessViolation = 0xC0000005;
 
-void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(X64HybridExecutor::kTebVa + kTebLastError, code); }
+void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(ex.Teb() + kTebLastError, code); }
 void Ret(X64CpuState& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; }
 
 // ---- monitors ----------------------------------------------------------------------------------

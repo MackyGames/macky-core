@@ -24,7 +24,7 @@ constexpr uint16_t kAllGroups = 0xFFFF;
 // Nominal associativity: sysctl does not report it, and 0 would break set-count arithmetic in the guest.
 constexpr uint8_t kNominalWays = 8;
 
-void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(X64HybridExecutor::kTebVa + kTebLastError, code); }
+void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(ex.Teb() + kTebLastError, code); }
 void Ret(X64CpuState& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; }
 
 uint64_t ReadSysctl(const std::string& name) {

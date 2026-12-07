@@ -128,7 +128,7 @@ void RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed,
     st->stream = seed.value_or(0);
 
     auto ret = [](X64CpuState& cpu, uint64_t v) { cpu.gpr[X64CpuState::RAX] = v; };
-    auto last_error = [](E& e, uint32_t err) { return e.WriteU32(E::kTebVa + kTebLastError, err); };
+    auto last_error = [](E& e, uint32_t err) { return e.WriteU32(e.Teb() + kTebLastError, err); };
     auto fail = [ret, last_error](X64CpuState& cpu, E& e, uint32_t err) {
         ret(cpu, 0);
         return last_error(e, err);

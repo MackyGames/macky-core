@@ -372,7 +372,7 @@ void RegisterX64TimeShims(X64HybridExecutor& ex, std::optional<X64TimeZone> zone
     auto ret = [](X64CpuState& cpu, uint64_t v) { cpu.gpr[X64CpuState::RAX] = v; };
     auto fail = [ret](X64CpuState& cpu, E& e, uint32_t err) {
         ret(cpu, 0);
-        return e.WriteU32(E::kTebVa + kTebLastError, err);
+        return e.WriteU32(e.Teb() + kTebLastError, err);
     };
     auto read_st = [](E& e, uint64_t va, X64SystemTime& out) {
         uint8_t b[16];

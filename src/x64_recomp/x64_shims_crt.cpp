@@ -17,8 +17,11 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -98,8 +101,9 @@ struct State {
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
         uint32_t owner = 0, recursion = 0; // mutex
-        uint32_t thread_id = 0;            // thread
-        uint32_t suspend_count = 0;        // thread (CREATE_SUSPENDED / NtSuspendThread)
+        bool abandoned = false;            // mutex whose owner thread ended (the next wait gets WAIT_ABANDONED)
+        uint32_t thread_id = 0;            // thread (signaled once it ended, with exit_code)
+        uint32_t exit_code = 0x103;        // thread: STILL_ACTIVE while it runs
         // Section backed by the paging file: contents live here while no view is mapped.
         std::vector<uint8_t> section_bytes;
         uint32_t section_protect = 0;
@@ -116,6 +120,15 @@ struct State {
     };
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> handles;
     std::vector<uint32_t> hidden_threads; // NtSetInformationThread(ThreadHideFromDebugger)
+    // Condition variables (Win32 CONDITION_VARIABLE and msvcp140 _Cnd_t), keyed by guest address. Each sleeper
+    // takes a ticket; a wake moves the oldest ticket (or all of them) from `waiting` to `woken`. Only the holder of
+    // the execution token touches them.
+    struct CondVar {
+        uint64_t next_ticket = 1;
+        std::deque<uint64_t> waiting;
+        std::unordered_set<uint64_t> woken;
+    };
+    std::unordered_map<uint64_t, CondVar> condvars;
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> section_views; // view base -> section
     uint64_t NewHandle(std::shared_ptr<KObject> obj) {
         const uint64_t h = next_handle;
@@ -124,10 +137,11 @@ struct State {
         return h;
     }
     uint64_t next_handle = 0x100;
-    // The objects the pseudo handles (-1, -2) stand for, made on the first DuplicateHandle of one.
-    std::shared_ptr<KObject> self_process, self_thread;
-    uint32_t next_thread_id = X64HybridExecutor::kGuestThreadId + 4;
-    // Every thread of the process besides the main one, in creation order (they never exit).
+    // The objects the pseudo handles (-1, -2) stand for, made on the first DuplicateHandle of one (the thread's
+    // per guest thread id).
+    std::shared_ptr<KObject> self_process;
+    std::unordered_map<uint32_t, std::shared_ptr<KObject>> self_threads;
+    // Every thread of the process besides the main one, in creation order.
     struct ThreadRecord {
         uint32_t id = 0;
         uint64_t start = 0;
@@ -138,14 +152,17 @@ struct State {
     GuestPathMap paths;
 };
 
-// A thread the guest creates (CreateThread, _beginthreadex, NtCreateThreadEx): recorded with a
-// handle and an id, never scheduled (the executor runs one thread). Returns the handle.
-uint64_t NewGuestThread(State& st, X64CrtShimStats* stats, uint64_t start, uint64_t param, uint32_t* id_out) {
+// A thread the guest creates (CreateThread, _beginthreadex, NtCreateThreadEx): a guest thread of the executor (its
+// own TEB, stack and host pthread; X64HybridExecutor::CreateGuestThread) behind a Thread object, which is signaled
+// when it ends (the executor's thread exit hook). Returns the handle, 0 if the thread cannot be made.
+uint64_t NewGuestThread(X64HybridExecutor& ex, State& st, X64CrtShimStats* stats, uint64_t start, uint64_t param, uint32_t* id_out,
+                        const X64HybridExecutor::ThreadOptions& options = {}) {
+    X64Thread* t = ex.CreateGuestThread(start, param, options);
+    if (!t) return 0;
     auto o = std::make_shared<State::KObject>();
     o->kind = State::KObject::Thread;
     const uint64_t h = st.NewHandle(o);
-    const uint32_t id = st.next_thread_id;
-    st.next_thread_id += 4;
+    const uint32_t id = t->id;
     o->thread_id = id;
     if (id_out) *id_out = id;
     if (stats) stats->threads.push_back({start, param, h, id});
@@ -206,7 +223,7 @@ uint64_t AllocInt(X64HybridExecutor& ex, uint32_t v) {
     return va;
 }
 
-void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(X64HybridExecutor::kTebVa + kTebLastError, code); }
+void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(ex.Teb() + kTebLastError, code); }
 
 // Copies n bytes guest -> guest, through host pointers when both ranges sit in one segment.
 bool GuestMove(X64HybridExecutor& ex, uint64_t dst, uint64_t src, uint64_t n) {
@@ -689,8 +706,9 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         return status;
     });
     // Thread handle -> thread id (the current thread's pseudo handle, or a handle CreateThread returned).
-    auto thread_id = [st](uint64_t h) -> uint32_t {
-        if (h == kCurrentThreadPseudo) return X64HybridExecutor::kGuestThreadId;
+    X64HybridExecutor* e_cur = &ex;
+    auto thread_id = [st, e_cur](uint64_t h) -> uint32_t {
+        if (h == kCurrentThreadPseudo) return e_cur->CurrentThreadId();
         auto it = st->handles.find(h);
         return it != st->handles.end() && it->second->kind == State::KObject::Thread ? it->second->thread_id : 0;
     };
@@ -1071,12 +1089,11 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
 // KObject per object, so an event made with NtCreateEvent is waited on with WaitForSingleObject,
 // duplicated with DuplicateHandle and closed with CloseHandle, and the other way round.
 //
-// Thread model (the executor's, unchanged): one guest thread runs; threads the guest creates are
-// recorded, never scheduled. So nothing but the running thread can signal an object, no APC is
-// ever queued (an alertable wait never returns STATUS_USER_APC) and no mutant is ever abandoned.
-// A wait that cannot be satisfied now either times out at once, the guest clock moving on by the
-// timeout (X64HybridExecutor::AdvanceVirtualClock), or, with no timeout, stops the run naming the
-// handles: it would block forever.
+// Thread model: every guest thread is real, one at a time holds the execution token (MACKY_THREADS=serial). A
+// wait that cannot be satisfied now blocks the caller (WaitObjects -> X64HybridExecutor::BlockCurrentThread) until
+// another thread signals the object or the timeout passes on the virtual clock. A mutant whose owner thread ends
+// is abandoned. No APC is ever queued yet (an alertable wait never returns STATUS_USER_APC: step 4). A wait no
+// thread can ever satisfy (every thread blocked, no timeout) stops the run naming the handles.
 
 constexpr uint32_t kStatusTimeout = 0x00000102;
 constexpr uint32_t kStatusObjectNameExists = 0x40000000;
@@ -1145,32 +1162,115 @@ std::shared_ptr<State::KObject> FindNamedObject(State& st, const std::string& na
     return nullptr;
 }
 
-// Dispatcher state as the waiting (only running) thread sees it. Threads and the process never
-// signal: they are running, or never ran.
+// Dispatcher state as thread `tid` sees it. A thread is signaled once it ended; the process never is
+// (it runs while anything waits).
 bool IsSignaledFor(const State::KObject& o, uint32_t tid) {
     switch (o.kind) {
         case State::KObject::Event: return o.signaled;
         case State::KObject::Semaphore: return o.count > 0;
         case State::KObject::Mutex: return o.owner == 0 || o.owner == tid;
+        case State::KObject::Thread: return o.signaled;
         default: return false;
     }
 }
 
 // The side effect of a satisfied wait (auto-reset events reset, semaphores count down, mutants
-// are acquired or their recursion grows).
-void SatisfyWait(State::KObject& o, uint32_t tid) {
+// are acquired or their recursion grows). True when it took a mutex its last owner abandoned.
+bool SatisfyWait(State::KObject& o, uint32_t tid) {
     switch (o.kind) {
         case State::KObject::Event:
             if (!o.manual_reset) o.signaled = false;
             break;
         case State::KObject::Semaphore: --o.count; break;
-        case State::KObject::Mutex:
+        case State::KObject::Mutex: {
             o.owner = tid;
             ++o.recursion;
             o.signaled = false;
-            break;
+            const bool abandoned = o.abandoned;
+            o.abandoned = false;
+            return abandoned;
+        }
         default: break;
     }
+    return false;
+}
+
+// The wait of NtWaitForSingleObject / NtWaitForMultipleObjects and of kernel32's WaitFor*: `objs[i]` null stands for
+// a pseudo handle (the current process or thread, never signaled while it waits). WaitAny takes the first signaled
+// object (lowest index); WaitAll takes them all at once or none. The calling guest thread really blocks
+// (X64HybridExecutor::BlockCurrentThread: the token goes to another thread, and the condition is checked again, in
+// creation order, whenever the scheduler considers this thread). `status` gets STATUS_WAIT_0 + i,
+// STATUS_ABANDONED_WAIT_0 (0x80) + i or STATUS_TIMEOUT (0x102), which match WAIT_OBJECT_0 / WAIT_ABANDONED / WAIT_TIMEOUT.
+X64HybridExecutor::WaitResult WaitObjects(X64HybridExecutor& e, const std::vector<std::shared_ptr<State::KObject>>& objs,
+                                          bool wait_all, bool infinite, uint64_t micros, const std::string& what,
+                                          uint32_t& status) {
+    const uint32_t tid = e.CurrentThreadId(); // captured: the scheduler may evaluate `ready` from another host thread
+    status = 0x102;
+    auto ready = [&objs, wait_all, tid, &status]() -> bool {
+        if (wait_all) {
+            for (const auto& o : objs)
+                if (!o || !IsSignaledFor(*o, tid)) return false;
+            uint32_t s = 0;
+            for (size_t i = 0; i < objs.size(); ++i)
+                if (SatisfyWait(*objs[i], tid) && s == 0) s = 0x80 + static_cast<uint32_t>(i);
+            status = s;
+            return true;
+        }
+        for (size_t i = 0; i < objs.size(); ++i) {
+            if (objs[i] && IsSignaledFor(*objs[i], tid)) {
+                status = (SatisfyWait(*objs[i], tid) ? 0x80 : 0) + static_cast<uint32_t>(i);
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto r = e.BlockCurrentThread(ready, infinite, micros, what);
+    if (r != X64HybridExecutor::WaitResult::Ready) status = 0x102;
+    return r;
+}
+
+// Sleep on condition variable `cv`: `release` drops the caller's lock, the thread blocks until a wake takes its
+// ticket (or the timeout), then `relock` (a predicate, true once the lock is the caller's again) blocks until it
+// can take the lock back. Ready = woken, Timeout = timed out (lock taken back in both cases).
+X64HybridExecutor::WaitResult CondSleep(State& st, X64HybridExecutor& e, uint64_t cv, bool infinite, uint64_t micros,
+                                        const std::function<void()>& release, const std::function<bool()>& relock,
+                                        const std::string& what) {
+    State::CondVar& c = st.condvars[cv];
+    const uint64_t ticket = c.next_ticket++;
+    c.waiting.push_back(ticket);
+    release();
+    State* sp = &st;
+    auto woken = [sp, cv, ticket] {
+        auto it = sp->condvars.find(cv);
+        return it != sp->condvars.end() && it->second.woken.erase(ticket) > 0;
+    };
+    auto r = e.BlockCurrentThread(woken, infinite, micros, what);
+    if (r == X64HybridExecutor::WaitResult::Deadlock) return r;
+    if (r == X64HybridExecutor::WaitResult::Timeout) {
+        auto it = st.condvars.find(cv);
+        if (it != st.condvars.end()) {
+            auto& q = it->second.waiting;
+            q.erase(std::remove(q.begin(), q.end(), ticket), q.end());
+            if (it->second.woken.erase(ticket) > 0) r = X64HybridExecutor::WaitResult::Ready; // woken at the deadline
+        }
+    }
+    if (!relock()) {
+        const auto rr = e.BlockCurrentThread(relock, true, 0, what + " (taking the lock back)");
+        if (rr != X64HybridExecutor::WaitResult::Ready) return rr;
+    }
+    return r;
+}
+
+void CondWake(State& st, uint64_t cv, bool all) {
+    auto it = st.condvars.find(cv);
+    if (it == st.condvars.end()) return;
+    auto& c = it->second;
+    while (!c.waiting.empty()) {
+        c.woken.insert(c.waiting.front());
+        c.waiting.pop_front();
+        if (!all) break;
+    }
+    if (c.waiting.empty() && c.woken.empty()) st.condvars.erase(it);
 }
 
 const char* KindName(State::KObject::Kind k) {
@@ -1189,7 +1289,6 @@ const char* KindName(State::KObject::Kind k) {
 void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64CrtShimStats* stats) {
     using E = X64HybridExecutor;
     using K = State::KObject;
-    constexpr uint32_t kTid = E::kGuestThreadId;
 
     // OBJECT_ATTRIBUTES (x64: Length, RootDirectory +8, ObjectName +0x10, Attributes +0x18). `name`
     // is the canonical object name, "" for an unnamed object. Returns an NTSTATUS; a case that is not
@@ -1372,34 +1471,35 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
 
     // ---- mutants (kernel32's mutexes) ----
     // NtCreateMutant(PHANDLE, DesiredAccess, ObjectAttributes, BOOLEAN InitialOwner)
-    ex.RegisterSyscall("NtCreateMutant", [create, kTid](E& e) -> uint32_t {
+    ex.RegisterSyscall("NtCreateMutant", [create](E& e) -> uint32_t {
         auto o = std::make_shared<K>();
         o->kind = K::Mutex;
         const bool owned = (e.SyscallArg(3) & 0xFF) != 0;
         o->signaled = !owned;
-        if (owned) { o->owner = kTid; o->recursion = 1; }
+        if (owned) { o->owner = e.CurrentThreadId(); o->recursion = 1; }
         return create(e, e.SyscallArg(0), e.SyscallArg(2), o);
     });
     ex.RegisterSyscall("NtOpenMutant", [open](E& e) -> uint32_t { return open(e, K::Mutex); });
     // NtReleaseMutant(Handle, PLONG PreviousCount): the count is 1 when free, 1 - recursion when owned.
-    ex.RegisterSyscall("NtReleaseMutant", [get, put_long, kTid](E& e) -> uint32_t {
+    ex.RegisterSyscall("NtReleaseMutant", [get, put_long](E& e) -> uint32_t {
         uint32_t status = 0;
         auto o = get(e.SyscallArg(0), K::Mutex, status);
         if (!o) return status;
-        if (o->owner != kTid) return kStatusMutantNotOwned;
+        if (o->owner != e.CurrentThreadId()) return kStatusMutantNotOwned;
         if (!put_long(e, e.SyscallArg(1), 1 - static_cast<int64_t>(o->recursion))) return kStatusAccessViolation;
         if (--o->recursion == 0) { o->owner = 0; o->signaled = true; }
         return kStatusSuccess;
     });
     // NtQueryMutant: MUTANT_BASIC_INFORMATION { LONG CurrentCount; BOOLEAN OwnedByCaller; BOOLEAN AbandonedState; }.
-    ex.RegisterSyscall("NtQueryMutant", [get, query, kTid](E& e) -> uint32_t {
+    ex.RegisterSyscall("NtQueryMutant", [get, query](E& e) -> uint32_t {
         uint32_t status = 0;
         auto o = get(e.SyscallArg(0), K::Mutex, status);
         if (!o) return status;
         uint8_t d[8] = {};
         const int32_t c = o->owner == 0 ? 1 : 1 - static_cast<int32_t>(o->recursion);
         std::memcpy(d, &c, 4);
-        d[4] = o->owner == kTid ? 1 : 0;
+        d[4] = o->owner == e.CurrentThreadId() ? 1 : 0;
+        d[5] = o->abandoned ? 1 : 0;
         return query(e, e.SyscallArg(1) & 0xFFFFFFFFull, d);
     });
 
@@ -1468,28 +1568,16 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         bool infinite = false;
         uint64_t micros = 0;
         if (!read_timeout_fn(e, timeout_p, infinite, micros)) return kStatusAccessViolation;
-        if (wait_all) {
-            bool all = true;
-            for (const Waitable& w : ws) all = all && w.obj && IsSignaledFor(*w.obj, kTid);
-            if (all) {
-                for (Waitable& w : ws) SatisfyWait(*w.obj, kTid);
-                return 0; // STATUS_WAIT_0
-            }
-        } else {
-            for (size_t i = 0; i < ws.size(); ++i) {
-                if (ws[i].obj && IsSignaledFor(*ws[i].obj, kTid)) {
-                    SatisfyWait(*ws[i].obj, kTid);
-                    return static_cast<uint32_t>(i); // STATUS_WAIT_0 + i
-                }
-            }
-        }
-        if (infinite) {
+        std::vector<std::shared_ptr<K>> objs;
+        for (const Waitable& w : ws) objs.push_back(w.obj);
+        uint32_t status = 0;
+        const auto r = WaitObjects(e, objs, wait_all, infinite, micros, std::string(service) + " on " + describe(ws), status);
+        if (r == E::WaitResult::Deadlock) {
             e.StopSyscall(std::string(service) + " with no timeout on " + describe(ws) +
-                          ": not signaled, and no other guest thread runs to signal it (it would block forever)");
+                          ": not signaled, and no other guest thread can signal it (it would block forever)");
             return 0;
         }
-        if (micros) e.AdvanceVirtualClock(micros);
-        return kStatusTimeout;
+        return status;
     };
     // NtWaitForSingleObject(Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout)
     ex.RegisterSyscall("NtWaitForSingleObject", [resolve, wait, read_timeout](E& e) -> uint32_t {
@@ -1523,30 +1611,35 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         }
         return wait(e, "NtWaitForMultipleObjects", ws, wait_all, e.SyscallArg(4), read_timeout);
     });
-    // NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval): the guest clock moves on
-    // by the interval (relative or absolute, as a wait's timeout).
+    // NtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval): only this thread sleeps; in serial mode its
+    // virtual deadline is the interval (relative or absolute, as a wait's timeout) from now, and the clock jumps to it
+    // when every thread sleeps. A zero interval yields, as Sleep(0) does.
     ex.RegisterSyscall("NtDelayExecution", [read_timeout](E& e) -> uint32_t {
         bool infinite = false;
         uint64_t micros = 0;
         if (e.SyscallArg(1) == 0) return kStatusAccessViolation; // DelayInterval is required
         if (!read_timeout(e, e.SyscallArg(1), infinite, micros)) return kStatusAccessViolation;
-        if (infinite) {
-            e.StopSyscall("NtDelayExecution forever: no other guest thread runs, the process would hang");
+        if (!infinite && micros == 0) {
+            e.YieldCurrentThread();
+            return kStatusSuccess;
+        }
+        const auto r = e.BlockCurrentThread([] { return false; }, infinite, micros, infinite ? "NtDelayExecution forever" : "NtDelayExecution");
+        if (r == E::WaitResult::Deadlock) {
+            e.StopSyscall("NtDelayExecution forever: no other guest thread can run, the process would hang");
             return 0;
         }
-        if (micros) e.AdvanceVirtualClock(micros);
         return kStatusSuccess;
     });
-    // NtYieldExecution(): no other thread is ready to run.
-    ex.RegisterSyscall("NtYieldExecution", [](E&) -> uint32_t { return kStatusNoYieldPerformed; });
+    // NtYieldExecution(): the token goes to the next ready thread; STATUS_NO_YIELD_PERFORMED when there is none.
+    ex.RegisterSyscall("NtYieldExecution", [](E& e) -> uint32_t { return e.YieldCurrentThread() ? kStatusSuccess : kStatusNoYieldPerformed; });
 
-    // ---- threads (recorded, never scheduled: NewGuestThread) ----
+    // ---- threads (guest threads of the executor: NewGuestThread) ----
     // NtCreateThreadEx(PHANDLE, DesiredAccess, ObjectAttributes, ProcessHandle, StartRoutine, Argument,
     //                  CreateFlags, ZeroBits, StackSize, MaximumStackSize, PPS_ATTRIBUTE_LIST)
-    // The same thread record as CreateThread. CreateFlags: CREATE_SUSPENDED (1) sets the suspend count
-    // to 1, HIDE_FROM_DEBUGGER (4) is ThreadHideFromDebugger from the start; the others (skip thread
-    // attach, loader worker...) change nothing for a thread that never runs. Attribute list: the
-    // CLIENT_ID out-attribute (PsAttributeClientId); a TEB address does not exist for such a thread.
+    // The same thread as CreateThread. CreateFlags: CREATE_SUSPENDED (1) waits for NtResumeThread,
+    // SKIP_THREAD_ATTACH (2) runs no DLL_THREAD_ATTACH / DETACH, HIDE_FROM_DEBUGGER (4) is ThreadHideFromDebugger from
+    // the start; the others (BYPASS_PROCESS_FREEZE 0x40, loader worker...) change nothing here. MaximumStackSize (or
+    // StackSize) sizes the stack. Attribute list: the CLIENT_ID out-attribute (PsAttributeClientId).
     ex.RegisterSyscall("NtCreateThreadEx", [st, stats](E& e) -> uint32_t {
         const uint64_t handle_p = e.SyscallArg(0), oa = e.SyscallArg(2), process = e.SyscallArg(3), start = e.SyscallArg(4),
                        param = e.SyscallArg(5), list = e.SyscallArg(10);
@@ -1580,9 +1673,12 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
             }
         }
         uint32_t id = 0;
-        const uint64_t h = NewGuestThread(*st, stats, start, param, &id);
-        auto o = st->handles.at(h);
-        o->suspend_count = (flags & 1) ? 1 : 0;
+        E::ThreadOptions opt;
+        opt.suspended = (flags & 1) != 0;
+        opt.skip_attach = (flags & 2) != 0;
+        opt.stack_size = e.SyscallArg(9) ? e.SyscallArg(9) : e.SyscallArg(8);
+        const uint64_t h = NewGuestThread(e, *st, stats, start, param, &id, opt);
+        if (h == 0) return 0xC0000017; // STATUS_NO_MEMORY
         if ((flags & 4) && std::find(st->hidden_threads.begin(), st->hidden_threads.end(), id) == st->hidden_threads.end())
             st->hidden_threads.push_back(id);
         if (!e.WriteU64(handle_p, h)) return kStatusAccessViolation; // the thread exists, as on Windows
@@ -1601,32 +1697,53 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         status = kStatusSuccess;
         return it->second;
     };
-    ex.RegisterSyscall("NtSuspendThread", [thread_of](E& e) -> uint32_t {
-        const uint64_t h = e.SyscallArg(0);
+    // The guest thread behind a thread handle (the pseudo handle -2 is the caller).
+    auto guest_thread = [thread_of](E& e, uint64_t h, uint32_t& status) -> X64Thread* {
+        status = kStatusSuccess;
+        if (h == kCurrentThreadPseudo) return &e.CurrentThread();
+        auto o = thread_of(h, status);
+        if (!o) return nullptr;
+        X64Thread* t = e.FindThread(o->thread_id);
+        if (!t) status = kStatusInvalidHandle;
+        return t;
+    };
+    // Suspending the calling thread parks it until another thread resumes it (or stops the run when none can).
+    ex.RegisterSyscall("NtSuspendThread", [guest_thread](E& e) -> uint32_t {
         uint32_t status = 0;
-        auto o = h == kCurrentThreadPseudo ? nullptr : thread_of(h, status);
-        if (h == kCurrentThreadPseudo || (o && o->thread_id == kTid)) {
+        X64Thread* t = guest_thread(e, e.SyscallArg(0), status);
+        if (!t) return status;
+        if (t->state == X64Thread::State::Finished) return 0xC000004B; // STATUS_THREAD_IS_TERMINATING
+        if (t->suspend_count >= 127) return 0xC000004A;               // STATUS_SUSPEND_COUNT_EXCEEDED
+        if (e.SyscallArg(1) && !e.WriteU32(e.SyscallArg(1), t->suspend_count)) return kStatusAccessViolation;
+        if (t == &e.CurrentThread() && e.Threads().size() == 1) {
             e.StopSyscall("NtSuspendThread on the running thread: no other guest thread runs to resume it");
             return 0;
         }
-        if (!o) return status;
-        if (o->suspend_count >= 127) return 0xC000004A; // STATUS_SUSPEND_COUNT_EXCEEDED (MAXIMUM_SUSPEND_COUNT)
-        if (e.SyscallArg(1) && !e.WriteU32(e.SyscallArg(1), o->suspend_count)) return kStatusAccessViolation;
-        ++o->suspend_count;
+        e.SuspendGuestThread(*t);
         return kStatusSuccess;
     });
-    ex.RegisterSyscall("NtResumeThread", [thread_of](E& e) -> uint32_t {
+    ex.RegisterSyscall("NtResumeThread", [guest_thread](E& e) -> uint32_t {
+        uint32_t status = 0;
+        X64Thread* t = guest_thread(e, e.SyscallArg(0), status);
+        if (!t) return status;
+        if (e.SyscallArg(1) && !e.WriteU32(e.SyscallArg(1), t->suspend_count)) return kStatusAccessViolation;
+        e.ResumeGuestThread(*t);
+        return kStatusSuccess;
+    });
+    // NtTerminateThread(Handle, ExitStatus): on the caller (NULL, -2 or its own handle) the thread ends here with that
+    // code (DLL_THREAD_DETACH, its object signaled); the main thread ends the process. Another thread: step 4 of
+    // docs/hilos-invitados-estudio.md (a safe-point request), not modelled yet.
+    ex.RegisterSyscall("NtTerminateThread", [guest_thread](E& e) -> uint32_t {
         const uint64_t h = e.SyscallArg(0);
         uint32_t status = 0;
-        std::shared_ptr<K> o;
-        uint32_t previous = 0; // the running thread is not suspended
-        if (h != kCurrentThreadPseudo) {
-            o = thread_of(h, status);
-            if (!o) return status;
-            previous = o->suspend_count;
+        X64Thread* t = h == 0 ? &e.CurrentThread() : guest_thread(e, h, status);
+        if (!t) return status;
+        if (t != &e.CurrentThread()) {
+            if (t->state == X64Thread::State::Finished) return kStatusSuccess;
+            e.StopSyscall("NtTerminateThread on another thread (" + Hex(t->id) + ") not modelled yet");
+            return 0;
         }
-        if (e.SyscallArg(1) && !e.WriteU32(e.SyscallArg(1), previous)) return kStatusAccessViolation;
-        if (o && o->suspend_count > 0) --o->suspend_count;
+        e.ExitCurrentThread(static_cast<uint32_t>(e.SyscallArg(1)));
         return kStatusSuccess;
     });
 }
@@ -2484,8 +2601,161 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, VirtualMicros(*st, e) * 10);
         return true;
     });
-    reg("_Thrd_id", [](X64CpuState& cpu, X64HybridExecutor&) {
-        Ret(cpu, X64HybridExecutor::kGuestThreadId);
+    reg("_Thrd_id", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.CurrentThreadId());
+        return true;
+    });
+    // std::mutex / std::condition_variable (<xthreads.h>). _Mtx_t points at _Mtx_internal_imp_t (x64, 0x50 bytes):
+    // int type (+0, _Mtx_recursive = 0x100), critical-section storage (+8, 64 bytes, unused here), long thread_id
+    // (+0x48, -1 when free), int count (+0x4C). The lock state lives in thread_id/count, as in msvcp140, so a
+    // constexpr-constructed mutex (count 0) needs no init call. _Thrd_result: 0 success, 2 timed out, 3 busy.
+    constexpr uint64_t kMtxOwner = 0x48, kMtxCount = 0x4C;
+    auto mtx_try = [](X64HybridExecutor& e, uint64_t m, uint32_t tid, bool lock_call) {
+        uint32_t type = 0, owner = 0, count = 0;
+        e.ReadU32(m, type);
+        e.ReadU32(m + kMtxOwner, owner);
+        e.ReadU32(m + kMtxCount, count);
+        if (count != 0 && owner != tid) return false;
+        if (count != 0 && !(type & 0x100) && !lock_call) return false; // try_lock of a plain mutex it already owns
+        e.WriteU32(m + kMtxOwner, tid);
+        e.WriteU32(m + kMtxCount, count + 1);
+        return true;
+    };
+    // Microseconds from now until the absolute UTC time in a _timespec64 / xtime {int64 sec; long nsec}.
+    auto until = [](X64HybridExecutor& e, uint64_t ts) -> uint64_t {
+        uint64_t sec = 0;
+        uint32_t nsec = 0;
+        e.ReadU64(ts, sec);
+        e.ReadU32(ts + 8, nsec);
+        const int64_t target = static_cast<int64_t>(sec) * 1000000 + nsec / 1000;
+        const int64_t now = static_cast<int64_t>((e.SystemFileTime() - 116444736000000000ull) / 10);
+        return target > now ? static_cast<uint64_t>(target - now) : 0;
+    };
+    reg("_Mtx_init_in_situ", [](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t m = e.Arg(0);
+        GuestFill(e, m, 0, 0x50);
+        e.WriteU32(m, static_cast<uint32_t>(e.Arg(1)));
+        e.WriteU32(m + kMtxOwner, 0xFFFFFFFFu);
+        return true;
+    });
+    reg("_Mtx_destroy_in_situ", [](X64CpuState&, X64HybridExecutor&) { return true; });
+    reg("_Mtx_lock", [mtx_try](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t m = e.Arg(0);
+        const uint32_t tid = e.CurrentThreadId();
+        Ret(cpu, 0);
+        if (mtx_try(e, m, tid, true)) return true;
+        return e.BlockCurrentThread([&e, m, tid, mtx_try] { return mtx_try(e, m, tid, true); }, true, 0,
+                                    "_Mtx_lock " + Hex(m)) == X64HybridExecutor::WaitResult::Ready;
+    });
+    reg("_Mtx_trylock", [mtx_try](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, mtx_try(e, e.Arg(0), e.CurrentThreadId(), false) ? 0 : 3);
+        return true;
+    });
+    reg("_Mtx_timedlock", [mtx_try, until](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t m = e.Arg(0);
+        const uint32_t tid = e.CurrentThreadId();
+        const auto r = e.BlockCurrentThread([&e, m, tid, mtx_try] { return mtx_try(e, m, tid, true); }, false,
+                                            until(e, e.Arg(1)), "_Mtx_timedlock " + Hex(m));
+        Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 0 : 2);
+        return true;
+    });
+    reg("_Mtx_unlock", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t m = e.Arg(0);
+        uint32_t count = 0;
+        e.ReadU32(m + kMtxCount, count);
+        if (count != 0 && --count == 0) e.WriteU32(m + kMtxOwner, 0xFFFFFFFFu);
+        e.WriteU32(m + kMtxCount, count);
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("_Mtx_current_owns", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint32_t owner = 0, count = 0;
+        e.ReadU32(e.Arg(0) + kMtxOwner, owner);
+        e.ReadU32(e.Arg(0) + kMtxCount, count);
+        Ret(cpu, count != 0 && owner == e.CurrentThreadId() ? 1 : 0);
+        return true;
+    });
+    reg("_Mtx_getconcrtcs", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.Arg(0) + 8);
+        return true;
+    });
+    reg("_Mtx_clear_owner", [](X64CpuState&, X64HybridExecutor& e) {
+        uint32_t count = 0;
+        e.ReadU32(e.Arg(0) + kMtxCount, count);
+        e.WriteU32(e.Arg(0) + kMtxOwner, 0xFFFFFFFFu);
+        return e.WriteU32(e.Arg(0) + kMtxCount, count ? count - 1 : 0);
+    });
+    reg("_Mtx_reset_owner", [](X64CpuState&, X64HybridExecutor& e) {
+        uint32_t count = 0;
+        e.ReadU32(e.Arg(0) + kMtxCount, count);
+        e.WriteU32(e.Arg(0) + kMtxOwner, e.CurrentThreadId());
+        return e.WriteU32(e.Arg(0) + kMtxCount, count + 1);
+    });
+    // _Cnd_t: 0x48 bytes of storage the shims do not use (the state lives in State::condvars).
+    reg("_Cnd_init_in_situ", [st](X64CpuState&, X64HybridExecutor& e) {
+        st->condvars.erase(e.Arg(0));
+        return GuestFill(e, e.Arg(0), 0, 0x48);
+    });
+    reg("_Cnd_destroy_in_situ", [](X64CpuState&, X64HybridExecutor&) { return true; });
+    reg("_Cnd_signal", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        CondWake(*st, e.Arg(0), false);
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("_Cnd_broadcast", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        CondWake(*st, e.Arg(0), true);
+        Ret(cpu, 0);
+        return true;
+    });
+    // The mutex is left entirely while waiting and taken back with the same count (msvcp140 does the same through
+    // _Mtx_clear_owner / _Mtx_reset_owner around SleepConditionVariableSRW).
+    auto cnd_wait = [st](X64CpuState& cpu, X64HybridExecutor& e, bool infinite, uint64_t micros, const char* what) {
+        const uint64_t cv = e.Arg(0), m = e.Arg(1);
+        const uint32_t tid = e.CurrentThreadId();
+        uint32_t count = 0;
+        e.ReadU32(m + kMtxCount, count);
+        auto release = [&e, m] {
+            e.WriteU32(m + kMtxOwner, 0xFFFFFFFFu);
+            e.WriteU32(m + kMtxCount, 0);
+        };
+        auto relock = [&e, m, tid, count] {
+            uint32_t c = 0;
+            e.ReadU32(m + kMtxCount, c);
+            if (c != 0) return false;
+            e.WriteU32(m + kMtxOwner, tid);
+            e.WriteU32(m + kMtxCount, count ? count : 1);
+            return true;
+        };
+        const auto r = CondSleep(*st, e, cv, infinite, micros, release, relock, std::string(what) + " " + Hex(cv));
+        if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
+        Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 0 : 2);
+        return true;
+    };
+    reg("_Cnd_wait", [cnd_wait](X64CpuState& cpu, X64HybridExecutor& e) { return cnd_wait(cpu, e, true, 0, "_Cnd_wait"); });
+    reg("_Cnd_timedwait", [cnd_wait, until](X64CpuState& cpu, X64HybridExecutor& e) {
+        return cnd_wait(cpu, e, false, until(e, e.Arg(2)), "_Cnd_timedwait");
+    });
+    reg("_Cnd_timedwait_for", [cnd_wait](X64CpuState& cpu, X64HybridExecutor& e) {
+        return cnd_wait(cpu, e, false, (e.Arg(2) & 0xFFFFFFFFull) * 1000, "_Cnd_timedwait_for");
+    });
+    reg("_Thrd_yield", [](X64CpuState&, X64HybridExecutor& e) {
+        e.YieldCurrentThread();
+        return true;
+    });
+    reg("_Thrd_sleep_for", [](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t ms = e.Arg(0) & 0xFFFFFFFFull;
+        if (ms == 0) { e.YieldCurrentThread(); return true; }
+        return e.BlockCurrentThread([] { return false; }, false, ms * 1000, "_Thrd_sleep_for") !=
+               X64HybridExecutor::WaitResult::Deadlock;
+    });
+    reg("_Thrd_sleep", [until](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t us = until(e, e.Arg(0));
+        if (us == 0) { e.YieldCurrentThread(); return true; }
+        return e.BlockCurrentThread([] { return false; }, false, us, "_Thrd_sleep") != X64HybridExecutor::WaitResult::Deadlock;
+    });
+    reg("_Thrd_hardware_concurrency", [](X64CpuState& cpu, X64HybridExecutor&) {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+        Ret(cpu, static_cast<uint64_t>(std::max(1L, std::min(64L, n))));
         return true;
     });
 
@@ -2493,7 +2763,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // kernel32 / api-ms-win-core: errors, process, startup
 
     reg("GetLastError", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, ReadU32(e, X64HybridExecutor::kTebVa + kTebLastError));
+        Ret(cpu, ReadU32(e, e.Teb() + kTebLastError));
         return true;
     });
     reg("SetLastError", [](X64CpuState&, X64HybridExecutor& e) {
@@ -2545,8 +2815,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, X64HybridExecutor::kGuestProcessId);
         return true;
     });
-    reg("GetCurrentThreadId", [](X64CpuState& cpu, X64HybridExecutor&) {
-        Ret(cpu, X64HybridExecutor::kGuestThreadId);
+    // TEB.ClientId.UniqueThread (gs:[0x48]) of the calling guest thread.
+    reg("GetCurrentThreadId", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.CurrentThreadId());
         return true;
     });
     // STARTUPINFOW (x64: 104 bytes): cb only, as for a process started without STARTF_* flags.
@@ -2765,12 +3036,12 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterNtSync(ex, st, config.stats);
     RegisterX64NtRegistrySyscalls(ex);
 
-    // ---- TLS (TEB inline slots) ----
+    // ---- TLS (TEB inline slots of each guest thread) ----
     reg("TlsAlloc", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         for (int i = 0; i < kTlsSlots; ++i) {
             if (!st->tls_used[i]) {
                 st->tls_used[i] = true;
-                e.WriteU64(X64HybridExecutor::kTebVa + kTebTlsSlots + 8 * i, 0);
+                for (X64Thread* t : e.Threads()) e.WriteU64(t->teb + kTebTlsSlots + 8 * i, 0); // every thread starts at 0
                 Ret(cpu, static_cast<uint64_t>(i));
                 return true;
             }
@@ -2789,7 +3060,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const uint64_t i = e.Arg(0) & 0xFFFFFFFFull;
         if (i >= kTlsSlots) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
         uint64_t v = 0;
-        e.ReadU64(X64HybridExecutor::kTebVa + kTebTlsSlots + 8 * i, v);
+        e.ReadU64(e.Teb() + kTebTlsSlots + 8 * i, v);
         SetLastError(e, kErrorSuccess);
         Ret(cpu, v);
         return true;
@@ -2797,12 +3068,12 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("TlsSetValue", [](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t i = e.Arg(0) & 0xFFFFFFFFull;
         if (i >= kTlsSlots) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
-        e.WriteU64(X64HybridExecutor::kTebVa + kTebTlsSlots + 8 * i, e.Arg(1));
+        e.WriteU64(e.Teb() + kTebTlsSlots + 8 * i, e.Arg(1));
         Ret(cpu, 1);
         return true;
     });
 
-    // ---- synchronization (one guest thread: never contends) ----
+    // ---- synchronization: a lock another guest thread holds blocks the caller (BlockCurrentThread) ----
     // CRITICAL_SECTION x64: DebugInfo(8) LockCount(4) RecursionCount(4) OwningThread(8) LockSemaphore(8) SpinCount(8)
     auto init_cs = [](X64HybridExecutor& e, uint64_t cs, uint64_t spin) {
         GuestFill(e, cs, 0, 40);
@@ -2825,27 +3096,34 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("DeleteCriticalSection", [](X64CpuState&, X64HybridExecutor& e) { return GuestFill(e, e.Arg(0), 0, 40); });
-    auto enter_cs = [](X64HybridExecutor& e, uint64_t cs) {
+    // Takes the section for `tid` if it is free or already its own; false when another thread owns it.
+    auto try_cs = [](X64HybridExecutor& e, uint64_t cs, uint32_t tid) {
         uint32_t rec = 0, lock = 0;
         uint64_t owner = 0;
         e.ReadU32(cs + 8, lock);
         e.ReadU32(cs + 12, rec);
         e.ReadU64(cs + 16, owner);
-        if (owner == X64HybridExecutor::kGuestThreadId) {
+        if (owner == tid) {
             e.WriteU32(cs + 12, rec + 1);
-        } else {
-            e.WriteU64(cs + 16, X64HybridExecutor::kGuestThreadId);
+        } else if (owner == 0 || rec == 0) {
+            e.WriteU64(cs + 16, tid);
             e.WriteU32(cs + 12, 1);
+        } else {
+            return false;
         }
         e.WriteU32(cs + 8, lock + 1);
-    };
-    reg("EnterCriticalSection", [enter_cs](X64CpuState&, X64HybridExecutor& e) {
-        enter_cs(e, e.Arg(0));
         return true;
+    };
+    reg("EnterCriticalSection", [try_cs](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t cs = e.Arg(0);
+        const uint32_t tid = e.CurrentThreadId();
+        if (try_cs(e, cs, tid)) return true;
+        const auto r = e.BlockCurrentThread([&e, cs, tid, try_cs] { return try_cs(e, cs, tid); }, true, 0,
+                                            "EnterCriticalSection " + Hex(cs));
+        return r == X64HybridExecutor::WaitResult::Ready; // a deadlock stops the run (ShimFailed)
     });
-    reg("TryEnterCriticalSection", [enter_cs](X64CpuState& cpu, X64HybridExecutor& e) {
-        enter_cs(e, e.Arg(0));
-        Ret(cpu, 1);
+    reg("TryEnterCriticalSection", [try_cs](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, try_cs(e, e.Arg(0), e.CurrentThreadId()) ? 1 : 0);
         return true;
     });
     reg("LeaveCriticalSection", [](X64CpuState&, X64HybridExecutor& e) {
@@ -2861,7 +3139,18 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
     // SRWLOCK: one pointer. Exclusive owner = 1; shared owners counted in steps of 0x10.
     reg("InitializeSRWLock", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 0); });
-    reg("AcquireSRWLockExclusive", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 1); });
+    reg("AcquireSRWLockExclusive", [](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t lk = e.Arg(0);
+        auto take = [&e, lk] {
+            uint64_t v = 0;
+            e.ReadU64(lk, v);
+            if (v != 0) return false;
+            e.WriteU64(lk, 1);
+            return true;
+        };
+        if (take()) return true;
+        return e.BlockCurrentThread(take, true, 0, "AcquireSRWLockExclusive " + Hex(lk)) == X64HybridExecutor::WaitResult::Ready;
+    });
     reg("ReleaseSRWLockExclusive", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 0); });
     reg("TryAcquireSRWLockExclusive", [](X64CpuState& cpu, X64HybridExecutor& e) {
         uint64_t v = 0;
@@ -2871,9 +3160,16 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("AcquireSRWLockShared", [](X64CpuState&, X64HybridExecutor& e) {
-        uint64_t v = 0;
-        e.ReadU64(e.Arg(0), v);
-        return e.WriteU64(e.Arg(0), v + 0x10);
+        const uint64_t lk = e.Arg(0);
+        auto take = [&e, lk] {
+            uint64_t v = 0;
+            e.ReadU64(lk, v);
+            if (v & 1) return false; // held exclusively
+            e.WriteU64(lk, v + 0x10);
+            return true;
+        };
+        if (take()) return true;
+        return e.BlockCurrentThread(take, true, 0, "AcquireSRWLockShared " + Hex(lk)) == X64HybridExecutor::WaitResult::Ready;
     });
     reg("ReleaseSRWLockShared", [](X64CpuState&, X64HybridExecutor& e) {
         uint64_t v = 0;
@@ -2889,8 +3185,71 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("InitializeConditionVariable", [](X64CpuState&, X64HybridExecutor& e) { return e.WriteU64(e.Arg(0), 0); });
-    reg("WakeAllConditionVariable", [](X64CpuState&, X64HybridExecutor&) { return true; });
-    reg("WakeConditionVariable", [](X64CpuState&, X64HybridExecutor&) { return true; });
+    reg("WakeAllConditionVariable", [st](X64CpuState&, X64HybridExecutor& e) {
+        CondWake(*st, e.Arg(0), true);
+        return true;
+    });
+    reg("WakeConditionVariable", [st](X64CpuState&, X64HybridExecutor& e) {
+        CondWake(*st, e.Arg(0), false);
+        return true;
+    });
+    // SleepConditionVariableSRW(cv, srw, ms, flags): CONDITION_VARIABLE_LOCKMODE_SHARED (1) = held shared.
+    reg("SleepConditionVariableSRW", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t cv = e.Arg(0), lk = e.Arg(1);
+        const uint32_t ms = static_cast<uint32_t>(e.Arg(2));
+        const bool shared = (e.Arg(3) & 1) != 0;
+        auto release = [&e, lk, shared] {
+            uint64_t v = 0;
+            e.ReadU64(lk, v);
+            e.WriteU64(lk, shared ? (v >= 0x10 ? v - 0x10 : 0) : 0);
+        };
+        auto relock = [&e, lk, shared] {
+            uint64_t v = 0;
+            e.ReadU64(lk, v);
+            if (shared ? (v & 1) != 0 : v != 0) return false;
+            e.WriteU64(lk, shared ? v + 0x10 : 1);
+            return true;
+        };
+        const auto r = CondSleep(*st, e, cv, ms == 0xFFFFFFFFu, uint64_t{ms} * 1000, release, relock,
+                                 "SleepConditionVariableSRW " + Hex(cv));
+        if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
+        if (r == X64HybridExecutor::WaitResult::Timeout) SetLastError(e, 1460); // ERROR_TIMEOUT
+        Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 1 : 0);
+        return true;
+    });
+    // SleepConditionVariableCS(cv, cs, ms): the section is left entirely and taken back with the same recursion.
+    reg("SleepConditionVariableCS", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t cv = e.Arg(0), cs = e.Arg(1);
+        const uint32_t ms = static_cast<uint32_t>(e.Arg(2));
+        const uint32_t tid = e.CurrentThreadId();
+        uint32_t rec = 0;
+        e.ReadU32(cs + 12, rec);
+        auto release = [&e, cs, rec] {
+            uint32_t lock = 0;
+            e.ReadU32(cs + 8, lock);
+            e.WriteU32(cs + 8, lock - rec);
+            e.WriteU32(cs + 12, 0);
+            e.WriteU64(cs + 16, 0);
+        };
+        auto relock = [&e, cs, rec, tid] {
+            uint32_t r2 = 0, lock = 0;
+            uint64_t owner = 0;
+            e.ReadU32(cs + 12, r2);
+            e.ReadU64(cs + 16, owner);
+            if (owner != 0 && r2 != 0) return false;
+            e.ReadU32(cs + 8, lock);
+            e.WriteU32(cs + 8, lock + rec);
+            e.WriteU32(cs + 12, rec);
+            e.WriteU64(cs + 16, tid);
+            return true;
+        };
+        const auto r = CondSleep(*st, e, cv, ms == 0xFFFFFFFFu, uint64_t{ms} * 1000, release, relock,
+                                 "SleepConditionVariableCS " + Hex(cv));
+        if (r == X64HybridExecutor::WaitResult::Deadlock) return false;
+        if (r == X64HybridExecutor::WaitResult::Timeout) SetLastError(e, 1460); // ERROR_TIMEOUT
+        Ret(cpu, r == X64HybridExecutor::WaitResult::Ready ? 1 : 0);
+        return true;
+    });
     // INIT_ONCE: 0 = not started, 1 = in progress, 2 = done (context stored in the upper bits).
     reg("InitOnceBeginInitialize", [](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t io = e.Arg(0), flags = e.Arg(1), pending = e.Arg(2), ctx = e.Arg(3);
@@ -2906,6 +3265,17 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             SetLastError(e, kErrorInvalidParameter);
             Ret(cpu, 0);
             return true;
+        }
+        if ((v & 3) == 1) { // another thread is initializing: wait until it completes (or fails and resets)
+            const auto r = e.BlockCurrentThread([&e, io, &v] { e.ReadU64(io, v); return (v & 3) != 1; }, true, 0,
+                                                "InitOnceBeginInitialize " + Hex(io));
+            if (r != X64HybridExecutor::WaitResult::Ready) return false;
+            if ((v & 3) == 2) {
+                if (pending) e.WriteU32(pending, 0);
+                if (ctx) e.WriteU64(ctx, v & ~3ull);
+                Ret(cpu, 1);
+                return true;
+            }
         }
         e.WriteU64(io, 1);
         if (pending) e.WriteU32(pending, 1);
@@ -2982,7 +3352,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         auto o = std::make_shared<State::KObject>();
         o->kind = State::KObject::Mutex;
         o->signaled = !owned;
-        if (owned) { o->owner = X64HybridExecutor::kGuestThreadId; o->recursion = 1; }
+        if (owned) { o->owner = e.CurrentThreadId(); o->recursion = 1; }
         o->name = name;
         Ret(cpu, new_handle(o));
         SetLastError(e, kErrorSuccess);
@@ -3045,7 +3415,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("ReleaseMutex", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
         auto o = get_obj(e.Arg(0));
         if (!o || o->kind != State::KObject::Mutex) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
-        if (o->owner != X64HybridExecutor::kGuestThreadId) { SetLastError(e, 288); Ret(cpu, 0); return true; } // ERROR_NOT_OWNER
+        if (o->owner != e.CurrentThreadId()) { SetLastError(e, 288); Ret(cpu, 0); return true; } // ERROR_NOT_OWNER
         if (--o->recursion == 0) { o->owner = 0; o->signaled = true; }
         Ret(cpu, 1);
         return true;
@@ -3071,66 +3441,126 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, 1);
         return true;
     });
-    // One guest thread: an unsignaled object can only be signaled by this thread, so a wait that
-    // would block forever stops the run (reported as ShimFailed with the handle) instead of hanging.
-    auto try_acquire = [](State::KObject& o) {
-        switch (o.kind) {
-            case State::KObject::Event:
-                if (!o.signaled) return false;
-                if (!o.manual_reset) o.signaled = false;
+    // kernel32 waits: the same objects and the same blocking wait as the NT services (WaitObjects). A wait that no
+    // thread can ever satisfy stops the run (ShimFailed naming the import) instead of hanging.
+    auto wait_handles = [get_obj](X64CpuState& cpu, X64HybridExecutor& e, const std::vector<uint64_t>& hs, bool wait_all,
+                                  uint32_t timeout_ms, const char* what) {
+        std::vector<std::shared_ptr<State::KObject>> objs;
+        for (uint64_t h : hs) {
+            auto o = get_obj(h);
+            if (!o && h != kCurrentProcessPseudo && h != kCurrentThreadPseudo) {
+                SetLastError(e, kErrorInvalidHandle);
+                Ret(cpu, 0xFFFFFFFFull); // WAIT_FAILED
                 return true;
-            case State::KObject::Thread:
-                return false; // never runs, never exits
-            case State::KObject::Mutex:
-                if (o.owner != 0 && o.owner != X64HybridExecutor::kGuestThreadId) return false;
-                o.owner = X64HybridExecutor::kGuestThreadId;
-                ++o.recursion;
-                o.signaled = false;
-                return true;
-            default:
-                if (o.count <= 0) return false;
-                --o.count;
-                return true;
+            }
+            objs.push_back(o);
         }
+        const bool infinite = timeout_ms == 0xFFFFFFFFu;
+        uint32_t status = 0;
+        std::string desc = what;
+        for (uint64_t h : hs) desc += " " + Hex(h);
+        const auto r = WaitObjects(e, objs, wait_all, infinite, infinite ? 0 : uint64_t{timeout_ms} * 1000, desc, status);
+        if (r == X64HybridExecutor::WaitResult::Deadlock) return false; // INFINITE wait nothing can satisfy
+        Ret(cpu, status); // WAIT_OBJECT_0 + i, WAIT_ABANDONED_0 + i, WAIT_TIMEOUT
+        return true;
     };
-    auto wait_one = [get_obj, try_acquire](X64CpuState& cpu, X64HybridExecutor& e, uint64_t h, uint32_t timeout) {
-        auto o = get_obj(h);
-        if (!o) {
-            if (h == kCurrentProcessPseudo || h == kCurrentThreadPseudo) { Ret(cpu, 0x102); return true; } // never signaled while running
-            SetLastError(e, kErrorInvalidHandle);
-            Ret(cpu, 0xFFFFFFFFull); // WAIT_FAILED
-            return true;
-        }
-        if (try_acquire(*o)) { Ret(cpu, 0); return true; } // WAIT_OBJECT_0
-        if (timeout != 0xFFFFFFFFu) { Ret(cpu, 0x102); return true; } // WAIT_TIMEOUT
-        return false; // INFINITE wait on an object no other thread can signal
-    };
-    reg("WaitForSingleObject", [wait_one](X64CpuState& cpu, X64HybridExecutor& e) {
-        return wait_one(cpu, e, e.Arg(0), static_cast<uint32_t>(e.Arg(1)));
+    reg("WaitForSingleObject", [wait_handles](X64CpuState& cpu, X64HybridExecutor& e) {
+        return wait_handles(cpu, e, {e.Arg(0)}, false, static_cast<uint32_t>(e.Arg(1)), "WaitForSingleObject");
     });
-    reg("WaitForSingleObjectEx", [wait_one](X64CpuState& cpu, X64HybridExecutor& e) {
-        return wait_one(cpu, e, e.Arg(0), static_cast<uint32_t>(e.Arg(1)));
+    reg("WaitForSingleObjectEx", [wait_handles](X64CpuState& cpu, X64HybridExecutor& e) {
+        return wait_handles(cpu, e, {e.Arg(0)}, false, static_cast<uint32_t>(e.Arg(1)), "WaitForSingleObjectEx");
+    });
+    // WaitForMultipleObjects(Ex)(nCount, lpHandles, bWaitAll, dwMilliseconds[, bAlertable])
+    auto wait_multiple = [wait_handles](X64CpuState& cpu, X64HybridExecutor& e, const char* what) {
+        const uint32_t n = static_cast<uint32_t>(e.Arg(0));
+        if (n == 0 || n > 64) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0xFFFFFFFFull); return true; }
+        std::vector<uint64_t> hs(n);
+        for (uint32_t i = 0; i < n; ++i) e.ReadU64(e.Arg(1) + 8ull * i, hs[i]);
+        return wait_handles(cpu, e, hs, static_cast<uint32_t>(e.Arg(2)) != 0, static_cast<uint32_t>(e.Arg(3)), what);
+    };
+    reg("WaitForMultipleObjects", [wait_multiple](X64CpuState& cpu, X64HybridExecutor& e) {
+        return wait_multiple(cpu, e, "WaitForMultipleObjects");
+    });
+    reg("WaitForMultipleObjectsEx", [wait_multiple](X64CpuState& cpu, X64HybridExecutor& e) {
+        return wait_multiple(cpu, e, "WaitForMultipleObjectsEx");
+    });
+    // Sleep / SleepEx: only the caller sleeps (virtual deadline in serial mode); Sleep(0) and SwitchToThread yield.
+    auto sleep_ms = [](X64HybridExecutor& e, uint32_t ms) {
+        if (ms == 0) { e.YieldCurrentThread(); return true; }
+        const bool infinite = ms == 0xFFFFFFFFu;
+        return e.BlockCurrentThread([] { return false; }, infinite, infinite ? 0 : uint64_t{ms} * 1000, "Sleep") !=
+               X64HybridExecutor::WaitResult::Deadlock;
+    };
+    reg("Sleep", [sleep_ms](X64CpuState&, X64HybridExecutor& e) { return sleep_ms(e, static_cast<uint32_t>(e.Arg(0))); });
+    reg("SleepEx", [sleep_ms](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, 0); // no APC yet: WAIT_IO_COMPLETION never
+        return sleep_ms(e, static_cast<uint32_t>(e.Arg(0)));
+    });
+    reg("SwitchToThread", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.YieldCurrentThread() ? 1 : 0);
+        return true;
     });
 
-    // ---- threads: recorded, never scheduled (single-threaded executor) ----
-    auto create_thread = [st, stats](X64HybridExecutor& e, uint64_t start, uint64_t param, uint64_t tid_out) {
+    // ---- threads: guest threads on their own host pthreads (NewGuestThread) ----
+    auto create_thread = [st, stats](X64HybridExecutor& e, uint64_t stack, uint64_t start, uint64_t param, uint32_t flags, uint64_t tid_out) {
         uint32_t id = 0;
-        const uint64_t h = NewGuestThread(*st, stats, start, param, &id);
+        X64HybridExecutor::ThreadOptions opt;
+        opt.suspended = (flags & 4) != 0;                                   // CREATE_SUSPENDED
+        opt.stack_size = (flags & 0x10000) ? stack : (stack > 0x100000 ? stack : 0); // STACK_SIZE_PARAM_IS_A_RESERVATION
+        const uint64_t h = NewGuestThread(e, *st, stats, start, param, &id, opt);
+        if (h == 0) { SetLastError(e, kErrorNotEnoughMemory); return uint64_t{0}; }
         if (tid_out) e.WriteU32(tid_out, id);
         return h;
     };
+    // CreateThread(lpThreadAttributes, dwStackSize, lpStartAddress, lpParameter, dwCreationFlags, lpThreadId)
     reg("CreateThread", [create_thread](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, create_thread(e, e.Arg(2), e.Arg(3), e.Arg(5)));
+        Ret(cpu, create_thread(e, e.Arg(1), e.Arg(2), e.Arg(3), static_cast<uint32_t>(e.Arg(4)), e.Arg(5)));
         return true;
     });
+    // _beginthreadex(security, stack_size, start_address, arglist, initflag, thrdaddr)
     reg("_beginthreadex", [create_thread](X64CpuState& cpu, X64HybridExecutor& e) {
         if (e.Arg(2) == 0) { Ret(cpu, 0); return true; } // EINVAL
-        Ret(cpu, create_thread(e, e.Arg(2), e.Arg(3), e.Arg(5)));
+        Ret(cpu, create_thread(e, e.Arg(1), e.Arg(2), e.Arg(3), static_cast<uint32_t>(e.Arg(4)), e.Arg(5)));
         return true;
     });
-    reg("ResumeThread", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
-        auto o = get_obj(e.Arg(0));
-        Ret(cpu, o && o->kind == State::KObject::Thread ? 1 : 0xFFFFFFFFull); // previous suspend count
+    auto thread_obj = [get_obj](X64HybridExecutor& e, uint64_t h) -> X64Thread* {
+        if (h == kCurrentThreadPseudo) return &e.CurrentThread();
+        auto o = get_obj(h);
+        return o && o->kind == State::KObject::Thread ? e.FindThread(o->thread_id) : nullptr;
+    };
+    reg("ResumeThread", [thread_obj](X64CpuState& cpu, X64HybridExecutor& e) {
+        X64Thread* t = thread_obj(e, e.Arg(0));
+        if (!t) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0xFFFFFFFFull); return true; }
+        Ret(cpu, e.ResumeGuestThread(*t)); // previous suspend count
+        return true;
+    });
+    reg("SuspendThread", [thread_obj](X64CpuState& cpu, X64HybridExecutor& e) {
+        X64Thread* t = thread_obj(e, e.Arg(0));
+        if (!t || t->state == X64Thread::State::Finished) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0xFFFFFFFFull); return true; }
+        const uint32_t previous = t->suspend_count;
+        Ret(cpu, previous);
+        if (t == &e.CurrentThread() && e.Threads().size() == 1) return false; // nobody could resume it
+        e.SuspendGuestThread(*t);
+        cpu.gpr[R::RAX] = previous; // SuspendGuestThread on itself ran other threads meanwhile
+        return true;
+    });
+    // ExitThread / _endthreadex / RtlExitUserThread: the calling thread ends here (on the main thread, the process).
+    for (const char* name : {"ExitThread", "_endthreadex", "RtlExitUserThread"}) {
+        reg(name, [](X64CpuState&, X64HybridExecutor& e) {
+            e.ExitCurrentThread(static_cast<uint32_t>(e.Arg(0)));
+            return true;
+        });
+    }
+    // GetExitCodeThread(hThread, lpExitCode): STILL_ACTIVE (0x103) until the thread ends.
+    reg("GetExitCodeThread", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0);
+        uint32_t code = 0x103;
+        if (h != kCurrentThreadPseudo) {
+            auto o = get_obj(h);
+            if (!o || o->kind != State::KObject::Thread) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+            code = o->exit_code;
+        }
+        Ret(cpu, e.WriteU32(e.Arg(1), code) ? 1 : 0);
         return true;
     });
     reg("SetThreadPriority", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 1); return true; });
@@ -3146,7 +3576,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("SetThreadIdealProcessor", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; });
     reg("GetThreadId", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t h = e.Arg(0);
-        if (h == kCurrentThreadPseudo) { Ret(cpu, X64HybridExecutor::kGuestThreadId); return true; }
+        if (h == kCurrentThreadPseudo) { Ret(cpu, e.CurrentThreadId()); return true; }
         auto o = get_obj(h);
         if (!o || o->kind != State::KObject::Thread) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
         Ret(cpu, o->thread_id);
@@ -3339,15 +3769,17 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         auto it = st->handles.find(h);
         return it != st->handles.end() && it->second->kind == State::KObject::Process;
     };
-    ops.duplicate = [st](uint64_t src, bool close_source, uint64_t* dst) -> uint32_t {
+    X64HybridExecutor* exp = &ex; // the lambdas live in ex's own handler table
+    ops.duplicate = [st, exp](uint64_t src, bool close_source, uint64_t* dst) -> uint32_t {
         std::shared_ptr<State::KObject> obj;
         if (src == kCurrentProcessPseudo || src == kCurrentThreadPseudo) {
-            auto& slot = src == kCurrentProcessPseudo ? st->self_process : st->self_thread;
+            const uint32_t tid = exp->CurrentThreadId();
+            auto& slot = src == kCurrentProcessPseudo ? st->self_process : st->self_threads[tid];
             if (!slot) {
                 slot = std::make_shared<State::KObject>();
                 slot->kind = src == kCurrentProcessPseudo ? State::KObject::Process : State::KObject::Thread;
                 slot->refs = 0;
-                if (src == kCurrentThreadPseudo) slot->thread_id = X64HybridExecutor::kGuestThreadId;
+                if (src == kCurrentThreadPseudo) slot->thread_id = tid;
             }
             obj = slot; // a pseudo handle cannot be closed: CLOSE_SOURCE leaves it alone
             close_source = false;
@@ -3372,6 +3804,23 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return 0;
     };
     RegisterX64MonitorAndHandleShims(ex, std::move(ops));
+    // A guest thread ended: its Thread objects are signaled with the exit code, and the mutexes it still owned are
+    // abandoned (the next wait takes them with WAIT_ABANDONED, as on Windows).
+    ex.SetThreadExitHook([st](X64Thread& t) {
+        auto mark = [&t](State::KObject& o) {
+            if (o.kind == State::KObject::Thread && o.thread_id == t.id) {
+                o.signaled = true;
+                o.exit_code = t.exit_code;
+            } else if (o.kind == State::KObject::Mutex && o.owner == t.id) {
+                o.owner = 0;
+                o.recursion = 0;
+                o.signaled = true;
+                o.abandoned = true;
+            }
+        };
+        for (auto& [h, o] : st->handles) mark(*o);
+        if (auto it = st->self_threads.find(t.id); it != st->self_threads.end()) mark(*it->second);
+    });
     RegisterX64User32AndRegistryShims(ex); // advapi32 registry + user32 window / DPI
     RegisterX64User32WindowShims(ex);      // user32 windows, messages, input, cursor, clipboard
     RegisterX64SysinfoShims(ex);           // GetLogicalProcessorInformation[Ex], processor / NUMA counts

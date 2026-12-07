@@ -10,6 +10,7 @@
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <set>
 #include <tuple>
@@ -1515,7 +1517,7 @@ void TestNtSync() {
         assert(sys("NtSetEvent", {dup2, 0}) == 0 && k32("WaitForSingleObject", {dup, 0}) == 0);
         assert(sys("NtClose", {dup}) == 0 && sys("NtClose", {dup2}) == 0);
     }
-    // 8. NtCreateThreadEx: the same record as CreateThread (never scheduled), CLIENT_ID through the
+    // 8. NtCreateThreadEx: the same guest thread as CreateThread, CLIENT_ID through the
     //    attribute list, CREATE_SUSPENDED + NtResumeThread / NtSuspendThread counts.
     {
         // PS_ATTRIBUTE_LIST { TotalLength; PS_ATTRIBUTE { Attribute, Size, ValuePtr, ReturnLength } }
@@ -1535,7 +1537,9 @@ void TestNtSync() {
         assert(sys("NtResumeThread", {t, kPrev}) == 0 && i32(kPrev) == 0);
         assert(sys("NtSuspendThread", {t, kPrev}) == 0 && i32(kPrev) == 0);
         assert(sys("NtResumeThread", {t, kPrev}) == 0 && i32(kPrev) == 1);
-        assert(poll(t) == kTimeoutStatus); // never runs, never exits
+        assert(poll(t) == kTimeoutStatus); // not run yet: CallGuest outside Run never hands the token over
+        // Suspended again: the later Run() calls here must not schedule it (threads run: TestGuestThreads).
+        assert(sys("NtSuspendThread", {t, kPrev}) == 0 && i32(kPrev) == 0);
         assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, 0x7777770, kCode, 0, 0, 0, 0, 0, 0}) == 0xC0000008);
         assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, ~0ull, 0, 0, 0, 0, 0, 0, 0}) == 0xC000000D);
         assert(k32("CloseHandle", {t}) == 1);
@@ -2341,7 +2345,9 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    X64RunResult r = ex.RunFromEntry(13235700); // measured: FileTimeToSystemTime returns at step ~13235700; this budget stops in the 0x14389e000 window (it moved +~900 steps when the locale / CRT-utility shims replaced generic stubs)
+    // Measured: the budget counts every guest thread (the two workers of 0x1425d19f0 run 363 steps before this point,
+    // until they block on their events). Budgets 13236100..13236300 stop in the 0x14389e000 window with both origins.
+    X64RunResult r = ex.RunFromEntry(13236200);
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -2363,6 +2369,438 @@ void TestAomClockFlag() {
     }
     std::cout << "[x64_hybrid] AoMRT_s.exe athens.dat clock check keeps its flag with the host clock OK" << std::endl;
 }
+
+// ---- guest threads (pasos 1-3 del estudio de hilos): real guest threads under the serial token ----
+namespace thr {
+
+constexpr uint64_t kSlots = kData;          // handles and results, 8 bytes each (kData .. kData + 0x7F0)
+constexpr uint64_t kLogLen = kData + 0x7F8; // dword: bytes in the log
+constexpr uint64_t kLog = kData + 0x800;    // byte log of what each thread did, in order
+constexpr uint64_t kInf = 0xFFFFFFFFull;
+
+// An argument: immediate, a qword at an absolute address, or a qword at [rsp + offset].
+struct Arg {
+    enum Kind { Imm, Mem, Stack } kind;
+    uint64_t v;
+};
+Arg I(uint64_t v) { return {Arg::Imm, v}; }
+Arg M(uint64_t va) { return {Arg::Mem, va}; }
+Arg S(uint8_t off) { return {Arg::Stack, off}; }
+
+// Tiny assembler for guest functions with the Win64 ABI: frame of 0x48 bytes (shadow space, stack arguments
+// 5 and 6 at rsp+0x20 / rsp+0x28, the incoming RCX saved at rsp+0x40); loops count down in EBX.
+struct Asm : Code {
+    void Load(int i, Arg a) {
+        static const uint8_t imm[4][2] = {{0x48, 0xB9}, {0x48, 0xBA}, {0x49, 0xB8}, {0x49, 0xB9}};
+        static const uint8_t mem[5][3] = {{0x48, 0x8B, 0x0C}, {0x48, 0x8B, 0x14}, {0x4C, 0x8B, 0x04}, {0x4C, 0x8B, 0x0C}, {0x48, 0x8B, 0x04}};
+        static const uint8_t stk[5][3] = {{0x48, 0x8B, 0x4C}, {0x48, 0x8B, 0x54}, {0x4C, 0x8B, 0x44}, {0x4C, 0x8B, 0x4C}, {0x48, 0x8B, 0x44}};
+        const int r = i < 4 ? i : 4; // 4 = rax, then stored to [rsp + 8*i]
+        if (a.kind == Arg::Imm) {
+            if (r < 4) Emit({imm[r][0], imm[r][1]}); else Emit({0x48, 0xB8});
+            Imm64(a.v);
+        } else if (a.kind == Arg::Mem) {
+            Emit({mem[r][0], mem[r][1], mem[r][2], 0x25});
+            Imm32(static_cast<uint32_t>(a.v));
+        } else {
+            Emit({stk[r][0], stk[r][1], stk[r][2], 0x24, static_cast<uint8_t>(a.v)});
+        }
+        if (i >= 4) Emit({0x48, 0x89, 0x44, 0x24, static_cast<uint8_t>(8 * i)}); // mov [rsp+8i], rax
+    }
+    void Call(uint64_t fn, std::initializer_list<Arg> args) {
+        int i = 0;
+        for (const Arg& a : args) Load(i++, a);
+        Emit({0x48, 0xB8});
+        Imm64(fn);
+        Emit({0xFF, 0xD0}); // call rax
+    }
+    uint64_t Function() { // returns its address; saves RCX at [rsp+0x40]
+        const uint64_t at = Here();
+        Emit({0x48, 0x83, 0xEC, 0x48, 0x48, 0x89, 0x4C, 0x24, 0x40});
+        return at;
+    }
+    void Return(uint32_t eax) {
+        Emit({0xB8});
+        Imm32(eax);
+        Emit({0x48, 0x83, 0xC4, 0x48, 0xC3});
+    }
+    void StoreRax(uint64_t va) { Emit({0x48, 0x89, 0x04, 0x25}); Imm32(static_cast<uint32_t>(va)); }
+    void Log(uint8_t ch) { // log[len++] = ch
+        Emit({0x8B, 0x04, 0x25}); Imm32(static_cast<uint32_t>(kLogLen));
+        Emit({0xC6, 0x80}); Imm32(static_cast<uint32_t>(kLog)); b.push_back(ch);
+        Emit({0xFF, 0x04, 0x25}); Imm32(static_cast<uint32_t>(kLogLen));
+    }
+    size_t Loop(uint32_t n) { Emit({0xBB}); Imm32(n); return b.size(); }
+    void EndLoop(size_t top) { Emit({0xFF, 0xCB, 0x0F, 0x85}); Imm32(static_cast<uint32_t>(top - (b.size() + 4))); }
+    void Jmp(size_t to) { Emit({0xE9}); Imm32(static_cast<uint32_t>(to - (b.size() + 4))); }
+    size_t Jnz() { Emit({0x0F, 0x85}); Imm32(0); return b.size() - 4; }
+    void Patch(size_t at) { const uint32_t d = static_cast<uint32_t>(b.size() - (at + 4)); std::memcpy(&b[at], &d, 4); }
+    void CmpDword0(uint64_t va) { Emit({0x83, 0x3C, 0x25}); Imm32(static_cast<uint32_t>(va)); Emit({0x00}); }
+    void SetDword(uint64_t va, uint32_t v) { Emit({0xC7, 0x04, 0x25}); Imm32(static_cast<uint32_t>(va)); Imm32(v); }
+    void IncDword(uint64_t va) { Emit({0xFF, 0x04, 0x25}); Imm32(static_cast<uint32_t>(va)); }
+    // [param + off] = rax (param = the thread's RCX, saved at rsp+0x40)
+    void StoreRaxAtParam(uint8_t off) { Emit({0x48, 0x8B, 0x4C, 0x24, 0x40, 0x48, 0x89, 0x41, off}); }
+};
+
+struct Run {
+    X64HybridExecutor ex;
+    X64RunResult r;
+    std::string log;
+    std::vector<uint64_t> steps; // per thread, creation order
+    uint64_t U64(uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; }
+    uint32_t U32(uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; }
+};
+
+// Builds guest code with `build` (it returns the entry of the main function) and runs it on the main thread.
+template <typename F>
+void RunGuest(Run& run, F build) {
+    X64HybridExecutor& ex = run.ex;
+    Code ret;
+    ret.Emit({0xC3});
+    Setup(ex, ret);
+    macky::RegisterX64CrtAndKernelBaseShims(ex);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto k32 = [&](const char* f) { return ex.AddImportTrampoline("kernel32.dll", f); };
+    auto cpp = [&](const char* f) { return ex.AddImportTrampoline("msvcp140.dll", f); };
+    Asm a;
+    const uint64_t entry = build(a, k32, cpp);
+    assert(a.b.size() <= 0x1000);
+    assert(ex.WriteMem(kCode, a.b.data(), a.b.size()));
+    run.r = ex.Run(entry, 50000000);
+    uint32_t n = 0;
+    ex.ReadU32(kLogLen, n);
+    run.log.resize(n);
+    if (n) ex.ReadMem(kLog, run.log.data(), n);
+    for (const macky::X64Thread* t : ex.Threads()) run.steps.push_back(t->steps);
+}
+
+// Two threads wait on each other through auto-reset events (ping-pong), then a producer / consumer pair over a
+// semaphore (the producer sleeps 1 ms after each item).
+void PingPongAndSemaphore(Run& run) {
+    RunGuest(run, [](Asm& a, auto k32, auto) {
+        const uint64_t hA = kSlots, hB = kSlots + 8, hT = kSlots + 0x10, hS = kSlots + 0x18, hP = kSlots + 0x20;
+        const uint64_t ping = a.Function();
+        size_t top = a.Loop(5);
+        a.Call(k32("WaitForSingleObject"), {M(hA), I(kInf)});
+        a.Log('T');
+        a.Call(k32("SetEvent"), {M(hB)});
+        a.EndLoop(top);
+        a.Return(0x55);
+        const uint64_t producer = a.Function();
+        top = a.Loop(6);
+        a.Log('P');
+        a.Call(k32("ReleaseSemaphore"), {M(hS), I(1), I(0)});
+        a.Call(k32("Sleep"), {I(1)});
+        a.EndLoop(top);
+        a.Return(0x66);
+        const uint64_t main = a.Function();
+        a.Call(k32("CreateEventW"), {I(0), I(0), I(0), I(0)});
+        a.StoreRax(hA);
+        a.Call(k32("CreateEventW"), {I(0), I(0), I(0), I(0)});
+        a.StoreRax(hB);
+        a.Call(k32("CreateThread"), {I(0), I(0), I(ping), I(0), I(0), I(kSlots + 0x100)});
+        a.StoreRax(hT);
+        top = a.Loop(5);
+        a.Call(k32("SetEvent"), {M(hA)});
+        a.Call(k32("WaitForSingleObject"), {M(hB), I(kInf)});
+        a.Log('M');
+        a.EndLoop(top);
+        a.Call(k32("WaitForSingleObject"), {M(hT), I(kInf)});
+        a.StoreRax(kSlots + 0x28);
+        a.Log('|');
+        a.Call(k32("CreateSemaphoreW"), {I(0), I(0), I(100), I(0)});
+        a.StoreRax(hS);
+        a.Call(k32("CreateThread"), {I(0), I(0), I(producer), I(0), I(0), I(kSlots + 0x108)});
+        a.StoreRax(hP);
+        top = a.Loop(6);
+        a.Call(k32("WaitForSingleObject"), {M(hS), I(kInf)});
+        a.Log('C');
+        a.EndLoop(top);
+        a.Call(k32("WaitForSingleObject"), {M(hP), I(kInf)});
+        a.StoreRax(kSlots + 0x30);
+        a.Call(k32("GetExitCodeThread"), {M(hT), I(kSlots + 0x38)});
+        a.Call(k32("GetExitCodeThread"), {M(hP), I(kSlots + 0x40)});
+        a.Return(0);
+        return main;
+    });
+}
+
+void TestGuestThreads() {
+    // 1. Ping-pong + producer/consumer, run twice: same order, same steps (deterministic in serial mode).
+    Run p1, p2;
+    PingPongAndSemaphore(p1);
+    PingPongAndSemaphore(p2);
+    assert(p1.r.reason == X64StopReason::Returned);
+    assert(p1.log == "TMTMTMTMTM|PCPCPCPCPCPC");
+    assert(p1.U32(kSlots + 0x28) == 0 && p1.U32(kSlots + 0x30) == 0);        // WAIT_OBJECT_0 on each thread
+    assert(p1.U32(kSlots + 0x38) == 0x55 && p1.U32(kSlots + 0x40) == 0x66);  // exit codes = return values
+    assert(p1.steps.size() == 3 && p1.steps[1] > 0 && p1.steps[2] > 0);
+    assert(p2.log == p1.log && p2.r.steps == p1.r.steps && p2.steps == p1.steps);
+    // Per-thread counters add up to the global one (which also counts the setup Run's single `ret`).
+    const auto probe = p1.ex.ProbeLive();
+    assert(probe.total_steps == p1.steps[0] + p1.steps[1] + p1.steps[2] && probe.total_steps == p1.r.steps + 1);
+    assert(probe.live_threads == 1 && probe.last_thread_id == p1.ex.Threads()[0]->id);
+
+    // 2. WaitForMultipleObjects on threads (WaitAny = the one that ends first, then WaitAll), exit codes,
+    //    ExitThread from inside the thread, and the virtual clock jumping while every thread sleeps.
+    {
+        Run run;
+        RunGuest(run, [](Asm& a, auto k32, auto) {
+            const uint64_t sleeper = a.Function(); // Sleep(param ms); return param
+            a.Call(k32("Sleep"), {S(0x40)});
+            a.Emit({0x8B, 0x44, 0x24, 0x40}); // mov eax, [rsp+0x40]
+            a.Emit({0x48, 0x83, 0xC4, 0x48, 0xC3});
+            const uint64_t exiter = a.Function();
+            a.Call(k32("ExitThread"), {I(7)});
+            a.Return(0xBAD);
+            const uint64_t main = a.Function();
+            const uint64_t arr = kSlots + 0x40;
+            const uint32_t ms[3] = {30, 10, 20};
+            for (int i = 0; i < 3; ++i) {
+                a.Call(k32("CreateThread"), {I(0), I(0), I(sleeper), I(ms[i]), I(0), I(kSlots + 0x100 + 8 * i)});
+                a.StoreRax(arr + 8 * i);
+            }
+            a.Call(k32("WaitForMultipleObjects"), {I(3), I(arr), I(0), I(kInf)});
+            a.StoreRax(kSlots);
+            a.Call(k32("WaitForMultipleObjects"), {I(3), I(arr), I(1), I(kInf)});
+            a.StoreRax(kSlots + 8);
+            for (int i = 0; i < 3; ++i) a.Call(k32("GetExitCodeThread"), {M(arr + 8 * i), I(kSlots + 0x10 + 8 * i)});
+            a.Call(k32("CreateThread"), {I(0), I(0), I(exiter), I(0), I(0), I(0)});
+            a.StoreRax(kSlots + 0x60);
+            a.Call(k32("WaitForSingleObject"), {M(kSlots + 0x60), I(kInf)});
+            a.StoreRax(kSlots + 0x68);
+            a.Call(k32("WaitForSingleObject"), {M(kSlots + 0x60), I(0)}); // still signaled
+            a.StoreRax(kSlots + 0x70);
+            a.Call(k32("GetExitCodeThread"), {M(kSlots + 0x60), I(kSlots + 0x78)});
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned);
+        assert(run.U32(kSlots) == 1 && run.U32(kSlots + 8) == 0);
+        assert(run.U32(kSlots + 0x10) == 30 && run.U32(kSlots + 0x18) == 10 && run.U32(kSlots + 0x20) == 20);
+        assert(run.U32(kSlots + 0x68) == 0 && run.U32(kSlots + 0x70) == 0 && run.U32(kSlots + 0x78) == 7);
+        assert(run.ex.VirtualMicros() >= 30000); // the clock jumped to each deadline
+        for (const macky::X64Thread* t : run.ex.Threads())
+            if (t->index) assert(t->state == macky::X64Thread::State::Finished);
+    }
+
+    // 3. CREATE_SUSPENDED: the thread does not run until ResumeThread (which returns the previous count, 1).
+    {
+        Run run;
+        RunGuest(run, [](Asm& a, auto k32, auto) {
+            const uint64_t counter = kSlots + 0x80;
+            const uint64_t bump = a.Function();
+            a.IncDword(counter);
+            a.Return(0);
+            const uint64_t main = a.Function();
+            a.Call(k32("CreateThread"), {I(0), I(0), I(bump), I(0), I(4), I(0)});
+            a.StoreRax(kSlots);
+            a.Call(k32("Sleep"), {I(5)});
+            a.Emit({0x8B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(counter)); // mov eax, [counter]
+            a.StoreRax(kSlots + 8);
+            a.Call(k32("ResumeThread"), {M(kSlots)});
+            a.StoreRax(kSlots + 0x10);
+            a.Call(k32("WaitForSingleObject"), {M(kSlots), I(kInf)});
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned);
+        assert(run.U32(kSlots + 8) == 0 && run.U32(kSlots + 0x10) == 1 && run.U32(kSlots + 0x80) == 1);
+    }
+
+    // 4. Per-thread TEB: TlsAlloc slots hold one value per thread; GetCurrentThreadId == gs:[0x48] == the id
+    //    CreateThread returned; distinct TEBs (gs:[0x30]) and static TLS arrays (gs:[0x58]).
+    {
+        Run run;
+        RunGuest(run, [](Asm& a, auto k32, auto) {
+            const uint64_t idx = kSlots;
+            const uint64_t worker = a.Function(); // param = its result block
+            a.Call(k32("TlsSetValue"), {M(idx), S(0x40)});
+            a.Call(k32("Sleep"), {I(1)}); // let the other thread set its own value
+            a.Call(k32("TlsGetValue"), {M(idx)});
+            a.StoreRaxAtParam(0);
+            a.Call(k32("GetCurrentThreadId"), {});
+            a.StoreRaxAtParam(8);
+            a.Emit({0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00}); // mov eax, gs:[0x48]
+            a.StoreRaxAtParam(0x10);
+            a.Emit({0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00}); // mov rax, gs:[0x58]
+            a.StoreRaxAtParam(0x18);
+            a.Emit({0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00}); // mov rax, gs:[0x30]
+            a.StoreRaxAtParam(0x20);
+            a.Return(0);
+            const uint64_t main = a.Function();
+            a.Call(k32("TlsAlloc"), {});
+            a.StoreRax(idx);
+            a.Call(k32("TlsSetValue"), {M(idx), I(0x99)});
+            for (int i = 0; i < 2; ++i) {
+                a.Call(k32("CreateThread"), {I(0), I(0), I(worker), I(kSlots + 0x100 + 0x40 * i), I(0), I(kSlots + 0x20 + 8 * i)});
+                a.StoreRax(kSlots + 0x10 + 8 * i);
+            }
+            a.Call(k32("WaitForMultipleObjects"), {I(2), I(kSlots + 0x10), I(1), I(kInf)});
+            a.Call(k32("TlsGetValue"), {M(idx)});
+            a.StoreRax(kSlots + 0x30);
+            a.Call(k32("GetCurrentThreadId"), {});
+            a.StoreRax(kSlots + 0x38);
+            a.Emit({0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00});
+            a.StoreRax(kSlots + 0x40);
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned);
+        assert(run.U64(kSlots + 0x30) == 0x99 && run.U32(kSlots + 0x38) == run.U32(kSlots + 0x40));
+        std::set<uint64_t> ids{run.U32(kSlots + 0x38)}, tebs, tls;
+        for (int i = 0; i < 2; ++i) {
+            const uint64_t blk = kSlots + 0x100 + 0x40 * i;
+            assert(run.U64(blk) == blk);                       // its own TLS slot value
+            const uint32_t tid = run.U32(kSlots + 0x20 + 8 * i); // CreateThread's lpThreadId
+            assert(run.U32(blk + 8) == tid && run.U32(blk + 0x10) == tid);
+            ids.insert(tid);
+            tebs.insert(run.U64(blk + 0x20));
+            tls.insert(run.U64(blk + 0x18));
+            const macky::X64Thread* t = run.ex.FindThread(tid);
+            assert(t && t->teb == run.U64(blk + 0x20));
+        }
+        assert(ids.size() == 3 && tebs.size() == 2 && tls.size() == 2 && !tebs.count(X64HybridExecutor::kTebVa));
+    }
+
+    // 5. Condition variables: SRW + SleepConditionVariableSRW / WakeConditionVariable, then std::mutex +
+    //    std::condition_variable (msvcp140 _Mtx_lock / _Cnd_wait / _Cnd_signal), then a timed-out sleep.
+    for (int flavor = 0; flavor < 2; ++flavor) {
+        Run run;
+        RunGuest(run, [flavor](Asm& a, auto k32, auto cpp) {
+            const uint64_t lock = kSlots + 0x200, cv = kSlots + 0x300, flag = kSlots, ht = kSlots + 8;
+            auto acquire = [&] { if (flavor) a.Call(cpp("_Mtx_lock"), {I(lock)}); else a.Call(k32("AcquireSRWLockExclusive"), {I(lock)}); };
+            auto release = [&] { if (flavor) a.Call(cpp("_Mtx_unlock"), {I(lock)}); else a.Call(k32("ReleaseSRWLockExclusive"), {I(lock)}); };
+            const uint64_t setter = a.Function();
+            a.Call(k32("Sleep"), {I(5)});
+            acquire();
+            a.Log('S');
+            a.SetDword(flag, 1);
+            release();
+            if (flavor) a.Call(cpp("_Cnd_signal"), {I(cv)}); else a.Call(k32("WakeConditionVariable"), {I(cv)});
+            a.Return(0);
+            const uint64_t main = a.Function();
+            if (flavor) {
+                a.Call(cpp("_Mtx_init_in_situ"), {I(lock), I(1)});
+                a.Call(cpp("_Cnd_init_in_situ"), {I(cv)});
+            }
+            a.Call(k32("CreateThread"), {I(0), I(0), I(setter), I(0), I(0), I(0)});
+            a.StoreRax(ht);
+            acquire();
+            const size_t top = a.b.size();
+            a.CmpDword0(flag);
+            const size_t done = a.Jnz();
+            a.Log('W');
+            if (flavor) a.Call(cpp("_Cnd_wait"), {I(cv), I(lock)});
+            else a.Call(k32("SleepConditionVariableSRW"), {I(cv), I(lock), I(kInf), I(0)});
+            a.Jmp(top);
+            a.Patch(done);
+            a.Log('M');
+            // No one wakes it now: a 10 ms sleep times out and still takes the lock back.
+            if (flavor) a.Call(cpp("_Cnd_timedwait_for"), {I(cv), I(lock), I(10)});
+            else a.Call(k32("SleepConditionVariableSRW"), {I(cv), I(lock), I(10), I(0)});
+            a.StoreRax(kSlots + 0x10);
+            a.Call(k32("GetLastError"), {});
+            a.StoreRax(kSlots + 0x18);
+            release();
+            a.Call(k32("WaitForSingleObject"), {M(ht), I(kInf)});
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned);
+        assert(run.log == "WSM");
+        if (flavor) {
+            assert(run.U32(kSlots + 0x10) == 2);                                     // _Thrd_timedout
+            assert(run.U32(kSlots + 0x200 + 0x4C) == 0);                             // unlocked at the end
+        } else {
+            assert(run.U32(kSlots + 0x10) == 0 && run.U32(kSlots + 0x18) == 1460);   // FALSE, ERROR_TIMEOUT
+            assert(run.U64(kSlots + 0x200) == 0);
+        }
+    }
+
+    // 6. A wait no other thread can satisfy stops the run instead of hanging the host (Deadlock is reported by the
+    //    main thread; here the only other thread waits on the main thread's own event).
+    {
+        Run run;
+        RunGuest(run, [](Asm& a, auto k32, auto) {
+            const uint64_t stuck = a.Function();
+            a.Call(k32("WaitForSingleObject"), {M(kSlots), I(kInf)});
+            a.Return(0);
+            const uint64_t main = a.Function();
+            a.Call(k32("CreateEventW"), {I(0), I(1), I(0), I(0)});
+            a.StoreRax(kSlots);
+            a.Call(k32("CreateThread"), {I(0), I(0), I(stuck), I(0), I(0), I(0)});
+            a.StoreRax(kSlots + 8);
+            a.Call(k32("WaitForSingleObject"), {M(kSlots + 8), I(kInf)});
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason != X64StopReason::Returned && run.r.reason != X64StopReason::StepLimit);
+        assert(run.r.error.find("WaitForSingleObject") != std::string::npos);
+    }
+
+    // 7. SuspendThread / ResumeThread on a thread that spins (preempted only by the quantum): while suspended its
+    //    counter does not move; after ResumeThread (previous count 1) it moves again, then ends on a flag.
+    //    Meanwhile a host thread polls ProbeLive() the way the dev console does (lock-free; TSan checks it).
+    {
+        Run run;
+        std::atomic<bool> done{false};
+        uint64_t probe_max = 0;
+        uint32_t probe_live_max = 0;
+        std::thread prober([&] {
+            while (!done.load(std::memory_order_relaxed)) {
+                const auto p = run.ex.ProbeLive();
+                probe_max = std::max(probe_max, p.total_steps);
+                probe_live_max = std::max(probe_live_max, p.live_threads);
+                std::this_thread::yield();
+            }
+        });
+        RunGuest(run, [](Asm& a, auto k32, auto) {
+            const uint64_t counter = kSlots + 0x80, stop = kSlots + 0x88;
+            const uint64_t spin = a.Function();
+            const size_t top = a.Here() - kCode;
+            a.IncDword(counter);
+            a.CmpDword0(stop);
+            a.Emit({0x0F, 0x84}); a.Imm32(static_cast<uint32_t>(top - (a.b.size() + 4))); // je top
+            a.Return(9);
+            const uint64_t main = a.Function();
+            a.Call(k32("CreateThread"), {I(0), I(0), I(spin), I(0), I(0), I(0)});
+            a.StoreRax(kSlots);
+            a.Call(k32("Sleep"), {I(5)});
+            a.Call(k32("SuspendThread"), {M(kSlots)});
+            a.StoreRax(kSlots + 8);
+            a.Emit({0x8B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(counter)); // mov eax, [counter]
+            a.StoreRax(kSlots + 0x10);
+            a.Call(k32("Sleep"), {I(5)});
+            a.Emit({0x8B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(counter));
+            a.StoreRax(kSlots + 0x18);
+            a.Call(k32("ResumeThread"), {M(kSlots)});
+            a.StoreRax(kSlots + 0x20);
+            a.Call(k32("Sleep"), {I(5)});
+            a.Emit({0x8B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(counter));
+            a.StoreRax(kSlots + 0x28);
+            a.SetDword(kSlots + 0x88, 1); // the spinner returns 9
+            a.Call(k32("WaitForSingleObject"), {M(kSlots), I(kInf)});
+            a.StoreRax(kSlots + 0x30);
+            a.Call(k32("GetExitCodeThread"), {M(kSlots), I(kSlots + 0x38)});
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned);
+        const uint32_t before = run.U32(kSlots + 0x10), during = run.U32(kSlots + 0x18), after = run.U32(kSlots + 0x28);
+        assert(run.U32(kSlots + 8) == 0 && run.U32(kSlots + 0x20) == 1);
+        assert(before > 0 && during == before && after > during);
+        assert(run.U32(kSlots + 0x30) == 0 && run.U32(kSlots + 0x38) == 9);
+        done = true;
+        prober.join();
+        const auto last = run.ex.ProbeLive();
+        assert(probe_max <= last.total_steps && probe_live_max <= 2 && last.live_threads == 1);
+    }
+    std::cout << "[x64_hybrid] guest threads (events ping-pong, semaphore, WaitForMultipleObjects, ExitThread, "
+                 "CREATE_SUSPENDED, SuspendThread, per-thread TEB/TLS/ids, condition variables, deadlock, determinism) OK"
+              << std::endl;
+}
+
+} // namespace thr
 
 // ---- randomness family (x64_random.cpp), through the synthetic export tables + CallGuest ----
 namespace rnd {
@@ -3167,7 +3605,7 @@ void TestExceptions() {
 //  - _initterm_e table 0x143cd7b28..0x143cd7b40: 2/2 initializers return 0.
 //  - _initterm table 0x143cc9cd0..0x143cd7b00: 7109 initializers; 14 complete. They read
 //    game\config\game.cfg, data.bar, render.bar, create 2 worker threads (start 0x1425d19f0,
-//    recorded, not scheduled) and run AVX (VEX) code from the first one on (0x1400f9350).
+//    real guest threads now: they take a std::mutex and wait on their events) and run AVX (VEX) code from the first one on (0x1400f9350).
 //  - Initializer #15 (0x143709580) allocates through 0x143898824, which resolves RtlCreateHeap /
 //    RtlAllocateHeap / RtlFreeHeap / RtlReAllocateHeap / RtlSizeHeap / RtlDestroyHeap by FNV-1a
 //    name hash walking PEB->Ldr export tables (0x1438988b1).
@@ -3230,8 +3668,8 @@ void TestExceptions() {
 //    decrypted at 0x14379f2d8, which stores the handle at [0x1453ddc38] and calls 0x1437a0538 (decrypted on #UD
 //    next). NT synchronization objects share State::handles with kernel32's (RegisterNtSync). Then NtSetEvent and
 //    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
-//    an attribute list with the CLIENT_ID): start 0x1437afe08 (param 0) and 0x1437abd74 (param 0x2710), recorded and
-//    never scheduled, like the two worker threads. No NT wait so far. Thirteen distinct #UD traps in all (eighteen
+//    an attribute list with the CLIENT_ID): start 0x1437afe08 (param 0) and 0x1437abd74 (param 0x2710), real guest
+//    threads that run (see the per-thread summary and the stop below). Thirteen distinct #UD traps in all (eighteen
 //    deliveries: five functions are decrypted twice), every one resumed by the hook with NtContinue.
 //  - Stop (369,303,088 steps with the registry services appended to ntdll at 0x43+; 369,285,253 before: the
 //    anti-tamper's hash walk of the export table is 5,941 steps longer per export; the path makes no NT registry
@@ -3299,9 +3737,23 @@ void TestAomRetoldPrologue() {
                 static_cast<unsigned long long>(stats.initterm_done), static_cast<unsigned long long>(stats.initterm_total),
                 static_cast<unsigned long long>(stats.current_initializer),
                 static_cast<unsigned long long>(ex.HeapLiveBlocks()), ex.ImportLog().size());
-    for (const auto& t : stats.threads) {
-        std::printf("[x64_hybrid]   thread created (not scheduled): start 0x%llx param 0x%llx id 0x%x\n",
-                    static_cast<unsigned long long>(t.start), static_cast<unsigned long long>(t.param), t.id);
+    for (const macky::X64Thread* t : ex.Threads()) {
+        static const char* kStates[] = {"created", "runnable", "blocked", "finished", "halted"};
+        std::printf("[x64_hybrid]   thread 0x%x: start 0x%llx param 0x%llx, %s, %llu steps, rip 0x%llx%s%s\n", t->id,
+                    static_cast<unsigned long long>(t->start), static_cast<unsigned long long>(t->param),
+                    kStates[static_cast<int>(t->state)], static_cast<unsigned long long>(t->steps),
+                    static_cast<unsigned long long>(t->cpu.rip), t->state == macky::X64Thread::State::Blocked ? ", waiting on " : "",
+                    t->state == macky::X64Thread::State::Blocked ? t->wait_what.c_str() : "");
+        if (t->index == 0) continue;
+        std::vector<std::pair<std::string, int>> calls; // imports this thread made, in first-call order
+        for (const auto& c : ex.ImportLog()) {
+            if (c.thread_id != t->id) continue;
+            auto it = std::find_if(calls.begin(), calls.end(), [&](const auto& p) { return p.first == c.function; });
+            if (it == calls.end()) calls.emplace_back(c.function, 1); else ++it->second;
+        }
+        std::printf("[x64_hybrid]     imports:");
+        for (const auto& [fn, n] : calls) std::printf(" %s x%d", fn.c_str(), n);
+        std::printf("\n");
     }
     {
         const auto& log = ex.ImportLog();
@@ -3406,8 +3858,10 @@ void TestAomRetoldPrologue() {
         assert(called("SystemFunction036"));
         // Encrypted functions decrypted on #UD (see the comment above): C000001D only, each taken by the
         // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
-        assert(exc.delivered == 36 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 36);
-        assert(exc.nt_continue == 36 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        // The main thread's traps are the ones below; the anti-tamper threads (0x1437afe08, 0x1437abd74) start
+        // encrypted and decrypt their own code the same way, from their first instruction on.
+        assert(exc.delivered == 92 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 92);
+        assert(exc.nt_continue == 92 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1}, {0x1437a0538ull, 1},
@@ -3416,11 +3870,15 @@ void TestAomRetoldPrologue() {
             {0x14370ca7bull, 1}, {0x14370ca8cull, 1}, {0x14370cb9eull, 1}, {0x143708d50ull, 1}, {0x143708de4ull, 1}, {0x143709304ull, 1},
             {0x1437cd360ull, 1}, {0x1437cd561ull, 1}, {0x1437ce864ull, 1}, {0x1437ce8a0ull, 1}, {0x1437ceb0cull, 1}, {0x1437ce89dull, 1},
             {0x1437cd564ull, 1}};
-        assert(trace.size() == std::size(traps));
-        for (size_t i = 0; i < trace.size(); ++i) {
-            assert(trace[i].rip == traps[i].first && trace[i].count == traps[i].second);
-            assert(trace[i].handler == "Wow64PrepareForException 0x143896b99" && trace[i].outcome.rfind("NtContinue -> ", 0) == 0);
+        assert(trace.size() == 72);
+        for (const auto& t : trace)
+            assert(t.handler == "Wow64PrepareForException 0x143896b99" && t.outcome.rfind("NtContinue -> ", 0) == 0);
+        for (const auto& [rip, count] : traps) { // the main thread's traps, interleaved with the threads' own
+            auto it = std::find_if(trace.begin(), trace.end(), [rip = rip](const auto& t) { return t.rip == rip; });
+            assert(it != trace.end() && it->count >= count);
         }
+        for (uint64_t start : {0x1437afe08ull, 0x1437abd74ull}) // each thread's first instruction is encrypted
+            assert(std::any_of(trace.begin(), trace.end(), [start](const auto& t) { return t.rip == start; }));
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11), from 0x1438c63c2
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
@@ -3441,10 +3899,21 @@ void TestAomRetoldPrologue() {
         assert(r.import_function == "GetAdaptersInfo" && r.import_dll == "iphlpapi.dll" && r.import_caller_rip == 0x1438ab98eull);
         assert(r.import_return_address == 0x1437cd5acull && stats.current_initializer == 0x140113d84ull);
         assert(stats.initterm_done == 2028 && stats.initterm_total == 7109);
-        assert(r.steps > 388400000ull && r.steps < 388500000ull);
+        assert(r.steps > 388600000ull && r.steps < 388750000ull); // every thread; the main thread alone: 388,431,938 measured
         // The CRT locale calls the game made: _create_locale("C") from 0x140107eed, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
+        // Threads: the main thread's own path is unchanged (388 431 917 steps + 21 of the TLS callbacks); the four
+        // secondary threads add theirs (388 674 719 in all, 92 #UD: 36 on the main thread). The two workers
+        // (0x1425d19f0) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
+        // 0x1437afe08 on event 0x124 (2 s), 0x1437abd74 on 0x120 (1.5 s). The main thread stops first, at ~1.15 s of
+        // virtual time; at ~64 s 0x1437afe08 would stop on NtQueryPerformanceCounter if it were not implemented.
+        const auto threads = ex.Threads();
+        std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
+        assert(threads.size() == 5 && threads[0]->steps == r.steps - 242781 && r.steps - 242781 > 388400000ull);
+        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps == 122337 && threads[4]->steps == 120081);
+        assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos);
     }
 }
 
@@ -3956,6 +4425,11 @@ int main(int argc, char** argv) {
         std::cout << "[x64_hybrid] aom tests passed" << std::endl;
         return 0;
     }
+    // `test_x64_hybrid threads` runs only the guest-thread cases (quick, for the ThreadSanitizer build).
+    if (argc > 1 && std::string(argv[1]) == "threads") {
+        thr::TestGuestThreads();
+        return 0;
+    }
     TestArithmeticAndFlags();
     TestRipRelative();
     TestCallRet();
@@ -3970,6 +4444,7 @@ int main(int argc, char** argv) {
     TestPrintfFamily();
     TestNtFileIo();
     TestNtSync();
+    thr::TestGuestThreads();
     TestNtRegistry();
     TestTimeConversions();
     TestTimeClockAndZones();

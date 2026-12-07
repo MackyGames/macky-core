@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <iterator>
@@ -56,6 +57,7 @@ const char* X64StopReasonName(X64StopReason reason) {
         case X64StopReason::ExitRequested: return "ExitRequested";
         case X64StopReason::Syscall: return "Syscall";
         case X64StopReason::StepLimit: return "StepLimit";
+        case X64StopReason::Deadlock: return "Deadlock";
     }
     return "?";
 }
@@ -177,7 +179,7 @@ uint32_t X64HostCacheLineSize() {
 
 class X64HybridExecutor::Interp {
 public:
-    Interp(X64HybridExecutor& exec) : ex_(exec), cpu_(exec.cpu_) {}
+    Interp(X64HybridExecutor& exec) : ex_(exec), cpu_(exec.T().cpu) {}
 
     // Executes one instruction at cpu.rip. Throws Fault on a stop. The common guest traps (ud2, int3,
     // int 3, undecodable bytes in the one-byte map) do not throw: Step returns with Trapped() set and
@@ -1673,11 +1675,11 @@ void X64HybridExecutor::Interp::TwoByte() {
         case 0x05: { // SYSCALL: a direct NT system call (ntdll stubs, or guest code that skips ntdll)
             std::string error;
             if (!ex_.DispatchSyscall(start_, NextRip(), error)) {
-                if (ex_.pending_stop_) { // StopRun from the handler (an unhandled exception): the CPU stays as it set it
-                    ex_.pending_stop_ = false;
-                    Fault f{ex_.pending_reason_, error};
-                    f.exception.code = ex_.pending_code_;
-                    f.exception.address = ex_.pending_address_;
+                if (ex_.T().pending_stop) { // StopRun from the handler (an unhandled exception): the CPU stays as it set it
+                    ex_.T().pending_stop = false;
+                    Fault f{ex_.T().pending_reason, error};
+                    f.exception.code = ex_.T().pending_code;
+                    f.exception.address = ex_.T().pending_address;
                     f.keep_cpu = true;
                     throw f;
                 }
@@ -1697,7 +1699,7 @@ void X64HybridExecutor::Interp::TwoByte() {
             }
             Unsupported();
         case 0x31: { // RDTSC: derived from the step count, deterministic
-            uint64_t t = ex_.steps_ * 3;
+            uint64_t t = ex_.StepsExecuted() * 3;
             cpu_.gpr[R::RAX] = t & 0xFFFFFFFFull;
             cpu_.gpr[R::RDX] = t >> 32;
             break;
@@ -2238,19 +2240,29 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     std::vector<uint8_t> hlt(kTrampolineRegionSize, 0xF4);
     mem_.Write(kTrampolineBase, hlt.data(), hlt.size());
 
-    // NT_TIB64 / TEB64 fields the CRT startup reads through gs:.
-    WriteU64(kTebVa + 0x00, 0);              // ExceptionList (unused on x64)
-    WriteU64(kTebVa + 0x08, stack_top_);     // StackBase
-    WriteU64(kTebVa + 0x10, kStackLimit);    // StackLimit
-    WriteU64(kTebVa + 0x30, kTebVa);         // Self
-    WriteU64(kTebVa + 0x40, kGuestProcessId); // ClientId.UniqueProcess
-    WriteU64(kTebVa + 0x48, kGuestThreadId);  // ClientId.UniqueThread
-    WriteU64(kTebVa + 0x58, kTebVa + 0x1000); // ThreadLocalStoragePointer (array, filled by TLS setup)
-    WriteU64(kTebVa + 0x60, kPebVa);          // ProcessEnvironmentBlock
-    cpu_ = X64CpuState{};
-    cpu_.gs_base = kTebVa;
-    cpu_.gpr[X64CpuState::RSP] = stack_top_ - 0x100;
+    // The main thread: TEB at kTebVa over the Reset stack.
+    X64Thread& m = *threads_[0];
+    if (!InitThreadTeb(m, kTebVa, kStackLimit, stack_top_)) return false;
+    m.cpu.gpr[X64CpuState::RSP] = stack_top_ - 0x100;
     return true;
+}
+
+// NT_TIB64 / TEB64 fields the CRT startup and the shims read through gs: (the TEB slot is already mapped).
+bool X64HybridExecutor::InitThreadTeb(X64Thread& t, uint64_t teb, uint64_t stack_low, uint64_t stack_top) {
+    t.teb = teb;
+    t.stack_top = stack_top;
+    t.stack_limit = stack_low;
+    bool ok = WriteU64(teb + 0x00, 0);            // ExceptionList (unused on x64)
+    ok = ok && WriteU64(teb + 0x08, stack_top);   // StackBase
+    ok = ok && WriteU64(teb + 0x10, stack_low);   // StackLimit
+    ok = ok && WriteU64(teb + 0x30, teb);         // Self
+    ok = ok && WriteU64(teb + 0x40, kGuestProcessId); // ClientId.UniqueProcess
+    ok = ok && WriteU64(teb + 0x48, t.id);        // ClientId.UniqueThread
+    ok = ok && WriteU64(teb + 0x58, teb + 0x1000); // ThreadLocalStoragePointer (array, filled by TLS setup)
+    ok = ok && WriteU64(teb + 0x60, kPebVa);      // ProcessEnvironmentBlock
+    t.cpu = X64CpuState{};
+    t.cpu.gs_base = teb;
+    return ok;
 }
 
 uint64_t X64HybridExecutor::HostFileTimeNow() {
@@ -2259,11 +2271,11 @@ uint64_t X64HybridExecutor::HostFileTimeNow() {
     return 116444736000000000ull + static_cast<uint64_t>(ts.tv_sec) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100;
 }
 
-uint64_t X64HybridExecutor::VirtualMicros() { return steps_ / 100 + (++clock_bump_); }
+uint64_t X64HybridExecutor::VirtualMicros() { return StepsExecuted() / 100 + (++clock_bump_); }
 
 void X64HybridExecutor::RefreshSharedData() {
     // KSYSTEM_TIME = {LowPart, High1Time, High2Time}: readers loop until High1Time == High2Time.
-    const uint64_t us = steps_ / 100 + clock_bump_;
+    const uint64_t us = StepsExecuted() / 100 + clock_bump_;
     auto put_time = [&](uint64_t off, uint64_t v) {
         WriteU32(kUserSharedData + off + 4, static_cast<uint32_t>(v >> 32));
         WriteU32(kUserSharedData + off, static_cast<uint32_t>(v));
@@ -2274,24 +2286,42 @@ void X64HybridExecutor::RefreshSharedData() {
     put_time(0x020, static_cast<uint64_t>(tz_bias_)); // TimeZoneBias (signed, 100 ns)
     WriteU32(kUserSharedData + 0x240, tz_id_);   // TimeZoneId
     put_time(0x320, us * 16 / 250000);          // TickCount in 15.625 ms ticks
-    last_refresh_step_ = steps_;
+    last_refresh_step_ = StepsExecuted();
 }
 
 bool X64HybridExecutor::Reset(uint64_t stack_size) {
+    StopThreads();
+    {
+        // A fresh main thread (id kGuestThreadId); every other thread is gone.
+        auto m = std::make_unique<X64Thread>();
+        m->owner = this;
+        m->id = kGuestThreadId;
+        m->state = X64Thread::State::Runnable;
+        threads_.clear();
+        threads_.push_back(std::move(m));
+        running_ = threads_[0].get();
+        run_stop_pending_ = false;
+        in_run_ = false;
+        quantum_end_ = ~0ull;
+        live_threads_.store(1, std::memory_order_relaxed);
+        last_tid_cache_ = kGuestThreadId;
+        last_tid_.store(kGuestThreadId, std::memory_order_relaxed);
+        last_rip_.store(0, std::memory_order_relaxed);
+    }
+    tls_template_.clear();
+    tls_index_va_ = 0;
+    default_stack_reserve_ = 0x100000;
     mem_.Clear();
     trampolines_.clear();
     trampoline_by_key_.clear();
     import_log_.clear();
     image_base_ = entry_point_ = 0;
-    steps_ = 0;
-    prev_rip_ = 0;
+    steps_.store(0, std::memory_order_relaxed);
     exit_requested_ = false;
     exit_code_ = 0;
     step_end_ = 0;
     clock_bump_ = 0;
     last_refresh_step_ = 0;
-    call_depth_ = 0;
-    guest_call_failed_ = false;
     heap_next_ = heap_mapped_end_ = kHeapBase;
     heap_live_.clear();
     heap_free_.clear();
@@ -2306,7 +2336,6 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     loader_dirty_ = false;
     error_.clear();
     guard_pages_.clear();
-    context_replaced_ = pending_stop_ = false;
     ResetExceptions();
     return InitSystemSegments(stack_size);
 }
@@ -2316,7 +2345,7 @@ uint64_t X64HybridExecutor::NewTrampoline(const std::string& dll, const std::str
     auto it = trampoline_by_key_.find(key);
     if (it != trampoline_by_key_.end()) return it->second;
     const uint64_t va = kTrampolineBase + trampolines_.size() * kTrampolineStride;
-    if (va >= kGuestCallSentinelBase) return 0;
+    if (va >= kThreadExitSentinel) return 0;
     trampolines_.push_back(Trampoline{Lower(dll), function, quiet_imports_.count(key) != 0});
     trampoline_by_key_.emplace(key, va);
     return va;
@@ -2343,6 +2372,7 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
     if (!Reset(stack_size)) return false;
     image_base_ = pe.ImageBase();
     entry_point_ = pe.EntryPointVa();
+    if (pe.StackReserve() != 0) default_stack_reserve_ = (pe.StackReserve() + 0xFFFF) & ~0xFFFFull;
     const uint64_t image_size = (static_cast<uint64_t>(pe.SizeOfImage()) + 0xFFF) & ~0xFFFull;
     if (!mem_.Map(image_base_, image_size, "image")) {
         error_ = "cannot map image";
@@ -2386,6 +2416,10 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
             return false;
         }
         tls_callbacks_ = tls.callbacks;
+        // Every later thread gets its own copy of the template as the loader made it (LdrpAllocateTls).
+        tls_template_ = std::move(tmpl);
+        tls_template_.resize(raw_len + tls.size_of_zero_fill, 0);
+        threads_[0]->tls_block = tls_block_;
     }
     if (!InitLoader()) {
         error_ = "cannot map the loader data";
@@ -2767,10 +2801,10 @@ void X64HybridExecutor::RegisterSyscall(const std::string& nt_name, SyscallHandl
     // have copied it to R10, and stack arguments sit at the same offsets.
     ImportHandler via_import = [handler](X64CpuState& cpu, X64HybridExecutor& e) {
         cpu.gpr[X64CpuState::R10] = cpu.gpr[X64CpuState::RCX];
-        e.syscall_stop_.clear();
+        e.T().syscall_stop.clear();
         const uint32_t status = handler(e);
-        if (!e.syscall_stop_.empty()) return false; // ShimFailed (the text is in the handler's case)
-        if (!e.context_replaced_ && !e.pending_stop_) cpu.gpr[X64CpuState::RAX] = status;
+        if (!e.T().syscall_stop.empty()) return false; // ShimFailed (the text is in the handler's case)
+        if (!e.T().context_replaced && !e.T().pending_stop) cpu.gpr[X64CpuState::RAX] = status;
         return true;
     };
     const std::string tail = nt_name.substr(2);
@@ -2780,13 +2814,13 @@ void X64HybridExecutor::RegisterSyscall(const std::string& nt_name, SyscallHandl
 
 uint64_t X64HybridExecutor::SyscallArg(int index) const {
     switch (index) {
-        case 0: return cpu_.gpr[X64CpuState::R10];
-        case 1: return cpu_.gpr[X64CpuState::RDX];
-        case 2: return cpu_.gpr[X64CpuState::R8];
-        case 3: return cpu_.gpr[X64CpuState::R9];
+        case 0: return T().cpu.gpr[X64CpuState::R10];
+        case 1: return T().cpu.gpr[X64CpuState::RDX];
+        case 2: return T().cpu.gpr[X64CpuState::R8];
+        case 3: return T().cpu.gpr[X64CpuState::R9];
         default: {
             uint64_t v = 0;
-            ReadU64(cpu_.gpr[X64CpuState::RSP] + 0x28 + 8 * static_cast<uint64_t>(index - 4), v);
+            ReadU64(T().cpu.gpr[X64CpuState::RSP] + 0x28 + 8 * static_cast<uint64_t>(index - 4), v);
             return v;
         }
     }
@@ -2801,7 +2835,7 @@ uint64_t X64HybridExecutor::SyscallStub(const std::string& name) const {
 
 bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip, std::string& error) {
     using R = X64CpuState;
-    const uint32_t n = static_cast<uint32_t>(cpu_.gpr[R::RAX]);
+    const uint32_t n = static_cast<uint32_t>(T().cpu.gpr[R::RAX]);
     const auto& names = NtSyscallNames();
     auto it = syscalls_.find(n);
     if (it == syscalls_.end()) {
@@ -2817,32 +2851,32 @@ bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip,
         return false;
     }
     // What the SYSCALL instruction itself leaves (the kernel returns with SYSRET).
-    const uint64_t saved_rcx = cpu_.gpr[R::RCX], saved_r11 = cpu_.gpr[R::R11];
-    cpu_.gpr[R::RCX] = next_rip;
-    cpu_.gpr[R::R11] = cpu_.rflags;
+    const uint64_t saved_rcx = T().cpu.gpr[R::RCX], saved_r11 = T().cpu.gpr[R::R11];
+    T().cpu.gpr[R::RCX] = next_rip;
+    T().cpu.gpr[R::R11] = T().cpu.rflags;
     if (n >= quiet_syscalls_.size() || !quiet_syscalls_[n]) {
         uint64_t ret = 0;
-        ReadU64(cpu_.gpr[R::RSP], ret);
-        import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, steps_});
+        ReadU64(T().cpu.gpr[R::RSP], ret);
+        import_log_.push_back(X64ImportCall{"syscall", names[n], syscall_rip, ret, StepsExecuted(), last_tid_cache_});
     }
-    syscall_stop_.clear();
+    T().syscall_stop.clear();
     const uint32_t status = it->second(*this);
-    if (pending_stop_) { // StopRun (second chance of an exception): the caller throws with pending_reason_
-        error = pending_error_;
+    if (T().pending_stop) { // StopRun (second chance of an exception): the caller throws with T().pending_reason
+        error = T().pending_error;
         return false;
     }
-    if (context_replaced_) return true; // NtContinue: the CONTEXT holds RAX, RCX, R11 and rip
-    if (!syscall_stop_.empty()) {
-        cpu_.gpr[R::RCX] = saved_rcx;
-        cpu_.gpr[R::R11] = saved_r11;
+    if (T().context_replaced) return true; // NtContinue: the CONTEXT holds RAX, RCX, R11 and rip
+    if (!T().syscall_stop.empty()) {
+        T().cpu.gpr[R::RCX] = saved_rcx;
+        T().cpu.gpr[R::R11] = saved_r11;
         char text[96];
         std::snprintf(text, sizeof(text), "syscall 0x%x (%s) at 0x%llx: ", n, names[n].c_str(),
                       static_cast<unsigned long long>(syscall_rip));
-        error = text + syscall_stop_;
-        syscall_stop_.clear();
+        error = text + T().syscall_stop;
+        T().syscall_stop.clear();
         return false;
     }
-    cpu_.gpr[R::RAX] = status; // NTSTATUS, zero-extended
+    T().cpu.gpr[R::RAX] = status; // NTSTATUS, zero-extended
     return true;
 }
 
@@ -2857,13 +2891,13 @@ const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Tra
 
 uint64_t X64HybridExecutor::Arg(int index) const {
     switch (index) {
-        case 0: return cpu_.gpr[X64CpuState::RCX];
-        case 1: return cpu_.gpr[X64CpuState::RDX];
-        case 2: return cpu_.gpr[X64CpuState::R8];
-        case 3: return cpu_.gpr[X64CpuState::R9];
+        case 0: return T().cpu.gpr[X64CpuState::RCX];
+        case 1: return T().cpu.gpr[X64CpuState::RDX];
+        case 2: return T().cpu.gpr[X64CpuState::R8];
+        case 3: return T().cpu.gpr[X64CpuState::R9];
         default: {
             uint64_t v = 0;
-            ReadU64(cpu_.gpr[X64CpuState::RSP] + 8 + 32 + 8 * static_cast<uint64_t>(index - 4), v);
+            ReadU64(T().cpu.gpr[X64CpuState::RSP] + 8 + 32 + 8 * static_cast<uint64_t>(index - 4), v);
             return v;
         }
     }
@@ -2880,22 +2914,22 @@ std::string X64HybridExecutor::ReadCString(uint64_t va, size_t max_len) const {
 }
 
 bool X64HybridExecutor::Push64(uint64_t v) {
-    if (!WriteU64(cpu_.gpr[X64CpuState::RSP] - 8, v)) return false;
-    cpu_.gpr[X64CpuState::RSP] -= 8;
+    if (!WriteU64(T().cpu.gpr[X64CpuState::RSP] - 8, v)) return false;
+    T().cpu.gpr[X64CpuState::RSP] -= 8;
     return true;
 }
 
 bool X64HybridExecutor::Pop64(uint64_t& out) {
-    if (!ReadU64(cpu_.gpr[X64CpuState::RSP], out)) return false;
-    cpu_.gpr[X64CpuState::RSP] += 8;
+    if (!ReadU64(T().cpu.gpr[X64CpuState::RSP], out)) return false;
+    T().cpu.gpr[X64CpuState::RSP] += 8;
     return true;
 }
 
 bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
-    const uint64_t off = cpu_.rip - kTrampolineBase;
+    const uint64_t off = T().cpu.rip - kTrampolineBase;
     const size_t idx = static_cast<size_t>(off / kTrampolineStride);
     uint64_t ret = 0;
-    ReadU64(cpu_.gpr[X64CpuState::RSP], ret);
+    ReadU64(T().cpu.gpr[X64CpuState::RSP], ret);
     if (off % kTrampolineStride != 0 || idx >= trampolines_.size()) {
         result.reason = X64StopReason::MemoryFault;
         result.error = "jump into the trampoline region outside any import";
@@ -2907,17 +2941,17 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         result.reason = X64StopReason::UnsupportedImport;
         result.import_dll = t.dll;
         result.import_function = t.function;
-        result.import_caller_rip = prev_rip_;
+        result.import_caller_rip = T().prev_rip;
         result.import_return_address = ret;
         result.error = "unsupported import " + t.dll + "!" + t.function;
         return false;
     }
-    if (!t.quiet) import_log_.push_back(X64ImportCall{t.dll, t.function, prev_rip_, ret, steps_});
-    const bool ok = (*h)(cpu_, *this);
-    if (guest_call_failed_) {
+    if (!t.quiet) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+    const bool ok = (*h)(T().cpu, *this);
+    if (T().guest_call_failed) {
         // A guest function the shim called (CallGuest) stopped: report that stop, not the shim.
-        guest_call_failed_ = false;
-        const X64RunResult& g = guest_call_result_;
+        T().guest_call_failed = false;
+        const X64RunResult& g = T().guest_call_result;
         result.reason = g.reason;
         result.error = g.error + " (inside a guest call made by " + t.dll + "!" + t.function + ")";
         result.import_dll = g.import_dll;
@@ -2928,16 +2962,16 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         if (g.reason == X64StopReason::ExitRequested) exit_requested_ = true;
         return false;
     }
-    if (pending_stop_) { // StopRun from the shim
-        pending_stop_ = false;
-        context_replaced_ = false;
-        result.reason = pending_reason_;
-        result.error = pending_error_;
-        result.exception_code = pending_code_;
-        result.exception_address = pending_address_;
+    if (T().pending_stop) { // StopRun from the shim
+        T().pending_stop = false;
+        T().context_replaced = false;
+        result.reason = T().pending_reason;
+        result.error = T().pending_error;
+        result.exception_code = T().pending_code;
+        result.exception_address = T().pending_address;
         result.import_dll = t.dll;
         result.import_function = t.function;
-        result.import_caller_rip = prev_rip_;
+        result.import_caller_rip = T().prev_rip;
         result.import_return_address = ret;
         return false;
     }
@@ -2945,7 +2979,7 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         result.reason = X64StopReason::ShimFailed;
         result.import_dll = t.dll;
         result.import_function = t.function;
-        result.import_caller_rip = prev_rip_;
+        result.import_caller_rip = T().prev_rip;
         result.import_return_address = ret;
         result.error = "shim failed: " + t.dll + "!" + t.function;
         return false;
@@ -2965,7 +2999,7 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
         result.error = "import return: stack unmapped";
         return false;
     }
-    cpu_.rip = back;
+    T().cpu.rip = back;
     if (exit_requested_) {
         result.reason = X64StopReason::ExitRequested;
         result.exit_code = exit_code_;
@@ -2976,32 +3010,66 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
 
 X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
     X64RunResult result;
+    X64Thread& t = T(); // the main thread (Run is not called from guest threads)
+    X64CpuState& cpu = t.cpu;
     exit_requested_ = false;
-    guest_call_failed_ = false;
-    call_depth_ = 0;
+    t.guest_call_failed = false;
+    t.call_depth = 0;
     // Enter as if CALLed: RSP is 16-byte aligned before the return address is pushed.
-    cpu_.gpr[X64CpuState::RSP] &= ~0xFull;
+    cpu.gpr[X64CpuState::RSP] &= ~0xFull;
     if (!Push64(kReturnSentinel)) {
         result.reason = X64StopReason::MemoryFault;
         result.error = "stack unmapped";
-        result.final_cpu = cpu_;
+        result.final_cpu = cpu;
+        result.thread_id = t.id;
         return result;
     }
-    cpu_.rip = start_rip;
+    cpu.rip = start_rip;
     FlushLoader();
-    const uint64_t first = steps_;
-    step_end_ = max_steps != 0 ? steps_ + max_steps : 0;
+    const uint64_t first = StepsExecuted();
+    step_end_ = max_steps != 0 ? first + max_steps : 0;
+    const bool was_in_run = in_run_;
+    in_run_ = t.index == 0;
+    run_stop_pending_ = false;
+    t.steps_in = first;
+    UpdateQuantum();
+    bool aborted = false;
     for (;;) {
         try {
             RunLoop(kReturnSentinel, result);
             break;
         } catch (const GuestResume&) {
-            call_depth_ = 0; // every nested guest call was abandoned; cpu_ holds the resumed state
+            t.call_depth = 0; // every nested guest call was abandoned; cpu holds the resumed state
+        } catch (const ThreadUnwind& u) {
+            if (u.kind != ThreadUnwind::Abort) {
+                in_run_ = was_in_run;
+                throw;
+            }
+            // Another thread stopped the run (or every thread waits forever): report that stop. This thread's
+            // own wait or quantum in progress is abandoned, as is the import it was in.
+            aborted = true;
+            result = run_stop_;
+            run_stop_pending_ = false;
+            t.call_depth = 0;
+            t.guest_call_failed = t.pending_stop = t.context_replaced = false;
+            t.syscall_stop.clear();
+            t.state = X64Thread::State::Runnable;
+            t.wait_ready = nullptr;
+            break;
         }
     }
-    result.steps = steps_ - first;
-    result.rip = cpu_.rip;
-    result.final_cpu = cpu_;
+    in_run_ = was_in_run;
+    const uint64_t now = StepsExecuted();
+    t.steps += now - t.steps_in;
+    t.steps_in = now;
+    result.steps = now - first;
+    if (!aborted) {
+        result.rip = cpu.rip;
+        result.final_cpu = cpu;
+        result.thread_id = t.id;
+    }
+    PublishProgress(t, result.rip);
+    if (!aborted) last_tid_.store(last_tid_cache_ = result.thread_id, std::memory_order_relaxed);
     return result;
 }
 
@@ -3009,38 +3077,45 @@ X64RunResult X64HybridExecutor::RunTlsCallbacks(uint32_t reason, uint64_t max_st
     X64RunResult total;
     total.reason = X64StopReason::Returned;
     for (uint64_t cb : tls_callbacks_) {
-        cpu_.gpr[X64CpuState::RCX] = image_base_;
-        cpu_.gpr[X64CpuState::RDX] = reason;
-        cpu_.gpr[X64CpuState::R8] = 0;
+        T().cpu.gpr[X64CpuState::RCX] = image_base_;
+        T().cpu.gpr[X64CpuState::RDX] = reason;
+        T().cpu.gpr[X64CpuState::R8] = 0;
         X64RunResult r = Run(cb, max_steps);
         r.steps += total.steps;
         if (r.reason != X64StopReason::Returned) return r;
         total = r;
     }
-    total.final_cpu = cpu_;
+    total.final_cpu = T().cpu;
     return total;
 }
 
 void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
+    X64Thread& th = T();
+    X64CpuState& cpu = th.cpu;
     Interp interp(*this);
     for (;;) {
-        if (step_end_ != 0 && steps_ >= step_end_) {
+        const uint64_t steps = StepsExecuted();
+        if (step_end_ != 0 && steps >= step_end_) {
             result.reason = X64StopReason::StepLimit;
             break;
         }
-        if (cpu_.rip == stop_rip) {
+        if (cpu.rip == stop_rip) {
             result.reason = X64StopReason::Returned;
             break;
         }
-        if (steps_ - last_refresh_step_ >= 4096) RefreshSharedData();
-        if (cpu_.rip >= kTrampolineBase && cpu_.rip < kTrampolineBase + kTrampolineRegionSize) {
-            ++steps_;
+        if (steps - last_refresh_step_ >= 4096) {
+            RefreshSharedData();
+            PublishProgress(th, cpu.rip);
+        }
+        if (steps >= quantum_end_) QuantumYield(th); // a safe point: the CPU state is complete
+        if (cpu.rip >= kTrampolineBase && cpu.rip < kTrampolineBase + kTrampolineRegionSize) {
+            BumpStep();
             if (!DispatchImport(result)) break;
             continue;
         }
-        const uint64_t at = cpu_.rip;
-        const uint64_t rsp_before = cpu_.gpr[X64CpuState::RSP];
-        const bool trap_flag = (cpu_.rflags & x64flags::TF) != 0;
+        const uint64_t at = cpu.rip;
+        const uint64_t rsp_before = cpu.gpr[X64CpuState::RSP];
+        const bool trap_flag = (cpu.rflags & x64flags::TF) != 0;
         try {
             if (!rip_history_.empty()) {
                 rip_history_[rip_history_pos_] = at;
@@ -3051,7 +3126,7 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
                 // Same as a Fault with a code below, without the C++ throw (the CPU is untouched).
                 const X64CpuException& t = interp.Trap();
                 if (DeliverException(t)) {
-                    ++steps_;
+                    BumpStep();
                     continue;
                 }
                 result.reason = interp.TrapReason();
@@ -3060,15 +3135,15 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
                 result.exception_address = t.address;
                 break;
             }
-            prev_rip_ = at;
-            ++steps_;
+            th.prev_rip = at;
+            BumpStep();
         } catch (const Fault& f) {
             if (f.exception.code != 0 && !f.keep_cpu) {
                 // A fault leaves no architectural effect: back to the instruction (a PUSH may have moved RSP).
-                cpu_.rip = at;
-                cpu_.gpr[X64CpuState::RSP] = rsp_before;
+                cpu.rip = at;
+                cpu.gpr[X64CpuState::RSP] = rsp_before;
                 if (DeliverException(f.exception)) {
-                    ++steps_;
+                    BumpStep();
                     continue;
                 }
             }
@@ -3084,12 +3159,12 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
         if (trap_flag) {
             X64CpuException e;
             e.code = kX64StatusSingleStep;
-            e.address = e.context_rip = cpu_.rip;
-            cpu_.rflags &= ~x64flags::TF;
-            if (!DeliverException(e)) cpu_.rflags |= x64flags::TF;
+            e.address = e.context_rip = cpu.rip;
+            cpu.rflags &= ~x64flags::TF;
+            if (!DeliverException(e)) cpu.rflags |= x64flags::TF;
         }
     }
-    result.rip = cpu_.rip;
+    result.rip = cpu.rip;
 }
 
 std::string X64HybridExecutor::DescribeUndecodable(uint64_t rip) const {
@@ -3103,22 +3178,22 @@ std::string X64HybridExecutor::DescribeUndecodable(uint64_t rip) const {
 }
 
 void X64HybridExecutor::ResumeGuest(const X64CpuState& state) {
-    cpu_ = state;
+    T().cpu = state;
     // The new RSP is above the innermost CallGuest's sentinel: that call (and maybe outer ones) is over.
-    if (call_depth_ > 0 && state.gpr[X64CpuState::RSP] > guest_call_slot_[call_depth_ - 1]) throw GuestResume{state.gpr[X64CpuState::RSP]};
-    context_replaced_ = true;
+    if (T().call_depth > 0 && state.gpr[X64CpuState::RSP] > T().guest_call_slot[T().call_depth - 1]) throw GuestResume{state.gpr[X64CpuState::RSP]};
+    T().context_replaced = true;
 }
 
 void X64HybridExecutor::StopRun(X64StopReason reason, const std::string& why, uint32_t exception_code, uint64_t exception_address) {
-    pending_stop_ = true;
-    pending_reason_ = reason;
-    pending_error_ = why;
-    pending_code_ = exception_code;
-    pending_address_ = exception_address;
+    T().pending_stop = true;
+    T().pending_reason = reason;
+    T().pending_error = why;
+    T().pending_code = exception_code;
+    T().pending_address = exception_address;
 }
 
 uint64_t X64HybridExecutor::GuestCallerRsp(int depth) const {
-    return depth >= 0 && depth < call_depth_ ? guest_call_rsp_[depth] : 0;
+    return depth >= 0 && depth < T().call_depth ? T().guest_call_rsp[depth] : 0;
 }
 
 void X64HybridExecutor::SetQuietImport(const std::string& dll, const std::string& function) {
@@ -3161,19 +3236,19 @@ std::vector<uint64_t> X64HybridExecutor::RipHistory() const {
 
 uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<uint64_t> args) {
     using R = X64CpuState;
-    if (guest_call_failed_) return 0;
+    if (T().guest_call_failed) return 0;
     auto fail = [&](X64StopReason reason, const std::string& msg) {
-        guest_call_failed_ = true;
-        guest_call_result_ = X64RunResult{};
-        guest_call_result_.reason = reason;
-        guest_call_result_.error = msg;
-        guest_call_result_.rip = cpu_.rip;
+        T().guest_call_failed = true;
+        T().guest_call_result = X64RunResult{};
+        T().guest_call_result.reason = reason;
+        T().guest_call_result.error = msg;
+        T().guest_call_result.rip = T().cpu.rip;
         return uint64_t{0};
     };
-    if (call_depth_ >= kMaxGuestCallDepth) return fail(X64StopReason::ShimFailed, "CallGuest: nesting too deep");
-    const uint64_t saved_rsp = cpu_.gpr[R::RSP];
-    const uint64_t saved_rip = cpu_.rip;
-    const uint64_t sentinel = kGuestCallSentinelBase + kTrampolineStride * static_cast<uint64_t>(call_depth_);
+    if (T().call_depth >= kMaxGuestCallDepth) return fail(X64StopReason::ShimFailed, "CallGuest: nesting too deep");
+    const uint64_t saved_rsp = T().cpu.gpr[R::RSP];
+    const uint64_t saved_rip = T().cpu.rip;
+    const uint64_t sentinel = kGuestCallSentinelBase + kTrampolineStride * static_cast<uint64_t>(T().call_depth);
     const size_t stack_args = args.size() > 4 ? args.size() - 4 : 0;
     // Below the import's own return address; aligned so that RSP % 16 == 0 at the CALL.
     uint64_t rsp = (saved_rsp - 0x10) & ~0xFull;
@@ -3181,10 +3256,10 @@ uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<ui
     size_t i = 0;
     for (uint64_t a : args) {
         switch (i) {
-            case 0: cpu_.gpr[R::RCX] = a; break;
-            case 1: cpu_.gpr[R::RDX] = a; break;
-            case 2: cpu_.gpr[R::R8] = a; break;
-            case 3: cpu_.gpr[R::R9] = a; break;
+            case 0: T().cpu.gpr[R::RCX] = a; break;
+            case 1: T().cpu.gpr[R::RDX] = a; break;
+            case 2: T().cpu.gpr[R::R8] = a; break;
+            case 3: T().cpu.gpr[R::R9] = a; break;
             default:
                 if (!WriteU64(rsp + 32 + 8 * (i - 4), a)) return fail(X64StopReason::MemoryFault, "CallGuest: stack unmapped");
                 break;
@@ -3193,11 +3268,11 @@ uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<ui
     }
     rsp -= 8;
     if (!WriteU64(rsp, sentinel)) return fail(X64StopReason::MemoryFault, "CallGuest: stack unmapped");
-    cpu_.gpr[R::RSP] = rsp;
-    cpu_.rip = fn_addr;
-    guest_call_rsp_[call_depth_] = saved_rsp;
-    guest_call_slot_[call_depth_] = rsp;
-    ++call_depth_;
+    T().cpu.gpr[R::RSP] = rsp;
+    T().cpu.rip = fn_addr;
+    T().guest_call_rsp[T().call_depth] = saved_rsp;
+    T().guest_call_slot[T().call_depth] = rsp;
+    ++T().call_depth;
     X64RunResult r;
     for (;;) {
         try {
@@ -3206,23 +3281,437 @@ uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<ui
         } catch (const GuestResume& g) {
             // ResumeGuest (an unwind or NtContinue) to a frame older than this call: it is over too.
             if (g.rsp > rsp) {
-                --call_depth_;
+                --T().call_depth;
                 throw;
             }
             // Otherwise it resumes inside this call: keep running toward the same sentinel.
         }
     }
-    --call_depth_;
+    --T().call_depth;
     if (r.reason != X64StopReason::Returned) {
         // Keep the CPU at the stop point so Run reports where the callee actually stopped.
-        guest_call_failed_ = true;
-        guest_call_result_ = r;
+        T().guest_call_failed = true;
+        T().guest_call_result = r;
         return 0;
     }
-    const uint64_t rax = cpu_.gpr[R::RAX];
-    cpu_.gpr[R::RSP] = saved_rsp;
-    cpu_.rip = saved_rip;
+    const uint64_t rax = T().cpu.gpr[R::RAX];
+    T().cpu.gpr[R::RSP] = saved_rsp;
+    T().cpu.rip = saved_rip;
     return rax;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Guest threads (docs/hilos-invitados-estudio.md, steps 1-3): one host pthread per guest thread and, in
+// MACKY_THREADS=serial, one execution token. Every scheduling decision is taken by the token holder, so the
+// shims' state (handles, objects, guest memory) is only ever touched by one host thread at a time, and the
+// handoff through sched_mu_ is the full barrier between two of them.
+
+namespace {
+thread_local X64Thread* t_cur = nullptr; // the guest thread this host thread runs (null: callers of Run)
+} // namespace
+
+X64ThreadMode X64ThreadModeFromEnv() {
+    const char* v = std::getenv("MACKY_THREADS");
+    if (!v || !*v || std::strcmp(v, "serial") == 0) return X64ThreadMode::Serial;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        std::fprintf(stderr, "[x64 threads] MACKY_THREADS=%s: only \"serial\" is implemented (\"concurrent\" is step 8 of "
+                             "docs/hilos-invitados-estudio.md); running serial\n", v);
+    }
+    return X64ThreadMode::Serial;
+}
+
+X64HybridExecutor::X64HybridExecutor() : thread_mode_(X64ThreadModeFromEnv()) {
+    auto m = std::make_unique<X64Thread>();
+    m->owner = this;
+    m->id = kGuestThreadId;
+    m->state = X64Thread::State::Runnable;
+    threads_.push_back(std::move(m));
+    running_ = threads_[0].get();
+    last_tid_cache_ = kGuestThreadId;
+    last_tid_.store(kGuestThreadId, std::memory_order_relaxed);
+}
+
+X64HybridExecutor::~X64HybridExecutor() { StopThreads(); }
+
+X64Thread& X64HybridExecutor::T() const {
+    X64Thread* t = t_cur;
+    return t && t->owner == this ? *t : *threads_[0];
+}
+
+X64CpuState& X64HybridExecutor::Cpu() { return T().cpu; }
+const X64CpuState& X64HybridExecutor::Cpu() const { return T().cpu; }
+X64Thread& X64HybridExecutor::CurrentThread() { return T(); }
+const X64Thread& X64HybridExecutor::CurrentThread() const { return T(); }
+uint32_t X64HybridExecutor::CurrentThreadId() const { return T().id; }
+uint64_t X64HybridExecutor::Teb() const { return T().teb; }
+uint32_t X64HybridExecutor::ThreadIdOf(const X64Thread& t) { return t.id; }
+bool X64HybridExecutor::GuestCallFailed() const { return T().guest_call_failed; }
+int X64HybridExecutor::GuestCallDepth() const { return T().call_depth; }
+void X64HybridExecutor::StopSyscall(const std::string& why) { T().syscall_stop = why; }
+
+bool X64HybridExecutor::ConsumeContextReplaced() {
+    X64Thread& t = T();
+    const bool r = t.context_replaced;
+    t.context_replaced = false;
+    return r;
+}
+
+X64Thread* X64HybridExecutor::FindThread(uint32_t id) const {
+    for (const auto& t : threads_)
+        if (t->id == id) return t.get();
+    return nullptr;
+}
+
+std::vector<X64Thread*> X64HybridExecutor::Threads() const {
+    std::vector<X64Thread*> out;
+    for (const auto& t : threads_) out.push_back(t.get());
+    return out;
+}
+
+bool X64HybridExecutor::Scheduling(const X64Thread& t) const { return threads_.size() > 1 && (t.index != 0 || in_run_); }
+
+void X64HybridExecutor::UpdateQuantum() {
+    size_t live = 0;
+    for (const auto& t : threads_)
+        if (t->state != X64Thread::State::Finished && t->state != X64Thread::State::Halted) ++live;
+    quantum_end_ = live > 1 ? StepsExecuted() + kThreadQuantum : ~0ull;
+    live_threads_.store(static_cast<uint32_t>(live), std::memory_order_relaxed);
+}
+
+X64Thread* X64HybridExecutor::CreateGuestThread(uint64_t start, uint64_t param, const ThreadOptions& options) {
+    const size_t index = threads_.size();
+    if (index >= kMaxThreads) return nullptr;
+    const uint64_t teb = kTebVa - kTebStride * index;
+    if (!mem_.Map(teb, kTebStride, "teb")) return nullptr;
+    uint64_t size = options.stack_size ? std::max<uint64_t>(options.stack_size, 0x10000) : default_stack_reserve_;
+    size = (size + 0xFFFF) & ~0xFFFFull;
+    // The whole reserve committed, with a guard page at the bottom: an overflow faults instead of running into
+    // the next allocation (Windows commits on demand below its guard page; nothing here reads the difference).
+    const uint64_t base = VirtualAlloc(0, size, kMemReserve | kMemCommit, 0x04 /*PAGE_READWRITE*/);
+    if (base == 0) {
+        mem_.Unmap(teb);
+        return nullptr;
+    }
+    uint32_t old = 0;
+    VirtualProtect(base, kPageSize, 0x04 | kPageGuard, &old);
+    auto owned = std::make_unique<X64Thread>();
+    X64Thread& t = *owned;
+    t.owner = this;
+    t.index = index;
+    t.id = kGuestThreadId + 4 * static_cast<uint32_t>(index);
+    t.start = start;
+    t.param = param;
+    t.skip_attach = options.skip_attach;
+    t.stack_alloc = base;
+    if (!InitThreadTeb(t, teb, base + kPageSize, base + size) || !WriteU64(teb + 0x1478, base)) { // DeallocationStack
+        VirtualFree(base, 0, kMemRelease);
+        mem_.Unmap(teb);
+        return nullptr;
+    }
+    if (!tls_template_.empty()) {
+        t.tls_block = HeapAlloc(tls_template_.size(), true);
+        if (t.tls_block) {
+            WriteMem(t.tls_block, tls_template_.data(), tls_template_.size());
+            WriteU64(teb + 0x1000, t.tls_block);
+        }
+    }
+    // RtlUserThreadStart(start, param) calls start(param) with RSP % 16 == 8 and returns into RtlExitUserThread.
+    uint64_t rsp = ((base + size - 0x100) & ~0xFull) - 8;
+    WriteU64(rsp, kThreadExitSentinel);
+    t.cpu.gpr[X64CpuState::RSP] = rsp;
+    t.cpu.gpr[X64CpuState::RCX] = param;
+    t.cpu.rip = start;
+    t.suspend_count = options.suspended ? 1 : 0;
+    t.state = X64Thread::State::Created;
+    threads_.push_back(std::move(owned));
+    X64Thread* raw = &t;
+    raw->host = std::thread([this, raw] { ThreadHost(raw); });
+    UpdateQuantum();
+    if (std::getenv("MACKY_TRACE_THREADS"))
+        std::fprintf(stderr, "[x64 threads] create 0x%x start 0x%llx param 0x%llx teb 0x%llx stack 0x%llx-0x%llx%s\n", t.id,
+                     static_cast<unsigned long long>(start), static_cast<unsigned long long>(param),
+                     static_cast<unsigned long long>(teb), static_cast<unsigned long long>(base),
+                     static_cast<unsigned long long>(base + size), options.suspended ? " suspended" : "");
+    return raw;
+}
+
+void X64HybridExecutor::StopThreads() {
+    if (threads_.size() <= 1) return;
+    {
+        std::lock_guard<std::mutex> lock(sched_mu_);
+        shutdown_ = true;
+    }
+    for (auto& t : threads_) t->cv.notify_all();
+    for (auto& t : threads_)
+        if (t->host.joinable()) t->host.join();
+    std::lock_guard<std::mutex> lock(sched_mu_);
+    shutdown_ = false;
+    running_ = threads_[0].get();
+}
+
+void X64HybridExecutor::WaitForToken(X64Thread& t) {
+    {
+        std::unique_lock<std::mutex> lock(sched_mu_);
+        t.cv.wait(lock, [&] { return running_ == &t || shutdown_; });
+        if (shutdown_ && t.index != 0) throw ThreadUnwind{ThreadUnwind::Kill, 0};
+    }
+    t.steps_in = StepsExecuted();
+    UpdateQuantum();
+    PublishProgress(t, t.cpu.rip);
+    if (t.index == 0 && run_stop_pending_ && in_run_) throw ThreadUnwind{ThreadUnwind::Abort, 0};
+}
+
+void X64HybridExecutor::SwitchTo(X64Thread& cur, X64Thread& next) {
+    if (&next == &cur) return;
+    const uint64_t now = StepsExecuted();
+    cur.steps += now - cur.steps_in;
+    {
+        std::lock_guard<std::mutex> lock(sched_mu_);
+        running_ = &next;
+    }
+    next.cv.notify_one();
+    WaitForToken(cur);
+}
+
+bool X64HybridExecutor::Eligible(X64Thread& t) {
+    if (t.suspend_count > 0) return false;
+    switch (t.state) {
+        case X64Thread::State::Created:
+        case X64Thread::State::Runnable: return true;
+        case X64Thread::State::Blocked:
+            if (t.wait_ready && t.wait_ready()) {
+                t.wait_result = WaitResult::Ready;
+            } else if (!t.wait_infinite && VirtualNow() >= t.wait_deadline) {
+                t.wait_result = WaitResult::Timeout;
+            } else {
+                return false;
+            }
+            t.state = X64Thread::State::Runnable;
+            return true;
+        default: return false;
+    }
+}
+
+X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
+    const size_t n = threads_.size();
+    for (size_t k = 1; k <= n; ++k) {
+        X64Thread& t = *threads_[(cur.index + k) % n];
+        if (&t == &cur && cur_runnable) return &cur;
+        if (Eligible(t)) return &t;
+    }
+    // Nobody can run now: the clock jumps to the nearest deadline of a timed wait (all threads sleep).
+    X64Thread* best = nullptr;
+    for (size_t k = 1; k <= n; ++k) {
+        X64Thread& t = *threads_[(cur.index + k) % n];
+        if (t.state == X64Thread::State::Blocked && t.suspend_count == 0 && !t.wait_infinite &&
+            (!best || t.wait_deadline < best->wait_deadline))
+            best = &t;
+    }
+    if (!best) return nullptr;
+    const uint64_t now = VirtualNow();
+    if (best->wait_deadline > now) AdvanceVirtualClock(best->wait_deadline - now);
+    Eligible(*best);
+    return best;
+}
+
+void X64HybridExecutor::QuantumYield(X64Thread& cur) {
+    if (Scheduling(cur)) {
+        X64Thread* next = PickNext(cur, true);
+        if (next != &cur) SwitchTo(cur, *next);
+    }
+    UpdateQuantum();
+}
+
+X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::function<bool()>& ready, bool infinite,
+                                                                   uint64_t micros, const std::string& what) {
+    X64Thread& t = T();
+    if (ready()) return WaitResult::Ready;
+    if (!infinite && micros == 0) return WaitResult::Timeout;
+    if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
+        if (infinite) return WaitResult::Deadlock;
+        AdvanceVirtualClock(micros);
+        return WaitResult::Timeout;
+    }
+    t.state = X64Thread::State::Blocked;
+    t.wait_ready = ready;
+    t.wait_infinite = infinite;
+    t.wait_deadline = VirtualNow() + micros;
+    t.wait_what = what;
+    for (;;) {
+        X64Thread* next = PickNext(t, false);
+        if (next) {
+            SwitchTo(t, *next); // returns with the token once Eligible made this thread runnable again
+            break;
+        }
+        if (t.index == 0) { // every other thread waits forever too: the caller reports it as before
+            t.state = X64Thread::State::Runnable;
+            t.wait_ready = nullptr;
+            return WaitResult::Deadlock;
+        }
+        // A secondary thread found the deadlock: the main thread's Run reports it.
+        X64RunResult r;
+        r.reason = X64StopReason::Deadlock;
+        r.error = "every guest thread waits forever:";
+        for (const auto& w : threads_) {
+            if (w->state != X64Thread::State::Blocked) continue;
+            char head[32];
+            std::snprintf(head, sizeof(head), " [thread 0x%x] ", w->id);
+            r.error += head + w->wait_what;
+        }
+        r.rip = t.cpu.rip;
+        r.final_cpu = t.cpu;
+        r.thread_id = t.id;
+        run_stop_ = r;
+        run_stop_pending_ = true;
+        SwitchTo(t, *threads_[0]);
+    }
+    t.wait_ready = nullptr;
+    return t.wait_result;
+}
+
+bool X64HybridExecutor::YieldCurrentThread() {
+    X64Thread& t = T();
+    if (!Scheduling(t)) return false;
+    X64Thread* next = PickNext(t, true);
+    if (next == &t) return false;
+    SwitchTo(t, *next);
+    return true;
+}
+
+void X64HybridExecutor::ExitCurrentThread(uint32_t code) {
+    X64Thread& t = T();
+    if (t.index == 0) {
+        RequestExit(code);
+        return;
+    }
+    throw ThreadUnwind{ThreadUnwind::Exit, code};
+}
+
+uint32_t X64HybridExecutor::SuspendGuestThread(X64Thread& t) {
+    const uint32_t previous = t.suspend_count++;
+    if (&t == &T()) { // parks here until another thread resumes it
+        BlockCurrentThread([&t] { return t.suspend_count == 0; }, true, 0, "suspended (NtSuspendThread on itself)");
+    }
+    return previous;
+}
+
+uint32_t X64HybridExecutor::ResumeGuestThread(X64Thread& t) {
+    const uint32_t previous = t.suspend_count;
+    if (t.suspend_count > 0) --t.suspend_count;
+    return previous;
+}
+
+void X64HybridExecutor::ReportThreadStop(X64Thread& t, const X64RunResult& r, bool fatal) {
+    run_stop_ = r;
+    run_stop_.thread_id = t.id;
+    run_stop_.rip = t.cpu.rip;
+    run_stop_.final_cpu = t.cpu;
+    if (r.reason == X64StopReason::ExitRequested) run_stop_.exit_code = exit_code_;
+    run_stop_pending_ = true;
+    if (fatal) t.state = X64Thread::State::Halted;
+    SwitchTo(t, *threads_[0]); // the main thread's Run returns this stop; a halted thread never gets the token again
+}
+
+void X64HybridExecutor::ThreadHost(X64Thread* tp) {
+    X64Thread& t = *tp;
+    t_cur = &t;
+    try {
+        WaitForToken(t);
+        t.state = X64Thread::State::Runnable;
+        if (std::getenv("MACKY_TRACE_THREADS"))
+            std::fprintf(stderr, "[x64 threads] start 0x%x at step %llu\n", t.id, static_cast<unsigned long long>(StepsExecuted()));
+        RunThreadBody(t);
+    } catch (const ThreadUnwind& u) {
+        if (u.kind == ThreadUnwind::Kill) return;
+        t.exit_code = u.code; // ExitThread / RtlExitUserThread / NtTerminateThread on itself
+    }
+    try {
+        FinishThread(t);
+    } catch (const ThreadUnwind&) {
+        return; // Kill while running DLL_THREAD_DETACH
+    }
+}
+
+void X64HybridExecutor::RunThreadBody(X64Thread& t) {
+    using R = X64CpuState;
+    const uint64_t rsp0 = t.cpu.gpr[R::RSP];
+    if (!t.skip_attach) {
+        for (uint64_t cb : tls_callbacks_) { // DLL_THREAD_ATTACH, on this thread, before its start routine
+            CallGuest(cb, {image_base_, 2, 0});
+            if (t.guest_call_failed) {
+                t.guest_call_failed = false;
+                ReportThreadStop(t, t.guest_call_result, true);
+                return;
+            }
+        }
+    }
+    t.cpu.gpr[R::RSP] = rsp0;
+    t.cpu.gpr[R::RCX] = t.param;
+    t.cpu.rip = t.start;
+    for (;;) {
+        X64RunResult r;
+        try {
+            RunLoop(kThreadExitSentinel, r);
+        } catch (const GuestResume&) {
+            t.call_depth = 0;
+            continue;
+        }
+        if (r.reason == X64StopReason::Returned) {
+            t.exit_code = static_cast<uint32_t>(t.cpu.gpr[R::RAX]);
+            return;
+        }
+        // The step budget ends the run, not the thread: it goes on at the next Run.
+        ReportThreadStop(t, r, r.reason != X64StopReason::StepLimit);
+    }
+}
+
+void X64HybridExecutor::FinishThread(X64Thread& t) {
+    t.call_depth = 0;
+    t.guest_call_failed = t.pending_stop = t.context_replaced = false;
+    t.syscall_stop.clear();
+    if (!t.skip_attach && !tls_callbacks_.empty()) {
+        // DLL_THREAD_DETACH on a fresh frame below the start routine's.
+        t.cpu.gpr[X64CpuState::RSP] = ((t.stack_top - 0x100) & ~0xFull) - 8;
+        for (uint64_t cb : tls_callbacks_) {
+            CallGuest(cb, {image_base_, 3, 0});
+            if (t.guest_call_failed) {
+                t.guest_call_failed = false;
+                ReportThreadStop(t, t.guest_call_result, true);
+                return;
+            }
+        }
+    }
+    t.state = X64Thread::State::Finished;
+    if (std::getenv("MACKY_TRACE_THREADS"))
+        std::fprintf(stderr, "[x64 threads] exit 0x%x code 0x%x at step %llu (%llu steps)\n", t.id, t.exit_code,
+                     static_cast<unsigned long long>(StepsExecuted()), static_cast<unsigned long long>(t.steps + StepsExecuted() - t.steps_in));
+    if (thread_exit_hook_) thread_exit_hook_(t);
+    X64Thread* next = PickNext(t, false);
+    if (!next) { // the others all wait forever: the main thread's Run reports it
+        run_stop_ = X64RunResult{};
+        run_stop_.reason = X64StopReason::Deadlock;
+        run_stop_.error = "every guest thread waits forever:";
+        for (const auto& w : threads_) {
+            if (w->state != X64Thread::State::Blocked) continue;
+            char head[32];
+            std::snprintf(head, sizeof(head), " [thread 0x%x] ", w->id);
+            run_stop_.error += head + w->wait_what;
+        }
+        run_stop_.thread_id = threads_[0]->id;
+        run_stop_.rip = threads_[0]->cpu.rip;
+        run_stop_.final_cpu = threads_[0]->cpu;
+        run_stop_pending_ = true;
+        next = threads_[0].get();
+    }
+    const uint64_t now = StepsExecuted();
+    t.steps += now - t.steps_in;
+    {
+        std::lock_guard<std::mutex> lock(sched_mu_);
+        running_ = next;
+    }
+    next->cv.notify_one();
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -30,7 +30,7 @@ constexpr uint32_t kErrorInsufficientBuffer = 122;
 constexpr uint32_t kErrorInvalidWindowHandle = 1400;
 constexpr size_t kMaxData = 1u << 20; // largest value buffer copied in one call
 
-void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(X64HybridExecutor::kTebVa + kTebLastError, code); }
+void SetLastError(X64HybridExecutor& ex, uint32_t code) { ex.WriteU32(ex.Teb() + kTebLastError, code); }
 void Ret(X64CpuState& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; }
 
 std::u16string ReadW(const X64HybridExecutor& e, uint64_t va, size_t max_len = 4096) {

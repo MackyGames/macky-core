@@ -252,8 +252,8 @@ Lo mínimo que desbloquea a AoM son los pasos **1 a 3**. El 4 depende de lo que 
 
 **Supuesto o por verificar:**
 
-- `0x2710` es un intervalo de 10 s de un hilo vigía.
-- El anti-tamper de AoM no depende de `RtlUserThreadStart` ni de suspender hilos (hay que desensamblar los dos inicios).
+- ~~`0x2710` es un intervalo de 10 s de un hilo vigía.~~ Descartado, ver §10.1 [C].
+- ~~El anti-tamper de AoM no depende de `RtlUserThreadStart` ni de suspender hilos.~~ Confirmado en §10.1 [C].
 - El costo de acquire/release en el intérprete es pequeño frente a la decodificación (sin medir).
 - Que el Mac de pruebas tenga LRCPC/LSE2 (la línea M las tiene según la documentación de ARM y lo que asume FEX; confirmar con `sysctl hw.optional.arm.FEAT_LRCPC` y `FEAT_LSE2`).
 - Los detalles de Wine/CrossOver (msync), Box64 (`STRONGMEM`) y QEMU (MTTCG) vienen de conocimiento público y no se releyeron en esta sesión.
@@ -271,6 +271,38 @@ No migrar todavía. Cuando una medición de Sims 2 muestre que un núcleo satura
 4. El módulo ARM64 de `macky_recomp` necesita `lock`/`xchg` como LSE y el modelo de `GuestSyncPoint` (nx2apple-estudio §2.4), más acquire/release en accesos no probados como privados.
 
 ---
+
+## 10. Implementado: pasos 0 a 3 (2026-12-06, rama `x64-guest-threads`)
+
+### 10.1 Paso 0: los dos hilos del anti-tamper [C]
+
+Desensamblados ejecutándolos (su código está cifrado en disco) con traza de instrucciones:
+
+- **Ninguno pasa por `RtlUserThreadStart`.** La primera instrucción de cada uno ya está cifrada: el hilo arranca con un `#UD` que el gancho `Wow64PrepareForException` (`0x143896b99`) descifra instrucción por instrucción en ranuras de 0x20 bytes de la página RWX `0x147140300+`. Por eso **las excepciones tienen que ser por hilo desde el primer paso** (anidamiento y conteo en `X64ExceptionState::PerThread`).
+- En 3 M de pasos: **ni `SuspendThread`, ni `GetThreadContext`, ni `NtQueryInformationThread`, ni registros de depuración.** El paso 4 no es requisito del anti-tamper.
+- **Hilo A, `0x1437afe08` (param 0):** bucle que espera el evento `0x124` con 2 s de timeout, trabaja bajo el SRW `0x1453d6790` (con un xorshift en `0x1437ade78`), crea un evento propio (`0x138`) y lo espera 125 ms, sondea los eventos `0x12c` y `0x130` (timeout 0) y los resetea. Más adelante pide `NtQueryPerformanceCounter` (syscall 0x18, aún sin implementar, desde el gadget `0x4000106f0`).
+- **Hilo B, `0x1437abd74` (param `0x2710`):** latido. Espera el evento `0x120` con 1,5 s: si lo señalan, sale; con `STATUS_INVALID_HANDLE`, sale; con timeout llama `0x1437b0b08(0x2710)`, que recorre registros de chequeo (intervalo `+0x28` = 60 000 ms, vencimiento `+0x30`, evento `+0x38`) y hace dos `NtSetEvent` por latido (medido; sobre `0x12c`, `0x124` y `0x130`). **`0x2710` (10 000) no es el periodo del bucle** (son 1,5 s): se guarda en `-0x19(%rbp)` y se carga en `r12d` en `0x1437b2794`, sin uso en el camino observado.
+- También corren ahora los dos *workers* de `0x1425d19f0` (ids `0x1008`, `0x100c`), que usan `std::mutex` (`msvcp140!_Mtx_lock`).
+- **Verificado en una segunda sesión [C]** (rama integrada a prueba con la topología de CPU de `main`, `09b533e`, y el hilo principal dormido N s virtuales en `_create_locale`): a 30 s virtuales el hilo B lleva 20 latidos (`NtWaitForSingleObject` x21, `NtSetEvent` x40: dos por latido) y el A sigue en su bucle; a ~64 s virtuales B lleva 41 latidos y **el hilo A detiene la corrida con la syscall `0x18` (`NtQueryPerformanceCounter`, sin implementar) en el gadget `0x4002106f0`**, tras 10,85 M pasos propios y justo después de su primer `__stdio_common_vswprintf_s` + `RtlAllocateHeap`: es el chequeo de 60 000 ms. Ese es el próximo muro de los hilos, cuando el principal avance ~60 s de reloj virtual (≈ 6·10⁹ pasos al ritmo de 100 pasos/µs, o menos si duerme).
+
+### 10.2 Diseño final
+
+- **Por hilo (`struct X64Thread`):** CPU, pasos, anidamiento de `CallGuest`, estado de syscall/stop pendiente, TEB (`kTebVa - 0x2000 * índice`, `ClientId.UniqueThread` = `gs:[0x48]` = `GetCurrentThreadId`), pila con página guarda (`VirtualAlloc`, reserva del PE), copia de `.tls` en `TEB+0x1000` y `ThreadLocalStoragePointer` apuntando a ella, ranuras `TlsAlloc` en cada TEB, último error en el TEB, conteo de suspensión, código de salida, predicado de espera. `thread_local X64Thread* t_cur` detrás de `Cpu()`, `Arg()`, `SyscallArg()` y `Teb()`; las firmas de los shims no cambian.
+- **Un `std::thread` del host por hilo invitado, con testigo serial:** un solo hilo interpreta a la vez (`sched_mu_` guarda `running_`; cada hilo duerme en su propia condvar). Turnos *round robin* en orden de creación; el testigo se suelta en cada espera, `Sleep`/`NtDelayExecution`/`NtYieldExecution`/`SwitchToThread` y cada `kThreadQuantum` = 100 000 pasos.
+- **Esperas = predicados** que evalúa quien tiene el testigo (`BlockCurrentThread(ready, infinite, micros)`); consumen el objeto al cumplirse. Los `KObject`, `NewHandle`, `CloseHandle` y las tres lambdas de `X64HandleOps` quedan como estaban.
+- **Reloj virtual en `serial`:** pasos globales / 100 = µs; si todos duermen, salta al vencimiento más cercano. Si nadie puede despertar a nadie: `X64StopReason::Deadlock` (el principal lo reporta; antes era la parada "bloquearía para siempre").
+- **Fin de hilo** (`return`, `ExitThread`, `_endthreadex`, `RtlExitUserThread`, `NtTerminateThread` propio): `DLL_THREAD_DETACH` a los callbacks TLS, señala el objeto hilo con su código de salida y abandona sus mutex. Al crear: `DLL_THREAD_ATTACH`. `CREATE_SUSPENDED` y `NtResumeThread`/`ResumeThread`.
+- **Primitivas que ahora bloquean de verdad:** `CRITICAL_SECTION`, SRW, `InitOnce`, `WaitFor*`/`NtWaitFor*`, condvars Win32 (`SleepConditionVariableSRW/CS`, `Wake*`) y de msvcp140 (`_Mtx_*`, `_Cnd_*`, `_Thrd_sleep_for`, `_Thrd_yield`), con un modelo de condvar por tiquetes (`State::condvars`).
+- **`MACKY_THREADS=serial`** por defecto; `concurrent` se reconoce pero corre en `serial` con un aviso.
+- **Contadores legibles desde otro hilo (atómicos relajados):** `StepsExecuted()` / `TotalSteps()`, `LastRip()`, `LastThreadId()` y `ProbeLive()` → `ProbeSnapshot{total_steps, last_rip, last_thread_id, live_threads}`.
+- **ThreadSanitizer:** `cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_FLAGS=-fsanitize=thread` y `build-tsan/test_x64_hybrid threads` (solo las pruebas de hilos, incluida una sonda del host que lee `ProbeLive()` mientras corren). Necesita `libSDL3.dylib` junto al ejecutable (`docs/sintomas.md`, fila de TSan y `sdl2-compat`).
+- **`SetThreadsRunConcurrently(true)` sigue apagado en `serial`:** el bucle de `SendMessage` entre hilos (`sm->Wait(5)`) y `GetMessage` de user32 esperan en condvars del host *con el testigo tomado*. Se enciende en el paso 8 (`concurrent`) o cuando esas esperas pasen por `BlockCurrentThread`.
+
+### 10.3 AoM
+
+Antes: 369 303 088 pasos, parada en `GetLogicalProcessorInformation`. Ahora: **369 545 890 pasos** en total, misma parada (`kernel32!GetLogicalProcessorInformation` desde `0x1430580b5`, inicializador #28, ajeno a los hilos). El hilo principal da exactamente los mismos 369 303 088 (+21 de los callbacks TLS); los cuatro secundarios corren y quedan bloqueados: los dos *workers* en sus eventos (`0x100`, `0x104`), el hilo A en el evento `0x124` (2 s) y el B en `0x120` (1,5 s). Se entregan 82 `#UD` (26 del principal, el resto de los hilos al descifrarse). La velocidad no cambia (≈ 15 M pasos/s).
+
+**Rebasada sobre `main` `dd4aaae`** (topología de CPU, locales UCRT, `LdrLoadDll`...): **388 674 719 pasos** en total; el principal da **388 431 938** (los 388 431 917 de `main` + 21 de los callbacks TLS) y para primero, como en `main`, en `iphlpapi!GetAdaptersInfo` (2028/7 109 de `_initterm`, inicializador `0x140113d84`), a **3,89 s** de reloj virtual (100 pasos = 1 µs). 92 `#UD` (36 del principal), 72 direcciones distintas. Los cuatro secundarios quedan bloqueados como arriba: los del anti-tamper arrancaron a ~2,74 s virtuales (paso 274 M), así que sus primeros vencimientos (B a ~4,24 s, A a ~4,74 s) todavía no llegan; el hilo A no alcanza `NtQueryPerformanceCounter` antes que el principal (eso pasa hacia los 60 s virtuales).
 
 ## Fuentes
 

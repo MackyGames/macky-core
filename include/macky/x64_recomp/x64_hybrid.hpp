@@ -2,6 +2,8 @@
 
 #include "macky/x64_recomp/pe64_loader.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -9,8 +11,10 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -61,6 +65,7 @@ enum class X64StopReason {
     ExitRequested,          // a shim called RequestExit (ExitProcess and friends)
     Syscall,                // SYSCALL with a service number that has no registered handler
     StepLimit,
+    Deadlock,               // every live guest thread waits forever (MACKY_THREADS=serial sees it at once)
 };
 const char* X64StopReasonName(X64StopReason reason);
 
@@ -68,12 +73,25 @@ const char* X64StopReasonName(X64StopReason reason);
 // reports it as the CLFLUSH line size, so it matches what GetLogicalProcessorInformation says.
 uint32_t X64HostCacheLineSize();
 
+// How guest threads share the host (MACKY_THREADS, read when the executor is built):
+//  - Serial (default, "serial"): every guest thread has its own host pthread, but one execution token lets a single
+//    one interpret at a time. The token changes hands only at safe points: a blocking wait, Sleep / NtDelayExecution /
+//    NtYieldExecution, a thread's end, and every kThreadQuantum steps, in round robin by creation order. The clock
+//    stays virtual (global steps), so the same inputs give the same run, step by step.
+//  - Concurrent ("concurrent"): reserved for step 8 of docs/hilos-invitados-estudio.md (no token, real clock). Not
+//    implemented: asking for it runs Serial and says so once on stderr.
+enum class X64ThreadMode { Serial, Concurrent };
+X64ThreadMode X64ThreadModeFromEnv();
+
+struct X64Thread; // one guest thread (defined after X64HybridExecutor)
+
 struct X64ImportCall {
     std::string dll;
     std::string function;    // "#<ordinal>" for imports by ordinal
     uint64_t caller_rip = 0; // the CALL/JMP that entered the trampoline
     uint64_t return_address = 0;
     uint64_t step = 0;
+    uint32_t thread_id = 0;  // guest thread that made the call
 };
 
 struct X64RunResult {
@@ -90,6 +108,7 @@ struct X64RunResult {
     // UnhandledException (and a fault that could not be delivered): the NTSTATUS and the address.
     uint32_t exception_code = 0;
     uint64_t exception_address = 0;
+    uint32_t thread_id = 0;  // guest thread where the run stopped (another thread's stop ends the whole run)
     X64CpuState final_cpu{};
 };
 
@@ -165,6 +184,9 @@ public:
     // just below kReturnSentinel; never handed out as import trampolines).
     static constexpr int kMaxGuestCallDepth = 64;
     static constexpr uint64_t kGuestCallSentinelBase = kReturnSentinel - kTrampolineStride * kMaxGuestCallDepth;
+    // Return address of a guest thread's start routine: RET to it ends the thread (exit code = EAX), as
+    // RtlUserThreadStart does with RtlExitUserThread. Just below the CallGuest sentinels.
+    static constexpr uint64_t kThreadExitSentinel = kGuestCallSentinelBase - kTrampolineStride;
     // Guest heap (HeapAlloc / malloc) and VirtualAlloc arena: dedicated 64-bit segments above the
     // 4 GiB line and away from the image, so a pointer truncated to 32 bits faults instead of aliasing.
     static constexpr uint64_t kHeapBase = 0x00000002'00000000ull;
@@ -181,9 +203,15 @@ public:
     static constexpr uint64_t kAllocationGranularity = 0x10000;
     static constexpr uint64_t kPageSize = 0x1000;
     static constexpr uint32_t kGuestProcessId = 0x1000;
-    static constexpr uint32_t kGuestThreadId = 0x1004;
+    static constexpr uint32_t kGuestThreadId = 0x1004; // the main thread; thread n gets kGuestThreadId + 4 * n
+    // TEBs of the other threads: one 0x2000 slot each, downward from kTebVa (thread n at kTebVa - n * kTebStride).
+    static constexpr uint64_t kTebStride = 0x2000;
+    static constexpr size_t kMaxThreads = 256;
+    // Serial mode: steps a thread runs before the token moves on (1 ms of virtual time).
+    static constexpr uint64_t kThreadQuantum = 100000;
 
-    X64HybridExecutor() = default;
+    X64HybridExecutor();
+    ~X64HybridExecutor();
     X64HybridExecutor(const X64HybridExecutor&) = delete;
     X64HybridExecutor& operator=(const X64HybridExecutor&) = delete;
 
@@ -239,7 +267,7 @@ public:
     uint64_t SyscallArg(int index) const;
     // From a syscall handler: a case the emulation does not model (an information class, a flag).
     // The run stops with X64StopReason::Syscall and this text instead of returning a made-up status.
-    void StopSyscall(const std::string& why) { syscall_stop_ = why; }
+    void StopSyscall(const std::string& why);
     // VA of the ntdll stub for "NtX"/"ZwX", 0 if it is not a service or ntdll is not mapped.
     uint64_t SyscallStub(const std::string& name) const;
     static constexpr uint32_t kSyscallStubRva = 0x80000; // stubs: ntdll base + this + 0x20 * n
@@ -296,14 +324,70 @@ public:
     // return; the returned result is that callback's (Returned with steps summed otherwise).
     X64RunResult RunTlsCallbacks(uint32_t reason = 1, uint64_t max_steps = 1000000);
 
-    X64CpuState& Cpu() { return cpu_; }
-    const X64CpuState& Cpu() const { return cpu_; }
+    // CPU of the current guest thread (the one this host thread runs; the main thread outside guest threads).
+    X64CpuState& Cpu();
+    const X64CpuState& Cpu() const;
     const std::vector<X64ImportCall>& ImportLog() const { return import_log_; }
-    uint64_t StepsExecuted() const { return steps_; }
+    // Steps of every guest thread together (instructions plus imports). Safe to read from any host thread (a
+    // relaxed atomic, e.g. the dev console's probe); only the thread holding the token writes it.
+    uint64_t StepsExecuted() const { return steps_.load(std::memory_order_relaxed); }
+    uint64_t TotalSteps() const { return StepsExecuted(); }
+    // Start address of the instruction the last running guest thread executed, and that thread's id. Readable from
+    // any host thread; published every 4096 steps, at each token handoff and when a run stops (approximate in between).
+    uint64_t LastRip() const { return last_rip_.load(std::memory_order_relaxed); }
+    uint32_t LastThreadId() const { return last_tid_.load(std::memory_order_relaxed); }
+    // One read for a probe on another host thread (dev console): relaxed atomics, no lock, never blocks the run.
+    struct ProbeSnapshot {
+        uint64_t total_steps = 0;    // StepsExecuted(): every guest thread together
+        uint64_t last_rip = 0;       // LastRip()
+        uint32_t last_thread_id = 0; // LastThreadId()
+        uint32_t live_threads = 0;   // guest threads not yet ended (main included)
+    };
+    ProbeSnapshot ProbeLive() const {
+        return {StepsExecuted(), LastRip(), LastThreadId(), live_threads_.load(std::memory_order_relaxed)};
+    }
     // Diagnostics: keep the start address of the last n instructions executed (0 = off, the
     // default). RipHistory() returns them oldest first.
     void EnableRipHistory(size_t n) { rip_history_.assign(n, 0); rip_history_pos_ = 0; }
     std::vector<uint64_t> RipHistory() const;
+
+    // ---- Guest threads (docs/hilos-invitados-estudio.md, steps 1-3) ----
+    // Thread 0 is the main thread (id kGuestThreadId, TEB kTebVa, the Reset stack); it runs on whichever host thread
+    // calls Run. CreateGuestThread gives a new thread its own TEB (Self, stack bounds, ClientId, the static TLS
+    // block and inline TLS slots), a stack with a guard page, and a host pthread that waits for the token. It starts
+    // at `start` with RCX = param and returns into kThreadExitSentinel. Unless skip_attach, the TLS callbacks run
+    // first with DLL_THREAD_ATTACH (2) on that thread, and with DLL_THREAD_DETACH (3) when it ends.
+    struct ThreadOptions {
+        uint64_t stack_size = 0;  // 0: the image's SizeOfStackReserve (1 MiB without an image)
+        bool suspended = false;   // CREATE_SUSPENDED: runs after ResumeGuestThread
+        bool skip_attach = false; // THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
+    };
+    X64Thread* CreateGuestThread(uint64_t start, uint64_t param, const ThreadOptions& options);
+    X64Thread& CurrentThread();
+    const X64Thread& CurrentThread() const;
+    X64Thread* FindThread(uint32_t id) const;           // nullptr if no such thread (finished ones stay listed)
+    std::vector<X64Thread*> Threads() const;            // creation order, main first
+    uint32_t CurrentThreadId() const;                   // = TEB.ClientId.UniqueThread (gs:[0x48])
+    uint64_t Teb() const;                               // TEB of the current thread (gs base)
+    X64ThreadMode ThreadMode() const { return thread_mode_; }
+    // Waits of the current guest thread. `ready` is called with the token held, only when the scheduler considers
+    // this thread (deterministic order): it must check the condition and, when true, consume it (take the mutex,
+    // reset the auto-reset event...) in one go. Ready: it returned true; Timeout: `micros` of virtual time passed
+    // (infinite = false); Deadlock: no thread could ever satisfy it (the caller stops as it did single-threaded).
+    // micros == 0 with !infinite polls once without giving up the token.
+    enum class WaitResult { Ready, Timeout, Deadlock };
+    WaitResult BlockCurrentThread(const std::function<bool()>& ready, bool infinite, uint64_t micros, const std::string& what);
+    // Sleep(0) / NtYieldExecution / SwitchToThread: gives the token to the next ready thread; false if none.
+    bool YieldCurrentThread();
+    // ExitThread / RtlExitUserThread / NtTerminateThread on itself, from a shim: never returns on a secondary thread
+    // (unwinds to its host entry). On the main thread it ends the process (RequestExit), a documented deviation.
+    void ExitCurrentThread(uint32_t code);
+    // NtSuspendThread / NtResumeThread on a thread (previous count). Suspending the current thread parks it here.
+    uint32_t SuspendGuestThread(X64Thread& t);
+    uint32_t ResumeGuestThread(X64Thread& t);
+    // Called on the ending thread, with the token, after DLL_THREAD_DETACH: shims signal the thread object and
+    // abandon the mutexes it owned.
+    void SetThreadExitHook(std::function<void(X64Thread&)> hook) { thread_exit_hook_ = std::move(hook); }
 
     // Windows x64 argument i (0-based) of the import being dispatched: 0..3 come from
     // RCX/RDX/R8/R9, 4+ from [rsp + 8 + 32 + 8 * (i - 4)] (return address, then shadow space).
@@ -314,6 +398,8 @@ public:
     // A guest wait that times out (NtWaitFor*, NtDelayExecution): the guest's clock moves on by the
     // time it would have slept, as no other thread can run meanwhile. Keeps VirtualMicros monotonic.
     void AdvanceVirtualClock(uint64_t micros) { clock_bump_ += micros; RefreshSharedData(); }
+    // The virtual clock without advancing it (what wait deadlines are measured against).
+    uint64_t VirtualNow() const { return StepsExecuted() / 100 + clock_bump_; }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock
@@ -339,8 +425,8 @@ public:
     // On any stop inside the callee it returns 0 and GuestCallFailed() is true: the shim must then
     // return false, and Run reports the callee's stop (reason, rip, import) instead of ShimFailed.
     uint64_t CallGuest(uint64_t fn_addr, std::initializer_list<uint64_t> args);
-    bool GuestCallFailed() const { return guest_call_failed_; }
-    int GuestCallDepth() const { return call_depth_; }
+    bool GuestCallFailed() const;
+    int GuestCallDepth() const;
 
     // Guest heap: 16-byte aligned blocks with a 16-byte header holding the requested size, exact
     // size-class free lists (multiples of 16) and a bump pointer over 256 MiB chunks. 0 = out of
@@ -414,19 +500,56 @@ private:
     bool DispatchImport(X64RunResult& result);
     // Runs the SYSCALL at syscall_rip (next_rip follows it); false = no handler, error filled in.
     bool DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip, std::string& error);
-    // Set by ResumeGuest: the dispatcher must not return to the caller nor store a status.
-    bool context_replaced_ = false;
-    bool ConsumeContextReplaced() { const bool r = context_replaced_; context_replaced_ = false; return r; }
+    // Set by ResumeGuest (X64Thread::context_replaced): the dispatcher must not return to the caller nor store a status.
+    bool ConsumeContextReplaced();
     // Thrown by ResumeGuest through native frames to the CallGuest level (or Run) the new RSP lives in.
     struct GuestResume {
         uint64_t rsp;
     };
-    // StopRun state, consumed by DispatchImport / the SYSCALL path.
-    bool pending_stop_ = false;
-    X64StopReason pending_reason_ = X64StopReason::None;
-    std::string pending_error_;
-    uint32_t pending_code_ = 0;
-    uint64_t pending_address_ = 0;
+    // The guest thread of this host thread (thread_local, checked against this executor), else the main thread.
+    X64Thread& T() const;
+    // Unwinds native frames of a guest thread: Exit (ExitThread on a secondary thread, to its host entry), Abort (the
+    // main thread, woken because the run stopped in another thread, to Run), Kill (Reset / destruction).
+    struct ThreadUnwind {
+        enum Kind { Exit, Abort, Kill } kind;
+        uint32_t code;
+    };
+    void ThreadHost(X64Thread* t);                   // body of a secondary thread's pthread
+    void RunThreadBody(X64Thread& t);
+    void FinishThread(X64Thread& t);
+    bool Eligible(X64Thread& t);                     // token holder only: can t run now (may satisfy its wait)
+    X64Thread* PickNext(X64Thread& cur, bool cur_runnable);
+    void SwitchTo(X64Thread& cur, X64Thread& next);  // hands the token over, returns when cur has it again
+    void WaitForToken(X64Thread& t);
+    void ReportThreadStop(X64Thread& t, const X64RunResult& r, bool fatal); // a secondary thread's stop ends the run
+    void QuantumYield(X64Thread& cur);
+    void StopThreads();                              // Kill every secondary thread and join it
+    bool Scheduling(const X64Thread& t) const;       // more than one thread and t may hand the token over
+    void UpdateQuantum();
+    void PublishProgress(const X64Thread& t, uint64_t rip) {
+        last_rip_.store(rip, std::memory_order_relaxed);
+        last_tid_.store(last_tid_cache_ = ThreadIdOf(t), std::memory_order_relaxed);
+    }
+    static uint32_t ThreadIdOf(const X64Thread& t);
+    void BumpStep() { steps_.store(steps_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+    X64ThreadMode thread_mode_ = X64ThreadMode::Serial;
+    std::vector<std::unique_ptr<X64Thread>> threads_; // [0] = main
+    std::mutex sched_mu_;
+    X64Thread* running_ = nullptr;                    // token holder (sched_mu_)
+    bool shutdown_ = false;                           // sched_mu_
+    bool in_run_ = false;                             // the main thread is inside Run (it may hand the token over)
+    bool run_stop_pending_ = false;                   // a secondary thread stopped the run (token holder only)
+    X64RunResult run_stop_{};
+    uint64_t quantum_end_ = ~0ull;                    // next QuantumYield, global steps
+    std::function<void(X64Thread&)> thread_exit_hook_;
+    std::atomic<uint64_t> last_rip_{0};
+    std::atomic<uint32_t> last_tid_{0};
+    std::atomic<uint32_t> live_threads_{1};
+    uint32_t last_tid_cache_ = 0;
+    uint64_t default_stack_reserve_ = 0x100000;
+    std::vector<uint8_t> tls_template_;               // static TLS template bytes (+ zero fill)
+    uint64_t tls_index_va_ = 0;
+    bool InitThreadTeb(X64Thread& t, uint64_t teb, uint64_t stack_low, uint64_t stack_top);
     std::string DescribeUndecodable(uint64_t rip) const; // "unsupported instruction at ..." with the bytes
     void ResetExceptions(); // x64_exceptions.cpp: VEH lists and the rest of the per-process state
     std::shared_ptr<X64ExceptionState> exc_;
@@ -434,15 +557,11 @@ private:
     void UpdateGuardPages(uint64_t first, uint64_t last, uint32_t protect);
     std::vector<bool> quiet_syscalls_;
     std::set<std::string> quiet_imports_; // ImportKey of SetQuietImport calls (applied to new trampolines too)
-    uint64_t guest_call_rsp_[kMaxGuestCallDepth]{};  // CallGuest: RSP at the calling shim's entry
-    uint64_t guest_call_slot_[kMaxGuestCallDepth]{}; // CallGuest: address of the pushed sentinel
     std::unordered_map<uint32_t, SyscallHandler> syscalls_;
-    std::string syscall_stop_;
     std::vector<uint64_t> rip_history_;
     size_t rip_history_pos_ = 0;
 
     X64GuestMemory mem_;
-    X64CpuState cpu_{};
     std::string error_;
     uint64_t image_base_ = 0;
     uint64_t entry_point_ = 0;
@@ -452,8 +571,7 @@ private:
     std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
     uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;
-    uint64_t steps_ = 0;
-    uint64_t prev_rip_ = 0; // start of the last instruction executed
+    std::atomic<uint64_t> steps_{0}; // every thread's (written only by the token holder: plain load + store)
     bool exit_requested_ = false;
     uint64_t exit_code_ = 0;
     uint64_t step_end_ = 0;
@@ -462,9 +580,6 @@ private:
     int64_t tz_bias_ = 0;
     uint32_t tz_id_ = 0;
     uint64_t last_refresh_step_ = 0;
-    int call_depth_ = 0;
-    bool guest_call_failed_ = false;
-    X64RunResult guest_call_result_{};
 
     // Heap state.
     uint64_t heap_next_ = kHeapBase;   // bump pointer
@@ -499,6 +614,54 @@ private:
     uint64_t tls_block_ = 0;
     std::vector<uint64_t> tls_callbacks_;
     uint64_t image_size_ = 0;
+};
+
+/**
+ * One guest thread: what Windows keeps per thread and the executor used to keep once (CPU, CallGuest nesting, the
+ * import / syscall in flight), plus its TEB, stack, TLS and scheduling state. Owned by the executor; finished threads
+ * stay until Reset (their handles may still be waited on).
+ */
+struct X64Thread {
+    X64HybridExecutor* owner = nullptr;
+    uint32_t id = 0;
+    size_t index = 0;                 // creation order (0 = main): round robin
+    uint64_t start = 0, param = 0;
+    uint64_t teb = 0;
+    uint64_t stack_alloc = 0;         // VirtualAlloc base of the stack (guard page at the bottom), 0 for the main thread
+    uint64_t stack_top = 0, stack_limit = 0;
+    uint64_t tls_block = 0;           // static TLS copy (TEB.ThreadLocalStoragePointer[0])
+    bool skip_attach = false;
+    X64CpuState cpu{};
+    uint64_t steps = 0;               // steps this thread ran (accounted at every token handoff)
+    uint64_t steps_in = 0;            // global steps when it last got the token
+
+    // CallGuest nesting.
+    int call_depth = 0;
+    uint64_t guest_call_rsp[X64HybridExecutor::kMaxGuestCallDepth]{};  // RSP at the calling shim's entry
+    uint64_t guest_call_slot[X64HybridExecutor::kMaxGuestCallDepth]{}; // address of the pushed sentinel
+    bool guest_call_failed = false;
+    X64RunResult guest_call_result{};
+    // The import / syscall in flight.
+    bool context_replaced = false;
+    bool pending_stop = false;        // StopRun
+    X64StopReason pending_reason = X64StopReason::None;
+    std::string pending_error;
+    uint32_t pending_code = 0;
+    uint64_t pending_address = 0;
+    std::string syscall_stop;
+    uint64_t prev_rip = 0;            // start of the last instruction executed
+
+    // Scheduling (token holder only, except `cv` / `host`).
+    enum class State { Created, Runnable, Blocked, Finished, Halted } state = State::Created;
+    uint32_t suspend_count = 0;
+    uint32_t exit_code = 0x103;       // STILL_ACTIVE until it ends
+    std::function<bool()> wait_ready; // Blocked: the condition (consumes it when true)
+    bool wait_infinite = true;
+    uint64_t wait_deadline = 0;       // VirtualNow() units
+    X64HybridExecutor::WaitResult wait_result = X64HybridExecutor::WaitResult::Ready;
+    std::string wait_what;
+    std::condition_variable cv;
+    std::thread host;
 };
 
 } // namespace macky
