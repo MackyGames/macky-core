@@ -36,7 +36,7 @@ static int RunAlertOnMain(NSString* text, NSString* caption, const MsgBoxSpec& s
     auto add = [&](size_t i) {
         NSButton* b = [alert addButtonWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label]];
         b.keyEquivalent = (i == spec.default_index) ? @"\r" : @"";
-        if (spec.buttons[i].destructive && @available(macOS 11.0, *)) b.hasDestructiveAction = YES;
+        if (spec.buttons[i].destructive) b.hasDestructiveAction = YES;
         if (spec.buttons[i].id == spec.escape_id && i != spec.default_index) b.keyEquivalent = @"\033";
         ids.push_back(spec.buttons[i].id);
     };
@@ -106,7 +106,7 @@ NativeAlertSession::NativeAlertSession(const std::string& text, const std::strin
         auto add = [&](size_t i) {
             NSButton* b = [d.alert addButtonWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label]];
             b.keyEquivalent = (i == spec.default_index) ? @"\r" : @"";
-            if (spec.buttons[i].destructive && @available(macOS 11.0, *)) b.hasDestructiveAction = YES;
+            if (spec.buttons[i].destructive) b.hasDestructiveAction = YES;
             b.tag = static_cast<NSInteger>(d.ids.size());
             b.target = d.target;
             b.action = @selector(clicked:);

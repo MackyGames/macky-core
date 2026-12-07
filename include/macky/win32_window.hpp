@@ -388,6 +388,9 @@ private:
     uint64_t next_timer_id_ = 0x7F00u;
     bool app_active_ = true;
     uint64_t active_ = 0, focus_ = 0, capture_ = 0;
+    // Whether the pointer is inside the host window, not inside a given guest window. With several
+    // guest windows in one process, TME_LEAVE on a window the pointer is not over is not sent at once
+    // (Windows would). Fine for one game window; per-window hit testing would be needed otherwise.
     bool mouse_inside_ = true;
     std::map<uint32_t, MouseTrack> tracks_;              // tid -> tracked window
     std::map<std::string, uint32_t> registered_messages_; // lower-case name -> id
