@@ -207,6 +207,7 @@ public:
     bool SerializeArchive(const std::string& path);
     size_t ArchiveCount() const;       // archives opened so far (OpenArchive + indexed segments)
     size_t ArchiveHitCount() const;    // pipelines created straight from an archive segment
+    int CompilesInFlight() const;      // guarded Metal compiles running now (dev console counter)
 
     // Indexed archive store (the D3D9 backend's design over MTL4Archive, metal_backend.mm
     // "Pipeline archive store"): `dir` holds write-once segments NNNNN-<count>.mtl4archive, each

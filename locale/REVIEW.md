@@ -1,6 +1,6 @@
 # Revisión de traducciones: macky-core (prefijo `macky.`: consola de desarrollo, caché compartida, diagnóstico, menús, selector de idioma)
 
-Todas las tablas (`<código>.strings`) las generó Claude el 2026-12-01, a partir del inglés (`en.strings`), con tono cercano y de tú. **Ninguna está revisada por una persona nativa.** 60 textos por idioma.
+Todas las tablas (`<código>.strings`) las generó Claude el 2026-12-01, a partir del inglés (`en.strings`), con tono cercano y de tú. **Ninguna está revisada por una persona nativa.** 89 textos por idioma.
 
 Cómo revisar: abre `<código>.strings`, lee cada línea y corrige directamente el texto (no toques las claves ni los `{0}`, `{1}`: son los datos que entran en la frase y se pueden mover de lugar). Corre `ctest -R locale` (o `sims2_language`) para confirmar que las claves y los marcadores siguen cuadrando. Cuando termines, cambia el estado y escribe tu nombre y la fecha.
 
@@ -41,4 +41,6 @@ Qué mirar con ojo: términos técnicos que se dejaron en inglés a propósito (
 
 `macky.close.*` (4 textos: título con el nombre del juego, explicación, "Seguir esperando", "Cerrar sin guardar") en los 22 idiomas, traducidas por Claude a partir del inglés, **todas por revisar**. Mirar: que el botón destructivo diga claro que se pierde lo no guardado, que el título funcione con `{0}` = nombre del juego (en `hu` es "A(z) {0}…"; en `ko` "은(는)") y que no se corte en `de`, `fi`, `hu`.
 
-Nota 2026-12: los 15 textos nuevos de la consola de desarrollo (tiempo por cuadro, tirones, pendientes, filtro) están en español y en inglés; en los demás idiomas quedaron en inglés a propósito (la consola es solo de desarrollo) y faltan por traducir.
+## Claves nuevas: consola de desarrollo, tiempo por cuadro, contadores, pendientes y filtro del log (2026-12-06)
+
+28 textos `macky.devconsole.*` (RIP, hilos invitados, tiempo por cuadro, cuadros tarde y congelados, presupuesto, contadores, pendientes, filtro del log y sus estados vacíos) en los 22 idiomas, traducidos por Claude a partir del inglés, **todos por revisar**. `value.ram` pasa de MB a MiB (es lo que se mide). Mirar: que "cuadros tarde" y "congelados" usen el término de rendimiento habitual del idioma (frame / image / 影格 / フレーム), que `value.hitches` funcione con el orden de `{0}` y `{1}` (en `hu`, `ja`, `ko`, `zh-*` van invertidos) y que la barra del log no se desborde en `de`, `fi`, `hu`.

@@ -1,69 +1,44 @@
 // AppKit side of the dev console: View > "Consola de desarrollo" and the floating NSPanel.
 // Main thread only. The panel polls (hooks.poll) 3 times per second while it is visible and does
 // nothing while hidden.
+//
+// Layout, top to bottom (most important first): status and frame time; frame budget; counters
+// grouped by prefix; then a split view with the pending list above the log. Filters sit right above
+// the list they filter, with a visible way to clear them and a line saying a filter is on
+// (KB web-patterns/data-tables#filtering-and-search); every empty list says what it is and why it
+// is empty (web-patterns/feedback-states#empty-states-content); text wraps instead of truncating
+// and every row has the same height (web-patterns/data-tables#density-row-size-and-visual-appearance).
 #import <AppKit/AppKit.h>
 
 #include "../appkit_menus.h"
 #include "macky/dev_console.hpp"
+
+#include <algorithm>
 
 using macky::devconsole::FormatCounters;
 using macky::devconsole::FormatSnapshot;
 using macky::devconsole::LineMatchesFilter;
 using macky::devconsole::ui::PanelHooks;
 
-@interface MackyDevConsoleController : NSObject
-- (instancetype)initWithHooks:(const PanelHooks&)hooks;
-- (void)toggle:(id)sender;
-- (void)copyLog:(id)sender;
-- (void)copyPending:(id)sender;
-- (void)filterChanged:(id)sender;
-- (void)budgetChanged:(id)sender;
-- (void)refresh;
-@end
+namespace {
 
-@implementation MackyDevConsoleController {
-    PanelHooks _hooks;
-    NSPanel* _panel;
-    NSTextField* _status;
-    NSTextField* _counters;
-    NSPopUpButton* _budget;
-    NSSearchField* _filter;
-    NSSegmentedControl* _mode;
-    NSTabViewItem* _pendingTab;
-    NSTextView* _pendingView;
-    NSTextField* _pendingEmpty;
-    NSString* _pendingShown;
-    NSTextView* _logView;
-    NSScrollView* _scroll;
-    NSTimer* _timer;
-    NSMutableArray<NSString*>* _lines;
-    uint64_t _seen;
-}
+constexpr NSUInteger kMaxShownLines = 1000;
 
-- (instancetype)initWithHooks:(const PanelHooks&)hooks {
-    if ((self = [super init])) {
-        _hooks = hooks;
-        _lines = [NSMutableArray array];
-        _seen = 0;
-        [self buildPanel];
-    }
-    return self;
-}
-
-static NSTextView* MakeTextView(NSFont* mono) {
-    NSTextView* v = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 600, 300)];
+NSTextView* MakeTextView(NSFont* mono) {
+    NSTextView* v = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 600, 200)];
     v.editable = NO;
+    v.selectable = YES;
     v.font = mono;
     v.textColor = NSColor.textColor;
     v.backgroundColor = NSColor.textBackgroundColor;
     v.autoresizingMask = NSViewWidthSizable;
     v.verticallyResizable = YES;
     v.horizontallyResizable = NO;
-    v.textContainer.widthTracksTextView = YES;
+    v.textContainer.widthTracksTextView = YES;  // wrap, never truncate
     return v;
 }
 
-static NSScrollView* MakeScroll(NSView* doc) {
+NSScrollView* MakeScroll(NSView* doc) {
     NSScrollView* sv = [[NSScrollView alloc] init];
     sv.hasVerticalScroller = YES;
     sv.borderType = NSBezelBorder;
@@ -72,168 +47,70 @@ static NSScrollView* MakeScroll(NSView* doc) {
     return sv;
 }
 
-// Layout, top to bottom: status (left) and bridge counters (right); frame budget; then two tabs.
-// "Log": filter field + All / Pending and errors, right above the text they filter, and Copy log.
-// "Pending": the unique list, most frequent first, with its own Copy button.
-- (void)buildPanel {
-    NSRect frame = NSMakeRect(80, 120, 720, 640);
-    _panel = [[NSPanel alloc] initWithContentRect:frame
-                                        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                   NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow)
-                                          backing:NSBackingStoreBuffered
-                                            defer:NO];
-    _panel.title = [NSString stringWithUTF8String:_hooks.title.c_str()];
-    _panel.floatingPanel = YES;
-    _panel.level = NSFloatingWindowLevel;
-    _panel.hidesOnDeactivate = NO;
-    _panel.releasedWhenClosed = NO;
-    _panel.becomesKeyOnlyIfNeeded = YES;
-    _panel.minSize = NSMakeSize(520, 420);
-    NSView* content = _panel.contentView;
-    NSFont* mono = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-
-    _status = [NSTextField labelWithString:@""];
-    _status.font = mono;
-    _status.maximumNumberOfLines = 0;
-    _status.selectable = YES;
-    [_status setContentCompressionResistancePriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
-    _counters = [NSTextField labelWithString:@""];
-    _counters.font = mono;
-    _counters.maximumNumberOfLines = 0;
-    _counters.selectable = YES;
-    _counters.textColor = NSColor.secondaryLabelColor;
-    _counters.hidden = YES;  // collapses until a bridge publishes something
-    _counters.alignment = NSTextAlignmentLeft;
-    NSStackView* top = [NSStackView stackViewWithViews:@[_status, _counters]];
-    top.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    top.alignment = NSLayoutAttributeTop;
-    top.spacing = 24;
-    top.distribution = NSStackViewDistributionGravityAreas;
-
-    // Frame budget: Auto follows the display, but a ProMotion screen would call every 60 fps frame a hitch.
-    NSTextField* budgetLabel = [NSTextField labelWithString:MackyNS(macky::L("macky.devconsole.label.budget"))];
-    budgetLabel.font = [NSFont systemFontOfSize:11];
-    _budget = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
-    _budget.controlSize = NSControlSizeSmall;
-    _budget.font = [NSFont systemFontOfSize:11];
-    const double hz = macky::devconsole::ui::MainDisplayRefreshHz();
-    [_budget addItemWithTitle:MackyNS(macky::L("macky.devconsole.budget.auto", {static_cast<long long>(hz > 1 ? hz + 0.5 : 60)}))];
-    for (NSNumber* n in @[@30, @60, @90, @120]) [_budget addItemWithTitle:[NSString stringWithFormat:@"%@ Hz", n]];
-    _budget.target = self;
-    _budget.action = @selector(budgetChanged:);
-    NSStackView* budgetRow = [NSStackView stackViewWithViews:@[budgetLabel, _budget]];
-    budgetRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    budgetRow.spacing = 6;
-
-    // Log tab
-    _filter = [[NSSearchField alloc] init];
-    _filter.placeholderString = MackyNS(macky::L("macky.devconsole.log.filter_placeholder"));
-    _filter.sendsSearchStringImmediately = YES;
-    _filter.target = self;
-    _filter.action = @selector(filterChanged:);
-    _filter.controlSize = NSControlSizeSmall;
-    _mode = [NSSegmentedControl segmentedControlWithLabels:@[MackyNS(macky::L("macky.devconsole.log.mode_all")),
-                                                             MackyNS(macky::L("macky.devconsole.log.mode_pending"))]
-                                              trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                    target:self action:@selector(filterChanged:)];
-    _mode.selectedSegment = 0;
-    _mode.controlSize = NSControlSizeSmall;
-    NSButton* copy = [NSButton buttonWithTitle:MackyNS(macky::L("macky.devconsole.copy_log")) target:self action:@selector(copyLog:)];
-    NSStackView* logBar = [NSStackView stackViewWithViews:@[_filter, _mode, copy]];
-    logBar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    logBar.spacing = 8;
-    [_filter setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    _logView = MakeTextView(mono);
-    _scroll = MakeScroll(_logView);
-    NSView* logPage = [[NSView alloc] init];
-    logBar.translatesAutoresizingMaskIntoConstraints = NO;
-    [logPage addSubview:logBar];
-    [logPage addSubview:_scroll];
-
-    // Pending tab
-    NSButton* copyPending = [NSButton buttonWithTitle:MackyNS(macky::L("macky.devconsole.pending.copy")) target:self action:@selector(copyPending:)];
-    copyPending.translatesAutoresizingMaskIntoConstraints = NO;
-    _pendingView = MakeTextView(mono);
-    NSScrollView* pendingScroll = MakeScroll(_pendingView);
-    _pendingEmpty = [NSTextField labelWithString:MackyNS(macky::L("macky.devconsole.pending.empty"))];
-    _pendingEmpty.textColor = NSColor.secondaryLabelColor;
-    _pendingEmpty.translatesAutoresizingMaskIntoConstraints = NO;
-    NSView* pendingPage = [[NSView alloc] init];
-    [pendingPage addSubview:pendingScroll];
-    [pendingPage addSubview:_pendingEmpty];
-    [pendingPage addSubview:copyPending];
-
-    NSTabView* tabs = [[NSTabView alloc] init];
-    tabs.translatesAutoresizingMaskIntoConstraints = NO;
-    NSTabViewItem* logTab = [[NSTabViewItem alloc] initWithIdentifier:@"log"];
-    logTab.label = MackyNS(macky::L("macky.devconsole.tab.log"));
-    logTab.view = logPage;
-    _pendingTab = [[NSTabViewItem alloc] initWithIdentifier:@"pending"];
-    _pendingTab.label = MackyNS(macky::L("macky.devconsole.tab.pending", {0ll}));
-    _pendingTab.view = pendingPage;
-    [tabs addTabViewItem:logTab];
-    [tabs addTabViewItem:_pendingTab];
-
-    top.translatesAutoresizingMaskIntoConstraints = NO;
-    budgetRow.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:top];
-    [content addSubview:budgetRow];
-    [content addSubview:tabs];
-    const CGFloat m = 12;
-    [NSLayoutConstraint activateConstraints:@[
-        [top.topAnchor constraintEqualToAnchor:content.topAnchor constant:m],
-        [top.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [top.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-m],
-        [budgetRow.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:8],
-        [budgetRow.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [tabs.topAnchor constraintEqualToAnchor:budgetRow.bottomAnchor constant:8],
-        [tabs.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [tabs.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-m],
-        [tabs.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-m],
-        // log page
-        [logBar.topAnchor constraintEqualToAnchor:logPage.topAnchor constant:8],
-        [logBar.leadingAnchor constraintEqualToAnchor:logPage.leadingAnchor constant:8],
-        [logBar.trailingAnchor constraintEqualToAnchor:logPage.trailingAnchor constant:-8],
-        [_scroll.topAnchor constraintEqualToAnchor:logBar.bottomAnchor constant:8],
-        [_scroll.leadingAnchor constraintEqualToAnchor:logPage.leadingAnchor constant:8],
-        [_scroll.trailingAnchor constraintEqualToAnchor:logPage.trailingAnchor constant:-8],
-        [_scroll.bottomAnchor constraintEqualToAnchor:logPage.bottomAnchor constant:-8],
-        // pending page
-        [pendingScroll.topAnchor constraintEqualToAnchor:pendingPage.topAnchor constant:8],
-        [pendingScroll.leadingAnchor constraintEqualToAnchor:pendingPage.leadingAnchor constant:8],
-        [pendingScroll.trailingAnchor constraintEqualToAnchor:pendingPage.trailingAnchor constant:-8],
-        [pendingScroll.bottomAnchor constraintEqualToAnchor:copyPending.topAnchor constant:-8],
-        [copyPending.trailingAnchor constraintEqualToAnchor:pendingPage.trailingAnchor constant:-8],
-        [copyPending.bottomAnchor constraintEqualToAnchor:pendingPage.bottomAnchor constant:-8],
-        [_pendingEmpty.centerXAnchor constraintEqualToAnchor:pendingScroll.centerXAnchor],
-        [_pendingEmpty.centerYAnchor constraintEqualToAnchor:pendingScroll.centerYAnchor],
-    ]];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(windowClosed:)
-                                                 name:NSWindowWillCloseNotification object:_panel];
+NSTextField* SectionTitle(NSString* text) {
+    NSTextField* t = [NSTextField labelWithString:text];
+    t.font = [NSFont boldSystemFontOfSize:NSFont.smallSystemFontSize];
+    return t;
 }
 
+NSString* NS(const std::string& s) { return MackyNS(s); }
+
+}  // namespace
+
+// Empty state: a title that names the situation and a description of what fills the list.
+@interface MackyEmptyState : NSStackView
+@property(nonatomic, strong) NSTextField* titleLabel;
+@property(nonatomic, strong) NSTextField* bodyLabel;
++ (instancetype)emptyStateWithTitle:(NSString*)title body:(NSString*)body;
+@end
+
+@implementation MackyEmptyState
++ (instancetype)emptyStateWithTitle:(NSString*)title body:(NSString*)body {
+    NSTextField* t = [NSTextField labelWithString:title];
+    t.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
+    t.alignment = NSTextAlignmentCenter;
+    NSTextField* b = [NSTextField wrappingLabelWithString:body];
+    b.textColor = NSColor.secondaryLabelColor;
+    b.alignment = NSTextAlignmentCenter;
+    b.preferredMaxLayoutWidth = 360;
+    MackyEmptyState* st = [self stackViewWithViews:@[t, b]];
+    st.titleLabel = t;
+    st.bodyLabel = b;
+    st.orientation = NSUserInterfaceLayoutOrientationVertical;
+    st.alignment = NSLayoutAttributeCenterX;
+    st.spacing = 4;
+    st.translatesAutoresizingMaskIntoConstraints = NO;
+    return st;
+}
+@end
+
+@interface MackyDevConsoleController : NSObject
+- (instancetype)initWithHooks:(const PanelHooks&)hooks;
 - (void)toggle:(id)sender;
-- (void)copyLog:(id)sender;
-- (void)copyPending:(id)sender;
-- (void)filterChanged:(id)sender;
-- (void)budgetChanged:(id)sender;
-- (void)refresh;
 @end
 
 @implementation MackyDevConsoleController {
     PanelHooks _hooks;
     NSPanel* _panel;
     NSTextField* _status;
-    NSTextField* _counters;
     NSPopUpButton* _budget;
+    NSTextField* _counters;
+    MackyEmptyState* _countersEmpty;
+    // pending
+    NSTextField* _pendingTitle;
+    NSTextView* _pendingView;
+    NSScrollView* _pendingScroll;
+    MackyEmptyState* _pendingEmpty;
+    NSButton* _copyPending;
+    NSString* _pendingShown;
+    // log
     NSSearchField* _filter;
     NSSegmentedControl* _mode;
-    NSTabViewItem* _pendingTab;
-    NSTextView* _pendingView;
-    NSTextField* _pendingEmpty;
-    NSString* _pendingShown;
+    NSButton* _clearFilter;
+    NSTextField* _filterInfo;
     NSTextView* _logView;
-    NSScrollView* _scroll;
+    NSScrollView* _logScroll;
+    MackyEmptyState* _logEmpty;
     NSTimer* _timer;
     NSMutableArray<NSString*>* _lines;
     uint64_t _seen;
@@ -249,64 +126,203 @@ static NSScrollView* MakeScroll(NSView* doc) {
     return self;
 }
 
+- (NSView*)buildPendingPane:(NSFont*)mono {
+    _pendingTitle = SectionTitle(NS(macky::L("macky.devconsole.pending.title", {0ll})));
+    _copyPending = [NSButton buttonWithTitle:NS(macky::L("macky.devconsole.pending.copy"))
+                                      target:self
+                                      action:@selector(copyPending:)];
+    _copyPending.controlSize = NSControlSizeSmall;
+    _copyPending.enabled = NO;
+    NSView* spacer = [[NSView alloc] init];
+    [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView* bar = [NSStackView stackViewWithViews:@[_pendingTitle, spacer, _copyPending]];
+    bar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _pendingView = MakeTextView(mono);
+    _pendingScroll = MakeScroll(_pendingView);
+    _pendingEmpty = [MackyEmptyState emptyStateWithTitle:NS(macky::L("macky.devconsole.pending.empty_title"))
+                                                    body:NS(macky::L("macky.devconsole.pending.empty_body"))];
+
+    NSView* pane = [[NSView alloc] init];
+    [pane addSubview:bar];
+    [pane addSubview:_pendingScroll];
+    [pane addSubview:_pendingEmpty];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:pane.topAnchor],
+        [bar.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+        [_pendingScroll.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:6],
+        [_pendingScroll.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+        [_pendingScroll.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+        [_pendingScroll.bottomAnchor constraintEqualToAnchor:pane.bottomAnchor constant:-6],
+        [_pendingScroll.heightAnchor constraintGreaterThanOrEqualToConstant:60],
+        [_pendingEmpty.centerXAnchor constraintEqualToAnchor:_pendingScroll.centerXAnchor],
+        [_pendingEmpty.centerYAnchor constraintEqualToAnchor:_pendingScroll.centerYAnchor],
+        [_pendingEmpty.widthAnchor constraintLessThanOrEqualToAnchor:_pendingScroll.widthAnchor constant:-24],
+    ]];
+    return pane;
+}
+
+// Bar: Log [filter text][All | Pending and errors][Clear filter][Copy log]; under it, "Filter on:
+// n of m lines" while a filter is on. Four actions (the KB caps a toolbar at five).
+- (NSView*)buildLogPane:(NSFont*)mono {
+    NSTextField* title = SectionTitle(NS(macky::L("macky.devconsole.log.title")));
+    _filter = [[NSSearchField alloc] init];
+    _filter.placeholderString = NS(macky::L("macky.devconsole.log.filter_placeholder"));
+    _filter.sendsSearchStringImmediately = YES;
+    _filter.target = self;
+    _filter.action = @selector(filterChanged:);
+    _filter.controlSize = NSControlSizeSmall;
+    _filter.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    [_filter setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_filter.widthAnchor constraintGreaterThanOrEqualToConstant:160].active = YES;
+    _mode = [NSSegmentedControl segmentedControlWithLabels:@[NS(macky::L("macky.devconsole.log.mode_all")),
+                                                             NS(macky::L("macky.devconsole.log.mode_pending"))]
+                                              trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                    target:self
+                                                    action:@selector(filterChanged:)];
+    _mode.selectedSegment = 0;
+    _mode.controlSize = NSControlSizeSmall;
+    _clearFilter = [NSButton buttonWithTitle:NS(macky::L("macky.devconsole.log.clear_filter"))
+                                      target:self
+                                      action:@selector(clearFilter:)];
+    _clearFilter.controlSize = NSControlSizeSmall;
+    _clearFilter.enabled = NO;
+    NSButton* copy = [NSButton buttonWithTitle:NS(macky::L("macky.devconsole.copy_log")) target:self action:@selector(copyLog:)];
+    copy.controlSize = NSControlSizeSmall;
+    NSStackView* bar = [NSStackView stackViewWithViews:@[title, _filter, _mode, _clearFilter, copy]];
+    bar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    bar.spacing = 8;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _filterInfo = [NSTextField labelWithString:@""];
+    _filterInfo.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    _filterInfo.textColor = NSColor.controlAccentColor;
+    _filterInfo.hidden = YES;
+    _filterInfo.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _logView = MakeTextView(mono);
+    _logScroll = MakeScroll(_logView);
+    _logEmpty = [MackyEmptyState emptyStateWithTitle:@"" body:@""];
+
+    NSView* pane = [[NSView alloc] init];
+    [pane addSubview:bar];
+    [pane addSubview:_filterInfo];
+    [pane addSubview:_logScroll];
+    [pane addSubview:_logEmpty];
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:pane.topAnchor constant:6],
+        [bar.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+        [_filterInfo.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:4],
+        [_filterInfo.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+        [_logScroll.topAnchor constraintEqualToAnchor:_filterInfo.bottomAnchor constant:4],
+        [_logScroll.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+        [_logScroll.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+        [_logScroll.bottomAnchor constraintEqualToAnchor:pane.bottomAnchor],
+        [_logScroll.heightAnchor constraintGreaterThanOrEqualToConstant:100],
+        [_logEmpty.centerXAnchor constraintEqualToAnchor:_logScroll.centerXAnchor],
+        [_logEmpty.centerYAnchor constraintEqualToAnchor:_logScroll.centerYAnchor],
+        [_logEmpty.widthAnchor constraintLessThanOrEqualToAnchor:_logScroll.widthAnchor constant:-24],
+    ]];
+    return pane;
+}
+
 - (void)buildPanel {
-    NSRect frame = NSMakeRect(80, 120, 640, 520);
-    _panel = [[NSPanel alloc] initWithContentRect:frame
+    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(80, 120, 760, 720)
                                         styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                    NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow)
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
-    _panel.title = [NSString stringWithUTF8String:_hooks.title.c_str()];
+    _panel.title = NS(_hooks.title);
     _panel.floatingPanel = YES;
     _panel.level = NSFloatingWindowLevel;
     _panel.hidesOnDeactivate = NO;
     _panel.releasedWhenClosed = NO;
     _panel.becomesKeyOnlyIfNeeded = YES;
-    _panel.minSize = NSMakeSize(420, 320);
+    _panel.minSize = NSMakeSize(560, 520);
     NSView* content = _panel.contentView;
     NSFont* mono = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
 
+    // 1. Status and frame time.
     _status = [NSTextField labelWithString:@""];
     _status.font = mono;
     _status.maximumNumberOfLines = 0;
-    _status.translatesAutoresizingMaskIntoConstraints = NO;
     _status.selectable = YES;
+    _status.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSButton* copy = [NSButton buttonWithTitle:MackyNS(macky::L("macky.devconsole.copy_log")) target:self action:@selector(copyLog:)];
-    copy.translatesAutoresizingMaskIntoConstraints = NO;
+    // 2. Frame budget. Auto follows the display: on a 120 Hz ProMotion screen a game locked at 60
+    // would show every frame as late, so the budget can be pinned.
+    NSTextField* budgetLabel = [NSTextField labelWithString:NS(macky::L("macky.devconsole.label.budget"))];
+    budgetLabel.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    _budget = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    _budget.controlSize = NSControlSizeSmall;
+    _budget.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    const double hz = macky::devconsole::ui::MainDisplayRefreshHz();
+    [_budget addItemWithTitle:NS(macky::L("macky.devconsole.budget.auto", {static_cast<long long>(hz > 1 ? hz + 0.5 : 60)}))];
+    for (NSNumber* n in @[@30, @60, @90, @120])
+        [_budget addItemWithTitle:[NSString stringWithFormat:@"%@ Hz  (%.1f ms)", n, 1000.0 / n.doubleValue]];
+    _budget.target = self;
+    _budget.action = @selector(budgetChanged:);
+    NSStackView* budgetRow = [NSStackView stackViewWithViews:@[budgetLabel, _budget]];
+    budgetRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    budgetRow.spacing = 6;
+    budgetRow.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _scroll = [[NSScrollView alloc] init];
-    _scroll.hasVerticalScroller = YES;
-    _scroll.borderType = NSBezelBorder;
-    _scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    _logView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 600, 300)];
-    _logView.editable = NO;
-    _logView.font = mono;
-    _logView.textColor = NSColor.textColor;
-    _logView.backgroundColor = NSColor.textBackgroundColor;
-    _logView.autoresizingMask = NSViewWidthSizable;
-    _logView.verticallyResizable = YES;
-    _logView.horizontallyResizable = NO;
-    _logView.textContainer.widthTracksTextView = YES;
-    _scroll.documentView = _logView;
+    // 3. Counters.
+    NSTextField* countersTitle = SectionTitle(NS(macky::L("macky.devconsole.counters.title")));
+    _counters = [NSTextField labelWithString:@""];
+    _counters.font = mono;
+    _counters.maximumNumberOfLines = 0;
+    _counters.selectable = YES;
+    _counters.hidden = YES;
+    _countersEmpty = [MackyEmptyState emptyStateWithTitle:NS(macky::L("macky.devconsole.counters.empty_title"))
+                                                     body:NS(macky::L("macky.devconsole.counters.empty_body"))];
+    _countersEmpty.alignment = NSLayoutAttributeLeading;
+    _countersEmpty.titleLabel.alignment = NSTextAlignmentLeft;
+    _countersEmpty.titleLabel.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize weight:NSFontWeightSemibold];
+    _countersEmpty.bodyLabel.alignment = NSTextAlignmentLeft;
+    _countersEmpty.bodyLabel.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    NSStackView* countersBox = [NSStackView stackViewWithViews:@[countersTitle, _counters, _countersEmpty]];
+    countersBox.orientation = NSUserInterfaceLayoutOrientationVertical;
+    countersBox.alignment = NSLayoutAttributeLeading;
+    countersBox.spacing = 4;
+    countersBox.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // 4 and 5. Pending above the log, resizable.
+    NSSplitView* split = [[NSSplitView alloc] init];
+    split.vertical = NO;
+    split.dividerStyle = NSSplitViewDividerStyleThin;
+    split.translatesAutoresizingMaskIntoConstraints = NO;
+    [split addArrangedSubview:[self buildPendingPane:mono]];
+    [split addArrangedSubview:[self buildLogPane:mono]];
+    [split setHoldingPriority:NSLayoutPriorityDefaultLow + 1 forSubviewAtIndex:0];
 
     [content addSubview:_status];
-    [content addSubview:copy];
-    [content addSubview:_scroll];
+    [content addSubview:budgetRow];
+    [content addSubview:countersBox];
+    [content addSubview:split];
     const CGFloat m = 12;
     [NSLayoutConstraint activateConstraints:@[
         [_status.topAnchor constraintEqualToAnchor:content.topAnchor constant:m],
         [_status.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
         [_status.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-m],
-        [_scroll.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:m],
-        [_scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [_scroll.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-m],
-        [_scroll.bottomAnchor constraintEqualToAnchor:copy.topAnchor constant:-8],
-        [copy.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-m],
-        [copy.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-m],
+        [budgetRow.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:8],
+        [budgetRow.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
+        [countersBox.topAnchor constraintEqualToAnchor:budgetRow.bottomAnchor constant:12],
+        [countersBox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
+        [countersBox.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-m],
+        [split.topAnchor constraintEqualToAnchor:countersBox.bottomAnchor constant:12],
+        [split.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
+        [split.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-m],
+        [split.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-m],
     ]];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(windowClosed:)
-                                                 name:NSWindowWillCloseNotification object:_panel];
+    [self updateLogEmptyState:0];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(windowClosed:)
+                                                 name:NSWindowWillCloseNotification
+                                               object:_panel];
 }
 
 - (void)toggle:(id)sender {
@@ -320,7 +336,9 @@ static NSScrollView* MakeScroll(NSView* doc) {
     }
 }
 
-- (void)windowClosed:(NSNotification*)n { [self stopTimer]; }
+- (void)windowClosed:(NSNotification*)n {
+    [self stopTimer];
+}
 
 - (void)startTimer {
     if (_timer) return;
@@ -334,43 +352,71 @@ static NSScrollView* MakeScroll(NSView* doc) {
     _timer = nil;
 }
 
-- (void)tick:(NSTimer*)t { [self refresh]; }
+- (void)tick:(NSTimer*)t {
+    [self refresh];
+}
 
-- (BOOL)logLineShown:(NSString*)line {
-    const std::string text = _filter.stringValue.UTF8String ?: "";
-    return LineMatchesFilter(line.UTF8String ?: "", text, _mode.selectedSegment == 1);
+- (BOOL)filterActive {
+    return _filter.stringValue.length > 0 || _mode.selectedSegment == 1;
+}
+
+- (void)updateLogEmptyState:(NSUInteger)shown {
+    _logEmpty.hidden = shown > 0;
+    if (shown > 0) return;
+    const bool filtered = [self filterActive] && _lines.count > 0;
+    _logEmpty.titleLabel.stringValue =
+        NS(macky::L(filtered ? "macky.devconsole.log.no_match_title" : "macky.devconsole.log.empty_title"));
+    _logEmpty.bodyLabel.stringValue =
+        NS(macky::L(filtered ? "macky.devconsole.log.no_match_body" : "macky.devconsole.log.empty_body"));
 }
 
 // Rebuilds the visible log from the stored lines through the current filter.
 - (void)renderLogKeepingBottom:(BOOL)keepBottom {
+    const std::string text = _filter.stringValue.UTF8String ?: "";
+    const bool only = _mode.selectedSegment == 1;
     NSMutableArray<NSString*>* shown = [NSMutableArray array];
     for (NSString* l in _lines)
-        if ([self logLineShown:l]) [shown addObject:l];
+        if (LineMatchesFilter(l.UTF8String ?: "", text, only)) [shown addObject:l];
     _logView.string = [shown componentsJoinedByString:@"\n"];
     if (keepBottom) [_logView scrollRangeToVisible:NSMakeRange(_logView.string.length, 0)];
+    const BOOL active = [self filterActive];
+    _clearFilter.enabled = active;
+    _filterInfo.hidden = !active;
+    if (active)
+        _filterInfo.stringValue = NS(macky::L("macky.devconsole.log.filter_active",
+                                              {static_cast<unsigned long long>(shown.count),
+                                               static_cast<unsigned long long>(_lines.count)}));
+    [self updateLogEmptyState:shown.count];
 }
 
 - (void)refreshPending {
     if (!_hooks.log) return;
     const std::vector<macky::devconsole::PendingEntry> list = _hooks.log->Pending();
-    NSMutableString* text = [NSMutableString string];
-    for (const auto& e : list)
-        [text appendFormat:@"%6llu×  %@\n", (unsigned long long)e.count, [NSString stringWithUTF8String:e.text.c_str()] ?: @"?"];
-    if (![text isEqualToString:_pendingShown ?: @""]) {
-        _pendingShown = [text copy];
-        _pendingView.string = text;
-        _pendingTab.label = MackyNS(macky::L("macky.devconsole.tab.pending", {static_cast<long long>(list.size())}));
+    size_t width = 1;
+    for (const auto& e : list) width = std::max(width, std::to_string(e.count).size());
+    std::string text;
+    for (const auto& e : list) {
+        const std::string count = std::to_string(e.count);
+        text += std::string(width - count.size(), ' ') + count + "×  " + e.text + "\n";
+    }
+    NSString* ns = NS(text);
+    if (![ns isEqualToString:_pendingShown ?: @""]) {
+        _pendingShown = ns;
+        _pendingView.string = ns;
+        _pendingTitle.stringValue = NS(macky::L("macky.devconsole.pending.title", {static_cast<long long>(list.size())}));
     }
     _pendingEmpty.hidden = !list.empty();
+    _copyPending.enabled = !list.empty();
 }
 
 - (void)refresh {
     if (_hooks.poll) {
         const macky::devconsole::Snapshot snap = _hooks.poll();
-        _status.stringValue = [NSString stringWithUTF8String:FormatSnapshot(snap).c_str()];
+        _status.stringValue = NS(FormatSnapshot(snap));
         const std::string counters = FormatCounters(snap.counters);
         _counters.hidden = counters.empty();
-        if (!counters.empty()) _counters.stringValue = [NSString stringWithUTF8String:counters.c_str()];
+        _countersEmpty.hidden = !counters.empty();
+        if (!counters.empty()) _counters.stringValue = NS(counters);
     }
     if (!_hooks.log) return;
     [self refreshPending];
@@ -382,18 +428,27 @@ static NSScrollView* MakeScroll(NSView* doc) {
         NSString* s = [[NSString alloc] initWithBytes:l.data() length:l.size() encoding:NSUTF8StringEncoding];
         [_lines addObject:s ?: [[NSString alloc] initWithBytes:l.data() length:l.size() encoding:NSISOLatin1StringEncoding]];
     }
-    while (_lines.count > 1000) [_lines removeObjectAtIndex:0];
-    const NSRect vis = _scroll.contentView.documentVisibleRect;
+    if (_lines.count > kMaxShownLines) [_lines removeObjectsInRange:NSMakeRange(0, _lines.count - kMaxShownLines)];
+    const NSRect vis = _logScroll.contentView.documentVisibleRect;
     const bool atBottom = NSMaxY(vis) >= NSHeight(_logView.frame) - 24.0;
     [self renderLogKeepingBottom:atBottom];
 }
 
-- (void)filterChanged:(id)sender { [self renderLogKeepingBottom:YES]; }
+- (void)filterChanged:(id)sender {
+    [self renderLogKeepingBottom:YES];
+}
+
+- (void)clearFilter:(id)sender {
+    _filter.stringValue = @"";
+    _mode.selectedSegment = 0;
+    [self renderLogKeepingBottom:YES];
+}
 
 - (void)budgetChanged:(id)sender {
     const NSInteger i = _budget.indexOfSelectedItem;
     const double hz[] = {0, 30, 60, 90, 120};
     macky::devconsole::SetFrameBudgetMs(i > 0 && i < 5 ? 1000.0 / hz[i] : 0.0);
+    [self refresh];
 }
 
 - (void)copyLog:(id)sender {
@@ -406,10 +461,8 @@ static NSScrollView* MakeScroll(NSView* doc) {
     if (!_hooks.log) return;
     NSPasteboard* pb = NSPasteboard.generalPasteboard;
     [pb clearContents];
-    [pb setString:[NSString stringWithUTF8String:_hooks.log->PendingForCopy().c_str()] ?: @"" forType:NSPasteboardTypeString];
+    [pb setString:NS(_hooks.log->PendingForCopy()) forType:NSPasteboardTypeString];
 }
-
-- (NSString*)debugStatusText { return _status.stringValue; }
 
 @end
 

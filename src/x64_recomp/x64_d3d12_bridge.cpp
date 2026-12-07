@@ -14,6 +14,8 @@
 #include "macky/d3d12/d3d12_root_signature.hpp"
 #include "macky/d3d12/dxil_translator.hpp"
 #include "macky/dxgi/dxgi_device.hpp"
+#include "macky/dev_console.hpp"
+#include "macky/x64_recomp/x64_exceptions.hpp"
 
 #include <algorithm>
 #include <array>
@@ -344,6 +346,12 @@ private:
             last_pending_summary_ = now;
             PendingSummary(false);
         }
+        // Dev console (off: one relaxed load). Read here, on the guest thread, not from the UI timer.
+        if (devconsole::CountersEnabled() && now - last_counters_ >= std::chrono::seconds(1)) {
+            last_counters_ = now;
+            const X64ExceptionStats st = X64ExceptionCounters(ex_);
+            devconsole::PublishCounter("cpu.exceptions", static_cast<double>(st.delivered + st.raised));
+        }
     }
 
     // ---- objects ------------------------------------------------------------------------------
@@ -528,6 +536,7 @@ private:
     uint64_t pending_total_ = 0, pending_at_summary_ = 0;
     std::chrono::steady_clock::time_point last_flush_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_counters_{};
     std::unordered_map<uint64_t, std::unique_ptr<Obj>> objs_;
     std::map<std::string, uint64_t> pending_;
     std::array<uint64_t, static_cast<size_t>(Kind::Count_)> vtbl_{};

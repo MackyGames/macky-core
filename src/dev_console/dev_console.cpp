@@ -34,11 +34,11 @@ FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps, double budget_
     const uint64_t newest = stamps.back();
     const uint64_t span = static_cast<uint64_t>(window_s * 1e9);
     size_t first = stamps.size() - 1;
-    while (first > 0 && newest - stamps[first - 1] <= span) --first;
+    while (first > 0 && stamps[first - 1] <= newest && newest - stamps[first - 1] <= span) --first;
     std::vector<double> dt;
     dt.reserve(stamps.size() - first);
     for (size_t i = first + 1; i < stamps.size(); ++i) {
-        if (stamps[i] < stamps[i - 1]) continue;  // clock went backwards: skip, never invent a frame
+        if (stamps[i] <= stamps[i - 1]) continue;  // clock step or torn read: skip, never invent a frame
         dt.push_back(static_cast<double>(stamps[i] - stamps[i - 1]) / 1e6);
     }
     if (dt.empty()) return st;
@@ -46,7 +46,9 @@ FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps, double budget_
     for (double d : dt) {
         sum += d;
         st.max_ms = std::max(st.max_ms, d);
-        if (d > st.budget_ms + tolerance_ms) {
+        if (d > kFrozenFrameMs) {
+            ++st.frozen;
+        } else if (d > st.budget_ms + tolerance_ms) {
             const double hitch = d - st.budget_ms;
             ++st.late;
             st.total_hitch_ms += hitch;
@@ -55,6 +57,7 @@ FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps, double budget_
     }
     st.frames = dt.size();
     st.avg_ms = sum / static_cast<double>(dt.size());
+    st.hitch_ms_per_s = st.total_hitch_ms / (sum / 1000.0);  // sum > 0: intervals are positive
     std::sort(dt.begin(), dt.end());
     const size_t rank = static_cast<size_t>(std::ceil(0.99 * static_cast<double>(dt.size())));
     st.p99_ms = dt[std::max<size_t>(1, rank) - 1];
@@ -66,13 +69,16 @@ namespace detail {
 std::vector<uint64_t> RecentFrameStamps(const FrameMetrics& m) {
     const uint64_t n1 = m.frames.load(std::memory_order_acquire);
     const uint64_t count = std::min<uint64_t>(n1, kFrameRing);
+    const uint64_t first = n1 - count;
     std::vector<uint64_t> out;
     out.reserve(count);
-    for (uint64_t i = n1 - count; i < n1; ++i) out.push_back(m.stamps[i % kFrameRing].load(std::memory_order_relaxed));
-    // The writer kept going while we copied: it may be overwriting frame n2 + 1 - ring right now.
+    // Acquire: pairs with the release store of the stamp, so the count reread below is at least the
+    // frame whose stamp we may have caught (see RecordFrame).
+    for (uint64_t i = first; i < n1; ++i) out.push_back(m.stamps[i % kFrameRing].load(std::memory_order_acquire));
+    // Frames below valid_min may have been overwritten while we copied; frame n2 is being written now
+    // (its slot is the one of frame n2 - ring), so it is excluded too. Overwrites go in order: a prefix.
     const uint64_t n2 = m.frames.load(std::memory_order_acquire);
-    const uint64_t first = n1 - count;
-    const uint64_t valid_min = n2 >= kFrameRing ? n2 + 1 - kFrameRing : 0;
+    const uint64_t valid_min = n2 + 1 >= kFrameRing ? n2 + 1 - kFrameRing : 0;
     if (valid_min > first) {
         const uint64_t stale = std::min<uint64_t>(count, valid_min - first);
         out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(stale));
@@ -83,26 +89,20 @@ std::vector<uint64_t> RecentFrameStamps(const FrameMetrics& m) {
 // ---- Counters ----
 
 void CounterTable::Set(const char* name, double value) {
-    if (!name) return;
+    if (!name || !*name) return;
     size_t n = used_.load(std::memory_order_acquire);
-    for (size_t i = 0; i < n; ++i)  // same literal as last time: no string compare
-        if (slots_[i].src.load(std::memory_order_relaxed) == name) {
-            slots_[i].value.store(value, std::memory_order_relaxed);
-            return;
-        }
     for (size_t i = 0; i < n; ++i)
         if (std::strncmp(slots_[i].name, name, kMaxName - 1) == 0) {
-            slots_[i].src.store(name, std::memory_order_relaxed);
             slots_[i].value.store(value, std::memory_order_relaxed);
             return;
         }
     std::lock_guard<std::mutex> lock(claim_mu_);
-    n = used_.load(std::memory_order_acquire);
-    for (size_t i = 0; i < n; ++i)  // someone claimed it while we waited
+    for (size_t i = n, m = used_.load(std::memory_order_acquire); i < m; ++i)  // claimed while we waited
         if (std::strncmp(slots_[i].name, name, kMaxName - 1) == 0) {
             slots_[i].value.store(value, std::memory_order_relaxed);
             return;
         }
+    n = used_.load(std::memory_order_acquire);
     if (n >= kMaxCounters) {
         dropped_.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -110,7 +110,6 @@ void CounterTable::Set(const char* name, double value) {
     std::strncpy(slots_[n].name, name, kMaxName - 1);
     slots_[n].name[kMaxName - 1] = 0;
     slots_[n].value.store(value, std::memory_order_relaxed);
-    slots_[n].src.store(name, std::memory_order_relaxed);
     used_.store(n + 1, std::memory_order_release);  // publishes the immutable name
 }
 
@@ -151,40 +150,107 @@ std::string Tag(const std::string& line) {
 
 }  // namespace
 
+namespace {
+
+bool IsWordChar(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
+
+// "[tag] text" with the tag only when there is one.
+std::string Keyed(const std::string& tag, const std::string& text) {
+    const std::string t = NormalizePendingText(Trim(text));
+    return tag.empty() ? t : tag + " " + t;
+}
+
+}  // namespace
+
+std::string NormalizePendingText(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0;
+    while (i < in.size()) {
+        const bool boundary = i == 0 || !IsWordChar(in[i - 1]);
+        if (boundary && in[i] == '0' && i + 1 < in.size() && (in[i + 1] == 'x' || in[i + 1] == 'X')) {
+            size_t j = i + 2;
+            while (j < in.size() && std::isxdigit(static_cast<unsigned char>(in[j]))) ++j;
+            const bool alone = j == in.size() || !IsWordChar(in[j]);
+            if (alone && j - (i + 2) >= 5) {
+                out += "0x\xE2\x80\xA6";  // 0x…
+                i = j;
+                continue;
+            }
+            out.append(in, i, j - i);
+            i = j;
+            continue;
+        }
+        if (boundary && std::isdigit(static_cast<unsigned char>(in[i]))) {
+            size_t j = i;
+            while (j < in.size() && std::isdigit(static_cast<unsigned char>(in[j]))) ++j;
+            const bool alone = j == in.size() || !IsWordChar(in[j]);
+            if (alone && j - i >= 2) {
+                out += '#';
+                i = j;
+                continue;
+            }
+            out.append(in, i, j - i);
+            i = j;
+            continue;
+        }
+        out += in[i++];
+    }
+    return out;
+}
+
 bool ParsePendingLine(const std::string& line, std::string* key) {
     const std::string tag = Tag(line);
-    std::string text;
+    // "[x64 d3d12] pendientes: N calls to M pending entries (top: ...)": a summary of lines already
+    // counted one by one.
+    if (line.find("] pendientes") != std::string::npos) return false;
     auto done = [&](const std::string& t) {
+        if (t.empty()) return false;
         if (key) *key = t;
         return true;
     };
-    // "pendiente (una vez): X" / "pendiente: X" (also after a function name: "Foo(0x1): pendiente, ...").
+    // "[tag] pendiente (una vez): X" / "[tag] pendiente: X [-> 0xHRESULT]".
     for (const char* marker : {"pendiente (una vez):", "pendiente:"}) {
         const size_t at = line.find(marker);
-        if (at != std::string::npos) {
-            text = Trim(line.substr(at + std::strlen(marker)));
-            const size_t arrow = text.find(" -> 0x");  // address of the guest call site varies per call
-            if (arrow != std::string::npos) text = Trim(text.substr(0, arrow));
-            if (text.empty()) return false;
-            return done(tag.empty() ? text : tag + " " + text);
-        }
+        if (at == std::string::npos) continue;
+        std::string text = line.substr(at + std::strlen(marker));
+        const size_t arrow = text.find(" -> 0x");  // the HRESULT returned: not part of what is missing
+        if (arrow != std::string::npos) text.resize(arrow);
+        return done(Trim(text).empty() ? "" : Keyed(tag, text));
     }
+    // "[dinput8] Foo(0x1c): pendiente, ...": the function, without its arguments.
     const size_t mid = line.find(": pendiente,");
     if (mid != std::string::npos) {
         std::string head = Trim(line.substr(tag.size(), mid - tag.size()));
-        return done(tag.empty() ? head : tag + " " + head);
+        const size_t paren = head.find('(');
+        if (paren != std::string::npos) head.resize(paren);
+        return done(Trim(head).empty() ? "" : Keyed(tag, head));
     }
+    // "[registro] falta clave|valor X".
     const std::string kRegistro = "[registro] falta ";
-    if (line.compare(0, kRegistro.size(), kRegistro) == 0) return done(Trim(line));
-    const size_t ui = line.find("UnsupportedImport");
-    if (ui != std::string::npos) return done(Trim(line.substr(ui)));
+    if (line.compare(0, kRegistro.size(), kRegistro) == 0) return done(Keyed(tag, line.substr(tag.size())));
+    // x64: "stop UnsupportedImport: unsupported import KERNEL32.dll!Foo (...)" (any framing); x86:
+    // "Unsupported wrapped import: X".
     const std::string low = Lower(line);
+    const size_t imp = low.find("unsupported import ");
+    const size_t wrapped = low.find("unsupported wrapped import:");
+    if (line.find("UnsupportedImport") != std::string::npos || imp != std::string::npos || wrapped != std::string::npos) {
+        std::string what;
+        if (imp != std::string::npos) {
+            what = line.substr(imp + std::strlen("unsupported import "));
+        } else if (wrapped != std::string::npos) {
+            what = line.substr(wrapped + std::strlen("unsupported wrapped import:"));
+        }
+        what = Trim(what);
+        const size_t end = what.find_first_of(" \t(),;");
+        if (end != std::string::npos) what.resize(end);
+        return done(what.empty() ? Keyed(tag, line.substr(tag.size())) : "UnsupportedImport " + what);
+    }
     if (low.find("not implemented") != std::string::npos || low.find("no implementado") != std::string::npos) {
-        std::string t = Trim(line);
-        // The "syscall 0x.. (NtX) not implemented, at 0x..." form carries an address: cut it.
-        const size_t at = t.find(", at 0x");
-        if (at != std::string::npos) t = t.substr(0, at);
-        return done(t);
+        std::string t = line.substr(tag.size());
+        const size_t at = t.find(", at 0x");  // syscall ... not implemented, at 0x<rip>
+        if (at != std::string::npos) t.resize(at);
+        return done(Keyed(tag, t));
     }
     return false;
 }
@@ -431,33 +497,37 @@ size_t CodePoints(const std::string& s) {
 
 std::string FormatSnapshot(const Snapshot& s) {
     using locale::Arg;
-    const std::string state = StateLabel(s);
+    using ull = unsigned long long;
     std::vector<std::pair<std::string, std::string>> rows;
-    rows.emplace_back(L("macky.devconsole.label.state"), state);
-    rows.emplace_back(L("macky.devconsole.label.steps"),
-                      L("macky.devconsole.value.steps", {Arg::Fixed(s.steps_per_sec / 1e6, 2), Arg::Fixed(static_cast<double>(s.steps_total) / 1e6, 1)}));
-    rows.emplace_back(L("macky.devconsole.label.fps"),
-                      L("macky.devconsole.value.fps", {Arg::Fixed(s.fps, 1), static_cast<unsigned long long>(s.draws_last_frame),
-                                                       static_cast<unsigned long long>(s.frames_total)}));
-    rows.emplace_back(L("macky.devconsole.label.ram"),
-                      L("macky.devconsole.value.ram", {Arg::Fixed(static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0), 0)}));
-    if (s.guest_threads > 0) rows.emplace_back(L("macky.devconsole.label.threads"), std::to_string(s.guest_threads));
+    // Top: what a developer checks first (is it running, is it smooth); then throughput and where.
+    rows.emplace_back(L("macky.devconsole.label.state"), StateLabel(s));
     if (s.frame.frames > 0) {
         rows.emplace_back(L("macky.devconsole.label.frame_time"),
-                          L("macky.devconsole.value.frame_time", {Arg::Fixed(s.frame.avg_ms, 1), Arg::Fixed(s.frame.p99_ms, 1),
-                                                                  Arg::Fixed(s.frame.budget_ms, 1)}));
+                          L("macky.devconsole.value.frame_time",
+                            {Arg::Fixed(s.frame.avg_ms, 1), Arg::Fixed(s.frame.p99_ms, 1), Arg::Fixed(s.frame.max_ms, 1)}));
         rows.emplace_back(L("macky.devconsole.label.hitches"),
-                          L("macky.devconsole.value.hitches", {static_cast<unsigned long long>(s.frame.late),
-                                                               static_cast<unsigned long long>(s.frame.frames),
-                                                               Arg::Fixed(s.frame.worst_hitch_ms, 1)}));
+                          L("macky.devconsole.value.hitches",
+                            {static_cast<ull>(s.frame.late), static_cast<ull>(s.frame.frames), Arg::Fixed(s.frame.budget_ms, 1),
+                             Arg::Fixed(s.frame.worst_hitch_ms, 1), Arg::Fixed(s.frame.hitch_ms_per_s, 0)}));
+        if (s.frame.frozen > 0)
+            rows.emplace_back(L("macky.devconsole.label.frozen"),
+                              L("macky.devconsole.value.frozen", {static_cast<ull>(s.frame.frozen)}));
     } else {
-        rows.emplace_back(L("macky.devconsole.label.frame_time"), "-");
+        rows.emplace_back(L("macky.devconsole.label.frame_time"), L("macky.devconsole.value.no_frames"));
     }
+    rows.emplace_back(L("macky.devconsole.label.fps"),
+                      L("macky.devconsole.value.fps",
+                        {Arg::Fixed(s.fps, 1),
+                         s.draws_last_frame == kDrawsUnknown ? Arg("-") : Arg(static_cast<ull>(s.draws_last_frame)),
+                         static_cast<ull>(s.frames_total)}));
+    rows.emplace_back(L("macky.devconsole.label.steps"),
+                      L("macky.devconsole.value.steps", {Arg::Fixed(s.steps_per_sec / 1e6, 2), Arg::Fixed(static_cast<double>(s.steps_total) / 1e6, 1)}));
+    if (s.guest_threads > 0) rows.emplace_back(L("macky.devconsole.label.threads"), std::to_string(s.guest_threads));
     const bool x64 = s.arch == Arch::kX64;
     const char* pc_label = x64 ? "macky.devconsole.label.rip" : "macky.devconsole.label.eip";
     if (s.has_pc) {
         char pc[24];
-        std::snprintf(pc, sizeof(pc), x64 ? "%016llx" : "%08llx", static_cast<unsigned long long>(s.last_pc));
+        std::snprintf(pc, sizeof(pc), x64 ? "%016llx" : "%08llx", static_cast<ull>(s.last_pc));
         rows.emplace_back(L(pc_label), L("macky.devconsole.value.eip", {pc}));
     } else {
         rows.emplace_back(L(pc_label), "-");
@@ -465,6 +535,8 @@ std::string FormatSnapshot(const Snapshot& s) {
     rows.emplace_back(L("macky.devconsole.label.code"),
                       s.native_active ? L("macky.devconsole.value.native", {Arg::Fixed(s.native_calls_per_sec, 0)})
                                       : L("macky.devconsole.value.interpreter"));
+    rows.emplace_back(L("macky.devconsole.label.ram"),
+                      L("macky.devconsole.value.ram", {Arg::Fixed(static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0), 0)}));
     size_t width = 0;
     for (const auto& r : rows) width = std::max(width, CodePoints(r.first));
     std::string out;

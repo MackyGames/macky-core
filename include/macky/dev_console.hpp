@@ -42,16 +42,27 @@ struct ProbeSample {
     uint64_t native_calls = 0;  // calls into lifted ARM64 code so far (0 when there is no module)
 };
 
-// Frame pacing over a window (see ComputeFrameStats).
+// Frame pacing over a window (see ComputeFrameStats). Terms as in Apple's "Understanding hitches"
+// and Android vitals (KB mobile/performance#frame-budgets-hitches-and-slow-frames):
+//  * budget: the display's refresh interval; overrunning it even by 1 ms loses the whole frame;
+//  * late frame: time > budget + jitter tolerance; its hitch = time - budget;
+//  * frozen frame: time > 700 ms (loading, shader compile, a hang). Counted apart and left out of
+//    `late` and the hitch sums, so one loading screen does not drown the pacing numbers; it still
+//    counts in avg / p99 / max, which describe every frame.
+constexpr double kFrozenFrameMs = 700.0;
+constexpr double kFrameJitterMs = 0.5;  // vsync / timer jitter: below 1 ms, the smallest real miss
+
 struct FrameStats {
     size_t frames = 0;           // intervals measured (presented frames minus one)
     double avg_ms = 0.0;
-    double p99_ms = 0.0;         // 99th percentile of the frame time (the worst 1 %)
+    double p99_ms = 0.0;         // 99th percentile of the frame time (nearest rank)
     double max_ms = 0.0;
     double budget_ms = 0.0;      // what "on time" means
-    size_t late = 0;             // frames whose time exceeded budget + tolerance
-    double worst_hitch_ms = 0.0; // largest (frame time - budget) among the late ones
-    double total_hitch_ms = 0.0; // sum of (frame time - budget) over the late ones
+    size_t late = 0;             // budget + tolerance < time <= kFrozenFrameMs
+    size_t frozen = 0;           // time > kFrozenFrameMs
+    double worst_hitch_ms = 0.0; // largest (time - budget) among the late ones
+    double total_hitch_ms = 0.0; // sum of (time - budget) over the late ones
+    double hitch_ms_per_s = 0.0; // total_hitch_ms / measured seconds (Apple's hitch rate: <= 10 good)
 };
 
 // Counter published by a bridge (PublishCounter).
@@ -94,19 +105,29 @@ struct Sample {
 };
 
 // Frame time statistics from present timestamps (ascending, ns). Only the last `window_s` seconds
-// before the newest stamp count. A frame is late when its time exceeds budget_ms + tolerance_ms
-// (vsync jitter is not a hitch); its hitch duration is time - budget_ms. p99 is nearest-rank.
-// budget_ms <= 0 means 60 Hz.
+// before the newest stamp count. budget_ms <= 0 means 60 Hz. A non-increasing pair (a clock step or
+// a torn read) is skipped, never turned into a frame.
 FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps_ns, double budget_ms, double window_s = 2.0,
-                             double tolerance_ms = 0.5);
+                             double tolerance_ms = kFrameJitterMs);
 
 // ---- Functions the emulation does not implement yet, found in the log ----
-// Recognised lines (any bridge; the tag in brackets is kept because it says who is missing what):
-//   "[d3d12] pendiente (una vez): X", "[x64 d3d12] pendiente: X -> 0x...", "[x64 user32] pendiente: X",
-//   "[dinput8] Foo(0x1): pendiente, ...", "[registro] falta clave X", any line with "UnsupportedImport",
-//   "not implemented" / "no implementado".
-// Returns true and the normalised text (one entry per distinct text) when the line is one of them.
+// The forms the sources print today (grep of src/, 2026-12):
+//   "[d3d12] pendiente (una vez): X"                 d3d12_device.cpp
+//   "[x64 d3d12] pendiente: X -> 0x80004001"         x64_d3d12_bridge.cpp (HRESULT cut)
+//   "[x64 user32] pendiente: X"                      x64_shims_user32_windows.cpp
+//   "[dxil] pendiente: vertex shader (123 bytes) sin traducir: why"   dxil_translator.cpp
+//   "[dinput8] Foo(0x1c): pendiente, ..."            x86_dinput8.cpp (key = the function name)
+//   "[registro] falta clave|valor X"                 win32_registry.cpp
+//   "... UnsupportedImport ... unsupported import DLL!Func" (X64StopReasonName + result.error;
+//      key = "UnsupportedImport DLL!Func"), "Unsupported wrapped import: X" (x86)
+//   "... not implemented" / "no implementado"       d3d12_device.cpp, x64 syscalls, dinput8
+// The tag in brackets is kept (it says who is missing what) and the variable parts are normalised
+// (NormalizePendingText), so the same gap reported at another address counts once. Returns true and
+// the key when the line is one of them.
 bool ParsePendingLine(const std::string& line, std::string* key);
+// Addresses (hex of 5+ digits) become "0x…", decimal numbers of 2+ digits that stand alone become
+// "#". Short hex (codes like 0x30, a single digit) are kept: they tell gaps apart.
+std::string NormalizePendingText(const std::string& text);
 // True for pending lines and for lines that look like errors (error, fail, fatal, exception...).
 bool IsPendingOrError(const std::string& line);
 // Log view filter: case-insensitive substring `text` (empty = everything) and, when
@@ -249,19 +270,27 @@ inline uint64_t NowNs() {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
-// One writer (the presenting thread). The stamp is stored before the count is published, so a
-// reader that sees count n also sees the stamps of frames < n.
+// One writer (the presenting thread); readers never block it.
+//  * frames.store(n + 1, release) after the stamp: a reader that sees count n sees stamps < n.
+//  * stamp store is release too: frames == n (the previous call) happens-before stamp n, so a reader
+//    that loads (acquire) the new stamp of slot n % ring and then reloads the count sees >= n, and
+//    RecentFrameStamps drops that slot as overwritten. Without it a lap-mixed slot could pass as
+//    valid and yield a negative or ~4 s interval. On ARM64 both are a plain STLR, no barrier.
 inline void RecordFrame(FrameMetrics& m, uint64_t draws_in_frame, uint64_t now_ns) {
     const uint64_t n = m.frames.load(std::memory_order_relaxed);
-    m.stamps[n % kFrameRing].store(now_ns, std::memory_order_relaxed);
+    m.stamps[n % kFrameRing].store(now_ns, std::memory_order_release);
     m.last_draws.store(draws_in_frame, std::memory_order_relaxed);
     m.frames.store(n + 1, std::memory_order_release);
 }
-// Most recent stamps still valid, ascending (reader side; allocates, UI thread only).
+// Most recent stamps that are certainly from the current lap, ascending (reader side; allocates,
+// UI thread only). Copies the slots, rereads the count and drops every slot the writer may have
+// reused meanwhile, including the one it is writing now.
 std::vector<uint64_t> RecentFrameStamps(const FrameMetrics& m);
 
-// Named counters: a small fixed table, no locks on update of a known name. A new name takes a
-// slot under a mutex (first publish only). 64 names of up to 47 bytes; the rest are dropped.
+// Named counters: a small fixed table, no locks on update of a known name (a strcmp scan of at most
+// 64 short names: counters are published at low frequency, never per draw). A new name takes a slot
+// under a mutex (first publish only). 64 names of up to 47 bytes; longer names are cut, extra names
+// are dropped and counted.
 class CounterTable {
 public:
     static constexpr size_t kMaxCounters = 64;
@@ -272,8 +301,7 @@ public:
 
 private:
     struct Slot {
-        char name[kMaxName]{};
-        std::atomic<const char*> src{nullptr};  // pointer last used for this name: literals hit without strcmp
+        char name[kMaxName]{};  // immutable once `used_` covers the slot
         std::atomic<double> value{0.0};
     };
     Slot slots_[kMaxCounters];
@@ -286,7 +314,9 @@ extern std::atomic<CounterTable*> g_counters;  // null while the console is off
 
 // Called by the graphics bridge once per presented frame, from the presenting thread (one thread).
 // Off: one relaxed load and a branch. On: the same plus a clock read and three atomic stores.
-inline void PublishFrame(uint64_t draws_in_frame) {
+// Callers today: x86_d3d9_bridge (EndScene/Present) and DxgiSwapChain::Present (D3D12/DXGI).
+constexpr uint64_t kDrawsUnknown = ~0ull;  // the presenter does not count draws (shown as "-")
+inline void PublishFrame(uint64_t draws_in_frame = kDrawsUnknown) {
     detail::FrameMetrics* m = detail::g_frame_metrics.load(std::memory_order_relaxed);
     if (m) detail::RecordFrame(*m, draws_in_frame, detail::NowNs());
 }
@@ -295,19 +325,21 @@ inline void PublishFrame(uint64_t draws_in_frame) {
 // before the last dot. Callable from any thread. Off: one relaxed load and a branch (no allocation,
 // no write). `name` is copied on first use, so it need not outlive the call.
 //
-// Names the bridges are expected to use (all optional; units in the name or here):
-//   frame.present            presents issued by the presenter (cumulative count)
-//   gpu.mem.used_mib         GPU memory in use by the guest (MiB)
-//   gpu.mem.budget_mib       budget the OS grants (MiB)
-//   gpu.mem.dedicated_mib    dedicated video memory the emulated adapter reports (MiB)
-//   shader.cache.hits        shader cache hits (cumulative)
-//   shader.cache.misses      shader cache misses (cumulative)
-//   shader.translate.inflight shader translations running now
-//   cpu.exceptions           guest exceptions (traps) delivered per second
+// Published today (all at most once per second, from the presenting thread; units in the name):
+//   gpu.mem.used_mib            MTLDevice.currentAllocatedSize          DxgiSwapChain::Present
+//   gpu.mem.budget_mib          QueryVideoMemoryInfo's LOCAL Budget     DxgiSwapChain::Present
+//   gpu.mem.dedicated_mib       DedicatedVideoMemory DXGI reports       DxgiSwapChain::Present
+//   pipeline.cache.hits         pipelines created from the MTL4Archive  DxgiSwapChain::Present
+//   pipeline.cache.misses       pipelines compiled from scratch         DxgiSwapChain::Present
+//   pipeline.compile.inflight   guarded Metal compiles running now      DxgiSwapChain::Present
+//   cpu.exceptions              guest exceptions delivered + raised     x64_d3d12_bridge OnPresent
 inline void PublishCounter(const char* name, double value) {
     detail::CounterTable* t = detail::g_counters.load(std::memory_order_relaxed);
     if (t) t->Set(name, value);
 }
+
+// True while the console is on: lets a bridge skip gathering a counter's value (one relaxed load).
+inline bool CountersEnabled() { return detail::g_counters.load(std::memory_order_relaxed) != nullptr; }
 
 // Frame budget used for hitches, in ms; 0 = the display's refresh interval (60 Hz when unknown).
 // Thread safe; takes effect on the next refresh. Off: just stores a number.

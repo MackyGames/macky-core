@@ -1401,6 +1401,7 @@ size_t GpuCompiler::ArchiveHitCount() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->archive_hits;
 }
+int GpuCompiler::CompilesInFlight() const { return impl_->inflight->load(std::memory_order_relaxed); }
 
 // ================================================================================================
 // GpuCommandList

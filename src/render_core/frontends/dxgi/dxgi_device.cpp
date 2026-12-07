@@ -1,5 +1,6 @@
 #include "macky/dxgi/dxgi_device.hpp"
 
+#include "macky/dev_console.hpp"
 #include "macky/gpu/gpu_presenter.hpp"
 
 #include <algorithm>
@@ -451,6 +452,33 @@ HRESULT DxgiSwapChain::GetDesc1(DXGI_SWAP_CHAIN_DESC1* out) const {
     return S_OK;
 }
 
+namespace {
+
+// Dev console counters, at most once per second from the presenting thread (never per draw). Same
+// numbers DXGI gives the game: DedicatedVideoMemory and QueryVideoMemoryInfo's LOCAL Budget/Usage.
+void PublishGpuCounters(gpu::GpuDevice& device) {
+    if (!devconsole::CountersEnabled()) return;
+    static std::chrono::steady_clock::time_point last;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(1)) return;
+    last = now;
+    const uint64_t ws = device.RecommendedWorkingSet();
+    const uint64_t physical = std::max(PhysicalMemory(), ws);
+    const uint64_t dedicated = SplitAdapterMemory(ws, physical).dedicated_video;
+    const uint64_t used = MetalCurrentAllocatedSize();
+    devconsole::PublishCounter("gpu.mem.used_mib", static_cast<double>(used / kMiB));
+    devconsole::PublishCounter("gpu.mem.dedicated_mib", static_cast<double>(dedicated / kMiB));
+    const uint64_t budget = LocalVideoMemoryBudget(physical, ws, dedicated, used, ProcessPhysFootprint());
+    devconsole::PublishCounter("gpu.mem.budget_mib", static_cast<double>(budget / kMiB));
+    gpu::GpuCompiler& c = device.Compiler();
+    const size_t built = c.PrecompiledCount(), hits = c.ArchiveHitCount();
+    devconsole::PublishCounter("pipeline.cache.hits", static_cast<double>(hits));
+    devconsole::PublishCounter("pipeline.cache.misses", static_cast<double>(built > hits ? built - hits : 0));
+    devconsole::PublishCounter("pipeline.compile.inflight", static_cast<double>(c.CompilesInFlight()));
+}
+
+}  // namespace
+
 HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuCommandList* list) {
     if (sync_interval > 4) return DXGI_ERROR_INVALID_CALL;
     if ((flags & DXGI_PRESENT_ALLOW_TEARING) &&
@@ -473,6 +501,8 @@ HRESULT DxgiSwapChain::Present(uint32_t sync_interval, uint32_t flags, gpu::GpuC
     // Flip model: the next back buffer is current even when the frame was dropped.
     index_ = (index_ + 1) % desc_.BufferCount;
     ++present_count_;
+    devconsole::PublishFrame();   // no per-frame draw count at this level
+    PublishGpuCounters(device_);
     device_.BeginFrame();
     return S_OK;
 }
