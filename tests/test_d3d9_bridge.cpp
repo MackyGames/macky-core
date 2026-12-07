@@ -2083,6 +2083,18 @@ void TestBackendDeferredClear(macky::MetalBackend& gpu) {
             assert(px[y * W + x] == want);
         }
     }
+    // A colour-only read of a pending clear is answered without the GPU: the same bytes the GPU
+    // gives once a pass applied the clear (odd channels, alpha 1).
+    gpu.ClearRenderTarget(rt, 1, 0x017F80FEu, 1.0f, nullptr, 0, 0u, 0);
+    std::vector<uint32_t> pending(W * H);
+    ok = gpu.ReadRenderTarget(rt, pending.data(), nullptr);
+    assert(ok);
+    const BVtx off[3] = {{-8, -8, 0.5f, 1, 0xFFFF0000u}, {-4, -8, 0.5f, 1, 0xFFFF0000u}, {-8, -4, 0.5f, 1, 0xFFFF0000u}};
+    g.streams[0].data = off; // outside the target: the pass applies the clear and draws nothing
+    ok = gpu.Draw(g);
+    assert(ok);
+    ok = gpu.ReadRenderTarget(rt, px.data(), nullptr);
+    assert(ok && px == pending && px[0] == 0x017F80FEu);
     gpu.DestroyRenderTarget(rt);
     std::cout << "[test_d3d9_bridge] deferred_clear: Clear -> Draw as loadAction (background + triangle exact), Clear -> ReadRenderTarget on Metal OK.\n";
 }

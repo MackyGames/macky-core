@@ -492,7 +492,9 @@ struct Bridge {
     struct GpuBuf { uint64_t handle = 0, gen = 0; size_t size = 0; };
     // cpu_depth: the reference rasterizer wrote the mirror's depth since the last upload (only
     // then SyncToGpu uploads it: a shared depth-stencil must not be reset by another target).
-    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0, samples = 1; bool gpu_newer = false, cpu_newer = false, cpu_depth = false; };
+    // depth_behind: the CPU mirror's colour was read back without its depth (SyncToCpu with
+    // need_depth false), so the mirror's depth is older than the GPU's.
+    struct GpuTarget { uint64_t handle = 0; uint32_t w = 0, h = 0, samples = 1; bool gpu_newer = false, cpu_newer = false, cpu_depth = false, depth_behind = false; };
     struct GpuDepth { uint64_t handle = 0; uint32_t w = 0, h = 0, samples = 1; }; // depth-stencil surface (D32F_S8)
     // handle 0: not translatable. cube / volume: samplers declared dcl_cube / dcl_volume.
     struct GpuShader { uint64_t handle = 0; uint32_t sampler_mask = 0, cube_mask = 0, volume_mask = 0; std::string fail_cause; };
@@ -1872,7 +1874,7 @@ void BuildStateBlockVtable(const std::shared_ptr<Bridge>& b) {
 }
 
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
-void SyncToCpu(Bridge& b, uint32_t surface);
+void SyncToCpu(Bridge& b, uint32_t surface, bool need_depth = true);
 Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface);
 
 // Dev console counters, at most once per second from the presenting thread (never per draw); off
@@ -2551,14 +2553,15 @@ SubRef SurfaceSub(Bridge& b, uint32_t surface) {
 }
 
 softraster::Target& TargetFor(Bridge& b, uint32_t surface);
-void SyncToCpu(Bridge& b, uint32_t surface);
+void SyncToCpu(Bridge& b, uint32_t surface, bool need_depth);
 void MarkCpuWrite(Bridge& b, uint32_t surface);
 
 // Host bytes of a subresource, brought up to date with a pending lock and with the software
 // render target (when the surface was rendered to by the capture rasterizer or the GPU).
 // `write` false: the caller only reads (the GPU copy and the dirty region stay as they are).
+// Only the colour comes back: these bytes are the surface's, the depth is not part of them.
 std::vector<uint8_t>& SubHost(Bridge& b, const SubRef& s, bool write) {
-    if (s.surface) SyncToCpu(b, s.surface);
+    if (s.surface) SyncToCpu(b, s.surface, false);
     ResolveReadback(b, *s.owner, s.sub);
     Res& r = *s.owner;
     if (write) ++r.gen; // callers write through the returned reference
@@ -2848,15 +2851,32 @@ Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface) {
 }
 
 // CPU mirror (and the texture level it belongs to) brought up to date with the GPU.
-void SyncToCpu(Bridge& b, uint32_t surface) {
+// need_depth false (LockRect and the CPU copies read only the colour): the depth stays behind
+// (depth_behind) until a caller that needs it, the reference rasterizer, asks. Without the depth
+// a colour the GPU only cleared comes back with no wait (MetalBackend::ReadRenderTarget): the
+// GPU flush of Sims 2 (0x6a50c0: Clear of a 16x16 target then LockRect) waited for the whole
+// frame on every call (sample of the pet creator: ~340 of 2022 samples in WaitSerial).
+void SyncToCpu(Bridge& b, uint32_t surface, bool need_depth) {
     auto it = b.gpu_targets.find(surface);
-    if (!b.gpu || it == b.gpu_targets.end() || !it->second.gpu_newer) return;
+    if (!b.gpu || it == b.gpu_targets.end()) return;
+    Bridge::GpuTarget& g = it->second;
+    if (!g.gpu_newer && !(need_depth && g.depth_behind)) return;
     softraster::Target& t = TargetFor(b, surface);
-    if (t.color.size() != static_cast<size_t>(it->second.w) * it->second.h) return;
-    const bool depth = t.depth.size() == t.color.size();
-    if (!b.gpu->ReadRenderTarget(it->second.handle, t.color.data(), depth ? t.depth.data() : nullptr, GpuDepthFor(b, b.dev.depth_stencil)))
+    if (t.color.size() != static_cast<size_t>(g.w) * g.h) return;
+    const bool has_depth = t.depth.size() == t.color.size();
+    const bool depth = need_depth && has_depth;
+    const uint64_t ds = GpuDepthFor(b, b.dev.depth_stencil);
+    if (!g.gpu_newer) {
+        // The colour is current (or newer) on the CPU: only the depth comes back.
+        std::vector<uint32_t> color(t.color.size());
+        if (has_depth && !b.gpu->ReadRenderTarget(g.handle, color.data(), t.depth.data(), ds)) return;
+        g.depth_behind = false;
         return;
-    it->second.gpu_newer = false;
+    }
+    if (!b.gpu->ReadRenderTarget(g.handle, t.color.data(), depth ? t.depth.data() : nullptr, ds))
+        return;
+    g.gpu_newer = false;
+    g.depth_behind = has_depth && !depth;
     WriteBackTarget(b, surface, t);
 }
 
@@ -2864,7 +2884,7 @@ void MarkCpuWrite(Bridge& b, uint32_t surface) {
     auto it = b.gpu_targets.find(surface);
     if (it == b.gpu_targets.end()) return;
     it->second.cpu_newer = true;
-    it->second.cpu_depth = true;
+    it->second.cpu_depth = !it->second.depth_behind; // a depth left behind is not newer than the GPU's
     it->second.gpu_newer = false;
 }
 
@@ -4651,8 +4671,10 @@ void DeviceClear(Bridge& b, const uint32_t* a) {
         const bool whole = r && rects.size() == 4 && rects[0] <= 0 && rects[1] <= 0 &&
                            rects[2] >= static_cast<int32_t>(r->width) && rects[3] >= static_cast<int32_t>(r->height);
         Bridge::GpuTarget* g = GpuTargetFor(b, rt);
-        // A whole-target clear of colour and depth replaces everything: no need to upload the CPU side first.
-        if (g && whole && (a[3] & 3u) == 3u) g->cpu_newer = g->cpu_depth = false;
+        // A whole-target clear of colour and depth replaces everything: no need to upload the CPU side
+        // first. Colour alone too, when the CPU holds no newer depth (a LockRect / UnlockRect only
+        // touches the colour: 0x6a50c0 clears its 16x16 target after every lock).
+        if (g && whole && (a[3] & 1u) && ((a[3] & 2u) || !g->cpu_depth)) g->cpu_newer = g->cpu_depth = false;
         g = SyncToGpu(b, rt);
         const uint64_t ds = GpuDepthFor(b, b.dev.depth_stencil);
         if (g && (ds || !b.dev.depth_stencil)) {

@@ -70,6 +70,7 @@ struct GpuRenderTarget {
     // Pending load-action clear (applied when the next pass on this target begins).
     bool clear_color = true;
     MTLClearColor clear_rgba = MTLClearColorMake(0, 0, 0, 1);
+    uint32_t clear_argb = 0xFF000000u; // the D3DCOLOR of clear_rgba (what a BGRA8 target reads back)
 };
 
 // A D3D9 shader translated to MSL (one per unique bytecode). Vertex shaders compile one
@@ -3562,7 +3563,7 @@ void MetalBackend::ClearRenderTarget(uint64_t handle, uint32_t flags, uint32_t a
         if (full && (ds_fits || !(flags & 6u))) {
             // Whole target: a load-action clear on the next pass (no draw, no extra bandwidth).
             if (impl_->PassUses(handle) || impl_->off_ds == dsh) impl_->EndOffscreenEncoder();
-            if (flags & 1u) { rt.clear_color = true; rt.clear_rgba = MTLClearColorMake(c.r, c.g, c.b, c.a); }
+            if (flags & 1u) { rt.clear_color = true; rt.clear_rgba = MTLClearColorMake(c.r, c.g, c.b, c.a); rt.clear_argb = argb; }
             if (flags & 2u) { ds.clear_depth = true; ds.clear_z = zc; }
             if (flags & 4u) { ds.clear_stencil = true; ds.clear_s = sc; }
             return;
@@ -5000,6 +5001,14 @@ bool MetalBackend::ReadRenderTarget(uint64_t handle, uint32_t* argb, float* dept
     if (it == impl_->targets.end()) return false;
     @autoreleasepool {
         Impl& m = *impl_;
+        // Colour only and the target holds nothing but a pending whole-target clear (no pass since):
+        // every pixel is the clear colour. A BGRA8 target stores it exactly (x/255 back to unorm8),
+        // so the bytes are the ones a GPU copy would give, without a commit and a wait for every
+        // command buffer before it (a GPU flush: Sims 2 0x6a50c0 clears and locks a 16x16 target).
+        if (!depth && it->second.clear_color && it->second.format == GpuTextureFormat::BGRA8) {
+            std::fill(argb, argb + size_t{it->second.width} * it->second.height, it->second.clear_argb);
+            return true;
+        }
         const uint64_t dsh = m.PassDepthStencil(it->second, depth_stencil);
         // No usable depth-stencil (smaller than the target) or a multisampled one: colour only.
         if (!dsh || m.depth_stencils[dsh].samples > 1) depth = nullptr;
