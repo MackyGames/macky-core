@@ -93,6 +93,16 @@ public:
     std::vector<std::string> MissingReads() const;
 
     /**
+     * Declares a key or value that a clean Windows also lacks (same format as MissingReads:
+     * "HKLM\SOFTWARE\Foo" or "HKLM\SOFTWARE\Foo [Bar]", case-insensitive). A read of it still
+     * fails as on Windows, but is logged as "[registro] ausente como en Windows: ..." and is not
+     * listed by MissingReads() nor as pending in the dev console. For a game's own probes of
+     * editions or keys that do not exist on a real install (document why in the game). Survives
+     * Clear(). Windows-wide ones (D3DXDoNotMute) are built in.
+     */
+    void ExpectAbsent(const std::string& entry);
+
+    /**
      * Persists the guest's HKCU between sessions (user options the game keeps in
      * HKCU\\Software\\<Publisher>\\<Game>). Loads the HKCU entries from posix_path (a missing
      * file is not an error beyond the false return) and from then on rewrites that file

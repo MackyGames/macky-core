@@ -85,6 +85,14 @@ struct RegistryStore {
     uintptr_t next_handle_id = 0x1002;
     std::set<std::string> missing_seen;
     std::vector<std::string> missing;
+    // Entries a clean Windows also lacks (lower-case, MissingReads format). A read of one is logged
+    // once as "[registro] ausente como en Windows: ..." and kept out of MissingReads(), so the dev
+    // console's pending list shows only what the emulation really lacks. Survives Clear().
+    std::set<std::string> expected_absent = {
+        // D3DX9 debug switch (d3dx9_*.dll reads it to unmute its debug output); absent on a clean
+        // Windows install, where the default (muted) applies.
+        "hklm\\software\\microsoft\\direct3d [d3dxdonotmute]",
+    };
     std::string hkcu_path;   // EnableHkcuPersistence; empty = no persistence
     bool hkcu_dirty = false;
 
@@ -135,7 +143,12 @@ struct RegistryStore {
     }
 
     void LogMissing(const std::string& what, const std::string& entry) {
-        if (!missing_seen.insert(ToLowerAscii(entry)).second) return;
+        const std::string low = ToLowerAscii(entry);
+        if (!missing_seen.insert(low).second) return;
+        if (expected_absent.count(low)) {
+            std::fprintf(stderr, "[registro] ausente como en Windows: %s %s\n", what.c_str(), entry.c_str());
+            return;
+        }
         missing.push_back(entry);
         std::fprintf(stderr, "[registro] falta %s %s\n", what.c_str(), entry.c_str());
     }
@@ -596,6 +609,12 @@ void Win32Registry::Clear() {
     store.missing.clear();
     store.missing_seen.clear();
     store.EnsureRootKeys();
+}
+
+void Win32Registry::ExpectAbsent(const std::string& entry) {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.expected_absent.insert(ToLowerAscii(entry));
 }
 
 std::vector<std::string> Win32Registry::MissingReads() const {

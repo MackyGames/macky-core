@@ -310,6 +310,8 @@ void TestPending() {
     // "[registro] falta" (win32_registry.cpp)
     CHECK(ParsePendingLine("[registro] falta clave HKLM\\SOFTWARE\\Microsoft\\DirectX", &k) &&
           k == "[registro] falta clave HKLM\\SOFTWARE\\Microsoft\\DirectX");
+    // Absences a clean Windows also has (Win32Registry::ExpectAbsent) are not pending.
+    CHECK(!ParsePendingLine("[registro] ausente como en Windows: valor HKLM\\SOFTWARE\\Microsoft\\Direct3D [D3DXDoNotMute]", &k));
     // UnsupportedImport (x64: X64StopReasonName + result.error), any framing; x86 wrapped imports.
     CHECK(ParsePendingLine("stop UnsupportedImport: unsupported import KERNEL32.dll!GetNumaNodeProcessorMaskEx (KERNEL32.dll!GetNumaNodeProcessorMaskEx)", &k) &&
           k == "UnsupportedImport KERNEL32.dll!GetNumaNodeProcessorMaskEx");

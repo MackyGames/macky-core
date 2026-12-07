@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -211,11 +212,37 @@ void TestHkcuPersistsAcrossSessions() {
     fs::remove_all(dir);
 }
 
+// A clean Windows lacks these too: the read still fails, but it is not a "missing" entry.
+void TestRegistryExpectedAbsent() {
+    macky::Win32Registry& reg = macky::Win32Registry::Instance();
+    reg.Clear();
+    reg.ExpectAbsent("HKLM\\SOFTWARE\\EA GAMES\\The Sims 2 SE");
+    macky::HKEY h = nullptr;
+    assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\EA GAMES\\The Sims 2 SE", 0, macky::KEY_READ, &h) !=
+           macky::ERROR_SUCCESS);
+    // Built in: D3DXDoNotMute under the Direct3D key.
+    macky::DWORD disp = 0;
+    assert(macky::RegCreateKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Direct3D", 0, nullptr,
+                                  macky::REG_OPTION_NON_VOLATILE, macky::KEY_ALL_ACCESS, nullptr, &h, &disp) ==
+           macky::ERROR_SUCCESS);
+    macky::DWORD v = 0, type = 0, size = sizeof(v);
+    assert(macky::RegQueryValueExA(h, "D3DXDoNotMute", nullptr, &type, reinterpret_cast<macky::LPBYTE>(&v), &size) !=
+           macky::ERROR_SUCCESS);
+    // A real gap is still reported.
+    assert(macky::RegQueryValueExA(h, "SomethingElse", nullptr, &type, reinterpret_cast<macky::LPBYTE>(&v), &size) !=
+           macky::ERROR_SUCCESS);
+    macky::RegCloseKey(h);
+    const std::vector<std::string> missing = reg.MissingReads();
+    assert(missing.size() == 1 && missing[0] == "HKLM\\SOFTWARE\\Microsoft\\Direct3D [SomethingElse]");
+    reg.Clear();
+}
+
 int main() {
     TestGlobalMemoryStatusCap();
     TestRegistryCreateSetOpenQueryClose();
     TestRegistryPersistence();
     TestHkcuPersistsAcrossSessions();
+    TestRegistryExpectedAbsent();
 
     std::cout << "[test_win32_system] All tests passed.\n";
     return 0;
