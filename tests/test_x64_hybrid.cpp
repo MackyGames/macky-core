@@ -6,6 +6,7 @@
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
@@ -17,6 +18,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
@@ -2358,8 +2362,8 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
     // Measured: the budget counts every guest thread (the two workers of 0x1425d19f0 run 363 steps before this point,
-    // until they block on their events). Budgets 13236100..13236300 stop in the 0x14389e000 window with both origins.
-    X64RunResult r = ex.RunFromEntry(13236200);
+    // until they block on their events). With the ws2_32 / iphlpapi export entries (+~330 steps) budgets 13236400..13236700 stop in the 0x14389e000 window with both origins.
+    X64RunResult r = ex.RunFromEntry(13236500);
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -3872,8 +3876,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below; the anti-tamper threads (0x1437afe08, 0x1437abd74) start
         // encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.delivered == 92 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 92);
-        assert(exc.nt_continue == 92 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        assert(exc.delivered == 96 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 96);
+        assert(exc.nt_continue == 96 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1}, {0x1437a0538ull, 1},
@@ -3881,8 +3885,8 @@ void TestAomRetoldPrologue() {
             {0x1437a0534ull, 1}, {0x14377965bull, 1}, {0x14377093cull, 1}, {0x1437735ebull, 1}, {0x14370ca40ull, 1}, {0x14370ca74ull, 1},
             {0x14370ca7bull, 1}, {0x14370ca8cull, 1}, {0x14370cb9eull, 1}, {0x143708d50ull, 1}, {0x143708de4ull, 1}, {0x143709304ull, 1},
             {0x1437cd360ull, 1}, {0x1437cd561ull, 1}, {0x1437ce864ull, 1}, {0x1437ce8a0ull, 1}, {0x1437ceb0cull, 1}, {0x1437ce89dull, 1},
-            {0x1437cd564ull, 1}};
-        assert(trace.size() == 72);
+            {0x1437cd564ull, 1}, {0x1437cd60aull, 1}, {0x1437cd720ull, 1}, {0x1437cd944ull, 1}, {0x1437ce0ecull, 1}};
+        assert(trace.size() == 76);
         for (const auto& t : trace)
             assert(t.handler == "Wow64PrepareForException 0x143896b99" && t.outcome.rfind("NtContinue -> ", 0) == 0);
         for (const auto& [rip, count] : traps) { // the main thread's traps, interleaved with the threads' own
@@ -3902,21 +3906,28 @@ void TestAomRetoldPrologue() {
         // (x64_shims_locale.cpp: _create_locale("C") from initializer 0x140107ee0, then _configthreadlocale, setlocale,
         // localeconv...) plus bsearch / qsort, libm, the 64-bit C time family, rand / srand, GetSystemDirectoryW and
         // ntdll!LdrLoadDll (found by the anti-tamper through its name hash 0x50ba7b632688747f) carry the run through
-        // _initterm #829..#2028. Stop: iphlpapi!GetAdaptersInfo(PIP_ADAPTER_INFO 0x20437b520, PULONG -> 0x2c000), called
-        // from 0x1438ab98e (the anti-tamper, returning to 0x1437cd5ac) by initializer 0x140113d84 (_initterm #2029 of
-        // 7109): the machine's network adapters, a network / hardware-identity API, not locale or CRT.
-        // The step count depends a little on the host topology (the game walks the records), hence the range;
-        // measured on the 12-core (8 P + 4 E) development Mac: 388,431,917.
+        // _initterm #829..#2028. iphlpapi (x64_shims_iphlpapi.cpp) answers the anti-tamper's network probe from the
+        // Mac's real cards: GetAdaptersInfo (from 0x1438ab98e, initializer 0x140113d84, _initterm #2029 of 7109), then
+        // ws2_32!inet_addr (found by name hash 0x6a0d60e7cc4cbcf3 over the loader's exports, cached at 0x1453e0930, via
+        // the wrapper 0x1438b1600) on the IP_ADDR_STRING texts, then iphlpapi!SendARP (name hash 0x01e57fd1b2f58e88,
+        // cached at 0x1453e0928, wrapper 0x1438aed90) from 0x1437cd6d9 with (inet_addr(text), inet_addr(constant),
+        // PULONG mac, PULONG len = 6). Stop: ucrt!_wcsupr_s (rcx = 0x1453daf60, the "\\.\GLOBALROOT\Device\Harddisk..."
+        // path buffer of the anti-tamper, rdx = 0x410), called from 0x14377ecc8 (returning to 0x14377ecce), right after
+        // GetCurrentProcess and a __stdio_common_vswprintf_s: a CRT wide-string function, not network.
+        // The step count depends a little on the host topology and network (the game walks the records), hence the
+        // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 396,445,088 in all, 396,202,307
+        // on the main thread alone (396,202,286 + 21 of the TLS callbacks), 96 #UD (40 on the main thread).
         assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "GetAdaptersInfo" && r.import_dll == "iphlpapi.dll" && r.import_caller_rip == 0x1438ab98eull);
-        assert(r.import_return_address == 0x1437cd5acull && stats.current_initializer == 0x140113d84ull);
+        assert(r.import_function == "_wcsupr_s" && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_caller_rip == 0x14377ecc8ull);
+        assert(r.import_return_address == 0x14377ecceull && stats.current_initializer == 0x140113d84ull);
         assert(stats.initterm_done == 2028 && stats.initterm_total == 7109);
-        assert(r.steps > 388600000ull && r.steps < 388750000ull); // every thread; the main thread alone: 388,431,938 measured
+        assert(r.steps > 396400000ull && r.steps < 396500000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x140107eed, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
-        // Threads: the main thread's own path is unchanged (388 431 917 steps + 21 of the TLS callbacks); the four
-        // secondary threads add theirs (388 674 719 in all, 92 #UD: 36 on the main thread). The two workers
+        assert(called("GetAdaptersInfo") && called("inet_addr") && called("SendARP"));
+        // Threads: the main thread's own path is 396 202 286 steps + 21 of the TLS callbacks; the four
+        // secondary threads add theirs (396 445 088 in all, 96 #UD: 40 on the main thread). The two workers
         // (0x1425d19f0) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
         // 0x1437afe08 on event 0x124 (2 s), 0x1437abd74 on 0x120 (1.5 s). The main thread stops first, at ~1.15 s of
         // virtual time; at ~64 s 0x1437afe08 would stop on NtQueryPerformanceCounter if it were not implemented.
@@ -4047,6 +4058,228 @@ void TestCpuTopology() {
                 hlo, hhi, hl2);
     assert(hl == std::min<uint32_t>(64, hsys) && hl >= hc && hc >= 1);
     std::cout << "[x64_hybrid] GetLogicalProcessorInformation[Ex] and processor counts OK" << std::endl;
+}
+
+// iphlpapi (GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable) called from the guest, against a synthetic
+// set of cards (known MACs and IPs, so the privacy checks can search for them) and against the real host (shape only).
+macky::X64NetworkSource SyntheticNetwork() {
+    macky::X64NetworkSource s;
+    macky::X64NetAdapter eth;
+    eth.bsd_name = "en5"; eth.friendly = "USB 10/100/1000 LAN"; eth.index = 9; eth.if_type = 6;
+    eth.mac = {0x00, 0xE0, 0x4C, 0xAA, 0xBB, 0xCC}; eth.up = true;
+    eth.v4.push_back({{10, 20, 30, 40}, {255, 255, 0, 0}});
+    eth.v4.push_back({{10, 21, 30, 41}, {255, 255, 0, 0}});
+    macky::X64NetAdapter tb;
+    tb.bsd_name = "bridge0"; tb.friendly = "Thunderbolt Bridge"; tb.index = 12; tb.if_type = 6;
+    tb.mac = {0x36, 0x77, 0x11, 0x22, 0x33, 0x44}; tb.up = false;
+    macky::X64NetAdapter wifi;
+    wifi.bsd_name = "en0"; wifi.friendly = "Wi-Fi"; wifi.index = 6; wifi.if_type = 71;
+    wifi.mac = {0x3C, 0x22, 0xFB, 0x12, 0x34, 0x56}; wifi.up = true; wifi.dhcp = true;
+    wifi.v4.push_back({{192, 168, 7, 23}, {255, 255, 255, 0}});
+    wifi.gateway4 = std::array<uint8_t, 4>{192, 168, 7, 1};
+    s.adapters = {eth, tb, wifi}; // deliberately out of index order
+    return s;
+}
+
+void TestIpHelper() {
+    using E = X64HybridExecutor;
+    const std::array<uint8_t, 16> salt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    constexpr uint64_t kBuf = 0x20000, kLen = 0x1F000;
+
+    struct Rig {
+        E ex;
+        std::vector<std::string> log;
+    };
+    auto make = [&](std::unique_ptr<Rig>& rig, macky::X64IpHelperOptions o) {
+        rig = std::make_unique<Rig>();
+        Code c;
+        c.Emit({0xC3});
+        Setup(rig->ex, c);
+        assert(rig->ex.MapRegion(0x1F000, 0x20000, "net"));
+        macky::X64CrtShimConfig cfg;
+        cfg.module_path = "C:\\Game\\game.exe";
+        macky::RegisterX64CrtAndKernelBaseShims(rig->ex, cfg);
+        Rig* r = rig.get();
+        o.log = [r](const std::string& l) { r->log.push_back(l); };
+        macky::RegisterX64IpHelperShims(rig->ex, std::move(o)); // overrides the default registration
+        assert(rig->ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    };
+    auto call = [](Rig& r, const char* fn, std::initializer_list<uint64_t> args) {
+        return r.ex.CallGuest(r.ex.AddImportTrampoline("iphlpapi.dll", fn), args);
+    };
+    auto rd32 = [](Rig& r, uint64_t va) { uint32_t v = 0; r.ex.ReadU32(va, v); return v; };
+    auto rd64 = [](Rig& r, uint64_t va) { uint64_t v = 0; r.ex.ReadU64(va, v); return v; };
+    auto rdstr = [](Rig& r, uint64_t va, size_t n) { return r.ex.ReadCString(va, n); };
+
+    macky::X64IpHelperOptions o;
+    o.source = SyntheticNetwork();
+    o.salt = salt;
+    std::unique_ptr<Rig> rig;
+    make(rig, o);
+    Rig& r = *rig;
+
+    // ---- GetAdaptersInfo: size query, small buffer, full buffer, list walk --------------------------------
+    r.ex.WriteU32(kLen, 0);
+    assert(call(r, "GetAdaptersInfo", {0, kLen}) == 111);
+    const uint32_t need = rd32(r, kLen);
+    assert(need == 2 * 704 + 48); // two active cards (the down bridge is omitted, like Windows) + one chained address
+    r.ex.WriteU32(kLen, 704);
+    assert(call(r, "GetAdaptersInfo", {kBuf, kLen}) == 111 && rd32(r, kLen) == need);
+    assert(call(r, "GetAdaptersInfo", {kBuf, 0}) == 87);
+    r.ex.WriteU32(kLen, need + 16);
+    assert(call(r, "GetAdaptersInfo", {kBuf, kLen}) == 0 && rd32(r, kLen) == need);
+
+    std::vector<std::string> names;
+    std::vector<uint32_t> indexes;
+    uint64_t p = kBuf;
+    int count = 0;
+    while (p) {
+        ++count;
+        assert(p >= kBuf && p + 704 <= kBuf + need);
+        const uint64_t next = rd64(r, p);
+        assert(next == 0 || (next > p && next + 704 <= kBuf + need));
+        const std::string name = rdstr(r, p + 12, 260);
+        assert(name.size() == 38 && name.front() == '{' && name.back() == '}' && name[9] == '-' && name[14] == '-' && name[19] == '-' && name[24] == '-');
+        names.push_back(name);
+        const uint32_t addr_len = rd32(r, p + 404), idx = rd32(r, p + 416), type = rd32(r, p + 420);
+        assert(addr_len == 6 && idx == rd32(r, p + 8));
+        indexes.push_back(idx);
+        uint8_t mac[6];
+        r.ex.ReadMem(p + 408, mac, 6);
+        if (idx == 6) {
+            assert(type == 71 && rd32(r, p + 424) == 1 && mac[0] == 0x3C && mac[5] == 0x56);
+            assert(rdstr(r, p + 440 + 8, 16) == "192.168.7.23" && rdstr(r, p + 440 + 24, 16) == "255.255.255.0");
+            assert(rd64(r, p + 440) == 0 && rdstr(r, p + 488 + 8, 16) == "192.168.7.1");
+            assert(rdstr(r, p + 272, 132) == "Wi-Fi");
+        } else {
+            assert(idx == 9 && type == 6 && mac[0] == 0x00 && mac[5] == 0xCC);
+            const uint64_t second = rd64(r, p + 440); // chained inside the guest buffer
+            assert(second >= kBuf && second + 48 <= kBuf + need && second > kBuf + 2 * 704 - 1);
+            assert(rdstr(r, p + 440 + 8, 16) == "10.20.30.40" && rdstr(r, second + 8, 16) == "10.21.30.41" && rd64(r, second) == 0);
+            assert(rdstr(r, p + 488 + 8, 16).empty()); // no gateway
+        }
+        p = next;
+    }
+    assert(count == 2 && indexes[0] == 6 && indexes[1] == 9); // stable, by interface index
+    assert(names[0] != names[1]);
+
+    // Stable GUID between two calls, and a different salt gives a different GUID (not reversible to the MAC).
+    r.ex.WriteU32(kLen, need + 16);
+    assert(call(r, "GetAdaptersInfo", {kBuf + 0x4000, kLen}) == 0);
+    assert(rdstr(r, kBuf + 0x4000 + 12, 260) == names[0]);
+    {
+        macky::X64IpHelperOptions o2 = o;
+        o2.salt = std::array<uint8_t, 16>{9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
+        std::unique_ptr<Rig> rig2;
+        make(rig2, o2);
+        rig2->ex.WriteU32(kLen, need + 16);
+        assert(call(*rig2, "GetAdaptersInfo", {kBuf, kLen}) == 0);
+        assert(rdstr(*rig2, kBuf + 12, 260) != names[0]);
+        // Same salt, different executor: same GUID.
+        std::unique_ptr<Rig> rig3;
+        make(rig3, o);
+        rig3->ex.WriteU32(kLen, need + 16);
+        assert(call(*rig3, "GetAdaptersInfo", {kBuf, kLen}) == 0 && rdstr(*rig3, kBuf + 12, 260) == names[0]);
+    }
+
+    // ---- ERROR_NO_DATA with no active card -------------------------------------------------------------
+    {
+        macky::X64IpHelperOptions o2 = o;
+        o2.source->adapters.clear();
+        std::unique_ptr<Rig> rig2;
+        make(rig2, o2);
+        rig2->ex.WriteU32(kLen, 4096);
+        assert(call(*rig2, "GetAdaptersInfo", {kBuf, kLen}) == 232);
+    }
+
+    // ---- GetAdaptersAddresses: every card (the down one too), 448-byte records ----------------------------
+    r.ex.WriteU32(kLen, 0);
+    assert(call(r, "GetAdaptersAddresses", {0, 0x80, 0, 0, kLen}) == 111);
+    const uint32_t gneed = rd32(r, kLen);
+    assert(gneed >= 3 * 448);
+    r.ex.WriteU32(kLen, gneed);
+    assert(call(r, "GetAdaptersAddresses", {0, 0x80, 0, kBuf, kLen}) == 0);
+    p = kBuf;
+    count = 0;
+    bool saw_down = false, saw_gw = false;
+    while (p) {
+        ++count;
+        assert(rd32(r, p) == 448 && p + 448 <= kBuf + gneed);
+        const uint32_t idx = rd32(r, p + 4), oper = rd32(r, p + 104);
+        assert(rd32(r, p + 88) == 6 && (idx == 6 || idx == 9 || idx == 12));
+        const uint64_t nm = rd64(r, p + 16);
+        assert(nm >= kBuf && nm < kBuf + gneed);
+        if (idx == 6) {
+            assert(rdstr(r, nm, 64) == names[0] && oper == 1 && rd32(r, p + 100) == 71);
+            const uint64_t fr = rd64(r, p + 72);
+            assert(fr >= kBuf && fr < kBuf + gneed);
+            uint16_t w[6] = {};
+            r.ex.ReadMem(fr, w, sizeof w);
+            assert(w[0] == 'W' && w[1] == 'i' && w[2] == '-' && w[3] == 'F' && w[4] == 'i' && w[5] == 0);
+            const uint64_t ua = rd64(r, p + 24);
+            assert(ua && rd32(r, ua) == 64 && rd32(r, ua + 56 - 0) % 256 == 24);
+            uint16_t fam = 0;
+            r.ex.ReadMem(rd64(r, ua + 16), &fam, 2);
+            assert(fam == 2);
+            const uint64_t gw = rd64(r, p + 208);
+            saw_gw = gw != 0;
+        }
+        if (idx == 12) { saw_down = oper == 2; assert(rd64(r, p + 24) == 0); }
+        p = rd64(r, p + 8);
+    }
+    assert(count == 3 && saw_down && saw_gw);
+    r.ex.WriteU32(kLen, gneed);
+    assert(call(r, "GetAdaptersAddresses", {7, 0, 0, kBuf, kLen}) == 87); // bad family
+
+    // ---- GetIpForwardTable ---------------------------------------------------------------------------
+    r.ex.WriteU32(kLen, 0);
+    assert(call(r, "GetIpForwardTable", {0, kLen, 1}) == 122);
+    const uint32_t fneed = rd32(r, kLen);
+    r.ex.WriteU32(kLen, fneed);
+    assert(call(r, "GetIpForwardTable", {kBuf, kLen, 1}) == 0);
+    const uint32_t rows = rd32(r, kBuf);
+    assert(fneed == 4 + rows * 56 && rows == 4); // 3 connected networks + 1 default
+    assert(rd32(r, kBuf + 4) == 0 && rd32(r, kBuf + 4 + 12) == 0x0107A8C0 /* 192.168.7.1 on the wire */ && rd32(r, kBuf + 4 + 16) == 6);
+
+    // ---- privacy: the one log line has no MAC, IP or GUID --------------------------------------------------
+    assert(r.log.size() == 1);
+    const std::string& line = r.log[0];
+    assert(line.find("2 network card") != std::string::npos && line.find("wifi") != std::string::npos && line.find("ethernet") != std::string::npos);
+    for (const char* secret : {"12:34:56", "34:56", "bb:cc", "aa:bb:cc", "AA:BB:CC", "192.168.7", "7.23", "10.20.30", "30.40", "{", names[0].c_str(), names[1].c_str()})
+        assert(line.find(secret) == std::string::npos);
+    assert(line.find("oui=3c:22:fb:xx:xx:xx") != std::string::npos && line.find("ip=192.168.x.x") != std::string::npos);
+
+    // ---- the real host: shape only --------------------------------------------------------------------
+    {
+        const std::string salt_path = (std::filesystem::temp_directory_path() / ("macky_iphlp_salt_" + std::to_string(getpid()))).string();
+        macky::X64IpHelperOptions real;
+        real.salt_path = salt_path;
+        std::unique_ptr<Rig> rg;
+        make(rg, real);
+        rg->ex.WriteU32(kLen, 0);
+        const uint64_t rc = call(*rg, "GetAdaptersInfo", {0, kLen});
+        assert(rc == 111 || rc == 232);
+        if (rc == 111) {
+            const uint32_t n = rd32(*rg, kLen);
+            assert(n >= 704 && n < 0x10000);
+            rg->ex.WriteU32(kLen, n);
+            assert(call(*rg, "GetAdaptersInfo", {kBuf, kLen}) == 0);
+            uint64_t q = kBuf;
+            uint32_t cards = 0;
+            while (q) {
+                ++cards;
+                assert(q + 704 <= kBuf + n && rd32(*rg, q + 404) == 6 && rd32(*rg, q + 416) != 0);
+                const uint32_t t = rd32(*rg, q + 420);
+                assert(t == 6 || t == 71);
+                q = rd64(*rg, q);
+            }
+            assert(cards >= 1 && rg->log.size() == 1);
+            std::printf("[x64_hybrid] iphlpapi on this Mac: %s\n", rg->log[0].c_str());
+        }
+        struct stat sb{};
+        assert(stat(salt_path.c_str(), &sb) == 0 && (sb.st_mode & 0777) == 0600);
+        std::filesystem::remove(salt_path);
+    }
 }
 
 } // namespace
@@ -4466,6 +4699,7 @@ int main(int argc, char** argv) {
     rnd::TestVirtualAllocAfterFixedReservation();
     exc::TestExceptions();
     TestCpuTopology();
+    TestIpHelper();
     loc::TestLocale();
     loc::TestGuestLcid();
     loc::TestCrtUtilities();

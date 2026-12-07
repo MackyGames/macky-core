@@ -4,6 +4,7 @@
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
@@ -3834,6 +3835,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64User32WindowShims(ex);      // user32 windows, messages, input, cursor, clipboard
     RegisterX64SysinfoShims(ex);           // GetLogicalProcessorInformation[Ex], processor / NUMA counts
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
+    RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
 }
 
 } // namespace macky

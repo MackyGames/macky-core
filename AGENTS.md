@@ -56,6 +56,14 @@ Ciclo que cierra el "Preparando el juego" sin reinstalar: los que prueban mandan
 - **Semillas:** `macky_semilla keygen|clave-publica|publicar` arma `version.json` + `.sig` (Ed25519) + `pso_manifest.tsv` + `exec.bin.gz` + `edges.txt.gz` desde `<repo>/data/`. La clave privada vive fuera del repo (0600) y la pública va en el juego. Misma firma y formato desde el Worker (hoy) o GitHub Releases de `macky-games` (mañana): cambia solo la URL base.
 - **Reglas:** nunca se guardan IP, rutas ni identificadores personales; nada de claves, tokens ni R2 en el repo; los datos que llegan al repo son solo metadata (hashes, offsets, aristas), como pide la regla de base del org.
 
+## Huella de red del invitado x64 (iphlpapi)
+
+`src/x64_recomp/x64_shims_iphlpapi.cpp` (`GetAdaptersInfo`, `GetAdaptersAddresses`, `GetIpForwardTable`, `SendARP`, `ws2_32!inet_addr`) arma las tarjetas con las **reales del Mac** (Wi-Fi, Ethernet, Thunderbolt Bridge): MAC, IP, máscara, puerta de enlace. El juego recibe la MAC real en `Address` (decisión de Esteban); **todo lo demás es privado**:
+
+- **Logs:** una sola línea con tipos de tarjeta y valores enmascarados (MAC solo el OUI, IP como `a.b.x.x`). Ni MAC, ni IP, ni GUID completos van a stderr, a la consola de desarrollo, a `diag_export`, a `shared_cache` ni a la cobertura (prueba `TestIpHelper` lo verifica con valores sintéticos conocidos).
+- **GUID de `AdapterName` / `NetworkGuid`:** `SHA-256(sal ‖ MAC)` truncado a 16 bytes (no reversible a la MAC). La sal son 16 bytes aleatorios, se crean una vez y viven en `~/Library/Application Support/MackyGames/net_id.salt` (0600, hex). Es estado local del usuario: no se sube, no entra al repo ni al bundle. Estable entre corridas; borrar el archivo cambia los GUID.
+- **Sin tráfico:** `SendARP` responde con las direcciones del propio Mac o con la caché ARP del sistema; nunca envía paquetes.
+
 ## "Preparando el juego": primera corrida sin dolor (para todos los juegos)
 
 Módulo `macky/prepare.hpp` (`src/prepare/prepare.cpp`, test `ctest -R prepare`). Cumple la "Regla de rendimiento" de `../AGENTS.md`: el juego identifica el exe por SHA-256, usa la cobertura del bundle unida a la local y recompila el módulo ARM64 con `macky_recomp` (helper dentro del bundle) en `~/Library/Application Support/MackyGames/<Juego>/`. Al repo y al bundle solo va metadata; **nunca un `.dylib`**.

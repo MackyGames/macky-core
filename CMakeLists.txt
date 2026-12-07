@@ -107,6 +107,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_sysinfo.cpp
+    src/x64_recomp/x64_shims_iphlpapi.cpp
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_nt_registry.cpp
@@ -361,7 +362,7 @@ target_sources(macky_core PRIVATE
     src/boot_screen/boot_screen.mm
 )
 set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" icucore)
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" icucore)
 
 if(MACKY_BUILD_TOOLS)
     # CLI de depuración: bar list|extract, dxbc info, dbpf list.
