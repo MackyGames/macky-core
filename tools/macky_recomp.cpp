@@ -245,7 +245,8 @@ int main(int argc, char** argv) {
               << stubs[macky::X86FallbackReason::OutsideImage] << " | imports via s.import_call: "
               << mod.stats.wrapped_calls_resolved << " | indirect dispatch sites: " << mod.stats.indirect_dispatch_sites << "\n"
               << "  push/ret + push/jmp transfers: " << mod.stats.push_transfers << " | call-like RETs: "
-              << mod.stats.call_like_returns << " | verified functions: " << mod.stats.verified_functions
+              << mod.stats.call_like_returns << " | loop preemption points: " << mod.stats.preempt_points
+              << " | verified functions: " << mod.stats.verified_functions
               << " (" << extra_roots << " roots outside .text)\n";
     if (!mod.stats.unsupported_opcodes.empty()) {
         std::vector<std::pair<uint32_t, std::string>> ranked;

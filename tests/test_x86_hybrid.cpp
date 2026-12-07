@@ -968,6 +968,175 @@ void TestFastHostDoesNotDropAudio() {
               << " ms virtual in " << loop_ms << " ms wall, " << dropped_ms << " ms of audio dropped OK.\n";
 }
 
+// A hand-written "lifted" function standing in for a long native stretch of a loading thread (Sims 2:
+// 1.2-2.0G steps/s, interp ~1 %, held 500-1100 ms/s while the music changes track): it runs for
+// `spin_ms` of real time at 1.5 guest instructions per host ns and only calls a leaf import
+// (GetLastError, as the hot EnterCriticalSection / HeapAlloc / TlsGetValue of a load do), or, with
+// `with_imports` off, no import at all and only the back-edge check the lifter emits on loops.
+namespace starve_lifted {
+constexpr uint32_t kSpin = 0x00401080u;
+constexpr uint32_t kIatGetLastError = 0x00403070u;
+double spin_ms = 300.0;
+bool with_imports = true;
+uint64_t preempt_calls = 0;
+
+void Spin(macky_lifted::X86State& s) {
+    const uint32_t ret_site = kSpin + 6u; // where its "call [GetLastError]" would return
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const auto t1 = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double, std::milli>(t1 - t0).count() >= spin_ms) break;
+        while (std::chrono::steady_clock::now() - t1 < std::chrono::microseconds(5)) {
+        }
+        s.icount += 7500u; // 5 us of a host running 1.5G guest instructions per second
+        if (with_imports) {
+            s.esp -= 4u;
+            std::memcpy(s.guest_mem + s.esp, &ret_site, 4);
+            s.import_call(s, kIatGetLastError, "KERNEL32.dll!GetLastError");
+            assert(s.eip == ret_site);
+        } else if (s.icount >= s.preempt_at) { // what X86StaticLifter emits before a backward jump
+            ++preempt_calls;
+            s.preempt(s);
+        }
+    }
+    s.icount += 1u; // ret
+    std::memcpy(&s.eip, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+}
+
+bool Call(macky_lifted::X86State* s, uint32_t va) {
+    if (va != kSpin) return false;
+    Spin(*s);
+    return true;
+}
+} // namespace starve_lifted
+
+/**
+ * The music cut at every track change while loading (Sims 2, 2026-12-07: underruns 0.4-1.4/s and
+ * 30-100 ms/s of audio dropped only in the [perf] windows with steps/s > 1000M). EA's mixer thread
+ * (0x10a8831, created at THREAD_PRIORITY_TIME_CRITICAL by 0x10a88dc) sleeps to a 10 ms tick and
+ * refills the DirectSound buffers; every DirectSound call also feeds the host FIFO (PumpAudio).
+ * Guest threads are fibers on one host thread and lifted ARM64 code only switched threads at an
+ * import that asked to (Sleep, a wait, a blocked call): a long native stretch whose imports are all
+ * leaves (EnterCriticalSection, HeapAlloc...) or that has none kept the mixer off the CPU long
+ * after its Sleep ended, the 80 ms FIFO ran dry (underrun) and the next pump dropped the rest. On
+ * Windows the woken time-critical thread preempts the loader at once. Here the main thread spins
+ * natively for 300 ms while an audio thread does GetCurrentPosition + Sleep(10): it must keep its
+ * ~10 ms cadence (no underrun, nothing dropped).
+ */
+void TestNativeLoopDoesNotStarveAudioThread(bool with_imports) {
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    // IAT: 0x403060 CreateThread, 64 DirectSoundCreate, 68 Sleep, 6C Mark, 70 GetLastError
+    // Data: 0x402000 IDirectSound*, 04 IDirectSoundBuffer*, 14 audio iterations, 18 audio ready,
+    // 20 DSBUFFERDESC, 60 WAVEFORMATEX, 90/98 GetCurrentPosition outputs.
+    std::vector<uint8_t> code = {
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0, 0, 0
+        0x68, 0x00, 0x11, 0x40, 0x00,             // push 0x401100 (audio thread)
+        0x6A, 0x00, 0x6A, 0x00,                   // push 0, 0
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [CreateThread]
+        0x83, 0x3D, 0x18, 0x20, 0x40, 0x00, 0x00, // wait: cmp dword [ready], 0
+        0x75, 0x0A,                               // jnz go
+        0x6A, 0x01,                               // push 1
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
+        0xEB, 0xED,                               // jmp wait
+        0x68, 0x64, 0x00, 0x00, 0x00,             // go: push 100
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the device primes)
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // call [Mark]
+    };
+    code.push_back(0xE8);                         // call Spin (hand-lifted)
+    PushU32(code, starve_lifted::kSpin - (0x00401000u + static_cast<uint32_t>(code.size()) + 4u));
+    const std::vector<uint8_t> tail = {
+        0x6A, 0x1E,                               // push 30
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the audio thread pumps what is pending)
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // call [Mark]
+        0xC3,                                     // ret
+    };
+    code.insert(code.end(), tail.begin(), tail.end());
+    assert(code.size() <= 0x80);
+    code.resize(0x80, 0xCC);
+    code.push_back(0xC3);                         // 0x401080: Spin's bytes (never interpreted)
+    code.resize(0x100, 0xCC);
+    std::vector<uint8_t> audio = {                // 0x401100
+        0x6A, 0x00, 0x68, 0x00, 0x20, 0x40, 0x00, 0x6A, 0x00, // DirectSoundCreate(NULL, &ds, NULL)
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,
+        0x6A, 0x00, 0x68, 0x04, 0x20, 0x40, 0x00, // push NULL, &dsb
+        0x68, 0x20, 0x20, 0x40, 0x00,             // push &desc
+        0xA1, 0x00, 0x20, 0x40, 0x00, 0x50,       // push ds
+        0x8B, 0x08, 0xFF, 0x51, 0x0C,             // call [vtbl + 0x0C] CreateSoundBuffer
+        0x6A, 0x01, 0x6A, 0x00, 0x6A, 0x00,       // push DSBPLAY_LOOPING, 0, 0
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x30,             // call [vtbl + 0x30] Play
+        0xC7, 0x05, 0x18, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [ready], 1
+    };
+    const size_t aloop = audio.size();
+    const std::vector<uint8_t> body = {
+        0x68, 0x98, 0x20, 0x40, 0x00,             // push &write
+        0x68, 0x90, 0x20, 0x40, 0x00,             // push &play
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x10,             // call [vtbl + 0x10] GetCurrentPosition (pumps)
+        0xFF, 0x05, 0x14, 0x20, 0x40, 0x00,       // inc dword [audio iterations]
+        0x6A, 0x0A,                               // push 10
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
+    };
+    audio.insert(audio.end(), body.begin(), body.end());
+    audio.push_back(0xE9);                        // jmp aloop
+    PushU32(audio, static_cast<uint32_t>(static_cast<int32_t>(aloop) - static_cast<int32_t>(audio.size() + 4)));
+    code.insert(code.end(), audio.begin(), audio.end());
+    assert(code.size() <= 0x200);
+
+    const fs::path wav = fs::temp_directory_path() / ("macky_x86_audio_starve_" + std::to_string(::getpid()) + ".wav");
+    setenv("MACKY_NO_AUDIO", "1", 1);
+    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+    struct MarkAt {
+        std::chrono::steady_clock::time_point t;
+        uint64_t dropped, underruns;
+        uint32_t audio;
+    };
+    std::vector<MarkAt> marks;
+    starve_lifted::with_imports = with_imports;
+    starve_lifted::preempt_calls = 0;
+    auto setup = [&marks](macky::X86HybridExecutor& e) {
+        e.RegisterLiftedFunctions(&starve_lifted::Call, {starve_lifted::kSpin});
+        e.RegisterImportHandler("Mark", [&marks](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            uint32_t n = 0;
+            ex.ReadGuestU32(0x00402014u, n);
+            marks.push_back({std::chrono::steady_clock::now(), macky::DirectSoundDroppedFrames(),
+                             macky::DirectSoundUnderruns(), n});
+            cpu.regs[0] = 0;
+            return true;
+        });
+        const uint32_t desc[5] = {20u, 0xE0u /* CTRLVOLUME|PAN|FREQUENCY */, 8192u, 0u, 0x00402060u};
+        assert(e.WriteGuestBytes(0x00402020u, desc, sizeof(desc)));
+        const uint8_t wfx[18] = {1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 0x01, 0, 2, 0, 16, 0, 0, 0}; // PCM mono 44.1k 16-bit
+        assert(e.WriteGuestBytes(0x00402060u, wfx, sizeof(wfx)));
+    };
+    const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Mark", "GetLastError"},
+                                P::kWallSync, 50000000000ull, setup);
+    unsetenv("MACKY_DUMP_AUDIO");
+    unsetenv("MACKY_NO_AUDIO");
+    for (const auto& entry : fs::directory_iterator(wav.parent_path())) {
+        if (entry.path().filename().string().rfind(wav.stem().string(), 0) == 0) fs::remove(entry.path());
+    }
+    if (!r.res.halted_cleanly) std::cerr << "[test_x86_hybrid] native-starve run error: " << r.res.error << "\n";
+    assert(r.res.halted_cleanly);
+    assert(marks.size() == 2);
+    const double spin_ms = std::chrono::duration<double, std::milli>(marks[1].t - marks[0].t).count();
+    const uint32_t ticks = marks[1].audio - marks[0].audio;
+    const double dropped_ms = static_cast<double>(marks[1].dropped - marks[0].dropped) * 1000.0 / 44100.0;
+    const uint64_t underruns = marks[1].underruns - marks[0].underruns;
+    const char* kind = with_imports ? "leaf imports only" : "no imports";
+    std::cout << "[test_x86_hybrid] native loop (" << kind << ") for " << spin_ms << " ms wall: audio thread ran "
+              << ticks << " ticks of 10 ms, " << underruns << " underruns, " << dropped_ms << " ms dropped";
+    if (!with_imports) std::cout << ", " << starve_lifted::preempt_calls << " back-edge preemptions";
+    std::cout << "\n";
+    assert(spin_ms >= starve_lifted::spin_ms);
+    // ~33 ticks in 300 + 30 ms; the old scheduler gave it none until the native function returned.
+    assert(ticks >= static_cast<uint32_t>(starve_lifted::spin_ms / 10.0 * 0.7));
+    assert(underruns == 0);
+    assert(dropped_ms < 1.0);
+    std::cout << "[test_x86_hybrid] native loop (" << kind << ") does not starve the audio thread (wall) OK.\n";
+}
+
 /**
  * GetSystemTimeAsFileTime (the CRT's time()) moves with the virtual clock. Sims2EP9's unique-ID
  * generator (0x407c7d) sleeps 250 ms until time() reaches the next second; with a constant
@@ -2641,6 +2810,8 @@ int main() {
         TestFastHostDoesNotRunClockAhead(p);
     }
     TestFastHostDoesNotDropAudio();
+    TestNativeLoopDoesNotStarveAudioThread(true);
+    TestNativeLoopDoesNotStarveAudioThread(false);
     TestBusyWaitOnQpcFollowsWall();
     TestTimedWaitsPacedByWall();
     TestFullAudioFifoDoesNotFreezeOtherThreads();

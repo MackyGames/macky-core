@@ -1559,6 +1559,70 @@ void TestSpinlockUnderLiftedCode(const fs::path& dir) {
     std::cout << "[test_x86_recomp] SecuROM spinlock under lifted code (0x024a003c): nested interpreter switches threads, owner releases OK\n";
 }
 
+/**
+ * A lifted loop with no import is preempted on its back-edge (MACKY_LX_PREEMPT) once the thread ran
+ * kNativeSliceSteps, as a timer interrupt preempts it on Windows. Main spins natively on a flag that
+ * a worker sets after Sleep(1). Guest threads are fibers on one host thread: before, the native loop
+ * never gave the worker a turn and the run ended at its step budget (Sims 2: a loading thread kept
+ * the 10 ms audio mixer off the CPU, so the music cut at track changes). Now it takes a few slices.
+ */
+void TestNativeLoopIsPreempted(const fs::path& dir) {
+    constexpr uint32_t kWorker = 0x00401200u, kFlag = kData + 0x30u, kSpins = kData + 0x34u;
+    auto call_iat = [](Asm& a, uint32_t i) { a.Put({0xFF, 0x15}); a.U32(kIat + 4u * i); };
+    enum { kCreateThread, kSleep, kWait };
+    Asm a;
+    a.Put({0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00});               // lpThreadId, flags, param
+    a.Put({0x68}); a.U32(kWorker);                            // push worker
+    a.Put({0x6A, 0x00, 0x6A, 0x00});
+    call_iat(a, kCreateThread);
+    a.Put({0xA3}); a.U32(kData + 0x10u);                      // mov [kData+0x10], eax (worker handle)
+    const uint32_t loop = a.at;
+    a.Put({0xA1}); a.U32(kFlag);                              // loop: mov eax, [flag]
+    a.Put({0x85, 0xC0});                                      // test eax, eax
+    a.Put({0x75, 0x08});                                      // jnz out
+    a.Put({0xFF, 0x05}); a.U32(kSpins);                       // inc dword [spins]
+    Jump8(a, 0xEB, loop);                                     // jmp loop (no import in the loop)
+    a.Put({0x6A, 0xFF});                                      // out: push INFINITE
+    a.Put({0xFF, 0x35}); a.U32(kData + 0x10u);                // push [worker handle]
+    call_iat(a, kWait);                                       // join
+    a.Put({0xC3});                                            // ret
+    a.Org(kWorker);
+    a.Put({0x6A, 0x01}); call_iat(a, kSleep);                 // Sleep(1)
+    a.Put({0xC7, 0x05}); a.U32(kFlag); a.U32(1u);             // mov dword [flag], 1
+    a.Put({0x31, 0xC0, 0xC2, 0x04, 0x00});                    // xor eax, eax; ret 4
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b, {"CreateThread", "Sleep", "WaitForSingleObject"})));
+
+    std::vector<uint32_t> entries;
+    macky::LiftOptions opts;
+    opts.extra_roots = {kWorker};
+    macky::LiftResult lifted = LiftForHybrid(pe, "native_preempt", opts, entries);
+    assert(lifted.fallback_stubs == 0 && lifted.unsupported_opcodes.empty());
+    assert(lifted.preempt_points == 1u); // the jmp loop; the forward jnz has none
+    assert(lifted.cpp_source.find("MACKY_LX_PREEMPT; goto") != std::string::npos);
+    LiftedCall call = LoadLiftedModule(dir, "native_preempt", lifted.cpp_source);
+    assert(call);
+    for (auto policy : {macky::X86HybridExecutor::ClockPolicy::kDeterministic, macky::X86HybridExecutor::ClockPolicy::kWallSync}) {
+        macky::X86HybridExecutor exec;
+        exec.SetClockPolicy(policy);
+        assert(exec.LoadPe(pe));
+        exec.RegisterLiftedFunctions(call, entries);
+        const macky::HybridRunResult res = exec.RunFromEntry(50000000);
+        if (!res.error.empty()) std::cerr << "[test_x86_recomp] native preemption run: " << res.error << "\n";
+        assert(res.halted_cleanly && res.error.empty());
+        uint32_t flag = 0, spins = 0;
+        assert(exec.ReadGuestU32(kFlag, flag) && exec.ReadGuestU32(kSpins, spins));
+        const auto& st = exec.GetLiftedStats();
+        assert(flag == 1u && spins > 0u);
+        assert(st.slice_switches >= 1u && st.interp_handoffs == 0u);
+        assert(res.steps_executed > macky::X86HybridExecutor::kNativeSliceSteps); // it spun at least one slice
+        assert(res.steps_executed < 20u * macky::X86HybridExecutor::kNativeSliceSteps);
+        std::cout << "[test_x86_recomp] native loop without imports preempted on its back-edge ("
+                  << (policy == macky::X86HybridExecutor::ClockPolicy::kWallSync ? "wall" : "det") << "): "
+                  << spins << " spins, " << st.slice_switches << " slice switches, " << res.steps_executed << " steps OK\n";
+    }
+}
+
 /** Flat 4 GB guest space: committed ranges, NULL guard, TEB/PEB at their Windows VAs. */
 void TestFlatGuestSpace() {
     macky::PeImage pe;
@@ -2583,6 +2647,7 @@ int main() {
     TestLiftedThreadsNativeWhileBlocked(temp_dir);
     TestLiftedLeafImports(temp_dir);
     TestSpinlockUnderLiftedCode(temp_dir);
+    TestNativeLoopIsPreempted(temp_dir);
 
     // Flat 4 GB guest space: fs: (TEB/PEB) and high VirtualAlloc regions from lifted code.
     TestFlatGuestSpace();

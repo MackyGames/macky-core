@@ -199,6 +199,11 @@ uint64_t DirectSoundDroppedFrames();
 // the producer (the guest's mixer thread) did not pump for longer than the FIFO holds (~50-80 ms).
 uint64_t DirectSoundUnderruns();
 
+// Longest real-time gap between two producer calls (AdvanceClock / AdvanceClockNoWait: a guest
+// thread's DirectSound call pumped the clock into the FIFO) since the previous call, which resets it.
+// Over the FIFO's ~80 ms the device underruns; [perf] prints it as pump_gap_max.
+uint64_t DirectSoundTakeMaxPumpGapMicros();
+
 // Tests only: stops (true) or resumes the MACKY_DUMP_AUDIO fake device, a device that stops
 // draining (output paused, device lost). Never touches a real AudioQueue.
 void DirectSoundPauseDumpDevice(bool paused);

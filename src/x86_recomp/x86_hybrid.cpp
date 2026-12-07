@@ -1768,6 +1768,7 @@ void X86HybridExecutor::BindLiftedState(macky_lifted::X86State& s) {
     s.fs_base = kTebBase;
     s.interp = &X86HybridExecutor::LiftedInterpHook;
     s.import_call = &X86HybridExecutor::LiftedImportHook;
+    s.preempt = &X86HybridExecutor::LiftedPreemptHook;
     s.host = this;
 }
 
@@ -1775,6 +1776,7 @@ bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCa
     macky_lifted::X86State s;
     BindLiftedState(s);
     SyncToLifted(cpu, s);
+    s.preempt_at = PreemptAt(step);
     lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0, cpu.regs[4]});
     struct PopFrame {
         std::vector<LiftedFrame>& frames;
@@ -1974,6 +1976,15 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     };
     static Mark last;
     static uint32_t tick = 0;
+    // Longest real-time gap between two scheduler passes in the window: how long the running thread
+    // kept every other one (the 10 ms audio mixer) off the CPU, an unsliced stretch or a host wait
+    // inside one import.
+    static int64_t last_pass_us = 0;
+    static uint64_t sched_gap_max_us = 0;
+    const int64_t pass_us = HostMicros();
+    if (last_pass_us != 0 && pass_us > last_pass_us)
+        sched_gap_max_us = std::max<uint64_t>(sched_gap_max_us, static_cast<uint64_t>(pass_us - last_pass_us));
+    last_pass_us = pass_us;
     if ((++tick & 63u) != 0 && last.step != 0) return; // steady_clock only every 64 switches
     const auto now = std::chrono::steady_clock::now();
     auto* fm = devconsole::detail::g_frame_metrics.load(std::memory_order_relaxed);
@@ -1983,6 +1994,8 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     const uint64_t audio_dropped = DirectSoundDroppedFrames(), audio_underruns = DirectSoundUnderruns();
     if (last.step == 0) {
         last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_, audio_dropped, audio_underruns};
+        sched_gap_max_us = 0;
+        DirectSoundTakeMaxPumpGapMicros();
         return;
     }
     const double dt = std::chrono::duration<double>(now - last.t).count();
@@ -1992,7 +2005,7 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     std::fprintf(stderr,
                  "[perf] step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM present/s=%.1f virt/wall=%.3f interp=%.1f%% "
                  "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk host_throws/s=%.0f clock=%s catchup=%.0fms/s idle_wait=%.0fms/s "
-                 "held=%.0fms/s audio_drop=%.0fms/s underruns/s=%.1f\n",
+                 "held=%.0fms/s audio_drop=%.0fms/s underruns/s=%.1f slices/s=%.0f sched_gap_max=%.1fms pump_gap_max=%.1fms\n",
                  static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
                  static_cast<double>(frames - last.frames) / dt, static_cast<double>(virt - last.virt_us) / 1e6 / dt,
                  steps > 0 ? 100.0 * interp / steps : 0.0,
@@ -2005,7 +2018,10 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
                  static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt,
                  static_cast<double>(clock_sync_stats_.held_us - last.cs.held_us) / 1e3 / dt,
                  static_cast<double>(audio_dropped - last.audio_dropped) * 1000.0 / 44100.0 / dt,
-                 static_cast<double>(audio_underruns - last.audio_underruns) / dt);
+                 static_cast<double>(audio_underruns - last.audio_underruns) / dt,
+                 static_cast<double>(lifted_stats_.slice_switches - last.ls.slice_switches) / dt,
+                 static_cast<double>(sched_gap_max_us) / 1e3, static_cast<double>(DirectSoundTakeMaxPumpGapMicros()) / 1e3);
+    sched_gap_max_us = 0;
     last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_, audio_dropped, audio_underruns};
 }
 
@@ -2250,6 +2266,10 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         throw LiftedUnwind{std::move(r), cpu, false};
     }
     cpu.eip = eip;
+    if (ex.NativeSliceExpired(first)) { // the nested run's first iteration switches threads
+        ++ex.lifted_stats_.slice_switches;
+        ex.RequestYield();
+    }
     ++ex.lifted_stats_.interp_handoffs;
     if (Profiler().on) ++Profiler().handoffs[eip];
     ex.lifted_frames_.back().handoff_va = eip;
@@ -2299,6 +2319,35 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
     ex.CallTrampolineFromLifted(s, target, *slot, name, false, false);
 }
 
+void X86HybridExecutor::LiftedPreemptHook(macky_lifted::X86State& s) {
+    static_cast<X86HybridExecutor*>(s.host)->PreemptFromLifted(s);
+}
+
+// A loop back-edge in lifted code (MACKY_LX_PREEMPT) with icount past s.preempt_at. The guest's
+// threads are fibers on one host thread, so nothing preempted a native loop that made no import:
+// on Windows the timer interrupt does, and a woken THREAD_PRIORITY_TIME_CRITICAL thread (Sims 2's
+// audio mixer, 0x10a88dc) runs at once. A switch here is the same as one inside an import hook:
+// the other threads run on their own host stacks and this frame goes on with s untouched.
+void X86HybridExecutor::PreemptFromLifted(macky_lifted::X86State& s) {
+    if (lifted_frames_.empty() || pending_unwind_.kind != PendingUnwind::kNone) {
+        s.preempt_at = ~uint64_t{0}; // not a slice point (never happens with generated code)
+        return;
+    }
+    const LiftedFrame frame = lifted_frames_.back(); // a copy: a thread switch swaps lifted_frames_
+    const uint64_t now = frame.step_base + s.icount;
+    if (NativeSliceExpired(now)) {
+        ++lifted_stats_.slice_switches;
+        HybridCpuState& cpu = *frame.cpu;
+        SyncFromLifted(s, cpu); // the thread's registers while it waits (diagnostics, GetThreadContext)
+        uint64_t step = now;
+        ScheduleUnderLifted(cpu, step);
+        s.icount += step - now; // the other threads' work, as an import hook counts it
+    }
+    // Stale after a nested run or a switch (its slice restarted): a check that fires early lands here
+    // and only moves the mark.
+    s.preempt_at = PreemptAt(frame.step_base);
+}
+
 void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, TrampSlot slot,
                                                  const char* name, bool as_interp_step, bool can_return) {
     const std::string& import = *slot.name;
@@ -2306,6 +2355,11 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
     const LiftedFrame frame = ex.lifted_frames_.back(); // a copy: a thread switch swaps lifted_frames_
     HybridCpuState& cpu = *frame.cpu;
     const uint64_t now = frame.step_base + s.icount;
+    // The native slice is over (see kNativeSliceSteps): the full path below, which switches threads
+    // after the import. Leaf imports (EnterCriticalSection, HeapAlloc...) are most of a load's
+    // imports; without this a loading thread kept EA's 10 ms audio mixer off the CPU for 100+ ms.
+    const bool slice_over = ex.NativeSliceExpired(now);
+    if (slice_over) ++ex.lifted_stats_.slice_switches;
     // Leaf import: only the integer registers cross over. A blocked attempt (contended critical
     // section) has no side effects and goes the full way below, which retries it.
     // MACKY_LEAF_IMPORTS=0 turns this path off (A/B checks); import tracing needs the full path.
@@ -2313,7 +2367,7 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
         const char* e = std::getenv("MACKY_LEAF_IMPORTS");
         return std::getenv("MACKY_TRACE_IMPORTS_FROM") == nullptr && !(e && e[0] == '0');
     }();
-    if (slot.leaf && slot.entry && leaf_on && !ex.yield_requested_ && !ex.pending_call_.requested &&
+    if (slot.leaf && slot.entry && leaf_on && !slice_over && !ex.yield_requested_ && !ex.pending_call_.requested &&
         !ex.override_return_va_) {
         cpu.regs[0] = s.eax; cpu.regs[1] = s.ecx; cpu.regs[2] = s.edx; cpu.regs[3] = s.ebx;
         cpu.regs[4] = s.esp; cpu.regs[5] = s.ebp; cpu.regs[6] = s.esi; cpu.regs[7] = s.edi;
@@ -2375,8 +2429,9 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
     ++ex.lifted_stats_.import_calls;
     const uint32_t stop = ex.NextNativeReturnSentinel();
     ex.FinishImportReturn(cpu, stop);
-    // Sleep / SwitchToThread: switch now, as RunLoop does on the instruction after an import.
-    if (ex.yield_requested_) ex.ScheduleUnderLifted(cpu, step);
+    // Sleep / SwitchToThread or the end of the slice: switch now, as RunLoop does on the
+    // instruction after an import.
+    if (ex.yield_requested_ || slice_over) ex.ScheduleUnderLifted(cpu, step);
     s.icount += step - now; // the retries and the other threads' work while this one waited
     ex.lifted_frames_.back().handoff_va = 0;
     uint64_t ran = 0;

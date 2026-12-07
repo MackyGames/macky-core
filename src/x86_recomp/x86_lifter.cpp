@@ -279,6 +279,10 @@ using InterpHook = void (*)(X86State& s, uint32_t eip, uint32_t frame_esp);
 // Behaves like the import: the return address is on the guest stack; the hook pops it and the
 // stdcall arguments and leaves the result in eax/edx.
 using ImportHook = void (*)(X86State& s, uint32_t iat_va, const char* name);
+// Host time slice: lifted code calls it on a loop back-edge once icount reaches preempt_at, with
+// eax..edi saved in s. The host may run other guest threads (each on its own host stack) and
+// returns with s as it was, icount advanced by their steps and preempt_at moved to the next slice.
+using PreemptHook = void (*)(X86State& s);
 
 inline void MissingInterp(X86State&, uint32_t eip, uint32_t frame_esp) {
     std::fprintf(stderr, "[macky_lifted] no interpreter hook: eip=0x%08x frame_esp=0x%08x\n", eip, frame_esp);
@@ -289,6 +293,8 @@ inline void MissingImport(X86State&, uint32_t iat_va, const char* name) {
     std::fprintf(stderr, "[macky_lifted] no import hook: %s (IAT 0x%08x)\n", name, iat_va);
     std::abort();
 }
+
+inline void NoPreempt(X86State&) {}
 
 struct alignas(16) V128 {
     uint8_t b[16];
@@ -511,6 +517,8 @@ struct X86State {
     InterpHook interp = &MissingInterp;
     ImportHook import_call = &MissingImport;
     void* host = nullptr;
+    uint64_t preempt_at = ~uint64_t{0}; // icount at which a loop back-edge calls preempt (never by default)
+    PreemptHook preempt = &NoPreempt;
 
     // ---- guest memory ----
     template <class T> T read(uint32_t a) const { T v; std::memcpy(&v, guest_mem + a, sizeof(T)); return v; }
@@ -1034,6 +1042,9 @@ const char* LocalPrelude() {
     (void)mem; (void)frame_esp; (void)eax; (void)ecx; (void)edx; (void)ebx; (void)ebp; (void)esi; (void)edi
 #define MACKY_LX_SAVE do { s.eax = eax; s.ecx = ecx; s.edx = edx; s.ebx = ebx; s.esp = esp; s.ebp = ebp; s.esi = esi; s.edi = edi; } while (0)
 #define MACKY_LX_LOAD do { eax = s.eax; ecx = s.ecx; edx = s.edx; ebx = s.ebx; esp = s.esp; ebp = s.ebp; esi = s.esi; edi = s.edi; } while (0)
+// Before every backward jump (a loop): a time slice the host can take, as a timer interrupt would
+// on Windows (preempt_at stays at its maximum when the host does not slice).
+#define MACKY_LX_PREEMPT do { if (__builtin_expect(s.icount >= s.preempt_at, 0)) { MACKY_LX_SAVE; s.preempt(s); MACKY_LX_LOAD; } } while (0)
 #define MACKY_LX_INLINE inline __attribute__((always_inline))
 namespace macky_lifted {
 namespace lx { // the X86State members of the same name, on the local guest base / esp
@@ -2826,9 +2837,16 @@ private:
         return "kCodeRuns_" + tag + ", " + std::to_string(runs.size()) + "u, kCode_" + tag;
     }
 
-    std::string JumpTo(const X86FunctionCfg& fn, uint32_t t) {
+    // `from`: the start of the block that jumps. A jump back to it or before it closes a loop and
+    // passes the preemption point first (MACKY_LX_PREEMPT), so no native loop keeps the other guest
+    // threads (fibers on this host thread) off the CPU for longer than a host time slice.
+    std::string JumpTo(const X86FunctionCfg& fn, uint32_t t, uint32_t from) {
         if (fn.blocks.count(t)) {
             refs_.insert(t);
+            if (t <= from) {
+                ++res_.preempt_points;
+                return "{ MACKY_LX_PREEMPT; goto " + LabelName(t) + "; }";
+            }
             return "goto " + LabelName(t) + ";";
         }
         if (cfg_.functions.count(t)) return "{ MACKY_LX_SAVE; " + SubName(t) + "(s); return; }";
@@ -2894,7 +2912,7 @@ private:
             cur += in.len;
         }
         auto fall = [&](uint32_t t) {
-            if (t != next_emitted) out << "    " << JumpTo(fn, t) << "\n";
+            if (t != next_emitted) out << "    " << JumpTo(fn, t, b.start_va) << "\n";
         };
         switch (b.end) {
             case X86BlockEnd::FallThrough:
@@ -2905,7 +2923,7 @@ private:
                 fall(last->flow == Flow::Call ? last->call_ret : last->target); // fused push/transfer: R
                 break;
             case X86BlockEnd::CondJump:
-                out << "    if (" << last->cond << ") " << JumpTo(fn, last->target) << "\n";
+                out << "    if (" << last->cond << ") " << JumpTo(fn, last->target, b.start_va) << "\n";
                 fall(b.end_va);
                 break;
             case X86BlockEnd::Return:
@@ -2916,7 +2934,7 @@ private:
                     ++res_.call_like_returns;
                     out << "    { const uint32_t t = pop32(mem, esp); if (esp - 4u != frame_esp && read_u32(mem, esp) == "
                         << H(last->call_ret) << ") { MACKY_LX_SAVE; if (!lifted_dispatch(s, t)) s.interp(s, t, s.esp); MACKY_LX_LOAD;"
-                        << RetCheck(last->call_ret) << " " << JumpTo(fn, last->call_ret) << " }\n"
+                        << RetCheck(last->call_ret) << " " << JumpTo(fn, last->call_ret, b.start_va) << " }\n"
                         << "      s.eip = t; MACKY_LX_SAVE; return; }\n";
                     break;
                 }
@@ -2937,9 +2955,15 @@ private:
             case X86BlockEnd::IndirectJump: {
                 ++res_.indirect_dispatch_sites;
                 std::string sw;
+                bool backward = false;
                 for (uint32_t t : last->local_targets) {
                     refs_.insert(t);
                     sw += "case " + H(t) + ": goto " + LabelName(t) + "; ";
+                    backward = backward || t <= b.start_va;
+                }
+                if (backward) { // a loop through a jump table: one preemption point before the switch
+                    ++res_.preempt_points;
+                    out << "    MACKY_LX_PREEMPT;\n";
                 }
                 for (uint32_t t : last->tail_targets) {
                     if (cfg_.functions.count(t)) sw += "case " + H(t) + ": MACKY_LX_SAVE; " + SubName(t) + "(s); return; ";

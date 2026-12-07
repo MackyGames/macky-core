@@ -174,6 +174,23 @@ class CoreAudioMixer;
 std::atomic<uint64_t> g_host_wait_us{0}; // see DirectSoundHostWaitMicros()
 std::atomic<uint64_t> g_dropped_frames{0}; // see DirectSoundDroppedFrames()
 std::atomic<uint64_t> g_underruns{0}; // see DirectSoundUnderruns()
+std::atomic<int64_t> g_last_pump_us{0};     // see DirectSoundTakeMaxPumpGapMicros()
+std::atomic<uint64_t> g_max_pump_gap_us{0};
+
+int64_t SteadyMicros() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// A producer call (the guest pumped its clock into the FIFO): the longest real-time gap between two.
+void NotePump() {
+    const int64_t now = SteadyMicros();
+    const int64_t last = g_last_pump_us.exchange(now, std::memory_order_relaxed);
+    if (last == 0 || now <= last) return;
+    const uint64_t gap = static_cast<uint64_t>(now - last);
+    uint64_t cur = g_max_pump_gap_us.load(std::memory_order_relaxed);
+    while (gap > cur && !g_max_pump_gap_us.compare_exchange_weak(cur, gap, std::memory_order_relaxed)) {
+    }
+}
 std::atomic<bool> g_dump_device_paused{false}; // see DirectSoundPauseDumpDevice()
 
 class DirectSoundBufferImpl final : public IDirectSoundBuffer, public IDirectSound3DBuffer, public IDirectSound3DListener {
@@ -1154,9 +1171,11 @@ public:
 
     void UseExternalClock() override { mixer_->SetExternal(); }
     void AdvanceClock(uint32_t output_frames) override {
+        NotePump();
         if (output_frames > 0) mixer_->Advance(output_frames);
     }
     uint32_t AdvanceClockNoWait(uint32_t output_frames, uint32_t max_pending) override {
+        NotePump();
         return mixer_->AdvanceNoWait(output_frames, max_pending);
     }
     uint32_t OutputSampleRate() const override { return CoreAudioMixer::kSampleRate; }
@@ -1176,6 +1195,8 @@ uint64_t DirectSoundDroppedFrames() { return g_dropped_frames.load(std::memory_o
 uint64_t DirectSoundHostWaitMicros() { return g_host_wait_us.load(std::memory_order_relaxed); }
 
 uint64_t DirectSoundUnderruns() { return g_underruns.load(std::memory_order_relaxed); }
+
+uint64_t DirectSoundTakeMaxPumpGapMicros() { return g_max_pump_gap_us.exchange(0, std::memory_order_relaxed); }
 
 void DirectSoundPauseDumpDevice(bool paused) { g_dump_device_paused.store(paused, std::memory_order_relaxed); }
 

@@ -188,6 +188,10 @@ public:
     using GuestCallDone = std::function<void(HybridCpuState& cpu, X86HybridExecutor& exec)>;
     void CallGuest(uint32_t fn, std::vector<uint32_t> args, GuestCallDone done = {});
     void RequestYield();
+    // Lifted code switches threads only at hooks; the interpreter does it every 4096 steps. A thread
+    // running native code gets kNativeSliceSteps (1 ms of the 1000 steps/us virtual CPU) before an
+    // import, a hand-off or a loop back-edge gives the next runnable thread (a woken Sleep) its turn.
+    static constexpr uint64_t kNativeSliceSteps = 1000000;
     // Where the import being dispatched returns to (the guest call site): diagnostics.
     uint32_t ImportReturnAddress() const { return import_return_va_; }
     // Virtual step of the current thread when the import was dispatched: diagnostics.
@@ -472,6 +476,7 @@ public:
         uint64_t outer_returns = 0;   // OuterSentinelReturn: a nested run reached an outer run's sentinel
         uint64_t outer_throws = 0;    //   ... from under an import, or unwind-by-return off
         uint64_t unwind_throws = 0;   // LiftedUnwind: error, step budget or thread/process exit under lifted code
+        uint64_t slice_switches = 0;  // native slices ended by kNativeSliceSteps (import, hand-off or loop back-edge)
     };
     // true (default): frames the guest leaves are dropped by plain returns through the lifted
     // code, without a host C++ exception, wherever the lifted-code contract allows it (see
@@ -548,6 +553,18 @@ private:
     void ShutdownFibers();
     static void LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp);
     static void LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name);
+    // s.preempt (a lifted loop's back-edge once icount reached s.preempt_at): ends the slice of a
+    // thread that ran kNativeSliceSteps natively, then moves s.preempt_at to the next slice.
+    static void LiftedPreemptHook(macky_lifted::X86State& s);
+    void PreemptFromLifted(macky_lifted::X86State& s);
+    bool NativeSliceExpired(uint64_t step) const {
+        return step >= slice_start_step_ && step - slice_start_step_ >= kNativeSliceSteps;
+    }
+    // s.preempt_at for a lifted state whose icount counts from step_base: the end of this slice.
+    uint64_t PreemptAt(uint64_t step_base) const {
+        const uint64_t end = slice_start_step_ + kNativeSliceSteps;
+        return end > step_base ? end - step_base : 0u;
+    }
     // Body of s.interp. can_return: called from a lifted s.interp call site (see PendingUnwind);
     // false when an import hook runs guest code (a patched IAT slot) for s.import_call.
     void InterpFromLifted(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp, bool can_return);

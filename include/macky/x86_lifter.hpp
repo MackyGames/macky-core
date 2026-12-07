@@ -190,6 +190,7 @@ struct LiftResult {
     uint32_t push_transfers = 0;     // push/ret and push/jmp sequences lifted as calls or jumps
     uint32_t call_like_returns = 0;  // RETs into the next instruction (computed calls)
     uint32_t verified_functions = 0; // functions with code in LiftOptions::verify_ranges
+    uint32_t preempt_points = 0;     // loop back-edges with a host time-slice check (MACKY_LX_PREEMPT)
     std::map<std::string, uint32_t> unsupported_opcodes;
 };
 
@@ -228,6 +229,8 @@ struct LiftedModuleSources {
  *    lifted function returns. Indirect calls/jumps to unknown targets use the same hook.
  *  - Imports without a native binding call `s.import_call(s, iat_va, "DLL!Name")` with the return
  *    address already pushed; the hook behaves like the import (pops it and stdcall arguments).
+ *  - Every backward jump inside a function (a loop) first checks s.icount >= s.preempt_at and
+ *    then calls `s.preempt(s)`: the host's time slice (other guest threads run meanwhile).
  *  - Inside a body eax..edi and the guest base live in locals (MACKY_LX_ENTER, emitted after
  *    RuntimePrelude() and outside the ABI hash); s.eax..s.edi are only valid at the boundaries
  *    above and at return (MACKY_LX_SAVE before, MACKY_LX_LOAD after).
