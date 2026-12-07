@@ -460,6 +460,63 @@ void TestSimd() {
     std::cout << "[x64_hybrid] SSE/AVX engine (VEX.256, VLMAX, NaN, indefinite) OK" << std::endl;
 }
 
+// SSE4.1 variable blends without VEX (66 0F 38 10/14/15): the mask is implicit in XMM0 and only the top bit of each
+// element (byte / dword / qword) counts. Register and memory sources, mixed masks, and the high YMM half untouched.
+void TestSse41VariableBlend() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xF3, 0x0F, 0x6F, 0x05}); c.RipDisp(kData);          // movdqu xmm0, [mask]
+    c.Emit({0xF3, 0x0F, 0x6F, 0x0D}); c.RipDisp(kData + 0x10);   // movdqu xmm1, [A]
+    c.Emit({0xF3, 0x0F, 0x6F, 0x15}); c.RipDisp(kData + 0x20);   // movdqu xmm2, [B]
+    c.Emit({0x0F, 0x28, 0xD9});                                  // movaps xmm3, xmm1
+    c.Emit({0x0F, 0x28, 0xE1});                                  // movaps xmm4, xmm1
+    c.Emit({0x0F, 0x28, 0xE9});                                  // movaps xmm5, xmm1
+    c.Emit({0x0F, 0x28, 0xF1});                                  // movaps xmm6, xmm1
+    c.Emit({0x0F, 0x28, 0xF9});                                  // movaps xmm7, xmm1
+    c.Emit({0x66, 0x0F, 0x38, 0x10, 0xCA});                      // pblendvb xmm1, xmm2, xmm0
+    c.Emit({0x66, 0x0F, 0x38, 0x10, 0x1D}); c.RipDisp(kData + 0x20); // pblendvb xmm3, [B], xmm0
+    c.Emit({0x66, 0x0F, 0x38, 0x14, 0xE2});                      // blendvps xmm4, xmm2, xmm0
+    c.Emit({0x66, 0x0F, 0x38, 0x14, 0x2D}); c.RipDisp(kData + 0x20); // blendvps xmm5, [B], xmm0
+    c.Emit({0x66, 0x0F, 0x38, 0x15, 0xF2});                      // blendvpd xmm6, xmm2, xmm0
+    c.Emit({0x66, 0x0F, 0x38, 0x15, 0x3D}); c.RipDisp(kData + 0x20); // blendvpd xmm7, [B], xmm0
+    c.Emit({0xF3, 0x0F, 0x7F, 0x0D}); c.RipDisp(kData + 0x40);   // movdqu [..], xmm1
+    c.Emit({0xF3, 0x0F, 0x7F, 0x1D}); c.RipDisp(kData + 0x50);   // xmm3
+    c.Emit({0xF3, 0x0F, 0x7F, 0x25}); c.RipDisp(kData + 0x60);   // xmm4
+    c.Emit({0xF3, 0x0F, 0x7F, 0x2D}); c.RipDisp(kData + 0x70);   // xmm5
+    c.Emit({0xF3, 0x0F, 0x7F, 0x35}); c.RipDisp(kData + 0x80);   // xmm6
+    c.Emit({0xF3, 0x0F, 0x7F, 0x3D}); c.RipDisp(kData + 0x90);   // xmm7
+    c.Emit({0xC3});
+    Setup(ex, c);
+    uint8_t mask[16], a[16], b[16];
+    const uint32_t mdw[4] = {0x80000000u, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x80000001u};
+    std::memcpy(mask, mdw, 16);
+    for (int i = 0; i < 16; ++i) { a[i] = static_cast<uint8_t>(0x11 + i); b[i] = static_cast<uint8_t>(0xA0 + i); }
+    assert(ex.WriteMem(kData, mask, 16) && ex.WriteMem(kData + 0x10, a, 16) && ex.WriteMem(kData + 0x20, b, 16));
+    std::memset(ex.Cpu().ymm[1] + 16, 0xAB, 16); // the legacy-SSE form leaves bits 255:128 alone
+    X64RunResult r = ex.Run(kCode, 200);
+    assert(r.reason == X64StopReason::Returned);
+    for (int i = 16; i < 32; ++i) assert(r.final_cpu.ymm[1][i] == 0xAB);
+    for (int k = 0; k < 6; ++k) {
+        const int es = k < 2 ? 1 : (k < 4 ? 4 : 8);
+        uint8_t got[16], want[16];
+        assert(ex.ReadMem(kData + 0x40 + 0x10 * k, got, 16));
+        for (int i = 0; i < 16 / es; ++i) {
+            const bool pick = (mask[es * i + es - 1] & 0x80) != 0;
+            std::memcpy(want + es * i, (pick ? b : a) + es * i, es);
+        }
+        assert(std::memcmp(got, want, 16) == 0);
+    }
+    // Spot checks against the mask by hand: PBLENDVB takes bytes 3, 11, 12? only where the byte's top bit is set.
+    uint8_t out[16];
+    assert(ex.ReadMem(kData + 0x40, out, 16));
+    assert(out[3] == b[3] && out[2] == a[2] && out[7] == a[7] && out[8] == b[8] && out[15] == b[15] && out[12] == a[12]);
+    assert(ex.ReadMem(kData + 0x70, out, 16)); // BLENDVPS: dwords 0, 2, 3 from B
+    assert(std::memcmp(out, b, 4) == 0 && std::memcmp(out + 4, a + 4, 4) == 0 && std::memcmp(out + 8, b + 8, 8) == 0);
+    assert(ex.ReadMem(kData + 0x90, out, 16)); // BLENDVPD: qword 0 from A (bit 63 clear), qword 1 from B
+    assert(std::memcmp(out, a, 8) == 0 && std::memcmp(out + 8, b + 8, 8) == 0);
+    std::cout << "[x64_hybrid] SSE4.1 PBLENDVB / BLENDVPS / BLENDVPD without VEX OK" << std::endl;
+}
+
 // ---- UCRT printf family (__stdio_common_v*printf*) ----
 // Drives the registered imports through guest code with the real Windows x64 ABI (7 args: 4 in
 // registers + 3 on the stack), so slot reading, stack args and the return value are all exercised.
@@ -2892,7 +2949,8 @@ void TestAomRetoldPrologue() {
     }
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
     macky::SetX64ExceptionTrace(ex, true, 256, std::getenv("MACKY_X64_EXCEPTIONS") != nullptr);
-    X64RunResult r = ex.RunFromEntry(300000000);
+    const char* budget_env = std::getenv("MACKY_X64_AOM_STEPS"); // diagnostics: look past the asserted budget
+    X64RunResult r = ex.RunFromEntry(budget_env ? std::strtoull(budget_env, nullptr, 10) : 400000000);
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
                 ex.Memory().SegmentName(r.rip).c_str(), r.error.c_str());
@@ -2940,6 +2998,10 @@ void TestAomRetoldPrologue() {
                 macky::X64ExceptionTrace(ex).size());
     for (const auto& [code, n] : exc.by_code) std::printf(" 0x%08x x%llu", code, static_cast<unsigned long long>(n));
     std::printf("\n");
+    for (const auto& t : macky::X64ExceptionTrace(ex))
+        std::printf("[x64_hybrid]   trap rip=0x%llx count=%llu\n", (unsigned long long)t.rip, (unsigned long long)t.count);
+    std::printf("[x64_hybrid]   threads=%zu opens=%d\n", stats.threads.size(),
+                (int)std::count_if(ex.ImportLog().begin(), ex.ImportLog().end(), [](const macky::X64ImportCall& c) { return c.function == "NtCreateFile"; }));
     // Distinct imports, in first-call order.
     std::vector<std::string> seen;
     for (const auto& call : ex.ImportLog()) {
@@ -2990,8 +3052,8 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147140000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40);
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 14) {
-        assert(stats.current_initializer == 0x143709580ull);
+    if (stats.initterm_done == 28) {
+        assert(stats.current_initializer == 0x140101630ull);
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped (see the comment above).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -3005,13 +3067,14 @@ void TestAomRetoldPrologue() {
         assert(called("SystemFunction036"));
         // Encrypted functions decrypted on #UD (see the comment above): C000001D only, each taken by the
         // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
-        assert(exc.delivered == 18 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 18);
-        assert(exc.nt_continue == 18 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        assert(exc.delivered == 26 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 26);
+        assert(exc.nt_continue == 26 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1},
             {0x1437a0538ull, 1}, {0x1437a0f58ull, 1}, {0x1437b06f4ull, 2}, {0x1437b0729ull, 2}, {0x1437b0730ull, 2},
-            {0x1437b0933ull, 2}, {0x1437b072aull, 2}, {0x1437a0534ull, 1}};
+            {0x1437b0933ull, 2}, {0x1437b072aull, 2}, {0x1437a0534ull, 1}, {0x14377965bull, 1}, {0x14377093cull, 1},
+            {0x1437735ebull, 1}, {0x14370ca40ull, 1}, {0x14370ca74ull, 1}, {0x14370ca7bull, 1}, {0x14370ca8cull, 1}, {0x14370cb9eull, 1}};
         assert(trace.size() == std::size(traps));
         for (size_t i = 0; i < trace.size(); ++i) {
             assert(trace[i].rip == traps[i].first && trace[i].count == traps[i].second);
@@ -3022,10 +3085,13 @@ void TestAomRetoldPrologue() {
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
         assert(stats.threads.size() == 4 && stats.threads[2].start == 0x1437afe08ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437abd74ull && stats.threads[3].param == 0x2710);
-        // Stop: PBLENDVB (SSE4.1) in the STL's vectorized uint64 minimum, not implemented by the interpreter yet.
-        assert(r.reason == X64StopReason::UnsupportedInstruction);
-        assert(r.rip == 0x1436f7455ull);
-        assert(r.steps == 277831813ull);
+        // The SSE4.1 variable blends (PBLENDVB at 0x1436f7455, in the STL's vectorized uint64 minimum) now run.
+        // Stop: kernel32!GetLogicalProcessorInformation (no shim yet), called from 0x1430580b5 in an initializer
+        // (0x140101630, _initterm #28) with RCX = NULL and RDX = &length on the stack: the usual size query, after
+        // GetSystemInfo and LoadLibraryA / GetProcAddress at 0x143058057..0x14305808c.
+        assert(r.reason == X64StopReason::UnsupportedImport);
+        assert(r.import_function == "GetLogicalProcessorInformation" && r.import_caller_rip == 0x1430580b5ull);
+        assert(r.steps == 369285253ull);
     }
 }
 
@@ -3039,6 +3105,7 @@ int main() {
     TestCallGuest();
     TestHeapAndVirtualMemory();
     TestSimd();
+    TestSse41VariableBlend();
     TestDirectSyscalls();
     TestPrintfFormatter();
     TestPrintfFamily();

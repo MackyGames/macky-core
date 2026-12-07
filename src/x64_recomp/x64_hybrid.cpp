@@ -1437,6 +1437,18 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 commit(r, w);
                 return;
             }
+            case 0x10: case 0x14: case 0x15: { // PBLENDVB / BLENDVPS / BLENDVPD (SSE4.1, mask implicit in XMM0)
+                if (vex || pp != 1) Unsupported();
+                load2(16);
+                const uint8_t* m = Xmm(0);
+                const int es = op == 0x14 ? 4 : (op == 0x15 ? 8 : 1);
+                for (int i = 0; i < 16 / es; ++i) {
+                    const bool pick = (m[es * i + es - 1] & 0x80) != 0;
+                    std::memcpy(r + es * i, (pick ? b : a) + es * i, es);
+                }
+                commit(r, 16);
+                return;
+            }
             case 0x29: case 0x37: { // PCMPEQQ / PCMPGTQ
                 load2(w);
                 for (int i = 0; i < w / 8; ++i) {
