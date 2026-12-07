@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <cassert>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -2135,6 +2137,113 @@ void TestFramesWithoutReturnAddress(const fs::path& dir) {
     std::cout << "[test_x86_recomp] s.interp over data slots and frames left without RET (SecuROM VM) OK\n";
 }
 
+/**
+ * A longjmp out of nested lifted frames, `iterations` times. main (interpreted) saves ESP and
+ * calls X; X -> Y -> Z are lifted and call each other natively; Z calls W, which never ran per
+ * coverage (an s.interp stub, like Sims2EP9's SecuROM stubs whose bytes changed at run time). W
+ * restores main's ESP and jumps back into main's loop: the guest leaves X, Y, Z and W without a
+ * RET, so the host frames of the native call (CallLifted, X, Y, Z, W, the s.interp hook, the
+ * nested interpreter run) are dropped at once (LiftedAbandon). Sims 2's pet creator does this
+ * ~10^5 times a second through SecuROM's stubs.
+ */
+struct LongjmpLoop {
+    macky::PeImage pe;
+    LiftedCall call = nullptr;
+    std::vector<uint32_t> entries; // X, Y, Z (main and W stay in the interpreter)
+};
+constexpr uint32_t kLjX = 0x00401100u, kLjY = 0x00401140u, kLjZ = 0x00401180u, kLjW = 0x004011C0u;
+
+LongjmpLoop BuildLongjmpLoop(const fs::path& dir, uint32_t iterations) {
+    Asm a;
+    const uint32_t loop = a.at;
+    a.Put({0x89, 0x25}); a.U32(kData + 8u);             // loop: mov [kData+8], esp
+    a.Put({0xB8}); a.U32(0x11u);                        //       mov eax, 0x11
+    a.Call(kLjX);                                       //       call X (never returns here)
+    a.Put({0xC7, 0x05}); a.U32(kData + 12u); a.U32(1u); //       mov dword [kData+12], 1
+    const uint32_t cont = a.at;
+    a.Put({0x01, 0x05}); a.U32(kData);                  // cont: add [kData], eax
+    a.Put({0xFF, 0x05}); a.U32(kData + 4u);             //       inc dword [kData+4]
+    a.Put({0x81, 0x3D}); a.U32(kData + 4u); a.U32(iterations); // cmp dword [kData+4], n
+    a.Put({0x0F, 0x82}); a.U32(loop - (a.at + 4));      //       jb loop
+    a.Put({0xC3});                                      //       ret
+    const uint32_t main_end = a.at;
+    a.Org(kLjX);
+    a.Put({0x55, 0x89, 0xE5});                          // X: push ebp; mov ebp, esp
+    a.Put({0x83, 0xC0, 0x01});                          //    add eax, 1
+    a.Call(kLjY);                                       //    call Y
+    a.Put({0x5D, 0xC3});                                //    pop ebp; ret
+    const uint32_t x_end = a.at;
+    a.Org(kLjY);
+    a.Put({0x83, 0xC0, 0x02});                          // Y: add eax, 2
+    a.Call(kLjZ);                                       //    call Z
+    a.Put({0xC3});                                      //    ret
+    const uint32_t y_end = a.at;
+    a.Org(kLjZ);
+    a.Put({0x83, 0xC0, 0x04});                          // Z: add eax, 4
+    a.Call(kLjW);                                       //    call W
+    a.Put({0xC3});                                      //    ret
+    const uint32_t z_end = a.at;
+    a.Org(kLjW);
+    a.Put({0x8B, 0x25}); a.U32(kData + 8u);             // W: mov esp, [kData+8]   (longjmp)
+    a.Put({0xE9}); a.U32(cont - (a.at + 4));            //    jmp cont
+    LongjmpLoop l;
+    assert(l.pe.LoadFromBytes(BuildPe32(a.b)));
+    macky::CoverageMap cov;
+    cov.Reset(l.pe.ImageBase(), l.pe.SizeOfImage());
+    MarkRange(cov, kText, main_end);
+    MarkRange(cov, kLjX, x_end);
+    MarkRange(cov, kLjY, y_end);
+    MarkRange(cov, kLjZ, z_end);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    macky::LiftResult lifted = LiftForHybrid(l.pe, "longjmp_loop", opts, l.entries);
+    assert(lifted.fallback_stubs >= 1); // W
+    l.call = LoadLiftedModule(dir, "longjmp_loop", lifted.cpp_source);
+    assert(l.call);
+    l.entries = {kLjX, kLjY, kLjZ};
+    return l;
+}
+
+/** Correctness: the native run leaves frames like the interpreter, once per iteration. */
+void TestLongjmpOutOfNestedLiftedFrames(const fs::path& dir) {
+    constexpr uint32_t kIters = 50;
+    const LongjmpLoop l = BuildLongjmpLoop(dir, kIters);
+    const HybridRun interp = RunHybrid(l.pe, nullptr, {}, 0x20u);
+    const HybridRun native = RunHybrid(l.pe, l.call, l.entries, 0x20u);
+    uint32_t sum = 0, n = 0, bad = 0;
+    std::memcpy(&sum, native.data.data(), 4);
+    std::memcpy(&n, native.data.data() + 4, 4);
+    std::memcpy(&bad, native.data.data() + 12, 4);
+    assert(n == kIters && bad == 0 && sum == kIters * 0x18u);
+    assert(native.stats.native_calls == kIters && native.stats.interp_handoffs == kIters);
+    assert(native.stats.abandon_throws == kIters);
+    AssertSameState(interp, native, "longjmp out of nested lifted frames");
+    std::cout << "[test_x86_recomp] longjmp out of nested lifted frames (LiftedAbandon) x" << kIters << " OK\n";
+}
+
+/**
+ * Bench (prints, asserts nothing about time): host µs per iteration of the longjmp loop, i.e.
+ * one native call that the guest abandons plus a dozen interpreted steps. MACKY_BENCH_UNWIND_N
+ * sets the iterations (default 20000).
+ */
+void BenchUnwindOutOfLiftedFrames(const fs::path& dir) {
+    uint32_t iters = 20000;
+    if (const char* e = std::getenv("MACKY_BENCH_UNWIND_N")) iters = static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
+    const LongjmpLoop l = BuildLongjmpLoop(dir, iters);
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(l.pe));
+    exec.RegisterLiftedFunctions(l.call, l.entries);
+    const auto t0 = std::chrono::steady_clock::now();
+    const macky::HybridRunResult r = exec.RunFromEntry(0);
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    assert(r.halted_cleanly && r.error.empty());
+    const auto& st = exec.GetLiftedStats();
+    assert(st.native_calls == iters);
+    std::printf("[bench_unwind] %u guest longjmps out of 4 lifted frames: %.2f us each (host throws: abandon=%llu outer=%llu)\n",
+                iters, us / iters, static_cast<unsigned long long>(st.abandon_throws),
+                static_cast<unsigned long long>(st.outer_throws));
+}
+
 int main() {
     auto pe_bytes = BuildSyntheticPe32();
     macky::PeImage pe;
@@ -2241,6 +2350,8 @@ int main() {
     TestDifferentialPushTransfers(temp_dir);
     TestVerifiedRanges(temp_dir);
     TestFramesWithoutReturnAddress(temp_dir);
+    TestLongjmpOutOfNestedLiftedFrames(temp_dir);
+    BenchUnwindOutOfLiftedFrames(temp_dir);
     TestDifferentialNative(temp_dir);
     TestDifferentialRegisterCache(temp_dir);
     TestDifferentialMmxSseConversions(temp_dir);

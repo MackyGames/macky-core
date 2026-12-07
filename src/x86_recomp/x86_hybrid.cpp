@@ -1880,6 +1880,10 @@ void X86HybridExecutor::ReportStalledThreads(uint64_t now) {
     }
 }
 
+namespace {
+uint64_t HostThrows(const X86HybridExecutor::LiftedStats& s) { return s.abandon_throws + s.outer_throws + s.unwind_throws; }
+} // namespace
+
 void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     static const double every_s = [] {
         const char* e = std::getenv("MACKY_PERF_LOG");
@@ -1909,21 +1913,33 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     const double interp = static_cast<double>(lifted_stats_.interp_steps - last.ls.interp_steps);
     std::fprintf(stderr,
                  "[perf] step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM present/s=%.1f virt/wall=%.3f interp=%.1f%% "
-                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk clock=%s catchup=%.0fms/s idle_wait=%.0fms/s\n",
+                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk host_throws/s=%.0f clock=%s catchup=%.0fms/s idle_wait=%.0fms/s\n",
                  static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
                  static_cast<double>(frames - last.frames) / dt, static_cast<double>(virt - last.virt_us) / 1e6 / dt,
                  steps > 0 ? 100.0 * interp / steps : 0.0,
                  static_cast<double>(lifted_stats_.native_calls - last.ls.native_calls) / dt / 1e3,
                  static_cast<double>(lifted_stats_.import_calls - last.ls.import_calls) / dt / 1e3,
                  static_cast<double>(lifted_stats_.interp_handoffs - last.ls.interp_handoffs) / dt / 1e3,
+                 static_cast<double>(HostThrows(lifted_stats_) - HostThrows(last.ls)) / dt,
                  clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
                  static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
                  static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt);
     last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_};
 }
 
+// Developer console (MACKY_DEV_CONSOLE=1): host C++ exceptions through lifted frames, by kind,
+// totals since the run started. One relaxed load per thread switch while the console is off.
+void X86HybridExecutor::PublishUnwindCounters() {
+    static std::chrono::steady_clock::time_point last;
+    if (!devconsole::CountersDue(last)) return;
+    devconsole::PublishCounter("x86.unwind.abandon_throw", static_cast<double>(lifted_stats_.abandon_throws));
+    devconsole::PublishCounter("x86.unwind.outer_throw", static_cast<double>(lifted_stats_.outer_throws));
+    devconsole::PublishCounter("x86.unwind.lifted_throw", static_cast<double>(lifted_stats_.unwind_throws));
+}
+
 void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     MaybeReportPerf(step);
+    PublishUnwindCounters();
     yield_requested_ = false;
     current_step_ = step;
     const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
@@ -2596,7 +2612,10 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             }
             // An outer run's sentinel: the frames in between were left without a RET.
             const uint32_t depth = (cpu.eip - kNativeReturnBase) >> 2;
-            if ((cpu.eip & 3u) == 0 && depth >= 1u && depth < nested_depth_) throw OuterSentinelReturn{cpu.eip, cpu, step};
+            if ((cpu.eip & 3u) == 0 && depth >= 1u && depth < nested_depth_) {
+                ++lifted_stats_.outer_throws;
+                throw OuterSentinelReturn{cpu.eip, cpu, step};
+            }
             res.steps_executed = step;
             res.error = "Guest returned past a lifted native frame (longjmp / SEH unwind across lifted code)";
             return res;
@@ -2613,6 +2632,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         // thread's stack count: the VM also uses ESP as a scratch register (0xffa6943e...).
         if (nested && !lifted_frames_.empty() && cpu.regs[4] > lifted_frames_.back().entry_esp &&
             (seh_watch_lifted_ || IsInGuestStack(cpu.regs[4]))) {
+            ++lifted_stats_.abandon_throws;
             throw LiftedAbandon{cpu, step};
         }
         if ((step & 4095u) == 0 && stop_requested_.load(std::memory_order_relaxed)) {
@@ -2836,6 +2856,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     try {
                         if (CallLifted(cpu, step, lf->second)) { after_native(); continue; }
                     } catch (LiftedUnwind& u) {
+                        ++lifted_stats_.unwind_throws;
                         cpu = u.cpu;
                         step = u.result.steps_executed;
                         if (u.resume) continue; // thread / process exit: handled at the top of the loop

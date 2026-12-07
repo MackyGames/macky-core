@@ -449,6 +449,12 @@ public:
         uint64_t import_calls = 0;    // s.import_call: imports dispatched to the shims
         uint64_t abandoned_frames = 0; // nested runs ended by an outer sentinel (frames left without RET)
         uint64_t interp_steps = 0;     // steps the interpreter loop ran (the rest of the steps ran natively)
+        // Host C++ exceptions that unwind lifted frames. Each one walks every host frame in between
+        // through libunwind + dyld (findImageMappedAt per frame, twice, plus every rethrow): tens
+        // of µs in a process with a big lifted module.
+        uint64_t abandon_throws = 0; // LiftedAbandon: the guest left the innermost native frame without RET
+        uint64_t outer_throws = 0;   // OuterSentinelReturn: a nested run reached an outer run's sentinel
+        uint64_t unwind_throws = 0;  // LiftedUnwind: error, step budget or thread/process exit under lifted code
     };
     const LiftedStats& GetLiftedStats() const { return lifted_stats_; } // since the last RunFromEntry
     // Registers, flags, x87, MMX and SSE between the interpreter and lifted code. MXCSR is not
@@ -508,6 +514,8 @@ private:
     // MACKY_PERF_LOG=<s>: every <s> wall seconds one "[perf]" line with host rates (steps/s,
     // Present/s, share of interpreted steps, native calls, imports, handoffs). Called from ScheduleNext.
     void MaybeReportPerf(uint64_t step);
+    // x86.unwind.* counters for the developer console (see LiftedStats), at most once a second.
+    void PublishUnwindCounters();
     // Host stack switch to thread `to` (its fiber is created on first use). Per-stack executor
     // state (lifted frames, nesting depth, active registers) is saved and restored around it.
     void SwitchHostStack(size_t from, size_t to);
