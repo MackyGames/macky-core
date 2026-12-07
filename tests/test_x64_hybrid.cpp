@@ -2129,6 +2129,18 @@ void TestTimeClockAndZones() {
     assert(e.N("NtQuerySystemTime", {kIn}) == 0); // the real syscall stub
     const uint64_t ft_nt = e.GetU64(kIn);
     assert(ft_nt > ft_b && ft_nt - ft_b < 10000);
+    // NtQueryPerformanceCounter (syscall 0x18) reads the same 10 MHz virtual counter as QueryPerformanceCounter
+    // (VirtualMicros() * 10) and returns the same frequency as QueryPerformanceFrequency.
+    {
+        const uint64_t qpc = e.ex.VirtualMicros() * 10; // what QueryPerformanceCounter returns at this point
+        e.PutU64(kOut, 0);
+        assert(e.N("NtQueryPerformanceCounter", {kIn2, kOut}) == 0);
+        const uint64_t nt = e.GetU64(kIn2);
+        assert(e.GetU64(kOut) == 10000000ull && nt > qpc && nt - qpc < 10000);
+        assert(e.N("NtQueryPerformanceCounter", {kIn2, 0}) == 0 && e.GetU64(kIn2) > nt); // Frequency is optional
+        assert(e.N("NtQueryPerformanceCounter", {0, kOut}) == 0xC0000005u);              // Counter is not
+        assert(e.Fn("ntdll.dll", "NtQueryPerformanceCounter") != 0);
+    }
     {
         e.PutU64(kIn, ft_nt);
         e.N("RtlTimeToTimeFields", {kIn, kOut});

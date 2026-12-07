@@ -2860,6 +2860,15 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, 1);
         return e.WriteU64(e.Arg(0), 10000000ull);
     });
+    // NtQueryPerformanceCounter(PLARGE_INTEGER Counter, PLARGE_INTEGER Frequency OPTIONAL), syscall 0x18: the same
+    // 10 MHz counter on the virtual clock as QueryPerformanceCounter / _Query_perf_counter (AoMRT's anti-tamper
+    // thread 0x1437afe08 calls it directly, from its syscall gadget, in its 60 s check).
+    ex.RegisterSyscall("NtQueryPerformanceCounter", [st](X64HybridExecutor& e) -> uint32_t {
+        const uint64_t counter = e.SyscallArg(0), frequency = e.SyscallArg(1);
+        if (!e.WriteU64(counter, VirtualMicros(*st, e) * 10)) return kStatusAccessViolation;
+        if (frequency && !e.WriteU64(frequency, 10000000ull)) return kStatusAccessViolation;
+        return kStatusSuccess;
+    });
     reg("GetTickCount", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, (VirtualMicros(*st, e) / 1000) & 0xFFFFFFFFull);
         return true;

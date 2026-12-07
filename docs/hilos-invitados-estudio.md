@@ -304,6 +304,8 @@ Antes: 369 303 088 pasos, parada en `GetLogicalProcessorInformation`. Ahora: **3
 
 **Rebasada sobre `main` `dd4aaae`** (topología de CPU, locales UCRT, `LdrLoadDll`...): **388 674 719 pasos** en total; el principal da **388 431 938** (los 388 431 917 de `main` + 21 de los callbacks TLS) y para primero, como en `main`, en `iphlpapi!GetAdaptersInfo` (2028/7 109 de `_initterm`, inicializador `0x140113d84`), a **3,89 s** de reloj virtual (100 pasos = 1 µs). 92 `#UD` (36 del principal), 72 direcciones distintas. Los cuatro secundarios quedan bloqueados como arriba: los del anti-tamper arrancaron a ~2,74 s virtuales (paso 274 M), así que sus primeros vencimientos (B a ~4,24 s, A a ~4,74 s) todavía no llegan; el hilo A no alcanza `NtQueryPerformanceCounter` antes que el principal (eso pasa hacia los 60 s virtuales).
 
+**`NtQueryPerformanceCounter` (syscall 0x18) implementado** sobre el reloj virtual (10 MHz, como `QueryPerformanceCounter`). Experimento con el principal dormido 300 s virtuales en `GetAdaptersInfo` [C]: el hilo A pasa su chequeo de 60 s (7 `NtQueryPerformanceCounter`, `SystemFunction036`, `malloc`/`memcmp`) y el anti-tamper crea más hilos (`0x14378dc1c`, que termina; `0x1437a5c98`, y otros que esperan el evento `0x138`). La corrida para en **`kernelbase!TerminateThread`** (import sin shim, 441 331 712 pasos): terminar otro hilo es el paso 4 del plan, y ese es el próximo muro de los hilos cuando el principal avance.
+
 ## Fuentes
 
 - Código: `include/macky/x64_recomp/x64_hybrid.hpp`, `src/x64_recomp/x64_hybrid.cpp`, `src/x64_recomp/x64_shims_crt.cpp`, `src/x64_recomp/x64_exceptions.cpp`, `include/macky/x64_recomp/x64_shims_user32_windows.hpp`, `include/macky/x86_hybrid.hpp`.
