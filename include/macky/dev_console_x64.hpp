@@ -27,12 +27,8 @@ ProbeSample ProbeFromX64State(const X64LiveState& s);
 // Reads the live numbers of `exec` (must outlive the probe). `running` is the host's flag for "the
 // emulation thread is inside Run": the executor itself does not say.
 //
-// TODO(x64 threads): StepsExecuted() and Cpu().rip are plain fields written by the emulation
-// thread, so these reads are a benign data race and may be stale (the interpreter can keep them in
-// registers between yields). It can raise a false "possibly hung". Replace with the atomic
-// X64HybridExecutor::ProbeLive() that dev_console needs (see the report of this change):
-//   struct LiveProbe { uint64_t steps; uint64_t rip; uint32_t guest_threads; };
-//   LiveProbe ProbeLive() const;   // relaxed atomic loads, the same as the x86 executor has
+// Reads X64HybridExecutor::ProbeLive() (relaxed atomics: total steps of every guest thread, last
+// RIP, live guest threads), safe from the UI thread while guest threads run.
 std::function<ProbeSample()> MakeX64Probe(const X64HybridExecutor& exec, const std::atomic<bool>* running);
 
 }  // namespace macky::devconsole

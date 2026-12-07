@@ -21,9 +21,11 @@ std::function<ProbeSample()> MakeX64Probe(const X64HybridExecutor& exec, const s
     return [e, running]() {
         X64LiveState s;
         s.running = running ? running->load(std::memory_order_relaxed) : true;
-        s.steps = e->StepsExecuted();
-        s.rip = __atomic_load_n(&e->Cpu().rip, __ATOMIC_RELAXED);
-        s.guest_threads = 0;  // TODO(x64 threads): no accessor yet
+        // ProbeLive: relaxed atomic reads, safe from the UI thread while guest threads run.
+        const X64HybridExecutor::ProbeSnapshot live = e->ProbeLive();
+        s.steps = live.total_steps;
+        s.rip = live.last_rip;
+        s.guest_threads = live.live_threads;
         return ProbeFromX64State(s);
     };
 }
