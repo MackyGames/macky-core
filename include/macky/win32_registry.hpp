@@ -9,7 +9,10 @@
 #include "macky/win32_system.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace macky {
@@ -102,6 +105,16 @@ public:
     void FlushHkcu();
 };
 
+// The guest's architecture. Both run on the same emulated 64-bit Windows 10 (the x86 shims answer
+// IsWow64Process TRUE, x86_shims_kernel.cpp "IsWow64Process"); what changes is the CPU each
+// executor's CPUID describes, so CentralProcessor\0 follows the executor that runs.
+enum class WindowsGuestArch : uint8_t { X86, X64 };
+
+// CPUID leaf 1 EAX (family / model / stepping) of each executor. Both executors say GenuineIntel
+// (leaf 0) and have no brand-string leaves (0x80000002..4) nor a frequency leaf (0x16).
+inline constexpr uint32_t kX86CpuidSignature = 0x000006F2u; // x86_hybrid.cpp CPUID: family 6 model 15 stepping 2
+inline constexpr uint32_t kX64CpuidSignature = 0x000306C3u; // x64_hybrid.cpp Interp::Cpuid: family 6 model 60 stepping 3
+
 // What a Windows 10 22H2 PC with the Mac's GPU shows in the registry. Defaults agree with the rest
 // of the runtime: build 19045 (x64_hybrid.cpp KUSER_SHARED_DATA NtBuildNumber), WDDM 2.7 and the
 // UMD path D3DKMTQueryAdapterInfo reports (x64_d3d12_bridge.cpp, KMTQAITYPE 1 / 13), the DXGI
@@ -111,6 +124,7 @@ struct WindowsRegistryIdentity {
     uint32_t gpu_vendor_id = 0x106Bu;         // DXGI_ADAPTER_DESC1::VendorId
     std::string cpu_name;                     // empty: the host's machdep.cpu.brand_string
     std::string machine_model;                // empty: the host's hw.model
+    WindowsGuestArch arch = WindowsGuestArch::X64; // picks the CPUID signature of CentralProcessor\0
 };
 
 inline constexpr uint32_t kWindowsBuildNumber = 19045;   // Windows 10 22H2
@@ -121,12 +135,43 @@ inline constexpr const char* kUmdPathWow = "C:\\Windows\\SysWOW64\\macky_metal_u
 inline constexpr const char* kDisplayClassKey =
     "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
 
+// "Intel64 Family 6 Model 60 Stepping 3": CentralProcessor\0 Identifier for a CPUID leaf 1 EAX, as
+// 64-bit Windows writes it (a WOW64 process reads the same, HARDWARE is not redirected).
+std::string WindowsCpuIdentifier(uint32_t cpuid_signature);
+
 /**
- * Writes the Windows/DirectX/GPU/CPU keys under HKLM (DirectX, Windows NT\CurrentVersion, the
- * display class key, CentralProcessor\0, SystemInformation) and the empty Khronos OpenCL / Vulkan
- * ICD lists. Overwrites those values; leaves every other key alone. Thread-safe.
+ * Writes the Windows/DirectX/GPU/CPU keys under HKLM (DirectX, Direct3D, Windows NT\CurrentVersion,
+ * the display class key, CentralProcessor\0, SystemInformation), the empty Khronos OpenCL / Vulkan
+ * ICD lists, and HKCU Internet Settings. HKLM values are overwritten (the host re-seeds HKLM every
+ * launch); HKCU only gets the values it lacks, so what the game saved (EnableHkcuPersistence) wins,
+ * and the seed does not by itself rewrite the HKCU file. Every other key is left alone. Thread-safe.
+ *
+ * One view for both architectures: no Wow6432Node. A 32-bit guest opening HKLM\SOFTWARE\X finds
+ * what the host seeded at SOFTWARE\X, as on Wine when SOFTWARE has no Wow6432Node child (see
+ * win32_registry.cpp, "WOW64").
  */
 void SeedWindowsRegistry(const WindowsRegistryIdentity& id = {});
+
+// Who the seeded registry says the machine is, by default: the DXGI adapter's Description and
+// VendorId (DxgiFactory::EnumAdapters(0); "Apple GPU" / 0x106B without Metal), the host CPU brand
+// and model, and `arch`.
+using WindowsRegistryIdentityFn = std::function<WindowsRegistryIdentity()>;
+WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch);
+
+// The one place an executor seeds the registry: Ensure() runs SeedWindowsRegistry(identity()) the
+// first time and does nothing after. Each executor owns one and calls Ensure() before every
+// registry export (x86_shims_win32_ui.cpp, x64_shims_user32_registry.cpp).
+class WindowsRegistrySeed {
+public:
+    explicit WindowsRegistrySeed(WindowsRegistryIdentityFn identity) : identity_(std::move(identity)) {}
+    void Ensure() {
+        std::call_once(once_, [this] { SeedWindowsRegistry(identity_()); });
+    }
+
+private:
+    std::once_flag once_;
+    WindowsRegistryIdentityFn identity_;
+};
 
 // ---- narrow (A) API ----------------------------------------------------------------------------
 

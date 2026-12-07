@@ -353,9 +353,70 @@ void TestWindowAndDpi() {
 
 } // namespace
 
+// ---- the Windows / hardware seed for an x64 guest ----------------------------------------------
+
+// CentralProcessor\0 matches this executor's CPUID; Direct3D and HKCU Internet Settings exist; the
+// same keys read back through the x86 entry points (the one store, no Wow6432Node).
+void TestSeedX64() {
+    macky::Win32Registry::Instance().Clear();
+    Guest g;
+    const uint8_t code[] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2, 0xC3}; // mov eax, 1; cpuid; ret
+    assert(g.ex.WriteMem(kCode + 0x100, code, sizeof(code)));
+    assert(g.ex.Run(kCode + 0x100, 0).reason == X64StopReason::Returned);
+    const uint32_t sig = static_cast<uint32_t>(g.ex.Cpu().gpr[macky::X64CpuState::RAX]);
+    assert(sig == macky::kX64CpuidSignature);
+
+    const uint64_t cpu = g.OpenW(kHklm, u"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0");
+    assert(N(g.QueryW(cpu, u"Identifier")) == macky::WindowsCpuIdentifier(sig));
+    assert(g.QueryW(cpu, u"Identifier") == u"Intel64 Family 6 Model 60 Stepping 3");
+    assert(g.QueryW(cpu, u"VendorIdentifier") == u"GenuineIntel");
+    assert(g.QueryDword(cpu, "~MHz") == 3200);
+    g.Adv("RegCloseKey", {cpu});
+
+    // Direct3D: the key, no values.
+    const uint64_t d3d = g.OpenW(kHklm, u"SOFTWARE\\Microsoft\\Direct3D");
+    const uint64_t nval = g.Alloc(4);
+    g.ex.WriteU32(nval, 7);
+    assert(g.Adv("RegQueryInfoKeyW", {d3d, 0, 0, 0, 0, 0, 0, nval, 0, 0, 0, 0}) == 0 && g.R32(nval) == 0);
+    g.Adv("RegCloseKey", {d3d});
+
+    // Internet Settings: no proxy, and nothing that would name one.
+    const uint64_t inet = g.OpenW(kHkcu, u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    assert(g.QueryDword(inet, "ProxyEnable") == 0);
+    const uint64_t cb = g.Alloc(4);
+    for (const char* absent : {"ProxyServer", "ProxyOverride", "AutoConfigURL"})
+        assert(g.Adv("RegQueryValueExA", {inet, g.A(absent), 0, 0, 0, cb}) == kErrorFileNotFound);
+    g.Adv("RegCloseKey", {inet});
+
+    // The x86 entry points read the same values.
+    macky::HKEY k = nullptr;
+    assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0,
+                                macky::KEY_READ, &k) == 0);
+    char buf[64] = {};
+    macky::DWORD n = sizeof(buf), type = 0;
+    assert(macky::RegQueryValueExA(k, "Identifier", nullptr, &type, reinterpret_cast<macky::LPBYTE>(buf), &n) == 0);
+    assert(type == macky::REG_SZ && std::string(buf) == "Intel64 Family 6 Model 60 Stepping 3");
+    macky::RegCloseKey(k);
+    assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Direct3D", 0, macky::KEY_READ, &k) == 0);
+    macky::RegCloseKey(k);
+
+    // Identifier for each executor's signature, and the seed per architecture.
+    assert(macky::WindowsCpuIdentifier(macky::kX86CpuidSignature) == "Intel64 Family 6 Model 15 Stepping 2");
+    macky::WindowsRegistryIdentity x86;
+    x86.arch = macky::WindowsGuestArch::X86;
+    macky::SeedWindowsRegistry(x86);
+    assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0,
+                                macky::KEY_READ, &k) == 0);
+    n = sizeof(buf);
+    assert(macky::RegQueryValueExA(k, "Identifier", nullptr, &type, reinterpret_cast<macky::LPBYTE>(buf), &n) == 0);
+    assert(std::string(buf) == "Intel64 Family 6 Model 15 Stepping 2");
+    macky::RegCloseKey(k);
+}
+
 int main() {
     TestAomKeys();
     TestSharedWithX86();
+    TestSeedX64();
     TestWindowAndDpi();
     std::printf("test_x64_user32_registry: OK\n");
     return 0;

@@ -4,6 +4,7 @@
 
 #include "macky/d3d9.hpp"
 #include "macky/pe_loader.hpp"
+#include "macky/win32_registry.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_ui_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -14,7 +15,10 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -483,6 +487,115 @@ void TestClipboardHandleFromPasteboard() {
 
 } // namespace
 
+// The Windows / hardware seed reaches a 32-bit guest: its first registry call seeds
+// (macky::WindowsRegistrySeed), CentralProcessor\0 matches the CPUID this executor answers, the
+// keys Sims 2 asked for exist at their plain paths (one view, no Wow6432Node), the game's own HKLM
+// keys are still found and the game's saved HKCU value wins over the seed.
+void TestRegistrySeedX86() {
+    namespace fs = std::filesystem;
+    macky::Win32Registry& reg = macky::Win32Registry::Instance();
+    reg.Clear();
+    const fs::path hkcu_file = fs::temp_directory_path() / "macky_test_x86_registry_seed_hkcu.json";
+    fs::remove(hkcu_file);
+    reg.EnableHkcuPersistence(hkcu_file.string());
+    // What the game repo writes before running the guest (sims2-mac SeedSims2Registry) and what a
+    // previous session saved in HKCU.
+    macky::HKEY k = nullptr;
+    assert(macky::RegCreateKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\EA GAMES\\The Sims 2", 0, nullptr, 0,
+                                  macky::KEY_ALL_ACCESS, nullptr, &k, nullptr) == 0);
+    const char dir[] = "C:\\Base\\";
+    assert(macky::RegSetValueExA(k, "Install Dir", 0, macky::REG_SZ, reinterpret_cast<const macky::BYTE*>(dir), sizeof(dir)) == 0);
+    macky::RegCloseKey(k);
+    assert(macky::RegCreateKeyExA(macky::HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                                  0, nullptr, 0, macky::KEY_ALL_ACCESS, nullptr, &k, nullptr) == 0);
+    const macky::DWORD saved_proxy = 1;
+    assert(macky::RegSetValueExA(k, "ProxyEnable", 0, macky::REG_DWORD, reinterpret_cast<const macky::BYTE*>(&saved_proxy), 4) == 0);
+    macky::RegCloseKey(k);
+    auto read_file = [&] {
+        std::ifstream in(hkcu_file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string hkcu_before = read_file();
+    assert(!hkcu_before.empty());
+
+    Harness h;
+    const int cpuid = h.Raw({0xB8, 0x01, 0x00, 0x00, 0x00, 0x0F, 0xA2}); // mov eax, 1; cpuid
+    const int open_cpu = h.Call("RegOpenKeyExA", {0, 1, 2, 3, 4});
+    const int q_id = h.Call("RegQueryValueExA", {20, 5, 2, 6, 7, 8});
+    const int q_vendor = h.Call("RegQueryValueExA", {20, 9, 2, 6, 10, 11});
+    const int q_mhz = h.Call("RegQueryValueExA", {20, 12, 2, 6, 13, 14});
+    const int q_id_w = h.Call("RegQueryValueExW", {20, 15, 2, 6, 16, 17});
+    const int q_name = h.Call("RegQueryValueExA", {20, 35, 2, 6, 36, 37});
+    const int open_d3d = h.Call("RegOpenKeyExW", {0, 18, 2, 3, 19});
+    const int open_game = h.Call("RegOpenKeyExA", {0, 22, 2, 3, 23});
+    const int q_dir = h.Call("RegQueryValueExA", {24, 25, 2, 6, 26, 27});
+    const int open_inet = h.Call("RegOpenKeyExA", {28, 29, 2, 3, 30});
+    const int q_proxy = h.Call("RegQueryValueExA", {31, 32, 2, 6, 33, 34});
+    h.Load();
+    auto out_slot = [](int i) { return kArgs + 4u * static_cast<uint32_t>(i); };
+    auto buf = [&](int buf_arg, int cb_arg, uint32_t n) {
+        h.SetArg(buf_arg, h.Alloc(n));
+        const uint32_t cb = h.Alloc(4);
+        h.exec.WriteGuestU32(cb, n);
+        h.SetArg(cb_arg, cb);
+    };
+    h.SetArg(0, 0x80000002u); // HKEY_LOCAL_MACHINE
+    h.SetArg(1, h.AllocStr("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"));
+    h.SetArg(2, 0);
+    h.SetArg(3, 0x20019u); // KEY_READ
+    h.SetArg(4, out_slot(20));
+    h.SetArg(5, h.AllocStr("Identifier"));
+    h.SetArg(6, h.Alloc(4));
+    buf(7, 8, 128);
+    h.SetArg(9, h.AllocStr("VendorIdentifier"));
+    buf(10, 11, 64);
+    h.SetArg(12, h.AllocStr("~MHz"));
+    buf(13, 14, 4);
+    h.SetArg(15, h.AllocWide(u"Identifier"));
+    buf(16, 17, 256);
+    h.SetArg(18, h.AllocWide(u"SOFTWARE\\Microsoft\\Direct3D"));
+    h.SetArg(19, out_slot(21));
+    h.SetArg(22, h.AllocStr("SOFTWARE\\EA GAMES\\The Sims 2"));
+    h.SetArg(23, out_slot(24));
+    h.SetArg(25, h.AllocStr("Install Dir"));
+    buf(26, 27, 64);
+    h.SetArg(28, 0x80000001u); // HKEY_CURRENT_USER
+    h.SetArg(29, h.AllocStr("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"));
+    h.SetArg(30, out_slot(31));
+    h.SetArg(32, h.AllocStr("ProxyEnable"));
+    buf(33, 34, 4);
+    h.SetArg(35, h.AllocStr("ProcessorNameString"));
+    buf(36, 37, 128);
+    h.Run();
+    auto arg = [&](int i) { return h.Rd(out_slot(i)); };
+
+    // CPUID of this executor and the registry say the same CPU.
+    const uint32_t sig = h.Result(cpuid);
+    assert(sig == macky::kX86CpuidSignature);
+    assert(h.Result(open_cpu) == 0u);
+    assert(h.Result(q_id) == 0u && h.RdStr(arg(7)) == macky::WindowsCpuIdentifier(sig));
+    assert(h.RdStr(arg(7)) == "Intel64 Family 6 Model 15 Stepping 2");
+    assert(h.Result(q_id_w) == 0u && h.RdWide(arg(16)) == u"Intel64 Family 6 Model 15 Stepping 2");
+    assert(h.Result(q_vendor) == 0u && h.RdStr(arg(10)) == "GenuineIntel");
+    assert(h.Result(q_mhz) == 0u && h.Rd(arg(13)) == 3200u);
+    assert(h.Result(q_name) == 0u && !h.RdStr(arg(36)).empty());
+    // Direct3D at its plain path (W API), the game's key still where the game wrote it.
+    assert(h.Result(open_d3d) == 0u);
+    assert(h.Result(open_game) == 0u && h.Result(q_dir) == 0u && h.RdStr(arg(26)) == "C:\\Base\\");
+    // HKCU: the saved ProxyEnable = 1 is kept, and the seed did not rewrite the file.
+    assert(h.Result(open_inet) == 0u && h.Result(q_proxy) == 0u && h.Rd(arg(33)) == 1u);
+    assert(read_file() == hkcu_before);
+    for (const std::string& m : reg.MissingReads()) {
+        assert(m.find("CentralProcessor") == std::string::npos && m.find("Direct3D") == std::string::npos &&
+               m.find("Internet Settings") == std::string::npos);
+    }
+
+    reg.EnableHkcuPersistence("");
+    fs::remove(hkcu_file);
+    reg.Clear();
+    std::cout << "[test_x86_shims_ui] registry seed for an x86 guest OK.\n";
+}
+
 int main() {
     TestPureHelpers();
     TestSpiAndMetrics();
@@ -492,6 +605,7 @@ int main() {
     TestClipboardCopyFromGame();
     TestClipboardPasteIntoGame();
     TestClipboardHandleFromPasteboard();
+    TestRegistrySeedX86();
     std::cout << "[test_x86_shims_ui] all OK.\n";
     return 0;
 }

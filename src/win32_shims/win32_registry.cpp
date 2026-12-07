@@ -7,6 +7,8 @@
 
 #include "macky/win32_registry.hpp"
 
+#include "macky/dxgi/dxgi_device.hpp"
+
 #include <sys/sysctl.h>
 
 #include <algorithm>
@@ -399,6 +401,19 @@ HKEY SeedKey(const char* path) {
     return k;
 }
 
+// HKCU\<path>[name] = data only if the value is missing. Not marked dirty: a seed alone does not
+// rewrite the HKCU file (EnableHkcuPersistence); the next guest write saves it with the rest.
+void SeedUserValueIfMissing(const char* path, const char* name, DWORD type, std::vector<BYTE> data) {
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const std::string key = s.CreatePath("hkcu", SplitSubKey(path));
+    auto [it, inserted] = s.keys[key].values.try_emplace(ToLowerAscii(name));
+    if (!inserted) return;
+    it->second.type = type;
+    it->second.data = std::move(data);
+    it->second.name = name;
+}
+
 std::string Sysctl(const char* name) {
     char buf[256] = {};
     size_t len = sizeof(buf) - 1;
@@ -724,6 +739,10 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
         SetValue(k, "InstalledVersion", REG_BINARY, {0, 0, 0, 9, 0, 0, 0, 0});
         RegCloseKey(k);
     }
+    // Direct3D: on a clean Windows 10 22H2 the key exists. The values the D3D runtime reads there
+    // (LoadDebugRuntime, DisableMMX, FlipNoVsync, ...) are absent unless a developer tool sets them,
+    // and absent means the runtime default, so the key stays empty.
+    if (HKEY k = SeedKey("SOFTWARE\\Microsoft\\Direct3D")) RegCloseKey(k);
     // Windows 10 22H2 (build 19045, the executor's KUSER_SHARED_DATA NtBuildNumber). AoMRT_s.exe
     // needs ReleaseId >= 1803 / build >= 17134 ("Windows 10 Version Out of Date" string).
     if (HKEY k = SeedKey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")) {
@@ -760,13 +779,15 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
         SeedSz(k, "ProviderName", "Apple");
         RegCloseKey(k);
     }
-    // The CPU the x64 executor's CPUID describes (GenuineIntel, family 6 model 0x3C stepping 3);
-    // the brand string is the host's (CPUID has no brand leaves).
+    // The CPU the running executor's CPUID describes: GenuineIntel (leaf 0 of both) and the leaf 1
+    // signature (kX86CpuidSignature / kX64CpuidSignature). Neither CPUID has brand-string leaves,
+    // so ProcessorNameString is the host's brand; ~MHz has no CPUID source either (no leaf 0x16).
     if (HKEY k = SeedKey("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0")) {
+        const uint32_t sig = id.arch == WindowsGuestArch::X86 ? kX86CpuidSignature : kX64CpuidSignature;
         const std::string brand = id.cpu_name.empty() ? Sysctl("machdep.cpu.brand_string") : id.cpu_name;
         SeedSz(k, "ProcessorNameString", brand.empty() ? "Apple Silicon" : brand);
         SeedSz(k, "VendorIdentifier", "GenuineIntel");
-        SeedSz(k, "Identifier", "Intel64 Family 6 Model 60 Stepping 3");
+        SeedSz(k, "Identifier", WindowsCpuIdentifier(sig));
         SeedDword(k, "~MHz", 3200); // PROVISIONAL: Apple Silicon does not publish a clock
         RegCloseKey(k);
     }
@@ -780,6 +801,54 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
     for (const char* p : {"SOFTWARE\\Khronos\\OpenCL\\Vendors", "SOFTWARE\\Khronos\\Vulkan\\Drivers"}) {
         if (HKEY k = SeedKey(p)) RegCloseKey(k);
     }
+    // WinINet's per-user settings: no proxy. ProxyEnable = 0 is what WinINet itself writes when
+    // the value is missing and no proxy is configured (Wine dlls/wininet/internet.c
+    // INTERNET_LoadProxySettings). ProxyServer, ProxyOverride and AutoConfigURL stay absent: no
+    // proxy server, no bypass list, no PAC script. Only added if missing (the game's HKCU wins).
+    {
+        const uint32_t zero = 0;
+        std::vector<BYTE> b(4);
+        std::memcpy(b.data(), &zero, 4);
+        SeedUserValueIfMissing("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", "ProxyEnable",
+                               REG_DWORD, std::move(b));
+    }
+}
+
+// WOW64: on 64-bit Windows a 32-bit process opening HKLM\SOFTWARE\X is sent to
+// SOFTWARE\Wow6432Node\X. Wine redirects only through a key that has a Wow6432Node child
+// (server/registry.c key_lookup_name l. 606: `found->wow6432node && !is_wow6432node(...)`, the
+// child linked in key_link_name l. 644-646; dlls/kernelbase/registry.c open_subkey l. 241-247,
+// where open_wow6432node l. 154-162 returns the key itself when there is no child). Without a
+// Wow6432Node child the 32-bit process reads the plain path. This store has no Wow6432Node and
+// ignores KEY_WOW64_32KEY / KEY_WOW64_64KEY, so both architectures read one view, the Wine case
+// with no Wow6432Node: the host seeds every key once at its plain path (SeedWindowsRegistry here,
+// the game's own keys in its repo) and an x86 guest finds HKLM\SOFTWARE\Microsoft\Direct3D and
+// HKLM\SOFTWARE\EA GAMES\... where they were written. A Wow6432Node copy would only matter if the
+// store redirected, and then it would hide the game's keys seeded at the plain path.
+
+std::string WindowsCpuIdentifier(uint32_t sig) {
+    // CPUID leaf 1 EAX: stepping [3:0], model [7:4], family [11:8], extended model [19:16],
+    // extended family [27:20]. Displayed family / model as the Intel SDM defines them.
+    const uint32_t base_family = (sig >> 8) & 0xFu;
+    const uint32_t family = base_family == 0xFu ? base_family + ((sig >> 20) & 0xFFu) : base_family;
+    uint32_t model = (sig >> 4) & 0xFu;
+    if (base_family == 0x6u || base_family == 0xFu) model |= ((sig >> 16) & 0xFu) << 4;
+    return "Intel64 Family " + std::to_string(family) + " Model " + std::to_string(model) + " Stepping " +
+           std::to_string(sig & 0xFu);
+}
+
+WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch) {
+    WindowsRegistryIdentity id;
+    id.arch = arch;
+    dxgi::DxgiFactory f;
+    std::unique_ptr<dxgi::DxgiAdapter> a;
+    if (f.EnumAdapters(0, &a) == dxgi::S_OK && a) {
+        dxgi::DXGI_ADAPTER_DESC1 d{};
+        a->GetDesc1(&d);
+        id.gpu_name = a->Name();
+        id.gpu_vendor_id = d.VendorId;
+    }
+    return id;
 }
 
 // ---- A API -------------------------------------------------------------------------------------

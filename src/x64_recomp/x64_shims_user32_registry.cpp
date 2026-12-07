@@ -58,22 +58,11 @@ bool ReadDword(const X64HybridExecutor& e, uint64_t va, DWORD& v) { return va &&
 // ---- registry ----------------------------------------------------------------------------------
 
 struct RegState {
-    std::once_flag seeded;
-    X64RegistryIdentityFn identity;
+    explicit RegState(X64RegistryIdentityFn identity) : seed(std::move(identity)) {}
+    WindowsRegistrySeed seed;
 };
 
-WindowsRegistryIdentity DefaultIdentity() {
-    WindowsRegistryIdentity id;
-    dxgi::DxgiFactory f;
-    std::unique_ptr<dxgi::DxgiAdapter> a;
-    if (f.EnumAdapters(0, &a) == dxgi::S_OK && a) {
-        dxgi::DXGI_ADAPTER_DESC1 d{};
-        a->GetDesc1(&d);
-        id.gpu_name = a->Name();
-        id.gpu_vendor_id = d.VendorId;
-    }
-    return id;
-}
+WindowsRegistryIdentity DefaultIdentity() { return DefaultWindowsRegistryIdentity(WindowsGuestArch::X64); }
 
 // Value data: the guest buffer is copied to the host and back (at most kMaxData bytes).
 struct DataBuf {
@@ -99,13 +88,12 @@ std::map<const X64HybridExecutor*, std::weak_ptr<RegState>> g_reg;
 
 void RegisterRegistry(X64HybridExecutor& ex, X64RegistryIdentityFn identity) {
     using H = X64HybridExecutor::ImportHandler;
-    auto st = std::make_shared<RegState>();
-    st->identity = identity ? std::move(identity) : X64RegistryIdentityFn(DefaultIdentity);
+    auto st = std::make_shared<RegState>(identity ? std::move(identity) : X64RegistryIdentityFn(DefaultIdentity));
     {
         std::lock_guard<std::mutex> lock(g_reg_mu);
         g_reg[&ex] = st;
     }
-    auto seed = [st] { std::call_once(st->seeded, [&] { SeedWindowsRegistry(st->identity()); }); };
+    auto seed = [st] { st->seed.Ensure(); };
     // Every registry export: seed once, run, return the LSTATUS in EAX.
     auto reg = [&ex, seed](const char* name, std::function<LSTATUS(X64HybridExecutor&)> body) {
         H h = [seed, body](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -557,7 +545,7 @@ void X64EnsureRegistrySeeded(const X64HybridExecutor& ex) {
         if (it != g_reg.end()) st = it->second.lock();
     }
     if (st) {
-        std::call_once(st->seeded, [&] { SeedWindowsRegistry(st->identity()); });
+        st->seed.Ensure();
     } else {
         static std::once_flag fallback;
         std::call_once(fallback, [] { SeedWindowsRegistry(DefaultIdentity()); });

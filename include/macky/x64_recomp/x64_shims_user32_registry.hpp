@@ -9,9 +9,9 @@
 
 namespace macky {
 
-// Who the seeded registry says the machine is. Default: the DXGI adapter's Description and
-// VendorId (DxgiFactory::EnumAdapters(0)), the host CPU brand and model.
-using X64RegistryIdentityFn = std::function<WindowsRegistryIdentity()>;
+// Who the seeded registry says the machine is. Default:
+// DefaultWindowsRegistryIdentity(WindowsGuestArch::X64) (DXGI adapter, host CPU brand and model).
+using X64RegistryIdentityFn = WindowsRegistryIdentityFn;
 
 /**
  * advapi32 registry + user32 window / DPI shims for PE32+ guests.

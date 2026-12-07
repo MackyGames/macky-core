@@ -1,6 +1,7 @@
 #include "macky/x86_hybrid.hpp"
 #include "x86_shims_ui_system.hpp"
 #include "macky/host_cursor.hpp"
+#include "macky/win32_registry.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
 
@@ -1370,7 +1371,17 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     auto to_hkey = [](uint32_t h) -> HKEY {
         return reinterpret_cast<HKEY>(static_cast<uintptr_t>(h));
     };
-    RegisterImportHandler("RegOpenKeyExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // Every registry export seeds the Windows / hardware keys first, once per executor, as the x64
+    // shims do (macky::WindowsRegistrySeed): CentralProcessor\0 follows this executor's CPUID.
+    auto reg_seed = std::make_shared<macky::WindowsRegistrySeed>(
+        [] { return macky::DefaultWindowsRegistryIdentity(macky::WindowsGuestArch::X86); });
+    auto reg_import = [this, reg_seed](const char* name, ImportHandler handler) {
+        RegisterImportHandler(name, [reg_seed, handler](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            reg_seed->Ensure();
+            return handler(cpu, exec);
+        });
+    };
+    reg_import("RegOpenKeyExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, sub = 0, opts = 0, sam = 0, out = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, sub) || !exec.Pop32(cpu, opts) ||
             !exec.Pop32(cpu, sam) || !exec.Pop32(cpu, out)) return false;
@@ -1380,7 +1391,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (out && st == 0) exec.WriteGuestU32(out, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(res_k)));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegOpenKeyExW", [to_hkey, read_w_ascii](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegOpenKeyExW", [to_hkey, read_w_ascii](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, sub = 0, opts = 0, sam = 0, out = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, sub) || !exec.Pop32(cpu, opts) ||
             !exec.Pop32(cpu, sam) || !exec.Pop32(cpu, out)) return false;
@@ -1390,7 +1401,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (out && st == 0) exec.WriteGuestU32(out, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(res_k)));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegOpenKeyA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegOpenKeyA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, sub = 0, out = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, sub) || !exec.Pop32(cpu, out)) return false;
         const std::string sub_s = sub ? exec.ReadGuestCString(sub, 1024) : "";
@@ -1399,7 +1410,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (out && st == 0) exec.WriteGuestU32(out, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(res_k)));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegCreateKeyExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegCreateKeyExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, sub = 0, rsv = 0, cls = 0, opts = 0, sam = 0, sa = 0, out = 0, disp_va = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, sub) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, cls) || !exec.Pop32(cpu, opts) || !exec.Pop32(cpu, sam) ||
@@ -1416,7 +1427,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (disp_va && st == 0) exec.WriteGuestU32(disp_va, disp);
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegCreateKeyExW", [to_hkey, read_w_ascii](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegCreateKeyExW", [to_hkey, read_w_ascii](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, sub = 0, rsv = 0, cls = 0, opts = 0, sam = 0, sa = 0, out = 0, disp_va = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, sub) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, cls) || !exec.Pop32(cpu, opts) || !exec.Pop32(cpu, sam) ||
@@ -1433,7 +1444,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (disp_va && st == 0) exec.WriteGuestU32(disp_va, disp);
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegCreateKeyA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegCreateKeyA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, sub = 0, out = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, sub) || !exec.Pop32(cpu, out)) return false;
         const std::string sub_s = sub ? exec.ReadGuestCString(sub, 1024) : "";
@@ -1444,7 +1455,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (out && st == 0) exec.WriteGuestU32(out, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(res_k)));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegQueryValueExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegQueryValueExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type_va = 0, data_va = 0, cb_va = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, val) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, type_va) || !exec.Pop32(cpu, data_va) || !exec.Pop32(cpu, cb_va)) return false;
@@ -1463,7 +1474,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
     // W data (UTF-16 strings, sizes in bytes of UTF-16) comes from the shared registry module.
-    RegisterImportHandler("RegQueryValueExW", [to_hkey, read_w16](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegQueryValueExW", [to_hkey, read_w16](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type_va = 0, data_va = 0, cb_va = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, val) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, type_va) || !exec.Pop32(cpu, data_va) || !exec.Pop32(cpu, cb_va)) return false;
@@ -1482,7 +1493,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (st == 0 && data_va && cb > 0 && cb <= buf.size()) exec.WriteGuestBytes(data_va, buf.data(), cb);
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegSetValueExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegSetValueExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type = 0, data_va = 0, cb = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, val) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, type) || !exec.Pop32(cpu, data_va) || !exec.Pop32(cpu, cb)) return false;
@@ -1493,7 +1504,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
                                            buf.empty() ? nullptr : buf.data(), static_cast<DWORD>(buf.size()));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegSetValueExW", [to_hkey, read_w16](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegSetValueExW", [to_hkey, read_w16](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type = 0, data_va = 0, cb = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, val) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, type) || !exec.Pop32(cpu, data_va) || !exec.Pop32(cpu, cb)) return false;
@@ -1504,18 +1515,18 @@ void X86HybridExecutor::RegisterWin32UiShims() {
                                            buf.empty() ? nullptr : buf.data(), static_cast<DWORD>(buf.size()));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegCloseKey", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegCloseKey", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0; if (!exec.Pop32(cpu, hk)) return false;
         cpu.regs[0] = static_cast<uint32_t>(macky::RegCloseKey(to_hkey(hk))); return true;
     });
-    RegisterImportHandler("RegFlushKey", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    reg_import("RegFlushKey", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0; if (!exec.Pop32(cpu, hk)) return false;
         macky::Win32Registry::Instance().FlushHkcu();
         cpu.regs[0] = 0u; return true;
     });
     // RegEnumKeyEx{A,W}(hKey, index, name, &cchName, reserved, class, &cchClass, lastWrite)
     for (const bool wide : {false, true}) {
-        RegisterImportHandler(wide ? "RegEnumKeyExW" : "RegEnumKeyExA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        reg_import(wide ? "RegEnumKeyExW" : "RegEnumKeyExA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a[8] = {};
             for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
             DWORD cch = 0;
@@ -1538,7 +1549,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
             cpu.regs[0] = static_cast<uint32_t>(st); return true;
         });
         // RegEnumValue{A,W}(hKey, index, name, &cchName, reserved, &type, data, &cbData)
-        RegisterImportHandler(wide ? "RegEnumValueW" : "RegEnumValueA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        reg_import(wide ? "RegEnumValueW" : "RegEnumValueA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a[8] = {};
             for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
             DWORD cch = 0, cb = 0;
@@ -1569,7 +1580,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         });
     }
     for (const char* rd2 : {"RegDeleteKeyA", "RegDeleteKeyW", "RegDeleteValueA", "RegDeleteValueW"}) {
-        RegisterImportHandler(rd2, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        reg_import(rd2, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             for (int i = 0; i < 2; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
             cpu.regs[0] = 0u; return true;
         });
@@ -1577,7 +1588,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     // RegQueryInfoKey{A,W}(hKey, class, &cchClass, reserved, &subkeys, &maxSubKeyLen, &maxClassLen,
     //                     &values, &maxValueNameLen, &maxValueLen, &cbSecurityDescriptor, &lastWrite)
     for (const bool wide : {false, true}) {
-        RegisterImportHandler(wide ? "RegQueryInfoKeyW" : "RegQueryInfoKeyA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        reg_import(wide ? "RegQueryInfoKeyW" : "RegQueryInfoKeyA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a[12] = {};
             for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
             macky::RegKeyInfo info;
