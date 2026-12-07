@@ -29,8 +29,9 @@ namespace macky::d3d12 {
 // device must outlive everything it creates. Single-threaded, like gpu::GpuDevice.
 //
 // Root signatures and shader-visible descriptors follow Metal Shader Converter's explicit layout
-// (see "Root arguments" below). Open (documented, not filled in): compute, bundles, per-instance input data and StartInstanceLocation != 0, rect clears,
-// re-executing a closed list without Reset, D3D12_RESOURCE_BARRIER split barriers.
+// (see "Root arguments" below). Open (documented, not filled in): bundles, per-instance input data, rect clears,
+// re-executing a closed list without Reset, D3D12_RESOURCE_BARRIER split barriers, command signatures
+// that change root arguments or views per command.
 
 class D3D12Device;
 class D3D12GraphicsCommandList;
@@ -109,7 +110,102 @@ private:
 constexpr const char* kDropNoRootSignature = "converted shaders drawn without a graphics root signature";
 constexpr const char* kDropRootSignatureMismatch =
     "graphics root signature bound at the draw has another layout than the PSO's";
+// No longer produced by the frontend (compute runs since batch 4); kept as a reason text for callers.
 constexpr const char* kDropComputeNotImplemented = "compute pipelines not implemented in the gpu core";
+constexpr const char* kDropNoComputeRootSignature = "converted compute shader dispatched without a compute root signature";
+constexpr const char* kDropComputeRootSignatureMismatch =
+    "compute root signature bound at the dispatch has another layout than the PSO's";
+constexpr const char* kDropIndirectRootChanges =
+    "ExecuteIndirect: command signature changes root arguments or views per command (not implemented)";
+
+// ---- Heaps, footprints and copy locations (d3d12.h layouts, x64) ---------------------------
+// D3D12_HEAP_FLAGS bits the slice reads. ResourceHeapTier 1: a heap holds buffers, non-RT/DS
+// textures or RT/DS textures, never buffers and textures together (CreateHeap refuses that).
+constexpr uint32_t D3D12_HEAP_FLAG_DENY_BUFFERS = 0x4;
+constexpr uint32_t D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES = 0x40;
+constexpr uint32_t D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES = 0x80;
+constexpr uint32_t D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS = 0xC0;
+
+constexpr uint64_t D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT = 65536;
+constexpr uint64_t D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT = 4194304;
+constexpr uint64_t D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT = 4096;
+constexpr uint32_t D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256;
+constexpr uint32_t D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT = 512;
+
+struct D3D12_HEAP_DESC {   // 48 bytes
+    uint64_t SizeInBytes = 0;
+    D3D12_HEAP_PROPERTIES Properties{};
+    uint64_t Alignment = 0;
+    uint32_t Flags = 0;   // D3D12_HEAP_FLAGS
+};
+
+struct D3D12_RESOURCE_ALLOCATION_INFO {
+    uint64_t SizeInBytes = 0;
+    uint64_t Alignment = 0;
+};
+
+struct D3D12_RESOURCE_ALLOCATION_INFO1 {
+    uint64_t Offset = 0;
+    uint64_t Alignment = 0;
+    uint64_t SizeInBytes = 0;
+};
+
+struct D3D12_SUBRESOURCE_FOOTPRINT {   // 20 bytes
+    DXGI_FORMAT Format = dxgi::DXGI_FORMAT_UNKNOWN;
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    uint32_t Depth = 0;
+    uint32_t RowPitch = 0;
+};
+
+struct D3D12_PLACED_SUBRESOURCE_FOOTPRINT {   // 32 bytes
+    uint64_t Offset = 0;
+    D3D12_SUBRESOURCE_FOOTPRINT Footprint{};
+};
+
+enum D3D12_TEXTURE_COPY_TYPE : uint32_t {
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX = 0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT = 1,
+};
+
+struct D3D12_TEXTURE_COPY_LOCATION {
+    D3D12Resource* pResource = nullptr;
+    D3D12_TEXTURE_COPY_TYPE Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT PlacedFootprint{};   // PLACED_FOOTPRINT (buffers)
+    uint32_t SubresourceIndex = 0;                          // SUBRESOURCE_INDEX (textures)
+};
+
+struct D3D12_BOX {
+    uint32_t left = 0, top = 0, front = 0, right = 0, bottom = 0, back = 0;
+};
+
+// Subresources of a resource: mips x array slices x planes (depth-stencil formats have two).
+uint32_t D3D12SubresourceCount(const D3D12_RESOURCE_DESC& desc);
+// ID3D12Device::GetCopyableFootprints, laid out as vkd3d-proton does (libs/vkd3d/device.c:8360):
+// rows of RowPitch (256-aligned; 512 for depth-stencil formats), subresources 512-aligned, BC
+// footprints in whole 4x4 blocks. MipLevels 0 means the full chain. Any output may be null. False
+// (outputs filled with ~0, *total = UINT64_MAX) for a bad format or subresource range.
+bool D3D12GetCopyableFootprints(const D3D12_RESOURCE_DESC& desc, uint32_t first, uint32_t count, uint64_t base_offset,
+                                D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, uint32_t* num_rows,
+                                uint64_t* row_sizes, uint64_t* total_bytes);
+
+class D3D12Heap {
+public:
+    ~D3D12Heap();
+    D3D12Heap(const D3D12Heap&) = delete;
+    D3D12Heap& operator=(const D3D12Heap&) = delete;
+
+    const D3D12_HEAP_DESC& GetDesc() const { return desc_; }
+    gpu::GpuHeap* Gpu() const { return heap_; }
+    bool HoldsBuffers() const { return !(desc_.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS); }
+
+private:
+    friend class D3D12Device;
+    D3D12Heap(gpu::GpuDevice& device, const D3D12_HEAP_DESC& desc) : device_(device), desc_(desc) {}
+    gpu::GpuDevice& device_;
+    D3D12_HEAP_DESC desc_{};
+    gpu::GpuHeap* heap_ = nullptr;
+};
 
 // ---- Resource -----------------------------------------------------------------------------
 class D3D12Resource {
@@ -129,6 +225,11 @@ public:
 
     gpu::GpuBuffer* Buffer() const { return buffer_; }
     gpu::GpuTexture* Texture() const { return texture_; }
+    // Placed resources: the heap (must outlive the resource) and the offset in it.
+    D3D12Heap* Heap() const { return placed_heap_; }
+    uint64_t HeapOffset() const { return heap_offset_; }
+    // pOptimizedClearValue of a render-target / depth-stencil texture (nullptr when none was given).
+    const D3D12_CLEAR_VALUE* OptimizedClearValue() const { return has_clear_ ? &clear_ : nullptr; }
     // false for swap chain back buffers: the DxgiSwapChain owns the gpu::GpuTexture.
     bool OwnsGpuResource() const { return owns_gpu_resource_; }
     uint32_t MapCount() const { return map_count_; }
@@ -145,6 +246,10 @@ private:
     bool owns_gpu_resource_ = true;
     dxgi::DxgiSwapChain* swap_chain_ = nullptr;   // back buffer reference to release
     uint32_t map_count_ = 0;
+    D3D12Heap* placed_heap_ = nullptr;
+    uint64_t heap_offset_ = 0;
+    D3D12_CLEAR_VALUE clear_{};
+    bool has_clear_ = false;
 };
 
 // ---- Descriptors --------------------------------------------------------------------------
@@ -300,6 +405,8 @@ public:
     bool Usable() const { return unusable_reason_.empty(); }
     const std::string& UnusableReason() const { return unusable_reason_; }
     bool IsCompute() const { return compute_; }
+    // Usable compute PSOs: the gpu pipeline (threadgroup size from the shader's reflection).
+    gpu::GpuComputePipeline* ComputePipeline() const { return compute_pipeline_; }
     bool FromMetallib() const { return metallib_; }
     // D3D12RootSignature::LayoutHash of the root signature the shaders were converted with (0 when
     // the PSO named none: its shaders carry their own RTS0 and nothing is checked at the draw).
@@ -317,6 +424,7 @@ private:
     gpu::GpuCompiler& compiler_;
     gpu::GpuPipelineDesc desc_{};
     gpu::GpuPipeline* variants_[5]{};   // indexed by gpu::GpuPrimitive
+    gpu::GpuComputePipeline* compute_pipeline_ = nullptr;
     gpu::GpuDepthStencilState* depth_stencil_ = nullptr;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type_ = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     std::string unusable_reason_;
@@ -325,13 +433,27 @@ private:
     uint64_t root_layout_hash_ = 0;
 };
 
-// A graphics PSO from translated DXIL (Metal Shader Converter output) plus the normalized state.
+// A PSO from translated DXIL (Metal Shader Converter output) plus the normalized state. Compute
+// (state.compute != 0): only `cs` (or `vs`, as the pipeline list's prepare step fills it) is read.
 struct D3D12MetallibPipelineDesc {
+    const DxilTranslation* cs = nullptr;
     const DxilTranslation* vs = nullptr;
     const DxilTranslation* ps = nullptr;   // may be null (depth-only)
     bool other_stages = false;             // HS / DS / GS present
     D3D12PsoState state;
     const RootSignatureDesc* root_signature = nullptr;   // the one the shaders were converted with
+};
+
+// ---- Indirect commands (ID3D12CommandSignature) ------------------------------------------
+// What ExecuteIndirect needs from a command signature: the draw / dispatch argument (always the
+// last one, D3D12 rule), where it sits in each record and whether other arguments precede it.
+struct D3D12IndirectSignature {
+    enum Kind : uint8_t { kDraw, kDrawIndexed, kDispatch };
+    Kind kind = kDraw;
+    uint32_t stride = 0;              // ByteStride
+    uint32_t arg_offset = 0;          // byte offset of the draw / dispatch arguments in a record
+    bool other_arguments = false;     // CONSTANT / VBV / IBV / CBV / SRV / UAV before it
+    static uint32_t ArgumentBytes(Kind k) { return k == kDraw ? 16u : k == kDrawIndexed ? 20u : 12u; }
 };
 
 // ---- Graphics command list ----------------------------------------------------------------
@@ -396,12 +518,30 @@ public:
     void DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex, uint32_t start_instance);
     void DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count, uint32_t start_index, int32_t base_vertex,
                               uint32_t start_instance);
-    // No compute in the gpu core yet: every dispatch is dropped and counted.
+    // Compute PSOs bind the compute root arguments the way draws bind the graphics ones: a fresh
+    // copy of the top-level argument buffer at buffer(2) when it changed, the heaps at buffer(0/1).
     void Dispatch(uint32_t x, uint32_t y, uint32_t z);
+    // `max_count` records of sig.stride bytes from `args` + args_offset. With a count buffer the
+    // command count is min(max_count, *count) read by the GPU when the list runs (the records are
+    // copied into ring memory with the ones past the count zeroed: gpu::CompactIndirectArguments),
+    // without one it is max_count. Each record becomes one Metal indirect draw / dispatch, in order.
+    // Signatures with other arguments (root constants, views, VB/IB) are dropped and counted.
+    void ExecuteIndirect(const D3D12IndirectSignature& sig, uint32_t max_count, D3D12Resource* args,
+                         uint64_t args_offset, D3D12Resource* count, uint64_t count_offset);
     void CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src, uint64_t src_offset,
                           uint64_t bytes);
-    // CopyTextureRegion from a placed footprint into a whole subresource (DstX/Y/Z = 0, no source
-    // box): rows of `row_pitch` bytes at `src_offset` of a buffer. Other shapes are open.
+    // CopyTextureRegion: buffer (placed footprint) -> texture subresource, texture -> buffer and
+    // texture -> texture, with an optional source box (texels; whole 4x4 blocks for BC) and
+    // destination origin. Clears pending on either texture are materialized first. Depth uploads
+    // into the widened formats (D24 and D16 stored as Depth32Float) are converted on the CPU when
+    // the source buffer is CPU-visible (read at record time); the reverse direction is not
+    // converted (logged once).
+    void CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION& dst, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z,
+                           const D3D12_TEXTURE_COPY_LOCATION& src, const D3D12_BOX* src_box);
+    // Whole resource: buffers of the same size, textures of the same layout.
+    void CopyResource(D3D12Resource* dst, D3D12Resource* src);
+    // CopyTextureRegion from a placed footprint into a whole subresource: rows of `row_pitch` bytes
+    // at `src_offset` of a buffer.
     void CopyBufferToTexture(D3D12Resource* dst, uint32_t subresource, D3D12Resource* src, uint64_t src_offset,
                              uint32_t row_pitch);
     // Copies mip 0 of a texture into `dst` (rows of `dst_pitch` bytes) once the submission that
@@ -440,7 +580,8 @@ private:
     bool EnsurePass();
     void EndPass();
     void ApplyPassState();
-    bool PrepareDraw(uint32_t start_instance);
+    bool PrepareDraw();
+    bool PrepareDispatch();
     struct RootBindings {
         const D3D12RootSignature* sig = nullptr;
         bool dirty = true;
@@ -451,8 +592,9 @@ private:
                            uint32_t bytes, const char* what);
     void SetRootSignature(RootBindings& b, const D3D12RootSignature* sig);
     void BindConverterArguments();
+    void BindComputeArguments();
     void BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
-                        bool index32);
+                        bool index32, uint32_t start_instance);
     bool InPass(const gpu::GpuTexture* t) const;
 
     struct PendingBarrier {
@@ -514,6 +656,7 @@ private:
     RootBindings compute_;
     D3D12DescriptorHeap* heaps_[2]{};   // [0] CBV_SRV_UAV, [1] SAMPLER
     bool heaps_dirty_ = false;
+    bool compute_heaps_dirty_ = true;   // the compute table's buffers 0/1 (separate from the graphics ones)
     bool converter_model_bound_ = false;   // buffers 0..5 hold the converter's bindings
     uint32_t argument_uploads_ = 0;
 
@@ -599,6 +742,23 @@ public:
                                                                      const D3D12_RESOURCE_DESC& desc,
                                                                      uint32_t initial_state, void* host,
                                                                      size_t host_bytes);
+    // Heaps for placed resources (see D3D12Heap). Buffer heaps are one MTLBuffer, texture heaps a
+    // placement MTLHeap. nullptr (logged) for CUSTOM heaps, buffers and textures in one heap
+    // (ResourceHeapTier 1) or textures in UPLOAD / READBACK heaps.
+    std::unique_ptr<D3D12Heap> CreateHeap(const D3D12_HEAP_DESC& desc);
+    // UPLOAD / READBACK heap over caller memory (zero copies, like CreateCommittedBufferOnHostMemory).
+    std::unique_ptr<D3D12Heap> CreateHeapOnHostMemory(const D3D12_HEAP_DESC& desc, void* host, size_t host_bytes);
+    // Placed resources alias whatever else covers their bytes; an ALIASING barrier orders the switch.
+    // Same rules as CreateCommittedResource, plus D3D12's: the offset is aligned to the resource's
+    // placement alignment (GetResourceAllocationInfo) and the resource fits in the heap.
+    std::unique_ptr<D3D12Resource> CreatePlacedResource(D3D12Heap* heap, uint64_t offset, const D3D12_RESOURCE_DESC& desc,
+                                                        uint32_t initial_state, const D3D12_CLEAR_VALUE* optimized_clear);
+    // Size and alignment of each resource in a heap and of all of them together (`infos`, may be
+    // null, gets one entry per desc). Textures: the larger of D3D12's footprint size and Metal's
+    // heapTextureSizeAndAlign, aligned to 64 KiB (4 MiB for MSAA, 4 KiB for small textures that
+    // ask for it and fit). SizeInBytes = UINT64_MAX for a desc the device cannot create.
+    D3D12_RESOURCE_ALLOCATION_INFO GetResourceAllocationInfo(uint32_t count, const D3D12_RESOURCE_DESC* descs,
+                                                             D3D12_RESOURCE_ALLOCATION_INFO1* infos);
     std::unique_ptr<D3D12DescriptorHeap> CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc);
     uint32_t GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE type) const;
     // nullptr when the layout does not fit kMaxRootArgumentBytes (logged).
@@ -649,6 +809,8 @@ private:
     explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu)
         : gpu_(std::move(gpu)), hub_(std::make_shared<D3D12QueueHub>()) {}
     void Pending(const std::string& what);   // logged once per text
+    // Texture description of a D3D12 texture desc (TYPELESS, 1D as 2D, MSAA). False with `why`.
+    bool TextureDescFor(const D3D12_RESOURCE_DESC& desc, gpu::GpuTextureDesc* out, const char** why) const;
     std::unique_ptr<gpu::GpuDevice> gpu_;
     D3D12DropCounter drops_;
     std::shared_ptr<D3D12QueueHub> hub_;

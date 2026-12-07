@@ -78,6 +78,7 @@ add_library(macky_core STATIC
     src/render_core/gpu/gpu_metal4.mm
     src/render_core/frontends/d3d9/d3d9_to_gpu.cpp
     src/render_core/frontends/dxgi/dxgi_device.cpp
+    src/render_core/frontends/dxgi/dxgi_metal.mm
     src/render_core/frontends/d3d12/d3d12_device.cpp
     src/render_core/frontends/d3d12/d3d12_root_signature.cpp
     src/render_core/frontends/d3d12/dxil_translator.cpp
@@ -89,21 +90,28 @@ add_library(macky_core STATIC
     src/render_core/ddraw_blit.cpp
     src/win32_shims/win32_vfs.cpp
     src/win32_shims/win32_system.cpp
+    src/win32_shims/win32_registry.cpp
     src/win32_shims/dsound_coreaudio.cpp
     src/win32_shims/winmm.cpp
     src/win32_shims/host_dialog.cpp
     src/win32_shims/win32_keyboard.cpp
+    src/win32_shims/win32_window.cpp
+    src/win32_shims/win32_clipboard.mm
+    src/win32_shims/host_cursor.cpp
     src/win32_shims/host_dialog.mm
-    src/win32_shims/host_clipboard.mm
     src/win32_shims/win32_ui_system.cpp
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
     src/x64_recomp/x64_hybrid.cpp
     src/x64_recomp/x64_shims_crt.cpp
+    src/x64_recomp/x64_shims_monitor_handle.cpp
+    src/x64_recomp/x64_shims_user32_registry.cpp
+    src/x64_recomp/x64_shims_user32_windows.cpp
     src/x64_recomp/x64_printf.cpp
     src/x64_recomp/x64_paths.cpp
     src/x64_recomp/x64_time.cpp
     src/x64_recomp/x64_random.cpp
+    src/x64_recomp/x64_exceptions.cpp
     src/x64_recomp/x64_d3d12_bridge.cpp
     src/x86_recomp/x86_lifter.cpp
     src/x86_recomp/x86_hybrid.cpp
@@ -150,12 +158,13 @@ set_source_files_properties(
     src/render_core/window_layer.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
+    src/render_core/frontends/dxgi/dxgi_metal.mm
     src/dev_console/dev_console_panel.mm
     src/locale/locale.mm
     src/diag_export/diag_export.mm
     src/shared_cache/shared_cache.mm
     src/win32_shims/host_dialog.mm
-    src/win32_shims/host_clipboard.mm
+    src/win32_shims/win32_clipboard.mm
     PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
 )
@@ -255,7 +264,8 @@ target_sources(macky_core PRIVATE
 )
 set_source_files_properties(src/shader_prep/metal_compile.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 # ---- D3D12 pipeline list, source store and prepare step (d3d12-msc) ----
-target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp)
+target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list.cpp
+    src/render_core/frontends/d3d12/dxil_prep_converter.cpp)
 # ---- end d3d12-msc ----
 
 # Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
@@ -352,6 +362,11 @@ if(MACKY_BUILD_TOOLS)
     # CLI de depuración: bar list|extract, dxbc info, dbpf list.
     add_executable(macky_formatos tools/macky_formatos.cpp)
     target_link_libraries(macky_formatos PRIVATE macky_core)
+    # Tiempo del paso de preparación D3D12 con las fixtures de las pruebas (docs/preparacion-y-cache.md).
+    add_executable(macky_prep_bench tools/prep_bench.cpp)
+    target_link_libraries(macky_prep_bench PRIVATE macky_core)
+    target_compile_definitions(macky_prep_bench PRIVATE
+        MACKY_PREP_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
@@ -635,6 +650,19 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME d3d12_queues COMMAND test_d3d12_queues)
     set_tests_properties(d3d12_queues PROPERTIES TIMEOUT 60)
 
+    add_executable(test_d3d12_resources
+        tests/test_d3d12_resources.cpp
+    )
+
+    target_link_libraries(test_d3d12_resources
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_d3d12_resources PRIVATE -UNDEBUG)
+
+    add_test(NAME d3d12_resources COMMAND test_d3d12_resources)
+
     # ---- d3d12-msc: pipeline list, archive store, converter threads, formats ----
     # Compile guard tests: a small metallib stands in for converted shaders (no game files).
     set(D3D12_GUARD_TEST_AIR "${CMAKE_CURRENT_BINARY_DIR}/d3d12_guard_test.air")
@@ -653,6 +681,31 @@ if(MACKY_BUILD_TESTS)
         MACKY_D3D12_ROOT_BINDING_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_root_binding")
     add_test(NAME d3d12_msc COMMAND test_d3d12_msc)
     # ---- end d3d12-msc ----
+
+    # ---- d3d12-compute: compute, ExecuteIndirect, StartInstance (batch 4) ----
+    add_executable(test_d3d12_compute tests/test_d3d12_compute.cpp)
+    target_link_libraries(test_d3d12_compute PRIVATE macky_core)
+    target_compile_options(test_d3d12_compute PRIVATE -UNDEBUG)
+    target_compile_definitions(test_d3d12_compute PRIVATE
+        MACKY_D3D12_COMPUTE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_compute")
+    add_test(NAME d3d12_compute COMMAND test_d3d12_compute)
+    # ---- end d3d12-compute ----
+
+    # ---- prep-dxil: PrepareDxil in process, pipeline refusals, compute in the prepare step ----
+    add_executable(test_prep_dxil tests/test_prep_dxil.cpp "${D3D12_GUARD_TEST_METALLIB}")
+    target_link_libraries(test_prep_dxil PRIVATE macky_core)
+    target_compile_options(test_prep_dxil PRIVATE -UNDEBUG)
+    target_compile_definitions(test_prep_dxil PRIVATE MACKY_PREP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+        MACKY_D3D12_GUARD_METALLIB="${D3D12_GUARD_TEST_METALLIB}")
+    add_test(NAME prep_dxil COMMAND test_prep_dxil)
+    # ---- end prep-dxil ----
+    add_executable(test_d3d12_concurrent_lists tests/test_d3d12_concurrent_lists.cpp)
+    target_link_libraries(test_d3d12_concurrent_lists PRIVATE macky_core)
+    target_compile_options(test_d3d12_concurrent_lists PRIVATE -UNDEBUG)
+    target_compile_definitions(test_d3d12_concurrent_lists PRIVATE
+        MACKY_D3D12_COMPUTE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_compute")
+    add_test(NAME d3d12_concurrent_lists COMMAND test_d3d12_concurrent_lists)
+    set_tests_properties(d3d12_concurrent_lists PROPERTIES TIMEOUT 90)
 
     add_executable(test_steam_bridge
         tests/test_steam_bridge.cpp
@@ -707,6 +760,45 @@ if(MACKY_BUILD_TESTS)
         MACKY_D3D12_ROOT_BINDING_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/d3d12_root_binding")
 
     add_test(NAME x64_d3d12_bridge COMMAND test_x64_d3d12_bridge)
+
+    add_executable(test_x64_monitor_handle
+        tests/test_x64_monitor_handle.cpp
+    )
+
+    target_link_libraries(test_x64_monitor_handle
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_monitor_handle PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_monitor_handle COMMAND test_x64_monitor_handle)
+
+    add_executable(test_x64_user32_registry
+        tests/test_x64_user32_registry.cpp
+    )
+
+    target_link_libraries(test_x64_user32_registry
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_user32_registry PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_user32_registry COMMAND test_x64_user32_registry)
+
+    add_executable(test_x64_user32_windows
+        tests/test_x64_user32_windows.cpp
+    )
+
+    target_link_libraries(test_x64_user32_windows
+        PRIVATE
+            macky_core
+    )
+
+    target_compile_options(test_x64_user32_windows PRIVATE -UNDEBUG)
+
+    add_test(NAME x64_user32_windows COMMAND test_x64_user32_windows)
 
     add_executable(test_win32_cred
         tests/test_win32_cred.cpp
@@ -905,8 +997,9 @@ endif()
 # cache folder with every other unbundled process (VIvid gives its tools their own identifier;
 # docs/vivid-estudio.md §8, item 7). Each target gets com.mackygames.tool.<target> in
 # __TEXT,__info_plist. Only these tool/test targets, and only when they exist.
-foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_msc test_x64_d3d12_bridge
-                    test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot)
+foreach(_macky_tool d3d9_bench test_gpu_metal4 test_d3d12_metal4 test_d3d12_resources test_d3d12_msc test_x64_d3d12_bridge
+                    test_d3d9_to_gpu test_d3d9_gpu_vs_ref test_d3d9_msaa test_shader_aot
+                    macky_prep_bench test_prep_dxil)
     if(TARGET ${_macky_tool})
         set(_macky_plist "${CMAKE_CURRENT_BINARY_DIR}/info_plist/${_macky_tool}.plist")
         file(CONFIGURE OUTPUT "${_macky_plist}" CONTENT [[<?xml version="1.0" encoding="UTF-8"?>

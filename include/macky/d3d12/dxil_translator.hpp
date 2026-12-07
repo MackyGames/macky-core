@@ -25,8 +25,15 @@ namespace macky::d3d12 {
 // Implementations: Apple's Metal Shader Converter (libmetalirconverter) when macky-core is built
 // with it, otherwise the unavailable fallback, which fails every request explicitly and logs it.
 
-enum class ShaderStage : uint8_t { Vertex, Pixel, Hull, Domain, Geometry, Compute, Amplification, Mesh };
-const char* ShaderStageName(ShaderStage stage);
+enum class DxilShaderStage : uint8_t { Vertex, Pixel, Hull, Domain, Geometry, Compute, Amplification, Mesh };
+// The old name, kept so existing code builds. A file that opens both `macky` (shader_prep.hpp and
+// d3d9_shader_translator.hpp bring the D3D9 macky::ShaderStage) and `macky::d3d12` finds two
+// different `ShaderStage` there; it writes DxilShaderStage / D3D9ShaderStage, which never clash.
+using ShaderStage = DxilShaderStage;
+const char* ShaderStageName(DxilShaderStage stage);
+// "vs" / "vertex", "ps" / "pixel" / "fs" / "fragment", "hs", "ds", "gs", "cs", "as", "ms" (and the
+// long names), or a profile such as "ps_6_0". False for anything else.
+bool ParseDxilShaderStage(const std::string& text, DxilShaderStage* out);
 
 // One vertex shader input as the converter lays it out: the D3D12 semantic (name + index,
 // spelled the way the converter reports it) and the [[attribute(n)]] its stage-in reads.
@@ -46,6 +53,7 @@ struct DxilTranslation {
     uint64_t hash = 0;              // cache key: DXIL + stage + root signature + converter identity
     uint64_t dxil_hash = 0;         // FNV-1a of the DXIL bytes alone (content hash, list files)
     std::vector<DxilVertexInput> vertex_inputs;   // vertex stage only
+    uint32_t threadgroup_size[3] = {0, 0, 0};     // compute stage only: [numthreads] (reflection)
 };
 
 class DxilTranslator {
@@ -60,8 +68,23 @@ public:
     // `dxil` is the D3D12_SHADER_BYTECODE the game passed (a DXBC container with a DXIL part).
     // `root_signature` may be null (the shader must then embed RTS0).
     // Thread-safe: the pipeline prepare step translates from several threads at once.
-    virtual DxilTranslation Translate(const uint8_t* dxil, size_t size, ShaderStage stage,
+    virtual DxilTranslation Translate(const uint8_t* dxil, size_t size, DxilShaderStage stage,
                                       const RootSignatureDesc* root_signature) = 0;
+    // The cache key Translate gives the same arguments (DxilTranslation::hash) without translating:
+    // the prepare step names its work and its verdicts with it, so what it prepares is exactly what
+    // the game asks for later. 0 when the translator has no cache (or the root signature does not
+    // serialize).
+    virtual uint64_t TranslationKey(const uint8_t* dxil, size_t size, DxilShaderStage stage,
+                                    const RootSignatureDesc* root_signature) const {
+        (void)dxil, (void)size, (void)stage, (void)root_signature;
+        return 0;
+    }
+    // True when the translation under `key` is already in memory or in the on-disk cache (one
+    // stat, no load).
+    virtual bool HasTranslation(uint64_t key) const {
+        (void)key;
+        return false;
+    }
     // What produced the output: name, converter version and the identity of the loaded library
     // (path, size, mtime), so caches and pipeline archives built by another converter are not
     // reused. Stable for the life of the process.

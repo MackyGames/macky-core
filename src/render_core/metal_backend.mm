@@ -1086,6 +1086,12 @@ struct MetalBackend::Impl {
         return pso_guard.get();
     }
     static std::string GuardKey(uint64_t identity) { return prep::Hex64(identity); }
+    // A pipeline Metal refused (newRenderPipelineState... returned nil with an error): remembered
+    // with its reason for this macOS build (another OS build or a new translator identity retries),
+    // so the next start neither prepares nor compiles it again; the reference rasterizer draws it.
+    static void RecordPipelineRefusal(prep::CompileGuard* g, uint64_t identity, const std::string& error) {
+        if (g && g->Negative()) g->Negative()->Add(GuardKey(identity), prep::NegativeKind::Failed, "metal pipeline: " + error, prep::OsBuild());
+    }
     static std::string GuardStages(const PipelineKey& k) {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "vs:%016llx ps:%016llx ff:%08x", static_cast<unsigned long long>(k.vertex_shader),
@@ -1178,6 +1184,7 @@ struct MetalBackend::Impl {
         id<MTLRenderPipelineState> state = st.state;
         if (!state) {
             std::cerr << "[macky-core] D3D9 pipeline failed (async): " << st.error << "\n";
+            if (p.archive) RecordPipelineRefusal(Guard(), p.identity, st.error);
             failed_pipelines.insert(it->first);
             pending_psos.erase(it);
             return AsyncResult::Failed;
@@ -4078,7 +4085,10 @@ void MetalBackend::Impl::Prepare() {
                 pd.binaryArchives = nil;
                 NSError* error = nil;
                 p.state = [device newRenderPipelineStateWithDescriptor:pd error:&error]; // cold compile
-                if (!p.state) p.skip = true;
+                if (!p.state) {
+                    p.skip = true;
+                    RecordPipelineRefusal(guard, p.identity, error ? error.localizedDescription.UTF8String : "unknown");
+                }
             }
         }
         ++done;
@@ -4477,6 +4487,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
             if (!pipeline) {
                 std::cerr << "[macky-core] D3D9 " << (vsh || psh ? "shader" : "FF") << " pipeline failed: "
                           << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
+                if (cached) Impl::RecordPipelineRefusal(m.Guard(), identity, error ? error.localizedDescription.UTF8String : "unknown");
                 if (vsh || psh) m.failed_pipelines.insert(key); // logged once; the fixed-function set is finite
                 return false;
             }

@@ -1,0 +1,936 @@
+// Emulated Windows registry shared by the x86 and x64 shims (see win32_registry.hpp).
+//
+// Moved here from win32_system.cpp (store, JSON persistence, RegOpen/Create/Query/Set/Close A) and
+// extended with what x86_shims_win32_ui.cpp used to fake on its own: W conversion, RegEnumKeyEx,
+// RegEnumValue, RegQueryInfoKey (stubs that answered ERROR_NO_MORE_ITEMS / zero), plus RegGetValue,
+// the log of missing reads and the Windows 10 seed.
+
+#include "macky/win32_registry.hpp"
+
+#include <sys/sysctl.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace macky {
+
+namespace {
+
+std::string ToLowerAscii(const std::string& input) {
+    std::string out = input;
+    for (char& ch : out) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return out;
+}
+
+// Path segments of a subkey, case kept; empty segments ("\\a\\\\b\\") dropped.
+std::vector<std::string> SplitSubKey(const std::string& raw) {
+    std::vector<std::string> segs;
+    std::string cur;
+    for (char ch : raw) {
+        if (ch == '\\' || ch == '/') {
+            if (!cur.empty()) segs.push_back(std::move(cur));
+            cur.clear();
+        } else {
+            cur.push_back(ch);
+        }
+    }
+    if (!cur.empty()) segs.push_back(std::move(cur));
+    return segs;
+}
+
+std::string Join(const std::string& base, const std::vector<std::string>& segs) {
+    std::string out = base;
+    for (const std::string& s : segs) {
+        if (!out.empty()) out.push_back('\\');
+        out += s;
+    }
+    return out;
+}
+
+struct RegistryValue {
+    DWORD type = REG_NONE;
+    std::vector<BYTE> data;
+    std::string name; // as created
+};
+
+struct RegistryKeyData {
+    std::unordered_map<std::string, RegistryValue> values; // lower-case name -> value
+    std::string display;                                   // full path as created ("hklm\\SOFTWARE\\...")
+};
+
+struct OpenKeyHandle {
+    std::string full_path;
+};
+
+struct RegistryStore {
+    std::mutex mutex;
+    std::unordered_map<std::string, RegistryKeyData> keys; // lower-case full path
+    std::unordered_map<HKEY, std::unique_ptr<OpenKeyHandle>> open_handles;
+    uintptr_t next_handle_id = 0x1000;
+    std::set<std::string> missing_seen;
+    std::vector<std::string> missing;
+    std::string hkcu_path;   // EnableHkcuPersistence; empty = no persistence
+    bool hkcu_dirty = false;
+
+    RegistryStore() { EnsureRootKeys(); }
+
+    void EnsureRootKeys() {
+        for (const char* r : {"hklm", "hkcu", "hkcr", "hku"}) keys[r].display = r;
+    }
+
+    bool ResolveRootPrefix(HKEY hKey, std::string& out_prefix) const {
+        if (hKey == HKEY_LOCAL_MACHINE) { out_prefix = "hklm"; return true; }
+        if (hKey == HKEY_CURRENT_USER) { out_prefix = "hkcu"; return true; }
+        if (hKey == HKEY_CLASSES_ROOT) { out_prefix = "hkcr"; return true; }
+        if (hKey == HKEY_USERS) { out_prefix = "hku"; return true; }
+        auto it = open_handles.find(hKey);
+        if (it != open_handles.end()) {
+            out_prefix = it->second->full_path;
+            return true;
+        }
+        return false;
+    }
+
+    HKEY AllocateHandle(const std::string& full_path) {
+        auto handle_obj = std::make_unique<OpenKeyHandle>();
+        handle_obj->full_path = full_path;
+        HKEY raw = reinterpret_cast<HKEY>(next_handle_id++);
+        open_handles.emplace(raw, std::move(handle_obj));
+        return raw;
+    }
+
+    static bool IsPredefinedKey(HKEY hKey) {
+        return hKey == HKEY_LOCAL_MACHINE || hKey == HKEY_CURRENT_USER || hKey == HKEY_CLASSES_ROOT ||
+               hKey == HKEY_USERS;
+    }
+
+    std::string DisplayOf(const std::string& path) const {
+        auto it = keys.find(path);
+        return it != keys.end() && !it->second.display.empty() ? it->second.display : path;
+    }
+
+    // "hklm\\SOFTWARE\\X" -> "HKLM\\SOFTWARE\\X" for the log.
+    static std::string Pretty(const std::string& display) {
+        const size_t sep = display.find('\\');
+        std::string root = display.substr(0, sep);
+        for (char& c : root) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return sep == std::string::npos ? root : root + display.substr(sep);
+    }
+
+    void LogMissing(const std::string& what, const std::string& entry) {
+        if (!missing_seen.insert(ToLowerAscii(entry)).second) return;
+        missing.push_back(entry);
+        std::fprintf(stderr, "[registro] falta %s %s\n", what.c_str(), entry.c_str());
+    }
+
+    // Creates every missing key along base\segs; returns the full (lower-case) path.
+    std::string CreatePath(const std::string& base, const std::vector<std::string>& segs) {
+        std::string path = base, display = DisplayOf(base);
+        for (const std::string& s : segs) {
+            path += "\\" + ToLowerAscii(s);
+            display += "\\" + s;
+            auto [it, inserted] = keys.try_emplace(path);
+            if (inserted) it->second.display = display;
+            else display = it->second.display.empty() ? display : it->second.display;
+        }
+        return path;
+    }
+
+    // Subkeys of `path` as (lower-case name, name as created), sorted.
+    std::vector<std::pair<std::string, std::string>> Children(const std::string& path) const {
+        std::vector<std::pair<std::string, std::string>> out;
+        const std::string prefix = path + "\\";
+        for (const auto& [k, data] : keys) {
+            if (k.size() <= prefix.size() || k.compare(0, prefix.size(), prefix) != 0) continue;
+            if (k.find('\\', prefix.size()) != std::string::npos) continue;
+            const std::string& d = data.display.empty() ? k : data.display;
+            const size_t sep = d.rfind('\\');
+            out.emplace_back(k.substr(prefix.size()), sep == std::string::npos ? d : d.substr(sep + 1));
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    static std::vector<const RegistryValue*> SortedValues(const RegistryKeyData& kd) {
+        std::vector<std::pair<std::string, const RegistryValue*>> v;
+        for (const auto& [n, val] : kd.values) v.emplace_back(n, &val);
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<const RegistryValue*> out;
+        for (const auto& p : v) out.push_back(p.second);
+        return out;
+    }
+};
+
+RegistryStore& GetStore() {
+    static RegistryStore store;
+    return store;
+}
+
+bool IsStringType(DWORD t) { return t == REG_SZ || t == REG_EXPAND_SZ || t == REG_MULTI_SZ; }
+
+// Stored narrow string data -> UTF-16 bytes (every byte, NULs included, converted).
+std::vector<BYTE> WidenData(const std::vector<BYTE>& narrow) {
+    const std::u16string w = RegistryWiden(std::string(narrow.begin(), narrow.end()));
+    std::vector<BYTE> out(w.size() * 2);
+    if (!w.empty()) std::memcpy(out.data(), w.data(), out.size());
+    return out;
+}
+
+std::vector<BYTE> NarrowData(const BYTE* data, DWORD cb) {
+    std::u16string w(cb / 2, u'\0');
+    if (!w.empty()) std::memcpy(w.data(), data, w.size() * 2);
+    const std::string n = RegistryNarrow(w);
+    return std::vector<BYTE>(n.begin(), n.end());
+}
+
+// RegQueryValueEx output rules: lpcbData NULL -> only the type; lpData NULL -> the size; short
+// buffer -> ERROR_MORE_DATA with the size.
+LSTATUS CopyOut(const std::vector<BYTE>& bytes, LPBYTE lpData, LPDWORD lpcbData) {
+    const DWORD need = static_cast<DWORD>(bytes.size());
+    if (lpcbData == nullptr) return static_cast<LSTATUS>(ERROR_SUCCESS);
+    if (lpData == nullptr) {
+        *lpcbData = need;
+        return static_cast<LSTATUS>(ERROR_SUCCESS);
+    }
+    if (*lpcbData < need) {
+        *lpcbData = need;
+        return static_cast<LSTATUS>(ERROR_MORE_DATA);
+    }
+    if (need) std::memcpy(lpData, bytes.data(), need);
+    *lpcbData = need;
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+// Name copy for RegEnumKeyEx / RegEnumValue: *cch in = buffer chars with NUL, out = length.
+template <class C>
+LSTATUS CopyName(const std::basic_string<C>& name, C* buf, LPDWORD cch) {
+    if (cch == nullptr || buf == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    if (*cch < name.size() + 1) {
+        *cch = static_cast<DWORD>(name.size() + 1);
+        return static_cast<LSTATUS>(ERROR_MORE_DATA);
+    }
+    std::memcpy(buf, name.c_str(), (name.size() + 1) * sizeof(C));
+    *cch = static_cast<DWORD>(name.size());
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+// HKCU persistence (EnableHkcuPersistence): a guest write to HKCU is written through at once.
+// Defined with the JSON helpers below. Caller holds store.mutex.
+void MarkHkcuDirty(RegistryStore& store, const std::string& key_path, const char* value_name = nullptr);
+
+// ---- core operations (UTF-8 names) -------------------------------------------------------------
+
+LSTATUS OpenKey(HKEY hKey, const std::string* sub, PHKEY out) {
+    if (out == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    *out = nullptr;
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string base;
+    if (!s.ResolveRootPrefix(hKey, base)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    const std::vector<std::string> segs = sub ? SplitSubKey(*sub) : std::vector<std::string>{};
+    const std::string path = ToLowerAscii(Join(base, segs));
+    if (s.keys.find(path) == s.keys.end()) {
+        s.LogMissing("clave", RegistryStore::Pretty(Join(s.DisplayOf(base), segs)));
+        return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
+    }
+    *out = s.AllocateHandle(path);
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+LSTATUS CreateKey(HKEY hKey, const std::string* sub, PHKEY out, LPDWORD disposition) {
+    if (out == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    *out = nullptr;
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string base;
+    if (!s.ResolveRootPrefix(hKey, base)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    const std::vector<std::string> segs = sub ? SplitSubKey(*sub) : std::vector<std::string>{};
+    const bool existed = s.keys.count(ToLowerAscii(Join(base, segs))) != 0;
+    const std::string path = s.CreatePath(base, segs);
+    if (!existed) MarkHkcuDirty(s, path);
+    if (disposition) *disposition = existed ? REG_OPENED_EXISTING_KEY : REG_CREATED_NEW_KEY;
+    *out = s.AllocateHandle(path);
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+// Copy of the value (type + stored bytes). Logs a missing value once.
+LSTATUS GetValue(HKEY hKey, const std::string& name, DWORD* type, std::vector<BYTE>* data) {
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string path;
+    if (!s.ResolveRootPrefix(hKey, path)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    auto kit = s.keys.find(path);
+    if (kit == s.keys.end()) return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
+    auto vit = kit->second.values.find(ToLowerAscii(name));
+    if (vit == kit->second.values.end()) {
+        s.LogMissing("valor", RegistryStore::Pretty(s.DisplayOf(path)) + " [" + name + "]");
+        return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
+    }
+    *type = vit->second.type;
+    *data = vit->second.data;
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+LSTATUS SetValue(HKEY hKey, const std::string& name, DWORD type, std::vector<BYTE> data) {
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string path;
+    if (!s.ResolveRootPrefix(hKey, path)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    auto kit = s.keys.find(path);
+    if (kit == s.keys.end()) return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
+    RegistryValue& v = kit->second.values[ToLowerAscii(name)];
+    v.type = type;
+    v.data = std::move(data);
+    v.name = name;
+    MarkHkcuDirty(s, path, name.c_str());
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+LSTATUS EnumKey(HKEY hKey, DWORD index, std::string* name) {
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string path;
+    if (!s.ResolveRootPrefix(hKey, path)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    const auto kids = s.Children(path);
+    if (index >= kids.size()) return static_cast<LSTATUS>(ERROR_NO_MORE_ITEMS);
+    *name = kids[index].second;
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+LSTATUS EnumValue(HKEY hKey, DWORD index, std::string* name, DWORD* type, std::vector<BYTE>* data) {
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string path;
+    if (!s.ResolveRootPrefix(hKey, path)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    auto kit = s.keys.find(path);
+    if (kit == s.keys.end()) return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
+    const auto vals = RegistryStore::SortedValues(kit->second);
+    if (index >= vals.size()) return static_cast<LSTATUS>(ERROR_NO_MORE_ITEMS);
+    *name = vals[index]->name;
+    *type = vals[index]->type;
+    *data = vals[index]->data;
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+DWORD RrfBit(DWORD type) {
+    switch (type) {
+        case REG_NONE: return RRF_RT_REG_NONE;
+        case REG_SZ: return RRF_RT_REG_SZ;
+        case REG_EXPAND_SZ: return RRF_RT_REG_EXPAND_SZ;
+        case REG_BINARY: return RRF_RT_REG_BINARY;
+        case REG_DWORD: return RRF_RT_REG_DWORD;
+        case REG_MULTI_SZ: return RRF_RT_REG_MULTI_SZ;
+        case REG_QWORD: return RRF_RT_REG_QWORD;
+        default: return 0;
+    }
+}
+
+// RegGetValue on narrow names; `wide` picks the output encoding of string data.
+LSTATUS GetValueFlags(HKEY hKey, const std::string* sub, const std::string& value, DWORD flags, LPDWORD pdwType,
+                      LPVOID pvData, LPDWORD pcbData, bool wide) {
+    if ((flags & RRF_RT_ANY) == 0 || (pvData && !pcbData)) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    const DWORD in_cb = pcbData ? *pcbData : 0;
+    auto fail = [&](LSTATUS st) {
+        if ((flags & RRF_ZEROONFAILURE) && pvData && in_cb) std::memset(pvData, 0, in_cb);
+        return st;
+    };
+    HKEY key = hKey;
+    bool close = false;
+    if (sub && !sub->empty()) {
+        const LSTATUS st = OpenKey(hKey, sub, &key);
+        if (st != ERROR_SUCCESS) return fail(st);
+        close = true;
+    }
+    DWORD type = REG_NONE;
+    std::vector<BYTE> data;
+    LSTATUS st = GetValue(key, value, &type, &data);
+    if (close) RegCloseKey(key);
+    if (st != ERROR_SUCCESS) return fail(st);
+    if (type == REG_EXPAND_SZ && !(flags & RRF_NOEXPAND)) type = REG_SZ; // nothing to expand here
+    if ((flags & RrfBit(type)) == 0) return fail(static_cast<LSTATUS>(ERROR_UNSUPPORTED_TYPE));
+    if (IsStringType(type)) {
+        const size_t nuls = type == REG_MULTI_SZ ? 2 : 1;
+        size_t have = 0;
+        for (auto it = data.rbegin(); it != data.rend() && *it == 0 && have < nuls; ++it) ++have;
+        data.insert(data.end(), nuls - have, 0);
+        if (wide) data = WidenData(data);
+    }
+    if (pdwType) *pdwType = type;
+    st = CopyOut(data, static_cast<LPBYTE>(pvData), pcbData);
+    return st == ERROR_SUCCESS ? st : fail(st);
+}
+
+// Writes into the open key `k` under the lock-free public API (seed helpers).
+void SeedSz(HKEY k, const char* name, const std::string& v, DWORD type = REG_SZ) {
+    SetValue(k, name, type, std::vector<BYTE>(v.c_str(), v.c_str() + v.size() + 1));
+}
+void SeedDword(HKEY k, const char* name, uint32_t v) {
+    std::vector<BYTE> b(4);
+    std::memcpy(b.data(), &v, 4);
+    SetValue(k, name, REG_DWORD, std::move(b));
+}
+void SeedMultiSz(HKEY k, const char* name, const std::vector<std::string>& items) {
+    std::vector<BYTE> b;
+    for (const std::string& s : items) {
+        b.insert(b.end(), s.begin(), s.end());
+        b.push_back(0);
+    }
+    b.push_back(0);
+    SetValue(k, name, REG_MULTI_SZ, std::move(b));
+}
+HKEY SeedKey(const char* path) {
+    HKEY k = nullptr;
+    const std::string p = path;
+    CreateKey(HKEY_LOCAL_MACHINE, &p, &k, nullptr);
+    return k;
+}
+
+std::string Sysctl(const char* name) {
+    char buf[256] = {};
+    size_t len = sizeof(buf) - 1;
+    if (::sysctlbyname(name, buf, &len, nullptr, 0) != 0) return {};
+    return std::string(buf, strnlen(buf, len));
+}
+
+} // namespace
+
+// ---- UTF conversion --------------------------------------------------------------------------
+
+std::u16string RegistryWiden(const std::string& s) {
+    std::u16string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const auto c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        size_t n = 1;
+        if (c >= 0xC0 && c < 0xE0) n = 2, cp = c & 0x1F;
+        else if (c >= 0xE0 && c < 0xF0) n = 3, cp = c & 0x0F;
+        else if (c >= 0xF0 && c < 0xF8) n = 4, cp = c & 0x07;
+        bool ok = c < 0x80 || (n > 1 && i + n <= s.size());
+        for (size_t j = 1; ok && j < n; ++j) {
+            const auto cc = static_cast<unsigned char>(s[i + j]);
+            if ((cc & 0xC0) != 0x80) ok = false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) { // not UTF-8: the byte as Latin-1
+            out.push_back(c);
+            ++i;
+            continue;
+        }
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            out.push_back(static_cast<char16_t>(cp));
+        }
+        i += n;
+    }
+    return out;
+}
+
+std::string RegistryNarrow(const std::u16string& w) {
+    std::string out;
+    out.reserve(w.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        uint32_t cp = w[i];
+        if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < w.size() && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (w[i + 1] - 0xDC00);
+            ++i;
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+// ---- Win32Registry -----------------------------------------------------------------------------
+
+namespace {
+
+std::string EscapeJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char ch : s) {
+        switch (ch) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
+std::string EncodeHex(const std::vector<BYTE>& bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (BYTE b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0F]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+bool DecodeHex(const std::string& hex, std::vector<BYTE>& out) {
+    if (hex.size() % 2 != 0) return false;
+    out.clear();
+    out.reserve(hex.size() / 2);
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<BYTE>((hi << 4) | lo));
+    }
+    return true;
+}
+
+bool ParseJsonStringField(const std::string& line, const std::string& field, std::string& out_value) {
+    const std::string needle = "\"" + field + "\":\"";
+    size_t pos = line.find(needle);
+    if (pos == std::string::npos) return false;
+    pos += needle.size();
+    std::string result;
+    while (pos < line.size()) {
+        const char ch = line[pos++];
+        if (ch == '"') {
+            out_value = std::move(result);
+            return true;
+        }
+        if (ch == '\\' && pos < line.size()) {
+            const char esc = line[pos++];
+            switch (esc) {
+                case '"': result.push_back('"'); break;
+                case '\\': result.push_back('\\'); break;
+                case 'n': result.push_back('\n'); break;
+                case 'r': result.push_back('\r'); break;
+                case 't': result.push_back('\t'); break;
+                default: result.push_back(esc); break;
+            }
+        } else {
+            result.push_back(ch);
+        }
+    }
+    return false;
+}
+
+bool ParseJsonDwordField(const std::string& line, const std::string& field, DWORD& out_value) {
+    const std::string needle = "\"" + field + "\":";
+    size_t pos = line.find(needle);
+    if (pos == std::string::npos) return false;
+    pos += needle.size();
+    while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+    if (pos >= line.size() || !std::isdigit(static_cast<unsigned char>(line[pos]))) return false;
+    uint64_t val = 0;
+    while (pos < line.size() && std::isdigit(static_cast<unsigned char>(line[pos]))) {
+        val = val * 10 + static_cast<uint64_t>(line[pos] - '0');
+        ++pos;
+    }
+    out_value = static_cast<DWORD>(val);
+    return true;
+}
+
+} // namespace
+
+Win32Registry& Win32Registry::Instance() {
+    static Win32Registry instance;
+    return instance;
+}
+
+void Win32Registry::Clear() {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.keys.clear();
+    store.open_handles.clear();
+    store.missing.clear();
+    store.missing_seen.clear();
+    store.EnsureRootKeys();
+}
+
+std::vector<std::string> Win32Registry::MissingReads() const {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return store.missing;
+}
+
+namespace {
+
+bool IsHkcuPath(const std::string& key_path) { return key_path == "hkcu" || key_path.rfind("hkcu\\", 0) == 0; }
+
+// One JSON object per line. "key" and "name" are written as created (LoadFromFile lower-cases the
+// lookup key and keeps the original for enumeration), so files from before stay readable.
+// All keys, or only HKCU when hkcu_only; temp file + rename. Caller holds store.mutex.
+bool SaveLocked(RegistryStore& store, const std::string& posix_path, bool hkcu_only) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path target(posix_path);
+    if (target.has_parent_path()) {
+        fs::create_directories(target.parent_path(), ec);
+        if (ec) return false;
+    }
+
+    const fs::path tmp_path(posix_path + ".tmp");
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out << "[\n";
+        bool first = true;
+        for (const auto& [key_path, key_data] : store.keys) {
+            if (hkcu_only && !IsHkcuPath(key_path)) continue;
+            const std::string& shown = key_data.display.empty() ? key_path : key_data.display;
+            if (key_data.values.empty()) {
+                if (!first) out << ",\n";
+                first = false;
+                out << "  {\"key\":\"" << EscapeJsonString(shown) << "\"}";
+                continue;
+            }
+            for (const auto& [val_name, val] : key_data.values) {
+                if (!first) out << ",\n";
+                first = false;
+                out << "  {\"key\":\"" << EscapeJsonString(shown) << "\",\"name\":\""
+                    << EscapeJsonString(val.name.empty() ? val_name : val.name) << "\",\"type\":" << val.type
+                    << ",\"hex\":\"" << EncodeHex(val.data) << "\"}";
+            }
+        }
+        out << "\n]\n";
+        out.flush();
+        if (!out.good()) return false;
+    }
+
+    fs::rename(tmp_path, target, ec);
+    return !ec;
+}
+
+// Reads the file into the store. hkcu_only: keeps only the HKCU entries and leaves the rest of the
+// store alone. Caller holds store.mutex.
+bool LoadLocked(RegistryStore& store, const std::string& posix_path, bool hkcu_only) {
+    std::ifstream in(posix_path, std::ios::binary);
+    if (!in.is_open()) return false;
+    if (!hkcu_only) {
+        store.keys.clear();
+        store.EnsureRootKeys();
+    }
+
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string shown;
+        if (!ParseJsonStringField(line, "key", shown)) continue;
+        const std::string key_path = ToLowerAscii(shown);
+        if (hkcu_only && !IsHkcuPath(key_path)) continue;
+        RegistryKeyData& key_data = store.keys[key_path];
+        key_data.display = shown;
+
+        std::string val_name;
+        DWORD val_type = REG_NONE;
+        std::string hex;
+        if (ParseJsonStringField(line, "name", val_name) && ParseJsonDwordField(line, "type", val_type) &&
+            ParseJsonStringField(line, "hex", hex)) {
+            RegistryValue val;
+            val.type = val_type;
+            val.name = val_name;
+            if (DecodeHex(hex, val.data)) key_data.values[ToLowerAscii(val_name)] = std::move(val);
+        }
+    }
+    return true;
+}
+
+// Writes HKCU if something changed since the last write. Caller holds store.mutex.
+void FlushHkcuLocked(RegistryStore& store) {
+    if (store.hkcu_path.empty() || !store.hkcu_dirty) return;
+    if (SaveLocked(store, store.hkcu_path, true)) store.hkcu_dirty = false;
+}
+
+} // namespace
+
+namespace {
+// The game may never close the key, quit through ExitProcess or crash before a later flush point,
+// so an HKCU write reaches the file at once.
+void MarkHkcuDirty(RegistryStore& store, const std::string& key_path, const char* value_name) {
+    if (store.hkcu_path.empty() || !IsHkcuPath(key_path)) return;
+    store.hkcu_dirty = true;
+    std::fprintf(stderr, "[registry] HKCU write %s%s%s\n", key_path.c_str(), value_name ? "\\" : "",
+                 value_name ? value_name : "");
+    FlushHkcuLocked(store);
+}
+} // namespace
+
+bool Win32Registry::SaveToFile(const std::string& posix_path) const {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return SaveLocked(store, posix_path, false);
+}
+
+bool Win32Registry::LoadFromFile(const std::string& posix_path) {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return LoadLocked(store, posix_path, false);
+}
+
+bool Win32Registry::EnableHkcuPersistence(const std::string& posix_path) {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.hkcu_path = posix_path;
+    store.hkcu_dirty = false;
+    return posix_path.empty() ? false : LoadLocked(store, posix_path, true);
+}
+
+void Win32Registry::FlushHkcu() {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    FlushHkcuLocked(store);
+}
+
+// ---- seed --------------------------------------------------------------------------------------
+
+void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
+    // DirectX 9.0c: Version "4.09.00.0904"; InstalledVersion is the REG_BINARY 00 00 00 09 00 00 00 00.
+    if (HKEY k = SeedKey("SOFTWARE\\Microsoft\\DirectX")) {
+        SeedSz(k, "Version", "4.09.00.0904");
+        SetValue(k, "InstalledVersion", REG_BINARY, {0, 0, 0, 9, 0, 0, 0, 0});
+        RegCloseKey(k);
+    }
+    // Windows 10 22H2 (build 19045, the executor's KUSER_SHARED_DATA NtBuildNumber). AoMRT_s.exe
+    // needs ReleaseId >= 1803 / build >= 17134 ("Windows 10 Version Out of Date" string).
+    if (HKEY k = SeedKey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")) {
+        const std::string build = std::to_string(kWindowsBuildNumber);
+        SeedSz(k, "CurrentBuildNumber", build);
+        SeedSz(k, "CurrentBuild", build);
+        SeedSz(k, "CurrentVersion", "6.3");
+        SeedDword(k, "CurrentMajorVersionNumber", 10);
+        SeedDword(k, "CurrentMinorVersionNumber", 0);
+        SeedSz(k, "ProductName", "Windows 10 Pro");
+        SeedSz(k, "EditionID", "Professional");
+        SeedSz(k, "InstallationType", "Client");
+        SeedSz(k, "DisplayVersion", "22H2");
+        SeedSz(k, "ReleaseId", "2009");
+        RegCloseKey(k);
+    }
+    // Display adapter 0000: the same GPU and UMD as DXGI and D3DKMT. UserModeDriverName lists one
+    // UMD per DDI slot (four on Windows 10), all the same DLL here. DriverVersion: first field 27 =
+    // WDDM 2.7, the D3DKMT DRIVERVERSION.
+    if (HKEY k = SeedKey(kDisplayClassKey)) {
+        char vendor[16];
+        std::snprintf(vendor, sizeof(vendor), "0x%04X", id.gpu_vendor_id);
+        const std::vector<std::string> umd(4, kUmdPath64), umd_wow(4, kUmdPathWow);
+        SeedMultiSz(k, "UserModeDriverName", umd);
+        SeedMultiSz(k, "UserModeDriverNameWow", umd_wow);
+        SeedMultiSz(k, "UserModeDListDriverName", {kUmdPath64});
+        SeedMultiSz(k, "UserModeDListDriverNameWow", {kUmdPathWow});
+        SeedMultiSz(k, "DriverSupportModules", {kUmdPath64});
+        SeedMultiSz(k, "DriverSupportModulesWow", {kUmdPathWow});
+        SeedSz(k, "DriverVersion", std::to_string(kWddmDriverVersion / 100) + ".20.100." +
+                                       std::to_string(kWddmDriverVersion));
+        SeedSz(k, "VendorId", vendor);
+        SeedSz(k, "DriverDesc", id.gpu_name);
+        SeedSz(k, "ProviderName", "Apple");
+        RegCloseKey(k);
+    }
+    // The CPU the x64 executor's CPUID describes (GenuineIntel, family 6 model 0x3C stepping 3);
+    // the brand string is the host's (CPUID has no brand leaves).
+    if (HKEY k = SeedKey("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0")) {
+        const std::string brand = id.cpu_name.empty() ? Sysctl("machdep.cpu.brand_string") : id.cpu_name;
+        SeedSz(k, "ProcessorNameString", brand.empty() ? "Apple Silicon" : brand);
+        SeedSz(k, "VendorIdentifier", "GenuineIntel");
+        SeedSz(k, "Identifier", "Intel64 Family 6 Model 60 Stepping 3");
+        SeedDword(k, "~MHz", 3200); // PROVISIONAL: Apple Silicon does not publish a clock
+        RegCloseKey(k);
+    }
+    if (HKEY k = SeedKey("SYSTEM\\CurrentControlSet\\Control\\SystemInformation")) {
+        const std::string model = id.machine_model.empty() ? Sysctl("hw.model") : id.machine_model;
+        SeedSz(k, "SystemManufacturer", "Apple Inc.");
+        SeedSz(k, "SystemProductName", model.empty() ? "Mac" : model);
+        RegCloseKey(k);
+    }
+    // No OpenCL or Vulkan ICD: the keys exist and are empty.
+    for (const char* p : {"SOFTWARE\\Khronos\\OpenCL\\Vendors", "SOFTWARE\\Khronos\\Vulkan\\Drivers"}) {
+        if (HKEY k = SeedKey(p)) RegCloseKey(k);
+    }
+}
+
+// ---- A API -------------------------------------------------------------------------------------
+
+LSTATUS RegOpenKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD, REGSAM, PHKEY phkResult) {
+    const std::string sub = lpSubKey ? lpSubKey : "";
+    return OpenKey(hKey, lpSubKey ? &sub : nullptr, phkResult);
+}
+
+LSTATUS RegCreateKeyExA(HKEY hKey, LPCSTR lpSubKey, DWORD, LPCSTR, DWORD, REGSAM, LPVOID, PHKEY phkResult,
+                        LPDWORD lpdwDisposition) {
+    const std::string sub = lpSubKey ? lpSubKey : "";
+    return CreateKey(hKey, lpSubKey ? &sub : nullptr, phkResult, lpdwDisposition);
+}
+
+LSTATUS RegQueryValueExA(HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData,
+                         LPDWORD lpcbData) {
+    if (lpReserved != nullptr || (lpData != nullptr && lpcbData == nullptr))
+        return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    DWORD type = REG_NONE;
+    std::vector<BYTE> data;
+    const LSTATUS st = GetValue(hKey, lpValueName ? lpValueName : "", &type, &data);
+    if (st != ERROR_SUCCESS) return st;
+    if (lpType) *lpType = type;
+    return CopyOut(data, lpData, lpcbData);
+}
+
+LSTATUS RegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD, DWORD dwType, const BYTE* lpData, DWORD cbData) {
+    if (cbData > 0 && lpData == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    return SetValue(hKey, lpValueName ? lpValueName : "", dwType,
+                    cbData ? std::vector<BYTE>(lpData, lpData + cbData) : std::vector<BYTE>{});
+}
+
+LSTATUS RegCloseKey(HKEY hKey) {
+    if (hKey == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    if (RegistryStore::IsPredefinedKey(hKey)) return static_cast<LSTATUS>(ERROR_SUCCESS);
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    auto it = store.open_handles.find(hKey);
+    if (it == store.open_handles.end()) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    store.open_handles.erase(it);
+    FlushHkcuLocked(store);
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+LSTATUS RegEnumKeyExA(HKEY hKey, DWORD dwIndex, char* lpName, LPDWORD lpcchName) {
+    std::string name;
+    const LSTATUS st = EnumKey(hKey, dwIndex, &name);
+    return st != ERROR_SUCCESS ? st : CopyName(name, lpName, lpcchName);
+}
+
+LSTATUS RegEnumValueA(HKEY hKey, DWORD dwIndex, char* lpValueName, LPDWORD lpcchValueName, LPDWORD lpType,
+                      LPBYTE lpData, LPDWORD lpcbData) {
+    std::string name;
+    DWORD type = REG_NONE;
+    std::vector<BYTE> data;
+    LSTATUS st = EnumValue(hKey, dwIndex, &name, &type, &data);
+    if (st != ERROR_SUCCESS) return st;
+    if ((st = CopyName(name, lpValueName, lpcchValueName)) != ERROR_SUCCESS) return st;
+    if (lpType) *lpType = type;
+    return CopyOut(data, lpData, lpcbData);
+}
+
+LSTATUS RegQueryInfoKey(HKEY hKey, bool wide, RegKeyInfo* out) {
+    if (out == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    *out = RegKeyInfo{};
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string path;
+    if (!s.ResolveRootPrefix(hKey, path)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    auto kit = s.keys.find(path);
+    if (kit == s.keys.end()) return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
+    auto len = [wide](const std::string& n) {
+        return static_cast<DWORD>(wide ? RegistryWiden(n).size() : n.size());
+    };
+    for (const auto& kid : s.Children(path)) {
+        ++out->subkeys;
+        out->max_subkey_len = std::max(out->max_subkey_len, len(kid.second));
+    }
+    for (const auto& [n, v] : kit->second.values) {
+        ++out->values;
+        out->max_value_name_len = std::max(out->max_value_name_len, len(v.name.empty() ? n : v.name));
+        const size_t cb = wide && IsStringType(v.type) ? WidenData(v.data).size() : v.data.size();
+        out->max_value_len = std::max(out->max_value_len, static_cast<DWORD>(cb));
+    }
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+LSTATUS RegGetValueA(HKEY hKey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType, LPVOID pvData,
+                     LPDWORD pcbData) {
+    const std::string sub = lpSubKey ? lpSubKey : "";
+    return GetValueFlags(hKey, lpSubKey ? &sub : nullptr, lpValue ? lpValue : "", dwFlags, pdwType, pvData, pcbData,
+                         false);
+}
+
+// ---- W API -------------------------------------------------------------------------------------
+
+namespace {
+std::string N(const char16_t* w) { return w ? RegistryNarrow(std::u16string(w)) : std::string(); }
+} // namespace
+
+LSTATUS RegOpenKeyExW(HKEY hKey, const char16_t* lpSubKey, DWORD, REGSAM, PHKEY phkResult) {
+    const std::string sub = N(lpSubKey);
+    return OpenKey(hKey, lpSubKey ? &sub : nullptr, phkResult);
+}
+
+LSTATUS RegCreateKeyExW(HKEY hKey, const char16_t* lpSubKey, DWORD, REGSAM, PHKEY phkResult,
+                        LPDWORD lpdwDisposition) {
+    const std::string sub = N(lpSubKey);
+    return CreateKey(hKey, lpSubKey ? &sub : nullptr, phkResult, lpdwDisposition);
+}
+
+LSTATUS RegQueryValueExW(HKEY hKey, const char16_t* lpValueName, LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData,
+                         LPDWORD lpcbData) {
+    if (lpReserved != nullptr || (lpData != nullptr && lpcbData == nullptr))
+        return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    DWORD type = REG_NONE;
+    std::vector<BYTE> data;
+    const LSTATUS st = GetValue(hKey, N(lpValueName), &type, &data);
+    if (st != ERROR_SUCCESS) return st;
+    if (lpType) *lpType = type;
+    return CopyOut(IsStringType(type) ? WidenData(data) : data, lpData, lpcbData);
+}
+
+LSTATUS RegSetValueExW(HKEY hKey, const char16_t* lpValueName, DWORD, DWORD dwType, const BYTE* lpData,
+                       DWORD cbData) {
+    if (cbData > 0 && lpData == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    std::vector<BYTE> data;
+    if (cbData) data = IsStringType(dwType) ? NarrowData(lpData, cbData) : std::vector<BYTE>(lpData, lpData + cbData);
+    return SetValue(hKey, N(lpValueName), dwType, std::move(data));
+}
+
+LSTATUS RegEnumKeyExW(HKEY hKey, DWORD dwIndex, char16_t* lpName, LPDWORD lpcchName) {
+    std::string name;
+    const LSTATUS st = EnumKey(hKey, dwIndex, &name);
+    return st != ERROR_SUCCESS ? st : CopyName(RegistryWiden(name), lpName, lpcchName);
+}
+
+LSTATUS RegEnumValueW(HKEY hKey, DWORD dwIndex, char16_t* lpValueName, LPDWORD lpcchValueName, LPDWORD lpType,
+                      LPBYTE lpData, LPDWORD lpcbData) {
+    std::string name;
+    DWORD type = REG_NONE;
+    std::vector<BYTE> data;
+    LSTATUS st = EnumValue(hKey, dwIndex, &name, &type, &data);
+    if (st != ERROR_SUCCESS) return st;
+    if ((st = CopyName(RegistryWiden(name), lpValueName, lpcchValueName)) != ERROR_SUCCESS) return st;
+    if (lpType) *lpType = type;
+    return CopyOut(IsStringType(type) ? WidenData(data) : data, lpData, lpcbData);
+}
+
+LSTATUS RegGetValueW(HKEY hKey, const char16_t* lpSubKey, const char16_t* lpValue, DWORD dwFlags, LPDWORD pdwType,
+                     LPVOID pvData, LPDWORD pcbData) {
+    const std::string sub = N(lpSubKey);
+    return GetValueFlags(hKey, lpSubKey ? &sub : nullptr, N(lpValue), dwFlags, pdwType, pvData, pcbData, true);
+}
+
+} // namespace macky

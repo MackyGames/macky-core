@@ -49,10 +49,38 @@ namespace {
 constexpr const char* kDeploymentTarget = "15.0.0";
 // Bump when the key or the file format changes (also folds in the converter version).
 // 2: compatibility flags in the key, converter identity in the key, vertex inputs in the file.
-constexpr uint32_t kCacheFormat = 2;
+// 3: compute threadgroup size in the file.
+// 4: the output configuration (OutputConfig) in the key.
+constexpr uint32_t kCacheFormat = 4;
 constexpr uint32_t kCompatibilityFlags = IRCompatibilityFlagSamplerLODBias | IRCompatibilityFlagTextureMinLODClamp;
 static_assert(IR_VERSION_MAJOR >= 3, "Metal Shader Converter 3.0 is the floor (texture arrays, manual 4.0 p. 6-7)");
 constexpr uint32_t kCacheMagic = 0x58444B4Du;   // "MKDX"
+
+// Converter settings that change the metallib of a stage (MetalHorizon docs/PASSATION-IA.md:724-726
+// lists them: dual-source blending, depth feedback, int / unorm8 render target masks, sample mask).
+// The converter resets each of them after every compile (metal_irconverter.h), so Translate sets
+// the ones marked `set` before each compile, and the whole struct is folded into the cache key:
+// a translation made with other settings is never served. Today none is set (the converter's own
+// defaults, what the runtime has always used). SetUnorm8RTMask is not in MSC 4.0.3's header; when a
+// newer converter brings it, it gets a field here before anyone calls it.
+struct OutputConfig {
+    uint8_t dual_source_set = 0, dual_source = 0;         // IRDualSourceBlendingConfiguration
+    uint8_t depth_feedback_set = 0, depth_feedback = 0;   // IRDepthFeedbackConfiguration
+    uint8_t int_rt_mask_set = 0, int_rt_mask = 0;         // IRCompilerSetIntRTMask
+    uint8_t sample_mask_set = 0, pad = 0;
+    uint32_t sample_mask = 0xFFFFFFFFu;                   // IRCompilerSetSampleMask (converter default)
+};
+static_assert(sizeof(OutputConfig) == 12, "OutputConfig is hashed as bytes: no padding");
+constexpr OutputConfig kOutputConfig{};
+
+void ApplyOutputConfig(IRCompiler* c, const OutputConfig& o) {
+    if (o.dual_source_set)
+        IRCompilerSetDualSourceBlendingConfiguration(c, static_cast<IRDualSourceBlendingConfiguration>(o.dual_source));
+    if (o.depth_feedback_set)
+        IRCompilerSetDepthFeedbackConfiguration(c, static_cast<IRDepthFeedbackConfiguration>(o.depth_feedback));
+    if (o.int_rt_mask_set) IRCompilerSetIntRTMask(c, o.int_rt_mask);
+    if (o.sample_mask_set) IRCompilerSetSampleMask(c, o.sample_mask);
+}
 
 uint64_t Fnv(uint64_t h, const void* p, size_t n) {
     const auto* b = static_cast<const uint8_t*>(p);
@@ -241,6 +269,22 @@ public:
         guard_ = std::move(guard);
     }
 
+    uint64_t TranslationKey(const uint8_t* dxil, size_t size, ShaderStage stage,
+                            const RootSignatureDesc* rs) const override {
+        std::vector<uint8_t> rs_blob;
+        std::string err;
+        if (rs && !SerializeRootSignature(*rs, rs_blob, err)) return 0;
+        return Key(dxil, size, stage, rs_blob);
+    }
+    bool HasTranslation(uint64_t key) const override {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (memory_.count(key)) return true;
+        }
+        struct stat st{};
+        return !cache_dir_.empty() && ::stat(PathFor(key).c_str(), &st) == 0 && st.st_size > 16;
+    }
+
     DxilTranslation Translate(const uint8_t* dxil, size_t size, ShaderStage stage,
                               const RootSignatureDesc* rs) override {
         DxilTranslation t;
@@ -257,16 +301,7 @@ public:
             t.reason = "root signature: serialize";
             return t;
         }
-        uint64_t key = Fnv(0xcbf29ce484222325ull, dxil, size);
-        const auto st = static_cast<uint8_t>(stage);
-        key = Fnv(key, &st, 1);
-        key = Fnv(key, rs_blob.data(), rs_blob.size());
-        key = Fnv(key, &kCacheFormat, sizeof(kCacheFormat));
-        key = Fnv(key, &kCompatibilityFlags, sizeof(kCompatibilityFlags));
-        const int ver[3] = {IR_VERSION_MAJOR, IR_VERSION_MINOR, IR_VERSION_PATCH};
-        key = Fnv(key, ver, sizeof(ver));
-        key = Fnv(key, kDeploymentTarget, std::strlen(kDeploymentTarget));
-        key = Fnv(key, identity_.data(), identity_.size());
+        const uint64_t key = Key(dxil, size, stage, rs_blob);
         t.hash = key;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -337,6 +372,7 @@ public:
         // an RTS0 embedded in the DXIL is only used when the PSO brings none.
         IRCompilerSetGlobalRootSignature(compiler, root);
         IRCompilerIgnoreRootSignature(compiler, root != nullptr);
+        ApplyOutputConfig(compiler, kOutputConfig);   // reset by the converter after each compile
 
         // Guarded by `scope` above. The compile is synchronous and in-process, so the 60 s cap
         // cannot interrupt it: one that ran past it is recorded as a "timeout" verdict afterwards.
@@ -372,10 +408,27 @@ public:
                     IRShaderReflectionReleaseVertexInfo(&vs);
                 }
             }
+            if (stage == ShaderStage::Compute) {
+                // [numthreads]: Metal takes the threadgroup size at dispatch, not from the function.
+                IRVersionedCSInfo cs{};
+                if (IRShaderReflectionCopyComputeInfo(refl, IRReflectionVersion_1_0, &cs)) {
+                    for (int i = 0; i < 3; ++i) t.threadgroup_size[i] = cs.info_1_0.tg_size[i];
+                    IRShaderReflectionReleaseComputeInfo(&cs);
+                }
+            }
         }
         IRShaderReflectionDestroy(refl);
         IRMetalLibBinaryDestroy(lib);
         IRObjectDestroy(out);
+        if (stage == ShaderStage::Compute && !t.metallib.empty() && !t.entry.empty() &&
+            !(t.threadgroup_size[0] && t.threadgroup_size[1] && t.threadgroup_size[2])) {
+            // Metal takes the size at each dispatch: without it the kernel cannot run.
+            t.metallib.clear();
+            t.error = "no threadgroup size in the compute reflection";
+            t.reason = "compute: no threadgroup size";
+            Log(stage, size, t.error);
+            return refuse(t);
+        }
         if (t.metallib.empty() || t.entry.empty()) {
             t.metallib.clear();
             t.vertex_inputs.clear();
@@ -393,6 +446,23 @@ public:
     }
 
 private:
+    // The whole DXIL container (every part, HASH included: a rewritten shader is a new key even if
+    // its HASH part was not updated, unlike D3DMetal's cache, MetalHorizon PASSATION-IA.md:724),
+    // stage, serialized root signature, converter version, settings and the loaded library.
+    uint64_t Key(const uint8_t* dxil, size_t size, ShaderStage stage, const std::vector<uint8_t>& rs_blob) const {
+        uint64_t key = Fnv(0xcbf29ce484222325ull, dxil, size);
+        const auto st = static_cast<uint8_t>(stage);
+        key = Fnv(key, &st, 1);
+        key = Fnv(key, rs_blob.data(), rs_blob.size());
+        key = Fnv(key, &kCacheFormat, sizeof(kCacheFormat));
+        key = Fnv(key, &kCompatibilityFlags, sizeof(kCompatibilityFlags));
+        key = Fnv(key, &kOutputConfig, sizeof(kOutputConfig));
+        const int ver[3] = {IR_VERSION_MAJOR, IR_VERSION_MINOR, IR_VERSION_PATCH};
+        key = Fnv(key, ver, sizeof(ver));
+        key = Fnv(key, kDeploymentTarget, std::strlen(kDeploymentTarget));
+        key = Fnv(key, identity_.data(), identity_.size());
+        return key;
+    }
     void Log(ShaderStage stage, size_t size, const std::string& why) {
         if (logged_.fetch_add(1) < 16)
             std::fprintf(stderr, "[dxil] %s shader (%zu bytes) sin traducir: %s\n", ShaderStageName(stage), size,
@@ -403,9 +473,9 @@ private:
         std::snprintf(name, sizeof(name), "/%016llx.mkdx", static_cast<unsigned long long>(key));
         return cache_dir_ + name;
     }
-    // File: magic, format, u32 entry length, u32 vertex input count, entry, inputs (u32 attribute,
-    // u32 name length, name), metallib bytes. Only what the converter produced from the user's own
-    // copy; it lives in Application Support, never in the repo.
+    // File: magic, format, u32 entry length, u32 vertex input count, u32 threadgroup size[3], entry,
+    // inputs (u32 attribute, u32 name length, name), metallib bytes. Only what the converter
+    // produced from the user's own copy; it lives in Application Support, never in the repo.
     bool LoadDisk(uint64_t key, DxilTranslation& t) const {
         if (cache_dir_.empty()) return false;
         std::ifstream f(PathFor(key), std::ios::binary);
@@ -416,6 +486,10 @@ private:
         std::memcpy(h, b.data(), sizeof(h));
         if (h[0] != kCacheMagic || h[1] != kCacheFormat || h[3] > 64) return false;
         size_t at = sizeof(h);
+        uint32_t tg[3];
+        if (b.size() < at + sizeof(tg)) return false;
+        std::memcpy(tg, b.data() + at, sizeof(tg));
+        at += sizeof(tg);
         if (b.size() < at + h[2]) return false;
         std::string entry(reinterpret_cast<const char*>(b.data() + at), h[2]);
         at += h[2];
@@ -432,6 +506,7 @@ private:
         if (b.size() <= at) return false;
         t.entry = std::move(entry);
         t.vertex_inputs = std::move(inputs);
+        std::memcpy(t.threadgroup_size, tg, sizeof(tg));
         t.metallib.assign(b.begin() + static_cast<long>(at), b.end());
         t.ok = true;
         return true;
@@ -443,6 +518,7 @@ private:
         const uint32_t h[4] = {kCacheMagic, kCacheFormat, static_cast<uint32_t>(t.entry.size()),
                                static_cast<uint32_t>(t.vertex_inputs.size())};
         blob.append(reinterpret_cast<const char*>(h), sizeof(h));
+        blob.append(reinterpret_cast<const char*>(t.threadgroup_size), sizeof(t.threadgroup_size));
         blob += t.entry;
         for (const DxilVertexInput& v : t.vertex_inputs) {
             const uint32_t x[2] = {v.attribute, static_cast<uint32_t>(v.name.size())};
@@ -466,7 +542,7 @@ private:
     std::string cache_dir_;
     const std::string identity_;
     bool available_ = false;
-    std::mutex mu_;   // root_sigs_, memory_, disk_hits_, guard_
+    mutable std::mutex mu_;   // root_sigs_, memory_, disk_hits_, guard_
     std::shared_ptr<prep::CompileGuard> guard_;
     std::unordered_map<uint64_t, IRRootSignature*> root_sigs_;
     std::unordered_map<uint64_t, DxilTranslation> memory_;

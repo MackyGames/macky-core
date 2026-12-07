@@ -1,0 +1,365 @@
+// x64 shims: user32 monitors (MonitorFrom*, GetMonitorInfo, EnumDisplayMonitors, GetSystemMetrics) agree
+// with DXGI's outputs, and DuplicateHandle / NtDuplicateObject share the kernel object behind the handle.
+// Calls go through import trampolines with CallGuest, the way a guest's CALL reaches them.
+
+#include "macky/dxgi/dxgi_device.hpp"
+#include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_shims_crt.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using macky::X64HybridExecutor;
+using macky::X64StopReason;
+
+namespace {
+
+constexpr uint64_t kCode = 0x10000;
+constexpr uint64_t kData = 0x20000;
+constexpr uint64_t kPseudoProcess = ~0ull, kPseudoThread = ~0ull - 1;
+constexpr uint32_t kWaitTimeout = 0x102;
+
+struct Guest {
+    X64HybridExecutor ex;
+    Guest(const macky::X64CrtShimConfig& cfg) {
+        assert(ex.Reset());
+        assert(ex.MapRegion(kCode, 0x1000, "code"));
+        assert(ex.MapRegion(kData, 0x10000, "data"));
+        macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+        const uint8_t ret = 0xC3;
+        assert(ex.WriteMem(kCode, &ret, 1));
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader tables
+    }
+    uint64_t Call(const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    }
+    uint32_t K32(const char* fn, std::initializer_list<uint64_t> args) {
+        return static_cast<uint32_t>(Call("kernel32.dll", fn, args));
+    }
+    uint32_t U32(const char* fn, std::initializer_list<uint64_t> args) {
+        return static_cast<uint32_t>(Call("user32.dll", fn, args));
+    }
+    uint64_t U64(const char* fn, std::initializer_list<uint64_t> args) { return Call("user32.dll", fn, args); }
+    uint32_t LastError() { return K32("GetLastError", {}); }
+    uint64_t R64(uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; }
+    uint32_t R32(uint64_t va) { uint32_t v = 0; ex.ReadU32(va, v); return v; }
+    // DuplicateHandle(src_proc, src, dst_proc, &out, 0, FALSE, options) -> BOOL; *out in `h`.
+    uint32_t Dup(uint64_t src_proc, uint64_t src, uint64_t dst_proc, uint32_t options, uint64_t* h, bool null_target = false) {
+        ex.WriteU64(kData, 0);
+        const uint32_t ok = K32("DuplicateHandle", {src_proc, src, dst_proc, null_target ? 0 : kData, 0, 0, options});
+        if (h) *h = R64(kData);
+        return ok;
+    }
+};
+
+} // namespace
+
+int main() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x64_monhandle_" + std::to_string(::getpid()));
+    fs::create_directories(root);
+    {
+        std::ofstream f(root / "f.bin", std::ios::binary);
+        f << "abcdefgh";
+    }
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    cfg.path_map.emplace_back("C:\\Game", root.string());
+    Guest g(cfg);
+    X64HybridExecutor& ex = g.ex;
+
+    // ---- monitors: same list, handles and names as IDXGIOutput ------------------------------------
+    const auto outs = macky::dxgi::EnumerateOutputs();
+    assert(!outs.empty());
+    const uint64_t cb_log = kData + 0x1000; // [0] = count, then the HMONITORs in callback order
+    const uint64_t rc_va = kData + 0x2000, mi = kData + 0x2100;
+    {
+        // callback(HMONITOR rcx, HDC rdx, LPRECT r8, LPARAM r9): log rcx at r9[1 + n]; return `ret`.
+        auto emit_cb = [&](uint64_t at, uint32_t ret) {
+            const uint8_t code[] = {0x49, 0x8B, 0x01,                   // mov rax, [r9]
+                                    0x49, 0x89, 0x4C, 0xC1, 0x08,       // mov [r9 + rax*8 + 8], rcx
+                                    0x48, 0xFF, 0xC0,                   // inc rax
+                                    0x49, 0x89, 0x01,                   // mov [r9], rax
+                                    0xB8, uint8_t(ret), 0, 0, 0,        // mov eax, ret
+                                    0xC3};
+            assert(ex.WriteMem(at, code, sizeof(code)));
+        };
+        emit_cb(kCode + 0x100, 1);
+        emit_cb(kCode + 0x200, 0);
+        ex.WriteU64(cb_log, 0);
+        assert(g.U32("EnumDisplayMonitors", {0, 0, kCode + 0x100, cb_log}) == 1);
+        assert(g.R64(cb_log) == outs.size());
+        for (size_t i = 0; i < outs.size(); ++i) assert(g.R64(cb_log + 8 + 8 * i) == outs[i].monitor);
+        assert(outs[0].monitor == 0x00010001ull);
+        // The api-set name resolves to the same shim.
+        ex.WriteU64(cb_log, 0);
+        assert(static_cast<uint32_t>(g.Call("api-ms-win-ntuser-sysparams-l1-1-0.dll", "EnumDisplayMonitors",
+                                           {0, 0, kCode + 0x100, cb_log})) == 1);
+        assert(g.R64(cb_log) == outs.size());
+        // A callback that returns FALSE stops the enumeration and the call returns FALSE.
+        ex.WriteU64(cb_log, 0);
+        assert(g.U32("EnumDisplayMonitors", {0, 0, kCode + 0x200, cb_log}) == 0 && g.R64(cb_log) == 1);
+        // The rectangle passed to the callback is the monitor's; a clip rectangle narrows it.
+        const int32_t clip[4] = {outs[0].left + 10, outs[0].top + 20, outs[0].left + 110, outs[0].top + 220};
+        ex.WriteMem(rc_va, clip, 16);
+        ex.WriteU64(cb_log, 0);
+        assert(g.U32("EnumDisplayMonitors", {0, rc_va, kCode + 0x100, cb_log}) == 1);
+        assert(g.R64(cb_log) >= 1 && g.R64(cb_log + 8) == outs[0].monitor);
+        assert(g.U32("EnumDisplayMonitors", {0, 0, 0, 0}) == 0); // no callback
+    }
+
+    for (size_t i = 0; i < outs.size(); ++i) {
+        const auto& o = outs[i];
+        // MONITORINFOEXW (104), MONITORINFOEXA (72) and MONITORINFO (40).
+        uint8_t zero[104] = {};
+        ex.WriteMem(mi, zero, sizeof(zero));
+        ex.WriteU32(mi, 104);
+        assert(g.U32("GetMonitorInfoW", {o.monitor, mi}) == 1);
+        int32_t v[10];
+        ex.ReadMem(mi, v, 40);
+        assert(v[0] == 104 && v[1] == o.left && v[2] == o.top && v[3] == o.right && v[4] == o.bottom);
+        assert(v[5] == o.left && v[6] == o.top && v[7] == o.right && v[8] == o.bottom); // rcWork = rcMonitor
+        assert(uint32_t(v[9]) == (i == 0 ? 1u : 0u));                                   // MONITORINFOF_PRIMARY
+        std::string name;
+        for (int c = 0; c < 32; ++c) {
+            uint16_t w = 0;
+            ex.ReadMem(mi + 40 + 2 * c, &w, 2);
+            if (!w) break;
+            name.push_back(char(w));
+        }
+        assert(name == o.device_name && name == "\\\\.\\DISPLAY" + std::to_string(i + 1));
+
+        ex.WriteMem(mi, zero, sizeof(zero));
+        ex.WriteU32(mi, 72);
+        assert(g.U32("GetMonitorInfoA", {o.monitor, mi}) == 1);
+        char a[32] = {};
+        ex.ReadMem(mi + 40, a, 32);
+        assert(std::string(a) == o.device_name);
+
+        ex.WriteU32(mi, 40);
+        assert(g.U32("GetMonitorInfoW", {o.monitor, mi}) == 1);
+    }
+    ex.WriteU32(mi, 72); // A-sized struct on the W entry point, and the reverse
+    assert(g.U32("GetMonitorInfoW", {outs[0].monitor, mi}) == 0 && g.LastError() == 87);
+    ex.WriteU32(mi, 104);
+    assert(g.U32("GetMonitorInfoA", {outs[0].monitor, mi}) == 0 && g.LastError() == 87);
+    ex.WriteU32(mi, 40);
+    assert(g.U32("GetMonitorInfoW", {0xDEAD, mi}) == 0 && g.LastError() == 1461); // ERROR_INVALID_MONITOR_HANDLE
+    assert(g.U32("GetMonitorInfoW", {outs[0].monitor, 0}) == 0);
+
+    // GetSystemMetrics reads the same rectangles.
+    int32_t vx = outs[0].left, vy = outs[0].top, vr = outs[0].right, vb = outs[0].bottom;
+    for (const auto& o : outs) {
+        vx = std::min(vx, o.left); vy = std::min(vy, o.top); vr = std::max(vr, o.right); vb = std::max(vb, o.bottom);
+    }
+    assert(g.U32("GetSystemMetrics", {0}) == outs[0].right - outs[0].left);
+    assert(g.U32("GetSystemMetrics", {1}) == outs[0].bottom - outs[0].top);
+    assert(g.U32("GetSystemMetrics", {80}) == outs.size());
+    assert(int32_t(g.U32("GetSystemMetrics", {76})) == vx && int32_t(g.U32("GetSystemMetrics", {77})) == vy);
+    assert(int32_t(g.U32("GetSystemMetrics", {78})) == vr - vx && int32_t(g.U32("GetSystemMetrics", {79})) == vb - vy);
+
+    // MonitorFromPoint / Rect / Window with MONITOR_DEFAULTTO*.
+    const uint64_t primary = outs[0].monitor;
+    auto point = [](int32_t x, int32_t y) { return uint64_t(uint32_t(x)) | (uint64_t(uint32_t(y)) << 32); };
+    for (const auto& o : outs) {
+        const int32_t cx = (o.left + o.right) / 2, cy = (o.top + o.bottom) / 2;
+        assert(g.U64("MonitorFromPoint", {point(cx, cy), 0}) == o.monitor);
+        const int32_t r[4] = {cx - 5, cy - 5, cx + 5, cy + 5};
+        ex.WriteMem(rc_va, r, 16);
+        assert(g.U64("MonitorFromRect", {rc_va, 0}) == o.monitor);
+    }
+    // Far outside every monitor.
+    const int32_t far = -100000;
+    assert(g.U64("MonitorFromPoint", {point(far, far), 0}) == 0);          // DEFAULTTONULL
+    assert(g.U64("MonitorFromPoint", {point(far, far), 1}) == primary);    // DEFAULTTOPRIMARY
+    {
+        uint64_t nearest = outs[0].monitor;
+        int64_t best = INT64_MAX;
+        for (const auto& o : outs) {
+            const int64_t dx = std::max<int64_t>(0, o.left - int64_t(far)), dy = std::max<int64_t>(0, o.top - int64_t(far));
+            if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; nearest = o.monitor; }
+        }
+        assert(g.U64("MonitorFromPoint", {point(far, far), 2}) == nearest);  // DEFAULTTONEAREST
+    }
+    const int32_t far_rect[4] = {far, far, far + 10, far + 10};
+    ex.WriteMem(rc_va, far_rect, 16);
+    assert(g.U64("MonitorFromRect", {rc_va, 0}) == 0 && g.U64("MonitorFromRect", {rc_va, 1}) == primary);
+    // A rectangle straddling two monitors goes to the one with more of it (the primary: 3/4 inside).
+    {
+        const int32_t w = outs[0].right - outs[0].left;
+        const int32_t r[4] = {outs[0].right - w / 4, outs[0].top, outs[0].right + w / 4 * 3, outs[0].top + 100};
+        ex.WriteMem(rc_va, r, 16);
+        const uint64_t m = g.U64("MonitorFromRect", {rc_va, 0});
+        assert(m == primary || outs.size() > 1); // the right half is another monitor only if one is there
+        if (outs.size() == 1) assert(m == primary);
+    }
+    assert(g.U64("MonitorFromRect", {0, 1}) == 0); // NULL rectangle
+    assert(g.U64("MonitorFromWindow", {0x1234, 0}) == primary);   // a window lives on the primary monitor
+    assert(g.U64("MonitorFromWindow", {0, 0}) == 0);              // no window: by flags
+    assert(g.U64("MonitorFromWindow", {0, 1}) == primary);
+    assert(g.U64("MonitorFromWindow", {0, 2}) == primary);
+
+    // ---- DuplicateHandle -------------------------------------------------------------------------
+    // Event: signaled through one handle, seen through the other; closing one leaves the other.
+    const uint64_t ev = g.K32("CreateEventW", {0, 1, 0, 0}); // manual reset, not signaled
+    assert(ev != 0);
+    uint64_t ev2 = 0;
+    assert(g.Dup(kPseudoProcess, ev, kPseudoProcess, 2 /*SAME_ACCESS*/, &ev2) == 1);
+    assert(ev2 != 0 && ev2 != ev);
+    assert(g.K32("WaitForSingleObject", {ev, 0}) == kWaitTimeout && g.K32("WaitForSingleObject", {ev2, 0}) == kWaitTimeout);
+    assert(g.K32("SetEvent", {ev}) == 1);
+    assert(g.K32("WaitForSingleObject", {ev2, 0}) == 0);   // visible through the duplicate
+    assert(g.K32("ResetEvent", {ev2}) == 1);
+    assert(g.K32("WaitForSingleObject", {ev, 0}) == kWaitTimeout); // and the reset through the original
+    assert(g.K32("CloseHandle", {ev}) == 1);
+    assert(g.K32("SetEvent", {ev}) == 0 && g.LastError() == 6);    // the closed handle is gone
+    assert(g.K32("SetEvent", {ev2}) == 1 && g.K32("WaitForSingleObject", {ev2, 0}) == 0); // the duplicate lives
+    assert(g.K32("CloseHandle", {ev2}) == 1);
+    assert(g.K32("CloseHandle", {ev2}) == 0);
+
+    // The api-set name and ntdll's NtDuplicateObject reach the same table.
+    {
+        const uint64_t e1 = g.K32("CreateEventW", {0, 1, 1, 0});
+        ex.WriteU64(kData, 0);
+        assert(static_cast<uint32_t>(g.Call("api-ms-win-core-handle-l1-1-0.dll", "DuplicateHandle",
+                                           {kPseudoProcess, e1, kPseudoProcess, kData, 0, 0, 2})) == 1);
+        const uint64_t e2 = g.R64(kData);
+        assert(g.K32("WaitForSingleObject", {e2, 0}) == 0);
+        ex.WriteU64(kData, 0);
+        const uint32_t st = static_cast<uint32_t>(g.Call("ntdll.dll", "ZwDuplicateObject",
+                                                         {kPseudoProcess, e1, kPseudoProcess, kData, 0, 0, 2}));
+        assert(st == 0);
+        const uint64_t e3 = g.R64(kData);
+        assert(e3 != 0 && e3 != e1 && e3 != e2 && g.K32("WaitForSingleObject", {e3, 0}) == 0);
+        assert(static_cast<uint32_t>(g.Call("ntdll.dll", "ZwDuplicateObject", {kPseudoProcess, 0xBAD0, kPseudoProcess, kData, 0, 0, 2})) == 0xC0000008);
+        g.K32("CloseHandle", {e1}); g.K32("CloseHandle", {e2}); g.K32("CloseHandle", {e3});
+    }
+
+    // DUPLICATE_CLOSE_SOURCE: the source handle is closed, the new one lives.
+    {
+        const uint64_t e1 = g.K32("CreateEventW", {0, 1, 1, 0});
+        uint64_t e2 = 0;
+        assert(g.Dup(kPseudoProcess, e1, kPseudoProcess, 1 | 2, &e2) == 1 && e2 != 0 && e2 != e1);
+        assert(g.K32("SetEvent", {e1}) == 0 && g.LastError() == 6);
+        assert(g.K32("CloseHandle", {e1}) == 0);
+        assert(g.K32("WaitForSingleObject", {e2, 0}) == 0); // state moved with it
+        // Only CLOSE_SOURCE with no target handle: closes and creates nothing.
+        assert(g.Dup(kPseudoProcess, e2, kPseudoProcess, 1, nullptr, true) == 1);
+        assert(g.K32("SetEvent", {e2}) == 0 && g.LastError() == 6);
+        assert(g.Dup(kPseudoProcess, e2, kPseudoProcess, 1, nullptr, true) == 0 && g.LastError() == 6); // already closed
+        const uint64_t e3 = g.K32("CreateEventW", {0, 1, 1, 0});
+        assert(g.Dup(kPseudoProcess, e3, kPseudoProcess, 2, nullptr, true) == 0 && g.LastError() == 87); // no target, no close
+        assert(g.K32("SetEvent", {e3}) == 1);
+        g.K32("CloseHandle", {e3});
+    }
+
+    // Invalid source / foreign process handle / unwritable target.
+    {
+        uint64_t h = 0;
+        assert(g.Dup(kPseudoProcess, 0xBAD0, kPseudoProcess, 2, &h) == 0 && g.LastError() == 6 && h == 0);
+        const uint64_t e1 = g.K32("CreateEventW", {0, 1, 0, 0});
+        assert(g.Dup(0x7777, e1, kPseudoProcess, 2, &h) == 0 && g.LastError() == 6);    // someone else's process
+        assert(g.Dup(kPseudoProcess, e1, 0x7777, 2, &h) == 0 && g.LastError() == 6);
+        assert(g.K32("DuplicateHandle", {kPseudoProcess, e1, kPseudoProcess, 0x8, 0, 0, 2}) == 0 && g.LastError() == 998);
+        assert(g.K32("SetEvent", {e1}) == 1); // the source stays valid after every failure
+        g.K32("CloseHandle", {e1});
+    }
+
+    // Semaphore: the count is shared. Mutex: ownership is shared.
+    {
+        const uint64_t s1 = g.K32("CreateSemaphoreW", {0, 0, 5, 0});
+        uint64_t s2 = 0;
+        assert(g.Dup(kPseudoProcess, s1, kPseudoProcess, 2, &s2) == 1);
+        assert(g.K32("WaitForSingleObject", {s2, 0}) == kWaitTimeout);
+        assert(g.K32("ReleaseSemaphore", {s1, 2, 0}) == 1);
+        assert(g.K32("WaitForSingleObject", {s2, 0}) == 0 && g.K32("WaitForSingleObject", {s1, 0}) == 0);
+        assert(g.K32("WaitForSingleObject", {s2, 0}) == kWaitTimeout);
+        g.K32("CloseHandle", {s1});
+        assert(g.K32("ReleaseSemaphore", {s2, 1, 0}) == 1 && g.K32("WaitForSingleObject", {s2, 0}) == 0);
+        g.K32("CloseHandle", {s2});
+
+        const uint64_t m1 = g.K32("CreateMutexW", {0, 1, 0}); // owned
+        uint64_t m2 = 0;
+        assert(g.Dup(kPseudoProcess, m1, kPseudoProcess, 2, &m2) == 1);
+        assert(g.K32("ReleaseMutex", {m2}) == 1);             // released through the duplicate
+        assert(g.K32("ReleaseMutex", {m1}) == 0);             // not owned any more
+        g.K32("CloseHandle", {m1});
+        g.K32("CloseHandle", {m2});
+    }
+
+    // Pseudo handles become real handles: GetCurrentProcess() / GetCurrentThread().
+    {
+        uint64_t p = 0, t = 0, p2 = 0;
+        assert(g.Dup(kPseudoProcess, kPseudoProcess, kPseudoProcess, 2, &p) == 1);
+        assert(p != 0 && p != kPseudoProcess && p != kPseudoThread);
+        assert(g.Dup(kPseudoProcess, kPseudoProcess, kPseudoProcess, 2, &p2) == 1 && p2 != p);
+        assert(g.Dup(p, kPseudoThread, p, 2, &t) == 1 && t != 0 && t != p); // the new process handle names the process
+        // Closing the source with CLOSE_SOURCE on a pseudo handle does not close anything.
+        assert(g.Dup(kPseudoProcess, kPseudoProcess, kPseudoProcess, 1 | 2, nullptr) == 1);
+        assert(g.K32("CloseHandle", {p}) == 1 && g.K32("CloseHandle", {t}) == 1 && g.K32("CloseHandle", {p2}) == 1);
+        assert(g.Dup(p, kPseudoProcess, kPseudoProcess, 2, &t) == 0 && g.LastError() == 6); // p is closed now
+        // A real handle to the process is also a valid process argument for another handle.
+        uint64_t q = 0, e1 = g.K32("CreateEventW", {0, 1, 0, 0}), e2 = 0;
+        assert(g.Dup(kPseudoProcess, kPseudoProcess, kPseudoProcess, 2, &q) == 1);
+        assert(g.Dup(q, e1, q, 2, &e2) == 1 && e2 != 0);
+        g.K32("CloseHandle", {q}); g.K32("CloseHandle", {e1}); g.K32("CloseHandle", {e2});
+    }
+
+    // File: both handles share the file object, so the position moves for both (NtReadFile, sync I/O).
+    {
+        const uint64_t us = kData + 0x3000, oa = kData + 0x3010, iosb = kData + 0x3040, ph = kData + 0x3050, buf = kData + 0x3100,
+                       wide = kData + 0x3200;
+        const std::u16string name = u"\\??\\C:\\Game\\f.bin";
+        ex.WriteMem(wide, name.data(), 2 * name.size());
+        const uint16_t l = uint16_t(2 * name.size());
+        ex.WriteMem(us, &l, 2);
+        ex.WriteMem(us + 2, &l, 2);
+        ex.WriteU64(us + 8, wide);
+        uint8_t oab[0x30] = {};
+        const uint32_t oa_len = 0x30, attrs = 0x40;
+        std::memcpy(oab, &oa_len, 4);
+        std::memcpy(oab + 0x10, &us, 8);
+        std::memcpy(oab + 0x18, &attrs, 4);
+        ex.WriteMem(oa, oab, sizeof(oab));
+        assert(static_cast<uint32_t>(g.Call("ntdll.dll", "ZwCreateFile",
+                                           {ph, 0x80100080ull, oa, iosb, 0, 0x80, 1, 1, 0x60, 0, 0})) == 0);
+        const uint64_t f1 = g.R64(ph);
+        uint64_t f2 = 0;
+        assert(g.Dup(kPseudoProcess, f1, kPseudoProcess, 2, &f2) == 1 && f2 != f1);
+        auto read2 = [&](uint64_t h) {
+            assert(static_cast<uint32_t>(g.Call("ntdll.dll", "ZwReadFile", {h, 0, 0, 0, iosb, buf, 2, 0, 0})) == 0);
+            char c[3] = {};
+            ex.ReadMem(buf, c, 2);
+            return std::string(c);
+        };
+        assert(read2(f1) == "ab" && read2(f2) == "cd" && read2(f1) == "ef");
+        assert(g.K32("CloseHandle", {f1}) == 1);
+        assert(read2(f2) == "gh"); // the duplicate keeps the file open
+        assert(g.K32("CloseHandle", {f2}) == 1);
+    }
+
+    // Thread handle from CreateThread duplicates like any other object.
+    {
+        const uint64_t th = g.K32("CreateThread", {0, 0, kCode, 0, 0, 0});
+        assert(th != 0);
+        uint64_t th2 = 0;
+        assert(g.Dup(kPseudoProcess, th, kPseudoProcess, 2, &th2) == 1 && th2 != th);
+        assert(g.K32("CloseHandle", {th}) == 1 && g.K32("CloseHandle", {th2}) == 1);
+    }
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    std::puts("[x64_monitor_handle] OK");
+    return 0;
+}

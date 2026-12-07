@@ -60,10 +60,46 @@ struct GpuSampler {
 struct GpuDepthStencilState;      // cached per GpuDepthStencilDesc
 struct GpuShader;                 // MTLLibrary + entry point, keyed by hash
 struct GpuPipeline;               // MTLRenderPipelineState, cached per GpuPipelineDesc
+struct GpuComputePipeline;        // MTLComputePipelineState + threads per threadgroup, cached per shader
 
 struct GpuAllocation {
     void* cpu = nullptr;
     uint64_t gpu_address = 0;
+};
+
+// Memory that placed resources share (D3D12 heaps). A buffer heap is one MTLBuffer: a placed
+// buffer is a range of it (gpu_address = heap gpu_address + offset), so buffers at overlapping
+// offsets alias exactly, GPU addresses included. A texture heap is an MTLHeap of type Placement:
+// textures land at the offset given (aligned to TextureSizeAndAlign) and alias whatever else
+// covers those bytes. The heap is resident as a whole; its placed resources are not added again.
+enum class GpuHeapKind : uint8_t {
+    Buffers = 0,   // private MTLBuffer (D3D12 DEFAULT heaps that hold buffers)
+    SharedBuffers, // CPU-visible MTLBuffer (UPLOAD / READBACK heaps)
+    Textures,      // private MTLHeap, MTLHeapTypePlacement
+};
+
+struct GpuHeap {
+    GpuHeapKind kind = GpuHeapKind::Buffers;
+    size_t size = 0;
+    uint64_t gpu_address = 0;   // buffer heaps
+    void* cpu = nullptr;        // SharedBuffers heaps
+};
+
+struct GpuSizeAndAlign {
+    uint64_t size = 0;
+    uint64_t align = 0;
+};
+
+// One region of a texture subresource for copies. `slice` is the array layer (0 for Tex3D, whose
+// depth range is z..z+d); `stencil` picks the stencil plane of a depth-stencil format (otherwise
+// the depth or colour data). Sizes are in texels; for block-compressed formats they may stop at the
+// mip edge instead of a block boundary.
+struct GpuTextureRegion {
+    uint32_t level = 0;
+    uint32_t slice = 0;
+    uint32_t x = 0, y = 0, z = 0;
+    uint32_t w = 1, h = 1, d = 1;
+    bool stencil = false;
 };
 
 // ---- Render pass ----------------------------------------------------------------------------
@@ -98,11 +134,11 @@ public:
     // get a dedicated block that is released (not recycled) when retired.
     GpuAllocation Allocate(size_t bytes, size_t align = 256);
 
-    // Closes every block used since the last Retire; they return to the free list
-    // once CompletedValue() >= t. GpuDevice::Submit calls this for you.
+    // Closes every block this ring (one per command list) used since its last Retire; they return
+    // to the device pool once CompletedValue() >= t. GpuDevice::Submit calls this for you.
     void Retire(GpuTimeline t);
 
-    // Diagnostics (tests and telemetry).
+    // Diagnostics (tests and telemetry), over the device pool shared by every list.
     size_t BlockCount() const;       // blocks alive (in use + retired + free)
     size_t FreeBlockCount() const;   // blocks ready for reuse
 
@@ -133,7 +169,9 @@ public:
     // Pipeline for desc.vertex_shader / desc.fragment_shader (shader hashes). Cached.
     // desc.specialization != 0 is passed as function constant uint at index 0.
     // nullptr on failure; `why` (optional) then says why: a remembered verdict of the compile
-    // guard (prep::RememberedReason), "compile timed out" or "gpu pipeline build failed".
+    // guard (prep::RememberedReason; a remembered Metal refusal reads "gpu pipeline build failed
+    // (remembered)"), "compile timed out" or "gpu pipeline build failed". With a guard, a Metal
+    // refusal is recorded (key GuardKey, reason with Metal's message, this macOS build only).
     GpuPipeline* GetPipeline(const GpuPipelineDesc& desc, std::string* why = nullptr);
 
     // Crash memory and the 60 s cap around pipeline compiles (macky::prep, shader_prep.hpp). With a
@@ -144,6 +182,17 @@ public:
     // plain synchronous compile). Set it before the first GetPipeline.
     void SetCompileGuard(std::shared_ptr<prep::CompileGuard> guard);
     static std::string GuardKey(const GpuPipelineDesc& desc);   // "pso:<PipelineIdentity hex>"
+
+    // Compute pipeline for `shader` (a CompileMsl / LoadLibrary hash) with the threadgroup size the
+    // shader declares ([numthreads], from the converter's reflection). Cached per (shader, size).
+    // Same path as GetPipeline: the indexed archive segment that names it (identity
+    // ComputePipelineIdentity), the compile guard's verdicts (key ComputeGuardKey, "cpso:<hex>"),
+    // then a guarded compile captured for the next segment. nullptr on failure, `why` (optional)
+    // then says why ("gpu compute pipeline build failed", "... (remembered)", "compile timed out").
+    GpuComputePipeline* GetComputePipeline(uint64_t shader, const uint32_t threads_per_group[3],
+                                           std::string* why = nullptr);
+    static uint64_t ComputePipelineIdentity(uint64_t shader, const uint32_t threads_per_group[3]);
+    static std::string ComputeGuardKey(uint64_t shader, const uint32_t threads_per_group[3]);
 
     size_t PrecompiledCount() const;   // render pipelines built so far
 
@@ -173,6 +222,7 @@ public:
     bool FlushArchiveStore();
     size_t ArchiveSegmentCount() const;
     bool ArchiveHasPipeline(const GpuPipelineDesc& desc) const;
+    bool ArchiveHasComputePipeline(uint64_t shader, const uint32_t threads_per_group[3]) const;
     // Identity of a pipeline in the store: its desc (shader hashes name content) digested.
     static uint64_t PipelineIdentity(const GpuPipelineDesc& desc);
 
@@ -202,14 +252,39 @@ public:
     void SetViewport(const float xywh_znear_zfar[6]);
     void SetScissor(int32_t x, int32_t y, uint32_t w, uint32_t h);
     void SetVertexBuffer(uint32_t stream, uint64_t gpu_address, uint32_t stride);
+    // stages: kStageVertex / kStageFragment / kStageCompute (each stage has its own table).
     void SetBuffer(uint8_t stages, uint32_t slot, uint64_t gpu_address);
     // use_srgb binds srgb_resource_id (falls back to resource_id when there is no view).
     void SetTexture(uint8_t stages, uint32_t slot, const GpuTexture* tex, bool use_srgb = false);
     void SetSampler(uint8_t stages, uint32_t slot, const GpuSampler* sampler);
-    void Draw(uint32_t first, uint32_t count, uint32_t instances = 1);
+    // base_instance: the first instance_id ([[instance_id]] counts from it, D3D12 StartInstanceLocation).
+    void Draw(uint32_t first, uint32_t count, uint32_t instances = 1, uint32_t base_instance = 0);
     void DrawIndexed(uint64_t index_address, bool index32, uint32_t count, int32_t base_vertex,
-                     uint32_t instances = 1);
+                     uint32_t instances = 1, uint32_t base_instance = 0);
+    // Indirect draws: `args` (4-byte aligned GPU address) holds MTLDrawPrimitivesIndirectArguments /
+    // MTLDrawIndexedPrimitivesIndirectArguments, the layouts of D3D12_DRAW_ARGUMENTS /
+    // D3D12_DRAW_INDEXED_ARGUMENTS. Indexed: the index buffer starts at `index_address` and is
+    // `index_bytes` long; the arguments' start index is relative to it.
+    void DrawIndirect(uint64_t args);
+    void DrawIndexedIndirect(uint64_t index_address, bool index32, uint64_t index_bytes, uint64_t args);
     void EndRenderPass();
+
+    // ---- Compute (outside a render pass) ----
+    // Compute work shares the transfer encoder (an MTL4ComputeCommandEncoder), so it stays in
+    // recording order with copies and, through the pass-boundary barriers, with render passes.
+    // Inside the encoder Metal 4 overlaps commands: a dispatch after a transfer (and a transfer after
+    // a dispatch) gets a barrier here; dispatch after dispatch only through Barrier(), as D3D12 asks
+    // for a UAV barrier between them.
+    void SetComputePipeline(GpuComputePipeline* pipeline);
+    void Dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+    // `args` holds MTLDispatchThreadgroupsIndirectArguments (= D3D12_DISPATCH_ARGUMENTS).
+    void DispatchIndirect(uint64_t args);
+    // GPU-side copy of indirect arguments for a count buffer (D3D12 ExecuteIndirect): record i of
+    // `max_count` at src + i * src_stride (arg_bytes, 4-aligned) goes to dst + i * arg_bytes when
+    // i < *(uint32_t*)count_address, and as zeros otherwise (a zero draw / dispatch does nothing).
+    // Runs in order on the GPU, with barriers so later indirect commands read the result.
+    void CompactIndirectArguments(uint64_t dst, uint64_t src, uint32_t src_stride, uint32_t arg_bytes,
+                                  uint32_t max_count, uint64_t count_address);
 
     // Occlusion query `index` (< kMaxOcclusionQueries) counts samples passing depth/stencil
     // between Begin and End (MTLVisibilityResultModeCounting). It may span render passes of
@@ -226,6 +301,21 @@ public:
     // Fills mips 1..N-1 from mip 0 (color-filterable formats; not BC).
     void GenerateMipmaps(GpuTexture* tex);
     void CopyBuffer(uint64_t dst, uint64_t src, size_t bytes);
+    // Region copies between buffers (GPU addresses of this device) and textures, in the order they
+    // are recorded relative to the render passes around them (each transfer encoder opens with a
+    // queue barrier). `pitch` is the bytes of one row of texels (of 4x4 blocks for BC) and
+    // `image_pitch` of one depth slice (Tex3D; ignored otherwise). Commands of one transfer encoder
+    // may overlap: a copy that reads what an earlier one wrote needs Barrier(kStageBlit, kStageBlit).
+    void CopyBufferToTexture(uint64_t src, uint32_t pitch, uint32_t image_pitch, GpuTexture* dst,
+                             const GpuTextureRegion& region);
+    void CopyTextureToBuffer(GpuTexture* src, const GpuTextureRegion& region, uint64_t dst, uint32_t pitch,
+                             uint32_t image_pitch);
+    // `src_region` of `src` into `dst` at (dst_level, dst_slice, dst_x, dst_y, dst_z). Same pixel
+    // format, or the sRGB / linear pair of a texture with srgb_view (its view is used).
+    void CopyTextureToTexture(GpuTexture* src, const GpuTextureRegion& src_region, GpuTexture* dst,
+                              uint32_t dst_level, uint32_t dst_slice, uint32_t dst_x, uint32_t dst_y, uint32_t dst_z);
+    // Every level and slice; same type, size, sample count and format.
+    void CopyTexture(GpuTexture* src, GpuTexture* dst);
     // Copies `level` / `slice` into `dst` (rows of dst_pitch bytes) once the GPU passes
     // the timeline of the Submit that carries this list. `dst` must stay valid until
     // Wait() on that timeline (or a later BeginFrame) returns. Uncompressed formats only.
@@ -262,17 +352,32 @@ public:
     GpuBuffer* CreateBufferNoCopy(void* host, size_t bytes);
     static size_t HostPageSize();
     GpuTexture* CreateTexture(const GpuTextureDesc& desc);
+    // Placed resources (see GpuHeap). nullptr when Metal refuses (offset not aligned, range past the
+    // heap, wrong heap kind). `bytes` of a buffer heap is rounded up to 16. A placed buffer has the
+    // heap's storage (cpu != nullptr in SharedBuffers heaps) and needs no residency of its own.
+    GpuHeap* CreateHeap(GpuHeapKind kind, size_t bytes);
+    // SharedBuffers heap over caller memory, like CreateBufferNoCopy (same rules and lifetime).
+    GpuHeap* CreateHeapNoCopy(void* host, size_t bytes);
+    GpuBuffer* CreatePlacedBuffer(GpuHeap* heap, size_t offset, size_t bytes);
+    GpuTexture* CreatePlacedTexture(GpuHeap* heap, size_t offset, const GpuTextureDesc& desc);
+    // Size and alignment a texture needs inside a Textures heap ({0, 0} if Metal cannot create it).
+    GpuSizeAndAlign TextureSizeAndAlign(const GpuTextureDesc& desc) const;
+    bool SupportsSampleCount(uint32_t count) const;
     GpuSampler* GetSampler(const GpuSamplerDesc& desc);
     GpuDepthStencilState* GetDepthStencil(const GpuDepthStencilDesc& desc);
     // Deferred: released (and removed from the residency set) once the GPU passes the
     // next Submit. Safe to call while the resource is still in flight.
     void Destroy(GpuBuffer* buffer);
     void Destroy(GpuTexture* texture);
+    // Deferred like the others. Placed resources go first (they reference the heap's memory).
+    void Destroy(GpuHeap* heap);
 
     GpuCompiler& Compiler();
 
-    // Waits for the frame slot (kFramesInFlight in flight) and resets its allocator.
+    // Waits for the frame slot (kFramesInFlight in flight) and collects idle command allocators.
     void BeginFrame();
+    // Several lists may be open (begun, not submitted) at once, in any number: each holds its own
+    // MTL4CommandAllocator from a device pool and its own ring view. Submit them in any order.
     GpuCommandList* BeginCommandList();
     GpuTimeline Submit(GpuCommandList* list);    // commit + signalEvent(timeline)
     GpuTimeline CompletedValue() const;          // MTLSharedEvent.signaledValue
@@ -284,6 +389,8 @@ public:
     bool SupportsBC() const;
 
     size_t PendingDestroyCount() const;          // diagnostics: deferred releases not yet done
+    size_t CommandAllocatorCount() const;        // diagnostics: MTL4CommandAllocators in the pool
+    size_t RingBlockCount() const;               // diagnostics: ring blocks alive (all lists)
 
     // GPU feedback of every Submit (MTL4CommitOptions feedback handler, runs on a Metal thread).
     struct Feedback {

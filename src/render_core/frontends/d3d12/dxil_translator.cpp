@@ -20,6 +20,28 @@ const char* ShaderStageName(ShaderStage stage) {
     return "?";
 }
 
+bool ParseDxilShaderStage(const std::string& text, DxilShaderStage* out) {
+    std::string t;
+    for (char c : text) t += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    if (t.size() > 2 && t[2] == '_') t.resize(2);   // a profile: "ps_6_0"
+    static const struct {
+        const char* a;
+        const char* b;
+        DxilShaderStage s;
+    } kNames[] = {{"vs", "vertex", DxilShaderStage::Vertex},     {"ps", "pixel", DxilShaderStage::Pixel},
+                  {"fs", "fragment", DxilShaderStage::Pixel},    {"hs", "hull", DxilShaderStage::Hull},
+                  {"ds", "domain", DxilShaderStage::Domain},     {"gs", "geometry", DxilShaderStage::Geometry},
+                  {"cs", "compute", DxilShaderStage::Compute},   {"as", "amplification", DxilShaderStage::Amplification},
+                  {"ms", "mesh", DxilShaderStage::Mesh}};
+    for (const auto& n : kNames) {
+        if (t == n.a || t == n.b) {
+            *out = n.s;
+            return true;
+        }
+    }
+    return false;
+}
+
 uint64_t DxilContentHash(const void* data, size_t size) {
     const auto* b = static_cast<const uint8_t*>(data);
     uint64_t h = 0xcbf29ce484222325ull;

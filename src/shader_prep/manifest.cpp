@@ -242,7 +242,9 @@ std::optional<NegativeEntry> NegativeCache::Find(const std::string& key) const {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = entries_.find(key);
     if (it == entries_.end()) return std::nullopt;
-    if (it->second.kind != NegativeKind::Failed && it->second.os_build != os_) return std::nullopt; // another OS build retries
+    // Crash / timeout always carry their OS build; a refusal only when the caller tied it to one
+    // (a Metal pipeline refused by this OS's compiler). Another OS build retries.
+    if (!it->second.os_build.empty() && it->second.os_build != os_) return std::nullopt;
     return it->second;
 }
 
@@ -251,7 +253,7 @@ bool NegativeCache::Add(const std::string& key_in, NegativeKind kind, const std:
     if (key.empty()) return false;
     NegativeEntry e;
     e.kind = kind;
-    e.os_build = kind == NegativeKind::Failed ? "" : (os_build.empty() ? OsBuild() : OneField(os_build));
+    e.os_build = !os_build.empty() ? OneField(os_build) : kind == NegativeKind::Failed ? "" : OsBuild();
     e.reason = Manifest::CleanText(reason);
     std::lock_guard<std::mutex> lock(mu_);
     entries_[key] = e;

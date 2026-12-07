@@ -16,6 +16,7 @@ constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057u);
 constexpr HRESULT E_OUTOFMEMORY = static_cast<HRESULT>(0x8007000Eu);
 constexpr HRESULT DXGI_ERROR_INVALID_CALL = static_cast<HRESULT>(0x887A0001u);
 constexpr HRESULT DXGI_ERROR_NOT_FOUND = static_cast<HRESULT>(0x887A0002u);
+constexpr HRESULT DXGI_ERROR_MORE_DATA = static_cast<HRESULT>(0x887A0003u);
 constexpr HRESULT DXGI_ERROR_UNSUPPORTED = static_cast<HRESULT>(0x887A0004u);
 constexpr HRESULT DXGI_STATUS_OCCLUDED = static_cast<HRESULT>(0x087A0001u);
 
@@ -67,11 +68,41 @@ enum DXGI_FORMAT : uint32_t {
     DXGI_FORMAT_BC6H_SF16 = 96,   // signed: MTLPixelFormatBC6H_RGBFloat
     DXGI_FORMAT_BC7_UNORM = 98,
     DXGI_FORMAT_BC7_UNORM_SRGB = 99,
+    // TYPELESS and depth-plane formats (resources whose views pick the type).
+    DXGI_FORMAT_R32G32B32A32_TYPELESS = 1,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS = 9,
+    DXGI_FORMAT_R32G32_TYPELESS = 15,
+    DXGI_FORMAT_R32G8X24_TYPELESS = 19,
+    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS = 21,
+    DXGI_FORMAT_X32_TYPELESS_G8X24_UINT = 22,
+    DXGI_FORMAT_R10G10B10A2_TYPELESS = 23,
+    DXGI_FORMAT_R8G8B8A8_TYPELESS = 27,
+    DXGI_FORMAT_R16G16_TYPELESS = 33,
+    DXGI_FORMAT_R32_TYPELESS = 39,
+    DXGI_FORMAT_R24G8_TYPELESS = 44,
+    DXGI_FORMAT_R24_UNORM_X8_TYPELESS = 46,
+    DXGI_FORMAT_X24_TYPELESS_G8_UINT = 47,
+    DXGI_FORMAT_R8G8_TYPELESS = 48,
+    DXGI_FORMAT_R16_TYPELESS = 53,
+    DXGI_FORMAT_D16_UNORM = 55,
+    DXGI_FORMAT_R16_UNORM = 56,
+    DXGI_FORMAT_R8_TYPELESS = 60,
+    DXGI_FORMAT_BC1_TYPELESS = 70,
+    DXGI_FORMAT_BC2_TYPELESS = 73,
+    DXGI_FORMAT_BC3_TYPELESS = 76,
+    DXGI_FORMAT_BC4_TYPELESS = 79,
+    DXGI_FORMAT_BC5_TYPELESS = 82,
+    DXGI_FORMAT_B8G8R8A8_TYPELESS = 90,
+    DXGI_FORMAT_BC6H_TYPELESS = 94,
+    DXGI_FORMAT_BC7_TYPELESS = 97,
 };
 
 // Texture/render-target format. Invalid when the core has no equivalent. Apple GPUs have no
 // 24-bit depth: D24_UNORM_S8_UINT allocates Depth32Float_Stencil8, as the D3D9 frontend does
-// (d3d9_to_gpu.cpp, D3DFMT_D24S8).
+// (d3d9_to_gpu.cpp, D3DFMT_D24S8). A TYPELESS format maps to the storage of its family (views
+// reinterpret it: RGBA8/BGRA8/BC1-3/BC7 resources get an sRGB view, see ToGpuResourceFormat);
+// the depth-plane typeless formats (R24G8, R24_UNORM_X8, R32G8X24, ...) map to the depth texture
+// their SRVs read, so a view with that format binds the resource itself.
 constexpr gpu::GpuFormat ToGpuFormat(DXGI_FORMAT f) {
     switch (f) {
         case DXGI_FORMAT_R32G32B32A32_FLOAT: return gpu::GpuFormat::RGBA32Float;
@@ -110,8 +141,109 @@ constexpr gpu::GpuFormat ToGpuFormat(DXGI_FORMAT f) {
         case DXGI_FORMAT_R32_UINT: return gpu::GpuFormat::R32Uint;
         case DXGI_FORMAT_R32G32_FLOAT: return gpu::GpuFormat::RG32Float;
         case DXGI_FORMAT_R16G16B16A16_UNORM: return gpu::GpuFormat::RGBA16Unorm;
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return gpu::GpuFormat::RGBA32Float;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return gpu::GpuFormat::RGBA16Float;
+        case DXGI_FORMAT_R32G32_TYPELESS: return gpu::GpuFormat::RG32Float;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_X24_TYPELESS_G8_UINT: return gpu::GpuFormat::D32Float_S8;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: return gpu::GpuFormat::RGB10A2Unorm;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: return gpu::GpuFormat::RGBA8;
+        case DXGI_FORMAT_R16G16_TYPELESS: return gpu::GpuFormat::RG16Float;
+        case DXGI_FORMAT_R32_TYPELESS: return gpu::GpuFormat::R32Float;
+        case DXGI_FORMAT_R8G8_TYPELESS: return gpu::GpuFormat::RG8Unorm;
+        case DXGI_FORMAT_R16_TYPELESS: return gpu::GpuFormat::R16Float;
+        case DXGI_FORMAT_R8_TYPELESS: return gpu::GpuFormat::R8Unorm;
+        case DXGI_FORMAT_BC1_TYPELESS: return gpu::GpuFormat::BC1;
+        case DXGI_FORMAT_BC2_TYPELESS: return gpu::GpuFormat::BC2;
+        case DXGI_FORMAT_BC3_TYPELESS: return gpu::GpuFormat::BC3;
+        case DXGI_FORMAT_BC4_TYPELESS: return gpu::GpuFormat::BC4;
+        case DXGI_FORMAT_BC5_TYPELESS: return gpu::GpuFormat::BC5;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: return gpu::GpuFormat::BGRA8;
+        case DXGI_FORMAT_BC6H_TYPELESS: return gpu::GpuFormat::BC6H_Ufloat;
+        case DXGI_FORMAT_BC7_TYPELESS: return gpu::GpuFormat::BC7;
         default: return gpu::GpuFormat::Invalid;
     }
+}
+
+constexpr bool IsTypeless(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC5_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC7_TYPELESS: return true;
+        default: return false;
+    }
+}
+
+// Storage of a D3D12 resource of format `f` (D3D12_RESOURCE_DESC::Format). `depth_stencil` is
+// D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: R32_TYPELESS then allocates Depth32Float, and the 16-bit
+// depth formats (R16_TYPELESS, D16_UNORM) are widened to Depth32Float as D24 is (Apple GPUs keep
+// Depth16Unorm, but one depth format per family keeps the PSO DSV formats simple). `srgb_view` is
+// set for TYPELESS families with an sRGB member, so an SRGB view of the resource binds
+// GpuTexture::srgb_resource_id and an UNORM one resource_id. Invalid when unsupported.
+constexpr gpu::GpuFormat ToGpuResourceFormat(DXGI_FORMAT f, bool depth_stencil, bool* srgb_view = nullptr) {
+    if (srgb_view)
+        *srgb_view = f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+                     f == DXGI_FORMAT_BC1_TYPELESS || f == DXGI_FORMAT_BC2_TYPELESS ||
+                     f == DXGI_FORMAT_BC3_TYPELESS || f == DXGI_FORMAT_BC7_TYPELESS;
+    if (depth_stencil) {
+        switch (f) {
+            case DXGI_FORMAT_R32_TYPELESS:
+            case DXGI_FORMAT_D32_FLOAT:
+            case DXGI_FORMAT_R16_TYPELESS:
+            case DXGI_FORMAT_D16_UNORM: return gpu::GpuFormat::D32Float;
+            default: break;
+        }
+    }
+    return ToGpuFormat(f);
+}
+
+// Copy layout of one plane of a DXGI format (GetCopyableFootprints): bytes per element and the
+// element's width/height in texels (4 for BC). Depth-stencil formats have two planes, depth
+// (R32_TYPELESS, 4 bytes) and stencil (R8_TYPELESS, 1 byte), as vkd3d-proton lays them out
+// (libs/vkd3d/utils.c:149, depth_stencil_copy_footprints). bytes == 0: unknown or not copyable.
+struct DxgiPlaneLayout {
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // footprint format of the plane
+    uint32_t bytes = 0;
+    uint32_t block = 1;
+};
+
+constexpr uint32_t DxgiPlaneCount(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT: return 2;
+        default: return 1;
+    }
+}
+
+constexpr DxgiPlaneLayout DxgiPlane(DXGI_FORMAT f, uint32_t plane) {
+    if (DxgiPlaneCount(f) == 2)
+        return plane == 0 ? DxgiPlaneLayout{DXGI_FORMAT_R32_TYPELESS, 4, 1} : DxgiPlaneLayout{DXGI_FORMAT_R8_TYPELESS, 1, 1};
+    if (plane != 0) return {};
+    const uint32_t v = static_cast<uint32_t>(f);
+    uint32_t bytes = 0, block = 1;
+    if (v >= 1 && v <= 4) bytes = 16;          // R32G32B32A32
+    else if (v >= 5 && v <= 8) bytes = 12;     // R32G32B32
+    else if (v >= 9 && v <= 18) bytes = 8;     // R16G16B16A16, R32G32
+    else if (v >= 23 && v <= 43) bytes = 4;    // R10G10B10A2, R11G11B10, R8G8B8A8, R16G16, R32
+    else if (v >= 48 && v <= 59) bytes = 2;    // R8G8, R16, D16
+    else if (v >= 60 && v <= 65) bytes = 1;    // R8, A8
+    else if (v == 67) bytes = 4;               // R9G9B9E5
+    else if ((v >= 70 && v <= 72) || (v >= 79 && v <= 81)) { bytes = 8; block = 4; }    // BC1, BC4
+    else if ((v >= 73 && v <= 78) || (v >= 82 && v <= 84) || (v >= 94 && v <= 99)) { bytes = 16; block = 4; }
+    else if (v == 85 || v == 86 || v == 115) bytes = 2;   // B5G6R5, B5G5R5A1, B4G4R4A4
+    else if (v >= 87 && v <= 93) bytes = 4;    // B8G8R8A8, B8G8R8X8, R10G10B10_XR_BIAS_A2
+    if (!bytes) return {};
+    return {f, bytes, block};
 }
 
 // Canonical DXGI format for a core format (D32Float_S8 -> D32_FLOAT_S8X24_UINT, the lossless one).
@@ -238,7 +370,38 @@ constexpr uint32_t DXGI_PRESENT_DO_NOT_WAIT = 0x00000008u;
 constexpr uint32_t DXGI_PRESENT_ALLOW_TEARING = 0x00000200u;
 
 // DXGI_SWAP_CHAIN_FLAG
+constexpr uint32_t DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 64u;
 constexpr uint32_t DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING = 2048u;
+
+// ---- Outputs (dxgi1_2.h): DXGI_MODE_DESC1 has the Windows x64 layout (32 bytes); its first
+// 28 bytes are a DXGI_MODE_DESC. ----
+struct DXGI_RATIONAL {
+    uint32_t Numerator = 0;
+    uint32_t Denominator = 0;
+};
+constexpr uint32_t DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED = 0, DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE = 1;
+constexpr uint32_t DXGI_MODE_SCALING_UNSPECIFIED = 0, DXGI_MODE_SCALING_CENTERED = 1, DXGI_MODE_SCALING_STRETCHED = 2;
+constexpr uint32_t DXGI_MODE_ROTATION_IDENTITY = 1, DXGI_MODE_ROTATION_ROTATE90 = 2, DXGI_MODE_ROTATION_ROTATE180 = 3,
+                   DXGI_MODE_ROTATION_ROTATE270 = 4;
+constexpr uint32_t DXGI_ENUM_MODES_INTERLACED = 1u, DXGI_ENUM_MODES_SCALING = 2u, DXGI_ENUM_MODES_STEREO = 4u;
+struct DXGI_MODE_DESC1 {
+    uint32_t Width = 0;
+    uint32_t Height = 0;
+    DXGI_RATIONAL RefreshRate{};
+    DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+    uint32_t ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+    uint32_t Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    int32_t Stereo = 0;   // BOOL
+};
+
+// ---- IDXGIAdapter3::QueryVideoMemoryInfo ----
+constexpr uint32_t DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL = 1;
+struct DXGI_QUERY_VIDEO_MEMORY_INFO {
+    uint64_t Budget = 0;
+    uint64_t CurrentUsage = 0;
+    uint64_t AvailableForReservation = 0;
+    uint64_t CurrentReservation = 0;
+};
 
 struct DXGI_SWAP_CHAIN_DESC1 {
     uint32_t Width = 0;

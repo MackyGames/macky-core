@@ -494,4 +494,40 @@ void HostKeyboard::OnFocusLost(std::vector<PostedMessage>& out) {
     }
 }
 
+// Key names as Windows' US layout reports them (GetKeyNameText). Codes without an entry are
+// valid DIK_* values whose name is still pending.
+const char* KeyNameUs(uint32_t dik) {
+    static const char* const kMain[0x59] = {
+        nullptr, "Esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "Backspace", "Tab",
+        "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]", "Enter", "Ctrl", "A", "S",
+        "D", "F", "G", "H", "J", "K", "L", ";", "'", "`", "Shift", "\\", "Z", "X", "C", "V",
+        "B", "N", "M", ",", ".", "/", "Right Shift", "Num *", "Alt", "Space", "Caps Lock", "F1", "F2", "F3",
+        "F4", "F5", "F6", "F7", "F8", "F9", "F10", "Num Lock", "Scroll Lock", "Num 7", "Num 8", "Num 9", "Num -", "Num 4", "Num 5", "Num 6",
+        "Num +", "Num 1", "Num 2", "Num 3", "Num 0", "Num Del", nullptr, nullptr, "\\", "F11", "F12"};
+    if (dik < 0x59) return kMain[dik] ? kMain[dik] : "";
+    switch (dik) {
+    case 0x9C: return "Num Enter";
+    case 0x9D: return "Right Ctrl";
+    case 0xB5: return "Num /";
+    case 0xB7: return "Prnt Scrn";
+    case 0xB8: return "Right Alt";
+    case 0xC5: return "Pause";
+    case 0xC7: return "Home";
+    case 0xC8: return "Up";
+    case 0xC9: return "Page Up";
+    case 0xCB: return "Left";
+    case 0xCD: return "Right";
+    case 0xCF: return "End";
+    case 0xD0: return "Down";
+    case 0xD1: return "Page Down";
+    case 0xD2: return "Insert";
+    case 0xD3: return "Delete";
+    case 0xDB: return "Left Windows";
+    case 0xDC: return "Right Windows";
+    case 0xDD: return "Application";
+    default: return "";
+    }
+}
+
+
 } // namespace macky::win32kbd

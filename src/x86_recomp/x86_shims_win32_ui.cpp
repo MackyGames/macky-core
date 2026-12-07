@@ -31,193 +31,6 @@ DesktopSize HostDesktop() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Windows cursor files (.cur/.ico/.ani)
-// ---------------------------------------------------------------------------------------------
-uint16_t Rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
-uint32_t Rd32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-}
-
-// One ICONDIR image: BITMAPINFOHEADER (height = XOR + AND), optional palette, XOR rows, AND rows,
-// both bottom-up with rows padded to 32 bits.
-bool DecodeIconDib(const uint8_t* p, size_t n, uint32_t hot_x, uint32_t hot_y, bool is_icon, DecodedWinCursor& out) {
-    if (n < 40) return false;
-    const uint32_t hs = Rd32(p);
-    if (hs < 40 || hs > n) return false; // 40 = BITMAPINFOHEADER; V4/V5 headers are larger
-    const int32_t w = static_cast<int32_t>(Rd32(p + 4));
-    const int32_t h2 = static_cast<int32_t>(Rd32(p + 8));
-    const uint16_t bpp = Rd16(p + 14);
-    const uint32_t comp = Rd32(p + 16);
-    const uint32_t clr_used = Rd32(p + 32);
-    if (comp != 0) return false; // BI_RGB only
-    const int32_t h = (h2 < 0 ? -h2 : h2) / 2;
-    if (w <= 0 || w > 256 || h <= 0 || h > 256) return false;
-    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32) return false;
-    const uint32_t ncolors = bpp <= 8 ? (clr_used ? std::min<uint32_t>(clr_used, 1u << bpp) : (1u << bpp)) : 0u;
-    const size_t pal_off = hs;
-    const size_t xor_off = pal_off + static_cast<size_t>(ncolors) * 4u;
-    const size_t xor_stride = ((static_cast<size_t>(w) * bpp + 31u) / 32u) * 4u;
-    const size_t and_stride = ((static_cast<size_t>(w) + 31u) / 32u) * 4u;
-    const size_t and_off = xor_off + xor_stride * static_cast<size_t>(h);
-    if (and_off + and_stride * static_cast<size_t>(h) > n) return false;
-
-    const uint32_t uw = static_cast<uint32_t>(w), uh = static_cast<uint32_t>(h);
-    out.image.width = uw;
-    out.image.height = uh;
-    out.image.hot_x = std::min(hot_x, uw - 1u);
-    out.image.hot_y = std::min(hot_y, uh - 1u);
-    out.monochrome = bpp == 1;
-    out.is_icon = is_icon;
-    out.and_mask.assign(static_cast<size_t>(uw) * uh, 0);
-    out.xor_bgra.assign(static_cast<size_t>(uw) * uh, 0);
-    bool any_alpha = false;
-    for (uint32_t y = 0; y < uh; ++y) {
-        const uint8_t* xr = p + xor_off + xor_stride * (uh - 1u - y); // bottom-up -> top-down
-        const uint8_t* ar = p + and_off + and_stride * (uh - 1u - y);
-        for (uint32_t x = 0; x < uw; ++x) {
-            uint32_t c = 0;
-            if (bpp <= 8) {
-                uint32_t idx = 0;
-                if (bpp == 1) idx = (xr[x >> 3] >> (7u - (x & 7u))) & 1u;
-                else if (bpp == 4) idx = (x & 1u) ? (xr[x >> 1] & 0x0Fu) : (xr[x >> 1] >> 4);
-                else idx = xr[x];
-                if (idx < ncolors) {
-                    const uint8_t* e = p + pal_off + idx * 4u;
-                    c = (static_cast<uint32_t>(e[2]) << 16) | (static_cast<uint32_t>(e[1]) << 8) | e[0];
-                }
-            } else if (bpp == 24) {
-                const uint8_t* e = xr + x * 3u;
-                c = (static_cast<uint32_t>(e[2]) << 16) | (static_cast<uint32_t>(e[1]) << 8) | e[0];
-            } else {
-                const uint8_t* e = xr + x * 4u;
-                c = (static_cast<uint32_t>(e[3]) << 24) | (static_cast<uint32_t>(e[2]) << 16) |
-                    (static_cast<uint32_t>(e[1]) << 8) | e[0];
-                any_alpha = any_alpha || e[3] != 0;
-            }
-            const size_t i = static_cast<size_t>(y) * uw + x;
-            out.xor_bgra[i] = c;
-            out.and_mask[i] = static_cast<uint8_t>((ar[x >> 3] >> (7u - (x & 7u))) & 1u);
-        }
-    }
-
-    // Host RGBA: a 32-bit image with alpha uses it; otherwise the classic AND/XOR rule
-    // (AND 0 -> XOR color, AND 1 + XOR 0 -> transparent, AND 1 + XOR != 0 -> inverts the screen,
-    // which a color cursor cannot express: drawn opaque black so outlines stay visible).
-    out.image.rgba.assign(static_cast<size_t>(uw) * uh * 4u, 0);
-    for (size_t i = 0; i < out.xor_bgra.size(); ++i) {
-        const uint32_t c = out.xor_bgra[i];
-        uint8_t* d = &out.image.rgba[i * 4u];
-        uint8_t a = 0;
-        uint32_t rgb = c & 0x00FFFFFFu;
-        if (any_alpha) {
-            a = static_cast<uint8_t>(c >> 24);
-        } else if (!out.and_mask[i]) {
-            a = 0xFF;
-        } else if (rgb != 0) {
-            a = 0xFF;
-            rgb = 0;
-        }
-        d[0] = static_cast<uint8_t>(rgb >> 16);
-        d[1] = static_cast<uint8_t>(rgb >> 8);
-        d[2] = static_cast<uint8_t>(rgb);
-        d[3] = a;
-    }
-    return true;
-}
-
-bool DecodeIconDir(const uint8_t* d, size_t n, DecodedWinCursor& out) {
-    if (n < 6 || Rd16(d) != 0) return false;
-    const uint16_t type = Rd16(d + 2);
-    const uint16_t count = Rd16(d + 4);
-    if ((type != 1 && type != 2) || count == 0 || 6u + 16u * static_cast<size_t>(count) > n) return false;
-    // Closest to the 32x32 system cursor size, then most bits per pixel.
-    int best = -1;
-    long best_dist = 0;
-    uint16_t best_bpp = 0;
-    for (uint16_t i = 0; i < count; ++i) {
-        const uint8_t* e = d + 6 + 16 * i;
-        const uint32_t off = Rd32(e + 12);
-        if (off >= n || n - off < 40 || Rd32(d + off) < 40) continue; // PNG entries start with \x89PNG
-        const long ew = e[0] ? e[0] : 256, eh = e[1] ? e[1] : 256;
-        const long dist = std::labs(ew - 32) + std::labs(eh - 32);
-        const uint16_t bpp = Rd16(d + off + 14);
-        if (best < 0 || dist < best_dist || (dist == best_dist && bpp > best_bpp)) {
-            best = i; best_dist = dist; best_bpp = bpp;
-        }
-    }
-    if (best < 0) return false;
-    const uint8_t* e = d + 6 + 16 * best;
-    const uint32_t off = Rd32(e + 12);
-    const uint32_t sz = Rd32(e + 8);
-    const size_t avail = std::min<size_t>(n - off, sz ? sz : n - off);
-    const bool is_icon = type == 1;
-    // CURSORDIRENTRY reuses wPlanes/wBitCount as the hotspot; icons are hit at their center.
-    const uint32_t hx = is_icon ? (e[0] ? e[0] : 256u) / 2u : Rd16(e + 4);
-    const uint32_t hy = is_icon ? (e[1] ? e[1] : 256u) / 2u : Rd16(e + 6);
-    return DecodeIconDib(d + off, avail, hx, hy, is_icon, out);
-}
-
-// RIFF "ACON": "anih" (header: jifRate at +28), optional "rate" (jiffies per step) and "seq "
-// (frame index per step), and LIST "fram" with one "icon" chunk per frame, each a complete
-// .cur/.ico file. Without "seq " the steps are the frames in order; without "rate" every step lasts
-// jifRate. A jiffy is 1/60 s. The first step is also the static image.
-bool DecodeAni(const uint8_t* d, size_t n, DecodedWinCursor& out) {
-    if (n < 12 || std::memcmp(d, "RIFF", 4) != 0 || std::memcmp(d + 8, "ACON", 4) != 0) return false;
-    uint32_t default_jif = 10; // the Windows default
-    std::vector<uint32_t> rates, seq;
-    std::vector<DecodedWinCursor> frames;
-    size_t pos = 12;
-    while (pos + 8 <= n) {
-        const uint8_t* id = d + pos;
-        size_t len = Rd32(d + pos + 4);
-        const size_t body = pos + 8;
-        if (len > n - body) len = n - body;
-        if (std::memcmp(id, "anih", 4) == 0 && len >= 32) {
-            default_jif = Rd32(d + body + 28);
-        } else if (std::memcmp(id, "rate", 4) == 0) {
-            for (size_t i = 0; i + 4 <= len; i += 4) rates.push_back(Rd32(d + body + i));
-        } else if (std::memcmp(id, "seq ", 4) == 0) {
-            for (size_t i = 0; i + 4 <= len; i += 4) seq.push_back(Rd32(d + body + i));
-        } else if (std::memcmp(id, "LIST", 4) == 0 && len >= 4 && std::memcmp(d + body, "fram", 4) == 0) {
-            size_t ip = body + 4;
-            const size_t end = body + len;
-            while (ip + 8 <= end) {
-                size_t ilen = Rd32(d + ip + 4);
-                if (ilen > end - (ip + 8)) ilen = end - (ip + 8);
-                if (std::memcmp(d + ip, "icon", 4) == 0) {
-                    DecodedWinCursor f;
-                    if (DecodeIconDir(d + ip + 8, ilen, f)) frames.push_back(std::move(f));
-                    else frames.emplace_back(); // keep indexes aligned with "seq "
-                }
-                ip += 8 + ilen + (ilen & 1u);
-            }
-        }
-        pos = body + len + (len & 1u);
-    }
-    size_t first = frames.size();
-    for (size_t i = 0; i < frames.size(); ++i)
-        if (frames[i].image.width) { first = i; break; }
-    if (first == frames.size()) return false;
-    const size_t nsteps = seq.empty() ? frames.size() : seq.size();
-    std::vector<DecodedWinCursor::Step> steps;
-    size_t base = first; // the frame of the first step is the static image (GetIconInfo, 1-frame case)
-    for (size_t st = 0; st < nsteps; ++st) {
-        const size_t fi = seq.empty() ? st : seq[st];
-        if (fi >= frames.size() || !frames[fi].image.width) continue;
-        if (steps.empty()) base = fi;
-        const uint32_t jif = st < rates.size() ? rates[st] : default_jif;
-        DecodedWinCursor::Step step;
-        step.image = frames[fi].image;
-        step.ms = std::max<uint32_t>(1u, static_cast<uint32_t>((static_cast<uint64_t>(jif) * 1000u + 30u) / 60u));
-        steps.push_back(std::move(step));
-    }
-    out = std::move(frames[base]);
-    if (steps.size() > 1) out.steps = std::move(steps);
-    return true;
-}
-
-// ---------------------------------------------------------------------------------------------
 // Guest HCURSOR / HBITMAP objects backed by decoded cursor files.
 // Sims2EP9 0xeb99f2 loads a .cur with LoadImageA(0, path, IMAGE_CURSOR, 0, 0,
 // LR_LOADFROMFILE|LR_DEFAULTSIZE), reads its hotspot and bitmaps with GetIconInfo + GetObjectA(hbmMask)
@@ -316,185 +129,7 @@ void PublishCurrentCursorLocked() {
     else if (IsSystemCursorHandle(g_current_cursor)) PublishHostSystemCursor(g_current_cursor - kSystemCursorBase, visible);
     else PublishHostSystemCursor(kIdcArrow, visible);
 }
-
-// Host slot: the two guest layers (see host_cursor.hpp) and the state composed from them.
-struct CursorLayer {
-    HostCursorImage image;
-    std::vector<DecodedWinCursor::Step> steps; // animated cursor (USER32 layer only)
-    uint32_t system_id = kIdcArrow;            // system cursor shown while has_image == false
-    bool has_image = false;
-    bool visible = false;
-};
-std::mutex g_host_cursor_mu;
-CursorLayer g_user32_layer{{}, {}, kIdcArrow, false, true};
-CursorLayer g_d3d_layer;          // device cursor: hidden until ShowCursor(TRUE)
-bool g_d3d_owns = false;          // the last writer was the device cursor (it wins while shown)
-bool g_custom_published = false;  // the game has published a cursor of its own (either layer)
-HostCursorState g_host_cursor;
-std::atomic<uint64_t> g_host_cursor_seq{0};
-std::atomic<uint64_t> g_d3d_generation{0};
-
-bool SameImage(const HostCursorImage& a, const HostCursorImage& b) {
-    return a.width == b.width && a.height == b.height && a.hot_x == b.hot_x && a.hot_y == b.hot_y && a.rgba == b.rgba;
-}
-
-bool SameSteps(const std::vector<DecodedWinCursor::Step>& a, const std::vector<DecodedWinCursor::Step>& b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i)
-        if (a[i].ms != b[i].ms || !SameImage(a[i].image, b[i].image)) return false;
-    return true;
-}
-
-// Recomposes the published slot; bumps seq only when what the host shows changes. Caller holds
-// g_host_cursor_mu.
-void ComposeHostCursorLocked() {
-    HostCursorState next;
-    if (g_d3d_owns && g_d3d_layer.visible && g_d3d_layer.has_image) {
-        next.custom = true;
-        next.image = g_d3d_layer.image;
-        next.visible = true;
-    } else {
-        next.custom = g_user32_layer.has_image;
-        if (next.custom) {
-            next.image = g_user32_layer.image;
-            next.steps = g_user32_layer.steps;
-        } else {
-            next.system_id = g_user32_layer.system_id;
-        }
-        next.visible = g_user32_layer.visible || !g_custom_published;
-    }
-    if (next.custom == g_host_cursor.custom && next.visible == g_host_cursor.visible &&
-        (next.custom ? (SameImage(next.image, g_host_cursor.image) && SameSteps(next.steps, g_host_cursor.steps))
-                     : next.system_id == g_host_cursor.system_id))
-        return;
-    next.seq = g_host_cursor_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    g_host_cursor = std::move(next);
-}
 } // namespace
-
-bool DecodeWindowsCursor(const uint8_t* data, size_t size, DecodedWinCursor& out) {
-    out = DecodedWinCursor{};
-    if (!data || size < 6) return false;
-    if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0) return DecodeAni(data, size, out);
-    return DecodeIconDir(data, size, out);
-}
-
-void PublishHostCursor(const HostCursorImage* image, bool visible) {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_user32_layer.has_image = image != nullptr;
-    g_user32_layer.image = image ? *image : HostCursorImage{};
-    g_user32_layer.steps.clear();
-    g_user32_layer.system_id = kIdcArrow;
-    g_user32_layer.visible = visible;
-    g_d3d_owns = false;
-    if (image) g_custom_published = true;
-    ComposeHostCursorLocked();
-}
-
-void PublishHostCursorDecoded(const DecodedWinCursor& cursor, bool visible) {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_user32_layer.has_image = true;
-    g_user32_layer.image = cursor.image;
-    // A single step is just the static image.
-    g_user32_layer.steps = cursor.steps.size() > 1 ? cursor.steps : std::vector<DecodedWinCursor::Step>{};
-    g_user32_layer.system_id = kIdcArrow;
-    g_user32_layer.visible = visible;
-    g_d3d_owns = false;
-    g_custom_published = true;
-    ComposeHostCursorLocked();
-}
-
-void PublishHostSystemCursor(uint32_t idc, bool visible) {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_user32_layer.has_image = false;
-    g_user32_layer.image = HostCursorImage{};
-    g_user32_layer.steps.clear();
-    g_user32_layer.system_id = IsSystemCursorId(idc) ? idc : kIdcArrow;
-    g_user32_layer.visible = visible;
-    g_d3d_owns = false;
-    ComposeHostCursorLocked();
-}
-
-uint64_t HostCursorD3DGeneration() { return g_d3d_generation.load(std::memory_order_acquire); }
-
-bool IsSystemCursorId(uint32_t idc) {
-    switch (idc) {
-        case 0x7F00u: case 0x7F01u: case 0x7F02u: case 0x7F03u: case 0x7F04u: case 0x7F82u: case 0x7F83u:
-        case 0x7F84u: case 0x7F85u: case 0x7F86u: case 0x7F88u: case 0x7F89u: case 0x7F8Au: case 0x7F8Bu:
-            return true;
-        default: return false;
-    }
-}
-
-SystemCursorKind SystemCursorKindFor(uint32_t idc) {
-    switch (idc) {
-        case 0x7F01u: return SystemCursorKind::IBeam;
-        case 0x7F02u: return SystemCursorKind::Wait;
-        case 0x7F03u: return SystemCursorKind::Crosshair;
-        case 0x7F8Au: return SystemCursorKind::WaitArrow;
-        case 0x7F82u: return SystemCursorKind::SizeNWSE;
-        case 0x7F83u: return SystemCursorKind::SizeNESW;
-        case 0x7F84u: return SystemCursorKind::SizeWE;
-        case 0x7F85u: return SystemCursorKind::SizeNS;
-        case 0x7F86u: return SystemCursorKind::SizeAll;
-        case 0x7F88u: return SystemCursorKind::No;
-        case 0x7F89u: return SystemCursorKind::Hand;
-        default: return SystemCursorKind::Arrow; // ARROW, UPARROW, HELP and anything unknown
-    }
-}
-
-void PublishHostCursorVisibility(bool visible) {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_user32_layer.visible = visible;
-    ComposeHostCursorLocked();
-}
-
-void PublishD3DCursorImage(const HostCursorImage* image) {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_d3d_layer.has_image = image != nullptr;
-    g_d3d_layer.image = image ? *image : HostCursorImage{};
-    if (image) g_custom_published = true;
-    g_d3d_owns = true;
-    g_d3d_generation.fetch_add(1, std::memory_order_acq_rel);
-    ComposeHostCursorLocked();
-}
-
-void PublishD3DCursorVisibility(bool shown) {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    g_d3d_layer.visible = shown;
-    if (shown) g_d3d_owns = true;
-    g_d3d_generation.fetch_add(1, std::memory_order_acq_rel);
-    ComposeHostCursorLocked();
-}
-
-bool HostCursorFromA8R8G8B8(const uint8_t* bgra, size_t size, uint32_t width, uint32_t height, uint32_t pitch,
-                            uint32_t hot_x, uint32_t hot_y, HostCursorImage& out) {
-    if (!bgra || width == 0 || height == 0 || pitch < static_cast<uint64_t>(width) * 4u) return false;
-    if (static_cast<uint64_t>(pitch) * (height - 1u) + static_cast<uint64_t>(width) * 4u > size) return false;
-    out.width = width;
-    out.height = height;
-    out.hot_x = std::min(hot_x, width - 1u);
-    out.hot_y = std::min(hot_y, height - 1u);
-    out.rgba.resize(static_cast<size_t>(width) * height * 4u);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* s = bgra + static_cast<size_t>(y) * pitch;
-        uint8_t* d = out.rgba.data() + static_cast<size_t>(y) * width * 4u;
-        for (uint32_t x = 0; x < width; ++x, s += 4, d += 4) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
-        }
-    }
-    return true;
-}
-
-uint64_t HostCursorSeq() { return g_host_cursor_seq.load(std::memory_order_acquire); }
-
-HostCursorState GetHostCursor() {
-    std::lock_guard<std::mutex> lock(g_host_cursor_mu);
-    return g_host_cursor;
-}
 
 void X86HybridExecutor::RegisterWin32UiShims() {
     // COM / ole32
@@ -1330,33 +965,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     // USER32 & GDI32 batch (leaving CreateWindowExA as milestone gate)
     constexpr uint32_t kMainHwnd = 0x00010010u;
     constexpr uint32_t kMainHdc  = 0x00020010u;
-    for (const char* u0_1 : {"WaitMessage", "ReleaseCapture"}) {
-        RegisterImportHandler(u0_1, [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-            cpu.regs[0] = 1u; return true;
-        });
-    }
-    for (const char* u0_hwnd : {"GetDesktopWindow", "GetActiveWindow", "GetForegroundWindow"}) {
-        RegisterImportHandler(u0_hwnd, [kMainHwnd](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
-            cpu.regs[0] = kMainHwnd; return true;
-        });
-    }
-    RegisterImportHandler("PostQuitMessage", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t c = 0; if (!exec.Pop32(cpu, c)) return false; (void)c; cpu.regs[0] = 0u; return true;
-    });
-    RegisterImportHandler("RegisterWindowMessageA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t s = 0; if (!exec.Pop32(cpu, s)) return false; (void)s;
-        static uint32_t next_msg = 0xC000u;
-        cpu.regs[0] = next_msg++; return true;
-    });
-    RegisterImportHandler("RegisterClassA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false; (void)p; cpu.regs[0] = 0xC100u; return true;
-    });
-    RegisterImportHandler("RegisterClassExA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t p = 0; if (!exec.Pop32(cpu, p)) return false; (void)p; cpu.regs[0] = 0xC101u; return true;
-    });
-    RegisterImportHandler("SetActiveWindow", [kMainHwnd](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false; (void)h; cpu.regs[0] = kMainHwnd; return true;
-    });
     // ShowCursor(bShow) -> new display counter; the cursor is drawn while it is >= 0. Sims2EP9
     // drives it to exactly -1 / 0 in loops (0xeb961c hide, 0xeb9641 show). The host keeps the
     // macOS arrow until the game publishes a cursor of its own (see host_cursor.hpp).
@@ -1370,13 +978,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     RegisterImportHandler("GetKeyboardLayout", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t tid = 0; if (!exec.Pop32(cpu, tid)) return false; (void)tid; cpu.regs[0] = 0x04090409u; return true;
     });
-    for (const char* u1_zero : {"IsIconic", "IsZoomed", "DispatchMessageA", "TranslateMessage",
-                                "GetAsyncKeyState", "GetKeyState"}) {
-        RegisterImportHandler(u1_zero, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            uint32_t a = 0; if (!exec.Pop32(cpu, a)) return false; (void)a; cpu.regs[0] = 0u; return true;
-        });
-    }
-    for (const char* u1_one : {"DestroyWindow", "UpdateWindow", "DeleteDC"}) {
+    for (const char* u1_one : {"DeleteDC"}) {
         RegisterImportHandler(u1_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a = 0; if (!exec.Pop32(cpu, a)) return false; (void)a; cpu.regs[0] = 1u; return true;
         });
@@ -1391,14 +993,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false;
         std::lock_guard<std::mutex> lock(g_gdi_mu);
         g_bitmaps.erase(h);
-        cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("IsWindow", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false; cpu.regs[0] = (h != 0) ? 1u : 0u; return true;
-    });
-    RegisterImportHandler("GetCursorPos", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t pt = 0; if (!exec.Pop32(cpu, pt)) return false;
-        if (pt) { exec.WriteGuestU32(pt, 512u); exec.WriteGuestU32(pt + 4u, 384u); }
         cpu.regs[0] = 1u; return true;
     });
     RegisterImportHandler("GetCursorInfo", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -1469,9 +1063,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t idx = 0; if (!exec.Pop32(cpu, idx)) return false;
         cpu.regs[0] = 0x6C00u + (idx & 0x1Fu); return true;
     });
-    RegisterImportHandler("SetCapture", [kMainHwnd](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0; if (!exec.Pop32(cpu, h)) return false; (void)h; cpu.regs[0] = kMainHwnd; return true;
-    });
     RegisterImportHandler("CreateSolidBrush", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t c = 0; if (!exec.Pop32(cpu, c)) return false; (void)c; cpu.regs[0] = 0x6C20u; return true;
     });
@@ -1481,9 +1072,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     RegisterImportHandler("GetStockObject", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t i = 0; if (!exec.Pop32(cpu, i)) return false; cpu.regs[0] = 0x6C40u + (i & 0x1Fu); return true;
     });
-    for (const char* u2_one : {"ValidateRect", "SetCursorPos", "ScreenToClient", "ClientToScreen",
-                               "ReleaseDC", "SetWindowTextA", "KillTimer",
-                               "UnregisterClassA", "ShowWindow", "EndPaint", "GetDCOrgEx"}) {
+    for (const char* u2_one : {"SetCursorPos", "ReleaseDC", "SetWindowTextA", "GetDCOrgEx"}) {
         RegisterImportHandler(u2_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false;
             (void)a; (void)b; cpu.regs[0] = 1u; return true;
@@ -1496,44 +1085,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         exec.ReadGuestBytes(r1, a, 16); exec.ReadGuestBytes(r2, b, 16);
         cpu.regs[0] = (std::memcmp(a, b, 16) == 0) ? 1u : 0u; return true;
     });
-    for (const char* gr2 : {"GetWindowRect", "GetClientRect"}) {
-        RegisterImportHandler(gr2, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            uint32_t h = 0, rc = 0; if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, rc)) return false;
-            (void)h;
-            if (rc) {
-                exec.WriteGuestU32(rc + 0u, 0u); exec.WriteGuestU32(rc + 4u, 0u);
-                exec.WriteGuestU32(rc + 8u, 1024u); exec.WriteGuestU32(rc + 12u, 768u);
-            }
-            cpu.regs[0] = 1u; return true;
-        });
-    }
-    RegisterImportHandler("GetWindowPlacement", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0, pl = 0; if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, pl)) return false;
-        (void)h;
-        if (pl) {
-            std::vector<uint8_t> z(44, 0);
-            exec.WriteGuestBytes(pl, z.data(), z.size());
-            exec.WriteGuestU32(pl + 0u, 44u);
-            exec.WriteGuestU32(pl + 8u, 1u);
-            exec.WriteGuestU32(pl + 36u, 1024u);
-            exec.WriteGuestU32(pl + 40u, 768u);
-        }
-        cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("BeginPaint", [kMainHdc](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0, ps = 0; if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, ps)) return false;
-        (void)h;
-        if (ps) { std::vector<uint8_t> z(64, 0); exec.WriteGuestBytes(ps, z.data(), 64); exec.WriteGuestU32(ps, kMainHdc); }
-        cpu.regs[0] = kMainHdc; return true;
-    });
-    RegisterImportHandler("GetWindowLongA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0, idx = 0; if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, idx)) return false;
-        (void)h; cpu.regs[0] = (idx == 0xFFFFFFF0u) ? 0x10CF0000u : 0u; return true;
-    });
-    RegisterImportHandler("SetWindowLongA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0, idx = 0, nw = 0; if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, idx) || !exec.Pop32(cpu, nw)) return false;
-        (void)h; (void)idx; (void)nw; cpu.regs[0] = 0u; return true;
-    });
     RegisterImportHandler("LoadIconA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false;
         (void)a; (void)b; cpu.regs[0] = 0x6B20u; return true;
@@ -1545,10 +1096,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         cpu.regs[0] = (inst == 0u && name <= 0xFFFFu && IsSystemCursorId(name)) ? kSystemCursorBase + name : kArrowCursor;
         if (TraceCursors()) std::fprintf(stderr, "[x86 cursor] LoadCursorA(%#x, %#x) -> %#x\n", inst, name, cpu.regs[0]);
         return true;
-    });
-    RegisterImportHandler("GetAncestor", [kMainHwnd](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t a = 0, b = 0; if (!exec.Pop32(cpu, a) || !exec.Pop32(cpu, b)) return false;
-        (void)a; (void)b; cpu.regs[0] = kMainHwnd; return true;
     });
     // GetIconInfo(hIcon, ICONINFO*): {fIcon, xHotspot, yHotspot, hbmMask, hbmColor}. For a loaded
     // cursor the two bitmaps are new objects the caller frees with DeleteObject (0xeb9d1b); a
@@ -1658,7 +1205,7 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         exec.WriteGuestBytes(dst, r, 16);
         cpu.regs[0] = ok ? 1u : 0u; return true;
     });
-    for (const char* u3_one : {"InvalidateRect", "GetClassInfoA", "FillRect"}) {
+    for (const char* u3_one : {"FillRect"}) {
         RegisterImportHandler(u3_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             for (int i = 0; i < 3; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
             cpu.regs[0] = 1u; return true;
@@ -1691,23 +1238,12 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         for (int i = 0; i < 3; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
         cpu.regs[0] = 0x6C60u; return true;
     });
-    for (const char* u4_one : {"PostMessageA", "AdjustWindowRectEx"}) {
+    for (const char* u4_one : {"AdjustWindowRectEx"}) {
         RegisterImportHandler(u4_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             for (int i = 0; i < 4; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
             cpu.regs[0] = 1u; return true;
         });
     }
-    for (const char* u4_zero : {"SendMessageA", "DefWindowProcA"}) {
-        RegisterImportHandler(u4_zero, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            for (int i = 0; i < 4; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-            cpu.regs[0] = 0u; return true;
-        });
-    }
-    RegisterImportHandler("SetTimer", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t h = 0, id = 0, el = 0, fn = 0;
-        if (!exec.Pop32(cpu, h) || !exec.Pop32(cpu, id) || !exec.Pop32(cpu, el) || !exec.Pop32(cpu, fn)) return false;
-        (void)h; (void)el; (void)fn; cpu.regs[0] = id ? id : 1u; return true;
-    });
     RegisterImportHandler("CreateDCA", [kMainHdc](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         for (int i = 0; i < 4; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
         cpu.regs[0] = kMainHdc; return true;
@@ -1721,10 +1257,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
             exec.WriteGuestU32(rc + 8u, r); exec.WriteGuestU32(rc + 12u, b);
         }
         cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("PeekMessageA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        for (int i = 0; i < 5; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-        cpu.regs[0] = 0u; return true;
     });
     // LoadImage{A,W}(hInst, name, type, cx, cy, fuLoad). Cursors and icons with LR_LOADFROMFILE
     // are decoded for real; everything else keeps the placeholder handle.
@@ -1741,10 +1273,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
             cpu.regs[0] = 0x6B30u; return true;
         });
     }
-    RegisterImportHandler("MoveWindow", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        for (int i = 0; i < 6; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-        cpu.regs[0] = 1u; return true;
-    });
     RegisterImportHandler("CreateDIBSection", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hdc = 0, pbmi = 0, usage = 0, ppv = 0, hsec = 0, off = 0;
         if (!exec.Pop32(cpu, hdc) || !exec.Pop32(cpu, pbmi) || !exec.Pop32(cpu, usage) ||
@@ -1753,10 +1281,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         uint32_t bits = exec.GuestAlloc(1024u * 1024u);
         if (ppv) exec.WriteGuestU32(ppv, bits);
         cpu.regs[0] = bits ? 0x6C70u : 0u; return true;
-    });
-    RegisterImportHandler("SetWindowPos", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        for (int i = 0; i < 7; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-        cpu.regs[0] = 1u; return true;
     });
     RegisterImportHandler("CreateCursor", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         for (int i = 0; i < 7; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
@@ -1828,15 +1352,20 @@ void X86HybridExecutor::RegisterWin32UiShims() {
     });
 
     // ADVAPI32 Registry (connected to Win32Registry in win32_system.hpp) & GetUserName
-    auto read_w_ascii = [](X86HybridExecutor& exec, uint32_t va) -> std::string {
-        std::string s;
+    // Guest UTF-16 string (at most 1024 units); read_w_ascii hands it to the A API as the
+    // registry's UTF-8 (macky/win32_registry.hpp).
+    auto read_w16 = [](X86HybridExecutor& exec, uint32_t va) -> std::u16string {
+        std::u16string s;
         if (!va) return s;
         for (uint32_t i = 0; i < 1024u; ++i) {
             uint16_t ch = 0;
             if (!exec.ReadGuestBytes(va + i * 2u, &ch, 2) || ch == 0) break;
-            s.push_back(static_cast<char>(ch & 0xFFu));
+            s.push_back(static_cast<char16_t>(ch));
         }
         return s;
+    };
+    auto read_w_ascii = [read_w16](X86HybridExecutor& exec, uint32_t va) -> std::string {
+        return macky::RegistryNarrow(read_w16(exec, va));
     };
     auto to_hkey = [](uint32_t h) -> HKEY {
         return reinterpret_cast<HKEY>(static_cast<uintptr_t>(h));
@@ -1933,38 +1462,25 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (st == 0 && data_va && cb > 0 && cb <= buf.size()) exec.WriteGuestBytes(data_va, buf.data(), cb);
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegQueryValueExW", [to_hkey, read_w_ascii](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // W data (UTF-16 strings, sizes in bytes of UTF-16) comes from the shared registry module.
+    RegisterImportHandler("RegQueryValueExW", [to_hkey, read_w16](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type_va = 0, data_va = 0, cb_va = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, val) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, type_va) || !exec.Pop32(cpu, data_va) || !exec.Pop32(cpu, cb_va)) return false;
         (void)rsv;
-        const std::string val_s = val ? read_w_ascii(exec, val) : "";
-        DWORD type = 0, guest_cb = 0;
-        if (cb_va) exec.ReadGuestU32(cb_va, guest_cb);
-        DWORD probe_cb = 4096u;
-        std::vector<BYTE> buf(probe_cb, 0);
-        LSTATUS st = macky::RegQueryValueExA(to_hkey(hk), val ? val_s.c_str() : nullptr, nullptr,
-                                             &type, buf.data(), &probe_cb);
-        if (st != 0) { cpu.regs[0] = static_cast<uint32_t>(st); return true; }
-        if (type == REG_SZ || type == REG_EXPAND_SZ) {
-            uint32_t wbytes = probe_cb * 2u;
-            if (cb_va) exec.WriteGuestU32(cb_va, wbytes);
-            if (type_va) exec.WriteGuestU32(type_va, type);
-            if (data_va) {
-                if (guest_cb < wbytes) { cpu.regs[0] = ERROR_MORE_DATA; return true; }
-                std::vector<uint16_t> w(probe_cb, 0);
-                for (uint32_t i = 0; i < probe_cb; ++i) w[i] = buf[i];
-                exec.WriteGuestBytes(data_va, w.data(), wbytes);
-            }
-        } else {
-            if (cb_va) exec.WriteGuestU32(cb_va, probe_cb);
-            if (type_va) exec.WriteGuestU32(type_va, type);
-            if (data_va) {
-                if (guest_cb < probe_cb) { cpu.regs[0] = ERROR_MORE_DATA; return true; }
-                exec.WriteGuestBytes(data_va, buf.data(), probe_cb);
-            }
-        }
-        cpu.regs[0] = 0u; return true;
+        const std::u16string val_s = read_w16(exec, val);
+        DWORD type = 0, cb = 0;
+        if (cb_va) exec.ReadGuestU32(cb_va, cb);
+        std::vector<BYTE> buf(data_va ? std::min<uint32_t>(cb, 65536u) : 0u, 0);
+        BYTE probe = 0; // a zero-size guest buffer still asks for the data (ERROR_MORE_DATA)
+        LSTATUS st = macky::RegQueryValueExW(to_hkey(hk), val ? val_s.c_str() : nullptr, nullptr,
+                                             type_va ? &type : nullptr,
+                                             data_va ? (buf.empty() ? &probe : buf.data()) : nullptr,
+                                             cb_va ? &cb : nullptr);
+        if (type_va && (st == 0 || st == ERROR_MORE_DATA)) exec.WriteGuestU32(type_va, type);
+        if (cb_va && (st == 0 || st == ERROR_MORE_DATA)) exec.WriteGuestU32(cb_va, cb);
+        if (st == 0 && data_va && cb > 0 && cb <= buf.size()) exec.WriteGuestBytes(data_va, buf.data(), cb);
+        cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
     RegisterImportHandler("RegSetValueExA", [to_hkey](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type = 0, data_va = 0, cb = 0;
@@ -1977,20 +1493,14 @@ void X86HybridExecutor::RegisterWin32UiShims() {
                                            buf.empty() ? nullptr : buf.data(), static_cast<DWORD>(buf.size()));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
-    RegisterImportHandler("RegSetValueExW", [to_hkey, read_w_ascii](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    RegisterImportHandler("RegSetValueExW", [to_hkey, read_w16](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t hk = 0, val = 0, rsv = 0, type = 0, data_va = 0, cb = 0;
         if (!exec.Pop32(cpu, hk) || !exec.Pop32(cpu, val) || !exec.Pop32(cpu, rsv) ||
             !exec.Pop32(cpu, type) || !exec.Pop32(cpu, data_va) || !exec.Pop32(cpu, cb)) return false;
-        const std::string val_s = val ? read_w_ascii(exec, val) : "";
-        if ((type == REG_SZ || type == REG_EXPAND_SZ) && data_va) {
-            const std::string ds = read_w_ascii(exec, data_va);
-            LSTATUS st = macky::RegSetValueExA(to_hkey(hk), val ? val_s.c_str() : nullptr, rsv, type,
-                                               reinterpret_cast<const BYTE*>(ds.c_str()), static_cast<DWORD>(ds.size() + 1u));
-            cpu.regs[0] = static_cast<uint32_t>(st); return true;
-        }
+        const std::u16string val_s = read_w16(exec, val);
         std::vector<BYTE> buf(std::min<uint32_t>(cb, 65536u), 0);
         if (data_va && !buf.empty()) exec.ReadGuestBytes(data_va, buf.data(), buf.size());
-        LSTATUS st = macky::RegSetValueExA(to_hkey(hk), val ? val_s.c_str() : nullptr, rsv, type,
+        LSTATUS st = macky::RegSetValueExW(to_hkey(hk), val ? val_s.c_str() : nullptr, rsv, type,
                                            buf.empty() ? nullptr : buf.data(), static_cast<DWORD>(buf.size()));
         cpu.regs[0] = static_cast<uint32_t>(st); return true;
     });
@@ -2003,10 +1513,59 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         macky::Win32Registry::Instance().FlushHkcu();
         cpu.regs[0] = 0u; return true;
     });
-    for (const char* re8 : {"RegEnumKeyExA", "RegEnumKeyExW", "RegEnumValueA", "RegEnumValueW"}) {
-        RegisterImportHandler(re8, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            for (int i = 0; i < 8; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-            cpu.regs[0] = 259u; return true; // ERROR_NO_MORE_ITEMS
+    // RegEnumKeyEx{A,W}(hKey, index, name, &cchName, reserved, class, &cchClass, lastWrite)
+    for (const bool wide : {false, true}) {
+        RegisterImportHandler(wide ? "RegEnumKeyExW" : "RegEnumKeyExA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t a[8] = {};
+            for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
+            DWORD cch = 0;
+            if (a[3]) exec.ReadGuestU32(a[3], cch);
+            const uint32_t cap = std::max<uint32_t>(1u, std::min<uint32_t>(cch, 4096u));
+            if (a[3]) cch = std::min<DWORD>(cch, cap);
+            LSTATUS st;
+            if (wide) {
+                std::vector<char16_t> name(cap);
+                st = macky::RegEnumKeyExW(to_hkey(a[0]), a[1], a[2] ? name.data() : nullptr, a[3] ? &cch : nullptr);
+                if (st == 0) exec.WriteGuestBytes(a[2], name.data(), (cch + 1u) * 2u);
+            } else {
+                std::vector<char> name(cap);
+                st = macky::RegEnumKeyExA(to_hkey(a[0]), a[1], a[2] ? name.data() : nullptr, a[3] ? &cch : nullptr);
+                if (st == 0) exec.WriteGuestBytes(a[2], name.data(), cch + 1u);
+            }
+            if (a[3] && (st == 0 || st == ERROR_MORE_DATA)) exec.WriteGuestU32(a[3], cch);
+            if (st == 0 && a[6]) exec.WriteGuestU32(a[6], 0u);
+            if (st == 0 && a[7]) { const uint32_t z[2] = {0, 0}; exec.WriteGuestBytes(a[7], z, 8); }
+            cpu.regs[0] = static_cast<uint32_t>(st); return true;
+        });
+        // RegEnumValue{A,W}(hKey, index, name, &cchName, reserved, &type, data, &cbData)
+        RegisterImportHandler(wide ? "RegEnumValueW" : "RegEnumValueA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t a[8] = {};
+            for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
+            DWORD cch = 0, cb = 0;
+            if (a[3]) exec.ReadGuestU32(a[3], cch);
+            if (a[7]) exec.ReadGuestU32(a[7], cb);
+            const uint32_t cap = std::max<uint32_t>(1u, std::min<uint32_t>(cch, 4096u));
+            if (a[3]) cch = std::min<DWORD>(cch, cap);
+            std::vector<BYTE> data(std::max<uint32_t>(1u, std::min<uint32_t>(cb, 65536u)));
+            if (a[7]) cb = std::min<DWORD>(cb, static_cast<DWORD>(data.size()));
+            DWORD type = 0;
+            LSTATUS st;
+            if (wide) {
+                std::vector<char16_t> name(cap);
+                st = macky::RegEnumValueW(to_hkey(a[0]), a[1], a[2] ? name.data() : nullptr, a[3] ? &cch : nullptr, &type,
+                                          a[6] ? data.data() : nullptr, a[7] ? &cb : nullptr);
+                if (st == 0) exec.WriteGuestBytes(a[2], name.data(), (cch + 1u) * 2u);
+            } else {
+                std::vector<char> name(cap);
+                st = macky::RegEnumValueA(to_hkey(a[0]), a[1], a[2] ? name.data() : nullptr, a[3] ? &cch : nullptr, &type,
+                                          a[6] ? data.data() : nullptr, a[7] ? &cb : nullptr);
+                if (st == 0) exec.WriteGuestBytes(a[2], name.data(), cch + 1u);
+            }
+            if (a[3] && st == 0) exec.WriteGuestU32(a[3], cch);
+            if (a[5] && (st == 0 || st == ERROR_MORE_DATA)) exec.WriteGuestU32(a[5], type);
+            if (a[7] && (st == 0 || st == ERROR_MORE_DATA)) exec.WriteGuestU32(a[7], cb);
+            if (st == 0 && a[6] && cb > 0) exec.WriteGuestBytes(a[6], data.data(), cb);
+            cpu.regs[0] = static_cast<uint32_t>(st); return true;
         });
     }
     for (const char* rd2 : {"RegDeleteKeyA", "RegDeleteKeyW", "RegDeleteValueA", "RegDeleteValueW"}) {
@@ -2015,10 +1574,27 @@ void X86HybridExecutor::RegisterWin32UiShims() {
             cpu.regs[0] = 0u; return true;
         });
     }
-    for (const char* qi12 : {"RegQueryInfoKeyA", "RegQueryInfoKeyW"}) {
-        RegisterImportHandler(qi12, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            for (int i = 0; i < 12; ++i) { uint32_t d = 0; if (!exec.Pop32(cpu, d)) return false; }
-            cpu.regs[0] = 0u; return true;
+    // RegQueryInfoKey{A,W}(hKey, class, &cchClass, reserved, &subkeys, &maxSubKeyLen, &maxClassLen,
+    //                     &values, &maxValueNameLen, &maxValueLen, &cbSecurityDescriptor, &lastWrite)
+    for (const bool wide : {false, true}) {
+        RegisterImportHandler(wide ? "RegQueryInfoKeyW" : "RegQueryInfoKeyA", [to_hkey, wide](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+            uint32_t a[12] = {};
+            for (uint32_t& v : a) if (!exec.Pop32(cpu, v)) return false;
+            macky::RegKeyInfo info;
+            const LSTATUS st = macky::RegQueryInfoKey(to_hkey(a[0]), wide, &info);
+            if (st == 0) {
+                const uint32_t outs[11] = {0, 0, 0, 0, info.subkeys, info.max_subkey_len, 0, info.values,
+                                           info.max_value_name_len, info.max_value_len, 0};
+                uint32_t cch_class = 0;
+                if (a[1] && a[2] && exec.ReadGuestU32(a[2], cch_class) && cch_class > 0) {
+                    const uint16_t nul = 0;
+                    exec.WriteGuestBytes(a[1], &nul, wide ? 2u : 1u);
+                }
+                if (a[2]) exec.WriteGuestU32(a[2], 0u);
+                for (int i = 4; i <= 10; ++i) if (a[i]) exec.WriteGuestU32(a[i], outs[i]);
+                if (a[11]) { const uint32_t z[2] = {0, 0}; exec.WriteGuestBytes(a[11], z, 8); }
+            }
+            cpu.regs[0] = static_cast<uint32_t>(st); return true;
         });
     }
     RegisterImportHandler("GetUserNameA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -2027,24 +1603,6 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         if (buf) exec.WriteGuestBytes(buf, kUser, sizeof(kUser));
         if (pcb) exec.WriteGuestU32(pcb, static_cast<uint32_t>(sizeof(kUser)));
         cpu.regs[0] = 1u; return true;
-    });
-    RegisterImportHandler("CreateWindowExA", [kMainHwnd](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t ex_style = 0, cls = 0, name = 0, style = 0;
-        uint32_t x = 0, y = 0, w = 0, h = 0;
-        uint32_t parent = 0, menu = 0, hinst = 0, param = 0;
-        if (!exec.Pop32(cpu, ex_style) || !exec.Pop32(cpu, cls) || !exec.Pop32(cpu, name) ||
-            !exec.Pop32(cpu, style) || !exec.Pop32(cpu, x) || !exec.Pop32(cpu, y) ||
-            !exec.Pop32(cpu, w) || !exec.Pop32(cpu, h) || !exec.Pop32(cpu, parent) ||
-            !exec.Pop32(cpu, menu) || !exec.Pop32(cpu, hinst) || !exec.Pop32(cpu, param)) {
-            return false;
-        }
-        (void)ex_style; (void)style; (void)x; (void)y; (void)parent; (void)menu; (void)hinst; (void)param;
-        const std::string cls_str = (cls > 0xFFFFu) ? exec.ReadGuestCString(cls) : "";
-        const std::string title_str = name ? exec.ReadGuestCString(name) : "";
-        std::printf("[x86 CreateWindowExA] class='%s' title='%s' size=%ux%u -> hwnd=0x%08x\n",
-                    cls_str.c_str(), title_str.c_str(), w, h, kMainHwnd);
-        cpu.regs[0] = kMainHwnd;
-        return true;
     });
     RegisterImportHandler("GetUserNameW", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t buf = 0, pcb = 0; if (!exec.Pop32(cpu, buf) || !exec.Pop32(cpu, pcb)) return false;

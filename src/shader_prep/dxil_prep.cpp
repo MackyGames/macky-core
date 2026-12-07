@@ -193,8 +193,15 @@ ConvertResult MscCliConverter::Convert(const DxilInput& input, const std::string
 
 // ---- PrepareDxil ------------------------------------------------------------------------------
 
+std::string DxilConverter::Key(const DxilInput& input) const {
+    return Sha256Hex(input.container.data(), input.container.size());
+}
+
 std::string DxilMetallibDir(const std::string& cache_dir, const DxilConverter& converter) {
-    return cache_dir + "/metallib/" + DirSafe(converter.Identity());
+    const std::string id = converter.Identity();
+    const std::string safe = DirSafe(id);
+    if (safe == id && id.size() <= 64) return cache_dir + "/metallib/" + id;
+    return cache_dir + "/metallib/id-" + Sha256Hex(id.data(), id.size()).substr(0, 16);
 }
 
 PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& converter, const DxilOptions& options,
@@ -207,6 +214,7 @@ PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& conve
 
     struct Item {
         const DxilInput* in = nullptr;
+        std::string key; // converter.Key(): output name, negative entry, crash marker
         ManifestRow row;
         bool done = false;
     };
@@ -217,7 +225,8 @@ PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& conve
         Item it;
         it.in = &in;
         it.row.hash = Sha256Hex(in.container.data(), in.container.size()); // aomretold's manifest hash
-        if (!seen.insert(it.row.hash).second) continue;
+        it.key = converter.Available() ? converter.Key(in) : it.row.hash;
+        if (!seen.insert(it.key.empty() ? "?" + it.row.hash : it.key).second) continue;
         it.row.name = in.name;
         it.row.stage = in.stage;
         it.row.profile = in.profile;
@@ -247,11 +256,18 @@ PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& conve
     st.crashed = guard.RecoverCrashes().size();
 
     std::mutex mu;
+    const bool owns = converter.OwnsOutput();
     st.run = RunJobs(items.size(), [&](size_t i) {
         Item& it = items[i];
         ManifestRow& row = it.row;
-        const std::string path = dir + "/" + row.hash + ".metallib";
-        if (const std::optional<NegativeEntry> neg = negative.Find(row.hash)) {
+        if (it.key.empty()) { // the converter cannot name it (unknown stage, damaged root signature)
+            row.status = Status::Skipped;
+            row.reason = "converter cannot key this input";
+            it.done = true;
+            return;
+        }
+        const std::string path = dir + "/" + it.key + ".metallib";
+        if (const std::optional<NegativeEntry> neg = negative.Find(it.key)) {
             row.status = StatusOf(neg->kind);
             row.reason = neg->reason;
             it.done = true;
@@ -260,7 +276,7 @@ PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& conve
             return;
         }
         std::error_code fe;
-        if (fs::exists(path, fe) && fs::file_size(path, fe) > 0) { // warm: one stat
+        if (owns ? converter.Cached(*it.in) : (fs::exists(path, fe) && fs::file_size(path, fe) > 0)) { // warm: one stat
             row.status = Status::Ok;
             it.done = true;
             std::lock_guard<std::mutex> lock(mu);
@@ -270,12 +286,12 @@ PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& conve
         const std::string tmp = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(i);
         ConvertResult c;
         if (converter.InProcess()) {
-            CompileGuard::Scope scope = guard.Begin(row.hash, "dxil " + row.stage); // a crash here kills the game
+            CompileGuard::Scope scope = guard.Begin(it.key, "dxil " + row.stage); // a crash here kills the game
             c = converter.Convert(*it.in, tmp);
         } else {
             c = converter.Convert(*it.in, tmp);
         }
-        if (c.ok && ::rename(tmp.c_str(), path.c_str()) == 0) {
+        if (c.ok && (owns || ::rename(tmp.c_str(), path.c_str()) == 0)) {
             row.status = Status::Ok;
             it.done = true;
             std::lock_guard<std::mutex> lock(mu);
@@ -287,7 +303,7 @@ PrepStats PrepareDxil(const std::vector<DxilInput>& inputs, DxilConverter& conve
         const NegativeKind kind = c.timed_out ? NegativeKind::Timeout : NegativeKind::Failed;
         row.status = c.timed_out ? Status::Timeout : Status::Failed;
         row.reason = c.reason.empty() ? "conversion failed" : c.reason;
-        if (!(c.ok)) negative.Add(row.hash, kind, row.reason);
+        if (!(c.ok)) negative.Add(it.key, kind, row.reason);
         it.done = true;
         std::lock_guard<std::mutex> lock(mu);
         ++(c.timed_out ? st.timed_out : st.failed);

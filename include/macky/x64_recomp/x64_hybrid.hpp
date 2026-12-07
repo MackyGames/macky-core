@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +25,7 @@ constexpr uint64_t ZF = 1ull << 6;
 constexpr uint64_t SF = 1ull << 7;
 constexpr uint64_t DF = 1ull << 10;
 constexpr uint64_t OF = 1ull << 11;
+constexpr uint64_t TF = 1ull << 8; // trap flag: a single-step exception after the next instruction
 constexpr uint64_t kArith = CF | PF | AF | ZF | SF | OF;
 } // namespace x64flags
 
@@ -46,10 +48,15 @@ enum class X64StopReason {
     None,
     Returned,               // RET reached the return sentinel pushed by Run
     UnsupportedImport,      // a trampoline with no registered shim
-    UnsupportedInstruction, // the decoder does not know the opcode
+    UnsupportedInstruction, // the decoder does not know the opcode (valid x64 the executor lacks)
     MemoryFault,            // access outside every mapped segment
     Breakpoint,             // INT3 / UD2
     DivideError,
+    // The fault codes above stop the run only when no guest exception can be delivered (no ntdll,
+    // RegisterX64ExceptionShims not called, or no stack). Otherwise CPU faults become Windows
+    // exceptions (x64_exceptions.hpp) and this one reports an exception no handler took (second
+    // chance): X64RunResult::exception_code / exception_address say which.
+    UnhandledException,
     ShimFailed,             // a shim returned false
     ExitRequested,          // a shim called RequestExit (ExitProcess and friends)
     Syscall,                // SYSCALL with a service number that has no registered handler
@@ -76,6 +83,9 @@ struct X64RunResult {
     uint64_t import_caller_rip = 0;
     uint64_t import_return_address = 0;
     uint64_t exit_code = 0;  // ExitRequested
+    // UnhandledException (and a fault that could not be delivered): the NTSTATUS and the address.
+    uint32_t exception_code = 0;
+    uint64_t exception_address = 0;
     X64CpuState final_cpu{};
 };
 
@@ -122,6 +132,17 @@ private:
  * (RCX, RDX, R8, R9, then stack arguments above the 32-byte shadow space; result in RAX).
  * An import without a shim stops the run with StopReason::UnsupportedImport.
  */
+struct X64ExceptionState; // x64_exceptions.cpp
+
+// A CPU fault the interpreter turns into a Windows exception (x64_exceptions.hpp).
+struct X64CpuException {
+    uint32_t code = 0;         // NTSTATUS (0xC000001D, 0xC0000005, 0x80000003, ...)
+    uint64_t address = 0;      // ExceptionAddress
+    uint64_t context_rip = 0;  // CONTEXT.Rip the handlers see
+    uint32_t nparams = 0;
+    uint64_t params[2]{};      // ExceptionInformation[0..1]
+};
+
 class X64HybridExecutor {
 public:
     using ImportHandler = std::function<bool(X64CpuState& cpu, X64HybridExecutor& exec)>;
@@ -234,6 +255,30 @@ public:
         return b ? b + kWow64PrepareForExceptionRva : 0;
     }
 
+    // ---- Guest exceptions (x64_exceptions.cpp / .hpp) ----
+    // Delivers a fault to the guest as Windows x64 does: CONTEXT + EXCEPTION_RECORD + machine
+    // frame on the guest stack, then ntdll!KiUserExceptionDispatcher. false when it cannot be
+    // delivered (exceptions not installed, no ntdll, stack exhausted): the run then stops.
+    bool DeliverException(const X64CpuException& e);
+    // From a shim or syscall handler that replaced the whole CPU state (NtContinue, RtlRestoreContext):
+    // resumes the guest at `state` instead of returning to the caller. Inside nested CallGuest calls
+    // whose frames the new RSP abandons (an unwind past them), those calls are unwound too.
+    void ResumeGuest(const X64CpuState& state);
+    // From a shim: end the run after this import with `reason` (cpu as the shim left it).
+    void StopRun(X64StopReason reason, const std::string& why, uint32_t exception_code = 0, uint64_t exception_address = 0);
+    X64ExceptionState* ExceptionState() const { return exc_.get(); }
+    void InstallExceptionState(std::shared_ptr<X64ExceptionState> state) { exc_ = std::move(state); }
+    // Stack slot (RSP at the shim's entry, i.e. the address of its return address into the guest)
+    // of the shim that made the CallGuest at nesting level `depth` (0-based); 0 if out of range.
+    uint64_t GuestCallerRsp(int depth) const;
+    // Pages with PAGE_GUARD (VirtualAlloc'd memory): the first access raises STATUS_GUARD_PAGE_VIOLATION
+    // and clears the guard, as on Windows.
+    bool IsGuardPage(uint64_t va) const { return !guard_pages_.empty() && guard_pages_.count(va & ~(kPageSize - 1)) != 0; }
+    // Diagnostics: do not add this call (import or syscall) to ImportLog(). For per-trap traffic
+    // (NtContinue, the exception dispatcher) so millions of traps do not grow the log.
+    void SetQuietImport(const std::string& dll, const std::string& function);
+    void SetQuietSyscall(const std::string& nt_name);
+
     // Runs from rip until a stop. max_steps == 0: unlimited.
     X64RunResult Run(uint64_t start_rip, uint64_t max_steps = 1000000);
     X64RunResult RunFromEntry(uint64_t max_steps = 1000000) { return Run(entry_point_, max_steps); }
@@ -262,6 +307,9 @@ public:
     // Virtual clock shared by the time shims and KUSER_SHARED_DATA: 100 executed steps per
     // microsecond, strictly increasing across reads (deterministic runs).
     uint64_t VirtualMicros();
+    // A guest wait that times out (NtWaitFor*, NtDelayExecution): the guest's clock moves on by the
+    // time it would have slept, as no other thread can run meanwhile. Keeps VirtualMicros monotonic.
+    void AdvanceVirtualClock(uint64_t micros) { clock_bump_ += micros; RefreshSharedData(); }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock
@@ -308,6 +356,7 @@ public:
     static constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000,
                               kMemRelease = 0x8000, kMemFree = 0x10000, kMemPrivate = 0x20000,
                               kMemImage = 0x1000000, kMemReset = 0x80000, kMemTopDown = 0x100000;
+    static constexpr uint32_t kPageGuard = 0x100; // PAGE_GUARD (one-shot STATUS_GUARD_PAGE_VIOLATION)
     uint64_t VirtualAlloc(uint64_t addr, uint64_t size, uint32_t type, uint32_t protect); // 0 = failure
     bool VirtualFree(uint64_t addr, uint64_t size, uint32_t type);
     bool VirtualProtect(uint64_t addr, uint64_t size, uint32_t protect, uint32_t* old_protect);
@@ -336,10 +385,16 @@ private:
     struct Trampoline {
         std::string dll;      // lower case
         std::string function; // "#<ordinal>" when by ordinal
+        bool quiet = false;   // not added to the import log (SetQuietImport)
+        // FindHandler's answer, valid while handlers_gen_ is unchanged (no string building per call).
+        mutable const ImportHandler* handler = nullptr;
+        mutable uint64_t handler_gen = 0;
     };
     struct Fault {
         X64StopReason reason;
         std::string message;
+        X64CpuException exception{}; // code != 0: deliverable as a guest exception
+        bool keep_cpu = false;       // a StopRun from a syscall: report the CPU as the handler left it
     };
     class Interp; // decoder + interpreter (x64_hybrid.cpp)
     friend class Interp;
@@ -355,6 +410,28 @@ private:
     bool DispatchImport(X64RunResult& result);
     // Runs the SYSCALL at syscall_rip (next_rip follows it); false = no handler, error filled in.
     bool DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip, std::string& error);
+    // Set by ResumeGuest: the dispatcher must not return to the caller nor store a status.
+    bool context_replaced_ = false;
+    bool ConsumeContextReplaced() { const bool r = context_replaced_; context_replaced_ = false; return r; }
+    // Thrown by ResumeGuest through native frames to the CallGuest level (or Run) the new RSP lives in.
+    struct GuestResume {
+        uint64_t rsp;
+    };
+    // StopRun state, consumed by DispatchImport / the SYSCALL path.
+    bool pending_stop_ = false;
+    X64StopReason pending_reason_ = X64StopReason::None;
+    std::string pending_error_;
+    uint32_t pending_code_ = 0;
+    uint64_t pending_address_ = 0;
+    std::string DescribeUndecodable(uint64_t rip) const; // "unsupported instruction at ..." with the bytes
+    void ResetExceptions(); // x64_exceptions.cpp: VEH lists and the rest of the per-process state
+    std::shared_ptr<X64ExceptionState> exc_;
+    std::set<uint64_t> guard_pages_;
+    void UpdateGuardPages(uint64_t first, uint64_t last, uint32_t protect);
+    std::vector<bool> quiet_syscalls_;
+    std::set<std::string> quiet_imports_; // ImportKey of SetQuietImport calls (applied to new trampolines too)
+    uint64_t guest_call_rsp_[kMaxGuestCallDepth]{};  // CallGuest: RSP at the calling shim's entry
+    uint64_t guest_call_slot_[kMaxGuestCallDepth]{}; // CallGuest: address of the pushed sentinel
     std::unordered_map<uint32_t, SyscallHandler> syscalls_;
     std::string syscall_stop_;
     std::vector<uint64_t> rip_history_;
@@ -369,6 +446,7 @@ private:
     std::vector<Trampoline> trampolines_;
     std::unordered_map<std::string, uint64_t> trampoline_by_key_; // "dll!func" -> VA
     std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
+    uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;
     uint64_t steps_ = 0;
     uint64_t prev_rip_ = 0; // start of the last instruction executed

@@ -21,9 +21,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace macky {
 
@@ -106,12 +110,12 @@ const Iid kIidSwapChain = MakeIid(0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 
 const Iid kIidSwapChain1 = MakeIid(0x790a45f7, 0x0d42, 0x4876, 0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa);
 const Iid kIidSwapChain2 = MakeIid(0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
 const Iid kIidSwapChain3 = MakeIid(0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
-// Interfaces whose vtable slots exist (EnsureVtables) but whose QueryInterface the later batches
-// open (docs/d3d12-aom-primera-imagen.md, "Lotes"). Values from Wine's dxgi1_2..6.idl / d3d12.idl.
-[[maybe_unused]] const Iid kIidAdapter2 = MakeIid(0x0aa1ae0a, 0xfa0e, 0x4b84, 0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5);
-[[maybe_unused]] const Iid kIidAdapter3 = MakeIid(0x645967a4, 0x1392, 0x4310, 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd);
-[[maybe_unused]] const Iid kIidAdapter4 = MakeIid(0x3c8d99d1, 0x4fbf, 0x4181, 0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e);
-[[maybe_unused]] const Iid kIidSwapChain4 = MakeIid(0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
+// DXGI 1.2..1.6 and D3D12 interfaces of the later batches (docs/d3d12-aom-primera-imagen.md,
+// "Lotes"). Values from Wine's dxgi1_2..6.idl / d3d12.idl.
+const Iid kIidAdapter2 = MakeIid(0x0aa1ae0a, 0xfa0e, 0x4b84, 0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5);
+const Iid kIidAdapter3 = MakeIid(0x645967a4, 0x1392, 0x4310, 0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd);
+const Iid kIidAdapter4 = MakeIid(0x3c8d99d1, 0x4fbf, 0x4181, 0xa8, 0x2c, 0xaf, 0x66, 0xbf, 0x7b, 0xd2, 0x4e);
+const Iid kIidSwapChain4 = MakeIid(0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
 const Iid kIidOutput = MakeIid(0xae02eedb, 0xc735, 0x4690, 0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa);
 const Iid kIidOutput1 = MakeIid(0x00cddea8, 0x939b, 0x4b83, 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc);
 const Iid kIidOutput2 = MakeIid(0x595e39d1, 0x2724, 0x4663, 0x99, 0xb1, 0xda, 0x96, 0x9d, 0xe2, 0x83, 0x64);
@@ -134,7 +138,7 @@ enum class Kind : uint8_t {
 const char* KindInterface(Kind k) {
     switch (k) {
         case Kind::Factory: return "IDXGIFactory6";
-        case Kind::Adapter: return "IDXGIAdapter1";
+        case Kind::Adapter: return "IDXGIAdapter4";
         case Kind::Device: return "ID3D12Device5";
         case Kind::Queue: return "ID3D12CommandQueue";
         case Kind::Allocator: return "ID3D12CommandAllocator";
@@ -145,7 +149,7 @@ const char* KindInterface(Kind k) {
         case Kind::Pso: return "ID3D12PipelineState";
         case Kind::Resource: return "ID3D12Resource";
         case Kind::Blob: return "ID3DBlob";
-        case Kind::SwapChain: return "IDXGISwapChain3";
+        case Kind::SwapChain: return "IDXGISwapChain4";
         case Kind::Output: return "IDXGIOutput6";
         case Kind::Heap: return "ID3D12Heap1";
         case Kind::QueryHeap: return "ID3D12QueryHeap";
@@ -166,10 +170,11 @@ std::vector<Iid> KindIids(Kind k) {
         case Kind::Factory:
             return {kIidUnknown, kIidDxgiObject, kIidFactory, kIidFactory1, kIidFactory2, kIidFactory3, kIidFactory4,
                     kIidFactory5, kIidFactory6};
-        case Kind::Adapter: return {kIidUnknown, kIidDxgiObject, kIidAdapter, kIidAdapter1};
+        case Kind::Adapter:
+            return {kIidUnknown, kIidDxgiObject, kIidAdapter, kIidAdapter1, kIidAdapter2, kIidAdapter3, kIidAdapter4};
         case Kind::SwapChain:
             return {kIidUnknown, kIidDxgiObject, kIidDxgiDeviceSubObject, kIidSwapChain, kIidSwapChain1,
-                    kIidSwapChain2, kIidSwapChain3};
+                    kIidSwapChain2, kIidSwapChain3, kIidSwapChain4};
         case Kind::Device:
             return {kIidUnknown, kIidD3D12Object, kIidDevice, kIidDevice1, kIidDevice2, kIidDevice3, kIidDevice4,
                     kIidDevice5};
@@ -215,6 +220,11 @@ struct Obj {
     uint64_t hwnd = 0;
     uint64_t swap_queue = 0, swap_device = 0, swap_factory = 0;
     uint64_t buffers[3]{};   // cached back buffer resource objects (weak: cleared on destroy)
+    // Swap chain: SetFullscreenState as the game asked (the Mac's display mode never changes), and
+    // the frame latency semaphore of DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.
+    bool fullscreen = false;
+    uint64_t latency_sem = 0;      // guest HANDLE (kernel32 shim semaphore), 0 without the flag
+    uint32_t max_latency = 0;
     // D3D12
     std::unique_ptr<D3D12Device> dev;
     uint64_t device = 0;     // owning device object (children)
@@ -231,6 +241,8 @@ struct Obj {
     std::unique_ptr<D3D12Resource> res;
     uint64_t shadow = 0;     // guest address Map returns for an UPLOAD / READBACK buffer (see Map)
     uint64_t guest_block = 0;   // zero-copy: the guest heap block whose page-aligned part backs the MTLBuffer
+    bool shadow_borrowed = false;   // placed buffer: `shadow` points into its heap's guest block (zero-copy, not freed)
+    std::unique_ptr<D3D12Heap> mem_heap;   // ID3D12Heap (placed resources)
     uint64_t back_buffer_of = 0;
     uint32_t back_buffer_index = 0;
     // Blob
@@ -526,6 +538,22 @@ private:
     };
     std::vector<FenceEvent> fence_events_;
     std::weak_ptr<Bridge> self_;
+    // DXGI outputs as last enumerated (IDXGIOutput objects index into it) and the budget
+    // notification cookies (IDXGIAdapter3).
+    std::vector<dxgi::DxgiOutputInfo> outputs_;
+    uint32_t budget_cookie_ = 0;
+    uint32_t vram_logged_ = 0;   // QueryVideoMemoryInfo groups already logged (bit per group)
+    // D3DKMT (gdi32 / win32u): the adapter it describes and the query types already logged.
+    std::unique_ptr<DxgiAdapter> kmt_adapter_;
+    std::set<std::string> kmt_logged_;
+    DxgiAdapter* KmtAdapter();
+    uint64_t KmtEnumAdapters(uint64_t info_array, uint64_t count_va);
+    uint64_t KmtQueryAdapterInfo(uint64_t desc);
+    void RegisterKmtExports();
+    // IDXGIOutput of output `index` (one more reference on `adapter`, its parent), or nullptr.
+    Obj* NewOutput(uint64_t adapter, uint32_t index);
+    // Wide string in guest memory (caller frees with ex_.HeapFree).
+    uint64_t GuestWide(const std::string& s);
 };
 
 // ================================================================================================
@@ -557,6 +585,7 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
                             fence_events_.end());
     // Host objects in dependency order (resources reference swap chains, lists their allocator).
     o->res.reset();
+    o->mem_heap.reset();   // after its placed resources (they hold a reference on the heap object)
     o->pso.reset();
     o->list.reset();
     o->alloc.reset();
@@ -576,10 +605,11 @@ void Bridge::Destroy(std::unique_ptr<Obj> o, bool guest_alive) {
             Obj* dev = Find(o->device);
             const gpu::GpuTimeline t = dev && dev->dev ? dev->dev->Gpu().SubmittedValue() : 0;
             deferred_guest_free_.push_back({o->guest_block, t});
-        } else if (o->shadow) {
+        } else if (o->shadow && !o->shadow_borrowed) {
             ex_.HeapFree(o->shadow);
         }
         if (o->data) ex_.HeapFree(o->data);
+        if (o->latency_sem) CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "CloseHandle"), {o->latency_sem});
         W64(o->va, 0);   // a stale pointer now faults on its vtable instead of reaching a dead object
         ex_.HeapFree(o->va);
         for (uint64_t h : o->held) Release(h);
@@ -866,13 +896,14 @@ void Bridge::BaseDxgiObject(Impl& m) {
         return SetPrivate(e.Arg(0), e.Arg(1), 0, 0, e.Arg(2));
     };
     m["GetPrivateData"] = [this](X64HybridExecutor& e) { return GetPrivate(e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3)); };
-    // GetParent: adapter -> factory, swap chain -> factory; a factory has no parent.
+    // GetParent: adapter -> factory, swap chain -> factory, output -> adapter; a factory has none.
     m["GetParent"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* o = Find(e.Arg(0));
         const uint64_t ppv = e.Arg(2);
         if (!ppv) return kInvalidArg;
         const uint64_t parent = !o ? 0 : o->kind == Kind::SwapChain ? o->swap_factory
-                                      : o->kind == Kind::Adapter ? (o->held.empty() ? 0 : o->held[0]) : 0;
+                                      : o->kind == Kind::Adapter || o->kind == Kind::Output
+                                          ? (o->held.empty() ? 0 : o->held[0]) : 0;
         if (!parent) { W64(ppv, 0); return kNoInterface; }
         return QueryInterface(parent, e.Arg(1), ppv);
     };
@@ -939,11 +970,13 @@ Impl Bridge::FactoryImpl() {
         Obj* f = Get(e.Arg(0), Kind::Factory);
         return f ? f->factory_flags : 0u;
     };
-    // CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING = 0, BOOL*, 4): the swap chain cannot
-    // turn vsync off yet (DxgiSwapChain::Present notes), so tearing is not supported.
+    // CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING = 0, BOOL*, 4): TRUE. Present with
+    // SyncInterval 0 turns the layer's displaySyncEnabled off (DxgiSwapChain::Present ->
+    // GpuPresenter::SetInterval), and DXGI_PRESENT_ALLOW_TEARING is accepted on a swap chain
+    // created with DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.
     m["CheckFeatureSupport"] = [this](X64HybridExecutor& e) -> uint64_t {
         if (e.Arg(1) != 0 || e.Arg(3) != 4 || !e.Arg(2)) return kInvalidArg;
-        W32(e.Arg(2), 0);
+        W32(e.Arg(2), 1);
         return kOk;
     };
     m["MakeWindowAssociation"] = [this](X64HybridExecutor&) -> uint64_t {
@@ -1004,6 +1037,17 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     o->swap_factory = factory;
     Hold(o, queue);
     Hold(o, factory);
+    // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT: the latency semaphore, count = latency 1
+    // (Wine dxgi/swapchain.c:3431-3435), through the kernel32 shim so the game can wait on it.
+    if (d.Flags & dxgi::DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+        uint64_t h = 0;
+        const bool ok = CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "CreateSemaphoreW"),
+                                    {0, 1, 0x7FFFFFFFull, 0}, &h);
+        if (!ok) return ~0ull;
+        o->latency_sem = h;
+        o->max_latency = 1;
+        if (!h) Pending("IDXGISwapChain2 frame latency semaphore (CreateSemaphoreW failed)", kOk);
+    }
     W64(pp, o->va);
     return kOk;
 }
@@ -1028,31 +1072,137 @@ Impl Bridge::AdapterImpl() {
         e.WriteMem(e.Arg(1), &d, offsetof(dxgi::DXGI_ADAPTER_DESC1, Flags));
         return kOk;
     };
+    // GetDesc2 / GetDesc3: DXGI_ADAPTER_DESC2 / DESC3 (320 bytes) are DESC1 up to Flags (DESC3:
+    // DXGI_ADAPTER_FLAG3, same NONE / SOFTWARE bits) plus GraphicsPreemptionGranularity (308) and
+    // ComputePreemptionGranularity (312), both DMA_BUFFER_BOUNDARY = 0 as in Wine dxgi/adapter.c:190-191.
+    Body desc2 = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* a = Get(e.Arg(0), Kind::Adapter);
+        if (!a || !e.Arg(1)) return kInvalidArg;
+        dxgi::DXGI_ADAPTER_DESC1 d{};
+        AdapterDesc(*a, d);
+        uint8_t out[320] = {};
+        std::memcpy(out, &d, offsetof(dxgi::DXGI_ADAPTER_DESC1, Flags) + 4);
+        e.WriteMem(e.Arg(1), out, sizeof(out));
+        return kOk;
+    };
+    m["GetDesc2"] = desc2;
+    m["GetDesc3"] = desc2;
     // CheckInterfaceSupport only answers Direct3D 10 device interfaces; none exist here.
     m["CheckInterfaceSupport"] = [](X64HybridExecutor&) -> uint64_t { return kDxgiUnsupported; };
+    // QueryVideoMemoryInfo(NodeIndex, MemorySegmentGroup, DXGI_QUERY_VIDEO_MEMORY_INFO*): PROVISIONAL
+    // (aomretold-mac/docs/vram-analisis.md §6). LOCAL = the whole UMA pool (currentAllocatedSize as
+    // usage, a Budget that follows free memory and never drops below the usage), NON_LOCAL = 0.
+    // The first call of each group is logged with its caller (§7.1).
+    m["QueryVideoMemoryInfo"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* a = Get(e.Arg(0), Kind::Adapter);
+        if (!a) return kInvalidArg;
+        dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO info;
+        const auto group = static_cast<uint32_t>(e.Arg(2));
+        const auto hr = a->adapter->QueryVideoMemoryInfo(static_cast<uint32_t>(e.Arg(1)), group, e.Arg(3) ? &info : nullptr);
+        if (hr == dxgi::S_OK) {
+            e.WriteMem(e.Arg(3), &info, sizeof(info));
+            if (group < 2 && !(vram_logged_ & (1u << group))) {
+                vram_logged_ |= 1u << group;
+                std::fprintf(stderr,
+                             "[x64 d3d12] QueryVideoMemoryInfo(%s): Budget %llu MiB, CurrentUsage %llu MiB, "
+                             "phys_footprint %llu MiB (provisional, vram-analisis.md), caller 0x%llx\n",
+                             group ? "NON_LOCAL" : "LOCAL", static_cast<unsigned long long>(info.Budget >> 20),
+                             static_cast<unsigned long long>(info.CurrentUsage >> 20),
+                             static_cast<unsigned long long>(dxgi::ProcessPhysFootprint() >> 20),
+                             static_cast<unsigned long long>(R64(e.Cpu().gpr[X64CpuState::RSP])));
+            }
+        }
+        return static_cast<uint32_t>(hr);
+    };
+    // SetVideoMemoryReservation(NodeIndex, MemorySegmentGroup, Reservation)
+    m["SetVideoMemoryReservation"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* a = Get(e.Arg(0), Kind::Adapter);
+        if (!a) return kInvalidArg;
+        return static_cast<uint32_t>(a->adapter->SetVideoMemoryReservation(
+            static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), e.Arg(3)));
+    };
+    // RegisterVideoMemoryBudgetChangeNotificationEvent(hEvent, pdwCookie): the event is set at
+    // once, as Windows does (DXVK dxgi_adapter.cpp:356-372). The LOCAL Budget now follows free
+    // memory but is never signalled again: it never drops below the usage, so nothing needs trimming
+    // (vram-analisis.md §5; whether AoM listens is measured in §7.2).
+    m["RegisterVideoMemoryBudgetChangeNotificationEvent"] = [this](X64HybridExecutor& e) -> uint64_t {
+        if (!e.Arg(1) || !e.Arg(2)) return kDxgiInvalidCall;
+        W32(e.Arg(2), ++budget_cookie_);
+        if (!CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "SetEvent"), {e.Arg(1)})) return ~0ull;
+        return kOk;
+    };
+    m["UnregisterVideoMemoryBudgetChangeNotification"] = [](X64HybridExecutor&) -> uint64_t { return 0; };
+    // EnumOutputs(Output, ppOutput): the Mac's displays, main display first (dxgi::EnumerateOutputs).
     m["EnumOutputs"] = [this](X64HybridExecutor& e) -> uint64_t {
-        if (e.Arg(2)) W64(e.Arg(2), 0);
-        return Pending("IDXGIAdapter::EnumOutputs (IDXGIOutput sin implementar)", kDxgiNotFound);
+        Obj* a = Get(e.Arg(0), Kind::Adapter);
+        const uint64_t pp = e.Arg(2);
+        if (!a || !pp) return kInvalidArg;
+        W64(pp, 0);
+        const auto index = static_cast<uint32_t>(e.Arg(1));
+        const bool first = outputs_.empty();
+        if (index == 0 || first) outputs_ = dxgi::EnumerateOutputs();
+        if (first) {
+            for (size_t i = 0; i < outputs_.size(); ++i) {
+                const dxgi::DxgiOutputInfo& o = outputs_[i];
+                std::fprintf(stderr, "[x64 d3d12] IDXGIOutput %zu: %s %ux%u nativo @ %.2f Hz, %u dpi, %zu modos (%ux%u..%ux%u)%s\n", i,
+                             o.device_name.c_str(), o.width, o.height,
+                             o.refresh.Denominator ? double(o.refresh.Numerator) / o.refresh.Denominator : 0.0,
+                             o.dpi, o.modes.size(), o.modes.empty() ? 0 : o.modes.front().Width,
+                             o.modes.empty() ? 0 : o.modes.front().Height, o.modes.empty() ? 0 : o.modes.back().Width,
+                             o.modes.empty() ? 0 : o.modes.back().Height, o.synthetic ? " (sin pantalla: salida sintetica)" : "");
+            }
+        }
+        if (index >= outputs_.size()) return kDxgiNotFound;
+        Obj* o = NewOutput(a->va, index);
+        if (!o) return kOutOfMemory;
+        W64(pp, o->va);
+        return kOk;
     };
     return m;
+}
+
+Obj* Bridge::NewOutput(uint64_t adapter, uint32_t index) {
+    if (outputs_.empty()) outputs_ = dxgi::EnumerateOutputs();
+    Obj* o = New(Kind::Output);
+    if (!o) return nullptr;
+    o->output_index = index;
+    if (adapter) Hold(o, adapter);   // held[0]: the adapter (GetParent)
+    return o;
+}
+
+uint64_t Bridge::GuestWide(const std::string& s) {
+    const uint64_t va = ex_.HeapAlloc(2 * (s.size() + 1), true);
+    for (size_t i = 0; va && i < s.size(); ++i) {
+        const uint16_t c = static_cast<unsigned char>(s[i]);
+        ex_.WriteMem(va + 2 * i, &c, 2);
+    }
+    return va;
 }
 
 Impl Bridge::SwapChainImpl() {
     Impl m;
     BaseUnknown(m);
     BaseDxgiObject(m);
-    m["Present"] = [this](X64HybridExecutor& e) -> uint64_t {
+    // Present / Present1, then one more frame on the latency semaphore once the frame is queued
+    // (Wine dxgi/swapchain.c:2351, ReleaseSemaphore after queueing the present).
+    auto present = [this](Obj* s, uint32_t interval, uint32_t flags) -> uint64_t {
+        OnPresent();
+        const auto hr = static_cast<uint32_t>(s->swap->Present(interval, flags));
+        if (hr == kOk && s->latency_sem && !(flags & dxgi::DXGI_PRESENT_TEST) &&
+            !CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "ReleaseSemaphore"), {s->latency_sem, 1, 0}))
+            return ~0ull;
+        return hr;
+    };
+    m["Present"] = [this, present](X64HybridExecutor& e) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
-        OnPresent();
-        return static_cast<uint32_t>(s->swap->Present(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2))));
+        return present(s, static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)));
     };
-    m["Present1"] = [this](X64HybridExecutor& e) -> uint64_t {   // (SyncInterval, Flags, pPresentParameters)
+    m["Present1"] = [this, present](X64HybridExecutor& e) -> uint64_t {   // (SyncInterval, Flags, pPresentParameters)
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
         if (e.Arg(3) && R32(e.Arg(3)) != 0) Pending("IDXGISwapChain1::Present1 dirty rects (full present)", kOk);
-        OnPresent();
-        return static_cast<uint32_t>(s->swap->Present(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2))));
+        return present(s, static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)));
     };
     // GetBuffer(Buffer, riid, ppSurface): the same ID3D12Resource object while the game holds it.
     m["GetBuffer"] = [this](X64HybridExecutor& e) -> uint64_t {
@@ -1080,13 +1230,26 @@ Impl Bridge::SwapChainImpl() {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         return s ? s->swap->GetCurrentBackBufferIndex() : 0u;
     };
-    m["ResizeBuffers"] = [this](X64HybridExecutor& e) -> uint64_t {
+    // ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags) and ResizeBuffers1 (same
+    // plus pCreationNodeMask, ppPresentQueue: one node, one queue). Windows refuses while the game
+    // still holds a back buffer (DXGI_ERROR_INVALID_CALL); once it released them, the bridge's
+    // cache of wrappers (buffers[], weak) is dropped so GetBuffer wraps the new textures.
+    auto resize = [this](X64HybridExecutor& e, const char* method) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s) return kInvalidArg;
-        return static_cast<uint32_t>(s->swap->ResizeBuffers(
+        const auto hr = static_cast<uint32_t>(s->swap->ResizeBuffers(
             static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)),
             static_cast<dxgi::DXGI_FORMAT>(e.Arg(4)), static_cast<uint32_t>(e.Arg(5))));
+        if (hr == kOk) {
+            for (uint64_t& b : s->buffers) b = 0;
+        } else if (s->swap->BufferRefs()) {
+            std::fprintf(stderr, "[x64 d3d12] %s: %u back buffer(s) still referenced by the game -> 0x%08x\n", method,
+                         s->swap->BufferRefs(), hr);
+        }
+        return hr;
     };
+    m["ResizeBuffers"] = [resize](X64HybridExecutor& e) { return resize(e, "IDXGISwapChain::ResizeBuffers"); };
+    m["ResizeBuffers1"] = [resize](X64HybridExecutor& e) { return resize(e, "IDXGISwapChain3::ResizeBuffers1"); };
     m["GetDesc1"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* s = Get(e.Arg(0), Kind::SwapChain);
         if (!s || !e.Arg(1)) return kInvalidArg;
@@ -1111,7 +1274,7 @@ Impl Bridge::SwapChainImpl() {
         W32(p + 36, d.BufferUsage);
         W32(p + 40, d.BufferCount);
         W64(p + 48, s->hwnd);
-        W32(p + 56, 1);   // Windowed: the bridge never takes exclusive fullscreen
+        W32(p + 56, s->fullscreen ? 0 : 1);   // Windowed, as SetFullscreenState left it
         W32(p + 60, d.SwapEffect);
         W32(p + 64, d.Flags);
         return kOk;
@@ -1122,10 +1285,81 @@ Impl Bridge::SwapChainImpl() {
         W64(e.Arg(1), s->hwnd);
         return kOk;
     };
-    m["GetFullscreenState"] = [this](X64HybridExecutor& e) -> uint64_t {   // windowed, no output
-        if (e.Arg(1)) W32(e.Arg(1), 0);
-        if (e.Arg(2)) W64(e.Arg(2), 0);
+    // SetFullscreenState(Fullscreen, pTarget): remembered and reported back, nothing else. The
+    // Mac's display mode never changes; the window stays as the host made it (a fullscreen
+    // window is the host's business, not exclusive mode).
+    m["SetFullscreenState"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* s = Get(e.Arg(0), Kind::SwapChain);
+        if (!s) return kInvalidArg;
+        if (e.Arg(2) && !Get(e.Arg(2), Kind::Output)) return kInvalidArg;
+        s->fullscreen = static_cast<uint32_t>(e.Arg(1)) != 0;
         return kOk;
+    };
+    // GetFullscreenState(pFullscreen, ppTarget): ppTarget gets the main output while "fullscreen".
+    m["GetFullscreenState"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* s = Get(e.Arg(0), Kind::SwapChain);
+        if (!s) return kInvalidArg;
+        if (e.Arg(1)) W32(e.Arg(1), s->fullscreen ? 1u : 0u);
+        if (e.Arg(2)) {
+            Obj* o = s->fullscreen ? NewOutput(0, 0) : nullptr;
+            W64(e.Arg(2), o ? o->va : 0);
+        }
+        return kOk;
+    };
+    // GetContainingOutput(ppOutput): the main display (the game window lives there).
+    m["GetContainingOutput"] = [this](X64HybridExecutor& e) -> uint64_t {
+        if (!Get(e.Arg(0), Kind::SwapChain) || !e.Arg(1)) return kInvalidArg;
+        Obj* o = NewOutput(0, 0);
+        if (!o) { W64(e.Arg(1), 0); return kOutOfMemory; }
+        W64(e.Arg(1), o->va);
+        return kOk;
+    };
+    // GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC*): RefreshRate {0, 0}, scanline and
+    // scaling UNSPECIFIED, Windowed.
+    m["GetFullscreenDesc"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* s = Get(e.Arg(0), Kind::SwapChain);
+        if (!s || !e.Arg(1)) return kInvalidArg;
+        const uint32_t d[5] = {0, 0, 0, 0, s->fullscreen ? 0u : 1u};
+        e.WriteMem(e.Arg(1), d, sizeof(d));
+        return kOk;
+    };
+    // Frame latency (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT), Wine's d3d12 swap chain:
+    // a semaphore created with the latency (1) as its count (dxgi/swapchain.c:3431-3435), one
+    // more per Present, more when the latency grows (:2950-2959); without the flag both calls are
+    // DXGI_ERROR_INVALID_CALL (:2944, :2969) and the waitable object is NULL.
+    m["SetMaximumFrameLatency"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* s = Get(e.Arg(0), Kind::SwapChain);
+        const auto latency = static_cast<uint32_t>(e.Arg(1));
+        if (!s) return kInvalidArg;
+        if (!s->latency_sem || latency == 0 || latency > 16) return kDxgiInvalidCall;
+        if (latency > s->max_latency &&
+            !CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "ReleaseSemaphore"),
+                         {s->latency_sem, latency - s->max_latency, 0}))
+            return ~0ull;
+        s->max_latency = latency;
+        return kOk;
+    };
+    m["GetMaximumFrameLatency"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* s = Get(e.Arg(0), Kind::SwapChain);
+        if (!s || !e.Arg(1)) return kInvalidArg;
+        if (!s->latency_sem) return kDxgiInvalidCall;
+        W32(e.Arg(1), s->max_latency);
+        return kOk;
+    };
+    // GetFrameLatencyWaitableObject(): a new handle the game may wait on and close, as Windows'
+    // duplicated handle (Wine :2993): DuplicateHandle(current process, semaphore, current process,
+    // &h, 0, FALSE, DUPLICATE_SAME_ACCESS), so closing it leaves the swap chain's own handle open.
+    m["GetFrameLatencyWaitableObject"] = [this](X64HybridExecutor& e) -> uint64_t {
+        Obj* s = Get(e.Arg(0), Kind::SwapChain);
+        if (!s || !s->latency_sem) return 0;
+        const uint64_t out = ex_.HeapAlloc(8, true);
+        if (!out) return ~0ull;
+        uint64_t ok = 0;
+        const bool called = CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "DuplicateHandle"),
+                                        {~0ull, s->latency_sem, ~0ull, out, 0, 0, 2}, &ok);
+        const uint64_t h = (called && (ok & 0xFFFFFFFFull)) ? R64(out) : 0;
+        ex_.HeapFree(out);
+        return called ? h : ~0ull;
     };
     // CheckColorSpaceSupport(ColorSpace, UINT* flags): the layer presents sRGB only
     // (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 = 0 -> DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT).
@@ -1137,6 +1371,13 @@ Impl Bridge::SwapChainImpl() {
     m["SetColorSpace1"] = [this](X64HybridExecutor& e) -> uint64_t {
         if (e.Arg(1) == 0) return kOk;
         return Pending("IDXGISwapChain3::SetColorSpace1 " + std::to_string(e.Arg(1)), kInvalidArg);
+    };
+    // SetHDRMetaData(Type, Size, pMetaData): NONE (0) and HDR10 (1) are accepted and ignored: the
+    // layer presents SDR (CheckColorSpaceSupport only offers G22 P709).
+    m["SetHDRMetaData"] = [](X64HybridExecutor& e) -> uint64_t {
+        const auto type = static_cast<uint32_t>(e.Arg(1));
+        if (type > 1 || (type == 1 && (!e.Arg(3) || static_cast<uint32_t>(e.Arg(2)) < 28))) return kInvalidArg;
+        return kOk;
     };
     return m;
 }
@@ -1308,8 +1549,37 @@ Impl Bridge::DeviceImpl() {
         o->fence_flags = static_cast<uint32_t>(e.Arg(2));
         return Out(o, e.Arg(3), e.Arg(4));
     };
+    // Every serialized root signature the game creates is kept in <shader cache>/rts0/<hash>.rts0
+    // (FNV-1a 64 of the blob, written once, atomically). AoM Retold builds one global bindless
+    // root signature in code (createRootSignature -> D3D12SerializeRootSignature) and its 2 542
+    // bindless shaders carry no RTS0, so the prepare step (PrepareDxil) needs this blob from a
+    // first run. It describes bindings only (no game data) and stays on the user's Mac.
+    // MACKY_D3D12_RTS0_DIR writes them to another folder instead; MACKY_D3D12_RTS0_DIR=0 turns it off.
+    auto SaveRootSignatureBlob = [this](const std::vector<uint8_t>& b) {
+        static const char* env = std::getenv("MACKY_D3D12_RTS0_DIR");
+        if (env && std::strcmp(env, "0") == 0) return;
+        const std::string dir = env && *env ? std::string(env) : (cfg_.shader_cache_dir.empty() ? std::string() : cfg_.shader_cache_dir + "/rts0");
+        if (dir.empty() || b.empty()) return;
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t c : b) { h ^= c; h *= 1099511628211ull; }
+        char name[40];
+        std::snprintf(name, sizeof(name), "%016llx.rts0", static_cast<unsigned long long>(h));
+        const std::string path = dir + "/" + name;
+        struct stat st{};
+        if (::stat(path.c_str(), &st) == 0) return;
+        ::mkdir(dir.c_str(), 0755);
+        const std::string tmp = path + ".tmp";
+        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+            const bool ok = std::fwrite(b.data(), 1, b.size(), f) == b.size();
+            if (std::fclose(f) == 0 && ok && ::rename(tmp.c_str(), path.c_str()) == 0) {
+                std::fprintf(stderr, "[x64 d3d12] CreateRootSignature: saved %s (%zu bytes)\n", path.c_str(), b.size());
+                return;
+            }
+            ::unlink(tmp.c_str());
+        }
+    };
     // CreateRootSignature(nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature)
-    m["CreateRootSignature"] = [this](X64HybridExecutor& e) -> uint64_t {
+    m["CreateRootSignature"] = [this, SaveRootSignatureBlob](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         const uint64_t len = e.Arg(3);
         if (!d || !e.Arg(2) || len == 0 || len > (64u << 20)) return kInvalidArg;
@@ -1327,14 +1597,40 @@ Impl Bridge::DeviceImpl() {
         if (!o) return kOutOfMemory;
         o->root_sig_obj = std::move(obj);
         o->root_sig = std::move(rs);
+        SaveRootSignatureBlob(blob);
         o->root_sig_blob = std::move(blob);
         return Out(o, e.Arg(4), e.Arg(5));
     };
-    // CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState,
-    //                         pOptimizedClearValue, riidResource, ppvResource)
+    // D3D12_CLEAR_VALUE {DXGI_FORMAT; union {FLOAT Color[4]; {FLOAT Depth; UINT8 Stencil}}} from the guest.
+    auto read_clear = [this](X64HybridExecutor& e, uint64_t c, D3D12_CLEAR_VALUE& cv) -> const D3D12_CLEAR_VALUE* {
+        if (!c) return nullptr;
+        cv.Format = static_cast<dxgi::DXGI_FORMAT>(R32(c));
+        for (int i = 0; i < 4; ++i) cv.Color[i] = RF(c + 4 + 4 * i);
+        cv.Depth = RF(c + 4);
+        uint8_t st = 0;
+        e.ReadMem(c + 8, &st, 1);
+        cv.Stencil = st;
+        return &cv;
+    };
+    // UPLOAD / READBACK buffers (committed) and buffer heaps live in the guest heap itself when the
+    // host pointer of a page-aligned guest address is page-aligned too (the heap's chunks are): the
+    // MTLBuffer is created over that memory (newBufferWithBytesNoCopy) and Map hands out the guest
+    // address, so nothing is copied before submissions or after waits (VIvid wraps title pools the
+    // same way, metal.rs L825-848). Returns the host pointer (block / aligned set) or nullptr.
+    auto guest_backing = [this](uint64_t width, uint64_t& block, uint64_t& aligned, uint64_t& bytes) -> uint8_t* {
+        block = aligned = bytes = 0;
+        if (width == 0 || width >= (1ull << 32)) return nullptr;
+        const uint64_t page = gpu::GpuDevice::HostPageSize();
+        bytes = (width + page - 1) / page * page;
+        block = ex_.HeapAlloc(bytes + page, true);
+        aligned = block ? (block + page - 1) / page * page : 0;
+        uint8_t* host = aligned ? ex_.Memory().Translate(aligned, bytes) : nullptr;
+        return host && reinterpret_cast<uintptr_t>(host) % page == 0 ? host : nullptr;
+    };
     // CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialState, pOptimizedClearValue,
-    // riid, ppv); CreateCommittedResource1 has pProtectedSession before riid.
-    auto committed = [this](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
+    // riid, ppv); CreateCommittedResource1 has pProtectedSession before riid. Textures: TYPELESS, 1D
+    // (as 2D), MSAA and the optimized clear value are the frontend's (D3D12Device::TextureDescFor).
+    auto committed = [this, read_clear, guest_backing](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
         if (!d || !e.Arg(1) || !e.Arg(3)) return kInvalidArg;
         D3D12_HEAP_PROPERTIES hp{};
@@ -1342,32 +1638,13 @@ Impl Bridge::DeviceImpl() {
         e.ReadMem(e.Arg(1), &hp, sizeof(hp));
         e.ReadMem(e.Arg(3), &rd, sizeof(rd));
         D3D12_CLEAR_VALUE cv{};
-        const D3D12_CLEAR_VALUE* pcv = nullptr;
-        if (const uint64_t c = e.Arg(5)) {   // DXGI_FORMAT, then FLOAT Color[4] | { FLOAT Depth; UINT8 Stencil }
-            cv.Format = static_cast<dxgi::DXGI_FORMAT>(R32(c));
-            for (int i = 0; i < 4; ++i) cv.Color[i] = RF(c + 4 + 4 * i);
-            cv.Depth = RF(c + 4);
-            uint8_t st = 0;
-            e.ReadMem(c + 8, &st, 1);
-            cv.Stencil = st;
-            pcv = &cv;
-        }
-        // UPLOAD / READBACK buffers live in the guest heap itself when the host pointer of a
-        // page-aligned guest address is page-aligned too (the heap's chunks are): the MTLBuffer is
-        // created over that memory (newBufferWithBytesNoCopy) and Map hands out the guest address,
-        // so nothing is copied before submissions or after waits (VIvid wraps title pools the same
-        // way, metal.rs L825-848). Otherwise the mirror path below is kept.
-        uint64_t block = 0, aligned = 0;
+        const D3D12_CLEAR_VALUE* pcv = read_clear(e, e.Arg(5), cv);
+        uint64_t block = 0, aligned = 0, bytes = 0;
         std::unique_ptr<D3D12Resource> r;
         const bool cpu_buffer = rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                                 (hp.Type == D3D12_HEAP_TYPE_UPLOAD || hp.Type == D3D12_HEAP_TYPE_READBACK);
-        if (cpu_buffer && rd.Width > 0 && rd.Width < (1ull << 32)) {
-            const uint64_t page = gpu::GpuDevice::HostPageSize();
-            const uint64_t bytes = (rd.Width + page - 1) / page * page;
-            block = ex_.HeapAlloc(bytes + page, true);
-            aligned = block ? (block + page - 1) / page * page : 0;
-            uint8_t* host = aligned ? ex_.Memory().Translate(aligned, bytes) : nullptr;
-            if (host && reinterpret_cast<uintptr_t>(host) % page == 0)
+        if (cpu_buffer) {
+            if (uint8_t* host = guest_backing(rd.Width, block, aligned, bytes))
                 r = d->dev->CreateCommittedBufferOnHostMemory(hp, rd, static_cast<uint32_t>(e.Arg(4)), host, bytes);
             if (!r && block) {
                 ex_.HeapFree(block);
@@ -1395,12 +1672,48 @@ Impl Bridge::DeviceImpl() {
         }
         return committed(e, e.Arg(7), e.Arg(8));
     };
-    // CreateHeap(pDesc, riid, ppvHeap) / CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap): both
-    // land here. Placed resources on an MTLHeap are batch 3; until then the heap is pending.
-    auto create_heap = [this](X64HybridExecutor& e, uint64_t /*riid*/, uint64_t ppv) -> uint64_t {
-        if (ppv) W64(ppv, 0);
-        if (!Get(e.Arg(0), Kind::Device) || !e.Arg(1)) return kInvalidArg;
-        return Pending("ID3D12Device::CreateHeap");
+    // CreateHeap(pDesc, riid, ppvHeap) / CreateHeap1(pDesc, pProtectedSession, riid, ppvHeap).
+    // D3D12_HEAP_DESC (48 bytes). Buffer heaps of UPLOAD / READBACK memory are zero-copy over the
+    // guest heap like committed buffers; their placed buffers Map to guest_block + offset.
+    static_assert(sizeof(D3D12_HEAP_DESC) == 48, "D3D12_HEAP_DESC is 48 bytes on x64");
+    auto create_heap = [this, guest_backing](X64HybridExecutor& e, uint64_t riid, uint64_t ppv) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        if (!d || !e.Arg(1)) {
+            if (ppv) W64(ppv, 0);
+            return kInvalidArg;
+        }
+        D3D12_HEAP_DESC hd{};
+        e.ReadMem(e.Arg(1), &hd, sizeof(hd));
+        if (hd.Alignment == 0) hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;   // what GetDesc reports
+        uint64_t block = 0, aligned = 0, bytes = 0;
+        std::unique_ptr<D3D12Heap> h;
+        const bool cpu = (hd.Properties.Type == D3D12_HEAP_TYPE_UPLOAD || hd.Properties.Type == D3D12_HEAP_TYPE_READBACK) &&
+                         !(hd.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS);
+        if (cpu) {
+            if (uint8_t* host = guest_backing(hd.SizeInBytes, block, aligned, bytes))
+                h = d->dev->CreateHeapOnHostMemory(hd, host, bytes);
+            if (!h && block) {
+                ex_.HeapFree(block);
+                block = aligned = 0;
+                Pending("ID3D12Device::CreateHeap sin cero copias (sus buffers usan espejo)", 0);
+            }
+        }
+        if (!h) h = d->dev->CreateHeap(hd);
+        if (!h) {
+            if (ppv) W64(ppv, 0);
+            return kInvalidArg;
+        }
+        Obj* o = New(Kind::Heap, d->va);
+        if (!o) {
+            if (block) ex_.HeapFree(block);
+            return kOutOfMemory;
+        }
+        o->mem_heap = std::move(h);
+        o->guest_block = block;
+        o->shadow = aligned;
+        o->desc_bytes.resize(sizeof(hd));
+        std::memcpy(o->desc_bytes.data(), &hd, sizeof(hd));
+        return Out(o, riid, ppv);
     };
     m["CreateHeap"] = [create_heap](X64HybridExecutor& e) { return create_heap(e, e.Arg(2), e.Arg(3)); };
     m["CreateHeap1"] = [this, create_heap](X64HybridExecutor& e) -> uint64_t {
@@ -1409,6 +1722,37 @@ Impl Bridge::DeviceImpl() {
             return Pending("ID3D12Device4::CreateHeap1 protected session", kInvalidArg);
         }
         return create_heap(e, e.Arg(3), e.Arg(4));
+    };
+    // CreatePlacedResource(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppv).
+    // The resource keeps a reference on the heap object (D3D12 does the same). Aliasing: resources
+    // over the same bytes share the memory (gpu_device.hpp, GpuHeap); ALIASING barriers go through
+    // ResourceBarrier. CreateReservedResource stays pending: tiled resources are not announced
+    // (OPTIONS.TiledResourcesTier 0), so a first frame does not need them.
+    m["CreatePlacedResource"] = [this, read_clear](X64HybridExecutor& e) -> uint64_t {
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        Obj* h = Get(e.Arg(1), Kind::Heap);
+        if (!d || !h || !h->mem_heap || !e.Arg(3)) {
+            if (e.Arg(7)) W64(e.Arg(7), 0);
+            return kInvalidArg;
+        }
+        D3D12_RESOURCE_DESC rd{};
+        e.ReadMem(e.Arg(3), &rd, sizeof(rd));
+        D3D12_CLEAR_VALUE cv{};
+        const D3D12_CLEAR_VALUE* pcv = read_clear(e, e.Arg(5), cv);
+        auto r = d->dev->CreatePlacedResource(h->mem_heap.get(), e.Arg(2), rd, static_cast<uint32_t>(e.Arg(4)), pcv);
+        if (!r) {
+            if (e.Arg(7)) W64(e.Arg(7), 0);
+            return kInvalidArg;
+        }
+        Obj* o = New(Kind::Resource, d->va);
+        if (!o) return kOutOfMemory;
+        o->res = std::move(r);
+        Hold(o, h->va);
+        if (h->guest_block && rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            o->shadow = h->shadow + e.Arg(2);
+            o->shadow_borrowed = true;
+        }
+        return Out(o, e.Arg(6), e.Arg(7));
     };
     // CreateCommandList1(nodeMask, type, flags, riid, ppCommandList): a closed list, no allocator.
     m["CreateCommandList1"] = [this](X64HybridExecutor& e) -> uint64_t {
@@ -1774,55 +2118,58 @@ Impl Bridge::DeviceImpl() {
         e.WriteMem(ret, v, sizeof(v));
         return ret;
     };
-    // GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs) -> {Size, Alignment}.
-    // Buffers: 64 KiB placement alignment (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT); textures
-    // need the format tables the slice does not have yet (UINT64_MAX size, the documented error).
-    m["GetResourceAllocationInfo"] = [this](X64HybridExecutor& e) -> uint64_t {
+    // GetResourceAllocationInfo(visibleMask, numResourceDescs, pResourceDescs) -> {Size, Alignment}
+    // through the hidden return pointer; GetResourceAllocationInfo1 adds pResourceAllocationInfo1
+    // (one {Offset, Alignment, SizeInBytes} per desc). D3D12Device::GetResourceAllocationInfo has
+    // the rules (64 KiB, 4 MiB MSAA, 4 KiB small textures, never below Metal's heap size/alignment).
+    static_assert(sizeof(D3D12_RESOURCE_DESC) == 56, "D3D12_RESOURCE_DESC is 56 bytes on x64");
+    auto alloc_info = [this](X64HybridExecutor& e, uint64_t infos1) -> uint64_t {
         const uint64_t ret = e.Arg(1);
         if (!ret) return ret;
-        const uint64_t n = e.Arg(3) & 0xFFFFFFFFu, descs = e.Arg(4);
-        constexpr uint64_t kAlign = 65536;
-        uint64_t size = 0;
-        bool ok = descs != 0;
-        for (uint64_t i = 0; ok && i < n; ++i) {
-            D3D12_RESOURCE_DESC rd{};
-            e.ReadMem(descs + i * sizeof(rd), &rd, sizeof(rd));
-            if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                Pending("ID3D12Device::GetResourceAllocationInfo texture", 0);
-                ok = false;
-                break;
-            }
-            size = (size + kAlign - 1) / kAlign * kAlign + (rd.Width + kAlign - 1) / kAlign * kAlign;
-        }
-        W64(ret, ok ? size : ~0ull);
-        W64(ret + 8, kAlign);
+        Obj* d = Get(e.Arg(0), Kind::Device);
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(e.Arg(3) & 0xFFFFFFFFu, 65536));
+        std::vector<D3D12_RESOURCE_DESC> descs(n);
+        if (n && e.Arg(4)) e.ReadMem(e.Arg(4), descs.data(), sizeof(D3D12_RESOURCE_DESC) * n);
+        std::vector<D3D12_RESOURCE_ALLOCATION_INFO1> out(n);
+        D3D12_RESOURCE_ALLOCATION_INFO info{~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
+        if (d && (e.Arg(4) || !n)) info = d->dev->GetResourceAllocationInfo(n, descs.data(), out.data());
+        W64(ret, info.SizeInBytes);
+        W64(ret + 8, info.Alignment);
+        if (infos1 && n) e.WriteMem(infos1, out.data(), sizeof(D3D12_RESOURCE_ALLOCATION_INFO1) * n);
         return ret;
     };
+    m["GetResourceAllocationInfo"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, 0); };
+    m["GetResourceAllocationInfo1"] = [alloc_info](X64HybridExecutor& e) { return alloc_info(e, e.Arg(5)); };
     // GetCopyableFootprints(pResourceDesc, FirstSubresource, NumSubresources, BaseOffset, pLayouts,
-    //                       pNumRows, pRowSizeInBytes, pTotalBytes). Buffers only for now.
-    m["GetCopyableFootprints"] = [this](X64HybridExecutor& e) -> uint64_t {
-        if (!e.Arg(1)) return 0;
-        D3D12_RESOURCE_DESC rd{};
-        e.ReadMem(e.Arg(1), &rd, sizeof(rd));
+    // pNumRows, pRowSizeInBytes, pTotalBytes): D3D12GetCopyableFootprints (buffers, 1D/2D/3D, arrays,
+    // mips, BC blocks, depth-stencil planes). GetCopyableFootprints1 (ID3D12Device8) takes a
+    // D3D12_RESOURCE_DESC1, whose first 56 bytes are the same; the body is ready for when the
+    // vtable reaches Device8.
+    static_assert(sizeof(D3D12_PLACED_SUBRESOURCE_FOOTPRINT) == 32, "D3D12_PLACED_SUBRESOURCE_FOOTPRINT is 32 bytes");
+    auto footprints = [this](X64HybridExecutor& e) -> uint64_t {
         const uint64_t layouts = e.Arg(5), rows = e.Arg(6), row_size = e.Arg(7), total = e.Arg(8);
-        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || e.Arg(2) != 0 || (e.Arg(3) & 0xFFFFFFFFu) != 1) {
-            Pending("ID3D12Device::GetCopyableFootprints texture", 0);
-            if (total) W64(total, ~0ull);
-            return 0;
-        }
-        if (layouts) {   // D3D12_PLACED_SUBRESOURCE_FOOTPRINT {Offset; {Format, Width, Height, Depth, RowPitch}}
-            W64(layouts, e.Arg(4));
-            W32(layouts + 8, 0);
-            W32(layouts + 12, static_cast<uint32_t>(rd.Width));
-            W32(layouts + 16, 1);
-            W32(layouts + 20, 1);
-            W32(layouts + 24, static_cast<uint32_t>((rd.Width + 255) / 256 * 256));
-        }
-        if (rows) W32(rows, 1);
-        if (row_size) W64(row_size, rd.Width);
-        if (total) W64(total, rd.Width);
+        D3D12_RESOURCE_DESC rd{};
+        if (e.Arg(1)) e.ReadMem(e.Arg(1), &rd, sizeof(rd));
+        const uint32_t first = static_cast<uint32_t>(e.Arg(2));
+        const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(e.Arg(3) & 0xFFFFFFFFu, 1u << 20));
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> l(layouts ? n : 0);
+        std::vector<uint32_t> r(rows ? n : 0);
+        std::vector<uint64_t> s(row_size ? n : 0);
+        uint64_t t = ~0ull;
+        const bool ok = e.Arg(1) && D3D12GetCopyableFootprints(rd, first, n, e.Arg(4), layouts ? l.data() : nullptr,
+                                                               rows ? r.data() : nullptr, row_size ? s.data() : nullptr, &t);
+        // A subresource range past the end is the caller's error (UINT64_MAX, as on Windows); a
+        // texture format without a copy layout is ours.
+        if (!ok && e.Arg(1) && rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !dxgi::DxgiPlane(rd.Format, 0).bytes)
+            Pending("ID3D12Device::GetCopyableFootprints formato " + std::to_string(rd.Format) + " sin tabla de copia", 0);
+        if (layouts && n) e.WriteMem(layouts, l.data(), sizeof(l[0]) * n);
+        if (rows && n) e.WriteMem(rows, r.data(), sizeof(r[0]) * n);
+        if (row_size && n) e.WriteMem(row_size, s.data(), sizeof(s[0]) * n);
+        if (total) W64(total, t);
         return 0;
     };
+    m["GetCopyableFootprints"] = footprints;
+    m["GetCopyableFootprints1"] = footprints;
     m["CreateGraphicsPipelineState"] = [this](X64HybridExecutor& e) {
         return CreatePipelineState(e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), false);
     };
@@ -1978,7 +2325,12 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
     if (!reason.empty()) {
         pso = d->dev->CreateUnusablePipelineState(compute, type, reason);
     } else if (compute) {
-        pso = d->dev->CreateUnusablePipelineState(true, type, kDropComputeNotImplemented);
+        // MSC compute kernel + [numthreads] from its reflection (D3D12Device::CreatePipelineStateFromMetallib).
+        D3D12MetallibPipelineDesc md;
+        md.cs = &t[0];
+        md.state = key.state;
+        md.root_signature = rs ? &rs->root_sig : nullptr;
+        pso = d->dev->CreatePipelineStateFromMetallib(md);
     } else {
         D3D12MetallibPipelineDesc md;
         md.vs = t[0].ok ? &t[0] : nullptr;
@@ -2019,7 +2371,9 @@ void Bridge::FreeRetiredGuestBlocks() {
 void Bridge::FlushUploads() {
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
-        if (o->kind != Kind::Resource || o->guest_block || !o->shadow || !o->res || o->res->HeapType() != D3D12_HEAP_TYPE_UPLOAD) continue;
+        if (o->kind != Kind::Resource || o->guest_block || o->shadow_borrowed || !o->shadow || !o->res ||
+            o->res->HeapType() != D3D12_HEAP_TYPE_UPLOAD)
+            continue;
         gpu::GpuBuffer* b = o->res->Buffer();
         if (b && b->cpu) ex_.ReadMem(o->shadow, b->cpu, b->size);
     }
@@ -2028,7 +2382,7 @@ void Bridge::FlushUploads() {
 void Bridge::RefreshReadbacks() {
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
-        if (o->kind != Kind::Resource || o->guest_block || !o->shadow || !o->res ||
+        if (o->kind != Kind::Resource || o->guest_block || o->shadow_borrowed || !o->shadow || !o->res ||
             o->res->HeapType() != D3D12_HEAP_TYPE_READBACK)
             continue;
         gpu::GpuBuffer* b = o->res->Buffer();
@@ -2222,7 +2576,7 @@ Impl Bridge::ResourceImpl() {
             if (e.Arg(3)) W64(e.Arg(3), 0);
             return static_cast<uint32_t>(hr);
         }
-        if (o->guest_block) {
+        if (o->guest_block || o->shadow_borrowed) {
             if (e.Arg(3)) W64(e.Arg(3), o->shadow);
             return kOk;
         }
@@ -2240,7 +2594,7 @@ Impl Bridge::ResourceImpl() {
     m["Unmap"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* o = Get(e.Arg(0), Kind::Resource);
         if (!o) return 0;
-        if (!o->guest_block && o->shadow && o->res->HeapType() == D3D12_HEAP_TYPE_UPLOAD) {
+        if (!o->guest_block && !o->shadow_borrowed && o->shadow && o->res->HeapType() == D3D12_HEAP_TYPE_UPLOAD) {
             gpu::GpuBuffer* b = o->res->Buffer();
             if (b && b->cpu) ex_.ReadMem(o->shadow, b->cpu, b->size);
         }
@@ -2286,20 +2640,115 @@ Impl Bridge::BlobImpl() {
     return m;
 }
 
-// ---- IDXGIOutput / ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature -----------------------
-// Skeleton (docs/d3d12-aom-primera-imagen.md, "Lotes"): the base interfaces answer; every other
-// slot logs "pendiente:" and returns E_NOTIMPL until its batch fills it in.
+// ---- IDXGIOutput6 -----------------------------------------------------------------------------
+// The Mac's displays (dxgi::EnumerateOutputs): names, desktop rectangle and modes in pixels.
+// Nothing here changes the display mode.
 Impl Bridge::OutputImpl() {
     Impl m;
     BaseUnknown(m);
     BaseDxgiObject(m);
+    auto info = [this](uint64_t self) -> const dxgi::DxgiOutputInfo* {
+        Obj* o = Get(self, Kind::Output);
+        return o && o->output_index < outputs_.size() ? &outputs_[o->output_index] : nullptr;
+    };
+    // DXGI_OUTPUT_DESC (96 bytes): DeviceName[32] WCHAR, DesktopCoordinates (64), AttachedToDesktop
+    // (80), Rotation (84), Monitor (88). DXGI_OUTPUT_DESC1 adds BitsPerColor (96), ColorSpace
+    // (100), Red/Green/Blue/WhitePoint (104..135), Min/Max/MaxFullFrameLuminance (136..147).
+    auto write_desc = [this](const dxgi::DxgiOutputInfo& o, uint64_t p, bool desc1) {
+        uint8_t d[152] = {};
+        for (size_t i = 0; i < o.device_name.size() && i < 31; ++i) {
+            const uint16_t c = static_cast<unsigned char>(o.device_name[i]);
+            std::memcpy(d + 2 * i, &c, 2);
+        }
+        const int32_t rect[4] = {o.left, o.top, o.right, o.bottom};
+        std::memcpy(d + 64, rect, 16);
+        const uint32_t attached = 1;
+        std::memcpy(d + 80, &attached, 4);
+        std::memcpy(d + 84, &o.rotation, 4);
+        std::memcpy(d + 88, &o.monitor, 8);
+        if (desc1) {
+            // SDR desktop: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 (0) with BT.709 / sRGB primaries,
+            // D65 white; luminance of a typical SDR panel (what Windows reports without HDR).
+            std::memcpy(d + 96, &o.bits_per_color, 4);
+            const float prim[11] = {0.640f, 0.330f, 0.300f, 0.600f, 0.150f, 0.060f, 0.3127f, 0.3290f,
+                                    0.5f, 270.0f, 270.0f};
+            std::memcpy(d + 104, prim, sizeof(prim));
+        }
+        ex_.WriteMem(p, d, desc1 ? 148 : 96);
+    };
+    m["GetDesc"] = [info, write_desc](X64HybridExecutor& e) -> uint64_t {
+        const dxgi::DxgiOutputInfo* o = info(e.Arg(0));
+        if (!o || !e.Arg(1)) return kInvalidArg;
+        write_desc(*o, e.Arg(1), false);
+        return kOk;
+    };
+    m["GetDesc1"] = [info, write_desc](X64HybridExecutor& e) -> uint64_t {
+        const dxgi::DxgiOutputInfo* o = info(e.Arg(0));
+        if (!o || !e.Arg(1)) return kInvalidArg;
+        write_desc(*o, e.Arg(1), true);
+        return kOk;
+    };
+    // GetDisplayModeList(1)(EnumFormat, Flags, pNumModes, pDesc): count with pDesc == NULL;
+    // otherwise as many as fit and DXGI_ERROR_MORE_DATA when some did not.
+    auto mode_list = [this, info](X64HybridExecutor& e, size_t stride) -> uint64_t {
+        const dxgi::DxgiOutputInfo* o = info(e.Arg(0));
+        const uint64_t num = e.Arg(3), out = e.Arg(4);
+        if (!o) return kInvalidArg;
+        if (!num) return kDxgiInvalidCall;
+        const auto modes = dxgi::OutputModes(*o, static_cast<dxgi::DXGI_FORMAT>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)));
+        if (!out) { W32(num, static_cast<uint32_t>(modes.size())); return kOk; }
+        const size_t n = std::min<size_t>(R32(num), modes.size());
+        for (size_t i = 0; i < n; ++i) ex_.WriteMem(out + stride * i, &modes[i], stride);
+        W32(num, static_cast<uint32_t>(n));
+        return n < modes.size() ? kDxgiMoreData : kOk;
+    };
+    m["GetDisplayModeList"] = [mode_list](X64HybridExecutor& e) { return mode_list(e, 28); };
+    m["GetDisplayModeList1"] = [mode_list](X64HybridExecutor& e) { return mode_list(e, 32); };
+    // FindClosestMatchingMode(1)(pModeToMatch, pClosestMatch, pConcernedDevice)
+    auto closest = [this, info](X64HybridExecutor& e, size_t size) -> uint64_t {
+        const dxgi::DxgiOutputInfo* o = info(e.Arg(0));
+        if (!o) return kInvalidArg;
+        if (!e.Arg(1) || !e.Arg(2)) return kDxgiInvalidCall;
+        dxgi::DXGI_MODE_DESC1 want{}, got{};
+        ex_.ReadMem(e.Arg(1), &want, size);
+        const auto hr = dxgi::FindClosestMatchingMode(*o, want, e.Arg(3) != 0, &got);
+        if (hr == dxgi::S_OK) ex_.WriteMem(e.Arg(2), &got, size);
+        return static_cast<uint32_t>(hr);
+    };
+    m["FindClosestMatchingMode"] = [closest](X64HybridExecutor& e) { return closest(e, 28); };
+    m["FindClosestMatchingMode1"] = [closest](X64HybridExecutor& e) { return closest(e, 32); };
+    // WaitForVBlank: up to the next refresh boundary of the current mode, never longer.
+    m["WaitForVBlank"] = [info](X64HybridExecutor& e) -> uint64_t {
+        const dxgi::DxgiOutputInfo* o = info(e.Arg(0));
+        if (!o) return kInvalidArg;
+        dxgi::WaitForVBlank(*o);
+        return kOk;
+    };
+    m["SupportsOverlays"] = [](X64HybridExecutor&) -> uint64_t { return 0; };   // BOOL: no MPO planes
+    // CheckHardwareCompositionSupport(UINT* flags): no hardware composition flags.
+    m["CheckHardwareCompositionSupport"] = [this](X64HybridExecutor& e) -> uint64_t {
+        if (!e.Arg(1)) return kInvalidArg;
+        W32(e.Arg(1), 0);
+        return kOk;
+    };
     return m;
 }
+
+// ---- ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature ------------------------------------
+// Skeleton (docs/d3d12-aom-primera-imagen.md, "Lotes"): the base interfaces answer; every other
+// slot logs "pendiente:" and returns E_NOTIMPL until its batch fills it in.
 
 Impl Bridge::HeapImpl() {
     Impl m;
     BaseUnknown(m);
     BaseD3D12Object(m);
+    // GetDesc returns D3D12_HEAP_DESC through the hidden pointer (as created, Alignment filled in).
+    m["GetDesc"] = [this](X64HybridExecutor& e) -> uint64_t {
+        const uint64_t ret = e.Arg(1);
+        Obj* o = Get(e.Arg(0), Kind::Heap);
+        if (o && ret && !o->desc_bytes.empty()) e.WriteMem(ret, o->desc_bytes.data(), o->desc_bytes.size());
+        return ret;
+    };
     return m;
 }
 
@@ -2367,9 +2816,41 @@ Impl Bridge::ListImpl() {
                                     static_cast<uint32_t>(e.Arg(5)));
         return 0;
     };
-    m["Dispatch"] = [L](X64HybridExecutor& e) -> uint64_t {   // dropped and counted (no compute yet)
+    m["Dispatch"] = [L](X64HybridExecutor& e) -> uint64_t {
         if (auto* l = L(e))
             l->Dispatch(static_cast<uint32_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)));
+        return 0;
+    };
+    // ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset,
+    // pCountBuffer, CountBufferOffset). The signature's argument descs were validated at creation
+    // (one draw / dispatch, last); anything before it (constants, views, VB/IB) is reported to the
+    // list, which drops such calls (D3D12IndirectSignature::other_arguments).
+    m["ExecuteIndirect"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        Obj* cs = Get(e.Arg(1), Kind::CommandSignature);
+        if (!l || !cs || cs->desc_bytes.size() < 8 || cs->arg_descs.empty()) return 0;
+        D3D12IndirectSignature sig;
+        uint32_t n = 0;
+        std::memcpy(&sig.stride, cs->desc_bytes.data(), 4);
+        std::memcpy(&n, cs->desc_bytes.data() + 4, 4);
+        if (!n || cs->arg_descs.size() < 16ull * n) return 0;
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t t = 0, num32 = 0;
+            std::memcpy(&t, &cs->arg_descs[16 * i], 4);
+            std::memcpy(&num32, &cs->arg_descs[16 * i + 12], 4);
+            switch (t) {
+                case 0: sig.kind = D3D12IndirectSignature::kDraw; break;
+                case 1: sig.kind = D3D12IndirectSignature::kDrawIndexed; break;
+                case 2: sig.kind = D3D12IndirectSignature::kDispatch; break;
+                case 3: case 4: offset += 16; sig.other_arguments = true; break;   // VBV {address, size, stride} / IBV
+                case 5: offset += 4 * num32; sig.other_arguments = true; break;    // root constants
+                default: offset += 8; sig.other_arguments = true; break;           // root CBV / SRV / UAV address
+            }
+        }
+        sig.arg_offset = offset;
+        l->ExecuteIndirect(sig, static_cast<uint32_t>(e.Arg(2)), HostResource(e.Arg(3)), e.Arg(4),
+                           e.Arg(5) ? HostResource(e.Arg(5)) : nullptr, e.Arg(6));
         return 0;
     };
     // CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes)
@@ -2403,6 +2884,46 @@ Impl Bridge::ListImpl() {
         return 0;
     };
     m["SetPredication"] = [](X64HybridExecutor&) -> uint64_t { return 0; };
+    // CopyTextureRegion(pDst, DstX, DstY, DstZ, pSrc, pSrcBox). D3D12_TEXTURE_COPY_LOCATION (x64):
+    // pResource @0, Type @8, union @16 {PlacedFootprint {Offset; Format, Width, Height, Depth,
+    // RowPitch} | SubresourceIndex}. D3D12_BOX: six UINTs.
+    auto location = [this](uint64_t va, D3D12_TEXTURE_COPY_LOCATION& out) -> bool {
+        if (!va) return false;
+        out.pResource = HostResource(R64(va));
+        out.Type = static_cast<D3D12_TEXTURE_COPY_TYPE>(R32(va + 8));
+        if (out.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            out.PlacedFootprint.Offset = R64(va + 16);
+            out.PlacedFootprint.Footprint = {static_cast<dxgi::DXGI_FORMAT>(R32(va + 24)), R32(va + 28), R32(va + 32),
+                                             R32(va + 36), R32(va + 40)};
+        } else {
+            out.SubresourceIndex = R32(va + 16);
+        }
+        return out.pResource != nullptr;
+    };
+    m["CopyTextureRegion"] = [this, L, location](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        D3D12_TEXTURE_COPY_LOCATION dst, src;
+        if (!l) return 0;
+        if (!location(e.Arg(1), dst) || !location(e.Arg(5), src)) {
+            Pending("ID3D12GraphicsCommandList::CopyTextureRegion con un recurso no puenteado", 0);
+            return 0;
+        }
+        D3D12_BOX box;
+        const bool has_box = e.Arg(6) != 0;
+        if (has_box) e.ReadMem(e.Arg(6), &box, sizeof(box));
+        l->CopyTextureRegion(dst, static_cast<uint32_t>(e.Arg(2)), static_cast<uint32_t>(e.Arg(3)),
+                             static_cast<uint32_t>(e.Arg(4)), src, has_box ? &box : nullptr);
+        return 0;
+    };
+    // CopyResource(pDstResource, pSrcResource)
+    m["CopyResource"] = [this, L](X64HybridExecutor& e) -> uint64_t {
+        auto* l = L(e);
+        D3D12Resource* dst = HostResource(e.Arg(1));
+        D3D12Resource* src = HostResource(e.Arg(2));
+        if (l && dst && src) l->CopyResource(dst, src);
+        else if (l) Pending("ID3D12GraphicsCommandList::CopyResource con un recurso no puenteado", 0);
+        return 0;
+    };
     m["IASetPrimitiveTopology"] = [L](X64HybridExecutor& e) -> uint64_t {
         if (auto* l = L(e)) l->IASetPrimitiveTopology(static_cast<D3D_PRIMITIVE_TOPOLOGY>(e.Arg(1)));
         return 0;
@@ -2779,6 +3300,180 @@ uint64_t Bridge::SerializeRootSig(uint64_t desc_va, uint32_t version, bool versi
     return kOk;
 }
 
+// ================================================================================================
+// D3DKMT (gdi32.dll, alias in win32u.dll)
+// ================================================================================================
+// AoMRT_s.exe loads gdi32.dll by name and resolves D3DKMTEnumAdapters3, D3DKMTEnumAdapters2 and
+// D3DKMTQueryAdapterInfo with GetProcAddress (aomretold-mac AGENTS.md, "Tarjeta y driver"). They
+// describe the same single adapter as DXGI (kAdapterLuid, name, Apple vendor): a WDDM 2.7 driver,
+// the level of Windows 10 22H2 (the build the executor reports, x64_hybrid.cpp NtBuildNumber
+// 19045). Each KMTQAITYPE asked is logged once; types outside the usual four answer
+// STATUS_NOT_SUPPORTED. Layouts: Wine include/ddk/d3dkmthk.h (D3DKMT_ADAPTERINFO :811,
+// D3DKMT_ENUMADAPTERS2 :826, D3DKMT_QUERYADAPTERINFO :283, KMTQUERYADAPTERINFOTYPE :198,
+// D3DKMT_DRIVERVERSION :180); D3DKMT_ENUMADAPTERS3 = {UINT64 Filter; ULONG NumAdapters;
+// D3DKMT_ADAPTERINFO* pAdapters} (Windows SDK d3dkmthk.h).
+
+constexpr uint32_t kStatusSuccess = 0, kStatusInvalidParameter = 0xC000000Du, kStatusBufferTooSmall = 0xC0000023u,
+                   kStatusNotSupported = 0xC00000BBu;
+constexpr uint32_t kKmtAdapterHandle = 0x40000040u;   // D3DKMT_HANDLE of the one adapter
+constexpr uint32_t kKmtDriverVersion = 2700;          // KMT_DRIVERVERSION_WDDM_2_7
+
+const char* KmtTypeName(uint32_t t) {
+    switch (t) {
+        case 0: return "UMDRIVERPRIVATE";
+        case 1: return "UMDRIVERNAME";
+        case 3: return "GETSEGMENTSIZE";
+        case 4: return "ADAPTERGUID";
+        case 6: return "ADAPTERADDRESS";
+        case 8: return "ADAPTERREGISTRYINFO";
+        case 13: return "DRIVERVERSION";
+        case 15: return "ADAPTERTYPE";
+        case 16: return "OUTPUTDUPLCONTEXTSCOUNT";
+        case 17: return "WDDM_1_2_CAPS";
+        case 18: return "UMD_DRIVER_VERSION";
+        case 22: return "WDDM_1_3_CAPS";
+        case 24: return "WDDM_2_0_CAPS";
+        case 25: return "NODEMETADATA";
+        default: return "?";
+    }
+}
+
+DxgiAdapter* Bridge::KmtAdapter() {
+    if (!kmt_adapter_) {
+        // A snapshot (name, memory, LUID): the live device's GPU, or the factory's probe device.
+        if (Obj* d = Find(live_device_)) {
+            if (d->dev) kmt_adapter_ = std::make_unique<DxgiAdapter>(d->dev->Gpu());
+        }
+        if (!kmt_adapter_) {
+            DxgiFactory f;
+            f.EnumAdapters(0, &kmt_adapter_);
+        }
+    }
+    return kmt_adapter_.get();
+}
+
+// D3DKMTEnumAdapters2/3: NumAdapters at count_va, D3DKMT_ADAPTERINFO[] (20 bytes each) at the
+// pointer stored in array_ptr_va. pAdapters == NULL asks for the count.
+uint64_t Bridge::KmtEnumAdapters(uint64_t count_va, uint64_t array_ptr_va) {
+    DxgiAdapter* a = KmtAdapter();
+    const uint32_t n = a ? 1u : 0u;
+    const uint64_t arr = R64(array_ptr_va);
+    if (!arr) { W32(count_va, n); return kStatusSuccess; }
+    if (R32(count_va) < n) { W32(count_va, n); return kStatusBufferTooSmall; }
+    if (n) {
+        if (outputs_.empty()) outputs_ = dxgi::EnumerateOutputs();
+        W32(arr, kKmtAdapterHandle);
+        W32(arr + 4, dxgi::kAdapterLuid.LowPart);
+        W32(arr + 8, static_cast<uint32_t>(dxgi::kAdapterLuid.HighPart));
+        W32(arr + 12, static_cast<uint32_t>(outputs_.size()));   // NumOfSources: one per display
+        W32(arr + 16, 0);                                         // bPrecisePresentRegionsPreferred
+    }
+    W32(count_va, n);
+    return kStatusSuccess;
+}
+
+uint64_t Bridge::KmtQueryAdapterInfo(uint64_t desc) {
+    if (!desc) return kStatusInvalidParameter;
+    const uint32_t handle = R32(desc), type = R32(desc + 4), size = R32(desc + 16);
+    const uint64_t data = R64(desc + 8);
+    DxgiAdapter* a = KmtAdapter();
+    auto put_wide = [this](uint64_t va, const std::string& s, size_t cap) {
+        for (size_t i = 0; i < cap; ++i) {
+            const uint16_t c = i < s.size() && i + 1 < cap ? static_cast<unsigned char>(s[i]) : 0;
+            ex_.WriteMem(va + 2 * i, &c, 2);
+        }
+    };
+    uint32_t st = kStatusSuccess;
+    if (!a || handle != kKmtAdapterHandle || !data) {
+        st = kStatusInvalidParameter;
+    } else {
+        switch (type) {
+            case 1:   // UMDRIVERNAME: D3DKMT_UMDFILENAMEINFO {KMTUMDVERSION Version; WCHAR UmdFileName[260]}
+                if (size < 4 + 520 || R32(data) > 3) { st = kStatusInvalidParameter; break; }
+                put_wide(data + 4, "C:\\Windows\\System32\\macky_metal_umd64.dll", 260);
+                break;
+            case 8:   // ADAPTERREGISTRYINFO: AdapterString, BiosString, DacType, ChipType (WCHAR[260] each)
+                if (size < 4 * 520) { st = kStatusInvalidParameter; break; }
+                put_wide(data, a->Name(), 260);
+                put_wide(data + 520, "Apple Silicon", 260);
+                put_wide(data + 1040, "Integrated RAMDAC", 260);
+                put_wide(data + 1560, a->Name(), 260);
+                break;
+            case 13:   // DRIVERVERSION: D3DKMT_DRIVERVERSION
+                if (size < 4) { st = kStatusInvalidParameter; break; }
+                W32(data, kKmtDriverVersion);
+                break;
+            case 15:   // ADAPTERTYPE: RenderSupported | DisplaySupported (an integrated GPU with displays)
+                if (size < 4) { st = kStatusInvalidParameter; break; }
+                W32(data, 0x3);
+                break;
+            default:
+                st = kStatusNotSupported;
+                break;
+        }
+    }
+    const std::string key = "q" + std::to_string(type);
+    if (kmt_logged_.insert(key).second)
+        std::fprintf(stderr, "[x64 d3d12] D3DKMTQueryAdapterInfo KMTQAITYPE %u (%s), %u bytes -> 0x%08x\n", type,
+                     KmtTypeName(type), size, st);
+    return st;
+}
+
+void Bridge::RegisterKmtExports() {
+    auto reg = [this](const std::string& name, Body body) {
+        Body b = Wrap(name, std::move(body));
+        ex_.RegisterImport(name, [self = self_.lock(), b](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t r = b(e);
+            if (e.GuestCallFailed()) return false;
+            cpu.gpr[X64CpuState::RAX] = r;
+            return true;
+        });
+    };
+    auto log_once = [this](const std::string& fn, uint32_t st) {
+        if (kmt_logged_.insert(fn).second)
+            std::fprintf(stderr, "[x64 d3d12] %s: %u adaptador(es), LUID %08x:%08x, WDDM %u.%u -> 0x%08x\n",
+                         fn.c_str(), KmtAdapter() ? 1u : 0u, static_cast<uint32_t>(dxgi::kAdapterLuid.HighPart),
+                         dxgi::kAdapterLuid.LowPart, kKmtDriverVersion / 1000, kKmtDriverVersion % 1000 / 100, st);
+    };
+    // D3DKMTEnumAdapters2(D3DKMT_ENUMADAPTERS2*): NumAdapters (0), pAdapters (8)
+    Body enum2 = [this, log_once](X64HybridExecutor& e) -> uint64_t {
+        if (!e.Arg(0)) return kStatusInvalidParameter;
+        const auto st = static_cast<uint32_t>(KmtEnumAdapters(e.Arg(0), e.Arg(0) + 8));
+        log_once("D3DKMTEnumAdapters2", st);
+        return st;
+    };
+    // D3DKMTEnumAdapters3(D3DKMT_ENUMADAPTERS3*): Filter (0), NumAdapters (8), pAdapters (16)
+    Body enum3 = [this, log_once](X64HybridExecutor& e) -> uint64_t {
+        if (!e.Arg(0)) return kStatusInvalidParameter;
+        const auto st = static_cast<uint32_t>(KmtEnumAdapters(e.Arg(0) + 8, e.Arg(0) + 16));
+        log_once("D3DKMTEnumAdapters3", st);
+        return st;
+    };
+    Body query = [this](X64HybridExecutor& e) { return KmtQueryAdapterInfo(e.Arg(0)); };
+    // D3DKMTOpenAdapterFromLuid(D3DKMT_OPENADAPTERFROMLUID*: LUID (0), hAdapter (8))
+    Body open_luid = [this](X64HybridExecutor& e) -> uint64_t {
+        const uint64_t p = e.Arg(0);
+        if (!p || !KmtAdapter() || R32(p) != dxgi::kAdapterLuid.LowPart ||
+            R32(p + 4) != static_cast<uint32_t>(dxgi::kAdapterLuid.HighPart))
+            return kStatusInvalidParameter;
+        W32(p + 8, kKmtAdapterHandle);
+        return kStatusSuccess;
+    };
+    // D3DKMTCloseAdapter(D3DKMT_CLOSEADAPTER*: hAdapter): the one adapter handle never goes away.
+    Body close = [this](X64HybridExecutor& e) -> uint64_t {
+        return e.Arg(0) && R32(e.Arg(0)) == kKmtAdapterHandle ? kStatusSuccess : kStatusInvalidParameter;
+    };
+    const std::pair<const char*, Body*> fns[] = {{"EnumAdapters2", &enum2}, {"EnumAdapters3", &enum3},
+                                                 {"QueryAdapterInfo", &query}, {"OpenAdapterFromLuid", &open_luid},
+                                                 {"CloseAdapter", &close}};
+    for (const auto& f : fns) {
+        const std::string kmt = std::string("D3DKMT") + f.first;
+        reg("gdi32.dll!" + kmt, *f.second);
+        reg("win32u.dll!" + kmt, *f.second);
+        reg("win32u.dll!NtGdiDdDDI" + std::string(f.first), *f.second);
+    }
+}
+
 void Bridge::RegisterExports(const std::shared_ptr<Bridge>& self) {
     self_ = self;
     auto reg = [this, self](const std::string& name, Body body) {
@@ -2822,6 +3517,7 @@ void Bridge::RegisterExports(const std::shared_ptr<Bridge>& self) {
     reg("dxgi.dll!CreateDXGIFactory2", [this](X64HybridExecutor& e) {
         return CreateFactory(static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2));
     });
+    RegisterKmtExports();
 }
 
 } // namespace

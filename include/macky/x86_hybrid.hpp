@@ -2,6 +2,7 @@
 
 #include "macky/pe_loader.hpp"
 #include "macky/win32_keyboard.hpp"
+#include "macky/win32_window.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -369,65 +371,44 @@ public:
         uint32_t wparam = 0;
         uint32_t lparam = 0;
     };
-    // Last pointer position the host reported, in client coordinates of the window that got it;
-    // false before the first mouse event.
-    bool LastMouseClientPos(int32_t& x, int32_t& y) const {
-        if (!mouse_seen_.load(std::memory_order_acquire)) return false;
-        x = mouse_client_x_.load(std::memory_order_relaxed);
-        y = mouse_client_y_.load(std::memory_order_relaxed);
-        return true;
-    }
+    // Host input lives in the USER32 model shared with the x64 executor (macky/win32_window.hpp).
     void PostHostWindowEvent(uint32_t message, uint32_t wparam, uint32_t lparam) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        host_events_.push_back(HostWindowEvent{message, wparam, lparam});
-        async_keys_.OnInputMessage(message, wparam, lparam); // real-time state (GetAsyncKeyState)
-        // WM_MOUSEMOVE and the button messages carry the pointer in client coordinates (the wheel
-        // carries screen ones): GetCursorPos reads the last one.
-        if (message >= 0x0200u && message <= 0x0209u) {
-            mouse_client_x_.store(static_cast<int16_t>(lparam & 0xFFFFu), std::memory_order_relaxed);
-            mouse_client_y_.store(static_cast<int16_t>(lparam >> 16), std::memory_order_relaxed);
-            mouse_seen_.store(true, std::memory_order_release);
-        }
-        has_host_events_.store(true, std::memory_order_release);
+        host_input_.Post(message, wparam, lparam); // also updates the real-time (GetAsyncKeyState) table
     }
     // Keyboard state as the guest sees it. GetAsyncKeyState reads the real-time table (updated when
     // the host posts); GetKeyState/GetKeyboardState read the synchronized one, which the window
     // manager advances as the guest retrieves each key message, like Windows' input-synchronized state.
-    int16_t AsyncKeyState(uint32_t vk) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        return async_keys_.GetKeyState(vk);
-    }
-    int16_t SyncKeyState(uint32_t vk) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        return sync_keys_.GetKeyState(vk);
-    }
-    void SyncKeyboardState(uint8_t out[256]) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        sync_keys_.GetKeyboardState(out);
-    }
+    int16_t AsyncKeyState(uint32_t vk) { return host_input_.AsyncKeyState(vk); }
+    int16_t SyncKeyState(uint32_t vk) { return host_input_.SyncKeyState(vk); }
+    void SyncKeyboardState(uint8_t out[256]) { host_input_.SyncKeyboardState(out); }
+    void AdvanceSyncKeys(uint32_t message, uint32_t wparam, uint32_t lparam) { host_input_.AdvanceSync(message, wparam, lparam); }
     // Lets a game adjust a host input message right before the guest gets it, on the guest thread and
     // once per message: the guest state it reads (which control has the focus...) is the one the
-    // message will find. Set it before RunFromEntry.
+    // message will find. Set it before RunFromEntry. The window shims apply it through the shared
+    // model (WindowManager::NextMessage's input filter), so it must not call back into USER32.
     using HostInputFilter = std::function<void(X86HybridExecutor&, HostWindowEvent&)>;
     void SetHostInputFilter(HostInputFilter f) { host_input_filter_ = std::move(f); }
+    bool HasHostInputFilter() const { return static_cast<bool>(host_input_filter_); }
     void FilterHostInput(HostWindowEvent& ev) { if (host_input_filter_) host_input_filter_(*this, ev); }
-    void AdvanceSyncKeys(uint32_t message, uint32_t wparam, uint32_t lparam) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        sync_keys_.OnInputMessage(message, wparam, lparam);
-    }
     // Caps/Num/Scroll lock as the host reports it (SDL_GetModState), in both tables.
-    void SetHostKeyToggle(uint32_t vk, bool on) {
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        async_keys_.SetToggle(vk, on);
-        sync_keys_.SetToggle(vk, on);
-    }
+    void SetHostKeyToggle(uint32_t vk, bool on) { host_input_.SetToggle(vk, on); }
     void DrainHostWindowEvents(std::vector<HostWindowEvent>& out) {
-        if (!has_host_events_.load(std::memory_order_acquire)) return;
-        std::lock_guard<std::mutex> lock(host_events_mutex_);
-        out.insert(out.end(), host_events_.begin(), host_events_.end());
-        host_events_.clear();
-        has_host_events_.store(false, std::memory_order_release);
+        std::vector<win32wnd::HostInput::Event> ev;
+        host_input_.Drain(ev);
+        for (const auto& e : ev)
+            out.push_back(HostWindowEvent{e.message, static_cast<uint32_t>(e.wparam), static_cast<uint32_t>(e.lparam)});
     }
+    win32wnd::HostInput& HostInput() { return host_input_; }
+    // USER32 model of this executor (macky/win32_window.hpp, shared with the x64 executor): the window
+    // table, per-thread queues, activation / focus / capture, TrackMouseEvent, and the process
+    // clipboard. The window shims (x86_shims_win32_wnd.cpp) and the clipboard shims
+    // (x86_shims_ui_system.cpp) run on it; the host registers its window hooks here (create / move /
+    // show / destroy / activate / title, cursor warp and clip, clipboard text). Without hooks the
+    // windows live only in the table (headless, tests).
+    win32wnd::WindowManager& Windows() { return *windows_; }
+    std::shared_ptr<win32wnd::WindowManager> WindowsShared() { return windows_; }
+    win32wnd::Clipboard& GuestClipboard() { return clipboard_; }
+    void SetHostWindowHooks(win32wnd::HostWindowHooks hooks) { windows_->SetHooks(std::move(hooks)); }
 
     // Grows each time a thread that owns a visible window looks for its next message (Peek/GetMessage):
     // the host reads it to tell a guest that still pumps messages from one that is hung or loading.
@@ -820,14 +801,11 @@ private:
     std::atomic<uint64_t> present_size_{0}; // width << 32 | height of the last Present's back buffer
     std::array<int32_t, 4> present_src_{};
     bool present_src_set_ = false;
-    std::mutex host_events_mutex_;
     HostInputFilter host_input_filter_;
-    win32kbd::KeyStateTable async_keys_; // guarded by host_events_mutex_
-    win32kbd::KeyStateTable sync_keys_;  // guarded by host_events_mutex_
-    std::vector<HostWindowEvent> host_events_;
-    std::atomic<int32_t> mouse_client_x_{0}, mouse_client_y_{0};
-    std::atomic<bool> mouse_seen_{false};
-    std::atomic<bool> has_host_events_{false};
+    win32wnd::HostInput host_input_;
+    // First hwnd 0x00010010, then +0x10: the hwnd the old window shims returned for the first window.
+    std::shared_ptr<win32wnd::WindowManager> windows_ = std::make_shared<win32wnd::WindowManager>(0x00010010u, 0x10u);
+    win32wnd::Clipboard clipboard_;
     std::atomic<bool> stop_requested_{false};
     std::atomic<uint64_t> msg_pump_count_{0};
 

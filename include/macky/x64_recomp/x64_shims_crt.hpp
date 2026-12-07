@@ -17,7 +17,7 @@ struct X64CrtShimStats {
     uint64_t initterm_total = 0;     // non-null entries in the _initterm tables seen
     uint64_t initterm_done = 0;
     uint64_t current_initializer = 0; // entry being run when the last guest call started
-    // Threads the guest created (CreateThread / _beginthreadex). The executor runs one thread: they
+    // Threads the guest created (CreateThread / _beginthreadex / NtCreateThreadEx). The executor runs one thread: they
     // are recorded, get a handle and an id, and never run (waiting on them stops the run).
     struct Thread {
         uint64_t start = 0, param = 0, handle = 0;

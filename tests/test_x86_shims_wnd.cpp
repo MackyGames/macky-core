@@ -435,10 +435,13 @@ void TestDestroy() {
     Run r(g);
     CHECK(r.Res(ok) == 1 && r.Res(is1) == 0 && r.Res(is2) == 0);
     CHECK(r.Res(again) == 0 && r.Res(again_err) == 1400u);
-    // Hidden first, then WM_DESTROY parent -> child, WM_NCDESTROY child -> parent.
-    r.ExpectMsgs({WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_DESTROY, WM_DESTROY, WM_NCDESTROY, WM_NCDESTROY}, "DestroyWindow");
+    // Hidden first, then it loses the activation and the focus (a visible top-level window is the active one,
+    // as after CreateWindowEx(WS_VISIBLE) in Windows), then WM_DESTROY parent -> child, WM_NCDESTROY child -> parent.
+    r.ExpectMsgs({WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_NCACTIVATE, WM_ACTIVATE, WM_KILLFOCUS, WM_DESTROY,
+                  WM_DESTROY, WM_NCDESTROY, WM_NCDESTROY}, "DestroyWindow");
     CHECK(r.Log(0).hwnd == kH1 && (r.Log(1).flags & 0x80u)); // SWP_HIDEWINDOW
-    CHECK(r.Log(2).hwnd == kH1 && r.Log(3).hwnd == kH2 && r.Log(4).hwnd == kH2 && r.Log(5).hwnd == kH1);
+    CHECK(r.Log(2).wp == 0 && r.Log(3).wp == 0);             // WM_NCACTIVATE(FALSE), WA_INACTIVE
+    CHECK(r.Log(5).hwnd == kH1 && r.Log(6).hwnd == kH2 && r.Log(7).hwnd == kH2 && r.Log(8).hwnd == kH1);
 }
 
 void TestCloseThroughDefWindowProc() {
@@ -450,7 +453,8 @@ void TestCloseThroughDefWindowProc() {
     const uint32_t gone = g.Call("IsWindow", {kH1});
     Run r(g);
     CHECK(r.Res(r0) == 0 && r.Res(gone) == 0);
-    r.ExpectMsgs({WM_CLOSE, WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_DESTROY, WM_NCDESTROY}, "WM_CLOSE -> DefWindowProc");
+    r.ExpectMsgs({WM_CLOSE, WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED, WM_NCACTIVATE, WM_ACTIVATE, WM_KILLFOCUS, WM_DESTROY,
+                  WM_NCDESTROY}, "WM_CLOSE -> DefWindowProc");
 }
 
 // A window procedure that does not forward WM_CLOSE (the game's own exit dialog) keeps the window.

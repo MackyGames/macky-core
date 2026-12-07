@@ -721,39 +721,74 @@ int main() {
         }
     }
 
-    // ---- 17) DXGI adapter memory: reported as an integrated GPU, dedicated + shared = the
-    // working set (never the RAM twice), no exact power of two past 4 GiB.
+    // ---- 17) DXGI adapter memory, PROVISIONAL (aomretold-mac/docs/vram-analisis.md §6):
+    // dedicated = clamp(RAM - 8 GiB, 2 GiB, min(16 GiB, WS - 2 GiB)), shared = WS - dedicated,
+    // never the RAM twice, no exact multiple of 4 GiB. LOCAL budget = clamp(RAM - 3 GiB - cpu,
+    // max(dedicated, usage + 256 MiB), WS), NON_LOCAL empty.
     {
         using macky::dxgi::AdapterMemory;
+        using macky::dxgi::LocalVideoMemoryBudget;
         using macky::dxgi::SplitAdapterMemory;
         constexpr uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
-        struct Case { uint64_t ram, ws; };
-        // recommendedMaxWorkingSetSize of real Macs: 2/3 of the RAM up to 32 GB, 3/4 above.
-        for (const Case c : {Case{8 * GiB, 5461 * MiB}, Case{16 * GiB, 10923 * MiB}, Case{24 * GiB, 16384 * MiB},
-                             Case{64 * GiB, 48 * GiB}, Case{128 * GiB, 96 * GiB}}) {
+        struct Case { uint64_t ram, ws, dedicated_gib; };
+        // recommendedMaxWorkingSetSize of real Macs: 24 GB measured on the M4 Pro (19.07 GiB,
+        // vram-analisis.md §6), 16 GB measured 10.7-11.8; the rest ~2/3 of the RAM up to 32 GB, 3/4 above.
+        for (const Case c : {Case{8 * GiB, 5461 * MiB, 2}, Case{16 * GiB, 10923 * MiB, 8}, Case{24 * GiB, 19528 * MiB, 16},
+                             Case{32 * GiB, 21845 * MiB, 16}, Case{64 * GiB, 48 * GiB, 16}, Case{128 * GiB, 96 * GiB, 16}}) {
             const AdapterMemory m = SplitAdapterMemory(c.ws, c.ram);
             assert(m.dedicated_system == 0);
-            assert(m.dedicated_video >= 512 * MiB && m.shared_system > 0);
-            assert(m.dedicated_video + m.shared_system <= c.ws);
+            assert(m.dedicated_video <= c.dedicated_gib * GiB && m.dedicated_video + 32 * MiB >= c.dedicated_gib * GiB);
+            assert(m.shared_system > 0 && m.dedicated_video + m.shared_system <= c.ws);
             assert(m.dedicated_video + m.shared_system + 64 * MiB >= c.ws);
-            assert(m.dedicated_video <= c.ram / 2);
             assert((m.dedicated_video & 0xFFFFFFFFull) != 0 && (m.shared_system & 0xFFFFFFFFull) != 0);
-            std::printf("[test_gpu_metal4] dxgi memory: RAM %3llu GiB, working set %6.2f GiB -> dedicated %6.2f GiB, shared %6.2f GiB\n",
+            // Budget with ~5 GiB of CPU side (§6 table) and nothing allocated yet: at least the
+            // dedicated part, at most the working set.
+            const uint64_t budget = LocalVideoMemoryBudget(c.ram, c.ws, m.dedicated_video, 0, 5 * GiB);
+            assert(budget >= m.dedicated_video && budget >= 256 * MiB && budget <= c.ws);
+            std::printf("[test_gpu_metal4] dxgi memory: RAM %3llu GiB, WS %6.2f GiB -> dedicated %6.2f GiB, shared %6.2f GiB, "
+                        "budget %6.2f GiB\n",
                         static_cast<unsigned long long>(c.ram / GiB), double(c.ws) / GiB, double(m.dedicated_video) / GiB,
-                        double(m.shared_system) / GiB);
+                        double(m.shared_system) / GiB, double(budget) / GiB);
         }
+        const AdapterMemory m8 = SplitAdapterMemory(5461 * MiB, 8 * GiB);
+        assert(m8.dedicated_video == 2 * GiB && m8.shared_system == 5461 * MiB - 2 * GiB);
         const AdapterMemory m16 = SplitAdapterMemory(10923 * MiB, 16 * GiB);
         assert(m16.dedicated_video == 8 * GiB - 32 * MiB && m16.shared_system == 10923 * MiB - 8 * GiB);
-        const AdapterMemory tiny = SplitAdapterMemory(1 * GiB, 4 * GiB);   // half the RAM passes the working set: all of it dedicated
-        assert(tiny.dedicated_video == 1 * GiB && tiny.shared_system == 0);
+        const AdapterMemory m24ws16 = SplitAdapterMemory(16 * GiB, 24 * GiB);   // WS - 2 GiB caps it
+        assert(m24ws16.dedicated_video == 14 * GiB && m24ws16.shared_system == 2 * GiB);
+        const AdapterMemory tiny = SplitAdapterMemory(2 * GiB, 4 * GiB);   // no shipping Mac: halves
+        assert(tiny.dedicated_video == 1 * GiB && tiny.shared_system == 1 * GiB);
         const AdapterMemory none = SplitAdapterMemory(0, 16 * GiB);
         assert(none.dedicated_video == 0 && none.shared_system == 0);
-        // The adapter of this Mac follows the same split.
+        // Budget: RAM - 3 GiB - cpu inside [max(dedicated, usage + 256 MiB), WS]; the floor wins.
+        assert(LocalVideoMemoryBudget(24 * GiB, 19528 * MiB, 16 * GiB, 2 * GiB, 7 * GiB) == 16 * GiB);      // 24-3-5 = 16
+        assert(LocalVideoMemoryBudget(64 * GiB, 48 * GiB, 16 * GiB, 1 * GiB, 6 * GiB) == 48 * GiB);         // WS cap
+        assert(LocalVideoMemoryBudget(16 * GiB, 10923 * MiB, 8 * GiB, 10 * GiB, 14 * GiB) == 10 * GiB + 256 * MiB);
+        assert(LocalVideoMemoryBudget(16 * GiB, 10923 * MiB, 8 * GiB, 11 * GiB, 11 * GiB) == 11 * GiB + 256 * MiB);  // above WS
+        // The adapter of this Mac follows the same formulas.
         macky::dxgi::DxgiAdapter adapter(*dev);
         macky::dxgi::DXGI_ADAPTER_DESC1 ad{};
         assert(adapter.GetDesc1(&ad) == macky::dxgi::S_OK);
-        assert(ad.DedicatedSystemMemory == 0 && ad.DedicatedVideoMemory > 0 && ad.SharedSystemMemory > 0);
-        assert(ad.DedicatedVideoMemory + ad.SharedSystemMemory <= dev->RecommendedWorkingSet());
+        const uint64_t ws = dev->RecommendedWorkingSet();
+        const AdapterMemory here = SplitAdapterMemory(ws, macky::dxgi::PhysicalMemory());
+        assert(ad.DedicatedSystemMemory == 0 && ad.DedicatedVideoMemory == here.dedicated_video &&
+               ad.SharedSystemMemory == here.shared_system);
+        assert(ad.DedicatedVideoMemory + ad.SharedSystemMemory <= ws);
+        macky::dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonlocal{};
+        assert(adapter.QueryVideoMemoryInfo(0, macky::dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local) == macky::dxgi::S_OK);
+        assert(local.CurrentUsage > 0);
+        assert(local.Budget >= local.CurrentUsage + 256 * MiB && local.Budget >= ad.DedicatedVideoMemory);
+        assert(local.Budget <= ws || local.Budget == local.CurrentUsage + 256 * MiB);
+        assert(local.AvailableForReservation == local.Budget);
+        nonlocal.Budget = 1;
+        assert(adapter.QueryVideoMemoryInfo(0, macky::dxgi::DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal) == macky::dxgi::S_OK);
+        assert(nonlocal.Budget == 0 && nonlocal.CurrentUsage == 0 && nonlocal.AvailableForReservation == 0 &&
+               nonlocal.CurrentReservation == 0);
+        std::printf("[test_gpu_metal4] dxgi memory here: RAM %.2f GiB, WS %.2f GiB -> dedicated %.2f GiB, shared %.2f GiB, "
+                    "LOCAL budget %.2f GiB, usage %.0f MiB, phys_footprint %.0f MiB\n",
+                    double(macky::dxgi::PhysicalMemory()) / GiB, double(ws) / GiB, double(ad.DedicatedVideoMemory) / GiB,
+                    double(ad.SharedSystemMemory) / GiB, double(local.Budget) / GiB, double(local.CurrentUsage) / MiB,
+                    double(macky::dxgi::ProcessPhysFootprint()) / MiB);
     }
 
     std::printf("[test_gpu_metal4] OK (timeline %llu)\n", static_cast<unsigned long long>(dev->CompletedValue()));

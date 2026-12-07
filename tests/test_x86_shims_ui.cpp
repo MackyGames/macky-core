@@ -7,6 +7,7 @@
 #include "macky/win32_system.hpp"
 #include "macky/win32_ui_system.hpp"
 #include "macky/win32_vfs.hpp"
+#include "macky/win32_window.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "x86_recomp/x86_shims_ui_system.hpp"
 
@@ -386,8 +387,7 @@ void TestFoldersAndMalloc() {
 
 void TestClipboardCopyFromGame() {
     macky::ResetUiSystemStateForTests();
-    auto board = macky::MakePrivateClipboard();
-    macky::SetHostClipboard(board);
+    macky::win32wnd::UsePrivateHostPasteboard(true); // never the user's clipboard
     Harness h;
     const int empty_closed = h.Call("EmptyClipboard");
     const int empty_err = h.Call("GetLastError");
@@ -404,7 +404,7 @@ void TestClipboardCopyFromGame() {
     const uint32_t ansi = h.AllocStr("Hola\r\nmundo \xF1 \x80");
     const uint32_t wide = h.AllocWide(u"Hola\r\nmundo \u00F1 \u20AC");
     h.SetArg(0, 0); h.SetArg(1, 1); h.SetArg(2, ansi); h.SetArg(3, 13); h.SetArg(4, wide); h.SetArg(5, 49161); // custom format id
-    const int64_t before = board->ChangeCount();
+    const int64_t before = macky::win32wnd::HostPasteboardChangeCount();
     h.Run();
     assert(h.Result(empty_closed) == 0u && h.Result(empty_err) == 1418u);
     assert(h.Result(close_closed) == 0u);
@@ -412,19 +412,18 @@ void TestClipboardCopyFromGame() {
     assert(h.Result(set_a) == ansi && h.Result(set_w) == wide);
     assert(h.Result(avail_text) == 1u && h.Result(avail_other) == 0u);
     assert(h.Result(close) == 1u);
-    std::string got;
-    assert(board->GetText(got));
-    assert(got == "Hola\nmundo \xC3\xB1 \xE2\x82\xAC"); // LF on the Mac side, UTF-8
-    assert(board->ChangeCount() > before);
-    macky::SetHostClipboard(nullptr);
+    std::u16string got;
+    assert(macky::win32wnd::HostPasteboardGetText(&got));
+    assert(macky::win32wnd::Utf16ToUtf8(got) == "Hola\nmundo \xC3\xB1 \xE2\x82\xAC"); // LF on the Mac side
+    assert(macky::win32wnd::HostPasteboardChangeCount() > before);
+    macky::win32wnd::UsePrivateHostPasteboard(false);
     std::cout << "[test_x86_shims_ui] clipboard: the game copies text (CF_TEXT + CF_UNICODETEXT) OK.\n";
 }
 
 void TestClipboardPasteIntoGame() {
     macky::ResetUiSystemStateForTests();
-    auto board = macky::MakePrivateClipboard();
-    macky::SetHostClipboard(board);
-    board->SetText("Pega \xC3\xA9 \xE2\x82\xAC\nlinea");
+    macky::win32wnd::UsePrivateHostPasteboard(true); // never the user's clipboard
+    macky::win32wnd::HostPasteboardSetText(macky::win32wnd::Utf8ToUtf16("Pega \xC3\xA9 \xE2\x82\xAC\nlinea"));
     Harness h;
     const int avail_a = h.Call("IsClipboardFormatAvailable", {0});
     const int avail_w = h.Call("IsClipboardFormatAvailable", {1});
@@ -441,7 +440,12 @@ void TestClipboardPasteIntoGame() {
     const int chain = h.Call("ChangeClipboardChain", {5, 4});
     const int chain_missing = h.Call("ChangeClipboardChain", {6, 4});
     h.Load();
-    h.SetArg(0, 1); h.SetArg(1, 13); h.SetArg(2, 2); h.SetArg(3, 0); h.SetArg(4, 0x1111); h.SetArg(5, 0x2222); h.SetArg(6, 0x3333);
+    // The first viewer is a real window (WM_DRAWCLIPBOARD is posted to its thread's queue).
+    constexpr uint32_t kViewerTid = 0x77u;
+    macky::win32wnd::Window vw;
+    vw.owner_tid = kViewerTid;
+    const uint32_t viewer_hwnd = static_cast<uint32_t>(h.exec.Windows().CreateWindow(vw));
+    h.SetArg(0, 1); h.SetArg(1, 13); h.SetArg(2, 2); h.SetArg(3, 0); h.SetArg(4, viewer_hwnd); h.SetArg(5, 0x2222); h.SetArg(6, 0x3333);
     h.Run();
     assert(h.Result(avail_a) == 1u && h.Result(avail_w) == 1u && h.Result(avail_bmp) == 0u);
     assert(h.Result(get_closed) == 0u && h.Result(get_closed_err) == 1418u);
@@ -451,23 +455,20 @@ void TestClipboardPasteIntoGame() {
     assert(h.RdWide(hw) == u"Pega \u00E9 \u20AC\r\nlinea");     // CRLF for Windows
     assert(h.RdStr(ha) == "Pega \xE9 \x80\r\nlinea");           // cp1252
     assert(h.Result(close) == 1u);
-    assert(h.Result(viewer1) == 0u && h.Result(viewer2) == 0x1111u); // returns the next viewer in the chain
+    assert(h.Result(viewer1) == 0u && h.Result(viewer2) == viewer_hwnd); // returns the next viewer in the chain
     assert(h.Result(chain) == 1u && h.Result(chain_missing) == 0u);
-    // SetClipboardViewer posted WM_DRAWCLIPBOARD (Windows does too, on registration).
-    std::vector<macky::X86HybridExecutor::HostWindowEvent> ev;
-    h.exec.DrainHostWindowEvents(ev);
-    bool saw = false;
-    for (const auto& e : ev) saw = saw || e.message == 0x0308u;
-    assert(saw);
-    macky::SetHostClipboard(nullptr);
+    // SetClipboardViewer posted WM_DRAWCLIPBOARD to the new viewer (Windows does too, on registration).
+    macky::win32wnd::Message m;
+    assert(h.exec.Windows().NextMessage(kViewerTid, 0, 0, 0, true, 0, nullptr, m));
+    assert(m.hwnd == viewer_hwnd && m.message == macky::win32wnd::WM_DRAWCLIPBOARD);
+    macky::win32wnd::UsePrivateHostPasteboard(false);
     std::cout << "[test_x86_shims_ui] clipboard: the game pastes text (conversion, formats, viewer chain) OK.\n";
 }
 
 void TestClipboardHandleFromPasteboard() {
     macky::ResetUiSystemStateForTests();
-    auto board = macky::MakePrivateClipboard();
-    macky::SetHostClipboard(board);
-    board->SetText("uno");
+    macky::win32wnd::UsePrivateHostPasteboard(true); // never the user's clipboard
+    macky::win32wnd::HostPasteboardSetText(u"uno");
     Harness h;
     h.Call("OpenClipboard", {0});
     const int first = h.Call("GetClipboardData", {1});
@@ -476,7 +477,7 @@ void TestClipboardHandleFromPasteboard() {
     h.SetArg(0, 0); h.SetArg(1, 13);
     h.Run();
     assert(h.RdWide(h.Result(first)) == u"uno");
-    macky::SetHostClipboard(nullptr);
+    macky::win32wnd::UsePrivateHostPasteboard(false);
     std::cout << "[test_x86_shims_ui] clipboard: handles built from the pasteboard OK.\n";
 }
 

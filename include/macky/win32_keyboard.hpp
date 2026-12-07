@@ -70,6 +70,9 @@ std::string LocaleInfoString(uint32_t lctype);
 uint8_t UsLayoutChar(uint8_t vk, bool shift);
 // MapVirtualKey(code, type): 0 VK->scancode, 1 scancode->VK, 2 VK->char, 3 scancode->VK (L/R).
 uint32_t MapVirtualKeyUs(uint32_t code, uint32_t type);
+// GetKeyNameText on the US layout: name of a key by its DirectInput code (scancode | 0x80 when
+// extended, the same as lParam bits 16-24). "" for codes without a name.
+const char* KeyNameUs(uint32_t dik);
 // VkKeyScan: LOBYTE vk, HIBYTE shift state (1 shift, 2 ctrl, 4 alt); 0xFFFF when unmapped.
 uint16_t VkKeyScanUs(uint8_t ch);
 // ToAscii for the guest layout: bytes produced (0 or 1) using `down` (GetKeyboardState layout).

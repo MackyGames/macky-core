@@ -138,6 +138,78 @@ uint32_t FullMipCount(uint64_t w, uint32_t h, uint32_t d) {
     return n;
 }
 
+uint64_t AlignUp64(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
+
+void LogCopyOnce(const char* what) {   // copy paths (the query paths have their own LogOnce below)
+    static std::set<std::string> seen;
+    if (seen.insert(what).second) Log(what);
+}
+
+// Shape of a D3D12 resource for subresource math (MipLevels 0 = full chain; 1D has height 1).
+struct ResourceShape {
+    uint32_t mips = 1, array = 1, planes = 1;
+    uint64_t width = 0;
+    uint32_t height = 1, depth = 1;
+};
+
+bool ShapeOf(const D3D12_RESOURCE_DESC& d, ResourceShape* out) {
+    ResourceShape s;
+    if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        s.width = d.Width;
+        *out = s;
+        return d.Width != 0;
+    }
+    if (d.Dimension < D3D12_RESOURCE_DIMENSION_TEXTURE1D || d.Dimension > D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+        d.Width == 0 || d.Width > 0xFFFFFFFFu)
+        return false;
+    s.width = d.Width;
+    s.height = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ? 1u : std::max(1u, d.Height);
+    const bool is3d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    s.depth = is3d ? std::max<uint32_t>(1u, d.DepthOrArraySize) : 1u;
+    s.array = is3d ? 1u : std::max<uint32_t>(1u, d.DepthOrArraySize);
+    s.mips = d.MipLevels ? d.MipLevels : FullMipCount(s.width, s.height, s.depth);
+    s.planes = dxgi::DxgiPlaneCount(d.Format);
+    *out = s;
+    return true;
+}
+
+struct SubresourceInfo {
+    uint32_t mip = 0, slice = 0, plane = 0;
+    uint32_t w = 1, h = 1, d = 1;   // extent of the mip in texels
+};
+
+bool DecodeSubresource(const D3D12_RESOURCE_DESC& desc, uint32_t sub, SubresourceInfo* out) {
+    ResourceShape s;
+    if (!ShapeOf(desc, &s) || desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    const uint64_t per_plane = uint64_t(s.mips) * s.array;
+    if (sub >= per_plane * s.planes) return false;
+    SubresourceInfo i;
+    i.plane = static_cast<uint32_t>(sub / per_plane);
+    i.mip = static_cast<uint32_t>(sub % s.mips);
+    i.slice = static_cast<uint32_t>((sub / s.mips) % s.array);
+    i.w = static_cast<uint32_t>(std::max<uint64_t>(1, s.width >> i.mip));
+    i.h = std::max(1u, s.height >> i.mip);
+    i.d = std::max(1u, s.depth >> i.mip);
+    *out = i;
+    return true;
+}
+
+// Depth formats the device stores wider than D3D12 lays them out in buffers.
+enum class DepthWidening : uint8_t { kNone, kD24, kD16 };
+
+DepthWidening WideningOf(const D3D12Resource& r, uint32_t plane) {
+    if (plane != 0) return DepthWidening::kNone;
+    switch (r.GetDesc().Format) {
+        case dxgi::DXGI_FORMAT_R24G8_TYPELESS:
+        case dxgi::DXGI_FORMAT_D24_UNORM_S8_UINT: return DepthWidening::kD24;
+        case dxgi::DXGI_FORMAT_R16_TYPELESS:
+        case dxgi::DXGI_FORMAT_D16_UNORM:
+            return r.Texture() && r.Texture()->desc.format == GpuFormat::D32Float ? DepthWidening::kD16
+                                                                                    : DepthWidening::kNone;
+        default: return DepthWidening::kNone;
+    }
+}
+
 constexpr uint32_t kRootConstBytes = kMaxRoot32BitConstants * 4u;
 
 // Buffer indices of the converter's runtime (metal_irconverter_runtime.h: kIRDescriptorHeapBindPoint
@@ -205,6 +277,67 @@ void D3D12DropCounter::Summary(bool final) {
 // ================================================================================================
 // D3D12Resource
 // ================================================================================================
+
+uint32_t D3D12SubresourceCount(const D3D12_RESOURCE_DESC& desc) {
+    ResourceShape s;
+    if (!ShapeOf(desc, &s)) return 0;
+    return s.mips * s.array * s.planes;
+}
+
+bool D3D12GetCopyableFootprints(const D3D12_RESOURCE_DESC& desc, uint32_t first, uint32_t count, uint64_t base_offset,
+                                D3D12_PLACED_SUBRESOURCE_FOOTPRINT* layouts, uint32_t* num_rows, uint64_t* row_sizes,
+                                uint64_t* total_bytes) {
+    if (layouts) std::memset(layouts, 0xFF, sizeof(*layouts) * count);
+    if (num_rows) std::memset(num_rows, 0xFF, sizeof(*num_rows) * count);
+    if (row_sizes) std::memset(row_sizes, 0xFF, sizeof(*row_sizes) * count);
+    if (total_bytes) *total_bytes = ~0ull;
+    ResourceShape shape;
+    if (!ShapeOf(desc, &shape)) return false;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (first != 0 || count > 1) return false;
+        if (count == 1) {
+            if (layouts) {
+                layouts[0].Offset = base_offset;
+                layouts[0].Footprint = {dxgi::DXGI_FORMAT_UNKNOWN, static_cast<uint32_t>(desc.Width), 1, 1,
+                                        static_cast<uint32_t>(AlignUp64(desc.Width, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT))};
+            }
+            if (num_rows) num_rows[0] = 1;
+            if (row_sizes) row_sizes[0] = desc.Width;
+        }
+        if (total_bytes) *total_bytes = count ? desc.Width : 0;
+        return true;
+    }
+    const uint32_t subs = shape.mips * shape.array * shape.planes;
+    if (first >= subs || count > subs - first) return false;
+    for (uint32_t p = 0; p < shape.planes; ++p)
+        if (!dxgi::DxgiPlane(desc.Format, p).bytes) return false;
+    uint64_t offset = 0, total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        SubresourceInfo si;
+        DecodeSubresource(desc, first + i, &si);
+        const dxgi::DxgiPlaneLayout pl = dxgi::DxgiPlane(desc.Format, si.plane);
+        const uint32_t w = static_cast<uint32_t>(AlignUp64(si.w, pl.block));
+        const uint32_t h = static_cast<uint32_t>(AlignUp64(si.h, pl.block));
+        const uint32_t rows = h / pl.block;
+        const uint64_t row_size = uint64_t(w / pl.block) * pl.bytes;
+        // 512-byte pitch for depth-stencil formats: observed on NV and WARP (vkd3d-proton,
+        // libs/vkd3d/device.c:8434-8437, test_get_copyable_footprints_planar).
+        const uint64_t pitch = AlignUp64(row_size, uint64_t(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) * shape.planes);
+        if (layouts) {
+            layouts[i].Offset = base_offset + offset;
+            layouts[i].Footprint = {pl.format, w, h, si.d, static_cast<uint32_t>(pitch)};
+        }
+        if (num_rows) num_rows[i] = rows;
+        if (row_sizes) row_sizes[i] = row_size;
+        const uint64_t size = (si.d - 1) * pitch * rows + (rows - 1) * pitch + row_size;
+        total = offset + size;
+        offset = AlignUp64(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    }
+    if (total_bytes) *total_bytes = total;
+    return true;
+}
+
+D3D12Heap::~D3D12Heap() { device_.Destroy(heap_); }   // deferred past the next Submit
 
 D3D12Resource::D3D12Resource(GpuDevice& device, const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE heap)
     : device_(device), desc_(desc), heap_(heap) {}
@@ -447,6 +580,7 @@ void D3D12GraphicsCommandList::ResetState() {
     compute_ = RootBindings{};
     heaps_[0] = heaps_[1] = nullptr;
     heaps_dirty_ = false;
+    compute_heaps_dirty_ = true;
     converter_model_bound_ = false;
     barrier_batches_ = folded_barriers_ = render_passes_ = skipped_draws_ = argument_uploads_ = 0;
 }
@@ -800,6 +934,7 @@ void D3D12GraphicsCommandList::SetDescriptorHeaps(uint32_t count, D3D12Descripto
     heaps_[0] = next[0];
     heaps_[1] = next[1];
     heaps_dirty_ = true;
+    compute_heaps_dirty_ = true;
 }
 
 void D3D12GraphicsCommandList::SetRootSignature(RootBindings& b, const D3D12RootSignature* sig) {
@@ -934,7 +1069,7 @@ void D3D12GraphicsCommandList::IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW* v
     ib_ = view ? *view : D3D12_INDEX_BUFFER_VIEW{};
 }
 
-bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
+bool D3D12GraphicsCommandList::PrepareDraw() {
     auto skip = [&](const char* why) { return Drop(why); };
     if (!pso_) return skip("no pipeline state");
     if (pso_->IsCompute()) return skip("compute pipeline state bound at a draw");
@@ -946,7 +1081,6 @@ bool D3D12GraphicsCommandList::PrepareDraw(uint32_t start_instance) {
     // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
     // the hardware rasterizes nothing.
     if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
-    if (start_instance != 0) return skip("StartInstanceLocation != 0 (not in gpu::GpuCommandList yet)");
     GpuPrimitive prim;
     if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
     GpuPipeline* p = pso_->Pipeline(prim);
@@ -1009,7 +1143,7 @@ void D3D12GraphicsCommandList::BindConverterArguments() {
 }
 
 void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start,
-                                              int32_t base_vertex, bool index32) {
+                                              int32_t base_vertex, bool index32, uint32_t start_instance) {
     // IRRuntimeDrawParams at kIRArgumentBufferDrawArgumentsBindPoint (4) and the index type at
     // kIRArgumentBufferUniformsBindPoint (5), what IRRuntimeDrawPrimitives / DrawIndexedPrimitives
     // set before each draw (metal_irconverter_runtime.h). Shaders reading SV_VertexID /
@@ -1019,7 +1153,14 @@ void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint
     dp[0] = count;
     dp[1] = instances;
     dp[2] = start;
-    if (indexed) std::memcpy(&dp[3], &base_vertex, 4);   // drawIndexed.baseVertexLocation; start instance 0
+    // IRRuntimeDrawArgument {count, instances, start vertex, start instance} or
+    // IRRuntimeDrawIndexedArgument {count, instances, start index, base vertex, start instance}.
+    if (indexed) {
+        std::memcpy(&dp[3], &base_vertex, 4);
+        dp[4] = start_instance;
+    } else {
+        dp[3] = start_instance;
+    }
     std::memcpy(a.cpu, dp, sizeof(dp));
     const uint16_t index_type = indexed ? (index32 ? 2 : 1) : 0;   // IRMetalIndexToIRIndex; kIRNonIndexedDraw
     std::memcpy(static_cast<uint8_t*>(a.cpu) + 32, &index_type, 2);
@@ -1030,9 +1171,10 @@ void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint
 void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex,
                                              uint32_t start_instance) {
     if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
-    if (!PrepareDraw(start_instance)) return;
-    if (pso_->FromMetallib()) BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false);
-    list_->Draw(start_vertex, vertex_count, instance_count);
+    if (!PrepareDraw()) return;
+    if (pso_->FromMetallib())
+        BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
+    list_->Draw(start_vertex, vertex_count, instance_count, start_instance);
 }
 
 void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32_t instance_count,
@@ -1048,23 +1190,123 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
         Drop("DrawIndexedInstanced: index format must be R16_UINT or R32_UINT");
         return;
     }
-    if (!PrepareDraw(start_instance)) return;
-    if (pso_->FromMetallib()) BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32);
+    if (!PrepareDraw()) return;
+    if (pso_->FromMetallib())
+        BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
     const uint64_t addr = ib_.BufferLocation + uint64_t(start_index) * (index32 ? 4u : 2u);
-    list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count);
+    list_->DrawIndexed(addr, index32, index_count, base_vertex, instance_count, start_instance);
+}
+
+bool D3D12GraphicsCommandList::PrepareDispatch() {
+    if (!pso_) return Drop("Dispatch without a pipeline state");
+    if (!pso_->IsCompute()) return Drop("Dispatch with a graphics pipeline state bound");
+    if (!pso_->Usable()) return Drop(pso_->UnusableReason());
+    GpuComputePipeline* p = pso_->ComputePipeline();
+    if (!p) return Drop("compute pipeline state without a gpu pipeline");
+    const bool converted = pso_->FromMetallib();
+    if (converted && !compute_.sig) return Drop(kDropNoComputeRootSignature);
+    if (converted && pso_->RootLayoutHash() && pso_->RootLayoutHash() != compute_.sig->LayoutHash())
+        return Drop(kDropComputeRootSignatureMismatch);
+    // Pending barriers first (UAV and transitions batch into encoder barriers, FlushBarriers); a
+    // dispatch is never inside a render pass: the compute encoder opens behind a queue barrier.
+    FlushBarriers();
+    EndPass();
+    list_->SetComputePipeline(p);
+    if (converted) BindComputeArguments();
+    return true;
+}
+
+void D3D12GraphicsCommandList::BindComputeArguments() {
+    // Same model as BindConverterArguments, on the compute stage's own table: the heaps at
+    // kIRDescriptorHeapBindPoint / kIRSamplerHeapBindPoint, the top-level argument buffer at
+    // kIRArgumentBufferBindPoint (MSC binds these three for compute too, manual 4.0 p. 8).
+    if (compute_heaps_dirty_) {
+        for (uint32_t i = 0; i < 2; ++i)
+            if (heaps_[i])
+                list_->SetBuffer(kStageCompute, kMscHeapBindPoint[i], heaps_[i]->GetGPUDescriptorHandleForHeapStart().ptr);
+        compute_heaps_dirty_ = false;
+    }
+    if (compute_.dirty) {
+        // A fresh copy per change: dispatches already recorded keep theirs (D3D12 versioning).
+        const uint32_t bytes = std::max<uint32_t>(8u, compute_.sig->Layout().size);
+        GpuAllocation a = list_->Ring().Allocate(bytes, 16);
+        std::memcpy(a.cpu, compute_.args, bytes);
+        list_->SetBuffer(kStageCompute, kMscArgumentBufferBindPoint, a.gpu_address);
+        compute_.dirty = false;
+        ++argument_uploads_;
+    }
 }
 
 void D3D12GraphicsCommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!Recording("Dispatch") || !x || !y || !z) return;
-    if (!pso_) {
-        Drop("Dispatch without a pipeline state");
+    if (!PrepareDispatch()) return;
+    list_->Dispatch(x, y, z);
+}
+
+void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig, uint32_t max_count,
+                                               D3D12Resource* args, uint64_t args_offset, D3D12Resource* count,
+                                               uint64_t count_offset) {
+    if (!Recording("ExecuteIndirect") || max_count == 0) return;
+    const uint32_t bytes = D3D12IndirectSignature::ArgumentBytes(sig.kind);
+    const GpuBuffer* ab = args ? args->Buffer() : nullptr;
+    if (!ab || (args_offset & 3) || sig.stride < sig.arg_offset + bytes || (sig.stride & 3) || (sig.arg_offset & 3) ||
+        args_offset + uint64_t(max_count - 1) * sig.stride + sig.arg_offset + bytes > ab->size) {
+        Log("ExecuteIndirect: argument buffer missing, misaligned or too small: ignored");
         return;
     }
-    if (!pso_->IsCompute()) {
-        Drop("Dispatch with a graphics pipeline state bound");
+    const GpuBuffer* cb = count ? count->Buffer() : nullptr;
+    if (count && (!cb || (count_offset & 3) || count_offset + 4 > cb->size)) {
+        Log("ExecuteIndirect: count buffer missing, misaligned or too small: ignored");
         return;
     }
-    Drop(pso_->Usable() ? std::string(kDropComputeNotImplemented) : pso_->UnusableReason());
+    if (sig.other_arguments) {
+        Drop(kDropIndirectRootChanges);
+        return;
+    }
+    const bool dispatch = sig.kind == D3D12IndirectSignature::kDispatch;
+    const bool indexed = sig.kind == D3D12IndirectSignature::kDrawIndexed;
+    const bool index32 = ib_.Format == dxgi::DXGI_FORMAT_R32_UINT;
+    if (indexed && (!ib_.BufferLocation || (!index32 && ib_.Format != dxgi::DXGI_FORMAT_R16_UINT))) {
+        Drop("ExecuteIndirect DrawIndexed without an R16_UINT / R32_UINT index buffer");
+        return;
+    }
+    // Records the GPU reads: the app's buffer, or with a count buffer a compacted copy whose
+    // records past the count are zero (a zero draw / dispatch does nothing), made on the GPU at
+    // this point of the list so it sees whatever earlier work wrote (after the app's barrier to
+    // INDIRECT_ARGUMENT, flushed here).
+    uint64_t base = ab->gpu_address + args_offset + sig.arg_offset;
+    uint64_t step = sig.stride;
+    if (cb) {
+        FlushBarriers();
+        EndPass();
+        GpuAllocation scratch = list_->Ring().Allocate(size_t(bytes) * max_count, 16);
+        list_->CompactIndirectArguments(scratch.gpu_address, base, sig.stride, bytes, max_count,
+                                        cb->gpu_address + count_offset);
+        base = scratch.gpu_address;
+        step = bytes;
+    }
+    if (dispatch) {
+        if (!PrepareDispatch()) return;
+        for (uint32_t i = 0; i < max_count; ++i) list_->DispatchIndirect(base + i * step);
+        return;
+    }
+    if (!PrepareDraw()) return;
+    const bool converted = pso_->FromMetallib();
+    if (converted) {
+        // The converter's draw parameters (buffer 4) have the D3D12 argument layout
+        // (IRRuntimeDrawArgument / IRRuntimeDrawIndexedArgument): each draw points at its record,
+        // as IRRuntimeDrawIndexedPrimitives does for an indirect draw (metal_irconverter_runtime.h).
+        GpuAllocation a = list_->Ring().Allocate(16, 16);
+        const uint16_t index_type = indexed ? (index32 ? 2 : 1) : 0;
+        std::memcpy(a.cpu, &index_type, 2);
+        list_->SetBuffer(kStageVertex, kMscUniformsBindPoint, a.gpu_address);
+    }
+    for (uint32_t i = 0; i < max_count; ++i) {
+        const uint64_t rec = base + i * step;
+        if (converted) list_->SetBuffer(kStageVertex, kMscDrawArgumentsBindPoint, rec);
+        if (indexed) list_->DrawIndexedIndirect(ib_.BufferLocation, index32, ib_.SizeInBytes, rec);
+        else list_->DrawIndirect(rec);
+    }
 }
 
 void D3D12GraphicsCommandList::CopyBufferRegion(D3D12Resource* dst, uint64_t dst_offset, D3D12Resource* src,
@@ -1083,26 +1325,205 @@ void D3D12GraphicsCommandList::CopyBufferRegion(D3D12Resource* dst, uint64_t dst
 
 void D3D12GraphicsCommandList::CopyBufferToTexture(D3D12Resource* dst, uint32_t subresource, D3D12Resource* src,
                                                    uint64_t src_offset, uint32_t row_pitch) {
-    if (!Recording("CopyBufferToTexture")) return;
-    if (!dst || !dst->Texture() || !src || !src->Buffer() || src_offset >= src->Buffer()->size) {
+    SubresourceInfo si;
+    if (!dst || !DecodeSubresource(dst->GetDesc(), subresource, &si)) {
         Log("CopyBufferToTexture: invalid resources");
         return;
     }
-    const GpuTextureDesc& td = dst->Texture()->desc;
-    const uint32_t mips = std::max(1u, td.mip_levels);
-    const uint32_t level = subresource % mips, slice = subresource / mips;
-    const uint32_t slices = td.type == GpuTextureType::Cube ? 6u : td.type == GpuTextureType::Tex2DArray ? td.depth : 1u;
-    if (slice >= slices) {
-        Log("CopyBufferToTexture: subresource out of range");
+    D3D12_TEXTURE_COPY_LOCATION d, s;
+    d.pResource = dst;
+    d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    d.SubresourceIndex = subresource;
+    s.pResource = src;
+    s.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    const dxgi::DxgiPlaneLayout pl = dxgi::DxgiPlane(dst->GetDesc().Format, si.plane);
+    s.PlacedFootprint.Offset = src_offset;
+    s.PlacedFootprint.Footprint = {pl.format, static_cast<uint32_t>(AlignUp64(si.w, pl.block)),
+                                   static_cast<uint32_t>(AlignUp64(si.h, pl.block)), si.d, row_pitch};
+    CopyTextureRegion(d, 0, 0, 0, s, nullptr);
+}
+
+void D3D12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION& dst, uint32_t dst_x,
+                                                 uint32_t dst_y, uint32_t dst_z, const D3D12_TEXTURE_COPY_LOCATION& src,
+                                                 const D3D12_BOX* src_box) {
+    if (!Recording("CopyTextureRegion")) return;
+    D3D12Resource* d = dst.pResource;
+    D3D12Resource* s = src.pResource;
+    const bool dst_fp = dst.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    const bool src_fp = src.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    if (!d || !s || (dst_fp && src_fp) || (dst_fp ? !d->Buffer() : !d->Texture()) ||
+        (src_fp ? !s->Buffer() : !s->Texture())) {
+        Log("CopyTextureRegion: invalid copy locations");
         return;
     }
-    const uint32_t h = std::max(1u, td.height >> level);
-    const uint32_t rows = IsBlockCompressed(td.format) ? (h + 3) / 4 : h;
+    // The texture side: its subresource, the box inside it and the matching buffer footprint.
+    D3D12Resource* tex = src_fp ? d : s;
+    SubresourceInfo si;
+    if (!DecodeSubresource(tex->GetDesc(), src_fp ? dst.SubresourceIndex : src.SubresourceIndex, &si)) {
+        Log("CopyTextureRegion: subresource out of range");
+        return;
+    }
+    GpuTextureRegion region;
+    region.level = si.mip;
+    region.slice = si.slice;
+    region.stencil = si.plane == 1;
+
     FlushBarriers();
+    if (!dst_fp) MaterializeClears(d->Texture());
+    if (!src_fp) MaterializeClears(s->Texture());
     EndPass();
-    GpuAllocation a;
-    a.gpu_address = src->GetGPUVirtualAddress() + src_offset;
-    list_->UploadTexture(dst->Texture(), level, slice, a, row_pitch, row_pitch * rows);
+
+    if (!src_fp && !dst_fp) {   // texture -> texture
+        SubresourceInfo di;
+        if (!DecodeSubresource(d->GetDesc(), dst.SubresourceIndex, &di)) {
+            Log("CopyTextureRegion: destination subresource out of range");
+            return;
+        }
+        D3D12_BOX box = src_box ? *src_box : D3D12_BOX{0, 0, 0, si.w, si.h, si.d};
+        box.right = std::min(box.right, si.w);
+        box.bottom = std::min(box.bottom, si.h);
+        box.back = std::min(box.back, si.d);
+        if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back || dst_x >= di.w ||
+            dst_y >= di.h || dst_z >= di.d) {
+            Log("CopyTextureRegion: empty or out-of-range box");
+            return;
+        }
+        region.x = box.left;
+        region.y = box.top;
+        region.z = box.front;
+        region.w = std::min(box.right - box.left, di.w - dst_x);
+        region.h = std::min(box.bottom - box.top, di.h - dst_y);
+        region.d = std::min(box.back - box.front, di.d - dst_z);
+        list_->CopyTextureToTexture(s->Texture(), region, d->Texture(), di.mip, di.slice, dst_x, dst_y, dst_z);
+        return;
+    }
+
+    const D3D12_SUBRESOURCE_FOOTPRINT& fp = src_fp ? src.PlacedFootprint.Footprint : dst.PlacedFootprint.Footprint;
+    const dxgi::DxgiPlaneLayout pl = dxgi::DxgiPlane(fp.Format, 0);
+    if (!pl.bytes || fp.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
+        Log("CopyTextureRegion: footprint format or row pitch not usable");
+        return;
+    }
+    const uint64_t pitch = fp.RowPitch;
+    const uint64_t image_pitch = pitch * ((fp.Height + pl.block - 1) / pl.block);
+    // Buffer -> texture: the box selects texels of the footprint and lands at dst_x/y/z.
+    // Texture -> buffer: the box selects texels of the subresource and lands at dst_x/y/z of the footprint.
+    D3D12_BOX box = src_box ? *src_box
+                            : src_fp ? D3D12_BOX{0, 0, 0, fp.Width, fp.Height, fp.Depth}
+                                     : D3D12_BOX{0, 0, 0, si.w, si.h, si.d};
+    uint32_t tex_x, tex_y, tex_z, buf_x, buf_y, buf_z;
+    if (src_fp) {
+        tex_x = dst_x, tex_y = dst_y, tex_z = dst_z;
+        buf_x = box.left, buf_y = box.top, buf_z = box.front;
+    } else {
+        tex_x = box.left, tex_y = box.top, tex_z = box.front;
+        buf_x = dst_x, buf_y = dst_y, buf_z = dst_z;
+    }
+    if (box.left >= box.right || box.top >= box.bottom || box.front >= box.back || tex_x >= si.w || tex_y >= si.h ||
+        tex_z >= si.d || buf_x % pl.block || buf_y % pl.block || tex_x % pl.block || tex_y % pl.block) {
+        Log("CopyTextureRegion: empty, unaligned or out-of-range box");
+        return;
+    }
+    // Block-compressed boxes may reach the 4-aligned footprint size: clamp to the mip edge.
+    region.x = tex_x;
+    region.y = tex_y;
+    region.z = tex_z;
+    region.w = std::min(box.right - box.left, si.w - tex_x);
+    region.h = std::min(box.bottom - box.top, si.h - tex_y);
+    region.d = std::min(box.back - box.front, si.d - tex_z);
+    const uint64_t rows = (region.h + pl.block - 1) / pl.block;
+    const uint64_t row_bytes = uint64_t((region.w + pl.block - 1) / pl.block) * pl.bytes;
+    const uint64_t buf_offset = (src_fp ? src : dst).PlacedFootprint.Offset + buf_z * image_pitch +
+                                (buf_y / pl.block) * pitch + (buf_x / pl.block) * pl.bytes;
+    const uint64_t span = (region.d - 1) * image_pitch + (rows - 1) * pitch + row_bytes;
+    GpuBuffer* b = (src_fp ? s : d)->Buffer();
+    if (buf_offset > b->size || span > b->size - buf_offset) {
+        Log("CopyTextureRegion: footprint outside the buffer");
+        return;
+    }
+    const DepthWidening widen = WideningOf(*tex, si.plane);
+    if (dst_fp) {
+        if (widen != DepthWidening::kNone) {
+            LogCopyOnce("CopyTextureRegion: D24 / D16 depth read back as Depth32Float bits (no conversion)");
+            return;
+        }
+        list_->CopyTextureToBuffer(s->Texture(), region, b->gpu_address + buf_offset, static_cast<uint32_t>(pitch),
+                                   static_cast<uint32_t>(image_pitch));
+        return;
+    }
+    if (widen == DepthWidening::kNone) {
+        list_->CopyBufferToTexture(b->gpu_address + buf_offset, static_cast<uint32_t>(pitch),
+                                   static_cast<uint32_t>(image_pitch), d->Texture(), region);
+        return;
+    }
+    // D24 (low 24 bits of 4 bytes) or D16 (2 bytes) unorm -> float, in ring memory.
+    const auto* in = static_cast<const uint8_t*>(b->cpu);
+    if (!in) {
+        LogCopyOnce("CopyTextureRegion: D24 / D16 depth upload from a GPU-only buffer (needs a conversion pass; skipped)");
+        return;
+    }
+    const uint64_t out_pitch = AlignUp64(uint64_t(region.w) * 4, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    const uint64_t out_image = out_pitch * region.h;
+    GpuAllocation a = list_->Ring().Allocate(static_cast<size_t>(out_image * region.d), 256);
+    for (uint32_t z = 0; z < region.d; ++z)
+        for (uint32_t y = 0; y < region.h; ++y) {
+            const uint8_t* row = in + buf_offset + z * image_pitch + y * pitch;
+            auto* out = reinterpret_cast<float*>(static_cast<uint8_t*>(a.cpu) + z * out_image + y * out_pitch);
+            for (uint32_t x = 0; x < region.w; ++x) {
+                if (widen == DepthWidening::kD24) {
+                    uint32_t v;
+                    std::memcpy(&v, row + x * 4u, 4);
+                    out[x] = float(v & 0xFFFFFFu) / 16777215.0f;
+                } else {
+                    uint16_t v;
+                    std::memcpy(&v, row + x * 2u, 2);
+                    out[x] = float(v) / 65535.0f;
+                }
+            }
+        }
+    list_->CopyBufferToTexture(a.gpu_address, static_cast<uint32_t>(out_pitch), static_cast<uint32_t>(out_image),
+                               d->Texture(), region);
+}
+
+void D3D12GraphicsCommandList::CopyResource(D3D12Resource* dst, D3D12Resource* src) {
+    if (!Recording("CopyResource")) return;
+    if (!dst || !src || dst == src) {
+        Log("CopyResource: invalid resources");
+        return;
+    }
+    if (dst->Buffer() && src->Buffer()) {
+        CopyBufferRegion(dst, 0, src, 0, std::min(dst->Buffer()->size, src->Buffer()->size));
+        return;
+    }
+    GpuTexture* dt = dst->Texture();
+    GpuTexture* st = src->Texture();
+    if (!dt || !st || dt->desc.type != st->desc.type || dt->desc.width != st->desc.width ||
+        dt->desc.height != st->desc.height || dt->desc.depth != st->desc.depth ||
+        dt->desc.mip_levels != st->desc.mip_levels || dt->desc.sample_count != st->desc.sample_count) {
+        Log("CopyResource: resources of different shapes");
+        return;
+    }
+    FlushBarriers();
+    MaterializeClears(st);
+    MaterializeClears(dt);
+    EndPass();
+    if (dt->desc.format == st->desc.format) {
+        list_->CopyTexture(st, dt);
+        return;
+    }
+    // Typeless families (an sRGB / linear pair): one region per subresource through the view.
+    const uint32_t subs = D3D12SubresourceCount(src->GetDesc());
+    for (uint32_t i = 0; i < subs; ++i) {
+        SubresourceInfo si;
+        if (!DecodeSubresource(src->GetDesc(), i, &si)) break;
+        GpuTextureRegion r;
+        r.level = si.mip;
+        r.slice = si.slice;
+        r.w = si.w;
+        r.h = si.h;
+        r.d = si.d;
+        list_->CopyTextureToTexture(st, r, dt, si.mip, si.slice, 0, 0, 0);
+    }
 }
 
 void D3D12GraphicsCommandList::ReadbackTextureForTest(D3D12Resource* texture, void* dst, size_t dst_pitch) {
@@ -1408,10 +1829,77 @@ std::unique_ptr<D3D12GraphicsCommandList> D3D12Device::CreateClosedCommandList(D
     return l;
 }
 
+bool D3D12Device::TextureDescFor(const D3D12_RESOURCE_DESC& desc, GpuTextureDesc* out, const char** why) const {
+    ResourceShape shape;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !ShapeOf(desc, &shape)) {
+        *why = "not a texture description (dimension, width)";
+        return false;
+    }
+    if (desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+        *why = "texture layouts other than UNKNOWN (ROW_MAJOR, swizzles) are not supported";
+        return false;
+    }
+    GpuTextureDesc td;
+    const bool ds = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    td.format = dxgi::ToGpuResourceFormat(desc.Format, ds, &td.srgb_view);
+    if (td.format == GpuFormat::Invalid) {
+        *why = "format without a Metal equivalent";
+        return false;
+    }
+    const bool depth_format = td.format == GpuFormat::D32Float || td.format == GpuFormat::D32Float_S8;
+    if (ds && !depth_format) {
+        *why = "ALLOW_DEPTH_STENCIL on a colour format";
+        return false;
+    }
+    if (depth_format && !ds && !dxgi::IsTypeless(desc.Format)) {
+        *why = "depth format without ALLOW_DEPTH_STENCIL";
+        return false;
+    }
+    td.width = static_cast<uint32_t>(shape.width);
+    td.height = shape.height;   // 1D textures are 2D textures of height 1 (no 1D type in the gpu core)
+    td.mip_levels = shape.mips;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        td.type = GpuTextureType::Tex3D;
+        td.depth = shape.depth;
+    } else {
+        td.type = shape.array > 1 ? GpuTextureType::Tex2DArray : GpuTextureType::Tex2D;
+        td.depth = shape.array;
+    }
+    const uint32_t samples = std::max(1u, desc.SampleDesc.Count);
+    if (samples > 1) {
+        if (td.type != GpuTextureType::Tex2D || td.mip_levels != 1 || samples > 255 ||
+            !gpu_->SupportsSampleCount(samples)) {
+            *why = "MSAA only as one-level, single-slice 2D textures with a sample count the GPU supports";
+            return false;
+        }
+        td.sample_count = static_cast<uint8_t>(samples);
+    }
+    td.usage = 0;
+    if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.usage |= kUsageSampled;
+    if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        td.usage |= kUsageRenderTarget;
+    if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.usage |= kUsageStorage;
+    *out = td;
+    return true;
+}
+
+namespace {
+
+// Initial states Windows accepts for buffers of CPU heaps (E_INVALIDARG otherwise).
+bool CpuHeapStateOk(D3D12_HEAP_TYPE type, uint32_t state) {
+    if (type == D3D12_HEAP_TYPE_UPLOAD) return state == D3D12_RESOURCE_STATE_GENERIC_READ;
+    if (type == D3D12_HEAP_TYPE_READBACK) return state == D3D12_RESOURCE_STATE_COPY_DEST;
+    return true;
+}
+
+constexpr uint32_t kRtDsFlags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+} // namespace
+
 std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedResource(const D3D12_HEAP_PROPERTIES& heap, uint32_t,
                                                                     const D3D12_RESOURCE_DESC& desc,
                                                                     uint32_t initial_state,
-                                                                    const D3D12_CLEAR_VALUE*) {
+                                                                    const D3D12_CLEAR_VALUE* optimized_clear) {
     if (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_UPLOAD &&
         heap.Type != D3D12_HEAP_TYPE_READBACK) {
         Log("CreateCommittedResource: CUSTOM heaps are not supported");
@@ -1419,45 +1907,170 @@ std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedResource(const D3D12_
     }
     std::unique_ptr<D3D12Resource> r(new D3D12Resource(*gpu_, desc, heap.Type));
     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        // Windows rejects other initial states for these heaps (E_INVALIDARG).
-        if (heap.Type == D3D12_HEAP_TYPE_UPLOAD && initial_state != D3D12_RESOURCE_STATE_GENERIC_READ) return nullptr;
-        if (heap.Type == D3D12_HEAP_TYPE_READBACK && initial_state != D3D12_RESOURCE_STATE_COPY_DEST) return nullptr;
+        if (!CpuHeapStateOk(heap.Type, initial_state)) return nullptr;
         if (desc.Width == 0 || desc.Format != dxgi::DXGI_FORMAT_UNKNOWN) return nullptr;
         r->buffer_ = gpu_->CreateBuffer(static_cast<size_t>(desc.Width), heap.Type != D3D12_HEAP_TYPE_DEFAULT);
         if (!r->buffer_) return nullptr;
         return r;
     }
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        Log("CreateCommittedResource: only BUFFER, TEXTURE2D and TEXTURE3D");
-        return nullptr;
-    }
-    if (heap.Type != D3D12_HEAP_TYPE_DEFAULT || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN) return nullptr;
-    if (desc.SampleDesc.Count != 1) {
-        Log("CreateCommittedResource: MSAA textures are not supported yet");
+    if (heap.Type != D3D12_HEAP_TYPE_DEFAULT) {
+        Pending("CreateCommittedResource: textures in UPLOAD / READBACK heaps");
         return nullptr;
     }
     GpuTextureDesc td;
-    td.format = dxgi::ToGpuFormat(desc.Format);
-    if (td.format == GpuFormat::Invalid || desc.Width == 0 || desc.Width > 0xFFFFFFFFu) return nullptr;
-    td.width = static_cast<uint32_t>(desc.Width);
-    td.height = std::max(1u, desc.Height);
-    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        td.type = GpuTextureType::Tex3D;
-        td.depth = std::max<uint32_t>(1u, desc.DepthOrArraySize);
-    } else {
-        td.type = desc.DepthOrArraySize > 1 ? GpuTextureType::Tex2DArray : GpuTextureType::Tex2D;
-        td.depth = std::max<uint32_t>(1u, desc.DepthOrArraySize);
+    const char* why = nullptr;
+    if (!TextureDescFor(desc, &td, &why)) {
+        Pending(std::string("CreateCommittedResource: ") + why);
+        return nullptr;
     }
-    td.mip_levels = desc.MipLevels ? desc.MipLevels
-                                   : FullMipCount(desc.Width, td.height, td.type == GpuTextureType::Tex3D ? td.depth : 1);
-    td.usage = 0;
-    if (!(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.usage |= kUsageSampled;
-    if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
-        td.usage |= kUsageRenderTarget;
-    if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.usage |= kUsageStorage;
     r->texture_ = gpu_->CreateTexture(td);
     if (!r->texture_) return nullptr;
+    r->desc_.MipLevels = static_cast<uint16_t>(td.mip_levels);   // GetDesc reports the real count
+    // The optimized clear value is only a hint for fast clears on Windows; Metal has no
+    // clear-colour hint, so it is kept (OptimizedClearValue) and never applied.
+    if (optimized_clear && (desc.Flags & kRtDsFlags)) {
+        r->clear_ = *optimized_clear;
+        r->has_clear_ = true;
+    }
     return r;
+}
+
+std::unique_ptr<D3D12Heap> D3D12Device::CreateHeap(const D3D12_HEAP_DESC& desc) {
+    return CreateHeapOnHostMemory(desc, nullptr, 0);
+}
+
+std::unique_ptr<D3D12Heap> D3D12Device::CreateHeapOnHostMemory(const D3D12_HEAP_DESC& desc, void* host,
+                                                               size_t host_bytes) {
+    const D3D12_HEAP_TYPE type = desc.Properties.Type;
+    if (type != D3D12_HEAP_TYPE_DEFAULT && type != D3D12_HEAP_TYPE_UPLOAD && type != D3D12_HEAP_TYPE_READBACK) {
+        Pending("CreateHeap: CUSTOM heaps are not supported");
+        return nullptr;
+    }
+    if (desc.SizeInBytes == 0 || (desc.Alignment != 0 && desc.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
+                                  desc.Alignment != D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT))
+        return nullptr;
+    const bool buffers = !(desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS);
+    const bool textures = (desc.Flags & D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS) != D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    if (buffers && textures) {
+        Pending("CreateHeap: buffers and textures in one heap (ResourceHeapTier 1 asks for separate heaps)");
+        return nullptr;
+    }
+    if (!buffers && !textures) return nullptr;
+    if (textures && type != D3D12_HEAP_TYPE_DEFAULT) {
+        Pending("CreateHeap: textures in UPLOAD / READBACK heaps");
+        return nullptr;
+    }
+    std::unique_ptr<D3D12Heap> h(new D3D12Heap(*gpu_, desc));
+    const size_t bytes = static_cast<size_t>(desc.SizeInBytes);
+    if (host) {
+        if (!buffers || type == D3D12_HEAP_TYPE_DEFAULT || host_bytes < bytes) return nullptr;
+        h->heap_ = gpu_->CreateHeapNoCopy(host, host_bytes);
+    } else {
+        const GpuHeapKind kind = textures                          ? GpuHeapKind::Textures
+                                 : type == D3D12_HEAP_TYPE_DEFAULT ? GpuHeapKind::Buffers
+                                                                   : GpuHeapKind::SharedBuffers;
+        h->heap_ = gpu_->CreateHeap(kind, bytes);
+    }
+    if (!h->heap_) return nullptr;
+    return h;
+}
+
+std::unique_ptr<D3D12Resource> D3D12Device::CreatePlacedResource(D3D12Heap* heap, uint64_t offset,
+                                                                 const D3D12_RESOURCE_DESC& desc, uint32_t initial_state,
+                                                                 const D3D12_CLEAR_VALUE* optimized_clear) {
+    if (!heap || !heap->Gpu()) return nullptr;
+    const D3D12_HEAP_DESC& hd = heap->GetDesc();
+    const D3D12_HEAP_TYPE type = hd.Properties.Type;
+    std::unique_ptr<D3D12Resource> r(new D3D12Resource(*gpu_, desc, type));
+    r->placed_heap_ = heap;
+    r->heap_offset_ = offset;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (!heap->HoldsBuffers() || !CpuHeapStateOk(type, initial_state) || desc.Width == 0 ||
+            desc.Format != dxgi::DXGI_FORMAT_UNKNOWN || offset % D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+            return nullptr;
+        if (offset > hd.SizeInBytes || desc.Width > hd.SizeInBytes - offset) return nullptr;
+        r->buffer_ = gpu_->CreatePlacedBuffer(heap->Gpu(), static_cast<size_t>(offset), static_cast<size_t>(desc.Width));
+        if (!r->buffer_) return nullptr;
+        return r;
+    }
+    if (heap->HoldsBuffers()) return nullptr;
+    const bool rt_ds = desc.Flags & kRtDsFlags;
+    if ((rt_ds && (hd.Flags & D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES)) ||
+        (!rt_ds && (hd.Flags & D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES)))
+        return nullptr;
+    GpuTextureDesc td;
+    const char* why = nullptr;
+    if (!TextureDescFor(desc, &td, &why)) {
+        Pending(std::string("CreatePlacedResource: ") + why);
+        return nullptr;
+    }
+    const uint64_t align = desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
+                               ? D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
+                               : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if (offset % align) return nullptr;
+    r->texture_ = gpu_->CreatePlacedTexture(heap->Gpu(), static_cast<size_t>(offset), td);
+    if (!r->texture_) {
+        Log("CreatePlacedResource: Metal refused the texture at that offset (alignment or heap size)");
+        return nullptr;
+    }
+    r->desc_.MipLevels = static_cast<uint16_t>(td.mip_levels);
+    if (optimized_clear && rt_ds) {
+        r->clear_ = *optimized_clear;
+        r->has_clear_ = true;
+    }
+    return r;
+}
+
+D3D12_RESOURCE_ALLOCATION_INFO D3D12Device::GetResourceAllocationInfo(uint32_t count, const D3D12_RESOURCE_DESC* descs,
+                                                                      D3D12_RESOURCE_ALLOCATION_INFO1* infos) {
+    D3D12_RESOURCE_ALLOCATION_INFO total{0, D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT};
+    bool ok = descs != nullptr || count == 0;
+    uint64_t offset = 0;
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        const D3D12_RESOURCE_DESC& d = descs[i];
+        uint64_t size = 0, align = 0;
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            ok = d.Width != 0 && (d.Alignment == 0 || d.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+            align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            size = AlignUp64(d.Width, align);
+        } else {
+            GpuTextureDesc td;
+            const char* why = nullptr;
+            ok = TextureDescFor(d, &td, &why);
+            if (!ok) Pending(std::string("GetResourceAllocationInfo: ") + why);
+            uint64_t d3d12_size = 0;
+            if (ok) {
+                ok = D3D12GetCopyableFootprints(d, 0, D3D12SubresourceCount(d), 0, nullptr, nullptr, nullptr, &d3d12_size);
+                d3d12_size *= td.sample_count;
+            }
+            const GpuSizeAndAlign metal = ok ? gpu_->TextureSizeAndAlign(td) : GpuSizeAndAlign{};
+            ok = ok && metal.align != 0;
+            const bool msaa = td.sample_count > 1;
+            const bool rt_ds = d.Flags & kRtDsFlags;
+            if (d.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT && !msaa && !rt_ds &&
+                std::max(d3d12_size, metal.size) <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT &&
+                metal.align <= D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+                align = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;   // otherwise 64 KiB, as on Windows
+            else if (msaa && d.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
+                align = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+            else
+                align = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            align = std::max<uint64_t>(align, metal.align);
+            size = AlignUp64(std::max(d3d12_size, metal.size), align);
+        }
+        if (!ok) break;
+        offset = AlignUp64(offset, align);
+        if (infos) infos[i] = {offset, align, size};
+        offset += size;
+        total.Alignment = std::max(total.Alignment, align);
+    }
+    if (!ok) {
+        if (infos)
+            for (uint32_t i = 0; i < count; ++i) infos[i] = {~0ull, 0, ~0ull};
+        return {~0ull, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
+    }
+    total.SizeInBytes = AlignUp64(offset, total.Alignment);
+    return total;
 }
 
 std::unique_ptr<D3D12Resource> D3D12Device::CreateCommittedBufferOnHostMemory(const D3D12_HEAP_PROPERTIES& heap,
@@ -1845,7 +2458,7 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
         return false;
     };
     const D3D12PsoState& s = d.state;
-    if (s.compute) return fail(kDropComputeNotImplemented);
+    if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
     if (d.other_stages) return fail("hull/domain/geometry stages not implemented in the gpu core");
     if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
     if (s.num_render_targets > kMaxRenderTargets) return fail("more than 4 render targets");
@@ -1926,6 +2539,29 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
 
 std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& d) {
     const auto type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(d.state.topology_type);
+    if (d.state.compute) {
+        // Compute: the metallib's kernel with the [numthreads] size of its reflection. Root
+        // arguments bind like graphics ones, on the compute table (BindComputeArguments).
+        const DxilTranslation* cs = d.cs ? d.cs : d.vs;
+        if (!cs || !cs->ok) return CreateUnusablePipelineState(true, type, "compute shader missing");
+        GpuCompiler& comp = gpu_->Compiler();
+        if (!comp.LoadLibrary(cs->metallib.data(), cs->metallib.size(), cs->entry.c_str(), cs->hash))
+            return CreateUnusablePipelineState(true, type, "compute metallib rejected by Metal");
+        std::string build_why;
+        GpuComputePipeline* cp = comp.GetComputePipeline(cs->hash, cs->threadgroup_size, &build_why);
+        if (!cp)
+            return CreateUnusablePipelineState(true, type,
+                                               build_why.empty() ? std::string("gpu compute pipeline build failed")
+                                                                 : build_why);
+        std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
+        pso->compute_ = true;
+        pso->metallib_ = true;
+        pso->topology_type_ = type;
+        pso->compute_pipeline_ = cp;
+        if (d.root_signature)
+            pso->root_layout_hash_ = D3D12RootSignature::HashLayout(ComputeRootArgumentLayout(*d.root_signature));
+        return pso;
+    }
     std::string why;
     GpuPipelineDesc pd;
     if (!BuildMetallibPipelineDesc(d, &pd, &why)) return CreateUnusablePipelineState(d.state.compute != 0, type, why);

@@ -3,10 +3,16 @@
 #include "macky/gpu/gpu_presenter.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
+#include <CoreGraphics/CoreGraphics.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 
 namespace macky::dxgi {
@@ -48,6 +54,10 @@ gpu::GpuScale ToGpuScale(DXGI_SCALING s) {
 }
 
 constexpr uint32_t kApplePciVendor = 0x106Bu;
+constexpr uint64_t kMiB = 1ull << 20;
+constexpr uint64_t kGiB = 1ull << 30;
+
+} // namespace
 
 uint64_t PhysicalMemory() {
     uint64_t bytes = 0;
@@ -56,27 +66,22 @@ uint64_t PhysicalMemory() {
     return bytes;
 }
 
-} // namespace
-
 AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
-    constexpr uint64_t kMiB = 1ull << 20;
-    constexpr uint64_t kCarveOutFloor = 512ull * kMiB;   // DXVK's iGPU carve-out (dxgi_adapter.cpp:471-474)
-    constexpr uint64_t kNotPow2 = 32ull * kMiB;          // DXVK: no exact power of two past 4 GiB (:478-485)
+    constexpr uint64_t kNotPow2 = 32ull * kMiB;   // DXVK: no exact multiple of 4 GiB (dxgi_adapter.cpp:478-485)
     AdapterMemory m;
     if (working_set == 0) return m;
     if (physical == 0 || physical < working_set) physical = working_set;
-    // PROVISIONAL (2026-12-06), pending the analysis of how AoM Retold uses DedicatedVideoMemory,
-    // QueryVideoMemoryInfo, its quality presets and texture streaming (aomretold-mac): the RAM is
-    // split in equal halves. DedicatedVideoMemory = half of the RAM, never past what Metal lets the
-    // GPU keep resident; SharedSystemMemory = what is left of that working set, so dedicated +
-    // shared never pass it. MACKY_DXGI_DEDICATED_MB overrides the dedicated part for tests.
-    uint64_t dedicated = std::min(physical / 2, working_set);
+    // PROVISIONAL (aomretold-mac/docs/vram-analisis.md §6; tuned in runs with the game):
+    // clamp(RAM - 8 GiB, 2 GiB, min(16 GiB, WS - 2 GiB)). Under 4 GiB of working set the floor and
+    // the 2 GiB kept shared cannot both hold: halves.
+    const uint64_t upper = working_set > 4 * kGiB ? std::min(16 * kGiB, working_set - 2 * kGiB) : working_set / 2;
+    const uint64_t lower = std::min(2 * kGiB, upper);
+    const uint64_t wanted = physical > 8 * kGiB ? physical - 8 * kGiB : 0;
+    uint64_t dedicated = std::clamp(wanted, lower, upper);
     if (const char* v = std::getenv("MACKY_DXGI_DEDICATED_MB")) {
         const uint64_t mb = std::strtoull(v, nullptr, 10);
         if (mb) dedicated = std::min(mb * kMiB, working_set);
     }
-    if (working_set <= kCarveOutFloor) return {working_set, 0, 0};
-    dedicated = std::max(dedicated, kCarveOutFloor);
     uint64_t shared = working_set - dedicated;
     dedicated &= ~(kMiB - 1);
     shared &= ~(kMiB - 1);
@@ -88,6 +93,272 @@ AdapterMemory SplitAdapterMemory(uint64_t working_set, uint64_t physical) {
     return m;
 }
 
+uint64_t LocalVideoMemoryBudget(uint64_t physical, uint64_t working_set, uint64_t dedicated, uint64_t usage,
+                                uint64_t footprint) {
+    // PROVISIONAL (vram-analisis.md §6): clamp(RAM - 3 GiB - cpu, max(dedicated, usage + 256 MiB), WS),
+    // cpu = phys_footprint - currentAllocatedSize. The floor beats the WS cap (§5).
+    const uint64_t cpu = footprint > usage ? footprint - usage : 0;
+    const uint64_t reserve = 3 * kGiB + cpu;
+    const uint64_t raw = physical > reserve ? physical - reserve : 0;
+    const uint64_t floor = std::max(dedicated, usage + 256 * kMiB);
+    return std::max(std::min(raw, working_set), floor);
+}
+
+uint64_t ProcessPhysFootprint() {
+    // MetalHorizon tools/forza-patches/0018: phys_footprint, never virtual_size (address space).
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
+        return 0;
+    return info.phys_footprint;
+}
+
+// ================================================================================================
+// Outputs
+// ================================================================================================
+
+namespace {
+
+// Formats a CAMetalLayer scans out, the ones a desktop output lists modes for.
+bool ScanoutFormat(DXGI_FORMAT f) {
+    switch (f) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+DXGI_RATIONAL Rational(double hz) {
+    if (hz <= 0.0) return {60, 1};   // built-in panels may answer 0: the classic 60 Hz
+    // 59.94 / 119.88 style rates as Windows reports them (60000/1001), the rest in mHz.
+    const double ntsc = hz * 1.001;
+    if (std::fabs(ntsc - std::round(ntsc)) < 0.005 && std::fabs(hz - std::round(hz)) > 0.01)
+        return {static_cast<uint32_t>(std::lround(ntsc)) * 1000u, 1001u};
+    return {static_cast<uint32_t>(std::lround(hz * 1000.0)), 1000u};
+}
+
+bool ModeLess(const DXGI_MODE_DESC1& a, const DXGI_MODE_DESC1& b) {
+    if (a.Width != b.Width) return a.Width < b.Width;
+    if (a.Height != b.Height) return a.Height < b.Height;
+    return static_cast<uint64_t>(a.RefreshRate.Numerator) * b.RefreshRate.Denominator <
+           static_cast<uint64_t>(b.RefreshRate.Numerator) * a.RefreshRate.Denominator;
+}
+
+bool SameMode(const DXGI_MODE_DESC1& a, const DXGI_MODE_DESC1& b) {
+    return a.Width == b.Width && a.Height == b.Height &&
+           static_cast<uint64_t>(a.RefreshRate.Numerator) * b.RefreshRate.Denominator ==
+               static_cast<uint64_t>(b.RefreshRate.Numerator) * a.RefreshRate.Denominator;
+}
+
+std::string DisplayName(uint32_t index) { return std::string("\\\\.\\DISPLAY") + std::to_string(index + 1); }
+
+DXGI_MODE_DESC1 Mode(uint32_t w, uint32_t h, DXGI_RATIONAL r) {
+    DXGI_MODE_DESC1 d;
+    d.Width = w;
+    d.Height = h;
+    d.RefreshRate = r;
+    d.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+    return d;
+}
+
+// Same aspect ratio within 1 % (the HiDPI presets of a panel round to whole pixels).
+bool SameAspect(uint32_t w, uint32_t h, uint32_t pw, uint32_t ph) {
+    return std::fabs(double(w) * ph - double(pw) * h) <= 0.01 * double(pw) * h;
+}
+
+DxgiOutputInfo ReadDisplay(CGDirectDisplayID id, uint32_t index) {
+    DxgiOutputInfo o;
+    o.display_id = id;
+    o.device_name = DisplayName(index);
+    o.monitor = 0x00010001ull + index;
+    double backing = 1.0;
+    if (CGDisplayModeRef cur = CGDisplayCopyDisplayMode(id)) {
+        o.width = static_cast<uint32_t>(CGDisplayModeGetPixelWidth(cur));
+        o.height = static_cast<uint32_t>(CGDisplayModeGetPixelHeight(cur));
+        o.refresh = Rational(CGDisplayModeGetRefreshRate(cur));
+        if (const size_t pts = CGDisplayModeGetWidth(cur)) backing = double(o.width) / double(pts);
+        CGDisplayModeRelease(cur);
+    }
+    o.dpi = static_cast<uint32_t>(std::lround(96.0 * std::max(1.0, backing)));
+    // Every pixel mode (kCGDisplayShowDuplicateLowResolutionModes also lists the HiDPI ones) that
+    // macOS offers for the desktop; the panel's native one carries kDisplayModeNativeFlag.
+    struct Px { uint32_t w, h; DXGI_RATIONAL r; bool native, one_to_one; };
+    std::vector<Px> all;
+    const void* keys[] = {kCGDisplayShowDuplicateLowResolutionModes};
+    const void* values[] = {kCFBooleanTrue};
+    CFDictionaryRef opts = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    if (CFArrayRef list = CGDisplayCopyAllDisplayModes(id, opts)) {
+        for (CFIndex i = 0; i < CFArrayGetCount(list); ++i) {
+            auto m = static_cast<CGDisplayModeRef>(const_cast<void*>(CFArrayGetValueAtIndex(list, i)));
+            if (!CGDisplayModeIsUsableForDesktopGUI(m)) continue;
+            const auto w = static_cast<uint32_t>(CGDisplayModeGetPixelWidth(m));
+            const auto h = static_cast<uint32_t>(CGDisplayModeGetPixelHeight(m));
+            if (!w || !h) continue;
+            all.push_back({w, h, Rational(CGDisplayModeGetRefreshRate(m)),
+                           (CGDisplayModeGetIOFlags(m) & kDisplayModeNativeFlag) != 0, CGDisplayModeGetWidth(m) == w});
+        }
+        CFRelease(list);
+    }
+    if (opts) CFRelease(opts);
+    // The panel: the native-flagged mode, else the largest 1:1 one, else the desktop's mode.
+    uint32_t nw = 0, nh = 0;
+    for (int pass = 0; pass < 2 && !nw; ++pass)
+        for (const Px& p : all)
+            if ((pass == 0 ? p.native : p.one_to_one) && uint64_t(p.w) * p.h > uint64_t(nw) * nh) { nw = p.w; nh = p.h; }
+    if (nw) { o.width = nw; o.height = nh; }
+    const CGRect b = CGDisplayBounds(id);
+    const double scale = b.size.width > 0 && o.width ? o.width / b.size.width : 1.0;
+    o.left = static_cast<int32_t>(std::lround(b.origin.x * scale));
+    o.top = static_cast<int32_t>(std::lround(b.origin.y * scale));
+    o.right = o.left + static_cast<int32_t>(o.width);
+    o.bottom = o.top + static_cast<int32_t>(o.height);
+    const double rot = CGDisplayRotation(id);
+    o.rotation = rot == 90.0    ? DXGI_MODE_ROTATION_ROTATE90
+                 : rot == 180.0 ? DXGI_MODE_ROTATION_ROTATE180
+                 : rot == 270.0 ? DXGI_MODE_ROTATION_ROTATE270
+                                : DXGI_MODE_ROTATION_IDENTITY;
+    // From the panel down with its aspect; 1920x1080 and 1280x720 on a 16:9 panel.
+    if (o.width && o.height) {
+        std::vector<DXGI_RATIONAL> rates;
+        for (const Px& p : all) {
+            if (p.w > o.width || p.h > o.height || !SameAspect(p.w, p.h, o.width, o.height)) continue;
+            o.modes.push_back(Mode(p.w, p.h, p.r));
+            if (p.w == o.width && p.h == o.height) rates.push_back(p.r);
+        }
+        o.modes.push_back(Mode(o.width, o.height, o.refresh));   // always listed
+        if (rates.empty()) rates.push_back(o.refresh);
+        if (SameAspect(16, 9, o.width, o.height))
+            for (const auto& [w, h] : {std::pair<uint32_t, uint32_t>{1920, 1080}, {1280, 720}})
+                if (w <= o.width && h <= o.height)
+                    for (const DXGI_RATIONAL& r : rates) o.modes.push_back(Mode(w, h, r));
+    }
+    std::sort(o.modes.begin(), o.modes.end(), ModeLess);
+    o.modes.erase(std::unique(o.modes.begin(), o.modes.end(), SameMode), o.modes.end());
+    return o;
+}
+
+} // namespace
+
+std::vector<DxgiOutputInfo> EnumerateOutputs() {
+    std::vector<DxgiOutputInfo> out;
+    CGDirectDisplayID ids[16];
+    uint32_t n = 0;
+    if (CGGetActiveDisplayList(16, ids, &n) != kCGErrorSuccess) n = 0;
+    const CGDirectDisplayID main_id = CGMainDisplayID();
+    std::stable_partition(ids, ids + n, [main_id](CGDirectDisplayID d) { return d == main_id; });
+    for (uint32_t i = 0; i < n; ++i) {
+        DxgiOutputInfo o = ReadDisplay(ids[i], static_cast<uint32_t>(out.size()));
+        if (o.width && o.height) out.push_back(std::move(o));
+    }
+    if (out.empty()) {
+        DxgiOutputInfo o;
+        o.device_name = DisplayName(0);
+        o.monitor = 0x00010001ull;
+        o.width = o.right = 1920;
+        o.height = o.bottom = 1080;
+        o.synthetic = true;
+        o.modes.push_back(Mode(1920, 1080, o.refresh));
+        out.push_back(std::move(o));
+    }
+    return out;
+}
+
+std::vector<DXGI_MODE_DESC1> OutputModes(const DxgiOutputInfo& o, DXGI_FORMAT format, uint32_t flags) {
+    std::vector<DXGI_MODE_DESC1> v;
+    if (!ScanoutFormat(format)) return v;
+    for (DXGI_MODE_DESC1 m : o.modes) {
+        m.Format = format;
+        v.push_back(m);
+        if (flags & DXGI_ENUM_MODES_SCALING) {
+            m.Scaling = DXGI_MODE_SCALING_CENTERED;
+            v.push_back(m);
+            m.Scaling = DXGI_MODE_SCALING_STRETCHED;
+            v.push_back(m);
+        }
+    }
+    return v;
+}
+
+namespace {
+
+// DXVK FilterModesByDesc (dxgi_output.cpp:557-640): drop modes that differ in a specified
+// property, then keep the closest resolution, then the closest refresh rate.
+void FilterModes(std::vector<DXGI_MODE_DESC1>& modes, const DXGI_MODE_DESC1& t) {
+    bool scan = false, scaling = false, format = false;
+    for (const auto& m : modes) {
+        scan |= t.ScanlineOrdering != DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED && t.ScanlineOrdering == m.ScanlineOrdering;
+        scaling |= t.Scaling != DXGI_MODE_SCALING_UNSPECIFIED && t.Scaling == m.Scaling;
+        format |= t.Format != DXGI_FORMAT_UNKNOWN && t.Format == m.Format;
+    }
+    modes.erase(std::remove_if(modes.begin(), modes.end(),
+                               [&](const DXGI_MODE_DESC1& m) {
+                                   return m.Stereo != t.Stereo || (scan && m.ScanlineOrdering != t.ScanlineOrdering) ||
+                                          (scaling && m.Scaling != t.Scaling) || (format && m.Format != t.Format);
+                               }),
+                modes.end());
+    auto keep_closest = [&modes](auto diff) {
+        long long best = -1;
+        for (const auto& m : modes) best = best < 0 ? diff(m) : std::min(best, diff(m));
+        modes.erase(std::remove_if(modes.begin(), modes.end(), [&](const DXGI_MODE_DESC1& m) { return diff(m) != best; }),
+                    modes.end());
+    };
+    if (t.Width)
+        keep_closest([&t](const DXGI_MODE_DESC1& m) {
+            return std::llabs(static_cast<long long>(t.Width) - m.Width) +
+                   std::llabs(static_cast<long long>(t.Height) - m.Height);
+        });
+    if (t.RefreshRate.Numerator && t.RefreshRate.Denominator)
+        keep_closest([&t](const DXGI_MODE_DESC1& m) {
+            const auto rate = static_cast<long long>(static_cast<uint64_t>(m.RefreshRate.Numerator) *
+                                                     t.RefreshRate.Denominator / m.RefreshRate.Denominator);
+            return std::llabs(rate - static_cast<long long>(t.RefreshRate.Numerator));
+        });
+}
+
+} // namespace
+
+HRESULT FindClosestMatchingMode(const DxgiOutputInfo& o, const DXGI_MODE_DESC1& want, bool has_device,
+                                DXGI_MODE_DESC1* out) {
+    if (!out) return DXGI_ERROR_INVALID_CALL;
+    if (want.Format == DXGI_FORMAT_UNKNOWN && !has_device) return DXGI_ERROR_INVALID_CALL;
+    if ((want.Width == 0) != (want.Height == 0)) return DXGI_ERROR_INVALID_CALL;
+    // Unspecified fields take the current mode's; the desktop runs B8G8R8A8 (the CAMetalLayer's
+    // default pixel format).
+    DXGI_MODE_DESC1 fallback;
+    fallback.Stereo = want.Stereo;
+    if (want.ScanlineOrdering == DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED)
+        fallback.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+    DXGI_FORMAT format = want.Format;
+    if (format == DXGI_FORMAT_UNKNOWN) fallback.Format = format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (!want.Width) {
+        fallback.Width = o.width;
+        fallback.Height = o.height;
+    }
+    if (!want.RefreshRate.Numerator || !want.RefreshRate.Denominator) fallback.RefreshRate = o.refresh;
+    std::vector<DXGI_MODE_DESC1> modes = OutputModes(o, format, DXGI_ENUM_MODES_SCALING);
+    if (modes.empty()) return DXGI_ERROR_NOT_FOUND;
+    FilterModes(modes, want);
+    FilterModes(modes, fallback);
+    if (modes.empty()) return DXGI_ERROR_NOT_FOUND;
+    *out = modes[0];
+    return S_OK;
+}
+
+void WaitForVBlank(const DxgiOutputInfo& o) {
+    const uint64_t num = o.refresh.Numerator ? o.refresh.Numerator : 60;
+    const uint64_t den = o.refresh.Denominator ? o.refresh.Denominator : 1;
+    const auto period = std::chrono::nanoseconds(1000000000ull * den / num);
+    const auto into = std::chrono::steady_clock::now().time_since_epoch() % period;
+    std::this_thread::sleep_for(period - into);
+}
+
 // ================================================================================================
 // DxgiAdapter
 // ================================================================================================
@@ -97,11 +368,37 @@ DxgiAdapter::DxgiAdapter(const gpu::GpuDevice& device) : name_(device.Name()) {
     desc_.VendorId = kApplePciVendor;
     // Unified memory reported as an integrated GPU (SplitAdapterMemory): dedicated + shared =
     // recommendedMaxWorkingSetSize, never the RAM twice.
-    const AdapterMemory mem = SplitAdapterMemory(device.RecommendedWorkingSet(), PhysicalMemory());
+    working_set_ = device.RecommendedWorkingSet();
+    physical_ = std::max(PhysicalMemory(), working_set_);
+    const AdapterMemory mem = SplitAdapterMemory(working_set_, physical_);
     desc_.DedicatedVideoMemory = mem.dedicated_video;
     desc_.DedicatedSystemMemory = mem.dedicated_system;
     desc_.SharedSystemMemory = mem.shared_system;
+    desc_.AdapterLuid = kAdapterLuid;
     desc_.Flags = DXGI_ADAPTER_FLAG_NONE;
+}
+
+HRESULT DxgiAdapter::QueryVideoMemoryInfo(uint32_t node, uint32_t group, DXGI_QUERY_VIDEO_MEMORY_INFO* out) const {
+    if (node > 0 || !out) return E_INVALIDARG;
+    if (group != DXGI_MEMORY_SEGMENT_GROUP_LOCAL && group != DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) return E_INVALIDARG;
+    *out = DXGI_QUERY_VIDEO_MEMORY_INFO{};
+    if (group == DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL) return S_OK;   // UMA: no non-local segment
+    // PROVISIONAL (vram-analisis.md §6), recomputed on every call.
+    out->CurrentUsage = MetalCurrentAllocatedSize();
+    out->Budget = LocalVideoMemoryBudget(physical_, working_set_, desc_.DedicatedVideoMemory, out->CurrentUsage,
+                                         ProcessPhysFootprint());
+    out->AvailableForReservation = out->Budget;
+    out->CurrentReservation = reservation_[group];
+    return S_OK;
+}
+
+HRESULT DxgiAdapter::SetVideoMemoryReservation(uint32_t node, uint32_t group, uint64_t reservation) {
+    DXGI_QUERY_VIDEO_MEMORY_INFO info;
+    const HRESULT hr = QueryVideoMemoryInfo(node, group, &info);
+    if (hr != S_OK) return hr;
+    if (reservation > info.AvailableForReservation) return DXGI_ERROR_INVALID_CALL;
+    reservation_[group] = reservation;
+    return S_OK;
 }
 
 HRESULT DxgiAdapter::GetDesc1(DXGI_ADAPTER_DESC1* out) const {

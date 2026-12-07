@@ -2,6 +2,8 @@
 #include "macky/win32_ui_system.hpp"
 
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace macky {
 
@@ -77,6 +79,140 @@ uint32_t GuestSystemMetric(uint32_t index, uint32_t w, uint32_t h) {
         case 0x2000: return 0u;      // SM_SHUTTINGDOWN
         case 0x2001: return 0u;      // SM_REMOTECONTROL (0x2001)
         default: return 0u;
+    }
+}
+
+// ---- SystemParametersInfo ----------------------------------------------------------------------
+
+namespace {
+
+std::mutex g_spi_mu;
+GuestSpiSettings g_spi;
+
+// What SPI_GET* writes through a plain pointer: a DWORD/UINT/BOOL.
+bool SimpleSpiValue(uint32_t action, uint32_t& v) {
+    switch (action) {
+        case 0x01: v = 1; return true;        // SPI_GETBEEP
+        case 0x05: v = 1; return true;        // SPI_GETBORDER
+        case 0x0A: v = 31; return true;       // SPI_GETKEYBOARDSPEED
+        case 0x0E: v = 300; return true;      // SPI_GETSCREENSAVETIMEOUT (seconds)
+        case 0x12: v = 0; return true;        // SPI_GETGRIDGRANULARITY
+        case 0x16: v = 1; return true;        // SPI_GETKEYBOARDDELAY
+        case 0x1B: v = 0; return true;        // SPI_GETMENUDROPALIGNMENT
+        case 0x26: v = 1; return true;        // SPI_GETDRAGFULLWINDOWS
+        case 0x38: v = 0; return true;        // SPI_GETSHOWSOUNDS
+        case 0x46: v = 0; return true;        // SPI_GETSCREENREADER
+        case 0x4A: v = 1; return true;        // SPI_GETFONTSMOOTHING
+        case 0x5F: v = 0; return true;        // SPI_GETSNAPTODEFBUTTON
+        case 0x62: v = 4; return true;        // SPI_GETMOUSEHOVERWIDTH
+        case 0x64: v = 4; return true;        // SPI_GETMOUSEHOVERHEIGHT
+        case 0x66: v = 400; return true;      // SPI_GETMOUSEHOVERTIME
+        case 0x6A: v = 400; return true;      // SPI_GETMENUSHOWDELAY
+        case 0x70: v = 10; return true;       // SPI_GETMOUSESPEED
+        case 0x1000: v = 0; return true;      // SPI_GETACTIVEWINDOWTRACKING
+        case 0x1006: v = 1; return true;      // SPI_GETLISTBOXSMOOTHSCROLLING
+        case 0x2000: v = 200000; return true; // SPI_GETFOREGROUNDLOCKTIMEOUT
+        default: return false;
+    }
+}
+
+} // namespace
+
+void ResetGuestSpiSettings() {
+    std::lock_guard<std::mutex> lock(g_spi_mu);
+    g_spi = GuestSpiSettings{};
+}
+
+SpiResult GuestSystemParametersInfo(uint32_t action, uint32_t param, uint64_t pv, const SpiMemory& mem,
+                                    const int32_t work_area[4], bool ptr64) {
+    constexpr uint32_t kErrorInvalidParameter = 87u, kErrorNoAccess = 998u;
+    std::lock_guard<std::mutex> lock(g_spi_mu);
+    SpiResult r;
+    auto ok = [&] { r.ok = true; r.error = 0; return r; };
+    auto fail = [&](uint32_t e) { r.ok = false; r.error = e; return r; };
+    auto put32 = [&](uint32_t v) {
+        if (!pv) return fail(kErrorInvalidParameter);
+        if (!mem.write(pv, &v, 4)) return fail(kErrorNoAccess);
+        return ok();
+    };
+    // A {cbSize, ...} structure: uiParam and cbSize must both be its size, as Windows checks.
+    std::vector<uint32_t> w;
+    auto read_struct = [&](uint32_t size) {
+        if (!pv || param != size) return false;
+        w.assign(size / 4u, 0);
+        if (!mem.read(pv, w.data(), size)) return false;
+        return w[0] == size;
+    };
+    auto write_struct = [&](uint32_t size) { mem.write(pv, w.data(), size); };
+    uint32_t simple = 0;
+    switch (action) {
+        case 0x03: { // SPI_GETMOUSE: threshold 1, threshold 2, acceleration
+            const uint32_t m[3] = {6, 10, 1};
+            if (!pv || !mem.write(pv, m, sizeof(m))) return fail(kErrorInvalidParameter);
+            return ok();
+        }
+        case 0x10: return put32(g_spi.screensave);                        // SPI_GETSCREENSAVEACTIVE
+        case 0x11: g_spi.screensave = param ? 1u : 0u; return ok();        // SPI_SETSCREENSAVEACTIVE (state only)
+        case 0x30: { // SPI_GETWORKAREA: the work area is the whole desktop (no taskbar)
+            if (!pv || !mem.write(pv, work_area, 16)) return fail(kErrorInvalidParameter);
+            return ok();
+        }
+        case 0x68: return put32(g_spi.wheel_lines);                        // SPI_GETWHEELSCROLLLINES
+        case 0x69: g_spi.wheel_lines = param; return ok();                 // SPI_SETWHEELSCROLLLINES (state only)
+        case 0x3A: // SPI_GETSTICKYKEYS {cbSize, dwFlags}
+            if (!read_struct(8)) return fail(kErrorInvalidParameter);
+            w[1] = g_spi.sticky_flags;
+            write_struct(8);
+            return ok();
+        case 0x3B: // SPI_SETSTICKYKEYS
+            if (!read_struct(8)) return fail(kErrorInvalidParameter);
+            g_spi.sticky_flags = w[1];
+            return ok();
+        case 0x32: // SPI_GETFILTERKEYS {cbSize, dwFlags, iWaitMSec, iDelayMSec, iRepeatMSec, iBounceMSec}
+            if (!read_struct(24)) return fail(kErrorInvalidParameter);
+            w[1] = g_spi.filter_flags; w[2] = g_spi.filter_wait; w[3] = g_spi.filter_delay;
+            w[4] = g_spi.filter_repeat; w[5] = g_spi.filter_bounce;
+            write_struct(24);
+            return ok();
+        case 0x33: // SPI_SETFILTERKEYS
+            if (!read_struct(24)) return fail(kErrorInvalidParameter);
+            g_spi.filter_flags = w[1]; g_spi.filter_wait = w[2]; g_spi.filter_delay = w[3];
+            g_spi.filter_repeat = w[4]; g_spi.filter_bounce = w[5];
+            return ok();
+        case 0x34: // SPI_GETTOGGLEKEYS {cbSize, dwFlags}
+            if (!read_struct(8)) return fail(kErrorInvalidParameter);
+            w[1] = g_spi.toggle_flags;
+            write_struct(8);
+            return ok();
+        case 0x35: // SPI_SETTOGGLEKEYS
+            if (!read_struct(8)) return fail(kErrorInvalidParameter);
+            g_spi.toggle_flags = w[1];
+            return ok();
+        case 0x3C: // SPI_GETACCESSTIMEOUT {cbSize, dwFlags, iTimeOutMSec}
+            if (!read_struct(12)) return fail(kErrorInvalidParameter);
+            w[1] = g_spi.access_flags; w[2] = g_spi.access_timeout;
+            write_struct(12);
+            return ok();
+        case 0x3D: // SPI_SETACCESSTIMEOUT
+            if (!read_struct(12)) return fail(kErrorInvalidParameter);
+            g_spi.access_flags = w[1]; g_spi.access_timeout = w[2];
+            return ok();
+        case 0x48: // SPI_GETANIMATION {cbSize = 8, iMinAnimate}
+            if (!read_struct(8)) return fail(kErrorInvalidParameter);
+            w[1] = 1;
+            write_struct(8);
+            return ok();
+        case 0x42: { // SPI_GETHIGHCONTRAST {cbSize, dwFlags, lpszDefaultScheme}: off
+            const uint32_t size = ptr64 ? 16u : 12u;
+            if (!read_struct(size)) return fail(kErrorInvalidParameter);
+            for (size_t i = 1; i < w.size(); ++i) w[i] = 0;
+            write_struct(size);
+            return ok();
+        }
+        default:
+            if (SimpleSpiValue(action, simple)) return put32(simple);
+            r.unknown = true;
+            return fail(kErrorInvalidParameter); // unknown action: FALSE like Windows
     }
 }
 
