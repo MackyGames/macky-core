@@ -69,16 +69,32 @@ struct DirectXBridgeState {
     };
     std::unordered_map<uint32_t, AudioClock> ds_clocks;
 
+    // Called from DirectSound imports, i.e. on a guest thread's fiber. Deterministic clock: the
+    // device paces a guest clock that runs ahead of real time (AdvanceClock waits on the host; the
+    // guest state never sees it). Wall sync: the executor already keeps the clock on real time, so
+    // waiting on the host here only froze every guest thread (all fibers share one host thread)
+    // and fed the catch-up that caused the next wait. There the import never waits: it mixes what
+    // the device has room for and leaves the rest (at most kMaxPendingMs) for the next call; the
+    // cursors follow the device, as on a real sound card.
+    static constexpr uint32_t kMaxPendingMs = 50;
     void PumpAudio(X86HybridExecutor& e) {
         const uint64_t now = e.PeekVirtualMicros(); // Peek: must not bump the guest's clock
+        const bool no_wait = e.GetClockPolicy() == X86HybridExecutor::ClockPolicy::kWallSync;
         for (auto& [ds_va, ds] : ds_map) {
             auto ck = ds_clocks.find(ds_va);
             if (!ds || ck == ds_clocks.end() || now <= ck->second.origin_us) continue;
             const uint64_t target = (now - ck->second.origin_us) * ds->OutputSampleRate() / 1000000ull;
+            const uint32_t max_pending = ds->OutputSampleRate() * kMaxPendingMs / 1000u;
             while (target > ck->second.mixed_frames) {
                 const uint64_t n = std::min<uint64_t>(target - ck->second.mixed_frames, 0x7fffffffu);
-                ds->AdvanceClock(static_cast<uint32_t>(n));
-                ck->second.mixed_frames += n;
+                if (!no_wait) {
+                    ds->AdvanceClock(static_cast<uint32_t>(n));
+                    ck->second.mixed_frames += n;
+                    continue;
+                }
+                const uint32_t done = ds->AdvanceClockNoWait(static_cast<uint32_t>(n), max_pending);
+                if (done == 0) break; // device full: the rest waits for the next call
+                ck->second.mixed_frames += done;
             }
         }
     }
