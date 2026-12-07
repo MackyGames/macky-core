@@ -689,6 +689,124 @@ void TestSleepOnlyBlocksCaller(macky::X86HybridExecutor::ClockPolicy policy) {
 }
 
 /**
+ * A full DirectSound FIFO must not freeze the other guest threads (wall sync, live device). An
+ * "audio" thread writes to a looping buffer in a tight Lock/Unlock loop (each call pumps the mixer)
+ * while the main thread counts 20000 iterations, each one 1 ms of virtual time ahead (a test import:
+ * the guest clock running ahead of the device, so the FIFO stays at its high-water mark). Guest
+ * threads are fibers on one host thread: the old pump slept the host (AdvanceClock's wait, up to
+ * 50 ms per pump) and the counter crawled at the device's pace, ~1 s or more for this loop; Sims 2
+ * spent 65-85 % of the host there opening the family panel (2026-12-06). Now the import never waits
+ * and the loop takes milliseconds. MACKY_DUMP_AUDIO gives the headless mixer a fake device that
+ * drains on the wall clock (no speakers in a test).
+ */
+void TestFullAudioFifoDoesNotFreezeOtherThreads() {
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    // IAT: 0x403060 CreateThread, 64 DirectSoundCreate, 68 Sleep, 6C Lead, 70 Mark
+    // Data: 0x402000 IDirectSound*, 04 IDirectSoundBuffer*, 10 main counter, 14 audio counter,
+    // 18 audio ready, 20 DSBUFFERDESC, 60 WAVEFORMATEX, 90..9C Lock outputs (p1, b1, p2, b2).
+    std::vector<uint8_t> code = {
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0, 0, 0
+        0x68, 0x00, 0x11, 0x40, 0x00,             // push 0x401100 (audio thread)
+        0x6A, 0x00, 0x6A, 0x00,                   // push 0, 0
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [CreateThread]
+        0x83, 0x3D, 0x18, 0x20, 0x40, 0x00, 0x00, // wait: cmp dword [ready], 0
+        0x75, 0x0A,                               // jnz go
+        0x6A, 0x01,                               // push 1
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
+        0xEB, 0xED,                               // jmp wait
+        0x68, 0x64, 0x00, 0x00, 0x00,             // go: push 100
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the device primes and fills)
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]
+        0xBF, 0x20, 0x4E, 0x00, 0x00,             // mov edi, 20000
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // loop: call [Lead]  (+1 ms virtual)
+        0xFF, 0x05, 0x10, 0x20, 0x40, 0x00,       // inc dword [main counter]
+        0x4F,                                     // dec edi
+        0x75, 0xF1,                               // jnz loop
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]
+        0xA1, 0x10, 0x20, 0x40, 0x00,             // mov eax, [main counter]
+        0xC3,                                     // ret
+    };
+    code.resize(0x100, 0xCC);
+    std::vector<uint8_t> audio = {                // 0x401100
+        0x6A, 0x00, 0x68, 0x00, 0x20, 0x40, 0x00, 0x6A, 0x00, // DirectSoundCreate(NULL, &ds, NULL)
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,
+        0x6A, 0x00, 0x68, 0x04, 0x20, 0x40, 0x00, // push NULL, &dsb
+        0x68, 0x20, 0x20, 0x40, 0x00,             // push &desc
+        0xA1, 0x00, 0x20, 0x40, 0x00, 0x50,       // push ds
+        0x8B, 0x08, 0xFF, 0x51, 0x0C,             // call [vtbl + 0x0C] CreateSoundBuffer
+        0x6A, 0x01, 0x6A, 0x00, 0x6A, 0x00,       // push DSBPLAY_LOOPING, 0, 0
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x30,             // call [vtbl + 0x30] Play
+        0xC7, 0x05, 0x18, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [ready], 1
+    };
+    const size_t aloop = audio.size();
+    const std::vector<uint8_t> body = {
+        0x6A, 0x00,                               // push 0 (flags)
+        0x68, 0x9C, 0x20, 0x40, 0x00,             // push &b2
+        0x68, 0x98, 0x20, 0x40, 0x00,             // push &p2
+        0x68, 0x94, 0x20, 0x40, 0x00,             // push &b1
+        0x68, 0x90, 0x20, 0x40, 0x00,             // push &p1
+        0x68, 0x00, 0x04, 0x00, 0x00,             // push 1024
+        0x6A, 0x00,                               // push 0 (offset)
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x2C,             // call [vtbl + 0x2C] Lock
+        0xFF, 0x35, 0x9C, 0x20, 0x40, 0x00,       // push [b2]
+        0xFF, 0x35, 0x98, 0x20, 0x40, 0x00,       // push [p2]
+        0xFF, 0x35, 0x94, 0x20, 0x40, 0x00,       // push [b1]
+        0xFF, 0x35, 0x90, 0x20, 0x40, 0x00,       // push [p1]
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x4C,             // call [vtbl + 0x4C] Unlock
+        0xFF, 0x05, 0x14, 0x20, 0x40, 0x00,       // inc dword [audio counter]
+    };
+    audio.insert(audio.end(), body.begin(), body.end());
+    audio.push_back(0xE9);                        // jmp aloop
+    PushU32(audio, static_cast<uint32_t>(static_cast<int32_t>(aloop) - static_cast<int32_t>(audio.size() + 4)));
+    code.insert(code.end(), audio.begin(), audio.end());
+    assert(code.size() <= 0x200);
+
+    const fs::path wav = fs::temp_directory_path() / ("macky_x86_audio_fifo_" + std::to_string(::getpid()) + ".wav");
+    setenv("MACKY_NO_AUDIO", "1", 1);
+    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+    std::vector<std::chrono::steady_clock::time_point> marks;
+    std::vector<uint32_t> audio_at_mark;
+    auto setup = [&marks, &audio_at_mark](macky::X86HybridExecutor& e) {
+        e.RegisterImportHandler("Lead", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            ex.AdvanceVirtualClock(1000);
+            cpu.regs[0] = 0;
+            return true;
+        });
+        e.RegisterImportHandler("Mark", [&marks, &audio_at_mark](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            marks.push_back(std::chrono::steady_clock::now());
+            uint32_t n = 0;
+            ex.ReadGuestU32(0x00402014u, n);
+            audio_at_mark.push_back(n);
+            cpu.regs[0] = 0;
+            return true;
+        });
+        const uint32_t desc[5] = {20u, 0xE0u /* CTRLVOLUME|PAN|FREQUENCY */, 8192u, 0u, 0x00402060u};
+        assert(e.WriteGuestBytes(0x00402020u, desc, sizeof(desc)));
+        const uint8_t wfx[18] = {1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 0x01, 0, 2, 0, 16, 0, 0, 0}; // PCM mono 44.1k 16-bit
+        assert(e.WriteGuestBytes(0x00402060u, wfx, sizeof(wfx)));
+    };
+    const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Lead", "Mark"}, P::kWallSync,
+                                50000000, setup);
+    unsetenv("MACKY_DUMP_AUDIO");
+    unsetenv("MACKY_NO_AUDIO");
+    for (const auto& entry : fs::directory_iterator(wav.parent_path())) {
+        if (entry.path().filename().string().rfind(wav.stem().string(), 0) == 0) fs::remove(entry.path());
+    }
+    if (!r.res.halted_cleanly) std::cerr << "[test_x86_hybrid] audio FIFO run error: " << r.res.error << "\n";
+    assert(r.res.halted_cleanly && r.res.exit_eax == 20000u);
+    assert(marks.size() == 2 && audio_at_mark.size() == 2);
+    assert(audio_at_mark[1] > audio_at_mark[0]); // the audio thread kept pumping into the full FIFO meanwhile
+    const double loop_ms = std::chrono::duration<double, std::milli>(marks[1] - marks[0]).count();
+    assert(loop_ms < 400.0); // milliseconds now; the device-paced loop of the old wait took >= 1 s
+    std::cout << "[test_x86_hybrid] full DirectSound FIFO does not freeze the other threads (wall): 20000 iterations, "
+              << "20 s virtual ahead of the device, in " << loop_ms << " ms wall, "
+              << audio_at_mark[1] - audio_at_mark[0] << " audio Lock/Unlock meanwhile) OK.\n";
+}
+
+/**
  * GetSystemTimeAsFileTime (the CRT's time()) moves with the virtual clock. Sims2EP9's unique-ID
  * generator (0x407c7d) sleeps 250 ms until time() reaches the next second; with a constant
  * FILETIME that loop never ended and "Creating Pets" hung. Same loop here: wait until the
@@ -2169,6 +2287,7 @@ int main() {
     }
     TestBusyWaitOnQpcFollowsWall();
     TestTimedWaitsPacedByWall();
+    TestFullAudioFifoDoesNotFreezeOtherThreads();
     TestHostHitchCatchUpIsCapped();
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
