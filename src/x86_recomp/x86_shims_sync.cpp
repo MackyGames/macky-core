@@ -5,6 +5,7 @@
 // a wait that is not satisfied undoes the call (BlockAndRetryImport) and is retried when the
 // thread runs again. Timeouts are measured on the executor's virtual clock.
 
+#include <mutex>
 #include "x86_shims_sync.hpp"
 
 #include "macky/win32_vfs.hpp"
@@ -197,8 +198,39 @@ bool PopN(HybridCpuState& cpu, X86HybridExecutor& exec, uint32_t* out, size_t n)
 
 } // namespace
 
+namespace {
+// One table per executor, found again by SignalGuestEvent. Entries are replaced when an executor
+// is registered again at the same address.
+std::mutex g_tables_mutex;
+std::unordered_map<const X86HybridExecutor*, std::weak_ptr<SyncTable>>& Tables() {
+    static std::unordered_map<const X86HybridExecutor*, std::weak_ptr<SyncTable>> m;
+    return m;
+}
+bool SetGuestEvent(X86HybridExecutor& exec, uint32_t handle, bool signaled) {
+    std::shared_ptr<SyncTable> t;
+    {
+        std::lock_guard<std::mutex> lk(g_tables_mutex);
+        auto it = Tables().find(&exec);
+        if (it != Tables().end()) t = it->second.lock();
+    }
+    if (!t) return false;
+    auto it = t->objects.find(handle);
+    if (it == t->objects.end() || it->second.kind != Kind::Event) return false;
+    it->second.signaled = signaled;
+    if (signaled) exec.RequestYield();
+    return true;
+}
+} // namespace
+
+bool SignalGuestEvent(X86HybridExecutor& exec, uint32_t handle) { return SetGuestEvent(exec, handle, true); }
+bool ResetGuestEvent(X86HybridExecutor& exec, uint32_t handle) { return SetGuestEvent(exec, handle, false); }
+
 void RegisterSyncShims(X86HybridExecutor& exec) {
     auto t = std::make_shared<SyncTable>();
+    {
+        std::lock_guard<std::mutex> lk(g_tables_mutex);
+        Tables()[&exec] = t;
+    }
 
     for (bool wide : {false, true}) {
         // CreateEvent(lpEventAttributes, bManualReset, bInitialState, lpName)
@@ -369,6 +401,15 @@ void RegisterSyncShims(X86HybridExecutor& exec) {
         if (a[0] == 0) return FinishOrBlock(cpu, e, *t, false, 0, a[3]);
         return WaitMultiple(cpu, e, *t, a[0], a[1], a[2], a[3]);
     });
+    // MsgWaitForMultipleObjectsEx(nCount, pHandles, dwMilliseconds, dwWakeMask, dwFlags): MWMO_ALERTABLE
+    // (0x2) lets a queued user APC end the wait with WAIT_IO_COMPLETION; MWMO_WAITALL is 0x1.
+    exec.RegisterImportHandler("MsgWaitForMultipleObjectsEx", [t](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[5]{};
+        if (!PopN(cpu, e, a, 5)) return false;
+        if ((a[4] & 0x2u) && TryDeliverApcs(cpu, e, *t)) return true;
+        if (a[0] == 0) return FinishOrBlock(cpu, e, *t, false, 0, a[2]);
+        return WaitMultiple(cpu, e, *t, a[0], a[1], a[4] & 0x1u, a[2]);
+    });
     // SignalObjectAndWait(hObjectToSignal, hObjectToWaitOn, dwMilliseconds, bAlertable).
     // The signal happens once: a blocked retry finds the deadline already registered.
     exec.RegisterImportHandler("SignalObjectAndWait", [t](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
@@ -383,6 +424,7 @@ void RegisterSyncShims(X86HybridExecutor& exec) {
                 else if (o.kind == Kind::Mutex && o.owner == e.CurrentThreadId() && --o.recursion == 0) o.owner = 0;
             }
         }
+        if (a[3] && TryDeliverApcs(cpu, e, *t)) return true;
         return WaitSingle(cpu, e, *t, a[1], a[2]);
     });
     // GetExitCodeThread(hThread, lpExitCode): STILL_ACTIVE while the guest thread runs.

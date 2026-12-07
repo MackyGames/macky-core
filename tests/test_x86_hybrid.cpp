@@ -2154,6 +2154,128 @@ void TestGuestHkcuWriteIsPersisted() {
     std::cout << "[test_x86_hybrid] guest HKCU write (no CloseKey) persisted and reloaded OK.\n";
 }
 
+/**
+ * ReadFile on a FILE_FLAG_OVERLAPPED handle leaves OVERLAPPED.hEvent signaled (success and EOF), so
+ * WaitForSingleObject(hEvent, INFINITE) does not block; GetOverlappedResult reports the bytes, or
+ * FALSE + ERROR_HANDLE_EOF at the end. ReadFileEx only queues its completion routine as a user APC:
+ * SleepEx(0, FALSE) does not run it, SleepEx(INFINITE, TRUE) runs it with (error, bytes, lpOverlapped)
+ * and returns WAIT_IO_COMPLETION.
+ */
+void TestOverlappedEventResultAndReadFileEx() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_overlapped_test_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "R");
+    std::ofstream(root / "R" / "data.bin", std::ios::binary) << "0123456789abcdef";
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    constexpr uint32_t kOut = 0x00402000u, kPath = 0x00402100u, kOv = 0x00402120u, kOv2 = 0x00402140u,
+                       kOv3 = 0x00402160u, kBuf = 0x00402180u;
+    // Imports: 0 CreateFileA, 1 ReadFile, 2 CreateEventA, 3 WaitForSingleObject, 4 GetOverlappedResult,
+    //          5 ReadFileEx, 6 SleepEx, 7 GetLastError
+    const std::vector<std::string> imports = {"CreateFileA", "ReadFile", "CreateEventA", "WaitForSingleObject",
+                                              "GetOverlappedResult", "ReadFileEx", "SleepEx", "GetLastError"};
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    struct Asm {
+        std::vector<uint8_t> code;
+        void push_imm(uint32_t v) { PushU8(code, 0x68); PushU32(code, v); }
+        void push_mem(uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); }
+        void call_iat(uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, va); }
+        void store_eax(uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); }
+        void load_eax(uint32_t va) { PushU8(code, 0xA1); PushU32(code, va); }
+    };
+    auto open_overlapped = [&](Asm& a, uint32_t slot) {
+        a.push_imm(0); a.push_imm(0x40000080u); a.push_imm(3); a.push_imm(0); a.push_imm(1);
+        a.push_imm(0x80000000u); a.push_imm(kPath);
+        a.call_iat(iat(0)); a.store_eax(slot);
+    };
+    auto put_into = [&](std::vector<uint8_t>& bytes, uint32_t va, const void* src, size_t n) {
+        std::memcpy(bytes.data() + 0x600 + (va - 0x00402000u), src, n);
+    };
+
+    { // Part 1: hEvent + GetOverlappedResult
+        Asm a;
+        open_overlapped(a, kOut);                                        // h
+        a.push_imm(0); a.push_imm(0); a.push_imm(1); a.push_imm(0); a.call_iat(iat(2)); // CreateEventA(manual, unsignaled)
+        a.store_eax(kOut + 4); a.store_eax(kOv + 16); a.store_eax(kOv3 + 16);
+        a.push_imm(kOv); a.push_imm(kOut + 8); a.push_imm(4); a.push_imm(kBuf); a.push_mem(kOut);
+        a.call_iat(iat(1)); a.store_eax(kOut + 12);                      // ReadFile ov (offset 6) -> TRUE
+        a.push_imm(0xFFFFFFFFu); a.push_mem(kOut + 4); a.call_iat(iat(3)); a.store_eax(kOut + 16); // wait(hEvent)
+        a.push_imm(0); a.push_imm(kOut + 20); a.push_imm(kOv); a.push_mem(kOut);
+        a.call_iat(iat(4)); a.store_eax(kOut + 24);                      // GetOverlappedResult -> TRUE, 4
+        a.push_imm(kOv3); a.push_imm(kOut + 28); a.push_imm(4); a.push_imm(kBuf + 8); a.push_mem(kOut);
+        a.call_iat(iat(1)); a.store_eax(kOut + 32);                      // ReadFile at EOF -> FALSE, event signaled
+        a.push_imm(0xFFFFFFFFu); a.push_mem(kOut + 4); a.call_iat(iat(3)); a.store_eax(kOut + 36);
+        a.push_imm(0); a.push_imm(kOut + 40); a.push_imm(kOv3); a.push_mem(kOut);
+        a.call_iat(iat(4)); a.store_eax(kOut + 44);                      // GetOverlappedResult -> FALSE
+        a.call_iat(iat(7)); a.store_eax(kOut + 48);                      // GetLastError -> 38
+        a.code.insert(a.code.end(), {0x31, 0xC0, 0xC3});
+        assert(a.code.size() < 0x200);
+        auto bytes = BuildImportPe32(a.code, imports);
+        put_into(bytes, kPath, "C:\\R\\data.bin", 14);
+        const uint32_t ov1[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 6u, 0u, 0u};
+        const uint32_t ov3[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 16u, 0u, 0u};
+        put_into(bytes, kOv, ov1, sizeof(ov1));
+        put_into(bytes, kOv3, ov3, sizeof(ov3));
+        macky::PeImage pe;
+        assert(pe.LoadFromBytes(bytes));
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        auto res = exec.RunFromEntry(200000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] overlapped: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+        assert(rd(kOut + 12) == 1u && rd(kOut + 8) == 4u);
+        assert(rd(kOut + 16) == 0u);                                     // WAIT_OBJECT_0, no hang
+        assert(rd(kOut + 24) == 1u && rd(kOut + 20) == 4u);
+        assert(rd(kOut + 32) == 0u);
+        assert(rd(kOut + 36) == 0u);
+        assert(rd(kOut + 44) == 0u && rd(kOut + 40) == 0u && rd(kOut + 48) == 38u);
+    }
+    { // Part 2: ReadFileEx completion routine runs only in an alertable wait
+        constexpr uint32_t kApc = kOut + 64, kSnap = kOut + 80;
+        Asm a;
+        open_overlapped(a, kOut);
+        a.push_imm(0x00401180u); a.push_imm(kOv2); a.push_imm(4); a.push_imm(kBuf); a.push_mem(kOut);
+        a.call_iat(iat(5)); a.store_eax(kOut + 4);                       // ReadFileEx -> TRUE
+        a.push_imm(0); a.push_imm(0); a.call_iat(iat(6));                // SleepEx(0, FALSE)
+        a.load_eax(kApc + 8); a.store_eax(kSnap);                        // routine must not have run
+        a.push_imm(1); a.push_imm(0xFFFFFFFFu); a.call_iat(iat(6));      // SleepEx(INFINITE, TRUE)
+        a.store_eax(kOut + 8);                                           // 0xC0
+        a.code.insert(a.code.end(), {0x31, 0xC0, 0xC3});
+        assert(a.code.size() < 0x180);
+        a.code.resize(0x180, 0xCC);
+        const std::vector<uint8_t> routine = {                           // 0x401180: (err, bytes, ov)
+            0x8B, 0x44, 0x24, 0x04, 0xA3, 0x40, 0x20, 0x40, 0x00,       // [kApc]   = err
+            0x8B, 0x44, 0x24, 0x08, 0xA3, 0x44, 0x20, 0x40, 0x00,       // [kApc+4] = bytes
+            0x8B, 0x44, 0x24, 0x0C, 0xA3, 0x48, 0x20, 0x40, 0x00,       // [kApc+8] = ov
+            0xC2, 0x0C, 0x00};
+        a.code.insert(a.code.end(), routine.begin(), routine.end());
+        auto bytes = BuildImportPe32(a.code, imports);
+        put_into(bytes, kPath, "C:\\R\\data.bin", 14);
+        const uint32_t ov[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 2u, 0u, 0u};
+        put_into(bytes, kOv2, ov, sizeof(ov));
+        macky::PeImage pe;
+        assert(pe.LoadFromBytes(bytes));
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        auto res = exec.RunFromEntry(200000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] ReadFileEx: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+        assert(rd(kOut + 4) == 1u);
+        assert(rd(kSnap) == 0u);                                         // SleepEx(0, FALSE) ran no APC
+        assert(rd(kOut + 8) == 0xC0u);                                   // WAIT_IO_COMPLETION
+        assert(rd(kApc) == 0u && rd(kApc + 4) == 4u && rd(kApc + 8) == kOv2);
+        std::string got(4, '\0');
+        assert(exec.ReadGuestBytes(kBuf, got.data(), 4) && got == "2345");
+    }
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] OVERLAPPED hEvent, GetOverlappedResult and ReadFileEx APC OK.\n";
+}
+
 int main() {
     TestD3d9CursorToHost();
     TestCursorFamily();
@@ -2188,6 +2310,7 @@ int main() {
     TestChangeNotificationBlocksUntilStop();
     TestX87EnvironmentAndSave();
     TestD3d9QueryInterface();
+    TestOverlappedEventResultAndReadFileEx();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;

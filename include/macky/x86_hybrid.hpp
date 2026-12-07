@@ -172,6 +172,8 @@ public:
     // User APCs (QueueUserAPC): queued per thread, run only inside that thread's alertable waits.
     // QueueGuestApc is false for an unknown or finished thread.
     bool QueueGuestApc(uint32_t thread_handle, uint32_t pfn, uint32_t data);
+    // Same with several stdcall arguments (a ReadFileEx completion routine takes three).
+    bool QueueGuestApc(uint32_t thread_handle, uint32_t pfn, std::vector<uint32_t> args);
     bool HasPendingApc() const; // for the current thread
     // From an alertable wait handler that has already popped its arguments: instead of
     // returning to the caller, the guest runs every pending APC of this thread (pfn(data),
@@ -741,7 +743,7 @@ private:
         bool suspended = false;   // suspend_count > 0
         uint32_t suspend_count = 0;
         uint32_t exit_code = 0;
-        std::deque<std::pair<uint32_t, uint32_t>> apcs; // pending user APCs: (pfn, data)
+        std::deque<std::pair<uint32_t, std::vector<uint32_t>>> apcs; // pending user APCs: (pfn, stdcall args)
         struct GuestCallFrame {
             uint32_t return_va = 0;  // where the interrupted import returns
             uint32_t esp = 0;        // the caller's ESP after that import
