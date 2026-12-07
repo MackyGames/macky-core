@@ -699,6 +699,58 @@ void TestGpuIdentityCoherence() {
               << "\", same in D3D9, DirectDraw, DxDiag, DXGI and the registry OK.\n";
 }
 
+// One Windows for the x86 guest: GetVersionExA / GetVersion (the executor's own answer, read through
+// real guest code), the registry CurrentVersion key and DxDiag all say Windows 7 SP1, 6.1.7601.
+void TestWindowsVersionX86() {
+    const macky::WindowsOsVersion os = macky::DefaultWindowsOsVersion(macky::WindowsGuestArch::X86);
+    assert(os.major == 6 && os.minor == 1 && os.build == 7601 && os.csd_version == "Service Pack 1");
+    assert(os.current_version == "6.1" && !os.nt10_values);
+
+    Harness h;
+    const int gv = h.Call("GetVersionExA", {0});
+    const int gv_short = h.Call("GetVersion");
+    h.Load();
+    const uint32_t info = h.Alloc(148);
+    h.SetArg(0, info);
+    h.exec.WriteGuestU32(info, 148u); // OSVERSIONINFOA::dwOSVersionInfoSize
+    h.Run();
+    assert(h.Result(gv) == 1u);
+    assert(h.Rd(info + 4) == os.major && h.Rd(info + 8) == os.minor && h.Rd(info + 12) == os.build);
+    assert(h.Rd(info + 16) == 2u); // VER_PLATFORM_WIN32_NT
+    const uint32_t v = h.Result(gv_short); // low word: major | minor << 8, high word: build
+    assert((v & 0xFFu) == os.major && ((v >> 8) & 0xFFu) == os.minor && (v >> 16) == os.build);
+
+    macky::Win32Registry::Instance().Clear();
+    macky::SeedWindowsRegistry(macky::DefaultWindowsRegistryIdentity(macky::WindowsGuestArch::X86));
+    auto query = [](const char* name, bool* present = nullptr) {
+        macky::HKEY k = nullptr;
+        assert(macky::RegOpenKeyExA(macky::HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0,
+                                    macky::KEY_READ, &k) == 0);
+        char buf[256] = {};
+        macky::DWORD cb = sizeof(buf) - 2, type = 0;
+        const long rc = macky::RegQueryValueExA(k, name, nullptr, &type, reinterpret_cast<macky::BYTE*>(buf), &cb);
+        macky::RegCloseKey(k);
+        if (present) *present = rc == 0;
+        return std::string(buf);
+    };
+    assert(query("CurrentBuild") == std::to_string(v >> 16) && query("CurrentBuildNumber") == query("CurrentBuild"));
+    assert(query("CurrentVersion") == std::to_string(v & 0xFFu) + "." + std::to_string((v >> 8) & 0xFFu));
+    assert(query("ProductName") == "Windows 7 Professional" && query("CSDVersion") == "Service Pack 1");
+    bool present = true;
+    query("CurrentMajorVersionNumber", &present);
+    assert(!present); // Windows 7 has no such value
+
+    // DxDiag: same numbers, and szOSEnglish is written (it used to be swallowed by a comment).
+    auto sys = macky::DxDiagStringProps("DxDiag_SystemInfo");
+    assert(sys.count("szOSEnglish") && sys.count("szOSExEnglish"));
+    assert(sys["szOSEnglish"] == "Windows 7 Professional 64-bit (6.1, Build 7601)");
+    assert(sys["szOSExEnglish"] == sys["szOSEnglish"] + " Service Pack 1");
+    assert(sys["szOSEnglish"].find("Build " + std::to_string(v >> 16) + ")") != std::string::npos);
+    assert(sys["szOSEnglish"].find(query("ProductName")) == 0 && sys["szCSDVersion"] == query("CSDVersion"));
+    macky::Win32Registry::Instance().Clear();
+    std::cout << "[test_x86_shims_ui] Windows version: GetVersionEx, registry and DxDiag all 6.1.7601 SP1 OK.\n";
+}
+
 int main() {
     TestPureHelpers();
     TestSpiAndMetrics();
@@ -710,6 +762,7 @@ int main() {
     TestClipboardHandleFromPasteboard();
     TestRegistrySeedX86();
     TestGpuIdentityCoherence();
+    TestWindowsVersionX86();
     std::cout << "[test_x86_shims_ui] all OK.\n";
     return 0;
 }

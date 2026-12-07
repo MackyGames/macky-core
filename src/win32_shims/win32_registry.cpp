@@ -744,20 +744,25 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
     // (LoadDebugRuntime, DisableMMX, FlipNoVsync, ...) are absent unless a developer tool sets them,
     // and absent means the runtime default, so the key stays empty.
     if (HKEY k = SeedKey("SOFTWARE\\Microsoft\\Direct3D")) RegCloseKey(k);
-    // Windows 10 22H2 (build 19045, the executor's KUSER_SHARED_DATA NtBuildNumber). AoMRT_s.exe
-    // needs ReleaseId >= 1803 / build >= 17134 ("Windows 10 Version Out of Date" string).
+    // The Windows the executor reports (DefaultWindowsOsVersion: x86 Windows 7 SP1 6.1.7601, x64
+    // Windows 10 22H2 10.0.19045 = KUSER_SHARED_DATA NtBuildNumber). AoMRT_s.exe needs ReleaseId
+    // >= 1803 / build >= 17134 ("Windows 10 Version Out of Date" string).
     if (HKEY k = SeedKey("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")) {
-        const std::string build = std::to_string(kWindowsBuildNumber);
+        const WindowsOsVersion os = id.os.build ? id.os : DefaultWindowsOsVersion(id.arch);
+        const std::string build = std::to_string(os.build);
         SeedSz(k, "CurrentBuildNumber", build);
         SeedSz(k, "CurrentBuild", build);
-        SeedSz(k, "CurrentVersion", "6.3");
-        SeedDword(k, "CurrentMajorVersionNumber", 10);
-        SeedDword(k, "CurrentMinorVersionNumber", 0);
-        SeedSz(k, "ProductName", "Windows 10 Pro");
-        SeedSz(k, "EditionID", "Professional");
+        SeedSz(k, "CurrentVersion", os.current_version);
+        SeedSz(k, "ProductName", os.product_name);
+        SeedSz(k, "EditionID", os.edition_id);
         SeedSz(k, "InstallationType", "Client");
-        SeedSz(k, "DisplayVersion", "22H2");
-        SeedSz(k, "ReleaseId", "2009");
+        if (!os.csd_version.empty()) SeedSz(k, "CSDVersion", os.csd_version);
+        if (os.nt10_values) {
+            SeedDword(k, "CurrentMajorVersionNumber", os.major);
+            SeedDword(k, "CurrentMinorVersionNumber", os.minor);
+            SeedSz(k, "DisplayVersion", os.display_version);
+            SeedSz(k, "ReleaseId", os.release_id);
+        }
         RegCloseKey(k);
     }
     // Display adapter 0000: the same GPU and UMD as DXGI and D3DKMT. UserModeDriverName lists one
@@ -836,9 +841,40 @@ std::string WindowsCpuIdentifier(uint32_t sig) {
            std::to_string(sig & 0xFu);
 }
 
+WindowsOsVersion DefaultWindowsOsVersion(WindowsGuestArch arch) {
+    WindowsOsVersion os;
+    if (arch == WindowsGuestArch::X86) {
+        os.major = 6; os.minor = 1; os.build = kX86WindowsBuildNumber;
+        os.csd_version = "Service Pack 1";
+        os.product_name = "Windows 7 Professional";
+        os.edition_id = "Professional";
+        os.current_version = "6.1";
+    } else {
+        os.major = 10; os.minor = 0; os.build = kX64WindowsBuildNumber;
+        os.product_name = "Windows 10 Pro";
+        os.edition_id = "Professional";
+        os.current_version = "6.3";
+        os.nt10_values = true;
+        os.display_version = "22H2";
+        os.release_id = "2009";
+    }
+    return os;
+}
+
+std::string WindowsOsEnglish(const WindowsOsVersion& os) {
+    return os.product_name + " 64-bit (" + std::to_string(os.major) + "." + std::to_string(os.minor) + ", Build " +
+           std::to_string(os.build) + ")";
+}
+
+std::string WindowsOsExEnglish(const WindowsOsVersion& os) {
+    const std::string s = WindowsOsEnglish(os);
+    return os.csd_version.empty() ? s : s + " " + os.csd_version;
+}
+
 WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch) {
     WindowsRegistryIdentity id;
     id.arch = arch;
+    id.os = DefaultWindowsOsVersion(arch);
     const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
     id.gpu_name = gpu.name;
     id.gpu_vendor_id = gpu.vendor_id;

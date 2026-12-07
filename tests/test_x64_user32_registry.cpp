@@ -142,6 +142,20 @@ void TestAomKeys() {
     assert(g.QueryW(cv, u"DisplayVersion") == u"22H2");
     assert(std::stoi(N(g.QueryW(cv, u"ReleaseId"))) >= 1803); // AoM's minimum ("Requires ... 1803")
     assert(g.QueryDword(cv, "CurrentMajorVersionNumber") == 10);
+    // One Windows for the executor (KUSER_SHARED_DATA, what GetVersionEx / RtlGetVersion read), the
+    // registry and DefaultWindowsOsVersion: 10.0.19045, "6.3" in CurrentVersion as a real Windows 10.
+    {
+        const macky::WindowsOsVersion os = macky::DefaultWindowsOsVersion(macky::WindowsGuestArch::X64);
+        uint32_t nt_major = 0, nt_minor = 0;
+        assert(g.ex.ReadU32(X64HybridExecutor::kUserSharedData + 0x26C, nt_major));
+        assert(g.ex.ReadU32(X64HybridExecutor::kUserSharedData + 0x270, nt_minor));
+        assert(nt_major == os.major && nt_minor == os.minor && nt_build == os.build);
+        assert(os.major == 10 && os.minor == 0 && os.build == 19045 && os.csd_version.empty());
+        assert(g.QueryW(cv, u"ProductName") == macky::RegistryWiden(os.product_name));
+        assert(g.QueryW(cv, u"CurrentVersion") == u"6.3");
+        assert(g.QueryDword(cv, "CurrentMajorVersionNumber") == nt_major);
+        assert(g.QueryDword(cv, "CurrentMinorVersionNumber") == nt_minor);
+    }
     g.Adv("RegCloseKey", {cv});
 
     // Display class 0000 against D3DKMT (KMTQAITYPE 1, 8, 13) and DXGI.

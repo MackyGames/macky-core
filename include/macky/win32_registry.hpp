@@ -115,6 +115,25 @@ enum class WindowsGuestArch : uint8_t { X86, X64 };
 inline constexpr uint32_t kX86CpuidSignature = 0x000006F2u; // x86_hybrid.cpp CPUID: family 6 model 15 stepping 2
 inline constexpr uint32_t kX64CpuidSignature = 0x000306C3u; // x64_hybrid.cpp Interp::Cpuid: family 6 model 60 stepping 3
 
+// The Windows each executor tells its guest it runs on. One source of truth: the registry
+// (Windows NT\\CurrentVersion) and DxDiag read it, and each executor's own answer (x86 GetVersionEx /
+// GetVersion in x86_shims_kernel.cpp: 6.1.7601; x64 KUSER_SHARED_DATA in x64_hybrid.cpp: 10.0.19045)
+// must equal DefaultWindowsOsVersion(arch); the tests keep them in step. build == 0 means "unset":
+// SeedWindowsRegistry then takes the default of the identity's arch.
+struct WindowsOsVersion {
+    uint32_t major = 0, minor = 0, build = 0;
+    std::string csd_version;        // "Service Pack 1"; empty when none (Windows 10)
+    std::string product_name;       // ProductName
+    std::string edition_id;         // EditionID
+    std::string current_version;    // CurrentVersion: "6.1" on Windows 7, "6.3" on Windows 10 (as the real one)
+    bool nt10_values = false;       // Windows 10 adds CurrentMajor/MinorVersionNumber, DisplayVersion, ReleaseId
+    std::string display_version;    // Windows 10 only
+    std::string release_id;         // Windows 10 only
+};
+
+inline constexpr uint32_t kX86WindowsBuildNumber = 7601;  // Windows 7 SP1
+inline constexpr uint32_t kX64WindowsBuildNumber = 19045; // Windows 10 22H2
+
 // What a Windows 10 22H2 PC with the Mac's GPU shows in the registry. Defaults agree with the rest
 // of the runtime: build 19045 (x64_hybrid.cpp KUSER_SHARED_DATA NtBuildNumber), WDDM 2.7 and the
 // UMD path D3DKMTQueryAdapterInfo reports (x64_d3d12_bridge.cpp, KMTQAITYPE 1 / 13), the DXGI
@@ -125,9 +144,10 @@ struct WindowsRegistryIdentity {
     std::string cpu_name;                     // empty: the host's machdep.cpu.brand_string
     std::string machine_model;                // empty: the host's hw.model
     WindowsGuestArch arch = WindowsGuestArch::X64; // picks the CPUID signature of CentralProcessor\0
+    WindowsOsVersion os;                      // build 0: DefaultWindowsOsVersion(arch)
 };
 
-inline constexpr uint32_t kWindowsBuildNumber = 19045;   // Windows 10 22H2
+inline constexpr uint32_t kWindowsBuildNumber = kX64WindowsBuildNumber; // Windows 10 22H2
 inline constexpr uint32_t kWddmDriverVersion = 2700;     // KMT_DRIVERVERSION_WDDM_2_7
 inline constexpr const char* kUmdPath64 = "C:\\Windows\\System32\\macky_metal_umd64.dll";
 inline constexpr const char* kUmdPathWow = "C:\\Windows\\SysWOW64\\macky_metal_umd32.dll";
@@ -204,6 +224,13 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id = {});
 // and model, and `arch`.
 using WindowsRegistryIdentityFn = std::function<WindowsRegistryIdentity()>;
 WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch);
+// The Windows version of each executor: x86 6.1.7601 "Windows 7 Professional" SP1; x64 10.0.19045
+// "Windows 10 Pro" (CurrentVersion "6.3", as a real Windows 10 keeps it).
+WindowsOsVersion DefaultWindowsOsVersion(WindowsGuestArch arch);
+// DxDiag's szOSEnglish / szOSExEnglish for that version: "Windows 7 Professional 64-bit (6.1, Build 7601)"
+// and the same followed by " Service Pack 1" when there is one.
+std::string WindowsOsEnglish(const WindowsOsVersion& os);
+std::string WindowsOsExEnglish(const WindowsOsVersion& os);
 
 // The one place an executor seeds the registry: Ensure() runs SeedWindowsRegistry(identity()) the
 // first time and does nothing after. Each executor owns one and calls Ensure() before every

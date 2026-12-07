@@ -90,10 +90,14 @@ std::shared_ptr<DxDiag> BuildTree() {
     auto d = std::make_shared<DxDiag>();
     const int root = d->Add(-1, "");
     const int sys = d->Add(root, "DxDiag_SystemInfo");
-    d->U4(sys, "dwOSMajorVersion", 6); d->U4(sys, "dwOSMinorVersion", 1); d->U4(sys, "dwOSBuildNumber", 7601);
+    // The Windows the x86 executor reports (GetVersionEx, registry): one source, DefaultWindowsOsVersion.
+    const WindowsOsVersion os = DefaultWindowsOsVersion(WindowsGuestArch::X86);
+    d->U4(sys, "dwOSMajorVersion", os.major); d->U4(sys, "dwOSMinorVersion", os.minor); d->U4(sys, "dwOSBuildNumber", os.build);
+    d->Str(sys, "szOSEnglish", WindowsOsEnglish(os)); d->Str(sys, "szOSExEnglish", WindowsOsExEnglish(os));
+    d->Str(sys, "szCSDVersion", os.csd_version);
     d->U4(sys, "dwDirectXVersionMajor", 9); d->U4(sys, "dwDirectXVersionMinor", 0); d->Str(sys, "szDirectXVersionLetter", "c");
     d->Str(sys, "szDirectXVersionEnglish", "DirectX 9.0c"); d->Str(sys, "szProcessorEnglish", HostCpuName()); // = registry ProcessorNameString
-    d->Str(sys, "szPhysicalMemoryEnglish", "4096MB RAM"); // matches GlobalMemoryStatus (4095 MB) d->Str(sys, "szOSEnglish", "Windows 7");
+    d->Str(sys, "szPhysicalMemoryEnglish", "4096MB RAM"); // matches GlobalMemoryStatus (4095 MB)
     const int disp = d->Add(root, "DxDiag_DisplayDevices");
     const int dev = d->Add(disp, "0");
     const std::string vram_text = std::to_string(macky::kMax32BitReportedVramMB) + ".0 MB";
