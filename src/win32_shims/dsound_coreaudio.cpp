@@ -1,5 +1,7 @@
 #include "macky/dsound.hpp"
 
+#include "macky/dev_console.hpp"
+
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 
@@ -675,6 +677,22 @@ public:
     }
 
 private:
+    // Cumulative since start (never reset, unlike the [audio-dump] stats) and published to the dev
+    // console as audio.dropped.ms / audio.dropped.count. Producer thread only, under list_mutex_:
+    // no new lock, and with the console off this is one relaxed load and a branch.
+    void PublishDropCounters(uint32_t dropped_frames) {
+        if (dropped_frames > 0) {
+            total_dropped_frames_ += dropped_frames;
+            ++total_drop_events_;
+        }
+        if (!devconsole::CountersEnabled()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (dropped_frames == 0 && now - last_drop_publish_ < std::chrono::milliseconds(100)) return;
+        last_drop_publish_ = now;
+        devconsole::PublishCounter("audio.dropped.ms", 1000.0 * static_cast<double>(total_dropped_frames_) / kSampleRate);
+        devconsole::PublishCounter("audio.dropped.count", static_cast<double>(total_drop_events_));
+    }
+
     // Mixes min(frames, FIFO room, mix_limit, one step) into the FIFO and moves the buffers past
     // the rest without mixing it (a cut, with fades).
     void MixOrSkip(uint32_t frames, uint32_t mix_limit) {
@@ -687,6 +705,7 @@ private:
         st_produced_.fetch_add(frames, std::memory_order_relaxed);
         st_drop_full_.fetch_add(std::min(frames, kMaxMixStepFrames) - mix_frames, std::memory_order_relaxed);
         st_drop_cap_.fetch_add(frames - std::min(frames, kMaxMixStepFrames), std::memory_order_relaxed);
+        PublishDropCounters(frames - mix_frames);
 
         mix_scratch_.resize(kMixChunkFrames * 8u);
         out_scratch_.resize(kMixChunkFrames * output_channels_);
@@ -974,6 +993,8 @@ private:
     std::atomic<bool> dump_stop_{false};
     std::atomic<uint64_t> st_produced_{0}, st_drop_full_{0}, st_drop_cap_{0}, st_underruns_{0},
         st_silent_{0}, st_device_{0}, st_wait_us_{0}, st_wait_timeouts_{0};
+    uint64_t total_dropped_frames_ = 0, total_drop_events_ = 0; // producer only (see PublishDropCounters)
+    std::chrono::steady_clock::time_point last_drop_publish_{};
     std::chrono::steady_clock::time_point st_last_{std::chrono::steady_clock::now()};
 };
 

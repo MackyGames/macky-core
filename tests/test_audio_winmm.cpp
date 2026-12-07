@@ -1,3 +1,4 @@
+#include "macky/dev_console.hpp"
 #include "macky/dsound.hpp"
 #include "macky/win32_vfs.hpp"
 #include "macky/winmm.hpp"
@@ -634,6 +635,39 @@ void TestNoWaitSkipsOnlyBeyondPending(const fs::path& tmp) {
     StopSawtooth(rig);
 }
 
+// audio.dropped.ms / audio.dropped.count: cumulative, published only with the console counters on.
+void TestDroppedCounters(const fs::path& tmp) {
+    auto find = [](macky::devconsole::detail::CounterTable& t, const char* n, double& v) {
+        for (const auto& c : t.Snapshot()) if (c.name == n) { v = c.value; return true; }
+        return false;
+    };
+    macky::devconsole::detail::CounterTable table;
+    macky::devconsole::detail::g_counters.store(&table, std::memory_order_release);
+    double ms = -1, count = -1;
+    {   // No drops: the first mix publishes both at 0.
+        SawtoothRig rig = StartSawtooth(tmp / "drop0.wav");
+        CHECK(rig.ds->AdvanceClockNoWait(441, 2205) == 441);
+        CHECK(find(table, "audio.dropped.ms", ms) && find(table, "audio.dropped.count", count));
+        CHECK(ms == 0.0 && count == 0.0);
+        StopSawtooth(rig);
+    }
+    {   // A 1 s jump over a full FIFO drops everything beyond max_pending.
+        SawtoothRig rig = StartSawtooth(tmp / "drop1.wav");
+        constexpr uint32_t kMaxPending = 2205;
+        uint32_t filled = 0;
+        for (uint32_t d = 0; (d = rig.ds->AdvanceClockNoWait(4410 - filled, kMaxPending)) > 0;) filled += d;
+        const uint32_t offered = (4410 - filled) + 44100;
+        const uint32_t done = rig.ds->AdvanceClockNoWait(offered, kMaxPending);
+        // done includes the skipped frames; max_pending (50 ms) stays pending, the rest of the 1 s jump
+        // is dropped except what still fits under the high-water mark (<= ~80 ms).
+        CHECK(done == offered - kMaxPending);
+        CHECK(find(table, "audio.dropped.ms", ms) && find(table, "audio.dropped.count", count));
+        CHECK(ms > 850.0 && ms <= 1000.0 * (offered - kMaxPending) / 44100.0 && count >= 1.0);
+        StopSawtooth(rig);
+    }
+    macky::devconsole::detail::g_counters.store(nullptr, std::memory_order_release);
+}
+
 } // namespace
 
 int main() {
@@ -654,6 +688,7 @@ int main() {
     TestFastGuestClockBackpressure(tmp);
     TestWallClockNoWaitKeepsCadence(tmp);
     TestNoWaitSkipsOnlyBeyondPending(tmp);
+    TestDroppedCounters(tmp);
 
     fs::remove_all(tmp);
     std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";
