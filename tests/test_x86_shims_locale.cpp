@@ -426,6 +426,73 @@ void TestGuestErrors() {
     std::cout << "[test_x86_shims_locale] errores y bordes OK\n";
 }
 
+// GetACP / GetOEMCP / locale names / GetLocaleInfoEx / CP_ACP follow macky::SetGuestLcid through the real imports; with the
+// default LCID (0x0409) every answer is what the executor always gave (1252, 437, en-US). GetVersionExW reads the common helper.
+void TestGuestFollowsGuestLcid() {
+    struct Case { uint32_t lcid; const char16_t* name; uint32_t acp, oem; const char16_t* eng_lang; uint16_t ch_e4; };
+    const Case cases[] = {
+        {0x0409, u"en-US", 1252, 437, u"English", 0x00E4},  // default: unchanged
+        {0x0C0A, u"es-ES", 1252, 850, u"Spanish", 0x00E4},  // es-ES (modern sort id; the x86 table row is 0x040a)
+        {0x0419, u"ru-RU", 1251, 866, u"Russian", 0x0434},  // cp1251: byte 0xE4 is Cyrillic "d"
+    };
+    for (const Case& c : cases) {
+        macky::SetGuestLcid(c.lcid);
+        Guest g;
+        const uint32_t k_lang = kBuf + 0xA0, k_ch = kBuf + 0xE0, k_name = kBuf + 0x40, k_num = kBuf + 0x80;
+        g.Bytes(kIn, c.name, 2 * (std::char_traits<char16_t>::length(c.name) + 1));
+        g.Str(kIn2, "\xE4");
+        g.Call("GetACP", {}, kRes + 0);
+        g.Call("GetOEMCP", {}, kRes + 4);
+        g.Call("GetUserDefaultLocaleName", {kBuf, 16}, kRes + 8);
+        g.Call("LCIDToLocaleName", {c.lcid, k_name, 16, 0}, kRes + 12);
+        g.Call("LocaleNameToLCID", {kIn, 0}, kRes + 16);
+        g.Call("GetLocaleInfoEx", {kIn, 0x20000000u | 0x1004u, k_num, 2}, kRes + 20);
+        g.Call("GetLocaleInfoEx", {0, 0x1001, k_lang, 32}, kRes + 24);
+        g.Call("MultiByteToWideChar", {0, 0, kIn2, 1, k_ch, 2}, kRes + 28);
+        g.Call("GetLocaleInfoA", {0x0409, 0x0B, kBuf + 0x100, 8}, kRes + 32); // explicit LCID keeps its own row (en-US OEM)
+        auto run = Execute(g);
+        assert(run->Rd(kRes + 0) == c.acp && run->Rd(kRes + 4) == c.oem);
+        const uint32_t n = static_cast<uint32_t>(std::char_traits<char16_t>::length(c.name)) + 1;
+        char16_t got[16] = {};
+        assert(run->Rd(kRes + 8) == n && run->exec.ReadGuestBytes(kBuf, got, 2 * n) && std::u16string(got) == c.name);
+        std::memset(got, 0, sizeof(got));
+        assert(run->Rd(kRes + 12) == n && run->exec.ReadGuestBytes(k_name, got, 2 * n) && std::u16string(got) == c.name);
+        const macky::locale_data::LocaleId* id = macky::locale_data::FindByLcid(c.lcid);
+        assert(id && run->Rd(kRes + 16) == id->lcid);
+        assert(run->Rd(kRes + 20) == 2u && (run->Rd(k_num) & 0xFFFFu) == c.acp);
+        char16_t lang[32] = {};
+        assert(run->exec.ReadGuestBytes(k_lang, lang, sizeof(lang)) && std::u16string(lang) == c.eng_lang);
+        uint16_t ch = 0;
+        assert(run->Rd(kRes + 28) == 1u && run->exec.ReadGuestBytes(k_ch, &ch, 2) && ch == c.ch_e4); // CP_ACP follows GetACP
+        assert(run->Rd(kRes + 32) == 4u && run->Str(kBuf + 0x100) == "437");
+    }
+    macky::SetGuestLcid(macky::kDefaultGuestLcid);
+
+    // An unknown locale name fails like Windows (0 + ERROR_INVALID_PARAMETER), not as en-US.
+    {
+        Guest g;
+        g.Bytes(kIn, u"xx-YY", 12);
+        g.Call("LocaleNameToLCID", {kIn, 0}, kRes + 0);
+        macky::SetLastError(0);
+        auto run = Execute(g);
+        assert(run->Rd(kRes + 0) == 0u);
+    }
+
+    // GetVersionExW / GetVersion equal DefaultWindowsOsVersion(x86), unchanged: 6.1.7601.
+    const macky::WindowsOsVersion os = macky::DefaultWindowsOsVersion(macky::WindowsGuestArch::X86);
+    assert(os.major == 6 && os.minor == 1 && os.build == 7601);
+    Guest g;
+    const uint32_t sz = 276; // OSVERSIONINFOW
+    g.Bytes(kBuf2, &sz, 4);
+    g.Call("GetVersionExW", {kBuf2}, kRes + 0);
+    g.Call("GetVersion", {}, kRes + 4);
+    auto run = Execute(g);
+    assert(run->Rd(kRes + 0) == 1u);
+    assert(run->Rd(kBuf2 + 4) == os.major && run->Rd(kBuf2 + 8) == os.minor && run->Rd(kBuf2 + 12) == os.build && run->Rd(kBuf2 + 16) == 2u);
+    assert(run->Rd(kRes + 4) == 0x1DB10106u);
+    std::cout << "[test_x86_shims_locale] GetACP, nombres de locale y GetLocaleInfoEx siguen SetGuestLcid (0x0409 / 0x0C0A / 0x0419) OK\n";
+}
+
 } // namespace
 
 // The x86 NLS table and the identity table shared with x64 must agree on code pages and primary language.
@@ -447,6 +514,7 @@ int main() {
     TestCodePages();
     TestGuestSuccessCalls();
     TestGuestErrors();
+    TestGuestFollowsGuestLcid();
     std::cout << "[test_x86_shims_locale] OK\n";
     return 0;
 }

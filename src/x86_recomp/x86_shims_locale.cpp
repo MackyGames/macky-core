@@ -10,6 +10,8 @@
 
 #include "x86_shims_locale.hpp"
 
+#include "macky/win32_locale_data.hpp"
+
 #include "x86_com.hpp"
 
 #include "macky/win32_keyboard.hpp"
@@ -55,6 +57,16 @@ const Row* FindRow(uint32_t lcid) {
         if (r.lcid == lcid) return &r;
     }
     return nullptr;
+}
+
+// ANSI / OEM code page of a row: one source, macky::locale_data (the table x64 reads too).
+uint32_t RowAcp(const Row& r) {
+    const locale_data::LocaleId* id = locale_data::FindByLcidOrLanguage(r.lcid);
+    return id ? id->acp : 1252u;
+}
+uint32_t RowOemcp(const Row& r) {
+    const locale_data::LocaleId* id = locale_data::FindByLcidOrLanguage(r.lcid);
+    return id ? id->oemcp : 437u;
 }
 
 std::vector<std::string_view> Split(std::string_view s, char sep) {
@@ -150,8 +162,9 @@ struct CpInfo {
 
 CpInfo LookupCp(uint32_t cp) {
     switch (cp) {
-        case 0u: case 3u: case 1252u: return {CpKind::k1252, kCFStringEncodingInvalidId, false}; // CP_ACP / CP_THREAD_ACP: the guest ANSI page
-        case 1u: cp = 437u; break;                                                                // CP_OEMCP (GetOEMCP says 437)
+        case 0u: case 3u: cp = nls::AnsiCodePage(0u); if (cp == 1252u) return {CpKind::k1252, kCFStringEncodingInvalidId, false}; break; // CP_ACP / CP_THREAD_ACP: GetACP of the guest language
+        case 1u: cp = nls::OemCodePage(0u); break;                                                // CP_OEMCP: GetOEMCP of the guest language
+        case 1252u: return {CpKind::k1252, kCFStringEncodingInvalidId, false};
         case 2u: cp = 10000u; break;                                                              // CP_MACCP
         case 65001u: return {CpKind::kUtf8, kCFStringEncodingInvalidId, false};
         case 20127u: return {CpKind::kAscii, kCFStringEncodingInvalidId, false};
@@ -426,8 +439,13 @@ bool Utf16ToMultiByte(uint32_t cp, uint32_t flags, const char16_t* src, int32_t 
 
 uint32_t ResolveLcid(uint32_t lcid) {
     if (lcid == 0u || lcid == 0x0400u || lcid == 0x0800u || lcid == 0x007Fu) {
+        // The guest language goes through the same lookup as an explicit LCID (0x0C0A es-ES -> the es row).
         const uint32_t g = GetGuestLcid();
-        return FindRow(g) ? g : 0x0409u;
+        if (FindRow(g)) return g;
+        for (const Row& r : kRows) {
+            if ((g >> 16) == 0u && (r.lcid & 0x3FFu) == (g & 0x3FFu)) return r.lcid;
+        }
+        return 0x0409u;
     }
     if (FindRow(lcid)) return lcid;
     // A sublanguage the table lacks (es-CO 0x240a, fr-CA 0x0c0c, ...): the first row of the same
@@ -447,7 +465,26 @@ std::vector<uint32_t> SupportedLcids() {
 
 uint32_t AnsiCodePage(uint32_t lcid) {
     const Row* r = FindRow(ResolveLcid(lcid));
-    return r ? r->acp : 0u;
+    return r ? RowAcp(*r) : 0u;
+}
+
+uint32_t OemCodePage(uint32_t lcid) {
+    const Row* r = FindRow(ResolveLcid(lcid));
+    return r ? RowOemcp(*r) : 0u;
+}
+
+bool LcidToLocaleName(uint32_t lcid, std::string& name) {
+    if (lcid == 0u || lcid == 0x0400u || lcid == 0x0800u) lcid = GetGuestLcid(); // LOCALE_USER_DEFAULT / SYSTEM_DEFAULT
+    const locale_data::LocaleId* id = locale_data::FindByLcid(lcid);
+    if (!id) id = locale_data::FindByLcidOrLanguage(lcid); // a sublanguage the table lacks: the language's first row
+    if (!id) return false;
+    name = id->name;
+    return true;
+}
+
+uint32_t LocaleNameToLcid(const std::string& name) {
+    const locale_data::LocaleId* id = locale_data::FindByName(name);
+    return id ? id->lcid : 0u;
 }
 
 namespace {
@@ -503,7 +540,7 @@ bool LocaleInfo(uint32_t lcid_in, uint32_t lctype, std::string& out) {
         case 0x0008: out = r->native_ctry; return true;
         case 0x0009: out = Fmt("%04x", r->lcid); return true;                                 // IDEFAULTLANGUAGE
         case 0x000A: return num(r->country);                                                  // IDEFAULTCOUNTRY
-        case 0x000B: return num(r->oemcp);                                                    // IDEFAULTCODEPAGE
+        case 0x000B: return num(RowOemcp(*r));                                                    // IDEFAULTCODEPAGE
         case 0x000C: out = r->list; return true;
         case 0x000D: return num(r->measure);
         case 0x000E: out = r->dec; return true;
@@ -548,7 +585,7 @@ bool LocaleInfo(uint32_t lcid_in, uint32_t lctype, std::string& out) {
         case 0x1001: out = r->eng_lang; return true;                                          // SENGLANGUAGE
         case 0x1002: out = r->eng_ctry; return true;                                          // SENGCOUNTRY
         case 0x1003: out = r->tfmt; return true;                                              // STIMEFORMAT
-        case 0x1004: return num(r->acp);                                                      // IDEFAULTANSICODEPAGE
+        case 0x1004: return num(RowAcp(*r));                                                      // IDEFAULTANSICODEPAGE
         case 0x1005: return num(std::strncmp(r->tfmt, "tt", 2) == 0 ? 1 : 0);                 // ITIMEMARKPOSN
         case 0x1006: out = r->ymfmt; return true;                                             // SYEARMONTH
         case 0x1007: case 0x1008: out = ""; return true;                                      // SENGCURRNAME, SNATIVECURRNAME (not modeled)
@@ -950,7 +987,7 @@ void GetLocaleInfoImpl(HybridCpuState& cpu, X86HybridExecutor& e, bool wide, uin
     }
     std::vector<uint8_t> bytes;
     uint32_t err = 0;
-    const uint32_t cp = (lctype_in & kLocaleUseCpAcp) ? 1252u : nls::AnsiCodePage(lcid);
+    const uint32_t cp = (lctype_in & kLocaleUseCpAcp) ? nls::AnsiCodePage(0u) : nls::AnsiCodePage(lcid);
     std::u16string w = u;
     w.push_back(u'\0');
     if (!nls::Utf16ToMultiByte(cp, 0, w.data(), static_cast<int32_t>(w.size()), nullptr, nullptr, bytes, err)) { Fail(cpu, err); return; }
@@ -1216,6 +1253,54 @@ void RegisterLocaleShims(X86HybridExecutor& exec) {
         GetLocaleInfoImpl(cpu, e, true, a[0], a[1], a[2], a[3]);
         return true;
     });
+    // GetLocaleInfoEx(name, LCType, buf, cch): the same values as GetLocaleInfoW for the named locale (null = user default).
+    exec.RegisterImportHandler("GetLocaleInfoEx", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[4]{};
+        if (!PopN(cpu, e, a, 4)) return false;
+        uint32_t lcid = 0u; // LOCALE_USER_DEFAULT
+        if (a[0]) {
+            std::u16string n;
+            if (!ReadGuestWideText(e, a[0], -1, n)) { Fail(cpu, 87u); return true; }
+            if (!n.empty() && n.back() == u'\0') n.pop_back();
+            lcid = nls::LocaleNameToLcid(nls::ToUtf8(n));
+            if (!n.empty() && lcid == 0u) { Fail(cpu, 87u); return true; }
+        }
+        GetLocaleInfoImpl(cpu, e, true, lcid, a[1], a[2], a[3]);
+        return true;
+    });
+    // int LCIDToLocaleName(LCID, LPWSTR, int cch, DWORD flags) / LCID LocaleNameToLCID(LPCWSTR, DWORD flags)
+    exec.RegisterImportHandler("LCIDToLocaleName", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[4]{};
+        if (!PopN(cpu, e, a, 4)) return false;
+        std::string name;
+        if (!nls::LcidToLocaleName(a[0], name)) { Fail(cpu, 87u); return true; }
+        const std::u16string w = nls::FromUtf8(name) + u'\0';
+        WriteResult(cpu, e, a[1], a[2], w.data(), static_cast<uint32_t>(w.size()), 2);
+        return true;
+    });
+    exec.RegisterImportHandler("LocaleNameToLCID", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[2]{};
+        if (!PopN(cpu, e, a, 2)) return false;
+        if (!a[0]) { cpu.regs[0] = GetGuestLcid(); return true; } // LOCALE_NAME_USER_DEFAULT
+        std::u16string n;
+        if (!ReadGuestWideText(e, a[0], -1, n)) { Fail(cpu, 87u); return true; }
+        if (!n.empty() && n.back() == u'\0') n.pop_back();
+        const uint32_t lcid = n.empty() ? 0x007Fu : nls::LocaleNameToLcid(nls::ToUtf8(n)); // L"" is the invariant locale
+        if (lcid == 0u) { Fail(cpu, 87u); return true; }
+        cpu.regs[0] = lcid;
+        return true;
+    });
+    for (const char* dn : {"GetUserDefaultLocaleName", "GetSystemDefaultLocaleName"}) {
+        exec.RegisterImportHandler(dn, [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+            uint32_t a[2]{}; // buf, cch
+            if (!PopN(cpu, e, a, 2)) return false;
+            std::string name;
+            if (!nls::LcidToLocaleName(0u, name)) name = "en-US";
+            const std::u16string w = nls::FromUtf8(name) + u'\0';
+            WriteResult(cpu, e, a[0], a[1], w.data(), static_cast<uint32_t>(w.size()), 2);
+            return true;
+        });
+    }
     exec.RegisterImportHandler("IsValidLocale", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
         uint32_t a[2]{}; // Locale, dwFlags (LCID_INSTALLED 1 / LCID_SUPPORTED 2)
         if (!PopN(cpu, e, a, 2)) return false;

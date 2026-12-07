@@ -1,4 +1,6 @@
 #include "macky/win32_keyboard.hpp"
+#include "macky/win32_registry.hpp"
+#include "x86_shims_locale.hpp"
 #include "macky/host_dialog.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/x86_hybrid.hpp"
@@ -1047,8 +1049,9 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
-    RegisterImportHandler("GetACP", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = 1252u; return true; });
-    RegisterImportHandler("GetOEMCP", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = 437u; return true; });
+    // Code pages of the guest language (SetGuestLcid; macky::locale_data): 1252 / 437 by default, as before.
+    RegisterImportHandler("GetACP", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = nls::AnsiCodePage(0u); return true; });
+    RegisterImportHandler("GetOEMCP", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = nls::OemCodePage(0u); return true; });
     RegisterImportHandler("IsValidCodePage", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t cp = 0; if (!exec.Pop32(cpu, cp)) return false; (void)cp; cpu.regs[0] = 1; return true;
     });
@@ -1162,7 +1165,12 @@ void X86HybridExecutor::RegisterKernelShims() {
         cpu.regs[0] = type;
         return true;
     });
-    RegisterImportHandler("GetVersion", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool { cpu.regs[0] = 0x1DB10106u; return true; });
+    // The Windows the x86 guest runs on: DefaultWindowsOsVersion (6.1.7601), the same source the registry and DxDiag read.
+    RegisterImportHandler("GetVersion", [](HybridCpuState& cpu, X86HybridExecutor&) -> bool {
+        const WindowsOsVersion os = DefaultWindowsOsVersion(WindowsGuestArch::X86);
+        cpu.regs[0] = (os.build << 16) | ((os.minor & 0xFFu) << 8) | (os.major & 0xFFu);
+        return true;
+    });
     RegisterImportHandler("GetVersionExA", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t ptr_va = 0;
         if (!exec.Pop32(cpu, ptr_va)) return false;
@@ -1173,9 +1181,10 @@ void X86HybridExecutor::RegisterKernelShims() {
                 std::vector<uint8_t> zeros(sz - 4, 0);
                 exec.WriteGuestBytes(ptr_va + 4, zeros.data(), zeros.size());
             }
-            exec.WriteGuestU32(ptr_va + 4, 6u);    // dwMajorVersion = 6 (Win7)
-            exec.WriteGuestU32(ptr_va + 8, 1u);    // dwMinorVersion = 1
-            exec.WriteGuestU32(ptr_va + 12, 7601u);// dwBuildNumber
+            const WindowsOsVersion os = DefaultWindowsOsVersion(WindowsGuestArch::X86);
+            exec.WriteGuestU32(ptr_va + 4, os.major);
+            exec.WriteGuestU32(ptr_va + 8, os.minor);
+            exec.WriteGuestU32(ptr_va + 12, os.build);
             exec.WriteGuestU32(ptr_va + 16, 2u);   // VER_PLATFORM_WIN32_NT
         }
         cpu.regs[0] = 1u;
@@ -1191,10 +1200,11 @@ void X86HybridExecutor::RegisterKernelShims() {
                 std::vector<uint8_t> zeros(sz - 4, 0);
                 exec.WriteGuestBytes(ptr_va + 4, zeros.data(), zeros.size());
             }
-            exec.WriteGuestU32(ptr_va + 4, 6u);
-            exec.WriteGuestU32(ptr_va + 8, 1u);
-            exec.WriteGuestU32(ptr_va + 12, 7601u);
-            exec.WriteGuestU32(ptr_va + 16, 2u);
+            const WindowsOsVersion os = DefaultWindowsOsVersion(WindowsGuestArch::X86);
+            exec.WriteGuestU32(ptr_va + 4, os.major);
+            exec.WriteGuestU32(ptr_va + 8, os.minor);
+            exec.WriteGuestU32(ptr_va + 12, os.build);
+            exec.WriteGuestU32(ptr_va + 16, 2u);   // VER_PLATFORM_WIN32_NT
         }
         cpu.regs[0] = 1u;
         return true;
@@ -2849,26 +2859,8 @@ void X86HybridExecutor::RegisterKernelShims() {
         std::string s = win32kbd::LocaleInfoString(lctype);
         return s.empty() ? std::string("en-US") : s;
     };
-    for (const char* dn2 : {"GetUserDefaultLocaleName", "GetSystemDefaultLocaleName"}) {
-        RegisterImportHandler(dn2, [write_wstr_n](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-            uint32_t buf = 0, cch = 0;
-            if (!exec.Pop32(cpu, buf) || !exec.Pop32(cpu, cch)) return false;
-            cpu.regs[0] = write_wstr_n(exec, buf, cch, "en-US");
-            return true;
-        });
-    }
-    RegisterImportHandler("LCIDToLocaleName", [write_wstr_n](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t lcid = 0, buf = 0, cch = 0, flags = 0;
-        if (!exec.Pop32(cpu, lcid) || !exec.Pop32(cpu, buf) || !exec.Pop32(cpu, cch) || !exec.Pop32(cpu, flags)) return false;
-        (void)lcid; (void)flags;
-        cpu.regs[0] = write_wstr_n(exec, buf, cch, "en-US");
-        return true;
-    });
-    RegisterImportHandler("LocaleNameToLCID", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t name = 0, flags = 0;
-        if (!exec.Pop32(cpu, name) || !exec.Pop32(cpu, flags)) return false;
-        (void)name; (void)flags; cpu.regs[0] = 0x0409u; return true;
-    });
+    // GetUserDefaultLocaleName / GetSystemDefaultLocaleName / LCIDToLocaleName / LocaleNameToLCID / GetLocaleInfoEx live in
+    // x86_shims_locale.cpp (locale_data, following SetGuestLcid).
     // LOCALE_RETURN_NUMBER (0x20000000): the numeric value goes into the buffer as a DWORD.
     constexpr uint32_t kLocaleReturnNumber = 0x20000000u;
     RegisterImportHandler("GetLocaleInfoA", [write_astr_n, locale_str_for_type](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
@@ -2884,7 +2876,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         cpu.regs[0] = write_astr_n(exec, buf, cch, value.c_str());
         return true;
     });
-    for (const char* liw4 : {"GetLocaleInfoW", "GetLocaleInfoEx"}) {
+    for (const char* liw4 : {"GetLocaleInfoW"}) {
         RegisterImportHandler(liw4, [write_wstr_n, locale_str_for_type](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
             uint32_t loc = 0, lctype = 0, buf = 0, cch = 0;
             if (!exec.Pop32(cpu, loc) || !exec.Pop32(cpu, lctype) || !exec.Pop32(cpu, buf) || !exec.Pop32(cpu, cch)) return false;

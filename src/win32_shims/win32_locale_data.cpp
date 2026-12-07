@@ -29,7 +29,7 @@ const LocaleId kTable[] = {
     {"de-DE", 0x0407, 1252, 850, "German", "Germany"},
     {"it-IT", 0x0410, 1252, 850, "Italian", "Italy"},
     {"pt-BR", 0x0416, 1252, 850, "Portuguese", "Brazil"},
-    {"pt-PT", 0x0816, 1252, 850, "Portuguese", "Portugal"},
+    {"pt-PT", 0x0816, 1252, 860, "Portuguese", "Portugal"},
     {"nl-NL", 0x0413, 1252, 850, "Dutch", "Netherlands"},
     {"sv-SE", 0x041D, 1252, 850, "Swedish", "Sweden"},
     {"da-DK", 0x0406, 1252, 850, "Danish", "Denmark"},

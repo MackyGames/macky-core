@@ -13,7 +13,7 @@ namespace macky {
 
 // EnumSystemLocalesA, GetLocaleInfoA/W, IsValidLocale, IsValidCodePage, CompareStringA/W,
 // GetStringTypeA/W, LCMapStringA/W, GetDateFormatA/W, GetTimeFormatA/W,
-// MultiByteToWideChar, WideCharToMultiByte. GetACP/GetCPInfo are NOT touched (still 1252).
+// MultiByteToWideChar, WideCharToMultiByte. GetACP/GetOEMCP and the locale-name imports live in x86_shims_kernel.cpp and read nls::AnsiCodePage(0) / locale_data.
 void RegisterLocaleShims(X86HybridExecutor& exec);
 
 namespace nls {
@@ -32,7 +32,12 @@ uint32_t ResolveLcid(uint32_t lcid);
 std::vector<uint32_t> SupportedLcids();
 // Value of one LCTYPE (flags already stripped) as UTF-8; false for an unknown LCTYPE.
 bool LocaleInfo(uint32_t lcid, uint32_t lctype, std::string& utf8);
-uint32_t AnsiCodePage(uint32_t lcid); // IDEFAULTANSICODEPAGE of the locale (0 if unknown)
+uint32_t AnsiCodePage(uint32_t lcid); // IDEFAULTANSICODEPAGE of the locale (0 if unknown); lcid 0 = guest language (GetACP)
+uint32_t OemCodePage(uint32_t lcid);  // IDEFAULTCODEPAGE (GetOEMCP for lcid 0)
+// Locale names for LCIDToLocaleName / LocaleNameToLCID / GetLocaleInfoEx, from macky::locale_data (the table x64 uses).
+// LocaleNameToLcid: 0 when the name is unknown.
+bool LcidToLocaleName(uint32_t lcid, std::string& name);
+uint32_t LocaleNameToLcid(const std::string& name);
 bool IsValidCodePage(uint32_t cp);
 
 // Linguistic comparison (CSTR_*); 0 with `error` set on invalid flags.
