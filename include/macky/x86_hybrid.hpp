@@ -128,6 +128,13 @@ public:
     bool IsGuestRangeMapped(uint32_t va, size_t size) const;
     // Host pointer for a committed guest range, nullptr otherwise. Valid until the next LoadPe.
     uint8_t* TranslateGuestPtr(uint32_t va, size_t size = 1);
+    // Host pointer to write [va, va + size) directly (a ReadFile target without a bounce buffer):
+    // the same validity rule as WriteGuestBytes, nullptr if the range is not committed or if
+    // MACKY_WATCH_WRITE is on (the caller then falls back to WriteGuestBytes, which reports the hit).
+    uint8_t* GuestSpan(uint32_t va, size_t size) {
+        if (watch_write_va_ || (!InMainWindow(va, size) && !IsGuestRangeMapped(va, size))) return nullptr;
+        return memory_.data() + va;
+    }
 
     bool Push32(HybridCpuState& cpu, uint32_t val) {
         cpu.regs[4] -= 4;
