@@ -900,7 +900,10 @@ void LockRangeFrame(Script& s, Env& env, Lot4& lot) {
                               "pipeline.compile.wait.ms", "pipeline.compile.async.ms", "upload.texture.ms"}) {
             if (!names.count(n)) { std::cerr << "missing counter " << n << "\n"; assert(false); }
         }
-        assert(t->Snapshot().size() == 15);
+        // The executor's own x86.unwind.* totals may come too (ScheduleNext, once a second).
+        size_t bridge_counters = 0;
+        for (const std::string& n : names) bridge_counters += n.rfind("x86.unwind.", 0) == 0 ? 0u : 1u;
+        assert(bridge_counters == 15);
     });
     s.Host([] { std::cout << "[test_d3d9_bridge] lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.\n"; });
 }

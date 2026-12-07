@@ -337,6 +337,8 @@ inline void PublishFrame(uint64_t draws_in_frame = kDrawsUnknown) {
 // The x86 D3D9 bridge (X86D3D9 Present) publishes the same gpu.mem.* and pipeline.cache.* /
 // pipeline.compile.inflight names (values: see there) plus pipeline.msl.refusals (MSL translations
 // skipped because an earlier run remembered a refusal).
+// The x86 hybrid executor (ScheduleNext, emulation thread) publishes x86.unwind.* totals: host
+// C++ exceptions that unwound lifted native frames, by kind (see X86HybridExecutor::LiftedStats).
 inline void PublishCounter(const char* name, double value) {
     detail::CounterTable* t = detail::g_counters.load(std::memory_order_relaxed);
     if (t) t->Set(name, value);

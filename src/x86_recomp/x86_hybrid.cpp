@@ -90,6 +90,10 @@ constexpr uint32_t kStackTopOffset = 0x01F00000u;
 constexpr uint32_t kReturnSentinel = 0xDEAD0000u;
 // Return addresses planted while lifted code hands a frame to the interpreter: base + 4 * depth.
 constexpr uint32_t kNativeReturnBase = 0xDEAE0000u;
+// s.eip while a PendingUnwind goes back through lifted frames: no RetCheck matches it (they
+// compare with return addresses in the image), so each frame hands it to s.interp, which returns
+// at once. Outside kNativeReturnBase's range (depth < 0x3FFF).
+constexpr uint32_t kUnwindEip = 0xDEAF0000u;
 // Nested interpreter runs under lifted code beyond which RunLoop no longer enters lifted code,
 // and the host stack it keeps free: each interpreter <-> lifted level costs a few KB of host stack
 // (RunLoop, the hooks, lifted frames), and the main guest thread runs on its caller's stack (a
@@ -1192,11 +1196,16 @@ void X86HybridExecutor::RegisterBuiltinShims() {
 }
 
 bool X86HybridExecutor::QueueGuestApc(uint32_t thread_handle, uint32_t pfn, uint32_t data) {
+    return QueueGuestApc(thread_handle, pfn, std::vector<uint32_t>{data});
+}
+
+bool X86HybridExecutor::QueueGuestApc(uint32_t thread_handle, uint32_t pfn, std::vector<uint32_t> args) {
+    const uint32_t data = args.empty() ? 0u : args[0];
     if (thread_handle == 0xFFFFFFFEu) thread_handle = CurrentThreadHandle();
     for (auto& t : threads_) {
         if (t.handle != thread_handle) continue;
         if (t.finished || !pfn) return false;
-        t.apcs.emplace_back(pfn, data);
+        t.apcs.emplace_back(pfn, std::move(args));
         if (TraceThreads()) std::fprintf(stderr, "[thread] apc queued tid=%u pfn=0x%08x data=0x%08x pending=%zu by tid=%u\n", t.tid, pfn, data, t.apcs.size(), CurrentThreadId());
         return true;
     }
@@ -1218,10 +1227,12 @@ void X86HybridExecutor::DeliverPendingApcs() {
     if (current_thread_idx_ >= threads_.size()) return;
     auto& q = threads_[current_thread_idx_].apcs;
     if (q.empty()) return;
-    const auto [pfn, data] = q.front();
+    const uint32_t pfn = q.front().first;
+    std::vector<uint32_t> args = std::move(q.front().second);
     q.pop_front();
+    const uint32_t data = args.empty() ? 0u : args[0];
     if (TraceThreads()) std::fprintf(stderr, "[thread] apc run tid=%u pfn=0x%08x data=0x%08x\n", CurrentThreadId(), pfn, data);
-    CallGuest(pfn, {data}, [](HybridCpuState& cpu, X86HybridExecutor& exec) {
+    CallGuest(pfn, std::move(args), [](HybridCpuState& cpu, X86HybridExecutor& exec) {
         cpu.regs[0] = 0xC0u; // WAIT_IO_COMPLETION once the last APC ran
         if (exec.HasPendingApc()) exec.DeliverPendingApcs();
     });
@@ -1755,6 +1766,18 @@ bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCa
         current_step_ = step;
         return true;
     }
+    if (pending_unwind_.kind != PendingUnwind::kNone) {
+        // An outer sentinel: RunLoop takes it on to its RunNested (uncounted, as when it was thrown through here).
+        if (pending_unwind_.kind == PendingUnwind::kOuterSentinel) return true;
+        // The same as the catch above, without the exception: the frames in between returned.
+        ++lifted_stats_.native_calls;
+        pending_unwind_.kind = PendingUnwind::kNone;
+        ++lifted_stats_.abandon_returns;
+        cpu = pending_unwind_.cpu;
+        step = pending_unwind_.step;
+        current_step_ = step;
+        return true;
+    }
     ++lifted_stats_.native_calls;
     SyncFromLifted(s, cpu); // eip = the return address its RET popped
     step += s.icount;
@@ -1787,6 +1810,18 @@ uint32_t X86HybridExecutor::NextNativeReturnSentinel() const {
     return kNativeReturnBase + 4u * (nested_depth_ + 1u);
 }
 
+void X86HybridExecutor::ThrowPendingUnwind() {
+    const PendingUnwind p = pending_unwind_;
+    pending_unwind_.kind = PendingUnwind::kNone;
+    if (p.kind == PendingUnwind::kAbandon) {
+        ++lifted_stats_.abandon_throws;
+        throw LiftedAbandon{p.cpu, p.step};
+    }
+    if (p.kind != PendingUnwind::kOuterSentinel) std::abort();
+    ++lifted_stats_.outer_throws;
+    throw OuterSentinelReturn{p.sentinel, p.cpu, p.step};
+}
+
 uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, uint32_t stop, uint32_t stop_above_esp) {
     if (nested_depth_ >= 0x3FFEu) {
         HybridRunResult r;
@@ -1812,6 +1847,18 @@ uint64_t X86HybridExecutor::RunNested(HybridCpuState& cpu, uint64_t first_step, 
         r.halted_cleanly = true;
         r.steps_executed = o.step;
         ++lifted_stats_.abandoned_frames;
+    }
+    if (pending_unwind_.kind != PendingUnwind::kNone) {
+        if (pending_unwind_.kind != PendingUnwind::kOuterSentinel || pending_unwind_.sentinel != stop) {
+            return 0; // planted further out, or an abandon: the caller (a hook) passes it on
+        }
+        pending_unwind_.kind = PendingUnwind::kNone; // ours: as if its RET had come
+        cpu = pending_unwind_.cpu;
+        stopped = true;
+        r.halted_cleanly = true;
+        r.steps_executed = pending_unwind_.step;
+        ++lifted_stats_.abandoned_frames;
+        ++lifted_stats_.outer_returns;
     }
     if (!stopped) {
         const bool resume = r.error.empty() && !r.halted_cleanly && cpu.eip == kReturnSentinel;
@@ -1880,6 +1927,10 @@ void X86HybridExecutor::ReportStalledThreads(uint64_t now) {
     }
 }
 
+namespace {
+uint64_t HostThrows(const X86HybridExecutor::LiftedStats& s) { return s.abandon_throws + s.outer_throws + s.unwind_throws; }
+} // namespace
+
 void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     static const double every_s = [] {
         const char* e = std::getenv("MACKY_PERF_LOG");
@@ -1909,21 +1960,35 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     const double interp = static_cast<double>(lifted_stats_.interp_steps - last.ls.interp_steps);
     std::fprintf(stderr,
                  "[perf] step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM present/s=%.1f virt/wall=%.3f interp=%.1f%% "
-                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk clock=%s catchup=%.0fms/s idle_wait=%.0fms/s\n",
+                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk host_throws/s=%.0f clock=%s catchup=%.0fms/s idle_wait=%.0fms/s\n",
                  static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
                  static_cast<double>(frames - last.frames) / dt, static_cast<double>(virt - last.virt_us) / 1e6 / dt,
                  steps > 0 ? 100.0 * interp / steps : 0.0,
                  static_cast<double>(lifted_stats_.native_calls - last.ls.native_calls) / dt / 1e3,
                  static_cast<double>(lifted_stats_.import_calls - last.ls.import_calls) / dt / 1e3,
                  static_cast<double>(lifted_stats_.interp_handoffs - last.ls.interp_handoffs) / dt / 1e3,
+                 static_cast<double>(HostThrows(lifted_stats_) - HostThrows(last.ls)) / dt,
                  clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
                  static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
                  static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt);
     last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_};
 }
 
+// Developer console (MACKY_DEV_CONSOLE=1): host C++ exceptions through lifted frames, by kind,
+// totals since the run started. One relaxed load per thread switch while the console is off.
+void X86HybridExecutor::PublishUnwindCounters() {
+    static std::chrono::steady_clock::time_point last;
+    if (!devconsole::CountersDue(last)) return;
+    devconsole::PublishCounter("x86.unwind.abandon_return", static_cast<double>(lifted_stats_.abandon_returns));
+    devconsole::PublishCounter("x86.unwind.abandon_throw", static_cast<double>(lifted_stats_.abandon_throws));
+    devconsole::PublishCounter("x86.unwind.outer_return", static_cast<double>(lifted_stats_.outer_returns));
+    devconsole::PublishCounter("x86.unwind.outer_throw", static_cast<double>(lifted_stats_.outer_throws));
+    devconsole::PublishCounter("x86.unwind.lifted_throw", static_cast<double>(lifted_stats_.unwind_throws));
+}
+
 void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     MaybeReportPerf(step);
+    PublishUnwindCounters();
     yield_requested_ = false;
     current_step_ = step;
     const bool did_work = !slice_blocked_ || step - slice_start_step_ > 1;
@@ -1999,6 +2064,10 @@ void X86HybridExecutor::ScheduleUnderLifted(HybridCpuState& cpu, uint64_t& step)
 }
 
 void X86HybridExecutor::SwitchHostStack(size_t from, size_t to) {
+    if (pending_unwind_.kind != PendingUnwind::kNone) { // only plain returns run while one is pending
+        std::fprintf(stderr, "[x86 hybrid] thread switch during a pending lifted-frame unwind\n");
+        std::abort();
+    }
     if (fibers_.size() < threads_.size()) fibers_.resize(threads_.size());
     HostFiber& target = fibers_[to];
     if (!target.started) {
@@ -2094,7 +2163,17 @@ void X86HybridExecutor::ShutdownFibers() {
 }
 
 void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp) {
-    auto& ex = *static_cast<X86HybridExecutor*>(s.host);
+    static_cast<X86HybridExecutor*>(s.host)->InterpFromLifted(s, eip, frame_esp, true);
+}
+
+void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp, bool can_return) {
+    X86HybridExecutor& ex = *this;
+    if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
+        // A lifted frame above an unwind in progress (its RetCheck saw kUnwindEip): it returns next.
+        if (!can_return) ex.ThrowPendingUnwind();
+        s.eip = kUnwindEip;
+        return;
+    }
     if (ex.lifted_frames_.empty()) {
         std::fprintf(stderr, "[x86 hybrid] s.interp outside a lifted call: eip=0x%08x\n", eip);
         std::abort();
@@ -2104,7 +2183,7 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
     // instead of a nested interpreter run for that single step. Same steps, same scheduling.
     if (frame_esp == s.esp && eip - kTrampolineBase < kTrampolineSpan) {
         if (TrampSlot* slot = ex.FindTrampoline(eip)) {
-            ex.CallTrampolineFromLifted(s, eip, *slot, slot->name->c_str(), true);
+            ex.CallTrampolineFromLifted(s, eip, *slot, slot->name->c_str(), true, can_return);
             return;
         }
     }
@@ -2140,12 +2219,21 @@ void X86HybridExecutor::LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip
     if (Profiler().on) ++Profiler().handoffs[eip];
     ex.lifted_frames_.back().handoff_va = eip;
     uint64_t ran = 0;
-    try {
-        ran = ex.RunNested(cpu, first, stop, plant ? 0u : frame_esp);
-    } catch (...) { // this frame was abandoned (OuterSentinelReturn, LiftedAbandon...): its dead slot gets its value back
+    auto restore_dead_slot = [&] { // this frame was abandoned (OuterSentinelReturn, LiftedAbandon...): its dead slot gets its value back
         uint32_t dead = 0;
         if (plant && ex.ReadGuestU32(frame_esp, dead) && dead == stop) ex.WriteGuestU32(frame_esp, ret);
+    };
+    try {
+        ran = ex.RunNested(cpu, first, stop, plant ? 0u : frame_esp);
+    } catch (...) {
+        restore_dead_slot();
         throw;
+    }
+    if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
+        restore_dead_slot();
+        if (!can_return) ex.ThrowPendingUnwind();
+        s.eip = kUnwindEip; // the lifted call site returns (RetCheck), and so on up to CallLifted
+        return;
     }
     uint32_t slot = 0;
     if (plant && ex.ReadGuestU32(frame_esp, slot) && slot == stop) ex.WriteGuestU32(frame_esp, ret); // memory as the RET left it
@@ -2160,19 +2248,24 @@ void X86HybridExecutor::LiftedImportHook(macky_lifted::X86State& s, uint32_t iat
         std::fprintf(stderr, "[x86 hybrid] s.import_call outside a lifted call: %s\n", name);
         std::abort();
     }
+    // Lifted code never imports while an unwind goes back through it (contract above PendingUnwind);
+    // if a module ever did, the exception still lands where it belongs.
+    if (ex.pending_unwind_.kind != PendingUnwind::kNone) ex.ThrowPendingUnwind();
     // The IAT slot decides, as for the interpreter's CALL [IAT]: the game may have patched it.
     uint32_t target = 0;
     ex.ReadGuestU32(iat_va, target);
     TrampSlot* slot = ex.FindTrampoline(target);
     if (!slot) {
-        LiftedInterpHook(s, target, s.esp); // guest code (patched slot, delay-load stub)
+        // Guest code (patched slot, delay-load stub). The lifted body goes on after s.import_call,
+        // so an unwind under it is thrown.
+        ex.InterpFromLifted(s, target, s.esp, false);
         return;
     }
-    ex.CallTrampolineFromLifted(s, target, *slot, name, false);
+    ex.CallTrampolineFromLifted(s, target, *slot, name, false, false);
 }
 
 void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, TrampSlot slot,
-                                                 const char* name, bool as_interp_step) {
+                                                 const char* name, bool as_interp_step, bool can_return) {
     const std::string& import = *slot.name;
     X86HybridExecutor& ex = *this;
     const LiftedFrame frame = ex.lifted_frames_.back(); // a copy: a thread switch swaps lifted_frames_
@@ -2252,9 +2345,7 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
     s.icount += step - now; // the retries and the other threads' work while this one waited
     ex.lifted_frames_.back().handoff_va = 0;
     uint64_t ran = 0;
-    try {
-        ran = cpu.eip != stop ? ex.RunNested(cpu, step, stop) : 0;
-    } catch (...) {
+    auto retarget_guest_calls = [&] {
         // This host frame is being dropped (LiftedAbandon, OuterSentinelReturn): a guest call the
         // handler started returns to the real return address, not to this frame's sentinel.
         if (ex.current_thread_idx_ < ex.threads_.size()) {
@@ -2262,7 +2353,19 @@ void X86HybridExecutor::CallTrampolineFromLifted(macky_lifted::X86State& s, uint
                 if (gc.return_va == stop) gc.return_va = ret_va;
             }
         }
+    };
+    try {
+        ran = cpu.eip != stop ? ex.RunNested(cpu, step, stop) : 0;
+    } catch (...) {
+        retarget_guest_calls();
         throw;
+    }
+    if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
+        retarget_guest_calls();
+        // s.import_call: the lifted body would go on after the import, so this one is thrown.
+        if (!can_return) ex.ThrowPendingUnwind();
+        s.eip = kUnwindEip;
+        return;
     }
     cpu.eip = ret_va;
     SyncToLifted(cpu, s);
@@ -2336,6 +2439,8 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     lifted_frames_.clear();
     nested_depth_ = 0;
     lifted_stats_ = LiftedStats{};
+    pending_unwind_.kind = PendingUnwind::kNone;
+    if (const char* ur = std::getenv("MACKY_UNWIND_RETURNS"); ur && ur[0] == '0') unwind_by_return_ = false; // A/B: throw as before
     // The main thread runs on this stack; the others get fibers when they first run.
     fibers_.assign(1, HostFiber{});
     fibers_[0].started = true;
@@ -2596,7 +2701,15 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
             }
             // An outer run's sentinel: the frames in between were left without a RET.
             const uint32_t depth = (cpu.eip - kNativeReturnBase) >> 2;
-            if ((cpu.eip & 3u) == 0 && depth >= 1u && depth < nested_depth_) throw OuterSentinelReturn{cpu.eip, cpu, step};
+            if ((cpu.eip & 3u) == 0 && depth >= 1u && depth < nested_depth_) {
+                if (unwind_by_return_) { // back by plain returns to the RunNested that planted it
+                    pending_unwind_ = PendingUnwind{PendingUnwind::kOuterSentinel, cpu.eip, step, cpu};
+                    res.steps_executed = step;
+                    return res;
+                }
+                ++lifted_stats_.outer_throws;
+                throw OuterSentinelReturn{cpu.eip, cpu, step};
+            }
             res.steps_executed = step;
             res.error = "Guest returned past a lifted native frame (longjmp / SEH unwind across lifted code)";
             return res;
@@ -2613,6 +2726,12 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
         // thread's stack count: the VM also uses ESP as a scratch register (0xffa6943e...).
         if (nested && !lifted_frames_.empty() && cpu.regs[4] > lifted_frames_.back().entry_esp &&
             (seh_watch_lifted_ || IsInGuestStack(cpu.regs[4]))) {
+            if (unwind_by_return_) { // back by plain returns to that frame's CallLifted
+                pending_unwind_ = PendingUnwind{PendingUnwind::kAbandon, 0u, step, cpu};
+                res.steps_executed = step;
+                return res;
+            }
+            ++lifted_stats_.abandon_throws;
             throw LiftedAbandon{cpu, step};
         }
         if ((step & 4095u) == 0 && stop_requested_.load(std::memory_order_relaxed)) {
@@ -2831,11 +2950,28 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                     if (!coverage.dir.empty()) coverage.Prev(CurrentThreadId()) = cpu.eip;
                 };
                 if (nested) {
-                    if (CallLifted(cpu, step, lf->second)) { after_native(); continue; } // failures unwind to the outermost call
+                    if (CallLifted(cpu, step, lf->second)) { // failures unwind to the outermost call
+                        if (pending_unwind_.kind != PendingUnwind::kNone) { // an outer sentinel: on to its RunNested
+                            res.steps_executed = step;
+                            return res;
+                        }
+                        after_native();
+                        continue;
+                    }
                 } else {
                     try {
-                        if (CallLifted(cpu, step, lf->second)) { after_native(); continue; }
+                        if (CallLifted(cpu, step, lf->second)) {
+                            if (pending_unwind_.kind != PendingUnwind::kNone) { // no RunNested out here to take it
+                                pending_unwind_.kind = PendingUnwind::kNone;
+                                res.steps_executed = step;
+                                res.error = "Guest returned to an outer lifted frame's sentinel with no nested run left";
+                                return res;
+                            }
+                            after_native();
+                            continue;
+                        }
                     } catch (LiftedUnwind& u) {
+                        ++lifted_stats_.unwind_throws;
                         cpu = u.cpu;
                         step = u.result.steps_executed;
                         if (u.resume) continue; // thread / process exit: handled at the top of the loop
