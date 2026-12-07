@@ -1196,11 +1196,16 @@ void X86HybridExecutor::RegisterBuiltinShims() {
 }
 
 bool X86HybridExecutor::QueueGuestApc(uint32_t thread_handle, uint32_t pfn, uint32_t data) {
+    return QueueGuestApc(thread_handle, pfn, std::vector<uint32_t>{data});
+}
+
+bool X86HybridExecutor::QueueGuestApc(uint32_t thread_handle, uint32_t pfn, std::vector<uint32_t> args) {
+    const uint32_t data = args.empty() ? 0u : args[0];
     if (thread_handle == 0xFFFFFFFEu) thread_handle = CurrentThreadHandle();
     for (auto& t : threads_) {
         if (t.handle != thread_handle) continue;
         if (t.finished || !pfn) return false;
-        t.apcs.emplace_back(pfn, data);
+        t.apcs.emplace_back(pfn, std::move(args));
         if (TraceThreads()) std::fprintf(stderr, "[thread] apc queued tid=%u pfn=0x%08x data=0x%08x pending=%zu by tid=%u\n", t.tid, pfn, data, t.apcs.size(), CurrentThreadId());
         return true;
     }
@@ -1222,10 +1227,12 @@ void X86HybridExecutor::DeliverPendingApcs() {
     if (current_thread_idx_ >= threads_.size()) return;
     auto& q = threads_[current_thread_idx_].apcs;
     if (q.empty()) return;
-    const auto [pfn, data] = q.front();
+    const uint32_t pfn = q.front().first;
+    std::vector<uint32_t> args = std::move(q.front().second);
     q.pop_front();
+    const uint32_t data = args.empty() ? 0u : args[0];
     if (TraceThreads()) std::fprintf(stderr, "[thread] apc run tid=%u pfn=0x%08x data=0x%08x\n", CurrentThreadId(), pfn, data);
-    CallGuest(pfn, {data}, [](HybridCpuState& cpu, X86HybridExecutor& exec) {
+    CallGuest(pfn, std::move(args), [](HybridCpuState& cpu, X86HybridExecutor& exec) {
         cpu.regs[0] = 0xC0u; // WAIT_IO_COMPLETION once the last APC ran
         if (exec.HasPendingApc()) exec.DeliverPendingApcs();
     });

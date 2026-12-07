@@ -410,6 +410,110 @@ void TestSetEndOfFile(const fs::path& docs_root) {
 }
 
 
+// Read-only handles read from a lazy mapping with their own position. Windows semantics must hold
+// when the file changes under them (grows, is cut) and they must not disturb read/write handles.
+void TestReadOnlyHandlesAndOverlapped(const fs::path& docs_root) {
+    const char* path = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\ro.bin";
+    const fs::path host = docs_root / "EA Games" / "The Sims 2" / "ro.bin";
+    {
+        std::ofstream out(host, std::ios::binary);
+        out << "0123456789";
+    }
+    macky::HANDLE r = macky::CreateFileA(path, macky::GENERIC_READ, macky::FILE_SHARE_READ, nullptr,
+                                         macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(r != macky::INVALID_HANDLE_VALUE);
+    assert(!macky::IsOverlappedHandle(r));
+    char buf[32]{};
+    macky::DWORD n = 0;
+    // Small reads alternated with seeks.
+    assert(macky::ReadFile(r, buf, 3, &n, nullptr) == macky::WIN32_TRUE && n == 3 && std::string(buf, 3) == "012");
+    assert(macky::SetFilePointer(r, 7, nullptr, macky::FILE_BEGIN) == 7);
+    assert(macky::ReadFile(r, buf, 2, &n, nullptr) == macky::WIN32_TRUE && n == 2 && std::string(buf, 2) == "78");
+    assert(macky::SetFilePointer(r, -4, nullptr, macky::FILE_END) == 6);
+    assert(macky::SetFilePointer(r, 1, nullptr, macky::FILE_CURRENT) == 7);
+    assert(macky::ReadFile(r, buf, 0, &n, nullptr) == macky::WIN32_TRUE && n == 0);
+    // Past the end: short read, then 0 bytes and TRUE (EOF), with the position kept.
+    assert(macky::ReadFile(r, buf, 50, &n, nullptr) == macky::WIN32_TRUE && n == 3 && std::string(buf, 3) == "789");
+    assert(macky::ReadFile(r, buf, 5, &n, nullptr) == macky::WIN32_TRUE && n == 0);
+    assert(macky::SetFilePointer(r, 100, nullptr, macky::FILE_BEGIN) == 100);
+    assert(macky::ReadFile(r, buf, 5, &n, nullptr) == macky::WIN32_TRUE && n == 0);
+    assert(macky::SetFilePointer(r, 0, nullptr, macky::FILE_CURRENT) == 100);
+    assert(macky::SetFilePointer(r, -20, nullptr, macky::FILE_CURRENT) == 80);
+    assert(macky::SetFilePointer(r, -200, nullptr, macky::FILE_CURRENT) == macky::INVALID_SET_FILE_POINTER);
+    assert(macky::GetLastError() == 131);
+
+    // Another handle makes the file grow: the reader sees up to the real size.
+    macky::HANDLE w = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr,
+                                         macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(w != macky::INVALID_HANDLE_VALUE);
+    assert(macky::SetFilePointer(w, 0, nullptr, macky::FILE_END) == 10);
+    assert(macky::WriteFile(w, "ABCDE", 5, &n, nullptr) == macky::WIN32_TRUE && n == 5);
+    assert(macky::SetFilePointer(r, 8, nullptr, macky::FILE_BEGIN) == 8);
+    assert(macky::ReadFile(r, buf, 20, &n, nullptr) == macky::WIN32_TRUE && n == 7 && std::string(buf, 7) == "89ABCDE");
+    assert(macky::GetFileSize(r, nullptr) == 15);
+    // Read/write handle: reads and writes keep their own position, independent of the reader.
+    assert(macky::SetFilePointer(w, 2, nullptr, macky::FILE_BEGIN) == 2);
+    assert(macky::ReadFile(w, buf, 2, &n, nullptr) == macky::WIN32_TRUE && n == 2 && std::string(buf, 2) == "23");
+    assert(macky::WriteFile(w, "xy", 2, &n, nullptr) == macky::WIN32_TRUE); // lands at 4
+    assert(macky::SetFilePointer(w, 0, nullptr, macky::FILE_CURRENT) == 6);
+    assert(macky::SetFilePointer(r, 3, nullptr, macky::FILE_BEGIN) == 3);
+    assert(macky::ReadFile(r, buf, 4, &n, nullptr) == macky::WIN32_TRUE && n == 4);
+    assert(macky::CloseHandle(w) == macky::WIN32_TRUE);
+    // The file is cut by a writer: the reader reads up to the new end, never past it.
+    w = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr, macky::OPEN_EXISTING,
+                           macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(macky::SetFilePointer(w, 4, nullptr, macky::FILE_BEGIN) == 4);
+    assert(macky::SetEndOfFile(w) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(w) == macky::WIN32_TRUE);
+    assert(macky::SetFilePointer(r, 2, nullptr, macky::FILE_BEGIN) == 2);
+    assert(macky::ReadFile(r, buf, 10, &n, nullptr) == macky::WIN32_TRUE && n == 2);
+    assert(macky::ReadFile(r, buf, 10, &n, nullptr) == macky::WIN32_TRUE && n == 0);
+    // And truncated to nothing by re-creating it, then rewritten bigger.
+    w = macky::CreateFileA(path, macky::GENERIC_WRITE, 0, nullptr, macky::CREATE_ALWAYS, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(macky::WriteFile(w, "ZZZZZZZZZZZZ", 12, &n, nullptr) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(w) == macky::WIN32_TRUE);
+    assert(macky::SetFilePointer(r, 8, nullptr, macky::FILE_BEGIN) == 8);
+    assert(macky::ReadFile(r, buf, 10, &n, nullptr) == macky::WIN32_TRUE && n == 4 && std::string(buf, 4) == "ZZZZ");
+    assert(macky::CloseHandle(r) == macky::WIN32_TRUE);
+
+    // Empty file, then it grows.
+    const char* epath = "C:\\Users\\Test\\Documents\\EA Games\\The Sims 2\\ro_empty.bin";
+    w = macky::CreateFileA(epath, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr, macky::CREATE_ALWAYS,
+                           macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    r = macky::CreateFileA(epath, macky::GENERIC_READ, 0, nullptr, macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(r != macky::INVALID_HANDLE_VALUE);
+    assert(macky::ReadFile(r, buf, 4, &n, nullptr) == macky::WIN32_TRUE && n == 0);
+    assert(macky::WriteFile(w, "hola", 4, &n, nullptr) == macky::WIN32_TRUE);
+    assert(macky::ReadFile(r, buf, 4, &n, nullptr) == macky::WIN32_TRUE && n == 4 && std::string(buf, 4) == "hola");
+    assert(macky::CloseHandle(r) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(w) == macky::WIN32_TRUE);
+
+    // OVERLAPPED flag is remembered; ReadFileAt reads at the offset and leaves the position alone.
+    std::string big(5000, 'q');
+    for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>('a' + i % 26);
+    { std::ofstream out(host, std::ios::binary | std::ios::trunc); out << big; }
+    macky::HANDLE o = macky::CreateFileA(path, macky::GENERIC_READ, 0, nullptr, macky::OPEN_EXISTING,
+                                         macky::FILE_ATTRIBUTE_NORMAL | 0x40000000u, nullptr);
+    assert(o != macky::INVALID_HANDLE_VALUE && macky::IsOverlappedHandle(o));
+    assert(macky::SetFilePointer(o, 10, nullptr, macky::FILE_BEGIN) == 10);
+    assert(macky::ReadFileAt(o, buf, 5, &n, 4096) == macky::WIN32_TRUE && n == 5 && std::string(buf, 5) == big.substr(4096, 5));
+    assert(macky::SetFilePointer(o, 0, nullptr, macky::FILE_CURRENT) == 10);
+    assert(macky::ReadFileAt(o, buf, 30, &n, 4990) == macky::WIN32_TRUE && n == 10);
+    assert(macky::ReadFileAt(o, buf, 30, &n, 5000) == macky::WIN32_TRUE && n == 0);
+    assert(macky::CloseHandle(o) == macky::WIN32_TRUE);
+    // On a read/write overlapped handle the offset read also leaves the position and write path alone.
+    macky::HANDLE ow = macky::CreateFileA(path, macky::GENERIC_READ | macky::GENERIC_WRITE, 0, nullptr, macky::OPEN_EXISTING,
+                                          0x40000000u, nullptr);
+    assert(macky::IsOverlappedHandle(ow));
+    assert(macky::WriteFile(ow, "WXYZ", 4, &n, nullptr) == macky::WIN32_TRUE);
+    assert(macky::ReadFileAt(ow, buf, 3, &n, 26) == macky::WIN32_TRUE && n == 3 && std::string(buf, 3) == big.substr(26, 3));
+    assert(macky::SetFilePointer(ow, 0, nullptr, macky::FILE_CURRENT) == 4);
+    assert(macky::WriteFile(ow, "!!", 2, &n, nullptr) == macky::WIN32_TRUE);
+    assert(macky::CloseHandle(ow) == macky::WIN32_TRUE);
+    assert(ReadAll(host).substr(0, 8) == "WXYZ!!gh");
+}
+
+
 // The position and size the shim keeps (to skip fseek/fflush/ftruncate in the save loop) must stay
 // right across reads, writes, seeks and truncations, including read<->write switches on one handle.
 void TestPositionTrackingAndRedundantCalls(const fs::path& docs_root) {
@@ -748,6 +852,7 @@ int main() {
     TestDeleteMoveRemove(docs_root);
     TestSetEndOfFile(docs_root);
     TestPositionTrackingAndRedundantCalls(docs_root);
+    TestReadOnlyHandlesAndOverlapped(docs_root);
     TestSaveSequenceDifferential(docs_root);
     TestFileMappingHost(docs_root);
     TestDirIndexMatchesScan(game_root);

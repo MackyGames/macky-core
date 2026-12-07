@@ -690,6 +690,124 @@ void TestSleepOnlyBlocksCaller(macky::X86HybridExecutor::ClockPolicy policy) {
 }
 
 /**
+ * A full DirectSound FIFO must not freeze the other guest threads (wall sync, live device). An
+ * "audio" thread writes to a looping buffer in a tight Lock/Unlock loop (each call pumps the mixer)
+ * while the main thread counts 20000 iterations, each one 1 ms of virtual time ahead (a test import:
+ * the guest clock running ahead of the device, so the FIFO stays at its high-water mark). Guest
+ * threads are fibers on one host thread: the old pump slept the host (AdvanceClock's wait, up to
+ * 50 ms per pump) and the counter crawled at the device's pace, ~1 s or more for this loop; Sims 2
+ * spent 65-85 % of the host there opening the family panel (2026-12-06). Now the import never waits
+ * and the loop takes milliseconds. MACKY_DUMP_AUDIO gives the headless mixer a fake device that
+ * drains on the wall clock (no speakers in a test).
+ */
+void TestFullAudioFifoDoesNotFreezeOtherThreads() {
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    // IAT: 0x403060 CreateThread, 64 DirectSoundCreate, 68 Sleep, 6C Lead, 70 Mark
+    // Data: 0x402000 IDirectSound*, 04 IDirectSoundBuffer*, 10 main counter, 14 audio counter,
+    // 18 audio ready, 20 DSBUFFERDESC, 60 WAVEFORMATEX, 90..9C Lock outputs (p1, b1, p2, b2).
+    std::vector<uint8_t> code = {
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0, 0, 0
+        0x68, 0x00, 0x11, 0x40, 0x00,             // push 0x401100 (audio thread)
+        0x6A, 0x00, 0x6A, 0x00,                   // push 0, 0
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [CreateThread]
+        0x83, 0x3D, 0x18, 0x20, 0x40, 0x00, 0x00, // wait: cmp dword [ready], 0
+        0x75, 0x0A,                               // jnz go
+        0x6A, 0x01,                               // push 1
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
+        0xEB, 0xED,                               // jmp wait
+        0x68, 0x64, 0x00, 0x00, 0x00,             // go: push 100
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the device primes and fills)
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]
+        0xBF, 0x20, 0x4E, 0x00, 0x00,             // mov edi, 20000
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // loop: call [Lead]  (+1 ms virtual)
+        0xFF, 0x05, 0x10, 0x20, 0x40, 0x00,       // inc dword [main counter]
+        0x4F,                                     // dec edi
+        0x75, 0xF1,                               // jnz loop
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]
+        0xA1, 0x10, 0x20, 0x40, 0x00,             // mov eax, [main counter]
+        0xC3,                                     // ret
+    };
+    code.resize(0x100, 0xCC);
+    std::vector<uint8_t> audio = {                // 0x401100
+        0x6A, 0x00, 0x68, 0x00, 0x20, 0x40, 0x00, 0x6A, 0x00, // DirectSoundCreate(NULL, &ds, NULL)
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,
+        0x6A, 0x00, 0x68, 0x04, 0x20, 0x40, 0x00, // push NULL, &dsb
+        0x68, 0x20, 0x20, 0x40, 0x00,             // push &desc
+        0xA1, 0x00, 0x20, 0x40, 0x00, 0x50,       // push ds
+        0x8B, 0x08, 0xFF, 0x51, 0x0C,             // call [vtbl + 0x0C] CreateSoundBuffer
+        0x6A, 0x01, 0x6A, 0x00, 0x6A, 0x00,       // push DSBPLAY_LOOPING, 0, 0
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x30,             // call [vtbl + 0x30] Play
+        0xC7, 0x05, 0x18, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [ready], 1
+    };
+    const size_t aloop = audio.size();
+    const std::vector<uint8_t> body = {
+        0x6A, 0x00,                               // push 0 (flags)
+        0x68, 0x9C, 0x20, 0x40, 0x00,             // push &b2
+        0x68, 0x98, 0x20, 0x40, 0x00,             // push &p2
+        0x68, 0x94, 0x20, 0x40, 0x00,             // push &b1
+        0x68, 0x90, 0x20, 0x40, 0x00,             // push &p1
+        0x68, 0x00, 0x04, 0x00, 0x00,             // push 1024
+        0x6A, 0x00,                               // push 0 (offset)
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x2C,             // call [vtbl + 0x2C] Lock
+        0xFF, 0x35, 0x9C, 0x20, 0x40, 0x00,       // push [b2]
+        0xFF, 0x35, 0x98, 0x20, 0x40, 0x00,       // push [p2]
+        0xFF, 0x35, 0x94, 0x20, 0x40, 0x00,       // push [b1]
+        0xFF, 0x35, 0x90, 0x20, 0x40, 0x00,       // push [p1]
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x4C,             // call [vtbl + 0x4C] Unlock
+        0xFF, 0x05, 0x14, 0x20, 0x40, 0x00,       // inc dword [audio counter]
+    };
+    audio.insert(audio.end(), body.begin(), body.end());
+    audio.push_back(0xE9);                        // jmp aloop
+    PushU32(audio, static_cast<uint32_t>(static_cast<int32_t>(aloop) - static_cast<int32_t>(audio.size() + 4)));
+    code.insert(code.end(), audio.begin(), audio.end());
+    assert(code.size() <= 0x200);
+
+    const fs::path wav = fs::temp_directory_path() / ("macky_x86_audio_fifo_" + std::to_string(::getpid()) + ".wav");
+    setenv("MACKY_NO_AUDIO", "1", 1);
+    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+    std::vector<std::chrono::steady_clock::time_point> marks;
+    std::vector<uint32_t> audio_at_mark;
+    auto setup = [&marks, &audio_at_mark](macky::X86HybridExecutor& e) {
+        e.RegisterImportHandler("Lead", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            ex.AdvanceVirtualClock(1000);
+            cpu.regs[0] = 0;
+            return true;
+        });
+        e.RegisterImportHandler("Mark", [&marks, &audio_at_mark](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            marks.push_back(std::chrono::steady_clock::now());
+            uint32_t n = 0;
+            ex.ReadGuestU32(0x00402014u, n);
+            audio_at_mark.push_back(n);
+            cpu.regs[0] = 0;
+            return true;
+        });
+        const uint32_t desc[5] = {20u, 0xE0u /* CTRLVOLUME|PAN|FREQUENCY */, 8192u, 0u, 0x00402060u};
+        assert(e.WriteGuestBytes(0x00402020u, desc, sizeof(desc)));
+        const uint8_t wfx[18] = {1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 0x01, 0, 2, 0, 16, 0, 0, 0}; // PCM mono 44.1k 16-bit
+        assert(e.WriteGuestBytes(0x00402060u, wfx, sizeof(wfx)));
+    };
+    const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Lead", "Mark"}, P::kWallSync,
+                                50000000, setup);
+    unsetenv("MACKY_DUMP_AUDIO");
+    unsetenv("MACKY_NO_AUDIO");
+    for (const auto& entry : fs::directory_iterator(wav.parent_path())) {
+        if (entry.path().filename().string().rfind(wav.stem().string(), 0) == 0) fs::remove(entry.path());
+    }
+    if (!r.res.halted_cleanly) std::cerr << "[test_x86_hybrid] audio FIFO run error: " << r.res.error << "\n";
+    assert(r.res.halted_cleanly && r.res.exit_eax == 20000u);
+    assert(marks.size() == 2 && audio_at_mark.size() == 2);
+    assert(audio_at_mark[1] > audio_at_mark[0]); // the audio thread kept pumping into the full FIFO meanwhile
+    const double loop_ms = std::chrono::duration<double, std::milli>(marks[1] - marks[0]).count();
+    assert(loop_ms < 400.0); // milliseconds now; the device-paced loop of the old wait took >= 1 s
+    std::cout << "[test_x86_hybrid] full DirectSound FIFO does not freeze the other threads (wall): 20000 iterations, "
+              << "20 s virtual ahead of the device, in " << loop_ms << " ms wall, "
+              << audio_at_mark[1] - audio_at_mark[0] << " audio Lock/Unlock meanwhile) OK.\n";
+}
+
+/**
  * GetSystemTimeAsFileTime (the CRT's time()) moves with the virtual clock. Sims2EP9's unique-ID
  * generator (0x407c7d) sleeps 250 ms until time() reaches the next second; with a constant
  * FILETIME that loop never ended and "Creating Pets" hung. Same loop here: wait until the
@@ -1078,6 +1196,85 @@ void TestSaveFileMutations() {
     macky::Win32Vfs::Instance().ClearCache();
     fs::remove_all(root);
     std::cout << "[test_x86_hybrid] CreateFile/WriteFile/SetEndOfFile/MoveFileExA/DeleteFileA save flow OK.\n";
+}
+
+/**
+ * ReadFile through the guest import writes straight into guest memory (no bounce buffer), alternates
+ * with SetFilePointer, returns 0 bytes at the end, still reports the bytes when the guest buffer is
+ * not committed (as before), and honours an OVERLAPPED offset only on a FILE_FLAG_OVERLAPPED handle
+ * (on a synchronous one the pointer is ignored; at the end an overlapped read fails with
+ * ERROR_HANDLE_EOF and fills InternalHigh).
+ */
+void TestReadFileDirectAndOverlapped() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_readfile_test_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "R");
+    std::ofstream(root / "R" / "data.bin", std::ios::binary) << "0123456789abcdef";
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    // Everything inside .data's raw bytes (0x402000..0x4021FF).
+    constexpr uint32_t kOut = 0x00402000u, kPath = 0x00402040u, kOv = 0x00402060u, kOv2 = 0x00402080u,
+                       kBuf = 0x004020C0u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    auto open = [&](uint32_t flags, uint32_t slot) {
+        push_imm(0); push_imm(flags); push_imm(3); push_imm(0); push_imm(1); push_imm(0x80000000u); push_imm(kPath);
+        call_iat(0); store_eax(slot);
+    };
+    auto read = [&](uint32_t h_slot, uint32_t dst, uint32_t n, uint32_t n_slot, uint32_t ov, uint32_t ret_slot) {
+        push_imm(ov); push_imm(n_slot); push_imm(n); push_imm(dst); push_mem(h_slot);
+        call_iat(1); store_eax(ret_slot);
+    };
+    auto seek = [&](uint32_t h_slot, uint32_t pos) { push_imm(0); push_imm(0); push_imm(pos); push_mem(h_slot); call_iat(2); };
+    open(0x80, kOut);              // synchronous handle
+    read(kOut, kBuf, 4, kOut + 4, 0, kOut + 8);                // "0123"
+    seek(kOut, 10);
+    read(kOut, kBuf + 8, 4, kOut + 12, 0, kOut + 16);          // "abcd"
+    seek(kOut, 4);
+    read(kOut, 0x10, 4, kOut + 20, 0, kOut + 24);              // uncommitted guest range: bytes still reported
+    seek(kOut, 16);
+    read(kOut, kBuf + 16, 4, kOut + 28, 0, kOut + 32);         // at the end: TRUE, 0 bytes
+    seek(kOut, 2);
+    read(kOut, kBuf + 24, 3, kOut + 36, kOv, kOut + 40);       // OVERLAPPED ignored: reads "234" at the pointer
+    open(0x40000080u, kOut + 44);  // FILE_FLAG_OVERLAPPED | NORMAL
+    read(kOut + 44, kBuf + 32, 4, kOut + 48, kOv, kOut + 52);  // Offset 6: "6789"
+    read(kOut + 44, kBuf + 40, 4, kOut + 56, kOv2, kOut + 60); // Offset 16: end of file
+    code.insert(code.end(), {0x31, 0xC0, 0xC3});
+
+    auto bytes = BuildImportPe32(code, {"CreateFileA", "ReadFile", "SetFilePointer"});
+    auto put = [&](uint32_t va, const void* src, size_t n) { std::memcpy(bytes.data() + 0x600 + (va - 0x00402000u), src, n); };
+    put(kPath, "C:\\R\\data.bin", 14);
+    const uint32_t ov1[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 6u, 0u, 0u};
+    const uint32_t ov2[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 16u, 0u, 0u};
+    put(kOv, ov1, sizeof(ov1));
+    put(kOv2, ov2, sizeof(ov2));
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] ReadFile: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    auto str = [&](uint32_t va, size_t n) { std::string t(n, '\0'); assert(exec.ReadGuestBytes(va, t.data(), n)); return t; };
+    assert(rd(kOut + 8) == 1u && rd(kOut + 4) == 4u && str(kBuf, 4) == "0123");
+    assert(rd(kOut + 16) == 1u && rd(kOut + 12) == 4u && str(kBuf + 8, 4) == "abcd");
+    assert(rd(kOut + 24) == 1u && rd(kOut + 20) == 4u);       // buffer not committed: count still reported
+    assert(rd(kOut + 32) == 1u && rd(kOut + 28) == 0u);
+    assert(rd(kOut + 40) == 1u && rd(kOut + 36) == 3u && str(kBuf + 24, 3) == "234");
+    assert(rd(kOut + 52) == 1u && rd(kOut + 48) == 4u && str(kBuf + 32, 4) == "6789");
+    assert(rd(kOv + 4) == 4u && rd(kOv) == 0u);               // InternalHigh = bytes, Internal = success
+    assert(rd(kOut + 60) == 0u && rd(kOut + 56) == 0u);      // overlapped at the end: FALSE, 0 bytes
+    assert(rd(kOv2 + 4) == 0u && rd(kOv2) == 0xC0000011u);
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] ReadFile direct into guest memory, EOF and OVERLAPPED OK.\n";
 }
 
 /**
@@ -2146,6 +2343,128 @@ void TestLiftedAbandonByReturn() {
     std::cout << "[test_x86_hybrid] LiftedAbandon by plain return through a lifted frame (and by host throw) OK.\n";
 }
 
+/**
+ * ReadFile on a FILE_FLAG_OVERLAPPED handle leaves OVERLAPPED.hEvent signaled (success and EOF), so
+ * WaitForSingleObject(hEvent, INFINITE) does not block; GetOverlappedResult reports the bytes, or
+ * FALSE + ERROR_HANDLE_EOF at the end. ReadFileEx only queues its completion routine as a user APC:
+ * SleepEx(0, FALSE) does not run it, SleepEx(INFINITE, TRUE) runs it with (error, bytes, lpOverlapped)
+ * and returns WAIT_IO_COMPLETION.
+ */
+void TestOverlappedEventResultAndReadFileEx() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_overlapped_test_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "R");
+    std::ofstream(root / "R" / "data.bin", std::ios::binary) << "0123456789abcdef";
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    constexpr uint32_t kOut = 0x00402000u, kPath = 0x00402100u, kOv = 0x00402120u, kOv2 = 0x00402140u,
+                       kOv3 = 0x00402160u, kBuf = 0x00402180u;
+    // Imports: 0 CreateFileA, 1 ReadFile, 2 CreateEventA, 3 WaitForSingleObject, 4 GetOverlappedResult,
+    //          5 ReadFileEx, 6 SleepEx, 7 GetLastError
+    const std::vector<std::string> imports = {"CreateFileA", "ReadFile", "CreateEventA", "WaitForSingleObject",
+                                              "GetOverlappedResult", "ReadFileEx", "SleepEx", "GetLastError"};
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    struct Asm {
+        std::vector<uint8_t> code;
+        void push_imm(uint32_t v) { PushU8(code, 0x68); PushU32(code, v); }
+        void push_mem(uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); }
+        void call_iat(uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, va); }
+        void store_eax(uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); }
+        void load_eax(uint32_t va) { PushU8(code, 0xA1); PushU32(code, va); }
+    };
+    auto open_overlapped = [&](Asm& a, uint32_t slot) {
+        a.push_imm(0); a.push_imm(0x40000080u); a.push_imm(3); a.push_imm(0); a.push_imm(1);
+        a.push_imm(0x80000000u); a.push_imm(kPath);
+        a.call_iat(iat(0)); a.store_eax(slot);
+    };
+    auto put_into = [&](std::vector<uint8_t>& bytes, uint32_t va, const void* src, size_t n) {
+        std::memcpy(bytes.data() + 0x600 + (va - 0x00402000u), src, n);
+    };
+
+    { // Part 1: hEvent + GetOverlappedResult
+        Asm a;
+        open_overlapped(a, kOut);                                        // h
+        a.push_imm(0); a.push_imm(0); a.push_imm(1); a.push_imm(0); a.call_iat(iat(2)); // CreateEventA(manual, unsignaled)
+        a.store_eax(kOut + 4); a.store_eax(kOv + 16); a.store_eax(kOv3 + 16);
+        a.push_imm(kOv); a.push_imm(kOut + 8); a.push_imm(4); a.push_imm(kBuf); a.push_mem(kOut);
+        a.call_iat(iat(1)); a.store_eax(kOut + 12);                      // ReadFile ov (offset 6) -> TRUE
+        a.push_imm(0xFFFFFFFFu); a.push_mem(kOut + 4); a.call_iat(iat(3)); a.store_eax(kOut + 16); // wait(hEvent)
+        a.push_imm(0); a.push_imm(kOut + 20); a.push_imm(kOv); a.push_mem(kOut);
+        a.call_iat(iat(4)); a.store_eax(kOut + 24);                      // GetOverlappedResult -> TRUE, 4
+        a.push_imm(kOv3); a.push_imm(kOut + 28); a.push_imm(4); a.push_imm(kBuf + 8); a.push_mem(kOut);
+        a.call_iat(iat(1)); a.store_eax(kOut + 32);                      // ReadFile at EOF -> FALSE, event signaled
+        a.push_imm(0xFFFFFFFFu); a.push_mem(kOut + 4); a.call_iat(iat(3)); a.store_eax(kOut + 36);
+        a.push_imm(0); a.push_imm(kOut + 40); a.push_imm(kOv3); a.push_mem(kOut);
+        a.call_iat(iat(4)); a.store_eax(kOut + 44);                      // GetOverlappedResult -> FALSE
+        a.call_iat(iat(7)); a.store_eax(kOut + 48);                      // GetLastError -> 38
+        a.code.insert(a.code.end(), {0x31, 0xC0, 0xC3});
+        assert(a.code.size() < 0x200);
+        auto bytes = BuildImportPe32(a.code, imports);
+        put_into(bytes, kPath, "C:\\R\\data.bin", 14);
+        const uint32_t ov1[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 6u, 0u, 0u};
+        const uint32_t ov3[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 16u, 0u, 0u};
+        put_into(bytes, kOv, ov1, sizeof(ov1));
+        put_into(bytes, kOv3, ov3, sizeof(ov3));
+        macky::PeImage pe;
+        assert(pe.LoadFromBytes(bytes));
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        auto res = exec.RunFromEntry(200000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] overlapped: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+        assert(rd(kOut + 12) == 1u && rd(kOut + 8) == 4u);
+        assert(rd(kOut + 16) == 0u);                                     // WAIT_OBJECT_0, no hang
+        assert(rd(kOut + 24) == 1u && rd(kOut + 20) == 4u);
+        assert(rd(kOut + 32) == 0u);
+        assert(rd(kOut + 36) == 0u);
+        assert(rd(kOut + 44) == 0u && rd(kOut + 40) == 0u && rd(kOut + 48) == 38u);
+    }
+    { // Part 2: ReadFileEx completion routine runs only in an alertable wait
+        constexpr uint32_t kApc = kOut + 64, kSnap = kOut + 80;
+        Asm a;
+        open_overlapped(a, kOut);
+        a.push_imm(0x00401180u); a.push_imm(kOv2); a.push_imm(4); a.push_imm(kBuf); a.push_mem(kOut);
+        a.call_iat(iat(5)); a.store_eax(kOut + 4);                       // ReadFileEx -> TRUE
+        a.push_imm(0); a.push_imm(0); a.call_iat(iat(6));                // SleepEx(0, FALSE)
+        a.load_eax(kApc + 8); a.store_eax(kSnap);                        // routine must not have run
+        a.push_imm(1); a.push_imm(0xFFFFFFFFu); a.call_iat(iat(6));      // SleepEx(INFINITE, TRUE)
+        a.store_eax(kOut + 8);                                           // 0xC0
+        a.code.insert(a.code.end(), {0x31, 0xC0, 0xC3});
+        assert(a.code.size() < 0x180);
+        a.code.resize(0x180, 0xCC);
+        const std::vector<uint8_t> routine = {                           // 0x401180: (err, bytes, ov)
+            0x8B, 0x44, 0x24, 0x04, 0xA3, 0x40, 0x20, 0x40, 0x00,       // [kApc]   = err
+            0x8B, 0x44, 0x24, 0x08, 0xA3, 0x44, 0x20, 0x40, 0x00,       // [kApc+4] = bytes
+            0x8B, 0x44, 0x24, 0x0C, 0xA3, 0x48, 0x20, 0x40, 0x00,       // [kApc+8] = ov
+            0xC2, 0x0C, 0x00};
+        a.code.insert(a.code.end(), routine.begin(), routine.end());
+        auto bytes = BuildImportPe32(a.code, imports);
+        put_into(bytes, kPath, "C:\\R\\data.bin", 14);
+        const uint32_t ov[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 2u, 0u, 0u};
+        put_into(bytes, kOv2, ov, sizeof(ov));
+        macky::PeImage pe;
+        assert(pe.LoadFromBytes(bytes));
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        auto res = exec.RunFromEntry(200000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] ReadFileEx: " << res.error << "\n";
+        assert(res.halted_cleanly);
+        auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+        assert(rd(kOut + 4) == 1u);
+        assert(rd(kSnap) == 0u);                                         // SleepEx(0, FALSE) ran no APC
+        assert(rd(kOut + 8) == 0xC0u);                                   // WAIT_IO_COMPLETION
+        assert(rd(kApc) == 0u && rd(kApc + 4) == 4u && rd(kApc + 8) == kOv2);
+        std::string got(4, '\0');
+        assert(exec.ReadGuestBytes(kBuf, got.data(), 4) && got == "2345");
+    }
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] OVERLAPPED hEvent, GetOverlappedResult and ReadFileEx APC OK.\n";
+}
+
 int main() {
     TestD3d9CursorToHost();
     TestCursorFamily();
@@ -2161,6 +2480,7 @@ int main() {
     }
     TestBusyWaitOnQpcFollowsWall();
     TestTimedWaitsPacedByWall();
+    TestFullAudioFifoDoesNotFreezeOtherThreads();
     TestHostHitchCatchUpIsCapped();
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
@@ -2169,6 +2489,7 @@ int main() {
     TestSehUnhandled();
     TestFindAndCopyFiles();
     TestSaveFileMutations();
+    TestReadFileDirectAndOverlapped();
     TestMapViewOfFileContent();
     TestMapViewOfFileReadsBytes();
     TestVolumeInformationAndCursorCoordinates();
@@ -2180,6 +2501,7 @@ int main() {
     TestChangeNotificationBlocksUntilStop();
     TestX87EnvironmentAndSave();
     TestD3d9QueryInterface();
+    TestOverlappedEventResultAndReadFileEx();
 
     auto pe_bytes = BuildEncryptedStubPe32();
     macky::PeImage pe;

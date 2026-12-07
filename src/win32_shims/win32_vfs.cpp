@@ -4,6 +4,7 @@
 #include "macky/dev_console.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -52,7 +54,91 @@ struct FileHandle {
     int map_fd = -1;
     uint64_t map_size = 0;
     DWORD map_protect = 0;
+    // FILE_FLAG_OVERLAPPED at CreateFile: the x86 handler reads at the OVERLAPPED's offset (ReadFileAt).
+    bool overlapped = false;
+    // Read-only handles (no GENERIC_WRITE) never touch fp's buffer or position: they read from a
+    // lazy PROT_READ mapping of the host file (a memcpy per call) or, if mmap is refused, with pread
+    // at the shim's own position. read_map is valid for [0, read_len); read_gen is the value of
+    // g_size_gen it was validated at.
+    const uint8_t* read_map = nullptr;
+    uint64_t read_len = 0;
+    uint64_t read_gen = ~0ull;
+    bool read_nomap = false; // mmap failed once: pread from now on
+    bool dirty = false;      // writable: WriteFile data may still sit in fp's stdio buffer
 };
+
+// Writable handles with possibly buffered data. A read-only handle on the same file flushes them
+// before it looks at the file again (Windows shows a write to every reader at once).
+std::mutex g_writers_mutex;
+std::vector<FileHandle*> g_writers;
+void RegisterWriter(FileHandle* h) { std::lock_guard<std::mutex> l(g_writers_mutex); g_writers.push_back(h); }
+void UnregisterWriter(FileHandle* h) {
+    std::lock_guard<std::mutex> l(g_writers_mutex);
+    g_writers.erase(std::remove(g_writers.begin(), g_writers.end(), h), g_writers.end());
+}
+void FlushDirtyWriters() {
+    std::lock_guard<std::mutex> l(g_writers_mutex);
+    for (FileHandle* w : g_writers) {
+        if (w->dirty && w->fp) { std::fflush(w->fp); w->dirty = false; }
+    }
+}
+
+// Bumped by every in-process operation that can shrink a file or grow it behind a reader (open with
+// truncation or for writing, WriteFile past the end, SetEndOfFile). A read-only handle re-checks the
+// file size when it changes (and whenever a read reaches the end of what it has mapped), so it reads
+// up to the real size as Windows does and never touches pages the file no longer has. Truncation by
+// another process while a handle has the file mapped cannot be seen (SIGBUS); the game owns its files.
+std::atomic<uint64_t> g_size_gen{0};
+inline void BumpSizeGen() { g_size_gen.fetch_add(1, std::memory_order_relaxed); }
+
+void DropReadMap(FileHandle* h) {
+    if (h->read_map) ::munmap(const_cast<uint8_t*>(h->read_map), static_cast<size_t>(h->read_len));
+    h->read_map = nullptr;
+    h->read_len = 0;
+}
+
+// fstat + (re)map when the size changed. Returns false on an fstat failure.
+bool RefreshReadMap(FileHandle* h) {
+    h->read_gen = g_size_gen.load(std::memory_order_relaxed);
+    FlushDirtyWriters();
+    struct stat st{};
+    if (::fstat(fileno(h->fp), &st) != 0) return false;
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    if (h->read_nomap) { h->read_len = size; return true; }
+    if (size == h->read_len && (h->read_map || size == 0)) return true;
+    DropReadMap(h);
+    if (size > 0) {
+        void* m = ::mmap(nullptr, static_cast<size_t>(size), PROT_READ, MAP_PRIVATE, fileno(h->fp), 0);
+        if (m == MAP_FAILED) { h->read_nomap = true; h->read_len = size; return true; }
+        h->read_map = static_cast<const uint8_t*>(m);
+    }
+    h->read_len = size;
+    return true;
+}
+
+// Reads up to n bytes at off from a read-only handle. Returns bytes read, or -1 on error (errno set).
+int64_t ReadOnlyAt(FileHandle* h, void* dst, size_t n, int64_t off) {
+    if (n == 0) return 0;
+    if (off < 0) { errno = EINVAL; return -1; }
+    const uint64_t uoff = static_cast<uint64_t>(off);
+    if (h->read_gen != g_size_gen.load(std::memory_order_relaxed) || uoff + n > h->read_len) {
+        if (!RefreshReadMap(h)) return -1;
+    }
+    if (uoff >= h->read_len) return 0;
+    const size_t avail = static_cast<size_t>(std::min<uint64_t>(n, h->read_len - uoff));
+    if (h->read_map) {
+        std::memcpy(dst, h->read_map + uoff, avail);
+        return static_cast<int64_t>(avail);
+    }
+    size_t done = 0;
+    while (done < avail) {
+        const ssize_t got = ::pread(fileno(h->fp), static_cast<uint8_t*>(dst) + done, avail - done, static_cast<off_t>(uoff + done));
+        if (got < 0) { if (errno == EINTR) continue; return -1; }
+        if (got == 0) break;
+        done += static_cast<size_t>(got);
+    }
+    return static_cast<int64_t>(done);
+}
 
 // stdio needs an fseek between a read and a write on the same stream; the shim skips redundant
 // seeks, so the switch of direction pays for it here.
@@ -726,7 +812,7 @@ HANDLE CreateFileA(
     DWORD /*share_mode*/,
     LPVOID /*security_attributes*/,
     DWORD creation_disposition,
-    DWORD /*flags_and_attributes*/,
+    DWORD flags_and_attributes,
     HANDLE /*template_file*/) {
     if (!file_name || file_name[0] == '\0') {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -772,6 +858,7 @@ HANDLE CreateFileA(
         }
     }
 
+    if (mode[0] != 'r' || mode[1] == '+') BumpSizeGen(); // truncating or writable open
     std::FILE* fp = std::fopen(resolved.c_str(), mode);
     if (!fp) {
         SetLastError(MapErrnoToWin32(errno));
@@ -792,17 +879,16 @@ HANDLE CreateFileA(
     handle->fp = fp;
     handle->readable = want_read;
     handle->writable = want_write;
+    handle->overlapped = (flags_and_attributes & 0x40000000u) != 0; // FILE_FLAG_OVERLAPPED
+    if (want_write) RegisterWriter(handle);
     struct stat fst{};
     if (::fstat(fileno(fp), &fst) == 0) handle->size = static_cast<int64_t>(fst.st_size);
     return static_cast<HANDLE>(handle);
 }
 
-BOOL ReadFile(
-    HANDLE file,
-    LPVOID buffer,
-    DWORD bytes_to_read,
-    LPDWORD bytes_read,
-    LPVOID /*overlapped*/) {
+namespace {
+// Shared body of ReadFile / ReadFileAt. at < 0: read at the handle's position and advance it.
+BOOL ReadFileImpl(HANDLE file, LPVOID buffer, DWORD bytes_to_read, LPDWORD bytes_read, int64_t at) {
     if (bytes_read) {
         *bytes_read = 0;
     }
@@ -818,18 +904,61 @@ BOOL ReadFile(
     }
 
     devconsole::ScopedTimer read_timer(devconsole::Timer::kFileRead);   // file.read.ms / file.read.mib
-    if (!SyncDirection(handle, 1)) {
-        SetLastError(MapErrnoToWin32(errno));
-        return WIN32_FALSE;
+    size_t read_count = 0;
+    if (!handle->writable) {
+        // Read-only: memcpy from the mapping (or pread), no stdio buffer, no seek.
+        const int64_t got = ReadOnlyAt(handle, buffer, bytes_to_read, at >= 0 ? at : handle->pos);
+        if (got < 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return WIN32_FALSE;
+        }
+        read_count = static_cast<size_t>(got);
+    } else if (at >= 0) {
+        // Offset read on a writable handle: stdio at that offset, then put the position back.
+        if (std::fseek(handle->fp, static_cast<long>(at), SEEK_SET) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return WIN32_FALSE;
+        }
+        read_count = std::fread(buffer, 1, bytes_to_read, handle->fp);
+        handle->last_op = 0;
+        if (std::fseek(handle->fp, static_cast<long>(handle->pos), SEEK_SET) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return WIN32_FALSE;
+        }
+    } else {
+        if (!SyncDirection(handle, 1)) {
+            SetLastError(MapErrnoToWin32(errno));
+            return WIN32_FALSE;
+        }
+        read_count = std::fread(buffer, 1, bytes_to_read, handle->fp);
     }
-    const size_t read_count = std::fread(buffer, 1, bytes_to_read, handle->fp);
     read_timer.AddBytes(read_count);
-    handle->pos += static_cast<int64_t>(read_count);
+    if (at < 0) handle->pos += static_cast<int64_t>(read_count);
     if (bytes_read) {
         *bytes_read = static_cast<DWORD>(read_count);
     }
     SetLastError(ERROR_SUCCESS);
     return WIN32_TRUE;
+}
+} // namespace
+
+BOOL ReadFile(
+    HANDLE file,
+    LPVOID buffer,
+    DWORD bytes_to_read,
+    LPDWORD bytes_read,
+    LPVOID /*overlapped*/) {
+    return ReadFileImpl(file, buffer, bytes_to_read, bytes_read, -1);
+}
+
+BOOL ReadFileAt(HANDLE file, LPVOID buffer, DWORD bytes_to_read, LPDWORD bytes_read, uint64_t offset) {
+    return ReadFileImpl(file, buffer, bytes_to_read, bytes_read, static_cast<int64_t>(offset));
+}
+
+bool IsOverlappedHandle(HANDLE file) {
+    if (file == INVALID_HANDLE_VALUE || !file) return false;
+    const auto* handle = static_cast<const FileHandle*>(file);
+    return handle->fp && handle->overlapped && !handle->is_mapping;
 }
 
 BOOL WriteFile(
@@ -859,6 +988,8 @@ BOOL WriteFile(
     const size_t written = std::fwrite(buffer, 1, bytes_to_write, handle->fp);
     handle->pos += static_cast<int64_t>(written);
     handle->size = std::max(handle->size, handle->pos);
+    handle->dirty = true;
+    BumpSizeGen(); // any write: a reader on the same file flushes and looks again
     if (bytes_written) {
         *bytes_written = static_cast<DWORD>(written);
     }
@@ -894,7 +1025,15 @@ DWORD SetFilePointer(
     }
 
     int64_t target = 0;
-    if (move_method == FILE_END) {
+    if (move_method == FILE_END && !handle->writable) {
+        // Read-only: reads never use stdio's position, so the size is just an fstat.
+        struct stat fst{};
+        if (::fstat(fileno(handle->fp), &fst) != 0) {
+            SetLastError(MapErrnoToWin32(errno));
+            return INVALID_SET_FILE_POINTER;
+        }
+        target = static_cast<int64_t>(fst.st_size) + offset;
+    } else if (move_method == FILE_END) {
         // The size may have moved under another handle: ask the file for it (rare path).
         if (std::fseek(handle->fp, 0, SEEK_END) != 0) {
             SetLastError(MapErrnoToWin32(errno));
@@ -919,7 +1058,9 @@ DWORD SetFilePointer(
         return INVALID_SET_FILE_POINTER;
     }
     // Same place (FILE_CURRENT, 0 and rewinds to where we already are): no syscall at all.
-    if (target != handle->pos) {
+    if (target != handle->pos && !handle->writable) {
+        handle->pos = target; // read-only: the position is ours alone (no stdio seek)
+    } else if (target != handle->pos) {
         if (std::fseek(handle->fp, static_cast<long>(target), SEEK_SET) != 0) {
             SetLastError(MapErrnoToWin32(errno));
             return INVALID_SET_FILE_POINTER;
@@ -1205,6 +1346,7 @@ BOOL SetEndOfFile(HANDLE file) {
         return WIN32_FALSE;
     }
     handle->size = handle->pos;
+    BumpSizeGen();
     SetLastError(ERROR_SUCCESS);
     return WIN32_TRUE;
 }
@@ -1216,10 +1358,12 @@ BOOL CloseHandle(HANDLE object) {
     }
     auto* handle = static_cast<FileHandle*>(object);
     if (handle->fp) {
+        if (handle->writable) UnregisterWriter(handle);
         std::fclose(handle->fp);
         handle->fp = nullptr;
     }
     if (handle->map_fd >= 0) ::close(handle->map_fd);
+    DropReadMap(handle);
     delete handle;
     SetLastError(ERROR_SUCCESS);
     return WIN32_TRUE;

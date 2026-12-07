@@ -52,6 +52,7 @@ Cada modo cambia el ciclo de draws. Usa el device del juego (`behavior=0x180`) y
 | `--lock` | 200 veces: `Lock`, escribir, `Unlock` y draw. `--lock-size`, `--lock-range`, `--lock-flags` (16 READONLY, 4096 NOOVERWRITE, 8192 DISCARD), `--lock-buffers` | `us_lock`, `us_unlock`, `us_draw` (incluye la subida a la GPU) |
 | `--tex` | 20 veces: `LockRect` del nivel 0, escribir, `UnlockRect` y draw. `--tex-format`, `--tex-size`, `--tex-levels`, `--tex-count`, `--tex-dirty`, `--tex-update` (`UpdateTexture`) | `us_lock`, `us_unlock`, `us_updatetexture`, `us_draw` (incluye la subida) |
 | `--ffp` | 2.000 draws de función fija con dos luces y estados que cambian. `--ffp-stages`, `--ffp-ps11`, `--ffp-projected` | `us_draw` |
+| `--rtsync` | 200 draws del modo por defecto y, cada `--sync-every` (50), la espera a la GPU de Sims 2 sin query (`0x6a50c0`): `SetRenderTarget` a uno de 16×16, `Clear`, `LockRect` (comprueba el color), `UnlockRect`. `--sync-draw` dibuja en vez de limpiar (la lectura sí tiene que esperar) | `us_lock` |
 
 En los modos, `--draws` son operaciones y `us_per_draw` es el costo de una operación completa. Las escrituras que haría el juego cuentan en el frame, pero no en `us_lock`.
 

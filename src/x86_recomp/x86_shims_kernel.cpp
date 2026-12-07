@@ -1516,30 +1516,129 @@ void X86HybridExecutor::RegisterKernelShims() {
         return true;
     });
 
-    RegisterImportHandler("ReadFile", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+    // Shared by ReadFile / ReadFileEx on a FILE_FLAG_OVERLAPPED handle: reads at the OVERLAPPED's
+    // Offset, fills Internal / InternalHigh and (when asked) leaves hEvent signaled, as the Windows
+    // I/O manager does when the request completes inline. Never reports ERROR_IO_PENDING: every read
+    // here finishes before the call returns, which Windows also allows (ReadFile then returns TRUE).
+    // Returns the ReadFile result; `*br` is the bytes read. `signal_event`: ReadFile only (ReadFileEx
+    // ignores hEvent).
+    auto overlapped_read = [](X86HybridExecutor& exec, HANDLE host, uint32_t buf_va, uint32_t n,
+                              uint32_t ov_va, bool signal_event, DWORD* br) -> BOOL {
+        uint32_t lo = 0, hi = 0, hevent = 0;
+        exec.ReadGuestU32(ov_va + 8, lo);
+        exec.ReadGuestU32(ov_va + 12, hi);
+        exec.ReadGuestU32(ov_va + 16, hevent);
+        const uint64_t off = (static_cast<uint64_t>(hi) << 32) | lo;
+        // Windows clears the event (and sets Internal = STATUS_PENDING) when the request starts. With
+        // hEvent == 0 it signals the file handle itself, which Ready() already treats as signaled.
+        // Bit 0 of hEvent suppresses completion-port packets; it is not part of the handle.
+        const uint32_t ev = hevent & ~1u;
+        if (signal_event && ev) ResetGuestEvent(exec, ev);
+        exec.WriteGuestU32(ov_va, 0x103u); // STATUS_PENDING
+        uint8_t* span = n ? exec.GuestSpan(buf_va, n) : nullptr;
+        std::vector<uint8_t> tmp;
+        void* dst = span;
+        if (!span && n) { tmp.resize(n); dst = tmp.data(); }
+        BOOL ok = ReadFileAt(host, dst, n, br, off);
+        if (ok && *br == 0 && n != 0) { // overlapped read at/after the end fails with ERROR_HANDLE_EOF
+            SetLastError(38u);
+            ok = 0;
+        }
+        if (*br > 0 && !span) exec.WriteGuestBytes(buf_va, tmp.data(), *br);
+        exec.WriteGuestU32(ov_va, ok ? 0u : 0xC0000011u); // Internal: STATUS_SUCCESS / STATUS_END_OF_FILE
+        exec.WriteGuestU32(ov_va + 4, *br);                // InternalHigh: bytes transferred
+        if (signal_event && ev) SignalGuestEvent(exec, ev);
+        return ok;
+    };
+
+    RegisterImportHandler("ReadFile", [overlapped_read](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
         uint32_t a0, a1, a2, a3, a4;
         if (!exec.Pop32(cpu, a0) || !exec.Pop32(cpu, a1) || !exec.Pop32(cpu, a2) ||
             !exec.Pop32(cpu, a3) || !exec.Pop32(cpu, a4)) {
             return false;
         }
-        // Outer timer covers the host buffer and the copy into the guest too; the VFS ReadFile has
-        // its own (same kind, nested: counted once) that also reports the bytes.
+        // Outer timer covers the guest-side bookkeeping too; the VFS ReadFile has its own (same
+        // kind, nested: counted once) that also reports the bytes.
         macky::devconsole::ScopedTimer read_timer(macky::devconsole::Timer::kFileRead);
-        std::vector<uint8_t> tmp(a2);
+        const HANDLE host = LookupGuestHandle(a0);
+        // OVERLAPPED (32-bit layout: Internal, InternalHigh, Offset, OffsetHigh, hEvent): honoured
+        // only on a handle opened with FILE_FLAG_OVERLAPPED, as Windows does; on a synchronous one
+        // the pointer is ignored, as before. The read completes inline (no pending I/O).
+        const bool use_ov = a4 != 0 && macky::IsOverlappedHandle(host);
         DWORD br = 0;
-        const BOOL ok = ReadFile(LookupGuestHandle(a0), tmp.data(), a2, &br, nullptr);
+        BOOL ok;
+        if (use_ov) {
+            ok = overlapped_read(exec, host, a1, a2, a4, true, &br);
+        } else {
+            // Straight into guest memory when the range is valid (no bounce buffer); otherwise the old
+            // path, which fails the write like WriteGuestBytes does.
+            uint8_t* span = a2 ? exec.GuestSpan(a1, a2) : nullptr;
+            std::vector<uint8_t> tmp;
+            void* dst = span;
+            if (!span && a2) { tmp.resize(a2); dst = tmp.data(); }
+            ok = ReadFile(host, dst, a2, &br, nullptr);
+            if (br > 0 && !span) exec.WriteGuestBytes(a1, tmp.data(), br);
+        }
         if (TraceFiles()) {
             uint32_t ov_lo = 0, ov_hi = 0;
             if (a4) { exec.ReadGuestU32(a4 + 8, ov_lo); exec.ReadGuestU32(a4 + 12, ov_hi); }
             std::fprintf(stderr, "[file] ReadFile h=0x%08x buf=0x%08x want=%u got=%u ov=0x%08x off=%u\n", a0, a1, a2, br, a4, ov_lo);
         }
-        if (br > 0) {
-            exec.WriteGuestBytes(a1, tmp.data(), br);
-        }
         if (a3) {
             exec.WriteGuestU32(a3, br);
         }
         cpu.regs[0] = static_cast<uint32_t>(ok);
+        return true;
+    });
+
+    // GetOverlappedResult(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait): reads back what
+    // ReadFile left in the guest OVERLAPPED. Reads complete inline, so a request is only still
+    // STATUS_PENDING if the guest built the OVERLAPPED itself; bWait cannot make it finish.
+    RegisterImportHandler("GetOverlappedResult", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t file = 0, ov = 0, nbytes = 0, wait = 0;
+        if (!exec.Pop32(cpu, file) || !exec.Pop32(cpu, ov) || !exec.Pop32(cpu, nbytes) || !exec.Pop32(cpu, wait)) return false;
+        (void)file; (void)wait;
+        uint32_t internal = 0, high = 0;
+        if (!ov || !exec.ReadGuestU32(ov, internal) || !exec.ReadGuestU32(ov + 4, high)) {
+            SetLastError(87u); // ERROR_INVALID_PARAMETER
+            cpu.regs[0] = 0u;
+            return true;
+        }
+        if (internal == 0x103u) { // STATUS_PENDING
+            SetLastError(996u);   // ERROR_IO_INCOMPLETE
+            cpu.regs[0] = 0u;
+            return true;
+        }
+        if (nbytes) exec.WriteGuestU32(nbytes, high);
+        if (internal == 0u) {
+            cpu.regs[0] = 1u;
+        } else {
+            SetLastError(internal == 0xC0000011u ? 38u /* ERROR_HANDLE_EOF */ : 31u /* ERROR_GEN_FAILURE */);
+            cpu.regs[0] = 0u;
+        }
+        return true;
+    });
+
+    // ReadFileEx(hFile, lpBuffer, nNumberOfBytesToRead, lpOverlapped, lpCompletionRoutine): the read
+    // happens now; the routine is a user APC (dwErrorCode, dwNumberOfBytesTransfered, lpOverlapped)
+    // that runs in this thread's next alertable wait (SleepEx / Wait*Ex with bAlertable).
+    RegisterImportHandler("ReadFileEx", [overlapped_read](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
+        uint32_t file = 0, buf = 0, n = 0, ov = 0, routine = 0;
+        if (!exec.Pop32(cpu, file) || !exec.Pop32(cpu, buf) || !exec.Pop32(cpu, n) ||
+            !exec.Pop32(cpu, ov) || !exec.Pop32(cpu, routine)) {
+            return false;
+        }
+        const HANDLE host = LookupGuestHandle(file);
+        if (!ov || !routine || !macky::IsOverlappedHandle(host)) { // Windows needs FILE_FLAG_OVERLAPPED
+            SetLastError(87u); // ERROR_INVALID_PARAMETER
+            cpu.regs[0] = 0u;
+            return true;
+        }
+        DWORD br = 0;
+        const BOOL ok = overlapped_read(exec, host, buf, n, ov, false, &br);
+        const uint32_t err = ok ? 0u : 38u; // ERROR_HANDLE_EOF
+        exec.QueueGuestApc(0xFFFFFFFEu, routine, std::vector<uint32_t>{err, br, ov});
+        cpu.regs[0] = 1u;
         return true;
     });
 

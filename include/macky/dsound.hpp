@@ -156,10 +156,21 @@ public:
     // mixes that many output frames into a lock-free FIFO the device drains. The caller's
     // clock (the executor's virtual clock) stays the only time source and never takes a lock
     // the audio thread holds. While a device drains the FIFO, AdvanceClock() sleeps (wall
-    // clock, at most 250 ms) until it is under 300 ms full: a guest clock running ahead of real
-    // time is paced by the device, as on a real sound card, instead of skipping audio.
+    // clock, at most 250 ms) until it is under the high-water mark (80 ms): a guest clock running
+    // ahead of real time (ClockPolicy::kDeterministic) is paced by the device instead of skipping
+    // audio.
     virtual void UseExternalClock() = 0;
     virtual void AdvanceClock(uint32_t output_frames) = 0;
+    // Same, for a caller whose clock already follows real time (x86 bridge under
+    // ClockPolicy::kWallSync, where the executor paces the guest): it never waits. It mixes what
+    // fits under the high-water mark and returns how many of `output_frames` it consumed; the
+    // caller keeps the rest pending and offers it again on its next call (the cursors follow the
+    // device, as a real sound card's do). Only what would leave more than `max_pending` frames
+    // pending is skipped (a host hitch, a stalled device), with the same fades as AdvanceClock.
+    // With no live consumer (headless) it consumes everything, as AdvanceClock does.
+    // Guest threads are fibers on one host thread: a host sleep inside an import stops every
+    // guest thread, not only the one producing audio (docs/sintomas.md).
+    virtual uint32_t AdvanceClockNoWait(uint32_t output_frames, uint32_t max_pending) = 0;
     virtual uint32_t OutputSampleRate() const = 0;
     virtual uint32_t OutputChannels() const = 0;
     // Headless only (MACKY_NO_AUDIO=1 or no device): pops mixed interleaved float frames
