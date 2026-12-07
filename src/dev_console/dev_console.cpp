@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,242 @@ namespace macky::devconsole {
 
 namespace detail {
 std::atomic<FrameMetrics*> g_frame_metrics{nullptr};
+std::atomic<CounterTable*> g_counters{nullptr};
+}
+
+namespace {
+std::atomic<double> g_budget_override_ms{0.0};
+}
+void SetFrameBudgetMs(double ms) { g_budget_override_ms.store(ms > 0.0 ? ms : 0.0, std::memory_order_relaxed); }
+
+// ---- Frame statistics ----
+
+FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps, double budget_ms, double window_s, double tolerance_ms) {
+    FrameStats st;
+    st.budget_ms = budget_ms > 0.0 ? budget_ms : 1000.0 / 60.0;
+    if (stamps.size() < 2) return st;
+    const uint64_t newest = stamps.back();
+    const uint64_t span = static_cast<uint64_t>(window_s * 1e9);
+    size_t first = stamps.size() - 1;
+    while (first > 0 && newest - stamps[first - 1] <= span) --first;
+    std::vector<double> dt;
+    dt.reserve(stamps.size() - first);
+    for (size_t i = first + 1; i < stamps.size(); ++i) {
+        if (stamps[i] < stamps[i - 1]) continue;  // clock went backwards: skip, never invent a frame
+        dt.push_back(static_cast<double>(stamps[i] - stamps[i - 1]) / 1e6);
+    }
+    if (dt.empty()) return st;
+    double sum = 0.0;
+    for (double d : dt) {
+        sum += d;
+        st.max_ms = std::max(st.max_ms, d);
+        if (d > st.budget_ms + tolerance_ms) {
+            const double hitch = d - st.budget_ms;
+            ++st.late;
+            st.total_hitch_ms += hitch;
+            st.worst_hitch_ms = std::max(st.worst_hitch_ms, hitch);
+        }
+    }
+    st.frames = dt.size();
+    st.avg_ms = sum / static_cast<double>(dt.size());
+    std::sort(dt.begin(), dt.end());
+    const size_t rank = static_cast<size_t>(std::ceil(0.99 * static_cast<double>(dt.size())));
+    st.p99_ms = dt[std::max<size_t>(1, rank) - 1];
+    return st;
+}
+
+namespace detail {
+
+std::vector<uint64_t> RecentFrameStamps(const FrameMetrics& m) {
+    const uint64_t n1 = m.frames.load(std::memory_order_acquire);
+    const uint64_t count = std::min<uint64_t>(n1, kFrameRing);
+    std::vector<uint64_t> out;
+    out.reserve(count);
+    for (uint64_t i = n1 - count; i < n1; ++i) out.push_back(m.stamps[i % kFrameRing].load(std::memory_order_relaxed));
+    // The writer kept going while we copied: it may be overwriting frame n2 + 1 - ring right now.
+    const uint64_t n2 = m.frames.load(std::memory_order_acquire);
+    const uint64_t first = n1 - count;
+    const uint64_t valid_min = n2 >= kFrameRing ? n2 + 1 - kFrameRing : 0;
+    if (valid_min > first) {
+        const uint64_t stale = std::min<uint64_t>(count, valid_min - first);
+        out.erase(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(stale));
+    }
+    return out;
+}
+
+// ---- Counters ----
+
+void CounterTable::Set(const char* name, double value) {
+    if (!name) return;
+    size_t n = used_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i)  // same literal as last time: no string compare
+        if (slots_[i].src.load(std::memory_order_relaxed) == name) {
+            slots_[i].value.store(value, std::memory_order_relaxed);
+            return;
+        }
+    for (size_t i = 0; i < n; ++i)
+        if (std::strncmp(slots_[i].name, name, kMaxName - 1) == 0) {
+            slots_[i].src.store(name, std::memory_order_relaxed);
+            slots_[i].value.store(value, std::memory_order_relaxed);
+            return;
+        }
+    std::lock_guard<std::mutex> lock(claim_mu_);
+    n = used_.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i)  // someone claimed it while we waited
+        if (std::strncmp(slots_[i].name, name, kMaxName - 1) == 0) {
+            slots_[i].value.store(value, std::memory_order_relaxed);
+            return;
+        }
+    if (n >= kMaxCounters) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::strncpy(slots_[n].name, name, kMaxName - 1);
+    slots_[n].name[kMaxName - 1] = 0;
+    slots_[n].value.store(value, std::memory_order_relaxed);
+    slots_[n].src.store(name, std::memory_order_relaxed);
+    used_.store(n + 1, std::memory_order_release);  // publishes the immutable name
+}
+
+std::vector<CounterValue> CounterTable::Snapshot() const {
+    const size_t n = used_.load(std::memory_order_acquire);
+    std::vector<CounterValue> out;
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) out.push_back({slots_[i].name, slots_[i].value.load(std::memory_order_relaxed)});
+    std::sort(out.begin(), out.end(), [](const CounterValue& a, const CounterValue& b) { return a.name < b.name; });
+    return out;
+}
+
+}  // namespace detail
+
+// ---- Pending functions ----
+
+namespace {
+
+std::string Lower(const std::string& s) {
+    std::string o = s;
+    for (char& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return o;
+}
+
+std::string Trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+// Leading "[tag]" (may contain spaces), "" if the line does not start with one.
+std::string Tag(const std::string& line) {
+    if (line.empty() || line[0] != '[') return "";
+    const size_t e = line.find(']');
+    return e == std::string::npos ? "" : line.substr(0, e + 1);
+}
+
+}  // namespace
+
+bool ParsePendingLine(const std::string& line, std::string* key) {
+    const std::string tag = Tag(line);
+    std::string text;
+    auto done = [&](const std::string& t) {
+        if (key) *key = t;
+        return true;
+    };
+    // "pendiente (una vez): X" / "pendiente: X" (also after a function name: "Foo(0x1): pendiente, ...").
+    for (const char* marker : {"pendiente (una vez):", "pendiente:"}) {
+        const size_t at = line.find(marker);
+        if (at != std::string::npos) {
+            text = Trim(line.substr(at + std::strlen(marker)));
+            const size_t arrow = text.find(" -> 0x");  // address of the guest call site varies per call
+            if (arrow != std::string::npos) text = Trim(text.substr(0, arrow));
+            if (text.empty()) return false;
+            return done(tag.empty() ? text : tag + " " + text);
+        }
+    }
+    const size_t mid = line.find(": pendiente,");
+    if (mid != std::string::npos) {
+        std::string head = Trim(line.substr(tag.size(), mid - tag.size()));
+        return done(tag.empty() ? head : tag + " " + head);
+    }
+    const std::string kRegistro = "[registro] falta ";
+    if (line.compare(0, kRegistro.size(), kRegistro) == 0) return done(Trim(line));
+    const size_t ui = line.find("UnsupportedImport");
+    if (ui != std::string::npos) return done(Trim(line.substr(ui)));
+    const std::string low = Lower(line);
+    if (low.find("not implemented") != std::string::npos || low.find("no implementado") != std::string::npos) {
+        std::string t = Trim(line);
+        // The "syscall 0x.. (NtX) not implemented, at 0x..." form carries an address: cut it.
+        const size_t at = t.find(", at 0x");
+        if (at != std::string::npos) t = t.substr(0, at);
+        return done(t);
+    }
+    return false;
+}
+
+bool IsPendingOrError(const std::string& line) {
+    if (ParsePendingLine(line, nullptr)) return true;
+    const std::string low = Lower(line);
+    for (const char* w : {"error", "fail", "falla", "falló", "fatal", "exception", "excepción", "unsupported", "crash"})
+        if (low.find(w) != std::string::npos) return true;
+    return false;
+}
+
+bool LineMatchesFilter(const std::string& line, const std::string& text, bool only) {
+    if (only && !IsPendingOrError(line)) return false;
+    if (text.empty()) return true;
+    return Lower(line).find(Lower(text)) != std::string::npos;
+}
+
+bool PendingList::Feed(const std::string& line) {
+    std::string key;
+    if (!ParsePendingLine(line, &key)) return false;
+    ++total_;
+    for (PendingEntry& e : entries_)
+        if (e.text == key) {
+            ++e.count;
+            return true;
+        }
+    if (entries_.size() < max_unique_) entries_.push_back({key, 1});
+    return true;
+}
+
+std::vector<PendingEntry> PendingList::Sorted() const {
+    std::vector<PendingEntry> out = entries_;
+    std::stable_sort(out.begin(), out.end(), [](const PendingEntry& a, const PendingEntry& b) { return a.count > b.count; });
+    return out;
+}
+
+std::string PendingList::FormatForCopy() const {
+    std::string out;
+    for (const PendingEntry& e : Sorted()) out += std::to_string(e.count) + "\t" + e.text + "\n";
+    return out;
+}
+
+std::string FormatCounters(const std::vector<CounterValue>& counters) {
+    std::string out, group;
+    size_t width = 0;
+    for (const CounterValue& c : counters) {
+        const size_t dot = c.name.rfind('.');
+        width = std::max(width, c.name.size() - (dot == std::string::npos ? 0 : dot + 1));
+    }
+    for (const CounterValue& c : counters) {
+        const size_t dot = c.name.rfind('.');
+        const std::string g = dot == std::string::npos ? "" : c.name.substr(0, dot);
+        const std::string leaf = dot == std::string::npos ? c.name : c.name.substr(dot + 1);
+        if (out.empty() || g != group) {
+            if (!out.empty()) out += '\n';
+            if (!g.empty()) out += g + '\n';
+            group = g;
+        }
+        char val[32];
+        if (c.value == std::floor(c.value) && std::fabs(c.value) < 1e15)
+            std::snprintf(val, sizeof(val), "%lld", static_cast<long long>(c.value));
+        else
+            std::snprintf(val, sizeof(val), "%.2f", c.value);
+        out += (g.empty() ? "" : "  ") + leaf + std::string(width - leaf.size(), ' ') + "  " + val + '\n';
+    }
+    if (!out.empty()) out.pop_back();
+    return out;
 }
 
 // ---- Aggregator ----
@@ -25,8 +263,12 @@ void Aggregator::Feed(const Sample& s) {
     out.steps_total = s.probe.steps;
     out.draws_last_frame = s.last_frame_draws;
     out.rss_bytes = s.rss_bytes;
-    out.has_eip = s.probe.has_eip;
-    out.last_eip = s.probe.last_eip;
+    out.has_pc = s.probe.has_pc;
+    out.last_pc = s.probe.last_pc;
+    out.arch = s.probe.arch;
+    out.guest_threads = s.probe.guest_threads;
+    out.counters = s.counters;
+    out.frame = ComputeFrameStats(s.frame_stamps_ns, s.frame_budget_ms);
 
     window_.push_back({s.t, s.probe.steps, s.frames, s.probe.native_calls});
     while (window_.size() > 2 && s.t - window_[1].t >= window_s_) window_.pop_front();
@@ -50,6 +292,8 @@ void Aggregator::Feed(const Sample& s) {
         have_progress_ = false;
         out.steps_per_sec = out.fps = out.native_calls_per_sec = 0.0;
         out.native_active = false;
+        out.frame = FrameStats{};
+        out.frame.budget_ms = s.frame_budget_ms > 0.0 ? s.frame_budget_ms : 1000.0 / 60.0;
     } else {
         if (!have_progress_ || s.probe.steps != prev_steps_ || s.frames != prev_frames_) {
             last_progress_t_ = s.t;
@@ -72,6 +316,7 @@ void LogRing::Append(const char* data, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         const char c = data[i];
         if (c == '\n') {
+            pending_.Feed(partial_);
             lines_.push_back(std::move(partial_));
             partial_.clear();
             ++total_;
@@ -87,6 +332,16 @@ std::vector<std::string> LogRing::Lines() const {
     std::vector<std::string> out(lines_.begin(), lines_.end());
     if (!partial_.empty()) out.push_back(partial_);
     return out;
+}
+
+std::vector<PendingEntry> LogRing::Pending() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return pending_.Sorted();
+}
+
+std::string LogRing::PendingForCopy() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return pending_.FormatForCopy();
 }
 
 uint64_t LogRing::TotalLines() const {
@@ -186,12 +441,26 @@ std::string FormatSnapshot(const Snapshot& s) {
                                                        static_cast<unsigned long long>(s.frames_total)}));
     rows.emplace_back(L("macky.devconsole.label.ram"),
                       L("macky.devconsole.value.ram", {Arg::Fixed(static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0), 0)}));
-    if (s.has_eip) {
-        char eip[16];
-        std::snprintf(eip, sizeof(eip), "%08x", s.last_eip);
-        rows.emplace_back(L("macky.devconsole.label.eip"), L("macky.devconsole.value.eip", {eip}));
+    if (s.guest_threads > 0) rows.emplace_back(L("macky.devconsole.label.threads"), std::to_string(s.guest_threads));
+    if (s.frame.frames > 0) {
+        rows.emplace_back(L("macky.devconsole.label.frame_time"),
+                          L("macky.devconsole.value.frame_time", {Arg::Fixed(s.frame.avg_ms, 1), Arg::Fixed(s.frame.p99_ms, 1),
+                                                                  Arg::Fixed(s.frame.budget_ms, 1)}));
+        rows.emplace_back(L("macky.devconsole.label.hitches"),
+                          L("macky.devconsole.value.hitches", {static_cast<unsigned long long>(s.frame.late),
+                                                               static_cast<unsigned long long>(s.frame.frames),
+                                                               Arg::Fixed(s.frame.worst_hitch_ms, 1)}));
     } else {
-        rows.emplace_back(L("macky.devconsole.label.eip"), "-");
+        rows.emplace_back(L("macky.devconsole.label.frame_time"), "-");
+    }
+    const bool x64 = s.arch == Arch::kX64;
+    const char* pc_label = x64 ? "macky.devconsole.label.rip" : "macky.devconsole.label.eip";
+    if (s.has_pc) {
+        char pc[24];
+        std::snprintf(pc, sizeof(pc), x64 ? "%016llx" : "%08llx", static_cast<unsigned long long>(s.last_pc));
+        rows.emplace_back(L(pc_label), L("macky.devconsole.value.eip", {pc}));
+    } else {
+        rows.emplace_back(L(pc_label), "-");
     }
     rows.emplace_back(L("macky.devconsole.label.code"),
                       s.native_active ? L("macky.devconsole.value.native", {Arg::Fixed(s.native_calls_per_sec, 0)})
@@ -244,25 +513,37 @@ bool Install(const Options& opt) {
         (new LogTee)->Attach(STDOUT_FILENO, ring);
         (new LogTee)->Attach(STDERR_FILENO, ring);
     }
-    auto* frames = new detail::FrameMetrics;
+    auto* frames = new detail::FrameMetrics;  // ~8 KiB, lives for the process
     auto* agg = new Aggregator(opt.hang_after_s);
     const auto t0 = std::chrono::steady_clock::now();
+    auto* counters = new detail::CounterTable;
     auto probe = opt.probe;
+    const double option_budget = opt.frame_budget_ms;
 
     ui::PanelHooks hooks;
     hooks.log = ring;
     hooks.title = L("macky.devconsole.title", {opt.app_name});
-    hooks.poll = [agg, frames, probe, t0]() {
+    hooks.poll = [agg, frames, counters, probe, t0, option_budget]() {
         Sample s;
         s.t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (probe) s.probe = probe();
         s.frames = frames->frames.load(std::memory_order_relaxed);
         s.last_frame_draws = frames->last_draws.load(std::memory_order_relaxed);
         s.rss_bytes = ProcessRssBytes();
+        s.frame_stamps_ns = detail::RecentFrameStamps(*frames);
+        s.counters = counters->Snapshot();
+        double budget = g_budget_override_ms.load(std::memory_order_relaxed);
+        if (budget <= 0.0) budget = option_budget;
+        if (budget <= 0.0) {
+            const double hz = ui::MainDisplayRefreshHz();
+            budget = hz > 1.0 ? 1000.0 / hz : 1000.0 / 60.0;
+        }
+        s.frame_budget_ms = budget;
         agg->Feed(s);
         return agg->Latest();
     };
     ui::InstallMenuAndPanel(hooks);
+    detail::g_counters.store(counters, std::memory_order_release);
     detail::g_frame_metrics.store(frames, std::memory_order_release);
     g_installed = true;
     std::fprintf(stderr, "[devconsole] activa (View > Consola de desarrollo / Development console)\n");

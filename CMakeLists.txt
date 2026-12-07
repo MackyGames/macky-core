@@ -139,6 +139,7 @@ add_library(macky_core STATIC
     src/steam_bridge/steamclient_x86.cpp
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
+    src/dev_console/probe_x64.cpp
     src/dev_console/dev_console_panel.mm
     src/locale/locale.cpp
     src/game_sources/game_sources.cpp

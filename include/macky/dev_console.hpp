@@ -7,7 +7,14 @@
 // Nothing in here knows about a particular game. The game passes a probe (what is the emulator
 // doing right now) and the bridges publish frames; everything else is aggregated here.
 //
-// The non-UI parts (LogRing, Aggregator, LogTee, FormatSnapshot) are plain C++ and unit tested.
+// The non-UI parts (LogRing, Aggregator, LogTee, FormatSnapshot, frame statistics, counters, the
+// pending-function parser) are plain C++ and unit tested.
+//
+// What the panel shows, besides the emulator state and the log:
+//  * frame time (average, p99) and hitches: frames that arrived later than the budget (default =
+//    display refresh, 60 Hz when unknown); the hitch duration is real frame time minus budget;
+//  * counters that any bridge publishes by name (PublishCounter), grouped by prefix;
+//  * a deduplicated list of "pending" functions found in the log, most frequent first.
 #pragma once
 
 #include <atomic>
@@ -23,12 +30,34 @@
 namespace macky::devconsole {
 
 // ---- Raw numbers the game's probe returns (read from another thread, so lock-free reads) ----
+enum class Arch : uint8_t { kUnknown, kX86, kX64 };
+
 struct ProbeSample {
     bool active = false;        // the emulation loop exists and has not ended
     uint64_t steps = 0;         // guest instructions executed so far (any monotonic progress counter)
-    uint32_t last_eip = 0;      // last interpreted instruction address
-    bool has_eip = false;
+    uint64_t last_pc = 0;       // last interpreted instruction address (EIP for x86, RIP for x64)
+    bool has_pc = false;
+    Arch arch = Arch::kUnknown; // decides the label (EIP / RIP) and the width of the address
+    uint32_t guest_threads = 0; // live guest threads (0 = unknown or a single one)
     uint64_t native_calls = 0;  // calls into lifted ARM64 code so far (0 when there is no module)
+};
+
+// Frame pacing over a window (see ComputeFrameStats).
+struct FrameStats {
+    size_t frames = 0;           // intervals measured (presented frames minus one)
+    double avg_ms = 0.0;
+    double p99_ms = 0.0;         // 99th percentile of the frame time (the worst 1 %)
+    double max_ms = 0.0;
+    double budget_ms = 0.0;      // what "on time" means
+    size_t late = 0;             // frames whose time exceeded budget + tolerance
+    double worst_hitch_ms = 0.0; // largest (frame time - budget) among the late ones
+    double total_hitch_ms = 0.0; // sum of (frame time - budget) over the late ones
+};
+
+// Counter published by a bridge (PublishCounter).
+struct CounterValue {
+    std::string name;
+    double value = 0.0;
 };
 
 enum class RunState { kStopped, kRunning, kPossiblyHung };
@@ -42,8 +71,12 @@ struct Snapshot {
     uint64_t frames_total = 0;
     uint64_t steps_total = 0;
     uint64_t rss_bytes = 0;
-    bool has_eip = false;
-    uint32_t last_eip = 0;
+    bool has_pc = false;
+    uint64_t last_pc = 0;
+    Arch arch = Arch::kUnknown;
+    uint32_t guest_threads = 0;
+    FrameStats frame;
+    std::vector<CounterValue> counters;  // sorted by name
     double native_calls_per_sec = 0.0;
     bool native_active = false;  // lifted ARM64 code was entered during the last window
 };
@@ -55,7 +88,57 @@ struct Sample {
     uint64_t frames = 0;
     uint64_t last_frame_draws = 0;
     uint64_t rss_bytes = 0;
+    std::vector<uint64_t> frame_stamps_ns;  // recent present timestamps, ascending (steady clock, ns)
+    double frame_budget_ms = 0.0;           // 0 = 60 Hz
+    std::vector<CounterValue> counters;
 };
+
+// Frame time statistics from present timestamps (ascending, ns). Only the last `window_s` seconds
+// before the newest stamp count. A frame is late when its time exceeds budget_ms + tolerance_ms
+// (vsync jitter is not a hitch); its hitch duration is time - budget_ms. p99 is nearest-rank.
+// budget_ms <= 0 means 60 Hz.
+FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps_ns, double budget_ms, double window_s = 2.0,
+                             double tolerance_ms = 0.5);
+
+// ---- Functions the emulation does not implement yet, found in the log ----
+// Recognised lines (any bridge; the tag in brackets is kept because it says who is missing what):
+//   "[d3d12] pendiente (una vez): X", "[x64 d3d12] pendiente: X -> 0x...", "[x64 user32] pendiente: X",
+//   "[dinput8] Foo(0x1): pendiente, ...", "[registro] falta clave X", any line with "UnsupportedImport",
+//   "not implemented" / "no implementado".
+// Returns true and the normalised text (one entry per distinct text) when the line is one of them.
+bool ParsePendingLine(const std::string& line, std::string* key);
+// True for pending lines and for lines that look like errors (error, fail, fatal, exception...).
+bool IsPendingOrError(const std::string& line);
+// Log view filter: case-insensitive substring `text` (empty = everything) and, when
+// pending_or_errors_only, only IsPendingOrError lines.
+bool LineMatchesFilter(const std::string& line, const std::string& text, bool pending_or_errors_only);
+
+struct PendingEntry {
+    std::string text;
+    uint64_t count = 0;
+};
+
+// Unique pending entries with their counts. Not thread safe (LogRing guards its own instance).
+class PendingList {
+public:
+    explicit PendingList(size_t max_unique = 500) : max_unique_(max_unique) {}
+    bool Feed(const std::string& line);  // true when the line was a pending one
+    // Most frequent first; ties keep the order of first appearance.
+    std::vector<PendingEntry> Sorted() const;
+    // "count<TAB>text" per line, ready to paste in a ticket.
+    std::string FormatForCopy() const;
+    size_t Unique() const { return entries_.size(); }
+    uint64_t Total() const { return total_; }
+
+private:
+    size_t max_unique_;
+    std::vector<PendingEntry> entries_;
+    uint64_t total_ = 0;
+};
+
+// "gpu.mem" header, then "  used_mib  1234" per counter (grouped by the prefix before the last
+// dot). Input sorted by name; returns "" for no counters.
+std::string FormatCounters(const std::vector<CounterValue>& counters);
 
 // Turns samples into rates and decides running / stopped / possibly hung. Not thread safe: one
 // owner (the UI timer). "Hung" = the emulator is active but steps and frames have not moved for
@@ -87,6 +170,9 @@ class LogRing {
 public:
     explicit LogRing(size_t max_lines = 200);
     void Append(const char* data, size_t len);
+    // Pending-function list built from every completed line, including those already evicted.
+    std::vector<PendingEntry> Pending() const;
+    std::string PendingForCopy() const;
     // Complete lines plus the pending partial one (if any), oldest first.
     std::vector<std::string> Lines() const;
     // Total lines ever completed: the UI appends only what is new since its last read.
@@ -101,6 +187,7 @@ private:
     std::deque<std::string> lines_;
     std::string partial_;
     uint64_t total_ = 0;
+    PendingList pending_;
 };
 
 // Copies everything written to `fd` (stdout=1 / stderr=2) into a LogRing while still forwarding it
@@ -135,6 +222,7 @@ struct Options {
     double hang_after_s = 5.0;
     size_t log_lines = 200;
     bool capture_log = true;            // tee stdout/stderr into the panel
+    double frame_budget_ms = 0.0;       // 0 = display refresh (60 Hz when unknown); see SetFrameBudgetMs
     std::function<ProbeSample()> probe; // called on the main thread by the refresh timer
 };
 
@@ -149,21 +237,81 @@ bool Install(const Options& options);
 bool IsInstalled();
 
 namespace detail {
+constexpr size_t kFrameRing = 1024;  // ~4 s at 240 Hz: more than the 2 s window needs
 struct FrameMetrics {
     std::atomic<uint64_t> frames{0};
     std::atomic<uint64_t> last_draws{0};
+    std::atomic<uint64_t> stamps[kFrameRing]{};  // present time of frame n at [n % kFrameRing], ns
 };
 extern std::atomic<FrameMetrics*> g_frame_metrics;  // null while the console is off
+
+inline uint64_t NowNs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// One writer (the presenting thread). The stamp is stored before the count is published, so a
+// reader that sees count n also sees the stamps of frames < n.
+inline void RecordFrame(FrameMetrics& m, uint64_t draws_in_frame, uint64_t now_ns) {
+    const uint64_t n = m.frames.load(std::memory_order_relaxed);
+    m.stamps[n % kFrameRing].store(now_ns, std::memory_order_relaxed);
+    m.last_draws.store(draws_in_frame, std::memory_order_relaxed);
+    m.frames.store(n + 1, std::memory_order_release);
+}
+// Most recent stamps still valid, ascending (reader side; allocates, UI thread only).
+std::vector<uint64_t> RecentFrameStamps(const FrameMetrics& m);
+
+// Named counters: a small fixed table, no locks on update of a known name. A new name takes a
+// slot under a mutex (first publish only). 64 names of up to 47 bytes; the rest are dropped.
+class CounterTable {
+public:
+    static constexpr size_t kMaxCounters = 64;
+    static constexpr size_t kMaxName = 48;  // including the NUL
+    void Set(const char* name, double value);
+    std::vector<CounterValue> Snapshot() const;  // sorted by name
+    size_t Dropped() const { return dropped_.load(std::memory_order_relaxed); }
+
+private:
+    struct Slot {
+        char name[kMaxName]{};
+        std::atomic<const char*> src{nullptr};  // pointer last used for this name: literals hit without strcmp
+        std::atomic<double> value{0.0};
+    };
+    Slot slots_[kMaxCounters];
+    std::atomic<size_t> used_{0};
+    std::atomic<size_t> dropped_{0};
+    std::mutex claim_mu_;
+};
+extern std::atomic<CounterTable*> g_counters;  // null while the console is off
 }  // namespace detail
 
-// Called by the graphics bridge once per presented frame. Off: one relaxed load and a branch.
+// Called by the graphics bridge once per presented frame, from the presenting thread (one thread).
+// Off: one relaxed load and a branch. On: the same plus a clock read and three atomic stores.
 inline void PublishFrame(uint64_t draws_in_frame) {
     detail::FrameMetrics* m = detail::g_frame_metrics.load(std::memory_order_relaxed);
-    if (m) {
-        m->last_draws.store(draws_in_frame, std::memory_order_relaxed);
-        m->frames.fetch_add(1, std::memory_order_relaxed);
-    }
+    if (m) detail::RecordFrame(*m, draws_in_frame, detail::NowNs());
 }
+
+// Publishes (replaces) the value of a named counter; the panel shows them grouped by the prefix
+// before the last dot. Callable from any thread. Off: one relaxed load and a branch (no allocation,
+// no write). `name` is copied on first use, so it need not outlive the call.
+//
+// Names the bridges are expected to use (all optional; units in the name or here):
+//   frame.present            presents issued by the presenter (cumulative count)
+//   gpu.mem.used_mib         GPU memory in use by the guest (MiB)
+//   gpu.mem.budget_mib       budget the OS grants (MiB)
+//   gpu.mem.dedicated_mib    dedicated video memory the emulated adapter reports (MiB)
+//   shader.cache.hits        shader cache hits (cumulative)
+//   shader.cache.misses      shader cache misses (cumulative)
+//   shader.translate.inflight shader translations running now
+//   cpu.exceptions           guest exceptions (traps) delivered per second
+inline void PublishCounter(const char* name, double value) {
+    detail::CounterTable* t = detail::g_counters.load(std::memory_order_relaxed);
+    if (t) t->Set(name, value);
+}
+
+// Frame budget used for hitches, in ms; 0 = the display's refresh interval (60 Hz when unknown).
+// Thread safe; takes effect on the next refresh. Off: just stores a number.
+void SetFrameBudgetMs(double ms);
 
 // UI side (dev_console_panel.mm); declared here so Install() can wire it.
 namespace ui {
@@ -173,6 +321,8 @@ struct PanelHooks {
     std::string title;
 };
 void InstallMenuAndPanel(const PanelHooks& hooks);
+// Refresh rate of the main display in Hz (0 if unknown). Main thread.
+double MainDisplayRefreshHz();
 }  // namespace ui
 
 }  // namespace macky::devconsole
