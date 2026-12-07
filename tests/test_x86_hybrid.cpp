@@ -1080,6 +1080,85 @@ void TestSaveFileMutations() {
 }
 
 /**
+ * ReadFile through the guest import writes straight into guest memory (no bounce buffer), alternates
+ * with SetFilePointer, returns 0 bytes at the end, still reports the bytes when the guest buffer is
+ * not committed (as before), and honours an OVERLAPPED offset only on a FILE_FLAG_OVERLAPPED handle
+ * (on a synchronous one the pointer is ignored; at the end an overlapped read fails with
+ * ERROR_HANDLE_EOF and fills InternalHigh).
+ */
+void TestReadFileDirectAndOverlapped() {
+    const fs::path root = fs::temp_directory_path() / ("macky_x86_readfile_test_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "R");
+    std::ofstream(root / "R" / "data.bin", std::ios::binary) << "0123456789abcdef";
+    macky::Win32Vfs::Instance().SetGameRoot(root.string());
+    macky::Win32Vfs::Instance().ClearCache();
+
+    // Everything inside .data's raw bytes (0x402000..0x4021FF).
+    constexpr uint32_t kOut = 0x00402000u, kPath = 0x00402040u, kOv = 0x00402060u, kOv2 = 0x00402080u,
+                       kBuf = 0x004020C0u;
+    auto iat = [](uint32_t i) { return 0x00403060u + 4u * i; };
+    std::vector<uint8_t> code;
+    auto push_imm = [&](uint32_t v) { PushU8(code, 0x68); PushU32(code, v); };
+    auto push_mem = [&](uint32_t va) { PushU8(code, 0xFF); PushU8(code, 0x35); PushU32(code, va); };
+    auto call_iat = [&](uint32_t i) { PushU8(code, 0xFF); PushU8(code, 0x15); PushU32(code, iat(i)); };
+    auto store_eax = [&](uint32_t va) { PushU8(code, 0xA3); PushU32(code, va); };
+    auto open = [&](uint32_t flags, uint32_t slot) {
+        push_imm(0); push_imm(flags); push_imm(3); push_imm(0); push_imm(1); push_imm(0x80000000u); push_imm(kPath);
+        call_iat(0); store_eax(slot);
+    };
+    auto read = [&](uint32_t h_slot, uint32_t dst, uint32_t n, uint32_t n_slot, uint32_t ov, uint32_t ret_slot) {
+        push_imm(ov); push_imm(n_slot); push_imm(n); push_imm(dst); push_mem(h_slot);
+        call_iat(1); store_eax(ret_slot);
+    };
+    auto seek = [&](uint32_t h_slot, uint32_t pos) { push_imm(0); push_imm(0); push_imm(pos); push_mem(h_slot); call_iat(2); };
+    open(0x80, kOut);              // synchronous handle
+    read(kOut, kBuf, 4, kOut + 4, 0, kOut + 8);                // "0123"
+    seek(kOut, 10);
+    read(kOut, kBuf + 8, 4, kOut + 12, 0, kOut + 16);          // "abcd"
+    seek(kOut, 4);
+    read(kOut, 0x10, 4, kOut + 20, 0, kOut + 24);              // uncommitted guest range: bytes still reported
+    seek(kOut, 16);
+    read(kOut, kBuf + 16, 4, kOut + 28, 0, kOut + 32);         // at the end: TRUE, 0 bytes
+    seek(kOut, 2);
+    read(kOut, kBuf + 24, 3, kOut + 36, kOv, kOut + 40);       // OVERLAPPED ignored: reads "234" at the pointer
+    open(0x40000080u, kOut + 44);  // FILE_FLAG_OVERLAPPED | NORMAL
+    read(kOut + 44, kBuf + 32, 4, kOut + 48, kOv, kOut + 52);  // Offset 6: "6789"
+    read(kOut + 44, kBuf + 40, 4, kOut + 56, kOv2, kOut + 60); // Offset 16: end of file
+    code.insert(code.end(), {0x31, 0xC0, 0xC3});
+
+    auto bytes = BuildImportPe32(code, {"CreateFileA", "ReadFile", "SetFilePointer"});
+    auto put = [&](uint32_t va, const void* src, size_t n) { std::memcpy(bytes.data() + 0x600 + (va - 0x00402000u), src, n); };
+    put(kPath, "C:\\R\\data.bin", 14);
+    const uint32_t ov1[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 6u, 0u, 0u};
+    const uint32_t ov2[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 16u, 0u, 0u};
+    put(kOv, ov1, sizeof(ov1));
+    put(kOv2, ov2, sizeof(ov2));
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    auto res = exec.RunFromEntry(200000);
+    if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] ReadFile: " << res.error << "\n";
+    assert(res.halted_cleanly);
+    auto rd = [&](uint32_t va) { uint32_t v = 0; assert(exec.ReadGuestU32(va, v)); return v; };
+    auto str = [&](uint32_t va, size_t n) { std::string t(n, '\0'); assert(exec.ReadGuestBytes(va, t.data(), n)); return t; };
+    assert(rd(kOut + 8) == 1u && rd(kOut + 4) == 4u && str(kBuf, 4) == "0123");
+    assert(rd(kOut + 16) == 1u && rd(kOut + 12) == 4u && str(kBuf + 8, 4) == "abcd");
+    assert(rd(kOut + 24) == 1u && rd(kOut + 20) == 4u);       // buffer not committed: count still reported
+    assert(rd(kOut + 32) == 1u && rd(kOut + 28) == 0u);
+    assert(rd(kOut + 40) == 1u && rd(kOut + 36) == 3u && str(kBuf + 24, 3) == "234");
+    assert(rd(kOut + 52) == 1u && rd(kOut + 48) == 4u && str(kBuf + 32, 4) == "6789");
+    assert(rd(kOv + 4) == 4u && rd(kOv) == 0u);               // InternalHigh = bytes, Internal = success
+    assert(rd(kOut + 60) == 0u && rd(kOut + 56) == 0u);      // overlapped at the end: FALSE, 0 bytes
+    assert(rd(kOv2 + 4) == 0u && rd(kOv2) == 0xC0000011u);
+    macky::Win32Vfs::Instance().SetGameRoot("");
+    macky::Win32Vfs::Instance().ClearCache();
+    fs::remove_all(root);
+    std::cout << "[test_x86_hybrid] ReadFile direct into guest memory, EOF and OVERLAPPED OK.\n";
+}
+
+/**
  * MapViewOfFile gives the file's bytes (the STLport filebuf::underflow of Sims2EP9 maps binary
  * files: 0xe57f50 -> 0xe56d50), keeps working after the file and mapping handles are closed, and a
  * FILE_MAP_WRITE view goes back to the file on FlushViewOfFile / UnmapViewOfFile. A misaligned
@@ -2097,6 +2176,7 @@ int main() {
     TestSehUnhandled();
     TestFindAndCopyFiles();
     TestSaveFileMutations();
+    TestReadFileDirectAndOverlapped();
     TestMapViewOfFileContent();
     TestMapViewOfFileReadsBytes();
     TestVolumeInformationAndCursorCoordinates();

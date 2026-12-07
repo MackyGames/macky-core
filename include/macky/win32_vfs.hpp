@@ -108,6 +108,14 @@ BOOL ReadFile(
     LPDWORD bytes_read,
     LPVOID overlapped);
 
+// Read at an absolute offset, as ReadFile does with an OVERLAPPED on a FILE_FLAG_OVERLAPPED handle:
+// the handle's position does not move. TRUE with 0 bytes at or past the end (the caller maps that
+// to ERROR_HANDLE_EOF when it wants Windows' overlapped behaviour).
+BOOL ReadFileAt(HANDLE file, LPVOID buffer, DWORD bytes_to_read, LPDWORD bytes_read, uint64_t offset);
+
+// True when the handle was opened with FILE_FLAG_OVERLAPPED (CreateFileA's flags_and_attributes).
+bool IsOverlappedHandle(HANDLE file);
+
 BOOL WriteFile(
     HANDLE file,
     LPCVOID buffer,

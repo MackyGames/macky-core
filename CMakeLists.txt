@@ -431,6 +431,10 @@ if(MACKY_BUILD_TESTS)
     add_executable(bench_save_io EXCLUDE_FROM_ALL tests/bench_save_io.cpp)
     target_link_libraries(bench_save_io PRIVATE macky_core)
 
+    # Bench of small ReadFile + SetFilePointer on a read-only handle (not a test): cmake --build . --target bench_read_io
+    add_executable(bench_read_io EXCLUDE_FROM_ALL tests/bench_read_io.cpp)
+    target_link_libraries(bench_read_io PRIVATE macky_core)
+
     add_executable(test_x86_recomp
         tests/test_x86_recomp.cpp
     )

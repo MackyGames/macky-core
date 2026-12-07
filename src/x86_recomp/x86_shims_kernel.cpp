@@ -1522,18 +1522,42 @@ void X86HybridExecutor::RegisterKernelShims() {
             !exec.Pop32(cpu, a3) || !exec.Pop32(cpu, a4)) {
             return false;
         }
-        // Outer timer covers the host buffer and the copy into the guest too; the VFS ReadFile has
-        // its own (same kind, nested: counted once) that also reports the bytes.
+        // Outer timer covers the guest-side bookkeeping too; the VFS ReadFile has its own (same
+        // kind, nested: counted once) that also reports the bytes.
         macky::devconsole::ScopedTimer read_timer(macky::devconsole::Timer::kFileRead);
-        std::vector<uint8_t> tmp(a2);
+        const HANDLE host = LookupGuestHandle(a0);
+        // OVERLAPPED (32-bit layout: Internal, InternalHigh, Offset, OffsetHigh, hEvent): honoured
+        // only on a handle opened with FILE_FLAG_OVERLAPPED, as Windows does; on a synchronous one
+        // the pointer is ignored, as before. The read completes inline (no pending I/O).
+        bool use_ov = a4 != 0 && macky::IsOverlappedHandle(host);
+        uint64_t ov_off = 0;
+        if (use_ov) {
+            uint32_t lo = 0, hi = 0;
+            if (!exec.ReadGuestU32(a4 + 8, lo) || !exec.ReadGuestU32(a4 + 12, hi)) use_ov = false;
+            ov_off = (static_cast<uint64_t>(hi) << 32) | lo;
+        }
+        // Straight into guest memory when the range is valid (no bounce buffer); otherwise the old
+        // path, which fails the write like WriteGuestBytes does.
+        uint8_t* span = a2 ? exec.GuestSpan(a1, a2) : nullptr;
+        std::vector<uint8_t> tmp;
+        void* dst = span;
+        if (!span && a2) { tmp.resize(a2); dst = tmp.data(); }
         DWORD br = 0;
-        const BOOL ok = ReadFile(LookupGuestHandle(a0), tmp.data(), a2, &br, nullptr);
+        BOOL ok = use_ov ? ReadFileAt(host, dst, a2, &br, ov_off) : ReadFile(host, dst, a2, &br, nullptr);
+        if (use_ov) {
+            if (ok && br == 0 && a2 != 0) { // Windows: overlapped read at/after the end fails with ERROR_HANDLE_EOF
+                SetLastError(38u);
+                ok = 0;
+            }
+            exec.WriteGuestU32(a4, ok ? 0u : 0xC0000011u);   // Internal: STATUS_SUCCESS / STATUS_END_OF_FILE
+            exec.WriteGuestU32(a4 + 4, br);                  // InternalHigh: bytes transferred
+        }
         if (TraceFiles()) {
             uint32_t ov_lo = 0, ov_hi = 0;
             if (a4) { exec.ReadGuestU32(a4 + 8, ov_lo); exec.ReadGuestU32(a4 + 12, ov_hi); }
             std::fprintf(stderr, "[file] ReadFile h=0x%08x buf=0x%08x want=%u got=%u ov=0x%08x off=%u\n", a0, a1, a2, br, a4, ov_lo);
         }
-        if (br > 0) {
+        if (br > 0 && !span) {
             exec.WriteGuestBytes(a1, tmp.data(), br);
         }
         if (a3) {
