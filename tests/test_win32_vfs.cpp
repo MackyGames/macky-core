@@ -106,6 +106,16 @@ bool Has(const std::string& text, const std::string& needle) { return text.find(
 const char kRulesFixture[] =
     "seti Medium 2\r\n"
     "include \"Video Cards.sgr\"\r\n"
+    "setb useSoftwareRasterizer false\r\n"
+    "if (match(\"${cardVendor}\", \"ATI\"))\r\n"
+    "   if (match(\"${cardName}\", \"*Rage*\"))\r\n"
+    "      setb useSoftwareRasterizer true\r\n"
+    "   endif\r\n"
+    "else\r\n"
+    "   # unsupported/unknown vendor\r\n"
+    "   setb useSoftwareRasterizer true\r\n"
+    "\r\n"
+    "endif\r\n"
     "setb supportsDirtyRect true\r\n"
     "if (match(\"${cardVendor}\", \"NVIDIA\"))\r\n"
     "   boolProp createNVidiaWorkaroundTexture true\r\n"
@@ -168,6 +178,13 @@ void TestGraphicsRulesOverride(const fs::path& game_root, const fs::path& overri
     assert(Has(g, "include \"Video Cards.sgr\"\n\n# MackyGames: textureMemory"));
     assert(Has(g, "seti textureMemory 2047"));
     assert(Has(g, "if ($textureMemory > 2048)"));
+    // Unknown vendor (Apple, 0x106B): the last branch no longer forces software; the known-vendor
+    // branch (ATI Rage) is untouched; the log names the vendor; Aspyr's antialiasingSupport 2.
+    assert(Has(g, "   # unsupported/unknown vendor\n   setb useSoftwareRasterizer false   # MackyGames (Aspyr/Legacy: unknown vendor = hardware)\n"));
+    assert(Has(g, "\"*Rage*\"))\n      setb useSoftwareRasterizer true\n   endif"));
+    assert(Has(g, "if (not $isCardFound)\n   set cardVendor Apple\nendif\n"));
+    assert(Has(g, "uintProp antialiasingSupport             2\n"));
+    assert(g.find("include \"Video Cards.sgr\"") < g.find("set cardVendor Apple"));
     // The user's file is untouched and the cache returns the same override.
     assert(ReadAll(original) == kRulesFixture);
     assert(macky::Win32Vfs::Instance().ResolvePath("SP9/TSData/Res/Config/Graphics Rules.sgr") == served);
@@ -194,6 +211,25 @@ void TestGraphicsRulesOverride(const fs::path& game_root, const fs::path& overri
     std::string untouched = "keep";
     assert(!macky::BuildMacGraphicsRules("setb useShaders true\n", 1552, 1008, untouched));
     assert(untouched == "keep");
+
+    // Include present but the unknown-vendor branch missing (EA changed the text): refuse, so the
+    // game does not fall to software without a warning.
+    const std::string no_branch =
+        "include \"Video Cards.sgr\"\nsetb useSoftwareRasterizer false\nif (match(\"${cardVendor}\", \"ATI\"))\n"
+        "   setb useSoftwareRasterizer true\nendif\nsetb supportsDirtyRect true\noption DirtyRect\nend\n"
+        "option ScreenModeResolution\n   uintProp maxResWidth 1600\nend\n";
+    std::string refused = "keep";
+    assert(!macky::BuildMacGraphicsRules(no_branch, 1552, 1008, refused));
+    assert(refused == "keep");
+    // The comment alone is not enough (the software line must follow it), and the match tolerates
+    // tabs, extra spaces and a blank line between the two.
+    const std::string loose =
+        "include \"Video Cards.sgr\"\nelse\n\t#   unsupported/unknown vendor\n\n\t setb   useSoftwareRasterizer\ttrue \nendif\n"
+        "setb supportsDirtyRect true\noption DirtyRect\nend\noption ScreenModeResolution\n   uintProp maxResWidth 1600\nend\n";
+    std::string loose_out;
+    assert(macky::BuildMacGraphicsRules(loose, 1552, 1008, loose_out));
+    assert(Has(loose_out, "\t setb useSoftwareRasterizer false   # MackyGames") || Has(loose_out, "\tsetb useSoftwareRasterizer false   # MackyGames"));
+    assert(!Has(loose_out, "useSoftwareRasterizer\ttrue"));
 }
 
 // UC layout (checked on the user's EA install): Install Dir "C:\Double Deluxe\Base\" holds

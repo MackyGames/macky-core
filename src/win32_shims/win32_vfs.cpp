@@ -355,6 +355,14 @@ void FsyncDirectory(const fs::path& dir) {
 // Resources/Config/Graphics Rules.sgr: maxRes 2048 at every level, DirtyRect $Medium, no
 // NVIDIA workaround props) and the UC SP9 script, whose NVIDIA branch without appControlledAA
 // sets supportsDirtyRect false (-> dynamicRenderStrategy 0, full redraw every frame).
+// Documented deviation from EA's UC script: its vendor chain (ATI / NVidia / Intel / S3) ends in
+// "else # unsupported/unknown vendor -> setb useSoftwareRasterizer true", and Video Cards.sgr has no
+// vendor for Apple (VendorId 0x106B), so the Apple GPU would fall to software (textureMemory 32,
+// forceLowSettings, and the Mac block below never runs). Aspyr's Config/Graphics Rules.sgr line 65
+// fixes "setb useSoftwareRasterizer false" with no vendor chain (so does EA's 2025 Legacy). Only that
+// last branch changes; the known-vendor software branches (Mach/Rage, NV1/NV2, 810/815, S3) stay.
+// Mandatory like saw_include: if EA changes the text, generation fails (logged) instead of silently
+// leaving the game on software.
 bool BuildMacGraphicsRules(const std::string& original, uint32_t display_width, uint32_t display_height,
                            std::string& out) {
     constexpr uint32_t kMaxRes = 2048;
@@ -372,11 +380,35 @@ bool BuildMacGraphicsRules(const std::string& original, uint32_t display_width, 
     std::istringstream in(original);
     std::string line;
     bool saw_include = false, saw_options = false, saw_dirty_rect = false, in_screen_mode = false;
+    bool saw_unknown_vendor = false;
+    std::string prev_nonempty; // previous non-empty line, normalized (whitespace collapsed, lowercase)
     int res_lines = 0;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const std::string t = TrimAscii(line);
         const bool comment = !t.empty() && t[0] == '#';
+        std::string norm;
+        for (char c : t) {
+            if (std::isspace(static_cast<unsigned char>(c))) { if (!norm.empty() && norm.back() != ' ') norm.push_back(' '); }
+            else norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        if (comment) { // "#  unsupported/unknown vendor" == "# unsupported/unknown vendor"
+            norm = "#";
+            for (char c : t.substr(1)) {
+                if (std::isspace(static_cast<unsigned char>(c))) { if (norm.back() != ' ') norm.push_back(' '); }
+                else norm.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+            }
+            if (norm.size() > 1 && norm[1] != ' ') norm.insert(1, " ");
+            while (!norm.empty() && norm.back() == ' ') norm.pop_back();
+        }
+        const std::string prev = prev_nonempty;
+        if (!t.empty()) prev_nonempty = norm;
+        if (!comment && norm == "setb usesoftwarerasterizer true" && prev == "# unsupported/unknown vendor") {
+            const std::string indent = line.substr(0, line.find_first_not_of(" \t"));
+            o << indent << "setb useSoftwareRasterizer false   # MackyGames (Aspyr/Legacy: unknown vendor = hardware)\n";
+            saw_unknown_vendor = true;
+            continue;
+        }
 
         if (!comment && !saw_options && StartsWithNoCase(t, "option ")) {
             saw_options = true;
@@ -388,6 +420,7 @@ bool BuildMacGraphicsRules(const std::string& original, uint32_t display_width, 
                  "   boolProp createNVidiaWorkaroundTexture   false\n"
                  "   boolProp disableTexMemEstimateAdjustment false\n"
                  "   boolProp useShaders                      true\n"
+                 "   uintProp antialiasingSupport             2\n"
                  "   log $logGroup $logLevelInfo \"MackyGames: macOS/Metal graphics rules\"\n"
                  "endif\n\n";
         }
@@ -423,8 +456,19 @@ bool BuildMacGraphicsRules(const std::string& original, uint32_t display_width, 
                  "endif\n"
                  "if ($textureMemory > " << kMaxTextureMB << ")\n"
                  "   seti textureMemory " << kMaxTextureMB << "\n"
+                 "endif\n"
+                 "\n# MackyGames: no vendor in Video Cards.sgr covers Apple; name it so the game log reads\n"
+                 "# \"Vendor: Apple\" (cardVendor is only compared with ATI/NVidia/NVIDIA/Intel/S3 and the\n"
+                 "# -cardConfig Testing* names, none of which Apple matches).\n"
+                 "if (not $isCardFound)\n"
+                 "   set cardVendor Apple\n"
                  "endif\n";
         }
+    }
+    if (saw_include && !saw_unknown_vendor) {
+        std::fprintf(stderr, "[vfs] rules script has no \"# unsupported/unknown vendor\" -> useSoftwareRasterizer true "
+                             "branch: refusing to generate, the GPU would fall to software\n");
+        return false;
     }
     if (!saw_include || !saw_options || !saw_dirty_rect || res_lines == 0) return false;
     out = o.str();
