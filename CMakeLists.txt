@@ -90,6 +90,7 @@ add_library(macky_core STATIC
     src/render_core/ddraw_blit.cpp
     src/win32_shims/win32_vfs.cpp
     src/win32_shims/win32_system.cpp
+    src/win32_shims/win32_locale_data.cpp
     src/win32_shims/win32_registry.cpp
     src/win32_shims/dsound_coreaudio.cpp
     src/win32_shims/winmm.cpp

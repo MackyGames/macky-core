@@ -1,3 +1,4 @@
+#include "macky/win32_system.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
@@ -3727,11 +3728,70 @@ void TestLocale() {
     assert(mapped("en_CO").name == "en-US" && !mapped("en_CO").exact); // no such Windows locale: same language
     assert(mapped("es-419").name == "es-ES" && !mapped("es-419").exact);
     assert(mapped("xx_YY").name == "en-US" && !mapped("xx_YY").exact);
-    const macky::X64UserLocale host = macky::QueryHostUserLocale();
-    std::printf("[x64_hybrid]   host locale: macOS %s -> Windows %s (LCID 0x%04X, ANSI %u, OEM %u)%s\n", host.host.c_str(),
-                host.name.c_str(), host.lcid, host.ansi_cp, host.oem_cp, host.exact ? "" : " [nearest]");
-    assert(!host.name.empty() && host.lcid != 0);
     std::cout << "[x64_hybrid] UCRT locales and kernel32 GetLocaleInfoEx OK" << std::endl;
+}
+
+// The user locale of the x64 guest follows macky::SetGuestLcid (the game language), not the macOS region: with no
+// explicit locale given, every query (kernel32 + setlocale(LC_ALL, "")) answers for the guest LCID. Nothing here
+// reads the Mac's preferences, so the result is the same on any machine.
+void TestGuestLcid() {
+    using E = X64HybridExecutor;
+    struct Case { uint32_t guest, lcid; const char* name; uint32_t acp, oem; const char* crt; bool exact; };
+    const Case cases[] = {
+        {0x0C0A, 0x0C0A, "es-ES", 1252, 850, "Spanish_Spain.1252", true},
+        {0x0409, 0x0409, "en-US", 1252, 437, "English_United States.1252", true},
+        {0x0419, 0x0419, "ru-RU", 1251, 866, "Russian_Russia.1251", true},
+        {0x1C0A, 0x0C0A, "es-ES", 1252, 850, "Spanish_Spain.1252", false}, // sublanguage without a row: the language's first
+    };
+    for (const Case& k : cases) {
+        macky::SetGuestLcid(k.guest);
+        const macky::X64UserLocale u = macky::GuestUserLocale();
+        assert(u.name == k.name && u.lcid == k.lcid && u.ansi_cp == k.acp && u.oem_cp == k.oem && u.exact == k.exact);
+        assert(u.host.find("guest LCID") == 0);
+
+        E ex;
+        Code c;
+        c.Emit({0xC3});
+        Setup(ex, c);
+        macky::X64CrtShimConfig cfg;
+        cfg.module_path = "C:\\Game\\game.exe";
+        macky::RegisterX64CrtAndKernelBaseShims(ex, cfg); // registers the locale shims with the default (guest) locale
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+        auto call = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+            const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+            assert(!ex.GuestCallFailed());
+            return r;
+        };
+        auto k32 = [&](const char* fn, std::initializer_list<uint64_t> args) { return call("kernel32.dll", fn, args); };
+        auto wstr = [&](uint64_t va) { std::string r; for (uint16_t ch = 0; ex.ReadMem(va, &ch, 2) && ch; va += 2) r.push_back(static_cast<char>(ch)); return r; };
+        const uint64_t kBuf = kData + 0x300;
+        const uint32_t langid = k.lcid & 0xFFFF;
+
+        assert(k32("GetUserDefaultLCID", {}) == k.lcid && k32("GetSystemDefaultLCID", {}) == k.lcid && k32("GetThreadLocale", {}) == k.lcid);
+        assert(k32("GetUserDefaultUILanguage", {}) == langid && k32("GetSystemDefaultUILanguage", {}) == langid);
+        assert(k32("GetUserDefaultLangID", {}) == langid && k32("GetSystemDefaultLangID", {}) == langid);
+        assert(k32("GetACP", {}) == k.acp && k32("GetOEMCP", {}) == k.oem);
+        const size_t n = std::strlen(k.name) + 1;
+        assert(k32("GetUserDefaultLocaleName", {kBuf, 85}) == n && wstr(kBuf) == k.name);
+        assert(k32("GetSystemDefaultLocaleName", {kBuf, 85}) == n && wstr(kBuf) == k.name);
+        assert(k32("GetLocaleInfoEx", {0, 0x5C, kBuf, 85}) == n && wstr(kBuf) == k.name);          // LOCALE_NAME_USER_DEFAULT, SNAME
+        assert(k32("GetLocaleInfoEx", {0, 0x1004 | 0x20000000, kBuf, 2}) == 2 && k32("GetLocaleInfoW", {0, 0x1004 | 0x20000000, kBuf, 2}) == 2);
+        uint32_t v = 0;
+        ex.ReadU32(kBuf, v);
+        assert(v == k.acp);
+        assert(k32("GetLocaleInfoEx", {0, 0x0B | 0x20000000, kBuf, 2}) == 2);
+        ex.ReadU32(kBuf, v);
+        assert(v == k.oem);
+
+        // setlocale(LC_ALL, "") resolves to the same locale; the CRT itself still starts in "C".
+        auto cstr = [&](uint64_t va) { return va ? ex.ReadCString(va, 256) : std::string("<null>"); };
+        const uint64_t empty = kData + 0x800;
+        ex.WriteU32(empty, 0);
+        assert(cstr(call("api-ms-win-crt-locale-l1-1-0.dll", "setlocale", {0, 0})) == "C");
+        assert(cstr(call("api-ms-win-crt-locale-l1-1-0.dll", "setlocale", {0, empty})) == k.crt);
+    }
+    macky::SetGuestLcid(macky::kDefaultGuestLcid);
+    std::cout << "[x64_hybrid] user locale follows SetGuestLcid OK" << std::endl;
 }
 
 // The small CRT / system shims that travel with the locale family (bsearch, qsort, libm, 64-bit time, rand,
@@ -3887,6 +3947,7 @@ int main(int argc, char** argv) {
     exc::TestExceptions();
     TestCpuTopology();
     loc::TestLocale();
+    loc::TestGuestLcid();
     loc::TestCrtUtilities();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;

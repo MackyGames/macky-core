@@ -15,6 +15,8 @@
 // Locale objects are interned per distinct set of the five categories and never freed (a few KB each).
 
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/win32_locale_data.hpp"
+#include "macky/win32_system.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -65,13 +67,14 @@ constexpr int kEinval = 22;
 constexpr int kErange = 34;
 
 // ---- locale table -------------------------------------------------------------------------------------------------
-// Values as Windows 10/11 reports them (from memory; not verified by a native speaker).
+// Identity (name, LCID, code pages, English names) comes from the table shared with the x86 guest
+// (macky/win32_locale_data.hpp); this file adds the formats of each locale. Values as Windows 10/11 reports them
+// (from memory; not verified by a native speaker).
 
-struct Row {
+namespace ld = locale_data;
+
+struct Fmt { // formats of one locale, keyed by name
     const char* name;
-    uint32_t lcid;
-    uint16_t acp, oemcp;
-    const char *lang, *ctry; // English names ("Spanish", "Colombia")
     const char *dec, *thou;  // UTF-8
     const char *cur, *intl;  // currency symbol, ISO 4217
     uint8_t cdigits, icurr;  // fraction digits; ICURRENCY 0 $1, 1 1$, 2 $ 1, 3 1 $
@@ -80,97 +83,118 @@ struct Row {
     const char* list;
 };
 
+struct Row {
+    const char* name;
+    uint32_t lcid;
+    uint16_t acp, oemcp;
+    const char *lang, *ctry; // English names ("Spanish", "Colombia")
+    const char *dec, *thou;
+    const char *cur, *intl;
+    uint8_t cdigits, icurr;
+    const char *sdate, *tfmt, *am, *pm;
+    uint8_t measure, paper, firstday;
+    const char* list;
+};
+
 constexpr const char* kNb = "\xC2\xA0";       // U+00A0
 constexpr const char* kNnb = "\xE2\x80\xAF";  // U+202F
 
 // clang-format off
-const Row kRows[] = {
-    {"en-US", 0x0409, 1252, 437, "English", "United States", ".", ",", "$", "USD", 2, 0, "M/d/yyyy", "h:mm:ss tt", "AM", "PM", 1, 1, 6, ","},
-    {"en-GB", 0x0809, 1252, 850, "English", "United Kingdom", ".", ",", "\xC2\xA3", "GBP", 2, 0, "dd/MM/yyyy", "HH:mm:ss", "am", "pm", 0, 9, 0, ","},
-    {"en-CA", 0x1009, 1252, 437, "English", "Canada", ".", ",", "$", "CAD", 2, 0, "yyyy-MM-dd", "h:mm:ss tt", "a.m.", "p.m.", 0, 1, 6, ","},
-    {"en-AU", 0x0C09, 1252, 850, "English", "Australia", ".", ",", "$", "AUD", 2, 0, "d/MM/yyyy", "h:mm:ss tt", "am", "pm", 0, 9, 0, ","},
-    {"es-ES", 0x0C0A, 1252, 850, "Spanish", "Spain", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "d/M/yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
-    {"es-MX", 0x080A, 1252, 850, "Spanish", "Mexico", ".", ",", "$", "MXN", 2, 0, "dd/MM/yyyy", "hh:mm:ss tt", "a.m.", "p.m.", 0, 1, 6, ","},
-    {"es-CO", 0x240A, 1252, 850, "Spanish", "Colombia", ",", ".", "$", "COP", 2, 2, "d/MM/yyyy", "h:mm:ss tt", "a. m.", "p. m.", 0, 1, 6, ";"},
-    {"es-AR", 0x2C0A, 1252, 850, "Spanish", "Argentina", ",", ".", "$", "ARS", 2, 2, "d/M/yyyy", "HH:mm:ss", "a. m.", "p. m.", 0, 9, 6, ";"},
-    {"es-CL", 0x340A, 1252, 850, "Spanish", "Chile", ",", ".", "$", "CLP", 0, 0, "dd-MM-yyyy", "H:mm:ss", "a. m.", "p. m.", 0, 1, 0, ";"},
-    {"es-PE", 0x280A, 1252, 850, "Spanish", "Peru", ".", ",", "S/", "PEN", 2, 2, "d/MM/yyyy", "hh:mm:ss tt", "a. m.", "p. m.", 0, 9, 6, ","},
-    {"es-VE", 0x200A, 1252, 850, "Spanish", "Venezuela", ",", ".", "Bs.S", "VES", 2, 2, "dd/MM/yyyy", "hh:mm:ss tt", "a. m.", "p. m.", 0, 9, 6, ";"},
-    {"es-EC", 0x300A, 1252, 850, "Spanish", "Ecuador", ",", ".", "$", "USD", 2, 2, "d/M/yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
-    {"es-US", 0x540A, 1252, 437, "Spanish", "United States", ".", ",", "$", "USD", 2, 0, "d/M/yyyy", "h:mm:ss tt", "a. m.", "p. m.", 1, 1, 6, ","},
-    {"fr-FR", 0x040C, 1252, 850, "French", "France", ",", kNnb, "\xE2\x82\xAC", "EUR", 2, 3, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"fr-CA", 0x0C0C, 1252, 850, "French", "Canada", ",", kNb, "$", "CAD", 2, 3, "yyyy-MM-dd", "HH:mm:ss", "", "", 0, 1, 6, ";"},
-    {"de-DE", 0x0407, 1252, 850, "German", "Germany", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "dd.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"it-IT", 0x0410, 1252, 850, "Italian", "Italy", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"pt-BR", 0x0416, 1252, 850, "Portuguese", "Brazil", ",", ".", "R$", "BRL", 2, 2, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 6, ";"},
-    {"pt-PT", 0x0816, 1252, 850, "Portuguese", "Portugal", ",", kNb, "\xE2\x82\xAC", "EUR", 2, 3, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 6, ";"},
-    {"nl-NL", 0x0413, 1252, 850, "Dutch", "Netherlands", ",", ".", "\xE2\x82\xAC", "EUR", 2, 2, "d-M-yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"sv-SE", 0x041D, 1252, 850, "Swedish", "Sweden", ",", kNb, "kr", "SEK", 2, 3, "yyyy-MM-dd", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"da-DK", 0x0406, 1252, 850, "Danish", "Denmark", ",", ".", "kr.", "DKK", 2, 3, "dd-MM-yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"nb-NO", 0x0414, 1252, 850, "Norwegian Bokm\xC3\xA5l", "Norway", ",", kNb, "kr", "NOK", 2, 2, "dd.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"fi-FI", 0x040B, 1252, 850, "Finnish", "Finland", ",", kNb, "\xE2\x82\xAC", "EUR", 2, 3, "d.M.yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
-    {"pl-PL", 0x0415, 1250, 852, "Polish", "Poland", ",", kNb, "z\xC5\x82", "PLN", 2, 3, "d.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"cs-CZ", 0x0405, 1250, 852, "Czech", "Czech Republic", ",", kNb, "K\xC4\x8D", "CZK", 2, 3, "d.M.yyyy", "H:mm:ss", "dop.", "odp.", 0, 9, 0, ";"},
-    {"hu-HU", 0x040E, 1250, 852, "Hungarian", "Hungary", ",", kNb, "Ft", "HUF", 2, 3, "yyyy. MM. dd.", "H:mm:ss", "de.", "du.", 0, 9, 0, ";"},
-    {"ro-RO", 0x0418, 1250, 852, "Romanian", "Romania", ",", ".", "RON", "RON", 2, 3, "dd.MM.yyyy", "HH:mm:ss", "AM", "PM", 0, 9, 0, ";"},
-    {"ru-RU", 0x0419, 1251, 866, "Russian", "Russia", ",", kNb, "\xE2\x82\xBD", "RUB", 2, 3, "dd.MM.yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
-    {"uk-UA", 0x0422, 1251, 866, "Ukrainian", "Ukraine", ",", kNb, "\xE2\x82\xB4", "UAH", 2, 3, "dd.MM.yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
-    {"tr-TR", 0x041F, 1254, 857, "Turkish", "Turkey", ",", ".", "\xE2\x82\xBA", "TRY", 2, 0, "d.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
-    {"el-GR", 0x0408, 1253, 737, "Greek", "Greece", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "d/M/yyyy", "h:mm:ss tt", "\xCF\x80.\xCE\xBC.", "\xCE\xBC.\xCE\xBC.", 0, 9, 0, ";"},
-    {"he-IL", 0x040D, 1255, 862, "Hebrew", "Israel", ".", ",", "\xE2\x82\xAA", "ILS", 2, 2, "dd/MM/yyyy", "H:mm:ss", "AM", "PM", 0, 9, 6, ","},
-    {"ar-SA", 0x0401, 1256, 720, "Arabic", "Saudi Arabia", ".", ",", "\xD8\xB1.\xD8\xB3.\xE2\x80\x8F", "SAR", 2, 2, "dd/MM/yy", "h:mm:ss tt", "\xD8\xB5", "\xD9\x85", 0, 9, 6, ";"},
-    {"th-TH", 0x041E, 874, 874, "Thai", "Thailand", ".", ",", "\xE0\xB8\xBF", "THB", 2, 0, "d/M/yyyy", "H:mm:ss", "\xE0\xB8\x81\xE0\xB9\x88\xE0\xB8\xAD\xE0\xB8\x99\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\xB5\xE0\xB9\x88\xE0\xB8\xA2\xE0\xB8\x87", "\xE0\xB8\xAB\xE0\xB8\xA5\xE0\xB8\xB1\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\xB5\xE0\xB9\x88\xE0\xB8\xA2\xE0\xB8\x87", 0, 9, 6, ","},
-    {"vi-VN", 0x042A, 1258, 1258, "Vietnamese", "Vietnam", ",", ".", "\xE2\x82\xAB", "VND", 0, 3, "dd/MM/yyyy", "HH:mm:ss", "SA", "CH", 0, 9, 0, ","},
-    {"id-ID", 0x0421, 1252, 850, "Indonesian", "Indonesia", ",", ".", "Rp", "IDR", 2, 0, "dd/MM/yyyy", "HH.mm.ss", "", "", 0, 9, 6, ";"},
-    {"ja-JP", 0x0411, 932, 932, "Japanese", "Japan", ".", ",", "\xEF\xBF\xA5", "JPY", 0, 0, "yyyy/MM/dd", "H:mm:ss", "\xE5\x8D\x88\xE5\x89\x8D", "\xE5\x8D\x88\xE5\xBE\x8C", 0, 9, 6, ","},
-    {"ko-KR", 0x0412, 949, 949, "Korean", "Korea", ".", ",", "\xE2\x82\xA9", "KRW", 0, 0, "yyyy-MM-dd", "tt h:mm:ss", "\xEC\x98\xA4\xEC\xA0\x84", "\xEC\x98\xA4\xED\x9B\x84", 0, 9, 6, ","},
-    {"zh-CN", 0x0804, 936, 936, "Chinese (Simplified)", "China", ".", ",", "\xC2\xA5", "CNY", 2, 0, "yyyy/M/d", "H:mm:ss", "\xE4\xB8\x8A\xE5\x8D\x88", "\xE4\xB8\x8B\xE5\x8D\x88", 0, 9, 0, ","},
-    {"zh-TW", 0x0404, 950, 950, "Chinese (Traditional)", "Taiwan", ".", ",", "NT$", "TWD", 2, 0, "yyyy/M/d", "tt hh:mm:ss", "\xE4\xB8\x8A\xE5\x8D\x88", "\xE4\xB8\x8B\xE5\x8D\x88", 0, 9, 6, ","},
-    {"zh-HK", 0x0C04, 950, 950, "Chinese (Traditional)", "Hong Kong SAR", ".", ",", "HK$", "HKD", 2, 0, "d/M/yyyy", "tt hh:mm:ss", "\xE4\xB8\x8A\xE5\x8D\x88", "\xE4\xB8\x8B\xE5\x8D\x88", 0, 9, 6, ","},
+const Fmt kFmts[] = {
+    {"en-US", ".", ",", "$", "USD", 2, 0, "M/d/yyyy", "h:mm:ss tt", "AM", "PM", 1, 1, 6, ","},
+    {"en-GB", ".", ",", "\xC2\xA3", "GBP", 2, 0, "dd/MM/yyyy", "HH:mm:ss", "am", "pm", 0, 9, 0, ","},
+    {"en-CA", ".", ",", "$", "CAD", 2, 0, "yyyy-MM-dd", "h:mm:ss tt", "a.m.", "p.m.", 0, 1, 6, ","},
+    {"en-AU", ".", ",", "$", "AUD", 2, 0, "d/MM/yyyy", "h:mm:ss tt", "am", "pm", 0, 9, 0, ","},
+    {"es-ES", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "d/M/yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
+    {"es-MX", ".", ",", "$", "MXN", 2, 0, "dd/MM/yyyy", "hh:mm:ss tt", "a.m.", "p.m.", 0, 1, 6, ","},
+    {"es-CO", ",", ".", "$", "COP", 2, 2, "d/MM/yyyy", "h:mm:ss tt", "a. m.", "p. m.", 0, 1, 6, ";"},
+    {"es-AR", ",", ".", "$", "ARS", 2, 2, "d/M/yyyy", "HH:mm:ss", "a. m.", "p. m.", 0, 9, 6, ";"},
+    {"es-CL", ",", ".", "$", "CLP", 0, 0, "dd-MM-yyyy", "H:mm:ss", "a. m.", "p. m.", 0, 1, 0, ";"},
+    {"es-PE", ".", ",", "S/", "PEN", 2, 2, "d/MM/yyyy", "hh:mm:ss tt", "a. m.", "p. m.", 0, 9, 6, ","},
+    {"es-VE", ",", ".", "Bs.S", "VES", 2, 2, "dd/MM/yyyy", "hh:mm:ss tt", "a. m.", "p. m.", 0, 9, 6, ";"},
+    {"es-EC", ",", ".", "$", "USD", 2, 2, "d/M/yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
+    {"es-US", ".", ",", "$", "USD", 2, 0, "d/M/yyyy", "h:mm:ss tt", "a. m.", "p. m.", 1, 1, 6, ","},
+    {"fr-FR", ",", kNnb, "\xE2\x82\xAC", "EUR", 2, 3, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"fr-CA", ",", kNb, "$", "CAD", 2, 3, "yyyy-MM-dd", "HH:mm:ss", "", "", 0, 1, 6, ";"},
+    {"de-DE", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "dd.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"it-IT", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"pt-BR", ",", ".", "R$", "BRL", 2, 2, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 6, ";"},
+    {"pt-PT", ",", kNb, "\xE2\x82\xAC", "EUR", 2, 3, "dd/MM/yyyy", "HH:mm:ss", "", "", 0, 9, 6, ";"},
+    {"nl-NL", ",", ".", "\xE2\x82\xAC", "EUR", 2, 2, "d-M-yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"sv-SE", ",", kNb, "kr", "SEK", 2, 3, "yyyy-MM-dd", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"da-DK", ",", ".", "kr.", "DKK", 2, 3, "dd-MM-yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"nb-NO", ",", kNb, "kr", "NOK", 2, 2, "dd.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"fi-FI", ",", kNb, "\xE2\x82\xAC", "EUR", 2, 3, "d.M.yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
+    {"pl-PL", ",", kNb, "z\xC5\x82", "PLN", 2, 3, "d.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"cs-CZ", ",", kNb, "K\xC4\x8D", "CZK", 2, 3, "d.M.yyyy", "H:mm:ss", "dop.", "odp.", 0, 9, 0, ";"},
+    {"hu-HU", ",", kNb, "Ft", "HUF", 2, 3, "yyyy. MM. dd.", "H:mm:ss", "de.", "du.", 0, 9, 0, ";"},
+    {"ro-RO", ",", ".", "RON", "RON", 2, 3, "dd.MM.yyyy", "HH:mm:ss", "AM", "PM", 0, 9, 0, ";"},
+    {"ru-RU", ",", kNb, "\xE2\x82\xBD", "RUB", 2, 3, "dd.MM.yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
+    {"uk-UA", ",", kNb, "\xE2\x82\xB4", "UAH", 2, 3, "dd.MM.yyyy", "H:mm:ss", "", "", 0, 9, 0, ";"},
+    {"tr-TR", ",", ".", "\xE2\x82\xBA", "TRY", 2, 0, "d.MM.yyyy", "HH:mm:ss", "", "", 0, 9, 0, ";"},
+    {"el-GR", ",", ".", "\xE2\x82\xAC", "EUR", 2, 3, "d/M/yyyy", "h:mm:ss tt", "\xCF\x80.\xCE\xBC.", "\xCE\xBC.\xCE\xBC.", 0, 9, 0, ";"},
+    {"he-IL", ".", ",", "\xE2\x82\xAA", "ILS", 2, 2, "dd/MM/yyyy", "H:mm:ss", "AM", "PM", 0, 9, 6, ","},
+    {"ar-SA", ".", ",", "\xD8\xB1.\xD8\xB3.\xE2\x80\x8F", "SAR", 2, 2, "dd/MM/yy", "h:mm:ss tt", "\xD8\xB5", "\xD9\x85", 0, 9, 6, ";"},
+    {"th-TH", ".", ",", "\xE0\xB8\xBF", "THB", 2, 0, "d/M/yyyy", "H:mm:ss", "\xE0\xB8\x81\xE0\xB9\x88\xE0\xB8\xAD\xE0\xB8\x99\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\xB5\xE0\xB9\x88\xE0\xB8\xA2\xE0\xB8\x87", "\xE0\xB8\xAB\xE0\xB8\xA5\xE0\xB8\xB1\xE0\xB8\x87\xE0\xB9\x80\xE0\xB8\x97\xE0\xB8\xB5\xE0\xB9\x88\xE0\xB8\xA2\xE0\xB8\x87", 0, 9, 6, ","},
+    {"vi-VN", ",", ".", "\xE2\x82\xAB", "VND", 0, 3, "dd/MM/yyyy", "HH:mm:ss", "SA", "CH", 0, 9, 0, ","},
+    {"id-ID", ",", ".", "Rp", "IDR", 2, 0, "dd/MM/yyyy", "HH.mm.ss", "", "", 0, 9, 6, ";"},
+    {"ja-JP", ".", ",", "\xEF\xBF\xA5", "JPY", 0, 0, "yyyy/MM/dd", "H:mm:ss", "\xE5\x8D\x88\xE5\x89\x8D", "\xE5\x8D\x88\xE5\xBE\x8C", 0, 9, 6, ","},
+    {"ko-KR", ".", ",", "\xE2\x82\xA9", "KRW", 0, 0, "yyyy-MM-dd", "tt h:mm:ss", "\xEC\x98\xA4\xEC\xA0\x84", "\xEC\x98\xA4\xED\x9B\x84", 0, 9, 6, ","},
+    {"zh-CN", ".", ",", "\xC2\xA5", "CNY", 2, 0, "yyyy/M/d", "H:mm:ss", "\xE4\xB8\x8A\xE5\x8D\x88", "\xE4\xB8\x8B\xE5\x8D\x88", 0, 9, 0, ","},
+    {"zh-TW", ".", ",", "NT$", "TWD", 2, 0, "yyyy/M/d", "tt hh:mm:ss", "\xE4\xB8\x8A\xE5\x8D\x88", "\xE4\xB8\x8B\xE5\x8D\x88", 0, 9, 6, ","},
+    {"zh-HK", ".", ",", "HK$", "HKD", 2, 0, "d/M/yyyy", "tt hh:mm:ss", "\xE4\xB8\x8A\xE5\x8D\x88", "\xE4\xB8\x8B\xE5\x8D\x88", 0, 9, 6, ","},
 };
 // clang-format on
 
 // LOCALE_NAME_INVARIANT / LCID 0x7F: what Windows reports for the invariant locale.
-const Row kInvariant = {"", 0x007F, 1252, 437, "Invariant Language", "Invariant Country", ".", ",", "\xC2\xA4", "XDR", 2, 0, "MM/dd/yyyy", "HH:mm:ss", "AM", "PM", 0, 9, 6, ","};
+const Fmt kInvariantFmt = {"", ".", ",", "\xC2\xA4", "XDR", 2, 0, "MM/dd/yyyy", "HH:mm:ss", "AM", "PM", 0, 9, 6, ","};
 
 std::string Lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
-const Row* FindByName(const std::string& name) {
-    const std::string n = Lower(name);
-    for (const Row& r : kRows)
-        if (Lower(r.name) == n) return &r;
-    return nullptr;
+// One Row per entry of the shared table (same order) plus the invariant locale, built once from the identity table
+// and the formats above.
+struct RowSet {
+    std::vector<Row> rows;
+    Row invariant{};
+    RowSet() {
+        size_t n = 0;
+        const ld::LocaleId* t = ld::Table(n);
+        rows.reserve(n);
+        auto make = [](const ld::LocaleId& id, const Fmt& f) {
+            return Row{id.name, id.lcid, id.acp, id.oemcp, id.lang, id.ctry, f.dec, f.thou, f.cur, f.intl, f.cdigits, f.icurr,
+                       f.sdate, f.tfmt, f.am, f.pm, f.measure, f.paper, f.firstday, f.list};
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const Fmt* f = nullptr;
+            for (const Fmt& c : kFmts)
+                if (std::strcmp(c.name, t[i].name) == 0) f = &c;
+            if (!f) { std::fprintf(stderr, "[x64 locale] no formats for %s\n", t[i].name); std::abort(); }
+            rows.push_back(make(t[i], *f));
+        }
+        invariant = make(ld::Invariant(), kInvariantFmt);
+    }
+};
+const RowSet& Rows() { static const RowSet s; return s; }
+const Row& InvariantRow() { return Rows().invariant; }
+
+const Row* RowOf(const ld::LocaleId* id) {
+    if (!id) return nullptr;
+    if (id->lcid == ld::Invariant().lcid) return &InvariantRow();
+    size_t n = 0;
+    const ld::LocaleId* t = ld::Table(n);
+    return &Rows().rows[static_cast<size_t>(id - t)];
 }
 
-const Row* FindByLcid(uint32_t lcid) {
-    if (lcid == kInvariant.lcid) return &kInvariant;
-    for (const Row& r : kRows)
-        if (r.lcid == lcid) return &r;
-    return nullptr;
-}
+const Row* FindByName(const std::string& name) { return RowOf(ld::FindByName(name)); }
+const Row* FindByLcid(uint32_t lcid) { return RowOf(ld::FindByLcid(lcid)); }
+const Row* FindByLanguageString(const std::string& s) { return RowOf(ld::FindByLanguageString(s)); }
+const Row* NearestRow(const std::string& lang, const std::string& region, bool& exact) { return RowOf(ld::Nearest(lang, region, exact)); }
 
 std::string LangOf(const Row& r) { return std::string(r.name).substr(0, 2); }
 std::string RegionOf(const Row& r) { return std::string(r.name).substr(3); }
-
-// "Spanish_Colombia" / "Spanish" / "es" / "es-CO" (the forms the UCRT accepts, without the code page).
-const Row* FindByLanguageString(const std::string& s) {
-    if (const Row* r = FindByName(s)) return r;
-    const std::string n = Lower(s);
-    const size_t us = n.find('_');
-    for (const Row& r : kRows) {
-        const std::string lang = Lower(r.lang);
-        if (us != std::string::npos) {
-            if (n == lang + "_" + Lower(r.ctry)) return &r;
-        } else if (n == lang || n == Lower(LangOf(r))) {
-            // Language alone: the first row of that language (Windows picks the language's default country).
-            return &r;
-        }
-    }
-    return nullptr;
-}
 
 // ---- host (macOS) locale ------------------------------------------------------------------------------------------
 
@@ -179,27 +203,6 @@ std::string CfToUtf8(CFStringRef s) {
     char buf[256];
     if (!CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8)) return {};
     return buf;
-}
-
-const Row* NearestRow(const std::string& lang, const std::string& region, bool& exact) {
-    exact = true;
-    if (!lang.empty() && !region.empty())
-        if (const Row* r = FindByName(lang + "-" + region)) return r;
-    exact = false;
-    if (!lang.empty()) {
-        // Same language: prefer the row of the same country, else the language's first row.
-        const Row* first = nullptr;
-        for (const Row& r : kRows) {
-            if (LangOf(r) != Lower(lang)) continue;
-            if (!first) first = &r;
-            if (Lower(RegionOf(r)) == Lower(region)) return &r;
-        }
-        if (first) return first;
-    }
-    if (!region.empty())
-        for (const Row& r : kRows)
-            if (Lower(RegionOf(r)) == Lower(region)) return &r;
-    return FindByName("en-US");
 }
 
 X64UserLocale FromRow(const Row& r) {
@@ -247,12 +250,21 @@ X64UserLocale ResolveUserLocale(const std::string& name) {
     return u;
 }
 
-X64UserLocale QueryHostUserLocale() {
-    CFLocaleRef loc = CFLocaleCopyCurrent();
-    std::string id = loc ? CfToUtf8(CFLocaleGetIdentifier(loc)) : std::string();
-    if (loc) CFRelease(loc);
-    X64UserLocale u = ResolveUserLocale(id.empty() ? "en_US" : id);
-    u.host = id;
+X64UserLocale GuestUserLocale() {
+    const uint32_t lcid = GetGuestLcid();
+    const ld::LocaleId* id = ld::FindByLcid(lcid);
+    const bool exact = id != nullptr;
+    if (!id) id = ld::FindByLcidOrLanguage(lcid); // sublanguage the table lacks: the language's first row
+    if (!id) id = ld::FindByName("en-US");
+    X64UserLocale u;
+    u.name = id->name;
+    u.lcid = id->lcid;
+    u.ansi_cp = id->acp;
+    u.oem_cp = id->oemcp;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "guest LCID 0x%04X", lcid);
+    u.host = buf;
+    u.exact = exact;
     return u;
 }
 
@@ -895,7 +907,7 @@ uint32_t DeliverInfo(State& st, E& e, const Row& r, uint32_t lctype, uint64_t bu
 const Row* RowFromName(const State& st, E& e, uint64_t name_va) {
     if (name_va == 0) return st.user_row;
     const std::string n = U16ToUtf8(ReadW(e, name_va, 85));
-    if (n.empty()) return &kInvariant;
+    if (n.empty()) return &InvariantRow();
     if (n == "!x-sys-default-locale") return st.user_row;
     return FindByName(n);
 }
@@ -1128,7 +1140,7 @@ std::string StrFTime(const std::string& fmt, const Tm& t, const Row* row, int32_
 
 void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> user) {
     auto st = std::make_shared<State>();
-    st->user = user ? *user : QueryHostUserLocale();
+    st->user = user ? *user : GuestUserLocale(); // read once, here: SetGuestLcid must run before the executor is set up
     st->user_row = FindByLcid(st->user.lcid);
     if (!st->user_row || st->user_row->lcid != st->user.lcid) st->user_row = FindByName(st->user.name);
     if (!st->user_row) st->user_row = FindByName("en-US");
@@ -1141,7 +1153,7 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
     if (!logged.exchange(true)) {
         std::fprintf(stderr, "[x64 locale] user locale %s (LCID 0x%04X, ANSI %u, OEM %u)%s%s%s; the CRT starts in \"C\"\n",
                      st->user.name.c_str(), st->user.lcid, st->user.ansi_cp, st->user.oem_cp,
-                     st->user.host.empty() ? "" : ", macOS reports ", st->user.host.c_str(),
+                     st->user.host.empty() ? "" : ", from ", st->user.host.c_str(),
                      st->user.exact || st->user.host.empty() ? "" : " (nearest known locale)");
     }
 

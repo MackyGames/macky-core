@@ -6,6 +6,7 @@
 #include "../src/x86_recomp/x86_shims_locale.hpp"
 
 #include "macky/pe_loader.hpp"
+#include "macky/win32_locale_data.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
 #include "macky/x86_hybrid.hpp"
@@ -427,7 +428,19 @@ void TestGuestErrors() {
 
 } // namespace
 
+// The x86 NLS table and the identity table shared with x64 must agree on code pages and primary language.
+static void TestSharedLocaleData() {
+    for (uint32_t lcid : macky::nls::SupportedLcids()) {
+        const macky::locale_data::LocaleId* id = macky::locale_data::FindByLcid(lcid);
+        if (!id) id = macky::locale_data::FindByLcidOrLanguage(lcid);
+        assert(id != nullptr);
+        assert(macky::nls::AnsiCodePage(lcid) == id->acp);
+        assert((id->lcid & 0x3FFu) == (lcid & 0x3FFu));
+    }
+}
+
 int main() {
+    TestSharedLocaleData();
     TestLocaleValues();
     TestDateTimeFormats();
     TestCollation();
