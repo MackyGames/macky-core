@@ -894,10 +894,13 @@ void LockRangeFrame(Script& s, Env& env, Lot4& lot) {
         std::set<std::string> names;
         for (const auto& c : t->Snapshot()) names.insert(c.name);
         for (const char* n : {"gpu.mem.used_mib", "gpu.mem.budget_mib", "gpu.mem.dedicated_mib", "pipeline.cache.hits",
-                              "pipeline.cache.misses", "pipeline.compile.inflight", "pipeline.msl.refusals"}) {
+                              "pipeline.cache.misses", "pipeline.compile.inflight", "pipeline.msl.refusals",
+                              // accumulated time counters (PublishTimeCounters)
+                              "file.read.ms", "file.read.mib", "file.map.ms", "file.map.mib", "pipeline.compile.ms",
+                              "pipeline.compile.wait.ms", "pipeline.compile.async.ms", "upload.texture.ms"}) {
             if (!names.count(n)) { std::cerr << "missing counter " << n << "\n"; assert(false); }
         }
-        assert(t->Snapshot().size() == 7);
+        assert(t->Snapshot().size() == 15);
     });
     s.Host([] { std::cout << "[test_d3d9_bridge] lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.\n"; });
 }

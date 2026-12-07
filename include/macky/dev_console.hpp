@@ -309,7 +309,8 @@ private:
     std::atomic<size_t> dropped_{0};
     std::mutex claim_mu_;
 };
-extern std::atomic<CounterTable*> g_counters;  // null while the console is off
+// inline: header only, so a unit compiled alone (win32_vfs.cpp in tests that build it by hand) links without dev_console.cpp
+inline std::atomic<CounterTable*> g_counters{nullptr};  // null while the console is off
 }  // namespace detail
 
 // Called by the graphics bridge once per presented frame, from the presenting thread (one thread).
@@ -363,6 +364,98 @@ inline void PublishGpuMemory(uint64_t used_bytes, uint64_t budget_bytes, uint64_
     PublishCounter("gpu.mem.dedicated_mib", static_cast<double>(dedicated_bytes / kMiB));
     PublishCounter("gpu.mem.budget_mib", static_cast<double>(budget_bytes / kMiB));
 }
+
+// ---- Accumulated time counters ("where does the game thread's time go?") ----
+//
+// Cumulative nanoseconds (and bytes) per kind of host work that can block the game thread, summed
+// across threads. They are PUBLISHED as totals since start (ms, MiB); the panel or the reader
+// should compare deltas per second (a freeze shows as a jump in one of them, e.g. file.map.ms
+// growing ~900 ms per second). Published by PublishTimeCounters(), which each presenter calls once
+// per second right after CountersDue (x86 D3D9 bridge, DXGI), so a subsystem like the VFS never
+// depends on a bridge:
+//   file.read.ms / file.read.mib           ReadFile (VFS win32_vfs.cpp ReadFile: fread + seek sync)
+//   file.map.ms  / file.map.mib            MapViewOfFile: real mapping, includes the whole copy into
+//                                           the guest region (x86_shims_kernel.cpp)
+//   pipeline.compile.ms                    the CALLING thread blocked on Metal pipelines: synchronous
+//                                           newRenderPipelineState (archive probe + cold compile) plus
+//                                           what it waited for an async PSO (metal_backend.mm)
+//   pipeline.compile.wait.ms               subset of the above: only the wait for an async PSO
+//   pipeline.compile.async.ms              wall time of compiles that ran on other threads
+//                                           (MACKY_PSO_ASYNC=1), start to completion handler
+//   upload.texture.ms                      UploadTextureRegion / UpdateTexture2D (replaceRegion,
+//                                           storage rename + copy) in metal_backend.mm
+//
+// Cost: off (CountersEnabled() false) a ScopedTimer is one relaxed load and a branch; it does not
+// read the clock. On, it reads steady_clock twice and does two relaxed fetch_add. Nothing is
+// published per call.
+enum class Timer : uint8_t {
+    kFileRead,
+    kFileMap,
+    kPipelineCompileSync,   // published inside pipeline.compile.ms
+    kPipelineCompileWait,   // published inside pipeline.compile.ms and alone as .wait.ms
+    kPipelineCompileAsync,  // time on other threads (AddTime, not a ScopedTimer)
+    kUploadTexture,
+    kCount
+};
+constexpr size_t kTimerCount = static_cast<size_t>(Timer::kCount);
+
+namespace detail {
+struct TimeSlot {
+    std::atomic<uint64_t> ns{0};
+    std::atomic<uint64_t> bytes{0};
+};
+// inline (header only): a translation unit that is compiled alone (VFS in a test) needs no dev_console.cpp.
+inline TimeSlot g_time[kTimerCount];
+// Per thread and kind: how many ScopedTimers of that kind are open (to not count nested ones twice).
+inline thread_local uint8_t t_timer_depth[kTimerCount] = {};
+}  // namespace detail
+
+// Adds time measured by the caller (e.g. a completion handler on another thread). Off: nothing.
+inline void AddTime(Timer kind, uint64_t ns, uint64_t bytes = 0) {
+    if (!CountersEnabled()) return;
+    detail::TimeSlot& s = detail::g_time[static_cast<size_t>(kind)];
+    s.ns.fetch_add(ns, std::memory_order_relaxed);
+    if (bytes) s.bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+// RAII timer. Nesting: a ScopedTimer of the same kind opened inside another on the same thread
+// adds nothing (the outer one already covers it), so a helper that times itself can be called from
+// a timed caller without double counting. Different kinds do not interact. Bytes passed or added
+// with AddBytes are always counted (they are volume, not time). Decided at construction: turning
+// the console on or off mid-scope is safe, that scope just keeps its first decision.
+class ScopedTimer {
+public:
+    explicit ScopedTimer(Timer kind, uint64_t bytes = 0) : kind_(kind) {
+        if (!CountersEnabled()) return;  // off: no clock, no thread_local
+        counted_ = true;
+        if (detail::t_timer_depth[static_cast<size_t>(kind_)]++ == 0) {
+            timing_ = true;
+            start_ = detail::NowNs();
+        }
+        if (bytes) AddBytes(bytes);
+    }
+    ~ScopedTimer() {
+        if (!counted_) return;
+        --detail::t_timer_depth[static_cast<size_t>(kind_)];
+        if (timing_) detail::g_time[static_cast<size_t>(kind_)].ns.fetch_add(detail::NowNs() - start_, std::memory_order_relaxed);
+    }
+    void AddBytes(uint64_t n) {
+        if (counted_ && n) detail::g_time[static_cast<size_t>(kind_)].bytes.fetch_add(n, std::memory_order_relaxed);
+    }
+    bool Active() const { return counted_; }  // false while the console was off at construction
+    ScopedTimer(const ScopedTimer&) = delete;
+    ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+private:
+    Timer kind_;
+    bool counted_ = false;
+    bool timing_ = false;
+    uint64_t start_ = 0;
+};
+
+// Drains the accumulators into PublishCounter (names above). Cheap; call at most once per second
+// from the presenting thread, right after CountersDue returned true. Off: nothing.
+void PublishTimeCounters();
 
 // Frame budget used for hitches, in ms; 0 = the display's refresh interval (60 Hz when unknown).
 // Thread safe; takes effect on the next refresh. Off: just stores a number.

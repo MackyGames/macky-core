@@ -1,6 +1,7 @@
 #include "macky/win32_vfs.hpp"
 
 #include "macky/win32_system.hpp"
+#include "macky/dev_console.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -816,11 +817,13 @@ BOOL ReadFile(
         return WIN32_FALSE;
     }
 
+    devconsole::ScopedTimer read_timer(devconsole::Timer::kFileRead);   // file.read.ms / file.read.mib
     if (!SyncDirection(handle, 1)) {
         SetLastError(MapErrnoToWin32(errno));
         return WIN32_FALSE;
     }
     const size_t read_count = std::fread(buffer, 1, bytes_to_read, handle->fp);
+    read_timer.AddBytes(read_count);
     handle->pos += static_cast<int64_t>(read_count);
     if (bytes_read) {
         *bytes_read = static_cast<DWORD>(read_count);

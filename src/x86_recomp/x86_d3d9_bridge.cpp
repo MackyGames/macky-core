@@ -1887,6 +1887,7 @@ Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface);
 void PublishGpuCounters(Bridge& b) {
     if (!macky::devconsole::CountersDue(b.counters_last)) return;
     macky::devconsole::PublishGpuMemory(macky::dxgi::MetalCurrentAllocatedSize(), Bridge::kVramBudget, Bridge::kVramBudget);
+    macky::devconsole::PublishTimeCounters();   // file.*, pipeline.compile.*, upload.texture.* (accumulated ms)
     if (!b.gpu) return;
     const macky::GpuShaderCacheStats c = b.gpu->ShaderCacheStats();
     macky::devconsole::PublishCounter("pipeline.cache.hits", static_cast<double>(c.pipeline_hits));

@@ -4,6 +4,7 @@
 
 #include "macky/render_core.hpp"
 #include "macky/d3d9_shader_translator.hpp"
+#include "macky/dev_console.hpp"
 #include "macky/pipeline_key.hpp"
 #include "macky/shader_prep.hpp"
 #include "macky/win32_system.hpp"
@@ -1143,8 +1144,10 @@ struct MetalBackend::Impl {
         std::shared_ptr<std::atomic<int>> inflight = async_inflight;
         inflight->fetch_add(1);
         ++cache_stats.pso_async_compiles;
+        const uint64_t t0 = devconsole::CountersEnabled() ? devconsole::detail::NowNs() : 0;  // off: no clock read
         [device newRenderPipelineStateWithDescriptor:pd
                                    completionHandler:^(id<MTLRenderPipelineState> state, NSError* error) {
+                                       if (t0) devconsole::AddTime(devconsole::Timer::kPipelineCompileAsync, devconsole::detail::NowNs() - t0);
                                        {
                                            std::lock_guard<std::mutex> lock(st->mu);
                                            st->state = state;
@@ -1165,7 +1168,10 @@ struct MetalBackend::Impl {
         bool done = false;
         {
             std::unique_lock<std::mutex> lock(st.mu);
-            if (!st.done && !frame_put_off && async_wait.count() > 0) st.cv.wait_for(lock, async_wait, [&] { return st.done; });
+            if (!st.done && !frame_put_off && async_wait.count() > 0) {
+                devconsole::ScopedTimer t(devconsole::Timer::kPipelineCompileWait);  // the draw thread waits for the PSO
+                st.cv.wait_for(lock, async_wait, [&] { return st.done; });
+            }
             done = st.done;
         }
         if (!done) {
@@ -1742,7 +1748,11 @@ struct MetalBackend::Impl {
         d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
         d.rasterSampleCount = samples;
         NSError* error = nil;
-        id<MTLRenderPipelineState> p = [device newRenderPipelineStateWithDescriptor:d error:&error];
+        id<MTLRenderPipelineState> p = nil;
+        {
+            devconsole::ScopedTimer t(devconsole::Timer::kPipelineCompileSync);
+            p = [device newRenderPipelineStateWithDescriptor:d error:&error];
+        }
         if (!p) std::cerr << "[macky-core] clear pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
         clear_pipelines[key] = p;
         return p;
@@ -1788,7 +1798,10 @@ fragment float4 macky_msaa_load_fragment(float4 pos [[position]], texture2d<floa
             pd.colorAttachments[0].pixelFormat = t.color.pixelFormat;
             pd.rasterSampleCount = t.samples;
             NSError* error = nil;
-            p = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+            {
+                devconsole::ScopedTimer t(devconsole::Timer::kPipelineCompileSync);
+                p = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+            }
             if (!p) std::cerr << "[macky-core] MSAA load pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
             msaa_load_pipelines[key] = p;
         }
@@ -2824,6 +2837,7 @@ void MetalBackend::UpdateTexture2D(uint64_t handle, uint32_t width, uint32_t hei
     if (it == impl_->textures.end()) {
         return;
     }
+    devconsole::ScopedTimer upload_timer(devconsole::Timer::kUploadTexture);
     @autoreleasepool {
         [it->second replaceRegion:MTLRegionMake2D(0, 0, width, height)
                       mipmapLevel:0
@@ -3247,6 +3261,7 @@ void MetalBackend::UploadTextureRegion(uint64_t handle, uint32_t level, uint32_t
     if (!whole.Covers(box)) return;
     const size_t sub = static_cast<size_t>(face) * d.levels + level;
     Impl& m = *impl_;
+    devconsole::ScopedTimer upload_timer(devconsole::Timer::kUploadTexture);
     @autoreleasepool {
         if (m.Busy(handle)) {
             // Still read by recorded draws: the new contents go to another storage.
@@ -4454,6 +4469,7 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                     const size_t file = ai->second;
                     if (id<MTLBinaryArchive> ar = m.OpenArchive(file)) {
                         pd.binaryArchives = @[ar];
+                        devconsole::ScopedTimer t(devconsole::Timer::kPipelineCompileSync);  // archive probe on the draw thread
                         pipeline = [m.device newRenderPipelineStateWithDescriptor:pd
                                                                           options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                                        reflection:nil
@@ -4477,7 +4493,10 @@ bool MetalBackend::Draw(const GpuDrawDesc& d) {
                 pipeline = ready;
             } else if (!pipeline) {
                 pd.binaryArchives = nil;
-                pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+                {
+                    devconsole::ScopedTimer t(devconsole::Timer::kPipelineCompileSync);  // cold compile on the draw thread
+                    pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+                }
                 if (pipeline && cached) {
                     ++m.cache_stats.pipeline_misses;
                     if (id<MTLBinaryArchive> writer = m.Archive()) m.AddToArchive(writer, pd, identity);
@@ -5216,7 +5235,10 @@ bool MetalBackend::StretchRenderTarget(uint64_t src, const int32_t* src_rect, ui
             pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8; // passes carry the target's depth-stencil
             pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             NSError* error = nil;
-            pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+            {
+                devconsole::ScopedTimer t(devconsole::Timer::kPipelineCompileSync);
+                pipeline = [m.device newRenderPipelineStateWithDescriptor:pd error:&error];
+            }
             if (!pipeline) std::cerr << "[macky-core] StretchRect pipeline: " << (error ? error.localizedDescription.UTF8String : "unknown") << "\n";
             m.stretch_pipelines[pkey] = pipeline;
         }

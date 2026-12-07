@@ -3,10 +3,14 @@
 #include "macky/dev_console.hpp"
 #include "macky/dev_console_x64.hpp"
 #include "macky/locale.hpp"
+#include "macky/win32_vfs.hpp"
+#include "macky/win32_system.hpp"
 
 #include <unistd.h>
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -399,6 +403,102 @@ void TestTee() {
     CHECK((ring.Lines() == std::vector<std::string>{"hola", "mundo"}));  // and captured
 }
 
+
+// Accumulated time counters: off reads no clock and adds nothing; on accumulates; nested timers of the same
+// kind count once; a real site (the VFS ReadFile) reports file.read.mib; the publisher names them.
+uint64_t TimeNs(Timer k) { return detail::g_time[static_cast<size_t>(k)].ns.load(); }
+uint64_t TimeBytes(Timer k) { return detail::g_time[static_cast<size_t>(k)].bytes.load(); }
+double CounterValueOf(const detail::CounterTable& t, const char* name) {
+    for (const CounterValue& v : t.Snapshot()) if (v.name == name) return v.value;
+    return -1.0;
+}
+
+void TestTimeCounters() {
+    using std::chrono::milliseconds;
+    CHECK(!CountersEnabled());
+    {   // Off: inactive (no clock read, no thread_local touched), nothing accumulates, bytes ignored.
+        const uint64_t ns0 = TimeNs(Timer::kFileMap), b0 = TimeBytes(Timer::kFileMap);
+        {
+            ScopedTimer t(Timer::kFileMap, 1 << 20);
+            CHECK(!t.Active());
+            std::this_thread::sleep_for(milliseconds(3));
+            t.AddBytes(5);
+        }
+        AddTime(Timer::kFileMap, 123456789);
+        CHECK(TimeNs(Timer::kFileMap) == ns0 && TimeBytes(Timer::kFileMap) == b0);
+    }
+    detail::CounterTable on;
+    detail::g_counters.store(&on, std::memory_order_release);
+    {   // On: time and bytes accumulate.
+        const uint64_t ns0 = TimeNs(Timer::kUploadTexture);
+        {
+            ScopedTimer t(Timer::kUploadTexture);
+            CHECK(t.Active());
+            std::this_thread::sleep_for(milliseconds(5));
+        }
+        CHECK(TimeNs(Timer::kUploadTexture) - ns0 >= 4'000'000);
+        const uint64_t a0 = TimeNs(Timer::kPipelineCompileAsync);
+        AddTime(Timer::kPipelineCompileAsync, 7'000'000);
+        CHECK(TimeNs(Timer::kPipelineCompileAsync) - a0 == 7'000'000);
+    }
+    {   // Nested, same kind: the inner one adds no time (one outer span), the bytes of both add up.
+        const uint64_t ns0 = TimeNs(Timer::kFileRead), b0 = TimeBytes(Timer::kFileRead);
+        {
+            ScopedTimer outer(Timer::kFileRead);
+            std::this_thread::sleep_for(milliseconds(5));
+            {
+                ScopedTimer inner(Timer::kFileRead, 100);
+                std::this_thread::sleep_for(milliseconds(5));
+            }
+        }
+        const uint64_t dt = TimeNs(Timer::kFileRead) - ns0;
+        CHECK(dt >= 9'000'000 && dt < 40'000'000);     // ~10 ms once; counted twice it would be ~15 ms+
+        CHECK(TimeBytes(Timer::kFileRead) - b0 == 100);
+        // The depth went back to zero: a later timer of the kind counts again.
+        const uint64_t n1 = TimeNs(Timer::kFileRead);
+        { ScopedTimer t(Timer::kFileRead); std::this_thread::sleep_for(milliseconds(2)); }
+        CHECK(TimeNs(Timer::kFileRead) > n1);
+    }
+    {   // A real site: the VFS ReadFile with the console on reports file.read.mib and file.read.ms.
+        const std::filesystem::path root = std::filesystem::temp_directory_path() / ("macky_dc_time_" + std::to_string(getpid()));
+        std::filesystem::create_directories(root);
+        {
+            std::ofstream out(root / "datos.bin", std::ios::binary);
+            const std::string block(1 << 20, 'x');
+            out.write(block.data(), static_cast<std::streamsize>(block.size()));
+            out.write(block.data(), static_cast<std::streamsize>(block.size()));
+        }
+        macky::Win32Vfs::Instance().SetGameRoot(root.string());
+        macky::HANDLE h = macky::CreateFileA("C:\\datos.bin", macky::GENERIC_READ, macky::FILE_SHARE_READ, nullptr,
+                                             macky::OPEN_EXISTING, macky::FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(h != macky::INVALID_HANDLE_VALUE);
+        std::vector<char> buf(2 << 20);
+        macky::DWORD got = 0;
+        const uint64_t b0 = TimeBytes(Timer::kFileRead);
+        CHECK(macky::ReadFile(h, buf.data(), static_cast<macky::DWORD>(buf.size()), &got, nullptr) == macky::WIN32_TRUE);
+        CHECK(got == (2u << 20));
+        CHECK(TimeBytes(Timer::kFileRead) - b0 == (2u << 20));
+        macky::CloseHandle(h);
+        std::filesystem::remove_all(root);
+        PublishTimeCounters();
+        CHECK(CounterValueOf(on, "file.read.mib") >= 2.0);
+        CHECK(CounterValueOf(on, "file.read.ms") > 0.0);
+    }
+    {   // Publisher: compile.ms is sync + wait, wait.ms the wait alone; every name is there.
+        const double c0 = [&] { PublishTimeCounters(); return CounterValueOf(on, "pipeline.compile.ms"); }();
+        const double w0 = CounterValueOf(on, "pipeline.compile.wait.ms");
+        AddTime(Timer::kPipelineCompileSync, 3'000'000);
+        AddTime(Timer::kPipelineCompileWait, 2'000'000);
+        PublishTimeCounters();
+        CHECK(std::fabs(CounterValueOf(on, "pipeline.compile.ms") - c0 - 5.0) < 1e-6);
+        CHECK(std::fabs(CounterValueOf(on, "pipeline.compile.wait.ms") - w0 - 2.0) < 1e-6);
+        for (const char* n : {"file.map.ms", "file.map.mib", "pipeline.compile.async.ms", "upload.texture.ms"})
+            CHECK(CounterValueOf(on, n) >= 0.0);
+    }
+    detail::g_counters.store(nullptr, std::memory_order_release);
+    PublishTimeCounters();   // off again: harmless
+}
+
 }  // namespace
 
 int main() {
@@ -410,6 +510,7 @@ int main() {
     TestFrameStats();
     TestFrameRing();
     TestCounters();
+    TestTimeCounters();
     TestPending();
     TestLogFilter();
     TestX64Probe();

@@ -1,5 +1,6 @@
 #include "macky/win32_keyboard.hpp"
 #include "macky/host_dialog.hpp"
+#include "macky/dev_console.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
@@ -783,6 +784,7 @@ void X86HybridExecutor::RegisterKernelShims() {
         MappedView v;
         v.fd = DupFileMappingFd(LookupGuestHandle(hm));
         v.off = off; v.len = static_cast<uint32_t>(len); v.write = write;
+        macky::devconsole::ScopedTimer map_timer(macky::devconsole::Timer::kFileMap, len);  // file.map.ms / file.map.mib: the whole copy
         if (v.fd >= 0) {
             std::vector<uint8_t> buf(std::min<uint64_t>(len, 4u << 20));
             for (uint64_t done = 0; done < len;) {
@@ -1510,6 +1512,9 @@ void X86HybridExecutor::RegisterKernelShims() {
             !exec.Pop32(cpu, a3) || !exec.Pop32(cpu, a4)) {
             return false;
         }
+        // Outer timer covers the host buffer and the copy into the guest too; the VFS ReadFile has
+        // its own (same kind, nested: counted once) that also reports the bytes.
+        macky::devconsole::ScopedTimer read_timer(macky::devconsole::Timer::kFileRead);
         std::vector<uint8_t> tmp(a2);
         DWORD br = 0;
         const BOOL ok = ReadFile(LookupGuestHandle(a0), tmp.data(), a2, &br, nullptr);

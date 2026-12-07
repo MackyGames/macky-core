@@ -17,7 +17,20 @@ namespace macky::devconsole {
 
 namespace detail {
 std::atomic<FrameMetrics*> g_frame_metrics{nullptr};
-std::atomic<CounterTable*> g_counters{nullptr};
+}
+
+void PublishTimeCounters() {
+    if (!CountersEnabled()) return;
+    auto ms = [](Timer k) { return static_cast<double>(detail::g_time[static_cast<size_t>(k)].ns.load(std::memory_order_relaxed)) / 1e6; };
+    auto mib = [](Timer k) { return static_cast<double>(detail::g_time[static_cast<size_t>(k)].bytes.load(std::memory_order_relaxed)) / (1024.0 * 1024.0); };
+    PublishCounter("file.read.ms", ms(Timer::kFileRead));
+    PublishCounter("file.read.mib", mib(Timer::kFileRead));
+    PublishCounter("file.map.ms", ms(Timer::kFileMap));
+    PublishCounter("file.map.mib", mib(Timer::kFileMap));
+    PublishCounter("pipeline.compile.ms", ms(Timer::kPipelineCompileSync) + ms(Timer::kPipelineCompileWait));
+    PublishCounter("pipeline.compile.wait.ms", ms(Timer::kPipelineCompileWait));
+    PublishCounter("pipeline.compile.async.ms", ms(Timer::kPipelineCompileAsync));
+    PublishCounter("upload.texture.ms", ms(Timer::kUploadTexture));
 }
 
 namespace {

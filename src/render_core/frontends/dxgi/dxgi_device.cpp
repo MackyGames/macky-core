@@ -465,6 +465,7 @@ void PublishGpuCounters(gpu::GpuDevice& device) {
     const uint64_t used = MetalCurrentAllocatedSize();
     const uint64_t budget = LocalVideoMemoryBudget(physical, ws, dedicated, used, ProcessPhysFootprint());
     devconsole::PublishGpuMemory(used, budget, dedicated);
+    devconsole::PublishTimeCounters();   // file.*, pipeline.compile.*, upload.texture.* (accumulated ms)
     gpu::GpuCompiler& c = device.Compiler();
     const size_t built = c.PrecompiledCount(), hits = c.ArchiveHitCount();
     devconsole::PublishCounter("pipeline.cache.hits", static_cast<double>(hits));
