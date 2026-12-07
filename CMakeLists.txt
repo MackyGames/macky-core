@@ -105,6 +105,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_hybrid.cpp
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
+    src/x64_recomp/x64_shims_sysinfo.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_nt_registry.cpp
     src/x64_recomp/x64_shims_user32_windows.cpp
@@ -746,6 +747,9 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_x64_hybrid PRIVATE -UNDEBUG)
 
     add_test(NAME x64_hybrid COMMAND test_x64_hybrid)
+    # AoMRT_s.exe real-binary cases (~60 s): `ctest -LE slow` skips them.
+    add_test(NAME x64_hybrid_aom COMMAND test_x64_hybrid aom)
+    set_tests_properties(x64_hybrid_aom PROPERTIES LABELS slow)
 
     add_executable(test_x64_d3d12_bridge
         tests/test_x64_d3d12_bridge.cpp

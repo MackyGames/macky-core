@@ -4,6 +4,7 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <string>
 #include <utility>
 #include <set>
+#include <tuple>
 #include <vector>
 #include <ctime>
 
@@ -3388,18 +3390,151 @@ void TestAomRetoldPrologue() {
         assert(stats.threads.size() == 4 && stats.threads[2].start == 0x1437afe08ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437abd74ull && stats.threads[3].param == 0x2710);
         // The SSE4.1 variable blends (PBLENDVB at 0x1436f7455, in the STL's vectorized uint64 minimum) now run.
-        // Stop: kernel32!GetLogicalProcessorInformation (no shim yet), called from 0x1430580b5 in an initializer
-        // (0x140101630, _initterm #28) with RCX = NULL and RDX = &length on the stack: the usual size query, after
-        // GetSystemInfo and LoadLibraryA / GetProcAddress at 0x143058057..0x14305808c.
+        // kernel32!GetLogicalProcessorInformation (initializer 0x140101630, _initterm #28, from 0x1430580b5, after
+        // GetSystemInfo and LoadLibraryA / GetProcAddress) now has a shim (x64_shims_sysinfo.cpp): the size query
+        // and the fill go through with the host's topology. Stop: ucrt `_create_locale` (api-ms-win-crt-locale),
+        // called from 0x140107eed by initializer 0x140107ee0 (_initterm #827 of 7109), not a system-info API.
+        // The step count depends a little on the host topology (the game walks the records), hence the range;
+        // measured on the 12-core (8 P + 4 E) development Mac: 369,315,560.
         assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "GetLogicalProcessorInformation" && r.import_caller_rip == 0x1430580b5ull);
-        assert(r.steps == 369303088ull);
+        assert(r.import_function == "_create_locale" && r.import_caller_rip == 0x140107eedull);
+        assert(r.import_return_address == 0x140107ef3ull && stats.current_initializer == 0x140107ee0ull);
+        assert(stats.initterm_done == 826 && stats.initterm_total == 7109);
+        assert(r.steps > 369300000ull && r.steps < 369400000ull);
+        assert(called("GetLogicalProcessorInformation"));
     }
+}
+
+
+// GetLogicalProcessorInformation[Ex] and the processor-count APIs, called from the guest, against a synthetic
+// hybrid CPU (2 P cores sharing an L2 + 2 E cores sharing another, no SMT) and against the real host.
+void TestCpuTopology() {
+    using E = X64HybridExecutor;
+    auto run = [](const macky::X64CpuTopology* synth) {
+        E ex;
+        Code c;
+        c.Emit({0xC3});
+        Setup(ex, c);
+        macky::X64CrtShimConfig cfg;
+        cfg.module_path = "C:\\Game\\game.exe";
+        macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+        if (synth) macky::RegisterX64SysinfoShims(ex, *synth); // overrides the host reading
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+        auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+            return ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        };
+        auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+        const uint64_t kLen = kData, kBuf = kData + 0x100;
+
+        // Legacy: size query (NULL buffer), small buffer, full buffer.
+        ex.WriteU32(kLen, 0);
+        assert(call("GetLogicalProcessorInformation", {0, kLen}) == 0 && last_error() == 122);
+        uint32_t need = 0;
+        assert(ex.ReadU32(kLen, need) && need % 32 == 0 && need > 0);
+        ex.WriteU32(kLen, 32);
+        assert(call("GetLogicalProcessorInformation", {kBuf, kLen}) == 0 && last_error() == 122);
+        uint32_t again = 0;
+        assert(ex.ReadU32(kLen, again) && again == need);
+        ex.WriteU32(kLen, need + 64);
+        assert(call("GetLogicalProcessorInformation", {kBuf, kLen}) == 1);
+        assert(ex.ReadU32(kLen, again) && again == need);
+        uint32_t cores = 0, numa = 0, pkg = 0, l1 = 0, l2 = 0, smt = 0;
+        uint64_t union_mask = 0, core_mask = 0;
+        for (uint32_t o = 0; o < need; o += 32) {
+            uint64_t mask = 0;
+            uint32_t rel = 0;
+            uint8_t lvl = 0, b16 = 0;
+            ex.ReadU64(kBuf + o, mask);
+            ex.ReadU32(kBuf + o + 8, rel);
+            ex.ReadMem(kBuf + o + 16, &b16, 1);
+            lvl = b16;
+            if (rel == 0) { ++cores; smt += b16; core_mask |= mask; }
+            else if (rel == 1) ++numa;
+            else if (rel == 3) { ++pkg; union_mask = mask; }
+            else if (rel == 2) { if (lvl == 1) ++l1; if (lvl == 2) ++l2; }
+        }
+        assert(numa == 1 && pkg == 1 && core_mask == union_mask && l1 == 2 * cores);
+
+        // Ex: size per relationship, then walk by Size.
+        uint32_t ex_need[5] = {};
+        for (uint32_t rel : {0u, 1u, 2u, 3u, 4u}) {
+            ex.WriteU32(kLen, 0);
+            assert(call("GetLogicalProcessorInformationEx", {rel, 0, kLen}) == 0 && last_error() == 122);
+            assert(ex.ReadU32(kLen, ex_need[rel]) && ex_need[rel] > 0);
+        }
+        assert(ex_need[0] == 48 * cores && ex_need[1] == 48 && ex_need[3] == 48 && ex_need[4] == 80);
+        ex.WriteU32(kLen, 0);
+        assert(call("GetLogicalProcessorInformationEx", {7777, kBuf, kLen}) == 0 && last_error() == 87);
+        ex.WriteU32(kLen, ex_need[0] - 1);
+        assert(call("GetLogicalProcessorInformationEx", {0, kBuf, kLen}) == 0 && last_error() == 122);
+        ex.WriteU32(kLen, 0x3000);
+        assert(call("GetLogicalProcessorInformationEx", {0xFFFF, kBuf, kLen}) == 1);
+        uint32_t total = 0;
+        assert(ex.ReadU32(kLen, total));
+        uint32_t ex_cores = 0, ex_caches = 0, ex_groups = 0;
+        uint8_t max_eff = 0, min_eff = 255;
+        uint64_t ex_core_mask = 0;
+        for (uint32_t o = 0; o < total;) {
+            uint32_t rel = 0, size = 0;
+            ex.ReadU32(kBuf + o, rel);
+            ex.ReadU32(kBuf + o + 4, size);
+            assert(size >= 48 && o + size <= total);
+            if (rel == 0) {
+                uint8_t eff = 0;
+                uint64_t m = 0;
+                ex.ReadMem(kBuf + o + 9, &eff, 1);
+                ex.ReadU64(kBuf + o + 32, m);
+                max_eff = std::max(max_eff, eff);
+                min_eff = std::min(min_eff, eff);
+                ex_core_mask |= m;
+                ++ex_cores;
+            } else if (rel == 2) ++ex_caches;
+            else if (rel == 4) ++ex_groups;
+            o += size;
+        }
+        assert(ex_cores == cores && ex_core_mask == core_mask && ex_groups == 1 && ex_caches == l1 + l2 + 0u);
+        (void)smt;
+
+        // Counts agree with the topology and with GetSystemInfo.
+        const uint32_t lps = static_cast<uint32_t>(__builtin_popcountll(core_mask));
+        assert(call("GetActiveProcessorCount", {0xFFFF}) == lps && call("GetMaximumProcessorCount", {0}) == lps);
+        assert(call("GetActiveProcessorCount", {1}) == 0);
+        assert(call("GetActiveProcessorGroupCount", {}) == 1);
+        assert(call("GetNumaHighestNodeNumber", {kLen}) == 1);
+        uint32_t hi = 9;
+        assert(ex.ReadU32(kLen, hi) && hi == 0);
+        assert(call("GetSystemInfo", {kBuf}) == call("GetSystemInfo", {kBuf}));
+        uint32_t sys_n = 0;
+        assert(ex.ReadU32(kBuf + 32, sys_n));
+        return std::make_tuple(lps, cores, min_eff, max_eff, sys_n, l2);
+    };
+
+    macky::X64CpuTopology synth;
+    synth.line_size = 128;
+    synth.levels.push_back({2, 1, 192 * 1024, 128 * 1024, 16u << 20, 2, 0});
+    synth.levels.push_back({2, 1, 128 * 1024, 64 * 1024, 4u << 20, 2, 0});
+    auto [lps, cores, lo, hi, sys_n, l2] = run(&synth);
+    (void)sys_n;
+    assert(lps == 4 && cores == 4 && lo == 0 && hi == 1 && l2 == 2);
+
+    // Real host: same logical count as GetSystemInfo (which uses sysconf).
+    auto [hl, hc, hlo, hhi, hsys, hl2] = run(nullptr);
+    std::printf("[x64_hybrid]   host CPU: %u logical, %u cores, efficiency classes %u..%u, %u L2 clusters\n", hl, hc,
+                hlo, hhi, hl2);
+    assert(hl == std::min<uint32_t>(64, hsys) && hl >= hc && hc >= 1);
+    std::cout << "[x64_hybrid] GetLogicalProcessorInformation[Ex] and processor counts OK" << std::endl;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // `test_x64_hybrid aom` runs only the slow AoMRT_s.exe cases; no argument runs everything else.
+    if (argc > 1 && std::string(argv[1]) == "aom") {
+        TestAomRetoldPrologue();
+        TestAomClockFlag();
+        std::cout << "[x64_hybrid] aom tests passed" << std::endl;
+        return 0;
+    }
     TestArithmeticAndFlags();
     TestRipRelative();
     TestCallRet();
@@ -3421,8 +3556,7 @@ int main() {
     rnd::TestRandomCryptoApi();
     rnd::TestVirtualAllocAfterFixedReservation();
     exc::TestExceptions();
-    TestAomRetoldPrologue();
-    TestAomClockFlag();
+    TestCpuTopology();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }

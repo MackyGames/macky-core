@@ -3,6 +3,7 @@
 #include "macky/x64_recomp/x64_nt_registry.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
+#include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
@@ -3372,6 +3373,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64MonitorAndHandleShims(ex, std::move(ops));
     RegisterX64User32AndRegistryShims(ex); // advapi32 registry + user32 window / DPI
     RegisterX64User32WindowShims(ex);      // user32 windows, messages, input, cursor, clipboard
+    RegisterX64SysinfoShims(ex);           // GetLogicalProcessorInformation[Ex], processor / NUMA counts
 }
 
 } // namespace macky
