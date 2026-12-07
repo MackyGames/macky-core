@@ -255,7 +255,7 @@ void TestCounters() {
     CHECK(v[0].name == "cpu.exceptions" && v[0].value == 3 && v[1].name == "cpu.other" && v[1].value == 4);
     CHECK(v[3].name == "gpu.mem.used_mib" && v[3].value == 600);
     const std::string f = FormatCounters(v);
-    CHECK(f.find("cpu\n  exceptions  3\n  other       4\n\ngpu.mem\n  budget_mib  9000\n  used_mib    600") == 0);
+    CHECK(f.find("cpu\n  exceptions  3\n  other       4\ngpu.mem\n  budget_mib  9000\n  used_mib    600") == 0);
     CHECK(f.find("pipeline.cache\n  hits        10") != std::string::npos);
     CHECK(FormatCounters({}).empty());
     CHECK(FormatCounters({{"x", 1.5}}) == "x  1.50");

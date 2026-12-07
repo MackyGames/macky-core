@@ -306,7 +306,6 @@ std::string FormatCounters(const std::vector<CounterValue>& counters) {
         const std::string g = dot == std::string::npos ? "" : c.name.substr(0, dot);
         const std::string leaf = dot == std::string::npos ? c.name : c.name.substr(dot + 1);
         if (out.empty() || g != group) {
-            if (!out.empty()) out += '\n';
             if (!g.empty()) out += g + '\n';
             group = g;
         }

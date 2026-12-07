@@ -158,7 +158,7 @@ private:
 };
 
 // "gpu.mem" header, then "  used_mib  1234" per counter (grouped by the prefix before the last
-// dot). Input sorted by name; returns "" for no counters.
+// dot), groups one after another. Input sorted by name; returns "" for no counters.
 std::string FormatCounters(const std::vector<CounterValue>& counters);
 
 // Turns samples into rates and decides running / stopped / possibly hung. Not thread safe: one

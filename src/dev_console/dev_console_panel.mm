@@ -73,7 +73,9 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
     b.textColor = NSColor.secondaryLabelColor;
     b.alignment = NSTextAlignmentCenter;
     b.preferredMaxLayoutWidth = 360;
-    MackyEmptyState* st = [self stackViewWithViews:@[t, b]];
+    MackyEmptyState* st = [[self alloc] initWithFrame:NSZeroRect];
+    [st addArrangedSubview:t];
+    [st addArrangedSubview:b];
     st.titleLabel = t;
     st.bodyLabel = b;
     st.orientation = NSUserInterfaceLayoutOrientationVertical;
@@ -230,7 +232,7 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
 }
 
 - (void)buildPanel {
-    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(80, 120, 760, 720)
+    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(80, 120, 820, 720)
                                         styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                    NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow)
                                           backing:NSBackingStoreBuffered
@@ -250,7 +252,6 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
     _status.font = mono;
     _status.maximumNumberOfLines = 0;
     _status.selectable = YES;
-    _status.translatesAutoresizingMaskIntoConstraints = NO;
 
     // 2. Frame budget. Auto follows the display: on a 120 Hz ProMotion screen a game locked at 60
     // would show every frame as late, so the budget can be pinned.
@@ -268,7 +269,6 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
     NSStackView* budgetRow = [NSStackView stackViewWithViews:@[budgetLabel, _budget]];
     budgetRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
     budgetRow.spacing = 6;
-    budgetRow.translatesAutoresizingMaskIntoConstraints = NO;
 
     // 3. Counters.
     NSTextField* countersTitle = SectionTitle(NS(macky::L("macky.devconsole.counters.title")));
@@ -288,7 +288,6 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
     countersBox.orientation = NSUserInterfaceLayoutOrientationVertical;
     countersBox.alignment = NSLayoutAttributeLeading;
     countersBox.spacing = 4;
-    countersBox.translatesAutoresizingMaskIntoConstraints = NO;
 
     // 4 and 5. Pending above the log, resizable.
     NSSplitView* split = [[NSSplitView alloc] init];
@@ -299,21 +298,35 @@ NSString* NS(const std::string& s) { return MackyNS(s); }
     [split addArrangedSubview:[self buildLogPane:mono]];
     [split setHoldingPriority:NSLayoutPriorityDefaultLow + 1 forSubviewAtIndex:0];
 
-    [content addSubview:_status];
-    [content addSubview:budgetRow];
-    [content addSubview:countersBox];
+    // Status + budget on the left (read first), counters in a column to their right: the log keeps
+    // the height.
+    NSStackView* left = [NSStackView stackViewWithViews:@[_status, budgetRow]];
+    left.orientation = NSUserInterfaceLayoutOrientationVertical;
+    left.alignment = NSLayoutAttributeLeading;
+    left.spacing = 8;
+    NSStackView* top = [NSStackView stackViewWithViews:@[left, countersBox]];
+    top.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    top.alignment = NSLayoutAttributeTop;
+    top.spacing = 32;
+    top.translatesAutoresizingMaskIntoConstraints = NO;
+    [left setContentHuggingPriority:NSLayoutPriorityDefaultHigh forOrientation:NSLayoutConstraintOrientationHorizontal];
+    // The header keeps its natural height; the split (pending + log) takes the rest of the window.
+    for (NSStackView* st in @[top, left, countersBox])
+        [st setHuggingPriority:NSLayoutPriorityRequired - 1 forOrientation:NSLayoutConstraintOrientationVertical];
+    [split setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
+    // Pull the header to its smallest size: below the labels' compression resistance (750), above
+    // the split's holding priorities (250), so no empty state or wrapping label can stretch it.
+    NSLayoutConstraint* shrink = [top.heightAnchor constraintEqualToConstant:0];
+    shrink.priority = 700;
+    shrink.active = YES;
+    [content addSubview:top];
     [content addSubview:split];
     const CGFloat m = 12;
     [NSLayoutConstraint activateConstraints:@[
-        [_status.topAnchor constraintEqualToAnchor:content.topAnchor constant:m],
-        [_status.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [_status.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-m],
-        [budgetRow.topAnchor constraintEqualToAnchor:_status.bottomAnchor constant:8],
-        [budgetRow.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [countersBox.topAnchor constraintEqualToAnchor:budgetRow.bottomAnchor constant:12],
-        [countersBox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
-        [countersBox.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-m],
-        [split.topAnchor constraintEqualToAnchor:countersBox.bottomAnchor constant:12],
+        [top.topAnchor constraintEqualToAnchor:content.topAnchor constant:m],
+        [top.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
+        [top.trailingAnchor constraintLessThanOrEqualToAnchor:content.trailingAnchor constant:-m],
+        [split.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:12],
         [split.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:m],
         [split.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-m],
         [split.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-m],
