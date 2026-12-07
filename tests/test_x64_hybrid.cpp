@@ -4,11 +4,13 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_shims_locale.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -2306,7 +2308,7 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    X64RunResult r = ex.RunFromEntry(13234822); // measured: the first budget that stops in the 0x14389e000 window is 13234535 (budget 13216999 before the 3 NT registry exports, +5941 steps each)
+    X64RunResult r = ex.RunFromEntry(13235700); // measured: FileTimeToSystemTime returns at step ~13235700; this budget stops in the 0x14389e000 window (it moved +~900 steps when the locale / CRT-utility shims replaced generic stubs)
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -3356,8 +3358,8 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147140000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40);
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 28) {
-        assert(stats.current_initializer == 0x140101630ull);
+    if (stats.initterm_done == 2028) {
+        assert(stats.current_initializer == 0x140113d84ull);
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped (see the comment above).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -3371,14 +3373,16 @@ void TestAomRetoldPrologue() {
         assert(called("SystemFunction036"));
         // Encrypted functions decrypted on #UD (see the comment above): C000001D only, each taken by the
         // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
-        assert(exc.delivered == 26 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 26);
-        assert(exc.nt_continue == 26 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        assert(exc.delivered == 36 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 36);
+        assert(exc.nt_continue == 36 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
-            {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1},
-            {0x1437a0538ull, 1}, {0x1437a0f58ull, 1}, {0x1437b06f4ull, 2}, {0x1437b0729ull, 2}, {0x1437b0730ull, 2},
-            {0x1437b0933ull, 2}, {0x1437b072aull, 2}, {0x1437a0534ull, 1}, {0x14377965bull, 1}, {0x14377093cull, 1},
-            {0x1437735ebull, 1}, {0x14370ca40ull, 1}, {0x14370ca74ull, 1}, {0x14370ca7bull, 1}, {0x14370ca8cull, 1}, {0x14370cb9eull, 1}};
+            {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1}, {0x1437a0538ull, 1},
+            {0x1437a0f58ull, 1}, {0x1437b06f4ull, 2}, {0x1437b0729ull, 2}, {0x1437b0730ull, 2}, {0x1437b0933ull, 2}, {0x1437b072aull, 2},
+            {0x1437a0534ull, 1}, {0x14377965bull, 1}, {0x14377093cull, 1}, {0x1437735ebull, 1}, {0x14370ca40ull, 1}, {0x14370ca74ull, 1},
+            {0x14370ca7bull, 1}, {0x14370ca8cull, 1}, {0x14370cb9eull, 1}, {0x143708d50ull, 1}, {0x143708de4ull, 1}, {0x143709304ull, 1},
+            {0x1437cd360ull, 1}, {0x1437cd561ull, 1}, {0x1437ce864ull, 1}, {0x1437ce8a0ull, 1}, {0x1437ceb0cull, 1}, {0x1437ce89dull, 1},
+            {0x1437cd564ull, 1}};
         assert(trace.size() == std::size(traps));
         for (size_t i = 0; i < trace.size(); ++i) {
             assert(trace[i].rip == traps[i].first && trace[i].count == traps[i].second);
@@ -3391,16 +3395,22 @@ void TestAomRetoldPrologue() {
                stats.threads[3].start == 0x1437abd74ull && stats.threads[3].param == 0x2710);
         // The SSE4.1 variable blends (PBLENDVB at 0x1436f7455, in the STL's vectorized uint64 minimum) now run.
         // kernel32!GetLogicalProcessorInformation (initializer 0x140101630, _initterm #28, from 0x1430580b5, after
-        // GetSystemInfo and LoadLibraryA / GetProcAddress) now has a shim (x64_shims_sysinfo.cpp): the size query
-        // and the fill go through with the host's topology. Stop: ucrt `_create_locale` (api-ms-win-crt-locale),
-        // called from 0x140107eed by initializer 0x140107ee0 (_initterm #827 of 7109), not a system-info API.
+        // GetSystemInfo and LoadLibraryA / GetProcAddress) has a shim (x64_shims_sysinfo.cpp). The UCRT locale family
+        // (x64_shims_locale.cpp: _create_locale("C") from initializer 0x140107ee0, then _configthreadlocale, setlocale,
+        // localeconv...) plus bsearch / qsort, libm, the 64-bit C time family, rand / srand, GetSystemDirectoryW and
+        // ntdll!LdrLoadDll (found by the anti-tamper through its name hash 0x50ba7b632688747f) carry the run through
+        // _initterm #829..#2028. Stop: iphlpapi!GetAdaptersInfo(PIP_ADAPTER_INFO 0x20437b520, PULONG -> 0x2c000), called
+        // from 0x1438ab98e (the anti-tamper, returning to 0x1437cd5ac) by initializer 0x140113d84 (_initterm #2029 of
+        // 7109): the machine's network adapters, a network / hardware-identity API, not locale or CRT.
         // The step count depends a little on the host topology (the game walks the records), hence the range;
-        // measured on the 12-core (8 P + 4 E) development Mac: 369,315,560.
+        // measured on the 12-core (8 P + 4 E) development Mac: 388,431,917.
         assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "_create_locale" && r.import_caller_rip == 0x140107eedull);
-        assert(r.import_return_address == 0x140107ef3ull && stats.current_initializer == 0x140107ee0ull);
-        assert(stats.initterm_done == 826 && stats.initterm_total == 7109);
-        assert(r.steps > 369300000ull && r.steps < 369400000ull);
+        assert(r.import_function == "GetAdaptersInfo" && r.import_dll == "iphlpapi.dll" && r.import_caller_rip == 0x1438ab98eull);
+        assert(r.import_return_address == 0x1437cd5acull && stats.current_initializer == 0x140113d84ull);
+        assert(stats.initterm_done == 2028 && stats.initterm_total == 7109);
+        assert(r.steps > 388400000ull && r.steps < 388500000ull);
+        // The CRT locale calls the game made: _create_locale("C") from 0x140107eed, and the thread-locale setup.
+        assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
     }
 }
@@ -3527,6 +3537,325 @@ void TestCpuTopology() {
 
 } // namespace
 
+// UCRT locales and kernel32 NLS queries (x64_shims_locale.cpp), called from the guest against a synthetic user
+// locale (es-CO) so the answers do not depend on the Mac running the test.
+namespace loc {
+
+void TestLocale() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const macky::X64UserLocale user = macky::ResolveUserLocale("es_CO");
+    assert(user.name == "es-CO" && user.lcid == 0x240A && user.ansi_cp == 1252 && user.oem_cp == 850 && user.exact);
+    macky::RegisterX64LocaleShims(ex, user); // overrides the host reading
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    auto call = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto uc = [&](const char* fn, std::initializer_list<uint64_t> args) { return call("api-ms-win-crt-locale-l1-1-0.dll", fn, args); };
+    auto k32 = [&](const char* fn, std::initializer_list<uint64_t> args) { return call("kernel32.dll", fn, args); };
+    uint64_t cursor = kData + 0x800;
+    auto put = [&](const std::string& s) { const uint64_t va = cursor; ex.WriteMem(va, s.c_str(), s.size() + 1); cursor += (s.size() + 16) & ~7ull; return va; };
+    auto putw = [&](const std::u16string& s) { const uint64_t va = cursor; ex.WriteMem(va, s.c_str(), 2 * (s.size() + 1)); cursor += (2 * s.size() + 18) & ~7ull; return va; };
+    auto cstr = [&](uint64_t va) { return va ? ex.ReadCString(va, 256) : std::string("<null>"); };
+    auto u32 = [&](uint64_t va) { uint32_t v = 0; ex.ReadU32(va, v); return v; };
+    auto u64 = [&](uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; };
+    auto wstr = [&](uint64_t va) { std::string s; for (uint16_t ch = 0; ex.ReadMem(va, &ch, 2) && ch; va += 2) s.push_back(static_cast<char>(ch)); return s; };
+    auto errno_now = [&]() { return u32(call("ucrtbase.dll", "_errno", {})); };
+    auto dbl = [&]() { double d; std::memcpy(&d, ex.Cpu().ymm[0], 8); return d; };
+    auto lconv_str = [&](uint64_t lc, int slot) { return cstr(u64(lc + 8 * slot)); };
+    // lconv through a __crt_locale_pointers: locinfo -> lconv (+48)
+    auto lconv_of = [&](uint64_t loc) { return u64(u64(loc) + 48); };
+    const uint64_t kEnd = kData + 0x7F0;
+    constexpr uint64_t kLcAll = 0, kLcNumeric = 4;
+
+    // ---- the CRT starts in "C" ----
+    assert(cstr(uc("setlocale", {kLcAll, 0})) == "C");
+    uint64_t lc = uc("localeconv", {});
+    assert(lc != 0 && lconv_str(lc, 0) == "." && lconv_str(lc, 1).empty() && lconv_str(lc, 2).empty());
+    uint8_t frac = 0;
+    ex.ReadMem(lc + 81, &frac, 1);
+    assert(frac == 127); // frac_digits = CHAR_MAX in "C"
+    assert(uc("___lc_codepage_func", {}) == 0 && uc("___mb_cur_max_func", {}) == 1 && uc("___lc_collate_cp_func", {}) == 0);
+    assert(wstr(u64(uc("___lc_locale_name_func", {}) + 8 * 2)) == "C");
+    assert(call("api-ms-win-crt-string-l1-1-0.dll", "isalpha", {0xE9}) == 0 && call("api-ms-win-crt-string-l1-1-0.dll", "isalpha", {'q'}) != 0);
+
+    // ---- _create_locale / _free_locale ----
+    const uint64_t c_loc = uc("_create_locale", {kLcAll, put("C")});
+    assert(c_loc && lconv_str(lconv_of(c_loc), 0) == ".");
+    assert(u32(u64(c_loc) + 4) == 0 && u32(u64(c_loc) + 20) == 1); // lc_codepage 0, mb_cur_max 1
+    ex.WriteU64(kEnd, 0);
+    ex.WriteMem(kData + 0x600, "1,5", 4);
+    call("api-ms-win-crt-convert-l1-1-0.dll", "_strtod_l", {kData + 0x600, kEnd, c_loc});
+    assert(dbl() == 1.0 && u64(kEnd) == kData + 0x601); // "C": the comma ends the number
+    const uint64_t cur = uc("_get_current_locale", {});
+    assert(u64(cur) == u64(c_loc)); // the same interned "C" locinfo
+    uc("_free_locale", {cur});
+    uc("_free_locale", {c_loc});
+
+    const uint64_t de = uc("_create_locale", {kLcAll, put("de-DE")});
+    assert(de);
+    assert(lconv_str(lconv_of(de), 0) == "," && lconv_str(lconv_of(de), 1) == "." && lconv_str(lconv_of(de), 2) == "\x03");
+    assert(lconv_str(lconv_of(de), 4).find("\xE2") == std::string::npos && lconv_str(lconv_of(de), 4) == "\x80"); // euro in cp 1252
+    assert(u32(u64(de) + 4) == 1252 && u32(u64(de) + 20) == 1);
+    assert(wstr(u64(u64(de) + 104 + 8 * 4)) == "de-DE");
+    call("api-ms-win-crt-convert-l1-1-0.dll", "_strtod_l", {kData + 0x600, kEnd, de});
+    assert(dbl() == 1.5 && u64(kEnd) == kData + 0x603); // "1,5" with the German decimal comma
+    ex.WriteMem(kData + 0x610, "1.5x", 5);
+    call("api-ms-win-crt-convert-l1-1-0.dll", "_strtod_l", {kData + 0x610, kEnd, de});
+    assert(dbl() == 1.0 && u64(kEnd) == kData + 0x611);
+    ex.WriteMem(kData + 0x620, "  -12abc", 9);
+    assert(call("api-ms-win-crt-convert-l1-1-0.dll", "_strtoi64_l", {kData + 0x620, kEnd, 10, de}) == static_cast<uint64_t>(-12));
+    assert(u64(kEnd) == kData + 0x625);
+    uc("_free_locale", {de});
+
+    assert(uc("_create_locale", {kLcAll, put("xx-YY")}) == 0);
+    assert(uc("_wcreate_locale", {kLcAll, putw(u"Klingon_Qo'noS")}) == 0);
+    assert(uc("_create_locale", {99, put("C")}) == 0 && errno_now() == 22);
+    const uint64_t utf8 = uc("_create_locale", {kLcAll, put("es-CO.utf8")});
+    assert(utf8 && u32(u64(utf8) + 4) == 65001 && u32(u64(utf8) + 20) == 4);
+    const uint64_t wide = uc("_wcreate_locale", {kLcAll, putw(u"Spanish_Colombia.1252")});
+    assert(wide && wstr(u64(u64(wide) + 104 + 8 * 1)) == "es-CO" && lconv_str(lconv_of(wide), 0) == ",");
+    assert(uc("_create_locale", {kLcAll, put("es-CO.99999")}) == 0);
+
+    // ---- setlocale: query, bad names, "" = the user's locale, per category ----
+    assert(cstr(uc("setlocale", {kLcAll, put("bogus")})) == "<null>" && cstr(uc("setlocale", {kLcAll, 0})) == "C");
+    assert(uc("setlocale", {7, 0}) == 0 && errno_now() == 22);
+    assert(cstr(uc("setlocale", {kLcAll, put("")})) == "Spanish_Colombia.1252");
+    lc = uc("localeconv", {});
+    assert(lconv_str(lc, 0) == "," && lconv_str(lc, 1) == "." && lconv_str(lc, 3) == "COP " && lconv_str(lc, 4) == "$");
+    assert(uc("___lc_codepage_func", {}) == 1252 && uc("___mb_cur_max_func", {}) == 1);
+    assert(wstr(u64(uc("___lc_locale_name_func", {}) + 8 * 4)) == "es-CO");
+    auto ctype = [&](const char* fn, uint64_t ch) { return call("api-ms-win-crt-string-l1-1-0.dll", fn, {ch}); };
+    assert(ctype("isalpha", 0xE9) != 0 && ctype("isupper", 0xC9) != 0 && ctype("islower", 0xE9) != 0 && ctype("isalpha", 0xD7) == 0);
+    assert(ctype("toupper", 0xE9) == 0xC9 && ctype("tolower", 0xC9) == 0xE9 && ctype("toupper", 'a') == 'A');
+    assert(ctype("towupper", 0x00E9) == 0x00C9 && ctype("towlower", 0x0416) == 0x0436); // non-"C": Unicode mapping
+    // strtod follows LC_NUMERIC: "1,5" parses fully, "1.5" stops at the point.
+    call("api-ms-win-crt-convert-l1-1-0.dll", "strtod", {kData + 0x600, kEnd});
+    assert(dbl() == 1.5 && u64(kEnd) == kData + 0x603);
+    assert(cstr(uc("setlocale", {kLcNumeric, put("C")})) == "C");
+    assert(cstr(uc("setlocale", {kLcAll, 0})) ==
+           "LC_COLLATE=Spanish_Colombia.1252;LC_CTYPE=Spanish_Colombia.1252;LC_MONETARY=Spanish_Colombia.1252;"
+           "LC_NUMERIC=C;LC_TIME=Spanish_Colombia.1252");
+    lc = uc("localeconv", {});
+    assert(lconv_str(lc, 0) == "." && lconv_str(lc, 4) == "$"); // numeric back to "C", money still es-CO
+    // The composite name is accepted back by setlocale.
+    const uint64_t mixed = uc("setlocale", {kLcAll, 0});
+    assert(cstr(uc("setlocale", {kLcAll, put("C")})) == "C");
+    assert(cstr(uc("setlocale", {kLcAll, put(cstr(mixed))})).find("LC_NUMERIC=C") != std::string::npos);
+    assert(cstr(uc("setlocale", {kLcAll, put("en-US")})) == "en-US" && lconv_str(uc("localeconv", {}), 0) == ".");
+    assert(wstr(uc("_wsetlocale", {kLcAll, putw(u"fr-FR")})) == "fr-FR" && lconv_str(uc("localeconv", {}), 0) == ",");
+    assert(cstr(uc("setlocale", {kLcAll, put("C")})) == "C");
+
+    // ---- _configthreadlocale: per guest thread (state keyed by the TEB thread id) ----
+    assert(static_cast<int32_t>(uc("_configthreadlocale", {0})) == 2);  // disabled by default
+    assert(static_cast<int32_t>(uc("_configthreadlocale", {1})) == 2);  // returns the previous state
+    assert(static_cast<int32_t>(uc("_configthreadlocale", {0})) == 1);
+    assert(cstr(uc("setlocale", {kLcAll, put("de-DE")})) == "de-DE"); // goes to this thread's own locale
+    assert(lconv_str(uc("localeconv", {}), 0) == ",");
+    assert(static_cast<int32_t>(uc("_configthreadlocale", {2})) == 1); // back to the global locale, which is still "C"
+    assert(lconv_str(uc("localeconv", {}), 0) == "." && cstr(uc("setlocale", {kLcAll, 0})) == "C");
+    uc("_configthreadlocale", {1});
+    assert(lconv_str(uc("localeconv", {}), 0) == ","); // the thread's own locale was kept
+    uc("_configthreadlocale", {2});
+    assert(static_cast<int32_t>(uc("_configthreadlocale", {77})) == -1 && errno_now() == 22);
+    {   // The state belongs to the guest thread (TEB.ClientId.UniqueThread), whatever host thread runs it.
+        uint64_t main_tid = 0;
+        ex.ReadU64(E::kTebVa + 0x48, main_tid);
+        uc("_configthreadlocale", {1});
+        assert(cstr(uc("setlocale", {kLcAll, put("de-DE")})) == "de-DE" && lconv_str(uc("localeconv", {}), 0) == ",");
+        ex.WriteU64(E::kTebVa + 0x48, 0x2222); // "another guest thread"
+        assert(lconv_str(uc("localeconv", {}), 0) == "." && cstr(uc("setlocale", {kLcAll, 0})) == "C");
+        assert(static_cast<int32_t>(uc("_configthreadlocale", {0})) == 2);
+        ex.WriteU64(E::kTebVa + 0x48, main_tid);
+        assert(lconv_str(uc("localeconv", {}), 0) == "," && static_cast<int32_t>(uc("_configthreadlocale", {0})) == 1);
+        uc("_configthreadlocale", {2});
+        assert(cstr(uc("setlocale", {kLcAll, 0})) == "C");
+    }
+    assert(k32("AreFileApisANSI", {}) == 1 && k32("IsDBCSLeadByteEx", {1252, 0x81}) == 0);
+    {   // iswalpha ... (Unicode tables, not the locale)
+        auto w = [&](const char* fn, uint64_t ch) { return call("api-ms-win-crt-string-l1-1-0.dll", fn, {ch}) != 0; };
+        assert(w("iswalpha", 0xE9) && w("iswalpha", 'q') && !w("iswalpha", '7') && w("iswdigit", '7') && !w("iswdigit", 0x0663));
+        assert(w("iswspace", ' ') && w("iswupper", 0xC9) && w("iswlower", 0xE9) && w("iswpunct", '$') && w("iswxdigit", 'f'));
+        assert(w("iswalnum", '7') && w("iswprint", ' ') && !w("iswgraph", ' ') && w("iswcntrl", 7) && w("iswblank", '\t'));
+    }
+
+    // ---- kernel32: user default locale (es-CO here) ----
+    const uint64_t kBuf = kData + 0x300;
+    ex.WriteU32(E::kTebVa + 0x68, 0);
+    assert(k32("GetUserDefaultLocaleName", {kBuf, 85}) == 6 && wstr(kBuf) == "es-CO");
+    assert(k32("GetUserDefaultLocaleName", {kBuf, 3}) == 0 && u32(E::kTebVa + 0x68) == 122);
+    assert(k32("GetSystemDefaultLocaleName", {kBuf, 85}) == 6);
+    assert(k32("GetUserDefaultLCID", {}) == 0x240A && k32("GetThreadLocale", {}) == 0x240A);
+    assert(k32("GetUserDefaultUILanguage", {}) == 0x240A && k32("GetACP", {}) == 1252 && k32("GetOEMCP", {}) == 850);
+    assert(k32("GetLocaleInfoEx", {0, 0x5C, kBuf, 85}) == 6 && wstr(kBuf) == "es-CO");   // LOCALE_SNAME
+    assert(k32("GetLocaleInfoEx", {0, 0x5C, 0, 0}) == 6);                                // size query
+    assert(k32("GetLocaleInfoEx", {0, 0x0E, kBuf, 85}) == 2 && wstr(kBuf) == ",");       // LOCALE_SDECIMAL
+    assert(k32("GetLocaleInfoEx", {0, 0x0F, kBuf, 85}) == 2 && wstr(kBuf) == ".");       // LOCALE_STHOUSAND
+    assert(k32("GetLocaleInfoEx", {0, 0x1004, kBuf, 85}) == 5 && wstr(kBuf) == "1252");  // IDEFAULTANSICODEPAGE as text
+    assert(k32("GetLocaleInfoEx", {0, 0x1004 | 0x20000000, kBuf, 2}) == 2 && u32(kBuf) == 1252); // as DWORD
+    assert(k32("GetLocaleInfoEx", {0, 0x0B | 0x20000000, kBuf, 2}) == 2 && u32(kBuf) == 850);    // IDEFAULTCODEPAGE (OEM)
+    assert(k32("GetLocaleInfoEx", {0, 0x5C, kBuf, 3}) == 0 && u32(E::kTebVa + 0x68) == 122);
+    assert(k32("GetLocaleInfoEx", {0, 0x7FFF, kBuf, 85}) == 0 && u32(E::kTebVa + 0x68) == 1004);
+    assert(k32("GetLocaleInfoEx", {putw(u"en-US"), 0x0E, kBuf, 85}) == 2 && wstr(kBuf) == ".");
+    assert(k32("GetLocaleInfoEx", {putw(u"en-us"), 0x59, kBuf, 85}) == 3 && wstr(kBuf) == "en");
+    assert(k32("GetLocaleInfoEx", {putw(u"xx-YY"), 0x0E, kBuf, 85}) == 0 && u32(E::kTebVa + 0x68) == 87);
+    assert(k32("GetLocaleInfoEx", {putw(u""), 0x0E, kBuf, 85}) == 2 && wstr(kBuf) == "."); // invariant
+    assert(k32("GetLocaleInfoW", {0x0400, 0x5A, kBuf, 85}) == 3 && wstr(kBuf) == "CO");    // LOCALE_USER_DEFAULT
+    assert(k32("GetLocaleInfoW", {0x0407, 0x0E, kBuf, 85}) == 2 && wstr(kBuf) == ",");
+    assert(k32("GetLocaleInfoA", {0x0409, 0x0E, kBuf, 85}) == 2 && cstr(kBuf) == ".");
+    assert(k32("GetLocaleInfoA", {0x0409, 0x14, kBuf, 85}) == 2 && cstr(kBuf) == "$");
+    assert(k32("GetLocaleInfoA", {0x0C0A, 0x14, kBuf, 85}) == 2 && cstr(kBuf) == "\x80"); // es-ES euro in ANSI 1252
+    assert(k32("GetLocaleInfoW", {0x1234, 0x0E, kBuf, 85}) == 0 && u32(E::kTebVa + 0x68) == 87);
+    assert(k32("LCIDToLocaleName", {0x0409, kBuf, 85, 0}) == 6 && wstr(kBuf) == "en-US");
+    assert(k32("LocaleNameToLCID", {putw(u"es-CO"), 0}) == 0x240A && k32("LocaleNameToLCID", {putw(u"es-xx"), 0}) == 0);
+    assert(k32("IsValidLocaleName", {putw(u"de-DE")}) == 1 && k32("IsValidLocaleName", {putw(u"zz")}) == 0);
+
+    // ---- mapping of macOS identifiers ----
+    auto mapped = [](const char* id) { return macky::ResolveUserLocale(id); };
+    assert(mapped("en_US").lcid == 0x0409 && mapped("en_US").oem_cp == 437 && mapped("en_US").exact);
+    assert(mapped("pt_BR@calendar=gregorian").name == "pt-BR" && mapped("ja_JP").ansi_cp == 932);
+    assert(mapped("zh-Hant_TW").name == "zh-TW" && mapped("ru-RU").ansi_cp == 1251);
+    assert(mapped("en_CO").name == "en-US" && !mapped("en_CO").exact); // no such Windows locale: same language
+    assert(mapped("es-419").name == "es-ES" && !mapped("es-419").exact);
+    assert(mapped("xx_YY").name == "en-US" && !mapped("xx_YY").exact);
+    const macky::X64UserLocale host = macky::QueryHostUserLocale();
+    std::printf("[x64_hybrid]   host locale: macOS %s -> Windows %s (LCID 0x%04X, ANSI %u, OEM %u)%s\n", host.host.c_str(),
+                host.name.c_str(), host.lcid, host.ansi_cp, host.oem_cp, host.exact ? "" : " [nearest]");
+    assert(!host.name.empty() && host.lcid != 0);
+    std::cout << "[x64_hybrid] UCRT locales and kernel32 GetLocaleInfoEx OK" << std::endl;
+}
+
+// The small CRT / system shims that travel with the locale family (bsearch, qsort, libm, 64-bit time, rand,
+// GetSystemDirectoryW, LdrLoadDll), called from the guest. The clock is pinned to 2026-12-06 15:04:05 UTC.
+void TestCrtUtilities() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    // int cmp(const int* a, const int* b): mov eax,[rcx]; sub eax,[rdx]; ret   (at kCode + 0x100)
+    c.b.resize(0x100, 0xCC);
+    c.Emit({0x8B, 0x01, 0x2B, 0x02, 0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    macky::RegisterX64LocaleShims(ex, macky::ResolveUserLocale("es_CO"));
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    ex.SetFileTimeOrigin(134410430450000000ull);
+    const uint64_t cmp = kCode + 0x100;
+    auto call = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto util = [&](const char* fn, std::initializer_list<uint64_t> args) { return call("api-ms-win-crt-utility-l1-1-0.dll", fn, args); };
+    auto tm_ = [&](const char* fn, std::initializer_list<uint64_t> args) { return call("api-ms-win-crt-time-l1-1-0.dll", fn, args); };
+    auto math = [&](const char* fn) { return call("api-ms-win-crt-math-l1-1-0.dll", fn, {}); };
+    auto i32 = [&](uint64_t va, int n) { std::vector<int32_t> v(n); ex.ReadMem(va, v.data(), 4 * n); return v; };
+    auto dbl = [&]() { double d; std::memcpy(&d, ex.Cpu().ymm[0], 8); return d; };
+    auto setd = [&](int reg, double d) { std::memset(ex.Cpu().ymm[reg], 0, 32); std::memcpy(ex.Cpu().ymm[reg], &d, 8); };
+    auto cstr = [&](uint64_t va) { return ex.ReadCString(va, 256); };
+
+    // qsort + bsearch through the guest comparator.
+    const int32_t data[8] = {42, -7, 19, 0, 19, 100, -30, 5};
+    ex.WriteMem(kData, data, sizeof(data));
+    util("qsort", {kData, 8, 4, cmp});
+    assert((i32(kData, 8) == std::vector<int32_t>{-30, -7, 0, 5, 19, 19, 42, 100}));
+    ex.WriteU32(kData + 0x100, 42);
+    assert(util("bsearch", {kData + 0x100, kData, 8, 4, cmp}) == kData + 24);
+    ex.WriteU32(kData + 0x100, 43);
+    assert(util("bsearch", {kData + 0x100, kData, 8, 4, cmp}) == 0);
+
+    // libm: arguments in XMM0 / XMM1, result in XMM0.
+    setd(0, 0.5);
+    math("sin");
+    assert(std::fabs(dbl() - std::sin(0.5)) < 1e-15);
+    setd(0, 2.0); setd(1, 10.0);
+    math("pow");
+    assert(dbl() == 1024.0);
+    setd(0, 7.25);
+    math("floor");
+    assert(dbl() == 7.0);
+    setd(0, -1.0);
+    assert(call("api-ms-win-crt-math-l1-1-0.dll", "_dsign", {}) == 0x8000);
+
+    // rand / srand: the UCRT's LCG (srand(1) at start; first values 41, 18467, 6334).
+    assert(call("api-ms-win-crt-utility-l1-1-0.dll", "rand", {}) == 41 && util("rand", {}) == 18467 && util("rand", {}) == 6334);
+    util("srand", {1});
+    assert(util("rand", {}) == 41);
+
+    // time: pinned clock, UTC fields, round trips, asctime, strftime in "C" then es-CO.
+    constexpr uint64_t kT = 1796569445ull; // 2026-12-06 15:04:05 UTC, a Sunday
+    assert(tm_("_time64", {0}) == kT);
+    ex.WriteU64(kData + 0x200, kT);
+    const uint64_t g = tm_("_gmtime64", {kData + 0x200});
+    assert(g != 0 && (i32(g, 9) == std::vector<int32_t>{5, 4, 15, 6, 11, 126, 0, 339, 0}));
+    assert(tm_("_gmtime64_s", {kData + 0x240, kData + 0x200}) == 0 && (i32(kData + 0x240, 9) == i32(g, 9)));
+    ex.WriteU64(kData + 0x208, static_cast<uint64_t>(-5));
+    assert(tm_("_gmtime64", {kData + 0x208}) == 0);
+    assert(tm_("_mkgmtime64", {g}) == kT);
+    const uint64_t loc_tm = tm_("_localtime64", {kData + 0x200});
+    assert(loc_tm != 0 && loc_tm != g);
+    assert(tm_("_mktime64", {loc_tm}) == kT); // local fields back to the same instant (the host's zone)
+    // Normalization: Jan 32 -> Feb 1.
+    const int32_t odd[9] = {0, 0, 12, 32, 0, 126, 0, 0, 0};
+    ex.WriteMem(kData + 0x280, odd, sizeof(odd));
+    const uint64_t mk = tm_("_mkgmtime64", {kData + 0x280});
+    assert(mk != static_cast<uint64_t>(-1) && (i32(kData + 0x280, 9)[3] == 1 && i32(kData + 0x280, 9)[4] == 1));
+    assert(cstr(tm_("asctime", {g})) == "Sun Dec  6 15:04:05 2026\n");
+    ex.WriteMem(kData + 0x300, "%d/%m/%Y %H:%M:%S %j %p", 24);
+    auto locale = [&](const char* name) { ex.WriteMem(kData + 0x3C0, name, std::strlen(name) + 1); return call("api-ms-win-crt-locale-l1-1-0.dll", "setlocale", {0, kData + 0x3C0}); };
+    assert(call("api-ms-win-crt-time-l1-1-0.dll", "strftime", {kData + 0x400, 64, kData + 0x300, g}) == 26);
+    assert(cstr(kData + 0x400) == "06/12/2026 15:04:05 340 PM");
+    ex.WriteMem(kData + 0x340, "%A %d de %B de %Y|%x|%X", 24);
+    assert(cstr(locale("es-CO")) == "es-CO");
+    const uint64_t n = call("api-ms-win-crt-time-l1-1-0.dll", "strftime", {kData + 0x400, 128, kData + 0x340, g});
+    assert(n > 0 && cstr(kData + 0x400) == "domingo 06 de diciembre de 2026|6/12/2026|3:04:05 p. m.");
+    assert(call("api-ms-win-crt-time-l1-1-0.dll", "strftime", {kData + 0x400, 8, kData + 0x340, g}) == 0); // buffer too small
+    ex.WriteMem(kData + 0x380, "%Q", 3);
+    assert(call("api-ms-win-crt-time-l1-1-0.dll", "strftime", {kData + 0x400, 64, kData + 0x380, g}) == 0);
+    locale("C");
+
+    // GetSystemDirectoryW / GetWindowsDirectoryA: size query, exact fit, and the NUL accounting.
+    constexpr uint64_t kBuf = kData + 0x500;
+    assert(call("kernel32.dll", "GetSystemDirectoryW", {0, 0}) == 20 && call("kernel32.dll", "GetSystemDirectoryW", {kBuf, 19}) == 20);
+    assert(call("kernel32.dll", "GetSystemDirectoryW", {kBuf, 20}) == 19);
+    std::u16string w(19, u'\0');
+    ex.ReadMem(kBuf, w.data(), 38);
+    assert(w == u"C:\\Windows\\System32");
+    assert(call("kernel32.dll", "GetWindowsDirectoryA", {kBuf, 260}) == 10 && cstr(kBuf) == "C:\\Windows");
+
+    // ntdll!LdrLoadDll: a DLL the loader view knows loads, an unknown one is STATUS_DLL_NOT_FOUND.
+    auto ldr = [&](const std::u16string& name) {
+        const uint64_t str = kData + 0x600, chars = kData + 0x620;
+        ex.WriteMem(chars, name.c_str(), 2 * (name.size() + 1));
+        ex.WriteU64(str, static_cast<uint64_t>(2 * name.size()) | (static_cast<uint64_t>(2 * name.size() + 2) << 16));
+        ex.WriteU64(str + 8, chars);
+        ex.WriteU64(kData + 0x700, 0);
+        const uint64_t status = call("ntdll.dll", "LdrLoadDll", {0, 0, str, kData + 0x700});
+        uint64_t h = 0;
+        ex.ReadU64(kData + 0x700, h);
+        return std::make_pair(static_cast<uint32_t>(status), h);
+    };
+    const auto k = ldr(u"Kernel32.dll");
+    assert(k.first == 0 && k.second == ex.LoaderModuleBase("kernel32.dll") && k.second != 0);
+    const auto nt = ldr(u"C:\\Windows\\System32\\ntdll.dll");
+    const auto nf = ldr(u"nonexistent.dll");
+    assert(nt.first == 0 && nf.first == 0xC0000135u);
+    std::cout << "[x64_hybrid] bsearch / qsort, libm, 64-bit time, rand, system directories, LdrLoadDll OK" << std::endl;
+}
+
+} // namespace loc
+
 int main(int argc, char** argv) {
     // `test_x64_hybrid aom` runs only the slow AoMRT_s.exe cases; no argument runs everything else.
     if (argc > 1 && std::string(argv[1]) == "aom") {
@@ -3557,6 +3886,8 @@ int main(int argc, char** argv) {
     rnd::TestVirtualAllocAfterFixedReservation();
     exc::TestExceptions();
     TestCpuTopology();
+    loc::TestLocale();
+    loc::TestCrtUtilities();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }

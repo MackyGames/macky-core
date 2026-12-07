@@ -106,6 +106,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_sysinfo.cpp
+    src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_nt_registry.cpp
     src/x64_recomp/x64_shims_user32_windows.cpp
