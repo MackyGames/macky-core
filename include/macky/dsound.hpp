@@ -184,4 +184,9 @@ public:
 
 HRESULT DirectSoundCreate(const void* guid_device, IDirectSound** pp_ds, void* unk_outer);
 
+// Microseconds producers have spent waiting for FIFO room (AdvanceClock's backpressure sleep),
+// summed over every DirectSound instance since the process started. Monotonic and non-destructive
+// (the [audio-dump] "backpressure=" figure resets itself): AdvanceClockNoWait must never add to it.
+uint64_t DirectSoundHostWaitMicros();
+
 } // namespace macky

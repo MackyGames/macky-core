@@ -1,3 +1,4 @@
+#include "macky/dsound.hpp"
 #include "macky/host_cursor.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/win32_system.hpp"
@@ -788,6 +789,7 @@ void TestFullAudioFifoDoesNotFreezeOtherThreads() {
         const uint8_t wfx[18] = {1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 0x01, 0, 2, 0, 16, 0, 0, 0}; // PCM mono 44.1k 16-bit
         assert(e.WriteGuestBytes(0x00402060u, wfx, sizeof(wfx)));
     };
+    const uint64_t wait_us0 = macky::DirectSoundHostWaitMicros();
     const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Lead", "Mark"}, P::kWallSync,
                                 50000000, setup);
     unsetenv("MACKY_DUMP_AUDIO");
@@ -800,7 +802,11 @@ void TestFullAudioFifoDoesNotFreezeOtherThreads() {
     assert(marks.size() == 2 && audio_at_mark.size() == 2);
     assert(audio_at_mark[1] > audio_at_mark[0]); // the audio thread kept pumping into the full FIFO meanwhile
     const double loop_ms = std::chrono::duration<double, std::milli>(marks[1] - marks[0]).count();
-    assert(loop_ms < 400.0); // milliseconds now; the device-paced loop of the old wait took >= 1 s
+    // Main assertion: the import never waited on the host (the mixer's own backpressure counter).
+    // The device-paced loop of the old wait slept >= 1 s in total.
+    assert(macky::DirectSoundHostWaitMicros() == wait_us0);
+    if (loop_ms >= 2000.0) std::cerr << "[test_x86_hybrid] loop_ms=" << loop_ms << "\n";
+    assert(loop_ms < 2000.0); // loose wall backstop
     std::cout << "[test_x86_hybrid] full DirectSound FIFO does not freeze the other threads (wall): 20000 iterations, "
               << "20 s virtual ahead of the device, in " << loop_ms << " ms wall, "
               << audio_at_mark[1] - audio_at_mark[0] << " audio Lock/Unlock meanwhile) OK.\n";

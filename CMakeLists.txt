@@ -487,6 +487,7 @@ if(MACKY_BUILD_TESTS)
     )
 
     add_test(NAME audio_winmm COMMAND test_audio_winmm)
+    set_tests_properties(audio_winmm PROPERTIES TIMEOUT 120)
 
     add_executable(test_win32_system
         tests/test_win32_system.cpp

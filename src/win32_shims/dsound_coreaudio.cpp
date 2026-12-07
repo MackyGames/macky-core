@@ -171,6 +171,8 @@ const char* AudioDumpPath() {
 
 class CoreAudioMixer;
 
+std::atomic<uint64_t> g_host_wait_us{0}; // see DirectSoundHostWaitMicros()
+
 class DirectSoundBufferImpl final : public IDirectSoundBuffer, public IDirectSound3DBuffer, public IDirectSound3DListener {
 public:
     DirectSoundBufferImpl(std::shared_ptr<CoreAudioMixer> mixer, const WAVEFORMATEX& fmt, DWORD size_bytes, bool primary, bool ctrl3d)
@@ -783,9 +785,10 @@ private:
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        st_wait_us_.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                  std::chrono::steady_clock::now() - t0).count()),
-                              std::memory_order_relaxed);
+        const auto waited_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - t0).count());
+        st_wait_us_.fetch_add(waited_us, std::memory_order_relaxed);
+        g_host_wait_us.fetch_add(waited_us, std::memory_order_relaxed);
     }
 
     void ScaleFrame(float* frame, float g) const {
@@ -1159,6 +1162,8 @@ private:
 };
 
 } // namespace
+
+uint64_t DirectSoundHostWaitMicros() { return g_host_wait_us.load(std::memory_order_relaxed); }
 
 HRESULT DirectSoundCreate(const void* /*guid_device*/, IDirectSound** pp_ds, void* /*unk_outer*/) {
     if (!pp_ds) {
