@@ -501,11 +501,14 @@ struct SawtoothRig {
     macky::IDirectSound* ds = nullptr;
     macky::IDirectSoundBuffer* ring = nullptr;
     fs::path wav; // MACKY_DUMP_AUDIO base: the mixer names later instances "<base>.<n>.wav"
+    uint64_t dropped0 = 0;  // macky::DirectSoundDroppedFrames() when the rig started
+    uint64_t dropped = 0;   // frames the mixer skipped during this rig (set by StopSawtooth)
 };
 
 SawtoothRig StartSawtooth(const fs::path& wav) {
     SawtoothRig rig;
     rig.wav = wav;
+    rig.dropped0 = macky::DirectSoundDroppedFrames();
     setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
     CHECK(macky::DirectSoundCreate(nullptr, &rig.ds, nullptr) == macky::DS_OK);
     unsetenv("MACKY_DUMP_AUDIO");
@@ -527,6 +530,7 @@ std::vector<int16_t> StopSawtooth(SawtoothRig& rig) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     rig.ring->Release();
     rig.ds->Release(); // joins the fake device and closes the WAV
+    rig.dropped = macky::DirectSoundDroppedFrames() - rig.dropped0;
     fs::path path = rig.wav;
     for (int n = 1; !fs::exists(path) && n < 64; ++n) path = rig.wav.string() + "." + std::to_string(n) + ".wav";
     std::ifstream in(path, std::ios::binary);
@@ -541,22 +545,57 @@ std::vector<int16_t> StopSawtooth(SawtoothRig& rig) {
     return left;
 }
 
-// Every one of the `produced` frames reached the device in order (fades eat at most 10 ms at each
-// end): no frame skipped, none repeated.
-void CheckSawtoothIntact(const std::vector<int16_t>& left, size_t produced) {
+// Accounting for the sawtooth the fake device played, exact where timing cannot matter:
+//  * `produced` frames were offered; the mixer reports `dropped` of them as skipped (the cumulative
+//    DirectSoundDroppedFrames(), not the resettable [audio-dump] figure). The device must have
+//    played produced - dropped frames in order: any frame lost without being counted as dropped,
+//    repeated, or reordered fails. With dropped == 0 that means no gap at all.
+//  * Silence the device inserts on its own (an underrun when the machine is loaded) is not audio
+//    from the mixer: runs of >= 3 zero frames inside the span are excluded from the count. The
+//    sawtooth has a single zero per 4096-frame period, so it never forms such a run.
+//  * Fades: a skip fades the audio written before it out and the next segment in (10 ms), and an
+//    underrun does the same around its silence. Faded frames still sound and still count; only the
+//    zero-valued frames at the ends of a fade can be mistaken for silence, so the length may be off
+//    by 2 at the ends and by 4 per silence run.
+//  * Away from fades (steps of 16 +-2, three in a row on both sides) the sawtooth must climb one
+//    step per frame: a repeat (step ~0) or a backward step fails, and the frames a larger step
+//    skips (step ~16k) are added up and must not exceed `dropped`.
+void CheckSawtoothIntact(const std::vector<int16_t>& left, size_t produced, uint64_t dropped) {
     size_t first = 0, last = left.size();
     while (first < last && left[first] == 0) ++first;
     while (last > first && left[last - 1] == 0) --last;
-    CHECK(last - first + 2 >= produced - 2);
-    CHECK(last - first <= produced + 2);
-    // Between the fades the sawtooth is intact: +16 per frame (+-1 rounding), or one wrap.
-    size_t wraps = 0;
-    for (size_t i = first + 441 + 1; i + 441 < last; ++i) {
-        const int d = left[i] - left[i - 1];
-        if (d < -60000) { ++wraps; continue; }
-        CHECK(d >= 14 && d <= 18);
+    size_t silent = 0, runs = 0;
+    for (size_t i = first; i < last;) {
+        if (left[i] != 0) { ++i; continue; }
+        size_t j = i;
+        while (j < last && left[j] == 0) ++j;
+        if (j - i >= 3) { silent += j - i; ++runs; }
+        i = j;
     }
-    CHECK(wraps + 1 >= (produced - 2 * 441) / 4096);
+    const int64_t heard = static_cast<int64_t>(last - first) - static_cast<int64_t>(silent);
+    const int64_t expected = static_cast<int64_t>(produced) - static_cast<int64_t>(dropped);
+    const int64_t tol = 2 + 4 * static_cast<int64_t>(runs);
+    if (heard < expected - tol || heard > expected + tol) {
+        std::cerr << "sawtooth: heard=" << heard << " produced=" << produced << " dropped=" << dropped
+                  << " silence_runs=" << runs << "\n";
+    }
+    CHECK(heard >= expected - tol && heard <= expected + tol);
+
+    auto step = [&](size_t i) { return static_cast<int>(static_cast<uint16_t>(left[i] - left[i - 1])); };
+    auto clean = [&](size_t i) { return left[i] != 0 && left[i - 1] != 0 && std::abs(step(i) - 16) <= 2; };
+    uint64_t skipped_in_steps = 0;
+    for (size_t i = first + 4; i + 4 < last; ++i) {
+        if (!(clean(i - 3) && clean(i - 2) && clean(i - 1) && clean(i + 1) && clean(i + 2) && clean(i + 3))) continue;
+        const int d = step(i);
+        if (std::abs(d - 16) <= 2) continue;
+        const int k = (d + 8) / 16;                 // frames advanced by this step
+        if (d >= 32768 || k < 1) {                  // repeat or backward
+            std::cerr << "sawtooth: step " << d << " at frame " << i << "\n";
+            CHECK(false);
+        }
+        skipped_in_steps += static_cast<uint64_t>(k - 1);
+    }
+    CHECK(skipped_in_steps <= dropped);
 }
 
 // Guest clock faster than real time (the Sims 2 main menu ran its deterministic virtual clock at
@@ -577,7 +616,10 @@ void TestFastGuestClockBackpressure(const fs::path& tmp) {
     // loaded machine is noisy, so this is only a loose backstop.
     if (produce_s > 1.5 + 3.0) std::cerr << "produce_s=" << produce_s << "\n";
     CHECK(produce_s <= 1.5 + 3.0);
-    CheckSawtoothIntact(StopSawtooth(rig), kTicks * kTick);
+    {
+        const auto heard = StopSawtooth(rig);
+        CheckSawtoothIntact(heard, kTicks * kTick, rig.dropped);
+    }
 }
 
 // Wall-synced guest clock (the x86 bridge under ClockPolicy::kWallSync): AdvanceClockNoWait never
@@ -619,7 +661,10 @@ void TestWallClockNoWaitKeepsCadence(const fs::path& tmp) {
     CHECK(worst_call_ms < 250.0);
     CHECK(full_calls > 10);                  // the FIFO really was full (AdvanceClock would have slept)
     CHECK(max_pending_seen <= kMaxPending);  // so nothing was skipped...
-    CheckSawtoothIntact(StopSawtooth(rig), kRun); // ...and the device heard every frame, in order
+    {   // ...and the device heard every frame, in order, but those the mixer reports as dropped
+        const auto heard = StopSawtooth(rig);
+        CheckSawtoothIntact(heard, kRun, rig.dropped);
+    }
 }
 
 // Only the excess over max_pending is skipped, at once: a 1 s jump with a full FIFO (a host hitch

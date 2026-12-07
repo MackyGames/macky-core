@@ -172,6 +172,7 @@ const char* AudioDumpPath() {
 class CoreAudioMixer;
 
 std::atomic<uint64_t> g_host_wait_us{0}; // see DirectSoundHostWaitMicros()
+std::atomic<uint64_t> g_dropped_frames{0}; // see DirectSoundDroppedFrames()
 
 class DirectSoundBufferImpl final : public IDirectSoundBuffer, public IDirectSound3DBuffer, public IDirectSound3DListener {
 public:
@@ -684,6 +685,7 @@ private:
     // no new lock, and with the console off this is one relaxed load and a branch.
     void PublishDropCounters(uint32_t dropped_frames) {
         if (dropped_frames > 0) {
+            g_dropped_frames.fetch_add(dropped_frames, std::memory_order_relaxed);
             total_dropped_frames_ += dropped_frames;
             ++total_drop_events_;
         }
@@ -1162,6 +1164,8 @@ private:
 };
 
 } // namespace
+
+uint64_t DirectSoundDroppedFrames() { return g_dropped_frames.load(std::memory_order_relaxed); }
 
 uint64_t DirectSoundHostWaitMicros() { return g_host_wait_us.load(std::memory_order_relaxed); }
 

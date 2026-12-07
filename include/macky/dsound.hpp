@@ -189,4 +189,9 @@ HRESULT DirectSoundCreate(const void* guid_device, IDirectSound** pp_ds, void* u
 // (the [audio-dump] "backpressure=" figure resets itself): AdvanceClockNoWait must never add to it.
 uint64_t DirectSoundHostWaitMicros();
 
+// Output frames the mixer has skipped instead of mixing (FIFO full or a jump past the step cap),
+// summed over every DirectSound instance since the process started. Monotonic and non-destructive
+// (the [audio-dump] dropped_* figures reset themselves). The same quantity audio.dropped.ms shows.
+uint64_t DirectSoundDroppedFrames();
+
 } // namespace macky
