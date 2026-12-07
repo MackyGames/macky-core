@@ -10,7 +10,8 @@
 //
 // Modes for what Sims 2 does and the default scene does not (docs/d3d9-brechas.md, N-01). Each
 // replaces the draw loop: --pv (ProcessVertices skinning), --lock (buffer Lock / Unlock), --tex
-// (textures that change), --ffp (lit fixed function). See Usage() for their parameters.
+// (textures that change), --ffp (lit fixed function), --rtsync (the GPU flush of 0x6a50c0: Clear
+// of a 16x16 render target, then LockRect of it). See Usage() for their parameters.
 // --runs N repeats the whole run in N fresh processes and prints median, min and max of every
 // field; --against BIN alternates those runs with another d3d9_bench binary.
 //
@@ -18,7 +19,7 @@
 // --slow-drawable MS and --hidden it simulates a slow display and a hidden window
 // (d3d9_bench_layer.mm).
 //
-// Usage: d3d9_bench [--pv | --lock | --tex | --ffp] [--draws N] [--frames F] [--warmup W] [--runs N] [--verbose]
+// Usage: d3d9_bench [--pv | --lock | --tex | --ffp | --rtsync] [--draws N] [--frames F] [--warmup W] [--runs N] [--verbose]
 // Output: a table, then one parseable line:
 //   BENCH\tdraws=..\tframes=..\t...\tus_per_draw=..\trss_mb=..
 // See docs/medicion.md for how to compare two commits.
@@ -62,7 +63,8 @@ constexpr uint32_t kIatCreate9 = 0x00403064u; // Direct3DCreate9 (MackyBenchNext
 // IDirect3D9 / IDirect3DDevice9 / resource vtable slots (d3d9.h order).
 constexpr uint32_t kD3d9CreateDevice = 16;
 enum : uint32_t {
-    kPresent = 17, kCreateTexture = 23, kCreateVertexBuffer = 26, kUpdateTexture = 31, kBeginScene = 41, kEndScene = 42,
+    kPresent = 17, kCreateTexture = 23, kCreateVertexBuffer = 26, kCreateRenderTarget = 28, kUpdateTexture = 31,
+    kSetRenderTarget = 37, kGetRenderTarget = 38, kBeginScene = 41, kEndScene = 42,
     kClear = 43, kSetTransform = 44, kSetMaterial = 49, kSetLight = 51, kLightEnable = 53, kSetRenderState = 57, kSetTexture = 65,
     kSetTextureStageState = 67, kSetSamplerState = 69, kSetSoftwareVp = 77, kDrawPrimitive = 81, kProcessVertices = 85,
     kCreateVertexDeclaration = 86, kSetVertexDeclaration = 87, kSetFVF = 89, kCreateVertexShader = 91, kSetVertexShader = 92, kSetVertexShaderConstantF = 94, kSetStreamSource = 100,
@@ -71,6 +73,7 @@ enum : uint32_t {
 };
 constexpr uint32_t kBufLock = 11, kBufUnlock = 12;       // IDirect3DVertexBuffer9
 constexpr uint32_t kTexLockRect = 19, kTexUnlockRect = 20; // IDirect3DTexture9
+constexpr uint32_t kSurfLockRect = 13, kSurfUnlockRect = 14; // IDirect3DSurface9
 constexpr uint32_t kFmtA8R8G8B8 = 21, kFmtX8R8G8B8 = 22, kFmtD24S8 = 75;
 constexpr uint32_t kFvf = 0x142u; // XYZ | DIFFUSE | TEX1
 constexpr uint32_t kStride = 24u;
@@ -324,11 +327,11 @@ const char* const kCatName[kCatCount] = {"DrawPrimitive", "Set*ShaderConstantF",
 const char* const kCatField[kCatCount] = {"us_draw", "us_const", "us_settexture", "us_stream", "us_state", "us_shader", "us_scene",
                                           "us_present", "us_pv", "us_lock", "us_unlock", "us_updatetexture", "us_setup"};
 
-enum class Mode : uint32_t { Default, Pv, Lock, Tex, Ffp };
-const char* const kModeName[] = {"default", "pv", "lock", "tex", "ffp"};
+enum class Mode : uint32_t { Default, Pv, Lock, Tex, Ffp, RtSync };
+const char* const kModeName[] = {"default", "pv", "lock", "tex", "ffp", "rtsync"};
 
 // What the host does when the call returns, as the game would: write what it locked.
-enum class Post : uint8_t { None, FillBuffer, FillTexture };
+enum class Post : uint8_t { None, FillBuffer, FillTexture, CheckPixel };
 
 struct Call {
     uint32_t fn = 0;
@@ -354,6 +357,8 @@ struct Options {
     bool tex_update = false;
     // --ffp
     uint32_t ffp_stages = 2, ffp_ps11 = 0, ffp_projected = 0;
+    // --rtsync
+    uint32_t sync_every = 50, sync_draw = 0;
     // repetition
     uint32_t runs = 1;
     std::string against;
@@ -455,6 +460,11 @@ private:
         const Post p = post_;
         post_ = Post::None;
         if (hr != kOk) { Error("lock in a frame returned hr=" + Hex(hr)); return; }
+        if (p == Post::CheckPixel) { // --rtsync: the lock sees the colour just cleared
+            const uint32_t px = U32(U32(out_ + 4u));
+            if (px != p0_) Error("--rtsync: LockRect read " + Hex(px) + ", the clear wrote " + Hex(p0_));
+            return;
+        }
         if (fill_.empty()) fill_.resize(size_t{1} << 22, 0x5Au);
         fill_[fill_next_++ % 64u] ^= 0xFFu; // the bytes change every time
         if (p == Post::FillBuffer) {
@@ -824,12 +834,37 @@ private:
         Push(Dev(kDrawPrimitive, kCatDraw, {5u, (i % kQuadsPerVb) * 4u, 2u}));
     }
 
+    // --rtsync: the fallback of 0x6a50c0 when the game keeps no EVENT query (sims2-mac re,
+    // sims2-decomp-full.c): a 16x16 render target (0x6a6890, CreateRenderTarget), then per call
+    // SetRenderTarget to it (0x6b5690), Clear(TARGET) with a colour that changes by 0x08080808,
+    // LockRect(NOSYSLOCK 0x800), read one byte, UnlockRect, render target back (0x6b3850).
+    void SetupRtSync() {
+        Do([this] { return Dev(kGetRenderTarget, kCatSetup, {0u, out_}); }, "GetRenderTarget");
+        Host([this] { sync_bb_ = U32(out_); });
+        setup_.push_back({[this] { return Dev(kCreateRenderTarget, kCatSetup, {16u, 16u, kFmtX8R8G8B8, 0u, 0u, 1u, out_, 0u}); },
+                          [this](uint32_t hr) { Expect(hr, "CreateRenderTarget"); sync_rt_ = U32(out_); }});
+    }
+    void QueueRtSync(uint32_t i) {
+        QueueDraw(i);
+        if (i % o_.sync_every != o_.sync_every - 1u) return;
+        sync_color_ += 0x08080808u;
+        Push(Dev(kSetRenderTarget, kCatState, {0u, sync_rt_}));
+        if (o_.sync_draw) Push(Dev(kDrawPrimitive, kCatDraw, {5u, 0u, 2u})); // the target was drawn: a real wait
+        else Push(Dev(kClear, kCatScene, {0u, 0u, 1u, sync_color_, 0u, 0u}));
+        Call lock = Com(sync_rt_, kSurfLockRect, kCatLock, {out_, 0u, 0x800u});
+        if (!o_.sync_draw) { lock.post = Post::CheckPixel; lock.p0 = sync_color_; }
+        Push(lock);
+        Push(Com(sync_rt_, kSurfUnlockRect, kCatUnlock, {}));
+        Push(Dev(kSetRenderTarget, kCatState, {0u, sync_bb_}));
+    }
+
     void BuildModeSetup() {
         switch (o_.mode) {
             case Mode::Pv: SetupPv(); break;
             case Mode::Lock: SetupLock(); break;
             case Mode::Tex: SetupTex(); break;
             case Mode::Ffp: SetupFfp(); break;
+            case Mode::RtSync: SetupRtSync(); break;
             case Mode::Default: break;
         }
     }
@@ -887,6 +922,7 @@ private:
                 case Mode::Lock: QueueLock(draw_); break;
                 case Mode::Tex: QueueTex(draw_); break;
                 case Mode::Ffp: QueueFfp(draw_); break;
+                case Mode::RtSync: QueueRtSync(draw_); break;
             }
             ++draw_;
         } else {
@@ -941,6 +977,7 @@ private:
     uint32_t pv_src_ = 0, pv_dst_ = 0, pv_in_decl_ = 0, pv_out_decl_ = 0, pv_vs_ = 0, pv_consts_ = 0, pv_out_stride_ = 0, pv_dst_bytes_ = 0;
     std::vector<uint32_t> lock_vbs_, tex_, tex_sys_;
     uint32_t tex_rect_ = 0;
+    uint32_t sync_rt_ = 0, sync_bb_ = 0, sync_color_ = 0;
     uint32_t ffp_vb_ = 0, ffp_mtx_ = 0, ffp_mat_ = 0, ffp_light_[2] = {}, ffp_c4_ = 0, ffp_vs_ = 0, ffp_ps_ = 0;
     std::vector<uint8_t> fill_;
     uint32_t fill_next_ = 0, p0_ = 0, p1_ = 0;
@@ -1001,7 +1038,7 @@ bool ParseU32(const char* s, uint32_t& out) {
 }
 
 void Usage(const char* argv0) {
-    std::printf("usage: %s [--pv | --lock | --tex | --ffp] [options]\n"
+    std::printf("usage: %s [--pv | --lock | --tex | --ffp | --rtsync] [options]\n"
                 "  --draws N    draws per frame (default 5000); in a mode, operations per frame\n"
                 "  --frames F   measured frames (default 3; modes 60)\n"
                 "  --warmup W   unmeasured frames first: shader / pipeline creation (default 1, modes 5; 0 allowed)\n"
@@ -1029,7 +1066,10 @@ void Usage(const char* argv0) {
                 "  --tex-update   SYSTEMMEM texture + UpdateTexture into a DEFAULT one\n"
                 "--ffp: lit fixed function, two lights, changing states (2000 draws per frame)\n"
                 "  --ffp-stages N 1..4 (2)   --ffp-ps11 0|1 half of the draws vs_2_0 + ps_1_1 (0)\n"
-                "  --ffp-projected 0|1 projected texture transform in stage 1 (0)\n",
+                "  --ffp-projected 0|1 projected texture transform in stage 1 (0)\n"
+                "--rtsync: default draws with the GPU flush of 0x6a50c0 (Clear of a 16x16 target, LockRect) (200 per frame)\n"
+                "  --sync-every N  one flush every N draws (50)\n"
+                "  --sync-draw     draw into the 16x16 target instead of clearing it (the lock has to wait)\n",
                 argv0);
 }
 
@@ -1162,6 +1202,7 @@ int main(int argc, char** argv) {
         else if (a == "--lock") ok = mode(Mode::Lock);
         else if (a == "--tex") ok = mode(Mode::Tex);
         else if (a == "--ffp") ok = mode(Mode::Ffp);
+        else if (a == "--rtsync") ok = mode(Mode::RtSync);
         else if (a == "--pv-verts") ok = value(o.pv_verts, false);
         else if (a == "--pv-vs") ok = value(o.pv_vs, false) && (o.pv_vs == 11 || o.pv_vs == 20 || o.pv_vs == 30);
         else if (a == "--pv-bones") ok = value(o.pv_bones, false) && o.pv_bones <= 80u;
@@ -1181,6 +1222,8 @@ int main(int argc, char** argv) {
         else if (a == "--ffp-stages") ok = value(o.ffp_stages, false) && o.ffp_stages <= 4u;
         else if (a == "--ffp-ps11") ok = value(o.ffp_ps11, true);
         else if (a == "--ffp-projected") ok = value(o.ffp_projected, true);
+        else if (a == "--sync-every") ok = value(o.sync_every, false);
+        else if (a == "--sync-draw") o.sync_draw = 1;
         else if (a == "-h" || a == "--help") { Usage(argv[0]); return 0; }
         else ok = false;
         if (!ok) { std::fprintf(stderr, "d3d9_bench: bad argument '%s'\n", a.c_str()); Usage(argv[0]); return 64; }
@@ -1195,7 +1238,7 @@ int main(int argc, char** argv) {
         return 64;
     }
     if (o.mode != Mode::Default) {
-        if (!draws_set) o.draws = o.mode == Mode::Lock ? 200u : o.mode == Mode::Ffp ? 2000u : 20u;
+        if (!draws_set) o.draws = o.mode == Mode::Lock || o.mode == Mode::RtSync ? 200u : o.mode == Mode::Ffp ? 2000u : 20u;
         if (!frames_set) o.frames = 60u;
         if (!warmup_set) o.warmup = 5u;
     }
