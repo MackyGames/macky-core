@@ -301,14 +301,18 @@ public:
     // single catch-up is at most kMaxCatchUpUs; a longer host hitch is forgiven (a frame clamp).
     // (2) Ahead: when every thread idles, the jump to the next event waits on the host until the
     // wall reaches it, so the guest never runs ahead of real time while it has nothing to do (and
-    // the host CPU sleeps instead of spinning the audio thread at 770x). A lead built by a host
-    // faster than 1000 steps/us is paid back at idle, at most kMaxLeadUs of it.
+    // the host CPU sleeps instead of spinning the audio thread at 770x). (3) Busy ahead: at the
+    // same points as (1), a lead built by a host faster than 1000 steps/us (native code) is taken
+    // back, past kMaxBusyLeadUs (1 ms): a faster host is a faster CPU, not a faster clock. Without
+    // it the guest ran at 1.3-1.9x while loading and the never-waiting audio pump dropped the lead
+    // (docs/sintomas.md, "La música chasquea"). What is left at idle is paid back, at most kMaxLeadUs.
     enum class ClockPolicy { kDeterministic, kWallSync };
     void SetClockPolicy(ClockPolicy policy) { clock_policy_ = policy; }
     ClockPolicy GetClockPolicy() const { return clock_policy_; }
     struct ClockSyncStats {
         uint64_t catchups = 0, catchup_us = 0;       // rule (1): count and virtual time added
         uint64_t forgiven_us = 0;                    // hitches / leads beyond the caps
+        uint64_t held_us = 0;                        // rule (3): busy lead taken back (host faster than the guest CPU)
         uint64_t idle_waits = 0, idle_wait_us = 0;   // rule (2): host sleeps and their length
     };
     const ClockSyncStats& GetClockSyncStats() const { return clock_sync_stats_; }
@@ -844,7 +848,8 @@ private:
     ClockSyncStats clock_sync_stats_;
     static int64_t HostMicros(); // monotonic, mach_absolute_time
     int64_t WallVirtualMicros() const { return HostMicros() - wall_anchor_us_; }
-    void CatchUpToWall();                                             // kWallSync rule (1)
+    void SyncToWall();                                                // kWallSync rules (1) and (3)
+    void HoldLeadToWall(int64_t wall);                                // kWallSync rule (3)
     uint64_t PaceIdleToWall(uint64_t now, uint64_t target, bool all_asleep); // rule (2)
     uint32_t watch_write_va_ = 0; // MACKY_WATCH_WRITE: report writes that touch this guest address
     uint32_t watch_write_hits_ = 0;

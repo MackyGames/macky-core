@@ -693,17 +693,19 @@ void TestSleepOnlyBlocksCaller(macky::X86HybridExecutor::ClockPolicy policy) {
 /**
  * A full DirectSound FIFO must not freeze the other guest threads (wall sync, live device). An
  * "audio" thread writes to a looping buffer in a tight Lock/Unlock loop (each call pumps the mixer)
- * while the main thread counts 20000 iterations, each one 1 ms of virtual time ahead (a test import:
- * the guest clock running ahead of the device, so the FIFO stays at its high-water mark). Guest
- * threads are fibers on one host thread: the old pump slept the host (AdvanceClock's wait, up to
- * 50 ms per pump) and the counter crawled at the device's pace, ~1 s or more for this loop; Sims 2
- * spent 65-85 % of the host there opening the family panel (2026-12-06). Now the import never waits
- * and the loop takes milliseconds. MACKY_DUMP_AUDIO gives the headless mixer a fake device that
- * drains on the wall clock (no speakers in a test).
+ * while the main thread counts 20000 iterations, each with a host call (Work, a no-op import).
+ * The device is stopped (DirectSoundPauseDumpDevice: output paused, device lost), so the FIFO stays
+ * at its high-water mark. It used to be the guest clock running ahead of the device that kept it
+ * full; wall sync now holds a busy lead back (TestFastHostDoesNotRunClockAhead), so a stalled device
+ * is what is left. Guest threads are fibers on one host thread: the old pump slept the host
+ * (AdvanceClock's wait, up to 250 ms per pump against a stopped device) and the counter crawled;
+ * Sims 2 spent 65-85 % of the host there opening the family panel (2026-12-06). Now the import never
+ * waits and the loop takes milliseconds. MACKY_DUMP_AUDIO gives the headless mixer a fake device
+ * (no speakers in a test).
  */
 void TestFullAudioFifoDoesNotFreezeOtherThreads() {
     using P = macky::X86HybridExecutor::ClockPolicy;
-    // IAT: 0x403060 CreateThread, 64 DirectSoundCreate, 68 Sleep, 6C Lead, 70 Mark
+    // IAT: 0x403060 CreateThread, 64 DirectSoundCreate, 68 Sleep, 6C Work, 70 Mark
     // Data: 0x402000 IDirectSound*, 04 IDirectSoundBuffer*, 10 main counter, 14 audio counter,
     // 18 audio ready, 20 DSBUFFERDESC, 60 WAVEFORMATEX, 90..9C Lock outputs (p1, b1, p2, b2).
     std::vector<uint8_t> code = {
@@ -717,10 +719,10 @@ void TestFullAudioFifoDoesNotFreezeOtherThreads() {
         0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
         0xEB, 0xED,                               // jmp wait
         0x68, 0x64, 0x00, 0x00, 0x00,             // go: push 100
-        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the device primes and fills)
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the FIFO fills: the device is stopped)
         0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]
         0xBF, 0x20, 0x4E, 0x00, 0x00,             // mov edi, 20000
-        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // loop: call [Lead]  (+1 ms virtual)
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // loop: call [Work]
         0xFF, 0x05, 0x10, 0x20, 0x40, 0x00,       // inc dword [main counter]
         0x4F,                                     // dec edi
         0x75, 0xF1,                               // jnz loop
@@ -772,8 +774,7 @@ void TestFullAudioFifoDoesNotFreezeOtherThreads() {
     std::vector<std::chrono::steady_clock::time_point> marks;
     std::vector<uint32_t> audio_at_mark;
     auto setup = [&marks, &audio_at_mark](macky::X86HybridExecutor& e) {
-        e.RegisterImportHandler("Lead", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
-            ex.AdvanceVirtualClock(1000);
+        e.RegisterImportHandler("Work", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor&) -> bool {
             cpu.regs[0] = 0;
             return true;
         });
@@ -791,8 +792,10 @@ void TestFullAudioFifoDoesNotFreezeOtherThreads() {
         assert(e.WriteGuestBytes(0x00402060u, wfx, sizeof(wfx)));
     };
     const uint64_t wait_us0 = macky::DirectSoundHostWaitMicros();
-    const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Lead", "Mark"}, P::kWallSync,
+    macky::DirectSoundPauseDumpDevice(true);
+    const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Work", "Mark"}, P::kWallSync,
                                 50000000, setup);
+    macky::DirectSoundPauseDumpDevice(false);
     unsetenv("MACKY_DUMP_AUDIO");
     unsetenv("MACKY_NO_AUDIO");
     for (const auto& entry : fs::directory_iterator(wav.parent_path())) {
@@ -804,13 +807,165 @@ void TestFullAudioFifoDoesNotFreezeOtherThreads() {
     assert(audio_at_mark[1] > audio_at_mark[0]); // the audio thread kept pumping into the full FIFO meanwhile
     const double loop_ms = std::chrono::duration<double, std::milli>(marks[1] - marks[0]).count();
     // Main assertion: the import never waited on the host (the mixer's own backpressure counter).
-    // The device-paced loop of the old wait slept >= 1 s in total.
+    // The old wait slept up to 250 ms per pump against the stopped device, seconds in total.
     assert(macky::DirectSoundHostWaitMicros() == wait_us0);
     if (loop_ms >= 2000.0) std::cerr << "[test_x86_hybrid] loop_ms=" << loop_ms << "\n";
     assert(loop_ms < 2000.0); // loose wall backstop
     std::cout << "[test_x86_hybrid] full DirectSound FIFO does not freeze the other threads (wall): 20000 iterations, "
-              << "20 s virtual ahead of the device, in " << loop_ms << " ms wall, "
+              << "device stopped, in " << loop_ms << " ms wall, "
               << audio_at_mark[1] - audio_at_mark[0] << " audio Lock/Unlock meanwhile) OK.\n";
+}
+
+/**
+ * A host faster than the virtual CPU (native ARM64 code at 1.0-1.7G steps/s, over the 1000 steps/us
+ * the clock counts) must not make guest time run faster than real time under wall sync: a faster
+ * host is a faster CPU, as on a real PC. A test import stands in for one million instructions the
+ * host ran in ~0 us (AdvanceVirtualClock(1000), the same sum steps / 1000 + offset). 2000 of them in
+ * a busy loop: deterministic, GetTickCount reads 2 s; wall sync, it reads the few ms that really
+ * passed. Before, nothing held a busy lead back (only an idle one): Sims 2's [perf] showed
+ * virt/wall 1.27-1.92 at 1.0-1.7G steps/s while loading or moving the camera (2026-12-07), so the
+ * game ran fast and the audio pump dropped the difference.
+ */
+void TestFastHostDoesNotRunClockAhead(macky::X86HybridExecutor::ClockPolicy policy) {
+    // IAT: 0x403060 GetTickCount, 0x403064 Burst (test-only import)
+    const std::vector<uint8_t> code = {
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x8B, 0xF0,                               // mov esi, eax
+        0xBF, 0xD0, 0x07, 0x00, 0x00,             // mov edi, 2000
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,       // loop: call [Burst]  (+1 ms of instructions)
+        0x4F,                                     // dec edi
+        0x75, 0xF7,                               // jnz loop
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x2B, 0xC6,                               // sub eax, esi
+        0xC3,                                     // ret
+    };
+    auto burst = [](macky::X86HybridExecutor& e) {
+        e.RegisterImportHandler("Burst", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            ex.AdvanceVirtualClock(1000);
+            cpu.regs[0] = 0;
+            return true;
+        });
+    };
+    const TimedRun r = RunTimed(code, {"GetTickCount", "Burst"}, policy, 1000000, burst);
+    assert(r.res.halted_cleanly);
+    if (policy == macky::X86HybridExecutor::ClockPolicy::kDeterministic) {
+        assert(r.res.exit_eax >= 2000u && r.res.exit_eax <= 2001u);
+    } else {
+        if (r.res.exit_eax > r.wall_ms + 5.0)
+            std::cerr << "[test_x86_hybrid] fast host: " << r.res.exit_eax << " ms virtual in " << r.wall_ms << " ms wall\n";
+        assert(r.res.exit_eax <= r.wall_ms + 5.0); // never ahead of the wall (1 ms lead + rounding)
+        assert(r.sync.held_us >= 1500000u);         // the 2 s of bursts were held back, not paid at idle
+    }
+    std::cout << "[test_x86_hybrid] host faster than the virtual CPU (" << PolicyName(policy) << "): 2000 ms of "
+              << "instructions read " << r.res.exit_eax << " ms in " << r.wall_ms << " ms wall OK.\n";
+}
+
+/**
+ * The live symptom of the lead above (Sims 2, 2026-12-07): music crackling and cut at every load and
+ * "damaged" while moving the camera fast. An audio thread pumps a looping DirectSound buffer every
+ * 10 ms (GetCurrentPosition + Sleep(10), EA's mixer tick) while the main thread runs bursts of
+ * native-speed work (0.5 ms of instructions in ~0 us each) until GetTickCount says 600 ms passed.
+ * The wall-synced pump never waits, so every virtual ms beyond the device's real ms was dropped
+ * (with fades): ~500 ms of the 600. Holding the clock on the wall makes the producer follow the
+ * device: nothing dropped beyond startup slack. MACKY_DUMP_AUDIO gives the headless mixer a fake
+ * device that drains on the wall clock.
+ */
+void TestFastHostDoesNotDropAudio() {
+    using P = macky::X86HybridExecutor::ClockPolicy;
+    // IAT: 0x403060 CreateThread, 64 DirectSoundCreate, 68 Sleep, 6C Burst, 70 Mark, 74 GetTickCount
+    // Data: 0x402000 IDirectSound*, 04 IDirectSoundBuffer*, 18 audio ready, 20 DSBUFFERDESC,
+    // 60 WAVEFORMATEX, 90/98 GetCurrentPosition outputs.
+    std::vector<uint8_t> code = {
+        0x6A, 0x00, 0x6A, 0x00, 0x6A, 0x00,       // push 0, 0, 0
+        0x68, 0x00, 0x11, 0x40, 0x00,             // push 0x401100 (audio thread)
+        0x6A, 0x00, 0x6A, 0x00,                   // push 0, 0
+        0xFF, 0x15, 0x60, 0x30, 0x40, 0x00,       // call [CreateThread]
+        0x83, 0x3D, 0x18, 0x20, 0x40, 0x00, 0x00, // wait: cmp dword [ready], 0
+        0x75, 0x0A,                               // jnz go
+        0x6A, 0x01,                               // push 1
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
+        0xEB, 0xED,                               // jmp wait
+        0x68, 0x64, 0x00, 0x00, 0x00,             // go: push 100
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]   (the device primes)
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]
+        0xFF, 0x15, 0x74, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x8B, 0xF0,                               // mov esi, eax
+        0xFF, 0x15, 0x6C, 0x30, 0x40, 0x00,       // loop: call [Burst]  (+0.5 ms of instructions)
+        0xFF, 0x15, 0x74, 0x30, 0x40, 0x00,       // call [GetTickCount]
+        0x2B, 0xC6,                               // sub eax, esi
+        0x3D, 0x58, 0x02, 0x00, 0x00,             // cmp eax, 600
+        0x72, 0xEB,                               // jb loop
+        0xFF, 0x15, 0x70, 0x30, 0x40, 0x00,       // call [Mark]   (keeps eax)
+        0xC3,                                     // ret  (virtual ms of the loop)
+    };
+    code.resize(0x100, 0xCC);
+    std::vector<uint8_t> audio = {                // 0x401100
+        0x6A, 0x00, 0x68, 0x00, 0x20, 0x40, 0x00, 0x6A, 0x00, // DirectSoundCreate(NULL, &ds, NULL)
+        0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,
+        0x6A, 0x00, 0x68, 0x04, 0x20, 0x40, 0x00, // push NULL, &dsb
+        0x68, 0x20, 0x20, 0x40, 0x00,             // push &desc
+        0xA1, 0x00, 0x20, 0x40, 0x00, 0x50,       // push ds
+        0x8B, 0x08, 0xFF, 0x51, 0x0C,             // call [vtbl + 0x0C] CreateSoundBuffer
+        0x6A, 0x01, 0x6A, 0x00, 0x6A, 0x00,       // push DSBPLAY_LOOPING, 0, 0
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x30,             // call [vtbl + 0x30] Play
+        0xC7, 0x05, 0x18, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [ready], 1
+    };
+    const size_t aloop = audio.size();
+    const std::vector<uint8_t> body = {
+        0x68, 0x98, 0x20, 0x40, 0x00,             // push &write
+        0x68, 0x90, 0x20, 0x40, 0x00,             // push &play
+        0xA1, 0x04, 0x20, 0x40, 0x00, 0x50,       // push dsb
+        0x8B, 0x08, 0xFF, 0x51, 0x10,             // call [vtbl + 0x10] GetCurrentPosition (pumps)
+        0x6A, 0x0A,                               // push 10
+        0xFF, 0x15, 0x68, 0x30, 0x40, 0x00,       // call [Sleep]
+    };
+    audio.insert(audio.end(), body.begin(), body.end());
+    audio.push_back(0xE9);                        // jmp aloop
+    PushU32(audio, static_cast<uint32_t>(static_cast<int32_t>(aloop) - static_cast<int32_t>(audio.size() + 4)));
+    code.insert(code.end(), audio.begin(), audio.end());
+    assert(code.size() <= 0x200);
+
+    const fs::path wav = fs::temp_directory_path() / ("macky_x86_audio_lead_" + std::to_string(::getpid()) + ".wav");
+    setenv("MACKY_NO_AUDIO", "1", 1);
+    setenv("MACKY_DUMP_AUDIO", wav.c_str(), 1);
+    std::vector<std::chrono::steady_clock::time_point> marks;
+    std::vector<uint64_t> dropped_at_mark;
+    auto setup = [&marks, &dropped_at_mark](macky::X86HybridExecutor& e) {
+        e.RegisterImportHandler("Burst", [](macky::HybridCpuState& cpu, macky::X86HybridExecutor& ex) -> bool {
+            ex.AdvanceVirtualClock(500);
+            cpu.regs[0] = 0;
+            return true;
+        });
+        e.RegisterImportHandler("Mark", [&marks, &dropped_at_mark](macky::HybridCpuState&, macky::X86HybridExecutor&) -> bool {
+            marks.push_back(std::chrono::steady_clock::now());
+            dropped_at_mark.push_back(macky::DirectSoundDroppedFrames());
+            return true; // eax untouched
+        });
+        const uint32_t desc[5] = {20u, 0xE0u /* CTRLVOLUME|PAN|FREQUENCY */, 8192u, 0u, 0x00402060u};
+        assert(e.WriteGuestBytes(0x00402020u, desc, sizeof(desc)));
+        const uint8_t wfx[18] = {1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 0x01, 0, 2, 0, 16, 0, 0, 0}; // PCM mono 44.1k 16-bit
+        assert(e.WriteGuestBytes(0x00402060u, wfx, sizeof(wfx)));
+    };
+    const TimedRun r = RunTimed(code, {"CreateThread", "DirectSoundCreate", "Sleep", "Burst", "Mark", "GetTickCount"},
+                                P::kWallSync, 500000000, setup);
+    unsetenv("MACKY_DUMP_AUDIO");
+    unsetenv("MACKY_NO_AUDIO");
+    for (const auto& entry : fs::directory_iterator(wav.parent_path())) {
+        if (entry.path().filename().string().rfind(wav.stem().string(), 0) == 0) fs::remove(entry.path());
+    }
+    if (!r.res.halted_cleanly) std::cerr << "[test_x86_hybrid] fast-host audio run error: " << r.res.error << "\n";
+    assert(r.res.halted_cleanly && r.res.exit_eax >= 600u);
+    assert(marks.size() == 2 && dropped_at_mark.size() == 2);
+    const double loop_ms = std::chrono::duration<double, std::milli>(marks[1] - marks[0]).count();
+    const double dropped_ms = static_cast<double>(dropped_at_mark[1] - dropped_at_mark[0]) * 1000.0 / 44100.0;
+    if (dropped_ms >= 100.0 || loop_ms < 550.0)
+        std::cerr << "[test_x86_hybrid] fast host: " << dropped_ms << " ms of audio dropped, loop " << loop_ms
+                  << " ms wall for " << r.res.exit_eax << " ms virtual\n";
+    assert(loop_ms >= 550.0);    // 600 ms of guest time took 600 ms of real time (was a few ms)
+    assert(dropped_ms < 100.0);  // was ~500 ms; what is left is a host hitch's slack (50 ms pending cap)
+    std::cout << "[test_x86_hybrid] host faster than the virtual CPU keeps the audio whole (wall): " << r.res.exit_eax
+              << " ms virtual in " << loop_ms << " ms wall, " << dropped_ms << " ms of audio dropped OK.\n";
 }
 
 /**
@@ -2483,7 +2638,9 @@ int main() {
         TestQueueUserApcWakesAlertableSleep(p);
         TestSleepOnlyBlocksCaller(p);
         TestSystemTimeAdvancesWithVirtualClock(p); // Sims 2 "Creating Pets" ID generator (0x407c7d)
+        TestFastHostDoesNotRunClockAhead(p);
     }
+    TestFastHostDoesNotDropAudio();
     TestBusyWaitOnQpcFollowsWall();
     TestTimedWaitsPacedByWall();
     TestFullAudioFifoDoesNotFreezeOtherThreads();

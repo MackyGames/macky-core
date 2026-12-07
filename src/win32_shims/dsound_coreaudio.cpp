@@ -173,6 +173,8 @@ class CoreAudioMixer;
 
 std::atomic<uint64_t> g_host_wait_us{0}; // see DirectSoundHostWaitMicros()
 std::atomic<uint64_t> g_dropped_frames{0}; // see DirectSoundDroppedFrames()
+std::atomic<uint64_t> g_underruns{0}; // see DirectSoundUnderruns()
+std::atomic<bool> g_dump_device_paused{false}; // see DirectSoundPauseDumpDevice()
 
 class DirectSoundBufferImpl final : public IDirectSoundBuffer, public IDirectSound3DBuffer, public IDirectSound3DListener {
 public:
@@ -845,6 +847,7 @@ private:
                 // finish it next callback. Stopping at the buffer edge would strand up to 10 ms in
                 // the FIFO, to be played glued to the front of the next sound.
                 st_underruns_.fetch_add(1, std::memory_order_relaxed);
+                g_underruns.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t last = static_cast<uint32_t>(avail) - 1;
                 for (uint32_t k = last + 1 > kFadeFrames ? last + 1 - kFadeFrames : 0; k < got; ++k) {
                     ScaleFrame(&out[k * ch], static_cast<float>(last - k) / kFadeFrames);
@@ -852,6 +855,7 @@ private:
                 device_tail_ = static_cast<uint32_t>(avail) - frames;
             } else if (starving) {
                 st_underruns_.fetch_add(1, std::memory_order_relaxed);
+                g_underruns.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t span = std::min(got, kFadeFrames);
                 for (uint32_t j = 0; j < span; ++j) {
                     ScaleFrame(&out[(got - 1 - j) * ch], static_cast<float>(j) / span);
@@ -900,7 +904,9 @@ private:
             while (!dump_stop_.load()) {
                 next += period;
                 std::this_thread::sleep_until(next);
-                if (External()) DrainForDevice(buf.data(), kQueueFrames);
+                if (External() && !g_dump_device_paused.load(std::memory_order_relaxed)) {
+                    DrainForDevice(buf.data(), kQueueFrames);
+                }
             }
         });
     }
@@ -1168,6 +1174,10 @@ private:
 uint64_t DirectSoundDroppedFrames() { return g_dropped_frames.load(std::memory_order_relaxed); }
 
 uint64_t DirectSoundHostWaitMicros() { return g_host_wait_us.load(std::memory_order_relaxed); }
+
+uint64_t DirectSoundUnderruns() { return g_underruns.load(std::memory_order_relaxed); }
+
+void DirectSoundPauseDumpDevice(bool paused) { g_dump_device_paused.store(paused, std::memory_order_relaxed); }
 
 HRESULT DirectSoundCreate(const void* /*guid_device*/, IDirectSound** pp_ds, void* /*unk_outer*/) {
     if (!pp_ds) {

@@ -12,6 +12,7 @@
 #include "x86_shims_time.hpp"
 #include "x86_shims_locale.hpp"
 #include "macky/dev_console.hpp"
+#include "macky/dsound.hpp"
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
 #include <algorithm>
@@ -1279,6 +1280,9 @@ uint64_t X86HybridExecutor::PeekVirtualMicros() const {
 }
 
 void X86HybridExecutor::SleepCurrentThread(uint64_t micros) {
+    // A busy lead (rule 3) is not part of the sleep: drop it before fixing the wake time, or the
+    // sleeper would wait the lead out on top of what it asked.
+    if (clock_policy_ == ClockPolicy::kWallSync) HoldLeadToWall(WallVirtualMicros());
     if (current_thread_idx_ < threads_.size() && micros > 0) {
         const uint64_t now = PeekVirtualMicros();
         threads_[current_thread_idx_].wake_us = (micros >= UINT64_MAX - now) ? UINT64_MAX : now + micros;
@@ -1287,18 +1291,22 @@ void X86HybridExecutor::SleepCurrentThread(uint64_t micros) {
     // A wait: the time the host spent beyond the virtual clock passes now. The wake time was
     // fixed first (the caller computed `micros` from the clock before the catch-up), so a sleep
     // that real time already covered ends at once, as a late Sleep on Windows does.
-    if (clock_policy_ == ClockPolicy::kWallSync) CatchUpToWall();
+    if (clock_policy_ == ClockPolicy::kWallSync) SyncToWall();
     RequestYield();
 }
 
 // ClockPolicy::kWallSync (see the header). Caps: one catch-up adds at most kMaxCatchUpUs (a host
 // hitch longer than that, e.g. a debugger stop or a cold compile inside an import, is forgiven
 // instead of handing the guest one giant frame); a lead over the wall above kMaxLeadUs is
-// forgiven at idle instead of freezing the guest to pay it back. kIdleChunkUs bounds one host
-// sleep while some thread is blocked (its wait may be satisfied by host input meanwhile).
+// forgiven at idle instead of freezing the guest to pay it back. kMaxBusyLeadUs is how far busy
+// work may carry the clock past the wall before rule (3) takes it back: far below the audio pump's
+// 10 ms tick and 50 ms pending cap, and enough that a fast loop reads its steps between syncs.
+// kIdleChunkUs bounds one host sleep while some thread is blocked (its wait may be satisfied by
+// host input meanwhile).
 namespace {
 constexpr uint64_t kMaxCatchUpUs = 250000;
 constexpr uint64_t kMaxLeadUs = 250000;
+constexpr uint64_t kMaxBusyLeadUs = 1000;
 constexpr uint64_t kIdleChunkUs = 2000;
 constexpr uint64_t kIdleSleepSliceUs = 10000; // all asleep: wake this often to honor RequestStop
 } // namespace
@@ -1313,8 +1321,28 @@ int64_t X86HybridExecutor::HostMicros() {
     return static_cast<int64_t>(static_cast<unsigned __int128>(ticks) * tb.numer / (static_cast<uint64_t>(tb.denom) * 1000u));
 }
 
-void X86HybridExecutor::CatchUpToWall() {
+// Rule (3): the clock is steps / 1000 + offset, so a host that runs more than 1000 guest
+// instructions per real microsecond (native ARM64 code: 1.0-1.7G steps/s in Sims 2 while loading
+// or moving the camera) carried guest time ahead of real time while busy, and nothing took it back
+// until every thread idled. Sims 2 measured virt/wall 1.27-1.92 for 5 s windows (2026-12-07): the
+// game ran fast, and the audio pump, which never waits under this policy, dropped every ms of the
+// lead as cuts with fades (music crackling at every load, "damaged" while moving the camera).
+// A faster host is a faster CPU, not a faster clock: the offset gives the lead back. It may go
+// "negative" (steps / 1000 alone past the wall): unsigned arithmetic is modular and the sum stays
+// >= last_clock_us_ >= 0, so the clock never moves backwards.
+void X86HybridExecutor::HoldLeadToWall(int64_t wall) {
+    const int64_t limit = wall + static_cast<int64_t>(kMaxBusyLeadUs);
+    const uint64_t raw = current_step_ / kStepsPerMicro + clock_offset_us_;
+    if (limit >= 0 && raw <= static_cast<uint64_t>(limit)) return;
+    const uint64_t target = std::max<uint64_t>(limit > 0 ? static_cast<uint64_t>(limit) : 0u, last_clock_us_);
+    if (raw <= target) return;
+    clock_offset_us_ -= raw - target;
+    clock_sync_stats_.held_us += raw - target;
+}
+
+void X86HybridExecutor::SyncToWall() {
     const int64_t wall = WallVirtualMicros();
+    HoldLeadToWall(wall);
     const uint64_t now = PeekVirtualMicros();
     if (wall <= static_cast<int64_t>(now)) return;
     uint64_t lag = static_cast<uint64_t>(wall) - now;
@@ -1357,7 +1385,7 @@ uint64_t X86HybridExecutor::PaceIdleToWall(uint64_t now, uint64_t target, bool a
 
 uint64_t X86HybridExecutor::VirtualMicros() {
     const bool wall = clock_policy_ == ClockPolicy::kWallSync;
-    if (wall) CatchUpToWall();
+    if (wall) SyncToWall();
     uint64_t us = current_step_ / kStepsPerMicro + clock_offset_us_;
     if (us <= last_clock_us_) {
         // Strictly increasing (callers divide by deltas), so a query in the same microsecond
@@ -1368,7 +1396,7 @@ uint64_t X86HybridExecutor::VirtualMicros() {
         if (wall) {
             while (HostMicros() <= last_query_host_us_) {
             }
-            CatchUpToWall();
+            SyncToWall();
             us = current_step_ / kStepsPerMicro + clock_offset_us_;
         }
         if (us <= last_clock_us_) us = last_clock_us_ + 1;
@@ -1942,6 +1970,7 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
         uint64_t step = 0, frames = 0, virt_us = 0;
         LiftedStats ls;
         ClockSyncStats cs;
+        uint64_t audio_dropped = 0, audio_underruns = 0;
     };
     static Mark last;
     static uint32_t tick = 0;
@@ -1950,8 +1979,10 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     auto* fm = devconsole::detail::g_frame_metrics.load(std::memory_order_relaxed);
     const uint64_t frames = fm ? fm->frames.load(std::memory_order_relaxed) : 0;
     const uint64_t virt = PeekVirtualMicros();
+    // Audio as heard: frames the mixer skipped and device underruns (cuts), all DirectSound devices.
+    const uint64_t audio_dropped = DirectSoundDroppedFrames(), audio_underruns = DirectSoundUnderruns();
     if (last.step == 0) {
-        last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_};
+        last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_, audio_dropped, audio_underruns};
         return;
     }
     const double dt = std::chrono::duration<double>(now - last.t).count();
@@ -1960,7 +1991,8 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
     const double interp = static_cast<double>(lifted_stats_.interp_steps - last.ls.interp_steps);
     std::fprintf(stderr,
                  "[perf] step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM present/s=%.1f virt/wall=%.3f interp=%.1f%% "
-                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk host_throws/s=%.0f clock=%s catchup=%.0fms/s idle_wait=%.0fms/s\n",
+                 "native_calls/s=%.0fk imports/s=%.0fk handoffs/s=%.0fk host_throws/s=%.0f clock=%s catchup=%.0fms/s idle_wait=%.0fms/s "
+                 "held=%.0fms/s audio_drop=%.0fms/s underruns/s=%.1f\n",
                  static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
                  static_cast<double>(frames - last.frames) / dt, static_cast<double>(virt - last.virt_us) / 1e6 / dt,
                  steps > 0 ? 100.0 * interp / steps : 0.0,
@@ -1970,8 +2002,11 @@ void X86HybridExecutor::MaybeReportPerf(uint64_t step) {
                  static_cast<double>(HostThrows(lifted_stats_) - HostThrows(last.ls)) / dt,
                  clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
                  static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
-                 static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt);
-    last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_};
+                 static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.held_us - last.cs.held_us) / 1e3 / dt,
+                 static_cast<double>(audio_dropped - last.audio_dropped) * 1000.0 / 44100.0 / dt,
+                 static_cast<double>(audio_underruns - last.audio_underruns) / dt);
+    last = Mark{now, step, frames, virt, lifted_stats_, clock_sync_stats_, audio_dropped, audio_underruns};
 }
 
 // Developer console (MACKY_DEV_CONSOLE=1): host C++ exceptions through lifted frames, by kind,
@@ -2004,7 +2039,7 @@ void X86HybridExecutor::ScheduleNext(HybridCpuState& cpu, uint64_t& step) {
     // kWallSync rule (1) at every switch too (each 4096 steps or yield): a sleeper (the vsync
     // wait, the audio mixer's 10 ms tick) wakes on real time even while another thread keeps the
     // virtual CPU busy and the host runs it below 1000 steps/us (Sims 2's logo: 430-760M/s).
-    if (clock_policy_ == ClockPolicy::kWallSync) CatchUpToWall();
+    if (clock_policy_ == ClockPolicy::kWallSync) SyncToWall();
     const size_t n = threads_.size();
     auto live = [&](size_t i) { return !threads_[i].finished && !threads_[i].suspended; };
     uint64_t now = PeekVirtualMicros();

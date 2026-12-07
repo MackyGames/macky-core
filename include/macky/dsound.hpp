@@ -194,4 +194,13 @@ uint64_t DirectSoundHostWaitMicros();
 // (the [audio-dump] dropped_* figures reset themselves). The same quantity audio.dropped.ms shows.
 uint64_t DirectSoundDroppedFrames();
 
+// Times a live device (or the MACKY_DUMP_AUDIO fake one) ran out of FIFO and faded to silence,
+// summed over every DirectSound instance since the process started. Each one is an audible cut:
+// the producer (the guest's mixer thread) did not pump for longer than the FIFO holds (~50-80 ms).
+uint64_t DirectSoundUnderruns();
+
+// Tests only: stops (true) or resumes the MACKY_DUMP_AUDIO fake device, a device that stops
+// draining (output paused, device lost). Never touches a real AudioQueue.
+void DirectSoundPauseDumpDevice(bool paused);
+
 } // namespace macky
