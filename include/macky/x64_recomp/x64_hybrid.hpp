@@ -64,6 +64,10 @@ enum class X64StopReason {
 };
 const char* X64StopReasonName(X64StopReason reason);
 
+// The host's cache line in bytes (sysctl hw.cachelinesize: 128 on Apple Silicon; 64 if unknown). CPUID leaf 1
+// reports it as the CLFLUSH line size, so it matches what GetLogicalProcessorInformation says.
+uint32_t X64HostCacheLineSize();
+
 struct X64ImportCall {
     std::string dll;
     std::string function;    // "#<ordinal>" for imports by ordinal

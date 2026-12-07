@@ -10,6 +10,7 @@
 #include <ctime>
 #include <iterator>
 
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace macky {
@@ -159,6 +160,16 @@ const uint8_t* X64GuestMemory::Translate(uint64_t va, size_t size) const {
 std::string X64GuestMemory::SegmentName(uint64_t va) const {
     const Segment* s = Find(va, 1);
     return s ? s->name : std::string();
+}
+
+uint32_t X64HostCacheLineSize() {
+    static const uint32_t line = [] {
+        int64_t v = 0;
+        size_t len = sizeof(v);
+        if (sysctlbyname("hw.cachelinesize", &v, &len, nullptr, 0) != 0 || v < 16 || v > 2040 || v % 8 != 0) return 64u;
+        return static_cast<uint32_t>(v);
+    }();
+    return line;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -718,7 +729,10 @@ void X64HybridExecutor::Interp::Cpuid() {
             break;
         case 1:
             a = 0x000306C3; // family 6
-            b = 0x00010800;
+            // EBX: bits 23:16 = 1 logical processor per package (HTT, EDX bit 28, stays off: no SMT on Apple
+            // Silicon); bits 15:8 = CLFLUSH line size in 8-byte units, the host's real cache line (128 bytes
+            // on M-series, hw.cachelinesize), the same size GetLogicalProcessorInformation reports.
+            b = 0x00010000u | (X64HostCacheLineSize() / 8) << 8;
             c = (1u << 0) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 23) | (1u << 27) |
                 (1u << 28); // SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT OSXSAVE AVX
             d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26); // FPU TSC CX8 CMOV MMX FXSR SSE SSE2

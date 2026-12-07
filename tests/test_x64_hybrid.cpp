@@ -29,6 +29,7 @@
 #include <ctime>
 
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 using macky::X64CpuState;
@@ -463,6 +464,37 @@ void TestSimd() {
     assert(bits == 0xFFC00000u);                      // x86 default NaN, not ARM's 0x7FC00000
     assert((cpu.gpr[X64CpuState::RAX] & 0xFFFFFFFF) == 0x80000000u);
     std::cout << "[x64_hybrid] SSE/AVX engine (VEX.256, VLMAX, NaN, indefinite) OK" << std::endl;
+}
+
+// CPUID leaf 1: CLFLUSH line size (EBX bits 15:8, 8-byte units) is the host's real cache line (128 bytes on Apple
+// Silicon), one logical processor per package and HTT (EDX bit 28) off: no SMT. The extended leaves stop at
+// 0x80000001 (no 0x80000006 L2 descriptor to keep in step).
+void TestCpuidTopology() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xB8, 0x01, 0x00, 0x00, 0x00}); // mov eax, 1
+    c.Emit({0x31, 0xC9});                   // xor ecx, ecx
+    c.Emit({0x0F, 0xA2});                   // cpuid
+    c.Emit({0xC3});
+    Setup(ex, c);
+    X64RunResult r = ex.Run(kCode, 100);
+    assert(r.reason == X64StopReason::Returned);
+    const uint32_t ebx = static_cast<uint32_t>(r.final_cpu.gpr[X64CpuState::RBX]);
+    const uint32_t edx = static_cast<uint32_t>(r.final_cpu.gpr[X64CpuState::RDX]);
+    assert(((ebx >> 8) & 0xFF) * 8 == macky::X64HostCacheLineSize());
+    assert(((ebx >> 16) & 0xFF) == 1);
+    assert((edx & (1u << 28)) == 0); // HTT
+    int64_t host_line = 0;
+    size_t len = sizeof(host_line);
+    if (sysctlbyname("hw.cachelinesize", &host_line, &len, nullptr, 0) == 0) assert(macky::X64HostCacheLineSize() == host_line);
+    Code e;
+    e.Emit({0xB8, 0x00, 0x00, 0x00, 0x80}); // mov eax, 0x80000000
+    e.Emit({0x0F, 0xA2});                   // cpuid
+    e.Emit({0xC3});
+    Setup(ex, e);
+    r = ex.Run(kCode, 100);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0x80000001u);
+    std::cout << "[x64_hybrid] CPUID: CLFLUSH line " << macky::X64HostCacheLineSize() << " bytes (host), no HTT OK" << std::endl;
 }
 
 // SSE4.1 variable blends without VEX (66 0F 38 10/14/15): the mask is implicit in XMM0 and only the top bit of each
@@ -3932,6 +3964,7 @@ int main(int argc, char** argv) {
     TestHeapAndVirtualMemory();
     TestSimd();
     TestSse41VariableBlend();
+    TestCpuidTopology();
     TestDirectSyscalls();
     TestPrintfFormatter();
     TestPrintfFamily();
