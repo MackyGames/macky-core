@@ -2726,6 +2726,9 @@ const std::vector<std::string>& X64HybridExecutor::NtSyscallNames() {
         // NtCreateSemaphore / NtWaitFor* (x64_shims_crt.cpp, RegisterNtSync).
         "NtDelayExecution", "NtOpenEvent", "NtClearEvent", "NtPulseEvent", "NtQueryEvent", "NtOpenSemaphore",
         "NtQuerySemaphore", "NtCreateMutant", "NtOpenMutant", "NtReleaseMutant", "NtQueryMutant",
+        // 0x43+: registry keys beyond the first block's NtOpenKey / NtQueryKey / NtQueryValueKey /
+        // NtEnumerateKey (x64_nt_registry.cpp).
+        "NtOpenKeyEx", "NtCreateKey", "NtEnumerateValueKey",
     };
     return names;
 }

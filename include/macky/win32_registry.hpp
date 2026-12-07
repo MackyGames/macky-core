@@ -165,6 +165,13 @@ struct RegKeyInfo {
 };
 LSTATUS RegQueryInfoKey(HKEY hKey, bool wide, RegKeyInfo* out);
 
+// True for a handle that RegOpenKeyEx / RegCreateKeyEx returned and RegCloseKey has not closed
+// (not for the predefined roots). Handle values are 2 mod 4.
+bool RegIsKeyHandle(HKEY hKey);
+// The key's path as created, root first ("HKLM\SOFTWARE\Foo"); ERROR_INVALID_HANDLE if hKey is
+// neither an open key nor a predefined root.
+LSTATUS RegGetKeyPath(HKEY hKey, std::string* path);
+
 // RegGetValueA: opens lpSubKey (NULL: hKey itself), checks the type against RRF_RT_*, NUL-terminates
 // strings. REG_EXPAND_SZ is returned as is (no environment expansion).
 LSTATUS RegGetValueA(HKEY hKey, LPCSTR lpSubKey, LPCSTR lpValue, DWORD dwFlags, LPDWORD pdwType, LPVOID pvData,

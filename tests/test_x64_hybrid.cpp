@@ -1524,6 +1524,306 @@ void TestNtSync() {
     std::cout << "[x64_hybrid] NT sync objects (events, semaphores, mutants, waits, names, Win32 interop, threads) OK" << std::endl;
 }
 
+// ---- NT registry syscalls (x64_nt_registry.cpp) over the one emulated registry ----
+// NtOpenKey / NtOpenKeyEx / NtCreateKey, NtQueryValueKey (every class, short buffers), NtEnumerateKey,
+// NtEnumerateValueKey, NtQueryKey, NtClose; relative opens under RootDirectory; and the round trip with
+// the Win32 RegXxx shims (the same handles, the same store).
+void TestNtRegistry() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::RegisterX64CrtAndKernelBaseShims(ex);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    assert(E::SyscallNumber("NtOpenKey") == 0x10 && E::SyscallNumber("NtEnumerateKey") == 0x0A &&
+           E::SyscallNumber("NtQueryValueKey") == 0x1B && E::SyscallNumber("NtQueryKey") == 0x17);
+    assert(E::SyscallNumber("NtOpenKeyEx") == 0x43 && E::SyscallNumber("NtCreateKey") == 0x44 &&
+           E::SyscallNumber("NtEnumerateValueKey") == 0x45);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    for (const char* f : {"NtOpenKey", "ZwQueryValueKey", "NtEnumerateValueKey", "NtCreateKey"})
+        assert(FindExport(ex, ntdll, f) == ex.SyscallStub(f));
+
+    constexpr uint32_t kNotFound = 0xC0000034, kBadHandle = 0xC0000008, kBadParam = 0xC000000D, kTooSmall = 0xC0000023,
+                       kOverflow = 0x80000005, kNoMore = 0x8000001A, kSyntax = 0xC000003B, kPathNotFound = 0xC000003A;
+    const uint64_t kH = kData, kH2 = kData + 8, kRet = kData + 0x10, kDisp = kData + 0x18, kOa = kData + 0x40,
+                   kUstr = kData + 0x80, kWide = kData + 0xA0, kVal = kData + 0x2A0, kVal2 = kData + 0x2C0,
+                   kBuf = kData + 0x300;
+    constexpr uint64_t kHklm = 0xFFFFFFFF80000002ull, kHkcu = 0xFFFFFFFF80000001ull; // as an x64 guest passes them
+    bool via_stub = true;
+    auto sys = [&](const char* nt_name, std::initializer_list<uint64_t> args) {
+        const std::string n = nt_name;
+        via_stub = !via_stub;
+        const uint64_t target = via_stub ? ex.SyscallStub(n) : ex.AddImportTrampoline("ntdll.dll", "Zw" + n.substr(2));
+        return static_cast<uint32_t>(ex.CallGuest(target, args));
+    };
+    auto adv = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        return static_cast<uint32_t>(ex.CallGuest(ex.AddImportTrampoline("advapi32.dll", fn), args));
+    };
+    auto u64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+    auto u32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto put_wide = [&](uint64_t va, const std::string& s) {
+        std::u16string w = macky::Utf8ToUtf16(s);
+        w.push_back(0);
+        assert(ex.WriteMem(va, w.data(), 2 * w.size()));
+    };
+    auto wide_at = [&](uint64_t va, size_t chars) {
+        std::u16string w(chars, u'\0');
+        assert(ex.ReadMem(va, w.data(), 2 * chars));
+        return macky::Utf16ToUtf8(w);
+    };
+    // UNICODE_STRING at `us` over a wide copy at `buf`.
+    auto put_us = [&](uint64_t us, uint64_t buf, const std::string& s) {
+        const std::u16string w = macky::Utf8ToUtf16(s);
+        assert(w.empty() || ex.WriteMem(buf, w.data(), 2 * w.size()));
+        const uint16_t l = static_cast<uint16_t>(2 * w.size());
+        ex.WriteMem(us, &l, 2);
+        ex.WriteMem(us + 2, &l, 2);
+        ex.WriteU64(us + 8, buf);
+        return us;
+    };
+    // OBJECT_ATTRIBUTES at kOa: RootDirectory `root`, ObjectName `name` (NULL when null_name).
+    auto set_oa = [&](const std::string& name, uint64_t root = 0, bool null_name = false) {
+        uint8_t oa[0x30] = {};
+        const uint32_t len = 0x30, attrs = 0x40; // OBJ_CASE_INSENSITIVE
+        std::memcpy(oa, &len, 4);
+        std::memcpy(oa + 8, &root, 8);
+        std::memcpy(oa + 0x18, &attrs, 4);
+        if (!null_name) {
+            const uint64_t p = put_us(kUstr, kWide, name);
+            std::memcpy(oa + 0x10, &p, 8);
+        }
+        assert(ex.WriteMem(kOa, oa, sizeof(oa)));
+        return kOa;
+    };
+    auto open_key = [&](const std::string& name, uint64_t root = 0) -> uint64_t {
+        ex.WriteU64(kH, 0);
+        const uint32_t s = sys("NtOpenKey", {kH, 0x20019, set_oa(name, root)});
+        return s == 0 ? u64(kH) : 0;
+    };
+    auto query_value = [&](uint64_t h, const std::string& name, uint32_t cls, uint32_t len) {
+        put_us(kVal, kVal2, name);
+        ex.WriteU32(kRet, 0xDEAD);
+        return sys("NtQueryValueKey", {h, kVal, cls, kBuf, len, kRet});
+    };
+    const std::string kCv = "\\Registry\\Machine\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+
+    // 1. Open: the seeded keys, by absolute NT path, case-insensitively; the handle is the registry's own
+    //    (2 mod 4, apart from the kernel-object handles, which are multiples of 4).
+    const uint64_t cv = open_key(kCv);
+    assert(cv != 0 && cv % 4 == 2);
+    assert(open_key("\\REGISTRY\\machine\\software\\MICROSOFT\\windows nt\\currentversion") != 0);
+    assert(sys("NtOpenKeyEx", {kH, 0x20019, set_oa(kCv), 0}) == 0 && u64(kH) % 4 == 2);
+    assert(sys("NtClose", {u64(kH)}) == 0);
+    assert(sys("NtOpenKey", {kH, 0x20019, set_oa("\\Registry\\Machine\\SOFTWARE\\NoSuchVendor")}) == kNotFound);
+    assert(sys("NtOpenKey", {kH, 0x20019, set_oa("\\Registry\\Foo\\X")}) == kNotFound);
+    assert(sys("NtOpenKey", {kH, 0x20019, set_oa("\\Device\\HarddiskVolume3")}) == kPathNotFound);
+    assert(sys("NtOpenKey", {kH, 0x20019, set_oa("Registry\\Machine")}) == kSyntax);
+    assert(sys("NtOpenKey", {kH, 0x20019, set_oa("", 0, true)}) == kSyntax);
+    assert(sys("NtOpenKey", {kH, 0x20019, 0}) == 0xC0000005);
+    {
+        uint8_t bad[0x30] = {};
+        ex.WriteMem(kOa, bad, sizeof(bad)); // OBJECT_ATTRIBUTES.Length 0
+        assert(sys("NtOpenKey", {kH, 0x20019, kOa}) == kBadParam);
+    }
+    // The hives: \Registry\Machine is HKLM, the local user's SID is HKCU, .Default is under HKU.
+    assert(open_key("\\Registry\\Machine") != 0 && open_key("\\Registry\\User") != 0);
+    assert(open_key("\\Registry\\User\\.Default") != 0);
+
+    // 2. NtQueryValueKey, the five classes, on REG_SZ "19045" (UTF-16 with its NUL: 12 bytes).
+    {
+        assert(query_value(cv, "CurrentBuildNumber", 2, 64) == 0 && u32(kRet) == 24);
+        assert(u32(kBuf + 0) == 0 && u32(kBuf + 4) == 1 && u32(kBuf + 8) == 12 && wide_at(kBuf + 12, 5) == "19045");
+        // Basic: the name as stored, whatever case was asked.
+        assert(query_value(cv, "currentbuildnumber", 0, 64) == 0 && u32(kRet) == 12 + 36);
+        assert(u32(kBuf + 4) == 1 && u32(kBuf + 8) == 36 && wide_at(kBuf + 12, 18) == "CurrentBuildNumber");
+        // Full: Type, DataOffset (4-aligned past the name), DataLength, NameLength, Name, Data.
+        assert(query_value(cv, "CurrentBuildNumber", 1, 128) == 0 && u32(kRet) == 56 + 12);
+        assert(u32(kBuf + 4) == 1 && u32(kBuf + 8) == 56 && u32(kBuf + 12) == 12 && u32(kBuf + 16) == 36);
+        assert(wide_at(kBuf + 20, 18) == "CurrentBuildNumber" && wide_at(kBuf + 56, 5) == "19045");
+        // The Align64 forms: no TitleIndex; Full's data is 8-aligned (16 + 36 = 52 -> 56).
+        assert(query_value(cv, "CurrentBuildNumber", 4, 64) == 0 && u32(kRet) == 8 + 12);
+        assert(u32(kBuf + 0) == 1 && u32(kBuf + 4) == 12 && wide_at(kBuf + 8, 5) == "19045");
+        assert(query_value(cv, "CurrentBuildNumber", 3, 128) == 0 && u32(kRet) == 56 + 12);
+        assert(u32(kBuf + 0) == 1 && u32(kBuf + 4) == 56 && u32(kBuf + 8) == 12 && u32(kBuf + 12) == 36);
+        assert(wide_at(kBuf + 56, 5) == "19045");
+        // REG_DWORD CurrentMajorVersionNumber = 10.
+        assert(query_value(cv, "CurrentMajorVersionNumber", 2, 16) == 0 && u32(kRet) == 16);
+        assert(u32(kBuf + 4) == 4 && u32(kBuf + 8) == 4 && u32(kBuf + 12) == 10);
+        // Short buffers: under the fixed part, TOO_SMALL; room for it but not the rest, OVERFLOW with the
+        // prefix written; the ResultLength is the whole size either way.
+        ex.WriteU32(kBuf + 4, 0);
+        assert(query_value(cv, "CurrentBuildNumber", 2, 8) == kTooSmall && u32(kRet) == 24 && u32(kBuf + 4) == 0);
+        assert(query_value(cv, "CurrentBuildNumber", 2, 11) == kTooSmall && u32(kRet) == 24);
+        assert(query_value(cv, "CurrentBuildNumber", 2, 12) == kOverflow && u32(kRet) == 24 && u32(kBuf + 4) == 1 &&
+               u32(kBuf + 8) == 12);
+        assert(query_value(cv, "CurrentBuildNumber", 2, 23) == kOverflow && u32(kRet) == 24);
+        assert(query_value(cv, "CurrentBuildNumber", 2, 24) == 0);
+        assert(query_value(cv, "CurrentBuildNumber", 0, 12 + 10) == kOverflow && u32(kRet) == 48);
+        assert(query_value(cv, "CurrentBuildNumber", 1, 19) == kTooSmall && u32(kRet) == 68);
+        assert(query_value(cv, "CurrentBuildNumber", 4, 7) == kTooSmall && u32(kRet) == 20);
+        // Errors.
+        assert(query_value(cv, "NoSuchValue", 2, 64) == kNotFound);
+        assert(query_value(cv, "CurrentBuildNumber", 5, 64) == kBadParam && query_value(cv, "CurrentBuildNumber", 99, 64) == kBadParam);
+        assert(query_value(0x7777770, "CurrentBuildNumber", 2, 64) == kBadHandle);
+        assert(query_value(0x80000002, "CurrentBuildNumber", 2, 64) == kBadHandle); // a pseudo root is not an NT handle
+        assert(query_value(0x1004, "CurrentBuildNumber", 2, 64) == kBadHandle);    // 0 mod 4: no key lives there
+    }
+
+    // 3. NtEnumerateValueKey: every value once, in name order, ended by STATUS_NO_MORE_ENTRIES; the count
+    //    is NtQueryKey's.
+    {
+        assert(sys("NtQueryKey", {cv, 2, kBuf, 0x2C, kRet}) == 0 && u32(kRet) == 0x2C);
+        const uint32_t nvalues = u32(kBuf + 32), nsub = u32(kBuf + 20);
+        assert(nvalues >= 10 && nsub == 0);
+        std::vector<std::string> names;
+        for (uint32_t i = 0;; ++i) {
+            const uint32_t s = sys("NtEnumerateValueKey", {cv, i, 0, kBuf, 0x400, kRet});
+            if (s == kNoMore) break;
+            assert(s == 0);
+            names.push_back(wide_at(kBuf + 12, u32(kBuf + 8) / 2));
+            assert(u32(kRet) == 12 + u32(kBuf + 8));
+        }
+        assert(names.size() == nvalues);
+        assert(std::is_sorted(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+            auto lo = [](std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; };
+            return lo(a) < lo(b);
+        }));
+        assert(std::find(names.begin(), names.end(), "CurrentBuildNumber") != names.end());
+        // Partial class, short and exact buffers, on the first value.
+        assert(sys("NtEnumerateValueKey", {cv, 0, 2, kBuf, 4, kRet}) == kTooSmall && u32(kRet) >= 12);
+        assert(sys("NtEnumerateValueKey", {cv, 0, 2, kBuf, u32(kRet), kRet}) == 0);
+        assert(sys("NtEnumerateValueKey", {cv, 0, 7, kBuf, 64, kRet}) == kBadParam);
+        assert(sys("NtEnumerateValueKey", {0x7777770, 0, 0, kBuf, 64, kRet}) == kBadHandle);
+        assert(sys("NtEnumerateValueKey", {cv, 0x7FFFFFFF, 0, kBuf, 64, kRet}) == kNoMore);
+    }
+
+    // 4. NtEnumerateKey and NtQueryKey on \Registry\Machine\SOFTWARE\Khronos (subkeys OpenCL, Vulkan).
+    {
+        const uint64_t kh = open_key("\\Registry\\Machine\\SOFTWARE\\Khronos");
+        assert(kh != 0);
+        // Basic: LastWriteTime, TitleIndex, NameLength, Name.
+        assert(sys("NtEnumerateKey", {kh, 0, 0, kBuf, 0x100, kRet}) == 0 && u32(kRet) == 16 + 12);
+        assert(u32(kBuf + 12) == 12 && wide_at(kBuf + 16, 6) == "OpenCL" && u64(kBuf) != 0);
+        assert(sys("NtEnumerateKey", {kh, 1, 0, kBuf, 0x100, kRet}) == 0 && wide_at(kBuf + 16, 6) == "Vulkan");
+        assert(sys("NtEnumerateKey", {kh, 2, 0, kBuf, 0x100, kRet}) == kNoMore);
+        assert(sys("NtEnumerateKey", {kh, 0, 0, kBuf, 15, kRet}) == kTooSmall && u32(kRet) == 28);
+        assert(sys("NtEnumerateKey", {kh, 0, 0, kBuf, 20, kRet}) == kOverflow && u32(kRet) == 28);
+        // Node: ... ClassOffset (-1: no class), ClassLength, NameLength, Name at 24.
+        assert(sys("NtEnumerateKey", {kh, 1, 1, kBuf, 0x100, kRet}) == 0 && u32(kRet) == 24 + 12);
+        assert(u32(kBuf + 12) == 0xFFFFFFFFu && u32(kBuf + 16) == 0 && u32(kBuf + 20) == 12 &&
+               wide_at(kBuf + 24, 6) == "Vulkan");
+        // Full on the subkey: OpenCL has one subkey (Vendors) and no values.
+        assert(sys("NtEnumerateKey", {kh, 0, 2, kBuf, 0x2C, kRet}) == 0 && u32(kBuf + 20) == 1 && u32(kBuf + 32) == 0);
+        assert(u32(kBuf + 24) == 14); // MaxNameLen: "Vendors", in bytes
+        assert(sys("NtEnumerateKey", {kh, 0, 3, kBuf, 0x100, kRet}) == kBadParam);
+        // NtQueryKey: Basic (own name), Full (counts), Name (full path), Cached (fixed 0x24).
+        assert(sys("NtQueryKey", {kh, 0, kBuf, 0x100, kRet}) == 0 && u32(kRet) == 16 + 14);
+        assert(u32(kBuf + 12) == 14 && wide_at(kBuf + 16, 7) == "Khronos");
+        assert(sys("NtQueryKey", {kh, 2, kBuf, 0x100, kRet}) == 0 && u32(kRet) == 0x2C);
+        assert(u32(kBuf + 12) == 0x2C && u32(kBuf + 16) == 0 && u32(kBuf + 20) == 2 && u32(kBuf + 24) == 12 &&
+               u32(kBuf + 32) == 0);
+        const std::string path = "\\REGISTRY\\MACHINE\\SOFTWARE\\Khronos";
+        assert(sys("NtQueryKey", {kh, 3, kBuf, 0x100, kRet}) == 0 && u32(kRet) == 4 + 2 * path.size());
+        assert(u32(kBuf) == 2 * path.size() && wide_at(kBuf + 4, path.size()) == path);
+        assert(sys("NtQueryKey", {kh, 3, kBuf, 3, kRet}) == kTooSmall && u32(kRet) == 4 + 2 * path.size());
+        assert(sys("NtQueryKey", {kh, 3, kBuf, 10, kRet}) == kOverflow && u32(kRet) == 4 + 2 * path.size());
+        assert(sys("NtQueryKey", {kh, 4, kBuf, 0x24, kRet}) == 0 && u32(kRet) == 0x24 && u32(kBuf + 12) == 2 &&
+               u32(kBuf + 16) == 12 && u32(kBuf + 20) == 0);
+        assert(sys("NtQueryKey", {kh, 4, kBuf, 0x23, kRet}) == kTooSmall);
+        assert(sys("NtQueryKey", {kh, 9, kBuf, 0x100, kRet}) == kBadParam);
+        assert(sys("NtQueryKey", {0x7777770, 0, kBuf, 0x100, kRet}) == kBadHandle);
+        assert(sys("NtClose", {kh}) == 0);
+    }
+
+    // 5. RootDirectory: a name relative to an open key; a leading backslash is a syntax error; the empty
+    //    name reopens the key itself; NULL name too.
+    {
+        const uint64_t soft = open_key("\\Registry\\Machine\\SOFTWARE");
+        assert(soft != 0);
+        const uint64_t rel = open_key("Khronos\\OpenCL", soft);
+        assert(rel != 0);
+        assert(sys("NtQueryKey", {rel, 3, kBuf, 0x100, kRet}) == 0 &&
+               wide_at(kBuf + 4, u32(kBuf) / 2) == "\\REGISTRY\\MACHINE\\SOFTWARE\\Khronos\\OpenCL");
+        assert(open_key("Vendors", rel) != 0);
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("\\Khronos", soft)}) == kSyntax);
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("Nothing", soft)}) == kNotFound);
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("Khronos", 0x7777770)}) == kBadHandle);
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("Khronos", 0x80000002)}) == kBadHandle);
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("", soft)}) == 0 && u64(kH) != soft);
+        assert(sys("NtClose", {u64(kH)}) == 0);
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("", soft, true)}) == 0);
+        assert(sys("NtClose", {u64(kH)}) == 0 && sys("NtClose", {rel}) == 0 && sys("NtClose", {soft}) == 0);
+    }
+
+    // 6. Round trip with the Win32 shims: a key and value made with RegCreateKeyExW / RegSetValueExW are
+    //    read by NtQueryValueKey; a key made by NtCreateKey is opened by RegOpenKeyExW; one handle works
+    //    with both families.
+    {
+        put_wide(kBuf + 0x400, "SOFTWARE\\MackyNtReg\\Win32Made");
+        assert(adv("RegCreateKeyExW", {kHklm, kBuf + 0x400, 0, 0, 0, 0x20006, 0, kH, kDisp}) == 0);
+        const uint64_t w32 = u64(kH);
+        assert(w32 % 4 == 2 && u32(kDisp) == 1);
+        put_wide(kBuf + 0x500, "Answer");
+        ex.WriteU32(kBuf + 0x540, 42);
+        assert(adv("RegSetValueExW", {w32, kBuf + 0x500, 0, 4, kBuf + 0x540, 4}) == 0);
+        put_wide(kBuf + 0x560, "Greeting");
+        put_wide(kBuf + 0x580, "hola");
+        assert(adv("RegSetValueExW", {w32, kBuf + 0x560, 0, 1, kBuf + 0x580, 10}) == 0);
+        const uint64_t nt = open_key("\\Registry\\Machine\\SOFTWARE\\MackyNtReg\\Win32Made");
+        assert(nt != 0 && nt != w32);
+        assert(query_value(nt, "Answer", 2, 16) == 0 && u32(kBuf + 4) == 4 && u32(kBuf + 12) == 42);
+        assert(query_value(nt, "greeting", 2, 64) == 0 && u32(kBuf + 8) == 10 && wide_at(kBuf + 12, 4) == "hola");
+        assert(query_value(w32, "Answer", 2, 16) == 0 && u32(kBuf + 12) == 42); // the Win32 handle in an NT call
+        // NT -> Win32: NtCreateKey creates (disposition 1), then opens (2); RegOpenKeyExW finds it, and the NT
+        // handle itself is a valid HKEY.
+        const std::string made = "\\Registry\\Machine\\SOFTWARE\\MackyNtReg\\NtMade\\Deeper";
+        assert(sys("NtCreateKey", {kH, 0xF003F, set_oa(made), 0, 0, 0, kDisp}) == 0 && u32(kDisp) == 1);
+        const uint64_t created = u64(kH);
+        assert(created % 4 == 2);
+        assert(sys("NtCreateKey", {kH2, 0xF003F, set_oa(made), 0, 0, 0, kDisp}) == 0 && u32(kDisp) == 2 && u64(kH2) != created);
+        assert(sys("NtClose", {u64(kH2)}) == 0);
+        put_wide(kBuf + 0x400, "SOFTWARE\\MackyNtReg\\NtMade\\Deeper");
+        assert(adv("RegOpenKeyExW", {kHklm, kBuf + 0x400, 0, 0x20019, kH2}) == 0);
+        assert(adv("RegCloseKey", {u64(kH2)}) == 0);
+        ex.WriteU32(kBuf + 0x540, 7);
+        assert(adv("RegSetValueExW", {created, kBuf + 0x500, 0, 4, kBuf + 0x540, 4}) == 0); // an NT handle in a Win32 call
+        assert(query_value(created, "Answer", 2, 16) == 0 && u32(kBuf + 12) == 7);
+        // Enumerating the parent shows both keys.
+        const uint64_t parent = open_key("\\Registry\\Machine\\SOFTWARE\\MackyNtReg");
+        assert(sys("NtEnumerateKey", {parent, 0, 0, kBuf, 0x100, kRet}) == 0 && wide_at(kBuf + 16, 6) == "NtMade");
+        assert(sys("NtEnumerateKey", {parent, 1, 0, kBuf, 0x100, kRet}) == 0 && wide_at(kBuf + 16, 9) == "Win32Made");
+        // HKCU is the local user's SID; .Default is HKU.
+        put_wide(kBuf + 0x400, "Software\\MackyNtReg");
+        assert(adv("RegCreateKeyExW", {kHkcu, kBuf + 0x400, 0, 0, 0, 0x20006, 0, kH, 0}) == 0);
+        assert(adv("RegSetValueExW", {u64(kH), kBuf + 0x500, 0, 4, kBuf + 0x540, 4}) == 0);
+        assert(adv("RegCloseKey", {u64(kH)}) == 0);
+        const uint64_t user = open_key("\\Registry\\User\\S-1-5-21-0-0-0-1000\\Software\\MackyNtReg");
+        assert(user != 0 && query_value(user, "Answer", 2, 16) == 0 && u32(kBuf + 12) == 7);
+        assert(sys("NtQueryKey", {user, 3, kBuf, 0x100, kRet}) == 0 &&
+               wide_at(kBuf + 4, u32(kBuf) / 2) == "\\REGISTRY\\USER\\S-1-5-21-0-0-0-1000\\Software\\MackyNtReg");
+        assert(sys("NtOpenKey", {kH, 0x20019, set_oa("\\Registry\\User\\S-1-5-21-9-9-9-9\\Software")}) == kNotFound);
+        for (uint64_t h : {nt, created, parent, user}) assert(sys("NtClose", {h}) == 0);
+        assert(adv("RegCloseKey", {w32}) == 0);
+    }
+
+    // 7. Closing: NtClose, kernel32 CloseHandle and RegCloseKey all close a key handle, once; kernel-object
+    //    handles are untouched by any of it.
+    {
+        const uint64_t a = open_key(kCv), b = open_key(kCv), d = open_key(kCv);
+        assert(sys("NtClose", {a}) == 0 && sys("NtClose", {a}) == kBadHandle);
+        assert(query_value(a, "CurrentBuildNumber", 2, 64) == kBadHandle && query_value(b, "CurrentBuildNumber", 2, 64) == 0);
+        assert(adv("RegCloseKey", {b}) == 0 && sys("NtClose", {b}) == kBadHandle);
+        assert(ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "CloseHandle"), {d}) == 1);
+        assert(query_value(d, "CurrentBuildNumber", 2, 64) == kBadHandle);
+        assert(sys("NtClose", {0x1002 + 4 * 100000}) == kBadHandle);
+        assert(sys("NtCreateEvent", {kH, 0x1F0003, 0, 0, 0}) == 0 && u64(kH) % 4 == 0);
+        assert(sys("NtClose", {u64(kH)}) == 0 && sys("NtClose", {cv}) == 0);
+    }
+    std::cout << "[x64_hybrid] NT registry (open/create, query value, enumerate, query key, RootDirectory, Win32 round trip) OK"
+              << std::endl;
+}
+
 // ---- SYSTEMTIME / FILETIME family and time zones (x64_time.cpp) ----
 // Calls the functions the way a guest that resolves them by hash does: through the export tables of
 // the synthetic kernel32 / kernelbase / ntdll (FindExport) with CallGuest, so the Windows x64 ABI,
@@ -2004,7 +2304,7 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    X64RunResult r = ex.RunFromEntry(13216999); // FileTimeToSystemTime is dispatched at step 13216732
+    X64RunResult r = ex.RunFromEntry(13234822); // measured: the first budget that stops in the 0x14389e000 window is 13234535 (budget 13216999 before the 3 NT registry exports, +5941 steps each)
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
     uint8_t flag = 0xEE;
@@ -2896,7 +3196,9 @@ void TestExceptions() {
 //    an attribute list with the CLIENT_ID): start 0x1437afe08 (param 0) and 0x1437abd74 (param 0x2710), recorded and
 //    never scheduled, like the two worker threads. No NT wait so far. Thirteen distinct #UD traps in all (eighteen
 //    deliveries: five functions are decrypted twice), every one resumed by the hook with NtContinue.
-//  - Stop (277,831,813 steps; 273,179,125 before NtCreateEvent, with the services appended to ntdll at 0x38+):
+//  - Stop (369,303,088 steps with the registry services appended to ntdll at 0x43+; 369,285,253 before: the
+//    anti-tamper's hash walk of the export table is 5,941 steps longer per export; the path makes no NT registry
+//    syscall; earlier stop, before the SSE4.1 blends, at 277,849,636). Earlier stop:
 //    UnsupportedInstruction at 0x1436f7455, `66 0f 38 10 d1` = PBLENDVB xmm2, xmm1 (SSE4.1, non-VEX, implicit XMM0
 //    mask). It is the SSE4.2 path of an MSVC STL vectorized minimum over uint64 (psubq bias + pcmpgtq + pblendvb;
 //    0x1436f73e0, reached through the jmp at 0x1436f8670; the ISA flags at [0x1450dad1c] choose AVX2 (0x20) or
@@ -3091,7 +3393,7 @@ void TestAomRetoldPrologue() {
         // GetSystemInfo and LoadLibraryA / GetProcAddress at 0x143058057..0x14305808c.
         assert(r.reason == X64StopReason::UnsupportedImport);
         assert(r.import_function == "GetLogicalProcessorInformation" && r.import_caller_rip == 0x1430580b5ull);
-        assert(r.steps == 369285253ull);
+        assert(r.steps == 369303088ull);
     }
 }
 
@@ -3111,6 +3413,7 @@ int main() {
     TestPrintfFamily();
     TestNtFileIo();
     TestNtSync();
+    TestNtRegistry();
     TestTimeConversions();
     TestTimeClockAndZones();
     TestHostTimeZone();

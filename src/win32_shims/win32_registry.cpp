@@ -77,7 +77,9 @@ struct RegistryStore {
     std::mutex mutex;
     std::unordered_map<std::string, RegistryKeyData> keys; // lower-case full path
     std::unordered_map<HKEY, std::unique_ptr<OpenKeyHandle>> open_handles;
-    uintptr_t next_handle_id = 0x1000;
+    // Key handles are 0x1002, 0x1006, ... (2 mod 4): the x64 executor's kernel-object handles are
+    // multiples of 4, so NtClose / CloseHandle tell a key handle from an object handle by value.
+    uintptr_t next_handle_id = 0x1002;
     std::set<std::string> missing_seen;
     std::vector<std::string> missing;
     std::string hkcu_path;   // EnableHkcuPersistence; empty = no persistence
@@ -105,7 +107,8 @@ struct RegistryStore {
     HKEY AllocateHandle(const std::string& full_path) {
         auto handle_obj = std::make_unique<OpenKeyHandle>();
         handle_obj->full_path = full_path;
-        HKEY raw = reinterpret_cast<HKEY>(next_handle_id++);
+        HKEY raw = reinterpret_cast<HKEY>(next_handle_id);
+        next_handle_id += 4;
         open_handles.emplace(raw, std::move(handle_obj));
         return raw;
     }
@@ -819,6 +822,22 @@ LSTATUS RegCloseKey(HKEY hKey) {
     if (it == store.open_handles.end()) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
     store.open_handles.erase(it);
     FlushHkcuLocked(store);
+    return static_cast<LSTATUS>(ERROR_SUCCESS);
+}
+
+bool RegIsKeyHandle(HKEY hKey) {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return store.open_handles.count(hKey) != 0;
+}
+
+LSTATUS RegGetKeyPath(HKEY hKey, std::string* path) {
+    if (path == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
+    RegistryStore& s = GetStore();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    std::string full;
+    if (!s.ResolveRootPrefix(hKey, full)) return static_cast<LSTATUS>(ERROR_INVALID_HANDLE);
+    *path = RegistryStore::Pretty(s.DisplayOf(full));
     return static_cast<LSTATUS>(ERROR_SUCCESS);
 }
 

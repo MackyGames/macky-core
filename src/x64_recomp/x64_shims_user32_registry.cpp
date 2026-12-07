@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -92,10 +93,18 @@ struct DataBuf {
     }
 };
 
+// The registry state of each executor, so the NT registry syscalls seed the store the same way.
+std::mutex g_reg_mu;
+std::map<const X64HybridExecutor*, std::weak_ptr<RegState>> g_reg;
+
 void RegisterRegistry(X64HybridExecutor& ex, X64RegistryIdentityFn identity) {
     using H = X64HybridExecutor::ImportHandler;
     auto st = std::make_shared<RegState>();
     st->identity = identity ? std::move(identity) : X64RegistryIdentityFn(DefaultIdentity);
+    {
+        std::lock_guard<std::mutex> lock(g_reg_mu);
+        g_reg[&ex] = st;
+    }
     auto seed = [st] { std::call_once(st->seeded, [&] { SeedWindowsRegistry(st->identity()); }); };
     // Every registry export: seed once, run, return the LSTATUS in EAX.
     auto reg = [&ex, seed](const char* name, std::function<LSTATUS(X64HybridExecutor&)> body) {
@@ -539,6 +548,21 @@ void RegisterUser32(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
 }
 
 } // namespace
+
+void X64EnsureRegistrySeeded(const X64HybridExecutor& ex) {
+    std::shared_ptr<RegState> st;
+    {
+        std::lock_guard<std::mutex> lock(g_reg_mu);
+        auto it = g_reg.find(&ex);
+        if (it != g_reg.end()) st = it->second.lock();
+    }
+    if (st) {
+        std::call_once(st->seeded, [&] { SeedWindowsRegistry(st->identity()); });
+    } else {
+        static std::once_flag fallback;
+        std::call_once(fallback, [] { SeedWindowsRegistry(DefaultIdentity()); });
+    }
+}
 
 void RegisterX64User32AndRegistryShims(X64HybridExecutor& ex, X64WindowRectFn window_rect,
                                        X64RegistryIdentityFn identity) {

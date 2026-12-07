@@ -33,4 +33,8 @@ using X64RegistryIdentityFn = std::function<WindowsRegistryIdentity()>;
 void RegisterX64User32AndRegistryShims(X64HybridExecutor& ex, X64WindowRectFn window_rect = {},
                                        X64RegistryIdentityFn identity = {});
 
+// Seeds the store with this executor's identity if no registry call has yet (the NT registry
+// syscalls call it before reading). Idempotent.
+void X64EnsureRegistrySeeded(const X64HybridExecutor& ex);
+
 } // namespace macky

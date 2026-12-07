@@ -1,5 +1,6 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
+#include "macky/x64_recomp/x64_nt_registry.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
@@ -512,7 +513,8 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
     // NtClose(Handle)
     ex.RegisterSyscall("NtClose", [st](E& e) -> uint32_t {
         auto it = st->handles.find(e.SyscallArg(0));
-        if (it == st->handles.end()) return kStatusInvalidHandle;
+        if (it == st->handles.end()) // not a kernel object: maybe a registry key (handles 2 mod 4)
+            return X64CloseRegistryKeyHandle(e.SyscallArg(0)) ? kStatusSuccess : kStatusInvalidHandle;
         --it->second->refs;
         st->handles.erase(it);
         return kStatusSuccess;
@@ -2759,6 +2761,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterNtSyscalls(ex, st);
     RegisterNtFileIo(ex, st);
     RegisterNtSync(ex, st, config.stats);
+    RegisterX64NtRegistrySyscalls(ex);
 
     // ---- TLS (TEB inline slots) ----
     reg("TlsAlloc", [st](X64CpuState& cpu, X64HybridExecutor& e) {
@@ -3057,7 +3060,10 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
     reg("CloseHandle", [st](X64CpuState& cpu, X64HybridExecutor& e) {
         auto it = st->handles.find(e.Arg(0));
-        if (it == st->handles.end()) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (it == st->handles.end()) { // not a kernel object: maybe a registry key
+            if (X64CloseRegistryKeyHandle(e.Arg(0))) { Ret(cpu, 1); return true; }
+            SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true;
+        }
         --it->second->refs;
         st->handles.erase(it);
         Ret(cpu, 1);
@@ -3358,7 +3364,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     };
     ops.close = [st](uint64_t h) -> uint32_t {
         auto it = st->handles.find(h);
-        if (it == st->handles.end()) return kErrorInvalidHandle;
+        if (it == st->handles.end()) return X64CloseRegistryKeyHandle(h) ? 0 : kErrorInvalidHandle;
         --it->second->refs;
         st->handles.erase(it);
         return 0;
