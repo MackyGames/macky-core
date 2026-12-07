@@ -3,6 +3,7 @@
 #include "macky/win32_system.hpp"
 #include "macky/win32_vfs.hpp"
 #include "macky/x86_hybrid.hpp"
+#include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
 #include <algorithm>
 #include <chrono>
@@ -2075,6 +2076,76 @@ void TestGuestHkcuWriteIsPersisted() {
     std::cout << "[test_x86_hybrid] guest HKCU write (no CloseKey) persisted and reloaded OK.\n";
 }
 
+// A hand-written "lifted module" with the shape X86StaticLifter emits for `call W` when W is
+// not lifted: push the return address, s.interp(W), then RetCheck. W is a guest longjmp: it
+// restores main's ESP and jumps into main, so X's frame is left without RET (LiftedAbandon).
+namespace hand_lifted {
+constexpr uint32_t kX = 0x00401040u, kXRet = 0x00401045u, kW = 0x00401080u;
+int retchecks = 0; // X's RetCheck saw an EIP other than its return address
+
+void X(macky_lifted::X86State& s) {
+    const uint32_t frame_esp = s.esp;
+    s.icount += 1;                                                  // call W
+    s.esp -= 4u;
+    std::memcpy(s.guest_mem + s.esp, &kXRet, 4);
+    s.interp(s, kW, s.esp);
+    if (s.eip != kXRet) { ++retchecks; s.interp(s, s.eip, frame_esp); return; }
+    s.icount += 1;                                                  // ret
+    std::memcpy(&s.eip, s.guest_mem + s.esp, 4);
+    s.esp += 4u;
+}
+
+bool Call(macky_lifted::X86State* s, uint32_t va) {
+    if (va != kX) return false;
+    X(*s);
+    return true;
+}
+} // namespace hand_lifted
+
+/**
+ * Unwind by return: the abandon goes back through the lifted frame by plain returns (the hook
+ * hands back an EIP no RetCheck matches, X hands it to s.interp, which returns at once) instead
+ * of a host C++ exception. Same guest result both ways; MACKY_UNWIND_RETURNS=0 = the old throw.
+ */
+void TestLiftedAbandonByReturn() {
+    std::vector<uint8_t> code(0x93, 0xCC);
+    const uint8_t main_code[] = {
+        0x89, 0x25, 0x00, 0x20, 0x40, 0x00,                         // mov [0x402000], esp
+        0xE8, 0x35, 0x00, 0x00, 0x00,                               // call X (0x401040)
+        0xC7, 0x05, 0x08, 0x20, 0x40, 0x00, 0x01, 0x00, 0x00, 0x00, // mov dword [0x402008], 1 (never)
+        0xA3, 0x04, 0x20, 0x40, 0x00,                               // cont: mov [0x402004], eax
+        0xC3};                                                      //       ret
+    const uint8_t x_code[] = {0xE8, 0x3B, 0x00, 0x00, 0x00, 0xC3};  // X: call W; ret
+    const uint8_t w_code[] = {
+        0x8B, 0x25, 0x00, 0x20, 0x40, 0x00,                         // W: mov esp, [0x402000]
+        0xB8, 0x5A, 0x00, 0x00, 0x00,                               //    mov eax, 0x5A
+        0xE9, 0x85, 0xFF, 0xFF, 0xFF};                              //    jmp cont (0x401015)
+    std::memcpy(code.data(), main_code, sizeof(main_code));
+    std::memcpy(code.data() + 0x40, x_code, sizeof(x_code));
+    std::memcpy(code.data() + 0x80, w_code, sizeof(w_code));
+    auto bytes = BuildImportPe32(code, {"GetTickCount"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    for (const bool by_return : {true, false}) {
+        hand_lifted::retchecks = 0;
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        exec.SetUnwindByReturn(by_return);
+        exec.RegisterLiftedFunctions(&hand_lifted::Call, {hand_lifted::kX});
+        auto res = exec.RunFromEntry(100000);
+        if (!res.halted_cleanly) std::cerr << "[test_x86_hybrid] abandon by return: " << res.error << "\n";
+        assert(res.halted_cleanly && res.error.empty());
+        uint32_t got = 0, never = 0;
+        assert(exec.ReadGuestU32(0x00402004u, got) && exec.ReadGuestU32(0x00402008u, never));
+        assert(got == 0x5Au && never == 0u && res.exit_eax == 0x5Au);
+        const auto& st = exec.GetLiftedStats();
+        assert(st.native_calls == 1 && st.interp_handoffs == 1);
+        assert(st.abandon_returns == (by_return ? 1u : 0u) && st.abandon_throws == (by_return ? 0u : 1u));
+        assert(hand_lifted::retchecks == (by_return ? 1 : 0)); // the throw skips X's RetCheck
+    }
+    std::cout << "[test_x86_hybrid] LiftedAbandon by plain return through a lifted frame (and by host throw) OK.\n";
+}
+
 int main() {
     TestD3d9CursorToHost();
     TestCursorFamily();
@@ -2093,6 +2164,7 @@ int main() {
     TestHostHitchCatchUpIsCapped();
     TestWindowProcedureMessages();
     TestSehCatchThroughRtlUnwind();
+    TestLiftedAbandonByReturn();
     TestSehContinueExecution();
     TestSehUnhandled();
     TestFindAndCopyFiles();

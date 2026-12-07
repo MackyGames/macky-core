@@ -507,6 +507,8 @@ if(MACKY_BUILD_TESTS)
         PRIVATE
             macky_core
     )
+    # macky/x86_lifted_runtime.hpp (X86State) for the hand-written lifted module of the unwind test.
+    target_include_directories(test_x86_hybrid PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
     add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
 

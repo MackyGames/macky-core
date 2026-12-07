@@ -449,13 +449,22 @@ public:
         uint64_t import_calls = 0;    // s.import_call: imports dispatched to the shims
         uint64_t abandoned_frames = 0; // nested runs ended by an outer sentinel (frames left without RET)
         uint64_t interp_steps = 0;     // steps the interpreter loop ran (the rest of the steps ran natively)
-        // Host C++ exceptions that unwind lifted frames. Each one walks every host frame in between
-        // through libunwind + dyld (findImageMappedAt per frame, twice, plus every rethrow): tens
-        // of µs in a process with a big lifted module.
-        uint64_t abandon_throws = 0; // LiftedAbandon: the guest left the innermost native frame without RET
-        uint64_t outer_throws = 0;   // OuterSentinelReturn: a nested run reached an outer run's sentinel
-        uint64_t unwind_throws = 0;  // LiftedUnwind: error, step budget or thread/process exit under lifted code
+        // Lifted frames the guest left without RET (SecuROM's stubs, longjmp, an SEH catch above
+        // them). *_returns: carried back by plain returns through the lifted frames (PendingUnwind);
+        // *_throws: by a host C++ exception, which walks every host frame in between through
+        // libunwind + dyld (findImageMappedAt per frame, twice, plus every rethrow): ~90 µs each in
+        // a test process, more beside a big lifted module.
+        uint64_t abandon_returns = 0; // LiftedAbandon: the guest left the innermost native frame
+        uint64_t abandon_throws = 0;  //   ... from under an import (s.import_call), or unwind-by-return off
+        uint64_t outer_returns = 0;   // OuterSentinelReturn: a nested run reached an outer run's sentinel
+        uint64_t outer_throws = 0;    //   ... from under an import, or unwind-by-return off
+        uint64_t unwind_throws = 0;   // LiftedUnwind: error, step budget or thread/process exit under lifted code
     };
+    // true (default): frames the guest leaves are dropped by plain returns through the lifted
+    // code, without a host C++ exception, wherever the lifted-code contract allows it (see
+    // PendingUnwind). false: always throw, as before (A/B checks, benches). MACKY_UNWIND_RETURNS=0
+    // also turns it off.
+    void SetUnwindByReturn(bool on) { unwind_by_return_ = on; }
     const LiftedStats& GetLiftedStats() const { return lifted_stats_; } // since the last RunFromEntry
     // Registers, flags, x87, MMX and SSE between the interpreter and lifted code. MXCSR is not
     // modelled by the interpreter.
@@ -500,8 +509,10 @@ private:
     // s.import_call body: runs the trampoline's import for lifted code (return address on the
     // guest stack). as_interp_step: reached through s.interp, so count the step the nested
     // interpreter would have spent on the trampoline (and on each blocked retry).
+    // can_return: the lifted call site returns right after (an s.interp call site), so a pending
+    // unwind can go back by plain return; otherwise (s.import_call) it is thrown.
     void CallTrampolineFromLifted(macky_lifted::X86State& s, uint32_t target, TrampSlot import,
-                                  const char* name, bool as_interp_step);
+                                  const char* name, bool as_interp_step, bool can_return);
     // Cooperative scheduler on the virtual clock: picks the next runnable thread (round robin,
     // sleepers skipped, the clock jumps when every live thread is idle) and switches to it. Each
     // guest thread runs on its own host stack (fiber), so a thread can be switched out anywhere,
@@ -524,6 +535,36 @@ private:
     void ShutdownFibers();
     static void LiftedInterpHook(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp);
     static void LiftedImportHook(macky_lifted::X86State& s, uint32_t iat_va, const char* name);
+    // Body of s.interp. can_return: called from a lifted s.interp call site (see PendingUnwind);
+    // false when an import hook runs guest code (a patched IAT slot) for s.import_call.
+    void InterpFromLifted(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp, bool can_return);
+    // Lifted frames the guest left without RET, carried back without a host C++ exception.
+    //
+    // Contract of the generated code (X86StaticLifter, since the first hybrid module; checked by
+    // test_x86_recomp): after every s.interp, lifted call or lifted_dispatch call a lifted body
+    // either returns at once, or reloads its registers and compares s.eip with the return address
+    // it pushed (RetCheck); on a mismatch it calls s.interp(s, s.eip, frame_esp) and returns. So a
+    // hook that returns with s.eip = kUnwindEip makes every lifted frame above it return, one by
+    // one, to the CallLifted that started them, as long as each hook it meets returns at once too.
+    // s.import_call call sites do not check (the body goes on after the import): an unwind that
+    // starts under one is thrown as before (ThrowPendingUnwind).
+    //
+    // Set by a nested RunLoop instead of throwing; RunNested and the hooks pass it up by returning;
+    // consumed by the innermost CallLifted (kAbandon, as `catch (LiftedAbandon&)` did) or by the
+    // RunNested that planted the sentinel (kOuterSentinel). Nothing schedules on the way, so it
+    // never crosses a thread switch (SwitchHostStack aborts if it would).
+    struct PendingUnwind {
+        enum Kind : uint8_t { kNone, kAbandon, kOuterSentinel };
+        Kind kind = kNone;
+        uint32_t sentinel = 0; // kOuterSentinel: the outer run's stop EIP
+        uint64_t step = 0;
+        HybridCpuState cpu{};
+    };
+    PendingUnwind pending_unwind_;
+    bool unwind_by_return_ = true;
+    // Turns the pending unwind into the C++ exception it replaces (LiftedAbandon /
+    // OuterSentinelReturn), for a hook whose lifted call site would not return.
+    [[noreturn]] void ThrowPendingUnwind();
     void RegisterBuiltinShims();
     void RegisterModuleShims(); // LoadLibrary / GetModuleHandle / GetProcAddress family (x86_guest_modules.cpp)
     std::string decrypted_snapshot_path_;

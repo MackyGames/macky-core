@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cassert>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -751,6 +752,47 @@ LiftedCall LoadLiftedModule(const fs::path& dir, const std::string& name, const 
     return reinterpret_cast<LiftedCall>(dlsym(handle, (name + "_call").c_str()));
 }
 
+/**
+ * The contract X86HybridExecutor's unwind-by-return relies on (PendingUnwind, x86_hybrid.hpp):
+ * after every s.interp and every lifted call a body returns at once, or reloads its registers and
+ * checks s.eip against the return address (RetCheck) before doing anything else.
+ */
+void AssertUnwindContract(const std::string& src) {
+    size_t from = src.find("\nvoid sub_");
+    assert(from != std::string::npos);
+    size_t checked = 0;
+    auto after_call_ok = [&](size_t p) { // p: just past the call's ';'
+        for (;;) {
+            while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+            if (src.compare(p, 2, "//") == 0) { p = src.find('\n', p); continue; }
+            if (src.compare(p, 1, "}") == 0) { p += 1; continue; }
+            if (src.compare(p, 6, "break;") == 0) { p += 6; continue; }
+            // Other arms of the same switch (each call in them is checked on its own).
+            if (src.compare(p, 5, "case ") == 0 || src.compare(p, 8, "default:") == 0) { p = src.find("break;", p) + 6; continue; }
+            if (src.compare(p, 14, "MACKY_LX_LOAD;") == 0) { p += 14; continue; }
+            return src.compare(p, 7, "return;") == 0 || src.compare(p, 12, "return true;") == 0 ||
+                   src.compare(p, 13, "if (s.eip != ") == 0;
+        }
+    };
+    for (size_t p = src.find("s.interp(s, ", from); p != std::string::npos; p = src.find("s.interp(s, ", p + 1)) {
+        const size_t end = src.find(");", p);
+        if (!after_call_ok(end + 2)) {
+            std::cerr << "[test_x86_recomp] lifted code goes on after s.interp: " << src.substr(p, 160) << "\n";
+            assert(false);
+        }
+        ++checked;
+    }
+    for (size_t p = src.find("sub_", from); p != std::string::npos; p = src.find("sub_", p + 1)) {
+        if (src.compare(p + 12, 4, "(s);") != 0) continue; // a definition, a declaration or a label
+        if (!after_call_ok(p + 16)) {
+            std::cerr << "[test_x86_recomp] lifted code goes on after a lifted call: " << src.substr(p, 160) << "\n";
+            assert(false);
+        }
+        ++checked;
+    }
+    (void)checked;
+}
+
 /** Lifts for the hybrid runtime (every import through s.import_call); entries = every function. */
 macky::LiftResult LiftForHybrid(const macky::PeImage& pe, const std::string& name, macky::LiftOptions opts,
                                 std::vector<uint32_t>& entries) {
@@ -766,6 +808,7 @@ macky::LiftResult LiftForHybrid(const macky::PeImage& pe, const std::string& nam
     if (!r.success) std::cerr << r.error << "\n";
     assert(r.success);
     assert(r.cpp_source.find("win32_vfs.hpp") == std::string::npos);
+    AssertUnwindContract(r.cpp_source);
     return r;
 }
 
@@ -778,9 +821,10 @@ struct HybridRun {
 
 /** RunFromEntry with the PE's entry point; `call` == nullptr is the pure interpreter. */
 HybridRun RunHybrid(const macky::PeImage& pe, LiftedCall call, const std::vector<uint32_t>& entries, uint32_t below_esp,
-                    const std::function<void(macky::X86HybridExecutor&)>& setup = {}) {
+                    const std::function<void(macky::X86HybridExecutor&)>& setup = {}, bool unwind_by_return = true) {
     macky::X86HybridExecutor exec;
     assert(exec.LoadPe(pe));
+    exec.SetUnwindByReturn(unwind_by_return);
     if (setup) setup(exec);
     if (call) exec.RegisterLiftedFunctions(call, entries);
     if (call) assert(exec.LiftedFunctionCount() == entries.size()); // else setup may load a module
@@ -2209,16 +2253,23 @@ void TestLongjmpOutOfNestedLiftedFrames(const fs::path& dir) {
     constexpr uint32_t kIters = 50;
     const LongjmpLoop l = BuildLongjmpLoop(dir, kIters);
     const HybridRun interp = RunHybrid(l.pe, nullptr, {}, 0x20u);
-    const HybridRun native = RunHybrid(l.pe, l.call, l.entries, 0x20u);
-    uint32_t sum = 0, n = 0, bad = 0;
-    std::memcpy(&sum, native.data.data(), 4);
-    std::memcpy(&n, native.data.data() + 4, 4);
-    std::memcpy(&bad, native.data.data() + 12, 4);
-    assert(n == kIters && bad == 0 && sum == kIters * 0x18u);
-    assert(native.stats.native_calls == kIters && native.stats.interp_handoffs == kIters);
-    assert(native.stats.abandon_throws == kIters);
-    AssertSameState(interp, native, "longjmp out of nested lifted frames");
-    std::cout << "[test_x86_recomp] longjmp out of nested lifted frames (LiftedAbandon) x" << kIters << " OK\n";
+    uint64_t steps_by_return = 0;
+    for (const bool by_return : {true, false}) {
+        const HybridRun native = RunHybrid(l.pe, l.call, l.entries, 0x20u, {}, by_return);
+        uint32_t sum = 0, n = 0, bad = 0;
+        std::memcpy(&sum, native.data.data(), 4);
+        std::memcpy(&n, native.data.data() + 4, 4);
+        std::memcpy(&bad, native.data.data() + 12, 4);
+        assert(n == kIters && bad == 0 && sum == kIters * 0x18u);
+        assert(native.stats.native_calls == kIters && native.stats.interp_handoffs == kIters);
+        // By return: the hook hands kUnwindEip back and X, Y, Z, W return one by one; no host throw.
+        assert(native.stats.abandon_returns == (by_return ? kIters : 0u));
+        assert(native.stats.abandon_throws == (by_return ? 0u : kIters));
+        if (by_return) steps_by_return = native.res.steps_executed;
+        assert(native.res.steps_executed == steps_by_return); // same virtual clock both ways
+        AssertSameState(interp, native, by_return ? "longjmp out of lifted frames (return)" : "longjmp out of lifted frames (throw)");
+    }
+    std::cout << "[test_x86_recomp] longjmp out of nested lifted frames x" << kIters << ", by return and by host throw OK\n";
 }
 
 /**
@@ -2230,18 +2281,187 @@ void BenchUnwindOutOfLiftedFrames(const fs::path& dir) {
     uint32_t iters = 20000;
     if (const char* e = std::getenv("MACKY_BENCH_UNWIND_N")) iters = static_cast<uint32_t>(std::strtoul(e, nullptr, 0));
     const LongjmpLoop l = BuildLongjmpLoop(dir, iters);
-    macky::X86HybridExecutor exec;
-    assert(exec.LoadPe(l.pe));
-    exec.RegisterLiftedFunctions(l.call, l.entries);
-    const auto t0 = std::chrono::steady_clock::now();
-    const macky::HybridRunResult r = exec.RunFromEntry(0);
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-    assert(r.halted_cleanly && r.error.empty());
-    const auto& st = exec.GetLiftedStats();
-    assert(st.native_calls == iters);
-    std::printf("[bench_unwind] %u guest longjmps out of 4 lifted frames: %.2f us each (host throws: abandon=%llu outer=%llu)\n",
-                iters, us / iters, static_cast<unsigned long long>(st.abandon_throws),
-                static_cast<unsigned long long>(st.outer_throws));
+    for (const bool by_return : {false, true}) {
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(l.pe));
+        exec.SetUnwindByReturn(by_return);
+        exec.RegisterLiftedFunctions(l.call, l.entries);
+        const auto t0 = std::chrono::steady_clock::now();
+        const macky::HybridRunResult r = exec.RunFromEntry(0);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        assert(r.halted_cleanly && r.error.empty());
+        const auto& st = exec.GetLiftedStats();
+        assert(st.native_calls == iters);
+        std::printf("[bench_unwind] %s: %u guest longjmps out of 4 lifted frames, %.2f us each "
+                    "(abandon: %llu returns, %llu host throws)\n",
+                    by_return ? "by return " : "host throw", iters, us / iters,
+                    static_cast<unsigned long long>(st.abandon_returns), static_cast<unsigned long long>(st.abandon_throws));
+    }
+}
+
+/**
+ * A nested run reaches an outer run's sentinel (OuterSentinelReturn), across native frames, the
+ * way _EH_prolog3 / SecuROM's VM move a return address around:
+ *   main (interp) -> X (lifted) -> W1 (s.interp: sentinel S1 on its return slot A1)
+ *   W1: saves A1, pops its return address into ecx, calls P (lifted, CallLifted from the nested
+ *       run; P's return slot is A1 again) -> W2 (s.interp, sentinel S2)
+ *   W2: esp = A1 (never above P's slot: no LiftedAbandon), [A1] = ecx, ret -> pops the copy of S1.
+ * W1, P and W2 are left without RET; the RunNested that planted S1 ends as if W1 had returned
+ * and X goes on (stores eax, returns to main).
+ */
+void TestOuterSentinelAcrossLiftedFrames(const fs::path& dir) {
+    constexpr uint32_t kX = 0x00401100u, kW1 = 0x00401140u, kP = 0x00401180u, kW2 = 0x004011C0u;
+    Asm a;
+    a.Call(kX);                                         // main: call X
+    a.Put({0xA3}); a.U32(kData + 16u);                  //       mov [kData+16], eax
+    a.Put({0xC3});                                      //       ret
+    const uint32_t main_end = a.at;
+    a.Org(kX);
+    a.Put({0xB8}); a.U32(0x10u);                        // X: mov eax, 0x10
+    a.Call(kW1);                                        //    call W1
+    a.Put({0xA3}); a.U32(kData + 4u);                   //    mov [kData+4], eax
+    a.Put({0x83, 0xC0, 0x01});                          //    add eax, 1
+    a.Put({0xC3});                                      //    ret
+    const uint32_t x_end = a.at;
+    a.Org(kW1);
+    a.Put({0x89, 0x25}); a.U32(kData + 8u);             // W1: mov [kData+8], esp   (A1)
+    a.Put({0x59});                                      //     pop ecx (its return address, S1 natively)
+    a.Call(kP);                                         //     call P (P's return slot: A1)
+    a.Put({0xC7, 0x05}); a.U32(kData + 12u); a.U32(1u); //     mov dword [kData+12], 1 (never)
+    a.Put({0xC3});                                      //     ret
+    a.Org(kP);
+    a.Put({0x55, 0x89, 0xE5});                          // P: push ebp; mov ebp, esp
+    a.Call(kW2);                                        //    call W2
+    a.Put({0x5D, 0xC3});                                //    pop ebp; ret
+    const uint32_t p_end = a.at;
+    a.Org(kW2);
+    a.Put({0x8B, 0x25}); a.U32(kData + 8u);             // W2: mov esp, [kData+8]   (A1)
+    a.Put({0x89, 0x0C, 0x24});                          //     mov [esp], ecx
+    a.Put({0xB8}); a.U32(0x99u);                        //     mov eax, 0x99
+    a.Put({0x31, 0xC9});                                //     xor ecx, ecx
+    a.Put({0xC3});                                      //     ret (W1's return address: X)
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    MarkRange(cov, kText, main_end);
+    MarkRange(cov, kX, x_end);
+    MarkRange(cov, kP, p_end);
+    macky::LiftOptions opts;
+    opts.coverage = &cov;
+    opts.extra_roots = {kP};
+    std::vector<uint32_t> entries;
+    macky::LiftResult lifted = LiftForHybrid(pe, "outer_sentinel", opts, entries);
+    LiftedCall call = LoadLiftedModule(dir, "outer_sentinel", lifted.cpp_source);
+    assert(call);
+    entries = {kX, kP};
+    const HybridRun interp = RunHybrid(pe, nullptr, {}, 0x20u);
+    uint32_t got[5]{};
+    std::memcpy(got, interp.data.data(), sizeof(got));
+    assert(got[1] == 0x99u && got[3] == 0u && got[4] == 0x9Au);
+    for (const bool by_return : {true, false}) {
+        const HybridRun native = RunHybrid(pe, call, entries, 0x20u, {}, by_return);
+        assert(native.stats.native_calls == 1 && // X; P never finished (its frame was left without RET)
+               native.stats.interp_handoffs == 2 && native.stats.abandoned_frames == 1);
+        assert(native.stats.outer_returns == (by_return ? 1u : 0u));
+        assert(native.stats.outer_throws == (by_return ? 0u : 1u));
+        assert(native.stats.abandon_returns == 0 && native.stats.abandon_throws == 0);
+        AssertSameState(interp, native, by_return ? "outer sentinel (return)" : "outer sentinel (throw)");
+    }
+    std::cout << "[test_x86_recomp] return to an outer frame from nested lifted code (OuterSentinelReturn), by return and by host throw OK\n";
+}
+
+/**
+ * A guest C++ throw (RaiseException 0xE06D7363 + MSVC-style catch: the outer handler calls
+ * RtlUnwind, then restores ESP/EBP and jumps to the catch continuation in main) that crosses a
+ * lifted frame. Same program as test_x86_hybrid's TestSehCatchThroughRtlUnwind: main 0x401000
+ * (interpreted), inner 0x401032 (lifted), continuation 0x401080, handlers 0x401100 / 0x401180.
+ *  - raise_lifted: inner calls RaiseException itself (s.import_call). The lifted body would go
+ *    on after the import, so the abandon is still a host throw (counted as abandon_throws).
+ *  - raise_interpreted: inner's raising tail never ran per coverage (s.interp): the abandon goes
+ *    back by return.
+ */
+void TestGuestThrowAcrossLiftedFrame(const fs::path& dir) {
+    const std::vector<uint8_t> code = {
+        0x55, 0x89, 0xE5, 0x56, 0x68, 0x00, 0x11, 0x40, 0x00, 0x64, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00,
+        0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, 0x89, 0x25, 0x40, 0x20, 0x40, 0x00, 0x89, 0x2D, 0x44,
+        0x20, 0x40, 0x00, 0xE8, 0x0A, 0x00, 0x00, 0x00, 0xB8, 0xAD, 0x0B, 0x00, 0x00, 0x59, 0x59, 0x5E,
+        0x5D, 0xC3, 0x55, 0x89, 0xE5, 0x68, 0x80, 0x11, 0x40, 0x00, 0x64, 0xFF, 0x35, 0x00, 0x00, 0x00,
+        0x00, 0x64, 0x89, 0x25, 0x00, 0x00, 0x00, 0x00, 0x89, 0x25, 0x48, 0x20, 0x40, 0x00, 0x68, 0x20,
+        0x20, 0x40, 0x00, 0x6A, 0x03, 0x6A, 0x01, 0x68, 0x63, 0x73, 0x6D, 0xE0, 0xFF, 0x15, 0x60, 0x30,
+        0x40, 0x00, 0xB8, 0xD2, 0xBA, 0x00, 0x00, 0xC9, 0xC3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x8B, 0x04, 0x24, 0x64, 0xA3, 0x00, 0x00, 0x00, 0x00, 0x83, 0xC4, 0x08, 0x64, 0x8B, 0x0D, 0x00,
+        0x00, 0x00, 0x00, 0x89, 0x0D, 0x30, 0x20, 0x40, 0x00, 0xB8, 0x0D, 0x60, 0x00, 0x00, 0x5E, 0x5D,
+        0xC3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x55, 0x89, 0xE5, 0x8B, 0x45, 0x08, 0xF7, 0x40, 0x04, 0x06, 0x00, 0x00, 0x00, 0x75, 0x56, 0xFF,
+        0x05, 0x00, 0x20, 0x40, 0x00, 0x8B, 0x08, 0x89, 0x0D, 0x04, 0x20, 0x40, 0x00, 0x8B, 0x48, 0x14,
+        0x89, 0x0D, 0x08, 0x20, 0x40, 0x00, 0x8B, 0x48, 0x10, 0x89, 0x0D, 0x10, 0x20, 0x40, 0x00, 0x68,
+        0x34, 0x12, 0x00, 0x00, 0x50, 0x6A, 0x00, 0xFF, 0x75, 0x0C, 0xFF, 0x15, 0x64, 0x30, 0x40, 0x00,
+        0xA3, 0x14, 0x20, 0x40, 0x00, 0x64, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x89, 0x0D, 0x18, 0x20,
+        0x40, 0x00, 0x8B, 0x25, 0x40, 0x20, 0x40, 0x00, 0x8B, 0x2D, 0x44, 0x20, 0x40, 0x00, 0xB8, 0x80,
+        0x10, 0x40, 0x00, 0xFF, 0xE0, 0xFF, 0x05, 0x1C, 0x20, 0x40, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00,
+        0x5D, 0xC3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x8B, 0x44, 0x24, 0x04, 0xF7, 0x40, 0x04, 0x02, 0x00, 0x00, 0x00, 0x74, 0x16, 0xFF, 0x05, 0x0C,
+        0x20, 0x40, 0x00, 0x8B, 0x4C, 0x24, 0x08, 0x89, 0x0D, 0x50, 0x20, 0x40, 0x00, 0xB8, 0x01, 0x00,
+        0x00, 0x00, 0xC3, 0xFF, 0x05, 0x54, 0x20, 0x40, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3};
+    constexpr uint32_t kInner = 0x00401032u, kInnerRaise = 0x0040104Eu, kInnerEnd = 0x00401069u;
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(code, {"RaiseException", "RtlUnwind"})));
+    struct Run {
+        macky::HybridRunResult res;
+        macky::X86HybridExecutor::LiftedStats stats;
+        std::vector<uint8_t> scratch; // 0x402000..0x402060: what the handlers and the catch wrote
+    };
+    auto run = [&](LiftedCall call, const std::vector<uint32_t>& entries, bool by_return) {
+        macky::X86HybridExecutor exec;
+        assert(exec.LoadPe(pe));
+        exec.SetUnwindByReturn(by_return);
+        if (call) exec.RegisterLiftedFunctions(call, entries);
+        Run r;
+        r.res = exec.RunFromEntry(200000);
+        if (!r.res.error.empty()) std::cerr << "[test_x86_recomp] guest throw: " << r.res.error << "\n";
+        assert(r.res.halted_cleanly && r.res.exit_eax == 0x600Du);
+        r.stats = exec.GetLiftedStats();
+        r.scratch.resize(0x60);
+        assert(exec.ReadGuestBytes(0x00402000u, r.scratch.data(), r.scratch.size()));
+        return r;
+    };
+    const Run interp = run(nullptr, {}, true);
+    auto same = [&](const Run& n, const char* what) {
+        if (n.scratch != interp.scratch || n.res.final_cpu.regs[4] != interp.res.final_cpu.regs[4] ||
+            n.res.final_cpu.regs[5] != interp.res.final_cpu.regs[5]) {
+            std::cerr << "[test_x86_recomp] guest throw differs from the interpreter: " << what << "\n";
+            assert(false);
+        }
+    };
+    for (const bool lifted_raise : {true, false}) {
+        macky::CoverageMap cov;
+        cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+        MarkRange(cov, kText, kInner);
+        MarkRange(cov, kInner, lifted_raise ? kInnerEnd : kInnerRaise);
+        macky::LiftOptions opts;
+        opts.coverage = &cov;
+        std::vector<uint32_t> entries;
+        const std::string name = lifted_raise ? "raise_lifted" : "raise_interpreted";
+        macky::LiftResult lifted = LiftForHybrid(pe, name, opts, entries);
+        LiftedCall call = LoadLiftedModule(dir, name, lifted.cpp_source);
+        assert(call);
+        for (const bool by_return : {true, false}) {
+            const Run native = run(call, {kInner}, by_return);
+            assert(native.stats.native_calls == 1);
+            const bool returns = by_return && !lifted_raise; // only an s.interp call site can return
+            assert(native.stats.abandon_returns == (returns ? 1u : 0u));
+            assert(native.stats.abandon_throws == (returns ? 0u : 1u));
+            same(native, name.c_str());
+        }
+    }
+    std::cout << "[test_x86_recomp] guest C++ throw across a lifted frame (SEH catch above it): import call site throws, s.interp returns OK\n";
 }
 
 int main() {
@@ -2351,6 +2571,8 @@ int main() {
     TestVerifiedRanges(temp_dir);
     TestFramesWithoutReturnAddress(temp_dir);
     TestLongjmpOutOfNestedLiftedFrames(temp_dir);
+    TestOuterSentinelAcrossLiftedFrames(temp_dir);
+    TestGuestThrowAcrossLiftedFrame(temp_dir);
     BenchUnwindOutOfLiftedFrames(temp_dir);
     TestDifferentialNative(temp_dir);
     TestDifferentialRegisterCache(temp_dir);
