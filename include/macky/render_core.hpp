@@ -531,6 +531,8 @@ public:
     using PrepareProgressFn = std::function<void(uint32_t done, uint32_t total)>;
     void SetPrepareProgressCallback(PrepareProgressFn fn);
     GpuShaderCacheStats ShaderCacheStats() const;
+    // Pipelines being compiled off the render thread right now (MACKY_PSO_ASYNC=1; 0 otherwise).
+    int PsoCompilesInFlight() const;
     // False when the draw cannot be expressed (unsupported format / missing data).
     bool Draw(const GpuDrawDesc& desc);
     GpuFeedbackLoopStats FeedbackLoopStats() const;

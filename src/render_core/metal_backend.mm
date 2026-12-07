@@ -5708,6 +5708,10 @@ GpuShaderCacheStats MetalBackend::ShaderCacheStats() const {
     return impl_ ? impl_->cache_stats : GpuShaderCacheStats{};
 }
 
+int MetalBackend::PsoCompilesInFlight() const {
+    return impl_ ? impl_->async_inflight->load(std::memory_order_relaxed) : 0;
+}
+
 std::string MetalBackend::DeviceName() const {
     if (!impl_ || !impl_->device) {
         return "Unknown Metal Device";

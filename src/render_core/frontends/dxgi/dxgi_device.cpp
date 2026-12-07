@@ -457,19 +457,14 @@ namespace {
 // Dev console counters, at most once per second from the presenting thread (never per draw). Same
 // numbers DXGI gives the game: DedicatedVideoMemory and QueryVideoMemoryInfo's LOCAL Budget/Usage.
 void PublishGpuCounters(gpu::GpuDevice& device) {
-    if (!devconsole::CountersEnabled()) return;
     static std::chrono::steady_clock::time_point last;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - last < std::chrono::seconds(1)) return;
-    last = now;
+    if (!devconsole::CountersDue(last)) return;
     const uint64_t ws = device.RecommendedWorkingSet();
     const uint64_t physical = std::max(PhysicalMemory(), ws);
     const uint64_t dedicated = SplitAdapterMemory(ws, physical).dedicated_video;
     const uint64_t used = MetalCurrentAllocatedSize();
-    devconsole::PublishCounter("gpu.mem.used_mib", static_cast<double>(used / kMiB));
-    devconsole::PublishCounter("gpu.mem.dedicated_mib", static_cast<double>(dedicated / kMiB));
     const uint64_t budget = LocalVideoMemoryBudget(physical, ws, dedicated, used, ProcessPhysFootprint());
-    devconsole::PublishCounter("gpu.mem.budget_mib", static_cast<double>(budget / kMiB));
+    devconsole::PublishGpuMemory(used, budget, dedicated);
     gpu::GpuCompiler& c = device.Compiler();
     const size_t built = c.PrecompiledCount(), hits = c.ArchiveHitCount();
     devconsole::PublishCounter("pipeline.cache.hits", static_cast<double>(hits));

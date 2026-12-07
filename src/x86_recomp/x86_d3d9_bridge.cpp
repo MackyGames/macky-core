@@ -10,6 +10,7 @@
 #include "macky/d3d9_softraster.hpp"
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/dev_console.hpp"
+#include "macky/dxgi/dxgi_device.hpp"
 #include "macky/host_cursor.hpp"
 #include "macky/render_core.hpp"
 #include "macky/shader_ir_interp.hpp"
@@ -458,6 +459,7 @@ struct Bridge {
     // CreateTexture fails, so the budget must be finite and consistent with GetAvailableTextureMem.
     static constexpr uint64_t kVramBudget = macky::kMax32BitReportedVramBytes;
     uint64_t vram_used = 0;
+    std::chrono::steady_clock::time_point counters_last{};  // dev console per-second counters (PublishGpuCounters)
     DeviceState dev;
 
     // Software capture (MACKY_DUMP_FRAMES=N): every Nth frame is drawn by the reference
@@ -1873,6 +1875,26 @@ softraster::Target& TargetFor(Bridge& b, uint32_t surface);
 void SyncToCpu(Bridge& b, uint32_t surface);
 Bridge::GpuTarget* SyncToGpu(Bridge& b, uint32_t surface);
 
+// Dev console counters, at most once per second from the presenting thread (never per draw); off
+// costs one relaxed load. Same names as the DXGI presenter (DxgiSwapChain::Present).
+// gpu.mem.budget_mib / dedicated_mib are what D3D9 tells the game, not DXGI's figures: the whole
+// reported VRAM (kVramBudget, 2047 MB: the same number GetAvailableTextureMem counts down from,
+// GetAvailableTextureMem = budget - vram_used), where DXGI derives them from the Mac's working
+// set and RAM. used_mib is the real MTLDevice.currentAllocatedSize, as in DXGI. Pipeline numbers
+// come from the D3D9 Metal backend's own counters: cache.hits/misses = pipelines created from /
+// not found in the binary archive (the DXGI meaning), msl.refusals = translations skipped
+// because an earlier run remembered a refusal, compile.inflight = off-thread compiles running.
+void PublishGpuCounters(Bridge& b) {
+    if (!macky::devconsole::CountersDue(b.counters_last)) return;
+    macky::devconsole::PublishGpuMemory(macky::dxgi::MetalCurrentAllocatedSize(), Bridge::kVramBudget, Bridge::kVramBudget);
+    if (!b.gpu) return;
+    const macky::GpuShaderCacheStats c = b.gpu->ShaderCacheStats();
+    macky::devconsole::PublishCounter("pipeline.cache.hits", static_cast<double>(c.pipeline_hits));
+    macky::devconsole::PublishCounter("pipeline.cache.misses", static_cast<double>(c.pipeline_misses));
+    macky::devconsole::PublishCounter("pipeline.compile.inflight", static_cast<double>(b.gpu->PsoCompilesInFlight()));
+    macky::devconsole::PublishCounter("pipeline.msl.refusals", static_cast<double>(c.msl_negative_hits));
+}
+
 // P0.5: one compact stderr line for a frame that had fallbacks or dropped draws, then the
 // counters restart. To keep a 60 Hz log readable it prints the first 16 such frames, any frame
 // whose set of reasons changed, and every 300th frame; the counts always cover this frame only.
@@ -2084,6 +2106,7 @@ uint32_t PresentFrame(Bridge& b) {
         b.PrintDiscards("cuadro");
     }
     macky::devconsole::PublishFrame(b.dev.draws);
+    PublishGpuCounters(b);
     b.dev.draws = 0;
     b.gpu_draws = b.cpu_draws = b.gpu_fallbacks = 0;
     // Virtual vsync. D3DPRESENT_PARAMETERS.PresentationInterval (pp[13]): DEFAULT (0) and ONE (1)

@@ -333,6 +333,9 @@ inline void PublishFrame(uint64_t draws_in_frame = kDrawsUnknown) {
 //   pipeline.cache.misses       pipelines compiled from scratch         DxgiSwapChain::Present
 //   pipeline.compile.inflight   guarded Metal compiles running now      DxgiSwapChain::Present
 //   cpu.exceptions              guest exceptions delivered + raised     x64_d3d12_bridge OnPresent
+// The x86 D3D9 bridge (X86D3D9 Present) publishes the same gpu.mem.* and pipeline.cache.* /
+// pipeline.compile.inflight names (values: see there) plus pipeline.msl.refusals (MSL translations
+// skipped because an earlier run remembered a refusal).
 inline void PublishCounter(const char* name, double value) {
     detail::CounterTable* t = detail::g_counters.load(std::memory_order_relaxed);
     if (t) t->Set(name, value);
@@ -340,6 +343,26 @@ inline void PublishCounter(const char* name, double value) {
 
 // True while the console is on: lets a bridge skip gathering a counter's value (one relaxed load).
 inline bool CountersEnabled() { return detail::g_counters.load(std::memory_order_relaxed) != nullptr; }
+
+// Gate for per-second counters, called once per Present by the presenting thread: false (after one
+// relaxed load and a branch) while the console is off, or when `last` is less than a second old;
+// otherwise stores now in `last` and returns true. `last` belongs to the caller (one per presenter).
+inline bool CountersDue(std::chrono::steady_clock::time_point& last) {
+    if (!CountersEnabled()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(1)) return false;
+    last = now;
+    return true;
+}
+
+// The three gpu.mem.* counters, from byte values (shown in MiB). Shared by every presenter so
+// the names and units cannot drift apart.
+inline void PublishGpuMemory(uint64_t used_bytes, uint64_t budget_bytes, uint64_t dedicated_bytes) {
+    constexpr uint64_t kMiB = 1ull << 20;
+    PublishCounter("gpu.mem.used_mib", static_cast<double>(used_bytes / kMiB));
+    PublishCounter("gpu.mem.dedicated_mib", static_cast<double>(dedicated_bytes / kMiB));
+    PublishCounter("gpu.mem.budget_mib", static_cast<double>(budget_bytes / kMiB));
+}
 
 // Frame budget used for hitches, in ms; 0 = the display's refresh interval (60 Hz when unknown).
 // Thread safe; takes effect on the next refresh. Off: just stores a number.

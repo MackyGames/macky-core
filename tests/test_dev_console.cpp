@@ -237,6 +237,20 @@ void TestCounters() {
     // Off: nothing is created and publishing is a no-op.
     CHECK(!CountersEnabled());
     PublishCounter("gpu.mem.used_mib", 1.0);
+    std::chrono::steady_clock::time_point last{};
+    CHECK(!CountersDue(last) && last.time_since_epoch().count() == 0);   // off: not due, nothing stored
+    PublishGpuMemory(1 << 20, 1 << 20, 1 << 20);
+    {
+        detail::CounterTable on;
+        detail::g_counters.store(&on, std::memory_order_release);
+        CHECK(CountersDue(last));    // first call is due
+        CHECK(!CountersDue(last));   // under a second later: not due
+        PublishGpuMemory(5ull << 20, 7ull << 20, 9ull << 20);
+        std::vector<CounterValue> g = on.Snapshot();
+        CHECK(g.size() == 3 && g[0].name == "gpu.mem.budget_mib" && g[0].value == 7 && g[1].name == "gpu.mem.dedicated_mib" &&
+              g[1].value == 9 && g[2].name == "gpu.mem.used_mib" && g[2].value == 5);
+        detail::g_counters.store(nullptr, std::memory_order_release);
+    }
     detail::CounterTable t;
     t.Set("gpu.mem.used_mib", 512);
     t.Set("gpu.mem.budget_mib", 9000);

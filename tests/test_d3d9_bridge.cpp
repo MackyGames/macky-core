@@ -15,7 +15,9 @@
 #include "macky/win32_system.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/d3d9_softraster.hpp"
+#include "macky/dev_console.hpp"
 #include "macky/render_core.hpp"
+#include <set>
 #include "macky/x86_hybrid.hpp"
 
 #include <algorithm>
@@ -880,7 +882,23 @@ void LockRangeFrame(Script& s, Env& env, Lot4& lot) {
         ExpectPx(lot, "READONLY lock wrote nothing back", 315, 315, 0u);
     });
     s.ComOk(env.dev_gpu, kEndScene, {});
+    // Dev console on: this Present publishes the GPU counters (once per second, the first Present is due).
+    s.Host([] {
+        static macky::devconsole::detail::CounterTable table;
+        macky::devconsole::detail::g_counters.store(&table, std::memory_order_release);
+    });
     s.ComOk(env.dev_gpu, kPresent, [] { return std::vector<uint32_t>{0u, 0u, 0u, 0u}; });
+    s.Host([] {
+        auto* t = macky::devconsole::detail::g_counters.exchange(nullptr, std::memory_order_acq_rel);
+        assert(t);
+        std::set<std::string> names;
+        for (const auto& c : t->Snapshot()) names.insert(c.name);
+        for (const char* n : {"gpu.mem.used_mib", "gpu.mem.budget_mib", "gpu.mem.dedicated_mib", "pipeline.cache.hits",
+                              "pipeline.cache.misses", "pipeline.compile.inflight", "pipeline.msl.refusals"}) {
+            if (!names.count(n)) { std::cerr << "missing counter " << n << "\n"; assert(false); }
+        }
+        assert(t->Snapshot().size() == 7);
+    });
     s.Host([] { std::cout << "[test_d3d9_bridge] lock_range: VB / IB Lock(offset, size) and READONLY on Metal OK.\n"; });
 }
 
