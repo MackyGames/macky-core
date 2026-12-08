@@ -193,11 +193,64 @@ void NotePump() {
 }
 std::atomic<bool> g_dump_device_paused{false}; // see DirectSoundPauseDumpDevice()
 
+// Where one source channel of a multichannel buffer lands in the 8-channel mix
+// ([0]=FL [1]=FR [2]=C [3]=LFE [4]=Ls [5]=Rs [6]=Lb [7]=Rb). A back centre feeds both backs.
+struct ChannelTap {
+    int8_t dest[2] = {-1, -1};
+    float weight[2] = {0.0f, 0.0f};
+};
+
+// Windows' speakers for a multichannel WAVE_FORMAT_PCM buffer (no mask) by channel count.
+DWORD DefaultChannelMask(uint16_t channels) {
+    switch (channels) {
+    case 3: return 0x7u;   // FL FR FC
+    case 4: return 0x33u;  // quad: FL FR BL BR
+    case 5: return 0x37u;  // FL FR FC BL BR
+    case 6: return 0x3Fu;  // 5.1: FL FR FC LFE BL BR
+    case 7: return 0x13Fu; // 5.1 + back centre
+    case 8: return 0x63Fu; // 7.1 surround: FL FR FC LFE BL BR SL SR
+    default: return 0x3u;
+    }
+}
+
+// Channel n takes the n-th set bit of the mask, as on Windows; channels past the mask's bits and
+// speakers the mix has no place for (top speakers) stay silent.
+std::vector<ChannelTap> BuildChannelTaps(uint16_t channels, DWORD mask) {
+    std::vector<ChannelTap> taps(channels);
+    uint16_t ch = 0;
+    for (uint32_t bit = 0; bit < 32 && ch < channels; ++bit) {
+        const DWORD speaker = 1u << bit;
+        if (!(mask & speaker)) continue;
+        ChannelTap& t = taps[ch++];
+        auto one = [&t](int8_t d) { t.dest[0] = d; t.weight[0] = 1.0f; };
+        switch (speaker) {
+        case SPEAKER_FRONT_LEFT: case SPEAKER_FRONT_LEFT_OF_CENTER: one(0); break;
+        case SPEAKER_FRONT_RIGHT: case SPEAKER_FRONT_RIGHT_OF_CENTER: one(1); break;
+        case SPEAKER_FRONT_CENTER: one(2); break;
+        case SPEAKER_LOW_FREQUENCY: one(3); break;
+        case SPEAKER_SIDE_LEFT: one(4); break;
+        case SPEAKER_SIDE_RIGHT: one(5); break;
+        case SPEAKER_BACK_LEFT: one(6); break;
+        case SPEAKER_BACK_RIGHT: one(7); break;
+        case SPEAKER_BACK_CENTER:
+            t.dest[0] = 6; t.dest[1] = 7; t.weight[0] = t.weight[1] = 0.707f;
+            break;
+        default: break;
+        }
+    }
+    return taps;
+}
+
 class DirectSoundBufferImpl final : public IDirectSoundBuffer, public IDirectSound3DBuffer, public IDirectSound3DListener {
 public:
-    DirectSoundBufferImpl(std::shared_ptr<CoreAudioMixer> mixer, const WAVEFORMATEX& fmt, DWORD size_bytes, bool primary, bool ctrl3d)
+    // `channel_mask` is WAVEFORMATEXTENSIBLE::dwChannelMask, 0 for the default of the channel count.
+    DirectSoundBufferImpl(std::shared_ptr<CoreAudioMixer> mixer, const WAVEFORMATEX& fmt, DWORD size_bytes, bool primary, bool ctrl3d,
+                          DWORD channel_mask = 0)
         : mixer_(std::move(mixer)), format_(fmt), original_rate_(fmt.nSamplesPerSec), buffer_(size_bytes, 0), is_primary_(primary) {
         src3d_.enabled = ctrl3d;
+        if (format_.nChannels > 2) {
+            taps_ = BuildChannelTaps(format_.nChannels, channel_mask ? channel_mask : DefaultChannelMask(format_.nChannels));
+        }
     }
 
     ~DirectSoundBufferImpl() override;
@@ -452,6 +505,11 @@ public:
             const size_t idx = static_cast<size_t>(play_frame_pos_);
             const float frac = static_cast<float>(play_frame_pos_ - static_cast<double>(idx));
             const size_t next = (idx + 1 < total_frames) ? idx + 1 : (looping ? 0 : idx);
+            if (!taps_.empty()) {
+                MixMultichannelFrameLocked(idx, next, frac, spatial, base_gain, ch_gain, &out_8ch[i * 8]);
+                play_frame_pos_ += step;
+                continue;
+            }
             float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
             DecodeFrameLocked(idx, l0, r0);
             DecodeFrameLocked(next, l1, r1);
@@ -480,6 +538,43 @@ public:
     }
 
 private:
+    float DecodeSampleLocked(size_t idx, uint32_t ch) const {
+        const uint8_t* p = buffer_.data() + idx * format_.nBlockAlign;
+        if (format_.wBitsPerSample == 16) {
+            int16_t s = 0;
+            std::memcpy(&s, p + ch * 2u, 2);
+            return static_cast<float>(s) / 32768.0f;
+        }
+        if (format_.wBitsPerSample == 8) return (static_cast<float>(p[ch]) - 128.0f) / 128.0f;
+        return 0.0f;
+    }
+
+    // A frame of a buffer with more than two channels: each channel goes to its speaker (taps_).
+    // Pan is a stereo control (DirectSound refuses CTRLPAN on these buffers), so only the volume
+    // applies. A 3D buffer hears the average of its non-LFE channels (DirectSound wants them mono).
+    void MixMultichannelFrameLocked(size_t idx, size_t next, float frac, bool spatial, float base_gain,
+                                    const float* spatial_gain, float* out) const {
+        const uint32_t channels = static_cast<uint32_t>(taps_.size());
+        if (static_cast<uint32_t>(format_.wBitsPerSample / 8u) * channels > format_.nBlockAlign) return;
+        float mono = 0.0f;
+        uint32_t mono_n = 0;
+        for (uint32_t c = 0; c < channels; ++c) {
+            const ChannelTap& t = taps_[c];
+            if (t.dest[0] < 0) continue;
+            const float s0 = DecodeSampleLocked(idx, c);
+            const float s = s0 + (DecodeSampleLocked(next, c) - s0) * frac;
+            if (spatial) {
+                if (t.dest[0] != 3) { mono += s; ++mono_n; }
+                continue;
+            }
+            for (int k = 0; k < 2 && t.dest[k] >= 0; ++k) out[t.dest[k]] += s * t.weight[k] * base_gain;
+        }
+        if (spatial && mono_n > 0) {
+            mono /= static_cast<float>(mono_n);
+            for (int c = 0; c < 8; ++c) out[c] += mono * spatial_gain[c];
+        }
+    }
+
     void DecodeFrameLocked(size_t idx, float& l, float& r) const {
         const uint8_t* p = buffer_.data() + idx * format_.nBlockAlign;
         if (format_.wBitsPerSample == 16) {
@@ -518,6 +613,7 @@ private:
     WAVEFORMATEX format_{};
     DWORD original_rate_ = 0;
     std::vector<uint8_t> buffer_;
+    std::vector<ChannelTap> taps_; // empty for mono and stereo (DecodeFrameLocked)
     bool is_primary_ = false;
     std::atomic<bool> playing_{false};
     std::atomic<bool> looping_{false};
@@ -1124,8 +1220,12 @@ public:
         const bool is_primary = (desc->dwFlags & DSBCAPS_PRIMARYBUFFER) != 0;
         const bool ctrl3d = (desc->dwFlags & DSBCAPS_CTRL3D) != 0;
         WAVEFORMATEX fmt{};
+        DWORD channel_mask = 0;
         if (desc->lpwfxFormat) {
             fmt = *desc->lpwfxFormat;
+            if (fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt.cbSize >= 22) {
+                channel_mask = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(desc->lpwfxFormat)->dwChannelMask;
+            }
         } else {
             fmt.wFormatTag = 1;
             fmt.nChannels = 2;
@@ -1136,7 +1236,7 @@ public:
         }
         const DWORD size = is_primary ? 4096u : desc->dwBufferBytes;
         // Buffers share the mixer, so it outlives an IDirectSound released before them.
-        auto* buf = new DirectSoundBufferImpl(mixer_, fmt, size, is_primary, ctrl3d);
+        auto* buf = new DirectSoundBufferImpl(mixer_, fmt, size, is_primary, ctrl3d, channel_mask);
         mixer_->RegisterBuffer(buf);
         *pp_dsb = buf;
         return DS_OK;

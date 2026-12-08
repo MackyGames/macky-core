@@ -724,6 +724,96 @@ void TestDroppedCounters(const fs::path& tmp) {
     macky::devconsole::detail::g_counters.store(nullptr, std::memory_order_release);
 }
 
+// Fills every frame of a 16-bit `channels` buffer: `value` on channel `ch`, 0 on the others.
+void FillOneChannel16(macky::IDirectSoundBuffer* buf, uint16_t channels, uint16_t ch, int16_t value) {
+    void* p = nullptr;
+    macky::DWORD n = 0;
+    CHECK(buf->Lock(0, 0, &p, &n, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+    auto* s = static_cast<int16_t*>(p);
+    for (macky::DWORD i = 0; i < n / 2; ++i) s[i] = (i % channels) == ch ? value : int16_t{0};
+    CHECK(buf->Unlock(p, n, nullptr, 0) == macky::DS_OK);
+}
+
+macky::WAVEFORMATEXTENSIBLE Extensible(uint16_t channels, uint32_t mask) {
+    macky::WAVEFORMATEXTENSIBLE x{};
+    x.Format = Pcm(channels, 44100, 16);
+    x.Format.wFormatTag = macky::WAVE_FORMAT_EXTENSIBLE;
+    x.Format.cbSize = 22;
+    x.wValidBitsPerSample = 16;
+    x.dwChannelMask = mask;
+    return x;
+}
+
+// Sims 2 with "SoundOutputMode 5.1" in userProps.xml (Options > Sound, button 0xa04 at 0x525986):
+// EA's SND mixer probes 1/2/4/6-channel streams (0x10a821f -> 0x10a7eef), the shim accepts all, so
+// it streams a 6-channel WAVEFORMATEXTENSIBLE (mask 0x3F, 12-byte frames) and pans every
+// non-positional sound to its 0-degree speaker (0x10a7da2, pan tables at 0x10a79e2): the front
+// centre. The mixer decoded only the first two samples of each frame, so UI clicks (centred) were
+// silent while the stereo music (front left/right) played. Every channel must reach the device:
+// on a stereo device the centre goes to both sides at -3 dB, the backs to their side, the LFE is
+// dropped (ITU downmix).
+void TestMultichannelBufferKeepsEveryChannel() {
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    ds->UseExternalClock();
+    constexpr float kHalf = 0.5f;
+    constexpr float kMinus3dB = 0.707f;
+    float l = 0.0f, r = 0.0f;
+
+    // 5.1 extensible, as SND creates it: FL FR FC LFE BL BR.
+    macky::WAVEFORMATEXTENSIBLE x51 = Extensible(6, 0x3F);
+    macky::IDirectSoundBuffer* s51 = MakeBuffer(ds, x51.Format, 4096 * 12);
+    CHECK(s51->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    FillOneChannel16(s51, 6, 2, 16384); // a centred UI click
+    RenderLast(ds, 441, l, r);
+    CHECK(Near(l, kHalf * kMinus3dB) && Near(r, kHalf * kMinus3dB));
+    FillOneChannel16(s51, 6, 0, 16384); // front left (the music)
+    RenderLast(ds, 441, l, r);
+    CHECK(Near(l, kHalf) && r == 0.0f);
+    FillOneChannel16(s51, 6, 1, 16384); // front right
+    RenderLast(ds, 441, l, r);
+    CHECK(l == 0.0f && Near(r, kHalf));
+    FillOneChannel16(s51, 6, 5, 16384); // back right
+    RenderLast(ds, 441, l, r);
+    CHECK(l == 0.0f && Near(r, kHalf * kMinus3dB));
+    FillOneChannel16(s51, 6, 3, 16384); // LFE: not in a stereo downmix
+    RenderLast(ds, 441, l, r);
+    CHECK(l == 0.0f && r == 0.0f);
+    // Buffer volume applies to every channel; the cursor counts 12-byte frames.
+    FillOneChannel16(s51, 6, 2, 16384);
+    CHECK(s51->SetVolume(-600) == macky::DS_OK);
+    RenderLast(ds, 441, l, r);
+    CHECK(Near(l, kHalf * kMinus3dB * std::pow(10.0f, -0.3f)) && Near(r, l));
+    CHECK(s51->SetCurrentPosition(0) == macky::DS_OK);
+    ds->AdvanceClock(441);
+    std::vector<float> drain(441 * 2);
+    CHECK(ds->ReadMixedOutput(drain.data(), 441) == 441);
+    macky::DWORD play = 0;
+    CHECK(s51->GetCurrentPosition(&play, nullptr) == macky::DS_OK && play == 441u * 12u);
+    s51->Release();
+
+    // The mask decides, not the channel count: 4 channels FL FR FC LFE (the default for 4 would
+    // put channel 2 at the back left).
+    macky::WAVEFORMATEXTENSIBLE x4 = Extensible(4, 0x0F);
+    macky::IDirectSoundBuffer* s4 = MakeBuffer(ds, x4.Format, 4096 * 8);
+    FillOneChannel16(s4, 4, 2, 16384);
+    CHECK(s4->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    RenderLast(ds, 441, l, r);
+    CHECK(Near(l, kHalf * kMinus3dB) && Near(r, kHalf * kMinus3dB));
+    s4->Release();
+
+    // Plain PCM with 6 channels takes the Windows default (5.1: FL FR FC LFE BL BR).
+    macky::WAVEFORMATEX pcm6 = Pcm(6, 44100, 16);
+    macky::IDirectSoundBuffer* p6 = MakeBuffer(ds, pcm6, 4096 * 12);
+    FillOneChannel16(p6, 6, 2, 16384);
+    CHECK(p6->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    RenderLast(ds, 441, l, r);
+    CHECK(Near(l, kHalf * kMinus3dB) && Near(r, kHalf * kMinus3dB));
+    p6->Release();
+
+    ds->Release();
+}
+
 } // namespace
 
 int main() {
@@ -745,6 +835,7 @@ int main() {
     TestWallClockNoWaitKeepsCadence(tmp);
     TestNoWaitSkipsOnlyBeyondPending(tmp);
     TestDroppedCounters(tmp);
+    TestMultichannelBufferKeepsEveryChannel();
 
     fs::remove_all(tmp);
     std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";

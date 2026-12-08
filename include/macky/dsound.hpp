@@ -69,6 +69,33 @@ struct WAVEFORMATEX {
     uint16_t cbSize;
 };
 
+// Multichannel formats. A buffer with more than two channels is mixed channel by channel by its
+// speaker position (WAVEFORMATEXTENSIBLE::dwChannelMask, or the Windows default for the channel
+// count), then downmixed to the device: never only the first two samples of each frame.
+inline constexpr uint16_t WAVE_FORMAT_PCM = 0x0001u;
+inline constexpr uint16_t WAVE_FORMAT_EXTENSIBLE = 0xFFFEu;
+inline constexpr DWORD SPEAKER_FRONT_LEFT = 0x1u;
+inline constexpr DWORD SPEAKER_FRONT_RIGHT = 0x2u;
+inline constexpr DWORD SPEAKER_FRONT_CENTER = 0x4u;
+inline constexpr DWORD SPEAKER_LOW_FREQUENCY = 0x8u;
+inline constexpr DWORD SPEAKER_BACK_LEFT = 0x10u;
+inline constexpr DWORD SPEAKER_BACK_RIGHT = 0x20u;
+inline constexpr DWORD SPEAKER_FRONT_LEFT_OF_CENTER = 0x40u;
+inline constexpr DWORD SPEAKER_FRONT_RIGHT_OF_CENTER = 0x80u;
+inline constexpr DWORD SPEAKER_BACK_CENTER = 0x100u;
+inline constexpr DWORD SPEAKER_SIDE_LEFT = 0x200u;
+inline constexpr DWORD SPEAKER_SIDE_RIGHT = 0x400u;
+
+// Host layout (Format is 20 bytes here, 18 in a guest's packed struct: a bridge copies the fields).
+// DSBUFFERDESC::lpwfxFormat may point at the Format of one of these when wFormatTag is
+// WAVE_FORMAT_EXTENSIBLE and cbSize >= 22, as on Windows.
+struct WAVEFORMATEXTENSIBLE {
+    WAVEFORMATEX Format;
+    uint16_t wValidBitsPerSample;
+    uint32_t dwChannelMask;
+    uint8_t SubFormat[16];
+};
+
 struct DSBUFFERDESC {
     DWORD dwSize;
     DWORD dwFlags;

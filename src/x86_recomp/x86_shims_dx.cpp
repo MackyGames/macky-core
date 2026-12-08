@@ -827,7 +827,10 @@ uint32_t EnsureDsoundVtable(X86HybridExecutor& exec, const std::shared_ptr<Direc
             return true;
         }
         DSBUFFERDESC desc{};
-        WAVEFORMATEX wfx{};
+        // Always a full extensible struct on the host: the native side reads dwChannelMask past
+        // Format when the tag is WAVE_FORMAT_EXTENSIBLE (Sims 2's 5.1 stream, 0x10a7eef).
+        WAVEFORMATEXTENSIBLE wfxe{};
+        WAVEFORMATEX& wfx = wfxe.Format;
         uint32_t wfx_va = 0;
         e.ReadGuestU32(desc_va + 0u, desc.dwSize);
         e.ReadGuestU32(desc_va + 4u, desc.dwFlags);
@@ -836,14 +839,23 @@ uint32_t EnsureDsoundVtable(X86HybridExecutor& exec, const std::shared_ptr<Direc
         e.ReadGuestU32(desc_va + 16u, wfx_va);
         if (wfx_va) {
             e.ReadGuestBytes(wfx_va, &wfx, 18u);
+            if (wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.cbSize >= 22u) {
+                // Guest layout (packed): wValidBitsPerSample at +18, dwChannelMask at +20, SubFormat at +24.
+                e.ReadGuestBytes(wfx_va + 18u, &wfxe.wValidBitsPerSample, 2u);
+                e.ReadGuestU32(wfx_va + 20u, wfxe.dwChannelMask);
+                e.ReadGuestBytes(wfx_va + 24u, wfxe.SubFormat, 16u);
+            } else if (wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+                wfx.cbSize = 0; // no extension to read: the channel count's default speakers
+            }
             desc.lpwfxFormat = &wfx;
         }
         IDirectSoundBuffer* native_dsb = nullptr;
         const HRESULT hr = it->second->CreateSoundBuffer(&desc, &native_dsb, nullptr);
         if (AudioTraceOn())
-            std::fprintf(stderr, "[audio-trace] CreateSoundBuffer flags=0x%x bytes=%u fmt=%s tag=%u ch=%u rate=%u bits=%u align=%u avg=%u cb=%u\n",
+            std::fprintf(stderr, "[audio-trace] CreateSoundBuffer flags=0x%x bytes=%u fmt=%s tag=%u ch=%u rate=%u bits=%u align=%u avg=%u cb=%u mask=0x%x\n",
                          desc.dwFlags, desc.dwBufferBytes, wfx_va ? "yes" : "no", wfx.wFormatTag, wfx.nChannels,
-                         wfx.nSamplesPerSec, wfx.wBitsPerSample, wfx.nBlockAlign, wfx.nAvgBytesPerSec, wfx.cbSize);
+                         wfx.nSamplesPerSec, wfx.wBitsPerSample, wfx.nBlockAlign, wfx.nAvgBytesPerSec, wfx.cbSize,
+                         wfxe.dwChannelMask);
         if (hr != DS_OK || !native_dsb) {
             e.WriteGuestU32(pp_dsb, 0u);
             cpu.regs[0] = static_cast<uint32_t>(hr);
