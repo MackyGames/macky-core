@@ -4,8 +4,9 @@ build/
 *.a
 *.metallib
 
-# Worktrees de agentes de Claude Code
+# Worktrees y ajustes locales de Claude Code
 .claude/worktrees/
+.claude/settings.local.json
 
 # Clones de solo lectura de proyectos de referencia (tools/referentes.sh)
 /referentes/
