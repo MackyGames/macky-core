@@ -20,7 +20,7 @@ La KB no cubre Game Center, Modo Juego ni la app Juegos (`kb search "game center
   1. **Modo Juego:** `LSSupportsGameMode = true` (macOS 26+) en el `Info.plist`; se activa en pantalla completa y da prioridad de CPU/GPU y Bluetooth al doble de frecuencia para mandos y AirPods [doc: F7, F9]. `GCSupportsGameMode` es de iOS, no del Mac [doc: F8].
   2. **Mandos por GameController.framework:** hoy leemos por SDL2 (que por debajo es SDL3 y ya enlaza GameController) [código]. Leer directo da la personalización de Ajustes > Controles de juego y el botón Home de macOS 27 [SDK].
   3. **Metal Performance HUD** (`MTL_HUD_ENABLED=1`) para medir y para ver si Modo Juego está activo [doc: F10].
-- **La app Juegos:** Apple solo documenta la entrada por App Store Connect; si un `.app` Developer ID o ad hoc aparece en la Biblioteca **no está documentado** y las fuentes secundarias se contradicen (§1.2). Se resuelve mirando la app Juegos con `TheSims2.app` instalado.
+- **La app Juegos:** Apple solo documenta la entrada por App Store Connect, pero **un `.app` ad hoc sí aparece**: el 2026-12-09 Esteban vio `TheSims2.app` (firma ad hoc, `LSApplicationCategoryType` de juego) en "Continuar jugando" de la app Juegos (§1.2). Falta saber qué lo decide (categoría o solo haberlo abierto).
 - **Para repartir los juegos a otras personas** hace falta la cuenta de desarrollador (USD 99/año), Developer ID y notarización. El punto delicado es que el módulo ARM64 que genera "Preparando el juego" se firma en el Mac del usuario y pide `disable-library-validation` (§6.2, §7.2).
 - **Guardado en iCloud:** el modelo actual (`~/Documents/Games`) sigue sirviendo. GameSave (macOS 26) es mejor en conflictos, pero pide cuenta, Developer ID y provisioning profile (§5.4).
 - **El mayor riesgo no es técnico:** el `.app` se llama "The Sims 2". Antes de distribuir firmado, cambiar a nombre propio de MackyGames (§7.4).
@@ -43,6 +43,7 @@ La KB no cubre Game Center, Modo Juego ni la app Juegos (`kb search "game center
 - **Para un juego Developer ID o ad hoc, Apple no dice nada** [no encontrado]. Ninguna página liga `LSApplicationCategoryType` con la Biblioteca [no encontrado].
 - Fuentes secundarias se contradicen: la reseña de macOS 26 de MacStories dice que la Biblioteca del Mac lista juegos que no son de la Mac App Store, como los de Steam [secundaria: S1]; un hilo de MacRumors reporta que los de Steam, Epic y GOG no aparecían [secundaria: S2].
 - **Hipótesis a probar** [inferido]: si la Biblioteca lista apps locales, lo más probable es que use la categoría del `Info.plist` (`LSApplicationCategoryType`), que `TheSims2.app` ya declara. Se comprueba sin abrir el juego: con `TheSims2.app` en `/Applications`, abrir la app Juegos y mirar la Biblioteca. Esto requiere el sí de Esteban solo para abrir la app Juegos, no el juego.
+- **Visto en vivo (2026-12-09, captura de Esteban):** `TheSims2.app`, firmado ad hoc y con categoría de juego en el `Info.plist`, sale en "Continuar jugando" de la app Juegos, junto a juegos de la App Store y de Apple Arcade. Queda por probar sin la categoría para saber si es ella o el solo uso lo que lo mete ahí [verificado en vivo].
 
 ### 1.3 Qué hace falta para cada cosa
 
@@ -221,7 +222,7 @@ Fuentes de la tabla: capacidades del portal en Xcode 27.2 (`DVTPortalCachedPorta
 ### 6.5 Orden recomendado (de lo más barato y seguro a lo más caro)
 
 1. **Info.plist completo en todos los juegos** (categoría + `LSSupportsGameMode` + `GCSupportedGameControllers` + `LSMinimumSystemVersion` 26.0), vía una función CMake común. Cero dinero, cero cuentas, se prueba en una tarde con el HUD. Da Modo Juego en pantalla completa y, si la app Juegos lista apps locales de categoría juego, la entrada en su Biblioteca (§1.2, por probar).
-2. **Mando por GameController en macky-core** (`macky/gamepad.hpp`) y DInput8 encima. Cero dinero. Da personalización del sistema, Home, DualSense/Switch Pro bien nombrados y vibración más adelante.
+2. **Mando por GameController en macky-core** (`macky/gamepad.hpp`) y DInput8 encima. Cero dinero. Da personalización del sistema, Home, DualSense/Switch Pro bien nombrados y vibración más adelante. **Decisión de Esteban (2026-12-09): pendiente hasta trabajar un juego que lo necesite, como Prince of Persia (`pop-trilogy-mac`).**
 3. **Documentar Metal Performance HUD** (`MTL_HUD_ENABLED=1`) en `docs/medicion.md` y, si se quiere, un ítem de menú de la consola de desarrollo. Gratis.
 4. **Cuenta de desarrollador + Developer ID + notarización.** USD 99/año. Es lo que hace falta para repartir los juegos a otras personas sin el "Abrir de todos modos", y es requisito de todo lo que sigue. Antes: resolver qué entitlements necesita el módulo ARM64 generado localmente (§7.2).
 5. **GameSave para partidas en iCloud** solo si el modelo actual (`~/Documents/Games` + "Mantener descargado") da problemas reales. Requiere el paso 4 y un provisioning profile.
