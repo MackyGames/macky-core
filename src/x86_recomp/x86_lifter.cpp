@@ -2522,12 +2522,26 @@ private:
     // scale 4, no base, index != esp). The table length is unknown: entries are taken while they point
     // into executable code within 128 KB of the function (jump tables end where byte-index tables or
     // data begin) and only those whose first instruction ran count. Capped at 1024 entries.
+    // Without exec bits (static lifting) every entry counts, and MSVC's bounds check before the jump
+    // (X86JumpTableBound) gives the length: entries the check rules out are skipped, not a stop.
     std::vector<uint32_t> SwitchTableTargets(uint32_t va, uint32_t entry) const {
         std::vector<uint32_t> out;
         const uint8_t* p = pe_.DataAtVa(va, 7);
         if (!p || p[0] != 0xFF || p[1] != 0x24 || (p[2] & 0xC7u) != 0x85u || ((p[2] >> 3) & 7u) == 4u) return out;
         uint32_t table = 0;
         std::memcpy(&table, p + 3, 4);
+        const bool have_bits = opt_.coverage && opt_.coverage->HasExecBits();
+        const uint32_t bound = have_bits ? 0u : X86JumpTableBound(pe_, va);
+        if (bound) {
+            for (uint32_t i = 0; i < bound; ++i) {
+                const uint8_t* q = pe_.DataAtVa(table + 4u * i, 4);
+                if (!q) break;
+                uint32_t t = 0;
+                std::memcpy(&t, q, 4);
+                if (InExec(t)) out.push_back(t);
+            }
+            return out;
+        }
         for (uint32_t i = 0; i < 1024; ++i) {
             const uint8_t* q = pe_.DataAtVa(table + 4u * i, 4);
             if (!q) break;
@@ -2647,8 +2661,10 @@ private:
                     break;
                 case Flow::IndirectJump:
                     fn.indirect_jump_sites.insert(va);
-                    if (Edges()) {
-                        std::vector<uint32_t> targets = Edges()->IndirectTargets(va);
+                    {
+                        // Without coverage (macky_recomp --static) the table alone names the cases.
+                        std::vector<uint32_t> targets;
+                        if (Edges()) targets = Edges()->IndirectTargets(va);
                         // Switch tables (`jmp [4*reg + table]`): the observed edges miss every case that only
                         // ran natively or was entered by an interpreter handoff (coverage recorded with a module
                         // loaded logs those arrivals as stale `br`). The table is in the exe: every entry whose
@@ -3215,6 +3231,65 @@ uint32_t X86StaticLifter::ImageCodeHash(const PeImage& pe) {
         for (uint32_t i = 0; i < sec.raw_size; ++i) h = (h ^ p[i]) * 16777619u;
     }
     return h;
+}
+
+X86InsnShape X86DecodeShape(const PeImage& pe, uint32_t va) {
+    X86InsnShape out;
+    using K = X86InsnShape::Kind;
+    const Insn in = Decoder(pe, va).Run();
+    if (in.fallback != X86FallbackReason::None) {
+        if (in.fallback != X86FallbackReason::InterpreterOnly) return out;
+        const uint8_t* p = pe.DataAtVa(va, 2);
+        if (!p) return out;
+        if (p[0] == 0x0F && (p[1] == 0xA2 || p[1] == 0x31)) { // cpuid, rdtsc: the interpreter runs them, then on
+            out.kind = K::Next;
+            out.len = 2;
+            return out;
+        }
+        out.kind = K::Stop; // int3 padding, hlt, ud2, int n...: this path ends here
+        out.len = 1;
+        return out;
+    }
+    out.len = in.len;
+    out.target = in.target;
+    switch (in.flow) {
+        case Flow::Next: out.kind = K::Next; break;
+        case Flow::Call:
+            if (in.call == CallKind::Direct) out.kind = in.target == va + in.len ? K::Next : K::Call; // call $+5: get-pc
+            else out.kind = in.call == CallKind::Import ? K::ImportCall : K::IndirectCall;
+            break;
+        case Flow::Jump: out.kind = K::Jump; break;
+        case Flow::CondJump: out.kind = K::CondJump; break;
+        case Flow::IndirectJump: out.kind = K::IndirectJump; break;
+        case Flow::Return: out.kind = K::Return; break;
+        case Flow::ImportJump: out.kind = K::ImportJump; break;
+    }
+    return out;
+}
+
+uint32_t X86JumpTableBound(const PeImage& pe, uint32_t jmp_va) {
+    const uint8_t* j = pe.DataAtVa(jmp_va, 3);
+    if (!j || j[0] != 0xFF || j[1] != 0x24 || (j[2] & 0xC7u) != 0x85u) return 0;
+    const uint32_t idx = (j[2] >> 3) & 7u;
+    // The conditional jump to the default case: ja rel8 (77) or ja rel32 (0F 87).
+    uint32_t cmp_end = 0;
+    if (const uint8_t* q = pe.DataAtVa(jmp_va - 2, 2); q && q[0] == 0x77) cmp_end = jmp_va - 2;
+    else if (const uint8_t* q6 = pe.DataAtVa(jmp_va - 6, 2); q6 && q6[0] == 0x0F && q6[1] == 0x87) cmp_end = jmp_va - 6;
+    if (!cmp_end) return 0;
+    uint32_t n = 0;
+    bool found = false;
+    if (const uint8_t* c = pe.DataAtVa(cmp_end - 3, 3); c && c[0] == 0x83 && c[1] == (0xF8u | idx)) { // cmp r32, imm8
+        n = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(c[2])));
+        found = true;
+    } else if (const uint8_t* c6 = pe.DataAtVa(cmp_end - 6, 6); c6 && c6[0] == 0x81 && c6[1] == (0xF8u | idx)) { // cmp r32, imm32
+        std::memcpy(&n, c6 + 2, 4);
+        found = true;
+    } else if (const uint8_t* c5 = pe.DataAtVa(cmp_end - 5, 5); c5 && idx == 0 && c5[0] == 0x3D) { // cmp eax, imm32
+        std::memcpy(&n, c5 + 1, 4);
+        found = true;
+    }
+    if (!found || n >= 4096) return 0;
+    return n + 1;
 }
 
 X86ProgramCfg X86StaticLifter::BuildCfg(const PeImage& pe, const std::vector<uint32_t>& roots,

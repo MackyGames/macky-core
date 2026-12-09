@@ -2,6 +2,7 @@
 #include "macky/win32_vfs.hpp"
 #include "macky/x86_hybrid.hpp"
 #include "macky/x86_lifter.hpp"
+#include "macky/x86_static_discovery.hpp"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -2528,6 +2529,94 @@ void TestGuestThrowAcrossLiftedFrame(const fs::path& dir) {
     std::cout << "[test_x86_recomp] guest C++ throw across a lifted frame (SEH catch above it): import call site throws, s.interp returns OK\n";
 }
 
+/**
+ * Static discovery with no coverage (macky_recomp --static): each source finds its function, a switch
+ * case is a block (never a root) and the table length comes from the bounds check, a pointer into
+ * garbage or into the middle of an instruction is rejected, and the lifter dispatches the cases.
+ */
+void TestStaticDiscovery() {
+    Asm a;
+    a.Put({0x68}); a.U32(0x00401040u);               // entry: push offset f_imm
+    a.Put({0x58});                                   // pop eax
+    a.Call(0x00401020u);                             // call f_called
+    a.Put({0x6A, 0x01});                             // push 1
+    a.Call(0x00401060u);                             // call f_switch
+    a.Put({0x83, 0xC4, 0x04, 0xC3});                 // add esp, 4; ret
+    a.Org(0x00401020u);
+    a.Put({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});     // f_called: mov eax, 1; ret
+    a.Org(0x00401030u);
+    a.Put({0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3});     // f_data (only a data pointer names it)
+    a.Org(0x00401040u);
+    a.Put({0xB8, 0x03, 0x00, 0x00, 0x00, 0xC3});     // f_imm (only `push offset` names it)
+    a.Org(0x00401050u);
+    a.Put({0x55, 0x8B, 0xEC, 0x5D, 0xC3});           // f_prologue: push ebp; mov ebp, esp; pop ebp; ret
+    a.Org(0x00401060u);
+    a.Put({0x8B, 0x44, 0x24, 0x04});                 // f_switch: mov eax, [esp+4]
+    a.Put({0x83, 0xF8, 0x02});                       // cmp eax, 2
+    a.Put({0x77, 0x2F});                             // ja 0x401098
+    a.Put({0xFF, 0x24, 0x85}); a.U32(0x004010A0u);   // jmp [4*eax + table]
+    a.Org(0x00401080u); a.Put({0xB8, 0x0A, 0x00, 0x00, 0x00, 0xC3}); // case 0
+    a.Org(0x00401088u); a.Put({0xB8, 0x0B, 0x00, 0x00, 0x00, 0xC3}); // case 1
+    a.Org(0x00401090u); a.Put({0xB8, 0x0C, 0x00, 0x00, 0x00, 0xC3}); // case 2
+    a.Org(0x00401098u); a.Put({0x31, 0xC0, 0xC3});   // default: xor eax, eax; ret
+    a.Org(0x004010A0u);
+    a.U32(0x00401080u); a.U32(0x00401088u); a.U32(0x00401090u);
+    a.U32(0x00401030u);                              // past the bound: not a case
+    a.Org(0x004010C0u);
+    a.Put({0xFF, 0xFF, 0xFF, 0xFF});                 // garbage
+    std::vector<uint8_t> bytes = BuildPe32(a.b, {"MackyAdd"});
+    // A data section (.idata here, RVA 0x3100..): a vtable-like pointer to f_data, one into garbage
+    // and one into the middle of f_called's mov.
+    WriteU32(bytes, 0x900, 0x00401030u);
+    WriteU32(bytes, 0x904, 0x004010C0u);
+    WriteU32(bytes, 0x908, 0x00401021u);
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    assert(macky::X86JumpTableBound(pe, 0x00401069u) == 3u);
+
+    const macky::StaticDiscoveryResult d = macky::DiscoverFunctions(pe);
+    assert(d.success);
+    using S = macky::FunctionSource;
+    auto src = [&](uint32_t va) {
+        auto it = d.functions.find(va);
+        return it == d.functions.end() ? S::Count : it->second;
+    };
+    assert(src(0x00401000u) == S::Entry);
+    assert(src(0x00401020u) == S::Call);
+    assert(src(0x00401060u) == S::Call);
+    assert(src(0x00401030u) == S::DataPointer);
+    assert(src(0x00401040u) == S::Immediate);
+    assert(src(0x00401050u) == S::Prologue);
+    assert(src(0x00401080u) == S::Count && src(0x004010C0u) == S::Count && src(0x00401021u) == S::Count);
+    assert(d.functions.size() == 6u);
+    assert(d.switch_tables == 1u && d.switch_cases == 3u);
+    assert(d.candidates_rejected >= 1u); // the garbage pointer
+
+    // Joined with a coverage that knows one more function (a callback nothing above names).
+    macky::CoverageMap cov;
+    cov.Reset(pe.ImageBase(), pe.SizeOfImage());
+    cov.MarkExecuted(0x004010B0u);
+    cov.AddEdge(macky::CoverageEdgeKind::IndirectCall, 0x00401000u, 0x004010B0u);
+    macky::StaticDiscoveryOptions dopt;
+    dopt.coverage = &cov;
+    const macky::StaticDiscoveryResult j = macky::DiscoverFunctions(pe, dopt);
+    assert(j.coverage_functions == 1u && j.coverage_missed == 1u);
+    assert(j.functions.count(0x004010B0u) && j.functions.at(0x004010B0u) == S::Coverage);
+
+    // The lifter, with no coverage, takes the cases from the table and stops at the bound.
+    macky::LiftOptions opts;
+    macky::X86StaticLifter lifter;
+    const macky::X86ProgramCfg cfg = lifter.BuildCfg(pe, d.Roots(), opts);
+    assert(cfg.success);
+    const macky::X86FunctionCfg& sw = cfg.functions.at(0x00401060u);
+    for (uint32_t c : {0x00401080u, 0x00401088u, 0x00401090u, 0x00401098u}) {
+        assert(sw.blocks.count(c) && sw.blocks.at(c).end != macky::X86BlockEnd::Fallback);
+    }
+    assert(!sw.blocks.count(0x00401030u));
+    assert(sw.fallback_blocks == 0u);
+    std::cout << "[test_x86_recomp] static discovery (entry, call, data, immediate, prologue, switch bound, coverage join) OK\n";
+}
+
 int main() {
     auto pe_bytes = BuildSyntheticPe32();
     macky::PeImage pe;
@@ -2630,6 +2719,7 @@ int main() {
     TestHybridEndToEnd(temp_dir);
     TestChunkedModule(temp_dir);
     TestSwitchTablesAndOrphanVtableRoots();
+    TestStaticDiscovery();
     TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialPushTransfers(temp_dir);
     TestVerifiedRanges(temp_dir);

@@ -68,6 +68,9 @@ public:
     void AddEdge(CoverageEdgeKind kind, uint32_t from_va, uint32_t to_va);
 
     bool HasExecBits() const { return !bits_.empty(); }
+    /** Keeps the edges, drops exec.bin: lifting then covers every statically reachable byte while
+     *  indirect targets and return arrivals still come from the edges (macky_recomp --static). */
+    void ClearExecBits() { bits_.clear(); }
     bool IsExecuted(uint32_t va) const;
     uint64_t ExecutedInstructionCount() const;
     uint32_t ImageBase() const { return image_base_; }
@@ -193,6 +196,36 @@ struct LiftResult {
     uint32_t preempt_points = 0;     // loop back-edges with a host time-slice check (MACKY_LX_PREEMPT)
     std::map<std::string, uint32_t> unsupported_opcodes;
 };
+
+/** Control-flow shape of one instruction, for static discovery (x86_static_discovery.hpp). */
+struct X86InsnShape {
+    enum class Kind : uint8_t {
+        Invalid,      // undecodable, truncated or an opcode the lifter does not translate
+        Next,         // falls through
+        Call,         // call rel32 (target)
+        IndirectCall, // call r/m32
+        ImportCall,   // call [IAT]
+        Jump,         // jmp rel (target)
+        CondJump,     // jcc / loop / jecxz (target, falls through too)
+        IndirectJump, // jmp r/m32
+        ImportJump,   // jmp [IAT]
+        Return,       // ret / ret imm16
+        Stop,         // int3, hlt, ud2, int n: the path ends (padding after a no-return call)
+    };
+    Kind kind = Kind::Invalid;
+    uint32_t len = 0;
+    uint32_t target = 0;
+};
+
+/** Decodes the instruction at va with the lifter's own decoder (what it can lift is what is valid). */
+X86InsnShape X86DecodeShape(const PeImage& pe, uint32_t va);
+
+/**
+ * Number of entries of the switch table read by the `jmp [4*idx + table]` at jmp_va, from the
+ * bounds check MSVC writes right before it (`cmp idx, N; ja default`): N + 1. 0 when there is no
+ * such check (a byte-indexed table, or another compiler's code).
+ */
+uint32_t X86JumpTableBound(const PeImage& pe, uint32_t jmp_va);
 
 /**
  * A lifted program split into translation units that compile in parallel and link into one

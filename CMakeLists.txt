@@ -135,6 +135,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_exceptions.cpp
     src/x64_recomp/x64_d3d12_bridge.cpp
     src/x86_recomp/x86_lifter.cpp
+    src/x86_recomp/x86_static_discovery.cpp
     src/x86_recomp/x86_hybrid.cpp
     src/x86_recomp/x86_shims_kernel.cpp
     src/x86_recomp/x86_shims_win32_ui.cpp
