@@ -609,6 +609,42 @@ class TestHookSugerir(Base):
             self.assertEqual(self.hook(cmd, cwd, "s4", tmp), "", cmd)
 
 
+class TestHookContexto(Base):
+    HOOK = os.path.join(os.path.dirname(MACKY), "hooks", "aviso_contexto.py")
+
+    def transcripcion(self, d, ctx):
+        ruta = os.path.join(d, "t.jsonl")
+        with open(ruta, "a") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_read_input_tokens": ctx - 2}}}) + "\n")
+            f.write(json.dumps({"type": "assistant", "isSidechain": True, "message": {"usage": {"input_tokens": 1}}}) + "\n")
+            f.write(json.dumps({"type": "user", "message": {"content": "x"}}) + "\n")
+        return ruta
+
+    def hook(self, ruta, cwd, sesion, tmp):
+        datos = json.dumps({"tool_name": "Bash", "session_id": sesion, "cwd": cwd, "transcript_path": ruta})
+        r = subprocess.run([sys.executable, self.HOOK], input=datos, capture_output=True, text=True,
+                           env=dict(os.environ, MACKY_GAMES_ROOT="/juegos", TMPDIR=tmp))
+        self.assertEqual(r.returncode, 0)  # nunca bloquea
+        return json.loads(r.stdout) if r.stdout else {}
+
+    def test_avisa_una_vez_por_umbral(self):
+        tmp = self.tmp()
+        ruta = self.transcripcion(tmp, 150000)
+        self.assertEqual(self.hook(ruta, "/juegos/x", "s1", tmp), {})          # bajo el umbral
+        self.transcripcion(tmp, 210000)
+        o = self.hook(ruta, "/juegos/x", "s1", tmp)
+        self.assertIn("~210k", o["systemMessage"])
+        self.assertIn("sesión nueva", o["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.hook(ruta, "/juegos/x", "s1", tmp), {})          # mismo umbral: una vez
+        self.transcripcion(tmp, 260000)
+        self.assertEqual(self.hook(ruta, "/juegos/x", "s1", tmp), {})          # aún en el escalón de 200k
+        self.transcripcion(tmp, 305000)
+        self.assertIn("~305k", self.hook(ruta, "/juegos/x", "s1", tmp)["systemMessage"])
+        self.assertIn("~305k", self.hook(ruta, "/juegos/x", "s2", tmp)["systemMessage"])  # otra sesión
+        self.assertEqual(self.hook(ruta, "/otro", "s3", tmp), {})               # fuera de MackyGames
+        self.assertEqual(self.hook(os.path.join(tmp, "no"), "/juegos/x", "s4", tmp), {})
+
+
 class TestNuevo(Base):
     def test_crea_y_rehusa(self):
         d = self.tmp()

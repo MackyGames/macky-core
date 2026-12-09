@@ -33,6 +33,8 @@ Un comando nuevo es un archivo en `macky_cli/` con `AYUDA`, `configurar(parser)`
 
 `tools/hooks/sugerir_macky.py` es un hook `PreToolUse` de Claude Code. Cuando un chat dentro de MackyGames va a correr `ctest`, `pgrep`/`ps`, `tail`/`grep` de un `.log` u `objdump -d` sueltos, le agrega una línea al contexto con el comando de `tools/macky` que hace lo mismo en una sola llamada. Nunca bloquea y cada sugerencia sale una vez por sesión. Está registrado en `~/.claude/settings.json` de Esteban (`hooks.PreToolUse`, matcher `Bash`); para apagarlo, se borra esa entrada.
 
+`tools/hooks/aviso_contexto.py` es un hook `PostToolUse` (matcher `*`). Lee en la transcripción cuántos tokens releyó la última respuesta y, al pasar de 200k, avisa una vez por escalón (200k, 300k, 400k…): al usuario con una línea y al modelo con la instrucción de cerrar el hito actual y proponer seguir en una sesión nueva con un resumen corto. El costo de un chat es respuestas × contexto (ver `macky tokens`), así que cortar a tiempo es el ahorro más grande. Solo lee el último MiB de la transcripción; nunca bloquea. `MACKY_CONTEXTO_UMBRAL` y `MACKY_CONTEXTO_PASO` cambian los escalones. Registrado en `~/.claude/settings.json` (`hooks.PostToolUse`).
+
 ### `macky barrido`: qué cambió y qué se rompió entre dos versiones de macky-core
 
 Traduce una carpeta de shaders ya vistos por un juego y guarda un TSV por barrido (solo metadatos: SHA-256 de la entrada, nombre, etapa, perfil, estado `ok|failed|skipped`, motivo, SHA-256 del MSL o metallib, ms). Los barridos van **fuera del repo**: por defecto en `~/Library/Application Support/MackyGames/barridos/<juego>/<etiqueta>.tsv`, y la herramienta se niega a escribir dentro del checkout. Los bytes del juego solo se leen.
