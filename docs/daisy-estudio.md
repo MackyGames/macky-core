@@ -74,7 +74,7 @@ Qué tomamos para MackyStore:
 ## 6. Qué hacer, en orden
 
 1. **Certificador de instrucciones contra Rosetta** que corra también el código del lifter (L). Es lo que más ahorra tokens a la larga: los errores de CPU se encuentran en `ctest` y no jugando.
-2. **Descubrimiento estático como semilla de la cobertura** (M). Más código nativo desde el primer arranque.
+2. **Descubrimiento estático como semilla de la cobertura** (M). Más código nativo desde el primer arranque. **Hecho (2026-12-09):** `macky_recomp` sin `--coverage`; ver `tools/README.md` y el tablero.
 3. **Paso de instalación de MackyStore:** `Info.plist`, icono, entitlements, firma, cuarentena y conservar las partidas (M).
 4. **Identificar la protección de cada `.exe`** (packer, DRM, anti-cheat) para elegir cómo hacerla correr (S). La meta es soportarlas; el primer candidato es `planetzoo2-mac`.
 5. **Constantes de driver en D3D9:** verificar qué estados nos crean variantes de shader y moverlas a un buffer (S–M).

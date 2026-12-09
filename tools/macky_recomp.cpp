@@ -1,12 +1,20 @@
 // macky_recomp: ahead-of-time x86 -> ARM64 module for X86HybridExecutor::LoadLiftedModule.
 //
-//   macky_recomp <pe32.exe> --coverage <dir> --out <module.dylib>
+//   macky_recomp <pe32.exe> --out <module.dylib> [--coverage <dir>] [--static]
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
 //                [--lift-section NAME]... [--explain 0xVA]... [--progress] [--image-snapshot FILE]
 //
 // --image-snapshot FILE: code the protection decrypted in memory (X86HybridExecutor::SetDecryptedImageSnapshot,
 // a file under the user's Application Support), laid over the exe's bytes before lifting. The module's image
 // hash is then the decrypted one, and the executor switches it on only once this run's live code matches.
+//
+// Without --coverage (or with --static) the whole .text is translated in one run, like daisy: the
+// functions come from a static discovery (macky/x86_static_discovery.hpp: entry point, exports, call
+// targets, relocations or code pointers in data, `push offset fn`, prologues; switch tables give
+// their cases), each candidate checked by a speculative decode. --static with --coverage joins both:
+// the coverage adds the functions the static pass missed and its edges name indirect targets, but
+// code it never saw is lifted too. Reports how many functions each source found, how many coverage
+// functions the static pass missed, and how much of .text ends up native.
 //
 // --explain 0xVA (repeatable): after lifting, print for each VA the functions whose blocks
 // contain it (block kind, interpreter-stub reason) and whether it is a native entry; then exit
@@ -27,14 +35,22 @@
 #include "macky/image_snapshot.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/x86_lifter.hpp"
+#include "macky/x86_static_discovery.hpp"
+#include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_lifter.hpp"
+
+#include <spawn.h>
+#include <sys/wait.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -50,7 +66,7 @@ namespace fs = std::filesystem;
 namespace {
 
 void Usage() {
-    std::cerr << "Usage: macky_recomp <pe32.exe> --coverage <coverage_dir> --out <output.dylib>\n"
+    std::cerr << "Usage: macky_recomp <pe32.exe> --out <output.dylib> [--coverage <coverage_dir>] [--static]\n"
                  "                    [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]\n"
                  "                    [--lift-section NAME]... [--image-snapshot FILE]\n";
 }
@@ -80,6 +96,21 @@ bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed
     return static_cast<bool>(f);
 }
 
+extern "C" char** environ;
+
+// `sh -c cmd`, waited for. Not std::system: Apple's libc serializes it behind a global mutex, so
+// the --jobs workers compiled one chunk at a time (Sims2EP9 --static: 28 min at 99 % CPU).
+int RunShell(const std::string& cmd) {
+    const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
+    pid_t pid = 0;
+    if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) return -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 double Seconds(std::chrono::steady_clock::time_point since) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
 }
@@ -92,193 +123,16 @@ std::string Hex(uint32_t v) {
 
 } // namespace
 
-int main(int argc, char** argv) {
-    std::string exe, coverage_dir, out, work_dir, image_snapshot;
-    std::vector<std::string> extra_sections;
-    std::vector<uint32_t> explain_vas;
-    bool progress = false; // --progress: "MACKY_PROGRESS <analyze|compile|link> <done> <total>" lines for macky/prepare.hpp
-    size_t max_funcs = 0, chunk_funcs = 250;
-    unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto value = [&](std::string& dst) {
-            if (i + 1 >= argc) return false;
-            dst = argv[++i];
-            return true;
-        };
-        std::string v;
-        if (a == "--coverage") { if (!value(coverage_dir)) return Usage(), 1; }
-        else if (a == "--out") { if (!value(out)) return Usage(), 1; }
-        else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
-        else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
-        else if (a == "--progress") progress = true;
-        else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
-        else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
-        else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
-        else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
-        else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
-        else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
-        else { Usage(); return 1; }
-    }
-    if (exe.empty() || coverage_dir.empty() || (out.empty() && explain_vas.empty())) {
-        Usage();
-        return 1;
-    }
-    if (work_dir.empty()) work_dir = out + ".work";
-    if (out.empty()) out = work_dir + "/unused.dylib";
-    const auto t_start = std::chrono::steady_clock::now();
-    auto report = [&](const char* stage, size_t done, size_t total) {
-        if (progress) std::cout << "MACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
-    };
-    report("analyze", 0, 1);
-
-    macky::PeImage pe;
-    if (!pe.LoadFromFile(exe)) {
-        std::cerr << "[macky_recomp] cannot load PE32: " << exe << "\n";
-        return 1;
-    }
-    if (!image_snapshot.empty()) {
-        // Code a protection decrypts in memory (SteamStub): lift it as it runs (macky/image_snapshot.hpp).
-        macky::ImageSnapshot snap;
-        std::string snap_err;
-        if (!macky::ReadImageSnapshot(image_snapshot, &snap, &snap_err) || !macky::ApplyImageSnapshot(pe, snap, &snap_err)) {
-            std::cerr << "[macky_recomp] --image-snapshot: " << snap_err << "\n";
-            return 1;
-        }
-        std::cout << "  --image-snapshot: " << snap.ranges.size() << " range(s) of decrypted code laid over the file\n";
-    }
-    const macky::PeSection* text = pe.FindSectionByName(".text");
-    if (!text || text->raw_size == 0) {
-        std::cerr << "[macky_recomp] no .text section in " << exe << "\n";
-        return 1;
-    }
-    const uint32_t text_begin = pe.ImageBase() + text->virtual_address;
-    const uint32_t text_end = text_begin + text->raw_size; // lifted bytes come from the file
-    macky::CoverageMap coverage;
-    std::string err;
-    if (!coverage.LoadFromDirectory(coverage_dir, pe, &err)) {
-        std::cerr << "[macky_recomp] coverage: " << err << "\n";
-        return 1;
-    }
-
-    // Roots: functions the game entered that start in .text (sorted by VA).
-    std::vector<uint32_t> roots;
-    size_t called_total = 0;
-    for (uint32_t f : coverage.CalledFunctions()) {
-        ++called_total;
-        if (f >= text_begin && f < text_end && coverage.IsExecuted(f)) roots.push_back(f);
-    }
-    const size_t covered_in_text = roots.size();
-    if (max_funcs > 0 && roots.size() > max_funcs) roots.resize(max_funcs);
-
-    // Extra sections (verified on every entry): functions entered by call, icall or ijmp.
-    std::vector<std::pair<uint32_t, uint32_t>> extra_ranges;
-    size_t extra_roots = 0;
-    for (const std::string& name : extra_sections) {
-        const macky::PeSection* sec = pe.FindSectionByName(name);
-        if (!sec || sec->raw_size == 0 || !(sec->characteristics & 0x20000020u)) {
-            std::cerr << "[macky_recomp] --lift-section " << name << ": no executable section with file data\n";
-            return 1;
-        }
-        const uint32_t b = pe.ImageBase() + sec->virtual_address;
-        const uint32_t e = b + std::min(sec->raw_size, sec->virtual_size ? sec->virtual_size : sec->raw_size);
-        extra_ranges.push_back({b, e});
-        // Only entries with a return address on top of the stack: CALL targets, and indirect-jump
-        // targets reached from outside the section (.text thunks `jmp [ptr]`). Jumps inside it
-        // chain SecuROM's VM handlers, which are not functions.
-        std::set<uint32_t> entered;
-        for (const auto& edge : coverage.Edges()) {
-            const bool from_outside = edge.from_va < b || edge.from_va >= e;
-            if (edge.kind == macky::CoverageEdgeKind::Call || edge.kind == macky::CoverageEdgeKind::IndirectCall ||
-                (edge.kind == macky::CoverageEdgeKind::IndirectJump && from_outside)) {
-                if (edge.to_va >= b && edge.to_va < e && coverage.IsExecuted(edge.to_va)) entered.insert(edge.to_va);
-            }
-        }
-        roots.insert(roots.end(), entered.begin(), entered.end());
-        extra_roots += entered.size();
-        std::cout << "  --lift-section " << name << " " << Hex(b) << ".." << Hex(e) << ": " << entered.size() << " roots\n";
-    }
-    if (roots.empty()) {
-        std::cerr << "[macky_recomp] no covered function starts in .text (" << Hex(text_begin) << ".." << Hex(text_end) << ")\n";
-        return 1;
-    }
-    std::cout << "[macky_recomp] " << exe << "\n"
-              << "  .text " << Hex(text_begin) << ".." << Hex(text_end) << " | coverage: "
-              << coverage.ExecutedInstructionCount() << " executed instructions, " << called_total
-              << " called functions (" << coverage.SkippedEdgeLines() << " impossible edges dropped), " << covered_in_text << " in .text, lifting " << roots.size() << " roots\n";
-
-    macky::LiftOptions opts;
-    opts.coverage = &coverage;
-    opts.seed_from_coverage = false; // roots chosen above
-    opts.native_import_bindings = false;
-    opts.lift_ranges = {{text_begin, text_end}};
-    opts.lift_ranges.insert(opts.lift_ranges.end(), extra_ranges.begin(), extra_ranges.end());
-    opts.verify_ranges = extra_ranges;
-    macky::X86StaticLifter lifter;
-    const auto t_lift = std::chrono::steady_clock::now();
-    macky::LiftedModuleSources mod = lifter.LiftModule(pe, roots, opts, chunk_funcs);
-    if (!mod.success) {
-        std::cerr << "[macky_recomp] lift failed: " << mod.error << "\n";
-        return 1;
-    }
-    const double lift_s = Seconds(t_lift);
-    report("analyze", 1, 1);
-
-    size_t fully_native = 0, partial = 0, interp_only = 0;
-    std::map<macky::X86FallbackReason, size_t> stubs;
-    for (const auto& [va, fn] : mod.cfg.functions) {
-        for (const auto& [bva, b] : fn.blocks) {
-            if (b.end == macky::X86BlockEnd::Fallback) ++stubs[b.fallback_reason];
-        }
-        const auto entry = fn.blocks.find(va);
-        if (entry == fn.blocks.end() || entry->second.end == macky::X86BlockEnd::Fallback) ++interp_only;
-        else if (fn.fallback_blocks == 0) ++fully_native;
-        else ++partial;
-    }
-    std::cout << "  lifted in " << lift_s << " s: " << mod.cfg.functions.size() << " functions ("
-              << fully_native << " fully native, " << partial << " native + interpreter stubs, " << interp_only
-              << " interpreter only), " << mod.stats.instructions_lifted << " instructions, "
-              << mod.stats.basic_blocks_discovered << " blocks\n"
-              << "  interpreter stubs: uncovered " << stubs[macky::X86FallbackReason::Uncovered] << ", unsupported "
-              << stubs[macky::X86FallbackReason::Unsupported] << ", interpreter-only "
-              << stubs[macky::X86FallbackReason::InterpreterOnly] << ", outside .text "
-              << stubs[macky::X86FallbackReason::OutsideImage] << " | imports via s.import_call: "
-              << mod.stats.wrapped_calls_resolved << " | indirect dispatch sites: " << mod.stats.indirect_dispatch_sites << "\n"
-              << "  push/ret + push/jmp transfers: " << mod.stats.push_transfers << " | call-like RETs: "
-              << mod.stats.call_like_returns << " | loop preemption points: " << mod.stats.preempt_points
-              << " | verified functions: " << mod.stats.verified_functions
-              << " (" << extra_roots << " roots outside .text)\n";
-    if (!mod.stats.unsupported_opcodes.empty()) {
-        std::vector<std::pair<uint32_t, std::string>> ranked;
-        for (const auto& [op, n] : mod.stats.unsupported_opcodes) ranked.emplace_back(n, op);
-        std::sort(ranked.rbegin(), ranked.rend());
-        std::cout << "  top unsupported opcodes:";
-        for (size_t i = 0; i < std::min<size_t>(8, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
-        std::cout << "\n";
-    }
-
-    if (!explain_vas.empty()) {
-        static const char* kEnd[] = {"fallthrough", "jmp", "jcc", "indirect-jmp", "ret", "import-jmp", "tail-call", "STUB"};
-        static const char* kWhy[] = {"", "uncovered", "unsupported", "outside", "interpreter-only"};
-        for (uint32_t va : explain_vas) {
-            std::cout << "[explain] " << Hex(va) << " covered=" << coverage.IsExecuted(va) << "\n";
-            bool found = false;
-            for (const auto& [fva, fn] : mod.cfg.functions) {
-                for (const auto& [bva, b] : fn.blocks) {
-                    const bool stub = b.end == macky::X86BlockEnd::Fallback;
-                    if (va < b.start_va || (va >= b.end_va && !(stub && va == b.start_va))) continue;
-                    found = true;
-                    std::cout << "  in function " << Hex(fva) << " block " << Hex(b.start_va) << ".." << Hex(b.end_va) << " "
-                              << kEnd[static_cast<int>(b.end)] << (stub ? std::string(" (") + kWhy[static_cast<int>(b.fallback_reason)] + ")" : "")
-                              << " | fn blocks " << fn.blocks.size() << ", stubs " << fn.fallback_blocks << "\n";
-                }
-            }
-            if (!found) std::cout << "  in no lifted block\n";
-            if (mod.cfg.functions.count(va)) std::cout << "  is a function entry\n";
-        }
-        return 0;
-    }
-
+// Writes the sources to work_dir, compiles the chunks that changed in parallel and links out.
+// Shared by the PE32 and PE32+ paths. 0 on success.
+int BuildModule(const std::string& work_dir, const std::string& out, const std::string& common_header,
+                const std::vector<std::string>& chunks, const std::string& dispatch_source, size_t chunk_funcs, unsigned jobs,
+                const std::function<void(const char*, size_t, size_t)>& report) {
+    struct ModSrc {
+        const std::string& common_header;
+        const std::vector<std::string>& chunks;
+        const std::string& dispatch_source;
+    } mod{common_header, chunks, dispatch_source};
     // Sources -> work dir.
     std::error_code ec;
     fs::create_directories(work_dir, ec);
@@ -343,7 +197,7 @@ int main(int argc, char** argv) {
                 const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
                 const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
                                         Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
-                if (std::system(cmd.c_str()) != 0) {
+                if (RunShell(cmd) != 0) {
                     failed = true;
                     std::string text;
                     ReadFile(log, text);
@@ -374,7 +228,7 @@ int main(int argc, char** argv) {
     const std::string tmp_out = out + ".tmp";
     std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
     for (const auto& u : units) link += " " + Quote(u.obj.string());
-    if (std::system(link.c_str()) != 0) {
+    if (RunShell(link) != 0) {
         std::cerr << "[macky_recomp] link failed\n";
         return 1;
     }
@@ -384,9 +238,314 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double link_s = Seconds(t_link);
+    std::cout << "  compile " << cc_s << " s, link " << Seconds(t_link) << " s\n";
     report("link", 1, 1);
+    return 0;
+}
+
+// PE32+ (x86-64): every .pdata function plus call targets, translated in one run (docs/x64-aot.md).
+int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string& work_dir, const std::string& out, size_t max_funcs,
+           size_t chunk_funcs, unsigned jobs, const std::function<void(const char*, size_t, size_t)>& report,
+           std::chrono::steady_clock::time_point t_start) {
+    macky::X64LiftOptions opt;
+    opt.max_functions = max_funcs;
+    opt.functions_per_chunk = chunk_funcs;
+    const auto t_lift = std::chrono::steady_clock::now();
+    const macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe, opt);
+    if (!mod.success) {
+        std::cerr << "[macky_recomp] x64 lift failed: " << mod.error << "\n";
+        return 1;
+    }
+    const auto& st = mod.stats;
+    auto pct = [](uint64_t a, uint64_t b) {
+        char t[32];
+        std::snprintf(t, sizeof(t), "%.1f %%", b ? 100.0 * static_cast<double>(a) / static_cast<double>(b) : 0.0);
+        return std::string(t);
+    };
+    std::cout << "[macky_recomp] " << exe << " (PE32+, x86-64)\n"
+              << "  .pdata: " << st.pdata_entries << " RUNTIME_FUNCTION | roots " << st.roots << " (" << st.roots_from_calls
+              << " call targets without .pdata)\n"
+              << "  translated " << st.functions << " functions (" << st.pdata_translated << " from .pdata = "
+              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.too_big << " too big, " << st.empty
+              << " not decodable at the entry, in " << Seconds(t_lift) << " s\n"
+              << "  instructions " << st.instructions << ": native " << st.native << " (" << pct(st.native, st.instructions)
+              << "), step hook " << st.stepped << " (" << pct(st.stepped, st.instructions) << "), exits " << st.exits << "\n"
+              << "  decoded " << st.decoded_bytes / 1024 << " of " << st.code_bytes / 1024 << " KB of code ("
+              << pct(st.decoded_bytes, st.code_bytes) << ") | native entries " << st.leaders << "\n";
+    std::vector<std::pair<uint64_t, std::string>> ranked;
+    for (const auto& [k, v] : st.stepped_opcodes) ranked.emplace_back(v, k);
+    std::sort(ranked.rbegin(), ranked.rend());
+    std::cout << "  top step-hook opcodes:";
+    for (size_t i = 0; i < std::min<size_t>(14, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
+    std::cout << "\n" << std::flush;
+    report("analyze", 1, 1);
+    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report)) return rc;
+    std::error_code ec;
     const auto size = fs::file_size(out, ec);
-    std::cout << "  compile " << cc_s << " s, link " << link_s << " s, total " << Seconds(t_start) << " s\n"
+    char h[40];
+    std::snprintf(h, sizeof(h), "%016llx", static_cast<unsigned long long>(macky::X64Lifter::ImageCodeHash(pe)));
+    std::cout << "  total " << Seconds(t_start) << " s\n  module " << out << ": " << (size / 1024) << " KB, " << st.leaders
+              << " native entries, ABI " << Hex(macky::X64Lifter::ModuleAbiVersion()) << ", image hash " << h << "\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    std::string exe, coverage_dir, out, work_dir, image_snapshot;
+    std::vector<std::string> extra_sections;
+    std::vector<uint32_t> explain_vas;
+    bool static_mode = false; // --static, or no --coverage: discover every function of .text
+    bool progress = false; // --progress: "MACKY_PROGRESS <analyze|compile|link> <done> <total>" lines for macky/prepare.hpp
+    size_t max_funcs = 0, chunk_funcs = 250;
+    unsigned jobs = std::max(1u, std::thread::hardware_concurrency());
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&](std::string& dst) {
+            if (i + 1 >= argc) return false;
+            dst = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (a == "--coverage") { if (!value(coverage_dir)) return Usage(), 1; }
+        else if (a == "--out") { if (!value(out)) return Usage(), 1; }
+        else if (a == "--work-dir") { if (!value(work_dir)) return Usage(), 1; }
+        else if (a == "--image-snapshot") { if (!value(image_snapshot)) return Usage(), 1; }
+        else if (a == "--progress") progress = true;
+        else if (a == "--static") static_mode = true;
+        else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
+        else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
+        else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
+        else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
+        else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
+        else if (!a.empty() && a[0] != '-' && exe.empty()) exe = a;
+        else { Usage(); return 1; }
+    }
+    if (exe.empty() || (out.empty() && explain_vas.empty())) {
+        Usage();
+        return 1;
+    }
+    if (coverage_dir.empty()) static_mode = true;
+    if (coverage_dir.empty() && !extra_sections.empty()) {
+        std::cerr << "[macky_recomp] --lift-section needs --coverage: its roots are the functions the game entered there "
+                     "(SecuROM keeps the pointers to them inside .securom, among its own code and VM: a static pass over it "
+                     "found 197 of the 1749 in Sims2EP9 and decoded junk)\n";
+        return 1;
+    }
+    if (work_dir.empty()) work_dir = out + ".work";
+    if (out.empty()) out = work_dir + "/unused.dylib";
+    const auto t_start = std::chrono::steady_clock::now();
+    auto report = [&](const char* stage, size_t done, size_t total) {
+        if (progress) std::cout << "MACKY_PROGRESS " << stage << " " << done << " " << total << "\n" << std::flush;
+    };
+    report("analyze", 0, 1);
+
+    {
+        macky::Pe64Image pe64;
+        if (pe64.LoadFromFile(exe)) {
+            if (static_mode && !coverage_dir.empty()) std::cerr << "[macky_recomp] PE32+: --coverage is ignored (.pdata names every function)\n";
+            return RunX64(pe64, exe, work_dir, out, max_funcs, chunk_funcs, jobs, report, t_start);
+        }
+    }
+    macky::PeImage pe;
+    if (!pe.LoadFromFile(exe)) {
+        std::cerr << "[macky_recomp] cannot load PE32: " << exe << "\n";
+        return 1;
+    }
+    if (!image_snapshot.empty()) {
+        // Code a protection decrypts in memory (SteamStub): lift it as it runs (macky/image_snapshot.hpp).
+        macky::ImageSnapshot snap;
+        std::string snap_err;
+        if (!macky::ReadImageSnapshot(image_snapshot, &snap, &snap_err) || !macky::ApplyImageSnapshot(pe, snap, &snap_err)) {
+            std::cerr << "[macky_recomp] --image-snapshot: " << snap_err << "\n";
+            return 1;
+        }
+        std::cout << "  --image-snapshot: " << snap.ranges.size() << " range(s) of decrypted code laid over the file\n";
+    }
+    const macky::PeSection* text = pe.FindSectionByName(".text");
+    if (!text || text->raw_size == 0) {
+        std::cerr << "[macky_recomp] no .text section in " << exe << "\n";
+        return 1;
+    }
+    const uint32_t text_begin = pe.ImageBase() + text->virtual_address;
+    const uint32_t text_end = text_begin + text->raw_size; // lifted bytes come from the file
+    macky::CoverageMap coverage;
+    std::string err;
+    const bool have_coverage = !coverage_dir.empty();
+    if (have_coverage && !coverage.LoadFromDirectory(coverage_dir, pe, &err)) {
+        std::cerr << "[macky_recomp] coverage: " << err << "\n";
+        return 1;
+    }
+
+    // Roots: functions the game entered that start in .text (sorted by VA), or, in static mode,
+    // every function the static discovery found (joined with those).
+    std::vector<uint32_t> roots;
+    size_t called_total = 0;
+    for (uint32_t f : coverage.CalledFunctions()) {
+        ++called_total;
+        if (f >= text_begin && f < text_end && coverage.IsExecuted(f)) roots.push_back(f);
+    }
+    const size_t covered_in_text = roots.size();
+    if (static_mode) {
+        const auto t_disc = std::chrono::steady_clock::now();
+        macky::StaticDiscoveryOptions dopt;
+        dopt.code_ranges = {{text_begin, text_end}};
+        dopt.coverage = have_coverage ? &coverage : nullptr;
+        const macky::StaticDiscoveryResult disc = macky::DiscoverFunctions(pe, dopt);
+        if (!disc.success) {
+            std::cerr << "[macky_recomp] static discovery: " << disc.error << "\n";
+            return 1;
+        }
+        roots = disc.Roots();
+        std::cout << "  static discovery in " << Seconds(t_disc) << " s: " << disc.functions.size() << " functions (";
+        for (size_t i = 0; i < disc.by_source.size(); ++i) {
+            std::cout << (i ? ", " : "") << macky::FunctionSourceName(static_cast<macky::FunctionSource>(i)) << " " << disc.by_source[i];
+        }
+        char pct[32];
+        std::snprintf(pct, sizeof(pct), "%.1f", disc.code_bytes ? 100.0 * disc.decoded_bytes / disc.code_bytes : 0.0);
+        std::cout << ")\n  candidates " << disc.candidates_tried << " tried, " << disc.candidates_rejected << " rejected | switch tables "
+                  << disc.switch_tables << " (" << disc.switch_cases << " cases) | decoded " << disc.instructions << " instructions, "
+                  << disc.decoded_bytes / 1024 << " of " << disc.code_bytes / 1024 << " KB of .text (" << pct << " %)\n";
+        if (have_coverage) {
+            std::cout << "  coverage join: " << disc.coverage_functions << " coverage functions in .text, " << disc.coverage_missed
+                      << " missed by the static pass";
+            for (size_t i = 0; i < disc.coverage_missed_sample.size() && i < 8; ++i) std::cout << (i ? " " : " (e.g. ") << Hex(disc.coverage_missed_sample[i]);
+            std::cout << (disc.coverage_missed_sample.empty() ? "" : ")") << "\n";
+        }
+    }
+    if (max_funcs > 0 && roots.size() > max_funcs) roots.resize(max_funcs);
+
+    // Extra sections (verified on every entry): functions entered by call, icall or ijmp.
+    std::vector<std::pair<uint32_t, uint32_t>> extra_ranges;
+    size_t extra_roots = 0;
+    for (const std::string& name : extra_sections) {
+        const macky::PeSection* sec = pe.FindSectionByName(name);
+        if (!sec || sec->raw_size == 0 || !(sec->characteristics & 0x20000020u)) {
+            std::cerr << "[macky_recomp] --lift-section " << name << ": no executable section with file data\n";
+            return 1;
+        }
+        const uint32_t b = pe.ImageBase() + sec->virtual_address;
+        const uint32_t e = b + std::min(sec->raw_size, sec->virtual_size ? sec->virtual_size : sec->raw_size);
+        extra_ranges.push_back({b, e});
+        // Only entries with a return address on top of the stack: CALL targets, and indirect-jump
+        // targets reached from outside the section (.text thunks `jmp [ptr]`). Jumps inside it
+        // chain SecuROM's VM handlers, which are not functions.
+        std::set<uint32_t> entered;
+        for (const auto& edge : coverage.Edges()) {
+            const bool from_outside = edge.from_va < b || edge.from_va >= e;
+            if (edge.kind == macky::CoverageEdgeKind::Call || edge.kind == macky::CoverageEdgeKind::IndirectCall ||
+                (edge.kind == macky::CoverageEdgeKind::IndirectJump && from_outside)) {
+                if (edge.to_va >= b && edge.to_va < e && coverage.IsExecuted(edge.to_va)) entered.insert(edge.to_va);
+            }
+        }
+        roots.insert(roots.end(), entered.begin(), entered.end());
+        extra_roots += entered.size();
+        std::cout << "  --lift-section " << name << " " << Hex(b) << ".." << Hex(e) << ": " << entered.size() << " roots\n";
+    }
+    if (roots.empty()) {
+        std::cerr << "[macky_recomp] no covered function starts in .text (" << Hex(text_begin) << ".." << Hex(text_end) << ")\n";
+        return 1;
+    }
+    std::cout << "[macky_recomp] " << exe << (static_mode ? (have_coverage ? " (static + coverage)" : " (static)") : "") << "\n"
+              << "  .text " << Hex(text_begin) << ".." << Hex(text_end);
+    if (have_coverage) {
+        std::cout << " | coverage: " << called_total << " called functions (" << coverage.SkippedEdgeLines()
+                  << " impossible edges dropped), " << covered_in_text << " in .text";
+    }
+    std::cout << ", lifting " << roots.size() << " roots\n";
+
+    // Static + coverage: lift every reachable byte (exec.bin would stub what the game never ran);
+    // the edges still name indirect targets. After the --lift-section roots, which need exec.bin.
+    if (static_mode && have_coverage) coverage.ClearExecBits();
+    macky::LiftOptions opts;
+    opts.coverage = have_coverage ? &coverage : nullptr;
+    opts.seed_from_coverage = false; // roots chosen above
+    opts.native_import_bindings = false;
+    opts.lift_ranges = {{text_begin, text_end}};
+    opts.lift_ranges.insert(opts.lift_ranges.end(), extra_ranges.begin(), extra_ranges.end());
+    opts.verify_ranges = extra_ranges;
+    macky::X86StaticLifter lifter;
+    const auto t_lift = std::chrono::steady_clock::now();
+    macky::LiftedModuleSources mod = lifter.LiftModule(pe, roots, opts, chunk_funcs);
+    if (!mod.success) {
+        std::cerr << "[macky_recomp] lift failed: " << mod.error << "\n";
+        return 1;
+    }
+    const double lift_s = Seconds(t_lift);
+    report("analyze", 1, 1);
+
+    size_t fully_native = 0, partial = 0, interp_only = 0;
+    std::map<macky::X86FallbackReason, size_t> stubs;
+    for (const auto& [va, fn] : mod.cfg.functions) {
+        for (const auto& [bva, b] : fn.blocks) {
+            if (b.end == macky::X86BlockEnd::Fallback) ++stubs[b.fallback_reason];
+        }
+        const auto entry = fn.blocks.find(va);
+        if (entry == fn.blocks.end() || entry->second.end == macky::X86BlockEnd::Fallback) ++interp_only;
+        else if (fn.fallback_blocks == 0) ++fully_native;
+        else ++partial;
+    }
+    // Native share of .text: bytes inside lifted (non-stub) blocks, each byte counted once.
+    {
+        std::vector<uint8_t> native(text_end - text_begin, 0);
+        for (const auto& [va, fn] : mod.cfg.functions) {
+            for (const auto& [bva, b] : fn.blocks) {
+                if (b.end == macky::X86BlockEnd::Fallback) continue;
+                for (uint32_t a = std::max(b.start_va, text_begin); a < std::min(b.end_va, text_end); ++a) native[a - text_begin] = 1;
+            }
+        }
+        size_t n = 0;
+        for (uint8_t v : native) n += v;
+        char pct[32];
+        std::snprintf(pct, sizeof(pct), "%.1f", native.empty() ? 0.0 : 100.0 * n / native.size());
+        std::cout << "  native code: " << n / 1024 << " of " << native.size() / 1024 << " KB of .text (" << pct << " %)\n";
+    }
+    std::cout << "  lifted in " << lift_s << " s: " << mod.cfg.functions.size() << " functions ("
+              << fully_native << " fully native, " << partial << " native + interpreter stubs, " << interp_only
+              << " interpreter only), " << mod.stats.instructions_lifted << " instructions, "
+              << mod.stats.basic_blocks_discovered << " blocks\n"
+              << "  interpreter stubs: uncovered " << stubs[macky::X86FallbackReason::Uncovered] << ", unsupported "
+              << stubs[macky::X86FallbackReason::Unsupported] << ", interpreter-only "
+              << stubs[macky::X86FallbackReason::InterpreterOnly] << ", outside .text "
+              << stubs[macky::X86FallbackReason::OutsideImage] << " | imports via s.import_call: "
+              << mod.stats.wrapped_calls_resolved << " | indirect dispatch sites: " << mod.stats.indirect_dispatch_sites << "\n"
+              << "  push/ret + push/jmp transfers: " << mod.stats.push_transfers << " | call-like RETs: "
+              << mod.stats.call_like_returns << " | loop preemption points: " << mod.stats.preempt_points
+              << " | verified functions: " << mod.stats.verified_functions
+              << " (" << extra_roots << " roots outside .text)\n";
+    if (!mod.stats.unsupported_opcodes.empty()) {
+        std::vector<std::pair<uint32_t, std::string>> ranked;
+        for (const auto& [op, n] : mod.stats.unsupported_opcodes) ranked.emplace_back(n, op);
+        std::sort(ranked.rbegin(), ranked.rend());
+        std::cout << "  top unsupported opcodes:";
+        for (size_t i = 0; i < std::min<size_t>(8, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
+        std::cout << "\n";
+    }
+
+    if (!explain_vas.empty()) {
+        static const char* kEnd[] = {"fallthrough", "jmp", "jcc", "indirect-jmp", "ret", "import-jmp", "tail-call", "STUB"};
+        static const char* kWhy[] = {"", "uncovered", "unsupported", "outside", "interpreter-only"};
+        for (uint32_t va : explain_vas) {
+            std::cout << "[explain] " << Hex(va) << " covered=" << coverage.IsExecuted(va) << "\n";
+            bool found = false;
+            for (const auto& [fva, fn] : mod.cfg.functions) {
+                for (const auto& [bva, b] : fn.blocks) {
+                    const bool stub = b.end == macky::X86BlockEnd::Fallback;
+                    if (va < b.start_va || (va >= b.end_va && !(stub && va == b.start_va))) continue;
+                    found = true;
+                    std::cout << "  in function " << Hex(fva) << " block " << Hex(b.start_va) << ".." << Hex(b.end_va) << " "
+                              << kEnd[static_cast<int>(b.end)] << (stub ? std::string(" (") + kWhy[static_cast<int>(b.fallback_reason)] + ")" : "")
+                              << " | fn blocks " << fn.blocks.size() << ", stubs " << fn.fallback_blocks << "\n";
+                }
+            }
+            if (!found) std::cout << "  in no lifted block\n";
+            if (mod.cfg.functions.count(va)) std::cout << "  is a function entry\n";
+        }
+        return 0;
+    }
+
+    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report)) return rc;
+    std::error_code ec;
+    const auto size = fs::file_size(out, ec);
+    std::cout << "  total " << Seconds(t_start) << " s\n"
               << "  module " << out << ": " << (size / 1024) << " KB, " << mod.entries.size()
               << " native entries, ABI " << Hex(macky::X86StaticLifter::ModuleAbiVersion()) << ", image hash "
               << Hex(macky::X86StaticLifter::ImageCodeHash(pe)) << "\n";

@@ -1794,6 +1794,9 @@ bool X86HybridExecutor::CallLifted(HybridCpuState& cpu, uint64_t& step, LiftedCa
     BindLiftedState(s);
     SyncToLifted(cpu, s);
     s.preempt_at = PreemptAt(step);
+    // Lifted -> lifted calls nest host frames: past this they go to the interpreter (the same
+    // reserve RunLoop keeps before it enters native code).
+    s.host_stack_guard = host_stack_low_ ? host_stack_low_ + kHostStackReserve : 0;
     lifted_frames_.push_back(LiftedFrame{&cpu, step, fn, 0, cpu.regs[4]});
     struct PopFrame {
         std::vector<LiftedFrame>& frames;

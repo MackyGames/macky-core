@@ -69,6 +69,16 @@ build/x86_certify --formas '^(shld|shrd)' --solo-interp --estados 64    # una fa
 
 `tools/x86_certify_conocidas.txt` lista las fallas ya sabidas (`interp <forma>` / `lifter <forma>`); ctest falla solo por una nueva, y cuando una conocida empieza a pasar lo dice ("YA PASA") para borrarla. Una forma que el motor no soporta se salta sola y aparece como falla con el error. Fuera por ahora: xmm, x87 y saltos (eso sigue en `x86_difftest_fp` y `x86_difftest`). Mecanismo tomado del certificador de daisy ([docs/daisy-estudio.md](../docs/daisy-estudio.md)); el código es propio.
 
+## `macky_recomp`: el `.exe` entero a ARM64 en una corrida
+
+```bash
+build/macky_recomp <juego.exe> --out <módulo.dylib>                       # estático, sin cobertura
+build/macky_recomp <juego.exe> --static --coverage <dir> --out <módulo.dylib>  # estático ∪ cobertura
+build/macky_recomp <juego.exe> --coverage <dir> --out <módulo.dylib>      # solo lo que el juego ejecutó (antes)
+```
+
+Sin `--coverage` (o con `--static`) traduce todo `.text` como daisy: `macky/x86_static_discovery.hpp` busca las funciones (punto de entrada, exports, destinos de `call`, relocaciones o, si el exe no trae, punteros a código en las secciones de datos, `push offset fn`, prólogos) y cada candidata pasa una decodificación especulativa con el decodificador del lifter (sin bytes inválidos, sin empezar a mitad de una instrucción conocida, sin saltar fuera del código). Las tablas de `switch` dan sus casos (largo según el `cmp idx, N; ja` de MSVC) y nunca son raíces. Con `--coverage` además, la cobertura suma lo que el estático no vio (thunks a SecuROM, código ofuscado) y sus aristas nombran destinos indirectos, pero ya no deja sin traducir lo que el juego no ejecutó. La salida dice cuántas funciones halló cada fuente, cuántas de la cobertura se le escaparon y qué parte de `.text` queda nativa (`native code: … %`). Para un juego nuevo es el primer paso: un módulo que funciona sin haber jugado. El intérprete se queda para lo que falte. `--lift-section` sigue pidiendo `--coverage`.
+
 ## Ghidra
 
 - `ghidra/importar.sh <exe> --re <juego>/re [--completar]` crea el proyecto; `completar.sh` exporta C y `xrefs.sqlite`. Lo extraído del juego nunca va a git, y `--re` no puede estar bajo una carpeta que empiece con punto (Ghidra la rechaza).

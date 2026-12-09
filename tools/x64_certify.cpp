@@ -1,0 +1,784 @@
+// Certificador de instrucciones x86-64: formas generadas × estados, contra una CPU x86-64 real (Rosetta).
+//
+// Mismo mecanismo que tools/x86_certify.cpp (estudiado en daisy, tests/arm64/certify.py; código propio), en modo
+// de 64 bits: REX.W, r8–r14, bytes altos sin REX (ah..bh) y con REX (bpl, sil, r9b), memoria por [r15+disp32].
+// Cada forma corre con N estados al azar y se compara registro por registro, flag definido por flag definido y
+// byte por byte. Se certifican DOS motores: el intérprete de X64HybridExecutor y el módulo nativo de X64Lifter
+// (compilado con clang y cargado con LoadNativeModule).
+//
+//   build/x64_certify_native out.bin N     (x86_64, lo lanza x64_certify con arch -x86_64)
+//   build/x64_certify [--estados 16] [--formas REGEX] [--solo-interp] [--trabajo DIR]
+//
+// Salida 0: sin fallas y la autoprueba (una falla forzada) se detectó. 1: fallas. 77: sin Rosetta.
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <regex>
+#include <set>
+#include <string>
+#include <vector>
+
+#ifdef CERTIFY_NATIVE
+#include <sys/mman.h>
+#else
+#include <mach-o/dyld.h>
+#include <filesystem>
+#include <fstream>
+#include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_lifter.hpp"
+#endif
+
+namespace {
+
+constexpr uint64_t CF = 0x1, PF = 0x4, AF = 0x10, ZF = 0x40, SF = 0x80, OF = 0x800;
+constexpr uint64_t ALL = CF | PF | AF | ZF | SF | OF;
+
+// State registers, in slot order. rdi is never touched, rsp is the stack, r15 points at the data area.
+constexpr int kNRegs = 13;
+constexpr int kRegCodes[kNRegs] = {0, 1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14};
+constexpr int MEM = 16; // r/m operand: [r15 + kMem]
+int RegIdx(int code) {
+    for (int i = 0; i < kNRegs; ++i) if (kRegCodes[i] == code) return i;
+    return -1;
+}
+
+// Data area (offsets from r15).
+constexpr uint32_t kCur = 0x00, kEnd = 0x08, kMem = 0x10, kOutFix = 0x40, kSlots = 0x100;
+constexpr uint32_t kStSize = 8 * (kNRegs + 1 + 4); // regs, flags, 4 memory qwords = 144
+constexpr uint32_t kIn = 0, kOut = kStSize, kSlot = 2 * kStSize;
+constexpr uint32_t kFlOff = 8 * kNRegs, kMemOff = 8 * (kNRegs + 1);
+
+struct St {
+    uint64_t r[kNRegs];
+    uint64_t fl;
+    uint64_t m[4];
+};
+static_assert(sizeof(St) == kStSize, "slot layout");
+
+enum class K { Arith, Logic, Keep, Mul, Div, IDiv, Shift, Bt, Bsf, Shd };
+
+struct Form {
+    std::string name;
+    std::vector<uint8_t> bytes;
+    K k = K::Keep;
+    int w = 64;
+    int rm = -1, reg = -1;
+    bool rex = false; // a REX prefix is present (8-bit regs 4..7 are spl..dil, not ah..bh)
+    int shop = 0, cnt = -1;
+    bool bt_mem_reg = false, cmpxchg = false;
+};
+
+uint64_t rng = 0x9E3779B97F4A7C15ull;
+uint64_t Rand() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
+uint64_t Interesting() {
+    static const uint64_t v[] = {0, 1, 2, 0x7F, 0x80, 0xFF, 0x100, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x7FFFFFFF, 0x80000000ull,
+                                 0xFFFFFFFFull, 0x100000000ull, 0x7FFFFFFFFFFFFFFFull, 0x8000000000000000ull,
+                                 0xFFFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFEull, 31, 32, 63, 64, 0x00FF00FF00FF00FFull};
+    return (Rand() & 3) ? Rand() : v[Rand() % (sizeof(v) / sizeof(v[0]))];
+}
+
+const char* kN64[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+std::string RegName(int code, int w, bool rex) {
+    static const char* n8[8] = {"al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"};
+    static const char* n8r[8] = {"al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"};
+    if (code == MEM) return std::string(w == 8 ? "byte" : w == 16 ? "word" : w == 32 ? "dword" : "qword") + " [m]";
+    std::string b = kN64[code];
+    if (code >= 8) return b + (w == 8 ? "b" : w == 16 ? "w" : w == 32 ? "d" : "");
+    if (w == 8) return rex ? n8r[code] : n8[code];
+    if (w == 64) return b;
+    std::string s = b.substr(1);
+    return w == 32 ? "e" + s : s;
+}
+
+void Put32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); }
+void PutImm(std::vector<uint8_t>& b, uint64_t v, int bytes) { for (int i = 0; i < bytes; ++i) b.push_back(static_cast<uint8_t>(v >> (8 * i))); }
+
+// [66] [REX] op ModRM [disp32]. rm == MEM: [r15 + kMem]. force_rex: 8-bit forms on bpl/sil.
+std::vector<uint8_t> Enc(int w, std::vector<uint8_t> op, int regf, int rm, bool force_rex = false, bool* rex_out = nullptr) {
+    std::vector<uint8_t> b;
+    if (w == 16) b.push_back(0x66);
+    uint8_t rex = 0x40;
+    if (w == 64) rex |= 8;
+    if (regf >= 8) rex |= 4;
+    if (rm == MEM || rm >= 8) rex |= 1;
+    const bool need = rex != 0x40 || force_rex;
+    if (need) b.push_back(rex);
+    if (rex_out) *rex_out = need;
+    b.insert(b.end(), op.begin(), op.end());
+    if (rm == MEM) { b.push_back(static_cast<uint8_t>(0x80 | ((regf & 7) << 3) | 7)); Put32(b, kMem); }
+    else b.push_back(static_cast<uint8_t>(0xC0 | ((regf & 7) << 3) | (rm & 7)));
+    return b;
+}
+
+uint64_t ImmFor(size_t i, int bytes) {
+    static const uint64_t v[] = {0x01, 0x7F, 0x80, 0xFF, 0x1234, 0x8001, 0x7FFFFFFF, 0x80000000ull, 0x5A5A5A5A, 0xFFFFFFF0ull};
+    const uint64_t x = v[i % (sizeof(v) / sizeof(v[0]))];
+    return bytes >= 4 ? (x & 0xFFFFFFFFull) : bytes == 2 ? (x & 0xFFFF) : (x & 0xFF);
+}
+
+std::vector<Form> Forms() {
+    std::vector<Form> f;
+    auto add = [&](const std::string& n, std::vector<uint8_t> b, K k, int w, int rm, int reg, bool rex) {
+        Form x; x.name = n; x.bytes = std::move(b); x.k = k; x.w = w; x.rm = rm; x.reg = reg; x.rex = rex;
+        f.push_back(x); return &f.back();
+    };
+    const int widths[4] = {8, 16, 32, 64};
+    // (reg, rm) pairs; for 8 bits, the first ones run without REX (ah..bh), the rest with REX.
+    auto pairs = [&](int w) {
+        if (w == 8) return std::vector<std::pair<int, int>>{{1, 4}, {4, 0}, {2, 7}, {5, 9}, {6, 14}, {13, 3}, {2, MEM}, {12, MEM}};
+        return std::vector<std::pair<int, int>>{{0, 1}, {9, 2}, {3, 13}, {14, 8}, {1, 1}, {5, MEM}, {11, MEM}};
+    };
+    auto ops1 = [&](int w) { return w == 8 ? std::vector<int>{1, 5, 10, MEM} : std::vector<int>{1, 6, 12, MEM}; };
+    auto f8rex = [](int w, int a, int b) { return w == 8 && (a == 5 || a == 6 || b == 5 || b == 6); };
+    size_t imm_i = 0;
+
+    const char* alu[8] = {"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"};
+    for (int o = 0; o < 8; ++o) {
+        const K k = (o == 1 || o == 4 || o == 6) ? K::Logic : K::Arith;
+        for (int w : widths) {
+            const uint8_t base = static_cast<uint8_t>(o * 8 + (w == 8 ? 0 : 1));
+            for (auto [r, m] : pairs(w)) {
+                bool rex = false;
+                auto e = Enc(w, {base}, r, m, f8rex(w, r, m), &rex);
+                add(std::string(alu[o]) + " " + RegName(m, w, rex) + "," + RegName(r, w, rex), e, k, w, m, r, rex);
+                e = Enc(w, {static_cast<uint8_t>(base + 2)}, m == MEM ? r : m, m == MEM ? MEM : r, f8rex(w, r, m), &rex);
+                if (m == MEM) add(std::string(alu[o]) + " " + RegName(r, w, rex) + ",[m]", e, k, w, r, MEM, rex);
+            }
+            std::vector<uint8_t> b;
+            if (w == 16) b.push_back(0x66);
+            if (w == 64) b.push_back(0x48);
+            b.push_back(static_cast<uint8_t>(o * 8 + (w == 8 ? 4 : 5)));
+            const int ib = w == 8 ? 1 : w == 16 ? 2 : 4;
+            const uint64_t imm = ImmFor(imm_i++, ib);
+            PutImm(b, imm, ib);
+            add(std::string(alu[o]) + " " + RegName(0, w, false) + ",imm", b, k, w, 0, -1, w == 64);
+            for (int rm : ops1(w)) {
+                for (int form83 = 0; form83 < (w == 8 ? 1 : 2); ++form83) {
+                    const int ibytes = (w == 8 || form83) ? 1 : (w == 16 ? 2 : 4);
+                    const uint8_t opc = w == 8 ? 0x80 : form83 ? 0x83 : 0x81;
+                    bool rex = false;
+                    auto e = Enc(w, {opc}, o, rm, f8rex(w, rm, -1), &rex);
+                    PutImm(e, ImmFor(imm_i++, ibytes), ibytes);
+                    char nm[64]; std::snprintf(nm, sizeof nm, "%s %s,imm (%02x)", alu[o], RegName(rm, w, rex).c_str(), opc);
+                    add(nm, e, k, w, rm, -1, rex);
+                }
+            }
+        }
+    }
+    for (int w : widths) {
+        const uint8_t g = w == 8 ? 0xF6 : 0xF7;
+        for (int rm : ops1(w)) {
+            bool rex = false;
+            auto e = Enc(w, {g}, 0, rm, false, &rex);
+            PutImm(e, ImmFor(imm_i++, w == 8 ? 1 : w == 16 ? 2 : 4), w == 8 ? 1 : w == 16 ? 2 : 4);
+            add("test " + RegName(rm, w, rex) + ",imm", e, K::Logic, w, rm, -1, rex);
+            add("not " + RegName(rm, w, rex), Enc(w, {g}, 2, rm, false, &rex), K::Keep, w, rm, -1, rex);
+            add("neg " + RegName(rm, w, rex), Enc(w, {g}, 3, rm, false, &rex), K::Arith, w, rm, -1, rex);
+            add("mul " + RegName(rm, w, rex), Enc(w, {g}, 4, rm, false, &rex), K::Mul, w, rm, -1, rex);
+            add("imul " + RegName(rm, w, rex), Enc(w, {g}, 5, rm, false, &rex), K::Mul, w, rm, -1, rex);
+            if (rm != 2 && !(w == 8 && rm == 1)) {
+                add("div " + RegName(rm, w, rex), Enc(w, {g}, 6, rm, false, &rex), K::Div, w, rm, -1, rex);
+                add("idiv " + RegName(rm, w, rex), Enc(w, {g}, 7, rm, false, &rex), K::IDiv, w, rm, -1, rex);
+            }
+            const uint8_t id = w == 8 ? 0xFE : 0xFF;
+            add("inc " + RegName(rm, w, rex), Enc(w, {id}, 0, rm, false, &rex), K::Arith, w, rm, -1, rex);
+            add("dec " + RegName(rm, w, rex), Enc(w, {id}, 1, rm, false, &rex), K::Arith, w, rm, -1, rex);
+        }
+    }
+    const char* sh[8] = {"rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar"};
+    for (int s = 0; s < 8; ++s) {
+        if (s == 6) continue;
+        for (int w : widths) {
+            const std::vector<int> rms = w == 8 ? std::vector<int>{0, 9, MEM} : std::vector<int>{0, 13, MEM};
+            for (int rm : rms) {
+                bool rex = false;
+                auto e = Enc(w, {static_cast<uint8_t>(w == 8 ? 0xD0 : 0xD1)}, s, rm, false, &rex);
+                Form* x = add(std::string(sh[s]) + " " + RegName(rm, w, rex) + ",1", e, K::Shift, w, rm, -1, rex);
+                x->shop = s; x->cnt = 1;
+                e = Enc(w, {static_cast<uint8_t>(w == 8 ? 0xD2 : 0xD3)}, s, rm, false, &rex);
+                x = add(std::string(sh[s]) + " " + RegName(rm, w, rex) + ",cl", e, K::Shift, w, rm, -1, rex);
+                x->shop = s; x->cnt = -1;
+                for (int c : {5, 20, 40}) {
+                    e = Enc(w, {static_cast<uint8_t>(w == 8 ? 0xC0 : 0xC1)}, s, rm, false, &rex);
+                    e.push_back(static_cast<uint8_t>(c));
+                    x = add(std::string(sh[s]) + " " + RegName(rm, w, rex) + "," + std::to_string(c), e, K::Shift, w, rm, -1, rex);
+                    x->shop = s; x->cnt = c;
+                }
+            }
+        }
+    }
+    for (int w : {16, 32, 64}) {
+        for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 3}, {12, MEM}}) {
+            bool rex = false;
+            add("imul " + RegName(r, w, false) + "," + RegName(m, w, false), Enc(w, {0x0F, 0xAF}, r, m, false, &rex), K::Mul, w, m, r, rex);
+            auto e = Enc(w, {0x69}, r, m, false, &rex); PutImm(e, ImmFor(imm_i++, w == 16 ? 2 : 4), w == 16 ? 2 : 4);
+            add("imul " + RegName(r, w, false) + "," + RegName(m, w, false) + ",imm", e, K::Mul, w, m, r, rex);
+            e = Enc(w, {0x6B}, r, m, false, &rex); e.push_back(static_cast<uint8_t>(ImmFor(imm_i++, 1)));
+            add("imul " + RegName(r, w, false) + "," + RegName(m, w, false) + ",imm8", e, K::Mul, w, m, r, rex);
+        }
+        for (auto [r, m] : std::vector<std::pair<int, int>>{{1, 0}, {10, 6}, {3, MEM}}) {
+            bool rex = false;
+            Form* x = add("bt " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {0x0F, 0xA3}, r, m, false, &rex), K::Bt, w, m, r, rex);
+            x->bt_mem_reg = m == MEM;
+            x = add("bts " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {0x0F, 0xAB}, r, m, false, &rex), K::Bt, w, m, r, rex);
+            x->bt_mem_reg = m == MEM;
+            add("bsf " + RegName(r, w, false) + "," + RegName(m, w, false), Enc(w, {0x0F, 0xBC}, r, m, false, &rex), K::Bsf, w, r, m, rex);
+            add("bsr " + RegName(r, w, false) + "," + RegName(m, w, false), Enc(w, {0x0F, 0xBD}, r, m, false, &rex), K::Bsf, w, r, m, rex);
+        }
+        for (int m : {0, MEM}) {
+            bool rex = false;
+            auto e = Enc(w, {0x0F, 0xA4}, 2, m, false, &rex); e.push_back(7);
+            Form* x = add("shld " + RegName(m, w, false) + ",dx,7", e, K::Shd, w, m, 2, rex);
+            x->cnt = 7;
+            x = add("shrd " + RegName(m, w, false) + ",dx,cl", Enc(w, {0x0F, 0xAD}, 2, m, false, &rex), K::Shd, w, m, 2, rex);
+            x->cnt = -1;
+        }
+        for (int cc = 0; cc < 16; ++cc) {
+            char nm[48];
+            bool rex = false;
+            std::snprintf(nm, sizeof nm, "cmov%x %s", cc, RegName(9, w, false).c_str());
+            add(nm, Enc(w, {0x0F, static_cast<uint8_t>(0x40 + cc)}, 9, 2, false, &rex), K::Keep, w, 9, 2, rex);
+            if (w != 16) {
+                std::snprintf(nm, sizeof nm, "cmov%x %s,[m]", cc, RegName(3, w, false).c_str());
+                add(nm, Enc(w, {0x0F, static_cast<uint8_t>(0x40 + cc)}, 3, MEM, false, &rex), K::Keep, w, 3, MEM, rex);
+            }
+        }
+        for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {11, MEM}}) {
+            bool rex = false;
+            add("xchg " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {0x87}, r, m, false, &rex), K::Keep, w, m, r, rex);
+            add("xadd " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {0x0F, 0xC1}, r, m, false, &rex), K::Arith, w, m, r, rex);
+            Form* x = add("cmpxchg " + RegName(m, w, false) + "," + RegName(r == 0 ? 5 : r, w, false), Enc(w, {0x0F, 0xB1}, r == 0 ? 5 : r, m, false, &rex), K::Arith, w, m, r == 0 ? 5 : r, rex);
+            x->cmpxchg = true;
+        }
+    }
+    for (int cc = 0; cc < 16; ++cc) {
+        char nm[32];
+        bool rex = false;
+        std::snprintf(nm, sizeof nm, "set%x r9b", cc);
+        add(nm, Enc(8, {0x0F, static_cast<uint8_t>(0x90 + cc)}, 0, 9, false, &rex), K::Keep, 8, 9, -1, rex);
+        std::snprintf(nm, sizeof nm, "set%x ch", cc);
+        add(nm, Enc(8, {0x0F, static_cast<uint8_t>(0x90 + cc)}, 0, 5, false, &rex), K::Keep, 8, 5, -1, rex);
+        std::snprintf(nm, sizeof nm, "set%x [m]", cc);
+        add(nm, Enc(8, {0x0F, static_cast<uint8_t>(0x90 + cc)}, 0, MEM, false, &rex), K::Keep, 8, MEM, -1, rex);
+        // jcc over an inc: rax counts the not-taken branches.
+        std::snprintf(nm, sizeof nm, "j%x rel8", cc);
+        add(nm, {static_cast<uint8_t>(0x70 + cc), 0x03, 0x48, 0xFF, 0xC0}, K::Keep, 64, 0, -1, true);
+        std::snprintf(nm, sizeof nm, "j%x rel32", cc);
+        add(nm, {0x0F, static_cast<uint8_t>(0x80 + cc), 0x03, 0, 0, 0, 0x49, 0xFF, 0xC1}, K::Keep, 64, 9, -1, true);
+    }
+    // movzx / movsx / movsxd
+    for (int w : {16, 32, 64}) {
+        for (auto [op, nm] : std::vector<std::pair<uint8_t, const char*>>{{0xB6, "movzx8"}, {0xB7, "movzx16"}, {0xBE, "movsx8"}, {0xBF, "movsx16"}}) {
+            if (w == 16 && (op == 0xB7 || op == 0xBF)) continue;
+            for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 6}, {12, MEM}}) {
+                bool rex = false;
+                add(std::string(nm) + " " + RegName(r, w, false) + "," + RegName(m, op & 1 ? 16 : 8, w == 64 || r >= 8 || m >= 8),
+                    Enc(w, {0x0F, op}, r, m, false, &rex), K::Keep, w, r, m, rex);
+            }
+        }
+    }
+    for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {13, 2}, {3, MEM}}) {
+        bool rex = false;
+        add("movsxd " + RegName(r, 64, false) + "," + RegName(m, 32, false), Enc(64, {0x63}, r, m, false, &rex), K::Keep, 64, r, m, rex);
+    }
+    for (int w : widths) {
+        for (auto [r, m] : pairs(w)) {
+            bool rex = false;
+            add("mov " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {static_cast<uint8_t>(w == 8 ? 0x88 : 0x89)}, r, m, f8rex(w, r, m), &rex), K::Keep, w, m, r, rex);
+            add("mov " + RegName(r, w, false) + "," + RegName(m, w, false), Enc(w, {static_cast<uint8_t>(w == 8 ? 0x8A : 0x8B)}, r, m, f8rex(w, r, m), &rex), K::Keep, w, r, m, rex);
+        }
+        bool rex = false;
+        auto e = Enc(w, {static_cast<uint8_t>(w == 8 ? 0xC6 : 0xC7)}, 0, MEM, false, &rex);
+        PutImm(e, ImmFor(imm_i++, w == 8 ? 1 : w == 16 ? 2 : 4), w == 8 ? 1 : w == 16 ? 2 : 4);
+        add("mov [m],imm", e, K::Keep, w, MEM, -1, rex);
+    }
+    add("mov r10,imm64", {0x49, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x91}, K::Keep, 64, 10, -1, true);
+    add("mov r11d,imm32", {0x41, 0xBB, 0x88, 0x77, 0x66, 0xF5}, K::Keep, 32, 11, -1, true);
+    add("mov r12b,imm8", {0x41, 0xB4, 0x9A}, K::Keep, 8, 12, -1, true);
+    add("mov ch,imm8", {0xB5, 0x9A}, K::Keep, 8, 5, -1, false);
+    for (int r : {0, 3, 9, 14}) {
+        add(std::string("bswap ") + kN64[r], {static_cast<uint8_t>(0x48 | (r >= 8 ? 1 : 0)), 0x0F, static_cast<uint8_t>(0xC8 + (r & 7))}, K::Keep, 64, r, -1, true);
+        std::vector<uint8_t> b;
+        if (r >= 8) b.push_back(0x41);
+        b.push_back(0x0F); b.push_back(static_cast<uint8_t>(0xC8 + (r & 7)));
+        add(std::string("bswap32 ") + kN64[r], b, K::Keep, 32, r, -1, r >= 8);
+    }
+    add("xchg rax,r9", {0x49, 0x91}, K::Keep, 64, 0, 9, true);
+    add("xchg eax,ebx", {0x93}, K::Keep, 32, 0, 3, false);
+    add("cbw", {0x66, 0x98}, K::Keep, 16, 0, -1, false);
+    add("cwde", {0x98}, K::Keep, 32, 0, -1, false);
+    add("cdqe", {0x48, 0x98}, K::Keep, 64, 0, -1, true);
+    add("cwd", {0x66, 0x99}, K::Keep, 16, 0, -1, false);
+    add("cdq", {0x99}, K::Keep, 32, 0, -1, false);
+    add("cqo", {0x48, 0x99}, K::Keep, 64, 0, -1, true);
+    add("push r9; pop rcx", {0x41, 0x51, 0x59}, K::Keep, 64, 1, 9, true);
+    add("push imm8; pop r13", {0x6A, 0x85, 0x41, 0x5D}, K::Keep, 64, 13, -1, true);
+    add("push imm32; pop rax", {0x68, 0x78, 0x56, 0x34, 0x92, 0x58}, K::Keep, 64, 0, -1, false);
+    add("push [m]; pop r10", {0x41, 0xFF, 0xB7, 0x10, 0, 0, 0, 0x41, 0x5A}, K::Keep, 64, 10, MEM, true);
+    add("push rbp; mov rbp,rsp; leave", {0x55, 0x48, 0x89, 0xE5, 0xC9}, K::Keep, 64, 5, -1, true);
+    // lea with SIB and REX.X / REX.B, 64 and 32 bits.
+    add("lea r8,[r9+r10*4+0x7f]", {0x4F, 0x8D, 0x44, 0x91, 0x7F}, K::Keep, 64, 8, -1, true);
+    add("lea eax,[rbx+r13*8-8]", {0x42, 0x8D, 0x44, 0xEB, 0xF8}, K::Keep, 32, 0, -1, true);
+    add("lea r12,[rsi+rsi*2+0x12345678]", {0x4C, 0x8D, 0xA4, 0x76, 0x78, 0x56, 0x34, 0x12}, K::Keep, 64, 12, -1, true);
+    add("lea cx,[rdx+rbp]", {0x66, 0x8D, 0x0C, 0x2A}, K::Keep, 16, 1, -1, false);
+    return f;
+}
+
+// ---- operands on a state ----
+uint64_t Mask(int w) { return w == 64 ? ~0ull : (1ull << w) - 1; }
+uint64_t GetOp(const St& s, int code, int w, bool rex) {
+    if (code == MEM) return s.m[0] & Mask(w);
+    if (w == 8 && !rex && code >= 4 && code < 8) return (s.r[RegIdx(code - 4)] >> 8) & 0xFF;
+    return s.r[RegIdx(code)] & Mask(w);
+}
+void SetOp(St& s, int code, int w, bool rex, uint64_t v) {
+    v &= Mask(w);
+    if (code == MEM) { s.m[0] = (s.m[0] & ~Mask(w)) | v; return; }
+    if (w == 8 && !rex && code >= 4 && code < 8) { uint64_t& r = s.r[RegIdx(code - 4)]; r = (r & ~0xFF00ull) | (v << 8); return; }
+    uint64_t& r = s.r[RegIdx(code)];
+    r = (r & ~Mask(w)) | v;
+}
+int64_t Sext(uint64_t v, int w) { return w == 64 ? static_cast<int64_t>(v) : static_cast<int64_t>(v << (64 - w)) >> (64 - w); }
+
+St MakeState(const Form& f) {
+    St s;
+    for (auto& r : s.r) r = Interesting();
+    for (auto& m : s.m) m = Interesting();
+    s.fl = Rand() & ALL;
+    if (f.k == K::Div || f.k == K::IDiv) {
+        const int w = f.w;
+        uint64_t d = GetOp(s, f.rm, w, f.rex);
+        const int hi = w == 8 ? 4 : 2; // ah (no REX) or rdx
+        const bool hi_rex = false;
+        if (f.k == K::Div) {
+            if (!d) { d = 1 + (Rand() % 77); SetOp(s, f.rm, w, f.rex, d); }
+            const uint64_t lo = w == 8 ? 0 : 0;
+            (void)lo;
+            if (w == 8) SetOp(s, 4, 8, false, GetOp(s, 4, 8, false) % d);
+            else SetOp(s, hi, w, hi_rex, GetOp(s, hi, w, hi_rex) % d);
+        } else {
+            if (!d || Sext(d, w) == -1) { d = 3 + (Rand() % 50); SetOp(s, f.rm, w, f.rex, d); }
+            const uint64_t lo = GetOp(s, 0, w, false);
+            const uint64_t h = Sext(lo, w) < 0 ? Mask(w) : 0;
+            if (w == 8) SetOp(s, 4, 8, false, h); else SetOp(s, 2, w, false, h);
+        }
+    }
+    if ((f.k == K::Shift || f.k == K::Shd) && f.cnt < 0) s.r[RegIdx(1)] = (s.r[RegIdx(1)] & ~0xFFull) | (Rand() % 70);
+    if (f.bt_mem_reg) SetOp(s, f.reg, f.w, f.rex, Rand() % 256);
+    if (f.cmpxchg && (Rand() & 1)) SetOp(s, 0, f.w, false, GetOp(s, f.rm, f.w, f.rex));
+    return s;
+}
+
+uint64_t FlagMask(const Form& f, const St& in) {
+    switch (f.k) {
+        case K::Arith:
+            if (f.cmpxchg && GetOp(in, 0, f.w, false) != GetOp(in, f.rm, f.w, f.rex)) return ZF; // see x86_certify / docs/sintomas.md
+            return ALL;
+        case K::Keep: return ALL;
+        case K::Logic: return ALL & ~AF;
+        case K::Mul: return CF | OF;
+        case K::Div: case K::IDiv: return 0;
+        case K::Bt: return CF;
+        case K::Bsf: return ZF;
+        case K::Shift: case K::Shd: {
+            const uint64_t raw = f.cnt >= 0 ? static_cast<uint64_t>(f.cnt) : (in.r[RegIdx(1)] & 0xFF);
+            const uint64_t c = raw & (f.w == 64 ? 63u : 31u);
+            if (c == 0) return ALL;
+            if (f.k == K::Shd) return c > static_cast<uint64_t>(f.w) ? 0 : (CF | SF | ZF | PF | (c == 1 ? OF : 0));
+            if (f.shop <= 1) return CF | SF | ZF | PF | AF | (c == 1 ? OF : 0);
+            if (f.shop <= 3) {
+                const uint64_t eff = f.w < 32 ? c % (f.w + 1) : c;
+                if (eff == 0) return ALL & ~OF;
+                return CF | SF | ZF | PF | AF | (c == 1 ? OF : 0);
+            }
+            if (c >= static_cast<uint64_t>(f.w)) return SF | ZF | PF;
+            return CF | SF | ZF | PF | (c == 1 ? OF : 0);
+        }
+    }
+    return ALL;
+}
+
+// ---- code generation ----
+void ModrmR15(std::vector<uint8_t>& b, int code, uint32_t disp, bool sib_rbx) {
+    if (sib_rbx) { b.push_back(static_cast<uint8_t>(0x84 | ((code & 7) << 3))); b.push_back(0x1F); }
+    else b.push_back(static_cast<uint8_t>(0x80 | ((code & 7) << 3) | 7));
+    Put32(b, disp);
+}
+// mov reg, [r15 (+ rbx) + disp] / mov [..], reg (64-bit).
+void Mov(std::vector<uint8_t>& b, bool store, int code, uint32_t disp, bool slot) {
+    b.push_back(static_cast<uint8_t>(0x49 | (code >= 8 ? 4 : 0)));
+    b.push_back(store ? 0x89 : 0x8B);
+    ModrmR15(b, code, disp, slot);
+}
+
+std::vector<uint8_t> FormFunction(const Form& f, uint32_t start, uint32_t end) {
+    std::vector<uint8_t> b;
+    b.insert(b.end(), {0x49, 0xC7, 0x87}); Put32(b, kCur); Put32(b, start);
+    b.insert(b.end(), {0x49, 0xC7, 0x87}); Put32(b, kEnd); Put32(b, end);
+    const size_t loop = b.size();
+    Mov(b, false, 3, kCur, false);                                       // rbx = slot offset
+    for (int k = 0; k < 4; ++k) { Mov(b, false, 0, kIn + kMemOff + 8 * k, true); Mov(b, true, 0, kMem + 8 * k, false); }
+    b.insert(b.end(), {0x41, 0xFF, 0xB4, 0x1F}); Put32(b, kIn + kFlOff); // push [r15+rbx+fl]
+    b.push_back(0x9D);                                                   // popfq
+    for (int i = 0; i < kNRegs; ++i) if (kRegCodes[i] != 3) Mov(b, false, kRegCodes[i], kIn + 8 * i, true);
+    Mov(b, false, 3, kIn + 8 * RegIdx(3), true);                         // rbx last
+    b.insert(b.end(), f.bytes.begin(), f.bytes.end());
+    for (int i = 0; i < kNRegs; ++i) Mov(b, true, kRegCodes[i], kOutFix + 8 * i, false);
+    b.push_back(0x9C); b.push_back(0x58); Mov(b, true, 0, kOutFix + kFlOff, false);
+    for (int k = 0; k < 4; ++k) { Mov(b, false, 0, kMem + 8 * k, false); Mov(b, true, 0, kOutFix + kMemOff + 8 * k, false); }
+    Mov(b, false, 3, kCur, false);
+    for (uint32_t j = 0; j < kStSize / 8; ++j) { Mov(b, false, 0, kOutFix + 8 * j, false); Mov(b, true, 0, kOut + 8 * j, true); }
+    b.insert(b.end(), {0x49, 0x81, 0x87}); Put32(b, kCur); Put32(b, kSlot); // add qword [cur], kSlot
+    Mov(b, false, 0, kCur, false);
+    b.insert(b.end(), {0x49, 0x3B, 0x87}); Put32(b, kEnd);                  // cmp rax, [end]
+    b.push_back(0x0F); b.push_back(0x82);
+    Put32(b, static_cast<uint32_t>(static_cast<int32_t>(loop) - static_cast<int32_t>(b.size() + 4)));
+    b.push_back(0xC3);
+    return b;
+}
+
+struct Program {
+    std::vector<Form> forms;
+    std::vector<St> states;
+    std::vector<uint8_t> code; // [mov r15, imm64 (10 bytes)][calls][ret][functions]
+    std::vector<uint32_t> call_off, fn_off, fn_end;
+    std::vector<uint8_t> data;
+    int n = 16;
+};
+
+Program Build(int n, uint64_t data_va) {
+    Program p;
+    p.n = n;
+    p.forms = Forms();
+    for (const Form& f : p.forms) for (int i = 0; i < n; ++i) p.states.push_back(MakeState(f));
+    const size_t nf = p.forms.size();
+    p.code = {0x49, 0xBF};
+    PutImm(p.code, data_va, 8);
+    const uint32_t driver_end = 10 + 5 * static_cast<uint32_t>(nf) + 1;
+    std::vector<std::vector<uint8_t>> fns;
+    uint32_t at = (driver_end + 15) & ~15u;
+    for (size_t i = 0; i < nf; ++i) {
+        const uint32_t start = kSlots + static_cast<uint32_t>(i * n) * kSlot;
+        fns.push_back(FormFunction(p.forms[i], start, start + static_cast<uint32_t>(n) * kSlot));
+        p.fn_off.push_back(at);
+        at += static_cast<uint32_t>(fns.back().size());
+        p.fn_end.push_back(at);
+        at = (at + 15) & ~15u;
+    }
+    for (size_t i = 0; i < nf; ++i) {
+        p.call_off.push_back(static_cast<uint32_t>(p.code.size()));
+        p.code.push_back(0xE8);
+        Put32(p.code, p.fn_off[i] - static_cast<uint32_t>(p.code.size() + 4));
+    }
+    p.code.push_back(0xC3);
+    for (size_t i = 0; i < nf; ++i) {
+        p.code.resize(p.fn_off[i], 0xCC);
+        p.code.insert(p.code.end(), fns[i].begin(), fns[i].end());
+    }
+    p.data.assign(kSlots + p.states.size() * kSlot, 0);
+    for (size_t i = 0; i < p.states.size(); ++i) std::memcpy(p.data.data() + kSlots + i * kSlot + kIn, &p.states[i], sizeof(St));
+    return p;
+}
+
+constexpr uint64_t kImageBase = 0x140000000ull;
+constexpr uint32_t kTextRva = 0x1000;
+
+} // namespace
+
+#ifdef CERTIFY_NATIVE
+int main(int argc, char** argv) {
+    if (argc < 3) { std::fprintf(stderr, "uso: %s salida.bin estados\n", argv[0]); return 2; }
+    Program p = Build(std::atoi(argv[2]), 0);
+    // wrapper: push rbx rbp r12 r13 r14 r15; mov r15, rdi; call body (code + 10); pop ...; ret
+    std::vector<uint8_t> blob = p.code;
+    const uint32_t wrap = static_cast<uint32_t>(blob.size());
+    blob.insert(blob.end(), {0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0x89, 0xFF, 0xE8});
+    Put32(blob, 10u - static_cast<uint32_t>(blob.size() + 4));
+    blob.insert(blob.end(), {0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3});
+    void* mem = mmap(nullptr, blob.size(), PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) { std::perror("mmap"); return 1; }
+    std::memcpy(mem, blob.data(), blob.size());
+    reinterpret_cast<void (*)(uint8_t*)>(static_cast<uint8_t*>(mem) + wrap)(p.data.data());
+    FILE* f = std::fopen(argv[1], "wb");
+    if (!f) return 1;
+    std::fwrite(p.data.data(), 1, p.data.size(), f);
+    std::fclose(f);
+    std::printf("%zu formas, %zu casos\n", p.forms.size(), p.states.size());
+    return 0;
+}
+#else
+namespace {
+namespace fs = std::filesystem;
+
+void W16(std::vector<uint8_t>& b, size_t o, uint16_t v) { std::memcpy(b.data() + o, &v, 2); }
+void W32(std::vector<uint8_t>& b, size_t o, uint32_t v) { std::memcpy(b.data() + o, &v, 4); }
+void W64(std::vector<uint8_t>& b, size_t o, uint64_t v) { std::memcpy(b.data() + o, &v, 8); }
+
+uint32_t DataRva(size_t code_size) { return kTextRva + ((static_cast<uint32_t>(code_size) + 0xFFF) & ~0xFFFu); }
+
+std::vector<uint8_t> BuildPe(const std::vector<uint8_t>& code, uint32_t data_size) {
+    const uint32_t text_raw = (static_cast<uint32_t>(code.size()) + 0x1FF) & ~0x1FFu;
+    std::vector<uint8_t> pe(0x400 + text_raw, 0);
+    W16(pe, 0, 0x5A4D); W32(pe, 0x3C, 0x80); W32(pe, 0x80, 0x4550);
+    W16(pe, 0x84, 0x8664); W16(pe, 0x86, 2); W16(pe, 0x94, 0xF0); W16(pe, 0x96, 0x22);
+    const size_t o = 0x98;
+    W16(pe, o, 0x20B);
+    W32(pe, o + 16, kTextRva);
+    W64(pe, o + 24, kImageBase);
+    W32(pe, o + 32, 0x1000); W32(pe, o + 36, 0x200);
+    const uint32_t data_rva = DataRva(code.size());
+    W32(pe, o + 56, data_rva + ((data_size + 0xFFF) & ~0xFFFu));
+    W32(pe, o + 60, 0x400);
+    W16(pe, o + 68, 3);
+    W64(pe, o + 72, 0x100000); W64(pe, o + 80, 0x1000); W64(pe, o + 88, 0x100000); W64(pe, o + 96, 0x1000);
+    W32(pe, o + 108, 16);
+    auto sec = [&](int i, const char* n, uint32_t vsize, uint32_t va, uint32_t rsize, uint32_t roff, uint32_t ch) {
+        const size_t so = o + 0xF0 + i * 40;
+        std::memcpy(pe.data() + so, n, std::strlen(n));
+        W32(pe, so + 8, vsize); W32(pe, so + 12, va); W32(pe, so + 16, rsize); W32(pe, so + 20, roff); W32(pe, so + 36, ch);
+    };
+    sec(0, ".text", static_cast<uint32_t>(code.size()), kTextRva, text_raw, 0x400, 0x60000020u);
+    sec(1, ".data", data_size, data_rva, 0, 0, 0xC0000040u);
+    std::memcpy(pe.data() + 0x400, code.data(), code.size());
+    return pe;
+}
+
+struct Engine {
+    std::string name;
+    std::vector<uint8_t> out;
+    std::map<size_t, std::string> skipped;
+    macky::X64HybridExecutor::NativeStats stats{};
+};
+
+bool RunEngine(const Program& p, const std::set<size_t>& selected, Engine& e, std::vector<uint8_t> code, const std::string& dylib) {
+    for (size_t i = 0; i < p.forms.size(); ++i)
+        if (!selected.count(i)) std::memset(code.data() + p.call_off[i], 0x90, 5);
+    const uint64_t data_va = kImageBase + DataRva(code.size());
+    for (size_t attempt = 0; attempt <= p.forms.size(); ++attempt) {
+        macky::Pe64Image pe;
+        macky::X64HybridExecutor exec;
+        if (!pe.LoadFromBytes(BuildPe(code, static_cast<uint32_t>(p.data.size()))) || !exec.LoadPe(pe)) {
+            std::fprintf(stderr, "no cargó el PE32+: %s %s\n", pe.Error().c_str(), exec.Error().c_str());
+            return false;
+        }
+        if (!dylib.empty()) {
+            std::string err;
+            // The module was built from the code with every call in place; NOPing calls changes the driver only,
+            // which is not translated (the hash covers it, so build the module from the same bytes: see main).
+            if (!exec.LoadNativeModule(dylib, err)) { std::fprintf(stderr, "LoadNativeModule: %s\n", err.c_str()); return false; }
+        }
+        exec.WriteMem(data_va, p.data.data(), p.data.size());
+        const auto res = exec.RunFromEntry(0);
+        if (res.reason == macky::X64StopReason::Returned) {
+            e.out.resize(p.data.size());
+            exec.ReadMem(data_va, e.out.data(), e.out.size());
+            e.stats = exec.GetNativeStats();
+            return true;
+        }
+        const uint64_t rip = res.rip - (kImageBase + kTextRva);
+        size_t bad = p.forms.size();
+        for (size_t i = 0; i < p.forms.size(); ++i) if (rip >= p.fn_off[i] && rip < p.fn_end[i]) bad = i;
+        if (bad == p.forms.size()) {
+            std::fprintf(stderr, "%s: la corrida falló fuera de una forma (rip 0x%llx): %s\n", e.name.c_str(),
+                         static_cast<unsigned long long>(res.rip), res.error.c_str());
+            return false;
+        }
+        e.skipped[bad] = std::string(macky::X64StopReasonName(res.reason)) + ": " + res.error.substr(0, 80);
+        if (!dylib.empty()) return false; // native: the module must match the code, so no retries (reported by the caller)
+        std::memset(code.data() + p.call_off[bad], 0x90, 5);
+    }
+    return false;
+}
+
+std::string Hex(const St& s) {
+    std::string out;
+    char b[48];
+    for (int i = 0; i < kNRegs; ++i) { std::snprintf(b, sizeof b, "%s=%llx ", kN64[kRegCodes[i]], static_cast<unsigned long long>(s.r[i])); out += b; }
+    std::snprintf(b, sizeof b, "fl=%03llx m=%llx", static_cast<unsigned long long>(s.fl & ALL), static_cast<unsigned long long>(s.m[0]));
+    return out + b;
+}
+
+std::string Compare(const Form& f, const St& in, const St& want, const St& got) {
+    std::string d;
+    const uint64_t mask = FlagMask(f, in);
+    bool skip_dest = false;
+    int dest = f.rm;
+    if (f.k == K::Bsf) { dest = f.rm; if (GetOp(in, f.reg, f.w, f.rex) == 0) skip_dest = true; }
+    if (f.k == K::Shd && mask == 0) skip_dest = true;
+    for (int i = 0; i < kNRegs; ++i) {
+        if (skip_dest && dest != MEM && RegIdx(dest) == i) continue;
+        if (skip_dest && dest != MEM && f.w == 8 && !f.rex && dest >= 4 && dest < 8 && RegIdx(dest - 4) == i) continue;
+        if (want.r[i] != got.r[i]) {
+            char b[96]; std::snprintf(b, sizeof b, " %s %llx≠%llx", kN64[kRegCodes[i]], static_cast<unsigned long long>(got.r[i]),
+                                      static_cast<unsigned long long>(want.r[i]));
+            d += b;
+        }
+    }
+    if ((want.fl & mask) != (got.fl & mask)) {
+        char b[64]; std::snprintf(b, sizeof b, " flags %03llx≠%03llx (máscara %03llx)", static_cast<unsigned long long>(got.fl & mask),
+                                  static_cast<unsigned long long>(want.fl & mask), static_cast<unsigned long long>(mask));
+        d += b;
+    }
+    if (!(skip_dest && dest == MEM) && std::memcmp(want.m, got.m, sizeof want.m) != 0) {
+        char b[64]; std::snprintf(b, sizeof b, " mem %llx≠%llx", static_cast<unsigned long long>(got.m[0]), static_cast<unsigned long long>(want.m[0]));
+        d += b;
+    }
+    return d;
+}
+
+St OutOf(const std::vector<uint8_t>& data, size_t c) { St s; std::memcpy(&s, data.data() + kSlots + c * kSlot + kOut, sizeof s); return s; }
+
+std::string Quote(const std::string& s) {
+    std::string q = "'";
+    for (char c : s) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return q + "'";
+}
+
+// Lifts the program (driver + every form function), compiles and links the module.
+std::string BuildNative(const Program& p, const std::vector<uint8_t>& code, const fs::path& dir, std::string& why,
+                        macky::X64LiftStats& stats) {
+    macky::Pe64Image pe;
+    pe.LoadFromBytes(BuildPe(code, static_cast<uint32_t>(p.data.size())));
+    macky::X64LiftOptions opt;
+    opt.use_pdata = false;
+    for (uint32_t off : p.fn_off) opt.extra_roots.push_back(kImageBase + kTextRva + off);
+    opt.functions_per_chunk = 64;
+    const auto mod = macky::X64Lifter::LiftModule(pe, opt);
+    if (!mod.success) { why = mod.error; return {}; }
+    stats = mod.stats;
+    fs::create_directories(dir);
+    std::ofstream(dir / "module_common.hpp") << mod.common_header;
+    std::string units;
+    for (size_t i = 0; i < mod.chunks.size(); ++i) {
+        const fs::path u = dir / ("chunk_" + std::to_string(i) + ".cpp");
+        std::ofstream(u) << mod.chunks[i];
+        units += " " + Quote(u.string());
+    }
+    std::ofstream(dir / "dispatch.cpp") << mod.dispatch_source;
+    units += " " + Quote((dir / "dispatch.cpp").string());
+    const fs::path out = dir / "certify_x64.dylib";
+    const char* cxx = std::getenv("CXX");
+    const std::string cmd = std::string(cxx && *cxx ? cxx : "clang++") + " -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -arch arm64 -I" +
+                            Quote(dir.string()) + units + " -o " + Quote(out.string()) + " > " + Quote((dir / "build.log").string()) + " 2>&1";
+    if (std::system(cmd.c_str()) != 0) {
+        std::ifstream log(dir / "build.log");
+        std::string text((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+        why = "clang falló:\n" + text.substr(0, 3000);
+        return {};
+    }
+    return out.string();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    int n = 16;
+    std::string pattern, work = "x64_certify_trabajo";
+    bool solo_interp = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--estados" && i + 1 < argc) n = std::atoi(argv[++i]);
+        else if (a == "--formas" && i + 1 < argc) pattern = argv[++i];
+        else if (a == "--trabajo" && i + 1 < argc) work = argv[++i];
+        else if (a == "--solo-interp") solo_interp = true;
+        else { std::fprintf(stderr, "uso: %s [--estados N] [--formas REGEX] [--solo-interp] [--trabajo DIR]\n", argv[0]); return 2; }
+    }
+    const fs::path wd = fs::absolute(work);
+    fs::create_directories(wd);
+    // Expected results: the same program as x86-64 code, run by Rosetta.
+    char self[4096];
+    uint32_t sz = sizeof self;
+    if (_NSGetExecutablePath(self, &sz) != 0) return 2;
+    const fs::path native_bin = fs::path(self).parent_path() / "x64_certify_native";
+    const fs::path want_path = wd / "rosetta.bin";
+    const std::string cmd = "arch -x86_64 " + Quote(native_bin.string()) + " " + Quote(want_path.string()) + " " + std::to_string(n) +
+                            " > " + Quote((wd / "rosetta.log").string()) + " 2>&1";
+    if (std::system(cmd.c_str()) != 0) {
+        std::printf("[x64_certify] Rosetta no disponible (o %s falló): prueba saltada\n", native_bin.c_str());
+        return 77;
+    }
+    std::ifstream wf(want_path, std::ios::binary);
+    std::vector<uint8_t> want((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
+
+    Program p = Build(n, 0);
+    // The driver loads r15 with the guest data address; the Rosetta run takes it from the wrapper.
+    const uint64_t data_va = kImageBase + DataRva(p.code.size());
+    std::memcpy(p.code.data() + 2, &data_va, 8);
+    if (want.size() != p.data.size()) { std::fprintf(stderr, "rosetta.bin: tamaño %zu, esperado %zu\n", want.size(), p.data.size()); return 1; }
+
+    std::set<size_t> selected;
+    const std::regex re(pattern.empty() ? ".*" : pattern);
+    for (size_t i = 0; i < p.forms.size(); ++i) if (std::regex_search(p.forms[i].name, re)) selected.insert(i);
+
+    // Self-test: a forced difference must be detected.
+    {
+        const size_t c = 0;
+        St w = OutOf(want, c), g = w;
+        g.r[0] ^= 1;
+        St in; std::memcpy(&in, p.data.data() + kSlots + c * kSlot + kIn, sizeof in);
+        if (Compare(p.forms[0], in, w, g).empty()) { std::fprintf(stderr, "[x64_certify] la autoprueba no detectó la falla forzada\n"); return 1; }
+    }
+
+    std::vector<Engine> engines;
+    engines.push_back({"intérprete", {}, {}, {}});
+    if (!RunEngine(p, selected, engines[0], p.code, "")) return 1;
+    std::string dylib;
+    macky::X64LiftStats lstats;
+    if (!solo_interp) {
+        // Forms the interpreter could not run are left out of the native build too (their call NOPed).
+        std::vector<uint8_t> code = p.code;
+        for (size_t i = 0; i < p.forms.size(); ++i)
+            if (!selected.count(i) || engines[0].skipped.count(i)) std::memset(code.data() + p.call_off[i], 0x90, 5);
+        std::string why;
+        dylib = BuildNative(p, code, wd / "modulo", why, lstats);
+        if (dylib.empty()) { std::fprintf(stderr, "[x64_certify] no se pudo compilar el módulo: %s\n", why.c_str()); return 1; }
+        std::set<size_t> sel2;
+        for (size_t i : selected) if (!engines[0].skipped.count(i)) sel2.insert(i);
+        engines.push_back({"nativo", {}, {}, {}});
+        if (!RunEngine(p, sel2, engines[1], code, dylib)) {
+            for (const auto& [i, why2] : engines[1].skipped) std::fprintf(stderr, "[x64_certify] nativo paró en %s: %s\n", p.forms[i].name.c_str(), why2.c_str());
+            return 1;
+        }
+    }
+
+    int failures = 0;
+    for (auto& e : engines) {
+        int fails = 0, shown = 0;
+        size_t cases = 0;
+        for (size_t i : selected) {
+            if (engines[0].skipped.count(i)) continue;
+            const Form& f = p.forms[i];
+            for (int k = 0; k < n; ++k) {
+                const size_t c = i * static_cast<size_t>(n) + static_cast<size_t>(k);
+                St in; std::memcpy(&in, p.data.data() + kSlots + c * kSlot + kIn, sizeof in);
+                const std::string d = Compare(f, in, OutOf(want, c), OutOf(e.out, c));
+                ++cases;
+                if (d.empty()) continue;
+                ++fails;
+                if (shown++ < 25) std::printf("  FALLA %s [%s] caso %d:%s\n      entrada %s\n", e.name.c_str(), f.name.c_str(), k, d.c_str(), Hex(in).c_str());
+            }
+        }
+        std::printf("[x64_certify] %s: %zu casos, %d fallas\n", e.name.c_str(), cases, fails);
+        failures += fails;
+    }
+    std::printf("[x64_certify] %zu formas seleccionadas, %zu no soportadas por el intérprete", selected.size(), engines[0].skipped.size());
+    for (const auto& [i, why] : engines[0].skipped) std::printf("\n    %s: %s", p.forms[i].name.c_str(), why.c_str());
+    std::printf("\n");
+    if (engines.size() > 1) {
+        const auto& s = engines[1].stats;
+        std::printf("[x64_certify] lifter: %u funciones, instrucciones nativas %llu, por step %llu | corrida: %llu entradas, %llu pasos nativos, "
+                    "%llu step hooks, %llu call hooks, %llu pasos interpretados\n",
+                    lstats.functions, static_cast<unsigned long long>(lstats.native), static_cast<unsigned long long>(lstats.stepped),
+                    static_cast<unsigned long long>(s.enters), static_cast<unsigned long long>(s.native_steps),
+                    static_cast<unsigned long long>(s.step_hooks), static_cast<unsigned long long>(s.call_hooks),
+                    static_cast<unsigned long long>(s.interp_steps));
+        if (s.native_steps == 0 || s.verified == 0) { std::printf("[x64_certify] el módulo nativo no corrió\n"); return 1; }
+    }
+    return failures ? 1 : 0;
+}
+#endif

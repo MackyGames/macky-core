@@ -160,6 +160,15 @@ const uint8_t* X64GuestMemory::Translate(uint64_t va, size_t size) const {
     return s ? s->bytes.get() + (va - s->base) : nullptr;
 }
 
+bool X64GuestMemory::SegmentOf(uint64_t va, uint64_t& base, uint64_t& size, uint8_t*& host) {
+    const Segment* s = Find(va, 1);
+    if (!s) return false;
+    base = s->base;
+    size = s->size;
+    host = s->bytes.get();
+    return true;
+}
+
 std::string X64GuestMemory::SegmentName(uint64_t va) const {
     const Segment* s = Find(va, 1);
     return s ? s->name : std::string();
@@ -1733,8 +1742,15 @@ void X64HybridExecutor::Interp::TwoByte() {
             uint64_t dest = ReadRM(size);
             uint64_t acc = GetReg(size, R::RAX);
             Sub(acc, dest, false, size);
-            if (cpu_.Flag(x64flags::ZF)) WriteRM(size, GetReg(size, reg_));
-            else SetReg(size, R::RAX, dest);
+            // As Rosetta does (x64_certify): a 32-bit CMPXCHG always writes EAX (zero-extending RAX), and on a
+            // mismatch the destination register receives its own value back (TEMP), zero-extended too.
+            if (cpu_.Flag(x64flags::ZF)) {
+                WriteRM(size, GetReg(size, reg_));
+                if (size == 4) SetReg(size, R::RAX, acc);
+            } else {
+                SetReg(size, R::RAX, dest);
+                if (size == 4 && RmIsReg()) WriteRM(size, dest);
+            }
             break;
         }
         case 0xC0: case 0xC1: { // XADD
@@ -1820,7 +1836,10 @@ void X64HybridExecutor::Interp::TwoByte() {
             const int bits = size * 8;
             unsigned count = (op & 1) ? static_cast<unsigned>(cpu_.gpr[R::RCX]) : F8();
             count &= size == 8 ? 63 : 31;
-            if (count == 0) break;
+            if (count == 0) { // still a 32-bit write: the upper half of the register is cleared (Rosetta)
+                if (size == 4 && RmIsReg()) WriteRM(size, ReadRM(size));
+                break;
+            }
             uint64_t d = ReadRM(size), s = GetReg(size, reg_), r;
             if (op <= 0xA5) {
                 r = ((d << count) | (s >> (bits - count))) & Mask(size);
@@ -3115,18 +3134,24 @@ X64RunResult X64HybridExecutor::RunTlsCallbacks(uint32_t reason, uint64_t max_st
     return total;
 }
 
-void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
+void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_t stop_rsp) {
     X64Thread& th = T();
     X64CpuState& cpu = th.cpu;
     Interp interp(*this);
+    uint64_t native_skip = ~0ull; // translated code asked the interpreter to run this instruction first
     for (;;) {
         const uint64_t steps = StepsExecuted();
         if (step_end_ != 0 && steps >= step_end_) {
             result.reason = X64StopReason::StepLimit;
             break;
         }
-        if (cpu.rip == stop_rip) {
+        if (cpu.rip == stop_rip && (stop_rsp == ~0ull || cpu.gpr[X64CpuState::RSP] == stop_rsp)) {
             result.reason = X64StopReason::Returned;
+            break;
+        }
+        if (stop_rsp != ~0ull && cpu.gpr[X64CpuState::RSP] > stop_rsp) { // longjmp / unwind past the native caller
+            nested_abandoned_ = true;
+            result.reason = X64StopReason::None;
             break;
         }
         if (steps - last_refresh_step_ >= 4096) {
@@ -3139,6 +3164,27 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
             if (!DispatchImport(result)) break;
             continue;
         }
+        if (native_ && cpu.rip != native_skip && !(cpu.rflags & x64flags::TF) && NativeEntryBit(cpu.rip)) {
+            const int st = EnterNative(th);
+            if (st >= 0) {
+                if (st == macky_x64::kX64Stop) {
+                    result.reason = native_stop_.reason;
+                    result.error = native_stop_.error;
+                    result.exception_code = native_stop_.exception_code;
+                    result.exception_address = native_stop_.exception_address;
+                    result.exit_code = native_stop_.exit_code;
+                    result.import_dll = native_stop_.import_dll;
+                    result.import_function = native_stop_.import_function;
+                    result.import_caller_rip = native_stop_.import_caller_rip;
+                    result.import_return_address = native_stop_.import_return_address;
+                    break;
+                }
+                native_skip = st == macky_x64::kX64ExitInterp ? cpu.rip : ~0ull;
+                continue;
+            }
+        }
+        native_skip = ~0ull;
+        ++interp_steps_;
         const uint64_t at = cpu.rip;
         const uint64_t rsp_before = cpu.gpr[X64CpuState::RSP];
         const bool trap_flag = (cpu.rflags & x64flags::TF) != 0;
@@ -3191,6 +3237,54 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result) {
         }
     }
     result.rip = cpu.rip;
+}
+
+// The step hook of translated code (x64_native.cpp): one instruction in the interpreter, as RunLoop runs it.
+// 0: it went on to next_rip; kX64Exit: control went elsewhere (a branch, a delivered exception);
+// kX64Stop: the run stops (native_stop_).
+int X64HybridExecutor::NativeStep(uint64_t next_rip) {
+    X64Thread& th = T();
+    X64CpuState& cpu = th.cpu;
+    macky_x64::X64State& s = NativeState(th);
+    NativeFlush(s);
+    NoteNativeStep();
+    for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
+    cpu.rflags = s.rflags;
+    cpu.rip = s.rip;
+    const uint64_t at = cpu.rip;
+    const uint64_t rsp_before = cpu.gpr[X64CpuState::RSP];
+    int code = 0;
+    auto stop = [&](X64StopReason reason, const std::string& error, uint32_t exc, uint64_t addr) {
+        native_stop_ = X64RunResult{};
+        native_stop_.reason = reason;
+        native_stop_.error = error;
+        native_stop_.exception_code = exc;
+        native_stop_.exception_address = addr;
+        code = macky_x64::kX64Stop;
+    };
+    Interp interp(*this);
+    try {
+        interp.Step();
+        if (interp.Trapped()) {
+            const X64CpuException& t = interp.Trap();
+            if (DeliverException(t)) code = macky_x64::kX64Exit;
+            else stop(interp.TrapReason(), interp.TrapMessage() ? interp.TrapMessage() : DescribeUndecodable(at), t.code, t.address);
+        } else {
+            th.prev_rip = at;
+            code = (cpu.rip == next_rip && !(cpu.rflags & x64flags::TF)) ? 0 : macky_x64::kX64Exit;
+        }
+    } catch (const Fault& f) {
+        if (f.exception.code != 0 && !f.keep_cpu) {
+            cpu.rip = at;
+            cpu.gpr[X64CpuState::RSP] = rsp_before;
+            if (DeliverException(f.exception)) code = macky_x64::kX64Exit;
+            else stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
+        } else {
+            stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
+        }
+    }
+    NativeResume(s, cpu);
+    return code;
 }
 
 std::string X64HybridExecutor::DescribeUndecodable(uint64_t rip) const {
@@ -3970,6 +4064,7 @@ bool X64HybridExecutor::VirtualProtect(uint64_t addr, uint64_t size, uint32_t pr
     MemoryInfo info;
     if (!VirtualQuery(addr, info) || info.state != kMemCommit) return false;
     if (old_protect) *old_protect = info.protect;
+    if (native_) NativeProtectChanged(addr & ~(kPageSize - 1), (addr + size + kPageSize - 1) & ~(kPageSize - 1), protect);
     return true;
 }
 
