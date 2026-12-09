@@ -137,13 +137,19 @@ arriba (alertas, portapapeles, ciclo de vida), que ya está en la rama.
 - **El piso real es la RAM**, no la GPU. El presupuesto de memoria por app crece con la RAM del equipo
   (NX2Apple midió unos 3,3 GB en un iPhone de 12 GB sin el entitlement), y Sims 2 pide 1,5-2,5 GB:
 
-  | iPad | Chip | RAM | Veredicto |
-  |---|---|---|---|
-  | Air 4 (2020), iPad 10.ª gen (2022) | A14 | 4 GB | Metal 4 sí; memoria justa: probable cierre en lotes grandes. Probarlo, no prometerlo |
-  | mini 6 (2021) | A15 | 4 GB | Igual que el anterior |
-  | iPad 11.ª gen (2025) | A16 | 6 GB | Debería andar |
-  | mini 7 (2024) | A17 Pro | 8 GB | Bien |
-  | Air M1 y posteriores, Pro 2021 y posteriores | M1-M5 | 8-16 GB | Bien; el objetivo de las pruebas |
+  | iPad | Chip | RAM | Texturas BC (DXT) | Veredicto |
+  |---|---|---|---|---|
+  | Air 4 (2020), iPad 10.ª gen (2022) | A14 | 4 GB | Probablemente no | Metal 4 sí; sin BC y con 4 GB, muy justo. Probarlo, no prometerlo |
+  | mini 6 (2021) | A15 | 4 GB | Probablemente no | Igual que el anterior |
+  | iPad 11.ª gen (2025) | A16 | 6 GB | Probablemente no | Puede andar, con texturas descomprimidas |
+  | mini 7 (2024) | A17 Pro | 8 GB | Sí (Apple9) | Bien |
+  | Air M1 y posteriores, Pro 2021 y posteriores | M1-M5 | 8-16 GB | Sí | Bien; el objetivo de las pruebas |
+
+  **Texturas BC (DXT1/3/5):** Sims 2 guarda casi todas sus texturas así. En iPadOS solo "algunos"
+  equipos Apple7/Apple8 las soportan (en la práctica los de chip M) y todos desde Apple9 (A17 Pro, M3+)
+  (Apple, Metal feature sets). Sin ellas, `x86_d3d9_bridge.cpp` ya las descomprime en la CPU a RGBA
+  (`SupportsBCTextures()` → falso): funciona, pero una DXT1 ocupa 8 veces más memoria y una DXT5 4 veces.
+  En un iPad de 4 GB eso es lo que más pesa, más que la GPU.
 
   Por eso las pruebas van en un iPad con chip M: si ahí no anda, en los demás tampoco. Las cifras de los
   iPads de 4 y 6 GB son estimaciones hasta medir `os_proc_available_memory()` en uno de ellos.
@@ -205,6 +211,50 @@ y el módulo no se puede repartir (§3). El usuario instala con la ruta A desde 
 cuando haya amigos sin Xcode. Una cuenta pagada (US$99/año) solo quita la renovación semanal; **no es
 requisito**.
 
+## 5b. La ruta Metal 3: qué desbloquea en Mac y en iPad
+
+**Qué existe hoy.** "Metal 3" en macky-core es la **ruta clásica** de Metal (cola de comandos y
+encoders de siempre, sin los tipos `MTL4*`). El puente D3D9 de Sims 2 (`metal_backend.mm`) ya la trae y
+cae en ella sola cuando el equipo no tiene Metal 4; en el Mac se prueba con `MACKY_GPU_LEGACY=1`. Lo que
+**no** tiene ruta clásica es `gpu_metal4.mm` (D3D12/DXGI, juegos de 64 bits como Age of Mythology).
+
+**Hallazgo: hoy el Mac pide macOS 27.2.** `sims2-mac/build/TheSims2.app` tiene `minos 27.2` en su
+binario (`xcrun vtool -show-build`), aunque su `Info.plist` diga `LSMinimumSystemVersion 14.0`.
+`minos` es la versión mínima de macOS con la que el sistema acepta abrir el binario; sale de la
+*deployment target* (la versión mínima que se le pide al compilador), y ni macky-core ni sims2-mac la
+fijan, así que se usa la del Mac que compila. Además el binario importa las clases `MTL4*` sin
+*weak linking* (enlace débil: el programa arranca aunque falte una función y pregunta antes de usarla),
+así que tampoco abriría en macOS anterior a 26. **Hoy un amigo con macOS 26 no puede abrirlo.**
+
+**Qué frena cada versión de macOS** (compilación de los 101 archivos con
+`-Werror=unguarded-availability-new` contra macOS 13 y 15):
+
+| Destino | Qué falta | Archivos |
+|---|---|---|
+| macOS 26 (Tahoe) | Nada: solo fijar `CMAKE_OSX_DEPLOYMENT_TARGET=26.0` | CMake |
+| macOS 15 (Sequoia) | `gpu_metal4.mm` (19 usos de `MTL4*` sin guarda) y 1 en `shader_aot.mm:768`; compilar ambos con destino 15 y envolver con `@available(macOS 26.0, *)` para que las clases `MTL4*` queden con enlace débil | 2 |
+| macOS 13-14 (Ventura, Sonoma) | Lo anterior + `metal_backend.mm:1276` (`MTLAllocation` y residency sets son de macOS 15; ese código solo corre en Metal 4, falta la guarda). `MTLMathModeSafe` ya tiene su alternativa | 3 |
+
+**Qué desbloquea, en concreto:**
+
+| Plataforma | Con Metal 4 (hoy) | Con la ruta clásica completa | Lo que se gana de verdad |
+|---|---|---|---|
+| Mac Apple Silicon | macOS 26+ (en teoría; en la práctica 27.2+ por el `minos`) | macOS 13+ | **Ningún Mac nuevo**: todos los M1+ pueden instalar macOS 26. Se gana a quien no ha actualizado (se queda en Sequoia, Sonoma o Ventura) |
+| Mac Intel | No (Metal 4 es solo Apple Silicon) | La GPU sí (Metal 3 en Intel UHD 630, Iris Plus, AMD Vega/5000/6000) | Haría falta compilar macky para x86_64 y el módulo AOT para Intel: otro proyecto. No lo recomiendo |
+| iPad A14-A16 (4-6 GB) | Sí | Sin cambio | Nada: ya tienen Metal 4. Los limita la RAM y que no tienen texturas BC |
+| iPad Pro 2018 / 2020 (A12X 4 GB, A12Z 6 GB) | No | Probable: corren iPadOS 26 y la ruta clásica no pide funciones de Metal 3 propiamente (falta auditarla) | **El único iPad que se gana con sentido**, el A12Z de 6 GB; sin texturas BC, así que con memoria justa |
+| iPad 8.ª/9.ª gen, Air 3, mini 5 (A12/A13, 3 GB) | No | Probable en GPU | Nada útil: 3 GB no alcanzan para Sims 2 |
+
+**Recomendación:**
+1. **Ya, y sin relación con iPad:** fijar `CMAKE_OSX_DEPLOYMENT_TARGET=26.0` (en macky-core, para que lo
+   hereden todos los juegos) y comprobar con `vtool` que `minos` quede en 26.0. Son minutos y abre el
+   juego a todos los Mac con macOS 26.
+2. **Metal clásico para macOS 15:** 1-2 días (guardas en `gpu_metal4.mm` y `shader_aot.mm`). Vale la pena
+   solo si hay amigos que no quieren actualizar. Probarlo exige un Mac o una máquina virtual con macOS 15,
+   y la GPU de la máquina virtual no sirve para medir.
+3. **Metal clásico en iPad:** no por ahora. Solo agrega el iPad Pro 2020 con 6 GB, y sin texturas BC.
+   Si se hace, va después de la fase 3 y con un iPad A12Z real para probar.
+
 ## 6. Fases y esfuerzo
 
 | Fase | Qué incluye | Esfuerzo | Sale cuando |
@@ -254,6 +304,9 @@ Las ramas de Mac quedaron idénticas: cada cambio está bajo `#if TARGET_OS_OSX`
 ## Fuentes
 
 - Apple, [Support for Metal on Apple devices](https://support.apple.com/102894)
+- Apple, [Metal feature sets](https://developer.apple.com/metal/feature-sets) (texturas BC en Apple7/Apple8 "algunos" equipos, Apple9 todos)
+- Apple Developer Forums, [Metal 3 Support?](https://developers.apple.com/forums/thread/712565) (lista de GPU con Metal 3)
+- MacRumors, [Apple Says iPadOS 26 is Compatible With These iPad Models](https://www.macrumors.com/2025/06/09/ipados-26-compatible-ipads/) (A12 en adelante)
 - Apple, WWDC25 [Discover Metal 4](https://developer.apple.com/videos/play/wwdc2025/205/)
 - Apple, [com.apple.developer.kernel.increased-memory-limit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
 - Apple Developer Forums, [Which memory entitlements can an independent iOS developer use?](https://developer.apple.com/forums/thread/858620)
