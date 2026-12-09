@@ -639,6 +639,47 @@ class TestNuevo(Base):
         self.assertEqual(os.listdir(d), [])
 
 
+class TestTokens(Base):
+    def transcripcion(self, raiz, repo, filas):
+        d = os.path.join(raiz, "-Users-x-MackyGames-" + repo)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "s.jsonl"), "w") as f:
+            for i, (ts, uso, herramientas) in enumerate(filas):
+                contenido = [{"type": "tool_use", "id": "t%d_%d" % (i, k), "name": n, "input": inp}
+                             for k, (n, inp) in enumerate(herramientas)]
+                f.write(json.dumps({"type": "assistant", "timestamp": ts, "sessionId": "s1",
+                                    "message": {"id": "m%d" % i, "usage": uso, "content": contenido}}) + "\n")
+                f.write("no es json\n")
+
+    def test_antes_y_despues(self):
+        raiz = self.tmp()
+        u = {"input_tokens": 10, "cache_read_input_tokens": 990, "output_tokens": 5}
+        self.transcripcion(raiz, "juego-mac", [
+            ("2026-01-01T10:00:00Z", u, [("Bash", {"command": "cd /x && pgrep -fl Juego"}),
+                                          ("Bash", {"command": "tail -50 /tmp/juego.log"})]),
+            ("2026-01-01T11:00:00Z", u, [("Bash", {"command": "ctest --test-dir build"}),
+                                          ("SendMessage", {"to": "a", "message": "b"})]),
+            ("2026-01-02T10:00:00Z", u, [("Bash", {"command": "tools/macky correr x.app --hasta fin"}),
+                                          ("Bash", {"command": "../macky-core/tools/macky probar"})]),
+        ])
+        c, out, _ = self.macky("tokens", "--raiz", raiz, "--proyecto", "juego-mac", "--corte", "2026-01-02T00:00Z", "--json")
+        self.assertEqual(c, 0, out)
+        p = json.loads(out)["proyectos"]["juego-mac"]
+        self.assertEqual(p["antes"]["respuestas"], 2)
+        self.assertEqual(p["antes"]["contexto_promedio"], 1000)
+        self.assertEqual(p["antes"]["cuentas"], {"vigilar": 1, "leer_log": 1, "pruebas": 1, "mensajes": 1})
+        self.assertEqual(p["despues"]["cuentas"], {"macky:correr": 1, "macky:probar": 1})  # macky probar no cuenta como pruebas
+        self.assertEqual(p["despues"]["por_100"]["macky"], 200.0)
+
+    def test_sin_transcripciones_y_fecha_mala(self):
+        raiz = self.tmp()
+        c, out, _ = self.macky("tokens", "--raiz", raiz, "--proyecto", "nada-mac", "--corte", "2026-01-01")
+        self.assertEqual(c, 0, out)
+        self.assertIn("sin transcripciones", out)
+        c, out, _ = self.macky("tokens", "--raiz", raiz, "--corte", "ayer")
+        self.assertEqual(c, 64)
+
+
 def tsv_barrido(filas, kind="d3d9", tool="8-aaaa"):
     """Barrido sintético: filas = [(hash, nombre, estado, motivo, out_hash)]."""
     t = "# macky-barrido 1\n# kind %s\n# tool %s\n# os 26A\n%s\n" % (kind, tool, "\t".join(barrido.COLUMNAS))
@@ -765,7 +806,7 @@ class TestBarrido(Base):
 class TestLanzador(Base):
     def test_descubre_subcomandos(self):
         c, out, _ = self.macky("--help")
-        for s in ("analizar", "barrido", "brechas", "log", "probar", "nuevo"):
+        for s in ("analizar", "barrido", "brechas", "log", "probar", "nuevo", "tokens"):
             self.assertIn(s, out)
 
     def test_subcomando_roto_no_tumba_a_los_demas(self):
