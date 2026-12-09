@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <unordered_set>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -2393,6 +2394,8 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
         }
     }
     // One trampoline per (dll, function); every IAT slot of that import points at it.
+    pe_import_first_ = trampolines_.size();
+    imports_reported_ = false;
     for (const Pe64Import& imp : pe.Imports()) {
         std::string fn = imp.by_ordinal ? "#" + std::to_string(imp.ordinal) : imp.function_name;
         uint64_t va = NewTrampoline(imp.dll_name, fn);
@@ -2401,6 +2404,7 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
             return false;
         }
     }
+    pe_import_end_ = trampolines_.size();
     WriteU64(kPebVa + 0x10, image_base_); // PEB.ImageBaseAddress
     image_sections_ = pe.Sections();
     image_size_ = image_size;
@@ -2880,6 +2884,19 @@ bool X64HybridExecutor::DispatchSyscall(uint64_t syscall_rip, uint64_t next_rip,
     return true;
 }
 
+X64HybridExecutor::ImportCoverage X64HybridExecutor::CheckImportCoverage() const {
+    ImportCoverage cov;
+    std::unordered_set<std::string> dlls;
+    for (size_t i = pe_import_first_; i < pe_import_end_ && i < trampolines_.size(); ++i) {
+        const Trampoline& t = trampolines_[i];
+        ++cov.total;
+        dlls.insert(t.dll);
+        if (!FindHandler(t)) cov.missing.push_back(t.dll + "!" + t.function);
+    }
+    cov.dlls = dlls.size();
+    return cov;
+}
+
 const X64HybridExecutor::ImportHandler* X64HybridExecutor::FindHandler(const Trampoline& t) const {
     if (t.handler_gen == handlers_gen_) return t.handler;
     auto it = handlers_.find(t.dll + "!" + t.function);
@@ -3010,6 +3027,15 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
 
 X64RunResult X64HybridExecutor::Run(uint64_t start_rip, uint64_t max_steps) {
     X64RunResult result;
+    if (!imports_reported_ && pe_import_end_ > pe_import_first_) { // one line up front, as in the x86 executor
+        imports_reported_ = true;
+        const ImportCoverage cov = CheckImportCoverage();
+        std::string list;
+        for (size_t i = 0; i < cov.missing.size() && i < 12; ++i) list += (i ? ", " : "") + cov.missing[i];
+        if (cov.missing.size() > 12) list += ", ...";
+        std::fprintf(stderr, "[imports] %zu imports from %zu DLLs, %zu without shim%s%s\n", cov.total, cov.dlls,
+                     cov.missing.size(), cov.missing.empty() ? "" : " (fail when called): ", list.c_str());
+    }
     X64Thread& t = T(); // the main thread (Run is not called from guest threads)
     X64CpuState& cpu = t.cpu;
     exit_requested_ = false;

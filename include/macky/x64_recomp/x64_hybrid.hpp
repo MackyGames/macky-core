@@ -221,6 +221,14 @@ public:
     // regular IAT slot at its own trampoline. Delay-load slots keep their in-image helper thunks.
     // The Pe64Image must outlive the executor only for EntryPointVa(); the bytes are copied.
     bool LoadPe(const Pe64Image& pe, uint64_t stack_size = 0x00100000ull);
+
+    // Static imports of the loaded PE without a handler (they fail only when called). Run() prints it once as an
+    // "[imports]" line, like the x86 executor. Delay-load imports are not counted: they bind when first used.
+    struct ImportCoverage {
+        size_t total = 0, dlls = 0;
+        std::vector<std::string> missing; // "dll!function", in import order
+    };
+    ImportCoverage CheckImportCoverage() const;
     const std::string& Error() const { return error_; }
     uint64_t ImageBase() const { return image_base_; }
     uint64_t EntryPoint() const { return entry_point_; }
@@ -569,6 +577,8 @@ private:
     std::vector<Trampoline> trampolines_;
     std::unordered_map<std::string, uint64_t> trampoline_by_key_; // "dll!func" -> VA
     std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
+    size_t pe_import_first_ = 0, pe_import_end_ = 0; // trampolines_ range bound by LoadPe
+    bool imports_reported_ = false;
     uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;
     std::atomic<uint64_t> steps_{0}; // every thread's (written only by the token holder: plain load + store)

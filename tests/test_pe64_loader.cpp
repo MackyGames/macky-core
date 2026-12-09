@@ -1,5 +1,6 @@
 #include "macky/pe_loader.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -348,8 +349,26 @@ void TestAomRetold() {
 
 } // namespace
 
+// The executor's "[imports]" check: static imports only (delay-load binds later), handler by "dll!fn" or "fn".
+void TestImportCoverage() {
+    const std::vector<uint8_t> bytes = BuildSyntheticPe64();
+    macky::Pe64Image pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X64HybridExecutor ex;
+    assert(ex.LoadPe(pe));
+    ex.RegisterImport("ExitProcess", [](macky::X64CpuState&, macky::X64HybridExecutor&) { return true; });
+    auto cov = ex.CheckImportCoverage();
+    assert(cov.total == 3 && cov.dlls == 2);
+    assert((cov.missing == std::vector<std::string>{"kernel32.dll!GetTickCount", "ws2_32.dll!#115"}));
+    ex.RegisterImport("kernel32.dll!GetTickCount", [](macky::X64CpuState&, macky::X64HybridExecutor&) { return true; });
+    cov = ex.CheckImportCoverage();
+    assert((cov.missing == std::vector<std::string>{"ws2_32.dll!#115"}));
+    std::cout << "[pe64_loader] executor import coverage (static imports, dll!fn and fn handlers) OK\n";
+}
+
 int main() {
     TestSynthetic();
+    TestImportCoverage();
     TestAomRetold();
     std::cout << "test_pe64_loader: all passed\n";
     return 0;

@@ -29,7 +29,6 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 - [ ] **Pendientes técnicos de la CPU x86 (salieron de la velocidad de Sims 2):** `FlsGetValue`/`FlsSetValue` globales en vez de por hilo; un retorno a otra dirección no reentra a nativo; un fallo de memoria (SIGBUS) en código nativo mata el proceso en vez de volverse error del guest; `present/s` del `[perf]` sale en 0 en algunas fases.
 ### De daisy (2026-12-09; ver [docs/daisy-estudio.md](docs/daisy-estudio.md))
 - [ ] **Certificador x86, fase 2** (M): xmm (SSE/SSE2), x87 y dirección de saltos en `tools/x86_certify.cpp`; hoy cubre enteros, flags y memoria.
-- [ ] **Línea `[imports]` para x64** (S): que `X64HybridExecutor` imprima al arrancar las funciones de Windows sin shim, como el de 32 bits (lo pide AoM).
 - [ ] **Intérprete x86: formas de 8/16 bits que faltan** (M): `bt*`, `bsf`/`bsr`, `shld`/`shrd`, `imul 69/6B`, `xadd`, `xchg`, `cmpxchg`, `lea` de 16 bits y `xadd`/`cmpxchg` de 8; lista exacta en `tools/x86_certify_conocidas.txt` (81 líneas, se vacía sola con "YA PASA").
 - [ ] **Descubrimiento estático como semilla de la cobertura** (M): relocaciones validadas, tablas de saltos y búsqueda de prólogos, unidos a la cobertura grabada.
 - [ ] **MackyStore: paso de instalación** (M): `Info.plist` con nombre e icono del `.exe`, entitlements, firma ad hoc, cuarentena del origen y partidas conservadas al reinstalar.
@@ -87,7 +86,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 - [x] **`tools/macky tokens`: medir el ahorro** (2026-12-09): respuestas, contexto e idas y vueltas manuales por chat, antes y después del aviso. Primera medida (pocas horas después del aviso, muestra chica): Sims 2 pasó de 0 a 13,9 usos de `tools/macky` por 100 respuestas, vigilar de 5,0 a 1,3 y contexto por respuesta de 288k a 183k; repetir en unos días.
 - [x] **`tools/macky medir`** (2026-12-09, `39cd26f`): variantes alternadas, mediana por campo, veredicto ruido/cambio.
-- [x] **Línea `[imports]` al arrancar (x86)** (2026-12-09, `233f759`): funciones de Windows sin shim, al principio del log.
+- [x] **Línea `[imports]` al arrancar (x86 y x64)** (2026-12-09, `233f759` y este commit): funciones de Windows sin shim, al principio del log. En x64 cuenta los imports estáticos (los delay-load se resuelven al usarse); con los shims de la prueba `aom`, AoMRT_s.exe da 1318 imports de 109 DLLs y 843 sin shim.
 - [x] **Plantilla del guion para todos los juegos** (2026-12-09): `macky nuevo` crea `guiones/README.md` y `guiones/arranque.txt` (lo acepta el lector real) y una tarea en el tablero del juego; paso 7 de *Juego nuevo* en `../AGENTS.md`.
 - [x] **Certificador de instrucciones x86 contra Rosetta, fase 1** (2026-12-09): `tools/x86_certify.cpp`, 1 214 formas × 16 estados, intérprete y lifter, autoprueba de fallas forzadas, ctest `x86_certify`. Encontró AF mal en `neg` de 8/16 bits (arreglado) y que Rosetta invierte los flags de `cmpxchg` (anotado en `docs/sintomas.md`).
 - [x] **`tools/macky correr` y hook que sugiere `tools/macky`** (2026-12-09): corre el juego hasta un patrón, caída, cuelgue o tope en una sola llamada; el hook recuerda `probar`/`correr`/`log`/`funcion` cuando un chat usa el comando suelto. Probado con Sims 2 real (90 s, cierre limpio).
