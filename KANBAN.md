@@ -79,10 +79,11 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
-- [ ] **Guion de pruebas dentro del juego** (2026-12-09): `macky/guion.hpp` (`MACKY_GUION=<archivo>`: esperar tiempo/cuadros/log/draws/estado, clic, tecla, escribir, captura PNG, salir; una línea `MACKY_GUION paso N ok|fallo` por paso), captura única en el puente D3D9 y resumen en `tools/macky correr`. `ctest -R guion` en verde; falta correr el guion de ejemplo de sims2-mac en la `.app` real (Esteban no autorizó la corrida todavía). Plantilla para otros juegos: [docs/guion.md](docs/guion.md).
 
 
 ## Done
+
+- [x] **Guion de pruebas dentro del juego** (2026-12-09): `macky/guion.hpp` (`MACKY_GUION=<archivo>`: esperar tiempo/cuadros/log/draws/estado, clic, tecla, escribir, captura PNG, salir; una línea `MACKY_GUION paso N ok|fallo` por paso), captura única en el puente D3D9 y resumen en `tools/macky correr`. `ctest -R guion` en verdeVerificado en la `.app` real el 9-dic: `fin ok 15 pasos en 124.4 s`, Pleasantview con 2259 draws y 4 capturas al 100 % no negro. Plantilla para otros juegos: [docs/guion.md](docs/guion.md).
 
 - [x] **Hooks de ahorro también en Antigravity** (2026-12-09): `tools/hooks/agentes.py` adapta `sugerir_macky` y `aviso_contexto` a los hooks de Antigravity (`PreInvocation` + `injectSteps`); `hooks.json` en `~/.gemini/antigravity*`. Probado con sus transcripciones reales; falta verlo disparar dentro de Antigravity.
 - [x] **Aviso de contexto largo** (2026-12-09): hook `tools/hooks/aviso_contexto.py`; al pasar de 200k tokens por respuesta (y cada 100k más) propone cerrar el hito y seguir en una sesión nueva.
