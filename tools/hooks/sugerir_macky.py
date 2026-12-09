@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Hook PreToolUse (Bash) de Claude Code: sugiere el comando de tools/macky que hace lo mismo con menos idas y vueltas.
+"""Hook que sugiere el comando de tools/macky que hace lo mismo con menos idas y vueltas.
 
-Nunca bloquea ni cambia permisos: solo agrega una línea de contexto para el modelo. Actúa solo dentro de MackyGames
-y sugiere cada cosa una vez por sesión (estado en $TMPDIR/macky_hook/<sesión>), para no gastar tokens repitiéndose.
-Se registra en ~/.claude/settings.json; ver tools/README.md.
+Claude Code: PreToolUse (Bash), mira el comando que va a correr. Antigravity: PreInvocation, mira los run_command de
+la última respuesta en la transcripción (su PreToolUse no deja agregar contexto). Nunca bloquea ni cambia permisos:
+solo agrega una línea de contexto para el modelo. Actúa solo dentro de MackyGames y sugiere cada cosa una vez por
+sesión (estado en $TMPDIR/macky_hook/<sesión>), para no gastar tokens repitiéndose. Registro: tools/README.md.
 """
 import json
 import os
 import re
 import sys
-import tempfile
 
-RAIZ = os.environ.get("MACKY_GAMES_ROOT", "/Users/eloboguerrero/GitHub/MackyGames")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agentes  # noqa: E402
+
+RAIZ = agentes.RAIZ
 MACKY = os.path.join(RAIZ, "macky-core", "tools", "macky")
 
 # Inicio de un comando: principio de línea o después de ; & | ( (también && y ||), con VAR=valor, time, nice o
@@ -39,31 +42,29 @@ def sugerencias(comando, cwd, ya):
 
 
 def main():
-    try:
-        datos = json.load(sys.stdin)
-    except ValueError:
+    ll = agentes.leer(sys.stdin)
+    if not ll:
         return 0
-    if datos.get("tool_name") != "Bash":
-        return 0
-    comando = (datos.get("tool_input") or {}).get("command", "")
-    sesion = re.sub(r"[^A-Za-z0-9_-]", "", str(datos.get("session_id", "sin-sesion")))[:80] or "sin-sesion"
-    estado = os.path.join(tempfile.gettempdir(), "macky_hook", sesion)
-    try:
-        with open(estado) as f:
-            ya = set(f.read().split())
-    except OSError:
-        ya = set()
-    nuevas = sugerencias(comando, datos.get("cwd", ""), ya)
+    if ll.antigravity:
+        if ll.evento != "PreInvocation":
+            sys.stdout.write("{}")
+            return 0
+        comando = "\n".join(agentes.ultimos_comandos(ll.transcripcion))
+    else:
+        if ll.datos.get("tool_name") != "Bash":
+            return 0
+        ll.evento = ll.evento or "PreToolUse"
+        comando = (ll.datos.get("tool_input") or {}).get("command", "")
+    ruta = agentes.estado(ll.sesion)
+    ya = set(agentes.leer_estado(ruta).split())
+    nuevas = sugerencias(comando, ll.cwd, ya)
     if not nuevas:
+        if ll.antigravity:
+            sys.stdout.write("{}")
         return 0
-    try:
-        os.makedirs(os.path.dirname(estado), exist_ok=True)
-        with open(estado, "a") as f:
-            f.write("".join(c + "\n" for c, _ in nuevas))
-    except OSError:
-        pass
+    agentes.escribir_estado(ruta, "".join(c + "\n" for c, _ in nuevas), agregar=True)
     texto = "Ahorro de tokens (AGENTS.md del org): " + " ".join(t for _, t in nuevas) + " Este aviso sale una vez por sesión."
-    json.dump({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": texto}}, sys.stdout, ensure_ascii=False)
+    json.dump(agentes.salida(ll, texto), sys.stdout, ensure_ascii=False)
     return 0
 
 

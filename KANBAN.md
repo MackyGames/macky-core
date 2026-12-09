@@ -84,6 +84,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] **Hooks de ahorro también en Antigravity** (2026-12-09): `tools/hooks/agentes.py` adapta `sugerir_macky` y `aviso_contexto` a los hooks de Antigravity (`PreInvocation` + `injectSteps`); `hooks.json` en `~/.gemini/antigravity*`. Probado con sus transcripciones reales; falta verlo disparar dentro de Antigravity.
 - [x] **Aviso de contexto largo** (2026-12-09): hook `tools/hooks/aviso_contexto.py`; al pasar de 200k tokens por respuesta (y cada 100k más) propone cerrar el hito y seguir en una sesión nueva.
 - [x] **`tools/macky tokens`: medir el ahorro** (2026-12-09): respuestas, contexto e idas y vueltas manuales por chat, antes y después del aviso. Primera medida (pocas horas después del aviso, muestra chica): Sims 2 pasó de 0 a 13,9 usos de `tools/macky` por 100 respuestas, vigilar de 5,0 a 1,3 y contexto por respuesta de 288k a 183k; repetir en unos días.
 - [x] **`tools/macky medir`** (2026-12-09, `39cd26f`): variantes alternadas, mediana por campo, veredicto ruido/cambio.

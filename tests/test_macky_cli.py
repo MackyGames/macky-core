@@ -645,6 +645,56 @@ class TestHookContexto(Base):
         self.assertEqual(self.hook(os.path.join(tmp, "no"), "/juegos/x", "s4", tmp), {})
 
 
+class TestHooksAntigravity(Base):
+    """Los mismos hooks llamados por Antigravity: camelCase, PreInvocation e injectSteps."""
+    HOOKS = os.path.join(os.path.dirname(MACKY), "hooks")
+
+    def paso(self, ruta, ctx, comandos):
+        with open(ruta, "a") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "content": "x"}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": ctx - 100,
+                                "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps(c)}} for c in comandos]
+                                + [{"name": "read_file", "args": {"Path": "\"/x\""}}]}) + "\n")
+            f.write(json.dumps({"type": "GENERIC", "content": "OK"}) + "\n")
+
+    def hook(self, nombre, ruta, tmp, evento="PreInvocation", cwd="/juegos/x", conv="c1"):
+        datos = json.dumps({"conversationId": conv, "transcriptPath": ruta, "hookEventName": evento, "cwd": cwd,
+                            "workspacePaths": [cwd], "invocationNum": 1})
+        r = subprocess.run([sys.executable, os.path.join(self.HOOKS, nombre)], input=datos, capture_output=True,
+                           text=True, env=dict(os.environ, MACKY_GAMES_ROOT="/juegos", TMPDIR=tmp))
+        self.assertEqual(r.returncode, 0)
+        return json.loads(r.stdout)  # siempre JSON válido: Antigravity lee la salida estricta
+
+    def texto(self, o):
+        return o["injectSteps"][0]["systemMessage"]["systemMessage"] if o else ""
+
+    def test_contexto(self):
+        tmp = self.tmp()
+        ruta = os.path.join(tmp, "transcript.jsonl")
+        self.paso(ruta, 120000, [])
+        self.assertEqual(self.hook("aviso_contexto.py", ruta, tmp), {})
+        self.paso(ruta, 230000, [])
+        o = self.hook("aviso_contexto.py", ruta, tmp)
+        self.assertIn("~230k", self.texto(o))
+        self.assertIn("sesión nueva", o["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"])
+        self.assertEqual(set(o), {"injectSteps"})  # sin claves que Antigravity rechace
+        self.assertEqual(self.hook("aviso_contexto.py", ruta, tmp), {})              # una vez por escalón
+        self.assertEqual(self.hook("aviso_contexto.py", ruta, tmp, evento="PostToolUse", conv="c2"), {})
+
+    def test_sugerir(self):
+        tmp = self.tmp()
+        ruta = os.path.join(tmp, "transcript.jsonl")
+        self.paso(ruta, 1000, ["cd /juegos/x && ctest --test-dir build", "tail -40 /tmp/juego.log"])
+        t = self.texto(self.hook("sugerir_macky.py", ruta, tmp))
+        self.assertIn("macky probar", t)
+        self.assertIn("macky log", t)
+        self.assertEqual(self.hook("sugerir_macky.py", ruta, tmp), {})               # una vez por conversación
+        self.paso(ruta, 1000, ["ls"])
+        self.assertEqual(self.hook("sugerir_macky.py", ruta, tmp, conv="c3"), {})
+        self.paso(ruta, 1000, ["pgrep -fl Juego"])
+        self.assertEqual(self.hook("sugerir_macky.py", ruta, tmp, cwd="/otro", conv="c4"), {})
+
+
 class TestNuevo(Base):
     def test_crea_y_rehusa(self):
         d = self.tmp()
