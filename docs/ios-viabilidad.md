@@ -5,7 +5,7 @@ No se abrió el simulador ni el juego: todo lo de abajo es compilación, enlazad
 
 ## Veredicto
 
-**Sí se puede, en un iPad con chip M (M1 o superior) y solo en dispositivo real.** El núcleo completo
+**Sí se puede, en un iPad con chip A14 o M1 en adelante (cómodo desde 6 GB de RAM) y solo en dispositivo real.** El núcleo completo
 (intérprete x86, puente D3D9 → Metal 4, shims de Win32, audio) ya compila y enlaza para iPadOS con los
 cambios de esta rama, y el módulo nativo de Sims 2 (`sims2_native.dylib`) se generó para iOS sin tocar
 `macky_recomp`. Lo que falta es la app anfitriona (la "shell"), SDL2 para iOS, la entrada táctil y el
@@ -123,9 +123,30 @@ arriba (alertas, portapapeles, ciclo de vida), que ya está en la rama.
   `ddraw_presenter.mm` compilan para iPad **sin cambios**: el puente D3D9 → Metal no usa API exclusivas
   de Mac (no hay `MTLStorageModeManaged` ni `displaySyncEnabled` en `render_core`; el único
   `displaySyncEnabled` estaba en `drawable_source.mm` y quedó en la rama de Mac).
-- Metal 4 exige **M1 o superior / A14 o superior** (WWDC25, "Discover Metal 4"). En iPad: iPad Pro 2021+,
-  iPad Air 2020+, iPad mini 2021+ e iPad 2022+ (página de soporte de Metal de Apple). Para Sims 2 apunto a
-  **iPads con chip M**, por la RAM y el calor; un A14/A15 con 4 GB probablemente no alcanza.
+- **Metal 4 depende del chip, no de la versión de iPadOS.** Exige **A14 / M1 o superior** (WWDC25,
+  "Discover Metal 4"): un iPad con un chip anterior puede tener iPadOS 26 instalado y aun así
+  `supportsFamily:MTLGPUFamilyMetal4` responde NO. En iPad: iPad Pro 2021+, iPad Air 2020+,
+  iPad mini 2021+ e iPad 2022+ (página de soporte de Metal de Apple).
+- **Sims 2 no depende de Metal 4.** Su puente D3D9 (`metal_backend.mm`) ya tiene la ruta Metal 3: la
+  usa sola cuando falta Metal 4 ("Metal 3 (Metal 4 unavailable)") y es la que se prueba en el Mac con
+  `MACKY_GPU_LEGACY=1`. Solo `gpu_metal4.mm` (D3D12/DXGI, otros juegos) exige Metal 4. Abrir el piso a
+  iPads anteriores al A14 costaría: (1) bajar el `CMAKE_OSX_DEPLOYMENT_TARGET` y poner `iOS 26.0` en los
+  `@available(macOS 26.0, *)` de `metal_backend.mm` y `shader_aot.mm`, porque el `*` da verdadero en
+  cualquier iOS; (2) auditar qué pide la ruta Metal 3 a la GPU (sin hacer). Aun así esos iPads tienen
+  3-4 GB de RAM, así que la memoria los deja fuera antes que Metal.
+- **El piso real es la RAM**, no la GPU. El presupuesto de memoria por app crece con la RAM del equipo
+  (NX2Apple midió unos 3,3 GB en un iPhone de 12 GB sin el entitlement), y Sims 2 pide 1,5-2,5 GB:
+
+  | iPad | Chip | RAM | Veredicto |
+  |---|---|---|---|
+  | Air 4 (2020), iPad 10.ª gen (2022) | A14 | 4 GB | Metal 4 sí; memoria justa: probable cierre en lotes grandes. Probarlo, no prometerlo |
+  | mini 6 (2021) | A15 | 4 GB | Igual que el anterior |
+  | iPad 11.ª gen (2025) | A16 | 6 GB | Debería andar |
+  | mini 7 (2024) | A17 Pro | 8 GB | Bien |
+  | Air M1 y posteriores, Pro 2021 y posteriores | M1-M5 | 8-16 GB | Bien; el objetivo de las pruebas |
+
+  Por eso las pruebas van en un iPad con chip M: si ahí no anda, en los demás tampoco. Las cifras de los
+  iPads de 4 y 6 GB son estimaciones hasta medir `os_proc_available_memory()` en uno de ellos.
 - **El simulador de iOS no tiene Metal 4** (cabeceras `MTL4*` vacías en el SDK 27.2). Cualquier prueba de
   render va en el iPad. Las pruebas del intérprete podrían correr en el simulador solo si se separa una
   librería de CPU sin `render_core`; no vale la pena, porque el iPad real cubre ambas.
