@@ -1,12 +1,18 @@
 // Shared by the AppKit files (dev console, diagnostic export, shared cache, language): the app's Help and
 // View menus, found or created with their title in the current language. Objective-C++ only.
 #pragma once
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#else
+#import <Foundation/Foundation.h>
+#endif
 
 #include "macky/locale.hpp"
 
 static inline NSString* MackyNS(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()] ?: @""; }
 
+#if TARGET_OS_OSX
 static inline NSMenu* MackyMainMenu() {
     NSMenu* main = NSApp.mainMenu;
     if (!main) {
@@ -55,3 +61,4 @@ static inline NSMenu* MackyViewMenu() {
     else [main addItem:item];
     return sub;
 }
+#endif  // TARGET_OS_OSX

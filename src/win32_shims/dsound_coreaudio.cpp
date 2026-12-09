@@ -3,7 +3,10 @@
 #include "macky/dev_console.hpp"
 
 #include <AudioToolbox/AudioToolbox.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <CoreAudio/CoreAudio.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +26,11 @@ namespace macky {
 namespace {
 
 uint32_t QueryDefaultOutputChannels() {
+#if !TARGET_OS_OSX
+    // iOS has no HAL device list: AudioQueue goes through AVAudioSession, whose route is stereo on the
+    // built-in speakers (the host app sets the Playback category; multichannel HDMI/AirPlay is a later step).
+    return 2;
+#else
     AudioDeviceID device_id = kAudioObjectUnknown;
     UInt32 size = sizeof(device_id);
     AudioObjectPropertyAddress addr{
@@ -59,6 +67,7 @@ uint32_t QueryDefaultOutputChannels() {
     if (total_channels >= 8) return 8;
     if (total_channels >= 6) return 6;
     return 2;
+#endif  // TARGET_OS_OSX
 }
 
 struct ListenerState {

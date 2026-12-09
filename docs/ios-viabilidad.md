@@ -1,0 +1,223 @@
+# The Sims 2 en iPad: estudio de viabilidad (spike)
+
+Rama `ios-spike` de macky-core, 2026-12-09. Equipo: Mac M4 Pro, 24 GB, Xcode 27.2 (SDK iOS 27.2), CMake 4.4.5.
+No se abrió el simulador ni el juego: todo lo de abajo es compilación, enlazado y lectura de código.
+
+## Veredicto
+
+**Sí se puede, en un iPad con chip M (M1 o superior) y solo en dispositivo real.** El núcleo completo
+(intérprete x86, puente D3D9 → Metal 4, shims de Win32, audio) ya compila y enlaza para iPadOS con los
+cambios de esta rama, y el módulo nativo de Sims 2 (`sims2_native.dylib`) se generó para iOS sin tocar
+`macky_recomp`. Lo que falta es la app anfitriona (la "shell"), SDL2 para iOS, la entrada táctil y el
+flujo para llevar los datos y el módulo al iPad.
+
+**Por dónde empezar:** la fase 1 de abajo, en un iPad real con chip M conectado al Mac, con una cuenta
+de desarrollador pagada (ver "Distribución"). El simulador de iOS no sirve para esto: no trae Metal 4.
+
+**Esfuerzo total estimado:** 3 a 5 semanas de trabajo efectivo hasta "se juega en el iPad", en 4 fases.
+
+## Qué se midió
+
+| Prueba | Resultado |
+|---|---|
+| Compilar cada uno de los 101 archivos de `macky_core` para iPad (`arm64-apple-ios26.0`, `-fsyntax-only`), sin cambios | 87 compilan; 14 fallan (AppKit, audio HAL de Mac, IOKit, `system()`, cabeceras de red de Mac) |
+| Lo mismo para el simulador de iOS | 84 compilan; además fallan `gpu_metal4.mm`, `metal_backend.mm` y `shader_aot.mm`: las cabeceras `MTL4*` del SDK del simulador vienen **vacías** (19 líneas contra 437 en el de dispositivo) |
+| `libmacky_core.a` completo para iPad con esta rama (CMake `-DCMAKE_SYSTEM_NAME=iOS`) | Compila en 16 s (16 MB) con sus dos `.metallib` para iOS |
+| Enlazar un programa de iOS que usa `X86HybridExecutor`, `LoadLiftedModule` y `DirectSoundCreate` | Solo faltan 14 símbolos `SDL_*` (control, teclado, ratón, `SDL_Metal_*`): todo lo demás resuelve contra frameworks de iOS |
+| `macky_recomp` del exe `rld-s2mg` con `CXX="xcrun -sdk iphoneos clang++ -target arm64-apple-ios26.0"` | Módulo de 53 MB, 39.891 entradas nativas, Mach-O `platform IOS, minos 26.0`, en 6,6 min (el módulo y su C++ quedaron fuera del repo; el C++ se borró) |
+| Compilación de Mac y `ctest` en esta rama | Compila; 63/63 pruebas en verde |
+
+## 1. Dependencias exclusivas de macOS
+
+Patrón usado en la rama: `#if TARGET_OS_OSX` dentro del mismo archivo, con la rama de Mac sin cambios y
+una rama de iOS con el equivalente de UIKit o un no-op explícito. Así no hay archivos duplicados y el
+comportamiento en Mac no cambia.
+
+| Archivo | Qué usa en Mac | Equivalente en iOS | Estado en la rama | Costo para dejarlo completo |
+|---|---|---|---|---|
+| `win32_clipboard.mm` | `NSPasteboard` | `UIPasteboard` (mismo modelo: texto, `changeCount`, tablero privado para pruebas) | **Hecho** | Ninguno. Ojo: iOS muestra el aviso "pegado desde…" al leer |
+| `host_dialog.mm` (`MessageBoxA/W`) | `NSAlert` modal | `UIAlertController` presentado en el controlador de la ventana activa; el hilo del juego espera con un semáforo | **Hecho** (bloqueante y no bloqueante). En el hilo principal responde el botón por defecto, porque UIKit no tiene bucle modal anidado | Bajo: probarlo en el iPad |
+| `window_layer.mm` | `NSView` de la ventana SDL (Cocoa) | `UIWindow` de SDL (`SDL_SYSWM_UIKIT`), mismo recorrido de vistas | **Hecho** | Ninguno |
+| `drawable_source.mm` (visibilidad y vsync) | Oclusión y minimizado de `NSWindow`; `displaySyncEnabled` | Estado de la app (`DidEnterBackground` / `WillEnterForeground`). En iOS no existe `displaySyncEnabled`: siempre presenta con vsync | **Hecho** | Bajo. Importante: **una app en segundo plano no puede tocar la GPU** (iOS la cierra), y esto es lo que lo evita |
+| `dsound_coreaudio.cpp` | HAL de CoreAudio (`AudioObjectGetPropertyData`) solo para contar canales | `AVAudioSession`. La salida ya es `AudioQueue`, que existe en iOS | **Hecho** (estéreo fijo) | Bajo: la app fija la categoría `Playback` de `AVAudioSession` y pausa el audio en segundo plano |
+| `dev_console_panel.mm` | `NSPanel` flotante + menú Ver | Una hoja (*sheet*) sobre el juego o un gesto de tres dedos | No-op (solo `MainDisplayRefreshHz` con `UIScreen`) | Medio, 1-2 días. No bloquea |
+| `locale.mm` | `NSAlert` + `NSPopUpButton`; menú Ayuda | `UIAlertController` con lista o selector de SwiftUI; sin barra de menús | Idiomas del sistema y carpeta del bundle funcionan; el selector devuelve el actual | Bajo, 0,5 días |
+| `diag_export.mm` | Menú Ayuda + zip en el Escritorio + Finder | `UIActivityViewController` (compartir el zip) | No-op | Bajo, 0,5 días |
+| `shared_cache.mm` | Diálogo de consentimiento y menú | `NSURLSession` sí existe; falta el consentimiento | Semillas por HTTP funcionan; nunca envía nada (sin consentimiento) | Bajo, y hoy el envío está apagado de todas formas |
+| `boot_screen.mm` | Ícono del Dock | No aplica (el ícono va en el catálogo de assets) | **Hecho** | Ninguno |
+| `appkit_menus.h` | `NSMenu` | No hay barra de menús (en iPadOS 26 sí hay una barra de menús propia, opcional) | Solo `MackyNS` fuera de Mac | Ninguno |
+| `dxgi_device.cpp` (D3D10+, no lo usa Sims 2) | `CGDirectDisplay` + IOKit | `UIScreen` | Usa la pantalla sintética 1920×1080 que ya existía | Bajo, solo para juegos DXGI |
+| `win32_vfs.cpp` | `system("brctl download …")` para iCloud | No hay subprocesos; `NSFileManager startDownloadingUbiquitousItemAtURL` | Omitido | Ninguno si los guardados viven en el contenedor de la app |
+| `x64_shims_iphlpapi.cpp` (juegos de 64 bits) | `SIOCGIFMEDIA`, `net/if_arp.h`, `SCDynamicStore` | No existen en iOS | Fuera del build de iOS (Sims 2 es de 32 bits) | Medio, solo si un juego x64 llega a iPad |
+| `prepare.cpp` | `fork` + `execv` de `macky_recomp` | **Imposible en iOS**: no hay subprocesos ni compilador | Compila, pero no puede usarse en el iPad | El módulo se prepara en el Mac (ver §3) |
+| SDL2 (`metal_backend.mm`, `window_layer.mm`, `window_size.cpp`, `x86_dinput8.cpp` y casi todo el `main.cpp` de sims2-mac: 106 llamadas) | Homebrew por `pkg-config` | SDL2 sí soporta iOS (`SDL_uikit`): ventana, `SDL_Metal_CreateView`, táctil, teclado, trackpad y controles | CMake acepta solo las cabeceras (`MACKY_IOS_SDL2_INCLUDE_DIR`) | Medio, 1-2 días: compilar SDL2 (o `sdl2-compat` + SDL3) como xcframework para iOS |
+
+**SDL2 en iOS (la decisión de fondo).** Me quedaría con SDL2 en vez de escribir la shell en UIKit puro:
+`main.cpp` de sims2-mac ya traduce eventos de SDL a mensajes de Windows, y SDL en iOS trae toques,
+teclado físico, trackpad/ratón (puntero de iPadOS) y controles. UIKit puro solo hace falta para lo de
+arriba (alertas, portapapeles, ciclo de vida), que ya está en la rama.
+
+## 2. Memoria
+
+- **Espacio de direcciones del invitado:** `GuestMemory` reserva 4 GB (`kSpan = 0x100000000`) con
+  `PROT_NONE | MAP_NORESERVE` y confirma páginas a medida que el juego las pide. Reservar no consume RAM,
+  pero sí *espacio de direcciones* (los números de memoria que el proceso puede usar, aunque no estén
+  respaldados por RAM). iOS limita ese espacio por proceso; los 4 GB del invitado más Metal, el módulo de
+  53 MB y SDL no deben depender de la suerte. Por eso se pide **`com.apple.developer.kernel.extended-virtual-addressing`**.
+- **RAM real:** en el Mac, Sims 2 usa unos 950 MB a 1,1 GB de RSS jugando. En iOS el límite se aplica a
+  `phys_footprint` (la memoria que la app tiene a su cargo, que en iOS **incluye la de la GPU**: texturas,
+  buffers, pipelines). En Apple Silicon la memoria es unificada, así que la estimación honesta es RSS +
+  texturas del juego: **del orden de 1,5 a 2,5 GB**. Falta medir `phys_footprint` con
+  `footprint <PID>` en la próxima corrida de Mac (`docs/medicion.md`), sin abrir el juego solo para eso.
+- **Límite del iPad:** depende del modelo y no hay tabla pública; Apple recomienda leer
+  `os_proc_available_memory()` en tiempo de ejecución. En un M1 de 8 GB las apps pueden pedir hasta
+  unos 6 GB con **`com.apple.developer.kernel.increased-memory-limit`** (MacRumors, iPadOS 15). Con eso
+  sobra margen.
+- **Ajuste propio de iOS:** el juego cree tener 2047 MB de memoria de video (`win32_shims`) y llena su
+  caché de texturas según eso. En el iPad conviene reportar 1024 MB (los textos de `Graphics Rules.sgr`
+  ya tienen esa rama) para que el *footprint* no crezca sin límite. `GlobalMemoryStatus` puede seguir
+  en 4095 MB porque es memoria del invitado, no de la GPU.
+- **Pendiente de verificar:** si una cuenta gratuita ("Personal Team") puede firmar esos dos
+  entitlements. Apple no lo publica de forma fiable; su soporte técnico dice que la manera de saberlo
+  es probarlo en Xcode. Lo asumo como requisito de cuenta pagada hasta probarlo.
+
+## 3. Código nativo: AOT sí, JIT no
+
+- **El intérprete no crea páginas ejecutables:** en `src/x86_recomp` y `src/x64_recomp` no hay
+  `PROT_EXEC`, `MAP_JIT` ni `pthread_jit_write_protect`. Las pilas de las fibras son memoria normal de
+  lectura y escritura. Esto cumple la regla de iOS: nada de JIT (código de máquina generado mientras la
+  app corre).
+- **El módulo AOT** (código ARM64 compilado antes de correr, a partir de la cobertura) es una librería
+  normal que se carga con `dlopen`. En iOS eso funciona si la librería viene **dentro del `.app`,
+  firmada con el mismo equipo**, idealmente como `Frameworks/Sims2Native.framework`. NX2Apple ya validó
+  exactamente esto en un iPhone con sideload (`NX2Apple/notes/probe-dlopen.md`, "Result: FEASIBLE",
+  2026-10-26).
+- **Generarlo para iOS no exige cambiar `macky_recomp`:** ya respeta la variable `CXX`. Con
+  `CXX="xcrun -sdk iphoneos clang++ -target arm64-apple-ios26.0"` salió un módulo `platform IOS`
+  completo. Falta una bandera `--target ios` que lo deje explícito, lo empaquete como `.framework` y
+  ponga el *install name* `@rpath/...`. Observación: con `xcrun` en `CXX` la compilación usó un solo
+  núcleo (98 % de CPU con `--jobs 12`): revisarlo antes de que sea el camino normal.
+- **Consecuencias para el producto:**
+  1. **El iPad no puede preparar el juego:** no hay compilador ni subprocesos. "Preparando el juego"
+     pasa al **Mac del usuario**: `macky_recomp` con su propio exe, empaquetar, firmar e instalar en el
+     iPad (`xcrun devicectl device install app`). Es el mismo modelo de NX2Apple: una shell y un
+     framework por juego hecho en el Mac.
+  2. **Sin módulo no se puede jugar:** el intérprete solo hace unos 80 M pasos/s contra 854 M con el
+     módulo (0,8 % interpretado), según `sims2-mac/KANBAN.md`. Es 10 veces más lento.
+  3. **El módulo es código derivado del juego:** igual que en Mac, se construye en la máquina del
+     usuario con su copia y nunca se reparte. Una build de TestFlight puede llevar la shell, pero no el
+     módulo de Sims 2.
+- **Shaders:** la traducción D3D9 → MSL compila MSL mientras el juego corre (`newLibraryWithSource`) y
+  guarda archives de pipelines. Eso sí está permitido en iOS; no es JIT de CPU. La caché de pipelines
+  del Mac **no** sirve en el iPad (otro GPU y otro SDK): se rehace en el primer arranque.
+
+## 4. Metal 4 en iPadOS
+
+- `gpu_metal4.mm`, `metal_backend.mm`, `shader_aot.mm`, `dxgi_metal.mm`, `metal_compile.mm` y
+  `ddraw_presenter.mm` compilan para iPad **sin cambios**: el puente D3D9 → Metal no usa API exclusivas
+  de Mac (no hay `MTLStorageModeManaged` ni `displaySyncEnabled` en `render_core`; el único
+  `displaySyncEnabled` estaba en `drawable_source.mm` y quedó en la rama de Mac).
+- Metal 4 exige **M1 o superior / A14 o superior** (WWDC25, "Discover Metal 4"). En iPad: iPad Pro 2021+,
+  iPad Air 2020+, iPad mini 2021+ e iPad 2022+ (página de soporte de Metal de Apple). Para Sims 2 apunto a
+  **iPads con chip M**, por la RAM y el calor; un A14/A15 con 4 GB probablemente no alcanza.
+- **El simulador de iOS no tiene Metal 4** (cabeceras `MTL4*` vacías en el SDK 27.2). Cualquier prueba de
+  render va en el iPad. Las pruebas del intérprete podrían correr en el simulador solo si se separa una
+  librería de CPU sin `render_core`; no vale la pena, porque el iPad real cubre ambas.
+- Los `.metallib` propios (`basic`, `ddraw_present`) ahora se compilan con `-sdk iphoneos` cuando el
+  destino es iOS.
+
+## 5. Producto
+
+**Datos del juego (más de 10 GB de la UC).** Recomiendo **copiarlos al contenedor de la app** con un
+selector de carpeta de la app Archivos (`UIDocumentPickerViewController` en modo carpeta), con progreso
+y espacio libre verificado antes de empezar. Leerlos en su lugar con un marcador de seguridad
+(*security-scoped bookmark*, un permiso guardado para volver a abrir una carpeta ajena) evita duplicar
+espacio, pero falla si el disco externo se desconecta y agrega latencia al VFS. La importación ya
+existe en el Mac con `game_sources`: la shell de iOS solo cambia de dónde viene la carpeta.
+
+**Guardados.** En `Documents/Games/The Sims 2/` del contenedor, visibles en Archivos
+(`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`). El mismo `ConfigureGameSaveRoot`
+apuntando a otra raíz.
+
+**Entrada** (KB: `design-principles/foundations#gestures-as-affordance`,
+`design-principles/platform-conventions#ios-vs-ipados-context`):
+
+| Gesto en el iPad | Lo que recibe el juego |
+|---|---|
+| Toque | Clic izquierdo (posición absoluta, como el ratón) |
+| Mantener presionado (0,5 s) | Clic derecho, con una marca visual para que se entienda que pasó |
+| Arrastre con un dedo | Arrastre con botón izquierdo (mover objetos en Comprar y Construir) |
+| Arrastre con dos dedos | Desplazar la cámara (las flechas del teclado del juego) |
+| Pellizco | Rueda del ratón (zoom) |
+| Girar con dos dedos | Arrastre con botón central (rotar la cámara) |
+| Trackpad / ratón | Tal cual: puntero, clic secundario, rueda, sin traducción |
+| Teclado físico | Tal cual, por el camino de `WM_CHAR` que ya existe |
+
+Riesgo de UX: la interfaz del juego está hecha para ratón y muchos botones quedan por debajo del mínimo
+táctil (44 pt) en un iPad de 11". Hay que medirlo con capturas del iPad; si queda chica, la salida es
+un "modo lupa" al mantener presionado, no reescalar la UI del juego. Además, los gestos del sistema
+(deslizar desde los bordes) le ganan al juego: hay que dejar un margen o usar
+`preferredScreenEdgesDeferringSystemGestures`.
+
+**Distribución (sideload, no App Store).**
+- **Xcode con cuenta gratuita:** la app vence a los 7 días y es muy probable que no firme los
+  entitlements de memoria. Sirve solo para la primera prueba.
+- **Cuenta pagada (US$99/año):** perfiles de un año, entitlements de memoria e instalación directa
+  desde el Mac (`devicectl`) o *ad hoc* para unos pocos iPads registrados. **Es lo que recomiendo.**
+- **TestFlight:** sirve para repartir la shell, pero el módulo de cada usuario no puede ir en la build
+  (§3). Como de todas formas hace falta el Mac para el módulo, TestFlight no ahorra nada al principio.
+- **AltStore y similares:** funcionan (NX2Apple lo probó), pero quedan para cuando haya usuarios sin Xcode.
+
+## 6. Fases y esfuerzo
+
+| Fase | Qué incluye | Esfuerzo | Sale cuando |
+|---|---|---|---|
+| 0. Spike (esta rama) | Núcleo compila y enlaza para iPad; módulo AOT generado para iOS; informe | Hecha | — |
+| 1. Shell mínima en el iPad | SDL2 como xcframework de iOS; target `TheSims2-iOS` en sims2-mac con entitlements, `Info.plist` y firma; `test_x86_hybrid` y `test_d3d9_to_gpu` como app de prueba en el iPad; medir `os_proc_available_memory()` y si `mmap` de 4 GB pasa con y sin entitlement | 3-5 días | Las pruebas del intérprete y de Metal 4 pasan en el iPad |
+| 2. Primer arranque del juego | `macky_recomp --target ios` (framework + firma); flujo en el Mac "Preparar para iPad" que instala app + módulo; importar los datos desde Archivos; raíz del VFS y del registro en el contenedor; VRAM reportada en 1024 MB | 5-8 días | El barrio dibuja en el iPad, como hoy en el Mac |
+| 3. Jugable | Gestos táctiles de la tabla; trackpad y teclado; ciclo de vida (pausar GPU y audio en segundo plano y guardar estado); *footprint* y temperatura en una partida de 30 min | 5-10 días | Una partida completa sin cierres, a 30-60 FPS |
+| 4. Pulido y reparto | Consola de desarrollo, selector de idioma y exportación de datos con UIKit; tamaño de la UI; documento para amigos (sideload con la cuenta de Esteban) | 3-5 días | Un amigo lo instala con instrucciones escritas |
+
+**Total: 16-28 días de trabajo, o sea 3 a 5 semanas.** El mayor riesgo está en la fase 1 (memoria y
+espacio de direcciones) y se sabe en el primer día con un iPad real: por eso va primero.
+
+## 7. Riesgos abiertos
+
+1. **Espacio de direcciones:** si iOS no deja reservar 4 GB contiguos ni con el entitlement, hay que
+   reservar menos (por ejemplo 3 GB) y probar si Sims 2 lo nota en lotes grandes.
+2. **Cuenta gratuita y entitlements:** sin verificar; se resuelve probándolo en Xcode.
+3. **Calor:** el Mac tiene ventilador y el iPad no. Sims 2 a 60 FPS sostenidos puede bajar de frecuencia
+   en 10-15 minutos; un tope de 30 FPS en batería es la salida barata.
+4. **UI pequeña para el dedo:** ver §5.
+5. **Ciclo de vida:** iOS puede cerrar la app en segundo plano sin avisar. Sims 2 no guarda solo; hay
+   que avisar al usuario o forzar un guardado al ir a segundo plano (mensaje `WM_ACTIVATEAPP` al juego).
+
+## Cómo reproducir
+
+```bash
+# Núcleo para iPad (sin herramientas ni pruebas; SDL2 solo como cabeceras)
+cmake -S . -B build-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-ios --target macky_core
+```
+
+```bash
+# Módulo AOT de Sims 2 para iOS (con un macky_recomp de Mac ya compilado); nunca va al repo
+CXX="xcrun -sdk iphoneos clang++ -target arm64-apple-ios26.0" build/macky_recomp ~/Downloads/rld-s2mg/Sims2EP9.exe \
+  --coverage "$HOME/Library/Application Support/MackyGames/TheSims2/coverage-rld-s2mg" \
+  --lift-section .securom --out /tmp/sims2_native_ios.dylib --work-dir /tmp/macky_recomp_ios
+```
+
+## Verificación en Mac
+
+Esta rama compilada para macOS (Release, herramientas y pruebas) con `ctest -j6`: **63/63 en verde**.
+Las ramas de Mac quedaron idénticas: cada cambio está bajo `#if TARGET_OS_OSX` o `MACKY_IOS`.
+
+## Fuentes
+
+- Apple, [Support for Metal on Apple devices](https://support.apple.com/102894)
+- Apple, WWDC25 [Discover Metal 4](https://developer.apple.com/videos/play/wwdc2025/205/)
+- Apple, [com.apple.developer.kernel.increased-memory-limit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
+- Apple Developer Forums, [Which memory entitlements can an independent iOS developer use?](https://developer.apple.com/forums/thread/858620)
+- MacRumors, [iPadOS 15 Allows Apps to Use Up to 12GB of RAM](https://www.macrumors.com/2021/09/17/ipados-15-up-to-12gb-ram-high-end-ipad-pro/)
+- NX2Apple, `notes/probe-dlopen.md` (sonda de `dlopen` en un iPhone con sideload)

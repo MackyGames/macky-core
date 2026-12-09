@@ -1,6 +1,9 @@
 // AppKit / Foundation side of the shared cache and seed updates: the consent alert, the Help menu item,
 // the exit hook and the two HTTP helpers (NSURLSession, ephemeral, short timeouts).
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
 #import <Foundation/Foundation.h>
 
 #include "../appkit_menus.h"
@@ -18,6 +21,7 @@
 
 static std::string g_menu_state_dir;
 
+#if TARGET_OS_OSX
 @interface MackySharedCacheMenuTarget : NSObject
 - (void)toggle:(NSMenuItem*)sender;
 @end
@@ -30,6 +34,8 @@ static std::string g_menu_state_dir;
     sender.state = on ? NSControlStateValueOn : NSControlStateValueOff;
 }
 @end
+
+#endif  // TARGET_OS_OSX
 
 namespace macky::shared_cache {
 namespace {
@@ -109,7 +115,11 @@ Sender HttpSender(const std::string& endpoint_url) {
 }
 
 bool Install(const Options& options) {
+#if TARGET_OS_OSX
     if (!NSApp || g_installed) return false;
+#else
+    if (g_installed) return false;
+#endif
     g_installed = true;
     g_options = options;
     if (!options.seed_base_url.empty() && !options.seed_public_key_hex.empty()) {
@@ -132,6 +142,10 @@ bool Install(const Options& options) {
         }).detach();
     }
     if (options.endpoint_url.empty()) return true; // no endpoint yet: no prompt, no menu item
+#if !TARGET_OS_OSX
+    // iOS (spike): no consent alert or menu yet, so consent stays Unknown and nothing is ever sent.
+    return true;
+#else
     @autoreleasepool {
         if (ReadConsent(options.state_dir) == Consent::Unknown) {
             NSAlert* a = [[NSAlert alloc] init];
@@ -156,6 +170,7 @@ bool Install(const Options& options) {
         if (help.numberOfItems > 0) [help addItem:[NSMenuItem separatorItem]];
         [help addItem:item];
     }
+#endif  // TARGET_OS_OSX
     // Drain what is already queued (from earlier exits) off the main thread; builds nothing new.
     if (ReadConsent(options.state_dir) == Consent::Yes && !QueuedFiles(options.state_dir).empty()) {
         const std::string dir = options.state_dir, url = options.endpoint_url;

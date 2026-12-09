@@ -11,9 +11,47 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Find SDL2 (Homebrew sdl2-compat / sdl2)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+# iOS / iPadOS (spike, docs/ios-viabilidad.md): -DCMAKE_SYSTEM_NAME=iOS builds only the macky_core
+# library (no tools, no tests, no Metal Shader Converter). AppKit pieces have UIKit or no-op branches
+# under TARGET_OS_OSX in the sources.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(MACKY_IOS ON)
+    if(CMAKE_OSX_DEPLOYMENT_TARGET AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 26.0)
+        message(FATAL_ERROR "macky-core para iOS necesita Metal 4: CMAKE_OSX_DEPLOYMENT_TARGET >= 26.0")
+    endif()
+    # The iOS Simulator SDK ships the MTL4* headers empty (no Metal 4 there): device builds only.
+    if(CMAKE_OSX_SYSROOT MATCHES "[Ss]imulator")
+        set(MACKY_METAL_SDK iphonesimulator)
+        message(WARNING "iOS Simulator: sin Metal 4 (sus cabeceras MTL4* vienen vacías); render_core no compila ahí")
+    else()
+        set(MACKY_METAL_SDK iphoneos)
+    endif()
+else()
+    set(MACKY_IOS OFF)
+    set(MACKY_METAL_SDK macosx)
+endif()
+
+# SDL2: Homebrew (sdl2-compat / sdl2) on macOS. On iOS there is no pkg-config: MACKY_IOS_SDL2_INCLUDE_DIR
+# points at the SDL2 headers (the folder with SDL.h) and the app links an SDL2 built for iOS itself.
+if(MACKY_IOS)
+    set(MACKY_IOS_SDL2_INCLUDE_DIR "/opt/homebrew/include/SDL2" CACHE PATH "Cabeceras de SDL2 (carpeta con SDL.h) para compilar macky_core en iOS")
+    if(NOT EXISTS "${MACKY_IOS_SDL2_INCLUDE_DIR}/SDL.h")
+        message(FATAL_ERROR "MACKY_IOS_SDL2_INCLUDE_DIR no tiene SDL.h: ${MACKY_IOS_SDL2_INCLUDE_DIR}")
+    endif()
+    # Only SDL2/ goes on the include path (never all of /opt/homebrew/include, which would shadow the SDK).
+    set(_macky_sdl2_root "${CMAKE_CURRENT_BINARY_DIR}/sdl2-headers")
+    file(MAKE_DIRECTORY "${_macky_sdl2_root}")
+    file(CREATE_LINK "${MACKY_IOS_SDL2_INCLUDE_DIR}" "${_macky_sdl2_root}/SDL2" SYMBOLIC)
+    add_library(macky_sdl2 INTERFACE)
+    target_include_directories(macky_sdl2 INTERFACE "${_macky_sdl2_root}" "${_macky_sdl2_root}/SDL2")
+    target_compile_definitions(macky_sdl2 INTERFACE _THREAD_SAFE)
+    message(WARNING "iOS: SDL2 solo como cabeceras (${MACKY_IOS_SDL2_INCLUDE_DIR}); la app debe enlazar un SDL2 compilado para iOS")
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    add_library(macky_sdl2 INTERFACE)
+    target_link_libraries(macky_sdl2 INTERFACE PkgConfig::SDL2)
+endif()
 
 # Compile Metal shaders to .metallib at build time via xcrun
 set(MSL_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/render_core/shaders/basic.metal")
@@ -22,14 +60,14 @@ set(METALLIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/macky_basic.metallib")
 
 add_custom_command(
     OUTPUT "${AIR_FILE}"
-    COMMAND xcrun -sdk macosx metal -c "${MSL_SOURCE}" -o "${AIR_FILE}"
+    COMMAND xcrun -sdk ${MACKY_METAL_SDK} metal -c "${MSL_SOURCE}" -o "${AIR_FILE}"
     DEPENDS "${MSL_SOURCE}"
     COMMENT "Compiling Metal shader basic.metal"
 )
 
 add_custom_command(
     OUTPUT "${METALLIB_FILE}"
-    COMMAND xcrun -sdk macosx metallib "${AIR_FILE}" -o "${METALLIB_FILE}"
+    COMMAND xcrun -sdk ${MACKY_METAL_SDK} metallib "${AIR_FILE}" -o "${METALLIB_FILE}"
     DEPENDS "${AIR_FILE}"
     COMMENT "Linking macky_basic.metallib"
 )
@@ -40,14 +78,14 @@ set(DDRAW_METALLIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/macky_ddraw_present.metalli
 
 add_custom_command(
     OUTPUT "${DDRAW_AIR_FILE}"
-    COMMAND xcrun -sdk macosx metal -c "${DDRAW_MSL_SOURCE}" -o "${DDRAW_AIR_FILE}"
+    COMMAND xcrun -sdk ${MACKY_METAL_SDK} metal -c "${DDRAW_MSL_SOURCE}" -o "${DDRAW_AIR_FILE}"
     DEPENDS "${DDRAW_MSL_SOURCE}"
     COMMENT "Compiling Metal shader ddraw_present.metal"
 )
 
 add_custom_command(
     OUTPUT "${DDRAW_METALLIB_FILE}"
-    COMMAND xcrun -sdk macosx metallib "${DDRAW_AIR_FILE}" -o "${DDRAW_METALLIB_FILE}"
+    COMMAND xcrun -sdk ${MACKY_METAL_SDK} metallib "${DDRAW_AIR_FILE}" -o "${DDRAW_METALLIB_FILE}"
     DEPENDS "${DDRAW_AIR_FILE}"
     COMMENT "Linking macky_ddraw_present.metallib"
 )
@@ -107,7 +145,6 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_sysinfo.cpp
-    src/x64_recomp/x64_shims_iphlpapi.cpp
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_nt_registry.cpp
@@ -175,11 +212,21 @@ set_source_files_properties(
         COMPILE_FLAGS "-fobjc-arc"
 )
 
-set_source_files_properties(
-    src/render_core/gpu/gpu_metal4.mm
-    PROPERTIES
-        COMPILE_FLAGS "-fobjc-arc -mmacosx-version-min=26.0"
-)
+if(MACKY_IOS)
+    # The deployment target (>= 26.0, checked above) already covers Metal 4.
+    set_source_files_properties(src/render_core/gpu/gpu_metal4.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+else()
+    set_source_files_properties(
+        src/render_core/gpu/gpu_metal4.mm
+        PROPERTIES
+            COMPILE_FLAGS "-fobjc-arc -mmacosx-version-min=26.0"
+    )
+endif()
+# iphlpapi for PE32+ guests reads the Mac's network cards (SIOCGIFMEDIA, net/if_arp.h, SCDynamicStore),
+# none of which iOS has. Only x64 games use it; Sims 2 is 32-bit.
+if(NOT MACKY_IOS)
+    target_sources(macky_core PRIVATE src/x64_recomp/x64_shims_iphlpapi.cpp)
+endif()
 
 add_dependencies(macky_core macky_shaders)
 
@@ -209,19 +256,25 @@ target_compile_definitions(macky_core
 
 target_link_libraries(macky_core
     PUBLIC
-        PkgConfig::SDL2
+        macky_sdl2
         "-framework Metal"
         "-framework QuartzCore"
-        "-framework Cocoa"
         "-framework AudioToolbox"
         "-framework CoreAudio"
         "${MACKY_ZLIB}"
 )
+if(MACKY_IOS)
+    target_link_libraries(macky_core PUBLIC "-framework UIKit")
+else()
+    target_link_libraries(macky_core PUBLIC "-framework Cocoa")
+endif()
 
 # Optional: Apple Metal Shader Converter (DXIL -> Metal IR for the D3D12 path). Without it the
 # build keeps the explicit "unavailable" translator (dxil_translator.cpp).
-find_library(MACKY_METAL_IRCONVERTER_LIB metalirconverter PATHS /usr/local/lib)
-find_path(MACKY_METAL_IRCONVERTER_INCLUDE metal_irconverter/metal_irconverter.h PATHS /usr/local/include)
+if(NOT MACKY_IOS)  # the installed libmetalirconverter is a macOS dylib
+    find_library(MACKY_METAL_IRCONVERTER_LIB metalirconverter PATHS /usr/local/lib)
+    find_path(MACKY_METAL_IRCONVERTER_INCLUDE metal_irconverter/metal_irconverter.h PATHS /usr/local/include)
+endif()
 if(MACKY_METAL_IRCONVERTER_LIB AND MACKY_METAL_IRCONVERTER_INCLUDE)
     message(STATUS "Metal Shader Converter: ${MACKY_METAL_IRCONVERTER_LIB}")
     target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/dxil_translator_msc.cpp)
@@ -277,13 +330,16 @@ target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list
 # Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
 # add_subdirectory desde un juego quedan OFF (el juego solo necesita la librería, los shaders y
 # macky_bundle_locale, que siempre se definen). Se pueden forzar con -DMACKY_BUILD_TOOLS=ON/OFF.
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND NOT MACKY_IOS)
     set(_macky_main_project ON)
 else()
     set(_macky_main_project OFF)
 endif()
 option(MACKY_BUILD_TOOLS "Compilar las herramientas de macky-core (analyze_pe, macky_recomp, d3d9_bench...)" ${_macky_main_project})
 option(MACKY_BUILD_TESTS "Compilar y registrar las pruebas de macky-core (ctest)" ${_macky_main_project})
+if(MACKY_IOS AND (MACKY_BUILD_TOOLS OR MACKY_BUILD_TESTS))
+    message(FATAL_ERROR "En iOS solo se compila la librería macky_core: MACKY_BUILD_TOOLS y MACKY_BUILD_TESTS van en OFF")
+endif()
 if(MACKY_BUILD_TESTS AND NOT MACKY_BUILD_TOOLS)
     message(FATAL_ERROR "MACKY_BUILD_TESTS=ON exige MACKY_BUILD_TOOLS=ON (las pruebas usan macky_pso_seed)")
 endif()

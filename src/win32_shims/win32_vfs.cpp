@@ -1,5 +1,7 @@
 #include "macky/win32_vfs.hpp"
 
+#include <TargetConditionals.h>
+
 #include "macky/win32_system.hpp"
 #include "macky/dev_console.hpp"
 
@@ -658,10 +660,17 @@ void Win32Vfs::SetDocumentsRoot(const std::string& posix_path) {
                     }
                 }
             }
+#if TARGET_OS_OSX
             if (is_new_game_dir || has_icloud_stub) {
                 const std::string cmd = "/usr/bin/brctl download \"" + games_root.string() + "\" >/dev/null 2>&1 &";
                 (void)std::system(cmd.c_str());
             }
+#else
+            // iOS: no subprocesses. Saves in the app's own container are local; an iCloud Drive
+            // folder would need NSFileManager startDownloadingUbiquitousItemAtURL from the host.
+            (void)is_new_game_dir;
+            (void)has_icloud_stub;
+#endif
         }
     }
 }

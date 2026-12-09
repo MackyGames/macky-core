@@ -1,5 +1,9 @@
 // AppKit side of macky/locale.hpp: macOS preferred languages, the native language picker and Help > "Language…".
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#else
+#endif
 #import <Foundation/Foundation.h>
 
 #include "../appkit_menus.h"
@@ -23,6 +27,7 @@ std::string BundleLocaleDir() {
     }
 }
 
+#if TARGET_OS_OSX
 std::string PickLanguageNative(const std::vector<std::string>& supported, const std::string& selected, bool allow_cancel) {
     if (supported.empty()) return {};
     if (!NSApp) return selected;
@@ -49,8 +54,16 @@ std::string PickLanguageNative(const std::vector<std::string>& supported, const 
     }
 }
 
+#else
+// iOS (spike): no modal picker yet (it would be a UIAlertController on the root view controller).
+std::string PickLanguageNative(const std::vector<std::string>& supported, const std::string& selected, bool) {
+    return supported.empty() ? std::string() : selected;
+}
+#endif  // TARGET_OS_OSX
+
 }  // namespace macky::locale
 
+#if TARGET_OS_OSX
 @interface MackyLocaleMenuTarget : NSObject
 - (void)change:(id)sender;
 @end
@@ -90,3 +103,11 @@ bool InstallMenu() {
 }
 
 }  // namespace macky::locale
+
+#else  // iOS: no menu bar
+
+namespace macky::locale {
+bool InstallMenu() { return false; }
+}  // namespace macky::locale
+
+#endif  // TARGET_OS_OSX

@@ -2,9 +2,12 @@
 // one running the SDL / AppKit loop (SDL_PollEvent), which also drains the main dispatch queue.
 #include "macky/host_dialog.hpp"
 
-#import <Cocoa/Cocoa.h>
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+
+#if TARGET_OS_OSX
+#import <Cocoa/Cocoa.h>
 
 @interface MackyAlertTarget : NSObject
 @property(nonatomic) int result;
@@ -156,3 +159,125 @@ void NativeAlertSession::Close() {
 }
 
 }  // namespace macky
+
+#else  // iOS (spike): UIAlertController on the key window's root view controller.
+
+#import <UIKit/UIKit.h>
+
+#include <atomic>
+#include <memory>
+
+namespace macky {
+
+namespace {
+
+UIViewController* TopController() {
+    UIWindow* key = nil;
+    for (UIScene* scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow* w in ((UIWindowScene*)scene).windows)
+            if (w.isKeyWindow) { key = w; break; }
+        if (key) break;
+    }
+    UIViewController* vc = key.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+int DefaultId(const MsgBoxSpec& spec) { return spec.buttons.empty() ? kIdOk : spec.buttons[spec.default_index].id; }
+
+// Presents the alert (main thread only) and calls `done` with the chosen ID. Nil if there is nothing
+// to present it on (no scene yet).
+UIAlertController* PresentAlert(NSString* text, NSString* caption, const MsgBoxSpec& spec, void (^done)(int)) {
+    UIViewController* top = TopController();
+    if (!top || spec.buttons.empty()) return nil;
+    UIAlertController* a = [UIAlertController alertControllerWithTitle:caption
+                                                               message:text
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    for (size_t i = 0; i < spec.buttons.size(); ++i) {
+        const int id = spec.buttons[i].id;
+        const UIAlertActionStyle style = spec.buttons[i].destructive ? UIAlertActionStyleDestructive
+                                         : (id == spec.escape_id && i != spec.default_index) ? UIAlertActionStyleCancel
+                                                                                               : UIAlertActionStyleDefault;
+        UIAlertAction* act = [UIAlertAction actionWithTitle:[NSString stringWithUTF8String:spec.buttons[i].label]
+                                                      style:style
+                                                    handler:^(UIAlertAction*) { done(id); }];
+        [a addAction:act];
+        if (i == spec.default_index) a.preferredAction = act;
+    }
+    [top presentViewController:a animated:YES completion:nil];
+    return a;
+}
+
+}  // namespace
+
+int ShowNativeAlert(const std::string& text, const std::string& caption, const MsgBoxSpec& spec) {
+    @autoreleasepool {
+        NSString* t = [NSString stringWithUTF8String:text.c_str()] ?: @"";
+        NSString* c = [NSString stringWithUTF8String:caption.c_str()] ?: @"";
+        // UIKit cannot run a nested modal loop: on the main thread answer with the default button.
+        if (pthread_main_np()) return DefaultId(spec);
+        __block int result = 0;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!PresentAlert(t, c, spec, ^(int id) { result = id; dispatch_semaphore_signal(done); })) {
+                result = DefaultId(spec);
+                dispatch_semaphore_signal(done);
+            }
+        });
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+        return result;
+    }
+}
+
+struct NativeAlertSession::Impl {
+    std::shared_ptr<std::atomic<int>> answer = std::make_shared<std::atomic<int>>(0);
+    UIAlertController* alert = nil;
+    int result = 0;
+    bool open = false;
+};
+
+NativeAlertSession::NativeAlertSession(const std::string& text, const std::string& caption, const MsgBoxSpec& spec)
+    : impl_(new Impl) {
+    @autoreleasepool {
+        Impl& d = *impl_;
+        auto answer = d.answer;
+        if (pthread_main_np())
+            d.alert = PresentAlert([NSString stringWithUTF8String:text.c_str()] ?: @"",
+                                                [NSString stringWithUTF8String:caption.c_str()] ?: @"", spec,
+                                   ^(int id) { answer->store(id); });
+        if (!d.alert) {
+            d.result = DefaultId(spec);
+            return;
+        }
+        d.open = true;
+    }
+}
+
+NativeAlertSession::~NativeAlertSession() { Close(); }
+
+int NativeAlertSession::Poll() {
+    Impl& d = *impl_;
+    if (!d.open) return d.result;
+    if (const int id = d.answer->load()) {
+        d.result = id;
+        d.open = false;
+        d.alert = nil;
+    }
+    return d.result;
+}
+
+void NativeAlertSession::Close() {
+    if (impl_ && impl_->open) {
+        @autoreleasepool {
+            [impl_->alert dismissViewControllerAnimated:NO completion:nil];
+        }
+        impl_->open = false;
+        impl_->alert = nil;
+        impl_->result = 0;
+    }
+}
+
+}  // namespace macky
+
+#endif  // TARGET_OS_OSX

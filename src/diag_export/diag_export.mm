@@ -1,7 +1,12 @@
 // AppKit side of the diagnostic export: Help > "Enviar datos de rendimiento..." and its alerts.
 // Main thread only. The zip is built synchronously (a few MB of bitmap and a short list: well
 // under a second).
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#else
+#import <Foundation/Foundation.h>
+#endif
 #import <Metal/Metal.h>
 
 #include "../appkit_menus.h"
@@ -24,6 +29,7 @@ std::string BundleVersion() {
 
 }  // namespace macky::diag
 
+#if TARGET_OS_OSX
 @interface MackyDiagExportController : NSObject
 - (instancetype)initWithOptions:(const macky::diag::Options&)options;
 - (void)send:(id)sender;
@@ -89,3 +95,11 @@ bool Install(const Options& options) {
 }
 
 }  // namespace macky::diag
+
+#else  // iOS (spike): no Help menu; the export would go through a share sheet
+
+namespace macky::diag {
+bool Install(const Options&) { return false; }
+}  // namespace macky::diag
+
+#endif  // TARGET_OS_OSX

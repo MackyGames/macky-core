@@ -1,6 +1,9 @@
 // Generic "Preparando el juego" boot screen (CPU-drawn into a BGRA buffer). Generalized from
 // sims2-mac's ui_overlay.mm: the game now supplies title, palette and an optional logo drawer.
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#endif
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
@@ -253,6 +256,7 @@ void Render(const Style& style, const State& state, uint32_t width, uint32_t hei
 }
 
 void ApplyBundleDockIcon() {
+#if TARGET_OS_OSX
     @autoreleasepool {
         NSString* path = [[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
         if (!path) return;
@@ -261,6 +265,7 @@ void ApplyBundleDockIcon() {
             [NSApp setApplicationIconImage:icon];
         }
     }
+#endif  // iOS: no Dock; the icon comes from the asset catalog
 }
 
 } // namespace macky::boot_screen

@@ -12,7 +12,10 @@
 #include <thread>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #include <IOKit/graphics/IOGraphicsTypes.h>
+#endif
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 
@@ -173,6 +176,7 @@ bool SameAspect(uint32_t w, uint32_t h, uint32_t pw, uint32_t ph) {
     return std::fabs(double(w) * ph - double(pw) * h) <= 0.01 * double(pw) * h;
 }
 
+#if TARGET_OS_OSX
 DxgiOutputInfo ReadDisplay(CGDirectDisplayID id, uint32_t index) {
     DxgiOutputInfo o;
     o.display_id = id;
@@ -245,10 +249,13 @@ DxgiOutputInfo ReadDisplay(CGDirectDisplayID id, uint32_t index) {
     return o;
 }
 
+#endif  // TARGET_OS_OSX
+
 } // namespace
 
 std::vector<DxgiOutputInfo> EnumerateOutputs() {
     std::vector<DxgiOutputInfo> out;
+#if TARGET_OS_OSX  // iOS (spike): no CGDirectDisplay API, only the synthetic output below
     CGDirectDisplayID ids[16];
     uint32_t n = 0;
     if (CGGetActiveDisplayList(16, ids, &n) != kCGErrorSuccess) n = 0;
@@ -258,6 +265,7 @@ std::vector<DxgiOutputInfo> EnumerateOutputs() {
         DxgiOutputInfo o = ReadDisplay(ids[i], static_cast<uint32_t>(out.size()));
         if (o.width && o.height) out.push_back(std::move(o));
     }
+#endif  // TARGET_OS_OSX
     if (out.empty()) {
         DxgiOutputInfo o;
         o.device_name = DisplayName(0);

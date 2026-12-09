@@ -8,6 +8,8 @@
 // (KB web-patterns/data-tables#filtering-and-search); every empty list says what it is and why it
 // is empty (web-patterns/feedback-states#empty-states-content); text wraps instead of truncating
 // and every row has the same height (web-patterns/data-tables#density-row-size-and-visual-appearance).
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
 
 #include "../appkit_menus.h"
@@ -511,3 +513,24 @@ double MainDisplayRefreshHz() {
 }
 
 }  // namespace macky::devconsole::ui
+
+#else  // iOS (spike): no menu bar or floating panel yet (it would be a sheet over the game view).
+
+#import <UIKit/UIKit.h>
+
+#include "macky/dev_console.hpp"
+
+namespace macky::devconsole::ui {
+
+void InstallMenuAndPanel(const PanelHooks&) {}
+
+double MainDisplayRefreshHz() {
+    // UIScreen.mainScreen is deprecated in a scene world but still answers for the built-in display
+    // (120 Hz on ProMotion iPads).
+    const NSInteger fps = UIScreen.mainScreen.maximumFramesPerSecond;
+    return fps > 0 ? static_cast<double>(fps) : 0.0;
+}
+
+}  // namespace macky::devconsole::ui
+
+#endif  // TARGET_OS_OSX

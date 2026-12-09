@@ -2,7 +2,12 @@
 
 #include "drawable_source.hpp"
 
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
 #import <AppKit/AppKit.h>
+#else
+#import <UIKit/UIKit.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -13,19 +18,32 @@ namespace macky::present {
 
 namespace {
 
-// The NSView that hosts or backs `layer` (its delegate, or the nearest superlayer's), on the
+#if TARGET_OS_OSX
+using HostView = NSView;
+using HostWindow = NSWindow;
+#else
+using HostView = UIView;
+using HostWindow = UIWindow;
+#endif
+
+// The view that hosts or backs `layer` (its delegate, or the nearest superlayer's), on the
 // main thread only.
-NSView* ViewOf(CALayer* layer) {
+HostView* ViewOf(CALayer* layer) {
     for (CALayer* l = layer; l; l = l.superlayer) {
         id d = l.delegate;
-        if ([d isKindOfClass:[NSView class]]) return (NSView*)d;
+        if ([d isKindOfClass:[HostView class]]) return (HostView*)d;
     }
     return nil;
 }
 
 // Main thread only. Shown = on screen, not minimized and at least partly visible.
-bool WindowShown(NSWindow* w) {
+bool WindowShown(HostWindow* w) {
+#if TARGET_OS_OSX
     return w.isVisible && !w.isMiniaturized && (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
+#else
+    // iOS: an app in the background must not touch the GPU at all (the system kills it).
+    return !w.hidden && UIApplication.sharedApplication.applicationState != UIApplicationStateBackground;
+#endif
 }
 
 bool SizeMatches(id<CAMetalDrawable> d, CAMetalLayer* layer) {
@@ -104,20 +122,27 @@ void ObserveWindow(const std::shared_ptr<DrawableSource::State>& sp, CAMetalLaye
     NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
     for (id token in s.observers) [nc removeObserver:token];
     s.observers = nil;
-    NSWindow* w = layer ? ViewOf(layer).window : nil;
+    HostWindow* w = layer ? ViewOf(layer).window : nil;
     if (!w) return;
     s.observers = [NSMutableArray array];
     std::weak_ptr<DrawableSource::State> weak = sp;
-    __weak NSWindow* weak_w = w;
+    __weak HostWindow* weak_w = w;
     void (^update)(NSNotification*) = ^(NSNotification*) {
         std::shared_ptr<DrawableSource::State> st = weak.lock();
-        NSWindow* win = weak_w;
+        HostWindow* win = weak_w;
         if (st && win) st->appkit_hidden = !WindowShown(win);
     };
+#if TARGET_OS_OSX
     for (NSNotificationName name : @[NSWindowDidChangeOcclusionStateNotification, NSWindowDidMiniaturizeNotification,
                                      NSWindowDidDeminiaturizeNotification]) {
         [s.observers addObject:[nc addObserverForName:name object:w queue:nil usingBlock:update]];
     }
+#else
+    // The app's state, not the window's, posted on the main queue before/after the switch.
+    for (NSNotificationName name : @[UIApplicationDidEnterBackgroundNotification, UIApplicationWillEnterForegroundNotification]) {
+        [s.observers addObject:[nc addObserverForName:name object:nil queue:nil usingBlock:update]];
+    }
+#endif
     s.appkit_hidden = !WindowShown(w);
 }
 
@@ -130,7 +155,9 @@ void DrawableSource::SetInterval(uint32_t interval) {
     const bool changed = (interval != 0) != (s.interval != 0);
     s.interval = interval > 4u ? 4u : interval;
     if (s.layer && (changed || !s.sync_applied)) {
+#if TARGET_OS_OSX
         s.layer.displaySyncEnabled = s.interval != 0;
+#endif  // iOS always presents on vsync: interval 0 is not available there
         s.sync_applied = true;
     }
 }
@@ -149,7 +176,7 @@ bool DrawableSource::Visible() const {
     if (o >= 0) return o == 0;
     if (!s.layer) return true;
     if ([NSThread isMainThread]) {
-        NSWindow* w = ViewOf(s.layer).window;
+        HostWindow* w = ViewOf(s.layer).window;
         return !w || WindowShown(w);
     }
     return !s.appkit_hidden.load();
