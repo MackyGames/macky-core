@@ -18,7 +18,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | `src/formats`, `include/macky/formats/` | Lectores de formatos de archivo reutilizables (`macky::formats`): `DbpfArchive` (EA `.package`), `Bar` (BAR v6 del motor BANG), `ParseDxbc` / `ParseHlslc` (contenedor DXBC/DXIL y `.hlslc`). Pruebas con datos sintéticos; CLI de depuración `macky_formatos` |
 | `src/boot_screen`, `include/macky/boot_screen.hpp` | Pantalla genérica "Preparando el juego": el juego pasa título, colores y un callback opcional para dibujar su logo; los textos vienen ya traducidos (`macky::L`). **Personalización total:** `Style::render` (`ScreenRenderer`, recibe `RenderTarget` BGRA + `State`) sustituye todo el dibujo genérico (fondo, distribución, fuentes, barra); vacío = dibujo genérico |
 | `src/shader_prep`, `include/macky/shader_prep.hpp` | "Preparando el juego" común (`macky::prep`): trabajos en paralelo, manifiesto de metadatos, caché negativa, memoria de caídas del compilador con tope de 60 s, identidad del traductor y del convertidor; caminos D3D9 (MSL) y DXIL. Guía: [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
-| `tools/` | `macky_formatos` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (genera el `.dylib` nativo), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
+| `tools/` | `macky_formatos` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (genera el `.dylib` nativo), `macky_sonda_audio` (un pitido por canal de un 5.1), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
 
 ## Por dónde empezar aquí
 
@@ -56,6 +56,14 @@ Ciclo que cierra el "Preparando el juego" sin reinstalar: los que prueban mandan
 - **Importar:** `tools/importar_datos_amigos --desde-r2 --juego <repo> [--apply]` (misma validación que los zips; S3 de R2 o wrangler; estado fuera del repo). Deja los datos en `<repo>/data/`. `tools/importar_cache_diaria.sh` lo hace a diario en una rama con `ctest` y fast-forward local; mismo script en GitHub Actions (`MACKY_MODO=pr`, ejemplo en `infra/cache-worker/github-actions-import.yml.example`).
 - **Semillas:** `macky_semilla keygen|clave-publica|publicar` arma `version.json` + `.sig` (Ed25519) + `pso_manifest.tsv` + `exec.bin.gz` + `edges.txt.gz` desde `<repo>/data/`. La clave privada vive fuera del repo (0600) y la pública va en el juego. Misma firma y formato desde el Worker (hoy) o GitHub Releases de `macky-games` (mañana): cambia solo la URL base.
 - **Reglas:** nunca se guardan IP, rutas ni identificadores personales; nada de claves, tokens ni R2 en el repo; los datos que llegan al repo son solo metadata (hashes, offsets, aristas), como pide la regla de base del org.
+
+## Audio: DirectSound sobre CoreAudio (para todos los juegos)
+
+`src/win32_shims/dsound_coreaudio.cpp`. Todos los búferes del juego se mezclan en 8 canales (FL FR C LFE Ls Rs Lb Rb; un búfer multicanal pone cada canal en su parlante según `dwChannelMask`) y salen por un `AudioQueue` de 44,1 kHz. Con reloj externo (el puente x86) la mezcla pasa por un FIFO que vacía el callback.
+
+- **Dispositivo de 6 u 8 canales:** recibe los canales directos.
+- **Dispositivo de 1 o 2 canales:** mezcla plana ITU (`Downmix`) mientras el juego solo mande FL/FR, idéntica bit a bit a la de antes. Si aparece algo fuera de FL/FR (centro, LFE, surround, fuentes 3D), los 8 canales pasan por el `AUSpatialMixer` de Apple como *ambience bed*, rendido en el callback con el tipo de salida del dispositivo (parlantes del Mac, audífonos, externos; sigue los cambios de dispositivo y del jack). Queda encendido 10 s después del último cuadro surround. Si el AU falla, vuelve a la plana sin cortar.
+- **Interruptores:** `MACKY_AUDIO_ESPACIAL=0|1|auto` (`auto` por defecto; `1` pasa también el estéreo por el AU), `MACKY_AUDIO_ESPACIAL_SALIDA=speakers|headphones|external`. Al activarse deja una línea `[audio] espacial:` en stderr. `build/macky_sonda_audio` toca un pitido por canal de un 5.1 para oírlo. Detalle en [docs/sintomas.md](docs/sintomas.md) (sección de sonido).
 
 ## Huella de red del invitado x64 (iphlpapi)
 

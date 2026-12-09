@@ -235,4 +235,20 @@ uint64_t DirectSoundTakeMaxPumpGapMicros();
 // draining (output paused, device lost). Never touches a real AudioQueue.
 void DirectSoundPauseDumpDevice(bool paused);
 
+// Spatial output (MACKY_AUDIO_ESPACIAL=0|1|auto, default auto). When the device has one or two
+// channels and the mix carries anything beyond FL/FR (centre, LFE, surrounds, 3D sources), the
+// 8-channel mix goes through Apple's AUSpatialMixer as an ambience bed instead of the flat
+// stereo fold; it stays on 10 s after the last surround frame and crossfades in and out. With
+// only FL/FR content the output is bit for bit the flat fold. `1` sends everything through the
+// mixer on a stereo device, `0` never. MACKY_AUDIO_ESPACIAL_SALIDA=speakers|headphones|external
+// forces the mixer's output type (otherwise it follows the default device: built-in speakers,
+// headphones on the jack, Bluetooth or USB, anything else external).
+// Output frames rendered through AUSpatialMixer, summed over every DirectSound instance since the
+// process started. Monotonic.
+uint64_t DirectSoundSpatialFrames();
+
+// Tests only: makes the spatial mixer fail. 0 = normal, 1 = creating it fails (new DirectSound
+// instances), 2 = its next render fails (live ones). Either way the output is the flat fold.
+void DirectSoundFailSpatialForTests(int mode);
+
 } // namespace macky

@@ -814,6 +814,159 @@ void TestMultichannelBufferKeepsEveryChannel() {
     ds->Release();
 }
 
+// ---- Spatial output (AUSpatialMixer) ----
+
+// Fills every frame of a 16-bit `channels` buffer with a 441 Hz sine (a whole number of cycles in
+// 4400 frames, so the loop is seamless) on channel `ch`, 0 on the others.
+void FillSineOneChannel16(macky::IDirectSoundBuffer* buf, uint16_t channels, uint16_t ch) {
+    void* p = nullptr;
+    macky::DWORD n = 0;
+    CHECK(buf->Lock(0, 0, &p, &n, nullptr, nullptr, macky::DSBLOCK_ENTIREBUFFER) == macky::DS_OK);
+    auto* s = static_cast<int16_t*>(p);
+    for (macky::DWORD i = 0; i < n / 2; ++i) {
+        const macky::DWORD frame = i / channels;
+        s[i] = (i % channels) == ch
+                   ? static_cast<int16_t>(std::lrint(16384.0 * std::sin(2.0 * M_PI * 441.0 * frame / 44100.0)))
+                   : int16_t{0};
+    }
+    CHECK(buf->Unlock(p, n, nullptr, 0) == macky::DS_OK);
+}
+
+struct DeviceRun {
+    std::vector<float> out;     // stereo, what the device plays
+    uint64_t spatial_frames = 0; // frames that went through AUSpatialMixer
+};
+
+// One DirectSound with MACKY_AUDIO_ESPACIAL=`mode` (nullptr = unset, auto) and the output type
+// forced to `output`, one looping buffer of `channels` 16-bit channels (`mask`, 0 = plain PCM)
+// with a sine on `lit`, then `callbacks` device buffers of 512 frames at a 1.0x guest clock.
+DeviceRun RunDevice(const char* mode, const char* output, uint16_t channels, uint32_t mask, uint16_t lit, int callbacks) {
+    if (mode) setenv("MACKY_AUDIO_ESPACIAL", mode, 1);
+    else unsetenv("MACKY_AUDIO_ESPACIAL");
+    setenv("MACKY_AUDIO_ESPACIAL_SALIDA", output, 1);
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    unsetenv("MACKY_AUDIO_ESPACIAL");
+    unsetenv("MACKY_AUDIO_ESPACIAL_SALIDA");
+    ds->UseExternalClock();
+    CHECK(ds->OutputChannels() == 2);
+    macky::WAVEFORMATEXTENSIBLE x = Extensible(channels, mask);
+    if (mask == 0) x.Format = Pcm(channels, 44100, 16);
+    macky::IDirectSoundBuffer* buf = MakeBuffer(ds, x.Format, 4400u * x.Format.nBlockAlign);
+    FillSineOneChannel16(buf, channels, lit);
+    CHECK(buf->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    constexpr uint32_t kDev = 512;
+    DeviceRun run;
+    run.out.assign(static_cast<size_t>(callbacks) * kDev * 2u, 0.0f);
+    const uint64_t before = macky::DirectSoundSpatialFrames();
+    for (int cb = 0; cb < callbacks; ++cb) {
+        ds->AdvanceClock(kDev);
+        ds->RenderDeviceOutput(&run.out[static_cast<size_t>(cb) * kDev * 2u], kDev);
+    }
+    run.spatial_frames = macky::DirectSoundSpatialFrames() - before;
+    buf->Release();
+    ds->Release();
+    return run;
+}
+
+double Energy(const std::vector<float>& stereo, int side) {
+    double e = 0.0;
+    for (size_t i = side; i < stereo.size(); i += 2) e += static_cast<double>(stereo[i]) * stereo[i];
+    return e;
+}
+
+bool SameBits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// A 5.1 buffer on a stereo device goes through AUSpatialMixer: a back-left sound reaches both
+// ears (the flat fold puts it only on the left), and the flat path is untouched with =0.
+void TestSurroundGoesThroughSpatialMixer() {
+    constexpr int kCallbacks = 60; // ~0.7 s
+    const DeviceRun flat = RunDevice("0", "headphones", 6, 0x3F, 4, kCallbacks);
+    CHECK(flat.spatial_frames == 0);
+    CHECK(Energy(flat.out, 0) > 1.0 && Energy(flat.out, 1) == 0.0);
+
+    const DeviceRun spatial = RunDevice(nullptr, "headphones", 6, 0x3F, 4, kCallbacks); // auto
+    CHECK(spatial.spatial_frames > 0);
+    CHECK(!SameBits(spatial.out, flat.out));
+    CHECK(Energy(spatial.out, 1) > 0.01 * Energy(spatial.out, 0)); // the far ear hears it too
+    CHECK(Energy(spatial.out, 0) > Energy(spatial.out, 1));       // ... less than the near one
+    std::cout << "[test_audio_winmm] espacial (audífonos, trasero izquierdo): energía L/R "
+              << Energy(spatial.out, 0) << " / " << Energy(spatial.out, 1) << ", plana L " << Energy(flat.out, 0) << "\n";
+
+    // On the Mac's own speakers the LFE goes to the fronts (the flat fold drops it).
+    const DeviceRun lfe_flat = RunDevice("0", "speakers", 6, 0x3F, 3, kCallbacks);
+    CHECK(Energy(lfe_flat.out, 0) == 0.0 && Energy(lfe_flat.out, 1) == 0.0);
+    const DeviceRun lfe = RunDevice(nullptr, "speakers", 6, 0x3F, 3, kCallbacks);
+    CHECK(lfe.spatial_frames > 0);
+    CHECK(Energy(lfe.out, 0) > 1.0 && Energy(lfe.out, 1) > 1.0);
+
+    // External speakers and a 7.1 buffer take the same path.
+    const DeviceRun ext = RunDevice(nullptr, "external", 8, 0x63F, 7, kCallbacks);
+    CHECK(ext.spatial_frames > 0 && Energy(ext.out, 1) > 1.0);
+}
+
+// A stereo game never turns the spatial mixer on in auto: the device gets exactly the flat fold.
+// MACKY_AUDIO_ESPACIAL=1 sends stereo through the mixer too.
+void TestStereoStaysFlat() {
+    constexpr int kCallbacks = 60;
+    const DeviceRun flat = RunDevice("0", "headphones", 2, 0, 0, kCallbacks);
+    const DeviceRun autom = RunDevice("auto", "headphones", 2, 0, 0, kCallbacks);
+    CHECK(autom.spatial_frames == 0);
+    CHECK(SameBits(autom.out, flat.out));
+    CHECK(Energy(flat.out, 0) > 1.0 && Energy(flat.out, 1) == 0.0);
+    const DeviceRun always = RunDevice("1", "headphones", 2, 0, 0, kCallbacks);
+    CHECK(always.spatial_frames > 0 && !SameBits(always.out, flat.out));
+}
+
+// If AUSpatialMixer cannot be made, or stops rendering, the device gets the flat fold, without
+// a gap: same samples as with MACKY_AUDIO_ESPACIAL=0.
+void TestSpatialFailureFallsBackToFlat() {
+    constexpr int kCallbacks = 60;
+    const DeviceRun flat = RunDevice("0", "headphones", 6, 0x3F, 2, kCallbacks);
+    CHECK(Energy(flat.out, 0) > 1.0);
+    macky::DirectSoundFailSpatialForTests(1); // creation fails
+    const DeviceRun no_unit = RunDevice(nullptr, "headphones", 6, 0x3F, 2, kCallbacks);
+    macky::DirectSoundFailSpatialForTests(2); // render fails
+    const DeviceRun bad_render = RunDevice(nullptr, "headphones", 6, 0x3F, 2, kCallbacks);
+    macky::DirectSoundFailSpatialForTests(0);
+    CHECK(no_unit.spatial_frames == 0 && SameBits(no_unit.out, flat.out));
+    CHECK(bad_render.spatial_frames == 0 && SameBits(bad_render.out, flat.out));
+}
+
+// After the last surround frame the mixer stays on 10 s, then crossfades back to the flat fold:
+// a centred click then FL-only music ends up bit for bit on the flat path again.
+void TestSpatialTurnsOffAfterHold() {
+    setenv("MACKY_AUDIO_ESPACIAL_SALIDA", "headphones", 1);
+    macky::IDirectSound* ds = nullptr;
+    CHECK(macky::DirectSoundCreate(nullptr, &ds, nullptr) == macky::DS_OK);
+    unsetenv("MACKY_AUDIO_ESPACIAL_SALIDA");
+    ds->UseExternalClock();
+    macky::WAVEFORMATEXTENSIBLE x51 = Extensible(6, 0x3F);
+    macky::IDirectSoundBuffer* s51 = MakeBuffer(ds, x51.Format, 4096 * 12);
+    FillOneChannel16(s51, 6, 2, 16384); // centre
+    CHECK(s51->Play(0, 0, macky::DSBPLAY_LOOPING) == macky::DS_OK);
+    constexpr uint32_t kDev = 512;
+    std::vector<float> out(kDev * 2);
+    auto run = [&](int callbacks) {
+        const uint64_t before = macky::DirectSoundSpatialFrames();
+        for (int cb = 0; cb < callbacks; ++cb) {
+            ds->AdvanceClock(kDev);
+            ds->RenderDeviceOutput(out.data(), kDev);
+        }
+        return macky::DirectSoundSpatialFrames() - before;
+    };
+    CHECK(run(20) > 0);
+    FillOneChannel16(s51, 6, 0, 16384); // front left only from now on
+    CHECK(run(20) > 0);                 // still within the hold
+    run(900);                           // > 10 s of device time
+    CHECK(run(20) == 0);
+    for (uint32_t i = 0; i < kDev; ++i) CHECK(out[i * 2] == 0.5f && out[i * 2 + 1] == 0.0f);
+    s51->Release();
+    ds->Release();
+}
+
 } // namespace
 
 int main() {
@@ -836,6 +989,10 @@ int main() {
     TestNoWaitSkipsOnlyBeyondPending(tmp);
     TestDroppedCounters(tmp);
     TestMultichannelBufferKeepsEveryChannel();
+    TestSurroundGoesThroughSpatialMixer();
+    TestStereoStaysFlat();
+    TestSpatialFailureFallsBackToFlat();
+    TestSpatialTurnsOffAfterHold();
 
     fs::remove_all(tmp);
     std::cout << "[test_audio_winmm] DirectSound (CoreAudio, ring streaming) + WinMM mmio/time passed.\n";

@@ -387,6 +387,9 @@ if(MACKY_BUILD_TOOLS)
     target_link_libraries(macky_prep_bench PRIVATE macky_core)
     target_compile_definitions(macky_prep_bench PRIVATE
         MACKY_PREP_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    # Sonda de audio: un pitido por canal de un 5.1 (FL FR C LFE Ls Rs) para oír la salida espacial.
+    add_executable(macky_sonda_audio tools/sonda_audio.cpp)
+    target_link_libraries(macky_sonda_audio PRIVATE macky_core)
 endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to

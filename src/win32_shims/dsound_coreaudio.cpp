@@ -217,6 +217,7 @@ DWORD DefaultChannelMask(uint16_t channels) {
 // speakers the mix has no place for (top speakers) stay silent.
 std::vector<ChannelTap> BuildChannelTaps(uint16_t channels, DWORD mask) {
     std::vector<ChannelTap> taps(channels);
+    const bool side = (mask & (SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT)) != 0;
     uint16_t ch = 0;
     for (uint32_t bit = 0; bit < 32 && ch < channels; ++bit) {
         const DWORD speaker = 1u << bit;
@@ -230,8 +231,11 @@ std::vector<ChannelTap> BuildChannelTaps(uint16_t channels, DWORD mask) {
         case SPEAKER_LOW_FREQUENCY: one(3); break;
         case SPEAKER_SIDE_LEFT: one(4); break;
         case SPEAKER_SIDE_RIGHT: one(5); break;
-        case SPEAKER_BACK_LEFT: one(6); break;
-        case SPEAKER_BACK_RIGHT: one(7); break;
+        // A layout without side speakers (quad, 5.1 "back") has its surrounds at the back: they
+        // are the mix's Ls/Rs (a 5.1 device plays them at full level, the spatial mixer places
+        // them at +-110 degrees). With side speakers too (7.1) the backs are Lb/Rb.
+        case SPEAKER_BACK_LEFT: one(side ? 6 : 4); break;
+        case SPEAKER_BACK_RIGHT: one(side ? 7 : 5); break;
         case SPEAKER_BACK_CENTER:
             t.dest[0] = 6; t.dest[1] = 7; t.weight[0] = t.weight[1] = 0.707f;
             break;
@@ -630,6 +634,290 @@ private:
     std::mutex mutex_;
 };
 
+// ---------------------------------------------------------------------------------------------
+// Spatial output: the 8-channel mix rendered by AUSpatialMixer for a one- or two-channel device.
+// Written against the public AudioToolbox API (AudioUnitProperties.h); MetalHorizon's patch 0023
+// (GPL-3.0, not copied) only showed that the mixer takes a surround bed this way.
+
+std::atomic<uint64_t> g_spatial_frames{0}; // see DirectSoundSpatialFrames()
+std::atomic<int> g_spatial_fail{0};        // see DirectSoundFailSpatialForTests()
+
+enum class SpatialMode { kOff, kAuto, kAlways };
+
+// MACKY_AUDIO_ESPACIAL: 0 = never, 1 = always on a stereo device, auto (default) = while the mix
+// has surround content.
+SpatialMode SpatialModeFromEnv() {
+    const char* v = std::getenv("MACKY_AUDIO_ESPACIAL");
+    if (!v || v[0] == '\0' || std::strcmp(v, "auto") == 0) return SpatialMode::kAuto;
+    if (std::strcmp(v, "0") == 0) return SpatialMode::kOff;
+    if (std::strcmp(v, "1") == 0) return SpatialMode::kAlways;
+    std::fprintf(stderr, "[audio] MACKY_AUDIO_ESPACIAL=%s no se reconoce (0, 1 o auto): uso auto\n", v);
+    return SpatialMode::kAuto;
+}
+
+// MACKY_AUDIO_ESPACIAL_SALIDA=speakers|headphones|external; 0 = follow the device.
+UInt32 SpatialOutputFromEnv() {
+    const char* v = std::getenv("MACKY_AUDIO_ESPACIAL_SALIDA");
+    if (!v || v[0] == '\0') return 0;
+    if (std::strcmp(v, "speakers") == 0) return kSpatialMixerOutputType_BuiltInSpeakers;
+    if (std::strcmp(v, "headphones") == 0) return kSpatialMixerOutputType_Headphones;
+    if (std::strcmp(v, "external") == 0) return kSpatialMixerOutputType_ExternalSpeakers;
+    std::fprintf(stderr, "[audio] MACKY_AUDIO_ESPACIAL_SALIDA=%s no se reconoce (speakers, headphones o external)\n", v);
+    return 0;
+}
+
+const char* SpatialOutputName(UInt32 type) {
+    switch (type) {
+    case kSpatialMixerOutputType_BuiltInSpeakers: return "parlantes del Mac";
+    case kSpatialMixerOutputType_Headphones: return "audífonos";
+    case kSpatialMixerOutputType_ExternalSpeakers: return "parlantes externos";
+    default: return "?";
+    }
+}
+
+AudioDeviceID DefaultOutputDevice() {
+    AudioDeviceID id = kAudioObjectUnknown;
+    UInt32 size = sizeof(id);
+    AudioObjectPropertyAddress addr{kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal,
+                                    kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &size, &id) != noErr) {
+        return kAudioObjectUnknown;
+    }
+    return id;
+}
+
+// Built-in speakers; headphones on the built-in jack, Bluetooth or USB; anything else (HDMI,
+// DisplayPort, AirPlay, Thunderbolt interfaces...) as external speakers.
+UInt32 QueryOutputType(AudioDeviceID dev) {
+    if (dev == kAudioObjectUnknown) return kSpatialMixerOutputType_Headphones;
+    UInt32 transport = 0;
+    UInt32 size = sizeof(transport);
+    AudioObjectPropertyAddress addr{kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal,
+                                    kAudioObjectPropertyElementMain};
+    AudioObjectGetPropertyData(dev, &addr, 0, nullptr, &size, &transport);
+    switch (transport) {
+    case kAudioDeviceTransportTypeBuiltIn: {
+        UInt32 source = 0;
+        size = sizeof(source);
+        addr = {kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+        if (AudioObjectGetPropertyData(dev, &addr, 0, nullptr, &size, &source) == noErr && source == 'hdpn') {
+            return kSpatialMixerOutputType_Headphones;
+        }
+        return kSpatialMixerOutputType_BuiltInSpeakers;
+    }
+    case kAudioDeviceTransportTypeBluetooth:
+    case kAudioDeviceTransportTypeBluetoothLE:
+    case kAudioDeviceTransportTypeUSB:
+        return kSpatialMixerOutputType_Headphones;
+    default:
+        return kSpatialMixerOutputType_ExternalSpeakers;
+    }
+}
+
+std::string QueryDeviceName(AudioDeviceID dev) {
+    if (dev == kAudioObjectUnknown) return "sin dispositivo";
+    CFStringRef name = nullptr;
+    UInt32 size = sizeof(name);
+    AudioObjectPropertyAddress addr{kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
+                                    kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(dev, &addr, 0, nullptr, &size, &name) != noErr || !name) return "?";
+    char buf[256] = {};
+    CFStringGetCString(name, buf, sizeof(buf), kCFStringEncodingUTF8);
+    CFRelease(name);
+    return buf;
+}
+
+// One AUSpatialMixer with one input: the 8-channel mix (FL FR C LFE Ls Rs Lb Rb) as an ambience
+// bed, stereo out. Rendered offline (AudioUnitRender) by whoever owns it, one thread at a time;
+// Render() never allocates.
+class SpatialRenderer {
+public:
+    static constexpr uint32_t kMaxSlice = 4096;
+    static constexpr float kLfeToFronts = 0.5f; // -6 dB into each front on the Mac's speakers
+
+    ~SpatialRenderer() {
+        if (au_) {
+            AudioUnitUninitialize(au_);
+            AudioComponentInstanceDispose(au_);
+        }
+    }
+
+    // False (and nothing to dispose) when the mixer cannot be made: the caller keeps the flat fold.
+    bool Create(double sample_rate, UInt32 output_type) {
+        if (g_spatial_fail.load(std::memory_order_relaxed) == 1) return Fail("creación forzada a fallar (prueba)", 0);
+        AudioComponentDescription desc{kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer,
+                                       kAudioUnitManufacturer_Apple, 0, 0};
+        AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+        if (!comp) return Fail("no hay AUSpatialMixer", 0);
+        OSStatus st = AudioComponentInstanceNew(comp, &au_);
+        if (st != noErr || !au_) { au_ = nullptr; return Fail("AudioComponentInstanceNew", st); }
+
+        AudioStreamBasicDescription in{};
+        in.mSampleRate = sample_rate;
+        in.mFormatID = kAudioFormatLinearPCM;
+        in.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+        in.mBytesPerPacket = 4;
+        in.mFramesPerPacket = 1;
+        in.mBytesPerFrame = 4;
+        in.mChannelsPerFrame = 8;
+        in.mBitsPerChannel = 32;
+        AudioStreamBasicDescription out = in;
+        out.mChannelsPerFrame = 2;
+
+        // The 8-channel mix, labelled speaker by speaker.
+        static constexpr AudioChannelLabel kLabels[8] = {
+            kAudioChannelLabel_Left, kAudioChannelLabel_Right, kAudioChannelLabel_Center,
+            kAudioChannelLabel_LFEScreen, kAudioChannelLabel_LeftSurround, kAudioChannelLabel_RightSurround,
+            kAudioChannelLabel_RearSurroundLeft, kAudioChannelLabel_RearSurroundRight};
+        const size_t layout_size = offsetof(AudioChannelLayout, mChannelDescriptions) + 8 * sizeof(AudioChannelDescription);
+        std::vector<uint8_t> layout_mem(layout_size, 0);
+        auto* layout = reinterpret_cast<AudioChannelLayout*>(layout_mem.data());
+        layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
+        layout->mNumberChannelDescriptions = 8;
+        for (int c = 0; c < 8; ++c) layout->mChannelDescriptions[c].mChannelLabel = kLabels[c];
+
+        const UInt32 one = 1, slice = kMaxSlice, algorithm = kSpatializationAlgorithm_UseOutputType,
+                     mode = kSpatialMixerSourceMode_AmbienceBed;
+        AURenderCallbackStruct cb{InputProc, this};
+        if ((st = AudioUnitSetProperty(au_, kAudioUnitProperty_ElementCount, kAudioUnitScope_Input, 0, &one, sizeof(one))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &slice, sizeof(slice))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &in, sizeof(in))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input, 0, layout,
+                                       static_cast<UInt32>(layout_size))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &out, sizeof(out))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_SpatializationAlgorithm, kAudioUnitScope_Input, 0,
+                                       &algorithm, sizeof(algorithm))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_SpatialMixerSourceMode, kAudioUnitScope_Input, 0, &mode,
+                                       sizeof(mode))) ||
+            (st = AudioUnitSetProperty(au_, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb)))) {
+            return Fail("configuración", st);
+        }
+        if (!SetOutputType(output_type)) return Fail("tipo de salida", 0);
+        if ((st = AudioUnitInitialize(au_))) return Fail("AudioUnitInitialize", st);
+        in_planar_.assign(static_cast<size_t>(kMaxSlice) * 8u, 0.0f);
+        out_planar_.assign(static_cast<size_t>(kMaxSlice) * 2u, 0.0f);
+        return true;
+    }
+
+    // Owner thread. kSpatialMixerOutputType_*; the LFE fold follows it.
+    bool SetOutputType(UInt32 type) {
+        if (AudioUnitSetProperty(au_, kAudioUnitProperty_SpatialMixerOutputType, kAudioUnitScope_Global, 0, &type,
+                                 sizeof(type)) != noErr) {
+            return false;
+        }
+        output_type_ = type;
+        // On the Mac's own speakers the mixer leaves the LFE out: it goes to the fronts instead.
+        fold_lfe_ = type == kSpatialMixerOutputType_BuiltInSpeakers;
+        return true;
+    }
+    UInt32 OutputType() const { return output_type_; }
+
+    // Owner thread: forgets the filter tails of the last render (before playing again after a pause).
+    void Reset() { AudioUnitReset(au_, kAudioUnitScope_Global, 0); }
+
+    // Owner thread. Interleaved 8-channel `surround8` -> interleaved stereo `stereo` (clamped).
+    bool Render(const float* surround8, float* stereo, uint32_t frames) {
+        if (g_spatial_fail.load(std::memory_order_relaxed) == 2) return false;
+        struct {
+            AudioBufferList list;
+            AudioBuffer second;
+        } abl{};
+        for (uint32_t done = 0; done < frames;) {
+            const uint32_t n = std::min(kMaxSlice, frames - done);
+            src_ = surround8 + static_cast<size_t>(done) * 8u;
+            src_frames_ = n;
+            abl.list.mNumberBuffers = 2;
+            AudioBuffer* bufs = abl.list.mBuffers;
+            for (uint32_t c = 0; c < 2; ++c) {
+                bufs[c].mNumberChannels = 1;
+                bufs[c].mDataByteSize = n * 4u;
+                bufs[c].mData = &out_planar_[static_cast<size_t>(c) * kMaxSlice];
+            }
+            AudioUnitRenderActionFlags flags = 0;
+            AudioTimeStamp ts{};
+            ts.mSampleTime = sample_time_;
+            ts.mFlags = kAudioTimeStampSampleTimeValid;
+            if (AudioUnitRender(au_, &flags, &ts, 0, n, &abl.list) != noErr) return false;
+            sample_time_ += n;
+            const auto* l = static_cast<const float*>(bufs[0].mData);
+            const auto* r = static_cast<const float*>(bufs[1].mData);
+            float* o = stereo + static_cast<size_t>(done) * 2u;
+            for (uint32_t i = 0; i < n; ++i) {
+                o[i * 2 + 0] = std::clamp(l[i], -1.0f, 1.0f);
+                o[i * 2 + 1] = std::clamp(r[i], -1.0f, 1.0f);
+            }
+            done += n;
+        }
+        return true;
+    }
+
+private:
+    bool Fail(const char* what, OSStatus st) {
+        std::fprintf(stderr, "[audio] espacial: AUSpatialMixer no disponible (%s, %d): sigue la mezcla estéreo plana\n",
+                     what, static_cast<int>(st));
+        if (au_) {
+            AudioComponentInstanceDispose(au_);
+            au_ = nullptr;
+        }
+        return false;
+    }
+
+    // The mixer pulls its input: de-interleaves the slice Render() is working on.
+    static OSStatus InputProc(void* ref, AudioUnitRenderActionFlags* /*flags*/, const AudioTimeStamp* /*ts*/,
+                              UInt32 /*bus*/, UInt32 frames, AudioBufferList* data) {
+        auto* self = static_cast<SpatialRenderer*>(ref);
+        const uint32_t avail = std::min<uint32_t>(frames, self->src_frames_);
+        float* ch[8] = {};
+        for (UInt32 c = 0; c < 8; ++c) {
+            if (c >= data->mNumberBuffers) {
+                ch[c] = nullptr;
+                continue;
+            }
+            AudioBuffer& b = data->mBuffers[c];
+            if (!b.mData) b.mData = &self->in_planar_[static_cast<size_t>(c) * kMaxSlice];
+            b.mDataByteSize = frames * 4u;
+            ch[c] = static_cast<float*>(b.mData);
+        }
+        for (UInt32 c = 0; c < 8; ++c) {
+            if (!ch[c]) continue;
+            for (uint32_t i = 0; i < avail; ++i) ch[c][i] = self->src_[i * 8u + c];
+            for (uint32_t i = avail; i < frames; ++i) ch[c][i] = 0.0f;
+        }
+        if (self->fold_lfe_ && ch[0] && ch[1] && ch[3]) {
+            for (uint32_t i = 0; i < frames; ++i) {
+                const float lfe = ch[3][i] * kLfeToFronts;
+                ch[0][i] += lfe;
+                ch[1][i] += lfe;
+                ch[3][i] = 0.0f;
+            }
+        }
+        return noErr;
+    }
+
+    AudioUnit au_ = nullptr;
+    UInt32 output_type_ = 0;
+    bool fold_lfe_ = false;
+    double sample_time_ = 0.0;
+    const float* src_ = nullptr;
+    uint32_t src_frames_ = 0;
+    std::vector<float> in_planar_;  // 8 x kMaxSlice, when the mixer hands us no buffers
+    std::vector<float> out_planar_; // 2 x kMaxSlice
+};
+
+// Anything in the mix beyond FL/FR: centre, LFE, surrounds (3D sources always reach them).
+// Returns the channels that carry it as a bitmask (bit c = channel c of the 8-channel mix).
+uint32_t SurroundChannels(const float* surround8, uint32_t frames) {
+    constexpr float kFloor = 1e-5f; // -100 dB
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < frames; ++i) {
+        const float* s = &surround8[i * 8u];
+        for (uint32_t c = 2; c < 8; ++c) {
+            if (std::fabs(s[c]) > kFloor) mask |= 1u << c;
+        }
+    }
+    return mask;
+}
+
 class CoreAudioMixer {
 public:
     static constexpr uint32_t kSampleRate = 44100;
@@ -683,6 +971,7 @@ public:
             dump_virtual_ = std::make_unique<WavDump>(base + ".virtual.wav");
             if (!dump_heard_->Ok()) { dump_heard_.reset(); dump_virtual_.reset(); }
         }
+        SetupSpatial();
         if (headless_) {
             if (dump_heard_) StartDumpDevice();
             return;
@@ -727,6 +1016,7 @@ public:
     }
 
     ~CoreAudioMixer() {
+        UnwatchRoute();
         consumer_live_.store(false, std::memory_order_release);
         if (dump_thread_.joinable()) {
             dump_stop_.store(true);
@@ -837,6 +1127,16 @@ private:
             }
             Downmix(mix_scratch_.data(), out_scratch_.data(), n, output_channels_);
             if (dump_virtual_) dump_virtual_->Write(out_scratch_.data(), n, output_channels_);
+            if (spatial_) {
+                // The same frames, unfolded, for the spatial mixer on the consumer side.
+                for (uint32_t i = 0; i < n; ++i) {
+                    std::memcpy(&fifo8_[((pos + i) % kFifoFrames) * 8u], &mix_scratch_[i * 8u], 8u * sizeof(float));
+                }
+                if (const uint32_t m = SurroundChannels(mix_scratch_.data(), n)) {
+                    surround_mask_.fetch_or(m, std::memory_order_relaxed);
+                    surround_end_.store(pos + n, std::memory_order_release);
+                }
+            }
             for (uint32_t i = 0; i < n; ++i, ++pos) {
                 std::memcpy(&fifo_[(pos % kFifoFrames) * output_channels_],
                             &out_scratch_[i * output_channels_], output_channels_ * sizeof(float));
@@ -876,6 +1176,10 @@ public:
 
     uint32_t RenderHeadless(float* out, uint32_t frames) {
         if (queue_ || !out) return 0;
+        if (spatial_ && consumer8_.size() < static_cast<size_t>(frames) * 8u) { // not the audio thread
+            consumer8_.resize(static_cast<size_t>(frames) * 8u);
+            spatial_out_.resize(static_cast<size_t>(frames) * 2u);
+        }
         return DrainForDevice(out, frames);
     }
 
@@ -911,18 +1215,24 @@ private:
     void ScaleFrame(float* frame, float g) const {
         for (uint32_t c = 0; c < output_channels_; ++c) frame[c] *= g;
     }
+    static void ScaleFrame8(float* frame, float g) {
+        for (uint32_t c = 0; c < 8; ++c) frame[c] *= g;
+    }
+    // Producer: one FIFO frame, in both rings.
+    void ScaleFifoFrame(uint64_t pos, float g) {
+        ScaleFrame(&fifo_[(pos % kFifoFrames) * output_channels_], g);
+        if (spatial_) ScaleFrame8(&fifo8_[(pos % kFifoFrames) * 8u], g);
+    }
 
     // Producer only, on frames already in the FIFO but not yet published.
     void ApplyProducerFades(uint64_t start, uint32_t count, bool fade_out) {
         for (uint32_t i = 0; i < count && producer_fade_in_ < kFadeFrames; ++i, ++producer_fade_in_) {
-            ScaleFrame(&fifo_[((start + i) % kFifoFrames) * output_channels_],
-                       static_cast<float>(producer_fade_in_ + 1) / kFadeFrames);
+            ScaleFifoFrame(start + i, static_cast<float>(producer_fade_in_ + 1) / kFadeFrames);
         }
         if (!fade_out || count == 0) return;
         const uint32_t span = std::min(count, kFadeFrames);
         for (uint32_t j = 0; j < span; ++j) { // j = distance from the last frame, which ends at 0
-            ScaleFrame(&fifo_[((start + count - 1 - j) % kFifoFrames) * output_channels_],
-                       static_cast<float>(j) / span);
+            ScaleFifoFrame(start + count - 1 - j, static_cast<float>(j) / span);
         }
     }
 
@@ -932,6 +1242,16 @@ private:
     // (across two buffers when the ramp does not fit in this one).
     uint32_t DrainForDevice(float* out, uint32_t frames) {
         const uint32_t ch = output_channels_;
+        // Spatial output: the 8-channel frames come along (same reads, same fades) when the mixer
+        // is on or there is surround content ahead; otherwise this is exactly the flat path.
+        const uint64_t r0 = fifo_read_.load(std::memory_order_relaxed);
+        const bool surround_now = spatial_ && surround_end_.load(std::memory_order_acquire) > r0;
+        const bool keep_spatial = surround_now || spatial_mode_ == SpatialMode::kAlways;
+        float* s8 = (spatial_ && !spatial_failed_ && (spatial_active_ || keep_spatial)) ? consumer8_.data() : nullptr;
+        auto scale = [&](uint32_t i, float g) {
+            ScaleFrame(&out[i * ch], g);
+            if (s8) ScaleFrame8(&s8[i * 8u], g);
+        };
         const uint64_t avail = fifo_write_.load(std::memory_order_acquire) -
                                fifo_read_.load(std::memory_order_relaxed);
         bool priming = priming_.load(std::memory_order_relaxed);
@@ -943,17 +1263,17 @@ private:
         uint32_t got = 0;
         if (device_tail_ > 0) {
             // Last frames of a fade-out that began in the previous buffer; then prime again.
-            got = PopFifo(out, std::min(device_tail_, frames));
+            got = PopFifo(out, std::min(device_tail_, frames), s8);
             for (uint32_t j = 0; j < got; ++j) {
-                ScaleFrame(&out[j * ch], static_cast<float>(device_tail_ - 1 - j) / kFadeFrames);
+                scale(j, static_cast<float>(device_tail_ - 1 - j) / kFadeFrames);
             }
             device_tail_ = 0;
             priming_.store(true, std::memory_order_release);
         } else if (!priming) {
             const bool starving = avail < static_cast<uint64_t>(frames) + kFadeFrames;
-            got = PopFifo(out, frames);
+            got = PopFifo(out, frames, s8);
             for (uint32_t i = 0; i < got && device_fade_in_ < kFadeFrames; ++i, ++device_fade_in_) {
-                ScaleFrame(&out[i * ch], static_cast<float>(device_fade_in_ + 1) / kFadeFrames);
+                scale(i, static_cast<float>(device_fade_in_ + 1) / kFadeFrames);
             }
             if (starving && avail > frames) {
                 // The 10 ms ramp ends on the last queued frame, past this buffer: start it here and
@@ -963,7 +1283,7 @@ private:
                 g_underruns.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t last = static_cast<uint32_t>(avail) - 1;
                 for (uint32_t k = last + 1 > kFadeFrames ? last + 1 - kFadeFrames : 0; k < got; ++k) {
-                    ScaleFrame(&out[k * ch], static_cast<float>(last - k) / kFadeFrames);
+                    scale(k, static_cast<float>(last - k) / kFadeFrames);
                 }
                 device_tail_ = static_cast<uint32_t>(avail) - frames;
             } else if (starving) {
@@ -971,12 +1291,16 @@ private:
                 g_underruns.fetch_add(1, std::memory_order_relaxed);
                 const uint32_t span = std::min(got, kFadeFrames);
                 for (uint32_t j = 0; j < span; ++j) {
-                    ScaleFrame(&out[(got - 1 - j) * ch], static_cast<float>(j) / span);
+                    scale(got - 1 - j, static_cast<float>(j) / span);
                 }
                 priming_.store(true, std::memory_order_release);
             }
         }
         std::fill(out + static_cast<size_t>(got) * ch, out + static_cast<size_t>(frames) * ch, 0.0f);
+        if (s8) {
+            std::fill(s8 + static_cast<size_t>(got) * 8u, s8 + static_cast<size_t>(frames) * 8u, 0.0f);
+            SpatialStage(s8, out, frames, keep_spatial);
+        }
         if (dump_heard_) {
             dump_heard_->Write(out, frames, ch);
             st_silent_.fetch_add(frames - got, std::memory_order_relaxed);
@@ -1024,14 +1348,20 @@ private:
         });
     }
 
-    // Consumer side: copies up to `frames` FIFO frames into `out`, returns how many.
-    uint32_t PopFifo(float* out, uint32_t frames) {
+    // Consumer side: copies up to `frames` FIFO frames into `out` (and their 8-channel mix into
+    // `out8`, when given), returns how many.
+    uint32_t PopFifo(float* out, uint32_t frames, float* out8 = nullptr) {
         const uint64_t r = fifo_read_.load(std::memory_order_relaxed);
         const uint64_t w = fifo_write_.load(std::memory_order_acquire);
         const uint32_t n = std::min<uint32_t>(frames, static_cast<uint32_t>(w - r));
         for (uint32_t i = 0; i < n; ++i) {
             std::memcpy(&out[i * output_channels_], &fifo_[((r + i) % kFifoFrames) * output_channels_],
                         output_channels_ * sizeof(float));
+        }
+        if (out8) {
+            for (uint32_t i = 0; i < n; ++i) {
+                std::memcpy(&out8[i * 8u], &fifo8_[((r + i) % kFifoFrames) * 8u], 8u * sizeof(float));
+            }
         }
         fifo_read_.store(r + n, std::memory_order_release);
         return n;
@@ -1085,15 +1415,204 @@ private:
                 }
             }
             Downmix(surround8, out, frames, ch);
+            if (self->spatial_ && !self->spatial_failed_) {
+                const uint32_t m = SurroundChannels(surround8, frames);
+                if (m) self->surround_mask_.fetch_or(m, std::memory_order_relaxed);
+                const bool keep = m != 0 || self->spatial_mode_ == SpatialMode::kAlways;
+                if (keep || self->spatial_active_) self->SpatialStage(surround8, out, frames, keep);
+            }
         }
 
         buffer->mAudioDataByteSize = frames * frame_bytes;
         AudioQueueEnqueueBuffer(queue, buffer, 0, nullptr);
     }
 
+    // ---- Spatial output (see DirectSoundSpatialFrames in dsound.hpp) ----
+    // The mixer stays on this long after the last surround frame: a game that sends its clicks to
+    // the centre and its music to FL/FR would otherwise flip the sound of the music at every click.
+    static constexpr uint32_t kSpatialHoldFrames = 10u * kSampleRate;
+
+    // Constructor, before the device starts. Only for a one- or two-channel output: a 5.1/7.1
+    // device still gets the channels directly.
+    void SetupSpatial() {
+        spatial_mode_ = SpatialModeFromEnv();
+        if (spatial_mode_ == SpatialMode::kOff || output_channels_ > 2) return;
+        forced_output_ = SpatialOutputFromEnv();
+        UInt32 type = forced_output_;
+        if (headless_) {
+            device_name_ = "sin dispositivo (MACKY_NO_AUDIO)";
+            if (!type) type = kSpatialMixerOutputType_Headphones;
+        } else {
+            route_device_ = DefaultOutputDevice();
+            device_name_ = QueryDeviceName(route_device_);
+            if (!type) type = QueryOutputType(route_device_);
+        }
+        auto renderer = std::make_unique<SpatialRenderer>();
+        if (!renderer->Create(kSampleRate, type)) return;
+        spatial_ = std::move(renderer);
+        pending_output_.store(type, std::memory_order_relaxed);
+        spatial_output_seen_ = type;
+        fifo8_.assign(static_cast<size_t>(kFifoFrames) * 8u, 0.0f);
+        consumer8_.assign(static_cast<size_t>(kQueueFrames) * 8u, 0.0f);
+        spatial_out_.assign(static_cast<size_t>(kQueueFrames) * 2u, 0.0f);
+        if (!headless_) WatchRoute();
+    }
+
+    // Consumer side (device callback or the headless test path). `surround8` holds the same
+    // frames as the flat stereo in `out` (same fades), unfolded. Renders them through the spatial
+    // mixer and crossfades over this buffer when it turns on or off; on an error `out` keeps the
+    // flat fold from then on.
+    void SpatialStage(const float* surround8, float* out, uint32_t frames, bool keep) {
+        const UInt32 want = pending_output_.load(std::memory_order_relaxed);
+        if (want != spatial_output_seen_) { // one try per change: a refused type keeps the old one
+            spatial_output_seen_ = want;
+            if (spatial_->SetOutputType(want) && spatial_logged_) LogSpatial("cambió la salida");
+        }
+        const bool was_active = spatial_active_;
+        if (!was_active) spatial_->Reset(); // no tail of the previous time it played
+        float* sp = spatial_out_.data();
+        if (!spatial_->Render(surround8, sp, frames)) {
+            spatial_failed_ = true;
+            spatial_active_ = false;
+            std::fprintf(stderr, "[audio] espacial: AUSpatialMixer falló al rendir: sigue la mezcla estéreo plana\n");
+            return;
+        }
+        g_spatial_frames.fetch_add(frames, std::memory_order_relaxed);
+        if (!was_active) {
+            spatial_active_ = true;
+            if (!spatial_logged_) {
+                spatial_logged_ = true;
+                LogSpatial("activo");
+            }
+        }
+        if (keep) spatial_hold_ = kSpatialHoldFrames;
+        else spatial_hold_ = spatial_hold_ > frames ? spatial_hold_ - frames : 0;
+        const bool ending = spatial_hold_ == 0;
+        if (was_active && !ending) {
+            std::memcpy(out, sp, static_cast<size_t>(frames) * 2u * sizeof(float));
+        } else {
+            const float g0 = was_active ? 1.0f : 0.0f, g1 = ending ? 0.0f : 1.0f;
+            for (uint32_t i = 0; i < frames; ++i) {
+                const float g = g0 + (g1 - g0) * static_cast<float>(i + 1) / static_cast<float>(frames);
+                out[i * 2 + 0] = sp[i * 2 + 0] * g + out[i * 2 + 0] * (1.0f - g);
+                out[i * 2 + 1] = sp[i * 2 + 1] * g + out[i * 2 + 1] * (1.0f - g);
+            }
+        }
+        if (ending) spatial_active_ = false;
+    }
+
+    // Consumer side, rare (first activation, output type change): one stderr line.
+    void LogSpatial(const char* what) {
+        static constexpr const char* kNames[8] = {"FL", "FR", "C", "LFE", "Ls", "Rs", "Lb", "Rb"};
+        char channels[64] = "FL FR";
+        const uint32_t mask = surround_mask_.load(std::memory_order_relaxed);
+        for (uint32_t c = 2; c < 8; ++c) {
+            if (mask & (1u << c)) {
+                std::strncat(channels, " ", sizeof(channels) - std::strlen(channels) - 1);
+                std::strncat(channels, kNames[c], sizeof(channels) - std::strlen(channels) - 1);
+            }
+        }
+        char device[160] = "?";
+        if (route_mutex_.try_lock()) {
+            std::snprintf(device, sizeof(device), "%s", device_name_.c_str());
+            route_mutex_.unlock();
+        }
+        std::fprintf(stderr, "[audio] espacial: AUSpatialMixer %s · canales %s · salida %s%s · dispositivo \"%s\" (%u canales)%s\n",
+                     what, channels, SpatialOutputName(spatial_->OutputType()), forced_output_ ? " (forzada)" : "",
+                     device, output_channels_, spatial_mode_ == SpatialMode::kAlways ? " · MACKY_AUDIO_ESPACIAL=1" : "");
+    }
+
+    // A new default output device, or headphones plugged into / pulled from the jack: the
+    // listener (a Core Audio notification thread) works out the new output type and the
+    // consumer applies it before its next render.
+    static OSStatus RouteListener(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* ref) {
+        static_cast<CoreAudioMixer*>(ref)->OnRouteChanged();
+        return noErr;
+    }
+
+    static AudioObjectPropertyAddress DefaultDeviceAddr() {
+        return {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    }
+    static AudioObjectPropertyAddress DataSourceAddr() {
+        return {kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain};
+    }
+
+    void WatchRoute() {
+        const AudioObjectPropertyAddress sys = DefaultDeviceAddr();
+        route_watching_ = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &sys, RouteListener, this) == noErr;
+        std::lock_guard<std::mutex> lock(route_mutex_);
+        WatchDataSourceLocked(route_device_);
+    }
+
+    void WatchDataSourceLocked(AudioDeviceID dev) {
+        const AudioObjectPropertyAddress ds = DataSourceAddr();
+        if (dev != kAudioObjectUnknown && AudioObjectHasProperty(dev, &ds) &&
+            AudioObjectAddPropertyListener(dev, &ds, RouteListener, this) == noErr) {
+            source_watched_ = dev;
+        }
+    }
+
+    void OnRouteChanged() {
+        if (route_closing_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lock(route_mutex_);
+        const AudioDeviceID dev = DefaultOutputDevice();
+        if (dev != route_device_) {
+            if (source_watched_ != kAudioObjectUnknown) {
+                const AudioObjectPropertyAddress ds = DataSourceAddr();
+                AudioObjectRemovePropertyListener(source_watched_, &ds, RouteListener, this);
+                source_watched_ = kAudioObjectUnknown;
+            }
+            route_device_ = dev;
+            WatchDataSourceLocked(dev);
+        }
+        device_name_ = QueryDeviceName(dev);
+        if (!forced_output_) pending_output_.store(QueryOutputType(dev), std::memory_order_relaxed);
+    }
+
+    void UnwatchRoute() {
+        route_closing_.store(true, std::memory_order_release);
+        if (route_watching_) {
+            const AudioObjectPropertyAddress sys = DefaultDeviceAddr();
+            AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &sys, RouteListener, this);
+            route_watching_ = false;
+        }
+        AudioDeviceID watched = kAudioObjectUnknown;
+        {
+            std::lock_guard<std::mutex> lock(route_mutex_);
+            watched = source_watched_;
+            source_watched_ = kAudioObjectUnknown;
+        }
+        if (watched != kAudioObjectUnknown) {
+            const AudioObjectPropertyAddress ds = DataSourceAddr();
+            AudioObjectRemovePropertyListener(watched, &ds, RouteListener, this);
+        }
+    }
+
     bool headless_ = false;
     uint32_t output_channels_ = 2;
     AudioQueueRef queue_ = nullptr;
+    // Spatial output. spatial_ is set in the constructor and never changes: when it exists the
+    // producer also fills fifo8_ (same positions as fifo_, same fades).
+    SpatialMode spatial_mode_ = SpatialMode::kOff;
+    std::unique_ptr<SpatialRenderer> spatial_; // rendered by the consumer only
+    std::vector<float> fifo8_;
+    std::atomic<uint64_t> surround_end_{0};    // FIFO position just past the last surround frame
+    std::atomic<uint32_t> surround_mask_{0};   // channels that ever carried surround content
+    std::atomic<UInt32> pending_output_{0};    // kSpatialMixerOutputType_* the consumer should use
+    UInt32 forced_output_ = 0;                 // MACKY_AUDIO_ESPACIAL_SALIDA, 0 = follow the device
+    std::vector<float> consumer8_;             // consumer only
+    std::vector<float> spatial_out_;           // consumer only
+    bool spatial_active_ = false;              // consumer only
+    bool spatial_failed_ = false;              // consumer only
+    bool spatial_logged_ = false;              // consumer only
+    uint32_t spatial_hold_ = 0;                // consumer only
+    UInt32 spatial_output_seen_ = 0;           // consumer only: last pending_output_ applied
+    std::mutex route_mutex_;                   // device_name_, route_device_, source_watched_
+    std::string device_name_;
+    AudioDeviceID route_device_ = kAudioObjectUnknown;
+    AudioDeviceID source_watched_ = kAudioObjectUnknown;
+    bool route_watching_ = false;
+    std::atomic<bool> route_closing_{false};
     std::atomic<bool> external_{false};
     std::atomic<bool> consumer_live_{false}; // a device (or the dump's fake one) drains the FIFO
     std::vector<float> callback_scratch_;  // audio thread only
@@ -1299,6 +1818,10 @@ uint64_t DirectSoundUnderruns() { return g_underruns.load(std::memory_order_rela
 uint64_t DirectSoundTakeMaxPumpGapMicros() { return g_max_pump_gap_us.exchange(0, std::memory_order_relaxed); }
 
 void DirectSoundPauseDumpDevice(bool paused) { g_dump_device_paused.store(paused, std::memory_order_relaxed); }
+
+uint64_t DirectSoundSpatialFrames() { return g_spatial_frames.load(std::memory_order_relaxed); }
+
+void DirectSoundFailSpatialForTests(int mode) { g_spatial_fail.store(mode, std::memory_order_relaxed); }
 
 HRESULT DirectSoundCreate(const void* /*guid_device*/, IDirectSound** pp_ds, void* /*unk_outer*/) {
     if (!pp_ds) {
