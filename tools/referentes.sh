@@ -25,6 +25,7 @@ REPOS=(
   "MacBox|https://github.com/aykhanium/MacBox.git|"
   "nativeps5|https://github.com/computerguy526/nativeps5.git|"
   "MetalHorizon|https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher.git|"
+  "daisy|https://github.com/nullmoth/daisy.git|"
 )
 
 want() { local n=$1; for w in "${SEL[@]}"; do [ "$w" = "$n" ] && return 0; done; return 1; }
@@ -34,7 +35,13 @@ for entry in "${REPOS[@]}"; do
   if [ ${#SEL[@]} -gt 0 ] && ! want "$name"; then continue; fi
   dir="$ROOT/$name"
   if [ -d "$dir/.git" ]; then
-    echo "== actualizando $name"; git -C "$dir" pull --ff-only --depth 1 -q || echo "   (no se pudo actualizar $name)"
+    # Solo lectura: se alinea con el remoto aunque este haya reescrito su historial (force-push).
+    echo "== actualizando $name"
+    if git -C "$dir" fetch -q --depth 1 origin HEAD; then
+      git -C "$dir" reset -q --hard FETCH_HEAD
+    else
+      echo "   (no se pudo actualizar $name)"
+    fi
   else
     echo "== clonando $name"
     if [ -n "$sparse" ]; then
