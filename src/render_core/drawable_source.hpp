@@ -14,7 +14,8 @@
 //   frame is skipped. macOS stops returning drawables there and nextDrawable blocks up to 1 s
 //   per call (allowsNextDrawableTimeout). DXMT skips the present of a minimized window too
 //   (d3d11_swapchain.cpp:745-766). The state comes from the layer's NSView window: read
-//   directly on the main thread, otherwise kept by AppKit notifications.
+//   directly on the main thread, otherwise kept by AppKit notifications. Native full screen
+//   (Fullscreen) is followed the same way.
 // - Interval (D3DPRESENT_INTERVAL / DXGI SyncInterval): 0 turns displaySyncEnabled off, as
 //   MoltenVK does for VK_PRESENT_MODE_IMMEDIATE_KHR (referentes/MoltenVK/MoltenVK/MoltenVK/
 //   GPUObjects/MVKSwapchain.mm:506, MVKImage.mm:1666); 2..4 also present after a minimum of
@@ -56,6 +57,11 @@ public:
     // Host or test override of the window state: -1 automatic (default), 0 visible, 1 hidden.
     void SetHiddenOverride(int hidden);
     bool Visible() const;
+
+    // The layer's window is in native macOS full screen (NSWindowStyleMaskFullScreen, transitions
+    // included): the presenter keeps the image's proportions there. Read directly on the main
+    // thread, otherwise kept by the AppKit full screen notifications. False without a window.
+    bool Fullscreen() const;
 
     // The drawable for this Present, or nil: frame skipped (hidden, or none in time).
     id<CAMetalDrawable> Acquire();

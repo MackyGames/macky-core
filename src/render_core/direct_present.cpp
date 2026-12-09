@@ -2,6 +2,8 @@
 
 #include "macky/direct_present.hpp"
 
+#include "macky/present_fit.hpp"
+
 #include "macky/window_layer.hpp"
 #include "macky/x86_hybrid.hpp"
 
@@ -49,6 +51,17 @@ void MapWindowPointToGame(float x, float y, float win_w, float win_h, uint32_t f
     };
     gx = axis(x, win_w, frame_w, client_w);
     gy = axis(y, win_h, frame_h, client_h);
+}
+
+bool MapWindowPointToGame(float x, float y, float win_w, float win_h, uint32_t frame_w, uint32_t frame_h,
+                          uint32_t client_w, uint32_t client_h, bool keep_aspect, uint32_t& gx, uint32_t& gy) {
+    if (!keep_aspect) {
+        MapWindowPointToGame(x, y, win_w, win_h, frame_w, frame_h, client_w, client_h, gx, gy);
+        return true;
+    }
+    const PointRect r = ShownRect(win_w, win_h, frame_w, frame_h, true);
+    MapWindowPointToGame(x - r.x, y - r.y, r.w, r.h, frame_w, frame_h, client_w, client_h, gx, gy);
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
 } // namespace macky::present

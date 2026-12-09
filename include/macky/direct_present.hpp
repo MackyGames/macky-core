@@ -60,4 +60,12 @@ private:
 void MapWindowPointToGame(float x, float y, float win_w, float win_h, uint32_t frame_w, uint32_t frame_h,
                           uint32_t client_w, uint32_t client_h, uint32_t& gx, uint32_t& gy);
 
+// Same, for a presentation that keeps the image's proportions (`keep_aspect`: the window is in native
+// macOS full screen, WindowInNativeFullscreen; the backend then draws the image in ShownRect with black
+// bars around it). The point is mapped through that rectangle. Returns false when it lies on a bar
+// (gx, gy are then the nearest edge of the game): the host drops clicks and scrolls there. With
+// `keep_aspect` false it is the function above and always returns true.
+bool MapWindowPointToGame(float x, float y, float win_w, float win_h, uint32_t frame_w, uint32_t frame_h,
+                          uint32_t client_w, uint32_t client_h, bool keep_aspect, uint32_t& gx, uint32_t& gy);
+
 } // namespace macky::present

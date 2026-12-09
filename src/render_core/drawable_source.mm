@@ -28,6 +28,10 @@ bool WindowShown(NSWindow* w) {
     return w.isVisible && !w.isMiniaturized && (w.occlusionState & NSWindowOcclusionStateVisible) != 0;
 }
 
+// Main thread only. In native full screen or on its way in or out (the style bit is set for the
+// whole transition).
+bool WindowFullscreen(NSWindow* w) { return (w.styleMask & NSWindowStyleMaskFullScreen) != 0; }
+
 bool SizeMatches(id<CAMetalDrawable> d, CAMetalLayer* layer) {
     const CGSize s = layer.drawableSize;
     return d.texture.width == static_cast<NSUInteger>(s.width) && d.texture.height == static_cast<NSUInteger>(s.height);
@@ -50,6 +54,7 @@ struct DrawableSource::State {
     // Window state.
     std::atomic<int> override_hidden{-1};
     std::atomic<bool> appkit_hidden{false};   // off the main thread: kept by the observers
+    std::atomic<bool> appkit_fullscreen{false};
     NSMutableArray* observers = nil;          // main thread only
     // Stats.
     std::atomic<uint64_t> acquired{0}, skipped_hidden{0}, skipped_busy{0}, waited{0};
@@ -83,6 +88,7 @@ void DrawableSource::SetLayer(CAMetalLayer* layer) {
     s.layer = layer;
     s.sync_applied = false;
     s.appkit_hidden = false;
+    s.appkit_fullscreen = false;
     // Window observers live on the main thread. When it is busy elsewhere (tests, a tool) the
     // block waits; until it runs the window counts as visible, as before.
     std::shared_ptr<State> keep = s_;
@@ -118,7 +124,22 @@ void ObserveWindow(const std::shared_ptr<DrawableSource::State>& sp, CAMetalLaye
                                      NSWindowDidDeminiaturizeNotification]) {
         [s.observers addObject:[nc addObserverForName:name object:w queue:nil usingBlock:update]];
     }
+    // Full screen: on from the moment the window starts going in until it is fully back out.
+    void (^fullscreen)(NSNotification*) = ^(NSNotification* n) {
+        std::shared_ptr<DrawableSource::State> st = weak.lock();
+        NSWindow* win = weak_w;
+        if (!st || !win) return;
+        if ([n.name isEqualToString:NSWindowWillEnterFullScreenNotification]) st->appkit_fullscreen = true;
+        else if ([n.name isEqualToString:NSWindowDidExitFullScreenNotification]) st->appkit_fullscreen = false;
+        else st->appkit_fullscreen = WindowFullscreen(win) || [n.name isEqualToString:NSWindowWillExitFullScreenNotification];
+    };
+    for (NSNotificationName name : @[NSWindowWillEnterFullScreenNotification, NSWindowDidEnterFullScreenNotification,
+                                     NSWindowWillExitFullScreenNotification, NSWindowDidExitFullScreenNotification,
+                                     NSWindowDidResizeNotification]) { // a failed entry has no notification of its own: the resize back reads the style bit
+        [s.observers addObject:[nc addObserverForName:name object:w queue:nil usingBlock:fullscreen]];
+    }
     s.appkit_hidden = !WindowShown(w);
+    s.appkit_fullscreen = WindowFullscreen(w);
 }
 
 } // namespace
@@ -153,6 +174,16 @@ bool DrawableSource::Visible() const {
         return !w || WindowShown(w);
     }
     return !s.appkit_hidden.load();
+}
+
+bool DrawableSource::Fullscreen() const {
+    const State& s = *s_;
+    if (!s.layer) return false;
+    if ([NSThread isMainThread]) {
+        NSWindow* w = ViewOf(s.layer).window;
+        return w && WindowFullscreen(w);
+    }
+    return s.appkit_fullscreen.load();
 }
 
 namespace {

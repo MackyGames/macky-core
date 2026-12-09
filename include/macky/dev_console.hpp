@@ -334,6 +334,8 @@ inline void PublishFrame(uint64_t draws_in_frame = kDrawsUnknown) {
 //   pipeline.cache.misses       pipelines compiled from scratch         DxgiSwapChain::Present
 //   pipeline.compile.inflight   guarded Metal compiles running now      DxgiSwapChain::Present
 //   cpu.exceptions              guest exceptions delivered + raised     x64_d3d12_bridge OnPresent
+//   present.fullscreen          1 = window in native macOS full screen  MetalBackend::PresentRenderTargetToLayer
+//   present.bars                1 = image kept its proportions, bars    MetalBackend::PresentRenderTargetToLayer
 // The x86 D3D9 bridge (X86D3D9 Present) publishes the same gpu.mem.* and pipeline.cache.* /
 // pipeline.compile.inflight names (values: see there) plus pipeline.msl.refusals (MSL translations
 // skipped because an earlier run remembered a refusal).

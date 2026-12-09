@@ -610,6 +610,12 @@ public:
     // target, as before. Takes effect on the next PresentRenderTargetToLayer.
     void SetPresentSourceRect(int32_t x, int32_t y, int32_t w, int32_t h);
     void ClearPresentSourceRect();
+    // Proportions of the shown area: -1 automatic (default: kept while the layer's window is in
+    // native macOS full screen, stretched over the whole drawable otherwise, as before), 0 always
+    // stretched, 1 always kept. Kept = the largest rectangle of the shown area's shape, centered,
+    // with black bars (macky/present_fit.hpp AspectFitRect); hosts map the mouse through the same
+    // rectangle (present::MapWindowPointToGame with keep_aspect).
+    void SetPresentKeepAspect(int keep);
     // IDirect3DDevice9::SetGammaRamp: D3DGAMMARAMP (red[256], green[256], blue[256] WORDs) the
     // direct presentation maps every channel through. nullptr = identity.
     void SetGammaRamp(const uint16_t* ramp);

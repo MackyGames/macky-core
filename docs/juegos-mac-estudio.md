@@ -112,6 +112,7 @@ Técnicamente sí; en la práctica no conviene. Detalle y riesgo legal en §7.4.
 - **Doble frecuencia de muestreo Bluetooth** para mandos y AirPods [doc: F9]: menos latencia en el mando y en el audio de `dsound_coreaudio` cuando el jugador usa audífonos Bluetooth.
 - **Costo:** una clave en `Info.plist`. No pide cuenta, firma de Developer ID ni entitlement [doc: F7 no menciona ninguno] [inferido que la firma ad hoc basta: no lo probé].
 - **Recomendación:** `LSSupportsGameMode = true` en todos los juegos, `LSMinimumSystemVersion = 26.0`, y verificarlo con el HUD en pantalla completa. Es lo primero que haría.
+- **Hecho (2026-12-09, rama `claude/modo-juego-7ffc61`):** `macky_game_info_plist(<app> CATEGORY ...)` escribe las tres claves del `Info.plist` (el juego ya no las repite) y `macky::EnableNativeFullscreen(window)` deja el botón verde y Ctrl+Cmd+F en pantalla completa nativa, con la imagen en su proporción y barras negras; sims2-mac es el primero que lo usa. Verificación en vivo: [`docs/modo-juego.md`](modo-juego.md).
 
 ## 4. Controles
 

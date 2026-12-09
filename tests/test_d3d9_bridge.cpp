@@ -2350,6 +2350,76 @@ void TestPresentSourceRect(macky::MetalBackend& gpu) {
     std::cout << "[test_d3d9_bridge] present_source_rect: the rectangle crops the strip, no rectangle (or the full one) leaves the output unchanged OK.\n";
 }
 
+// ---- present_keep_aspect: in native full screen (SetPresentKeepAspect 1 here; -1, the default, follows
+// the layer's window) the image keeps its proportions: centered, 1:1 when it fits, black bars on the
+// leftover sides. Without it (0, or -1 with no window in full screen) the output is the old stretch,
+// pixel for pixel, and a drawable of the same shape gives the same frame either way.
+void TestPresentKeepAspect(macky::MetalBackend& gpu) {
+    struct Size { double w, h; };
+    constexpr uint32_t kGreen = 0xFF00FF00u, kRed = 0xFFFF0000u, kBlack = 0xFF000000u;
+    auto present = [&](uint64_t rt, uint32_t dw, uint32_t dh) {
+        id layer = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(reinterpret_cast<id>(objc_getClass("CAMetalLayer")), sel_registerName("new"));
+        assert(layer);
+        reinterpret_cast<void (*)(id, SEL, Size)>(objc_msgSend)(layer, sel_registerName("setDrawableSize:"), Size{double(dw), double(dh)});
+        gpu.SetPresentLayer(layer);
+        assert(gpu.HasPresentLayer());
+        gpu.SetPresentReadback(true);
+        const bool presented = gpu.PresentRenderTargetToLayer(rt);
+        assert(presented);
+        std::vector<uint32_t> px(size_t(dw) * dh);
+        const bool ok = gpu.ReadLastPresented(px.data(), dw, dh);
+        assert(ok);
+        gpu.SetPresentReadback(false);
+        gpu.SetPresentLayer(nullptr);
+        reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(layer, sel_registerName("release"));
+        return px;
+    };
+    const uint64_t rt = gpu.CreateRenderTarget(64, 48);
+    gpu.ClearRenderTarget(rt, 1, kGreen, 1.0f, nullptr, 0);
+    const int32_t mark[4] = {0, 0, 4, 4}; // red top-left corner of the image
+    gpu.ClearRenderTarget(rt, 1, kRed, 1.0f, mark, 1);
+
+    // Default (-1) with a layer that has no window: never in full screen, the old stretch.
+    const std::vector<uint32_t> stretched = present(rt, 128, 48);
+    ExpectSample("auto, no window: stretched, no bar on the left", stretched[1 * 128 + 2], kRed, 0);
+    ExpectSample("auto, no window: stretched, no bar on the right", stretched[24 * 128 + 125], kGreen, 0);
+    gpu.SetPresentKeepAspect(0);
+    assert(present(rt, 128, 48) == stretched);
+    const std::vector<uint32_t> same_shape = present(rt, 64, 48);
+
+    // Kept: 64x48 on 128x48 = the image 1:1 at x 32..95, pillarbox bars of 32 px.
+    gpu.SetPresentKeepAspect(1);
+    std::vector<uint32_t> px = present(rt, 128, 48);
+    for (uint32_t y = 0; y < 48; ++y) {
+        for (uint32_t x = 0; x < 128; ++x) {
+            const bool bar = x < 32 || x >= 96;
+            const bool in_mark = x >= 32 && x < 36 && y < 4;
+            assert(px[y * 128 + x] == (bar ? kBlack : in_mark ? kRed : kGreen));
+        }
+    }
+    // Letterbox: 64x48 on 64x96 = the image at y 24..71.
+    px = present(rt, 64, 96);
+    ExpectSample("letterbox: top bar", px[10 * 64 + 32], kBlack, 0);
+    ExpectSample("letterbox: image corner", px[24 * 64 + 1], kRed, 0);
+    ExpectSample("letterbox: image", px[50 * 64 + 32], kGreen, 0);
+    ExpectSample("letterbox: bottom bar", px[80 * 64 + 32], kBlack, 0);
+    // Same shape: no bars, the very frame of the stretch.
+    assert(present(rt, 64, 48) == same_shape);
+    // With a source rectangle the shape is the rectangle's (54x38 on 128x38: image at x 37..90).
+    gpu.SetPresentSourceRect(0, 0, 54, 38);
+    px = present(rt, 128, 38);
+    ExpectSample("source rect kept: left bar", px[19 * 128 + 36], kBlack, 0);
+    ExpectSample("source rect kept: corner", px[1 * 128 + 37], kRed, 0);
+    ExpectSample("source rect kept: image", px[19 * 128 + 89], kGreen, 0);
+    ExpectSample("source rect kept: right bar", px[19 * 128 + 91], kBlack, 0);
+    gpu.ClearPresentSourceRect();
+    gpu.SetPresentKeepAspect(-1);
+    assert(present(rt, 128, 48) == stretched);
+
+    gpu.DestroyRenderTarget(rt);
+    std::cout << "[test_d3d9_bridge] present_keep_aspect: full screen keeps the proportions with black bars, a window keeps the old stretch OK.\n";
+}
+
 // ---- present_pacing: the drawable never comes from nextDrawable on the presenting thread
 // (DrawableSource). PresentationInterval reaches the layer: IMMEDIATE turns displaySyncEnabled
 // off, ONE turns it on, TWO presents with a minimum duration. A hidden window skips the frame
@@ -6332,6 +6402,7 @@ int main(int argc, char** argv) {
             TestPresentToLayer(gpu);
             TestPresentPacing(gpu);
             TestPresentSourceRect(gpu);
+            TestPresentKeepAspect(gpu);
             TestBackendLightingAndPoints(gpu);
             TestBackendTexgenAndTextureTransform(gpu);
             TestBackendProjectedTexcoords(gpu);

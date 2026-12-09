@@ -6,6 +6,7 @@
 #include "macky/d3d9_shader_translator.hpp"
 #include "macky/dev_console.hpp"
 #include "macky/pipeline_key.hpp"
+#include "macky/present_fit.hpp"
 #include "macky/shader_prep.hpp"
 #include "macky/win32_system.hpp"
 #include "drawable_source.hpp"
@@ -592,19 +593,28 @@ struct MetalBackend::Impl {
     bool present_readback = false;       // SetPresentReadback (tests)
     bool present_has_src = false;        // SetPresentSourceRect (x, y, w, h in target pixels)
     int32_t present_src[4] = {0, 0, 0, 0};
+    int present_keep_aspect = -1;        // SetPresentKeepAspect: -1 native full screen, 0 never, 1 always
+    int present_shown_state = -1;        // last present.fullscreen / present.bars published (bit 0 / bit 1)
+    uint32_t present_counter_tick = 0;
 
     // Viewport / scissor of the presentation pass. `plain` = whole target over the whole drawable
-    // (no source rectangle: the pass keeps the default viewport, exactly as before). Otherwise the
-    // viewport maps the whole target so that the source rectangle fills the drawable, and the
-    // scissor keeps it inside (the fragment's uv is the same interpolation as the shader's: pixel
-    // center over the viewport).
+    // (no source rectangle, no bars: the pass keeps the default viewport, exactly as before).
+    // Otherwise the viewport maps the whole target so that the source rectangle fills the
+    // destination (the drawable, or with `fit` the largest rectangle of the source's shape,
+    // present_fit.hpp), and the scissor keeps it inside (the fragment's uv is the same
+    // interpolation as the shader's: pixel center over the viewport). `bars`: the destination
+    // does not cover the drawable, the pass clears it to black first.
     struct PresentGeometry {
         bool plain = true;
         MTLViewport viewport{};
         MTLScissorRect scissor{};
         bool scaled = false;    // the shown area is resampled (linear) instead of 1:1 (nearest)
+        bool bars = false;
     };
-    PresentGeometry ComputePresentGeometry(uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh) const {
+    bool PresentKeepsAspect() const {
+        return present_keep_aspect > 0 || (present_keep_aspect < 0 && drawables.Fullscreen());
+    }
+    PresentGeometry ComputePresentGeometry(uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh, bool fit = false) const {
         PresentGeometry g;
         int64_t sx = 0, sy = 0, sw = tw, sh = th;
         if (present_has_src) {
@@ -613,10 +623,13 @@ struct MetalBackend::Impl {
             const int64_t y1 = std::clamp<int64_t>(int64_t(present_src[1]) + present_src[3], 0, th);
             if (x1 > x0 && y1 > y0) { sx = x0; sy = y0; sw = x1 - x0; sh = y1 - y0; }
         }
-        const int64_t ox = 0, oy = 0, ow = dw, oh = dh; // the rectangle fills the drawable
+        // The rectangle fills the drawable, or with `fit` keeps its shape inside it.
+        const present::PixelRect dst = fit ? present::AspectFitRect(sw, sh, dw, dh) : present::PixelRect{0, 0, dw, dh};
+        const int64_t ox = dst.x, oy = dst.y, ow = dst.w, oh = dst.h;
         g.scaled = ow != sw || oh != sh;
+        g.bars = ox != 0 || oy != 0 || ow != int64_t(dw) || oh != int64_t(dh);
         const bool full_src = sx == 0 && sy == 0 && sw == int64_t(tw) && sh == int64_t(th);
-        if (full_src) return g; // identical to the old path
+        if (full_src && !g.bars) return g; // identical to the old path
         // Viewport of the whole target so that [sx, sx + sw) x [sy, sy + sh) maps onto the destination.
         const double kx = double(ow) / double(sw), ky = double(oh) / double(sh);
         g.viewport = {double(ox) - double(sx) * kx, double(oy) - double(sy) * ky, double(tw) * kx, double(th) * ky, 0.0, 1.0};
@@ -5594,6 +5607,10 @@ void MetalBackend::ClearPresentSourceRect() {
     if (impl_) impl_->present_has_src = false;
 }
 
+void MetalBackend::SetPresentKeepAspect(int keep) {
+    if (impl_) impl_->present_keep_aspect = keep < 0 ? -1 : (keep ? 1 : 0);
+}
+
 bool MetalBackend::HasPresentLayer() const {
     return impl_ && impl_->present_layer && impl_->present_pipeline;
 }
@@ -5615,12 +5632,28 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         if (!drawable) return false;
         const GpuRenderTarget& rt = it->second;
         id<MTLTexture> dst = drawable.texture;
-        const Impl::PresentGeometry geo = m.ComputePresentGeometry(rt.width, rt.height, uint32_t(dst.width), uint32_t(dst.height));
+        const Impl::PresentGeometry geo =
+            m.ComputePresentGeometry(rt.width, rt.height, uint32_t(dst.width), uint32_t(dst.height), m.PresentKeepsAspect());
         const bool scaled_m4 = geo.scaled; // Retina / resized window / source rect
+        // Developer console: present.fullscreen (the window is in native full screen) and present.bars (the
+        // image kept its proportions with black bars), on change and about once a second.
+        if (devconsole::CountersEnabled()) {
+            const int state = (m.drawables.Fullscreen() ? 1 : 0) | (geo.bars ? 2 : 0);
+            if (state != m.present_shown_state || ++m.present_counter_tick >= 60) {
+                m.present_shown_state = state;
+                m.present_counter_tick = 0;
+                devconsole::PublishCounter("present.fullscreen", (state & 1) ? 1.0 : 0.0);
+                devconsole::PublishCounter("present.bars", (state & 2) ? 1.0 : 0.0);
+            }
+        }
+        // The triangle covers the whole drawable unless there are bars (native full screen), which are black.
+        const MTLLoadAction load = geo.bars ? MTLLoadActionClear : MTLLoadActionDontCare;
+        const MTLClearColor black = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
         MACKY_IF_M4(m) {
             MTL4RenderPassDescriptor* pass = [[MTL4RenderPassDescriptor alloc] init];
             pass.colorAttachments[0].texture = dst;
-            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the triangle covers it all
+            pass.colorAttachments[0].loadAction = load;
+            pass.colorAttachments[0].clearColor = black;
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             pass.renderTargetWidth = dst.width;
             pass.renderTargetHeight = dst.height;
@@ -5644,7 +5677,8 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         }
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = dst;
-        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the triangle covers it all
+        pass.colorAttachments[0].loadAction = load;
+        pass.colorAttachments[0].clearColor = black;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         // Same command queue as the draws: Metal orders it after everything recorded on the target.
         id<MTLCommandBuffer> cmd = m.OffscreenCommands();
