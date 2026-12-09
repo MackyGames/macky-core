@@ -15,6 +15,7 @@
 #include "macky/dsound.hpp"
 #include "macky/x86_lifted_runtime.hpp" // generated from X86StaticLifter::RuntimePrelude()
 
+#include <cctype>
 #include <algorithm>
 #include <chrono>
 #include <iterator>
@@ -695,6 +696,22 @@ X86HybridExecutor::TrampSlot* X86HybridExecutor::AdoptTrampoline(uint32_t va, ui
     auto h = import_handlers_.find(t->second);
     tramp_slots_[idx] = {&t->second, h != import_handlers_.end() ? &*h : nullptr, IsLeafImport(t->second)};
     return &tramp_slots_[idx];
+}
+
+X86HybridExecutor::ImportCoverage X86HybridExecutor::CheckImportCoverage() const {
+    ImportCoverage c;
+    if (!pe_) return c;
+    std::unordered_set<std::string> dlls;
+    for (const auto& imp : pe_->Imports()) {
+        ++c.total;
+        std::string dll = imp.dll_name;
+        for (auto& ch : dll) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        dlls.insert(dll);
+        if (import_handlers_.find(imp.function_name) == import_handlers_.end())
+            c.missing.push_back(imp.dll_name + "!" + imp.function_name);
+    }
+    c.dlls = dlls.size();
+    return c;
 }
 
 void X86HybridExecutor::ResolveTrampolineEntry(TrampSlot& t) {
@@ -2484,6 +2501,15 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
     if (!pe_) {
         res.error = "No PE loaded";
         return res;
+    }
+
+    { // one line up front: a missing shim shows here instead of deep in the log when it is first called
+        const ImportCoverage cov = CheckImportCoverage();
+        std::string list;
+        for (size_t i = 0; i < cov.missing.size() && i < 12; ++i) list += (i ? ", " : "") + cov.missing[i];
+        if (cov.missing.size() > 12) list += ", ...";
+        std::fprintf(stderr, "[imports] %zu imports from %zu DLLs, %zu without shim%s%s\n", cov.total, cov.dlls,
+                     cov.missing.size(), cov.missing.empty() ? "" : " (fail when called): ", list.c_str());
     }
 
     threads_.clear();

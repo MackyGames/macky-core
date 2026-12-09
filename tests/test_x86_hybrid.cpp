@@ -2795,7 +2795,24 @@ void TestOverlappedEventResultAndReadFileEx() {
     std::cout << "[test_x86_hybrid] OVERLAPPED hEvent, GetOverlappedResult and ReadFileEx APC OK.\n";
 }
 
+void TestImportCoverage() {
+    // Two imports, one handler: the other is reported up front as missing (it would fail when called).
+    const std::vector<uint8_t> code = {0x31, 0xC0, 0xC3}; // xor eax, eax; ret
+    auto bytes = BuildImportPe32(code, {"GetTickCount", "FooBarSinShim"});
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(bytes));
+    macky::X86HybridExecutor exec;
+    assert(exec.LoadPe(pe));
+    exec.RegisterImportHandler("GetTickCount", [](macky::HybridCpuState&, macky::X86HybridExecutor&) { return true; });
+    const auto cov = exec.CheckImportCoverage();
+    assert(cov.total == 2 && cov.dlls == 1);
+    assert(cov.missing.size() == 1 && cov.missing[0] == "KERNEL32.dll!FooBarSinShim");
+    assert(exec.RunFromEntry().halted_cleanly); // never called: the run is unaffected
+    std::cout << "[test_x86_hybrid] import coverage line OK.\n";
+}
+
 int main() {
+    TestImportCoverage();
     TestD3d9CursorToHost();
     TestCursorFamily();
     TestBitStringAndMovImm16();

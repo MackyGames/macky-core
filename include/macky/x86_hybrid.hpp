@@ -104,6 +104,13 @@ public:
     const std::string& GuestModulePath() const { return guest_module_path_; }
     void RegisterImportHandler(const std::string& function_name, ImportHandler handler);
     uint32_t RegisterSyntheticTrampoline(const std::string& name, ImportHandler handler);
+    // Imports of the loaded exe without a handler: they fail ("Unsupported wrapped import") only when
+    // called. RunFromEntry logs one "[imports]" line with this at start, so a log shows the gap up front.
+    struct ImportCoverage {
+        size_t total = 0, dlls = 0;
+        std::vector<std::string> missing; // "DLL!function", in import order
+    };
+    ImportCoverage CheckImportCoverage() const;
 
     // max_steps == 0 (or UINT64_MAX): unlimited, the run ends only on a clean halt, RequestStop()
     // or an error. Any other value is an exact step budget ("Exceeded max hybrid execution steps").
