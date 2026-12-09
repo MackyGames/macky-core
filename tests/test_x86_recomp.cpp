@@ -2617,6 +2617,49 @@ void TestStaticDiscovery() {
     std::cout << "[test_x86_recomp] static discovery (entry, call, data, immediate, prologue, switch bound, coverage join) OK\n";
 }
 
+/** A lifted function entered below X86State::host_stack_guard hands its call to the interpreter. */
+void TestHostStackGuard(const fs::path& dir) {
+    Asm a;
+    a.Put({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3}); // mov eax, 1; ret
+    macky::PeImage pe;
+    assert(pe.LoadFromBytes(BuildPe32(a.b)));
+    macky::X86StaticLifter lifter;
+    const macky::LiftResult lifted = lifter.LiftAtVa(pe, 0x00401000u, "guarded");
+    assert(lifted.success);
+    assert(lifted.cpp_source.find("< s.host_stack_guard") != std::string::npos);
+    const std::string harness = R"(
+#include <cassert>
+#include <cstdint>
+#include <vector>
+static int g_interp_calls = 0;
+static void FakeInterp(macky_lifted::X86State& s, uint32_t eip, uint32_t frame_esp) {
+    ++g_interp_calls;
+    assert(eip == 0x00401000u);
+    s.eax = 7u;
+    s.esp = frame_esp;
+    s.eip = s.pop32();
+}
+int main() {
+    std::vector<uint8_t> mem(0x00200000u, 0);
+    macky_lifted::X86State s;
+    s.guest_mem = mem.data();
+    s.esp = 0x00100000u;
+    s.interp = &FakeInterp;
+    s.push32(0xBEEFu);
+    s.host_stack_guard = UINTPTR_MAX; // any host frame is below it
+    assert(guarded_call(&s, 0x00401000u));
+    assert(g_interp_calls == 1 && s.eax == 7u && s.eip == 0xBEEFu && s.esp == 0x00100000u);
+    s.push32(0xBEEFu);
+    s.host_stack_guard = 0;
+    assert(guarded_call(&s, 0x00401000u));
+    assert(g_interp_calls == 1 && s.eax == 1u && s.eip == 0xBEEFu);
+    return 0;
+}
+)";
+    assert(CompileAndRun(dir, "lifted_stack_guard", lifted.cpp_source, harness));
+    std::cout << "[test_x86_recomp] host stack guard hands deep lifted calls to the interpreter OK\n";
+}
+
 int main() {
     auto pe_bytes = BuildSyntheticPe32();
     macky::PeImage pe;
@@ -2720,6 +2763,7 @@ int main() {
     TestChunkedModule(temp_dir);
     TestSwitchTablesAndOrphanVtableRoots();
     TestStaticDiscovery();
+    TestHostStackGuard(temp_dir);
     TestReturnAddressIsNotARoot(temp_dir);
     TestDifferentialPushTransfers(temp_dir);
     TestVerifiedRanges(temp_dir);

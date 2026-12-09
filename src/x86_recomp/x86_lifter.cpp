@@ -519,6 +519,11 @@ struct X86State {
     void* host = nullptr;
     uint64_t preempt_at = ~uint64_t{0}; // icount at which a loop back-edge calls preempt (never by default)
     PreemptHook preempt = &NoPreempt;
+    // Lowest host stack address a lifted function may start at (0: no limit). Every guest CALL
+    // between lifted functions is a host call: deep guest recursion (Sims2EP9 0xdb946b, all of
+    // .text native with macky_recomp --static) would overflow the host stack. Below the guard the
+    // call runs in the interpreter, which nests no host frame per guest call.
+    uintptr_t host_stack_guard = 0;
 
     // ---- guest memory ----
     template <class T> T read(uint32_t a) const { T v; std::memcpy(&v, guest_mem + a, sizeof(T)); return v; }
@@ -2813,7 +2818,9 @@ public:
         std::ostringstream out;
         const std::string verify = VerifyTables(fn, code, out);
         out << "void " << SubName(fn.entry_va) << "(macky_lifted::X86State& s) {\n"
-            << "    MACKY_LX_ENTER;\n"; // GPRs + guest base in locals, frame_esp = esp (LocalPrelude())
+            << "    MACKY_LX_ENTER;\n" // GPRs + guest base in locals, frame_esp = esp (LocalPrelude())
+            << "    if (__builtin_expect(reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) < s.host_stack_guard, 0)) { MACKY_LX_SAVE; s.interp(s, "
+            << H(fn.entry_va) << ", frame_esp); return; }\n";
         if (!verify.empty()) {
             // Code from LiftOptions::verify_ranges: this call runs in the interpreter unless guest
             // memory still holds the bytes it was lifted from.
@@ -3144,15 +3151,32 @@ LiftedModuleSources LiftModuleChunks(const PeImage& pe, const std::vector<uint32
     flush();
 
     std::ostringstream disp;
+    // lifted_dispatch: a sorted table and a binary search, not a switch. clang -O2 took 17 min on the
+    // 124k-case switch of a whole Sims2EP9 .text (macky_recomp --static); the table compiles in seconds.
     disp << "#include \"module_common.hpp\"\n\n"
-         << "namespace macky_module {\n\n"
-         << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va) {\n"
-         << "    switch (va) {\n";
-    for (const auto& [va, fn] : cfg.functions) disp << "        case " << H(va) << ": " << SubName(va) << "(s); return true;\n";
-    disp << "        default: (void)s; return false;\n"
-         << "    }\n"
-         << "}\n\n"
-         << "const uint32_t kEntries[] = {\n";
+         << "namespace macky_module {\n\n";
+    if (cfg.functions.empty()) {
+        disp << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va) { (void)s; (void)va; return false; }\n\n";
+    } else {
+        disp << "using LiftedFn = void (*)(macky_lifted::X86State&);\n"
+             << "const uint32_t kFnVas[] = {\n";
+        for (const auto& [va, fn] : cfg.functions) disp << "    " << H(va) << ",\n";
+        disp << "};\n"
+             << "const LiftedFn kFns[] = {\n";
+        for (const auto& [va, fn] : cfg.functions) disp << "    &" << SubName(va) << ",\n";
+        disp << "};\n\n"
+             << "bool lifted_dispatch(macky_lifted::X86State& s, uint32_t va) {\n"
+             << "    size_t lo = 0, hi = sizeof(kFnVas) / sizeof(kFnVas[0]);\n"
+             << "    while (lo < hi) {\n"
+             << "        const size_t mid = lo + (hi - lo) / 2;\n"
+             << "        if (kFnVas[mid] < va) lo = mid + 1; else hi = mid;\n"
+             << "    }\n"
+             << "    if (lo == sizeof(kFnVas) / sizeof(kFnVas[0]) || kFnVas[lo] != va) return false;\n"
+             << "    kFns[lo](s);\n"
+             << "    return true;\n"
+             << "}\n\n";
+    }
+    disp << "const uint32_t kEntries[] = {\n";
     for (uint32_t va : mod.entries) disp << "    " << H(va) << ",\n";
     disp << "    0u, // keeps the array non-empty\n"
          << "};\n\n"

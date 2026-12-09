@@ -37,8 +37,12 @@
 #include "macky/x86_lifter.hpp"
 #include "macky/x86_static_discovery.hpp"
 
+#include <spawn.h>
+#include <sys/wait.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -89,6 +93,21 @@ bool WriteIfChanged(const fs::path& p, const std::string& content, bool& changed
     return static_cast<bool>(f);
 }
 
+extern "C" char** environ;
+
+// `sh -c cmd`, waited for. Not std::system: Apple's libc serializes it behind a global mutex, so
+// the --jobs workers compiled one chunk at a time (Sims2EP9 --static: 28 min at 99 % CPU).
+int RunShell(const std::string& cmd) {
+    const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
+    pid_t pid = 0;
+    if (posix_spawn(&pid, "/bin/sh", nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) return -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 double Seconds(std::chrono::steady_clock::time_point since) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
 }
@@ -137,7 +156,9 @@ int main(int argc, char** argv) {
     }
     if (coverage_dir.empty()) static_mode = true;
     if (coverage_dir.empty() && !extra_sections.empty()) {
-        std::cerr << "[macky_recomp] --lift-section needs --coverage (its roots are the functions the game entered there)\n";
+        std::cerr << "[macky_recomp] --lift-section needs --coverage: its roots are the functions the game entered there "
+                     "(SecuROM keeps the pointers to them inside .securom, among its own code and VM: a static pass over it "
+                     "found 197 of the 1749 in Sims2EP9 and decoded junk)\n";
         return 1;
     }
     if (work_dir.empty()) work_dir = out + ".work";
@@ -409,7 +430,7 @@ int main(int argc, char** argv) {
                 const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
                 const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
                                         Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
-                if (std::system(cmd.c_str()) != 0) {
+                if (RunShell(cmd) != 0) {
                     failed = true;
                     std::string text;
                     ReadFile(log, text);
@@ -440,7 +461,7 @@ int main(int argc, char** argv) {
     const std::string tmp_out = out + ".tmp";
     std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
     for (const auto& u : units) link += " " + Quote(u.obj.string());
-    if (std::system(link.c_str()) != 0) {
+    if (RunShell(link) != 0) {
         std::cerr << "[macky_recomp] link failed\n";
         return 1;
     }
