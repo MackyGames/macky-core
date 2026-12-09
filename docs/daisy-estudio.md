@@ -22,7 +22,7 @@ daisy (nullmoth/daisy) convierte programas de Windows (32 y 64 bit), de Linux, d
 | Orden de memoria | Política TSO con `ldapr`/`stlr` y pruebas litmus (`D/docs/ARM64.md` §2) | No aplica hoy: los hilos del invitado son fibras en un solo hilo del host | Anotar para cuando haya hilos reales. |
 | SIMD y cpuid | SSE hasta 4.2, AVX/AVX2/FMA/BMI; cpuid anuncia solo lo que la imagen usa | SSE/SSE2/MMX; sin AVX | Sin urgencia para los juegos de 32 bit actuales. |
 | Pruebas | Certificador: 2.063 formas de instrucción × 16 estados, comparadas contra Rosetta en registros, flags, xmm, 512 B de memoria, pila x87 y dirección de los saltos, con fallas forzadas que debe detectar (`D/tests/arm64/certify.py`) | `tools/x86_difftest*.cpp`: lista manual, una instrucción por caso, solo el intérprete | **Lo más valioso.** Generar formas × estados y correr también el código del lifter, no solo el intérprete. |
-| Packers y DRM | Detección por bytes antes de convertir: nombres de sección, bytes del punto de entrada, entropía; UPX se desempaca y el resto se detiene con nombre (`D/pe2mac/packers.py:91`) | Reactiva: `--image-snapshot`, `--lift-section` | **Adoptar:** un aviso claro antes de recompilar el stub de un packer. |
+| Packers, DRM y anti-cheat | Detección por bytes antes de convertir: nombres de sección, bytes del punto de entrada, entropía; UPX se desempaca y el resto se detiene con nombre (`D/pe2mac/packers.py:91`) | Reactiva: `--image-snapshot`, `--lift-section` | **Nuestra meta es otra:** que el juego corra con su protección, no rechazarlo (candidato: `planetzoo2-mac`). De daisy solo tomamos la identificación por bytes, para saber qué protección trae un `.exe` y elegir cómo tratarla. |
 | Generadores de código (JIT) | Tabla: LuaJIT, CEF, V8, Mono… y qué recibe cada uno; se niega memoria ejecutable y el programa usa su propio respaldo (`D/tools/codegen.py:185`) | Sin equivalente | Útil si un juego trae LuaJIT o un navegador incrustado. |
 | Recompilar solo lo que cambió | Por módulo completo (`D/tools/build.py:38-51`) | Por bloques de 250 funciones con `.meta` y ABI (`macky_recomp`, `prepare.cpp`) | El nuestro ya es más fino; nada que tomar. |
 
@@ -57,7 +57,7 @@ Qué tomamos para MackyStore:
 - **El diseño de dos partes.** La `.app` es el ejecutable más el kit, y los datos del juego viven en Application Support. Encaja con `prepare.hpp`, que ya recompila al arrancar con `macky_recomp` dentro del bundle.
 - **Lo que nos falta:** un paso de instalación que escriba el `Info.plist` (nombre e icono del `.exe`), los entitlements, la firma ad hoc y la cuarentena, y que conserve las partidas al reinstalar.
 - **El sandbox no se activa por defecto** hasta probarlo con el puente de Steam y la caché compartida.
-- **La revisión de entrada sí vale tal cual:** packers, DRM, anti-cheat y malware detectados antes de instalar.
+- **De la revisión de entrada tomamos** la búsqueda de malware y la identificación de la protección. A diferencia de daisy, encontrar una protección no detiene la instalación: dice qué camino usar.
 
 ## 4. Apps viejas de Mac de 32 bit (ruta m32)
 
@@ -76,8 +76,8 @@ Qué tomamos para MackyStore:
 1. **Certificador de instrucciones contra Rosetta** que corra también el código del lifter (L). Es lo que más ahorra tokens a la larga: los errores de CPU se encuentran en `ctest` y no jugando.
 2. **Descubrimiento estático como semilla de la cobertura** (M). Más código nativo desde el primer arranque.
 3. **Paso de instalación de MackyStore:** `Info.plist`, icono, entitlements, firma, cuarentena y conservar las partidas (M).
-4. **Detector de packers, DRM y anti-cheat antes de recompilar** (S).
+4. **Identificar la protección de cada `.exe`** (packer, DRM, anti-cheat) para elegir cómo hacerla correr (S). La meta es soportarlas; el primer candidato es `planetzoo2-mac`.
 5. **Constantes de driver en D3D9:** verificar qué estados nos crean variantes de shader y moverlas a un buffer (S–M).
 6. Medir los flags perezosos (M) y las tablas de Steam generadas desde Proton (S).
 
-Para después: OpenGL, XAudio2, OpenAL, fusión GS/teselación en D3D11 y la ruta m32. Cada uno se toma cuando un juego lo pida.
+Para después: OpenGL, XAudio2, OpenAL y fusión GS/teselación en D3D11. Cada uno se toma cuando un juego lo pida. La ruta m32 queda en el tablero para revisarla de nuevo en daisy: hoy no cubre OpenGL, OpenAL ni QuickTime, pero eventualmente pueden agregarlo.
