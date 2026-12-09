@@ -11,8 +11,10 @@ cambios de esta rama, y el módulo nativo de Sims 2 (`sims2_native.dylib`) se ge
 `macky_recomp`. Lo que falta es la app anfitriona (la "shell"), SDL2 para iOS, la entrada táctil y el
 flujo para llevar los datos y el módulo al iPad.
 
-**Por dónde empezar:** la fase 1 de abajo, en un iPad real con chip M conectado al Mac, con una cuenta
-de desarrollador pagada (ver "Distribución"). El simulador de iOS no sirve para esto: no trae Metal 4.
+**Por dónde empezar:** la fase 1 de abajo, en un iPad real con chip M conectado al Mac. **Basta un Apple
+ID gratuito**: NX2Apple firma e instala sus apps de iPhone y iPad con Xcode y un *Personal Team*, y esa
+ruta conserva el entitlement de memoria (§5, "Firma e instalación"). El simulador de iOS no sirve para
+esto: no trae Metal 4.
 
 **Esfuerzo total estimado:** 3 a 5 semanas de trabajo efectivo hasta "se juega en el iPad", en 4 fases.
 
@@ -70,16 +72,20 @@ arriba (alertas, portapapeles, ciclo de vida), que ya está en la rama.
   texturas del juego: **del orden de 1,5 a 2,5 GB**. Falta medir `phys_footprint` con
   `footprint <PID>` en la próxima corrida de Mac (`docs/medicion.md`), sin abrir el juego solo para eso.
 - **Límite del iPad:** depende del modelo y no hay tabla pública; Apple recomienda leer
-  `os_proc_available_memory()` en tiempo de ejecución. En un M1 de 8 GB las apps pueden pedir hasta
-  unos 6 GB con **`com.apple.developer.kernel.increased-memory-limit`** (MacRumors, iPadOS 15). Con eso
-  sobra margen.
+  `os_proc_available_memory()` en tiempo de ejecución. NX2Apple lo midió en un iPhone de 12 GB
+  (`NX2Apple/ENTITLEMENTS.md`): **unos 3,3 GB sin el entitlement y 6-8 GB con
+  `com.apple.developer.kernel.increased-memory-limit`**. En un M1 de 8 GB las apps pueden pedir hasta
+  unos 6 GB (MacRumors, iPadOS 15). Sims 2, con 1,5-2,5 GB estimados, **cabe incluso sin el
+  entitlement**, aunque con poco margen en lotes grandes: se pide igual.
 - **Ajuste propio de iOS:** el juego cree tener 2047 MB de memoria de video (`win32_shims`) y llena su
   caché de texturas según eso. En el iPad conviene reportar 1024 MB (los textos de `Graphics Rules.sgr`
   ya tienen esa rama) para que el *footprint* no crezca sin límite. `GlobalMemoryStatus` puede seguir
   en 4095 MB porque es memoria del invitado, no de la GPU.
-- **Pendiente de verificar:** si una cuenta gratuita ("Personal Team") puede firmar esos dos
-  entitlements. Apple no lo publica de forma fiable; su soporte técnico dice que la manera de saberlo
-  es probarlo en Xcode. Lo asumo como requisito de cuenta pagada hasta probarlo.
+- **Cuenta gratuita y entitlements:** NX2Apple confirma que **Xcode con un Personal Team conserva
+  `increased-memory-limit`**, igual que AltStore Classic 2.2+ e Impactor; Sideloadly no, y SideStore solo
+  tras habilitarlo en el App ID con GetMoreRam. Falta probar `extended-virtual-addressing` con
+  Personal Team, que NX2Apple no pide (el Switch no necesita 4 GB contiguos): es la primera prueba de la
+  fase 1.
 
 ## 3. Código nativo: AOT sí, JIT no
 
@@ -100,8 +106,8 @@ arriba (alertas, portapapeles, ciclo de vida), que ya está en la rama.
 - **Consecuencias para el producto:**
   1. **El iPad no puede preparar el juego:** no hay compilador ni subprocesos. "Preparando el juego"
      pasa al **Mac del usuario**: `macky_recomp` con su propio exe, empaquetar, firmar e instalar en el
-     iPad (`xcrun devicectl device install app`). Es el mismo modelo de NX2Apple: una shell y un
-     framework por juego hecho en el Mac.
+     iPad. Es el mismo modelo de NX2Apple: una shell y un framework por juego hecho en el Mac; el
+     framework se puede actualizar sin reinstalar la shell (§5, "Firma e instalación").
   2. **Sin módulo no se puede jugar:** el intérprete solo hace unos 80 M pasos/s contra 854 M con el
      módulo (0,8 % interpretado), según `sims2-mac/KANBAN.md`. Es 10 veces más lento.
   3. **El módulo es código derivado del juego:** igual que en Mac, se construye en la máquina del
@@ -159,24 +165,34 @@ un "modo lupa" al mantener presionado, no reescalar la UI del juego. Además, lo
 (deslizar desde los bordes) le ganan al juego: hay que dejar un margen o usar
 `preferredScreenEdgesDeferringSystemGestures`.
 
-**Distribución (sideload, no App Store).**
-- **Xcode con cuenta gratuita:** la app vence a los 7 días y es muy probable que no firme los
-  entitlements de memoria. Sirve solo para la primera prueba.
-- **Cuenta pagada (US$99/año):** perfiles de un año, entitlements de memoria e instalación directa
-  desde el Mac (`devicectl`) o *ad hoc* para unos pocos iPads registrados. **Es lo que recomiendo.**
-- **TestFlight:** sirve para repartir la shell, pero el módulo de cada usuario no puede ir en la build
-  (§3). Como de todas formas hace falta el Mac para el módulo, TestFlight no ahorra nada al principio.
-- **AltStore y similares:** funcionan (NX2Apple lo probó), pero quedan para cuando haya usuarios sin Xcode.
+**Firma e instalación: cómo lo hace NX2Apple** (`~/GitHub/personal-projects/NX2Apple`, commit `c8de838d`).
+Firma de código: la marca criptográfica que iOS exige para ejecutar cualquier binario. Ellos ofrecen
+tres rutas, y las tres sirven para nosotros:
+
+| Ruta | Cómo funciona en NX2Apple | Qué pide | Para MackyGames |
+|---|---|---|---|
+| **A. Instalar desde el Mac** (la principal, "Install on device") | `xcodebuild -allowProvisioningUpdates DEVELOPMENT_TEAM=<team> PRODUCT_BUNDLE_IDENTIFIER=<id>` firma la shell con el certificado *Apple Development* del usuario; `xcrun devicectl device install app` la instala y `devicectl device copy to` copia los datos al contenedor, en partes si son muy grandes (`frontend/Sources/NXCore/ShellInstall.swift`, `ShellDataParts.swift`). Un Apple ID sin certificado también sirve: Xcode lo crea en la primera instalación (`Devices.swift`, #87) | Mac, cable o red con el iPad emparejado y Apple ID gratis en Xcode. Con cuenta gratuita el perfil dura **7 días**: se renueva reinstalando desde el Mac; el launcher aparta los `.mobileprovision` viejos para que Xcode pida uno nuevo (`AppSignature.swift`) | **La que recomiendo.** Es el mismo Mac donde se arma el módulo; además los 10 GB de la UC pueden copiarse desde el Mac en vez de por Archivos |
+| **B. Actualizar el módulo sin reinstalar** ("hot framework") | Si la shell ya está instalada con el mismo equipo y su perfil tiene más de 24 h, el Mac firma solo el framework nuevo con `codesign` y lo copia a `Documents/Frameworks/.staging-<id>/` con un marcador `.ready`; la shell lo adopta y lo carga con `dlopen` (`ShellHotInstall.swift`). Si falta algo, vuelve a la ruta A | Lo mismo que A | Encaja con `sims2_native.dylib`: una cobertura nueva genera solo el framework, sin reinstalar la app ni tocar los datos |
+| **C. IPA sin firmar + sideloader** ("Export as IPA") | `build_ipa.sh` produce una IPA con **firma ad hoc de relleno** (`codesign --force --sign - --entitlements …`) solo para que el sideloader vea el entitlement y lo copie a su propia firma; AltStore, SideStore o Impactor la re-firman con el Apple ID del usuario (`ENTITLEMENTS.md`). Para frameworks sueltos, la shell trae un **firmador Mach-O propio en Swift** que firma en el mismo iPhone con un `.p12` + `.mobileprovision` que el usuario importa en Ajustes (`frontend-ios/Sources/ShellHost/MachOLocalSigner.swift`, 1.036 líneas, CodeDirectory + CMS) | Sideloader en el teléfono; para la firma en el dispositivo, el certificado del usuario exportado como `.p12` | Para amigos sin Xcode. Copiaríamos la firma de relleno, que es barata; el firmador en el dispositivo solo hace falta si el módulo llega al iPad sin pasar por un Mac con Xcode |
+
+Límites del Apple ID gratuito que hay que decirle al usuario: perfiles de 7 días, como máximo 3 apps
+instaladas con ese ID al mismo tiempo, y Apple limita cuántos App ID nuevos se crean por semana. Con una
+shell para todos los juegos (el modelo de NX2Apple) solo se usa una de esas 3.
+
+**Distribución.** Nada de App Store ni TestFlight al principio: la shell sin el módulo no sirve de nada,
+y el módulo no se puede repartir (§3). El usuario instala con la ruta A desde su Mac; la C queda para
+cuando haya amigos sin Xcode. Una cuenta pagada (US$99/año) solo quita la renovación semanal; **no es
+requisito**.
 
 ## 6. Fases y esfuerzo
 
 | Fase | Qué incluye | Esfuerzo | Sale cuando |
 |---|---|---|---|
 | 0. Spike (esta rama) | Núcleo compila y enlaza para iPad; módulo AOT generado para iOS; informe | Hecha | — |
-| 1. Shell mínima en el iPad | SDL2 como xcframework de iOS; target `TheSims2-iOS` en sims2-mac con entitlements, `Info.plist` y firma; `test_x86_hybrid` y `test_d3d9_to_gpu` como app de prueba en el iPad; medir `os_proc_available_memory()` y si `mmap` de 4 GB pasa con y sin entitlement | 3-5 días | Las pruebas del intérprete y de Metal 4 pasan en el iPad |
-| 2. Primer arranque del juego | `macky_recomp --target ios` (framework + firma); flujo en el Mac "Preparar para iPad" que instala app + módulo; importar los datos desde Archivos; raíz del VFS y del registro en el contenedor; VRAM reportada en 1024 MB | 5-8 días | El barrio dibuja en el iPad, como hoy en el Mac |
+| 1. Shell mínima en el iPad | SDL2 como xcframework de iOS; target `TheSims2-iOS` en sims2-mac con entitlements, `Info.plist` y firma automática de Xcode (Personal Team, ruta A); `test_x86_hybrid` y `test_d3d9_to_gpu` como app de prueba en el iPad; medir `os_proc_available_memory()` y si `mmap` de 4 GB pasa con y sin `extended-virtual-addressing` | 3-5 días | Las pruebas del intérprete y de Metal 4 pasan en el iPad |
+| 2. Primer arranque del juego | `macky_recomp --target ios` (framework + firma); flujo en el Mac "Preparar para iPad" que instala app + módulo (rutas A y B) y copia los datos con `devicectl`, o los importa desde Archivos; raíz del VFS y del registro en el contenedor; VRAM reportada en 1024 MB | 5-8 días | El barrio dibuja en el iPad, como hoy en el Mac |
 | 3. Jugable | Gestos táctiles de la tabla; trackpad y teclado; ciclo de vida (pausar GPU y audio en segundo plano y guardar estado); *footprint* y temperatura en una partida de 30 min | 5-10 días | Una partida completa sin cierres, a 30-60 FPS |
-| 4. Pulido y reparto | Consola de desarrollo, selector de idioma y exportación de datos con UIKit; tamaño de la UI; documento para amigos (sideload con la cuenta de Esteban) | 3-5 días | Un amigo lo instala con instrucciones escritas |
+| 4. Pulido y reparto | Consola de desarrollo, selector de idioma y exportación de datos con UIKit; tamaño de la UI; IPA con firma de relleno (ruta C) e instrucciones para amigos con su propio Apple ID | 3-5 días | Un amigo lo instala con instrucciones escritas |
 
 **Total: 16-28 días de trabajo, o sea 3 a 5 semanas.** El mayor riesgo está en la fase 1 (memoria y
 espacio de direcciones) y se sabe en el primer día con un iPad real: por eso va primero.
@@ -185,7 +201,8 @@ espacio de direcciones) y se sabe en el primer día con un iPad real: por eso va
 
 1. **Espacio de direcciones:** si iOS no deja reservar 4 GB contiguos ni con el entitlement, hay que
    reservar menos (por ejemplo 3 GB) y probar si Sims 2 lo nota en lotes grandes.
-2. **Cuenta gratuita y entitlements:** sin verificar; se resuelve probándolo en Xcode.
+2. **`extended-virtual-addressing` con Personal Team:** NX2Apple solo probó `increased-memory-limit`;
+   el otro se verifica el primer día de la fase 1.
 3. **Calor:** el Mac tiene ventilador y el iPad no. Sims 2 a 60 FPS sostenidos puede bajar de frecuencia
    en 10-15 minutos; un tope de 30 FPS en batería es la salida barata.
 4. **UI pequeña para el dedo:** ver §5.
@@ -220,4 +237,6 @@ Las ramas de Mac quedaron idénticas: cada cambio está bajo `#if TARGET_OS_OSX`
 - Apple, [com.apple.developer.kernel.increased-memory-limit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
 - Apple Developer Forums, [Which memory entitlements can an independent iOS developer use?](https://developer.apple.com/forums/thread/858620)
 - MacRumors, [iPadOS 15 Allows Apps to Use Up to 12GB of RAM](https://www.macrumors.com/2021/09/17/ipados-15-up-to-12gb-ram-high-end-ipad-pro/)
-- NX2Apple, `notes/probe-dlopen.md` (sonda de `dlopen` en un iPhone con sideload)
+- NX2Apple, `notes/probe-dlopen.md` (sonda de `dlopen` en un iPhone con sideload), `ENTITLEMENTS.md`
+  (presupuesto de memoria medido y qué sideloaders conservan el entitlement), `README.md` ("The iPhone
+  and iPad app") y `frontend/Sources/NXCore/{ShellInstall,ShellHotInstall,AppSignature,Devices}.swift`
