@@ -142,6 +142,8 @@ add_library(macky_core STATIC
     src/steam_bridge/steamclient_x86.cpp
     src/win32_shims/win32_cred.cpp
     src/dev_console/dev_console.cpp
+    src/guion/guion.cpp
+    src/guion/guion_sdl.cpp
     src/dev_console/probe_x64.cpp
     src/dev_console/dev_console_panel.mm
     src/locale/locale.cpp
@@ -914,6 +916,12 @@ if(MACKY_BUILD_TESTS)
     target_compile_definitions(test_dev_console PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
     add_test(NAME dev_console COMMAND test_dev_console)
+
+    # In-game test scripts (include/macky/guion.hpp): synthetic scripts with fake clocks and hooks.
+    add_executable(test_guion tests/test_guion.cpp)
+    target_link_libraries(test_guion PRIVATE macky_core)
+    target_compile_options(test_guion PRIVATE -UNDEBUG)
+    add_test(NAME guion COMMAND test_guion)
 
     # Localization of MackyGames' own interface (include/macky/locale.hpp). The tables in locale/ are copied into
     # each game's bundle by macky_bundle_locale() below.

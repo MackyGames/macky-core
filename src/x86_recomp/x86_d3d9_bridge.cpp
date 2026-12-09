@@ -469,6 +469,7 @@ struct Bridge {
     bool capturing = false;
     bool dump_capturing = false;
     bool live_capturing = false;
+    bool once_capturing = false; // a one-shot capture (RequestFrameCapture) is pending for this frame
     std::chrono::steady_clock::time_point last_live_present{};
     // Virtual vsync (PresentFrame): the virtual-clock time of the next 60 Hz refresh. A Present
     // that comes earlier sleeps its thread until then, so a loading-screen render loop does not
@@ -2078,20 +2079,23 @@ uint32_t PresentFrame(Bridge& b) {
             b.exec->NotifyPresentFrame(t.width, t.height, t.color.data());
             b.last_live_present = now;
         }
+        // One-shot capture (macky/guion.hpp): only a frame that drew something; otherwise it waits for the next.
+        if (b.once_capturing && b.dev.draws > 0) b.exec->DeliverFrameCapture(t.width, t.height, t.color.data());
     }
     b.dump_capturing = b.dump_every && ((b.dev.frames + 1) % b.dump_every == 0);
     const bool want_live = b.exec->HasPresentFrameCallback() &&
                            (b.last_live_present.time_since_epoch().count() == 0 ||
                             std::chrono::duration_cast<std::chrono::milliseconds>(now - b.last_live_present).count() >= 33);
     b.live_capturing = want_live;
-    b.capturing = b.dump_capturing || b.live_capturing;
+    b.once_capturing = b.exec->FrameCapturePending();
+    b.capturing = b.dump_capturing || b.live_capturing || b.once_capturing;
     // Next frame: a reference dump frame is drawn entirely on the CPU (unless MACKY_DUMP_GPU).
     b.frame_cpu = b.gpu && b.dump_capturing && !b.dump_gpu;
     // Direct presentation hand-off: with the hold on, nothing reaches the layer before the first
     // frame that drew something, so the host's loading screen is never replaced by an empty one.
     const bool drew = b.dev.draws > 0;
     if (drew || !b.exec->PresentHoldUntilDrawn() || b.exec->PresentCountersNow().drawn_presents > 0) PresentToLayer(b);
-    if (const Res* bbr = b.Find(b.dev.backbuffer)) b.exec->NotePresent(bbr->width, bbr->height, drew);
+    if (const Res* bbr = b.Find(b.dev.backbuffer)) b.exec->NotePresent(bbr->width, bbr->height, drew, b.dev.draws);
     b.cpu_frame_targets.clear();
     if (b.gpu) b.gpu->Flush();
     if (!b.bb_extra.empty()) RotateChainContents(b, ImplicitChainBuffers(b)); // BackBufferCount > 1

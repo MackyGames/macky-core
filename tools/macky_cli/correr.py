@@ -146,6 +146,22 @@ def cola(ruta, n):
         return []
 
 
+def pasos_guion(ruta):
+    """Líneas MACKY_GUION del log (macky/guion.hpp, docs/guion.md): inicio, ok/fallo de cada paso y fin. De las
+    líneas "va" solo queda la última si el guion no llegó a "fin" (dice dónde se quedó)."""
+    try:
+        with open(ruta, encoding="utf-8", errors="replace") as f:
+            todas = [l.rstrip("\n") for l in f if l.startswith("MACKY_GUION")]
+    except OSError:
+        return []
+    L = [l for l in todas if not re.match(r"MACKY_GUION paso \d+ va ", l)]
+    if todas and not any(l.startswith("MACKY_GUION fin") for l in todas):
+        va = [l for l in todas if re.match(r"MACKY_GUION paso \d+ va ", l)]
+        if va:
+            L.append(va[-1] + "   <- aquí se quedó")
+    return [l[:220] for l in L]
+
+
 def ejecutar(args):
     exe = resolver(args.objetivo)
     if not exe or not os.path.isfile(exe) or not os.access(exe, os.X_OK):
@@ -222,6 +238,8 @@ def _correr(args, exe, nombre, env, ruta_log, hasta, fallo):
     filas = mlog.cargar_sintomas(os.path.join(comun.raiz_repo(), "docs", "sintomas.md")) or []
     coin = mlog.coincidencias(errores, filas) if filas else []
 
+    guion = pasos_guion(ruta_log)
+
     def armar(completo):
         L = ["%s — %s en %.1fs" % (nombre, estado, dur)]
         if linea:
@@ -236,6 +254,9 @@ def _correr(args, exe, nombre, env, ruta_log, hasta, fallo):
         if caida_ruta:
             L.append("caída: %s" % caida_ruta)
             L += ["  " + x for x in caida]
+        if guion:
+            L.append("guion:")
+            L += ["  " + x for x in (guion if completo else guion[-40:])]
         t = cola(ruta_log, args.cola)
         if t:
             L.append("últimas líneas:")
@@ -244,6 +265,6 @@ def _correr(args, exe, nombre, env, ruta_log, hasta, fallo):
 
     datos = {"ejecutable": exe, "motivo": motivo, "estado": estado, "segundos": round(dur, 2), "codigo": codigo,
              "pid": proc.pid if sigue else None, "linea": linea, "log": ruta_log, "lineas_log": total,
-             "errores": errores[:50], "sintomas": coin, "caida": {"reporte": caida_ruta, "resumen": caida}}
+             "errores": errores[:50], "sintomas": coin, "guion": guion, "caida": {"reporte": caida_ruta, "resumen": caida}}
     comun.emitir(args, armar(False), armar(True), datos)
     return 1 if malo else 0

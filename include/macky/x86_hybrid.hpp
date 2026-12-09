@@ -4,6 +4,7 @@
 #include "macky/win32_keyboard.hpp"
 #include "macky/win32_window.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -339,6 +340,25 @@ public:
     using PresentFrameCallback = std::function<void(uint32_t width, uint32_t height, const uint32_t* bgra_pixels)>;
     void SetPresentFrameCallback(PresentFrameCallback cb) { present_cb_ = std::move(cb); }
     bool HasPresentFrameCallback() const { return static_cast<bool>(present_cb_); }
+    // One-shot capture (test scripts, macky/guion.hpp): the next Present that drew something reads its back
+    // buffer back and hands it to `cb` on the guest thread, then the request is gone. No cost while none is
+    // pending. A new request replaces one still pending. D3D9 bridge only for now.
+    void RequestFrameCapture(PresentFrameCallback cb) {
+        std::lock_guard<std::mutex> lk(capture_once_mu_);
+        capture_once_ = std::move(cb);
+        capture_once_pending_.store(static_cast<bool>(capture_once_), std::memory_order_release);
+    }
+    bool FrameCapturePending() const { return capture_once_pending_.load(std::memory_order_acquire); }
+    void DeliverFrameCapture(uint32_t width, uint32_t height, const uint32_t* bgra_pixels) {
+        PresentFrameCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(capture_once_mu_);
+            cb = std::move(capture_once_);
+            capture_once_ = nullptr;
+            capture_once_pending_.store(false, std::memory_order_release);
+        }
+        if (cb) cb(width, height, bgra_pixels);
+    }
     void NotifyPresentFrame(uint32_t width, uint32_t height, const uint32_t* bgra_pixels) {
         if (present_cb_ && bgra_pixels && width > 0 && height > 0) {
             present_cb_(width, height, bgra_pixels);
@@ -359,20 +379,23 @@ public:
     struct PresentCounters {
         uint64_t presents = 0;
         uint64_t drawn_presents = 0;
+        uint64_t last_draws = 0;   // draw calls of the last Present
         uint32_t width = 0, height = 0;
     };
     PresentCounters PresentCountersNow() const {
         PresentCounters c;
         c.presents = present_count_.load(std::memory_order_acquire);
         c.drawn_presents = drawn_present_count_.load(std::memory_order_acquire);
+        c.last_draws = last_present_draws_.load(std::memory_order_relaxed);
         const uint64_t sz = present_size_.load(std::memory_order_relaxed);
         c.width = static_cast<uint32_t>(sz >> 32);
         c.height = static_cast<uint32_t>(sz);
         return c;
     }
     // Called by the D3D9 bridge after each Present has reached the layer (or not, headless).
-    void NotePresent(uint32_t width, uint32_t height, bool had_draws) {
+    void NotePresent(uint32_t width, uint32_t height, bool had_draws, uint64_t draws = 0) {
         present_size_.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
+        last_present_draws_.store(had_draws ? std::max<uint64_t>(draws, 1) : 0, std::memory_order_relaxed);
         if (had_draws) drawn_present_count_.fetch_add(1, std::memory_order_release);
         present_count_.fetch_add(1, std::memory_order_release);
     }
@@ -885,6 +908,10 @@ private:
     void* present_layer_ = nullptr;
     std::atomic<bool> present_hold_until_drawn_{false};
     std::atomic<uint64_t> present_count_{0}, drawn_present_count_{0};
+    std::atomic<uint64_t> last_present_draws_{0};
+    std::mutex capture_once_mu_;
+    PresentFrameCallback capture_once_;
+    std::atomic<bool> capture_once_pending_{false};
     std::atomic<uint64_t> present_size_{0}; // width << 32 | height of the last Present's back buffer
     std::array<int32_t, 4> present_src_{};
     bool present_src_set_ = false;

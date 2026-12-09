@@ -79,6 +79,8 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
+- [ ] **Guion de pruebas dentro del juego** (2026-12-09): `macky/guion.hpp` (`MACKY_GUION=<archivo>`: esperar tiempo/cuadros/log/draws/estado, clic, tecla, escribir, captura PNG, salir; una línea `MACKY_GUION paso N ok|fallo` por paso), captura única en el puente D3D9 y resumen en `tools/macky correr`. `ctest -R guion` en verde; falta correr el guion de ejemplo de sims2-mac en la `.app` real (Esteban no autorizó la corrida todavía). Plantilla para otros juegos: [docs/guion.md](docs/guion.md).
+
 
 ## Done
 
