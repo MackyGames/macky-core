@@ -112,6 +112,8 @@ for f in us_per_draw us_draw_call thread_cpu_ms_per_frame rss_mb; do
 done
 ```
 
+Atajo: `tools/macky medir antes="<viejo>/build/d3d9_bench" despues="build/d3d9_bench" --lineas ^BENCH` hace los pasos 1–3 en una llamada, con corridas alternadas y el veredicto ruido/CAMBIO al 3 %.
+
 Para comparar dos commits sin tocar el árbol de trabajo, usa un `git worktree` con su propio `build/`.
 
 Criterio propuesto (no viene de `PLAN.md`, ajustar con datos): una diferencia menor que 3 % en la mediana es ruido. Si `us_per_draw` o `thread_cpu_ms_per_frame` suben 3 % o más, es una regresión y se explica en el commit antes de seguir.

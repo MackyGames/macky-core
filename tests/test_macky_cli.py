@@ -548,6 +548,44 @@ class TestCorrer(Base):
         self.assertFalse(os.path.exists(os.path.join(d, "j.log")))
 
 
+class TestMedir(Base):
+    def medir(self, d, *a):
+        r = subprocess.run([sys.executable, MACKY, "medir", *a], capture_output=True, text=True,
+                           env=dict(os.environ, MACKY_BENCH_LOCK=os.path.join(d, "lock")))
+        self.assertFalse(os.path.exists(os.path.join(d, "lock")))  # siempre suelta el turno
+        return r
+
+    def bench(self, d, cuerpo):
+        ruta = os.path.join(d, "bench.sh")
+        with open(ruta, "w") as f:
+            f.write("#!/bin/sh\n" + cuerpo)
+        os.chmod(ruta, 0o755)
+        return ruta
+
+    def test_cambio_y_ruido(self):
+        d = self.tmp()
+        b = self.bench(d, 'echo "BENCH us=$V rss=5"; echo "otra us=999"\n')
+        r = self.medir(d, "a=V=10 " + b, "b=V=13 " + b, "c=V=10.1 " + b, "--veces", "5", "--lineas", "^BENCH", "--json")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        filas = {(f["campo"], f["variante"]): f for f in json.loads(r.stdout)["filas"]}
+        self.assertEqual(filas[("us", "a")]["mediana"], 10)  # ignora la línea que no es BENCH
+        self.assertEqual(filas[("us", "b")]["veredicto"], "CAMBIO")
+        self.assertEqual(filas[("us", "c")]["veredicto"], "ruido")
+        self.assertIn(("pared_s", "a"), filas)
+
+    def test_salida_distinta_y_fallo(self):
+        d = self.tmp()
+        b = self.bench(d, 'echo "res=$R t=1"; exit ${X:-0}\n')
+        r = self.medir(d, "a=R=1 " + b, "b=R=2 " + b, "--veces", "2", "--igual", "^res=.*")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("SALIDA DISTINTA", r.stdout)
+        self.assertIn("menos de 5", r.stdout)
+        r = self.medir(d, "a=X=3 " + b, "--veces", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FALLARON 1", r.stdout)
+        self.assertEqual(self.medir(d, "sin-igual").returncode, 64)
+
+
 class TestHookSugerir(Base):
     HOOK = os.path.join(os.path.dirname(MACKY), "hooks", "sugerir_macky.py")
 
