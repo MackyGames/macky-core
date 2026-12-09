@@ -449,6 +449,21 @@ bool DecodeFunction(const Image& img, const Roots& roots, uint64_t entry, size_t
         if (!f.insns.count(*it)) it = f.leaders.erase(it);
         else ++it;
     }
+    // Budget segments: a block is cut every kSegment instructions and every leader is an entry. A budget
+    // check that fails exits to the interpreter at its own address, which runs up to the scheduler event
+    // and comes back at the next entry: at most one segment is interpreted per event, not a whole loop body.
+    {
+        constexpr uint32_t kSegment = 32;
+        uint32_t run = 0;
+        for (const auto& [va, d] : f.insns) {
+            if (f.leaders.count(va) || run >= kSegment) {
+                f.leaders.insert(va);
+                run = 0;
+            }
+            ++run;
+        }
+        f.resume.insert(f.leaders.begin(), f.leaders.end());
+    }
     f.ok = !f.insns.empty() && f.insns.begin()->second.len != 0;
     return f.ok;
 }
@@ -485,28 +500,36 @@ public:
         const std::string name = "F_" + HexName(f_.entry);
         o_ += "int " + name + "(X64State* __restrict sp) {\n  X64State& s = *sp;\n"
               "  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < s.host_stack_guard, 0)) return kX64ExitInterp;\n"
-              "  MX_LOCALS\n  switch (s.rip) {\n";
+              "  MX_LOCALS\n  uint32_t ic_ = 0; (void)ic_;\n  switch (s.rip) {\n";
         // Entry switch: only where the executor may enter (entry, call return sites, loop heads).
         for (uint64_t l : f_.resume) {
             if (f_.leaders.count(l)) o_ += "    case " + Hex(l) + ": goto L_" + HexName(l) + ";\n";
         }
         o_ += "    default: return kX64Exit;\n  }\n";
-        // Block instruction counts: instructions from each leader to the next one.
-        std::map<uint64_t, uint32_t> counts;
-        {
-            uint64_t cur = 0;
-            for (const auto& [va, d] : f_.insns) {
-                if (f_.leaders.count(va)) cur = va;
-                ++counts[cur];
-            }
-        }
+        // Step accounting (exact, like the interpreter): pend_ instructions ran since the last flush into
+        // s.icount; each exit adds what ran before it (ic_), jumps and calls add theirs before leaving, and
+        // every block (and the code after an interpreter step) first checks that it fits in the budget.
         for (const auto& [va, d] : f_.insns) {
             if (f_.leaders.count(va)) {
-                o_ += "L_" + HexName(va) + ": s.icount += " + std::to_string(counts[va]) + ";\n";
+                CloseCheck();
+                if (pend_) o_ += "  s.icount += " + std::to_string(pend_) + ";\n";
+                pend_ = 0;
+                last_ic_ = -1;
+                o_ += "L_" + HexName(va) + ":\n";
+                OpenCheck(va);
+            } else if (reopen_) {
+                OpenCheck(va);
+            }
+            reopen_ = false;
+            ++kcount_;
+            if (last_ic_ != static_cast<int64_t>(pend_)) {
+                o_ += "  ic_ = " + std::to_string(pend_) + ";\n";
+                last_ic_ = pend_;
             }
             EmitInsn(d);
-            if (d.fall_tail) Tail(d.Next(), d.va);
+            if (d.fall_tail) Tail(d.Next(), d.va, pend_);
         }
+        CloseCheck();
         o_ += "}\n";
     }
 
@@ -515,6 +538,24 @@ private:
     const FnCode& f_;
     std::string& o_;
     const Insn* d_ = nullptr;
+    uint32_t pend_ = 0;          // instructions run since the last s.icount update
+    int64_t last_ic_ = -1;       // value ic_ holds here (-1: unknown)
+    size_t kpos_ = std::string::npos; // budget check whose instruction count is still open
+    uint32_t kcount_ = 0;
+    bool reopen_ = false;        // the next instruction starts a budget check (after an interpreter step)
+
+    void OpenCheck(uint64_t va) {
+        o_ += "  if (__builtin_expect(s.icount + ";
+        kpos_ = o_.size();
+        o_ += "          > s.budget, 0)) { MX_SPILL(); s.rip = " + Hex(va) + "; return kX64ExitInterp; }\n";
+        kcount_ = 0;
+    }
+    void CloseCheck() {
+        if (kpos_ == std::string::npos) return;
+        const std::string n = std::to_string(kcount_);
+        o_.replace(kpos_ + 10 - n.size(), n.size(), n);
+        kpos_ = std::string::npos;
+    }
 
     bool Rex() const { return d_->has_rex; }
     int Width8(bool byte_op) const { return byte_op ? 8 : d_->W() ? 64 : d_->o16 ? 16 : 32; }
@@ -601,26 +642,28 @@ private:
         if (d.repne) key = "f2 " + key;
         if (d.o16 && d.map != 0) key = "66 " + key;
         ++c_.st.stepped_opcodes[key];
-        o_ += "  { MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.step(&s, " + Hex(d.Next()) +
+        // The interpreter counts the instruction itself (as it does in its own loop).
+        o_ += "  { s.icount += " + std::to_string(pend_) + "; MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.step(&s, " + Hex(d.Next()) +
               "); if (st_) return st_; MX_LOAD(); }\n";
+        pend_ = 0;
+        last_ic_ = -1;
+        CloseCheck();
+        reopen_ = true;
     }
 
     // Jump to t: inside the function a goto (with a budget check when backward), else a tail jump.
+    // The jump instruction itself is counted here (pend_ + 1); the target block checks the budget.
     void Jump(uint64_t t, uint64_t from) {
-        if (f_.insns.count(t) && f_.leaders.count(t) && t != f_.entry) {
-            if (t <= from) o_ += "  if (s.icount >= s.budget) MX_X(" + Hex(t) + ", kX64Exit)\n";
-            o_ += "  goto L_" + HexName(t) + ";\n";
+        if (f_.insns.count(t) && f_.leaders.count(t)) {
+            o_ += "  s.icount += " + std::to_string(pend_ + 1) + "; goto L_" + HexName(t) + ";\n";
             return;
         }
-        if (t == f_.entry) { // recursion into its own entry: a loop back to the start
-            o_ += "  if (s.icount >= s.budget) MX_X(" + Hex(t) + ", kX64Exit)\n";
-            o_ += "  goto L_" + HexName(t) + ";\n";
-            return;
-        }
-        Tail(t, from);
+        Tail(t, from, pend_ + 1);
     }
-    void Tail(uint64_t t, uint64_t /*from*/) {
-        o_ += "  {\n";
+    // Leaves the function for t, with `count` instructions still to add to s.icount.
+    void Tail(uint64_t t, uint64_t from, uint32_t count) {
+        o_ += "  {\n    s.icount += " + std::to_string(count) + "; ic_ = 0;\n";
+        last_ic_ = -1;
         auto it = c_.fn_index.find(t);
         if (it != c_.fn_index.end()) {
             c_.callees.insert(t);
@@ -628,13 +671,14 @@ private:
                   "(&s); }\n";
         }
         o_ += "    uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(" + Hex(t) + ", kX64Exit)\n"
-              "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); int st_ = s.call(&s, " + Hex(t) + ", ra_, r4 + 8); if (st_) return st_; return kX64Ret;\n  }\n";
+              "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(from) + "; int st_ = s.call(&s, " + Hex(t) + ", ra_, r4 + 8); if (st_) return st_; return kX64Ret;\n  }\n";
     }
     // Pushes the return address, then calls t (an expression) natively or through the hook.
     void CallTo(const std::string& target_expr, uint64_t direct) {
         const Insn& d = *d_;
         o_ += "  { uint64_t ct_ = " + target_expr + "; uint64_t ns_ = r4 - 8; uint8_t* q_ = MX_PA(ns_, 8, 1, " + Hex(d.va) +
-              "); mx_st64(q_, " + Hex(d.Next()) + "); r4 = ns_;\n";
+              "); mx_st64(q_, " + Hex(d.Next()) + "); r4 = ns_; s.icount += " + std::to_string(pend_ + 1) + "; ic_ = 0;\n";
+        last_ic_ = -1;
         auto it = direct ? c_.fn_index.find(direct) : c_.fn_index.end();
         if (it != c_.fn_index.end()) {
             c_.callees.insert(direct);
@@ -644,12 +688,14 @@ private:
         } else {
             o_ += "    ";
         }
-        o_ += "{ MX_SPILL(); int st_ = s.call(&s, ct_, " + Hex(d.Next()) + ", ns_ + 8); if (st_) return st_; MX_LOAD(); }\n  }\n";
+        o_ += "{ MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, ct_, " + Hex(d.Next()) + ", ns_ + 8); if (st_) return st_; MX_LOAD(); }\n  }\n";
+        pend_ = 0; // the return site is a block of its own (budget check there)
     }
 
     void EmitInsn(const struct Insn& d);
     bool Map0(const struct Insn& d);
     bool Map1(const struct Insn& d);
+    bool Sse(const struct Insn& d);
 };
 
 void FnEmitter::EmitInsn(const struct Insn& d) {
@@ -673,6 +719,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             o_ += "  if (" + std::string(kCond[cc]) + ") {\n";
             Jump(t, d.va);
             o_ += "  }\n";
+            ++pend_;
             return;
         }
         case Flow::Loop: {
@@ -690,11 +737,13 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             o_ += "  if (" + cond + ") {\n";
             Jump(t, d.va);
             o_ += "  }\n";
+            ++pend_;
             return;
         }
         case Flow::Jmp:
             ++c_.st.native;
             Jump(t, d.va);
+            pend_ = 0;
             return;
         case Flow::Call:
             ++c_.st.native;
@@ -710,8 +759,8 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             ++c_.st.native;
             // Switch tables and computed jumps: the executor runs from the target until this frame returns.
             const std::string t_ = d.Mem() ? "mx_ld64(" + P(8, false) + ")" : Rd(d.rm, 64);
-            o_ += "  { uint64_t t_ = " + t_ + "; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
-                  "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n";
+            o_ += "  { uint64_t t_ = " + t_ + "; s.icount += " + std::to_string(pend_ + 1) + "; ic_ = 0; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
+                  "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n";
             return;
         }
         case Flow::Ret: {
@@ -719,7 +768,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             const uint64_t extra = d.op == 0xC2 ? (static_cast<uint64_t>(d.imm) & 0xFFFF) : 0;
             if (d.o16) { --c_.st.native; Step(); return; }
             o_ += "  { uint8_t* q_ = MX_PA(r4, 8, 0, " + Hex(d.va) + "); uint64_t t_ = mx_ld64(q_); r4 += " + Hex(8 + extra) +
-                  "; MX_SPILL(); s.rip = t_; return kX64Ret; }\n";
+                  "; s.icount += " + std::to_string(pend_ + 1) + "; MX_SPILL(); s.rip = t_; return kX64Ret; }\n";
             return;
         }
         case Flow::Normal:
@@ -727,12 +776,17 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
     }
     // Prefixes the translated forms never carry (rep/repne on integer ops, 16-bit address size) -> step.
     bool done = false;
-    if (!d.rep && !d.repne) {
+    if (d.map >= 1 && d.map <= 3 && !d.lock) done = Sse(d);
+    if (!done && !d.rep && !d.repne) {
         if (d.map == 0) done = Map0(d);
         else if (d.map == 1) done = Map1(d);
     }
-    if (done) ++c_.st.native;
-    else Step();
+    if (done) {
+        ++c_.st.native;
+        ++pend_;
+    } else {
+        Step();
+    }
 }
 
 bool FnEmitter::Map0(const struct Insn& d) {
@@ -936,6 +990,166 @@ bool FnEmitter::Map0(const struct Insn& d) {
     return false;
 }
 
+// SSE (legacy encodings, no VEX): moves, logic, integer add/sub/mul/compare, shuffles, shifts and
+// movd/movq. Upper halves of the ymm registers stay as they are, as in the interpreter.
+bool FnEmitter::Sse(const struct Insn& d) {
+    if (!d.modrm) return false;
+    const uint8_t o = d.op;
+    const int pfx = d.repne ? 0xF2 : d.rep ? 0xF3 : d.o16 ? 0x66 : 0; // mandatory prefix
+    const int R = d.reg & 15, M = d.rm & 15;
+    const std::string X = "mx_xl(s, " + std::to_string(R) + ")";
+    const auto XR = [](int i) { return "mx_xl(s, " + std::to_string(i) + ")"; };
+    const auto XW = [](int i, const std::string& v) { return "mx_xs(s, " + std::to_string(i) + ", " + v + ");"; };
+    const unsigned imm = static_cast<unsigned>(d.imm) & 0xFF;
+    // Source operand (r/m) as an mxq expression, after `pre` has run.
+    std::string pre, src;
+    const auto Src = [&](int bytes) {
+        if (!d.Mem()) { src = XR(M); return; }
+        pre = "uint8_t* p_ = " + P(bytes, false) + "; ";
+        src = bytes == 16 ? "mx_vl(p_)" : bytes == 8 ? "(mxq){mx_ld64(p_), 0}" : "(mxq){mx_ld32(p_), 0}";
+    };
+    // dst = f(a_ = dst, b_ = src): 128-bit binary operations.
+    const auto Bin = [&](const std::string& e) {
+        Src(16);
+        Line(pre + "const mxq a_ = " + X + "; const mxq b_ = " + src + "; " + XW(R, e));
+        return true;
+    };
+    const auto Num = [](std::initializer_list<int> v) {
+        std::string r;
+        for (int x : v) r += (r.empty() ? "" : ", ") + std::to_string(x);
+        return r;
+    };
+    if (d.map == 1) {
+        // Whole-register moves: load (10 28 6F) and store (11 29 7F).
+        const bool load = (o == 0x10 || o == 0x28) && (pfx == 0 || pfx == 0x66) || (o == 0x6F && (pfx == 0x66 || pfx == 0xF3));
+        const bool store = (o == 0x11 || o == 0x29) && (pfx == 0 || pfx == 0x66) || (o == 0x7F && (pfx == 0x66 || pfx == 0xF3));
+        if (load) { Src(16); Line(pre + XW(R, src)); return true; }
+        if (store) {
+            if (d.Mem()) Line("uint8_t* p_ = " + P(16, true) + "; mx_vs(p_, " + X + ");");
+            else Line(XW(M, X));
+            return true;
+        }
+        // movss / movsd.
+        if ((o == 0x10 || o == 0x11) && (pfx == 0xF3 || pfx == 0xF2)) {
+            const int n = pfx == 0xF3 ? 4 : 8;
+            const std::string ns = std::to_string(n);
+            if (o == 0x10) {
+                if (d.Mem()) { Src(n); Line(pre + XW(R, src)); }
+                else Line("mxq a_ = " + X + "; const mxq b_ = " + XR(M) + "; __builtin_memcpy(&a_, &b_, " + ns + "); " + XW(R, "a_"));
+            } else {
+                if (d.Mem()) Line("uint8_t* p_ = " + P(n, true) + "; const mxq b_ = " + X + "; __builtin_memcpy(p_, &b_, " + ns + ");");
+                else Line("mxq a_ = " + XR(M) + "; const mxq b_ = " + X + "; __builtin_memcpy(&a_, &b_, " + ns + "); " + XW(M, "a_"));
+            }
+            return true;
+        }
+        if (pfx == 0 || pfx == 0x66) {
+            switch (o) {
+                case 0x54: return Bin("a_ & b_");
+                case 0x55: return Bin("~a_ & b_");
+                case 0x56: return Bin("a_ | b_");
+                case 0x57: return Bin("a_ ^ b_");
+                default: break;
+            }
+        }
+        if (o == 0xC6 && pfx == 0)
+            return Bin("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, " +
+                       Num({int(imm & 3), int((imm >> 2) & 3), 4 + int((imm >> 4) & 3), 4 + int((imm >> 6) & 3)}) + ")");
+        if (o == 0xC6 && pfx == 0x66) return Bin("__builtin_shufflevector(a_, b_, " + Num({int(imm & 1), 2 + int((imm >> 1) & 1)}) + ")");
+        if (pfx == 0xF3 && o == 0x7E) { Src(8); Line(pre + "const mxq b_ = " + src + "; " + XW(R, "(mxq){b_[0], 0}")); return true; }
+        if (pfx != 0x66) return false;
+        switch (o) {
+            case 0xEF: return Bin("a_ ^ b_");
+            case 0xDB: return Bin("a_ & b_");
+            case 0xDF: return Bin("~a_ & b_");
+            case 0xEB: return Bin("a_ | b_");
+            case 0xD4: return Bin("a_ + b_");
+            case 0xFE: return Bin("(mxq)((mxd)a_ + (mxd)b_)");
+            case 0xFD: return Bin("(mxq)((mxw)a_ + (mxw)b_)");
+            case 0xFC: return Bin("(mxq)((mxb)a_ + (mxb)b_)");
+            case 0xFB: return Bin("a_ - b_");
+            case 0xFA: return Bin("(mxq)((mxd)a_ - (mxd)b_)");
+            case 0xF9: return Bin("(mxq)((mxw)a_ - (mxw)b_)");
+            case 0xF8: return Bin("(mxq)((mxb)a_ - (mxb)b_)");
+            case 0xF4: return Bin("(a_ & 0xFFFFFFFFull) * (b_ & 0xFFFFFFFFull)");
+            case 0x74: return Bin("(mxq)((mxb)a_ == (mxb)b_)");
+            case 0x75: return Bin("(mxq)((mxw)a_ == (mxw)b_)");
+            case 0x76: return Bin("(mxq)((mxd)a_ == (mxd)b_)");
+            case 0x60: return Bin("(mxq)__builtin_shufflevector((mxb)a_, (mxb)b_, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)");
+            case 0x68: return Bin("(mxq)__builtin_shufflevector((mxb)a_, (mxb)b_, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)");
+            case 0x61: return Bin("(mxq)__builtin_shufflevector((mxw)a_, (mxw)b_, 0, 8, 1, 9, 2, 10, 3, 11)");
+            case 0x69: return Bin("(mxq)__builtin_shufflevector((mxw)a_, (mxw)b_, 4, 12, 5, 13, 6, 14, 7, 15)");
+            case 0x62: return Bin("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, 0, 4, 1, 5)");
+            case 0x6A: return Bin("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, 2, 6, 3, 7)");
+            case 0x6C: return Bin("__builtin_shufflevector(a_, b_, 0, 2)");
+            case 0x6D: return Bin("__builtin_shufflevector(a_, b_, 1, 3)");
+            case 0x70:
+                return Bin("(mxq)__builtin_shufflevector((mxd)b_, (mxd)b_, " +
+                           Num({int(imm & 3), int((imm >> 2) & 3), int((imm >> 4) & 3), int((imm >> 6) & 3)}) + ")");
+            case 0x6E: { // movd / movq xmm, r/m
+                const int w = d.W() ? 64 : 32;
+                Line(LoadRm(w, "v_", false) + " " + XW(R, "(mxq){v_, 0}"));
+                return true;
+            }
+            case 0x7E: { // movd / movq r/m, xmm
+                const int w = d.W() ? 64 : 32;
+                const std::string v = "(" + X + ")[0]";
+                if (d.Mem()) Line("uint8_t* p_ = " + P(w / 8, true) + "; " + St(w) + "(p_, " + v + ");");
+                else Line(Wr(d.rm, w, v));
+                return true;
+            }
+            case 0xD6: // movq xmm/m64, xmm
+                if (d.Mem()) Line("uint8_t* p_ = " + P(8, true) + "; mx_st64(p_, (" + X + ")[0]);");
+                else Line(XW(M, "(mxq){(" + X + ")[0], 0}"));
+                return true;
+            case 0xD7: // pmovmskb r32, xmm
+                if (d.Mem()) return false;
+                Line(Wr(d.reg, 32, "mx_pmovmskb(" + XR(M) + ")"));
+                return true;
+            case 0x71: case 0x72: case 0x73: { // shifts by immediate (destination is r/m)
+                if (d.Mem()) return false;
+                const int ext = d.reg & 7;
+                const int lane = o == 0x71 ? 16 : o == 0x72 ? 32 : 64;
+                const char* uv = o == 0x71 ? "mxw" : o == 0x72 ? "mxd" : "mxq";
+                const char* sv = o == 0x71 ? "mxsw" : "mxsd";
+                const std::string a = XR(M);
+                std::string e;
+                if (o == 0x73 && (ext == 3 || ext == 7)) { // psrldq / pslldq: bytes
+                    std::string idx;
+                    for (int k = 0; k < 16; ++k) {
+                        const int from = ext == 3 ? k + int(imm) : k - int(imm);
+                        idx += (k ? ", " : "") + std::to_string(from >= 0 && from < 16 ? from : 16);
+                    }
+                    e = "(mxq)__builtin_shufflevector((mxb)" + a + ", (mxb){}, " + idx + ")";
+                } else if (ext == 2 || ext == 6) {
+                    if (int(imm) >= lane) e = "(mxq){0, 0}";
+                    else e = std::string("(mxq)((") + uv + ")" + a + (ext == 2 ? " >> " : " << ") + std::to_string(imm) + ")";
+                } else if (ext == 4 && o != 0x73) {
+                    const int n = std::min<int>(int(imm), lane - 1);
+                    e = std::string("(mxq)((") + sv + ")" + a + " >> " + std::to_string(n) + ")";
+                } else {
+                    return false;
+                }
+                Line(XW(M, e));
+                return true;
+            }
+            default: return false;
+        }
+    }
+    if (pfx != 0x66) return false;
+    if (d.map == 2 && o == 0x00) return Bin("mx_pshufb(a_, b_)");
+    if (d.map == 3 && o == 0x0F) { // palignr: bytes imm.. of (dst:src)
+        if (imm >= 32) return Bin("(mxq){0, 0}");
+        std::string idx, mask;
+        for (int k = 0; k < 16; ++k) {
+            const int from = int(imm) + k;
+            idx += (k ? ", " : "") + std::to_string(from < 32 ? from : 0);
+            mask += (k ? ", " : "") + std::string(from < 32 ? "0xFF" : "0");
+        }
+        return Bin("(mxq)__builtin_shufflevector((mxb)b_, (mxb)a_, " + idx + ") & (mxq)(mxb){" + mask + "}");
+    }
+    return false;
+}
+
 bool FnEmitter::Map1(const struct Insn& d) {
     const uint8_t o = d.op;
     if (o == 0x1F || (o >= 0x18 && o <= 0x1E) || o == 0x0D) return true; // nop / hint nops / prefetch
@@ -1005,6 +1219,28 @@ MXI void mx_st8(uint8_t* p, uint64_t v) { *p = (uint8_t)v; }
 MXI void mx_st16(uint8_t* p, uint64_t v) { uint16_t x = (uint16_t)v; __builtin_memcpy(p, &x, 2); }
 MXI void mx_st32(uint8_t* p, uint64_t v) { uint32_t x = (uint32_t)v; __builtin_memcpy(p, &x, 4); }
 MXI void mx_st64(uint8_t* p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
+// SSE: xmm i is the low 16 bytes of s.ymm + 32 * i (the interpreter's registers); clang vector types.
+typedef uint64_t mxq __attribute__((vector_size(16)));
+typedef uint32_t mxd __attribute__((vector_size(16)));
+typedef uint16_t mxw __attribute__((vector_size(16)));
+typedef uint8_t mxb __attribute__((vector_size(16)));
+typedef int32_t mxsd __attribute__((vector_size(16)));
+typedef int16_t mxsw __attribute__((vector_size(16)));
+typedef int8_t mxsb __attribute__((vector_size(16)));
+MXI mxq mx_xl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i, 16); return v; }
+MXI void mx_xs(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i, &v, 16); }
+MXI mxq mx_vl(const uint8_t* p) { mxq v; __builtin_memcpy(&v, p, 16); return v; }
+MXI void mx_vs(uint8_t* p, mxq v) { __builtin_memcpy(p, &v, 16); }
+static __attribute__((noinline)) mxq mx_pshufb(mxq a, mxq b) {
+    const mxb x = (mxb)a, i = (mxb)b; mxb r;
+    for (int k = 0; k < 16; ++k) r[k] = (i[k] & 0x80) ? 0 : x[i[k] & 15];
+    return (mxq)r;
+}
+MXI uint64_t mx_pmovmskb(mxq a) {
+    const mxb x = (mxb)a; uint64_t r = 0;
+    for (int k = 0; k < 16; ++k) r |= (uint64_t)(x[k] >> 7) << k;
+    return r;
+}
 template <int W> MXI uint64_t mxM() { return W == 64 ? ~0ull : ((1ull << (W & 63)) - 1); }
 template <int W> MXI uint64_t mxS() { return 1ull << (W - 1); }
 template <int W> MXI int64_t mx_sx(uint64_t v) { return (int64_t)(v << (64 - W)) >> (64 - W); }
@@ -1082,7 +1318,7 @@ template <int W> MXI uint64_t mx_imul(uint64_t a, uint64_t b, MXF) {
 #define MX_LOCALS uint64_t &r0 = s.gpr[0], &r1 = s.gpr[1], &r2 = s.gpr[2], &r3 = s.gpr[3], &r4 = s.gpr[4], &r5 = s.gpr[5], &r6 = s.gpr[6], &r7 = s.gpr[7], \
     &r8 = s.gpr[8], &r9 = s.gpr[9], &r10 = s.gpr[10], &r11 = s.gpr[11], &r12 = s.gpr[12], &r13 = s.gpr[13], &r14 = s.gpr[14], &r15 = s.gpr[15]; \
     bool cf, pf, af, zf, sf, of; MX_LOAD();
-#define MX_X(rp, code) { MX_SPILL(); s.rip = (rp); return (code); }
+#define MX_X(rp, code) { s.icount += ic_; MX_SPILL(); s.rip = (rp); return (code); }
 #define MX_P(ea, n, w, rp) ({ uint8_t* q0_ = mx_tr(s, (ea), (n), (w)); if (__builtin_expect(q0_ == 0, 0)) MX_X(rp, kX64ExitInterp); q0_; })
 #define MX_PA(ea, n, w, rp) MX_P(ea, n, w, rp)
 )PRE";

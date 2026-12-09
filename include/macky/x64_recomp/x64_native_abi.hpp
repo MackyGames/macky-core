@@ -27,6 +27,7 @@
         uint64_t budget;                                                                              \
         uintptr_t host_stack_guard;                                                                   \
         const uint8_t* fn_ok;                                                                         \
+        uint8_t* ymm; /* the thread's X64CpuState::ymm (16 x 32 bytes): shared with the interpreter */ \
         X64Window win[8];                                                                             \
         uint32_t win_next;                                                                            \
         uint32_t pad0;                                                                                \

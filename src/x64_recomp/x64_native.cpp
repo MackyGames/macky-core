@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
 
 namespace macky {
 
@@ -26,7 +28,16 @@ struct X64HybridExecutor::NativeModule {
     uint64_t base = 0, size = 0;
     std::vector<std::vector<uint32_t>> page_fns; // image page -> functions with bytes in it
     std::vector<uint8_t> page_writable;
+    std::vector<std::pair<uint64_t, uint64_t>> running; // [begin, end) of functions entered while their pages were writable
+    bool AnyWritable(uint64_t first, uint64_t last) const { // pages of [first, last) inside the image
+        if (last <= base || first >= base + size) return false;
+        const uint64_t a = (std::max(first, base) - base) / 4096, b = (std::min(last, base + size) - 1 - base) / 4096;
+        for (uint64_t p = a; p <= b && p < page_writable.size(); ++p) if (page_writable[static_cast<size_t>(p)]) return true;
+        return false;
+    }
     NativeStats stats;
+    bool profile = false;
+    std::unordered_map<uint64_t, uint64_t> step_rips, interp_rips;
 
     ~NativeModule() {
         if (handle) dlclose(handle);
@@ -43,8 +54,8 @@ struct X64HybridExecutor::NativeModule {
 };
 
 struct NativeHooks {
-    static uint8_t* Translate(X64State* s, uint64_t va, uint64_t size, int) {
-        return static_cast<X64HybridExecutor*>(s->host)->NativeTranslate(*s, va, size);
+    static uint8_t* Translate(X64State* s, uint64_t va, uint64_t size, int write) {
+        return static_cast<X64HybridExecutor*>(s->host)->NativeTranslate(*s, va, size, write != 0);
     }
     static int Step(X64State* s, uint64_t next) { return static_cast<X64HybridExecutor*>(s->host)->NativeStep(next); }
     static int Call(X64State* s, uint64_t target, uint64_t ret, uint64_t frame_rsp) {
@@ -139,6 +150,7 @@ bool X64HybridExecutor::LoadNativeModule(const std::string& path, std::string& e
         }
     }
     m->stats.functions = m->nfns;
+    m->profile = std::getenv("MACKY_X64_NATIVE_PROFILE") != nullptr;
     m->stats.entries = m->nentries;
     native_ = std::move(m);
     for (auto& t : threads_) t->native.reset(); // fn_ok points at the new table
@@ -179,9 +191,38 @@ void X64HybridExecutor::NativeFlush(X64State& s) {
     }
 }
 
-void X64HybridExecutor::NoteNativeStep() { ++native_->stats.step_hooks; }
+void X64HybridExecutor::NoteNativeStep(uint64_t rip) {
+    ++native_->stats.step_hooks;
+    if (native_->profile) ++native_->step_rips[rip];
+}
+
+void X64HybridExecutor::NoteInterpStep(uint64_t rip) {
+    if (native_ && native_->profile) ++native_->interp_rips[rip];
+}
+
+void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
+    if (!native_ || !native_->profile) return;
+    auto dump = [&](const char* what, const std::unordered_map<uint64_t, uint64_t>& m) {
+        std::vector<std::pair<uint64_t, uint64_t>> v(m.begin(), m.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        uint64_t total = 0;
+        for (const auto& [rip, c] : v) total += c;
+        std::fprintf(out, "[x64_native] %s: %llu at %zu rips\n", what, static_cast<unsigned long long>(total), v.size());
+        for (size_t i = 0; i < v.size() && i < n; ++i) {
+            uint8_t b[12] = {};
+            const bool ok = mem_.Read(v[i].first, b, sizeof b);
+            std::fprintf(out, "  %#llx %12llu  %s", static_cast<unsigned long long>(v[i].first),
+                         static_cast<unsigned long long>(v[i].second), ok ? "" : "?");
+            if (ok) for (uint8_t x : b) std::fprintf(out, "%02x ", x);
+            std::fprintf(out, "%s\n", native_->Lookup(v[i].first) >= 0 ? " [entry]" : "");
+        }
+    };
+    dump("step hooks", native_->step_rips);
+    dump("interpreted", native_->interp_rips);
+}
 
 void X64HybridExecutor::NativeResume(X64State& s, const X64CpuState& cpu) {
+    s.ymm = const_cast<uint8_t*>(&cpu.ymm[0][0]);
     for (int i = 0; i < 16; ++i) s.gpr[i] = cpu.gpr[i];
     s.rflags = cpu.rflags;
     s.rip = cpu.rip;
@@ -190,11 +231,14 @@ void X64HybridExecutor::NativeResume(X64State& s, const X64CpuState& cpu) {
     for (auto& w : s.win) w = macky_x64::X64Window{0, 0, nullptr};
     s.win_next = 0;
     s.icount = 0;
+    // Exactly where RunLoop has work to do: the KUSER_SHARED_DATA refresh, the end of the quantum, the step
+    // limit. Translated blocks check it before running, so every one of those happens at the same step as
+    // in the interpreter (same thread switches, same virtual clock).
     const uint64_t now = StepsExecuted();
-    uint64_t lim = now + 65536;
+    uint64_t lim = last_refresh_step_ + 4096;
     if (step_end_ != 0) lim = std::min(lim, step_end_);
     lim = std::min(lim, quantum_end_);
-    s.budget = lim > now ? lim - now : 1;
+    s.budget = lim > now ? lim - now : 0;
 }
 
 int X64HybridExecutor::EnterNative(X64Thread& t) {
@@ -204,15 +248,20 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     if (fi < 0) return -1;
     uint8_t& st = m.state[static_cast<size_t>(fi)];
     if (st == 2) return -1;
+    const X64ModuleFunction& f = m.fns[fi];
+    // On writable pages (the anti-tamper decrypting code) the function runs only if its bytes still match,
+    // checked on every entry; it stays unverified (0), so translated code never calls it directly, and
+    // NativeTranslate leaves writes into its bytes to the interpreter while it runs.
+    const bool writable = st == 0 && m.AnyWritable(f.begin, f.end);
     if (st == 0) {
-        const X64ModuleFunction& f = m.fns[fi];
-        for (uint64_t p = (f.begin - m.base) / kPageSize; p <= (f.end - 1 - m.base) / kPageSize; ++p) {
-            if (p < m.page_writable.size() && m.page_writable[static_cast<size_t>(p)]) return -1; // being rewritten
-        }
         const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
         if (bytes && X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) == f.hash) {
-            st = 1;
-            ++m.stats.verified;
+            if (writable) {
+                ++m.stats.writable_enters;
+            } else {
+                st = 1;
+                ++m.stats.verified;
+            }
         } else {
             st = 2;
             ++m.stats.disabled;
@@ -223,7 +272,9 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     s.host_stack_guard = HostStackGuard(); // Run may be called from another host thread
     NativeResume(s, cpu);
     ++m.stats.enters;
+    if (writable) m.running.emplace_back(f.begin, f.end);
     const int code = m.fns[fi].code(&s);
+    if (writable) m.running.pop_back();
     NativeFlush(s);
     for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
     cpu.rflags = s.rflags;
@@ -239,6 +290,7 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
     cpu.rflags = s.rflags;
     cpu.rip = target;
+    t.prev_rip = s.rip; // the call/jmp that left native code (the emitter sets s.rip to it): import_caller_rip
     ++native_->stats.call_hooks;
     X64RunResult r;
     const bool saved = nested_abandoned_;
@@ -256,7 +308,7 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     return macky_x64::kX64Stop;
 }
 
-uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t size) {
+uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t size, bool write) {
     uint64_t sb = 0, ssz = 0;
     uint8_t* host = nullptr;
     if (!mem_.SegmentOf(va, sb, ssz, host)) return nullptr;
@@ -272,6 +324,18 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     if (!guard_pages_.empty()) {
         auto it = guard_pages_.lower_bound(wb & ~(kPageSize - 1));
         cache = it == guard_pages_.end() || *it >= we;
+    }
+    // Writable image pages: no cached window (every access comes back here), and no native write into the
+    // bytes of a function that is running natively.
+    NativeModule& m = *native_;
+    if (cache && m.AnyWritable(wb, we)) cache = false;
+    if (write && !m.running.empty() && m.AnyWritable(va, va + size)) {
+        for (const auto& [b, e] : m.running) {
+            if (va < e && va + size > b) {
+                ++m.stats.own_writes;
+                return nullptr;
+            }
+        }
     }
     if (cache) s.win[s.win_next++ & 7] = macky_x64::X64Window{wb, we - wb, host + (wb - sb)};
     return host + (va - sb);
