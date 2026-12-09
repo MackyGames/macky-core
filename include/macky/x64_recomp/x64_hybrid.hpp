@@ -1,6 +1,7 @@
 #pragma once
 
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_native_abi.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -128,6 +129,8 @@ public:
     bool IsMapped(uint64_t va, size_t size) const;
     // Host pointer when [va, va + size) lies in one segment, nullptr otherwise.
     uint8_t* Translate(uint64_t va, size_t size = 1);
+    // The segment holding va: its base, size and host bytes (native modules cache it as a window).
+    bool SegmentOf(uint64_t va, uint64_t& base, uint64_t& size, uint8_t*& host);
     const uint8_t* Translate(uint64_t va, size_t size = 1) const;
     // Name of the segment holding va ("" when unmapped): diagnostics.
     std::string SegmentName(uint64_t va) const;
@@ -479,6 +482,25 @@ public:
     bool Push64(uint64_t v);
     bool Pop64(uint64_t& out);
 
+    // ---- Native modules (macky_recomp on a PE32+, docs/x64-aot.md) ----
+    // dlopens a module built by X64Lifter and switches it on: from then on, when execution reaches one of
+    // its entries the translated code runs. Call after LoadPe and before Run: the module must match this
+    // ABI, the image base and the exe's code as loaded. Functions whose bytes change at run time (code a
+    // protection decrypts) are checked on entry and stay interpreted.
+    bool LoadNativeModule(const std::string& dylib_path, std::string& error_out);
+    bool HasNativeModule() const { return native_ != nullptr; }
+    struct NativeStats {
+        uint64_t functions = 0, entries = 0;     // in the module
+        uint64_t verified = 0, disabled = 0;     // functions checked on entry: same bytes / changed bytes
+        uint64_t enters = 0;                     // the executor entered translated code
+        uint64_t native_steps = 0;               // instructions counted by translated code (step hooks included)
+        uint64_t step_hooks = 0;                 // single instructions run by the interpreter for translated code
+        uint64_t call_hooks = 0;                 // calls / tail jumps translated code made through the executor
+        uint64_t abandoned = 0;                  // ... whose frame the guest left without returning
+        uint64_t interp_steps = 0;               // instructions the interpreter ran outside translated code
+    };
+    NativeStats GetNativeStats() const;
+
 private:
     struct Trampoline {
         std::string dll;      // lower case
@@ -496,12 +518,28 @@ private:
     };
     class Interp; // decoder + interpreter (x64_hybrid.cpp)
     friend class Interp;
+    struct NativeModule; // x64_native.cpp
+    friend struct NativeHooks;
+    std::shared_ptr<NativeModule> native_;
+    X64RunResult native_stop_{};          // a stop inside a hook, reported by the RunLoop that entered native code
+    bool nested_abandoned_ = false;       // RunLoop with stop_rsp: the guest left that frame without returning
+    uint64_t interp_steps_ = 0;
+    macky_x64::X64State& NativeState(X64Thread& t);
+    bool NativeEntryBit(uint64_t rip) const;
+    int EnterNative(X64Thread& t);        // -1: no runnable translated code at cpu.rip
+    int NativeStep(uint64_t next_rip);    // the step hook
+    int NativeCall(uint64_t target, uint64_t return_rip, uint64_t frame_rsp); // the call hook
+    uint8_t* NativeTranslate(macky_x64::X64State& s, uint64_t va, uint64_t size);
+    void NativeFlush(macky_x64::X64State& s);
+    void NoteNativeStep();
+    void NativeResume(macky_x64::X64State& s, const X64CpuState& cpu); // cpu -> s, fresh windows and budget
+    void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 
     bool InitSystemSegments(uint64_t stack_size);
     void RefreshSharedData(); // TickCount / InterruptTime / SystemTime in KUSER_SHARED_DATA
     // Interpreter loop shared by Run and CallGuest: runs until rip == stop_rip (Returned) or
     // another stop; respects the absolute step budget step_end_ (0 = unlimited).
-    void RunLoop(uint64_t stop_rip, X64RunResult& result);
+    void RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_t stop_rsp = ~0ull);
     uint64_t NewTrampoline(const std::string& dll, const std::string& function);
     const ImportHandler* FindHandler(const Trampoline& t) const;
     // Dispatches the import whose trampoline is at cpu_.rip; false = stop (result filled in).
@@ -672,6 +710,7 @@ struct X64Thread {
     std::string wait_what;
     std::condition_variable cv;
     std::thread host;
+    std::unique_ptr<macky_x64::X64State> native; // translated code's state on this thread (x64_native.cpp)
 };
 
 } // namespace macky

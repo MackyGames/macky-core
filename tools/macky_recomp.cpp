@@ -36,6 +36,8 @@
 #include "macky/pe_loader.hpp"
 #include "macky/x86_lifter.hpp"
 #include "macky/x86_static_discovery.hpp"
+#include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_lifter.hpp"
 
 #include <spawn.h>
 #include <sys/wait.h>
@@ -48,6 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -120,6 +123,172 @@ std::string Hex(uint32_t v) {
 
 } // namespace
 
+// Writes the sources to work_dir, compiles the chunks that changed in parallel and links out.
+// Shared by the PE32 and PE32+ paths. 0 on success.
+int BuildModule(const std::string& work_dir, const std::string& out, const std::string& common_header,
+                const std::vector<std::string>& chunks, const std::string& dispatch_source, size_t chunk_funcs, unsigned jobs,
+                const std::function<void(const char*, size_t, size_t)>& report) {
+    struct ModSrc {
+        const std::string& common_header;
+        const std::vector<std::string>& chunks;
+        const std::string& dispatch_source;
+    } mod{common_header, chunks, dispatch_source};
+    // Sources -> work dir.
+    std::error_code ec;
+    fs::create_directories(work_dir, ec);
+    if (ec) {
+        std::cerr << "[macky_recomp] cannot create " << work_dir << ": " << ec.message() << "\n";
+        return 1;
+    }
+    const fs::path wd(work_dir);
+    bool header_changed = false, changed = false;
+    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed)) {
+        std::cerr << "[macky_recomp] cannot write module_common.hpp\n";
+        return 1;
+    }
+    struct Unit {
+        fs::path src, obj;
+        bool dirty = false;
+    };
+    std::vector<Unit> units;
+    auto add_unit = [&](const std::string& name, const std::string& content) {
+        Unit u{wd / (name + ".cpp"), wd / (name + ".o")};
+        if (!WriteIfChanged(u.src, content, changed)) return false;
+        u.dirty = changed || header_changed || !fs::exists(u.obj, ec);
+        units.push_back(u);
+        return true;
+    };
+    for (size_t i = 0; i < mod.chunks.size(); ++i) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "chunk_%04zu", i);
+        if (!add_unit(name, mod.chunks[i])) return 1;
+    }
+    if (!add_unit("dispatch", mod.dispatch_source)) return 1;
+    for (const auto& entry : fs::directory_iterator(wd, ec)) { // chunks left over from a bigger build
+        const std::string n = entry.path().filename().string();
+        if (n.rfind("chunk_", 0) != 0) continue;
+        const fs::path stem = wd / entry.path().stem();
+        bool live = false;
+        for (const auto& u : units) live = live || (u.src.parent_path() / u.src.stem()) == stem;
+        if (!live) fs::remove(entry.path(), ec);
+    }
+
+    const char* cxx_env = std::getenv("CXX");
+    const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
+    const std::string cflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
+
+    size_t dirty = 0;
+    for (const auto& u : units) dirty += u.dirty;
+    const unsigned workers = static_cast<unsigned>(std::min<size_t>(jobs, std::max<size_t>(dirty, 1)));
+    std::cout << "  " << units.size() << " translation units (" << mod.chunks.size() << " chunks of <= " << chunk_funcs
+              << " functions + dispatch), " << dirty << " to compile with " << workers << " jobs\n" << std::flush;
+
+    const auto t_cc = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0}, done{0};
+    std::atomic<bool> failed{false};
+    std::mutex log_mu;
+    std::vector<std::thread> pool;
+    for (unsigned w = 0; w < workers; ++w) {
+        pool.emplace_back([&]() {
+            for (size_t i; (i = next.fetch_add(1)) < units.size() && !failed.load();) {
+                const Unit& u = units[i];
+                if (!u.dirty) continue;
+                const fs::path log = fs::path(u.obj).replace_extension(".log");
+                const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
+                const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
+                                        Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
+                if (RunShell(cmd) != 0) {
+                    failed = true;
+                    std::string text;
+                    ReadFile(log, text);
+                    std::lock_guard<std::mutex> lock(log_mu);
+                    std::cerr << "[macky_recomp] compile failed: " << u.src << "\n" << text.substr(0, 4000) << "\n";
+                    continue;
+                }
+                std::error_code e;
+                fs::rename(tmp_obj, u.obj, e);
+                fs::remove(log, e);
+                const size_t n = done.fetch_add(1) + 1;
+                std::lock_guard<std::mutex> lock(log_mu);
+                std::cout << "\r  compiled " << n << "/" << dirty << std::flush;
+                report("compile", n, dirty);
+            }
+        });
+    }
+    for (auto& t : pool) t.join();
+    if (dirty) std::cout << "\n";
+    if (failed) return 1;
+    const double cc_s = Seconds(t_cc);
+
+    // Link to a temporary name and rename: a half-written module is never loadable.
+    const auto t_link = std::chrono::steady_clock::now();
+    report("link", 0, 1);
+    fs::path out_path(out);
+    if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
+    const std::string tmp_out = out + ".tmp";
+    std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
+    for (const auto& u : units) link += " " + Quote(u.obj.string());
+    if (RunShell(link) != 0) {
+        std::cerr << "[macky_recomp] link failed\n";
+        return 1;
+    }
+    fs::rename(tmp_out, out, ec);
+    if (ec) {
+        std::cerr << "[macky_recomp] cannot move module to " << out << ": " << ec.message() << "\n";
+        return 1;
+    }
+    const double link_s = Seconds(t_link);
+    std::cout << "  compile " << cc_s << " s, link " << Seconds(t_link) << " s\n";
+    report("link", 1, 1);
+    return 0;
+}
+
+// PE32+ (x86-64): every .pdata function plus call targets, translated in one run (docs/x64-aot.md).
+int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string& work_dir, const std::string& out, size_t max_funcs,
+           size_t chunk_funcs, unsigned jobs, const std::function<void(const char*, size_t, size_t)>& report,
+           std::chrono::steady_clock::time_point t_start) {
+    macky::X64LiftOptions opt;
+    opt.max_functions = max_funcs;
+    opt.functions_per_chunk = chunk_funcs;
+    const auto t_lift = std::chrono::steady_clock::now();
+    const macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe, opt);
+    if (!mod.success) {
+        std::cerr << "[macky_recomp] x64 lift failed: " << mod.error << "\n";
+        return 1;
+    }
+    const auto& st = mod.stats;
+    auto pct = [](uint64_t a, uint64_t b) {
+        char t[32];
+        std::snprintf(t, sizeof(t), "%.1f %%", b ? 100.0 * static_cast<double>(a) / static_cast<double>(b) : 0.0);
+        return std::string(t);
+    };
+    std::cout << "[macky_recomp] " << exe << " (PE32+, x86-64)\n"
+              << "  .pdata: " << st.pdata_entries << " RUNTIME_FUNCTION | roots " << st.roots << " (" << st.roots_from_calls
+              << " call targets without .pdata)\n"
+              << "  translated " << st.functions << " functions (" << st.pdata_translated << " from .pdata = "
+              << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.too_big << " too big, " << st.empty
+              << " not decodable at the entry, in " << Seconds(t_lift) << " s\n"
+              << "  instructions " << st.instructions << ": native " << st.native << " (" << pct(st.native, st.instructions)
+              << "), step hook " << st.stepped << " (" << pct(st.stepped, st.instructions) << "), exits " << st.exits << "\n"
+              << "  decoded " << st.decoded_bytes / 1024 << " of " << st.code_bytes / 1024 << " KB of code ("
+              << pct(st.decoded_bytes, st.code_bytes) << ") | native entries " << st.leaders << "\n";
+    std::vector<std::pair<uint64_t, std::string>> ranked;
+    for (const auto& [k, v] : st.stepped_opcodes) ranked.emplace_back(v, k);
+    std::sort(ranked.rbegin(), ranked.rend());
+    std::cout << "  top step-hook opcodes:";
+    for (size_t i = 0; i < std::min<size_t>(14, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
+    std::cout << "\n" << std::flush;
+    report("analyze", 1, 1);
+    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report)) return rc;
+    std::error_code ec;
+    const auto size = fs::file_size(out, ec);
+    char h[40];
+    std::snprintf(h, sizeof(h), "%016llx", static_cast<unsigned long long>(macky::X64Lifter::ImageCodeHash(pe)));
+    std::cout << "  total " << Seconds(t_start) << " s\n  module " << out << ": " << (size / 1024) << " KB, " << st.leaders
+              << " native entries, ABI " << Hex(macky::X64Lifter::ModuleAbiVersion()) << ", image hash " << h << "\n";
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::string exe, coverage_dir, out, work_dir, image_snapshot;
     std::vector<std::string> extra_sections;
@@ -169,6 +338,13 @@ int main(int argc, char** argv) {
     };
     report("analyze", 0, 1);
 
+    {
+        macky::Pe64Image pe64;
+        if (pe64.LoadFromFile(exe)) {
+            if (static_mode && !coverage_dir.empty()) std::cerr << "[macky_recomp] PE32+: --coverage is ignored (.pdata names every function)\n";
+            return RunX64(pe64, exe, work_dir, out, max_funcs, chunk_funcs, jobs, report, t_start);
+        }
+    }
     macky::PeImage pe;
     if (!pe.LoadFromFile(exe)) {
         std::cerr << "[macky_recomp] cannot load PE32: " << exe << "\n";
@@ -366,114 +542,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Sources -> work dir.
+    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report)) return rc;
     std::error_code ec;
-    fs::create_directories(work_dir, ec);
-    if (ec) {
-        std::cerr << "[macky_recomp] cannot create " << work_dir << ": " << ec.message() << "\n";
-        return 1;
-    }
-    const fs::path wd(work_dir);
-    bool header_changed = false, changed = false;
-    if (!WriteIfChanged(wd / "module_common.hpp", mod.common_header, header_changed)) {
-        std::cerr << "[macky_recomp] cannot write module_common.hpp\n";
-        return 1;
-    }
-    struct Unit {
-        fs::path src, obj;
-        bool dirty = false;
-    };
-    std::vector<Unit> units;
-    auto add_unit = [&](const std::string& name, const std::string& content) {
-        Unit u{wd / (name + ".cpp"), wd / (name + ".o")};
-        if (!WriteIfChanged(u.src, content, changed)) return false;
-        u.dirty = changed || header_changed || !fs::exists(u.obj, ec);
-        units.push_back(u);
-        return true;
-    };
-    for (size_t i = 0; i < mod.chunks.size(); ++i) {
-        char name[32];
-        std::snprintf(name, sizeof(name), "chunk_%04zu", i);
-        if (!add_unit(name, mod.chunks[i])) return 1;
-    }
-    if (!add_unit("dispatch", mod.dispatch_source)) return 1;
-    for (const auto& entry : fs::directory_iterator(wd, ec)) { // chunks left over from a bigger build
-        const std::string n = entry.path().filename().string();
-        if (n.rfind("chunk_", 0) != 0) continue;
-        const fs::path stem = wd / entry.path().stem();
-        bool live = false;
-        for (const auto& u : units) live = live || (u.src.parent_path() / u.src.stem()) == stem;
-        if (!live) fs::remove(entry.path(), ec);
-    }
-
-    const char* cxx_env = std::getenv("CXX");
-    const std::string cxx = cxx_env && *cxx_env ? cxx_env : "clang++";
-    const std::string cflags = "-std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(work_dir);
-
-    size_t dirty = 0;
-    for (const auto& u : units) dirty += u.dirty;
-    const unsigned workers = static_cast<unsigned>(std::min<size_t>(jobs, std::max<size_t>(dirty, 1)));
-    std::cout << "  " << units.size() << " translation units (" << mod.chunks.size() << " chunks of <= " << chunk_funcs
-              << " functions + dispatch), " << dirty << " to compile with " << workers << " jobs\n" << std::flush;
-
-    const auto t_cc = std::chrono::steady_clock::now();
-    std::atomic<size_t> next{0}, done{0};
-    std::atomic<bool> failed{false};
-    std::mutex log_mu;
-    std::vector<std::thread> pool;
-    for (unsigned w = 0; w < workers; ++w) {
-        pool.emplace_back([&]() {
-            for (size_t i; (i = next.fetch_add(1)) < units.size() && !failed.load();) {
-                const Unit& u = units[i];
-                if (!u.dirty) continue;
-                const fs::path log = fs::path(u.obj).replace_extension(".log");
-                const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
-                const std::string cmd = cxx + " " + cflags + " -c " + Quote(u.src.string()) + " -o " +
-                                        Quote(tmp_obj.string()) + " > " + Quote(log.string()) + " 2>&1";
-                if (RunShell(cmd) != 0) {
-                    failed = true;
-                    std::string text;
-                    ReadFile(log, text);
-                    std::lock_guard<std::mutex> lock(log_mu);
-                    std::cerr << "[macky_recomp] compile failed: " << u.src << "\n" << text.substr(0, 4000) << "\n";
-                    continue;
-                }
-                std::error_code e;
-                fs::rename(tmp_obj, u.obj, e);
-                fs::remove(log, e);
-                const size_t n = done.fetch_add(1) + 1;
-                std::lock_guard<std::mutex> lock(log_mu);
-                std::cout << "\r  compiled " << n << "/" << dirty << std::flush;
-                report("compile", n, dirty);
-            }
-        });
-    }
-    for (auto& t : pool) t.join();
-    if (dirty) std::cout << "\n";
-    if (failed) return 1;
-    const double cc_s = Seconds(t_cc);
-
-    // Link to a temporary name and rename: a half-written module is never loadable.
-    const auto t_link = std::chrono::steady_clock::now();
-    report("link", 0, 1);
-    fs::path out_path(out);
-    if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
-    const std::string tmp_out = out + ".tmp";
-    std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
-    for (const auto& u : units) link += " " + Quote(u.obj.string());
-    if (RunShell(link) != 0) {
-        std::cerr << "[macky_recomp] link failed\n";
-        return 1;
-    }
-    fs::rename(tmp_out, out, ec);
-    if (ec) {
-        std::cerr << "[macky_recomp] cannot move module to " << out << ": " << ec.message() << "\n";
-        return 1;
-    }
-    const double link_s = Seconds(t_link);
-    report("link", 1, 1);
     const auto size = fs::file_size(out, ec);
-    std::cout << "  compile " << cc_s << " s, link " << link_s << " s, total " << Seconds(t_start) << " s\n"
+    std::cout << "  total " << Seconds(t_start) << " s\n"
               << "  module " << out << ": " << (size / 1024) << " KB, " << mod.entries.size()
               << " native entries, ABI " << Hex(macky::X86StaticLifter::ModuleAbiVersion()) << ", image hash "
               << Hex(macky::X86StaticLifter::ImageCodeHash(pe)) << "\n";

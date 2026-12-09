@@ -1,0 +1,1335 @@
+// x86-64 -> C++ lifter for X64HybridExecutor native modules. Design: docs/x64-aot.md.
+//
+// Generated function contract (RuntimePrelude):
+//   int F_<va>(X64State* s): entered with s->rip at one of its block starts and the full guest state in
+//   *s. Returns kX64Ret (a RET popped s->rip), kX64Exit (continue in the executor at s->rip),
+//   kX64ExitInterp (the executor interprets the instruction at s->rip first) or kX64Stop (a nested run
+//   stopped the program). Registers live in locals r0..r15 and the arithmetic flags in six bools; they
+//   are written back to *s at every boundary (hooks, exits, returns).
+
+#include "macky/x64_recomp/x64_lifter.hpp"
+
+#include "macky/x64_recomp/x64_native_abi.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace macky {
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// Image bytes as mapped (executable sections only).
+struct ExecSection {
+    uint64_t begin = 0, end = 0; // VA, end = begin + mapped bytes
+    const uint8_t* data = nullptr;
+};
+
+class Image {
+public:
+    explicit Image(const Pe64Image& pe) : base_(pe.ImageBase()) {
+        const auto& raw = pe.RawBytes();
+        for (const auto& s : pe.Sections()) {
+            if (!s.IsExecutable() && !s.ContainsCode()) continue;
+            if (s.raw_size == 0 || s.raw_offset >= raw.size()) continue;
+            uint64_t n = std::min<uint64_t>(s.raw_size, raw.size() - s.raw_offset);
+            if (s.virtual_size) n = std::min<uint64_t>(n, s.virtual_size);
+            secs_.push_back({base_ + s.virtual_address, base_ + s.virtual_address + n, raw.data() + s.raw_offset});
+        }
+    }
+    // Pointer to va and how many bytes follow it inside the same section; null if va is not code.
+    const uint8_t* At(uint64_t va, size_t& avail) const {
+        for (const auto& s : secs_) {
+            if (va >= s.begin && va < s.end) {
+                avail = static_cast<size_t>(s.end - va);
+                return s.data + (va - s.begin);
+            }
+        }
+        avail = 0;
+        return nullptr;
+    }
+    bool IsCode(uint64_t va) const {
+        size_t n;
+        return At(va, n) != nullptr;
+    }
+    uint64_t Base() const { return base_; }
+    const std::vector<ExecSection>& Sections() const { return secs_; }
+
+private:
+    uint64_t base_;
+    std::vector<ExecSection> secs_;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Decoder (lengths for all of x86-64 that compilers emit; operands for the translated subset).
+struct Insn {
+    uint64_t va = 0;
+    int len = 0; // 0: unknown length (leave to the interpreter)
+    bool o16 = false, a32 = false, rep = false, repne = false, lock = false;
+    uint8_t rex = 0;
+    bool has_rex = false;
+    int seg = -1;  // 4 fs, 5 gs
+    int map = 0;   // 0 one-byte, 1 0F, 2 0F38, 3 0F3A, 5.. VEX (4 + mmmmm)
+    uint8_t op = 0;
+    bool modrm = false;
+    int mod = 0, reg = 0, rm = 0; // reg with REX.R; rm with REX.B (register form)
+    int base = -1, index = -1, scale = 0;
+    int64_t disp = 0;
+    bool riprel = false;
+    int64_t imm = 0; // sign-extended from its size
+    int immsz = 0;
+    bool fall_tail = false; // falls through to code outside this function
+
+    uint64_t Next() const { return va + static_cast<uint64_t>(len); }
+    bool W() const { return (rex & 8) != 0; }
+    bool Mem() const { return modrm && mod != 3; }
+};
+
+bool Invalid64(uint8_t o) {
+    switch (o) {
+        case 0x06: case 0x07: case 0x0E: case 0x16: case 0x17: case 0x1E: case 0x1F: case 0x27: case 0x2F:
+        case 0x37: case 0x3F: case 0x60: case 0x61: case 0x62: case 0x82: case 0x9A: case 0xCE: case 0xD4:
+        case 0xD5: case 0xD6: case 0xEA:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool HasModrm0(uint8_t o) {
+    if (o < 0x40) return (o & 7) < 4;
+    if (o >= 0x80 && o <= 0x8F) return true;
+    if (o >= 0xD0 && o <= 0xD3) return true;
+    if (o >= 0xD8 && o <= 0xDF) return true;
+    switch (o) {
+        case 0x63: case 0x69: case 0x6B: case 0xC0: case 0xC1: case 0xC6: case 0xC7: case 0xF6: case 0xF7: case 0xFE: case 0xFF:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool Invalid0F(uint8_t o) {
+    switch (o) {
+        case 0x04: case 0x0A: case 0x0C: case 0x0F: case 0x24: case 0x25: case 0x26: case 0x27: case 0x36: case 0x39:
+        case 0x3B: case 0x3C: case 0x3D: case 0x3E: case 0x3F: case 0xA6: case 0xA7:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool HasModrm0F(uint8_t o) {
+    if (o >= 0x30 && o <= 0x37) return false;
+    if (o >= 0x80 && o <= 0x8F) return false;
+    if (o >= 0xC8 && o <= 0xCF) return false;
+    switch (o) {
+        case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x0B: case 0x0E: case 0x77: case 0xA0: case 0xA1:
+        case 0xA2: case 0xA8: case 0xA9: case 0xAA:
+            return false;
+        default:
+            return true;
+    }
+}
+
+bool Imm8_0F(uint8_t o) {
+    return (o >= 0x70 && o <= 0x73) || o == 0xA4 || o == 0xAC || o == 0xBA || o == 0xC2 || o == 0xC4 || o == 0xC5 || o == 0xC6;
+}
+
+bool Decode(const uint8_t* p, size_t avail, uint64_t va, Insn& d) {
+    d = Insn{};
+    d.va = va;
+    size_t i = 0;
+    const size_t lim = std::min<size_t>(avail, 15);
+    auto more = [&](size_t n) { return i + n <= lim; };
+    // Legacy prefixes, then at most one REX right before the opcode.
+    for (;;) {
+        if (!more(1)) return false;
+        const uint8_t b = p[i];
+        if (b == 0x66) d.o16 = true;
+        else if (b == 0x67) d.a32 = true;
+        else if (b == 0xF2) { d.repne = true; d.rep = false; }
+        else if (b == 0xF3) { d.rep = true; d.repne = false; }
+        else if (b == 0xF0) d.lock = true;
+        else if (b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) {}
+        else if (b == 0x64) d.seg = 4;
+        else if (b == 0x65) d.seg = 5;
+        else break;
+        ++i;
+    }
+    if (more(1) && (p[i] & 0xF0) == 0x40) {
+        d.rex = p[i] & 0x0F;
+        d.has_rex = true;
+        ++i;
+    }
+    if (!more(1)) return false;
+    uint8_t o = p[i++];
+    int immsz = 0;
+    bool imm_extra_byte = false; // ENTER: imm16 + imm8
+    if (o == 0x0F) {
+        if (!more(1)) return false;
+        o = p[i++];
+        if (o == 0x38 || o == 0x3A) {
+            d.map = o == 0x38 ? 2 : 3;
+            if (!more(1)) return false;
+            d.op = p[i++];
+            d.modrm = true;
+            immsz = d.map == 3 ? 1 : 0;
+        } else {
+            if (Invalid0F(o)) return false;
+            d.map = 1;
+            d.op = o;
+            d.modrm = HasModrm0F(o);
+            if (o >= 0x80 && o <= 0x8F) immsz = 4;
+            else if (Imm8_0F(o)) immsz = 1;
+        }
+    } else if (o == 0xC4 || o == 0xC5) {
+        if (d.has_rex || d.o16 || d.rep || d.repne || d.lock) return false; // VEX after these is #UD
+        int mmmmm = 1;
+        if (o == 0xC5) {
+            if (!more(1)) return false;
+            const uint8_t v1 = p[i++];
+            if (!(v1 & 0x80)) d.rex |= 4;
+        } else {
+            if (!more(2)) return false;
+            const uint8_t v1 = p[i++], v2 = p[i++];
+            if (!(v1 & 0x80)) d.rex |= 4;
+            if (!(v1 & 0x40)) d.rex |= 2;
+            if (!(v1 & 0x20)) d.rex |= 1;
+            if (v2 & 0x80) d.rex |= 8;
+            mmmmm = v1 & 0x1F;
+            if (mmmmm < 1 || mmmmm > 3) return false;
+        }
+        if (!more(1)) return false;
+        d.map = 4 + mmmmm;
+        d.op = p[i++];
+        d.modrm = !(mmmmm == 1 && d.op == 0x77);
+        if (mmmmm == 3) immsz = 1;
+        else if (mmmmm == 1 && Imm8_0F(d.op) && d.op != 0xA4 && d.op != 0xAC && d.op != 0xBA) immsz = 1;
+    } else {
+        if (Invalid64(o)) return false;
+        d.map = 0;
+        d.op = o;
+        d.modrm = HasModrm0(o);
+        if (o == 0x8F && more(1) && ((p[i] >> 3) & 7) != 0) return false; // XOP
+        const int z = d.o16 ? 2 : 4;
+        if (o < 0x40 && (o & 7) == 4) immsz = 1;
+        else if (o < 0x40 && (o & 7) == 5) immsz = z;
+        else if (o >= 0x70 && o <= 0x7F) immsz = 1;
+        else if (o >= 0xB0 && o <= 0xB7) immsz = 1;
+        else if (o >= 0xB8 && o <= 0xBF) immsz = (d.rex & 8) ? 8 : z;
+        else if (o >= 0xE0 && o <= 0xE7) immsz = 1;
+        else if (o >= 0xA0 && o <= 0xA3) immsz = d.a32 ? 4 : 8;
+        else {
+            switch (o) {
+                case 0x68: case 0x69: case 0x81: case 0xA9: case 0xC7: immsz = z; break;
+                case 0x6A: case 0x6B: case 0x80: case 0x83: case 0xA8: case 0xC0: case 0xC1: case 0xC6: case 0xCD: case 0xEB:
+                    immsz = 1; break;
+                case 0xC2: case 0xCA: immsz = 2; break;
+                case 0xC8: immsz = 2; imm_extra_byte = true; break;
+                case 0xE8: case 0xE9: immsz = 4; break;
+                default: break;
+            }
+        }
+    }
+    if (d.modrm) {
+        if (!more(1)) return false;
+        const uint8_t m = p[i++];
+        d.mod = m >> 6;
+        d.reg = ((m >> 3) & 7) | ((d.rex & 4) ? 8 : 0);
+        const int rml = m & 7;
+        if (d.mod == 3) {
+            d.rm = rml | ((d.rex & 1) ? 8 : 0);
+        } else {
+            if (rml == 4) {
+                if (!more(1)) return false;
+                const uint8_t sib = p[i++];
+                d.scale = sib >> 6;
+                const int idx = ((sib >> 3) & 7) | ((d.rex & 2) ? 8 : 0);
+                d.index = idx == 4 ? -1 : idx;
+                const int bl = sib & 7;
+                if (bl == 5 && d.mod == 0) {
+                    d.base = -1;
+                    if (!more(4)) return false;
+                    int32_t v;
+                    std::memcpy(&v, p + i, 4);
+                    d.disp = v;
+                    i += 4;
+                } else {
+                    d.base = bl | ((d.rex & 1) ? 8 : 0);
+                }
+            } else if (rml == 5 && d.mod == 0) {
+                d.riprel = true;
+                if (!more(4)) return false;
+                int32_t v;
+                std::memcpy(&v, p + i, 4);
+                d.disp = v;
+                i += 4;
+            } else {
+                d.base = rml | ((d.rex & 1) ? 8 : 0);
+            }
+            if (d.mod == 1) {
+                if (!more(1)) return false;
+                d.disp = static_cast<int8_t>(p[i++]);
+            } else if (d.mod == 2) {
+                if (!more(4)) return false;
+                int32_t v;
+                std::memcpy(&v, p + i, 4);
+                d.disp = v;
+                i += 4;
+            }
+        }
+        if (d.map == 0 && (d.op == 0xF6 || d.op == 0xF7) && (d.reg & 7) < 2) immsz = d.op == 0xF6 ? 1 : (d.o16 ? 2 : 4);
+    }
+    if (immsz) {
+        if (!more(static_cast<size_t>(immsz))) return false;
+        uint64_t v = 0;
+        std::memcpy(&v, p + i, static_cast<size_t>(immsz));
+        i += static_cast<size_t>(immsz);
+        if (immsz < 8) {
+            const int sh = 64 - 8 * immsz;
+            d.imm = static_cast<int64_t>(v << sh) >> sh;
+        } else {
+            d.imm = static_cast<int64_t>(v);
+        }
+        d.immsz = immsz;
+    }
+    if (imm_extra_byte) {
+        if (!more(1)) return false;
+        ++i;
+    }
+    d.len = static_cast<int>(i);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Control-flow classification.
+enum class Flow { Normal, Jcc, Jmp, Call, CallInd, JmpInd, Ret, Exit, Loop };
+
+Flow Classify(const Insn& d, uint64_t& target) {
+    target = 0;
+    if (d.len == 0) return Flow::Exit;
+    if (d.map == 0) {
+        const uint8_t o = d.op;
+        if (o >= 0x70 && o <= 0x7F) { target = d.Next() + d.imm; return Flow::Jcc; }
+        if (o >= 0xE0 && o <= 0xE3) { target = d.Next() + d.imm; return Flow::Loop; }
+        switch (o) {
+            case 0xEB: case 0xE9: target = d.Next() + d.imm; return Flow::Jmp;
+            case 0xE8: target = d.Next() + d.imm; return Flow::Call;
+            case 0xC2: case 0xC3: return Flow::Ret;
+            case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCF: case 0xF4: return Flow::Exit;
+            case 0xFF:
+                switch (d.reg & 7) {
+                    case 2: return Flow::CallInd;
+                    case 4: return Flow::JmpInd;
+                    case 3: case 5: case 7: return Flow::Exit;
+                    default: break;
+                }
+                break;
+            default: break;
+        }
+        return Flow::Normal;
+    }
+    if (d.map == 1) {
+        if (d.op >= 0x80 && d.op <= 0x8F) { target = d.Next() + d.imm; return Flow::Jcc; }
+        if (d.op == 0x0B || d.op == 0xB9 || d.op == 0xFF || d.op == 0x07 || d.op == 0x35 || d.op == 0x34) return Flow::Exit; // ud2 ud1 ud0 sysret sysexit sysenter
+    }
+    return Flow::Normal;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Roots and function decoding.
+struct Roots {
+    std::map<uint64_t, uint64_t> range; // entry -> end (pdata end, or 0 = up to the next root)
+    std::set<uint64_t> pdata;           // entries that came from .pdata
+
+    uint64_t EndOf(uint64_t entry) const {
+        auto it = range.find(entry);
+        if (it == range.end()) return entry;
+        if (it->second) return it->second;
+        auto nx = std::next(it);
+        return nx == range.end() ? ~0ull : nx->first;
+    }
+    bool IsRoot(uint64_t va) const { return range.count(va) != 0; }
+};
+
+struct FnCode {
+    uint64_t entry = 0, end = 0;
+    std::map<uint64_t, Insn> insns;
+    std::set<uint64_t> leaders;
+    std::set<uint64_t> back_targets;   // targets of backward branches (resume after a budget exit)
+    std::set<uint64_t> resume;         // registered entries
+    std::vector<uint64_t> calls;       // call rel32 targets
+    bool ok = false;
+};
+
+bool DecodeFunction(const Image& img, const Roots& roots, uint64_t entry, size_t max_insns, FnCode& f) {
+    f = FnCode{};
+    f.entry = entry;
+    f.end = roots.EndOf(entry);
+    auto in_fn = [&](uint64_t t) { return t >= entry && t < f.end && img.IsCode(t) && (t == entry || !roots.IsRoot(t)); };
+    std::vector<uint64_t> work{entry};
+    f.leaders.insert(entry);
+    f.resume.insert(entry);
+    while (!work.empty()) {
+        uint64_t a = work.back();
+        work.pop_back();
+        for (;;) {
+            if (f.insns.count(a)) break;
+            // Starts inside an instruction already decoded: overlapping code, not translated.
+            auto after = f.insns.lower_bound(a);
+            if (after != f.insns.begin()) {
+                auto prev = std::prev(after);
+                if (prev->second.len && prev->second.Next() > a) return false;
+            }
+            size_t avail = 0;
+            const uint8_t* p = img.At(a, avail);
+            Insn d;
+            if (!p || !Decode(p, avail, a, d)) {
+                d = Insn{};
+                d.va = a;
+                d.len = 0;
+            }
+            if (d.len && after != f.insns.end() && d.Next() > after->first) return false;
+            f.insns[a] = d;
+            if (f.insns.size() > max_insns) return false;
+            uint64_t t = 0;
+            const Flow fl = Classify(d, t);
+            bool stop = false;
+            switch (fl) {
+                case Flow::Jcc: case Flow::Loop:
+                    if (in_fn(t)) {
+                        f.leaders.insert(t);
+                        work.push_back(t);
+                        if (t <= a) { f.back_targets.insert(t); f.resume.insert(t); }
+                    }
+                    f.leaders.insert(d.Next());
+                    break;
+                case Flow::Jmp:
+                    if (in_fn(t)) {
+                        f.leaders.insert(t);
+                        work.push_back(t);
+                        if (t <= a) { f.back_targets.insert(t); f.resume.insert(t); }
+                    }
+                    stop = true;
+                    break;
+                case Flow::Call:
+                    if (img.IsCode(t)) f.calls.push_back(t);
+                    f.leaders.insert(d.Next());
+                    f.resume.insert(d.Next());
+                    break;
+                case Flow::CallInd:
+                    f.leaders.insert(d.Next());
+                    f.resume.insert(d.Next());
+                    break;
+                case Flow::JmpInd: case Flow::Ret: case Flow::Exit:
+                    stop = true;
+                    break;
+                case Flow::Normal:
+                    break;
+            }
+            if (stop) break;
+            const uint64_t n = d.Next();
+            if (!in_fn(n) || n == entry) {
+                f.insns[a].fall_tail = true;
+                break;
+            }
+            a = n;
+        }
+    }
+    // Branch targets that never became instruction starts stay external (checked at emission).
+    for (auto it = f.leaders.begin(); it != f.leaders.end();) {
+        if (!f.insns.count(*it)) it = f.leaders.erase(it);
+        else ++it;
+    }
+    f.ok = !f.insns.empty() && f.insns.begin()->second.len != 0;
+    return f.ok;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Emission.
+std::string Hex(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "0x%llxull", static_cast<unsigned long long>(v));
+    return b;
+}
+std::string HexName(uint64_t v) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+std::string Reg(int r) { return "r" + std::to_string(r); }
+
+const char* kCond[16] = {"of", "!of", "cf", "!cf", "zf", "!zf", "(cf||zf)", "!(cf||zf)",
+                         "sf", "!sf", "pf", "!pf", "(sf!=of)", "(sf==of)", "(zf||sf!=of)", "(!zf&&sf==of)"};
+
+struct Ctx {
+    const Image& img;
+    const std::unordered_map<uint64_t, uint32_t>& fn_index;
+    X64LiftStats& st;
+    std::set<uint64_t>& callees; // referenced F_ functions (declarations)
+};
+
+class FnEmitter {
+public:
+    FnEmitter(Ctx& c, const FnCode& f, std::string& out) : c_(c), f_(f), o_(out) {}
+
+    void Emit() {
+        const std::string name = "F_" + HexName(f_.entry);
+        o_ += "int " + name + "(X64State* __restrict sp) {\n  X64State& s = *sp;\n"
+              "  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < s.host_stack_guard, 0)) return kX64ExitInterp;\n"
+              "  MX_LOCALS\n  switch (s.rip) {\n";
+        // Entry switch: only where the executor may enter (entry, call return sites, loop heads).
+        for (uint64_t l : f_.resume) {
+            if (f_.leaders.count(l)) o_ += "    case " + Hex(l) + ": goto L_" + HexName(l) + ";\n";
+        }
+        o_ += "    default: return kX64Exit;\n  }\n";
+        // Block instruction counts: instructions from each leader to the next one.
+        std::map<uint64_t, uint32_t> counts;
+        {
+            uint64_t cur = 0;
+            for (const auto& [va, d] : f_.insns) {
+                if (f_.leaders.count(va)) cur = va;
+                ++counts[cur];
+            }
+        }
+        for (const auto& [va, d] : f_.insns) {
+            if (f_.leaders.count(va)) {
+                o_ += "L_" + HexName(va) + ": s.icount += " + std::to_string(counts[va]) + ";\n";
+            }
+            EmitInsn(d);
+            if (d.fall_tail) Tail(d.Next(), d.va);
+        }
+        o_ += "}\n";
+    }
+
+private:
+    Ctx& c_;
+    const FnCode& f_;
+    std::string& o_;
+    const Insn* d_ = nullptr;
+
+    bool Rex() const { return d_->has_rex; }
+    int Width8(bool byte_op) const { return byte_op ? 8 : d_->W() ? 64 : d_->o16 ? 16 : 32; }
+
+    std::string Rd(int r, int w) const {
+        if (w == 8 && !Rex() && r >= 4 && r < 8) return "((uint64_t)(uint8_t)(" + Reg(r - 4) + " >> 8))";
+        switch (w) {
+            case 8: return "((uint64_t)(uint8_t)" + Reg(r) + ")";
+            case 16: return "((uint64_t)(uint16_t)" + Reg(r) + ")";
+            case 32: return "((uint64_t)(uint32_t)" + Reg(r) + ")";
+            default: return Reg(r);
+        }
+    }
+    std::string Wr(int r, int w, const std::string& v) const {
+        if (w == 8 && !Rex() && r >= 4 && r < 8) {
+            const std::string R = Reg(r - 4);
+            return R + " = (" + R + " & ~0xFF00ull) | ((uint64_t)(uint8_t)(" + v + ") << 8);";
+        }
+        const std::string R = Reg(r);
+        switch (w) {
+            case 8: return R + " = (" + R + " & ~0xFFull) | (uint64_t)(uint8_t)(" + v + ");";
+            case 16: return R + " = (" + R + " & ~0xFFFFull) | (uint64_t)(uint16_t)(" + v + ");";
+            case 32: return R + " = (uint64_t)(uint32_t)(" + v + ");";
+            default: return R + " = (" + v + ");";
+        }
+    }
+    std::string Ea(bool with_seg = true) const {
+        const Insn& d = *d_;
+        std::string e;
+        if (d.riprel) {
+            e = Hex(d.Next() + static_cast<uint64_t>(d.disp));
+        } else {
+            if (d.base >= 0) e = Reg(d.base);
+            if (d.index >= 0) {
+                if (!e.empty()) e += " + ";
+                e += Reg(d.index);
+                if (d.scale) e += " * " + std::to_string(1 << d.scale);
+            }
+            if (d.disp || e.empty()) {
+                if (!e.empty()) e += " + ";
+                e += Hex(static_cast<uint64_t>(d.disp));
+            }
+        }
+        if (d.a32) e = "(uint64_t)(uint32_t)(" + e + ")";
+        if (with_seg && d.seg == 5) e = "(" + e + " + s.gs_base)";
+        if (with_seg && d.seg == 4) e = "(" + e + " + s.fs_base)";
+        return e;
+    }
+    std::string P(int bytes, bool write) const {
+        return "MX_P(" + Ea() + ", " + std::to_string(bytes) + ", " + (write ? "1" : "0") + ", " + Hex(d_->va) + ")";
+    }
+    static std::string Ld(int w) { return "mx_ld" + std::to_string(w); }
+    static std::string St(int w) { return "mx_st" + std::to_string(w); }
+    static std::string Mask(int w) { return w == 64 ? "~0ull" : Hex((1ull << w) - 1); }
+
+    // "uint64_t <var> = r/m;" (memory: through p_, translated for write when rmw).
+    std::string LoadRm(int w, const char* var, bool rmw) const {
+        if (!d_->Mem()) return std::string("uint64_t ") + var + " = " + Rd(d_->rm, w) + ";";
+        return "uint8_t* p_ = " + P(w / 8, rmw) + "; uint64_t " + var + " = " + Ld(w) + "(p_);";
+    }
+    std::string StoreRm(int w, const std::string& v) const {
+        if (!d_->Mem()) return Wr(d_->rm, w, v);
+        return St(w) + "(p_, " + v + ");";
+    }
+    std::string ImmW(int w) const { return Hex(static_cast<uint64_t>(d_->imm) & (w == 64 ? ~0ull : ((1ull << w) - 1))); }
+
+    void Out(uint64_t rip, const char* code) { o_ += "  MX_X(" + Hex(rip) + ", " + code + ")\n"; }
+    void Line(const std::string& s) { o_ += "  { " + s + " }\n"; }
+
+    void Step() {
+        const Insn& d = *d_;
+        ++c_.st.stepped;
+        char k[32];
+        if (d.map == 0) std::snprintf(k, sizeof(k), "%02x", d.op);
+        else if (d.map == 1) std::snprintf(k, sizeof(k), "0f %02x", d.op);
+        else if (d.map == 2) std::snprintf(k, sizeof(k), "0f 38 %02x", d.op);
+        else if (d.map == 3) std::snprintf(k, sizeof(k), "0f 3a %02x", d.op);
+        else std::snprintf(k, sizeof(k), "vex%d %02x", d.map - 4, d.op);
+        std::string key = k;
+        if (d.map == 0 && (d.op == 0xF6 || d.op == 0xF7 || d.op == 0xFF || d.op == 0xFE || d.op == 0xC0 || d.op == 0xC1 ||
+                           (d.op >= 0xD0 && d.op <= 0xD3) || d.op == 0x8F))
+            key += " /" + std::to_string(d.reg & 7);
+        if (d.rep) key = "f3 " + key;
+        if (d.repne) key = "f2 " + key;
+        if (d.o16 && d.map != 0) key = "66 " + key;
+        ++c_.st.stepped_opcodes[key];
+        o_ += "  { MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.step(&s, " + Hex(d.Next()) +
+              "); if (st_) return st_; MX_LOAD(); }\n";
+    }
+
+    // Jump to t: inside the function a goto (with a budget check when backward), else a tail jump.
+    void Jump(uint64_t t, uint64_t from) {
+        if (f_.insns.count(t) && f_.leaders.count(t) && t != f_.entry) {
+            if (t <= from) o_ += "  if (s.icount >= s.budget) MX_X(" + Hex(t) + ", kX64Exit)\n";
+            o_ += "  goto L_" + HexName(t) + ";\n";
+            return;
+        }
+        if (t == f_.entry) { // recursion into its own entry: a loop back to the start
+            o_ += "  if (s.icount >= s.budget) MX_X(" + Hex(t) + ", kX64Exit)\n";
+            o_ += "  goto L_" + HexName(t) + ";\n";
+            return;
+        }
+        Tail(t, from);
+    }
+    void Tail(uint64_t t, uint64_t /*from*/) {
+        o_ += "  {\n";
+        auto it = c_.fn_index.find(t);
+        if (it != c_.fn_index.end()) {
+            c_.callees.insert(t);
+            o_ += "    if (s.fn_ok[" + std::to_string(it->second) + "] == 1) { MX_SPILL(); s.rip = " + Hex(t) + "; return F_" + HexName(t) +
+                  "(&s); }\n";
+        }
+        o_ += "    uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(" + Hex(t) + ", kX64Exit)\n"
+              "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); int st_ = s.call(&s, " + Hex(t) + ", ra_, r4 + 8); if (st_) return st_; return kX64Ret;\n  }\n";
+    }
+    // Pushes the return address, then calls t (an expression) natively or through the hook.
+    void CallTo(const std::string& target_expr, uint64_t direct) {
+        const Insn& d = *d_;
+        o_ += "  { uint64_t ct_ = " + target_expr + "; uint64_t ns_ = r4 - 8; uint8_t* q_ = MX_PA(ns_, 8, 1, " + Hex(d.va) +
+              "); mx_st64(q_, " + Hex(d.Next()) + "); r4 = ns_;\n";
+        auto it = direct ? c_.fn_index.find(direct) : c_.fn_index.end();
+        if (it != c_.fn_index.end()) {
+            c_.callees.insert(direct);
+            o_ += "    if (s.fn_ok[" + std::to_string(it->second) + "] == 1) { MX_SPILL(); s.rip = ct_; int st_ = F_" + HexName(direct) +
+                  "(&s); if (st_ != kX64Ret || s.rip != " + Hex(d.Next()) + ") return st_ == kX64Ret ? kX64Exit : st_; MX_LOAD(); }\n"
+                  "    else ";
+        } else {
+            o_ += "    ";
+        }
+        o_ += "{ MX_SPILL(); int st_ = s.call(&s, ct_, " + Hex(d.Next()) + ", ns_ + 8); if (st_) return st_; MX_LOAD(); }\n  }\n";
+    }
+
+    void EmitInsn(const struct Insn& d);
+    bool Map0(const struct Insn& d);
+    bool Map1(const struct Insn& d);
+};
+
+void FnEmitter::EmitInsn(const struct Insn& d) {
+    d_ = &d;
+    ++c_.st.instructions;
+    if (d.len == 0) {
+        ++c_.st.exits;
+        Out(d.va, "kX64ExitInterp");
+        return;
+    }
+    uint64_t t = 0;
+    const Flow fl = Classify(d, t);
+    switch (fl) {
+        case Flow::Exit:
+            ++c_.st.exits;
+            Out(d.va, "kX64ExitInterp");
+            return;
+        case Flow::Jcc: {
+            ++c_.st.native;
+            const int cc = d.op & 15;
+            o_ += "  if (" + std::string(kCond[cc]) + ") {\n";
+            Jump(t, d.va);
+            o_ += "  }\n";
+            return;
+        }
+        case Flow::Loop: {
+            ++c_.st.native;
+            if (d.o16) { --c_.st.native; Step(); return; }
+            const std::string cx = d.a32 ? "(uint32_t)r1" : "r1";
+            std::string cond;
+            if (d.op == 0xE3) cond = cx + " == 0";
+            else {
+                o_ += d.a32 ? "  r1 = (uint64_t)(uint32_t)(r1 - 1);\n" : "  r1 = r1 - 1;\n";
+                cond = cx + " != 0";
+                if (d.op == 0xE1) cond += " && zf";
+                if (d.op == 0xE0) cond += " && !zf";
+            }
+            o_ += "  if (" + cond + ") {\n";
+            Jump(t, d.va);
+            o_ += "  }\n";
+            return;
+        }
+        case Flow::Jmp:
+            ++c_.st.native;
+            Jump(t, d.va);
+            return;
+        case Flow::Call:
+            ++c_.st.native;
+            CallTo(Hex(t), t);
+            return;
+        case Flow::CallInd: {
+            ++c_.st.native;
+            if (d.Mem()) CallTo("mx_ld64(" + P(8, false) + ")", 0);
+            else CallTo(Rd(d.rm, 64), 0);
+            return;
+        }
+        case Flow::JmpInd: {
+            ++c_.st.native;
+            // Switch tables and computed jumps: the executor runs from the target until this frame returns.
+            const std::string t_ = d.Mem() ? "mx_ld64(" + P(8, false) + ")" : Rd(d.rm, 64);
+            o_ += "  { uint64_t t_ = " + t_ + "; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
+                  "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n";
+            return;
+        }
+        case Flow::Ret: {
+            ++c_.st.native;
+            const uint64_t extra = d.op == 0xC2 ? (static_cast<uint64_t>(d.imm) & 0xFFFF) : 0;
+            if (d.o16) { --c_.st.native; Step(); return; }
+            o_ += "  { uint8_t* q_ = MX_PA(r4, 8, 0, " + Hex(d.va) + "); uint64_t t_ = mx_ld64(q_); r4 += " + Hex(8 + extra) +
+                  "; MX_SPILL(); s.rip = t_; return kX64Ret; }\n";
+            return;
+        }
+        case Flow::Normal:
+            break;
+    }
+    // Prefixes the translated forms never carry (rep/repne on integer ops, 16-bit address size) -> step.
+    bool done = false;
+    if (!d.rep && !d.repne) {
+        if (d.map == 0) done = Map0(d);
+        else if (d.map == 1) done = Map1(d);
+    }
+    if (done) ++c_.st.native;
+    else Step();
+}
+
+bool FnEmitter::Map0(const struct Insn& d) {
+    const uint8_t o = d.op;
+    // ALU r/m forms and accumulator immediates.
+    if (o < 0x40 && (o & 7) < 6) {
+        const int op = o >> 3, form = o & 7;
+        const int w = Width8((form & 1) == 0 && form != 5);
+        const std::string W = std::to_string(w);
+        if (form == 4 || form == 5) {
+            const std::string r = "mx_alu<" + W + ">(" + std::to_string(op) + ", " + Rd(0, w) + ", " + ImmW(w) + ", MXFA)";
+            if (op == 7) Line("(void)" + r + ";");
+            else Line("uint64_t r_ = " + r + "; " + Wr(0, w, "r_"));
+            return true;
+        }
+        const bool to_rm = form < 2;
+        if (to_rm) {
+            std::string s = LoadRm(w, "a_", op != 7) + " uint64_t r_ = mx_alu<" + W + ">(" + std::to_string(op) + ", a_, " + Rd(d.reg, w) + ", MXFA);";
+            if (op != 7) s += " " + StoreRm(w, "r_");
+            Line(s);
+        } else {
+            std::string s = LoadRm(w, "b_", false) + " uint64_t r_ = mx_alu<" + W + ">(" + std::to_string(op) + ", " + Rd(d.reg, w) + ", b_, MXFA);";
+            if (op != 7) s += " " + Wr(d.reg, w, "r_");
+            Line(s);
+        }
+        return true;
+    }
+    if (o == 0x80 || o == 0x81 || o == 0x83) {
+        const int w = Width8(o == 0x80);
+        const int op = d.reg & 7;
+        std::string s = LoadRm(w, "a_", op != 7) + " uint64_t r_ = mx_alu<" + std::to_string(w) + ">(" + std::to_string(op) + ", a_, " + ImmW(w) + ", MXFA);";
+        if (op != 7) s += " " + StoreRm(w, "r_");
+        Line(s);
+        return true;
+    }
+    if (o == 0x84 || o == 0x85) {
+        const int w = Width8(o == 0x84);
+        Line(LoadRm(w, "a_", false) + " (void)mx_logic<" + std::to_string(w) + ">(a_ & " + Rd(d.reg, w) + ", MXFA);");
+        return true;
+    }
+    if (o == 0xA8 || o == 0xA9) {
+        const int w = Width8(o == 0xA8);
+        Line("(void)mx_logic<" + std::to_string(w) + ">(" + Rd(0, w) + " & " + ImmW(w) + ", MXFA);");
+        return true;
+    }
+    if (o == 0x86 || o == 0x87) {
+        const int w = Width8(o == 0x86);
+        Line(LoadRm(w, "a_", true) + " uint64_t b_ = " + Rd(d.reg, w) + "; " + StoreRm(w, "b_") + " " + Wr(d.reg, w, "a_"));
+        return true;
+    }
+    if (o >= 0x88 && o <= 0x8B) {
+        const int w = Width8((o & 1) == 0);
+        if (o <= 0x89) {
+            if (d.Mem()) Line("uint8_t* p_ = " + P(w / 8, true) + "; " + St(w) + "(p_, " + Rd(d.reg, w) + ");");
+            else Line(Wr(d.rm, w, Rd(d.reg, w)));
+        } else {
+            Line(LoadRm(w, "b_", false) + " " + Wr(d.reg, w, "b_"));
+        }
+        return true;
+    }
+    if (o == 0x8D) {
+        if (!d.Mem()) return false;
+        const int w = Width8(false);
+        Line(Wr(d.reg, w, Ea(false)));
+        return true;
+    }
+    if (o == 0x63) {
+        if (!d.W()) return false;
+        Line(LoadRm(32, "b_", false) + " " + Wr(d.reg, 64, "(uint64_t)(int64_t)(int32_t)b_"));
+        return true;
+    }
+    if (o == 0x8F) {
+        if (d.Mem() || d.o16) return false;
+        Line("uint8_t* q_ = MX_PA(r4, 8, 0, " + Hex(d.va) + "); uint64_t v_ = mx_ld64(q_); r4 += 8; " + Wr(d.rm, 64, "v_"));
+        return true;
+    }
+    if (o >= 0x50 && o <= 0x57) {
+        if (d.o16) return false;
+        const int r = (o & 7) | ((d.rex & 1) ? 8 : 0);
+        Line("uint64_t v_ = " + Reg(r) + "; uint64_t ns_ = r4 - 8; uint8_t* q_ = MX_PA(ns_, 8, 1, " + Hex(d.va) + "); mx_st64(q_, v_); r4 = ns_;");
+        return true;
+    }
+    if (o >= 0x58 && o <= 0x5F) {
+        if (d.o16) return false;
+        const int r = (o & 7) | ((d.rex & 1) ? 8 : 0);
+        Line("uint8_t* q_ = MX_PA(r4, 8, 0, " + Hex(d.va) + "); uint64_t v_ = mx_ld64(q_); r4 += 8; " + Reg(r) + " = v_;");
+        return true;
+    }
+    if (o == 0x68 || o == 0x6A) {
+        if (d.o16) return false;
+        Line("uint64_t ns_ = r4 - 8; uint8_t* q_ = MX_PA(ns_, 8, 1, " + Hex(d.va) + "); mx_st64(q_, " + Hex(static_cast<uint64_t>(d.imm)) + "); r4 = ns_;");
+        return true;
+    }
+    if (o >= 0x90 && o <= 0x97) {
+        const int r = (o & 7) | ((d.rex & 1) ? 8 : 0);
+        if (r == 0) {
+            if (d.o16 && !d.W()) return true; // 66 90: nop
+            if (!d.W() && !d.o16) return true; // nop / pause
+            return true;                        // xchg rax, rax
+        }
+        const int w = Width8(false);
+        Line("uint64_t a_ = " + Rd(0, w) + "; uint64_t b_ = " + Rd(r, w) + "; " + Wr(0, w, "b_") + " " + Wr(r, w, "a_"));
+        return true;
+    }
+    if (o == 0x98) {
+        if (d.W()) Line("r0 = (uint64_t)(int64_t)(int32_t)r0;");
+        else if (d.o16) Line(Wr(0, 16, "(uint64_t)(int64_t)(int8_t)r0"));
+        else Line(Wr(0, 32, "(uint64_t)(int64_t)(int16_t)r0"));
+        return true;
+    }
+    if (o == 0x99) {
+        if (d.W()) Line("r2 = (uint64_t)((int64_t)r0 >> 63);");
+        else if (d.o16) Line(Wr(2, 16, "(uint64_t)((int16_t)r0 >> 15)"));
+        else Line(Wr(2, 32, "(uint64_t)((int32_t)r0 >> 31)"));
+        return true;
+    }
+    if (o >= 0xB0 && o <= 0xB7) {
+        const int r = (o & 7) | ((d.rex & 1) ? 8 : 0);
+        Line(Wr(r, 8, ImmW(8)));
+        return true;
+    }
+    if (o >= 0xB8 && o <= 0xBF) {
+        const int r = (o & 7) | ((d.rex & 1) ? 8 : 0);
+        const int w = Width8(false);
+        Line(Wr(r, w, ImmW(w)));
+        return true;
+    }
+    if (o == 0xC0 || o == 0xC1 || (o >= 0xD0 && o <= 0xD3)) {
+        const int op = d.reg & 7;
+        if (op == 2 || op == 3) return false; // rcl / rcr
+        const int w = Width8((o & 1) == 0);
+        std::string cnt = (o == 0xC0 || o == 0xC1) ? std::to_string(d.imm & 0xFF) : (o <= 0xD1 ? std::string("1") : std::string("(unsigned)(uint8_t)r1"));
+        Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_shift<" + std::to_string(w) + ">(" + std::to_string(op) + ", a_, " + cnt + ", MXFA); " + StoreRm(w, "r_"));
+        return true;
+    }
+    if (o == 0xC6 || o == 0xC7) {
+        if ((d.reg & 7) != 0) return false;
+        const int w = Width8(o == 0xC6);
+        if (d.Mem()) Line("uint8_t* p_ = " + P(w / 8, true) + "; " + St(w) + "(p_, " + ImmW(w) + ");");
+        else Line(Wr(d.rm, w, ImmW(w)));
+        return true;
+    }
+    if (o == 0xC9) {
+        if (d.o16) return false;
+        Line("uint8_t* q_ = MX_PA(r5, 8, 0, " + Hex(d.va) + "); uint64_t v_ = mx_ld64(q_); r4 = r5 + 8; r5 = v_;");
+        return true;
+    }
+    if (o == 0xF6 || o == 0xF7) {
+        const int w = Width8(o == 0xF6);
+        const std::string W = std::to_string(w);
+        switch (d.reg & 7) {
+            case 0: case 1:
+                Line(LoadRm(w, "a_", false) + " (void)mx_logic<" + W + ">(a_ & " + ImmW(w) + ", MXFA);");
+                return true;
+            case 2:
+                Line(LoadRm(w, "a_", true) + " " + StoreRm(w, "~a_"));
+                return true;
+            case 3:
+                Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_neg<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
+                return true;
+            case 4: case 5: {
+                const bool sgn = (d.reg & 7) == 5;
+                std::string s = LoadRm(w, "b_", false);
+                if (sgn) s += " __int128 m_ = (__int128)mx_sx<" + W + ">(" + Rd(0, w) + ") * (__int128)mx_sx<" + W + ">(b_);";
+                else s += " __int128 m_ = (__int128)((unsigned __int128)" + Rd(0, w) + " * (unsigned __int128)(b_ & " + Mask(w) + "));";
+                s += " uint64_t lo_ = (uint64_t)m_ & " + Mask(w) + "; uint64_t hi_ = (uint64_t)((unsigned __int128)m_ >> " + W + ") & " + Mask(w) + ";";
+                if (sgn) s += " cf = of = ((__int128)mx_sx<" + W + ">(lo_) != m_);";
+                else s += " cf = of = (hi_ != 0);";
+                if (w == 8) s += " " + Wr(0, 16, "(hi_ << 8) | lo_");
+                else s += " " + Wr(0, w, "lo_") + " " + Wr(2, w, "hi_");
+                Line(s);
+                return true;
+            }
+            default:
+                return false; // div / idiv: #DE in the interpreter
+        }
+    }
+    if (o == 0xFE || o == 0xFF) {
+        const int w = Width8(o == 0xFE);
+        const std::string W = std::to_string(w);
+        switch (d.reg & 7) {
+            case 0:
+                Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_inc<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
+                return true;
+            case 1:
+                Line(LoadRm(w, "a_", true) + " uint64_t r_ = mx_dec<" + W + ">(a_, MXFA); " + StoreRm(w, "r_"));
+                return true;
+            case 6:
+                if (o == 0xFE || d.o16) return false;
+                Line(LoadRm(64, "v_", false) + " uint64_t ns_ = r4 - 8; uint8_t* q_ = MX_PA(ns_, 8, 1, " + Hex(d.va) + "); mx_st64(q_, v_); r4 = ns_;");
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (o == 0x69 || o == 0x6B) {
+        const int w = Width8(false);
+        Line(LoadRm(w, "b_", false) + " uint64_t r_ = mx_imul<" + std::to_string(w) + ">(b_, " + ImmW(w) + ", MXFA); " + Wr(d.reg, w, "r_"));
+        return true;
+    }
+    return false;
+}
+
+bool FnEmitter::Map1(const struct Insn& d) {
+    const uint8_t o = d.op;
+    if (o == 0x1F || (o >= 0x18 && o <= 0x1E) || o == 0x0D) return true; // nop / hint nops / prefetch
+    if (o >= 0x40 && o <= 0x4F) {
+        const int w = Width8(false);
+        std::string s = LoadRm(w, "b_", false) + " if (" + kCond[o & 15] + ") " + Wr(d.reg, w, "b_");
+        if (w == 32) s += " else " + Reg(d.reg) + " = (uint64_t)(uint32_t)" + Reg(d.reg) + ";";
+        Line(s);
+        return true;
+    }
+    if (o >= 0x90 && o <= 0x9F) {
+        if (d.Mem()) Line("uint8_t* p_ = " + P(1, true) + "; mx_st8(p_, " + kCond[o & 15] + " ? 1 : 0);");
+        else Line(Wr(d.rm, 8, std::string(kCond[o & 15]) + " ? 1 : 0"));
+        return true;
+    }
+    if (o == 0xAF) {
+        const int w = Width8(false);
+        Line(LoadRm(w, "b_", false) + " uint64_t r_ = mx_imul<" + std::to_string(w) + ">(" + Rd(d.reg, w) + ", b_, MXFA); " + Wr(d.reg, w, "r_"));
+        return true;
+    }
+    if (o == 0xB6 || o == 0xB7 || o == 0xBE || o == 0xBF) {
+        const int sw = (o & 1) ? 16 : 8;
+        const int w = Width8(false);
+        std::string v = (o >= 0xBE) ? "(uint64_t)mx_sx<" + std::to_string(sw) + ">(b_)" : "b_";
+        Line(LoadRm(sw, "b_", false) + " " + Wr(d.reg, w, v));
+        return true;
+    }
+    if (o >= 0xC8 && o <= 0xCF) {
+        const int r = (o & 7) | ((d.rex & 1) ? 8 : 0);
+        if (d.W()) Line(Reg(r) + " = __builtin_bswap64(" + Reg(r) + ");");
+        else if (d.o16) return false;
+        else Line(Reg(r) + " = (uint64_t)__builtin_bswap32((uint32_t)" + Reg(r) + ");");
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+std::string PreludeText() {
+    std::string p;
+    p += "// Generated by macky_recomp (X64Lifter). Do not edit.\n#include <stdint.h>\n#include <stddef.h>\n";
+    p += MACKY_X64_STR(MACKY_X64_STATE_BODY);
+    p += R"PRE(
+#define MXI static inline __attribute__((always_inline))
+#define MXFA cf, pf, af, zf, sf, of
+#define MXF bool& cf, bool& pf, bool& af, bool& zf, bool& sf, bool& of
+// Window 0 is the most recently used one: inline check of it only, the rest out of line (an inlined
+// 8-window loop at every access made clang unroll it thousands of times per function).
+static __attribute__((noinline)) uint8_t* mx_tr_slow(X64State& s, uint64_t va, uint64_t n, int w) {
+    for (int i = 1; i < 8; ++i) {
+        const X64Window c = s.win[i];
+        const uint64_t off = va - c.base;
+        if (off < c.size && n <= c.size - off) { s.win[i] = s.win[0]; s.win[0] = c; return c.host + off; }
+    }
+    return s.translate(&s, va, n, w);
+}
+MXI uint8_t* mx_tr(X64State& s, uint64_t va, uint64_t n, int w) {
+    const uint64_t off = va - s.win[0].base;
+    if (__builtin_expect(off < s.win[0].size && n <= s.win[0].size - off, 1)) return s.win[0].host + off;
+    return mx_tr_slow(s, va, n, w);
+}
+MXI uint64_t mx_ld8(const uint8_t* p) { return *p; }
+MXI uint64_t mx_ld16(const uint8_t* p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
+MXI uint64_t mx_ld32(const uint8_t* p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
+MXI uint64_t mx_ld64(const uint8_t* p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
+MXI void mx_st8(uint8_t* p, uint64_t v) { *p = (uint8_t)v; }
+MXI void mx_st16(uint8_t* p, uint64_t v) { uint16_t x = (uint16_t)v; __builtin_memcpy(p, &x, 2); }
+MXI void mx_st32(uint8_t* p, uint64_t v) { uint32_t x = (uint32_t)v; __builtin_memcpy(p, &x, 4); }
+MXI void mx_st64(uint8_t* p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
+template <int W> MXI uint64_t mxM() { return W == 64 ? ~0ull : ((1ull << (W & 63)) - 1); }
+template <int W> MXI uint64_t mxS() { return 1ull << (W - 1); }
+template <int W> MXI int64_t mx_sx(uint64_t v) { return (int64_t)(v << (64 - W)) >> (64 - W); }
+template <int W> MXI void mx_szp(uint64_t r, bool& pf, bool& zf, bool& sf) {
+    zf = (r & mxM<W>()) == 0; sf = (r & mxS<W>()) != 0; pf = !(__builtin_popcount((unsigned)(r & 0xFF)) & 1);
+}
+template <int W> MXI uint64_t mx_add(uint64_t a, uint64_t b, bool c, MXF) {
+    const uint64_t M = mxM<W>(); a &= M; b &= M; const uint64_t r = (a + b + (c ? 1 : 0)) & M;
+    cf = c ? (r <= a) : (r < a); of = ((a ^ r) & (b ^ r) & mxS<W>()) != 0; af = ((a ^ b ^ r) & 0x10) != 0;
+    mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_sub(uint64_t a, uint64_t b, bool c, MXF) {
+    const uint64_t M = mxM<W>(); a &= M; b &= M; const uint64_t r = (a - b - (c ? 1 : 0)) & M;
+    cf = c ? (a <= b) : (a < b); of = ((a ^ b) & (a ^ r) & mxS<W>()) != 0; af = ((a ^ b ^ r) & 0x10) != 0;
+    mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_logic(uint64_t r, MXF) {
+    r &= mxM<W>(); cf = false; of = false; af = false; mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_alu(int op, uint64_t a, uint64_t b, MXF) {
+    switch (op) {
+        case 0: return mx_add<W>(a, b, false, MXFA);
+        case 1: return mx_logic<W>(a | b, MXFA);
+        case 2: return mx_add<W>(a, b, cf, MXFA);
+        case 3: return mx_sub<W>(a, b, cf, MXFA);
+        case 4: return mx_logic<W>(a & b, MXFA);
+        case 6: return mx_logic<W>(a ^ b, MXFA);
+        default: return mx_sub<W>(a, b, false, MXFA);
+    }
+}
+template <int W> MXI uint64_t mx_inc(uint64_t a, MXF) {
+    a &= mxM<W>(); const uint64_t r = (a + 1) & mxM<W>(); of = r == mxS<W>(); af = ((a ^ 1 ^ r) & 0x10) != 0;
+    mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_dec(uint64_t a, MXF) {
+    a &= mxM<W>(); const uint64_t r = (a - 1) & mxM<W>(); of = a == mxS<W>(); af = ((a ^ 1 ^ r) & 0x10) != 0;
+    mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_neg(uint64_t a, MXF) {
+    a &= mxM<W>(); const uint64_t r = (0 - a) & mxM<W>(); cf = a != 0; of = a == mxS<W>(); af = ((a ^ r) & 0x10) != 0;
+    mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_shift(int op, uint64_t v, unsigned cnt, MXF) {
+    const uint64_t M = mxM<W>(); v &= M;
+    const unsigned c = cnt & (W == 64 ? 63u : 31u);
+    if (c == 0) return v;
+    uint64_t r;
+    switch (op) {
+        case 0: { const unsigned k = c % W; r = k ? ((v << k) | (v >> ((W - k) & 63))) & M : v;
+                  cf = (r & 1) != 0; of = (((r >> (W - 1)) & 1) != 0) != cf; return r; }
+        case 1: { const unsigned k = c % W; r = k ? ((v >> k) | (v << ((W - k) & 63))) & M : v;
+                  cf = ((r >> (W - 1)) & 1) != 0; of = (((r >> (W - 1)) ^ (r >> (W - 2))) & 1) != 0; return r; }
+        case 4: case 6:
+            r = (c >= 64 ? 0 : (v << c)) & M;
+            cf = c <= (unsigned)W && ((v >> ((W - c) & 63)) & 1);
+            of = (((r >> (W - 1)) & 1) != 0) != cf; break;
+        case 5:
+            r = v >> c; cf = ((v >> (c - 1)) & 1) != 0; of = ((v >> (W - 1)) & 1) != 0; break;
+        default: { const int64_t sv = mx_sx<W>(v); r = (uint64_t)(sv >> c) & M; cf = ((sv >> (c - 1)) & 1) != 0; of = false; break; }
+    }
+    mx_szp<W>(r, pf, zf, sf); return r;
+}
+template <int W> MXI uint64_t mx_imul(uint64_t a, uint64_t b, MXF) {
+    const __int128 p = (__int128)mx_sx<W>(a) * (__int128)mx_sx<W>(b);
+    const uint64_t r = (uint64_t)p & mxM<W>();
+    cf = of = ((__int128)mx_sx<W>(r) != p); mx_szp<W>(r, pf, zf, sf); return r;
+}
+#define MX_LOADF() { const uint64_t f_ = s.rflags; cf = f_ & 1; pf = (f_ >> 2) & 1; af = (f_ >> 4) & 1; zf = (f_ >> 6) & 1; sf = (f_ >> 7) & 1; of = (f_ >> 11) & 1; }
+// Guest registers live in X64State (r0..r15 are references; the state pointer is __restrict, so clang keeps
+// them in host registers and stores only where needed). Only the six flags are locals: MX_SPILL packs them,
+// MX_LOAD reloads them. Every exit spills and returns on its own: one shared exit block merging thousands
+// of edges made clang's register allocator and value propagation take minutes per big function.
+#define MX_LOAD() MX_LOADF()
+#define MX_SPILL() s.rflags = (s.rflags & ~0x8D5ull) | (uint64_t)cf | ((uint64_t)pf << 2) | ((uint64_t)af << 4) | ((uint64_t)zf << 6) | ((uint64_t)sf << 7) | ((uint64_t)of << 11)
+#define MX_LOCALS uint64_t &r0 = s.gpr[0], &r1 = s.gpr[1], &r2 = s.gpr[2], &r3 = s.gpr[3], &r4 = s.gpr[4], &r5 = s.gpr[5], &r6 = s.gpr[6], &r7 = s.gpr[7], \
+    &r8 = s.gpr[8], &r9 = s.gpr[9], &r10 = s.gpr[10], &r11 = s.gpr[11], &r12 = s.gpr[12], &r13 = s.gpr[13], &r14 = s.gpr[14], &r15 = s.gpr[15]; \
+    bool cf, pf, af, zf, sf, of; MX_LOAD();
+#define MX_X(rp, code) { MX_SPILL(); s.rip = (rp); return (code); }
+#define MX_P(ea, n, w, rp) ({ uint8_t* q0_ = mx_tr(s, (ea), (n), (w)); if (__builtin_expect(q0_ == 0, 0)) MX_X(rp, kX64ExitInterp); q0_; })
+#define MX_PA(ea, n, w, rp) MX_P(ea, n, w, rp)
+)PRE";
+    return p;
+}
+
+void BuildRoots(const Pe64Image& pe, const Image& img, const X64LiftOptions& opt, Roots& roots, X64LiftStats& st) {
+    const uint64_t base = pe.ImageBase();
+    st.pdata_entries = static_cast<uint32_t>(pe.RuntimeFunctions().size());
+    if (opt.use_pdata) {
+        for (const auto& rf : pe.RuntimeFunctions()) {
+            const uint64_t b = base + rf.begin_rva, e = base + rf.end_rva;
+            if (e <= b || !img.IsCode(b)) continue;
+            auto& end = roots.range[b];
+            end = std::max(end, e);
+            roots.pdata.insert(b);
+        }
+    }
+    auto add = [&](uint64_t va) {
+        if (img.IsCode(va) && !roots.range.count(va)) roots.range[va] = 0;
+    };
+    add(pe.EntryPointVa());
+    for (const auto& ex : pe.Exports()) {
+        if (ex.forwarder.empty() && ex.rva) add(base + ex.rva);
+    }
+    for (uint64_t cb : pe.Tls().callbacks) add(cb);
+    for (uint64_t r : opt.extra_roots) add(r);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+uint64_t X64Lifter::HashBytes(const uint8_t* p, size_t n, uint64_t seed) {
+    uint64_t h = seed ^ (n * 0x9E3779B97F4A7C15ull);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        std::memcpy(&v, p + i, 8);
+        h = (h ^ v) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
+    h ^= h >> 32;
+    return h;
+}
+
+uint64_t X64Lifter::ImageCodeHash(const Pe64Image& pe) {
+    Image img(pe);
+    uint64_t h = HashBytes(nullptr, 0, pe.ImageBase());
+    for (const auto& s : img.Sections()) h = HashBytes(s.data, static_cast<size_t>(s.end - s.begin), h ^ s.begin);
+    return h;
+}
+
+std::string X64Lifter::RuntimePrelude() { return PreludeText(); }
+
+uint32_t X64Lifter::ModuleAbiVersion() {
+    static const uint32_t v = [] {
+        const std::string t = PreludeText();
+        return static_cast<uint32_t>(HashBytes(reinterpret_cast<const uint8_t*>(t.data()), t.size()) & 0xFFFFFFFFu);
+    }();
+    return v;
+}
+
+X64ModuleSources X64Lifter::LiftModule(const Pe64Image& pe, const X64LiftOptions& opt) {
+    X64ModuleSources out;
+    Image img(pe);
+    if (img.Sections().empty()) {
+        out.error = "no executable section with file data";
+        return out;
+    }
+    X64LiftStats& st = out.stats;
+    for (const auto& s : img.Sections()) st.code_bytes += s.end - s.begin;
+    Roots roots;
+    BuildRoots(pe, img, opt, roots, st);
+
+    // Phase 1: decode every root (in parallel), follow call targets into code without .pdata.
+    std::vector<uint64_t> todo;
+    for (const auto& [va, end] : roots.range) todo.push_back(va);
+    std::set<uint64_t> done_set;
+    const unsigned nthreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    while (!todo.empty()) {
+        std::vector<std::vector<uint64_t>> found(todo.size());
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < nthreads; ++t) {
+            pool.emplace_back([&]() {
+                FnCode f;
+                for (size_t i; (i = next.fetch_add(1)) < todo.size();) {
+                    if (DecodeFunction(img, roots, todo[i], opt.max_instructions_per_function, f)) found[i] = std::move(f.calls);
+                }
+            });
+        }
+        for (auto& t : pool) t.join();
+        for (uint64_t v : todo) done_set.insert(v);
+        std::vector<uint64_t> next_todo;
+        if (opt.follow_calls) {
+            for (const auto& calls : found) {
+                for (uint64_t c : calls) {
+                    if (roots.range.count(c) || !img.IsCode(c)) continue;
+                    roots.range[c] = 0;
+                    ++st.roots_from_calls;
+                    next_todo.push_back(c);
+                }
+            }
+        }
+        todo.swap(next_todo);
+    }
+
+    // Translated functions: the roots that decode (final root set), in address order.
+    std::vector<uint64_t> fns;
+    {
+        std::vector<uint64_t> all;
+        for (const auto& [va, e] : roots.range) all.push_back(va);
+        if (opt.max_functions && all.size() > opt.max_functions) all.resize(opt.max_functions);
+        st.roots = static_cast<uint32_t>(all.size());
+        std::vector<uint8_t> okv(all.size(), 0), big(all.size(), 0);
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < nthreads; ++t) {
+            pool.emplace_back([&]() {
+                FnCode f;
+                for (size_t i; (i = next.fetch_add(1)) < all.size();) {
+                    if (DecodeFunction(img, roots, all[i], opt.max_instructions_per_function, f)) okv[i] = 1;
+                    else if (f.insns.size() > opt.max_instructions_per_function) big[i] = 1;
+                }
+            });
+        }
+        for (auto& t : pool) t.join();
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (okv[i]) fns.push_back(all[i]);
+            else if (big[i]) ++st.too_big;
+            else ++st.empty;
+        }
+    }
+    std::unordered_map<uint64_t, uint32_t> fn_index;
+    for (size_t i = 0; i < fns.size(); ++i) fn_index[fns[i]] = static_cast<uint32_t>(i);
+    st.functions = static_cast<uint32_t>(fns.size());
+    for (uint64_t f : fns) st.pdata_translated += roots.pdata.count(f) ? 1 : 0;
+
+    // Phase 2: emit chunks in parallel.
+    out.common_header = PreludeText();
+    const size_t per = std::max<size_t>(1, opt.functions_per_chunk);
+    const size_t nchunks = (fns.size() + per - 1) / per;
+    out.chunks.assign(nchunks, std::string());
+    struct FnMeta {
+        uint64_t begin = 0, end = 0, hash = 0;
+        std::vector<uint64_t> resume;
+    };
+    std::vector<FnMeta> meta(fns.size());
+    std::vector<X64LiftStats> part(nchunks);
+    std::vector<std::vector<uint8_t>> decoded(img.Sections().size());
+    for (size_t i = 0; i < decoded.size(); ++i) decoded[i].assign(img.Sections()[i].end - img.Sections()[i].begin, 0);
+    std::mutex dec_mu;
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < nthreads; ++t) {
+        pool.emplace_back([&]() {
+            FnCode f;
+            for (size_t ci; (ci = next.fetch_add(1)) < nchunks;) {
+                std::string body;
+                std::set<uint64_t> callees;
+                Ctx ctx{img, fn_index, part[ci], callees};
+                std::vector<std::pair<uint64_t, uint64_t>> ranges;
+                for (size_t k = ci * per; k < std::min(fns.size(), (ci + 1) * per); ++k) {
+                    DecodeFunction(img, roots, fns[k], opt.max_instructions_per_function, f);
+                    FnEmitter(ctx, f, body).Emit();
+                    FnMeta& m = meta[k];
+                    m.begin = f.insns.begin()->first;
+                    m.end = m.begin;
+                    for (const auto& [va, d] : f.insns) {
+                        m.end = std::max(m.end, va + static_cast<uint64_t>(std::max(d.len, 1)));
+                        if (d.len) ranges.push_back({va, va + static_cast<uint64_t>(d.len)});
+                    }
+                    size_t avail = 0;
+                    const uint8_t* p = img.At(m.begin, avail);
+                    m.hash = X64Lifter::HashBytes(p, static_cast<size_t>(std::min<uint64_t>(avail, m.end - m.begin)));
+                    m.resume.assign(f.resume.begin(), f.resume.end());
+                    m.resume.erase(std::remove_if(m.resume.begin(), m.resume.end(), [&](uint64_t v) { return !f.leaders.count(v); }),
+                                   m.resume.end());
+                }
+                std::string head = "#include \"module_common.hpp\"\n";
+                for (uint64_t c : callees) head += "int F_" + HexName(c) + "(X64State*);\n";
+                out.chunks[ci] = head + body;
+                std::lock_guard<std::mutex> lock(dec_mu);
+                for (const auto& [b, e] : ranges) {
+                    for (size_t si = 0; si < img.Sections().size(); ++si) {
+                        const auto& s = img.Sections()[si];
+                        if (b >= s.begin && b < s.end) {
+                            for (uint64_t a = b; a < e && a < s.end; ++a) decoded[si][a - s.begin] = 1;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : pool) t.join();
+    for (const auto& p : part) {
+        st.instructions += p.instructions;
+        st.native += p.native;
+        st.stepped += p.stepped;
+        st.exits += p.exits;
+        for (const auto& [k, v] : p.stepped_opcodes) st.stepped_opcodes[k] += v;
+    }
+    for (const auto& d : decoded) for (uint8_t v : d) st.decoded_bytes += v;
+
+    // Dispatch: tables and the extern "C" ABI.
+    std::vector<std::pair<uint64_t, uint32_t>> entries;
+    for (size_t i = 0; i < fns.size(); ++i) {
+        for (uint64_t r : meta[i].resume) entries.push_back({r, static_cast<uint32_t>(i)});
+    }
+    std::sort(entries.begin(), entries.end());
+    // One function per entry: the one that starts there, else the first.
+    std::vector<std::pair<uint64_t, uint32_t>> uniq;
+    for (const auto& e : entries) {
+        if (!uniq.empty() && uniq.back().first == e.first) {
+            if (fns[e.second] == e.first) uniq.back().second = e.second;
+            continue;
+        }
+        uniq.push_back(e);
+    }
+    st.leaders = uniq.size();
+    std::string ds = "#include \"module_common.hpp\"\n";
+    for (uint64_t f : fns) ds += "int F_" + HexName(f) + "(X64State*);\n";
+    ds += "static const X64ModuleFunction kFns[] = {\n";
+    for (size_t i = 0; i < fns.size(); ++i) {
+        ds += "{F_" + HexName(fns[i]) + "," + Hex(meta[i].begin) + "," + Hex(meta[i].end) + "," + Hex(meta[i].hash) + "},\n";
+    }
+    if (fns.empty()) ds += "{0,0,0,0}\n";
+    ds += "};\nstatic const X64ModuleEntry kEntries[] = {\n";
+    for (const auto& [va, fi] : uniq) ds += "{" + Hex(va) + "," + std::to_string(fi) + "u,0},\n";
+    if (uniq.empty()) ds += "{0,0,0}\n";
+    char tail[1024];
+    std::snprintf(tail, sizeof(tail),
+                  "};\n#define MX_EXPORT extern \"C\" __attribute__((visibility(\"default\")))\n"
+                  "MX_EXPORT uint32_t macky_x64_abi_version() { return %uu; }\n"
+                  "MX_EXPORT uint64_t macky_x64_image_base() { return 0x%llxull; }\n"
+                  "MX_EXPORT uint64_t macky_x64_image_hash() { return 0x%llxull; }\n"
+                  "MX_EXPORT size_t macky_x64_entry_count() { return %zuu; }\n"
+                  "MX_EXPORT const X64ModuleEntry* macky_x64_entries() { return kEntries; }\n"
+                  "MX_EXPORT size_t macky_x64_function_count() { return %zuu; }\n"
+                  "MX_EXPORT const X64ModuleFunction* macky_x64_functions() { return kFns; }\n",
+                  ModuleAbiVersion(), static_cast<unsigned long long>(pe.ImageBase()),
+                  static_cast<unsigned long long>(ImageCodeHash(pe)), uniq.size(), fns.size());
+    ds += tail;
+    out.dispatch_source = std::move(ds);
+    out.success = true;
+    return out;
+}
+
+} // namespace macky

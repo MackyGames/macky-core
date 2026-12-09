@@ -3708,6 +3708,13 @@ void TestAomRetoldPrologue() {
 
     X64HybridExecutor ex;
     assert(ex.LoadPe(pe));
+    // Measurement: MACKY_X64_NATIVE=<module built by macky_recomp from this exe> runs it natively (docs/x64-aot.md).
+    if (const char* mod = std::getenv("MACKY_X64_NATIVE")) {
+        std::string err;
+        const bool ok = ex.LoadNativeModule(mod, err);
+        std::printf("[x64_hybrid]   native module %s: %s\n", mod, ok ? "loaded" : err.c_str());
+        assert(ok);
+    }
     constexpr uint64_t kCookieVa = 0x1450dacc0ull;    // __security_cookie
     constexpr uint64_t kCookieNotVa = 0x1450dad00ull; // __security_cookie_complement
     constexpr uint64_t kDefaultCookie = 0x2b992ddfa232ull;
@@ -3798,6 +3805,15 @@ void TestAomRetoldPrologue() {
         for (size_t i = log.size() > 40 ? log.size() - 40 : 0; i < log.size(); ++i)
             std::printf("[x64_hybrid]   log %s!%s caller 0x%llx ret 0x%llx step %llu\n", log[i].dll.c_str(), log[i].function.c_str(),
                         (unsigned long long)log[i].caller_rip, (unsigned long long)log[i].return_address, (unsigned long long)log[i].step);
+    }
+    if (ex.HasNativeModule()) {
+        const auto ns = ex.GetNativeStats();
+        std::printf("[x64_hybrid]   native: %llu functions, %llu entries | verified %llu, changed bytes %llu | %llu enters, "
+                    "native steps %llu (step hooks %llu), call hooks %llu (abandoned %llu), interpreted steps %llu\n",
+                    (unsigned long long)ns.functions, (unsigned long long)ns.entries, (unsigned long long)ns.verified,
+                    (unsigned long long)ns.disabled, (unsigned long long)ns.enters, (unsigned long long)ns.native_steps,
+                    (unsigned long long)ns.step_hooks, (unsigned long long)ns.call_hooks, (unsigned long long)ns.abandoned,
+                    (unsigned long long)ns.interp_steps);
     }
     const macky::X64ExceptionStats exc = macky::X64ExceptionCounters(ex);
     std::printf("[x64_hybrid]   guest exceptions: %llu delivered, %llu NtContinue, %zu distinct (code, rip):",

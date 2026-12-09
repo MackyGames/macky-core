@@ -120,6 +120,8 @@ add_library(macky_core STATIC
     src/x86_recomp/pe_loader.cpp
     src/x64_recomp/pe64_loader.cpp
     src/x64_recomp/x64_hybrid.cpp
+    src/x64_recomp/x64_lifter.cpp
+    src/x64_recomp/x64_native.cpp
     src/x64_recomp/x64_shims_crt.cpp
     src/x64_recomp/x64_shims_monitor_handle.cpp
     src/x64_recomp/x64_shims_sysinfo.cpp
@@ -380,6 +382,17 @@ if(MACKY_BUILD_TOOLS)
         COMMENT "x86_certify_native (x86_64, corre bajo Rosetta)")
     add_custom_target(x86_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x86_certify_native)
     add_dependencies(x86_certify x86_certify_native_bin)
+    # Certificador x64: formas x86-64 (REX, r8-r15) × estados, intérprete y módulo nativo contra Rosetta.
+    add_executable(x64_certify tools/x64_certify.cpp)
+    target_link_libraries(x64_certify PRIVATE macky_core)
+    target_compile_options(x64_certify PRIVATE -UNDEBUG)
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/x64_certify_native
+        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -O1 -arch x86_64 -DCERTIFY_NATIVE
+                ${CMAKE_SOURCE_DIR}/tools/x64_certify.cpp -o ${CMAKE_BINARY_DIR}/x64_certify_native
+        DEPENDS ${CMAKE_SOURCE_DIR}/tools/x64_certify.cpp
+        COMMENT "x64_certify_native (x86_64, corre bajo Rosetta)")
+    add_custom_target(x64_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x64_certify_native)
+    add_dependencies(x64_certify x64_certify_native_bin)
 
     # Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
     add_executable(d3d9_bench tools/d3d9_bench.cpp tools/d3d9_bench_layer.mm)
@@ -559,6 +572,9 @@ if(MACKY_BUILD_TESTS)
     add_test(NAME x86_certify COMMAND x86_certify --conocidas ${CMAKE_SOURCE_DIR}/tools/x86_certify_conocidas.txt
              --trabajo ${CMAKE_BINARY_DIR}/x86_certify_trabajo)
     set_tests_properties(x86_certify PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    # Formas x86-64 × 16 estados contra Rosetta: intérprete x64 y módulo de X64Lifter (docs/x64-aot.md).
+    add_test(NAME x64_certify COMMAND x64_certify --trabajo ${CMAKE_BINARY_DIR}/x64_certify_trabajo)
+    set_tests_properties(x64_certify PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # Coverage recorder: differential against the original files, Load/merge, and the steps/s bench.
     add_executable(test_coverage_cheap tests/test_coverage_cheap.cpp)
