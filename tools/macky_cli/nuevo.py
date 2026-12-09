@@ -4,7 +4,7 @@ import re
 
 from . import comun
 
-AYUDA = "Crea <juego>-mac con PLAN.md, KANBAN.md, .gitignore, AGENTS.md, CLAUDE.md y docs/analisis.md (sin git init)."
+AYUDA = "Crea <juego>-mac con PLAN.md, KANBAN.md, .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md y guiones/ (sin git init)."
 
 
 def configurar(p):
@@ -73,6 +73,7 @@ KANBAN = """# KANBAN — {repo}
 - [ ] Paso 4 de *Juego nuevo*: dar dueño a cada dependencia (`../macky-core/tools/macky brechas <exe>`).
 - [ ] Revisar `../macky-core/docs/sintomas.md` antes de escribir código.
 - [ ] Agregar el juego al `README.md` del org.
+- [ ] Conectar el guion de pruebas cuando el juego dibuje: ganchos y pasos en `../macky-core/docs/guion.md` (sección "Plantilla para otro juego"); medir las coordenadas y completar `guiones/arranque.txt`.
 
 ## In progress
 
@@ -103,6 +104,37 @@ Datos que solo sirven para este juego. Lo que le sirva a otro port va en `../mac
 ## Abierto
 
 Decisiones abiertas y dependencias sin dueño (paso 4 de *Juego nuevo*).
+"""
+
+
+GUIONES_README = """# Guiones de prueba de {titulo}
+
+Un guion es un archivo de texto que el juego ejecuta solo, paso a paso (esperar, clic, tecla, captura, salir), y deja una línea `MACKY_GUION paso N ok|fallo` por paso en el log. Formato, ganchos y pasos para conectarlo: `../macky-core/docs/guion.md` (sección "Plantilla para otro juego"). Ejemplo completo: `../sims2-mac/guiones/`.
+
+```bash
+../macky-core/tools/macky correr build/<App>.app --env MACKY_GUION=$PWD/guiones/arranque.txt --hasta "MACKY_GUION fin" --fallo "MACKY_GUION .* fallo" --max 300
+```
+
+- Las capturas quedan en `/tmp/macky_guion/` (`--env MACKY_GUION_SALIDA=<carpeta>` para cambiarlo); nunca en el repo.
+- Las coordenadas de `clic` son las del juego (back buffer), no las de la ventana del Mac: anota arriba de cada guion el tamaño para el que se midieron.
+- Prefiere `esperar_log`, `esperar_estado` o `esperar_draws` a `esperar Ns`: el tiempo a ciegas se rompe cuando cambian las cargas.
+
+| Guion | Qué prueba |
+|---|---|
+| `arranque.txt` | Arranca, espera el primer cuadro con dibujo, captura y sale |
+"""
+
+GUION_ARRANQUE = """# Arranca {titulo}, espera el primer cuadro con dibujo, lo captura y sale. Ver guiones/README.md.
+# Coordenadas medidas para la ventana de: (por medir)
+
+tope 120s
+esperar 1 cuadros            # primer Present que dibujó algo
+esperar 60 cuadros           # que asiente
+captura {nombre}_arranque.png
+# clic <x> <y>               # siguiente pantalla clave del juego
+# esperar_draws 500 120s     # una escena pesada ya en pantalla
+# captura {nombre}_escena.png
+salir
 """
 
 
@@ -139,13 +171,16 @@ def ejecutar(args):
         "AGENTS.md": AGENTS.format(repo=repo, titulo=titulo),
         "CLAUDE.md": "@AGENTS.md\n",
         os.path.join("docs", "analisis.md"): analisis,
+        os.path.join("guiones", "README.md"): GUIONES_README.format(titulo=titulo),
+        os.path.join("guiones", "arranque.txt"): GUION_ARRANQUE.format(titulo=titulo, nombre=nombre.replace("-", "_")),
     }
     os.makedirs(os.path.join(ruta, "docs"))
+    os.makedirs(os.path.join(ruta, "guiones"))
     for rel, txt in archivos.items():
         with open(os.path.join(ruta, rel), "x", encoding="utf-8") as f:
             f.write(txt)
     print("creado %s" % ruta)
     for rel in archivos:
         print("  " + rel)
-    print("Sin git init. Pasos 3 a 6 de 'Juego nuevo' siguen abiertos (análisis, dueños, síntomas, README del org).")
+    print("Sin git init. Pasos 3 a 7 de 'Juego nuevo' siguen abiertos (análisis, dueños, síntomas, README del org, guion de pruebas).")
     return 0

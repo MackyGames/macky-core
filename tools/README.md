@@ -24,7 +24,7 @@ tools/preparar.sh --instalar
 | `macky probar` | Compila y corre `ctest` en los tres modos; toma `/tmp/macky_bench.lock` |
 | `macky correr <.app\|exe> [--hasta REGEX] [--fallo REGEX] [--max SEG] [--quieto SEG] [--env K=V]` | Corre el juego y espera **en una sola llamada** a que el log muestre `--hasta`, a una caída (resume el `.ips`), a un cuelgue o al tope; cierra con SIGTERM y devuelve el log ya resumido. Reemplaza el ciclo de lanzar, `pgrep`, `sleep` y `tail`. Toma el turno compartido mientras corre (`--sin-candado` para no tomarlo). Si el juego corrió un guion (`--env MACKY_GUION=…`, ver `docs/guion.md`) el resumen trae sus líneas `MACKY_GUION` |
 | `macky medir NOMBRE="CMD" [NOMBRE="CMD"…] [--veces 5] [--lineas REGEX] [--igual REGEX] [--umbral 3]` | Corre cada variante N veces, alternadas, y da mediana [mín–máx] de cada campo `clave=número` de la salida y del tiempo de pared (`pared_s`); marca **CAMBIO** si la mediana difiere ≥ `--umbral` % de la primera variante. `--igual REGEX` exige que esas líneas salgan idénticas en todas las corridas. Una variante puede empezar con `VAR=valor` (p. ej. `MACKY_GPU_LEGACY=1`). Toma el turno compartido. Reemplaza el bucle `for i in 1 2 3 4 5` de [docs/medicion.md](../docs/medicion.md). Ej.: `macky medir metal4="build/d3d9_bench --pv" legacy="MACKY_GPU_LEGACY=1 build/d3d9_bench --pv" --lineas ^BENCH` |
-| `macky nuevo <juego>` | Carpeta base de un juego, sin `git init` |
+| `macky nuevo <juego>` | Carpeta base de un juego, sin `git init`: plan, tablero, reglas, `docs/analisis.md` y `guiones/` (README + `arranque.txt` listo para completar; ver [docs/guion.md](../docs/guion.md)) |
 
 Un comando nuevo es un archivo en `macky_cli/` con `AYUDA`, `configurar(parser)` y `ejecutar(args)`.
 

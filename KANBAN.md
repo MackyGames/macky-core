@@ -84,6 +84,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## Done
 
+- [x] **Plantilla del guion para todos los juegos** (2026-12-09): `macky nuevo` crea `guiones/README.md` y `guiones/arranque.txt` (lo acepta el lector real) y una tarea en el tablero del juego; paso 7 de *Juego nuevo* en `../AGENTS.md`.
 - [x] **Certificador de instrucciones x86 contra Rosetta, fase 1** (2026-12-09): `tools/x86_certify.cpp`, 1 214 formas × 16 estados, intérprete y lifter, autoprueba de fallas forzadas, ctest `x86_certify`. Encontró AF mal en `neg` de 8/16 bits (arreglado) y que Rosetta invierte los flags de `cmpxchg` (anotado en `docs/sintomas.md`).
 - [x] **`tools/macky correr` y hook que sugiere `tools/macky`** (2026-12-09): corre el juego hasta un patrón, caída, cuelgue o tope en una sola llamada; el hook recuerda `probar`/`correr`/`log`/`funcion` cuando un chat usa el comando suelto. Probado con Sims 2 real (90 s, cierre limpio).
 
