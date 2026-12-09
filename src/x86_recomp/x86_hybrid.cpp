@@ -2503,7 +2503,7 @@ HybridRunResult X86HybridExecutor::RunFromEntryImpl(uint64_t max_steps) {
         return res;
     }
 
-    { // one line up front: a missing shim shows here instead of deep in the log when it is first called
+    if (pe_->Imports().size()) { // one line up front: a missing shim shows here, not deep in the log when first called
         const ImportCoverage cov = CheckImportCoverage();
         std::string list;
         for (size_t i = 0; i < cov.missing.size() && i < 12; ++i) list += (i ? ", " : "") + cov.missing[i];
@@ -4312,6 +4312,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 } else if (m.reg == 3) {
                     cpu.cf = (v != 0);
                     cpu.of = (v == 0x8000u);
+                    cpu.af = (v & 0xFu) != 0; // 0 - v borrows from bit 4 unless the low nibble is 0
                     const uint16_t r = static_cast<uint16_t>(0u - v);
                     cpu.zf = (r == 0); cpu.pf = EvenParity(r); cpu.sf = (r & 0x8000u) != 0;
                     if (m.is_reg) cpu.regs[m.rm_reg] = (cpu.regs[m.rm_reg] & 0xFFFF0000u) | r;
@@ -4555,7 +4556,7 @@ HybridRunResult X86HybridExecutor::RunLoop(HybridCpuState& cpu, uint64_t first_s
                 if (m.is_reg) WriteReg8(cpu, m.rm_reg, nv); else WriteGuestBytes(m.ea, &nv, 1);
             } else if (m.reg == 3) {
                 uint8_t nv = static_cast<uint8_t>(-static_cast<int8_t>(v));
-                cpu.cf = (v != 0); cpu.zf = (nv == 0); cpu.pf = EvenParity(nv); cpu.sf = (nv & 0x80u) != 0; cpu.of = (v == 0x80u);
+                cpu.cf = (v != 0); cpu.zf = (nv == 0); cpu.pf = EvenParity(nv); cpu.sf = (nv & 0x80u) != 0; cpu.of = (v == 0x80u); cpu.af = (v & 0xFu) != 0;
                 if (m.is_reg) WriteReg8(cpu, m.rm_reg, nv); else WriteGuestBytes(m.ea, &nv, 1);
             } else if (m.reg == 4) {
                 uint16_t p = static_cast<uint16_t>(cpu.regs[0] & 0xFFu) * static_cast<uint16_t>(v);

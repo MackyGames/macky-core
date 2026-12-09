@@ -345,6 +345,18 @@ if(MACKY_BUILD_TOOLS)
     add_executable(x86_difftest_fp tools/x86_difftest_fp.cpp)
     target_link_libraries(x86_difftest_fp PRIVATE macky_core)
 
+    # Certificador: formas x86 generadas × estados, intérprete y lifter contra Rosetta (tools/x86_certify.cpp).
+    add_executable(x86_certify tools/x86_certify.cpp)
+    target_link_libraries(x86_certify PRIVATE macky_core)
+    target_compile_options(x86_certify PRIVATE -UNDEBUG)
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/x86_certify_native
+        COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -O1 -arch x86_64 -DCERTIFY_NATIVE
+                ${CMAKE_SOURCE_DIR}/tools/x86_certify.cpp -o ${CMAKE_BINARY_DIR}/x86_certify_native
+        DEPENDS ${CMAKE_SOURCE_DIR}/tools/x86_certify.cpp
+        COMMENT "x86_certify_native (x86_64, corre bajo Rosetta)")
+    add_custom_target(x86_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x86_certify_native)
+    add_dependencies(x86_certify x86_certify_native_bin)
+
     # Reproducible D3D9 -> Metal headless draw benchmark (see docs/medicion.md).
     add_executable(d3d9_bench tools/d3d9_bench.cpp tools/d3d9_bench_layer.mm)
     set_source_files_properties(tools/d3d9_bench_layer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
@@ -516,6 +528,10 @@ if(MACKY_BUILD_TESTS)
     target_include_directories(test_x86_hybrid PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
     add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
+    # Formas x86 generadas × 16 estados contra Rosetta, intérprete y lifter; 77 = sin Rosetta (se salta).
+    add_test(NAME x86_certify COMMAND x86_certify --conocidas ${CMAKE_SOURCE_DIR}/tools/x86_certify_conocidas.txt
+             --trabajo ${CMAKE_BINARY_DIR}/x86_certify_trabajo)
+    set_tests_properties(x86_certify PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # Coverage recorder: differential against the original files, Load/merge, and the steps/s bench.
     add_executable(test_coverage_cheap tests/test_coverage_cheap.cpp)

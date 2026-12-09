@@ -53,6 +53,17 @@ tools/macky barrido correr dxil <carpeta> --juego aom --etiqueta antes [--msc <r
 - Mismo traductor (`# tool` igual en los dos barridos) y MSL distinto significa que algo no es determinista: míralo. El hash del metallib depende de la versión del convertidor.
 - El binario se busca en `--bin`, `$MACKY_FORMATOS_BIN` y `build/macky_formatos`.
 
+## Certificador de la CPU x86 (`x86_certify`)
+
+`build/x86_certify` genera formas de instrucciones enteras (ALU, grupos `80/81/83`, `F6/F7`, `inc`/`dec`, corrimientos y rotaciones por 1, inmediato y `cl`, `imul`, `bt*`, `bsf`/`bsr`, `shld`/`shrd`, `cmovcc`, `setcc`, `movzx`/`movsx`, `xadd`, `cmpxchg`, `xchg`, `lea`…) en 8, 16 y 32 bits, en registro y en memoria, cada una con 16 estados al azar. `build/x86_certify_native` corre lo mismo bajo Rosetta como x86_64 y da lo esperado; luego lo corren el **intérprete** y el **código ARM64 del lifter** (`LiftModule` compilado con clang) y se comparan registros, flags definidos y 16 bytes de memoria. Una autoprueba fuerza fallas (instrucción cambiada, un bit en registro, flag y memoria) y exige verlas.
+
+```bash
+build/x86_certify --conocidas tools/x86_certify_conocidas.txt          # lo mismo que ctest -R x86_certify (~13 s)
+build/x86_certify --formas '^(shld|shrd)' --solo-interp --estados 64    # una familia, más estados
+```
+
+`tools/x86_certify_conocidas.txt` lista las fallas ya sabidas (`interp <forma>` / `lifter <forma>`); ctest falla solo por una nueva, y cuando una conocida empieza a pasar lo dice ("YA PASA") para borrarla. Una forma que el motor no soporta se salta sola y aparece como falla con el error. Fuera por ahora: xmm, x87 y saltos (eso sigue en `x86_difftest_fp` y `x86_difftest`). Mecanismo tomado del certificador de daisy ([docs/daisy-estudio.md](../docs/daisy-estudio.md)); el código es propio.
+
 ## Ghidra
 
 - `ghidra/importar.sh <exe> --re <juego>/re [--completar]` crea el proyecto; `completar.sh` exporta C y `xrefs.sqlite`. Lo extraído del juego nunca va a git, y `--re` no puede estar bajo una carpeta que empiece con punto (Ghidra la rechaza).
