@@ -3,6 +3,8 @@
 Correr: python3 -m unittest tests/test_macky_cli.py   (o ctest, si CMake la registra)
 """
 import io
+import json
+import time
 import os
 import warnings
 import random
@@ -475,6 +477,98 @@ class TestProbar(Base):
         self.assertEqual(c, 3)
         self.assertTrue(os.path.isdir(turno))  # no borra el turno de otro
         self.assertFalse(os.path.exists(os.path.join(d, "modos")))  # no corrió nada
+
+
+class TestCorrer(Base):
+    def juego(self, cuerpo, app=False):
+        d = self.tmp()
+        if app:
+            mac = os.path.join(d, "Juego.app", "Contents", "MacOS")
+            os.makedirs(mac)
+            import plistlib
+            with open(os.path.join(d, "Juego.app", "Contents", "Info.plist"), "wb") as f:
+                plistlib.dump({"CFBundleExecutable": "Juego"}, f)
+            ruta = os.path.join(mac, "Juego")
+        else:
+            ruta = os.path.join(d, "juego.sh")
+        with open(ruta, "w") as f:
+            f.write("#!/bin/sh\n" + cuerpo + "\n")
+        os.chmod(ruta, 0o755)
+        return (os.path.join(d, "Juego.app") if app else ruta), d
+
+    def correr(self, objetivo, d, *a):
+        env = dict(os.environ, MACKY_BENCH_LOCK=os.path.join(d, "turno"))
+        return self.macky("correr", objetivo, "--log", os.path.join(d, "j.log"), *a, env=env)
+
+    def test_hasta_cierra_y_suelta_turno(self):
+        j, d = self.juego('echo "arrancando $MI_VAR"; echo "[d3d9] error: textura perdida"; echo "menu listo"; sleep 30')
+        t = time.monotonic()
+        c, out, _ = self.correr(j, d, "--hasta", "menu listo", "--env", "MI_VAR=hola")
+        self.assertEqual(c, 0, out)
+        self.assertLess(time.monotonic() - t, 15)
+        self.assertIn("OK: el log mostró --hasta", out)
+        self.assertIn("textura perdida", out)  # el resumen trae los errores
+        self.assertIn("arrancando hola", open(os.path.join(d, "j.log")).read())
+        self.assertFalse(os.path.exists(os.path.join(d, "turno")))
+
+    def test_caida_por_senal(self):
+        j, d = self.juego('echo antes; kill -SEGV $$')
+        c, out, _ = self.correr(j, d)
+        self.assertEqual(c, 1)
+        self.assertIn("SE CAYÓ con SIGSEGV", out)
+
+    def test_cuelgue_y_tope(self):
+        j, d = self.juego('echo una; sleep 30')
+        c, out, _ = self.correr(j, d, "--quieto", "1", "--max", "20")
+        self.assertEqual(c, 1)
+        self.assertIn("COLGADO", out)
+        c, out, _ = self.correr(j, d, "--max", "1")
+        self.assertEqual(c, 0)  # sin --hasta, llegar al tope no es fallo
+        self.assertIn("TOPE de 1s", out)
+
+    def test_fallo_y_app(self):
+        j, d = self.juego('echo "Assertion failed: x"; sleep 30', app=True)
+        c, out, _ = self.correr(j, d, "--fallo", "Assertion failed", "--json")
+        self.assertEqual(c, 1)
+        datos = json.loads(out)
+        self.assertEqual(datos["motivo"], "fallo")
+        self.assertTrue(datos["ejecutable"].endswith("Contents/MacOS/Juego"))
+
+    def test_salida_normal_sin_hasta_es_fallo(self):
+        j, d = self.juego('echo fin; exit 0')
+        c, out, _ = self.correr(j, d, "--hasta", "nunca")
+        self.assertEqual(c, 1)
+        self.assertIn("sin ver --hasta", out)
+
+    def test_turno_ajeno(self):
+        j, d = self.juego('echo x')
+        os.mkdir(os.path.join(d, "turno"))
+        c, out, _ = self.correr(j, d, "--espera", "0")
+        self.assertEqual(c, 3)
+        self.assertFalse(os.path.exists(os.path.join(d, "j.log")))
+
+
+class TestHookSugerir(Base):
+    HOOK = os.path.join(os.path.dirname(MACKY), "hooks", "sugerir_macky.py")
+
+    def hook(self, comando, cwd, sesion, tmp):
+        datos = json.dumps({"tool_name": "Bash", "session_id": sesion, "cwd": cwd, "tool_input": {"command": comando}})
+        r = subprocess.run([sys.executable, self.HOOK], input=datos, capture_output=True, text=True,
+                           env=dict(os.environ, MACKY_GAMES_ROOT="/juegos", TMPDIR=tmp))
+        self.assertEqual(r.returncode, 0)  # nunca bloquea
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout else ""
+
+    def test_sugiere_una_vez_y_sin_falsos(self):
+        tmp = self.tmp()
+        self.assertIn("macky probar", self.hook("cmake --build b && ctest --test-dir b", "/juegos/sims2-mac", "s1", tmp))
+        self.assertEqual(self.hook("ctest -R x", "/juegos/sims2-mac", "s1", tmp), "")  # una vez por sesión
+        c = self.hook("pgrep -fl Juego; tail -5 /tmp/j.log", "/juegos/x", "s2", tmp)
+        self.assertIn("macky correr", c)
+        self.assertIn("macky log", c)
+        self.assertIn("macky funcion", self.hook("objdump -d --start-address=0x401000 a.exe", "/juegos/x", "s3", tmp))
+        for cmd, cwd in (("grep -n ctest CMakeLists.txt", "/juegos/x"), ("ctest", "/otro/proyecto"),
+                         ("/juegos/macky-core/tools/macky log /tmp/j.log", "/juegos/x"), ("git status", "/juegos/x")):
+            self.assertEqual(self.hook(cmd, cwd, "s4", tmp), "", cmd)
 
 
 class TestNuevo(Base):

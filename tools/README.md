@@ -22,9 +22,14 @@ tools/preparar.sh --instalar
 | `macky funcion 0x… --re <juego>/re` | Función, quién la llama, a quién llama, textos |
 | `macky barrido correr\|resumen\|comparar` | Barrido de shaders D3D9 o DXIL de una carpeta y comparación de dos barridos (ver abajo) |
 | `macky probar` | Compila y corre `ctest` en los tres modos; toma `/tmp/macky_bench.lock` |
+| `macky correr <.app\|exe> [--hasta REGEX] [--fallo REGEX] [--max SEG] [--quieto SEG] [--env K=V]` | Corre el juego y espera **en una sola llamada** a que el log muestre `--hasta`, a una caída (resume el `.ips`), a un cuelgue o al tope; cierra con SIGTERM y devuelve el log ya resumido. Reemplaza el ciclo de lanzar, `pgrep`, `sleep` y `tail`. Toma el turno compartido mientras corre (`--sin-candado` para no tomarlo) |
 | `macky nuevo <juego>` | Carpeta base de un juego, sin `git init` |
 
 Un comando nuevo es un archivo en `macky_cli/` con `AYUDA`, `configurar(parser)` y `ejecutar(args)`.
+
+### Hook que sugiere `tools/macky`
+
+`tools/hooks/sugerir_macky.py` es un hook `PreToolUse` de Claude Code. Cuando un chat dentro de MackyGames va a correr `ctest`, `pgrep`/`ps`, `tail`/`grep` de un `.log` u `objdump -d` sueltos, le agrega una línea al contexto con el comando de `tools/macky` que hace lo mismo en una sola llamada. Nunca bloquea y cada sugerencia sale una vez por sesión. Está registrado en `~/.claude/settings.json` de Esteban (`hooks.PreToolUse`, matcher `Bash`); para apagarlo, se borra esa entrada.
 
 ### `macky barrido`: qué cambió y qué se rompió entre dos versiones de macky-core
 
