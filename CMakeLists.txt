@@ -1,4 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
+
+# Minimum macOS = the first with Metal 4 (macOS 26). Without it CMake passes no -mmacosx-version-min and
+# the binary asks for the macOS of the Mac that built it (TheSims2.app had minos 27.2 on 2026-12-09, so it
+# did not open on macOS 26). CMAKE_OSX_DEPLOYMENT_TARGET only counts before the top project(): macky-core
+# alone sets it here; a game that pulls macky-core in with add_subdirectory (its project() already ran)
+# gets the flag through macky_core's PUBLIC compile and link options, unless it set its own target.
+set(MACKY_MACOS_MIN "26.0")
+set(_macky_export_macos_min OFF)
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "${MACKY_MACOS_MIN}" CACHE STRING "Versión mínima de macOS (la primera con Metal 4)")
+    else()
+        set(_macky_export_macos_min ON)
+    endif()
+endif()
+
 project(macky_core LANGUAGES CXX OBJCXX)
 
 # Without a build type CMake passes no -O flag at all: a whole speed comparison of Sims 2 was lost
@@ -184,6 +200,11 @@ set_source_files_properties(
 )
 
 add_dependencies(macky_core macky_shaders)
+
+if(_macky_export_macos_min)
+    target_compile_options(macky_core PUBLIC "-mmacosx-version-min=${MACKY_MACOS_MIN}")
+    target_link_options(macky_core PUBLIC "-mmacosx-version-min=${MACKY_MACOS_MIN}")
+endif()
 
 # Diagnostic export (Help > "Enviar datos de rendimiento..."): zip with deflate, build id of macky-core in info.txt.
 execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
