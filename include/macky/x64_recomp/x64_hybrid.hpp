@@ -498,8 +498,13 @@ public:
         uint64_t call_hooks = 0;                 // calls / tail jumps translated code made through the executor
         uint64_t abandoned = 0;                  // ... whose frame the guest left without returning
         uint64_t interp_steps = 0;               // instructions the interpreter ran outside translated code
+        uint64_t writable_enters = 0;            // entries into functions on writable image pages (hash checked each time)
+        uint64_t own_writes = 0;                 // writes into a running function's bytes, left to the interpreter
     };
     NativeStats GetNativeStats() const;
+    // MACKY_X64_NATIVE_PROFILE=1 (read at LoadNativeModule): counts step-hook and interpreted rips; prints the
+    // top `n` of each with their bytes.
+    void PrintNativeProfile(std::FILE* out, size_t n) const;
 
 private:
     struct Trampoline {
@@ -529,9 +534,10 @@ private:
     int EnterNative(X64Thread& t);        // -1: no runnable translated code at cpu.rip
     int NativeStep(uint64_t next_rip);    // the step hook
     int NativeCall(uint64_t target, uint64_t return_rip, uint64_t frame_rsp); // the call hook
-    uint8_t* NativeTranslate(macky_x64::X64State& s, uint64_t va, uint64_t size);
+    uint8_t* NativeTranslate(macky_x64::X64State& s, uint64_t va, uint64_t size, bool write);
     void NativeFlush(macky_x64::X64State& s);
-    void NoteNativeStep();
+    void NoteNativeStep(uint64_t rip);
+    void NoteInterpStep(uint64_t rip);
     void NativeResume(macky_x64::X64State& s, const X64CpuState& cpu); // cpu -> s, fresh windows and budget
     void NativeProtectChanged(uint64_t first, uint64_t last, uint32_t protect);
 

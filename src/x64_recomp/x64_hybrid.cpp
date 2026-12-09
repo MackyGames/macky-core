@@ -3185,6 +3185,7 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
         }
         native_skip = ~0ull;
         ++interp_steps_;
+        if (native_) NoteInterpStep(cpu.rip);
         const uint64_t at = cpu.rip;
         const uint64_t rsp_before = cpu.gpr[X64CpuState::RSP];
         const bool trap_flag = (cpu.rflags & x64flags::TF) != 0;
@@ -3247,7 +3248,7 @@ int X64HybridExecutor::NativeStep(uint64_t next_rip) {
     X64CpuState& cpu = th.cpu;
     macky_x64::X64State& s = NativeState(th);
     NativeFlush(s);
-    NoteNativeStep();
+    NoteNativeStep(s.rip);
     for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
     cpu.rflags = s.rflags;
     cpu.rip = s.rip;
@@ -3267,18 +3268,25 @@ int X64HybridExecutor::NativeStep(uint64_t next_rip) {
         interp.Step();
         if (interp.Trapped()) {
             const X64CpuException& t = interp.Trap();
-            if (DeliverException(t)) code = macky_x64::kX64Exit;
-            else stop(interp.TrapReason(), interp.TrapMessage() ? interp.TrapMessage() : DescribeUndecodable(at), t.code, t.address);
+            if (DeliverException(t)) {
+                BumpStep();
+                code = macky_x64::kX64Exit;
+            } else {
+                stop(interp.TrapReason(), interp.TrapMessage() ? interp.TrapMessage() : DescribeUndecodable(at), t.code, t.address);
+            }
         } else {
             th.prev_rip = at;
+            BumpStep(); // the translated code does not count stepped instructions (RunLoop's accounting)
             code = (cpu.rip == next_rip && !(cpu.rflags & x64flags::TF)) ? 0 : macky_x64::kX64Exit;
         }
     } catch (const Fault& f) {
         if (f.exception.code != 0 && !f.keep_cpu) {
             cpu.rip = at;
             cpu.gpr[X64CpuState::RSP] = rsp_before;
-            if (DeliverException(f.exception)) code = macky_x64::kX64Exit;
-            else stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
+            if (DeliverException(f.exception)) {
+                BumpStep();
+                code = macky_x64::kX64Exit;
+            } else stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
         } else {
             stop(f.reason, f.message.empty() ? DescribeUndecodable(at) : f.message, f.exception.code, f.exception.address);
         }

@@ -48,15 +48,19 @@ int RegIdx(int code) {
 }
 
 // Data area (offsets from r15).
-constexpr uint32_t kCur = 0x00, kEnd = 0x08, kMem = 0x10, kOutFix = 0x40, kSlots = 0x100;
-constexpr uint32_t kStSize = 8 * (kNRegs + 1 + 4); // regs, flags, 4 memory qwords = 144
+constexpr uint32_t kCur = 0x00, kEnd = 0x08, kMem = 0x10, kOutFix = 0x40, kSlots = 0x200;
+// xmm registers of the state: xmm0, xmm1, xmm9, xmm14 (16 bytes each).
+constexpr int kNX = 4;
+constexpr int kXCodes[kNX] = {0, 1, 9, 14};
+constexpr uint32_t kStSize = 8 * (kNRegs + 1 + 4 + 2 * kNX); // regs, flags, 4 memory qwords, 4 xmm = 208
 constexpr uint32_t kIn = 0, kOut = kStSize, kSlot = 2 * kStSize;
-constexpr uint32_t kFlOff = 8 * kNRegs, kMemOff = 8 * (kNRegs + 1);
+constexpr uint32_t kFlOff = 8 * kNRegs, kMemOff = 8 * (kNRegs + 1), kXOff = 8 * (kNRegs + 5);
 
 struct St {
     uint64_t r[kNRegs];
     uint64_t fl;
     uint64_t m[4];
+    uint64_t x[2 * kNX];
 };
 static_assert(sizeof(St) == kStSize, "slot layout");
 
@@ -326,6 +330,79 @@ std::vector<Form> Forms() {
     add("lea eax,[rbx+r13*8-8]", {0x42, 0x8D, 0x44, 0xEB, 0xF8}, K::Keep, 32, 0, -1, true);
     add("lea r12,[rsi+rsi*2+0x12345678]", {0x4C, 0x8D, 0xA4, 0x76, 0x78, 0x56, 0x34, 0x12}, K::Keep, 64, 12, -1, true);
     add("lea cx,[rdx+rbp]", {0x66, 0x8D, 0x0C, 0x2A}, K::Keep, 16, 1, -1, false);
+    // SSE (legacy encodings) on xmm0, xmm1, xmm9, xmm14 and [m] (16 bytes at [r15+0x10]).
+    {
+        auto enc = [](int pfx, std::vector<uint8_t> op, int reg, int rm, bool w, int imm) {
+            std::vector<uint8_t> b;
+            if (pfx) b.push_back(static_cast<uint8_t>(pfx));
+            uint8_t rex = 0x40;
+            if (w) rex |= 8;
+            if (reg >= 8) rex |= 4;
+            if (rm == MEM || rm >= 8) rex |= 1;
+            if (rex != 0x40) b.push_back(rex);
+            b.insert(b.end(), op.begin(), op.end());
+            if (rm == MEM) { b.push_back(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 7)); Put32(b, kMem); }
+            else b.push_back(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+            if (imm >= 0) b.push_back(static_cast<uint8_t>(imm));
+            return b;
+        };
+        auto xn = [](int x) { return x == MEM ? std::string("[m]") : "xmm" + std::to_string(x); };
+        const std::vector<std::pair<int, int>> xp = {{0, 1}, {9, 14}, {1, 9}, {14, 0}, {1, 1}, {0, MEM}, {9, MEM}};
+        auto pf = [](int p) { return p == 0x66 ? std::string("66 ") : p == 0xF3 ? std::string("f3 ") : p == 0xF2 ? std::string("f2 ") : std::string(); };
+        struct Op { int pfx; std::vector<uint8_t> op; const char* n; };
+        const std::vector<Op> bin = {
+            {0x66, {0x0F, 0x6F}, "movdqa"}, {0xF3, {0x0F, 0x6F}, "movdqu"}, {0, {0x0F, 0x28}, "movaps"}, {0, {0x0F, 0x10}, "movups"},
+            {0x66, {0x0F, 0x28}, "movapd"}, {0xF3, {0x0F, 0x10}, "movss"}, {0xF2, {0x0F, 0x10}, "movsd"}, {0xF3, {0x0F, 0x7E}, "movq"},
+            {0, {0x0F, 0x54}, "andps"}, {0, {0x0F, 0x55}, "andnps"}, {0, {0x0F, 0x56}, "orps"}, {0, {0x0F, 0x57}, "xorps"},
+            {0x66, {0x0F, 0x57}, "xorpd"}, {0x66, {0x0F, 0xEF}, "pxor"}, {0x66, {0x0F, 0xDB}, "pand"}, {0x66, {0x0F, 0xDF}, "pandn"},
+            {0x66, {0x0F, 0xEB}, "por"}, {0x66, {0x0F, 0xD4}, "paddq"}, {0x66, {0x0F, 0xFE}, "paddd"}, {0x66, {0x0F, 0xFD}, "paddw"},
+            {0x66, {0x0F, 0xFC}, "paddb"}, {0x66, {0x0F, 0xFB}, "psubq"}, {0x66, {0x0F, 0xFA}, "psubd"}, {0x66, {0x0F, 0xF9}, "psubw"},
+            {0x66, {0x0F, 0xF8}, "psubb"}, {0x66, {0x0F, 0xF4}, "pmuludq"}, {0x66, {0x0F, 0x74}, "pcmpeqb"}, {0x66, {0x0F, 0x75}, "pcmpeqw"},
+            {0x66, {0x0F, 0x76}, "pcmpeqd"}, {0x66, {0x0F, 0x60}, "punpcklbw"}, {0x66, {0x0F, 0x68}, "punpckhbw"},
+            {0x66, {0x0F, 0x61}, "punpcklwd"}, {0x66, {0x0F, 0x69}, "punpckhwd"}, {0x66, {0x0F, 0x62}, "punpckldq"},
+            {0x66, {0x0F, 0x6A}, "punpckhdq"}, {0x66, {0x0F, 0x6C}, "punpcklqdq"}, {0x66, {0x0F, 0x6D}, "punpckhqdq"},
+            {0x66, {0x0F, 0x38, 0x00}, "pshufb"},
+        };
+        for (const Op& o : bin)
+            for (auto [r, m] : xp) add(pf(o.pfx) + o.n + " " + xn(r) + "," + xn(m), enc(o.pfx, o.op, r, m, false, -1), K::Keep, 128, m, r, false);
+        const std::vector<Op> st = {{0x66, {0x0F, 0x7F}, "movdqa"}, {0xF3, {0x0F, 0x7F}, "movdqu"}, {0, {0x0F, 0x29}, "movaps"},
+                                    {0, {0x0F, 0x11}, "movups"}, {0xF3, {0x0F, 0x11}, "movss"}, {0xF2, {0x0F, 0x11}, "movsd"},
+                                    {0x66, {0x0F, 0xD6}, "movq"}};
+        for (const Op& o : st)
+            for (auto [r, m] : xp) add(pf(o.pfx) + o.n + " " + xn(m) + "," + xn(r), enc(o.pfx, o.op, r, m, false, -1), K::Keep, 128, m, r, false);
+        const int imms[] = {0x00, 0x1B, 0x4E, 0xB1, 0xE4, 0xFF};
+        for (int im : imms) {
+            char h[8]; std::snprintf(h, sizeof h, "%#x", im);
+            add(std::string("pshufd xmm9,xmm1,") + h, enc(0x66, {0x0F, 0x70}, 9, 1, false, im), K::Keep, 128, 1, 9, false);
+            add(std::string("pshufd xmm0,[m],") + h, enc(0x66, {0x0F, 0x70}, 0, MEM, false, im), K::Keep, 128, MEM, 0, false);
+            add(std::string("shufps xmm14,xmm0,") + h, enc(0, {0x0F, 0xC6}, 14, 0, false, im), K::Keep, 128, 0, 14, false);
+            add(std::string("shufpd xmm1,[m],") + h, enc(0x66, {0x0F, 0xC6}, 1, MEM, false, im & 3), K::Keep, 128, MEM, 1, false);
+        }
+        for (int im : {1, 3, 4, 8, 15, 16, 17, 24, 31, 32, 40}) {
+            char h[8]; std::snprintf(h, sizeof h, "%d", im);
+            add(std::string("palignr xmm9,xmm1,") + h, enc(0x66, {0x0F, 0x3A, 0x0F}, 9, 1, false, im), K::Keep, 128, 1, 9, false);
+            add(std::string("palignr xmm0,[m],") + h, enc(0x66, {0x0F, 0x3A, 0x0F}, 0, MEM, false, im), K::Keep, 128, MEM, 0, false);
+        }
+        const struct { uint8_t op; int ext; const char* n; } sh[] = {
+            {0x71, 2, "psrlw"}, {0x71, 4, "psraw"}, {0x71, 6, "psllw"}, {0x72, 2, "psrld"}, {0x72, 4, "psrad"}, {0x72, 6, "pslld"},
+            {0x73, 2, "psrlq"}, {0x73, 6, "psllq"}, {0x73, 3, "psrldq"}, {0x73, 7, "pslldq"}};
+        for (const auto& x : sh)
+            for (int im : {0, 1, 7, 8, 15, 16, 31, 32, 40, 63, 64, 200})
+                for (int r : {1, 14}) {
+                    char nm[48]; std::snprintf(nm, sizeof nm, "%s xmm%d,%d", x.n, r, im);
+                    add(nm, enc(0x66, {0x0F, x.op}, x.ext, r, false, im), K::Keep, 128, r, -1, false);
+                }
+        // movd / movq between xmm and general registers or memory; pmovmskb.
+        for (int g : {1, 12, MEM}) {
+            const std::string gn = g == MEM ? "[m]" : kN64[g];
+            add("movd xmm9," + gn, enc(0x66, {0x0F, 0x6E}, 9, g, false, -1), K::Keep, 128, g, 9, false);
+            add("movq xmm0," + gn, enc(0x66, {0x0F, 0x6E}, 0, g, true, -1), K::Keep, 128, g, 0, false);
+            add("movd " + gn + ",xmm14", enc(0x66, {0x0F, 0x7E}, 14, g, false, -1), K::Keep, 128, g, 14, false);
+            add("movq " + gn + ",xmm1", enc(0x66, {0x0F, 0x7E}, 1, g, true, -1), K::Keep, 128, g, 1, false);
+        }
+        add("pmovmskb eax,xmm9", enc(0x66, {0x0F, 0xD7}, 0, 9, false, -1), K::Keep, 128, 9, 0, false);
+        add("pmovmskb r13d,xmm1", enc(0x66, {0x0F, 0xD7}, 13, 1, false, -1), K::Keep, 128, 1, 13, false);
+    }
     return f;
 }
 
@@ -349,6 +426,7 @@ St MakeState(const Form& f) {
     St s;
     for (auto& r : s.r) r = Interesting();
     for (auto& m : s.m) m = Interesting();
+    for (auto& x : s.x) x = Interesting();
     s.fl = Rand() & ALL;
     if (f.k == K::Div || f.k == K::IDiv) {
         const int w = f.w;
@@ -425,11 +503,19 @@ std::vector<uint8_t> FormFunction(const Form& f, uint32_t start, uint32_t end) {
     for (int k = 0; k < 4; ++k) { Mov(b, false, 0, kIn + kMemOff + 8 * k, true); Mov(b, true, 0, kMem + 8 * k, false); }
     b.insert(b.end(), {0x41, 0xFF, 0xB4, 0x1F}); Put32(b, kIn + kFlOff); // push [r15+rbx+fl]
     b.push_back(0x9D);                                                   // popfq
+    for (int k = 0; k < kNX; ++k) {                                      // movdqu xmmN, [r15+rbx+in.x]
+        b.push_back(0xF3); b.push_back(static_cast<uint8_t>(0x41 | (kXCodes[k] >= 8 ? 4 : 0))); b.push_back(0x0F); b.push_back(0x6F);
+        ModrmR15(b, kXCodes[k], kIn + kXOff + 16 * k, true);
+    }
     for (int i = 0; i < kNRegs; ++i) if (kRegCodes[i] != 3) Mov(b, false, kRegCodes[i], kIn + 8 * i, true);
     Mov(b, false, 3, kIn + 8 * RegIdx(3), true);                         // rbx last
     b.insert(b.end(), f.bytes.begin(), f.bytes.end());
     for (int i = 0; i < kNRegs; ++i) Mov(b, true, kRegCodes[i], kOutFix + 8 * i, false);
     b.push_back(0x9C); b.push_back(0x58); Mov(b, true, 0, kOutFix + kFlOff, false);
+    for (int k = 0; k < kNX; ++k) {                                      // movdqu [r15+out.x], xmmN
+        b.push_back(0xF3); b.push_back(static_cast<uint8_t>(0x41 | (kXCodes[k] >= 8 ? 4 : 0))); b.push_back(0x0F); b.push_back(0x7F);
+        ModrmR15(b, kXCodes[k], kOutFix + kXOff + 16 * k, false);
+    }
     for (int k = 0; k < 4; ++k) { Mov(b, false, 0, kMem + 8 * k, false); Mov(b, true, 0, kOutFix + kMemOff + 8 * k, false); }
     Mov(b, false, 3, kCur, false);
     for (uint32_t j = 0; j < kStSize / 8; ++j) { Mov(b, false, 0, kOutFix + 8 * j, false); Mov(b, true, 0, kOut + 8 * j, true); }
@@ -599,8 +685,15 @@ std::string Hex(const St& s) {
     std::string out;
     char b[48];
     for (int i = 0; i < kNRegs; ++i) { std::snprintf(b, sizeof b, "%s=%llx ", kN64[kRegCodes[i]], static_cast<unsigned long long>(s.r[i])); out += b; }
-    std::snprintf(b, sizeof b, "fl=%03llx m=%llx", static_cast<unsigned long long>(s.fl & ALL), static_cast<unsigned long long>(s.m[0]));
-    return out + b;
+    std::snprintf(b, sizeof b, "fl=%03llx m=%llx:%llx", static_cast<unsigned long long>(s.fl & ALL), static_cast<unsigned long long>(s.m[1]),
+                  static_cast<unsigned long long>(s.m[0]));
+    out += b;
+    for (int k = 0; k < kNX; ++k) {
+        std::snprintf(b, sizeof b, " xmm%d=%llx:%llx", kXCodes[k], static_cast<unsigned long long>(s.x[2 * k + 1]),
+                      static_cast<unsigned long long>(s.x[2 * k]));
+        out += b;
+    }
+    return out;
 }
 
 std::string Compare(const Form& f, const St& in, const St& want, const St& got) {
@@ -623,6 +716,14 @@ std::string Compare(const Form& f, const St& in, const St& want, const St& got) 
         char b[64]; std::snprintf(b, sizeof b, " flags %03llx≠%03llx (máscara %03llx)", static_cast<unsigned long long>(got.fl & mask),
                                   static_cast<unsigned long long>(want.fl & mask), static_cast<unsigned long long>(mask));
         d += b;
+    }
+    for (int k = 0; k < kNX; ++k) {
+        if (want.x[2 * k] != got.x[2 * k] || want.x[2 * k + 1] != got.x[2 * k + 1]) {
+            char b[96]; std::snprintf(b, sizeof b, " xmm%d %016llx%016llx≠%016llx%016llx", kXCodes[k],
+                                      static_cast<unsigned long long>(got.x[2 * k + 1]), static_cast<unsigned long long>(got.x[2 * k]),
+                                      static_cast<unsigned long long>(want.x[2 * k + 1]), static_cast<unsigned long long>(want.x[2 * k]));
+            d += b;
+        }
     }
     if (!(skip_dest && dest == MEM) && std::memcmp(want.m, got.m, sizeof want.m) != 0) {
         char b[64]; std::snprintf(b, sizeof b, " mem %llx≠%llx", static_cast<unsigned long long>(got.m[0]), static_cast<unsigned long long>(want.m[0]));

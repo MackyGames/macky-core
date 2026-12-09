@@ -3809,11 +3809,13 @@ void TestAomRetoldPrologue() {
     if (ex.HasNativeModule()) {
         const auto ns = ex.GetNativeStats();
         std::printf("[x64_hybrid]   native: %llu functions, %llu entries | verified %llu, changed bytes %llu | %llu enters, "
-                    "native steps %llu (step hooks %llu), call hooks %llu (abandoned %llu), interpreted steps %llu\n",
+                    "native steps %llu (step hooks %llu), call hooks %llu (abandoned %llu), interpreted steps %llu | writable-page enters %llu, own writes %llu\n",
                     (unsigned long long)ns.functions, (unsigned long long)ns.entries, (unsigned long long)ns.verified,
                     (unsigned long long)ns.disabled, (unsigned long long)ns.enters, (unsigned long long)ns.native_steps,
                     (unsigned long long)ns.step_hooks, (unsigned long long)ns.call_hooks, (unsigned long long)ns.abandoned,
-                    (unsigned long long)ns.interp_steps);
+                    (unsigned long long)ns.interp_steps, (unsigned long long)ns.writable_enters, (unsigned long long)ns.own_writes);
+        if (const char* np = std::getenv("MACKY_X64_NATIVE_PROFILE"))
+            ex.PrintNativeProfile(stdout, std::max<size_t>(40, std::strtoull(np, nullptr, 10)));
     }
     const macky::X64ExceptionStats exc = macky::X64ExceptionCounters(ex);
     std::printf("[x64_hybrid]   guest exceptions: %llu delivered, %llu NtContinue, %zu distinct (code, rip):",
