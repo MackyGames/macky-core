@@ -1,0 +1,38 @@
+name	color	description
+area:cpu	1d76db	CPU translation: x86/x64 interpreter, lifter, macky_recomp
+area:gpu	5319e7	DirectX on Metal 4: D3D bridges, shader translator, backend
+area:win32	0e8a16	Win32 shims: kernel32, user32, VFS, audio, input
+area:prep	fbca04	Preparing the game: shader prep, pipeline cache, shared cache, seeds
+area:stores	c5def5	Stores and protections: Steam, EA App, Xbox, SecuROM
+area:ux	d4c5f9	MackyGames own UI: launchers, prepare screen, dialogs, texts
+area:kb	bfdadc	Knowledge base and docs
+area:tooling	c2e0c6	Tools, CI, scripts and repo setup
+needs-triage	ededed	New; waiting for labels, type and board status
+needs-info	f9d0c4	Waiting for more information from the reporter
+ready-for-agent	0052cc	Clear enough for an agent session to take
+ready-for-human	b60205	Needs a decision or action from Esteban
+wontfix	ffffff	Will not be worked on
+duplicate	cfd3d7	Same as another issue or PR
+request:macky-core	fef2c0	Request that came from macky-core
+request:sims2-mac	fef2c0	Request that came from sims2-mac
+request:sims1-engine-arm	fef2c0	Request that came from sims1-engine-arm
+request:sims1-mac	fef2c0	Request that came from sims1-mac
+request:gta6-mac	fef2c0	Request that came from gta6-mac
+request:aomretold-mac	fef2c0	Request that came from aomretold-mac
+request:tigger-mac	fef2c0	Request that came from tigger-mac
+request:simslifestories-mac	fef2c0	Request that came from simslifestories-mac
+request:planetzoo2-mac	fef2c0	Request that came from planetzoo2-mac
+request:lilostitch-mac	fef2c0	Request that came from lilostitch-mac
+request:donaldduck-mac	fef2c0	Request that came from donaldduck-mac
+request:zootycoon2-mac	fef2c0	Request that came from zootycoon2-mac
+request:xbox-bridge	fef2c0	Request that came from xbox-bridge
+request:tarzan-mac	fef2c0	Request that came from tarzan-mac
+request:steam-bridge	fef2c0	Request that came from steam-bridge
+request:pop-trilogy-mac	fef2c0	Request that came from pop-trilogy-mac
+request:nfsu2-mac	fef2c0	Request that came from nfsu2-mac
+request:macky-store	fef2c0	Request that came from macky-store
+upstream	006b75	Waiting on a macky-core fix; closed when the game bumps core
+full-build	5a32a3	Run the macOS compile-only job on this PR
+ci	0075ca	Changes to CI workflows
+dependencies	0366d6	Dependency updates
+accessibility	e99695	Accessibility of our own UI

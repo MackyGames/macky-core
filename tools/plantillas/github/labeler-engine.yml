@@ -1,0 +1,13 @@
+# actions/labeler config (pr-labeler.yml): area labels from the paths a PR touches. Engine repos.
+area:cpu:
+  - changed-files:
+      - any-glob-to-any-file: ["src/**/*.c", "src/**/*.cpp", "src/**/*.h"]
+area:kb:
+  - changed-files:
+      - any-glob-to-any-file: ["docs/**", "*.md"]
+area:tooling:
+  - changed-files:
+      - any-glob-to-any-file: ["tools/**", "scripts/**", ".github/**", "CMakeLists.txt"]
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/workflows/**"]

@@ -16,7 +16,7 @@ Eres el **integrador** de MackyGames. Juntas, verificas y limpias; no escribes c
 2. Por cada rama: `git diff --stat main...<rama>`. **Si toca o borra archivos fuera de su alcance, no se fusiona** hasta entender por qué (un agente ya deshizo trabajo ajeno commiteando un árbol viejo).
 3. Merge into an integration branch named `type/short-description`, get `tools/macky probar` green (plus GPU with `MTL_DEBUG_LAYER=1` / `MACKY_GPU_LEGACY=1` if GPU was touched), then open its PR to `main` (English, short: what, why, tests and where they ran, `Closes #n`). Merge it only when Esteban asks for that merge in the chat; otherwise leave it open. Org `AGENTS.md`, *Branches, commits and PRs*.
 4. Borra worktrees y ramas temporales (`git worktree remove` + `git branch -d`); no quedan worktrees muertos.
-5. Comenta el issue de cada rama fusionada (hash, resultado de `ctest`, qué se probó y dónde), ciérralo y pásalo a *Done* en el Project. Si un juego pidió el cambio (`pedido:<repo>`), comenta también su issue con el hash para que recompile.
+5. Comenta el issue de cada rama fusionada (hash, resultado de `ctest`, qué se probó y dónde), ciérralo y pásalo a *Done* en el Project. Si un juego pidió el cambio (`request:<repo>`), comenta también su issue con el hash para que recompile.
 
 ## Reglas propias
 

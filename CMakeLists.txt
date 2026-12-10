@@ -1120,7 +1120,7 @@ if(MACKY_BUILD_TESTS)
 
     # Pruebas en Python de las herramientas de preparación (las crean otros agentes; solo si existen).
     if(Python3_Interpreter_FOUND)
-        foreach(_py test_externas test_macky_cli test_ghidra_tools)
+        foreach(_py test_externas test_macky_cli test_ghidra_tools test_repo_kit)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py")
                 string(REPLACE "test_" "" _py_name ${_py})
                 add_test(NAME ${_py_name}

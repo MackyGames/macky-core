@@ -117,7 +117,18 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mackygames.cache-imp
 launchctl bootout gui/$(id -u)/com.mackygames.cache-import                                   # descargar
 ```
 
-Mañana, en la org `macky-games` en GitHub, el mismo script corre en `MACKY_MODO=pr` (abre un PR en vez de fusionar) y publica con `MACKY_PUBLICAR=release`: ver `github-actions-import.yml.example` (la extensión `.example` lo mantiene inactivo).
+### Global daily import in GitHub Actions (`.github/workflows/cache-import.yml`)
+
+The same script runs every day in macky-core's Actions, on ubuntu, for every game in `GAMES` (the matrix comes from `scripts/sincronizar_juegos.py --matrix`), and by hand with *Run workflow* (optional `game`):
+
+1. **import**: builds `macky_pso_seed` and `macky_semilla` without CMake (`tools/ci/build_seed_tools.sh`; on Linux the hashes come from OpenSSL), downloads the import state from `_control/import-state/<game>.txt` in the bucket (`importar_datos_amigos --estado-r2 bajar`; runners keep nothing between days) and runs `importar_cache_diaria.sh` in `MACKY_MODO=ci`: import, commit and a `chore/cache-import-<date>` PR in the game. No CMake and no `ctest` there: the PR runs the game's own checks. A day with an import PR of that game still open imports nothing.
+2. **certify** (macOS, only if some coverage changed): builds `macky_recomp` and runs `x86_certify`. Hosted runners have no game exe, so the module itself is built on each player's Mac (`macky::prepare`) from the new coverage.
+3. **merge**: waits for the PR's checks and merges it. This is the **only auto-merge** in the org (Esteban, 2026-12-10). A PR without checks after 10 minutes is left for Esteban with a comment. Then it saves the state and runs `--borrar-pendientes`.
+4. **publish**: signs the seed and publishes one release per exe in the game repo, fixed tag `seed-<sha12>`, never *latest*; assets are replaced, `version.json` and `version.json.sig` last. Only this job reads `MACKY_SEED_KEY`.
+
+Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `MACKY_SEED_KEY`, `MACKY_BOT_PRIVATE_KEY`, and the variable `MACKY_BOT_APP_ID` (GitHub App `mackygames-bot`; its token opens and merges the PRs and publishes the releases). The app keeps downloading seeds from the Worker while the repos are private.
+
+`data/exe_sha256.txt` takes one exe per line: `<sha256> [<edition> [<exe name>]]  # comment` (for example `94ca…cb0 rld-s2mg Sims2EP9.exe`). Edition and exe name are optional, without spaces; the old one-column lines still parse. `GAMES` only carries the hashes; `scripts/sincronizar_juegos.py --list <repo>` shows the three columns.
 
 ## Semillas firmadas
 
@@ -126,7 +137,7 @@ Formato por juego y exe (iguales en toda fuente): `version.json` (`format`, `gam
 Fuentes (una URL base por juego; cambiar de fuente = cambiar la URL, mismo formato y firma):
 
 - Hoy: `<worker>/v1/seed/<game_id>/<exe_sha256>/<archivo>` (R2, prefijo `seeds/`).
-- Mañana: `https://github.com/macky-games/<repo>/releases/latest/download/<archivo>` (no gasta el límite de la API; un exe por release).
+- When the repos are public: `https://github.com/MackyGames/<repo>/releases/download/seed-<sha12>/<archivo>` (one release per exe with a fixed tag, never *latest*; no API rate limit). The `cache-import` workflow already publishes there.
 
 Clave de firma (**no se ha generado la real**):
 

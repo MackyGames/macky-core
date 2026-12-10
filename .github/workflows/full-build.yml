@@ -1,0 +1,64 @@
+# Reusable macOS compile-only job (repo kit). Runs only when a PR has the `full-build` label.
+# It compiles; it does not run ctest (hosted macOS runners have no Metal 4 GPU to test on).
+# Game repos build against a sibling checkout of macky-core, which is private: they need the
+# variable MACKY_BOT_APP_ID and the secret MACKY_BOT_PRIVATE_KEY; without them the job says so and skips.
+name: full-build
+
+on:
+  workflow_call:
+    inputs:
+      needs-core:
+        description: The repo builds against ../macky-core
+        type: boolean
+        default: true
+      app-id:
+        type: string
+        default: ""
+    secrets:
+      app-key:
+        required: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: macOS compile (no tests)
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Token for macky-core
+        id: token
+        if: inputs.needs-core && inputs.app-id != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ inputs.app-id }}
+          private-key: ${{ secrets.app-key }}
+          owner: MackyGames
+          repositories: macky-core
+          permission-contents: read
+      - name: Missing access to macky-core
+        if: inputs.needs-core && steps.token.outcome != 'success'
+        run: 'echo "::notice::full-build skipped: add variable MACKY_BOT_APP_ID and secret MACKY_BOT_PRIVATE_KEY to this repo so it can check out macky-core"'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ !inputs.needs-core || steps.token.outcome == 'success' }}
+        with:
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.needs-core && steps.token.outcome == 'success'
+        with:
+          repository: MackyGames/macky-core
+          path: macky-core
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+      - name: Configure and build
+        if: ${{ !inputs.needs-core || steps.token.outcome == 'success' }}
+        env:
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          command -v ninja >/dev/null || brew install ninja
+          xcodebuild -version
+          cmake -S "$REPO" -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j "$(sysctl -n hw.ncpu)"

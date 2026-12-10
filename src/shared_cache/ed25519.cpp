@@ -1,6 +1,10 @@
 #include "macky/ed25519.hpp"
 
+#if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/sha.h>  // Linux: only the CI seed tools (tools/ci/build_seed_tools.sh)
+#endif
 
 #include <cstring>
 
@@ -22,7 +26,13 @@ const gf I = {0xa0b0,0x4a0e,0x1b27,0xc4ee,0xe478,0xad2f,0x1806,0x2f43,0xd7a7,0x3
 const u64 L[32] = {0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,
                    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10};
 
-void hash512(u8* out, const u8* m, size_t n) { CC_SHA512(m, static_cast<CC_LONG>(n), out); }
+void hash512(u8* out, const u8* m, size_t n) {
+#if defined(__APPLE__)
+    CC_SHA512(m, static_cast<CC_LONG>(n), out);
+#else
+    SHA512(m, n, out);
+#endif
+}
 
 int verify32(const u8* x, const u8* y) {
     unsigned d = 0;

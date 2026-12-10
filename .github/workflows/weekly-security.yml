@@ -1,0 +1,104 @@
+# Weekly security review of every repo: gitleaks over the whole history and osv-scanner over the
+# lockfiles. Keeps ONE issue in macky-core open while something is found ("Weekly security review").
+name: weekly-security
+
+on:
+  schedule:
+    - cron: "23 10 * * 1"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: weekly-security
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every repo of the org (same list as tools/macky_cli/repos.py; test_repo_kit checks it).
+        repo: [aomretold-mac, donaldduck-mac, gta6-mac, lilostitch-mac, macky-core, macky-store, nfsu2-mac, planetzoo2-mac, pop-trilogy-mac, sims1-engine-arm, sims1-mac, sims2-mac, simslifestories-mac, steam-bridge, tarzan-mac, tigger-mac, xbox-bridge, zootycoon2-mac]
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.MACKY_BOT_APP_ID }}
+          private-key: ${{ secrets.MACKY_BOT_PRIVATE_KEY }}
+          owner: MackyGames
+          repositories: ${{ matrix.repo }}
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MackyGames/${{ matrix.repo }}
+          token: ${{ steps.token.outputs.token }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks and osv-scanner (checksum verified)
+        env:
+          GITLEAKS: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          OSV: 2.7.1
+          OSV_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS}/gitleaks_${GITLEAKS}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gl.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gl.tgz" -C "$RUNNER_TEMP" gitleaks
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v${OSV}/osv-scanner_linux_amd64"
+          echo "$OSV_SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+      - name: Scan
+        env:
+          REPO: ${{ matrix.repo }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"; f="$RUNNER_TEMP/out/$REPO.md"; : > "$f"
+          if ! "$RUNNER_TEMP/gitleaks" git --no-banner --redact --exit-code 1 --report-format csv --report-path "$RUNNER_TEMP/gl.csv" . >/dev/null 2>&1; then
+            # Rule, file and commit only: the secret itself is redacted and never written here.
+            tail -n +2 "$RUNNER_TEMP/gl.csv" | awk -F, -v r="$REPO" '{ printf "- %s: gitleaks %s in %s (commit %.12s)\n", r, $1, $4, $7 }' >> "$f"
+          fi
+          if grep -Eq '(^|/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|Package\.resolved)$' <<< "$(git ls-files)"; then
+            if ! "$RUNNER_TEMP/osv-scanner" scan source -r --format markdown . > "$RUNNER_TEMP/osv.md" 2>/dev/null; then
+              echo "- $REPO: osv-scanner found vulnerable dependencies:" >> "$f"; sed 's/^/  /' "$RUNNER_TEMP/osv.md" | head -60 >> "$f"
+            fi
+          fi
+          cat "$f"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-${{ matrix.repo }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+
+  report:
+    needs: scan
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: security-*
+          path: results
+          merge-multiple: true
+      - name: Open, update or close the security issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCAN: ${{ needs.scan.result }}
+        run: |
+          title="Weekly security review"
+          report="$(cat results/*.md 2>/dev/null || true)"
+          [ "$SCAN" = success ] || report="$(printf '%s\n- some scans did not finish: see the run' "$report")"
+          num="$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)"
+          if [ -n "$(printf '%s' "$report" | tr -d '[:space:]')" ]; then
+            body="$(printf 'Found by [weekly-security](%s) on %s:\n\n%s\n\nRotate any real secret first, then clean the history. This issue closes itself when a run finds nothing.\n' "$RUN" "$(date -u +%F)" "$report")"
+            if [ -n "$num" ]; then gh issue edit "$num" -R "$REPO" --body "$body"; else gh issue create -R "$REPO" --title "$title" --label ready-for-human --body "$body"; fi
+          elif [ -n "$num" ]; then
+            gh issue close "$num" -R "$REPO" --comment "Nothing found this week ($RUN)."
+          fi
