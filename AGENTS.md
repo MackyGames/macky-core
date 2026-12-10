@@ -24,7 +24,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 
 | Tarea | Lee primero |
 |---|---|
-| Qué falta o qué sigue | [KANBAN.md](KANBAN.md) |
+| Qué falta o qué sigue | [KANBAN.md](KANBAN.md) y su espejo en GitHub Projects ([MackyGames, proyecto 2 `macky-core`](https://github.com/orgs/MackyGames/projects/2)): issue con etiqueta + `gh project item-add 2 --owner MackyGames`, columna Backlog |
 | Arquitectura, traducción de CPU y fases | [PLAN.md](PLAN.md) |
 | Portar un juego nuevo: qué hay y qué falta de su versión de DirectX | `knowledge/directx-versions/` (`ddraw-d3d7`, `d3d8`, `d3d9`, `d3d10-11`, `dxgi-d3d12`); `kb search "d3d9 gaps"` |
 | Preparar shaders y caché de pipelines de un juego | [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
