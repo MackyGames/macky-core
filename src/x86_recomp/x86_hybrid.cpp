@@ -1150,6 +1150,7 @@ struct SamplingProfiler {
     std::unordered_map<uint64_t, uint64_t> by_eip;      // (tid << 32 | eip) -> samples
     std::unordered_map<std::string, uint64_t> by_chain; // "tid eip <- ret <- ret ..." -> samples
     std::unordered_map<uint32_t, uint64_t> handoffs;    // s.interp target -> calls (every call)
+    std::unordered_map<uint32_t, uint64_t> guard_handoffs; // the same, handed over by the host stack guard
     ~SamplingProfiler() {
         if (!on || (total == 0 && imports.empty())) return;
         auto top = [](const auto& m, size_t n) {
@@ -1163,6 +1164,8 @@ struct SamplingProfiler {
             std::fprintf(stderr, "[profile] import %-32s %llu calls\n", k.c_str(), static_cast<unsigned long long>(c));
         for (const auto& [k, c] : top(handoffs, 30))
             std::fprintf(stderr, "[profile] s.interp 0x%08x %llu calls\n", k, static_cast<unsigned long long>(c));
+        for (const auto& [k, c] : top(guard_handoffs, 10))
+            std::fprintf(stderr, "[profile] stack guard 0x%08x %llu calls\n", k, static_cast<unsigned long long>(c));
         for (const auto& [k, c] : top(by_tid, 16))
             std::fprintf(stderr, "[profile] %5.1f%% tid=%u (thread total)\n", 100.0 * c / total, static_cast<uint32_t>(k));
         for (const auto& [k, c] : top(by_eip, 30))
@@ -2291,7 +2294,12 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         ex.RequestYield();
     }
     ++ex.lifted_stats_.interp_handoffs;
-    if (Profiler().on) ++Profiler().handoffs[eip];
+    if (Profiler().on) {
+        ++Profiler().handoffs[eip];
+        // This frame sits a few hundred bytes under the lifted one that handed over.
+        if (s.host_stack_guard && reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) < s.host_stack_guard + 4096u)
+            ++Profiler().guard_handoffs[eip];
+    }
     ex.lifted_frames_.back().handoff_va = eip;
     uint64_t ran = 0;
     auto restore_dead_slot = [&] { // this frame was abandoned (OuterSentinelReturn, LiftedAbandon...): its dead slot gets its value back

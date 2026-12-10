@@ -2615,6 +2615,24 @@ void TestStaticDiscovery() {
     assert(!sw.blocks.count(0x00401030u));
     assert(sw.fallback_blocks == 0u);
     std::cout << "[test_x86_recomp] static discovery (entry, call, data, immediate, prologue, switch bound, coverage join) OK\n";
+
+    // SecuROM's stolen bytes: `jmp [slot]` (no import), junk, then the code its VM jumps back to.
+    Asm r;
+    r.Call(0x00401010u);                             // entry: call thunk
+    r.Put({0xC3});                                   // ret
+    r.Org(0x00401010u);
+    r.Put({0xFF, 0x25}); r.U32(0x00403100u);         // jmp [0x403100]
+    r.Put({0x84, 0xE2});                             // junk that decodes (test dl, ah) into the body
+    r.Put({0x8B, 0x44, 0x24, 0x04, 0xC3});           // 0x401018: mov eax, [esp+4]; ret
+    std::vector<uint8_t> rbytes = BuildPe32(r.b, {"MackyAdd"});
+    WriteU32(rbytes, 0x900, 0x7F000000u);            // the slot: a stub outside the image
+    macky::PeImage rpe;
+    assert(rpe.LoadFromBytes(rbytes));
+    const macky::StaticDiscoveryResult rd = macky::DiscoverFunctions(rpe);
+    assert(rd.success);
+    assert(rd.functions.count(0x00401018u) && rd.functions.at(0x00401018u) == S::Resume);
+    assert(rd.functions.count(0x00401016u)); // the junk offset too: the file does not say which byte
+    std::cout << "[test_x86_recomp] static discovery: resume points after SecuROM's jmp [slot] OK\n";
 }
 
 /** A lifted function entered below X86State::host_stack_guard hands its call to the interpreter. */

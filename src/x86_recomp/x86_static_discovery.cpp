@@ -5,6 +5,7 @@
 #include "macky/x86_lifter.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 #include <cstring>
 #include <deque>
 #include <set>
@@ -20,7 +21,10 @@ const char* FunctionSourceName(FunctionSource s) {
         case FunctionSource::Relocation: return "reloc";
         case FunctionSource::DataPointer: return "data";
         case FunctionSource::Immediate: return "immediate";
+        case FunctionSource::Slot: return "slot";
         case FunctionSource::Prologue: return "prologue";
+        case FunctionSource::Resume: return "resume";
+        case FunctionSource::Gap: return "gap";
         case FunctionSource::Coverage: return "coverage";
         case FunctionSource::Count: break;
     }
@@ -54,14 +58,17 @@ public:
             const uint32_t b = pe_.ImageBase() + text->virtual_address;
             ranges_.push_back({b, b + std::min(text->raw_size, text->virtual_size ? text->virtual_size : text->raw_size)});
         }
+        extra_ = opt_.extra_ranges;
         lo_ = UINT32_MAX;
         hi_ = 0;
-        for (auto& [b, e] : ranges_) {
-            // Only bytes the file really holds.
-            while (e > b && !pe_.DataAtVa(e - 1, 1)) --e;
-            lo_ = std::min(lo_, b);
-            hi_ = std::max(hi_, e);
-            r_.code_bytes += e > b ? e - b : 0;
+        for (auto* list : {&ranges_, &extra_}) {
+            for (auto& [b, e] : *list) {
+                // Only bytes the file really holds.
+                while (e > b && !pe_.DataAtVa(e - 1, 1)) --e;
+                lo_ = std::min(lo_, b);
+                hi_ = std::max(hi_, e);
+                (list == &ranges_ ? r_.code_bytes : r_.extra_code_bytes) += e > b ? e - b : 0;
+            }
         }
         if (hi_ <= lo_) {
             r_.error = "empty code range";
@@ -70,9 +77,9 @@ public:
         marks_.assign(hi_ - lo_, kUnknown);
 
         // Trusted roots: entry point and exports.
-        if (InCode(pe_.EntryPointVa())) Queue(pe_.EntryPointVa(), FunctionSource::Entry, true);
+        if (InPrimary(pe_.EntryPointVa())) Queue(pe_.EntryPointVa(), FunctionSource::Entry, true);
         for (const PeExport& ex : pe_.Exports()) {
-            if (ex.forwarder.empty() && InCode(pe_.ImageBase() + ex.rva)) Queue(pe_.ImageBase() + ex.rva, FunctionSource::Export, true);
+            if (ex.forwarder.empty() && InPrimary(pe_.ImageBase() + ex.rva)) Queue(pe_.ImageBase() + ex.rva, FunctionSource::Export, true);
         }
         Drain();
 
@@ -88,7 +95,7 @@ public:
                     if (!p) continue;
                     uint32_t v = 0;
                     std::memcpy(&v, p, 4);
-                    if (InCode(v)) data_cands.push_back({v, FunctionSource::Relocation});
+                    if (InPrimary(v)) data_cands.push_back({v, FunctionSource::Relocation});
                 }
             } else {
                 for (const PeSection& sec : pe_.Sections()) {
@@ -100,7 +107,7 @@ public:
                     for (uint32_t off = 0; off + 4 <= size; off += 4) {
                         uint32_t v = 0;
                         std::memcpy(&v, d + off, 4);
-                        if (InCode(v)) data_cands.push_back({v, FunctionSource::DataPointer});
+                        if (InPrimary(v)) data_cands.push_back({v, FunctionSource::DataPointer});
                     }
                 }
             }
@@ -115,6 +122,7 @@ public:
         // Prologues last: by then most functions are decoded and a prologue-shaped byte inside one is
         // no longer a candidate.
         bool prologues_done = !opt_.use_prologues;
+        bool gaps_done = !opt_.use_gaps;
         for (int round = 0; round < 32; ++round) {
             const size_t before = r_.functions.size();
             for (const auto& [v, src] : data_cands) Try(v, src, false);
@@ -123,8 +131,20 @@ public:
                 for (uint32_t t : ImmediateCandidates()) Try(t, FunctionSource::Immediate, false);
                 Drain();
             }
+            if (opt_.use_slots) {
+                for (uint32_t t : SlotCandidates()) Try(t, FunctionSource::Slot, false);
+                Drain();
+                ResumePoints();
+                Drain();
+            }
             if (r_.functions.size() != before) continue;
-            if (prologues_done) break;
+            if (prologues_done) {
+                if (gaps_done) break;
+                gaps_done = true;
+                FillGaps();
+                Drain();
+                continue;
+            }
             prologues_done = true;
             for (uint32_t t : PrologueCandidates()) Try(t, FunctionSource::Prologue, false);
             Drain();
@@ -133,7 +153,7 @@ public:
         // Join the recorded coverage: functions the game entered that the static pass missed.
         if (opt_.coverage) {
             for (uint32_t f : opt_.coverage->CalledFunctions()) {
-                if (!InCode(f) || (opt_.coverage->HasExecBits() && !opt_.coverage->IsExecuted(f))) continue;
+                if (!InPrimary(f) || (opt_.coverage->HasExecBits() && !opt_.coverage->IsExecuted(f))) continue;
                 ++r_.coverage_functions;
                 if (r_.functions.count(f)) continue;
                 ++r_.coverage_missed;
@@ -143,8 +163,10 @@ public:
             Drain();
         }
 
-        for (uint8_t m : marks_) {
-            if (m == kStart || m == kInside) ++r_.decoded_bytes;
+        for (uint32_t i = 0; i < marks_.size(); ++i) {
+            const uint8_t m = marks_[i];
+            if (m != kStart && m != kInside) continue;
+            (InPrimary(lo_ + i) ? r_.decoded_bytes : r_.extra_decoded_bytes) += 1;
             if (m == kStart) ++r_.instructions;
         }
         for (const auto& [va, src] : r_.functions) ++r_.by_source[static_cast<size_t>(src)];
@@ -153,11 +175,17 @@ public:
     }
 
 private:
+    std::unordered_set<uint32_t> resume_done_;
+    bool ignore_marks_ = false; // Explore decodes from its start alone (an entry inside code decoded from elsewhere)
+
     struct Pending {
         std::vector<std::pair<uint32_t, uint32_t>> insns; // va, len
         std::vector<uint32_t> calls;
+        std::vector<uint32_t> far; // targets in the other kind of range: candidates of their own
         std::vector<std::pair<uint32_t, uint32_t>> tables; // va, bytes
         std::vector<uint32_t> cases;
+        bool stop_seen = false; // int3, hlt, out, ...
+        bool end_seen = false;  // ret or jmp
     };
     struct Root {
         uint32_t va;
@@ -165,8 +193,15 @@ private:
         bool trusted;
     };
 
-    bool InCode(uint32_t va) const {
+    bool InPrimary(uint32_t va) const {
         for (const auto& [b, e] : ranges_) {
+            if (va >= b && va < e) return true;
+        }
+        return false;
+    }
+    bool InCode(uint32_t va) const {
+        if (InPrimary(va)) return true;
+        for (const auto& [b, e] : extra_) {
             if (va >= b && va < e) return true;
         }
         return false;
@@ -258,6 +293,7 @@ private:
         using K = X86InsnShape::Kind;
         std::vector<uint32_t> work{start};
         std::unordered_map<uint32_t, uint32_t> local;
+        const bool start_primary = InPrimary(start);
         auto keep_going = [&]() { return !speculative; }; // speculative: reject; trusted: drop this path only
         while (!work.empty()) {
             const uint32_t va = work.back();
@@ -267,7 +303,11 @@ private:
                 if (speculative && !InAnyExec(va)) return false;
                 continue;
             }
-            const uint8_t m = Mark(va);
+            if (InPrimary(va) != start_primary) { // never decode across: .securom junk must not mark .text
+                p.far.push_back(va);
+                continue;
+            }
+            const uint8_t m = ignore_marks_ ? kUnknown : Mark(va);
             if (m == kStart) continue; // merges into known code
             if (m != kUnknown) {
                 if (!keep_going()) return false;
@@ -280,7 +320,7 @@ private:
                 continue;
             }
             bool overlap = false;
-            for (uint32_t k = 1; k < sh.len; ++k) overlap = overlap || Mark(va + k) != kUnknown;
+            for (uint32_t k = 1; k < sh.len && !ignore_marks_; ++k) overlap = overlap || Mark(va + k) != kUnknown;
             if (overlap) {
                 if (!keep_going()) return false;
                 continue;
@@ -303,6 +343,7 @@ private:
                     break;
                 case K::Jump:
                 case K::CondJump:
+                    if (sh.kind == K::Jump) p.end_seen = true;
                     if (!InAnyExec(sh.target)) {
                         if (!keep_going()) return false;
                     } else {
@@ -311,6 +352,7 @@ private:
                     if (sh.kind == K::CondJump) work.push_back(next);
                     break;
                 case K::IndirectJump: {
+                    p.end_seen = true;
                     std::vector<uint32_t> cases;
                     uint32_t table = 0, bytes = 0;
                     if (SwitchCases(va, cases, table, bytes)) {
@@ -324,7 +366,11 @@ private:
                 }
                 case K::ImportJump:
                 case K::Return:
+                    p.end_seen = true;
+                    break;
                 case K::Stop:
+                    p.stop_seen = true;
+                    break;
                 case K::Invalid:
                     break;
             }
@@ -368,7 +414,8 @@ private:
         }
         // Callees of trusted code are trusted; callees of a candidate are judged on their own body,
         // so a callee that runs into data after a no-return call cannot reject the caller.
-        for (uint32_t c : p.calls) Queue(c, FunctionSource::Call, trusted);
+        for (uint32_t c : p.calls) Queue(c, FunctionSource::Call, trusted && InPrimary(c));
+        for (uint32_t c : p.far) Queue(c, FunctionSource::Call, false);
     }
 
     // `push offset fn` (68 imm32) / `mov reg, offset fn` (B8+r imm32) in decoded code, pointing at a
@@ -385,9 +432,102 @@ private:
             if (!q) continue;
             uint32_t t = 0;
             std::memcpy(&t, q, 4);
-            if (InCode(t) && !r_.functions.count(t) && StartLike(t)) out.push_back(t);
+            if (InPrimary(t) && !r_.functions.count(t) && StartLike(t)) out.push_back(t);
         }
         return out;
+    }
+
+    // `call [abs32]` (FF 15) / `jmp [abs32]` (FF 25) in decoded code that is no import: the dword the
+    // file holds there, when it points into code. SecuROM's .text thunks reach .securom this way.
+    std::vector<uint32_t> SlotCandidates() const {
+        std::vector<uint32_t> out;
+        for (uint32_t i = 0; i + 6 <= marks_.size(); ++i) {
+            if (marks_[i] != kStart) continue;
+            const uint32_t va = lo_ + i;
+            const uint8_t* p = pe_.DataAtVa(va, 6);
+            if (!p || p[0] != 0xFF || (p[1] != 0x15 && p[1] != 0x25)) continue;
+            uint32_t slot = 0;
+            std::memcpy(&slot, p + 2, 4);
+            if (pe_.FindImportByIatVa(slot)) continue;
+            const uint8_t* q = pe_.DataAtVa(slot, 4);
+            if (!q) continue;
+            uint32_t t = 0;
+            std::memcpy(&t, q, 4);
+            if (InCode(t) && !r_.functions.count(t)) out.push_back(t);
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+
+    // SecuROM steals instructions: it overwrites them with `jmp [slot]` (no import) and a few junk
+    // bytes, and its VM runs the stolen code and jumps back right after the junk (Sims2EP9 0x44ace0,
+    // 0x54c9e5, 0x472389). Which byte is not in the file, so every offset of the next kResumeWindow
+    // whose decode is a plausible body becomes an entry: an entry nothing reaches costs only size.
+    static constexpr uint32_t kResumeWindow = 20;
+
+    void ResumePoints() {
+        std::vector<std::pair<uint32_t, uint32_t>> thunks; // jump va, its length (6: jmp [slot])
+        for (uint32_t i = 0; i + 6 <= marks_.size(); ++i) {
+            if (marks_[i] != kStart) continue;
+            const uint32_t va = lo_ + i;
+            if (!InPrimary(va) || resume_done_.count(va)) continue;
+            const uint8_t* p = pe_.DataAtVa(va, 6);
+            if (!p) continue;
+            if (p[0] == 0xFF && p[1] == 0x25) {
+                uint32_t slot = 0;
+                std::memcpy(&slot, p + 2, 4);
+                if (pe_.FindImportByIatVa(slot) || !pe_.DataAtVa(slot, 4)) continue;
+                thunks.push_back({va, 6u});
+            }
+        }
+        for (const auto& [va, len] : thunks) {
+            resume_done_.insert(va);
+            for (uint32_t k = 0; k < kResumeWindow; ++k) {
+                const uint32_t r = va + len + k;
+                if (!InCode(r) || InPrimary(r) != InPrimary(va) || r_.functions.count(r) || labels_.count(r)) continue;
+                const uint8_t b = Byte(r);
+                if (b == 0xCC || b == 0x00) continue;
+                Pending p;
+                ++r_.candidates_tried;
+                ignore_marks_ = Mark(r) != kUnknown; // inside code decoded from a junk byte (0x44acde)
+                const bool ok = Explore(r, true, p);
+                const bool alone = ignore_marks_;
+                ignore_marks_ = false;
+                if (!ok || p.stop_seen || !p.end_seen || p.insns.size() < 2) {
+                    ++r_.candidates_rejected;
+                    continue;
+                }
+                r_.functions.emplace(r, FunctionSource::Resume);
+                if (alone) continue; // the lifter decodes its own copy; the marks stay as they are
+                p.far.clear();
+                Commit(p, false);
+            }
+        }
+    }
+
+    // Every run of undecoded .text bytes, from its start: the first offset whose speculative decode is
+    // a plausible body becomes a function, then the search goes on after what it decoded.
+    void FillGaps() {
+        for (uint32_t i = 0; i < marks_.size(); ++i) {
+            if (marks_[i] != kUnknown) continue;
+            const uint32_t va = lo_ + i;
+            if (!InPrimary(va)) continue;
+            const uint8_t b = Byte(va);
+            if (b == 0xCC || b == 0x90 || b == 0x00) continue; // padding
+            if (labels_.count(va) || r_.functions.count(va)) continue;
+            Pending p;
+            ++r_.candidates_tried;
+            if (!Explore(va, true, p) || p.stop_seen || !p.end_seen || p.insns.size() < 3) {
+                ++r_.candidates_rejected;
+                continue;
+            }
+            r_.functions.emplace(va, FunctionSource::Gap);
+            // A guessed body seeds nothing in the extra ranges: there a wrong root reaches SecuROM's
+            // VM, which may later return to a native frame long gone (Sims2EP9, 522 such roots).
+            p.far.clear();
+            Commit(p, false);
+        }
     }
 
     // Compiler prologues right after padding or a ret, and the first byte after int3 padding at a
@@ -404,6 +544,7 @@ private:
         for (uint32_t i = 1; i < marks_.size(); ++i) {
             if (marks_[i] != kUnknown) continue;
             const uint32_t va = lo_ + i;
+            if (!InPrimary(va)) continue;
             const uint8_t prev = Byte(va - 1);
             const bool after_end = prev == 0xCC || prev == 0x90 || prev == 0xC3 || (Byte(va - 3) == 0xC2 && Mark(va - 3) == kStart);
             if (!after_end) continue;
@@ -421,7 +562,7 @@ private:
     const PeImage& pe_;
     const StaticDiscoveryOptions& opt_;
     StaticDiscoveryResult& r_;
-    std::vector<std::pair<uint32_t, uint32_t>> ranges_;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges_, extra_;
     uint32_t lo_ = 0, hi_ = 0;
     std::vector<uint8_t> marks_;
     std::set<uint32_t> labels_;
