@@ -116,7 +116,7 @@ void TestHappyPath() {
     assert(r.Finished() && !r.Failed());
     assert(f.Logged("MACKY_GUION paso 8 ok") && f.Logged("MACKY_GUION fin ok 8 pasos"));
     assert(f.quits == 1);
-    // "fin" comes before quit is asked, so `macky correr --hasta "MACKY_GUION fin"` sees it while the game exits.
+    // "fin" comes before quit is asked, so `macky run --until "MACKY_GUION fin"` sees it while the game exits.
     assert(f.log.back().find("MACKY_GUION fin ok") == 0);
     r.Tick();
     assert(f.quits == 1);
