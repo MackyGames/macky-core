@@ -1,27 +1,27 @@
-# {titulo} para Mac
+# {titulo} for Mac
 
-Port nativo de *{titulo}* para Mac con Apple Silicon, sin Wine ni Rosetta, sobre [`macky-core`](https://github.com/MackyGames/macky-core). Corre con la copia legal del juego que tú tienes.
+Native port of *{titulo}* for Macs with Apple Silicon, without Wine or Rosetta, built on [`macky-core`](https://github.com/MackyGames/macky-core). It runs with your own legal copy of the game.
 
-## Estado
+## Status
 
-Fase 0: análisis del original ([docs/analisis.md](docs/analisis.md)). Plan en [PLAN.md](PLAN.md).
+Phase 0: analysis of the original ([docs/analisis.md](docs/analisis.md)). Plan in [PLAN.md](PLAN.md).
 
-## Qué necesitas
+## What you need
 
-- Tu copia de *{titulo}* (edición y tienda por confirmar).
-- Un Mac con Apple Silicon y macOS 26 o posterior.
+- Your copy of *{titulo}* (edition and store to be confirmed).
+- A Mac with Apple Silicon and macOS 26 or later.
 
-## Compilar y correr
+## Build and run
 
-Pendiente.
+Pending.
 
-## Cómo está hecho
+## How it is built
 
-Reglas y hallazgos en [AGENTS.md](AGENTS.md). La traducción de CPU, Win32 y DirectX sobre Metal vive en `macky-core`.
+Rules and findings in [AGENTS.md](AGENTS.md). CPU translation, Win32 and DirectX on Metal live in `macky-core`.
 
-## Licencia
+## License
 
-El código de este repositorio se publica bajo la [licencia MIT](LICENSE), © Lovozeto - Esteban Loboguerrero.
+The code in this repository is released under the [MIT license](LICENSE), © Lovozeto - Esteban Loboguerrero.
 
-- *{titulo}*, sus archivos y sus marcas son de sus dueños: no se incluyen aquí y se necesita una copia legal para jugar.
-- MackyGames es una marca de Lovozeto - Esteban Loboguerrero. La licencia MIT cubre el código, no el nombre ni la marca.
+- *{titulo}*, its files and its trademarks belong to their owners: they are not included here, and you need a legal copy to play.
+- MackyGames is a trademark of Lovozeto - Esteban Loboguerrero. The MIT license covers the code, not the name or the mark.

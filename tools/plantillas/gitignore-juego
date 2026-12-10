@@ -1,18 +1,18 @@
-# Archivos del juego: vienen de la copia del usuario y nunca van al repo
+# Game files: they come from the user's copy and never go into the repo
 game/
 *.exe
 *.dll
 *.pdb
 *.bin
-# ...menos la metadata de cobertura que genera macky_recomp en data/ (sí va al repo)
+# ...except the coverage metadata macky_recomp writes under data/ (it does go into the repo)
 !data/**/*.bin
 *.iso
 *.mdf
 
-# Espacio de ingeniería inversa local (código descompilado con copyright)
+# Local reverse-engineering workspace (decompiled, copyrighted code)
 re/
 
-# Salidas de compilación y empaquetado
+# Build and packaging output
 build/
 dist/
 *.app/
@@ -23,7 +23,7 @@ dist/
 # macOS
 .DS_Store
 
-# Herramientas locales
+# Local tools
 .claude/worktrees/
 .claude/settings.local.json
 __pycache__/
