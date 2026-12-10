@@ -63,6 +63,34 @@ LaunchConfig ReadLaunchConfig(const std::string& path, const std::string& home) 
     return cfg;
 }
 
+void ApplyLaunchArgs(LaunchConfig& cfg, int argc, const char* const* argv) {
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        const bool has_value = i + 1 < argc;
+        if (std::strcmp(a, "--exe") == 0 && has_value) {
+            cfg.exe = argv[++i];
+        } else if (std::strcmp(a, "--native-module") == 0 && has_value) {
+            cfg.native_module = argv[++i];
+            if (cfg.native_module == "none") cfg.no_native_module = true;
+        } else if (std::strcmp(a, "--no-native-module") == 0) {
+            cfg.no_native_module = true;
+        } else if (std::strcmp(a, "--no-prepare") == 0) {
+            cfg.no_prepare = true;
+        } else if (std::strcmp(a, "--max-steps") == 0 && has_value) {
+            cfg.max_steps = std::strtoull(argv[++i], nullptr, 10);
+        } else {
+            cfg.unknown_args.emplace_back(a);
+        }
+    }
+    if (cfg.no_native_module) cfg.native_module.clear(); // control run: ignore native_module= too
+}
+
+LaunchConfig ReadLaunch(const std::string& path, const std::string& home, int argc, const char* const* argv) {
+    LaunchConfig cfg = ReadLaunchConfig(path, home);
+    ApplyLaunchArgs(cfg, argc, argv);
+    return cfg;
+}
+
 std::string PerExeName(const std::string& base, const std::string& ext, const std::string& exe_sha256) {
     if (exe_sha256.size() < 16) return base + ext;
     return base + "-" + exe_sha256.substr(0, 16) + ext;

@@ -393,6 +393,8 @@ void WriteMsg(X64HybridExecutor& e, uint64_t va, const Message& m, uint32_t time
 }
 
 bool Next(Ctx& c, uint64_t filter, uint32_t lo, uint32_t hi, bool remove, Message& m) {
+    // The host reads this counter to tell a guest that still pumps messages from a hung one.
+    if (c.wm().HasVisibleWindow(c.tid)) c.s.w->NoteMessagePump();
     // WM_MOUSELEAVE reaches a window only while TrackMouseEvent asked for it (the model's tracking).
     return c.wm().NextMessage(c.tid, filter, lo, hi, remove, c.e.VirtualMicros(), &c.s.w->input, m);
 }
@@ -938,6 +940,11 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
                 const uint64_t now = c.e.VirtualMicros();
                 if (due > now) c.e.AdvanceVirtualClock(due - now);
                 continue;
+            }
+            if (c.e.StopRequested()) { // the host wants the run over: do not wait for messages that never come
+                c.e.StopRun(X64StopReason::HostStop, "GetMessageW: stop requested by the host");
+                Ret(c.cpu, 0);
+                return true;
             }
             if (c.wm().Hooks().create || c.s.w->ThreadsRunConcurrently()) {
                 c.wm().WaitForWork(c.tid, 50);
