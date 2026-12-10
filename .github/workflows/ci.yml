@@ -42,14 +42,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build macky_pso_seed and macky_semilla without CMake
+      - name: Build macky_pso_seed and macky_seed without CMake
         run: tools/ci/build_seed_tools.sh "$RUNNER_TEMP/seedtools"
       - name: Importer and repo-kit tests
         run: |
-          python3 -I tests/test_importar_datos_amigos.py "$RUNNER_TEMP/seedtools/macky_pso_seed"
+          python3 -I tests/test_import_friend_data.py "$RUNNER_TEMP/seedtools/macky_pso_seed"
           python3 -I tests/test_repo_kit.py
       - name: GAMES in wrangler.toml parses
-        run: python3 -I infra/cache-worker/scripts/sincronizar_juegos.py --matrix
+        run: python3 -I infra/cache-worker/scripts/sync_games.py --matrix
 
   cache-worker:
     name: cache-worker tests

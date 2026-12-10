@@ -17,7 +17,7 @@ These rules complement `AGENTS.md` (they do not repeat it) and set how to operat
 - **Board in GitHub Projects** ([macky-core](https://github.com/orgs/MackyGames/projects/2), columns **Backlog → In progress → Done**): every task is a sub-issue of an epic; it is moved when work starts and when it closes, and on closing the issue gets a comment with the hash and the `ctest` result. Every discovery goes as a comment on its issue. Requests from another repo arrive as issues labeled `request:<repo>`. Details in the root `AGENTS.md`. The board helps, it never blocks.
 
 ## Verification and honesty
-- **Before committing:** `ctest --test-dir build --output-on-failure` (or `tools/macky probar`) green. If you touched GPU, also run it with `MTL_DEBUG_LAYER=1` (0 validation errors) and with `MACKY_GPU_LEGACY=1`.
+- **Before committing:** `ctest --test-dir build --output-on-failure` (or `tools/macky test`) green. If you touched GPU, also run it with `MTL_DEBUG_LAYER=1` (0 validation errors) and with `MACKY_GPU_LEGACY=1`.
 - **Never say something is verified in the game if it only ran in `ctest`.** Explicitly distinguish between "tested with `ctest` / headless GPU" and "tested in the packaged `.app`".
 - **Measure before and after optimizing.** Use `build/d3d9_bench` (see `docs/medicion.md`) or `tools/macky` with several runs (median) before claiming a performance improvement.
 - **Every reusable symptom goes to `docs/sintomas.md`** (one row with symptom, cause, fix and origin).

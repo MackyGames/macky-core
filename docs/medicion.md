@@ -112,7 +112,7 @@ for f in us_per_draw us_draw_call thread_cpu_ms_per_frame rss_mb; do
 done
 ```
 
-Shortcut: `tools/macky medir antes="<viejo>/build/d3d9_bench" despues="build/d3d9_bench" --lineas ^BENCH` does steps 1–3 in one call, with alternating runs and a noise/CHANGE verdict at 3 %.
+Shortcut: `tools/macky measure antes="<viejo>/build/d3d9_bench" despues="build/d3d9_bench" --lines ^BENCH` does steps 1–3 in one call, with alternating runs and a noise/CHANGE verdict at 3 %.
 
 To compare two commits without touching the working tree, use a `git worktree` with its own `build/`.
 

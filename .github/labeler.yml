@@ -10,7 +10,7 @@ area:win32:
       - any-glob-to-any-file: ["src/win32_shims/**", "include/macky/win32_*"]
 area:prep:
   - changed-files:
-      - any-glob-to-any-file: ["src/prepare/**", "src/shader_prep/**", "src/shared_cache/**", "infra/cache-worker/**", "tools/importar_*", "tools/semilla.cpp", "tools/pso_seed.cpp"]
+      - any-glob-to-any-file: ["src/prepare/**", "src/shader_prep/**", "src/shared_cache/**", "infra/cache-worker/**", "tools/import_*", "tools/seed.cpp", "tools/pso_seed.cpp"]
 area:stores:
   - changed-files:
       - any-glob-to-any-file: ["src/steam_bridge/**"]

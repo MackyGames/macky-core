@@ -1,5 +1,5 @@
-// Escribe overrides de switch para JMP indirectos con refs COMPUTED_JUMP en las funciones listadas.
-// Arg: "all" o un archivo con una dirección hex de función por línea.
+// Writes switch overrides for indirect JMPs with COMPUTED_JUMP refs in the listed functions.
+// Arg: "all" or a file with one hex function address per line.
 import ghidra.app.script.GhidraScript;
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.program.model.address.*;
@@ -19,11 +19,11 @@ public class FixJT extends GhidraScript {
         if (!i.getFlowType().isComputed() || !i.getFlowType().isJump()) continue;
         LinkedHashSet<Address> t = new LinkedHashSet<>();
         for (Reference r : i.getReferencesFrom()) if (r.getReferenceType().isComputed() && r.getReferenceType().isJump() && !r.getToAddress().isExternalAddress()) t.add(r.getToAddress());
-        if (t.isEmpty()) { noref++; println("sin refs "+i.getAddress()+" "+i); continue; }
+        if (t.isEmpty()) { noref++; println("no refs "+i.getAddress()+" "+i); continue; }
         try { new JumpTable(i.getAddress(), new ArrayList<>(t), true, 0).writeOverride(f); w++; } catch (Exception e) { println("err "+i.getAddress()+" "+e); }
       }
       CreateFunctionCmd.fixupFunctionBody(currentProgram, f, monitor);
     }
-    println("overrides "+w+" sinRefs "+noref);
+    println("overrides "+w+" noRefs "+noref);
   }
 }

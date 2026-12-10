@@ -1,0 +1,24 @@
+# Repo kit (macky-core tools/templates/github, `macky repos sync`). Do not edit here: change the
+# template in macky-core and sync again. The checks live in macky-core's reusable checks.yml.
+name: checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    permissions:
+      contents: read
+    uses: MackyGames/macky-core/.github/workflows/checks.yml@{core_ref} # {core_tag}
+    with:
+      allow-paths: "{allow_paths}"
+{full_build}

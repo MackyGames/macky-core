@@ -88,7 +88,7 @@ The preparation step (`PrepareD3D12Pipelines`) counts separately what it skipped
 
 **D3D9.** `metal_backend.mm` likewise stores the pipelines Metal refuses (at draw time, in asynchronous mode and during preparation) in `pso_guard/negative.tsv`, with the reason `metal pipeline: <Metal>` and the macOS build; the file header carries the D3D9 translator identity, so a new translator retries them. The next launch neither prepares nor compiles them, and the reference rasterizer draws them.
 
-**Measuring.** `macky_prep_bench [--rondas N]` (in `tools/`) builds a list of 34 PSOs (32 render and 2 compute) from the test fixtures and measures `PrepareD3D12Pipelines` cold and warm, the way the bridge runs it.
+**Measuring.** `macky_prep_bench [--rounds N]` (in `tools/`) builds a list of 34 PSOs (32 render and 2 compute) from the test fixtures and measures `PrepareD3D12Pipelines` cold and warm, the way the bridge runs it.
 
 ## Files on disk
 

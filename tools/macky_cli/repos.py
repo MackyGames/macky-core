@@ -1,7 +1,7 @@
 """macky repos: the repo kit (labels, issue forms, PR template, CI callers) for the MackyGames repos.
 
     macky repos sync                      # dry run: what would change in the labels of the 18 repos
-    macky repos sync --apply              # create or update labels from tools/plantillas/labels.tsv
+    macky repos sync --apply              # create or update labels from tools/templates/labels.tsv
     macky repos sync --repo sims2-mac --into ../sims2-mac-wt --apply   # also copy .github/ into a checkout
     macky repos sync --prune --apply      # delete labels not in the TSV (only with Esteban's OK)
 
@@ -16,9 +16,9 @@ import shutil
 import subprocess
 import sys
 
-from . import comun
+from . import common
 
-AYUDA = "Repo kit: sync labels (tools/plantillas/labels.tsv) and copy .github/ templates into a repo. Dry run unless --apply."
+HELP = "Repo kit: sync labels (tools/templates/labels.tsv) and copy .github/ templates into a repo. Dry run unless --apply."
 
 ORG = "MackyGames"
 
@@ -44,7 +44,7 @@ COLOR_RE = re.compile(r"^[0-9a-f]{6}$")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9:._-]*$")
 
 
-def configurar(p):
+def configure(p):
     sub = p.add_subparsers(dest="accion", metavar="<accion>")
     s = sub.add_parser("sync", help="sync labels and, with --into, the .github/ templates")
     s.add_argument("--repo", action="append", default=[], help="only this repo (repeatable); default all %d" % len(REPOS))
@@ -74,7 +74,7 @@ FULL_BUILD = """
 # ---------------------------------------------------------------- pure parts (tested)
 def read_labels(path=None):
     """labels.tsv -> [{name, color, description}]; raises ValueError on a bad row."""
-    path = path or os.path.join(comun.raiz_repo(), "tools", "plantillas", "labels.tsv")
+    path = path or os.path.join(common.repo_root(), "tools", "templates", "labels.tsv")
     out, seen = [], set()
     with open(path, encoding="utf-8") as f:
         rows = [l.rstrip("\n") for l in f if l.strip()]
@@ -134,9 +134,9 @@ def dependabot_yml(tracked_files):
 
 def render_kit(repo, tracked_files, core_ref, core_tag="main"):
     """{relative path under .github/: text} for `repo`."""
-    # A repo not listed yet (a new game from `macky nuevo`) gets the game kit.
+    # A repo not listed yet (a new game from `macky new`) gets the game kit.
     info = REPOS.get(repo, {"kind": "game", "allow": "^data/coverage/"})
-    base = os.path.join(comun.raiz_repo(), "tools", "plantillas", "github")
+    base = os.path.join(common.repo_root(), "tools", "templates", "github")
     files = {}
     for rel in ("pull_request_template.md", "CODEOWNERS", "ISSUE_TEMPLATE/1-symptom.yml", "ISSUE_TEMPLATE/2-request.yml",
                 "ISSUE_TEMPLATE/3-task.yml", "ISSUE_TEMPLATE/4-epic.yml", "ISSUE_TEMPLATE/config.yml",
@@ -216,7 +216,7 @@ def sync_labels(repo, wanted, apply, prune):
 
 
 def default_core_ref():
-    r = subprocess.run(["git", "-C", comun.raiz_repo(), "rev-parse", "origin/main"], capture_output=True, text=True)
+    r = subprocess.run(["git", "-C", common.repo_root(), "rev-parse", "origin/main"], capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit("no origin/main in macky-core: pass --core-ref <sha>")
     return r.stdout.strip()
@@ -237,7 +237,7 @@ def copy_kit(repo, into, core_ref, core_tag, apply):
     return 0
 
 
-def ejecutar(args):
+def run(args):
     if args.accion == "list":
         for r in sorted(REPOS):
             print("%-20s %s" % (r, REPOS[r]["kind"]))

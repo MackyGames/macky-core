@@ -51,7 +51,7 @@ A 64-bit game follows the same steps with an `X64Guest` over its `X64HybridExecu
 
 ## Folders of a game repo
 
-`tools/macky nuevo <game>` creates the repo with `README.md`, `LICENSE` and `.gitignore` from `tools/plantillas/`.
+`tools/macky new <game>` creates the repo with `README.md`, `LICENSE` and `.gitignore` from `tools/templates/`.
 
 ```
 <game>-mac/

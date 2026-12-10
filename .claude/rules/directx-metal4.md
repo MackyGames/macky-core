@@ -18,5 +18,5 @@ Summary of the agreed architecture decisions (full detail in `docs/directx-arqui
 - **Tests with `-UNDEBUG`:** every new test executable in `CMakeLists.txt` must compile with `-UNDEBUG` so that `assert()` does not disappear in Release.
 
 ## Reference project policy
-- **Local clones in `referentes/`** (managed by `tools/referentes.sh`): mechanisms are studied and cited; LGPL/GPL code (Wine, wined3d, vkd3d, DXMT > v0.80) is never compiled or copied into the static binary.
+- **Local clones in `referentes/`** (managed by `tools/references.sh`): mechanisms are studied and cited; LGPL/GPL code (Wine, wined3d, vkd3d, DXMT > v0.80) is never compiled or copied into the static binary.
 - **Permissively licensed reference projects (zlib / MIT / Apache-2.0)** useful to compare D3D9 → Metal and FFP: `athei/mtld3d` (zlib), `dfdgsdfg/dxmt9` (MIT), `doitsujin/dxvk` (zlib), `icculus/mojoshader` (zlib). Wine's `dlls/d3d9/tests/` tests only serve as an external oracle (a separate `.exe`).

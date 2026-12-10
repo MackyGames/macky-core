@@ -1,92 +1,92 @@
 #!/bin/bash
-# Compila el decompilador nativo arm64 de Ghidra y lo instala en <ghidra_dir>.
-# Uso: build_decompiler.sh [--forzar] <ghidra_dir>
+# Builds Ghidra's native arm64 decompiler and installs it into <ghidra_dir>.
+# Usage: build_decompiler.sh [--force] <ghidra_dir>
 #
-# Por qué existe: el Makefile de Ghidra fija en Darwin ARCH_TYPE=-arch x86_64 y
-# -mmacosx-version-min=10.6, así que `make ghidra_opt` a secas deja un binario que corre por
-# Rosetta dentro de os/mac_arm_64. Aquí se pasan esas variables por línea de comandos (make les da
-# prioridad) y no se edita ninguna fuente. No hace falta compilar `sleigh`: la distribución ya trae
-# los .sla, y si faltara uno lo compila Java.
+# Why it exists: on Darwin Ghidra's Makefile pins ARCH_TYPE=-arch x86_64 and
+# -mmacosx-version-min=10.6, so a plain `make ghidra_opt` leaves a binary that runs under
+# Rosetta inside os/mac_arm_64. Here those variables are passed on the command line (make gives them
+# priority) and no source is edited. There is no need to build `sleigh`: the distribution already ships
+# the .sla files, and Java compiles any missing one.
 set -euo pipefail
 
-uso() { echo "Uso: build_decompiler.sh [--forzar] <ghidra_dir>" >&2; exit 2; }
+usage() { echo "Usage: build_decompiler.sh [--force] <ghidra_dir>" >&2; exit 2; }
 error() { echo "build_decompiler: $*" >&2; exit 1; }
 
-FORZAR=0; GHIDRA=""
+FORCE=0; GHIDRA=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --forzar) FORZAR=1 ;;
-    -*) uso ;;
-    *) [ -z "$GHIDRA" ] || uso; GHIDRA=$1 ;;
+    --force|--forzar) FORCE=1 ;;  # --forzar: old Spanish alias
+    -*) usage ;;
+    *) [ -z "$GHIDRA" ] || usage; GHIDRA=$1 ;;
   esac
   shift
 done
-[ -n "$GHIDRA" ] || uso
-[ "$(uname -s)" = Darwin ] || error "solo funciona en macOS"
-[ -d "$GHIDRA" ] || error "no existe el directorio $GHIDRA"
+[ -n "$GHIDRA" ] || usage
+[ "$(uname -s)" = Darwin ] || error "only works on macOS"
+[ -d "$GHIDRA" ] || error "the directory $GHIDRA does not exist"
 GHIDRA=$(cd "$GHIDRA" && pwd)
-MODULO="$GHIDRA/Ghidra/Features/Decompiler"
-FUENTES="$MODULO/src/decompile/cpp"
-DESTINO="$MODULO/os/mac_arm_64"
-[ -f "$FUENTES/Makefile" ] || error "no encuentro $FUENTES/Makefile: ¿es un Ghidra completo?"
-xcrun --find clang++ >/dev/null 2>&1 || error "faltan las herramientas de Xcode: corre xcode-select --install"
+MODULE="$GHIDRA/Ghidra/Features/Decompiler"
+SOURCES="$MODULE/src/decompile/cpp"
+DEST="$MODULE/os/mac_arm_64"
+[ -f "$SOURCES/Makefile" ] || error "cannot find $SOURCES/Makefile: is it a full Ghidra?"
+xcrun --find clang++ >/dev/null 2>&1 || error "the Xcode tools are missing: run xcode-select --install"
 
-BANDERAS="-mmacosx-version-min=11.0 -w"
+FLAGS="-mmacosx-version-min=11.0 -w"
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-# Huella de las fuentes y de las banderas: si cambia la versión de Ghidra, se recompila.
-huella() {
-  cd "$FUENTES"
-  { echo "$BANDERAS"
+# Fingerprint of the sources and the flags: if the Ghidra version changes, it is rebuilt.
+fingerprint() {
+  cd "$SOURCES"
+  { echo "$FLAGS"
     find . -maxdepth 1 -type f \( -name '*.cc' -o -name '*.hh' -o -name '*.h' -o -name '*.y' -o -name '*.l' -o -name Makefile \) \
       | LC_ALL=C sort | tr '\n' '\0' | xargs -0 shasum -a 256
   } | shasum -a 256 | cut -d' ' -f1
 }
-MARCA="$DESTINO/decompile.macky"
-HUELLA=$(huella)
+MARK="$DEST/decompile.macky"
+FINGERPRINT=$(fingerprint)
 
-if [ $FORZAR -eq 0 ] && [ -x "$DESTINO/decompile" ] && [ -f "$MARCA" ] \
-   && [ "$(lipo -archs "$DESTINO/decompile" 2>/dev/null)" = arm64 ] \
-   && [ "$(cat "$MARCA")" = "$HUELLA $(sha "$DESTINO/decompile")" ]; then
-  echo "decompile arm64 ya está al día en $DESTINO"
+if [ $FORCE -eq 0 ] && [ -x "$DEST/decompile" ] && [ -f "$MARK" ] \
+   && [ "$(lipo -archs "$DEST/decompile" 2>/dev/null)" = arm64 ] \
+   && [ "$(cat "$MARK")" = "$FINGERPRINT $(sha "$DEST/decompile")" ]; then
+  echo "decompile arm64 is already up to date in $DEST"
   exit 0
 fi
-[ -w "$MODULO" ] || error "no puedo escribir en $MODULO"
+[ -w "$MODULE" ] || error "cannot write to $MODULE"
 
-# make no soporta espacios en las rutas: si TMPDIR los tiene, se usa /tmp.
+# make does not support spaces in paths: if TMPDIR has any, /tmp is used.
 BASE=${TMPDIR:-/tmp}
 case "$BASE" in *" "*) BASE=/tmp ;; esac
 TMP=$(mktemp -d "${BASE%/}/macky-decompile.XXXXXX")
-NUEVO=""; NUEVA_MARCA=""
-limpiar() {
+NEW=""; NEW_MARK=""
+cleanup() {
   rm -rf "$TMP"
-  [ -z "$NUEVO" ] || rm -f "$NUEVO"
-  [ -z "$NUEVA_MARCA" ] || rm -f "$NUEVA_MARCA"
+  [ -z "$NEW" ] || rm -f "$NEW"
+  [ -z "$NEW_MARK" ] || rm -f "$NEW_MARK"
 }
-trap limpiar EXIT
-cp -pR "$FUENTES"/. "$TMP/"
+trap cleanup EXIT
+cp -pR "$SOURCES"/. "$TMP/"
 
-HILOS=$(sysctl -n hw.ncpu)
-echo "compilando decompile arm64 ($HILOS hilos)..."
-if ! make -C "$TMP" -j"$HILOS" ghidra_opt ARCH_TYPE="-arch arm64" ADDITIONAL_FLAGS="$BANDERAS" > "$TMP/make.log" 2>&1; then
+THREADS=$(sysctl -n hw.ncpu)
+echo "building decompile arm64 ($THREADS threads)..."
+if ! make -C "$TMP" -j"$THREADS" ghidra_opt ARCH_TYPE="-arch arm64" ADDITIONAL_FLAGS="$FLAGS" > "$TMP/make.log" 2>&1; then
   tail -20 "$TMP/make.log" >&2
-  error "falló la compilación"
+  error "the build failed"
 fi
-ARCOS=$(lipo -archs "$TMP/ghidra_opt")
-[ "$ARCOS" = arm64 ] || error "el binario salió '$ARCOS' y se esperaba arm64"
+ARCHS=$(lipo -archs "$TMP/ghidra_opt")
+[ "$ARCHS" = arm64 ] || error "the binary came out '$ARCHS' and arm64 was expected"
 codesign --verify "$TMP/ghidra_opt" 2>/dev/null || codesign -s - -f "$TMP/ghidra_opt"
-# Arranque mínimo: con la entrada vacía debe cargar y salir sin señal (código menor que 126).
+# Minimal start: with empty input it must load and exit without a signal (exit code below 126).
 RC=0
 "$TMP/ghidra_opt" < /dev/null > /dev/null 2>&1 || RC=$?
-[ $RC -lt 126 ] || error "el binario no arranca (código $RC)"
+[ $RC -lt 126 ] || error "the binary does not start (exit code $RC)"
 
-# Instalación atómica: copia al mismo volumen y rename.
-mkdir -p "$DESTINO"
-NUEVO=$(mktemp "$DESTINO/.decompile.XXXXXX")
-cp "$TMP/ghidra_opt" "$NUEVO"
-chmod 755 "$NUEVO"
-NUEVA_MARCA=$(mktemp "$DESTINO/.marca.XXXXXX")
-echo "$HUELLA $(sha "$NUEVO")" > "$NUEVA_MARCA"
-chmod 644 "$NUEVA_MARCA"
-mv -f "$NUEVO" "$DESTINO/decompile"; NUEVO=""
-mv -f "$NUEVA_MARCA" "$MARCA"; NUEVA_MARCA=""
-echo "instalado $DESTINO/decompile ($(lipo -archs "$DESTINO/decompile"))"
+# Atomic install: copy to the same volume and rename.
+mkdir -p "$DEST"
+NEW=$(mktemp "$DEST/.decompile.XXXXXX")
+cp "$TMP/ghidra_opt" "$NEW"
+chmod 755 "$NEW"
+NEW_MARK=$(mktemp "$DEST/.mark.XXXXXX")
+echo "$FINGERPRINT $(sha "$NEW")" > "$NEW_MARK"
+chmod 644 "$NEW_MARK"
+mv -f "$NEW" "$DEST/decompile"; NEW=""
+mv -f "$NEW_MARK" "$MARK"; NEW_MARK=""
+echo "installed $DEST/decompile ($(lipo -archs "$DEST/decompile"))"

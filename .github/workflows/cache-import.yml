@@ -44,7 +44,7 @@ jobs:
         env:
           ONLY: ${{ inputs.game }}
         run: |
-          list="$(python3 -I infra/cache-worker/scripts/sincronizar_juegos.py --matrix)"
+          list="$(python3 -I infra/cache-worker/scripts/sync_games.py --matrix)"
           if [ -n "$ONLY" ]; then
             list="$(printf '%s' "$list" | ONLY="$ONLY" python3 -I -c 'import json,os,sys; g=json.load(sys.stdin); o=os.environ["ONLY"]; print(json.dumps([o] if o in g else []))')"
           fi
@@ -100,9 +100,9 @@ jobs:
           GIT_AUTHOR_EMAIL: mackygames-bot[bot]@users.noreply.github.com
         run: |
           gh auth setup-git
-          python3 -I macky-core/tools/importar_datos_amigos --juego "$GAME" --data-dir "$GAME/data" \
-            --pso-seed "$MACKY_PSO_SEED" --estado "$MACKY_IMPORT_ESTADO" --estado-r2 bajar
-          macky-core/tools/importar_cache_diaria.sh --juego "$GAME"
+          python3 -I macky-core/tools/import_friend_data --game "$GAME" --data-dir "$GAME/data" \
+            --pso-seed "$MACKY_PSO_SEED" --state "$MACKY_IMPORT_ESTADO" --r2-state download
+          macky-core/tools/import_daily_cache.sh --game "$GAME"
       - name: Save the state when there is no PR (rejections are not retried every day)
         if: steps.import.outputs.changed == 'false'
         env:
@@ -113,7 +113,7 @@ jobs:
           MACKY_IMPORT_ESTADO: ${{ runner.temp }}/state/import-state.txt
         run: |
           [ -f "$MACKY_IMPORT_ESTADO" ] || exit 0
-          python3 -I macky-core/tools/importar_datos_amigos --juego "$GAME" --estado "$MACKY_IMPORT_ESTADO" --estado-r2 subir
+          python3 -I macky-core/tools/import_friend_data --game "$GAME" --state "$MACKY_IMPORT_ESTADO" --r2-state upload
       - name: Record the result for the next jobs
         env:
           GAME: ${{ matrix.game }}
@@ -177,7 +177,7 @@ jobs:
       - name: Run the x86 certifier
         run: |
           set +e
-          build/x86_certify --conocidas tools/x86_certify_conocidas.txt
+          build/x86_certify --known tools/x86_certify_known.txt
           rc=$?
           if [ "$rc" = 77 ]; then echo "::warning::no Rosetta on this runner: certifier skipped"; exit 0; fi
           exit "$rc"
@@ -239,10 +239,10 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           state="$RUNNER_TEMP/state.txt"; cp result/state.txt "$state"
-          a=(--juego "$GAME" --estado "$state")
-          python3 -I macky-core/tools/importar_datos_amigos "${a[@]}" --estado-r2 subir
-          python3 -I macky-core/tools/importar_datos_amigos "${a[@]}" --desde-r2 --borrar-pendientes
-          python3 -I macky-core/tools/importar_datos_amigos "${a[@]}" --estado-r2 subir
+          a=(--game "$GAME" --state "$state")
+          python3 -I macky-core/tools/import_friend_data "${a[@]}" --r2-state upload
+          python3 -I macky-core/tools/import_friend_data "${a[@]}" --from-r2 --delete-pending
+          python3 -I macky-core/tools/import_friend_data "${a[@]}" --r2-state upload
 
   publish:
     needs: [collect, merge]
@@ -275,7 +275,7 @@ jobs:
           path: ${{ matrix.game }}
           token: ${{ steps.token.outputs.token }}
           persist-credentials: false
-      - name: Build macky_semilla
+      - name: Build macky_seed
         run: macky-core/tools/ci/build_seed_tools.sh "$RUNNER_TEMP/seedtools"
       - name: Sign and publish one release per exe (tag seed-<sha12>)
         env:
@@ -284,6 +284,6 @@ jobs:
           MACKY_SEED_KEY: ${{ secrets.MACKY_SEED_KEY }}
           MACKY_PUBLICAR: release
           MACKY_RELEASE_REPO: MackyGames/${{ matrix.game }}
-          MACKY_SEMILLA: ${{ runner.temp }}/seedtools/macky_semilla
+          MACKY_SEMILLA: ${{ runner.temp }}/seedtools/macky_seed
           MACKY_LOG_DIR: ${{ runner.temp }}/logs
-        run: macky-core/tools/importar_cache_diaria.sh --juego "$GAME" publicar
+        run: macky-core/tools/import_daily_cache.sh --game "$GAME" publish

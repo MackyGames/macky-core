@@ -3,11 +3,11 @@
 A **script** (*guion*) is a text file that the game itself reads and runs step by step, hands-free: it waits, clicks, presses keys, captures the frame as a PNG and quits. Every step leaves a line in the log, so an agent tests a path through the game in **a single call**:
 
 ```bash
-tools/macky correr <juego>.app --env MACKY_GUION=/ruta/guion.txt \
-  --hasta "MACKY_GUION fin" --fallo "MACKY_GUION .* fallo" --max 300
+tools/macky run <juego>.app --env MACKY_GUION=/ruta/guion.txt \
+  --until "MACKY_GUION fin" --fail "MACKY_GUION .* fallo" --max 300
 ```
 
-Instead of manual clicks + screenshots + `pgrep` + `tail`, the chat receives the `correr` summary with the `MACKY_GUION` lines and the path of each PNG.
+Instead of manual clicks + screenshots + `pgrep` + `tail`, the chat receives the `run` summary with the `MACKY_GUION` lines and the path of each PNG.
 
 - **Off by default:** without `MACKY_GUION` nothing is created (no thread, no pipe, no copy of the log).
 - **Reference project for the mechanism:** daisy's `M64_TEST` driver (`referentes/daisy/runtime/m64/m64test.m`, see [daisy-estudio.md](daisy-estudio.md)): drive the app from inside its own process and print one line per step. PolyForm NC license: it was studied, no code was copied.
@@ -49,7 +49,7 @@ MACKY_GUION fin fallo paso 5            |   MACKY_GUION fin ok 9 pasos en 152.3 
 
 - `va` is printed when each step starts: if the run hangs, the last `va` line says where.
 - `no negro N%` is the fraction of pixels that are not black: 0 % is almost always an empty capture.
-- `esperar_log` ignores lines that start with `MACKY_GUION` (the `va` line of its own step would match itself). Do not put the word `fallo` in an `esperar_log` text: the `va` line would match `--fallo "MACKY_GUION .* fallo"`.
+- `esperar_log` ignores lines that start with `MACKY_GUION` (the `va` line of its own step would match itself). Do not put the word `fallo` in an `esperar_log` text: the `va` line would match `--fail "MACKY_GUION .* fallo"`.
 - An unreadable or malformed file gives `MACKY_GUION fallo <archivo> linea N: <motivo>` + `MACKY_GUION fin fallo paso 0` and closes the game.
 
 ## The capture
@@ -89,7 +89,7 @@ Hook rule: **they never block**. If it is not possible yet (no window, loading),
 4. If the game goes through a bridge that does not capture (DirectDraw, D3D12, x64), `request_frame` returns `false` until that bridge calls `exec->DeliverFrameCapture(w, h, bgra)` in its `Present` when `exec->FrameCapturePending()`; copy the pattern from `PresentFrame` in `x86_d3d9_bridge.cpp` (`once_capturing`).
 5. Write an example script in `<juego>/guiones/` (startup → key screen → capture → `salir`) with the coordinates for **its** window size noted at the top, and a short `guiones/README.md` with the `correr` command.
 6. If the game has a moment the log does not mark and virtual time is not enough (menu ready, save loaded), add a state in `Hooks::state` that reads something game-specific (a guest variable, an executor counter) instead of waiting blind for seconds.
-7. Verify: `ctest -R guion` in macky-core, build and sign the `.app`, and run the example script with `tools/macky correr … --hasta "MACKY_GUION fin" --fallo "MACKY_GUION .* fallo"`.
+7. Verify: `ctest -R guion` in macky-core, build and sign the `.app`, and run the example script with `tools/macky run … --until "MACKY_GUION fin" --fail "MACKY_GUION .* fallo"`.
 
 ### 3. How to choose the waits
 

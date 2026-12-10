@@ -1,7 +1,7 @@
-// Crea funciones en todo el código ejecutable sin función (se corre sobre una copia del proyecto; modifica).
-// Arg opcional: lenient (segunda pasada, heurística laxa). Las tablas de switch propias son de x86 de 32 bits;
-// en x64 las resuelve Ghidra y aquí solo se siembran punteros y código huérfano.
-// Fases: tablas de switch -> semillas (refs, punteros, inmediatos) -> heurística -> funciones -> analyzeAll -> repetir -> huérfanos.
+// Creates functions over all executable code that has none (runs on a copy of the project; it modifies it).
+// Optional arg: lenient (second pass, loose heuristic). The own switch tables are 32-bit x86 only;
+// on x64 Ghidra resolves them and here only pointers and orphan code are seeded.
+// Phases: switch tables -> seeds (refs, pointers, immediates) -> heuristic -> functions -> analyzeAll -> repeat -> orphans.
 import ghidra.app.script.GhidraScript;
 import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.util.PseudoDisassembler;
@@ -17,7 +17,7 @@ import java.util.regex.*;
 public class CreateAll extends GhidraScript {
   AddressSet exec = new AddressSet();
   Listing L; Memory M; ReferenceManager R; FunctionManager FM; PseudoDisassembler PD;
-  Set<Address> seeds = new TreeSet<>();       // inicios por puntero/dato/heurística (candidatos a función)
+  Set<Address> seeds = new TreeSet<>();       // starts found by pointer/data/heuristic (function candidates)
   Map<Address, List<Address>> switches = new LinkedHashMap<>();
   Set<Address> caseTargets = new HashSet<>();
   int nSwitch=0, nSwitchEntries=0, nPtrSeeds=0, nRefSeeds=0, nHeur=0, nClear=0;
@@ -66,10 +66,10 @@ public class CreateAll extends GhidraScript {
       Matcher m = JT.matcher(ins.toString()); if (!m.find()) continue;
       boolean has = false;
       for (Reference r : ins.getReferencesFrom()) if (r.getReferenceType().isComputed() && r.getReferenceType().isJump()) has = true;
-      if (has) continue;   // ya resuelto por Ghidra
+      if (has) continue;   // already resolved by Ghidra
       String reg = m.group(1); Address tab = toAddr(Long.parseLong(m.group(2),16));
       if (!M.contains(tab)) continue;
-      // buscar CMP / tabla de bytes hacia atrás
+      // look backwards for the CMP / byte table
       int n = -1; Address btab = null; int bn = -1; String cmpReg = reg;
       Instruction p = ins.getPrevious();
       for (int k = 0; k < 10 && p != null; k++, p = p.getPrevious()) {
@@ -85,15 +85,15 @@ public class CreateAll extends GhidraScript {
         for (int k=0;k<bn;k++) mx = Math.max(mx, M.getByte(btab.add(k)) & 0xff);
         n = mx + 1;
       }
-      if (n <= 0 || n > 4096) { // sin límite: leer mientras apunten a código cercano
+      if (n <= 0 || n > 4096) { // no bound: read while entries point at nearby code
         n = 0;
         while (n < 512) { long v = u32(tab.add(4L*n)) & 0xffffffffL; if (!inExec(v) || Math.abs(v - ins.getAddress().getOffset()) > 0x40000) break; if (n>0 && hasStartRef(tab.add(4L*n))) break; n++; }
       }
       List<Address> tg = new ArrayList<>();
       for (int k=0;k<n;k++){ long v = u32(tab.add(4L*k)) & 0xffffffffL; if (!inExec(v)) { n = k; break; } tg.add(toAddr(v)); }
       if (tg.isEmpty()) continue;
-      // definir tabla como punteros
-      if (!defineArray(tab, 4*n, true)) { println("tabla en conflicto " + tab + " desde " + ins.getAddress()); }
+      // define the table as pointers
+      if (!defineArray(tab, 4*n, true)) { println("conflicting table " + tab + " from " + ins.getAddress()); }
       if (btab != null) defineArray(btab, bn, false);
       LinkedHashSet<Address> uniq = new LinkedHashSet<>(tg);
       for (Address t : uniq) {
@@ -114,7 +114,7 @@ public class CreateAll extends GhidraScript {
     for (CodeUnit cu : L.getCodeUnits(new AddressSet(a, e), true)) {
       if (cu instanceof Instruction) { if (FM.getFunctionContaining(cu.getAddress()) != null) return false; }
     }
-    // borrar lo que haya (instrucciones falsas fuera de función o datos indefinidos)
+    // clear whatever is there (bogus instructions outside functions or undefined data)
     for (CodeUnit cu : L.getCodeUnits(new AddressSet(a, e), true)) if (cu instanceof Instruction || ((Data)cu).isDefined()) nClear++;
     L.clearCodeUnits(a, e, false);
     if (dw) { for (int k=0;k<len;k+=4) L.createData(a.add(k), new PointerDataType()); }
@@ -133,18 +133,18 @@ public class CreateAll extends GhidraScript {
     }
   }
 
-  // funciones marcadas sin retorno que sí tienen RET (p. ej. __EH_prolog de MSVC, que vuelve con PUSH EAX; RET)
+  // functions marked no-return that do have a RET (e.g. MSVC's __EH_prolog, which returns with PUSH EAX; RET)
   void fixNoReturn() throws Exception {
     int n = 0;
     for (Function f : FM.getFunctions(true)) {
       if (!f.hasNoReturn()) continue;
       boolean ret = false;
       for (Instruction i : L.getInstructions(f.getBody(), true)) if (i.getFlowType().isTerminal() && i.getMnemonicString().startsWith("RET")) { ret = true; break; }
-      if (ret) { f.setNoReturn(false); n++; println("noreturn quitado: " + f.getEntryPoint()); }
+      if (ret) { f.setNoReturn(false); n++; println("noreturn removed: " + f.getEntryPoint()); }
     }
     println("fixNoReturn " + n);
   }
-  // desensambla lo que sigue a un CALL a función que retorna, si quedó indefinido
+  // disassembles what follows a CALL to a returning function, if it was left undefined
   int callFallthrough() throws Exception {
     List<Address> todo = new ArrayList<>();
     for (Instruction i : L.getInstructions(exec, true)) {
@@ -163,7 +163,7 @@ public class CreateAll extends GhidraScript {
     return n;
   }
 
-  // ---------- semillas por referencias existentes ----------
+  // ---------- seeds from existing references ----------
   int seedRefs() throws Exception {
     int n = 0;
     AddressIterator it = R.getReferenceDestinationIterator(exec, true);
@@ -171,8 +171,8 @@ public class CreateAll extends GhidraScript {
     while (it.hasNext()) { Address a = it.next();
       if (L.getInstructionAt(a) != null) continue;
       CodeUnit cu = L.getCodeUnitContaining(a);
-      if (cu instanceof Instruction) continue;            // referencia al medio de una instrucción
-      if (cu instanceof Data && ((Data)cu).isDefined()) continue; // tabla/dato ya definido
+      if (cu instanceof Instruction) continue;            // reference into the middle of an instruction
+      if (cu instanceof Data && ((Data)cu).isDefined()) continue; // table/data already defined
       boolean flow=false, data=false;
       for (Reference r : R.getReferencesTo(a)) { if (r.getReferenceType().isFlow()) flow=true; else data=true; }
       if (flow) { todo.add(a); continue; }
@@ -182,7 +182,7 @@ public class CreateAll extends GhidraScript {
     return n;
   }
 
-  // ---------- punteros crudos en secciones de datos ----------
+  // ---------- raw pointers in data sections ----------
   void seedPointers() throws Exception {
     int n=0;
     for (MemoryBlock b : M.getBlocks()) {
@@ -202,7 +202,7 @@ public class CreateAll extends GhidraScript {
     nPtrSeeds += n; println("pointer seeds " + n);
   }
 
-  // ---------- heurística: bloques indefinidos tras relleno ----------
+  // ---------- heuristic: undefined blocks after padding ----------
   void heuristic() throws Exception {
     int n = 0;
     for (int pass=0; pass<20; pass++) {
@@ -210,7 +210,7 @@ public class CreateAll extends GhidraScript {
       AddressSetView und = L.getUndefinedRanges(exec, true, monitor);
       for (AddressRange r : und) {
         Address a = r.getMinAddress();
-        // saltar relleno
+        // skip padding
         while (a.compareTo(r.getMaxAddress()) <= 0) { int b = M.getByte(a) & 0xff; if (b==0xcc||b==0x90||b==0x00) a = a.add(1); else break; }
         if (a.compareTo(r.getMaxAddress()) > 0) continue;
         if (PD.isValidSubroutine(a, false)) { if (disassemble(a)) { seeds.add(a); got++; } }
@@ -222,7 +222,7 @@ public class CreateAll extends GhidraScript {
   }
 
   int nLen = 0;
-  // heurística laxa: tras relleno, si 12 instrucciones seguidas decodifican bien (o llegan a RET/JMP), es código
+  // loose heuristic: after padding, if 12 instructions in a row decode fine (or reach RET/JMP), it is code
   int lenient() throws Exception {
     int got = 0;
     AddressSetView und = L.getUndefinedRanges(exec, true, monitor);
@@ -252,14 +252,14 @@ public class CreateAll extends GhidraScript {
     return got;
   }
 
-  // ---------- crear funciones ----------
+  // ---------- create functions ----------
   void makeFunctions() throws Exception {
     int c=0, s=0, f=0;
-    // 1) destinos de CALL
+    // 1) CALL targets
     List<Address> calls = new ArrayList<>();
     for (Instruction i : L.getInstructions(exec, true)) for (Reference r : i.getReferencesFrom()) if (r.getReferenceType().isCall()) calls.add(r.getToAddress());
     for (Address a : calls) if (exec.contains(a) && L.getInstructionAt(a)!=null && FM.getFunctionAt(a)==null) { if (FM.getFunctionContaining(a)==null) { if (createFunction(a,null)!=null) c++; else f++; } }
-    // 2) semillas que no son destino de salto
+    // 2) seeds that are not jump targets
     for (Address a : seeds) {
       if (L.getInstructionAt(a)==null || FM.getFunctionContaining(a)!=null) continue;
       boolean jumped=false; for (Reference r : R.getReferencesTo(a)) if (r.getReferenceType().isJump()) jumped=true;
@@ -269,7 +269,7 @@ public class CreateAll extends GhidraScript {
     println("functions from calls "+c+" from seeds "+s+" failed "+f);
   }
 
-  // ---------- código huérfano ----------
+  // ---------- orphan code ----------
   void orphans() throws Exception {
     for (int pass=0; pass<40; pass++) {
       List<Address> heads = new ArrayList<>();

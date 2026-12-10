@@ -1,15 +1,15 @@
-// Validacion estricta del cuerpo de /v1/upload. Todo lo que no se reconoce se rechaza:
-// el Worker nunca guarda un campo que no este en esta lista (nada personal por accidente).
+// Strict validation of the /v1/upload body. Anything not recognized is rejected:
+// the Worker never stores a field that is not in this list (nothing personal by accident).
 
 export const FORMAT_VERSION = 1;
 export const MAX_PSO_LINES = 800;
 export const MAX_PSO_LINE_BYTES = 600;
 export const MAX_ADDRS = 100_000;
 export const MAX_EDGES = 20_000;
-export const MAX_DECOMPRESSED = 1 << 20; // por cada flujo comprimido
-export const MAX_IMAGE_SIZE = 1 << 28;   // 256 MB de imagen PE: de sobra para un exe de 32 bits
+export const MAX_DECOMPRESSED = 1 << 20; // per compressed stream
+export const MAX_IMAGE_SIZE = 1 << 28;   // 256 MB of PE image: plenty for a 32-bit exe
 
-// Debe coincidir con macky-core/include/macky (pipeline_key.hpp y render_core.hpp).
+// Must match macky-core/include/macky (pipeline_key.hpp and render_core.hpp).
 const PSO_VERSION = "P2";
 const PSO_MAX_ATTRS = 20;
 const GPU_MAX_STREAMS = 16;
@@ -58,8 +58,8 @@ function list(s: string, n: number): bigint[] {
   return parts.map((p) => hex(p, 32));
 }
 
-// Misma validacion que macky::ParsePipelineKey (pipeline_key.hpp): version, 20 campos, rangos y
-// el FNV-1a de 32 bits de todo lo anterior al ultimo tabulador.
+// Same validation as macky::ParsePipelineKey (pipeline_key.hpp): version, 20 fields, ranges and
+// the 32-bit FNV-1a of everything before the last tab.
 export function validatePsoLine(line: string): void {
   if (line.length > MAX_PSO_LINE_BYTES || /[^\x20-\x7e\t]/.test(line)) throw new Invalid("linea P2 con caracteres no validos");
   const lastTab = line.lastIndexOf("\t");
@@ -166,8 +166,8 @@ export async function gunzipLimited(bytes: Uint8Array, limit: number): Promise<U
   return out;
 }
 
-// Direcciones: offsets (bit del bitmap) ordenados, como diferencias en varint LEB128. La primera
-// es el offset; las demas son >= 1 (estrictamente crecientes).
+// Addresses: sorted offsets (bitmap bit), as LEB128 varint deltas. The first one
+// is the offset; the rest are >= 1 (strictly increasing).
 export function decodeAddrs(raw: Uint8Array, imageSize: number): number[] {
   const out: number[] = [];
   let pos = 0;

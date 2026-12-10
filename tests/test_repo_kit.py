@@ -11,8 +11,8 @@ import sys
 import tempfile
 import unittest
 
-RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(RAIZ, "tools"))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
 sys.dont_write_bytecode = True
 
 from macky_cli import repos  # noqa: E402
@@ -26,13 +26,13 @@ def load_script(name, path):
     return mod
 
 
-importer = load_script("importar_datos_amigos", os.path.join(RAIZ, "tools", "importar_datos_amigos"))
-sync = load_script("sincronizar_juegos", os.path.join(RAIZ, "infra", "cache-worker", "scripts", "sincronizar_juegos.py"))
-locale_check = load_script("check_locale", os.path.join(RAIZ, "tools", "ci", "check_locale.py"))
+importer = load_script("import_friend_data", os.path.join(ROOT, "tools", "import_friend_data"))
+sync = load_script("sync_games", os.path.join(ROOT, "infra", "cache-worker", "scripts", "sync_games.py"))
+locale_check = load_script("check_locale", os.path.join(ROOT, "tools", "ci", "check_locale.py"))
 
 SHA_A = "94ca5098cc5d715d883304e6850d4ab043c47cc4c142dbfa85f82edb37d44cb0"
 SHA_B = "a" * 64
-WORKFLOWS = os.path.join(RAIZ, ".github", "workflows")
+WORKFLOWS = os.path.join(ROOT, ".github", "workflows")
 
 
 class Labels(unittest.TestCase):
@@ -90,14 +90,14 @@ class Kit(unittest.TestCase):
 
     def test_core_github_matches_templates(self):
         """macky-core's own .github/ is the kit as `macky repos sync` writes it."""
-        tracked = subprocess.run(["git", "-C", RAIZ, "ls-files"], capture_output=True, text=True).stdout.split()
+        tracked = subprocess.run(["git", "-C", ROOT, "ls-files"], capture_output=True, text=True).stdout.split()
         for rel, text in repos.render_kit("macky-core", tracked, "0" * 40).items():
-            p = os.path.join(RAIZ, ".github", rel)
+            p = os.path.join(ROOT, ".github", rel)
             self.assertTrue(os.path.exists(p), rel)
             self.assertEqual(open(p, encoding="utf-8").read(), text, rel)
 
     def test_issue_forms_have_types(self):
-        d = os.path.join(RAIZ, "tools", "plantillas", "github", "ISSUE_TEMPLATE")
+        d = os.path.join(ROOT, "tools", "templates", "github", "ISSUE_TEMPLATE")
         types = set()
         for f in os.listdir(d):
             if f != "config.yml":
@@ -110,7 +110,7 @@ class Kit(unittest.TestCase):
 class Workflows(unittest.TestCase):
     def all_workflow_texts(self):
         out = {}
-        for d in (WORKFLOWS, os.path.join(RAIZ, "tools", "plantillas", "github", "workflows")):
+        for d in (WORKFLOWS, os.path.join(ROOT, "tools", "templates", "github", "workflows")):
             for f in os.listdir(d):
                 out[os.path.join(d, f)] = open(os.path.join(d, f), encoding="utf-8").read()
         return out
@@ -163,33 +163,33 @@ class ExeList(unittest.TestCase):
         self.assertEqual(sync.shas_of(d), [SHA_A, SHA_B])
 
     def test_games_in_toml(self):
-        text = open(os.path.join(RAIZ, "infra", "cache-worker", "wrangler.toml"), encoding="utf-8").read()
+        text = open(os.path.join(ROOT, "infra", "cache-worker", "wrangler.toml"), encoding="utf-8").read()
         self.assertIn("sims2-mac", sync.games_in_toml(text))
 
     def test_remote_state_roundtrip(self):
         base, st = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "s.txt")
-        tool = os.path.join(RAIZ, "tools", "importar_datos_amigos")
-        common = [sys.executable, "-I", tool, "--juego", "sims2-mac", "--estado", st, "--r2-dir", base]
-        subprocess.run(common + ["--estado-r2", "bajar"], check=True, capture_output=True)
+        tool = os.path.join(ROOT, "tools", "import_friend_data")
+        common = [sys.executable, "-I", tool, "--game", "sims2-mac", "--state", st, "--r2-dir", base]
+        subprocess.run(common + ["--r2-state", "download"], check=True, capture_output=True)
         self.assertEqual(open(st).read(), "")
         with open(st, "a") as f:
             f.write("sims2-mac/2026-12-10/x.json.gz importado\n")
-        subprocess.run(common + ["--estado-r2", "subir"], check=True, capture_output=True)
+        subprocess.run(common + ["--r2-state", "upload"], check=True, capture_output=True)
         os.remove(st)
-        subprocess.run(common + ["--estado-r2", "bajar"], check=True, capture_output=True)
+        subprocess.run(common + ["--r2-state", "download"], check=True, capture_output=True)
         self.assertIn("importado", open(st).read())
-        # --borrar-pendientes needs only the state and the bucket.
+        # --delete-pending needs only the state and the bucket. The state words (importado, borrado) are on-disk format.
         obj = os.path.join(base, "sims2-mac", "2026-12-10", "x.json.gz")
         os.makedirs(os.path.dirname(obj))
         open(obj, "wb").write(b"x")
-        subprocess.run(common + ["--desde-r2", "--borrar-pendientes"], check=True, capture_output=True)
+        subprocess.run(common + ["--from-r2", "--delete-pending"], check=True, capture_output=True)
         self.assertFalse(os.path.exists(obj))
         self.assertIn("borrado", open(st).read())
 
 
 class Locale(unittest.TestCase):
     def test_repo_tables_pass(self):
-        d = os.path.join(RAIZ, "locale")
+        d = os.path.join(ROOT, "locale")
         tables = {f[:-8]: locale_check.read_table(os.path.join(d, f)) for f in os.listdir(d) if f.endswith(".strings")}
         self.assertEqual(locale_check.problems(tables), [])
 

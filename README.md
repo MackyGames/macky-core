@@ -11,7 +11,7 @@ In development. Architecture and phases in [PLAN.md](PLAN.md).
 ## Build and test
 
 ```bash
-tools/preparar.sh
+tools/prepare.sh
 cmake -B build && cmake --build build
 ctest --test-dir build --output-on-failure
 ```

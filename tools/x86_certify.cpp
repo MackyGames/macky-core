@@ -1,18 +1,18 @@
-// Certificador de instrucciones x86: formas generadas × estados, contra una CPU x86 real (Rosetta).
+// x86 instruction certifier: generated forms × states, against a real x86 CPU (Rosetta).
 //
-// Mecanismo tomado de daisy (tests/arm64/certify.py, solo estudiado; código propio): cada forma de instrucción
-// corre con N estados al azar (registros, flags, 16 bytes de memoria) y se compara registro por registro, flag
-// definido por flag definido y byte por byte. A diferencia de tools/x86_difftest.cpp (lista a mano, solo el
-// intérprete), aquí las formas se generan por familia (ancho 8/16/32, registro o memoria, inmediatos) y se
-// certifican DOS motores: el intérprete y el código ARM64 del lifter (LiftModule compilado con clang).
+// Mechanism taken from daisy (tests/arm64/certify.py, only studied; our own code): each instruction form
+// runs with N random states (registers, flags, 16 bytes of memory) and is compared register by register,
+// defined flag by defined flag and byte by byte. Unlike tools/x86_difftest.cpp (hand-written list, interpreter
+// only), here the forms are generated per family (width 8/16/32, register or memory, immediates) and TWO
+// engines are certified: the interpreter and the lifter's ARM64 code (LiftModule compiled with clang).
 //
-// Cada forma es una función x86 válida en 32 y en 64 bits (sin 0x40-0x4F, sin push/pop de registros, memoria
-// solo por [edi+disp32] y [edi+ebx+disp32]); Rosetta la corre como x86_64 y da lo esperado.
+// Each form is an x86 function valid in 32 and 64 bits (no 0x40-0x4F, no register push/pop, memory only
+// through [edi+disp32] and [edi+ebx+disp32]); Rosetta runs it as x86_64 and gives the expected result.
 //
-//   build/x86_certify_native out.bin N     (x86_64, lo lanza x86_certify con arch -x86_64)
-//   build/x86_certify [--estados 16] [--formas REGEX] [--solo-interp] [--conocidas F] [--trabajo DIR]
+//   build/x86_certify_native out.bin N     (x86_64, launched by x86_certify with arch -x86_64)
+//   build/x86_certify [--states 16] [--forms REGEX] [--interp-only] [--known F] [--work DIR]
 //
-// Salida 0: sin fallas nuevas y la autoprueba (una falla forzada) se detectó. 1: fallas nuevas. 77: sin Rosetta.
+// Exit 0: no new failures and the self-test (a forced failure) was detected. 1: new failures. 77: no Rosetta.
 
 #include <algorithm>
 #include <cstdint>
@@ -437,7 +437,7 @@ Program Build(int n) {
 
 #ifdef CERTIFY_NATIVE
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "uso: %s salida.bin estados\n", argv[0]); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: %s output.bin states\n", argv[0]); return 2; }
     Program p = Build(std::atoi(argv[2]));
     // wrapper: push rbx; push rbp; call body (code+5); pop rbp; pop rbx; ret   (rbx/rbp are callee-saved)
     std::vector<uint8_t> blob = p.code;
@@ -453,7 +453,7 @@ int main(int argc, char** argv) {
     if (!f) return 1;
     std::fwrite(p.data.data(), 1, p.data.size(), f);
     std::fclose(f);
-    std::printf("%zu formas, %zu casos\n", p.forms.size(), p.states.size());
+    std::printf("%zu forms, %zu cases\n", p.forms.size(), p.states.size());
     return 0;
 }
 #else
@@ -498,7 +498,7 @@ bool RunEngine(const Program& p, const std::set<size_t>& selected, Engine& e, st
         macky::PeImage pe;
         macky::X86HybridExecutor exec;
         if (!pe.LoadFromBytes(BuildPe(code, static_cast<uint32_t>(p.data.size()))) || !exec.LoadPe(pe, 0x08000000u)) {
-            std::fprintf(stderr, "no cargó el PE\n");
+            std::fprintf(stderr, "the PE did not load\n");
             return false;
         }
         if (!dylib.empty()) {
@@ -507,19 +507,19 @@ bool RunEngine(const Program& p, const std::set<size_t>& selected, Engine& e, st
             auto call = reinterpret_cast<macky::X86HybridExecutor::LiftedCallFn>(dlsym(h, "macky_module_call"));
             auto count = reinterpret_cast<size_t (*)()>(dlsym(h, "macky_module_entry_count"));
             auto ents = reinterpret_cast<const uint32_t* (*)()>(dlsym(h, "macky_module_entries"));
-            if (!call || !count || !ents) { std::fprintf(stderr, "módulo del lifter sin símbolos\n"); return false; }
+            if (!call || !count || !ents) { std::fprintf(stderr, "lifter module without symbols\n"); return false; }
             std::vector<uint32_t> v(ents(), ents() + count());
             v.erase(std::remove(v.begin(), v.end(), kText), v.end()); // the driver stays interpreted (NOPs)
             exec.RegisterLiftedFunctions(call, v);
             for (size_t i = 0; i < p.forms.size(); ++i)
-                if (selected.count(i) && !std::count(v.begin(), v.end(), kText + p.fn_off[i])) e.skipped[i] = "sin código nativo del lifter";
+                if (selected.count(i) && !std::count(v.begin(), v.end(), kText + p.fn_off[i])) e.skipped[i] = "no native lifter code";
         }
         exec.WriteGuestBytes(kData, p.data.data(), p.data.size());
         const auto res = exec.RunFromEntry(0);
         if (res.halted_cleanly) {
             if (!dylib.empty()) {
                 const auto st = exec.GetLiftedStats();
-                std::printf("lifter: %llu llamadas nativas, %llu entregas al intérprete\n", static_cast<unsigned long long>(st.native_calls),
+                std::printf("lifter: %llu native calls, %llu hand-offs to the interpreter\n", static_cast<unsigned long long>(st.native_calls),
                             static_cast<unsigned long long>(st.interp_handoffs));
             }
             e.out.resize(p.data.size());
@@ -529,7 +529,7 @@ bool RunEngine(const Program& p, const std::set<size_t>& selected, Engine& e, st
         const uint32_t eip = res.final_cpu.eip - kText;
         size_t bad = p.forms.size();
         for (size_t i = 0; i < p.forms.size(); ++i) if (eip >= p.fn_off[i] && eip < p.fn_end[i]) bad = i;
-        if (bad == p.forms.size()) { std::fprintf(stderr, "%s: la corrida falló fuera de una forma: %s\n", e.name.c_str(), res.error.c_str()); return false; }
+        if (bad == p.forms.size()) { std::fprintf(stderr, "%s: the run failed outside a form: %s\n", e.name.c_str(), res.error.c_str()); return false; }
         e.skipped[bad] = "no soportada: " + res.error.substr(0, 80);
         std::memset(code.data() + p.call_off[bad], 0x90, 5);
     }
@@ -556,7 +556,7 @@ std::string Compare(const Form& f, const St& in, const St& want, const St& got) 
         if (want.r[i] != got.r[i]) { char b[64]; std::snprintf(b, sizeof b, " %s %08x≠%08x", rn[i], got.r[i], want.r[i]); d += b; }
     }
     if ((want.fl & mask) != (got.fl & mask)) {
-        char b[64]; std::snprintf(b, sizeof b, " flags %03x≠%03x (máscara %03x)", got.fl & mask, want.fl & mask, mask); d += b;
+        char b[64]; std::snprintf(b, sizeof b, " flags %03x≠%03x (mask %03x)", got.fl & mask, want.fl & mask, mask); d += b;
     }
     if (!(skip_dest && dest == 8) && std::memcmp(want.m, got.m, sizeof want.m) != 0) {
         char b[64]; std::snprintf(b, sizeof b, " mem %08x≠%08x", got.m[0], want.m[0]); d += b;
@@ -593,11 +593,11 @@ std::string BuildLifted(const Program& p, const std::set<size_t>& selected, cons
         }
     });
     for (auto& t : pool) t.join();
-    if (!ok) { why = "no compiló (fuentes en " + dir.string() + ")"; return {}; }
+    if (!ok) { why = "did not compile (sources in " + dir.string() + ")"; return {}; }
     std::string link = "clang++ -shared -fPIC -o \"" + (dir / "certify.dylib").string() + "\"";
     for (auto& u : units) link += " \"" + (dir / (u + ".o")).string() + "\"";
-    if (std::system(link.c_str()) != 0) { why = "no enlazó"; return {}; }
-    std::printf("lifter: %zu funciones nativas, %zu bloques al intérprete, %zu opcodes sin soporte\n", mod.entries.size(),
+    if (std::system(link.c_str()) != 0) { why = "did not link"; return {}; }
+    std::printf("lifter: %zu native functions, %zu blocks to the interpreter, %zu unsupported opcodes\n", mod.entries.size(),
                 static_cast<size_t>(mod.stats.fallback_stubs), mod.stats.unsupported_opcodes.size());
     return (dir / "certify.dylib").string();
 }
@@ -605,90 +605,91 @@ std::string BuildLifted(const Program& p, const std::set<size_t>& selected, cons
 
 int main(int argc, char** argv) {
     int n = 16;
-    std::string filtro, conocidas, native, trabajo = "/tmp/macky_certify";
-    bool solo_interp = false;
+    std::string filter, known_file, native, work = "/tmp/macky_certify";
+    bool interp_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&] { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
-        if (a == "--estados") n = std::atoi(val().c_str());
-        else if (a == "--formas") filtro = val();
-        else if (a == "--conocidas") conocidas = val();
-        else if (a == "--nativo") native = val();
-        else if (a == "--trabajo") trabajo = val();
-        else if (a == "--solo-interp") solo_interp = true;
-        else { std::fprintf(stderr, "uso: %s [--estados N] [--formas REGEX] [--solo-interp] [--conocidas F] [--nativo BIN] [--trabajo DIR]\n", argv[0]); return 64; }
+        // The old Spanish flags (--estados, --formas, --conocidas, --nativo, --trabajo, --solo-interp) still work.
+        if (a == "--states" || a == "--estados") n = std::atoi(val().c_str());
+        else if (a == "--forms" || a == "--formas") filter = val();
+        else if (a == "--known" || a == "--conocidas") known_file = val();
+        else if (a == "--native" || a == "--nativo") native = val();
+        else if (a == "--work" || a == "--trabajo") work = val();
+        else if (a == "--interp-only" || a == "--solo-interp") interp_only = true;
+        else { std::fprintf(stderr, "usage: %s [--states N] [--forms REGEX] [--interp-only] [--known F] [--native BIN] [--work DIR]\n", argv[0]); return 64; }
     }
     if (native.empty()) native = (fs::path(argv[0]).parent_path() / "x86_certify_native").string();
-    if (std::system("arch -x86_64 /usr/bin/true 2>/dev/null") != 0) { std::printf("SKIP: sin Rosetta no hay CPU x86 de referencia\n"); return 77; }
-    fs::create_directories(trabajo);
-    const std::string esperado = trabajo + "/esperado.bin";
-    if (std::system(("arch -x86_64 \"" + native + "\" \"" + esperado + "\" " + std::to_string(n) + " >/dev/null").c_str()) != 0) {
-        std::fprintf(stderr, "falló %s bajo Rosetta\n", native.c_str());
+    if (std::system("arch -x86_64 /usr/bin/true 2>/dev/null") != 0) { std::printf("SKIP: without Rosetta there is no reference x86 CPU\n"); return 77; }
+    fs::create_directories(work);
+    const std::string expected = work + "/expected.bin";
+    if (std::system(("arch -x86_64 \"" + native + "\" \"" + expected + "\" " + std::to_string(n) + " >/dev/null").c_str()) != 0) {
+        std::fprintf(stderr, "%s failed under Rosetta\n", native.c_str());
         return 1;
     }
     Program p = Build(n);
     std::vector<uint8_t> want(p.data.size());
     {
-        std::ifstream f(esperado, std::ios::binary);
-        if (!f.read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(want.size()))) { std::fprintf(stderr, "esperado.bin corto\n"); return 1; }
+        std::ifstream f(expected, std::ios::binary);
+        if (!f.read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(want.size()))) { std::fprintf(stderr, "expected.bin is short\n"); return 1; }
     }
     std::set<size_t> sel;
-    const std::regex rx(filtro.empty() ? ".*" : filtro);
+    const std::regex rx(filter.empty() ? ".*" : filter);
     for (size_t i = 0; i < p.forms.size(); ++i) if (std::regex_search(p.forms[i].name, rx)) sel.insert(i);
     std::set<std::string> known;
-    if (!conocidas.empty()) {
-        std::ifstream f(conocidas);
+    if (!known_file.empty()) {
+        std::ifstream f(known_file);
         for (std::string l; std::getline(f, l);) if (!l.empty() && l[0] != '#') known.insert(l);
     }
-    std::printf("certify: %zu formas × %d estados = %zu casos; referencia: Rosetta (x86_64)\n", sel.size(), n, sel.size() * n);
+    std::printf("certify: %zu forms × %d states = %zu cases; reference: Rosetta (x86_64)\n", sel.size(), n, sel.size() * n);
 
     std::vector<Engine> engines;
-    Engine interp{"intérprete", {}, {}};
+    Engine interp{"interpreter", {}, {}};
     if (!RunEngine(p, sel, interp, p.code, {})) return 1;
     engines.push_back(std::move(interp));
-    if (!solo_interp) {
+    if (!interp_only) {
         std::string why;
-        const std::string dylib = BuildLifted(p, sel, fs::path(trabajo) / "lifter", why);
+        const std::string dylib = BuildLifted(p, sel, fs::path(work) / "lifter", why);
         if (dylib.empty()) { std::printf("LIFTER: %s\n", why.c_str()); return 1; }
         Engine lift{"lifter", {}, {}};
         if (!RunEngine(p, sel, lift, p.code, dylib)) return 1;
         engines.push_back(std::move(lift));
     }
 
-    int nuevas = 0, viejas = 0, detalle = 0;
-    std::set<std::string> vistas;
+    int fresh = 0, old = 0, detail = 0;
+    std::set<std::string> seen_keys;
     for (auto& e : engines) {
-        int formas_mal = 0, casos_mal = 0;
+        int bad_forms = 0, bad_cases = 0;
         for (size_t fi : sel) {
             const Form& f = p.forms[fi];
-            const std::string clave = (e.name == "lifter" ? "lifter " : "interp ") + f.name;
+            const std::string key = (e.name == "lifter" ? "lifter " : "interp ") + f.name;
             if (e.skipped.count(fi)) {
-                vistas.insert(clave);
-                if (known.count(clave)) { ++viejas; continue; }
-                ++nuevas; ++formas_mal;
-                std::printf("FALLA [%s] %-28s %s\n", e.name.c_str(), f.name.c_str(), e.skipped[fi].c_str());
+                seen_keys.insert(key);
+                if (known.count(key)) { ++old; continue; }
+                ++fresh; ++bad_forms;
+                std::printf("FAIL [%s] %-28s %s\n", e.name.c_str(), f.name.c_str(), e.skipped[fi].c_str());
                 continue;
             }
-            int malos = 0;
-            std::string primero;
+            int bad = 0;
+            std::string first;
             for (int k = 0; k < n; ++k) {
                 const size_t c = fi * n + k;
                 const std::string d = Compare(f, p.states[c], OutOf(want, c), OutOf(e.out, c));
                 if (d.empty()) continue;
-                if (!malos++) primero = "entrada " + Hex(p.states[c]) + " |" + d;
+                if (!bad++) first = "input " + Hex(p.states[c]) + " |" + d;
             }
-            if (!malos) continue;
-            casos_mal += malos;
-            vistas.insert(clave);
-            if (known.count(clave)) { ++viejas; continue; }
-            ++nuevas; ++formas_mal;
-            if (detalle++ < 40) std::printf("FALLA [%s] %-28s %d/%d casos; %s\n", e.name.c_str(), f.name.c_str(), malos, n, primero.c_str());
+            if (!bad) continue;
+            bad_cases += bad;
+            seen_keys.insert(key);
+            if (known.count(key)) { ++old; continue; }
+            ++fresh; ++bad_forms;
+            if (detail++ < 40) std::printf("FAIL [%s] %-28s %d/%d cases; %s\n", e.name.c_str(), f.name.c_str(), bad, n, first.c_str());
         }
-        std::printf("%s: %d formas nuevas fallan (%d casos)\n", e.name.c_str(), formas_mal, casos_mal);
+        std::printf("%s: %d new forms fail (%d cases)\n", e.name.c_str(), bad_forms, bad_cases);
     }
-    for (const auto& k : known) if (!vistas.count(k)) std::printf("YA PASA (bórrala de conocidas): %s\n", k.c_str());
+    for (const auto& k : known) if (!seen_keys.count(k)) std::printf("PASSES NOW (remove it from the known list): %s\n", k.c_str());
 
-    // Autoprueba: el comparador debe ver una falla forzada (add → sub en la primera forma add de registros).
+    // Self-test: the comparator must see a forced failure (add -> sub in the first register add form).
     bool auto_ok = true;
     for (size_t fi = 0; fi < p.forms.size(); ++fi) {
         if (p.forms[fi].name != "add ecx,eax") continue;
@@ -697,31 +698,31 @@ int main(int argc, char** argv) {
         const auto& fn_bytes = p.forms[fi].bytes;
         auto it = std::search(code.begin() + at, code.begin() + p.fn_end[fi], fn_bytes.begin(), fn_bytes.end());
         *it = 0x29; // sub ecx, eax
-        Engine forced{"forzada", {}, {}};
+        Engine forced{"forced", {}, {}};
         auto_ok = RunEngine(p, {fi}, forced, code, {});
         int seen = 0;
         for (int k = 0; auto_ok && k < n; ++k) seen += !Compare(p.forms[fi], p.states[fi * n + k], OutOf(want, fi * n + k), OutOf(forced.out, fi * n + k)).empty();
         auto_ok = auto_ok && seen > 0;
-        std::printf("autoprueba: falla forzada %s (%d/%d casos)\n", auto_ok ? "detectada" : "NO DETECTADA", seen, n);
+        std::printf("self-test: forced failure %s (%d/%d cases)\n", auto_ok ? "detected" : "NOT DETECTED", seen, n);
     }
-    // Fallas forzadas por campo: un bit cambiado en un registro, en un flag definido y en la memoria de lo esperado.
-    int forzadas = 0, vistas_f = 0;
+    // Forced failures per field: one bit flipped in a register, in a defined flag and in the expected memory.
+    int forced_bits = 0, seen_bits = 0;
     for (size_t fi : sel) {
         if (p.forms[fi].name != "add ecx,eax" && p.forms[fi].name != "add dword [m],edx" && p.forms[fi].name != "sub eax,ecx") continue;
         const size_t c = fi * n;
         const St in = p.states[c], ok = OutOf(want, c);
-        for (int campo = 0; campo < 3; ++campo) {
+        for (int field = 0; field < 3; ++field) {
             St bad = ok;
-            if (campo == 0) bad.r[3] ^= 0x100;
-            else if (campo == 1) bad.fl ^= OF;
+            if (field == 0) bad.r[3] ^= 0x100;
+            else if (field == 1) bad.fl ^= OF;
             else bad.m[2] ^= 0x8000;
-            ++forzadas;
-            vistas_f += !Compare(p.forms[fi], in, ok, bad).empty();
+            ++forced_bits;
+            seen_bits += !Compare(p.forms[fi], in, ok, bad).empty();
         }
     }
-    if (forzadas) std::printf("autoprueba: %d/%d bits forzados (registro, flag, memoria) detectados\n", vistas_f, forzadas);
-    auto_ok = auto_ok && vistas_f == forzadas;
-    std::printf("%d fallas nuevas, %d ya conocidas\n", nuevas, viejas);
-    return (nuevas || !auto_ok) ? 1 : 0;
+    if (forced_bits) std::printf("self-test: %d/%d forced bits (register, flag, memory) detected\n", seen_bits, forced_bits);
+    auto_ok = auto_ok && seen_bits == forced_bits;
+    std::printf("%d new failures, %d already known\n", fresh, old);
+    return (fresh || !auto_ok) ? 1 : 0;
 }
 #endif
