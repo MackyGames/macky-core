@@ -493,6 +493,42 @@ void TestGuestFollowsGuestLcid() {
     std::cout << "[test_x86_shims_locale] GetACP, nombres de locale y GetLocaleInfoEx siguen SetGuestLcid (0x0409 / 0x0C0A / 0x0419) OK\n";
 }
 
+// GetCPInfo reports the lead bytes of a DBCS guest page (the CRT's mbctype and Sims 2's typed text count bytes with
+// them), IsDBCSLeadByte(Ex) agree, and GetKeyboardLayout carries the guest language over the US device layout.
+void TestGuestCodePageInfo() {
+    struct Case { uint32_t lcid, hkl, max; uint8_t lead[4]; uint32_t lead82; };
+    const Case cases[] = {
+        {0x0409, 0x04090409u, 1, {0, 0, 0, 0}, 0},             // en-US: unchanged layout, SBCS
+        {0x0411, 0x04090411u, 2, {0x81, 0x9F, 0xE0, 0xFC}, 1}, // ja-JP: cp932
+        {0x0412, 0x04090412u, 2, {0x81, 0xFE, 0, 0}, 1},       // ko-KR: cp949
+        {0x0419, 0x04090419u, 1, {0, 0, 0, 0}, 0},             // ru-RU: cp1251, SBCS
+    };
+    for (const Case& c : cases) {
+        macky::SetGuestLcid(c.lcid);
+        Guest g;
+        g.Call("GetCPInfo", {0, kBuf}, kRes + 0);              // CP_ACP
+        g.Call("IsDBCSLeadByte", {0x82}, kRes + 4);
+        g.Call("IsDBCSLeadByteEx", {932, 0x82}, kRes + 8);
+        g.Call("IsDBCSLeadByteEx", {932, 0xA0}, kRes + 12);    // half-width katakana: single byte
+        g.Call("GetKeyboardLayout", {0}, kRes + 16);
+        g.Call("GetCPInfo", {1252, kBuf + 0x40}, kRes + 20);
+        g.Call("GetCPInfo", {12345, kBuf + 0x80}, kRes + 24);  // unknown page
+        auto run = Execute(g);
+        assert(run->Rd(kRes + 0) == 1u && run->Rd(kBuf) == c.max);
+        uint8_t info[20] = {};
+        assert(run->exec.ReadGuestBytes(kBuf, info, sizeof(info)));
+        assert(info[4] == '?' && info[5] == 0);
+        assert(std::memcmp(info + 6, c.lead, 4) == 0 && info[10] == 0);
+        assert(run->Rd(kRes + 4) == c.lead82);
+        assert(run->Rd(kRes + 8) == 1u && run->Rd(kRes + 12) == 0u);
+        assert(run->Rd(kRes + 16) == c.hkl);
+        assert(run->Rd(kRes + 20) == 1u && run->Rd(kBuf + 0x40) == 1u);
+        assert(run->Rd(kRes + 24) == 0u);
+    }
+    macky::SetGuestLcid(macky::kDefaultGuestLcid);
+    std::cout << "[test_x86_shims_locale] GetCPInfo, IsDBCSLeadByte(Ex) y GetKeyboardLayout siguen SetGuestLcid OK\n";
+}
+
 } // namespace
 
 // The x86 NLS table and the identity table shared with x64 must agree on code pages and primary language.
@@ -515,6 +551,7 @@ int main() {
     TestGuestSuccessCalls();
     TestGuestErrors();
     TestGuestFollowsGuestLcid();
+    TestGuestCodePageInfo();
     std::cout << "[test_x86_shims_locale] OK\n";
     return 0;
 }

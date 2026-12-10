@@ -1,7 +1,7 @@
 #pragma once
 // Windows keyboard model shared by every port: host key (SDL/HID usage) -> VK, scancode and
 // lParam as Windows builds them, WM_CHAR from host text input in the guest ANSI code page
-// (cp1252), the GetKeyState/GetAsyncKeyState/GetKeyboardState table, MapVirtualKey, and the
+// (the guest language's: cp1252 for en-US), the GetKeyState/GetAsyncKeyState/GetKeyboardState table, MapVirtualKey, and the
 // locale strings a game reads to pick its code page.
 //
 // Who generates WM_CHAR: the host, from the text the OS already composed (SDL_TEXTINPUT:
@@ -49,7 +49,7 @@ bool HidToKey(unsigned hid, KeyInfo& out);
 // 24 extended, 29 context (Alt held), 30 previous state (down before), 31 transition (key up).
 uint32_t MakeKeyLParam(uint32_t repeat, uint8_t scancode, bool extended, bool context_alt, bool prev_down, bool key_up);
 
-// ---- Guest ANSI code page (Windows-1252) ----
+// ---- Guest ANSI code page (Windows-1252 and the guest language's page) ----
 // Windows-1252 byte -> Unicode (0x81, 0x8D, 0x8F, 0x90, 0x9D map to themselves, as in Windows).
 uint16_t Cp1252ToUtf16(uint8_t b);
 // Unicode -> cp1252 byte; false when the code page has no such character.
@@ -57,6 +57,14 @@ bool Utf16ToCp1252(uint32_t cp, uint8_t& out);
 // UTF-8 -> cp1252 bytes, unmappable characters become '?' (WideCharToMultiByte's default char).
 // Control characters (< 0x20, 0x7F) are dropped: they travel as key messages, not as text.
 std::vector<uint8_t> Utf8ToCp1252Chars(const std::string& utf8);
+// UTF-8 -> bytes in a Windows ANSI code page (1252, 1250, 1251, 874, 932, 936, 949, 950...): a double-byte
+// character gives its lead and trail bytes; unmappable characters become '?'; controls are dropped as above.
+// A page macOS cannot convert falls back to cp1252.
+std::vector<uint8_t> Utf8ToAnsiChars(const std::string& utf8, uint32_t codepage);
+// ANSI code page of the guest language (GetGuestLcid; macky::locale_data), 1252 if unknown.
+uint32_t GuestAnsiCodePage();
+// HKL GetKeyboardLayout returns: the guest language over the US device layout (en-US: 0x04090409).
+uint32_t GuestKeyboardLayout();
 uint8_t Cp1252Upper(uint8_t b); // CharUpperA on cp1252
 uint8_t Cp1252Lower(uint8_t b);
 
@@ -129,7 +137,8 @@ public:
     const KeyboardProfile& profile() const { return profile_; }
     // SDL_KEYDOWN/SDL_KEYUP. `hid` is SDL_Scancode, `sdl_repeat` event.key.repeat.
     void OnKey(unsigned hid, bool down, bool sdl_repeat, std::vector<PostedMessage>& out);
-    // SDL_TEXTINPUT (UTF-8): WM_CHAR per character in cp1252. Follows the SDL_KEYDOWN that made it.
+    // SDL_TEXTINPUT (UTF-8): WM_CHAR per byte in the guest's ANSI code page (GuestAnsiCodePage; a
+    // double-byte character makes two). Follows the SDL_KEYDOWN that made it.
     void OnText(const std::string& utf8, std::vector<PostedMessage>& out);
     // Window lost focus: WM_KEYUP for every key still down.
     void OnFocusLost(std::vector<PostedMessage>& out);

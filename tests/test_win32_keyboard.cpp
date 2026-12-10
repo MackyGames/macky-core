@@ -3,6 +3,7 @@
 // imports (GetKeyState, GetAsyncKeyState, GetKeyboardState, TranslateMessage, MapVirtualKeyA,
 // Multi/WideChar conversions) through a tiny x86 program.
 #include "macky/win32_keyboard.hpp"
+#include "macky/win32_system.hpp"
 #include "macky/x86_hybrid.hpp"
 
 #include <cstdio>
@@ -73,6 +74,41 @@ static void TestCp1252() {
     CHECK((Utf8ToCp1252Chars("\xE2\x82\xAC") == std::vector<uint8_t>{0x80}));
     CHECK((Utf8ToCp1252Chars("\xE4\xB8\xAD") == std::vector<uint8_t>{'?'}));  // no such character: default char
     CHECK((Utf8ToCp1252Chars("\n\r\t\x7F") == std::vector<uint8_t>{}));       // controls travel as key messages
+}
+
+// WM_CHAR in the guest language's ANSI page: what Sims 2 (0x697230) converts with the page of
+// GetKeyboardLayout's language. A double-byte character arrives as two WM_CHAR, lead byte first.
+static void TestGuestCodePage() {
+    using V = std::vector<uint8_t>;
+    CHECK((Utf8ToAnsiChars("\xD0\xAF\xD1\x8F", 1251) == V{0xDF, 0xFF}));                // Я я
+    CHECK((Utf8ToAnsiChars("\xC5\x82\xC4\x8D", 1250) == V{0xB3, 0xE8}));                // ł č
+    CHECK((Utf8ToAnsiChars("\xE0\xB8\x81", 874) == V{0xA1}));                           // ก
+    CHECK((Utf8ToAnsiChars("\xE3\x81\x82" "a", 932) == V{0x82, 0xA0, 'a'}));               // あ a
+    CHECK((Utf8ToAnsiChars("\xED\x95\x9C", 949) == V{0xC7, 0xD1}));                     // 한
+    CHECK((Utf8ToAnsiChars("\xE4\xB8\xAD", 936) == V{0xD6, 0xD0}));                     // 中
+    CHECK((Utf8ToAnsiChars("\xE4\xB8\xAD", 950) == V{0xA4, 0xA4}));                     // 中
+    CHECK((Utf8ToAnsiChars("\xE4\xB8\xAD", 1251) == V{'?'}));                           // not in the page
+    CHECK((Utf8ToAnsiChars("\xE2\x82\xAC\xC3\xB1", 1252) == V{0x80, 0xF1}));          // € ñ: cp1252 as before
+    CHECK((Utf8ToAnsiChars("\n\x7F", 932) == V{}));                                      // controls stay key messages
+
+    CHECK(macky::GetGuestLcid() == 0x0409u);
+    CHECK(GuestAnsiCodePage() == 1252u && GuestKeyboardLayout() == 0x04090409u);           // en-US unchanged
+    HostKeyboard k;
+    macky::SetGuestLcid(0x0411);                                                           // ja-JP
+    CHECK(GuestAnsiCodePage() == 932u && GuestKeyboardLayout() == 0x04090411u);
+    auto m = Text(k, "\xE3\x81\x82");
+    CHECK(m.size() == 2 && m[0].message == WM_CHAR && m[0].wparam == 0x82 && m[1].wparam == 0xA0);
+    CHECK(m[0].lparam == m[1].lparam);
+    macky::SetGuestLcid(0x0419);                                                           // ru-RU
+    CHECK(GuestAnsiCodePage() == 1251u && GuestKeyboardLayout() == 0x04090419u);
+    m = Text(k, "\xD0\xAF");
+    CHECK(m.size() == 1 && m[0].wparam == 0xDF);
+    macky::SetGuestLcid(0x041E);                                                           // th-TH
+    CHECK(GuestAnsiCodePage() == 874u);
+    macky::SetGuestLcid(0x0404);                                                           // zh-TW
+    CHECK(GuestAnsiCodePage() == 950u);
+    macky::SetGuestLcid(0x0409);
+    CHECK(GuestKeyboardLayout() == 0x04090409u);
 }
 
 static void TestHostKeyboard() {
@@ -545,6 +581,7 @@ static void TestHostInputFilter() {
 int main() {
     TestKeyMap();
     TestCp1252();
+    TestGuestCodePage();
     TestHostKeyboard();
     TestSims2MacProfile();
     TestSims2MacChords();

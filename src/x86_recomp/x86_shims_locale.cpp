@@ -282,6 +282,34 @@ bool IsValidCodePage(uint32_t cp) {
     return LookupCp(cp).kind != CpKind::kInvalid;
 }
 
+bool CodePageInfo(uint32_t cp, uint32_t& max_char_size, uint8_t lead[12]) {
+    switch (cp) { // CP_ACP / CP_THREAD_ACP, CP_OEMCP, CP_MACCP: the guest language's pages
+        case 0u: case 3u: cp = AnsiCodePage(0u); break;
+        case 1u: cp = OemCodePage(0u); break;
+        case 2u: cp = 10000u; break;
+        default: break;
+    }
+    if (LookupCp(cp).kind == CpKind::kInvalid) return false;
+    std::memset(lead, 0, 12);
+    max_char_size = 1u;
+    switch (cp) { // LeadByte ranges as Windows reports them (pairs, zero-terminated)
+        case 932u: max_char_size = 2u; lead[0] = 0x81; lead[1] = 0x9F; lead[2] = 0xE0; lead[3] = 0xFC; break;
+        case 936u: case 949u: case 950u: max_char_size = 2u; lead[0] = 0x81; lead[1] = 0xFE; break;
+        case 65001u: max_char_size = 4u; break;
+        default: break;
+    }
+    return true;
+}
+
+bool IsDbcsLeadByte(uint32_t cp, uint8_t b) {
+    uint32_t max = 0;
+    uint8_t lead[12];
+    if (!CodePageInfo(cp, max, lead) || max != 2u) return false;
+    for (int i = 0; i + 1 < 12 && lead[i]; i += 2)
+        if (b >= lead[i] && b <= lead[i + 1]) return true;
+    return false;
+}
+
 bool MultiByteToUtf16(uint32_t cp, uint32_t flags, const uint8_t* src, int32_t cb, std::u16string& out, uint32_t& error) {
     out.clear();
     const CpInfo info = LookupCp(cp);
@@ -1306,6 +1334,35 @@ void RegisterLocaleShims(X86HybridExecutor& exec) {
         if (!PopN(cpu, e, a, 2)) return false;
         if (a[1] != 1u && a[1] != 2u) return Fail(cpu, 1004u);
         cpu.regs[0] = nls::ResolveLcid(a[0]) != 0u ? 1u : 0u;
+        return true;
+    });
+    // CPINFO { UINT MaxCharSize; BYTE DefaultChar[2]; BYTE LeadByte[12]; } (20 bytes with padding). A DBCS
+    // guest page (932/936/949/950) must report its lead bytes: the CRT's mbctype table and the game's own
+    // typed-text path count bytes per character with them.
+    exec.RegisterImportHandler("GetCPInfo", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[2]{}; // CodePage, lpCPInfo
+        if (!PopN(cpu, e, a, 2)) return false;
+        uint32_t max = 0;
+        uint8_t lead[12];
+        if (!a[1] || !nls::CodePageInfo(a[0], max, lead)) return Fail(cpu, 87u);
+        uint8_t info[20]{};
+        std::memcpy(info, &max, 4);
+        info[4] = '?'; // DefaultChar
+        std::memcpy(info + 6, lead, 12);
+        e.WriteGuestBytes(a[1], info, sizeof(info));
+        cpu.regs[0] = 1u;
+        return true;
+    });
+    exec.RegisterImportHandler("IsDBCSLeadByteEx", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t a[2]{}; // CodePage, TestChar
+        if (!PopN(cpu, e, a, 2)) return false;
+        cpu.regs[0] = nls::IsDbcsLeadByte(a[0], static_cast<uint8_t>(a[1])) ? 1u : 0u;
+        return true;
+    });
+    exec.RegisterImportHandler("IsDBCSLeadByte", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {
+        uint32_t b = 0;
+        if (!e.Pop32(cpu, b)) return false;
+        cpu.regs[0] = nls::IsDbcsLeadByte(0u, static_cast<uint8_t>(b)) ? 1u : 0u;
         return true;
     });
     exec.RegisterImportHandler("IsValidCodePage", [](HybridCpuState& cpu, X86HybridExecutor& e) -> bool {

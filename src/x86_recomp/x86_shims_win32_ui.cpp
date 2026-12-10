@@ -977,7 +977,9 @@ void X86HybridExecutor::RegisterWin32UiShims() {
         cpu.regs[0] = static_cast<uint32_t>(g_show_count); return true;
     });
     RegisterImportHandler("GetKeyboardLayout", [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
-        uint32_t tid = 0; if (!exec.Pop32(cpu, tid)) return false; (void)tid; cpu.regs[0] = 0x04090409u; return true;
+        uint32_t tid = 0; if (!exec.Pop32(cpu, tid)) return false; (void)tid;
+        cpu.regs[0] = win32kbd::GuestKeyboardLayout(); // guest language over the US device layout (en-US: 0x04090409)
+        return true;
     });
     for (const char* u1_one : {"DeleteDC"}) {
         RegisterImportHandler(u1_one, [](HybridCpuState& cpu, X86HybridExecutor& exec) -> bool {
