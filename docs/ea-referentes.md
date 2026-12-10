@@ -1,199 +1,249 @@
-# EA: qué aprendemos de Maxima y Kyber
+# EA: what we learn from Maxima and Kyber, and whether EA support can go on
 
-Leído el 2026-12-02 en el código de Maxima `cbde5f0` y Kyber `2fd075d`. No se compiló, no se inició sesión y no se abrió ningún archivo de licencia. Datos con fuente: `kb search "EA licencia"` (`knowledge/ea/maxima-and-kyber.md`).
+Read on 2026-12-02 in Maxima `cbde5f0` and Kyber `2fd075d`; extended on 2026-12-09 with a static study of the game's own `Activation.dll` and `ActivationUI.exe` (issue MackyGames/macky-core#71). Nothing was compiled from the referents, no session was started for the study, and no licence file was opened. Sourced facts: `kb search "EA licence"` (`knowledge/ea/maxima-and-kyber.md`).
 
-## Respuesta corta
+## Recommendation (2026-12-09): pause EA support
 
-- **Maxima sirve mucho como mapa.** Muestra el camino completo: sesión, licencia, descarga y arranque.
-- **Kyber aporta poco.** Para sesión y arranque usa Maxima por dentro. Lo propio son dos consultas de su servidor: comprobar la firma de la identidad y preguntar si la cuenta está vetada.
-- **No se copia código.** Los dos son GPL-3.0. Tampoco se copian sus claves ni su secreto de cliente.
-- **No sirve tal cual en nuestros Mac.** El código que identifica la CPU solo compila para x86, y todo arranque en Unix pasa por Wine.
+Answer to #71 first; the evidence and the earlier study follow.
 
-## Cómo se habla con EA
-
-1. **Sesión.** El navegador abre la página de EA. El usuario entra ahí y EA devuelve un código que se cambia por un *token* (pase temporal). La app no ve la contraseña.
-2. **Licencia (OOA).** Se piden los derechos del juego con tres datos: token, número del contenido y huella de la máquina. EA responde un XML cifrado y firmado.
-3. **Archivo `.dlf`.** Esa respuesta se guarda en `ProgramData/Electronic Arts/EA Services/License/<contenido>.dlf`.
-4. **Arranque.** El juego recibe unas 20 variables de entorno. `Activation.dll` lee la licencia.
-5. **LSX.** Los juegos con el SDK de Origin hablan además con el lanzador por TCP local, puerto 3216.
-
-## Lo que coincide con Sims 2 Ultimate Collection
-
-| Dato | Observado en la copia de este Mac | Qué indica |
+| Question | Answer | Evidence |
 |---|---|---|
-| Contenido | `installerdata.xml` lista `1014457` | Es el nombre del `.dlf` que hay en la botella |
-| Licencia | `1014457.dlf`, 577 bytes | 65 + 512: encaja con firma + bloque cifrado (solo se miró el tamaño) |
-| `Activation.dll` | Versión 5.0.1.35 | Maxima usaría su receta 4 de huella |
-| SDK de Origin | `enableOriginInGameAPI="0"` | Es probable que no use LSX |
-| Red | `Activation.dll` no importa ninguna librería de red de forma estática | Es probable que otro proceso pida la licencia; puede cargar DLL en ejecución (importa `LoadLibrary`) |
-| Manifiesto | `DiPManifest` 4.0 | Es el formato que Maxima sabe leer; la descarga no se probó |
+| Who checks the machine fingerprint at game start? | **`ActivationUI.exe`, not `Activation.dll`.** `Activation.dll` checks the Authenticode signature of `ActivationUI.exe`, starts it with a reduced token, waits and reads the shared block | [Who does what](#who-does-what-at-game-start) |
+| Where does `ActivationUI.exe` get its EA session? | Three sources: an `-authCode` handed over by the EA launcher (exchanged with OAuth client `OOA`), a stored refresh token (subscription heartbeat), or its own sign-in form that sends **email and password in the licence URL query** | [Where the session comes from](#where-activationuiexe-gets-the-session) |
+| Can it work without the EA App? | **Not within our rules.** Without the launcher its only own path is the email + password form, which puts the password in a URL. The OAuth path needs an auth code that only the launcher (or our own client, path 3) can produce. Whether EA's server still accepts the password path is unknown and was not tested (no network in this step) | Same section |
+| What would honest, stable Mac data cost? | About **2–3 weeks** for the fingerprint (WMI, volume serial, computer name, CPU brand, GPU id); about **2–3 months** in all to run `ActivationUI.exe` (Qt 4 GUI, WinHTTP with TLS, Authenticode, child process with inherited section) | [Cost](#cost-of-running-activationuiexe-in-our-runtime) |
 
-**Hipótesis inicial (corregida por la prueba de abajo):** con un `.dlf` legítimo cuya huella coincida, `Activation.dll` podría validar sin hablar con nadie. Falta probarlo.
+**Recommendation: pause.** The blocker is not engineering but the session: every path that gives `ActivationUI.exe` an EA session either needs the Windows EA App (and then the licence is bound to the bottle's fingerprint, path 1, stopped) or breaks a rule (password in a URL, or our own EA client, path 3). Spending 2–3 months on the runtime would not remove that blocker. Esteban decides.
 
-## El problema difícil: la huella
+**What would reopen it:** EA offering an official channel to request a licence for a given machine hash with a user's token (for instance the EA App for Mac launching Windows titles, or an LSX `RequestLicense` an external app may use), or Esteban accepting path 3.
 
-La licencia queda atada a una máquina. `Activation.dll` calcula la huella con lo que *nuestro* Windows simulado responde (placa, BIOS, disco C:, GPU, CPU). La huella de la licencia tiene que ser la misma.
+## Who does what at game start
 
-- Esto necesita valores **fijos y propios de cada Mac**, iguales en todas las corridas.
-- El `.dlf` de la botella lleva la huella de la botella. **No se imita otra máquina para reutilizarlo:** se pide una licencia para esta.
-- Las respuestas de hoy de nuestros shims hay que medirlas. Cambiarlas después puede invalidar la licencia.
+Static reading with Ghidra 12.1.4 (`tools/ghidra/importar.sh`, project outside the repo). Names of EA functions are Ghidra's (`FUN_<address>`). Only control flow, imports and plain strings were read; obfuscated strings were not decoded and the shared block was not decrypted.
 
-## Caminos
-
-| Camino | A favor | En contra |
+| Step | `Activation.dll` 5.0.1.35 | `ActivationUI.exe` 5.00.01.35 |
 |---|---|---|
-| **A. EA App oficial en una botella pide la licencia** | La valida el programa de EA | Huella distinta a la nuestra; no está probado que se puedan conectar |
-| **A2. EA app para Mac pide la licencia** | Programa oficial, nativo, con sesión del usuario y canal LSX | No descarga Sims 2 ("Available on Windows"); sin confirmar que entregue su licencia o cree `.dlf` |
-| **B. Conector propio (`ea-bridge`)** | Nativo, sin botella, sirve a todo juego de EA | Se presenta como EA Desktop con credenciales de EA: riesgo para la cuenta y legal |
-| **C. Maxima como programa aparte** | Ya está escrito | Mismo riesgo que B; hay que portarlo a ARM64 |
-| **D. Discos o Steam** | No toca EA | No cubre a quien solo compró en EA |
+| Hardware fingerprint | **None.** No WMI or COM imports, no `GetVolumeInformation`, no `GetComputerName`, no `cpuid` in the decompiled code; `GetProcAddress` names are only OpenSSL's `RAND_poll` and a Transgaming Cider probe (`IsTransgaming`, `TGGetOS` = `"MacOSX"`) | **Yes.** `FUN_00433d80` builds the hash by recipe 0–4: `CoCreateInstance(CLSID_WbemLocator, IID_IWbemLocator)` + `ConnectServer` + `CoSetProxyBlanket` (`FUN_004354f0`), `GetComputerNameW` (recipes 0–1), and `cpuid` leaves 0, 1 and the brand leaves `0x80000002–4` |
+| Licence file | No `.dlf` access (its `fopen` calls are OpenSSL's) | Builds `%s/licenses?…&machineHash=` (`FUN_00437450`) and parses the answer (`FUN_004383d0`: `NOT_ENTITLED`, `ENTITLEMENT_EXPIRED`, `PRE_TRIAL`, …) |
+| Trust between the two | `WinVerifyTrust` + `CryptQueryObject` on `ActivationUI.exe` (`FUN_10005b00`), then `SaferCreateLevel` + `CreateProcessAsUserW`, mutex `CoreXProcState`, 4096-byte section | Opens the section from `/SMOID=` |
+| After the answer | Runs the game on success; `exit(0x186a1)` otherwise; a 60 s `CreateTimerQueueTimer` keeps watching | Subscriptions only: heartbeat loop with `LicenseTimeRemainingSeconds` and token refresh (`FUN_00415ea0`) |
 
-**Recomendación:** empezar por la prueba local de `Activation.dll`, que sirve para A, B y C y no contacta a EA. No construir B ni C hasta que Esteban decida el riesgo de las condiciones de EA.
+Consequences:
 
-## Qué reutilizar (la idea, escrita por nosotros)
+- The fingerprint is computed only where `ActivationUI.exe` runs. If it ran in our runtime, request and check would both see our runtime's values, so they would agree as long as those values are stable. This is what made path 2 worth studying.
+- It also means the bottle test of 2026-12-02 did **not** validate our block. `FUN_00414e00` reads a protocol registration under `HKEY_CLASSES_ROOT` and, when present, hands off to the launcher with `origin2://game/launch/?offerIds=…&authCode=…` and exits; when absent it shows `awc_missing_eadm`. That explains why `ActivationUI.exe` exited 0 in 551 ms and why the EA App then started `Sims2EP9.exe` itself (inferred from code; matches what was observed).
 
-- Sesión en el navegador con PKCE (prueba de que quien pide el token es quien abrió la sesión).
-- Detección: carpeta `Core`, versión de `Activation.dll`, `contentID` y `featureFlags` de `installerdata.xml`.
-- Saber si un juego necesita OOA, LSX o los dos **antes** de empezar el port.
-- Descarga por partes de un ZIP remoto y reanudación por archivo.
+## Where `ActivationUI.exe` gets the session
 
-## Qué no repetir
+| Source | Code | Needs |
+|---|---|---|
+| Auth code from the launcher | `-authCode ` on the command line (`FUN_00414e00`, `FUN_00446830`), exchanged at `/connect/token?grant_type=authorization_code&client_id=OOA` (`FUN_00420cc0`) | The EA App (or Origin) to start it. Our own launcher producing that code is path 3 |
+| Refresh token | `?grant_type=refresh_token`, `&refresh_token=` (`FUN_004204c0`), called from the subscription heartbeat | A token obtained earlier by one of the other two |
+| Own sign-in form | Qt page `PageSignIn` (`editUsername`, `editPassword`, `btnLogin`, `onLogin()`); `FUN_00418270` stores `UserName` / `UserPassword` or `UserEADMAuthToken` / `UserNucleusAuthToken`; `FUN_00437450` adds `&ea_email=` and `&ea_password=` to the licence URL | Nothing else, but the password travels in a URL query string |
 
-| Hacen | Nosotros |
+- `QtWebKit4` is used for store, checkout and create-account pages (`https://secure.download.dm.origin.com/checkout/OOA/%1.html`), not for an OAuth sign-in page: no `/connect/auth` page is loaded in it, and the only `/connect/auth` use is in the token code (`FUN_00420cc0`). It overrides `acceptNavigationRequest`; that override was not read.
+- The decision between handing off and requesting a licence itself is in `FUN_00414420` (reads the parameter file, version `5.00.01.35`). The exact condition was not fully followed; the hand-off is tried first.
+- **Not tested:** whether EA's licence server in 2026 still accepts `ea_email` / `ea_password`. Since the EA App replaced Origin, accounts can require two-step verification, and no field or string for a verification code was found in this 2017 form. Testing it would need network and an account, and our rules already reject it (password in a URL; see "What not to repeat").
+
+## Cost of running `ActivationUI.exe` in our runtime
+
+Rough, one person, from today's code (`src/x86_recomp`).
+
+| Piece | Today | Honest version | Estimate |
+|---|---|---|---|
+| WMI (board, BIOS, OS, GPU, volume) | `CoCreateInstance` → `E_NOINTERFACE` | Small `IWbemLocator` / `IWbemServices::ExecQuery` / `IEnumWbemClassObject` / `IWbemClassObject::Get` for the classes the recipe asks, with values from IOKit | 1–2 weeks |
+| Volume serial | Fixed `0x5C1A2B3D` for every Mac (`x86_shims_kernel.cpp`; corrects the earlier "not written") | 32 bits derived from the root volume UUID with a local salt | 1 day |
+| Computer name | Fixed `MACKY-MAC` | Real host name, NetBIOS form | Half a day, but every game sees it |
+| CPUID | Fixed `GenuineIntel`, leaf 1 `0x6F2`, no brand leaves | A virtual x86 CPU on ARM has no real CPUID; honest means a documented, fixed virtual CPU with brand leaves added | 1 day + translator regression run |
+| GPU id | No WMI | Apple vendor id with a stable device id (fits the GPU identity rule: Apple, no imitation) | Part of WMI |
+| Qt 4 GUI | Not tried | `QtGui4` raster draws through GDI; needs the GDI and window pieces it uses | Unknown, likely weeks |
+| WinHTTP + TLS | No WinHTTP shim | WinHTTP over `NSURLSession` | 1–2 weeks |
+| Authenticode | Probe answers "not signed" | Real PKCS #7 check of `ActivationUI.exe` (SHA-256, Symantec chain, timestamp) through the Security framework; never a fixed "trusted" | About 1 week |
+| Child process | Blocked in the probe | `CreateProcessAsUserW` + `SaferCreateLevel` starting a second guest process that inherits the section | 1–2 weeks |
+
+Privacy, if it ever goes on: board and BIOS serials should be a salted, non-reversible derivation stored locally (same pattern as the network GUIDs in `x64_shims_iphlpapi.cpp`), never the Mac's serial itself. Esteban decides that, as he did for the MAC address.
+
+Total: about 2–3 weeks for honest fingerprint data and about 2–3 months for everything, with the session blocker still open at the end.
+
+## Short answer (2026-12-02)
+
+- **Maxima is a good map.** It shows the whole path: session, licence, download and launch.
+- **Kyber adds little.** It uses Maxima for session and launch. Its own parts are two calls to its server: checking the identity signature and asking whether the account is banned.
+- **No code is copied.** Both are GPL-3.0. Their keys and client secret are not copied either.
+- **It does not work as is on our Macs.** The CPU identification code only builds for x86, and every Unix launch goes through Wine.
+
+## How EA is spoken to
+
+1. **Session.** The browser opens EA's page. The user signs in there and EA returns a code that is exchanged for a *token* (temporary pass). The app never sees the password.
+2. **Licence (OOA).** The game's entitlements are requested with three values: token, content id and machine fingerprint. EA answers with encrypted, signed XML.
+3. **`.dlf` file.** That answer is saved to `ProgramData/Electronic Arts/EA Services/License/<content>.dlf`.
+4. **Launch.** The game receives about 20 environment variables. `Activation.dll` reads the licence (corrected on 2026-12-09: in this version `ActivationUI.exe` does).
+5. **LSX.** Games with the Origin SDK also talk to the launcher over local TCP, port 3216.
+
+## What matches Sims 2 Ultimate Collection
+
+| Item | Observed in this Mac's copy | What it shows |
+|---|---|---|
+| Content | `installerdata.xml` lists `1014457` | It is the name of the `.dlf` in the bottle |
+| Licence | `1014457.dlf`, 577 bytes | 65 + 512: fits signature + encrypted block (only the size was looked at) |
+| `Activation.dll` | Version 5.0.1.35 | Maxima would use its fingerprint recipe 4 |
+| Origin SDK | `enableOriginInGameAPI="0"` | Probably no LSX |
+| Network | `Activation.dll` imports no network library statically | Another process requests the licence (confirmed on 2026-12-09: `ActivationUI.exe`) |
+| Manifest | `DiPManifest` 4.0 | The format Maxima can read; download not tested |
+
+**Initial hypothesis (corrected by the probe below):** with a legitimate `.dlf` whose fingerprint matches, `Activation.dll` could validate without talking to anyone.
+
+## The hard problem: the fingerprint
+
+The licence is bound to a machine. The fingerprint is computed from what *our* simulated Windows answers (board, BIOS, C: drive, GPU, CPU), and the licence's fingerprint must be the same.
+
+- This needs **fixed values specific to each Mac**, equal on every run.
+- The bottle's `.dlf` carries the bottle's fingerprint. **We do not imitate another machine to reuse it:** a licence is requested for this one.
+- Today's shim answers must be measured. Changing them later can invalidate the licence.
+
+## Paths (2026-12-02)
+
+| Path | For | Against |
+|---|---|---|
+| **A. Official EA App in a bottle requests the licence** | EA's own program validates it | Different fingerprint from ours; not proven they can be connected |
+| **A2. EA app for Mac requests the licence** | Official, native, user's session, LSX channel | Does not download Sims 2 ("Available on Windows"); not confirmed it hands over a licence or writes a `.dlf` |
+| **B. Our own connector (`ea-bridge`)** | Native, no bottle, serves every EA game | Presents itself as EA Desktop with EA's credentials: risk for the account and legal |
+| **C. Maxima as a separate program** | Already written | Same risk as B; needs an ARM64 port |
+| **D. Discs or Steam** | Does not touch EA | Does not cover people who only bought on EA |
+
+**Recommendation then:** start with the local `Activation.dll` probe, which serves A, B and C and does not contact EA. Do not build B or C until Esteban decides on the risk under EA's terms.
+
+## What to reuse (the idea, written by us)
+
+- Browser session with PKCE (proof that whoever asks for the token is who opened the session).
+- Detection: `Core` folder, `Activation.dll` version, `contentID` and `featureFlags` from `installerdata.xml`.
+- Knowing whether a game needs OOA, LSX or both **before** starting the port.
+- Ranged download of a remote ZIP and per-file resume.
+
+## What not to repeat
+
+| They do | We do |
 |---|---|
-| Guardan el token en `auth.toml` sin cifrar | Llavero de macOS |
-| Escriben licencia y token en el log de depuración | Nunca en logs ni en el zip de diagnóstico |
-| Mandan token o contraseña en la URL de la licencia | Nunca la contraseña; token solo si EA lo exige ahí |
-| Huella con valores de relleno en Unix | Valores reales y estables |
-| Kyber responde "no vetado" si la consulta falla | Un fallo se muestra como fallo |
+| Store the token in `auth.toml` unencrypted | macOS Keychain |
+| Write licence and token to the debug log | Never in logs or the diagnostics zip |
+| Send token or password in the licence URL (EA's own `ActivationUI.exe` does too) | Never the password; token only if EA requires it there |
+| Fingerprint with placeholder values on Unix | Real, stable values |
+| Kyber answers "not banned" if the query fails | A failure is shown as a failure |
 
-## Condiciones de EA
+## EA's terms
 
-Según el [acuerdo de usuario](https://www.ea.com/legal/user-agreement) (leído el 2026-12-02, casi completo; lectura nuestra, no asesoría legal):
+According to the [user agreement](https://www.ea.com/legal/user-agreement) (read on 2026-12-02, almost complete; our reading, not legal advice):
 
-- Los lanzadores de terceros no aparecen nombrados.
-- La sección 2 limita la ingeniería inversa. La 7.A termina la licencia de quien intente eludir sus protecciones.
-- La sección 8 permite suspender la cuenta y quitar juegos, sin reembolso.
-- B y C quedan en zona gris. No encontramos bloqueos a usuarios de Maxima o Kyber, pero eso no prueba que sea seguro.
+- Third-party launchers are not named.
+- Section 2 limits reverse engineering. Section 7.A ends the licence of anyone who tries to circumvent its protections.
+- Section 8 allows suspending the account and removing games, without refund.
+- B and C are a grey zone. We found no bans of Maxima or Kyber users, but that does not prove it is safe.
 
-**Sin confirmar:** si los dueños de Ultimate Collection todavía la pueden descargar y activar. No hallamos reportes de Maxima con Sims 2. El [soporte ARM64](https://github.com/ArmchairDevelopers/Maxima/issues/49) sigue abierto.
+**Unconfirmed:** whether Ultimate Collection owners can still download and activate it. We found no reports of Maxima with Sims 2. [ARM64 support](https://github.com/ArmchairDevelopers/Maxima/issues/49) is still open.
 
-## EA app para Mac (observada el 2026-12-02)
+## EA app for Mac (observed on 2026-12-02)
 
-Versión 13.841.0.6354, con la sesión iniciada por Esteban. Se miraron nombres, tamaños, puertos y textos del programa. No se leyeron tokens, registros ni licencias.
+Version 13.841.0.6354, with Esteban signed in. Names, sizes, ports and program strings were looked at. No tokens, logs or licences were read.
 
-| Dato | Evidencia |
+| Item | Evidence |
 |---|---|
-| Corre nativa en ARM64 | `vmmap`: `Code Type: ARM64` |
-| Escucha en 3216 y 3217 | `lsof`, solo en 127.0.0.1 |
-| Saluda por LSX sin que haya un juego abierto | Conexión a 3216 sin enviar nada: `Challenge` versión `13,841,0,6354`, terminado en byte cero. En 3217 no hubo saludo en 3 s |
-| Tiene código LSX con `RequestLicense` | Textos de `EADesktop` |
-| Conoce las mismas variables de arranque | `EALsxPort`, `EALicenseToken`, `EAAccessTokenJWS` |
-| Pide licencias con huella | `machineHash`, `createLicenseRequest`, `License files valid` |
-| Pide versiones de PC y Mac | `availableBuilds(... platforms: [PC, MAC])` |
-| No hay archivos `.dlf` en las carpetas revisadas | Ningún juego instalado todavía |
-| Los textos `.dlf` y `novafusion` no aparecen | Pueden estar cifrados o armados en ejecución |
+| Runs natively on ARM64 | `vmmap`: `Code Type: ARM64` |
+| Listens on 3216 and 3217 | `lsof`, only on 127.0.0.1 |
+| Greets over LSX with no game open | Connecting to 3216 without sending anything: `Challenge` version `13,841,0,6354`, ending in a zero byte. No greeting on 3217 within 3 s |
+| Has LSX code with `RequestLicense` | `EADesktop` strings |
+| Knows the same launch variables | `EALsxPort`, `EALicenseToken`, `EAAccessTokenJWS` |
+| Requests licences with a fingerprint | `machineHash`, `createLicenseRequest`, `License files valid` |
+| Asks for PC and Mac builds | `availableBuilds(... platforms: [PC, MAC])` |
+| No `.dlf` files in the folders checked | No game installed yet |
+| The strings `.dlf` and `novafusion` do not appear | May be encrypted or built at run time |
 
-**Resultado en la biblioteca (captura de Esteban, 2026-12-02):** *The Sims 2* Ultimate Collection aparece en "Unavailable games", con "Available on Windows", y no deja descargarlo. La app reconoce el juego en la cuenta, pero **no sirve como fuente de descarga**. Lo mismo muestra para SimCity, SimCity 2000, The Sims 3, FIFA 10, NFS SHIFT y Plants vs. Zombies; en "My Mac games" solo aparece The Sims 4.
+**Library result (Esteban's screenshot, 2026-12-02):** *The Sims 2* Ultimate Collection is under "Unavailable games", marked "Available on Windows", and cannot be downloaded. The app knows the game is in the account but **is not a download source**. It shows the same for SimCity, SimCity 2000, The Sims 3, FIFA 10, NFS SHIFT and Plants vs. Zombies; "My Mac games" only lists The Sims 4.
 
-El bloqueo se ve en la interfaz; no sabemos si EA también niega la licencia en su servidor. Recomendación: no parchear la app (ver abajo). Queda abierto si una app externa puede pedirle algo por un canal que EA permita.
+The block is seen in the interface; we do not know whether EA's server also refuses the licence. Recommendation: do not patch the app (see below). Open question: whether an external app can ask it for something through a channel EA allows.
 
-### ¿Un parche como NotProton?
+### A patch like NotProton?
 
-Comparado con NotProton `135d9ba` (solo lectura; no se modificó ninguna app):
+Compared with NotProton `135d9ba` (read only; no app was modified):
 
-| | Steam + NotProton | EA app para Mac 13.841 |
+| | Steam + NotProton | EA app for Mac 13.841 |
 |---|---|---|
-| Función para juegos de Windows | Steam Play ya está en Steam de Mac; NotProton la enciende (README) | No se encontró una equivalente en los textos del programa |
-| Cargar código propio | El Steam instalado no tiene `runtime` en su firma | Firma con `runtime` (hardened runtime) y sin permisos extra: macOS ignora `DYLD_INSERT_LIBRARIES`; habría que volver a firmar la app |
-| Después de bajar | El parche conecta Wine | El manifiesto de Sims 2 nombra `touchup.exe`, de Windows |
+| Feature for Windows games | Steam Play already exists in Steam for Mac; NotProton turns it on (README) | No equivalent found in the program's strings |
+| Loading our own code | The installed Steam has no `runtime` in its signature | Signed with `runtime` (hardened runtime) and no extra entitlements: macOS ignores `DYLD_INSERT_LIBRARIES`; the app would have to be re-signed |
+| After download | The patch wires up Wine | The Sims 2 manifest names `touchup.exe`, a Windows program |
 
-Es posible en teoría, pero no se recomienda: cada versión de la app puede romperlo, se altera un programa conectado a la cuenta y bajar los archivos no resuelve la licencia. Aclaración: el aviso "Available on Windows" es un límite de plataforma; no está probado que sea una protección anticopia.
+Possible in theory, not recommended: every app version can break it, it alters a program tied to the account, and downloading the files does not solve the licence. Note: "Available on Windows" is a platform limit; it is not proven to be a copy protection.
 
-## Prueba local de `Activation.dll` (2026-12-02)
+## Local `Activation.dll` probe (2026-12-02)
 
-Rama `ea-activation` (macky-core y sims2-mac, salidas de `steam-cliente`), sonda `ea_activation_probe`. Copia temporal del exe y `Core`, sin licencia ni cuenta. Procesos y sockets bloqueados; las comprobaciones de firma responden "sin firma".
+Branch `ea-activation` (macky-core and sims2-mac, both from `steam-cliente`), probe `ea_activation_probe`. Throwaway copy of the exe and `Core`, no licence, no account. Processes and sockets blocked; signature checks answer "not signed".
 
-| Paso | Observado |
+| Step | Observed |
 |---|---|
-| Carga | `Activation.dll` en `0x10000000`; `msvcr120`/`msvcp120` reales corren traducidas |
-| Faltaba | `rep ret` (`F3 C3`) y varios shims; los shims de la sonda son de diagnóstico |
-| Lee | Solo se vio abrir `Sims2EP9.exe`; ningún `.dlf` antes del paso siguiente |
-| Memoria | Mutex `CoreXProcState` y un bloque de memoria compartida sin nombre |
-| Abre | `"C:\TSBin\\Core\ActivationUI.exe" /SMOID=768`, heredando handles |
-| Al fallar | `ExitProcess(0x186a1)` tras 478.836 pasos |
+| Load | `Activation.dll` at `0x10000000`; the real `msvcr120`/`msvcp120` run translated |
+| Missing | `rep ret` (`F3 C3`) and several shims; the probe's shims are diagnostic only |
+| Reads | Only `Sims2EP9.exe` was seen being opened; no `.dlf` before the next step |
+| Memory | Mutex `CoreXProcState` and an unnamed shared memory block |
+| Starts | `"C:\TSBin\\Core\ActivationUI.exe" /SMOID=768`, inheriting handles |
+| On failure | `ExitProcess(0x186a1)` after 478,836 steps |
 
-`ActivationUI.exe` (32 bits, EA, 2017) importa WinHTTP y contiene `%s/licenses?`, `&machineHash=`, `&ea_eadmtoken=` y `origin2://game/launch/...`. **Indica que es quien pide la licencia.** No se ejecutó.
+`ActivationUI.exe` (32-bit, EA, 2017) imports WinHTTP and contains `%s/licenses?`, `&machineHash=`, `&ea_eadmtoken=` and `origin2://game/launch/...`. **It is the one that requests the licence** (confirmed by code on 2026-12-09).
 
-Esto corrige la hipótesis inicial: con una copia sin licencia, `Activation.dll` pasa primero por `ActivationUI.exe`. No se probó con licencia ni qué viaja por la memoria compartida. Tampoco se sabe quién vuelve a comprobar la huella.
+This corrected the initial hypothesis: with an unlicensed copy, `Activation.dll` goes through `ActivationUI.exe` first.
 
-## Caminos después de la prueba
+## Paths after the probe (2026-12-02)
 
-| Camino | Qué hace cada parte | Qué falta probar |
+| Path | What each part does | Status on 2026-12-09 |
 |---|---|---|
-| **1. `ActivationUI.exe` en la botella** (elegido para probar) | La EA App y `ActivationUI` oficiales validan; el juego corre nativo y recibe el resultado por un puente de memoria | Si basta copiar esa memoria; si el juego vuelve a comprobar la huella |
-| **2. `ActivationUI.exe` traducido** | Sin botella para jugar | Qt 4, WinHTTP, COM y de dónde sale el token |
-| **3. Cliente propio** | Reemplaza a EA | Condiciones y credenciales de EA: no se hace por ahora |
+| **1. `ActivationUI.exe` in the bottle** | The official EA App and `ActivationUI.exe` validate; the game runs natively and gets the result through a memory bridge | Stopped (fingerprints differ; see below) |
+| **2. Translated `ActivationUI.exe`** | No bottle to play | Fingerprint would be consistent, but no session source within our rules. Recommend pause |
+| **3. Our own client** | Replaces EA | EA's terms and credentials: not done for now |
 
-El puente solo transporta lo que produce el programa de EA; nunca fabrica una respuesta.
+The bridge only carries what EA's program produces; it never fabricates an answer.
 
-**Decisión de Esteban (2026-12-02):** la botella se permite solo para descargar y validar, nunca para correr el juego. También aprobó probar `ActivationUI.exe` con la EA App de la botella y su cuenta.
+**Esteban's decision (2026-12-02):** the bottle is allowed only to download and validate, never to run the game. He also approved trying `ActivationUI.exe` with the bottle's EA App and his account.
 
-## Siguiente paso
+## Preparing path 1 (2026-12-02)
 
-Comprobar el camino 1: `ActivationUI.exe` de la botella con un bloque compartido, sin el juego, para ver qué datos usa. Requiere abrir la EA App de la botella con la cuenta de Esteban, así que se pide permiso antes.
+- The shared block is 4096 bytes, with about 368 bytes of encoded data. It is not decrypted: it is handed over as is. The probe saves it with `MACKY_EA_BLOCK=<file>` (outside git).
+- `tools/ea_probe/puente.c` (sims2-mac, branch `ea-activation`) hands it to a helper inside the bottle. It reports only which offsets changed, never the values. Rehearsed with `hostname.exe`: opens, inherits and reports the exit.
+- The EA App for Mac uses port 3216: close it before opening the bottle's.
+- The bottle is in CrossOver Preview; `CX_BOTTLE_PATH` points to its folder.
+- The block was created with `C:\TSBin` as the game path; it may not work with the bottle's path.
 
-## Preparación del camino 1 (2026-12-02)
+## `ActivationUI.exe` in the bottle (2026-12-02)
 
-- El bloque compartido mide 4096 bytes, con unos 368 de datos codificados. No se descifra: se entrega igual. La sonda lo guarda con `MACKY_EA_BLOCK=<archivo>` (fuera de git).
-- `tools/ea_probe/puente.c` (sims2-mac, rama `ea-activation`) lo pasa a un ayudante de la botella. Solo reporta en qué posiciones cambió, nunca los valores. Ensayado con `hostname.exe`: abre, hereda y reporta la salida.
-- La EA App de Mac usa el puerto 3216: hay que cerrarla antes de abrir la de la botella.
-- La botella está en CrossOver Preview; `CX_BOTTLE_PATH` indica su carpeta.
-- **Falta:** ejecutar `ActivationUI.exe` con la EA App de la botella abierta. El bloque se creó con `C:\TSBin` como ruta del juego; puede no servir con la ruta de la botella.
+With the bottle's EA App open and Esteban signed in:
 
-## `ActivationUI.exe` en la botella (2026-12-02)
+- **Observed:** `ActivationUI.exe` opened with our block, changed it in two rounds and exited with code `0` after 551 ms. Offsets were recorded, not values.
+- **Observed:** at the same time `Sims2EP9.exe` appeared in the bottle, next to `compatibility32/EADesktop.exe`. The probe does not start it. Its parent process was not seen.
+- **Observed:** no `.dlf` in the `License` folder changed in those 10 minutes (only the date was checked).
+- **Inferred, confirmed by code on 2026-12-09:** `ActivationUI.exe` asked the EA App to start the game (`origin2://game/launch/...`). Exit code `0` means "handed off", not "licence valid".
 
-Con la EA App de la botella abierta y la sesión iniciada por Esteban:
+**Do not repeat** without preventing the game from starting: the bottle exception is only for downloading and validating.
 
-- **Observado:** `ActivationUI.exe` abrió con nuestro bloque, lo cambió en dos tandas y salió con código `0` a los 551 ms. Se registraron posiciones, no valores.
-- **Observado:** a la misma hora apareció `Sims2EP9.exe` en la botella, junto a `compatibility32/EADesktop.exe`. La sonda no lo abre. No se vio su proceso padre.
-- **Observado:** ningún `.dlf` de la carpeta `License` cambió en esos 10 minutos (solo se miró la fecha).
-- **Inferido:** `ActivationUI.exe` pide a la EA App que abra el juego (contiene `origin2://game/launch/...`). Encaja, pero no está probado.
-- **No probado:** si el código `0` significa licencia válida; si la respuesta le sirve al juego nativo; si el guardián acepta otra huella.
+**Esteban's screenshot:** the game started in the bottle showed its own error "No DirectX 9.0c compatible graphics adapter found". It comes after launch and before drawing. The graphics failure belongs to the bottle, not the port, and does not need fixing.
 
-**No repetir** sin evitar que se abra el juego: la excepción de la botella es solo para descargar y validar.
+## How the approval arrives (program strings only, 2026-12-02)
 
-**Captura de Esteban:** el juego abierto en la botella mostró su propio error "No se ha encontrado ningún adaptador gráfico compatible con DirectX 9.0c". Es posterior al arranque y anterior a dibujar. **Inferido:** pasó la comprobación de EA, porque el código del juego va protegido hasta validar; falta confirmar que el texto lo muestra ese código. El fallo gráfico es de la botella, no del port, y no hace falta arreglarlo.
-
-## Cómo llega la aprobación (solo textos de los programas, 2026-12-02)
-
-Ningún programa se ejecutó; no se leyeron tokens, licencias, registros ni procesos.
-
-| Programa | Textos encontrados | Lectura (inferida) |
+| Program | Strings found | Reading (inferred) |
 |---|---|---|
-| `ActivationUI.exe` | `/SMOID=`, `UserEADMToken`, `eadmToken`, `origin2://game/launch/...authCode=`, `%s/licenses?` | Sabe pedir la licencia o pedirle a la EA App que abra el juego |
-| `EADesktop.exe` | `&machineHash=`, `Skip requesting license as there is no bundled OOA`, `EALsxPort`, `EALaunchUserAuthToken`, `EAAccessTokenJWS` | La EA App pide la licencia al abrir juegos con OOA y entrega datos de sesión por variables de entorno |
-| Maxima (`core/launch.rs`) | Revisa o pide la licencia y después abre el juego con esas variables | Mismo orden |
+| `ActivationUI.exe` | `/SMOID=`, `UserEADMToken`, `eadmToken`, `origin2://game/launch/...authCode=`, `%s/licenses?` | Can request the licence or ask the EA App to start the game |
+| `EADesktop.exe` | `&machineHash=`, `Skip requesting license as there is no bundled OOA`, `EALsxPort`, `EALaunchUserAuthToken`, `EAAccessTokenJWS` | The EA App requests the licence when starting OOA games and hands session data over in environment variables |
+| Maxima (`core/launch.rs`) | Checks or requests the licence, then starts the game with those variables | Same order |
 
-Resultado: el aviso no viajaría por el bloque de memoria solamente. Al abrir el juego llegan dos cosas: la licencia `.dlf` ya pedida y las variables de sesión. El bloque no bastaría.
+**Main risk:** the licence is bound to the fingerprint the EA App sees in the bottle. Not imitating another machine still holds.
 
-**Riesgo principal:** la licencia queda atada a la huella que ve la EA App en la botella. Sigue vigente no imitar otra máquina. Solo sirve si nuestro runtime y Wine, reportando cada uno los datos reales del Mac, dan la misma huella: no está probado.
+## Fingerprint comparison (2026-12-02)
 
-**Siguiente prueba:** comparar qué datos de equipo reportan ambos y anotar solo "igual" o "distinto", sin guardar valores ni cambiar lo que reportan.
+Items chosen after Maxima (`core/auth/hardware.rs`). Bottle: read twice with our own 32-bit program, values neither stored nor shown. Our runtime: answers read in the code, not run.
 
-## Comparación de huellas (2026-12-02)
-
-Datos elegidos según Maxima (`core/auth/hardware.rs`). Botella: leída dos veces con un programa propio de 32 bits, sin guardar ni mostrar valores. Nuestro runtime: respuestas leídas en el código, no ejecutadas.
-
-| Dato | Resultado |
+| Item | Result |
 |---|---|
-| Fabricante de CPU | Igual |
-| Nombre del equipo; CPUID 1 (`EAX`, `ECX`, `EDX`) | Distinto |
-| Serie del disco | Nuestro `GetVolumeInformation` no la escribe; la botella sí responde |
-| Placa, BIOS, sistema y GPU por WMI (7 datos) | La botella responde; nosotros no tenemos WMI (`CoCreateInstance` da `E_NOINTERFACE`) |
+| CPU vendor | Equal |
+| Computer name; CPUID 1 (`EAX`, `ECX`, `EDX`) | Different |
+| Volume serial | Different: ours is a fixed `0x5C1A2B3D` (the 2026-12-02 note said it was not written; corrected on 2026-12-09) |
+| Board, BIOS, OS and GPU through WMI (7 items) | The bottle answers; we have no WMI (`CoCreateInstance` gives `E_NOINTERFACE`) |
 
-Los 13 datos de la botella no cambiaron entre las dos lecturas. WMI es la consulta de Windows para datos del equipo.
+The bottle's 13 values did not change between the two reads.
 
-**Conclusión:** con lo que hay hoy las huellas no coincidirían. `MACKY-MAC` y la CPU son valores fijos y genéricos, no datos del Mac. No se probó qué versión de huella usa Sims 2 ni que el guardián la revise en el juego nativo. Copiar los valores de la botella sería imitar otra máquina: no se hace. **Camino 1 detenido.**
-
-**Alternativa por estudiar (camino 2):** que `ActivationUI.exe` corra en nuestro runtime y pida su propia licencia. Antes, el runtime tendría que reportar datos reales y estables del Mac, y hay que ver si acepta la sesión sin la EA App.
+**Conclusion:** with today's runtime the fingerprints would not match. `MACKY-MAC` and the CPU are fixed generic values, not Mac data. Copying the bottle's values would be imitating another machine: not done. **Path 1 stopped.** Path 2 was studied on 2026-12-09; see the recommendation at the top.
