@@ -1,217 +1,217 @@
-# DirectDraw: qué aprender de cnc-ddraw y DDrawCompat
+# DirectDraw: what to learn from cnc-ddraw and DDrawCompat
 
-Estudio de dos referentes de compatibilidad de DirectDraw 1–7 para decidir qué reimplementar en `macky-core` (`x86_ddraw.cpp`, `ddraw_blit`, `ddraw_presenter`) con destino a `sims1-mac` y `tarzan-mac`. Se leyó el código público; no se ejecutó nada. Aquí se **describen mecanismos**: no se copia código ni constantes sin respaldo.
+Study of two DirectDraw 1–7 compatibility reference projects to decide what to reimplement in `macky-core` (`x86_ddraw.cpp`, `ddraw_blit`, `ddraw_presenter`) for `sims1-mac` and `tarzan-mac`. The public code was read; nothing was run. This document **describes mechanisms**: no code is copied, and no constants without backing evidence.
 
-Fecha: 2026-11-30. Commits leídos: `cnc-ddraw` `279a057` (2026-08-30), `DDrawCompat` `4143966` (2026-10-13).
+Date: 2026-11-30. Commits read: `cnc-ddraw` `279a057` (2026-08-30), `DDrawCompat` `4143966` (2026-10-13).
 
-## 0. Decisión en una página
+## 0. Decision on one page
 
-Cinco cosas para hacer, en orden:
+Five things to do, in order:
 
-1. **Latch de paleta y presentación coalescida.** Hoy cada `SetEntries`, `Blt`, `BltFast` y `Unlock` sobre la primaria llama a `PresentToLayer` al instante. Un fundido de paleta hecho entrada por entrada, o un juego que dibuja directo a la primaria, presenta cientos de cuadros a medio dibujar. Marcar "sucio" y presentar en el próximo vblank del reloj virtual (`x86_ddraw.cpp: WaitVblank`/`PresentIfPrimary`). Es lo que hacen ambos referentes con un hilo de render (cnc-ddraw) o un "present delay" (DDrawCompat).
-2. **Arreglar el color key.** Dos fallos concretos en `ddraw_blit.cpp`/`x86_ddraw.cpp: Blt`: (a) en 32 bpp se compara el alfa (`PixelMask`), y ambos referentes enmascaran a `0x00FFFFFF`; (b) en el `DDBLT_KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` el rango `[low, high]` no se normaliza: si el juego solo llena `low` y deja `high = 0`, el rango queda vacío y nada se salta. cnc-ddraw sube `high` a `low` cuando `high < low`.
-3. **Implementar `GetDC`/`ReleaseDC` de verdad (mínimo viable).** Hoy devuelven `DDERR_UNSUPPORTED` y los shims de GDI son stubs con un `HDC` falso (`0x6C30`). En el DirectDraw original `GetDC` funciona sobre cualquier superficie. Ambos referentes lo resuelven con un DC real sobre la memoria de la superficie y marcan la primaria como sucia en `ReleaseDC`. Camino recomendado: tabla de DCs virtuales + CoreGraphics/CoreText, conversión de ida y vuelta en P8/16/24 bpp (sección 2). Prioridad sujeta al escaneo de imports de los `.exe` (Fase 0).
-4. **Paleta: reservar 0 y 255 sin `DDPCAPS_ALLOW256`, y `GetEntries` consistente.** cnc-ddraw fuerza índice 0 a negro y 255 a blanco cuando la paleta no se creó con `DDPCAPS_ALLOW256`. `macky-core` guarda las 256 entradas tal cual. **No activarlo sin comprobarlo en el `.exe` original** (regla de fidelidad): se anota como brecha candidata.
-5. **Vsync y modo virtual ya van bien encaminados; cerrar detalles.** Honrar `DDFLIP_INTERVAL2..4` (esperar N−1 vblanks extra), completar `GetCaps` (`DDCAPS_CANCLIP`, `CANBLTSYSMEM`, `CANCLIPSTRETCHED`, `DDCKEYCAPS_SRCBLTCLRSPACE`, `DDPCAPS_PRIMARYSURFACE`), y mantener el muestreo del stretch en `floor` hasta tener una captura (los dos referentes **discrepan**, ver 4.4).
+1. **Palette latch and coalesced presentation.** Today every `SetEntries`, `Blt`, `BltFast` and `Unlock` on the primary calls `PresentToLayer` immediately. A palette fade done entry by entry, or a game that draws straight to the primary, presents hundreds of half-drawn frames. Mark "dirty" and present on the next vblank of the virtual clock (`x86_ddraw.cpp: WaitVblank`/`PresentIfPrimary`). It is what both reference projects do, with a render thread (cnc-ddraw) or a "present delay" (DDrawCompat).
+2. **Fix the color key.** Two concrete bugs in `ddraw_blit.cpp`/`x86_ddraw.cpp: Blt`: (a) at 32 bpp the alpha is compared (`PixelMask`), and both reference projects mask to `0x00FFFFFF`; (b) in `DDBLT_KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` the `[low, high]` range is not normalized: if the game only fills `low` and leaves `high = 0`, the range is empty and nothing is skipped. cnc-ddraw raises `high` to `low` when `high < low`.
+3. **Implement `GetDC`/`ReleaseDC` for real (minimum viable).** Today they return `DDERR_UNSUPPORTED` and the GDI shims are stubs with a fake `HDC` (`0x6C30`). In the original DirectDraw, `GetDC` works on any surface. Both reference projects solve it with a real DC over the surface's memory and mark the primary as dirty in `ReleaseDC`. Recommended path: a table of virtual DCs + CoreGraphics/CoreText, round-trip conversion at P8/16/24 bpp (section 2). Priority depends on the import scan of the `.exe`s (Phase 0).
+4. **Palette: reserve 0 and 255 without `DDPCAPS_ALLOW256`, and a consistent `GetEntries`.** cnc-ddraw forces index 0 to black and 255 to white when the palette was not created with `DDPCAPS_ALLOW256`. `macky-core` stores the 256 entries as they are. **Do not enable it without checking it against the original `.exe`** (fidelity rule): it is recorded as a candidate gap.
+5. **Vsync and virtual mode are already well on track; close the details.** Honor `DDFLIP_INTERVAL2..4` (wait N−1 extra vblanks), complete `GetCaps` (`DDCAPS_CANCLIP`, `CANBLTSYSMEM`, `CANCLIPSTRETCHED`, `DDCKEYCAPS_SRCBLTCLRSPACE`, `DDPCAPS_PRIMARYSURFACE`), and keep stretch sampling at `floor` until there is a capture (the two reference projects **disagree**, see 4.4).
 
-## 1. Los referentes: qué son y qué licencia tienen
+## 1. The reference projects: what they are and their licenses
 
 | | cnc-ddraw | DDrawCompat |
 |---|---|---|
 | Repo | `FunkyFr3sh/cnc-ddraw` | `narzoul/DDrawCompat` |
-| Licencia | **MIT** (`LICENSE`). Trae código de terceros con licencia propia (`lodepng`, `detours`, shaders GLSL) | **BSD Zero Clause** (`LICENSE.txt`, README). Las versiones binarias anteriores a 0.3.0 tenían otra licencia, no relevante para leer el código |
-| Enfoque | **Reimplementa** `ddraw.dll` entero: superficies en memoria propia (DIB sections), hilo de render con GDI/OpenGL/Direct3D 9, la paleta se aplica en el render | **Envuelve** el `ddraw.dll` real: engancha las vtables y corrige alrededor (HEL/driver de Windows hacen el trabajo) |
-| Cercanía a `macky-core` | Alta: mismo modelo (superficies en RAM, paleta en shader, escalado propio) | Media: sus parches reflejan el comportamiento del `ddraw` de **Windows moderno**, no el de Win9x/XP |
-| Dónde mirar | `src/ddsurface.c`, `dd.c`, `ddpalette.c`, `blt.c`, `render_d3d9.c`, `ddclipper.c` | `DDraw/Surfaces/PrimarySurfaceImpl.cpp`, `DDraw/RealPrimarySurface.cpp`, `DDraw/DirectDrawPalette.cpp`, `DDraw/Blitter.cpp`, `Gdi/Palette.cpp` |
+| License | **MIT** (`LICENSE`). Includes third-party code with its own licenses (`lodepng`, `detours`, GLSL shaders) | **BSD Zero Clause** (`LICENSE.txt`, README). Binary releases before 0.3.0 had a different license, not relevant to reading the code |
+| Approach | **Reimplements** all of `ddraw.dll`: surfaces in its own memory (DIB sections), a render thread with GDI/OpenGL/Direct3D 9, the palette is applied at render time | **Wraps** the real `ddraw.dll`: hooks the vtables and fixes things around it (Windows' HEL/driver do the work) |
+| Closeness to `macky-core` | High: same model (surfaces in RAM, palette in a shader, own scaling) | Medium: its patches reflect the behavior of **modern Windows** `ddraw`, not that of Win9x/XP |
+| Where to look | `src/ddsurface.c`, `dd.c`, `ddpalette.c`, `blt.c`, `render_d3d9.c`, `ddclipper.c` | `DDraw/Surfaces/PrimarySurfaceImpl.cpp`, `DDraw/RealPrimarySurface.cpp`, `DDraw/DirectDrawPalette.cpp`, `DDraw/Blitter.cpp`, `Gdi/Palette.cpp` |
 
-**Cuidado con la autoridad.** La regla de `AGENTS.md` dice: ejecutable original, luego sus datos, luego manual, luego reimplementaciones. Los dos referentes son reimplementaciones/parches para Windows moderno. Cuando discrepan entre ellos o con lo que haga el `.exe`, gana el `.exe`. Todo lo de abajo es candidato a verificar, no verdad.
+**Be careful with authority.** The `AGENTS.md` rule says: original executable, then its data, then the manual, then reimplementations. Both reference projects are reimplementations/patches for modern Windows. When they disagree with each other or with what the `.exe` does, the `.exe` wins. Everything below is a candidate to verify, not truth.
 
-## 2. Paletas de 8 bits
+## 2. 8-bit palettes
 
-### Qué hacen los referentes
-- **cnc-ddraw** (`ddpalette.c: ddp_SetEntries`, `dd_CreatePalette`): la paleta guarda las 256 entradas en dos copias (BGR y RGB). Si la paleta **no** fue creada con `DDPCAPS_ALLOW256`, fuerza `entrada[0] = negro` y `entrada[255] = blanco` en cada `SetEntries`. Si la paleta pertenece a la primaria activa, marca `palette_updated` y despierta el hilo de render. `ddp_GetEntries` devuelve `peFlags = 0`. La paleta de la primaria se aplica en la presentación (textura de paleta 256×1 en `render_d3d9.c`, subida solo si `palette_updated`).
-- **cnc-ddraw** (`ddsurface.c: dds_SetPalette`): `DDERR_INVALIDPIXELFORMAT` si la superficie no es de 8 bpp; el cambio de paleta de la primaria se hace dentro de la sección crítica global.
-- **DDrawCompat** (`DDraw/DirectDrawPalette.cpp: SetEntries`, `waitForNextUpdate`): si la paleta pertenece a la primaria, **limita a 5 actualizaciones por milisegundo** (`Sleep(1)` al pasarse) y luego llama a `PrimarySurface::updatePalette()`, que programa una presentación. Motivo: juegos que animan la paleta con un `SetEntries` por entrada.
-- **DDrawCompat** (`Gdi/Palette.cpp`): modela la paleta del sistema (20 colores estáticos: índices 0–9 y 246–255, `SYSPAL_STATIC`) para el modo ventana. Solo importa si se emula GDI con paleta en ventana, que no es nuestro caso (siempre modo "pantalla completa virtual").
+### What the reference projects do
+- **cnc-ddraw** (`ddpalette.c: ddp_SetEntries`, `dd_CreatePalette`): the palette stores the 256 entries in two copies (BGR and RGB). If the palette was **not** created with `DDPCAPS_ALLOW256`, it forces `entry[0] = black` and `entry[255] = white` on every `SetEntries`. If the palette belongs to the active primary, it sets `palette_updated` and wakes the render thread. `ddp_GetEntries` returns `peFlags = 0`. The primary's palette is applied at presentation (a 256×1 palette texture in `render_d3d9.c`, uploaded only if `palette_updated`).
+- **cnc-ddraw** (`ddsurface.c: dds_SetPalette`): `DDERR_INVALIDPIXELFORMAT` if the surface is not 8 bpp; the primary's palette change is done inside the global critical section.
+- **DDrawCompat** (`DDraw/DirectDrawPalette.cpp: SetEntries`, `waitForNextUpdate`): if the palette belongs to the primary, it **limits updates to 5 per millisecond** (`Sleep(1)` when exceeded) and then calls `PrimarySurface::updatePalette()`, which schedules a presentation. Reason: games that animate the palette with one `SetEntries` per entry.
+- **DDrawCompat** (`Gdi/Palette.cpp`): models the system palette (20 static colors: indices 0–9 and 246–255, `SYSPAL_STATIC`) for windowed mode. It only matters when emulating GDI with a palette in a window, which is not our case (always "virtual fullscreen" mode).
 
-### Qué hace `macky-core` hoy
-- `x86_ddraw.cpp: CreatePalette`/`PaletteSlots`: guarda `entries[256]` con sus `peFlags` tal cual; `GetEntries` los devuelve tal cual; `DDPCAPS_8BITENTRIES` soportado.
-- `SetEntries` → `PresentPaletteOwners` → `PresentPaletteChange` → `SyncPresenterPalette(force)` + `PresentToLayer` **inmediato**. La paleta vive en un `MTLBuffer` compartido (`ddraw_presenter.mm: SetPalette`), sin resubir píxeles. Esto es el diseño correcto.
-- No existe `DDPCAPS_ALLOW256`, no hay limitación de tasa, no hay latch al vblank.
+### What `macky-core` does today
+- `x86_ddraw.cpp: CreatePalette`/`PaletteSlots`: stores `entries[256]` with their `peFlags` as they are; `GetEntries` returns them as they are; `DDPCAPS_8BITENTRIES` supported.
+- `SetEntries` → `PresentPaletteOwners` → `PresentPaletteChange` → `SyncPresenterPalette(force)` + **immediate** `PresentToLayer`. The palette lives in a shared `MTLBuffer` (`ddraw_presenter.mm: SetPalette`), without re-uploading pixels. This is the right design.
+- There is no `DDPCAPS_ALLOW256`, no rate limiting, no latch to the vblank.
 
-### Brecha
-1. Cada `SetEntries` presenta un cuadro. Un fundido de 256 llamadas genera 256 presentaciones y un `nextDrawable` por cada una (bloquea al ritmo del display del Mac, no del reloj virtual del juego).
-2. Reserva de 0/255 sin `ALLOW256`: no modelada (ver abajo por qué es dudosa).
-3. Paleta sobre superficie 8 bpp que no es primaria (offscreen): válido guardar paleta, pero `GetDC` (sección 3) necesita la paleta de la primaria cuando la superficie no tiene una. cnc-ddraw lo hace en `dds_GetDC`.
+### Gap
+1. Every `SetEntries` presents a frame. A 256-call fade generates 256 presentations and one `nextDrawable` each (blocking at the Mac display's rate, not the game's virtual clock).
+2. Reserving 0/255 without `ALLOW256`: not modeled (see below for why it is doubtful).
+3. Palette on an 8 bpp surface that is not the primary (offscreen): storing a palette is valid, but `GetDC` (section 3) needs the primary's palette when the surface has none. cnc-ddraw does this in `dds_GetDC`.
 
-### Recomendación
-- **R-PAL-1 (P0): latch de paleta.** `SetEntries`/`SetPalette` solo actualizan la copia y marcan `palette_dirty`; la presentación ocurre en el próximo vblank virtual (o en el siguiente `Flip`/`Unlock`/`Blt`, lo que llegue primero). Es lo que hace el hardware: la paleta (RAMDAC) cambia entre cuadros. Cubre los fundidos y evita el límite artificial de DDrawCompat.
-- **R-PAL-2 (P1): reserva 0/255.** Registrar en `sintomas.md` como brecha candidata. Antes de implementarlo, mirar en `sims1-mac` y `tarzan-mac` si crean la paleta con `DDPCAPS_ALLOW256`. Si la crean, no hace falta. Si no, se verifica en el `.exe` o con una captura antes de forzar nada.
-- **R-PAL-3 (P1): paleta efectiva para superficies sin paleta.** Función `EffectivePalette(surface)` = la de la superficie, o la de la primaria visible, o gris. La usarán `GetDC`, y un futuro Blt 8→32 si hiciera falta.
-- Prueba: `test_ddraw_presenter` con 256 `SetEntries` seguidos y contador de `Stats().frames` ≤ 1 por vblank.
+### Recommendation
+- **R-PAL-1 (P0): palette latch.** `SetEntries`/`SetPalette` only update the copy and set `palette_dirty`; presentation happens on the next virtual vblank (or on the next `Flip`/`Unlock`/`Blt`, whichever comes first). It is what the hardware does: the palette (RAMDAC) changes between frames. It covers fades and avoids DDrawCompat's artificial limit.
+- **R-PAL-2 (P1): reserve 0/255.** Record it in `sintomas.md` as a candidate gap. Before implementing it, check in `sims1-mac` and `tarzan-mac` whether they create the palette with `DDPCAPS_ALLOW256`. If they do, it is not needed. If not, verify it in the `.exe` or with a capture before forcing anything.
+- **R-PAL-3 (P1): effective palette for surfaces without a palette.** A function `EffectivePalette(surface)` = the surface's own, or the visible primary's, or gray. `GetDC` will use it, and a future 8→32 Blt if needed.
+- Test: `test_ddraw_presenter` with 256 consecutive `SetEntries` and a `Stats().frames` counter ≤ 1 per vblank.
 
-## 3. `GetDC`/`ReleaseDC` y GDI sobre superficies
+## 3. `GetDC`/`ReleaseDC` and GDI on surfaces
 
-### Qué hacen los referentes
-- **cnc-ddraw** (`ddsurface.c: dds_GetDC`/`dds_ReleaseDC`): cada superficie es una **DIB section** con su propio `HDC`. En 8 bpp, `GetDC` copia la paleta a la tabla de colores del DIB (`SetDIBColorTable`) usando la paleta de la superficie o, si no tiene, la de la primaria. Guarda el estado del DC con `SaveDC` y lo restaura con `RestoreDC` en `ReleaseDC` (salvo `DDSCAPS_OWNDC`). `ReleaseDC` sobre la primaria marca la superficie como actualizada y despierta el render, salvo que haya habido un flip o blt hace menos de 100 ms (`FLIP_REDRAW_TIMEOUT`) en una primaria con cadena de flip.
-- **cnc-ddraw** (`dds_Blt`): cuando el formato no coincide (o hay 24 bpp, o stretch sobre la misma superficie) cae a GDI (`GdiTransparentBlt`/`StretchBlt` entre los DCs de las superficies).
-- **cnc-ddraw** (`dds_Unlock`): trucos para juegos que mezclan **ventanas GDI hijas** (diálogos de Battle.net de Warcraft II/Diablo, un caso de Star Trek Armada) con la primaria: copian la región de la ventana a la primaria con `GdiTransparentBlt` usando un índice de paleta como color transparente. Son parches de juego, no los queremos genéricos.
-- **DDrawCompat** (`DDraw/Surfaces/SurfaceImpl.cpp: GetDC/ReleaseDC`): usa el `GetDC` real, **salvo en 24 bpp**: ahí pasa por una superficie auxiliar de 32 bpp (`m_dcSurface`): al `GetDC` convierte 24→32 y entrega ese DC; al `ReleaseDC` convierte 32→24 y copia de vuelta. Además suelta el "DDThreadLock" de DirectDraw mientras el juego tiene el DC (para que GDI no se bloquee) y lo recupera en `ReleaseDC`. Antes de `GetDC` y `Lock`, `waitForFlip` espera a que termine un flip pendiente.
-- **DDrawCompat** (`Gdi/*`): emula **todo el GDI/USER32** de la ventana (barra de título, scrollbars, cursores, carets, fuentes) para que ventanas y menús convivan con una primaria a pantalla completa. Es muchísimo más de lo que necesitamos.
+### What the reference projects do
+- **cnc-ddraw** (`ddsurface.c: dds_GetDC`/`dds_ReleaseDC`): every surface is a **DIB section** with its own `HDC`. At 8 bpp, `GetDC` copies the palette into the DIB color table (`SetDIBColorTable`) using the surface's palette or, if it has none, the primary's. It saves the DC state with `SaveDC` and restores it with `RestoreDC` in `ReleaseDC` (except with `DDSCAPS_OWNDC`). `ReleaseDC` on the primary marks the surface as updated and wakes the renderer, unless there was a flip or blt less than 100 ms ago (`FLIP_REDRAW_TIMEOUT`) on a primary with a flip chain.
+- **cnc-ddraw** (`dds_Blt`): when the format does not match (or it is 24 bpp, or a stretch onto the same surface) it falls back to GDI (`GdiTransparentBlt`/`StretchBlt` between the surfaces' DCs).
+- **cnc-ddraw** (`dds_Unlock`): tricks for games that mix **child GDI windows** (Battle.net dialogs in Warcraft II/Diablo, one case in Star Trek Armada) with the primary: they copy the window's region to the primary with `GdiTransparentBlt`, using a palette index as the transparent color. These are game patches; we do not want them generic.
+- **DDrawCompat** (`DDraw/Surfaces/SurfaceImpl.cpp: GetDC/ReleaseDC`): uses the real `GetDC`, **except at 24 bpp**: there it goes through an auxiliary 32 bpp surface (`m_dcSurface`): on `GetDC` it converts 24→32 and hands out that DC; on `ReleaseDC` it converts 32→24 and copies back. It also releases DirectDraw's "DDThreadLock" while the game holds the DC (so GDI does not block) and takes it back in `ReleaseDC`. Before `GetDC` and `Lock`, `waitForFlip` waits for a pending flip to finish.
+- **DDrawCompat** (`Gdi/*`): emulates **all of GDI/USER32** for the window (title bar, scrollbars, cursors, carets, fonts) so that windows and menus coexist with a fullscreen primary. It is far more than we need.
 
-### Qué hace `macky-core` hoy
-- `x86_ddraw.cpp` slot 17 `GetDC` → `DDERR_UNSUPPORTED` y escribe `NULL`; slot 26 `ReleaseDC` → `DDERR_UNSUPPORTED`; `GetSurfaceFromDC` también "PENDING".
-- `x86_shims_win32_ui.cpp`: `GetDC` devuelve un handle constante, `CreateCompatibleDC` devuelve `0x6C30` siempre, `ReleaseDC` no hace nada. `CreateCompatibleBitmap`, `CreateDIBSection`, `StretchBlt` y `SelectObject` existen pero sin DC real detrás. No hay `TextOut`, `SetDIBColorTable`, `BitBlt` ni fuentes registrados.
+### What `macky-core` does today
+- `x86_ddraw.cpp` slot 17 `GetDC` → `DDERR_UNSUPPORTED` and writes `NULL`; slot 26 `ReleaseDC` → `DDERR_UNSUPPORTED`; `GetSurfaceFromDC` is also "PENDING".
+- `x86_shims_win32_ui.cpp`: `GetDC` returns a constant handle, `CreateCompatibleDC` always returns `0x6C30`, `ReleaseDC` does nothing. `CreateCompatibleBitmap`, `CreateDIBSection`, `StretchBlt` and `SelectObject` exist but with no real DC behind them. `TextOut`, `SetDIBColorTable`, `BitBlt` and fonts are not registered.
 
-### Brecha
-Todo texto o cursor que el juego pinte con GDI sobre una superficie (HUD de depuración, texto de menús en juegos que lo hacen con `TextOut`, mensajes de error) hoy falla o no pinta. En el original `GetDC` sobre una superficie de sistema/video funciona siempre.
+### Gap
+Any text or cursor the game paints with GDI on a surface (debug HUD, menu text in games that do it with `TextOut`, error messages) fails today or does not paint. In the original, `GetDC` on a system/video memory surface always works.
 
-### Recomendación (P1, subir a P0 si el escaneo de imports de los `.exe` muestra `TextOut*`/`GetDC`)
-- **R-GDI-1: DC virtual por superficie.** Una tabla `HDC → {superficie, estado de DC}` en `macky-core`. `GetDC` devuelve un `HDC` real de esa tabla (nunca `NULL`); `ReleaseDC` marca sucia la superficie y, si es la primaria visible, dispara `PresentIfPrimary` con la regla de coalescencia de la sección 4.1. Nunca uses `DDERR_UNSUPPORTED` como respuesta final: el original no lo devuelve.
-- **R-GDI-2: rasterizador.** Dos opciones; elegiría **la primera**:
-  1. **CoreGraphics/CoreText sobre un `CGBitmapContext`** de 32 bpp. Entrada: convertir la superficie (P8 con la paleta efectiva, RGB565/555, 24 bpp) a un buffer BGRA temporal; salida: convertir de vuelta (en P8 mapeando al color más cercano de la paleta, que es lo que hace GDI con un DIB de 8 bpp). Es exactamente el patrón de DDrawCompat para 24 bpp, generalizado.
-  2. Mini-GDI propio (fuentes de mapa de bits). Más control pero mucho más código. No.
-  Solo se implementa el subconjunto que los `.exe` importen (`TextOutA`, `ExtTextOutA`, `SetTextColor`, `SetBkMode`, `SelectObject`, `CreateFontA`, `FillRect`, `BitBlt`/`StretchBlt`, `GetTextExtentPoint32A`).
-- **R-GDI-3: cursores.** El cursor de ratón del juego es del sistema: `SetCursor`/`ShowCursor` deben terminar en `NSCursor` (hoy son stubs). Los cursores que el juego dibuja a mano en la superficie no necesitan nada. No copiar la emulación de `Gdi/Cursor.cpp`.
-- **R-GDI-4 (no hacer):** emulación de ventanas hijas GDI sobre la primaria (los trucos de `dds_Unlock` de cnc-ddraw). Solo si un juego concreto lo pide, y como parche de ese juego.
-- Prueba: `test_ddraw` con `GetDC`→`SetPixel`/relleno→`ReleaseDC` en P8 (la paleta se respeta) y 16 bpp; comparar el píxel resultante.
+### Recommendation (P1, raise to P0 if the `.exe` import scan shows `TextOut*`/`GetDC`)
+- **R-GDI-1: virtual DC per surface.** A table `HDC → {surface, DC state}` in `macky-core`. `GetDC` returns a real `HDC` from that table (never `NULL`); `ReleaseDC` marks the surface dirty and, if it is the visible primary, triggers `PresentIfPrimary` with the coalescing rule from section 4.1. Never use `DDERR_UNSUPPORTED` as the final answer: the original does not return it.
+- **R-GDI-2: rasterizer.** Two options; I would choose **the first**:
+  1. **CoreGraphics/CoreText on a 32 bpp `CGBitmapContext`.** In: convert the surface (P8 with the effective palette, RGB565/555, 24 bpp) to a temporary BGRA buffer; out: convert back (at P8 mapping to the nearest palette color, which is what GDI does with an 8 bpp DIB). It is exactly DDrawCompat's 24 bpp pattern, generalized.
+  2. Our own mini-GDI (bitmap fonts). More control but much more code. No.
+  Only the subset the `.exe`s import is implemented (`TextOutA`, `ExtTextOutA`, `SetTextColor`, `SetBkMode`, `SelectObject`, `CreateFontA`, `FillRect`, `BitBlt`/`StretchBlt`, `GetTextExtentPoint32A`).
+- **R-GDI-3: cursors.** The game's mouse cursor is a system cursor: `SetCursor`/`ShowCursor` must end up in `NSCursor` (today they are stubs). Cursors the game draws by hand on the surface need nothing. Do not copy the emulation in `Gdi/Cursor.cpp`.
+- **R-GDI-4 (do not do):** emulating child GDI windows on the primary (cnc-ddraw's `dds_Unlock` tricks). Only if a specific game asks for it, and as a patch for that game.
+- Test: `test_ddraw` with `GetDC`→`SetPixel`/fill→`ReleaseDC` at P8 (the palette is respected) and 16 bpp; compare the resulting pixel.
 
-## 4. Presentación, vsync, escalado y modo de pantalla
+## 4. Presentation, vsync, scaling and display mode
 
-### 4.1 Cuándo se presenta (la brecha más importante)
+### 4.1 When to present (the most important gap)
 
-**Qué hacen los referentes**
-- **cnc-ddraw**: `Blt`/`Unlock`/`ReleaseDC`/`Flip` sobre la primaria marcan `surface_updated` y despiertan un **hilo de render** que presenta en su propio ritmo. Si la primaria tiene cadena de flip (`DDSD_BACKBUFFERCOUNT`), `Blt`/`Unlock`/`ReleaseDC` **no** redibujan mientras haya habido un `Flip` en los últimos 100 ms (`FLIP_REDRAW_TIMEOUT`): así un menú que mezcla flips y blits directos no parpadea con medios cuadros.
-- **DDrawCompat** (`RealPrimarySurface.cpp: scheduleUpdate`, `scheduleUpdateWithPresentDelay`, `getMaxPresentDelay`): la presentación se **retrasa hasta N ms** (por defecto 10, hasta 50) tras un `Lock`/`GetDC`/`Blt` a la primaria, para que el juego termine de dibujar el cuadro antes de que se muestre. Modo `auto`: se activa solo cuando se detectan accesos de este tipo en los últimos 500 ms. `Flip` presenta de inmediato con `flip()` (`getFlipInterval` respeta `DDFLIP_NOVSYNC` e `INTERVAL2..4`).
-- Ambos: `WaitForVerticalBlank` descarga lo pendiente (DDrawCompat: `setUpdateReady` + `flush`) antes de esperar.
+**What the reference projects do**
+- **cnc-ddraw**: `Blt`/`Unlock`/`ReleaseDC`/`Flip` on the primary set `surface_updated` and wake a **render thread** that presents at its own pace. If the primary has a flip chain (`DDSD_BACKBUFFERCOUNT`), `Blt`/`Unlock`/`ReleaseDC` do **not** redraw as long as there was a `Flip` in the last 100 ms (`FLIP_REDRAW_TIMEOUT`): that way a menu that mixes flips and direct blits does not flicker with half frames.
+- **DDrawCompat** (`RealPrimarySurface.cpp: scheduleUpdate`, `scheduleUpdateWithPresentDelay`, `getMaxPresentDelay`): presentation is **delayed by up to N ms** (10 by default, up to 50) after a `Lock`/`GetDC`/`Blt` on the primary, so the game finishes drawing the frame before it is shown. `auto` mode: it only kicks in when accesses of this kind were detected in the last 500 ms. `Flip` presents immediately with `flip()` (`getFlipInterval` respects `DDFLIP_NOVSYNC` and `INTERVAL2..4`).
+- Both: `WaitForVerticalBlank` flushes what is pending (DDrawCompat: `setUpdateReady` + `flush`) before waiting.
 
-**Qué hace `macky-core`**: `PresentIfPrimary` se llama en `Blt`, `BltFast`, `Unlock`, `SetPalette` y `Flip`, y cada llamada con presenter acaba en `PresentToLayer` (un `nextDrawable` + un command buffer). No hay coalescencia, ni distinción primaria-con-cadena-vs-simple, ni regla de los 100 ms.
+**What `macky-core` does**: `PresentIfPrimary` is called in `Blt`, `BltFast`, `Unlock`, `SetPalette` and `Flip`, and every call with a presenter ends in `PresentToLayer` (one `nextDrawable` + one command buffer). There is no coalescing, no distinction between a primary with a chain and a simple one, and no 100 ms rule.
 
-**Brecha**: un juego que dibuja sprites directo a la primaria con 200 `Blt` presenta 200 cuadros incompletos y cada `nextDrawable` bloquea al refresco del Mac.
+**Gap**: a game that draws sprites straight to the primary with 200 `Blt`s presents 200 incomplete frames, and every `nextDrawable` blocks at the Mac's refresh rate.
 
-**Recomendación R-PRES-1 (P0)**: presentación **en el vblank virtual**. `PresentIfPrimary` solo marca `present_dirty`. Un único punto presenta: en `Flip` (inmediato, como hoy), en `WaitForVerticalBlank`/`GetVerticalBlankStatus`, y, para el modo "dibujo directo a primaria", al cruzar el siguiente vblank del reloj virtual (`kFrameMicros`). Regla de cnc-ddraw para primarias con cadena: Blt/Unlock/ReleaseDC no marcan sucio si hubo Flip en los últimos 100 ms. Medir: `Stats().frames` por segundo ≤ 60 y cero cuadros intermedios.
+**Recommendation R-PRES-1 (P0)**: presentation **on the virtual vblank**. `PresentIfPrimary` only sets `present_dirty`. A single point presents: on `Flip` (immediately, as today), on `WaitForVerticalBlank`/`GetVerticalBlankStatus`, and, for the "draw directly to primary" mode, when crossing the next vblank of the virtual clock (`kFrameMicros`). cnc-ddraw's rule for primaries with a chain: Blt/Unlock/ReleaseDC do not mark dirty if there was a Flip in the last 100 ms. Measure: `Stats().frames` per second ≤ 60 and zero intermediate frames.
 
-### 4.2 Vsync, `Flip` y `WaitForVerticalBlank`
+### 4.2 Vsync, `Flip` and `WaitForVerticalBlank`
 
-**Referentes**
-- cnc-ddraw (`dd.c: dd_WaitForVerticalBlank`) **no espera el vblank real**: es un limitador de cuadros (temporizador de `tick_length`), configurable. `dd_GetVerticalBlankStatus` finge un vblank cada ≥16 ms con `GetTickCount`. `dds_Flip` intercambia los punteros de superficie de la cadena (y opcionalmente limpia el buffer: `flipclear`) y espera el vblank solo con `DDFLIP_WAIT` y el limitador adecuado. El render usa `D3DPRESENT_INTERVAL_ONE`/`IMMEDIATE` según `vsync`.
-- DDrawCompat: `flip()` con `getFlipInterval`: `DDFLIP_NOVSYNC`→0; `DDFLIP_INTERVAL2..4`→ esperar N−1 presentaciones extra antes del flip; si no, 1. Tiene limitador de FPS propio (`FLIPSTART`/`FLIPEND`) que mide desde Blt a pantalla completa o Flip. `Flip` falla con `DDERR_NOEXCLUSIVEMODE` si no hay pantalla completa. Si la primaria está en memoria de sistema, el flip se emula con `Blt` del back buffer a la primaria y `NOVSYNC`.
+**Reference projects**
+- cnc-ddraw (`dd.c: dd_WaitForVerticalBlank`) **does not wait for the real vblank**: it is a frame limiter (a `tick_length` timer), configurable. `dd_GetVerticalBlankStatus` fakes a vblank every ≥16 ms with `GetTickCount`. `dds_Flip` swaps the surface pointers in the chain (and optionally clears the buffer: `flipclear`) and waits for the vblank only with `DDFLIP_WAIT` and the right limiter. The renderer uses `D3DPRESENT_INTERVAL_ONE`/`IMMEDIATE` depending on `vsync`.
+- DDrawCompat: `flip()` with `getFlipInterval`: `DDFLIP_NOVSYNC`→0; `DDFLIP_INTERVAL2..4`→ wait N−1 extra presentations before the flip; otherwise 1. It has its own FPS limiter (`FLIPSTART`/`FLIPEND`) that measures from a fullscreen Blt or a Flip. `Flip` fails with `DDERR_NOEXCLUSIVEMODE` if not fullscreen. If the primary is in system memory, the flip is emulated with a `Blt` from the back buffer to the primary and `NOVSYNC`.
 
-**`macky-core`**: ya modela un **reloj virtual de 60 Hz con 525 líneas** (`kFrameMicros = 16667`, `kVisibleLines = 480`): `WaitVblank` duerme hasta el inicio/fin del vblank, `GetScanLine` y `GetVerticalBlankStatus` usan las mismas líneas, `Flip` espera el vblank salvo `DDFLIP_NOVSYNC`. Es **mejor** que el `GetTickCount` de cnc-ddraw (determinista, sin depender del Mac). `GetFlipStatus` siempre `DD_OK`; `Flip` falla con `DDERR_SURFACEBUSY` si hay locks.
+**`macky-core`**: already models a **60 Hz virtual clock with 525 lines** (`kFrameMicros = 16667`, `kVisibleLines = 480`): `WaitVblank` sleeps until the start/end of the vblank, `GetScanLine` and `GetVerticalBlankStatus` use the same lines, `Flip` waits for the vblank unless `DDFLIP_NOVSYNC`. It is **better** than cnc-ddraw's `GetTickCount` (deterministic, independent of the Mac). `GetFlipStatus` is always `DD_OK`; `Flip` fails with `DDERR_SURFACEBUSY` if there are locks.
 
-**Brecha**
-- `DDFLIP_INTERVAL2..4` ignorados.
-- `Flip` bloquea tras presentar; el original devuelve enseguida con `DDFLIP_WAIT` ausente. Con reloj virtual el costo es solo temporal, aceptable. Documentarlo como desviación.
-- El reloj virtual y el refresco real del Mac (60/120 Hz ProMotion) son independientes: `nextDrawable` puede bloquear a 120 Hz y desfasar. Conviene que `CAMetalLayer.displaySyncEnabled`/`maximumDrawableCount` estén fijados y documentados (hoy no se tocan en `ddraw_presenter.mm`).
+**Gap**
+- `DDFLIP_INTERVAL2..4` ignored.
+- `Flip` blocks after presenting; the original returns right away when `DDFLIP_WAIT` is absent. With a virtual clock the cost is only in time, acceptable. Document it as a deviation.
+- The virtual clock and the Mac's real refresh rate (60/120 Hz ProMotion) are independent: `nextDrawable` may block at 120 Hz and drift. `CAMetalLayer.displaySyncEnabled`/`maximumDrawableCount` should be set and documented (today they are not touched in `ddraw_presenter.mm`).
 
-**Recomendación**
-- **R-VSYNC-1 (P2):** honrar `DDFLIP_INTERVAL2..4` (cuenta de vblanks en `WaitVblank`, N−1 vueltas adicionales). Cuesta 5 líneas.
-- **R-VSYNC-2 (P1):** presentar por una cola de un solo cuadro pendiente (latest-wins) hacia el layer; el reloj virtual manda sobre el juego y el layer sigue al Mac. Es parte de R-PRES-1.
-- **R-VSYNC-3 (P2):** si un juego no usa vsync ni `Flip` (bucle `Lock`/`Unlock` sin esperar), añadir limitador a 60 presentaciones/s, no a la lógica del juego. cnc-ddraw lo hace en `Unlock`/`Blt` (`util_limit_game_ticks`). Solo activarlo si Fase 0 muestra este patrón.
+**Recommendation**
+- **R-VSYNC-1 (P2):** honor `DDFLIP_INTERVAL2..4` (vblank count in `WaitVblank`, N−1 extra rounds). It costs 5 lines.
+- **R-VSYNC-2 (P1):** present through a queue of a single pending frame (latest-wins) toward the layer; the virtual clock drives the game and the layer follows the Mac. It is part of R-PRES-1.
+- **R-VSYNC-3 (P2):** if a game uses neither vsync nor `Flip` (a `Lock`/`Unlock` loop with no wait), add a limiter at 60 presentations/s, not on the game logic. cnc-ddraw does it in `Unlock`/`Blt` (`util_limit_game_ticks`). Only enable it if Phase 0 shows this pattern.
 
-### 4.3 Escalado, ventana y `SetDisplayMode`
+### 4.3 Scaling, window and `SetDisplayMode`
 
-**Referentes**
-- cnc-ddraw (`dd.c: dd_SetDisplayMode`): la resolución del juego (`g_ddraw.width/height/bpp`) es **virtual**; el render usa otro tamaño (`render.width/height`). En pantalla completa real intenta `ChangeDisplaySettings(CDS_TEST)` con la resolución pedida, luego sin escalado, luego 2×, luego una con la misma proporción; es decir, su cambio de resolución es lo que **no** queremos en el Mac. Con `windowed`/`fullscreen` hace "ventana sin bordes" que escala sin cambiar la resolución del escritorio. Soporta Alt+Enter, centrar ventana y ajustar el ratón (`adjmouse`) al espacio del juego.
-- DDrawCompat: modo ventana/sin bordes/pantalla completa (`FullscreenMode`), resolución de pantalla virtual y filtros de escalado (`DisplayFilter`, `ResolutionScale`).
+**Reference projects**
+- cnc-ddraw (`dd.c: dd_SetDisplayMode`): the game's resolution (`g_ddraw.width/height/bpp`) is **virtual**; the renderer uses another size (`render.width/height`). In real fullscreen it tries `ChangeDisplaySettings(CDS_TEST)` with the requested resolution, then without scaling, then 2×, then one with the same aspect ratio; that is, its resolution change is exactly what we do **not** want on the Mac. With `windowed`/`fullscreen` it does a "borderless window" that scales without changing the desktop resolution. It supports Alt+Enter, centering the window and adjusting the mouse (`adjmouse`) to the game's space.
+- DDrawCompat: windowed/borderless/fullscreen mode (`FullscreenMode`), virtual screen resolution and scaling filters (`DisplayFilter`, `ResolutionScale`).
 
-**`macky-core`**: el modo es **virtual**: `SetDisplayMode` acepta cualquier tamaño y 8/16/24/32 bpp (`x86_ddraw.cpp: set_mode`), la primaria tiene el tamaño del modo, y el presenter escala a la capa con `ScalingMode::{Nearest,Integer,Bilinear}`. `EnumDisplayModes` lista 640×480, 800×600 y 1024×768 en 8/16/32 más el escritorio del Mac. Coincide con lo que hacen los referentes sin su parte de cambio real de resolución. `SetCooperativeLevel` valida `EXCLUSIVE`↔`FULLSCREEN` y guarda `hwnd`/flags.
+**`macky-core`**: the mode is **virtual**: `SetDisplayMode` accepts any size and 8/16/24/32 bpp (`x86_ddraw.cpp: set_mode`), the primary has the mode's size, and the presenter scales to the layer with `ScalingMode::{Nearest,Integer,Bilinear}`. `EnumDisplayModes` lists 640×480, 800×600 and 1024×768 at 8/16/32 plus the Mac's desktop. It matches what the reference projects do, without their real resolution change. `SetCooperativeLevel` validates `EXCLUSIVE`↔`FULLSCREEN` and stores `hwnd`/flags.
 
-**Brecha**
-- El ratón: `GetCursorPos`/`ClipCursor` deben responder en el espacio del modo virtual (cnc-ddraw: `adjmouse`). Hoy `GetCursorPos` es un shim propio de `user32`; hay que comprobar que ya convierte ventana→modo virtual.
-- Alt+Tab / Cmd+Tab: en el original, perder el foco en modo exclusivo **pierde las superficies** (`DDERR_SURFACELOST`) y el juego llama `Restore`. `macky-core` nunca pierde superficies (`IsLost`→`DD_OK`). Es más simple y más seguro; solo hay que asegurar que el juego reciba `WM_ACTIVATEAPP`, lo que va en `user32`.
-- Primaria en modo "ventana" (`DDSCL_NORMAL`): en el original es todo el escritorio. Aquí `CurrentMode()` devuelve el escritorio del Mac a 32 bpp antes de `SetDisplayMode`. Para los dos juegos (pantalla completa con `SetDisplayMode`) no importa.
+**Gap**
+- The mouse: `GetCursorPos`/`ClipCursor` must answer in the virtual mode's space (cnc-ddraw: `adjmouse`). Today `GetCursorPos` is a `user32` shim of our own; we need to check that it already converts window → virtual mode.
+- Alt+Tab / Cmd+Tab: in the original, losing focus in exclusive mode **loses the surfaces** (`DDERR_SURFACELOST`) and the game calls `Restore`. `macky-core` never loses surfaces (`IsLost`→`DD_OK`). It is simpler and safer; we only need to make sure the game receives `WM_ACTIVATEAPP`, which belongs in `user32`.
+- Primary in "windowed" mode (`DDSCL_NORMAL`): in the original it is the whole desktop. Here `CurrentMode()` returns the Mac's desktop at 32 bpp before `SetDisplayMode`. For the two games (fullscreen with `SetDisplayMode`) it does not matter.
 
-**Recomendación**
-- **R-MODE-1 (P1):** documentar en `AGENTS.md` de cada juego las desviaciones (modo virtual, `Flip` bloqueante, superficies nunca perdidas).
-- **R-MODE-2 (P1):** `Integer` como escalado por defecto cuando el factor entero entra en la ventana (640×480 → ×2 en Retina) y `Bilinear` solo como opción del usuario; es la elección de cnc-ddraw y DDrawCompat de mantener los píxeles nítidos para juegos de 8 bits.
-- **R-MODE-3 (P1):** verificar la conversión de coordenadas del ratón (ventana, escala, barras negras) con una prueba que dibuje un cursor propio.
+**Recommendation**
+- **R-MODE-1 (P1):** document the deviations in each game's `AGENTS.md` (virtual mode, blocking `Flip`, surfaces never lost).
+- **R-MODE-2 (P1):** `Integer` as the default scaling when the integer factor fits in the window (640×480 → ×2 on Retina) and `Bilinear` only as a user option; it is cnc-ddraw's and DDrawCompat's choice to keep pixels crisp for 8-bit games.
+- **R-MODE-3 (P1):** verify the mouse coordinate conversion (window, scale, black bars) with a test that draws its own cursor.
 
-### 4.4 Muestreo del stretch (evidencia contradictoria)
+### 4.4 Stretch sampling (contradictory evidence)
 
-- cnc-ddraw (`blt.c: blt_stretch`): `src = floor(i * src_w / dst_w)` (esquina). **Igual que `macky-core`** (`ddraw_blit.cpp: MapAxis`).
-- DDrawCompat (`DDraw/Blitter.cpp: blt`): punto fijo 16.16 con `offset = delta/2`, o sea **centro del píxel** `floor((i + 0.5) * src_w / dst_w)`.
-- Para ×2 entero **da lo mismo**; difiere en reducciones (×0,5 toma columnas pares vs impares) y en factores no enteros. El comentario `PENDING` de `ddraw_blit.cpp` ya lo anticipa.
-- **Recomendación R-BLIT-1 (P2): no cambiar.** Dejar `floor` y el `PENDING`. Si `sims1-mac` o `tarzan-mac` no hacen stretch fuera de ×1 o ×2, el tema no existe. Resolver con una captura del original si aparece.
+- cnc-ddraw (`blt.c: blt_stretch`): `src = floor(i * src_w / dst_w)` (corner). **Same as `macky-core`** (`ddraw_blit.cpp: MapAxis`).
+- DDrawCompat (`DDraw/Blitter.cpp: blt`): 16.16 fixed point with `offset = delta/2`, i.e. **pixel center** `floor((i + 0.5) * src_w / dst_w)`.
+- For an integer ×2 **it makes no difference**; it differs in reductions (×0.5 takes even vs odd columns) and in non-integer factors. The `PENDING` comment in `ddraw_blit.cpp` already anticipates it.
+- **Recommendation R-BLIT-1 (P2): do not change.** Keep `floor` and the `PENDING`. If `sims1-mac` or `tarzan-mac` do not stretch outside ×1 or ×2, the issue does not exist. Resolve it with a capture of the original if it shows up.
 
-## 5. Blt/BltFast: color key, ROPs, espejos, clipping, memoria y pitch
+## 5. Blt/BltFast: color key, ROPs, mirroring, clipping, memory and pitch
 
-### Qué hacen los referentes
-| Tema | cnc-ddraw | DDrawCompat | `macky-core` hoy |
+### What the reference projects do
+| Topic | cnc-ddraw | DDrawCompat | `macky-core` today |
 |---|---|---|---|
-| Color key 32 bpp | compara `& 0x00FFFFFF` (`blt.c: blt_colorkey`) | máscara `0x00FFFFFF` (`Blitter.cpp: blt`) | compara los 32 bits (`PixelMask`) |
-| Color key como rango | sí (`low..high`), y si `high < low`, `high = low` (`dds_Blt`) | un único valor (`srcCk`, `dstCk`) | rango; en `KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` no normaliza `high` |
-| 24 bpp | no implementado en Blt/ColorFill (cae a GDI) | `UInt24` en `colorFill` | rechaza 24 bpp (`ValidView`) |
-| ROPs | no los trata (asume SRCCOPY) | los delega al `ddraw` real | `BLACKNESS`, `WHITENESS` y `SRCCOPY`; el resto `DDERR_UNSUPPORTED` |
-| Espejos | `DDBLTFX_MIRROR*` en `blt_colorkey_mirror_stretch` | signo negativo en `srcWidth/srcHeight` | sí, ambos ejes |
-| Clipper con lista | recorre `GetClipList` y hace un Blt por rectángulo; escala el rectángulo de origen por rectángulo (`dds_Blt`) | pasa al `ddraw` real | región por rectángulo en `BlitSurface` (`DestRegions`) |
-| Clipper con `HWND` | lo ignora (no recorta) | convierte la región de la ventana | sin lista → no recorta |
-| Rectángulo fuera de la superficie sin clipper | **recorta en silencio** (clamp) | lo decide el `ddraw` real | `DDERR_INVALIDRECT` (igual que el original, según el SDK) |
-| Solape (scroll) | `blt_overlap` | `doOverlappingBlt` | copia previa del origen, sin importar el orden |
-| Pitch | alineado a 8 bytes (`(w*bpp+63)&~63`) | el del driver | alineado a 4 bytes (`PitchFor`, `PENDING`) |
-| Superficie de usuario (`DDSD_LPSURFACE`) | sí (`custom_buf`) | sí | sí (`SetSurfaceDesc`) |
-| `Lock` | ignora flags, lock opcional por superficie; `GetSurfaceDesc` + puntero al rectángulo | espera un flip pendiente (`waitForFlip`) y delega | cuenta de locks, rectángulo validado, `Flip` falla con `SURFACEBUSY` |
+| 32 bpp color key | compares `& 0x00FFFFFF` (`blt.c: blt_colorkey`) | mask `0x00FFFFFF` (`Blitter.cpp: blt`) | compares all 32 bits (`PixelMask`) |
+| Color key as a range | yes (`low..high`), and if `high < low`, `high = low` (`dds_Blt`) | a single value (`srcCk`, `dstCk`) | range; in `KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` it does not normalize `high` |
+| 24 bpp | not implemented in Blt/ColorFill (falls back to GDI) | `UInt24` in `colorFill` | rejects 24 bpp (`ValidView`) |
+| ROPs | not handled (assumes SRCCOPY) | delegated to the real `ddraw` | `BLACKNESS`, `WHITENESS` and `SRCCOPY`; the rest `DDERR_UNSUPPORTED` |
+| Mirroring | `DDBLTFX_MIRROR*` in `blt_colorkey_mirror_stretch` | negative sign in `srcWidth/srcHeight` | yes, both axes |
+| Clipper with a list | walks `GetClipList` and does one Blt per rectangle; scales the source rectangle per rectangle (`dds_Blt`) | passes to the real `ddraw` | region per rectangle in `BlitSurface` (`DestRegions`) |
+| Clipper with an `HWND` | ignores it (no clipping) | converts the window's region | no list → no clipping |
+| Rectangle outside the surface without a clipper | **clips silently** (clamp) | decided by the real `ddraw` | `DDERR_INVALIDRECT` (same as the original, according to the SDK) |
+| Overlap (scroll) | `blt_overlap` | `doOverlappingBlt` | prior copy of the source, regardless of order |
+| Pitch | aligned to 8 bytes (`(w*bpp+63)&~63`) | the driver's | aligned to 4 bytes (`PitchFor`, `PENDING`) |
+| User surface (`DDSD_LPSURFACE`) | yes (`custom_buf`) | yes | yes (`SetSurfaceDesc`) |
+| `Lock` | ignores flags, optional lock per surface; `GetSurfaceDesc` + pointer to the rectangle | waits for a pending flip (`waitForFlip`) and delegates | lock count, validated rectangle, `Flip` fails with `SURFACEBUSY` |
 
-### Brechas
-1. **Color key 32 bpp con alfa** (ambos referentes enmascaran el alfa). Si un sprite 32 bpp trae alfa distinto de 0 en el color clave, hoy no se salta. Es seguro y barato arreglarlo, y es evidencia de los dos referentes.
-2. **`high` sin normalizar** en los overrides del `DDBLTFX`.
-3. **Caps incompletos**: `WriteCaps` anuncia `BLT`, `BLTSTRETCH`, `PALETTE`, `COLORKEY`, `BLTCOLORFILL` y solo `SRCBLT|DESTBLT` en colorkey. Faltan `DDCAPS_CANCLIP`, `CANCLIPSTRETCHED`, `CANBLTSYSMEM`, `DDCKEYCAPS_SRCBLTCLRSPACE` y `DDPCAPS_PRIMARYSURFACE`, que cnc-ddraw (`dd.c: dd_GetCaps`) sí anuncia (`dwPalCaps` y `dwCaps2 = NOPAGELOCKREQUIRED|WIDESURFACES` también). Un juego que consulta caps antes de usar un clipper o un stretch con clip puede tomar otra ruta.
-4. **Lock/`Flip` sin `DDERR_WASSTILLDRAWING`**: no hace falta; el flip es síncrono.
-5. **ROPs distintos de SRCCOPY**: ninguno de los referentes los implementa en su blitter. Dejar `DDERR_UNSUPPORTED` hasta que un `.exe` los use (regla: no inventar).
-6. **Blt entre formatos distintos**: `macky-core` falla con `DDERR_INVALIDPARAMS`; cnc-ddraw cae a GDI (conversión). Verificar con el original qué código devuelve cuando la conversión no existe antes de tocar.
+### Gaps
+1. **32 bpp color key with alpha** (both reference projects mask out the alpha). If a 32 bpp sprite carries non-zero alpha in the key color, today it is not skipped. It is safe and cheap to fix, and the evidence comes from both reference projects.
+2. **`high` not normalized** in the `DDBLTFX` overrides.
+3. **Incomplete caps**: `WriteCaps` advertises `BLT`, `BLTSTRETCH`, `PALETTE`, `COLORKEY`, `BLTCOLORFILL` and only `SRCBLT|DESTBLT` for color keys. Missing are `DDCAPS_CANCLIP`, `CANCLIPSTRETCHED`, `CANBLTSYSMEM`, `DDCKEYCAPS_SRCBLTCLRSPACE` and `DDPCAPS_PRIMARYSURFACE`, which cnc-ddraw (`dd.c: dd_GetCaps`) does advertise (`dwPalCaps` and `dwCaps2 = NOPAGELOCKREQUIRED|WIDESURFACES` too). A game that queries caps before using a clipper or a clipped stretch may take another path.
+4. **Lock/`Flip` without `DDERR_WASSTILLDRAWING`**: not needed; the flip is synchronous.
+5. **ROPs other than SRCCOPY**: neither reference project implements them in its blitter. Keep `DDERR_UNSUPPORTED` until an `.exe` uses them (rule: do not invent).
+6. **Blt between different formats**: `macky-core` fails with `DDERR_INVALIDPARAMS`; cnc-ddraw falls back to GDI (conversion). Verify with the original which code it returns when the conversion does not exist before touching it.
 
-### Recomendación
-- **R-BLT-1 (P0):** máscara `0x00FFFFFF` en comparaciones de color key a 32 bpp (origen y destino) en `ddraw_blit.cpp`, y lo mismo en el color key del presenter (`src/render_core/shaders/ddraw_present.metal: ddraw_keyed`, que hoy compara el valor crudo completo).
-- **R-BLT-2 (P0):** normalizar `high = max(high, low)` en `KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` de `Blt` y en `GetColorKey`/`SetColorKey` de superficie. Test: `DDCOLORKEY{low=5, high=0}`.
-- **R-BLT-3 (P1):** completar `WriteCaps` con los caps de arriba, solo los que realmente soporte el código (clipper, stretch con clip, blit desde memoria de sistema sí; nada de overlays).
-- **R-BLT-4 (P2):** 24 bpp en `BlitSurface`/`ColorFill` si algún juego lo pide (DDrawCompat lo cubre con un tipo de 3 bytes). `SetDisplayMode` y el presenter aceptan 24 bpp (`ValidBpp`), pero `ValidView` en `BlitSurface` lo rechaza: incoherencia menor.
-- **R-BLT-5 (P2):** mantener el rechazo de rectángulos fuera de la superficie sin clipper (comportamiento del SDK) pero **registrar el primer fallo** (`stderr`) como ya se hace con el rechazo del presenter; los referentes recortan en silencio, así que si un juego "funciona con cnc-ddraw y falla aquí" por esto, el log lo muestra.
+### Recommendation
+- **R-BLT-1 (P0):** mask `0x00FFFFFF` in 32 bpp color key comparisons (source and destination) in `ddraw_blit.cpp`, and the same in the presenter's color key (`src/render_core/shaders/ddraw_present.metal: ddraw_keyed`, which today compares the full raw value).
+- **R-BLT-2 (P0):** normalize `high = max(high, low)` in `Blt`'s `KEYSRCOVERRIDE`/`KEYDESTOVERRIDE` and in the surface's `GetColorKey`/`SetColorKey`. Test: `DDCOLORKEY{low=5, high=0}`.
+- **R-BLT-3 (P1):** complete `WriteCaps` with the caps above, only those the code actually supports (clipper, clipped stretch, blit from system memory yes; no overlays).
+- **R-BLT-4 (P2):** 24 bpp in `BlitSurface`/`ColorFill` if some game asks for it (DDrawCompat covers it with a 3-byte type). `SetDisplayMode` and the presenter accept 24 bpp (`ValidBpp`), but `ValidView` in `BlitSurface` rejects it: a minor inconsistency.
+- **R-BLT-5 (P2):** keep rejecting rectangles outside the surface without a clipper (SDK behavior) but **log the first failure** (`stderr`), as is already done with the presenter's rejection; the reference projects clip silently, so if a game "works with cnc-ddraw and fails here" because of this, the log shows it.
 
-## 6. Quirks conocidos de la época
+## 6. Known quirks of the era
 
-Lista de lo que los referentes arreglan con parches de juego o con opciones. Se anota **cuál toca a nuestros dos juegos**: hasta Fase 0 sin confirmar, ninguno se activa.
+A list of what the reference projects fix with game patches or options. It notes **which ones concern our two games**: until Phase 0 confirms, none is enabled.
 
-| Quirk | Fuente | Aplica a macky | Decisión |
+| Quirk | Source | Applies to macky | Decision |
 |---|---|---|---|
-| El juego pide superficies de sistema y luego exige `DDSCAPS_VIDEOMEMORY` en `GetCaps`/`GetSurfaceDesc` | cnc-ddraw `tshack` (`ddsurface.c: dd_CreateSurface`) | `macky-core` ya añade `VIDEOMEMORY|LOCALVIDMEM` salvo `SYSTEMMEMORY` explícito (`x86_ddraw.cpp: CreateSurface`) | Nada |
-| El juego rellena con color la primaria pero dibuja en el back buffer | cnc-ddraw (parche de KKND Xtreme en `dds_Blt`) | Solo si Fase 0 muestra `COLORFILL` a la primaria con cadena | No |
-| El juego pide un modo que el driver no lista, o con ancho no múltiplo de 8 | cnc-ddraw `stronghold_hack`, `dd_EnumDisplayModes` | `EnumDisplayModes` ya lista lo clásico; `SetDisplayMode` acepta todo | Nada |
-| `SetCooperativeLevel` devuelve `DDERR_NOEXCLUSIVEMODE` por juego | cnc-ddraw `tlc_hack` | No | No |
-| Ventanas GDI sobre la primaria (diálogos de Battle.net, Armada) | cnc-ddraw `dds_Unlock` | No | No (sección 3, R-GDI-4) |
-| Alt+Tab pierde la superficie y el juego no la restaura | DDrawCompat `AltTabFix`, `RestoreAllSurfaces`; cnc-ddraw `noactivateapp` | `macky-core` nunca pierde superficies | Nada |
-| Juegos que llaman a `SetEntries` miles de veces por segundo | DDrawCompat `waitForNextUpdate` | Sí, ver R-PAL-1 | Hacer |
-| Juegos sin vsync que consumen el 100 % de CPU | cnc-ddraw limitador (`util_limit_game_ticks`) | Posible | R-VSYNC-3 |
-| Superficies sin alinear / pitch distinto al esperado | DDrawCompat `unalignedsurfaces`; cnc-ddraw pitch a 8 bytes | `PENDING` en `PitchFor` (4 bytes) | Mirar el pitch real del driver original en una captura antes de cambiar; los juegos leen `lPitch` |
-| `GetDC` en 24 bpp no soportado por el backend | DDrawCompat `m_dcSurface` | Sí si hay 24 bpp | Entra en R-GDI-2 |
-| `DDSCAPS_OWNDC`: DC persistente entre `GetDC`/`ReleaseDC` | ambos referentes (`SaveDC`/`RestoreDC` según el flag) | Con R-GDI-1 | Respetar: no guardar/restaurar estado de DC si la superficie tiene `OWNDC` |
+| The game asks for system memory surfaces and then requires `DDSCAPS_VIDEOMEMORY` in `GetCaps`/`GetSurfaceDesc` | cnc-ddraw `tshack` (`ddsurface.c: dd_CreateSurface`) | `macky-core` already adds `VIDEOMEMORY|LOCALVIDMEM` unless `SYSTEMMEMORY` is explicit (`x86_ddraw.cpp: CreateSurface`) | Nothing |
+| The game color-fills the primary but draws into the back buffer | cnc-ddraw (KKND Xtreme patch in `dds_Blt`) | Only if Phase 0 shows a `COLORFILL` to a primary with a chain | No |
+| The game asks for a mode the driver does not list, or with a width not a multiple of 8 | cnc-ddraw `stronghold_hack`, `dd_EnumDisplayModes` | `EnumDisplayModes` already lists the classic modes; `SetDisplayMode` accepts everything | Nothing |
+| `SetCooperativeLevel` returns `DDERR_NOEXCLUSIVEMODE` per game | cnc-ddraw `tlc_hack` | No | No |
+| GDI windows on top of the primary (Battle.net dialogs, Armada) | cnc-ddraw `dds_Unlock` | No | No (section 3, R-GDI-4) |
+| Alt+Tab loses the surface and the game does not restore it | DDrawCompat `AltTabFix`, `RestoreAllSurfaces`; cnc-ddraw `noactivateapp` | `macky-core` never loses surfaces | Nothing |
+| Games that call `SetEntries` thousands of times per second | DDrawCompat `waitForNextUpdate` | Yes, see R-PAL-1 | Do it |
+| Games without vsync that use 100 % of the CPU | cnc-ddraw limiter (`util_limit_game_ticks`) | Possible | R-VSYNC-3 |
+| Unaligned surfaces / pitch different from expected | DDrawCompat `unalignedsurfaces`; cnc-ddraw pitch at 8 bytes | `PENDING` in `PitchFor` (4 bytes) | Look at the original driver's real pitch in a capture before changing; games read `lPitch` |
+| `GetDC` at 24 bpp not supported by the backend | DDrawCompat `m_dcSurface` | Yes if there is 24 bpp | Part of R-GDI-2 |
+| `DDSCAPS_OWNDC`: DC persistent across `GetDC`/`ReleaseDC` | both reference projects (`SaveDC`/`RestoreDC` depending on the flag) | With R-GDI-1 | Respect it: do not save/restore DC state if the surface has `OWNDC` |
 
-## 7. Qué dejar fuera
+## 7. What to leave out
 
-- **Emulación completa de USER32/GDI de ventanas** (DDrawCompat `Gdi/*`): no es DirectDraw.
-- **Renderizadores OpenGL/D3D9/GDI de cnc-ddraw y shaders libretro**: ya tenemos Metal con paleta en shader y escalado.
-- **Cambio real de resolución del escritorio** (`ChangeDisplaySettings`): nunca en el Mac.
-- **Overlays, `GetGammaRamp` y `IDirectDrawGammaControl`**: no aparecen en los juegos objetivo; `macky-core` devuelve `DDERR_NOTAOVERLAYSURFACE`. Revisar si Fase 0 los encuentra.
-- **Parches por juego** (Warcraft II, KKND, MGS, Stronghold, Carmageddon…): no se importan. Un juego nuestro con un problema parecido se estudia con su propio `.exe`.
+- **Full emulation of USER32/GDI windows** (DDrawCompat `Gdi/*`): it is not DirectDraw.
+- **cnc-ddraw's OpenGL/D3D9/GDI renderers and libretro shaders**: we already have Metal with the palette in a shader and scaling.
+- **Real change of the desktop resolution** (`ChangeDisplaySettings`): never on the Mac.
+- **Overlays, `GetGammaRamp` and `IDirectDrawGammaControl`**: they do not appear in the target games; `macky-core` returns `DDERR_NOTAOVERLAYSURFACE`. Revisit if Phase 0 finds them.
+- **Per-game patches** (Warcraft II, KKND, MGS, Stronghold, Carmageddon…): not imported. One of our games with a similar problem is studied with its own `.exe`.
 
-## 8. Plan de trabajo sugerido
+## 8. Suggested work plan
 
-| Prioridad | Ítem | Archivo(s) | Prueba |
+| Priority | Item | File(s) | Test |
 |---|---|---|---|
-| P0 | R-PAL-1 latch de paleta y R-PRES-1 presentación en vblank virtual | `x86_ddraw.cpp` (`PresentIfPrimary`, `PresentPaletteOwners`, `WaitVblank`) | `test_ddraw_presenter`: 256 `SetEntries` ⇒ ≤ 1 cuadro; 200 `Blt` a primaria ⇒ ≤ 1 cuadro por vblank |
-| P0 | R-BLT-1 y R-BLT-2 color key | `ddraw_blit.cpp`, `x86_ddraw.cpp: Blt`, `shaders/ddraw_present.metal` | `test_ddraw_blit`: 32 bpp con alfa distinto; `DDCOLORKEY{5,0}` |
-| P1 | R-GDI-1/2 `GetDC`/`ReleaseDC` con DC virtual | `x86_ddraw.cpp`, `x86_shims_win32_ui.cpp` (+ posible nuevo módulo de DC) | `test_ddraw`: `GetDC`→relleno→`ReleaseDC` en P8 y 16 bpp; texto con CoreText |
-| P1 | R-BLT-3 caps; R-MODE-1/2/3 | `WriteCaps`; docs de cada juego; presenter | `test_ddraw` (caps); prueba de ratón en modo virtual |
-| P1 | R-PAL-2/3 paleta efectiva y reserva 0/255 | `x86_ddraw.cpp` | Después de verificar contra el `.exe` |
-| P2 | R-VSYNC-1/3, R-BLT-4/5, R-BLIT-1 | `WaitVblank`, `ddraw_blit.cpp` | Cuando Fase 0 lo pida |
+| P0 | R-PAL-1 palette latch and R-PRES-1 presentation on virtual vblank | `x86_ddraw.cpp` (`PresentIfPrimary`, `PresentPaletteOwners`, `WaitVblank`) | `test_ddraw_presenter`: 256 `SetEntries` ⇒ ≤ 1 frame; 200 `Blt`s to the primary ⇒ ≤ 1 frame per vblank |
+| P0 | R-BLT-1 and R-BLT-2 color key | `ddraw_blit.cpp`, `x86_ddraw.cpp: Blt`, `shaders/ddraw_present.metal` | `test_ddraw_blit`: 32 bpp with different alpha; `DDCOLORKEY{5,0}` |
+| P1 | R-GDI-1/2 `GetDC`/`ReleaseDC` with a virtual DC | `x86_ddraw.cpp`, `x86_shims_win32_ui.cpp` (+ possible new DC module) | `test_ddraw`: `GetDC`→fill→`ReleaseDC` at P8 and 16 bpp; text with CoreText |
+| P1 | R-BLT-3 caps; R-MODE-1/2/3 | `WriteCaps`; each game's docs; presenter | `test_ddraw` (caps); mouse test in virtual mode |
+| P1 | R-PAL-2/3 effective palette and 0/255 reservation | `x86_ddraw.cpp` | After verifying against the `.exe` |
+| P2 | R-VSYNC-1/3, R-BLT-4/5, R-BLIT-1 | `WaitVblank`, `ddraw_blit.cpp` | When Phase 0 asks for it |
 
-## 9. Lo que sigue sin respaldo (preguntas para el `.exe`)
+## 9. What still lacks evidence (questions for the `.exe`)
 
-Hasta tener el análisis de Fase 0 de `sims1-mac` (`docs/analisis.md` está vacío en la fila de API/resoluciones) y de `tarzan-mac`, estas preguntas quedan **abiertas** y no se resuelven con los referentes:
-1. ¿Los dos juegos crean paletas con `DDPCAPS_ALLOW256`? ¿Usan 8 bpp o 16 bpp en juego? ¿Animan la paleta?
-2. ¿Importan `GetDC`, `TextOutA` o `CreateFontA` (o llaman `IDirectDrawSurface::GetDC`)?
-3. ¿Dibujan directo a la primaria o con cadena de flip? ¿Esperan el vblank?
-4. ¿Hacen `Blt` con stretch no entero, `BltFast` con color key, ROPs distintos de SRCCOPY o espejos?
-5. ¿`Lock` con `DDLOCK_*` específicos? ¿Leen `lPitch` o asumen `ancho × bpp`?
-6. ¿El juego espera superficies perdidas (`DDERR_SURFACELOST`) en algún flujo?
+Until there is a Phase 0 analysis of `sims1-mac` (`docs/analisis.md` is empty in the API/resolutions row) and of `tarzan-mac`, these questions remain **open** and are not answered by the reference projects:
+1. Do the two games create palettes with `DDPCAPS_ALLOW256`? Do they use 8 bpp or 16 bpp in game? Do they animate the palette?
+2. Do they import `GetDC`, `TextOutA` or `CreateFontA` (or call `IDirectDrawSurface::GetDC`)?
+3. Do they draw directly to the primary or with a flip chain? Do they wait for the vblank?
+4. Do they `Blt` with a non-integer stretch, `BltFast` with a color key, ROPs other than SRCCOPY, or mirroring?
+5. `Lock` with specific `DDLOCK_*` flags? Do they read `lPitch` or assume `width × bpp`?
+6. Does the game expect lost surfaces (`DDERR_SURFACELOST`) in any flow?
 
-Cada respuesta debe quedar con evidencia (dirección `0x…` o captura) en `docs/analisis.md` del juego, como pide `AGENTS.md`.
+Each answer must be recorded with evidence (a `0x…` address or a capture) in the game's `docs/analisis.md`, as `AGENTS.md` requires.
