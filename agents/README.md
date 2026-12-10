@@ -7,7 +7,7 @@ Experts by area. **Single source** for Claude Code and Antigravity: each agent i
 | Claude Code | `macky-core/.claude/agents` → `agents/` (sessions in macky-core) and `~/.claude/agents/macky` → `.claude/agents` (sessions in the games) | Subagent: `Agent` with `subagent_type: "<name>"`; uses the `model` from the file |
 | Antigravity | `.agents/skills.json` (macky-core workspace) and `~/.gemini/config/skills.json` (all workspaces), both point to this folder | Skill: the agent loads it from its description, or `agent(prompt, type_name="self")` with the skill; Antigravity ignores `model` |
 
-Each agent ends its answer with a `KB-PENDIENTE:` block; the `tools/hooks/kb_pendientes.py` hook collects it for `curador-kb`.
+Each agent ends its answer with a `KB-PENDIENTE:` block; the `tools/hooks/kb_pending.py` hook collects it for `curador-kb`.
 
 **Adding or changing an agent:** edit it only here (never a copy in `~/.claude`, `~/.gemini` or another repo). The body follows the same mold as the others: ground (files), what to read first (`kb get …`), its own rules, and the common rules and return format at the end. Add its row below and check that the frontmatter is valid YAML.
 

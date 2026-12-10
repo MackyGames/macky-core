@@ -139,7 +139,7 @@ Reading: a complete and safe AOT translation is viable and its cost does not dom
 
 ## 5. External components (not cloned)
 
-`components.lock` points to these repos. For Esteban to decide whether to add them to `tools/referentes.sh`:
+`components.lock` points to these repos. For Esteban to decide whether to add them to `tools/references.sh`:
 
 | Repo | What it is | License | Add it? |
 |---|---|---|---|

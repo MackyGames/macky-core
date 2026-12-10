@@ -1,23 +1,24 @@
-// Quita el permiso de ejecución a bloques para que el autoanálisis ignore una VM de protección (SecuROM, etc.).
-// Args: desde=0x<dirección> y/o secciones=A,B
+// Removes the execute permission from blocks so auto-analysis ignores a protection VM (SecuROM, etc.).
+// Args: from=0x<address> and/or sections=A,B (the old desde=/secciones= spellings are still accepted).
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.mem.*;
 import java.util.*;
 public class SetNoExec extends GhidraScript {
   public void run() throws Exception {
-    Long desde = null; Set<String> nombres = new LinkedHashSet<>();
+    Long from = null; Set<String> names = new LinkedHashSet<>();
     for (String a : getScriptArgs()) {
-      if (a.startsWith("desde=")) desde = Long.parseUnsignedLong(a.substring(6).replaceFirst("^0[xX]", ""), 16);
-      else if (a.startsWith("secciones=")) nombres.addAll(Arrays.asList(a.substring(10).split(",")));
-      else throw new IllegalArgumentException("argumento desconocido: " + a);
+      String v = a.substring(a.indexOf('=') + 1);
+      if (a.startsWith("from=") || a.startsWith("desde=")) from = Long.parseUnsignedLong(v.replaceFirst("^0[xX]", ""), 16);
+      else if (a.startsWith("sections=") || a.startsWith("secciones=")) names.addAll(Arrays.asList(v.split(",")));
+      else throw new IllegalArgumentException("unknown argument: " + a);
     }
-    Set<String> vistos = new HashSet<>(); int n = 0;
+    Set<String> seen = new HashSet<>(); int n = 0;
     for (MemoryBlock b : currentProgram.getMemory().getBlocks()) {
-      vistos.add(b.getName());
-      boolean porDir = desde != null && Long.compareUnsigned(b.getStart().getOffset(), desde) >= 0;
-      if ((porDir || nombres.contains(b.getName())) && b.isExecute()) { b.setExecute(false); n++; println("noexec " + b.getName() + " " + b.getStart()); }
+      seen.add(b.getName());
+      boolean byAddr = from != null && Long.compareUnsigned(b.getStart().getOffset(), from) >= 0;
+      if ((byAddr || names.contains(b.getName())) && b.isExecute()) { b.setExecute(false); n++; println("noexec " + b.getName() + " " + b.getStart()); }
     }
-    for (String x : nombres) if (!vistos.contains(x)) println("AVISO: no existe la sección " + x);
-    println("bloques sin ejecución: " + n);
+    for (String x : names) if (!seen.contains(x)) println("WARNING: no section named " + x);
+    println("blocks without execute: " + n);
   }
 }

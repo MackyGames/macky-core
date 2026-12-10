@@ -1,15 +1,15 @@
-// Certificador de instrucciones x86-64: formas generadas × estados, contra una CPU x86-64 real (Rosetta).
+// x86-64 instruction certifier: generated forms × states, against a real x86-64 CPU (Rosetta).
 //
-// Mismo mecanismo que tools/x86_certify.cpp (estudiado en daisy, tests/arm64/certify.py; código propio), en modo
-// de 64 bits: REX.W, r8–r14, bytes altos sin REX (ah..bh) y con REX (bpl, sil, r9b), memoria por [r15+disp32].
-// Cada forma corre con N estados al azar y se compara registro por registro, flag definido por flag definido y
-// byte por byte. Se certifican DOS motores: el intérprete de X64HybridExecutor y el módulo nativo de X64Lifter
-// (compilado con clang y cargado con LoadNativeModule).
+// Same mechanism as tools/x86_certify.cpp (studied in daisy, tests/arm64/certify.py; our own code), in 64-bit
+// mode: REX.W, r8–r14, high bytes without REX (ah..bh) and with REX (bpl, sil, r9b), memory through [r15+disp32].
+// Each form runs with N random states and is compared register by register, defined flag by defined flag and
+// byte by byte. TWO engines are certified: the X64HybridExecutor interpreter and the X64Lifter native module
+// (compiled with clang and loaded with LoadNativeModule).
 //
-//   build/x64_certify_native out.bin N     (x86_64, lo lanza x64_certify con arch -x86_64)
-//   build/x64_certify [--estados 16] [--formas REGEX] [--solo-interp] [--trabajo DIR]
+//   build/x64_certify_native out.bin N     (x86_64, launched by x64_certify with arch -x86_64)
+//   build/x64_certify [--states 16] [--forms REGEX] [--interp-only] [--work DIR]
 //
-// Salida 0: sin fallas y la autoprueba (una falla forzada) se detectó. 1: fallas. 77: sin Rosetta.
+// Exit 0: no failures and the self-test (a forced failure) was detected. 1: failures. 77: no Rosetta.
 
 #include <algorithm>
 #include <cstdint>
@@ -585,7 +585,7 @@ constexpr uint32_t kTextRva = 0x1000;
 
 #ifdef CERTIFY_NATIVE
 int main(int argc, char** argv) {
-    if (argc < 3) { std::fprintf(stderr, "uso: %s salida.bin estados\n", argv[0]); return 2; }
+    if (argc < 3) { std::fprintf(stderr, "usage: %s output.bin states\n", argv[0]); return 2; }
     Program p = Build(std::atoi(argv[2]), 0);
     // wrapper: push rbx rbp r12 r13 r14 r15; mov r15, rdi; call body (code + 10); pop ...; ret
     std::vector<uint8_t> blob = p.code;
@@ -601,7 +601,7 @@ int main(int argc, char** argv) {
     if (!f) return 1;
     std::fwrite(p.data.data(), 1, p.data.size(), f);
     std::fclose(f);
-    std::printf("%zu formas, %zu casos\n", p.forms.size(), p.states.size());
+    std::printf("%zu forms, %zu cases\n", p.forms.size(), p.states.size());
     return 0;
 }
 #else
@@ -656,7 +656,7 @@ bool RunEngine(const Program& p, const std::set<size_t>& selected, Engine& e, st
         macky::Pe64Image pe;
         macky::X64HybridExecutor exec;
         if (!pe.LoadFromBytes(BuildPe(code, static_cast<uint32_t>(p.data.size()))) || !exec.LoadPe(pe)) {
-            std::fprintf(stderr, "no cargó el PE32+: %s %s\n", pe.Error().c_str(), exec.Error().c_str());
+            std::fprintf(stderr, "the PE32+ did not load: %s %s\n", pe.Error().c_str(), exec.Error().c_str());
             return false;
         }
         if (!dylib.empty()) {
@@ -677,7 +677,7 @@ bool RunEngine(const Program& p, const std::set<size_t>& selected, Engine& e, st
         size_t bad = p.forms.size();
         for (size_t i = 0; i < p.forms.size(); ++i) if (rip >= p.fn_off[i] && rip < p.fn_end[i]) bad = i;
         if (bad == p.forms.size()) {
-            std::fprintf(stderr, "%s: la corrida falló fuera de una forma (rip 0x%llx): %s\n", e.name.c_str(),
+            std::fprintf(stderr, "%s: the run failed outside a form (rip 0x%llx): %s\n", e.name.c_str(),
                          static_cast<unsigned long long>(res.rip), res.error.c_str());
             return false;
         }
@@ -720,7 +720,7 @@ std::string Compare(const Form& f, const St& in, const St& want, const St& got) 
         }
     }
     if ((want.fl & mask) != (got.fl & mask)) {
-        char b[64]; std::snprintf(b, sizeof b, " flags %03llx≠%03llx (máscara %03llx)", static_cast<unsigned long long>(got.fl & mask),
+        char b[64]; std::snprintf(b, sizeof b, " flags %03llx≠%03llx (mask %03llx)", static_cast<unsigned long long>(got.fl & mask),
                                   static_cast<unsigned long long>(want.fl & mask), static_cast<unsigned long long>(mask));
         d += b;
     }
@@ -776,7 +776,7 @@ std::string BuildNative(const Program& p, const std::vector<uint8_t>& code, cons
     if (std::system(cmd.c_str()) != 0) {
         std::ifstream log(dir / "build.log");
         std::string text((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
-        why = "clang falló:\n" + text.substr(0, 3000);
+        why = "clang failed:\n" + text.substr(0, 3000);
         return {};
     }
     return out.string();
@@ -786,15 +786,16 @@ std::string BuildNative(const Program& p, const std::vector<uint8_t>& code, cons
 
 int main(int argc, char** argv) {
     int n = 16;
-    std::string pattern, work = "x64_certify_trabajo";
-    bool solo_interp = false;
+    std::string pattern, work = "x64_certify_work";
+    bool interp_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--estados" && i + 1 < argc) n = std::atoi(argv[++i]);
-        else if (a == "--formas" && i + 1 < argc) pattern = argv[++i];
-        else if (a == "--trabajo" && i + 1 < argc) work = argv[++i];
-        else if (a == "--solo-interp") solo_interp = true;
-        else { std::fprintf(stderr, "uso: %s [--estados N] [--formas REGEX] [--solo-interp] [--trabajo DIR]\n", argv[0]); return 2; }
+        // The old Spanish flags (--estados, --formas, --trabajo, --solo-interp) still work.
+        if ((a == "--states" || a == "--estados") && i + 1 < argc) n = std::atoi(argv[++i]);
+        else if ((a == "--forms" || a == "--formas") && i + 1 < argc) pattern = argv[++i];
+        else if ((a == "--work" || a == "--trabajo") && i + 1 < argc) work = argv[++i];
+        else if (a == "--interp-only" || a == "--solo-interp") interp_only = true;
+        else { std::fprintf(stderr, "usage: %s [--states N] [--forms REGEX] [--interp-only] [--work DIR]\n", argv[0]); return 2; }
     }
     const fs::path wd = fs::absolute(work);
     fs::create_directories(wd);
@@ -807,7 +808,7 @@ int main(int argc, char** argv) {
     const std::string cmd = "arch -x86_64 " + Quote(native_bin.string()) + " " + Quote(want_path.string()) + " " + std::to_string(n) +
                             " > " + Quote((wd / "rosetta.log").string()) + " 2>&1";
     if (std::system(cmd.c_str()) != 0) {
-        std::printf("[x64_certify] Rosetta no disponible (o %s falló): prueba saltada\n", native_bin.c_str());
+        std::printf("[x64_certify] Rosetta not available (or %s failed): test skipped\n", native_bin.c_str());
         return 77;
     }
     std::ifstream wf(want_path, std::ios::binary);
@@ -817,7 +818,7 @@ int main(int argc, char** argv) {
     // The driver loads r15 with the guest data address; the Rosetta run takes it from the wrapper.
     const uint64_t data_va = kImageBase + DataRva(p.code.size());
     std::memcpy(p.code.data() + 2, &data_va, 8);
-    if (want.size() != p.data.size()) { std::fprintf(stderr, "rosetta.bin: tamaño %zu, esperado %zu\n", want.size(), p.data.size()); return 1; }
+    if (want.size() != p.data.size()) { std::fprintf(stderr, "rosetta.bin: size %zu, expected %zu\n", want.size(), p.data.size()); return 1; }
 
     std::set<size_t> selected;
     const std::regex re(pattern.empty() ? ".*" : pattern);
@@ -829,27 +830,27 @@ int main(int argc, char** argv) {
         St w = OutOf(want, c), g = w;
         g.r[0] ^= 1;
         St in; std::memcpy(&in, p.data.data() + kSlots + c * kSlot + kIn, sizeof in);
-        if (Compare(p.forms[0], in, w, g).empty()) { std::fprintf(stderr, "[x64_certify] la autoprueba no detectó la falla forzada\n"); return 1; }
+        if (Compare(p.forms[0], in, w, g).empty()) { std::fprintf(stderr, "[x64_certify] the self-test did not detect the forced failure\n"); return 1; }
     }
 
     std::vector<Engine> engines;
-    engines.push_back({"intérprete", {}, {}, {}});
+    engines.push_back({"interpreter", {}, {}, {}});
     if (!RunEngine(p, selected, engines[0], p.code, "")) return 1;
     std::string dylib;
     macky::X64LiftStats lstats;
-    if (!solo_interp) {
+    if (!interp_only) {
         // Forms the interpreter could not run are left out of the native build too (their call NOPed).
         std::vector<uint8_t> code = p.code;
         for (size_t i = 0; i < p.forms.size(); ++i)
             if (!selected.count(i) || engines[0].skipped.count(i)) std::memset(code.data() + p.call_off[i], 0x90, 5);
         std::string why;
-        dylib = BuildNative(p, code, wd / "modulo", why, lstats);
-        if (dylib.empty()) { std::fprintf(stderr, "[x64_certify] no se pudo compilar el módulo: %s\n", why.c_str()); return 1; }
+        dylib = BuildNative(p, code, wd / "module", why, lstats);
+        if (dylib.empty()) { std::fprintf(stderr, "[x64_certify] could not compile the module: %s\n", why.c_str()); return 1; }
         std::set<size_t> sel2;
         for (size_t i : selected) if (!engines[0].skipped.count(i)) sel2.insert(i);
-        engines.push_back({"nativo", {}, {}, {}});
+        engines.push_back({"native", {}, {}, {}});
         if (!RunEngine(p, sel2, engines[1], code, dylib)) {
-            for (const auto& [i, why2] : engines[1].skipped) std::fprintf(stderr, "[x64_certify] nativo paró en %s: %s\n", p.forms[i].name.c_str(), why2.c_str());
+            for (const auto& [i, why2] : engines[1].skipped) std::fprintf(stderr, "[x64_certify] native stopped at %s: %s\n", p.forms[i].name.c_str(), why2.c_str());
             return 1;
         }
     }
@@ -868,24 +869,24 @@ int main(int argc, char** argv) {
                 ++cases;
                 if (d.empty()) continue;
                 ++fails;
-                if (shown++ < 25) std::printf("  FALLA %s [%s] caso %d:%s\n      entrada %s\n", e.name.c_str(), f.name.c_str(), k, d.c_str(), Hex(in).c_str());
+                if (shown++ < 25) std::printf("  FAIL %s [%s] case %d:%s\n      input %s\n", e.name.c_str(), f.name.c_str(), k, d.c_str(), Hex(in).c_str());
             }
         }
-        std::printf("[x64_certify] %s: %zu casos, %d fallas\n", e.name.c_str(), cases, fails);
+        std::printf("[x64_certify] %s: %zu cases, %d failures\n", e.name.c_str(), cases, fails);
         failures += fails;
     }
-    std::printf("[x64_certify] %zu formas seleccionadas, %zu no soportadas por el intérprete", selected.size(), engines[0].skipped.size());
+    std::printf("[x64_certify] %zu forms selected, %zu unsupported by the interpreter", selected.size(), engines[0].skipped.size());
     for (const auto& [i, why] : engines[0].skipped) std::printf("\n    %s: %s", p.forms[i].name.c_str(), why.c_str());
     std::printf("\n");
     if (engines.size() > 1) {
         const auto& s = engines[1].stats;
-        std::printf("[x64_certify] lifter: %u funciones, instrucciones nativas %llu, por step %llu | corrida: %llu entradas, %llu pasos nativos, "
-                    "%llu step hooks, %llu call hooks, %llu pasos interpretados\n",
+        std::printf("[x64_certify] lifter: %u functions, native instructions %llu, by step %llu | run: %llu enters, %llu native steps, "
+                    "%llu step hooks, %llu call hooks, %llu interpreted steps\n",
                     lstats.functions, static_cast<unsigned long long>(lstats.native), static_cast<unsigned long long>(lstats.stepped),
                     static_cast<unsigned long long>(s.enters), static_cast<unsigned long long>(s.native_steps),
                     static_cast<unsigned long long>(s.step_hooks), static_cast<unsigned long long>(s.call_hooks),
                     static_cast<unsigned long long>(s.interp_steps));
-        if (s.native_steps == 0 || s.verified == 0) { std::printf("[x64_certify] el módulo nativo no corrió\n"); return 1; }
+        if (s.native_steps == 0 || s.verified == 0) { std::printf("[x64_certify] the native module did not run\n"); return 1; }
     }
     return failures ? 1 : 0;
 }

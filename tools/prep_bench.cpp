@@ -1,12 +1,12 @@
-// macky_prep_bench: time of the D3D12 "Preparando el juego" step without a game.
+// macky_prep_bench: time of the D3D12 "Preparing the game" step without a game.
 //
 // Builds a pipeline list from the DXIL fixtures of the tests (tests/fixtures/d3d12_root_binding,
 // tests/fixtures/d3d12_compute): N graphics PSOs (render target format x blend x cull variants of
 // one VS/PS pair) and the compute PSOs, then runs PrepareD3D12Pipelines the way the x64 bridge does
 // (compile guard, indexed archive store, converter cache) on a fresh cache ("cold") and again on a
-// new device over the same cache ("warm"). Prints the median of each over --rondas runs.
+// new device over the same cache ("warm"). Prints the median of each over --rounds runs (the old --rondas still works).
 //
-//   macky_prep_bench [--rondas N] [--fixtures <tests/fixtures>]
+//   macky_prep_bench [--rounds N] [--fixtures <tests/fixtures>]
 //
 // The cache goes to a temporary folder that is removed at the end. Metal keeps its own system
 // cache of compiled functions, so "cold" here is cold for macky-core, not for the OS.
@@ -81,11 +81,11 @@ int main(int argc, char** argv) {
     int rounds = 5;
     std::string fixtures = MACKY_PREP_BENCH_FIXTURES;
     for (int i = 1; i + 1 < argc; i += 2) {
-        if (!std::strcmp(argv[i], "--rondas")) rounds = std::max(1, std::atoi(argv[i + 1]));
+        if (!std::strcmp(argv[i], "--rounds") || !std::strcmp(argv[i], "--rondas")) rounds = std::max(1, std::atoi(argv[i + 1]));
         else if (!std::strcmp(argv[i], "--fixtures")) fixtures = argv[i + 1];
     }
     if (!d12::MetalShaderConverterLinked()) {
-        std::printf("macky_prep_bench: Metal Shader Converter no está enlazado\n");
+        std::printf("macky_prep_bench: Metal Shader Converter is not linked\n");
         return 2;
     }
     const std::vector<uint8_t> vs = ReadAll(fixtures + "/d3d12_root_binding/root_binding_vs.dxil");
@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
     const std::vector<uint8_t> cs[2] = {ReadAll(fixtures + "/d3d12_compute/compute_rmw.dxil"),
                                         ReadAll(fixtures + "/d3d12_compute/compute_atomic.dxil")};
     if (vs.empty() || ps.empty() || cs[0].empty() || cs[1].empty()) {
-        std::printf("macky_prep_bench: faltan fixtures en %s\n", fixtures.c_str());
+        std::printf("macky_prep_bench: missing fixtures in %s\n", fixtures.c_str());
         return 2;
     }
     std::vector<uint8_t> grs, crs;
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
         for (int pass = 0; pass < 2; ++pass) {
             auto dev = d12::D3D12Device::Create();
             if (!dev) {
-                std::printf("macky_prep_bench: sin dispositivo Metal 4\n");
+                std::printf("macky_prep_bench: no Metal 4 device\n");
                 return 2;
             }
             auto tr = d12::CreateMetalShaderConverterTranslator(tmp);
@@ -181,10 +181,10 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::remove_all(tmp, ec);
     }
-    std::printf("macky_prep_bench: %zu PSO listados (%d rondas)\n", keys.size(), rounds);
-    std::printf("  frío:     mediana %.1f ms (built %u, not buildable %u, from archive %u)\n", Median(cold) * 1e3,
+    std::printf("macky_prep_bench: %zu PSOs listed (%d rounds)\n", keys.size(), rounds);
+    std::printf("  cold: median %.1f ms (built %u, not buildable %u, from archive %u)\n", Median(cold) * 1e3,
                 last_cold.built, last_cold.not_buildable, last_cold.from_archive);
-    std::printf("  caliente: mediana %.1f ms (built %u, not buildable %u, from archive %u)\n", Median(warm) * 1e3,
+    std::printf("  warm: median %.1f ms (built %u, not buildable %u, from archive %u)\n", Median(warm) * 1e3,
                 last_warm.built, last_warm.not_buildable, last_warm.from_archive);
     return 0;
 }

@@ -1,8 +1,8 @@
-// Read-only. Mapa de llamadas COM a D3D9: d3d9_calls.tsv y d3d9_queries.tsv. Args: dir de salida.
-// Tipado por propagación aproximada: Direct3DCreate9 -> IDirect3D9 -> CreateDevice(out) -> Device -> Create*/Get*(out) -> objetos.
-// Los punteros se siguen en registros, locales (EBP/ESP+off) y campos/globales (clave = offset o dirección). Confianza por fila:
-//  alta = 'this' tipado por propagación y el offset es válido en esa interfaz; media = tipo por clave de campo compartida/único candidato;
-//  baja = varios candidatos posibles (se listan todos y se atribuye al primero por prioridad).
+// Read-only. Map of COM calls into D3D9: d3d9_calls.tsv and d3d9_queries.tsv. Args: output dir.
+// Typed by approximate propagation: Direct3DCreate9 -> IDirect3D9 -> CreateDevice(out) -> Device -> Create*/Get*(out) -> objects.
+// Pointers are followed in registers, locals (EBP/ESP+off) and fields/globals (key = offset or address). Confidence per row:
+//  high = 'this' typed by propagation and the offset is valid in that interface; medium = type from a shared field key/single candidate;
+//  low = several possible candidates (all are listed and the call is attributed to the first by priority).
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.*;
 import ghidra.program.model.listing.*;
@@ -35,7 +35,7 @@ public class D3D9Calls extends GhidraScript {
     M.put("IDirect3DStateBlock9", cat(IUNK,"GetDevice","Capture","Apply"));
     M.put("IDirect3DSwapChain9", cat(IUNK,"Present","GetFrontBufferData","GetBackBuffer","GetRasterStatus","GetDisplayMode","GetDevice","GetPresentParameters"));
   }
-  // método de creación/obtención en Device (índice vtable) -> tipo devuelto por su último parámetro (out) ; para CreateX el out es el penúltimo (el último es pSharedHandle)
+  // create/get method on Device (vtable index) -> type returned through its last parameter (out); for CreateX the out is the second to last (the last is pSharedHandle)
   Map<String,int[]> AR = new HashMap<>();
   static int[] ia(String t){ String[] p=t.trim().split("\\s+"); int[] r=new int[p.length]; for(int i=0;i<p.length;i++) r[i]=Integer.parseInt(p[i]); return r; }
   static int[] icat(int[] a,int[] b){ int[] r=Arrays.copyOf(a,a.length+b.length); System.arraycopy(b,0,r,a.length,b.length); return r; }
@@ -55,9 +55,9 @@ public class D3D9Calls extends GhidraScript {
     AR.put("IDirect3DQuery9", icat(U,ia("1 0 0 1 3")));
     AR.put("IDirect3DStateBlock9", icat(U,ia("1 0 0")));
     AR.put("IDirect3DSwapChain9", icat(U,ia("5 1 3 1 1 1 1")));
-    for (Map.Entry<String,String[]> e : M.entrySet()) if (AR.get(e.getKey()).length != e.getValue().length) println("ARIDAD DESALINEADA " + e.getKey() + " " + AR.get(e.getKey()).length + " vs " + e.getValue().length);
+    for (Map.Entry<String,String[]> e : M.entrySet()) if (AR.get(e.getKey()).length != e.getValue().length) println("ARITY MISMATCH " + e.getKey() + " " + AR.get(e.getKey()).length + " vs " + e.getValue().length);
   }
-  Map<String,String> OUT = new HashMap<>(); Map<String,Integer> OUTPOS = new HashMap<>(); // posición del out-param contando desde 0 como primer argumento (sin this)
+  Map<String,String> OUT = new HashMap<>(); Map<String,Integer> OUTPOS = new HashMap<>(); // position of the out-param, counting from 0 as the first argument (without this)
   void outs() {
     String D="IDirect3DDevice9";
     o(D,"CreateAdditionalSwapChain","IDirect3DSwapChain9",1); o(D,"GetSwapChain","IDirect3DSwapChain9",1); o(D,"GetBackBuffer","IDirect3DSurface9",3);
@@ -77,7 +77,7 @@ public class D3D9Calls extends GhidraScript {
   static class Site { String iface; int off; String method; String conf; Address at; Address fn; String cands; }
   Map<String,List<String>> rows = new TreeMap<>();
   Map<String,Integer> cnt = new HashMap<>(); Map<String,List<Address>> ex = new HashMap<>(); Map<String,String> confOf = new HashMap<>();
-  Map<String,String> retType = new HashMap<>(); Map<String,String> fieldType = new HashMap<>();   // clave de campo/global -> interfaz
+  Map<String,String> retType = new HashMap<>(); Map<String,String> fieldType = new HashMap<>();   // field/global key -> interface
   Map<String,Integer> fieldVotes = new HashMap<>();
   PrintWriter qw;
   List<Object[]> sites = new ArrayList<>(); // {Function, Instruction, ifaceOrNull, off, regSourceKey}
@@ -89,11 +89,11 @@ public class D3D9Calls extends GhidraScript {
     L = currentProgram.getListing(); FM = currentProgram.getFunctionManager(); ST = currentProgram.getSymbolTable(); RM = currentProgram.getReferenceManager();
     qw = new PrintWriter(new FileWriter(dir + "/d3d9_queries.tsv"));
     qw.println("method\tsite\tfunction\timmediates\tconfidence");
-    // direcciones de IAT de Direct3DCreate9
+    // IAT addresses of Direct3DCreate9
     Set<Address> create9 = new HashSet<>();
     for (Symbol s : ST.getSymbols("Direct3DCreate9")) { create9.add(s.getAddress()); }
     println("Direct3DCreate9 symbols: " + create9);
-    // 2 pasadas: la primera aprende tipos de campo; la segunda los usa
+    // several passes: the first ones learn field types; the last one uses them
     for (int pass = 0; pass < 6; pass++) { rows.clear(); cnt.clear(); ex.clear(); confOf.clear(); processAll(create9, pass == 5, dir); println("pass " + pass + " fields typed " + fieldType.size()); }
     try (PrintWriter w = new PrintWriter(new FileWriter(dir + "/d3d9_calls.tsv"))) {
       w.println("interface\tvtable_offset\tmethod\tcall_sites\texample_sites\tconfidence");
@@ -105,10 +105,10 @@ public class D3D9Calls extends GhidraScript {
       }
     }
     qw.close();
-    println("listo");
+    println("done");
   }
 
-  // clave textual para un operando de memoria
+  // text key for a memory operand
   String memKey(Instruction i, int op, Map<String,String> regs) {
     // [reg+disp] / [abs]
     Object[] o = i.getOpObjects(op);
@@ -120,7 +120,7 @@ public class D3D9Calls extends GhidraScript {
     if (base == null || nreg != 1) return null;
     String bn = base.getName();
     if (bn.equals("EBP") || bn.equals("ESP")) return "L" + bn + (bn.equals("ESP") ? "?" : "") + disp;
-    return "F" + Long.toHexString(disp & 0xffffffffL);  // campo genérico por offset
+    return "F" + Long.toHexString(disp & 0xffffffffL);  // generic field by offset
   }
 
   void processAll(Set<Address> create9, boolean emit, String dir) throws Exception {
@@ -128,13 +128,13 @@ public class D3D9Calls extends GhidraScript {
   }
 
   void processFn(Function fn, Set<Address> create9, boolean emit) throws Exception {
-    Map<String,String> reg = new HashMap<>();      // registro (32 bits) -> interfaz
-    Map<String,String> regSrc = new HashMap<>();   // registro -> clave de memoria de la que se cargó
-    Map<String,String> vtab = new HashMap<>();     // registro cargado con vtable -> interfaz del objeto
+    Map<String,String> reg = new HashMap<>();      // register (32 bits) -> interface
+    Map<String,String> regSrc = new HashMap<>();   // register -> memory key it was loaded from
+    Map<String,String> vtab = new HashMap<>();     // register loaded with a vtable -> object interface
     Map<String,String> loc = new HashMap<>();
     Map<String,Long> kst = new HashMap<>();
-    // pendiente: out-param (clave local/campo) -> interfaz esperada, tras el call
-    List<String[]> pushes = new ArrayList<>();     // pilas de pushes recientes: {clave|""|imm}
+    // pending: out-param (local/field key) -> expected interface, after the call
+    List<String[]> pushes = new ArrayList<>();     // stack of recent pushes: {key|""|imm}
     String pending = null;
     InstructionIterator it = L.getInstructions(fn.getBody(), true);
     String lastCallIface = null; String lastCreateKey = null; String lastCreateType = null; Instruction prev = null;
@@ -176,7 +176,7 @@ public class D3D9Calls extends GhidraScript {
             String k = memKey(i, 1, reg);
             vtab.remove(dn); regSrc.remove(dn); reg.remove(dn);
             if (k != null) {
-              // ¿es carga de vtable ([reg])? -> disp 0 con base tipada
+              // is it a vtable load ([reg])? -> disp 0 with a typed base
               Object[] ops = i.getOpObjects(1);
               if (ops.length == 1 && ops[0] instanceof Register && reg.containsKey(((Register) ops[0]).getName())) { vtab.put(dn, reg.get(((Register) ops[0]).getName())); }
               else {
@@ -216,7 +216,7 @@ public class D3D9Calls extends GhidraScript {
           Register base = null; long disp = 0; int nreg = 0;
           for (Object x : ops) { if (x instanceof Register) { if (base == null) base = (Register) x; nreg++; } else if (x instanceof Scalar) disp = ((Scalar) x).getSignedValue(); }
           if (nreg == 1 && base != null && disp >= 0 && disp < 0x800 && (disp & 3) == 0 && !base.getName().equals("EBP") && !base.getName().equals("ESP")) {
-            int off = (int) disp; String iface = null; String conf = "alta";
+            int off = (int) disp; String iface = null; String conf = "high";
             String tv = vtab.get(base.getName());
             if (tv != null) {
               boolean med = tv.endsWith("@M"); if (med) tv = tv.substring(0, tv.length()-2);
@@ -226,26 +226,26 @@ public class D3D9Calls extends GhidraScript {
               boolean relaxed = false; if (okc.isEmpty() && cs.length == 1 && off/4 >= 3 && off/4 < M.get(cs[0]).length) { okc.add(cs[0]); relaxed = true; }
               if (okc.isEmpty()) { pushed.clear(); reg.remove("EAX"); regSrc.remove("EAX"); vtab.remove("EAX"); continue; }
               iface = okc.get(0);
-              if (off/4 < 3) { if (med || cs.length > 1) { /* IUnknown sin evidencia de aridad: ambiguo, sólo si tipo exacto */ if (med || cs.length > 1) { pushed.clear(); reg.remove("EAX"); regSrc.remove("EAX"); vtab.remove("EAX"); continue; } } }
-              else if (relaxed) conf = "baja (tipo por campo, aridad no coincide: pushes=" + np + ")";
-              else if (med || cs.length > 1) conf = "media (campo por offset" + (cs.length>1 ? ", " + okc.size() + " de " + cs.length + " tipos compatibles" : "") + ", aridad coincide)";
-              else conf = "alta";
+              if (off/4 < 3) { if (med || cs.length > 1) { /* IUnknown without arity evidence: ambiguous, only with an exact type */ if (med || cs.length > 1) { pushed.clear(); reg.remove("EAX"); regSrc.remove("EAX"); vtab.remove("EAX"); continue; } } }
+              else if (relaxed) conf = "low (type by field, arity does not match: pushes=" + np + ")";
+              else if (med || cs.length > 1) conf = "medium (field by offset" + (cs.length>1 ? ", " + okc.size() + " of " + cs.length + " compatible types" : "") + ", arity matches)";
+              else conf = "high";
             }
             if (iface == null) { pushed.clear(); reg.remove("EAX"); regSrc.remove("EAX"); vtab.remove("EAX"); continue; }
             String method = M.get(iface)[off / 4];
             String key = iface + "|" + off + "|" + method;
             cnt.merge(key, 1, Integer::sum); ex.computeIfAbsent(key, z -> new ArrayList<>()).add(i.getAddress());
             String prevConf = confOf.get(key); confOf.put(key, worse(prevConf, conf));
-            // consultas de capacidades
+            // capability queries
             if (emit && ((iface.equals("IDirect3D9") && (method.startsWith("CheckDevice") || method.equals("CheckDepthStencilMatch") || method.equals("GetDeviceCaps"))) || (iface.equals("IDirect3DDevice9") && method.equals("GetDeviceCaps")))) qlog(fn, i, iface.equals("IDirect3D9") ? method : "Device::GetDeviceCaps", pushed, conf);
             // out-param -> tipado
             String okey = iface + "." + method;
             reg.remove("EAX"); regSrc.remove("EAX"); vtab.remove("EAX");
             if (OUT.containsKey(okey)) {
               int pos = OUTPOS.get(okey);
-              // pushes más recientes: [this] está en el tope (último push), args en orden inverso: argN... arg0 luego this
+              // most recent pushes: [this] is on top (last push), args in reverse order: argN... arg0 then this
               Object[][] st = pushed.toArray(new Object[0][]);
-              // st[0] = último push (this). arg k está en st[1+k]
+              // st[0] = last push (this). arg k is at st[1+k]
               if (1 + pos < st.length) {
                 Object[] p = st[1 + pos];
                 String k = null;
@@ -253,29 +253,29 @@ public class D3D9Calls extends GhidraScript {
                 else if ("imm".equals(p[0])) { k = "G" + toAddr(((Long) p[1])); }
                 if (k != null) { String t = OUT.get(okey); if (k.startsWith("L")) loc.put(k, t); else learn(k, t); }
               }
-              // regSrc de LEA sólo válido en el mismo bloque; EAX = HRESULT, no se tipa
+              // regSrc from LEA is only valid within the same block; EAX = HRESULT, not typed
             }
             pushed.clear();
             continue;
           }
         }
-        // llamada normal: se pierde el estado volátil
+        // plain call: the volatile state is lost
         for (String r : new String[]{"EAX","ECX","EDX"}) { reg.remove(r); regSrc.remove(r); vtab.remove(r); kst.remove(r); }
         { Address[] fl = i.getFlows(); if (fl.length > 0) { String rt = retType.get(fl[0].toString()); if (rt != null) reg.put("EAX", rt); } }
-        // en cdecl/thiscall el out-param podría ser devuelto en EAX por una función propia; no se sigue.
+        // in cdecl/thiscall the out-param could be returned in EAX by an own function; not followed.
         pushed.clear();
         continue;
       }
       if (m.startsWith("RET")) { String te = reg.get("EAX"); if (te != null) { String old = retType.get(fn.getEntryPoint().toString()); if (old == null) retType.put(fn.getEntryPoint().toString(), te.endsWith("@M") ? te : te + "@M"); } continue; }
-      if (m.startsWith("J")) { /* no se reinicia el estado: aproximación lineal */ continue; }
+      if (m.startsWith("J")) { /* the state is not reset: linear approximation */ continue; }
     }
   }
   void put(Map<String,String> m, String k, String v) { if (v == null) m.remove(k); else m.put(k, v); }
   void learn(String k, String t) { for (String x : t.split("\\|")) { String old = fieldType.get(k); if (old == null) fieldType.put(k, x); else if (!Arrays.asList(old.split("\\|")).contains(x)) fieldType.put(k, old + "|" + x); } }
-  String worse(String a, String b) { if (a == null) return b; if (a.startsWith("baja") || b.startsWith("baja")) return a.startsWith("baja") ? a : b; if (a.startsWith("media") || b.startsWith("media")) return a.startsWith("media") ? a : b; return a; }
+  String worse(String a, String b) { if (a == null) return b; if (a.startsWith("low") || b.startsWith("low")) return a.startsWith("low") ? a : b; if (a.startsWith("medium") || b.startsWith("medium")) return a.startsWith("medium") ? a : b; return a; }
 
   void qlog(Function fn, Instruction call, String method, Deque<Object[]> pushed, String conf) {
-    // args inmediatos del tope: st[0]=this, st[1..]= arg0,...
+    // immediate args from the top: st[0]=this, st[1..]= arg0,...
     Object[][] st = pushed.toArray(new Object[0][]);
     StringBuilder sb = new StringBuilder();
     for (int k = 1; k < st.length && k <= 8; k++) {

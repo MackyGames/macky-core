@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Plantilla (no instalada). Sustituye __MACKYGAMES__ y __HOME__ con sed (ver README.md) y cárgala con launchctl bootstrap.
-     Sin secretos: las credenciales de R2 se leen del llavero (items macky-r2-*). Una vez al día a las 04:00. -->
+<!-- Template (not installed). Replace __MACKYGAMES__ and __HOME__ with sed (see README.md) and load it with launchctl bootstrap.
+     No secrets: the R2 credentials are read from the keychain (macky-r2-* items). Once a day at 04:00. -->
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.mackygames.cache-import</string>
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>__MACKYGAMES__/macky-core/tools/importar_cache_diaria.sh</string>
-        <string>--juego</string>
+        <string>__MACKYGAMES__/macky-core/tools/import_daily_cache.sh</string>
+        <string>--game</string>
         <string>__MACKYGAMES__/sims2-mac</string>
     </array>
     <key>StartCalendarInterval</key>

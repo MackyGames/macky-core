@@ -1,11 +1,12 @@
-// Worker multi-juego de caché compartida (opt-in) de MackyGames.
-// POST /v1/upload recibe un delta pequeno (pipelines P2 nuevos y cobertura nueva), lo valida
-// estrictamente y lo guarda en R2. GET /v1/health. No se guarda la IP ni ningun dato personal.
+// MackyGames' multi-game shared-cache Worker (opt-in).
+// POST /v1/upload takes a small delta (new P2 pipelines and new coverage), validates it
+// strictly and stores it in R2. GET /v1/health. Neither the IP nor any personal data is stored.
+// The error texts of the responses are part of the API and stay as they are.
 import { Invalid, Upload, validateCoverage, validateShape } from "./validate";
 
 export interface Env {
   BUCKET: R2Bucket;
-  RL_IP?: RateLimit;       // Rate Limiting binding (todos los planes); si falta, se omite
+  RL_IP?: RateLimit;       // Rate Limiting binding (every plan); skipped when missing
   RL_INSTALL?: RateLimit;
   GAMES: string;           // JSON {"<game_id>": ["<exe_sha256>", ...]}
   MAX_UPLOAD_BYTES?: string;
@@ -45,15 +46,15 @@ async function gzip(text: string): Promise<Uint8Array> {
   return new Uint8Array(await new Response(cs).arrayBuffer());
 }
 
-// Bytes guardados (sin _control/): se recuenta con un list cada 10 min, asi lo que el importador
-// borra del bucket libera el tope solo, sin que nadie toque el contador.
+// Stored bytes (without _control/): recounted with a list every 10 min, so what the importer
+// deletes from the bucket frees the cap on its own, without anyone touching the counter.
 async function totalBytes(env: Env, now: number): Promise<number> {
   const obj = await env.BUCKET.get(CONTROL_KEY);
   if (obj) {
     try {
       const c = (await obj.json()) as { bytes: number; at: number };
       if (Number.isFinite(c.bytes) && now - c.at < RECOUNT_AFTER_MS) return c.bytes;
-    } catch { /* se recuenta */ }
+    } catch { /* recount */ }
   }
   let bytes = 0;
   let cursor: string | undefined;
@@ -76,7 +77,7 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > maxBytes) return json(413, { error: "envio demasiado grande" });
 
-  // La IP solo vive en memoria durante esta llamada: se pasa al binding de limite y nada mas.
+  // The IP only lives in memory during this call: it goes to the limit binding and nowhere else.
   const ip = request.headers.get("cf-connecting-ip") ?? "desconocida";
   if (env.RL_IP && !(await env.RL_IP.limit({ key: ip })).success) return json(429, { error: "demasiadas peticiones" }, { "retry-after": "60" });
 
@@ -107,12 +108,12 @@ async function handleUpload(request: Request, env: Env): Promise<Response> {
   const now = Date.now();
   const day = new Date(now).toISOString().slice(0, 10);
   const stored = JSON.stringify({ ...up, received_at: new Date(now).toISOString() });
-  const content = JSON.stringify({ ...up }); // sin la fecha: el hash identifica el contenido
+  const content = JSON.stringify({ ...up }); // without the date: the hash identifies the content
   const hash = (await sha256Hex(content)).slice(0, 16);
   const prefix = `${up.game_id}/${up.exe_sha256}/${day}/${up.install_id}-`;
   const key = `${prefix}${hash}.json.gz`;
 
-  // Dedupe por contenido: la misma instalacion reenviando lo mismo no guarda nada nuevo.
+  // Dedupe by content: the same install sending the same thing again stores nothing new.
   if (await env.BUCKET.head(key)) return json(200, { status: "duplicate" });
 
   const daily = num(env.DAILY_UPLOADS_PER_INSTALL, 20);

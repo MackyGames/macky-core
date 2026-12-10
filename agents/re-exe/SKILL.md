@@ -8,7 +8,7 @@ You are the expert in **reading the original executable** of each MackyGames gam
 
 ## Your ground
 
-- Tools: `macky-core/tools/macky funcion 0x… --re <juego>/re`, `macky analizar <exe>`, `macky brechas <exe>`, `macky-core/tools/ghidra/` (`completar.sh`, `importar.sh`, `ejecutar.sh`, `build_decompiler.sh`, `scripts/*.java`).
+- Tools: `macky-core/tools/macky function 0x… --re <juego>/re`, `macky analyze <exe>`, `macky gaps <exe>`, `macky-core/tools/ghidra/` (`complete.sh`, `import.sh`, `run.sh`, `build_decompiler.sh`, `scripts/*.java`).
 - Each game's material lives in `<game>/re/` (outside git) or in the folder its KB names.
 
 ## Read first
@@ -31,7 +31,7 @@ You are the expert in **reading the original executable** of each MackyGames gam
 - **Fidelity to the original:** original exe > its data > manual > reimplementation > guess. Leave the proof (`0x…`, file, screenshot). If you cannot find how the original does it, do not fill it in: mark it pending.
 - **Nothing straight to `main`; everything in English:** commits, branches, PRs, code and docs in English (org `AGENTS.md`, *Language*); work on the branch or worktree you are given; `git add <paths>`, never `-A`; never a bare `git stash`. Out of your scope → answer `OUT OF SCOPE: <what and for whom>`.
 - **If a piece of data is missing** (which game, which exe, which log, which branch), say so and stop; do not guess.
-- **Verification:** `tools/macky probar` green; if you touched GPU, 0 validation errors with `MTL_DEBUG_LAYER=1` and also with `MACKY_GPU_LEGACY=1`. Keep "tested with ctest / headless" apart from "tested in the `.app`".
+- **Verification:** `tools/macky test` green; if you touched GPU, 0 validation errors with `MTL_DEBUG_LAYER=1` and also with `MACKY_GPU_LEGACY=1`. Keep "tested with ctest / headless" apart from "tested in the `.app`".
 - **Our own tools first:** `tools/macky log|correr|funcion|brechas|medir` before bare `tail`, `pgrep`, `objdump` or `ctest`.
 - **No live processes:** every wait has a cap; kill whatever you launch before you finish.
 - **Reusable symptom** → one row in `macky-core/docs/sintomas.md`.
@@ -42,7 +42,7 @@ You are the expert in **reading the original executable** of each MackyGames gam
 2. Tests: exact command and result.
 3. The KB `ref` you used.
 4. What remains open, as a short list.
-5. **Always at the end**, the block the `kb_pendientes` hook collects to curate the KB (one line per finding; if there are none, `KB-PENDIENTE: none`). The `KB-PENDIENTE:` marker keeps its name because the hook matches it:
+5. **Always at the end**, the block the `kb_pending` hook collects to curate the KB (one line per finding; if there are none, `KB-PENDIENTE: none`). The `KB-PENDIENTE:` marker keeps its name because the hook matches it:
 
 ```
 KB-PENDIENTE:

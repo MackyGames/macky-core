@@ -4,20 +4,20 @@ build/
 *.a
 *.metallib
 
-# Worktrees y ajustes locales de Claude Code
+# Claude Code worktrees and local settings
 .claude/worktrees/
 .claude/settings.local.json
 
-# Clones de solo lectura de proyectos de referencia (tools/referentes.sh)
+# Read-only clones of reference projects (tools/references.sh)
 /referentes/
 
-# Herramientas externas descargadas por tools/preparar.sh (Ghidra, etc.)
+# External tools downloaded by tools/prepare.sh (Ghidra, etc.)
 /.externas/
 
 # Python
 __pycache__/
 
-# Base MackyGames (macky-core/tools/plantillas/gitignore-juego)
+# MackyGames base (macky-core/tools/templates/gitignore-game)
 game/
 *.exe
 *.dll

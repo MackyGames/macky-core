@@ -1,4 +1,4 @@
-# Reusable ubuntu checks for every MackyGames repo (the repo kit, tools/plantillas/github/).
+# Reusable ubuntu checks for every MackyGames repo (the repo kit, tools/templates/github/).
 # Callers: .github/workflows/checks.yml in each repo, pinned to a macky-core commit SHA.
 # No ctest here: GitHub's macOS runners have no Metal 4. ctest runs on Esteban's Mac before each commit.
 name: checks

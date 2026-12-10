@@ -218,7 +218,7 @@ if(_macky_export_macos_min)
     target_link_options(macky_core PUBLIC "-mmacosx-version-min=${MACKY_MACOS_MIN}")
 endif()
 
-# Diagnostic export (Help > "Enviar datos de rendimiento..."): zip with deflate, build id of macky-core in info.txt.
+# Diagnostic export (Help > "Send performance data..."): zip with deflate, build id of macky-core in info.txt.
 execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
     OUTPUT_VARIABLE MACKY_CORE_GIT_HASH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT MACKY_CORE_GIT_HASH)
@@ -271,7 +271,7 @@ else()
     message(STATUS "Metal Shader Converter not found: DXIL translation disabled")
 endif()
 
-# ---- macky::prep: generic "Preparando el juego" (include/macky/shader_prep.hpp) ----------------
+# ---- macky::prep: generic "Preparing the game" (include/macky/shader_prep.hpp) ----------------
 # The D3D9 translator identity is a hash of its sources, regenerated whenever one of them changes
 # (cmake/translator_identity.cmake): cached MSL and pipeline archives are keyed by it instead of a
 # version bumped by hand.
@@ -309,9 +309,9 @@ target_sources(macky_core PRIVATE src/render_core/frontends/d3d12/d3d12_pso_list
     src/render_core/frontends/d3d12/dxil_prep_converter.cpp)
 # ---- end d3d12-msc ----
 
-# Herramientas y pruebas: ON solo si macky-core es el proyecto principal. Al entrar por
-# add_subdirectory desde un juego quedan OFF (el juego solo necesita la librería, los shaders y
-# macky_bundle_locale, que siempre se definen). Se pueden forzar con -DMACKY_BUILD_TOOLS=ON/OFF.
+# Tools and tests: ON only when macky-core is the top-level project. When a game pulls it in with
+# add_subdirectory they stay OFF (the game only needs the library, the shaders and
+# macky_bundle_locale, which are always defined). Force them with -DMACKY_BUILD_TOOLS=ON/OFF.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(_macky_main_project ON)
 else()
@@ -336,12 +336,12 @@ target_link_libraries(macky_recomp
 add_executable(macky_pso_seed tools/pso_seed.cpp)
 target_link_libraries(macky_pso_seed PRIVATE macky_core)
 
-add_executable(macky_semilla tools/semilla.cpp)
-target_link_libraries(macky_semilla PRIVATE macky_core)
+add_executable(macky_seed tools/seed.cpp)
+target_link_libraries(macky_seed PRIVATE macky_core)
 
-# Un juego no las compila por defecto, pero puede pedirlas: cmake --build build --target macky_recomp
+# A game does not build them by default, but can ask for them: cmake --build build --target macky_recomp
 if(NOT MACKY_BUILD_TOOLS)
-    set_target_properties(macky_recomp macky_pso_seed macky_semilla PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    set_target_properties(macky_recomp macky_pso_seed macky_seed PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
 
 if(MACKY_BUILD_TOOLS)
@@ -380,7 +380,7 @@ if(MACKY_BUILD_TOOLS)
     add_executable(x86_difftest_fp tools/x86_difftest_fp.cpp)
     target_link_libraries(x86_difftest_fp PRIVATE macky_core)
 
-    # Certificador: formas x86 generadas × estados, intérprete y lifter contra Rosetta (tools/x86_certify.cpp).
+    # Certifier: generated x86 forms × states, interpreter and lifter against Rosetta (tools/x86_certify.cpp).
     add_executable(x86_certify tools/x86_certify.cpp)
     target_link_libraries(x86_certify PRIVATE macky_core)
     target_compile_options(x86_certify PRIVATE -UNDEBUG)
@@ -391,7 +391,7 @@ if(MACKY_BUILD_TOOLS)
         COMMENT "x86_certify_native (x86_64, corre bajo Rosetta)")
     add_custom_target(x86_certify_native_bin ALL DEPENDS ${CMAKE_BINARY_DIR}/x86_certify_native)
     add_dependencies(x86_certify x86_certify_native_bin)
-    # Certificador x64: formas x86-64 (REX, r8-r15) × estados, intérprete y módulo nativo contra Rosetta.
+    # x64 certifier: x86-64 forms (REX, r8-r15) × states, interpreter and native module against Rosetta.
     add_executable(x64_certify tools/x64_certify.cpp)
     target_link_libraries(x64_certify PRIVATE macky_core)
     target_compile_options(x64_certify PRIVATE -UNDEBUG)
@@ -410,9 +410,9 @@ if(MACKY_BUILD_TOOLS)
 
 endif()
 
-# --- Formatos reutilizables (macky::formats) y pantalla de arranque genérica ---
-# DBPF (EA .package), BAR v6 + DXBC/hlslc (BANG), macky::boot_screen. Las pruebas y macky_formatos
-# se registran más abajo, en los bloques de MACKY_BUILD_TOOLS / MACKY_BUILD_TESTS de "formatos".
+# --- Reusable formats (macky::formats) and generic boot screen ---
+# DBPF (EA .package), BAR v6 + DXBC/hlslc (BANG), macky::boot_screen. The tests and macky_formats
+# are registered further down, in the MACKY_BUILD_TOOLS / MACKY_BUILD_TESTS "formats" blocks.
 target_sources(macky_core PRIVATE
     src/formats/dbpf.cpp
     src/formats/bar.cpp
@@ -423,22 +423,22 @@ set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FL
 target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" icucore)
 
 if(MACKY_BUILD_TOOLS)
-    # CLI de depuración: bar list|extract, dxbc info, dbpf list.
-    add_executable(macky_formatos tools/macky_formatos.cpp)
-    target_link_libraries(macky_formatos PRIVATE macky_core)
-    # Tiempo del paso de preparación D3D12 con las fixtures de las pruebas (docs/preparacion-y-cache.md).
+    # Debug CLI: bar list|extract, dxbc info, dbpf list, shaders d3d9|dxil.
+    add_executable(macky_formats tools/macky_formats.cpp)
+    target_link_libraries(macky_formats PRIVATE macky_core)
+    # Time of the D3D12 preparation step with the test fixtures (docs/preparacion-y-cache.md).
     add_executable(macky_prep_bench tools/prep_bench.cpp)
     target_link_libraries(macky_prep_bench PRIVATE macky_core)
     target_compile_definitions(macky_prep_bench PRIVATE
         MACKY_PREP_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
-    # Sonda de audio: un pitido por canal de un 5.1 (FL FR C LFE Ls Rs) para oír la salida espacial.
-    add_executable(macky_sonda_audio tools/sonda_audio.cpp)
-    target_link_libraries(macky_sonda_audio PRIVATE macky_core)
-    # Sonda de pantalla completa: ventana como la de un juego, pantalla completa nativa y si macOS la
-    # muestra Direct o Composited (docs/modo-juego.md). Toma la pantalla unos segundos: solo a mano.
-    add_executable(macky_sonda_pantalla tools/sonda_pantalla.mm)
-    set_source_files_properties(tools/sonda_pantalla.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-    target_link_libraries(macky_sonda_pantalla PRIVATE macky_core)
+    # Audio probe: one beep per channel of a 5.1 (FL FR C LFE Ls Rs) to hear the spatial output.
+    add_executable(macky_audio_probe tools/audio_probe.cpp)
+    target_link_libraries(macky_audio_probe PRIVATE macky_core)
+    # Fullscreen probe: a window like a game's, native fullscreen, and whether macOS shows it
+    # Direct or Composited (docs/modo-juego.md). Takes over the screen for a few seconds: manual only.
+    add_executable(macky_display_probe tools/display_probe.mm)
+    set_source_files_properties(tools/display_probe.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(macky_display_probe PRIVATE macky_core)
 endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to
@@ -614,12 +614,12 @@ if(MACKY_BUILD_TESTS)
     target_include_directories(test_x86_hybrid PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
     add_test(NAME x86_hybrid COMMAND test_x86_hybrid)
-    # Formas x86 generadas × 16 estados contra Rosetta, intérprete y lifter; 77 = sin Rosetta (se salta).
-    add_test(NAME x86_certify COMMAND x86_certify --conocidas ${CMAKE_SOURCE_DIR}/tools/x86_certify_conocidas.txt
-             --trabajo ${CMAKE_BINARY_DIR}/x86_certify_trabajo)
+    # Generated x86 forms × 16 states against Rosetta, interpreter and lifter; 77 = no Rosetta (skipped).
+    add_test(NAME x86_certify COMMAND x86_certify --known ${CMAKE_SOURCE_DIR}/tools/x86_certify_known.txt
+             --work ${CMAKE_BINARY_DIR}/x86_certify_work)
     set_tests_properties(x86_certify PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-    # Formas x86-64 × 16 estados contra Rosetta: intérprete x64 y módulo de X64Lifter (docs/x64-aot.md).
-    add_test(NAME x64_certify COMMAND x64_certify --trabajo ${CMAKE_BINARY_DIR}/x64_certify_trabajo)
+    # x86-64 forms × 16 states against Rosetta: x64 interpreter and X64Lifter module (docs/x64-aot.md).
+    add_test(NAME x64_certify COMMAND x64_certify --work ${CMAKE_BINARY_DIR}/x64_certify_work)
     set_tests_properties(x64_certify PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 
     # Coverage recorder: differential against the original files, Load/merge, and the steps/s bench.
@@ -1102,7 +1102,7 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_prepare PRIVATE -UNDEBUG)
     add_test(NAME prepare COMMAND test_prepare)
 
-    # Formatos: DBPF, BAR/DXBC/hlslc y pantalla de arranque (solo datos sintéticos).
+    # Formats: DBPF, BAR/DXBC/hlslc and boot screen (synthetic data only).
     foreach(_fmt_test dbpf formats_bar_dxbc boot_screen)
         add_executable(test_${_fmt_test} tests/test_${_fmt_test}.cpp)
         target_link_libraries(test_${_fmt_test} PRIVATE macky_core)
@@ -1110,15 +1110,15 @@ if(MACKY_BUILD_TESTS)
         add_test(NAME ${_fmt_test} COMMAND test_${_fmt_test})
     endforeach()
 
-    # Importer of friends' zips (tools/importar_datos_amigos.py): needs macky_pso_seed to validate pipelines.
+    # Importer of friends' zips (tools/import_friend_data): needs macky_pso_seed to validate pipelines.
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
-        add_test(NAME importar_datos_amigos
-            COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_importar_datos_amigos.py"
+        add_test(NAME import_friend_data
+            COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_import_friend_data.py"
                     "$<TARGET_FILE:macky_pso_seed>")
     endif()
 
-    # Pruebas en Python de las herramientas de preparación (las crean otros agentes; solo si existen).
+    # Python tests of the tools (registered only if the file exists).
     if(Python3_Interpreter_FOUND)
         foreach(_py test_externas test_macky_cli test_ghidra_tools test_repo_kit)
             if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${_py}.py")

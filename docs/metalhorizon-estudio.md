@@ -102,7 +102,7 @@ Study of `referentes/MetalHorizon/` (alexandreunitypro/MetalHorizon-FH6-Mac-Laun
 |---|---|---|---|---|
 | 1 | List of `xgameruntime`/XStore/licence questions per title and downloader errors (`status`/`error`) | High | `xbox-bridge` | Add to the PLAN as input for Step 4; confirm against the AoM Retold `.exe` |
 | 2 | Integrity-read test of one's own `.exe` (position per handle, `GetMappedFileName`, repeated reads) | High | `macky-core` (`win32_vfs`) | New test in `ctest` (differential against Windows behaviour) |
-| 3 | Metric of "fallback translations in steady state" and long tail of frames in `tools/macky` | High | `macky-core` | Extend `docs/medicion.md` and `tools/macky probar` |
+| 3 | Metric of "fallback translations in steady state" and long tail of frames in `tools/macky` | High | `macky-core` | Extend `docs/medicion.md` and `tools/macky test` |
 | 4 | Doctor + Autopilot (treatments with an attempt budget, visible log) | Medium | `macky-store` | Our own design; no third-party code |
 | 5 | A single button / next step on first launch | Medium | `macky-store` | UX pattern |
 | 6 | Single redaction and 3-state consent with renewable ID | Medium | `macky-core` (`shared_cache`) | Review `shared_cache` and add if missing |

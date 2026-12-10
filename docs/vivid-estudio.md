@@ -50,7 +50,7 @@ Three warnings before reading the rest:
 - *A single, shared errno → Win32 code table* for files, dstorage and UCRT, instead of converting at each call site.
 - *Tag every assumption as "Guess:"* in the doc next to the code. It fits our main rule ("nothing is invented"): a marked assumption is pending, not an invention.
 
-**Comparison with `tools/macky brechas`.** `brechas <exe>` lists imports against the real shims and does not see COM or `GetProcAddress`. VIvid adds what we are missing: classifying each import as `native (hle|host|title)` or `STUB`, counting the pending ones per DLL, and warning in the link log. Its doc has no dynamic coverage of `GetProcAddress` either.
+**Comparison with `tools/macky gaps`.** `brechas <exe>` lists imports against the real shims and does not see COM or `GetProcAddress`. VIvid adds what we are missing: classifying each import as `native (hle|host|title)` or `STUB`, counting the pending ones per DLL, and warning in the link log. Its doc has no dynamic coverage of `GetProcAddress` either.
 
 **What we do not take.** The Xbox surface (`xgameruntime`, `QueryApiImpl`, DirectStorage with physical memory) is specific to Series X; it only goes into `gta6-mac` if the target game is the Xbox build.
 
@@ -108,7 +108,7 @@ No measurement compares against Wine/D3DMetal: there is no evidence here that th
 | Topic | macky-core today | VIvid |
 |---|---|---|
 | CPU | Static to ARM64 with a hybrid fallback; never Rosetta or pure JIT | Rosetta today; arm64 on a branch |
-| HLE | `macky brechas` by imports against shims | Registry with a resolution order, `trap/zero`, census, warning at link time |
+| HLE | `macky gaps` by imports against shims | Registry with a resolution order, `trap/zero`, census, warning at link time |
 | Graphics | DirectX → Metal 4, one layer, `MTLBinaryArchive` on the legacy path | D3D12.X → Metal with zero copies; MSC; archives written once |
 | Preparation | "Preparing the game" with a per-user list and signed seeds | Prewarm on threads + warm-up from saved containers; no list or seeds |
 | Game data | Metadata only | Metadata only, except ~78 KB of BCPack tables |
@@ -199,7 +199,7 @@ minimum-precision signatures).
 5. **Both, corpus sweep** (high): `tools/macky barrer-shaders <carpeta>` that translates each
    `.bin` in `<caché>/bytecode/` (D3D9) or each DXIL in AoM's `.bar` with its captured root signature
    (D3D12) and writes `nombre \t ok|rechazado|cuelgue|tiempo \t huella|motivo \t ms`, plus
-   `comparar` with the four groups (new, REGRESSIONS, changed output, different reason). The
+   `compare` with the four groups (new, REGRESSIONS, changed output, different reason). The
    sweeps live outside the repo (they are game data).
 6. **D3D9, automatic translator version** (medium): CMake computes a hash of
    `d3d9_shader_translator.cpp`, `shader_ir*.cpp` and their headers and uses it in the key instead of

@@ -77,10 +77,10 @@ Sources for the "nothing painted around it" condition (developer reports, not Ap
 Without opening the game, with the probe (it takes over the screen for a few seconds):
 
 ```bash
-MTL_HUD_ENABLED=1 build/macky_sonda_pantalla 15
+MTL_HUD_ENABLED=1 build/macky_display_probe 15
 ```
 
-Every second it prints whether it is in full screen, the `drawableSize` against the layer's pixels, whether bars remain and `Direct`/`Composited`; at the end, in how many seconds it was `Direct`. The HUD must say the same. `build/macky_sonda_pantalla 10 ventana` is the control: in a window nothing is touched and the state comes out `desconocido` (unknown; it is only measured in full screen); the HUD says `Composited`.
+Every second it prints whether it is in full screen, the `drawableSize` against the layer's pixels, whether bars remain and `Direct`/`Composited`; at the end, in how many seconds it was `Direct`. The HUD must say the same. `build/macky_display_probe 10 ventana` is the control: in a window nothing is touched and the state comes out `desconocido` (unknown; it is only measured in full screen); the HUD says `Composited`.
 
 In the game: `MTL_HUD_ENABLED=1`, enter full screen and look at the HUD's presentation mode line (`Direct`) and the log (`[present] pantalla completa: Direct`).
 
