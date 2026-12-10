@@ -18,7 +18,7 @@ The analysis is read-only over the user's copy. Nothing extracted goes into the 
 
 ## 2. CPU (for static recompilation)
 
-This decides whether the game goes static or needs hybrid ([CPU strategy](../PLAN.md#-estrategia-de-cpu)).
+This decides whether the game goes static or needs hybrid ([CPU strategy](../PLAN.md#-cpu-strategy)).
 
 | Field | Value | Evidence |
 |---|---|---|

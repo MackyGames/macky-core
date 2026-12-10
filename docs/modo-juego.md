@@ -1,6 +1,6 @@
 # macOS Game Mode and native full screen
 
-macOS turns on Game Mode (higher CPU and GPU priority, Bluetooth at twice the polling rate) only when two things hold: the `Info.plist` declares `LSSupportsGameMode` and the game is in **native full screen**, in its own Space. Context and sources: [juegos-mac-estudio.md §3](juegos-mac-estudio.md#3-modo-juego).
+macOS turns on Game Mode (higher CPU and GPU priority, Bluetooth at twice the polling rate) only when two things hold: the `Info.plist` declares `LSSupportsGameMode` and the game is in **native full screen**, in its own Space. Context and sources: [juegos-mac-estudio.md §3](juegos-mac-estudio.md#3-game-mode).
 
 ## How a game uses it
 
