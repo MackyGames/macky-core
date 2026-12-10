@@ -15,7 +15,7 @@ Most useful files: `docs/reference/architecture.md` (sections 1–2), `docs/play
 ## 0. Summary: the five recommendations, in order
 
 1. **AoM: deliver exceptions to the guest in `X64HybridExecutor`** (current blocker at `0x143778d44`). nativeps5 does not solve it: it requires an already decrypted dump and does not document self-modifying code. It is our own work, but it is the only thing that unblocks AoM. Details in [§1.6](#16-exceptions-encrypted-and-self-modifying-code).
-2. **Persistent lazy translation ("tier-1") instead of interpreting** what the static pass did not see, for Sims 2 and AoM. It is their core mechanism and matches our hybrid rule in [PLAN.md](../PLAN.md#2-híbrida-solo-si-la-estática-falla-y-no-hay-solución) word for word. Today the interpreter eats ~72 % of the Sims 2 main thread. [§1.2](#12-unseen-code-without-an-interpreter-tier-1).
+2. **Persistent lazy translation ("tier-1") instead of interpreting** what the static pass did not see, for Sims 2 and AoM. It is their core mechanism and matches our hybrid rule in [PLAN.md](../PLAN.md#2-hybrid-only-if-static-fails-and-there-is-no-solution) word for word. Today the interpreter eats ~72 % of the Sims 2 main thread. [§1.2](#12-unseen-code-without-an-interpreter-tier-1).
 3. **Sims 2: measure by buckets before optimizing the lifter.** In nativeps5 the game's code was 0.8–7.4 % of the CPU and 70 % was waits and `yield`. Our dylib halved the hand-offs to the interpreter without raising FPS: the bottleneck may not be in the translated CPU code. [§1.8](#18-where-the-cpu-goes).
 4. **x86 lifter: flags as locals + flag liveness + move cold paths out.** Today every arithmetic instruction writes `cf/zf/sf/of/af/pf` into `X86State`, and clang cannot remove those writes because the game's memory may point at `s`. Guard every change with a differential test and a long game run. [§1.4](#14-flags-simd-and-code-quality).
 5. **AoM: x64 memory as `host = guest + bias` and an x64 lifter seeded from `.pdata`.** `X64GuestMemory` looks up the segment on every access; an x64 lifter needs translating an address to be an addition. nativeps5 translated 681,043 functions in 427 s. [§1.5](#15-guesthost-memory).
@@ -34,7 +34,7 @@ Outside the five, but already decided for when there are real threads: **softwar
 
 **macky-core today.** `X86StaticLifter::BuildCfg` (`include/macky/x86_lifter.hpp`) starts from coverage roots (`MACKY_COVERAGE`) and `extra_roots`. `macky_recomp` (`tools/macky_recomp.cpp`) only translates what the game **executed** (calls and `icall`s seen); since `93546de` also `switch` cases and vtable entries seen. An indirect `jmp` with no known target falls back to the interpreter (`X86BlockEnd::IndirectJump`). On x64 there is no lifter: `X64HybridExecutor` (`src/x64_recomp/x64_hybrid.cpp`) interprets everything.
 
-**Gap and recommendation.** We are still tied to what was played. Take two things: (a) recover jump tables statically, with re-decoding after the callers are known, in `BuildCfg`; (b) the static list of functions per `.exe` SHA-256 already proposed in [nx2apple-estudio.md §2.4](nx2apple-estudio.md#24-brechas-y-recomendación), item 1. For AoM, `.pdata` gives 217,816 functions for free: it is the natural seed for the x64 lifter.
+**Gap and recommendation.** We are still tied to what was played. Take two things: (a) recover jump tables statically, with re-decoding after the callers are known, in `BuildCfg`; (b) the static list of functions per `.exe` SHA-256 already proposed in [nx2apple-estudio.md §2.4](nx2apple-estudio.md#24-gaps-and-recommendation), item 1. For AoM, `.pdata` gives 217,816 functions for free: it is the natural seed for the x64 lifter.
 
 ### 1.2 Unseen code without an interpreter (tier-1)
 
@@ -57,7 +57,7 @@ The interpreter stays as a safety net while compiling. Do not copy nativeps5's f
 
 **nativeps5.** Accesses preserve TSO by default (`LDAPR`/`LDAPUR`/`STLUR`), unless the analysis proves the access is thread-private. They do not mention the chip's hardware TSO mode: they do it in software. It costs +18 % instructions and +9.7 % CPU. A faster version that treated the whole stack as private gave 13.6 million forbidden results in a *litmus test* (a test that looks for orderings impossible on x86); 91.5 % of stack accesses are in frames whose address escapes. `LOCK`/`XCHG`/`CMPXCHG` map to LSE atomics (`casal`, `ldaddal`, `swpal`, `caspal`). It can be relaxed per function with a reviewable file (`NPS5_TSO_RELAX_FILE`), empty by default, with physics always strict (playbook rows 44, 129, 130).
 
-**macky-core today.** x86 uses **cooperative** threads on a single host thread (`x86_hybrid.hpp`, "Cooperative guest threading"); x64 has a single guest thread (`x64_hybrid.cpp`: "LOCK: one guest thread, already atomic"). No race is possible today. [PLAN.md](../PLAN.md#reglas-que-aplican-a-las-dos) says "barriers only where analysis shows shared access", and [nx2apple-estudio.md](nx2apple-estudio.md#24-brechas-y-recomendación) proposed `GuestSyncPoint`.
+**macky-core today.** x86 uses **cooperative** threads on a single host thread (`x86_hybrid.hpp`, "Cooperative guest threading"); x64 has a single guest thread (`x64_hybrid.cpp`: "LOCK: one guest thread, already atomic"). No race is possible today. [PLAN.md](../PLAN.md#rules-that-apply-to-both) says "barriers only where analysis shows shared access", and [nx2apple-estudio.md](nx2apple-estudio.md#24-gaps-and-recommendation) proposed `GuestSyncPoint`.
 
 **Gap and recommendation.** Not urgent while we stay single-threaded. When we move to real threads (we will need them for performance), nativeps5's evidence contradicts "only where needed": the safe approach is **ordered by default and relaxed by proof**, not the other way around. I would choose their policy: ordered accesses except proven-private ones, a per-function relaxation list in the game profile, `LOCK` to LSE, and a *litmus test* in `tests/`. `GuestSyncPoint` works as a complement, not a replacement. Before that, check on macOS 26 whether the chip's TSO bit is available outside Rosetta (still open in PLAN).
 
@@ -72,7 +72,7 @@ The interpreter stays as a safety net while compiling. Do not copy nativeps5's f
 
 **macky-core today.** `X86State` (prelude of `src/x86_recomp/x86_lifter.cpp`) stores `cf, zf, sf, of, af, df` and `pf_byte` as fields of `s`; `alu_add/alu_sub/alu_logic` write them on every instruction. GPRs are already locals (`MACKY_LX_ENTER`, line ~1029) precisely because the game's memory may point at `s`; flags are not. x87 in `double`. Differential testing in `tools/x86_difftest.cpp` and `x86_difftest_fp.cpp`. On x64, SSE..SSE4.2 + AVX 128/256 in the interpreter.
 
-**Gap and recommendation (item 4).** Move flags to locals inside each body (store into `s` only at the boundaries, like the GPRs) and compute only the live ones, with the `CALL`/`RET` rule above. It is the biggest cheap saving I see in the generated code. Then, cold paths out of the hot function. Guard every change with `x86_difftest` and a long Sims 2 session (their `gather` lesson). Exact x87 as an oracle stays as in [nx2apple-estudio.md](nx2apple-estudio.md#24-brechas-y-recomendación), item 3.
+**Gap and recommendation (item 4).** Move flags to locals inside each body (store into `s` only at the boundaries, like the GPRs) and compute only the live ones, with the `CALL`/`RET` rule above. It is the biggest cheap saving I see in the generated code. Then, cold paths out of the hot function. Guard every change with `x86_difftest` and a long Sims 2 session (their `gather` lesson). Exact x87 as an oracle stays as in [nx2apple-estudio.md](nx2apple-estudio.md#24-gaps-and-recommendation), item 3.
 
 ### 1.5 Guest/host memory
 
@@ -121,7 +121,7 @@ The interpreter stays as a safety net while compiling. Do not copy nativeps5's f
 
 **macky-core today.** Same rule (nothing from the game in git; the dylib comes from the user's `.exe`, `tools/macky_recomp.cpp`). `ImageCodeHash` ties a module to its `.exe`. Missing: a typed per-game data profile for the runtime, patches checked against the original word, and the seal on derived output.
 
-**Recommendation.** It matches [nx2apple-estudio.md](nx2apple-estudio.md#24-brechas-y-recomendación), items 4 and 5; nativeps5 adds two details worth copying in design: **check the original word before patching** (never write blind) and a **profile folder validator** that rejects any unexpected file. For users: "prepare" must store relative paths (their moved-folder bug).
+**Recommendation.** It matches [nx2apple-estudio.md](nx2apple-estudio.md#24-gaps-and-recommendation), items 4 and 5; nativeps5 adds two details worth copying in design: **check the original word before patching** (never write blind) and a **profile folder validator** that rejects any unexpected file. For users: "prepare" must store relative paths (their moved-folder bug).
 
 ## 3. Measured performance (to calibrate expectations)
 
