@@ -117,8 +117,10 @@ Decision Decide(const DecisionInput& in);
 // ---- toolchain (Apple Command Line Tools) ----
 struct ToolchainInfo {
     bool available = false;
-    std::string developer_dir;  // xcode-select -p
-    std::string cxx;            // <developer_dir>/usr/bin/clang++ (never the /usr/bin shim: it opens Apple's installer)
+    std::string developer_dir;  // xcode-select -p, or the Command Line Tools when that folder has no compiler
+    std::string cxx;            // clang++ inside developer_dir (never the /usr/bin shim: it opens Apple's installer):
+                                // usr/bin/ (Command Line Tools) or Toolchains/XcodeDefault.xctoolchain/usr/bin/ (Xcode)
+    std::string sdkroot;        // macOS SDK for that clang++ (SDKROOT): Xcode's toolchain clang++ does not find it alone
     std::string why_not;        // short reason when unavailable
 };
 struct ToolchainProbe {  // injectable for tests
@@ -155,6 +157,7 @@ struct JobSpec {
     unsigned jobs = 0;         // 0 = number of cores
     int nice = 10;
     std::string cxx;           // CXX for the helper ("" = leave the environment alone)
+    std::string sdkroot;       // SDKROOT for the helper ("" = leave the environment alone)
 };
 using ProgressFn = std::function<void(const Progress&)>;  // called from the reader thread
 
