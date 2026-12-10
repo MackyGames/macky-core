@@ -5,15 +5,18 @@
 #   tools/importar_cache_diaria.sh --juego <ruta del repo del juego>      # importar (+ publicar si salio bien)
 #   tools/importar_cache_diaria.sh --juego <repo> publicar                # solo publicar la semilla de <repo>/data/
 #
-# Modo local (MACKY_MODO=local, por defecto) - NUNCA hace push:
-#   1. worktrees nuevos (juego + macky-core) en una rama cache-import-<fecha> a partir de main
-#   2. importar_datos_amigos --desde-r2 --apply (con un estado temporal)
-#   3. compila y corre ctest en ese worktree
-#   4. solo si todo pasa: commit, fast-forward de main (local), guarda el estado, borra del bucket
-#      lo importado, publica la semilla firmada y limpia los worktrees
-#   Si algo falla: deja la rama y los worktrees, escribe el log y NO toca main ni el bucket.
-# Modo pr (MACKY_MODO=pr, dentro de un checkout de CI): importa, corre ctest, crea la rama, hace push de
-#   ESA rama y abre un PR con `gh` (lo que se fusiona a mano); nunca empuja a main. Ver
+# Nothing reaches main without a PR that Esteban asks to merge (org AGENTS.md, "Branches, commits and PRs").
+# Local mode (MACKY_MODO=local, default):
+#   1. fresh worktrees (game + macky-core) on a chore/cache-import-<date> branch from main
+#   2. importar_datos_amigos --desde-r2 --apply (with a temporary state file)
+#   3. build and run ctest in that worktree
+#   4. only if everything passes: commit on the branch; if the game repo has a remote, push that branch
+#      and open a PR with `gh`, otherwise leave the branch for a local merge. Saves the import state and
+#      removes the worktrees (the branch stays). Never touches main.
+#   5. after the PR is merged: --borrar-pendientes clears the bucket and `publicar` signs the seed
+#      (commands in infra/cache-worker/README.md).
+#   If anything fails: keeps the branch and worktrees, writes the log, touches neither main nor the bucket.
+# PR mode (MACKY_MODO=pr, inside a CI checkout): same, without worktrees. See
 #   infra/cache-worker/github-actions-import.yml.example.
 #
 # Credenciales de R2 (API S3), nunca en el repo: variables R2_ACCOUNT_ID, R2_ACCESS_KEY_ID,
@@ -99,7 +102,7 @@ if [ "$CMD" = "publicar" ]; then
 fi
 
 load_r2_env
-BRANCH="cache-import-$STAMP"
+BRANCH="chore/cache-import-$STAMP"
 LOCK="$LOG_DIR/.cache-import-$GAME.lock"
 mkdir "$LOCK" 2>/dev/null || { echo "ya hay una importacion en curso ($LOCK)"; exit 0; }
 trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
@@ -141,24 +144,24 @@ ctest --test-dir "$WT_GAME/build" --output-on-failure
 
 # 4) commit en la rama
 git -C "$WT_GAME" add data
-git -C "$WT_GAME" -c user.name="macky-cache" -c user.email="cache@macky.invalid" commit -m "data: caché compartida de amigos $STAMP (pipelines y cobertura nuevos)
+git -C "$WT_GAME" -c user.name="macky-cache" -c user.email="cache@macky.invalid" commit -m "chore: import shared cache $STAMP
 
-Importado de R2 con importar_datos_amigos --desde-r2; ctest en verde."
+New pipelines and coverage imported from R2 with
+importar_datos_amigos --desde-r2; ctest green."
 
-if [ "$MODO" = "pr" ]; then
+# 5) publish the branch for review; main only moves when Esteban merges the PR
+mkdir -p "$(dirname "$STATE")"; cp "$TMP_STATE" "$STATE" 2>/dev/null || true
+if git -C "$WT_GAME" remote get-url origin >/dev/null 2>&1; then
   git -C "$WT_GAME" push origin "$BRANCH"
-  gh pr create --title "data: cache compartida $STAMP" --body "Pipelines y cobertura nuevos importados del bucket de la caché compartida. ctest en verde." --base main --head "$BRANCH"
-  mkdir -p "$(dirname "$STATE")"; cp "$TMP_STATE" "$STATE" 2>/dev/null || true
-  exit 0
+  gh pr create --repo "$(git -C "$WT_GAME" remote get-url origin | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')" \
+    --title "chore: import shared cache $STAMP" \
+    --body "New pipelines and coverage imported from the shared-cache bucket. ctest green. After merging: \`importar_datos_amigos --desde-r2 --borrar-pendientes\` and \`importar_cache_diaria.sh --juego <repo> publicar\`." \
+    --base main --head "$BRANCH"
+  echo "done: PR opened for $BRANCH (waiting for Esteban to merge it)"
+else
+  echo "done: $GAME has no remote; branch $BRANCH is ready for a local merge when Esteban asks for it"
 fi
-
-# Modo local: fast-forward de main y solo despues el estado, el borrado en R2 y la publicacion.
-git -C "$GAME_REPO" merge --ff-only "$BRANCH"
-mkdir -p "$(dirname "$STATE")"; cp "$TMP_STATE" "$STATE"
-"$WT_CORE/tools/importar_datos_amigos" --desde-r2 --borrar-pendientes --juego "$WT_GAME" --data-dir "$WT_GAME/data" --pso-seed "$SEED_TOOL" --estado "$STATE"
-if [ "$PUBLICAR" != "no" ]; then
-  publicar "$GAME_REPO" "$WT_GAME/build/macky_core/macky_semilla" || echo "AVISO: la publicacion fallo; main ya tiene los datos, repite con: $0 --juego $GAME_REPO publicar"
+if [ "$MODO" = "local" ]; then
+  git -C "$GAME_REPO" worktree remove --force "$WT_GAME"; git -C "$CORE_DIR" worktree remove --force "$WT_CORE"
+  git -C "$CORE_DIR" branch -D "$BRANCH"; rmdir "$WT_BASE" 2>/dev/null || true
 fi
-git -C "$GAME_REPO" worktree remove --force "$WT_GAME"; git -C "$CORE_DIR" worktree remove --force "$WT_CORE"
-git -C "$GAME_REPO" branch -d "$BRANCH"; git -C "$CORE_DIR" branch -D "$BRANCH"; rmdir "$WT_BASE" 2>/dev/null || true
-echo "listo: main de $GAME avanzo a $(git -C "$GAME_REPO" rev-parse --short HEAD)"

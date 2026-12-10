@@ -1,14 +1,14 @@
 # macky-core
 
-Runtime C++17 del que dependen los ports de MackyGames: traducción de CPU x86/x64 a ARM64, shims de Win32 (kernel32, user32, dsound, dinput, winmm) y DirectX (DDraw, D3D8, D3D9, DXGI/D3D12) sobre Metal 4.
+C++17 runtime the MackyGames ports depend on: x86/x64 to ARM64 CPU translation, Win32 shims (kernel32, user32, dsound, dinput, winmm) and DirectX (DDraw, D3D8, D3D9, DXGI/D3D12) on Metal 4.
 
-Parte de MackyGames: juegos clásicos de PC nativos en Mac con Apple Silicon, sin Wine ni Rosetta.
+Part of MackyGames: classic PC games running natively on Macs with Apple Silicon, without Wine or Rosetta.
 
-## Estado
+## Status
 
-En desarrollo. Arquitectura y fases en [PLAN.md](PLAN.md).
+In development. Architecture and phases in [PLAN.md](PLAN.md).
 
-## Compilar y probar
+## Build and test
 
 ```bash
 tools/preparar.sh
@@ -16,15 +16,15 @@ cmake -B build && cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Herramientas en [tools/README.md](tools/README.md).
+Tools in [tools/README.md](tools/README.md).
 
-## Cómo está hecho
+## How it is built
 
-Reglas y decisiones en [AGENTS.md](AGENTS.md).
+Rules and decisions in [AGENTS.md](AGENTS.md).
 
-## Licencia
+## License
 
-El código de este repositorio se publica bajo la [licencia MIT](LICENSE), © Lovozeto - Esteban Loboguerrero.
+The code in this repository is released under the [MIT license](LICENSE), © Lovozeto - Esteban Loboguerrero.
 
-- Los juegos, sus archivos y sus marcas son de sus dueños y no se incluyen aquí.
-- MackyGames es una marca de Lovozeto - Esteban Loboguerrero. La licencia MIT cubre el código, no el nombre ni la marca.
+- Games, their files and their trademarks belong to their owners and are not included here.
+- MackyGames is a trademark of Lovozeto - Esteban Loboguerrero. The MIT license covers the code, not the name or the mark.

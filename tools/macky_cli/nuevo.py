@@ -1,21 +1,21 @@
-"""macky nuevo: crea <juego>-mac con los archivos base de "Juego nuevo" (../AGENTS.md). No hace git init."""
+"""macky nuevo: creates <game>-mac with the base files of "Juego nuevo" (../AGENTS.md). Does not run git init."""
 import datetime
 import os
 import re
 
 from . import comun
 
-AYUDA = "Crea <juego>-mac con PLAN.md (con sus primeras tareas), README.md, LICENSE (MIT), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md y guiones/ (sin git init)."
+AYUDA = "Creates <game>-mac with PLAN.md (with its first tasks), README.md, LICENSE (MIT), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md and guiones/ (no git init)."
 
 
 def configurar(p):
-    p.add_argument("juego", help="nombre del juego (ej. 'tarzan' o 'tarzan-mac'); solo letras, números y guiones")
-    p.add_argument("--destino", metavar="CARPETA", help="carpeta donde crear <juego>-mac (por defecto la carpeta MackyGames/ del org)")
-    p.add_argument("--titulo", help="nombre legible para los textos (por defecto el nombre)")
+    p.add_argument("juego", help="game name (e.g. 'tarzan' or 'tarzan-mac'); only letters, digits and hyphens")
+    p.add_argument("--destino", metavar="CARPETA", help="folder where <game>-mac is created (defaults to the org's MackyGames/ folder)")
+    p.add_argument("--titulo", help="readable name for the texts (defaults to the name)")
 
 
 def carpeta_org():
-    """Primer ancestro de este repo que tenga AGENTS.md y macky-core/ al lado (la carpeta MackyGames/)."""
+    """First ancestor of this repo that has AGENTS.md and macky-core/ next to it (the MackyGames/ folder)."""
     d = comun.raiz_repo()
     while True:
         padre = os.path.dirname(d)
@@ -27,7 +27,7 @@ def carpeta_org():
 
 
 def plantilla(nombre, **valores):
-    """Lee tools/plantillas/<nombre> y reemplaza cada {clave} por su valor (las demás llaves quedan como están)."""
+    """Reads tools/plantillas/<nombre> and replaces each {key} with its value (other braces stay as they are)."""
     with open(os.path.join(comun.raiz_repo(), "tools", "plantillas", nombre), encoding="utf-8") as f:
         txt = f.read()
     for k, v in valores.items():
@@ -37,87 +37,87 @@ def plantilla(nombre, **valores):
 
 PLAN = """# {repo} — Plan
 
-Port nativo para macOS en Apple Silicon de *{titulo}*, a partir de la copia legal del usuario.
+Native macOS port for Apple Silicon of *{titulo}*, from the user's legal copy.
 
-## Objetivo
+## Goal
 
-Entregar un `{titulo}.app` que se juegue igual que el original. Por llenar tras la Fase 0.
+Ship a `{titulo}.app` that plays exactly like the original. To be filled in after Phase 0.
 
-## Fases
+## Phases
 
-0. **Análisis del original** (`docs/analisis.md`, desde `../macky-core/docs/plantilla-analisis.md`). Sin código ni stack antes de terminarlo.
-1. **Dependencias con dueño.** Cada dependencia del análisis termina en el `PLAN.md` de `macky-core`, `steam-bridge` o `xbox-bridge`, o queda como decisión abierta en `AGENTS.md`.
-2. Por definir con lo que salga del análisis.
+0. **Analysis of the original** (`docs/analisis.md`, from `../macky-core/docs/plantilla-analisis.md`). No code or stack before it is done.
+1. **Every dependency has an owner.** Each dependency found in the analysis ends up in the `PLAN.md` of `macky-core`, `steam-bridge` or `xbox-bridge`, or stays as an open decision in `AGENTS.md`.
+2. To be defined from what the analysis finds.
 
-## Dependencias del ecosistema
+## Ecosystem dependencies
 
-Por llenar en la Fase 0.
+To be filled in during Phase 0.
 
-## Primeras tareas
+## First tasks
 
-El tablero es GitHub Projects (`AGENTS.md` raíz, *El tablero es GitHub Projects*). Crea el repo privado `MackyGames/{repo}` y su Project con el mismo nombre, una épica "Fase 0" y estas tareas como sus sub-issues; después bórralas de aquí.
+The board is GitHub Projects (org `AGENTS.md`, *El tablero es GitHub Projects*). Create the private repo `MackyGames/{repo}` and its Project with the same name, a "Phase 0" epic and these tasks as its sub-issues; then delete them from here.
 
-- [ ] Fase 0: llenar `docs/analisis.md` con evidencia (`../macky-core/tools/macky analizar <exe> --salida docs/analisis.md` da el primer borrador).
-- [ ] Paso 4 de *Juego nuevo*: dar dueño a cada dependencia (`../macky-core/tools/macky brechas <exe>`).
-- [ ] Revisar `../macky-core/docs/sintomas.md` antes de escribir código.
-- [ ] Agregar el juego al `README.md` del org.
-- [ ] Conectar el guion de pruebas cuando el juego dibuje: ganchos y pasos en `../macky-core/docs/guion.md` (sección "Plantilla para otro juego"); medir las coordenadas y completar `guiones/arranque.txt`.
+- [ ] Phase 0: fill `docs/analisis.md` with evidence (`../macky-core/tools/macky analizar <exe> --salida docs/analisis.md` gives the first draft).
+- [ ] Step 4 of *Juego nuevo*: give every dependency an owner (`../macky-core/tools/macky brechas <exe>`).
+- [ ] Read `../macky-core/docs/sintomas.md` before writing code.
+- [ ] Add the game to the org `README.md`.
+- [ ] Hook up the test script once the game draws: hooks and steps in `../macky-core/docs/guion.md` ("Plantilla para otro juego" section); measure the coordinates and complete `guiones/arranque.txt`.
 """
 
 
 AGENTS = """# {repo}
 
-Primero lee las reglas del org en `../AGENTS.md` y el índice de síntomas en `../macky-core/docs/sintomas.md`.
+Read the org rules in `../AGENTS.md` and the symptom index in `../macky-core/docs/sintomas.md` first.
 
 @../AGENTS.md
 
-## Estado
+## Status
 
-Fase 0 pendiente ([docs/analisis.md](docs/analisis.md)). Plan en [PLAN.md](PLAN.md), pendientes en el Project `{repo}` de GitHub (org MackyGames).
+Phase 0 pending ([docs/analisis.md](docs/analisis.md)). Plan in [PLAN.md](PLAN.md), pending work in the GitHub Project `{repo}` (MackyGames org).
 
-- **Juego:** *{titulo}*. Por confirmar edición, tienda y versión.
-- **Referencia de comportamiento:** el ejecutable original ([regla principal](../AGENTS.md#regla-principal-fidelidad-al-original)).
+- **Game:** *{titulo}*. Edition, store and version to be confirmed.
+- **Behavior reference:** the original executable ([main rule](../AGENTS.md#regla-principal-fidelidad-al-original)).
 
-## Cómo correrlo
+## How to run it
 
-Pendiente.
+Pending.
 
-## Hallazgos
+## Findings
 
-Datos que solo sirven para este juego. Lo que le sirva a otro port va en `../macky-core/docs/sintomas.md`.
+Facts that only matter for this game. Anything another port can use goes to `../macky-core/docs/sintomas.md`.
 
-## Abierto
+## Open
 
-Decisiones abiertas y dependencias sin dueño (paso 4 de *Juego nuevo*).
+Open decisions and dependencies without an owner (step 4 of *Juego nuevo*).
 """
 
 
-GUIONES_README = """# Guiones de prueba de {titulo}
+GUIONES_README = """# {titulo} test scripts
 
-Un guion es un archivo de texto que el juego ejecuta solo, paso a paso (esperar, clic, tecla, captura, salir), y deja una línea `MACKY_GUION paso N ok|fallo` por paso en el log. Formato, ganchos y pasos para conectarlo: `../macky-core/docs/guion.md` (sección "Plantilla para otro juego"). Ejemplo completo: `../sims2-mac/guiones/`.
+A script is a text file the game runs by itself, step by step (wait, click, key, capture, quit), leaving one `MACKY_GUION paso N ok|fallo` line per step in the log. Format, hooks and how to wire it up: `../macky-core/docs/guion.md` ("Plantilla para otro juego" section). Full example: `../sims2-mac/guiones/`.
 
 ```bash
 ../macky-core/tools/macky correr build/<App>.app --env MACKY_GUION=$PWD/guiones/arranque.txt --hasta "MACKY_GUION fin" --fallo "MACKY_GUION .* fallo" --max 300
 ```
 
-- Las capturas quedan en `/tmp/macky_guion/` (`--env MACKY_GUION_SALIDA=<carpeta>` para cambiarlo); nunca en el repo.
-- Las coordenadas de `clic` son las del juego (back buffer), no las de la ventana del Mac: anota arriba de cada guion el tamaño para el que se midieron.
-- Prefiere `esperar_log`, `esperar_estado` o `esperar_draws` a `esperar Ns`: el tiempo a ciegas se rompe cuando cambian las cargas.
+- Captures go to `/tmp/macky_guion/` (`--env MACKY_GUION_SALIDA=<folder>` to change it); never into the repo.
+- `clic` coordinates are the game's (back buffer), not the Mac window's: note at the top of each script the size they were measured for.
+- Prefer `esperar_log`, `esperar_estado` or `esperar_draws` over `esperar Ns`: blind timing breaks when load times change.
 
-| Guion | Qué prueba |
+| Script | What it tests |
 |---|---|
-| `arranque.txt` | Arranca, espera el primer cuadro con dibujo, captura y sale |
+| `arranque.txt` | Starts, waits for the first frame that draws, captures it and quits |
 """
 
-GUION_ARRANQUE = """# Arranca {titulo}, espera el primer cuadro con dibujo, lo captura y sale. Ver guiones/README.md.
-# Coordenadas medidas para la ventana de: (por medir)
+GUION_ARRANQUE = """# Starts {titulo}, waits for the first frame that draws, captures it and quits. See guiones/README.md.
+# Coordinates measured for a window of: (to be measured)
 
 tope 120s
-esperar 1 cuadros            # primer Present que dibujó algo
-esperar 60 cuadros           # que asiente
+esperar 1 cuadros            # first Present that drew something
+esperar 60 cuadros           # let it settle
 captura {nombre}_arranque.png
-# clic <x> <y>               # siguiente pantalla clave del juego
-# esperar_draws 500 120s     # una escena pesada ya en pantalla
+# clic <x> <y>               # next key screen of the game
+# esperar_draws 500 120s     # a heavy scene already on screen
 # captura {nombre}_escena.png
 salir
 """
@@ -128,23 +128,23 @@ def ejecutar(args):
     if nombre.endswith("-mac"):
         nombre = nombre[:-4]
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", nombre):
-        print("nombre inválido '%s': usa letras minúsculas, números y guiones (sin espacios ni rutas)" % args.juego)
+        print("invalid name '%s': use lowercase letters, digits and hyphens (no spaces or paths)" % args.juego)
         return 2
     repo = nombre + "-mac"
     destino = comun.expandir(args.destino) if args.destino else carpeta_org()
     if not destino:
-        print("no encontré la carpeta MackyGames/ (AGENTS.md + macky-core/); pasa --destino")
+        print("could not find the MackyGames/ folder (AGENTS.md + macky-core/); pass --destino")
         return 2
     if not os.path.isdir(destino):
-        print("la carpeta destino no existe: %s" % destino)
+        print("destination folder does not exist: %s" % destino)
         return 2
     ruta = os.path.join(destino, repo)
     if os.path.lexists(ruta):
-        print("ya existe %s; no se toca" % ruta)
+        print("%s already exists; left untouched" % ruta)
         return 1
     ruta_analisis = os.path.join(comun.raiz_repo(), "docs", "plantilla-analisis.md")
     if not os.path.isfile(ruta_analisis):
-        print("falta %s" % ruta_analisis)
+        print("missing %s" % ruta_analisis)
         return 2
     titulo = args.titulo or nombre
     with open(ruta_analisis, encoding="utf-8") as f:
@@ -165,8 +165,8 @@ def ejecutar(args):
     for rel, txt in archivos.items():
         with open(os.path.join(ruta, rel), "x", encoding="utf-8") as f:
             f.write(txt)
-    print("creado %s" % ruta)
+    print("created %s" % ruta)
     for rel in archivos:
         print("  " + rel)
-    print("Sin git init. Pasos 3 a 7 de 'Juego nuevo' siguen abiertos (análisis, dueños, síntomas, README del org, guion de pruebas).")
+    print("No git init. Steps 3 to 7 of 'Juego nuevo' are still open (analysis, owners, symptoms, org README, test script).")
     return 0
