@@ -1,153 +1,153 @@
-# Estudio nativeps5: qué tomar para la CPU de `macky-core`
+# nativeps5 study: what to take for the `macky-core` CPU
 
-nativeps5 traduce por adelantado el código x86-64 de juegos de PS5 a un programa arm64 de macOS, sin JIT ni intérprete. Es el par más cercano a lo que hacemos (x86-64 → ARM64 en Apple Silicon, Metal 4, juegos que el usuario trae). Este documento sirve para decidir: cada punto dice qué hacen, qué hacemos hoy, la brecha y qué haría yo. Prioridad: lo que desbloquea a *AoM Retold* (x64) y lo que acelera a *The Sims 2* (x86, 4,5–5,6 FPS hoy, [KANBAN.md](../KANBAN.md), "In progress").
+nativeps5 translates the x86-64 code of PS5 games ahead of time into a macOS arm64 program, with no JIT and no interpreter. It is the closest peer to what we do (x86-64 → ARM64 on Apple Silicon, Metal 4, games the user brings). This document is for making decisions: each point says what they do, what we do today, the gap, and what I would do. Priority: whatever unblocks *AoM Retold* (x64) and whatever speeds up *The Sims 2* (x86, 4.5–5.6 FPS today, [KANBAN.md](../KANBAN.md), "In progress").
 
-Los hechos de referencia, con su fuente exacta, están en la KB: `knowledge/nativeps5/cpu-translation-and-runtime.md` y `knowledge/nativeps5/game-data-gpu-and-components.md` (`kb search "tier-1"`, `kb search "tso"`). La KB global no cubre traducción binaria; todo sale de la fuente de abajo y del código de `macky-core`.
+The reference facts, with their exact source, are in the KB: `knowledge/nativeps5/cpu-translation-and-runtime.md` and `knowledge/nativeps5/game-data-gpu-and-components.md` (`kb search "tier-1"`, `kb search "tso"`). The global KB does not cover binary translation; everything comes from the source below and from the `macky-core` code.
 
-## Fuente
+## Source
 
-| Alias | Qué es |
+| Alias | What it is |
 |---|---|
-| `NPS5` | `referentes/nativeps5/` (computerguy526/nativeps5, commit `1c99ed5`, GPL-2.0-only). Repo paraguas: docs, perfiles por juego, scripts, parches de Mesa. **El traductor no está aquí**: vive en el componente `nativeps5-recomp`, que no se clonó. Lo que digo del traductor sale de los docs del paraguas, que citan sus archivos (`pkg/disasm/cfg.go`, `carry_liveness.go`, `pkg/lifter/arm64_lifter_tso.go`, `nps5_tier1.c`) |
+| `NPS5` | `referentes/nativeps5/` (computerguy526/nativeps5, commit `1c99ed5`, GPL-2.0-only). Umbrella repo: docs, per-game profiles, scripts, Mesa patches. **The translator is not here**: it lives in the `nativeps5-recomp` component, which was not cloned. What I say about the translator comes from the umbrella repo's docs, which cite its files (`pkg/disasm/cfg.go`, `carry_liveness.go`, `pkg/lifter/arm64_lifter_tso.go`, `nps5_tier1.c`) |
 
-Archivos más útiles: `docs/reference/architecture.md` (secciones 1–2), `docs/playbook.md` (filas 44, 45, 86, 87, 127–131, 145), `docs/learnings.md`, `CHANGELOG.md` (v1.4.1, v1.4.2, v1.1), `games/README.md`, `README.md`, `NOTICE`, `components.lock`.
+Most useful files: `docs/reference/architecture.md` (sections 1–2), `docs/playbook.md` (rows 44, 45, 86, 87, 127–131, 145), `docs/learnings.md`, `CHANGELOG.md` (v1.4.1, v1.4.2, v1.1), `games/README.md`, `README.md`, `NOTICE`, `components.lock`.
 
-## 0. Resumen: las cinco recomendaciones, en orden
+## 0. Summary: the five recommendations, in order
 
-1. **AoM: entregar excepciones al invitado en `X64HybridExecutor`** (bloqueo actual en `0x143778d44`). nativeps5 no lo resuelve: exige un volcado ya descifrado y no documenta código automodificable. Es trabajo nuestro, pero es lo único que destraba AoM. Detalle en [§1.6](#16-excepciones-código-cifrado-y-automodificable).
-2. **Traducción perezosa persistente ("tier-1") en lugar de interpretar** lo que el estático no vio, para Sims 2 y AoM. Es su mecanismo central y encaja palabra por palabra con nuestra regla híbrida de [PLAN.md](../PLAN.md#2-híbrida-solo-si-la-estática-falla-y-no-hay-solución). Hoy el intérprete se come ~72 % del hilo principal de Sims 2. [§1.2](#12-código-no-visto-sin-intérprete-tier-1).
-3. **Sims 2: medir por cubetas antes de optimizar el lifter.** En nativeps5 el código del juego era 0,8–7,4 % de la CPU y el 70 % eran esperas y `yield`. Nuestro dylib bajó a la mitad los traspasos al intérprete sin subir los FPS: el cuello puede no estar en la CPU traducida. [§1.8](#18-dónde-se-va-la-cpu).
-4. **Lifter x86: flags como locales + liveness de flags + sacar los caminos fríos.** Hoy cada instrucción aritmética escribe `cf/zf/sf/of/af/pf` en `X86State`, y clang no puede borrar esas escrituras porque la memoria del juego puede apuntar a `s`. Proteger cada cambio con prueba diferencial y una corrida larga del juego. [§1.4](#14-flags-simd-y-calidad-del-código).
-5. **AoM: memoria x64 como `host = guest + sesgo` y un lifter x64 sembrado desde `.pdata`.** `X64GuestMemory` busca el segmento en cada acceso; un lifter x64 necesita que traducir una dirección sea una suma. nativeps5 tradujo 681 043 funciones en 427 s. [§1.5](#15-memoria-invitadohost).
+1. **AoM: deliver exceptions to the guest in `X64HybridExecutor`** (current blocker at `0x143778d44`). nativeps5 does not solve it: it requires an already decrypted dump and does not document self-modifying code. It is our own work, but it is the only thing that unblocks AoM. Details in [§1.6](#16-exceptions-encrypted-and-self-modifying-code).
+2. **Persistent lazy translation ("tier-1") instead of interpreting** what the static pass did not see, for Sims 2 and AoM. It is their core mechanism and matches our hybrid rule in [PLAN.md](../PLAN.md#2-hybrid-only-if-static-fails-and-there-is-no-solution) word for word. Today the interpreter eats ~72 % of the Sims 2 main thread. [§1.2](#12-unseen-code-without-an-interpreter-tier-1).
+3. **Sims 2: measure by buckets before optimizing the lifter.** In nativeps5 the game's code was 0.8–7.4 % of the CPU and 70 % was waits and `yield`. Our dylib halved the hand-offs to the interpreter without raising FPS: the bottleneck may not be in the translated CPU code. [§1.8](#18-where-the-cpu-goes).
+4. **x86 lifter: flags as locals + flag liveness + move cold paths out.** Today every arithmetic instruction writes `cf/zf/sf/of/af/pf` into `X86State`, and clang cannot remove those writes because the game's memory may point at `s`. Guard every change with a differential test and a long game run. [§1.4](#14-flags-simd-and-code-quality).
+5. **AoM: x64 memory as `host = guest + bias` and an x64 lifter seeded from `.pdata`.** `X64GuestMemory` looks up the segment on every access; an x64 lifter needs translating an address to be an addition. nativeps5 translated 681,043 functions in 427 s. [§1.5](#15-guesthost-memory).
 
-Fuera de las cinco, pero ya decidido para cuando haya hilos reales: **TSO por software con lista de relajación por función** ([§1.3](#13-orden-de-memoria-tso)).
-
----
-
-## 1. CPU: traducción x86-64 → arm64
-
-### 1.1 Descubrimiento de código y saltos indirectos
-
-**nativeps5.** Grafo de control estático sobre el ELF completo (`pkg/disasm/cfg.go`). Hallazgos que costaron caro:
-- Tablas de salto cuyo registro base lo carga **el llamador** (un despachador de intérprete *threaded* sin `LEA` en su propio CFG): se resuelven anotando la base de cola y **re-decodificando cuando ya se conocen los llamadores**. El descubrimiento depende del orden. Ese arreglo sumó 975 funciones y quitó un `FATAL unresolved jump` (playbook, fila 86).
-- Funciones empaquetadas sin alinear: `-packed-layout` y semilla después de cada `UD2` (`NPS5_SEED_AFTER_UD2`). MMX u otras formas raras solo con `-allow-unsupported` en el perfil del juego (CHANGELOG v1.4.1).
-
-**macky-core hoy.** `X86StaticLifter::BuildCfg` (`include/macky/x86_lifter.hpp`) parte de raíces de cobertura (`MACKY_COVERAGE`) y `extra_roots`. `macky_recomp` (`tools/macky_recomp.cpp`) solo traduce lo que el juego **ejecutó** (llamadas e `icall` vistas); desde `93546de` también casos de `switch` y entradas de vtable vistas. Un `jmp` indirecto sin destino conocido cae al intérprete (`X86BlockEnd::IndirectJump`). En x64 no hay lifter: `X64HybridExecutor` (`src/x64_recomp/x64_hybrid.cpp`) interpreta todo.
-
-**Brecha y recomendación.** Seguimos atados a lo que se jugó. Tomar dos cosas: (a) recuperar tablas de salto estáticamente, con re-decodificación tras conocer llamadores, en `BuildCfg`; (b) la lista estática de funciones por SHA-256 del `.exe` que ya propuso [nx2apple-estudio.md §2.4](nx2apple-estudio.md#24-brechas-y-recomendación), punto 1. Para AoM, `.pdata` da 217 816 funciones gratis: es la semilla natural del lifter x64.
-
-### 1.2 Código no visto sin intérprete (tier-1)
-
-**nativeps5.** No hay intérprete. Si en ejecución aparece una función que el estático no vio, el programa **lanza el mismo traductor offline**, compila esa función, la guarda en disco ("tier-1") y sigue. Un fallo se compiló en 4,1 s. Cada fallo queda en `tier1_misses.jsonl` con un campo `detail`. Lecciones (playbook filas 86–87, CHANGELOG v1.4.2):
-- Si el traductor no está, el juego muere (`translator_spawn_failed`). Ahora el build copia el traductor dentro de su carpeta de salida (`<out>/tier1_bin/`).
-- El programa guarda rutas absolutas al traductor y su caché: mover la carpeta rompe el primer fallo (problema abierto).
-
-**macky-core hoy.** Lo no traducido lo corre el intérprete de `X86HybridExecutor` (`src/x86_recomp/x86_hybrid.cpp`), cada vez. Para aprender lo que falta hay que volver a jugar con `MACKY_COVERAGE` y correr `macky_recomp` a mano. `WriteStaticCacheIfDecrypted` (`x86_hybrid.cpp`, ~línea 1307) guarda el `.text` descifrado, pero nada lo vuelve a traducir solo. Según el KANBAN, tras ~45 G pasos el hilo 1001 pasa ~72 % en `RunLoop` y ~22 % en `IsGuestRangeMapped`, los dos del intérprete.
-
-**Brecha y recomendación (punto 2 del resumen).** Implementar tier-1 sin cambiar la regla de producción:
-1. El intérprete cuenta entradas a funciones sin código nativo. Al pasar un umbral, encola la VA.
-2. Un hilo de fondo levanta esa función con `X86StaticLifter`, compila un dylib pequeño (los chunks y `WriteIfChanged` de `macky_recomp` ya existen), lo carga con `dlopen` y registra sus entradas. Mientras tanto, sigue el intérprete.
-3. Cada fallo va a `tier1_misses.tsv` en la carpeta de caché del usuario (VA, motivo, hash de los bytes). El próximo `macky_recomp` lo une al dylib principal. Así la segunda sesión ya no interpreta.
-4. Rutas relativas a la carpeta de caché, no absolutas. El lifter vive dentro del runtime (no un binario externo que se pueda borrar).
-5. Para AoM, la clave es el **hash de los bytes descifrados**, y el disparador natural es `NtFlushInstructionCache` (el anti-tamper lo llama justo antes de saltar al código descifrado).
-
-El intérprete se queda como red de seguridad mientras compila. No copiar lo fatal de nativeps5.
-
-### 1.3 Orden de memoria (TSO)
-
-**nativeps5.** Accesos que preservan TSO por defecto (`LDAPR`/`LDAPUR`/`STLUR`), salvo que el análisis pruebe que el acceso es privado del hilo. No mencionan el modo TSO por hardware del chip: lo hacen por software. Cuesta +18 % de instrucciones y +9,7 % de CPU. Una versión más rápida que trataba toda la pila como privada dio 13,6 millones de resultados prohibidos en un *litmus test* (prueba que busca ordenamientos imposibles en x86); el 91,5 % de los accesos a pila están en marcos cuya dirección se escapa. `LOCK`/`XCHG`/`CMPXCHG` van a atómicos LSE (`casal`, `ldaddal`, `swpal`, `caspal`). Se puede relajar por función con un archivo revisable (`NPS5_TSO_RELAX_FILE`), vacío por defecto, con la física siempre estricta (playbook filas 44, 129, 130).
-
-**macky-core hoy.** x86 usa hilos **cooperativos** en un solo hilo del host (`x86_hybrid.hpp`, "Cooperative guest threading"); x64 tiene un solo hilo invitado (`x64_hybrid.cpp`: "LOCK: one guest thread, already atomic"). Hoy no hay carrera posible. [PLAN.md](../PLAN.md#reglas-que-aplican-a-las-dos) dice "barreras solo donde el análisis muestre acceso compartido" y [nx2apple-estudio.md](nx2apple-estudio.md#24-brechas-y-recomendación) propuso `GuestSyncPoint`.
-
-**Brecha y recomendación.** No urge mientras sigamos en un solo hilo. Cuando pasemos a hilos reales (lo vamos a necesitar por rendimiento), la evidencia de nativeps5 contradice el "solo donde haga falta": lo seguro es **ordenado por defecto y relajado por prueba**, no al revés. Elegiría su política: accesos ordenados salvo privados probados, lista de relajación por función en el perfil del juego, `LOCK` a LSE y un *litmus test* en `tests/`. `GuestSyncPoint` sirve como complemento, no como reemplazo. Antes de eso, comprobar en macOS 26 si el bit TSO del chip está disponible fuera de Rosetta (sigue abierto en PLAN).
-
-### 1.4 Flags, SIMD y calidad del código
-
-**nativeps5.**
-- **Liveness de flags** ya incluida: `CALL` mata CF/OF/ZF/SF/PF/AF; `RET`/`UD2`/`HLT` no dejan flags vivas; tampoco una llamada de cola (playbook fila 128).
-- **Liveness de carriles vectoriales:** de 5,05 a 1,84 instrucciones del host por instrucción x86 en un microbenchmark, pero olvidó el registro índice de un `gather` y el juego se cayó a los 50–60 s. Regla que sacaron: todo cambio del traductor pasa por una corrida larga del juego.
-- AVX2 y FMA (`VPERMD`, `VPGATHERQD`, `VFMADDSUB`). Un *fuzzer* diferencial contra Rosetta encontró `VPHMINPOSUW`, `VPERMILPD` y `VRCPSS` mal traducidas. Corpus oráculo de FEX-Emu en cada cambio.
-- Sacar los caminos fríos a otra sección (`-cold-outline`): −15,7 a −19,6 % de instrucciones calientes.
-- x87: no lo documentan (PS5 compila con SSE).
-
-**macky-core hoy.** `X86State` (prelude de `src/x86_recomp/x86_lifter.cpp`) guarda `cf, zf, sf, of, af, df` y `pf_byte` como campos de `s`; `alu_add/alu_sub/alu_logic` los escriben en cada instrucción. Los GPR ya son locales (`MACKY_LX_ENTER`, línea ~1029) justamente porque la memoria del juego puede apuntar a `s`; las flags no. x87 en `double`. Prueba diferencial en `tools/x86_difftest.cpp` y `x86_difftest_fp.cpp`. En x64, SSE..SSE4.2 + AVX 128/256 en el intérprete.
-
-**Brecha y recomendación (punto 4).** Mover las flags a locales dentro de cada cuerpo (guardar en `s` solo en las fronteras, como los GPR) y calcular solo las que estén vivas, con la regla de `CALL`/`RET` de arriba. Es el mayor ahorro barato que veo en el código generado. Después, caminos fríos fuera de la función caliente. Proteger cada cambio con `x86_difftest` y una sesión larga de Sims 2 (su lección del `gather`). El x87 exacto como oráculo sigue como en [nx2apple-estudio.md](nx2apple-estudio.md#24-brechas-y-recomendación), punto 3.
-
-### 1.5 Memoria invitado/host
-
-**nativeps5.** El mapeo identidad es imposible en macOS arm64: las bases bajas caen en el `__PAGEZERO` de 4 GiB, `0x2_0000_0000` es la caché compartida de dyld y `0x10_0000_0000` una reserva de la GPU. Regla: **host = guest + un sesgo constante (2^40)**, una sola vista contigua. Traducir es una suma, nunca una búsqueda, y el nulo sigue nulo. Páginas del host de 16 KiB contra 4 KiB del invitado: un acceso atrapado se ejecuta sobre un mapeo alias (~3 µs, 86 formas de instrucción probadas). macOS cuenta una página una vez por mapeo: los alias inflan el *footprint* (architecture.md §2, memory.md).
-
-**macky-core hoy.** x86 ya lo hace: `GuestMemory` reserva 4 GiB planos (`kSpan`) y el código levantado usa `guest_mem + a` sin comprobar. x64 no: `X64GuestMemory` (`include/macky/x64_recomp/x64_hybrid.hpp`) es una lista de segmentos y cada `Read`/`Write` busca el suyo.
-
-**Brecha y recomendación (punto 5).** Antes del lifter x64, reemplazar `X64GuestMemory` por una reserva grande con sesgo constante (`host = guest + base`), al estilo de nativeps5, con `PROT_NONE` donde no hay nada mapeado y el fallo convertido en excepción del invitado (lo que exige el punto 1). Ojo con el *footprint* si se agregan alias.
-
-### 1.6 Excepciones, código cifrado y automodificable
-
-**nativeps5.** Parte de un volcado descifrado: nunca ve código cifrado y no documenta código automodificable. En el host sí tiene un manejador de fallos para las vigilancias de escritura de la GPU, con pilas de señal alternas protegidas (256 KiB por hilo) para que un fallo dentro del manejador no las desborde (CHANGELOG v1.1). No hay nada sobre entregar excepciones al código del juego.
-
-**macky-core hoy.** `X64HybridExecutor` arma `KiUserExceptionDispatcher` y el puntero `Wow64PrepareForException` como en Windows, pero **no entrega excepciones al invitado** (`x64_hybrid.hpp`, líneas ~222–234). AoM para en `0x143778d44` con un opcode inválido justo después de `NtProtectVirtualMemory` + `NtFlushInstructionCache` ([aomretold-mac/AGENTS.md](../../aomretold-mac/AGENTS.md), "Abierto").
-
-**Brecha y recomendación (punto 1).** Trabajo propio, sin referente aquí: al `#UD` (y luego a los fallos de memoria), armar `EXCEPTION_RECORD` + `CONTEXT` en la pila del invitado, llamar al gancho de `Wow64PrepareForException` si está puesto y después `RtlDispatchException` sobre `.pdata`. Confirmar antes desensamblando el gancho `0x143896b99`, como ya dice el Kanban de AoM. Para nuestro x86, el mecanismo `verify_ranges` de `LiftOptions` (comparar bytes al entrar) ya cubre código que se reescribe; para x64, el tier-1 con clave por hash de bytes descifrados (§1.2) es el equivalente.
-
-### 1.7 Runtime: SO, hilos, GPU, audio y entrada
-
-| Área | nativeps5 | macky-core | Qué haría |
-|---|---|---|---|
-| SO | HLE en la frontera de llamada: ~1 300 exportaciones (kernel, libc, pad, audio) del fork de AnyPS5, compiladas arm64 y enlazadas | Igual en espíritu: shims nativos (`win32_shims`, `x64_shims_crt.cpp`, `x86_shims_*`) | Nada nuevo. Su dato útil: adelgazar shims calientes (malloc+free 13,4 → 6,8 ns, reloj 16,1 → 2,9 ns). Revisar `HeapAlloc` y el reloj virtual en Sims 2 con esa vara |
-| Hilos | pthreads reales con nombre; hilos que alimentan la GPU con QoS de tiempo real (−6 % de tiempo de cuadro); `_umtx_op` WAIT/WAKE | Cooperativos sobre un hilo (x86), un hilo (x64) | Al pasar a hilos reales: nombrarlos, QoS por rol y *back-off* en los `yield` (ver §1.8). Su TLS "rápido" causó un *use-after-free*: no reinventar TLS sin pruebas |
-| Memoria | Sesgo constante, límite propio de memoria (salida 86 a 37/48 de la RAM) | x86 plano; x64 por segmentos | §1.5. El límite propio es buena idea para AoM (36 GB de datos) |
-| GPU | AGC → Kyty o AnyPS5 → Vulkan → KosmicKrisp (Mesa) → Metal 4 | D3D9/D3D12 directo a Metal 4, una sola capa | **No copiar la pila Vulkan.** Ellos la aceptan porque Kyty ya existía; nuestra regla de una sola capa sigue en pie |
-| Audio / entrada | Audio por las librerías de AnyPS5; mandos por SDL (DualSense con hápticos) | `dsound`/`winmm`, `dinput8` sobre SDL | Nada que cambiar |
-
-### 1.8 Dónde se va la CPU
-
-**nativeps5.** En un nivel de ASTRO BOT el código del juego era **7,4 %** de la CPU del proceso (otra muestra: 0,8 %), y **70 %** eran esperas, despertares y `yield` del kernel. Había 60–95 mil `scePthreadYield` por cuadro; un *back-off* de 50 µs bajó la CPU. Optimizar el código del juego "no puede mover el cuadro" (playbook filas 127, 145; learnings "Game-side CPU patches"). En niveles de 5 000 draws el cuello era un *lock* lector-escritor más dos búsquedas en mapas por cada lectura de memoria del invitado en el back-end gráfico: de 87–146 µs a 9–12 µs por draw (frame-rate.md, "CPU-bound levels").
-
-**macky-core hoy.** El KANBAN dice que el dylib `93546de` bajó los traspasos al intérprete de 42 M a 22 M sin mejorar los FPS a la vista. `docs/medicion.md` define las métricas pero no hay un reparto por cubetas.
-
-**Recomendación (punto 3).** Antes de más trabajo en el lifter, una corrida de Sims 2 en el barrio con Time Profiler y cubetas fijas: intérprete, código levantado, shims, `x86_d3d9_bridge`, esperas y `yield` del planificador cooperativo, y tiempo de GPU. Si las esperas o el puente D3D9 dominan, el punto 4 espera. Es barato y evita lo que nativeps5 documenta varias veces: optimizar lo que no limita el cuadro.
+Outside the five, but already decided for when there are real threads: **software TSO with a per-function relaxation list** ([§1.3](#13-memory-ordering-tso)).
 
 ---
 
-## 2. Motor genérico, datos por juego y "preparar el juego"
+## 1. CPU: x86-64 → arm64 translation
+
+### 1.1 Code discovery and indirect jumps
+
+**nativeps5.** Static control-flow graph over the whole ELF (`pkg/disasm/cfg.go`). Findings that were expensive to get:
+- Jump tables whose base register is loaded by **the caller** (a *threaded* interpreter dispatcher with no `LEA` in its own CFG): they are resolved by recording the tail base and **re-decoding once the callers are known**. Discovery depends on order. That fix added 975 functions and removed a `FATAL unresolved jump` (playbook, row 86).
+- Packed, unaligned functions: `-packed-layout` and a seed after every `UD2` (`NPS5_SEED_AFTER_UD2`). MMX or other rare forms only with `-allow-unsupported` in the game profile (CHANGELOG v1.4.1).
+
+**macky-core today.** `X86StaticLifter::BuildCfg` (`include/macky/x86_lifter.hpp`) starts from coverage roots (`MACKY_COVERAGE`) and `extra_roots`. `macky_recomp` (`tools/macky_recomp.cpp`) only translates what the game **executed** (calls and `icall`s seen); since `93546de` also `switch` cases and vtable entries seen. An indirect `jmp` with no known target falls back to the interpreter (`X86BlockEnd::IndirectJump`). On x64 there is no lifter: `X64HybridExecutor` (`src/x64_recomp/x64_hybrid.cpp`) interprets everything.
+
+**Gap and recommendation.** We are still tied to what was played. Take two things: (a) recover jump tables statically, with re-decoding after the callers are known, in `BuildCfg`; (b) the static list of functions per `.exe` SHA-256 already proposed in [nx2apple-estudio.md §2.4](nx2apple-estudio.md#24-gaps-and-recommendation), item 1. For AoM, `.pdata` gives 217,816 functions for free: it is the natural seed for the x64 lifter.
+
+### 1.2 Unseen code without an interpreter (tier-1)
+
+**nativeps5.** There is no interpreter. If a function the static pass did not see shows up at runtime, the program **launches the same offline translator**, compiles that function, saves it to disk ("tier-1") and continues. One miss compiled in 4.1 s. Every miss is recorded in `tier1_misses.jsonl` with a `detail` field. Lessons (playbook rows 86–87, CHANGELOG v1.4.2):
+- If the translator is missing, the game dies (`translator_spawn_failed`). Now the build copies the translator into its output folder (`<out>/tier1_bin/`).
+- The program stores absolute paths to the translator and its cache: moving the folder breaks the first miss (open problem).
+
+**macky-core today.** Whatever is not translated is run by the `X86HybridExecutor` interpreter (`src/x86_recomp/x86_hybrid.cpp`), every time. To learn what is missing you have to play again with `MACKY_COVERAGE` and run `macky_recomp` by hand. `WriteStaticCacheIfDecrypted` (`x86_hybrid.cpp`, ~line 1307) saves the decrypted `.text`, but nothing re-translates it automatically. According to the KANBAN, after ~45 G steps thread 1001 spends ~72 % in `RunLoop` and ~22 % in `IsGuestRangeMapped`, both in the interpreter.
+
+**Gap and recommendation (summary item 2).** Implement tier-1 without changing the production rule:
+1. The interpreter counts entries into functions with no native code. Past a threshold, it queues the VA.
+2. A background thread lifts that function with `X86StaticLifter`, compiles a small dylib (the chunks and `WriteIfChanged` from `macky_recomp` already exist), loads it with `dlopen` and registers its entries. Meanwhile, the interpreter keeps going.
+3. Every miss goes to `tier1_misses.tsv` in the user's cache folder (VA, reason, hash of the bytes). The next `macky_recomp` merges it into the main dylib. That way the second session no longer interprets.
+4. Paths relative to the cache folder, not absolute. The lifter lives inside the runtime (not an external binary that could be deleted).
+5. For AoM, the key is the **hash of the decrypted bytes**, and the natural trigger is `NtFlushInstructionCache` (the anti-tamper calls it right before jumping into the decrypted code).
+
+The interpreter stays as a safety net while compiling. Do not copy nativeps5's fatal behavior.
+
+### 1.3 Memory ordering (TSO)
+
+**nativeps5.** Accesses preserve TSO by default (`LDAPR`/`LDAPUR`/`STLUR`), unless the analysis proves the access is thread-private. They do not mention the chip's hardware TSO mode: they do it in software. It costs +18 % instructions and +9.7 % CPU. A faster version that treated the whole stack as private gave 13.6 million forbidden results in a *litmus test* (a test that looks for orderings impossible on x86); 91.5 % of stack accesses are in frames whose address escapes. `LOCK`/`XCHG`/`CMPXCHG` map to LSE atomics (`casal`, `ldaddal`, `swpal`, `caspal`). It can be relaxed per function with a reviewable file (`NPS5_TSO_RELAX_FILE`), empty by default, with physics always strict (playbook rows 44, 129, 130).
+
+**macky-core today.** x86 uses **cooperative** threads on a single host thread (`x86_hybrid.hpp`, "Cooperative guest threading"); x64 has a single guest thread (`x64_hybrid.cpp`: "LOCK: one guest thread, already atomic"). No race is possible today. [PLAN.md](../PLAN.md#rules-that-apply-to-both) says "barriers only where analysis shows shared access", and [nx2apple-estudio.md](nx2apple-estudio.md#24-gaps-and-recommendation) proposed `GuestSyncPoint`.
+
+**Gap and recommendation.** Not urgent while we stay single-threaded. When we move to real threads (we will need them for performance), nativeps5's evidence contradicts "only where needed": the safe approach is **ordered by default and relaxed by proof**, not the other way around. I would choose their policy: ordered accesses except proven-private ones, a per-function relaxation list in the game profile, `LOCK` to LSE, and a *litmus test* in `tests/`. `GuestSyncPoint` works as a complement, not a replacement. Before that, check on macOS 26 whether the chip's TSO bit is available outside Rosetta (still open in PLAN).
+
+### 1.4 Flags, SIMD and code quality
 
 **nativeps5.**
-- Todo lo de un juego vive en `games/<title id>/`; el código lee el perfil y nunca menciona un juego. Un `scripts/check.sh` acepta solo los archivos permitidos (games/README.md).
-- `game.tsv` tipado por `schema.tsv`. `patches.py` es **solo datos** (`ast.literal_eval`), parchea el binario **traducido**, nunca el volcado: entrada de función + desplazamiento + palabra original **comprobada** + palabra nueva, atado al *build ID*; vuelve a firmar.
-- Reemplazos de funciones del juego por dirección + sha256 en un JSON por título; con otro build, `nps5 build` se niega.
-- Listas de pipelines con solo posiciones y hashes, verificadas contra la copia del jugador ("ningún trozo de 64 bytes del juego adentro") y un `.verified` comprometido.
-- Flujo del jugador: clonar un repo → componentes fijados en `components.lock` (~40 min de build) → `nps5 build` (traduce y enlaza; ~11 min para ASTRO BOT) → `nps5 cache prepare` (shaders: 16–18 min la primera vez) → `nps5 run`. El volcado queda de solo lectura; compresión APFS opcional.
+- **Flag liveness** already included: `CALL` kills CF/OF/ZF/SF/PF/AF; `RET`/`UD2`/`HLT` leave no live flags; neither does a tail call (playbook row 128).
+- **Vector lane liveness:** from 5.05 to 1.84 host instructions per x86 instruction in a microbenchmark, but it forgot the index register of a `gather` and the game crashed after 50–60 s. The rule they took from it: every translator change goes through a long game run.
+- AVX2 and FMA (`VPERMD`, `VPGATHERQD`, `VFMADDSUB`). A differential *fuzzer* against Rosetta found `VPHMINPOSUW`, `VPERMILPD` and `VRCPSS` mistranslated. FEX-Emu oracle corpus on every change.
+- Moving cold paths into another section (`-cold-outline`): −15.7 to −19.6 % of hot instructions.
+- x87: not documented (PS5 compiles with SSE).
 
-**macky-core hoy.** Misma regla (nada del juego en git; el dylib sale del `.exe` del usuario, `tools/macky_recomp.cpp`). `ImageCodeHash` ata un módulo a su `.exe`. Faltan: perfil de datos tipado por juego para el runtime, parches comprobados contra la palabra original y el sello de lo derivado.
+**macky-core today.** `X86State` (prelude of `src/x86_recomp/x86_lifter.cpp`) stores `cf, zf, sf, of, af, df` and `pf_byte` as fields of `s`; `alu_add/alu_sub/alu_logic` write them on every instruction. GPRs are already locals (`MACKY_LX_ENTER`, line ~1029) precisely because the game's memory may point at `s`; flags are not. x87 in `double`. Differential testing in `tools/x86_difftest.cpp` and `x86_difftest_fp.cpp`. On x64, SSE..SSE4.2 + AVX 128/256 in the interpreter.
 
-**Recomendación.** Coincide con [nx2apple-estudio.md](nx2apple-estudio.md#24-brechas-y-recomendación), puntos 4 y 5; nativeps5 agrega dos detalles que vale la pena copiar en diseño: **comprobar la palabra original antes de parchear** (nunca escribir a ciegas) y un **validador de la carpeta de perfil** que rechace cualquier archivo no previsto. Para los usuarios: el "preparar" debe guardar rutas relativas (su fallo de carpetas movidas).
+**Gap and recommendation (item 4).** Move flags to locals inside each body (store into `s` only at the boundaries, like the GPRs) and compute only the live ones, with the `CALL`/`RET` rule above. It is the biggest cheap saving I see in the generated code. Then, cold paths out of the hot function. Guard every change with `x86_difftest` and a long Sims 2 session (their `gather` lesson). Exact x87 as an oracle stays as in [nx2apple-estudio.md](nx2apple-estudio.md#24-gaps-and-recommendation), item 3.
 
-## 3. Rendimiento medido (para calibrar expectativas)
+### 1.5 Guest/host memory
 
-- Traducción: 681 043 funciones en 427 s (SAROS); ASTRO BOT 369 s. Un fallo tier-1: 4,1 s.
-- TSO por software: +18 % instrucciones, +9,7 % CPU.
-- Juego: ASTRO BOT ~30 FPS en el mapa y 15–17 FPS en su nivel más pesado (M4 Pro, MetalFX desde 720p), por debajo de la consola; Unity ~88–115 FPS. Ninguna escena está limitada por el código traducido: limitan la GPU, la preparación de draws del back-end o la memoria (architecture.md §5).
+**nativeps5.** Identity mapping is impossible on macOS arm64: low bases fall into the 4 GiB `__PAGEZERO`, `0x2_0000_0000` is the dyld shared cache and `0x10_0000_0000` a GPU reservation. Rule: **host = guest + a constant bias (2^40)**, a single contiguous view. Translating is an addition, never a lookup, and null stays null. 16 KiB host pages versus 4 KiB guest pages: a trapped access is executed over an alias mapping (~3 µs, 86 instruction forms tested). macOS counts a page once per mapping: aliases inflate the *footprint* (architecture.md §2, memory.md).
 
-Lectura: una traducción AOT completa y segura es viable y su costo no domina. Lo que domina en ellos es el back-end gráfico y la sincronización; en nosotros, hoy, el intérprete.
+**macky-core today.** x86 already does it: `GuestMemory` reserves a flat 4 GiB (`kSpan`) and lifted code uses `guest_mem + a` without checks. x64 does not: `X64GuestMemory` (`include/macky/x64_recomp/x64_hybrid.hpp`) is a list of segments, and every `Read`/`Write` looks up its own.
 
-## 4. Licencia y qué no copiar
+**Gap and recommendation (item 5).** Before the x64 lifter, replace `X64GuestMemory` with a large reservation with a constant bias (`host = guest + base`), nativeps5-style, with `PROT_NONE` where nothing is mapped and the fault turned into a guest exception (which item 1 requires). Watch the *footprint* if aliases are added.
 
-- **Licencia:** GPL-2.0-only en el repo paraguas y en los tres *forks*; solo `kosmickrisp/` es MIT. `macky-core` no es GPL: **no se copia ni una línea** del traductor, el runtime ni los scripts. Se estudian mecanismos y se citan (regla de `referentes/` en [AGENTS.md](../AGENTS.md)).
-- AstroHybrid (`imnotsharingmyname/pcportastrobot`) no tiene licencia: ni leerlo como fuente de código.
-- **No copiar el diseño:** la pila AGC → Vulkan → KosmicKrisp → Metal (dos saltos); lo fatal sin traductor (`translator_spawn_failed`); las rutas absolutas en el programa traducido; el "sin intérprete" absoluto (nosotros lo conservamos como red mientras compila el tier-1).
+### 1.6 Exceptions, encrypted and self-modifying code
 
-## 5. Componentes externos (no clonados)
+**nativeps5.** It starts from a decrypted dump: it never sees encrypted code and does not document self-modifying code. On the host it does have a fault handler for the GPU's write watches, with protected alternate signal stacks (256 KiB per thread) so that a fault inside the handler does not overflow them (CHANGELOG v1.1). There is nothing about delivering exceptions to the game's code.
 
-`components.lock` apunta a estos repos. Para que Esteban decida si se agregan a `tools/referentes.sh`:
+**macky-core today.** `X64HybridExecutor` sets up `KiUserExceptionDispatcher` and the `Wow64PrepareForException` pointer as on Windows, but **does not deliver exceptions to the guest** (`x64_hybrid.hpp`, lines ~222–234). AoM stops at `0x143778d44` with an invalid opcode right after `NtProtectVirtualMemory` + `NtFlushInstructionCache` ([aomretold-mac/AGENTS.md](../../aomretold-mac/AGENTS.md), "Open").
 
-| Repo | Qué es | Licencia | ¿Agregar? |
+**Gap and recommendation (item 1).** Our own work, with no reference project here: on `#UD` (and later on memory faults), build `EXCEPTION_RECORD` + `CONTEXT` on the guest stack, call the `Wow64PrepareForException` hook if it is set, and then `RtlDispatchException` over `.pdata`. Confirm first by disassembling the hook at `0x143896b99`, as the AoM board already says. For our x86, the `verify_ranges` mechanism in `LiftOptions` (compare bytes on entry) already covers code that rewrites itself; for x64, tier-1 keyed by the hash of decrypted bytes (§1.2) is the equivalent.
+
+### 1.7 Runtime: OS, threads, GPU, audio and input
+
+| Area | nativeps5 | macky-core | What I would do |
 |---|---|---|---|
-| https://github.com/computerguy526/nativeps5-recomp | Traductor x86-64 → arm64, runtime y empaquetador (tag `v1.4.5`, `696d0db`) | GPL-2.0 | **Sí, el más valioso**: ahí están `cfg.go`, `carry_liveness.go`, `arm64_lifter_tso.go`, `nps5_tier1.c` y sus docs `rewriter.md`, `threads.md` |
-| https://github.com/wie-project/PS4Recomp | Upstream del anterior | GPL-2.0 | Opcional, solo si el fork no basta |
-| https://github.com/computerguy526/nativeps5-kyty | Back-end GPU (KytyPS5 + AstroHybrid) | GPL-2.0 | No: pila Vulkan |
-| https://github.com/Jetsku/KytyPS5 | Upstream de Kyty | GPL-2.0 (código original de InoriRus MIT) | No |
-| https://github.com/computerguy526/nativeps5-anyps5 | Librerías de sistema PS5 y driver AGC para arm64 macOS | GPL-2.0 | No (HLE de PS5, no de Windows) |
-| https://github.com/boykopovar/AnyPS5 | Upstream de AnyPS5 | GPL-2.0 | No |
-| https://gitlab.freedesktop.org/mesa/mesa | KosmicKrisp (Vulkan sobre Metal 4) | MIT | Solo si algún día estudiamos Metal 4 desde Vulkan |
-| https://github.com/imnotsharingmyname/pcportastrobot | AstroHybrid | Sin licencia | No |
+| OS | HLE at the call boundary: ~1,300 exports (kernel, libc, pad, audio) from the AnyPS5 fork, compiled to arm64 and linked | Same in spirit: native shims (`win32_shims`, `x64_shims_crt.cpp`, `x86_shims_*`) | Nothing new. Their useful data point: slimming hot shims (malloc+free 13.4 → 6.8 ns, clock 16.1 → 2.9 ns). Review `HeapAlloc` and the virtual clock in Sims 2 against that yardstick |
+| Threads | Real, named pthreads; threads that feed the GPU with real-time QoS (−6 % frame time); `_umtx_op` WAIT/WAKE | Cooperative on one thread (x86), one thread (x64) | When moving to real threads: name them, QoS per role, and *back-off* on `yield`s (see §1.8). Their "fast" TLS caused a *use-after-free*: do not reinvent TLS without tests |
+| Memory | Constant bias, own memory limit (exit 86 at 37/48 of RAM) | Flat x86; segmented x64 | §1.5. The own limit is a good idea for AoM (36 GB of data) |
+| GPU | AGC → Kyty or AnyPS5 → Vulkan → KosmicKrisp (Mesa) → Metal 4 | D3D9/D3D12 directly to Metal 4, a single layer | **Do not copy the Vulkan stack.** They accept it because Kyty already existed; our single-layer rule stands |
+| Audio / input | Audio through the AnyPS5 libraries; controllers through SDL (DualSense with haptics) | `dsound`/`winmm`, `dinput8` over SDL | Nothing to change |
+
+### 1.8 Where the CPU goes
+
+**nativeps5.** In one ASTRO BOT level, the game's code was **7.4 %** of the process's CPU (another sample: 0.8 %), and **70 %** was kernel waits, wake-ups and `yield`. There were 60–95 thousand `scePthreadYield` calls per frame; a 50 µs *back-off* lowered CPU. Optimizing the game's code "cannot move the frame" (playbook rows 127, 145; learnings "Game-side CPU patches"). In 5,000-draw levels the bottleneck was a reader-writer *lock* plus two map lookups for every guest memory read in the graphics back end: from 87–146 µs to 9–12 µs per draw (frame-rate.md, "CPU-bound levels").
+
+**macky-core today.** The KANBAN says the `93546de` dylib lowered the hand-offs to the interpreter from 42 M to 22 M without visibly improving FPS. `docs/medicion.md` defines the metrics but there is no breakdown by buckets.
+
+**Recommendation (item 3).** Before more lifter work, one Sims 2 run in the neighborhood with Time Profiler and fixed buckets: interpreter, lifted code, shims, `x86_d3d9_bridge`, waits and `yield` in the cooperative scheduler, and GPU time. If waits or the D3D9 bridge dominate, item 4 waits. It is cheap and avoids what nativeps5 documents several times: optimizing what does not limit the frame.
+
+---
+
+## 2. Generic engine, per-game data and "preparing the game"
+
+**nativeps5.**
+- Everything for a game lives in `games/<title id>/`; the code reads the profile and never mentions a game. A `scripts/check.sh` accepts only the allowed files (games/README.md).
+- `game.tsv` typed by `schema.tsv`. `patches.py` is **data only** (`ast.literal_eval`); it patches the **translated** binary, never the dump: function entry + offset + **checked** original word + new word, tied to the *build ID*; it re-signs.
+- Replacements of game functions by address + sha256 in a per-title JSON; with a different build, `nps5 build` refuses.
+- Pipeline lists with only positions and hashes, verified against the player's copy ("no 64-byte chunk of the game inside") and a committed `.verified`.
+- Player flow: clone a repo → components pinned in `components.lock` (~40 min build) → `nps5 build` (translates and links; ~11 min for ASTRO BOT) → `nps5 cache prepare` (shaders: 16–18 min the first time) → `nps5 run`. The dump stays read-only; APFS compression optional.
+
+**macky-core today.** Same rule (nothing from the game in git; the dylib comes from the user's `.exe`, `tools/macky_recomp.cpp`). `ImageCodeHash` ties a module to its `.exe`. Missing: a typed per-game data profile for the runtime, patches checked against the original word, and the seal on derived output.
+
+**Recommendation.** It matches [nx2apple-estudio.md](nx2apple-estudio.md#24-gaps-and-recommendation), items 4 and 5; nativeps5 adds two details worth copying in design: **check the original word before patching** (never write blind) and a **profile folder validator** that rejects any unexpected file. For users: "prepare" must store relative paths (their moved-folder bug).
+
+## 3. Measured performance (to calibrate expectations)
+
+- Translation: 681,043 functions in 427 s (SAROS); ASTRO BOT 369 s. One tier-1 miss: 4.1 s.
+- Software TSO: +18 % instructions, +9.7 % CPU.
+- Gameplay: ASTRO BOT ~30 FPS on the map and 15–17 FPS in its heaviest level (M4 Pro, MetalFX from 720p), below the console; Unity ~88–115 FPS. No scene is limited by the translated code: the limits are the GPU, the back end's draw preparation, or memory (architecture.md §5).
+
+Reading: a complete and safe AOT translation is viable and its cost does not dominate. What dominates for them is the graphics back end and synchronization; for us, today, the interpreter.
+
+## 4. License and what not to copy
+
+- **License:** GPL-2.0-only in the umbrella repo and in the three *forks*; only `kosmickrisp/` is MIT. `macky-core` is not GPL: **not a single line is copied** from the translator, the runtime or the scripts. Mechanisms are studied and cited (the `referentes/` rule in [AGENTS.md](../AGENTS.md)).
+- AstroHybrid (`imnotsharingmyname/pcportastrobot`) has no license: do not even read it as a source of code.
+- **Do not copy the design:** the AGC → Vulkan → KosmicKrisp → Metal stack (two hops); the fatal behavior without a translator (`translator_spawn_failed`); absolute paths in the translated program; the absolute "no interpreter" (we keep it as a net while tier-1 compiles).
+
+## 5. External components (not cloned)
+
+`components.lock` points to these repos. For Esteban to decide whether to add them to `tools/referentes.sh`:
+
+| Repo | What it is | License | Add it? |
+|---|---|---|---|
+| https://github.com/computerguy526/nativeps5-recomp | x86-64 → arm64 translator, runtime and packager (tag `v1.4.5`, `696d0db`) | GPL-2.0 | **Yes, the most valuable**: that is where `cfg.go`, `carry_liveness.go`, `arm64_lifter_tso.go`, `nps5_tier1.c` and their docs `rewriter.md`, `threads.md` live |
+| https://github.com/wie-project/PS4Recomp | Upstream of the above | GPL-2.0 | Optional, only if the fork is not enough |
+| https://github.com/computerguy526/nativeps5-kyty | GPU back end (KytyPS5 + AstroHybrid) | GPL-2.0 | No: Vulkan stack |
+| https://github.com/Jetsku/KytyPS5 | Kyty upstream | GPL-2.0 (original InoriRus code MIT) | No |
+| https://github.com/computerguy526/nativeps5-anyps5 | PS5 system libraries and AGC driver for arm64 macOS | GPL-2.0 | No (PS5 HLE, not Windows) |
+| https://github.com/boykopovar/AnyPS5 | AnyPS5 upstream | GPL-2.0 | No |
+| https://gitlab.freedesktop.org/mesa/mesa | KosmicKrisp (Vulkan over Metal 4) | MIT | Only if some day we study Metal 4 from Vulkan |
+| https://github.com/imnotsharingmyname/pcportastrobot | AstroHybrid | No license | No |

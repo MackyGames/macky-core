@@ -1,123 +1,123 @@
-# Estudio MacBox: qué sirve a `macky-store` y a `macky-core`
+# MacBox study: what is useful for `macky-store` and `macky-core`
 
-Estudio de `referentes/MacBox/` (aykhanium/MacBox, commit `35064f55dad52093df3dfcaa92418281a40f4526`) para decidir cómo se instala, prepara y lanza un juego en nuestra app de biblioteca. Los hechos de referencia, sin nuestras recomendaciones, están curados en [`knowledge/macbox/`](../knowledge/macbox/) (`kb search "macbox"`). Cada afirmación cita archivo del clon; lo que sigue de "Recomendación" es criterio mío.
+Study of `referentes/MacBox/` (aykhanium/MacBox, commit `35064f55dad52093df3dfcaa92418281a40f4526`) to decide how a game is installed, prepared and launched in our library app. The reference facts, without our recommendations, are curated in [`knowledge/macbox/`](../knowledge/macbox/) (`kb search "macbox"`). Every claim cites a file from the clone; what follows "Recommendation" is my own judgment.
 
-## 0. Resumen
+## 0. Summary
 
-- **Qué es MacBox:** un lanzador de línea de comandos en Python (~600 líneas en `scripts/`) para correr **un solo juego** (`game_scarlett_master.exe`, perfil `series-x`) con un motor externo, el proyecto **Halfwave** (Rust, `halfwave50/VIctory-macOS-halfwave50`, ver `engine.lock.json`). No es un lanzador general ni una tienda.
-- **Qué motor usa:** el juego corre como código x86-64 de Windows bajo **CrossOver Wine 26.3 parcheado + Rosetta 2 + D3DMetal 4.0 beta 3** (Apple GPTK). Fuente: `README.md` "Requirements" y `THIRD_PARTY.md`. El README aclara que el lanzador en Python "no hace al motor nativo ARM64". Es lo contrario de nuestro enfoque.
-- **Cómo lo obtiene:** solo el motor es un `git fetch --depth=1` de un commit fijado. Wine parcheado, LLVM-MinGW y DXC **los trae el usuario** (`--wine`, `--toolchain`, `--dxc`) y MacBox los copia; no los descarga ni los distribuye (`scripts/macbox.py`, `THIRD_PARTY.md`).
-- **Otros repos citados (no clonados):** `https://github.com/halfwave50/VIctory-macOS-halfwave50` (motor, commit `0351832a…`), `https://github.com/Marvisak/VIctory`, `https://github.com/pragyaangaur/VIctory-macOS` (upstreams de Halfwave), `https://github.com/mstorsjo/llvm-mingw` (toolchain), `https://github.com/microsoft/DirectXShaderCompiler` (DXC), `https://www.codeweavers.com/crossover/source` (Wine). Commit histórico de MacBox con el motor XCL: `1c3082b56d1aa2199105dfe37ae50f520639d34c`.
-- **Lo más valioso para nosotros no es el motor sino la disciplina:** pin verificable, import atómico, estado fuera del repo, cerrojo contra operaciones simultáneas, `doctor` que lista todos los problemas, bitácora por corrida con manifiesto JSON, y un reporte de validación que separa lo medido de lo no probado.
+- **What MacBox is:** a command-line launcher in Python (~600 lines in `scripts/`) to run **a single game** (`game_scarlett_master.exe`, profile `series-x`) with an external engine, the **Halfwave** project (Rust, `halfwave50/VIctory-macOS-halfwave50`, see `engine.lock.json`). It is not a general launcher or a store.
+- **Which engine it uses:** the game runs as Windows x86-64 code under **patched CrossOver Wine 26.3 + Rosetta 2 + D3DMetal 4.0 beta 3** (Apple GPTK). Source: `README.md` "Requirements" and `THIRD_PARTY.md`. The README clarifies that the Python launcher "does not make the engine native ARM64". It is the opposite of our approach.
+- **How it gets it:** only the engine is a `git fetch --depth=1` of a pinned commit. Patched Wine, LLVM-MinGW and DXC **are supplied by the user** (`--wine`, `--toolchain`, `--dxc`) and MacBox copies them; it neither downloads nor distributes them (`scripts/macbox.py`, `THIRD_PARTY.md`).
+- **Other repos cited (not cloned):** `https://github.com/halfwave50/VIctory-macOS-halfwave50` (engine, commit `0351832a…`), `https://github.com/Marvisak/VIctory`, `https://github.com/pragyaangaur/VIctory-macOS` (Halfwave upstreams), `https://github.com/mstorsjo/llvm-mingw` (toolchain), `https://github.com/microsoft/DirectXShaderCompiler` (DXC), `https://www.codeweavers.com/crossover/source` (Wine). Historical MacBox commit with the XCL engine: `1c3082b56d1aa2199105dfe37ae50f520639d34c`.
+- **The most valuable part for us is not the engine but the discipline:** a verifiable pin, atomic import, state outside the repo, a lock against concurrent operations, a `doctor` that lists every problem, a per-run log with a JSON manifest, and a validation report that separates what was measured from what was not tested.
 
-## 1. Setup y primera corrida
+## 1. Setup and first run
 
-**Qué hace MacBox**
+**What MacBox does**
 
-| Tema | Mecanismo | Evidencia |
+| Topic | Mechanism | Evidence |
 |---|---|---|
-| Pinning del motor | Commit de 40 hex + SHA-256 de `Cargo.lock` y de `play-main-mac.sh`; lock validado antes de usarse | `engine.lock.json`, `scripts/engine.py` (`_validate_lock`) |
-| Obtención | Se baja a un directorio temporal, se verifica y recién entonces se renombra a `sources/halfwave-<commit>`; si falla, no queda nada instalado | `scripts/engine.py` (`ensure_engine`) |
-| Verificación | HEAD == pin, `git status` limpio incluyendo no rastreados, hashes de dos archivos; **solo informa, nunca hace reset/clean** | `scripts/engine.py` (`verify_engine`) |
-| Seguridad del fetch | `core.hooksPath=/dev/null`, `fsmonitor=false`, sin submódulos | `scripts/engine.py` (`_git`) |
-| Firmas | **No hay.** Confía en el hash de commit y en SHA-256 | mismo archivo |
-| Runtime | Lista fija de archivos por componente, sello `.victory-patches` == `wine_patch_sha256`, `CFBundleVersion` de D3DMetal == pin | `scripts/runtime.py` |
-| Import | Copia con symlinks, reescribe dylibs (`otool -L`, `install_name_tool`, `codesign` ad hoc solo a las copias cambiadas), revalida, renombra atómicamente; si `runtime` ya existe, solo valida | `scripts/runtime.py` |
-| Chequeos de entorno | **Solo `Darwin` + `arm64`.** macOS, Rosetta, Metal y espacio en disco están en el README pero **no se comprueban** | `scripts/macbox.py` (`main`) |
-| Progreso | Ninguno: `print` del final y la ruta del log. Sin barra, sin pasos | `scripts/macbox.py` |
-| Errores | Una línea `MacBox: <mensaje>`, salida 1; `doctor` junta todos los problemas | `scripts/macbox.py` |
-| Pasos del usuario | `setup` → `build` (Cargo) → `run`. Tres comandos y requisitos manuales (Rust 1.98.1 + target) | `README.md` "Set up" |
+| Engine pinning | 40-hex commit + SHA-256 of `Cargo.lock` and of `play-main-mac.sh`; the lock is validated before use | `engine.lock.json`, `scripts/engine.py` (`_validate_lock`) |
+| Fetching | Downloaded to a temporary directory, verified, and only then renamed to `sources/halfwave-<commit>`; if it fails, nothing is left installed | `scripts/engine.py` (`ensure_engine`) |
+| Verification | HEAD == pin, clean `git status` including untracked files, hashes of two files; **it only reports, never does reset/clean** | `scripts/engine.py` (`verify_engine`) |
+| Fetch safety | `core.hooksPath=/dev/null`, `fsmonitor=false`, no submodules | `scripts/engine.py` (`_git`) |
+| Signatures | **None.** It trusts the commit hash and SHA-256 | same file |
+| Runtime | Fixed list of files per component, `.victory-patches` stamp == `wine_patch_sha256`, D3DMetal `CFBundleVersion` == pin | `scripts/runtime.py` |
+| Import | Copies with symlinks, rewrites dylibs (`otool -L`, `install_name_tool`, ad hoc `codesign` only on the changed copies), revalidates, renames atomically; if `runtime` already exists, it only validates | `scripts/runtime.py` |
+| Environment checks | **Only `Darwin` + `arm64`.** macOS, Rosetta, Metal and disk space are in the README but **are not checked** | `scripts/macbox.py` (`main`) |
+| Progress | None: a final `print` and the log path. No bar, no steps | `scripts/macbox.py` |
+| Errors | One line `MacBox: <message>`, exit 1; `doctor` collects all problems | `scripts/macbox.py` |
+| User steps | `setup` → `build` (Cargo) → `run`. Three commands and manual requirements (Rust 1.98.1 + target) | `README.md` "Set up" |
 
-**Nosotros hoy:** `macky-store/PLAN.md` define biblioteca, importador (verifica "la presencia de los activos requeridos") y lanzador con `NSWorkspace`. "Preparando el juego" existe como concepto (`docs/nx2apple-estudio.md` §1.3, `docs/medicion.md`); no hay manifiesto de versión de medios ni chequeos previos en el plan de la tienda.
+**Where we are today:** `macky-store/PLAN.md` defines the library, the importer (it checks "the presence of the required assets") and the launcher with `NSWorkspace`. "Preparing the game" (*Preparando el juego*) exists as a concept (`docs/nx2apple-estudio.md` §1.3, `docs/medicion.md`); there is no media version manifest and no pre-flight checks in the store plan.
 
-**No aplica:** Wine, prefijo, Rosetta, D3DMetal, reubicación de dylibs, paso `build` con Cargo, dependencias que trae el usuario. Nuestro `.app` lleva `macky-core` dentro y el único artefacto local es el `.dylib` de `macky_recomp`.
+**Does not apply:** Wine, prefix, Rosetta, D3DMetal, dylib relocation, a `build` step with Cargo, dependencies supplied by the user. Our `.app` carries `macky-core` inside, and the only local artifact is the `macky_recomp` `.dylib`.
 
-**Brecha y recomendación**
+**Gap and recommendation**
 
-1. **Verificar los medios contra un manifiesto de versión conocida**, igual que `engine.lock.json` pero del lado del jugador. `macky-store` calcula SHA-256 de los archivos clave del juego importado (el `.exe` y los datos que determinan direcciones y formatos) y los compara con una tabla por juego (`<juego>-mac/`, fuera de git si contiene hashes de datos propietarios; los hashes solos no son contenido protegido, a confirmar con Esteban). Si no coinciden, decir qué versión es y que no está soportada, antes de gastar minutos en "Preparando". Es la lección más directa de MacBox.
-2. **Hacer la corrida atómica y reanudable:** "Preparando el juego" escribe en `<destino>.partial` y renombra al final, como `ensure_engine` y `import_runtime`. Un cierre a mitad no deja un estado a medias que el chequeo dé por bueno.
-3. **Agregar los chequeos que MacBox deja sin hacer**, antes de empezar: macOS ≥ 26 (Metal 4 es base, `macky-core/AGENTS.md`), Apple Silicon, espacio libre estimado para el `.dylib` y los archivos de shaders (más margen), y que `~/Documents/Games` esté disponible. Una pantalla con todos los problemas a la vez (patrón `doctor`), cada uno con su acción.
-4. **Progreso real:** pasos nombrados (verificando medios, generando código nativo, compilando shaders) con porcentaje; es lo que a MacBox le falta y lo que `PipelinePrewarmer` ya puede reportar (`docs/dxmt-metal4-estudio.md`, `PrewarmAsync(..., done)`).
-5. **Firma:** nosotros firmamos el `.app` con Developer ID, que es una garantía mayor que el hash sin firma de MacBox. No copiar su modelo de confianza; ver la nota del `.dylib` generado localmente en `docs/nx2apple-estudio.md` §3.2.
+1. **Verify the media against a known-version manifest**, like `engine.lock.json` but on the player's side. `macky-store` computes SHA-256 of the key files of the imported game (the `.exe` and the data that determine addresses and formats) and compares them with a per-game table (`<juego>-mac/`, outside git if it contains hashes of proprietary data; hashes alone are not protected content, to be confirmed with Esteban). If they do not match, say which version it is and that it is not supported, before spending minutes in "Preparing". It is the most direct lesson from MacBox.
+2. **Make the run atomic and resumable:** "Preparing the game" writes to `<destino>.partial` and renames at the end, like `ensure_engine` and `import_runtime`. A shutdown halfway through does not leave a half-done state that the check accepts as good.
+3. **Add the checks MacBox leaves undone**, before starting: macOS ≥ 26 (Metal 4 is the baseline, `macky-core/AGENTS.md`), Apple Silicon, estimated free space for the `.dylib` and the shader files (plus margin), and that `~/Documents/Games` is available. One screen with all problems at once (the `doctor` pattern), each with its action.
+4. **Real progress:** named steps (verifying media, generating native code, compiling shaders) with a percentage; it is what MacBox lacks and what `PipelinePrewarmer` can already report (`docs/dxmt-metal4-estudio.md`, `PrewarmAsync(..., done)`).
+5. **Signing:** we sign the `.app` with Developer ID, which is a stronger guarantee than MacBox's unsigned hash. Do not copy its trust model; see the note on the locally generated `.dylib` in `docs/nx2apple-estudio.md` §3.2.
 
-## 2. Dónde se guarda todo
+## 2. Where everything is stored
 
-**Qué hace MacBox**
+**What MacBox does**
 
-- Todo en `~/Library/Application Support/MacBox` (o `MACBOX_HOME` / `--home`): `sources/halfwave-<commit>/`, `runtime/`, `cache/`, `data/` (partidas), `wineprefix/`, `logs/`, `config.json`, carpetas de pruebas aparte. El juego queda donde el usuario lo tenga; solo se guarda su ruta. Fuente: `scripts/macbox.py`, `README.md` "Set up".
-- **Se niega a escribir estado dentro del repo** (`main`: "Keep MacBox state outside the repository").
-- `config.json` se escribe con archivo temporal + `replace`; las operaciones que mutan toman `flock` exclusivo y fallan con mensaje claro si hay otra en curso (`exclusive`).
-- **Migración:** `setup --state-from` copia `cache`, `data`, `wineprefix` de una instalación vieja, rechaza si ya existe estado, si hay Wine/juego corriendo o si hay symlinks que apuntan fuera; el README manda conservar la instalación original (`copy_state`). `docs/validation.md` compara SHA-256 de todo lo copiado.
-- **Desinstalación:** no existe. No hay comando, ni garbage collection: cada pin deja su carpeta `sources/halfwave-<commit>`.
-- **iCloud:** no aparece en el repo. Las partidas viven en Application Support, que no se sincroniza.
-- **Actualización del motor sin romper partidas:** cambiar el pin crea otra carpeta de motor y reutiliza `cache/`, `data/` y `wineprefix/` del mismo estado. No hay versión de esquema ni invalidación de caché entre pins, y `import_runtime` no reemplaza un runtime existente: si cambia el pin de Wine, `validate_runtime` falla y no hay camino de actualización.
+- Everything in `~/Library/Application Support/MacBox` (or `MACBOX_HOME` / `--home`): `sources/halfwave-<commit>/`, `runtime/`, `cache/`, `data/` (saves), `wineprefix/`, `logs/`, `config.json`, separate test folders. The game stays wherever the user has it; only its path is stored. Source: `scripts/macbox.py`, `README.md` "Set up".
+- **It refuses to write state inside the repo** (`main`: "Keep MacBox state outside the repository").
+- `config.json` is written with a temporary file + `replace`; mutating operations take an exclusive `flock` and fail with a clear message if another one is in progress (`exclusive`).
+- **Migration:** `setup --state-from` copies `cache`, `data`, `wineprefix` from an old installation; it refuses if state already exists, if Wine/the game is running, or if there are symlinks pointing outside; the README says to keep the original installation (`copy_state`). `docs/validation.md` compares SHA-256 of everything copied.
+- **Uninstall:** does not exist. There is no command and no garbage collection: every pin leaves its `sources/halfwave-<commit>` folder behind.
+- **iCloud:** does not appear in the repo. Saves live in Application Support, which is not synced.
+- **Updating the engine without breaking saves:** changing the pin creates another engine folder and reuses `cache/`, `data/` and `wineprefix/` from the same state. There is no schema version and no cache invalidation between pins, and `import_runtime` does not replace an existing runtime: if the Wine pin changes, `validate_runtime` fails and there is no upgrade path.
 
-**Nosotros hoy:** `ConfigureGameSaveRoot` (`include/macky/win32_vfs.hpp`, `src/win32_shims/win32_vfs.cpp:1105`) ya separa partidas en `~/Documents/Games/<Juego>/` y cachés en `~/Library/Application Support/MackyGames/<Juego>/`, y aplica "Keep Downloaded" una sola vez por Mac con marcador fuera de iCloud, sin pelear con el usuario si lo desmarca. **En esto vamos por delante de MacBox**: su dato más importante (las partidas) queda en una carpeta no sincronizada y sin plan de desinstalación.
+**Where we are today:** `ConfigureGameSaveRoot` (`include/macky/win32_vfs.hpp`, `src/win32_shims/win32_vfs.cpp:1105`) already separates saves into `~/Documents/Games/<Juego>/` and caches into `~/Library/Application Support/MackyGames/<Juego>/`, and applies "Keep Downloaded" only once per Mac with a marker outside iCloud, without fighting the user if they untick it. **Here we are ahead of MacBox**: its most important data (the saves) sits in an unsynced folder with no uninstall plan.
 
-**Brecha y recomendación**
+**Gap and recommendation**
 
-6. **Versión de esquema del estado:** un archivo `state-version` en `app_support_dir` (no en iCloud) para migrar o invalidar cachés cuando cambie `macky-core`. MacBox no lo tiene y es su hueco más claro. Se acopla con la clave del archivo de pipelines (`metal_pipelines_v<N>`, `docs/dxmt-metal4-estudio.md`).
-7. **Desinstalación y limpieza en `macky-store`:** "Quitar juego" borra el `.app` y la caché de `Application Support`, y **pregunta aparte** por las partidas en `~/Documents/Games/<Juego>/` (por defecto se conservan). Una acción "Liberar espacio" borra solo las cachés regenerables, porque "Preparando el juego" las reconstruye. Con los `.app` por juego esto es seguro; MacBox deja esa tarea al usuario.
-8. **Cerrojo por juego:** `flock` sobre un archivo en `app_support_dir` para que no corran dos "Preparando" ni una limpieza mientras se juega. Corta, barata y cubre el caso de doble clic en `macky-store`.
-9. **Importar partidas ajenas** (de una instalación en Windows o de otra Mac) con el patrón de `copy_state`: copiar a temporal, validar, renombrar, **nunca reemplazar** partidas existentes. Encaja con "Gestor de Partidas y Mods" de `macky-store/PLAN.md`. Hecho propio de nosotros: la copia de seguridad debe ser un `.zip` en una carpeta elegida por el usuario, no una segunda copia dentro de Documents.
+6. **State schema version:** a `state-version` file in `app_support_dir` (not in iCloud) to migrate or invalidate caches when `macky-core` changes. MacBox does not have it, and it is its clearest gap. It ties in with the pipeline archive key (`metal_pipelines_v<N>`, `docs/dxmt-metal4-estudio.md`).
+7. **Uninstall and cleanup in `macky-store`:** "Remove game" deletes the `.app` and the `Application Support` cache, and **asks separately** about the saves in `~/Documents/Games/<Juego>/` (kept by default). A "Free up space" action deletes only the regenerable caches, because "Preparing the game" rebuilds them. With per-game `.app`s this is safe; MacBox leaves that task to the user.
+8. **Per-game lock:** `flock` on a file in `app_support_dir` so that two "Preparing" runs, or a cleanup while playing, never run at once. Short, cheap, and it covers the double-click case in `macky-store`.
+9. **Importing saves from elsewhere** (from a Windows installation or another Mac) with the `copy_state` pattern: copy to a temporary location, validate, rename, **never replace** existing saves. It fits the "Save and Mod Manager" in `macky-store/PLAN.md`. Our own fact: the backup must be a `.zip` in a folder the user chooses, not a second copy inside Documents.
 
-## 3. Lanzamiento, perfiles, diagnóstico y actualizaciones
+## 3. Launch, profiles, diagnostics and updates
 
-**Qué hace MacBox**
+**What MacBox does**
 
-- **Perfil único y fijo** (`series-x`, 1920×1080, escala 0.5, log `info`, `VICTORY_KEYS` vacío) aplicado con `setdefault`: lo que el usuario ya definió gana, incluso un valor vacío (`configured_environment`). No hay perfiles por juego.
-- **Entorno aislado:** quita variables heredadas de compilación (`CC`, `RUSTFLAGS`, `CARGO_TARGET_*`…) y fija `WINEPREFIX`, `WINEDEBUG=-all`, `ROSETTA_ADVERTISE_AVX=1`, `WINEDLLOVERRIDES`, `DYLD_FALLBACK_LIBRARY_PATH` (`scripts/runtime.py`, `environment`). Los argumentos se pasan como argv, sin shell.
-- **Diagnóstico:** cada corrida escribe `logs/<UTC>-<pid>-<etiqueta>.log` y un `.json` con commit, comando, entorno filtrado y código de salida; la ruta se imprime **antes** de arrancar (`run_logged`). Los logs no se suben nunca (`docs/validation.md`).
-- **Control del proceso:** sesión propia, `SIGTERM` al grupo y `SIGKILL` a los 15 s; termina aunque un `wineserver` herede la salida.
-- **`run --dry-run`** imprime comando y entorno sin lanzar; `engine -- <args>` reenvía al motor.
-- **Actualizaciones:** solo al cambiar `engine.lock.json`, como cambio explícito con validación propia (`CONTRIBUTING.md`).
+- **Single fixed profile** (`series-x`, 1920×1080, scale 0.5, log `info`, empty `VICTORY_KEYS`) applied with `setdefault`: whatever the user already defined wins, even an empty value (`configured_environment`). There are no per-game profiles.
+- **Isolated environment:** it removes inherited build variables (`CC`, `RUSTFLAGS`, `CARGO_TARGET_*`…) and sets `WINEPREFIX`, `WINEDEBUG=-all`, `ROSETTA_ADVERTISE_AVX=1`, `WINEDLLOVERRIDES`, `DYLD_FALLBACK_LIBRARY_PATH` (`scripts/runtime.py`, `environment`). Arguments are passed as argv, without a shell.
+- **Diagnostics:** every run writes `logs/<UTC>-<pid>-<label>.log` and a `.json` with commit, command, filtered environment and exit code; the path is printed **before** starting (`run_logged`). Logs are never uploaded (`docs/validation.md`).
+- **Process control:** its own session, `SIGTERM` to the group and `SIGKILL` after 15 s; it finishes even if a `wineserver` inherits the output.
+- **`run --dry-run`** prints the command and environment without launching; `engine -- <args>` forwards to the engine.
+- **Updates:** only when `engine.lock.json` changes, as an explicit change with its own validation (`CONTRIBUTING.md`).
 
-**Nosotros hoy:** variables de entorno de `macky-core` (`MACKY_GPU_LEGACY`, `MTL_DEBUG_LAYER` en `macky-core/AGENTS.md`), medición en `docs/medicion.md`; no hay formato de bitácora común por juego en `macky-store`.
+**Where we are today:** `macky-core` environment variables (`MACKY_GPU_LEGACY`, `MTL_DEBUG_LAYER` in `macky-core/AGENTS.md`), measurement in `docs/medicion.md`; there is no common per-game log format in `macky-store`.
 
-**No aplica:** `WINEPREFIX`, `WINEDLLOVERRIDES`, `ROSETTA_ADVERTISE_AVX`, rutas `Z:\`, escenificar `dxcompiler.dll`/`libunwind.dll`, `build` previo a `run`.
+**Does not apply:** `WINEPREFIX`, `WINEDLLOVERRIDES`, `ROSETTA_ADVERTISE_AVX`, `Z:\` paths, staging `dxcompiler.dll`/`libunwind.dll`, a `build` before `run`.
 
-**Brecha y recomendación**
+**Gap and recommendation**
 
-10. **Bitácora por corrida con manifiesto**, como `run_logged`: `~/Library/Logs/MackyGames/<Juego>/<UTC>-<pid>.log` + `.json` con versión de `macky-core`, hash de medios verificado, `MACKY_*` activas y código de salida. Un botón "Copiar diagnóstico" en `macky-store` los empaqueta **con las rutas personales sustituidas** (`$HOME`). Nada se sube solo; NX2Apple rechazó la telemetría por defecto y MacBox tampoco la tiene (`docs/nx2apple-estudio.md` §5).
-11. **Perfil por juego en un `config.json` junto al estado**, con la misma regla de `setdefault`: lo que el jugador ya fijó no se pisa. Solo si el juego tiene opciones reales (resolución, escala); no inventar perfiles que no tienen nada que decidir.
-12. **Actualizar `macky-core` en un juego ya preparado:** al cambiar la versión de esquema (punto 6), `macky-store` ofrece "Actualizar" que repite "Preparando el juego" con la misma pantalla, **dejando las partidas intactas**. Primero la comprobación (`doctor`), después el cambio atómico. Un `--dry-run` equivalente (imprimir qué rutas y qué caché se tocarían) sirve para pruebas y para el soporte.
+10. **Per-run log with a manifest**, like `run_logged`: `~/Library/Logs/MackyGames/<Juego>/<UTC>-<pid>.log` + `.json` with the `macky-core` version, verified media hash, active `MACKY_*` variables and exit code. A "Copy diagnostics" button in `macky-store` packages them **with personal paths replaced** (`$HOME`). Nothing is uploaded automatically; NX2Apple rejected telemetry by default and MacBox does not have it either (`docs/nx2apple-estudio.md` §5).
+11. **Per-game profile in a `config.json` next to the state**, with the same `setdefault` rule: whatever the player already set is not overwritten. Only if the game has real options (resolution, scale); do not invent profiles that have nothing to decide.
+12. **Updating `macky-core` in an already prepared game:** when the schema version changes (item 6), `macky-store` offers "Update", which repeats "Preparing the game" with the same screen, **leaving saves intact**. First the check (`doctor`), then the atomic change. An equivalent `--dry-run` (print which paths and which cache would be touched) is useful for tests and for support.
 
-## 4. UX del lanzador para alguien no técnico
+## 4. Launcher UX for a non-technical person
 
-MacBox no está pensado para eso, y no lo disimula: pide Rust, un Wine ya parchado y tres comandos en Terminal. El `README.md` lo declara "Experimental software". Lo que sí es aprovechable:
+MacBox is not designed for that, and does not pretend otherwise: it asks for Rust, an already patched Wine and three commands in Terminal. The `README.md` calls it "Experimental software". What is worth reusing:
 
-| Qué hace bien | Cómo aplicarlo en `macky-store` |
+| What it does well | How to apply it in `macky-store` |
 |---|---|
-| `doctor` lista **todo** lo que falta a la vez y termina con una línea "Ready" | Pantalla "Revisar juego" con una lista de comprobaciones, cada una con su acción (relinkear medios, liberar espacio, actualizar macOS) |
-| Error en una línea con prefijo fijo, sin traza | Mensaje humano de una frase + qué hacer + "Copiar diagnóstico". Sin código de salida en pantalla |
-| `Play MacBox.command` espera Enter si falló, para que la ventana no desaparezca | En una app no hay terminal: si el juego se cierra con error, `macky-store` muestra un aviso con el log, no vuelve en silencio a la biblioteca |
-| Reporte de validación honesto: separa lo medido, lo omitido y lo no probado (`docs/validation.md`) | Misma disciplina en el estado "Jugable" del catálogo: no prometer FPS que no se midieron (`docs/medicion.md`) |
-| No promete lo que no sabe ("no establece rendimiento ni compatibilidad") | Etiquetas de estado por juego (Jugable / Con fallos / En pruebas) con la fecha y la Mac de la última verificación |
+| `doctor` lists **everything** missing at once and ends with a "Ready" line | A "Check game" screen with a list of checks, each with its action (relink media, free up space, update macOS) |
+| One-line error with a fixed prefix, no stack trace | One-sentence human message + what to do + "Copy diagnostics". No exit code on screen |
+| `Play MacBox.command` waits for Enter if it failed, so the window does not disappear | An app has no terminal: if the game closes with an error, `macky-store` shows a notice with the log; it does not silently return to the library |
+| An honest validation report: it separates what was measured, what was skipped and what was not tested (`docs/validation.md`) | Same discipline in the catalog's "Playable" status: do not promise FPS that were not measured (`docs/medicion.md`) |
+| It does not promise what it does not know ("does not establish performance or compatibility") | Per-game status labels (Playable / With bugs / In testing) with the date and the Mac of the last verification |
 
-Lo que **no** es modelo: el flujo de tres comandos con compilación local, la pantalla vacía durante minutos sin progreso, y la ausencia de desinstalación.
+What is **not** a model: the three-command flow with local compilation, the empty screen for minutes without progress, and the lack of uninstall.
 
-## 5. Resumen de recomendaciones
+## 5. Summary of recommendations
 
-| # | Para | Recomendación | Prioridad |
+| # | For | Recommendation | Priority |
 |---|---|---|---|
-| 1 | `macky-store` | Verificar SHA-256 de los medios contra un manifiesto por juego antes de preparar | Alta |
-| 2 | `macky-store` | "Preparando el juego" atómico (`.partial` + renombrar) y reanudable | Alta |
-| 3-4 | `macky-store` | Chequeos previos (macOS ≥ 26, espacio, Documents) en una sola pantalla, con progreso por pasos | Alta |
-| 6 | `macky-core` | `state-version` en `app_support_dir`, atada a la clave de caché | Media |
-| 7-8 | `macky-store` | "Quitar juego" que pregunta por las partidas, "Liberar espacio", `flock` por juego | Media |
-| 9 | `macky-store` | Importar y respaldar partidas con copia a temporal + validación, nunca reemplazar | Media |
-| 10 | `macky-core`/`macky-store` | Bitácora por corrida (`.log` + `.json`) y "Copiar diagnóstico" sin rutas personales | Media |
-| 11-12 | `macky-core`/`macky-store` | Perfil por juego con `setdefault`; actualización del core con la misma pantalla | Baja |
+| 1 | `macky-store` | Verify the media SHA-256 against a per-game manifest before preparing | High |
+| 2 | `macky-store` | Atomic (`.partial` + rename) and resumable "Preparing the game" | High |
+| 3-4 | `macky-store` | Pre-flight checks (macOS ≥ 26, space, Documents) on a single screen, with step-by-step progress | High |
+| 6 | `macky-core` | `state-version` in `app_support_dir`, tied to the cache key | Medium |
+| 7-8 | `macky-store` | "Remove game" that asks about saves, "Free up space", per-game `flock` | Medium |
+| 9 | `macky-store` | Import and back up saves with copy to temp + validation, never replace | Medium |
+| 10 | `macky-core`/`macky-store` | Per-run log (`.log` + `.json`) and "Copy diagnostics" without personal paths | Medium |
+| 11-12 | `macky-core`/`macky-store` | Per-game profile with `setdefault`; core update with the same screen | Low |
 
-## 6. Qué NO copiar y licencias
+## 6. What NOT to copy, and licenses
 
-- **Código de MacBox:** el lanzador nuevo es **GPL-3.0-or-later** (`LICENSE`, `THIRD_PARTY.md`); la versión histórica, **GPL-2.0-only**. No se copia código, solo se estudian mecanismos y se citan. Los patrones de arriba (pin, `.partial`, `flock`, bitácora) son ideas generales, reimplementadas desde cero.
-- **Halfwave:** declara GPL-3.0-or-later, **pero excluye `bcpack-tables.bin`** de su licencia (`THIRD_PARTY.md`, "BCPack table exception"). No se vendorea ni se usa; MacBox deja claro que traer el proyecto no aclara ese derecho.
-- **D3DMetal 4.0 beta 3:** propietario de Apple (GPTK), de términos aparte, **lo trae el usuario y no se redistribuye**. Nosotros no lo usamos y `docs/directx-arquitectura.md` ya lo marca como bloqueado por licencia. CrossOver y sus parches: fuente de CodeWeavers, tampoco se incluyen.
-- **El modelo "el usuario trae el runtime":** existe en MacBox por su situación de licencias. No lo adoptamos: nuestro `.app` es autónomo y el jugador solo aporta sus medios.
-- **Sin confianza por firma:** MacBox verifica con hashes, no con firmas; no copiar eso como garantía. Nosotros firmamos con Developer ID.
-- **Reglas de repo que sí coinciden con las nuestras:** ningún activo de juego en git, ni credenciales ni bitácoras personales; `.gitignore` de MacBox bloquea contenedores de juego, `*.exe`, `*.dll`, `*.dylib` (`.gitignore`, `AGENTS.md`).
+- **MacBox code:** the new launcher is **GPL-3.0-or-later** (`LICENSE`, `THIRD_PARTY.md`); the historical version, **GPL-2.0-only**. No code is copied; mechanisms are only studied and cited. The patterns above (pin, `.partial`, `flock`, run log) are general ideas, reimplemented from scratch.
+- **Halfwave:** declares GPL-3.0-or-later, **but excludes `bcpack-tables.bin`** from its license (`THIRD_PARTY.md`, "BCPack table exception"). It is neither vendored nor used; MacBox makes clear that fetching the project does not clarify that right.
+- **D3DMetal 4.0 beta 3:** proprietary to Apple (GPTK), under separate terms, **supplied by the user and not redistributed**. We do not use it, and `docs/directx-arquitectura.md` already marks it as blocked by its license. CrossOver and its patches: CodeWeavers source, also not included.
+- **The "user supplies the runtime" model:** exists in MacBox because of its licensing situation. We do not adopt it: our `.app` is self-contained and the player only supplies their media.
+- **No trust through signatures:** MacBox verifies with hashes, not signatures; do not copy that as a guarantee. We sign with Developer ID.
+- **Repo rules that do match ours:** no game assets in git, no credentials and no personal logs; MacBox's `.gitignore` blocks game containers, `*.exe`, `*.dll`, `*.dylib` (`.gitignore`, `AGENTS.md`).
 
-## 7. Límites de este estudio
+## 7. Limits of this study
 
-Solo se leyó el repositorio (no se ejecutó nada ni se clonó Halfwave). La comparación de rendimiento y compatibilidad de MacBox viene de su `docs/validation.md`, medida en un M5 Max con macOS 27.2, y no se extrapola a otras Macs. Qué hace Halfwave por dentro no se estudió; no es parte de la pregunta.
+Only the repository was read (nothing was run and Halfwave was not cloned). MacBox's performance and compatibility comparison comes from its `docs/validation.md`, measured on an M5 Max with macOS 27.2, and is not extrapolated to other Macs. What Halfwave does internally was not studied; it is not part of the question.
