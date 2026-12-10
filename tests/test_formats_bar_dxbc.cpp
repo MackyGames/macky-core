@@ -171,7 +171,7 @@ struct Fixture {
         files = {
             {"shader_cache_meta\\z_cs.hlslc", MakeHlslc(5, cs_dxbc, 64, 1, 1)},
             {"shader_cache_meta\\a_ps.hlslc", MakeHlslc(1, ps_dxbc)},
-            {"readme.txt", Str("no es un shader")},
+            {"readme.txt", Str("not a shader")},
         };
     }
 };
@@ -209,7 +209,7 @@ void TestBarRoundTrip(const fs::path& dir) {
     assert(fb.Open(p.string(), &err));
     assert(fb.Entries().size() == 3);
     Bytes got;
-    assert(fb.Read(fb.Entries()[2], got) && got == Str("no es un shader"));
+    assert(fb.Read(fb.Entries()[2], got) && got == Str("not a shader"));
     fb.Close();
     assert(!fb.IsOpen() && fb.Entries().empty());
     assert(!fb.Open((dir / "missing.bar").string(), &err) && !err.empty());

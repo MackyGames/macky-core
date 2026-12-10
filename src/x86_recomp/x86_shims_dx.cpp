@@ -59,7 +59,7 @@ struct DirectXBridgeState {
     std::unordered_map<uint32_t, WAVEFORMATEX> dsb_formats;
     std::unordered_map<uint32_t, DWORD> dsb_sizes;
     // Audio runs on the executor's virtual clock, so threads that poll GetCurrentPosition behave
-    // the same on every run (docs/sintomas.md, "Cada corrida falla en un sitio distinto"). Each
+    // the same on every run (docs/sintomas.md, "Each run fails in a different place"). Each
     // native IDirectSound is in external-clock mode: before any buffer call, the virtual time
     // elapsed since the last one is mixed into its CoreAudio FIFO, which moves the play cursors.
     // Pure computation on this thread: no lock is shared with the CoreAudio callback.

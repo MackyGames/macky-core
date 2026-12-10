@@ -314,7 +314,7 @@ private:
     // ---- logging ------------------------------------------------------------------------------
     uint64_t Pending(const std::string& what, uint64_t hr = kNotImpl) {
         if (pending_[what]++ == 0)
-            std::fprintf(stderr, "[x64 d3d12] pendiente: %s -> 0x%08llx\n", what.c_str(),
+            std::fprintf(stderr, "[x64 d3d12] pending: %s -> 0x%08llx\n", what.c_str(),
                          static_cast<unsigned long long>(hr));
         ++pending_total_;
         return hr;
@@ -329,7 +329,7 @@ private:
         for (size_t i = 0; i < v.size() && i < 5; ++i)
             top += (i ? "; " : "") + v[i].second + " x " + std::to_string(v[i].first);
         std::fprintf(stderr, "[x64 d3d12] %s: %llu calls to %zu pending entries (top: %s)\n",
-                     final ? "pendientes al salir" : "pendientes", static_cast<unsigned long long>(pending_total_),
+                     final ? "pending summary at exit" : "pending summary", static_cast<unsigned long long>(pending_total_),
                      pending_.size(), top.c_str());
         pending_at_summary_ = pending_total_;
     }
@@ -510,7 +510,7 @@ private:
         D3D12DescriptorHeap* h = HeapOf(handle);
         const auto want = sampler ? D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         if (!h || h->GetDesc().Type != want) {
-            Pending(std::string("ID3D12Device::") + method + " con un handle fuera de un heap vivo del tipo correcto", 0);
+            Pending(std::string("ID3D12Device::") + method + " with a handle outside a live heap of the right type", 0);
             return 0;
         }
         return static_cast<size_t>(handle);
@@ -1023,7 +1023,7 @@ uint64_t Bridge::CreateSwapChain(uint64_t factory, uint64_t queue, uint64_t hwnd
     Obj* dev = Get(q->device, Kind::Device);
     if (!dev) return kInvalidArg;
     void* layer = cfg_.layer_for_hwnd ? cfg_.layer_for_hwnd(hwnd) : nullptr;
-    if (!layer) Pending("IDXGISwapChain sin CAMetalLayer para el HWND: swap chain headless", kOk);
+    if (!layer) Pending("IDXGISwapChain without a CAMetalLayer for the HWND: headless swap chain", kOk);
     std::unique_ptr<DxgiSwapChain> sc;
     const HRESULT hr = f->factory->CreateSwapChainForLayer(dev->dev->Gpu(), layer, d, &sc);
     if (hr != dxgi::S_OK || !sc) return static_cast<uint32_t>(hr);
@@ -1148,7 +1148,7 @@ Impl Bridge::AdapterImpl() {
                              o.refresh.Denominator ? double(o.refresh.Numerator) / o.refresh.Denominator : 0.0,
                              o.dpi, o.modes.size(), o.modes.empty() ? 0 : o.modes.front().Width,
                              o.modes.empty() ? 0 : o.modes.front().Height, o.modes.empty() ? 0 : o.modes.back().Width,
-                             o.modes.empty() ? 0 : o.modes.back().Height, o.synthetic ? " (sin pantalla: salida sintetica)" : "");
+                             o.modes.empty() ? 0 : o.modes.back().Height, o.synthetic ? " (no display: synthetic output)" : "");
             }
         }
         if (index >= outputs_.size()) return kDxgiNotFound;
@@ -1648,7 +1648,7 @@ Impl Bridge::DeviceImpl() {
             if (!r && block) {
                 ex_.HeapFree(block);
                 block = aligned = 0;
-                Pending("ID3D12Device::CreateCommittedResource sin cero copias (espejo en el heap del invitado)", 0);
+                Pending("ID3D12Device::CreateCommittedResource without zero-copy (mirror in the guest heap)", 0);
             }
         }
         if (!r) r = d->dev->CreateCommittedResource(hp, static_cast<uint32_t>(e.Arg(2)), rd, static_cast<uint32_t>(e.Arg(4)), pcv);
@@ -1694,7 +1694,7 @@ Impl Bridge::DeviceImpl() {
             if (!h && block) {
                 ex_.HeapFree(block);
                 block = aligned = 0;
-                Pending("ID3D12Device::CreateHeap sin cero copias (sus buffers usan espejo)", 0);
+                Pending("ID3D12Device::CreateHeap without zero-copy (its buffers use a mirror)", 0);
             }
         }
         if (!h) h = d->dev->CreateHeap(hd);
@@ -1939,7 +1939,7 @@ Impl Bridge::DeviceImpl() {
         Obj* d = Get(e.Arg(0), Kind::Device);
         const size_t dest = d ? ViewHandle(e.Arg(4), false, "CreateUnorderedAccessView") : 0;
         if (!dest) return 0;
-        if (e.Arg(2)) Pending("ID3D12Device::CreateUnorderedAccessView con contador (append/consume)", 0);
+        if (e.Arg(2)) Pending("ID3D12Device::CreateUnorderedAccessView with a counter (append/consume)", 0);
         D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
         if (e.Arg(3)) e.ReadMem(e.Arg(3), &desc, sizeof(desc));
         d->dev->CreateUnorderedAccessView(HostResource(e.Arg(1)), e.Arg(3) ? &desc : nullptr, {dest});
@@ -2071,7 +2071,7 @@ Impl Bridge::DeviceImpl() {
                     const uint32_t l = R32(levels + 4u * i);
                     if (l <= cfg_.max_feature_level && l > best) best = l;
                 }
-                if (!best) return Pending("CheckFeatureSupport(FEATURE_LEVELS) sin nivel soportado", kDxgiUnsupported);
+                if (!best) return Pending("CheckFeatureSupport(FEATURE_LEVELS) with no supported level", kDxgiUnsupported);
                 W32(p + 16, best);
                 return kOk;
             }
@@ -2160,7 +2160,7 @@ Impl Bridge::DeviceImpl() {
         // A subresource range past the end is the caller's error (UINT64_MAX, as on Windows); a
         // texture format without a copy layout is ours.
         if (!ok && e.Arg(1) && rd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && !dxgi::DxgiPlane(rd.Format, 0).bytes)
-            Pending("ID3D12Device::GetCopyableFootprints formato " + std::to_string(rd.Format) + " sin tabla de copia", 0);
+            Pending("ID3D12Device::GetCopyableFootprints format " + std::to_string(rd.Format) + " without a copy table", 0);
         if (layouts && n) e.WriteMem(layouts, l.data(), sizeof(l[0]) * n);
         if (rows && n) e.WriteMem(rows, r.data(), sizeof(r[0]) * n);
         if (row_size && n) e.WriteMem(row_size, s.data(), sizeof(s[0]) * n);
@@ -2241,7 +2241,7 @@ D3D12PsoState Bridge::ReadGraphicsState(uint64_t desc) {
     const uint64_t elems = R64(desc + 552);
     const uint32_t count = R32(desc + 560);
     st.num_elements = std::min<uint32_t>(count, kPsoMaxInputElements);
-    if (count > kPsoMaxInputElements) Pending("CreateGraphicsPipelineState con más de 16 input elements", 0);
+    if (count > kPsoMaxInputElements) Pending("CreateGraphicsPipelineState with more than 16 input elements", 0);
     uint32_t slot_offset[32] = {};
     for (uint32_t i = 0; elems && i < st.num_elements; ++i) {
         const uint64_t e = elems + 32ull * i;   // D3D12_INPUT_ELEMENT_DESC (x64): 32 bytes
@@ -2341,7 +2341,7 @@ uint64_t Bridge::CreatePipelineState(uint64_t self, uint64_t desc, uint64_t riid
     }
     if (!pso->Usable()) {
         if (strict_pso_) return Pending(std::string(method) + " (" + pso->UnusableReason() + ")", kNotImpl);
-        Pending(std::string(method) + " creado sin poder dibujar: " + pso->UnusableReason(), kOk);
+        Pending(std::string(method) + " created but cannot draw: " + pso->UnusableReason(), kOk);
     }
     Obj* o = New(Kind::Pso, d->va);
     if (!o) return kOutOfMemory;
@@ -2423,7 +2423,7 @@ Impl Bridge::QueueImpl() {
         std::vector<D3D12GraphicsCommandList*> lists;
         for (uint64_t i = 0; i < n; ++i) {
             Obj* l = Get(R64(arr + 8 * i), Kind::List);
-            if (!l) { Pending("ID3D12CommandQueue::ExecuteCommandLists lista no puenteada", 0); continue; }
+            if (!l) { Pending("ID3D12CommandQueue::ExecuteCommandLists unbridged list", 0); continue; }
             lists.push_back(l->list.get());
         }
         FlushUploads();
@@ -2519,7 +2519,7 @@ Impl Bridge::FenceImpl() {
         const HRESULT hr = f->fence->WaitForValue(value);
         if (hr == dxgi::S_OK) RefreshReadbacks();
         if (!ev) {
-            if (hr != dxgi::S_OK) return Pending("ID3D12Fence::SetEventOnCompletion(NULL) sin señal que lo alcance", kFail);
+            if (hr != dxgi::S_OK) return Pending("ID3D12Fence::SetEventOnCompletion(NULL) with no signal that reaches it", kFail);
             return kOk;
         }
         fence_events_.push_back({f->va, value, ev});
@@ -2734,8 +2734,8 @@ Impl Bridge::OutputImpl() {
 }
 
 // ---- ID3D12Heap / ID3D12QueryHeap / ID3D12CommandSignature ------------------------------------
-// Skeleton (docs/d3d12-aom-primera-imagen.md, "Lotes"): the base interfaces answer; every other
-// slot logs "pendiente:" and returns E_NOTIMPL until its batch fills it in.
+// Skeleton (docs/d3d12-aom-primera-imagen.md, "Batches"): the base interfaces answer; every other
+// slot logs "pending:" and returns E_NOTIMPL until its batch fills it in.
 
 Impl Bridge::HeapImpl() {
     Impl m;
@@ -2904,7 +2904,7 @@ Impl Bridge::ListImpl() {
         D3D12_TEXTURE_COPY_LOCATION dst, src;
         if (!l) return 0;
         if (!location(e.Arg(1), dst) || !location(e.Arg(5), src)) {
-            Pending("ID3D12GraphicsCommandList::CopyTextureRegion con un recurso no puenteado", 0);
+            Pending("ID3D12GraphicsCommandList::CopyTextureRegion with an unbridged resource", 0);
             return 0;
         }
         D3D12_BOX box;
@@ -2920,7 +2920,7 @@ Impl Bridge::ListImpl() {
         D3D12Resource* dst = HostResource(e.Arg(1));
         D3D12Resource* src = HostResource(e.Arg(2));
         if (l && dst && src) l->CopyResource(dst, src);
-        else if (l) Pending("ID3D12GraphicsCommandList::CopyResource con un recurso no puenteado", 0);
+        else if (l) Pending("ID3D12GraphicsCommandList::CopyResource with an unbridged resource", 0);
         return 0;
     };
     m["IASetPrimitiveTopology"] = [L](X64HybridExecutor& e) -> uint64_t {
@@ -2975,7 +2975,7 @@ Impl Bridge::ListImpl() {
             x.Flags = static_cast<D3D12_RESOURCE_BARRIER_FLAGS>(R32(b + 4));
             if (x.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                 x.Transition = {HostResource(R64(b + 8)), R32(b + 16), R32(b + 20), R32(b + 24)};
-                if (!x.Transition.pResource) { Pending("ResourceBarrier sobre recurso no puenteado", 0); continue; }
+                if (!x.Transition.pResource) { Pending("ResourceBarrier on an unbridged resource", 0); continue; }
             } else if (x.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
                 x.Aliasing = {HostResource(R64(b + 8)), HostResource(R64(b + 16))};
             } else {
@@ -3181,7 +3181,7 @@ uint64_t Bridge::CreateDevice(uint64_t adapter, uint32_t level, uint64_t riid, u
     o->dev->Clock().now = [this] { return ex_.VirtualMicros() * 10; };
     const uint64_t hr = Out(o, riid, ppv);
     if (hr == kOk) live_device_ = o->va;
-    // "Preparando el juego": every pipeline the game ever built is rebuilt before its first frame,
+    // "Preparing the game": every pipeline the game ever built is rebuilt before its first frame,
     // in parallel, from the list + the local DXIL sources, into the indexed archive store.
     if (hr == kOk && !cfg_.shader_cache_dir.empty()) {
         gpu::GpuCompiler& comp = o->dev->Gpu().Compiler();
@@ -3303,7 +3303,7 @@ uint64_t Bridge::SerializeRootSig(uint64_t desc_va, uint32_t version, bool versi
 // D3DKMT (gdi32.dll, alias in win32u.dll)
 // ================================================================================================
 // AoMRT_s.exe loads gdi32.dll by name and resolves D3DKMTEnumAdapters3, D3DKMTEnumAdapters2 and
-// D3DKMTQueryAdapterInfo with GetProcAddress (aomretold-mac AGENTS.md, "Tarjeta y driver"). They
+// D3DKMTQueryAdapterInfo with GetProcAddress (aomretold-mac AGENTS.md, the GPU and driver decision). They
 // describe the same single adapter as DXGI (kAdapterLuid, name, Apple vendor): a WDDM 2.7 driver,
 // the level of Windows 10 22H2 (the build the executor reports, x64_hybrid.cpp NtBuildNumber
 // 19045). Each KMTQAITYPE asked is logged once; types outside the usual four answer

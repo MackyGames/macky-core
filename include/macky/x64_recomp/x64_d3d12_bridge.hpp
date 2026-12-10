@@ -35,7 +35,7 @@ class DxilTranslator;
  * disk, so the executable could not be checked statically.
  *
  * What the slice does not support yet answers the documented HRESULT for that case or E_NOTIMPL
- * and is logged once per method as "pendiente" (counted in PendingCalls()); nothing is faked.
+ * and is logged once per method as "pending" (counted in PendingCalls()); nothing is faked.
  *
  * Register after LoadPe / Reset (the vtables live in guest memory and are built on the first
  * export call; a Reset in between makes the bridge rebuild them and forget earlier objects).

@@ -4,7 +4,7 @@
 // agent can test a route of the game in ONE call (tools/macky correr --hasta "MACKY_GUION fin"). Generic: the
 // parser, the step machine, timing, the log lines and the PNG capture live here; a game only supplies hooks
 // (how a click / key reaches its input loop, its clocks, its own states and extra commands). Guide and the
-// "Plantilla para otro juego" checklist: docs/guion.md.
+// "template for another game" checklist: docs/guion.md.
 //
 // Mechanism studied in daisy's M64_TEST driver (referentes/daisy/runtime/m64/m64test.m, PolyForm NC: studied,
 // not copied): drive the app from inside its own process and print one line per step for the test to read.
@@ -14,25 +14,25 @@
 // Format (one step per line, '#' starts a comment, arguments split by spaces, "quoted" keeps spaces):
 //   esperar 5s                     game clock (Hooks::game_seconds; virtual in macky games), also 500ms
 //   esperar 120 cuadros            Presents that drew something (Hooks::drawn_frames)
-//   esperar_log "texto" [60s]      a stdout/stderr line containing the text, after the step starts
+//   esperar_log "text" [60s]       a stdout/stderr line containing the text, after the step starts
 //   esperar_draws 1000 [60s]       a Present with at least that many draw calls (Hooks::last_frame_draws)
-//   esperar_estado <nombre> [60s]  the game's own predicate (Hooks::state)
+//   esperar_estado <name> [60s]    the game's own predicate (Hooks::state)
 //   clic <x> <y>                   left click at game (guest client) coordinates
 //   clic_derecho <x> <y>           right click
-//   tecla <nombre>                 press and release a key by SDL name (Escape, Return, Space, F1, A...)
-//   escribir "texto"               text, as typed
-//   captura <archivo.png> [10s]    the next drawn frame as a PNG (relative: under MACKY_GUION_SALIDA,
+//   tecla <name>                   press and release a key by SDL name (Escape, Return, Space, F1, A...)
+//   escribir "text"                text, as typed
+//   captura <file.png> [10s]       the next drawn frame as a PNG (relative: under MACKY_GUION_SALIDA,
 //                                  default /tmp/macky_guion); the line reports size and how much is not black
 //   tope <N>s                      default limit for the esperar_* steps and captura from here on (120s)
 //   salir                          ends the script ("fin ok") and asks the game to quit (Hooks::quit)
-//   <comando del juego> args...    Hooks::commands
+//   <game command> args...         Hooks::commands
 // [N s] limits are wall-clock seconds; a step that hits its limit fails.
 //
 // Log lines (stderr), what tools/macky correr watches:
-//   MACKY_GUION inicio <n> pasos (<archivo>)
-//   MACKY_GUION paso <i> va <comando ...>          when a step starts (to see where a run hangs)
-//   MACKY_GUION paso <i> ok <detalle>
-//   MACKY_GUION paso <i> fallo <detalle>
+//   MACKY_GUION inicio <n> pasos (<file>)
+//   MACKY_GUION paso <i> va <command ...>          when a step starts (to see where a run hangs)
+//   MACKY_GUION paso <i> ok <detail>
+//   MACKY_GUION paso <i> fallo <detail>
 //   MACKY_GUION fin ok <n> pasos en <s> s   |   MACKY_GUION fin fallo paso <i>
 // After a failure the script stops and Hooks::quit runs, so an unattended run always ends.
 // esperar_log ignores lines that start with "MACKY_GUION" (a step's own "va" line would match itself).

@@ -468,7 +468,7 @@ uint32_t State::Wrap(void* native, const std::string& version, const char* via) 
     exec->WriteGuestU32(obj + 4u, static_cast<uint32_t>(natives.size()));
     natives.push_back(native);
     wrapped[key] = obj;
-    Log().interfaces.push_back(version + " (" + via + ")" + (TableFor(version) ? "" : " [sin tabla]"));
+    Log().interfaces.push_back(version + " (" + via + ")" + (TableFor(version) ? "" : " [no table]"));
     if (TraceSteam()) std::fprintf(stderr, "[steamclient] wrap %s via %s -> 0x%08x\n", version.c_str(), via, obj);
     return obj;
 }

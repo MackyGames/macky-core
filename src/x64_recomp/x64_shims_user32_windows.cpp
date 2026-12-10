@@ -215,8 +215,8 @@ uint64_t Send(Ctx& c, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
         m.lparam = lp;
         auto sm = c.wm().QueueSent(w.owner_tid, m);
         if (!c.s.w->ThreadsRunConcurrently()) {
-            c.s.LogOnce("SendMessage a una ventana de otro hilo (tid " + std::to_string(w.owner_tid) +
-                        "): encolado para su dueño; sin hilos concurrentes el remitente no puede esperar y recibe 0");
+            c.s.LogOnce("SendMessage to a window of another thread (tid " + std::to_string(w.owner_tid) +
+                        "): queued for its owner; without concurrent threads the sender cannot wait and gets 0");
             return 0;
         }
         uint64_t r = 0;
@@ -951,7 +951,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
                 continue;
             }
             c.e.StopRun(X64StopReason::ShimFailed,
-                        "GetMessageW: cola vacía sin anfitrión, sin temporizadores ni otros hilos (esperaría para siempre)");
+                        "GetMessageW: empty queue with no host, no timers and no other threads (would wait forever)");
             Ret(c.cpu, 0);
             return true;
         }
@@ -1030,14 +1030,14 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     // ---- dialog boxes from templates: not modelled, they fail as for a missing template ----
     auto pending = [](const char* what, uint64_t ret, uint32_t err) {
         return [what, ret, err](Ctx& c) {
-            c.s.LogOnce(std::string("pendiente: ") + what);
+            c.s.LogOnce(std::string("pending: ") + what);
             if (err) SetLastError(c.cpu, c.e, err);
             Ret(c.cpu, ret);
             return true;
         };
     };
-    reg("DialogBoxParamW", pending("DialogBoxParamW (plantillas de diálogo)", ~0ull, kErrorResourceNameNotFound));
-    reg("DialogBoxIndirectParamW", pending("DialogBoxIndirectParamW (plantillas de diálogo)", ~0ull, kErrorInvalidParameter));
+    reg("DialogBoxParamW", pending("DialogBoxParamW (dialog templates)", ~0ull, kErrorResourceNameNotFound));
+    reg("DialogBoxIndirectParamW", pending("DialogBoxIndirectParamW (dialog templates)", ~0ull, kErrorInvalidParameter));
     reg("EndDialog", pending("EndDialog", 0, kErrorInvalidWindowHandle));
     reg("GetDlgItem", pending("GetDlgItem", 0, kErrorControlIdNotFound));
     reg("SetDlgItemTextW", pending("SetDlgItemTextW", 0, kErrorControlIdNotFound));
@@ -1230,7 +1230,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             Ret(c.cpu, h);
             return true;
         }
-        c.s.LogOnce("pendiente: LoadCursorW desde recursos del módulo");
+        c.s.LogOnce("pending: LoadCursorW from module resources");
         SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
         Ret(c.cpu, 0);
         return true;
@@ -1238,7 +1238,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518).
     reg("LoadIconW", [A](Ctx& c) {
         if (A(c, 0) == 0 && A(c, 1) >= 32512 && A(c, 1) <= 32518) { Ret(c.cpu, kIconBase + A(c, 1)); return true; }
-        c.s.LogOnce("pendiente: LoadIconW desde recursos del módulo");
+        c.s.LogOnce("pending: LoadIconW from module resources");
         SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
         Ret(c.cpu, 0);
         return true;
@@ -1257,7 +1257,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         auto cur = std::make_shared<DecodedWinCursor>();
         if (!A(c, 0) || bits.empty() || !c.e.ReadMem(A(c, 0), bits.data(), bits.size()) ||
             !DecodeIconResource(bits.data(), bits.size(), A(c, 2) != 0, *cur)) {
-            c.s.LogOnce("CreateIconFromResourceEx: recurso no soportado (¿PNG?)");
+            c.s.LogOnce("CreateIconFromResourceEx: unsupported resource (PNG?)");
             SetLastError(c.cpu, c.e, kErrorInvalidParameter);
             Ret(c.cpu, 0);
             return true;
@@ -1432,7 +1432,7 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         if (r.unknown) {
             char b[16];
             std::snprintf(b, sizeof(b), "%x", action);
-            c.s.LogOnce(std::string("pendiente: SystemParametersInfoW acción 0x") + b);
+            c.s.LogOnce(std::string("pending: SystemParametersInfoW action 0x") + b);
         }
         if (!r.ok) SetLastError(c.cpu, c.e, r.error ? r.error : kErrorInvalidParameter);
         Ret(c.cpu, r.ok ? 1 : 0);

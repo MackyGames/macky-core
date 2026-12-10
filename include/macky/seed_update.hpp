@@ -48,7 +48,7 @@ struct Result {
     uint32_t pso_added = 0;
     uint64_t addrs_added = 0;
     uint64_t edges_added = 0;
-    bool recompile = false; // new coverage: the native module should be rebuilt (hook for "Preparando el juego")
+    bool recompile = false; // new coverage: the native module should be rebuilt (hook for "Preparing the game")
 };
 
 // Parses version.json (strict: unknown keys rejected). Fills what it finds.

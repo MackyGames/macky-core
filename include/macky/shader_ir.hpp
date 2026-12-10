@@ -3,7 +3,7 @@
 // Common shader IR: the one representation every frontend lowers to (D3D9 SM1-3 bytecode
 // today, DXBC SM4/SM5 later) and the MSL emitter reads. It is a flat, register-based list of
 // instructions close to D3D assembly, so a frontend stays a near 1:1 mapping and the emitter
-// owns all Metal specifics (PLAN.md, "Shaders: todo se traduce al instalar").
+// owns all Metal specifics (PLAN.md, "Shaders: everything is translated at install time").
 //
 // Lives in macky::ir because macky::ShaderStage already exists in d3d9_shader_translator.hpp
 // with D3D9 meaning (Unknown/Vertex/Pixel).
@@ -19,7 +19,7 @@ namespace ir {
 
 // Version of the IR's meaning, hashed first by HashIrProgram: bump it whenever an opcode,
 // operand or declaration changes what it means, so the shader manifest misses instead of
-// matching stale entries (docs/dxmt-metal4-estudio.md, "Versión del IR dentro del hash").
+// matching stale entries (docs/dxmt-metal4-estudio.md, "IR version inside the hash").
 constexpr uint32_t kIrVersion = 2; // 2: D3D9 SM1-3 frontend (source modifiers, shift, SM1 texture ops, subroutines)
 
 enum class ShaderStage : uint8_t { Vertex, Fragment, Compute };

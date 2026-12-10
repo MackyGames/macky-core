@@ -46,7 +46,7 @@ bool Tokenize(const std::string& line, std::vector<std::string>* out, std::strin
                 }
             }
             if (!closed) {
-                *err = "comillas sin cerrar";
+                *err = "unclosed quotes";
                 return false;
             }
         } else {
@@ -153,32 +153,32 @@ ParseResult Parse(const std::string& text, const std::vector<std::string>& extra
             if (na == 1 && ParseSeconds(s.args[0], &d)) {
             } else if (na == 2 && ParseInt(s.args[0], &v) && v >= 0 && (s.args[1] == "cuadros" || s.args[1] == "cuadro")) {
             } else {
-                return fail("esperar: use 'esperar 5s' o 'esperar 120 cuadros'");
+                return fail("esperar: use 'esperar 5s' or 'esperar 120 cuadros'");
             }
         } else if (c == "esperar_log") {
-            if (na < 1 || na > 2 || s.args[0].empty() || !opt_limit(1)) return fail("esperar_log: \"texto\" [tope]");
+            if (na < 1 || na > 2 || s.args[0].empty() || !opt_limit(1)) return fail("esperar_log: \"text\" [limit]");
         } else if (c == "esperar_draws") {
-            if (na < 1 || na > 2 || !ParseInt(s.args[0], &v) || v < 1 || !opt_limit(1)) return fail("esperar_draws: <N> [tope]");
+            if (na < 1 || na > 2 || !ParseInt(s.args[0], &v) || v < 1 || !opt_limit(1)) return fail("esperar_draws: <N> [limit]");
         } else if (c == "esperar_estado") {
-            if (na < 1 || na > 2 || !opt_limit(1)) return fail("esperar_estado: <nombre> [tope]");
+            if (na < 1 || na > 2 || !opt_limit(1)) return fail("esperar_estado: <name> [limit]");
         } else if (c == "clic" || c == "clic_derecho") {
             long x = 0, y = 0;
             if (na != 2 || !ParseInt(s.args[0], &x) || !ParseInt(s.args[1], &y) || x < 0 || y < 0 || x > 65535 || y > 65535)
-                return fail(c + ": <x> <y> (coordenadas del juego)");
+                return fail(c + ": <x> <y> (game coordinates)");
         } else if (c == "tecla") {
-            if (na != 1) return fail("tecla: <nombre> (nombre de SDL: Escape, Return, Space, F1, A...)");
+            if (na != 1) return fail("tecla: <name> (SDL name: Escape, Return, Space, F1, A...)");
         } else if (c == "escribir") {
-            if (na != 1) return fail("escribir: \"texto\"");
+            if (na != 1) return fail("escribir: \"text\"");
         } else if (c == "captura") {
-            if (na < 1 || na > 2 || !opt_limit(1)) return fail("captura: <archivo.png> [tope]");
+            if (na < 1 || na > 2 || !opt_limit(1)) return fail("captura: <file.png> [limit]");
         } else if (c == "tope") {
             if (na != 1 || !ParseSeconds(s.args[0], &d) || d <= 0) return fail("tope: <N>s");
         } else if (c == "salir") {
-            if (na != 0) return fail("salir no lleva argumentos");
+            if (na != 0) return fail("salir takes no arguments");
         } else {
             bool known = false;
             for (const auto& e : extra_commands) known = known || e == c;
-            if (!known) return fail("comando desconocido: " + c);
+            if (!known) return fail("unknown command: " + c);
         }
         r.steps.push_back(std::move(s));
     }
@@ -338,13 +338,13 @@ bool Runner::RunStep(const Step& s) {
         double secs = 0;
         if (s.args.size() == 1 && ParseSeconds(s.args[0], &secs)) {
             const double g = Game() - step_game0_;
-            if (g >= secs) { FinishStep(true, Fmt("reloj del juego +%.2f s", g)); return true; }
+            if (g >= secs) { FinishStep(true, Fmt("game clock +%.2f s", g)); return true; }
             return false;
         }
         const uint64_t want = std::strtoull(s.args[0].c_str(), nullptr, 10);
-        if (!hooks_.drawn_frames) { FinishStep(false, "el juego no da cuadros (Hooks::drawn_frames)"); return true; }
+        if (!hooks_.drawn_frames) { FinishStep(false, "the game does not report frames (Hooks::drawn_frames)"); return true; }
         const uint64_t got = hooks_.drawn_frames() - step_frames0_;
-        if (got >= want) { FinishStep(true, std::to_string(got) + " cuadros"); return true; }
+        if (got >= want) { FinishStep(true, std::to_string(got) + " frames"); return true; }
         return false;
     }
     if (c == "tope") {
@@ -361,58 +361,58 @@ bool Runner::RunStep(const Step& s) {
                     std::string shown = l.size() > 160 ? l.substr(0, 160) + "..." : l;
                     // The matched line itself must not contain the failure word twice over: keep it, it is data.
                     log_lines_.clear();
-                    FinishStep(true, "linea: " + shown);
+                    FinishStep(true, "line: " + shown);
                     return true;
                 }
             }
             log_lines_.clear();
         }
-        if (over()) { FinishStep(false, "no aparecio " + Quote(s.args[0]) + Fmt(" en %.0f s", limit)); return true; }
+        if (over()) { FinishStep(false, "not seen: " + Quote(s.args[0]) + Fmt(" in %.0f s", limit)); return true; }
         return false;
     }
     if (c == "esperar_draws") {
         limit_at(1);
-        if (!hooks_.last_frame_draws) { FinishStep(false, "el juego no da draws (Hooks::last_frame_draws)"); return true; }
+        if (!hooks_.last_frame_draws) { FinishStep(false, "the game does not report draws (Hooks::last_frame_draws)"); return true; }
         const uint64_t want = std::strtoull(s.args[0].c_str(), nullptr, 10);
         const uint64_t got = hooks_.last_frame_draws();
-        if (got >= want) { FinishStep(true, std::to_string(got) + " draws en el ultimo cuadro"); return true; }
-        if (over()) { FinishStep(false, "el ultimo cuadro tiene " + std::to_string(got) + " draws" + Fmt(" tras %.0f s", limit)); return true; }
+        if (got >= want) { FinishStep(true, std::to_string(got) + " draws in the last frame"); return true; }
+        if (over()) { FinishStep(false, "the last frame has " + std::to_string(got) + " draws" + Fmt(" after %.0f s", limit)); return true; }
         return false;
     }
     if (c == "esperar_estado") {
         limit_at(1);
-        if (!hooks_.state) { FinishStep(false, "el juego no define estados (Hooks::state)"); return true; }
+        if (!hooks_.state) { FinishStep(false, "the game defines no states (Hooks::state)"); return true; }
         const int v = hooks_.state(s.args[0]);
-        if (v < 0) { FinishStep(false, "estado desconocido: " + s.args[0]); return true; }
+        if (v < 0) { FinishStep(false, "unknown state: " + s.args[0]); return true; }
         if (v > 0) { FinishStep(true, s.args[0]); return true; }
-        if (over()) { FinishStep(false, s.args[0] + Fmt(" no llego en %.0f s", limit)); return true; }
+        if (over()) { FinishStep(false, s.args[0] + Fmt(" not reached in %.0f s", limit)); return true; }
         return false;
     }
     if (c == "clic" || c == "clic_derecho" || c == "tecla" || c == "escribir") {
         bool done = false;
         std::string what;
         if (c == "tecla") {
-            if (!hooks_.key) { FinishStep(false, "el juego no recibe teclas (Hooks::key)"); return true; }
+            if (!hooks_.key) { FinishStep(false, "the game does not take keys (Hooks::key)"); return true; }
             done = hooks_.key(s.args[0]);
             what = s.args[0];
         } else if (c == "escribir") {
-            if (!hooks_.text) { FinishStep(false, "el juego no recibe texto (Hooks::text)"); return true; }
+            if (!hooks_.text) { FinishStep(false, "the game does not take text (Hooks::text)"); return true; }
             done = hooks_.text(s.args[0]);
             what = Quote(s.args[0]);
         } else {
-            if (!hooks_.click) { FinishStep(false, "el juego no recibe clics (Hooks::click)"); return true; }
+            if (!hooks_.click) { FinishStep(false, "the game does not take clicks (Hooks::click)"); return true; }
             const int x = std::atoi(s.args[0].c_str()), y = std::atoi(s.args[1].c_str());
             done = hooks_.click(x, y, c == "clic" ? 0 : 1);
             what = "(" + s.args[0] + "," + s.args[1] + ")" + Fmt(" t=%.2f s", Game());
         }
         if (done) { FinishStep(true, what); return true; }
-        if (over()) { FinishStep(false, what + " no se pudo entregar" + Fmt(" en %.0f s", limit)); return true; }
+        if (over()) { FinishStep(false, what + " could not be delivered" + Fmt(" in %.0f s", limit)); return true; }
         return false;
     }
     if (c == "captura") {
         limit = 10.0;
         limit_at(1);
-        if (!hooks_.request_frame) { FinishStep(false, "el juego no captura (Hooks::request_frame)"); return true; }
+        if (!hooks_.request_frame) { FinishStep(false, "the game does not capture (Hooks::request_frame)"); return true; }
         if (!capture_asked_) {
             std::weak_ptr<bool> alive = alive_;
             capture_asked_ = hooks_.request_frame([this, alive](uint32_t w, uint32_t h, const uint32_t* px) {
@@ -425,7 +425,7 @@ bool Runner::RunStep(const Step& s) {
                 cap_ready_ = true;
             });
             if (!capture_asked_) {
-                if (over()) { FinishStep(false, "el juego no pudo pedir el cuadro"); return true; }
+                if (over()) { FinishStep(false, "the game could not request the frame"); return true; }
                 return false;
             }
         }
@@ -441,29 +441,29 @@ bool Runner::RunStep(const Step& s) {
             }
         }
         if (px.empty()) {
-            if (over()) { FinishStep(false, Fmt("ningun cuadro dibujado en %.0f s", limit)); return true; }
+            if (over()) { FinishStep(false, Fmt("no frame drawn in %.0f s", limit)); return true; }
             return false;
         }
         const std::string path = ResolveOutput(s.args[0]);
         const size_t slash = path.find_last_of('/');
         if (slash != std::string::npos && !MakeDirs(path.substr(0, slash))) {
-            FinishStep(false, "no se pudo crear la carpeta de " + path);
+            FinishStep(false, "could not create the folder for " + path);
             return true;
         }
-        if (!softraster::WritePng(path, w, h, px.data())) { FinishStep(false, "no se pudo escribir " + path); return true; }
+        if (!softraster::WritePng(path, w, h, px.data())) { FinishStep(false, "could not write " + path); return true; }
         const double lit = NonBlackFraction(w, h, px.data());
-        FinishStep(true, path + " " + std::to_string(w) + "x" + std::to_string(h) + Fmt(" no negro %.0f%%", lit * 100.0));
+        FinishStep(true, path + " " + std::to_string(w) + "x" + std::to_string(h) + Fmt(" non-black %.0f%%", lit * 100.0));
         return true;
     }
     if (c == "salir") {
-        FinishStep(true, "pidiendo al juego que cierre");
+        FinishStep(true, "asking the game to quit");
         return true;
     }
     auto it = hooks_.commands.find(c);
-    if (it == hooks_.commands.end()) { FinishStep(false, "comando sin manejador: " + c); return true; }
+    if (it == hooks_.commands.end()) { FinishStep(false, "command without a handler: " + c); return true; }
     const CommandResult r = it->second(s.args, waited);
     if (r.state == CommandResult::kPending) {
-        if (over()) { FinishStep(false, c + Fmt(" no termino en %.0f s", limit)); return true; }
+        if (over()) { FinishStep(false, c + Fmt(" did not finish in %.0f s", limit)); return true; }
         return false;
     }
     FinishStep(r.state == CommandResult::kOk, r.detail.empty() ? c : r.detail);
@@ -479,7 +479,7 @@ std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee) {
     };
     std::ifstream in(path);
     if (!in) {
-        say(std::string(kTag) + " fallo no se pudo leer " + path);
+        say(std::string(kTag) + " fallo could not read " + path);
         say(std::string(kTag) + " fin fallo paso 0");
         if (hooks.quit) hooks.quit();
         return nullptr;
@@ -490,13 +490,13 @@ std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee) {
     for (const auto& kv : hooks.commands) extra.push_back(kv.first);
     ParseResult pr = Parse(ss.str(), extra);
     if (!pr.ok()) {
-        say(std::string(kTag) + " fallo " + path + " linea " + std::to_string(pr.error_line) + ": " + pr.error);
+        say(std::string(kTag) + " fallo " + path + " line " + std::to_string(pr.error_line) + ": " + pr.error);
         say(std::string(kTag) + " fin fallo paso 0");
         if (hooks.quit) hooks.quit();
         return nullptr;
     }
     auto r = std::make_unique<Runner>(path, std::move(pr.steps), std::move(hooks));
-    if (attach_tee && !r->AttachStdTee()) std::fprintf(stderr, "%s aviso: sin copia del log, esperar_log no vera nada\n", kTag);
+    if (attach_tee && !r->AttachStdTee()) std::fprintf(stderr, "%s warning: no log copy, esperar_log will see nothing\n", kTag);
     return r;
 }
 

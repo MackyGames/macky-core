@@ -295,12 +295,12 @@ struct StateTrace {
     void Summary() {
         if (printed || e.empty()) return;
         printed = true;
-        std::fprintf(stderr, "[x86 D3D9 estado] resumen al cerrar: %zu estados distintos\n", e.size());
+        std::fprintf(stderr, "[x86 D3D9 estado] summary at close: %zu distinct states\n", e.size());
         for (const auto& kv : e) {
             const uint32_t kind = kv.first >> 24, stage = (kv.first >> 16) & 0xFF, state = kv.first & 0xFFFF;
-            if (kind == 0) std::fprintf(stderr, "[x86 D3D9 estado]   RS %u %s: sets=%llu distintos=%llu valores:", state, Name(kind, state),
+            if (kind == 0) std::fprintf(stderr, "[x86 D3D9 estado]   RS %u %s: sets=%llu distinct=%llu values:", state, Name(kind, state),
                                         static_cast<unsigned long long>(kv.second.sets), static_cast<unsigned long long>(kv.second.distinct));
-            else std::fprintf(stderr, "[x86 D3D9 estado]   %s s%u %u %s: sets=%llu distintos=%llu valores:", kind == 1 ? "TSS" : "SAMP", stage, state,
+            else std::fprintf(stderr, "[x86 D3D9 estado]   %s s%u %u %s: sets=%llu distinct=%llu values:", kind == 1 ? "TSS" : "SAMP", stage, state,
                               Name(kind, state), static_cast<unsigned long long>(kv.second.sets), static_cast<unsigned long long>(kv.second.distinct));
             for (uint32_t x : kv.second.values) std::fprintf(stderr, " 0x%x", x);
             if (kv.second.distinct > kv.second.values.size()) std::fprintf(stderr, " ...");
@@ -519,11 +519,11 @@ struct Bridge {
         uint64_t total_draws = 0;
         for (const auto& kv : discard_causes) total_draws += kv.second.draws;
         if (discard_causes.empty() && shaders_failed == 0 && feedback_copied == 0 && feedback_unbound == 0) return;
-        std::fprintf(stderr, "[x86 D3D9 descartes] %s frame %llu: shaders sin traducir %llu de %llu, draws fuera de Metal %llu, causas=%zu\n",
+        std::fprintf(stderr, "[x86 D3D9 descartes] %s frame %llu: untranslated shaders %llu of %llu, draws outside Metal %llu, causes=%zu\n",
                      when, static_cast<unsigned long long>(dev.frames), static_cast<unsigned long long>(shaders_failed),
                      static_cast<unsigned long long>(shaders_created), static_cast<unsigned long long>(total_draws), discard_causes.size());
         if (feedback_copied || feedback_unbound) // drawn on Metal: informative, not a discard
-            std::fprintf(stderr, "[x86 D3D9 descartes]   feedback loop dibujado en Metal: leyendo el RT (copia previa)=%llu, RT ligado sin leer (blanco)=%llu\n",
+            std::fprintf(stderr, "[x86 D3D9 descartes]   feedback loop drawn in Metal: reading the RT (prior copy)=%llu, RT bound but unread (white)=%llu\n",
                          static_cast<unsigned long long>(feedback_copied), static_cast<unsigned long long>(feedback_unbound));
         std::vector<const std::pair<const std::string, DiscardCause>*> order;
         for (const auto& kv : discard_causes) order.push_back(&kv);
@@ -532,8 +532,8 @@ struct Bridge {
         });
         size_t shown = 0;
         for (auto* kv : order) {
-            if (++shown > 12) { std::fprintf(stderr, "[x86 D3D9 descartes]   ... y %zu causas mas\n", order.size() - 12); break; }
-            std::fprintf(stderr, "[x86 D3D9 descartes]   %s: shaders=%u draws=%llu (desde el cuadro %llu)%s%s\n", kv->first.c_str(),
+            if (++shown > 12) { std::fprintf(stderr, "[x86 D3D9 descartes]   ... and %zu more causes\n", order.size() - 12); break; }
+            std::fprintf(stderr, "[x86 D3D9 descartes]   %s: shaders=%u draws=%llu (since frame %llu)%s%s\n", kv->first.c_str(),
                          kv->second.shaders, static_cast<unsigned long long>(kv->second.draws),
                          static_cast<unsigned long long>(kv->second.first_frame), kv->second.example.empty() ? "" : " ej: ",
                          kv->second.example.c_str());
@@ -542,7 +542,7 @@ struct Bridge {
         discard_last_frame = dev.frames;
     }
     StateTrace state_trace;
-    ~Bridge() { PrintDiscards("al cerrar"); state_trace.Summary(); }
+    ~Bridge() { PrintDiscards("at close"); state_trace.Summary(); }
     std::unique_ptr<MetalBackend> gpu;
     void* present_layer = nullptr; // CAMetalLayer handed to gpu->SetPresentLayer (PresentToLayer)
     // SetGammaRamp (D3DGAMMARAMP: red, green, blue x 256 WORDs); identity until the game sets one.
@@ -2110,7 +2110,7 @@ uint32_t PresentFrame(Bridge& b) {
     if (b.discard_new ? (b.discard_prints < 8 || b.dev.frames - b.discard_last_frame >= 120)
                       : (!b.discard_causes.empty() && b.dev.frames - b.discard_last_frame >= 3600)) {
         ++b.discard_prints;
-        b.PrintDiscards("cuadro");
+        b.PrintDiscards("frame");
     }
     macky::devconsole::PublishFrame(b.dev.draws);
     PublishGpuCounters(b);

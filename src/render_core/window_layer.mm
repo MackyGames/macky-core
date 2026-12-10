@@ -117,7 +117,7 @@ void RememberFullscreen(SDL_Window* window, const std::string& state_dir) {
     {
         std::ofstream out(tmp, std::ios::trunc);
         if (!out) return;
-        out << "# Pantalla completa al salir la última vez (MackyGames). Se usa si launch.cfg no dice pantalla_completa=.\n"
+        out << "# Full screen when the game last quit (MackyGames). Used when launch.cfg has no pantalla_completa=.\n"
             << "pantalla_completa=" << (on ? 1 : 0) << "\n";
         if (!out) return;
     }

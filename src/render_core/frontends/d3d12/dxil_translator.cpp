@@ -64,7 +64,7 @@ public:
         t.error = "DXIL -> Metal translator not available in this build (Metal Shader Converter not linked)";
         t.reason = "translator unavailable";
         if (logged_.fetch_add(1) < 8) {
-            std::fprintf(stderr, "[dxil] pendiente: %s shader (%zu bytes) sin traducir: %s\n", ShaderStageName(stage),
+            std::fprintf(stderr, "[dxil] pending: %s shader (%zu bytes) not translated: %s\n", ShaderStageName(stage),
                          size, t.error.c_str());
         }
         return t;

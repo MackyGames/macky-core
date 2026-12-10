@@ -262,16 +262,16 @@ const char* ProtectionName(Protection p) {
 ExeInfo InspectExe(const std::string& path) {
     ExeInfo info;
     std::ifstream in(path, std::ios::binary);
-    if (!in) { info.error = "no se puede leer"; return info; }
+    if (!in) { info.error = "cannot be read"; return info; }
     in.seekg(0, std::ios::end);
     info.file_size = static_cast<uint64_t>(in.tellg());
     in.seekg(0);
     // Headers + section table fit in the first 64 KB of any PE we care about.
     std::vector<uint8_t> h(static_cast<size_t>(std::min<uint64_t>(info.file_size, 0x10000)));
     in.read(reinterpret_cast<char*>(h.data()), static_cast<std::streamsize>(h.size()));
-    if (h.size() < 0x40 || h[0] != 'M' || h[1] != 'Z') { info.error = "no es un ejecutable MZ"; return info; }
+    if (h.size() < 0x40 || h[0] != 'M' || h[1] != 'Z') { info.error = "not an MZ executable"; return info; }
     const uint32_t pe = U32(h, 0x3C);
-    if (pe + 24 > h.size() || U32(h, pe) != 0x00004550u) { info.error = "sin firma PE"; return info; }
+    if (pe + 24 > h.size() || U32(h, pe) != 0x00004550u) { info.error = "no PE signature"; return info; }
     info.machine = U16(h, pe + 4);
     const uint16_t nsec = U16(h, pe + 6);
     info.timestamp = U32(h, pe + 8);
@@ -281,7 +281,7 @@ ExeInfo InspectExe(const std::string& path) {
     const size_t opt = pe + 24;
     const uint16_t magic = U16(h, opt);
     const bool pe64 = magic == 0x20B;
-    if (magic != 0x10B && !pe64) { info.error = "cabecera opcional desconocida"; return info; }
+    if (magic != 0x10B && !pe64) { info.error = "unknown optional header"; return info; }
     info.entry_rva = U32(h, opt + 16);
     info.image_base = pe64 ? (static_cast<uint64_t>(U32(h, opt + 28)) << 32 | U32(h, opt + 24)) : U32(h, opt + 28);
     info.size_of_image = U32(h, opt + 56);

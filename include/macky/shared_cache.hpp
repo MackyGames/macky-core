@@ -96,7 +96,7 @@ void ResetSentState(const std::string& state_dir);
 // ---- AppKit side (shared_cache.mm) ----
 // Main thread, after NSApplication exists. Starts the signed-seed download in the background when
 // seed_base_url is set. With an endpoint: asks for consent once (native alert),
-// adds Help > "Compartir caché de compilación" (checkmark = on), and registers the exit hook.
+// adds the Help > "Share compilation cache" item (checkmark = on), and registers the exit hook.
 bool Install(const Options& options);
 // The game ended on its own or the user quit normally: allow the exit upload. A crash never does.
 void MarkCleanExit();

@@ -892,8 +892,8 @@ void TestSurroundGoesThroughSpatialMixer() {
     CHECK(!SameBits(spatial.out, flat.out));
     CHECK(Energy(spatial.out, 1) > 0.01 * Energy(spatial.out, 0)); // the far ear hears it too
     CHECK(Energy(spatial.out, 0) > Energy(spatial.out, 1));       // ... less than the near one
-    std::cout << "[test_audio_winmm] espacial (audífonos, trasero izquierdo): energía L/R "
-              << Energy(spatial.out, 0) << " / " << Energy(spatial.out, 1) << ", plana L " << Energy(flat.out, 0) << "\n";
+    std::cout << "[test_audio_winmm] spatial (headphones, back left): energy L/R "
+              << Energy(spatial.out, 0) << " / " << Energy(spatial.out, 1) << ", flat L " << Energy(flat.out, 0) << "\n";
 
     // On the Mac's own speakers the LFE goes to the fronts (the flat fold drops it).
     const DeviceRun lfe_flat = RunDevice("0", "speakers", 6, 0x3F, 3, kCallbacks);

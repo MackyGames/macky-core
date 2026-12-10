@@ -290,28 +290,34 @@ void TestCounters() {
 
 void TestPending() {
     std::string k;
-    // "pendiente (una vez):" (d3d12_device.cpp)
-    CHECK(ParsePendingLine("[d3d12] pendiente (una vez): CreateSampler: minimum/maximum reduction filters not implemented (plain filtering)", &k));
+    // "pending (once):" (d3d12_device.cpp)
+    CHECK(ParsePendingLine("[d3d12] pending (once): CreateSampler: minimum/maximum reduction filters not implemented (plain filtering)", &k));
     CHECK(k == "[d3d12] CreateSampler: minimum/maximum reduction filters not implemented (plain filtering)");
-    // "pendiente:" with the HRESULT cut (x64_d3d12_bridge.cpp)
-    CHECK(ParsePendingLine("[x64 d3d12] pendiente: ID3D12Device::CreateQueryHeap -> 0x80004001", &k));
+    // "pending:" with the HRESULT cut (x64_d3d12_bridge.cpp)
+    CHECK(ParsePendingLine("[x64 d3d12] pending: ID3D12Device::CreateQueryHeap -> 0x80004001", &k));
     CHECK(k == "[x64 d3d12] ID3D12Device::CreateQueryHeap");
-    // "[x64 user32] pendiente" (x64_shims_user32_windows.cpp LogOnce): a short code is kept apart.
-    CHECK(ParsePendingLine("[x64 user32] pendiente: SystemParametersInfoW acción 0x2001", &k));
-    CHECK(k == "[x64 user32] SystemParametersInfoW acción 0x2001");
-    CHECK(ParsePendingLine("[x64 user32] pendiente: LoadIconW desde recursos del módulo", &k) &&
-          k == "[x64 user32] LoadIconW desde recursos del módulo");
-    // "[dxil] pendiente:" with a variable byte count (dxil_translator.cpp)
-    CHECK(ParsePendingLine("[dxil] pendiente: hull shader (5312 bytes) sin traducir: no HS", &k) &&
-          k == "[dxil] hull shader (# bytes) sin traducir: no HS");
-    // "Foo(0x1c): pendiente," (x86_dinput8.cpp): the function, not its handle.
-    CHECK(ParsePendingLine("[dinput8] SetEventNotification(0x1c): pendiente, el evento no se señala", &k) &&
+    // "[x64 user32] pending" (x64_shims_user32_windows.cpp LogOnce): a short code is kept apart.
+    CHECK(ParsePendingLine("[x64 user32] pending: SystemParametersInfoW action 0x2001", &k));
+    CHECK(k == "[x64 user32] SystemParametersInfoW action 0x2001");
+    CHECK(ParsePendingLine("[x64 user32] pending: LoadIconW from module resources", &k) &&
+          k == "[x64 user32] LoadIconW from module resources");
+    // "[dxil] pending:" with a variable byte count (dxil_translator.cpp)
+    CHECK(ParsePendingLine("[dxil] pending: hull shader (5312 bytes) not translated: no HS", &k) &&
+          k == "[dxil] hull shader (# bytes) not translated: no HS");
+    // "Foo(0x1c): pending," (x86_dinput8.cpp): the function, not its handle.
+    CHECK(ParsePendingLine("[dinput8] SetEventNotification(0x1c): pending, the event is never signalled", &k) &&
           k == "[dinput8] SetEventNotification");
-    // "[registro] falta" (win32_registry.cpp)
-    CHECK(ParsePendingLine("[registro] falta clave HKLM\\SOFTWARE\\Microsoft\\DirectX", &k) &&
-          k == "[registro] falta clave HKLM\\SOFTWARE\\Microsoft\\DirectX");
+    // "[registro] missing" (win32_registry.cpp)
+    CHECK(ParsePendingLine("[registro] missing key HKLM\\SOFTWARE\\Microsoft\\DirectX", &k) &&
+          k == "[registro] missing key HKLM\\SOFTWARE\\Microsoft\\DirectX");
+    // The Spanish forms of older builds still parse the same way.
+    CHECK(ParsePendingLine("[d3d12] pendiente (una vez): X", &k) && k == "[d3d12] X");
+    CHECK(ParsePendingLine("[x64 d3d12] pendiente: Y -> 0x80004001", &k) && k == "[x64 d3d12] Y");
+    CHECK(ParsePendingLine("[dinput8] Foo(0x1c): pendiente, x", &k) && k == "[dinput8] Foo");
+    CHECK(ParsePendingLine("[registro] falta clave HKLM\\X", &k) && k == "[registro] falta clave HKLM\\X");
+    CHECK(!ParsePendingLine("[x64 d3d12] pendientes: 40 calls to 3 pending entries", &k));
     // Absences a clean Windows also has (Win32Registry::ExpectAbsent) are not pending.
-    CHECK(!ParsePendingLine("[registro] ausente como en Windows: valor HKLM\\SOFTWARE\\Microsoft\\Direct3D [D3DXDoNotMute]", &k));
+    CHECK(!ParsePendingLine("[registro] absent as on Windows: value HKLM\\SOFTWARE\\Microsoft\\Direct3D [D3DXDoNotMute]", &k));
     // UnsupportedImport (x64: X64StopReasonName + result.error), any framing; x86 wrapped imports.
     CHECK(ParsePendingLine("stop UnsupportedImport: unsupported import KERNEL32.dll!GetNumaNodeProcessorMaskEx (KERNEL32.dll!GetNumaNodeProcessorMaskEx)", &k) &&
           k == "UnsupportedImport KERNEL32.dll!GetNumaNodeProcessorMaskEx");
@@ -324,22 +330,22 @@ void TestPending() {
     CHECK(ParsePendingLine("[x64] syscall 0x1c (NtQuerySystemInformationEx) not implemented, at 0x7ffe0001234", &k) &&
           k == "[x64] syscall 0x1c (NtQuerySystemInformationEx) not implemented");
     CHECK(ParsePendingLine("[dinput8] DirectInput8Create: IID_IDirectInput8W no implementado", &k));
-    // Not pending: summaries, plain lines, "pendientes".
-    CHECK(!ParsePendingLine("[x64 d3d12] pendientes: 40 calls to 3 pending entries (top: CreateSampler: x not implemented x 3)", &k));
+    // Not pending: summaries, plain lines.
+    CHECK(!ParsePendingLine("[x64 d3d12] pending summary: 40 calls to 3 pending entries (top: CreateSampler: x not implemented x 3)", &k));
     CHECK(!ParsePendingLine("[gpu] Apple M4 Max: recommendedMaxWorkingSetSize 98304 MiB", &k));
-    CHECK(!ParsePendingLine("[x64 d3d12] pendiente: ", &k));
+    CHECK(!ParsePendingLine("[x64 d3d12] pending: ", &k));
     // Normalisation: addresses and long numbers vary per call; identifiers and short codes do not.
     CHECK(NormalizePendingText("Foo at 0x7ffe00012345 (0x30) x64 D3D12 step 81234 of 9") ==
           "Foo at 0x\xE2\x80\xA6 (0x30) x64 D3D12 step # of 9");
     // Deduplicated, counted, most frequent first; ties keep first appearance.
     PendingList list;
-    CHECK(list.Feed("[x64 d3d12] pendiente: A -> 0x80004001"));
-    CHECK(list.Feed("[x64 d3d12] pendiente: B -> 0x80004001"));
-    CHECK(list.Feed("[x64 d3d12] pendiente: B -> 0x80070057"));
+    CHECK(list.Feed("[x64 d3d12] pending: A -> 0x80004001"));
+    CHECK(list.Feed("[x64 d3d12] pending: B -> 0x80004001"));
+    CHECK(list.Feed("[x64 d3d12] pending: B -> 0x80070057"));
     CHECK(list.Feed("[x64] syscall 0x1c (NtX) not implemented, at 0x140001000"));
     CHECK(list.Feed("[x64] syscall 0x1c (NtX) not implemented, at 0x140002000"));
     CHECK(list.Feed("[x64] syscall 0x1c (NtX) not implemented, at 0x140003000"));
-    CHECK(!list.Feed("hola"));
+    CHECK(!list.Feed("hello"));
     const std::vector<PendingEntry> sorted = list.Sorted();
     CHECK(sorted.size() == 3 && list.Unique() == 3 && list.Total() == 6);
     CHECK(sorted[0].count == 3 && sorted[0].text == "[x64] syscall 0x1c (NtX) not implemented");
@@ -348,7 +354,7 @@ void TestPending() {
     CHECK(list.FormatForCopy() == "3\t[x64] syscall 0x1c (NtX) not implemented\n2\t[x64 d3d12] B\n1\t[x64 d3d12] A\n");
     // LogRing keeps counting lines it already evicted.
     LogRing ring(1);
-    const std::string in = "[d3d12] pendiente (una vez): X\nnada\n[d3d12] pendiente (una vez): X\n";
+    const std::string in = "[d3d12] pending (once): X\nnothing\n[d3d12] pending (once): X\n";
     ring.Append(in.data(), in.size());
     CHECK(ring.Pending().size() == 1 && ring.Pending()[0].count == 2);
     CHECK(ring.PendingForCopy() == "2\t[d3d12] X\n");
@@ -360,9 +366,9 @@ void TestLogFilter() {
     CHECK(!LineMatchesFilter("[gpu] Pipeline OK", "dxil", false));
     CHECK(!LineMatchesFilter("[gpu] Pipeline OK", "", true));
     CHECK(LineMatchesFilter("[gpu] GetPipeline failed: x", "", true));
-    CHECK(LineMatchesFilter("[x64 user32] pendiente: X", "user32", true));
-    CHECK(!LineMatchesFilter("[x64 user32] pendiente: X", "d3d12", true));
-    CHECK(IsPendingOrError("FATAL: algo") && IsPendingOrError("Excepción no manejada") && !IsPendingOrError("listo"));
+    CHECK(LineMatchesFilter("[x64 user32] pending: X", "user32", true));
+    CHECK(!LineMatchesFilter("[x64 user32] pending: X", "d3d12", true));
+    CHECK(IsPendingOrError("FATAL: something") && IsPendingOrError("Excepción no manejada") && !IsPendingOrError("ready"));
 }
 
 void TestX64Probe() {

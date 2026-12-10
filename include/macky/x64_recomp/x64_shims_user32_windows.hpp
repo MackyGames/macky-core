@@ -35,7 +35,7 @@ namespace macky {
  * advapi32 LookupAccountNameW and ConvertSidToStringSidW.
  * Dialog boxes from templates (DialogBox(Indirect)ParamW, GetDlgItem, SetDlgItemTextW,
  * SendDlgItemMessageW, EndDialog) fail as Windows does for a missing template / control and are
- * logged once ("[x64 user32] pendiente").
+ * logged once ("[x64 user32] pending").
  *
  * Threads: the caller's thread id is TEB.ClientId.UniqueThread (gs:[0x48]), what
  * GetCurrentThreadId returns, so every guest thread gets its own queue. SendMessage to a window

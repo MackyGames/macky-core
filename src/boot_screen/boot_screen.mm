@@ -1,4 +1,4 @@
-// Generic "Preparando el juego" boot screen (CPU-drawn into a BGRA buffer). Generalized from
+// Generic "Preparing the game" boot screen (CPU-drawn into a BGRA buffer). Generalized from
 // sims2-mac's ui_overlay.mm: the game now supplies title, palette and an optional logo drawer.
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>

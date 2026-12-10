@@ -86,7 +86,7 @@ struct RegistryStore {
     std::set<std::string> missing_seen;
     std::vector<std::string> missing;
     // Entries a clean Windows also lacks (lower-case, MissingReads format). A read of one is logged
-    // once as "[registro] ausente como en Windows: ..." and kept out of MissingReads(), so the dev
+    // once as "[registro] absent as on Windows: ..." and kept out of MissingReads(), so the dev
     // console's pending list shows only what the emulation really lacks. Survives Clear().
     std::set<std::string> expected_absent = {
         // D3DX9 debug switch (d3dx9_*.dll reads it to unmute its debug output); absent on a clean
@@ -146,11 +146,11 @@ struct RegistryStore {
         const std::string low = ToLowerAscii(entry);
         if (!missing_seen.insert(low).second) return;
         if (expected_absent.count(low)) {
-            std::fprintf(stderr, "[registro] ausente como en Windows: %s %s\n", what.c_str(), entry.c_str());
+            std::fprintf(stderr, "[registro] absent as on Windows: %s %s\n", what.c_str(), entry.c_str());
             return;
         }
         missing.push_back(entry);
-        std::fprintf(stderr, "[registro] falta %s %s\n", what.c_str(), entry.c_str());
+        std::fprintf(stderr, "[registro] missing %s %s\n", what.c_str(), entry.c_str());
     }
 
     // Creates every missing key along base\segs; returns the full (lower-case) path.
@@ -260,7 +260,7 @@ LSTATUS OpenKey(HKEY hKey, const std::string* sub, PHKEY out) {
     const std::vector<std::string> segs = sub ? SplitSubKey(*sub) : std::vector<std::string>{};
     const std::string path = ToLowerAscii(Join(base, segs));
     if (s.keys.find(path) == s.keys.end()) {
-        s.LogMissing("clave", RegistryStore::Pretty(Join(s.DisplayOf(base), segs)));
+        s.LogMissing("key", RegistryStore::Pretty(Join(s.DisplayOf(base), segs)));
         return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
     }
     *out = s.AllocateHandle(path);
@@ -293,7 +293,7 @@ LSTATUS GetValue(HKEY hKey, const std::string& name, DWORD* type, std::vector<BY
     if (kit == s.keys.end()) return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
     auto vit = kit->second.values.find(ToLowerAscii(name));
     if (vit == kit->second.values.end()) {
-        s.LogMissing("valor", RegistryStore::Pretty(s.DisplayOf(path)) + " [" + name + "]");
+        s.LogMissing("value", RegistryStore::Pretty(s.DisplayOf(path)) + " [" + name + "]");
         return static_cast<LSTATUS>(ERROR_FILE_NOT_FOUND);
     }
     *type = vit->second.type;
@@ -932,7 +932,7 @@ long GpuVendorOverride() {
             std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR=%s ignored (expected 0x0000..0xFFFF)\n", v);
             return -1L;
         }
-        std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostico; por defecto 0x106B)\n", id);
+        std::fprintf(stderr, "[gpu] MACKY_DXGI_VENDOR: VendorId 0x%04lX (diagnostic; default 0x106B)\n", id);
         return id;
     }();
     return vendor;

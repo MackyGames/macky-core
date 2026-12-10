@@ -171,7 +171,7 @@ static void TestStartChoice() {
     assert(macky::ReadRememberedFullscreen("") == -1);
     {
         std::ofstream out(d + "/pantalla_completa.cfg");
-        out << "# comentario\n pantalla_completa = 1\n";
+        out << "# comment\n pantalla_completa = 1\n";
     }
     assert(macky::ReadRememberedFullscreen(d) == 1);
     macky::RememberFullscreen(nullptr, d); // no window: nothing written

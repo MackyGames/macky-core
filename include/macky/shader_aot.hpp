@@ -1,8 +1,8 @@
 #pragma once
 
-// "Preparando shaders": ahead-of-time compilation of every known shader and pipeline into a
-// local pipeline archive, so nothing compiles during play (PLAN.md, "Shaders: todo se traduce
-// al instalar"). Pure C++17 header; the Metal side lives in src/render_core/shader_aot.mm.
+// "Preparing shaders": ahead-of-time compilation of every known shader and pipeline into a
+// local pipeline archive, so nothing compiles during play (PLAN.md, "Shaders: everything is
+// translated at install time"). Pure C++17 header; the Metal side lives in src/render_core/shader_aot.mm.
 //
 // Two backends, same contract (AotBackend):
 //   Metal 4 (default on macOS 26+ with an MTLGPUFamilyMetal4 device): MTL4Compiler with an
@@ -30,7 +30,7 @@
 //   once older than AotPruneOptions::max_age, and the oldest such segments go while the folder is
 //   over max_bytes. Segments that served a pipeline are touched (mtime = last use).
 // Segments depend on GPU and macOS: never committed nor shared.
-// The community manifest (<juego>-mac/shaders/manifest.tsv) uses the same AotManifest format
+// The community manifest (<game>-mac/shaders/manifest.tsv) uses the same AotManifest format
 // without fingerprint: hashes and pipeline state only, never MSL nor bytecode.
 
 #include <chrono>

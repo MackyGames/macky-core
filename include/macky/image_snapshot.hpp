@@ -4,7 +4,7 @@
 //
 // Some exes ship their code encrypted and only the protection decrypts it, in memory, after the store
 // validated the license (SteamStub 3.1 of The Sims 2 Legacy: .text is encrypted on disk). The lifter
-// ("se traduce tal como corre", like .securom) needs those bytes, so the executor saves the code as the
+// ("translated as it runs", like .securom) needs those bytes, so the executor saves the code as the
 // protection left it the first time the game's own code runs (X86HybridExecutor::SetDecryptedImageSnapshot),
 // and macky_recomp --image-snapshot lays it over the file before lifting.
 //
