@@ -1,335 +1,337 @@
-# Estudio: integrar los juegos de MackyGames con el sistema de juegos de macOS
+# Study: integrating MackyGames games with the macOS games system
 
-Qué hace falta para que un juego nuestro (`TheSims2.app` y los que vengan) encaje con la app Juegos, Game Center, Modo Juego, los controles y el resto de piezas de macOS 26/27, y qué implica cada una. **Es un estudio para decidir; no cambia código del motor.** Los hechos curados, sin recomendaciones, están en [`knowledge/macos-games/system-integration.md`](../knowledge/macos-games/system-integration.md) (`kb search "game center developer id"`).
+What it takes for one of our games (`TheSims2.app` and the ones that follow) to fit in with the Games app, Game Center, Game Mode, controllers and the rest of the macOS 26/27 pieces, and what each one implies. **It is a study for making decisions; it does not change engine code.** The curated facts, without recommendations, are in [`knowledge/macos-games/system-integration.md`](../knowledge/macos-games/system-integration.md) (`kb search "game center developer id"`).
 
-Fecha: 2026-12-09. Máquina: macOS 27.3, Xcode 27.2, SDK `MacOSX27.2.sdk`. Ningún juego se abrió para este estudio.
+Date: 2026-12-09. Machine: macOS 27.3, Xcode 27.2, SDK `MacOSX27.2.sdk`. No game was opened for this study.
 
-**Marcas:**
+**Tags:**
 
-- **[doc]** verificado en documentación oficial de Apple (URL y fecha en §9).
-- **[SDK]** verificado en los headers de `MacOSX27.2.sdk` o en archivos de Xcode 27.2 de esta máquina (ruta en §9).
-- **[código]** verificado en nuestro código (archivo:línea).
-- **[inferido]** deducción mía, sin prueba; digo de dónde sale.
+- **[doc]** verified in official Apple documentation (URL and date in §9).
+- **[SDK]** verified in the `MacOSX27.2.sdk` headers or in Xcode 27.2 files on this machine (path in §9).
+- **[code]** verified in our code (file:line).
+- **[inferred]** my own deduction, without proof; I say where it comes from.
 
-La KB no cubre Game Center, Modo Juego ni la app Juegos (`kb search "game center"` y `"game mode"` sin resultados útiles). Sí cubre cómo MetalHorizon lee mandos con GameController (`metalhorizon/xbox-store-licence-and-download#package-identity-gameinput-and-the-gdk-surface`). Antecedente propio: en `sims1-engine-arm/docs/plan-launcher-instalador.md` §5.2.3 Esteban ya decidió "solo Modo Juego, sin GameKit" para The Sims 1.
+The KB does not cover Game Center, Game Mode or the Games app (`kb search "game center"` and `"game mode"` with no useful results). It does cover how MetalHorizon reads controllers with GameController (`metalhorizon/xbox-store-licence-and-download#package-identity-gameinput-and-the-gdk-surface`). Our own precedent: in `sims1-engine-arm/docs/plan-launcher-instalador.md` §5.2.3 Esteban already decided "only Game Mode, no GameKit" for The Sims 1.
 
-## 0. Resumen
+## 0. Summary
 
-- **Game Center queda fuera para nosotros:** la tabla oficial de capacidades de macOS lo da solo a apps del Apple Developer Program por la App Store (o perfiles de desarrollo/ad hoc), **no a Developer ID** [doc: F6]; Xcode 27.2 dice lo mismo [SDK]. Sin Game Center no hay logros, tablas, desafíos, actividades ni amigos en la app Juegos. Mapear los logros de EA/Valve, además, publicaría su contenido a nombre de la cuenta de Esteban (§7.4). **No recomiendo hacerlo.**
-- **Lo que sí sirve, gratis y sin cuenta:**
-  1. **Modo Juego:** `LSSupportsGameMode = true` (macOS 26+) en el `Info.plist`; se activa en pantalla completa y da prioridad de CPU/GPU y Bluetooth al doble de frecuencia para mandos y AirPods [doc: F7, F9]. `GCSupportsGameMode` es de iOS, no del Mac [doc: F8].
-  2. **Mandos por GameController.framework:** hoy leemos por SDL2 (que por debajo es SDL3 y ya enlaza GameController) [código]. Leer directo da la personalización de Ajustes > Controles de juego y el botón Home de macOS 27 [SDK].
-  3. **Metal Performance HUD** (`MTL_HUD_ENABLED=1`) para medir y para ver si Modo Juego está activo [doc: F10].
-- **La app Juegos:** Apple solo documenta la entrada por App Store Connect, pero **un `.app` ad hoc sí aparece**: el 2026-12-09 Esteban vio `TheSims2.app` (firma ad hoc, `LSApplicationCategoryType` de juego) en "Continuar jugando" de la app Juegos (§1.2). Falta saber qué lo decide (categoría o solo haberlo abierto).
-- **Para repartir los juegos a otras personas** hace falta la cuenta de desarrollador (USD 99/año), Developer ID y notarización. El punto delicado es que el módulo ARM64 que genera "Preparando el juego" se firma en el Mac del usuario y pide `disable-library-validation` (§6.2, §7.2).
-- **Guardado en iCloud:** el modelo actual (`~/Documents/Games`) sigue sirviendo. GameSave (macOS 26) es mejor en conflictos, pero pide cuenta, Developer ID y provisioning profile (§5.4).
-- **El mayor riesgo no es técnico:** el `.app` se llama "The Sims 2". Antes de distribuir firmado, cambiar a nombre propio de MackyGames (§7.4).
-- **Orden:** §6.5.
+- **Game Center is out for us:** Apple's official table of macOS capabilities grants it only to Apple Developer Program apps through the App Store (or development/ad hoc profiles), **not to Developer ID** [doc: F6]; Xcode 27.2 says the same [SDK]. Without Game Center there are no achievements, leaderboards, challenges, activities or friends in the Games app. Mapping EA's/Valve's achievements would, in addition, publish their content under Esteban's account (§7.4). **I do not recommend doing it.**
+- **What does help, for free and without an account:**
+  1. **Game Mode:** `LSSupportsGameMode = true` (macOS 26+) in the `Info.plist`; it turns on in full screen and gives CPU/GPU priority and double-rate Bluetooth for controllers and AirPods [doc: F7, F9]. `GCSupportsGameMode` is for iOS, not for the Mac [doc: F8].
+  2. **Controllers through GameController.framework:** today we read through SDL2 (which underneath is SDL3 and already links GameController) [code]. Reading directly gives the customization in System Settings > Game Controllers and the macOS 27 Home button [SDK].
+  3. **Metal Performance HUD** (`MTL_HUD_ENABLED=1`) for measuring and for seeing whether Game Mode is active [doc: F10].
+- **The Games app:** Apple only documents entry through App Store Connect, but **an ad hoc `.app` does show up**: on 2026-12-09 Esteban saw `TheSims2.app` (ad hoc signature, game `LSApplicationCategoryType`) in "Continue Playing" in the Games app (§1.2). What decides it is still unknown (the category or just having opened it).
+- **To distribute the games to other people** the developer account (USD 99/year), Developer ID and notarization are needed. The delicate point is that the ARM64 module produced by "Preparing the game…" ("Preparando el juego") is signed on the user's Mac and needs `disable-library-validation` (§6.2, §7.2).
+- **iCloud saves:** the current model (`~/Documents/Games`) still works. GameSave (macOS 26) is better at conflicts, but it needs an account, Developer ID and a provisioning profile (§5.4).
+- **The biggest risk is not technical:** the `.app` is called "The Sims 2". Before distributing it signed, switch to a MackyGames name of our own (§7.4).
+- **Order:** §6.5.
 
-## 1. App Juegos (Games.app, macOS 26)
+## 1. Games app (Games.app, macOS 26)
 
-### 1.1 Qué es y qué muestra
+### 1.1 What it is and what it shows
 
-- Pestañas: **Inicio, Jugar juntos, Biblioteca y Buscar**; Apple Arcade aparece en Inicio [doc: F1, F2].
-- **Biblioteca:** "games they've already installed", filtrable por soporte de mando; la marca de "soporta mando" sale de la capacidad Game Controller en Xcode [doc: F2].
-- **Jugar juntos y actividad de amigos** salen de los amigos y grupos de Game Center; "Top Played Games" y "Friends Are Playing" también [doc: F2, F5].
-- **Desafíos:** se arman sobre tablas de puntaje (leaderboards) de Game Center [doc: F2]. En el SDK, `GKChallenge` está deprecado en 26.0 y lo reemplaza `GKChallengeDefinition` [SDK: `GKChallenge.h:19-21`, `GKChallengeDefinition.h:17`].
-- Ajustes de la app: solo "Combinar actividad de juego" (App Store, Arcade, Game Center) y reinicio del identificador [doc: F27].
-- Cada pieza de Game Center integrada le da al sistema más datos para mostrar el juego en más lugares [doc: F5].
+- Tabs: **Home, Play Together, Library and Search**; Apple Arcade appears in Home [doc: F1, F2].
+- **Library:** "games they've already installed", filterable by controller support; the "supports controller" badge comes from the Game Controller capability in Xcode [doc: F2].
+- **Play Together and friends' activity** come from Game Center friends and groups; "Top Played Games" and "Friends Are Playing" too [doc: F2, F5].
+- **Challenges:** they are built on Game Center leaderboards [doc: F2]. In the SDK, `GKChallenge` is deprecated in 26.0 and replaced by `GKChallengeDefinition` [SDK: `GKChallenge.h:19-21`, `GKChallengeDefinition.h:17`].
+- App settings: only "combine game activity" (App Store, Arcade, Game Center) and resetting the identifier [doc: F27].
+- Each Game Center piece that is integrated gives the system more data to show the game in more places [doc: F5].
 
-### 1.2 Cómo entra un juego que no viene de la App Store
+### 1.2 How a game that does not come from the App Store gets in
 
-- **Lo documentado es el camino App Store:** el juego aparece si su categoría principal en App Store Connect es Juegos; nombre, subtítulo, categoría y clasificación por edad salen de App Store Connect [doc: F2]. La página para desarrolladores dice que los juegos se muestran "automatically" en la app Juegos, sin hablar de otras distribuciones [doc: F3].
-- **Para un juego Developer ID o ad hoc, Apple no dice nada** [no encontrado]. Ninguna página liga `LSApplicationCategoryType` con la Biblioteca [no encontrado].
-- Fuentes secundarias se contradicen: la reseña de macOS 26 de MacStories dice que la Biblioteca del Mac lista juegos que no son de la Mac App Store, como los de Steam [secundaria: S1]; un hilo de MacRumors reporta que los de Steam, Epic y GOG no aparecían [secundaria: S2].
-- **Hipótesis a probar** [inferido]: si la Biblioteca lista apps locales, lo más probable es que use la categoría del `Info.plist` (`LSApplicationCategoryType`), que `TheSims2.app` ya declara. Se comprueba sin abrir el juego: con `TheSims2.app` en `/Applications`, abrir la app Juegos y mirar la Biblioteca. Esto requiere el sí de Esteban solo para abrir la app Juegos, no el juego.
-- **Visto en vivo (2026-12-09, captura de Esteban):** `TheSims2.app`, firmado ad hoc y con categoría de juego en el `Info.plist`, sale en "Continuar jugando" de la app Juegos, junto a juegos de la App Store y de Apple Arcade. Queda por probar sin la categoría para saber si es ella o el solo uso lo que lo mete ahí [verificado en vivo].
+- **What is documented is the App Store path:** the game appears if its primary category in App Store Connect is Games; name, subtitle, category and age rating come from App Store Connect [doc: F2]. The developer page says games are shown "automatically" in the Games app, without mentioning other distribution channels [doc: F3].
+- **For a Developer ID or ad hoc game, Apple says nothing** [not found]. No page links `LSApplicationCategoryType` with the Library [not found].
+- Secondary sources contradict each other: MacStories' macOS 26 review says the Mac Library lists games that are not from the Mac App Store, like Steam ones [secondary: S1]; a MacRumors thread reports that Steam, Epic and GOG games did not appear [secondary: S2].
+- **Hypothesis to test** [inferred]: if the Library lists local apps, it most likely uses the `Info.plist` category (`LSApplicationCategoryType`), which `TheSims2.app` already declares. It can be checked without opening the game: with `TheSims2.app` in `/Applications`, open the Games app and look at the Library. This needs Esteban's yes only to open the Games app, not the game.
+- **Seen live (2026-12-09, Esteban's screenshot):** `TheSims2.app`, signed ad hoc and with a game category in the `Info.plist`, shows up in "Continue Playing" in the Games app, next to App Store and Apple Arcade games. It remains to test without the category to know whether it is the category or just usage that puts it there [verified live].
 
-### 1.3 Qué hace falta para cada cosa
+### 1.3 What each thing needs
 
-| Lo que muestra la app Juegos | Qué pide | Para nosotros |
+| What the Games app shows | What it needs | For us |
 |---|---|---|
-| Juego en la Biblioteca | Documentado: registro en App Store Connect. Sin documentar: quizá la categoría del `Info.plist` | Probar (§1.2). Si basta la categoría, ya está |
-| Marca de "soporta mando" | Capacidad Game Controller (`GCSupportedGameControllers` en `Info.plist`, macOS 10.9+) [doc: F2, F13] | Barato; es una clave de `Info.plist` [inferido: la capacidad de Xcode escribe esa clave] |
-| Actividad, amigos, Jugar juntos | Game Center | No disponible para Developer ID (§2) |
-| Desafíos | Game Center + tablas de puntaje | Igual |
-| Game Overlay (Command-Esc) | Pantalla completa; funciona con cualquier juego en pantalla completa [doc: F9] | Ya lo tenemos si el usuario pone pantalla completa [inferido] |
+| Game in the Library | Documented: registration in App Store Connect. Undocumented: maybe the `Info.plist` category | Test (§1.2). If the category is enough, it is done |
+| "Supports controller" badge | Game Controller capability (`GCSupportedGameControllers` in `Info.plist`, macOS 10.9+) [doc: F2, F13] | Cheap; it is an `Info.plist` key [inferred: the Xcode capability writes that key] |
+| Activity, friends, Play Together | Game Center | Not available for Developer ID (§2) |
+| Challenges | Game Center + leaderboards | Same |
+| Game Overlay (Command-Esc) | Full screen; works with any game in full screen [doc: F9] | We already have it if the user goes full screen [inferred] |
 
-## 2. Game Center y GameKit
+## 2. Game Center and GameKit
 
-### 2.1 La respuesta corta: Game Center no está disponible para Developer ID
+### 2.1 The short answer: Game Center is not available for Developer ID
 
-- **Tabla oficial de capacidades de macOS:** columnas "Apple Developer Program", "Developer ID" y "Apple Developer" (cuenta gratis). La fila **Game Center solo tiene marca en Apple Developer Program**; Developer ID y la cuenta gratis van en blanco [doc: F6].
-- **Lo mismo en Xcode 27.2 de esta máquina:** el caché de capacidades del portal da a Game Center los tipos de distribución `AD_HOC`, `DEVELOPMENT` y `STORE` (App Store Connect), **sin `DEVELOPER_ID`**; iCloud sí trae `DEVELOPER_ID` [SDK: `DVTPortalCachedPortalCapabilities.json`, ids `GAME_CENTER` e `ICLOUD`, archivo del 19-oct].
-- En la práctica: un juego con Game Center **se distribuye por la Mac App Store**, o se prueba con perfiles de desarrollo/ad hoc en Macs registrados (hasta el cupo de dispositivos de la cuenta) [inferido de F6 y del caché].
-- La página del entitlement `com.apple.developer.game-center` solo dice "activa Game Center en Xcode" (macOS 10.8+) y no habla de distribución [doc: F26].
+- **Official table of macOS capabilities:** columns "Apple Developer Program", "Developer ID" and "Apple Developer" (free account). The **Game Center row only has a mark under Apple Developer Program**; Developer ID and the free account are blank [doc: F6].
+- **The same in Xcode 27.2 on this machine:** the portal capabilities cache gives Game Center the distribution types `AD_HOC`, `DEVELOPMENT` and `STORE` (App Store Connect), **without `DEVELOPER_ID`**; iCloud does have `DEVELOPER_ID` [SDK: `DVTPortalCachedPortalCapabilities.json`, ids `GAME_CENTER` and `ICLOUD`, file dated Oct 19].
+- In practice: a game with Game Center **is distributed through the Mac App Store**, or tested with development/ad hoc profiles on registered Macs (up to the account's device quota) [inferred from F6 and the cache].
+- The page for the `com.apple.developer.game-center` entitlement only says "enable Game Center in Xcode" (macOS 10.8+) and does not talk about distribution [doc: F26].
 
-### 2.2 Qué pide, aun por la vía App Store
+### 2.2 What it needs, even through the App Store
 
-- **Cuenta pagada:** USD 99/año [doc: F21]; las capacidades marcadas solo para el programa exigen la cuenta pagada [doc: F6].
-- **Entitlement + provisioning profile:** los entitlements restringidos los autoriza un perfil embebido en `Contents/embedded.provisionprofile` [doc: F20].
-- **Configuración de logros, tablas, desafíos y actividades:** en App Store Connect, por su API, o en un **bundle `.gamekit`** de Xcode 26 que se sincroniza con App Store Connect y permite probar en local con el Game Progress Manager [doc: F5]. Eso implica un registro de app con el mismo bundle id [inferido de F5]. El SDK confirma que logros y tablas son "recursos de App Store Connect" con estado `Released`/`Prerelease` (`GKReleaseState`, macOS 15.4) [SDK: `GKReleaseState.h`].
-- **Inicializar GameKit:** autenticar al jugador local (`GKLocalPlayer.local.authenticateHandler`) antes de usar cualquier otra API, o todo falla [doc: F5, documentación de GameKit] [SDK: `GKLocalPlayer.h:48`].
-- **Logros:** nombres, descripciones e imágenes localizados por idioma; un logro usado no se puede borrar [doc: F5, F25].
+- **Paid account:** USD 99/year [doc: F21]; capabilities marked only for the program require the paid account [doc: F6].
+- **Entitlement + provisioning profile:** restricted entitlements are authorized by a profile embedded in `Contents/embedded.provisionprofile` [doc: F20].
+- **Configuration of achievements, leaderboards, challenges and activities:** in App Store Connect, through its API, or in an Xcode 26 **`.gamekit` bundle** that syncs with App Store Connect and allows local testing with the Game Progress Manager [doc: F5]. That implies an app record with the same bundle id [inferred from F5]. The SDK confirms that achievements and leaderboards are "App Store Connect resources" with state `Released`/`Prerelease` (`GKReleaseState`, macOS 15.4) [SDK: `GKReleaseState.h`].
+- **Initializing GameKit:** authenticate the local player (`GKLocalPlayer.local.authenticateHandler`) before using any other API, or everything fails [doc: F5, GameKit documentation] [SDK: `GKLocalPlayer.h:48`].
+- **Achievements:** names, descriptions and images localized per language; an achievement that has been used cannot be deleted [doc: F5, F25].
 
-### 2.3 Capa de juego en macOS 26/27 (SDK 27.2)
+### 2.3 Game layer in macOS 26/27 (SDK 27.2)
 
-- **Access point (`GKAccessPoint`):** el botón flotante de Game Center; en macOS abre la Game Overlay [doc: F4]. Puede abrir directo un logro, una tabla o un jugador (macOS 15) y "Jugar juntos" (macOS 26) [SDK: `GKAccessPoint.h:68-83`]. `showHighlights` quedó deprecado en 26 [SDK: `GKAccessPoint.h:46`].
-- **Actividades (`GKGameActivity`, macOS 26):** sesiones con inicio, pausa y fin, códigos de grupo (*party codes*) e invitaciones compartibles; registran logros y puntajes de la sesión [SDK: `GKGameActivity.h:21-124`] [doc: F5, F28].
-- **Desafíos definidos por el desarrollador (`GKChallengeDefinition`, macOS 26)** sobre una tabla de puntaje [SDK: `GKChallengeDefinition.h:17-45`].
-- **Notificaciones de logro:** `GKAchievement.showsCompletionBanner` muestra el aviso del sistema al completar [SDK: `GKAchievement.h:46`]. `GKNotificationBanner` está deprecado desde macOS 14 [SDK: `GKNotificationBanner.h:11`].
-- **Lista de amigos:** pide `NSGKFriendListUsageDescription` en `Info.plist` [SDK: `GKLocalPlayer.h:183-212`].
+- **Access point (`GKAccessPoint`):** Game Center's floating button; on macOS it opens the Game Overlay [doc: F4]. It can open an achievement, a leaderboard or a player directly (macOS 15) and "Play Together" (macOS 26) [SDK: `GKAccessPoint.h:68-83`]. `showHighlights` was deprecated in 26 [SDK: `GKAccessPoint.h:46`].
+- **Activities (`GKGameActivity`, macOS 26):** sessions with start, pause and end, *party codes* and shareable invitations; they record the session's achievements and scores [SDK: `GKGameActivity.h:21-124`] [doc: F5, F28].
+- **Developer-defined challenges (`GKChallengeDefinition`, macOS 26)** on top of a leaderboard [SDK: `GKChallengeDefinition.h:17-45`].
+- **Achievement notifications:** `GKAchievement.showsCompletionBanner` shows the system notice on completion [SDK: `GKAchievement.h:46`]. `GKNotificationBanner` is deprecated since macOS 14 [SDK: `GKNotificationBanner.h:11`].
+- **Friends list:** needs `NSGKFriendListUsageDescription` in `Info.plist` [SDK: `GKLocalPlayer.h:183-212`].
 
-### 2.4 ¿Se pueden mapear los logros del juego original a Game Center?
+### 2.4 Can the original game's achievements be mapped to Game Center?
 
-Técnicamente sí; en la práctica no conviene. Detalle y riesgo legal en §7.4. Resumen:
+Technically yes; in practice it is not a good idea. Details and legal risk in §7.4. Summary:
 
-1. **Requiere salir de Developer ID** hacia la App Store o quedarse en ad hoc (Macs registrados), por §2.1.
-2. **Requiere publicar contenido ajeno:** el texto y la imagen de cada logro los sube quien registra la app; si son los de EA o Valve, se publica su contenido a nombre de la cuenta de Esteban. La Guía 5.2/5.2.1 de App Review pide usar solo contenido propio o licenciado y no usar marcas sin permiso [doc: F24].
-3. **The Sims 2 no tiene logros en el juego** [inferido: el original es de 2004, anterior a los logros de PC; no lo verifiqué en el exe]. Para AoM Retold los logros viven en Steam, y `steam_bridge` habla con el `steamclient.dylib` real, así que deberían llegar a Steam sin hacer nada [inferido: `steamclient_x86.cpp:184` resuelve `GetISteamUserStats`; no probé un logro].
-4. **Abusar de Game Center** está prohibido en la Guía 2.5.3 [doc: F24]; replicar logros de otra plataforma no aparece explícito ahí [no encontrado].
+1. **It requires leaving Developer ID** for the App Store or staying ad hoc (registered Macs), per §2.1.
+2. **It requires publishing someone else's content:** the text and image of each achievement are uploaded by whoever registers the app; if they are EA's or Valve's, their content is published under Esteban's account. App Review Guideline 5.2/5.2.1 asks to use only your own or licensed content and not to use trademarks without permission [doc: F24].
+3. **The Sims 2 has no in-game achievements** [inferred: the original is from 2004, before PC achievements; I did not verify it in the exe]. For AoM Retold the achievements live in Steam, and `steam_bridge` talks to the real `steamclient.dylib`, so they should reach Steam without doing anything [inferred: `steamclient_x86.cpp:184` resolves `GetISteamUserStats`; I did not test an achievement].
+4. **Abusing Game Center** is prohibited by Guideline 2.5.3 [doc: F24]; replicating achievements from another platform is not explicitly mentioned there [not found].
 
-## 3. Modo Juego
+<a id="3-modo-juego"></a>
 
-### 3.1 Hechos
+## 3. Game Mode
 
-- **Las dos claves existen en el sistema:** la caché dyld de macOS 27.3 contiene las cadenas `LSSupportsGameMode` y `GCSupportsGameMode` (`/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e.01`, `.05`, `.30`) [SDK: sistema local, solo prueba que el sistema las lee].
-- **Xcode solo expone `GCSupportsGameMode`** como ajuste de compilación (`INFOPLIST_KEY_GCSupportsGameMode`, "Supports Game Mode", booleano) [SDK: `CoreBuildSystem.xcspec:4729-4733`].
-- **`LSSupportsGameMode`** (booleano, macOS 26.0+): `true` deja disponible Modo Juego, `false` lo apaga para juegos que no lo necesitan; sin la clave, Modo Juego "might not turn on" [doc: F7].
-- **`GCSupportsGameMode` es de iOS/iPadOS 18.0, deprecada en 18.6, sin entrada para macOS** [doc: F8]. Ponerla en un `.app` de Mac no hace daño, pero no sirve; la clave del Mac es `LSSupportsGameMode`.
-- **Cuándo se activa:** al entrar el juego en pantalla completa, y se apaga al salir; pide Apple Silicon y macOS 14+. En macOS 26 se prende o apaga desde el ícono de juego de la barra de menús o con **Command-Esc** (Game Overlay > Ajustes > Modo Juego) [doc: F9]. Apple no dice en esa página que haga falta la categoría de juego; el plan de `sims1-engine-arm` y la práctica común la ponen igual [inferido].
-- **El Metal Performance HUD muestra si Modo Juego está activo** [doc: F10]. Es la forma barata de comprobarlo sin instrumentar nada.
+### 3.1 Facts
 
-### 3.2 Nosotros hoy
+- **Both keys exist in the system:** the macOS 27.3 dyld cache contains the strings `LSSupportsGameMode` and `GCSupportsGameMode` (`/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e.01`, `.05`, `.30`) [SDK: local system, it only proves the system reads them].
+- **Xcode only exposes `GCSupportsGameMode`** as a build setting (`INFOPLIST_KEY_GCSupportsGameMode`, "Supports Game Mode", boolean) [SDK: `CoreBuildSystem.xcspec:4729-4733`].
+- **`LSSupportsGameMode`** (boolean, macOS 26.0+): `true` makes Game Mode available, `false` turns it off for games that do not need it; without the key, Game Mode "might not turn on" [doc: F7].
+- **`GCSupportsGameMode` is for iOS/iPadOS 18.0, deprecated in 18.6, with no entry for macOS** [doc: F8]. Putting it in a Mac `.app` does no harm, but it is useless; the Mac key is `LSSupportsGameMode`.
+- **When it turns on:** when the game enters full screen, and it turns off on exit; it needs Apple Silicon and macOS 14+. In macOS 26 it is turned on or off from the game icon in the menu bar or with **Command-Esc** (Game Overlay > Settings > Game Mode) [doc: F9]. Apple does not say on that page that the game category is needed; the `sims1-engine-arm` plan and common practice set it anyway [inferred].
+- **The Metal Performance HUD shows whether Game Mode is active** [doc: F10]. It is the cheap way to check without instrumenting anything.
 
-- `sims2-mac/resources/Info.plist` ya declara `LSApplicationCategoryType = public.app-category.simulation-games` y **no** declara `LSSupportsGameMode` ni `GCSupportsGameMode` [código].
-- `LSMinimumSystemVersion` dice 14.0, pero macky-core exige macOS 26 (Metal 4 es base) [código: `sims2-mac/resources/Info.plist`, `AGENTS.md`]. No bloquea nada de este estudio, pero es una inconsistencia que conviene corregir en el mismo cambio.
-- La ventana es de SDL; la pantalla completa es la del botón verde de macOS (un Space propio), que es la que activa Modo Juego [inferido: `sims2-mac/src/main.cpp` no llama `SDL_SetWindowFullscreen`].
+### 3.2 Where we are today
 
-### 3.3 Qué gana un juego nuestro
+- `sims2-mac/resources/Info.plist` already declares `LSApplicationCategoryType = public.app-category.simulation-games` and does **not** declare `LSSupportsGameMode` or `GCSupportsGameMode` [code].
+- `LSMinimumSystemVersion` says 14.0, but macky-core requires macOS 26 (Metal 4 is the base) [code: `sims2-mac/resources/Info.plist`, `AGENTS.md`]. It does not block anything in this study, but it is an inconsistency worth fixing in the same change.
+- The window is an SDL one; full screen is the one from the macOS green button (its own Space), which is the one that activates Game Mode [inferred: `sims2-mac/src/main.cpp` does not call `SDL_SetWindowFullscreen`].
 
-- **Prioridad más alta de CPU y GPU** para el juego [doc: F9]. Para nosotros pesa más de lo normal: el intérprete/recompilador y la compilación de pipelines compiten por CPU con todo lo demás, y "Preparando el juego" ya corre `macky_recomp` con `nice 10` (`AGENTS.md`, sección "Preparando el juego"). Cuánto se gana en cuadros **no está medido**: hay que medirlo con `docs/medicion.md` (mediana de varias corridas, con y sin Modo Juego) antes de decir que mejora algo.
-- **Doble frecuencia de muestreo Bluetooth** para mandos y AirPods [doc: F9]: menos latencia en el mando y en el audio de `dsound_coreaudio` cuando el jugador usa audífonos Bluetooth.
-- **Costo:** una clave en `Info.plist`. No pide cuenta, firma de Developer ID ni entitlement [doc: F7 no menciona ninguno] [inferido que la firma ad hoc basta: no lo probé].
-- **Recomendación:** `LSSupportsGameMode = true` en todos los juegos, `LSMinimumSystemVersion = 26.0`, y verificarlo con el HUD en pantalla completa. Es lo primero que haría.
-- **Hecho (2026-12-09, rama `claude/modo-juego-7ffc61`):** `macky_game_info_plist(<app> CATEGORY ...)` escribe las tres claves del `Info.plist` (el juego ya no las repite) y `macky::EnableNativeFullscreen(window)` deja el botón verde y Ctrl+Cmd+F en pantalla completa nativa, con la imagen en su proporción y barras negras; sims2-mac es el primero que lo usa. Verificación en vivo: [`docs/modo-juego.md`](modo-juego.md).
+### 3.3 What one of our games gains
 
-## 4. Controles
+- **Higher CPU and GPU priority** for the game [doc: F9]. For us it weighs more than usual: the interpreter/recompiler and pipeline compilation compete for CPU with everything else, and "Preparing the game…" already runs `macky_recomp` with `nice 10` (`AGENTS.md`, section "Preparando el juego"). How many frames are gained **is not measured**: it has to be measured with `docs/medicion.md` (median of several runs, with and without Game Mode) before saying it improves anything.
+- **Double Bluetooth sampling rate** for controllers and AirPods [doc: F9]: less latency on the controller and on `dsound_coreaudio` audio when the player uses Bluetooth headphones.
+- **Cost:** one key in `Info.plist`. It needs no account, no Developer ID signature and no entitlement [doc: F7 mentions none] [inferred that the ad hoc signature is enough: I did not test it].
+- **Recommendation:** `LSSupportsGameMode = true` in every game, `LSMinimumSystemVersion = 26.0`, and verify it with the HUD in full screen. It is the first thing I would do.
+- **Done (2026-12-09, branch `claude/modo-juego-7ffc61`):** `macky_game_info_plist(<app> CATEGORY ...)` writes the three `Info.plist` keys (the game no longer repeats them) and `macky::EnableNativeFullscreen(window)` makes the green button and Ctrl+Cmd+F go to native full screen, with the image at its aspect ratio and black bars; sims2-mac is the first to use it. Live verification: [`docs/modo-juego.md`](modo-juego.md).
 
-### 4.1 Qué hay hoy en macky-core
+## 4. Controllers
 
-- **No hay `GameController.framework` directo.** `grep -ri "GameController\|GCController"` solo encuentra `src/x86_recomp/x86_dinput8.cpp` y su header, y ahí es `SDL_GameController` de SDL2 [código].
-- **DirectInput 8 (32 bits):** `src/x86_recomp/x86_dinput8.cpp` presenta **todo mando como "Controller (XBOX 360 For Windows)"** con la distribución que Windows le da a DirectInput: X/Y palanca izquierda, Rx/Ry derecha, Z = los dos gatillos en un eje, 10 botones y una cruceta (`x86_dinput8.cpp:17-20`, `:154-162`). Lee el primer mando de SDL2 (`:248-256`) o, si el juego lo pide, un estado que pone el host (`include/macky/dinput8_types.hpp:340-352`, `joystick_connected`). Command se mapea a la tecla Windows y Option a Alt (`:21`, `:1109`) [código].
-- **Pendiente marcado en ese archivo:** action mapping (`EnumDevicesBySemantics`, `ConfigureDevices`) y force feedback responden `DIERR_UNSUPPORTED`; `SetEventNotification` guarda el evento pero nunca lo señala (`x86_dinput8.cpp:23-25`) [código].
-- **XInput: no existe.** Ningún shim de `xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll` en 32 ni 64 bits (las coincidencias de `grep xinput` en `src/` son `D3D12_INPUT_ELEMENT`, no XInput) [código].
-- **DInput en 64 bits: no existe.** `x64_shims_user32_windows.cpp` solo tiene `SendInput` para teclado y ratón [código].
-- **AoM Retold no necesita ninguno de los dos:** su mando va por **Steam Input** (`SteamInput006`) y no importa `dinput8` ni `xinput` (`aomretold-mac/docs/analisis.md:56`, `:76`) [código].
-- **SDL por debajo ya usa GameController.framework:** el SDL2 de Homebrew es `sdl2-compat 2.32.74` sobre `SDL3 3.4.20`, y `libSDL3.dylib` enlaza `GameController.framework`, `IOKit`, `ForceFeedback` y `CoreHaptics` (`otool -L`). SDL3 tiene dos caminos en Mac: su driver HIDAPI (lee el USB/Bluetooth crudo de Xbox, DualSense y Switch Pro) y el driver MFi (GameController.framework), con la pista `SDL_HINT_JOYSTICK_MFI` [SDK de SDL3 local]. **Cuál gana para cada mando no lo verifiqué** [inferido: por la documentación de SDL, HIDAPI suele tener prioridad para los mandos que conoce, y entonces la personalización del sistema no aplicaría].
+### 4.1 What macky-core has today
 
-### 4.2 Qué da GameController.framework (SDK 27.2)
+- **There is no direct `GameController.framework`.** `grep -ri "GameController\|GCController"` only finds `src/x86_recomp/x86_dinput8.cpp` and its header, and there it is SDL2's `SDL_GameController` [code].
+- **DirectInput 8 (32 bits):** `src/x86_recomp/x86_dinput8.cpp` presents **every controller as "Controller (XBOX 360 For Windows)"** with the layout Windows gives it under DirectInput: X/Y left stick, Rx/Ry right stick, Z = both triggers on one axis, 10 buttons and a D-pad (`x86_dinput8.cpp:17-20`, `:154-162`). It reads the first SDL2 controller (`:248-256`) or, if the game asks for it, a state set by the host (`include/macky/dinput8_types.hpp:340-352`, `joystick_connected`). Command is mapped to the Windows key and Option to Alt (`:21`, `:1109`) [code].
+- **Pending items marked in that file:** action mapping (`EnumDevicesBySemantics`, `ConfigureDevices`) and force feedback answer `DIERR_UNSUPPORTED`; `SetEventNotification` stores the event but never signals it (`x86_dinput8.cpp:23-25`) [code].
+- **XInput: does not exist.** No shim for `xinput1_3.dll` / `xinput1_4.dll` / `xinput9_1_0.dll` in 32 or 64 bits (the `grep xinput` matches in `src/` are `D3D12_INPUT_ELEMENT`, not XInput) [code].
+- **64-bit DInput: does not exist.** `x64_shims_user32_windows.cpp` only has `SendInput` for keyboard and mouse [code].
+- **AoM Retold needs neither of them:** its controller goes through **Steam Input** (`SteamInput006`) and it does not import `dinput8` or `xinput` (`aomretold-mac/docs/analisis.md:56`, `:76`) [code].
+- **SDL underneath already uses GameController.framework:** Homebrew's SDL2 is `sdl2-compat 2.32.74` on top of `SDL3 3.4.20`, and `libSDL3.dylib` links `GameController.framework`, `IOKit`, `ForceFeedback` and `CoreHaptics` (`otool -L`). SDL3 has two paths on the Mac: its HIDAPI driver (reads the raw USB/Bluetooth of Xbox, DualSense and Switch Pro) and the MFi driver (GameController.framework), with the hint `SDL_HINT_JOYSTICK_MFI` [local SDL3 SDK]. **Which one wins for each controller I did not verify** [inferred: according to the SDL documentation, HIDAPI usually has priority for the controllers it knows, and then the system customization would not apply].
 
-- Perfiles específicos: `GCXboxGamepad` (macOS 11, botón Compartir desde 12), `GCDualSenseGamepad` (macOS 11.3, gatillos adaptativos `GCDualSenseAdaptiveTrigger`), `GCDualShockGamepad`; categorías `GCProductCategoryXboxOne`, `DualSense`, `DualShock4`, `MFi`, `HID` (macOS 13), `ArcadeStick` (macOS 14) [SDK: `GCXboxGamepad.h:15`, `GCDualSenseGamepad.h:19`, `GCProductCategories.h:21-32`].
-- **Personalización del sistema:** cuando el usuario cambia el mapeo de botones en Ajustes, GameController publica `GCControllerUserCustomizationsDidChangeNotification` y el juego recibe los botones **ya remapeados** (macOS 13) [SDK: `GCController.h:74-95`]. Solo llega a quien lee por GameController; quien lee HID crudo no la ve [inferido].
-- **Botón Home (nuevo en macOS 27):** `GCControllerHomeButtonSettingsManager` deja leer qué hace el sistema con el botón Home del mando (abrir la app actual, otra acción o nada) y pedir una acción dentro de la app [SDK: `GCControllerHomeButtonSettingsManager.h:15-33`, `API_AVAILABLE(macos(27.0))`].
-- **Fondo:** desde macOS 11.3 una app no recibe el mando si no está al frente, salvo `GCController.shouldMonitorBackgroundEvents = YES` [SDK: `GCController.h:161-169`].
-- Batería, luz, hápticos (`GCDeviceBattery`, `GCDeviceLight`, `GCDeviceHaptics`) y la API nueva `GCController.input` (macOS 14) [SDK].
+### 4.2 What GameController.framework provides (SDK 27.2)
 
-### 4.3 Mapeo a nuestros shims
+- Specific profiles: `GCXboxGamepad` (macOS 11, Share button since 12), `GCDualSenseGamepad` (macOS 11.3, adaptive triggers `GCDualSenseAdaptiveTrigger`), `GCDualShockGamepad`; categories `GCProductCategoryXboxOne`, `DualSense`, `DualShock4`, `MFi`, `HID` (macOS 13), `ArcadeStick` (macOS 14) [SDK: `GCXboxGamepad.h:15`, `GCDualSenseGamepad.h:19`, `GCProductCategories.h:21-32`].
+- **System customization:** when the user changes the button mapping in Settings, GameController posts `GCControllerUserCustomizationsDidChangeNotification` and the game receives the buttons **already remapped** (macOS 13) [SDK: `GCController.h:74-95`]. It only reaches whoever reads through GameController; whoever reads raw HID does not see it [inferred].
+- **Home button (new in macOS 27):** `GCControllerHomeButtonSettingsManager` lets you read what the system does with the controller's Home button (open the current app, another action or nothing) and request an action inside the app [SDK: `GCControllerHomeButtonSettingsManager.h:15-33`, `API_AVAILABLE(macos(27.0))`].
+- **Background:** since macOS 11.3 an app does not receive the controller if it is not in front, unless `GCController.shouldMonitorBackgroundEvents = YES` [SDK: `GCController.h:161-169`].
+- Battery, light, haptics (`GCDeviceBattery`, `GCDeviceLight`, `GCDeviceHaptics`) and the new `GCController.input` API (macOS 14) [SDK].
 
-| Lo que pide el juego | Fuente en Mac | Qué falta |
+### 4.3 Mapping to our shims
+
+| What the game asks for | Source on the Mac | What is missing |
 |---|---|---|
-| DirectInput 8, 32 bits (NFSU2, juegos 2000-2008) | Hoy SDL2 → Xbox 360 virtual | Nada para funcionar. Para la personalización del sistema: leer por GameController (ver recomendación) |
-| XInput (juegos 2006+, la mayoría de 64 bits) | No hay shim | Un `xinput1_4` / `1_3` / `9_1_0` mínimo: `XInputGetState`, `XInputSetState` (vibración), `XInputGetCapabilities`, `XInputEnable`. El estado sale de la misma fuente que DInput8. Se hace cuando un juego lo importe (`CheckImportCoverage` lo dice en la línea `[imports]`) |
-| Steam Input (AoM Retold) | `steam_bridge` sobre `steamclient.dylib` | Lo resuelve Steam: su capa lee el mando del Mac |
-| GameInput (GDK, juegos de Xbox PC recientes) | No hay | Fuera de alcance hoy; MetalHorizon lo sirve desde XInput (`metalhorizon/xbox-store-licence-and-download#package-identity-gameinput-and-the-gdk-surface`) |
+| DirectInput 8, 32 bits (NFSU2, games from 2000-2008) | Today SDL2 → virtual Xbox 360 | Nothing to work. For system customization: read through GameController (see recommendation) |
+| XInput (games from 2006+, most 64-bit ones) | No shim | A minimal `xinput1_4` / `1_3` / `9_1_0`: `XInputGetState`, `XInputSetState` (vibration), `XInputGetCapabilities`, `XInputEnable`. The state comes from the same source as DInput8. It is done when a game imports it (`CheckImportCoverage` says so in the `[imports]` line) |
+| Steam Input (AoM Retold) | `steam_bridge` over `steamclient.dylib` | Steam solves it: its layer reads the Mac's controller |
+| GameInput (GDK, recent Xbox PC games) | None | Out of scope today; MetalHorizon serves it from XInput (`metalhorizon/xbox-store-licence-and-download#package-identity-gameinput-and-the-gdk-surface`) |
 
-**Recomendación:** una sola fuente de mando en macky-core, `macky/gamepad.hpp`, que lea **GameController.framework** (un `.mm` chico) y entregue un estado tipo XInput (`XINPUT_GAMEPAD`: botones, 2 palancas, 2 gatillos separados). DInput8 y el futuro XInput leen de ahí. Por qué GameController y no SDL: es lo único que respeta la personalización de Ajustes > Controles de juego y el botón Home, y no depende de qué driver elija SDL. SDL queda como respaldo si GameController no ve el mando. Costo: cero dinero, ninguna cuenta; GameController no pide entitlement [SDK: sin clave de entitlement en los headers] [inferido para el costo].
+**Recommendation:** a single controller source in macky-core, `macky/gamepad.hpp`, that reads **GameController.framework** (a small `.mm`) and delivers an XInput-like state (`XINPUT_GAMEPAD`: buttons, 2 sticks, 2 separate triggers). DInput8 and the future XInput read from there. Why GameController and not SDL: it is the only thing that respects the customization in System Settings > Game Controllers and the Home button, and it does not depend on which driver SDL picks. SDL stays as a fallback if GameController does not see the controller. Cost: zero money, no account; GameController needs no entitlement [SDK: no entitlement key in the headers] [inferred for the cost].
 
-## 5. Otras piezas
+## 5. Other pieces
 
 ### 5.1 Metal Performance HUD
 
-- Se enciende con `MTL_HUD_ENABLED=1`; `MTL_HUD_LOG_ENABLED=1` y `MTL_HUD_LOG_SHADER_ENABLED=1` dependen de él; en Xcode, esquema > Diagnostics > Show Graphics Overview [doc: F10]. En macOS tiene menú y panel de configuración (triple clic sobre el HUD) [doc: F14]. `MTL_HUD_INSIGHTS_ENABLED=1` da recomendaciones de rendimiento [doc: F10].
-- Muestra si Modo Juego está activo [doc: F10]. La doc dice "your Metal app" sin restricciones; sirve con nuestro backend [inferido]. Ya lo citan `docs/metalhorizon-estudio.md:62` y `docs/nx2apple-estudio.md:237`.
-- **Para nosotros:** gratis. Documentarlo en `docs/medicion.md` y, si se quiere, un ítem en la consola de desarrollo que relance con la variable. No pide nada de Apple.
+- It is turned on with `MTL_HUD_ENABLED=1`; `MTL_HUD_LOG_ENABLED=1` and `MTL_HUD_LOG_SHADER_ENABLED=1` depend on it; in Xcode, scheme > Diagnostics > Show Graphics Overview [doc: F10]. On macOS it has a menu and a configuration panel (triple click on the HUD) [doc: F14]. `MTL_HUD_INSIGHTS_ENABLED=1` gives performance recommendations [doc: F10].
+- It shows whether Game Mode is active [doc: F10]. The doc says "your Metal app" without restrictions; it works with our backend [inferred]. `docs/metalhorizon-estudio.md:62` and `docs/nx2apple-estudio.md:237` already cite it.
+- **For us:** free. Document it in `docs/medicion.md` and, if wanted, an item in the developer console that relaunches with the variable. It needs nothing from Apple.
 
-### 5.2 Notificaciones de logros
+### 5.2 Achievement notifications
 
-- Las del sistema son las de Game Center (`showsCompletionBanner`) y quedan atadas a §2. La alternativa sin Game Center es `UNUserNotificationCenter` (notificación local), que es lo que Apple recomienda en lugar de `GKNotificationBanner` [SDK: `GKNotificationBanner.h:11`]. Pide permiso de notificaciones al usuario [inferido].
-- **Recomendación:** no hacerlo. Sin logros propios no hay qué notificar, y notificar logros de EA es el mismo problema de §7.4.
+- The system ones are Game Center's (`showsCompletionBanner`) and they are tied to §2. The alternative without Game Center is `UNUserNotificationCenter` (local notification), which is what Apple recommends instead of `GKNotificationBanner` [SDK: `GKNotificationBanner.h:11`]. It asks the user for notification permission [inferred].
+- **Recommendation:** do not do it. Without our own achievements there is nothing to notify, and notifying EA achievements is the same problem as §7.4.
 
-### 5.3 Captura y grabación
+### 5.3 Capture and recording
 
-- **Game Overlay:** Command-Esc en pantalla completa o el ícono de juego de la barra de menús [doc: F9]; según MacStories, también el botón Xbox o PS del mando [secundaria: S1].
-- **Botones del mando** se pueden asignar a captura de pantalla o a grabar un clip corto, si el mando lo soporta (Ajustes > Controles de juego) [doc: F12].
-- **Grabación general:** Command-Shift-5 [doc: F29, leído en resumen de búsqueda, no la página].
-- **Para nosotros:** el sistema lo da gratis a cualquier app con ventana; nuestro trabajo es no estorbar. Riesgo concreto: si el juego captura Command-Esc o Command-Shift-5 como teclas del invitado, el atajo del sistema podría no llegar [inferido: `x86_dinput8.cpp:1109` mapea Command a la tecla Windows y `sims2-mac/src/main.cpp:1250-1262` intercepta Command+A]. Hay que probar que esos dos atajos siguen funcionando en pantalla completa.
+- **Game Overlay:** Command-Esc in full screen or the game icon in the menu bar [doc: F9]; according to MacStories, also the controller's Xbox or PS button [secondary: S1].
+- **Controller buttons** can be assigned to taking a screenshot or recording a short clip, if the controller supports it (System Settings > Game Controllers) [doc: F12].
+- **General recording:** Command-Shift-5 [doc: F29, read in a search summary, not the page].
+- **For us:** the system gives it for free to any app with a window; our job is not to get in the way. Concrete risk: if the game captures Command-Esc or Command-Shift-5 as guest keys, the system shortcut might not get through [inferred: `x86_dinput8.cpp:1109` maps Command to the Windows key and `sims2-mac/src/main.cpp:1250-1262` intercepts Command+A]. We have to test that those two shortcuts still work in full screen.
 
-### 5.4 Guardado en iCloud
+### 5.4 iCloud saves
 
-- **Hoy:** `ConfigureGameSaveRoot` pone las partidas en `~/Documents/Games/<Juego>/`, que iCloud Drive sincroniza si el usuario tiene "Escritorio y Documentos" activo, y marca "Mantener descargado" una vez por Mac sin pelear si el usuario lo desmarca; las cachés van a `~/Library/Application Support/MackyGames/<Juego>/`, fuera de iCloud (`include/macky/win32_vfs.hpp:189-209`, `src/win32_shims/win32_vfs.cpp:1659`) [código]. No pide cuenta ni entitlement, pero depende de un ajuste del usuario y no maneja conflictos entre dos Macs.
-- **GameSave (macOS 26):** guarda en iCloud Drive con manejo de conflictos y juego sin conexión; si iCloud Drive está apagado guarda en local [doc: F18]. Pide la capacidad iCloud con iCloud Documents y un contenedor [doc: F18]. En el SDK: `GSSyncedDirectory openDirectoryForContainerIdentifier:` arranca la sincronización; `finishSyncing:completionHandler:` muestra en una ventana del juego el progreso y **una pantalla del sistema para elegir versión si hay conflicto**; estados `Ready`, `Offline`, `Local`, `Syncing`, `Conflicted`, `Error`, `Closed` [SDK: `GSSyncedDirectory.h`].
-- **¿Funciona con Developer ID?** La tabla de capacidades marca iCloud Documents para Developer ID [doc: F6] y el caché de Xcode da a iCloud el entorno "MAC Direct Distribution" con `CloudDocuments` [SDK]. Que GameSave en concreto funcione así no está escrito [no encontrado; inferido que sí].
-- **Encaje con nuestro modelo:** GameSave da una URL propia del contenedor, no `~/Documents`. El cambio sería pasar esa URL a `ConfigureGameSaveRoot` como raíz. Las partidas ya guardadas en `~/Documents/Games` necesitarían una migración de una vez [inferido].
-- **Recomendación:** quedarse con `~/Documents/Games` por ahora. GameSave pide cuenta pagada, Developer ID, provisioning profile y una migración; solo vale la pena si aparecen conflictos reales entre Macs.
+- **Today:** `ConfigureGameSaveRoot` puts saved games in `~/Documents/Games/<Juego>/`, which iCloud Drive syncs if the user has "Desktop & Documents" turned on, and marks "Keep Downloaded" once per Mac without fighting if the user unchecks it; caches go to `~/Library/Application Support/MackyGames/<Juego>/`, outside iCloud (`include/macky/win32_vfs.hpp:189-209`, `src/win32_shims/win32_vfs.cpp:1659`) [code]. It needs no account or entitlement, but it depends on a user setting and does not handle conflicts between two Macs.
+- **GameSave (macOS 26):** saves to iCloud Drive with conflict handling and offline play; if iCloud Drive is off it saves locally [doc: F18]. It needs the iCloud capability with iCloud Documents and a container [doc: F18]. In the SDK: `GSSyncedDirectory openDirectoryForContainerIdentifier:` starts the sync; `finishSyncing:completionHandler:` shows the progress in a game window and **a system screen to choose a version if there is a conflict**; states `Ready`, `Offline`, `Local`, `Syncing`, `Conflicted`, `Error`, `Closed` [SDK: `GSSyncedDirectory.h`].
+- **Does it work with Developer ID?** The capabilities table marks iCloud Documents for Developer ID [doc: F6] and the Xcode cache gives iCloud the "MAC Direct Distribution" environment with `CloudDocuments` [SDK]. That GameSave in particular works this way is not written anywhere [not found; inferred that it does].
+- **Fit with our model:** GameSave gives its own container URL, not `~/Documents`. The change would be to pass that URL to `ConfigureGameSaveRoot` as the root. Games already saved in `~/Documents/Games` would need a one-time migration [inferred].
+- **Recommendation:** stay with `~/Documents/Games` for now. GameSave needs a paid account, Developer ID, a provisioning profile and a migration; it is only worth it if real conflicts between Macs show up.
 
-### 5.5 Atajos de teclado del sistema
+### 5.5 System keyboard shortcuts
 
-- Command-Esc abre la Game Overlay y alterna Modo Juego en macOS 26 [doc: F9]; Command-Control-Esc detiene la grabación [doc: F29, resumen de búsqueda].
-- Los atajos que el juego no debe tragarse: Command-Tab, Command-Q, Command-H, Command-Esc, Command-Shift-3/4/5, Control-Command-F (pantalla completa) [inferido: atajos estándar de macOS]. Sims 2 ya trata Command-Q como cierre (`sims2-mac/src/main.cpp:1098`) [código]. Falta una prueba común en macky-core de que el teclado del invitado no consume los atajos del sistema.
+- Command-Esc opens the Game Overlay and toggles Game Mode in macOS 26 [doc: F9]; Command-Control-Esc stops recording [doc: F29, search summary].
+- The shortcuts the game must not swallow: Command-Tab, Command-Q, Command-H, Command-Esc, Command-Shift-3/4/5, Control-Command-F (full screen) [inferred: standard macOS shortcuts]. Sims 2 already treats Command-Q as quit (`sims2-mac/src/main.cpp:1098`) [code]. A common test in macky-core that the guest keyboard does not consume system shortcuts is still missing.
 
 ### 5.6 Game Porting Toolkit
 
-- **Versión actual: Game Porting Toolkit 4** (WWDC26, sesión 357): skills para agentes, entorno de evaluación para juegos de Windows (Metal 4 completo), Metal Shader Converter, metal-cpp y ejemplos [doc: F15, F16].
-- Las skills cubren ventanas, ciclo de pantalla completa, ritmo de cuadros, mandos y MetalFX; macOS 27 trae capas de depuración del HUD [doc: F16].
-- **HIG "Designing for games":** diseñar para pantalla completa, aceptar la entrada por defecto de cada plataforma (en Mac, teclado y ratón o trackpad), reconocer mandos emparejados solos e integrar Game Center [doc: F17].
-- **Para nosotros:** del toolkit ya usamos Metal Shader Converter; el entorno de evaluación es D3DMetal sobre Wine y queda excluido por regla (`.claude/rules/directx-metal4.md`). Lo que sí sirve es la **lista de encaje con el sistema** de la HIG y de las skills: pantalla completa limpia, ritmo de cuadros, mandos reconocidos solos. Leer las skills de GPTK 4 es un estudio aparte que no hice [no verificado].
+- **Current version: Game Porting Toolkit 4** (WWDC26, session 357): skills for agents, an evaluation environment for Windows games (full Metal 4), Metal Shader Converter, metal-cpp and samples [doc: F15, F16].
+- The skills cover windows, the full-screen cycle, frame pacing, controllers and MetalFX; macOS 27 brings HUD debugging layers [doc: F16].
+- **HIG "Designing for games":** design for full screen, accept each platform's default input (on the Mac, keyboard and mouse or trackpad), recognize paired controllers automatically and integrate Game Center [doc: F17].
+- **For us:** from the toolkit we already use Metal Shader Converter; the evaluation environment is D3DMetal on Wine and is excluded by rule (`.claude/rules/directx-metal4.md`). What does help is the **system-fit checklist** from the HIG and the skills: clean full screen, frame pacing, controllers recognized automatically. Reading the GPTK 4 skills is a separate study I did not do [not verified].
 
-## 6. Qué implica para nosotros
+## 6. What it implies for us
 
-### 6.1 Costo y requisitos por pieza
+### 6.1 Cost and requirements per piece
 
-| Pieza | Cuenta de desarrollador (USD 99/año) | Firma | Notarización | Entitlement | Provisioning profile | App Store Connect |
+| Piece | Developer account (USD 99/year) | Signature | Notarization | Entitlement | Provisioning profile | App Store Connect |
 |---|---|---|---|---|---|---|
-| Categoría de juego + Modo Juego | No | Ad hoc sirve | No | No | No | No |
-| Mandos por GameController | No | Ad hoc sirve | No | No | No | No |
-| Abrir sin avisos de Gatekeeper | **Sí** | Developer ID | **Sí** | No (sí hardened runtime) | No | No |
-| Guardado en iCloud con GameSave | **Sí** | Developer ID | Sí | `com.apple.developer.icloud-container-identifiers` + `icloud-services` | **Sí** (Developer ID) | No |
-| Game Center (logros, tablas, desafíos, actividades) | **Sí** | **Solo App Store o desarrollo/ad hoc**, no Developer ID | — | `com.apple.developer.game-center` | Sí | **Sí** (registro de la app y los logros) |
+| Game category + Game Mode | No | Ad hoc works | No | No | No | No |
+| Controllers through GameController | No | Ad hoc works | No | No | No | No |
+| Open without Gatekeeper warnings | **Yes** | Developer ID | **Yes** | No (hardened runtime yes) | No | No |
+| iCloud saves with GameSave | **Yes** | Developer ID | Yes | `com.apple.developer.icloud-container-identifiers` + `icloud-services` | **Yes** (Developer ID) | No |
+| Game Center (achievements, leaderboards, challenges, activities) | **Yes** | **Only App Store or development/ad hoc**, not Developer ID | — | `com.apple.developer.game-center` | Yes | **Yes** (registration of the app and the achievements) |
 
-Fuentes de la tabla: capacidades del portal en Xcode 27.2 (`DVTPortalCachedPortalCapabilities.json`: Game Center con distribución `AD_HOC`, `DEVELOPMENT`, `STORE`; iCloud con `DEVELOPER_ID` y entorno "MAC Direct Distribution") [SDK]; `GSSyncedDirectory.h` (usa el primer contenedor de `com.apple.developer.icloud-container-identifiers`) [SDK]; tabla oficial de capacidades de macOS (Game Center solo en Apple Developer Program; iCloud y hardened runtime también en Developer ID) [doc: F6]; costo USD 99/año [doc: F21]; notarización automática, "not App Review" [doc: F19]; perfiles Developer ID para entitlements restringidos, hardened runtime sin perfil [doc: F20]. Que Modo Juego y GameController funcionen con firma ad hoc es [inferido]: ninguna página pide otra cosa.
+Sources for the table: portal capabilities in Xcode 27.2 (`DVTPortalCachedPortalCapabilities.json`: Game Center with distribution `AD_HOC`, `DEVELOPMENT`, `STORE`; iCloud with `DEVELOPER_ID` and the "MAC Direct Distribution" environment) [SDK]; `GSSyncedDirectory.h` (uses the first container of `com.apple.developer.icloud-container-identifiers`) [SDK]; official table of macOS capabilities (Game Center only in the Apple Developer Program; iCloud and hardened runtime also in Developer ID) [doc: F6]; cost USD 99/year [doc: F21]; automatic notarization, "not App Review" [doc: F19]; Developer ID profiles for restricted entitlements, hardened runtime without a profile [doc: F20]. That Game Mode and GameController work with an ad hoc signature is [inferred]: no page asks for anything else.
 
-### 6.2 Qué va en macky-core (genérico)
+### 6.2 What goes in macky-core (generic)
 
-- **`macky/gamepad.hpp`** (§4.3): estado de mando común desde GameController, con respaldo SDL. DInput8 lo usa ya; XInput cuando un juego lo importe.
-- **CMake `macky_bundle_game(<app> ...)`** o ampliar `macky_bundle_locale`/`macky_bundle_recomp`: escribe en el `Info.plist` las claves comunes (`LSSupportsGameMode`, `GCSupportedGameControllers`, `LSMinimumSystemVersion` 26.0) para que ningún juego las olvide. El juego pone su categoría.
-- **Firma y notarización** como script en `tools/` (`tools/firmar_y_notarizar.sh`): firma de adentro hacia afuera (`Contents/Helpers/macky_recomp`, dylibs, app) con hardened runtime y entitlements, `notarytool submit --wait`, `stapler staple`. Credenciales en el llavero, nunca en el repo.
-- **Entitlements del motor con hardened runtime:** no hay JIT (`grep MAP_JIT` sin resultados) [código], pero el módulo ARM64 que genera "Preparando el juego" se firma ad hoc en el Mac del usuario y se carga con `dlopen` (`src/prepare/prepare.cpp:173`, `src/x86_recomp/x86_hybrid.cpp:1690`), igual que `steamclient.dylib` de Valve (`src/steam_bridge/steam_bridge.cpp:237`) [código]. Con hardened runtime eso pide `com.apple.security.cs.disable-library-validation`, como ya anotó `docs/nx2apple-estudio.md:204` [inferido de esa nota; no probado con una app notarizada]. **Es lo de más riesgo técnico del estudio** (§7.2).
-- **GameSave** (si se elige): un `macky/game_save_sync.hpp` que abra el `GSSyncedDirectory` antes de `ConfigureGameSaveRoot` y le pase su URL como `docs_root`.
+- **`macky/gamepad.hpp`** (§4.3): common controller state from GameController, with an SDL fallback. DInput8 uses it right away; XInput when a game imports it.
+- **CMake `macky_bundle_game(<app> ...)`** or extend `macky_bundle_locale`/`macky_bundle_recomp`: writes the common keys into the `Info.plist` (`LSSupportsGameMode`, `GCSupportedGameControllers`, `LSMinimumSystemVersion` 26.0) so that no game forgets them. The game sets its category.
+- **Signing and notarization** as a script in `tools/` (`tools/firmar_y_notarizar.sh`): signs from the inside out (`Contents/Helpers/macky_recomp`, dylibs, app) with hardened runtime and entitlements, `notarytool submit --wait`, `stapler staple`. Credentials in the keychain, never in the repo.
+- **Engine entitlements with hardened runtime:** there is no JIT (`grep MAP_JIT` with no results) [code], but the ARM64 module that "Preparing the game…" produces is signed ad hoc on the user's Mac and loaded with `dlopen` (`src/prepare/prepare.cpp:173`, `src/x86_recomp/x86_hybrid.cpp:1690`), just like Valve's `steamclient.dylib` (`src/steam_bridge/steam_bridge.cpp:237`) [code]. With hardened runtime that needs `com.apple.security.cs.disable-library-validation`, as `docs/nx2apple-estudio.md:204` already noted [inferred from that note; not tested with a notarized app]. **It is the item with the highest technical risk in the study** (§7.2).
+- **GameSave** (if chosen): a `macky/game_save_sync.hpp` that opens the `GSSyncedDirectory` before `ConfigureGameSaveRoot` and passes its URL as `docs_root`.
 
-### 6.3 Qué va en cada juego (`*-mac`)
+### 6.3 What goes in each game (`*-mac`)
 
-- `resources/Info.plist`: su `LSApplicationCategoryType` (Sims 2: `simulation-games`; NFSU2: `racing-games`; Zoo Tycoon 2: `simulation-games`), nombre, ícono.
-- `CMakeLists.txt`: una línea para llamar al bundle común y otra para el script de firma.
-- `*.entitlements` del juego solo si usa iCloud (su contenedor `iCloud.com.mackygames.<juego>`).
-- Si algún día hubiera Game Center: sus logros propios, sus textos y sus imágenes, y el registro en App Store Connect. Nada de eso es genérico.
+- `resources/Info.plist`: its `LSApplicationCategoryType` (Sims 2: `simulation-games`; NFSU2: `racing-games`; Zoo Tycoon 2: `simulation-games`), name, icon.
+- `CMakeLists.txt`: one line to call the common bundle function and another for the signing script.
+- The game's `*.entitlements` only if it uses iCloud (its container `iCloud.com.mackygames.<juego>`).
+- If there were ever Game Center: its own achievements, its texts and its images, and the registration in App Store Connect. None of that is generic.
 
-### 6.4 Qué cambia en `macky-store`
+### 6.4 What changes in `macky-store`
 
-- `macky-store/PLAN.md` lanza cada `.app` con `NSWorkspace.openApplication` (paso 2). Eso conserva la identidad del juego como app propia, que es lo que el sistema usa para la app Juegos, Modo Juego y Game Center [inferido: el antecedente de `sims1-engine-arm` §5.2.3 reporta que Modo Juego no se activó en una ventana abierta desde otro proceso; con `openApplication` el juego es su propio proceso y bundle].
-- La tienda en sí **no** debe declararse juego (no es un juego; Modo Juego y la app Juegos la tratarían mal).
-- Si se distribuye fuera de la App Store, la tienda también va firmada con Developer ID y notarizada, y cada `.app` que instale debe llegar firmado y notarizado (o estampado con `stapler`) para que Gatekeeper no lo bloquee tras descargarlo.
+- `macky-store/PLAN.md` launches each `.app` with `NSWorkspace.openApplication` (step 2). That keeps the game's identity as its own app, which is what the system uses for the Games app, Game Mode and Game Center [inferred: the `sims1-engine-arm` §5.2.3 precedent reports that Game Mode did not turn on in a window opened from another process; with `openApplication` the game is its own process and bundle].
+- The store itself must **not** declare itself a game (it is not a game; Game Mode and the Games app would treat it badly).
+- If it is distributed outside the App Store, the store is also signed with Developer ID and notarized, and every `.app` it installs must arrive signed and notarized (or stapled with `stapler`) so that Gatekeeper does not block it after downloading.
 
-### 6.5 Orden recomendado (de lo más barato y seguro a lo más caro)
+### 6.5 Recommended order (from cheapest and safest to most expensive)
 
-1. **Info.plist completo en todos los juegos** (categoría + `LSSupportsGameMode` + `GCSupportedGameControllers` + `LSMinimumSystemVersion` 26.0), vía una función CMake común. Cero dinero, cero cuentas, se prueba en una tarde con el HUD. Da Modo Juego en pantalla completa y, si la app Juegos lista apps locales de categoría juego, la entrada en su Biblioteca (§1.2, por probar).
-2. **Mando por GameController en macky-core** (`macky/gamepad.hpp`) y DInput8 encima. Cero dinero. Da personalización del sistema, Home, DualSense/Switch Pro bien nombrados y vibración más adelante. **Decisión de Esteban (2026-12-09): pendiente hasta trabajar un juego que lo necesite, como Prince of Persia (`pop-trilogy-mac`).**
-3. **Documentar Metal Performance HUD** (`MTL_HUD_ENABLED=1`) en `docs/medicion.md` y, si se quiere, un ítem de menú de la consola de desarrollo. Gratis.
-4. **Cuenta de desarrollador + Developer ID + notarización.** USD 99/año. Es lo que hace falta para repartir los juegos a otras personas sin el "Abrir de todos modos", y es requisito de todo lo que sigue. Antes: resolver qué entitlements necesita el módulo ARM64 generado localmente (§7.2).
-5. **GameSave para partidas en iCloud** solo si el modelo actual (`~/Documents/Games` + "Mantener descargado") da problemas reales. Requiere el paso 4 y un provisioning profile.
-6. **Game Center: no, por ahora.** No está disponible para Developer ID (§2) y la ruta App Store no aplica a juegos que requieren los archivos de EA del usuario (§7). Si algún día se hace, solo con logros propios de MackyGames, nunca copiando los del original.
+1. **Complete Info.plist in every game** (category + `LSSupportsGameMode` + `GCSupportedGameControllers` + `LSMinimumSystemVersion` 26.0), through a common CMake function. Zero money, zero accounts, tested in an afternoon with the HUD. It gives Game Mode in full screen and, if the Games app lists local apps with the game category, the entry in its Library (§1.2, to be tested).
+2. **Controller through GameController in macky-core** (`macky/gamepad.hpp`) with DInput8 on top. Zero money. It gives system customization, Home, properly named DualSense/Switch Pro and vibration later on. **Esteban's decision (2026-12-09): on hold until we work on a game that needs it, such as Prince of Persia (`pop-trilogy-mac`).**
+3. **Document the Metal Performance HUD** (`MTL_HUD_ENABLED=1`) in `docs/medicion.md` and, if wanted, a developer console menu item. Free.
+4. **Developer account + Developer ID + notarization.** USD 99/year. It is what is needed to distribute the games to other people without "Open Anyway", and it is a requirement for everything that follows. Before that: work out which entitlements the locally generated ARM64 module needs (§7.2).
+5. **GameSave for saved games in iCloud** only if the current model (`~/Documents/Games` + "Keep Downloaded") causes real problems. It requires step 4 and a provisioning profile.
+6. **Game Center: no, for now.** It is not available for Developer ID (§2) and the App Store route does not apply to games that require the user's EA files (§7). If it is ever done, only with MackyGames' own achievements, never copying the original's.
 
-## 7. Licencias y riesgos
+## 7. Licenses and risks
 
-### 7.1 Licencias
+### 7.1 Licenses
 
-- **Frameworks de Apple** (GameController, GameKit, GameSave, MetalFX): se enlazan del sistema, no se redistribuyen. Su uso lo rige el acuerdo del Apple Developer Program, que se acepta al pagar la cuenta [inferido].
-- **SDL2/SDL3:** zlib; ya lo usamos [inferido: licencia conocida de SDL].
-- **Game Porting Toolkit:** D3DMetal es propietario y no redistribuible, y nuestras reglas lo excluyen (`.claude/rules/directx-metal4.md`). Lo único de GPTK que usamos es Metal Shader Converter.
-- **Referentes:** ninguno se copió para este estudio.
+- **Apple frameworks** (GameController, GameKit, GameSave, MetalFX): they are linked from the system, not redistributed. Their use is governed by the Apple Developer Program agreement, which is accepted when paying for the account [inferred].
+- **SDL2/SDL3:** zlib; we already use it [inferred: SDL's known license].
+- **Game Porting Toolkit:** D3DMetal is proprietary and not redistributable, and our rules exclude it (`.claude/rules/directx-metal4.md`). The only part of GPTK we use is Metal Shader Converter.
+- **Reference projects:** none was copied for this study.
 
-### 7.2 Riesgos técnicos
+### 7.2 Technical risks
 
-- **Notarizar con hardened runtime y un módulo generado en el Mac del usuario.** Notarización revisa lo que va dentro del `.app`; el `.dylib` de "Preparando el juego" nace después, firmado ad hoc, y se carga con `disable-library-validation`. Apple permite ese entitlement en Developer ID, pero un `.dylib` que el usuario o un atacante reemplace en `~/Library/Application Support/MackyGames/<Juego>/` también se cargaría [inferido]. Mitigación ya prevista en `prepare.hpp`: el `.meta` con huella del exe y de la ABI; habría que agregar un hash del propio `.dylib` verificado antes del `dlopen`.
-- **Modo Juego es decisión del sistema:** aunque estén las claves, macOS decide en ejecución; con el botón verde se activa, en ventana no [inferido + antecedente `sims1-engine-arm` §5.2.3].
-- **La app Juegos y Game Center cambian cada año** (macOS 26 reemplazó los desafíos de GameKit por `GKChallengeDefinition` y deprecó `GKChallenge` [SDK: `GKChallenge.h:19-21`]; macOS 27 agregó `GCControllerHomeButtonSettingsManager`). Lo que no dependa de cuentas (categoría, Modo Juego, GameController) envejece mejor.
+- **Notarizing with hardened runtime and a module generated on the user's Mac.** Notarization checks what is inside the `.app`; the "Preparing the game…" `.dylib` is born later, signed ad hoc, and is loaded with `disable-library-validation`. Apple allows that entitlement in Developer ID, but a `.dylib` that the user or an attacker replaced in `~/Library/Application Support/MackyGames/<Juego>/` would also be loaded [inferred]. Mitigation already planned in `prepare.hpp`: the `.meta` with the exe and ABI fingerprint; a hash of the `.dylib` itself, verified before `dlopen`, would have to be added.
+- **Game Mode is the system's decision:** even with the keys present, macOS decides at run time; with the green button it turns on, in a window it does not [inferred + `sims1-engine-arm` §5.2.3 precedent].
+- **The Games app and Game Center change every year** (macOS 26 replaced GameKit challenges with `GKChallengeDefinition` and deprecated `GKChallenge` [SDK: `GKChallenge.h:19-21`]; macOS 27 added `GCControllerHomeButtonSettingsManager`). Whatever does not depend on accounts (category, Game Mode, GameController) ages better.
 
-### 7.3 Riesgo de que Apple rechace o revoque
+### 7.3 Risk of Apple rejecting or revoking
 
-- **Developer ID se puede revocar** si se firma malware o se infringe el acuerdo; una revocación invalida todas las apps firmadas con ese certificado [doc: F23, en resumen de búsqueda: revocar un Developer ID impide instalar las apps firmadas con él; solo Apple lo revoca a pedido]. La notarización guarda un rastro por clave de firma y Apple puede revocar tickets de versiones no autorizadas [doc: F19]. Las causales exactas del acuerdo del programa no las leí [no encontrado].
-- **Lo que más nos expone no es técnico sino de propiedad intelectual:** distribuir firmado con nuestra identidad un `.app` que se llama "The Sims 2", con ícono y textos de EA, pone ese riesgo a nombre de la cuenta de Esteban. Hoy el bundle se llama literalmente así (`CFBundleName`/`CFBundleDisplayName` = "The Sims 2" en `sims2-mac/resources/Info.plist`) [código].
-- **Game Center por la vía App Store**, la única disponible (§2), exige revisión de App Review: una app que solo funciona con archivos de EA que el usuario aporta, con nombre y marca de EA, es candidata clara a rechazo por propiedad intelectual (Guía 5.2) [doc: F24, Guías 5.2 y 5.2.1].
+- **Developer ID can be revoked** if malware is signed or the agreement is breached; a revocation invalidates every app signed with that certificate [doc: F23, from a search summary: revoking a Developer ID prevents installing the apps signed with it; only Apple revokes it, on request]. Notarization keeps a trail per signing key and Apple can revoke tickets for unauthorized versions [doc: F19]. I did not read the exact grounds in the program agreement [not found].
+- **What exposes us most is not technical but intellectual property:** distributing, signed with our identity, a `.app` called "The Sims 2", with EA's icon and texts, puts that risk under Esteban's account. Today the bundle is literally named that (`CFBundleName`/`CFBundleDisplayName` = "The Sims 2" in `sims2-mac/resources/Info.plist`) [code].
+- **Game Center through the App Store route**, the only one available (§2), requires App Review: an app that only works with EA files supplied by the user, with EA's name and brand, is a clear candidate for rejection on intellectual-property grounds (Guideline 5.2) [doc: F24, Guidelines 5.2 and 5.2.1].
 
-### 7.4 Marcas de EA, Valve y Microsoft
+### 7.4 EA, Valve and Microsoft trademarks
 
-- **Nombres de producto:** usar "The Sims 2" para decir *con qué funciona* ("para The Sims 2", "compatible con") es el uso descriptivo habitual; usarlo **como nombre de nuestra app** es lo que se sale de ese uso [inferido; no es asesoría legal]. Recomendación: que el `.app` se llame con nombre propio de MackyGames y diga el juego en la descripción, antes de distribuir firmado.
-- **Logros del original en Game Center (la pregunta clave):**
-  - **Técnicamente** sí se podría: el juego llama `ISteamUserStats::SetAchievement` (Steam) o la API de EA, nuestro puente lo intercepta y reporta un `GKAchievement` con el mismo identificador [inferido: `steam_bridge` ya resuelve `GetISteamUserStats` en `src/steam_bridge/steamclient_x86.cpp:184`]. The Sims 2 (2004) no tiene logros propios; los de la Ultimate Collection, si existen, vienen de Origin/EA App, no del juego [inferido, sin verificar].
-  - **Pero** exige: app en App Store Connect, entitlement de Game Center (no disponible en Developer ID), provisioning profile, y los textos e imágenes de cada logro subidos por nosotros. Los nombres, descripciones e íconos de los logros de EA/Valve son contenido con derechos de autor y marca de ellos; subirlos a App Store Connect a nombre de la cuenta de Esteban es publicar contenido ajeno [doc: F5 y F25 para quién sube textos e imágenes; F24 para la regla de propiedad intelectual; que sea "publicar contenido ajeno" es inferido, no asesoría legal].
-  - **Además confunde al jugador:** los logros quedarían en Game Center separados de los de Steam/EA, sin sincronizar.
-  - **Veredicto:** no mapear logros del original. Si algún día se quiere Game Center, que sea con logros propios de MackyGames ("Primera partida en Mac", "Preparación completa") y por una ruta de distribución que lo permita.
-- **Valve (Steam):** `steam_bridge` habla con `steamclient.dylib` del usuario; no se redistribuye nada de Valve. Mencionar "Steam" para describir compatibilidad es descriptivo [inferido].
-- **Microsoft (Xbox, DirectX, XInput):** son nombres de API y de hardware; usarlos en documentación técnica es descriptivo. El nombre que nuestro DInput8 reporta al juego ("Controller (XBOX 360 For Windows)") es interno, lo ve solo el juego, y existe para compatibilidad [código: `x86_dinput8.cpp:162`].
+- **Product names:** using "The Sims 2" to say *what it works with* ("for The Sims 2", "compatible with") is the usual descriptive use; using it **as the name of our app** is what goes beyond that use [inferred; this is not legal advice]. Recommendation: give the `.app` a MackyGames name of its own and mention the game in the description, before distributing it signed.
+- **The original's achievements in Game Center (the key question):**
+  - **Technically** it could be done: the game calls `ISteamUserStats::SetAchievement` (Steam) or EA's API, our bridge intercepts it and reports a `GKAchievement` with the same identifier [inferred: `steam_bridge` already resolves `GetISteamUserStats` in `src/steam_bridge/steamclient_x86.cpp:184`]. The Sims 2 (2004) has no achievements of its own; the Ultimate Collection ones, if they exist, come from Origin/EA App, not from the game [inferred, not verified].
+  - **But** it requires: an app in App Store Connect, the Game Center entitlement (not available with Developer ID), a provisioning profile, and the texts and images of each achievement uploaded by us. The names, descriptions and icons of EA's/Valve's achievements are content under their copyright and trademark; uploading them to App Store Connect under Esteban's account is publishing someone else's content [doc: F5 and F25 for who uploads texts and images; F24 for the intellectual-property rule; that it counts as "publishing someone else's content" is inferred, not legal advice].
+  - **It also confuses the player:** the achievements would sit in Game Center separately from the Steam/EA ones, not synced.
+  - **Verdict:** do not map the original's achievements. If Game Center is ever wanted, let it be with MackyGames' own achievements ("First game on Mac", "Preparation complete") and through a distribution route that allows it.
+- **Valve (Steam):** `steam_bridge` talks to the user's `steamclient.dylib`; nothing from Valve is redistributed. Mentioning "Steam" to describe compatibility is descriptive [inferred].
+- **Microsoft (Xbox, DirectX, XInput):** they are API and hardware names; using them in technical documentation is descriptive. The name our DInput8 reports to the game ("Controller (XBOX 360 For Windows)") is internal, only the game sees it, and it exists for compatibility [code: `x86_dinput8.cpp:162`].
 
-## 8. Qué quedó sin verificar
+## 8. What was left unverified
 
-| Pregunta | Cómo se resuelve |
+| Question | How to resolve it |
 |---|---|
-| ¿Aparece un `.app` ad hoc o Developer ID en la Biblioteca de la app Juegos? ¿Qué lo decide? | Con `TheSims2.app` en `/Applications`, abrir la app Juegos (pedir el sí a Esteban). Probar con y sin `LSApplicationCategoryType` |
-| ¿Modo Juego se activa con firma ad hoc y sin la categoría? | Pantalla completa + HUD. Requiere abrir el juego (sí de Esteban) |
-| ¿Cuánto rinde de más con Modo Juego? | `docs/medicion.md`, varias corridas con y sin |
-| ¿Qué driver de SDL3 toma cada mando (HIDAPI o MFi)? ¿Respeta la personalización del sistema? | Log de SDL con un mando conectado, o leer `SDL_hidapijoystick.c` de SDL3 3.4.20 |
-| ¿Command-Esc y Command-Shift-5 llegan al sistema con el juego en pantalla completa? | Prueba manual en la `.app` |
-| ¿Notariza un `.app` nuestro con hardened runtime y `disable-library-validation`, y carga el módulo generado? | Requiere cuenta pagada; primera prueba al tenerla |
-| ¿GameSave funciona en una app Developer ID? | La tabla de capacidades lo sugiere; no hay doc. Probar al tener cuenta |
-| Causales de revocación del acuerdo del programa | Leer el Apple Developer Program License Agreement vigente |
-| ¿The Sims 2 / NFSU2 tienen logros en alguna edición? | Revisar el exe y la edición de EA App; no afecta la recomendación |
-| Skills de Game Porting Toolkit 4 | Estudio aparte |
-| Requisitos exactos de imagen y texto de logros en App Store Connect | La página no cargó; solo importa si algún día se hace Game Center |
+| Does an ad hoc or Developer ID `.app` appear in the Games app Library? What decides it? | With `TheSims2.app` in `/Applications`, open the Games app (ask Esteban for a yes). Test with and without `LSApplicationCategoryType` |
+| Does Game Mode turn on with an ad hoc signature and without the category? | Full screen + HUD. Requires opening the game (Esteban's yes) |
+| How much extra performance with Game Mode? | `docs/medicion.md`, several runs with and without |
+| Which SDL3 driver takes each controller (HIDAPI or MFi)? Does it respect the system customization? | SDL log with a controller connected, or read `SDL_hidapijoystick.c` from SDL3 3.4.20 |
+| Do Command-Esc and Command-Shift-5 reach the system with the game in full screen? | Manual test in the `.app` |
+| Does one of our `.app`s notarize with hardened runtime and `disable-library-validation`, and does it load the generated module? | Requires a paid account; first test once we have it |
+| Does GameSave work in a Developer ID app? | The capabilities table suggests so; there is no doc. Test once we have an account |
+| Revocation grounds in the program agreement | Read the current Apple Developer Program License Agreement |
+| Do The Sims 2 / NFSU2 have achievements in any edition? | Check the exe and the EA App edition; it does not affect the recommendation |
+| Game Porting Toolkit 4 skills | Separate study |
+| Exact image and text requirements for achievements in App Store Connect | The page did not load; it only matters if Game Center is ever done |
 
-Ninguna de estas pruebas se corrió: no se abrió ningún juego ni la app Juegos.
+None of these tests was run: neither any game nor the Games app was opened.
 
-## 9. Fuentes
+## 9. Sources
 
-Consultadas el 2026-12-09. "Sin fecha" = la página no muestra fecha.
+Consulted on 2026-12-09. "No date" = the page shows no date.
 
-**Apple (oficiales)**
+**Apple (official)**
 
-| Id | Fuente | Fecha |
+| Id | Source | Date |
 |---|---|---|
 | F1 | Apple Newsroom, "Introducing the Apple Games app": https://www.apple.com/newsroom/2025/06/introducing-the-apple-games-app-a-personalized-home-for-games/ | 2025-06-10 |
-| F2 | WWDC25 sesión 215 (app Juegos): https://developer.apple.com/videos/play/wwdc2025/215/ | 2025 |
-| F3 | Apple Developer, Games: https://developer.apple.com/games/ | sin fecha |
-| F4 | HIG, Game Center: https://developer.apple.com/design/human-interface-guidelines/game-center | sin fecha |
-| F5 | WWDC25 sesión 214 (GameKit): https://developer.apple.com/videos/play/wwdc2025/214 | 2025 |
-| F6 | Supported capabilities (macOS): https://developer.apple.com/help/account/reference/supported-capabilities-macos | sin fecha |
-| F7 | `LSSupportsGameMode`: https://developer.apple.com/documentation/bundleresources/information-property-list/lssupportsgamemode | sin fecha |
-| F8 | `GCSupportsGameMode`: https://developer.apple.com/documentation/bundleresources/information-property-list/gcsupportsgamemode | sin fecha |
-| F9 | Soporte, "Use Game Mode on Mac": https://support.apple.com/en-us/105118 | 2026-09-14 |
-| F10 | Monitoring your Metal app's graphics performance: https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance | sin fecha |
-| F11 | Soporte, conectar un mando inalámbrico: https://support.apple.com/en-us/111099 | 2026-09-14 |
-| F12 | Guía de Juegos para Mac, mandos: https://support.apple.com/guide/games/devf8cec167c/mac | sin fecha |
-| F13 | `GCSupportedGameControllers`: https://developer.apple.com/documentation/bundleresources/information-property-list/gcsupportedgamecontrollers | sin fecha |
-| F14 | Customizing Metal Performance HUD: https://developer.apple.com/documentation/xcode/customizing-metal-performance-hud | sin fecha |
-| F15 | Game Porting Toolkit: https://developer.apple.com/games/game-porting-toolkit/ | vigente |
-| F16 | WWDC26 sesión 357 (Game Porting Toolkit 4): https://developer.apple.com/videos/play/wwdc2026/357/ | 2026 |
-| F17 | HIG, Designing for games: https://developer.apple.com/design/human-interface-guidelines/designing-for-games | sin fecha |
-| F18 | GameSave: https://developer.apple.com/documentation/gamesave | sin fecha |
-| F19 | Notarizing macOS software before distribution: https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution | sin fecha |
-| F20 | TN3125, Inside code signing: provisioning profiles: https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles | sin fecha |
-| F21 | Apple Developer Program: https://developer.apple.com/programs/ | sin fecha |
-| F22 | Create Developer ID certificates: https://developer.apple.com/help/account/certificates/create-developer-id-certificates | sin fecha |
-| F23 | Revoking privileges: https://developer.apple.com/help/account/reference/revoking-privileges (en parte por resumen de búsqueda) | sin fecha |
-| F24 | App Review Guidelines (2.5.3, 5.2, 5.2.1): https://developer.apple.com/app-store/review/guidelines/ | vigente |
-| F25 | App Store Connect, Game Center properties: https://developer.apple.com/help/app-store-connect/reference/game-center/game-center-properties | sin fecha |
-| F26 | Entitlement `com.apple.developer.game-center`: https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.game-center | sin fecha |
-| F27 | Guía de Juegos para Mac, ajustes: https://support.apple.com/guide/games/devb95767049/mac | sin fecha |
-| F28 | `GKGameActivity`: https://developer.apple.com/documentation/gamekit/gkgameactivity | sin fecha |
-| F29 | Soporte, grabar la pantalla del Mac: https://support.apple.com/102618 (solo resumen de búsqueda) | sin fecha |
+| F2 | WWDC25 session 215 (Games app): https://developer.apple.com/videos/play/wwdc2025/215/ | 2025 |
+| F3 | Apple Developer, Games: https://developer.apple.com/games/ | no date |
+| F4 | HIG, Game Center: https://developer.apple.com/design/human-interface-guidelines/game-center | no date |
+| F5 | WWDC25 session 214 (GameKit): https://developer.apple.com/videos/play/wwdc2025/214 | 2025 |
+| F6 | Supported capabilities (macOS): https://developer.apple.com/help/account/reference/supported-capabilities-macos | no date |
+| F7 | `LSSupportsGameMode`: https://developer.apple.com/documentation/bundleresources/information-property-list/lssupportsgamemode | no date |
+| F8 | `GCSupportsGameMode`: https://developer.apple.com/documentation/bundleresources/information-property-list/gcsupportsgamemode | no date |
+| F9 | Support, "Use Game Mode on Mac": https://support.apple.com/en-us/105118 | 2026-09-14 |
+| F10 | Monitoring your Metal app's graphics performance: https://developer.apple.com/documentation/xcode/monitoring-your-metal-apps-graphics-performance | no date |
+| F11 | Support, connecting a wireless game controller: https://support.apple.com/en-us/111099 | 2026-09-14 |
+| F12 | Games User Guide for Mac, controllers: https://support.apple.com/guide/games/devf8cec167c/mac | no date |
+| F13 | `GCSupportedGameControllers`: https://developer.apple.com/documentation/bundleresources/information-property-list/gcsupportedgamecontrollers | no date |
+| F14 | Customizing Metal Performance HUD: https://developer.apple.com/documentation/xcode/customizing-metal-performance-hud | no date |
+| F15 | Game Porting Toolkit: https://developer.apple.com/games/game-porting-toolkit/ | current |
+| F16 | WWDC26 session 357 (Game Porting Toolkit 4): https://developer.apple.com/videos/play/wwdc2026/357/ | 2026 |
+| F17 | HIG, Designing for games: https://developer.apple.com/design/human-interface-guidelines/designing-for-games | no date |
+| F18 | GameSave: https://developer.apple.com/documentation/gamesave | no date |
+| F19 | Notarizing macOS software before distribution: https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution | no date |
+| F20 | TN3125, Inside code signing: provisioning profiles: https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles | no date |
+| F21 | Apple Developer Program: https://developer.apple.com/programs/ | no date |
+| F22 | Create Developer ID certificates: https://developer.apple.com/help/account/certificates/create-developer-id-certificates | no date |
+| F23 | Revoking privileges: https://developer.apple.com/help/account/reference/revoking-privileges (partly from a search summary) | no date |
+| F24 | App Review Guidelines (2.5.3, 5.2, 5.2.1): https://developer.apple.com/app-store/review/guidelines/ | current |
+| F25 | App Store Connect, Game Center properties: https://developer.apple.com/help/app-store-connect/reference/game-center/game-center-properties | no date |
+| F26 | Entitlement `com.apple.developer.game-center`: https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.game-center | no date |
+| F27 | Games User Guide for Mac, settings: https://support.apple.com/guide/games/devb95767049/mac | no date |
+| F28 | `GKGameActivity`: https://developer.apple.com/documentation/gamekit/gkgameactivity | no date |
+| F29 | Support, record the Mac screen: https://support.apple.com/102618 (search summary only) | no date |
 
-**Secundarias (no oficiales)**
+**Secondary (unofficial)**
 
-| Id | Fuente |
+| Id | Source |
 |---|---|
-| S1 | MacStories, reseña de macOS 26 Tahoe, p. 5: https://www.macstories.net/stories/macos-26-tahoe-the-macstories-review/5 |
-| S2 | Foro de MacRumors sobre juegos de Steam en la app Juegos: https://forums.macrumors.com/threads/is-there-any-way-to-force-steam-games-into-the-games-app.2469109 |
+| S1 | MacStories, macOS 26 Tahoe review, p. 5: https://www.macstories.net/stories/macos-26-tahoe-the-macstories-review/5 |
+| S2 | MacRumors forum on Steam games in the Games app: https://forums.macrumors.com/threads/is-there-any-way-to-force-steam-games-into-the-games-app.2469109 |
 
-**Locales (SDK, Xcode y sistema de esta máquina)**
+**Local (SDK, Xcode and system on this machine)**
 
 - `MacOSX27.2.sdk/System/Library/Frameworks/GameKit.framework/Headers/` (`GKAccessPoint.h`, `GKGameActivity.h`, `GKChallenge.h`, `GKChallengeDefinition.h`, `GKAchievement.h`, `GKNotificationBanner.h`, `GKLocalPlayer.h`, `GKReleaseState.h`).
 - `MacOSX27.2.sdk/System/Library/Frameworks/GameController.framework/Headers/` (`GCController.h`, `GCXboxGamepad.h`, `GCDualSenseGamepad.h`, `GCProductCategories.h`, `GCControllerHomeButtonSettingsManager.h`).
 - `MacOSX27.2.sdk/System/Library/Frameworks/GameSave.framework/Versions/A/Headers/GSSyncedDirectory.h`.
-- `Xcode.app/Contents/SharedFrameworks/DVTPortal.framework/Versions/A/Resources/DVTPortalCachedPortalCapabilities.json` (caché del portal, 19-oct-2026).
-- `Xcode.app/.../SWBCore.framework/Versions/A/Resources/CoreBuildSystem.xcspec` (líneas 3891-3910 categorías de juego, 4729-4733 `GCSupportsGameMode`).
-- Caché dyld de macOS 27.3 (`/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/`), búsqueda de cadenas.
+- `Xcode.app/Contents/SharedFrameworks/DVTPortal.framework/Versions/A/Resources/DVTPortalCachedPortalCapabilities.json` (portal cache, Oct 19, 2026).
+- `Xcode.app/.../SWBCore.framework/Versions/A/Resources/CoreBuildSystem.xcspec` (lines 3891-3910 game categories, 4729-4733 `GCSupportsGameMode`).
+- macOS 27.3 dyld cache (`/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/`), string search.
 - `/opt/homebrew/Cellar/sdl3/3.4.20`, `sdl2-compat/2.32.74` (`otool -L`, `SDL_hints.h`).

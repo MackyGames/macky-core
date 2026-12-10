@@ -1,55 +1,57 @@
-# Arquitectura DirectX (DX6–DX12) en `macky-core`
+# DirectX architecture (DX6–DX12) in `macky-core`
 
-Documento consolidado tras auditar `macky-core` frente a Wine (`wined3d` / `vkd3d`), Vulkan (`DXVK` / `D7VK` / `vkd3d-proton`) y Apple `D3DMetal`, bajo las reglas del ecosistema: **sin Wine, sin Rosetta 2, sin MoltenVK, una sola capa directa a Metal, memoria unificada y shaders AOT al instalar**.
+Consolidated document after auditing `macky-core` against Wine (`wined3d` / `vkd3d`), Vulkan (`DXVK` / `D7VK` / `vkd3d-proton`) and Apple `D3DMetal`, under the ecosystem rules: **no Wine, no Rosetta 2, no MoltenVK, a single direct layer to Metal, unified memory and AOT shaders at install time**.
 
 ---
 
-## 1. Mapa por versión de DirectX: qué adoptamos y qué evitamos
+## 1. Map by DirectX version: what we adopt and what we avoid
 
-| Versión | Referencia Wine / Vulkan | Estrategia en `macky-core` (Metal nativo ARM64) | Juegos que la piden |
+| Version | Wine / Vulkan reference | Strategy in `macky-core` (native ARM64 Metal) | Games that need it |
 |---|---|---|---|
-| **DDraw / DX6–7** | Wine `ddraw` (thunks por versión + `cpu_blitter` + paleta P8 en shader); D7VK delega 2D a otra DLL | **`ddraw_metal`**: superficies en memoria guest leídas por Metal sin copia (`bytesNoCopy`), blitter 2D exacto en CPU/NEON, GPU solo compone el frame final con paleta P8 y *color key* exacto sobre `R16Uint`. D3D6/7 llena `GpuDrawDesc` directo (condicionado a Fase 0). | `sims1-mac`, `tarzan-mac` |
-| **DX8** | DXVK `d3d8` sobre bridge interno de `d3d9`; `crosire/d3d8to9` usa D3DX para shaders | **Personalidad D3D8 sobre `x86_d3d9_bridge`:** segunda tabla de vtables sobre el mismo `Bridge` (sin D3DX ni capa extra; crosire solo como referencia). **Solo se implementa cuando un juego en Fase 0 lo pida.** | Por confirmar (`pop-trilogy-mac` SoT) |
-| **DX9** | Wine `wined3d` (bits sucios + GLSL/SPIR-V); DXVK `d3d9` (dirty flags, `dxso`→SPIR-V, hilo CS) | **Ya existe en `x86_d3d9_bridge.cpp` + `metal_backend.mm` + `d3d9_shader_translator.cpp`.** Cerrar brechas P0/P1 (fallbacks silenciosos, caps inflados, state blocks vacíos, stencil/depth compartido, mipmaps/cube/volume, FFP) y optimizar P2. | `sims2-mac`, `nfsu2-mac`, `zootycoon2-mac`, `pop-trilogy-mac` |
-| **DX10** | Wine y DXVK implementan `d3d10core` como fachada delgada sobre `d3d11`, compartiendo `dxgi` y traductor DXBC | **Fachada sobre `d3d11` + `dxgi` compartido.** Estado inmutable mapea casi 1:1 a Metal. Traductor propio `DXBC → IR → MSL` (con DXVK+SPIRV-Cross solo como oráculo en `tests/`). | Ninguno aún (esperar Fase 0) |
-| **DX11** | DXVK `d3d11` (hilo CS, `Map(DISCARD)` por ring, DXBC SM5→SPIR-V); Apple `D3DMetal` (x86_64/Wine/no redistribuible) | **Núcleo `frontends/d3d11` + `implicit/`** sobre `gpu/`. Contextos diferidos vía `cmd_stream`, recursos inicialmente *tracked* en Metal, DXBC SM5 en el mismo traductor IR→MSL. | `aomretold-mac` (solo si Fase 0 descarta DX12) |
-| **DX12** | `vkd3d-proton` (heap de descriptores plano, barreras fusionadas, `dxil-spirv`); Apple `D3DMetal` (bloqueado por licencia + Rosetta) | **`frontends/d3d12` directo a `gpu/` (salta `implicit/`):** mapeo casi 1:1 a Metal 4 (`MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTLHeap`, `MTLSharedEvent`, `MTLResidencySet`, heap bindless de `IRDescriptorTableEntry`). Shaders DXIL → AIR con **Metal Shader Converter** (nativo ARM64) en "Preparando shaders". | `aomretold-mac` (prioridad sobre DX11; primero requiere `x86_recomp` x64) |
+| **DDraw / DX6–7** | Wine `ddraw` (per-version thunks + `cpu_blitter` + P8 palette in a shader); D7VK delegates 2D to another DLL | **`ddraw_metal`**: surfaces in guest memory read by Metal without a copy (`bytesNoCopy`), exact 2D blitter on CPU/NEON, the GPU only composes the final frame with the P8 palette and an exact *color key* over `R16Uint`. D3D6/7 fills `GpuDrawDesc` directly (subject to Phase 0). | `sims1-mac`, `tarzan-mac` |
+| **DX8** | DXVK `d3d8` over an internal `d3d9` bridge; `crosire/d3d8to9` uses D3DX for shaders | **D3D8 personality over `x86_d3d9_bridge`:** a second set of vtables over the same `Bridge` (no D3DX and no extra layer; crosire only as a reference). **Implemented only when a game in Phase 0 asks for it.** | To be confirmed (`pop-trilogy-mac` SoT) |
+| **DX9** | Wine `wined3d` (dirty bits + GLSL/SPIR-V); DXVK `d3d9` (dirty flags, `dxso`→SPIR-V, CS thread) | **Already exists in `x86_d3d9_bridge.cpp` + `metal_backend.mm` + `d3d9_shader_translator.cpp`.** Close the P0/P1 gaps (silent fallbacks, inflated caps, empty state blocks, shared stencil/depth, mipmaps/cube/volume, FFP) and optimize P2. | `sims2-mac`, `nfsu2-mac`, `zootycoon2-mac`, `pop-trilogy-mac` |
+| **DX10** | Wine and DXVK implement `d3d10core` as a thin facade over `d3d11`, sharing `dxgi` and the DXBC translator | **Facade over `d3d11` + shared `dxgi`.** Immutable state maps almost 1:1 to Metal. Our own `DXBC → IR → MSL` translator (with DXVK+SPIRV-Cross only as an oracle in `tests/`). | None yet (wait for Phase 0) |
+| **DX11** | DXVK `d3d11` (CS thread, `Map(DISCARD)` through a ring, DXBC SM5→SPIR-V); Apple `D3DMetal` (x86_64/Wine/not redistributable) | **`frontends/d3d11` + `implicit/` core** over `gpu/`. Deferred contexts via `cmd_stream`, resources initially *tracked* in Metal, DXBC SM5 in the same IR→MSL translator. | `aomretold-mac` (only if Phase 0 rules out DX12) |
+| **DX12** | `vkd3d-proton` (flat descriptor heap, merged barriers, `dxil-spirv`); Apple `D3DMetal` (blocked by license + Rosetta) | **`frontends/d3d12` straight to `gpu/` (skips `implicit/`):** almost 1:1 mapping to Metal 4 (`MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTLHeap`, `MTLSharedEvent`, `MTLResidencySet`, bindless heap of `IRDescriptorTableEntry`). DXIL → AIR shaders with **Metal Shader Converter** (native ARM64) in "Preparing shaders" ("Preparando shaders"). | `aomretold-mac` (priority over DX11; first requires x64 `x86_recomp`) |
 
 ---
 
-## 2. Arquitectura unificada en `render_core`
+## 2. Unified architecture in `render_core`
 
 ```text
 render_core/
-  frontends/        ddraw/ | d3d8/ | d3d9/ | d3d11/ (+ fachada d3d10/) | d3d12/ | dxgi/
-  implicit/         state_tracker, pass_tracker, rename (ring DISCARD), fixedfunc/  [NO usado por D3D12]
+  frontends/        ddraw/ | d3d8/ | d3d9/ | d3d11/ (+ d3d10/ facade) | d3d12/ | dxgi/
+  implicit/         state_tracker, pass_tracker, rename (DISCARD ring), fixedfunc/  [NOT used by D3D12]
   shader/           ir/ ← sm1_3/ | dxbc/ → msl/   |   dxil/ (Metal Shader Converter)   |   aot/
-  gpu/              Metal puro sin enums D3D: device, heaps, ring, descriptors, state/PSO, cmd_stream, presenter
+  gpu/              pure Metal without D3D enums: device, heaps, ring, descriptors, state/PSO, cmd_stream, presenter
 ```
 
-### Reglas clave de diseño
-1. **`gpu/` no conoce Direct3D:** los enums de D3D9 salen de `MetalBackend::Draw` hacia `frontends/d3d9`; `gpu/` trabaja con handles de estado, formatos de attachment, stencil, MRT y MSAA.
-2. **Una sola ruta real para D3D9:** `src/render_core/d3d9_device.cpp` es solo demo (`hello_d3d9_triangle`); todo juego real usa `x86_d3d9_bridge.cpp`. No invertir en `d3d9_device.cpp`.
-3. **Un solo `cmd_stream` (grabar/reproducir):** sirve para D3D9, contextos diferidos de D3D11 y *bundles* de D3D12.
-4. **Cero copias en presentación y buffers dinámicos:** eliminar el readback CPU→GPU de `PresentFrame` (dejar `NotifyPresentFrame` solo para volcados/tests) y usar un ring en `MTLStorageModeShared` para constantes y `LOCK_DISCARD`.
-5. **AOT real en "Preparando shaders":** compilar todos los shaders y pipelines del manifiesto al instalar hacia `MTLBinaryArchive`, no en el primer `Draw`.
+### Key design rules
+1. **`gpu/` does not know Direct3D:** the D3D9 enums move out of `MetalBackend::Draw` into `frontends/d3d9`; `gpu/` works with state handles, attachment formats, stencil, MRT and MSAA.
+2. **A single real path for D3D9:** `src/render_core/d3d9_device.cpp` is only a demo (`hello_d3d9_triangle`); every real game uses `x86_d3d9_bridge.cpp`. Do not invest in `d3d9_device.cpp`.
+3. **A single `cmd_stream` (record/replay):** it serves D3D9, D3D11 deferred contexts and D3D12 *bundles*.
+4. **Zero copies in presentation and dynamic buffers:** remove the CPU→GPU readback from `PresentFrame` (keep `NotifyPresentFrame` only for dumps/tests) and use a ring in `MTLStorageModeShared` for constants and `LOCK_DISCARD`.
+5. **Real AOT in "Preparing shaders":** compile every shader and pipeline in the manifest at install time into a `MTLBinaryArchive`, not on the first `Draw`.
 
 ---
 
-## 3. Hallazgos críticos en el código actual
+<a id="3-hallazgos-críticos-en-el-código-actual"></a>
 
-1. **Draws perdidos en silencio (`x86_d3d9_bridge.cpp`):** fuera de cuadros de captura, todo draw que cae a respaldo (stencil, wireframe, point lists, >4 stages, cube/volume, shaders no traducidos) se descarta sin log.
-2. **Caps inflados (`x86_shims_dx.cpp`):** `D3DCAPS9` y `CheckDeviceFormat` anuncian stencil, 4 MRT, luces, clip planes, cube/volume y RTs flotantes aún no implementados.
-3. **State blocks vacíos (`x86_d3d9_bridge.cpp`):** `Capture`, `Apply` y `Begin/EndStateBlock` son no-ops; en `sims2-mac` (D3DX9 estático) esto puede filtrar estado entre materiales.
-4. **`LoadLibraryA/W` miente para DLLs inexistentes (`x86_shims_kernel.cpp`):** devuelve handle falso para cualquier nombre, lo que bloquea a `tarzan-mac` al cargar `glide2x.dll` (debe devolver `NULL` + `ERROR_MOD_NOT_FOUND = 126`).
-5. **Sin tests del puente D3D9:** `ctest` hoy no cubre `x86_d3d9_bridge.cpp` ni `MetalBackend::Draw`.
+## 3. Critical findings in the current code
+
+1. **Draws silently lost (`x86_d3d9_bridge.cpp`):** outside capture frames, every draw that falls to a fallback (stencil, wireframe, point lists, >4 stages, cube/volume, untranslated shaders) is discarded without a log.
+2. **Inflated caps (`x86_shims_dx.cpp`):** `D3DCAPS9` and `CheckDeviceFormat` advertise stencil, 4 MRT, lights, clip planes, cube/volume and float RTs that are not implemented yet.
+3. **Empty state blocks (`x86_d3d9_bridge.cpp`):** `Capture`, `Apply` and `Begin/EndStateBlock` are no-ops; in `sims2-mac` (static D3DX9) this can leak state between materials.
+4. **`LoadLibraryA/W` lies about DLLs that do not exist (`x86_shims_kernel.cpp`):** it returns a fake handle for any name, which blocks `tarzan-mac` when it loads `glide2x.dll` (it must return `NULL` + `ERROR_MOD_NOT_FOUND = 126`).
+5. **No tests for the D3D9 bridge:** `ctest` today covers neither `x86_d3d9_bridge.cpp` nor `MetalBackend::Draw`.
 
 ---
 
-## 4. Decisiones cerradas y abiertas
+## 4. Closed and open decisions
 
-- **macOS mínimo (cerrada):** fijado en **macOS 26** para todo MackyGames; `gpu/` se escribe una sola vez sobre **Metal 4**. Según feedback de usuarios se evaluará si se agrega respaldo Metal 3.
-- **Demo `d3d9_device.cpp` (cerrada):** se mantiene congelada solo como ejemplo/prueba rápida (`hello_d3d9_triangle`), sin invertir trabajo en ella.
-- **Licencia de redistribución de Metal Shader Converter (abierta):** verificar el texto exacto del `LICENSE` del paquete de Apple antes de empaquetar `libmetalirconverter.dylib` en un `.app` (aplica cuando un juego DX12 entre en implementación).
+- **Minimum macOS (closed):** set to **macOS 26** for all of MackyGames; `gpu/` is written once over **Metal 4**. Depending on user feedback, we will evaluate whether to add a Metal 3 fallback.
+- **`d3d9_device.cpp` demo (closed):** it stays frozen only as an example/quick test (`hello_d3d9_triangle`), with no work invested in it.
+- **Metal Shader Converter redistribution license (open):** check the exact text of the `LICENSE` in Apple's package before bundling `libmetalirconverter.dylib` into a `.app` (applies when a DX12 game enters implementation).
 
-- **Pipelines, prewarm y empaquetado según NX2Apple:** ver [nx2apple-estudio.md](nx2apple-estudio.md).
+- **Pipelines, prewarm and packaging according to NX2Apple:** see [nx2apple-estudio.md](nx2apple-estudio.md).
