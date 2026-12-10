@@ -1,0 +1,29 @@
+# Archivos del juego: vienen de la copia del usuario y nunca van al repo
+game/
+*.exe
+*.dll
+*.pdb
+*.bin
+# ...menos la metadata de cobertura que genera macky_recomp en data/ (sí va al repo)
+!data/**/*.bin
+*.iso
+*.mdf
+
+# Espacio de ingeniería inversa local (código descompilado con copyright)
+re/
+
+# Salidas de compilación y empaquetado
+build/
+dist/
+*.app/
+*.o
+*.a
+*.metallib
+
+# macOS
+.DS_Store
+
+# Herramientas locales
+.claude/worktrees/
+.claude/settings.local.json
+__pycache__/

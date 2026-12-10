@@ -16,3 +16,16 @@ build/
 
 # Python
 __pycache__/
+
+# Base MackyGames (macky-core/tools/plantillas/gitignore-juego)
+game/
+*.exe
+*.dll
+*.pdb
+*.bin
+!data/**/*.bin
+*.iso
+*.mdf
+re/
+dist/
+*.app/

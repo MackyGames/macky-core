@@ -1,10 +1,11 @@
 """macky nuevo: crea <juego>-mac con los archivos base de "Juego nuevo" (../AGENTS.md). No hace git init."""
+import datetime
 import os
 import re
 
 from . import comun
 
-AYUDA = "Crea <juego>-mac con PLAN.md (con sus primeras tareas), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md y guiones/ (sin git init)."
+AYUDA = "Crea <juego>-mac con PLAN.md (con sus primeras tareas), README.md, LICENSE (MIT), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md y guiones/ (sin git init)."
 
 
 def configurar(p):
@@ -25,27 +26,14 @@ def carpeta_org():
             return d
 
 
-GITIGNORE = """# Archivos del juego: vienen de la copia del usuario y nunca van al repo
-game/
-*.exe
-*.dll
-*.pdb
-*.bin
-*.iso
-*.mdf
+def plantilla(nombre, **valores):
+    """Lee tools/plantillas/<nombre> y reemplaza cada {clave} por su valor (las demás llaves quedan como están)."""
+    with open(os.path.join(comun.raiz_repo(), "tools", "plantillas", nombre), encoding="utf-8") as f:
+        txt = f.read()
+    for k, v in valores.items():
+        txt = txt.replace("{%s}" % k, v)
+    return txt
 
-# Salidas de compilación y empaquetado
-build/
-dist/
-*.app/
-
-# macOS
-.DS_Store
-
-# Herramientas locales
-.claude/
-__pycache__/
-"""
 
 PLAN = """# {repo} — Plan
 
@@ -154,16 +142,18 @@ def ejecutar(args):
     if os.path.lexists(ruta):
         print("ya existe %s; no se toca" % ruta)
         return 1
-    plantilla = os.path.join(comun.raiz_repo(), "docs", "plantilla-analisis.md")
-    if not os.path.isfile(plantilla):
-        print("falta %s" % plantilla)
+    ruta_analisis = os.path.join(comun.raiz_repo(), "docs", "plantilla-analisis.md")
+    if not os.path.isfile(ruta_analisis):
+        print("falta %s" % ruta_analisis)
         return 2
     titulo = args.titulo or nombre
-    with open(plantilla, encoding="utf-8") as f:
+    with open(ruta_analisis, encoding="utf-8") as f:
         analisis = f.read()
     archivos = {
         "PLAN.md": PLAN.format(repo=repo, titulo=titulo),
-        ".gitignore": GITIGNORE,
+        ".gitignore": plantilla("gitignore-juego"),
+        "README.md": plantilla("README-juego.md", titulo=titulo),
+        "LICENSE": plantilla("LICENSE", anio=str(datetime.date.today().year)),
         "AGENTS.md": AGENTS.format(repo=repo, titulo=titulo),
         "CLAUDE.md": "@AGENTS.md\n",
         os.path.join("docs", "analisis.md"): analisis,

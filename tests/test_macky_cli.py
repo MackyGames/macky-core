@@ -2,6 +2,7 @@
 
 Correr: python3 -m unittest tests/test_macky_cli.py   (o ctest, si CMake la registra)
 """
+import datetime
 import io
 import json
 import time
@@ -701,7 +702,7 @@ class TestNuevo(Base):
         c, out, _ = self.macky("nuevo", "Juego-Prueba", "--destino", d)
         self.assertEqual(c, 0, out)
         r = os.path.join(d, "juego-prueba-mac")
-        for f in ("PLAN.md", ".gitignore", "AGENTS.md", "CLAUDE.md", "docs/analisis.md", "guiones/README.md", "guiones/arranque.txt"):
+        for f in ("PLAN.md", ".gitignore", "README.md", "LICENSE", "AGENTS.md", "CLAUDE.md", "docs/analisis.md", "guiones/README.md", "guiones/arranque.txt"):
             self.assertTrue(os.path.isfile(os.path.join(r, f)), f)
         self.assertIn("../AGENTS.md", open(os.path.join(r, "AGENTS.md")).read())
         self.assertEqual(open(os.path.join(r, "CLAUDE.md")).read().strip(), "@AGENTS.md")
@@ -712,6 +713,17 @@ class TestNuevo(Base):
         self.assertTrue(guion.rstrip().endswith("salir"))
         self.assertIn("docs/guion.md", open(os.path.join(r, "PLAN.md")).read())
         self.assertFalse(os.path.exists(os.path.join(r, "KANBAN.md")))
+        readme = open(os.path.join(r, "README.md"), encoding="utf-8").read()
+        self.assertTrue(readme.startswith("# juego-prueba para Mac"))
+        self.assertIn("## Licencia", readme)
+        self.assertIn("[licencia MIT](LICENSE)", readme)
+        self.assertNotIn("{", readme)
+        lic = open(os.path.join(r, "LICENSE"), encoding="utf-8").read()
+        self.assertTrue(lic.startswith("MIT License"))
+        self.assertIn("Copyright (c) %d Lovozeto - Esteban Loboguerrero" % datetime.date.today().year, lic)
+        gi = open(os.path.join(r, ".gitignore"), encoding="utf-8").read().split()
+        for regla in ("*.exe", "build/", ".DS_Store", ".claude/worktrees/"):
+            self.assertIn(regla, gi)
         marca = os.path.join(r, "PLAN.md")
         open(marca, "a").write("mio\n")
         c, out, _ = self.macky("nuevo", "juego-prueba-mac", "--destino", d)
