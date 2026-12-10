@@ -117,7 +117,7 @@ The NX2Apple bullet (sub-bullet 3) says "a single pipeline archive regenerated f
 
 ### 1.4 What not to copy
 
-- **Screen without a stand-in pipeline for effects that have no pair.** NX2Apple lets those draws wait. For us it is the same: never skip a draw (fidelity, [directx-arquitectura.md §3.1](directx-arquitectura.md#3-hallazgos-críticos-en-el-código-actual)).
+- **Screen without a stand-in pipeline for effects that have no pair.** NX2Apple lets those draws wait. For us it is the same: never skip a draw (fidelity, [directx-arquitectura.md §3.1](directx-arquitectura.md#3-critical-findings-in-the-current-code)).
 - **Speculative pipeline prediction** (`pso_pend_kick_next`, budget of 2 guesses). It is complexity for games with thousands of shaders per scene. Sims 2 has few; list + preparation should be enough. Revisit only if measurement shows hitches.
 - **Offline `metal-tt` per GPU** and the archive inside the bundle: it requires Xcode and is derived from the game. It goes against "only metadata in the repo".
 - **Forced mapping via a *swizzle* of a private `NSData` method.** It is a patch over a private method; only if one day we support running from an external disk.
@@ -162,7 +162,7 @@ The NX2Apple bullet (sub-bullet 3) says "a single pipeline archive regenerated f
 - `X86HybridExecutor` (`include/macky/x86_hybrid.hpp`) **interprets** x86 and loads an ARM64 `.dylib` made by `macky_recomp` (`tools/macky_recomp.cpp`). That `.dylib` translates only the functions that the **coverage map** (`MACKY_COVERAGE`, `include/macky/x86_lifter.hpp`, `CoverageMap`) saw being executed, and compiles with `clang++ -O2` on the user's Mac.
 - What is not covered is interpreted (hybrid), as the [CPU rule](../../AGENTS.md#performance-rule-translation-must-not-cost-extra) allows.
 - x87 in `double` (`HybridCpuState::st`).
-- Memory ordering (TSO) is still "to be confirmed" in [PLAN.md](../PLAN.md#reglas-que-aplican-a-las-dos).
+- Memory ordering (TSO) is still "to be confirmed" in [PLAN.md](../PLAN.md#rules-that-apply-to-both).
 
 ### 2.4 Gaps and recommendation
 
@@ -230,8 +230,8 @@ The NX2Apple bullet (sub-bullet 3) says "a single pipeline archive regenerated f
 Today: `devconsole` (`include/macky/dev_console.hpp`: AppKit panel with steps, FPS and stalls), `tools/d3d9_bench.cpp` + [medicion.md](medicion.md), [sintomas.md](sintomas.md) and a cache summary line on close (`metal_backend.mm`, `~Impl`). There are 58 `MACKY_*` variables with no single registry.
 
 What I would do, in order:
-1. **Periodic pipeline line** in `metal_backend.mm`: every 300 `Present`s, archive hits and misses, compilations, ms of compilation on the game thread and draws that waited. With `MACKY_PSO_WAITLOG=1`, every wait longer than 20 ms with its VS/PS pair. It is the "zero hitches" metric of [PLAN.md](../PLAN.md#-cómo-se-mide). Also in the `devconsole`.
-2. **`[RED] ` prefix** for every fallback, discarded draw or unimplemented API. It tackles finding 1 of [directx-arquitectura.md](directx-arquitectura.md#3-hallazgos-críticos-en-el-código-actual).
+1. **Periodic pipeline line** in `metal_backend.mm`: every 300 `Present`s, archive hits and misses, compilations, ms of compilation on the game thread and draws that waited. With `MACKY_PSO_WAITLOG=1`, every wait longer than 20 ms with its VS/PS pair. It is the "zero hitches" metric of [PLAN.md](../PLAN.md#-how-it-is-measured). Also in the `devconsole`.
+2. **`[RED] ` prefix** for every fallback, discarded draw or unimplemented API. It tackles finding 1 of [directx-arquitectura.md](directx-arquitectura.md#3-critical-findings-in-the-current-code).
 3. **`docs/variables-entorno.tsv`** with every `MACKY_*` (name, type, what it does), plus a test that fails if the code uses one that is not listed.
 4. **Bench per game route** in `sims2-mac`: input recording + fixed save + variants + medians of 5 runs, as `medicion.md` asks. It is the way to compare against CrossOver/Sikarugir repeatably.
 5. `MTL_HUD_ENABLED` as a documented option (free, Apple provides it).
