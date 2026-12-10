@@ -1,86 +1,86 @@
-# Plantilla: análisis del original
+# Template: analysis of the original
 
-Copia este archivo a `<juego>-mac/docs/analisis.md` y llénalo **antes de escribir código o escoger stack**. Cada dato lleva su evidencia: el comando que lo mostró, la dirección `0x…`, el archivo o la captura. Si algo no se pudo averiguar, escribe "sin confirmar" y por qué. No lo rellenes con una suposición.
+Copy this file to `<juego>-mac/docs/analisis.md` and fill it in **before writing code or choosing a stack**. Every data point carries its evidence: the command that showed it, the `0x…` address, the file or the screenshot. If something could not be found out, write "unconfirmed" and why. Do not fill it in with a guess.
 
-El análisis es de solo lectura sobre la copia del usuario. Nada de lo extraído va al repo.
+The analysis is read-only over the user's copy. Nothing extracted goes into the repo.
 
 ---
 
-## 1. Identidad
+## 1. Identity
 
-| Campo | Valor | Evidencia |
+| Field | Value | Evidence |
 |---|---|---|
-| Juego y edición | | |
-| Tienda y versión (Steam AppID / build, GOG, disco) | | |
-| Ejecutable(s) principal(es) | | |
-| Arquitectura (x86 / x64) | | |
-| Motor | | |
+| Game and edition | | |
+| Store and version (Steam AppID / build, GOG, disc) | | |
+| Main executable(s) | | |
+| Architecture (x86 / x64) | | |
+| Engine | | |
 
-## 2. CPU (para la recompilación estática)
+## 2. CPU (for static recompilation)
 
-Esto decide si el juego va por estática o si hace falta híbrida ([Estrategia de CPU](../PLAN.md#-estrategia-de-cpu)).
+This decides whether the game goes static or needs hybrid ([CPU strategy](../PLAN.md#-estrategia-de-cpu)).
 
-| Campo | Valor | Evidencia |
+| Field | Value | Evidence |
 |---|---|---|
-| Arquitectura y conjunto de instrucciones (x87, SSE, AVX, …) | | |
-| Tablas que ayudan a descubrir el código (`.pdata`, relocalizaciones, exportaciones, vtables) | | |
-| Saltos indirectos difíciles (tablas de salto, punteros a función calculados) | | |
-| Código generado en ejecución (JIT propio, scripts compilados) | | |
-| Protección o empaquetado del ejecutable (packers, DRM, antitrampas) | | |
-| Hilos y memoria compartida (cuántos hilos, qué comparten: decide si hacen falta barreras TSO) | | |
-| Resultado de la primera prueba estática: % del código descubierto | | |
-| Vía elegida (estática / híbrida) y por qué | | |
+| Architecture and instruction set (x87, SSE, AVX, …) | | |
+| Tables that help discover the code (`.pdata`, relocations, exports, vtables) | | |
+| Hard indirect jumps (jump tables, computed function pointers) | | |
+| Code generated at run time (own JIT, compiled scripts) | | |
+| Executable protection or packing (packers, DRM, anti-cheat) | | |
+| Threads and shared memory (how many threads, what they share: decides whether TSO barriers are needed) | | |
+| Result of the first static test: % of code discovered | | |
+| Chosen path (static / hybrid) and why | | |
 
-## 3. DLLs que importa
+## 3. Imported DLLs
 
-Una fila por DLL, incluidas las que trae el juego. Las de sistema dicen qué hay que traducir; las propias dicen qué viene con el juego.
+One row per DLL, including the ones the game ships. System DLLs say what must be translated; the game's own say what comes with the game.
 
-| DLL | De quién (Windows, juego, terceros) | Para qué | Funciones o interfaces que usa |
+| DLL | Whose (Windows, game, third party) | What for | Functions or interfaces it uses |
 |---|---|---|---|
 | | | | |
 
-## 4. Gráficos
+## 4. Graphics
 
-| Campo | Valor | Evidencia |
+| Field | Value | Evidence |
 |---|---|---|
 | API (DirectDraw, D3D8, D3D9, D3D11, D3D12, OpenGL, Vulkan) | | |
-| Formato y versión de shaders (DXBC, DXIL, bytecode D3D9) | | |
-| Dónde están los shaders y cuántos son | | |
-| Resoluciones y modos de ventana | | |
+| Shader format and version (DXBC, DXIL, D3D9 bytecode) | | |
+| Where the shaders are and how many | | |
+| Resolutions and window modes | | |
 
-## 5. Audio, entrada y video
+## 5. Audio, input and video
 
-| Campo | Valor | Evidencia |
+| Field | Value | Evidence |
 |---|---|---|
 | Audio (DirectSound, XAudio2, Wwise, FMOD, …) | | |
-| Entrada (DirectInput, XInput, Raw Input, …) | | |
+| Input (DirectInput, XInput, Raw Input, …) | | |
 | Video (Bink, AVI, …) | | |
 
-## 6. Plataforma y cuenta
+## 6. Platform and account
 
-| Campo | Valor | Evidencia |
+| Field | Value | Evidence |
 |---|---|---|
-| Steam (`steam_api*.dll`, funciones que usa) | | |
-| Cuenta de Microsoft / Xbox (WebView2, XAL, GDK, …) | | |
-| Antitrampas o DRM | | |
-| Red y multijugador | | |
+| Steam (`steam_api*.dll`, functions it uses) | | |
+| Microsoft / Xbox account (WebView2, XAL, GDK, …) | | |
+| Anti-cheat or DRM | | |
+| Network and multiplayer | | |
 
-## 7. Datos y rutas
+## 7. Data and paths
 
-| Campo | Valor | Evidencia |
+| Field | Value | Evidence |
 |---|---|---|
-| Formatos de archivo propios | | |
-| Dónde guarda partidas | | |
-| Dónde guarda configuración (archivos, Registro) | | |
+| Own file formats | | |
+| Where it stores saves | | |
+| Where it stores configuration (files, Registry) | | |
 
-## 8. Dependencias y dueño (paso 4 de *Juego nuevo*)
+## 8. Dependencies and owner (step 4 of *New game*)
 
-Cada dependencia de arriba termina aquí con su dueño. El análisis no está completo mientras alguna fila no tenga dueño o decisión.
+Every dependency above ends up here with its owner. The analysis is not complete while any row lacks an owner or a decision.
 
-| Dependencia | Dueño (`macky-core`, `steam-bridge`, `xbox-bridge`, este repo, abierto) | Estado (existe, agregado al PLAN, abierto) |
+| Dependency | Owner (`macky-core`, `steam-bridge`, `xbox-bridge`, this repo, open) | Status (exists, added to the PLAN, open) |
 |---|---|---|
 | | | |
 
-## 9. Riesgos
+## 9. Risks
 
-Lo que puede bloquear el port: antitrampas, servicios en línea obligatorios, una API sin traducción conocida.
+What can block the port: anti-cheat, mandatory online services, an API with no known translation.
