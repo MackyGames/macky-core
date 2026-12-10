@@ -47,7 +47,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 - **Antes de leer un log entero o correr pruebas a mano, usa `tools/macky log` y `tools/macky probar`.** Herramientas nuevas van en `tools/`, no en otro repo; las externas, fijadas en `tools/externas.lock`.
 - **Lo reutilizable va aquí, no en el juego.** Lectores de formatos, preparación de shaders, pantallas de estado y herramientas los usan varios juegos: se escriben en macky-core y el juego deja solo lo propio (qué archivos lee, su logo, sus textos). Lo específico de una versión de DirectX va a `knowledge/directx-versions/`.
 - **`docs/sintomas.md` vive aquí pero es de todo el org:** cualquier repo agrega filas.
-- **El traductor de CPU es una base que cada juego adapta.** `macky_recomp` (estático, cobertura o la unión) no se impone igual a todos: cada juego prueba con su guion, elige el modo que le funciona, corrige los errores que reporta y manda a core solo lo que mejora el traductor para todos (con prueba y fila en `docs/sintomas.md`). Sims 2 sigue con su módulo de cobertura (decisión de Esteban, 2026-12-09).
+- **El traductor de CPU es una base que cada juego adapta, en x86 y en x64.** `macky_recomp` (x86: estático, cobertura o la unión; x64: `.pdata` y lo que el juego aporte) no se impone igual a todos: cada juego prueba con su guion, elige el modo que le funciona, corrige los errores que reporta y manda a core solo lo que mejora el traductor para todos (con prueba y fila en `docs/sintomas.md`). Sims 2 sigue con su módulo de cobertura (decisión de Esteban, 2026-12-09).
 
 ## Caché compartida y semillas firmadas (para todos los juegos)
 
