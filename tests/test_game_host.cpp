@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace macky::game;
@@ -69,6 +70,36 @@ static void TestMouseKeyFlags() {
     std::puts("mouse key flags OK");
 }
 
+// The script's escribir: SdlTextHook pushes a user event (sdl2-compat crashes on a pushed SDL_TEXTINPUT) that keeps
+// its place after the keys already queued and carries the whole UTF-8 text.
+static void TestScriptText() {
+    using namespace macky::guion;
+    assert(SDL_Init(SDL_INIT_EVENTS) == 0);
+    assert(SdlTextEventType() == 0); // nothing registered without a script
+    auto key = SdlKeyHook();
+    auto text = SdlTextHook();
+    const uint32_t tt = SdlTextEventType();
+    assert(tt != 0);
+    const std::string long_text = "Sims \xD0\xAF\xD1\x8F \xE3\x81\x82 \xED\x95\x9C \xE4\xB8\xAD \xE0\xB8\x81 and more than 31 bytes";
+    SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    assert(key("Ctrl+Shift+C"));
+    assert(text(long_text));
+    assert(!text(""));
+    std::vector<uint32_t> order;
+    std::string got;
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP || e.type == tt) order.push_back(e.type);
+        if (e.type == tt) got = TakeSdlText(e.user.data1);
+    }
+    assert(order.size() == 7); // 3 downs, 3 ups, then the text
+    assert(order.back() == tt);
+    assert(got == long_text);
+    assert(TakeSdlText(nullptr).empty());
+    SDL_Quit();
+    std::puts("script text OK");
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / ("macky_game_host_" + std::to_string(getpid()));
     fs::create_directories(dir);
@@ -76,6 +107,7 @@ int main() {
     TestPerExeName();
     TestWriteFileAtomic(dir);
     TestMouseKeyFlags();
+    TestScriptText();
     fs::remove_all(dir);
     std::puts("game_host OK");
     return 0;

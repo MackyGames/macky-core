@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace macky::guion {
@@ -38,21 +39,30 @@ std::function<bool(const std::string&)> SdlKeyHook() {
     };
 }
 
+namespace {
+uint32_t g_text_event_type = 0; // main thread only (SDL's event functions are)
+}
+
+uint32_t SdlTextEventType() { return g_text_event_type; }
+
+std::string TakeSdlText(void* data1) {
+    std::unique_ptr<std::string> text(static_cast<std::string*>(data1));
+    return text ? *text : std::string();
+}
+
 std::function<bool(const std::string&)> SdlTextHook() {
+    if (g_text_event_type == 0) {
+        const uint32_t t = SDL_RegisterEvents(1);
+        if (t != static_cast<uint32_t>(-1)) g_text_event_type = t;
+    }
     return [](const std::string& text) {
-        SDL_Window* w = SDL_GetKeyboardFocus();
-        // SDL_TEXTINPUT carries at most 31 bytes: split on UTF-8 character boundaries.
-        size_t i = 0;
-        while (i < text.size()) {
-            size_t n = std::min<size_t>(text.size() - i, sizeof(SDL_TextInputEvent::text) - 1);
-            while (n > 0 && i + n < text.size() && (static_cast<unsigned char>(text[i + n]) & 0xC0) == 0x80) --n;
-            if (n == 0) return false;
-            SDL_Event e{};
-            e.type = SDL_TEXTINPUT;
-            e.text.windowID = w ? SDL_GetWindowID(w) : 0;
-            std::memcpy(e.text.text, text.data() + i, n);
-            if (SDL_PushEvent(&e) < 0) return false;
-            i += n;
+        if (g_text_event_type == 0 || text.empty()) return false;
+        SDL_Event e{};
+        e.type = g_text_event_type;
+        e.user.data1 = new std::string(text);
+        if (SDL_PushEvent(&e) < 1) { // 0 = filtered, <0 = error: the event never reaches the loop
+            delete static_cast<std::string*>(e.user.data1);
+            return false;
         }
         return true;
     };

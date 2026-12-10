@@ -58,6 +58,12 @@ bool X86HostInput::OnEvent(const SDL_Event& e, X86HybridExecutor& ex, const Poin
         Post(ex);
         return true;
     }
+    if (const uint32_t tt = guion::SdlTextEventType(); tt != 0 && e.type == tt) { // the script's escribir
+        out_.clear();
+        kbd_.OnText(guion::TakeSdlText(e.user.data1), out_);
+        Post(ex);
+        return true;
+    }
     if (e.type == SDL_WINDOWEVENT &&
         (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)) {
         // WM_ACTIVATEAPP: wParam 1 = this app is now active, 0 = another app took focus.
@@ -159,7 +165,7 @@ guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::fu
         PostClick(*ex, static_cast<uint32_t>(x), static_cast<uint32_t>(y), button);
         return true;
     };
-    // Keys and text go through SDL's queue, so they take the same path as the real keyboard.
+    // Keys and text go through SDL's queue, so they take the same path as the real keyboard (OnEvent).
     gh.key = [exec_now, k = guion::SdlKeyHook()](const std::string& name) { return exec_now() && k(name); };
     gh.text = [exec_now, t = guion::SdlTextHook()](const std::string& text) { return exec_now() && t(text); };
     gh.state = [exec_now](const std::string& name) -> int {
