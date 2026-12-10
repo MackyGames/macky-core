@@ -17,6 +17,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | `src/steam_bridge` | Conector Steam nativo sobre `steamclient.dylib` |
 | `src/formats`, `include/macky/formats/` | Lectores de formatos de archivo reutilizables (`macky::formats`): `DbpfArchive` (EA `.package`), `Bar` (BAR v6 del motor BANG), `ParseDxbc` / `ParseHlslc` (contenedor DXBC/DXIL y `.hlslc`). Pruebas con datos sintéticos; CLI de depuración `macky_formatos` |
 | `src/boot_screen`, `include/macky/boot_screen.hpp` | Pantalla genérica "Preparando el juego": el juego pasa título, colores y un callback opcional para dibujar su logo; los textos vienen ya traducidos (`macky::L`). **Personalización total:** `Style::render` (`ScreenRenderer`, recibe `RenderTarget` BGRA + `State`) sustituye todo el dibujo genérico (fondo, distribución, fuentes, barra); vacío = dibujo genérico |
+| `src/game_host`, `include/macky/game_launch.hpp`, `x86_game_host.hpp`, `close_flow.hpp`, `sdl_cursor.hpp`, `prepare_screen.hpp`, `boot_screen_d3d9.hpp` | Lo que el `main()` de cada juego repetía, sacado de Sims 2: `launch.cfg`, nombres por exe, entrada SDL → `WM_*`, cierre, guion, servicios, pantalla "Preparando el juego" y de carga sobre D3D9. Guía: [docs/receta-de-juego.md](docs/receta-de-juego.md) |
 | `src/shader_prep`, `include/macky/shader_prep.hpp` | "Preparando el juego" común (`macky::prep`): trabajos en paralelo, manifiesto de metadatos, caché negativa, memoria de caídas del compilador con tope de 60 s, identidad del traductor y del convertidor; caminos D3D9 (MSL) y DXIL. Guía: [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
 | `tools/` | `macky_formatos` (`bar list`, `bar extract`, `dxbc info`, `dbpf list`), `macky_recomp` (genera el `.dylib` nativo), `macky_sonda_audio` (un pitido por canal de un 5.1), `macky_sonda_pantalla` (pantalla completa nativa: `Direct` o `Composited`, [docs/modo-juego.md](docs/modo-juego.md)), `d3d9_bench`, `analyze_pe`, pruebas diferenciales |
 
@@ -25,6 +26,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | Tarea | Lee primero |
 |---|---|
 | Qué falta o qué sigue | [KANBAN.md](KANBAN.md) |
+| Empezar el port de un juego nuevo (esqueleto del `main()`, prácticas de Sims 2) | [docs/receta-de-juego.md](docs/receta-de-juego.md) |
 | Arquitectura, traducción de CPU y fases | [PLAN.md](PLAN.md) |
 | Portar un juego nuevo: qué hay y qué falta de su versión de DirectX | `knowledge/directx-versions/` (`ddraw-d3d7`, `d3d8`, `d3d9`, `d3d10-11`, `dxgi-d3d12`); `kb search "d3d9 gaps"` |
 | Preparar shaders y caché de pipelines de un juego | [docs/preparacion-y-cache.md](docs/preparacion-y-cache.md) |
