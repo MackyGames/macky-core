@@ -246,13 +246,38 @@ ToolchainInfo DetectToolchain(const ToolchainProbe* probe) {
         std::error_code ec;
         return fs::exists(path, ec);
     };
-    if (!ok || dir.empty()) { t.why_not = "no developer directory selected (xcode-select -p)"; return t; }
-    t.developer_dir = dir;
-    t.cxx = dir + "/usr/bin/clang++";
-    if (!exists(t.cxx)) { t.why_not = "clang++ not found in " + dir; return t; }
-    // Command Line Tools carry the SDK in <dir>/SDKs, a full Xcode in Platforms/MacOSX.platform.
-    if (!exists(dir + "/SDKs") && !exists(dir + "/Platforms/MacOSX.platform")) { t.why_not = "no macOS SDK in " + dir; return t; }
-    t.available = true;
+    // Command Line Tools: <dir>/usr/bin/clang++ + <dir>/SDKs. Full Xcode: the compiler is in its default toolchain
+    // and the SDK in Platforms/MacOSX.platform. When the selected folder has neither (or none is selected), the
+    // Command Line Tools in their usual place still work.
+    constexpr const char* kCommandLineTools = "/Library/Developer/CommandLineTools";
+    auto layout = [&](const std::string& d, std::string* why) {
+        if (exists(d + "/usr/bin/clang++")) {
+            if (exists(d + "/SDKs/MacOSX.sdk")) {
+                t.developer_dir = d; t.cxx = d + "/usr/bin/clang++"; t.sdkroot = d + "/SDKs/MacOSX.sdk";
+                return true;
+            }
+            *why = "no macOS SDK in " + d;
+            return false;
+        }
+        const std::string xc = d + "/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang++";
+        if (exists(xc)) {
+            const std::string sdk = d + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+            if (exists(sdk)) {
+                t.developer_dir = d; t.cxx = xc; t.sdkroot = sdk;
+                return true;
+            }
+            *why = "no macOS SDK in " + d;
+            return false;
+        }
+        *why = "clang++ not found in " + d;
+        return false;
+    };
+    std::string why;
+    if (!ok || dir.empty()) why = "no developer directory selected (xcode-select -p)";
+    else if (layout(dir, &why)) { t.available = true; return t; }
+    std::string why_clt;
+    if (dir != kCommandLineTools && layout(kCommandLineTools, &why_clt)) { t.available = true; return t; }
+    t.why_not = why;
     return t;
 }
 
@@ -327,6 +352,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
     int pipefd[2];
     if (::pipe(pipefd) != 0) return false;
     const std::string cxx = s.cxx;
+    const std::string sdkroot = s.sdkroot;
     const int nice = s.nice;
     const pid_t pid = ::fork();
     if (pid < 0) { ::close(pipefd[0]); ::close(pipefd[1]); return false; }
@@ -338,6 +364,7 @@ bool RecompJob::Start(const JobSpec& s, ProgressFn on_progress, std::function<vo
         ::close(pipefd[0]);
         ::close(pipefd[1]);
         if (!cxx.empty()) ::setenv("CXX", cxx.c_str(), 1);
+        if (!sdkroot.empty()) ::setenv("SDKROOT", sdkroot.c_str(), 1);
         ::execv(argv[0], argv.data());
         ::_exit(127);
     }
@@ -506,6 +533,7 @@ bool Preparer::Start(ProgressFn on_progress) {
     js.jobs = o_.jobs;
     js.nice = o_.nice;
     js.cxx = plan_.toolchain.cxx;
+    js.sdkroot = plan_.toolchain.sdkroot;
     ModuleMeta meta;
     meta.exe_sha256 = plan_.exe_sha256;
     meta.bundle_coverage = bundle_cov_fp_;
