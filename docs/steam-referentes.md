@@ -1,153 +1,153 @@
-# Steam: qué aprender de lsteamclient (Proton) y NotProton
+# Steam: what to learn from lsteamclient (Proton) and NotProton
 
-Estudio de cómo Proton y NotProton conectan un juego de Windows con el cliente nativo de Steam, para decidir el diseño del conector Steam de `macky-core` (`src/steam_bridge/`) y volverlo un "plugin" para todos los juegos de Steam: `aomretold-mac` (x64, `steam_api64.dll`, 12 imports) y `sims2-mac` (x86 de 32 bits, `steam_api.dll`). Se leyó el código; no se compiló ni ejecutó nada. Aquí se **describen mecanismos**: no se copia código.
+Study of how Proton and NotProton connect a Windows game to the native Steam client, to decide the design of the `macky-core` Steam connector (`src/steam_bridge/`) and turn it into a "plugin" for every Steam game: `aomretold-mac` (x64, `steam_api64.dll`, 12 imports) and `sims2-mac` (32-bit x86, `steam_api.dll`). The code was read; nothing was compiled or run. This document **describes mechanisms**: no code is copied.
 
-Fecha: 2026-11-30. Commits leídos: Proton `e78e123` (rama `proton_11.0`), NotProton `135d9ba` (`main`). Hechos curados en la KB: `knowledge/steam/lsteamclient.md` y `knowledge/steam/launch-integration.md`.
+Date: 2026-11-30. Commits read: Proton `e78e123` (branch `proton_11.0`), NotProton `135d9ba` (`main`). Facts curated in the KB: `knowledge/steam/lsteamclient.md` and `knowledge/steam/launch-integration.md`.
 
-## 0. Decisión en una página
+## 0. Decision on one page
 
-1. **Mover la frontera a `steamclient`, no a `steam_api`.** Proton no reemplaza `steam_api64.dll`: deja correr la del juego y reemplaza `steamclient(64).dll`, cuya superficie es pequeña y estable entre juegos (`CreateInterface`, `Steam_BGetCallback`, `Steam_FreeLastCallback`, `Steam_GetAPICallResult`, `Steam_ReleaseThreadLocalMemory`, `Steam_IsKnownInterface`, `Steam_NotifyMissingInterface`). Para nosotros eso significa: el `steam_api*.dll` original de cada juego corre traducido como un módulo más (fidelidad gratis: su `RunCallbacks`, `CCallback`, `RestartAppIfNecessary` y su bombeo de `RunFrame` son los del original), y `macky-core` solo implementa "steamclient" una vez para todos. Lo que hoy reimplementa `steam_bridge.cpp` a partir del desensamblado de AoM (despacho de `CCallback`, `ContextInit`, cursor de despacho) queda como referencia y prueba, no como camino de producción. Yo elegiría esta opción: es la que Valve mantiene con más de 100 versiones del SDK y la que escala a 32 bits.
-2. **Generar la capa de interfaces (thunks) desde los headers del SDK, por versión.** Con cualquier frontera hace falta: el juego llama métodos virtuales sobre los punteros que recibe. Hoy `SteamInternal_CreateInterface` y `FindOrCreateUserInterface` devuelven el puntero **nativo arm64** del cliente (`steam_bridge.cpp`, líneas 442–466); el código x64/x86 del juego no puede llamar esa vtable. Proton envuelve cada interfaz en un objeto guest (`w_iface` = vtable de thunks + puntero nativo), generado por `gen_wrapper.py` con libclang para cuatro ABI (`w32`, `w64`, `u32`, `u64`). Nosotros: un generador propio (Python + libclang) que lea los headers del SDK **del usuario o de Valve, sin versionarlos**, y emita tablas de vtables/thunks para `w64` (MS x64) y `w32` (`__thiscall`) contra `a64` (ARM64 de Apple). Solo las versiones que piden nuestros juegos.
-3. **Convertir callbacks y resultados por (id, tamaño).** El cliente de Mac empaqueta los structs de callback con `pack(4)` (`VALVE_CALLBACK_PACK_SMALL`), Windows con `pack(8)`. Hoy `DispatchMessage` y `OnCallCompleted` pasan `msg.param` tal cual al guest (`steam_bridge.cpp`, líneas 497–538): cualquier callback con un campo de 64 bits después de uno de 32 bits llega corrido (ej. `MicroTxnAuthorizationResponse_t`: 24 bytes en w64, 16 en u64). Proton guarda una tabla generada `{id, sdkver, w_len, u_len, conversor}` (~110 entradas) y elige la variante por el tamaño que pide el juego. Generar la nuestra igual, y arreglar el 703 (`SteamAPICallCompleted_t.m_cubParam`) que debe traducirse al tamaño Windows.
-4. **Bombeo y llamadas de vuelta en el hilo del juego.** Lo que el cliente nativo quiere llamar en código del juego (hook de advertencias, `EnableActionEventCallbacks` de Steam Input, salida de depuración de sockets, respuestas de `ISteamMatchmakingServers`) Proton no lo llama desde el hilo del cliente: lo encola y lo ejecuta en el lado Windows al entrar a `Steam_BGetCallback`. Copiar el mecanismo (cola + vaciado en `BGetCallback`), no el código. Con la frontera en `steamclient`, el `RunFrame` de `ISteamUtils`/`ISteamInput`/`ISteamController` (hoy `PENDIENTE` en `steam_bridge.cpp`, línea 572) lo hace el propio `steam_api` original a través de los thunks.
-5. **Arranque sin Steam en medio y sin inventar entorno.** El juego se lanza desde nuestra `.app`, no desde Steam: `SteamAppId` (o `steam_appid.txt`) + cliente de Mac abierto con sesión. Lo que `steam_helper`/`steam-shim` hacen en el registro (`HKCU\Software\Valve\Steam\ActiveProcess\{pid, SteamClientDll, SteamClientDll64}`, `SteamPath`) es lo que el `steam_api.dll` de Windows usa para encontrar el cliente: hay que darlo en nuestro shim de registro, pero **solo** las claves que el `steam_api*.dll` del juego lea (confirmarlo en su desensamblado). SteamStub, overlay y VAC quedan fuera hasta que un juego los pida (AoM no tiene SteamStub).
+1. **Move the boundary to `steamclient`, not to `steam_api`.** Proton does not replace `steam_api64.dll`: it lets the game's own one run and replaces `steamclient(64).dll`, whose surface is small and stable across games (`CreateInterface`, `Steam_BGetCallback`, `Steam_FreeLastCallback`, `Steam_GetAPICallResult`, `Steam_ReleaseThreadLocalMemory`, `Steam_IsKnownInterface`, `Steam_NotifyMissingInterface`). For us that means: each game's original `steam_api*.dll` runs translated as one more module (fidelity for free: its `RunCallbacks`, `CCallback`, `RestartAppIfNecessary` and its `RunFrame` pumping are the original's), and `macky-core` only implements "steamclient" once for all of them. What `steam_bridge.cpp` reimplements today from the AoM disassembly (`CCallback` dispatch, `ContextInit`, dispatch cursor) stays as a reference and a test, not as the production path. I would choose this option: it is the one Valve maintains across more than 100 SDK versions and the one that scales to 32 bits.
+2. **Generate the interface layer (thunks) from the SDK headers, per version.** It is needed whatever the boundary: the game calls virtual methods on the pointers it receives. Today `SteamInternal_CreateInterface` and `FindOrCreateUserInterface` return the client's **native arm64** pointer (`steam_bridge.cpp`, lines 442–466); the game's x64/x86 code cannot call that vtable. Proton wraps each interface in a guest object (`w_iface` = vtable of thunks + native pointer), generated by `gen_wrapper.py` with libclang for four ABIs (`w32`, `w64`, `u32`, `u64`). Us: our own generator (Python + libclang) that reads the SDK headers **from the user or from Valve, without versioning them**, and emits vtable/thunk tables for `w64` (MS x64) and `w32` (`__thiscall`) against `a64` (Apple ARM64). Only the versions our games ask for.
+3. **Convert callbacks and results by (id, size).** The Mac client packs callback structs with `pack(4)` (`VALVE_CALLBACK_PACK_SMALL`), Windows with `pack(8)`. Today `DispatchMessage` and `OnCallCompleted` pass `msg.param` to the guest as is (`steam_bridge.cpp`, lines 497–538): any callback with a 64-bit field after a 32-bit one arrives shifted (e.g. `MicroTxnAuthorizationResponse_t`: 24 bytes in w64, 16 in u64). Proton keeps a generated table `{id, sdkver, w_len, u_len, converter}` (~110 entries) and picks the variant by the size the game asks for. Generate ours the same way, and fix 703 (`SteamAPICallCompleted_t.m_cubParam`), which must be translated to the Windows size.
+4. **Pumping and callbacks on the game thread.** What the native client wants to call in game code (warning hook, Steam Input `EnableActionEventCallbacks`, sockets debug output, `ISteamMatchmakingServers` responses) Proton does not call from the client thread: it queues it and runs it on the Windows side when entering `Steam_BGetCallback`. Copy the mechanism (queue + drain in `BGetCallback`), not the code. With the boundary at `steamclient`, the `RunFrame` of `ISteamUtils`/`ISteamInput`/`ISteamController` (today `PENDIENTE` in `steam_bridge.cpp`, line 572) is done by the original `steam_api` itself through the thunks.
+5. **Launch without Steam in the middle and without inventing an environment.** The game is launched from our `.app`, not from Steam: `SteamAppId` (or `steam_appid.txt`) + the Mac client open and signed in. What `steam_helper`/`steam-shim` put in the registry (`HKCU\Software\Valve\Steam\ActiveProcess\{pid, SteamClientDll, SteamClientDll64}`, `SteamPath`) is what the Windows `steam_api.dll` uses to find the client: we have to provide it in our registry shim, but **only** the keys the game's `steam_api*.dll` reads (confirm it in its disassembly). SteamStub, overlay and VAC stay out until a game asks for them (AoM has no SteamStub).
 
-## 1. Los referentes y sus licencias
+## 1. The reference projects and their licenses
 
 | | Proton `lsteamclient/` + `steam_helper/` | NotProton `lsteamclient/` + `steam-shim/` + `ntdll-patch/` |
 |---|---|---|
 | Repo | `ValveSoftware/Proton` @ `e78e123` | `NotProtonNot/NotProton` @ `135d9ba` |
-| Qué es | Wrapper que se hace pasar por `steamclient.dll` dentro de Wine y traduce al `steamclient.so`/`.dylib` nativo | Port a macOS del `lsteamclient` de Proton (descarga Proton en el commit `164e0cc` y pisa 3 archivos) + port de `steam_helper` 9.0 + parche de `ntdll` de CrossOver |
-| Licencia | Top: BSD-3 (Valve, `LICENSE.proton`). `lsteamclient/LICENSE`: **Steamworks SDK License** (no es libre; permite usar el SDK solo para desarrollar software que use Steamworks). `steam_helper/steam.c`: **BSD-3** (encabezado) | Proyecto: **GPLv3**. `lsteamclient`: **Steamworks SDK License** (`LICENSE.lsteamclient`). `steam-shim`: **BSD-3** (Valve). `ntdll-patch`, `overlay-shim`, `dylib`: GPLv3 |
-| Qué podemos tomar | Ideas y estructura. Nada de los 212 `cppISteam*.cpp`, `winISteam*.c`, `*_generated.*` ni de `steamworks_sdk_*` (derivan de los headers del SDK) | Ideas. Nada de código GPLv3 (contaminaría `macky-core`) ni de `lsteamclient` |
+| What it is | Wrapper that poses as `steamclient.dll` inside Wine and translates to the native `steamclient.so`/`.dylib` | macOS port of Proton's `lsteamclient` (downloads Proton at commit `164e0cc` and overwrites 3 files) + port of `steam_helper` 9.0 + CrossOver `ntdll` patch |
+| License | Top: BSD-3 (Valve, `LICENSE.proton`). `lsteamclient/LICENSE`: **Steamworks SDK License** (not free; it allows using the SDK only to develop software that uses Steamworks). `steam_helper/steam.c`: **BSD-3** (header) | Project: **GPLv3**. `lsteamclient`: **Steamworks SDK License** (`LICENSE.lsteamclient`). `steam-shim`: **BSD-3** (Valve). `ntdll-patch`, `overlay-shim`, `dylib`: GPLv3 |
+| What we can take | Ideas and structure. Nothing from the 212 `cppISteam*.cpp`, `winISteam*.c`, `*_generated.*` or from `steamworks_sdk_*` (they derive from the SDK headers) | Ideas. No GPLv3 code (it would contaminate `macky-core`) and nothing from `lsteamclient` |
 
-**Licencias en una línea:** se describe el mecanismo y se escribe código propio. Los headers del Steamworks SDK no se versionan en `macky-core`; el generador los lee de una ruta local (SDK que el desarrollador descarga con su cuenta de Steamworks) y lo que se versiona es el generador y, si hace falta, tablas numéricas (índices de vtable, tamaños, offsets), que son hechos de interoperabilidad. Esto último hay que **confirmarlo con Esteban** antes de versionar tablas generadas.
+**Licenses in one line:** we describe the mechanism and write our own code. The Steamworks SDK headers are not versioned in `macky-core`; the generator reads them from a local path (an SDK the developer downloads with their Steamworks account), and what gets versioned is the generator and, if needed, numeric tables (vtable indices, sizes, offsets), which are interoperability facts. This last point must be **confirmed with Esteban** before versioning generated tables.
 
-## 2. Arquitectura de lsteamclient
+## 2. lsteamclient architecture
 
-### 2.1 Dos mitades y una frontera "unix call"
+### 2.1 Two halves and a "unix call" boundary
 
-- **Lado Windows (PE, `steamclient_main.c`, `win*.c`)**: exporta lo mismo que `steamclient.dll` (`lsteamclient.spec`: `CreateInterface`, `Steam_BGetCallback`, `Steam_FreeLastCallback`, `Steam_GetAPICallResult`, `Steam_ReleaseThreadLocalMemory`, `Steam_IsKnownInterface`, `Steam_NotifyMissingInterface`, los `Breakpad_*` como no-op, y el resto como `stub`, incluidos los `hid_*` y los puntos de entrada de `GameOverlayRenderer`).
-- **Lado nativo (`unixlib.cpp`, `cpp*.cpp`)**: `dlopen` del cliente real y llamada C++ con la ABI nativa.
-- Cada método cruza con un struct de parámetros (`STEAMCLIENT_CALL(<Iface>_<Ver>_<Metodo>, &params)`) y un número de función. Para Wine-WoW64 (juego de 32 bits en host de 64) hay una segunda familia `wow64_*` con punteros de 32 bits (`ptr32<>`, `W32_PTR`).
+- **Windows side (PE, `steamclient_main.c`, `win*.c`)**: exports the same as `steamclient.dll` (`lsteamclient.spec`: `CreateInterface`, `Steam_BGetCallback`, `Steam_FreeLastCallback`, `Steam_GetAPICallResult`, `Steam_ReleaseThreadLocalMemory`, `Steam_IsKnownInterface`, `Steam_NotifyMissingInterface`, the `Breakpad_*` as no-ops, and the rest as `stub`, including the `hid_*` and the `GameOverlayRenderer` entry points).
+- **Native side (`unixlib.cpp`, `cpp*.cpp`)**: `dlopen` of the real client and a C++ call with the native ABI.
+- Each method crosses with a parameter struct (`STEAMCLIENT_CALL(<Iface>_<Ver>_<Metodo>, &params)`) and a function number. For Wine-WoW64 (a 32-bit game on a 64-bit host) there is a second `wow64_*` family with 32-bit pointers (`ptr32<>`, `W32_PTR`).
 
-En `macky-core` la frontera equivalente es la del ejecutor x86/x64 → función host: no hay `unix call`, pero el patrón "struct de parámetros por método + número" es útil para el recompilador (un solo punto de entrada genérico, fácil de trazar).
+In `macky-core` the equivalent boundary is the x86/x64 executor → host function one: there is no `unix call`, but the "parameter struct per method + number" pattern is useful for the recompiler (a single generic entry point, easy to trace).
 
-### 2.2 Interfaces versionadas
+### 2.2 Versioned interfaces
 
-- `CreateInterface(name)` llama al nativo y envuelve el resultado con `create_win_interface(name, u_iface)`: busca un constructor por nombre exacto (`steamclient_generated.c`, tabla `{"SteamUser023", &create_winISteamUser_SteamUser023}`), crea `w_iface {vtable, u_iface}` y lo cachea por (puntero nativo, nombre).
-- Los métodos que devuelven interfaces (`ISteamClient::GetISteamUser(…, pchVersion)`) también envuelven el resultado con el nombre de versión que pidió el juego.
-- Alias binarios declarados a mano (`VERSION_ALIASES`: `SteamUtils003→004`, `SteamApps001→STEAMAPPS_INTERFACE_VERSION001`, …).
-- Si no hay constructor: `ERR` y `NULL`. No inventa una interfaz.
-- Casos raros: *Mafia II* exige que el puntero de `SteamClient0xx` caiga dentro de `steamclient.dll`, así que Proton reserva esas interfaces (y algunas vtables) en la sección `.data` del `steamclient.dll` real de 32 bits; las w_iface llevan RTTI de MSVC (`init_rtti`).
+- `CreateInterface(name)` calls the native one and wraps the result with `create_win_interface(name, u_iface)`: it looks up a constructor by exact name (`steamclient_generated.c`, table `{"SteamUser023", &create_winISteamUser_SteamUser023}`), creates `w_iface {vtable, u_iface}` and caches it by (native pointer, name).
+- Methods that return interfaces (`ISteamClient::GetISteamUser(…, pchVersion)`) also wrap the result with the version name the game asked for.
+- Binary aliases declared by hand (`VERSION_ALIASES`: `SteamUtils003→004`, `SteamApps001→STEAMAPPS_INTERFACE_VERSION001`, …).
+- If there is no constructor: `ERR` and `NULL`. It does not invent an interface.
+- Odd cases: *Mafia II* requires the `SteamClient0xx` pointer to fall inside `steamclient.dll`, so Proton reserves those interfaces (and some vtables) in the `.data` section of the real 32-bit `steamclient.dll`; the w_iface objects carry MSVC RTTI (`init_rtti`).
 
-### 2.3 Generación de thunks
+### 2.3 Thunk generation
 
-- `gen.sh` borra lo generado y corre `gen_wrapper.py`.
-- `gen_wrapper.py` parsea con **libclang** cada SDK de `steamworks_sdk_099u` … `steamworks_sdk_165` (más de 100) cuatro veces: `w32`/`w64` con `-D_WIN32 -fms-extensions -mms-bitfields`, `u32`/`u64` con `-DGNUC`.
-- Compara layouts de cada struct entre ABI; solo genera conversor si difieren. Listas a mano: `EXEMPT_STRUCTS` (equivalentes confirmados, p. ej. `CSteamID`), `MANUAL_STRUCTS`, `MANUAL_WOW64_STRUCTS` (incluye `CallbackMsg_t`), `MANUAL_METHODS` (por versión y lado), `MANUAL_TYPES` (punteros a función), `MANUAL_PARAMS` (`nNativeKeyCode`).
-- Emite: `win<Iface>.c` (thunks `__thiscall` + vtables), `cpp<Iface>_<Ver>.cpp` (llamada nativa), `unixlib_generated.*` (tablas de funciones y de callbacks), `steamclient_structs_generated.h` (structs por ABI con `#pragma pack`).
-- Rutas: `PATH_CONV_METHODS_UTOW`/`WTOU`/`PATH_CONV_STRUCTS` convierten rutas DOS↔Unix en ~25 métodos (`GetAppInstallDir`, `GetUserDataFolder`, `SetInputActionManifestFilePath`, `ActivateGameOverlayToWebPage`, …).
+- `gen.sh` deletes the generated files and runs `gen_wrapper.py`.
+- `gen_wrapper.py` parses with **libclang** each SDK from `steamworks_sdk_099u` … `steamworks_sdk_165` (more than 100) four times: `w32`/`w64` with `-D_WIN32 -fms-extensions -mms-bitfields`, `u32`/`u64` with `-DGNUC`.
+- It compares the layouts of each struct across ABIs; it only generates a converter if they differ. Hand-written lists: `EXEMPT_STRUCTS` (confirmed equivalents, e.g. `CSteamID`), `MANUAL_STRUCTS`, `MANUAL_WOW64_STRUCTS` (includes `CallbackMsg_t`), `MANUAL_METHODS` (per version and side), `MANUAL_TYPES` (function pointers), `MANUAL_PARAMS` (`nNativeKeyCode`).
+- It emits: `win<Iface>.c` (`__thiscall` thunks + vtables), `cpp<Iface>_<Ver>.cpp` (native call), `unixlib_generated.*` (function and callback tables), `steamclient_structs_generated.h` (structs per ABI with `#pragma pack`).
+- Paths: `PATH_CONV_METHODS_UTOW`/`WTOU`/`PATH_CONV_STRUCTS` convert DOS↔Unix paths in ~25 methods (`GetAppInstallDir`, `GetUserDataFolder`, `SetInputActionManifestFilePath`, `ActivateGameOverlayToWebPage`, …).
 
-### 2.4 ABI y empaquetado
+### 2.4 ABI and packing
 
-- **Structs de callback:** Windows usa `pack(8)`; Linux y macOS `pack(4)` (`steamclientpublic.h`: `VALVE_CALLBACK_PACK_SMALL` cuando `__linux__`/`__APPLE__`). Los campos de 64 bits cambian de offset y tamaño total.
-- **Llamadas:** en x86 el juego llama con `__thiscall` (`this` en `ECX`); Proton emula eso con wrappers `DEFINE_THISCALL_WRAPPER`/`vtbl_wrapper_N`. En x64 MS: `this` en `RCX`.
-- **Retorno de clases:** los métodos que devuelven `CSteamID`/`CGameID` en MSVC devuelven por puntero oculto (`CSteamID* GetSteamID(w_iface*, CSteamID* _ret)`); el lado nativo lo devuelve por valor. El generador lo modela en la firma del thunk.
-- **Memoria de 32 bits:** si un puntero devuelto por el cliente no cabe en 32 bits, `get_unix_buffer` lo copia a memoria baja y lo cachea (`GetPersonaName` y similares).
-- **Teclas:** `nNativeKeyCode` de `ISteamHTMLSurface` pasa VK→keysym X11; NotProton lo devuelve sin traducir en macOS (no hay X11).
+- **Callback structs:** Windows uses `pack(8)`; Linux and macOS `pack(4)` (`steamclientpublic.h`: `VALVE_CALLBACK_PACK_SMALL` when `__linux__`/`__APPLE__`). 64-bit fields change offset, and so does the total size.
+- **Calls:** on x86 the game calls with `__thiscall` (`this` in `ECX`); Proton emulates that with `DEFINE_THISCALL_WRAPPER`/`vtbl_wrapper_N` wrappers. On MS x64: `this` in `RCX`.
+- **Returning classes:** methods that return `CSteamID`/`CGameID` in MSVC return through a hidden pointer (`CSteamID* GetSteamID(w_iface*, CSteamID* _ret)`); the native side returns by value. The generator models it in the thunk signature.
+- **32-bit memory:** if a pointer returned by the client does not fit in 32 bits, `get_unix_buffer` copies it to low memory and caches it (`GetPersonaName` and similar).
+- **Keys:** `ISteamHTMLSurface`'s `nNativeKeyCode` goes VK→X11 keysym; NotProton returns it untranslated on macOS (there is no X11).
 
-### 2.5 Callbacks y call results
+### 2.5 Callbacks and call results
 
-- `Steam_BGetCallback`: pide el mensaje al nativo, calcula el tamaño Windows con la tabla (`callback_len_utow`), reserva el buffer en el heap Windows y copia convirtiendo (`convert_callback_utow`). `Steam_FreeLastCallback` libera ese buffer y luego el nativo.
-- Para `703 SteamAPICallCompleted_t` corrige también `m_cubParam` al tamaño Windows del resultado.
-- `Steam_GetAPICallResult`: reserva un buffer nativo del tamaño nativo que corresponde al tamaño Windows pedido (`alloc_callback_wtou`), llama y convierte de vuelta.
-- La tabla se elige por `id` y tamaño, porque un mismo `id` tiene layouts distintos según la versión del SDK con que se compiló el juego.
-- **Llamadas al código del juego:** las funciones que el cliente nativo invocaría en el juego se encolan (`queue_cdecl_func_callback`, `queue_vtable_callback*`) y `execute_pending_callbacks` las corre en el lado Windows antes y después de cada `BGetCallback`. `Set_SteamAPI_CCheckCallbackRegisteredInProcess` se responde siempre "1" y `Set_SteamAPI_CPostAPIResultInProcess` se ignora (`FIXME`).
-- `RunCallbacks` no está en lsteamclient: lo hace el `steam_api.dll` del juego llamando a `Steam_BGetCallback`.
+- `Steam_BGetCallback`: asks the native side for the message, computes the Windows size with the table (`callback_len_utow`), reserves the buffer in the Windows heap and copies while converting (`convert_callback_utow`). `Steam_FreeLastCallback` frees that buffer and then the native one.
+- For `703 SteamAPICallCompleted_t` it also corrects `m_cubParam` to the Windows size of the result.
+- `Steam_GetAPICallResult`: reserves a native buffer of the native size that corresponds to the requested Windows size (`alloc_callback_wtou`), calls and converts back.
+- The table is chosen by `id` and size, because the same `id` has different layouts depending on the SDK version the game was compiled with.
+- **Calls into game code:** the functions the native client would invoke in the game are queued (`queue_cdecl_func_callback`, `queue_vtable_callback*`) and `execute_pending_callbacks` runs them on the Windows side before and after each `BGetCallback`. `Set_SteamAPI_CCheckCallbackRegisteredInProcess` always answers "1" and `Set_SteamAPI_CPostAPIResultInProcess` is ignored (`FIXME`).
+- `RunCallbacks` is not in lsteamclient: the game's `steam_api.dll` does it by calling `Steam_BGetCallback`.
 
-### 2.6 Steam Input y overlay
+### 2.6 Steam Input and overlay
 
-- `ISteamInput`/`ISteamController` se enrutan como cualquier interfaz generada. Manual solo: rutas de glifos (`GetGlyphForActionOrigin`, `GetGlyphPNG/SVG…`) convertidas a ruta DOS y cacheadas por (origen, tamaño, flags), y `EnableActionEventCallbacks`, cuyo callback va por la cola anterior.
-- Overlay en Proton: al llegar `GameOverlayActivated_t` (id `0x14b`) señala el evento `__wine_steamclient_GameOverlayActivated` y suelta Shift/Tab con `keybd_event`; descarta desactivaciones espurias.
-- Overlay en NotProton (macOS): Steam pone `gameoverlayrenderer.dylib` en `STEAM_DYLD_INSERT_LIBRARIES`; como el loader de Wine con FEX está endurecido y dyld descarta `DYLD_INSERT_LIBRARIES`, lsteamclient los `dlopen` a mano. Un `overlay-shim` propio avisa al overlay cuándo está activo y puentea Metal 4: el overlay de Valve solo engancha la familia de *present* de Metal 3.
+- `ISteamInput`/`ISteamController` are routed like any generated interface. Manual only: glyph paths (`GetGlyphForActionOrigin`, `GetGlyphPNG/SVG…`) converted to a DOS path and cached by (origin, size, flags), and `EnableActionEventCallbacks`, whose callback goes through the queue above.
+- Overlay in Proton: when `GameOverlayActivated_t` (id `0x14b`) arrives it signals the `__wine_steamclient_GameOverlayActivated` event and releases Shift/Tab with `keybd_event`; it discards spurious deactivations.
+- Overlay in NotProton (macOS): Steam puts `gameoverlayrenderer.dylib` in `STEAM_DYLD_INSERT_LIBRARIES`; since Wine's loader with FEX is hardened and dyld discards `DYLD_INSERT_LIBRARIES`, lsteamclient `dlopen`s them by hand. Its own `overlay-shim` tells the overlay when it is active and bridges Metal 4: Valve's overlay only hooks the Metal 3 *present* family.
 
-### 2.7 Qué cambia NotProton para macOS
+### 2.7 What NotProton changes for macOS
 
-- Busca `steamclient64.dll` y luego `steamclient.dll` (Proton solo el de 32 bits) para la memoria de *Mafia II*.
-- `Steam_IsKnownInterface` y `Steam_NotifyMissingInterface` pasan a opcionales (si faltan: "conocida" y no-op). Coincide con lo que `steam_bridge.hpp` ya documenta: el slice arm64 de `steamclient.dylib` no los exporta.
-- Ruta del cliente: `STEAM_COMPAT_CLIENT_INSTALL_PATH/steamclient.dylib` (ya en Proton bajo `__APPLE__`).
-- `ntdll-patch/detour.c`: cuando Wine carga el `steamclient64.dll` real de Valve (copiado al prefijo), reescribe cada export que también exporte `lsteamclient.dll` con un salto (`movabs rax; jmp rax`) y cambia su `DllMain` por "devuelve 1". Es decir, el `steam_api64.dll` del juego carga el `steamclient64.dll` de siempre y termina en lsteamclient.
+- It looks for `steamclient64.dll` and then `steamclient.dll` (Proton only the 32-bit one) for the *Mafia II* memory trick.
+- `Steam_IsKnownInterface` and `Steam_NotifyMissingInterface` become optional (if missing: "known" and no-op). This matches what `steam_bridge.hpp` already documents: the arm64 slice of `steamclient.dylib` does not export them.
+- Client path: `STEAM_COMPAT_CLIENT_INSTALL_PATH/steamclient.dylib` (already in Proton under `__APPLE__`).
+- `ntdll-patch/detour.c`: when Wine loads Valve's real `steamclient64.dll` (copied into the prefix), it rewrites every export that `lsteamclient.dll` also exports with a jump (`movabs rax; jmp rax`) and replaces its `DllMain` with "return 1". That is, the game's `steam_api64.dll` loads the usual `steamclient64.dll` and ends up in lsteamclient.
 
-## 3. Cómo se conecta el juego al cliente
+## 3. How the game connects to the client
 
-| Mecanismo | Proton / NotProton | Para `macky-core` |
+| Mechanism | Proton / NotProton | For `macky-core` |
 |---|---|---|
-| `SteamAppId` | Lado PE lo lee y lo sincroniza al entorno nativo antes de cargar el cliente (`sync_env_var`); igual `IgnoreChildProcesses` | Ya: `ResolveAppId` (variable y luego `steam_appid.txt` en la carpeta del juego) y `SetEnvIfUnset` |
-| `SteamGameId` | Marca "proceso de juego" en `steam_helper`; con él se crean eventos `Steam3Master_SharedMemLock`, `Global\Valve_SteamIPC_Class`, ventana `vguiPopupWindow` "Steam", `SteamPath`, `ValvePlatformMutex` | Solo si el `steam_api` o el `.exe` del juego los consulta (verificar) |
-| Ayudantes sin juego | NotProton **borra** `SteamAppId`/`SteamGameId` para procesos auxiliares: si no, `SteamAPI_Init` registra al ayudante como el juego y el arranque real falla con `AppError_16` | Nuestra `.app` no debe exportar `SteamAppId` a subprocesos que no sean el juego (p. ej. `TestWebClient.exe` de AoM) |
-| Registro | `ActiveProcess\pid`, `SteamClientDll`, `SteamClientDll64`, `Universe=Public`, `SteamPath`, `InstallPath`, `SteamExe`; idioma (`Software\Valve\Steam\language`) y `Apps\<id>\{Installed, Running, Updating}` desde el cliente | Shim de registro con lo mínimo que lea el `steam_api*.dll` de cada juego |
-| `libraryfolders.vdf` | `steam_helper` lo escribe con `STEAM_COMPAT_CLIENT_INSTALL_PATH` + `STEAM_COMPAT_LIBRARY_PATHS` | No hace falta salvo que un juego lo lea |
-| `steam.exe` falso | Reenvía `steam://…` al cliente nativo; si es `steam://rungameid/<SteamGameId>` del propio juego, señala `PROTON_STEAM_EXE_RESTART_APP` y relanza | Equivale a nuestro `url_launcher` en `RestartAppIfNecessary`. Con la frontera en `steamclient`, lo decide el `steam_api` original |
-| Arranque | Desde Steam (herramienta de compatibilidad). Fuera de Steam no hay soporte | Desde nuestra `.app`. Steam solo tiene que estar abierto con sesión; si no, `Init` falla con mensaje honesto (regla ya en `steam_bridge.hpp`) |
-| SteamStub (DRM) | `steam_helper`/`steam-shim` crean los semáforos `STEAM_DIPC_CONSUME` y `SREAM_DIPC_PRODUCE` (con la errata original) y responden al `STEAM_START_ACK_EVENT*` que crea el juego | AoM: sin SteamStub. Sims 2 Legacy: por confirmar en Fase 0. Si aparece, es un hallazgo aparte |
-| VAC / BattlEye / EAC | VAC no soportado (modo inseguro). BattlEye/EAC: Proton exporta `PROTON_BATTLEYE_RUNTIME`/`PROTON_EAC_RUNTIME` si el runtime está instalado | Fuera de alcance |
+| `SteamAppId` | The PE side reads it and syncs it to the native environment before loading the client (`sync_env_var`); the same for `IgnoreChildProcesses` | Done: `ResolveAppId` (variable and then `steam_appid.txt` in the game folder) and `SetEnvIfUnset` |
+| `SteamGameId` | Marks "game process" in `steam_helper`; with it the events `Steam3Master_SharedMemLock`, `Global\Valve_SteamIPC_Class`, window `vguiPopupWindow` "Steam", `SteamPath`, `ValvePlatformMutex` are created | Only if the game's `steam_api` or `.exe` queries them (verify) |
+| Helpers without a game | NotProton **deletes** `SteamAppId`/`SteamGameId` for helper processes: otherwise `SteamAPI_Init` registers the helper as the game and the real launch fails with `AppError_16` | Our `.app` must not export `SteamAppId` to subprocesses that are not the game (e.g. AoM's `TestWebClient.exe`) |
+| Registry | `ActiveProcess\pid`, `SteamClientDll`, `SteamClientDll64`, `Universe=Public`, `SteamPath`, `InstallPath`, `SteamExe`; language (`Software\Valve\Steam\language`) and `Apps\<id>\{Installed, Running, Updating}` from the client | Registry shim with the minimum that each game's `steam_api*.dll` reads |
+| `libraryfolders.vdf` | `steam_helper` writes it with `STEAM_COMPAT_CLIENT_INSTALL_PATH` + `STEAM_COMPAT_LIBRARY_PATHS` | Not needed unless a game reads it |
+| Fake `steam.exe` | Forwards `steam://…` to the native client; if it is the game's own `steam://rungameid/<SteamGameId>`, it signals `PROTON_STEAM_EXE_RESTART_APP` and relaunches | Equivalent to our `url_launcher` in `RestartAppIfNecessary`. With the boundary at `steamclient`, the original `steam_api` decides it |
+| Launch | From Steam (compatibility tool). Outside Steam there is no support | From our `.app`. Steam only has to be open and signed in; otherwise `Init` fails with an honest message (rule already in `steam_bridge.hpp`) |
+| SteamStub (DRM) | `steam_helper`/`steam-shim` create the semaphores `STEAM_DIPC_CONSUME` and `SREAM_DIPC_PRODUCE` (with the original typo) and answer the `STEAM_START_ACK_EVENT*` the game creates | AoM: no SteamStub. Sims 2 Legacy: to be confirmed in Phase 0. If it shows up, it is a separate finding |
+| VAC / BattlEye / EAC | VAC not supported (insecure mode). BattlEye/EAC: Proton exports `PROTON_BATTLEYE_RUNTIME`/`PROTON_EAC_RUNTIME` if the runtime is installed | Out of scope |
 
-## 4. Diseño recomendado para `macky-core`
+## 4. Recommended design for `macky-core`
 
-### 4.1 Dónde vive
+### 4.1 Where it lives
 
-`macky-core/src/steam_bridge/` + `include/macky/steam_bridge/`, como ya decidió `aomretold-mac/docs/analisis.md` §8. El repo `steam-bridge/` queda para documentación de plataforma y, si algún día hace falta, la parte que vive fuera del proceso del juego (lanzador, integración con `macky-store`). Una sola implementación sirve a los dos.
+`macky-core/src/steam_bridge/` + `include/macky/steam_bridge/`, as `aomretold-mac/docs/analisis.md` §8 already decided. The `steam-bridge/` repo remains for platform documentation and, if it is ever needed, the part that lives outside the game process (launcher, integration with `macky-store`). A single implementation serves both.
 
-### 4.2 Piezas
+### 4.2 Pieces
 
-| Pieza | Qué hace | A mano o generado |
+| Piece | What it does | By hand or generated |
 |---|---|---|
-| `client_host` (ya existe en buena parte) | `LoadSteamClient`, `MachOArchitectures`, `ResolveAppId`, ruta por `MACKY_STEAMCLIENT_PATH`/`DefaultSteamClientPath` | A mano (ya está) |
-| `steamclient_exports` | Las 7 exportaciones de `steamclient(64).dll` vistas desde el guest, x64 y x86 | A mano |
-| `iface_registry` | `nombre de versión → constructor`, cache por (puntero nativo, nombre), alias | A mano + tabla generada |
-| `thunks_<Iface>_<Ver>` | vtable guest + thunk por método (MS x64 / `__thiscall`) → llamada nativa arm64; retorno por puntero oculto; rutas | Generado |
-| `callback_layouts` | `{id, sdkver, w64_len, w32_len, a64_len, conversor}` | Generado |
-| `callback_queue` | Llamadas del cliente al código del juego, vaciadas en `Steam_BGetCallback` | A mano |
-| `manual/` | Steam Input (glifos → ruta del VFS, action events), `SetWarningMessageHook`, overlay | A mano, solo lo que use un juego |
-| Shim de registro/entorno | Claves `ActiveProcess`, `SteamAppId` limitado al proceso del juego | A mano, por juego en su perfil |
+| `client_host` (largely exists already) | `LoadSteamClient`, `MachOArchitectures`, `ResolveAppId`, path via `MACKY_STEAMCLIENT_PATH`/`DefaultSteamClientPath` | By hand (done) |
+| `steamclient_exports` | The 7 exports of `steamclient(64).dll` as seen from the guest, x64 and x86 | By hand |
+| `iface_registry` | `version name → constructor`, cache by (native pointer, name), aliases | By hand + generated table |
+| `thunks_<Iface>_<Ver>` | guest vtable + thunk per method (MS x64 / `__thiscall`) → native arm64 call; return through hidden pointer; paths | Generated |
+| `callback_layouts` | `{id, sdkver, w64_len, w32_len, a64_len, converter}` | Generated |
+| `callback_queue` | Calls from the client into game code, drained in `Steam_BGetCallback` | By hand |
+| `manual/` | Steam Input (glyphs → VFS path, action events), `SetWarningMessageHook`, overlay | By hand, only what a game uses |
+| Registry/environment shim | `ActiveProcess` keys, `SteamAppId` limited to the game process | By hand, per game in its profile |
 
-**Generador:** `tools/steam_gen.py` (Python + libclang), lee headers de un SDK local (`MACKY_STEAMWORKS_SDK=/ruta`), recibe la lista de versiones de interfaz que pide cada juego (sale del análisis: cadenas `SteamUser023`, `SteamUtils010`, … en el `steam_api*.dll`/`.exe`) y genera solo esas. No se parte de 100 SDKs: de los que piden nuestros juegos.
+**Generator:** `tools/steam_gen.py` (Python + libclang), reads headers from a local SDK (`MACKY_STEAMWORKS_SDK=/ruta`), receives the list of interface versions each game asks for (it comes from the analysis: strings `SteamUser023`, `SteamUtils010`, … in the `steam_api*.dll`/`.exe`) and generates only those. We do not start from 100 SDKs: only from the ones our games ask for.
 
-### 4.3 Pasos en orden
+### 4.3 Steps in order
 
-1. **Inventario por juego.** Del `steam_api64.dll` de AoM y del `steam_api.dll` de Sims 2 Legacy: versión del SDK, todas las cadenas de versión de interfaz que pide (no solo las 3 que usa `Init`), y qué claves de registro/entorno lee para encontrar el cliente. Va al `analisis.md` de cada juego.
-2. **Generador mínimo** para las interfaces de AoM (conocidas hoy: `SteamClient021`, `SteamUser023`, `SteamUtils010`, `SteamInput006`, `SteamController008`; más las que salgan del paso 1) en `w64`. Prueba unitaria: los layouts generados coinciden con `static_assert` de tamaño/offset para `w64` y `a64`.
-3. **Callbacks con conversión** (tabla generada + 703). Prueba con callbacks reales capturados del cliente arm64 (`GameOverlayActivated_t`, `SteamAPICallCompleted_t`, uno con `uint64` desalineado).
-4. **Cambio de frontera:** cargar el `steam_api64.dll` original traducido, interceptar su carga de `steamclient64.dll` y servir `steamclient_exports`. Comparar en vivo contra el camino actual de 12 funciones con AoM (app 1934680): `Init`, SteamID, propiedad, ticket para PlayFab, un call result.
-5. **Steam Input** en vivo con un mando (glifos, `RunFrame` vía el `steam_api` original, action events).
-6. **x86 de 32 bits:** mismo generador con `w32` (`__thiscall`, retornos por puntero oculto, memoria baja de 4 GB para lo que el cliente devuelva). Prueba con Sims 2 Legacy.
-7. Overlay solo si Esteban lo pide: depende de que `gameoverlayrenderer.dylib` vea nuestro *present* (Metal 3 sí, Metal 4 no, según NotProton).
+1. **Inventory per game.** From AoM's `steam_api64.dll` and Sims 2 Legacy's `steam_api.dll`: SDK version, every interface version string it asks for (not only the 3 that `Init` uses), and which registry/environment keys it reads to find the client. It goes into each game's `analisis.md`.
+2. **Minimal generator** for the AoM interfaces (known today: `SteamClient021`, `SteamUser023`, `SteamUtils010`, `SteamInput006`, `SteamController008`; plus whatever comes out of step 1) in `w64`. Unit test: the generated layouts match `static_assert` checks on size/offset for `w64` and `a64`.
+3. **Callbacks with conversion** (generated table + 703). Test with real callbacks captured from the arm64 client (`GameOverlayActivated_t`, `SteamAPICallCompleted_t`, one with a misaligned `uint64`).
+4. **Boundary change:** load the original `steam_api64.dll` translated, intercept its loading of `steamclient64.dll` and serve `steamclient_exports`. Compare live against the current 12-function path with AoM (app 1934680): `Init`, SteamID, ownership, ticket for PlayFab, a call result.
+5. **Steam Input** live with a controller (glyphs, `RunFrame` via the original `steam_api`, action events).
+6. **32-bit x86:** same generator with `w32` (`__thiscall`, returns through a hidden pointer, low 4 GB memory for whatever the client returns). Test with Sims 2 Legacy.
+7. Overlay only if Esteban asks for it: it depends on `gameoverlayrenderer.dylib` seeing our *present* (Metal 3 yes, Metal 4 no, according to NotProton).
 
-### 4.4 Qué conservar de lo actual
+### 4.4 What to keep from the current code
 
-- `steam_bridge.hpp`/`.cpp`: carga del cliente, verificación de slice arm64, `ResolveAppId`, mensajes de error honestos, y la regla "nunca éxito sin cliente real". Se reutilizan en `client_host`.
-- La reimplementación de las 12 funciones (despacho, `ContextInit`, `RestartAppIfNecessary`) queda como **plan B** si el `steam_api64.dll` original no puede correr traducido, y como oráculo de pruebas. No se borra sin confirmarlo con Esteban.
-- Los dos defectos a corregir en cualquier camino: punteros de interfaz nativos entregados al guest (§0.2) y `param` de callbacks sin convertir (§0.3).
+- `steam_bridge.hpp`/`.cpp`: client loading, arm64 slice check, `ResolveAppId`, honest error messages, and the rule "never success without a real client". They are reused in `client_host`.
+- The reimplementation of the 12 functions (dispatch, `ContextInit`, `RestartAppIfNecessary`) stays as **plan B** if the original `steam_api64.dll` cannot run translated, and as a test oracle. It is not deleted without confirming with Esteban.
+- The two defects to fix on any path: native interface pointers handed to the guest (§0.2) and unconverted callback `param` (§0.3).
 
-### 4.5 Qué NO copiar
+### 4.5 What NOT to copy
 
-- Nada de `lsteamclient/` de Proton ni de NotProton (Steamworks SDK License; derivado de los headers).
-- Nada del código GPLv3 de NotProton (`dylib/`, `ntdll-patch/`, `overlay-shim/`).
-- `steam_helper`/`steam-shim` son BSD-3: se podrían tomar con aviso de copyright, pero casi todo es específico de Wine (prefijo, VR, `__wine_unix_spawnvp`); no aporta.
-- Los parches por AppID de Proton (`setup_steam_registry` con locales por juego, *Granado Espada*, *Worms*, *Mafia II*): son arreglos de compatibilidad de Wine, no comportamiento original.
-- El "reporta siempre 1" de `CCheckCallbackRegisteredInProcess`: es un atajo de Proton; nosotros hacemos lo que haga el `steam_api` del juego.
+- Nothing from Proton's or NotProton's `lsteamclient/` (Steamworks SDK License; derived from the headers).
+- Nothing from NotProton's GPLv3 code (`dylib/`, `ntdll-patch/`, `overlay-shim/`).
+- `steam_helper`/`steam-shim` are BSD-3: they could be taken with a copyright notice, but almost all of it is Wine-specific (prefix, VR, `__wine_unix_spawnvp`); it adds nothing.
+- Proton's per-AppID patches (`setup_steam_registry` with per-game locales, *Granado Espada*, *Worms*, *Mafia II*): they are Wine compatibility fixes, not original behavior.
+- The "always report 1" of `CCheckCallbackRegisteredInProcess`: it is a Proton shortcut; we do whatever the game's `steam_api` does.
 
-## 5. Riesgos y qué confirmar contra el original
+## 5. Risks and what to confirm against the original
 
-1. **¿Corre el `steam_api64.dll` original traducido?** Es un módulo x64 normal (sin el cifrado de `.text` del `.exe` de AoM, por confirmar con `rabin2 -S`). Si no corre, plan B: la reimplementación actual.
-2. **Cómo encuentra el cliente cada `steam_api*.dll`:** registro (`ActiveProcess\SteamClientDll64`), `SteamPath`, pid de Steam vivo, `steam.exe` en la lista de procesos. Leerlo en su desensamblado antes de dar una sola clave en el shim. No copiar la lista de Proton.
-3. **Versiones de interfaz exactas por juego** y si el cliente de Mac actual aún las sirve (`Steam_IsKnownInterface` no existe en arm64: hay que probar `CreateInterface` con cada una).
-4. **Índices de vtable MSVC vs Itanium:** coinciden mientras no haya destructores virtuales ni sobrecargas; el generador debe comprobarlo por interfaz, no asumirlo (`steam_bridge.cpp` línea 37 lo asume para `ISteamClient021`).
-5. **Retorno de `CSteamID`/`CGameID`** por puntero oculto en MSVC: un thunk mal generado corrompe la pila sin error visible.
-6. **Callbacks que el juego espera con tamaño concreto:** el original pide `GetAPICallResult` con el tamaño de su versión del SDK; la conversión debe usar ese tamaño, no el del cliente.
-7. **Hilo de los callbacks:** Steam Input `EnableActionEventCallbacks` y los hooks deben ejecutarse en el hilo que llama `RunCallbacks`/`BGetCallback`, no en el del cliente.
-8. **`SteamAppId` en subprocesos** (AoM lanza `TestWebClient.exe`): heredarlo puede provocar `AppError_16` según NotProton. Confirmar con AoM.
-9. **Sims 2 Legacy:** confirmar SteamStub, versión del SDK de su `steam_api.dll` y si importa `steam_api.dll` o la carga dinámicamente.
-10. **Overlay y Metal 4:** según NotProton, el overlay de Valve no ve *presents* de `MTL4CommandQueue`. AoM va sobre Metal 4: sin overlay hasta resolverlo, y es una desviación aceptable solo si Esteban lo aprueba.
-11. **Licencia de tablas generadas:** confirmar con Esteban si versionar índices/tamaños derivados del SDK es aceptable, o si se generan en la máquina del desarrollador como los shaders.
+1. **Does the original `steam_api64.dll` run translated?** It is a normal x64 module (without the `.text` encryption of the AoM `.exe`, to be confirmed with `rabin2 -S`). If it does not run, plan B: the current reimplementation.
+2. **How each `steam_api*.dll` finds the client:** registry (`ActiveProcess\SteamClientDll64`), `SteamPath`, live Steam pid, `steam.exe` in the process list. Read it in its disassembly before providing a single key in the shim. Do not copy Proton's list.
+3. **Exact interface versions per game** and whether the current Mac client still serves them (`Steam_IsKnownInterface` does not exist on arm64: `CreateInterface` has to be tried with each one).
+4. **MSVC vs Itanium vtable indices:** they match as long as there are no virtual destructors or overloads; the generator must check it per interface, not assume it (`steam_bridge.cpp` line 37 assumes it for `ISteamClient021`).
+5. **`CSteamID`/`CGameID` return** through a hidden pointer in MSVC: a badly generated thunk corrupts the stack with no visible error.
+6. **Callbacks the game expects with a specific size:** the original asks `GetAPICallResult` with the size of its SDK version; the conversion must use that size, not the client's.
+7. **Callback thread:** Steam Input `EnableActionEventCallbacks` and the hooks must run on the thread that calls `RunCallbacks`/`BGetCallback`, not on the client's.
+8. **`SteamAppId` in subprocesses** (AoM launches `TestWebClient.exe`): inheriting it can cause `AppError_16` according to NotProton. Confirm with AoM.
+9. **Sims 2 Legacy:** confirm SteamStub, the SDK version of its `steam_api.dll` and whether it imports `steam_api.dll` or loads it dynamically.
+10. **Overlay and Metal 4:** according to NotProton, Valve's overlay does not see *presents* from `MTL4CommandQueue`. AoM runs on Metal 4: no overlay until this is solved, and that is an acceptable deviation only if Esteban approves it.
+11. **License of generated tables:** confirm with Esteban whether versioning indices/sizes derived from the SDK is acceptable, or whether they are generated on the developer's machine like the shaders.
