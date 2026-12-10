@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace macky::game;
@@ -40,6 +41,32 @@ static void TestLaunchConfig(const fs::path& dir) {
     assert(none.exe.empty() && !none.dev_console && none.pantalla_completa == -1 && none.extra.empty());
     assert(StateDir("/Users/u", "TheSims2") == "/Users/u/Library/Application Support/MackyGames/TheSims2");
     std::puts("launch.cfg OK");
+}
+
+static void TestLaunchArgs(const fs::path& dir) {
+    const std::string cfg = (dir / "args.cfg").string();
+    {
+        std::ofstream out(cfg);
+        out << "exe=/cfg/Game.exe\nnative_module=/cfg/m.dylib\nmy_key=1\n";
+    }
+    const char* argv[] = {"game", "--smoke-test", "--exe", "/cli/Game.exe", "--max-steps", "500", "--skip-intro",
+                          "--no-prepare", "--level", "3"};
+    const LaunchConfig c = ReadLaunch(cfg, "/Users/u", 10, argv);
+    assert(c.exe == "/cli/Game.exe" && c.native_module == "/cfg/m.dylib");
+    assert(c.max_steps == 500 && c.no_prepare && !c.no_native_module);
+    assert(c.extra.at("my_key") == "1");
+    assert((c.unknown_args == std::vector<std::string>{"--smoke-test", "--skip-intro", "--level", "3"}));
+
+    // --native-module none (or --no-native-module) also drops native_module= of launch.cfg.
+    const char* none[] = {"game", "--native-module", "none"};
+    const LaunchConfig n = ReadLaunch(cfg, "/Users/u", 3, none);
+    assert(n.no_native_module && n.native_module.empty() && n.unknown_args.empty());
+    LaunchConfig m = ReadLaunchConfig(cfg, "/Users/u");
+    const char* off[] = {"game", "--no-native-module", "--exe"}; // a flag missing its value is passed through
+    ApplyLaunchArgs(m, 3, off);
+    assert(m.no_native_module && m.native_module.empty() && m.exe == "/cfg/Game.exe");
+    assert((m.unknown_args == std::vector<std::string>{"--exe"}));
+    std::puts("launch args OK");
 }
 
 static void TestPerExeName() {
@@ -73,6 +100,7 @@ int main() {
     const fs::path dir = fs::temp_directory_path() / ("macky_game_host_" + std::to_string(getpid()));
     fs::create_directories(dir);
     TestLaunchConfig(dir);
+    TestLaunchArgs(dir);
     TestPerExeName();
     TestWriteFileAtomic(dir);
     TestMouseKeyFlags();

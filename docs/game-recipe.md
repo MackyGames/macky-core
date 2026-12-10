@@ -8,10 +8,11 @@ They used to be copied in `sims2-mac/src/main.cpp`. The game now supplies only w
 
 | Piece | Header | What it does | What the game supplies |
 |---|---|---|---|
-| Launch | `macky/game_launch.hpp` | `launch.cfg` (exe, module, console, coverage, cache, full screen, the game's own keys in `extra`), state folder, per-exe names (`PerExeName`), atomic write with `.bak`, open-file limit | Its `game_id` and log tag |
+| Launch | `macky/game_launch.hpp` | `launch.cfg` (exe, module, console, coverage, cache, full screen, the game's own keys in `extra`), the common flags (`ReadLaunch`: `--exe`, `--native-module`, `--no-native-module`, `--no-prepare`, `--max-steps`; the game's own in `unknown_args`), state folder, per-exe names (`PerExeName`), atomic write with `.bak`, open-file limit | Its `game_id` and log tag |
 | Cursor | `macky/sdl_cursor.hpp` | The guest's `SetCursor`/`ShowCursor` as the native cursor, animated `.ani` included | Nothing |
-| x86 input | `macky/x86_game_host.hpp` (`X86HostInput`) | Keyboard, text, focus (`WM_ACTIVATEAPP`, keys released on focus loss), Caps/Num Lock, `WM_MOUSELEAVE`, Ctrl+click as right click, accumulated trackpad scroll, clicks on the bars dropped | A `PointMapper` (where its picture is in the window) and, when needed, a `key_filter` |
-| Close | `macky/close_flow.hpp` | `WM_CLOSE` to the game, native dialog when it stops reading messages, signals, forced exit after 15 s | Title and log tag |
+| Guest | `macky/game_guest.hpp` | What the host needs from the running game, for any executor: post a window message, message-pump counter, stop, lock keys. `X86Guest` (32-bit), `X64Guest` (64-bit, through the USER32 window shims) | Nothing |
+| Input | `macky/game_input.hpp` (`GuestInput`; `X86HostInput` in `x86_game_host.hpp` for the x86 executor) | Keyboard, text, focus (`WM_ACTIVATEAPP`, keys released on focus loss), Caps/Num Lock, `WM_MOUSELEAVE`, Ctrl+click as right click, accumulated trackpad scroll, clicks on the bars dropped | A `PointMapper` (where its picture is in the window) and, when needed, a `key_filter` |
+| Close | `macky/close_flow.hpp` | `WM_CLOSE` to the game, native dialog when it stops reading messages, signals, forced exit after 15 s; works on a `Guest`, every side effect is a hook in `Options` (clock, dialog, flush, discard quits, exit, log), tested headless in `test_close_flow` | Title and log tag |
 | Test script | `X86GuionHooks` | `macky/guion.hpp` hooks over the executor: clock, frames, click, keys, states `juego`/`dibujando`, capture, `salir` | Its own states, if any |
 | Services | `InstallX86Services` | Dev console, *Send performance data…*, shared cache | Ids, paths, seed public key |
 | Summary | `X86RunSummary` | The `x86: N steps in S s` line with the lifted-code counters | Nothing |
@@ -23,14 +24,16 @@ What stays in Sims 2 because it is its own: EA's registry seeding, the engine's 
 
 ## Skeleton of an x86 game's `main()`
 
-1. `HomeDir`, `StateDir`, `ReadLaunchConfig`; `diag::StartLogCapture`; `RaiseOpenFileLimit`.
+A 64-bit game follows the same steps with an `X64Guest` over its `X64HybridExecutor` (after `RegisterX64User32WindowShims`) for input and close.
+
+1. `HomeDir`, `StateDir`, `ReadLaunch` (launch.cfg + argv); `diag::StartLogCapture`; `RaiseOpenFileLimit`.
 2. `ConfigureGameSaveRoot`; `SDL_Init`; `locale::Init` (after SDL, before menus).
 3. A window the shape of the display (`PickWindowSizeForDisplay`), native full screen (`EnableNativeFullscreen`, `StartInNativeFullscreenIfWanted`).
 4. `InstallPipelineProgressTitle`, `CreateDevice`, `BootScreenD3D9` with the game's style.
 5. Game root, `EnableHkcuPersistenceIn`, registry seeding.
 6. The exe by SHA-256 (`macky::sources::InspectExe`), coverage and module named with `PerExeName`, `RunPrepareScreen`.
 7. `InstallX86Services`, `locale::InstallMenu`, the executor thread (`ClockPolicy::kWallSync`, `LoadLiftedModule`, `RunFromEntry`, `X86RunSummary`).
-8. Host loop: `SdlCursorPresenter::Update`, `guion->Tick`, `CloseFlow::Tick`, events (`SDL_QUIT` to `CloseFlow::OnQuitEvent`, the rest to `X86HostInput::OnEvent`), direct presentation (`DirectPresent`).
+8. Host loop: `SdlCursorPresenter::Update`, `guion->Tick`, `CloseFlow::Tick`, events (`SDL_QUIT` to `CloseFlow::OnQuitEvent`, the rest to `GuestInput::OnEvent`), direct presentation (`DirectPresent`).
 9. Exit: `RememberFullscreen`, `FlushHkcu`, `shared_cache::MarkCleanExit` on a clean exit.
 
 ## How the work was done

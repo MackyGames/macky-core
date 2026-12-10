@@ -176,6 +176,8 @@ add_library(macky_core STATIC
     src/game_host/game_launch.cpp
     src/game_host/sdl_cursor.cpp
     src/game_host/close_flow.cpp
+    src/game_host/game_guest.cpp
+    src/game_host/game_input.cpp
     src/game_host/x86_game_host.cpp
     src/game_host/prepare_screen.cpp
     src/game_host/boot_screen_d3d9.cpp
@@ -1039,6 +1041,12 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_game_host PRIVATE macky_core)
     target_compile_options(test_game_host PRIVATE -UNDEBUG)
     add_test(NAME game_host COMMAND test_game_host)
+
+    # Guest adapters (x86 and x64) and the close flow with injected hooks: no window, no game.
+    add_executable(test_close_flow tests/test_close_flow.cpp)
+    target_link_libraries(test_close_flow PRIVATE macky_core)
+    target_compile_options(test_close_flow PRIVATE -UNDEBUG)
+    add_test(NAME close_flow COMMAND test_close_flow)
 
     add_executable(test_window_layer tests/test_window_layer.mm)
     set_source_files_properties(tests/test_window_layer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")

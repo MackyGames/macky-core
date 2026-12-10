@@ -67,6 +67,7 @@ enum class X64StopReason {
     Syscall,                // SYSCALL with a service number that has no registered handler
     StepLimit,
     Deadlock,               // every live guest thread waits forever (MACKY_THREADS=serial sees it at once)
+    HostStop,               // the host called RequestStop (close flow, test script): a clean stop
 };
 const char* X64StopReasonName(X64StopReason reason);
 
@@ -428,6 +429,12 @@ public:
     // From a shim: end the run after this import with ExitRequested.
     void RequestExit(uint64_t code) { exit_requested_ = true; exit_code_ = code; }
 
+    // From any host thread (close flow, test script): the run ends with HostStop at the next check,
+    // every 4096 interpreted steps and in a GetMessage wait. Translated code that never returns to
+    // the interpreter does not see it; the host's exit deadline covers that case. Cleared by Reset().
+    void RequestStop() { stop_requested_.store(true, std::memory_order_relaxed); }
+    bool StopRequested() const { return stop_requested_.load(std::memory_order_relaxed); }
+
     // Calls a guest x64 function from a shim with the Windows x64 ABI: RSP 16-byte aligned before
     // the CALL, 32 bytes of shadow space, args 0..3 in RCX/RDX/R8/R9 and the rest on the stack,
     // return address = a per-depth sentinel. Runs until that sentinel and returns RAX. RSP and RIP
@@ -594,6 +601,7 @@ private:
     X64RunResult run_stop_{};
     uint64_t quantum_end_ = ~0ull;                    // next QuantumYield, global steps
     std::function<void(X64Thread&)> thread_exit_hook_;
+    std::atomic<bool> stop_requested_{false}; // RequestStop (host thread)
     std::atomic<uint64_t> last_rip_{0};
     std::atomic<uint32_t> last_tid_{0};
     std::atomic<uint32_t> live_threads_{1};

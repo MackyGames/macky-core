@@ -3,6 +3,7 @@
 #include "macky/win32_window.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -71,10 +72,16 @@ public:
     void SetThreadsRunConcurrently(bool on);
     bool ThreadsRunConcurrently();
 
+    // Grows each time a thread that owns a visible window looks for its next message (Peek/GetMessage):
+    // the host reads it to tell a guest that still pumps messages from one that is hung or loading.
+    uint64_t MessagePumpCount() const { return msg_pump_count_.load(std::memory_order_relaxed); }
+    void NoteMessagePump() { msg_pump_count_.fetch_add(1, std::memory_order_relaxed); }
+
 private:
     friend struct X64WindowingAccess;
     std::mutex mu_;
     bool concurrent_ = false;
+    std::atomic<uint64_t> msg_pump_count_{0};
 };
 
 // Registers the imports above on `ex` (replacing earlier registrations of the same names) and

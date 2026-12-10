@@ -59,6 +59,7 @@ const char* X64StopReasonName(X64StopReason reason) {
         case X64StopReason::Syscall: return "Syscall";
         case X64StopReason::StepLimit: return "StepLimit";
         case X64StopReason::Deadlock: return "Deadlock";
+        case X64StopReason::HostStop: return "HostStop";
     }
     return "?";
 }
@@ -2339,6 +2340,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     steps_.store(0, std::memory_order_relaxed);
     exit_requested_ = false;
     exit_code_ = 0;
+    stop_requested_.store(false, std::memory_order_relaxed);
     step_end_ = 0;
     clock_bump_ = 0;
     last_refresh_step_ = 0;
@@ -3157,6 +3159,10 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
         if (steps - last_refresh_step_ >= 4096) {
             RefreshSharedData();
             PublishProgress(th, cpu.rip);
+            if (StopRequested()) {
+                result.reason = X64StopReason::HostStop;
+                break;
+            }
         }
         if (steps >= quantum_end_) QuantumYield(th); // a safe point: the CPU state is complete
         if (cpu.rip >= kTrampolineBase && cpu.rip < kTrampolineBase + kTrampolineRegionSize) {
