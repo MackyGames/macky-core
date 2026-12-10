@@ -1,120 +1,120 @@
-# cache-worker (caché compartida)
+# cache-worker (shared cache)
 
-Worker de Cloudflare **único y multi-juego** de MackyGames: recibe la **caché compartida** **opt-in** (los pipelines que tu Mac ya compiló y la cobertura del código que corre nativo), la guarda en R2 y sirve de vuelta la semilla firmada. Sirve a todos los juegos de la org: lo que cambia por juego es solo la lista permitida (`GAMES` en `wrangler.toml`) y los datos de su repo.
+MackyGames' **single, multi-game** Cloudflare Worker: it receives the **opt-in** **shared cache** (the pipelines your Mac already compiled and the coverage of the code that runs natively), stores it in R2 and serves the signed seed back. It serves every game in the org: the only things that change per game are the allow list (`GAMES` in `wrangler.toml`) and the data in its repo.
 
-**Estado: nada desplegado.** No existe el bucket ni el Worker en la cuenta. Todo lo de aquí corre local (miniflare) hasta que se autoricen los comandos de [Desplegar](#desplegar).
+**Status: nothing deployed.** Neither the bucket nor the Worker exists in the account. Everything here runs locally (miniflare) until the commands in [Deploy](#deploy) are authorized.
 
-## Qué se envía (y qué no)
+## What is sent (and what is not)
 
-Al **cerrar el juego con normalidad**, solo si la persona eligió "Compartir" una vez (diálogo nativo "¿Compartir tu caché de compilación?", sin botón por defecto y sin volver a preguntar tras un "No compartir"; reversible en *Ayuda > Compartir caché de compilación*), la app manda lo que aprendió desde el último envío:
+When **the game closes normally**, and only if the person chose "Share" once (native dialog "Share your build cache?", with no default button and never asking again after a "Don't share"; reversible in *Help > Share build cache*), the app sends what it learned since the last upload:
 
-| Se envía | Ejemplo |
+| Sent | Example |
 |---|---|
-| `game_id`, `exe_sha256`, versión de la app | `sims2-mac`, hash del `.exe` |
-| `install_id`: 32 hex aleatorios, creados en el Mac, sin relación con persona ni equipo | `cbf47a13…` |
-| Líneas de pipeline `P2` **nuevas**: hashes del bytecode D3D9 y estado fijo (blend, formatos) | `P2\tfc97a041…` |
-| Cobertura **nueva**: offsets de instrucciones ejecutadas y aristas `call/br/ret from to`, comprimidas | varint + gzip + base64 |
+| `game_id`, `exe_sha256`, app version | `sims2-mac`, hash of the `.exe` |
+| `install_id`: 32 random hex digits, created on the Mac, unrelated to any person or machine | `cbf47a13…` |
+| **New** `P2` pipeline lines: hashes of the D3D9 bytecode and fixed state (blend, formats) | `P2\tfc97a041…` |
+| **New** coverage: offsets of executed instructions and `call/br/ret from to` edges, compressed | varint + gzip + base64 |
 
-**No se envía:** archivos ni bytes del juego, rutas, nombre de usuario, logs, modelo del Mac, GPU, versión de macOS, IP (el Worker la usa un instante en memoria para el límite de ritmo y no la guarda), ni nada que identifique a la persona. Cada envío pesa como máximo 256 KB. Las líneas y la cobertura que ya se mandaron no se repiten (la app lleva la cuenta en `~/Library/Application Support/MackyGames/<Juego>/cache_compartida/`).
+**Not sent:** game files or bytes, paths, user name, logs, Mac model, GPU, macOS version, IP (the Worker uses it for an instant in memory for rate limiting and does not store it), or anything that identifies the person. Each upload weighs at most 256 KB. Lines and coverage already sent are not repeated (the app keeps count in `~/Library/Application Support/MackyGames/<Game>/cache_compartida/`).
 
-Se guarda en R2 con la clave `<game_id>/<exe_sha256>/<AAAA-MM-DD>/<install_id>-<hash>.json.gz` y se borra del bucket cuando la importación diaria lo fusiona al repo del juego (ver [Importar](#importar)). Tope total del bucket: 1 GB (configurable); al llegar responde 507 y la app lo reintenta en otro cierre.
+It is stored in R2 under the key `<game_id>/<exe_sha256>/<YYYY-MM-DD>/<install_id>-<hash>.json.gz` and deleted from the bucket when the daily import merges it into the game's repo (see [Import](#import)). Total bucket cap: 1 GB (configurable); once reached it answers 507 and the app retries on another close.
 
-**Cómo apagarlo:** *Ayuda > Compartir caché de compilación* (quitar la marca), o `consent=no` en `cache_compartida.cfg`. Sin red o sin URL del Worker (`cache_url=` en `launch.cfg`) no se pregunta ni se envía nada.
+**How to turn it off:** *Help > Share build cache* (uncheck it), or `consent=no` in `cache_compartida.cfg`. Without a network or without the Worker URL (`cache_url=` in `launch.cfg`) nothing is asked or sent.
 
-La **descarga de semillas firmadas** no depende del consentimiento: solo pide archivos públicos y no manda datos.
+**Downloading signed seeds** does not depend on consent: it only requests public files and sends no data.
 
 ## API
 
-| Ruta | Qué hace |
+| Route | What it does |
 |---|---|
 | `GET /v1/health` | `{"ok":true}` |
-| `POST /v1/upload` | JSON estricto (`v`, `game_id`, `exe_sha256`, `app_version`, `install_id`, `pso[]`, `cov{image_size,addrs,edges}`); campos desconocidos → 400 |
-| `GET /v1/seed/<game_id>/<exe_sha256>/<archivo>` | sirve `seeds/…` de R2: `version.json`, `version.json.sig`, `pso_manifest.tsv`, `exec.bin.gz`, `edges.txt.gz` |
+| `POST /v1/upload` | Strict JSON (`v`, `game_id`, `exe_sha256`, `app_version`, `install_id`, `pso[]`, `cov{image_size,addrs,edges}`); unknown fields → 400 |
+| `GET /v1/seed/<game_id>/<exe_sha256>/<file>` | serves `seeds/…` from R2: `version.json`, `version.json.sig`, `pso_manifest.tsv`, `exec.bin.gz`, `edges.txt.gz` |
 
-Respuestas de `/v1/upload`: 200 `ok` o `duplicate`; 400 inválido; 403 juego o exe fuera de la lista; 413 grande; 429 límite; 507 bucket lleno.
+`/v1/upload` responses: 200 `ok` or `duplicate`; 400 invalid; 403 game or exe not on the list; 413 too large; 429 rate limit; 507 bucket full.
 
-### Límites y validación
+### Limits and validation
 
-- Tamaño: 256 KB por envío (`MAX_UPLOAD_BYTES`); ≤ 800 líneas P2 (≤ 600 bytes cada una), ≤ 100 000 direcciones y ≤ 20 000 aristas; descompresión limitada a 1 MB por flujo (anti bomba gzip).
-- Cada línea `P2`: misma validación que `macky::ParsePipelineKey` (versión, 20 campos, rangos, FNV-1a de 32 bits). Las direcciones deben ser crecientes y caer dentro de `image_size`; cada arista debe cumplir `^(br|call|icall|ijmp|ret) hex hex$`.
-- `game_id` → lista de `exe_sha256` válidos en `GAMES`. `scripts/sincronizar_juegos.py` la regenera desde el `data/exe_sha256.txt` de cada repo de juego (game_id = nombre de la carpeta del repo).
-- Ritmo: **Rate Limiting binding** (`RL_IP` 30/min, `RL_INSTALL` 6/min). Se eligió porque está disponible en todos los planes y no requiere crear nada (KV gratis solo tiene 1000 escrituras al día y es eventual). Cuenta por ubicación, así que frena ráfagas pero no es exacto; el tope exacto es `DAILY_UPLOADS_PER_INSTALL` (20 al día por `install_id`, contado con `list` de R2). La IP solo se pasa al binding.
-- Dedupe: misma instalación y mismo contenido el mismo día → misma clave → `duplicate`.
-- Almacenamiento: `MAX_TOTAL_BYTES` (1 GB). El total se lleva en `_control/total.json` y se **recuenta con `list` cada 10 min**, así lo que el importador borra libera el tope solo.
+- Size: 256 KB per upload (`MAX_UPLOAD_BYTES`); ≤ 800 P2 lines (≤ 600 bytes each), ≤ 100,000 addresses and ≤ 20,000 edges; decompression limited to 1 MB per stream (gzip bomb protection).
+- Each `P2` line: same validation as `macky::ParsePipelineKey` (version, 20 fields, ranges, 32-bit FNV-1a). Addresses must be increasing and fall within `image_size`; each edge must match `^(br|call|icall|ijmp|ret) hex hex$`.
+- `game_id` → list of valid `exe_sha256` values in `GAMES`. `scripts/sincronizar_juegos.py` regenerates it from each game repo's `data/exe_sha256.txt` (game_id = name of the repo folder).
+- Rate: **Rate Limiting binding** (`RL_IP` 30/min, `RL_INSTALL` 6/min). It was chosen because it is available on every plan and requires creating nothing (free KV only has 1000 writes a day and is eventually consistent). It counts per location, so it stops bursts but is not exact; the exact cap is `DAILY_UPLOADS_PER_INSTALL` (20 a day per `install_id`, counted with R2's `list`). The IP is only passed to the binding.
+- Dedupe: same install and same content on the same day → same key → `duplicate`.
+- Storage: `MAX_TOTAL_BYTES` (1 GB). The total is kept in `_control/total.json` and **recounted with `list` every 10 min**, so whatever the importer deletes frees the cap on its own.
 
-### Lifecycle de R2 (opcional, red de seguridad)
+### R2 lifecycle (optional, safety net)
 
-El importador ya borra lo fusionado (`--borrar-pendientes`). Como respaldo, que lo no importado caduque a los 30 días (solo los prefijos de juegos; `seeds/` y `_control/` no caducan):
+The importer already deletes what has been merged (`--borrar-pendientes`). As a backup, have what was not imported expire after 30 days (only the game prefixes; `seeds/` and `_control/` do not expire):
 
 ```bash
 npx wrangler r2 bucket lifecycle add macky-cache caducar-sims2-mac sims2-mac/ --expire-days 30
 ```
-(una regla por juego).
+(one rule per game).
 
-## Desarrollo local (no toca la cuenta)
+## Local development (does not touch the account)
 
 ```bash
 cd macky-core/infra/cache-worker
 npm ci
-npm test            # vitest + @cloudflare/vitest-plugin: workerd/miniflare local, R2 y rate limit simulados
+npm test            # vitest + @cloudflare/vitest-plugin: local workerd/miniflare, simulated R2 and rate limit
 npm run typecheck
-npx wrangler dev --local   # Worker local con R2 simulado en .wrangler/
+npx wrangler dev --local   # local Worker with simulated R2 in .wrangler/
 ```
 
-Versiones fijadas en `package.json` (`package-lock.json` incluido). No hay secretos en el repo.
+Versions pinned in `package.json` (`package-lock.json` included). There are no secrets in the repo.
 
-## Desplegar
+## Deploy
 
-Nada de esto se ha corrido. Cada comando necesita permiso explícito del dueño de la cuenta (ya hecho `npx wrangler login`):
+None of this has been run. Each command needs explicit permission from the account owner (with `npx wrangler login` already done):
 
 ```bash
 cd macky-core/infra/cache-worker
-# 0. Lista permitida desde los repos de los juegos (solo edita wrangler.toml, local)
-python3 -I scripts/sincronizar_juegos.py ../../../sims2-mac     # + un argumento por juego
-# 1. Crea el bucket de R2 (único, multi-juego)
+# 0. Allow list from the game repos (only edits wrangler.toml, locally)
+python3 -I scripts/sincronizar_juegos.py ../../../sims2-mac     # + one argument per game
+# 1. Create the R2 bucket (single, multi-game)
 npx wrangler r2 bucket create macky-cache
-# 2. Sube el Worker: crea macky-cache en workers.dev, enlaza el bucket y los dos Rate Limiting bindings
+# 2. Upload the Worker: creates macky-cache on workers.dev, binds the bucket and the two Rate Limiting bindings
 npx wrangler deploy
-# 3. Comprobar (solo lectura)
+# 3. Check (read only)
 curl https://macky-cache.<tu-subdominio>.workers.dev/v1/health
 ```
 
-No hay KV ni secretos. Después, en `launch.cfg` de cada Mac de prueba: `cache_url=https://macky-cache.<tu-subdominio>.workers.dev` (o poner la URL como constante por defecto del juego).
+There is no KV and there are no secrets. Afterwards, in the `launch.cfg` of each test Mac: `cache_url=https://macky-cache.<tu-subdominio>.workers.dev` (or set the URL as the game's default constant).
 
-Token de R2 para el importador (panel de Cloudflare > R2 > *Manage API tokens* > Object Read & Write, limitado al bucket `macky-cache`):
+R2 token for the importer (Cloudflare dashboard > R2 > *Manage API tokens* > Object Read & Write, limited to the `macky-cache` bucket):
 
 ```bash
 security add-generic-password -s macky-r2-account-id -a "$USER" -w '<account id>'
 security add-generic-password -s macky-r2-access-key-id -a "$USER" -w '<access key id>'
 security add-generic-password -s macky-r2-secret-access-key -a "$USER" -w '<secret>'
 ```
-(o las variables `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`; en GitHub, *secrets* con esos nombres).
+(or the variables `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`; on GitHub, *secrets* with those names).
 
-## Importar
+## Import
 
 ```bash
-# Vista previa (no escribe nada); con R2_* en el entorno o en el llavero
+# Preview (writes nothing); with R2_* in the environment or in the keychain
 macky-core/tools/importar_datos_amigos --desde-r2 --juego sims2-mac
-# Aplicar al repo del juego (data/pso_manifest.tsv y data/coverage/<sha256>/)
+# Apply to the game's repo (data/pso_manifest.tsv and data/coverage/<sha256>/)
 macky-core/tools/importar_datos_amigos --desde-r2 --juego sims2-mac --apply
-# Borrar del bucket lo ya fusionado (libera el tope)
+# Delete from the bucket what has already been merged (frees the cap)
 macky-core/tools/importar_datos_amigos --desde-r2 --juego sims2-mac --borrar-pendientes
 ```
 
-Origen del bucket: la **API S3 de R2** (variables arriba; stdlib de Python, firma SigV4, nada que instalar) o **wrangler** (`--claves archivo`, una clave por línea, porque `wrangler r2 object` solo tiene `get/put/delete`, no `list`); `--r2-dir carpeta` usa una copia local. Lo ya importado o rechazado se anota en `~/Library/Application Support/MackyGames/importar_datos_amigos/r2_importados.txt` (fuera del repo) y no se vuelve a bajar. La validación es la de los zips (`macky_pso_seed`, exe permitido, cobertura del mismo tamaño).
+Bucket source: **R2's S3 API** (variables above; Python stdlib, SigV4 signing, nothing to install) or **wrangler** (`--claves archivo`, one key per line, because `wrangler r2 object` only has `get/put/delete`, not `list`); `--r2-dir carpeta` uses a local copy. What has already been imported or rejected is noted in `~/Library/Application Support/MackyGames/importar_datos_amigos/r2_importados.txt` (outside the repo) and is not downloaded again. The validation is the same as for the zips (`macky_pso_seed`, allowed exe, coverage of the same size).
 
-### Tarea diaria y semilla firmada
+### Daily task and signed seed
 
 `tools/importar_cache_diaria.sh --juego <repo>` imports on a `chore/cache-import-<date>` branch in fresh worktrees, builds and runs `ctest`. **Only if it passes** it commits, pushes that branch and opens a PR (or, for a repo without a remote, leaves the branch for a local merge). It never touches `main`: the PR is merged when Esteban asks for it (org `AGENTS.md`, *Branches, commits and PRs*). After the merge, clear the bucket with `--borrar-pendientes` and publish the signed seed with `publicar` (commands below). If anything fails it keeps the branch and a log in `~/Library/Logs/MackyGames/`, touching neither `main` nor the bucket.
 
-launchd (no instalado):
+launchd (not installed):
 
 ```bash
 sed "s#__MACKYGAMES__#$HOME/GitHub/MackyGames#g; s#__HOME__#$HOME#g" \
   macky-core/infra/cache-worker/launchd/com.mackygames.cache-import.plist \
   > ~/Library/LaunchAgents/com.mackygames.cache-import.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mackygames.cache-import.plist   # cargar
-launchctl bootout gui/$(id -u)/com.mackygames.cache-import                                   # descargar
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mackygames.cache-import.plist   # load
+launchctl bootout gui/$(id -u)/com.mackygames.cache-import                                   # unload
 ```
 
 ### Global daily import in GitHub Actions (`.github/workflows/cache-import.yml`)
@@ -130,27 +130,27 @@ Secrets live only in macky-core: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET
 
 `data/exe_sha256.txt` takes one exe per line: `<sha256> [<edition> [<exe name>]]  # comment` (for example `94ca…cb0 rld-s2mg Sims2EP9.exe`). Edition and exe name are optional, without spaces; the old one-column lines still parse. `GAMES` only carries the hashes; `scripts/sincronizar_juegos.py --list <repo>` shows the three columns.
 
-## Semillas firmadas
+## Signed seeds
 
-Formato por juego y exe (iguales en toda fuente): `version.json` (`format`, `game_id`, `exe_sha256`, `version` monótona, `date`, `files{nombre: sha256}`), `version.json.sig` (Ed25519 sobre los bytes exactos de `version.json`), `pso_manifest.tsv`, `exec.bin.gz`, `edges.txt.gz`. La app (módulo `macky/seed_update.hpp`) los baja al abrir, en segundo plano y con timeout corto, y los aplica solo si la firma verifica, el juego y el exe coinciden, la versión es mayor que la local (menor se rechaza como rollback) y cada sha256 cuadra; une idempotentemente las líneas P2 a `pso_user.tsv` y la cobertura al mapa local, y deja `recompilar.flag` si hubo cobertura nueva (gancho `on_seed`: el `.dylib` se recompila a un archivo nuevo y se activa en el siguiente arranque, nunca en caliente). Sin red o con error sigue con lo que tiene.
+Format per game and exe (the same from every source): `version.json` (`format`, `game_id`, `exe_sha256`, monotonic `version`, `date`, `files{name: sha256}`), `version.json.sig` (Ed25519 over the exact bytes of `version.json`), `pso_manifest.tsv`, `exec.bin.gz`, `edges.txt.gz`. The app (module `macky/seed_update.hpp`) downloads them at startup, in the background and with a short timeout, and applies them only if the signature verifies, the game and the exe match, the version is higher than the local one (a lower one is rejected as a rollback) and every sha256 matches; it idempotently merges the P2 lines into `pso_user.tsv` and the coverage into the local map, and leaves `recompilar.flag` if there was new coverage (`on_seed` hook: the `.dylib` is recompiled to a new file and activated on the next launch, never hot). Without a network or on error it carries on with what it has.
 
-Fuentes (una URL base por juego; cambiar de fuente = cambiar la URL, mismo formato y firma):
+Sources (one base URL per game; changing source = changing the URL, same format and signature):
 
-- Hoy: `<worker>/v1/seed/<game_id>/<exe_sha256>/<archivo>` (R2, prefijo `seeds/`).
+- Today: `<worker>/v1/seed/<game_id>/<exe_sha256>/<file>` (R2, prefix `seeds/`).
 - When the repos are public: `https://github.com/MackyGames/<repo>/releases/download/seed-<sha12>/<archivo>` (one release per exe with a fixed tag, never *latest*; no API rate limit). The `cache-import` workflow already publishes there.
 
-Clave de firma (**no se ha generado la real**):
+Signing key (**the real one has not been generated**):
 
 ```bash
-# Genera la clave privada fuera de cualquier repo (0600, no sobrescribe) y muestra la pública
-cmake --build build --target macky_semilla       # los juegos no la compilan por defecto
-build/macky_core/macky_semilla keygen          # por defecto ~/Library/Application Support/MackyGames/keys/semilla.key
-# Pega la pública (64 hex) en kSeedPublicKeyHex de src/main.cpp del juego (o en su Options)
+# Generates the private key outside any repo (0600, does not overwrite) and shows the public one
+cmake --build build --target macky_semilla       # the games do not build it by default
+build/macky_core/macky_semilla keygen          # by default ~/Library/Application Support/MackyGames/keys/semilla.key
+# Paste the public key (64 hex) into kSeedPublicKeyHex in the game's src/main.cpp (or into its Options)
 build/macky_core/macky_semilla clave-publica
-# Primera publicación (R2): arma y firma desde <repo>/data/ y sube a seeds/
+# First publication (R2): builds and signs from <repo>/data/ and uploads to seeds/
 tools/importar_cache_diaria.sh --juego sims2-mac publicar
-#   equivale a, por cada exe de data/exe_sha256.txt:
+#   equivalent to, for each exe in data/exe_sha256.txt:
 build/macky_core/macky_semilla publicar --juego sims2-mac --sha256 <exe_sha256> --out /tmp/semilla
 for f in /tmp/semilla/*; do npx wrangler r2 object put macky-cache/seeds/sims2-mac/<exe_sha256>/$(basename $f) --file $f --remote; done
 ```
-Haz copia de seguridad de la clave privada: si se pierde hay que sacar una app nueva con otra pública.
+Back up the private key: if it is lost, a new app has to ship with a different public key.
