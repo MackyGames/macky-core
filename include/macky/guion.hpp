@@ -1,7 +1,7 @@
 #pragma once
 
 // In-game test scripts ("guiones"): a text file the game itself reads and runs step by step, unattended, so an
-// agent can test a route of the game in ONE call (tools/macky correr --hasta "MACKY_GUION fin"). Generic: the
+// agent can test a route of the game in ONE call (tools/macky run --until "MACKY_GUION fin"). Generic: the
 // parser, the step machine, timing, the log lines and the PNG capture live here; a game only supplies hooks
 // (how a click / key reaches its input loop, its clocks, its own states and extra commands). Guide and the
 // "template for another game" checklist: docs/guion.md.
@@ -28,7 +28,7 @@
 //   <game command> args...         Hooks::commands
 // [N s] limits are wall-clock seconds; a step that hits its limit fails.
 //
-// Log lines (stderr), what tools/macky correr watches:
+// Log lines (stderr), what tools/macky run watches:
 //   MACKY_GUION inicio <n> pasos (<file>)
 //   MACKY_GUION paso <i> va <command ...>          when a step starts (to see where a run hangs)
 //   MACKY_GUION paso <i> ok <detail>

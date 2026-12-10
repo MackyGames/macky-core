@@ -75,7 +75,7 @@ uint64_t LocalVersion(const std::string& state_dir);
 bool RecompileFlagSet(const std::string& state_dir);
 void ClearRecompileFlag(const std::string& state_dir);
 
-// Publishing side (tools/semilla.cpp): builds the five files from the game's data/ content and signs
+// Publishing side (tools/seed.cpp): builds the five files from the game's data/ content and signs
 // version.json with `seed_hex` (64 hex chars, the private seed). Empty map + error on bad input.
 std::map<std::string, std::string> BuildPackage(const std::string& game_id, const std::string& exe_sha256, uint64_t version,
                                                 const std::string& date, const std::string& pso_text, const std::string& exec_bin,

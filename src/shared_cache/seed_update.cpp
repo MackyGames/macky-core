@@ -95,7 +95,7 @@ bool ParseManifest(const std::string& json, Manifest* m, std::string* error) {
     r.ws();
     if (r.i != json.size()) return fail("garbage after version.json");
     if (m->format != kFormat) return fail("unsupported seed format");
-    if (!files_seen || m->game_id.empty() || m->version == 0 || !std::regex_match(m->exe_sha256, kShaRe)) return fail("version.json incompleto");
+    if (!files_seen || m->game_id.empty() || m->version == 0 || !std::regex_match(m->exe_sha256, kShaRe)) return fail("incomplete version.json");
     return true;
 }
 
@@ -123,7 +123,7 @@ static bool Precheck(const Config& cfg, const std::string& vjson, const std::str
     if (m->exe_sha256 != cfg.exe_sha256) { *res = Reject("the seed is for another executable"); return false; }
     const uint64_t local = LocalVersion(cfg.state_dir);
     res->version = m->version;
-    if (m->version < local) { *res = Reject("version no monotonica (rollback)"); res->version = m->version; return false; }
+    if (m->version < local) { *res = Reject("version is not monotonic (rollback)"); res->version = m->version; return false; }
     if (m->version == local) { res->status = Status::UpToDate; res->message = "up to date"; return false; }
     for (const auto& [name, sha] : m->files) {
         if (!kAllowedFiles.count(name)) { *res = Reject("unexpected file in version.json: " + name.substr(0, 40)); return false; }
@@ -146,7 +146,7 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
     for (const auto& [name, sha] : m.files) {
         const auto f = files.find(name);
         if (f == files.end()) return Reject("missing " + name);
-        if (Sha256Hex(f->second) != sha) return Reject("sha256 de " + name + " no coincide");
+        if (Sha256Hex(f->second) != sha) return Reject("sha256 mismatch for " + name);
     }
 
     // Validate content before touching anything.
@@ -256,7 +256,7 @@ Result Update(const Config& cfg, const HttpGet& get) {
     Manifest m;
     if (!Precheck(cfg, files[kVersionFile], files[kSigFile], &m, &res)) return res;
     for (const auto& [name, sha] : m.files) {
-        if (!get(cfg.base_url + name, &files[name])) { res = Result{}; res.status = Status::NetworkError; res.message = "no se pudo bajar " + name; return res; }
+        if (!get(cfg.base_url + name, &files[name])) { res = Result{}; res.status = Status::NetworkError; res.message = "could not download " + name; return res; }
     }
     return ApplyPackage(cfg, files);
 }
@@ -278,12 +278,12 @@ std::map<std::string, std::string> BuildPackage(const std::string& game_id, cons
     }
     if (!exec_bin.empty()) {
         std::string gz;
-        if (!Gzip(exec_bin, &gz)) return fail("no se pudo comprimir exec.bin");
+        if (!Gzip(exec_bin, &gz)) return fail("could not compress exec.bin");
         files[kExecFile] = gz;
         std::string ok_edges;
         std::istringstream is(edges_text);
         for (std::string l; std::getline(is, l);) if (IsEdgeLine(l)) ok_edges += l + "\n";
-        if (!Gzip(ok_edges, &gz)) return fail("no se pudo comprimir edges.txt");
+        if (!Gzip(ok_edges, &gz)) return fail("could not compress edges.txt");
         files[kEdgesFile] = gz;
     }
     if (files.empty()) return fail("nothing to publish");
