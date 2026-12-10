@@ -324,12 +324,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (coverage_dir.empty()) static_mode = true;
-    if (coverage_dir.empty() && !extra_sections.empty()) {
-        std::cerr << "[macky_recomp] --lift-section needs --coverage: its roots are the functions the game entered there "
-                     "(SecuROM keeps the pointers to them inside .securom, among its own code and VM: a static pass over it "
-                     "found 197 of the 1749 in Sims2EP9 and decoded junk)\n";
-        return 1;
-    }
     if (work_dir.empty()) work_dir = out + ".work";
     if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
@@ -384,17 +378,34 @@ int main(int argc, char** argv) {
         if (f >= text_begin && f < text_end && coverage.IsExecuted(f)) roots.push_back(f);
     }
     const size_t covered_in_text = roots.size();
+
+    // Extra sections (--lift-section): lifted, and verified on every entry.
+    std::vector<std::pair<uint32_t, uint32_t>> extra_ranges;
+    for (const std::string& name : extra_sections) {
+        const macky::PeSection* sec = pe.FindSectionByName(name);
+        if (!sec || sec->raw_size == 0 || !(sec->characteristics & 0x20000020u)) {
+            std::cerr << "[macky_recomp] --lift-section " << name << ": no executable section with file data\n";
+            return 1;
+        }
+        const uint32_t b = pe.ImageBase() + sec->virtual_address;
+        extra_ranges.push_back({b, b + std::min(sec->raw_size, sec->virtual_size ? sec->virtual_size : sec->raw_size)});
+    }
+    std::set<uint32_t> static_extra; // functions the static discovery found in them
     if (static_mode) {
         const auto t_disc = std::chrono::steady_clock::now();
         macky::StaticDiscoveryOptions dopt;
         dopt.code_ranges = {{text_begin, text_end}};
         dopt.coverage = have_coverage ? &coverage : nullptr;
+        dopt.extra_ranges = extra_ranges; // entered only from known code: calls, jumps, `jmp [slot]`
         const macky::StaticDiscoveryResult disc = macky::DiscoverFunctions(pe, dopt);
         if (!disc.success) {
             std::cerr << "[macky_recomp] static discovery: " << disc.error << "\n";
             return 1;
         }
         roots = disc.Roots();
+        for (uint32_t f : roots) {
+            if (f < text_begin || f >= text_end) static_extra.insert(f);
+        }
         std::cout << "  static discovery in " << Seconds(t_disc) << " s: " << disc.functions.size() << " functions (";
         for (size_t i = 0; i < disc.by_source.size(); ++i) {
             std::cout << (i ? ", " : "") << macky::FunctionSourceName(static_cast<macky::FunctionSource>(i)) << " " << disc.by_source[i];
@@ -413,18 +424,12 @@ int main(int argc, char** argv) {
     }
     if (max_funcs > 0 && roots.size() > max_funcs) roots.resize(max_funcs);
 
-    // Extra sections (verified on every entry): functions entered by call, icall or ijmp.
-    std::vector<std::pair<uint32_t, uint32_t>> extra_ranges;
+    // Roots in the extra sections: functions entered by call, icall or ijmp (coverage), and in static
+    // mode those the discovery reached from .text (already in roots).
     size_t extra_roots = 0;
-    for (const std::string& name : extra_sections) {
-        const macky::PeSection* sec = pe.FindSectionByName(name);
-        if (!sec || sec->raw_size == 0 || !(sec->characteristics & 0x20000020u)) {
-            std::cerr << "[macky_recomp] --lift-section " << name << ": no executable section with file data\n";
-            return 1;
-        }
-        const uint32_t b = pe.ImageBase() + sec->virtual_address;
-        const uint32_t e = b + std::min(sec->raw_size, sec->virtual_size ? sec->virtual_size : sec->raw_size);
-        extra_ranges.push_back({b, e});
+    for (size_t si = 0; si < extra_sections.size(); ++si) {
+        const std::string& name = extra_sections[si];
+        const uint32_t b = extra_ranges[si].first, e = extra_ranges[si].second;
         // Only entries with a return address on top of the stack: CALL targets, and indirect-jump
         // targets reached from outside the section (.text thunks `jmp [ptr]`). Jumps inside it
         // chain SecuROM's VM handlers, which are not functions.
@@ -437,8 +442,29 @@ int main(int argc, char** argv) {
             }
         }
         roots.insert(roots.end(), entered.begin(), entered.end());
-        extra_roots += entered.size();
-        std::cout << "  --lift-section " << name << " " << Hex(b) << ".." << Hex(e) << ": " << entered.size() << " roots\n";
+        size_t found_static = 0, both = 0;
+        std::set<uint32_t> all(entered.begin(), entered.end());
+        for (uint32_t f : static_extra) {
+            if (f < b || f >= e) continue;
+            ++found_static;
+            both += entered.count(f);
+            all.insert(f);
+        }
+        extra_roots += all.size();
+        std::cout << "  --lift-section " << name << " " << Hex(b) << ".." << Hex(e) << ": " << all.size() << " roots";
+        if (static_mode) {
+            std::cout << " (static " << found_static;
+            if (have_coverage) {
+                std::cout << ", coverage " << entered.size() << ", static found " << both << " of the coverage's";
+                size_t shown = 0;
+                for (uint32_t f : entered) {
+                    if (static_extra.count(f) || shown == 8) continue;
+                    std::cout << (shown++ ? " " : "; missed e.g. ") << Hex(f);
+                }
+            }
+            std::cout << ")";
+        }
+        std::cout << "\n";
     }
     if (roots.empty()) {
         std::cerr << "[macky_recomp] no covered function starts in .text (" << Hex(text_begin) << ".." << Hex(text_end) << ")\n";

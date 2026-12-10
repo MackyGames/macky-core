@@ -89,7 +89,7 @@ def cerrar(proc, gracia=5):
             return
         try:
             os.killpg(proc.pid, sen)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # ya salió (macOS da EPERM con el líder zombi)
             return
         try:
             proc.wait(espera)
