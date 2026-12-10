@@ -463,7 +463,22 @@ public:
     void SetData(uint32_t format, std::vector<uint8_t> bytes);
     bool GetData(uint32_t format, std::vector<uint8_t>* out);
     bool HasFormat(uint32_t format);
+    // Copies made outside the guest (another Mac app). Windows sends WM_DRAWCLIPBOARD to the viewer
+    // chain for any program's copy, and games such as Sims 2 paste from the copy they cached on that
+    // message, so the executor's message pump asks for these and notifies the chain:
+    // - HostPollDue: true at most once per poll interval (real time, `now_ms`), so the pump reads
+    //   the host counter a few times a second, not on every PeekMessage.
+    // - TakeHostChange: true once per host counter value the guest has not seen. The guest's own
+    //   writes (SetText) and NoteHostChange (e.g. a new viewer, which gets WM_DRAWCLIPBOARD anyway)
+    //   count as seen. The first call only takes the baseline. Custom text hooks without a counter
+    //   never report a change.
+    static constexpr uint32_t kHostPollMs = 250;
+    bool HostPollDue(uint64_t now_ms);
+    bool TakeHostChange(const HostWindowHooks& hooks);
+    void NoteHostChange(const HostWindowHooks& hooks);
+    void SetHostPollIntervalMs(uint32_t ms); // tests
 private:
+    void MarkHostSeen(int64_t count);
     std::mutex mu_;
     uint32_t open_tid_ = 0;
     uint64_t open_hwnd_ = 0;
@@ -471,6 +486,11 @@ private:
     bool changed_ = false;
     std::map<uint32_t, std::vector<uint8_t>> data_;
     std::vector<uint64_t> viewers_;
+    bool host_known_ = false;   // host_seen_ holds a baseline
+    int64_t host_seen_ = 0;     // host counter the guest has heard of
+    bool host_polled_ = false;
+    uint64_t host_polled_ms_ = 0;
+    uint32_t host_poll_ms_ = kHostPollMs;
 };
 
 // NSPasteboard (win32_clipboard.mm). False when there is no text.
