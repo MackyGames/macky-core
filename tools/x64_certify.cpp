@@ -378,6 +378,13 @@ std::vector<Form> Forms() {
             add(std::string("shufps xmm14,xmm0,") + h, enc(0, {0x0F, 0xC6}, 14, 0, false, im), K::Keep, 128, 0, 14, false);
             add(std::string("shufpd xmm1,[m],") + h, enc(0x66, {0x0F, 0xC6}, 1, MEM, false, im & 3), K::Keep, 128, MEM, 1, false);
         }
+        for (int im : {0x00, 0x01, 0x05, 0x0F, 0x3C, 0x80, 0xAA, 0xF0, 0xFF}) {
+            char h[8]; std::snprintf(h, sizeof h, "%#x", im);
+            add(std::string("pblendw xmm9,xmm1,") + h, enc(0x66, {0x0F, 0x3A, 0x0E}, 9, 1, false, im), K::Keep, 128, 1, 9, false);
+            add(std::string("pblendw xmm0,[m],") + h, enc(0x66, {0x0F, 0x3A, 0x0E}, 0, MEM, false, im), K::Keep, 128, MEM, 0, false);
+            add(std::string("blendps xmm14,xmm0,") + h, enc(0x66, {0x0F, 0x3A, 0x0C}, 14, 0, false, im & 15), K::Keep, 128, 0, 14, false);
+            add(std::string("blendpd xmm1,[m],") + h, enc(0x66, {0x0F, 0x3A, 0x0D}, 1, MEM, false, im & 3), K::Keep, 128, MEM, 1, false);
+        }
         for (int im : {1, 3, 4, 8, 15, 16, 17, 24, 31, 32, 40}) {
             char h[8]; std::snprintf(h, sizeof h, "%d", im);
             add(std::string("palignr xmm9,xmm1,") + h, enc(0x66, {0x0F, 0x3A, 0x0F}, 9, 1, false, im), K::Keep, 128, 1, 9, false);
