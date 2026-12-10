@@ -336,6 +336,7 @@ inline void PublishFrame(uint64_t draws_in_frame = kDrawsUnknown) {
 //   cpu.exceptions              guest exceptions delivered + raised     x64_d3d12_bridge OnPresent
 //   present.fullscreen          1 = window in native macOS full screen  MetalBackend::PresentRenderTargetToLayer
 //   present.bars                1 = image kept its proportions, bars    MetalBackend::PresentRenderTargetToLayer
+//   present.direct              1 Direct, 0 Composited, -1 unknown      MetalBackend::PresentRenderTargetToLayer
 // The x86 D3D9 bridge (X86D3D9 Present) publishes the same gpu.mem.* and pipeline.cache.* /
 // pipeline.compile.inflight names (values: see there) plus pipeline.msl.refusals (MSL translations
 // skipped because an earlier run remembered a refusal).

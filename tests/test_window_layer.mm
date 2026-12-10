@@ -4,6 +4,7 @@
 // mouse mapping are checked too. Needs a window server for the window part; with none (SSH,
 // CI) that part says so and the test still passes.
 
+#include "../src/render_core/drawable_source.hpp"
 #include "macky/direct_present.hpp"
 #include "macky/present_fit.hpp"
 #include "macky/window_layer.hpp"
@@ -17,7 +18,10 @@
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <string>
+#include <unistd.h>
 
 static void TestMapping() {
     using macky::present::MapWindowPointToGame;
@@ -105,6 +109,77 @@ static void TestAspectFit() {
     }
 }
 
+// A back buffer with the full-screen area's shape up to rounding (window_size.hpp) fills the screen:
+// no bars, and the mouse lands exactly where the stretch puts it. A real shape change keeps its bars.
+static void TestSameShapeFills() {
+    using macky::present::AspectFitRect;
+    using macky::present::MapWindowPointToGame;
+    using macky::present::PixelRect;
+    using macky::present::PointRect;
+    using macky::present::SameShape;
+    using macky::present::ShownRect;
+    // MacBook Pro 14" below the notch: 1800x1131 pt, 3600x2262 px; the window/back buffer 1604x1008.
+    assert(SameShape(1604, 1008, 3600, 2262) && SameShape(1604, 1008, 1800, 1131));
+    const PixelRect px = AspectFitRect(1604, 1008, 3600, 2262);
+    assert(px.x == 0 && px.y == 0 && px.w == 3600 && px.h == 2262);
+    // Same with a drawable two pixels shorter (the HUD showed 3600x2260 once).
+    const PixelRect px2 = AspectFitRect(1604, 1008, 3600, 2260);
+    assert(px2.x == 0 && px2.y == 0 && px2.w == 3600 && px2.h == 2260);
+    const PointRect pt = ShownRect(1800.0f, 1131.0f, 1604, 1008, true);
+    assert(pt.x == 0.0f && pt.y == 0.0f && pt.w == 1800.0f && pt.h == 1131.0f);
+    uint32_t gx = 0, gy = 0, sx = 0, sy = 0;
+    for (float x : {0.0f, 0.4f, 1.0f, 450.25f, 900.0f, 1799.0f, 1799.9f}) {
+        for (float y : {0.0f, 0.6f, 565.5f, 1130.0f, 1130.99f}) {
+            assert(MapWindowPointToGame(x, y, 1800.0f, 1131.0f, 1604, 1008, 1604, 1008, true, gx, gy));
+            MapWindowPointToGame(x, y, 1800.0f, 1131.0f, 1604, 1008, 1604, 1008, sx, sy);
+            assert(gx == sx && gy == sy);
+        }
+    }
+    MapWindowPointToGame(1799.9f, 1130.99f, 1800.0f, 1131.0f, 1604, 1008, 1604, 1008, true, gx, gy);
+    assert(gx == 1603 && gy == 1007);
+    MapWindowPointToGame(900.0f, 565.5f, 1800.0f, 1131.0f, 1604, 1008, 1604, 1008, true, gx, gy);
+    assert(gx == 802 && gy == 504);
+    // A 16:10 mode on that screen (0.53 % off): still bars, pixels and points agree.
+    assert(!SameShape(1600, 1000, 3600, 2262));
+    const PixelRect lb = AspectFitRect(1600, 1000, 3600, 2262);
+    assert(lb.x == 0 && lb.w == 3600 && lb.h == 2250 && lb.y == 6);
+    const PointRect lp = ShownRect(1800.0f, 1131.0f, 1600, 1000, true);
+    assert(std::fabs(lp.y * 2.0f - float(lb.y)) < 1.0f && std::fabs(lp.h * 2.0f - float(lb.h)) < 1.0f);
+    assert(!MapWindowPointToGame(900.0f, 1.0f, 1800.0f, 1131.0f, 1600, 1000, 1600, 1000, true, gx, gy));
+}
+
+// Starting in full screen: environment > launch.cfg > remembered > window; the remembered file.
+static void TestStartChoice() {
+    using macky::ParseOnOff;
+    using macky::ResolveStartFullscreen;
+    assert(ParseOnOff("1") == 1 && ParseOnOff(" true ") == 1 && ParseOnOff("Si") == 1 && ParseOnOff("s\xc3\xad") == 1);
+    assert(ParseOnOff("0") == 0 && ParseOnOff("OFF") == 0 && ParseOnOff("no") == 0);
+    assert(ParseOnOff("") == -1 && ParseOnOff("2") == -1 && ParseOnOff("quizas") == -1);
+    assert(!ResolveStartFullscreen(nullptr, -1, -1));         // nothing said: a window
+    assert(ResolveStartFullscreen(nullptr, -1, 1));           // remembered
+    assert(!ResolveStartFullscreen(nullptr, 0, 1));           // launch.cfg wins over the memory
+    assert(ResolveStartFullscreen(nullptr, 1, 0));
+    assert(!ResolveStartFullscreen("0", 1, 1));               // environment wins over everything
+    assert(ResolveStartFullscreen("1", 0, 0));
+    assert(ResolveStartFullscreen("", 1, 0));                 // empty variable: unset
+    assert(!ResolveStartFullscreen("x", -1, 0));
+    char tmpl[] = "/tmp/macky_fullscreen_XXXXXX";
+    const char* dir = mkdtemp(tmpl);
+    assert(dir);
+    const std::string d = dir;
+    assert(macky::ReadRememberedFullscreen(d) == -1);
+    assert(macky::ReadRememberedFullscreen("") == -1);
+    {
+        std::ofstream out(d + "/pantalla_completa.cfg");
+        out << "# comentario\n pantalla_completa = 1\n";
+    }
+    assert(macky::ReadRememberedFullscreen(d) == 1);
+    macky::RememberFullscreen(nullptr, d); // no window: nothing written
+    assert(macky::ReadRememberedFullscreen(d) == 1);
+    std::remove((d + "/pantalla_completa.cfg").c_str());
+    rmdir(dir);
+}
+
 static void TestDecision() {
     using macky::present::DirectPresent;
     int dummy = 0;
@@ -130,8 +205,10 @@ static void TestDecision() {
 int main() {
     TestMapping();
     TestAspectFit();
+    TestSameShapeFills();
+    TestStartChoice();
     TestDecision();
-    std::cout << "[test_window_layer] DirectPresent decision, hand-off latch, mouse mapping and full screen proportions (bars) OK.\n";
+    std::cout << "[test_window_layer] DirectPresent decision, hand-off latch, mouse mapping, full screen proportions (bars), same shape fills and start-in-full-screen choice OK.\n";
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::cout << "[test_window_layer] no video (" << SDL_GetError() << "): window part skipped\n";
         return 0;
@@ -174,6 +251,30 @@ int main() {
     const NSSize after = [nsw contentRectForFrameRect:nsw.frame].size;
     assert(after.width == before.width && after.height == before.height); // the window itself does not change
     assert(!macky::WindowInNativeFullscreen(w));
+    // In a window the presenter leaves the layer and its ancestors alone (Direct only in full screen),
+    // and the state is "unknown".
+    {
+        CALayer* frame_layer = nsw.contentView.superview.layer ?: nsw.contentView.layer;
+        CGColorRef bg_before = frame_layer.backgroundColor;
+        const CGSize drawable_before = cl.drawableSize;
+        macky::present::DrawableSource ds;
+        ds.SetLayer(cl); // main thread: the window is observed right away
+        assert(!ds.Fullscreen() && ds.DirectState() == -1 && ds.CompositingStatus() == 0);
+        assert(frame_layer.backgroundColor == bg_before);
+        assert(CGSizeEqualToSize(cl.drawableSize, drawable_before));
+        ds.SetLayer(nil);
+        assert(ds.DirectState() == -1);
+        // Remembering a window that is not in full screen writes 0.
+        char tmpl[] = "/tmp/macky_fullscreen_XXXXXX";
+        const char* dir = mkdtemp(tmpl);
+        assert(dir);
+        macky::RememberFullscreen(w, dir);
+        assert(macky::ReadRememberedFullscreen(dir) == 0);
+        std::remove((std::string(dir) + "/pantalla_completa.cfg").c_str());
+        rmdir(dir);
+        unsetenv("MACKY_PANTALLA_COMPLETA");
+        assert(!macky::StartInNativeFullscreenIfWanted(w, "", -1)); // nothing asked: stays a window
+    }
     SDL_Metal_DestroyView(view);
     assert(macky::FindWindowMetalLayer(w) == nullptr);
     SDL_DestroyWindow(w);

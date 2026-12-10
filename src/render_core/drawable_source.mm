@@ -3,10 +3,15 @@
 #include "drawable_source.hpp"
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+
+#include <objc/message.h>
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <mutex>
 
 namespace macky::present {
@@ -56,6 +61,12 @@ struct DrawableSource::State {
     std::atomic<bool> appkit_hidden{false};   // off the main thread: kept by the observers
     std::atomic<bool> appkit_fullscreen{false};
     NSMutableArray* observers = nil;          // main thread only
+    // Direct presentation in full screen (main thread only, except the two atomics).
+    dispatch_source_t conform_timer = nil;    // every 0.5 s while a window is observed
+    NSMapTable<CALayer*, NSDictionary*>* cleared = nil; // ancestor -> what it painted before
+    int logged_state = -2;                    // last DirectState written to stderr
+    std::atomic<int> direct_state{-1};
+    std::atomic<uint64_t> compositing_status{0};
     // Stats.
     std::atomic<uint64_t> acquired{0}, skipped_hidden{0}, skipped_busy{0}, waited{0};
 };
@@ -101,6 +112,94 @@ void DrawableSource::SetLayer(CAMetalLayer* layer) {
 
 namespace {
 
+// Main thread. Gives back to the ancestors what ConformForDirect took (unless AppKit painted them
+// again meanwhile: then its newer value stays).
+void RestoreAncestors(DrawableSource::State& s) {
+    if (!s.cleared || s.cleared.count == 0) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer* l in s.cleared) {
+        NSDictionary* saved = [s.cleared objectForKey:l];
+        id bg = saved[@"bg"];
+        id contents = saved[@"contents"];
+        if (bg && !l.backgroundColor) l.backgroundColor = (__bridge CGColorRef)bg;
+        if (contents && !l.contents) l.contents = contents;
+    }
+    [CATransaction commit];
+    [s.cleared removeAllObjects];
+}
+
+// Main thread. What macOS says about the layer: the private displayCompositingInternalStatus (0 = the
+// layer goes straight to the display, anything else = composited; all ones while the screen is
+// locked). Diagnostics only: never relied on, and without the property the state is unknown.
+bool ReadCompositingStatus(CAMetalLayer* layer, uint64_t& value) {
+    static SEL sel = NSSelectorFromString(@"displayCompositingInternalStatus");
+    if (!layer || ![layer respondsToSelector:sel]) return false;
+    value = reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(layer, sel);
+    return true;
+}
+
+void PublishDirectState(DrawableSource::State& s, int state, uint64_t raw) {
+    s.direct_state = state;
+    s.compositing_status = raw;
+    if (state == s.logged_state) return;
+    s.logged_state = state;
+    if (state == 1) std::fprintf(stderr, "[present] pantalla completa: Direct (sin compositor)\n");
+    else if (state == 0) std::fprintf(stderr, "[present] pantalla completa: Composited (estado 0x%llx)\n", (unsigned long long)raw);
+}
+
+// Main thread. In native full screen: the layer and its window in the state macOS needs to present
+// directly (see DrawableSource::DirectState). Out of it: the ancestors get back what they painted.
+void ConformForDirect(DrawableSource::State& s, NSWindow* w, CAMetalLayer* layer) {
+    if (!w || !layer || !WindowFullscreen(w)) {
+        RestoreAncestors(s);
+        PublishDirectState(s, -1, 0);
+        return;
+    }
+    NSView* view = ViewOf(layer);
+    NSView* content = w.contentView;
+    if (!view || !content) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!layer.opaque) layer.opaque = YES;
+    if (!CATransform3DIsIdentity(layer.transform)) layer.transform = CATransform3DIdentity;
+    const CGFloat scale = w.backingScaleFactor;
+    if (scale > 0.0 && layer.contentsScale != scale) layer.contentsScale = scale;
+    // One drawable pixel per screen pixel: no scaling left for the compositor.
+    const NSSize px = [view convertSizeToBacking:view.bounds.size];
+    const CGSize want = CGSizeMake(std::round(px.width), std::round(px.height));
+    if (want.width > 0.0 && want.height > 0.0 && !CGSizeEqualToSize(layer.drawableSize, want)) layer.drawableSize = want;
+    // Nothing painted around it: only while the Metal view covers the whole window content, so a
+    // smaller view never shows the cleared background.
+    const NSRect r = [view convertRect:view.bounds toView:content];
+    const NSRect c = content.bounds;
+    const bool covers = std::fabs(r.origin.x - c.origin.x) <= 0.5 && std::fabs(r.origin.y - c.origin.y) <= 0.5 &&
+                        std::fabs(r.size.width - c.size.width) <= 0.5 && std::fabs(r.size.height - c.size.height) <= 0.5;
+    if (covers) {
+        if (!s.cleared) s.cleared = [NSMapTable weakToStrongObjectsMapTable];
+        for (CALayer* l = layer.superlayer; l; l = l.superlayer) {
+            if (!l.backgroundColor && !l.contents) continue;
+            NSMutableDictionary* saved = [[s.cleared objectForKey:l] mutableCopy] ?: [NSMutableDictionary dictionary];
+            if (l.backgroundColor && !saved[@"bg"]) saved[@"bg"] = (__bridge id)l.backgroundColor;
+            if (l.contents && !saved[@"contents"]) saved[@"contents"] = l.contents;
+            [s.cleared setObject:saved forKey:l];
+            l.backgroundColor = nil;
+            l.contents = nil;
+        }
+    }
+    [CATransaction commit];
+    uint64_t raw = 0;
+    if (ReadCompositingStatus(layer, raw) && raw != ~uint64_t(0)) PublishDirectState(s, raw == 0 ? 1 : 0, raw);
+    else PublishDirectState(s, -1, raw);
+}
+
+void StopConformTimer(DrawableSource::State& s) {
+    if (s.conform_timer) {
+        dispatch_source_cancel(s.conform_timer);
+        s.conform_timer = nil;
+    }
+}
+
 void ObserveWindow(const std::shared_ptr<DrawableSource::State>& sp, CAMetalLayer* layer, uint64_t gen) {
     DrawableSource::State& s = *sp;
     {
@@ -110,6 +209,9 @@ void ObserveWindow(const std::shared_ptr<DrawableSource::State>& sp, CAMetalLaye
     NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
     for (id token in s.observers) [nc removeObserver:token];
     s.observers = nil;
+    StopConformTimer(s);
+    RestoreAncestors(s);
+    PublishDirectState(s, -1, 0);
     NSWindow* w = layer ? ViewOf(layer).window : nil;
     if (!w) return;
     s.observers = [NSMutableArray array];
@@ -125,6 +227,7 @@ void ObserveWindow(const std::shared_ptr<DrawableSource::State>& sp, CAMetalLaye
         [s.observers addObject:[nc addObserverForName:name object:w queue:nil usingBlock:update]];
     }
     // Full screen: on from the moment the window starts going in until it is fully back out.
+    __weak CAMetalLayer* weak_layer = layer;
     void (^fullscreen)(NSNotification*) = ^(NSNotification* n) {
         std::shared_ptr<DrawableSource::State> st = weak.lock();
         NSWindow* win = weak_w;
@@ -132,14 +235,32 @@ void ObserveWindow(const std::shared_ptr<DrawableSource::State>& sp, CAMetalLaye
         if ([n.name isEqualToString:NSWindowWillEnterFullScreenNotification]) st->appkit_fullscreen = true;
         else if ([n.name isEqualToString:NSWindowDidExitFullScreenNotification]) st->appkit_fullscreen = false;
         else st->appkit_fullscreen = WindowFullscreen(win) || [n.name isEqualToString:NSWindowWillExitFullScreenNotification];
+        ConformForDirect(*st, win, weak_layer);
     };
     for (NSNotificationName name : @[NSWindowWillEnterFullScreenNotification, NSWindowDidEnterFullScreenNotification,
                                      NSWindowWillExitFullScreenNotification, NSWindowDidExitFullScreenNotification,
-                                     NSWindowDidResizeNotification]) { // a failed entry has no notification of its own: the resize back reads the style bit
+                                     NSWindowDidResizeNotification, // a failed entry has no notification of its own: the resize back reads the style bit
+                                     NSWindowDidChangeBackingPropertiesNotification, NSWindowDidChangeScreenNotification,
+                                     NSWindowDidBecomeKeyNotification]) { // back from Cmd+Tab: AppKit may paint the frame again
         [s.observers addObject:[nc addObserverForName:name object:w queue:nil usingBlock:fullscreen]];
     }
+    // AppKit puts the frame's background back on its own (redraws, appearance changes): re-checked
+    // twice a second. Out of full screen this only reads the style bit.
+    s.conform_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(s.conform_timer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), 500 * NSEC_PER_MSEC,
+                              50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(s.conform_timer, ^{
+        std::shared_ptr<DrawableSource::State> st = weak.lock();
+        NSWindow* win = weak_w;
+        if (!st || !win) return;
+        if (WindowFullscreen(win) || (st->cleared && st->cleared.count > 0) || st->direct_state.load() >= 0) {
+            ConformForDirect(*st, win, weak_layer);
+        }
+    });
+    dispatch_resume(s.conform_timer);
     s.appkit_hidden = !WindowShown(w);
     s.appkit_fullscreen = WindowFullscreen(w);
+    ConformForDirect(s, w, layer);
 }
 
 } // namespace
@@ -185,6 +306,10 @@ bool DrawableSource::Fullscreen() const {
     }
     return s.appkit_fullscreen.load();
 }
+
+int DrawableSource::DirectState() const { return s_->direct_state.load(); }
+
+uint64_t DrawableSource::CompositingStatus() const { return s_->compositing_status.load(); }
 
 namespace {
 

@@ -8,6 +8,12 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_syswm.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+
 namespace macky {
 
 namespace {
@@ -51,6 +57,77 @@ bool WindowInNativeFullscreen(SDL_Window* window) {
         NSWindow* w = CocoaWindow(window);
         return w && (w.styleMask & NSWindowStyleMaskFullScreen) != 0;
     }
+}
+
+void EnterNativeFullscreen(SDL_Window* window) {
+    @autoreleasepool {
+        NSWindow* w = CocoaWindow(window);
+        if (!w) return;
+        __weak NSWindow* weak_w = w;
+        // After the window is on screen: toggleFullScreen on a window still being ordered in is ignored.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSWindow* win = weak_w;
+            if (!win || (win.styleMask & NSWindowStyleMaskFullScreen) != 0) return;
+            if ((win.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) == 0) return;
+            [win toggleFullScreen:nil];
+        });
+    }
+}
+
+int ParseOnOff(const std::string& value) {
+    std::string v;
+    for (char c : value) {
+        if (!std::isspace(static_cast<unsigned char>(c))) v += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (v == "1" || v == "true" || v == "yes" || v == "on" || v == "si" || v == "s\xc3\xad") return 1;
+    if (v == "0" || v == "false" || v == "no" || v == "off") return 0;
+    return -1;
+}
+
+bool ResolveStartFullscreen(const char* env_value, int configured, int remembered) {
+    const int env = env_value ? ParseOnOff(env_value) : -1;
+    if (env >= 0) return env == 1;
+    if (configured >= 0) return configured == 1;
+    return remembered == 1;
+}
+
+namespace {
+std::string RememberedPath(const std::string& state_dir) { return state_dir + "/pantalla_completa.cfg"; }
+} // namespace
+
+int ReadRememberedFullscreen(const std::string& state_dir) {
+    if (state_dir.empty()) return -1;
+    std::ifstream in(RememberedPath(state_dir));
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        key.erase(std::remove_if(key.begin(), key.end(), [](unsigned char c) { return std::isspace(c); }), key.end());
+        if (key == "pantalla_completa") return ParseOnOff(line.substr(eq + 1));
+    }
+    return -1;
+}
+
+void RememberFullscreen(SDL_Window* window, const std::string& state_dir) {
+    if (!window || state_dir.empty()) return;
+    const bool on = WindowInNativeFullscreen(window);
+    const std::string path = RememberedPath(state_dir);
+    const std::string tmp = path + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        out << "# Pantalla completa al salir la última vez (MackyGames). Se usa si launch.cfg no dice pantalla_completa=.\n"
+            << "pantalla_completa=" << (on ? 1 : 0) << "\n";
+        if (!out) return;
+    }
+    std::rename(tmp.c_str(), path.c_str());
+}
+
+bool StartInNativeFullscreenIfWanted(SDL_Window* window, const std::string& state_dir, int configured) {
+    const bool want = ResolveStartFullscreen(std::getenv("MACKY_PANTALLA_COMPLETA"), configured, ReadRememberedFullscreen(state_dir));
+    if (want) EnterNativeFullscreen(window);
+    return want;
 }
 
 void* FindWindowMetalLayer(SDL_Window* window) {

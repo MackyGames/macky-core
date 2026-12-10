@@ -63,6 +63,23 @@ public:
     // thread, otherwise kept by the AppKit full screen notifications. False without a window.
     bool Fullscreen() const;
 
+    // Presentation straight to the display while in native full screen. On entering full screen and
+    // every half second while there, the main thread brings the layer into the state macOS needs to
+    // scan it out without the compositor ("Direct" in the Metal HUD instead of "Composited"):
+    // opaque, no transform, contentsScale of the screen and drawableSize equal to the layer's pixels
+    // (the presenter scales the game's image into it on the GPU), and no ancestor layer painting
+    // anything: AppKit fills the window frame's layer with the window background when SDL's content
+    // view is not opaque, which alone keeps the window composited (WoWSilicon issue #25, mtld3d
+    // issues #1123 / PR #1150). The ancestors get their background back when the window leaves full
+    // screen. A window is untouched.
+    //
+    // What macOS answers, read from the layer (a private CAMetalLayer property, read only when it
+    // exists, for diagnostics): 1 Direct, 0 Composited, -1 unknown (not in full screen, or no such
+    // property). Changes are logged once to stderr ("[present] pantalla completa: ...").
+    int DirectState() const;
+    // Raw value behind DirectState (0 = direct), 0 when unknown.
+    uint64_t CompositingStatus() const;
+
     // The drawable for this Present, or nil: frame skipped (hidden, or none in time).
     id<CAMetalDrawable> Acquire();
     // Requests the next drawable in the background. Call after the present was committed.

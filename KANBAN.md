@@ -80,6 +80,7 @@ Arquitectura de referencia: [docs/directx-arquitectura.md](docs/directx-arquitec
 
 ## In progress
 
+- [ ] **Pantalla completa directa, sin barras** (2026-12-09, rama `claude/fullscreen-directo-b36a0e`): la ventana toma la forma del área de pantalla completa (notch descontado, `FullscreenArea`); formas iguales salvo redondeo llenan sin barras (`SameShape`); en pantalla completa `DrawableSource` deja la capa lista para `Direct` (opaca, sin transformación, `drawableSize` = píxeles, sin fondo de AppKit alrededor) y lo reporta (`DirectState`, `present.direct`, `macky_sonda_pantalla`); arrancar en pantalla completa (`MACKY_PANTALLA_COMPLETA`, `pantalla_completa=` de `launch.cfg`, último estado). Falta: Esteban confirma `Direct` en el HUD (docs/modo-juego.md, paso 3) y fusionar con su OK.
 
 
 ## Done

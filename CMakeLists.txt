@@ -87,7 +87,7 @@ add_library(macky_core STATIC
     src/render_core/drawable_source.mm
     src/render_core/window_layer.mm
     src/render_core/direct_present.cpp
-    src/render_core/window_size.cpp
+    src/render_core/window_size.mm
     src/render_core/pso_list.cpp
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
@@ -183,6 +183,7 @@ set_source_files_properties(
     src/render_core/metal_backend.mm
     src/render_core/drawable_source.mm
     src/render_core/window_layer.mm
+    src/render_core/window_size.mm
     src/render_core/ddraw_presenter.mm
     src/render_core/shader_aot.mm
     src/render_core/frontends/dxgi/dxgi_metal.mm
@@ -425,6 +426,11 @@ if(MACKY_BUILD_TOOLS)
     # Sonda de audio: un pitido por canal de un 5.1 (FL FR C LFE Ls Rs) para oír la salida espacial.
     add_executable(macky_sonda_audio tools/sonda_audio.cpp)
     target_link_libraries(macky_sonda_audio PRIVATE macky_core)
+    # Sonda de pantalla completa: ventana como la de un juego, pantalla completa nativa y si macOS la
+    # muestra Direct o Composited (docs/modo-juego.md). Toma la pantalla unos segundos: solo a mano.
+    add_executable(macky_sonda_pantalla tools/sonda_pantalla.mm)
+    set_source_files_properties(tools/sonda_pantalla.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(macky_sonda_pantalla PRIVATE macky_core)
 endif()
 
 # macky_bundle_locale(<app target> [GAME_DIR <dir with <code>.strings>]): copies macky-core's tables to

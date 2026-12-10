@@ -5635,15 +5635,19 @@ bool MetalBackend::PresentRenderTargetToLayer(uint64_t rt_handle) {
         const Impl::PresentGeometry geo =
             m.ComputePresentGeometry(rt.width, rt.height, uint32_t(dst.width), uint32_t(dst.height), m.PresentKeepsAspect());
         const bool scaled_m4 = geo.scaled; // Retina / resized window / source rect
-        // Developer console: present.fullscreen (the window is in native full screen) and present.bars (the
-        // image kept its proportions with black bars), on change and about once a second.
+        // Developer console: present.fullscreen (the window is in native full screen), present.bars (the
+        // image kept its proportions with black bars) and present.direct (1 macOS scans the layer out
+        // without the compositor, 0 composited, -1 unknown: DrawableSource::DirectState), on change and
+        // about once a second.
         if (devconsole::CountersEnabled()) {
-            const int state = (m.drawables.Fullscreen() ? 1 : 0) | (geo.bars ? 2 : 0);
+            const int direct = m.drawables.DirectState();
+            const int state = (m.drawables.Fullscreen() ? 1 : 0) | (geo.bars ? 2 : 0) | ((direct + 1) << 2);
             if (state != m.present_shown_state || ++m.present_counter_tick >= 60) {
                 m.present_shown_state = state;
                 m.present_counter_tick = 0;
                 devconsole::PublishCounter("present.fullscreen", (state & 1) ? 1.0 : 0.0);
                 devconsole::PublishCounter("present.bars", (state & 2) ? 1.0 : 0.0);
+                devconsole::PublishCounter("present.direct", static_cast<double>(direct));
             }
         }
         // The triangle covers the whole drawable unless there are bars (native full screen), which are black.
