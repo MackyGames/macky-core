@@ -109,5 +109,6 @@ No se abre el juego sin su sí. Pasos con The Sims 2:
 - **El camino por CPU** (`MACKY_PRESENT_CPU=1`) ya encajaba con barras en sims2-mac (`GameViewport`); no cambió.
 - **D3D12/DXGI** (`gpu_metal4.mm`) no conserva la proporción todavía. Sí recibe el ajuste para `Direct` si presenta con `DrawableSource`, pero no se ha medido.
 - **La franja del notch** queda negra en pantalla completa: es de macOS (ahí aparece la barra de menús al subir el puntero), no del juego.
-- **Verificado solo con `ctest`** (tamaños, rectángulos, mouse, elección de arranque; la ventana fuera de pantalla completa no se toca). `Direct` en pantalla real no se ha visto todavía: es el paso 3 de arriba o la sonda.
+- **Verificado:** `ctest` (tamaños, rectángulos, mouse, elección de arranque; la ventana fuera de pantalla completa no se toca) y la sonda en un MacBook Pro M4 Pro, macOS 27.3, el 9-dic: ventana 1604×1008, pantalla completa con drawable 3600×2260 igual a la capa, sin barras, `Direct` en 13 de 14 segundos (el primero es la transición), según la propiedad privada; el HUD no se leyó en esa corrida. En The Sims 2 falta el paso 3 de arriba.
+- **El área real es un punto más baja** que marco menos `safeAreaInsets`: 1800×1130 pt (3600×2260 px), no 1131. La diferencia de forma (0,1 %) cae dentro de `SameShape`, así que no deja barras; por eso existe la tolerancia.
 - La pantalla completa exclusiva de SDL (`SDL_SetWindowFullscreen`) no se usa: la nativa es la que activa el Modo Juego.
