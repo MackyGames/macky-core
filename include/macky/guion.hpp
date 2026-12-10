@@ -67,6 +67,10 @@ ParseResult Parse(const std::string& text, const std::vector<std::string>& extra
 // "5s", "500ms", "2.5" -> seconds; false if it is not a duration.
 bool ParseSeconds(const std::string& s, double* out);
 
+// "Ctrl+Shift+C" -> SDL names of the held modifiers in press order ("Left Ctrl", "Left Shift") and the key ("C").
+// Prefixes (any case): Ctrl, Shift, Alt (Option), Cmd. A name without them ("Escape", "Keypad +") is the key alone.
+void SplitKeyChord(const std::string& name, std::vector<std::string>* modifiers, std::string* key);
+
 // Result of a game command (Hooks::commands); Pending = call again on the next Tick.
 struct CommandResult {
     enum State { kOk, kPending, kFail } state = kOk;
@@ -167,7 +171,8 @@ private:
 std::unique_ptr<Runner> FromEnv(Hooks hooks, bool attach_tee = true);
 
 // Default input hooks for SDL games: push SDL_KEYDOWN/KEYUP (by SDL key name) and SDL_TEXTINPUT into SDL's
-// queue, so the key goes through the game's own event loop exactly like a real one. Modifiers are not held.
+// queue, so the key goes through the game's own event loop exactly like a real one. A chord ("Ctrl+Shift+C",
+// SplitKeyChord) presses its modifiers first and releases them last.
 std::function<bool(const std::string&)> SdlKeyHook();
 std::function<bool(const std::string&)> SdlTextHook();
 

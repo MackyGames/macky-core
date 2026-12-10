@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -102,6 +103,28 @@ std::string Step::Text() const {
     std::string t = command;
     for (const auto& a : args) t += " " + Quote(a);
     return t;
+}
+
+void SplitKeyChord(const std::string& name, std::vector<std::string>* modifiers, std::string* key) {
+    static const struct { const char* prefix; const char* sdl; } kMods[] = {
+        {"ctrl+", "Left Ctrl"}, {"shift+", "Left Shift"}, {"alt+", "Left Alt"}, {"cmd+", "Left GUI"}};
+    modifiers->clear();
+    size_t i = 0;
+    for (bool found = true; found;) {
+        found = false;
+        for (const auto& m : kMods) {
+            const size_t n = std::strlen(m.prefix);
+            if (name.size() - i <= n) continue; // a key must follow
+            bool eq = true;
+            for (size_t k = 0; k < n && eq; ++k)
+                eq = std::tolower(static_cast<unsigned char>(name[i + k])) == m.prefix[k];
+            if (!eq) continue;
+            modifiers->push_back(m.sdl);
+            i += n;
+            found = true;
+        }
+    }
+    *key = name.substr(i);
 }
 
 bool ParseSeconds(const std::string& s, double* out) {

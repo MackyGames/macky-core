@@ -25,7 +25,7 @@ Un paso por línea; `#` empieza un comentario; los argumentos se separan por esp
 | `esperar_draws 1000 [60s]` | Espera un cuadro con al menos N draw calls (una escena pesada ya en pantalla) |
 | `esperar_estado <nombre> [60s]` | Espera un estado propio del juego (`Hooks::state`) |
 | `clic <x> <y>` / `clic_derecho <x> <y>` | Clic en coordenadas **del juego** (cliente del invitado, las del back buffer), no de la ventana del Mac |
-| `tecla <nombre>` | Pulsa y suelta una tecla por su nombre de SDL: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… Sin modificadores |
+| `tecla <nombre>` | Pulsa y suelta una tecla por su nombre de SDL: `Escape`, `Return`, `Space`, `F1`, `A`, `Left`… Con modificadores: `Ctrl+Shift+C`, `Cmd+Q`, `Alt+F4` (prefijos `Ctrl`, `Shift`, `Alt`, `Cmd`; se pulsan antes de la tecla y se sueltan después) |
 | `escribir "texto"` | Texto como si se tecleara (UTF-8) |
 | `captura <archivo.png> [10s]` | El siguiente cuadro dibujado como PNG. Relativo: bajo `MACKY_GUION_SALIDA` (por defecto `/tmp/macky_guion`) |
 | `tope <N>s` | Tope por defecto de los `esperar_*`, de las entradas y de los comandos del juego desde ahí (120 s al empezar) |

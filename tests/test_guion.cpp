@@ -282,8 +282,24 @@ void TestFromEnv() {
 
 } // namespace
 
+void TestKeyChord() {
+    std::vector<std::string> mods;
+    std::string key;
+    SplitKeyChord("Ctrl+Shift+C", &mods, &key);
+    assert((mods == std::vector<std::string>{"Left Ctrl", "Left Shift"}) && key == "C");
+    SplitKeyChord("cmd+alt+Return", &mods, &key);
+    assert((mods == std::vector<std::string>{"Left GUI", "Left Alt"}) && key == "Return");
+    SplitKeyChord("Escape", &mods, &key);
+    assert(mods.empty() && key == "Escape");
+    SplitKeyChord("Keypad +", &mods, &key);   // a '+' inside a key name is not a chord
+    assert(mods.empty() && key == "Keypad +");
+    SplitKeyChord("Shift+", &mods, &key);     // no key after the prefix: the whole name is the key
+    assert(mods.empty() && key == "Shift+");
+}
+
 int main() {
     TestParse();
+    TestKeyChord();
     TestHappyPath();
     TestTimeouts();
     TestCapture();

@@ -6,23 +6,34 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace macky::guion {
 
 std::function<bool(const std::string&)> SdlKeyHook() {
     return [](const std::string& name) {
-        const SDL_Scancode sc = SDL_GetScancodeFromName(name.c_str());
-        if (sc == SDL_SCANCODE_UNKNOWN) return false;
+        std::vector<std::string> mod_names;
+        std::string key;
+        SplitKeyChord(name, &mod_names, &key);
+        std::vector<SDL_Scancode> keys;
+        for (const std::string& m : mod_names) keys.push_back(SDL_GetScancodeFromName(m.c_str()));
+        keys.push_back(SDL_GetScancodeFromName(key.c_str()));
+        for (SDL_Scancode sc : keys)
+            if (sc == SDL_SCANCODE_UNKNOWN) return false;
         SDL_Window* w = SDL_GetKeyboardFocus();
-        for (int down = 1; down >= 0; --down) {
+        auto push = [&](SDL_Scancode sc, bool down) {
             SDL_Event e{};
             e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
             e.key.windowID = w ? SDL_GetWindowID(w) : 0;
             e.key.state = down ? SDL_PRESSED : SDL_RELEASED;
             e.key.keysym.scancode = sc;
             e.key.keysym.sym = SDL_GetKeyFromScancode(sc);
-            if (SDL_PushEvent(&e) < 0) return false;
-        }
+            return SDL_PushEvent(&e) >= 0;
+        };
+        for (SDL_Scancode sc : keys) // modifiers first, the key last
+            if (!push(sc, true)) return false;
+        for (size_t i = keys.size(); i-- > 0;) // the key first, then the modifiers in reverse
+            if (!push(keys[i], false)) return false;
         return true;
     };
 }
