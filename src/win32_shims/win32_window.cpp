@@ -936,7 +936,35 @@ bool Clipboard::SetText(const std::u16string& text, const HostWindowHooks& hooks
         data_.erase(CF_UNICODETEXT);
         changed_ = true;
     }
-    return hooks.set_clipboard_text ? hooks.set_clipboard_text(text) : HostPasteboardSetText(text);
+    const bool ok = hooks.set_clipboard_text ? hooks.set_clipboard_text(text) : HostPasteboardSetText(text);
+    MarkHostSeen(ChangeCount(hooks)); // the guest's own copy: its viewers hear of it at CloseClipboard
+    return ok;
+}
+bool Clipboard::HostPollDue(uint64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (host_polled_ && now_ms - host_polled_ms_ < host_poll_ms_) return false;
+    host_polled_ = true;
+    host_polled_ms_ = now_ms;
+    return true;
+}
+bool Clipboard::TakeHostChange(const HostWindowHooks& hooks) {
+    const int64_t count = ChangeCount(hooks);
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool changed = host_known_ && count != host_seen_;
+    host_known_ = true;
+    host_seen_ = count;
+    return changed;
+}
+void Clipboard::NoteHostChange(const HostWindowHooks& hooks) { MarkHostSeen(ChangeCount(hooks)); }
+void Clipboard::MarkHostSeen(int64_t count) {
+    std::lock_guard<std::mutex> lock(mu_);
+    host_known_ = true;
+    host_seen_ = count;
+}
+void Clipboard::SetHostPollIntervalMs(uint32_t ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    host_poll_ms_ = ms;
+    host_polled_ = false;
 }
 int64_t Clipboard::ChangeCount(const HostWindowHooks& hooks) {
     if (hooks.clipboard_change_count) return hooks.clipboard_change_count();

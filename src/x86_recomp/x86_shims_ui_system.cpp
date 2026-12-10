@@ -11,6 +11,7 @@
 #include "macky/win32_vfs.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -182,6 +183,14 @@ void WriteGuestPath(X86HybridExecutor& exec, uint32_t va, const std::string& p, 
 
 } // namespace
 
+void PollHostClipboard(X86HybridExecutor& exec) {
+    Clipboard& cb = exec.GuestClipboard();
+    if (cb.Viewers().empty()) return;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    if (!cb.HostPollDue(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()))) return;
+    if (cb.TakeHostChange(exec.Windows().Hooks())) NotifyViewers(exec);
+}
+
 void ResetUiSystemStateForTests() {
     ResetGuestSpiSettings();
     std::lock_guard<std::mutex> lock(g_clip.mu);
@@ -304,6 +313,7 @@ void RegisterUiSystemShims(X86HybridExecutor& exec) {
         uint32_t hwnd = 0; if (!e.Pop32(cpu, hwnd)) return false;
         // Returns the next viewer in the chain (0 when this is the first), as the game must forward to it.
         const uint64_t next = e.GuestClipboard().AddViewer(hwnd);
+        e.GuestClipboard().NoteHostChange(e.Windows().Hooks()); // this WM_DRAWCLIPBOARD covers what the pasteboard holds now
         NotifyViewers(e); // Windows sends the new viewer a WM_DRAWCLIPBOARD on registration
         cpu.regs[0] = static_cast<uint32_t>(next); return true;
     });
