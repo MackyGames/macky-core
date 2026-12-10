@@ -1,6 +1,6 @@
 # Performance measurement
 
-How the [How it is measured](../PLAN.md#-cómo-se-mide) section of `PLAN.md` is applied in practice. There are two levels:
+How the [How it is measured](../PLAN.md#-how-it-is-measured) section of `PLAN.md` is applied in practice. There are two levels:
 
 1. **`d3d9_bench`**, a synthetic test in `macky-core`. It is for comparing two commits in minutes, without a game. It detects regressions in `render_core`, in the D3D9 bridge and in the migration to Metal 4.
 2. **The packaged game against CrossOver and Sikarugir**, on the same Mac. It is the only thing that says whether a port is finished ([performance rule](../../AGENTS.md#performance-rule-translation-must-not-cost-extra)).
@@ -157,7 +157,7 @@ xcrun xctrace record --template 'Metal System Trace' --attach <PID> \
 
 - **Average FPS**: presentations per second of the process. In Instruments, the process's *Display* track. In the export, the `ca-client-present-request` and `displayed-surfaces-per-second` tables.
 - **1 % low**: sort the times between consecutive presentations. With the 99th percentile (p99), 1 % low = 1000 / p99 in ms.
-- **Stutters**: frames above 2× the median and compiler activity during play (table `graphics-compiler-activity-intervals`). In MackyGames, after "Preparing shaders" ("Preparando shaders"), that table must be empty: if not, it is a manifest bug ([PLAN.md](../PLAN.md#-shaders-todo-se-traduce-al-instalar)).
+- **Stutters**: frames above 2× the median and compiler activity during play (table `graphics-compiler-activity-intervals`). In MackyGames, after "Preparing shaders" ("Preparando shaders"), that table must be empty: if not, it is a manifest bug ([PLAN.md](../PLAN.md#-shaders-everything-is-translated-at-install-time)).
 - **GPU time per frame**: table `metal-gpu-intervals`.
 
 To export a table to XML and process it:
