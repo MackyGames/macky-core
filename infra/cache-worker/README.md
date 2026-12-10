@@ -105,7 +105,7 @@ Origen del bucket: la **API S3 de R2** (variables arriba; stdlib de Python, firm
 
 ### Tarea diaria y semilla firmada
 
-`tools/importar_cache_diaria.sh --juego <repo>` hace todo: rama nueva en worktrees, importar, compilar, `ctest`, y **solo si pasa** fast-forward local de `main`, borrar del bucket lo importado y publicar la semilla firmada en `seeds/` de R2. Si algo falla deja la rama y un log en `~/Library/Logs/MackyGames/` sin tocar `main` ni el bucket. **Nunca hace push** en modo local.
+`tools/importar_cache_diaria.sh --juego <repo>` imports on a `chore/cache-import-<date>` branch in fresh worktrees, builds and runs `ctest`. **Only if it passes** it commits, pushes that branch and opens a PR (or, for a repo without a remote, leaves the branch for a local merge). It never touches `main`: the PR is merged when Esteban asks for it (org `AGENTS.md`, *Branches, commits and PRs*). After the merge, clear the bucket with `--borrar-pendientes` and publish the signed seed with `publicar` (commands below). If anything fails it keeps the branch and a log in `~/Library/Logs/MackyGames/`, touching neither `main` nor the bucket.
 
 launchd (no instalado):
 

@@ -13,7 +13,7 @@ Estas reglas complementan `AGENTS.md` (no lo repiten) y fijan cómo operar en se
 - **Divide en lotes independientes con archivos disjuntos.** Cuando varias tareas tocan áreas distintas (p. ej. traductor de shaders vs puente COM vs backend Metal), lánzalas en paralelo sin solapar archivos; el orquestador enlaza `CMakeLists.txt` y valida al final.
 - **Usa `git worktree` para cambios grandes o cuando haya otras sesiones activas** (`sims2-mac`, `aomretold-mac`, etc. commitean en `macky-core` en paralelo):
   - Antes de tocar `main`, revisa `git status --short` y `git log -n 5 --oneline`. Nunca pises ni incluyas en tu commit archivos modificados por otra sesión.
-  - Cuando trabajes en worktrees temporales, valida `ctest` completo en la rama integrada, haz fast-forward limpio a `main` y **borra todos los worktrees y ramas temporales** apenas quede en verde (`git worktree remove` + `git branch -d`).
+  - When you work in temporary worktrees, run the full `ctest` on the integration branch, open its PR (it reaches `main` only when Esteban asks for the merge; org `AGENTS.md`, *Branches, commits and PRs*) and **remove every temporary worktree and agent branch** once it is green (`git worktree remove` + `git branch -d`).
 - **Tablero en GitHub Projects** ([macky-core](https://github.com/orgs/MackyGames/projects/2), columnas **Backlog → In progress → Done**): toda tarea es un sub-issue de una épica; se mueve al empezar y al cerrar, y al cerrar se comenta el issue con hash y resultado de `ctest`. Todo descubrimiento va como comentario en su issue. Los pedidos de otro repo llegan como issues con `pedido:<repo>`. Detalle en el `AGENTS.md` raíz. El tablero ayuda, nunca bloquea.
 
 ## Verificación y honestidad
