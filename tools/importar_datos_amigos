@@ -109,15 +109,32 @@ def parse_info(data):
     return out
 
 
-def load_expected(data_dir, extra):
-    shas = set(extra)
+def parse_exe_line(line):
+    """One line of data/exe_sha256.txt -> {"sha", "edition", "exe"} or None.
+
+    Format: `<sha256> [<edition> [<exe name>]]  # comment`. Edition and exe name are optional so the
+    old one-column lines still parse; they hold no spaces (e.g. `rld-s2mg Sims2EP9.exe`)."""
+    tok = line.split("#", 1)[0].split()
+    if not tok or not SHA_RE.match(tok[0].lower()):
+        return None
+    return {"sha": tok[0].lower(), "edition": tok[1] if len(tok) > 1 else "", "exe": tok[2] if len(tok) > 2 else ""}
+
+
+def load_exes(data_dir):
+    """Every accepted exe of the game, in file order, without repeats."""
+    out, seen = [], set()
     p = os.path.join(data_dir, "exe_sha256.txt")
     if os.path.exists(p):
         for l in open(p, encoding="utf-8"):
-            tok = l.split("#", 1)[0].split()
-            if tok and SHA_RE.match(tok[0].lower()):
-                shas.add(tok[0].lower())
-    return shas
+            e = parse_exe_line(l)
+            if e and e["sha"] not in seen:
+                seen.add(e["sha"])
+                out.append(e)
+    return out
+
+
+def load_expected(data_dir, extra):
+    return set(extra) | {e["sha"] for e in load_exes(data_dir)}
 
 
 def load_coverage(cov_dir):
@@ -299,12 +316,12 @@ class S3:
     def _sign(self, k, msg):
         return hmac.new(k, msg.encode(), hashlib.sha256).digest()
 
-    def request(self, method, path, query=None):
+    def request(self, method, path, query=None, body=b"", missing_ok=False):
         now = datetime.datetime.now(datetime.timezone.utc)
         amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
         canon_q = "&".join("%s=%s" % (urllib.parse.quote(k, safe=""), urllib.parse.quote(v, safe="")) for k, v in sorted((query or {}).items()))
         canon_path = urllib.parse.quote(path, safe="/")
-        payload = hashlib.sha256(b"").hexdigest()
+        payload = hashlib.sha256(body).hexdigest()
         headers = "host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n" % (self.host, payload, amz)
         signed = "host;x-amz-content-sha256;x-amz-date"
         canon = "\n".join([method, canon_path, canon_q, headers, signed, payload])
@@ -316,11 +333,14 @@ class S3:
         sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
         auth = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (self.key, scope, signed, sig)
         url = "https://%s%s%s" % (self.host, canon_path, ("?" + canon_q) if canon_q else "")
-        req = urllib.request.Request(url, method=method, headers={"x-amz-date": amz, "x-amz-content-sha256": payload, "Authorization": auth})
+        req = urllib.request.Request(url, data=body if method == "PUT" else None, method=method,
+                                     headers={"x-amz-date": amz, "x-amz-content-sha256": payload, "Authorization": auth})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
+            if missing_ok and e.code == 404:
+                return None
             raise SystemExit("R2 respondio %d en %s %s" % (e.code, method, path))
 
     def list(self, prefix):
@@ -344,6 +364,50 @@ class S3:
 
     def delete(self, key):
         self.request("DELETE", "/%s/%s" % (self.bucket, key))
+
+    def get_optional(self, key):
+        return self.request("GET", "/%s/%s" % (self.bucket, key), missing_ok=True)
+
+    def put(self, key, data):
+        self.request("PUT", "/%s/%s" % (self.bucket, key), body=data)
+
+
+def remote_state_key(game_id):
+    """Import state kept in the bucket itself for CI runs, which keep nothing between days. `_control/`
+    is never imported. It holds only object keys (game/date/random install id) and their status."""
+    return "_control/import-state/%s.txt" % game_id
+
+
+def sync_remote_state(args, game_id):
+    """--estado-r2 bajar|subir: copies the import state between the bucket and --estado."""
+    if not args.estado:
+        print("--estado-r2 necesita --estado <archivo local>", file=sys.stderr)
+        return 2
+    env = os.environ
+    if args.r2_dir:
+        base = args.r2_dir
+        rget = lambda k: open(os.path.join(base, k), "rb").read() if os.path.exists(os.path.join(base, k)) else None
+        def rput(k, d):
+            os.makedirs(os.path.dirname(os.path.join(base, k)), exist_ok=True)
+            open(os.path.join(base, k), "wb").write(d)
+    elif all(env.get(v) for v in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")):
+        c = S3(env["R2_ACCOUNT_ID"], env["R2_ACCESS_KEY_ID"], env["R2_SECRET_ACCESS_KEY"], args.bucket)
+        rget, rput = c.get_optional, c.put
+    else:
+        print("--estado-r2 necesita --r2-dir o las variables R2_*", file=sys.stderr)
+        return 2
+    key = remote_state_key(game_id)
+    if args.estado_r2 == "bajar":
+        data = rget(key) or b""
+        os.makedirs(os.path.dirname(os.path.abspath(args.estado)), exist_ok=True)
+        with open(args.estado, "wb") as f:
+            f.write(data)
+        print("estado bajado: %d lineas" % data.count(b"\n"))
+    else:
+        data = open(args.estado, "rb").read() if os.path.exists(args.estado) else b""
+        rput(key, data)
+        print("estado subido: %d lineas" % data.count(b"\n"))
+    return 0
 
 
 def wrangler(args, bucket):
@@ -413,6 +477,22 @@ def edges_text(edges):
 
 
 def run(args):
+    if args.estado_r2:
+        return sync_remote_state(args, os.path.basename(os.path.normpath(args.juego)))
+    if args.borrar_pendientes:
+        # Needs only the state and the bucket: the CI merge job runs it without the game checkout.
+        game_id = os.path.basename(os.path.normpath(args.juego))
+        _, _, delete = r2_backend(args, game_id)
+        sp = args.estado or default_state()
+        lines = [l.split() for l in open(sp, encoding="utf-8")] if os.path.exists(sp) else []
+        gone = {l[0] for l in lines if len(l) > 1 and l[1] == "borrado"}
+        todo = [l[0] for l in lines if len(l) > 1 and l[1] == "importado" and l[0] not in gone and l[0].startswith(game_id + "/")]
+        with open(sp, "a", encoding="utf-8") as f:
+            for k in todo:
+                delete(k)
+                f.write("%s borrado\n" % k)
+        print("borrados del bucket: %d objetos ya fusionados" % len(todo))
+        return 0
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     data_dir = args.data_dir or os.path.join(root, args.juego, "data")
     if not os.path.isdir(os.path.dirname(data_dir)) and not args.data_dir:
@@ -427,18 +507,6 @@ def run(args):
         print("no hay exe esperado: crea %s/exe_sha256.txt o pasa --sha256" % data_dir, file=sys.stderr)
         return 2
     game_id = os.path.basename(os.path.normpath(args.juego))
-    if args.borrar_pendientes:
-        _, _, delete = r2_backend(args, game_id)
-        sp = args.estado or default_state()
-        lines = [l.split() for l in open(sp, encoding="utf-8")] if os.path.exists(sp) else []
-        gone = {l[0] for l in lines if len(l) > 1 and l[1] == "borrado"}
-        todo = [l[0] for l in lines if len(l) > 1 and l[1] == "importado" and l[0] not in gone and l[0].startswith(game_id + "/")]
-        with open(sp, "a", encoding="utf-8") as f:
-            for k in todo:
-                delete(k)
-                f.write("%s borrado\n" % k)
-        print("borrados del bucket: %d objetos ya fusionados" % len(todo))
-        return 0
     done_keys = set()
     state_path = args.estado or default_state()
     if args.desde_r2:
@@ -558,6 +626,7 @@ def main(argv=None):
     ap.add_argument("--bucket", default="macky-cache", help="bucket de R2 (por defecto macky-cache)")
     ap.add_argument("--claves", help="con wrangler: archivo con una clave de objeto por linea")
     ap.add_argument("--estado", help="archivo con los objetos ya importados (fuera del repo)")
+    ap.add_argument("--estado-r2", choices=("bajar", "subir"), help="CI: copy --estado from/to _control/import-state/<game>.txt in the bucket and exit")
     ap.add_argument("--borrar-pendientes", action="store_true", help="borra del bucket lo que --estado marca importado y aun no borrado (lo usa la tarea diaria tras fusionar)")
     ap.add_argument("--borrar-importados", action="store_true", help="tras --apply, borra del bucket los objetos aceptados")
     ap.add_argument("--juego", required=True, help="carpeta del juego dentro de MackyGames, p. ej. sims2-mac")

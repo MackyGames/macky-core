@@ -25,7 +25,8 @@ tools/preparar.sh --instalar
 | `macky correr <.app\|exe> [--hasta REGEX] [--fallo REGEX] [--max SEG] [--quieto SEG] [--env K=V]` | Corre el juego y espera **en una sola llamada** a que el log muestre `--hasta`, a una caída (resume el `.ips`), a un cuelgue o al tope; cierra con SIGTERM y devuelve el log ya resumido. Reemplaza el ciclo de lanzar, `pgrep`, `sleep` y `tail`. Toma el turno compartido mientras corre (`--sin-candado` para no tomarlo). Si el juego corrió un guion (`--env MACKY_GUION=…`, ver `docs/guion.md`) el resumen trae sus líneas `MACKY_GUION` |
 | `macky medir NOMBRE="CMD" [NOMBRE="CMD"…] [--veces 5] [--lineas REGEX] [--igual REGEX] [--umbral 3]` | Corre cada variante N veces, alternadas, y da mediana [mín–máx] de cada campo `clave=número` de la salida y del tiempo de pared (`pared_s`); marca **CAMBIO** si la mediana difiere ≥ `--umbral` % de la primera variante. `--igual REGEX` exige que esas líneas salgan idénticas en todas las corridas. Una variante puede empezar con `VAR=valor` (p. ej. `MACKY_GPU_LEGACY=1`). Toma el turno compartido. Reemplaza el bucle `for i in 1 2 3 4 5` de [docs/medicion.md](../docs/medicion.md). Ej.: `macky medir metal4="build/d3d9_bench --pv" legacy="MACKY_GPU_LEGACY=1 build/d3d9_bench --pv" --lineas ^BENCH` |
 | `macky tokens [--proyecto REPO] [--corte FECHA]` | Costo de cada chat en sus transcripciones locales (`~/.claude/projects`): respuestas, contexto que relee cada respuesta y entrada total, antes y después de un corte (por defecto, cuando entró el aviso de `tools/macky`), con las idas y vueltas manuales por cada 100 respuestas (vigilar el juego, leer logs, compilar, `ctest`, `objdump`, mensajes entre chats) y cuánto se usa `tools/macky`. Así se ve si una herramienta ahorra de verdad. No envía nada fuera del Mac |
-| `macky nuevo <juego>` | Base folder for a game, no `git init`: plan, rules, `README.md`, `LICENSE` (MIT) and `.gitignore` from `tools/plantillas/`, `docs/analisis.md` and `guiones/` (README + `arranque.txt` ready to complete; see [docs/guion.md](../docs/guion.md)) |
+| `macky nuevo <juego>` | Base folder for a game, no `git init`: plan, rules, `README.md`, `LICENSE` (MIT) and `.gitignore` from `tools/plantillas/`, `docs/analisis.md` and `guiones/` (README + `arranque.txt` ready to complete; see [docs/guion.md](../docs/guion.md)), and the repo kit in `.github/` |
+| `macky repos sync [--apply] [--repo X] [--into CHECKOUT]` | Repo kit. Labels from `tools/plantillas/labels.tsv` (create/update; dry run by default; lists labels not in the TSV). `--into` copies `tools/plantillas/github/` into a checkout of that repo as `.github/` (issue forms, PR template, `CODEOWNERS`, `dependabot.yml`, `labeler.yml`, callers pinned to a macky-core SHA with `--core-ref`). `--prune` deletes the extra labels after moving type labels to issue types: **only with Esteban's OK**. `macky repos list` shows the 18 repos and their kind |
 
 Un comando nuevo es un archivo en `macky_cli/` con `AYUDA`, `configurar(parser)` y `ejecutar(args)`.
 
@@ -91,3 +92,19 @@ Sin `--coverage` (o con `--static`) traduce todo `.text` como daisy: `macky/x86_
 ## Desde un juego
 
 `MACKY_BUILD_TOOLS` y `MACKY_BUILD_TESTS` son OFF al entrar por `add_subdirectory`. `macky_recomp`, `macky_semilla` y `macky_pso_seed` se piden por nombre: `cmake --build build --target macky_recomp`.
+
+## CI (`tools/ci/`, `.github/workflows/`)
+
+GitHub's macOS runners have no Metal 4, so `ctest` never runs in Actions; the checks run on ubuntu.
+
+| Workflow | What it does |
+|---|---|
+| `checks.yml` (reusable) | gitleaks on the new commits, forbidden files (tracked-but-ignored, > 2 MB, `.dylib`, game data, keys; `allow-paths` for fixtures), conventional PR title, actionlint + zizmor. Every repo calls it from its own `checks.yml`, pinned by SHA |
+| `full-build.yml` (reusable) | macOS compile-only job, only on PRs with the `full-build` label. Game repos need `MACKY_BOT_APP_ID` / `MACKY_BOT_PRIVATE_KEY` to check out macky-core; without them it says so and skips |
+| `ci.yml` | macky-core: `checks.yml` + locale parity (`tools/ci/check_locale.py`) + seed tools built on Linux (`tools/ci/build_seed_tools.sh`) with the importer and repo-kit tests + cache-worker tests + osv-scanner |
+| `pr-labeler.yml` | area labels from changed paths (`.github/labeler.yml`), `pull_request_target`, no PR code checked out |
+| `cache-import.yml` | global daily shared-cache import (see `infra/cache-worker/README.md`) |
+| `daily-health.yml` | read-only look at the 18 repos (kit present, main green, stuck import PRs, old PRs); keeps one issue "Daily health check" open while something is wrong |
+| `weekly-security.yml` | gitleaks over the whole history and osv-scanner over the lockfiles of the 18 repos; keeps one issue "Weekly security review" |
+
+Tools in the workflows are pinned: actions by commit SHA (tag in a comment), binaries by version and SHA-256. Dependabot (`.github/dependabot.yml`) proposes the bumps weekly with a 7-day cooldown.

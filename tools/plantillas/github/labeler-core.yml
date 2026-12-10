@@ -1,0 +1,31 @@
+# actions/labeler config (pr-labeler.yml): area labels from the paths a PR touches. macky-core.
+area:cpu:
+  - changed-files:
+      - any-glob-to-any-file: ["src/x86_recomp/**", "src/x64_recomp/**", "include/macky/x86_*", "include/macky/x64_recomp/**", "tools/macky_recomp.cpp", "tools/x86_*", "tools/x64_*"]
+area:gpu:
+  - changed-files:
+      - any-glob-to-any-file: ["src/render_core/**", "include/macky/gpu/**", "tools/d3d9_bench*"]
+area:win32:
+  - changed-files:
+      - any-glob-to-any-file: ["src/win32_shims/**", "include/macky/win32_*"]
+area:prep:
+  - changed-files:
+      - any-glob-to-any-file: ["src/prepare/**", "src/shader_prep/**", "src/shared_cache/**", "infra/cache-worker/**", "tools/importar_*", "tools/semilla.cpp", "tools/pso_seed.cpp"]
+area:stores:
+  - changed-files:
+      - any-glob-to-any-file: ["src/steam_bridge/**"]
+area:ux:
+  - changed-files:
+      - any-glob-to-any-file: ["src/boot_screen/**", "src/locale/**", "locale/**", "src/game_host/**"]
+area:kb:
+  - changed-files:
+      - any-glob-to-any-file: ["knowledge/**", "docs/**", "*.md"]
+area:tooling:
+  - changed-files:
+      - any-glob-to-any-file: ["tools/**", ".github/**", "cmake/**", "CMakeLists.txt"]
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/workflows/**"]
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file: ["**/package.json", "**/package-lock.json", "tools/externas.lock"]

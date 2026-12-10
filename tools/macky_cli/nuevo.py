@@ -5,7 +5,7 @@ import re
 
 from . import comun
 
-AYUDA = "Creates <game>-mac with PLAN.md (with its first tasks), README.md, LICENSE (MIT), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md and guiones/ (no git init)."
+AYUDA = "Creates <game>-mac with PLAN.md (with its first tasks), README.md, LICENSE (MIT), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md, guiones/ and the repo kit in .github/ (no git init)."
 
 
 def configurar(p):
@@ -160,13 +160,22 @@ def ejecutar(args):
         os.path.join("guiones", "README.md"): GUIONES_README.format(titulo=titulo),
         os.path.join("guiones", "arranque.txt"): GUION_ARRANQUE.format(titulo=titulo, nombre=nombre.replace("-", "_")),
     }
-    os.makedirs(os.path.join(ruta, "docs"))
-    os.makedirs(os.path.join(ruta, "guiones"))
+    # Repo kit (.github/: issue forms, PR template, CI callers): the same files `macky repos sync` writes.
+    from . import repos
+    try:
+        core_ref = repos.default_core_ref()
+    except SystemExit:
+        core_ref = "main"
+    for rel, txt in repos.render_kit(repo, [], core_ref, "main").items():
+        archivos[os.path.join(".github", rel)] = txt
+    for rel in archivos:
+        os.makedirs(os.path.dirname(os.path.join(ruta, rel)), exist_ok=True)
     for rel, txt in archivos.items():
         with open(os.path.join(ruta, rel), "x", encoding="utf-8") as f:
             f.write(txt)
     print("created %s" % ruta)
     for rel in archivos:
         print("  " + rel)
+    print("Add %s to REPOS in tools/macky_cli/repos.py and run `macky repos sync --repo %s --apply` for its labels." % (repo, repo))
     print("No git init. Steps 3 to 7 of 'Juego nuevo' are still open (analysis, owners, symptoms, org README, test script).")
     return 0

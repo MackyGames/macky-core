@@ -1,0 +1,23 @@
+# Repo kit (macky-core `macky repos sync`). Weekly, grouped, 7-day cooldown.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels: ["dependencies"]
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: "/infra/cache-worker"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels: ["dependencies"]
+    groups:
+      npm-infra-cache-worker:
+        patterns: ["*"]

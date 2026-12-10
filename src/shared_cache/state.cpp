@@ -2,7 +2,11 @@
 
 #include "macky/pipeline_key.hpp"
 
+#if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
+#else
+#include <openssl/sha.h>  // Linux: only the CI seed tools (tools/ci/build_seed_tools.sh)
+#endif
 #include <zlib.h>
 
 #include <cstdio>
@@ -41,10 +45,14 @@ uint64_t Fnv64(const std::string& s) {
 }
 
 std::string Sha256Hex(const std::string& data) {
-    unsigned char d[CC_SHA256_DIGEST_LENGTH];
+    unsigned char d[32];
+#if defined(__APPLE__)
     CC_SHA256(data.data(), static_cast<CC_LONG>(data.size()), d);
-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) std::snprintf(hex + 2 * i, 3, "%02x", d[i]);
+#else
+    SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(), d);
+#endif
+    char hex[2 * 32 + 1];
+    for (int i = 0; i < 32; ++i) std::snprintf(hex + 2 * i, 3, "%02x", d[i]);
     return hex;
 }
 

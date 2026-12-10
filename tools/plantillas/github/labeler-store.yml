@@ -1,0 +1,16 @@
+# actions/labeler config (pr-labeler.yml): area labels from the paths a PR touches. macky-store.
+area:ux:
+  - changed-files:
+      - any-glob-to-any-file: ["**/*.swift", "**/*.xcstrings", "**/Assets.xcassets/**"]
+area:stores:
+  - changed-files:
+      - any-glob-to-any-file: ["**/Store*/**", "**/Install*/**"]
+area:kb:
+  - changed-files:
+      - any-glob-to-any-file: ["docs/**", "*.md"]
+area:tooling:
+  - changed-files:
+      - any-glob-to-any-file: ["tools/**", "scripts/**", ".github/**", "Package.swift", "**/*.xcodeproj/**"]
+ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/workflows/**"]
