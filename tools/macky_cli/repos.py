@@ -28,8 +28,9 @@ REPOS = {
     "macky-store": {"kind": "store"},
     "steam-bridge": {"kind": "bridge"},
     "xbox-bridge": {"kind": "bridge"},
-    # Vendored FreeSO (third-party engine with its own DLLs and content); reviewed by hand.
-    "sims1-engine-arm": {"kind": "engine", "allow": "^src/FreeSO/"},
+    # Vendored FreeSO (third-party engine with its own DLLs and content) and a prebuilt FFmpeg
+    # xcframework; reviewed by hand.
+    "sims1-engine-arm": {"kind": "engine", "allow": "^src/(FreeSO|SimsInstaller/Vendor)/"},
 }
 GAMES = ["sims2-mac", "sims1-mac", "gta6-mac", "aomretold-mac", "tigger-mac", "simslifestories-mac", "planetzoo2-mac",
          "lilostitch-mac", "donaldduck-mac", "zootycoon2-mac", "tarzan-mac", "pop-trilogy-mac", "nfsu2-mac"]
