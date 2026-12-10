@@ -12,6 +12,7 @@
 #include "macky/x64_recomp/x64_native_abi.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -449,20 +450,25 @@ bool DecodeFunction(const Image& img, const Roots& roots, uint64_t entry, size_t
         if (!f.insns.count(*it)) it = f.leaders.erase(it);
         else ++it;
     }
-    // Budget segments: a block is cut every kSegment instructions and every leader is an entry. A budget
-    // check that fails exits to the interpreter at its own address, which runs up to the scheduler event
-    // and comes back at the next entry: at most one segment is interpreted per event, not a whole loop body.
+    // Budget segments: a budget check that fails exits to the interpreter at its own address, which runs up
+    // to the scheduler event and comes back at the next entry. So entries are kept about every 32
+    // instructions (in address order), reusing leaders where possible: at most a segment is interpreted per
+    // event, not a whole loop body. Making every leader an entry did the same but each entry is a case of
+    // the function's entry switch, and clang's time grows fast with them (one AoM function: 26 s against 6 s).
     {
-        constexpr uint32_t kSegment = 32;
+        constexpr uint32_t kReuse = 24, kForce = 40;
         uint32_t run = 0;
         for (const auto& [va, d] : f.insns) {
-            if (f.leaders.count(va) || run >= kSegment) {
+            const bool leader = f.leaders.count(va) != 0;
+            if (f.resume.count(va) && leader) {
+                run = 0;
+            } else if ((leader && run >= kReuse) || run >= kForce) {
                 f.leaders.insert(va);
+                f.resume.insert(va);
                 run = 0;
             }
             ++run;
         }
-        f.resume.insert(f.leaders.begin(), f.leaders.end());
     }
     f.ok = !f.insns.empty() && f.insns.begin()->second.len != 0;
     return f.ok;
@@ -497,6 +503,7 @@ public:
     FnEmitter(Ctx& c, const FnCode& f, std::string& out) : c_(c), f_(f), o_(out) {}
 
     void Emit() {
+        const size_t start = o_.size();
         const std::string name = "F_" + HexName(f_.entry);
         o_ += "int " + name + "(X64State* __restrict sp) {\n  X64State& s = *sp;\n"
               "  if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < s.host_stack_guard, 0)) return kX64ExitInterp;\n"
@@ -531,6 +538,7 @@ public:
         }
         CloseCheck();
         o_ += "}\n";
+        DeclarePointers(start);
     }
 
 private:
@@ -544,10 +552,33 @@ private:
     uint32_t kcount_ = 0;
     bool reopen_ = false;        // the next instruction starts a budget check (after an interpreter step)
 
+    // "uint8_t* v = MX_P(a, n, w, rp);" -> "MX_PD(v, a, n, w, rp);" in this function's text (the emitters
+    // build memory operands as expressions; the module only has the statement form).
+    void DeclarePointers(size_t start) {
+        static const std::string kDecl = "uint8_t* ";
+        std::string out;
+        out.reserve(o_.size() - start);
+        size_t i = start, last = start;
+        while ((i = o_.find(kDecl, i)) != std::string::npos) {
+            size_t j = i + kDecl.size(), k = j;
+            while (k < o_.size() && (std::isalnum(static_cast<unsigned char>(o_[k])) || o_[k] == '_')) ++k;
+            size_t m = std::string::npos;
+            if (o_.compare(k, 9, " = MX_PA(") == 0) m = k + 9;
+            else if (o_.compare(k, 8, " = MX_P(") == 0) m = k + 8;
+            if (m == std::string::npos) { i = k; continue; }
+            out.append(o_, last, i - last);
+            out += "MX_PD(";
+            out.append(o_, j, k - j);
+            out += ", ";
+            last = i = m;
+        }
+        out.append(o_, last, std::string::npos);
+        o_.replace(start, std::string::npos, out);
+    }
     void OpenCheck(uint64_t va) {
         o_ += "  if (__builtin_expect(s.icount + ";
         kpos_ = o_.size();
-        o_ += "          > s.budget, 0)) { MX_SPILL(); s.rip = " + Hex(va) + "; return kX64ExitInterp; }\n";
+        o_ += "          > s.budget, 0)) return mx_xc(s, " + Hex(va) + ", 0, kX64ExitInterp, MXFA);\n";
         kcount_ = 0;
     }
     void CloseCheck() {
@@ -751,15 +782,19 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
             return;
         case Flow::CallInd: {
             ++c_.st.native;
-            if (d.Mem()) CallTo("mx_ld64(" + P(8, false) + ")", 0);
+            if (d.Mem()) {
+                o_ += "  { uint8_t* pt_ = " + P(8, false) + ";\n";
+                CallTo("mx_ld64(pt_)", 0);
+                o_ += "  }\n";
+            }
             else CallTo(Rd(d.rm, 64), 0);
             return;
         }
         case Flow::JmpInd: {
             ++c_.st.native;
             // Switch tables and computed jumps: the executor runs from the target until this frame returns.
-            const std::string t_ = d.Mem() ? "mx_ld64(" + P(8, false) + ")" : Rd(d.rm, 64);
-            o_ += "  { uint64_t t_ = " + t_ + "; s.icount += " + std::to_string(pend_ + 1) + "; ic_ = 0; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
+            const std::string t_ = d.Mem() ? "uint8_t* pt_ = " + P(8, false) + "; uint64_t t_ = mx_ld64(pt_);" : "uint64_t t_ = " + Rd(d.rm, 64) + ";";
+            o_ += "  { " + t_ + " s.icount += " + std::to_string(pend_ + 1) + "; ic_ = 0; uint8_t* q_ = mx_tr(s, r4, 8, 0); if (!q_) MX_X(t_, kX64Exit)\n"
                   "    uint64_t ra_ = mx_ld64(q_); MX_SPILL(); s.rip = " + Hex(d.va) + "; int st_ = s.call(&s, t_, ra_, r4 + 8); if (st_) return st_; return kX64Ret; }\n";
             return;
         }
@@ -1137,6 +1172,13 @@ bool FnEmitter::Sse(const struct Insn& d) {
     }
     if (pfx != 0x66) return false;
     if (d.map == 2 && o == 0x00) return Bin("mx_pshufb(a_, b_)");
+    if (d.map == 3 && o >= 0x0C && o <= 0x0E) { // blendps / blendpd / pblendw: lane i from src when imm bit i
+        const int lanes = o == 0x0C ? 4 : o == 0x0D ? 2 : 8;
+        const char* t = o == 0x0C ? "mxd" : o == 0x0D ? "mxq" : "mxw";
+        std::string idx;
+        for (int k = 0; k < lanes; ++k) idx += (k ? ", " : "") + std::to_string(((imm >> k) & 1) ? lanes + k : k);
+        return Bin(std::string("(mxq)__builtin_shufflevector((") + t + ")a_, (" + t + ")b_, " + idx + ")");
+    }
     if (d.map == 3 && o == 0x0F) { // palignr: bytes imm.. of (dst:src)
         if (imm >= 32) return Bin("(mxq){0, 0}");
         std::string idx, mask;
@@ -1318,9 +1360,17 @@ template <int W> MXI uint64_t mx_imul(uint64_t a, uint64_t b, MXF) {
 #define MX_LOCALS uint64_t &r0 = s.gpr[0], &r1 = s.gpr[1], &r2 = s.gpr[2], &r3 = s.gpr[3], &r4 = s.gpr[4], &r5 = s.gpr[5], &r6 = s.gpr[6], &r7 = s.gpr[7], \
     &r8 = s.gpr[8], &r9 = s.gpr[9], &r10 = s.gpr[10], &r11 = s.gpr[11], &r12 = s.gpr[12], &r13 = s.gpr[13], &r14 = s.gpr[14], &r15 = s.gpr[15]; \
     bool cf, pf, af, zf, sf, of; MX_LOAD();
-#define MX_X(rp, code) { s.icount += ic_; MX_SPILL(); s.rip = (rp); return (code); }
-#define MX_P(ea, n, w, rp) ({ uint8_t* q0_ = mx_tr(s, (ea), (n), (w)); if (__builtin_expect(q0_ == 0, 0)) MX_X(rp, kX64ExitInterp); q0_; })
-#define MX_PA(ea, n, w, rp) MX_P(ea, n, w, rp)
+// Exits (one per memory access and per budget check) call one cold out-of-line routine: packing the flags
+// inline at every site was a large share of the module's IR (about 10 % of the compile time).
+static __attribute__((noinline, cold)) int mx_xc(X64State& s, uint64_t rp, uint32_t ic, int code, bool cf, bool pf, bool af,
+                                                  bool zf, bool sf, bool of) {
+    s.icount += ic; MX_SPILL(); s.rip = rp; return code;
+}
+#define MX_X(rp, code) { return mx_xc(s, (rp), ic_, (code), MXFA); }
+// Declares v = the host address of [ea, ea + n) or leaves for the interpreter. A statement, not a statement
+// expression: clang gives each ({ ... }) result its own temporary, and with the entry switch every one of
+// them became phi nodes in hundreds of blocks (300,000 in one AoM function, most of its compile time).
+#define MX_PD(v, ea, n, w, rp) uint8_t* v = mx_tr(s, (ea), (n), (w)); if (__builtin_expect(v == 0, 0)) MX_X(rp, kX64ExitInterp)
 )PRE";
     return p;
 }

@@ -149,10 +149,12 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     struct Unit {
         fs::path src, obj;
         bool dirty = false;
+        size_t bytes = 0;
     };
     std::vector<Unit> units;
     auto add_unit = [&](const std::string& name, const std::string& content) {
         Unit u{wd / (name + ".cpp"), wd / (name + ".o")};
+        u.bytes = content.size();
         if (!WriteIfChanged(u.src, content, changed)) return false;
         u.dirty = changed || header_changed || !fs::exists(u.obj, ec);
         units.push_back(u);
@@ -183,6 +185,12 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     std::cout << "  " << units.size() << " translation units (" << mod.chunks.size() << " chunks of <= " << chunk_funcs
               << " functions + dispatch), " << dirty << " to compile with " << workers << " jobs\n" << std::flush;
 
+    // Biggest sources first (their compile time grows faster than their size): the long ones start right
+    // away instead of running alone at the end.
+    std::vector<size_t> order(units.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return units[a].bytes > units[b].bytes; });
+
     const auto t_cc = std::chrono::steady_clock::now();
     std::atomic<size_t> next{0}, done{0};
     std::atomic<bool> failed{false};
@@ -191,7 +199,7 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     for (unsigned w = 0; w < workers; ++w) {
         pool.emplace_back([&]() {
             for (size_t i; (i = next.fetch_add(1)) < units.size() && !failed.load();) {
-                const Unit& u = units[i];
+                const Unit& u = units[order[i]];
                 if (!u.dirty) continue;
                 const fs::path log = fs::path(u.obj).replace_extension(".log");
                 const fs::path tmp_obj = fs::path(u.obj).replace_extension(".o.tmp");
