@@ -85,6 +85,7 @@ macky.prepare.tools_why = Om snel te draaien heeft deze Mac de Command Line Tool
 macky.prepare.tools_missing = Zonder de Command Line Tools draait het spel trager. Druk op Spatie om toch te spelen.
 macky.prepare.tools_waiting = Wachten tot het installatieprogramma van Apple klaar is…
 macky.prepare.failed = De native code kon niet worden gebouwd ({0}). Het spel draait in trage modus.
+macky.prepare.first_time = Alleen de eerste keer: de snelle versie van het spel wordt voor deze Mac gebouwd. Latere starts zijn direct klaar.
 macky.close.title = {0} heeft niet gereageerd op het verzoek om af te sluiten
 macky.close.body = Misschien is het nog bezig of toont het zijn eigen melding om op te slaan. Als je nu afsluit, ga je alles kwijt wat je niet hebt opgeslagen.
 macky.close.wait = Blijven wachten

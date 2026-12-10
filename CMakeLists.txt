@@ -173,6 +173,12 @@ add_library(macky_core STATIC
     src/shared_cache/shared_cache.cpp
     src/shared_cache/shared_cache.mm
     src/shared_cache/seed_update.cpp
+    src/game_host/game_launch.cpp
+    src/game_host/sdl_cursor.cpp
+    src/game_host/close_flow.cpp
+    src/game_host/x86_game_host.cpp
+    src/game_host/prepare_screen.cpp
+    src/game_host/boot_screen_d3d9.cpp
     src/shared_cache/state.cpp
     src/shared_cache/ed25519.cpp
     src/prepare/prepare.cpp
@@ -1027,6 +1033,12 @@ if(MACKY_BUILD_TESTS)
     target_compile_definitions(test_close_request PRIVATE MACKY_CORE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(test_close_request PRIVATE -UNDEBUG)
     add_test(NAME close_request COMMAND test_close_request)
+
+    # Game host glue taken from sims2-mac (launch.cfg, per-exe names, atomic writes, input mapping).
+    add_executable(test_game_host tests/test_game_host.cpp)
+    target_link_libraries(test_game_host PRIVATE macky_core)
+    target_compile_options(test_game_host PRIVATE -UNDEBUG)
+    add_test(NAME game_host COMMAND test_game_host)
 
     add_executable(test_window_layer tests/test_window_layer.mm)
     set_source_files_properties(tests/test_window_layer.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")

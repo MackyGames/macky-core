@@ -85,6 +85,7 @@ macky.prepare.tools_why = Aby hra běžela rychle, potřebuje tento Mac Command 
 macky.prepare.tools_missing = Bez Command Line Tools hra běží pomaleji. Stiskni mezerník a hraj i tak.
 macky.prepare.tools_waiting = Čekám na dokončení instalátoru Applu…
 macky.prepare.failed = Nativní kód se nepodařilo sestavit ({0}). Hra poběží v pomalém režimu.
+macky.prepare.first_time = Jen poprvé: pro tento Mac se sestavuje rychlá verze hry. Další spuštění jsou okamžitá.
 macky.close.title = {0} neodpověděla na požadavek k zavření
 macky.close.body = Možná je ještě zaneprázdněná nebo zobrazuje vlastní dotaz na uložení. Pokud ji zavřeš teď, přijdeš o vše, co jsi neuložil(a).
 macky.close.wait = Dál čekat

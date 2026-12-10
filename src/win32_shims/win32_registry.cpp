@@ -1140,3 +1140,13 @@ LSTATUS RegGetValueW(HKEY hKey, const char16_t* lpSubKey, const char16_t* lpValu
 }
 
 } // namespace macky
+
+namespace macky {
+
+void EnableHkcuPersistenceIn(const std::string& state_dir) {
+    Win32Registry::Instance().EnableHkcuPersistence(state_dir + "/registry_hkcu.json");
+    // Guest writes are written through already; this covers any exit path that runs atexit.
+    std::atexit([] { Win32Registry::Instance().FlushHkcu(); });
+}
+
+} // namespace macky
