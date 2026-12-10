@@ -465,7 +465,7 @@ private:
     }
     void Log(ShaderStage stage, size_t size, const std::string& why) {
         if (logged_.fetch_add(1) < 16)
-            std::fprintf(stderr, "[dxil] %s shader (%zu bytes) sin traducir: %s\n", ShaderStageName(stage), size,
+            std::fprintf(stderr, "[dxil] %s shader (%zu bytes) not translated: %s\n", ShaderStageName(stage), size,
                          why.c_str());
     }
     std::string PathFor(uint64_t key) const {

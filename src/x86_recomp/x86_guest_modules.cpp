@@ -3,7 +3,7 @@
 // DllMain) and host-implemented DLLs (RegisterHostModule: a guest image with a PE header and an
 // export table whose stubs jump to host handlers, e.g. steamclient.dll over steam_bridge).
 //
-// What Windows does and this file follows (docs/sintomas.md, "Cargador de DLL del juego"):
+// What Windows does and this file follows (docs/sintomas.md, row on `LoadLibrary` of a DLL the game ships):
 //  - A DLL maps at its preferred ImageBase when that range is free; otherwise anywhere, with the
 //    .reloc HIGHLOW fixups applied (a DLL without .reloc that cannot go home fails to load).
 //  - Imports bind before anything runs; static imports of the exe load before its entry point and

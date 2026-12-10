@@ -1633,7 +1633,7 @@ bool ApplyKeepDownloadedOnce(const std::vector<std::string>& folders, const std:
         }
         fs::create_directories(folder, ec);
         if (::setxattr(folder.c_str(), kPinAttribute, "1", 1, 0, 0) != 0) {
-            std::fprintf(stderr, "[macky-core] no se pudo marcar \"%s\" como Mantener descargado (errno %d)\n",
+            std::fprintf(stderr, "[macky-core] could not mark \"%s\" as Keep Downloaded (errno %d)\n",
                          folder.c_str(), errno);
             all_ok = false;
         }

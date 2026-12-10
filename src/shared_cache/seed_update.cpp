@@ -60,41 +60,41 @@ bool ReadSig(const std::string& hex, ed25519::Signature* sig) {
 bool ParseManifest(const std::string& json, Manifest* m, std::string* error) {
     Reader r{json};
     auto fail = [&](const char* e) { if (error) *error = e; return false; };
-    if (!r.eat('{')) return fail("version.json no es un objeto");
+    if (!r.eat('{')) return fail("version.json is not an object");
     bool first = true, files_seen = false;
     std::set<std::string> keys;
     while (!r.eat('}')) {
-        if (!first && !r.eat(',')) return fail("version.json mal formado");
+        if (!first && !r.eat(',')) return fail("malformed version.json");
         first = false;
         std::string k;
-        if (!r.str(&k) || !r.eat(':')) return fail("version.json mal formado");
-        if (!keys.insert(k).second) return fail("clave repetida");
+        if (!r.str(&k) || !r.eat(':')) return fail("malformed version.json");
+        if (!keys.insert(k).second) return fail("repeated key");
         if (k == "format" || k == "version") {
             uint64_t v;
-            if (!r.num(&v)) return fail("numero invalido");
+            if (!r.num(&v)) return fail("invalid number");
             if (k == "format") m->format = static_cast<int>(v); else m->version = v;
         } else if (k == "game_id" || k == "exe_sha256" || k == "date") {
             std::string v;
-            if (!r.str(&v)) return fail("texto invalido");
+            if (!r.str(&v)) return fail("invalid text");
             (k == "game_id" ? m->game_id : k == "exe_sha256" ? m->exe_sha256 : m->date) = v;
         } else if (k == "files") {
-            if (!r.eat('{')) return fail("files invalido");
+            if (!r.eat('{')) return fail("invalid files");
             bool f1 = true;
             while (!r.eat('}')) {
-                if (!f1 && !r.eat(',')) return fail("files mal formado");
+                if (!f1 && !r.eat(',')) return fail("malformed files");
                 f1 = false;
                 std::string name, sha;
-                if (!r.str(&name) || !r.eat(':') || !r.str(&sha)) return fail("files mal formado");
+                if (!r.str(&name) || !r.eat(':') || !r.str(&sha)) return fail("malformed files");
                 m->files[name] = sha;
             }
             files_seen = true;
         } else {
-            return fail("clave desconocida en version.json");
+            return fail("unknown key in version.json");
         }
     }
     r.ws();
-    if (r.i != json.size()) return fail("basura despues de version.json");
-    if (m->format != kFormat) return fail("formato de semilla no soportado");
+    if (r.i != json.size()) return fail("garbage after version.json");
+    if (m->format != kFormat) return fail("unsupported seed format");
     if (!files_seen || m->game_id.empty() || m->version == 0 || !std::regex_match(m->exe_sha256, kShaRe)) return fail("version.json incompleto");
     return true;
 }
@@ -112,31 +112,31 @@ static Result Reject(const std::string& why) { Result r; r.status = Status::Reje
 static bool Precheck(const Config& cfg, const std::string& vjson, const std::string& sig_text, Manifest* m, Result* res) {
     ed25519::PublicKey pk;
     ed25519::Signature sig;
-    if (!ed25519::FromHex(cfg.public_key_hex, pk.data(), 32)) { *res = Reject("clave publica invalida"); return false; }
+    if (!ed25519::FromHex(cfg.public_key_hex, pk.data(), 32)) { *res = Reject("invalid public key"); return false; }
     if (!ReadSig(sig_text, &sig) || !ed25519::Verify(pk, reinterpret_cast<const uint8_t*>(vjson.data()), vjson.size(), sig)) {
-        *res = Reject("firma invalida");
+        *res = Reject("invalid signature");
         return false;
     }
     std::string err;
     if (!ParseManifest(vjson, m, &err)) { *res = Reject(err); return false; }
-    if (m->game_id != cfg.game_id) { *res = Reject("la semilla es de otro juego"); return false; }
-    if (m->exe_sha256 != cfg.exe_sha256) { *res = Reject("la semilla es de otro ejecutable"); return false; }
+    if (m->game_id != cfg.game_id) { *res = Reject("the seed is for another game"); return false; }
+    if (m->exe_sha256 != cfg.exe_sha256) { *res = Reject("the seed is for another executable"); return false; }
     const uint64_t local = LocalVersion(cfg.state_dir);
     res->version = m->version;
     if (m->version < local) { *res = Reject("version no monotonica (rollback)"); res->version = m->version; return false; }
-    if (m->version == local) { res->status = Status::UpToDate; res->message = "al dia"; return false; }
+    if (m->version == local) { res->status = Status::UpToDate; res->message = "up to date"; return false; }
     for (const auto& [name, sha] : m->files) {
-        if (!kAllowedFiles.count(name)) { *res = Reject("archivo no esperado en version.json: " + name.substr(0, 40)); return false; }
-        if (!std::regex_match(sha, kShaRe)) { *res = Reject("sha256 invalido en version.json"); return false; }
+        if (!kAllowedFiles.count(name)) { *res = Reject("unexpected file in version.json: " + name.substr(0, 40)); return false; }
+        if (!std::regex_match(sha, kShaRe)) { *res = Reject("invalid sha256 in version.json"); return false; }
     }
     return true;
 }
 
 Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>& files) {
     Result res;
-    if (cfg.public_key_hex.empty()) { res.message = "sin clave publica: semillas desactivadas"; return res; }
+    if (cfg.public_key_hex.empty()) { res.message = "no public key: seeds disabled"; return res; }
     const auto vj = files.find(kVersionFile), sg = files.find(kSigFile);
-    if (vj == files.end() || sg == files.end()) return Reject("faltan version.json o su firma");
+    if (vj == files.end() || sg == files.end()) return Reject("version.json or its signature is missing");
     Manifest m;
     if (!Precheck(cfg, vj->second, sg->second, &m, &res)) return res;
     res = Result{};
@@ -145,7 +145,7 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
     // Every listed file must be present and match its sha256.
     for (const auto& [name, sha] : m.files) {
         const auto f = files.find(name);
-        if (f == files.end()) return Reject("falta " + name);
+        if (f == files.end()) return Reject("missing " + name);
         if (Sha256Hex(f->second) != sha) return Reject("sha256 de " + name + " no coincide");
     }
 
@@ -159,28 +159,28 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
             if (l.empty() || l[0] == '#') continue;
             ++lines;
             PipelineKey k;
-            if (!ParsePipelineKey(l, &k)) return Reject("linea P2 invalida en la semilla");
+            if (!ParsePipelineKey(l, &k)) return Reject("invalid P2 line in the seed");
         }
         pso = NormalizedPsoLines(text);
     }
     std::string bits, edges_text;
     std::vector<std::string> edges;
     if (m.files.count(kExecFile)) {
-        if (!Gunzip(files.at(kExecFile), kMaxCoverage, &bits) || bits.empty()) return Reject("exec.bin.gz invalido");
+        if (!Gunzip(files.at(kExecFile), kMaxCoverage, &bits) || bits.empty()) return Reject("invalid exec.bin.gz");
     }
     if (m.files.count(kEdgesFile)) {
-        if (!Gunzip(files.at(kEdgesFile), kMaxCoverage, &edges_text)) return Reject("edges.txt.gz invalido");
+        if (!Gunzip(files.at(kEdgesFile), kMaxCoverage, &edges_text)) return Reject("invalid edges.txt.gz");
         std::istringstream is(edges_text);
         for (std::string l; std::getline(is, l);) {
-            if (!IsEdgeLine(l)) return Reject("arista invalida en la semilla");
+            if (!IsEdgeLine(l)) return Reject("invalid edge in the seed");
             edges.push_back(l);
         }
-        if (bits.empty()) return Reject("aristas sin exec.bin");
+        if (bits.empty()) return Reject("edges without exec.bin");
     }
     std::string local_bits;
     if (!bits.empty() && !cfg.coverage_dir.empty()) {
         if (ReadFile(Join(cfg.coverage_dir, "exec.bin"), &local_bits) && !local_bits.empty() && local_bits.size() != bits.size())
-            return Reject("exec.bin de la semilla no encaja con el mapa local");
+            return Reject("the seed's exec.bin does not match the local map");
     }
 
     // Apply. PSO: append the lines the local list lacks (the list only grows) and mark them as known,
@@ -240,17 +240,17 @@ Result ApplyPackage(const Config& cfg, const std::map<std::string, std::string>&
     }
     WriteAtomic(CacheDir(cfg.state_dir) / "seed_version.txt", std::to_string(m.version) + "\n");
     res.status = Status::Applied;
-    res.message = "semilla aplicada";
+    res.message = "seed applied";
     return res;
 }
 
 Result Update(const Config& cfg, const HttpGet& get) {
     Result res;
-    if (cfg.public_key_hex.empty() || cfg.base_url.empty()) { res.message = "semillas desactivadas"; return res; }
+    if (cfg.public_key_hex.empty() || cfg.base_url.empty()) { res.message = "seeds disabled"; return res; }
     std::map<std::string, std::string> files;
     if (!get(cfg.base_url + kVersionFile, &files[kVersionFile]) || !get(cfg.base_url + kSigFile, &files[kSigFile])) {
         res.status = Status::NetworkError;
-        res.message = "sin red o sin semilla publicada";
+        res.message = "no network or no published seed";
         return res;
     }
     Manifest m;
@@ -267,8 +267,8 @@ std::map<std::string, std::string> BuildPackage(const std::string& game_id, cons
     std::map<std::string, std::string> out;
     auto fail = [&](const char* e) { if (error) *error = e; return std::map<std::string, std::string>{}; };
     ed25519::Seed seed;
-    if (!ed25519::FromHex(seed_hex, seed.data(), 32)) return fail("clave privada invalida (64 hex)");
-    if (!std::regex_match(exe_sha256, kShaRe) || game_id.empty() || version == 0) return fail("datos de publicacion invalidos");
+    if (!ed25519::FromHex(seed_hex, seed.data(), 32)) return fail("invalid private key (64 hex)");
+    if (!std::regex_match(exe_sha256, kShaRe) || game_id.empty() || version == 0) return fail("invalid publishing data");
     std::map<std::string, std::string> files;
     const auto psos = NormalizedPsoLines(pso_text);
     if (!psos.empty()) {
@@ -286,7 +286,7 @@ std::map<std::string, std::string> BuildPackage(const std::string& game_id, cons
         if (!Gzip(ok_edges, &gz)) return fail("no se pudo comprimir edges.txt");
         files[kEdgesFile] = gz;
     }
-    if (files.empty()) return fail("no hay nada que publicar");
+    if (files.empty()) return fail("nothing to publish");
     std::string vj = "{\"format\":" + std::to_string(kFormat) + ",\"game_id\":" + JsonStr(game_id) + ",\"exe_sha256\":" + JsonStr(exe_sha256) +
                      ",\"version\":" + std::to_string(version) + ",\"date\":" + JsonStr(date) + ",\"files\":{";
     bool first = true;

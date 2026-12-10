@@ -112,15 +112,16 @@ FrameStats ComputeFrameStats(const std::vector<uint64_t>& stamps_ns, double budg
 
 // ---- Functions the emulation does not implement yet, found in the log ----
 // The forms the sources print today (grep of src/, 2026-12):
-//   "[d3d12] pendiente (una vez): X"                 d3d12_device.cpp
-//   "[x64 d3d12] pendiente: X -> 0x80004001"         x64_d3d12_bridge.cpp (HRESULT cut)
-//   "[x64 user32] pendiente: X"                      x64_shims_user32_windows.cpp
-//   "[dxil] pendiente: vertex shader (123 bytes) sin traducir: why"   dxil_translator.cpp
-//   "[dinput8] Foo(0x1c): pendiente, ..."            x86_dinput8.cpp (key = the function name)
-//   "[registro] falta clave|valor X"                 win32_registry.cpp
+//   "[d3d12] pending (once): X"                      d3d12_device.cpp
+//   "[x64 d3d12] pending: X -> 0x80004001"           x64_d3d12_bridge.cpp (HRESULT cut)
+//   "[x64 user32] pending: X"                        x64_shims_user32_windows.cpp
+//   "[dxil] pending: vertex shader (123 bytes) not translated: why"   dxil_translator.cpp
+//   "[dinput8] Foo(0x1c): pending, ..."              x86_dinput8.cpp (key = the function name)
+//   "[registro] missing key|value X"                 win32_registry.cpp
 //   "... UnsupportedImport ... unsupported import DLL!Func" (X64StopReasonName + result.error;
 //      key = "UnsupportedImport DLL!Func"), "Unsupported wrapped import: X" (x86)
 //   "... not implemented" / "no implementado"       d3d12_device.cpp, x64 syscalls, dinput8
+// The Spanish forms older builds printed ("pendiente", "falta", "no implementado") are still read.
 // The tag in brackets is kept (it says who is missing what) and the variable parts are normalised
 // (NormalizePendingText), so the same gap reported at another address counts once. Returns true and
 // the key when the line is one of them.

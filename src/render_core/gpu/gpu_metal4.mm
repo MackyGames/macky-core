@@ -2212,7 +2212,7 @@ std::unique_ptr<GpuDevice> GpuDevice::Create() {
             return nullptr;
         }
         ci->options = [MTLCompileOptions new];
-        ci->options.mathMode = MTLMathModeSafe;   // acción A3: IEEE semantics like D3D
+        ci->options.mathMode = MTLMathModeSafe;   // action A3: IEEE semantics like D3D
         I.compiler.reset(new GpuCompiler(std::move(ci)));
 
         I.ring_pool = std::make_unique<RingPool>();

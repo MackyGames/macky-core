@@ -1547,7 +1547,7 @@ void DiscardLogFrame(Script& s, Env& env) {
     s.Host([] {
         const std::string log = cap.End();
         const bool ok = log.find("[x86 D3D9 descartes]") != std::string::npos &&
-                        log.find("shaders sin traducir 1 de ") != std::string::npos &&
+                        log.find("untranslated shaders 1 of ") != std::string::npos &&
                         log.find("ps_2_0: texm3x*pad outside ps_1_1..1_3: shaders=1 draws=2") != std::string::npos &&
                         log.find("ej: texm3x*pad outside ps_1_1..1_3 @texm3x2pad#0") != std::string::npos &&
                         log.find("shader_fail=2") != std::string::npos;
@@ -4255,7 +4255,7 @@ void BuildCopyGpuScript(Script& s, Env& env) {
     });
 }
 
-// ---- Lote B pendientes + Queries (Q-01..Q-03):
+// ---- Batch B pending items + Queries (Q-01..Q-03):
 //  * StretchRect between depth-stencil surfaces as a GPU blit (depth copied, in order with the
 //    draws) and its D3D9 restrictions (same format, whole surface, outside BeginScene);
 //  * D3DTEXF_LINEAR on the CPU path of StretchRect (soft device), same texel-centre bilinear as

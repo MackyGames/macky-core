@@ -2107,7 +2107,7 @@ uint32_t D3D12Device::GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYP
 }
 
 void D3D12Device::Pending(const std::string& what) {
-    if (pending_[what]++ == 0) std::fprintf(stderr, "[d3d12] pendiente (una vez): %s\n", what.c_str());
+    if (pending_[what]++ == 0) std::fprintf(stderr, "[d3d12] pending (once): %s\n", what.c_str());
 }
 
 std::unique_ptr<D3D12RootSignature> D3D12Device::CreateRootSignature(const RootSignatureDesc& desc) {

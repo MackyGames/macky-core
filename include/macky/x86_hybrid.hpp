@@ -301,7 +301,7 @@ public:
     // every timer API (timeGetTime, GetTickCount, QueryPerformanceCounter) agrees with the others.
     // Under ClockPolicy::kWallSync a time query first catches the clock up to the host's.
     uint64_t VirtualMicros();
-    // How the virtual clock relates to the host's (docs/sintomas.md, "El video del logo de EA").
+    // How the virtual clock relates to the host's (docs/sintomas.md, row on intro videos in slow motion).
     // kDeterministic (default; tests, MACKY_CLOCK=det): steps / 1000 plus jumps to the next event
     // when every thread idles. Never reads the host clock, so a run is reproducible, but a host
     // slower than 1000 steps/us plays everything (video, audio, timers) in slow motion, and an
@@ -317,7 +317,7 @@ public:
     // same points as (1), a lead built by a host faster than 1000 steps/us (native code) is taken
     // back, past kMaxBusyLeadUs (1 ms): a faster host is a faster CPU, not a faster clock. Without
     // it the guest ran at 1.3-1.9x while loading and the never-waiting audio pump dropped the lead
-    // (docs/sintomas.md, "La música chasquea"). What is left at idle is paid back, at most kMaxLeadUs.
+    // (docs/sintomas.md, row on music that crackles). What is left at idle is paid back, at most kMaxLeadUs.
     enum class ClockPolicy { kDeterministic, kWallSync };
     void SetClockPolicy(ClockPolicy policy) { clock_policy_ = policy; }
     ClockPolicy GetClockPolicy() const { return clock_policy_; }

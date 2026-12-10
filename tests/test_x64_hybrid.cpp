@@ -2386,7 +2386,7 @@ void TestAomClockFlag() {
     std::cout << "[x64_hybrid] AoMRT_s.exe athens.dat clock check keeps its flag with the host clock OK" << std::endl;
 }
 
-// ---- guest threads (pasos 1-3 del estudio de hilos): real guest threads under the serial token ----
+// ---- guest threads (steps 1-3 of the guest threads study): real guest threads under the serial token ----
 namespace thr {
 
 constexpr uint64_t kSlots = kData;          // handles and results, 8 bytes each (kData .. kData + 0x7F0)

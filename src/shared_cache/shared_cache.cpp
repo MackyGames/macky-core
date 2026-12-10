@@ -35,7 +35,7 @@ std::map<std::string, std::string> ReadCfg(const std::string& state_dir) {
 }
 
 bool WriteCfg(const std::string& state_dir, const std::map<std::string, std::string>& m) {
-    std::string text = "# caché compartida (opt-in): consent=yes|no. Se cambia en Ayuda > Compartir caché de compilación.\n";
+    std::string text = "# shared cache (opt-in): consent=yes|no. Change it in Help > Share compilation cache.\n";
     for (const auto& [k, v] : m) text += k + "=" + v + "\n";
     return WriteAtomic(fs::path(state_dir) / "cache_compartida.cfg", text);
 }

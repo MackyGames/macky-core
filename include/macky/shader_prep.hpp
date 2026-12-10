@@ -1,6 +1,6 @@
 #pragma once
 
-// macky::prep: the one "Preparando el juego" module every game uses (D3D9 now, D3D12 next).
+// macky::prep: the one "Preparing the game" module every game uses (D3D9 now, D3D12 next).
 // Pure C++17 header; implementation in src/shader_prep/. Guide in Spanish:
 // docs/preparacion-y-cache.md.
 //
@@ -10,7 +10,7 @@
 //   2. Call PrepareD3D9() / PrepareDxil() on every start. There is no "done" stamp: a warm start
 //      only checks that each output file exists and costs milliseconds (NX2Apple, "The prepare
 //      step": a stamp would skip the step exactly when the system dropped the cache).
-//   3. Show its "Preparando el juego" screen only from RunOptions::on_progress: it is called only
+//   3. Show its "Preparing the game" screen only from RunOptions::on_progress: it is called only
 //      once ScreenRule says the step is slow enough to deserve one.
 //
 // Pieces any other cache can reuse (the Metal backend and the D3D12 path use them too):
@@ -20,7 +20,7 @@
 //   ToolIdentity   path + size + mtime of an external converter, as a cache-key digest.
 //   CompileGuard   crash memory around risky compiles + the 60 s cap for async compiles.
 //
-// Files on disk (all under the game's cache dir in ~/Library/Application Support/MackyGames/<Juego>/,
+// Files on disk (all under the game's cache dir in ~/Library/Application Support/MackyGames/<Game>/,
 // never inside the .app, never committed except the manifest):
 //   <cache>/msl/<translator id>/<hash>.metal     D3D9 path output (one MSL file per shader)
 //   <cache>/msl/<translator id>/negative.tsv     D3D9 failures
@@ -59,7 +59,7 @@ std::string D3D9TranslatorIdentity();
 std::string Sha256Hex(const void* data, size_t size); // 64 lowercase hex digits
 std::string Hex64(uint64_t v);                         // 16 lowercase hex digits
 
-// ---- "Preparando el juego" screen rule ------------------------------------------------------
+// ---- "Preparing the game" screen rule -------------------------------------------------------
 //
 // NX2Apple (kb: macky-core:nx2apple/pipelines-and-prewarm#the-prepare-step): the screen appears
 // only past 0.5 s and only while 0.3 s or more remain at the current rate, so it never flashes

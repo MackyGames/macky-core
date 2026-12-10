@@ -563,7 +563,7 @@ void TestBridge() {
     const uint64_t bad_pso = g.R64(pso_out);
     bool pso_pending = false;
     for (const auto& kv : br.PendingCalls())
-        pso_pending |= kv.first.find("CreateGraphicsPipelineState creado sin poder dibujar") != std::string::npos;
+        pso_pending |= kv.first.find("CreateGraphicsPipelineState created but cannot draw") != std::string::npos;
     assert(pso_pending);
     // Drawing and dispatching with it is dropped (counted by the frontend), never a crash.
     assert(g.Hr(list, slot::Reset, {alloc, bad_pso}) == S_OK);
@@ -938,7 +938,7 @@ void TestRootBindingBridge() {
     std::memcpy(pso + 580, &rgba8, 4);
     std::memcpy(pso + 616, &one, 4);
     const uint64_t pipeline = g.Create(dev, slot::CreateGraphicsPipelineState, {g.Put(pso, sizeof(pso))}, IID_ID3D12PipelineState);
-    assert(br.PendingCalls().size() == pending_before);   // usable: no "creado sin poder dibujar"
+    assert(br.PendingCalls().size() == pending_before);   // usable: no "created but cannot draw"
 
     // Record: clear the texture as a target, sample it into the 8x4 target with two draws.
     const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, pipeline}, IID_ID3D12GraphicsCommandList);
@@ -994,8 +994,8 @@ void TestRootBindingBridge() {
               << std::endl;
 }
 
-// Age of Mythology Retold's createDevice, in its order (docs/d3d12-aom-primera-imagen.md, "Lo que
-// AoM hace hasta el primer Present"): factory and adapter, IDXGIFactory5 for ALLOW_TEARING, the
+// Age of Mythology Retold's createDevice, in its order (docs/d3d12-aom-primera-imagen.md, "What AoM
+// does up to the first Present"): factory and adapter, IDXGIFactory5 for ALLOW_TEARING, the
 // device, the feature queries it aborts on, three queues, four named fences, one bindless root
 // signature (1.0, unbounded tables) and the two command signatures. Nothing may be pending.
 void TestAomCreateDevice() {
@@ -1180,7 +1180,7 @@ void TestAomCreateDevice() {
     assert(g.Hr(list1, slot::Close) == S_OK);
 
     if (!br.PendingCalls().empty()) {
-        for (const auto& kv : br.PendingCalls()) std::fprintf(stderr, "pendiente: %s\n", kv.first.c_str());
+        for (const auto& kv : br.PendingCalls()) std::fprintf(stderr, "pending: %s\n", kv.first.c_str());
         assert(false);
     }
 
@@ -1505,9 +1505,9 @@ void TestAomKmtSequence() {
               << std::endl;
 }
 
-// Batch 3 through the guest ABI (docs/d3d12-aom-primera-imagen.md, "Lote 3"): heaps, placed
+// Batch 3 through the guest ABI (docs/d3d12-aom-primera-imagen.md, "Batch 3"): heaps, placed
 // resources over the guest's UPLOAD memory, GetResourceAllocationInfo(1), GetCopyableFootprints
-// and CopyTextureRegion both ways for a texture with mips. None of it may log "pendiente:".
+// and CopyTextureRegion both ways for a texture with mips. None of it may log "pending:".
 void TestResourcesBridge() {
     Guest g;
     auto& br = *g.bridge;

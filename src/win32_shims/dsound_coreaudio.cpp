@@ -651,7 +651,7 @@ SpatialMode SpatialModeFromEnv() {
     if (!v || v[0] == '\0' || std::strcmp(v, "auto") == 0) return SpatialMode::kAuto;
     if (std::strcmp(v, "0") == 0) return SpatialMode::kOff;
     if (std::strcmp(v, "1") == 0) return SpatialMode::kAlways;
-    std::fprintf(stderr, "[audio] MACKY_AUDIO_ESPACIAL=%s no se reconoce (0, 1 o auto): uso auto\n", v);
+    std::fprintf(stderr, "[audio] MACKY_AUDIO_ESPACIAL=%s not recognised (0, 1 or auto): using auto\n", v);
     return SpatialMode::kAuto;
 }
 
@@ -662,15 +662,15 @@ UInt32 SpatialOutputFromEnv() {
     if (std::strcmp(v, "speakers") == 0) return kSpatialMixerOutputType_BuiltInSpeakers;
     if (std::strcmp(v, "headphones") == 0) return kSpatialMixerOutputType_Headphones;
     if (std::strcmp(v, "external") == 0) return kSpatialMixerOutputType_ExternalSpeakers;
-    std::fprintf(stderr, "[audio] MACKY_AUDIO_ESPACIAL_SALIDA=%s no se reconoce (speakers, headphones o external)\n", v);
+    std::fprintf(stderr, "[audio] MACKY_AUDIO_ESPACIAL_SALIDA=%s not recognised (speakers, headphones or external)\n", v);
     return 0;
 }
 
 const char* SpatialOutputName(UInt32 type) {
     switch (type) {
-    case kSpatialMixerOutputType_BuiltInSpeakers: return "parlantes del Mac";
-    case kSpatialMixerOutputType_Headphones: return "audífonos";
-    case kSpatialMixerOutputType_ExternalSpeakers: return "parlantes externos";
+    case kSpatialMixerOutputType_BuiltInSpeakers: return "Mac speakers";
+    case kSpatialMixerOutputType_Headphones: return "headphones";
+    case kSpatialMixerOutputType_ExternalSpeakers: return "external speakers";
     default: return "?";
     }
 }
@@ -715,7 +715,7 @@ UInt32 QueryOutputType(AudioDeviceID dev) {
 }
 
 std::string QueryDeviceName(AudioDeviceID dev) {
-    if (dev == kAudioObjectUnknown) return "sin dispositivo";
+    if (dev == kAudioObjectUnknown) return "no device";
     CFStringRef name = nullptr;
     UInt32 size = sizeof(name);
     AudioObjectPropertyAddress addr{kAudioObjectPropertyName, kAudioObjectPropertyScopeGlobal,
@@ -744,11 +744,11 @@ public:
 
     // False (and nothing to dispose) when the mixer cannot be made: the caller keeps the flat fold.
     bool Create(double sample_rate, UInt32 output_type) {
-        if (g_spatial_fail.load(std::memory_order_relaxed) == 1) return Fail("creación forzada a fallar (prueba)", 0);
+        if (g_spatial_fail.load(std::memory_order_relaxed) == 1) return Fail("creation forced to fail (test)", 0);
         AudioComponentDescription desc{kAudioUnitType_Mixer, kAudioUnitSubType_SpatialMixer,
                                        kAudioUnitManufacturer_Apple, 0, 0};
         AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
-        if (!comp) return Fail("no hay AUSpatialMixer", 0);
+        if (!comp) return Fail("no AUSpatialMixer", 0);
         OSStatus st = AudioComponentInstanceNew(comp, &au_);
         if (st != noErr || !au_) { au_ = nullptr; return Fail("AudioComponentInstanceNew", st); }
 
@@ -790,9 +790,9 @@ public:
             (st = AudioUnitSetProperty(au_, kAudioUnitProperty_SpatialMixerSourceMode, kAudioUnitScope_Input, 0, &mode,
                                        sizeof(mode))) ||
             (st = AudioUnitSetProperty(au_, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb)))) {
-            return Fail("configuración", st);
+            return Fail("configuration", st);
         }
-        if (!SetOutputType(output_type)) return Fail("tipo de salida", 0);
+        if (!SetOutputType(output_type)) return Fail("output type", 0);
         if ((st = AudioUnitInitialize(au_))) return Fail("AudioUnitInitialize", st);
         in_planar_.assign(static_cast<size_t>(kMaxSlice) * 8u, 0.0f);
         out_planar_.assign(static_cast<size_t>(kMaxSlice) * 2u, 0.0f);
@@ -853,7 +853,7 @@ public:
 
 private:
     bool Fail(const char* what, OSStatus st) {
-        std::fprintf(stderr, "[audio] espacial: AUSpatialMixer no disponible (%s, %d): sigue la mezcla estéreo plana\n",
+        std::fprintf(stderr, "[audio] espacial: AUSpatialMixer unavailable (%s, %d): staying on the flat stereo mix\n",
                      what, static_cast<int>(st));
         if (au_) {
             AudioComponentInstanceDispose(au_);
@@ -1440,7 +1440,7 @@ private:
         forced_output_ = SpatialOutputFromEnv();
         UInt32 type = forced_output_;
         if (headless_) {
-            device_name_ = "sin dispositivo (MACKY_NO_AUDIO)";
+            device_name_ = "no device (MACKY_NO_AUDIO)";
             if (!type) type = kSpatialMixerOutputType_Headphones;
         } else {
             route_device_ = DefaultOutputDevice();
@@ -1466,7 +1466,7 @@ private:
         const UInt32 want = pending_output_.load(std::memory_order_relaxed);
         if (want != spatial_output_seen_) { // one try per change: a refused type keeps the old one
             spatial_output_seen_ = want;
-            if (spatial_->SetOutputType(want) && spatial_logged_) LogSpatial("cambió la salida");
+            if (spatial_->SetOutputType(want) && spatial_logged_) LogSpatial("output changed");
         }
         const bool was_active = spatial_active_;
         if (!was_active) spatial_->Reset(); // no tail of the previous time it played
@@ -1474,7 +1474,7 @@ private:
         if (!spatial_->Render(surround8, sp, frames)) {
             spatial_failed_ = true;
             spatial_active_ = false;
-            std::fprintf(stderr, "[audio] espacial: AUSpatialMixer falló al rendir: sigue la mezcla estéreo plana\n");
+            std::fprintf(stderr, "[audio] espacial: AUSpatialMixer failed to render: staying on the flat stereo mix\n");
             return;
         }
         g_spatial_frames.fetch_add(frames, std::memory_order_relaxed);
@@ -1482,7 +1482,7 @@ private:
             spatial_active_ = true;
             if (!spatial_logged_) {
                 spatial_logged_ = true;
-                LogSpatial("activo");
+                LogSpatial("active");
             }
         }
         if (keep) spatial_hold_ = kSpatialHoldFrames;
@@ -1517,8 +1517,8 @@ private:
             std::snprintf(device, sizeof(device), "%s", device_name_.c_str());
             route_mutex_.unlock();
         }
-        std::fprintf(stderr, "[audio] espacial: AUSpatialMixer %s · canales %s · salida %s%s · dispositivo \"%s\" (%u canales)%s\n",
-                     what, channels, SpatialOutputName(spatial_->OutputType()), forced_output_ ? " (forzada)" : "",
+        std::fprintf(stderr, "[audio] espacial: AUSpatialMixer %s · channels %s · output %s%s · device \"%s\" (%u channels)%s\n",
+                     what, channels, SpatialOutputName(spatial_->OutputType()), forced_output_ ? " (forced)" : "",
                      device, output_channels_, spatial_mode_ == SpatialMode::kAlways ? " · MACKY_AUDIO_ESPACIAL=1" : "");
     }
 

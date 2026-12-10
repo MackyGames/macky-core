@@ -68,7 +68,7 @@ std::vector<Step> MustParse(const std::string& text, const std::vector<std::stri
 }
 
 void TestParse() {
-    auto s = MustParse("# comentario\n\nesperar 5s\nesperar 120 cuadros  # fin de linea\nesperar_log \"Present #2\" 30s\n"
+    auto s = MustParse("# comment\n\nesperar 5s\nesperar 120 cuadros  # end of line\nesperar_log \"Present #2\" 30s\n"
                        "clic 10 20\nclic_derecho 1 2\ntecla Escape\nescribir \"hola \\\"mundo\\\"\"\ncaptura a/b.png\n"
                        "esperar_draws 1000 60s\nesperar_estado barrio\ntope 30s\nsalir\n");
     assert(s.size() == 12);
@@ -101,7 +101,7 @@ void TestHappyPath() {
     f.game = 4.9; r.Tick();
     assert(r.CurrentStep() == 0);
     f.game = 5.0; r.Tick();  // esperar done, then clic, tecla, escribir in the same Tick; stops at "3 cuadros"
-    assert(f.Logged("MACKY_GUION paso 1 ok reloj del juego"));
+    assert(f.Logged("MACKY_GUION paso 1 ok game clock"));
     assert(f.input.size() == 3 && f.input[0] == "clic 0 100 200" && f.input[1] == "tecla Escape" && f.input[2] == "texto hola");
     assert(r.CurrentStep() == 4);
     f.frames = 2; r.Tick();
@@ -126,14 +126,14 @@ void TestTimeouts() {
     {   // esperar_log: only lines after the step started, own lines ignored, wall-clock limit
         Fake f;
         Runner r("t", MustParse("esperar_log \"Present #5\" 10s\n"), f.MakeHooks());
-        r.FeedLogLine("[x86 D3D9 Present #5] antes");  // before the step started: not seen
+        r.FeedLogLine("[x86 D3D9 Present #5] before");  // before the step started: not seen
         r.Tick();
         r.FeedLogLine("MACKY_GUION paso 9 va esperar_log \"Present #5\"");
         f.wall = 5; r.Tick();
         assert(!r.Finished());
         r.FeedLogLine("[x86 D3D9 Present #5] draws=8");
         r.Tick();
-        assert(r.Finished() && !r.Failed() && f.Logged("ok linea: [x86 D3D9 Present #5] draws=8"));
+        assert(r.Finished() && !r.Failed() && f.Logged("ok line: [x86 D3D9 Present #5] draws=8"));
         assert(f.quits == 0);  // no 'salir': the game keeps running
     }
     {
@@ -143,7 +143,7 @@ void TestTimeouts() {
         f.wall = 9.9; r.Tick();
         assert(!r.Finished());
         f.wall = 10; r.Tick();
-        assert(r.Failed() && f.Logged("MACKY_GUION paso 1 fallo no aparecio nunca en 10 s"));
+        assert(r.Failed() && f.Logged("MACKY_GUION paso 1 fallo not seen: nunca in 10 s"));
         assert(f.Logged("MACKY_GUION fin fallo paso 1") && f.quits == 1);
         assert(!f.Logged("paso 2"));
     }
@@ -165,19 +165,19 @@ void TestTimeouts() {
         Runner r("t", MustParse("tope 3s\nclic 1 2\n"), f.MakeHooks());
         r.Tick();
         f.wall = 3; r.Tick();
-        assert(r.Failed() && f.Logged("no se pudo entregar en 3 s"));
+        assert(r.Failed() && f.Logged("could not be delivered in 3 s"));
     }
     {   // unknown state fails at once; an unknown key fails at the limit
         Fake f;
         Runner r("t", MustParse("esperar_estado nada\n"), f.MakeHooks());
         r.Tick();
-        assert(r.Failed() && f.Logged("estado desconocido: nada"));
+        assert(r.Failed() && f.Logged("unknown state: nada"));
         Fake g;
         Runner r2("t", MustParse("tope 1s\ntecla Desconocida\n"), g.MakeHooks());
         r2.Tick();
         assert(!r2.Finished());
         g.wall = 1; r2.Tick();
-        assert(r2.Failed() && g.Logged("Desconocida no se pudo entregar en 1 s"));
+        assert(r2.Failed() && g.Logged("Desconocida could not be delivered in 1 s"));
     }
     {   // a game command with Pending, then Ok
         Fake f;
@@ -185,13 +185,13 @@ void TestTimeouts() {
         int calls = 0;
         h.commands["abrir_barrio"] = [&](const std::vector<std::string>& a, double) {
             ++calls;
-            return calls < 3 ? CommandResult::Pending() : CommandResult::Ok("abierto " + a[0]);
+            return calls < 3 ? CommandResult::Pending() : CommandResult::Ok("opened " + a[0]);
         };
         Runner r("t", MustParse("abrir_barrio Pleasantview\n", {"abrir_barrio"}), std::move(h));
         r.Tick(); r.Tick();
         assert(!r.Finished());
         r.Tick();
-        assert(r.Finished() && !r.Failed() && f.Logged("paso 1 ok abierto Pleasantview"));
+        assert(r.Finished() && !r.Failed() && f.Logged("paso 1 ok opened Pleasantview"));
     }
     {   // missing hooks fail with a clear reason instead of hanging
         Hooks h;
@@ -221,7 +221,7 @@ void TestCapture() {
         t.join();
         r.Tick();
         assert(r.Finished() && !r.Failed());
-        assert(f.Logged(dir + "/sub/cuadro.png 4x2 no negro 25%"));
+        assert(f.Logged(dir + "/sub/cuadro.png 4x2 non-black 25%"));
         std::ifstream png(dir + "/sub/cuadro.png", std::ios::binary);
         char sig[8] = {};
         png.read(sig, 8);
@@ -232,7 +232,7 @@ void TestCapture() {
         Runner r("t", MustParse("captura x.png 2s\n"), f.MakeHooks());
         r.Tick();
         f.wall = 2; r.Tick();
-        assert(r.Failed() && f.Logged("ningun cuadro dibujado en 2 s"));
+        assert(r.Failed() && f.Logged("no frame drawn in 2 s"));
         // A frame that arrives after the runner is gone is dropped, not written to freed memory.
         auto cb = f.pending_frame;
         { Runner gone("t", MustParse("captura y.png\n"), f.MakeHooks()); gone.Tick(); cb = f.pending_frame; }
@@ -271,7 +271,7 @@ void TestFromEnv() {
     { std::ofstream(path) << "esperar 1s\nvolar\n"; }
     setenv("MACKY_GUION", path.c_str(), 1);
     assert(FromEnv(f.MakeHooks(), false) == nullptr);
-    assert(f.Logged("linea 2: comando desconocido: volar") && f.Logged("MACKY_GUION fin fallo paso 0") && f.quits == 1);
+    assert(f.Logged("line 2: unknown command: volar") && f.Logged("MACKY_GUION fin fallo paso 0") && f.quits == 1);
     { std::ofstream(path) << "esperar 1s\n"; }
     Fake g;
     auto r = FromEnv(g.MakeHooks(), false);

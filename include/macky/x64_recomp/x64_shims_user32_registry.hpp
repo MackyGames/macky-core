@@ -20,7 +20,7 @@ using X64RegistryIdentityFn = WindowsRegistryIdentityFn;
  *    RegOpenCurrentUser, RegConnectRegistry{A,W} (local machine only), GetUserName{A,W}. All on the
  *    one store of macky/win32_registry.hpp, the same the x86 shims use. Root keys arrive
  *    sign-extended (0xFFFFFFFF80000002). The first registry call seeds SeedWindowsRegistry(identity()).
- *    Every key or value read that does not exist is logged once ("[registro] falta ...").
+ *    Every key or value read that does not exist is logged once ("[registro] missing ...").
  *  - DPI: SetProcessDPIAware, SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
  *    GetDpiForSystem, GetDpiForWindow (the primary output's dpi once aware, 96 before).
  *    shcore.dll is not provided: LoadLibrary("shcore.dll") stays NULL (x64_shims_crt.cpp).

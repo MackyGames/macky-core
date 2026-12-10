@@ -88,14 +88,14 @@ public:
     /**
      * Every key and value a guest tried to read and did not exist, once each, in order:
      * "HKLM\SOFTWARE\Foo" for a key, "HKLM\SOFTWARE\Foo [Bar]" for a value. Each one is also
-     * printed once to stderr as "[registro] falta clave ..." / "[registro] falta valor ...".
+     * printed once to stderr as "[registro] missing key ..." / "[registro] missing value ...".
      */
     std::vector<std::string> MissingReads() const;
 
     /**
      * Declares a key or value that a clean Windows also lacks (same format as MissingReads:
      * "HKLM\SOFTWARE\Foo" or "HKLM\SOFTWARE\Foo [Bar]", case-insensitive). A read of it still
-     * fails as on Windows, but is logged as "[registro] ausente como en Windows: ..." and is not
+     * fails as on Windows, but is logged as "[registro] absent as on Windows: ..." and is not
      * listed by MissingReads() nor as pending in the dev console. For a game's own probes of
      * editions or keys that do not exist on a real install (document why in the game). Survives
      * Clear(). Windows-wide ones (D3DXDoNotMute) are built in.

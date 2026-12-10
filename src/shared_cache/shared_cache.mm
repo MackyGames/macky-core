@@ -56,10 +56,10 @@ void ExitHook() {
         const std::string sha = diag::Sha256File(g_options.exe_path);
         if (sha.empty()) return;
         const RunStats st = RunUpload(g_options, sha, HttpSender(g_options.endpoint_url));
-        std::fprintf(stderr, "[cache] chunks=%u enviados=%u descartados=%u en_cola=%u pso+=%u dir+=%llu aristas+=%llu\n", st.chunks_built, st.sent,
+        std::fprintf(stderr, "[cache] chunks=%u sent=%u dropped=%u queued=%u pso+=%u dir+=%llu edges+=%llu\n", st.chunks_built, st.sent,
                      st.dropped, st.still_queued, st.pso_lines, (unsigned long long)st.addrs, (unsigned long long)st.edges);
         if (st.still_queued > 0 || st.dropped > 0)
-            std::fprintf(stderr, "[cache] cola no vaciada: motivo=%s ultimo_envio=%s\n", *st.stop_reason ? st.stop_reason : "-", g_last_send.c_str());
+            std::fprintf(stderr, "[cache] queue not drained: reason=%s last_send=%s\n", *st.stop_reason ? st.stop_reason : "-", g_last_send.c_str());
     }
 }
 
@@ -98,7 +98,7 @@ Sender HttpSender(const std::string& endpoint_url) {
             [task resume];
             if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((timeout + 0.5) * NSEC_PER_SEC))) != 0) {
                 [task cancel];
-                g_last_send = "tiempo agotado";
+                g_last_send = "timed out";
                 return SendResult::Retry;
             }
             g_last_send += " en " + std::to_string((long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + " ms";
@@ -163,7 +163,7 @@ bool Install(const Options& options) {
             @autoreleasepool {
                 RunStats st;
                 FlushQueue(dir, HttpSender(url), std::chrono::steady_clock::now() + std::chrono::seconds(60), &st);
-                std::fprintf(stderr, "[cache] arranque: enviados=%u descartados=%u en_cola=%u%s%s\n", st.sent, st.dropped, st.still_queued,
+                std::fprintf(stderr, "[cache] startup: sent=%u dropped=%u queued=%u%s%s\n", st.sent, st.dropped, st.still_queued,
                              *st.stop_reason ? " motivo=" : "", st.stop_reason);
             }
         }).detach();
@@ -203,9 +203,9 @@ HttpGet HttpGetter(double timeout) {
 
 void StartBackgroundUpdate(const Config& cfg, std::function<void(const Result&)> on_done) {
     const Result r = Update(cfg, HttpGetter());
-    static const char* const names[] = {"aplicada", "al dia", "RECHAZADA", "sin red", "desactivada"};
-    std::fprintf(stderr, "[semilla] %s v%llu: %s (pso+=%u dir+=%llu aristas+=%llu%s)\n", names[static_cast<int>(r.status)], (unsigned long long)r.version,
-                 r.message.c_str(), r.pso_added, (unsigned long long)r.addrs_added, (unsigned long long)r.edges_added, r.recompile ? ", recompilar dylib" : "");
+    static const char* const names[] = {"applied", "up to date", "REJECTED", "no network", "disabled"};
+    std::fprintf(stderr, "[semilla] %s v%llu: %s (pso+=%u dir+=%llu edges+=%llu%s)\n", names[static_cast<int>(r.status)], (unsigned long long)r.version,
+                 r.message.c_str(), r.pso_added, (unsigned long long)r.addrs_added, (unsigned long long)r.edges_added, r.recompile ? ", recompile dylib" : "");
     if (on_done) on_done(r);
 }
 

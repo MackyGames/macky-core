@@ -5,7 +5,7 @@
 //   - SDL_QUIT (red button, Cmd+Q, app menu) -> OnQuitEvent: WM_CLOSE to the game, which decides as on Windows.
 //     Before the guest exists (still loading) the stop is immediate.
 //   - Tick() every loop iteration: SIGTERM/SIGINT, the policy's timers against the guest's message-pump
-//     counter, the native dialog ("seguir esperando" by default / "cerrar sin guardar"), the pending stop and a
+//     counter, the native dialog ("keep waiting" by default / "close without saving"), the pending stop and a
 //     15 s deadline after which a guest that ignores RequestStop ends the process.
 //   - ForceQuit(why): the test script's 'salir' and the dialog's "close without saving": flush, then stop.
 // Works on any game::Guest (game_guest.hpp: x86 or x64); the X86HybridExecutor overloads wrap it in an X86Guest.

@@ -36,7 +36,7 @@ void PostClick(X86HybridExecutor& ex, uint32_t x, uint32_t y, int button);
 
 // Hooks for macky::guion over the running executor (exec_now() is null until the game runs): game clock, drawn
 // frames, last frame's draws, click, keys and text through SDL's queue (the real keyboard's path), the states
-// "juego" (executor running) and "dibujando" (first drawn frame), frame capture, and `quit`.
+// "juego" (executor running) and "dibujando" (first drawn frame; state names scripts use), frame capture, and `quit`.
 guion::Hooks X86GuionHooks(std::function<X86HybridExecutor*()> exec_now, std::function<void()> quit);
 
 // "x86: <steps> steps in <secs> s" plus the lifted-code counters when a module is loaded (no newline).
