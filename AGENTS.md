@@ -32,7 +32,7 @@ Runtime C++17 del que dependen los ports: traducción de CPU x86/x64 a ARM64 (re
 | Preparar un clon, analizar un `.exe`, resumir un log, leer una función o correr pruebas con poca salida | [tools/README.md](tools/README.md): `tools/preparar.sh` y `tools/macky` |
 | Medir rendimiento | [docs/medicion.md](docs/medicion.md) |
 | Un síntoma que ya pudo salir en otro juego | [docs/sintomas.md](docs/sintomas.md) |
-| Delegar a un experto (una versión de DirectX, app Swift, UX/UI) | `.claude/agents/`: `dx-ddraw-d3d7`, `dx-d3d8`, `dx-d3d9`, `dx-d3d10-11`, `dx-dxgi-d3d12`, `app-mac-swift`, `ux-ui-mac`. Los juegos los ven por el enlace `~/.claude/agents/macky` → esta carpeta |
+| Delegar a un experto | [agents/README.md](agents/README.md): 18 agentes, uno por carpeta (`agents/<nombre>/SKILL.md`). **Fuente única** para Claude Code (subagentes, por `.claude/agents` → `agents/` y `~/.claude/agents/macky`) y Antigravity (skills, por `.agents/skills.json` y `~/.gemini/config/skills.json`) |
 | Código de un referente (Wine, vkd3d, vkd3d-proton, DXVK, DXMT, MoltenVK, Proton, NotProton, cnc-ddraw, DDrawCompat, x86recomp, MacBox, nativeps5, MetalHorizon, daisy) | `referentes/<nombre>/`, clones de solo lectura fuera de git. `tools/referentes.sh` los clona o actualiza (agrega un repo nuevo a su lista). Se estudian mecanismos y se citan; nunca se compila ni se copia código de ahí |
 | Estudio de daisy (x86 → arm64 por adelantado, `.app` con todo adentro) | [docs/daisy-estudio.md](docs/daisy-estudio.md) |
 | Referentes de GTA VI (VIvid, BareMetalVI, MetalVI, Mandy-MacOS, VIctory-macOS) | `../gta6-mac/referentes/<nombre>/`, mismas reglas; estudio de VIvid en [docs/vivid-estudio.md](docs/vivid-estudio.md) |
