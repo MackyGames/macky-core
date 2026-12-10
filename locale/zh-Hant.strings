@@ -85,6 +85,7 @@ macky.prepare.tools_why = 為了跑得更快，這台 Mac 需要 Apple 的命令
 macky.prepare.tools_missing = 沒有命令列工具，遊戲會跑得較慢。按空白鍵仍然遊玩。
 macky.prepare.tools_waiting = 正在等待 Apple 安裝程式完成…
 macky.prepare.failed = 無法建置原生程式碼（{0}）。遊戲將以慢速模式執行。
+macky.prepare.first_time = 僅首次：正在為這台 Mac 建置遊戲的快速版本。之後的啟動會立即完成。
 macky.close.title = {0} 沒有回應關閉要求
 macky.close.body = 它可能仍在忙碌，或正在顯示自己的儲存提示。如果現在結束，尚未儲存的內容將會遺失。
 macky.close.wait = 繼續等待

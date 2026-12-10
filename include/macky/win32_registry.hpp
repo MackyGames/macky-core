@@ -280,6 +280,18 @@ LSTATUS RegSetValueExA(HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwTy
 
 LSTATUS RegCloseKey(HKEY hKey);
 
+// Host-side seeding of a game's registry (what a real install leaves), as the game ports write it.
+inline LSTATUS RegSetSz(HKEY hk, const char* name, const std::string& value) {
+    return RegSetValueExA(hk, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                          static_cast<DWORD>(value.size() + 1));
+}
+inline LSTATUS RegSetDword(HKEY hk, const char* name, DWORD value) {
+    return RegSetValueExA(hk, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+}
+// The game's user options (HKCU) kept between launches in <state_dir>/registry_hkcu.json, flushed at exit too.
+// HKLM stays seeded by the host every run.
+void EnableHkcuPersistenceIn(const std::string& state_dir);
+
 // lpcchName: in, buffer size in characters with the NUL; out, length without it. Subkeys in
 // case-insensitive name order. ERROR_NO_MORE_ITEMS past the last one, ERROR_MORE_DATA if short.
 LSTATUS RegEnumKeyExA(HKEY hKey, DWORD dwIndex, char* lpName, LPDWORD lpcchName);

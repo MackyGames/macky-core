@@ -85,6 +85,7 @@ macky.prepare.tools_why = To run fast, this Mac needs Apple's Command Line Tools
 macky.prepare.tools_missing = Without the Command Line Tools the game runs slower. Press Space to play anyway.
 macky.prepare.tools_waiting = Waiting for Apple's installer to finish…
 macky.prepare.failed = The native code could not be built ({0}). The game will run in slow mode.
+macky.prepare.first_time = First time only: building the fast version of the game for this Mac. Later starts are instant.
 macky.close.title = {0} has not responded to the close request
 macky.close.body = It may still be busy or showing its own prompt to save. If you quit now, anything you have not saved will be lost.
 macky.close.wait = Keep waiting

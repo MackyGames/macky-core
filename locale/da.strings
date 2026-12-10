@@ -85,6 +85,7 @@ macky.prepare.tools_why = For at køre hurtigt har denne Mac brug for Apples Com
 macky.prepare.tools_missing = Uden Command Line Tools kører spillet langsommere. Tryk på mellemrum for at spille alligevel.
 macky.prepare.tools_waiting = Venter på at Apples installationsprogram bliver færdigt…
 macky.prepare.failed = Den indbyggede kode kunne ikke bygges ({0}). Spillet kører i langsom tilstand.
+macky.prepare.first_time = Kun første gang: den hurtige version af spillet bygges til denne Mac. Senere start er øjeblikkelige.
 macky.close.title = {0} har ikke svaret på anmodningen om at lukke
 macky.close.body = Det er måske stadig optaget eller viser sin egen besked om at gemme. Hvis du afslutter nu, går alt, du ikke har gemt, tabt.
 macky.close.wait = Bliv ved med at vente

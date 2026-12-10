@@ -85,6 +85,7 @@ macky.prepare.tools_why = Nopeaa ajoa varten tämä Mac tarvitsee Applen Command
 macky.prepare.tools_missing = Ilman Command Line Tools -työkaluja peli toimii hitaammin. Paina välilyöntiä pelataksesi silti.
 macky.prepare.tools_waiting = Odotetaan Applen asennusohjelman valmistumista…
 macky.prepare.failed = Natiivikoodia ei voitu rakentaa ({0}). Peli toimii hitaassa tilassa.
+macky.prepare.first_time = Vain ensimmäisellä kerralla: pelin nopeaa versiota rakennetaan tälle Macille. Seuraavat käynnistykset ovat välittömiä.
 macky.close.title = {0} ei ole vastannut sulkemispyyntöön
 macky.close.body = Se voi olla vielä kiireinen tai näyttää omaa tallennuskyselyään. Jos lopetat nyt, kaikki tallentamaton menetetään.
 macky.close.wait = Odota vielä
