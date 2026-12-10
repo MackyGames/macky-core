@@ -4,7 +4,7 @@ import re
 
 from . import comun
 
-AYUDA = "Crea <juego>-mac con PLAN.md, KANBAN.md, .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md y guiones/ (sin git init)."
+AYUDA = "Crea <juego>-mac con PLAN.md (con sus primeras tareas), .gitignore, AGENTS.md, CLAUDE.md, docs/analisis.md y guiones/ (sin git init)."
 
 
 def configurar(p):
@@ -64,21 +64,18 @@ Entregar un `{titulo}.app` que se juegue igual que el original. Por llenar tras 
 ## Dependencias del ecosistema
 
 Por llenar en la Fase 0.
-"""
 
-KANBAN = """# KANBAN — {repo}
+## Primeras tareas
 
-## Backlog
+El tablero es GitHub Projects (`AGENTS.md` raíz, *El tablero es GitHub Projects*). Crea el repo privado `MackyGames/{repo}` y su Project con el mismo nombre, una épica "Fase 0" y estas tareas como sus sub-issues; después bórralas de aquí.
+
 - [ ] Fase 0: llenar `docs/analisis.md` con evidencia (`../macky-core/tools/macky analizar <exe> --salida docs/analisis.md` da el primer borrador).
 - [ ] Paso 4 de *Juego nuevo*: dar dueño a cada dependencia (`../macky-core/tools/macky brechas <exe>`).
 - [ ] Revisar `../macky-core/docs/sintomas.md` antes de escribir código.
 - [ ] Agregar el juego al `README.md` del org.
 - [ ] Conectar el guion de pruebas cuando el juego dibuje: ganchos y pasos en `../macky-core/docs/guion.md` (sección "Plantilla para otro juego"); medir las coordenadas y completar `guiones/arranque.txt`.
-
-## In progress
-
-## Done
 """
+
 
 AGENTS = """# {repo}
 
@@ -88,7 +85,7 @@ Primero lee las reglas del org en `../AGENTS.md` y el índice de síntomas en `.
 
 ## Estado
 
-Fase 0 pendiente ([docs/analisis.md](docs/analisis.md)). Plan en [PLAN.md](PLAN.md), pendientes en [KANBAN.md](KANBAN.md).
+Fase 0 pendiente ([docs/analisis.md](docs/analisis.md)). Plan en [PLAN.md](PLAN.md), pendientes en el Project `{repo}` de GitHub (org MackyGames).
 
 - **Juego:** *{titulo}*. Por confirmar edición, tienda y versión.
 - **Referencia de comportamiento:** el ejecutable original ([regla principal](../AGENTS.md#regla-principal-fidelidad-al-original)).
@@ -166,7 +163,6 @@ def ejecutar(args):
         analisis = f.read()
     archivos = {
         "PLAN.md": PLAN.format(repo=repo, titulo=titulo),
-        "KANBAN.md": KANBAN.format(repo=repo),
         ".gitignore": GITIGNORE,
         "AGENTS.md": AGENTS.format(repo=repo, titulo=titulo),
         "CLAUDE.md": "@AGENTS.md\n",

@@ -16,7 +16,7 @@ Eres el **integrador** de MackyGames. Juntas, verificas y limpias; no escribes c
 2. Por cada rama: `git diff --stat main...<rama>`. **Si toca o borra archivos fuera de su alcance, no se fusiona** hasta entender por qué (un agente ya deshizo trabajo ajeno commiteando un árbol viejo).
 3. Fusiona en una rama de integración, `tools/macky probar` en verde (y GPU con `MTL_DEBUG_LAYER=1` / `MACKY_GPU_LEGACY=1` si se tocó GPU), luego `git merge --ff-only` a `main`.
 4. Borra worktrees y ramas temporales (`git worktree remove` + `git branch -d`); no quedan worktrees muertos.
-5. Actualiza `KANBAN.md` (Done con fecha y hash) y, si un juego pidió el cambio, deja el hash y el resultado de `ctest` para que recompile.
+5. Comenta el issue de cada rama fusionada (hash, resultado de `ctest`, qué se probó y dónde), ciérralo y pásalo a *Done* en el Project. Si un juego pidió el cambio (`pedido:<repo>`), comenta también su issue con el hash para que recompile.
 
 ## Reglas propias
 

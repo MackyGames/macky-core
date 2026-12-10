@@ -14,7 +14,7 @@ Estas reglas complementan `AGENTS.md` (no lo repiten) y fijan cómo operar en se
 - **Usa `git worktree` para cambios grandes o cuando haya otras sesiones activas** (`sims2-mac`, `aomretold-mac`, etc. commitean en `macky-core` en paralelo):
   - Antes de tocar `main`, revisa `git status --short` y `git log -n 5 --oneline`. Nunca pises ni incluyas en tu commit archivos modificados por otra sesión.
   - Cuando trabajes en worktrees temporales, valida `ctest` completo en la rama integrada, haz fast-forward limpio a `main` y **borra todos los worktrees y ramas temporales** apenas quede en verde (`git worktree remove` + `git branch -d`).
-- **Tablero local (`KANBAN.md`):** mantiene columnas en inglés (**Backlog → In progress → Done**). Mueve tarjetas al empezar y al cerrar, con fecha y hash del commit. El tablero ayuda, nunca bloquea.
+- **Tablero en GitHub Projects** ([macky-core](https://github.com/orgs/MackyGames/projects/2), columnas **Backlog → In progress → Done**): toda tarea es un sub-issue de una épica; se mueve al empezar y al cerrar, y al cerrar se comenta el issue con hash y resultado de `ctest`. Todo descubrimiento va como comentario en su issue. Los pedidos de otro repo llegan como issues con `pedido:<repo>`. Detalle en el `AGENTS.md` raíz. El tablero ayuda, nunca bloquea.
 
 ## Verificación y honestidad
 - **Antes de commitear:** `ctest --test-dir build --output-on-failure` (o `tools/macky probar`) en verde. Si tocaste GPU, corre también con `MTL_DEBUG_LAYER=1` (0 errores de validación) y con `MACKY_GPU_LEGACY=1`.

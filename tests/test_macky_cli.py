@@ -701,7 +701,7 @@ class TestNuevo(Base):
         c, out, _ = self.macky("nuevo", "Juego-Prueba", "--destino", d)
         self.assertEqual(c, 0, out)
         r = os.path.join(d, "juego-prueba-mac")
-        for f in ("PLAN.md", "KANBAN.md", ".gitignore", "AGENTS.md", "CLAUDE.md", "docs/analisis.md", "guiones/README.md", "guiones/arranque.txt"):
+        for f in ("PLAN.md", ".gitignore", "AGENTS.md", "CLAUDE.md", "docs/analisis.md", "guiones/README.md", "guiones/arranque.txt"):
             self.assertTrue(os.path.isfile(os.path.join(r, f)), f)
         self.assertIn("../AGENTS.md", open(os.path.join(r, "AGENTS.md")).read())
         self.assertEqual(open(os.path.join(r, "CLAUDE.md")).read().strip(), "@AGENTS.md")
@@ -710,7 +710,8 @@ class TestNuevo(Base):
         guion = open(os.path.join(r, "guiones", "arranque.txt")).read()
         self.assertIn("captura juego_prueba_arranque.png", guion)
         self.assertTrue(guion.rstrip().endswith("salir"))
-        self.assertIn("docs/guion.md", open(os.path.join(r, "KANBAN.md")).read())
+        self.assertIn("docs/guion.md", open(os.path.join(r, "PLAN.md")).read())
+        self.assertFalse(os.path.exists(os.path.join(r, "KANBAN.md")))
         marca = os.path.join(r, "PLAN.md")
         open(marca, "a").write("mio\n")
         c, out, _ = self.macky("nuevo", "juego-prueba-mac", "--destino", d)

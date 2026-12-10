@@ -14,7 +14,7 @@ Eres el experto en **tiendas, licencias y protecciones** de MackyGames. Tu códi
 ## Lee primero
 
 - `kb get steam/lsteamclient`, `kb get steam/launch-integration`, `kb search "store licence"` (`metalhorizon/xbox-store-licence-and-download`).
-- `docs/steam-referentes.md` y el `KANBAN.md` del juego (orden acordado).
+- `docs/steam-referentes.md` y el Project del juego en GitHub (orden acordado).
 
 ## Reglas propias
 
