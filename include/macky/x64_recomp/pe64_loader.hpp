@@ -145,6 +145,10 @@ public:
     std::string ReadCStringAtRva(uint32_t rva, size_t max_len = 512) const;
     std::string ReadCStringAtVa(uint64_t va, size_t max_len = 512) const;
 
+    // Replaces file bytes inside one section's raw data (decrypted-code snapshots, macky/image_snapshot.hpp).
+    // The headers and tables parsed at load are not re-read. False if the range leaves the section's raw data.
+    bool OverlayRva(uint32_t rva, const uint8_t* data, size_t size);
+
 private:
     bool Fail(const char* msg);
     // RVA -> file offset plus the bytes left in that section's raw data.

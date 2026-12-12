@@ -175,6 +175,18 @@ bool Pe64Image::MapRva(uint32_t rva, uint32_t& out_offset, size_t& out_avail) co
     return true;
 }
 
+bool Pe64Image::OverlayRva(uint32_t rva, const uint8_t* data, size_t size) {
+    if (size == 0) return true;
+    for (const auto& sec : sections_) {
+        if (rva < sec.virtual_address || static_cast<uint64_t>(rva) + size > static_cast<uint64_t>(sec.virtual_address) + sec.raw_size) continue;
+        const uint64_t off = static_cast<uint64_t>(sec.raw_offset) + (rva - sec.virtual_address);
+        if (off + size > raw_.size()) return false;
+        std::memcpy(raw_.data() + off, data, size);
+        return true;
+    }
+    return false;
+}
+
 bool Pe64Image::RvaToOffset(uint32_t rva, uint32_t& out_offset) const {
     size_t avail = 0;
     return MapRva(rva, out_offset, avail);
