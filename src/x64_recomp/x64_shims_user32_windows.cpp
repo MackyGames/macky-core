@@ -19,6 +19,7 @@
 #include "macky/win32_ui_system.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -392,7 +393,30 @@ void WriteMsg(X64HybridExecutor& e, uint64_t va, const Message& m, uint32_t time
     e.WriteMem(va, b, sizeof(b));
 }
 
+// WM_DRAWCLIPBOARD goes to the first viewer of the chain (each viewer forwards it to the next one).
+void NotifyClipboardViewers(Ctx& c) {
+    const std::vector<uint64_t> v = c.s.w->clipboard.Viewers();
+    if (v.empty()) return;
+    Message m;
+    m.hwnd = v.front();
+    m.message = WM_DRAWCLIPBOARD;
+    m.time = static_cast<uint32_t>(c.e.VirtualMicros() / 1000);
+    c.s.w->input.CursorPos(&m.pt_x, &m.pt_y);
+    c.wm().PostToWindow(c.tid, m);
+}
+
+// Another Mac app copied since the guest last looked: the viewer chain hears of it, as on Windows.
+// Reads the host counter at most every Clipboard::kHostPollMs and only while a viewer exists.
+void PollHostClipboard(Ctx& c) {
+    Clipboard& cb = c.s.w->clipboard;
+    if (cb.Viewers().empty()) return;
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    if (!cb.HostPollDue(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now).count()))) return;
+    if (cb.TakeHostChange(c.wm().Hooks())) NotifyClipboardViewers(c);
+}
+
 bool Next(Ctx& c, uint64_t filter, uint32_t lo, uint32_t hi, bool remove, Message& m) {
+    PollHostClipboard(c);
     // The host reads this counter to tell a guest that still pumps messages from a hung one.
     if (c.wm().HasVisibleWindow(c.tid)) c.s.w->NoteMessagePump();
     // WM_MOUSELEAVE reaches a window only while TrackMouseEvent asked for it (the model's tracking).
@@ -937,8 +961,8 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             }
             const uint64_t due = c.wm().NextTimerDue(c.tid);
             if (due != UINT64_MAX) {
-                const uint64_t now = c.e.VirtualMicros();
-                if (due > now) c.e.AdvanceVirtualClock(due - now);
+                // kDeterministic jumps to the timer; kWallSync sleeps on the host instead of spinning.
+                if (due > c.e.VirtualMicros()) c.e.IdleUntil(due);
                 continue;
             }
             if (c.e.StopRequested()) { // the host wants the run over: do not wait for messages that never come
@@ -1274,9 +1298,24 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         return true;
     });
     reg("CloseClipboard", [](Ctx& c) {
-        const bool ok = c.s.w->clipboard.Close(c.tid);
+        bool changed = false;
+        const bool ok = c.s.w->clipboard.Close(c.tid, &changed);
         if (!ok) SetLastError(c.cpu, c.e, kErrorClipboardNotOpen);
+        else if (changed) NotifyClipboardViewers(c); // the guest's own copy reaches its viewers at CloseClipboard
         Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    });
+    // HWND SetClipboardViewer(hWndNewViewer): the next viewer of the chain (0 for the first), which the
+    // game forwards to. The new viewer gets a WM_DRAWCLIPBOARD at once.
+    reg("SetClipboardViewer", [A](Ctx& c) {
+        const uint64_t next = c.s.w->clipboard.AddViewer(A(c, 0));
+        c.s.w->clipboard.NoteHostChange(c.wm().Hooks()); // this message covers what the pasteboard holds now
+        NotifyClipboardViewers(c);
+        Ret(c.cpu, next);
+        return true;
+    });
+    reg("ChangeClipboardChain", [A](Ctx& c) {
+        Ret(c.cpu, c.s.w->clipboard.RemoveViewer(A(c, 0)) ? 1 : 0);
         return true;
     });
     reg("EmptyClipboard", [](Ctx& c) {

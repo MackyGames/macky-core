@@ -1,5 +1,6 @@
 #pragma once
 
+#include "macky/clock_policy.hpp"
 #include "macky/pe_loader.hpp"
 #include "macky/win32_keyboard.hpp"
 #include "macky/win32_window.hpp"
@@ -318,15 +319,11 @@ public:
     // back, past kMaxBusyLeadUs (1 ms): a faster host is a faster CPU, not a faster clock. Without
     // it the guest ran at 1.3-1.9x while loading and the never-waiting audio pump dropped the lead
     // (docs/sintomas.md, row on music that crackles). What is left at idle is paid back, at most kMaxLeadUs.
-    enum class ClockPolicy { kDeterministic, kWallSync };
+    // Shared with the x64 executor (macky/clock_policy.hpp); the nested names stay for callers.
+    using ClockPolicy = ::macky::ClockPolicy;
     void SetClockPolicy(ClockPolicy policy) { clock_policy_ = policy; }
     ClockPolicy GetClockPolicy() const { return clock_policy_; }
-    struct ClockSyncStats {
-        uint64_t catchups = 0, catchup_us = 0;       // rule (1): count and virtual time added
-        uint64_t forgiven_us = 0;                    // hitches / leads beyond the caps
-        uint64_t held_us = 0;                        // rule (3): busy lead taken back (host faster than the guest CPU)
-        uint64_t idle_waits = 0, idle_wait_us = 0;   // rule (2): host sleeps and their length
-    };
+    using ClockSyncStats = ::macky::ClockSyncStats;
     const ClockSyncStats& GetClockSyncStats() const { return clock_sync_stats_; }
     // Current virtual time without the strictly-increasing bump VirtualMicros() applies.
     uint64_t PeekVirtualMicros() const;

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "macky/clock_policy.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_native_abi.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -404,14 +406,36 @@ public:
     // Windows x64 argument i (0-based) of the import being dispatched: 0..3 come from
     // RCX/RDX/R8/R9, 4+ from [rsp + 8 + 32 + 8 * (i - 4)] (return address, then shadow space).
     uint64_t Arg(int index) const;
-    // Virtual clock shared by the time shims and KUSER_SHARED_DATA: 100 executed steps per
-    // microsecond, strictly increasing across reads (deterministic runs).
+    // Virtual clock shared by every time shim (QueryPerformanceCounter, GetTickCount*, timeGetTime,
+    // GetSystemTime*, NtQuerySystemTime, NtQueryPerformanceCounter) and KUSER_SHARED_DATA: 100 executed
+    // steps per microsecond plus an offset, strictly increasing across reads. Under
+    // ClockPolicy::kWallSync a query first syncs the clock with the host's (rules (1) and (3)).
     uint64_t VirtualMicros();
-    // A guest wait that times out (NtWaitFor*, NtDelayExecution): the guest's clock moves on by the
-    // time it would have slept, as no other thread can run meanwhile. Keeps VirtualMicros monotonic.
-    void AdvanceVirtualClock(uint64_t micros) { clock_bump_ += micros; RefreshSharedData(); }
+    // How the virtual clock relates to the host's: the same policy, names and caps as the x86
+    // executor (macky/clock_policy.hpp). kDeterministic (default): never reads the host clock.
+    // kWallSync (opt-in, live play): catches up to the wall at every query, wait and thread switch,
+    // holds a busy lead back past 1 ms, and an idle jump waits on the host until the wall reaches it.
+    // MACKY_CLOCK=det|wall overrides the policy asked for. Kept across Reset().
+    using ClockPolicy = ::macky::ClockPolicy;
+    using ClockSyncStats = ::macky::ClockSyncStats;
+    void SetClockPolicy(ClockPolicy policy);
+    ClockPolicy GetClockPolicy() const { return clock_policy_; }
+    const ClockSyncStats& GetClockSyncStats() const { return clock_sync_stats_; }
+    // Adds `micros` to the clock offset at once (the x86 AdvanceVirtualClock: work the host ran in no
+    // time). Under kWallSync a lead past the wall is held back right away (rule 3), so a guest that
+    // waits must use IdleUntil or BlockCurrentThread instead, which wait on the host.
+    void AdvanceVirtualClock(uint64_t micros) {
+        clock_bump_ += micros;
+        if (WallSync()) HoldLeadToWall(WallVirtualMicros());
+        RefreshSharedData();
+    }
+    // A guest thread with nothing to do until virtual time `deadline_us` (a GetMessage wait on a timer).
+    // kDeterministic: the clock jumps to the deadline. kWallSync: one bounded host sleep (at most
+    // clock_sync::kIdleChunkUs) and the clock moves to min(deadline, wall); the caller loops and
+    // re-checks its wake condition (input may arrive meanwhile). Returns VirtualNow().
+    uint64_t IdleUntil(uint64_t deadline_us);
     // The virtual clock without advancing it (what wait deadlines are measured against).
-    uint64_t VirtualNow() const { return StepsExecuted() / 100 + clock_bump_; }
+    uint64_t VirtualNow() const { return std::max(StepsExecuted() / 100 + clock_bump_, last_clock_us_); }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock
@@ -550,6 +574,9 @@ private:
 
     bool InitSystemSegments(uint64_t stack_size);
     void RefreshSharedData(); // TickCount / InterruptTime / SystemTime in KUSER_SHARED_DATA
+    // MACKY_PERF_LOG=<seconds>: one [perf] line per window on stderr (steps, virtual/wall rate, share run by
+    // translated code, clock policy and its catch-up / idle-wait / held time), like the x86 executor's.
+    void MaybeReportPerf();
     // Interpreter loop shared by Run and CallGuest: runs until rip == stop_rip (Returned) or
     // another stop; respects the absolute step budget step_end_ (0 = unlimited).
     void RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_t stop_rsp = ~0ull);
@@ -637,7 +664,18 @@ private:
     bool exit_requested_ = false;
     uint64_t exit_code_ = 0;
     uint64_t step_end_ = 0;
-    uint64_t clock_bump_ = 0;
+    uint64_t clock_bump_ = 0;                 // clock offset: waits, +1 us per deterministic read, wall sync
+    uint64_t last_clock_us_ = 0;              // highest value read or published: the clock never goes below it
+    ClockPolicy clock_policy_ = clock_sync::PolicyFromEnv(ClockPolicy::kDeterministic);
+    int64_t wall_anchor_us_ = clock_sync::HostMicros(); // host us at virtual time 0 (moves when a cap forgives)
+    int64_t last_query_host_us_ = 0;          // host us of the last VirtualMicros() under kWallSync
+    ClockSyncStats clock_sync_stats_;
+    bool WallSync() const { return clock_policy_ == ClockPolicy::kWallSync; }
+    uint64_t RawMicros() const { return StepsExecuted() / 100 + clock_bump_; }
+    int64_t WallVirtualMicros() const { return clock_sync::HostMicros() - wall_anchor_us_; }
+    void SyncToWall();                                                        // kWallSync rules (1) and (3)
+    void HoldLeadToWall(int64_t wall);                                        // kWallSync rule (3)
+    uint64_t PaceIdleToWall(uint64_t now, uint64_t target, bool all_asleep); // kWallSync rule (2)
     uint64_t filetime_origin_ = HostFileTimeNow();
     int64_t tz_bias_ = 0;
     uint32_t tz_id_ = 0;

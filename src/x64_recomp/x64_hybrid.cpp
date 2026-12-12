@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <unordered_set>
@@ -2292,11 +2293,154 @@ uint64_t X64HybridExecutor::HostFileTimeNow() {
     return 116444736000000000ull + static_cast<uint64_t>(ts.tv_sec) * 10000000ull + static_cast<uint64_t>(ts.tv_nsec) / 100;
 }
 
-uint64_t X64HybridExecutor::VirtualMicros() { return StepsExecuted() / 100 + (++clock_bump_); }
+// ---- virtual clock and ClockPolicy (macky/clock_policy.hpp; the x86 executor's rules, x86_hybrid.cpp) ----
+
+void X64HybridExecutor::SetClockPolicy(ClockPolicy policy) {
+    const ClockPolicy next = clock_sync::PolicyFromEnv(policy);
+    // Turning wall sync on: the wall starts at the current virtual time, so nothing old is caught up.
+    if (next == ClockPolicy::kWallSync && clock_policy_ != next)
+        wall_anchor_us_ = clock_sync::HostMicros() - static_cast<int64_t>(VirtualNow());
+    clock_policy_ = next;
+}
+
+uint64_t X64HybridExecutor::VirtualMicros() {
+    if (!WallSync()) {
+        // Deterministic: +1 us per read (strictly increasing; a loop polling the clock moves it).
+        const uint64_t us = StepsExecuted() / 100 + (++clock_bump_);
+        last_clock_us_ = std::max(last_clock_us_, us);
+        return us;
+    }
+    SyncToWall();
+    uint64_t us = RawMicros();
+    if (us <= last_clock_us_) {
+        // Strictly increasing, but the +1 us may not outrun the wall: a query costs at least one host
+        // microsecond (QueryPerformanceCounter on the ACPI/HPET timers was ~1 us), so a busy wait on the
+        // clock ends after its real duration. The offset takes the +1 so VirtualNow() agrees.
+        while (clock_sync::HostMicros() <= last_query_host_us_) {
+        }
+        SyncToWall();
+        us = RawMicros();
+        if (us <= last_clock_us_) {
+            clock_bump_ += last_clock_us_ + 1 - us;
+            us = last_clock_us_ + 1;
+        }
+    }
+    last_clock_us_ = us;
+    last_query_host_us_ = clock_sync::HostMicros();
+    return us;
+}
+
+// Rule (3): steps / 100 + offset runs ahead of real time on a host faster than 100 steps/us (the
+// interpreter on Apple Silicon, and native code by far). The offset gives the lead back down to the
+// wall + kMaxBusyLeadUs, never below what was already read or published (last_clock_us_). The offset
+// may wrap "negative" (unsigned, modular): the sum stays >= last_clock_us_.
+void X64HybridExecutor::HoldLeadToWall(int64_t wall) {
+    const int64_t limit = wall + static_cast<int64_t>(clock_sync::kMaxBusyLeadUs);
+    const uint64_t raw = RawMicros();
+    if (limit >= 0 && raw <= static_cast<uint64_t>(limit)) return;
+    const uint64_t target = std::max<uint64_t>(limit > 0 ? static_cast<uint64_t>(limit) : 0u, last_clock_us_);
+    if (raw <= target) return;
+    clock_bump_ -= raw - target;
+    clock_sync_stats_.held_us += raw - target;
+}
+
+// Rules (1) and (3): behind, catch up to the wall (at most kMaxCatchUpUs, the rest of a host hitch is
+// forgiven by moving the anchor); ahead, hold the lead back.
+void X64HybridExecutor::SyncToWall() {
+    const int64_t wall = WallVirtualMicros();
+    HoldLeadToWall(wall);
+    const uint64_t now = VirtualNow();
+    if (wall <= static_cast<int64_t>(now)) return;
+    uint64_t lag = static_cast<uint64_t>(wall) - now;
+    if (lag > clock_sync::kMaxCatchUpUs) {
+        wall_anchor_us_ += static_cast<int64_t>(lag - clock_sync::kMaxCatchUpUs);
+        clock_sync_stats_.forgiven_us += lag - clock_sync::kMaxCatchUpUs;
+        lag = clock_sync::kMaxCatchUpUs;
+    }
+    clock_bump_ += lag + (now - RawMicros()); // from VirtualNow(), which may sit on last_clock_us_
+    ++clock_sync_stats_.catchups;
+    clock_sync_stats_.catchup_us += lag;
+}
+
+// Rule (2): every thread is idle and the next event is `target`. Returns where the clock may jump:
+// `target` once the wall has reached it. all_asleep: only time can wake anyone, so the host sleeps
+// the whole way (in slices, for RequestStop). Otherwise one short host sleep and the caller re-checks
+// its waits (host input may satisfy them) and comes back. A lead over kMaxLeadUs is forgiven.
+uint64_t X64HybridExecutor::PaceIdleToWall(uint64_t now, uint64_t target, bool all_asleep) {
+    int64_t wall = WallVirtualMicros();
+    if (static_cast<int64_t>(now) > wall + static_cast<int64_t>(clock_sync::kMaxLeadUs)) {
+        const int64_t excess = static_cast<int64_t>(now) - wall - static_cast<int64_t>(clock_sync::kMaxLeadUs);
+        wall_anchor_us_ -= excess;
+        clock_sync_stats_.forgiven_us += static_cast<uint64_t>(excess);
+        wall += excess;
+    }
+    if (static_cast<int64_t>(target) <= wall) return target;
+    const int64_t start = clock_sync::HostMicros();
+    do {
+        if (StopRequested()) { wall = static_cast<int64_t>(target); break; }
+        const uint64_t gap = static_cast<uint64_t>(static_cast<int64_t>(target) - wall);
+        const uint64_t chunk = std::min<uint64_t>(gap, all_asleep ? clock_sync::kIdleSleepSliceUs : clock_sync::kIdleChunkUs);
+        usleep(static_cast<useconds_t>(chunk));
+        wall = WallVirtualMicros();
+    } while (all_asleep && wall < static_cast<int64_t>(target));
+    ++clock_sync_stats_.idle_waits;
+    clock_sync_stats_.idle_wait_us += static_cast<uint64_t>(clock_sync::HostMicros() - start);
+    if (all_asleep || wall >= static_cast<int64_t>(target)) return target;
+    return std::max<uint64_t>(now, static_cast<uint64_t>(std::max<int64_t>(wall, 0)));
+}
+
+uint64_t X64HybridExecutor::IdleUntil(uint64_t deadline_us) {
+    const uint64_t now = VirtualNow();
+    if (deadline_us <= now) return now;
+    const uint64_t to = WallSync() ? PaceIdleToWall(now, deadline_us, false) : deadline_us;
+    if (to > now) { // the jump itself is not a lead to hold back (RequestStop may jump past the wall)
+        clock_bump_ += to - RawMicros();
+        RefreshSharedData();
+    }
+    return VirtualNow();
+}
+
+void X64HybridExecutor::MaybeReportPerf() {
+    static const double every_s = [] {
+        const char* e = std::getenv("MACKY_PERF_LOG");
+        return e ? std::atof(e) : 0.0;
+    }();
+    if (every_s <= 0.0) return;
+    struct Mark {
+        std::chrono::steady_clock::time_point t;
+        uint64_t step = 0, virt_us = 0, native_steps = 0;
+        ClockSyncStats cs;
+    };
+    static Mark last;
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t step = StepsExecuted(), virt = VirtualNow();
+    const uint64_t native_steps = native_ ? GetNativeStats().native_steps : 0;
+    if (last.step == 0) {
+        last = Mark{now, step, virt, native_steps, clock_sync_stats_};
+        return;
+    }
+    const double dt = std::chrono::duration<double>(now - last.t).count();
+    if (dt < every_s) return;
+    const double steps = static_cast<double>(step - last.step);
+    std::fprintf(stderr,
+                 "[perf] x64 step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM virt/wall=%.3f native=%.1f%% "
+                 "clock=%s catchup=%.0fms/s idle_wait=%.0fms/s held=%.0fms/s forgiven=%.0fms/s\n",
+                 static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
+                 static_cast<double>(virt - last.virt_us) / 1e6 / dt,
+                 steps > 0 ? 100.0 * static_cast<double>(native_steps - last.native_steps) / steps : 0.0,
+                 clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
+                 static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.held_us - last.cs.held_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.forgiven_us - last.cs.forgiven_us) / 1e3 / dt);
+    last = Mark{now, step, virt, native_steps, clock_sync_stats_};
+}
 
 void X64HybridExecutor::RefreshSharedData() {
     // KSYSTEM_TIME = {LowPart, High1Time, High2Time}: readers loop until High1Time == High2Time.
-    const uint64_t us = StepsExecuted() / 100 + clock_bump_;
+    // The published time is part of the clock's history: rule (3) never takes the clock below it.
+    const uint64_t us = VirtualNow();
+    last_clock_us_ = us;
     auto put_time = [&](uint64_t off, uint64_t v) {
         WriteU32(kUserSharedData + off + 4, static_cast<uint32_t>(v >> 32));
         WriteU32(kUserSharedData + off, static_cast<uint32_t>(v));
@@ -2343,6 +2487,10 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     stop_requested_.store(false, std::memory_order_relaxed);
     step_end_ = 0;
     clock_bump_ = 0;
+    last_clock_us_ = 0;
+    wall_anchor_us_ = clock_sync::HostMicros(); // virtual 0 = now (the policy itself survives Reset)
+    last_query_host_us_ = 0;
+    clock_sync_stats_ = ClockSyncStats{};
     last_refresh_step_ = 0;
     heap_next_ = heap_mapped_end_ = kHeapBase;
     heap_live_.clear();
@@ -3157,7 +3305,9 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
             break;
         }
         if (steps - last_refresh_step_ >= 4096) {
+            if (WallSync()) SyncToWall(); // KUSER_SHARED_DATA readers see the wall too (rules 1 and 3)
             RefreshSharedData();
+            MaybeReportPerf();
             PublishProgress(th, cpu.rip);
             if (StopRequested()) {
                 result.reason = X64StopReason::HostStop;
@@ -3629,6 +3779,9 @@ bool X64HybridExecutor::Eligible(X64Thread& t) {
 }
 
 X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
+    // kWallSync rule (1) at every switch: a sleeper wakes on real time even while another thread keeps the
+    // virtual CPU busy below 100 steps/us; rule (3) holds back what a faster host ran ahead.
+    if (WallSync()) SyncToWall();
     const size_t n = threads_.size();
     for (size_t k = 1; k <= n; ++k) {
         X64Thread& t = *threads_[(cur.index + k) % n];
@@ -3644,8 +3797,20 @@ X64Thread* X64HybridExecutor::PickNext(X64Thread& cur, bool cur_runnable) {
             best = &t;
     }
     if (!best) return nullptr;
-    const uint64_t now = VirtualNow();
-    if (best->wait_deadline > now) AdvanceVirtualClock(best->wait_deadline - now);
+    if (WallSync()) {
+        // Rule (2): the jump waits on the host until the wall reaches the deadline, in short sleeps; between
+        // them any wait may have been satisfied (host input), and that thread runs first.
+        for (;;) {
+            if (IdleUntil(best->wait_deadline) >= best->wait_deadline) break;
+            for (size_t k = 1; k <= n; ++k) {
+                X64Thread& t = *threads_[(cur.index + k) % n];
+                if (Eligible(t)) return &t;
+            }
+        }
+    } else {
+        const uint64_t now = VirtualNow();
+        if (best->wait_deadline > now) AdvanceVirtualClock(best->wait_deadline - now);
+    }
     Eligible(*best);
     return best;
 }
@@ -3663,9 +3828,21 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     X64Thread& t = T();
     if (ready()) return WaitResult::Ready;
     if (!infinite && micros == 0) return WaitResult::Timeout;
+    // kWallSync: a busy lead (rule 3) is not part of the wait: drop it before fixing the deadline, or the
+    // waiter would sit the lead out on top of what it asked.
+    if (WallSync()) HoldLeadToWall(WallVirtualMicros());
     if (!Scheduling(t)) { // the only thread: nobody else can satisfy it (as before threads ran)
         if (infinite) return WaitResult::Deadlock;
-        AdvanceVirtualClock(micros);
+        if (!WallSync()) {
+            AdvanceVirtualClock(micros);
+            return WaitResult::Timeout;
+        }
+        // Rule (2) on the only thread: the wait takes its real time, re-checking the object between host
+        // sleeps (a host thread may signal it); a wait the host already covered (rule 1) ends at once.
+        const uint64_t deadline = micros >= UINT64_MAX - VirtualNow() ? UINT64_MAX : VirtualNow() + micros;
+        SyncToWall();
+        while (IdleUntil(deadline) < deadline)
+            if (ready()) return WaitResult::Ready;
         return WaitResult::Timeout;
     }
     t.state = X64Thread::State::Blocked;
@@ -3673,6 +3850,9 @@ X64HybridExecutor::WaitResult X64HybridExecutor::BlockCurrentThread(const std::f
     t.wait_infinite = infinite;
     t.wait_deadline = VirtualNow() + micros;
     t.wait_what = what;
+    // A wait: the time the host spent beyond the virtual clock passes now. The deadline was fixed first, so
+    // a wait that real time already covered times out at the next pick, as a late wait on Windows does.
+    if (WallSync()) SyncToWall();
     for (;;) {
         X64Thread* next = PickNext(t, false);
         if (next) {

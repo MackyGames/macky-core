@@ -187,6 +187,11 @@ void RegisterRegistry(X64HybridExecutor& ex, X64RegistryIdentityFn identity) {
     reg("RegSetValueExA", set(false));
     reg("RegSetValueExW", set(true));
     reg("RegCloseKey", [](X64HybridExecutor& e) { return RegCloseKey(ToHkey(e.Arg(0))); });
+    // LSTATUS RegFlushKey(hKey): as x86, the shared registry writes HKCU through (win32_registry.hpp).
+    reg("RegFlushKey", [](X64HybridExecutor&) {
+        Win32Registry::Instance().FlushHkcu();
+        return static_cast<LSTATUS>(ERROR_SUCCESS);
+    });
 
     // LSTATUS RegEnumKeyEx(hKey, dwIndex, lpName, lpcchName, lpReserved, lpClass, lpcchClass, lpftLastWriteTime)
     auto enum_key = [](bool wide) {
