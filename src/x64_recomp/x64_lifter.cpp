@@ -350,6 +350,9 @@ Flow Classify(const Insn& d, uint64_t& target) {
 struct Roots {
     std::map<uint64_t, uint64_t> range; // entry -> end (pdata end, or 0 = up to the next root)
     std::set<uint64_t> pdata;           // entries that came from .pdata
+    std::set<uint64_t> relocs;          // ... from DIR64 relocation targets (use_relocs)
+    std::set<uint64_t> calls;           // ... from call rel32 targets (follow_calls)
+    std::set<uint64_t> leas;            // ... from RIP-relative lea targets (follow_lea_targets)
 
     uint64_t EndOf(uint64_t entry) const {
         auto it = range.find(entry);
@@ -368,6 +371,7 @@ struct FnCode {
     std::set<uint64_t> back_targets;   // targets of backward branches (resume after a budget exit)
     std::set<uint64_t> resume;         // registered entries
     std::vector<uint64_t> calls;       // call rel32 targets
+    std::vector<uint64_t> lea_targets; // `lea reg, [rip+x]` into code outside this function (function pointers)
     bool ok = false;
 };
 
@@ -399,6 +403,10 @@ bool DecodeFunction(const Image& img, const Roots& roots, uint64_t entry, size_t
                 d.len = 0;
             }
             if (d.len && after != f.insns.end() && d.Next() > after->first) return false;
+            if (d.len && d.map == 0 && d.op == 0x8D && d.riprel) {
+                const uint64_t t = d.Next() + static_cast<uint64_t>(d.disp);
+                if ((t < entry || t >= f.end) && img.IsCode(t)) f.lea_targets.push_back(t);
+            }
             f.insns[a] = d;
             if (f.insns.size() > max_insns) return false;
             uint64_t t = 0;
@@ -1375,6 +1383,83 @@ static __attribute__((noinline, cold)) int mx_xc(X64State& s, uint64_t rp, uint3
     return p;
 }
 
+// Distinct targets of IMAGE_REL_BASED_DIR64 (type 10) entries of the base relocation table, as VAs at the
+// preferred image base. They are the absolute pointers the loader would fix: vtables, `_initterm` tables,
+// callback arrays, and pointers to data.
+std::vector<uint64_t> Dir64Targets(const Pe64Image& pe) {
+    std::vector<uint64_t> out;
+    const Pe64DataDirectory dir = pe.DataDirectory(Pe64Dir::BaseReloc);
+    if (!dir.rva || dir.size < 8) return out;
+    const uint64_t lo = pe.ImageBase(), hi = lo + pe.SizeOfImage();
+    uint32_t off = 0;
+    while (off + 8 <= dir.size) {
+        uint32_t page = 0, block = 0;
+        if (!pe.ReadU32AtRva(dir.rva + off, page) || !pe.ReadU32AtRva(dir.rva + off + 4, block)) break;
+        if (block < 8 || off + block > dir.size) break;
+        for (uint32_t e = 8; e + 2 <= block; e += 2) {
+            uint16_t ent = 0;
+            if (!pe.ReadU16AtRva(dir.rva + off + e, ent)) break;
+            if ((ent >> 12) != 10) continue; // IMAGE_REL_BASED_DIR64
+            uint64_t v = 0;
+            if (!pe.ReadU64AtRva(page + (ent & 0xFFF), v)) continue;
+            if (v >= lo && v < hi) out.push_back(v);
+        }
+        off += block;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Speculative decode of a code pointer that no .pdata entry describes: follows the straight-line path from
+// va (conditional branches and calls are not followed, only checked to land in code) until a return, a jump
+// or an indirect jump. nullptr = looks like code; otherwise why it was rejected (data, padding, traps).
+const char* RejectAsCode(const Image& img, uint64_t va) {
+    constexpr int kMaxInsns = 64; // a clean run this long is code
+    uint64_t a = va;
+    for (int n = 0; n < kMaxInsns; ++n) {
+        size_t avail = 0;
+        const uint8_t* p = img.At(a, avail);
+        if (!p) return "runs out of the code section";
+        if (avail >= 2 && p[0] == 0 && p[1] == 0) return "zero bytes (data or padding)";
+        Insn d;
+        if (!Decode(p, avail, a, d) || d.len == 0) return "invalid opcode";
+        if (d.map == 0) {
+            const uint8_t o = d.op;
+            if (o == 0xCC) return "int3 (padding)";
+            if (o == 0xF4 || o == 0xFA || o == 0xFB || (o >= 0x6C && o <= 0x6F) || (o >= 0xE4 && o <= 0xE7) || (o >= 0xEC && o <= 0xEF))
+                return "privileged instruction (data)";
+        }
+        uint64_t t = 0;
+        switch (Classify(d, t)) {
+            case Flow::Ret: case Flow::JmpInd:
+                return nullptr;
+            case Flow::Jmp:
+                return img.IsCode(t) ? nullptr : "jump out of code";
+            case Flow::Jcc: case Flow::Loop: case Flow::Call:
+                if (!img.IsCode(t)) return "branch out of code";
+                break;
+            case Flow::Exit:
+                return "trap before any terminator";
+            case Flow::CallInd: case Flow::Normal:
+                break;
+        }
+        a = d.Next();
+    }
+    return nullptr;
+}
+
+// Why a DIR64 target in code is not taken as a root; nullptr = taken (or already a root).
+const char* RelocRootVerdict(const Pe64Image& pe, const Image& img, uint64_t va) {
+    if (!img.IsCode(va)) return "not in an executable section";
+    uint32_t rva = 0;
+    if (pe.VaToRva(va, rva)) {
+        if (const Pe64RuntimeFunction* rf = pe.FindRuntimeFunction(rva); rf && rf->begin_rva != rva)
+            return "inside a .pdata function (not its start)";
+    }
+    return RejectAsCode(img, va);
+}
+
 void BuildRoots(const Pe64Image& pe, const Image& img, const X64LiftOptions& opt, Roots& roots, X64LiftStats& st) {
     const uint64_t base = pe.ImageBase();
     st.pdata_entries = static_cast<uint32_t>(pe.RuntimeFunctions().size());
@@ -1396,6 +1481,108 @@ void BuildRoots(const Pe64Image& pe, const Image& img, const X64LiftOptions& opt
     }
     for (uint64_t cb : pe.Tls().callbacks) add(cb);
     for (uint64_t r : opt.extra_roots) add(r);
+    // Code pointers in data (DIR64 relocations): leaf initializers reached only through `_initterm`,
+    // virtual methods, callbacks. Checked against .pdata and decoded speculatively, since most targets are
+    // data (strings, tables) and some point into the middle of functions.
+    std::vector<uint64_t> cand;
+    for (uint64_t v : Dir64Targets(pe)) {
+        if (!img.IsCode(v)) continue;
+        ++st.reloc_targets;
+        if (opt.use_relocs && !roots.range.count(v)) cand.push_back(v);
+    }
+    if (cand.empty()) return;
+    std::vector<uint8_t> verdict(cand.size(), 0); // 0 taken, 1 inside .pdata, 2 not code
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    const unsigned nthreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    for (unsigned t = 0; t < nthreads; ++t) {
+        pool.emplace_back([&]() {
+            for (size_t i; (i = next.fetch_add(1)) < cand.size();) {
+                const char* why = RelocRootVerdict(pe, img, cand[i]);
+                verdict[i] = !why ? 0 : (std::strncmp(why, "inside", 6) == 0 ? 1 : 2);
+            }
+        });
+    }
+    for (auto& t : pool) t.join();
+    for (size_t i = 0; i < cand.size(); ++i) {
+        if (verdict[i] == 1) ++st.relocs_inside_pdata;
+        else if (verdict[i] == 2) ++st.relocs_not_code;
+        else {
+            roots.range[cand[i]] = 0;
+            roots.relocs.insert(cand[i]);
+            ++st.roots_from_relocs;
+        }
+    }
+}
+
+// Phase 1: decode every root (in parallel), follow call targets into code without .pdata.
+void CollectRoots(const Pe64Image& pe, const Image& img, const X64LiftOptions& opt, Roots& roots, X64LiftStats& st) {
+    BuildRoots(pe, img, opt, roots, st);
+    std::set<uint64_t> lea_seen; // lea targets already judged
+    std::vector<uint64_t> todo;
+    for (const auto& [va, end] : roots.range) todo.push_back(va);
+    const unsigned nthreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    while (!todo.empty()) {
+        std::vector<std::vector<uint64_t>> found(todo.size()), leas(todo.size());
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < nthreads; ++t) {
+            pool.emplace_back([&]() {
+                FnCode f;
+                for (size_t i; (i = next.fetch_add(1)) < todo.size();) {
+                    if (DecodeFunction(img, roots, todo[i], opt.max_instructions_per_function, f)) {
+                        found[i] = std::move(f.calls);
+                        leas[i] = std::move(f.lea_targets);
+                    }
+                }
+            });
+        }
+        for (auto& t : pool) t.join();
+        std::vector<uint64_t> next_todo;
+        if (opt.follow_calls) {
+            for (const auto& calls : found) {
+                for (uint64_t c : calls) {
+                    if (roots.range.count(c) || !img.IsCode(c)) continue;
+                    roots.range[c] = 0;
+                    roots.calls.insert(c);
+                    ++st.roots_from_calls;
+                    next_todo.push_back(c);
+                }
+            }
+        }
+        // Function pointers built with `lea reg, [rip+x]` (qsort comparators, thread starts, callbacks): same
+        // checks as relocation targets, since a lea may also name data or a label inside a function.
+        if (opt.follow_lea_targets) {
+            for (const auto& v : leas) {
+                for (uint64_t c : v) {
+                    if (roots.range.count(c) || lea_seen.count(c)) continue;
+                    lea_seen.insert(c);
+                    if (RelocRootVerdict(pe, img, c)) continue;
+                    roots.range[c] = 0;
+                    roots.leas.insert(c);
+                    ++st.roots_from_lea;
+                    next_todo.push_back(c);
+                }
+            }
+        }
+        todo.swap(next_todo);
+    }
+}
+
+// The bytes to lift: options.code_image (a decrypted snapshot) or the file. nullptr + error if they disagree.
+const Pe64Image* CodeImage(const Pe64Image& pe, const X64LiftOptions& opt, std::string& error) {
+    if (!opt.code_image) return &pe;
+    const Pe64Image& c = *opt.code_image;
+    bool same = c.ImageBase() == pe.ImageBase() && c.Sections().size() == pe.Sections().size();
+    for (size_t i = 0; same && i < c.Sections().size(); ++i) {
+        same = c.Sections()[i].virtual_address == pe.Sections()[i].virtual_address &&
+               c.Sections()[i].raw_size == pe.Sections()[i].raw_size;
+    }
+    if (!same) {
+        error = "code image has another image base or section layout than the exe";
+        return nullptr;
+    }
+    return &c;
 }
 
 } // namespace
@@ -1434,7 +1621,9 @@ uint32_t X64Lifter::ModuleAbiVersion() {
 
 X64ModuleSources X64Lifter::LiftModule(const Pe64Image& pe, const X64LiftOptions& opt) {
     X64ModuleSources out;
-    Image img(pe);
+    const Pe64Image* code = CodeImage(pe, opt, out.error);
+    if (!code) return out;
+    Image img(*code); // identity (ImageCodeHash, image base) stays pe's
     if (img.Sections().empty()) {
         out.error = "no executable section with file data";
         return out;
@@ -1442,40 +1631,8 @@ X64ModuleSources X64Lifter::LiftModule(const Pe64Image& pe, const X64LiftOptions
     X64LiftStats& st = out.stats;
     for (const auto& s : img.Sections()) st.code_bytes += s.end - s.begin;
     Roots roots;
-    BuildRoots(pe, img, opt, roots, st);
-
-    // Phase 1: decode every root (in parallel), follow call targets into code without .pdata.
-    std::vector<uint64_t> todo;
-    for (const auto& [va, end] : roots.range) todo.push_back(va);
-    std::set<uint64_t> done_set;
+    CollectRoots(pe, img, opt, roots, st);
     const unsigned nthreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    while (!todo.empty()) {
-        std::vector<std::vector<uint64_t>> found(todo.size());
-        std::atomic<size_t> next{0};
-        std::vector<std::thread> pool;
-        for (unsigned t = 0; t < nthreads; ++t) {
-            pool.emplace_back([&]() {
-                FnCode f;
-                for (size_t i; (i = next.fetch_add(1)) < todo.size();) {
-                    if (DecodeFunction(img, roots, todo[i], opt.max_instructions_per_function, f)) found[i] = std::move(f.calls);
-                }
-            });
-        }
-        for (auto& t : pool) t.join();
-        for (uint64_t v : todo) done_set.insert(v);
-        std::vector<uint64_t> next_todo;
-        if (opt.follow_calls) {
-            for (const auto& calls : found) {
-                for (uint64_t c : calls) {
-                    if (roots.range.count(c) || !img.IsCode(c)) continue;
-                    roots.range[c] = 0;
-                    ++st.roots_from_calls;
-                    next_todo.push_back(c);
-                }
-            }
-        }
-        todo.swap(next_todo);
-    }
 
     // Translated functions: the roots that decode (final root set), in address order.
     std::vector<uint64_t> fns;
@@ -1615,6 +1772,151 @@ X64ModuleSources X64Lifter::LiftModule(const Pe64Image& pe, const X64LiftOptions
     ds += tail;
     out.dispatch_source = std::move(ds);
     out.success = true;
+    return out;
+}
+
+std::string X64Lifter::Explain(const Pe64Image& pe, const X64LiftOptions& opt, const std::vector<uint64_t>& vas) {
+    std::string out, err;
+    const Pe64Image* code = CodeImage(pe, opt, err);
+    if (!code) return "explain: " + err + "\n";
+    Image img(*code);
+    Roots roots;
+    X64LiftStats st;
+    CollectRoots(pe, img, opt, roots, st);
+    std::set<uint64_t> reloc_targets;
+    for (uint64_t v : Dir64Targets(pe)) reloc_targets.insert(v);
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "roots %zu: .pdata %zu, call rel32 targets %u, lea targets %u, DIR64 relocation targets %u (of %u in code: %u "
+                  "inside .pdata functions, %u not code)\n",
+                  roots.range.size(), roots.pdata.size(), st.roots_from_calls, st.roots_from_lea, st.roots_from_relocs, st.reloc_targets,
+                  st.relocs_inside_pdata, st.relocs_not_code);
+    out += line;
+    { // How many of them decode (what LiftModule would translate), without emitting anything.
+        std::vector<uint64_t> all;
+        for (const auto& [r, e] : roots.range) all.push_back(r);
+        std::atomic<size_t> next{0}, ok{0}, big{0};
+        std::vector<std::thread> pool;
+        const unsigned nthreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        for (unsigned t = 0; t < nthreads; ++t) {
+            pool.emplace_back([&]() {
+                FnCode f;
+                for (size_t i; (i = next.fetch_add(1)) < all.size();) {
+                    if (DecodeFunction(img, roots, all[i], opt.max_instructions_per_function, f)) ++ok;
+                    else if (f.insns.size() > opt.max_instructions_per_function) ++big;
+                }
+            });
+        }
+        for (auto& t : pool) t.join();
+        std::snprintf(line, sizeof(line), "decodable %zu, too big %zu, not decodable at the entry %zu\n", ok.load(), big.load(),
+                      all.size() - ok.load() - big.load());
+        out += line;
+    }
+    auto source = [&](uint64_t r) -> const char* {
+        if (roots.pdata.count(r)) return ".pdata";
+        if (roots.relocs.count(r)) return "DIR64 relocation target";
+        if (roots.calls.count(r)) return "call rel32 target";
+        if (roots.leas.count(r)) return "RIP-relative lea target";
+        if (r == pe.EntryPointVa()) return "entry point";
+        return "export / TLS callback / extra";
+    };
+    for (uint64_t va : vas) {
+        std::snprintf(line, sizeof(line), "0x%llx:", static_cast<unsigned long long>(va));
+        out += line;
+        size_t avail = 0;
+        const uint8_t* p = img.At(va, avail);
+        if (!p) {
+            out += " not in an executable section with file data\n";
+            continue;
+        }
+        out += " bytes";
+        for (size_t i = 0; i < std::min<size_t>(avail, 12); ++i) {
+            std::snprintf(line, sizeof(line), " %02x", p[i]);
+            out += line;
+        }
+        out += "\n";
+        uint32_t rva = 0;
+        const Pe64RuntimeFunction* rf = pe.VaToRva(va, rva) ? pe.FindRuntimeFunction(rva) : nullptr;
+        if (rf) {
+            std::snprintf(line, sizeof(line), "  .pdata: 0x%llx..0x%llx\n", static_cast<unsigned long long>(pe.ImageBase() + rf->begin_rva),
+                          static_cast<unsigned long long>(pe.ImageBase() + rf->end_rva));
+            out += line;
+        } else {
+            out += "  .pdata: no entry covers it\n";
+        }
+        const bool is_reloc = reloc_targets.count(va) != 0;
+        if (roots.IsRoot(va)) {
+            out += std::string("  root: yes (") + source(va) + ")" + (is_reloc && !roots.relocs.count(va) ? ", also a DIR64 relocation target" : "") + "\n";
+        } else {
+            out += "  root: no";
+            if (is_reloc) {
+                const char* why = RelocRootVerdict(pe, img, va);
+                out += std::string(" (DIR64 relocation target ") +
+                       (!opt.use_relocs ? "but relocation roots are off" : why ? std::string("rejected: ") + why : std::string("?")) + ")";
+            } else {
+                const char* why = RelocRootVerdict(pe, img, va);
+                out += std::string(" (not a DIR64 relocation target; not a call rel32 or lea target of a decoded function") +
+                       (why ? std::string("; as code: ") + why : std::string()) + ")";
+            }
+            out += "\n";
+        }
+        // Functions whose decoded instructions contain va: the root there, the .pdata function, and the
+        // closest roots below it (their range runs up to the next root).
+        std::set<uint64_t> cand;
+        if (roots.IsRoot(va)) cand.insert(va);
+        if (rf) cand.insert(pe.ImageBase() + rf->begin_rva);
+        auto it = roots.range.upper_bound(va);
+        for (int k = 0; k < 16 && it != roots.range.begin(); ++k) cand.insert((--it)->first);
+        bool any = false;
+        for (uint64_t r : cand) {
+            if (!roots.IsRoot(r)) continue;
+            FnCode f;
+            const bool ok = DecodeFunction(img, roots, r, opt.max_instructions_per_function, f);
+            if (!ok) {
+                if (r == va) {
+                    out += f.insns.size() > opt.max_instructions_per_function ? "  function: too big (interpreted)\n"
+                                                                                 : "  function: not decodable at the entry (encrypted on disk or not code): interpreted\n";
+                    any = true;
+                }
+                continue;
+            }
+            auto at = f.insns.upper_bound(va);
+            if (at == f.insns.begin()) continue;
+            --at;
+            if (at->first != va && !(at->second.len && at->second.Next() > va)) continue;
+            any = true;
+            X64LiftStats fs;
+            std::set<uint64_t> callees;
+            const std::unordered_map<uint64_t, uint32_t> no_index;
+            Ctx ctx{img, no_index, fs, callees};
+            std::string body;
+            FnEmitter(ctx, f, body).Emit();
+            uint64_t end = r;
+            for (const auto& [a, d] : f.insns) end = std::max(end, a + static_cast<uint64_t>(std::max(d.len, 1)));
+            std::snprintf(line, sizeof(line),
+                          "  function 0x%llx..0x%llx (%s): %zu instructions, native %llu, step hook %llu, exits %llu, %zu native entries\n",
+                          static_cast<unsigned long long>(r), static_cast<unsigned long long>(end), source(r), f.insns.size(),
+                          static_cast<unsigned long long>(fs.native), static_cast<unsigned long long>(fs.stepped),
+                          static_cast<unsigned long long>(fs.exits), f.resume.size());
+            out += line;
+            const bool start = at->first == va;
+            const bool leader = start && f.leaders.count(va);
+            const bool entry = leader && f.resume.count(va);
+            out += std::string("    at va: ") + (!start ? "inside an instruction (overlapping code)" : entry ? "instruction start, native entry"
+                                                                                       : leader ? "instruction start, block start (not an entry)"
+                                                                                                : "instruction start") +
+                   (start && at->second.len == 0 ? ", unknown length: exits to the interpreter" : "") + "\n";
+            if (!fs.stepped_opcodes.empty()) {
+                out += "    step-hook opcodes:";
+                for (const auto& [k, v] : fs.stepped_opcodes) {
+                    std::snprintf(line, sizeof(line), " [%s]x%llu", k.c_str(), static_cast<unsigned long long>(v));
+                    out += line;
+                }
+                out += "\n";
+            }
+        }
+        if (!any) out += "  function: no translated function contains it (interpreted)\n";
+    }
     return out;
 }
 
