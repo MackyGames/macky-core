@@ -448,6 +448,46 @@ void TestClipboard() {
     std::puts("[test_x64_user32_windows] clipboard round trip OK");
 }
 
+// ---- clipboard viewer chain ----------------------------------------------------------------------
+
+void TestClipboardViewerChain() {
+    Guest g;
+    w32::UsePrivateHostPasteboard(true);
+    std::u16string board = u"antes";
+    int64_t count = 1;
+    w32::HostWindowHooks hooks; // memory pasteboard with a change counter: another app copies by bumping it
+    hooks.get_clipboard_text = [&](std::u16string* out) { *out = board; return true; };
+    hooks.set_clipboard_text = [&](const std::u16string& t) { board = t; ++count; return true; };
+    hooks.clipboard_change_count = [&] { return count; };
+    g.win->SetHost(hooks);
+    g.win->clipboard.SetHostPollIntervalMs(0);
+    g.RegisterClass(u"V");
+    const uint64_t viewer = g.Create(u"V", u"v", WS_POPUP, 0, 0, 10, 10);
+    const uint64_t msg = g.Alloc(48);
+    auto drawn = [&] { // WM_DRAWCLIPBOARD (0x308) messages waiting for the viewer
+        uint32_t n = 0;
+        while (g.Peek(msg, viewer, 1)) { assert(g.R32(msg + 8) == 0x308); ++n; }
+        return n;
+    };
+    assert(g.U("SetClipboardViewer", {viewer}) == 0); // first of the chain
+    assert(drawn() == 1);                              // registration notifies
+    assert(drawn() == 0);                              // the poll took the baseline: nothing more
+    ++count; board = u"desde el Mac";                  // another Mac app copies
+    assert(drawn() == 1);                              // heard exactly once
+    assert(drawn() == 0);
+    // The guest's own copy reaches the viewer at CloseClipboard, not a second time through the poll.
+    assert(g.U("OpenClipboard", {viewer}) == 1 && g.U("EmptyClipboard", {}) == 1);
+    assert(g.U("CloseClipboard", {}) == 1);
+    assert(drawn() == 1);
+    assert(drawn() == 0);
+    assert(g.U("ChangeClipboardChain", {viewer, 0}) == 1);
+    ++count;
+    assert(drawn() == 0);                              // no viewer, nothing posted
+    assert(g.U("ChangeClipboardChain", {viewer, 0}) == 0);
+    w32::UsePrivateHostPasteboard(false);
+    std::puts("[test_x64_user32_windows] clipboard viewer chain OK");
+}
+
 // ---- MessageBox, window station, accounts ---------------------------------------------------------
 
 void TestMessageBoxAndSecurity() {
@@ -496,6 +536,7 @@ int main() {
     TestInput();
     TestCursor();
     TestClipboard();
+    TestClipboardViewerChain();
     TestMessageBoxAndSecurity();
     std::puts("[test_x64_user32_windows] OK");
     return 0;
