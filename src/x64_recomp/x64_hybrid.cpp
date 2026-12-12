@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <unordered_set>
@@ -2399,6 +2400,42 @@ uint64_t X64HybridExecutor::IdleUntil(uint64_t deadline_us) {
     return VirtualNow();
 }
 
+void X64HybridExecutor::MaybeReportPerf() {
+    static const double every_s = [] {
+        const char* e = std::getenv("MACKY_PERF_LOG");
+        return e ? std::atof(e) : 0.0;
+    }();
+    if (every_s <= 0.0) return;
+    struct Mark {
+        std::chrono::steady_clock::time_point t;
+        uint64_t step = 0, virt_us = 0, native_steps = 0;
+        ClockSyncStats cs;
+    };
+    static Mark last;
+    const auto now = std::chrono::steady_clock::now();
+    const uint64_t step = StepsExecuted(), virt = VirtualNow();
+    const uint64_t native_steps = native_ ? GetNativeStats().native_steps : 0;
+    if (last.step == 0) {
+        last = Mark{now, step, virt, native_steps, clock_sync_stats_};
+        return;
+    }
+    const double dt = std::chrono::duration<double>(now - last.t).count();
+    if (dt < every_s) return;
+    const double steps = static_cast<double>(step - last.step);
+    std::fprintf(stderr,
+                 "[perf] x64 step=%.1fM t=%.3fs wall_dt=%.2fs steps/s=%.1fM virt/wall=%.3f native=%.1f%% "
+                 "clock=%s catchup=%.0fms/s idle_wait=%.0fms/s held=%.0fms/s forgiven=%.0fms/s\n",
+                 static_cast<double>(step) / 1e6, static_cast<double>(virt) / 1e6, dt, steps / dt / 1e6,
+                 static_cast<double>(virt - last.virt_us) / 1e6 / dt,
+                 steps > 0 ? 100.0 * static_cast<double>(native_steps - last.native_steps) / steps : 0.0,
+                 clock_policy_ == ClockPolicy::kWallSync ? "wall" : "det",
+                 static_cast<double>(clock_sync_stats_.catchup_us - last.cs.catchup_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.idle_wait_us - last.cs.idle_wait_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.held_us - last.cs.held_us) / 1e3 / dt,
+                 static_cast<double>(clock_sync_stats_.forgiven_us - last.cs.forgiven_us) / 1e3 / dt);
+    last = Mark{now, step, virt, native_steps, clock_sync_stats_};
+}
+
 void X64HybridExecutor::RefreshSharedData() {
     // KSYSTEM_TIME = {LowPart, High1Time, High2Time}: readers loop until High1Time == High2Time.
     // The published time is part of the clock's history: rule (3) never takes the clock below it.
@@ -3270,6 +3307,7 @@ void X64HybridExecutor::RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_
         if (steps - last_refresh_step_ >= 4096) {
             if (WallSync()) SyncToWall(); // KUSER_SHARED_DATA readers see the wall too (rules 1 and 3)
             RefreshSharedData();
+            MaybeReportPerf();
             PublishProgress(th, cpu.rip);
             if (StopRequested()) {
                 result.reason = X64StopReason::HostStop;

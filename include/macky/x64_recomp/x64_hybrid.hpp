@@ -574,6 +574,9 @@ private:
 
     bool InitSystemSegments(uint64_t stack_size);
     void RefreshSharedData(); // TickCount / InterruptTime / SystemTime in KUSER_SHARED_DATA
+    // MACKY_PERF_LOG=<seconds>: one [perf] line per window on stderr (steps, virtual/wall rate, share run by
+    // translated code, clock policy and its catch-up / idle-wait / held time), like the x86 executor's.
+    void MaybeReportPerf();
     // Interpreter loop shared by Run and CallGuest: runs until rip == stop_rip (Returned) or
     // another stop; respects the absolute step budget step_end_ (0 = unlimited).
     void RunLoop(uint64_t stop_rip, X64RunResult& result, uint64_t stop_rsp = ~0ull);
