@@ -30,6 +30,10 @@ struct X64HybridExecutor::NativeModule {
     std::vector<std::vector<uint32_t>> page_fns; // image page -> functions with bytes in it
     std::vector<uint8_t> page_writable;
     std::vector<std::pair<uint64_t, uint64_t>> running; // [begin, end) of functions entered while their pages were writable
+    std::vector<uint32_t> running_fns;                  // ... and their indices (hash re-checked after every hook)
+    // Bumped when a verified function (one translated code may be running through a direct call) loses its
+    // verification because its page became writable: native frames below a hook must not resume after that.
+    uint64_t code_epoch = 0;
     bool AnyWritable(uint64_t first, uint64_t last) const { // pages of [first, last) inside the image
         if (last <= base || first >= base + size) return false;
         const uint64_t a = (std::max(first, base) - base) / 4096, b = (std::min(last, base + size) - 1 - base) / 4096;
@@ -276,6 +280,35 @@ bool X64HybridExecutor::ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot
     return true;
 }
 
+void X64HybridExecutor::InvalidateNativeCode(uint64_t first, uint64_t last) {
+    if (!native_) return;
+    NativeModule& m = *native_;
+    if (last <= m.base || first >= m.base + m.size || last <= first) return;
+    const uint64_t a = (std::max(first, m.base) - m.base) / kPageSize, b = (std::min(last, m.base + m.size) - 1 - m.base) / kPageSize;
+    for (uint64_t p = a; p <= b && p < m.page_fns.size(); ++p) {
+        for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
+            const X64ModuleFunction& f = m.fns[fi];
+            if (f.end <= first || f.begin >= last) continue;
+            if (m.state[fi] == 1) ++m.code_epoch;
+            m.state[fi] = 0;
+        }
+    }
+}
+
+uint64_t X64HybridExecutor::NativeCodeEpoch() const { return native_->code_epoch; }
+void X64HybridExecutor::NoteStaleNativeExit() { ++native_->stats.stale_exits; }
+
+bool X64HybridExecutor::NativeFramesStale(uint64_t epoch_before) const {
+    const NativeModule& m = *native_;
+    if (m.code_epoch != epoch_before) return true;
+    for (uint32_t fi : m.running_fns) {
+        const X64ModuleFunction& f = m.fns[fi];
+        const uint8_t* bytes = mem_.Translate(f.begin, static_cast<size_t>(f.end - f.begin));
+        if (!bytes || X64Lifter::HashBytes(bytes, static_cast<size_t>(f.end - f.begin)) != f.hash) return true;
+    }
+    return false;
+}
+
 void X64HybridExecutor::NativeResume(X64State& s, const X64CpuState& cpu) {
     s.ymm = const_cast<uint8_t*>(&cpu.ymm[0][0]);
     for (int i = 0; i < 16; ++i) s.gpr[i] = cpu.gpr[i];
@@ -333,9 +366,15 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     s.host_stack_guard = HostStackGuard(); // Run may be called from another host thread
     NativeResume(s, cpu);
     ++m.stats.enters;
-    if (writable) m.running.emplace_back(f.begin, f.end);
+    if (writable) {
+        m.running.emplace_back(f.begin, f.end);
+        m.running_fns.push_back(static_cast<uint32_t>(fi));
+    }
     const int code = m.fns[fi].code(&s);
-    if (writable) m.running.pop_back();
+    if (writable) {
+        m.running.pop_back();
+        m.running_fns.pop_back();
+    }
     NativeFlush(s);
     for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];
     cpu.rflags = s.rflags;
@@ -356,11 +395,18 @@ int X64HybridExecutor::NativeCall(uint64_t target, uint64_t return_rip, uint64_t
     X64RunResult r;
     const bool saved = nested_abandoned_;
     nested_abandoned_ = false;
+    const uint64_t epoch = native_->code_epoch;
     RunLoop(return_rip, r, frame_rsp);
     const bool abandoned = nested_abandoned_;
     nested_abandoned_ = saved;
     NativeResume(s, cpu);
-    if (r.reason == X64StopReason::Returned) return 0;
+    if (r.reason == X64StopReason::Returned) {
+        if (!NativeFramesStale(epoch)) return 0;
+        // The callee rewrote (or unprotected) code a native frame below is running: leave every native frame and
+        // continue in the executor at the return address, where the entry check sees the new bytes.
+        ++native_->stats.stale_exits;
+        return macky_x64::kX64Exit;
+    }
     if (abandoned) {
         ++native_->stats.abandoned;
         return macky_x64::kX64Exit;
@@ -414,6 +460,7 @@ void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint
         for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
             // Check its bytes again before the next native entry: a verified function may be rewritten, and a
             // disabled one may be about to be decrypted into the bytes it was lifted from (a snapshot module).
+            if (m.state[fi] == 1) ++m.code_epoch; // native frames of it may be live under a hook
             if (m.state[fi] == 1 || m.state[fi] == 2) m.state[fi] = 0;
         }
     }

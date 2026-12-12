@@ -40,6 +40,13 @@ constexpr uint32_t kLeaf = 0x1100;       // mov eax,1; ret: no .pdata, only a po
 constexpr uint32_t kEncrypted = 0x1180;  // invalid bytes on disk (.pdata 0x1180..0x11a0)
 constexpr uint32_t kZeros = 0x1200;      // zero bytes
 constexpr uint32_t kPadding = 0x1240;    // int3 padding
+// Functions for the stale-native-code cases (each with .pdata; all on the page 0x1000).
+constexpr uint32_t kConst = 0x1300;      // mov eax,7; ret
+constexpr uint32_t kSelfStore = 0x1340;  // if (rcx) mov dword [rip->imm of the mov below], 9 (native store); mov eax,7; ret
+constexpr uint32_t kStepWrite = 0x1380;  // if (rcx) rep stosb 9 over that imm (step hook: the interpreter writes); mov eax,7; ret
+constexpr uint32_t kCallHook = 0x13C0;   // call [rip->kHookSlot]; mov eax,7; ret
+constexpr uint32_t kHookSlot = 0x2190;   // .rdata slot the test fills with a trampoline
+constexpr uint32_t kConstImm = kConst + 1, kSelfStoreImm = 0x1350, kStepWriteImm = 0x1396, kCallHookImm = 0x13CF;
 
 const uint8_t kEncryptedDisk[] = {0xD5, 0x08, 0x5A, 0x2C, 0x9F, 0x06};
 const uint8_t kDecrypted[] = {0x48, 0x8D, 0x41, 0x08, 0xC3}; // lea rax, [rcx+8]; ret
@@ -78,7 +85,7 @@ std::vector<uint8_t> BuildPe() {
         Put<uint32_t>(f, opt + 112 + i * 8, rva);
         Put<uint32_t>(f, opt + 116 + i * 8, size);
     };
-    dir(3, kPdataRva, 36);
+    dir(3, kPdataRva, 84);
     dir(5, kRelocRva, 24);
     const size_t st = opt + 240;
     auto sec = [&](int i, const char* name, uint32_t va, uint32_t raw, uint32_t ch) {
@@ -106,10 +113,33 @@ std::vector<uint8_t> BuildPe() {
     std::memcpy(f.data() + TextOff(kLeaf), leaf, sizeof leaf);
     std::memcpy(f.data() + TextOff(kEncrypted), kEncryptedDisk, sizeof kEncryptedDisk);
     std::memset(f.data() + TextOff(kZeros), 0, 0x20);
+    const uint8_t konst[] = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};
+    std::memcpy(f.data() + TextOff(kConst), konst, sizeof konst);
+    const uint8_t self_store[] = {0x48, 0x85, 0xC9,                                     // test rcx, rcx
+                                  0x74, 0x0A,                                           // jz +10
+                                  0xC7, 0x05, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, // mov dword [rip+1], 9
+                                  0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};                  // mov eax, 7; ret
+    std::memcpy(f.data() + TextOff(kSelfStore), self_store, sizeof self_store);
+    const uint8_t step_write[] = {0x48, 0x85, 0xC9,                         // test rcx, rcx
+                                  0x74, 0x10,                               // jz +16
+                                  0x48, 0x8D, 0x3D, 0x0A, 0x00, 0x00, 0x00, // lea rdi, [rip+10]
+                                  0xB0, 0x09,                               // mov al, 9
+                                  0xB9, 0x01, 0x00, 0x00, 0x00,             // mov ecx, 1
+                                  0xF3, 0xAA,                               // rep stosb
+                                  0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};      // mov eax, 7; ret
+    std::memcpy(f.data() + TextOff(kStepWrite), step_write, sizeof step_write);
+    const uint8_t call_hook[] = {0x48, 0x83, 0xEC, 0x28,                   // sub rsp, 0x28
+                                 0xFF, 0x15, 0xC6, 0x0D, 0x00, 0x00,       // call [rip+0xdc6] (kHookSlot)
+                                 0x48, 0x83, 0xC4, 0x28,                   // add rsp, 0x28
+                                 0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};      // mov eax, 7; ret
+    std::memcpy(f.data() + TextOff(kCallHook), call_hook, sizeof call_hook);
 
     // .pdata: entry, kPdataFn, kEncrypted (unwind info: zeros in .rdata).
-    const uint32_t pd[3][3] = {{kEntry, kEntry + 0x10, 0x2100}, {kPdataFn, 0x1040, 0x2100}, {kEncrypted, 0x11A0, 0x2100}};
-    for (int i = 0; i < 3; ++i)
+    const uint32_t pd[7][3] = {{kEntry, kEntry + 0x10, 0x2100},     {kPdataFn, 0x1040, 0x2100},
+                               {kEncrypted, 0x11A0, 0x2100},        {kConst, kConst + 6, 0x2100},
+                               {kSelfStore, kSelfStore + 0x15, 0x2100}, {kStepWrite, kStepWrite + 0x1B, 0x2100},
+                               {kCallHook, kCallHook + 0x14, 0x2100}};
+    for (int i = 0; i < 7; ++i)
         for (int j = 0; j < 3; ++j) Put<uint32_t>(f, kPdataRaw + i * 12 + j * 4, pd[i][j]);
 
     // .rdata: absolute pointers, each with a DIR64 relocation.
@@ -127,7 +157,7 @@ bool Contains(const std::string& s, const std::string& what) { return s.find(wha
 void TestRelocRoots() {
     macky::Pe64Image pe;
     assert(pe.LoadFromBytes(BuildPe()));
-    assert(pe.RuntimeFunctions().size() == 3);
+    assert(pe.RuntimeFunctions().size() == 7);
 
     macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe);
     assert(mod.success);
@@ -362,6 +392,137 @@ void TestExplainCli(const std::string& recomp_arg) {
     std::cout << "[x64_lifter_roots] macky_recomp --explain on a PE32+ OK" << std::endl;
 }
 
+
+// A translated, verified function whose bytes are rewritten must never run its stale native code: between
+// entries, by its own native store while it runs, by an instruction the interpreter runs for it (step hook),
+// and by a callee (call hook), on a page that was writable from the start or became writable after it was
+// verified. Every case checks the result of the rewritten code (9 instead of 7) and the counters.
+void TestStaleNativeCode(const std::string& recomp_arg) {
+    if (std::system("xcrun --find clang++ > /dev/null 2>&1") != 0) {
+        std::cout << "[x64_lifter_roots] no clang++: stale native code cases skipped" << std::endl;
+        return;
+    }
+    const std::string recomp = std::filesystem::absolute(recomp_arg).string();
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("x64_stale_" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path exe = dir / "synth.exe";
+    const std::vector<uint8_t> bytes = BuildPe();
+    std::ofstream(exe, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    const std::string mod = (dir / "m.dylib").string();
+    int code = 0;
+    const std::string out = Run("cd '" + dir.string() + "' && '" + recomp + "' '" + exe.string() + "' --jobs 2 --out '" + mod + "'", code);
+    if (code != 0) std::cerr << out;
+    assert(code == 0);
+    // The cases need these forms translated natively / through the step hook as described above.
+    macky::Pe64Image file;
+    assert(file.LoadFromBytes(bytes));
+    const std::string ex_text = macky::X64Lifter::Explain(file, {}, {kBase + kSelfStore, kBase + kStepWrite, kBase + kCallHook});
+    assert(Contains(ex_text, "function 0x140001340..0x140001355 (.pdata): 5 instructions, native 5, step hook 0"));
+    assert(Contains(ex_text, "function 0x140001380..0x14000139b (.pdata): 8 instructions, native 7, step hook 1"));
+
+    constexpr uint32_t kRwx = 0x40, kRw = 0x04, kRx = 0x20;
+    static const uint8_t nine = 9;
+    struct Guest {
+        macky::X64HybridExecutor ex;
+        bool rewrite = false, unprotect = false, flush = false; // what the hook at kHookSlot does
+        uint32_t imm = 0;
+        explicit Guest(const macky::Pe64Image& pe, const std::string& mod) {
+            assert(ex.LoadPe(pe));
+            std::string err;
+            const bool ok = ex.LoadNativeModule(mod, err);
+            if (!ok) std::cerr << err << "\n";
+            assert(ok);
+            const uint64_t tr = ex.AddImportTrampoline("test.dll", "RewriteCaller");
+            assert(tr && ex.WriteU64(kBase + kHookSlot, tr));
+            ex.RegisterImport("RewriteCaller", [this](macky::X64CpuState& cpu, macky::X64HybridExecutor& e) {
+                uint32_t old = 0;
+                if (unprotect) assert(e.VirtualProtect(kBase + kCallHook, 1, kRwx, &old));
+                if (rewrite) assert(e.WriteMem(kBase + imm, &nine, 1));
+                if (flush) e.InvalidateNativeCode(kBase + imm, kBase + imm + 1); // what the NtFlushInstructionCache shim does
+                cpu.gpr[macky::X64CpuState::RAX] = 0;
+                return true;
+            });
+        }
+        uint64_t Call(uint32_t fn, uint64_t arg = 0) { return ex.CallGuest(kBase + fn, {arg}); }
+        void Protect(uint32_t prot) {
+            uint32_t old = 0;
+            assert(ex.VirtualProtect(kBase + kConst, 1, prot, &old));
+        }
+        macky::X64HybridExecutor::NativeStats Stats() const { return ex.GetNativeStats(); }
+    };
+
+    { // (a) Between entries, after VirtualProtect made the verified function's page writable.
+        Guest g(file, mod);
+        assert(g.Call(kConst) == 7 && g.Stats().verified == 1 && g.Stats().enters == 1);
+        g.Protect(kRwx);
+        assert(g.ex.WriteMem(kBase + kConstImm, &nine, 1));
+        assert(g.Call(kConst) == 9);
+        auto st = g.Stats();
+        assert(st.enters == 1 && st.writable_mismatches == 1 && st.disabled == 0);
+        g.Protect(kRx); // back to read-only: the changed function is disabled, still interpreted
+        assert(g.Call(kConst) == 9);
+        st = g.Stats();
+        assert(st.enters == 1 && st.disabled == 1 && g.ex.NativeDisabledFunctions().size() == 1);
+    }
+    { // (a') Between entries on a page writable from the start (never verified, checked on every entry).
+        Guest g(file, mod);
+        g.Protect(kRw);
+        assert(g.Call(kConst) == 7 && g.Stats().writable_enters == 1 && g.Stats().verified == 0);
+        assert(g.ex.WriteMem(kBase + kConstImm, &nine, 1));
+        assert(g.Call(kConst) == 9 && g.Stats().writable_mismatches == 1 && g.Stats().enters == 1);
+    }
+    for (const bool writable_first : {true, false}) {
+        { // (b) Its own native store into its bytes while it runs.
+            Guest g(file, mod);
+            if (writable_first) g.Protect(kRwx);
+            else {
+                assert(g.Call(kSelfStore, 0) == 7 && g.Stats().verified == 1); // verified, then the page becomes writable
+                g.Protect(kRwx);
+            }
+            assert(g.Call(kSelfStore, 1) == 9);
+            const auto st = g.Stats();
+            assert(st.own_writes == 1 && st.disabled == 0);
+        }
+        { // (c) An instruction the interpreter runs for it (rep stosb through the step hook) rewrites it.
+            Guest g(file, mod);
+            if (writable_first) g.Protect(kRwx);
+            else {
+                assert(g.Call(kStepWrite, 0) == 7 && g.Stats().verified == 1);
+                g.Protect(kRwx);
+            }
+            assert(g.Call(kStepWrite, 1) == 9);
+            const auto st = g.Stats();
+            assert(st.stale_exits == 1 && st.step_hooks == 1);
+        }
+        { // (d) A callee (through the call hook) rewrites the caller's bytes after the call site.
+            Guest g(file, mod);
+            g.imm = kCallHookImm;
+            if (writable_first) g.Protect(kRwx);
+            else assert(g.Call(kCallHook) == 7 && g.Stats().verified == 1);
+            g.rewrite = true;
+            g.flush = !writable_first; // a read-only page is only rewritten behind VirtualProtect (case e) or flushed
+            assert(g.Call(kCallHook) == 9);
+            assert(g.Stats().stale_exits == 1);
+        }
+    }
+    { // (e) A callee unprotects the verified caller's page (VirtualProtect) and rewrites it; the caller resumes.
+        Guest g(file, mod);
+        g.imm = kCallHookImm;
+        assert(g.Call(kCallHook) == 7 && g.Stats().verified == 1);
+        g.rewrite = g.unprotect = true;
+        assert(g.Call(kCallHook) == 9);
+        const auto st = g.Stats();
+        assert(st.stale_exits == 1 && st.writable_mismatches >= 1);
+    }
+    { // No false alarm: a hook that changes nothing leaves the native frame running.
+        Guest g(file, mod);
+        g.Protect(kRwx);
+        assert(g.Call(kCallHook) == 7 && g.Call(kCallHook) == 7);
+        assert(g.Stats().stale_exits == 0 && g.Stats().writable_enters == 2);
+    }
+    std::filesystem::remove_all(dir);
+    std::cout << "[x64_lifter_roots] stale native code never runs after a rewrite OK" << std::endl;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -370,6 +531,7 @@ int main(int argc, char** argv) {
     TestSnapshotFile();
     TestChangedCodeSnapshot();
     if (argc > 1) TestExplainCli(argv[1]);
+    if (argc > 1) TestStaleNativeCode(argv[1]);
     std::cout << "[x64_lifter_roots] all passed" << std::endl;
     return 0;
 }

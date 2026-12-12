@@ -533,6 +533,7 @@ public:
         uint64_t interp_steps = 0;               // instructions the interpreter ran outside translated code
         uint64_t writable_enters = 0;            // entries into functions on writable image pages (hash checked each time)
         uint64_t own_writes = 0;                 // writes into a running function's bytes, left to the interpreter
+        uint64_t stale_exits = 0;                // hooks after which native frames were left (their code changed)
         uint64_t writable_mismatches = 0;        // entries into writable-page functions whose bytes did not match (not disabled)
     };
     NativeStats GetNativeStats() const;
@@ -543,6 +544,10 @@ public:
     // pages are not writable; making a page writable checks them again), as
     // [begin, end) in address order. Diagnostics: MACKY_X64_NATIVE_DISABLED in test_x64_hybrid aom.
     std::vector<std::pair<uint64_t, uint64_t>> NativeDisabledFunctions() const;
+    // Code in [first, last) may have changed (NtFlushInstructionCache, or a host-side write into the image): its
+    // translated functions are checked again on their next entry, and native frames under the current hook are
+    // left. No-op without a native module.
+    void InvalidateNativeCode(uint64_t first, uint64_t last);
 
     // Decrypted-code snapshot for `macky_recomp --image-snapshot` (macky/image_snapshot.hpp): the runs of the
     // image's executable sections whose live bytes differ from `file` (the exe this executor loaded), runs
@@ -578,6 +583,11 @@ private:
     int EnterNative(X64Thread& t);        // -1: no runnable translated code at cpu.rip
     int NativeStep(uint64_t next_rip);    // the step hook
     int NativeCall(uint64_t target, uint64_t return_rip, uint64_t frame_rsp); // the call hook
+    // After a hook: true if a native frame below may be stale (a verified function lost its verification, or
+    // a function running on a writable page no longer matches its lifted bytes).
+    bool NativeFramesStale(uint64_t epoch_before) const;
+    uint64_t NativeCodeEpoch() const;
+    void NoteStaleNativeExit();
     uint8_t* NativeTranslate(macky_x64::X64State& s, uint64_t va, uint64_t size, bool write);
     void NativeFlush(macky_x64::X64State& s);
     void NoteNativeStep(uint64_t rip);
