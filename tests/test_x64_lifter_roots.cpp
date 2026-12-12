@@ -393,6 +393,8 @@ void TestExplainCli(const std::string& recomp_arg) {
 }
 
 
+struct HostUnwind {};
+
 // A translated, verified function whose bytes are rewritten must never run its stale native code: between
 // entries, by its own native store while it runs, by an instruction the interpreter runs for it (step hook),
 // and by a callee (call hook), on a page that was writable from the start or became writable after it was
@@ -424,7 +426,7 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
     static const uint8_t nine = 9;
     struct Guest {
         macky::X64HybridExecutor ex;
-        bool rewrite = false, unprotect = false, flush = false; // what the hook at kHookSlot does
+        bool rewrite = false, unprotect = false, flush = false, throw_it = false; // what the hook at kHookSlot does
         uint32_t imm = 0;
         explicit Guest(const macky::Pe64Image& pe, const std::string& mod) {
             assert(ex.LoadPe(pe));
@@ -436,6 +438,7 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
             assert(tr && ex.WriteU64(kBase + kHookSlot, tr));
             ex.RegisterImport("RewriteCaller", [this](macky::X64CpuState& cpu, macky::X64HybridExecutor& e) {
                 uint32_t old = 0;
+                if (throw_it) throw HostUnwind{};
                 if (unprotect) assert(e.VirtualProtect(kBase + kCallHook, 1, kRwx, &old));
                 if (rewrite) assert(e.WriteMem(kBase + imm, &nine, 1));
                 if (flush) e.InvalidateNativeCode(kBase + imm, kBase + imm + 1); // what the NtFlushInstructionCache shim does
@@ -513,6 +516,20 @@ void TestStaleNativeCode(const std::string& recomp_arg) {
         assert(g.Call(kCallHook) == 9);
         const auto st = g.Stats();
         assert(st.stale_exits == 1 && st.writable_mismatches >= 1);
+    }
+    { // A C++ exception from a hook (GuestResume / ThreadUnwind take this path) reaches the caller although the
+      // module has no unwind table (macky_recomp links x64 modules with -no_compact_unwind): the hook holds it
+      // until every native frame has returned and EnterNative rethrows it.
+        Guest g(file, mod);
+        assert(g.Call(kCallHook) == 7 && g.Stats().verified == 1);
+        g.throw_it = true;
+        bool caught = false;
+        try {
+            g.Call(kCallHook);
+        } catch (const HostUnwind&) {
+            caught = true;
+        }
+        assert(caught && g.Stats().enters == 2);
     }
     { // No false alarm: a hook that changes nothing leaves the native frame running.
         Guest g(file, mod);

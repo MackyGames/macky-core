@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <unordered_map>
 
 namespace macky {
@@ -34,6 +35,10 @@ struct X64HybridExecutor::NativeModule {
     // Bumped when a verified function (one translated code may be running through a direct call) loses its
     // verification because its page became writable: native frames below a hook must not resume after that.
     uint64_t code_epoch = 0;
+    // A C++ exception (GuestResume, ThreadUnwind, ...) thrown under a hook. It never unwinds through the module's
+    // frames: the hook stores it and returns kX64Exit, every native frame returns, and EnterNative rethrows it.
+    // So modules need no unwind info (macky_recomp links x64 modules with -no_compact_unwind).
+    std::exception_ptr pending;
     bool AnyWritable(uint64_t first, uint64_t last) const { // pages of [first, last) inside the image
         if (last <= base || first >= base + size) return false;
         const uint64_t a = (std::max(first, base) - base) / 4096, b = (std::min(last, base + size) - 1 - base) / 4096;
@@ -62,9 +67,24 @@ struct NativeHooks {
     static uint8_t* Translate(X64State* s, uint64_t va, uint64_t size, int write) {
         return static_cast<X64HybridExecutor*>(s->host)->NativeTranslate(*s, va, size, write != 0);
     }
-    static int Step(X64State* s, uint64_t next) { return static_cast<X64HybridExecutor*>(s->host)->NativeStep(next); }
+    // Step and Call are entered from module code: no exception may leave them (see NativeModule::pending).
+    static int Step(X64State* s, uint64_t next) {
+        auto* ex = static_cast<X64HybridExecutor*>(s->host);
+        try {
+            return ex->NativeStep(next);
+        } catch (...) {
+            ex->native_->pending = std::current_exception();
+            return macky_x64::kX64Exit;
+        }
+    }
     static int Call(X64State* s, uint64_t target, uint64_t ret, uint64_t frame_rsp) {
-        return static_cast<X64HybridExecutor*>(s->host)->NativeCall(target, ret, frame_rsp);
+        auto* ex = static_cast<X64HybridExecutor*>(s->host);
+        try {
+            return ex->NativeCall(target, ret, frame_rsp);
+        } catch (...) {
+            ex->native_->pending = std::current_exception();
+            return macky_x64::kX64Exit;
+        }
     }
 };
 
@@ -374,6 +394,13 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
     if (writable) {
         m.running.pop_back();
         m.running_fns.pop_back();
+    }
+    if (m.pending) {
+        // Thrown under a hook (the guest CPU state is whatever the thrower left in cpu): every native frame has
+        // returned, so it continues from here as it would from the interpreter.
+        std::exception_ptr e = m.pending;
+        m.pending = nullptr;
+        std::rethrow_exception(e);
     }
     NativeFlush(s);
     for (int i = 0; i < 16; ++i) cpu.gpr[i] = s.gpr[i];

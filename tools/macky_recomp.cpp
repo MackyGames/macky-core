@@ -128,9 +128,16 @@ std::string Hex(uint32_t v) {
 
 // Writes the sources to work_dir, compiles the chunks that changed in parallel and links out.
 // Shared by the PE32 and PE32+ paths. 0 on success.
+//
+// no_unwind_table (the PE32+ path): link without the compact unwind table (__unwind_info). ld (ld-prime,
+// Xcode 26) asserts "compact unwind compressed function offset doesn't fit in 24 bits" once a module is big
+// enough that 1021 coalesced entries of one page span more than 16 MiB of __text (AoMRT with a decrypted
+// snapshot: 261,184 functions, 1.6 GB of objects). x64 modules need no unwind info: no C++ exception crosses
+// their frames (X64HybridExecutor's hooks catch it and EnterNative rethrows it after the native frames return),
+// and host backtraces walk the frame pointers.
 int BuildModule(const std::string& work_dir, const std::string& out, const std::string& common_header,
                 const std::vector<std::string>& chunks, const std::string& dispatch_source, size_t chunk_funcs, unsigned jobs,
-                const std::function<void(const char*, size_t, size_t)>& report) {
+                const std::function<void(const char*, size_t, size_t)>& report, bool no_unwind_table = false) {
     struct ModSrc {
         const std::string& common_header;
         const std::vector<std::string>& chunks;
@@ -237,7 +244,8 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
     fs::path out_path(out);
     if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path(), ec);
     const std::string tmp_out = out + ".tmp";
-    std::string link = cxx + " -shared -fPIC -arch arm64 -o " + Quote(tmp_out);
+    std::string link = cxx + " -shared -fPIC -arch arm64" + std::string(no_unwind_table ? " -Wl,-no_compact_unwind" : "") + " -o " +
+                       Quote(tmp_out);
     for (const auto& u : units) link += " " + Quote(u.obj.string());
     if (RunShell(link) != 0) {
         std::cerr << "[macky_recomp] link failed\n";
@@ -319,7 +327,9 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
     for (size_t i = 0; i < std::min<size_t>(14, ranked.size()); ++i) std::cout << " [" << ranked[i].second << "]x" << ranked[i].first;
     std::cout << "\n" << std::flush;
     report("analyze", 1, 1);
-    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report)) return rc;
+    if (const int rc = BuildModule(work_dir, out, mod.common_header, mod.chunks, mod.dispatch_source, chunk_funcs, jobs, report,
+                                   /*no_unwind_table=*/true))
+        return rc;
     std::error_code ec;
     const auto size = fs::file_size(out, ec);
     char h[40];
