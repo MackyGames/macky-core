@@ -311,16 +311,19 @@ void TestAomRetold() {
               << "), " << pe.Exports().size() << " exports, " << pe.Tls().callbacks.size() << " TLS callbacks, "
               << steam.size() << " steam_api64 imports\n";
 
-    // Expected values: aomretold-mac/docs/analisis.md (§1, §2, §6).
+    // Expected values for Steam buildid 26901076 (AoMRT_s.exe updated 2026-12-12, sha256
+    // 7170d0307495ca2b4cf0fda2d2b624ced0b5a3f3664440e12253dcfbb5ac823a). The previous build
+    // (aomretold-mac/docs/analisis.md §1, §2, §6) had 217,816 RUNTIME_FUNCTION and 1318 imports;
+    // this one adds 265 RUNTIME_FUNCTION and 2 imports (same 109 DLLs).
     assert(pe.ImageBase() == 0x140000000ull);
-    assert(pe.EntryPointVa() == 0x1436f9e70ull);
+    assert(pe.EntryPointVa() == 0x14370df80ull);
     assert(pe.Sections().size() == 6);
-    assert(pe.RuntimeFunctions().size() == 217816);
-    // analisis.md cites "1354 functions / 115 modules" from `rabin2 -ij`; rabin2
-    // folds the delay-load table into that count (1318 + 36 = 1354) and both
-    // `rabin2 -ij` and `rabin2 -l` list 110 modules (109 + PartyWin.dll), not 115.
-    assert(pe.Imports().size() == 1318);
-    assert(pe.Imports().size() + pe.DelayImports().size() == 1354);
+    assert(pe.RuntimeFunctions().size() == 218081);
+    // analisis.md cites "1354 functions / 115 modules" from `rabin2 -ij` (previous build); rabin2
+    // folds the delay-load table into that count (then 1318 + 36 = 1354, now 1320 + 36 = 1356) and
+    // both `rabin2 -ij` and `rabin2 -l` list 110 modules (109 + PartyWin.dll), not 115.
+    assert(pe.Imports().size() == 1320);
+    assert(pe.Imports().size() + pe.DelayImports().size() == 1356);
     assert(dlls.size() == 109);
     assert(pe.DelayImports().size() == 36);
     assert(delay_dlls.size() == 1 && *delay_dlls.begin() == "PartyWin.dll");

@@ -285,7 +285,7 @@ void TestHeapAndVirtualMemory() {
 // Direct NT system calls: ntdll's Nt*/Zw* exports point at real Windows x64 stubs whose
 // `mov eax, imm32` is the service number, and SYSCALL runs the registered handler with the NT
 // ABI (R10, RDX, R8, R9, then [rsp + 0x28]). Resolution as AoMRT_s.exe's anti-tamper does it:
-// walk ntdll's export directory, rank the Nt* exports by address (0x14389a11e..0x14389a3d4).
+// walk ntdll's export directory, rank the Nt* exports by address (0x14389a11e..0x14389a3d4 on the build before 26901076).
 void TestDirectSyscalls() {
     using E = X64HybridExecutor;
     // Export lookup through the guest-visible directory, not through the executor's tables.
@@ -2340,9 +2340,10 @@ void TestHostTimeZone() {
     std::cout << "[x64_hybrid] host time zone (bias, abbreviations, nth-weekday DST rules, southern hemisphere) OK" << std::endl;
 }
 
-// The athens.dat clock check of AoMRT_s.exe (see the comment below): runs the real startup until
-// just after FileTimeToSystemTime returns and reads the flag at [rbx+0x878] (a stack object at
-// 0x7f0ffdb8, 0x14389ed37 clears it). `origin` 0 keeps the executor's host-clock origin.
+// The athens.dat clock check of AoMRT_s.exe (Steam buildid 26901076, see the comment above
+// TestAomRetoldPrologue): runs the real startup until just after FileTimeToSystemTime returns and
+// reads the flag at [rbx+0x878] (a stack object at 0x7f0ffdf8; 0x1438b7efa / 0x1438b7f1a / 0x1438b7f2a
+// clear it). `origin` 0 keeps the executor's host-clock origin.
 uint8_t AomClockFlag(const char* path, uint64_t origin) {
     macky::Pe64Image pe;
     assert(pe.LoadFromFile(path));
@@ -2362,13 +2363,15 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
         return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
-    // Measured: the budget counts every guest thread (the two workers of 0x1425d19f0 run 363 steps before this point,
-    // until they block on their events). With the ws2_32 / iphlpapi export entries (+~330 steps) budgets 13236400..13236700 stop in the 0x14389e000 window with both origins.
-    X64RunResult r = ex.RunFromEntry(13236500);
-    assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x14389e000ull && r.rip < 0x14389f000ull);
-    assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdb8ull);
+    // Measured on buildid 26901076: the budget counts every guest thread (the two workers of 0x1425ea460 run 384 steps
+    // before this point, until they block on their events). Budgets 13209980..13210012 (checked every 4 steps) stop
+    // after the three stores, in 0x1438b7cac or in the view mapper it calls next (0x1438b7b48), with rbx intact, with
+    // both origins; 13209976 is still inside FileTimeToSystemTime with the old origin and 13210016 has left rbx.
+    X64RunResult r = ex.RunFromEntry(13209996);
+    assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x1438b7000ull && r.rip < 0x1438b8000ull);
+    assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdf8ull);
     uint8_t flag = 0xEE;
-    assert(ex.ReadMem(0x7f0ffdb8ull, &flag, 1));
+    assert(ex.ReadMem(0x7f0ffdf8ull, &flag, 1));
     return flag;
 }
 
@@ -3892,89 +3895,80 @@ void TestExceptions() {
 
 } // namespace exc
 
-// Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Entry 0x1436f9e70 calls
-// __security_init_cookie (0x1436fab38), which reads GetSystemTimeAsFileTime, GetCurrentThreadId,
-// GetCurrentProcessId and QueryPerformanceCounter, then jumps to __scrt_common_main_seh.
+// Real PE32+: AoMRT_s.exe from the user's Steam library (read-only). Every address, count and step number below
+// belongs to Steam buildid 26901076 (the exe updated on 2026-12-12, sha256
+// 7170d0307495ca2b4cf0fda2d2b624ced0b5a3f3664440e12253dcfbb5ac823a, 218,081 .pdata entries); another build moves
+// them (re-derive them with MACKY_X64_AOM_IMPORTS, MACKY_X64_EXCEPTIONS, MACKY_X64_DUMP_DIR and MACKY_X64_AOM_STEPS).
+// Entry 0x14370df80 calls __security_init_cookie (0x14370ec48), which reads GetSystemTimeAsFileTime,
+// GetCurrentThreadId, GetCurrentProcessId and QueryPerformanceCounter, then jumps to __scrt_common_main_seh.
 //
 // Measured startup (static TLS + 2 TLS callbacks, then the entry point, deterministic):
-//  - _initterm_e table 0x143cd7b28..0x143cd7b40: 2/2 initializers return 0.
-//  - _initterm table 0x143cc9cd0..0x143cd7b00: 7109 initializers; 14 complete. They read
-//    game\config\game.cfg, data.bar, render.bar, create 2 worker threads (start 0x1425d19f0,
-//    real guest threads now: they take a std::mutex and wait on their events) and run AVX (VEX) code from the first one on (0x1400f9350).
-//  - Initializer #15 (0x143709580) allocates through 0x143898824, which resolves RtlCreateHeap /
-//    RtlAllocateHeap / RtlFreeHeap / RtlReAllocateHeap / RtlSizeHeap / RtlDestroyHeap by FNV-1a
-//    name hash walking PEB->Ldr export tables (0x1438988b1).
-//  - Then the anti-tamper builds its syscall table (0x143899f1c): PEB (0x1438b7950, gs:[0x60]) ->
-//    Ldr -> 2nd InLoadOrder entry = ntdll; every export named Nt* goes into a map keyed by address;
-//    walking it in address order gives each name's number (NtGetTickCount, not a stub, is skipped),
-//    stored as hash(name) -> number. 53 SYSCALL wrappers (0x1438b797e, 0x1438c5cxx..0x1438c85xx)
-//    pass hash("Nt...") to the lookup at 0x14389ddc4 and SYSCALL; after the first ones they jump to
-//    a `syscall; ret` gadget planted in a random RWX page. The same walk keeps
-//    KiUserExceptionDispatcher and 5 more entry points by hash; 0x14376a0c6 reads the
-//    `mov rax, [rip + x]` of KiUserExceptionDispatcher and writes its handler 0x143896b99 into
+//  - _initterm_e table 0x143cf1b50..0x143cf1b68: 2/2 initializers return 0.
+//  - _initterm table 0x143ce3ce0..0x143cf1b28: 7112 initializers; 14 complete before the anti-tamper. They read
+//    game\config\game.cfg, data.bar, render.bar, create 2 worker threads (start 0x1425ea460, real guest threads:
+//    they take a std::mutex and wait on their events) and run AVX (VEX) code.
+//  - Initializer #15 (0x14371db00) allocates through the anti-tamper's heap, which resolves RtlCreateHeap /
+//    RtlAllocateHeap / RtlFreeHeap / RtlReAllocateHeap / RtlSizeHeap / RtlDestroyHeap by FNV-1a name hash walking
+//    PEB->Ldr export tables (RtlCreateHeap is called from 0x1438b244b, in 0x1438b1c5c).
+//  - Then the anti-tamper builds its syscall table: PEB (0x1438d0d70, gs:[0x60], cached by 0x1438cabc4 at
+//    [0x1453fe7e0]) -> Ldr -> 2nd InLoadOrder entry = ntdll; every export named Nt* goes into a map keyed by address;
+//    walking it in address order gives each name's number (NtGetTickCount, not a stub, is skipped), stored as
+//    hash(name) -> number. Its SYSCALL wrappers (the first at 0x1438d0d9e) pass hash("Nt...") to the lookup at
+//    0x1438b6fcc and SYSCALL; after the first ones they jump to a `syscall; ret` gadget planted in a random RWX page.
+//    The same walk keeps KiUserExceptionDispatcher and 5 more entry points by hash; 0x14377c99c reads the
+//    `mov rax, [rip + x]` of KiUserExceptionDispatcher and writes its handler 0x1438aff29 (lea at 0x14377cbd8) into
 //    Wow64PrepareForException (exception hook; a mismatch jumps into still-encrypted code).
-//  - Syscalls seen: NtAllocateVirtualMemory (a 16 MiB RWX block probed right after the image,
-//    0x147147000 step 0x1001000), NtProtectVirtualMemory, NtFlushInstructionCache, a Toolhelp
-//    process snapshot looking for lsass.exe (NtQuerySystemInformation(5) + NtCreateSection +
-//    NtMapViewOfSection/NtUnmapViewOfSection + NtClose), NtQueryInformationProcess(0) +
-//    NtReadVirtualMemory over PEB->Ldr, NtQueryVirtualMemory(MemoryMappedFilenameInformation) on
-//    the image, which it formats as \\.\GLOBALROOT + NT path with swprintf_s(L"%.*ls") at 0x1410c4590.
+//  - Syscalls seen: NtAllocateVirtualMemory (a 16 MiB RWX block right after the image, 0x147162000), NtProtectVirtualMemory,
+//    NtFlushInstructionCache, a Toolhelp process snapshot looking for lsass.exe (NtQuerySystemInformation(5) +
+//    NtCreateSection + NtMapViewOfSection/NtUnmapViewOfSection + NtClose), NtQueryInformationProcess(0) +
+//    NtReadVirtualMemory over PEB->Ldr, NtQueryVirtualMemory(MemoryMappedFilenameInformation) on the image, which it
+//    formats as \\.\GLOBALROOT + NT path with swprintf_s(L"%.*ls") (0x1410ce060, calling the CRT from 0x1410ce09f).
 //  - __stdio_common_vswprintf_s (UCRT printf family) formats, with XOR-obfuscated templates,
 //    \\.\GLOBALROOT\Device\HarddiskVolume3\...\Age of Mythology Retold\athens.dat (6 MB, next to
-//    the exe) and passes it to the game's own CreateFileW (0x14389b924): it resolves
-//    ntdll!RtlDosPathNameToNtPathName_U (hash 0x280771943fbb75c2, cached at 0x1453e0490), builds
+//    the exe) and passes it to the game's own CreateFileW (0x1438b4bf8): it resolves
+//    ntdll!RtlDosPathNameToNtPathName_U (hash 0x280771943fbb75c2, cached at 0x1453fe438), builds
 //    OBJECT_ATTRIBUTES (OBJ_CASE_INSENSITIVE) and calls NtCreateFile through its SYSCALL wrapper
-//    0x1438c77a0 (0x80100080, FileAttributes 0x80, share READ, FILE_OPEN, SYNCHRONOUS_IO_NONALERT |
+//    (0x80100080, FileAttributes 0x80, share READ, FILE_OPEN, SYNCHRONOUS_IO_NONALERT |
 //    NON_DIRECTORY_FILE), then frees the NT name with RtlFreeHeap (hash 0xf6af3bb4dc3ae595) on
-//    GetProcessHeap(). 0x14389e6c5 only checks that the file opens (NtClose right after);
-//    0x14389ec57 opens it again and keeps the handle: NtCreateSection on the file (0x14389b814,
-//    PAGE_READONLY), its size (0x14389c66c, NtQueryInformationFile).
+//    GetProcessHeap(). 0x1438b777c only checks that the file opens (CreateFileW at 0x1438b789f, closed right after);
+//    0x1438b7cac opens it again (0x1438b7e1d) and keeps the handle: NtCreateSection on the file (0x1438b4ae8,
+//    PAGE_READONLY), its size (0x1438b5790, NtQueryInformationFile).
 //  - Clock check on athens.dat (right after the open/section above): GetSystemTime (kernelbase,
-//    resolved by hash 0x9901bad9060f680f, tail-jumped from 0x1438ad43c, returns to 0x14389ece8),
-//    SystemTimeToFileTime (hash 0xc7aa756d4b7283db, 0x1438afd7c), the file's times (0x14389c6d0,
-//    NtQueryInformationFile through 0x1438c7876), "file newer than now" and FileTimeToSystemTime
-//    (hash 0xa46eb944b9470d97, 0x1438ab33c) "year < 2005" would clear a flag at [rbx+0x878] (a
-//    stack object here, 0x7f0ffdb8; the stores are at 0x14389ed37 / 0x14389ed57 / 0x14389ed67). It
-//    needs the guest's "now" to be after the file's mtime, so the clock starts at the host's wall
-//    clock (TestAomClockFlag checks the flag survives, and that it is cleared with the old fixed
-//    2026-01-01 origin). Then 0x14389e97c maps the view of the section (NtMapViewOfSection).
-//  - advapi32!SystemFunction036 (RtlGenRandom, imported by name, x64_random.cpp) is called from 0x143923601
-//    (returns to 0x14390576e) three times: 16 bytes into .data (0x1453e4838), 32 + 32 on the stack. The step count
-//    does not depend on the bytes (seeds 1, 2, 3 and the test's give the same stop), but the test seeds the
-//    stream (cfg.random_seed) so any future dependence is reproducible. After it the guest scans the view of
-//    athens.dat backwards (0x1438b7d2c) for a trailer, then keeps running initializers (RtlAllocateHeap,
-//    memcpy, strncmp loops) for ~260 M steps (about 70 s). VirtualAlloc(NULL) used to place that view below the
-//    arena, over unmapped memory, once the guest had reserved 0x147147000 (fixed: TestVirtualAllocAfterFixedReservation).
-//  - Encrypted code, decrypted on #UD (x64_exceptions.cpp): at ~272.9 M steps the direct CALL at 0x14376bf5c
-//    (right after NtProtectVirtualMemory + NtFlushInstructionCache) lands on 0x143778d44, still encrypted
-//    (d5 08 5a 2c ...). Those bytes are invalid opcodes, so the CPU raises #UD (0xC000001D) and the kernel
+//    resolved by hash 0x9901bad9060f680f, tail-jumped from 0x1438c6809, returns to 0x1438b7eae),
+//    SystemTimeToFileTime (hash 0xc7aa756d4b7283db, 0x1438c91a0), the file's times (0x1438b57f4,
+//    NtQueryInformationFile), "file newer than now" and FileTimeToSystemTime (hash 0xa46eb944b9470d97, 0x1438c453c)
+//    "year < 2005" would clear a flag at [rbx+0x878] (a stack object here, 0x7f0ffdf8; the stores are at
+//    0x1438b7efa / 0x1438b7f1a / 0x1438b7f2a). It needs the guest's "now" to be after the file's mtime, so the clock
+//    starts at the host's wall clock (TestAomClockFlag checks the flag survives, and that it is cleared with the old
+//    fixed 2026-01-01 origin). Then 0x1438b7b48 maps the view of the section (NtMapViewOfSection).
+//  - advapi32!SystemFunction036 (RtlGenRandom, imported by name, x64_random.cpp) is called four times, all from
+//    0x14393c2a1 (returning to 0x14391e40e). The test seeds the stream (cfg.random_seed) so any dependence of the step
+//    count on the bytes is reproducible. After it the guest scans the view of athens.dat backwards for a trailer,
+//    then keeps running initializer #15 (RtlAllocateHeap, memcpy, strncmp loops) for ~230 M steps. VirtualAlloc(NULL)
+//    used to place that view below the arena, over unmapped memory, once the guest had reserved the RWX block
+//    (fixed: TestVirtualAllocAfterFixedReservation).
+//  - Encrypted code, decrypted on #UD (x64_exceptions.cpp): the direct CALL at 0x14377e9aa (in 0x14377c99c, right
+//    after NtProtectVirtualMemory + NtFlushInstructionCache) lands on 0x14378b92c, still encrypted
+//    (27 bd 75 e9 ...). Those bytes are invalid opcodes, so the CPU raises #UD (0xC000001D) and the kernel
 //    enters ntdll!KiUserExceptionDispatcher, which calls the Wow64PrepareForException hook first. The hook
-//    (0x143896b99, installed by 0x14376a0c6) saves the registers and calls 0x14377972c: for 0xC000001D it
-//    skips a real `0f 0b` (Rip += 2), otherwise it looks Rip up in its map ([0x1453da238]) and decrypts that
-//    function in place (0x1438975a8); 0xC0000096 with `f3 6c` at Rip is its port-I/O map ([0x1453da278]);
-//    80000003 / 80000004 / Dr7 != 0 go to its debug-register path. Then, in mode [[0x1453da1d8]] == 0, it
-//    resumes with NtContinue(Context, FALSE) through its own SYSCALL wrapper (0x14389cf18 -> 0x1438b79f1).
-//    No VEH is registered. Five such traps (0x143778d44, 0x14377965c, 0x14377966a, 0x14377966b, 0x14379f2d8),
-//    each resumed at the decrypted code. Then NtSetInformationThread(-2, ThreadHideFromDebugger, NULL, 0)
-//    (wrapper 0x1438c63c2).
-//  - NtCreateEvent (number 3) from the `syscall; ret` gadget at 0x4000106f0 (the anti-tamper's RWX page):
+//    (0x1438aff29) saves the registers and calls 0x14378c30c: for 0xC000001D it skips a real `0f 0b` (Rip += 2),
+//    otherwise it looks Rip up in its map and decrypts that function in place; 0xC0000096 with `f3 6c` at Rip is its
+//    port-I/O map; 80000003 / 80000004 / Dr7 != 0 go to its debug-register path (the maps and the decryptor were
+//    described on the previous build and not re-derived here). Then it resumes with NtContinue(Context, FALSE)
+//    through its own SYSCALL wrapper (0x1438b6114 -> 0x1438d0e11). No VEH is registered. Five such traps
+//    (0x14378b92c, 0x14378c23c, 0x14378c24a, 0x14378c24b, 0x1437aa394), each resumed at the decrypted code. Then
+//    NtSetInformationThread(-2, ThreadHideFromDebugger, NULL, 0), at ~244.6 M steps.
+//  - NtCreateEvent (number 3) from the `syscall; ret` gadget at 0x4002106f0 (the anti-tamper's RWX page):
 //    &handle, EVENT_ALL_ACCESS (0x1F0003), OBJECT_ATTRIBUTES without a name (Attributes 0x20), NotificationEvent.
-//    Called by the CreateEvent-like helper 0x14389b794 (wrapper 0x1438c701a) from 0x1437a0005, in the function
-//    decrypted at 0x14379f2d8, which stores the handle at [0x1453ddc38] and calls 0x1437a0538 (decrypted on #UD
+//    Called by the CreateEvent-like helper 0x1438b4a68 (wrapper 0x1438e050a) from 0x1437ab0c0, in the function
+//    decrypted at 0x1437aa394, which stores the handle at [0x1453fbb70] and calls 0x1437ab5dc (decrypted on #UD
 //    next). NT synchronization objects share State::handles with kernel32's (RegisterNtSync). Then NtSetEvent and
 //    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
-//    an attribute list with the CLIENT_ID): start 0x1437afe08 (param 0) and 0x1437abd74 (param 0x2710), real guest
-//    threads that run (see the per-thread summary and the stop below). Thirteen distinct #UD traps in all (eighteen
-//    deliveries: five functions are decrypted twice), every one resumed by the hook with NtContinue.
-//  - Stop (369,303,088 steps with the registry services appended to ntdll at 0x43+; 369,285,253 before: the
-//    anti-tamper's hash walk of the export table is 5,941 steps longer per export; the path makes no NT registry
-//    syscall; earlier stop, before the SSE4.1 blends, at 277,849,636). Earlier stop:
-//    UnsupportedInstruction at 0x1436f7455, `66 0f 38 10 d1` = PBLENDVB xmm2, xmm1 (SSE4.1, non-VEX, implicit XMM0
-//    mask). It is the SSE4.2 path of an MSVC STL vectorized minimum over uint64 (psubq bias + pcmpgtq + pblendvb;
-//    0x1436f73e0, reached through the jmp at 0x1436f8670; the ISA flags at [0x1450dad1c] choose AVX2 (0x20) or
-//    SSE4.2 (4)), called from 0x14379ccdf (decrypted code) on four addresses stored at [rbp+0x50..0x68].
-//    Next subsystem: the interpreter's SSE4.1 variable blends (PBLENDVB / BLENDVPS / BLENDVPD, 66 0F 38 10/14/15).
-//  - WinMain (0x1401221b0) is not reached.
+//    an attribute list with the CLIENT_ID): start 0x1437ba798 (param 0) and 0x1437b6740 (param 0x2710), real guest
+//    threads that run and decrypt their own code the same way (see the per-thread summary and the stop below).
+//  - Stop: 368,591,624 steps, UnsupportedImport ucrt!_wcsupr_s from 0x1437917cc (see the asserts). The previous build
+//    stopped at the same import, at the same point of the same initializer (_initterm #2029), after 396,445,088 steps.
+//  - WinMain is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
     if (!std::filesystem::exists(path)) {
@@ -3983,7 +3977,7 @@ void TestAomRetoldPrologue() {
     }
     macky::Pe64Image pe;
     assert(pe.LoadFromFile(path));
-    assert(pe.EntryPointVa() == 0x1436f9e70ull);
+    assert(pe.EntryPointVa() == 0x14370df80ull);
 
     X64HybridExecutor ex;
     assert(ex.LoadPe(pe));
@@ -3994,8 +3988,8 @@ void TestAomRetoldPrologue() {
         std::printf("[x64_hybrid]   native module %s: %s\n", mod, ok ? "loaded" : err.c_str());
         assert(ok);
     }
-    constexpr uint64_t kCookieVa = 0x1450dacc0ull;    // __security_cookie
-    constexpr uint64_t kCookieNotVa = 0x1450dad00ull; // __security_cookie_complement
+    constexpr uint64_t kCookieVa = 0x1450f8cc0ull;    // __security_cookie
+    constexpr uint64_t kCookieNotVa = 0x1450f8d00ull; // __security_cookie_complement
     constexpr uint64_t kDefaultCookie = 0x2b992ddfa232ull;
     uint64_t cookie = 0;
     assert(ex.ReadU64(kCookieVa, cookie) && cookie == kDefaultCookie);
@@ -4080,10 +4074,34 @@ void TestAomRetoldPrologue() {
         dump(ex.ImageBase(), 0x5400000, "image.bin");
         dump(X64HybridExecutor::kStackLimit, 0x100000, "stack.bin");
         for (int i = 0; i < 16; ++i) std::printf("[x64_hybrid]   r%d=0x%llx\n", i, (unsigned long long)r.final_cpu.gpr[i]);
+        // Committed regions just past the image (the anti-tamper's RWX probe lands there), probed every 64 KiB.
+        for (uint64_t va = ex.ImageBase() + pe.SizeOfImage(), end = va + 0x2000000, last = 0; va < end; va += 0x10000) {
+            X64HybridExecutor::MemoryInfo mi;
+            if (ex.VirtualQuery(va, mi) && mi.state == X64HybridExecutor::kMemCommit && mi.base != last) {
+                std::printf("[x64_hybrid]   region 0x%llx size 0x%llx protect 0x%x\n", (unsigned long long)mi.base,
+                            (unsigned long long)mi.region_size, mi.protect);
+                last = mi.base;
+            }
+        }
         const auto& log = ex.ImportLog();
         for (size_t i = log.size() > 40 ? log.size() - 40 : 0; i < log.size(); ++i)
             std::printf("[x64_hybrid]   log %s!%s caller 0x%llx ret 0x%llx step %llu\n", log[i].dll.c_str(), log[i].function.c_str(),
                         (unsigned long long)log[i].caller_rip, (unsigned long long)log[i].return_address, (unsigned long long)log[i].step);
+    }
+    if (std::getenv("MACKY_X64_AOM_IMPORTS")) {
+        // Re-baseline aid: every distinct (thread, import, caller) with its first step and count, in first-call order.
+        struct Site { uint32_t thread; std::string fn; uint64_t caller, ret, step, n; };
+        std::vector<Site> sites;
+        for (const auto& c : ex.ImportLog()) {
+            auto it = std::find_if(sites.begin(), sites.end(), [&](const Site& s) {
+                return s.thread == c.thread_id && s.caller == c.caller_rip && s.fn == c.dll + "!" + c.function;
+            });
+            if (it == sites.end()) sites.push_back({c.thread_id, c.dll + "!" + c.function, c.caller_rip, c.return_address, c.step, 1});
+            else ++it->n;
+        }
+        for (const Site& s : sites)
+            std::printf("[x64_hybrid]   import thread 0x%x %s caller 0x%llx ret 0x%llx step %llu x%llu\n", s.thread, s.fn.c_str(),
+                        (unsigned long long)s.caller, (unsigned long long)s.ret, (unsigned long long)s.step, (unsigned long long)s.n);
     }
     if (ex.HasNativeModule()) {
         const auto ns = ex.GetNativeStats();
@@ -4138,8 +4156,8 @@ void TestAomRetoldPrologue() {
     // Startup progress (see the comment above the test).
     assert(ex.TlsCallbacks().size() == 2);
     assert(stats.initterm_e_total == 2 && stats.initterm_e_done == 2);
-    assert(stats.initterm_total == 7109 && stats.initterm_done >= 14);
-    assert(stats.threads.size() >= 2 && stats.threads[0].start == 0x1425d19f0ull);
+    assert(stats.initterm_total == 7112 && stats.initterm_done >= 14);
+    assert(stats.threads.size() >= 2 && stats.threads[0].start == 0x1425ea460ull);
     auto called = [&](const char* fn) {
         return std::any_of(ex.ImportLog().begin(), ex.ImportLog().end(), [&](const macky::X64ImportCall& c) { return c.function == fn; });
     };
@@ -4151,13 +4169,13 @@ void TestAomRetoldPrologue() {
         assert(called(nt)); // direct SYSCALLs from the anti-tamper (logged as "syscall!Nt...")
     }
     uint64_t hook = 0;
-    assert(ex.ReadU64(ex.Wow64PrepareForExceptionSlot(), hook) && hook == 0x143896b99ull);
+    assert(ex.ReadU64(ex.Wow64PrepareForExceptionSlot(), hook) && hook == 0x1438aff29ull);
     X64HybridExecutor::MemoryInfo near_image;
-    assert(ex.VirtualQuery(0x147140000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
-           near_image.protect == 0x40);
+    assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
+           near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
     if (stats.initterm_done == 2028) {
-        assert(stats.current_initializer == 0x140113d84ull);
+        assert(stats.current_initializer == 0x140113ea4ull);
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped (see the comment above).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -4166,73 +4184,77 @@ void TestAomRetoldPrologue() {
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
                called("FileTimeToSystemTime"));
-        // The random family ran (RtlGenRandom: 16 bytes into .data (0x1453e4838), twice 32 bytes on the stack, all
-        // from 0x143923601), then the 6 MB view of athens.dat was scanned.
+        // The random family ran (RtlGenRandom, four calls, all from 0x14393c2a1), then the 6 MB view of athens.dat
+        // was scanned.
         assert(called("SystemFunction036"));
         // Encrypted functions decrypted on #UD (see the comment above): C000001D only, each taken by the
-        // Wow64PrepareForException hook (0x143896b99), which resumes with NtContinue; no VEH, no SEH.
-        // The main thread's traps are the ones below; the anti-tamper threads (0x1437afe08, 0x1437abd74) start
-        // encrypted and decrypt their own code the same way, from their first instruction on.
+        // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
+        // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
+        // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
         assert(exc.delivered == 96 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 96);
         assert(exc.nt_continue == 96 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
-            {0x143778d44ull, 1}, {0x14377965cull, 1}, {0x14377966aull, 1}, {0x14377966bull, 1}, {0x14379f2d8ull, 1}, {0x1437a0538ull, 1},
-            {0x1437a0f58ull, 1}, {0x1437b06f4ull, 2}, {0x1437b0729ull, 2}, {0x1437b0730ull, 2}, {0x1437b0933ull, 2}, {0x1437b072aull, 2},
-            {0x1437a0534ull, 1}, {0x14377965bull, 1}, {0x14377093cull, 1}, {0x1437735ebull, 1}, {0x14370ca40ull, 1}, {0x14370ca74ull, 1},
-            {0x14370ca7bull, 1}, {0x14370ca8cull, 1}, {0x14370cb9eull, 1}, {0x143708d50ull, 1}, {0x143708de4ull, 1}, {0x143709304ull, 1},
-            {0x1437cd360ull, 1}, {0x1437cd561ull, 1}, {0x1437ce864ull, 1}, {0x1437ce8a0ull, 1}, {0x1437ceb0cull, 1}, {0x1437ce89dull, 1},
-            {0x1437cd564ull, 1}, {0x1437cd60aull, 1}, {0x1437cd720ull, 1}, {0x1437cd944ull, 1}, {0x1437ce0ecull, 1}};
+            {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
+            {0x1437ac000ull, 1}, {0x1437bb088ull, 2}, {0x1437bb0bdull, 2}, {0x1437bb0c4ull, 2}, {0x1437bb2c7ull, 2}, {0x1437bb0beull, 2},
+            {0x1437ab5d9ull, 1}, {0x14378c23aull, 1}, {0x143783278ull, 1}, {0x143786175ull, 1}, {0x143720fbcull, 1}, {0x143720ff0ull, 1},
+            {0x143720ff7ull, 1}, {0x143721008ull, 1}, {0x143721118ull, 1}, {0x14371d308ull, 1}, {0x14371d39cull, 1}, {0x14371d8a0ull, 1},
+            {0x1437d72f8ull, 1}, {0x1437d74f9ull, 1}, {0x1437d87e8ull, 1}, {0x1437d8824ull, 1}, {0x1437d8a90ull, 1}, {0x1437d8821ull, 1},
+            {0x1437d74fcull, 1}, {0x1437d75a2ull, 1}, {0x1437d76b8ull, 1}, {0x1437d7790ull, 1}, {0x1437d8070ull, 1}};
         assert(trace.size() == 76);
         for (const auto& t : trace)
-            assert(t.handler == "Wow64PrepareForException 0x143896b99" && t.outcome.rfind("NtContinue -> ", 0) == 0);
+            assert(t.handler == "Wow64PrepareForException 0x1438aff29" && t.outcome.rfind("NtContinue -> ", 0) == 0);
         for (const auto& [rip, count] : traps) { // the main thread's traps, interleaved with the threads' own
             auto it = std::find_if(trace.begin(), trace.end(), [rip = rip](const auto& t) { return t.rip == rip; });
             assert(it != trace.end() && it->count >= count);
         }
-        for (uint64_t start : {0x1437afe08ull, 0x1437abd74ull}) // each thread's first instruction is encrypted
+        for (uint64_t start : {0x1437ba798ull, 0x1437b6740ull}) // each thread's first instruction is encrypted
             assert(std::any_of(trace.begin(), trace.end(), [start](const auto& t) { return t.rip == start; }));
-        assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11), from 0x1438c63c2
+        assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 4 && stats.threads[2].start == 0x1437afe08ull && stats.threads[2].param == 0 &&
-               stats.threads[3].start == 0x1437abd74ull && stats.threads[3].param == 0x2710);
-        // The SSE4.1 variable blends (PBLENDVB at 0x1436f7455, in the STL's vectorized uint64 minimum) now run.
-        // kernel32!GetLogicalProcessorInformation (initializer 0x140101630, _initterm #28, from 0x1430580b5, after
-        // GetSystemInfo and LoadLibraryA / GetProcAddress) has a shim (x64_shims_sysinfo.cpp). The UCRT locale family
-        // (x64_shims_locale.cpp: _create_locale("C") from initializer 0x140107ee0, then _configthreadlocale, setlocale,
-        // localeconv...) plus bsearch / qsort, libm, the 64-bit C time family, rand / srand, GetSystemDirectoryW and
-        // ntdll!LdrLoadDll (found by the anti-tamper through its name hash 0x50ba7b632688747f) carry the run through
-        // _initterm #829..#2028. iphlpapi (x64_shims_iphlpapi.cpp) answers the anti-tamper's network probe from the
-        // Mac's real cards: GetAdaptersInfo (from 0x1438ab98e, initializer 0x140113d84, _initterm #2029 of 7109), then
-        // ws2_32!inet_addr (found by name hash 0x6a0d60e7cc4cbcf3 over the loader's exports, cached at 0x1453e0930, via
-        // the wrapper 0x1438b1600) on the IP_ADDR_STRING texts, then iphlpapi!SendARP (name hash 0x01e57fd1b2f58e88,
-        // cached at 0x1453e0928, wrapper 0x1438aed90) from 0x1437cd6d9 with (inet_addr(text), inet_addr(constant),
-        // PULONG mac, PULONG len = 6). Stop: ucrt!_wcsupr_s (rcx = 0x1453daf60, the "\\.\GLOBALROOT\Device\Harddisk..."
-        // path buffer of the anti-tamper, rdx = 0x410), called from 0x14377ecc8 (returning to 0x14377ecce), right after
-        // GetCurrentProcess and a __stdio_common_vswprintf_s: a CRT wide-string function, not network.
+        assert(stats.threads.size() == 4 && stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
+               stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
+        // The SSE4.1 variable blends (PBLENDVB, in the STL's vectorized uint64 minimum) run.
+        // kernel32!GetLogicalProcessorInformation (initializer 0x140101750, _initterm #29, from 0x14306c355 and
+        // 0x14306c371, after GetSystemInfo and LoadLibraryA / GetProcAddress) has a shim (x64_shims_sysinfo.cpp). The UCRT
+        // locale family (x64_shims_locale.cpp: _create_locale("C") from 0x14010800d, initializer 0x140108000 = _initterm
+        // #827, then _configthreadlocale, setlocale, localeconv...) plus bsearch / qsort, libm, the 64-bit C time family,
+        // rand / srand, GetSystemDirectoryW and ntdll!LdrLoadDll (found by the anti-tamper through its name hash
+        // 0x50ba7b632688747f, wrapper 0x1438c7670) carry the run through _initterm #2028. iphlpapi (x64_shims_iphlpapi.cpp)
+        // answers the anti-tamper's network probe from the Mac's real cards: GetAdaptersInfo (name hash 0x438b8ed4ab6af843,
+        // cached at 0x1453fe8c8, wrapper 0x1438c4a0c tail-jumping from 0x1438c4ba8 back into 0x1437d74fc at 0x1437d7544;
+        // initializer 0x140113ea4, _initterm #2029 of 7112), then ws2_32!inet_addr (found by name hash 0x6a0d60e7cc4cbcf3 over the
+        // loader's exports, cached at 0x1453fe8d8, wrapper 0x1438caa34) on the IP_ADDR_STRING texts, then iphlpapi!SendARP
+        // (name hash 0x01e57fd1b2f58e88, cached at 0x1453fe8d0, wrapper 0x1438c8184) from 0x1437d7671 with
+        // (inet_addr(text), inet_addr(constant), PULONG mac, PULONG len = 6). Stop: ucrt!_wcsupr_s (rcx = 0x1453f8ee0, the
+        // "\\.\GLOBALROOT\Device\Harddisk..." path buffer of the anti-tamper, rdx = 0x410), called from 0x1437917cc
+        // (returning to 0x1437917d2, in 0x14379172c), right after GetCurrentProcess (0x14379178b), a
+        // __stdio_common_vswprintf_s and wcsrchr: a CRT wide-string function, not network. The previous build stopped on
+        // the same call (same function, same initializer #2029); this build makes no new unsupported call before it.
         // The step count depends a little on the host topology and network (the game walks the records), hence the
-        // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 396,445,088 in all, 396,202,307
-        // on the main thread alone (396,202,286 + 21 of the TLS callbacks), 96 #UD (40 on the main thread).
+        // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 368,591,624 in all,
+        // 368,338,661 on the main thread alone (368,338,640 + 21 of the TLS callbacks), 96 #UD (40 on the main thread),
+        // 90,378 imports dispatched; ~23 s of wall time for the interpreter run (Release, Apple M4 Pro).
         assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "_wcsupr_s" && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_caller_rip == 0x14377ecc8ull);
-        assert(r.import_return_address == 0x14377ecceull && stats.current_initializer == 0x140113d84ull);
-        assert(stats.initterm_done == 2028 && stats.initterm_total == 7109);
-        assert(r.steps > 396400000ull && r.steps < 396500000ull); // every thread
-        // The CRT locale calls the game made: _create_locale("C") from 0x140107eed, and the thread-locale setup.
+        assert(r.import_function == "_wcsupr_s" && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_caller_rip == 0x1437917ccull);
+        assert(r.import_return_address == 0x1437917d2ull && stats.current_initializer == 0x140113ea4ull);
+        assert(stats.initterm_done == 2028 && stats.initterm_total == 7112);
+        assert(r.steps > 368550000ull && r.steps < 368650000ull); // every thread
+        // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
         assert(called("GetAdaptersInfo") && called("inet_addr") && called("SendARP"));
-        // Threads: the main thread's own path is 396 202 286 steps + 21 of the TLS callbacks; the four
-        // secondary threads add theirs (396 445 088 in all, 96 #UD: 40 on the main thread). The two workers
-        // (0x1425d19f0) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
-        // 0x1437afe08 on event 0x124 (2 s), 0x1437abd74 on 0x120 (1.5 s). The main thread stops first, at ~1.15 s of
-        // virtual time; at ~64 s 0x1437afe08 would stop on NtQueryPerformanceCounter if it were not implemented.
+        // Threads: the main thread's own path is 368 338 640 steps + 21 of the TLS callbacks; the four
+        // secondary threads add theirs (368 591 624 in all, 96 #UD: 40 on the main thread). The two workers
+        // (0x1425ea460) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
+        // 0x1437ba798 on event 0x124 (2 s), 0x1437b6740 on 0x120 (1.5 s). The main thread stops first, at ~3.69 s of
+        // virtual time (3,685,920 us).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 5 && threads[0]->steps == r.steps - 242781 && r.steps - 242781 > 388400000ull);
+        assert(threads.size() == 5 && threads[0]->steps == r.steps - 252963 && r.steps - 252963 > 360300000ull);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
-        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps == 122337 && threads[4]->steps == 120081);
+        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps == 131387 && threads[4]->steps == 121213);
         assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos);
     }
 }
