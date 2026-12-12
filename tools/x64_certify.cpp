@@ -19,7 +19,9 @@
 #include <map>
 #include <regex>
 #include <set>
+#include <thread>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #ifdef CERTIFY_NATIVE
@@ -49,10 +51,11 @@ int RegIdx(int code) {
 
 // Data area (offsets from r15).
 constexpr uint32_t kCur = 0x00, kEnd = 0x08, kMem = 0x10, kOutFix = 0x40, kSlots = 0x200;
-// xmm registers of the state: xmm0, xmm1, xmm9, xmm14 (16 bytes each).
+// Vector registers of the state: ymm0, ymm1, ymm9, ymm14 (32 bytes each: VEX.128 zeroes bits 255:128, legacy SSE
+// keeps them, VEX.256 uses them).
 constexpr int kNX = 4;
 constexpr int kXCodes[kNX] = {0, 1, 9, 14};
-constexpr uint32_t kStSize = 8 * (kNRegs + 1 + 4 + 2 * kNX); // regs, flags, 4 memory qwords, 4 xmm = 208
+constexpr uint32_t kStSize = 8 * (kNRegs + 1 + 4 + 4 * kNX); // regs, flags, 4 memory qwords, 4 ymm = 272
 constexpr uint32_t kIn = 0, kOut = kStSize, kSlot = 2 * kStSize;
 constexpr uint32_t kFlOff = 8 * kNRegs, kMemOff = 8 * (kNRegs + 1), kXOff = 8 * (kNRegs + 5);
 
@@ -60,7 +63,7 @@ struct St {
     uint64_t r[kNRegs];
     uint64_t fl;
     uint64_t m[4];
-    uint64_t x[2 * kNX];
+    uint64_t x[4 * kNX];
 };
 static_assert(sizeof(St) == kStSize, "slot layout");
 
@@ -75,6 +78,7 @@ struct Form {
     bool rex = false; // a REX prefix is present (8-bit regs 4..7 are spl..dil, not ah..bh)
     int shop = 0, cnt = -1;
     bool bt_mem_reg = false, cmpxchg = false;
+    int fp = 0; // 32 / 64: vector lanes get special float / double values (zeros, infinities, NaNs, denormals)
 };
 
 uint64_t rng = 0x9E3779B97F4A7C15ull;
@@ -255,7 +259,6 @@ std::vector<Form> Forms() {
         for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {11, MEM}}) {
             bool rex = false;
             add("xchg " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {0x87}, r, m, false, &rex), K::Keep, w, m, r, rex);
-            add("xadd " + RegName(m, w, false) + "," + RegName(r, w, false), Enc(w, {0x0F, 0xC1}, r, m, false, &rex), K::Arith, w, m, r, rex);
             Form* x = add("cmpxchg " + RegName(m, w, false) + "," + RegName(r == 0 ? 5 : r, w, false), Enc(w, {0x0F, 0xB1}, r == 0 ? 5 : r, m, false, &rex), K::Arith, w, m, r == 0 ? 5 : r, rex);
             x->cmpxchg = true;
         }
@@ -410,6 +413,221 @@ std::vector<Form> Forms() {
         add("pmovmskb eax,xmm9", enc(0x66, {0x0F, 0xD7}, 0, 9, false, -1), K::Keep, 128, 9, 0, false);
         add("pmovmskb r13d,xmm1", enc(0x66, {0x0F, 0xD7}, 13, 1, false, -1), K::Keep, 128, 1, 13, false);
     }
+    // xadd 8/16/32/64, register and memory, with and without lock (rm == reg included).
+    for (int w : widths) {
+        for (auto [r, m] : pairs(w)) {
+            bool rex = false;
+            auto e = Enc(w, {0x0F, static_cast<uint8_t>(w == 8 ? 0xC0 : 0xC1)}, r, m, f8rex(w, r, m), &rex);
+            add("xadd " + RegName(m, w, rex) + "," + RegName(r, w, rex), e, K::Arith, w, m, r, rex);
+            if (m == MEM) {
+                e.insert(e.begin(), 0xF0);
+                add("lock xadd " + RegName(m, w, rex) + "," + RegName(r, w, rex), e, K::Arith, w, m, r, rex);
+            }
+        }
+    }
+    // Legacy SSE float arithmetic (translated with the same expressions as the VEX forms).
+    {
+        auto enc = [](int pfx, uint8_t op, int reg, int rm) {
+            std::vector<uint8_t> b;
+            if (pfx) b.push_back(static_cast<uint8_t>(pfx));
+            uint8_t rex = 0x40;
+            if (reg >= 8) rex |= 4;
+            if (rm == MEM || rm >= 8) rex |= 1;
+            if (rex != 0x40) b.push_back(rex);
+            b.push_back(0x0F); b.push_back(op);
+            if (rm == MEM) { b.push_back(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 7)); Put32(b, kMem); }
+            else b.push_back(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+            return b;
+        };
+        const std::pair<uint8_t, const char*> fops[] = {{0x58, "add"}, {0x59, "mul"}, {0x5C, "sub"}, {0x5D, "min"}, {0x5E, "div"}, {0x5F, "max"}};
+        const std::pair<int, const char*> sfx[] = {{0, "ps"}, {0x66, "pd"}, {0xF3, "ss"}, {0xF2, "sd"}};
+        for (auto [op, nm] : fops)
+            for (auto [pfx, sx] : sfx)
+                for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 14}, {1, 1}, {14, MEM}}) {
+                    Form* x = add(std::string(nm) + sx + " xmm" + std::to_string(r) + "," + (m == MEM ? std::string("[m]") : "xmm" + std::to_string(m)),
+                                  enc(pfx, op, r, m), K::Keep, 128, m, r, false);
+                    x->fp = (pfx == 0x66 || pfx == 0xF2) ? 64 : 32;
+                }
+    }
+    // Legacy comiss / ucomiss / comisd / ucomisd and cvtsi2ss / cvtsi2sd.
+    {
+        auto enc = [](int pfx, uint8_t op, int reg, int rm, bool w) {
+            std::vector<uint8_t> b;
+            if (pfx) b.push_back(static_cast<uint8_t>(pfx));
+            uint8_t rex = 0x40;
+            if (w) rex |= 8;
+            if (reg >= 8) rex |= 4;
+            if (rm == MEM || rm >= 8) rex |= 1;
+            if (rex != 0x40) b.push_back(rex);
+            b.push_back(0x0F); b.push_back(op);
+            if (rm == MEM) { b.push_back(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 7)); Put32(b, kMem); }
+            else b.push_back(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+            return b;
+        };
+        for (int pfx : {0, 0x66})
+            for (uint8_t op : {uint8_t(0x2E), uint8_t(0x2F)})
+                for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 14}, {14, 0}, {1, MEM}}) {
+                    Form* x = add(std::string(op == 0x2E ? "ucomis" : "comis") + (pfx ? "d xmm" : "s xmm") + std::to_string(r) + "," +
+                                      (m == MEM ? std::string("[m]") : "xmm" + std::to_string(m)),
+                                  enc(pfx, op, r, m, false), K::Keep, 128, m, r, false);
+                    x->fp = pfx ? 64 : 32;
+                }
+        for (int pfx : {0xF3, 0xF2})
+            for (bool w : {false, true})
+                for (auto [r, g] : std::vector<std::pair<int, int>>{{9, 1}, {0, 12}, {14, MEM}}) {
+                    Form* x = add(std::string(pfx == 0xF3 ? "cvtsi2ss" : "cvtsi2sd") + (w ? "q xmm" : "l xmm") + std::to_string(r) + "," +
+                                      (g == MEM ? std::string("[m]") : std::string(kN64[g])),
+                                  enc(pfx, 0x2A, r, g, w), K::Keep, 128, g, r, false);
+                    x->fp = pfx == 0xF3 ? 32 : 64;
+                }
+    }
+    // VEX (AVX): three operands, 128 and 256 bits, C5 (2-byte) and C4 (3-byte, VEX.B / VEX.W) prefixes.
+    {
+        // vvvv: register number, 15 = unused (encoded 1111b, which the CPU reads as register 0; ymm15 is not in the
+        // state); rm == MEM: [r15 + kMem].
+        auto venc = [](int pp, int map, uint8_t op, int reg, int vvvv, int rm, bool l, bool w, int imm) {
+            std::vector<uint8_t> b;
+            const bool B = rm == MEM || (rm >= 8 && rm != MEM);
+            const int vf = vvvv == 15 ? 15 : (~vvvv & 15);
+            const uint8_t tail = static_cast<uint8_t>((w ? 0x80 : 0) | (vf << 3) | (l ? 4 : 0) | (pp & 3));
+            if (map == 1 && !B && !w) {
+                b.push_back(0xC5);
+                b.push_back(static_cast<uint8_t>((reg >= 8 ? 0 : 0x80) | (tail & 0x7F)));
+            } else {
+                b.push_back(0xC4);
+                b.push_back(static_cast<uint8_t>((reg >= 8 ? 0 : 0x80) | 0x40 | (B ? 0 : 0x20) | map));
+                b.push_back(tail);
+            }
+            b.push_back(op);
+            if (rm == MEM) { b.push_back(static_cast<uint8_t>(0x80 | ((reg & 7) << 3) | 7)); Put32(b, kMem); }
+            else b.push_back(static_cast<uint8_t>(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+            if (imm >= 0) b.push_back(static_cast<uint8_t>(imm));
+            return b;
+        };
+        auto xn = [](int x, bool l) { return x == MEM ? std::string("[m]") : std::string(l ? "ymm" : "xmm") + std::to_string(x); };
+        const char* ppn[4] = {"", "66 ", "f3 ", "f2 "};
+        // Moves: whole register load / store.
+        struct Mv { int pp; uint8_t op; const char* n; bool store; };
+        const Mv mv[] = {{0, 0x10, "vmovups", false}, {1, 0x10, "vmovupd", false}, {0, 0x28, "vmovaps", false}, {1, 0x28, "vmovapd", false},
+                         {1, 0x6F, "vmovdqa", false}, {2, 0x6F, "vmovdqu", false}, {0, 0x11, "vmovups", true}, {1, 0x11, "vmovupd", true},
+                         {0, 0x29, "vmovaps", true}, {1, 0x29, "vmovapd", true}, {1, 0x7F, "vmovdqa", true}, {2, 0x7F, "vmovdqu", true}};
+        const std::vector<std::pair<int, int>> mp = {{0, 1}, {9, 14}, {14, 0}, {1, 9}, {0, MEM}, {9, MEM}};
+        for (const Mv& o : mv)
+            for (bool l : {false, true})
+                for (auto [r, m] : mp) {
+                    const std::string ops = o.store ? xn(m, l) + "," + xn(r, l) : xn(r, l) + "," + xn(m, l);
+                    add(std::string(o.n) + " " + ops, venc(o.pp, 1, o.op, r, 15, m, l, false, -1), K::Keep, 128, m, r, false);
+                }
+        // vmovss / vmovsd: register forms merge with vvvv; memory forms load (zero the rest) or store. VEX.L ignored.
+        for (int pp : {2, 3}) {
+            const char* n = pp == 2 ? "vmovss" : "vmovsd";
+            for (uint8_t op : {uint8_t(0x10), uint8_t(0x11)}) {
+                for (auto [r, v, m] : std::vector<std::tuple<int, int, int>>{{0, 1, 9}, {9, 14, 0}, {14, 9, 14}, {1, 1, 1}, {0, 15, MEM}, {9, 15, MEM}})
+                    for (bool l : {false, true}) {
+                        if (l && m == MEM && r == 9) continue;
+                        add(std::string(n) + (op == 0x11 ? " st" : " ld") + (l ? ".L1 " : " ") + xn(r, false) + "," + xn(v, false) + "," + xn(m, false),
+                            venc(pp, 1, op, r, v, m, l, false, -1), K::Keep, 128, m, r, false);
+                    }
+            }
+        }
+        // Binary operations: dst = op(vvvv, r/m).
+        struct Bo { int pp; int map; uint8_t op; const char* n; bool wide; int fp; bool imm; };
+        std::vector<Bo> bo = {
+            {0, 1, 0x54, "vandps", true, 0, false}, {1, 1, 0x54, "vandpd", true, 0, false}, {0, 1, 0x55, "vandnps", true, 0, false},
+            {1, 1, 0x55, "vandnpd", true, 0, false}, {0, 1, 0x56, "vorps", true, 0, false}, {1, 1, 0x56, "vorpd", true, 0, false},
+            {0, 1, 0x57, "vxorps", true, 0, false}, {1, 1, 0x57, "vxorpd", true, 0, false},
+            {1, 1, 0xEF, "vpxor", true, 0, false}, {1, 1, 0xDB, "vpand", true, 0, false}, {1, 1, 0xDF, "vpandn", true, 0, false},
+            {1, 1, 0xEB, "vpor", true, 0, false},
+            {1, 1, 0xD4, "vpaddq", false, 0, false}, {1, 1, 0xFE, "vpaddd", false, 0, false}, {1, 1, 0xFD, "vpaddw", false, 0, false},
+            {1, 1, 0xFC, "vpaddb", false, 0, false}, {1, 1, 0xFB, "vpsubq", false, 0, false}, {1, 1, 0xFA, "vpsubd", false, 0, false},
+            {1, 1, 0xF9, "vpsubw", false, 0, false}, {1, 1, 0xF8, "vpsubb", false, 0, false}, {1, 1, 0xF4, "vpmuludq", false, 0, false},
+            {1, 1, 0x74, "vpcmpeqb", false, 0, false}, {1, 1, 0x75, "vpcmpeqw", false, 0, false}, {1, 1, 0x76, "vpcmpeqd", false, 0, false},
+            {1, 1, 0x60, "vpunpcklbw", false, 0, false}, {1, 1, 0x68, "vpunpckhbw", false, 0, false}, {1, 1, 0x61, "vpunpcklwd", false, 0, false},
+            {1, 1, 0x69, "vpunpckhwd", false, 0, false}, {1, 1, 0x62, "vpunpckldq", false, 0, false}, {1, 1, 0x6A, "vpunpckhdq", false, 0, false},
+            {1, 1, 0x6C, "vpunpcklqdq", false, 0, false}, {1, 1, 0x6D, "vpunpckhqdq", false, 0, false}, {1, 2, 0x00, "vpshufb", false, 0, false},
+        };
+        const std::pair<uint8_t, const char*> fops[] = {{0x58, "vadd"}, {0x59, "vmul"}, {0x5C, "vsub"}, {0x5D, "vmin"}, {0x5E, "vdiv"}, {0x5F, "vmax"}};
+        for (auto [op, nm] : fops) {
+            bo.push_back({0, 1, op, nullptr, true, 32, false});
+            bo.back().n = nm;
+            bo.push_back({1, 1, op, nm, true, 64, false});
+            bo.push_back({2, 1, op, nm, false, 32, false});
+            bo.push_back({3, 1, op, nm, false, 64, false});
+        }
+        const std::vector<std::tuple<int, int, int>> tri = {{9, 1, 14}, {0, 14, 1}, {14, 0, 0}, {1, 9, MEM}, {0, 0, MEM}};
+        for (const Bo& o : bo) {
+            std::string n = o.n;
+            if (o.fp) n += o.pp == 0 ? "ps" : o.pp == 1 ? "pd" : o.pp == 2 ? "ss" : "sd";
+            const bool scalar = o.pp >= 2 && o.fp;
+            for (bool l : {false, true}) {
+                if (l && !o.wide && !scalar) continue;
+                for (auto [r, v, m] : tri) {
+                    if (l && scalar && m != MEM) continue; // VEX.L ignored: one memory form per scalar op
+                    Form* x = add(n + (l && scalar ? ".L1 " : " ") + xn(r, l) + "," + xn(v, l) + "," + xn(m, l),
+                                  venc(o.pp, o.map, o.op, r, v, m, l, false, -1), K::Keep, 128, m, r, false);
+                    x->fp = o.fp;
+                }
+            }
+        }
+        // Immediates: vshufps / vshufpd (128 and 256), vpshufd, vblend*, vpalignr (128).
+        for (int im : {0x00, 0x1B, 0x4E, 0xB1, 0xE4, 0xFF, 0x05, 0x0A}) {
+            char h[8]; std::snprintf(h, sizeof h, "%#x", im);
+            for (bool l : {false, true}) {
+                add(std::string("vshufps ") + xn(14, l) + "," + xn(0, l) + "," + xn(9, l) + "," + h, venc(0, 1, 0xC6, 14, 0, 9, l, false, im), K::Keep, 128, 9, 14, false);
+                add(std::string("vshufps ") + xn(1, l) + "," + xn(9, l) + ",[m]," + h, venc(0, 1, 0xC6, 1, 9, MEM, l, false, im), K::Keep, 128, MEM, 1, false);
+                add(std::string("vshufpd ") + xn(0, l) + "," + xn(1, l) + "," + xn(14, l) + "," + h, venc(1, 1, 0xC6, 0, 1, 14, l, false, im & 15), K::Keep, 128, 14, 0, false);
+                add(std::string("vshufpd ") + xn(9, l) + "," + xn(0, l) + ",[m]," + h, venc(1, 1, 0xC6, 9, 0, MEM, l, false, im & 15), K::Keep, 128, MEM, 9, false);
+            }
+            add(std::string("vpshufd xmm9,xmm1,") + h, venc(1, 1, 0x70, 9, 15, 1, false, false, im), K::Keep, 128, 1, 9, false);
+            add(std::string("vpshufd xmm0,[m],") + h, venc(1, 1, 0x70, 0, 15, MEM, false, false, im), K::Keep, 128, MEM, 0, false);
+            add(std::string("vpblendw xmm9,xmm14,xmm1,") + h, venc(1, 3, 0x0E, 9, 14, 1, false, false, im), K::Keep, 128, 1, 9, false);
+            add(std::string("vblendps xmm0,xmm1,[m],") + h, venc(1, 3, 0x0C, 0, 1, MEM, false, false, im & 15), K::Keep, 128, MEM, 0, false);
+            add(std::string("vblendpd xmm14,xmm9,xmm0,") + h, venc(1, 3, 0x0D, 14, 9, 0, false, false, im & 3), K::Keep, 128, 0, 14, false);
+        }
+        for (int im : {1, 4, 15, 16, 17, 31, 32, 40}) {
+            char h[8]; std::snprintf(h, sizeof h, "%d", im);
+            add(std::string("vpalignr xmm9,xmm0,xmm1,") + h, venc(1, 3, 0x0F, 9, 0, 1, false, false, im), K::Keep, 128, 1, 9, false);
+            add(std::string("vpalignr xmm0,xmm14,[m],") + h, venc(1, 3, 0x0F, 0, 14, MEM, false, false, im), K::Keep, 128, MEM, 0, false);
+        }
+        // Shifts by immediate: destination vvvv, source r/m.
+        const struct { uint8_t op; int ext; const char* n; } vsh[] = {
+            {0x71, 2, "vpsrlw"}, {0x71, 4, "vpsraw"}, {0x71, 6, "vpsllw"}, {0x72, 2, "vpsrld"}, {0x72, 4, "vpsrad"}, {0x72, 6, "vpslld"},
+            {0x73, 2, "vpsrlq"}, {0x73, 6, "vpsllq"}, {0x73, 3, "vpsrldq"}, {0x73, 7, "vpslldq"}};
+        for (const auto& x : vsh)
+            for (int im : {0, 1, 8, 15, 16, 31, 32, 63, 64, 200})
+                for (auto [v, m] : std::vector<std::pair<int, int>>{{9, 1}, {0, 14}, {1, 1}}) {
+                    char nm[64]; std::snprintf(nm, sizeof nm, "%s xmm%d,xmm%d,%d", x.n, v, m, im);
+                    add(nm, venc(1, 1, x.op, x.ext, v, m, false, false, im), K::Keep, 128, m, -1, false);
+                }
+        // vmovd / vmovq with general registers and memory, vmovq xmm forms, vpmovmskb.
+        for (int g : {1, 12, MEM}) {
+            const std::string gn = g == MEM ? "[m]" : kN64[g];
+            add("vmovd xmm9," + gn, venc(1, 1, 0x6E, 9, 15, g, false, false, -1), K::Keep, 128, g, 9, false);
+            add("vmovq xmm0," + gn, venc(1, 1, 0x6E, 0, 15, g, false, true, -1), K::Keep, 128, g, 0, false);
+            add("vmovd " + gn + ",xmm14", venc(1, 1, 0x7E, 14, 15, g, false, false, -1), K::Keep, 128, g, 14, false);
+            add("vmovq " + gn + ",xmm1", venc(1, 1, 0x7E, 1, 15, g, false, true, -1), K::Keep, 128, g, 1, false);
+        }
+        for (auto [r, m] : std::vector<std::pair<int, int>>{{0, 1}, {9, 14}, {14, MEM}}) {
+            add("vmovq(f3 7e) " + xn(r, false) + "," + xn(m, false), venc(2, 1, 0x7E, r, 15, m, false, false, -1), K::Keep, 128, m, r, false);
+            add("vmovq(66 d6) " + xn(m, false) + "," + xn(r, false), venc(1, 1, 0xD6, r, 15, m, false, false, -1), K::Keep, 128, m, r, false);
+        }
+        add("vpmovmskb eax,xmm9", venc(1, 1, 0xD7, 0, 15, 9, false, false, -1), K::Keep, 128, 9, 0, false);
+        add("vpmovmskb r13d,xmm1", venc(1, 1, 0xD7, 13, 15, 1, false, false, -1), K::Keep, 128, 1, 13, false);
+        // vcvtsi2ss / vcvtsi2sd (VEX.W: 64-bit source).
+        for (int pp : {2, 3})
+            for (bool w : {false, true})
+                for (auto [r, v, g] : std::vector<std::tuple<int, int, int>>{{9, 1, 1}, {0, 14, 12}, {14, 0, MEM}}) {
+                    const std::string gn = g == MEM ? "[m]" : kN64[g];
+                    Form* x = add(std::string(pp == 2 ? "vcvtsi2ss" : "vcvtsi2sd") + (w ? "q " : "l ") + xn(r, false) + "," + xn(v, false) + "," + gn,
+                                  venc(pp, 1, 0x2A, r, v, g, false, w, -1), K::Keep, 128, g, r, false);
+                    x->fp = pp == 2 ? 32 : 64;
+                }
+        // vcomiss / vucomiss are not here: the interpreter compares VEX.vvvv instead of ModRM.reg (Rosetta disagrees
+        // whenever reg != xmm0), so the lifter leaves them on the step hook until the interpreter is fixed.
+        add("vzeroupper", {0xC5, 0xF8, 0x77}, K::Keep, 128, -1, -1, false);
+        add("vzeroall", {0xC5, 0xFC, 0x77}, K::Keep, 128, -1, -1, false);
+        (void)ppn;
+    }
     return f;
 }
 
@@ -434,6 +652,26 @@ St MakeState(const Form& f) {
     for (auto& r : s.r) r = Interesting();
     for (auto& m : s.m) m = Interesting();
     for (auto& x : s.x) x = Interesting();
+    if (f.fp) { // lanes of the vector registers and of [m]: special values half of the time
+        static const uint32_t sf[] = {0, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00000u,
+                                      0x7FA00001u, 0xFF812345u, 0x00000001u, 0x807FFFFFu, 0x7F7FFFFFu, 0x00800000u, 0x7FC12345u};
+        static const uint64_t sd[] = {0, 0x8000000000000000ull, 0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x7FF0000000000000ull,
+                                      0xFFF0000000000000ull, 0x7FF8000000000000ull, 0xFFF8000000000000ull, 0x7FF4000000000001ull,
+                                      0xFFF0000012345678ull, 0x0000000000000001ull, 0x800FFFFFFFFFFFFFull, 0x7FEFFFFFFFFFFFFFull,
+                                      0x0010000000000000ull, 0x7FF8000012345678ull};
+        auto fill = [&](uint64_t* q, int n) {
+            for (int i = 0; i < n; ++i) {
+                if (f.fp == 64) { if (Rand() & 1) q[i] = sd[Rand() % (sizeof sd / sizeof sd[0])]; continue; }
+                for (int h = 0; h < 2; ++h) {
+                    if (!(Rand() & 1)) continue;
+                    const uint64_t v = sf[Rand() % (sizeof sf / sizeof sf[0])];
+                    q[i] = (q[i] & ~(0xFFFFFFFFull << (32 * h))) | (v << (32 * h));
+                }
+            }
+        };
+        fill(s.x, 4 * kNX);
+        fill(s.m, 4);
+    }
     s.fl = Rand() & ALL;
     if (f.k == K::Div || f.k == K::IDiv) {
         const int w = f.w;
@@ -510,18 +748,18 @@ std::vector<uint8_t> FormFunction(const Form& f, uint32_t start, uint32_t end) {
     for (int k = 0; k < 4; ++k) { Mov(b, false, 0, kIn + kMemOff + 8 * k, true); Mov(b, true, 0, kMem + 8 * k, false); }
     b.insert(b.end(), {0x41, 0xFF, 0xB4, 0x1F}); Put32(b, kIn + kFlOff); // push [r15+rbx+fl]
     b.push_back(0x9D);                                                   // popfq
-    for (int k = 0; k < kNX; ++k) {                                      // movdqu xmmN, [r15+rbx+in.x]
-        b.push_back(0xF3); b.push_back(static_cast<uint8_t>(0x41 | (kXCodes[k] >= 8 ? 4 : 0))); b.push_back(0x0F); b.push_back(0x6F);
-        ModrmR15(b, kXCodes[k], kIn + kXOff + 16 * k, true);
+    for (int k = 0; k < kNX; ++k) {                                      // vmovdqu ymmN, [r15+rbx+in.x]
+        b.push_back(0xC4); b.push_back(static_cast<uint8_t>((kXCodes[k] >= 8 ? 0 : 0x80) | 0x41)); b.push_back(0x7E); b.push_back(0x6F);
+        ModrmR15(b, kXCodes[k], kIn + kXOff + 32 * k, true);
     }
     for (int i = 0; i < kNRegs; ++i) if (kRegCodes[i] != 3) Mov(b, false, kRegCodes[i], kIn + 8 * i, true);
     Mov(b, false, 3, kIn + 8 * RegIdx(3), true);                         // rbx last
     b.insert(b.end(), f.bytes.begin(), f.bytes.end());
     for (int i = 0; i < kNRegs; ++i) Mov(b, true, kRegCodes[i], kOutFix + 8 * i, false);
     b.push_back(0x9C); b.push_back(0x58); Mov(b, true, 0, kOutFix + kFlOff, false);
-    for (int k = 0; k < kNX; ++k) {                                      // movdqu [r15+out.x], xmmN
-        b.push_back(0xF3); b.push_back(static_cast<uint8_t>(0x41 | (kXCodes[k] >= 8 ? 4 : 0))); b.push_back(0x0F); b.push_back(0x7F);
-        ModrmR15(b, kXCodes[k], kOutFix + kXOff + 16 * k, false);
+    for (int k = 0; k < kNX; ++k) {                                      // vmovdqu [r15+out.x], ymmN
+        b.push_back(0xC4); b.push_back(static_cast<uint8_t>((kXCodes[k] >= 8 ? 0 : 0x80) | 0x41)); b.push_back(0x7E); b.push_back(0x7F);
+        ModrmR15(b, kXCodes[k], kOutFix + kXOff + 32 * k, false);
     }
     for (int k = 0; k < 4; ++k) { Mov(b, false, 0, kMem + 8 * k, false); Mov(b, true, 0, kOutFix + kMemOff + 8 * k, false); }
     Mov(b, false, 3, kCur, false);
@@ -696,8 +934,9 @@ std::string Hex(const St& s) {
                   static_cast<unsigned long long>(s.m[0]));
     out += b;
     for (int k = 0; k < kNX; ++k) {
-        std::snprintf(b, sizeof b, " xmm%d=%llx:%llx", kXCodes[k], static_cast<unsigned long long>(s.x[2 * k + 1]),
-                      static_cast<unsigned long long>(s.x[2 * k]));
+        std::snprintf(b, sizeof b, " ymm%d=%llx:%llx:%llx:%llx", kXCodes[k], static_cast<unsigned long long>(s.x[4 * k + 3]),
+                      static_cast<unsigned long long>(s.x[4 * k + 2]), static_cast<unsigned long long>(s.x[4 * k + 1]),
+                      static_cast<unsigned long long>(s.x[4 * k]));
         out += b;
     }
     return out;
@@ -725,10 +964,13 @@ std::string Compare(const Form& f, const St& in, const St& want, const St& got) 
         d += b;
     }
     for (int k = 0; k < kNX; ++k) {
-        if (want.x[2 * k] != got.x[2 * k] || want.x[2 * k + 1] != got.x[2 * k + 1]) {
-            char b[96]; std::snprintf(b, sizeof b, " xmm%d %016llx%016llx≠%016llx%016llx", kXCodes[k],
-                                      static_cast<unsigned long long>(got.x[2 * k + 1]), static_cast<unsigned long long>(got.x[2 * k]),
-                                      static_cast<unsigned long long>(want.x[2 * k + 1]), static_cast<unsigned long long>(want.x[2 * k]));
+        if (std::memcmp(want.x + 4 * k, got.x + 4 * k, 32) != 0) {
+            char b[160];
+            std::snprintf(b, sizeof b, " ymm%d %016llx%016llx:%016llx%016llx≠%016llx%016llx:%016llx%016llx", kXCodes[k],
+                          static_cast<unsigned long long>(got.x[4 * k + 3]), static_cast<unsigned long long>(got.x[4 * k + 2]),
+                          static_cast<unsigned long long>(got.x[4 * k + 1]), static_cast<unsigned long long>(got.x[4 * k]),
+                          static_cast<unsigned long long>(want.x[4 * k + 3]), static_cast<unsigned long long>(want.x[4 * k + 2]),
+                          static_cast<unsigned long long>(want.x[4 * k + 1]), static_cast<unsigned long long>(want.x[4 * k]));
             d += b;
         }
     }
@@ -761,22 +1003,44 @@ std::string BuildNative(const Program& p, const std::vector<uint8_t>& code, cons
     stats = mod.stats;
     fs::create_directories(dir);
     std::ofstream(dir / "module_common.hpp") << mod.common_header;
-    std::string units;
-    for (size_t i = 0; i < mod.chunks.size(); ++i) {
-        const fs::path u = dir / ("chunk_" + std::to_string(i) + ".cpp");
-        std::ofstream(u) << mod.chunks[i];
-        units += " " + Quote(u.string());
-    }
+    for (size_t i = 0; i < mod.chunks.size(); ++i) std::ofstream(dir / ("chunk_" + std::to_string(i) + ".cpp")) << mod.chunks[i];
     std::ofstream(dir / "dispatch.cpp") << mod.dispatch_source;
-    units += " " + Quote((dir / "dispatch.cpp").string());
+    std::vector<fs::path> srcs;
+    for (size_t i = 0; i < mod.chunks.size(); ++i) srcs.push_back(dir / ("chunk_" + std::to_string(i) + ".cpp"));
+    srcs.push_back(dir / "dispatch.cpp");
     const fs::path out = dir / "certify_x64.dylib";
     const char* cxx = std::getenv("CXX");
-    const std::string cmd = std::string(cxx && *cxx ? cxx : "clang++") + " -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -arch arm64 -I" +
-                            Quote(dir.string()) + units + " -o " + Quote(out.string()) + " > " + Quote((dir / "build.log").string()) + " 2>&1";
+    const std::string cc = std::string(cxx && *cxx ? cxx : "clang++") + " -std=c++17 -O2 -fPIC -fvisibility=hidden -arch arm64 -I" + Quote(dir.string());
+    // One clang per unit, in parallel through xargs -P (std::system calls from several threads run one at a time
+    // on macOS; a single serial clang took most of the certifier's time).
+    {
+        std::ofstream list(dir / "units.txt");
+        for (const auto& u : srcs) {
+            fs::remove(fs::path(u).replace_extension(".o"));
+            list << fs::path(u).replace_extension("").string() << '\0';
+        }
+    }
+    const unsigned nt = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+    const std::string par = "xargs -0 -n 1 -P " + std::to_string(nt) + " sh -c " + Quote(cc + " -c \"$0.cpp\" -o \"$0.o\" > \"$0.log\" 2>&1") + " < " +
+                            Quote((dir / "units.txt").string());
+    std::system(par.c_str());
+    std::vector<int> rc(srcs.size(), 0);
+    for (size_t i = 0; i < srcs.size(); ++i) rc[i] = fs::exists(fs::path(srcs[i]).replace_extension(".o")) ? 0 : 1;
+    std::string objs;
+    for (size_t i = 0; i < srcs.size(); ++i) {
+        if (rc[i] != 0) {
+            std::ifstream log(fs::path(srcs[i]).replace_extension(".log"));
+            std::string text((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
+            why = "clang failed:\n" + text.substr(0, 3000);
+            return {};
+        }
+        objs += " " + Quote(fs::path(srcs[i]).replace_extension(".o").string());
+    }
+    const std::string cmd = cc + " -shared" + objs + " -o " + Quote(out.string()) + " > " + Quote((dir / "build.log").string()) + " 2>&1";
     if (std::system(cmd.c_str()) != 0) {
         std::ifstream log(dir / "build.log");
         std::string text((std::istreambuf_iterator<char>(log)), std::istreambuf_iterator<char>());
-        why = "clang failed:\n" + text.substr(0, 3000);
+        why = "link failed:\n" + text.substr(0, 3000);
         return {};
     }
     return out.string();
