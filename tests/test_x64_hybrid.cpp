@@ -22,6 +22,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -2816,6 +2817,284 @@ void TestGuestThreads() {
               << std::endl;
 }
 
+// ---- ClockPolicy (macky/clock_policy.hpp): the x86 kWallSync tests (test_x86_hybrid.cpp) on the x64 executor ----
+
+using Policy = X64HybridExecutor::ClockPolicy;
+const char* PolicyName(Policy p) { return p == Policy::kWallSync ? "wall" : "det"; }
+
+// RunGuest under `policy`, timed on the host; `setup` may register test imports (they survive Reset).
+template <typename F>
+double RunTimed(Run& run, Policy policy, F build, const std::function<void(X64HybridExecutor&)>& setup = {}) {
+    run.ex.SetClockPolicy(policy);
+    assert(run.ex.GetClockPolicy() == policy);
+    if (setup) setup(run.ex);
+    const auto t0 = std::chrono::steady_clock::now();
+    RunGuest(run, build);
+    assert(run.r.reason == X64StopReason::Returned);
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void MovRaxFrom(Asm& a, uint64_t va) { a.Emit({0x48, 0x8B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(va)); }
+
+/**
+ * A busy wait on QueryPerformanceCounter for 20 ms. Deterministic: every query adds 1 us, so the wait is
+ * at most 20000 queries and ends as fast as the host runs them. Wall sync: a query never moves the clock
+ * past the host's (each costs at least one host microsecond), so it ends after ~20 ms of real time.
+ */
+void TestBusyWaitOnQpcFollowsWall() {
+    auto build = [](Asm& a, auto k32, auto) {
+        const uint64_t qpc = k32("QueryPerformanceCounter");
+        const uint64_t main = a.Function();
+        a.Call(qpc, {I(kSlots)}); // start
+        const size_t top = a.b.size();
+        a.Call(qpc, {I(kSlots + 8)}); // now
+        a.IncDword(kSlots + 0x10);
+        MovRaxFrom(a, kSlots + 8);
+        a.Emit({0x48, 0x2B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(kSlots)); // sub rax, [start]
+        a.Emit({0x48, 0x3D}); a.Imm32(200000);                                    // cmp rax, 200000 (20 ms at 10 MHz)
+        a.Emit({0x0F, 0x82}); a.Imm32(static_cast<uint32_t>(top - (a.b.size() + 4))); // jb top
+        a.Return(0);
+        return main;
+    };
+    Run det, wall;
+    const double det_ms = RunTimed(det, Policy::kDeterministic, build);
+    const double wall_ms = RunTimed(wall, Policy::kWallSync, build);
+    const uint32_t det_n = det.U32(kSlots + 0x10), wall_n = wall.U32(kSlots + 0x10);
+    assert(det_n >= 15000u && det_n <= 20001u); // 1 us per query, plus the loop's own steps
+    assert(wall_ms >= 19.0 && wall_ms < 500.0);  // real time, not ahead
+    assert(wall_n <= 20001u);                    // never 2 queries per host us
+    const auto& sync = wall.ex.GetClockSyncStats();
+    std::cout << "[x64_hybrid] busy wait on QPC, 20 ms: det " << det_n << " queries in " << det_ms << " ms wall, wall "
+              << wall_n << " queries in " << wall_ms << " ms (" << wall.r.steps << " steps, " << sync.catchups
+              << " catch-ups, held " << sync.held_us / 1000 << " ms) OK" << std::endl;
+}
+
+/**
+ * Sleep(30) and WaitForSingleObject(never-signaled event, 30) on the only thread, and Sleep(30) on the main
+ * thread while a second one sleeps 20 (every thread idle: the scheduler's jump). Deterministic: the idle
+ * clock jumps at once. Wall sync: the jump waits on the host until real time gets there, and 30 ms still
+ * read 30.
+ */
+void TestTimedWaitsPacedByWall() {
+    auto single = [](Asm& a, auto k32, auto) {
+        const uint64_t main = a.Function();
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots);
+        a.Call(k32("Sleep"), {I(30)});
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots + 8);
+        a.Call(k32("CreateEventW"), {I(0), I(1), I(0), I(0)});
+        a.StoreRax(kSlots + 0x18);
+        a.Call(k32("WaitForSingleObject"), {M(kSlots + 0x18), I(30)});
+        a.StoreRax(kSlots + 0x20);
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots + 0x28);
+        a.Return(0);
+        return main;
+    };
+    auto two = [](Asm& a, auto k32, auto) {
+        const uint64_t sleeper = a.Function();
+        a.Call(k32("Sleep"), {I(20)});
+        a.Return(0);
+        const uint64_t main = a.Function();
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots);
+        a.Call(k32("CreateThread"), {I(0), I(0), I(sleeper), I(0), I(0), I(0)});
+        a.StoreRax(kSlots + 0x18);
+        a.Call(k32("Sleep"), {I(30)});
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots + 8);
+        a.Call(k32("WaitForSingleObject"), {M(kSlots + 0x18), I(kInf)});
+        a.Return(0);
+        return main;
+    };
+    for (Policy p : {Policy::kDeterministic, Policy::kWallSync}) {
+        Run s, t;
+        const double s_ms = RunTimed(s, p, single);
+        const double t_ms = RunTimed(t, p, two);
+        const uint32_t slept = s.U32(kSlots + 8) - s.U32(kSlots), waited = s.U32(kSlots + 0x28) - s.U32(kSlots + 8);
+        const uint32_t slept2 = t.U32(kSlots + 8) - t.U32(kSlots);
+        assert(slept >= 30u && slept <= 32u && waited >= 30u && waited <= 32u && slept2 >= 30u && slept2 <= 32u);
+        assert(s.U32(kSlots + 0x20) == 0x102u); // WAIT_TIMEOUT
+        const auto& ss = s.ex.GetClockSyncStats();
+        const auto& ts = t.ex.GetClockSyncStats();
+        if (p == Policy::kWallSync) {
+            assert(s_ms >= 57.0 && ss.idle_waits > 0u); // two 30 ms waits in real time
+            assert(t_ms >= 28.0 && ts.idle_waits > 0u);
+        } else {
+            assert(s_ms < 50.0 && t_ms < 25.0); // instant jumps, nothing waits on the host
+            assert(ss.idle_waits == 0u && ss.catchups == 0u && ts.idle_waits == 0u && ts.catchups == 0u);
+        }
+        std::cout << "[x64_hybrid] Sleep(30) + WaitForSingleObject(30) / two idle threads (" << PolicyName(p) << "): "
+                  << s_ms << " / " << t_ms << " ms wall OK" << std::endl;
+    }
+}
+
+/**
+ * A host hitch (an import that blocks the host 400 ms, like a cold compile or a debugger stop) is not
+ * handed to the guest whole under wall sync: one catch-up adds at most 250 ms and the rest is forgiven.
+ * The deterministic clock never sees it.
+ */
+void TestHostHitchCatchUpIsCapped() {
+    auto build = [](Asm& a, auto k32, auto) {
+        const uint64_t main = a.Function();
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots);
+        a.Call(k32("HostStall"), {});
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots + 8);
+        a.Return(0);
+        return main;
+    };
+    auto stall = [](X64HybridExecutor& e) {
+        e.RegisterImport("HostStall", [](X64CpuState& cpu, X64HybridExecutor&) {
+            usleep(400000);
+            cpu.gpr[X64CpuState::RAX] = 0;
+            return true;
+        });
+    };
+    Run det, wall;
+    RunTimed(det, Policy::kDeterministic, build, stall);
+    RunTimed(wall, Policy::kWallSync, build, stall);
+    const uint32_t det_ms = det.U32(kSlots + 8) - det.U32(kSlots), wall_ms = wall.U32(kSlots + 8) - wall.U32(kSlots);
+    assert(det_ms <= 1u);
+    assert(wall_ms >= 249u && wall_ms <= 300u);
+    assert(wall.ex.GetClockSyncStats().forgiven_us >= 100000u);
+    std::cout << "[x64_hybrid] host hitch of 400 ms: det " << det_ms << " ms, wall " << wall_ms << " ms (forgiven "
+              << wall.ex.GetClockSyncStats().forgiven_us / 1000 << " ms) OK" << std::endl;
+}
+
+/**
+ * A host faster than the virtual CPU (native code far past 100 steps/us) must not make guest time run
+ * faster than real time under wall sync. A test import stands in for 100000 instructions the host ran in
+ * ~0 us (AdvanceVirtualClock(1000)). 2000 of them in a busy loop: deterministic, GetTickCount reads 2 s;
+ * wall sync, the few ms that really passed.
+ */
+void TestFastHostDoesNotRunClockAhead(Policy policy) {
+    auto build = [](Asm& a, auto k32, auto) {
+        const uint64_t main = a.Function();
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots);
+        const size_t top = a.Loop(2000);
+        a.Call(k32("Burst"), {});
+        a.EndLoop(top);
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots + 8);
+        a.Return(0);
+        return main;
+    };
+    auto burst = [](X64HybridExecutor& e) {
+        e.RegisterImport("Burst", [](X64CpuState& cpu, X64HybridExecutor& ex) {
+            ex.AdvanceVirtualClock(1000);
+            cpu.gpr[X64CpuState::RAX] = 0;
+            return true;
+        });
+    };
+    Run run;
+    const double wall_ms = RunTimed(run, policy, build, burst);
+    const uint32_t virt_ms = run.U32(kSlots + 8) - run.U32(kSlots);
+    if (policy == Policy::kDeterministic) {
+        assert(virt_ms >= 2000u && virt_ms <= 2001u);
+    } else {
+        if (virt_ms > wall_ms + 5.0)
+            std::cerr << "[x64_hybrid] fast host: " << virt_ms << " ms virtual in " << wall_ms << " ms wall\n";
+        assert(virt_ms <= wall_ms + 5.0);                                // never ahead of the wall (1 ms lead + rounding)
+        assert(run.ex.GetClockSyncStats().held_us >= 1500000u);          // the 2 s of bursts were held back
+    }
+    std::cout << "[x64_hybrid] host faster than the virtual CPU (" << PolicyName(policy) << "): 2000 ms of instructions read "
+              << virt_ms << " ms in " << wall_ms << " ms wall OK" << std::endl;
+}
+
+/**
+ * Sleep(10) on the main thread while a second thread spins without ever waiting. Deterministic: the
+ * sleeper wakes after 10 virtual ms of the spinner's steps. Wall sync: it wakes on real time (the catch-up
+ * and hold at each thread switch), whatever the host's speed.
+ */
+void TestSleepOnlyBlocksCaller(Policy policy) {
+    auto build = [](Asm& a, auto k32, auto) {
+        const uint64_t counter = kSlots + 0x80, stop = kSlots + 0x88;
+        const uint64_t spin = a.Function();
+        const size_t top = a.Here() - kCode;
+        a.IncDword(counter);
+        a.CmpDword0(stop);
+        a.Emit({0x0F, 0x84}); a.Imm32(static_cast<uint32_t>(top - (a.b.size() + 4))); // je top
+        a.Return(9);
+        const uint64_t main = a.Function();
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots);
+        a.Call(k32("CreateThread"), {I(0), I(0), I(spin), I(0), I(0), I(0)});
+        a.StoreRax(kSlots + 0x18);
+        a.Call(k32("Sleep"), {I(10)});
+        a.Call(k32("GetTickCount"), {});
+        a.StoreRax(kSlots + 8);
+        a.SetDword(stop, 1);
+        a.Call(k32("WaitForSingleObject"), {M(kSlots + 0x18), I(kInf)});
+        a.Return(0);
+        return main;
+    };
+    Run run;
+    const double wall_ms = RunTimed(run, policy, build);
+    const uint32_t virt_ms = run.U32(kSlots + 8) - run.U32(kSlots), spins = run.U32(kSlots + 0x80);
+    if (policy == Policy::kDeterministic) {
+        assert(virt_ms >= 10u && virt_ms <= 12u);
+        assert(spins > 100000u); // 1M steps in 10 virtual ms, ~3 per iteration
+    } else {
+        assert(virt_ms >= 10u && virt_ms <= 60u);
+        assert(spins > 0u && wall_ms >= 9.0);
+    }
+    std::cout << "[x64_hybrid] Sleep blocks only the caller (" << PolicyName(policy) << ", " << spins << " spins, " << virt_ms
+              << " ms virtual, " << wall_ms << " ms wall) OK" << std::endl;
+}
+
+/**
+ * One clock under wall sync too: after a real 50 ms sleep, QueryPerformanceCounter, GetSystemTimeAsFileTime,
+ * GetTickCount64, NtQuerySystemTime and KUSER_SHARED_DATA (InterruptTime, SystemTime) agree, and the clock
+ * follows the host's.
+ */
+void TestOneClockUnderWallSync() {
+    auto build = [](Asm& a, auto k32, auto) {
+        const uint64_t main = a.Function();
+        a.Call(k32("Sleep"), {I(50)});
+        a.Call(k32("QueryPerformanceCounter"), {I(kSlots)});
+        a.Call(k32("GetSystemTimeAsFileTime"), {I(kSlots + 8)});
+        a.Call(k32("GetTickCount64"), {});
+        a.StoreRax(kSlots + 0x10);
+        a.Return(0);
+        return main;
+    };
+    Run run;
+    const uint64_t origin = 133000000000000000ull;
+    const double wall_ms = RunTimed(run, Policy::kWallSync, build, [origin](X64HybridExecutor& e) { e.SetFileTimeOrigin(origin); });
+    const uint64_t qpc_us = run.U64(kSlots) / 10, ft_us = (run.U64(kSlots + 8) - origin) / 10;
+    const uint64_t tick_ms = run.U64(kSlots + 0x10);
+    uint64_t interrupt = 0, system = 0;
+    assert(run.ex.ReadU64(X64HybridExecutor::kUserSharedData + 0x08, interrupt));
+    assert(run.ex.ReadU64(X64HybridExecutor::kUserSharedData + 0x14, system));
+    assert(qpc_us >= 50000u && qpc_us <= static_cast<uint64_t>(wall_ms * 1000.0) + 2000u);
+    assert(ft_us >= qpc_us && ft_us - qpc_us < 2000u);
+    assert(tick_ms * 1000u >= qpc_us - 1000u && tick_ms * 1000u <= ft_us + 1000u);
+    assert(interrupt / 10 <= ft_us && ft_us - interrupt / 10 < 5000u);
+    assert(system - origin == interrupt);
+    const uint64_t nt_before = run.ex.SystemFileTime();
+    assert(nt_before > run.U64(kSlots + 8));
+    std::cout << "[x64_hybrid] one clock under wall sync: QPC " << qpc_us / 1000 << " ms, FILETIME " << ft_us / 1000
+              << " ms, GetTickCount64 " << tick_ms << " ms, KUSER " << interrupt / 10000 << " ms after a 50 ms sleep ("
+              << wall_ms << " ms wall) OK" << std::endl;
+}
+
+void TestClockPolicy() {
+    unsetenv("MACKY_CLOCK"); // the policies under test, not the environment's
+    assert(X64HybridExecutor().GetClockPolicy() == Policy::kDeterministic); // default: AoMRT's behavior unchanged
+    for (Policy p : {Policy::kDeterministic, Policy::kWallSync}) {
+        TestSleepOnlyBlocksCaller(p);
+        TestFastHostDoesNotRunClockAhead(p);
+    }
+    TestBusyWaitOnQpcFollowsWall();
+    TestTimedWaitsPacedByWall();
+    TestHostHitchCatchUpIsCapped();
+    TestOneClockUnderWallSync();
+}
+
 } // namespace thr
 
 // ---- randomness family (x64_random.cpp), through the synthetic export tables + CallGuest ----
@@ -4708,6 +4987,7 @@ int main(int argc, char** argv) {
     TestNtFileIo();
     TestNtSync();
     thr::TestGuestThreads();
+    thr::TestClockPolicy();
     TestNtRegistry();
     TestTimeConversions();
     TestTimeClockAndZones();
