@@ -473,6 +473,45 @@ void TestSimd() {
     std::cout << "[x64_hybrid] SSE/AVX engine (VEX.256, VLMAX, NaN, indefinite) OK" << std::endl;
 }
 
+// VEX two-operand compares: vcomiss / vucomisd / vptest take their first operand from ModRM.reg; VEX.vvvv is reserved
+// (1111b, which decodes as register 0). xmm0 holds a decoy that gives different flags if vvvv were read as a source.
+void TestVexTwoOperandCompares() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC5, 0xF8, 0x2F, 0xCA});                          // vcomiss xmm1, xmm2
+    c.Emit({0x0F, 0x92, 0xC0, 0x0F, 0x94, 0xC1});              // setb al; sete cl
+    c.Emit({0xC5, 0xF9, 0x2E, 0xE5});                          // vucomisd xmm4, xmm5
+    c.Emit({0x0F, 0x92, 0xC2, 0x0F, 0x94, 0xC3});              // setb dl; sete bl
+    c.Emit({0xC4, 0xE2, 0x79, 0x17, 0xF7});                    // vptest xmm6, xmm7
+    c.Emit({0x41, 0x0F, 0x92, 0xC0, 0x41, 0x0F, 0x94, 0xC1});  // setb r8b; sete r9b
+    c.Emit({0xC5, 0x78, 0x2F, 0x0D}); c.RipDisp(kData);        // vcomiss xmm9, [kData]
+    c.Emit({0x41, 0x0F, 0x92, 0xC2});                          // setb r10b
+    c.Emit({0xC3});
+    Setup(ex, c);
+    const float three = 3.0f;
+    assert(ex.WriteMem(kData, &three, 4));
+    auto& in = ex.Cpu();
+    const float f5 = 5.0f, f1 = 1.0f, f2 = 2.0f;
+    const double d3 = 3.0;
+    std::memcpy(in.ymm[0], &f5, 4);  // decoy: 5.0f (as a double, a tiny positive denormal)
+    std::memcpy(in.ymm[1], &f1, 4);
+    std::memcpy(in.ymm[2], &f2, 4);
+    std::memcpy(in.ymm[4], &d3, 8);
+    std::memcpy(in.ymm[5], &d3, 8);
+    std::memset(in.ymm[6], 0xFF, 16);
+    in.ymm[7][0] = 1;
+    std::memcpy(in.ymm[9], &f1, 4);
+    X64RunResult r = ex.Run(kCode, 100);
+    assert(r.reason == X64StopReason::Returned);
+    const auto& g = r.final_cpu.gpr;
+    auto lo = [&](int i) { return g[i] & 0xFF; };
+    assert(lo(X64CpuState::RAX) == 1 && lo(X64CpuState::RCX) == 0); // 1.0 < 2.0 (decoy: 5.0 > 2.0)
+    assert(lo(X64CpuState::RDX) == 0 && lo(X64CpuState::RBX) == 1); // 3.0 == 3.0 (decoy: denormal < 3.0)
+    assert(lo(X64CpuState::R8) == 1 && lo(X64CpuState::R9) == 0);   // xmm6 & xmm7 != 0, ~xmm6 & xmm7 == 0
+    assert(lo(X64CpuState::R10) == 1);                                // 1.0 < [3.0] (decoy: 5.0 > 3.0)
+    std::cout << "[x64_hybrid] VEX vcomis / vucomis / vptest read ModRM.reg, not vvvv OK" << std::endl;
+}
+
 // CPUID leaf 1: CLFLUSH line size (EBX bits 15:8, 8-byte units) is the host's real cache line (128 bytes on Apple
 // Silicon), one logical processor per package and HTT (EDX bit 28) off: no SMT. The extended leaves stop at
 // 0x80000001 (no 0x80000006 L2 descriptor to keep in step).
@@ -5001,6 +5040,7 @@ int main(int argc, char** argv) {
     TestCallGuest();
     TestHeapAndVirtualMemory();
     TestSimd();
+    TestVexTwoOperandCompares();
     TestSse41VariableBlend();
     TestCpuidTopology();
     TestDirectSyscalls();
