@@ -4,6 +4,9 @@
 //                [--work-dir <dir>] [--max-funcs N] [--jobs J] [--chunk-funcs N]
 //                [--lift-section NAME]... [--explain 0xVA]... [--progress] [--image-snapshot FILE]
 //
+// A PE32+ (x86-64) takes the x64 path (docs/x64-aot.md): .pdata, entry, exports, TLS callbacks, call rel32
+// targets, RIP-relative lea targets and DIR64 relocation targets as roots; --image-snapshot and --explain (64-bit VAs) work there too.
+//
 // --image-snapshot FILE: code the protection decrypted in memory (X86HybridExecutor::SetDecryptedImageSnapshot,
 // a file under the user's Application Support), laid over the exe's bytes before lifting. The module's image
 // hash is then the decrypted one, and the executor switches it on only once this run's live code matches.
@@ -252,12 +255,38 @@ int BuildModule(const std::string& work_dir, const std::string& out, const std::
 }
 
 // PE32+ (x86-64): every .pdata function plus call targets, translated in one run (docs/x64-aot.md).
+// --image-snapshot: the decrypted code is lifted (per-function hashes of those bytes) while the module keeps
+// the file's image hash, so it loads for this exe and each function goes native once live memory matches.
+// --explain: root and translation info for each VA, then exit without compiling.
 int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string& work_dir, const std::string& out, size_t max_funcs,
            size_t chunk_funcs, unsigned jobs, const std::function<void(const char*, size_t, size_t)>& report,
-           std::chrono::steady_clock::time_point t_start) {
+           std::chrono::steady_clock::time_point t_start, const std::string& image_snapshot, const std::vector<uint64_t>& explain_vas) {
     macky::X64LiftOptions opt;
     opt.max_functions = max_funcs;
     opt.functions_per_chunk = chunk_funcs;
+    macky::Pe64Image decrypted;
+    if (!image_snapshot.empty()) {
+        macky::ImageSnapshot snap;
+        std::string snap_err;
+        decrypted = pe;
+        if (!macky::ReadImageSnapshot(image_snapshot, &snap, &snap_err) || !macky::ApplyImageSnapshot(decrypted, snap, &snap_err)) {
+            std::cerr << "[macky_recomp] --image-snapshot: " << snap_err << "\n";
+            return 1;
+        }
+        size_t bytes = 0;
+        for (const auto& r : snap.ranges) bytes += r.bytes.size();
+        std::cout << "  --image-snapshot: " << snap.ranges.size() << " range(s), " << bytes
+                  << " bytes of decrypted code laid over the file (module identity stays the file's)\n";
+        opt.code_image = &decrypted;
+    }
+    if (!explain_vas.empty()) {
+        std::cout << macky::X64Lifter::Explain(pe, opt, explain_vas) << std::flush;
+        return 0;
+    }
+    if (out.empty()) {
+        std::cerr << "[macky_recomp] --out is required (or --explain 0xVA)\n";
+        return 1;
+    }
     const auto t_lift = std::chrono::steady_clock::now();
     const macky::X64ModuleSources mod = macky::X64Lifter::LiftModule(pe, opt);
     if (!mod.success) {
@@ -272,7 +301,10 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
     };
     std::cout << "[macky_recomp] " << exe << " (PE32+, x86-64)\n"
               << "  .pdata: " << st.pdata_entries << " RUNTIME_FUNCTION | roots " << st.roots << " (" << st.roots_from_calls
-              << " call targets without .pdata)\n"
+              << " call targets without .pdata, " << st.roots_from_lea << " lea targets, " << st.roots_from_relocs
+              << " DIR64 relocation targets)\n"
+              << "  relocations: " << st.reloc_targets << " DIR64 targets in code, " << st.roots_from_relocs << " new roots, "
+              << st.relocs_inside_pdata << " inside .pdata functions, " << st.relocs_not_code << " not code\n"
               << "  translated " << st.functions << " functions (" << st.pdata_translated << " from .pdata = "
               << pct(st.pdata_translated, st.pdata_entries) << " of .pdata), " << st.too_big << " too big, " << st.empty
               << " not decodable at the entry, in " << Seconds(t_lift) << " s\n"
@@ -300,7 +332,7 @@ int RunX64(const macky::Pe64Image& pe, const std::string& exe, const std::string
 int main(int argc, char** argv) {
     std::string exe, coverage_dir, out, work_dir, image_snapshot;
     std::vector<std::string> extra_sections;
-    std::vector<uint32_t> explain_vas;
+    std::vector<uint64_t> explain_vas; // 64-bit: PE32+ code lives at 0x14xxxxxxx
     bool static_mode = false; // --static, or no --coverage: discover every function of .text
     bool progress = false; // --progress: "MACKY_PROGRESS <analyze|compile|link> <done> <total>" lines for macky/prepare.hpp
     size_t max_funcs = 0, chunk_funcs = 250;
@@ -320,7 +352,12 @@ int main(int argc, char** argv) {
         else if (a == "--progress") progress = true;
         else if (a == "--static") static_mode = true;
         else if (a == "--lift-section") { if (!value(v)) return Usage(), 1; extra_sections.push_back(v); }
-        else if (a == "--explain") { if (!value(v)) return Usage(), 1; explain_vas.push_back(static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 0))); }
+        else if (a == "--explain") { if (!value(v)) return Usage(), 1; {
+            char* end = nullptr;
+            const uint64_t va = std::strtoull(v.c_str(), &end, 0);
+            if (!end || *end || v.empty()) { std::cerr << "[macky_recomp] --explain: not an address: " << v << "\n"; return 1; }
+            explain_vas.push_back(va);
+        } }
         else if (a == "--max-funcs") { if (!value(v)) return Usage(), 1; max_funcs = std::strtoull(v.c_str(), nullptr, 10); }
         else if (a == "--jobs") { if (!value(v)) return Usage(), 1; jobs = std::max(1u, static_cast<unsigned>(std::strtoul(v.c_str(), nullptr, 10))); }
         else if (a == "--chunk-funcs") { if (!value(v)) return Usage(), 1; chunk_funcs = std::max<size_t>(1, std::strtoull(v.c_str(), nullptr, 10)); }
@@ -332,7 +369,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (coverage_dir.empty()) static_mode = true;
-    if (work_dir.empty()) work_dir = out + ".work";
+    const bool out_given = !out.empty();
+    if (work_dir.empty() && out_given) work_dir = out + ".work";
+    if (work_dir.empty()) work_dir = "macky_recomp.work"; // explaining only: nothing is written
     if (out.empty()) out = work_dir + "/unused.dylib";
     const auto t_start = std::chrono::steady_clock::now();
     auto report = [&](const char* stage, size_t done, size_t total) {
@@ -344,7 +383,7 @@ int main(int argc, char** argv) {
         macky::Pe64Image pe64;
         if (pe64.LoadFromFile(exe)) {
             if (static_mode && !coverage_dir.empty()) std::cerr << "[macky_recomp] PE32+: --coverage is ignored (.pdata names every function)\n";
-            return RunX64(pe64, exe, work_dir, out, max_funcs, chunk_funcs, jobs, report, t_start);
+            return RunX64(pe64, exe, work_dir, out_given ? out : std::string(), max_funcs, chunk_funcs, jobs, report, t_start, image_snapshot, explain_vas);
         }
     }
     macky::PeImage pe;
@@ -557,7 +596,12 @@ int main(int argc, char** argv) {
     if (!explain_vas.empty()) {
         static const char* kEnd[] = {"fallthrough", "jmp", "jcc", "indirect-jmp", "ret", "import-jmp", "tail-call", "STUB"};
         static const char* kWhy[] = {"", "uncovered", "unsupported", "outside", "interpreter-only"};
-        for (uint32_t va : explain_vas) {
+        for (uint64_t va64 : explain_vas) {
+            if (va64 > 0xFFFFFFFFull) {
+                std::cout << "[explain] 0x" << std::hex << va64 << std::dec << ": not a 32-bit address\n";
+                continue;
+            }
+            const uint32_t va = static_cast<uint32_t>(va64);
             std::cout << "[explain] " << Hex(va) << " covered=" << coverage.IsExecuted(va) << "\n";
             bool found = false;
             for (const auto& [fva, fn] : mod.cfg.functions) {
