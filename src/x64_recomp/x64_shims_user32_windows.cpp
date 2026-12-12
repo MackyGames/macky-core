@@ -961,8 +961,8 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             }
             const uint64_t due = c.wm().NextTimerDue(c.tid);
             if (due != UINT64_MAX) {
-                const uint64_t now = c.e.VirtualMicros();
-                if (due > now) c.e.AdvanceVirtualClock(due - now);
+                // kDeterministic jumps to the timer; kWallSync sleeps on the host instead of spinning.
+                if (due > c.e.VirtualMicros()) c.e.IdleUntil(due);
                 continue;
             }
             if (c.e.StopRequested()) { // the host wants the run over: do not wait for messages that never come
