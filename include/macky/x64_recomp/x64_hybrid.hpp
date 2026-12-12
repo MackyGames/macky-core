@@ -23,6 +23,8 @@
 
 namespace macky {
 
+struct ImageSnapshot; // macky/image_snapshot.hpp
+
 // RFLAGS bits modelled by the interpreter.
 namespace x64flags {
 constexpr uint64_t CF = 1ull << 0;
@@ -531,11 +533,22 @@ public:
         uint64_t interp_steps = 0;               // instructions the interpreter ran outside translated code
         uint64_t writable_enters = 0;            // entries into functions on writable image pages (hash checked each time)
         uint64_t own_writes = 0;                 // writes into a running function's bytes, left to the interpreter
+        uint64_t writable_mismatches = 0;        // entries into writable-page functions whose bytes did not match (not disabled)
     };
     NativeStats GetNativeStats() const;
     // MACKY_X64_NATIVE_PROFILE=1 (read at LoadNativeModule): counts step-hook and interpreted rips; prints the
     // top `n` of each with their bytes.
     void PrintNativeProfile(std::FILE* out, size_t n) const;
+    // Functions of the module disabled by the entry check (their live bytes differ from the lifted ones and their
+    // pages are not writable; making a page writable checks them again), as
+    // [begin, end) in address order. Diagnostics: MACKY_X64_NATIVE_DISABLED in test_x64_hybrid aom.
+    std::vector<std::pair<uint64_t, uint64_t>> NativeDisabledFunctions() const;
+
+    // Decrypted-code snapshot for `macky_recomp --image-snapshot` (macky/image_snapshot.hpp): the runs of the
+    // image's executable sections whose live bytes differ from `file` (the exe this executor loaded), runs
+    // closer than `merge_gap` bytes joined. Works with or without a native module. False if `file` is not the
+    // loaded exe. The snapshot belongs on the user's Mac only (never a repo, bundle or upload).
+    bool ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot& out, std::string& error, uint32_t merge_gap = 64) const;
 
 private:
     struct Trampoline {

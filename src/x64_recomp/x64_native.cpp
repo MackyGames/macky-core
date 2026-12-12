@@ -1,6 +1,7 @@
 // Native modules for X64HybridExecutor: loading, entry, hooks and code checks (docs/x64-aot.md).
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/image_snapshot.hpp"
 #include "macky/x64_recomp/x64_lifter.hpp"
 
 #include <dlfcn.h>
@@ -221,6 +222,60 @@ void X64HybridExecutor::PrintNativeProfile(std::FILE* out, size_t n) const {
     dump("interpreted", native_->interp_rips);
 }
 
+std::vector<std::pair<uint64_t, uint64_t>> X64HybridExecutor::NativeDisabledFunctions() const {
+    std::vector<std::pair<uint64_t, uint64_t>> out;
+    if (!native_) return out;
+    for (size_t i = 0; i < native_->nfns; ++i) {
+        if (native_->state[i] == 2) out.emplace_back(native_->fns[i].begin, native_->fns[i].end);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool X64HybridExecutor::ChangedCodeSnapshot(const Pe64Image& file, ImageSnapshot& out, std::string& error, uint32_t merge_gap) const {
+    out = ImageSnapshot{};
+    if (image_base_ == 0 || file.ImageBase() != image_base_ || file.Sections().size() != image_sections_.size()) {
+        error = "not the exe this executor loaded";
+        return false;
+    }
+    out.image_base = image_base_;
+    const std::vector<uint8_t>& raw = file.RawBytes();
+    for (const Pe64Section& s : file.Sections()) {
+        // Same bytes as X64Lifter's Image: executable sections, min(raw, virtual) bytes from the file.
+        if (!s.IsExecutable() && !s.ContainsCode()) continue;
+        if (s.raw_size == 0 || s.raw_offset >= raw.size()) continue;
+        uint64_t n = std::min<uint64_t>(s.raw_size, raw.size() - s.raw_offset);
+        if (s.virtual_size) n = std::min<uint64_t>(n, s.virtual_size);
+        const uint8_t* disk = raw.data() + s.raw_offset;
+        const uint8_t* live = mem_.Translate(image_base_ + s.virtual_address, static_cast<size_t>(n));
+        if (!live) {
+            error = "section " + s.name + " not mapped";
+            return false;
+        }
+        uint64_t i = 0;
+        while (i < n) {
+            if (live[i] == disk[i]) {
+                ++i;
+                continue;
+            }
+            const uint64_t b = i;
+            uint64_t e = i + 1, same = 0;
+            for (uint64_t j = e; j < n; ++j) { // run end: the last differing byte before a gap of merge_gap equal ones
+                if (live[j] != disk[j]) {
+                    e = j + 1;
+                    same = 0;
+                } else if (++same >= merge_gap) {
+                    break;
+                }
+            }
+            out.ranges.push_back({s.virtual_address + static_cast<uint32_t>(b), std::vector<uint8_t>(live + b, live + e)});
+            i = e;
+        }
+    }
+    if (out.ranges.size() > 65536) return ChangedCodeSnapshot(file, out, error, merge_gap * 4); // the reader's cap
+    return true;
+}
+
 void X64HybridExecutor::NativeResume(X64State& s, const X64CpuState& cpu) {
     s.ymm = const_cast<uint8_t*>(&cpu.ymm[0][0]);
     for (int i = 0; i < 16; ++i) s.gpr[i] = cpu.gpr[i];
@@ -262,6 +317,12 @@ int X64HybridExecutor::EnterNative(X64Thread& t) {
                 st = 1;
                 ++m.stats.verified;
             }
+        } else if (writable) {
+            // Code on a writable page that does not match yet (still encrypted, about to be decrypted in place):
+            // interpreted this time, checked again on the next entry. A module lifted from a decrypted snapshot
+            // (macky_recomp --image-snapshot) matches once the protection has decrypted it.
+            ++m.stats.writable_mismatches;
+            return -1;
         } else {
             st = 2;
             ++m.stats.disabled;
@@ -351,7 +412,9 @@ void X64HybridExecutor::NativeProtectChanged(uint64_t first, uint64_t last, uint
         m.page_writable[static_cast<size_t>(p)] = w ? 1 : 0;
         if (!w) continue;
         for (uint32_t fi : m.page_fns[static_cast<size_t>(p)]) {
-            if (m.state[fi] == 1) m.state[fi] = 0; // check its bytes again before the next native entry
+            // Check its bytes again before the next native entry: a verified function may be rewritten, and a
+            // disabled one may be about to be decrypted into the bytes it was lifted from (a snapshot module).
+            if (m.state[fi] == 1 || m.state[fi] == 2) m.state[fi] = 0;
         }
     }
 }

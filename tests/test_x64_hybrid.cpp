@@ -1,3 +1,4 @@
+#include "macky/image_snapshot.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
@@ -4106,13 +4107,46 @@ void TestAomRetoldPrologue() {
     if (ex.HasNativeModule()) {
         const auto ns = ex.GetNativeStats();
         std::printf("[x64_hybrid]   native: %llu functions, %llu entries | verified %llu, changed bytes %llu | %llu enters, "
-                    "native steps %llu (step hooks %llu), call hooks %llu (abandoned %llu), interpreted steps %llu | writable-page enters %llu, own writes %llu\n",
+                    "native steps %llu (step hooks %llu), call hooks %llu (abandoned %llu), interpreted steps %llu | writable-page enters %llu (mismatches %llu), own writes %llu\n",
                     (unsigned long long)ns.functions, (unsigned long long)ns.entries, (unsigned long long)ns.verified,
                     (unsigned long long)ns.disabled, (unsigned long long)ns.enters, (unsigned long long)ns.native_steps,
                     (unsigned long long)ns.step_hooks, (unsigned long long)ns.call_hooks, (unsigned long long)ns.abandoned,
-                    (unsigned long long)ns.interp_steps, (unsigned long long)ns.writable_enters, (unsigned long long)ns.own_writes);
+                    (unsigned long long)ns.interp_steps, (unsigned long long)ns.writable_enters,
+                    (unsigned long long)ns.writable_mismatches, (unsigned long long)ns.own_writes);
         if (const char* np = std::getenv("MACKY_X64_NATIVE_PROFILE"))
             ex.PrintNativeProfile(stdout, std::max<size_t>(40, std::strtoull(np, nullptr, 10)));
+        // MACKY_X64_NATIVE_DISABLED=1 lists (up to 100) functions the entry check disabled; a comma list of VAs
+        // (0x1437ac5bb,...) also says, for each, whether a disabled function contains it.
+        if (const char* nd = std::getenv("MACKY_X64_NATIVE_DISABLED")) {
+            const auto dis = ex.NativeDisabledFunctions();
+            std::printf("[x64_hybrid]   native disabled functions: %zu", dis.size());
+            for (size_t i = 0; i < dis.size() && i < 100; ++i)
+                std::printf("%s0x%llx..0x%llx", i ? " " : " | ", (unsigned long long)dis[i].first, (unsigned long long)dis[i].second);
+            std::printf("%s\n", dis.size() > 100 ? " ..." : "");
+            for (const char* q = nd; *q;) {
+                char* end = nullptr;
+                const uint64_t va = std::strtoull(q, &end, 0);
+                if (end == q) break;
+                if (va) {
+                    auto it = std::find_if(dis.begin(), dis.end(), [&](const auto& d) { return va >= d.first && va < d.second; });
+                    if (it == dis.end()) std::printf("[x64_hybrid]   0x%llx: not in a disabled function\n", (unsigned long long)va);
+                    else std::printf("[x64_hybrid]   0x%llx: in disabled function 0x%llx..0x%llx\n", (unsigned long long)va,
+                                     (unsigned long long)it->first, (unsigned long long)it->second);
+                }
+                q = *end == ',' ? end + 1 : end;
+            }
+        }
+    }
+    // MACKY_X64_SNAPSHOT=<file>: the code the anti-tamper decrypted by the stop (executable ranges whose live
+    // bytes differ from the exe), for `macky_recomp --image-snapshot`. Write it outside every repo.
+    if (const char* snap_path = std::getenv("MACKY_X64_SNAPSHOT")) {
+        macky::ImageSnapshot snap;
+        std::string err;
+        const bool ok = ex.ChangedCodeSnapshot(pe, snap, err) && macky::WriteImageSnapshot(snap_path, snap, &err);
+        size_t bytes = 0;
+        for (const auto& rg : snap.ranges) bytes += rg.bytes.size();
+        std::printf("[x64_hybrid]   code snapshot %s: %s (%zu ranges, %zu bytes)\n", snap_path, ok ? "written" : err.c_str(),
+                    snap.ranges.size(), bytes);
     }
     const macky::X64ExceptionStats exc = macky::X64ExceptionCounters(ex);
     std::printf("[x64_hybrid]   guest exceptions: %llu delivered, %llu NtContinue, %zu distinct (code, rip):",
