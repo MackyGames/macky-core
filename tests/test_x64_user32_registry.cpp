@@ -280,6 +280,7 @@ void TestSharedWithX86() {
     Guest g;
     const uint64_t key = g.OpenW(kHkcu, u"SOFTWARE\\mackygames\\SHARED");
     assert(g.QueryW(key, u"desdex86") == u"escrito por x86 ñ");
+    assert(g.Adv("RegFlushKey", {key}) == 0); // ERROR_SUCCESS on HKCU, as x86
     const std::u16string from_x64 = u"escrito por x64";
     assert(g.Adv("RegSetValueExW", {key, g.W(u"DesdeX64"), 0, macky::REG_SZ, g.W(from_x64),
                                     2 * (from_x64.size() + 1)}) == 0);
