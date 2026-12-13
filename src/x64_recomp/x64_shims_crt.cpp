@@ -4018,6 +4018,153 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("CreateSemaphoreA", [create_semaphore](X64CpuState& cpu, X64HybridExecutor& e) {
         return create_semaphore(cpu, e, static_cast<int32_t>(e.Arg(1)), static_cast<int32_t>(e.Arg(2)), e.Arg(3) ? e.ReadCString(e.Arg(3)) : std::string());
     });
+    // ---- kernel32: OpenEvent / OpenMutex / OpenSemaphore (A and W) ----
+    // HANDLE OpenEventW(DWORD DesiredAccess, BOOL InheritHandle, LPCWSTR Name): a new handle to the named object of that
+    // kind. NULL name: ERROR_INVALID_PARAMETER (87); no such name: ERROR_FILE_NOT_FOUND (2); the name belongs to another
+    // type of object: ERROR_INVALID_HANDLE (6). Access rights are not enforced (every object grants all). Handles close
+    // with CloseHandle and share the object with the creator. AoMRT_s.exe's anti-tamper resolves OpenEventW by name hash
+    // (0xfdf4656c5923183c) and calls it (2 = EVENT_MODIFY_STATE, FALSE, L"DBWIN_BUFFER_READY", then "DBWIN_DATA_READY"): the
+    // OutputDebugString monitor protocol, to know if a debugger already listens.
+    auto open_named = [st, new_handle](X64CpuState& cpu, X64HybridExecutor& e, State::KObject::Kind kind, bool wide) {
+        const uint64_t name_p = e.Arg(2);
+        if (name_p == 0) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        const std::string win32_name = wide ? Utf16ToUtf8(ReadW(e, name_p)) : e.ReadCString(name_p);
+        if (win32_name.empty()) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        auto o = FindNamedObject(*st, Win32ObjectName(win32_name), false);
+        if (!o) { SetLastError(e, kErrorFileNotFound); Ret(cpu, 0); return true; }
+        if (o->kind != kind) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        ++o->refs;
+        Ret(cpu, new_handle(o));
+        SetLastError(e, kErrorSuccess);
+        return true;
+    };
+    for (const bool wide : {true, false}) {
+        const char* suffix = wide ? "W" : "A";
+        reg((std::string("OpenEvent") + suffix).c_str(), [open_named, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            return open_named(cpu, e, State::KObject::Event, wide);
+        });
+        reg((std::string("OpenMutex") + suffix).c_str(), [open_named, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            return open_named(cpu, e, State::KObject::Mutex, wide);
+        });
+        reg((std::string("OpenSemaphore") + suffix).c_str(), [open_named, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            return open_named(cpu, e, State::KObject::Semaphore, wide);
+        });
+    }
+    // ---- kernel32: file mappings backed by the paging file (CreateFileMapping / OpenFileMapping / MapViewOfFile) ----
+    // The same Section objects NtCreateSection makes (one view at a time, written back on unmap), now with names, so a
+    // creator and an opener share them. AoMRT_s.exe's anti-tamper follows OpenEventW with OpenFileMappingW (hash
+    // 0x886c65c64792a24c, access FILE_MAP_READ, L"DBWIN_BUFFER") and, when it does not exist, CreateFileMappingW (hash
+    // 0x48211b58d6e84138) of the 4 KiB OutputDebugString buffer, then MapViewOfFile: it becomes the debug monitor.
+    constexpr uint64_t kInvalidHandleValue = ~0ull;
+    constexpr uint32_t kFileMapCopy = 1, kFileMapWrite = 2, kFileMapRead = 4;
+    // File-backed mappings (hFile is a file handle) are not modelled: the shim stops the run, naming the import.
+    auto create_mapping = [st, new_handle](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t file = e.Arg(0), name_p = e.Arg(5);
+        const uint32_t protect = static_cast<uint32_t>(e.Arg(2));
+        const uint64_t size = (e.Arg(3) & 0xFFFFFFFFull) << 32 | (e.Arg(4) & 0xFFFFFFFFull);
+        if (file != kInvalidHandleValue) return false;
+        const uint32_t page = protect & 0xFF, attrs = protect & ~0xFFu;
+        // PAGE_READONLY / PAGE_READWRITE / PAGE_WRITECOPY, with SEC_COMMIT (the default) and nothing else a paging-file
+        // mapping of plain data uses; the rest (SEC_IMAGE, SEC_LARGE_PAGES, ...) is ERROR_INVALID_PARAMETER.
+        if ((page != 0x02 && page != 0x04 && page != 0x08) || (attrs & ~0x8000000u) != 0 || size == 0 || size > (1ull << 32)) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0);
+            return true;
+        }
+        const std::string name = name_p ? Win32ObjectName(wide ? Utf16ToUtf8(ReadW(e, name_p)) : e.ReadCString(name_p)) : std::string();
+        if (!name.empty()) {
+            if (auto o = FindNamedObject(*st, name, false)) {
+                if (o->kind != State::KObject::Section) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+                ++o->refs; // the existing mapping wins (its size and protection stay)
+                Ret(cpu, new_handle(o));
+                SetLastError(e, 183); // ERROR_ALREADY_EXISTS
+                return true;
+            }
+        }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Section;
+        o->section_protect = page;
+        o->section_bytes.assign(static_cast<size_t>(size), 0);
+        o->name = name;
+        Ret(cpu, new_handle(o));
+        SetLastError(e, kErrorSuccess);
+        return true;
+    };
+    reg("CreateFileMappingW", [create_mapping](X64CpuState& cpu, X64HybridExecutor& e) { return create_mapping(cpu, e, true); });
+    reg("CreateFileMappingA", [create_mapping](X64CpuState& cpu, X64HybridExecutor& e) { return create_mapping(cpu, e, false); });
+    // HANDLE OpenFileMappingW(DWORD DesiredAccess, BOOL InheritHandle, LPCWSTR Name). Asking to write (or copy-on-write) a
+    // read-only mapping is ERROR_ACCESS_DENIED; the other errors are the ones of OpenEvent.
+    auto open_mapping = [st, new_handle](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t name_p = e.Arg(2);
+        const uint32_t access = static_cast<uint32_t>(e.Arg(0));
+        if (name_p == 0) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        const std::string win32_name = wide ? Utf16ToUtf8(ReadW(e, name_p)) : e.ReadCString(name_p);
+        if (win32_name.empty()) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        auto o = FindNamedObject(*st, Win32ObjectName(win32_name), false);
+        if (!o) { SetLastError(e, kErrorFileNotFound); Ret(cpu, 0); return true; }
+        if (o->kind != State::KObject::Section) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if ((access & kFileMapWrite) != 0 && (o->section_protect & 0xFF) == 0x02) {
+            SetLastError(e, kErrorAccessDenied);
+            Ret(cpu, 0);
+            return true;
+        }
+        ++o->refs;
+        Ret(cpu, new_handle(o));
+        SetLastError(e, kErrorSuccess);
+        return true;
+    };
+    reg("OpenFileMappingW", [open_mapping](X64CpuState& cpu, X64HybridExecutor& e) { return open_mapping(cpu, e, true); });
+    reg("OpenFileMappingA", [open_mapping](X64CpuState& cpu, X64HybridExecutor& e) { return open_mapping(cpu, e, false); });
+    // LPVOID MapViewOfFile(HANDLE, DWORD DesiredAccess, DWORD OffsetHigh, DWORD OffsetLow, SIZE_T Bytes)
+    // MapViewOfFileEx adds a base address (a NULL one is the same call). A view at an offset or a fixed address, and a
+    // second simultaneous view of one mapping, are not modelled (the shim stops the run).
+    auto map_view = [st](X64CpuState& cpu, X64HybridExecutor& e, uint64_t base_hint) {
+        auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::Section) {
+            SetLastError(e, kErrorInvalidHandle);
+            Ret(cpu, 0);
+            return true;
+        }
+        auto sec = it->second;
+        const uint32_t access = static_cast<uint32_t>(e.Arg(1));
+        const uint64_t offset = (e.Arg(2) & 0xFFFFFFFFull) << 32 | (e.Arg(3) & 0xFFFFFFFFull);
+        uint64_t bytes = e.Arg(4);
+        if (offset != 0 || base_hint != 0 || sec->section_view != 0) return false;
+        const bool section_ro = (sec->section_protect & 0xFF) == 0x02;
+        uint32_t protect = 0x02; // PAGE_READONLY
+        if (access & kFileMapWrite) protect = 0x04;           // FILE_MAP_WRITE / FILE_MAP_ALL_ACCESS
+        else if (access & kFileMapCopy) protect = 0x08;       // FILE_MAP_COPY
+        if (section_ro && protect != 0x02) { SetLastError(e, kErrorAccessDenied); Ret(cpu, 0); return true; }
+        const uint64_t total = sec->section_bytes.size();
+        if (bytes == 0) bytes = total;
+        if (bytes > total) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        const uint64_t base = e.VirtualAlloc(0, bytes, X64HybridExecutor::kMemCommit | X64HybridExecutor::kMemReserve, protect);
+        if (base == 0) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        e.WriteMem(base, sec->section_bytes.data(), static_cast<size_t>(bytes));
+        sec->section_view = base;
+        sec->section_view_size = bytes;
+        st->section_views[base] = sec;
+        Ret(cpu, base);
+        SetLastError(e, kErrorSuccess);
+        return true;
+    };
+    reg("MapViewOfFile", [map_view](X64CpuState& cpu, X64HybridExecutor& e) { return map_view(cpu, e, 0); });
+    reg("MapViewOfFileEx", [map_view](X64CpuState& cpu, X64HybridExecutor& e) { return map_view(cpu, e, e.Arg(5)); });
+    // BOOL UnmapViewOfFile(LPCVOID BaseAddress): the base a MapViewOfFile returned; anything else is
+    // ERROR_INVALID_ADDRESS. The view's bytes go back to the mapping (the next view shows them).
+    reg("UnmapViewOfFile", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        auto it = st->section_views.find(e.Arg(0));
+        if (it == st->section_views.end()) { SetLastError(e, kErrorInvalidAddress); Ret(cpu, 0); return true; }
+        auto sec = it->second;
+        e.ReadMem(it->first, sec->section_bytes.data(), static_cast<size_t>(sec->section_view_size));
+        e.VirtualFree(it->first, 0, X64HybridExecutor::kMemRelease);
+        sec->section_view = 0;
+        sec->section_view_size = 0;
+        st->section_views.erase(it);
+        Ret(cpu, 1);
+        SetLastError(e, kErrorSuccess);
+        return true;
+    });
     auto get_obj = [st](uint64_t h) -> std::shared_ptr<State::KObject> {
         auto it = st->handles.find(h);
         return it == st->handles.end() ? nullptr : it->second;

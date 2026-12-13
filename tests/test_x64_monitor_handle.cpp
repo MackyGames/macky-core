@@ -98,7 +98,12 @@ int main() {
     };
     // SetConsoleCtrlHandler is published at the first EnumDisplayMonitors (the anti-tamper resolves it by name hash from
     // inside the monitor callback), not at registration.
-    assert(!exports("kernel32.dll", "SetConsoleCtrlHandler") && !exports("kernelbase.dll", "SetConsoleCtrlHandler"));
+    // The OpenEvent / OpenMutex / OpenSemaphore and file-mapping families (the anti-tamper's DBWIN_* monitor thread resolves
+    // them by hash a little later) are published at the same moment.
+    const char* const kLazy[] = {"SetConsoleCtrlHandler", "OpenEventW", "OpenEventA", "OpenMutexW", "OpenMutexA",
+                                 "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
+                                 "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile"};
+    for (const char* fn : kLazy) assert(!exports("kernel32.dll", fn) && !exports("kernelbase.dll", fn));
     const uint64_t cb_log = kData + 0x1000; // [0] = count, then the HMONITORs in callback order
     const uint64_t rc_va = kData + 0x2000, mi = kData + 0x2100;
     {
@@ -118,7 +123,7 @@ int main() {
         assert(g.U32("EnumDisplayMonitors", {0, 0, kCode + 0x100, cb_log}) == 1);
         assert(g.R64(cb_log) == outs.size());
         assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader tables
-        assert(exports("kernel32.dll", "SetConsoleCtrlHandler") && exports("kernelbase.dll", "SetConsoleCtrlHandler"));
+        for (const char* fn : kLazy) assert(exports("kernel32.dll", fn) && exports("kernelbase.dll", fn));
         assert(!exports("kernel32.dll", "NoSuchExport"));
         for (size_t i = 0; i < outs.size(); ++i) assert(g.R64(cb_log + 8 + 8 * i) == outs[i].monitor);
         assert(outs[0].monitor == 0x00010001ull);

@@ -4270,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 378);
-        assert(exc.nt_continue == 378 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 464);
+        assert(exc.nt_continue == 464 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4295,7 +4295,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 6 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 7 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && stats.threads[5].param == 0x20439c2f0ull &&
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -4353,21 +4353,32 @@ void TestAomRetoldPrologue() {
         // is implemented. The anti-tamper's call from 0x1438c5688 (returning to 0x1437de3a9, inside the EnumDisplayMonitors
         // callback) asks GetFileVersionInfoSizeW about the name L"PARENT OBFUSCATED", which is no file: it gets 0 and
         // ERROR_FILE_NOT_FOUND, as on Windows, and the run goes on ~14M steps (a new thread, 0x101c, starts at 0x1438646a8).
-        // Stop: access violation at rip 0 (unhandled, no handler took it) on that thread: the call `call rdi` at 0x1438648a6
-        // (returning to 0x1438648a8, in the function at 0x1438646a8) jumps to a hash-resolved function that the loader does not
-        // export (cached into a global by `mov [rip+..], rdi`). Its arguments are (rcx = 2, rdx = 0, r8 = a pointer), the shape of
-        // kernel32!CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) (inferred from the arguments, the name hash is not decoded):
-        // the anti-tamper walks the process list. 489,095,218 steps (486,126,744 on thread 0x1004, the main one), 378 #UD
-        // (all C000001D, all NtContinue) + the AV, 93,785 imports dispatched, 11,915 heap blocks, 7 threads.
-        assert(r.reason == X64StopReason::UnhandledException && r.exception_code == 0xC0000005u && r.exception_address == 0 &&
-               r.thread_id == 0x101c);
+        // That `call rdi` was kernel32!OpenEventW (name hash 0xfdf4656c5923183c, FNV-1a 64 of the lower-cased name with the
+        // basis 0x811c9dc5 and the prime 0x1000193; the arguments are (EVENT_MODIFY_STATE, FALSE, L"DBWIN_BUFFER_READY"), not
+        // CreateToolhelp32Snapshot): the OutputDebugString monitor protocol. The thread resolves, through the same walk of the
+        // loader's export tables (function 0x1438646a8, cached in globals): OpenEventW, CreateEventW (0xdc3dd944066cbaa0, for
+        // DBWIN_BUFFER_READY with (NULL, FALSE, TRUE) and DBWIN_DATA_READY with (NULL, FALSE, FALSE)), OpenFileMappingW
+        // (0x886c65c64792a24c, FILE_MAP_READ, L"DBWIN_BUFFER") and CreateFileMappingW (0x48211b58d6e84138); it maps the view
+        // with its own NtMapViewOfSection wrapper (0x1438b6004) and waits with NtWaitForMultipleObjects on
+        // {DBWIN_DATA_READY, its own event}, so it acts as the debug monitor. The OpenEvent / OpenMutex / OpenSemaphore and
+        // CreateFileMapping / OpenFileMapping / MapViewOfFile / UnmapViewOfFile shims (x64_shims_crt.cpp) are exported by the
+        // synthetic kernel32 / kernelbase at the first EnumDisplayMonitors (not at registration: the AomClockFlag budget,
+        // 13278379, is unchanged). On Windows nobody owns those objects, so the Open* calls fail (ERROR_FILE_NOT_FOUND) and the
+        // Create* calls make them; thread 0x101c now runs ~9.8 M steps and blocks.
+        // Stop: syscall 0x1c (NtQueryVirtualMemory) with MemoryInformationClass 4 (MemoryWorkingSetExInformation), not modelled,
+        // on the main thread (0x1004, rip 0x4002106f0), inside a guest call made by kernelbase.dll!EnumDisplayMonitors (the
+        // callback runs from _initterm #2030). 562,608,851 steps (552,053,755 on the main thread), 464 #UD (all C000001D, all
+        // NtContinue), 94,546 imports dispatched, 11,948 heap blocks, 8 threads. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.error.find("NtQueryVirtualMemory") != std::string::npos &&
+               r.error.find("MemoryInformationClass 4 not modelled") != std::string::npos && r.thread_id == 0x1004);
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
+        assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 488500000ull && r.steps < 489700000ull); // every thread
+        assert(r.steps > 562000000ull && r.steps < 563300000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4381,10 +4392,11 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 7); // main + 2 workers + 2 anti-tamper threads + 2 created by the anti-tamper (the last one faults)
-        assert(threads[0]->steps > 461000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
-        assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull); // the thread that took the access violation
+        assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
+        assert(threads[0]->steps > 551000000ull && threads[0]->steps <= r.steps);
+        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
+        assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
         assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos &&
@@ -4422,6 +4434,143 @@ void TestConsoleCtrlHandler() {
     assert(call("SetConsoleCtrlHandler", {0, 0}) == 1);                         // NULL, FALSE: restore
 
     std::cout << "[x64_hybrid] SetConsoleCtrlHandler: add / remove / NULL OK" << std::endl;
+}
+
+// kernel32!OpenEvent / OpenMutex / OpenSemaphore (A and W) and the paging-file mapping family (CreateFileMapping,
+// OpenFileMapping, MapViewOfFile[Ex], UnmapViewOfFile), called from the guest. (Their export from the synthetic kernel32 /
+// kernelbase, published by the first EnumDisplayMonitors, is checked in test_x64_monitor_handle.)
+void TestOpenNamedObjectsAndMappings() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+    uint64_t next = kData + 0x100;
+    auto put_w = [&](const std::u16string& s) { const uint64_t va = next; next += 2 * s.size() + 16; assert(ex.WriteMem(va, s.c_str(), 2 * (s.size() + 1))); return va; };
+    auto put_a = [&](const std::string& s) { const uint64_t va = next; next += s.size() + 16; assert(ex.WriteMem(va, s.c_str(), s.size() + 1)); return va; };
+    const uint64_t kNone = 0;
+
+    const uint64_t buf_ready = put_w(u"DBWIN_BUFFER_READY"), data_ready = put_w(u"DBWIN_DATA_READY"), buf = put_w(u"DBWIN_BUFFER");
+    const uint64_t ev_a = put_a("Local\\evt_a"), mtx = put_w(u"Global\\mtx"), sem = put_w(u"sem_one");
+
+    // ---- OpenEvent: what AoMRT_s.exe asks first; nothing exists, so ERROR_FILE_NOT_FOUND and a NULL handle ----
+    assert(call("OpenEventW", {2, 0, buf_ready}) == 0 && last_error() == 2);
+    assert(call("OpenEventA", {2, 0, ev_a}) == 0 && last_error() == 2);
+    assert(call("OpenEventW", {2, 0, kNone}) == 0 && last_error() == 87);            // NULL name
+    assert(call("OpenEventW", {2, 0, put_w(u"")}) == 0 && last_error() == 87);       // empty name
+    assert(call("OpenMutexW", {0x1F0001, 0, mtx}) == 0 && last_error() == 2);
+    assert(call("OpenSemaphoreW", {0x1F0003, 0, sem}) == 0 && last_error() == 2);
+
+    // ---- the creator makes them (the anti-tamper's fallback), then Open* finds them ----
+    const uint64_t ev = call("CreateEventW", {0, 0, 1, buf_ready});                  // auto-reset, signaled
+    assert(ev != 0 && last_error() == 0);
+    const uint64_t ev_other_name = call("CreateEventW", {0, 1, 0, data_ready});      // manual-reset, not signaled
+    assert(ev_other_name != 0 && ev_other_name != ev);
+    const uint64_t opened = call("OpenEventW", {2, 0, buf_ready});
+    assert(opened != 0 && opened != ev && last_error() == 0);                        // a new handle to the same object
+    assert(call("OpenEventW", {0x1F0003, 1, buf_ready}) != 0);
+    assert(call("OpenEventA", {2, 0, put_a("DBWIN_BUFFER_READY")}) != 0);            // the ANSI form sees the same name
+    assert(call("OpenEventW", {2, 0, put_w(u"Local\\DBWIN_BUFFER_READY")}) != 0);    // "Local\" is the session directory
+    assert(call("OpenEventW", {2, 0, put_w(u"Global\\DBWIN_BUFFER_READY")}) == 0 && last_error() == 2); // another directory
+    // Same object: signaled through the opened handle, consumed through the creator's (auto-reset). The creator's initial
+    // state was signaled: one wait succeeds, the next times out; after SetEvent through the opened handle, it succeeds.
+    assert(call("WaitForSingleObject", {ev, 0}) == 0);
+    assert(call("WaitForSingleObject", {ev, 0}) == 0x102);
+    assert(call("SetEvent", {opened}) == 1);
+    assert(call("WaitForSingleObject", {ev, 0}) == 0);
+    // A name another kind of object holds: ERROR_INVALID_HANDLE.
+    assert(call("OpenMutexW", {0x1F0001, 0, buf_ready}) == 0 && last_error() == 6);
+    assert(call("OpenSemaphoreW", {0x1F0003, 0, buf_ready}) == 0 && last_error() == 6);
+    assert(call("OpenFileMappingW", {4, 0, buf_ready}) == 0 && last_error() == 6);
+    // CloseHandle: every handle closes on its own, the object lives while one is open, the name goes with the last.
+    assert(call("CloseHandle", {opened}) == 1);
+    assert(call("CloseHandle", {opened}) == 0 && last_error() == 6);                 // already closed
+    const uint64_t again = call("OpenEventW", {2, 0, buf_ready});
+    assert(again != 0);
+    assert(call("CloseHandle", {ev}) == 1);
+    assert(call("OpenEventW", {2, 0, buf_ready}) != 0);                              // `again` keeps the name alive
+    assert(call("CloseHandle", {again}) == 1);
+
+    // ---- mutex and semaphore ----
+    const uint64_t m = call("CreateMutexW", {0, 0, mtx});
+    assert(m != 0);
+    const uint64_t m2 = call("OpenMutexW", {0x1F0001, 0, mtx});
+    assert(m2 != 0 && m2 != m);
+    assert(call("OpenMutexA", {0x1F0001, 0, put_a("Global\\mtx")}) != 0);
+    assert(call("OpenEventW", {2, 0, mtx}) == 0 && last_error() == 6);
+    assert(call("WaitForSingleObject", {m2, 0}) == 0);                               // not owned: acquired through the opened handle
+    assert(call("ReleaseMutex", {m}) == 1);                                          // the same object: this thread owns it
+    const uint64_t s1 = call("CreateSemaphoreW", {0, 1, 3, sem});
+    assert(s1 != 0);
+    const uint64_t s2 = call("OpenSemaphoreW", {0x1F0003, 0, sem});
+    assert(s2 != 0 && s2 != s1);
+    assert(call("OpenSemaphoreA", {0x1F0003, 0, put_a("sem_one")}) != 0);
+    assert(call("WaitForSingleObject", {s2, 0}) == 0);                               // the shared count (1) is consumed...
+    assert(call("WaitForSingleObject", {s1, 0}) == 0x102);                           // ... for both handles
+
+    // ---- file mappings ----
+    const uint64_t kInvalid = ~0ull;
+    const uint64_t map_name = buf;
+    assert(call("OpenFileMappingW", {4, 0, map_name}) == 0 && last_error() == 2);    // the anti-tamper's first try
+    assert(call("OpenFileMappingA", {4, 0, put_a("DBWIN_BUFFER")}) == 0 && last_error() == 2);
+    assert(call("OpenFileMappingW", {4, 0, kNone}) == 0 && last_error() == 87);
+    // CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, name)
+    assert(call("CreateFileMappingW", {kInvalid, 0, 0x04, 0, 0, map_name}) == 0 && last_error() == 87); // size 0 and no file
+    assert(call("CreateFileMappingW", {kInvalid, 0, 0x10 /* PAGE_EXECUTE */, 0, 4096, map_name}) == 0 && last_error() == 87);
+    assert(call("CreateFileMappingW", {kInvalid, 0, 0x04 | 0x1000000 /* SEC_IMAGE-like */, 0, 4096, map_name}) == 0 && last_error() == 87);
+    const uint64_t fm = call("CreateFileMappingW", {kInvalid, 0, 0x04, 0, 4096, map_name});
+    assert(fm != 0 && fm != kInvalid && last_error() == 0);
+    // The same name again: a new handle to the existing mapping, ERROR_ALREADY_EXISTS (the size of the first one stays).
+    const uint64_t fm2 = call("CreateFileMappingW", {kInvalid, 0, 0x04, 0, 8192, map_name});
+    assert(fm2 != 0 && fm2 != fm && last_error() == 183);
+    const uint64_t fm_open = call("OpenFileMappingW", {4 /* FILE_MAP_READ */, 0, map_name});
+    assert(fm_open != 0 && last_error() == 0);
+    assert(call("CreateFileMappingA", {kInvalid, 0, 0x02, 0, 4096, put_a("anon_ro")}) != 0);
+    assert(call("OpenFileMappingW", {2 /* FILE_MAP_WRITE */, 0, put_w(u"anon_ro")}) == 0 && last_error() == 5); // read-only mapping
+    assert(call("OpenFileMappingA", {4, 0, put_a("anon_ro")}) != 0);
+    assert(call("CreateFileMappingW", {kInvalid, 0, 0x04, 0, 4096, buf_ready}) == 0 && last_error() == 6); // an event's name
+    assert(call("CreateEventW", {0, 0, 0, map_name}) == 0 && last_error() == 6);     // ... and the reverse
+    // Unnamed mapping.
+    const uint64_t anon = call("CreateFileMappingW", {kInvalid, 0, 0x04, 0, 4096, kNone});
+    assert(anon != 0 && call("OpenFileMappingW", {4, 0, put_w(u"")}) == 0 && last_error() == 87);
+
+    // MapViewOfFile: bytes written through a view are there for the next one (after UnmapViewOfFile).
+    const uint64_t view = call("MapViewOfFile", {fm, 2 /* FILE_MAP_WRITE */, 0, 0, 0});
+    assert(view != 0 && last_error() == 0);
+    uint32_t v = 0;
+    assert(ex.ReadU32(view, v) && v == 0);                                            // zero-filled
+    assert(ex.WriteU32(view + 0x10, 0xCAFEBABEu));
+    assert(call("UnmapViewOfFile", {view + 8}) == 0 && last_error() == 487);          // not a base address
+    assert(call("UnmapViewOfFile", {view}) == 1 && last_error() == 0);
+    assert(call("UnmapViewOfFile", {view}) == 0 && last_error() == 487);              // already unmapped
+    const uint64_t view2 = call("MapViewOfFile", {fm_open, 4 /* FILE_MAP_READ */, 0, 0, 0}); // through the opened handle
+    assert(view2 != 0 && ex.ReadU32(view2 + 0x10, v) && v == 0xCAFEBABEu);
+    assert(call("UnmapViewOfFile", {view2}) == 1);
+    assert(call("MapViewOfFile", {fm, 4, 0, 0, 8192}) == 0 && last_error() == 87);    // bigger than the mapping
+    assert(call("MapViewOfFile", {0x4444, 4, 0, 0, 0}) == 0 && last_error() == 6);    // not a handle
+    assert(call("MapViewOfFile", {ev_other_name, 4, 0, 0, 0}) == 0 && last_error() == 6); // not a mapping
+    const uint64_t ro = call("OpenFileMappingA", {4, 0, put_a("anon_ro")});
+    assert(call("MapViewOfFile", {ro, 2, 0, 0, 0}) == 0 && last_error() == 5);        // write view of a read-only mapping
+    const uint64_t part = call("MapViewOfFileEx", {fm, 4, 0, 0, 0x20, 0});            // partial view, no base address
+    assert(part != 0 && ex.ReadU32(part + 0x10, v) && v == 0xCAFEBABEu);
+    assert(call("UnmapViewOfFile", {part}) == 1);
+    // CloseHandle on every mapping handle; the name goes with the last one.
+    assert(call("CloseHandle", {fm}) == 1 && call("CloseHandle", {fm2}) == 1);
+    assert(call("OpenFileMappingW", {4, 0, map_name}) != 0);                           // fm_open still holds it
+    assert(call("CloseHandle", {fm_open}) == 1);
+    assert(call("CloseHandle", {anon}) == 1);
+
+    std::cout << "[x64_hybrid] OpenEvent / OpenMutex / OpenSemaphore and file mappings OK" << std::endl;
 }
 
 // GetLogicalProcessorInformation[Ex] and the processor-count APIs, called from the guest, against a synthetic
@@ -5892,6 +6041,7 @@ int main(int argc, char** argv) {
     exc::TestExceptions();
     TestCpuTopology();
     TestConsoleCtrlHandler();
+    TestOpenNamedObjectsAndMappings();
     TestIpHelper();
     loc::TestLocale();
     loc::TestGuestLcid();

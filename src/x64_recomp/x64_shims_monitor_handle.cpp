@@ -221,12 +221,19 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     // hash over the loader's export tables (a miss is cached as 0 and tail-jumped to: rip 0). Publishing the export at
     // registration would change the tables the game walks during startup (the step budget of the earlier clock check
     // moves), so it happens here, once, at the first EnumDisplayMonitors, the first moment the game can need it.
+    // The same goes for the OpenEvent / OpenMutex / OpenSemaphore and file-mapping families (x64_shims_crt.cpp): the anti-tamper thread that
+    // starts a little later resolves OpenEventW (hash 0xfdf4656c5923183c, L"DBWIN_BUFFER_READY") the same way.
     auto published = std::make_shared<bool>(false);
     auto enum_monitors = [list, published](X64CpuState& cpu, X64HybridExecutor& e) {
         if (!*published) {
             *published = true;
-            e.AddLoaderExport("kernel32.dll", "SetConsoleCtrlHandler");
-            e.AddLoaderExport("kernelbase.dll", "SetConsoleCtrlHandler");
+            for (const char* fn : {"SetConsoleCtrlHandler", "OpenEventW", "OpenEventA", "OpenMutexW", "OpenMutexA",
+                                   "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
+                                   "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx",
+                                   "UnmapViewOfFile"}) {
+                e.AddLoaderExport("kernel32.dll", fn);
+                e.AddLoaderExport("kernelbase.dll", fn);
+            }
         }
         const uint64_t hdc = e.Arg(0), clip_va = e.Arg(1), fn = e.Arg(2), data = e.Arg(3);
         int32_t clip[4];
