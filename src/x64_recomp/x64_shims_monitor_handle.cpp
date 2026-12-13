@@ -234,6 +234,10 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
                 e.AddLoaderExport("kernel32.dll", fn);
                 e.AddLoaderExport("kernelbase.dll", fn);
             }
+            // ntdll: the callback resolves the DLL-notification pair by hash (a miss is tail-jumped to: rip 0). Names start
+            // with Ldr, so they do not take part in the Nt*/Zw* syscall numbering.
+            e.AddLoaderExport("ntdll.dll", "LdrRegisterDllNotification");
+            e.AddLoaderExport("ntdll.dll", "LdrUnregisterDllNotification");
             // user32: the anti-tamper's window-scanning thread (0x1020) resolves GetShellWindow (hash 0x5baf20486d6dc273,
             // wrapper 0x1438c61c8, cached at 0x1453fe960) and its siblings the same way: a miss is cached as 0 and tail-jumped to.
             // None of these is imported by the exe, so they are exported here, after the clock check, not at registration.

@@ -1701,6 +1701,29 @@ void TestNtSync() {
         ex.WriteU64(kH2, 0);
         assert(static_cast<uint32_t>(k32("BaseGetNamedObjectDirectory", {kH2})) == 0 && u64(kH2) != 0);
     }
+    // 11. ntdll!LdrRegisterDllNotification / LdrUnregisterDllNotification (AoMRT_s.exe's anti-tamper, by name hash from the
+    //     EnumDisplayMonitors callback). Registrations are stored; nothing fires them on later loads yet.
+    {
+        auto ldr = [&](const char* fn, std::initializer_list<uint64_t> args) {
+            return static_cast<uint32_t>(ex.CallGuest(ex.AddImportTrampoline("ntdll.dll", fn), args));
+        };
+        constexpr uint32_t kInvalid = 0xC000000D;
+        const uint64_t cb = kCode + 0x400, c1 = kData + 0x500, c2 = kData + 0x508;
+        ex.WriteU64(c1, 0); ex.WriteU64(c2, 0);
+        assert(ldr("LdrRegisterDllNotification", {1, cb, 7, c1}) == kInvalid && u64(c1) == 0); // Flags != 0
+        assert(ldr("LdrRegisterDllNotification", {0, 0, 7, c1}) == kInvalid && u64(c1) == 0);  // no callback
+        assert(ldr("LdrRegisterDllNotification", {0, cb, 7, 0}) == kInvalid);                  // no cookie out
+        assert(ldr("LdrRegisterDllNotification", {0, cb, 7, c1}) == 0);
+        assert(ldr("LdrRegisterDllNotification", {0, cb, 7, c2}) == 0);                        // same callback again: its own cookie
+        const uint64_t k1 = u64(c1), k2 = u64(c2);
+        assert(k1 != 0 && k2 != 0 && k1 != k2);
+        assert(ldr("LdrUnregisterDllNotification", {0}) == kInvalid);
+        assert(ldr("LdrUnregisterDllNotification", {k1 ^ 0x1234}) == kInvalid);
+        assert(ldr("LdrUnregisterDllNotification", {k1}) == 0);
+        assert(ldr("LdrUnregisterDllNotification", {k1}) == kInvalid);                         // double unregister
+        assert(ldr("LdrUnregisterDllNotification", {k2}) == 0);
+        assert(ldr("LdrUnregisterDllNotification", {k2}) == kInvalid);
+    }
     std::cout << "[x64_hybrid] NT sync objects (events, semaphores, mutants, waits, names, Win32 interop, threads) OK" << std::endl;
 }
 
@@ -4351,7 +4374,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 16 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 17 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4363,8 +4386,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 581);
-        assert(exc.nt_continue == 581 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 603);
+        assert(exc.nt_continue == 603 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4527,8 +4550,19 @@ void TestAomRetoldPrologue() {
         // tables for the FNV-1a 64 hash 0x1056a6a113ccfe83 = ntdll!LdrRegisterDllNotification (its sibling at 0x1438c79df,
         // 0x7aea46fc921ab7be, is LdrUnregisterDllNotification), caches the miss as 0 and jumps to it. Next: those two
         // exports. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnhandledException && r.rip == 0 && r.error.find("unhandled exception 0xc0000005 at 0x0") != std::string::npos);
+        // ntdll!LdrRegisterDllNotification / LdrUnregisterDllNotification are implemented (x64_shims_crt.cpp; TestNtSync part 11):
+        // the callback is stored under a non-null cookie and never fired (no LoadLibrary path notifies yet); both are published in
+        // ntdll.dll at the first EnumDisplayMonitors (they start with Ldr, so the Nt*/Zw* syscall numbering and the AomClockFlag
+        // budget, 13278379, are untouched). The anti-tamper's call from 0x14381bb4f registers its callback and the run goes on
+        // ~1.9M steps. New stop: Syscall 0x4 (NtCreateFile) at 0x4002106f0, "DOS device interception00 not modelled"
+        // (\??\interception00, the Interception keyboard/mouse-filter driver device, probed like the VM/sandbox devices), on the
+        // main thread inside the EnumDisplayMonitors callback inside _initterm: 735,110,464 steps in all (722,591,374 on the main
+        // thread), 603 #UD (all C000001D, all NtContinue), 99,363 imports dispatched, 12,050 heap blocks, 7 threads + main,
+        // NtCreateFile opens = 17 (the 17th is this one). WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull && r.error.find("NtCreateFile") != std::string::npos &&
+               r.error.find("interception00") != std::string::npos);
         assert(r.error.find("EnumDisplayMonitors") != std::string::npos && called("SetHandleInformation"));
+        assert(called("LdrRegisterDllNotification") && !called("LdrUnregisterDllNotification"));
         assert(called("BaseGetNamedObjectDirectory") && called("NtCreateMutant"));
         assert(called("mbstowcs_s"));
         assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));
@@ -4539,7 +4573,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 725000000ull && r.steps < 735000000ull); // every thread
+        assert(r.steps > 730000000ull && r.steps < 740000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4554,7 +4588,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 712000000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 715000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);

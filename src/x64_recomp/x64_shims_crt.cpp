@@ -126,6 +126,11 @@ struct State {
         int refs = 1;
     };
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> handles;
+    // ntdll!LdrRegisterDllNotification registrations: cookie -> (callback, context). Stored only: no LoadLibrary / FreeLibrary
+    // path fires LDR_DLL_NOTIFICATION_FUNCTION yet (the guest is never told about later loads).
+    struct DllNotification { uint64_t fn = 0, context = 0; };
+    std::unordered_map<uint64_t, DllNotification> dll_notifications;
+    uint64_t next_dll_notification_cookie = 0x00007FF600A10000ull; // opaque, never 0; a list-entry-like pointer on Windows
     uint64_t named_object_dir = 0;        // kernelbase's cached handle to the session's BaseNamedObjects (BaseGetNamedObjectDirectory)
     std::vector<uint32_t> hidden_threads; // NtSetInformationThread(ThreadHideFromDebugger)
     // Per-process settings kept by NtSetInformationProcess and read back by NtQueryInformationProcess.
@@ -5108,6 +5113,29 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             st->named_object_dir = st->NewHandle(o);
         }
         if (!e.WriteU64(out, st->named_object_dir)) { Ret(cpu, kStatusAccessViolation); return true; }
+        Ret(cpu, kStatusSuccess);
+        return true;
+    });
+
+    // ---- ntdll: LdrRegisterDllNotification / LdrUnregisterDllNotification ----
+    // NTSTATUS LdrRegisterDllNotification(ULONG Flags, PLDR_DLL_NOTIFICATION_FUNCTION, PVOID Context, PVOID* Cookie) and
+    // NTSTATUS LdrUnregisterDllNotification(PVOID Cookie). AoMRT_s.exe's anti-tamper resolves both by name hash from the
+    // EnumDisplayMonitors callback (FNV-1a 0x1056a6a113ccfe83 from wrapper 0x1438c7810, 0x7aea46fc921ab7be from 0x1438c79df).
+    // Published lazily in ntdll.dll at the first EnumDisplayMonitors (x64_shims_monitor_handle.cpp), not at registration, so
+    // the AomClockFlag budget (13278379) is untouched. Registrations are only stored; nothing fires the callback on later loads.
+    reg("LdrRegisterDllNotification", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t flags = e.Arg(0) & 0xFFFFFFFFull, fn = e.Arg(1), context = e.Arg(2), cookie_out = e.Arg(3);
+        if (flags != 0 || !fn || !cookie_out) { Ret(cpu, kStatusInvalidParameter); return true; }
+        const uint64_t cookie = st->next_dll_notification_cookie;
+        if (!e.WriteU64(cookie_out, cookie)) { Ret(cpu, kStatusAccessViolation); return true; }
+        st->next_dll_notification_cookie += 0x40;
+        st->dll_notifications[cookie] = {fn, context};
+        Ret(cpu, kStatusSuccess);
+        return true;
+    });
+    reg("LdrUnregisterDllNotification", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t cookie = e.Arg(0);
+        if (!cookie || st->dll_notifications.erase(cookie) == 0) { Ret(cpu, kStatusInvalidParameter); return true; }
         Ret(cpu, kStatusSuccess);
         return true;
     });
