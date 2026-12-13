@@ -41,6 +41,7 @@ bool DosPathToNtPath(const std::string& cwd, const std::string& dos, std::string
 struct GuestFileLookup {
     enum Status {
         Found,          // host exists (stat filled in)
+        VolumeDevice,   // a drive volume device (\??\C: or \Device\HarddiskVolume3); dos is "C:"
         NameNotFound,   // the parent folder exists, the name does not
         PathNotFound,   // a folder on the way (or the drive) does not exist
         NameInvalid,    // "." / ".." / '/' in an NT name, a malformed name

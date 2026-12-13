@@ -2953,6 +2953,9 @@ const std::vector<std::string>& X64HybridExecutor::NtSyscallNames() {
         // 0x43+: registry keys beyond the first block's NtOpenKey / NtQueryKey / NtQueryValueKey /
         // NtEnumerateKey (x64_nt_registry.cpp).
         "NtOpenKeyEx", "NtCreateKey", "NtEnumerateValueKey",
+        // 0x46+: volume / filesystem queries around NtCreateFile on a volume device (\??\C:).
+        "NtQueryVolumeInformationFile", "NtFsControlFile", "NtQueryAttributesFile",
+        "NtQueryFullAttributesFile", "NtQueryDirectoryFile",
     };
     return names;
 }

@@ -25,6 +25,7 @@
 #include <unordered_set>
 
 #include <fcntl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -97,7 +98,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Process } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, Process } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -807,7 +808,8 @@ uint32_t MapFileAccess(uint32_t access) {
 
 uint32_t LookupStatus(const GuestFileLookup& f) {
     switch (f.status) {
-        case GuestFileLookup::Found: return kStatusSuccess;
+        case GuestFileLookup::Found:
+        case GuestFileLookup::VolumeDevice: return kStatusSuccess;
         case GuestFileLookup::NameNotFound: return kStatusObjectNameNotFound;
         case GuestFileLookup::PathNotFound: return kStatusObjectPathNotFound;
         case GuestFileLookup::NameInvalid: return kStatusObjectNameInvalid;
@@ -919,6 +921,20 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
             std::fprintf(stderr, "[x64 files] NtCreateFile \"%s\" -> \"%s\" status %d\n", nt.c_str(), f.host.c_str(),
                          static_cast<int>(f.status));
         if (f.status == GuestFileLookup::NotModelled) { e.StopSyscall(f.why + " not modelled (" + nt + ")"); return 0; }
+        if (f.status == GuestFileLookup::VolumeDevice) {
+            if (disposition == 2) return kStatusObjectNameCollision;
+            const uint32_t granted = MapFileAccess(access);
+            if ((granted & kFileWriteRights) || disposition == 0 || disposition == 4 || disposition == 5) return kStatusAccessDenied;
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Volume;
+            o->file_info = f;
+            o->file_access = granted;
+            o->file_synchronous = synchronous;
+            const uint64_t h = st->NewHandle(o);
+            if (!e.WriteU64(handle_p, h)) { st->handles.erase(h); return kStatusAccessViolation; }
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 1); // FILE_OPENED
+            return kStatusSuccess;
+        }
         if (f.status != GuestFileLookup::Found) {
             if (f.status == GuestFileLookup::NameNotFound && disposition != 1 && disposition != 4) {
                 // FILE_SUPERSEDE / FILE_CREATE / FILE_OPEN_IF / FILE_OVERWRITE_IF would create it.
@@ -1069,6 +1085,269 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
         if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
         return kStatusSuccess;
+    });
+
+    // Helper: real root volume stats from macOS statfs("/") for volume queries and FSCTLs.
+    auto host_volume_stats = []() {
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) {
+            sfs.f_bsize = 4096;
+            sfs.f_blocks = 128ull * 1024 * 1024;
+            sfs.f_bfree = 64ull * 1024 * 1024;
+            sfs.f_bavail = sfs.f_bfree;
+        }
+        return sfs;
+    };
+
+    // NtQueryVolumeInformationFile(FileHandle, IoStatusBlock, FsInformation, Length, FsInformationClass)
+    ex.RegisterSyscall("NtQueryVolumeInformationFile", [st, host_volume_stats](E& e) -> uint32_t {
+        const auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() ||
+            (it->second->kind != State::KObject::File && it->second->kind != State::KObject::Volume))
+            return kStatusInvalidHandle;
+        const uint64_t iosb = e.SyscallArg(1), out = e.SyscallArg(2);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3)), cls = static_cast<uint32_t>(e.SyscallArg(4));
+        const struct statfs sfs = host_volume_stats();
+        const uint32_t bsize = sfs.f_bsize ? static_cast<uint32_t>(sfs.f_bsize) : 4096u;
+        const uint32_t serial32 = static_cast<uint32_t>(sfs.f_fsid.val[0]) ^ static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        std::vector<uint8_t> data;
+        auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+        auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+        switch (cls) {
+            case 1: { // FileFsVolumeInformation
+                const std::u16string label = u"Local Disk";
+                data.assign(18 + label.size() * 2, 0);
+                put64(0, 132223968000000000ull); // VolumeCreationTime (2020-01-01)
+                put32(8, serial32);
+                put32(12, static_cast<uint32_t>(label.size() * 2));
+                data[16] = 0; // SupportsObjects
+                std::memcpy(&data[18], label.data(), label.size() * 2);
+                break;
+            }
+            case 3: { // FileFsSizeInformation
+                data.assign(24, 0);
+                put64(0, sfs.f_blocks);
+                put64(8, sfs.f_bavail);
+                put32(16, bsize / 512u ? bsize / 512u : 8u); // SectorsPerAllocationUnit
+                put32(20, 512u);                             // BytesPerSector
+                break;
+            }
+            case 4: { // FileFsDeviceInformation
+                data.assign(8, 0);
+                put32(0, 7u); // FILE_DEVICE_DISK
+                put32(4, 0u); // Characteristics
+                break;
+            }
+            case 5: { // FileFsAttributeInformation
+                const std::u16string fs = u"NTFS";
+                data.assign(12 + fs.size() * 2, 0);
+                put32(0, 0x0000001Fu); // case-preserved, unicode, persistent ACLs
+                put32(4, 255u);        // MaximumComponentNameLength
+                put32(8, static_cast<uint32_t>(fs.size() * 2));
+                std::memcpy(&data[12], fs.data(), fs.size() * 2);
+                break;
+            }
+            case 7: { // FileFsFullSizeInformation
+                data.assign(32, 0);
+                put64(0, sfs.f_blocks);
+                put64(8, sfs.f_bavail);
+                put64(16, sfs.f_bfree);
+                put32(24, bsize / 512u ? bsize / 512u : 8u);
+                put32(28, 512u);
+                break;
+            }
+            default:
+                e.StopSyscall("FsInformationClass " + std::to_string(cls) + " not modelled");
+                return 0;
+        }
+        if (len < data.size()) return kStatusInfoLengthMismatch;
+        if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+        if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+        return kStatusSuccess;
+    });
+
+    // NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+    //                 FsControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
+    ex.RegisterSyscall("NtFsControlFile", [st, host_volume_stats](E& e) -> uint32_t {
+        const auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() ||
+            (it->second->kind != State::KObject::File && it->second->kind != State::KObject::Volume))
+            return kStatusInvalidHandle;
+        const uint64_t iosb = e.SyscallArg(4);
+        const uint32_t code = static_cast<uint32_t>(e.SyscallArg(5));
+        const uint32_t in_len = static_cast<uint32_t>(e.SyscallArg(7));
+        const uint64_t out = e.SyscallArg(8);
+        const uint32_t out_len = static_cast<uint32_t>(e.SyscallArg(9));
+        if (code == 0x00090064u) { // FSCTL_GET_NTFS_VOLUME_DATA
+            constexpr size_t kNtfsVolumeDataSize = 96;
+            if (out_len < kNtfsVolumeDataSize) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+            const struct statfs sfs = host_volume_stats();
+            const uint32_t bsize = sfs.f_bsize ? static_cast<uint32_t>(sfs.f_bsize) : 4096u;
+            const uint64_t serial64 =
+                (static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[1])) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[0]));
+            std::vector<uint8_t> data(kNtfsVolumeDataSize, 0);
+            auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+            auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+            put64(0, serial64 ? serial64 : 0x1A2B3C4D5E6F7081ull); // VolumeSerialNumber
+            put64(8, static_cast<uint64_t>(sfs.f_blocks) * (bsize / 512u ? bsize / 512u : 8u)); // NumberSectors
+            put64(16, sfs.f_blocks);                               // TotalClusters
+            put64(24, sfs.f_bfree);                                // FreeClusters
+            put64(32, 0);                                          // TotalReserved
+            put32(40, 512u);                                       // BytesPerSector
+            put32(44, bsize);                                      // BytesPerCluster
+            put32(48, 1024u);                                      // BytesPerFileRecordSegment
+            put32(52, 0u);                                         // ClustersPerFileRecordSegment
+            put64(56, 16ull * 1024 * 1024);                        // MftValidDataLength
+            put64(64, 0xC0000ull);                                 // MftStartLcn
+            put64(72, 2ull);                                       // Mft2StartLcn
+            put64(80, 0xC0000ull);                                 // MftZoneStart
+            put64(88, 0xCC800ull);                                 // MftZoneEnd
+            if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+            return kStatusSuccess;
+        }
+        if (code == 0x000900F4u) { // FSCTL_QUERY_USN_JOURNAL (USN_JOURNAL_DATA_V0 = 56, V1 = 64, V2 = 80)
+            if (out_len < 56) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+            const size_t n = out_len >= 80 ? 80 : (out_len >= 64 ? 64 : 56);
+            const struct statfs sfs = host_volume_stats();
+            const uint64_t fsid =
+                (static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[1])) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[0]));
+            // Stable 64-bit UsnJournalID derived from the host volume's f_fsid.
+            const uint64_t journal_id = (fsid ^ 0x01D6000000000000ull) ? (fsid ^ 0x01D6000000000000ull)
+                                                                       : 0x01D6A1B2C3D4E5F6ull;
+            std::vector<uint8_t> data(n, 0);
+            auto put16 = [&](size_t at, uint16_t v) { std::memcpy(&data[at], &v, 2); };
+            auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+            put64(0, journal_id);               // UsnJournalID
+            put64(8, 0);                        // FirstUsn
+            put64(16, 0x100000ull);             // NextUsn
+            put64(24, 0);                       // LowestValidUsn
+            put64(32, 0x7FFFFFFFFFFFFFFFull);   // MaxUsn
+            put64(40, 0x2000000ull);            // MaximumSize (32 MiB)
+            put64(48, 0x400000ull);             // AllocationDelta (4 MiB)
+            if (n >= 64) {
+                put16(56, 2);                   // MinSupportedMajorVersion
+                put16(58, 3);                   // MaxSupportedMajorVersion
+            }
+            if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+            return kStatusSuccess;
+        }
+        e.StopSyscall("NtFsControlFile FsControlCode " + Hex(code) + " (in=" + std::to_string(in_len) +
+                      ", out=" + std::to_string(out_len) + ") not modelled");
+        return 0;
+    });
+
+    // NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+    //                       IoControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
+    ex.RegisterSyscall("NtDeviceIoControlFile", [st, host_volume_stats](E& e) -> uint32_t {
+        const auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() ||
+            (it->second->kind != State::KObject::File && it->second->kind != State::KObject::Volume))
+            return kStatusInvalidHandle;
+        const uint64_t iosb = e.SyscallArg(4);
+        const uint32_t code = static_cast<uint32_t>(e.SyscallArg(5));
+        const uint64_t in = e.SyscallArg(6);
+        const uint32_t in_len = static_cast<uint32_t>(e.SyscallArg(7));
+        const uint64_t out = e.SyscallArg(8);
+        const uint32_t out_len = static_cast<uint32_t>(e.SyscallArg(9));
+
+        if (code == 0x002D1400u) { // IOCTL_STORAGE_QUERY_PROPERTY
+            if (in_len < 8 || !in) return kStatusInvalidParameter;
+            uint32_t prop_id = 0, query_type = 0;
+            if (!e.ReadU32(in, prop_id) || !e.ReadU32(in + 4, query_type)) return kStatusAccessViolation;
+            if (query_type == 1) { // PropertyExistsQuery
+                if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 0);
+                return kStatusSuccess;
+            }
+            if (prop_id == 0) { // StorageDeviceProperty -> STORAGE_DEVICE_DESCRIPTOR
+                if (out_len < 8 || !out) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+                const struct statfs sfs = host_volume_stats();
+                const uint64_t fsid =
+                    (static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[1])) << 32) |
+                    static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[0]));
+                char serial_buf[32];
+                std::snprintf(serial_buf, sizeof(serial_buf), "APPL%016llX", static_cast<unsigned long long>(fsid));
+                const std::string vendor = "Apple";
+                const std::string product = "APPLE SSD";
+                const std::string rev = "1.0";
+                const std::string serial = serial_buf;
+                constexpr uint32_t kHdr = 40;
+                const uint32_t off_v = kHdr;
+                const uint32_t off_p = off_v + static_cast<uint32_t>(vendor.size()) + 1;
+                const uint32_t off_r = off_p + static_cast<uint32_t>(product.size()) + 1;
+                const uint32_t off_s = off_r + static_cast<uint32_t>(rev.size()) + 1;
+                const uint32_t total = off_s + static_cast<uint32_t>(serial.size()) + 1;
+                std::vector<uint8_t> data(total, 0);
+                auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+                put32(0, kHdr);   // Version
+                put32(4, total);  // Size (full size needed, per Windows STORAGE_DESCRIPTOR_HEADER)
+                data[8] = 0;      // DeviceType (Direct Access Device)
+                data[9] = 0;      // DeviceTypeModifier
+                data[10] = 0;     // RemovableMedia
+                data[11] = 1;     // CommandQueueing
+                put32(12, off_v); // VendorIdOffset
+                put32(16, off_p); // ProductIdOffset
+                put32(20, off_r); // ProductRevisionOffset
+                put32(24, off_s); // SerialNumberOffset
+                put32(28, 17u);   // BusTypeNvme
+                put32(32, 0u);    // RawPropertiesLength
+                std::memcpy(&data[off_v], vendor.c_str(), vendor.size() + 1);
+                std::memcpy(&data[off_p], product.c_str(), product.size() + 1);
+                std::memcpy(&data[off_r], rev.c_str(), rev.size() + 1);
+                std::memcpy(&data[off_s], serial.c_str(), serial.size() + 1);
+                const size_t copy_n = std::min<size_t>(out_len, data.size());
+                if (!e.WriteMem(out, data.data(), copy_n)) return kStatusAccessViolation;
+                if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, copy_n);
+                return kStatusSuccess;
+            }
+            if (prop_id == 1) { // StorageAdapterProperty -> STORAGE_ADAPTER_DESCRIPTOR (32 bytes)
+                if (out_len < 8 || !out) return 0xC0000023u;
+                std::vector<uint8_t> data(32, 0);
+                auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+                put32(0, 32u);
+                put32(4, 32u);
+                put32(8, 1024u * 1024u); // MaximumTransferLength
+                put32(12, 256u);         // MaximumPhysicalPages
+                put32(16, 0u);           // AlignmentMask
+                data[20] = 0;            // AdapterUsesPio
+                data[21] = 0;            // AdapterScansDown
+                data[22] = 1;            // CommandQueueing
+                data[23] = 1;            // AcceleratedTransfer
+                data[24] = 17;           // BusTypeNvme
+                const size_t copy_n = std::min<size_t>(out_len, data.size());
+                if (!e.WriteMem(out, data.data(), copy_n)) return kStatusAccessViolation;
+                if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, copy_n);
+                return kStatusSuccess;
+            }
+        }
+        if (code == 0x002D1080u) { // IOCTL_STORAGE_GET_DEVICE_NUMBER (12 bytes)
+            if (out_len < 12 || !out) return 0xC0000023u;
+            uint32_t d[3] = {7u /* FILE_DEVICE_DISK */, 0u /* Disk 0 */, 3u /* Partition 3 */};
+            if (!e.WriteMem(out, d, sizeof(d))) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, sizeof(d));
+            return kStatusSuccess;
+        }
+        if (code == 0x00560000u) { // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS (32 bytes)
+            if (out_len < 32 || !out) return 0xC0000023u;
+            const struct statfs sfs = host_volume_stats();
+            const uint64_t bsize = sfs.f_bsize ? static_cast<uint64_t>(sfs.f_bsize) : 4096ull;
+            std::vector<uint8_t> data(32, 0);
+            auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+            auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+            put32(0, 1u);                        // NumberOfDiskExtents
+            put32(8, 0u);                        // Extents[0].DiskNumber
+            put64(16, 1024ull * 1024ull);        // Extents[0].StartingOffset
+            put64(24, sfs.f_blocks * bsize);     // Extents[0].ExtentLength
+            if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+            return kStatusSuccess;
+        }
+        e.StopSyscall("NtDeviceIoControlFile IoControlCode " + Hex(code) + " (in=" + std::to_string(in_len) +
+                      ", out=" + std::to_string(out_len) + ") not modelled");
+        return 0;
     });
 
     // NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass)
@@ -1287,6 +1566,7 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::Thread: return "thread";
         case State::KObject::Section: return "section";
         case State::KObject::File: return "file";
+        case State::KObject::Volume: return "volume";
         case State::KObject::Process: return "process";
     }
     return "object";
@@ -3799,6 +4079,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
                 if (f.trailing_separator && !f.IsDirectory()) break; // "file\" names no file
                 Ret(cpu, f.Attributes());
                 return true;
+            case GuestFileLookup::VolumeDevice:
             case GuestFileLookup::NameNotFound: SetLastError(e, kErrorFileNotFound); Ret(cpu, 0xFFFFFFFFull); return true;
             case GuestFileLookup::PathNotFound: SetLastError(e, 3); Ret(cpu, 0xFFFFFFFFull); return true; // ERROR_PATH_NOT_FOUND
             case GuestFileLookup::NameInvalid:
