@@ -82,6 +82,23 @@ int main() {
     // ---- monitors: same list, handles and names as IDXGIOutput ------------------------------------
     const auto outs = macky::dxgi::EnumerateOutputs();
     assert(!outs.empty());
+    // True if the synthetic `dll` lists `name` in its PE export directory (what a name-hash walk over the loader reads).
+    auto exports = [&](const char* dll, const char* name) {
+        const uint64_t base = ex.LoaderModuleBase(dll);
+        assert(base != 0);
+        uint32_t e_lfanew = 0, dir_rva = 0, count = 0, names_rva = 0;
+        assert(ex.ReadU32(base + 0x3C, e_lfanew) && ex.ReadU32(base + e_lfanew + 0x88, dir_rva));
+        assert(ex.ReadU32(base + dir_rva + 0x18, count) && ex.ReadU32(base + dir_rva + 0x20, names_rva));
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t name_rva = 0;
+            assert(ex.ReadU32(base + names_rva + 4ull * i, name_rva));
+            if (ex.ReadCString(base + name_rva, 64) == name) return true;
+        }
+        return false;
+    };
+    // SetConsoleCtrlHandler is published at the first EnumDisplayMonitors (the anti-tamper resolves it by name hash from
+    // inside the monitor callback), not at registration.
+    assert(!exports("kernel32.dll", "SetConsoleCtrlHandler") && !exports("kernelbase.dll", "SetConsoleCtrlHandler"));
     const uint64_t cb_log = kData + 0x1000; // [0] = count, then the HMONITORs in callback order
     const uint64_t rc_va = kData + 0x2000, mi = kData + 0x2100;
     {
@@ -100,6 +117,9 @@ int main() {
         ex.WriteU64(cb_log, 0);
         assert(g.U32("EnumDisplayMonitors", {0, 0, kCode + 0x100, cb_log}) == 1);
         assert(g.R64(cb_log) == outs.size());
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader tables
+        assert(exports("kernel32.dll", "SetConsoleCtrlHandler") && exports("kernelbase.dll", "SetConsoleCtrlHandler"));
+        assert(!exports("kernel32.dll", "NoSuchExport"));
         for (size_t i = 0; i < outs.size(); ++i) assert(g.R64(cb_log + 8 + 8 * i) == outs[i].monitor);
         assert(outs[0].monitor == 0x00010001ull);
         // The api-set name resolves to the same shim.

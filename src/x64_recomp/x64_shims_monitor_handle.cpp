@@ -216,7 +216,18 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
     // BOOL EnumDisplayMonitors(HDC, LPCRECT clip, MONITORENUMPROC, LPARAM): with no DC model every HDC
     // is the screen, so the rectangle handed to the callback is the monitor's own (intersected with
     // `clip` when given; a monitor outside it is skipped). Stops at the first callback that returns 0.
-    auto enum_monitors = [list](X64CpuState& cpu, X64HybridExecutor& e) {
+    //
+    // AoMRT_s.exe's anti-tamper runs code from inside that callback which resolves kernel32!SetConsoleCtrlHandler by name
+    // hash over the loader's export tables (a miss is cached as 0 and tail-jumped to: rip 0). Publishing the export at
+    // registration would change the tables the game walks during startup (the step budget of the earlier clock check
+    // moves), so it happens here, once, at the first EnumDisplayMonitors, the first moment the game can need it.
+    auto published = std::make_shared<bool>(false);
+    auto enum_monitors = [list, published](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!*published) {
+            *published = true;
+            e.AddLoaderExport("kernel32.dll", "SetConsoleCtrlHandler");
+            e.AddLoaderExport("kernelbase.dll", "SetConsoleCtrlHandler");
+        }
         const uint64_t hdc = e.Arg(0), clip_va = e.Arg(1), fn = e.Arg(2), data = e.Arg(3);
         int32_t clip[4];
         const bool has_clip = clip_va != 0;

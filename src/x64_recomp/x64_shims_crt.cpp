@@ -65,6 +65,8 @@ std::string Lower(std::string s) {
 
 struct State {
     X64CrtShimConfig cfg;
+    std::vector<uint64_t> ctrl_handlers; // SetConsoleCtrlHandler routines, in the order they were added
+    bool ctrl_ignore = false;            // SetConsoleCtrlHandler(NULL, TRUE)
     std::string command_line;
     std::string current_dir; // Windows path, no trailing backslash (except "C:\")
     // Guest copies (allocated lazily on the guest heap).
@@ -4802,6 +4804,27 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
     reg("GetComputerNameExA", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
         return get_comp_name(cpu, e, static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2), false, true);
+    });
+
+    // ---- kernel32: SetConsoleCtrlHandler ----
+    // BOOL SetConsoleCtrlHandler(PHANDLER_ROUTINE, BOOL Add): there is no console, so no control event is ever sent, but the
+    // handler list is kept so a remove only succeeds for a handler that was added (ERROR_INVALID_PARAMETER otherwise, as on
+    // Windows). A NULL routine toggles "ignore Ctrl+C" and always succeeds. AoMRT_s.exe's anti-tamper resolves it by name
+    // hash (0x0dd72603a5ff68b7) from the EnumDisplayMonitors callback and calls it with (0x14372131c, TRUE).
+    reg("SetConsoleCtrlHandler", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t fn = e.Arg(0);
+        const bool add = (e.Arg(1) & 0xFFFFFFFFull) != 0;
+        if (!fn) { st->ctrl_ignore = add; SetLastError(e, 0); Ret(cpu, 1); return true; }
+        auto it = std::find(st->ctrl_handlers.begin(), st->ctrl_handlers.end(), fn);
+        if (add) {
+            if (it == st->ctrl_handlers.end()) st->ctrl_handlers.push_back(fn);
+        } else {
+            if (it == st->ctrl_handlers.end()) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+            st->ctrl_handlers.erase(it);
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
     });
 
     // ---- kernel32 / advapi32: GetProductInfo & GetCurrentHwProfile ----

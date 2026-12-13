@@ -4258,7 +4258,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 5 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 8 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4270,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 326);
-        assert(exc.nt_continue == 326 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 356);
+        assert(exc.nt_continue == 356 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4341,17 +4341,25 @@ void TestAomRetoldPrologue() {
         // at 0x14375809c) and stops on an access violation at rip 0 inside the guest call the shim makes to the monitor
         // callback: 468,634,252 steps (468,170,372 on the main thread), 326 #UD (all C000001D, all NtContinue), the AV
         // reaching Wow64PrepareForException (0x1438aff29), whose SEH filter (0x14370ebe4, the C++ exception filter) answers
-        // CONTINUE_SEARCH. Next wall: who jumps to 0 from the monitor callback (a null function pointer, or a pointer the
-        // anti-tamper expected another import / the instrumentation callback to fill).
-        assert(r.reason == X64StopReason::UnhandledException && r.rip == 0 && r.error.find("0xc0000005") != std::string::npos &&
+        // CONTINUE_SEARCH. That AV was a `jmp r8` to 0 in the anti-tamper's hash-resolved wrapper 0x1438c84b0 (called from
+        // 0x1437598b5, inside the monitor callback 0x14377b1a4): it walks the loader's export tables for the name hash
+        // 0x0dd72603a5ff68b7 (= SetConsoleCtrlHandler), caches the miss as 0 at 0x1453fe878 and tail-jumps to it. The synthetic
+        // kernel32 / kernelbase now export SetConsoleCtrlHandler (shim in x64_shims_crt.cpp, handler list, no console), so the
+        // callback registers its handler (0x14372131c, TRUE) and the run goes on ~6.3M steps. The export is published at the
+        // first EnumDisplayMonitors (x64_shims_monitor_handle.cpp), not at registration, so the AomClockFlag budget (13278379)
+        // is unchanged.
+        // Stop: kernelbase!GetFileVersionInfoSizeW (version.dll family, no x64 shim yet), still inside the same EnumDisplayMonitors
+        // callback, from 0x1438c5688 (returning to 0x1437de3a9): 474,897,907 steps (474,348,656 on the main thread), 356 #UD
+        // (all C000001D, all NtContinue), 92,726 imports dispatched, 11,850 heap blocks.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("GetFileVersionInfoSizeW") != std::string::npos &&
                r.error.find("EnumDisplayMonitors") != std::string::npos);
-        assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors"));
+        assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 468200000ull && r.steps < 469100000ull); // every thread
+        assert(r.steps > 474500000ull && r.steps < 475400000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4374,6 +4382,37 @@ void TestAomRetoldPrologue() {
     }
 }
 
+
+// kernel32!SetConsoleCtrlHandler: no console, but a handler list with Windows' return codes. (Its export from the synthetic
+// kernel32 / kernelbase, published by the first EnumDisplayMonitors, is checked in test_x64_monitor_handle.)
+void TestConsoleCtrlHandler() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args) & 0xFFFFFFFFull;
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+    const uint64_t h1 = 0x14372131c, h2 = 0x143721400;
+
+    assert(call("SetConsoleCtrlHandler", {h1, 1}) == 1 && last_error() == 0);   // add
+    assert(call("SetConsoleCtrlHandler", {h1, 1}) == 1);                        // adding twice is accepted
+    assert(call("SetConsoleCtrlHandler", {h2, 0}) == 0 && last_error() == 87);  // remove: never added
+    assert(call("SetConsoleCtrlHandler", {h1, 0}) == 1 && last_error() == 0);   // remove: added
+    assert(call("SetConsoleCtrlHandler", {h1, 0}) == 0 && last_error() == 87);  // ... and only once
+    assert(call("SetConsoleCtrlHandler", {0, 1}) == 1 && last_error() == 0);    // NULL, TRUE: ignore Ctrl+C
+    assert(call("SetConsoleCtrlHandler", {0, 0}) == 1);                         // NULL, FALSE: restore
+
+    std::cout << "[x64_hybrid] SetConsoleCtrlHandler: add / remove / NULL OK" << std::endl;
+}
 
 // GetLogicalProcessorInformation[Ex] and the processor-count APIs, called from the guest, against a synthetic
 // hybrid CPU (2 P cores sharing an L2 + 2 E cores sharing another, no SMT) and against the real host.
@@ -5842,6 +5881,7 @@ int main(int argc, char** argv) {
     rnd::TestVirtualAllocAfterFixedReservation();
     exc::TestExceptions();
     TestCpuTopology();
+    TestConsoleCtrlHandler();
     TestIpHelper();
     loc::TestLocale();
     loc::TestGuestLcid();

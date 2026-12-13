@@ -3562,6 +3562,7 @@ uint64_t X64HybridExecutor::CallGuest(uint64_t fn_addr, std::initializer_list<ui
         return uint64_t{0};
     };
     if (T().call_depth >= kMaxGuestCallDepth) return fail(X64StopReason::ShimFailed, "CallGuest: nesting too deep");
+    FlushLoader(); // exports published by a shim (AddLoaderExport) before this call are visible to the callee's name-hash walks
     const uint64_t saved_rsp = T().cpu.gpr[R::RSP];
     const uint64_t saved_rip = T().cpu.rip;
     const uint64_t sentinel = kGuestCallSentinelBase + kTrampolineStride * static_cast<uint64_t>(T().call_depth);
