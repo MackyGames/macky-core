@@ -72,4 +72,18 @@ Compile time. What makes clang expensive is not the size of the code but its sha
   | Time (interpreter alone: 25.8 s) | 20.1 s | 2.75 s | 2.75 s |
 
   What remains interpreted: a 4-instruction comparator and a 65,536-iteration loop in functions that are not decrypted in time, plus the rest of the segment at each executor event (it rises a little with more spaced-out entries).
+- Measurement with relocation/lea roots and a decrypted snapshot (2026-12-12, AoMRT build 26901076, M4 Pro 12 cores, same host for every column: 2 network cards, 372,274,816 steps to `_wcsupr_s`; see `docs/sintomas.md` for why the card count changes the steps). Roots also come from `DIR64` relocation targets and `lea [rip+x]` targets outside `.pdata` that decode cleanly; `--image-snapshot` lifts the bytes the anti-tamper decrypted in place (14,896 ranges, 42.9 MB of `.text` at the stop), while the module keeps the file's identity. A function on a writable page whose bytes do not match is interpreted for that entry but not disabled, and protection changes / `NtFlushInstructionCache` re-check functions on their next entry; after every hook, a native frame whose code changed is abandoned (`stale_exits`). The module links with `-Wl,-no_compact_unwind` (ld asserts on the 1.6 GB module otherwise).
+
+  | | `main` (`.pdata` + calls) | + reloc/lea roots | + snapshot |
+  |---|---|---|---|
+  | Roots | 220,857 | 254,153 | 261,347 |
+  | Translated (of `.pdata`) | 204,474 (92.5 %) | 237,769 (92.5 %) | 261,184 (99.9 %) |
+  | Not decodable / too big | 16,380 / 3 | 16,381 / 3 | 150 / 13 |
+  | Static native instructions | 89.6 % | 89.6 % | 93.9 % (13.8 M instructions) |
+  | Units, compile wall, module | 819, 8 min 30 s, 413 MB | 953, 6 min 56 s, 433 MB | 1,046, 29 min, 1.62 GB (627 MB local symbols) |
+  | Boot: native / interpreted steps | 366.66 M / 5.53 M (1.48 %) | 367.78 M / 4.41 M (1.18 %) | 368.86 M / 3.33 M (0.89 %) |
+  | Disabled by the hash check | 37 | 34 | 0 |
+  | Boot wall, warm (interpreter alone 22.4 s) | 1.51 s | 1.13 s | 1.81 s (first run 15.3 s: loading 1.6 GB) |
+
+  Steps per thread are identical to the interpreter in every column. The comparator at `0x1437a38f4` (73,295 calls) and the `_initterm` initializer at `0x1400f93c0` go native. The snapshot module is slower than the smaller ones despite interpreting fewer steps; the cause (module size, or re-hashing writable-page functions) is not measured yet.
 - Next: native VEX/AVX (`vmovups`, `vmovdqu`, `vpxor`, `vzeroupper`, `vmulps`) and `xadd`; cases of the `switch` tables as resume points.

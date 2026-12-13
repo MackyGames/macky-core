@@ -850,6 +850,18 @@ if(MACKY_BUILD_TESTS)
 
     add_test(NAME pe64_loader COMMAND test_pe64_loader)
 
+    # X64Lifter roots (DIR64 relocation targets), decrypted-code snapshots and macky_recomp --explain on a PE32+.
+    add_executable(test_x64_lifter_roots
+        tests/test_x64_lifter_roots.cpp
+    )
+    target_link_libraries(test_x64_lifter_roots
+        PRIVATE
+            macky_core
+    )
+    target_compile_options(test_x64_lifter_roots PRIVATE -UNDEBUG)
+    add_dependencies(test_x64_lifter_roots macky_recomp)
+    add_test(NAME x64_lifter_roots COMMAND test_x64_lifter_roots $<TARGET_FILE:macky_recomp>)
+
     add_executable(test_x64_hybrid
         tests/test_x64_hybrid.cpp
     )

@@ -7,6 +7,9 @@
 // ("translated as it runs", like .securom) needs those bytes, so the executor saves the code as the
 // protection left it the first time the game's own code runs (X86HybridExecutor::SetDecryptedImageSnapshot),
 // and macky_recomp --image-snapshot lays it over the file before lifting.
+// x64 (PE32+): X64HybridExecutor::ChangedCodeSnapshot keeps only the executable runs whose live bytes differ
+// from the file (AoMRT's anti-tamper decrypts ~42 MB of .text in place); macky_recomp lifts them while the
+// module keeps the file's identity, and each function goes native once live memory holds its lifted bytes.
 //
 // Rules (sims2-mac/docs/fuentes-del-juego.md, decisions of 2026-12-01):
 //  - The file lives under the user's Application Support (DecryptedSnapshotPath), mode 0600, never in a
@@ -23,8 +26,12 @@
 
 namespace macky {
 
+class Pe64Image;
+
+// File format: "MKSNAP01" + u32 image base (PE32), or "MKSNAP02" + u64 image base (PE32+, written when the
+// base does not fit in 32 bits); then u32 count and per range u32 rva, u32 size, u32 FNV-1a hash, bytes.
 struct ImageSnapshot {
-    uint32_t image_base = 0;
+    uint64_t image_base = 0;
     struct Range {
         uint32_t rva = 0;
         std::vector<uint8_t> bytes;
@@ -39,6 +46,8 @@ bool WriteImageSnapshot(const std::string& path, const ImageSnapshot& snap, std:
 bool ReadImageSnapshot(const std::string& path, ImageSnapshot* snap, std::string* error = nullptr);
 // Lays the ranges over the file bytes of `pe` (same image base, every range inside a section's raw data).
 bool ApplyImageSnapshot(PeImage& pe, const ImageSnapshot& snap, std::string* error = nullptr);
+// The same for a PE32+ (x64): macky_recomp lifts the result while the module keeps the file's identity.
+bool ApplyImageSnapshot(Pe64Image& pe, const ImageSnapshot& snap, std::string* error = nullptr);
 // FNV-1a 32 over a byte range (what the executor compares before switching a deferred module on).
 uint32_t SnapshotBytesHash(const uint8_t* data, size_t size);
 

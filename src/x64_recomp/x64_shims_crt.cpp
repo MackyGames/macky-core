@@ -526,9 +526,14 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         return kStatusSuccess;
     });
     // NtFlushInstructionCache(Process, BaseAddress, Length): the interpreter decodes from guest
-    // memory on every step, so there is no stale code to flush.
+    // memory on every step; translated functions in the range (all of them for a NULL base) are checked
+    // against their lifted bytes again on their next entry (X64HybridExecutor::InvalidateNativeCode).
     ex.RegisterSyscall("NtFlushInstructionCache", [self](E& e) -> uint32_t {
-        return self(e.SyscallArg(0)) ? kStatusSuccess : kStatusInvalidHandle;
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        const uint64_t base = e.SyscallArg(1), len = e.SyscallArg(2);
+        if (base == 0) e.InvalidateNativeCode(0, ~0ull);
+        else e.InvalidateNativeCode(base, len ? base + len : base + 1);
+        return kStatusSuccess;
     });
     // NtClose(Handle)
     ex.RegisterSyscall("NtClose", [st](E& e) -> uint32_t {

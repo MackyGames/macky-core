@@ -3419,6 +3419,7 @@ int X64HybridExecutor::NativeStep(uint64_t next_rip) {
         native_stop_.exception_address = addr;
         code = macky_x64::kX64Stop;
     };
+    const uint64_t epoch = NativeCodeEpoch();
     Interp interp(*this);
     try {
         interp.Step();
@@ -3434,6 +3435,12 @@ int X64HybridExecutor::NativeStep(uint64_t next_rip) {
             th.prev_rip = at;
             BumpStep(); // the translated code does not count stepped instructions (RunLoop's accounting)
             code = (cpu.rip == next_rip && !(cpu.rflags & x64flags::TF)) ? 0 : macky_x64::kX64Exit;
+            // The stepped instruction (rep stos, a syscall...) rewrote or unprotected code a native frame is running:
+            // continue in the executor, whose entry check sees the new bytes.
+            if (code == 0 && NativeFramesStale(epoch)) {
+                NoteStaleNativeExit();
+                code = macky_x64::kX64Exit;
+            }
         }
     } catch (const Fault& f) {
         if (f.exception.code != 0 && !f.keep_cpu) {
