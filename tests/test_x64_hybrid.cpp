@@ -26,6 +26,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -3285,6 +3286,242 @@ void TestClockPolicy() {
     TestOneClockUnderWallSync();
 }
 
+// ---- timer queues (kernel32!CreateTimerQueue family): real guest callbacks on the queue's worker thread ----
+void TestTimerQueue() {
+    constexpr uint64_t kCbParam = kSlots + 0x100, kCbFired = kSlots + 0x108, kCbCount = kSlots + 0x110, kSlowStarted = kSlots + 0x118,
+                       kSlowCount = kSlots + 0x120, kEvt = kSlots + 0x10;
+    constexpr uint64_t kBad = ~0ull; // INVALID_HANDLE_VALUE
+    // 1. Guest scenarios on the real threads (one run).
+    {
+        Run run;
+        std::map<std::string, uint64_t> R;
+        RunGuest(run, [&](Asm& a, auto k32, auto) {
+            uint64_t next = kSlots + 0x200;
+            auto res = [&](const char* name) { R[name] = next; next += 8; return R[name]; };
+            // WAITORTIMERCALLBACK: records Parameter (rcx) and TimerOrWaitFired (rdx), counts, signals the auto-reset event.
+            const uint64_t cb = a.Function();
+            a.Emit({0x48, 0x89, 0x14, 0x25}); a.Imm32(static_cast<uint32_t>(kCbFired)); // mov [kCbFired], rdx
+            a.Emit({0x48, 0x8B, 0x44, 0x24, 0x40});                                      // mov rax, [rsp+0x40] (rcx)
+            a.StoreRax(kCbParam);
+            a.IncDword(kCbCount);
+            a.Call(k32("SetEvent"), {M(kEvt)});
+            a.Return(0);
+            // A slow callback: marks that it started, sleeps 50 ms, counts.
+            const uint64_t slow = a.Function();
+            a.SetDword(kSlowStarted, 1);
+            a.Call(k32("Sleep"), {I(50)});
+            a.IncDword(kSlowCount);
+            a.Return(0);
+            auto load_dword = [&](uint64_t va, uint64_t to) { a.Emit({0x8B, 0x04, 0x25}); a.Imm32(static_cast<uint32_t>(va)); a.StoreRax(to); };
+            auto last_error = [&](const char* name) { a.Call(k32("GetLastError"), {}); a.StoreRax(res(name)); };
+            const uint64_t main = a.Function();
+            a.Call(k32("CreateEventW"), {I(0), I(0), I(0), I(0)});
+            a.StoreRax(kEvt);
+            a.Call(k32("CreateEventW"), {I(0), I(1), I(0), I(0)}); // manual reset: completion events
+            a.StoreRax(res("done1"));
+            a.Call(k32("CreateEventW"), {I(0), I(1), I(0), I(0)});
+            a.StoreRax(res("done2"));
+            a.Call(k32("CreateEventW"), {I(0), I(1), I(0), I(0)});
+            a.StoreRax(res("done3"));
+            a.Call(k32("CreateTimerQueue"), {});
+            a.StoreRax(res("q1"));
+            // A. one-shot, DueTime 0: Parameter and TimerOrWaitFired = TRUE reach the guest callback; the event is signaled.
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t1")), M(R["q1"]), I(cb), I(0xABCD1234), I(0), I(0), I(0)});
+            a.StoreRax(res("ctqt1"));
+            a.Call(k32("WaitForSingleObject"), {M(kEvt), I(kInf)});
+            a.StoreRax(res("wait1"));
+            load_dword(kCbCount, res("count_a"));
+            // B. periodic 1 ms: three callbacks, then DeleteTimerQueueTimer(INVALID_HANDLE_VALUE) waits and no more come.
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t2")), M(R["q1"]), I(cb), I(0x77), I(1), I(1), I(0)});
+            a.StoreRax(res("ctqt2"));
+            size_t top = a.Loop(3);
+            a.Call(k32("WaitForSingleObject"), {M(kEvt), I(kInf)});
+            a.EndLoop(top);
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q1"]), M(R["t2"]), I(kBad)});
+            a.StoreRax(res("dtqt2"));
+            load_dword(kCbCount, res("count_b1"));
+            a.Call(k32("Sleep"), {I(20)});
+            load_dword(kCbCount, res("count_b2"));
+            // C. ChangeTimerQueueTimer arms a timer that was INFINITE.
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t3")), M(R["q1"]), I(cb), I(0x33), I(0xFFFFFFFF), I(0), I(0)});
+            a.Call(k32("Sleep"), {I(5)});
+            load_dword(kCbCount, res("count_c1"));
+            a.Call(k32("ChangeTimerQueueTimer"), {M(R["q1"]), M(R["t3"]), I(1), I(0)});
+            a.StoreRax(res("change3"));
+            a.Call(k32("WaitForSingleObject"), {M(kEvt), I(kInf)});
+            load_dword(kCbCount, res("count_c2"));
+            load_dword(kCbCount, res("count_c3"));
+            a.Call(k32("Sleep"), {I(5)});
+            load_dword(kCbCount, res("count_c4")); // a one-shot does not fire twice
+            // D. DeleteTimerQueueTimer with no callback running: NULL event, twice (second: bad timer), and an event handle.
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t4")), M(R["q1"]), I(cb), I(0), I(0xFFFFFFFF), I(0), I(0)});
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q1"]), M(R["t4"]), I(0)});
+            a.StoreRax(res("dtqt4a"));
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q1"]), M(R["t4"]), I(0)});
+            a.StoreRax(res("dtqt4b"));
+            last_error("dtqt4b_err");
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t5")), M(R["q1"]), I(cb), I(0), I(0xFFFFFFFF), I(0), I(0)});
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q1"]), M(R["t5"]), M(R["done1"])});
+            a.StoreRax(res("dtqt5"));
+            a.Call(k32("WaitForSingleObject"), {M(R["done1"]), I(0)});
+            a.StoreRax(res("done1_wait"));
+            // E1. callback running: NULL event -> FALSE + ERROR_IO_PENDING; DeleteTimerQueueEx(event) -> the event comes after it ends.
+            a.Call(k32("CreateTimerQueue"), {});
+            a.StoreRax(res("q2"));
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("e1")), M(R["q2"]), I(slow), I(0), I(0), I(0), I(0)});
+            a.Call(k32("Sleep"), {I(5)});
+            load_dword(kSlowStarted, res("slow_started"));
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q2"]), M(R["e1"]), I(0)});
+            a.StoreRax(res("dtqt_e1"));
+            last_error("dtqt_e1_err");
+            a.Call(k32("DeleteTimerQueueEx"), {M(R["q2"]), M(R["done2"])});
+            a.StoreRax(res("dtqex_e1"));
+            last_error("dtqex_e1_err");
+            a.Call(k32("DeleteTimerQueueEx"), {M(R["q2"]), I(0)}); // the handle is gone now
+            a.StoreRax(res("dtqex_e1b"));
+            last_error("dtqex_e1b_err");
+            a.Call(k32("WaitForSingleObject"), {M(R["done2"]), I(kInf)});
+            a.StoreRax(res("done2_wait"));
+            load_dword(kSlowCount, res("slow_e1"));
+            // E2. INVALID_HANDLE_VALUE waits for the running callback.
+            a.Call(k32("CreateTimerQueue"), {});
+            a.StoreRax(res("q3"));
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("e2")), M(R["q3"]), I(slow), I(0), I(0), I(0), I(0)});
+            a.Call(k32("Sleep"), {I(5)});
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q3"]), M(R["e2"]), I(kBad)});
+            a.StoreRax(res("dtqt_e2"));
+            load_dword(kSlowCount, res("slow_e2"));
+            a.Call(k32("DeleteTimerQueueEx"), {M(R["q3"]), I(kBad)});
+            a.StoreRax(res("dtqex_e2"));
+            // E3. DeleteTimerQueueTimer(event) while it runs, then DeleteTimerQueue.
+            a.Call(k32("CreateTimerQueue"), {});
+            a.StoreRax(res("q4"));
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("e3")), M(R["q4"]), I(slow), I(0), I(0), I(0), I(0)});
+            a.Call(k32("Sleep"), {I(5)});
+            a.Call(k32("DeleteTimerQueueTimer"), {M(R["q4"]), M(R["e3"]), M(R["done3"])});
+            a.StoreRax(res("dtqt_e3"));
+            last_error("dtqt_e3_err");
+            a.Call(k32("WaitForSingleObject"), {M(R["done3"]), I(kInf)});
+            a.StoreRax(res("done3_wait"));
+            load_dword(kSlowCount, res("slow_e3"));
+            a.Call(k32("DeleteTimerQueue"), {M(R["q4"])});
+            a.StoreRax(res("dtq_e3"));
+            // E4. DeleteTimerQueueEx(INVALID_HANDLE_VALUE) waits for the running callback.
+            a.Call(k32("CreateTimerQueue"), {});
+            a.StoreRax(res("q5"));
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("e4")), M(R["q5"]), I(slow), I(0), I(0), I(0), I(0)});
+            a.Call(k32("Sleep"), {I(5)});
+            a.Call(k32("DeleteTimerQueueEx"), {M(R["q5"]), I(kBad)});
+            a.StoreRax(res("dtqex_e4"));
+            load_dword(kSlowCount, res("slow_e4"));
+            // F. the default queue (NULL): a timer fires there; the default queue itself cannot be deleted.
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t6")), I(0), I(cb), I(0x66), I(0), I(0), I(0)});
+            a.StoreRax(res("ctqt6"));
+            a.Call(k32("WaitForSingleObject"), {M(kEvt), I(kInf)});
+            a.Call(k32("DeleteTimerQueueTimer"), {I(0), M(R["t6"]), I(0)});
+            a.StoreRax(res("dtqt6"));
+            a.Call(k32("DeleteTimerQueueEx"), {I(0), I(0)});
+            a.StoreRax(res("dtqex_null"));
+            last_error("dtqex_null_err");
+            // G. clean shutdown with live timers: a periodic timer on q1 and one on the default queue are left running.
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t7")), M(R["q1"]), I(cb), I(0x11), I(1), I(1), I(0)});
+            a.Call(k32("CreateTimerQueueTimer"), {I(res("t8")), I(0), I(cb), I(0x22), I(1), I(1), I(0)});
+            a.Call(k32("Sleep"), {I(3)});
+            a.Return(0);
+            return main;
+        });
+        auto u = [&](const char* n) { return run.U64(R.at(n)); };
+        auto d = [&](const char* n) { return static_cast<uint32_t>(run.U64(R.at(n))); };
+        assert(run.r.reason == X64StopReason::Returned); // the run ends with live timers and their workers: nothing hangs
+        assert(u("q1") != 0 && u("q2") != 0 && u("q1") != u("q2"));
+        // A
+        assert(d("ctqt1") == 1 && u("t1") != 0 && d("wait1") == 0 && d("count_a") == 1);
+        assert(run.U64(kCbParam) != 0); // overwritten by the later callbacks; the first one is checked through count and below
+        // B
+        assert(d("ctqt2") == 1 && u("t2") != u("t1") && d("dtqt2") == 1);
+        assert(d("count_b1") >= 3 && d("count_b2") == d("count_b1"));
+        // C
+        assert(d("count_c1") == d("count_b2") && d("change3") == 1 && d("count_c2") == d("count_c1") + 1 && d("count_c4") == d("count_c3"));
+        // D
+        assert(d("dtqt4a") == 1 && d("dtqt4b") == 0 && d("dtqt4b_err") == 87);
+        assert(d("dtqt5") == 1 && d("done1_wait") == 0);
+        // E
+        assert(d("slow_started") == 1);
+        assert(d("dtqt_e1") == 0 && d("dtqt_e1_err") == 997);
+        assert(d("dtqex_e1") == 0 && d("dtqex_e1_err") == 997 && d("dtqex_e1b") == 0 && d("dtqex_e1b_err") == 6);
+        assert(d("done2_wait") == 0 && d("slow_e1") == 1);
+        assert(d("dtqt_e2") == 1 && d("slow_e2") == 2 && d("dtqex_e2") == 1);
+        assert(d("dtqt_e3") == 0 && d("dtqt_e3_err") == 997 && d("done3_wait") == 0 && d("slow_e3") == 3 && d("dtq_e3") == 1);
+        assert(d("dtqex_e4") == 1 && d("slow_e4") == 4);
+        // F
+        assert(d("ctqt6") == 1 && d("dtqt6") == 1 && d("dtqex_null") == 0 && d("dtqex_null_err") == 6);
+        assert(run.U64(kCbFired) == 1 || (run.U64(kCbFired) & 0xFF) == 1); // TimerOrWaitFired = TRUE on every callback
+    }
+    // 2. The first callback's arguments, exactly: one run with only that timer.
+    {
+        Run run;
+        RunGuest(run, [](Asm& a, auto k32, auto) {
+            const uint64_t cb = a.Function();
+            a.Emit({0x48, 0x89, 0x14, 0x25}); a.Imm32(static_cast<uint32_t>(kCbFired));
+            a.Emit({0x48, 0x8B, 0x44, 0x24, 0x40});
+            a.StoreRax(kCbParam);
+            a.Call(k32("SetEvent"), {M(kEvt)});
+            a.Return(0);
+            const uint64_t main = a.Function();
+            a.Call(k32("CreateEventW"), {I(0), I(0), I(0), I(0)});
+            a.StoreRax(kEvt);
+            a.Call(k32("CreateTimerQueueTimer"), {I(kSlots + 0x200), I(0), I(cb), I(0xABCD1234ull), I(2), I(0), I(0)});
+            a.Call(k32("WaitForSingleObject"), {M(kEvt), I(kInf)});
+            a.StoreRax(kSlots + 0x208);
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned && run.U64(kSlots + 0x208) == 0);
+        assert(run.U64(kCbParam) == 0xABCD1234ull && (run.U64(kCbFired) & 0xFF) == 1);
+        assert(run.ex.Threads().size() == 2); // main + the queue's worker
+    }
+    // 3. Parameter and handle validation, on the host side (no thread runs).
+    {
+        X64HybridExecutor ex;
+        Code c;
+        c.Emit({0xC3});
+        Setup(ex, c);
+        macky::RegisterX64CrtAndKernelBaseShims(ex);
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+        auto k32 = [&](const char* fn, std::initializer_list<uint64_t> args) {
+            return ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        };
+        auto err = [&] { uint32_t v = 0; ex.ReadU32(ex.Teb() + 0x68, v); return v; };
+        const uint64_t out = kData + 0x40, cb = kCode + 0x100, kBogus = 0x123450;
+        ex.WriteU64(out, 0);
+        const uint64_t q = k32("CreateTimerQueue", {});
+        assert(q != 0 && q != k32("CreateTimerQueue", {}));
+        assert(k32("CreateTimerQueueTimer", {0, q, cb, 0, 0, 0, 0}) == 0 && err() == 87);     // no phNewTimer
+        assert(k32("CreateTimerQueueTimer", {out, q, 0, 0, 0, 0, 0}) == 0 && err() == 87);    // no callback
+        assert(k32("CreateTimerQueueTimer", {out, kBogus, cb, 0, 0, 0, 0}) == 0 && err() == 6); // not a queue
+        assert(k32("CreateTimerQueueTimer", {out, ~0ull, cb, 0, 0, 0, 0}) == 0 && err() == 6);
+        uint64_t zero = 0;
+        assert(ex.ReadU64(out, zero) && zero == 0);
+        assert(k32("CreateTimerQueueTimer", {out, q, cb, 5, 0xFFFFFFFF, 0, 0}) == 1);
+        uint64_t t = 0;
+        assert(ex.ReadU64(out, t) && t != 0);
+        assert(k32("ChangeTimerQueueTimer", {kBogus, t, 1, 0}) == 0 && err() == 6);
+        assert(k32("ChangeTimerQueueTimer", {q, kBogus, 1, 0}) == 0 && err() == 87);
+        assert(k32("ChangeTimerQueueTimer", {q, t, 0xFFFFFFFF, 0}) == 1);
+        assert(k32("DeleteTimerQueueTimer", {kBogus, t, 0}) == 0 && err() == 6);
+        assert(k32("DeleteTimerQueueTimer", {q, kBogus, 0}) == 0 && err() == 87);
+        assert(k32("DeleteTimerQueueTimer", {q, t, 0}) == 1);
+        assert(k32("DeleteTimerQueueTimer", {q, t, 0}) == 0 && err() == 87);
+        assert(k32("ChangeTimerQueueTimer", {q, t, 1, 0}) == 0 && err() == 87);
+        assert(k32("DeleteTimerQueueEx", {0, 0}) == 0 && err() == 6);
+        assert(k32("DeleteTimerQueueEx", {kBogus, 0}) == 0 && err() == 6);
+        assert(k32("DeleteTimerQueue", {q}) == 1);
+        assert(k32("DeleteTimerQueue", {q}) == 0 && err() == 6);                              // deleted: invalid
+        assert(k32("CreateTimerQueueTimer", {out, q, cb, 0, 0, 0, 0}) == 0 && err() == 6);
+    }
+    std::cout << "[x64_hybrid] timer queues (CreateTimerQueue family: guest callbacks, change, delete modes, errors, clean shutdown) OK" << std::endl;
+}
+
 } // namespace thr
 
 // ---- randomness family (x64_random.cpp), through the synthetic export tables + CallGuest ----
@@ -4412,8 +4649,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 731);
-        assert(exc.nt_continue == 731 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 738);
+        assert(exc.nt_continue == 738 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4615,9 +4852,18 @@ void TestAomRetoldPrologue() {
         // callback inside _initterm: 777,846,878 steps in all (765,312,903 on the main thread), 731 #UD (all C000001D, all
         // NtContinue), 104,238 imports dispatched, 12,158 heap blocks, 7 threads + main. WinMain is not reached
         // (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("kernel32.dll!CreateTimerQueue") != std::string::npos);
-        assert(r.rip == 0x7ffe00001240ull);
-        assert(called("ImageNtHeader") && !called("CreateTimerQueue")); // the new stop is not dispatched: no shim yet
+        // kernel32!CreateTimerQueue / CreateTimerQueueTimer / ChangeTimerQueueTimer / DeleteTimerQueueTimer / DeleteTimerQueueEx /
+        // DeleteTimerQueue are implemented (x64_shims_crt.cpp; TestTimerQueue). The anti-tamper (0x1438dc7ae) makes one queue and one
+        // timer on it: CreateTimerQueueTimer(&timer, queue, callback 0x1437c3304, Parameter 0, DueTime 1 ms, Period 500 ms,
+        // Flags 0x10 = WT_EXECUTELONGFUNCTION). The queue's worker (a guest thread 0x1024 started at the private import
+        // MackyTimerQueueWorker) runs the callback; the run goes on ~0.2M steps. New stop: Syscall 0x16 (NtQueryInformationThread)
+        // at 0x4002106f0, "ThreadInformationClass 0 not modelled" (ThreadBasicInformation), inside a guest call made by the worker,
+        // i.e. inside the timer callback: 778,015,035 steps in all (765,413,053 on the main thread), 738 #UD (all C000001D, all
+        // NtContinue; 7 more than before, from the callback), 104,351 imports dispatched, 12,170 heap blocks, 8 threads + main (the
+        // worker is halted). WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.error.find("NtQueryInformationThread") != std::string::npos);
+        assert(r.rip == 0x4002106f0ull);
+        assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
         assert(called("MultiByteToWideChar"));
         assert(called("NtQuerySystemInformation"));
         assert(called("SetHandleInformation"));
@@ -4646,9 +4892,10 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
+        assert(threads.size() == 9); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
         assert(threads[0]->steps > 755000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Halted);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
@@ -6729,6 +6976,7 @@ int main(int argc, char** argv) {
     // `test_x64_hybrid threads` runs only the guest-thread cases (quick, for the ThreadSanitizer build).
     if (argc > 1 && std::string(argv[1]) == "threads") {
         thr::TestGuestThreads();
+        thr::TestTimerQueue();
         return 0;
     }
     TestArithmeticAndFlags();
@@ -6747,6 +6995,7 @@ int main(int argc, char** argv) {
     TestNtFileIo();
     TestNtSync();
     thr::TestGuestThreads();
+    thr::TestTimerQueue();
     thr::TestClockPolicy();
     TestNtRegistry();
     TestTimeConversions();

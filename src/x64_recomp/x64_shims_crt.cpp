@@ -131,6 +131,32 @@ struct State {
     struct DllNotification { uint64_t fn = 0, context = 0; };
     std::unordered_map<uint64_t, DllNotification> dll_notifications;
     uint64_t next_dll_notification_cookie = 0x00007FF600A10000ull; // opaque, never 0; a list-entry-like pointer on Windows
+    // kernel32!CreateTimerQueue family. A queue is served by ONE guest worker thread (started with the first timer, the guest
+    // thread of the executor: its own TEB and stack, it runs the callbacks through CallGuest) that waits on the virtual clock for
+    // the earliest due timer. Everything is touched under the serial token only.
+    struct TimerQueue;
+    struct TimerQueueTimer {
+        uint64_t handle = 0;
+        std::shared_ptr<TimerQueue> queue;
+        uint64_t callback = 0, param = 0;
+        uint64_t due_us = 0;          // VirtualNow() units
+        uint32_t period_ms = 0;
+        bool active = false;          // armed (a one-shot is disarmed once it fired; INFINITE due time never arms)
+        int running = 0;              // callbacks of this timer executing now
+        uint64_t completion = 0;      // event handle DeleteTimerQueueTimer asked to signal when the last callback ends
+    };
+    struct TimerQueue {
+        uint64_t handle = 0;          // 0 = the process default queue (never deleted)
+        bool deleted = false;         // DeleteTimerQueue[Ex] ran: the handle is invalid, the worker leaves
+        bool dirty = false;           // a timer was added or changed: the worker recomputes its deadline
+        bool worker_started = false;
+        uint32_t worker_tid = 0;
+        int running = 0;              // callbacks executing now (every timer)
+        uint64_t completion = 0;      // DeleteTimerQueueEx event, signaled when the last callback ends
+        std::vector<std::shared_ptr<TimerQueueTimer>> timers;
+    };
+    std::unordered_map<uint64_t, std::shared_ptr<TimerQueue>> timer_queues;        // by handle (default queue under 0)
+    std::unordered_map<uint64_t, std::shared_ptr<TimerQueueTimer>> timer_handles;  // by timer handle
     uint64_t named_object_dir = 0;        // kernelbase's cached handle to the session's BaseNamedObjects (BaseGetNamedObjectDirectory)
     std::vector<uint32_t> hidden_threads; // NtSetInformationThread(ThreadHideFromDebugger)
     // Per-process settings kept by NtSetInformationProcess and read back by NtQueryInformationProcess.
@@ -4512,6 +4538,206 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, e.WriteU32(e.Arg(1), code) ? 1 : 0);
         return true;
     });
+    // ---- timer queues (kernel32 / kernelbase: CreateTimerQueue and siblings) ----
+    // A queue is served by one guest worker thread (a real guest thread of the executor, created with the queue's first timer,
+    // started at the private import MackyTimerQueueWorker so its start routine is a shim). The worker blocks on the virtual
+    // clock (BlockCurrentThread, so a Change / Delete wakes it at once and a sleeping guest lets the clock jump to the deadline)
+    // and runs each due callback as WAITORTIMERCALLBACK(Parameter, TimerOrWaitFired = TRUE) through CallGuest. It leaves when
+    // its queue is deleted; a queue still alive when the executor stops is killed with the other guest threads (StopThreads),
+    // so nothing is left hanging. Deviations: one worker per queue (Windows uses the process thread pool), so two timers of a
+    // queue never run concurrently; WT_EXECUTEINTIMERTHREAD and the other flags are accepted and have no further effect.
+    constexpr uint32_t kErrorIoPending = 997;
+    constexpr uint32_t kTimerInfinite = 0xFFFFFFFFu;
+    auto signal_event = [get_obj](uint64_t h) {
+        auto o = get_obj(h);
+        if (o && o->kind == State::KObject::Event) o->signaled = true;
+    };
+    // A live queue by handle (a deleted one is invalid); NULL is the default queue, made at its first timer.
+    auto find_queue = [st](uint64_t h) -> std::shared_ptr<State::TimerQueue> {
+        auto it = st->timer_queues.find(h);
+        return it == st->timer_queues.end() || it->second->deleted ? nullptr : it->second;
+    };
+    constexpr const char* kTimerWorker = "MackyTimerQueueWorker";
+    reg(kTimerWorker, [st, signal_event](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, 0);
+        auto qit = st->timer_queues.find(e.Arg(0));
+        if (qit == st->timer_queues.end()) return true;
+        const std::shared_ptr<State::TimerQueue> q = qit->second;
+        q->worker_tid = e.CurrentThreadId();
+        auto queue_done = [&] {
+            if (q->deleted && q->running == 0 && q->completion) {
+                signal_event(q->completion);
+                q->completion = 0;
+            }
+        };
+        while (!q->deleted) {
+            std::shared_ptr<State::TimerQueueTimer> next;
+            for (auto& t : q->timers)
+                if (t->active && (!next || t->due_us < next->due_us)) next = t;
+            const uint64_t now = e.VirtualNow();
+            if (!next || next->due_us > now) {
+                const bool idle = !next;
+                const auto r = e.BlockCurrentThread(
+                    [q] {
+                        if (!q->deleted && !q->dirty) return false;
+                        q->dirty = false;
+                        return true;
+                    },
+                    idle, idle ? 0 : next->due_us - now, "timer queue");
+                if (r == X64HybridExecutor::WaitResult::Deadlock) break;
+                if (r == X64HybridExecutor::WaitResult::Ready) continue; // added / changed / deleted: look again
+            }
+            // `next` is due. A one-shot disarms (it stays valid until deleted); a periodic one is due again one period after
+            // its previous due time, never in the past (a slow callback does not queue a burst).
+            if (next->period_ms) next->due_us = std::max(next->due_us + uint64_t{next->period_ms} * 1000, e.VirtualNow() + 1);
+            else next->active = false;
+            ++next->running;
+            ++q->running;
+            e.CallGuest(next->callback, {next->param, 1}); // TimerOrWaitFired = TRUE for a timer
+            const bool failed = e.GuestCallFailed();
+            --next->running;
+            --q->running;
+            if (next->running == 0 && next->completion) {
+                signal_event(next->completion);
+                next->completion = 0;
+            }
+            queue_done();
+            if (failed) return false;
+        }
+        queue_done();
+        auto it = st->timer_queues.find(q->handle);
+        if (it != st->timer_queues.end() && it->second == q && q->handle != 0) st->timer_queues.erase(it);
+        return true;
+    });
+    // HANDLE CreateTimerQueue(void)
+    reg("CreateTimerQueue", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.HeapAlloc(16, true); // an opaque guest pointer, as the heap block Windows hands out
+        if (!h) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        auto q = std::make_shared<State::TimerQueue>();
+        q->handle = h;
+        st->timer_queues[h] = q;
+        Ret(cpu, h);
+        return true;
+    });
+    // BOOL CreateTimerQueueTimer(PHANDLE phNewTimer, HANDLE TimerQueue, WAITORTIMERCALLBACK Callback, PVOID Parameter,
+    //                            DWORD DueTime, DWORD Period, ULONG Flags)
+    reg("CreateTimerQueueTimer", [st, find_queue](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t out = e.Arg(0), qh = e.Arg(1), cb = e.Arg(2), param = e.Arg(3);
+        const uint32_t due = static_cast<uint32_t>(e.Arg(4)), period = static_cast<uint32_t>(e.Arg(5));
+        if (!out || !cb) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::shared_ptr<State::TimerQueue> q;
+        if (qh == 0) {
+            auto& slot = st->timer_queues[0]; // the process default queue, never deleted
+            if (!slot) { slot = std::make_shared<State::TimerQueue>(); }
+            q = slot;
+        } else {
+            q = find_queue(qh);
+        }
+        if (!q) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        const uint64_t th = e.HeapAlloc(16, true);
+        if (!th) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        auto t = std::make_shared<State::TimerQueueTimer>();
+        t->handle = th;
+        t->queue = q;
+        t->callback = cb;
+        t->param = param;
+        t->period_ms = period;
+        t->active = due != kTimerInfinite;
+        t->due_us = e.VirtualNow() + (t->active ? uint64_t{due} * 1000 : 0);
+        if (!e.WriteU64(out, th)) { SetLastError(e, 998); Ret(cpu, 0); return true; } // ERROR_NOACCESS
+        if (!q->worker_started) {
+            X64Thread* w = e.CreateGuestThread(e.AddImportTrampoline("kernel32.dll", kTimerWorker), q->handle, {});
+            if (!w) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+            q->worker_started = true;
+            q->worker_tid = w->id;
+        }
+        q->timers.push_back(t);
+        st->timer_handles[th] = t;
+        q->dirty = true;
+        Ret(cpu, 1);
+        return true;
+    });
+    // The (queue, timer) pair of Change / Delete: NULL queue = the default one. A bad queue is ERROR_INVALID_HANDLE, a timer
+    // that does not exist (never made, deleted, or of another queue) ERROR_INVALID_PARAMETER.
+    auto find_timer = [st, find_queue](X64HybridExecutor& e, uint64_t qh, uint64_t th,
+                                       std::shared_ptr<State::TimerQueueTimer>& t) {
+        if (qh != 0 && !find_queue(qh)) { SetLastError(e, kErrorInvalidHandle); return false; }
+        auto it = st->timer_handles.find(th);
+        if (it == st->timer_handles.end() || it->second->queue->handle != qh) { SetLastError(e, kErrorInvalidParameter); return false; }
+        t = it->second;
+        return true;
+    };
+    // BOOL ChangeTimerQueueTimer(HANDLE TimerQueue, HANDLE Timer, ULONG DueTime, ULONG Period)
+    reg("ChangeTimerQueueTimer", [find_timer](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::shared_ptr<State::TimerQueueTimer> t;
+        if (!find_timer(e, e.Arg(0), e.Arg(1), t)) { Ret(cpu, 0); return true; }
+        const uint32_t due = static_cast<uint32_t>(e.Arg(2));
+        t->active = due != kTimerInfinite;
+        t->due_us = e.VirtualNow() + (t->active ? uint64_t{due} * 1000 : 0);
+        t->period_ms = static_cast<uint32_t>(e.Arg(3));
+        t->queue->dirty = true;
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL DeleteTimerQueueTimer(HANDLE TimerQueue, HANDLE Timer, HANDLE CompletionEvent)
+    // No callback running: TRUE (a CompletionEvent is signaled at once). A callback running: NULL event -> FALSE + ERROR_IO_PENDING,
+    // INVALID_HANDLE_VALUE -> waits for it to end, then TRUE (from the callback itself that would deadlock on Windows: here it is
+    // FALSE + ERROR_IO_PENDING), an event handle -> FALSE + ERROR_IO_PENDING and the event is signaled when the callback ends.
+    reg("DeleteTimerQueueTimer", [st, find_timer, signal_event](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t qh = e.Arg(0), th = e.Arg(1), evt = e.Arg(2);
+        std::shared_ptr<State::TimerQueueTimer> t;
+        if (!find_timer(e, qh, th, t)) { Ret(cpu, 0); return true; }
+        auto& q = t->queue;
+        q->timers.erase(std::remove(q->timers.begin(), q->timers.end(), t), q->timers.end());
+        st->timer_handles.erase(th);
+        t->active = false;
+        q->dirty = true;
+        if (t->running == 0) {
+            if (evt != 0 && evt != ~0ull) signal_event(evt);
+            Ret(cpu, 1);
+            return true;
+        }
+        if (evt == ~0ull && e.CurrentThreadId() != q->worker_tid) {
+            e.BlockCurrentThread([t] { return t->running == 0; }, true, 0, "DeleteTimerQueueTimer (callback running)");
+            Ret(cpu, 1);
+            return true;
+        }
+        if (evt != 0 && evt != ~0ull) t->completion = evt;
+        SetLastError(e, kErrorIoPending);
+        Ret(cpu, 0);
+        return true;
+    });
+    // BOOL DeleteTimerQueueEx(HANDLE TimerQueue, HANDLE CompletionEvent): the same completion rules, for every timer of the queue.
+    auto delete_queue = [st, find_queue, signal_event](X64CpuState& cpu, X64HybridExecutor& e, uint64_t qh, uint64_t evt) {
+        auto q = qh ? find_queue(qh) : nullptr; // NULL: the default queue cannot be deleted
+        if (!q) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        q->deleted = true;
+        q->dirty = true;
+        st->timer_queues.erase(qh);
+        for (auto& t : q->timers) {
+            st->timer_handles.erase(t->handle);
+            t->active = false;
+        }
+        q->timers.clear();
+        if (q->running == 0) {
+            if (evt != 0 && evt != ~0ull) signal_event(evt);
+            Ret(cpu, 1);
+            return true;
+        }
+        if (evt == ~0ull && e.CurrentThreadId() != q->worker_tid) {
+            e.BlockCurrentThread([q] { return q->running == 0; }, true, 0, "DeleteTimerQueueEx (callbacks running)");
+            Ret(cpu, 1);
+            return true;
+        }
+        if (evt != 0 && evt != ~0ull) q->completion = evt;
+        SetLastError(e, kErrorIoPending);
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("DeleteTimerQueueEx", [delete_queue](X64CpuState& cpu, X64HybridExecutor& e) { return delete_queue(cpu, e, e.Arg(0), e.Arg(1)); });
+    // BOOL DeleteTimerQueue(HANDLE TimerQueue) = DeleteTimerQueueEx(TimerQueue, NULL)
+    reg("DeleteTimerQueue", [delete_queue](X64CpuState& cpu, X64HybridExecutor& e) { return delete_queue(cpu, e, e.Arg(0), 0); });
+
     reg("SetThreadPriority", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 1); return true; });
     reg("GetThreadPriority", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; }); // THREAD_PRIORITY_NORMAL
     reg("SetThreadDescription", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; }); // S_OK
