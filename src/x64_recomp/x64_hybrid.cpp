@@ -1013,11 +1013,13 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 return;
             }
             case 0x2E: case 0x2F: { // UCOMISS/COMISS/UCOMISD/COMISD
+                // Two operands even under VEX: the first is ModRM.reg, VEX.vvvv is reserved (1111b), not a source.
                 if (pp > 1) Unsupported();
                 load2(pp == 0 ? 4 : 8);
+                const uint8_t* const p = Xmm(d);
                 bool un, lt, eq;
-                if (pp == 0) { float x = LaneGet<float>(a, 0), y = LaneGet<float>(b, 0); un = std::isnan(x) || std::isnan(y); lt = x < y; eq = x == y; }
-                else { double x = LaneGet<double>(a, 0), y = LaneGet<double>(b, 0); un = std::isnan(x) || std::isnan(y); lt = x < y; eq = x == y; }
+                if (pp == 0) { float x = LaneGet<float>(p, 0), y = LaneGet<float>(b, 0); un = std::isnan(x) || std::isnan(y); lt = x < y; eq = x == y; }
+                else { double x = LaneGet<double>(p, 0), y = LaneGet<double>(b, 0); un = std::isnan(x) || std::isnan(y); lt = x < y; eq = x == y; }
                 cpu_.rflags &= ~x64flags::kArith;
                 if (un) { cpu_.SetFlag(x64flags::ZF, true); cpu_.SetFlag(x64flags::PF, true); cpu_.SetFlag(x64flags::CF, true); }
                 else { cpu_.SetFlag(x64flags::ZF, eq); cpu_.SetFlag(x64flags::CF, lt); }
@@ -1419,10 +1421,11 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 std::memcpy(r + 16, r, 16);
                 commit(r, 32);
                 return;
-            case 0x17: { // PTEST
+            case 0x17: { // PTEST: two operands even under VEX (first = ModRM.reg, VEX.vvvv reserved)
                 load2(w);
+                const uint8_t* const p = Xmm(d);
                 bool zf = true, cf = true;
-                for (int i = 0; i < w; ++i) { if (a[i] & b[i]) zf = false; if (~a[i] & b[i]) cf = false; }
+                for (int i = 0; i < w; ++i) { if (p[i] & b[i]) zf = false; if (~p[i] & b[i]) cf = false; }
                 cpu_.rflags &= ~x64flags::kArith;
                 cpu_.SetFlag(x64flags::ZF, zf);
                 cpu_.SetFlag(x64flags::CF, cf);
