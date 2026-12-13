@@ -1654,6 +1654,53 @@ void TestNtSync() {
         r = ex.Run(kCode, 100);
         assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 0);
     }
+    // 10. Object directories: BaseGetNamedObjectDirectory (kernelbase's cached handle, resolved by name by AoMRT_s.exe's
+    //     anti-tamper) gives the RootDirectory of Create/Open Event / Mutant names.
+    //     (No NtOpenDirectoryObject yet: a new ntdll syscall export would move the AomClockFlag budget.)
+    {
+        ex.WriteU64(kH2, 0);
+        assert(static_cast<uint32_t>(k32("BaseGetNamedObjectDirectory", {kH2})) == 0);
+        const uint64_t dir = u64(kH2);
+        assert(dir != 0);
+        ex.WriteU64(kH2, 0);
+        assert(static_cast<uint32_t>(k32("BaseGetNamedObjectDirectory", {kH2})) == 0 && u64(kH2) == dir); // one cached handle
+        assert(static_cast<uint32_t>(k32("BaseGetNamedObjectDirectory", {0})) == 0xC000000D);
+        // A Mutant created relative to it lives in \Sessions\1\BaseNamedObjects: kernel32 and absolute NT names see it.
+        set_oa("DirMutex", 0);
+        ex.WriteU64(kOa + 8, dir);
+        assert(sys("NtCreateMutant", {kH, 0x1F0001, kOa, 0}) == 0);
+        const uint64_t mtx = u64(kH);
+        set_oa("\\Sessions\\1\\BaseNamedObjects\\DirMutex", 0);
+        assert(sys("NtOpenMutant", {kH2, 0x1F0001, kOa}) == 0);
+        put_wide(kWide + 0x200, "DirMutex");
+        assert(k32("OpenMutexW", {0x1F0001, 0, kWide + 0x200}) != 0);
+        // The same name again, relative: collision (OBJ_OPENIF would open it).
+        set_oa("DirMutex", 0);
+        ex.WriteU64(kOa + 8, dir);
+        assert(sys("NtCreateMutant", {kH2, 0x1F0001, kOa, 0}) == 0xC0000035);
+        set_oa("dirmutex", 0x40);
+        ex.WriteU64(kOa + 8, dir);
+        assert(sys("NtOpenMutant", {kH2, 0x1F0001, kOa}) == 0); // OBJ_CASE_INSENSITIVE
+        set_oa("dirmutex", 0);
+        ex.WriteU64(kOa + 8, dir);
+        assert(sys("NtOpenMutant", {kH2, 0x1F0001, kOa}) == 0xC0000034); // case-sensitive: not found
+        // Errors: a leading backslash, no name, a bad handle, a handle that is not a directory.
+        set_oa("\\DirMutex", 0);
+        ex.WriteU64(kOa + 8, dir);
+        assert(sys("NtOpenMutant", {kH2, 0x1F0001, kOa}) == 0xC000003B);
+        set_oa("", 0);
+        ex.WriteU64(kOa + 8, dir);
+        assert(sys("NtCreateMutant", {kH2, 0x1F0001, kOa, 0}) == 0xC0000033);
+        set_oa("DirMutex", 0);
+        ex.WriteU64(kOa + 8, 0x7777770);
+        assert(sys("NtOpenMutant", {kH2, 0x1F0001, kOa}) == 0xC0000008);
+        ex.WriteU64(kOa + 8, mtx);
+        assert(sys("NtOpenMutant", {kH2, 0x1F0001, kOa}) == 0xC0000024);
+        // Closing the cached handle is allowed; the next BaseGetNamedObjectDirectory makes a new one.
+        assert(sys("NtClose", {dir}) == 0 && sys("NtClose", {dir}) == 0xC0000008);
+        ex.WriteU64(kH2, 0);
+        assert(static_cast<uint32_t>(k32("BaseGetNamedObjectDirectory", {kH2})) == 0 && u64(kH2) != 0);
+    }
     std::cout << "[x64_hybrid] NT sync objects (events, semaphores, mutants, waits, names, Win32 interop, threads) OK" << std::endl;
 }
 
@@ -4342,7 +4389,7 @@ void TestAomRetoldPrologue() {
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
         assert(stats.threads.size() == 7 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
-               stats.threads[5].start == 0x1438646a8ull && stats.threads[5].param == 0x20439c880ull &&
+               stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
         // The SSE4.1 variable blends (PBLENDVB, in the STL's vectorized uint64 minimum) run.
@@ -4459,7 +4506,19 @@ void TestAomRetoldPrologue() {
         // 730,162,162 steps (717,651,696 on the main thread), 574 #UD (all C000001D, all NtContinue), 99,009 imports dispatched,
         // 12,026 heap blocks, 8 threads, NtCreateFile opens = 16. The last import is _stricmp (0x1438cac4c). WinMain is not
         // reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnhandledException && r.error.find("unhandled exception 0xc0000005 at 0x0 ") != std::string::npos);
+        // The call through null was a failed lookup by plain name, not by hash: from 0x1438b3bc0 the anti-tamper walks the export
+        // names of kernel32.dll with a case-insensitive _stricmp (0x1438cac4c) for "BaseGetNamedObjectDirectory" (decoded on the
+        // stack by a XOR loop) and calls the result (0x1438b3bcd) with a pointer to a zeroed HANDLE. It is kernelbase's cached
+        // handle to \Sessions\1\BaseNamedObjects, used at once as the RootDirectory of an NtCreateMutant (0x1438e20a0, access
+        // 0x1f0001). Implemented: BaseGetNamedObjectDirectory (published at the first EnumDisplayMonitors)
+        // and OBJECT_ATTRIBUTES.RootDirectory in the Create/Open Event / Semaphore / Mutant services (TestNtSync part 10). The run
+        // goes on ~1.8M steps. New stop: UnsupportedImport kernel32.dll!SetHandleInformation (the anti-tamper marks the mutant it
+        // just created) at the trampoline 0x7ffe000014b0, on the main thread inside the EnumDisplayMonitors callback inside
+        // _initterm: ~728-732M steps in all (the total varies a few million from run to run with the thread schedule; the main
+        // thread ~716M), 574 #UD (all C000001D, all NtContinue), 7 threads + main, NtCreateFile opens = 16. WinMain is not reached
+        // (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("kernel32.dll!SetHandleInformation") != std::string::npos);
+        assert(called("BaseGetNamedObjectDirectory") && called("NtCreateMutant"));
         assert(called("mbstowcs_s"));
         assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
@@ -4469,7 +4528,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 729500000ull && r.steps < 731000000ull); // every thread
+        assert(r.steps > 725000000ull && r.steps < 735000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4484,7 +4543,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 717000000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 712000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);

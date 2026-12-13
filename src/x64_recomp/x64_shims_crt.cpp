@@ -102,7 +102,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token, Directory } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -122,9 +122,11 @@ struct State {
         bool file_synchronous = false;     // FILE_SYNCHRONOUS_IO_(NON)ALERT: keeps a position
         uint64_t file_position = 0;        // CurrentByteOffset
         std::string name;
+        std::string dir_path;              // Directory: the object directory it opened (\BaseNamedObjects, \Sessions\1\BaseNamedObjects)
         int refs = 1;
     };
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> handles;
+    uint64_t named_object_dir = 0;        // kernelbase's cached handle to the session's BaseNamedObjects (BaseGetNamedObjectDirectory)
     std::vector<uint32_t> hidden_threads; // NtSetInformationThread(ThreadHideFromDebugger)
     // Per-process settings kept by NtSetInformationProcess and read back by NtQueryInformationProcess.
     struct ProcessSettings {
@@ -1874,6 +1876,7 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::VolumeFind: return "volume-find";
         case State::KObject::Process: return "process";
         case State::KObject::Token: return "token";
+        case State::KObject::Directory: return "directory";
     }
     return "object";
 }
@@ -1890,7 +1893,7 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         bool case_insensitive = false;
         bool open_if = false;
     };
-    auto read_attributes = [](E& e, uint64_t oa, ObjName& out) -> uint32_t {
+    auto read_attributes = [st](E& e, uint64_t oa, ObjName& out) -> uint32_t {
         out = ObjName{};
         if (oa == 0) return kStatusSuccess;
         uint32_t len = 0, attrs = 0;
@@ -1903,13 +1906,21 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         uint16_t name_len = 0;
         uint64_t name_buf = 0;
         if (name_p != 0 && (!e.ReadMem(name_p, &name_len, 2) || !e.ReadU64(name_p + 8, name_buf))) return kStatusAccessViolation;
+        std::string dir_path; // the RootDirectory's object directory, "" for an absolute name
         if (root != 0) {
-            e.StopSyscall("OBJECT_ATTRIBUTES.RootDirectory " + Hex(root) + " not modelled (no object directory handles)");
-            return kSyscallStopped;
+            auto rit = st->handles.find(root);
+            if (rit == st->handles.end()) return kStatusInvalidHandle;
+            if (rit->second->kind != State::KObject::Directory) return kStatusObjectTypeMismatch;
+            dir_path = rit->second->dir_path;
+            if (name_p == 0 || name_len == 0) return kStatusObjectNameInvalid; // the directory itself is not an event / mutant
         }
         if (name_p == 0 || name_len == 0) return kStatusSuccess; // unnamed
         if (name_len & 1) return kStatusObjectNameInvalid;
-        const std::string nt = Utf16ToUtf8(ReadWN(e, name_buf, name_len / 2));
+        std::string nt = Utf16ToUtf8(ReadWN(e, name_buf, name_len / 2));
+        if (!dir_path.empty()) { // relative to the directory: a leading '\\' is a syntax error
+            if (nt.empty() || nt[0] == '\\') return kStatusObjectPathSyntaxBad;
+            nt = dir_path + "\\" + nt;
+        }
         if (nt.empty() || nt[0] != '\\') return kStatusObjectPathSyntaxBad;
         out.name = CanonicalNtObjectName(nt);
         if (out.name.empty()) {
@@ -2072,6 +2083,7 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         return create(e, e.SyscallArg(0), e.SyscallArg(2), o);
     });
     ex.RegisterSyscall("NtOpenMutant", [open](E& e) -> uint32_t { return open(e, K::Mutex); });
+
     // NtReleaseMutant(Handle, PLONG PreviousCount): the count is 1 when free, 1 - recursion when owned.
     ex.RegisterSyscall("NtReleaseMutant", [get, put_long](E& e) -> uint32_t {
         uint32_t status = 0;
@@ -5036,6 +5048,28 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         }
         SetLastError(e, 0);
         Ret(cpu, 1);
+        return true;
+    });
+
+    // ---- kernelbase: BaseGetNamedObjectDirectory ----
+    // NTSTATUS BaseGetNamedObjectDirectory(HANDLE* Directory): kernelbase's cached, process-wide handle to the directory where
+    // this session's named objects live (\Sessions\1\BaseNamedObjects; callers never close it, it is the root of the names
+    // CreateEventW / OpenMutexW / ... build). AoMRT_s.exe's anti-tamper resolves it by its plain name (a case-insensitive
+    // _stricmp walk over the export names of kernel32.dll, the name decoded on the stack, from 0x1438b3bc0), calls it with a
+    // zeroed local and uses the handle as RootDirectory of an NtOpenMutant / NtCreateMutant (0x1438e20a0, access 0x1f0001).
+    // Like the other Open* exports it is published at the first EnumDisplayMonitors, not at registration.
+    reg("BaseGetNamedObjectDirectory", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t out = e.Arg(0);
+        if (!out) { Ret(cpu, kStatusInvalidParameter); return true; }
+        auto it = st->handles.find(st->named_object_dir);
+        if (st->named_object_dir == 0 || it == st->handles.end() || it->second->kind != State::KObject::Directory) {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Directory;
+            o->dir_path = "\\Sessions\\1\\BaseNamedObjects";
+            st->named_object_dir = st->NewHandle(o);
+        }
+        if (!e.WriteU64(out, st->named_object_dir)) { Ret(cpu, kStatusAccessViolation); return true; }
+        Ret(cpu, kStatusSuccess);
         return true;
     });
 

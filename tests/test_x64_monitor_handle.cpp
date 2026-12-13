@@ -102,7 +102,8 @@ int main() {
     // them by hash a little later) are published at the same moment.
     const char* const kLazy[] = {"SetConsoleCtrlHandler", "OpenEventW", "OpenEventA", "OpenMutexW", "OpenMutexA",
                                  "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
-                                 "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile"};
+                                 "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile",
+                                 "BaseGetNamedObjectDirectory"};
     for (const char* fn : kLazy) assert(!exports("kernel32.dll", fn) && !exports("kernelbase.dll", fn));
     // The user32 window queries (GetShellWindow, hash 0x5baf20486d6dc273, ...) the anti-tamper's window-scanning thread resolves
     // are published at that same moment, not before (the user32 module may not even exist yet).
