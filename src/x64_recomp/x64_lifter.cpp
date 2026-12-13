@@ -78,6 +78,9 @@ struct Insn {
     bool has_rex = false;
     int seg = -1;  // 4 fs, 5 gs
     int map = 0;   // 0 one-byte, 1 0F, 2 0F38, 3 0F3A, 5.. VEX (4 + mmmmm)
+    int vvvv = 0;  // VEX: extra source register (already un-inverted)
+    int pp = 0;    // VEX: implied prefix (0 none, 1 66, 2 F3, 3 F2)
+    bool vl = false; // VEX.L: 256-bit operation
     uint8_t op = 0;
     bool modrm = false;
     int mod = 0, reg = 0, rm = 0; // reg with REX.R; rm with REX.B (register form)
@@ -194,10 +197,12 @@ bool Decode(const uint8_t* p, size_t avail, uint64_t va, Insn& d) {
     } else if (o == 0xC4 || o == 0xC5) {
         if (d.has_rex || d.o16 || d.rep || d.repne || d.lock) return false; // VEX after these is #UD
         int mmmmm = 1;
+        uint8_t last = 0; // byte with vvvv, L and pp
         if (o == 0xC5) {
             if (!more(1)) return false;
             const uint8_t v1 = p[i++];
             if (!(v1 & 0x80)) d.rex |= 4;
+            last = v1;
         } else {
             if (!more(2)) return false;
             const uint8_t v1 = p[i++], v2 = p[i++];
@@ -207,7 +212,11 @@ bool Decode(const uint8_t* p, size_t avail, uint64_t va, Insn& d) {
             if (v2 & 0x80) d.rex |= 8;
             mmmmm = v1 & 0x1F;
             if (mmmmm < 1 || mmmmm > 3) return false;
+            last = v2;
         }
+        d.vvvv = (~last >> 3) & 15;
+        d.vl = (last & 4) != 0;
+        d.pp = last & 3;
         if (!more(1)) return false;
         d.map = 4 + mmmmm;
         d.op = p[i++];
@@ -672,7 +681,8 @@ private:
         else if (d.map == 1) std::snprintf(k, sizeof(k), "0f %02x", d.op);
         else if (d.map == 2) std::snprintf(k, sizeof(k), "0f 38 %02x", d.op);
         else if (d.map == 3) std::snprintf(k, sizeof(k), "0f 3a %02x", d.op);
-        else std::snprintf(k, sizeof(k), "vex%d %02x", d.map - 4, d.op);
+        else std::snprintf(k, sizeof(k), "%svex%d %02x%s", d.pp == 1 ? "66 " : d.pp == 2 ? "f3 " : d.pp == 3 ? "f2 " : "", d.map - 4, d.op,
+                           d.vl ? " L" : "");
         std::string key = k;
         if (d.map == 0 && (d.op == 0xF6 || d.op == 0xF7 || d.op == 0xFF || d.op == 0xFE || d.op == 0xC0 || d.op == 0xC1 ||
                            (d.op >= 0xD0 && d.op <= 0xD3) || d.op == 0x8F))
@@ -735,6 +745,7 @@ private:
     bool Map0(const struct Insn& d);
     bool Map1(const struct Insn& d);
     bool Sse(const struct Insn& d);
+    bool Vex(const struct Insn& d);
 };
 
 void FnEmitter::EmitInsn(const struct Insn& d) {
@@ -820,6 +831,7 @@ void FnEmitter::EmitInsn(const struct Insn& d) {
     // Prefixes the translated forms never carry (rep/repne on integer ops, 16-bit address size) -> step.
     bool done = false;
     if (d.map >= 1 && d.map <= 3 && !d.lock) done = Sse(d);
+    else if (d.map >= 5 && d.map <= 7) done = Vex(d);
     if (!done && !d.rep && !d.repne) {
         if (d.map == 0) done = Map0(d);
         else if (d.map == 1) done = Map1(d);
@@ -1033,8 +1045,133 @@ bool FnEmitter::Map0(const struct Insn& d) {
     return false;
 }
 
-// SSE (legacy encodings, no VEX): moves, logic, integer add/sub/mul/compare, shuffles, shifts and
-// movd/movq. Upper halves of the ymm registers stay as they are, as in the interpreter.
+// Binary SSE/AVX operations shared by the legacy and the VEX encodings: an mxq expression of a_ (first
+// source: the destination in legacy code, VEX.vvvv in VEX code) and b_ (ModRM.rm source). `hi` asks for the
+// expression of the upper 128-bit lane of a VEX.256 operation (only shufpd reads other immediate bits there).
+struct SseBin {
+    std::string e;
+    int src = 16;        // bytes of the memory source
+    bool scalar = false; // ss/sd: lane 0 only, VEX.L ignored
+    bool wide = false;   // also translated at VEX.256 (the same operation on both 128-bit lanes)
+};
+
+std::string NumList(std::initializer_list<int> v) {
+    std::string r;
+    for (int x : v) r += (r.empty() ? "" : ", ") + std::to_string(x);
+    return r;
+}
+
+bool BinExpr(int map, uint8_t o, int pfx, unsigned imm, bool hi, SseBin& r) {
+    r = SseBin{};
+    const auto set = [&](std::string e, bool wide) { r.e = std::move(e); r.wide = wide; return true; };
+    if (map == 1) {
+        if (pfx == 0 || pfx == 0x66) {
+            switch (o) {
+                case 0x54: return set("a_ & b_", true);
+                case 0x55: return set("~a_ & b_", true);
+                case 0x56: return set("a_ | b_", true);
+                case 0x57: return set("a_ ^ b_", true);
+                default: break;
+            }
+        }
+        // Float arithmetic, as the interpreter does it (host IEEE operation, round to nearest, x86 NaN rules).
+        if (o == 0x58 || o == 0x59 || o == 0x5C || o == 0x5D || o == 0x5E || o == 0x5F) {
+            const char* nm = o == 0x58 ? "add" : o == 0x59 ? "mul" : o == 0x5C ? "sub" : o == 0x5D ? "min" : o == 0x5E ? "div" : "max";
+            const bool dbl = pfx == 0x66 || pfx == 0xF2;
+            const std::string f = std::string("mx_") + nm + (dbl ? "pd" : "ps") + "(a_, b_)";
+            if (pfx == 0xF3) { r.scalar = true; r.src = 4; return set("mx_ss(" + f + ", a_)", false); }
+            if (pfx == 0xF2) { r.scalar = true; r.src = 8; return set("mx_sd(" + f + ", a_)", false); }
+            return set(f, true);
+        }
+        if (o == 0xC6 && pfx == 0)
+            return set("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, " +
+                           NumList({int(imm & 3), int((imm >> 2) & 3), 4 + int((imm >> 4) & 3), 4 + int((imm >> 6) & 3)}) + ")",
+                       true);
+        if (o == 0xC6 && pfx == 0x66) {
+            const unsigned k = hi ? imm >> 2 : imm;
+            return set("__builtin_shufflevector(a_, b_, " + NumList({int(k & 1), 2 + int((k >> 1) & 1)}) + ")", true);
+        }
+        if (pfx != 0x66) return false;
+        switch (o) {
+            case 0xEF: return set("a_ ^ b_", true);
+            case 0xDB: return set("a_ & b_", true);
+            case 0xDF: return set("~a_ & b_", true);
+            case 0xEB: return set("a_ | b_", true);
+            case 0xD4: return set("a_ + b_", false);
+            case 0xFE: return set("(mxq)((mxd)a_ + (mxd)b_)", false);
+            case 0xFD: return set("(mxq)((mxw)a_ + (mxw)b_)", false);
+            case 0xFC: return set("(mxq)((mxb)a_ + (mxb)b_)", false);
+            case 0xFB: return set("a_ - b_", false);
+            case 0xFA: return set("(mxq)((mxd)a_ - (mxd)b_)", false);
+            case 0xF9: return set("(mxq)((mxw)a_ - (mxw)b_)", false);
+            case 0xF8: return set("(mxq)((mxb)a_ - (mxb)b_)", false);
+            case 0xF4: return set("(a_ & 0xFFFFFFFFull) * (b_ & 0xFFFFFFFFull)", false);
+            case 0x74: return set("(mxq)((mxb)a_ == (mxb)b_)", false);
+            case 0x75: return set("(mxq)((mxw)a_ == (mxw)b_)", false);
+            case 0x76: return set("(mxq)((mxd)a_ == (mxd)b_)", false);
+            case 0x60: return set("(mxq)__builtin_shufflevector((mxb)a_, (mxb)b_, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)", false);
+            case 0x68: return set("(mxq)__builtin_shufflevector((mxb)a_, (mxb)b_, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)", false);
+            case 0x61: return set("(mxq)__builtin_shufflevector((mxw)a_, (mxw)b_, 0, 8, 1, 9, 2, 10, 3, 11)", false);
+            case 0x69: return set("(mxq)__builtin_shufflevector((mxw)a_, (mxw)b_, 4, 12, 5, 13, 6, 14, 7, 15)", false);
+            case 0x62: return set("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, 0, 4, 1, 5)", false);
+            case 0x6A: return set("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, 2, 6, 3, 7)", false);
+            case 0x6C: return set("__builtin_shufflevector(a_, b_, 0, 2)", false);
+            case 0x6D: return set("__builtin_shufflevector(a_, b_, 1, 3)", false);
+            case 0x70:
+                return set("(mxq)__builtin_shufflevector((mxd)b_, (mxd)b_, " +
+                               NumList({int(imm & 3), int((imm >> 2) & 3), int((imm >> 4) & 3), int((imm >> 6) & 3)}) + ")",
+                           false);
+            default: return false;
+        }
+    }
+    if (pfx != 0x66) return false;
+    if (map == 2 && o == 0x00) return set("mx_pshufb(a_, b_)", false);
+    if (map == 3 && o >= 0x0C && o <= 0x0E) { // blendps / blendpd / pblendw: lane i from src when imm bit i
+        const int lanes = o == 0x0C ? 4 : o == 0x0D ? 2 : 8;
+        const char* t = o == 0x0C ? "mxd" : o == 0x0D ? "mxq" : "mxw";
+        std::string idx;
+        for (int k = 0; k < lanes; ++k) idx += (k ? ", " : "") + std::to_string(((imm >> k) & 1) ? lanes + k : k);
+        return set(std::string("(mxq)__builtin_shufflevector((") + t + ")a_, (" + t + ")b_, " + idx + ")", false);
+    }
+    if (map == 3 && o == 0x0F) { // palignr: bytes imm.. of (dst:src)
+        if (imm >= 32) return set("(mxq){0, 0}", false);
+        std::string idx, mask;
+        for (int k = 0; k < 16; ++k) {
+            const int from = int(imm) + k;
+            idx += (k ? ", " : "") + std::to_string(from < 32 ? from : 0);
+            mask += (k ? ", " : "") + std::string(from < 32 ? "0xFF" : "0");
+        }
+        return set("(mxq)__builtin_shufflevector((mxb)b_, (mxb)a_, " + idx + ") & (mxq)(mxb){" + mask + "}", false);
+    }
+    return false;
+}
+
+// 66 0F 71/72/73 /ext ib on the 128-bit value a: psrl/psra/psll w/d/q and psrldq/pslldq. Empty: not translated.
+std::string ShiftImmExpr(uint8_t o, int ext, unsigned imm, const std::string& a) {
+    const int lane = o == 0x71 ? 16 : o == 0x72 ? 32 : 64;
+    const char* uv = o == 0x71 ? "mxw" : o == 0x72 ? "mxd" : "mxq";
+    const char* sv = o == 0x71 ? "mxsw" : "mxsd";
+    if (o == 0x73 && (ext == 3 || ext == 7)) { // psrldq / pslldq: bytes
+        std::string idx;
+        for (int k = 0; k < 16; ++k) {
+            const int from = ext == 3 ? k + int(imm) : k - int(imm);
+            idx += (k ? ", " : "") + std::to_string(from >= 0 && from < 16 ? from : 16);
+        }
+        return "(mxq)__builtin_shufflevector((mxb)" + a + ", (mxb){}, " + idx + ")";
+    }
+    if (ext == 2 || ext == 6) {
+        if (int(imm) >= lane) return "(mxq){0, 0}";
+        return std::string("(mxq)((") + uv + ")" + a + (ext == 2 ? " >> " : " << ") + std::to_string(imm) + ")";
+    }
+    if (ext == 4 && o != 0x73) {
+        const int n = std::min<int>(int(imm), lane - 1);
+        return std::string("(mxq)((") + sv + ")" + a + " >> " + std::to_string(n) + ")";
+    }
+    return {};
+}
+
+// SSE (legacy encodings, no VEX): moves, logic, float add/sub/mul/div/min/max, integer add/sub/mul/compare,
+// shuffles, shifts and movd/movq. Upper halves of the ymm registers stay as they are, as in the interpreter.
 bool FnEmitter::Sse(const struct Insn& d) {
     if (!d.modrm) return false;
     const uint8_t o = d.op;
@@ -1050,17 +1187,6 @@ bool FnEmitter::Sse(const struct Insn& d) {
         if (!d.Mem()) { src = XR(M); return; }
         pre = "uint8_t* p_ = " + P(bytes, false) + "; ";
         src = bytes == 16 ? "mx_vl(p_)" : bytes == 8 ? "(mxq){mx_ld64(p_), 0}" : "(mxq){mx_ld32(p_), 0}";
-    };
-    // dst = f(a_ = dst, b_ = src): 128-bit binary operations.
-    const auto Bin = [&](const std::string& e) {
-        Src(16);
-        Line(pre + "const mxq a_ = " + X + "; const mxq b_ = " + src + "; " + XW(R, e));
-        return true;
-    };
-    const auto Num = [](std::initializer_list<int> v) {
-        std::string r;
-        for (int x : v) r += (r.empty() ? "" : ", ") + std::to_string(x);
-        return r;
     };
     if (d.map == 1) {
         // Whole-register moves: load (10 28 6F) and store (11 29 7F).
@@ -1085,119 +1211,181 @@ bool FnEmitter::Sse(const struct Insn& d) {
             }
             return true;
         }
-        if (pfx == 0 || pfx == 0x66) {
-            switch (o) {
-                case 0x54: return Bin("a_ & b_");
-                case 0x55: return Bin("~a_ & b_");
-                case 0x56: return Bin("a_ | b_");
-                case 0x57: return Bin("a_ ^ b_");
-                default: break;
-            }
+    }
+    SseBin b;
+    if (BinExpr(d.map, o, pfx, imm, false, b)) {
+        Src(b.src);
+        Line(pre + "const mxq a_ = " + X + "; const mxq b_ = " + src + "; " + XW(R, b.e));
+        return true;
+    }
+    if (d.map != 1) return false;
+    if ((o == 0x2E || o == 0x2F) && (pfx == 0 || pfx == 0x66)) { // ucomiss / comiss / ucomisd / comisd
+        const int n = pfx ? 8 : 4;
+        Src(n);
+        Line(pre + "mx_comis(" + (pfx ? "true" : "false") + ", (" + X + ")[0], (" + src + ")[0], MXFA);");
+        return true;
+    }
+    if (o == 0x2A && (pfx == 0xF3 || pfx == 0xF2)) { // cvtsi2ss / cvtsi2sd xmm, r/m32/64
+        const int w = d.W() ? 64 : 32;
+        Line(LoadRm(w, "v_", false) + " " + XW(R, std::string(pfx == 0xF3 ? "mx_cvtsi2ss(" : "mx_cvtsi2sd(") + X + ", mx_sx<" + std::to_string(w) + ">(v_))"));
+        return true;
+    }
+    if (pfx == 0xF3 && o == 0x7E) { Src(8); Line(pre + "const mxq b_ = " + src + "; " + XW(R, "(mxq){b_[0], 0}")); return true; }
+    if (pfx != 0x66) return false;
+    switch (o) {
+        case 0x6E: { // movd / movq xmm, r/m
+            const int w = d.W() ? 64 : 32;
+            Line(LoadRm(w, "v_", false) + " " + XW(R, "(mxq){v_, 0}"));
+            return true;
         }
-        if (o == 0xC6 && pfx == 0)
-            return Bin("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, " +
-                       Num({int(imm & 3), int((imm >> 2) & 3), 4 + int((imm >> 4) & 3), 4 + int((imm >> 6) & 3)}) + ")");
-        if (o == 0xC6 && pfx == 0x66) return Bin("__builtin_shufflevector(a_, b_, " + Num({int(imm & 1), 2 + int((imm >> 1) & 1)}) + ")");
-        if (pfx == 0xF3 && o == 0x7E) { Src(8); Line(pre + "const mxq b_ = " + src + "; " + XW(R, "(mxq){b_[0], 0}")); return true; }
-        if (pfx != 0x66) return false;
-        switch (o) {
-            case 0xEF: return Bin("a_ ^ b_");
-            case 0xDB: return Bin("a_ & b_");
-            case 0xDF: return Bin("~a_ & b_");
-            case 0xEB: return Bin("a_ | b_");
-            case 0xD4: return Bin("a_ + b_");
-            case 0xFE: return Bin("(mxq)((mxd)a_ + (mxd)b_)");
-            case 0xFD: return Bin("(mxq)((mxw)a_ + (mxw)b_)");
-            case 0xFC: return Bin("(mxq)((mxb)a_ + (mxb)b_)");
-            case 0xFB: return Bin("a_ - b_");
-            case 0xFA: return Bin("(mxq)((mxd)a_ - (mxd)b_)");
-            case 0xF9: return Bin("(mxq)((mxw)a_ - (mxw)b_)");
-            case 0xF8: return Bin("(mxq)((mxb)a_ - (mxb)b_)");
-            case 0xF4: return Bin("(a_ & 0xFFFFFFFFull) * (b_ & 0xFFFFFFFFull)");
-            case 0x74: return Bin("(mxq)((mxb)a_ == (mxb)b_)");
-            case 0x75: return Bin("(mxq)((mxw)a_ == (mxw)b_)");
-            case 0x76: return Bin("(mxq)((mxd)a_ == (mxd)b_)");
-            case 0x60: return Bin("(mxq)__builtin_shufflevector((mxb)a_, (mxb)b_, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23)");
-            case 0x68: return Bin("(mxq)__builtin_shufflevector((mxb)a_, (mxb)b_, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31)");
-            case 0x61: return Bin("(mxq)__builtin_shufflevector((mxw)a_, (mxw)b_, 0, 8, 1, 9, 2, 10, 3, 11)");
-            case 0x69: return Bin("(mxq)__builtin_shufflevector((mxw)a_, (mxw)b_, 4, 12, 5, 13, 6, 14, 7, 15)");
-            case 0x62: return Bin("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, 0, 4, 1, 5)");
-            case 0x6A: return Bin("(mxq)__builtin_shufflevector((mxd)a_, (mxd)b_, 2, 6, 3, 7)");
-            case 0x6C: return Bin("__builtin_shufflevector(a_, b_, 0, 2)");
-            case 0x6D: return Bin("__builtin_shufflevector(a_, b_, 1, 3)");
-            case 0x70:
-                return Bin("(mxq)__builtin_shufflevector((mxd)b_, (mxd)b_, " +
-                           Num({int(imm & 3), int((imm >> 2) & 3), int((imm >> 4) & 3), int((imm >> 6) & 3)}) + ")");
-            case 0x6E: { // movd / movq xmm, r/m
-                const int w = d.W() ? 64 : 32;
-                Line(LoadRm(w, "v_", false) + " " + XW(R, "(mxq){v_, 0}"));
-                return true;
-            }
-            case 0x7E: { // movd / movq r/m, xmm
-                const int w = d.W() ? 64 : 32;
-                const std::string v = "(" + X + ")[0]";
-                if (d.Mem()) Line("uint8_t* p_ = " + P(w / 8, true) + "; " + St(w) + "(p_, " + v + ");");
-                else Line(Wr(d.rm, w, v));
-                return true;
-            }
-            case 0xD6: // movq xmm/m64, xmm
-                if (d.Mem()) Line("uint8_t* p_ = " + P(8, true) + "; mx_st64(p_, (" + X + ")[0]);");
-                else Line(XW(M, "(mxq){(" + X + ")[0], 0}"));
-                return true;
-            case 0xD7: // pmovmskb r32, xmm
-                if (d.Mem()) return false;
-                Line(Wr(d.reg, 32, "mx_pmovmskb(" + XR(M) + ")"));
-                return true;
-            case 0x71: case 0x72: case 0x73: { // shifts by immediate (destination is r/m)
-                if (d.Mem()) return false;
-                const int ext = d.reg & 7;
-                const int lane = o == 0x71 ? 16 : o == 0x72 ? 32 : 64;
-                const char* uv = o == 0x71 ? "mxw" : o == 0x72 ? "mxd" : "mxq";
-                const char* sv = o == 0x71 ? "mxsw" : "mxsd";
-                const std::string a = XR(M);
-                std::string e;
-                if (o == 0x73 && (ext == 3 || ext == 7)) { // psrldq / pslldq: bytes
-                    std::string idx;
-                    for (int k = 0; k < 16; ++k) {
-                        const int from = ext == 3 ? k + int(imm) : k - int(imm);
-                        idx += (k ? ", " : "") + std::to_string(from >= 0 && from < 16 ? from : 16);
-                    }
-                    e = "(mxq)__builtin_shufflevector((mxb)" + a + ", (mxb){}, " + idx + ")";
-                } else if (ext == 2 || ext == 6) {
-                    if (int(imm) >= lane) e = "(mxq){0, 0}";
-                    else e = std::string("(mxq)((") + uv + ")" + a + (ext == 2 ? " >> " : " << ") + std::to_string(imm) + ")";
-                } else if (ext == 4 && o != 0x73) {
-                    const int n = std::min<int>(int(imm), lane - 1);
-                    e = std::string("(mxq)((") + sv + ")" + a + " >> " + std::to_string(n) + ")";
-                } else {
-                    return false;
-                }
-                Line(XW(M, e));
-                return true;
-            }
-            default: return false;
+        case 0x7E: { // movd / movq r/m, xmm
+            const int w = d.W() ? 64 : 32;
+            const std::string v = "(" + X + ")[0]";
+            if (d.Mem()) Line("uint8_t* p_ = " + P(w / 8, true) + "; " + St(w) + "(p_, " + v + ");");
+            else Line(Wr(d.rm, w, v));
+            return true;
         }
+        case 0xD6: // movq xmm/m64, xmm
+            if (d.Mem()) Line("uint8_t* p_ = " + P(8, true) + "; mx_st64(p_, (" + X + ")[0]);");
+            else Line(XW(M, "(mxq){(" + X + ")[0], 0}"));
+            return true;
+        case 0xD7: // pmovmskb r32, xmm
+            if (d.Mem()) return false;
+            Line(Wr(d.reg, 32, "mx_pmovmskb(" + XR(M) + ")"));
+            return true;
+        case 0x71: case 0x72: case 0x73: { // shifts by immediate (destination is r/m)
+            if (d.Mem()) return false;
+            const std::string e = ShiftImmExpr(o, d.reg & 7, imm, XR(M));
+            if (e.empty()) return false;
+            Line(XW(M, e));
+            return true;
+        }
+        default: return false;
+    }
+}
+
+// VEX (AVX) forms: three operands (first source VEX.vvvv), a 128-bit result zeroes bits 255:128 of the
+// destination ymm (VLMAX), VEX.L = 256-bit operation on both 128-bit lanes. Same semantics as Interp::Simd.
+bool FnEmitter::Vex(const struct Insn& d) {
+    const int map = d.map - 4;
+    const uint8_t o = d.op;
+    if (map == 1 && o == 0x77) { // vzeroupper / vzeroall
+        Line(d.vl ? "mx_vza(s);" : "mx_vzu(s);");
+        return true;
+    }
+    if (!d.modrm) return false;
+    static const int kPfx[4] = {0, 0x66, 0xF3, 0xF2};
+    const int pfx = kPfx[d.pp & 3];
+    const bool L = d.vl;
+    const int R = d.reg & 15, M = d.rm & 15, V = d.vvvv & 15;
+    const unsigned imm = static_cast<unsigned>(d.imm) & 0xFF;
+    const auto XL = [](int i) { return "mx_xl(s, " + std::to_string(i) + ")"; };           // bits 127:0
+    const auto YH = [](int i) { return "mx_yl(s, " + std::to_string(i) + ")"; };           // bits 255:128
+    const auto XS = [](int i, const std::string& v) { return "mx_xs(s, " + std::to_string(i) + ", " + v + ");"; };
+    const auto YS = [](int i, const std::string& v) { return "mx_ys(s, " + std::to_string(i) + ", " + v + ");"; };
+    const auto XZ = [](int i, const std::string& v) { return "mx_xz(s, " + std::to_string(i) + ", " + v + ");"; };
+    // Whole register (or 128/256 bits of memory) from `from` to register `to`.
+    const auto Copy = [&](int from, int to) {
+        if (L) Line("const mxq lo_ = " + XL(from) + "; const mxq hi_ = " + YH(from) + "; " + XS(to, "lo_") + " " + YS(to, "hi_"));
+        else Line(XZ(to, XL(from)));
+    };
+    if (map == 1) {
+        const bool load = (o == 0x10 || o == 0x28) && (pfx == 0 || pfx == 0x66) || (o == 0x6F && (pfx == 0x66 || pfx == 0xF3));
+        const bool store = (o == 0x11 || o == 0x29) && (pfx == 0 || pfx == 0x66) || (o == 0x7F && (pfx == 0x66 || pfx == 0xF3));
+        if (load) {
+            if (!d.Mem()) Copy(M, R);
+            else if (L) Line("uint8_t* p_ = " + P(32, false) + "; const mxq lo_ = mx_vl(p_); const mxq hi_ = mx_vl(p_ + 16); " + XS(R, "lo_") + " " + YS(R, "hi_"));
+            else Line("uint8_t* p_ = " + P(16, false) + "; " + XZ(R, "mx_vl(p_)"));
+            return true;
+        }
+        if (store) {
+            if (!d.Mem()) Copy(R, M);
+            else if (L) Line("uint8_t* p_ = " + P(32, true) + "; mx_vs(p_, " + XL(R) + "); mx_vs(p_ + 16, " + YH(R) + ");");
+            else Line("uint8_t* p_ = " + P(16, true) + "; mx_vs(p_, " + XL(R) + ");");
+            return true;
+        }
+        // vmovss / vmovsd (VEX.L ignored). Register forms merge with vvvv; the memory load zeroes the rest.
+        if ((o == 0x10 || o == 0x11) && (pfx == 0xF3 || pfx == 0xF2)) {
+            const int n = pfx == 0xF3 ? 4 : 8;
+            const std::string ns = std::to_string(n);
+            if (d.Mem()) {
+                if (o == 0x10) Line("uint8_t* p_ = " + P(n, false) + "; " + XZ(R, n == 4 ? "(mxq){mx_ld32(p_), 0}" : "(mxq){mx_ld64(p_), 0}"));
+                else Line("uint8_t* p_ = " + P(n, true) + "; const mxq b_ = " + XL(R) + "; __builtin_memcpy(p_, &b_, " + ns + ");");
+            } else {
+                const int src = o == 0x10 ? M : R, dst = o == 0x10 ? R : M;
+                Line("mxq a_ = " + XL(V) + "; const mxq b_ = " + XL(src) + "; __builtin_memcpy(&a_, &b_, " + ns + "); " + XZ(dst, "a_"));
+            }
+            return true;
+        }
+    }
+    SseBin b;
+    if (BinExpr(map, o, pfx, imm, false, b)) {
+        if (L && !b.scalar && !b.wide) return false; // AVX2-only 256-bit integer forms: interpreter
+        const bool wide = L && !b.scalar;
+        std::string pre, lo, hi;
+        if (d.Mem()) {
+            pre = "uint8_t* p_ = " + P(wide ? 32 : b.src, false) + "; ";
+            lo = b.src == 16 ? "mx_vl(p_)" : b.src == 8 ? "(mxq){mx_ld64(p_), 0}" : "(mxq){mx_ld32(p_), 0}";
+            hi = "mx_vl(p_ + 16)";
+        } else {
+            lo = XL(M);
+            hi = YH(M);
+        }
+        if (!wide) {
+            Line(pre + "const mxq a_ = " + XL(V) + "; const mxq b_ = " + lo + "; " + XZ(R, b.e));
+            return true;
+        }
+        SseBin bh;
+        BinExpr(map, o, pfx, imm, true, bh);
+        Line(pre + "mxq lo_, hi_; { const mxq a_ = " + XL(V) + "; const mxq b_ = " + lo + "; lo_ = " + b.e + "; } { const mxq a_ = " + YH(V) +
+             "; const mxq b_ = " + hi + "; hi_ = " + bh.e + "; } " + XS(R, "lo_") + " " + YS(R, "hi_"));
+        return true;
+    }
+    if (map != 1) return false;
+    // vcomiss / vucomiss stay on the step hook: Interp::Simd compares VEX.vvvv (xmm0 when unused) instead of
+    // ModRM.reg, unlike the CPU, and the native code must not diverge from the interpreter.
+    if (o == 0x2A && (pfx == 0xF3 || pfx == 0xF2)) { // vcvtsi2ss / vcvtsi2sd xmm, vvvv, r/m32/64 (VEX.W; VEX.L ignored)
+        const int w = d.W() ? 64 : 32;
+        Line(LoadRm(w, "v_", false) + " " + XZ(R, std::string(pfx == 0xF3 ? "mx_cvtsi2ss(" : "mx_cvtsi2sd(") + XL(V) + ", mx_sx<" + std::to_string(w) + ">(v_))"));
+        return true;
+    }
+    if (L) return false;
+    if (pfx == 0xF3 && o == 0x7E) { // vmovq xmm, xmm/m64
+        if (d.Mem()) Line("uint8_t* p_ = " + P(8, false) + "; " + XZ(R, "(mxq){mx_ld64(p_), 0}"));
+        else Line(XZ(R, "(mxq){(" + XL(M) + ")[0], 0}"));
+        return true;
     }
     if (pfx != 0x66) return false;
-    if (d.map == 2 && o == 0x00) return Bin("mx_pshufb(a_, b_)");
-    if (d.map == 3 && o >= 0x0C && o <= 0x0E) { // blendps / blendpd / pblendw: lane i from src when imm bit i
-        const int lanes = o == 0x0C ? 4 : o == 0x0D ? 2 : 8;
-        const char* t = o == 0x0C ? "mxd" : o == 0x0D ? "mxq" : "mxw";
-        std::string idx;
-        for (int k = 0; k < lanes; ++k) idx += (k ? ", " : "") + std::to_string(((imm >> k) & 1) ? lanes + k : k);
-        return Bin(std::string("(mxq)__builtin_shufflevector((") + t + ")a_, (" + t + ")b_, " + idx + ")");
-    }
-    if (d.map == 3 && o == 0x0F) { // palignr: bytes imm.. of (dst:src)
-        if (imm >= 32) return Bin("(mxq){0, 0}");
-        std::string idx, mask;
-        for (int k = 0; k < 16; ++k) {
-            const int from = int(imm) + k;
-            idx += (k ? ", " : "") + std::to_string(from < 32 ? from : 0);
-            mask += (k ? ", " : "") + std::string(from < 32 ? "0xFF" : "0");
+    switch (o) {
+        case 0x6E: { // vmovd / vmovq xmm, r/m (VEX.W)
+            const int w = d.W() ? 64 : 32;
+            Line(LoadRm(w, "v_", false) + " " + XZ(R, "(mxq){v_, 0}"));
+            return true;
         }
-        return Bin("(mxq)__builtin_shufflevector((mxb)b_, (mxb)a_, " + idx + ") & (mxq)(mxb){" + mask + "}");
+        case 0x7E: { // vmovd / vmovq r/m, xmm
+            const int w = d.W() ? 64 : 32;
+            const std::string v = "(" + XL(R) + ")[0]";
+            if (d.Mem()) Line("uint8_t* p_ = " + P(w / 8, true) + "; " + St(w) + "(p_, " + v + ");");
+            else Line(Wr(d.rm, w, v));
+            return true;
+        }
+        case 0xD6: // vmovq xmm/m64, xmm
+            if (d.Mem()) Line("uint8_t* p_ = " + P(8, true) + "; mx_st64(p_, (" + XL(R) + ")[0]);");
+            else Line(XZ(M, "(mxq){(" + XL(R) + ")[0], 0}"));
+            return true;
+        case 0xD7: // vpmovmskb r32, xmm
+            if (d.Mem()) return false;
+            Line(Wr(d.reg, 32, "mx_pmovmskb(" + XL(M) + ")"));
+            return true;
+        case 0x71: case 0x72: case 0x73: { // shifts by immediate: source r/m, destination vvvv
+            if (d.Mem()) return false;
+            const std::string e = ShiftImmExpr(o, d.reg & 7, imm, XL(M));
+            if (e.empty()) return false;
+            Line(XZ(V, e));
+            return true;
+        }
+        default: return false;
     }
-    return false;
 }
 
 bool FnEmitter::Map1(const struct Insn& d) {
@@ -1225,6 +1413,12 @@ bool FnEmitter::Map1(const struct Insn& d) {
         const int w = Width8(false);
         std::string v = (o >= 0xBE) ? "(uint64_t)mx_sx<" + std::to_string(sw) + ">(b_)" : "b_";
         Line(LoadRm(sw, "b_", false) + " " + Wr(d.reg, w, v));
+        return true;
+    }
+    if (o == 0xC0 || o == 0xC1) { // xadd (lock: guest threads run one at a time, as in the interpreter)
+        const int w = Width8(o == 0xC0);
+        Line(LoadRm(w, "a_", true) + " uint64_t b_ = " + Rd(d.reg, w) + "; uint64_t r_ = mx_add<" + std::to_string(w) + ">(a_, b_, false, MXFA); " +
+             Wr(d.reg, w, "a_") + " " + StoreRm(w, "r_"));
         return true;
     }
     if (o >= 0xC8 && o <= 0xCF) {
@@ -1281,6 +1475,56 @@ MXI mxq mx_xl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i, 
 MXI void mx_xs(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i, &v, 16); }
 MXI mxq mx_vl(const uint8_t* p) { mxq v; __builtin_memcpy(&v, p, 16); return v; }
 MXI void mx_vs(uint8_t* p, mxq v) { __builtin_memcpy(p, &v, 16); }
+// AVX: bits 255:128 of ymm i; a 128-bit VEX write zeroes them (mx_xz).
+MXI mxq mx_yl(X64State& s, int i) { mxq v; __builtin_memcpy(&v, s.ymm + 32 * i + 16, 16); return v; }
+MXI void mx_ys(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i + 16, &v, 16); }
+MXI void mx_xz(X64State& s, int i, mxq v) { __builtin_memcpy(s.ymm + 32 * i, &v, 16); __builtin_memset(s.ymm + 32 * i + 16, 0, 16); }
+static __attribute__((noinline)) void mx_vzu(X64State& s) { for (int i = 0; i < 16; ++i) __builtin_memset(s.ymm + 32 * i + 16, 0, 16); }
+static __attribute__((noinline)) void mx_vza(X64State& s) { __builtin_memset(s.ymm, 0, 32 * 16); }
+// Float arithmetic as Interp::Simd does it: the host IEEE operation (round to nearest even, denormals kept),
+// then x86 NaN rules: a NaN result takes the first NaN source, quieted, else the negative default QNaN.
+typedef float mxf __attribute__((vector_size(16)));
+typedef double mxdf __attribute__((vector_size(16)));
+MXI mxq mx_nanps(mxf r, mxf a, mxf b) {
+    const mxd rn = (mxd)(r != r), an = (mxd)(a != a), bn = (mxd)(b != b);
+    const mxd qa = (mxd)a | 0x00400000u, qb = (mxd)b | 0x00400000u;
+    const mxd fix = (an & qa) | (~an & ((bn & qb) | (~bn & 0xFFC00000u)));
+    return (mxq)((rn & fix) | (~rn & (mxd)r));
+}
+MXI mxq mx_nanpd(mxdf r, mxdf a, mxdf b) {
+    const mxq rn = (mxq)(r != r), an = (mxq)(a != a), bn = (mxq)(b != b);
+    const mxq qa = (mxq)a | 0x0008000000000000ull, qb = (mxq)b | 0x0008000000000000ull;
+    const mxq fix = (an & qa) | (~an & ((bn & qb) | (~bn & 0xFFF8000000000000ull)));
+    return (rn & fix) | (~rn & (mxq)r);
+}
+MXI mxq mx_addps(mxq a, mxq b) { return mx_nanps((mxf)a + (mxf)b, (mxf)a, (mxf)b); }
+MXI mxq mx_subps(mxq a, mxq b) { return mx_nanps((mxf)a - (mxf)b, (mxf)a, (mxf)b); }
+MXI mxq mx_mulps(mxq a, mxq b) { return mx_nanps((mxf)a * (mxf)b, (mxf)a, (mxf)b); }
+MXI mxq mx_divps(mxq a, mxq b) { return mx_nanps((mxf)a / (mxf)b, (mxf)a, (mxf)b); }
+MXI mxq mx_addpd(mxq a, mxq b) { return mx_nanpd((mxdf)a + (mxdf)b, (mxdf)a, (mxdf)b); }
+MXI mxq mx_subpd(mxq a, mxq b) { return mx_nanpd((mxdf)a - (mxdf)b, (mxdf)a, (mxdf)b); }
+MXI mxq mx_mulpd(mxq a, mxq b) { return mx_nanpd((mxdf)a * (mxdf)b, (mxdf)a, (mxdf)b); }
+MXI mxq mx_divpd(mxq a, mxq b) { return mx_nanpd((mxdf)a / (mxdf)b, (mxdf)a, (mxdf)b); }
+// min/max: the first source when it compares less (greater), else the second (NaN, equal or +-0).
+MXI mxq mx_minps(mxq a, mxq b) { const mxd m = (mxd)((mxf)a < (mxf)b); return (mxq)((m & (mxd)a) | (~m & (mxd)b)); }
+MXI mxq mx_maxps(mxq a, mxq b) { const mxd m = (mxd)((mxf)a > (mxf)b); return (mxq)((m & (mxd)a) | (~m & (mxd)b)); }
+MXI mxq mx_minpd(mxq a, mxq b) { const mxq m = (mxq)((mxdf)a < (mxdf)b); return (m & a) | (~m & b); }
+MXI mxq mx_maxpd(mxq a, mxq b) { const mxq m = (mxq)((mxdf)a > (mxdf)b); return (m & a) | (~m & b); }
+// comiss / ucomiss / comisd / ucomisd (x, y: the raw bits of lane 0): ZF PF CF = 111 unordered, else ZF = equal,
+// CF = less; OF SF AF cleared (Interp::Simd clears every arithmetic flag first).
+MXI void mx_comis(bool dbl, uint64_t x, uint64_t y, MXF) {
+    bool un, lt, eq;
+    if (dbl) { double a, b; __builtin_memcpy(&a, &x, 8); __builtin_memcpy(&b, &y, 8); un = a != a || b != b; lt = a < b; eq = a == b; }
+    else { const uint32_t u = (uint32_t)x, v = (uint32_t)y; float a, b; __builtin_memcpy(&a, &u, 4); __builtin_memcpy(&b, &v, 4);
+           un = a != a || b != b; lt = a < b; eq = a == b; }
+    zf = un || eq; cf = un || lt; pf = un; of = false; sf = false; af = false;
+}
+// cvtsi2ss / cvtsi2sd: lane 0 = the signed integer v converted (host rounding: nearest even), the rest of a.
+MXI mxq mx_cvtsi2ss(mxq a, int64_t v) { const float f = (float)v; uint32_t u; __builtin_memcpy(&u, &f, 4); a[0] = (a[0] & ~0xFFFFFFFFull) | u; return a; }
+MXI mxq mx_cvtsi2sd(mxq a, int64_t v) { const double f = (double)v; uint64_t u; __builtin_memcpy(&u, &f, 8); a[0] = u; return a; }
+// Scalar ss/sd: lane 0 of r, the rest of a.
+MXI mxq mx_ss(mxq r, mxq a) { return (mxq)__builtin_shufflevector((mxd)r, (mxd)a, 0, 5, 6, 7); }
+MXI mxq mx_sd(mxq r, mxq a) { return __builtin_shufflevector(r, a, 0, 3); }
 static __attribute__((noinline)) mxq mx_pshufb(mxq a, mxq b) {
     const mxb x = (mxb)a, i = (mxb)b; mxb r;
     for (int k = 0; k < 16; ++k) r[k] = (i[k] & 0x80) ? 0 : x[i[k] & 15];

@@ -2,8 +2,9 @@
 
 // Ahead-of-time x86-64 -> C++ (-> ARM64 with clang) for X64HybridExecutor (docs/x64-aot.md).
 // Functions come from .pdata (RUNTIME_FUNCTION), the entry point, exports, TLS callbacks and
-// `call rel32` targets. Integer GPR code is translated; any other instruction of known length runs
-// in the interpreter through the `step` hook, and the code stays native after it.
+// `call rel32` targets. Integer GPR code and an SSE/AVX subset (legacy and VEX, 128 and 256 bits) are
+// translated; any other instruction of known length runs in the interpreter through the `step` hook, and the
+// code stays native after it.
 
 #include "macky/x64_recomp/pe64_loader.hpp"
 
