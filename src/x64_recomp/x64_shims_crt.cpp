@@ -38,6 +38,7 @@ using R = X64CpuState;
 // winerror.h
 constexpr uint32_t kErrorSuccess = 0;
 constexpr uint32_t kErrorFileNotFound = 2;
+constexpr uint32_t kErrorAccessDenied = 5;
 constexpr uint32_t kErrorInvalidHandle = 6;
 constexpr uint32_t kErrorNotEnoughMemory = 8;
 constexpr uint32_t kErrorInvalidParameter = 87;
@@ -338,6 +339,7 @@ uint32_t MxcsrFromControlWord(uint32_t mx, uint32_t cw) {
 constexpr uint32_t kStatusSuccess = 0x00000000;
 constexpr uint32_t kStatusInvalidHandle = 0xC0000008;
 constexpr uint32_t kStatusInvalidParameter = 0xC000000D;
+constexpr uint32_t kStatusAccessDenied = 0xC0000022;
 constexpr uint32_t kStatusNoMemory = 0xC0000017;
 constexpr uint32_t kStatusConflictingAddresses = 0xC0000018;
 constexpr uint32_t kStatusUnableToFreeVm = 0xC000001A;
@@ -415,7 +417,12 @@ std::vector<uint8_t> SystemProcessInformation(const State& st, X64HybridExecutor
 // process is modelled: any other process handle is STATUS_INVALID_HANDLE, as for a closed handle.
 void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
     using E = X64HybridExecutor;
-    auto self = [](uint64_t h) { return h == kCurrentProcessPseudo; };
+    // The current process: its pseudo handle, or a Process object (NtOpenProcess / OpenProcess / DuplicateHandle).
+    auto self = [st](uint64_t h) {
+        if (h == kCurrentProcessPseudo) return true;
+        auto it = st->handles.find(h);
+        return it != st->handles.end() && it->second->kind == State::KObject::Process;
+    };
 
     // NtAllocateVirtualMemory(Process, PVOID* BaseAddress, ZeroBits, PSIZE_T RegionSize, AllocationType, Protect)
     ex.RegisterSyscall("NtAllocateVirtualMemory", [self](E& e) -> uint32_t {
@@ -558,6 +565,46 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         const uint64_t base = e.SyscallArg(1), len = e.SyscallArg(2);
         if (base == 0) e.InvalidateNativeCode(0, ~0ull);
         else e.InvalidateNativeCode(base, len ? base + len : base + 1);
+        return kStatusSuccess;
+    });
+    // NtOpenProcess(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID). Only this process can be opened (a Process
+    // object, the same as DuplicateHandle(GetCurrentProcess()) makes). System (PID 4, the only other process the guest
+    // sees in SystemProcessInformation) is STATUS_ACCESS_DENIED, as for a non-elevated token; any other id (the idle
+    // process included) is STATUS_INVALID_CID-like STATUS_INVALID_PARAMETER, as OpenProcess reports it.
+    ex.RegisterSyscall("NtOpenProcess", [st](E& e) -> uint32_t {
+        const uint64_t out = e.SyscallArg(0), cid = e.SyscallArg(3);
+        if (!out) return kStatusAccessViolation;
+        if (!cid) return kStatusInvalidParameter;
+        uint64_t pid = 0;
+        if (!e.ReadU64(cid, pid)) return kStatusAccessViolation;
+        uint64_t h = 0;
+        if (pid == X64HybridExecutor::kGuestProcessId) {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Process;
+            h = st->NewHandle(o);
+        } else if (pid == 4) {
+            return kStatusAccessDenied;
+        } else {
+            return kStatusInvalidParameter;
+        }
+        if (!e.WriteU64(out, h)) { st->handles.erase(h); return kStatusAccessViolation; }
+        return kStatusSuccess;
+    });
+    // NtOpenThread(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID): a Thread object for a live guest thread.
+    ex.RegisterSyscall("NtOpenThread", [st](E& e) -> uint32_t {
+        const uint64_t out = e.SyscallArg(0), cid = e.SyscallArg(3);
+        if (!out) return kStatusAccessViolation;
+        if (!cid) return kStatusInvalidParameter;
+        uint64_t tid = 0;
+        if (!e.ReadU64(cid + 8, tid)) return kStatusAccessViolation;
+        bool found = false;
+        for (X64Thread* t : e.Threads()) found = found || t->id == tid;
+        if (!found) return kStatusInvalidParameter;
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Thread;
+        o->thread_id = static_cast<uint32_t>(tid);
+        const uint64_t h = st->NewHandle(o);
+        if (!e.WriteU64(out, h)) { st->handles.erase(h); return kStatusAccessViolation; }
         return kStatusSuccess;
     });
     // NtClose(Handle)
@@ -821,7 +868,6 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
 
 constexpr uint32_t kStatusInvalidDeviceRequest = 0xC0000010;
 constexpr uint32_t kStatusEndOfFile = 0xC0000011;
-constexpr uint32_t kStatusAccessDenied = 0xC0000022;
 constexpr uint32_t kStatusObjectTypeMismatch = 0xC0000024;
 constexpr uint32_t kStatusObjectNameInvalid = 0xC0000033;
 constexpr uint32_t kStatusObjectNameNotFound = 0xC0000034;
@@ -4005,6 +4051,31 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("SetThreadIdealProcessor", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; });
+    // HANDLE OpenProcess(access, inherit, pid) / OpenThread(access, inherit, tid): the same objects as NtOpenProcess /
+    // NtOpenThread (this process; System is ERROR_ACCESS_DENIED; unknown ids ERROR_INVALID_PARAMETER).
+    reg("OpenProcess", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t pid = static_cast<uint32_t>(e.Arg(2));
+        if (pid == X64HybridExecutor::kGuestProcessId) {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Process;
+            Ret(cpu, st->NewHandle(o));
+            return true;
+        }
+        SetLastError(e, pid == 4 ? kErrorAccessDenied : kErrorInvalidParameter);
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("OpenThread", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t tid = static_cast<uint32_t>(e.Arg(2));
+        bool found = false;
+        for (X64Thread* t : e.Threads()) found = found || t->id == tid;
+        if (!found) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Thread;
+        o->thread_id = tid;
+        Ret(cpu, st->NewHandle(o));
+        return true;
+    });
     reg("GetThreadId", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t h = e.Arg(0);
         if (h == kCurrentThreadPseudo) { Ret(cpu, e.CurrentThreadId()); return true; }

@@ -4008,9 +4008,9 @@ void TestExceptions() {
 //    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
 //    an attribute list with the CLIENT_ID): start 0x1437ba798 (param 0) and 0x1437b6740 (param 0x2710), real guest
 //    threads that run and decrypt their own code the same way (see the per-thread summary and the stop below).
-//  - Stop: 461,685,250 steps, Syscall 0x11 (NtOpenProcess, not implemented) from the anti-tamper's `syscall; ret`
-//    gadget at 0x4002106f0, inside initializer 0x14011aecc = _initterm #2030 (2029 of 7112 done; #2029 = 0x140113ea4
-//    finished). NtResetWriteWatch (0x22) now runs (MEM_WRITE_WATCH). An earlier build stopped at UnsupportedImport ucrt!_wcsupr_s (368,591,624 steps), then at the next
+//  - Stop: 462,303,230 steps, UnsupportedImport kernelbase.dll!OpenProcessToken (from 0x1438c7ff0), inside initializer
+//    0x14011aecc = _initterm #2030 (2029 of 7112 done; #2029 = 0x140113ea4 finished). NtOpenProcess (0x11) now runs
+//    (Process object for the guest PID); NtResetWriteWatch (0x22) runs (MEM_WRITE_WATCH). An earlier build stopped at UnsupportedImport ucrt!_wcsupr_s (368,591,624 steps), then at the next
 //    hash-resolved NULL call (386,725,850 steps).
 //  - WinMain is not reached.
 void TestAomRetoldPrologue() {
@@ -4317,15 +4317,19 @@ void TestAomRetoldPrologue() {
         // 90,378 imports dispatched; ~23 s of wall time for the interpreter run (Release, Apple M4 Pro).
         // Past NtResetWriteWatch (MEM_WRITE_WATCH tracking, NtGet/ResetWriteWatch), FindFirstVolumeW, GetUserNameW and
         // GetComputerNameExW, the UCRT case family, the NT volume opens / FSCTL / storage IOCTLs, GetProductInfo,
-        // GetCurrentHwProfileW and NtQuerySystemInformation classes 35, 90 and 103, the run is still in _initterm #2030
-        // (initializer 0x14011aecc). Stop: 461,685,250 steps, 312 #UD (all C000001D, all resumed through NtContinue),
-        // 92,401 imports dispatched, 11,823 heap blocks, the raw syscall 0x11 = NtOpenProcess (from the anti-tamper's
-        // `syscall; ret` gadget at 0x4002106f0), not implemented. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull);
-        assert(r.error.find("NtOpenProcess") != std::string::npos);
+        // GetCurrentHwProfileW, NtQuerySystemInformation classes 35, 90 and 103 and NtOpenProcess (the anti-tamper opens its
+        // own PID from the `syscall; ret` gadget at 0x4002106f0; it gets a Process object), the run is still in _initterm
+        // #2030 (initializer 0x14011aecc). Stop: UnsupportedImport kernelbase.dll!OpenProcessToken (the anti-tamper's
+        // hash-resolved wrapper, called from 0x1438c7ff0, returning to 0x1437904b8), inside the guest call _initterm made;
+        // 462,303,230 steps (461,839,619 on the main thread), 312 #UD (all C000001D, all resumed through NtContinue),
+        // 92,402 imports dispatched, 11,823 heap blocks. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnsupportedImport);
+        assert(r.import_function == "OpenProcessToken" && r.import_caller_rip == 0x1438c7ff0ull);
+        assert(r.error.find("OpenProcessToken") != std::string::npos);
+        assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 461500000ull && r.steps < 462000000ull); // every thread
+        assert(r.steps > 462000000ull && r.steps < 462700000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5419,6 +5423,90 @@ void TestWriteWatch() {
     std::cout << "[x64_hybrid] MEM_WRITE_WATCH: dirty pages, NtGet/ResetWriteWatch, GetWriteWatch/ResetWriteWatch, errors, free OK" << std::endl;
 }
 
+void TestOpenProcessAndThread() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_open_p = FindExport(ex, ntdll, "NtOpenProcess");
+    const uint64_t nt_open_t = FindExport(ex, ntdll, "NtOpenThread");
+    const uint64_t nt_close = FindExport(ex, ntdll, "NtClose");
+    const uint64_t nt_qip = FindExport(ex, ntdll, "NtQueryInformationProcess");
+    assert(nt_open_p && nt_open_t && nt_close && nt_qip);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&] { uint32_t v = 0; assert(ex.ReadU32(ex.Teb() + 0x68, v)); return v; };
+    const uint64_t cid = kData + 0x100, out = kData + 0x180, info = kData + 0x200;
+    auto set_cid = [&](uint64_t pid, uint64_t tid) { ex.WriteU64(cid, pid); ex.WriteU64(cid + 8, tid); ex.WriteU64(out, 0); };
+    auto st32 = [&](uint64_t fn, std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(ex.CallGuest(fn, a)); };
+    auto rd = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+
+    // NtOpenProcess on this process: a handle that every process-taking syscall accepts, like the pseudo handle.
+    set_cid(E::kGuestProcessId, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0);
+    const uint64_t hp = rd(out);
+    assert(hp != 0 && hp != ~0ull);
+    ex.WriteU32(info + 0x80, 0);
+    assert(st32(nt_qip, {hp, 0, info, 0x30, 0}) == 0);
+    assert(rd(info + 0x20) == E::kGuestProcessId);
+    assert(st32(nt_qip, {~0ull, 0, info, 0x30, 0}) == 0);
+    const uint64_t va = ex.VirtualAlloc(0, 0x1000, E::kMemReserve | E::kMemCommit, 0x04);
+    assert(va != 0);
+    const uint64_t nt_read = FindExport(ex, ntdll, "NtReadVirtualMemory");
+    const uint64_t nt_flush = FindExport(ex, ntdll, "NtFlushInstructionCache");
+    const uint64_t nt_prot = FindExport(ex, ntdll, "NtProtectVirtualMemory");
+    ex.WriteU64(info + 0x40, va);
+    ex.WriteU64(info + 0x48, 0x1000);
+    assert(st32(nt_read, {hp, va, info + 0x100, 8, 0}) == 0);
+    assert(st32(nt_flush, {hp, va, 0x100}) == 0);
+    assert(st32(nt_prot, {hp, info + 0x40, info + 0x48, 0x02, info + 0x50}) == 0);
+    assert(st32(nt_close, {hp}) == 0);
+    assert(st32(nt_close, {hp}) == 0xC0000008u);             // closed: no longer a process handle
+    assert(st32(nt_qip, {hp, 0, info, 0x30, 0}) == 0xC0000008u);
+
+    // System (PID 4): ACCESS_DENIED; unknown or idle PID: INVALID_PARAMETER; bad pointers / missing ClientId.
+    set_cid(4, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0xC0000022u && rd(out) == 0);
+    set_cid(0x7777, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0xC000000Du && rd(out) == 0);
+    set_cid(0, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0xC000000Du);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, 0}) == 0xC000000Du);
+    assert(st32(nt_open_p, {0, 0x1FFFFF, 0, cid}) == 0xC0000005u);
+
+    // NtOpenThread: the current thread (usable as a thread handle), an unknown id.
+    set_cid(E::kGuestProcessId, ex.CurrentThreadId());
+    assert(st32(nt_open_t, {out, 0x1FFFFF, 0, cid}) == 0);
+    const uint64_t ht = rd(out);
+    assert(ht != 0 && call("GetThreadId", {ht}) == ex.CurrentThreadId());
+    assert(st32(nt_close, {ht}) == 0);
+    set_cid(E::kGuestProcessId, 0x9998);
+    assert(st32(nt_open_t, {out, 0x1FFFFF, 0, cid}) == 0xC000000Du && rd(out) == 0);
+    assert(st32(nt_open_t, {out, 0x1FFFFF, 0, 0}) == 0xC000000Du);
+
+    // Win32 OpenProcess / OpenThread.
+    const uint64_t wp = call("OpenProcess", {0x1FFFFF, 0, E::kGuestProcessId});
+    assert(wp != 0);
+    assert(st32(nt_qip, {wp, 0, info, 0x30, 0}) == 0);
+    assert(call("CloseHandle", {wp}) == 1);
+    assert(call("OpenProcess", {0x1FFFFF, 0, 4}) == 0 && last_error() == 5);
+    assert(call("OpenProcess", {0x1FFFFF, 0, 0x7777}) == 0 && last_error() == 87);
+    const uint64_t wt = call("OpenThread", {0x1FFFFF, 0, ex.CurrentThreadId()});
+    assert(wt != 0 && call("GetThreadId", {wt}) == ex.CurrentThreadId());
+    assert(call("CloseHandle", {wt}) == 1);
+    assert(call("OpenThread", {0x1FFFFF, 0, 0x9998}) == 0 && last_error() == 87);
+
+    std::cout << "[x64_hybrid] NtOpenProcess/NtOpenThread + OpenProcess/OpenThread: self, System denied, unknown ids, handle reuse OK" << std::endl;
+}
+
 } // namespace loc
 
 int main(int argc, char** argv) {
@@ -5468,6 +5556,7 @@ int main(int argc, char** argv) {
     loc::TestNtVolumeAndIoctl();
     loc::TestVolumeEnumAndComputerName();
     loc::TestWriteWatch();
+    loc::TestOpenProcessAndThread();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }
