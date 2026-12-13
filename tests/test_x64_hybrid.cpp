@@ -4008,9 +4008,9 @@ void TestExceptions() {
 //    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
 //    an attribute list with the CLIENT_ID): start 0x1437ba798 (param 0) and 0x1437b6740 (param 0x2710), real guest
 //    threads that run and decrypt their own code the same way (see the per-thread summary and the stop below).
-//  - Stop: 448,833,927 steps, Syscall 0x22 (NtResetWriteWatch, not implemented) from the anti-tamper's `syscall; ret`
+//  - Stop: 461,685,250 steps, Syscall 0x11 (NtOpenProcess, not implemented) from the anti-tamper's `syscall; ret`
 //    gadget at 0x4002106f0, inside initializer 0x14011aecc = _initterm #2030 (2029 of 7112 done; #2029 = 0x140113ea4
-//    finished). The previous build stopped at UnsupportedImport ucrt!_wcsupr_s (368,591,624 steps), then at the next
+//    finished). NtResetWriteWatch (0x22) now runs (MEM_WRITE_WATCH). An earlier build stopped at UnsupportedImport ucrt!_wcsupr_s (368,591,624 steps), then at the next
 //    hash-resolved NULL call (386,725,850 steps).
 //  - WinMain is not reached.
 void TestAomRetoldPrologue() {
@@ -4267,8 +4267,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 280);
-        assert(exc.nt_continue == 280 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 312);
+        assert(exc.nt_continue == 312 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4315,17 +4315,17 @@ void TestAomRetoldPrologue() {
         // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 368,591,624 in all,
         // 368,338,661 on the main thread alone (368,338,640 + 21 of the TLS callbacks), 96 #UD (40 on the main thread),
         // 90,378 imports dispatched; ~23 s of wall time for the interpreter run (Release, Apple M4 Pro).
-        // Past FindFirstVolumeW, GetUserNameW and GetComputerNameExW, the UCRT case family (_wcsupr_s...), the NT volume
-        // opens / FSCTL / storage IOCTLs, GetProductInfo, GetCurrentHwProfileW and NtQuerySystemInformation classes 35, 90
-        // and 103, _initterm #2029 (0x140113ea4) completes and the run enters #2030 (initializer 0x14011aecc). Stop:
-        // 448,833,927 steps (448,370,316 on the main thread), 280 #UD (all C000001D, all resumed through NtContinue),
-        // 91,979 imports dispatched, 11,812 heap blocks, the raw syscall 0x22 = NtResetWriteWatch (from the anti-tamper's
+        // Past NtResetWriteWatch (MEM_WRITE_WATCH tracking, NtGet/ResetWriteWatch), FindFirstVolumeW, GetUserNameW and
+        // GetComputerNameExW, the UCRT case family, the NT volume opens / FSCTL / storage IOCTLs, GetProductInfo,
+        // GetCurrentHwProfileW and NtQuerySystemInformation classes 35, 90 and 103, the run is still in _initterm #2030
+        // (initializer 0x14011aecc). Stop: 461,685,250 steps, 312 #UD (all C000001D, all resumed through NtContinue),
+        // 92,401 imports dispatched, 11,823 heap blocks, the raw syscall 0x11 = NtOpenProcess (from the anti-tamper's
         // `syscall; ret` gadget at 0x4002106f0), not implemented. WinMain is not reached (_initterm: 2029/7112).
         assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull);
-        assert(r.error.find("NtResetWriteWatch") != std::string::npos);
+        assert(r.error.find("NtOpenProcess") != std::string::npos);
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 448700000ull && r.steps < 449000000ull); // every thread
+        assert(r.steps > 461500000ull && r.steps < 462000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4340,7 +4340,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 5);
-        assert(threads[0]->steps > 448000000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 461000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
         assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos);
@@ -5323,6 +5323,102 @@ void TestVolumeEnumAndComputerName() {
                  "NtQuerySystemInformation 35/90/103 OK" << std::endl;
 }
 
+// MEM_WRITE_WATCH: guest stores mark 4 KiB pages; NtGetWriteWatch / NtResetWriteWatch and the Win32 pair read and clear them.
+void TestWriteWatch() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC6, 0x01, 0x5A, 0xC3}); // mov byte [rcx], 0x5A; ret   (guest store)
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(!ex.HasWriteWatch());
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_get = FindExport(ex, ntdll, "NtGetWriteWatch");
+    const uint64_t nt_reset = FindExport(ex, ntdll, "NtResetWriteWatch");
+    assert(nt_get != 0 && nt_reset != 0);
+    constexpr uint64_t kSelf = ~0ull;
+    const uint64_t arr = kData + 0x100, cnt = kData + 0x200, gran = kData + 0x208;
+    auto nt_get_ww = [&](uint32_t flags, uint64_t base, uint64_t size, uint64_t cap) {
+        ex.WriteU64(cnt, cap);
+        ex.WriteU32(gran, 0);
+        return static_cast<uint32_t>(ex.CallGuest(nt_get, {kSelf, flags, base, size, arr, cnt, gran}));
+    };
+    auto count = [&] { uint64_t n = ~0ull; assert(ex.ReadU64(cnt, n)); return n; };
+    auto page_at = [&](size_t i) { uint64_t v = 0; assert(ex.ReadU64(arr + i * 8, v)); return v; };
+
+    const uint64_t ww = call("VirtualAlloc", {0, 0x10000, E::kMemReserve | E::kMemCommit | E::kMemWriteWatch, 0x04});
+    assert(ww != 0 && ex.HasWriteWatch() && ex.IsWriteWatchRange(ww, 0x10000));
+    const uint64_t plain = call("VirtualAlloc", {0, 0x4000, E::kMemReserve | E::kMemCommit, 0x04});
+    assert(plain != 0 && !ex.IsWriteWatchRange(plain, 0x1000));
+
+    // Nothing written yet; a write into the plain region is not recorded.
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 0);
+    ex.CallGuest(kCode, {plain + 0x10});
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 0);
+
+    // Two stores on two pages (the second at an unaligned offset).
+    ex.CallGuest(kCode, {ww + 0x1004});
+    ex.CallGuest(kCode, {ww + 0x3FFF});
+    ex.CallGuest(kCode, {ww + 0x1008}); // same page again: still one entry
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 2);
+    assert(page_at(0) == ww + 0x1000 && page_at(1) == ww + 0x3000);
+    uint32_t g = 0;
+    assert(ex.ReadU32(gran, g) && g == 4096);
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 2); // no reset: same answer
+    assert(nt_get_ww(0, ww + 0x2000, 0x2000, 16) == 0 && count() == 1 && page_at(0) == ww + 0x3000); // sub-range
+    assert(nt_get_ww(0, ww, 0x10000, 1) == 0 && count() == 1 && page_at(0) == ww + 0x1000);          // capped by the array size
+
+    // WRITE_WATCH_FLAG_RESET clears what it returned.
+    assert(nt_get_ww(1, ww, 0x10000, 16) == 0 && count() == 2);
+    assert(nt_get_ww(1, ww, 0x10000, 16) == 0 && count() == 0);
+
+    // Write again, then NtResetWriteWatch empties it.
+    ex.CallGuest(kCode, {ww + 0x5000});
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 1);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_reset, {kSelf, ww, 0x10000})) == 0);
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 0);
+
+    // Errors: not a write-watch region, range past the region, another process handle.
+    assert(nt_get_ww(0, plain, 0x1000, 16) == 0xC000000Du);
+    assert(nt_get_ww(0, ww, 0x20000, 16) == 0xC000000Du);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_reset, {kSelf, plain, 0x1000})) == 0xC000000Du);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_reset, {0x1234, ww, 0x1000})) == 0xC0000008u);
+
+    // Win32 pair: GetWriteWatch(flags, base, size, addresses, count*, granularity*) / ResetWriteWatch(base, size).
+    ex.CallGuest(kCode, {ww + 0x2000});
+    ex.CallGuest(kCode, {ww + 0x9000});
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {0, ww, 0x10000, arr, cnt, gran})) == 0);
+    assert(count() == 2 && page_at(0) == ww + 0x2000 && page_at(1) == ww + 0x9000);
+    assert(ex.ReadU32(gran, g) && g == 4096);
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {1, ww, 0x10000, arr, cnt, gran})) == 0 && count() == 2);
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {0, ww, 0x10000, arr, cnt, gran})) == 0 && count() == 0);
+    ex.CallGuest(kCode, {ww + 0x7000});
+    assert(static_cast<uint32_t>(call("ResetWriteWatch", {ww, 0x10000})) == 0);
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {0, ww, 0x10000, arr, cnt, gran})) == 0 && count() == 0);
+    ex.WriteU64(cnt, 16);
+    assert(call("GetWriteWatch", {0, plain, 0x1000, arr, cnt, gran}) == 0xFFFFFFFFull);
+    assert(call("ResetWriteWatch", {plain, 0x1000}) == 0xFFFFFFFFull);
+
+    // Releasing the region drops the tracking (and the fast-path flag with it).
+    ex.CallGuest(kCode, {ww + 0x1000});
+    assert(call("VirtualFree", {ww, 0, E::kMemRelease}) == 1);
+    assert(!ex.HasWriteWatch() && !ex.IsWriteWatchRange(ww, 0x1000));
+
+    std::cout << "[x64_hybrid] MEM_WRITE_WATCH: dirty pages, NtGet/ResetWriteWatch, GetWriteWatch/ResetWriteWatch, errors, free OK" << std::endl;
+}
+
 } // namespace loc
 
 int main(int argc, char** argv) {
@@ -5371,6 +5467,7 @@ int main(int argc, char** argv) {
     loc::TestStringCaseFamily();
     loc::TestNtVolumeAndIoctl();
     loc::TestVolumeEnumAndComputerName();
+    loc::TestWriteWatch();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }

@@ -489,10 +489,19 @@ public:
     // (AoMRT_s.exe 0x147147000, step 0x1001000) gets it there.
     static constexpr uint32_t kMemCommit = 0x1000, kMemReserve = 0x2000, kMemDecommit = 0x4000,
                               kMemRelease = 0x8000, kMemFree = 0x10000, kMemPrivate = 0x20000,
-                              kMemImage = 0x1000000, kMemReset = 0x80000, kMemTopDown = 0x100000;
+                              kMemImage = 0x1000000, kMemReset = 0x80000, kMemTopDown = 0x100000,
+                              kMemWriteWatch = 0x00200000;
     static constexpr uint32_t kPageGuard = 0x100; // PAGE_GUARD (one-shot STATUS_GUARD_PAGE_VIOLATION)
     uint64_t VirtualAlloc(uint64_t addr, uint64_t size, uint32_t type, uint32_t protect); // 0 = failure
     bool VirtualFree(uint64_t addr, uint64_t size, uint32_t type);
+    // MEM_WRITE_WATCH: a reservation made with the flag records the 4 KiB pages guest code writes. Zero cost
+    // while no such region exists (has_write_watch_ is the only thing the write paths test).
+    // IsWriteWatchRange: [addr, addr+size) lies inside one write-watch reservation.
+    bool IsWriteWatchRange(uint64_t addr, uint64_t size) const;
+    void ResetWriteWatch(uint64_t addr, uint64_t size); // clears dirty pages in the range
+    // Sorted dirty page bases in the range, at most max_entries; reset = clear the ones returned.
+    std::vector<uint64_t> GetWriteWatch(uint64_t addr, uint64_t size, size_t max_entries, bool reset);
+    bool HasWriteWatch() const { return has_write_watch_; }
     bool VirtualProtect(uint64_t addr, uint64_t size, uint32_t protect, uint32_t* old_protect);
     // Fills a MEMORY_BASIC_INFORMATION (48 bytes) for addr; false when addr is outside every
     // known region (image, stack, TEB/PEB, heap, arena).
@@ -506,11 +515,14 @@ public:
     X64GuestMemory& Memory() { return mem_; }
     bool MapRegion(uint64_t base, uint64_t size, const std::string& name) { return mem_.Map(base, size, name); }
     bool ReadMem(uint64_t va, void* dst, size_t size) const { return mem_.Read(va, dst, size); }
-    bool WriteMem(uint64_t va, const void* src, size_t size) { return mem_.Write(va, src, size); }
+    bool WriteMem(uint64_t va, const void* src, size_t size) {
+        if (has_write_watch_) MarkWriteWatch(va, size);
+        return mem_.Write(va, src, size);
+    }
     bool ReadU32(uint64_t va, uint32_t& out) const { return mem_.Read(va, &out, 4); }
-    bool WriteU32(uint64_t va, uint32_t v) { return mem_.Write(va, &v, 4); }
+    bool WriteU32(uint64_t va, uint32_t v) { return WriteMem(va, &v, 4); }
     bool ReadU64(uint64_t va, uint64_t& out) const { return mem_.Read(va, &out, 8); }
-    bool WriteU64(uint64_t va, uint64_t v) { return mem_.Write(va, &v, 8); }
+    bool WriteU64(uint64_t va, uint64_t v) { return WriteMem(va, &v, 8); }
     std::string ReadCString(uint64_t va, size_t max_len = 512) const;
     bool Push64(uint64_t v);
     bool Pop64(uint64_t& out);
@@ -717,8 +729,12 @@ private:
         uint32_t allocation_protect = 0;
         std::vector<uint32_t> page_state;   // kMemCommit or kMemReserve per page
         std::vector<uint32_t> page_protect;
+        bool write_watch = false;           // MEM_WRITE_WATCH reservation
     };
     std::map<uint64_t, VRegion> vregions_;
+    bool has_write_watch_ = false;          // any live write-watch region (the writers' fast path)
+    std::set<uint64_t> ww_dirty_;           // dirty 4 KiB page bases of write-watch regions
+    void MarkWriteWatch(uint64_t va, size_t size); // records the pages of a guest write inside a watched region
     bool varena_mapped_ = false;
     std::vector<Pe64Section> image_sections_;
     struct LoaderModule {

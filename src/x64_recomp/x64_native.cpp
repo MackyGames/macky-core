@@ -455,9 +455,17 @@ uint8_t* X64HybridExecutor::NativeTranslate(X64State& s, uint64_t va, uint64_t s
     const uint64_t wb = std::max(sb, va & ~(kWindow - 1));
     const uint64_t we = std::min(sb + ssz, (va & ~(kWindow - 1)) + kWindow);
     bool cache = true;
+    if (has_write_watch_) {
+        // Native stores through a cached window would skip the dirty-page record: no window over a watched
+        // region, and every write that reaches here is recorded.
+        if (write) MarkWriteWatch(va, static_cast<size_t>(size));
+        for (const auto& [b, r] : vregions_) {
+            if (r.write_watch && b < we && wb < b + r.size) { cache = false; break; }
+        }
+    }
     if (!guard_pages_.empty()) {
         auto it = guard_pages_.lower_bound(wb & ~(kPageSize - 1));
-        cache = it == guard_pages_.end() || *it >= we;
+        cache = cache && (it == guard_pages_.end() || *it >= we);
     }
     // Writable image pages: no cached window (every access comes back here), and no native write into the
     // bytes of a function that is running natively.

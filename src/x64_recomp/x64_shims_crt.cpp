@@ -435,6 +435,30 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         e.WriteU64(size_p, out_size);
         return kStatusSuccess;
     });
+    // NtResetWriteWatch(Process, BaseAddress, RegionSize)
+    ex.RegisterSyscall("NtResetWriteWatch", [self](E& e) -> uint32_t {
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        const uint64_t base = e.SyscallArg(1), size = e.SyscallArg(2);
+        if (!e.IsWriteWatchRange(base, size)) return kStatusInvalidParameter;
+        e.ResetWriteWatch(base, size);
+        return kStatusSuccess;
+    });
+    // NtGetWriteWatch(Process, Flags, BaseAddress, RegionSize, PVOID* UserAddressArray, PULONG_PTR Entries, PULONG Granularity)
+    ex.RegisterSyscall("NtGetWriteWatch", [self](E& e) -> uint32_t {
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        const uint32_t flags = static_cast<uint32_t>(e.SyscallArg(1));
+        const uint64_t base = e.SyscallArg(2), size = e.SyscallArg(3);
+        const uint64_t array = e.SyscallArg(4), entries_p = e.SyscallArg(5), gran_p = e.SyscallArg(6);
+        if ((flags & ~1u) != 0 || !array || !entries_p || !gran_p || !e.IsWriteWatchRange(base, size)) return kStatusInvalidParameter;
+        uint64_t cap = 0;
+        if (!e.ReadU64(entries_p, cap)) return kStatusAccessViolation;
+        const std::vector<uint64_t> pages = e.GetWriteWatch(base, size, static_cast<size_t>(std::min<uint64_t>(cap, 1u << 20)), (flags & 1u) != 0);
+        for (size_t i = 0; i < pages.size(); ++i) {
+            if (!e.WriteU64(array + i * 8, pages[i])) return kStatusAccessViolation;
+        }
+        if (!e.WriteU64(entries_p, pages.size()) || !e.WriteU32(gran_p, static_cast<uint32_t>(E::kPageSize))) return kStatusAccessViolation;
+        return kStatusSuccess;
+    });
     // NtFreeVirtualMemory(Process, PVOID* BaseAddress, PSIZE_T RegionSize, FreeType)
     ex.RegisterSyscall("NtFreeVirtualMemory", [self](E& e) -> uint32_t {
         const uint64_t base_p = e.SyscallArg(1), size_p = e.SyscallArg(2);
@@ -3380,6 +3404,33 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const bool ok = e.VirtualFree(e.Arg(0), e.Arg(1), static_cast<uint32_t>(e.Arg(2)));
         if (!ok) SetLastError(e, kErrorInvalidParameter);
         Ret(cpu, ok ? 1 : 0);
+        return true;
+    });
+    // GetWriteWatch(flags, base, size, PVOID* addresses, PULONG_PTR count, PULONG granularity): 0 ok, ~0u error
+    reg("GetWriteWatch", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(0));
+        const uint64_t base = e.Arg(1), size = e.Arg(2), array = e.Arg(3), count_p = e.Arg(4), gran_p = e.Arg(5);
+        uint64_t cap = 0;
+        if ((flags & ~1u) != 0 || !array || !count_p || !gran_p || !e.IsWriteWatchRange(base, size) || !e.ReadU64(count_p, cap)) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0xFFFFFFFFull);
+            return true;
+        }
+        const auto pages = e.GetWriteWatch(base, size, static_cast<size_t>(std::min<uint64_t>(cap, 1u << 20)), (flags & 1u) != 0);
+        for (size_t i = 0; i < pages.size(); ++i) e.WriteU64(array + i * 8, pages[i]);
+        e.WriteU64(count_p, pages.size());
+        e.WriteU32(gran_p, static_cast<uint32_t>(X64HybridExecutor::kPageSize));
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("ResetWriteWatch", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.IsWriteWatchRange(e.Arg(0), e.Arg(1))) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0xFFFFFFFFull);
+            return true;
+        }
+        e.ResetWriteWatch(e.Arg(0), e.Arg(1));
+        Ret(cpu, 0);
         return true;
     });
     reg("VirtualProtect", [](X64CpuState& cpu, X64HybridExecutor& e) {

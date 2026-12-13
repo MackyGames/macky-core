@@ -332,6 +332,7 @@ private:
     }
     void Store(uint64_t va, uint64_t v, int size) {
         if (!ex_.guard_pages_.empty()) GuardCheck(va, static_cast<size_t>(size), 1);
+        if (ex_.has_write_watch_) ex_.MarkWriteWatch(va, static_cast<size_t>(size));
         if (!ex_.mem_.Write(va, &v, static_cast<size_t>(size))) MemFault(va, size, true);
     }
     void LoadBytes(uint64_t va, void* dst, size_t n) {
@@ -340,6 +341,7 @@ private:
     }
     void StoreBytes(uint64_t va, const void* src, size_t n) {
         if (!ex_.guard_pages_.empty()) GuardCheck(va, n, 1);
+        if (ex_.has_write_watch_) ex_.MarkWriteWatch(va, n);
         if (!ex_.mem_.Write(va, src, n)) MemFault(va, n, true);
     }
     void Push(uint64_t v) {
@@ -2500,6 +2502,8 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     heap_free_.clear();
     heap_class_.clear();
     vregions_.clear();
+    has_write_watch_ = false;
+    ww_dirty_.clear();
     varena_mapped_ = false;
     image_sections_.clear();
     image_size_ = 0;
@@ -4203,6 +4207,8 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
         VRegion r;
         r.size = len;
         r.allocation_protect = protect;
+        r.write_watch = (type & kMemWriteWatch) != 0;
+        if (r.write_watch) has_write_watch_ = true;
         const size_t pages = static_cast<size_t>(len / kPageSize);
         r.page_state.assign(pages, commit ? kMemCommit : kMemReserve);
         r.page_protect.assign(pages, commit ? protect : 0);
@@ -4242,7 +4248,16 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
         } else if (uint8_t* p = mem_.Translate(it->first, r.size)) {
             std::memset(p, 0, r.size);
         }
-        vregions_.erase(it);
+        if (r.write_watch) {
+            ww_dirty_.erase(ww_dirty_.lower_bound(it->first), ww_dirty_.lower_bound(it->first + r.size));
+            vregions_.erase(it);
+            has_write_watch_ = false;
+            for (const auto& kv : vregions_) {
+                if (kv.second.write_watch) { has_write_watch_ = true; break; }
+            }
+        } else {
+            vregions_.erase(it);
+        }
         return true;
     }
     if (type & kMemDecommit) {
@@ -4259,6 +4274,38 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
         return true;
     }
     return false;
+}
+
+void X64HybridExecutor::MarkWriteWatch(uint64_t va, size_t size) {
+    if (size == 0) return;
+    auto it = vregions_.upper_bound(va);
+    if (it == vregions_.begin()) return;
+    --it;
+    if (!it->second.write_watch) return;
+    const uint64_t end = std::min<uint64_t>(va + size, it->first + it->second.size);
+    for (uint64_t p = va & ~(kPageSize - 1); p < end; p += kPageSize) ww_dirty_.insert(p);
+}
+
+bool X64HybridExecutor::IsWriteWatchRange(uint64_t addr, uint64_t size) const {
+    if (size == 0 || addr + size < addr) return false;
+    auto it = vregions_.upper_bound(addr);
+    if (it == vregions_.begin()) return false;
+    --it;
+    return it->second.write_watch && addr + size <= it->first + it->second.size;
+}
+
+void X64HybridExecutor::ResetWriteWatch(uint64_t addr, uint64_t size) {
+    ww_dirty_.erase(ww_dirty_.lower_bound(addr & ~(kPageSize - 1)), ww_dirty_.lower_bound(addr + size));
+}
+
+std::vector<uint64_t> X64HybridExecutor::GetWriteWatch(uint64_t addr, uint64_t size, size_t max_entries, bool reset) {
+    std::vector<uint64_t> out;
+    auto first = ww_dirty_.lower_bound(addr & ~(kPageSize - 1));
+    auto last = ww_dirty_.lower_bound(addr + size);
+    auto it = first;
+    for (; it != last && out.size() < max_entries; ++it) out.push_back(*it);
+    if (reset) ww_dirty_.erase(first, it);
+    return out;
 }
 
 bool X64HybridExecutor::VirtualProtect(uint64_t addr, uint64_t size, uint32_t protect, uint32_t* old_protect) {
