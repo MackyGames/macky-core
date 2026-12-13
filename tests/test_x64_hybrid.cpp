@@ -2408,8 +2408,11 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
     // before this point, until they block on their events). The synthetic kernel32 / kernelbase exports (walked by the
     // anti-tamper's export-hash lookups) moved the point from 13,209,996 to ~13,276,4xx. Budgets 13276424..13276428 stop
     // in 0x1438b7xxx with rbx intact and the flag settled with the host origin, and 13276426..13276428 with the old
-    // origin (which runs two steps behind); 13276426 is the one used. Neighbours leave rbx within a few steps.
-    X64RunResult r = ex.RunFromEntry(13276426);
+    // origin (which runs two steps behind); 13276426 was the one used. The privilege family (five more synthetic advapi32
+    // exports for the anti-tamper's export-hash walks: LookupPrivilegeValueW/A, LookupPrivilegeNameW/A,
+    // AdjustTokenPrivileges) moved the point by ~1,950 steps: budgets 13278378..13278380 stop in 0x1438b7xxx with rbx
+    // intact; 13278379 is the one used. Neighbours leave rbx or the range within a few steps.
+    X64RunResult r = ex.RunFromEntry(13278379);
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x1438b7000ull && r.rip < 0x1438b8000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdf8ull);
     uint8_t flag = 0xEE;
@@ -4267,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 312);
-        assert(exc.nt_continue == 312 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 317);
+        assert(exc.nt_continue == 317 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4322,20 +4325,23 @@ void TestAomRetoldPrologue() {
         // #2030 (initializer 0x14011aecc). OpenProcessToken (the anti-tamper's hash-resolved wrapper, called from
         // 0x1438c7ff0) now has a shim (process token + SID family: OpenProcessToken, OpenThreadToken, GetTokenInformation,
         // IsValidSid... in x64_shims_crt.cpp); the token handle comes back and ~1.2M steps of the anti-tamper run on.
-        // Stop: UnhandledException C0000005 at rip 0x0, inside the guest call _initterm made, 464,710,954 steps
-        // (464,247,343 on the main thread), 312 #UD (all C000001D, all NtContinue), 92,415 imports dispatched, 11,823 heap
-        // blocks. The call: 0x14379051d -> wrapper 0x1438c7cd0 (returns to 0x143790522), which resolves by name hash
-        // 0xdb20957f2fa27a34 (= advapi32!LookupPrivilegeValueW; hash FNV-1a-like, seed 0x811c9dc5, prime 0x01000193, ASCII
-        // lowercased) over the loader modules' exports, finds nothing and calls NULL with (NULL, &name, &luid). Next
-        // wall: LookupPrivilegeValueW is neither a shim nor in the synthetic advapi32 / kernelbase export list.
+        // Stop: Syscall 0x2a (NtSetInformationProcess) not implemented, at the `syscall; ret` gadget 0x4002106f0, inside the
+        // guest call _initterm made, 466,532,144 steps (466,068,533 on the main thread), 317 #UD (all C000001D, all
+        // NtContinue), 92,450 imports dispatched, 11,823 heap blocks. The call: ProcessHandle -1, class 0x28
+        // (ProcessInstrumentationCallback), info 0x7f0ffc30, length 0x10. It follows the privilege family
+        // (LookupPrivilegeValueW / A, LookupPrivilegeNameW / A, AdjustTokenPrivileges in x64_shims_crt.cpp, exported by the
+        // synthetic advapi32): the anti-tamper's hash-resolved LookupPrivilegeValueW (hash 0xdb20957f2fa27a34, wrapper
+        // 0x1438c7cd0, from 0x14379051d) and AdjustTokenPrivileges now answer (SeDebugPrivilege = LUID 20, then
+        // ERROR_NOT_ALL_ASSIGNED on a non-elevated token). Next wall: NtSetInformationProcess(ProcessInstrumentationCallback).
         // WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnhandledException);
-        assert(r.error.find("0xc0000005 at 0x0") != std::string::npos);
+        assert(r.reason == X64StopReason::Syscall);
+        assert(r.error.find("0x2a") != std::string::npos && r.error.find("NtSetInformationProcess") != std::string::npos);
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
+        assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 464400000ull && r.steps < 465100000ull); // every thread
+        assert(r.steps > 466200000ull && r.steps < 466900000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5603,6 +5609,43 @@ void TestProcessTokenAndSid() {
     assert(sid != 0 && call("GetLengthSid", {sid}) == 16 && rd32(sid + 8) == 32 && rd32(sid + 12) == 544);
     assert(call("ConvertSidToStringSidA", {sid, strp}) == 1);
     assert(call("FreeSid", {sid}) == 0);
+
+    // Privileges: LookupPrivilegeValueW/A, LookupPrivilegeNameW, AdjustTokenPrivileges.
+    const uint64_t luidp = kData + 0x500, namep = kData + 0x540, outn = kData + 0x600, cchp = kData + 0x5C0;
+    auto put_w = [&](uint64_t va, const char* s) {
+        uint64_t i = 0;
+        for (; s[i]; ++i) { const uint16_t ch = static_cast<uint8_t>(s[i]); ex.WriteMem(va + 2 * i, &ch, 2); }
+        const uint16_t z = 0; ex.WriteMem(va + 2 * i, &z, 2);
+    };
+    put_w(namep, "sedebugprivilege"); // case-insensitive
+    assert(call("LookupPrivilegeValueW", {0, namep, luidp}) == 1 && rd32(luidp) == 20 && rd32(luidp + 4) == 0 && last_error() == 0);
+    ex.WriteMem(namep, "SeChangeNotifyPrivilege", 24);
+    assert(call("LookupPrivilegeValueA", {0, namep, luidp}) == 1 && rd32(luidp) == 23);
+    put_w(namep, "SeBogusPrivilege");
+    assert(call("LookupPrivilegeValueW", {0, namep, luidp}) == 0 && last_error() == 1313);
+    assert(call("LookupPrivilegeValueW", {0, 0, luidp}) == 0 && last_error() == 87);
+    assert(call("LookupPrivilegeValueW", {0, namep, 0}) == 0 && last_error() == 87);
+    ex.WriteU32(luidp, 20); ex.WriteU32(luidp + 4, 0);
+    ex.WriteU32(cchp, 4);
+    assert(call("LookupPrivilegeNameW", {0, luidp, outn, cchp}) == 0 && last_error() == 122 && rd32(cchp) == 17);
+    ex.WriteU32(cchp, 17);
+    assert(call("LookupPrivilegeNameW", {0, luidp, outn, cchp}) == 1 && rd32(cchp) == 16);
+    std::u16string pn;
+    for (uint64_t p = outn;; p += 2) { uint16_t ch = 0; assert(ex.ReadMem(p, &ch, 2)); if (!ch) break; pn.push_back(ch); }
+    assert(pn == u"SeDebugPrivilege");
+    ex.WriteU32(cchp, 17);
+    assert(call("LookupPrivilegeNameA", {0, luidp, outn, cchp}) == 1 && rd32(cchp) == 16);
+    ex.WriteU32(luidp, 99);
+    assert(call("LookupPrivilegeNameW", {0, luidp, outn, cchp}) == 0 && last_error() == 1313);
+    // TOKEN_PRIVILEGES { Count = 1, { LUID 20, Attributes SE_PRIVILEGE_ENABLED } }
+    const uint64_t tp = kData + 0x680;
+    ex.WriteU32(tp, 1); ex.WriteU32(tp + 4, 20); ex.WriteU32(tp + 8, 0); ex.WriteU32(tp + 12, 2);
+    ex.WriteU32(retlen, 0xFFFF);
+    assert(call("AdjustTokenPrivileges", {tok, 0, tp, 0, 0, 0}) == 1 && last_error() == 1300);
+    assert(call("AdjustTokenPrivileges", {tok, 0, tp, 16, buf, retlen}) == 1 && last_error() == 1300 && rd32(buf) == 0 && rd32(retlen) == 4);
+    ex.WriteU32(tp + 4, 23);
+    assert(call("AdjustTokenPrivileges", {tok, 0, tp, 0, 0, 0}) == 1 && last_error() == 0);
+    assert(call("AdjustTokenPrivileges", {0x7777, 0, tp, 0, 0, 0}) == 0 && last_error() == 6);
 
     assert(call("CloseHandle", {tok}) == 1);
     assert(info(20, 4, out2) == 0 && last_error() == 6); // closed token

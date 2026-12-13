@@ -4216,6 +4216,94 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, 1);
         return true;
     });
+    // Privilege family: the standard names and their canonical LUID LowPart (HighPart 0).
+    struct PrivEntry { const char* name; uint32_t luid; };
+    static const PrivEntry kPrivs[] = {
+        {"SeCreateTokenPrivilege", 2}, {"SeAssignPrimaryTokenPrivilege", 3}, {"SeLockMemoryPrivilege", 4},
+        {"SeIncreaseQuotaPrivilege", 5}, {"SeMachineAccountPrivilege", 6}, {"SeTcbPrivilege", 7},
+        {"SeSecurityPrivilege", 8}, {"SeTakeOwnershipPrivilege", 9}, {"SeLoadDriverPrivilege", 10},
+        {"SeSystemProfilePrivilege", 11}, {"SeSystemtimePrivilege", 12}, {"SeProfileSingleProcessPrivilege", 13},
+        {"SeIncreaseBasePriorityPrivilege", 14}, {"SeCreatePagefilePrivilege", 15}, {"SeCreatePermanentPrivilege", 16},
+        {"SeBackupPrivilege", 17}, {"SeRestorePrivilege", 18}, {"SeShutdownPrivilege", 19},
+        {"SeDebugPrivilege", 20}, {"SeAuditPrivilege", 21}, {"SeSystemEnvironmentPrivilege", 22},
+        {"SeChangeNotifyPrivilege", 23}, {"SeRemoteShutdownPrivilege", 24}, {"SeUndockPrivilege", 25},
+        {"SeManageVolumePrivilege", 28}, {"SeImpersonatePrivilege", 29}, {"SeCreateGlobalPrivilege", 30},
+    };
+    auto priv_by_name = [](const std::string& n, uint32_t& luid) {
+        auto lower = [](std::string s) { for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s; };
+        const std::string ln = lower(n);
+        for (const PrivEntry& p : kPrivs) if (lower(p.name) == ln) { luid = p.luid; return true; }
+        return false;
+    };
+    auto lookup_value = [priv_by_name](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t name_p = e.Arg(1), luid_p = e.Arg(2);
+        if (!name_p || !luid_p) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::string n;
+        if (wide) { for (char16_t ch : ReadW(e, name_p, 256)) n.push_back(ch < 0x80 ? static_cast<char>(ch) : '?'); }
+        else n = e.ReadCString(name_p, 256);
+        uint32_t luid = 0;
+        if (!priv_by_name(n, luid)) { SetLastError(e, 1313); Ret(cpu, 0); return true; } // ERROR_NO_SUCH_PRIVILEGE
+        e.WriteU32(luid_p, luid);
+        e.WriteU32(luid_p + 4, 0);
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("LookupPrivilegeValueW", [lookup_value](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_value(cpu, e, true); });
+    reg("LookupPrivilegeValueA", [lookup_value](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_value(cpu, e, false); });
+    // BOOL LookupPrivilegeName(LPCSTR system, PLUID, LPSTR name, LPDWORD cchName): *cchName excludes the NUL on success,
+    // includes it when the buffer is too small.
+    auto lookup_name = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t luid_p = e.Arg(1), out = e.Arg(2), cch_p = e.Arg(3);
+        uint32_t lo = 0, hi = 0, cch = 0;
+        if (!luid_p || !cch_p || !e.ReadU32(luid_p, lo) || !e.ReadU32(luid_p + 4, hi) || !e.ReadU32(cch_p, cch)) {
+            SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true;
+        }
+        const char* found = nullptr;
+        if (hi == 0) for (const PrivEntry& p : kPrivs) if (p.luid == lo) { found = p.name; break; }
+        if (!found) { SetLastError(e, 1313); Ret(cpu, 0); return true; }
+        const uint32_t len = static_cast<uint32_t>(std::strlen(found));
+        if (!out || cch < len + 1) {
+            e.WriteU32(cch_p, len + 1);
+            SetLastError(e, kErrorInsufficientBuffer);
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            for (uint32_t i = 0; i <= len; ++i) { const uint16_t ch = static_cast<uint8_t>(found[i]); e.WriteMem(out + 2ull * i, &ch, 2); }
+        } else {
+            e.WriteMem(out, found, len + 1);
+        }
+        e.WriteU32(cch_p, len);
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("LookupPrivilegeNameW", [lookup_name](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_name(cpu, e, true); });
+    reg("LookupPrivilegeNameA", [lookup_name](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_name(cpu, e, false); });
+    // BOOL AdjustTokenPrivileges(Token, DisableAll, NewState, BufferLength, PreviousState, ReturnLength): a non-elevated
+    // token holds only SeChangeNotifyPrivilege, so anything else succeeds with ERROR_NOT_ALL_ASSIGNED.
+    reg("AdjustTokenPrivileges", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::Token) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        const bool disable_all = (e.Arg(1) & 0xFFFFFFFFu) != 0;
+        const uint64_t news = e.Arg(2), prev = e.Arg(4), ret_p = e.Arg(5);
+        const uint32_t buflen = static_cast<uint32_t>(e.Arg(3));
+        uint32_t count = 0;
+        bool not_all = false;
+        if (!disable_all && news && e.ReadU32(news, count)) {
+            if (count > 64) count = 64;
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t lo = 0;
+                if (!e.ReadU32(news + 4 + 12ull * i, lo) || lo != 23) { not_all = true; break; }
+            }
+        }
+        if (prev && buflen >= 4) e.WriteU32(prev, 0);
+        if (ret_p) e.WriteU32(ret_p, 4);
+        SetLastError(e, not_all ? 1300 : 0); // ERROR_NOT_ALL_ASSIGNED
+        Ret(cpu, 1);
+        return true;
+    });
     // BOOL AllocateAndInitializeSid(PSID_IDENTIFIER_AUTHORITY, BYTE count, DWORD sub0..sub7, PSID*): a heap block.
     reg("AllocateAndInitializeSid", [](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t auth_p = e.Arg(0), out_p = e.Arg(10);

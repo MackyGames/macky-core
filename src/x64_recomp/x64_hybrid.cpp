@@ -2711,7 +2711,9 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
         for (; *extra; ++extra) m.exports.push_back(*extra);
     }
     if (m.name == "advapi32.dll") {
-        for (const char* f : {"GetCurrentHwProfileW", "GetCurrentHwProfileA"}) m.exports.push_back(f);
+        for (const char* f : {"GetCurrentHwProfileW", "GetCurrentHwProfileA", "LookupPrivilegeValueW",
+                               "LookupPrivilegeValueA", "AdjustTokenPrivileges", "LookupPrivilegeNameW",
+                               "LookupPrivilegeNameA"}) m.exports.push_back(f);
     }
     // Exception family (x64_exceptions.cpp): VEH, RaiseException, unwinding, NtContinue's neighbours.
     if (const char* const* extra = X64ExceptionExports(m.name.c_str())) {
