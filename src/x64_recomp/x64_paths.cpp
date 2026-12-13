@@ -29,6 +29,28 @@ bool StartsWithComponent(const std::string& s, const std::string& prefix, std::s
     return true;
 }
 
+// Device/link names a real bare-metal Windows does not have: hypervisor, VM-guest-tools and sandbox
+// drivers. Games and anti-tamper probe them (\\.\VBoxMiniRdrDN, \??\GLOBALROOT\device\vmsmb ...) to
+// detect a VM; on the machine we present they are simply absent. Exact names plus the driver families
+// that publish several devices (vbox*, vmware*, qemu*). Anything else stays "not modelled".
+bool IsAbsentVirtualizationDevice(const std::string& name) {
+    static const char* const kExact[] = {"vmsmb", "vmbus", "vmci", "vmmouse", "vmhgfs", "vmx86", "hgfs", "sbiedrv",
+                                         "sbiedll", "hvsocket", "vmgenerationcounter", "prl_tg", "prl_pv"};
+    static const char* const kPrefix[] = {"vbox", "vmware", "qemu"};
+    const std::string n = LowerAscii(name);
+    for (const char* e : kExact) if (n == e) return true;
+    for (const char* p : kPrefix) if (n.rfind(p, 0) == 0) return true;
+    return false;
+}
+
+// First component of "\name[\more]" ("" when it is not of that shape); *deeper = there is a "\more".
+std::string FirstComponent(const std::string& s, bool* deeper) {
+    if (s.size() < 2 || s[0] != '\\') return std::string();
+    const size_t j = s.find('\\', 1);
+    if (deeper) *deeper = j != std::string::npos && j + 1 < s.size();
+    return s.substr(1, j == std::string::npos ? std::string::npos : j - 1);
+}
+
 bool IsDriveLetter(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
 
 // Collapses "." / ".." / empty components of a backslash-separated tail (no root), keeping a
@@ -262,6 +284,14 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
                 continue;
             }
             if (StartsWithComponent(rest, "UNC", after)) return not_modelled("UNC path " + nt_name);
+            {
+                bool deeper = false;
+                if (IsAbsentVirtualizationDevice(FirstComponent("\\" + rest, &deeper))) {
+                    r.status = deeper ? GuestFileLookup::PathNotFound : GuestFileLookup::NameNotFound;
+                    r.absent_device = true;
+                    return r;
+                }
+            }
             return not_modelled("DOS device " + rest.substr(0, rest.find('\\')));
         }
         if (StartsWithComponent(s, kNtDeviceForDriveC, rest)) {
@@ -272,6 +302,19 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
             }
             dos = "C:" + rest;
             break;
+        }
+        {
+            // \Device\<name>: an absent VM/hypervisor/sandbox device. \Device exists, so the last
+            // component missing is NAME_NOT_FOUND; a path through the missing device is PATH_NOT_FOUND.
+            std::string dev_rest;
+            if (StartsWithComponent(s, "\\Device", dev_rest) && !dev_rest.empty()) {
+                bool deeper = false;
+                if (IsAbsentVirtualizationDevice(FirstComponent(dev_rest, &deeper))) {
+                    r.status = deeper ? GuestFileLookup::PathNotFound : GuestFileLookup::NameNotFound;
+                    r.absent_device = true;
+                    return r;
+                }
+            }
         }
         return not_modelled("NT namespace of " + s);
     }

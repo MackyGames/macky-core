@@ -1240,7 +1240,7 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
             return kStatusSuccess;
         }
         if (f.status != GuestFileLookup::Found) {
-            if (f.status == GuestFileLookup::NameNotFound && disposition != 1 && disposition != 4) {
+            if (f.status == GuestFileLookup::NameNotFound && !f.absent_device && disposition != 1 && disposition != 4) {
                 // FILE_SUPERSEDE / FILE_CREATE / FILE_OPEN_IF / FILE_OVERWRITE_IF would create it.
                 e.StopSyscall("creating " + nt + " not modelled (the host view is read-only)");
                 return 0;

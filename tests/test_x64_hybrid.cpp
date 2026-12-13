@@ -1058,6 +1058,34 @@ void TestNtFileIo() {
             {"relative\\f.bin", L::PathSyntaxBad},
             {"\\??\\UNC\\srv\\share\\f", L::NotModelled},
             {"\\Device\\HarddiskVolume7\\x", L::NotModelled},
+            // VM / hypervisor / sandbox devices a bare-metal Windows does not have: absent, not "not modelled".
+            {"\\??\\GLOBALROOT\\device\\vmsmb", L::NameNotFound},
+            {"\\Device\\VmSmb", L::NameNotFound},
+            {"\\Device\\vmbus", L::NameNotFound},
+            {"\\Device\\VBoxGuest", L::NameNotFound},
+            {"\\Device\\VBoxMiniRdrDN", L::NameNotFound},
+            {"\\Device\\VBoxMouse", L::NameNotFound},
+            {"\\Device\\VBoxVideo", L::NameNotFound},
+            {"\\Device\\HGFS", L::NameNotFound},
+            {"\\Device\\vmci", L::NameNotFound},
+            {"\\Device\\vmmouse", L::NameNotFound},
+            {"\\Device\\VMware", L::NameNotFound},
+            {"\\Device\\vmwareballoon", L::NameNotFound},
+            {"\\Device\\SbieDrv", L::NameNotFound},
+            {"\\Device\\QEMU0001", L::NameNotFound},
+            {"\\??\\GLOBALROOT\\Device\\VBoxGuest", L::NameNotFound},
+            {"\\GLOBAL??\\GLOBALROOT\\device\\vmsmb", L::NameNotFound},
+            {"\\??\\VBoxMiniRdrDN", L::NameNotFound},
+            {"\\??\\HGFS", L::NameNotFound},
+            {"\\??\\vmci", L::NameNotFound},
+            {"\\Device\\vmsmb\\pipe", L::PathNotFound},
+            // Real but unmodelled namespaces keep being detected (never silently "absent").
+            {"\\Device\\vmsmbx", L::NotModelled},
+            {"\\Device\\KsecDD", L::NotModelled},
+            {"\\Device\\Harddisk0\\DR0", L::NotModelled},
+            {"\\??\\PhysicalDrive0", L::NotModelled},
+            {"\\??\\GLOBALROOT\\Device\\Null", L::NotModelled},
+            {"\\Device", L::NotModelled},
             {"\\??\\C:", L::VolumeDevice},
             {"\\Device\\HarddiskVolume3", L::VolumeDevice},
         };
@@ -4258,7 +4286,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 13 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 14 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4270,8 +4298,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 532);
-        assert(exc.nt_continue == 532 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 570);
+        assert(exc.nt_continue == 570 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4397,7 +4425,15 @@ void TestAomRetoldPrologue() {
         // VM-SMB device, probed like the other \.\GLOBALROOT\Device paths), on the main thread inside the same EnumDisplayMonitors
         // callback: 667,334,289 steps (655,037,356 on the main thread, runnable), 532 #UD (all C000001D, all NtContinue), 96,043 imports
         // dispatched, 11,980 heap blocks, 8 threads, NtCreateFile opens = 13. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.error.find("vmsmb") != std::string::npos);
+        // The Hyper-V VM-SMB device is absent, as on a bare-metal Windows (GuestPathMap::FromNt: NAME_NOT_FOUND, whatever the
+        // disposition; the other VM/hypervisor/sandbox device names are the same family, TestPaths). The probe is the only
+        // device AoM opens in this stretch. The run goes on ~55.4M steps. New stop: Syscall 0x4 (NtCreateFile) at 0x4002106f0,
+        // "alternate data stream in \??\GLOBALROOT\Device\HarddiskVolume3\...\AoMRT_s.exe:1 not modelled" (an NTFS stream
+        // ":1" of the game's own exe, a different family from the device probes), on the main thread: 722,707,548 steps
+        // (710,197,474 on the main thread, runnable), 570 #UD (all C000001D, all NtContinue), 98,706 imports dispatched, 12,021 heap
+        // blocks, 8 threads, NtCreateFile opens = 14. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.error.find("alternate data stream") != std::string::npos &&
+               r.error.find("AoMRT_s.exe:1") != std::string::npos);
         assert(called("mbstowcs_s"));
         assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
@@ -4407,7 +4443,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 666500000ull && r.steps < 668000000ull); // every thread
+        assert(r.steps > 722000000ull && r.steps < 723500000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4422,7 +4458,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 654500000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 709500000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
