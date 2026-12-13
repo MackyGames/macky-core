@@ -98,7 +98,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, Process } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -754,6 +754,30 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         std::vector<uint8_t> data;
         switch (cls) {
             case 5: data = SystemProcessInformation(*st, e, out); break; // SystemProcessInformation
+            case 35: // SystemKernelDebuggerInformation: { DebuggerEnabled=0, DebuggerNotPresent=1 }
+                data = {0, 1};
+                break;
+            case 90: { // SystemBootEnvironmentInformation (32 bytes)
+                data.assign(32, 0);
+                struct statfs sfs {};
+                if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0x5e6f7081; }
+                const uint32_t a = static_cast<uint32_t>(sfs.f_fsid.val[0]);
+                const uint32_t b = static_cast<uint32_t>(sfs.f_fsid.val[1]);
+                std::memcpy(&data[0], &a, 4);
+                std::memcpy(&data[4], &b, 4);
+                std::memcpy(&data[8], &a, 4);
+                std::memcpy(&data[12], &b, 4);
+                const uint32_t fw_uefi = 2; // FirmwareTypeUefi
+                std::memcpy(&data[16], &fw_uefi, 4);
+                break;
+            }
+            case 103: { // SystemCodeIntegrityInformation (8 bytes)
+                data.assign(8, 0);
+                const uint32_t sz = 8, opts = 1; // CODEINTEGRITY_OPTION_ENABLED
+                std::memcpy(&data[0], &sz, 4);
+                std::memcpy(&data[4], &opts, 4);
+                break;
+            }
             default:
                 e.StopSyscall("SystemInformationClass " + std::to_string(cls) + " not modelled");
                 return 0;
@@ -1567,6 +1591,7 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::Section: return "section";
         case State::KObject::File: return "file";
         case State::KObject::Volume: return "volume";
+        case State::KObject::VolumeFind: return "volume-find";
         case State::KObject::Process: return "process";
     }
     return "object";
@@ -4067,6 +4092,255 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, d.size());
         return true;
     });
+
+    // ---- kernel32: volume enumeration & drive info family ----
+    auto volume_guid_path = []() {
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0x5e6f7081; }
+        const uint32_t a = static_cast<uint32_t>(sfs.f_fsid.val[0]);
+        const uint32_t b = static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "\\\\?\\Volume{%08x-%04x-4%03x-8%03x-%08x%04x}\\",
+                      a ? a : 0x1a2b3c4du, static_cast<unsigned>(b & 0xFFFFu),
+                      static_cast<unsigned>((b >> 16) & 0x0FFFu), static_cast<unsigned>((a >> 4) & 0x0FFFu),
+                      b ? b : 0x5e6f7081u, static_cast<unsigned>((a >> 16) & 0xFFFFu));
+        return std::string(buf);
+    };
+    auto find_first_vol = [st, volume_guid_path](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(0);
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(1));
+        const std::string path = volume_guid_path();
+        if (!out || cch < path.size() + 1) {
+            SetLastError(e, 206); // ERROR_FILENAME_EXCED_RANGE
+            Ret(cpu, ~0ull); // INVALID_HANDLE_VALUE
+            return true;
+        }
+        if (wide) {
+            const std::u16string w = Widen(path);
+            e.WriteMem(out, w.c_str(), (w.size() + 1) * 2);
+        } else {
+            e.WriteMem(out, path.c_str(), path.size() + 1);
+        }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::VolumeFind;
+        o->count = 1;
+        const uint64_t h = st->NewHandle(o);
+        SetLastError(e, 0);
+        Ret(cpu, h);
+        return true;
+    };
+    auto find_next_vol = [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::VolumeFind) {
+            SetLastError(e, 6); // ERROR_INVALID_HANDLE
+            Ret(cpu, 0);
+            return true;
+        }
+        SetLastError(e, 18); // ERROR_NO_MORE_FILES
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("FindFirstVolumeW", [find_first_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_first_vol(cpu, e, true); });
+    reg("FindFirstVolumeA", [find_first_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_first_vol(cpu, e, false); });
+    reg("FindNextVolumeW", [find_next_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_next_vol(cpu, e); });
+    reg("FindNextVolumeA", [find_next_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_next_vol(cpu, e); });
+    reg("FindVolumeClose", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::VolumeFind) {
+            SetLastError(e, 6);
+            Ret(cpu, 0);
+            return true;
+        }
+        st->handles.erase(it);
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    auto vol_name_for_mount = [volume_guid_path](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(1);
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(2));
+        const std::string path = volume_guid_path();
+        if (!out || cch < path.size() + 1) {
+            SetLastError(e, 206);
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            const std::u16string w = Widen(path);
+            e.WriteMem(out, w.c_str(), (w.size() + 1) * 2);
+        } else {
+            e.WriteMem(out, path.c_str(), path.size() + 1);
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetVolumeNameForVolumeMountPointW", [vol_name_for_mount](X64CpuState& cpu, X64HybridExecutor& e) { return vol_name_for_mount(cpu, e, true); });
+    reg("GetVolumeNameForVolumeMountPointA", [vol_name_for_mount](X64CpuState& cpu, X64HybridExecutor& e) { return vol_name_for_mount(cpu, e, false); });
+    auto vol_path_names = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(1);
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(2));
+        const uint64_t ret_p = e.Arg(3);
+        const uint32_t needed = 5; // "C:\\\0\0"
+        if (ret_p) e.WriteU32(ret_p, needed);
+        if (!out || cch < needed) {
+            SetLastError(e, 234); // ERROR_MORE_DATA
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            const uint16_t ms[5] = {'C', ':', '\\', 0, 0};
+            e.WriteMem(out, ms, sizeof(ms));
+        } else {
+            const char ms[5] = {'C', ':', '\\', 0, 0};
+            e.WriteMem(out, ms, sizeof(ms));
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetVolumePathNamesForVolumeNameW", [vol_path_names](X64CpuState& cpu, X64HybridExecutor& e) { return vol_path_names(cpu, e, true); });
+    reg("GetVolumePathNamesForVolumeNameA", [vol_path_names](X64CpuState& cpu, X64HybridExecutor& e) { return vol_path_names(cpu, e, false); });
+    auto vol_info = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t name_buf = e.Arg(1);
+        const uint32_t name_cch = static_cast<uint32_t>(e.Arg(2));
+        const uint64_t serial_p = e.Arg(3), max_comp_p = e.Arg(4), flags_p = e.Arg(5);
+        const uint64_t fs_buf = e.Arg(6);
+        const uint32_t fs_cch = static_cast<uint32_t>(e.Arg(7));
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0; }
+        const uint32_t serial32 = static_cast<uint32_t>(sfs.f_fsid.val[0]) ^ static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        if (name_buf && name_cch > 0) {
+            const std::string lbl = "Local Disk";
+            const size_t n = std::min<size_t>(lbl.size(), name_cch - 1);
+            if (wide) { std::u16string w = Widen(lbl.substr(0, n)); e.WriteMem(name_buf, w.c_str(), (w.size() + 1) * 2); }
+            else { std::string s = lbl.substr(0, n); e.WriteMem(name_buf, s.c_str(), s.size() + 1); }
+        }
+        if (serial_p) e.WriteU32(serial_p, serial32 ? serial32 : 0x1A2B3C4Du);
+        if (max_comp_p) e.WriteU32(max_comp_p, 255u);
+        if (flags_p) e.WriteU32(flags_p, 0x0000001Fu);
+        if (fs_buf && fs_cch > 0) {
+            const std::string fs = "NTFS";
+            const size_t n = std::min<size_t>(fs.size(), fs_cch - 1);
+            if (wide) { std::u16string w = Widen(fs.substr(0, n)); e.WriteMem(fs_buf, w.c_str(), (w.size() + 1) * 2); }
+            else { std::string s = fs.substr(0, n); e.WriteMem(fs_buf, s.c_str(), s.size() + 1); }
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetVolumeInformationW", [vol_info](X64CpuState& cpu, X64HybridExecutor& e) { return vol_info(cpu, e, true); });
+    reg("GetVolumeInformationA", [vol_info](X64CpuState& cpu, X64HybridExecutor& e) { return vol_info(cpu, e, false); });
+    auto logical_drives = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(0));
+        const uint64_t out = e.Arg(1);
+        if (!out || cch < 5) { Ret(cpu, 5); return true; }
+        if (wide) { const uint16_t ms[5] = {'C', ':', '\\', 0, 0}; e.WriteMem(out, ms, sizeof(ms)); }
+        else { const char ms[5] = {'C', ':', '\\', 0, 0}; e.WriteMem(out, ms, sizeof(ms)); }
+        Ret(cpu, 4);
+        return true;
+    };
+    reg("GetLogicalDriveStringsW", [logical_drives](X64CpuState& cpu, X64HybridExecutor& e) { return logical_drives(cpu, e, true); });
+    reg("GetLogicalDriveStringsA", [logical_drives](X64CpuState& cpu, X64HybridExecutor& e) { return logical_drives(cpu, e, false); });
+    reg("GetDriveTypeW", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 3 /* DRIVE_FIXED */); return true; });
+    reg("GetDriveTypeA", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 3 /* DRIVE_FIXED */); return true; });
+
+    // ---- kernel32: computer name family (real macOS hostname) ----
+    auto host_computer_name = [](uint32_t fmt) {
+        char buf[256] = {};
+        if (::gethostname(buf, sizeof(buf) - 1) != 0 || buf[0] == '\0') std::strcpy(buf, "Mac");
+        std::string name(buf);
+        // Strip ".local" for NetBIOS / DNS hostname forms (0, 1, 4, 5); keep full for FQDN (3, 7).
+        if (fmt == 0 || fmt == 1 || fmt == 4 || fmt == 5) {
+            const size_t dot = name.find('.');
+            if (dot != std::string::npos) name.resize(dot);
+        } else if (fmt == 2 || fmt == 6) { // ComputerNameDnsDomain / PhysicalDnsDomain
+            name.clear();
+        }
+        return name;
+    };
+    auto get_comp_name = [host_computer_name](X64CpuState& cpu, X64HybridExecutor& e, uint32_t fmt, uint64_t out,
+                                              uint64_t size_p, bool wide, bool ex_form) {
+        if (!size_p) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        uint32_t cap = 0;
+        if (!e.ReadU32(size_p, cap)) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        const std::string name = host_computer_name(fmt);
+        const uint32_t need = static_cast<uint32_t>(name.size() + 1);
+        if (!out || cap < need) {
+            e.WriteU32(size_p, need);
+            SetLastError(e, ex_form ? 234u /* ERROR_MORE_DATA */ : 111u /* ERROR_BUFFER_OVERFLOW */);
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            const std::u16string w = Widen(name);
+            e.WriteMem(out, w.c_str(), (w.size() + 1) * 2);
+        } else {
+            e.WriteMem(out, name.c_str(), name.size() + 1);
+        }
+        e.WriteU32(size_p, static_cast<uint32_t>(name.size()));
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetComputerNameW", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, 0, e.Arg(0), e.Arg(1), true, false);
+    });
+    reg("GetComputerNameA", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, 0, e.Arg(0), e.Arg(1), false, false);
+    });
+    reg("GetComputerNameExW", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2), true, true);
+    });
+    reg("GetComputerNameExA", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2), false, true);
+    });
+
+    // ---- kernel32 / advapi32: GetProductInfo & GetCurrentHwProfile ----
+    reg("GetProductInfo", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t out_p = e.Arg(4);
+        if (!out_p) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        e.WriteU32(out_p, 0x00000030u); // PRODUCT_PROFESSIONAL
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    auto hw_profile = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(0);
+        if (!out) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0x5e6f7081; }
+        const uint32_t a = static_cast<uint32_t>(sfs.f_fsid.val[0]);
+        const uint32_t b = static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        char guid[48];
+        std::snprintf(guid, sizeof(guid), "{%08x-%04x-4%03x-8%03x-%08x%04x}",
+                      a ? a : 0x1a2b3c4du, static_cast<unsigned>(b & 0xFFFFu),
+                      static_cast<unsigned>((b >> 16) & 0x0FFFu), static_cast<unsigned>((a >> 4) & 0x0FFFu),
+                      b ? b : 0x5e6f7081u, static_cast<unsigned>((a >> 16) & 0xFFFFu));
+        const std::string name = "Profile 1";
+        if (wide) {
+            std::vector<uint8_t> buf(244, 0);
+            const uint32_t dock = 2; // DOCKINFO_DOCKED
+            std::memcpy(&buf[0], &dock, 4);
+            const std::u16string wg = Widen(guid);
+            const std::u16string wn = Widen(name);
+            std::memcpy(&buf[4], wg.data(), std::min<size_t>(wg.size(), 38) * 2);
+            std::memcpy(&buf[82], wn.data(), std::min<size_t>(wn.size(), 79) * 2);
+            e.WriteMem(out, buf.data(), buf.size());
+        } else {
+            std::vector<uint8_t> buf(124, 0);
+            const uint32_t dock = 2;
+            std::memcpy(&buf[0], &dock, 4);
+            std::memcpy(&buf[4], guid, std::min<size_t>(std::strlen(guid), 38));
+            std::memcpy(&buf[43], name.c_str(), std::min<size_t>(name.size(), 79));
+            e.WriteMem(out, buf.data(), buf.size());
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetCurrentHwProfileW", [hw_profile](X64CpuState& cpu, X64HybridExecutor& e) { return hw_profile(cpu, e, true); });
+    reg("GetCurrentHwProfileA", [hw_profile](X64CpuState& cpu, X64HybridExecutor& e) { return hw_profile(cpu, e, false); });
 
     // ---- files (read-only view through path_map) ----
     auto file_attributes = [st](X64CpuState& cpu, X64HybridExecutor& e, const std::string& win) {

@@ -2655,7 +2655,17 @@ bool X64HybridExecutor::InitLoader() {
                                   "FileTimeToSystemTime", "FileTimeToLocalFileTime", "LocalFileTimeToFileTime",
                                   "CompareFileTime", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime",
                                   "GetTimeZoneInformation", "GetDynamicTimeZoneInformation",
-                                  "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime"}) {
+                                  "SystemTimeToTzSpecificLocalTime", "TzSpecificLocalTimeToSystemTime",
+                                  // Volume enumeration & drive info family (x64_shims_crt.cpp).
+                                  "FindFirstVolumeW", "FindFirstVolumeA", "FindNextVolumeW", "FindNextVolumeA",
+                                  "FindVolumeClose", "GetVolumeNameForVolumeMountPointW", "GetVolumeNameForVolumeMountPointA",
+                                  "GetVolumePathNamesForVolumeNameW", "GetVolumePathNamesForVolumeNameA",
+                                  "GetVolumeInformationW", "GetVolumeInformationA",
+                                  "GetLogicalDriveStringsW", "GetLogicalDriveStringsA",
+                                  "GetDriveTypeW", "GetDriveTypeA",
+                                  "GetComputerNameW", "GetComputerNameA",
+                                  "GetComputerNameExW", "GetComputerNameExA",
+                                  "GetProductInfo"}) {
                 m.exports.push_back(f);
             }
         }
@@ -2695,6 +2705,9 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
     // Randomness family (x64_random.cpp): a guest may resolve these by name hash without importing them.
     if (const char* const* extra = X64RandomExports(m.name.c_str())) {
         for (; *extra; ++extra) m.exports.push_back(*extra);
+    }
+    if (m.name == "advapi32.dll") {
+        for (const char* f : {"GetCurrentHwProfileW", "GetCurrentHwProfileA"}) m.exports.push_back(f);
     }
     // Exception family (x64_exceptions.cpp): VEH, RaiseException, unwinding, NtContinue's neighbours.
     if (const char* const* extra = X64ExceptionExports(m.name.c_str())) {

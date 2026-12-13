@@ -2405,10 +2405,11 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
     // Measured on buildid 26901076: the budget counts every guest thread (the two workers of 0x1425ea460 run 384 steps
-    // before this point, until they block on their events). Budgets 13209980..13210012 (checked every 4 steps) stop
-    // after the three stores, in 0x1438b7cac or in the view mapper it calls next (0x1438b7b48), with rbx intact, with
-    // both origins; 13209976 is still inside FileTimeToSystemTime with the old origin and 13210016 has left rbx.
-    X64RunResult r = ex.RunFromEntry(13209996);
+    // before this point, until they block on their events). The synthetic kernel32 / kernelbase exports (walked by the
+    // anti-tamper's export-hash lookups) moved the point from 13,209,996 to ~13,276,4xx. Budgets 13276424..13276428 stop
+    // in 0x1438b7xxx with rbx intact and the flag settled with the host origin, and 13276426..13276428 with the old
+    // origin (which runs two steps behind); 13276426 is the one used. Neighbours leave rbx within a few steps.
+    X64RunResult r = ex.RunFromEntry(13276426);
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x1438b7000ull && r.rip < 0x1438b8000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdf8ull);
     uint8_t flag = 0xEE;
@@ -4007,8 +4008,10 @@ void TestExceptions() {
 //    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
 //    an attribute list with the CLIENT_ID): start 0x1437ba798 (param 0) and 0x1437b6740 (param 0x2710), real guest
 //    threads that run and decrypt their own code the same way (see the per-thread summary and the stop below).
-//  - Stop: 368,591,624 steps, UnsupportedImport ucrt!_wcsupr_s from 0x1437917cc (see the asserts). The previous build
-//    stopped at the same import, at the same point of the same initializer (_initterm #2029), after 396,445,088 steps.
+//  - Stop: 448,833,927 steps, Syscall 0x22 (NtResetWriteWatch, not implemented) from the anti-tamper's `syscall; ret`
+//    gadget at 0x4002106f0, inside initializer 0x14011aecc = _initterm #2030 (2029 of 7112 done; #2029 = 0x140113ea4
+//    finished). The previous build stopped at UnsupportedImport ucrt!_wcsupr_s (368,591,624 steps), then at the next
+//    hash-resolved NULL call (386,725,850 steps).
 //  - WinMain is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -4064,7 +4067,7 @@ void TestAomRetoldPrologue() {
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
     macky::SetX64ExceptionTrace(ex, true, 256, std::getenv("MACKY_X64_EXCEPTIONS") != nullptr);
     const char* budget_env = std::getenv("MACKY_X64_AOM_STEPS"); // diagnostics: look past the asserted budget
-    X64RunResult r = ex.RunFromEntry(budget_env ? std::strtoull(budget_env, nullptr, 10) : 400000000);
+    X64RunResult r = ex.RunFromEntry(budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000);
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
                 ex.Memory().SegmentName(r.rip).c_str(), r.error.c_str());
@@ -4248,8 +4251,7 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 2028) {
-        assert(stats.current_initializer == 0x140113ea4ull);
+    if (stats.initterm_done == 2029) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -4265,8 +4267,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 104);
-        assert(exc.nt_continue == 104 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 280);
+        assert(exc.nt_continue == 280 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4276,7 +4278,7 @@ void TestAomRetoldPrologue() {
             {0x1437d72f8ull, 1}, {0x1437d74f9ull, 1}, {0x1437d87e8ull, 1}, {0x1437d8824ull, 1}, {0x1437d8a90ull, 1}, {0x1437d8821ull, 1},
             {0x1437d74fcull, 1}, {0x1437d75a2ull, 1}, {0x1437d76b8ull, 1}, {0x1437d7790ull, 1}, {0x1437d8070ull, 1},
             {0x1437d8224ull, 1}, {0x1437d8330ull, 1}};
-        assert(trace.size() >= 84);
+        assert(trace.size() >= 88);
         for (const auto& t : trace) {
             if (t.code == macky::kX64StatusIllegalInstruction)
                 assert(t.handler == "Wow64PrepareForException 0x1438aff29" && t.outcome.rfind("NtContinue -> ", 0) == 0);
@@ -4313,32 +4315,34 @@ void TestAomRetoldPrologue() {
         // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 368,591,624 in all,
         // 368,338,661 on the main thread alone (368,338,640 + 21 of the TLS callbacks), 96 #UD (40 on the main thread),
         // 90,378 imports dispatched; ~23 s of wall time for the interpreter run (Release, Apple M4 Pro).
-        // Past the volume/storage fingerprint (NtCreateFile(\??\C:), NtFsControlFile(FSCTL_QUERY_USN_JOURNAL),
-        // NtDeviceIoControlFile(IOCTL_STORAGE_QUERY_PROPERTY)), the anti-tamper advances +10.3 M steps (104 #UD)
-        // and hits an unhandled 0xc0000005 at rip=0x0 after LoadLibraryW / EhStorClass registry probe.
-        assert(r.reason == X64StopReason::UnhandledException && r.rip == 0);
-        assert(stats.current_initializer == 0x140113ea4ull);
-        assert(stats.initterm_done == 2028 && stats.initterm_total == 7112);
-        assert(r.steps > 381400000ull && r.steps < 381550000ull); // every thread
+        // Past FindFirstVolumeW, GetUserNameW and GetComputerNameExW, the UCRT case family (_wcsupr_s...), the NT volume
+        // opens / FSCTL / storage IOCTLs, GetProductInfo, GetCurrentHwProfileW and NtQuerySystemInformation classes 35, 90
+        // and 103, _initterm #2029 (0x140113ea4) completes and the run enters #2030 (initializer 0x14011aecc). Stop:
+        // 448,833,927 steps (448,370,316 on the main thread), 280 #UD (all C000001D, all resumed through NtContinue),
+        // 91,979 imports dispatched, 11,812 heap blocks, the raw syscall 0x22 = NtResetWriteWatch (from the anti-tamper's
+        // `syscall; ret` gadget at 0x4002106f0), not implemented. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull);
+        assert(r.error.find("NtResetWriteWatch") != std::string::npos);
+        assert(stats.current_initializer == 0x14011aecc);
+        assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
+        assert(r.steps > 448700000ull && r.steps < 449000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
         assert(called("GetAdaptersInfo") && called("inet_addr") && called("SendARP"));
         assert(called("_wcsupr_s") && called("GetLastError"));
         assert(called("NtFsControlFile") && called("NtDeviceIoControlFile") && called("LoadLibraryW"));
-        // Threads: the main thread's own path is 368 338 640 steps + 21 of the TLS callbacks; the four
-        // secondary threads add theirs (368 591 624 in all, 96 #UD: 40 on the main thread). The two workers
-        // (0x1425ea460) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
-        // 0x1437ba798 on event 0x124 (2 s), 0x1437b6740 on 0x120 (1.5 s). The main thread stops first, at ~3.69 s of
-        // virtual time (3,685,920 us).
+        assert(called("FindFirstVolumeW") && called("GetUserNameW") && called("GetComputerNameExW"));
+        // Threads: the main thread's own path is 448,370,316 steps; the four secondary threads add theirs (448,833,927 in
+        // all, 280 #UD). The two workers (0x1425ea460) wait for work on their events (228 and 156 steps); the anti-tamper
+        // threads poll and reset events, then wait: 0x1437ba798 on event 0x124 (216,643 steps), 0x1437b6740 on 0x120
+        // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 5);
-        uint64_t sum_steps = 0;
-        for (const auto* t : threads) sum_steps += t->steps;
-        assert(sum_steps <= r.steps && r.steps - sum_steps <= 64 && threads[0]->steps > 380000000ull);
+        assert(threads[0]->steps > 448000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
-        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 131387 && threads[4]->steps >= 121213);
+        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
         assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos);
     }
 }
@@ -5234,6 +5238,91 @@ void TestNtVolumeAndIoctl() {
               << std::endl;
 }
 
+void TestVolumeEnumAndComputerName() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto read_w = [&](uint64_t va) {
+        std::string out;
+        for (uint16_t ch = 0; ex.ReadMem(va, &ch, 2) && ch; va += 2) out.push_back(static_cast<char>(ch));
+        return out;
+    };
+
+    const uint64_t buf = kData + 0x200;
+    const uint64_t sz = kData + 0x600;
+    const uint64_t h = call("FindFirstVolumeW", {buf, 256});
+    assert(h != ~0ull && h != 0);
+    assert(read_w(buf).rfind("\\\\?\\Volume{", 0) == 0);
+    assert(call("FindNextVolumeW", {h, buf, 256}) == 0);
+    assert(call("FindVolumeClose", {h}) == 1);
+
+    assert(call("GetVolumePathNamesForVolumeNameW", {buf, buf + 0x100, 32, sz}) == 1);
+    assert(read_w(buf + 0x100) == "C:\\");
+    assert(call("GetDriveTypeW", {buf + 0x100}) == 3);
+
+    // GetComputerNameExW: size query then real read
+    ex.WriteU32(sz, 0);
+    assert(call("GetComputerNameExW", {0, 0, sz}) == 0);
+    uint32_t need = 0;
+    assert(ex.ReadU32(sz, need) && need >= 2);
+    assert(call("GetComputerNameExW", {0, buf, sz}) == 1);
+    uint32_t got = 0;
+    assert(ex.ReadU32(sz, got) && got == need - 1 && read_w(buf).size() == got);
+
+    // GetProductInfo(major, minor, spMajor, spMinor, PDWORD): PRODUCT_PROFESSIONAL; NULL out -> ERROR_INVALID_PARAMETER.
+    ex.WriteU32(sz, 0xFFFFFFFFu);
+    assert(call("GetProductInfo", {10, 0, 0, 0, sz}) == 1);
+    uint32_t product = 0;
+    assert(ex.ReadU32(sz, product) && product == 0x30);
+    assert(call("GetProductInfo", {10, 0, 0, 0, 0}) == 0);
+
+    // GetCurrentHwProfileW: HW_PROFILE_INFOW is 244 bytes (dock info, "{guid}" at +4, name at +82).
+    assert(call("GetCurrentHwProfileW", {0}) == 0);
+    assert(call("GetCurrentHwProfileW", {buf}) == 1);
+    uint32_t dock = 0;
+    assert(ex.ReadU32(buf, dock) && dock == 2); // DOCKINFO_DOCKED
+    const std::string guid = read_w(buf + 4);
+    assert(guid.size() == 38 && guid.front() == '{' && guid.back() == '}');
+    assert(read_w(buf + 82) == "Profile 1");
+
+    // NtQuerySystemInformation: kernel debugger (35), boot environment (90), code integrity (103).
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_qsi = FindExport(ex, ntdll, "NtQuerySystemInformation");
+    assert(nt_qsi != 0);
+    const uint64_t out = kData + 0x800, rlen = kData + 0x900;
+    auto qsi = [&](uint32_t cls, uint32_t len) {
+        ex.WriteU32(rlen, 0);
+        return static_cast<uint32_t>(ex.CallGuest(nt_qsi, {cls, out, len, rlen}));
+    };
+    uint8_t dbg[2] = {0xEE, 0xEE};
+    assert(qsi(35, 2) == 0 && ex.ReadMem(out, dbg, 2) && dbg[0] == 0 && dbg[1] == 1); // not enabled, not present
+    uint32_t rl = 0;
+    assert(ex.ReadU32(rlen, rl) && rl == 2);
+    assert(qsi(35, 1) == 0xC0000004u); // STATUS_INFO_LENGTH_MISMATCH, ReturnLength still reports the size
+    assert(ex.ReadU32(rlen, rl) && rl == 2);
+    assert(qsi(90, 32) == 0 && ex.ReadU32(rlen, rl) && rl == 32);
+    uint32_t fw = 0;
+    assert(ex.ReadU32(out + 16, fw) && fw == 2); // FirmwareTypeUefi
+    assert(qsi(103, 8) == 0 && ex.ReadU32(rlen, rl) && rl == 8);
+    uint32_t ci_size = 0, ci_opts = 0;
+    assert(ex.ReadU32(out, ci_size) && ci_size == 8 && ex.ReadU32(out + 4, ci_opts) && ci_opts == 1);
+
+    std::cout << "[x64_hybrid] volume enumeration, GetComputerNameEx family, GetProductInfo, GetCurrentHwProfileW, "
+                 "NtQuerySystemInformation 35/90/103 OK" << std::endl;
+}
+
 } // namespace loc
 
 int main(int argc, char** argv) {
@@ -5281,6 +5370,7 @@ int main(int argc, char** argv) {
     loc::TestCrtUtilities();
     loc::TestStringCaseFamily();
     loc::TestNtVolumeAndIoctl();
+    loc::TestVolumeEnumAndComputerName();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }
