@@ -4412,8 +4412,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 620);
-        assert(exc.nt_continue == 620 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 664);
+        assert(exc.nt_continue == 664 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4597,7 +4597,16 @@ void TestAomRetoldPrologue() {
         // kernel32!MultiByteToWideChar (no shim yet), called from 0x1438b56c4, on the main thread inside the EnumDisplayMonitors
         // callback inside _initterm: 757,368,683 steps in all (744,848,809 on the main thread), 620 #UD, 102,316 imports
         // dispatched, 12,102 heap blocks, 7 threads + main. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("MultiByteToWideChar") != std::string::npos);
+        // kernel32!MultiByteToWideChar / WideCharToMultiByte are implemented (x64_shims_locale.cpp; Windows semantics: cb/cch -1, size
+        // query, ERROR_INSUFFICIENT_BUFFER, MB_ERR_INVALID_CHARS, default char; UTF-8/UTF-7/symbol/SBCS/DBCS). The enumeration then
+        // loops over the shell's processes (GetShellWindow x19, NtOpenProcess x19, wcsrchr/_wcsicmp name checks) and the run stops
+        // at an unhandled access violation, a call to address 0 (return address 0x1438b1b52, rax 0x7ffdf3f00010, rcx 0x7ffdf1b00000),
+        // on the main thread inside the EnumDisplayMonitors callback inside _initterm: 763,105,647 steps in all (750,585,381 on the
+        // main thread), 664 #UD (all C000001D, all NtContinue), 103,359 imports dispatched, 12,136 heap blocks, 7 threads + main.
+        // WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnhandledException && r.error.find("0xc0000005 at 0x0") != std::string::npos);
+        assert(r.error.find("EnumDisplayMonitors") != std::string::npos && r.rip == 0);
+        assert(called("MultiByteToWideChar"));
         assert(called("NtQuerySystemInformation"));
         assert(r.error.find("EnumDisplayMonitors") != std::string::npos && called("SetHandleInformation"));
         assert(called("LdrRegisterDllNotification") && !called("LdrUnregisterDllNotification"));
@@ -4611,7 +4620,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 750000000ull && r.steps < 760000000ull); // every thread
+        assert(r.steps > 760000000ull && r.steps < 770000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5318,6 +5327,99 @@ void TestLocale() {
     assert(k32("GetLocaleInfoEx", {0, 0x0B | 0x20000000, kBuf, 2}) == 2 && u32(kBuf) == 850);    // IDEFAULTCODEPAGE (OEM)
     assert(k32("GetLocaleInfoEx", {0, 0x5C, kBuf, 3}) == 0 && u32(E::kTebVa + 0x68) == 122);
     assert(k32("GetLocaleInfoEx", {0, 0x7FFF, kBuf, 85}) == 0 && u32(E::kTebVa + 0x68) == 1004);
+    {   // ---- kernel32: MultiByteToWideChar / WideCharToMultiByte ----
+        constexpr uint64_t kNls = 0x7A000000;
+        assert(ex.MapRegion(kNls, 0x1000, "nls"));
+        const uint64_t in = kNls, out = kNls + 0x200, used_va = kNls + 0x400, defc = kNls + 0x410;
+        auto err = [&]() { return u32(E::kTebVa + 0x68); };
+        auto setb = [&](uint64_t va, const std::string& s) { ex.WriteMem(va, s.data(), s.size()); };
+        auto setw = [&](uint64_t va, const std::u16string& s) { ex.WriteMem(va, s.data(), 2 * s.size()); };
+        auto w_at = [&](uint64_t va, size_t i) { uint16_t v = 0; ex.ReadMem(va + 2 * i, &v, 2); return v; };
+        auto b_at = [&](uint64_t va, size_t i) { uint8_t v = 0; ex.ReadMem(va + i, &v, 1); return v; };
+        const uint64_t m1 = 0xFFFFFFFFull; // -1 as a 32-bit int argument
+        // CP_ACP (es-CO: 1252), cb = -1 includes the NUL, size query, explicit cb without NUL
+        setb(in, std::string("ab\xE9\0", 4));
+        ex.WriteU32(E::kTebVa + 0x68, 0);
+        assert(k32("MultiByteToWideChar", {0, 0, in, m1, 0, 0}) == 4 && err() == 0);
+        assert(k32("MultiByteToWideChar", {0, 0, in, m1, out, 16}) == 4);
+        assert(w_at(out, 0) == 'a' && w_at(out, 1) == 'b' && w_at(out, 2) == 0xE9 && w_at(out, 3) == 0);
+        assert(k32("MultiByteToWideChar", {0, 0, in, 3, out, 16}) == 3); // no NUL written
+        setw(out, u"zzzz");
+        assert(k32("MultiByteToWideChar", {1, 0, in, 2, out, 16}) == 2 && w_at(out, 2) == 'z'); // CP_OEMCP (850), CP_ACP: no NUL
+        assert(k32("MultiByteToWideChar", {3, 0, in, 2, out, 16}) == 2);                         // CP_THREAD_ACP
+        // cp1252 specials
+        setb(in, std::string("\x80\x99\x81", 3));
+        assert(k32("MultiByteToWideChar", {1252, 0, in, 3, out, 16}) == 3 && w_at(out, 0) == 0x20AC && w_at(out, 1) == 0x2122 && w_at(out, 2) == 0x81);
+        // Latin-1 (28591)
+        setb(in, std::string("\xE9\xFF", 2));
+        assert(k32("MultiByteToWideChar", {28591, 0, in, 2, out, 16}) == 2 && w_at(out, 0) == 0xE9 && w_at(out, 1) == 0xFF);
+        // UTF-8: 2/3/4-byte sequences (surrogate pair for U+1F600)
+        setb(in, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80");
+        assert(k32("MultiByteToWideChar", {65001, 0, in, 10, out, 16}) == 5);
+        assert(w_at(out, 1) == 0xE9 && w_at(out, 2) == 0x20AC && w_at(out, 3) == 0xD83D && w_at(out, 4) == 0xDE00);
+        // invalid UTF-8: replaced by U+FFFD, or failed by MB_ERR_INVALID_CHARS
+        setb(in, std::string("a\xFF" "b\0", 4));
+        assert(k32("MultiByteToWideChar", {65001, 0, in, m1, out, 16}) == 4 && w_at(out, 1) == 0xFFFD && w_at(out, 2) == 'b');
+        ex.WriteU32(E::kTebVa + 0x68, 0);
+        assert(k32("MultiByteToWideChar", {65001, 8, in, m1, out, 16}) == 0 && err() == 1113);
+        assert(k32("MultiByteToWideChar", {65001, 1, in, m1, out, 16}) == 0 && err() == 1004); // flags not valid for UTF-8
+        // UTF-7 and symbol
+        setb(in, "a+AOk-");
+        assert(k32("MultiByteToWideChar", {65000, 0, in, 6, out, 16}) == 2 && w_at(out, 1) == 0xE9);
+        setb(in, "A\x41");
+        assert(k32("MultiByteToWideChar", {42, 0, in, 2, out, 16}) == 2 && w_at(out, 0) == 0xF041);
+        // errors
+        assert(k32("MultiByteToWideChar", {1252, 0, in, 0, out, 16}) == 0 && err() == 87);   // cb = 0
+        assert(k32("MultiByteToWideChar", {1252, 0, 0, 2, out, 16}) == 0 && err() == 87);    // null source
+        assert(k32("MultiByteToWideChar", {1252, 0, in, 2, 0, 4}) == 0 && err() == 87);      // null dest with cch > 0
+        assert(k32("MultiByteToWideChar", {1252, 0, in, 2, in, 4}) == 0 && err() == 87);     // same buffer
+        assert(k32("MultiByteToWideChar", {1252, 0, in, m1 - 1, out, 4}) == 0 && err() == 87); // cb = -2
+        assert(k32("MultiByteToWideChar", {12345, 0, in, 2, out, 16}) == 0 && err() == 87);  // unknown code page
+        assert(k32("MultiByteToWideChar", {1252, 0x100, in, 2, out, 16}) == 0 && err() == 1004);
+        setb(in, "abcdef");
+        setw(out, u"ZZZZZZ");
+        assert(k32("MultiByteToWideChar", {1252, 0, in, 6, out, 3}) == 0 && err() == 122); // short buffer
+        assert(w_at(out, 2) == 'c' && w_at(out, 3) == 'Z');                                  // wrote what fit, nothing beyond
+
+        // ---- WideCharToMultiByte ----
+        setw(in, std::u16string(u"aé€\0", 4));
+        ex.WriteU32(E::kTebVa + 0x68, 0);
+        assert(k32("WideCharToMultiByte", {65001, 0, in, m1, 0, 0, 0, 0}) == 7 && err() == 0);   // a(1) é(2) €(3) NUL(1)
+        assert(k32("WideCharToMultiByte", {65001, 0, in, m1, out, 16, 0, 0}) == 7);
+        assert(b_at(out, 1) == 0xC3 && b_at(out, 2) == 0xA9 && b_at(out, 3) == 0xE2 && b_at(out, 6) == 0);
+        assert(k32("WideCharToMultiByte", {65001, 0, in, 2, out, 16, 0, 0}) == 3);                // no NUL
+        // CP_ACP (1252): € -> 0x80, é -> 0xE9
+        assert(k32("WideCharToMultiByte", {0, 0, in, 3, out, 16, 0, 0}) == 3 && b_at(out, 1) == 0xE9 && b_at(out, 2) == 0x80);
+        // unmappable character, default char and used flag
+        setw(in, u"a中b");
+        ex.WriteU32(used_va, 77);
+        assert(k32("WideCharToMultiByte", {1252, 0, in, 3, out, 16, 0, used_va}) == 3 && b_at(out, 1) == '?' && u32(used_va) == 1);
+        setb(defc, "#");
+        assert(k32("WideCharToMultiByte", {1252, 0, in, 3, out, 16, defc, used_va}) == 3 && b_at(out, 1) == '#' && u32(used_va) == 1);
+        setw(in, u"abc");
+        assert(k32("WideCharToMultiByte", {1252, 0, in, 3, out, 16, defc, used_va}) == 3 && u32(used_va) == 0); // reset to FALSE
+        // UTF-8 with a default char / used flag: invalid parameter
+        assert(k32("WideCharToMultiByte", {65001, 0, in, 3, out, 16, defc, 0}) == 0 && err() == 87);
+        assert(k32("WideCharToMultiByte", {65001, 0, in, 3, out, 16, 0, used_va}) == 0 && err() == 87);
+        // lone surrogate: U+FFFD in UTF-8, failure with WC_ERR_INVALID_CHARS
+        setw(in, std::u16string(u"a\xD800" u"b", 3));
+        assert(k32("WideCharToMultiByte", {65001, 0, in, 3, out, 16, 0, 0}) == 5 && b_at(out, 1) == 0xEF && b_at(out, 2) == 0xBF && b_at(out, 3) == 0xBD);
+        assert(k32("WideCharToMultiByte", {65001, 0x80, in, 3, out, 16, 0, 0}) == 0 && err() == 1113);
+        assert(k32("WideCharToMultiByte", {1252, 0x80, in, 3, out, 16, 0, 0}) == 0 && err() == 1004); // WC_ERR_INVALID_CHARS is UTF-8 only
+        // UTF-7 round trip, symbol
+        setw(in, u"aé");
+        assert(k32("WideCharToMultiByte", {65000, 0, in, 2, out, 16, 0, 0}) == 6 && b_at(out, 1) == '+' && b_at(out, 5) == '-');
+        // errors
+        setw(in, u"abcdef");
+        assert(k32("WideCharToMultiByte", {1252, 0, in, 0, out, 16, 0, 0}) == 0 && err() == 87);  // cch = 0
+        assert(k32("WideCharToMultiByte", {1252, 0, 0, 2, out, 16, 0, 0}) == 0 && err() == 87);   // null source
+        assert(k32("WideCharToMultiByte", {1252, 0, in, 2, 0, 4, 0, 0}) == 0 && err() == 87);     // null dest with cb > 0
+        assert(k32("WideCharToMultiByte", {1252, 0, in, 2, in, 4, 0, 0}) == 0 && err() == 87);
+        assert(k32("WideCharToMultiByte", {1252, 0, in, m1 - 1, out, 4, 0, 0}) == 0 && err() == 87);
+        ex.WriteMem(out, "ZZZZZZZZ", 8);
+        assert(k32("WideCharToMultiByte", {65001, 0, in, 6, out, 3, 0, 0}) == 0 && err() == 122);   // short buffer
+        assert(b_at(out, 2) == 'c' && b_at(out, 3) == 'Z');
+    }
     assert(k32("GetLocaleInfoEx", {putw(u"en-US"), 0x0E, kBuf, 85}) == 2 && wstr(kBuf) == ".");
     assert(k32("GetLocaleInfoEx", {putw(u"en-us"), 0x59, kBuf, 85}) == 3 && wstr(kBuf) == "en");
     assert(k32("GetLocaleInfoEx", {putw(u"xx-YY"), 0x0E, kBuf, 85}) == 0 && u32(E::kTebVa + 0x68) == 87);

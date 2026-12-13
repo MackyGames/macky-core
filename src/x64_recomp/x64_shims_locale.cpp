@@ -1013,6 +1013,139 @@ ConvResult WideToMb(const E& e, uint32_t cp, uint64_t s, uint64_t limit, std::st
     return r;
 }
 
+// ---- kernel32 MultiByteToWideChar / WideCharToMultiByte ---------------------------------------------------------------
+// Host-side core (the shims below only marshal guest memory). Windows semantics: invalid input is replaced unless
+// MB_ERR_INVALID_CHARS / WC_ERR_INVALID_CHARS asks to fail (ERROR_NO_UNICODE_TRANSLATION).
+
+constexpr uint32_t kErrorNoUnicodeTranslation = 1113;
+constexpr uint32_t kCpSymbol = 42, kCpUtf7 = 65000, kCpUtf8 = 65001;
+
+bool IsNlsCodePage(uint32_t cp) { return IsKnownCodePage(cp) || cp == kCpSymbol || cp == kCpUtf7; }
+
+int Base64Val(unsigned c) {
+    if (c >= 'A' && c <= 'Z') return static_cast<int>(c - 'A');
+    if (c >= 'a' && c <= 'z') return static_cast<int>(c - 'a') + 26;
+    if (c >= '0' && c <= '9') return static_cast<int>(c - '0') + 52;
+    return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+// UTF-7 (RFC 2152) decoder. Returns false on an invalid sequence (the caller decides whether that is fatal).
+bool Utf7Decode(const std::string& s, std::u16string& out) {
+    bool ok = true;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c != '+') {
+            if (c >= 0x80) { out.push_back(0xFFFD); ok = false; } else out.push_back(c);
+            ++i;
+            continue;
+        }
+        ++i;
+        if (i < s.size() && s[i] == '-') { out.push_back('+'); ++i; continue; }
+        uint32_t acc = 0;
+        int bits = 0;
+        while (i < s.size() && Base64Val(static_cast<unsigned char>(s[i])) >= 0) {
+            acc = (acc << 6) | static_cast<uint32_t>(Base64Val(static_cast<unsigned char>(s[i++])));
+            bits += 6;
+            if (bits >= 16) { bits -= 16; out.push_back(static_cast<char16_t>((acc >> bits) & 0xFFFF)); }
+        }
+        if (i < s.size() && s[i] == '-') ++i;
+    }
+    return ok;
+}
+
+void Utf7Encode(const std::u16string& w, std::string& out) {
+    static const char* kB64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    auto direct = [](char16_t c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '\'' || c == '(' || c == ')' ||
+               c == ',' || c == '-' || c == '.' || c == '/' || c == ':' || c == '?' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    for (size_t i = 0; i < w.size();) {
+        if (direct(w[i])) { out.push_back(static_cast<char>(w[i++])); continue; }
+        if (w[i] == '+') { out += "+-"; ++i; continue; }
+        out.push_back('+');
+        uint32_t acc = 0;
+        int bits = 0;
+        while (i < w.size() && !direct(w[i]) && w[i] != '+') {
+            acc = (acc << 16) | w[i++];
+            bits += 16;
+            while (bits >= 6) { bits -= 6; out.push_back(kB64[(acc >> bits) & 63]); }
+            acc &= (1u << bits) - 1;
+        }
+        if (bits) out.push_back(kB64[(acc << (6 - bits)) & 63]);
+        out.push_back('-');
+    }
+}
+
+// Returns 0 = ok, otherwise the Win32 error. `need` = wide units required.
+uint32_t NlsMbToWide(uint32_t cp, uint32_t flags, const std::string& src, std::u16string& out) {
+    const bool strict = (flags & 0x8) != 0; // MB_ERR_INVALID_CHARS
+    if (cp == kCpUtf7) {
+        if (!Utf7Decode(src, out)) { if (strict) return kErrorNoUnicodeTranslation; }
+        return 0;
+    }
+    if (cp == kCpSymbol) {
+        for (unsigned char b : src) out.push_back(static_cast<char16_t>(b < 0x20 ? b : 0xF000 + b));
+        return 0;
+    }
+    const size_t maxb = static_cast<size_t>(MbCurMax(cp));
+    for (size_t i = 0; i < src.size();) {
+        uint8_t buf[4];
+        size_t avail = std::min(maxb, src.size() - i);
+        std::memcpy(buf, src.data() + i, avail);
+        uint16_t w[2];
+        int n = 0;
+        size_t used = 1;
+        int rc = DecodeOne(cp, buf, avail, w, n, used);
+        if (rc != 0 && cp == 1252 && buf[0] >= 0x80 && ByteToUnicode(cp, buf[0]) == 0) { // undefined cp1252 bytes map to themselves
+            w[0] = buf[0]; n = 1; used = 1; rc = 0;
+        }
+        if (rc == 0) {
+            for (int k = 0; k < n; ++k) out.push_back(static_cast<char16_t>(w[k]));
+            i += used;
+            continue;
+        }
+        if (strict) return kErrorNoUnicodeTranslation;
+        out.push_back(cp == kCpUtf8 ? 0xFFFD : cp == 932 ? 0x30FB : 0xFFFD);
+        i += rc == -2 ? avail : 1;
+    }
+    return 0;
+}
+
+uint32_t NlsWideToMb(uint32_t cp, uint32_t flags, const std::u16string& src, const uint8_t* def_char, bool* used_default, std::string& out) {
+    const bool strict = (flags & 0x80) != 0; // WC_ERR_INVALID_CHARS (UTF-8 only)
+    if (cp == kCpUtf7) { Utf7Encode(src, out); return 0; }
+    const uint8_t dc = def_char ? def_char[0] : '?';
+    for (size_t i = 0; i < src.size();) {
+        const char16_t c = src[i];
+        if (cp == kCpSymbol) {
+            if (c < 0x20) out.push_back(static_cast<char>(c));
+            else if (c >= 0xF020 && c <= 0xF0FF) out.push_back(static_cast<char>(c & 0xFF));
+            else { out.push_back(static_cast<char>(dc)); if (used_default) *used_default = true; }
+            ++i;
+            continue;
+        }
+        const uint16_t w[2] = {c, static_cast<uint16_t>(i + 1 < src.size() ? src[i + 1] : 0)};
+        uint8_t b[8];
+        size_t n = 0, used = 1;
+        if (EncodeOne(cp, w, i + 1 < src.size() ? 2 : 1, b, n, used) == 0) {
+            out.append(reinterpret_cast<const char*>(b), n);
+            i += used;
+            continue;
+        }
+        const bool pair = c >= 0xD800 && c < 0xDC00 && w[1] >= 0xDC00 && w[1] < 0xE000;
+        if (cp == kCpUtf8) {
+            if (strict) return kErrorNoUnicodeTranslation;
+            out += "\xEF\xBF\xBD";
+            i += 1;
+            continue;
+        }
+        out.push_back(static_cast<char>(dc));
+        if (used_default) *used_default = true;
+        i += pair ? 2 : 1;
+    }
+    return 0;
+}
+
 // ---- LCTYPE values ---------------------------------------------------------------------------------------------------
 
 constexpr uint32_t kLocaleReturnNumber = 0x20000000;
@@ -2351,6 +2484,77 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
     reg("AreFileApisANSI", [](X64CpuState& cpu, E&) { Ret(cpu, 1); return true; });
     reg("IsDBCSLeadByteEx", [](X64CpuState& cpu, E&) { Ret(cpu, 0); return true; });
     reg("IsDBCSLeadByte", [](X64CpuState& cpu, E&) { Ret(cpu, 0); return true; });
+    // ---- kernel32 MultiByteToWideChar / WideCharToMultiByte ---------------------------------------------------
+    auto resolve_cp = [st](uint32_t cp) -> uint32_t {
+        switch (cp) {
+            case 0: case 2: case 3: return st->user_row->acp;   // CP_ACP, CP_MACCP, CP_THREAD_ACP
+            case 1: return st->user_row->oemcp;                 // CP_OEMCP
+            default: return cp;
+        }
+    };
+    // Reads a guest source: n >= 0 elements, or n == -1 up to and including the NUL. false = unreadable.
+    auto read_src = [](E& e, uint64_t va, int32_t n, size_t unit, std::vector<uint8_t>& raw) -> bool {
+        if (n >= 0) {
+            raw.resize(static_cast<size_t>(n) * unit);
+            return e.ReadMem(va, raw.data(), raw.size());
+        }
+        GuestReader rd(e, va, unit);
+        for (size_t i = 0; i < (size_t(1) << 26); ++i) {
+            const uint32_t v = rd.At(i);
+            for (size_t k = 0; k < unit; ++k) raw.push_back(static_cast<uint8_t>(v >> (8 * k)));
+            if (v == 0) return true;
+        }
+        return false;
+    };
+    reg("MultiByteToWideChar", [st, resolve_cp, read_src](X64CpuState& cpu, E& e) {
+        const uint32_t cp = resolve_cp(static_cast<uint32_t>(e.Arg(0)));
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(1));
+        const uint64_t src = e.Arg(2), dst = e.Arg(4);
+        const int32_t cb = static_cast<int32_t>(e.Arg(3)), cch = static_cast<int32_t>(e.Arg(5));
+        auto fail = [&](uint32_t err) { SetLastError(e, err); Ret(cpu, 0); return true; };
+        if (!src || cb == 0 || cb < -1 || cch < 0 || (cch > 0 && !dst) || (dst && dst == src)) return fail(kErrorInvalidParameter);
+        if (!IsNlsCodePage(cp)) return fail(kErrorInvalidParameter);
+        const uint32_t allowed = cp == kCpUtf8 ? 0x8 : (cp == kCpUtf7 || cp == kCpSymbol) ? 0 : 0xF;
+        if (flags & ~allowed) return fail(kErrorInvalidFlags);
+        std::vector<uint8_t> raw;
+        if (!read_src(e, src, cb, 1, raw)) return fail(kErrorInvalidParameter);
+        std::u16string out;
+        if (uint32_t err = NlsMbToWide(cp, flags, std::string(raw.begin(), raw.end()), out)) return fail(err);
+        if (cch == 0) { Ret(cpu, out.size()); return true; }
+        const size_t fit = std::min(out.size(), static_cast<size_t>(cch));
+        e.WriteMem(dst, out.data(), 2 * fit);
+        if (fit < out.size()) return fail(kErrorInsufficientBuffer);
+        Ret(cpu, out.size());
+        return true;
+    });
+    reg("WideCharToMultiByte", [st, resolve_cp, read_src](X64CpuState& cpu, E& e) {
+        const uint32_t cp = resolve_cp(static_cast<uint32_t>(e.Arg(0)));
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(1));
+        const uint64_t src = e.Arg(2), dst = e.Arg(4), defc = e.Arg(6), used_va = e.Arg(7);
+        const int32_t cch = static_cast<int32_t>(e.Arg(3)), cb = static_cast<int32_t>(e.Arg(5));
+        auto fail = [&](uint32_t err) { SetLastError(e, err); Ret(cpu, 0); return true; };
+        if (!src || cch == 0 || cch < -1 || cb < 0 || (cb > 0 && !dst) || (dst && dst == src)) return fail(kErrorInvalidParameter);
+        if (!IsNlsCodePage(cp)) return fail(kErrorInvalidParameter);
+        if ((cp == kCpUtf8 || cp == kCpUtf7 || cp == kCpSymbol) && (defc || used_va)) return fail(kErrorInvalidParameter);
+        const uint32_t allowed = cp == kCpUtf8 ? 0x80 : (cp == kCpUtf7 || cp == kCpSymbol) ? 0 : 0x70F;
+        if (flags & ~allowed) return fail(kErrorInvalidFlags);
+        std::vector<uint8_t> raw;
+        if (!read_src(e, src, cch, 2, raw)) return fail(kErrorInvalidParameter);
+        std::u16string w(raw.size() / 2, u'\0');
+        std::memcpy(w.data(), raw.data(), w.size() * 2);
+        uint8_t dc[2] = {'?', 0};
+        if (defc) e.ReadMem(defc, dc, 1);
+        bool used_default = false;
+        std::string out;
+        if (uint32_t err = NlsWideToMb(cp, flags, w, defc ? dc : nullptr, &used_default, out)) return fail(err);
+        if (used_va) e.WriteU32(used_va, used_default ? 1u : 0u);
+        if (cb == 0) { Ret(cpu, out.size()); return true; }
+        const size_t fit = std::min(out.size(), static_cast<size_t>(cb));
+        e.WriteMem(dst, out.data(), fit);
+        if (fit < out.size()) return fail(kErrorInsufficientBuffer);
+        Ret(cpu, out.size());
+        return true;
+    });
     reg("IsValidLocaleName", [st](X64CpuState& cpu, E& e) {
         const std::string n = U16ToUtf8(ReadW(e, e.Arg(0), 85));
         Ret(cpu, e.Arg(0) && FindByName(n) ? 1 : 0);
