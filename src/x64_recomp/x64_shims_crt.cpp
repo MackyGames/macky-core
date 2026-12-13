@@ -25,6 +25,7 @@
 #include <unordered_set>
 
 #include <fcntl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -37,6 +38,7 @@ using R = X64CpuState;
 // winerror.h
 constexpr uint32_t kErrorSuccess = 0;
 constexpr uint32_t kErrorFileNotFound = 2;
+constexpr uint32_t kErrorAccessDenied = 5;
 constexpr uint32_t kErrorInvalidHandle = 6;
 constexpr uint32_t kErrorNotEnoughMemory = 8;
 constexpr uint32_t kErrorInvalidParameter = 87;
@@ -97,7 +99,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Process } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -337,6 +339,7 @@ uint32_t MxcsrFromControlWord(uint32_t mx, uint32_t cw) {
 constexpr uint32_t kStatusSuccess = 0x00000000;
 constexpr uint32_t kStatusInvalidHandle = 0xC0000008;
 constexpr uint32_t kStatusInvalidParameter = 0xC000000D;
+constexpr uint32_t kStatusAccessDenied = 0xC0000022;
 constexpr uint32_t kStatusNoMemory = 0xC0000017;
 constexpr uint32_t kStatusConflictingAddresses = 0xC0000018;
 constexpr uint32_t kStatusUnableToFreeVm = 0xC000001A;
@@ -414,7 +417,12 @@ std::vector<uint8_t> SystemProcessInformation(const State& st, X64HybridExecutor
 // process is modelled: any other process handle is STATUS_INVALID_HANDLE, as for a closed handle.
 void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
     using E = X64HybridExecutor;
-    auto self = [](uint64_t h) { return h == kCurrentProcessPseudo; };
+    // The current process: its pseudo handle, or a Process object (NtOpenProcess / OpenProcess / DuplicateHandle).
+    auto self = [st](uint64_t h) {
+        if (h == kCurrentProcessPseudo) return true;
+        auto it = st->handles.find(h);
+        return it != st->handles.end() && it->second->kind == State::KObject::Process;
+    };
 
     // NtAllocateVirtualMemory(Process, PVOID* BaseAddress, ZeroBits, PSIZE_T RegionSize, AllocationType, Protect)
     ex.RegisterSyscall("NtAllocateVirtualMemory", [self](E& e) -> uint32_t {
@@ -432,6 +440,30 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
                                   : PageUp((base ? base : r) + size) - r;
         e.WriteU64(base_p, (type & E::kMemReset) ? PageDown(base) : r);
         e.WriteU64(size_p, out_size);
+        return kStatusSuccess;
+    });
+    // NtResetWriteWatch(Process, BaseAddress, RegionSize)
+    ex.RegisterSyscall("NtResetWriteWatch", [self](E& e) -> uint32_t {
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        const uint64_t base = e.SyscallArg(1), size = e.SyscallArg(2);
+        if (!e.IsWriteWatchRange(base, size)) return kStatusInvalidParameter;
+        e.ResetWriteWatch(base, size);
+        return kStatusSuccess;
+    });
+    // NtGetWriteWatch(Process, Flags, BaseAddress, RegionSize, PVOID* UserAddressArray, PULONG_PTR Entries, PULONG Granularity)
+    ex.RegisterSyscall("NtGetWriteWatch", [self](E& e) -> uint32_t {
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        const uint32_t flags = static_cast<uint32_t>(e.SyscallArg(1));
+        const uint64_t base = e.SyscallArg(2), size = e.SyscallArg(3);
+        const uint64_t array = e.SyscallArg(4), entries_p = e.SyscallArg(5), gran_p = e.SyscallArg(6);
+        if ((flags & ~1u) != 0 || !array || !entries_p || !gran_p || !e.IsWriteWatchRange(base, size)) return kStatusInvalidParameter;
+        uint64_t cap = 0;
+        if (!e.ReadU64(entries_p, cap)) return kStatusAccessViolation;
+        const std::vector<uint64_t> pages = e.GetWriteWatch(base, size, static_cast<size_t>(std::min<uint64_t>(cap, 1u << 20)), (flags & 1u) != 0);
+        for (size_t i = 0; i < pages.size(); ++i) {
+            if (!e.WriteU64(array + i * 8, pages[i])) return kStatusAccessViolation;
+        }
+        if (!e.WriteU64(entries_p, pages.size()) || !e.WriteU32(gran_p, static_cast<uint32_t>(E::kPageSize))) return kStatusAccessViolation;
         return kStatusSuccess;
     });
     // NtFreeVirtualMemory(Process, PVOID* BaseAddress, PSIZE_T RegionSize, FreeType)
@@ -533,6 +565,46 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         const uint64_t base = e.SyscallArg(1), len = e.SyscallArg(2);
         if (base == 0) e.InvalidateNativeCode(0, ~0ull);
         else e.InvalidateNativeCode(base, len ? base + len : base + 1);
+        return kStatusSuccess;
+    });
+    // NtOpenProcess(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID). Only this process can be opened (a Process
+    // object, the same as DuplicateHandle(GetCurrentProcess()) makes). System (PID 4, the only other process the guest
+    // sees in SystemProcessInformation) is STATUS_ACCESS_DENIED, as for a non-elevated token; any other id (the idle
+    // process included) is STATUS_INVALID_CID-like STATUS_INVALID_PARAMETER, as OpenProcess reports it.
+    ex.RegisterSyscall("NtOpenProcess", [st](E& e) -> uint32_t {
+        const uint64_t out = e.SyscallArg(0), cid = e.SyscallArg(3);
+        if (!out) return kStatusAccessViolation;
+        if (!cid) return kStatusInvalidParameter;
+        uint64_t pid = 0;
+        if (!e.ReadU64(cid, pid)) return kStatusAccessViolation;
+        uint64_t h = 0;
+        if (pid == X64HybridExecutor::kGuestProcessId) {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Process;
+            h = st->NewHandle(o);
+        } else if (pid == 4) {
+            return kStatusAccessDenied;
+        } else {
+            return kStatusInvalidParameter;
+        }
+        if (!e.WriteU64(out, h)) { st->handles.erase(h); return kStatusAccessViolation; }
+        return kStatusSuccess;
+    });
+    // NtOpenThread(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID): a Thread object for a live guest thread.
+    ex.RegisterSyscall("NtOpenThread", [st](E& e) -> uint32_t {
+        const uint64_t out = e.SyscallArg(0), cid = e.SyscallArg(3);
+        if (!out) return kStatusAccessViolation;
+        if (!cid) return kStatusInvalidParameter;
+        uint64_t tid = 0;
+        if (!e.ReadU64(cid + 8, tid)) return kStatusAccessViolation;
+        bool found = false;
+        for (X64Thread* t : e.Threads()) found = found || t->id == tid;
+        if (!found) return kStatusInvalidParameter;
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Thread;
+        o->thread_id = static_cast<uint32_t>(tid);
+        const uint64_t h = st->NewHandle(o);
+        if (!e.WriteU64(out, h)) { st->handles.erase(h); return kStatusAccessViolation; }
         return kStatusSuccess;
     });
     // NtClose(Handle)
@@ -753,6 +825,30 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         std::vector<uint8_t> data;
         switch (cls) {
             case 5: data = SystemProcessInformation(*st, e, out); break; // SystemProcessInformation
+            case 35: // SystemKernelDebuggerInformation: { DebuggerEnabled=0, DebuggerNotPresent=1 }
+                data = {0, 1};
+                break;
+            case 90: { // SystemBootEnvironmentInformation (32 bytes)
+                data.assign(32, 0);
+                struct statfs sfs {};
+                if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0x5e6f7081; }
+                const uint32_t a = static_cast<uint32_t>(sfs.f_fsid.val[0]);
+                const uint32_t b = static_cast<uint32_t>(sfs.f_fsid.val[1]);
+                std::memcpy(&data[0], &a, 4);
+                std::memcpy(&data[4], &b, 4);
+                std::memcpy(&data[8], &a, 4);
+                std::memcpy(&data[12], &b, 4);
+                const uint32_t fw_uefi = 2; // FirmwareTypeUefi
+                std::memcpy(&data[16], &fw_uefi, 4);
+                break;
+            }
+            case 103: { // SystemCodeIntegrityInformation (8 bytes)
+                data.assign(8, 0);
+                const uint32_t sz = 8, opts = 1; // CODEINTEGRITY_OPTION_ENABLED
+                std::memcpy(&data[0], &sz, 4);
+                std::memcpy(&data[4], &opts, 4);
+                break;
+            }
             default:
                 e.StopSyscall("SystemInformationClass " + std::to_string(cls) + " not modelled");
                 return 0;
@@ -772,7 +868,6 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
 
 constexpr uint32_t kStatusInvalidDeviceRequest = 0xC0000010;
 constexpr uint32_t kStatusEndOfFile = 0xC0000011;
-constexpr uint32_t kStatusAccessDenied = 0xC0000022;
 constexpr uint32_t kStatusObjectTypeMismatch = 0xC0000024;
 constexpr uint32_t kStatusObjectNameInvalid = 0xC0000033;
 constexpr uint32_t kStatusObjectNameNotFound = 0xC0000034;
@@ -807,7 +902,8 @@ uint32_t MapFileAccess(uint32_t access) {
 
 uint32_t LookupStatus(const GuestFileLookup& f) {
     switch (f.status) {
-        case GuestFileLookup::Found: return kStatusSuccess;
+        case GuestFileLookup::Found:
+        case GuestFileLookup::VolumeDevice: return kStatusSuccess;
         case GuestFileLookup::NameNotFound: return kStatusObjectNameNotFound;
         case GuestFileLookup::PathNotFound: return kStatusObjectPathNotFound;
         case GuestFileLookup::NameInvalid: return kStatusObjectNameInvalid;
@@ -919,6 +1015,20 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
             std::fprintf(stderr, "[x64 files] NtCreateFile \"%s\" -> \"%s\" status %d\n", nt.c_str(), f.host.c_str(),
                          static_cast<int>(f.status));
         if (f.status == GuestFileLookup::NotModelled) { e.StopSyscall(f.why + " not modelled (" + nt + ")"); return 0; }
+        if (f.status == GuestFileLookup::VolumeDevice) {
+            if (disposition == 2) return kStatusObjectNameCollision;
+            const uint32_t granted = MapFileAccess(access);
+            if ((granted & kFileWriteRights) || disposition == 0 || disposition == 4 || disposition == 5) return kStatusAccessDenied;
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Volume;
+            o->file_info = f;
+            o->file_access = granted;
+            o->file_synchronous = synchronous;
+            const uint64_t h = st->NewHandle(o);
+            if (!e.WriteU64(handle_p, h)) { st->handles.erase(h); return kStatusAccessViolation; }
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 1); // FILE_OPENED
+            return kStatusSuccess;
+        }
         if (f.status != GuestFileLookup::Found) {
             if (f.status == GuestFileLookup::NameNotFound && disposition != 1 && disposition != 4) {
                 // FILE_SUPERSEDE / FILE_CREATE / FILE_OPEN_IF / FILE_OVERWRITE_IF would create it.
@@ -1069,6 +1179,269 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
         if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
         return kStatusSuccess;
+    });
+
+    // Helper: real root volume stats from macOS statfs("/") for volume queries and FSCTLs.
+    auto host_volume_stats = []() {
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) {
+            sfs.f_bsize = 4096;
+            sfs.f_blocks = 128ull * 1024 * 1024;
+            sfs.f_bfree = 64ull * 1024 * 1024;
+            sfs.f_bavail = sfs.f_bfree;
+        }
+        return sfs;
+    };
+
+    // NtQueryVolumeInformationFile(FileHandle, IoStatusBlock, FsInformation, Length, FsInformationClass)
+    ex.RegisterSyscall("NtQueryVolumeInformationFile", [st, host_volume_stats](E& e) -> uint32_t {
+        const auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() ||
+            (it->second->kind != State::KObject::File && it->second->kind != State::KObject::Volume))
+            return kStatusInvalidHandle;
+        const uint64_t iosb = e.SyscallArg(1), out = e.SyscallArg(2);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3)), cls = static_cast<uint32_t>(e.SyscallArg(4));
+        const struct statfs sfs = host_volume_stats();
+        const uint32_t bsize = sfs.f_bsize ? static_cast<uint32_t>(sfs.f_bsize) : 4096u;
+        const uint32_t serial32 = static_cast<uint32_t>(sfs.f_fsid.val[0]) ^ static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        std::vector<uint8_t> data;
+        auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+        auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+        switch (cls) {
+            case 1: { // FileFsVolumeInformation
+                const std::u16string label = u"Local Disk";
+                data.assign(18 + label.size() * 2, 0);
+                put64(0, 132223968000000000ull); // VolumeCreationTime (2020-01-01)
+                put32(8, serial32);
+                put32(12, static_cast<uint32_t>(label.size() * 2));
+                data[16] = 0; // SupportsObjects
+                std::memcpy(&data[18], label.data(), label.size() * 2);
+                break;
+            }
+            case 3: { // FileFsSizeInformation
+                data.assign(24, 0);
+                put64(0, sfs.f_blocks);
+                put64(8, sfs.f_bavail);
+                put32(16, bsize / 512u ? bsize / 512u : 8u); // SectorsPerAllocationUnit
+                put32(20, 512u);                             // BytesPerSector
+                break;
+            }
+            case 4: { // FileFsDeviceInformation
+                data.assign(8, 0);
+                put32(0, 7u); // FILE_DEVICE_DISK
+                put32(4, 0u); // Characteristics
+                break;
+            }
+            case 5: { // FileFsAttributeInformation
+                const std::u16string fs = u"NTFS";
+                data.assign(12 + fs.size() * 2, 0);
+                put32(0, 0x0000001Fu); // case-preserved, unicode, persistent ACLs
+                put32(4, 255u);        // MaximumComponentNameLength
+                put32(8, static_cast<uint32_t>(fs.size() * 2));
+                std::memcpy(&data[12], fs.data(), fs.size() * 2);
+                break;
+            }
+            case 7: { // FileFsFullSizeInformation
+                data.assign(32, 0);
+                put64(0, sfs.f_blocks);
+                put64(8, sfs.f_bavail);
+                put64(16, sfs.f_bfree);
+                put32(24, bsize / 512u ? bsize / 512u : 8u);
+                put32(28, 512u);
+                break;
+            }
+            default:
+                e.StopSyscall("FsInformationClass " + std::to_string(cls) + " not modelled");
+                return 0;
+        }
+        if (len < data.size()) return kStatusInfoLengthMismatch;
+        if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+        if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+        return kStatusSuccess;
+    });
+
+    // NtFsControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+    //                 FsControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
+    ex.RegisterSyscall("NtFsControlFile", [st, host_volume_stats](E& e) -> uint32_t {
+        const auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() ||
+            (it->second->kind != State::KObject::File && it->second->kind != State::KObject::Volume))
+            return kStatusInvalidHandle;
+        const uint64_t iosb = e.SyscallArg(4);
+        const uint32_t code = static_cast<uint32_t>(e.SyscallArg(5));
+        const uint32_t in_len = static_cast<uint32_t>(e.SyscallArg(7));
+        const uint64_t out = e.SyscallArg(8);
+        const uint32_t out_len = static_cast<uint32_t>(e.SyscallArg(9));
+        if (code == 0x00090064u) { // FSCTL_GET_NTFS_VOLUME_DATA
+            constexpr size_t kNtfsVolumeDataSize = 96;
+            if (out_len < kNtfsVolumeDataSize) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+            const struct statfs sfs = host_volume_stats();
+            const uint32_t bsize = sfs.f_bsize ? static_cast<uint32_t>(sfs.f_bsize) : 4096u;
+            const uint64_t serial64 =
+                (static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[1])) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[0]));
+            std::vector<uint8_t> data(kNtfsVolumeDataSize, 0);
+            auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+            auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+            put64(0, serial64 ? serial64 : 0x1A2B3C4D5E6F7081ull); // VolumeSerialNumber
+            put64(8, static_cast<uint64_t>(sfs.f_blocks) * (bsize / 512u ? bsize / 512u : 8u)); // NumberSectors
+            put64(16, sfs.f_blocks);                               // TotalClusters
+            put64(24, sfs.f_bfree);                                // FreeClusters
+            put64(32, 0);                                          // TotalReserved
+            put32(40, 512u);                                       // BytesPerSector
+            put32(44, bsize);                                      // BytesPerCluster
+            put32(48, 1024u);                                      // BytesPerFileRecordSegment
+            put32(52, 0u);                                         // ClustersPerFileRecordSegment
+            put64(56, 16ull * 1024 * 1024);                        // MftValidDataLength
+            put64(64, 0xC0000ull);                                 // MftStartLcn
+            put64(72, 2ull);                                       // Mft2StartLcn
+            put64(80, 0xC0000ull);                                 // MftZoneStart
+            put64(88, 0xCC800ull);                                 // MftZoneEnd
+            if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+            return kStatusSuccess;
+        }
+        if (code == 0x000900F4u) { // FSCTL_QUERY_USN_JOURNAL (USN_JOURNAL_DATA_V0 = 56, V1 = 64, V2 = 80)
+            if (out_len < 56) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+            const size_t n = out_len >= 80 ? 80 : (out_len >= 64 ? 64 : 56);
+            const struct statfs sfs = host_volume_stats();
+            const uint64_t fsid =
+                (static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[1])) << 32) |
+                static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[0]));
+            // Stable 64-bit UsnJournalID derived from the host volume's f_fsid.
+            const uint64_t journal_id = (fsid ^ 0x01D6000000000000ull) ? (fsid ^ 0x01D6000000000000ull)
+                                                                       : 0x01D6A1B2C3D4E5F6ull;
+            std::vector<uint8_t> data(n, 0);
+            auto put16 = [&](size_t at, uint16_t v) { std::memcpy(&data[at], &v, 2); };
+            auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+            put64(0, journal_id);               // UsnJournalID
+            put64(8, 0);                        // FirstUsn
+            put64(16, 0x100000ull);             // NextUsn
+            put64(24, 0);                       // LowestValidUsn
+            put64(32, 0x7FFFFFFFFFFFFFFFull);   // MaxUsn
+            put64(40, 0x2000000ull);            // MaximumSize (32 MiB)
+            put64(48, 0x400000ull);             // AllocationDelta (4 MiB)
+            if (n >= 64) {
+                put16(56, 2);                   // MinSupportedMajorVersion
+                put16(58, 3);                   // MaxSupportedMajorVersion
+            }
+            if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+            return kStatusSuccess;
+        }
+        e.StopSyscall("NtFsControlFile FsControlCode " + Hex(code) + " (in=" + std::to_string(in_len) +
+                      ", out=" + std::to_string(out_len) + ") not modelled");
+        return 0;
+    });
+
+    // NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+    //                       IoControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength)
+    ex.RegisterSyscall("NtDeviceIoControlFile", [st, host_volume_stats](E& e) -> uint32_t {
+        const auto it = st->handles.find(e.SyscallArg(0));
+        if (it == st->handles.end() ||
+            (it->second->kind != State::KObject::File && it->second->kind != State::KObject::Volume))
+            return kStatusInvalidHandle;
+        const uint64_t iosb = e.SyscallArg(4);
+        const uint32_t code = static_cast<uint32_t>(e.SyscallArg(5));
+        const uint64_t in = e.SyscallArg(6);
+        const uint32_t in_len = static_cast<uint32_t>(e.SyscallArg(7));
+        const uint64_t out = e.SyscallArg(8);
+        const uint32_t out_len = static_cast<uint32_t>(e.SyscallArg(9));
+
+        if (code == 0x002D1400u) { // IOCTL_STORAGE_QUERY_PROPERTY
+            if (in_len < 8 || !in) return kStatusInvalidParameter;
+            uint32_t prop_id = 0, query_type = 0;
+            if (!e.ReadU32(in, prop_id) || !e.ReadU32(in + 4, query_type)) return kStatusAccessViolation;
+            if (query_type == 1) { // PropertyExistsQuery
+                if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, 0);
+                return kStatusSuccess;
+            }
+            if (prop_id == 0) { // StorageDeviceProperty -> STORAGE_DEVICE_DESCRIPTOR
+                if (out_len < 8 || !out) return 0xC0000023u; // STATUS_BUFFER_TOO_SMALL
+                const struct statfs sfs = host_volume_stats();
+                const uint64_t fsid =
+                    (static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[1])) << 32) |
+                    static_cast<uint64_t>(static_cast<uint32_t>(sfs.f_fsid.val[0]));
+                char serial_buf[32];
+                std::snprintf(serial_buf, sizeof(serial_buf), "APPL%016llX", static_cast<unsigned long long>(fsid));
+                const std::string vendor = "Apple";
+                const std::string product = "APPLE SSD";
+                const std::string rev = "1.0";
+                const std::string serial = serial_buf;
+                constexpr uint32_t kHdr = 40;
+                const uint32_t off_v = kHdr;
+                const uint32_t off_p = off_v + static_cast<uint32_t>(vendor.size()) + 1;
+                const uint32_t off_r = off_p + static_cast<uint32_t>(product.size()) + 1;
+                const uint32_t off_s = off_r + static_cast<uint32_t>(rev.size()) + 1;
+                const uint32_t total = off_s + static_cast<uint32_t>(serial.size()) + 1;
+                std::vector<uint8_t> data(total, 0);
+                auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+                put32(0, kHdr);   // Version
+                put32(4, total);  // Size (full size needed, per Windows STORAGE_DESCRIPTOR_HEADER)
+                data[8] = 0;      // DeviceType (Direct Access Device)
+                data[9] = 0;      // DeviceTypeModifier
+                data[10] = 0;     // RemovableMedia
+                data[11] = 1;     // CommandQueueing
+                put32(12, off_v); // VendorIdOffset
+                put32(16, off_p); // ProductIdOffset
+                put32(20, off_r); // ProductRevisionOffset
+                put32(24, off_s); // SerialNumberOffset
+                put32(28, 17u);   // BusTypeNvme
+                put32(32, 0u);    // RawPropertiesLength
+                std::memcpy(&data[off_v], vendor.c_str(), vendor.size() + 1);
+                std::memcpy(&data[off_p], product.c_str(), product.size() + 1);
+                std::memcpy(&data[off_r], rev.c_str(), rev.size() + 1);
+                std::memcpy(&data[off_s], serial.c_str(), serial.size() + 1);
+                const size_t copy_n = std::min<size_t>(out_len, data.size());
+                if (!e.WriteMem(out, data.data(), copy_n)) return kStatusAccessViolation;
+                if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, copy_n);
+                return kStatusSuccess;
+            }
+            if (prop_id == 1) { // StorageAdapterProperty -> STORAGE_ADAPTER_DESCRIPTOR (32 bytes)
+                if (out_len < 8 || !out) return 0xC0000023u;
+                std::vector<uint8_t> data(32, 0);
+                auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+                put32(0, 32u);
+                put32(4, 32u);
+                put32(8, 1024u * 1024u); // MaximumTransferLength
+                put32(12, 256u);         // MaximumPhysicalPages
+                put32(16, 0u);           // AlignmentMask
+                data[20] = 0;            // AdapterUsesPio
+                data[21] = 0;            // AdapterScansDown
+                data[22] = 1;            // CommandQueueing
+                data[23] = 1;            // AcceleratedTransfer
+                data[24] = 17;           // BusTypeNvme
+                const size_t copy_n = std::min<size_t>(out_len, data.size());
+                if (!e.WriteMem(out, data.data(), copy_n)) return kStatusAccessViolation;
+                if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, copy_n);
+                return kStatusSuccess;
+            }
+        }
+        if (code == 0x002D1080u) { // IOCTL_STORAGE_GET_DEVICE_NUMBER (12 bytes)
+            if (out_len < 12 || !out) return 0xC0000023u;
+            uint32_t d[3] = {7u /* FILE_DEVICE_DISK */, 0u /* Disk 0 */, 3u /* Partition 3 */};
+            if (!e.WriteMem(out, d, sizeof(d))) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, sizeof(d));
+            return kStatusSuccess;
+        }
+        if (code == 0x00560000u) { // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS (32 bytes)
+            if (out_len < 32 || !out) return 0xC0000023u;
+            const struct statfs sfs = host_volume_stats();
+            const uint64_t bsize = sfs.f_bsize ? static_cast<uint64_t>(sfs.f_bsize) : 4096ull;
+            std::vector<uint8_t> data(32, 0);
+            auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&data[at], &v, 4); };
+            auto put64 = [&](size_t at, uint64_t v) { std::memcpy(&data[at], &v, 8); };
+            put32(0, 1u);                        // NumberOfDiskExtents
+            put32(8, 0u);                        // Extents[0].DiskNumber
+            put64(16, 1024ull * 1024ull);        // Extents[0].StartingOffset
+            put64(24, sfs.f_blocks * bsize);     // Extents[0].ExtentLength
+            if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+            if (iosb) WriteIoStatus(e, iosb, kStatusSuccess, data.size());
+            return kStatusSuccess;
+        }
+        e.StopSyscall("NtDeviceIoControlFile IoControlCode " + Hex(code) + " (in=" + std::to_string(in_len) +
+                      ", out=" + std::to_string(out_len) + ") not modelled");
+        return 0;
     });
 
     // NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length, FileInformationClass)
@@ -1287,7 +1660,10 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::Thread: return "thread";
         case State::KObject::Section: return "section";
         case State::KObject::File: return "file";
+        case State::KObject::Volume: return "volume";
+        case State::KObject::VolumeFind: return "volume-find";
         case State::KObject::Process: return "process";
+        case State::KObject::Token: return "token";
     }
     return "object";
 }
@@ -2309,14 +2685,40 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         cmp_result(cpu, icmp(a, b, n));
         return true;
     });
-    reg("_strlwr", [lower_c](X64CpuState& cpu, X64HybridExecutor& e) {
+    auto narrow_case = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
         const uint64_t p = e.Arg(0);
+        if (!p) { Ret(cpu, 0); return true; }
         std::string v = e.ReadCString(p, 1 << 20);
-        for (char& c : v) c = static_cast<char>(lower_c(static_cast<unsigned char>(c)));
+        for (char& c : v) c = static_cast<char>(fn(static_cast<unsigned char>(c)));
         e.WriteMem(p, v.data(), v.size());
         Ret(cpu, p);
         return true;
-    });
+    };
+    auto narrow_case_s = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
+        const uint64_t p = e.Arg(0), n = e.Arg(1);
+        if (!p || n == 0) { Ret(cpu, 22); return true; } // EINVAL
+        const std::string v = e.ReadCString(p, n);
+        uint8_t term = 1;
+        if (v.size() >= n || !e.ReadMem(p + v.size(), &term, 1) || term != 0) {
+            const uint8_t z = 0;
+            e.WriteMem(p, &z, 1);
+            Ret(cpu, 22); // EINVAL: not NUL-terminated within numberOfElements
+            return true;
+        }
+        std::string out = v;
+        for (char& c : out) c = static_cast<char>(fn(static_cast<unsigned char>(c)));
+        e.WriteMem(p, out.data(), out.size());
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("_strlwr", [lower_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, lower_c); });
+    reg("_strlwr_l", [lower_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, lower_c); });
+    reg("_strupr", [upper_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, upper_c); });
+    reg("_strupr_l", [upper_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, upper_c); });
+    reg("_strlwr_s", [lower_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, lower_c); });
+    reg("_strlwr_s_l", [lower_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, lower_c); });
+    reg("_strupr_s", [upper_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, upper_c); });
+    reg("_strupr_s_l", [upper_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, upper_c); });
     reg("_strdup", [](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, e.Arg(0) ? AllocString(e, e.ReadCString(e.Arg(0), 1 << 20)) : 0);
         return true;
@@ -2397,6 +2799,40 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 
     // ---- wide strings ----
     auto wlower = [](char16_t c) { return (c >= u'A' && c <= u'Z') ? static_cast<char16_t>(c + 32) : c; };
+    auto wupper = [](char16_t c) { return (c >= u'a' && c <= u'z') ? static_cast<char16_t>(c - 32) : c; };
+    auto wide_case = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
+        const uint64_t p = e.Arg(0);
+        if (!p) { Ret(cpu, 0); return true; }
+        std::u16string w = ReadW(e, p, 1 << 20);
+        for (char16_t& c : w) c = fn(c);
+        if (!w.empty()) e.WriteMem(p, w.data(), w.size() * 2);
+        Ret(cpu, p);
+        return true;
+    };
+    auto wide_case_s = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
+        const uint64_t p = e.Arg(0), n = e.Arg(1);
+        if (!p || n == 0) { Ret(cpu, 22); return true; } // EINVAL
+        std::u16string w = ReadW(e, p, n);
+        uint16_t term = 1;
+        if (w.size() >= n || !e.ReadMem(p + w.size() * 2, &term, 2) || term != 0) {
+            const uint16_t z = 0;
+            e.WriteMem(p, &z, 2);
+            Ret(cpu, 22); // EINVAL: not NUL-terminated within numberOfElements
+            return true;
+        }
+        for (char16_t& c : w) c = fn(c);
+        if (!w.empty()) e.WriteMem(p, w.data(), w.size() * 2);
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("_wcslwr", [wlower, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wlower); });
+    reg("_wcslwr_l", [wlower, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wlower); });
+    reg("_wcsupr", [wupper, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wupper); });
+    reg("_wcsupr_l", [wupper, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wupper); });
+    reg("_wcslwr_s", [wlower, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wlower); });
+    reg("_wcslwr_s_l", [wlower, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wlower); });
+    reg("_wcsupr_s", [wupper, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wupper); });
+    reg("_wcsupr_s_l", [wupper, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wupper); });
     auto wcmp = [wlower](const std::u16string& a, const std::u16string& b, size_t n, bool ci) {
         for (size_t i = 0; i < n; ++i) {
             char16_t ca = i < a.size() ? a[i] : 0, cb = i < b.size() ? b[i] : 0;
@@ -3017,6 +3453,33 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, ok ? 1 : 0);
         return true;
     });
+    // GetWriteWatch(flags, base, size, PVOID* addresses, PULONG_PTR count, PULONG granularity): 0 ok, ~0u error
+    reg("GetWriteWatch", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t flags = static_cast<uint32_t>(e.Arg(0));
+        const uint64_t base = e.Arg(1), size = e.Arg(2), array = e.Arg(3), count_p = e.Arg(4), gran_p = e.Arg(5);
+        uint64_t cap = 0;
+        if ((flags & ~1u) != 0 || !array || !count_p || !gran_p || !e.IsWriteWatchRange(base, size) || !e.ReadU64(count_p, cap)) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0xFFFFFFFFull);
+            return true;
+        }
+        const auto pages = e.GetWriteWatch(base, size, static_cast<size_t>(std::min<uint64_t>(cap, 1u << 20)), (flags & 1u) != 0);
+        for (size_t i = 0; i < pages.size(); ++i) e.WriteU64(array + i * 8, pages[i]);
+        e.WriteU64(count_p, pages.size());
+        e.WriteU32(gran_p, static_cast<uint32_t>(X64HybridExecutor::kPageSize));
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("ResetWriteWatch", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.IsWriteWatchRange(e.Arg(0), e.Arg(1))) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0xFFFFFFFFull);
+            return true;
+        }
+        e.ResetWriteWatch(e.Arg(0), e.Arg(1));
+        Ret(cpu, 0);
+        return true;
+    });
     reg("VirtualProtect", [](X64CpuState& cpu, X64HybridExecutor& e) {
         uint32_t old = 0;
         const bool ok = e.VirtualProtect(e.Arg(0), e.Arg(1), static_cast<uint32_t>(e.Arg(2)), &old);
@@ -3589,12 +4052,279 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("SetThreadIdealProcessor", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; });
+    // HANDLE OpenProcess(access, inherit, pid) / OpenThread(access, inherit, tid): the same objects as NtOpenProcess /
+    // NtOpenThread (this process; System is ERROR_ACCESS_DENIED; unknown ids ERROR_INVALID_PARAMETER).
+    reg("OpenProcess", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t pid = static_cast<uint32_t>(e.Arg(2));
+        if (pid == X64HybridExecutor::kGuestProcessId) {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Process;
+            Ret(cpu, st->NewHandle(o));
+            return true;
+        }
+        SetLastError(e, pid == 4 ? kErrorAccessDenied : kErrorInvalidParameter);
+        Ret(cpu, 0);
+        return true;
+    });
+    reg("OpenThread", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t tid = static_cast<uint32_t>(e.Arg(2));
+        bool found = false;
+        for (X64Thread* t : e.Threads()) found = found || t->id == tid;
+        if (!found) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Thread;
+        o->thread_id = tid;
+        Ret(cpu, st->NewHandle(o));
+        return true;
+    });
     reg("GetThreadId", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t h = e.Arg(0);
         if (h == kCurrentThreadPseudo) { Ret(cpu, e.CurrentThreadId()); return true; }
         auto o = get_obj(h);
         if (!o || o->kind != State::KObject::Thread) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
         Ret(cpu, o->thread_id);
+        return true;
+    });
+
+    // ---- process token + SIDs (advapi32 / kernelbase) ----
+    // The guest's one account: S-1-5-21-1000-2000-3000-1001, medium integrity (S-1-16-8192), session 1, not elevated.
+    auto make_sid = [](uint8_t authority, std::initializer_list<uint32_t> subs) {
+        std::vector<uint8_t> sid = {1, static_cast<uint8_t>(subs.size()), 0, 0, 0, 0, 0, authority};
+        for (uint32_t sub : subs)
+            for (int i = 0; i < 4; ++i) sid.push_back(static_cast<uint8_t>(sub >> (8 * i)));
+        return sid;
+    };
+    // Reads the SID at `p` (revision 1, at most 15 sub authorities); false for anything else.
+    auto read_sid = [](X64HybridExecutor& e, uint64_t p, std::vector<uint8_t>& out) {
+        uint8_t hdr[8] = {};
+        if (!p || !e.ReadMem(p, hdr, 8) || hdr[0] != 1 || hdr[1] > 15) return false;
+        out.assign(8 + 4u * hdr[1], 0);
+        return e.ReadMem(p, out.data(), out.size());
+    };
+    auto sid_text = [](const std::vector<uint8_t>& sid) {
+        uint64_t auth = 0;
+        for (int i = 2; i < 8; ++i) auth = (auth << 8) | sid[i];
+        std::string s = "S-1-";
+        if (auth >= (1ull << 32)) {
+            char b[24];
+            std::snprintf(b, sizeof(b), "0x%012llX", static_cast<unsigned long long>(auth));
+            s += b;
+        } else {
+            s += std::to_string(auth);
+        }
+        for (uint8_t i = 0; i < sid[1]; ++i) {
+            uint32_t sub = 0;
+            std::memcpy(&sub, &sid[8 + 4u * i], 4);
+            s += "-" + std::to_string(sub);
+        }
+        return s;
+    };
+    // BOOL OpenProcessToken(HANDLE Process, DWORD Access, PHANDLE Token): this process only.
+    reg("OpenProcessToken", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0), out = e.Arg(2);
+        auto it = st->handles.find(h);
+        const bool proc = h == kCurrentProcessPseudo || (it != st->handles.end() && it->second->kind == State::KObject::Process);
+        if (!proc) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (!out) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Token;
+        e.WriteU64(out, st->NewHandle(o));
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL OpenThreadToken(HANDLE Thread, DWORD Access, BOOL OpenAsSelf, PHANDLE Token): threads do not impersonate.
+    reg("OpenThreadToken", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        SetLastError(e, 1008); // ERROR_NO_TOKEN
+        Ret(cpu, 0);
+        return true;
+    });
+    // BOOL GetTokenInformation(HANDLE Token, TOKEN_INFORMATION_CLASS, PVOID Info, DWORD Length, PDWORD ReturnLength)
+    reg("GetTokenInformation", [st, make_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0), out = e.Arg(2), ret_p = e.Arg(4);
+        const uint32_t cls = static_cast<uint32_t>(e.Arg(1)), len = static_cast<uint32_t>(e.Arg(3));
+        auto it = st->handles.find(h);
+        if (it == st->handles.end() || it->second->kind != State::KObject::Token) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (!ret_p) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::vector<uint8_t> data;
+        auto put_u32 = [&](uint32_t v) { data.assign(4, 0); std::memcpy(data.data(), &v, 4); };
+        // SID_AND_ATTRIBUTES (16 bytes: PSID at +0, Attributes at +8) followed by the SID.
+        auto sid_and_attrs = [&](const std::vector<uint8_t>& sid, uint32_t attrs) {
+            data.assign(16 + sid.size(), 0);
+            std::memcpy(data.data() + 16, sid.data(), sid.size());
+            std::memcpy(data.data() + 8, &attrs, 4);
+        };
+        switch (cls) {
+            case 1:  sid_and_attrs(make_sid(5, {21, 1000, 2000, 3000, 1001}), 0); break; // TokenUser
+            case 12: put_u32(1); break;                                                   // TokenSessionId
+            case 18: put_u32(1); break;                                                   // TokenElevationType: Default
+            case 20: put_u32(0); break;                                                   // TokenElevation: not elevated
+            case 25: sid_and_attrs(make_sid(16, {8192}), 0x60); break;                    // TokenIntegrityLevel: medium
+            default:
+                std::fprintf(stderr, "[x64 token] GetTokenInformation class %u not modelled\n", cls);
+                SetLastError(e, kErrorInvalidParameter);
+                Ret(cpu, 0);
+                return true;
+        }
+        e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
+        if (!out || len < data.size()) { SetLastError(e, kErrorInsufficientBuffer); Ret(cpu, 0); return true; }
+        if (cls == 1 || cls == 25) { const uint64_t psid = out + 16; std::memcpy(data.data(), &psid, 8); }
+        e.WriteMem(out, data.data(), data.size());
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("IsValidSid", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        Ret(cpu, read_sid(e, e.Arg(0), sid) ? 1 : 0);
+        return true;
+    });
+    reg("GetLengthSid", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        Ret(cpu, read_sid(e, e.Arg(0), sid) ? sid.size() : 0);
+        return true;
+    });
+    reg("GetSidSubAuthorityCount", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        Ret(cpu, read_sid(e, e.Arg(0), sid) ? e.Arg(0) + 1 : 0); // PUCHAR into the SID itself
+        return true;
+    });
+    reg("GetSidSubAuthority", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        const uint32_t idx = static_cast<uint32_t>(e.Arg(1));
+        Ret(cpu, read_sid(e, e.Arg(0), sid) && idx < sid[1] ? e.Arg(0) + 8 + 4ull * idx : 0); // PDWORD into the SID
+        return true;
+    });
+    reg("EqualSid", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> a, b;
+        Ret(cpu, read_sid(e, e.Arg(0), a) && read_sid(e, e.Arg(1), b) && a == b ? 1 : 0);
+        return true;
+    });
+    // BOOL ConvertSidToStringSidA(PSID, LPSTR*): the W variant lives in x64_shims_user32_windows.cpp.
+    reg("ConvertSidToStringSidA", [read_sid, sid_text](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        if (!e.Arg(1) || !read_sid(e, e.Arg(0), sid)) { SetLastError(e, 1337); Ret(cpu, 0); return true; } // ERROR_INVALID_SID
+        const uint64_t p = AllocString(e, sid_text(sid)); // heap block: LocalFree / HeapFree release it
+        if (!p) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        e.WriteU64(e.Arg(1), p);
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL CheckTokenMembership(HANDLE Token, PSID, PBOOL IsMember): the account is in no extra group.
+    reg("CheckTokenMembership", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        if (!e.Arg(2) || !read_sid(e, e.Arg(1), sid)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        e.WriteU32(e.Arg(2), 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    // Privilege family: the standard names and their canonical LUID LowPart (HighPart 0).
+    struct PrivEntry { const char* name; uint32_t luid; };
+    static const PrivEntry kPrivs[] = {
+        {"SeCreateTokenPrivilege", 2}, {"SeAssignPrimaryTokenPrivilege", 3}, {"SeLockMemoryPrivilege", 4},
+        {"SeIncreaseQuotaPrivilege", 5}, {"SeMachineAccountPrivilege", 6}, {"SeTcbPrivilege", 7},
+        {"SeSecurityPrivilege", 8}, {"SeTakeOwnershipPrivilege", 9}, {"SeLoadDriverPrivilege", 10},
+        {"SeSystemProfilePrivilege", 11}, {"SeSystemtimePrivilege", 12}, {"SeProfileSingleProcessPrivilege", 13},
+        {"SeIncreaseBasePriorityPrivilege", 14}, {"SeCreatePagefilePrivilege", 15}, {"SeCreatePermanentPrivilege", 16},
+        {"SeBackupPrivilege", 17}, {"SeRestorePrivilege", 18}, {"SeShutdownPrivilege", 19},
+        {"SeDebugPrivilege", 20}, {"SeAuditPrivilege", 21}, {"SeSystemEnvironmentPrivilege", 22},
+        {"SeChangeNotifyPrivilege", 23}, {"SeRemoteShutdownPrivilege", 24}, {"SeUndockPrivilege", 25},
+        {"SeManageVolumePrivilege", 28}, {"SeImpersonatePrivilege", 29}, {"SeCreateGlobalPrivilege", 30},
+    };
+    auto priv_by_name = [](const std::string& n, uint32_t& luid) {
+        auto lower = [](std::string s) { for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return s; };
+        const std::string ln = lower(n);
+        for (const PrivEntry& p : kPrivs) if (lower(p.name) == ln) { luid = p.luid; return true; }
+        return false;
+    };
+    auto lookup_value = [priv_by_name](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t name_p = e.Arg(1), luid_p = e.Arg(2);
+        if (!name_p || !luid_p) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::string n;
+        if (wide) { for (char16_t ch : ReadW(e, name_p, 256)) n.push_back(ch < 0x80 ? static_cast<char>(ch) : '?'); }
+        else n = e.ReadCString(name_p, 256);
+        uint32_t luid = 0;
+        if (!priv_by_name(n, luid)) { SetLastError(e, 1313); Ret(cpu, 0); return true; } // ERROR_NO_SUCH_PRIVILEGE
+        e.WriteU32(luid_p, luid);
+        e.WriteU32(luid_p + 4, 0);
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("LookupPrivilegeValueW", [lookup_value](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_value(cpu, e, true); });
+    reg("LookupPrivilegeValueA", [lookup_value](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_value(cpu, e, false); });
+    // BOOL LookupPrivilegeName(LPCSTR system, PLUID, LPSTR name, LPDWORD cchName): *cchName excludes the NUL on success,
+    // includes it when the buffer is too small.
+    auto lookup_name = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t luid_p = e.Arg(1), out = e.Arg(2), cch_p = e.Arg(3);
+        uint32_t lo = 0, hi = 0, cch = 0;
+        if (!luid_p || !cch_p || !e.ReadU32(luid_p, lo) || !e.ReadU32(luid_p + 4, hi) || !e.ReadU32(cch_p, cch)) {
+            SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true;
+        }
+        const char* found = nullptr;
+        if (hi == 0) for (const PrivEntry& p : kPrivs) if (p.luid == lo) { found = p.name; break; }
+        if (!found) { SetLastError(e, 1313); Ret(cpu, 0); return true; }
+        const uint32_t len = static_cast<uint32_t>(std::strlen(found));
+        if (!out || cch < len + 1) {
+            e.WriteU32(cch_p, len + 1);
+            SetLastError(e, kErrorInsufficientBuffer);
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            for (uint32_t i = 0; i <= len; ++i) { const uint16_t ch = static_cast<uint8_t>(found[i]); e.WriteMem(out + 2ull * i, &ch, 2); }
+        } else {
+            e.WriteMem(out, found, len + 1);
+        }
+        e.WriteU32(cch_p, len);
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("LookupPrivilegeNameW", [lookup_name](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_name(cpu, e, true); });
+    reg("LookupPrivilegeNameA", [lookup_name](X64CpuState& cpu, X64HybridExecutor& e) { return lookup_name(cpu, e, false); });
+    // BOOL AdjustTokenPrivileges(Token, DisableAll, NewState, BufferLength, PreviousState, ReturnLength): a non-elevated
+    // token holds only SeChangeNotifyPrivilege, so anything else succeeds with ERROR_NOT_ALL_ASSIGNED.
+    reg("AdjustTokenPrivileges", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::Token) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        const bool disable_all = (e.Arg(1) & 0xFFFFFFFFu) != 0;
+        const uint64_t news = e.Arg(2), prev = e.Arg(4), ret_p = e.Arg(5);
+        const uint32_t buflen = static_cast<uint32_t>(e.Arg(3));
+        uint32_t count = 0;
+        bool not_all = false;
+        if (!disable_all && news && e.ReadU32(news, count)) {
+            if (count > 64) count = 64;
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t lo = 0;
+                if (!e.ReadU32(news + 4 + 12ull * i, lo) || lo != 23) { not_all = true; break; }
+            }
+        }
+        if (prev && buflen >= 4) e.WriteU32(prev, 0);
+        if (ret_p) e.WriteU32(ret_p, 4);
+        SetLastError(e, not_all ? 1300 : 0); // ERROR_NOT_ALL_ASSIGNED
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL AllocateAndInitializeSid(PSID_IDENTIFIER_AUTHORITY, BYTE count, DWORD sub0..sub7, PSID*): a heap block.
+    reg("AllocateAndInitializeSid", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t auth_p = e.Arg(0), out_p = e.Arg(10);
+        const uint32_t n = static_cast<uint32_t>(e.Arg(1)) & 0xFF;
+        uint8_t auth[6] = {};
+        if (!auth_p || !out_p || n < 1 || n > 8 || !e.ReadMem(auth_p, auth, 6)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::vector<uint8_t> sid = {1, static_cast<uint8_t>(n), auth[0], auth[1], auth[2], auth[3], auth[4], auth[5]};
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t sub = static_cast<uint32_t>(e.Arg(2 + i));
+            for (int b = 0; b < 4; ++b) sid.push_back(static_cast<uint8_t>(sub >> (8 * b)));
+        }
+        const uint64_t p = e.HeapAlloc(sid.size(), true);
+        if (!p) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        e.WriteMem(p, sid.data(), sid.size());
+        e.WriteU64(out_p, p);
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("FreeSid", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (e.Arg(0)) e.HeapFree(e.Arg(0));
+        Ret(cpu, 0); // returns NULL
         return true;
     });
 
@@ -3728,6 +4458,255 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
 
+    // ---- kernel32: volume enumeration & drive info family ----
+    auto volume_guid_path = []() {
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0x5e6f7081; }
+        const uint32_t a = static_cast<uint32_t>(sfs.f_fsid.val[0]);
+        const uint32_t b = static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "\\\\?\\Volume{%08x-%04x-4%03x-8%03x-%08x%04x}\\",
+                      a ? a : 0x1a2b3c4du, static_cast<unsigned>(b & 0xFFFFu),
+                      static_cast<unsigned>((b >> 16) & 0x0FFFu), static_cast<unsigned>((a >> 4) & 0x0FFFu),
+                      b ? b : 0x5e6f7081u, static_cast<unsigned>((a >> 16) & 0xFFFFu));
+        return std::string(buf);
+    };
+    auto find_first_vol = [st, volume_guid_path](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(0);
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(1));
+        const std::string path = volume_guid_path();
+        if (!out || cch < path.size() + 1) {
+            SetLastError(e, 206); // ERROR_FILENAME_EXCED_RANGE
+            Ret(cpu, ~0ull); // INVALID_HANDLE_VALUE
+            return true;
+        }
+        if (wide) {
+            const std::u16string w = Widen(path);
+            e.WriteMem(out, w.c_str(), (w.size() + 1) * 2);
+        } else {
+            e.WriteMem(out, path.c_str(), path.size() + 1);
+        }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::VolumeFind;
+        o->count = 1;
+        const uint64_t h = st->NewHandle(o);
+        SetLastError(e, 0);
+        Ret(cpu, h);
+        return true;
+    };
+    auto find_next_vol = [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::VolumeFind) {
+            SetLastError(e, 6); // ERROR_INVALID_HANDLE
+            Ret(cpu, 0);
+            return true;
+        }
+        SetLastError(e, 18); // ERROR_NO_MORE_FILES
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("FindFirstVolumeW", [find_first_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_first_vol(cpu, e, true); });
+    reg("FindFirstVolumeA", [find_first_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_first_vol(cpu, e, false); });
+    reg("FindNextVolumeW", [find_next_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_next_vol(cpu, e); });
+    reg("FindNextVolumeA", [find_next_vol](X64CpuState& cpu, X64HybridExecutor& e) { return find_next_vol(cpu, e); });
+    reg("FindVolumeClose", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const auto it = st->handles.find(e.Arg(0));
+        if (it == st->handles.end() || it->second->kind != State::KObject::VolumeFind) {
+            SetLastError(e, 6);
+            Ret(cpu, 0);
+            return true;
+        }
+        st->handles.erase(it);
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    auto vol_name_for_mount = [volume_guid_path](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(1);
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(2));
+        const std::string path = volume_guid_path();
+        if (!out || cch < path.size() + 1) {
+            SetLastError(e, 206);
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            const std::u16string w = Widen(path);
+            e.WriteMem(out, w.c_str(), (w.size() + 1) * 2);
+        } else {
+            e.WriteMem(out, path.c_str(), path.size() + 1);
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetVolumeNameForVolumeMountPointW", [vol_name_for_mount](X64CpuState& cpu, X64HybridExecutor& e) { return vol_name_for_mount(cpu, e, true); });
+    reg("GetVolumeNameForVolumeMountPointA", [vol_name_for_mount](X64CpuState& cpu, X64HybridExecutor& e) { return vol_name_for_mount(cpu, e, false); });
+    auto vol_path_names = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(1);
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(2));
+        const uint64_t ret_p = e.Arg(3);
+        const uint32_t needed = 5; // "C:\\\0\0"
+        if (ret_p) e.WriteU32(ret_p, needed);
+        if (!out || cch < needed) {
+            SetLastError(e, 234); // ERROR_MORE_DATA
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            const uint16_t ms[5] = {'C', ':', '\\', 0, 0};
+            e.WriteMem(out, ms, sizeof(ms));
+        } else {
+            const char ms[5] = {'C', ':', '\\', 0, 0};
+            e.WriteMem(out, ms, sizeof(ms));
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetVolumePathNamesForVolumeNameW", [vol_path_names](X64CpuState& cpu, X64HybridExecutor& e) { return vol_path_names(cpu, e, true); });
+    reg("GetVolumePathNamesForVolumeNameA", [vol_path_names](X64CpuState& cpu, X64HybridExecutor& e) { return vol_path_names(cpu, e, false); });
+    auto vol_info = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t name_buf = e.Arg(1);
+        const uint32_t name_cch = static_cast<uint32_t>(e.Arg(2));
+        const uint64_t serial_p = e.Arg(3), max_comp_p = e.Arg(4), flags_p = e.Arg(5);
+        const uint64_t fs_buf = e.Arg(6);
+        const uint32_t fs_cch = static_cast<uint32_t>(e.Arg(7));
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0; }
+        const uint32_t serial32 = static_cast<uint32_t>(sfs.f_fsid.val[0]) ^ static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        if (name_buf && name_cch > 0) {
+            const std::string lbl = "Local Disk";
+            const size_t n = std::min<size_t>(lbl.size(), name_cch - 1);
+            if (wide) { std::u16string w = Widen(lbl.substr(0, n)); e.WriteMem(name_buf, w.c_str(), (w.size() + 1) * 2); }
+            else { std::string s = lbl.substr(0, n); e.WriteMem(name_buf, s.c_str(), s.size() + 1); }
+        }
+        if (serial_p) e.WriteU32(serial_p, serial32 ? serial32 : 0x1A2B3C4Du);
+        if (max_comp_p) e.WriteU32(max_comp_p, 255u);
+        if (flags_p) e.WriteU32(flags_p, 0x0000001Fu);
+        if (fs_buf && fs_cch > 0) {
+            const std::string fs = "NTFS";
+            const size_t n = std::min<size_t>(fs.size(), fs_cch - 1);
+            if (wide) { std::u16string w = Widen(fs.substr(0, n)); e.WriteMem(fs_buf, w.c_str(), (w.size() + 1) * 2); }
+            else { std::string s = fs.substr(0, n); e.WriteMem(fs_buf, s.c_str(), s.size() + 1); }
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetVolumeInformationW", [vol_info](X64CpuState& cpu, X64HybridExecutor& e) { return vol_info(cpu, e, true); });
+    reg("GetVolumeInformationA", [vol_info](X64CpuState& cpu, X64HybridExecutor& e) { return vol_info(cpu, e, false); });
+    auto logical_drives = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint32_t cch = static_cast<uint32_t>(e.Arg(0));
+        const uint64_t out = e.Arg(1);
+        if (!out || cch < 5) { Ret(cpu, 5); return true; }
+        if (wide) { const uint16_t ms[5] = {'C', ':', '\\', 0, 0}; e.WriteMem(out, ms, sizeof(ms)); }
+        else { const char ms[5] = {'C', ':', '\\', 0, 0}; e.WriteMem(out, ms, sizeof(ms)); }
+        Ret(cpu, 4);
+        return true;
+    };
+    reg("GetLogicalDriveStringsW", [logical_drives](X64CpuState& cpu, X64HybridExecutor& e) { return logical_drives(cpu, e, true); });
+    reg("GetLogicalDriveStringsA", [logical_drives](X64CpuState& cpu, X64HybridExecutor& e) { return logical_drives(cpu, e, false); });
+    reg("GetDriveTypeW", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 3 /* DRIVE_FIXED */); return true; });
+    reg("GetDriveTypeA", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 3 /* DRIVE_FIXED */); return true; });
+
+    // ---- kernel32: computer name family (real macOS hostname) ----
+    auto host_computer_name = [](uint32_t fmt) {
+        char buf[256] = {};
+        if (::gethostname(buf, sizeof(buf) - 1) != 0 || buf[0] == '\0') std::strcpy(buf, "Mac");
+        std::string name(buf);
+        // Strip ".local" for NetBIOS / DNS hostname forms (0, 1, 4, 5); keep full for FQDN (3, 7).
+        if (fmt == 0 || fmt == 1 || fmt == 4 || fmt == 5) {
+            const size_t dot = name.find('.');
+            if (dot != std::string::npos) name.resize(dot);
+        } else if (fmt == 2 || fmt == 6) { // ComputerNameDnsDomain / PhysicalDnsDomain
+            name.clear();
+        }
+        return name;
+    };
+    auto get_comp_name = [host_computer_name](X64CpuState& cpu, X64HybridExecutor& e, uint32_t fmt, uint64_t out,
+                                              uint64_t size_p, bool wide, bool ex_form) {
+        if (!size_p) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        uint32_t cap = 0;
+        if (!e.ReadU32(size_p, cap)) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        const std::string name = host_computer_name(fmt);
+        const uint32_t need = static_cast<uint32_t>(name.size() + 1);
+        if (!out || cap < need) {
+            e.WriteU32(size_p, need);
+            SetLastError(e, ex_form ? 234u /* ERROR_MORE_DATA */ : 111u /* ERROR_BUFFER_OVERFLOW */);
+            Ret(cpu, 0);
+            return true;
+        }
+        if (wide) {
+            const std::u16string w = Widen(name);
+            e.WriteMem(out, w.c_str(), (w.size() + 1) * 2);
+        } else {
+            e.WriteMem(out, name.c_str(), name.size() + 1);
+        }
+        e.WriteU32(size_p, static_cast<uint32_t>(name.size()));
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetComputerNameW", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, 0, e.Arg(0), e.Arg(1), true, false);
+    });
+    reg("GetComputerNameA", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, 0, e.Arg(0), e.Arg(1), false, false);
+    });
+    reg("GetComputerNameExW", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2), true, true);
+    });
+    reg("GetComputerNameExA", [get_comp_name](X64CpuState& cpu, X64HybridExecutor& e) {
+        return get_comp_name(cpu, e, static_cast<uint32_t>(e.Arg(0)), e.Arg(1), e.Arg(2), false, true);
+    });
+
+    // ---- kernel32 / advapi32: GetProductInfo & GetCurrentHwProfile ----
+    reg("GetProductInfo", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t out_p = e.Arg(4);
+        if (!out_p) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        e.WriteU32(out_p, 0x00000030u); // PRODUCT_PROFESSIONAL
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    auto hw_profile = [](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        const uint64_t out = e.Arg(0);
+        if (!out) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        struct statfs sfs {};
+        if (::statfs("/", &sfs) != 0) { sfs.f_fsid.val[0] = 0x1a2b3c4d; sfs.f_fsid.val[1] = 0x5e6f7081; }
+        const uint32_t a = static_cast<uint32_t>(sfs.f_fsid.val[0]);
+        const uint32_t b = static_cast<uint32_t>(sfs.f_fsid.val[1]);
+        char guid[48];
+        std::snprintf(guid, sizeof(guid), "{%08x-%04x-4%03x-8%03x-%08x%04x}",
+                      a ? a : 0x1a2b3c4du, static_cast<unsigned>(b & 0xFFFFu),
+                      static_cast<unsigned>((b >> 16) & 0x0FFFu), static_cast<unsigned>((a >> 4) & 0x0FFFu),
+                      b ? b : 0x5e6f7081u, static_cast<unsigned>((a >> 16) & 0xFFFFu));
+        const std::string name = "Profile 1";
+        if (wide) {
+            std::vector<uint8_t> buf(244, 0);
+            const uint32_t dock = 2; // DOCKINFO_DOCKED
+            std::memcpy(&buf[0], &dock, 4);
+            const std::u16string wg = Widen(guid);
+            const std::u16string wn = Widen(name);
+            std::memcpy(&buf[4], wg.data(), std::min<size_t>(wg.size(), 38) * 2);
+            std::memcpy(&buf[82], wn.data(), std::min<size_t>(wn.size(), 79) * 2);
+            e.WriteMem(out, buf.data(), buf.size());
+        } else {
+            std::vector<uint8_t> buf(124, 0);
+            const uint32_t dock = 2;
+            std::memcpy(&buf[0], &dock, 4);
+            std::memcpy(&buf[4], guid, std::min<size_t>(std::strlen(guid), 38));
+            std::memcpy(&buf[43], name.c_str(), std::min<size_t>(name.size(), 79));
+            e.WriteMem(out, buf.data(), buf.size());
+        }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    };
+    reg("GetCurrentHwProfileW", [hw_profile](X64CpuState& cpu, X64HybridExecutor& e) { return hw_profile(cpu, e, true); });
+    reg("GetCurrentHwProfileA", [hw_profile](X64CpuState& cpu, X64HybridExecutor& e) { return hw_profile(cpu, e, false); });
+
     // ---- files (read-only view through path_map) ----
     auto file_attributes = [st](X64CpuState& cpu, X64HybridExecutor& e, const std::string& win) {
         const GuestFileLookup f = st->paths.FromWin32(st->current_dir, win);
@@ -3739,6 +4718,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
                 if (f.trailing_separator && !f.IsDirectory()) break; // "file\" names no file
                 Ret(cpu, f.Attributes());
                 return true;
+            case GuestFileLookup::VolumeDevice:
             case GuestFileLookup::NameNotFound: SetLastError(e, kErrorFileNotFound); Ret(cpu, 0xFFFFFFFFull); return true;
             case GuestFileLookup::PathNotFound: SetLastError(e, 3); Ret(cpu, 0xFFFFFFFFull); return true; // ERROR_PATH_NOT_FOUND
             case GuestFileLookup::NameInvalid:

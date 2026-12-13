@@ -237,7 +237,17 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
             if (rest.empty()) return not_modelled("opening the object directory " + s);
             rest = rest.substr(1);
             if (rest.size() >= 2 && IsDriveLetter(rest[0]) && rest[1] == ':') {
-                if (rest.size() == 2) return not_modelled("opening the volume device " + rest);
+                if (rest.size() == 2) {
+                    const char drive = static_cast<char>(std::toupper(static_cast<unsigned char>(rest[0])));
+                    bool exists = drive == 'C';
+                    for (const auto& kv : prefixes) {
+                        if (!kv.first.empty() && std::toupper(static_cast<unsigned char>(kv.first[0])) == drive) exists = true;
+                    }
+                    if (!exists) { r.status = GuestFileLookup::NameNotFound; return r; }
+                    r.status = GuestFileLookup::VolumeDevice;
+                    r.dos = std::string(1, drive) + ":";
+                    return r;
+                }
                 if (rest[2] != '\\') { // "C:x" is not a name in \??
                     r.status = GuestFileLookup::NameNotFound;
                     return r;
@@ -255,7 +265,11 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
             return not_modelled("DOS device " + rest.substr(0, rest.find('\\')));
         }
         if (StartsWithComponent(s, kNtDeviceForDriveC, rest)) {
-            if (rest.empty()) return not_modelled("opening the volume device " + s);
+            if (rest.empty()) {
+                r.status = GuestFileLookup::VolumeDevice;
+                r.dos = "C:";
+                return r;
+            }
             dos = "C:" + rest;
             break;
         }

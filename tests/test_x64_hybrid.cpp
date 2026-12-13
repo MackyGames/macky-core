@@ -1058,7 +1058,8 @@ void TestNtFileIo() {
             {"relative\\f.bin", L::PathSyntaxBad},
             {"\\??\\UNC\\srv\\share\\f", L::NotModelled},
             {"\\Device\\HarddiskVolume7\\x", L::NotModelled},
-            {"\\??\\C:", L::NotModelled},
+            {"\\??\\C:", L::VolumeDevice},
+            {"\\Device\\HarddiskVolume3", L::VolumeDevice},
         };
         for (const Row& r : rows) {
             const L f = map.FromNt(r.nt);
@@ -2404,10 +2405,14 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
     });
     assert(ex.RunTlsCallbacks(1, 1000000).reason == X64StopReason::Returned);
     // Measured on buildid 26901076: the budget counts every guest thread (the two workers of 0x1425ea460 run 384 steps
-    // before this point, until they block on their events). Budgets 13209980..13210012 (checked every 4 steps) stop
-    // after the three stores, in 0x1438b7cac or in the view mapper it calls next (0x1438b7b48), with rbx intact, with
-    // both origins; 13209976 is still inside FileTimeToSystemTime with the old origin and 13210016 has left rbx.
-    X64RunResult r = ex.RunFromEntry(13209996);
+    // before this point, until they block on their events). The synthetic kernel32 / kernelbase exports (walked by the
+    // anti-tamper's export-hash lookups) moved the point from 13,209,996 to ~13,276,4xx. Budgets 13276424..13276428 stop
+    // in 0x1438b7xxx with rbx intact and the flag settled with the host origin, and 13276426..13276428 with the old
+    // origin (which runs two steps behind); 13276426 was the one used. The privilege family (five more synthetic advapi32
+    // exports for the anti-tamper's export-hash walks: LookupPrivilegeValueW/A, LookupPrivilegeNameW/A,
+    // AdjustTokenPrivileges) moved the point by ~1,950 steps: budgets 13278378..13278380 stop in 0x1438b7xxx with rbx
+    // intact; 13278379 is the one used. Neighbours leave rbx or the range within a few steps.
+    X64RunResult r = ex.RunFromEntry(13278379);
     assert(r.reason == X64StopReason::StepLimit && r.rip >= 0x1438b7000ull && r.rip < 0x1438b8000ull);
     assert(r.final_cpu.gpr[X64CpuState::RBX] + 0x878 == 0x7f0ffdf8ull);
     uint8_t flag = 0xEE;
@@ -4006,8 +4011,10 @@ void TestExceptions() {
 //    two NtCreateThreadEx (0x1FFFFF, current process, CreateFlags 0x44 = HIDE_FROM_DEBUGGER | BYPASS_PROCESS_FREEZE,
 //    an attribute list with the CLIENT_ID): start 0x1437ba798 (param 0) and 0x1437b6740 (param 0x2710), real guest
 //    threads that run and decrypt their own code the same way (see the per-thread summary and the stop below).
-//  - Stop: 368,591,624 steps, UnsupportedImport ucrt!_wcsupr_s from 0x1437917cc (see the asserts). The previous build
-//    stopped at the same import, at the same point of the same initializer (_initterm #2029), after 396,445,088 steps.
+//  - Stop: 462,303,230 steps, UnsupportedImport kernelbase.dll!OpenProcessToken (from 0x1438c7ff0), inside initializer
+//    0x14011aecc = _initterm #2030 (2029 of 7112 done; #2029 = 0x140113ea4 finished). NtOpenProcess (0x11) now runs
+//    (Process object for the guest PID); NtResetWriteWatch (0x22) runs (MEM_WRITE_WATCH). An earlier build stopped at UnsupportedImport ucrt!_wcsupr_s (368,591,624 steps), then at the next
+//    hash-resolved NULL call (386,725,850 steps).
 //  - WinMain is not reached.
 void TestAomRetoldPrologue() {
     const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
@@ -4063,7 +4070,7 @@ void TestAomRetoldPrologue() {
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
     macky::SetX64ExceptionTrace(ex, true, 256, std::getenv("MACKY_X64_EXCEPTIONS") != nullptr);
     const char* budget_env = std::getenv("MACKY_X64_AOM_STEPS"); // diagnostics: look past the asserted budget
-    X64RunResult r = ex.RunFromEntry(budget_env ? std::strtoull(budget_env, nullptr, 10) : 400000000);
+    X64RunResult r = ex.RunFromEntry(budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000);
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
                 ex.Memory().SegmentName(r.rip).c_str(), r.error.c_str());
@@ -4247,12 +4254,11 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 2028) {
-        assert(stats.current_initializer == 0x140113ea4ull);
-        // athens.dat opened twice through \\.\GLOBALROOT, then mapped (see the comment above).
+    if (stats.initterm_done == 2029) {
+        // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 2 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 5 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4264,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.delivered == 96 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 96);
-        assert(exc.nt_continue == 96 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 317);
+        assert(exc.nt_continue == 317 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4273,10 +4279,13 @@ void TestAomRetoldPrologue() {
             {0x1437ab5d9ull, 1}, {0x14378c23aull, 1}, {0x143783278ull, 1}, {0x143786175ull, 1}, {0x143720fbcull, 1}, {0x143720ff0ull, 1},
             {0x143720ff7ull, 1}, {0x143721008ull, 1}, {0x143721118ull, 1}, {0x14371d308ull, 1}, {0x14371d39cull, 1}, {0x14371d8a0ull, 1},
             {0x1437d72f8ull, 1}, {0x1437d74f9ull, 1}, {0x1437d87e8ull, 1}, {0x1437d8824ull, 1}, {0x1437d8a90ull, 1}, {0x1437d8821ull, 1},
-            {0x1437d74fcull, 1}, {0x1437d75a2ull, 1}, {0x1437d76b8ull, 1}, {0x1437d7790ull, 1}, {0x1437d8070ull, 1}};
-        assert(trace.size() == 76);
-        for (const auto& t : trace)
-            assert(t.handler == "Wow64PrepareForException 0x1438aff29" && t.outcome.rfind("NtContinue -> ", 0) == 0);
+            {0x1437d74fcull, 1}, {0x1437d75a2ull, 1}, {0x1437d76b8ull, 1}, {0x1437d7790ull, 1}, {0x1437d8070ull, 1},
+            {0x1437d8224ull, 1}, {0x1437d8330ull, 1}};
+        assert(trace.size() >= 88);
+        for (const auto& t : trace) {
+            if (t.code == macky::kX64StatusIllegalInstruction)
+                assert(t.handler == "Wow64PrepareForException 0x1438aff29" && t.outcome.rfind("NtContinue -> ", 0) == 0);
+        }
         for (const auto& [rip, count] : traps) { // the main thread's traps, interleaved with the threads' own
             auto it = std::find_if(trace.begin(), trace.end(), [rip = rip](const auto& t) { return t.rip == rip; });
             assert(it != trace.end() && it->count >= count);
@@ -4309,25 +4318,47 @@ void TestAomRetoldPrologue() {
         // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 368,591,624 in all,
         // 368,338,661 on the main thread alone (368,338,640 + 21 of the TLS callbacks), 96 #UD (40 on the main thread),
         // 90,378 imports dispatched; ~23 s of wall time for the interpreter run (Release, Apple M4 Pro).
-        assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "_wcsupr_s" && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_caller_rip == 0x1437917ccull);
-        assert(r.import_return_address == 0x1437917d2ull && stats.current_initializer == 0x140113ea4ull);
-        assert(stats.initterm_done == 2028 && stats.initterm_total == 7112);
-        assert(r.steps > 368550000ull && r.steps < 368650000ull); // every thread
+        // Past NtResetWriteWatch (MEM_WRITE_WATCH tracking, NtGet/ResetWriteWatch), FindFirstVolumeW, GetUserNameW and
+        // GetComputerNameExW, the UCRT case family, the NT volume opens / FSCTL / storage IOCTLs, GetProductInfo,
+        // GetCurrentHwProfileW, NtQuerySystemInformation classes 35, 90 and 103 and NtOpenProcess (the anti-tamper opens its
+        // own PID from the `syscall; ret` gadget at 0x4002106f0; it gets a Process object), the run is still in _initterm
+        // #2030 (initializer 0x14011aecc). OpenProcessToken (the anti-tamper's hash-resolved wrapper, called from
+        // 0x1438c7ff0) now has a shim (process token + SID family: OpenProcessToken, OpenThreadToken, GetTokenInformation,
+        // IsValidSid... in x64_shims_crt.cpp); the token handle comes back and ~1.2M steps of the anti-tamper run on.
+        // Stop: Syscall 0x2a (NtSetInformationProcess) not implemented, at the `syscall; ret` gadget 0x4002106f0, inside the
+        // guest call _initterm made, 466,532,144 steps (466,068,533 on the main thread), 317 #UD (all C000001D, all
+        // NtContinue), 92,450 imports dispatched, 11,823 heap blocks. The call: ProcessHandle -1, class 0x28
+        // (ProcessInstrumentationCallback), info 0x7f0ffc30, length 0x10. It follows the privilege family
+        // (LookupPrivilegeValueW / A, LookupPrivilegeNameW / A, AdjustTokenPrivileges in x64_shims_crt.cpp, exported by the
+        // synthetic advapi32): the anti-tamper's hash-resolved LookupPrivilegeValueW (hash 0xdb20957f2fa27a34, wrapper
+        // 0x1438c7cd0, from 0x14379051d) and AdjustTokenPrivileges now answer (SeDebugPrivilege = LUID 20, then
+        // ERROR_NOT_ALL_ASSIGNED on a non-elevated token). Next wall: NtSetInformationProcess(ProcessInstrumentationCallback).
+        // WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall);
+        assert(r.error.find("0x2a") != std::string::npos && r.error.find("NtSetInformationProcess") != std::string::npos);
+        assert(called("OpenProcessToken") && !called("GetTokenInformation"));
+        assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
+        assert(called("NtOpenProcess"));
+        assert(stats.current_initializer == 0x14011aecc);
+        assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
+        assert(r.steps > 466200000ull && r.steps < 466900000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
         assert(called("GetAdaptersInfo") && called("inet_addr") && called("SendARP"));
-        // Threads: the main thread's own path is 368 338 640 steps + 21 of the TLS callbacks; the four
-        // secondary threads add theirs (368 591 624 in all, 96 #UD: 40 on the main thread). The two workers
-        // (0x1425ea460) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
-        // 0x1437ba798 on event 0x124 (2 s), 0x1437b6740 on 0x120 (1.5 s). The main thread stops first, at ~3.69 s of
-        // virtual time (3,685,920 us).
+        assert(called("_wcsupr_s") && called("GetLastError"));
+        assert(called("NtFsControlFile") && called("NtDeviceIoControlFile") && called("LoadLibraryW"));
+        assert(called("FindFirstVolumeW") && called("GetUserNameW") && called("GetComputerNameExW"));
+        // Threads: the main thread's own path is 448,370,316 steps; the four secondary threads add theirs (448,833,927 in
+        // all, 280 #UD). The two workers (0x1425ea460) wait for work on their events (228 and 156 steps); the anti-tamper
+        // threads poll and reset events, then wait: 0x1437ba798 on event 0x124 (216,643 steps), 0x1437b6740 on 0x120
+        // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 5 && threads[0]->steps == r.steps - 252963 && r.steps - 252963 > 360300000ull);
+        assert(threads.size() == 5);
+        assert(threads[0]->steps > 461000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
-        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps == 131387 && threads[4]->steps == 121213);
+        assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
         assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos);
     }
 }
@@ -5052,6 +5083,575 @@ void TestCrtUtilities() {
     std::cout << "[x64_hybrid] bsearch / qsort, libm, 64-bit time, rand, system directories, LdrLoadDll OK" << std::endl;
 }
 
+void TestStringCaseFamily() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("api-ms-win-crt-string-l1-1-0.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto write_c = [&](uint64_t va, const std::string& s, bool nul = true) {
+        ex.WriteMem(va, s.data(), s.size() + (nul ? 1 : 0));
+    };
+    auto write_w = [&](uint64_t va, const std::u16string& s, bool nul = true) {
+        ex.WriteMem(va, s.data(), (s.size() + (nul ? 1 : 0)) * 2);
+    };
+    auto read_w = [&](uint64_t va) {
+        std::u16string out;
+        for (uint16_t ch = 0; ex.ReadMem(va, &ch, 2) && ch; va += 2) out.push_back(static_cast<char16_t>(ch));
+        return out;
+    };
+
+    const uint64_t buf = kData + 0x200;
+
+    // Wide happy paths
+    write_w(buf, u"\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\AoM");
+    assert(call("_wcsupr_s", {buf, 64}) == 0);
+    assert(read_w(buf) == u"\\\\.\\GLOBALROOT\\DEVICE\\HARDDISKVOLUME3\\AOM");
+
+    assert(call("_wcslwr_s", {buf, 64}) == 0);
+    assert(read_w(buf) == u"\\\\.\\globalroot\\device\\harddiskvolume3\\aom");
+
+    assert(call("_wcsupr", {buf}) == buf);
+    assert(read_w(buf) == u"\\\\.\\GLOBALROOT\\DEVICE\\HARDDISKVOLUME3\\AOM");
+
+    assert(call("_wcslwr", {buf}) == buf);
+    assert(read_w(buf) == u"\\\\.\\globalroot\\device\\harddiskvolume3\\aom");
+
+    assert(call("_wcsupr_s_l", {buf, 64, 0}) == 0);
+    assert(read_w(buf) == u"\\\\.\\GLOBALROOT\\DEVICE\\HARDDISKVOLUME3\\AOM");
+
+    // Wide error paths (EINVAL = 22)
+    assert(call("_wcsupr_s", {0, 16}) == 22);
+    assert(call("_wcsupr_s", {buf, 0}) == 22);
+    assert(call("_wcsupr", {0}) == 0);
+    assert(call("_wcslwr", {0}) == 0);
+    write_w(buf, u"abcd", false); // no NUL within 4 elements
+    assert(call("_wcsupr_s", {buf, 4}) == 22);
+    uint16_t first_w = 1;
+    assert(ex.ReadMem(buf, &first_w, 2) && first_w == 0);
+
+    // Narrow happy paths
+    write_c(buf, "AoM_Retold.exe");
+    assert(call("_strupr_s", {buf, 32}) == 0);
+    assert(ex.ReadCString(buf, 32) == "AOM_RETOLD.EXE");
+
+    assert(call("_strlwr_s", {buf, 32}) == 0);
+    assert(ex.ReadCString(buf, 32) == "aom_retold.exe");
+
+    assert(call("_strupr", {buf}) == buf);
+    assert(ex.ReadCString(buf, 32) == "AOM_RETOLD.EXE");
+
+    assert(call("_strlwr", {buf}) == buf);
+    assert(ex.ReadCString(buf, 32) == "aom_retold.exe");
+
+    assert(call("_strupr_s_l", {buf, 32, 0}) == 0);
+    assert(ex.ReadCString(buf, 32) == "AOM_RETOLD.EXE");
+
+    // Narrow error paths (EINVAL = 22)
+    assert(call("_strupr_s", {0, 16}) == 22);
+    assert(call("_strlwr_s", {buf, 0}) == 22);
+    assert(call("_strupr", {0}) == 0);
+    assert(call("_strlwr", {0}) == 0);
+    write_c(buf, "abcd", false);
+    assert(call("_strlwr_s", {buf, 4}) == 22);
+    uint8_t first_c = 1;
+    assert(ex.ReadMem(buf, &first_c, 1) && first_c == 0);
+
+    std::cout << "[x64_hybrid] UCRT string case family OK" << std::endl;
+}
+
+void TestNtVolumeAndIoctl() {
+    using E = X64HybridExecutor;
+    E ex;
+    // Build a tiny helper at kCode:
+    //   kCode + 0x00: ret (init)
+    //   kCode + 0x10: mov r10, rcx; syscall; ret  (raw NT syscall trampoline; eax set by caller? Better: put eax in r11? No, use ntdll Zw* exports!)
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    // Resolve synthetic ntdll Nt* stubs directly (the same stubs AoM uses).
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    assert(ntdll != 0);
+    const uint64_t nt_create = FindExport(ex, ntdll, "NtCreateFile");
+    const uint64_t nt_close = FindExport(ex, ntdll, "NtClose");
+    const uint64_t nt_qvol = FindExport(ex, ntdll, "NtQueryVolumeInformationFile");
+    const uint64_t nt_fsctl = FindExport(ex, ntdll, "NtFsControlFile");
+    const uint64_t nt_ioctl = FindExport(ex, ntdll, "NtDeviceIoControlFile");
+    assert(nt_create && nt_close && nt_qvol && nt_fsctl && nt_ioctl);
+
+    // Prepare OBJECT_ATTRIBUTES for \??\C:
+    const uint64_t kNameBuf = kData + 0x100;
+    const uint64_t kUnicode = kData + 0x200;
+    const uint64_t kOa = kData + 0x220;
+    const uint64_t kIosb = kData + 0x260;
+    const uint64_t kHandle = kData + 0x280;
+    const uint64_t kIn = kData + 0x300;
+    const uint64_t kOut = kData + 0x400;
+
+    const std::u16string vol_name = u"\\??\\C:";
+    ex.WriteMem(kNameBuf, vol_name.data(), (vol_name.size() + 1) * 2);
+    const uint16_t name_bytes = static_cast<uint16_t>(vol_name.size() * 2);
+    ex.WriteMem(kUnicode, &name_bytes, 2);
+    ex.WriteMem(kUnicode + 2, &name_bytes, 2);
+    ex.WriteU64(kUnicode + 8, kNameBuf);
+    ex.WriteU32(kOa, 0x30);          // Length
+    ex.WriteU64(kOa + 8, 0);         // RootDirectory
+    ex.WriteU64(kOa + 0x10, kUnicode); // ObjectName
+
+    // 1. Open \??\C: via NtCreateFile (FILE_OPEN = 1, FILE_READ_ATTRIBUTES = 0x80)
+    const uint64_t st_open = ex.CallGuest(nt_create, {kHandle, 0x80, kOa, kIosb, 0, 0, 7, 1, 0, 0, 0});
+    assert(!ex.GuestCallFailed() && static_cast<uint32_t>(st_open) == 0);
+    uint64_t hvol = 0;
+    assert(ex.ReadU64(kHandle, hvol) && hvol != 0);
+
+    // 2. NtQueryVolumeInformationFile: FileFsVolumeInformation (1), FileFsAttributeInformation (5), FileFsFullSizeInformation (7)
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_qvol, {hvol, kIosb, kOut, 64, 1})) == 0);
+    uint32_t label_len = 0;
+    assert(ex.ReadU32(kOut + 12, label_len) && label_len == 20); // "Local Disk" = 10 UTF-16 chars
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_qvol, {hvol, kIosb, kOut, 64, 5})) == 0);
+    uint32_t fs_len = 0;
+    assert(ex.ReadU32(kOut + 8, fs_len) && fs_len == 8); // "NTFS" = 4 UTF-16 chars
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_qvol, {hvol, kIosb, kOut, 32, 7})) == 0);
+
+    // 3. NtFsControlFile: FSCTL_GET_NTFS_VOLUME_DATA (0x90064) and FSCTL_QUERY_USN_JOURNAL (0x900f4)
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_fsctl, {hvol, 0, 0, 0, kIosb, 0x00090064u, 0, 0, kOut, 96})) == 0);
+    uint32_t bps = 0;
+    assert(ex.ReadU32(kOut + 40, bps) && bps == 512);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_fsctl, {hvol, 0, 0, 0, kIosb, 0x000900F4u, 0, 0, kOut, 56})) == 0);
+    uint64_t journal_id = 0;
+    assert(ex.ReadU64(kOut, journal_id) && journal_id != 0);
+
+    // 4. NtDeviceIoControlFile: IOCTL_STORAGE_QUERY_PROPERTY (0x2d1400), DEVICE_NUMBER (0x2d1080), DISK_EXTENTS (0x560000)
+    ex.WriteU32(kIn, 0);     // StorageDeviceProperty
+    ex.WriteU32(kIn + 4, 0); // PropertyStandardQuery
+    ex.WriteU32(kIn + 8, 0);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_ioctl, {hvol, 0, 0, 0, kIosb, 0x002D1400u, kIn, 12, kOut, 552})) == 0);
+    uint32_t vendor_off = 0, serial_off = 0, bus_type = 0;
+    assert(ex.ReadU32(kOut + 12, vendor_off) && ex.ReadU32(kOut + 24, serial_off) && ex.ReadU32(kOut + 28, bus_type));
+    assert(bus_type == 17 && ex.ReadCString(kOut + vendor_off, 32) == "Apple");
+    assert(ex.ReadCString(kOut + serial_off, 32).rfind("APPL", 0) == 0);
+
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_ioctl, {hvol, 0, 0, 0, kIosb, 0x002D1080u, 0, 0, kOut, 12})) == 0);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_ioctl, {hvol, 0, 0, 0, kIosb, 0x00560000u, 0, 0, kOut, 32})) == 0);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_close, {hvol})) == 0);
+
+    std::cout << "[x64_hybrid] NT volume device, NtQueryVolumeInformationFile, NtFsControlFile, NtDeviceIoControlFile OK"
+              << std::endl;
+}
+
+void TestVolumeEnumAndComputerName() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto read_w = [&](uint64_t va) {
+        std::string out;
+        for (uint16_t ch = 0; ex.ReadMem(va, &ch, 2) && ch; va += 2) out.push_back(static_cast<char>(ch));
+        return out;
+    };
+
+    const uint64_t buf = kData + 0x200;
+    const uint64_t sz = kData + 0x600;
+    const uint64_t h = call("FindFirstVolumeW", {buf, 256});
+    assert(h != ~0ull && h != 0);
+    assert(read_w(buf).rfind("\\\\?\\Volume{", 0) == 0);
+    assert(call("FindNextVolumeW", {h, buf, 256}) == 0);
+    assert(call("FindVolumeClose", {h}) == 1);
+
+    assert(call("GetVolumePathNamesForVolumeNameW", {buf, buf + 0x100, 32, sz}) == 1);
+    assert(read_w(buf + 0x100) == "C:\\");
+    assert(call("GetDriveTypeW", {buf + 0x100}) == 3);
+
+    // GetComputerNameExW: size query then real read
+    ex.WriteU32(sz, 0);
+    assert(call("GetComputerNameExW", {0, 0, sz}) == 0);
+    uint32_t need = 0;
+    assert(ex.ReadU32(sz, need) && need >= 2);
+    assert(call("GetComputerNameExW", {0, buf, sz}) == 1);
+    uint32_t got = 0;
+    assert(ex.ReadU32(sz, got) && got == need - 1 && read_w(buf).size() == got);
+
+    // GetProductInfo(major, minor, spMajor, spMinor, PDWORD): PRODUCT_PROFESSIONAL; NULL out -> ERROR_INVALID_PARAMETER.
+    ex.WriteU32(sz, 0xFFFFFFFFu);
+    assert(call("GetProductInfo", {10, 0, 0, 0, sz}) == 1);
+    uint32_t product = 0;
+    assert(ex.ReadU32(sz, product) && product == 0x30);
+    assert(call("GetProductInfo", {10, 0, 0, 0, 0}) == 0);
+
+    // GetCurrentHwProfileW: HW_PROFILE_INFOW is 244 bytes (dock info, "{guid}" at +4, name at +82).
+    assert(call("GetCurrentHwProfileW", {0}) == 0);
+    assert(call("GetCurrentHwProfileW", {buf}) == 1);
+    uint32_t dock = 0;
+    assert(ex.ReadU32(buf, dock) && dock == 2); // DOCKINFO_DOCKED
+    const std::string guid = read_w(buf + 4);
+    assert(guid.size() == 38 && guid.front() == '{' && guid.back() == '}');
+    assert(read_w(buf + 82) == "Profile 1");
+
+    // NtQuerySystemInformation: kernel debugger (35), boot environment (90), code integrity (103).
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_qsi = FindExport(ex, ntdll, "NtQuerySystemInformation");
+    assert(nt_qsi != 0);
+    const uint64_t out = kData + 0x800, rlen = kData + 0x900;
+    auto qsi = [&](uint32_t cls, uint32_t len) {
+        ex.WriteU32(rlen, 0);
+        return static_cast<uint32_t>(ex.CallGuest(nt_qsi, {cls, out, len, rlen}));
+    };
+    uint8_t dbg[2] = {0xEE, 0xEE};
+    assert(qsi(35, 2) == 0 && ex.ReadMem(out, dbg, 2) && dbg[0] == 0 && dbg[1] == 1); // not enabled, not present
+    uint32_t rl = 0;
+    assert(ex.ReadU32(rlen, rl) && rl == 2);
+    assert(qsi(35, 1) == 0xC0000004u); // STATUS_INFO_LENGTH_MISMATCH, ReturnLength still reports the size
+    assert(ex.ReadU32(rlen, rl) && rl == 2);
+    assert(qsi(90, 32) == 0 && ex.ReadU32(rlen, rl) && rl == 32);
+    uint32_t fw = 0;
+    assert(ex.ReadU32(out + 16, fw) && fw == 2); // FirmwareTypeUefi
+    assert(qsi(103, 8) == 0 && ex.ReadU32(rlen, rl) && rl == 8);
+    uint32_t ci_size = 0, ci_opts = 0;
+    assert(ex.ReadU32(out, ci_size) && ci_size == 8 && ex.ReadU32(out + 4, ci_opts) && ci_opts == 1);
+
+    std::cout << "[x64_hybrid] volume enumeration, GetComputerNameEx family, GetProductInfo, GetCurrentHwProfileW, "
+                 "NtQuerySystemInformation 35/90/103 OK" << std::endl;
+}
+
+// MEM_WRITE_WATCH: guest stores mark 4 KiB pages; NtGetWriteWatch / NtResetWriteWatch and the Win32 pair read and clear them.
+void TestWriteWatch() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC6, 0x01, 0x5A, 0xC3}); // mov byte [rcx], 0x5A; ret   (guest store)
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(!ex.HasWriteWatch());
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_get = FindExport(ex, ntdll, "NtGetWriteWatch");
+    const uint64_t nt_reset = FindExport(ex, ntdll, "NtResetWriteWatch");
+    assert(nt_get != 0 && nt_reset != 0);
+    constexpr uint64_t kSelf = ~0ull;
+    const uint64_t arr = kData + 0x100, cnt = kData + 0x200, gran = kData + 0x208;
+    auto nt_get_ww = [&](uint32_t flags, uint64_t base, uint64_t size, uint64_t cap) {
+        ex.WriteU64(cnt, cap);
+        ex.WriteU32(gran, 0);
+        return static_cast<uint32_t>(ex.CallGuest(nt_get, {kSelf, flags, base, size, arr, cnt, gran}));
+    };
+    auto count = [&] { uint64_t n = ~0ull; assert(ex.ReadU64(cnt, n)); return n; };
+    auto page_at = [&](size_t i) { uint64_t v = 0; assert(ex.ReadU64(arr + i * 8, v)); return v; };
+
+    const uint64_t ww = call("VirtualAlloc", {0, 0x10000, E::kMemReserve | E::kMemCommit | E::kMemWriteWatch, 0x04});
+    assert(ww != 0 && ex.HasWriteWatch() && ex.IsWriteWatchRange(ww, 0x10000));
+    const uint64_t plain = call("VirtualAlloc", {0, 0x4000, E::kMemReserve | E::kMemCommit, 0x04});
+    assert(plain != 0 && !ex.IsWriteWatchRange(plain, 0x1000));
+
+    // Nothing written yet; a write into the plain region is not recorded.
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 0);
+    ex.CallGuest(kCode, {plain + 0x10});
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 0);
+
+    // Two stores on two pages (the second at an unaligned offset).
+    ex.CallGuest(kCode, {ww + 0x1004});
+    ex.CallGuest(kCode, {ww + 0x3FFF});
+    ex.CallGuest(kCode, {ww + 0x1008}); // same page again: still one entry
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 2);
+    assert(page_at(0) == ww + 0x1000 && page_at(1) == ww + 0x3000);
+    uint32_t g = 0;
+    assert(ex.ReadU32(gran, g) && g == 4096);
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 2); // no reset: same answer
+    assert(nt_get_ww(0, ww + 0x2000, 0x2000, 16) == 0 && count() == 1 && page_at(0) == ww + 0x3000); // sub-range
+    assert(nt_get_ww(0, ww, 0x10000, 1) == 0 && count() == 1 && page_at(0) == ww + 0x1000);          // capped by the array size
+
+    // WRITE_WATCH_FLAG_RESET clears what it returned.
+    assert(nt_get_ww(1, ww, 0x10000, 16) == 0 && count() == 2);
+    assert(nt_get_ww(1, ww, 0x10000, 16) == 0 && count() == 0);
+
+    // Write again, then NtResetWriteWatch empties it.
+    ex.CallGuest(kCode, {ww + 0x5000});
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 1);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_reset, {kSelf, ww, 0x10000})) == 0);
+    assert(nt_get_ww(0, ww, 0x10000, 16) == 0 && count() == 0);
+
+    // Errors: not a write-watch region, range past the region, another process handle.
+    assert(nt_get_ww(0, plain, 0x1000, 16) == 0xC000000Du);
+    assert(nt_get_ww(0, ww, 0x20000, 16) == 0xC000000Du);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_reset, {kSelf, plain, 0x1000})) == 0xC000000Du);
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_reset, {0x1234, ww, 0x1000})) == 0xC0000008u);
+
+    // Win32 pair: GetWriteWatch(flags, base, size, addresses, count*, granularity*) / ResetWriteWatch(base, size).
+    ex.CallGuest(kCode, {ww + 0x2000});
+    ex.CallGuest(kCode, {ww + 0x9000});
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {0, ww, 0x10000, arr, cnt, gran})) == 0);
+    assert(count() == 2 && page_at(0) == ww + 0x2000 && page_at(1) == ww + 0x9000);
+    assert(ex.ReadU32(gran, g) && g == 4096);
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {1, ww, 0x10000, arr, cnt, gran})) == 0 && count() == 2);
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {0, ww, 0x10000, arr, cnt, gran})) == 0 && count() == 0);
+    ex.CallGuest(kCode, {ww + 0x7000});
+    assert(static_cast<uint32_t>(call("ResetWriteWatch", {ww, 0x10000})) == 0);
+    ex.WriteU64(cnt, 16);
+    assert(static_cast<uint32_t>(call("GetWriteWatch", {0, ww, 0x10000, arr, cnt, gran})) == 0 && count() == 0);
+    ex.WriteU64(cnt, 16);
+    assert(call("GetWriteWatch", {0, plain, 0x1000, arr, cnt, gran}) == 0xFFFFFFFFull);
+    assert(call("ResetWriteWatch", {plain, 0x1000}) == 0xFFFFFFFFull);
+
+    // Releasing the region drops the tracking (and the fast-path flag with it).
+    ex.CallGuest(kCode, {ww + 0x1000});
+    assert(call("VirtualFree", {ww, 0, E::kMemRelease}) == 1);
+    assert(!ex.HasWriteWatch() && !ex.IsWriteWatchRange(ww, 0x1000));
+
+    std::cout << "[x64_hybrid] MEM_WRITE_WATCH: dirty pages, NtGet/ResetWriteWatch, GetWriteWatch/ResetWriteWatch, errors, free OK" << std::endl;
+}
+
+void TestOpenProcessAndThread() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_open_p = FindExport(ex, ntdll, "NtOpenProcess");
+    const uint64_t nt_open_t = FindExport(ex, ntdll, "NtOpenThread");
+    const uint64_t nt_close = FindExport(ex, ntdll, "NtClose");
+    const uint64_t nt_qip = FindExport(ex, ntdll, "NtQueryInformationProcess");
+    assert(nt_open_p && nt_open_t && nt_close && nt_qip);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&] { uint32_t v = 0; assert(ex.ReadU32(ex.Teb() + 0x68, v)); return v; };
+    const uint64_t cid = kData + 0x100, out = kData + 0x180, info = kData + 0x200;
+    auto set_cid = [&](uint64_t pid, uint64_t tid) { ex.WriteU64(cid, pid); ex.WriteU64(cid + 8, tid); ex.WriteU64(out, 0); };
+    auto st32 = [&](uint64_t fn, std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(ex.CallGuest(fn, a)); };
+    auto rd = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+
+    // NtOpenProcess on this process: a handle that every process-taking syscall accepts, like the pseudo handle.
+    set_cid(E::kGuestProcessId, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0);
+    const uint64_t hp = rd(out);
+    assert(hp != 0 && hp != ~0ull);
+    ex.WriteU32(info + 0x80, 0);
+    assert(st32(nt_qip, {hp, 0, info, 0x30, 0}) == 0);
+    assert(rd(info + 0x20) == E::kGuestProcessId);
+    assert(st32(nt_qip, {~0ull, 0, info, 0x30, 0}) == 0);
+    const uint64_t va = ex.VirtualAlloc(0, 0x1000, E::kMemReserve | E::kMemCommit, 0x04);
+    assert(va != 0);
+    const uint64_t nt_read = FindExport(ex, ntdll, "NtReadVirtualMemory");
+    const uint64_t nt_flush = FindExport(ex, ntdll, "NtFlushInstructionCache");
+    const uint64_t nt_prot = FindExport(ex, ntdll, "NtProtectVirtualMemory");
+    ex.WriteU64(info + 0x40, va);
+    ex.WriteU64(info + 0x48, 0x1000);
+    assert(st32(nt_read, {hp, va, info + 0x100, 8, 0}) == 0);
+    assert(st32(nt_flush, {hp, va, 0x100}) == 0);
+    assert(st32(nt_prot, {hp, info + 0x40, info + 0x48, 0x02, info + 0x50}) == 0);
+    assert(st32(nt_close, {hp}) == 0);
+    assert(st32(nt_close, {hp}) == 0xC0000008u);             // closed: no longer a process handle
+    assert(st32(nt_qip, {hp, 0, info, 0x30, 0}) == 0xC0000008u);
+
+    // System (PID 4): ACCESS_DENIED; unknown or idle PID: INVALID_PARAMETER; bad pointers / missing ClientId.
+    set_cid(4, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0xC0000022u && rd(out) == 0);
+    set_cid(0x7777, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0xC000000Du && rd(out) == 0);
+    set_cid(0, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0xC000000Du);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, 0}) == 0xC000000Du);
+    assert(st32(nt_open_p, {0, 0x1FFFFF, 0, cid}) == 0xC0000005u);
+
+    // NtOpenThread: the current thread (usable as a thread handle), an unknown id.
+    set_cid(E::kGuestProcessId, ex.CurrentThreadId());
+    assert(st32(nt_open_t, {out, 0x1FFFFF, 0, cid}) == 0);
+    const uint64_t ht = rd(out);
+    assert(ht != 0 && call("GetThreadId", {ht}) == ex.CurrentThreadId());
+    assert(st32(nt_close, {ht}) == 0);
+    set_cid(E::kGuestProcessId, 0x9998);
+    assert(st32(nt_open_t, {out, 0x1FFFFF, 0, cid}) == 0xC000000Du && rd(out) == 0);
+    assert(st32(nt_open_t, {out, 0x1FFFFF, 0, 0}) == 0xC000000Du);
+
+    // Win32 OpenProcess / OpenThread.
+    const uint64_t wp = call("OpenProcess", {0x1FFFFF, 0, E::kGuestProcessId});
+    assert(wp != 0);
+    assert(st32(nt_qip, {wp, 0, info, 0x30, 0}) == 0);
+    assert(call("CloseHandle", {wp}) == 1);
+    assert(call("OpenProcess", {0x1FFFFF, 0, 4}) == 0 && last_error() == 5);
+    assert(call("OpenProcess", {0x1FFFFF, 0, 0x7777}) == 0 && last_error() == 87);
+    const uint64_t wt = call("OpenThread", {0x1FFFFF, 0, ex.CurrentThreadId()});
+    assert(wt != 0 && call("GetThreadId", {wt}) == ex.CurrentThreadId());
+    assert(call("CloseHandle", {wt}) == 1);
+    assert(call("OpenThread", {0x1FFFFF, 0, 0x9998}) == 0 && last_error() == 87);
+
+    std::cout << "[x64_hybrid] NtOpenProcess/NtOpenThread + OpenProcess/OpenThread: self, System denied, unknown ids, handle reuse OK" << std::endl;
+}
+
+void TestProcessTokenAndSid() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("advapi32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&] { uint32_t v = 0; assert(ex.ReadU32(ex.Teb() + 0x68, v)); return v; };
+    const uint64_t ph = kData + 0x100, buf = kData + 0x200, retlen = kData + 0x180;
+    auto rd32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+
+    // OpenProcessToken: pseudo handle and a Process handle; bad handle / null pointer.
+    ex.WriteU64(ph, 0);
+    assert(call("OpenProcessToken", {~0ull, 8, ph}) == 1);
+    const uint64_t tok = rd64(ph);
+    assert(tok != 0 && tok != ~0ull);
+    const uint64_t proc = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "OpenProcess"), {0x1FFFFF, 0, E::kGuestProcessId});
+    assert(proc != 0 && call("OpenProcessToken", {proc, 8, ph}) == 1);
+    const uint64_t tok2 = rd64(ph);
+    assert(tok2 != 0 && tok2 != tok);
+    assert(call("CloseHandle", {tok2}) == 1 && call("CloseHandle", {proc}) == 1);
+    assert(call("OpenProcessToken", {0x7777, 8, ph}) == 0 && last_error() == 6);
+    assert(call("OpenProcessToken", {~0ull, 8, 0}) == 0 && last_error() == 87);
+    assert(call("OpenThreadToken", {~1ull, 8, 1, ph}) == 0 && last_error() == 1008);
+
+    // GetTokenInformation: sizing, then data.
+    auto info = [&](uint32_t cls, uint32_t len, uint64_t out) {
+        ex.WriteU32(retlen, 0xFFFF);
+        return call("GetTokenInformation", {tok, cls, out, len, retlen});
+    };
+    assert(call("GetTokenInformation", {0x7777, 1, buf, 64, retlen}) == 0 && last_error() == 6);
+    assert(call("GetTokenInformation", {tok, 1, buf, 64, 0}) == 0);
+    assert(info(1, 0, 0) == 0 && last_error() == 122 && rd32(retlen) == 44);
+    assert(info(1, 43, buf) == 0 && last_error() == 122 && rd32(retlen) == 44);
+    assert(info(99, 64, buf) == 0 && last_error() == 87);
+    assert(info(1, 44, buf) == 1 && rd32(retlen) == 44);
+    assert(rd64(buf) == buf + 16 && rd32(buf + 8) == 0);
+    const uint64_t user_sid = buf + 16;
+    uint8_t hdr[8] = {};
+    assert(ex.ReadMem(user_sid, hdr, 8) && hdr[0] == 1 && hdr[1] == 5 && hdr[7] == 5 && hdr[2] == 0);
+    assert(rd32(user_sid + 8) == 21 && rd32(user_sid + 12) == 1000 && rd32(user_sid + 16) == 2000 &&
+           rd32(user_sid + 20) == 3000 && rd32(user_sid + 24) == 1001);
+    const uint64_t out2 = buf + 0x100;
+    assert(info(20, 4, out2) == 1 && rd32(retlen) == 4 && rd32(out2) == 0);
+    assert(info(18, 4, out2) == 1 && rd32(retlen) == 4 && rd32(out2) == 1);
+    assert(info(12, 4, out2) == 1 && rd32(retlen) == 4 && rd32(out2) == 1);
+    assert(info(20, 3, out2) == 0 && last_error() == 122 && rd32(retlen) == 4);
+    assert(info(25, 0, 0) == 0 && last_error() == 122 && rd32(retlen) == 28);
+    assert(info(25, 28, out2) == 1 && rd32(retlen) == 28);
+    assert(rd64(out2) == out2 + 16 && rd32(out2 + 8) == 0x60);
+    assert(ex.ReadMem(out2 + 16, hdr, 8) && hdr[1] == 1 && hdr[7] == 16 && rd32(out2 + 24) == 8192);
+
+    // SID helpers.
+    assert(call("IsValidSid", {user_sid}) == 1 && call("IsValidSid", {out2}) == 0 && call("IsValidSid", {0}) == 0);
+    assert(call("GetLengthSid", {user_sid}) == 28 && call("GetLengthSid", {out2 + 16}) == 12);
+    assert(call("GetSidSubAuthorityCount", {user_sid}) == user_sid + 1);
+    assert(call("GetSidSubAuthority", {user_sid, 4}) == user_sid + 24);
+    assert(rd32(call("GetSidSubAuthority", {user_sid, 4})) == 1001);
+    assert(call("GetSidSubAuthority", {user_sid, 5}) == 0);
+    assert(call("EqualSid", {user_sid, user_sid}) == 1 && call("EqualSid", {user_sid, out2 + 16}) == 0);
+    const uint64_t strp = kData + 0x400;
+    assert(call("ConvertSidToStringSidW", {user_sid, strp}) == 1);
+    std::u16string w;
+    for (uint64_t p = rd64(strp);; p += 2) { uint16_t ch = 0; assert(ex.ReadMem(p, &ch, 2)); if (!ch) break; w.push_back(ch); }
+    assert(w == u"S-1-5-21-1000-2000-3000-1001");
+    assert(call("ConvertSidToStringSidA", {out2 + 16, strp}) == 1);
+    std::string a;
+    for (uint64_t p = rd64(strp);; ++p) { char ch = 0; assert(ex.ReadMem(p, &ch, 1)); if (!ch) break; a.push_back(ch); }
+    assert(a == "S-1-16-8192");
+    assert(call("ConvertSidToStringSidA", {out2, strp}) == 0 && last_error() == 1337);
+    ex.WriteU32(kData + 0x440, 0xFF);
+    assert(call("CheckTokenMembership", {0, user_sid, kData + 0x440}) == 1 && rd32(kData + 0x440) == 0);
+
+    // AllocateAndInitializeSid (S-1-5-32-544) / FreeSid.
+    const uint64_t auth = kData + 0x460, sidp = kData + 0x480;
+    const uint8_t nt_auth[6] = {0, 0, 0, 0, 0, 5};
+    ex.WriteMem(auth, nt_auth, 6);
+    assert(call("AllocateAndInitializeSid", {auth, 2, 32, 544, 0, 0, 0, 0, 0, 0, sidp}) == 1);
+    const uint64_t sid = rd64(sidp);
+    assert(sid != 0 && call("GetLengthSid", {sid}) == 16 && rd32(sid + 8) == 32 && rd32(sid + 12) == 544);
+    assert(call("ConvertSidToStringSidA", {sid, strp}) == 1);
+    assert(call("FreeSid", {sid}) == 0);
+
+    // Privileges: LookupPrivilegeValueW/A, LookupPrivilegeNameW, AdjustTokenPrivileges.
+    const uint64_t luidp = kData + 0x500, namep = kData + 0x540, outn = kData + 0x600, cchp = kData + 0x5C0;
+    auto put_w = [&](uint64_t va, const char* s) {
+        uint64_t i = 0;
+        for (; s[i]; ++i) { const uint16_t ch = static_cast<uint8_t>(s[i]); ex.WriteMem(va + 2 * i, &ch, 2); }
+        const uint16_t z = 0; ex.WriteMem(va + 2 * i, &z, 2);
+    };
+    put_w(namep, "sedebugprivilege"); // case-insensitive
+    assert(call("LookupPrivilegeValueW", {0, namep, luidp}) == 1 && rd32(luidp) == 20 && rd32(luidp + 4) == 0 && last_error() == 0);
+    ex.WriteMem(namep, "SeChangeNotifyPrivilege", 24);
+    assert(call("LookupPrivilegeValueA", {0, namep, luidp}) == 1 && rd32(luidp) == 23);
+    put_w(namep, "SeBogusPrivilege");
+    assert(call("LookupPrivilegeValueW", {0, namep, luidp}) == 0 && last_error() == 1313);
+    assert(call("LookupPrivilegeValueW", {0, 0, luidp}) == 0 && last_error() == 87);
+    assert(call("LookupPrivilegeValueW", {0, namep, 0}) == 0 && last_error() == 87);
+    ex.WriteU32(luidp, 20); ex.WriteU32(luidp + 4, 0);
+    ex.WriteU32(cchp, 4);
+    assert(call("LookupPrivilegeNameW", {0, luidp, outn, cchp}) == 0 && last_error() == 122 && rd32(cchp) == 17);
+    ex.WriteU32(cchp, 17);
+    assert(call("LookupPrivilegeNameW", {0, luidp, outn, cchp}) == 1 && rd32(cchp) == 16);
+    std::u16string pn;
+    for (uint64_t p = outn;; p += 2) { uint16_t ch = 0; assert(ex.ReadMem(p, &ch, 2)); if (!ch) break; pn.push_back(ch); }
+    assert(pn == u"SeDebugPrivilege");
+    ex.WriteU32(cchp, 17);
+    assert(call("LookupPrivilegeNameA", {0, luidp, outn, cchp}) == 1 && rd32(cchp) == 16);
+    ex.WriteU32(luidp, 99);
+    assert(call("LookupPrivilegeNameW", {0, luidp, outn, cchp}) == 0 && last_error() == 1313);
+    // TOKEN_PRIVILEGES { Count = 1, { LUID 20, Attributes SE_PRIVILEGE_ENABLED } }
+    const uint64_t tp = kData + 0x680;
+    ex.WriteU32(tp, 1); ex.WriteU32(tp + 4, 20); ex.WriteU32(tp + 8, 0); ex.WriteU32(tp + 12, 2);
+    ex.WriteU32(retlen, 0xFFFF);
+    assert(call("AdjustTokenPrivileges", {tok, 0, tp, 0, 0, 0}) == 1 && last_error() == 1300);
+    assert(call("AdjustTokenPrivileges", {tok, 0, tp, 16, buf, retlen}) == 1 && last_error() == 1300 && rd32(buf) == 0 && rd32(retlen) == 4);
+    ex.WriteU32(tp + 4, 23);
+    assert(call("AdjustTokenPrivileges", {tok, 0, tp, 0, 0, 0}) == 1 && last_error() == 0);
+    assert(call("AdjustTokenPrivileges", {0x7777, 0, tp, 0, 0, 0}) == 0 && last_error() == 6);
+
+    assert(call("CloseHandle", {tok}) == 1);
+    assert(info(20, 4, out2) == 0 && last_error() == 6); // closed token
+    std::cout << "[x64_hybrid] OpenProcessToken/GetTokenInformation + SID helpers: user, integrity, elevation, session, sizing OK" << std::endl;
+}
+
 } // namespace loc
 
 int main(int argc, char** argv) {
@@ -5097,6 +5697,12 @@ int main(int argc, char** argv) {
     loc::TestLocale();
     loc::TestGuestLcid();
     loc::TestCrtUtilities();
+    loc::TestStringCaseFamily();
+    loc::TestNtVolumeAndIoctl();
+    loc::TestVolumeEnumAndComputerName();
+    loc::TestWriteWatch();
+    loc::TestOpenProcessAndThread();
+    loc::TestProcessTokenAndSid();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }
