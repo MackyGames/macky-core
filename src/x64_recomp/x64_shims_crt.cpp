@@ -99,7 +99,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -1663,6 +1663,7 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::Volume: return "volume";
         case State::KObject::VolumeFind: return "volume-find";
         case State::KObject::Process: return "process";
+        case State::KObject::Token: return "token";
     }
     return "object";
 }
@@ -4082,6 +4083,160 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         auto o = get_obj(h);
         if (!o || o->kind != State::KObject::Thread) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
         Ret(cpu, o->thread_id);
+        return true;
+    });
+
+    // ---- process token + SIDs (advapi32 / kernelbase) ----
+    // The guest's one account: S-1-5-21-1000-2000-3000-1001, medium integrity (S-1-16-8192), session 1, not elevated.
+    auto make_sid = [](uint8_t authority, std::initializer_list<uint32_t> subs) {
+        std::vector<uint8_t> sid = {1, static_cast<uint8_t>(subs.size()), 0, 0, 0, 0, 0, authority};
+        for (uint32_t sub : subs)
+            for (int i = 0; i < 4; ++i) sid.push_back(static_cast<uint8_t>(sub >> (8 * i)));
+        return sid;
+    };
+    // Reads the SID at `p` (revision 1, at most 15 sub authorities); false for anything else.
+    auto read_sid = [](X64HybridExecutor& e, uint64_t p, std::vector<uint8_t>& out) {
+        uint8_t hdr[8] = {};
+        if (!p || !e.ReadMem(p, hdr, 8) || hdr[0] != 1 || hdr[1] > 15) return false;
+        out.assign(8 + 4u * hdr[1], 0);
+        return e.ReadMem(p, out.data(), out.size());
+    };
+    auto sid_text = [](const std::vector<uint8_t>& sid) {
+        uint64_t auth = 0;
+        for (int i = 2; i < 8; ++i) auth = (auth << 8) | sid[i];
+        std::string s = "S-1-";
+        if (auth >= (1ull << 32)) {
+            char b[24];
+            std::snprintf(b, sizeof(b), "0x%012llX", static_cast<unsigned long long>(auth));
+            s += b;
+        } else {
+            s += std::to_string(auth);
+        }
+        for (uint8_t i = 0; i < sid[1]; ++i) {
+            uint32_t sub = 0;
+            std::memcpy(&sub, &sid[8 + 4u * i], 4);
+            s += "-" + std::to_string(sub);
+        }
+        return s;
+    };
+    // BOOL OpenProcessToken(HANDLE Process, DWORD Access, PHANDLE Token): this process only.
+    reg("OpenProcessToken", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0), out = e.Arg(2);
+        auto it = st->handles.find(h);
+        const bool proc = h == kCurrentProcessPseudo || (it != st->handles.end() && it->second->kind == State::KObject::Process);
+        if (!proc) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (!out) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::Token;
+        e.WriteU64(out, st->NewHandle(o));
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL OpenThreadToken(HANDLE Thread, DWORD Access, BOOL OpenAsSelf, PHANDLE Token): threads do not impersonate.
+    reg("OpenThreadToken", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        SetLastError(e, 1008); // ERROR_NO_TOKEN
+        Ret(cpu, 0);
+        return true;
+    });
+    // BOOL GetTokenInformation(HANDLE Token, TOKEN_INFORMATION_CLASS, PVOID Info, DWORD Length, PDWORD ReturnLength)
+    reg("GetTokenInformation", [st, make_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0), out = e.Arg(2), ret_p = e.Arg(4);
+        const uint32_t cls = static_cast<uint32_t>(e.Arg(1)), len = static_cast<uint32_t>(e.Arg(3));
+        auto it = st->handles.find(h);
+        if (it == st->handles.end() || it->second->kind != State::KObject::Token) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (!ret_p) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::vector<uint8_t> data;
+        auto put_u32 = [&](uint32_t v) { data.assign(4, 0); std::memcpy(data.data(), &v, 4); };
+        // SID_AND_ATTRIBUTES (16 bytes: PSID at +0, Attributes at +8) followed by the SID.
+        auto sid_and_attrs = [&](const std::vector<uint8_t>& sid, uint32_t attrs) {
+            data.assign(16 + sid.size(), 0);
+            std::memcpy(data.data() + 16, sid.data(), sid.size());
+            std::memcpy(data.data() + 8, &attrs, 4);
+        };
+        switch (cls) {
+            case 1:  sid_and_attrs(make_sid(5, {21, 1000, 2000, 3000, 1001}), 0); break; // TokenUser
+            case 12: put_u32(1); break;                                                   // TokenSessionId
+            case 18: put_u32(1); break;                                                   // TokenElevationType: Default
+            case 20: put_u32(0); break;                                                   // TokenElevation: not elevated
+            case 25: sid_and_attrs(make_sid(16, {8192}), 0x60); break;                    // TokenIntegrityLevel: medium
+            default:
+                std::fprintf(stderr, "[x64 token] GetTokenInformation class %u not modelled\n", cls);
+                SetLastError(e, kErrorInvalidParameter);
+                Ret(cpu, 0);
+                return true;
+        }
+        e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
+        if (!out || len < data.size()) { SetLastError(e, kErrorInsufficientBuffer); Ret(cpu, 0); return true; }
+        if (cls == 1 || cls == 25) { const uint64_t psid = out + 16; std::memcpy(data.data(), &psid, 8); }
+        e.WriteMem(out, data.data(), data.size());
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("IsValidSid", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        Ret(cpu, read_sid(e, e.Arg(0), sid) ? 1 : 0);
+        return true;
+    });
+    reg("GetLengthSid", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        Ret(cpu, read_sid(e, e.Arg(0), sid) ? sid.size() : 0);
+        return true;
+    });
+    reg("GetSidSubAuthorityCount", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        Ret(cpu, read_sid(e, e.Arg(0), sid) ? e.Arg(0) + 1 : 0); // PUCHAR into the SID itself
+        return true;
+    });
+    reg("GetSidSubAuthority", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        const uint32_t idx = static_cast<uint32_t>(e.Arg(1));
+        Ret(cpu, read_sid(e, e.Arg(0), sid) && idx < sid[1] ? e.Arg(0) + 8 + 4ull * idx : 0); // PDWORD into the SID
+        return true;
+    });
+    reg("EqualSid", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> a, b;
+        Ret(cpu, read_sid(e, e.Arg(0), a) && read_sid(e, e.Arg(1), b) && a == b ? 1 : 0);
+        return true;
+    });
+    // BOOL ConvertSidToStringSidA(PSID, LPSTR*): the W variant lives in x64_shims_user32_windows.cpp.
+    reg("ConvertSidToStringSidA", [read_sid, sid_text](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        if (!e.Arg(1) || !read_sid(e, e.Arg(0), sid)) { SetLastError(e, 1337); Ret(cpu, 0); return true; } // ERROR_INVALID_SID
+        const uint64_t p = AllocString(e, sid_text(sid)); // heap block: LocalFree / HeapFree release it
+        if (!p) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        e.WriteU64(e.Arg(1), p);
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL CheckTokenMembership(HANDLE Token, PSID, PBOOL IsMember): the account is in no extra group.
+    reg("CheckTokenMembership", [read_sid](X64CpuState& cpu, X64HybridExecutor& e) {
+        std::vector<uint8_t> sid;
+        if (!e.Arg(2) || !read_sid(e, e.Arg(1), sid)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        e.WriteU32(e.Arg(2), 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL AllocateAndInitializeSid(PSID_IDENTIFIER_AUTHORITY, BYTE count, DWORD sub0..sub7, PSID*): a heap block.
+    reg("AllocateAndInitializeSid", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t auth_p = e.Arg(0), out_p = e.Arg(10);
+        const uint32_t n = static_cast<uint32_t>(e.Arg(1)) & 0xFF;
+        uint8_t auth[6] = {};
+        if (!auth_p || !out_p || n < 1 || n > 8 || !e.ReadMem(auth_p, auth, 6)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        std::vector<uint8_t> sid = {1, static_cast<uint8_t>(n), auth[0], auth[1], auth[2], auth[3], auth[4], auth[5]};
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t sub = static_cast<uint32_t>(e.Arg(2 + i));
+            for (int b = 0; b < 4; ++b) sid.push_back(static_cast<uint8_t>(sub >> (8 * b)));
+        }
+        const uint64_t p = e.HeapAlloc(sid.size(), true);
+        if (!p) { SetLastError(e, kErrorNotEnoughMemory); Ret(cpu, 0); return true; }
+        e.WriteMem(p, sid.data(), sid.size());
+        e.WriteU64(out_p, p);
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("FreeSid", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (e.Arg(0)) e.HeapFree(e.Arg(0));
+        Ret(cpu, 0); // returns NULL
         return true;
     });
 

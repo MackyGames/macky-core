@@ -4319,17 +4319,23 @@ void TestAomRetoldPrologue() {
         // GetComputerNameExW, the UCRT case family, the NT volume opens / FSCTL / storage IOCTLs, GetProductInfo,
         // GetCurrentHwProfileW, NtQuerySystemInformation classes 35, 90 and 103 and NtOpenProcess (the anti-tamper opens its
         // own PID from the `syscall; ret` gadget at 0x4002106f0; it gets a Process object), the run is still in _initterm
-        // #2030 (initializer 0x14011aecc). Stop: UnsupportedImport kernelbase.dll!OpenProcessToken (the anti-tamper's
-        // hash-resolved wrapper, called from 0x1438c7ff0, returning to 0x1437904b8), inside the guest call _initterm made;
-        // 462,303,230 steps (461,839,619 on the main thread), 312 #UD (all C000001D, all resumed through NtContinue),
-        // 92,402 imports dispatched, 11,823 heap blocks. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "OpenProcessToken" && r.import_caller_rip == 0x1438c7ff0ull);
-        assert(r.error.find("OpenProcessToken") != std::string::npos);
+        // #2030 (initializer 0x14011aecc). OpenProcessToken (the anti-tamper's hash-resolved wrapper, called from
+        // 0x1438c7ff0) now has a shim (process token + SID family: OpenProcessToken, OpenThreadToken, GetTokenInformation,
+        // IsValidSid... in x64_shims_crt.cpp); the token handle comes back and ~1.2M steps of the anti-tamper run on.
+        // Stop: UnhandledException C0000005 at rip 0x0, inside the guest call _initterm made, 464,710,954 steps
+        // (464,247,343 on the main thread), 312 #UD (all C000001D, all NtContinue), 92,415 imports dispatched, 11,823 heap
+        // blocks. The call: 0x14379051d -> wrapper 0x1438c7cd0 (returns to 0x143790522), which resolves by name hash
+        // 0xdb20957f2fa27a34 (= advapi32!LookupPrivilegeValueW; hash FNV-1a-like, seed 0x811c9dc5, prime 0x01000193, ASCII
+        // lowercased) over the loader modules' exports, finds nothing and calls NULL with (NULL, &name, &luid). Next
+        // wall: LookupPrivilegeValueW is neither a shim nor in the synthetic advapi32 / kernelbase export list.
+        // WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnhandledException);
+        assert(r.error.find("0xc0000005 at 0x0") != std::string::npos);
+        assert(called("OpenProcessToken") && !called("GetTokenInformation"));
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 462000000ull && r.steps < 462700000ull); // every thread
+        assert(r.steps > 464400000ull && r.steps < 465100000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5507,6 +5513,102 @@ void TestOpenProcessAndThread() {
     std::cout << "[x64_hybrid] NtOpenProcess/NtOpenThread + OpenProcess/OpenThread: self, System denied, unknown ids, handle reuse OK" << std::endl;
 }
 
+void TestProcessTokenAndSid() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("advapi32.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&] { uint32_t v = 0; assert(ex.ReadU32(ex.Teb() + 0x68, v)); return v; };
+    const uint64_t ph = kData + 0x100, buf = kData + 0x200, retlen = kData + 0x180;
+    auto rd32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+
+    // OpenProcessToken: pseudo handle and a Process handle; bad handle / null pointer.
+    ex.WriteU64(ph, 0);
+    assert(call("OpenProcessToken", {~0ull, 8, ph}) == 1);
+    const uint64_t tok = rd64(ph);
+    assert(tok != 0 && tok != ~0ull);
+    const uint64_t proc = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", "OpenProcess"), {0x1FFFFF, 0, E::kGuestProcessId});
+    assert(proc != 0 && call("OpenProcessToken", {proc, 8, ph}) == 1);
+    const uint64_t tok2 = rd64(ph);
+    assert(tok2 != 0 && tok2 != tok);
+    assert(call("CloseHandle", {tok2}) == 1 && call("CloseHandle", {proc}) == 1);
+    assert(call("OpenProcessToken", {0x7777, 8, ph}) == 0 && last_error() == 6);
+    assert(call("OpenProcessToken", {~0ull, 8, 0}) == 0 && last_error() == 87);
+    assert(call("OpenThreadToken", {~1ull, 8, 1, ph}) == 0 && last_error() == 1008);
+
+    // GetTokenInformation: sizing, then data.
+    auto info = [&](uint32_t cls, uint32_t len, uint64_t out) {
+        ex.WriteU32(retlen, 0xFFFF);
+        return call("GetTokenInformation", {tok, cls, out, len, retlen});
+    };
+    assert(call("GetTokenInformation", {0x7777, 1, buf, 64, retlen}) == 0 && last_error() == 6);
+    assert(call("GetTokenInformation", {tok, 1, buf, 64, 0}) == 0);
+    assert(info(1, 0, 0) == 0 && last_error() == 122 && rd32(retlen) == 44);
+    assert(info(1, 43, buf) == 0 && last_error() == 122 && rd32(retlen) == 44);
+    assert(info(99, 64, buf) == 0 && last_error() == 87);
+    assert(info(1, 44, buf) == 1 && rd32(retlen) == 44);
+    assert(rd64(buf) == buf + 16 && rd32(buf + 8) == 0);
+    const uint64_t user_sid = buf + 16;
+    uint8_t hdr[8] = {};
+    assert(ex.ReadMem(user_sid, hdr, 8) && hdr[0] == 1 && hdr[1] == 5 && hdr[7] == 5 && hdr[2] == 0);
+    assert(rd32(user_sid + 8) == 21 && rd32(user_sid + 12) == 1000 && rd32(user_sid + 16) == 2000 &&
+           rd32(user_sid + 20) == 3000 && rd32(user_sid + 24) == 1001);
+    const uint64_t out2 = buf + 0x100;
+    assert(info(20, 4, out2) == 1 && rd32(retlen) == 4 && rd32(out2) == 0);
+    assert(info(18, 4, out2) == 1 && rd32(retlen) == 4 && rd32(out2) == 1);
+    assert(info(12, 4, out2) == 1 && rd32(retlen) == 4 && rd32(out2) == 1);
+    assert(info(20, 3, out2) == 0 && last_error() == 122 && rd32(retlen) == 4);
+    assert(info(25, 0, 0) == 0 && last_error() == 122 && rd32(retlen) == 28);
+    assert(info(25, 28, out2) == 1 && rd32(retlen) == 28);
+    assert(rd64(out2) == out2 + 16 && rd32(out2 + 8) == 0x60);
+    assert(ex.ReadMem(out2 + 16, hdr, 8) && hdr[1] == 1 && hdr[7] == 16 && rd32(out2 + 24) == 8192);
+
+    // SID helpers.
+    assert(call("IsValidSid", {user_sid}) == 1 && call("IsValidSid", {out2}) == 0 && call("IsValidSid", {0}) == 0);
+    assert(call("GetLengthSid", {user_sid}) == 28 && call("GetLengthSid", {out2 + 16}) == 12);
+    assert(call("GetSidSubAuthorityCount", {user_sid}) == user_sid + 1);
+    assert(call("GetSidSubAuthority", {user_sid, 4}) == user_sid + 24);
+    assert(rd32(call("GetSidSubAuthority", {user_sid, 4})) == 1001);
+    assert(call("GetSidSubAuthority", {user_sid, 5}) == 0);
+    assert(call("EqualSid", {user_sid, user_sid}) == 1 && call("EqualSid", {user_sid, out2 + 16}) == 0);
+    const uint64_t strp = kData + 0x400;
+    assert(call("ConvertSidToStringSidW", {user_sid, strp}) == 1);
+    std::u16string w;
+    for (uint64_t p = rd64(strp);; p += 2) { uint16_t ch = 0; assert(ex.ReadMem(p, &ch, 2)); if (!ch) break; w.push_back(ch); }
+    assert(w == u"S-1-5-21-1000-2000-3000-1001");
+    assert(call("ConvertSidToStringSidA", {out2 + 16, strp}) == 1);
+    std::string a;
+    for (uint64_t p = rd64(strp);; ++p) { char ch = 0; assert(ex.ReadMem(p, &ch, 1)); if (!ch) break; a.push_back(ch); }
+    assert(a == "S-1-16-8192");
+    assert(call("ConvertSidToStringSidA", {out2, strp}) == 0 && last_error() == 1337);
+    ex.WriteU32(kData + 0x440, 0xFF);
+    assert(call("CheckTokenMembership", {0, user_sid, kData + 0x440}) == 1 && rd32(kData + 0x440) == 0);
+
+    // AllocateAndInitializeSid (S-1-5-32-544) / FreeSid.
+    const uint64_t auth = kData + 0x460, sidp = kData + 0x480;
+    const uint8_t nt_auth[6] = {0, 0, 0, 0, 0, 5};
+    ex.WriteMem(auth, nt_auth, 6);
+    assert(call("AllocateAndInitializeSid", {auth, 2, 32, 544, 0, 0, 0, 0, 0, 0, sidp}) == 1);
+    const uint64_t sid = rd64(sidp);
+    assert(sid != 0 && call("GetLengthSid", {sid}) == 16 && rd32(sid + 8) == 32 && rd32(sid + 12) == 544);
+    assert(call("ConvertSidToStringSidA", {sid, strp}) == 1);
+    assert(call("FreeSid", {sid}) == 0);
+
+    assert(call("CloseHandle", {tok}) == 1);
+    assert(info(20, 4, out2) == 0 && last_error() == 6); // closed token
+    std::cout << "[x64_hybrid] OpenProcessToken/GetTokenInformation + SID helpers: user, integrity, elevation, session, sizing OK" << std::endl;
+}
+
 } // namespace loc
 
 int main(int argc, char** argv) {
@@ -5557,6 +5659,7 @@ int main(int argc, char** argv) {
     loc::TestVolumeEnumAndComputerName();
     loc::TestWriteWatch();
     loc::TestOpenProcessAndThread();
+    loc::TestProcessTokenAndSid();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }
