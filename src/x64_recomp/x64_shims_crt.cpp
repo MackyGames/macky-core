@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
+#include "macky/x64_recomp/x64_shims_version.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
 #include "macky/x64_recomp/x64_paths.hpp"
@@ -4987,6 +4988,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64SysinfoShims(ex);           // GetLogicalProcessorInformation[Ex], processor / NUMA counts
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
+    RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
 }
 
 } // namespace macky

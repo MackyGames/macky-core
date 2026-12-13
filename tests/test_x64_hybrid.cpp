@@ -4258,7 +4258,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 8 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 11 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4270,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 356);
-        assert(exc.nt_continue == 356 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 378);
+        assert(exc.nt_continue == 378 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4295,7 +4295,8 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 5 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 6 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+               stats.threads[5].start == 0x1438646a8ull && stats.threads[5].param == 0x20439c2f0ull &&
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
         // The SSE4.1 variable blends (PBLENDVB, in the STL's vectorized uint64 minimum) run.
@@ -4348,18 +4349,25 @@ void TestAomRetoldPrologue() {
         // callback registers its handler (0x14372131c, TRUE) and the run goes on ~6.3M steps. The export is published at the
         // first EnumDisplayMonitors (x64_shims_monitor_handle.cpp), not at registration, so the AomClockFlag budget (13278379)
         // is unchanged.
-        // Stop: kernelbase!GetFileVersionInfoSizeW (version.dll family, no x64 shim yet), still inside the same EnumDisplayMonitors
-        // callback, from 0x1438c5688 (returning to 0x1437de3a9): 474,897,907 steps (474,348,656 on the main thread), 356 #UD
-        // (all C000001D, all NtContinue), 92,726 imports dispatched, 11,850 heap blocks.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("GetFileVersionInfoSizeW") != std::string::npos &&
-               r.error.find("EnumDisplayMonitors") != std::string::npos);
+        // The version.dll family (x64_shims_version.cpp: GetFileVersionInfoSize[Ex], GetFileVersionInfo[Ex], VerQueryValue, A and W)
+        // is implemented. The anti-tamper's call from 0x1438c5688 (returning to 0x1437de3a9, inside the EnumDisplayMonitors
+        // callback) asks GetFileVersionInfoSizeW about the name L"PARENT OBFUSCATED", which is no file: it gets 0 and
+        // ERROR_FILE_NOT_FOUND, as on Windows, and the run goes on ~14M steps (a new thread, 0x101c, starts at 0x1438646a8).
+        // Stop: access violation at rip 0 (unhandled, no handler took it) on that thread: the call `call rdi` at 0x1438648a6
+        // (returning to 0x1438648a8, in the function at 0x1438646a8) jumps to a hash-resolved function that the loader does not
+        // export (cached into a global by `mov [rip+..], rdi`). Its arguments are (rcx = 2, rdx = 0, r8 = a pointer), the shape of
+        // kernel32!CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) (inferred from the arguments, the name hash is not decoded):
+        // the anti-tamper walks the process list. 489,095,218 steps (486,126,744 on thread 0x1004, the main one), 378 #UD
+        // (all C000001D, all NtContinue) + the AV, 93,785 imports dispatched, 11,915 heap blocks, 7 threads.
+        assert(r.reason == X64StopReason::UnhandledException && r.exception_code == 0xC0000005u && r.exception_address == 0 &&
+               r.thread_id == 0x101c);
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 474500000ull && r.steps < 475400000ull); // every thread
+        assert(r.steps > 488500000ull && r.steps < 489700000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4373,9 +4381,11 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 6); // main + 2 workers + 2 anti-tamper threads + the thread created before EnumDisplayMonitors
+        assert(threads.size() == 7); // main + 2 workers + 2 anti-tamper threads + 2 created by the anti-tamper (the last one faults)
         assert(threads[0]->steps > 461000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull); // the thread that took the access violation
+        assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
         assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos &&
                threads[5]->wait_what.find("NtWaitForMultipleObjects") != std::string::npos);
