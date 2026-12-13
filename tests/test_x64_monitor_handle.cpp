@@ -392,6 +392,52 @@ int main() {
         assert(g.K32("CloseHandle", {th}) == 1 && g.K32("CloseHandle", {th2}) == 1);
     }
 
+    // SetHandleInformation / GetHandleInformation: per-handle INHERIT (1) and PROTECT_FROM_CLOSE (2).
+    {
+        const uint64_t mtx = g.K32("CreateMutexW", {0, 0, 0});
+        assert(mtx != 0);
+        const uint64_t fl = kData + 0x800;
+        auto get = [&](uint64_t h, uint32_t* out) {
+            ex.WriteU32(fl, 0xDEAD);
+            const uint32_t r = g.K32("GetHandleInformation", {h, fl});
+            *out = g.R32(fl);
+            return r;
+        };
+        uint32_t f = 99;
+        assert(get(mtx, &f) == 1 && f == 0);
+        assert(g.K32("SetHandleInformation", {mtx, 3, 1}) == 1 && get(mtx, &f) == 1 && f == 1);
+        assert(g.K32("SetHandleInformation", {mtx, 2, 2}) == 1 && get(mtx, &f) == 1 && f == 3); // partial mask keeps INHERIT
+        assert(g.K32("SetHandleInformation", {mtx, 1, 0xFF}) == 1 && get(mtx, &f) == 1 && f == 3); // dwFlags beyond the mask ignored
+        assert(g.K32("SetHandleInformation", {mtx, 0xFC, 0xFC}) == 1 && get(mtx, &f) == 1 && f == 3); // mask outside the 2 bits
+        // protected: CloseHandle fails with ERROR_INVALID_HANDLE and NtClose with STATUS_HANDLE_NOT_CLOSABLE; handle stays valid
+        assert(g.K32("CloseHandle", {mtx}) == 0 && g.LastError() == 6);
+        assert(static_cast<uint32_t>(g.Call("ntdll.dll", "NtClose", {mtx})) == 0xC0000235);
+        assert(get(mtx, &f) == 1 && f == 3);
+        // a duplicate does not inherit PROTECT_FROM_CLOSE / INHERIT
+        uint64_t d = 0;
+        assert(g.Dup(kPseudoProcess, mtx, kPseudoProcess, 2, &d) == 1 && get(d, &f) == 1 && f == 0);
+        assert(g.K32("CloseHandle", {d}) == 1);
+        assert(get(d, &f) == 0 && g.LastError() == 6);
+        // unprotect, then it closes
+        assert(g.K32("SetHandleInformation", {mtx, 2, 0}) == 1 && get(mtx, &f) == 1 && f == 1);
+        assert(g.K32("CloseHandle", {mtx}) == 1);
+        // closed / null / bogus handle
+        assert(get(mtx, &f) == 0 && g.LastError() == 6);
+        assert(g.K32("SetHandleInformation", {mtx, 1, 1}) == 0 && g.LastError() == 6);
+        assert(g.K32("SetHandleInformation", {0, 1, 1}) == 0 && g.LastError() == 6);
+        assert(g.K32("GetHandleInformation", {0, fl}) == 0 && g.LastError() == 6);
+        // NULL lpdwFlags on a valid handle
+        const uint64_t ev = g.K32("CreateEventW", {0, 1, 0, 0});
+        assert(ev != 0 && g.K32("GetHandleInformation", {ev, 0}) == 0 && g.LastError() == 87);
+        // a closed handle number is not recycled with stale flags
+        assert(g.K32("SetHandleInformation", {ev, 2, 2}) == 1 && g.K32("SetHandleInformation", {ev, 2, 0}) == 1);
+        assert(g.K32("CloseHandle", {ev}) == 1);
+        const uint64_t ev2 = g.K32("CreateEventW", {0, 1, 0, 0});
+        assert(get(ev2, &f) == 1 && f == 0 && g.K32("CloseHandle", {ev2}) == 1);
+        // protected file handle: DuplicateHandle CLOSE_SOURCE is not exercised; a protected one stays open through CloseHandle
+        assert(get(kPseudoProcess, &f) == 1 && f == 0);
+    }
+
     std::error_code ec;
     fs::remove_all(root, ec);
     std::puts("[x64_monitor_handle] OK");

@@ -4363,8 +4363,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 574);
-        assert(exc.nt_continue == 574 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 581);
+        assert(exc.nt_continue == 581 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4517,7 +4517,18 @@ void TestAomRetoldPrologue() {
         // _initterm: ~728-732M steps in all (the total varies a few million from run to run with the thread schedule; the main
         // thread ~716M), 574 #UD (all C000001D, all NtContinue), 7 threads + main, NtCreateFile opens = 16. WinMain is not reached
         // (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("kernel32.dll!SetHandleInformation") != std::string::npos);
+        // SetHandleInformation / GetHandleInformation are implemented (per-handle HANDLE_FLAG_INHERIT / PROTECT_FROM_CLOSE in
+        // State::handle_flags, honoured by CloseHandle and NtClose; test_x64_monitor_handle). The anti-tamper's call from
+        // 0x143887945 marks the mutant it just created and the run goes on ~1.2M steps. New stop: UnhandledException 0xC0000005
+        // at rip 0 (a call through null) on the main thread, inside the EnumDisplayMonitors callback inside _initterm:
+        // ~733.2M steps in all (720.7M on the main thread), 581 #UD (all C000001D, all NtContinue) + the AV, 99,039 imports
+        // dispatched, 12,030 heap blocks, 7 threads + main, NtCreateFile opens = 16. Same failed lookup by name hash as before:
+        // the call at 0x14381bb4f (returning to 0x14381bb54) enters the wrapper 0x1438c7810, which walks the loader's export
+        // tables for the FNV-1a 64 hash 0x1056a6a113ccfe83 = ntdll!LdrRegisterDllNotification (its sibling at 0x1438c79df,
+        // 0x7aea46fc921ab7be, is LdrUnregisterDllNotification), caches the miss as 0 and jumps to it. Next: those two
+        // exports. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnhandledException && r.rip == 0 && r.error.find("unhandled exception 0xc0000005 at 0x0") != std::string::npos);
+        assert(r.error.find("EnumDisplayMonitors") != std::string::npos && called("SetHandleInformation"));
         assert(called("BaseGetNamedObjectDirectory") && called("NtCreateMutant"));
         assert(called("mbstowcs_s"));
         assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));

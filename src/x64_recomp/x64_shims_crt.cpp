@@ -157,7 +157,19 @@ struct State {
         const uint64_t h = next_handle;
         next_handle += 4;
         handles[h] = std::move(obj);
+        handle_flags.erase(h);
         return h;
+    }
+    // Per-handle flags (SetHandleInformation): HANDLE_FLAG_INHERIT 0x1, HANDLE_FLAG_PROTECT_FROM_CLOSE 0x2. Per handle, not per
+    // object: a duplicate starts with none (Windows does not copy PROTECT_FROM_CLOSE). Absent = 0.
+    std::unordered_map<uint64_t, uint32_t> handle_flags;
+    bool Protected(uint64_t h) const {
+        auto it = handle_flags.find(h);
+        return it != handle_flags.end() && (it->second & 0x2) != 0;
+    }
+    void DropHandle(std::unordered_map<uint64_t, std::shared_ptr<KObject>>::iterator it) {
+        handle_flags.erase(it->first);
+        handles.erase(it);
     }
     uint64_t next_handle = 0x100;
     // The objects the pseudo handles (-1, -2) stand for, made on the first DuplicateHandle of one (the thread's
@@ -358,6 +370,7 @@ uint32_t MxcsrFromControlWord(uint32_t mx, uint32_t cw) {
 
 constexpr uint32_t kStatusSuccess = 0x00000000;
 constexpr uint32_t kStatusInvalidHandle = 0xC0000008;
+constexpr uint32_t kStatusHandleNotClosable = 0xC0000235;
 constexpr uint32_t kStatusInvalidParameter = 0xC000000D;
 constexpr uint32_t kStatusAccessDenied = 0xC0000022;
 constexpr uint32_t kStatusNoMemory = 0xC0000017;
@@ -697,8 +710,9 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         auto it = st->handles.find(e.SyscallArg(0));
         if (it == st->handles.end()) // not a kernel object: maybe a registry key (handles 2 mod 4)
             return X64CloseRegistryKeyHandle(e.SyscallArg(0)) ? kStatusSuccess : kStatusInvalidHandle;
+        if (st->Protected(it->first)) return kStatusHandleNotClosable;
         --it->second->refs;
-        st->handles.erase(it);
+        st->DropHandle(it);
         return kStatusSuccess;
     });
     // NtCreateSection(PHANDLE, DesiredAccess, ObjectAttributes, PLARGE_INTEGER MaximumSize,
@@ -4283,8 +4297,33 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             if (X64CloseRegistryKeyHandle(e.Arg(0))) { Ret(cpu, 1); return true; }
             SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true;
         }
+        if (st->Protected(it->first)) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; } // HANDLE_FLAG_PROTECT_FROM_CLOSE
         --it->second->refs;
-        st->handles.erase(it);
+        st->DropHandle(it);
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL SetHandleInformation(hObject, dwMask, dwFlags): only the bits in dwMask & 3 change. Pseudo handles (-1, -2) are valid
+    // and carry no flags (the change is accepted and not kept).
+    reg("SetHandleInformation", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0);
+        const uint32_t mask = static_cast<uint32_t>(e.Arg(1)) & 0x3, flags = static_cast<uint32_t>(e.Arg(2));
+        if (h == kCurrentProcessPseudo || h == kCurrentThreadPseudo) { Ret(cpu, 1); return true; }
+        if (!st->handles.count(h)) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        uint32_t& cur = st->handle_flags[h];
+        cur = (cur & ~mask) | (flags & mask);
+        if (cur == 0) st->handle_flags.erase(h);
+        Ret(cpu, 1);
+        return true;
+    });
+    // BOOL GetHandleInformation(hObject, LPDWORD lpdwFlags)
+    reg("GetHandleInformation", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t h = e.Arg(0), out = e.Arg(1);
+        const bool pseudo = h == kCurrentProcessPseudo || h == kCurrentThreadPseudo;
+        if (!pseudo && !st->handles.count(h)) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        if (!out) { SetLastError(e, 87); Ret(cpu, 0); return true; } // ERROR_INVALID_PARAMETER
+        const auto it = st->handle_flags.find(h);
+        if (!e.WriteU32(out, pseudo || it == st->handle_flags.end() ? 0u : it->second)) { SetLastError(e, 998); Ret(cpu, 0); return true; }
         Ret(cpu, 1);
         return true;
     });
@@ -4885,7 +4924,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             Ret(cpu, 0);
             return true;
         }
-        st->handles.erase(it);
+        st->DropHandle(it);
         SetLastError(e, 0);
         Ret(cpu, 1);
         return true;
@@ -5199,6 +5238,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         *dst = st->NewHandle(obj);
         if (close_source) {
             --obj->refs;
+            st->handle_flags.erase(src);
             st->handles.erase(src);
         }
         return 0;
@@ -5206,8 +5246,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     ops.close = [st](uint64_t h) -> uint32_t {
         auto it = st->handles.find(h);
         if (it == st->handles.end()) return X64CloseRegistryKeyHandle(h) ? 0 : kErrorInvalidHandle;
+        if (st->Protected(h)) return kErrorInvalidHandle;
         --it->second->refs;
-        st->handles.erase(it);
+        st->DropHandle(it);
         return 0;
     };
     RegisterX64MonitorAndHandleShims(ex, std::move(ops));
