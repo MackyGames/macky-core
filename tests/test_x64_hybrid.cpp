@@ -4592,8 +4592,13 @@ void TestAomRetoldPrologue() {
         // thread inside the EnumDisplayMonitors callback inside _initterm: 754,914,164 steps in all (742,394,290 on the main thread),
         // 620 #UD (all C000001D, all NtContinue), 102,270 imports dispatched, 12,100 heap blocks, 7 threads + main.
         // WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull && r.error.find("NtQuerySystemInformation") != std::string::npos &&
-               r.error.find("SystemInformationClass 11") != std::string::npos);
+        // NtQuerySystemInformation(11) SystemModuleInformation is modelled (25 kernel modules, 296-byte entries; the anti-tamper
+        // asks with 1192 bytes, reads NumberOfModules from the partial write and retries with count * 297). The run goes on to
+        // kernel32!MultiByteToWideChar (no shim yet), called from 0x1438b56c4, on the main thread inside the EnumDisplayMonitors
+        // callback inside _initterm: 757,368,683 steps in all (744,848,809 on the main thread), 620 #UD, 102,316 imports
+        // dispatched, 12,102 heap blocks, 7 threads + main. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("MultiByteToWideChar") != std::string::npos);
+        assert(called("NtQuerySystemInformation"));
         assert(r.error.find("EnumDisplayMonitors") != std::string::npos && called("SetHandleInformation"));
         assert(called("LdrRegisterDllNotification") && !called("LdrUnregisterDllNotification"));
         assert(called("BaseGetNamedObjectDirectory") && called("NtCreateMutant"));
@@ -6011,7 +6016,9 @@ void TestVolumeEnumAndComputerName() {
     const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
     const uint64_t nt_qsi = FindExport(ex, ntdll, "NtQuerySystemInformation");
     assert(nt_qsi != 0);
-    const uint64_t out = kData + 0x800, rlen = kData + 0x900;
+    constexpr uint64_t kQsiBase = 0x300000; // SystemModuleInformation needs ~7 KB, more than the data page leaves
+    assert(ex.MapRegion(kQsiBase, 0x4000, "qsi scratch"));
+    const uint64_t out = kQsiBase + 0x100, rlen = kQsiBase;
     auto qsi = [&](uint32_t cls, uint32_t len) {
         ex.WriteU32(rlen, 0);
         return static_cast<uint32_t>(ex.CallGuest(nt_qsi, {cls, out, len, rlen}));
@@ -6029,8 +6036,42 @@ void TestVolumeEnumAndComputerName() {
     uint32_t ci_size = 0, ci_opts = 0;
     assert(ex.ReadU32(out, ci_size) && ci_size == 8 && ex.ReadU32(out + 4, ci_opts) && ci_opts == 1);
 
+    // SystemKernelDebuggerInformationEx (149): all three flags clear.
+    uint8_t dbgx[3] = {0xEE, 0xEE, 0xEE};
+    assert(qsi(149, 3) == 0 && ex.ReadMem(out, dbgx, 3) && dbgx[0] == 0 && dbgx[1] == 0 && dbgx[2] == 0);
+    assert(qsi(149, 2) == 0xC0000004u && ex.ReadU32(rlen, rl) && rl == 3);
+
+    // SystemModuleInformation (11): RTL_PROCESS_MODULES, 296-byte entries.
+    assert(static_cast<uint32_t>(ex.CallGuest(nt_qsi, {11, 0, 0, rlen})) == 0xC0000004u);
+    uint32_t total = 0;
+    assert(ex.ReadU32(rlen, total) && total > 8 && (total - 8) % 296 == 0);
+    const uint32_t nmods = (total - 8) / 296;
+    assert(qsi(11, total - 1) == 0xC0000004u && ex.ReadU32(rlen, rl) && rl == total);
+    ex.WriteU32(out, 0xDEADBEEFu);
+    assert(qsi(11, 4) == 0xC0000004u && ex.ReadU32(out, rl) && rl == nmods);
+    ex.WriteU32(out, 0xDEADBEEFu);
+    assert(qsi(11, 3) == 0xC0000004u && ex.ReadU32(out, rl) && rl == 0xDEADBEEFu);
+    assert(qsi(11, total) == 0 && ex.ReadU32(rlen, rl) && rl == total);
+    uint32_t count = 0;
+    assert(ex.ReadU32(out, count) && count == nmods);
+    for (uint32_t i = 0; i < nmods; ++i) {
+        const uint64_t m = out + 8 + static_cast<uint64_t>(i) * 296;
+        uint64_t section = 1, mapped = 1, base = 0;
+        uint32_t isz = 0, flags = 0;
+        assert(ex.ReadMem(m, &section, 8) && ex.ReadMem(m + 8, &mapped, 8) && ex.ReadMem(m + 0x10, &base, 8));
+        assert(section == 0 && mapped == 0 && (base >> 40) == 0xFFFFF8u);
+        assert(ex.ReadU32(m + 0x18, isz) && isz != 0 && ex.ReadU32(m + 0x1C, flags) && flags == 0x08004000u);
+        uint16_t order = 99, init = 99, load = 0, off = 0;
+        assert(ex.ReadMem(m + 0x20, &order, 2) && ex.ReadMem(m + 0x22, &init, 2) && order == i && init == i);
+        assert(ex.ReadMem(m + 0x24, &load, 2) && load == 1 && ex.ReadMem(m + 0x26, &off, 2));
+        char path[256] = {};
+        assert(ex.ReadMem(m + 0x28, path, 256) && path[255] == 0 && std::strncmp(path, "\\SystemRoot\\", 12) == 0);
+        assert(off == std::string(path).rfind('\\') + 1);
+        if (i == 0) assert(std::string(path + off) == "ntoskrnl.exe");
+    }
+
     std::cout << "[x64_hybrid] volume enumeration, GetComputerNameEx family, GetProductInfo, GetCurrentHwProfileW, "
-                 "NtQuerySystemInformation 35/90/103 OK" << std::endl;
+                 "NtQuerySystemInformation 11/35/90/103/149 OK" << std::endl;
 }
 
 // MEM_WRITE_WATCH: guest stores mark 4 KiB pages; NtGetWriteWatch / NtResetWriteWatch and the Win32 pair read and clear them.

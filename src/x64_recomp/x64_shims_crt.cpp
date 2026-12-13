@@ -1059,6 +1059,64 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
             case 35: // SystemKernelDebuggerInformation: { DebuggerEnabled=0, DebuggerNotPresent=1 }
                 data = {0, 1};
                 break;
+            case 11: { // SystemModuleInformation: RTL_PROCESS_MODULES, 296-byte RTL_PROCESS_MODULE_INFORMATION entries
+                struct Mod { uint64_t base; uint32_t size; uint32_t flags; const char* path; };
+                static const Mod mods[] = {
+                    {0xFFFFF80000000000ull + 0x3C00000, 0xAF2000, 0x08004000, "\\SystemRoot\\system32\\ntoskrnl.exe"},
+                    {0xFFFFF80000000000ull + 0x4000000, 0x41000, 0x08004000, "\\SystemRoot\\system32\\hal.dll"},
+                    {0xFFFFF80000000000ull + 0x4400000, 0xA000, 0x08004000, "\\SystemRoot\\system32\\kd.dll"},
+                    {0xFFFFF80000000000ull + 0x4800000, 0x7000, 0x08004000, "\\SystemRoot\\system32\\mcupdate_GenuineIntel.dll"},
+                    {0xFFFFF80000000000ull + 0x4C00000, 0x56000, 0x08004000, "\\SystemRoot\\system32\\drivers\\CLFS.SYS"},
+                    {0xFFFFF80000000000ull + 0x5000000, 0x1D000, 0x08004000, "\\SystemRoot\\System32\\drivers\\tm.sys"},
+                    {0xFFFFF80000000000ull + 0x5400000, 0x16000, 0x08004000, "\\SystemRoot\\system32\\PSHED.dll"},
+                    {0xFFFFF80000000000ull + 0x5800000, 0x9000, 0x08004000, "\\SystemRoot\\system32\\BOOTVID.dll"},
+                    {0xFFFFF80000000000ull + 0x5C00000, 0x6E000, 0x08004000, "\\SystemRoot\\system32\\drivers\\FLTMGR.SYS"},
+                    {0xFFFFF80000000000ull + 0x6000000, 0x4A000, 0x08004000, "\\SystemRoot\\System32\\drivers\\msrpc.sys"},
+                    {0xFFFFF80000000000ull + 0x6400000, 0x2B000, 0x08004000, "\\SystemRoot\\System32\\drivers\\ksecdd.sys"},
+                    {0xFFFFF80000000000ull + 0x6800000, 0x120000, 0x08004000, "\\SystemRoot\\system32\\CI.dll"},
+                    {0xFFFFF80000000000ull + 0x6C00000, 0xB0000, 0x08004000, "\\SystemRoot\\System32\\drivers\\Wdf01000.sys"},
+                    {0xFFFFF80000000000ull + 0x7000000, 0xB7000, 0x08004000, "\\SystemRoot\\System32\\drivers\\acpi.sys"},
+                    {0xFFFFF80000000000ull + 0x7400000, 0x9D000, 0x08004000, "\\SystemRoot\\System32\\drivers\\pci.sys"},
+                    {0xFFFFF80000000000ull + 0x7800000, 0x18000, 0x08004000, "\\SystemRoot\\System32\\drivers\\volmgr.sys"},
+                    {0xFFFFF80000000000ull + 0x7C00000, 0x2A0000, 0x08004000, "\\SystemRoot\\System32\\drivers\\ntfs.sys"},
+                    {0xFFFFF80000000000ull + 0x8000000, 0x3A0000, 0x08004000, "\\SystemRoot\\System32\\drivers\\tcpip.sys"},
+                    {0xFFFFF80000000000ull + 0x8400000, 0x130000, 0x08004000, "\\SystemRoot\\System32\\drivers\\ndis.sys"},
+                    {0xFFFFF80000000000ull + 0x8800000, 0x70000, 0x08004000, "\\SystemRoot\\System32\\drivers\\storport.sys"},
+                    {0xFFFFF80000000000ull + 0x8C00000, 0x1E000, 0x08004000, "\\SystemRoot\\System32\\drivers\\disk.sys"},
+                    {0xFFFFF80000000000ull + 0x9000000, 0x2D0000, 0x08004000, "\\SystemRoot\\System32\\drivers\\dxgkrnl.sys"},
+                    {0xFFFFF80000000000ull + 0x9400000, 0x40000, 0x08004000, "\\SystemRoot\\system32\\win32k.sys"},
+                    {0xFFFFF80000000000ull + 0x9800000, 0x1A0000, 0x08004000, "\\SystemRoot\\system32\\win32kbase.sys"},
+                    {0xFFFFF80000000000ull + 0x9C00000, 0x3C0000, 0x08004000, "\\SystemRoot\\system32\\win32kfull.sys"},
+                };
+                constexpr size_t kEntry = 296, kCount = sizeof(mods) / sizeof(mods[0]);
+                data.assign(8 + kCount * kEntry, 0);
+                const uint32_t n = static_cast<uint32_t>(kCount);
+                std::memcpy(&data[0], &n, 4);
+                for (size_t i = 0; i < kCount; ++i) {
+                    uint8_t* m = &data[8 + i * kEntry];
+                    const uint64_t base = mods[i].base;
+                    std::memcpy(m + 0x10, &base, 8);
+                    std::memcpy(m + 0x18, &mods[i].size, 4);
+                    std::memcpy(m + 0x1C, &mods[i].flags, 4);
+                    const uint16_t order = static_cast<uint16_t>(i), one = 1;
+                    const std::string path = mods[i].path;
+                    const uint16_t off = static_cast<uint16_t>(path.rfind('\\') + 1);
+                    std::memcpy(m + 0x20, &order, 2);
+                    std::memcpy(m + 0x22, &order, 2);
+                    std::memcpy(m + 0x24, &one, 2);
+                    std::memcpy(m + 0x26, &off, 2);
+                    std::memcpy(m + 0x28, path.c_str(), path.size());
+                }
+                if (len < data.size()) { // Windows still fills NumberOfModules when 4 bytes fit
+                    if (ret_p) e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
+                    if (out && len >= 4 && !e.WriteMem(out, &n, 4)) return kStatusAccessViolation;
+                    return kStatusInfoLengthMismatch;
+                }
+                break;
+            }
+            case 149: // SystemKernelDebuggerInformationEx: { DebuggerAllowed, DebuggerEnabled, DebuggerPresent } = 0
+                data = {0, 0, 0};
+                break;
             case 90: { // SystemBootEnvironmentInformation (32 bytes)
                 data.assign(32, 0);
                 struct statfs sfs {};
