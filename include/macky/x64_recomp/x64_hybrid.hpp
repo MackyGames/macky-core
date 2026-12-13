@@ -239,6 +239,7 @@ public:
     ImportCoverage CheckImportCoverage() const;
     const std::string& Error() const { return error_; }
     uint64_t ImageBase() const { return image_base_; }
+    uint64_t ImageSize() const { return image_size_; } // SizeOfImage rounded to a page
     uint64_t EntryPoint() const { return entry_point_; }
 
     // "Func" matches that function in any DLL; "dll.dll!Func" only in that DLL (case-insensitive

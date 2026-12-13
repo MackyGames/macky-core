@@ -4258,7 +4258,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 11 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 12 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4270,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 464);
-        assert(exc.nt_continue == 464 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 471);
+        assert(exc.nt_continue == 471 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4296,7 +4296,7 @@ void TestAomRetoldPrologue() {
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
         assert(stats.threads.size() == 7 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
-               stats.threads[5].start == 0x1438646a8ull && stats.threads[5].param == 0x20439c2f0ull &&
+               stats.threads[5].start == 0x1438646a8ull && stats.threads[5].param == 0x20439c880ull &&
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
         // The SSE4.1 variable blends (PBLENDVB, in the STL's vectorized uint64 minimum) run.
@@ -4365,12 +4365,18 @@ void TestAomRetoldPrologue() {
         // synthetic kernel32 / kernelbase at the first EnumDisplayMonitors (not at registration: the AomClockFlag budget,
         // 13278379, is unchanged). On Windows nobody owns those objects, so the Open* calls fail (ERROR_FILE_NOT_FOUND) and the
         // Create* calls make them; thread 0x101c now runs ~9.8 M steps and blocks.
-        // Stop: syscall 0x1c (NtQueryVirtualMemory) with MemoryInformationClass 4 (MemoryWorkingSetExInformation), not modelled,
-        // on the main thread (0x1004, rip 0x4002106f0), inside a guest call made by kernelbase.dll!EnumDisplayMonitors (the
-        // callback runs from _initterm #2030). 562,608,851 steps (552,053,755 on the main thread), 464 #UD (all C000001D, all
-        // NtContinue), 94,546 imports dispatched, 11,948 heap blocks, 8 threads. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.error.find("NtQueryVirtualMemory") != std::string::npos &&
-               r.error.find("MemoryInformationClass 4 not modelled") != std::string::npos && r.thread_id == 0x1004);
+        // NtQueryVirtualMemory(MemoryWorkingSetExInformation, class 4) and the sibling classes 3 (MemoryRegionInformation) and
+        // 6 (MemoryImageInformation) are implemented (x64_shims_crt.cpp; TestQueryVirtualMemoryClasses). The anti-tamper's
+        // EnumDisplayMonitors callback (main thread, rip 0x4002106f0) asks class 4 three times, one 16-byte entry each, for the
+        // consecutive pages 0x400540000, 0x400541000 and 0x400542000 (the guest heap): they are committed PAGE_READWRITE private
+        // memory, so it gets Valid | ShareCount 1 | PAGE_READWRITE. The run goes on ~15 M steps.
+        // Stop: unhandled access violation (0xC0000005, second chance) at rip 0 on thread 0x1020 (start 0x14385c928, the
+        // anti-tamper thread that used to wait on its event): a jump to a null pointer (an unresolved hash-resolved export, as
+        // the SetConsoleCtrlHandler one was), reaching Wow64PrepareForException (0x1438aff75) from 0x14378dfa7.
+        // 578,052,691 steps (566,309,987 on the main thread, runnable at 0x1438bd2a0), 471 #UD (all C000001D, all NtContinue),
+        // 94,706 imports dispatched, 11,954 heap blocks, 8 threads. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnhandledException && r.error.find("0xc0000005 at 0x0") != std::string::npos &&
+               r.rip == 0 && r.thread_id == 0x1020);
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
@@ -4378,7 +4384,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 562000000ull && r.steps < 563300000ull); // every thread
+        assert(r.steps > 577500000ull && r.steps < 578600000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4393,8 +4399,9 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 551000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[0]->steps > 565500000ull && threads[0]->steps <= r.steps);
+        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[7]->state == macky::X64Thread::State::Halted && threads[7]->id == 0x1020); // the thread that faulted
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
@@ -5866,6 +5873,83 @@ void TestSetInformationProcess() {
     std::cout << "[x64_hybrid] NtSetInformationProcess: callback, hard error, alignment, priority, affinity, boost, break-on-term, execute flags, mitigation, power throttling, validation OK" << std::endl;
 }
 
+void TestQueryVirtualMemoryClasses() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_q = FindExport(ex, ntdll, "NtQueryVirtualMemory");
+    assert(nt_q);
+    const uint64_t cur = ~0ull, buf = kData + 0x800, ret = kData + 0x7F0;
+    auto st32 = [&](std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(ex.CallGuest(nt_q, a)); };
+    auto rd32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+    const uint32_t kLen = 0xC0000004, kAv = 0xC0000005, kBadH = 0xC0000008, kBadP = 0xC000000D, kInvAddr = 0xC0000141;
+    const uint64_t priv = ex.VirtualAlloc(0, 0x4000, E::kMemCommit | E::kMemReserve, 0x04); // PAGE_READWRITE
+    const uint64_t resv = ex.VirtualAlloc(0, 0x2000, E::kMemReserve, 0x04);
+    assert(priv && resv);
+    assert(ex.VirtualProtect(priv + 0x1000, 0x1000, 0x02, nullptr));  // page 1 READONLY
+    const uint64_t kUnmapped = 0x70000000000ull;
+    auto ws = [&](std::initializer_list<uint64_t> addrs, uint32_t len = 0) {
+        size_t i = 0;
+        for (uint64_t a : addrs) { ex.WriteU64(buf + 16 * i, a); ex.WriteU64(buf + 16 * i + 8, 0xDEADBEEFull); ++i; }
+        ex.WriteU64(ret, 0);
+        return st32({cur, 0, 4, buf, len ? len : static_cast<uint32_t>(16 * addrs.size()), ret});
+    };
+
+    // Class 4: image (a loader module; the synthetic setup has no main PE) (headers read-only, shared), private RW, private RO, reserved, unmapped.
+    assert(ws({ntdll, priv, priv + 0x1000, resv, kUnmapped}) == 0);
+    assert(rd64(ret) == 80);
+    for (int i = 0; i < 5; ++i) assert(rd64(buf + 16 * i) == (i == 0 ? ntdll : i == 1 ? priv : i == 2 ? priv + 0x1000 : i == 3 ? resv : kUnmapped));
+    const uint64_t a_img = rd64(buf + 8), a_rw = rd64(buf + 24), a_ro = rd64(buf + 40);
+    assert((a_img & 1) && ((a_img >> 1) & 7) == 1 && ((a_img >> 4) & 0x7FF) == 0x02 && ((a_img >> 15) & 1) && ((a_img >> 30) & 1));
+    assert(a_rw == (1ull | (1ull << 1) | (0x04ull << 4)));            // Valid, ShareCount 1, PAGE_READWRITE, not shared
+    assert(a_ro == (1ull | (1ull << 1) | (0x02ull << 4)));
+    assert(rd64(buf + 56) == 0 && rd64(buf + 72) == 0);               // reserved and unmapped: all zero
+    assert(((a_rw >> 16) & 0x3F) == 0 && !((a_rw >> 22) & 1) && !((a_rw >> 23) & 1));
+    // The same page twice gives the same attributes; the address within the page is kept as given.
+    assert(ws({priv + 0x123, priv + 0x123}) == 0 && rd64(buf) == priv + 0x123 && rd64(buf + 8) == a_rw && rd64(buf + 24) == a_rw);
+    // A decommitted page is not valid.
+    assert(ex.VirtualFree(priv + 0x2000, 0x1000, E::kMemDecommit));
+    assert(ws({priv + 0x2000}) == 0 && rd64(buf + 8) == 0);
+    // Length: 0, 8, 17, 31 are mismatches; 32 is two entries.
+    assert(ws({priv}, 0) == 0); // helper maps 0 to the natural length; test explicit lengths below
+    for (uint32_t bad : {0u, 8u, 15u, 17u, 31u}) assert(st32({cur, 0, 4, buf, bad, 0}) == kLen);
+    assert(st32({cur, 0, 4, buf, 32, ret}) == 0 && rd64(ret) == 32);
+    // Buffer and handle.
+    assert(st32({cur, 0, 4, 0, 16, 0}) == kAv);
+    assert(st32({cur, 0, 4, 0xFFFF800000001000ull, 16, 0}) == kAv);
+    assert(st32({0x7777, 0, 4, buf, 16, 0}) == kBadH);
+    assert(st32({0, 0, 4, buf, 16, 0}) == kBadH);
+    assert(st32({cur, 0, 4, buf, 16, 0}) == 0);                       // ReturnLength is optional
+
+    // Class 3: MemoryRegionInformation.
+    ex.WriteU64(ret, 0);
+    assert(st32({cur, priv + 0x1000, 3, buf, 48, ret}) == 0 && rd64(ret) == 48);
+    assert(rd64(buf) == priv && rd32(buf + 8) == 0x04 && (rd32(buf + 12) & 1) && rd64(buf + 16) == 0x4000 && rd64(buf + 24) == 0x3000);
+    assert(st32({cur, priv, 3, buf, 47, 0}) == kLen);
+    assert(st32({cur, kUnmapped, 3, buf, 48, 0}) == kInvAddr);
+    assert(st32({cur, resv, 3, buf, 48, 0}) == 0 && rd64(buf + 16) == 0x2000 && rd64(buf + 24) == 0);
+    assert(st32({cur, ntdll, 3, buf, 48, 0}) == 0 && rd64(buf) == ntdll && (rd32(buf + 12) & 4) && !(rd32(buf + 12) & 1) && rd64(buf + 16) == E::kModuleSlot);
+    assert(st32({0x7777, priv, 3, buf, 48, 0}) == kBadH);
+
+    // Class 6: MemoryImageInformation.
+    assert(st32({cur, ntdll + 0x10, 6, buf, 24, ret}) == 0 && rd64(ret) == 24 && rd32(buf + 16) == 0);
+    assert(st32({cur, ntdll + 0x20, 6, buf, 24, 0}) == 0 && rd64(buf) == ntdll && rd64(buf + 8) == E::kModuleSlot);
+    assert(st32({cur, priv, 6, buf, 24, 0}) == kInvAddr);
+    assert(st32({cur, kUnmapped, 6, buf, 24, 0}) == kInvAddr);
+    assert(st32({cur, ntdll, 6, buf, 23, 0}) == kLen);
+    assert(st32({0x7777, ntdll, 6, buf, 24, 0}) == kBadH);
+    (void)kBadP;
+
+    std::cout << "[x64_hybrid] NtQueryVirtualMemory: working set ex (image, private RW/RO, reserved, unmapped, lengths, handle), region and image information OK" << std::endl;
+}
+
 void TestProcessTokenAndSid() {
     using E = X64HybridExecutor;
     E ex;
@@ -6053,6 +6137,7 @@ int main(int argc, char** argv) {
     loc::TestOpenProcessAndThread();
     loc::TestProcessTokenAndSid();
     loc::TestSetInformationProcess();
+    loc::TestQueryVirtualMemoryClasses();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }

@@ -561,6 +561,69 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
                 return kStatusAccessViolation;
             return kStatusSuccess;
         }
+        if (cls == 4) { // MemoryWorkingSetExInformation: MEMORY_WORKING_SET_EX_INFORMATION[len / 16]
+            if (len < 16 || len % 16 != 0) return kStatusInfoLengthMismatch;
+            if (len > (1u << 24)) return kStatusInvalidParameter;
+            std::vector<uint64_t> blk(static_cast<size_t>(len / 8));
+            if (!out || !e.ReadMem(out, blk.data(), blk.size() * 8)) return kStatusAccessViolation;
+            for (size_t i = 0; i < blk.size(); i += 2) {
+                // Only pages that are backed (committed, not PAGE_NOACCESS / PAGE_GUARD) are Valid.
+                uint64_t attr = 0;
+                E::MemoryInfo m;
+                if (e.VirtualQuery(blk[i], m) && m.state == E::kMemCommit && m.protect != 0 && m.protect != 1 &&
+                    (m.protect & E::kPageGuard) == 0) {
+                    const bool image = m.type == E::kMemImage;
+                    const uint64_t prot = m.protect & 0x7FF; // PAGE_* in the 11-bit Win32Protection field
+                    attr = 1ull                       // Valid
+                           | (1ull << 1)              // ShareCount = 1
+                           | (prot << 4)              // Win32Protection
+                           | (image ? 1ull << 15 : 0) // Shared: image pages are mapped from the file
+                           | (image ? 1ull << 30 : 0);// SharedOriginal: not yet copied on write
+                }
+                blk[i + 1] = attr;
+            }
+            if (!e.WriteMem(out, blk.data(), blk.size() * 8)) return kStatusAccessViolation;
+            if (ret_p && !e.WriteU64(ret_p, len)) return kStatusAccessViolation;
+            return kStatusSuccess;
+        }
+        if (cls == 3) { // MemoryRegionInformation: the whole allocation the address belongs to
+            if (len < 48) return kStatusInfoLengthMismatch;
+            E::MemoryInfo mi;
+            if (!e.VirtualQuery(addr, mi) || mi.state == E::kMemFree) return 0xC0000141; // STATUS_INVALID_ADDRESS
+            uint64_t total = 0, commit = 0;
+            for (uint64_t p = mi.allocation_base;;) {
+                E::MemoryInfo part;
+                if (!e.VirtualQuery(p, part) || part.allocation_base != mi.allocation_base || part.state == E::kMemFree ||
+                    part.region_size == 0)
+                    break;
+                total += part.region_size;
+                if (part.state == E::kMemCommit) commit += part.region_size;
+                p += part.region_size;
+            }
+            // RegionType bits: 0 Private, 1 MappedDataFile, 2 MappedImage.
+            const uint32_t type = mi.type == E::kMemImage ? 4u : 1u;
+            uint8_t b[48]{};
+            std::memcpy(b + 0, &mi.allocation_base, 8);
+            std::memcpy(b + 8, &mi.allocation_protect, 4);
+            std::memcpy(b + 12, &type, 4);
+            std::memcpy(b + 16, &total, 8);
+            std::memcpy(b + 24, &commit, 8);
+            if (!e.WriteMem(out, b, sizeof(b))) return kStatusAccessViolation;
+            if (ret_p && !e.WriteU64(ret_p, 48)) return kStatusAccessViolation;
+            return kStatusSuccess;
+        }
+        if (cls == 6) { // MemoryImageInformation: MEMORY_IMAGE_INFORMATION {ImageBase, SizeOfImage, ImageFlags}
+            if (len < 24) return kStatusInfoLengthMismatch;
+            E::MemoryInfo mi;
+            if (!e.VirtualQuery(addr, mi) || mi.type != E::kMemImage) return 0xC0000141; // STATUS_INVALID_ADDRESS
+            const uint64_t size = mi.allocation_base == e.ImageBase() ? e.ImageSize() : E::kModuleSlot;
+            uint8_t b[24]{};
+            std::memcpy(b + 0, &mi.allocation_base, 8);
+            std::memcpy(b + 8, &size, 8); // ImageFlags (offset 16) = 0: fully mapped, executable, not signed-checked
+            if (!e.WriteMem(out, b, sizeof(b))) return kStatusAccessViolation;
+            if (ret_p && !e.WriteU64(ret_p, 24)) return kStatusAccessViolation;
+            return kStatusSuccess;
+        }
         if (cls != 0) { e.StopSyscall("MemoryInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
         if (len < 48) return kStatusInfoLengthMismatch;
         E::MemoryInfo mi;
