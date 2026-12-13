@@ -21,7 +21,8 @@ namespace macky {
  * window), DestroyWindow (WM_DESTROY / WM_NCDESTROY, children first), DefWindowProcW, ShowWindow,
  * UpdateWindow, InvalidateRect, BeginPaint, EndPaint, GetDC, ReleaseDC, MoveWindow, SetWindowPos,
  * Get/SetWindowLong(Ptr)W, Get/SetWindowPlacement, Get/SetWindowTextW, IsWindow, IsWindowUnicode,
- * IsChild, EnableWindow, BringWindowToTop, FindWindowW, FlashWindowEx, GetLastActivePopup,
+ * IsChild, IsWindowVisible, IsWindowEnabled, IsZoomed, GetParent, GetAncestor, GetWindow, GetShellWindow,
+ * GetWindowThreadProcessId, GetWindowTextA, GetWindowTextLengthA/W, CallWindowProcA/W, EnableWindow, BringWindowToTop, FindWindowW, FlashWindowEx, GetLastActivePopup,
  * GetMenu, DestroyMenu, GetScrollPos, SetLayeredWindowAttributes, WindowFromPoint; the message loop
  * (GetMessageW, PeekMessageW, DispatchMessageW, TranslateMessage, PostMessageA/W,
  * PostThreadMessageW, PostQuitMessage, SendMessageA/W); activation, focus and capture; keyboard
@@ -49,6 +50,9 @@ public:
     // First HWND handed out (GetDesktopWindow is 0x10010 and HMONITORs are 0x10001+).
     static constexpr uint64_t kFirstHwnd = 0x00030010u;
     static constexpr uint64_t kDesktopHwnd = 0x00010010u;
+    // GetShellWindow (Progman): a window of the shell process, which is not the guest (GetWindowThreadProcessId).
+    static constexpr uint64_t kShellHwnd = 0x00010020u;
+    static constexpr uint32_t kShellProcessId = 0x0A38, kShellThreadId = 0x0A3C;
 
     win32wnd::WindowManager windows{kFirstHwnd, 0x10u};
     win32wnd::HostInput input;     // host -> guest input (any host thread)

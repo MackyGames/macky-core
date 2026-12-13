@@ -104,6 +104,13 @@ int main() {
                                  "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
                                  "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile"};
     for (const char* fn : kLazy) assert(!exports("kernel32.dll", fn) && !exports("kernelbase.dll", fn));
+    // The user32 window queries (GetShellWindow, hash 0x5baf20486d6dc273, ...) the anti-tamper's window-scanning thread resolves
+    // are published at that same moment, not before (the user32 module may not even exist yet).
+    const char* const kLazyUser32[] = {"GetShellWindow", "GetWindowThreadProcessId", "IsWindowVisible", "GetParent", "GetAncestor",
+                                       "GetWindow", "CallWindowProcA", "CallWindowProcW", "GetWindowTextA", "GetDesktopWindow",
+                                       "GetForegroundWindow", "ShowWindow"};
+    auto user32_has = [&](const char* fn) { return ex.LoaderModuleBase("user32.dll") != 0 && exports("user32.dll", fn); };
+    for (const char* fn : kLazyUser32) assert(!user32_has(fn));
     const uint64_t cb_log = kData + 0x1000; // [0] = count, then the HMONITORs in callback order
     const uint64_t rc_va = kData + 0x2000, mi = kData + 0x2100;
     {
@@ -124,6 +131,7 @@ int main() {
         assert(g.R64(cb_log) == outs.size());
         assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader tables
         for (const char* fn : kLazy) assert(exports("kernel32.dll", fn) && exports("kernelbase.dll", fn));
+        for (const char* fn : kLazyUser32) assert(user32_has(fn));
         assert(!exports("kernel32.dll", "NoSuchExport"));
         for (size_t i = 0; i < outs.size(); ++i) assert(g.R64(cb_log + 8 + 8 * i) == outs[i].monitor);
         assert(outs[0].monitor == 0x00010001ull);

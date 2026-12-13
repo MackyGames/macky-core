@@ -528,6 +528,92 @@ void TestMessageBoxAndSecurity() {
     std::puts("[test_x64_user32_windows] MessageBox, window station, LookupAccountNameW / ConvertSidToStringSidW OK");
 }
 
+// ---- window queries: the family the anti-tamper's window-scanning thread resolves by name hash ---------
+
+// GetShellWindow / GetWindowThreadProcessId / IsWindowVisible / GetParent / GetAncestor / GetWindow / IsWindowEnabled / IsZoomed /
+// GetWindowText(Length)A/W / CallWindowProcA/W. The first one (hash 0x5baf20486d6dc273) was the NULL call that stopped AoMRT_s.exe.
+void TestWindowQueries() {
+    Guest g;
+    g.RegisterClass(u"WQ");
+    g.AsThread(kTidA);
+    // The shell window is a window of another process (explorer); the desktop too.
+    const uint64_t shell = g.U("GetShellWindow", {});
+    assert(shell == macky::X64Windowing::kShellHwnd && shell != macky::X64Windowing::kDesktopHwnd);
+    const uint64_t pid = g.Alloc(8);
+    g.ex.WriteU32(pid, 0xDEAD);
+    const uint32_t shell_tid = static_cast<uint32_t>(g.U("GetWindowThreadProcessId", {shell, pid}));
+    assert(shell_tid == macky::X64Windowing::kShellThreadId && g.R32(pid) == macky::X64Windowing::kShellProcessId);
+    assert(g.R32(pid) != X64HybridExecutor::kGuestProcessId);
+    assert(static_cast<uint32_t>(g.U("GetWindowThreadProcessId", {macky::X64Windowing::kDesktopHwnd, 0})) == shell_tid); // NULL pid is allowed
+    assert(g.U("IsWindowVisible", {shell}) == 1 && g.U("GetParent", {shell}) == 0);
+
+    // A top-level visible window, a visible child, a hidden child and a popup owned by the top-level.
+    const uint64_t top = g.Create(u"WQ", u"Top level", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 400, 300);
+    assert(top);
+    auto child = [&](uint32_t style, uint64_t parent) {
+        return g.U("CreateWindowExW", {0, g.W(u"WQ"), g.W(u"kid"), style, 0, 0, 10, 10, parent, 1, 0, 0});
+    };
+    const uint64_t kid = child(w32::WS_CHILD | WS_VISIBLE, top), hidden = child(w32::WS_CHILD, top);
+    const uint64_t popup = g.U("CreateWindowExW", {0, g.W(u"WQ"), g.W(u"pop"), WS_POPUP, 0, 0, 50, 50, top, 0, 0, 0});
+    assert(kid && hidden && popup);
+
+    // GetWindowThreadProcessId: the creating thread, the guest process; an invalid handle returns 0 and keeps *pid.
+    g.ex.WriteU32(pid, 0xDEAD);
+    assert(static_cast<uint32_t>(g.U("GetWindowThreadProcessId", {top, pid})) == kTidA && g.R32(pid) == X64HybridExecutor::kGuestProcessId);
+    g.ex.WriteU32(pid, 0xDEAD);
+    assert(g.U("GetWindowThreadProcessId", {0x99990, pid}) == 0 && g.R32(pid) == 0xDEAD && g.LastError() == 1400);
+
+    // IsWindowVisible: WS_VISIBLE on the window and all its ancestors.
+    assert(g.U("IsWindowVisible", {top}) == 1 && g.U("IsWindowVisible", {kid}) == 1);
+    assert(g.U("IsWindowVisible", {hidden}) == 0 && g.U("IsWindowVisible", {popup}) == 0 && g.U("IsWindowVisible", {0x99990}) == 0);
+    g.U("ShowWindow", {top, 0}); // SW_HIDE
+    assert(g.U("IsWindowVisible", {top}) == 0 && g.U("IsWindowVisible", {kid}) == 0); // a visible child of a hidden parent is not visible
+    g.U("ShowWindow", {top, 5}); // SW_SHOW
+    assert(g.U("IsWindowVisible", {top}) == 1 && g.U("IsWindowVisible", {kid}) == 1);
+
+    // GetParent: parent of a child, owner of a popup, NULL for a plain top-level window; invalid handle -> ERROR_INVALID_WINDOW_HANDLE.
+    assert(g.U("GetParent", {kid}) == top && g.U("GetParent", {popup}) == top && g.U("GetParent", {top}) == 0);
+    assert(g.U("GetParent", {0x99990}) == 0 && g.LastError() == 1400);
+    // GetAncestor: GA_PARENT 1 (the desktop above a top-level window), GA_ROOT 2, GA_ROOTOWNER 3.
+    assert(g.U("GetAncestor", {kid, 1}) == top && g.U("GetAncestor", {top, 1}) == macky::X64Windowing::kDesktopHwnd);
+    assert(g.U("GetAncestor", {kid, 2}) == top && g.U("GetAncestor", {popup, 2}) == popup && g.U("GetAncestor", {popup, 3}) == top);
+    assert(g.U("GetAncestor", {kid, 0}) == 0 && g.U("GetAncestor", {kid, 4}) == 0 && g.U("GetAncestor", {0x99990, 2}) == 0);
+    // GetWindow: owner, first child, siblings in creation order.
+    assert(g.U("GetWindow", {popup, 4}) == top && g.U("GetWindow", {top, 5}) == kid);
+    assert(g.U("GetWindow", {kid, 2}) == hidden && g.U("GetWindow", {hidden, 2}) == 0 && g.U("GetWindow", {hidden, 3}) == kid);
+    assert(g.U("GetWindow", {hidden, 0}) == kid && g.U("GetWindow", {kid, 1}) == hidden && g.U("GetWindow", {kid, 3}) == 0);
+    assert(g.U("GetWindow", {top, 6}) == 0 && g.U("GetWindow", {0x99990, 0}) == 0);
+
+    // IsWindowEnabled / IsZoomed.
+    assert(g.U("IsWindowEnabled", {top}) == 1 && g.U("IsZoomed", {top}) == 0);
+    g.U("EnableWindow", {top, 0});
+    assert(g.U("IsWindowEnabled", {top}) == 0 && g.U("IsWindowEnabled", {0x99990}) == 0);
+    const uint32_t style = static_cast<uint32_t>(g.U("GetWindowLongW", {top, 0xFFFFFFF0ull})); // GWL_STYLE
+    g.U("SetWindowLongW", {top, 0xFFFFFFF0ull, style | 0x01000000u}); // WS_MAXIMIZE
+    assert(g.U("IsZoomed", {top}) == 1 && g.U("IsZoomed", {0x99990}) == 0);
+
+    // GetWindowTextLengthW/A and GetWindowTextA.
+    assert(g.U("GetWindowTextLengthW", {top}) == 9 && g.U("GetWindowTextLengthA", {top}) == 9);
+    const uint64_t buf = g.Alloc(32);
+    assert(g.U("GetWindowTextA", {top, buf, 32}) == 9);
+    char text[32] = {};
+    g.ex.ReadMem(buf, text, 10);
+    assert(std::string(text) == "Top level");
+    assert(g.U("GetWindowTextA", {top, buf, 4}) == 3); // truncated, NUL-terminated
+    g.ex.ReadMem(buf, text, 4);
+    assert(std::string(text) == "Top" && g.U("GetWindowTextA", {top, buf, 0}) == 0);
+    assert(g.U("GetWindowTextLengthW", {0x99990}) == 0 && g.LastError() == 1400);
+
+    // CallWindowProcW/A run the given procedure: the test WndProc doubles wParam for message 0x400; NULL does nothing.
+    assert(g.U("CallWindowProcW", {kWndProc, top, 0x400, 21, 0}) == 42);
+    assert(g.U("CallWindowProcA", {kWndProc, top, 0x400, 5, 0}) == 10);
+    const uint32_t before = g.Count(0x401);
+    g.U("CallWindowProcW", {kWndProc, top, 0x401, 0, 0});
+    assert(g.Count(0x401) == before + 1);
+    assert(g.U("CallWindowProcW", {0, top, 0x400, 21, 0}) == 0);
+    std::puts("[test_x64_user32_windows] GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, GetParent, GetAncestor, GetWindow, CallWindowProc OK");
+}
+
 } // namespace
 
 int main() {
@@ -538,6 +624,7 @@ int main() {
     TestClipboard();
     TestClipboardViewerChain();
     TestMessageBoxAndSecurity();
+    TestWindowQueries();
     std::puts("[test_x64_user32_windows] OK");
     return 0;
 }

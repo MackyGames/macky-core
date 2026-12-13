@@ -2915,6 +2915,7 @@ void X64HybridExecutor::AddLoaderExport(const std::string& dll, const std::strin
     if (!LoaderModuleBase(d)) AddLoaderModule(d);
     for (LoaderModule& m : loader_modules_) {
         if (m.name == d) {
+            if (std::find(m.exports.begin(), m.exports.end(), function) != m.exports.end()) return; // already exported
             m.exports.push_back(function);
             loader_dirty_ = true;
             return;

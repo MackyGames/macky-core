@@ -4270,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 471);
-        assert(exc.nt_continue == 471 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 532);
+        assert(exc.nt_continue == 532 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4370,13 +4370,28 @@ void TestAomRetoldPrologue() {
         // EnumDisplayMonitors callback (main thread, rip 0x4002106f0) asks class 4 three times, one 16-byte entry each, for the
         // consecutive pages 0x400540000, 0x400541000 and 0x400542000 (the guest heap): they are committed PAGE_READWRITE private
         // memory, so it gets Valid | ShareCount 1 | PAGE_READWRITE. The run goes on ~15 M steps.
-        // Stop: unhandled access violation (0xC0000005, second chance) at rip 0 on thread 0x1020 (start 0x14385c928, the
-        // anti-tamper thread that used to wait on its event): a jump to a null pointer (an unresolved hash-resolved export, as
-        // the SetConsoleCtrlHandler one was), reaching Wow64PrepareForException (0x1438aff75) from 0x14378dfa7.
-        // 578,052,691 steps (566,309,987 on the main thread, runnable at 0x1438bd2a0), 471 #UD (all C000001D, all NtContinue),
-        // 94,706 imports dispatched, 11,954 heap blocks, 8 threads. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnhandledException && r.error.find("0xc0000005 at 0x0") != std::string::npos &&
-               r.rip == 0 && r.thread_id == 0x1020);
+        // user32 window queries (GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, GetParent, GetAncestor, GetWindow,
+        // CallWindowProcA/W, GetWindowTextA, GetWindowTextLength*, IsWindowEnabled, IsZoomed in x64_shims_user32_windows.cpp).
+        // The unhandled access violation (0xC0000005 at rip 0) on thread 0x1020 (start 0x14385c928, the anti-tamper's window
+        // scanner) was a `jmp r8` to 0 in the hash-resolved wrapper 0x1438c61c8 (cached at 0x1453fe960, tail-jump at 0x1438c6346):
+        // it walks the loader's export tables for the name hash 0x5baf20486d6dc273 = GetShellWindow (user32; the exe does not
+        // import it), caches the miss as 0 and jumps to it. Same walk as before (FNV-1a 64 of the lower-cased name, basis
+        // 0x811c9dc5, prime 0x1000193). The sibling wrappers of that group resolve GetWindowThreadProcessId (0x1438c71e6),
+        // IsWindowVisible, GetParent, GetWindowTextW, GetWindowRect, ShowWindow and GetDesktopWindow, and the input group at
+        // 0x143866f3f..0x1438678b7 resolves GetKeyState, GetAsyncKeyState, GetCursorPos, SetCursorPos, SetCapture, ClientToScreen,
+        // ScreenToClient, GetClientRect, GetForegroundWindow and CallWindowProcA: all are exported with it. user32's family is
+        // published at the first EnumDisplayMonitors (x64_shims_monitor_handle.cpp), not at registration, so the AomClockFlag budget
+        // (13278379) is unchanged. The window-scanner calls GetShellWindow (0x1438c6346), then GetWindowThreadProcessId on it
+        // (0x1438c734c, returning the shell process: pid 0x0A38, tid 0x0A3C, not the guest) and NtOpenProcess on that pid
+        // (STATUS_INVALID_PARAMETER: only the guest and PID 4 exist as processes), then waits on event 0x138.
+        // Stop: unsupported import ucrt!mbstowcs_s (api-ms-win-crt-convert-l1-1-0.dll), called from 0x143762809 (returning to
+        // 0x14376280f) on the main thread, inside the guest call EnumDisplayMonitors makes to the monitor callback, itself inside
+        // the _initterm call: 659,257,230 steps (646,960,297 on the main thread, runnable at the import trampoline), 532 #UD
+        // (all C000001D, all NtContinue), 95,768 imports dispatched, 11,973 heap blocks, 8 threads (0x1020 now blocked on its
+        // event 0x138 instead of halted). WinMain is not reached (_initterm: 2029/7112, initializer 0x14011aecc).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "mbstowcs_s" &&
+               r.import_caller_rip == 0x143762809ull && r.import_return_address == 0x14376280full);
+        assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
@@ -4384,7 +4399,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 577500000ull && r.steps < 578600000ull); // every thread
+        assert(r.steps > 658500000ull && r.steps < 660000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4399,9 +4414,9 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 565500000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
-        assert(threads[7]->state == macky::X64Thread::State::Halted && threads[7]->id == 0x1020); // the thread that faulted
+        assert(threads[0]->steps > 646000000ull && threads[0]->steps <= r.steps);
+        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));

@@ -810,6 +810,141 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, 0);
         return true;
     });
+    // ---- window queries (AoMRT_s.exe's anti-tamper thread 0x1020 resolves GetShellWindow, GetWindowThreadProcessId,
+    // IsWindowVisible, GetParent... by name hash from the user32 export table) ----
+    // HWND GetShellWindow(): the desktop shell's window (Progman); a fixed handle of the shell process.
+    reg("GetShellWindow", [](Ctx& c) { Ret(c.cpu, X64Windowing::kShellHwnd); return true; });
+    // DWORD GetWindowThreadProcessId(HWND, LPDWORD pid): the creating thread (and process) of the window. The desktop and the
+    // shell window belong to the shell process (explorer), not to the guest. An invalid handle returns 0 and leaves *pid alone.
+    reg("GetWindowThreadProcessId", [A](Ctx& c) {
+        const uint64_t hwnd = A(c, 0);
+        uint32_t tid = 0, pid = 0;
+        if (hwnd == X64Windowing::kShellHwnd || hwnd == X64Windowing::kDesktopHwnd) {
+            tid = X64Windowing::kShellThreadId;
+            pid = X64Windowing::kShellProcessId;
+        } else {
+            Window w;
+            if (!c.wm().Snapshot(hwnd, &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+            tid = w.owner_tid ? w.owner_tid : X64HybridExecutor::kGuestThreadId;
+            pid = X64HybridExecutor::kGuestProcessId;
+        }
+        if (A(c, 1)) c.e.WriteU32(A(c, 1), pid);
+        Ret(c.cpu, tid);
+        return true;
+    });
+    // BOOL IsWindowVisible(HWND): WS_VISIBLE on the window and on every ancestor (the desktop and the shell window are visible).
+    reg("IsWindowVisible", [A](Ctx& c) {
+        uint64_t h = A(c, 0);
+        if (h == X64Windowing::kShellHwnd || h == X64Windowing::kDesktopHwnd) { Ret(c.cpu, 1); return true; }
+        bool vis = false;
+        for (int i = 0; i < 64 && h; ++i) {
+            Window w;
+            if (!c.wm().Snapshot(h, &w)) { vis = false; break; }
+            vis = w.visible;
+            if (!vis || !(w.style & WS_CHILD)) break;
+            h = w.parent;
+        }
+        Ret(c.cpu, vis ? 1 : 0);
+        return true;
+    });
+    // BOOL IsWindowEnabled(HWND) / IsZoomed(HWND)
+    reg("IsWindowEnabled", [A](Ctx& c) {
+        Window w;
+        Ret(c.cpu, c.wm().Snapshot(A(c, 0), &w) && w.enabled ? 1 : 0);
+        return true;
+    });
+    reg("IsZoomed", [A](Ctx& c) { // ShowWindow does not track maximize here, so WS_MAXIMIZE (SetWindowLong) counts too
+        Window w;
+        Ret(c.cpu, c.wm().Snapshot(A(c, 0), &w) && (w.state == SIZE_MAXIMIZED || (w.style & WS_MAXIMIZE)) ? 1 : 0);
+        return true;
+    });
+    // HWND GetParent(HWND): the parent of a child window, the owner of a popup; NULL for any other top-level window.
+    reg("GetParent", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) {
+            if (A(c, 0) == X64Windowing::kShellHwnd || A(c, 0) == X64Windowing::kDesktopHwnd) { Ret(c.cpu, 0); return true; }
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        Ret(c.cpu, (w.style & WS_CHILD) ? w.parent : (w.style & WS_POPUP) ? w.owner : 0);
+        return true;
+    });
+    // HWND GetAncestor(HWND, UINT): GA_PARENT (1, the desktop for a top-level window), GA_ROOT (2), GA_ROOTOWNER (3).
+    reg("GetAncestor", [A](Ctx& c) {
+        Window w;
+        const uint32_t flag = static_cast<uint32_t>(A(c, 1));
+        if (!c.wm().Snapshot(A(c, 0), &w) || flag < 1 || flag > 3) { Ret(c.cpu, 0); return true; }
+        uint64_t h = A(c, 0);
+        if (flag == 1) { Ret(c.cpu, (w.style & WS_CHILD) ? w.parent : X64Windowing::kDesktopHwnd); return true; }
+        for (int i = 0; i < 64; ++i) { // GA_ROOT follows child parents; GA_ROOTOWNER follows owners too
+            Window cur;
+            if (!c.wm().Snapshot(h, &cur)) break;
+            const uint64_t up = (cur.style & WS_CHILD) ? cur.parent : flag == 3 ? cur.owner : 0;
+            if (!up || !c.wm().Exists(up)) break;
+            h = up;
+        }
+        Ret(c.cpu, h);
+        return true;
+    });
+    // HWND GetWindow(HWND, UINT): GW_HWNDFIRST 0, GW_HWNDLAST 1, GW_HWNDNEXT 2, GW_HWNDPREV 3, GW_OWNER 4, GW_CHILD 5.
+    // Siblings in creation order (the window model keeps no separate z-order for them).
+    reg("GetWindow", [A](Ctx& c) {
+        Window w;
+        const uint32_t cmd = static_cast<uint32_t>(A(c, 1));
+        if (!c.wm().Snapshot(A(c, 0), &w) || cmd > 5) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        if (cmd == 4) { Ret(c.cpu, w.owner); return true; }
+        if (cmd == 5) {
+            const auto kids = c.wm().Children(A(c, 0));
+            Ret(c.cpu, kids.empty() ? 0 : kids.front());
+            return true;
+        }
+        const std::vector<uint64_t> sib = (w.style & WS_CHILD) ? c.wm().Children(w.parent) : c.wm().TopLevelWindows();
+        const auto it = std::find(sib.begin(), sib.end(), A(c, 0));
+        uint64_t r = 0;
+        if (it != sib.end()) {
+            if (cmd == 0) r = sib.front();
+            else if (cmd == 1) r = sib.back();
+            else if (cmd == 2) r = std::next(it) == sib.end() ? 0 : *std::next(it);
+            else r = it == sib.begin() ? 0 : *std::prev(it);
+        }
+        Ret(c.cpu, r);
+        return true;
+    });
+    // int GetWindowTextLengthW/A(HWND) and int GetWindowTextA(HWND, LPSTR, int): through the title of the window model
+    // (A: the title as UTF-8 bytes, always NUL-terminated within nMaxCount).
+    reg("GetWindowTextLengthW", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, w.title.size());
+        return true;
+    });
+    reg("GetWindowTextLengthA", [A](Ctx& c) {
+        Window w;
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, Utf16ToUtf8(w.title).size());
+        return true;
+    });
+    reg("GetWindowTextA", [A](Ctx& c) {
+        Window w;
+        const auto max = static_cast<int32_t>(A(c, 2));
+        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        if (max <= 0 || !A(c, 1)) { Ret(c.cpu, 0); return true; }
+        std::string t = Utf16ToUtf8(w.title);
+        if (t.size() > static_cast<size_t>(max - 1)) t.resize(static_cast<size_t>(max - 1));
+        c.e.WriteMem(A(c, 1), t.c_str(), t.size() + 1);
+        Ret(c.cpu, t.size());
+        return true;
+    });
+    // LRESULT CallWindowProcW/A(WNDPROC prev, HWND, UINT, WPARAM, LPARAM): runs the previous window procedure (a guest
+    // function) on the message; a NULL procedure does nothing and returns 0.
+    auto call_window_proc = [A](Ctx& c) {
+        if (!A(c, 0)) { Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, CallProc(c, A(c, 0), A(c, 1), static_cast<uint32_t>(A(c, 2)), A(c, 3), A(c, 4)));
+        return true;
+    };
+    reg("CallWindowProcW", call_window_proc);
+    reg("CallWindowProcA", call_window_proc);
     // BOOL EnableWindow(hWnd, bEnable): nonzero when the window was disabled before.
     reg("EnableWindow", [A](Ctx& c) {
         bool was_disabled = false, changed = false;

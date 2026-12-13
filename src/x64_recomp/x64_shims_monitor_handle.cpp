@@ -234,6 +234,17 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
                 e.AddLoaderExport("kernel32.dll", fn);
                 e.AddLoaderExport("kernelbase.dll", fn);
             }
+            // user32: the anti-tamper's window-scanning thread (0x1020) resolves GetShellWindow (hash 0x5baf20486d6dc273,
+            // wrapper 0x1438c61c8, cached at 0x1453fe960) and its siblings the same way: a miss is cached as 0 and tail-jumped to.
+            // None of these is imported by the exe, so they are exported here, after the clock check, not at registration.
+            for (const char* fn : {"GetShellWindow", "GetWindowThreadProcessId", "IsWindowVisible", "GetParent", "GetAncestor",
+                                   "GetWindow", "IsWindowEnabled", "IsZoomed", "GetWindowTextA", "GetWindowTextW",
+                                   "GetWindowTextLengthA", "GetWindowTextLengthW", "CallWindowProcA", "CallWindowProcW",
+                                   "GetDesktopWindow", "GetWindowRect", "GetClientRect", "ClientToScreen", "ScreenToClient",
+                                   "GetCursorPos", "SetCursorPos", "SetCapture", "GetForegroundWindow", "GetKeyState",
+                                   "GetAsyncKeyState", "ShowWindow"}) {
+                e.AddLoaderExport("user32.dll", fn);
+            }
         }
         const uint64_t hdc = e.Arg(0), clip_va = e.Arg(1), fn = e.Arg(2), data = e.Arg(3);
         int32_t clip[4];
