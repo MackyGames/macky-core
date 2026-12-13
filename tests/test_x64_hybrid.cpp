@@ -1088,6 +1088,24 @@ void TestNtFileIo() {
             {"\\Device", L::NotModelled},
             {"\\??\\C:", L::VolumeDevice},
             {"\\Device\\HarddiskVolume3", L::VolumeDevice},
+            // NTFS alternate data streams: "::$DATA" is the file itself; a named stream never exists on the host.
+            {"\\??\\C:\\Game\\data\\f.bin::$DATA", L::Found},
+            {"\\??\\C:\\Game\\data\\f.bin::$data", L::Found},
+            {"\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin::$DATA", L::Found},
+            {"\\??\\C:\\Game\\data\\f.bin:1", L::NameNotFound},
+            {"\\??\\C:\\Game\\data\\f.bin:Zone.Identifier", L::NameNotFound},
+            {"\\??\\C:\\Game\\data\\f.bin:Zone.Identifier:$DATA", L::NameNotFound},
+            {"\\??\\GLOBALROOT\\Device\\HarddiskVolume3\\Game\\data\\f.bin:1", L::NameNotFound},
+            {"\\??\\C:\\Game\\data:1", L::NameNotFound},               // a stream of a directory
+            {"\\??\\C:\\Game\\data\\missing.bin:1", L::NameNotFound},   // base missing, folder there
+            {"\\??\\C:\\Game\\nodir\\f.bin:1", L::PathNotFound},
+            {"\\??\\C:\\Game\\nodir\\f.bin::$DATA", L::PathNotFound},
+            {"\\??\\C:\\Game\\data\\f.bin:a:$DATA:b", L::NameInvalid},    // too many colons
+            {"\\??\\C:\\Game\\data\\:1", L::NameInvalid},               // no file name
+            {"\\??\\C:\\Game\\data\\f.bin:1:$BOGUS", L::NotModelled},    // another attribute type
+            {"\\??\\C:\\Game\\data\\f.bin:", L::NotModelled},
+            {"\\??\\C:\\Game\\da:ta\\f.bin", L::NotModelled},            // colon in a non-final component
+            {"\\??\\C:\\Game\\data::$DATA", L::NotModelled},              // default stream of a directory
         };
         for (const Row& r : rows) {
             const L f = map.FromNt(r.nt);
@@ -4286,7 +4304,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 14 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 16 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4298,8 +4316,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 570);
-        assert(exc.nt_continue == 570 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 574);
+        assert(exc.nt_continue == 574 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4432,8 +4450,16 @@ void TestAomRetoldPrologue() {
         // ":1" of the game's own exe, a different family from the device probes), on the main thread: 722,707,548 steps
         // (710,197,474 on the main thread, runnable), 570 #UD (all C000001D, all NtContinue), 98,706 imports dispatched, 12,021 heap
         // blocks, 8 threads, NtCreateFile opens = 14. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.error.find("alternate data stream") != std::string::npos &&
-               r.error.find("AoMRT_s.exe:1") != std::string::npos);
+        // NTFS alternate data streams are modelled (GuestPathMap::FromNt, TestNtFileIo): "file::$DATA" is the file itself, a
+        // named stream ("file:1", ":Zone.Identifier") never exists on the host: NtCreateFile FILE_OPEN -> STATUS_OBJECT_NAME_NOT_FOUND
+        // when the base file exists, STATUS_OBJECT_PATH_NOT_FOUND when its folder does not. AoM probes three streams of its own exe,
+        // \??\GLOBALROOT\Device\HarddiskVolume3\...\AoMRT_s.exe:1, :2 and :4 (NtCreateFile opens 14 -> 16 with
+        // :2 and :4), all NAME_NOT_FOUND, and goes on ~7.4M steps. New stop: UnhandledException 0xC0000005
+        // at rip 0 (a call through a null pointer) on the main thread, inside the EnumDisplayMonitors callback inside _initterm:
+        // 730,162,162 steps (717,651,696 on the main thread), 574 #UD (all C000001D, all NtContinue), 99,009 imports dispatched,
+        // 12,026 heap blocks, 8 threads, NtCreateFile opens = 16. The last import is _stricmp (0x1438cac4c). WinMain is not
+        // reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnhandledException && r.error.find("unhandled exception 0xc0000005 at 0x0 ") != std::string::npos);
         assert(called("mbstowcs_s"));
         assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
@@ -4443,7 +4469,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 722000000ull && r.steps < 723500000ull); // every thread
+        assert(r.steps > 729500000ull && r.steps < 731000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4458,7 +4484,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 709500000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 717000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);

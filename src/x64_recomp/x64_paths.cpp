@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstring>
+#include <strings.h>
 
 namespace macky {
 
@@ -335,6 +336,10 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
         dos.pop_back();
     }
     const std::string tail = dos.substr(3);
+    // NTFS alternate data streams: "file::$DATA" (the unnamed default stream, the file itself) and
+    // "file:<name>[:$DATA]" (a named stream). Only the last component may carry one; the host view has
+    // no streams, so a named stream never exists.
+    std::string stream_name;
     size_t i = 0;
     while (!tail.empty() && i <= tail.size()) {
         size_t j = tail.find('\\', i);
@@ -344,13 +349,37 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
         for (char c : part) {
             const unsigned char u = static_cast<unsigned char>(c);
             if (u < 0x20 || std::strchr("/<>\"|?*", c) != nullptr) { r.status = GuestFileLookup::NameInvalid; return r; }
-            if (c == ':') return not_modelled("alternate data stream in " + nt_name);
+        }
+        const size_t colon = part.find(':');
+        if (colon != std::string::npos) {
+            if (j != tail.size()) return not_modelled("colon in a non-final component of " + nt_name);
+            if (colon == 0) { r.status = GuestFileLookup::NameInvalid; return r; } // ":stream" with no file name
+            const std::string spec = part.substr(colon + 1);
+            const size_t colon2 = spec.find(':');
+            if (colon2 != std::string::npos) {
+                const std::string type = spec.substr(colon2 + 1);
+                if (type.find(':') != std::string::npos) { r.status = GuestFileLookup::NameInvalid; return r; }
+                if (type.size() != 5 || ::strncasecmp(type.c_str(), "$DATA", 5) != 0)
+                    return not_modelled("alternate data stream type in " + nt_name);
+                stream_name = spec.substr(0, colon2);
+            } else {
+                if (spec.empty()) return not_modelled("empty alternate data stream name in " + nt_name);
+                stream_name = spec;
+            }
+            r.ads = true;
+            r.ads_stream = stream_name;
+            dos.resize(dos.size() - (part.size() - colon)); // the base file name only
         }
         i = j + 1;
     }
     r.dos = dos;
     r.host = HostForDrivePath(dos);
     if (!r.host.empty() && ::stat(r.host.c_str(), &r.st) == 0) {
+        if (!stream_name.empty()) { // the base file exists, the named stream does not (the host has none)
+            r.status = GuestFileLookup::NameNotFound;
+            return r;
+        }
+        if (r.ads && S_ISDIR(r.st.st_mode)) return not_modelled("default data stream of a directory in " + nt_name);
         r.status = GuestFileLookup::Found;
         return r;
     }

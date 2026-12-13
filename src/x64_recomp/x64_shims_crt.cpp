@@ -1222,8 +1222,8 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         if (disposition > 5) return kStatusInvalidParameter;
         const GuestFileLookup f = st->paths.FromNt(nt);
         if (st->cfg.trace_files)
-            std::fprintf(stderr, "[x64 files] NtCreateFile \"%s\" -> \"%s\" status %d\n", nt.c_str(), f.host.c_str(),
-                         static_cast<int>(f.status));
+            std::fprintf(stderr, "[x64 files] NtCreateFile \"%s\" -> \"%s\" status %d (access %#x, disposition %u, options %#x)\n", nt.c_str(),
+                         f.host.c_str(), static_cast<int>(f.status), access, disposition, options);
         if (f.status == GuestFileLookup::NotModelled) { e.StopSyscall(f.why + " not modelled (" + nt + ")"); return 0; }
         if (f.status == GuestFileLookup::VolumeDevice) {
             if (disposition == 2) return kStatusObjectNameCollision;
@@ -1242,7 +1242,8 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         if (f.status != GuestFileLookup::Found) {
             if (f.status == GuestFileLookup::NameNotFound && !f.absent_device && disposition != 1 && disposition != 4) {
                 // FILE_SUPERSEDE / FILE_CREATE / FILE_OPEN_IF / FILE_OVERWRITE_IF would create it.
-                e.StopSyscall("creating " + nt + " not modelled (the host view is read-only)");
+                e.StopSyscall((f.ads ? "creating the alternate data stream " : "creating ") + nt + " not modelled (the host view is read-only; disposition " +
+                              std::to_string(disposition) + ", access " + Hex(access) + ", options " + Hex(options) + ")");
                 return 0;
             }
             return LookupStatus(f);

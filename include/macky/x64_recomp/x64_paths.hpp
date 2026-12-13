@@ -56,6 +56,10 @@ struct GuestFileLookup {
     // The name is a device that does not exist (VM / hypervisor / sandbox driver): the object manager
     // fails before any file system sees the open, so even a create disposition ends NAME_NOT_FOUND.
     bool absent_device = false;
+    // The name carried an NTFS alternate data stream ("::$DATA" or ":name"); ads_stream is "" for the default stream.
+    // host/dos name the base file.
+    bool ads = false;
+    std::string ads_stream;
     std::string why;
     struct stat st {};
 
