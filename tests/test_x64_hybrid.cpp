@@ -4249,10 +4249,11 @@ void TestAomRetoldPrologue() {
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
     if (stats.initterm_done == 2028) {
         assert(stats.current_initializer == 0x140113ea4ull);
-        // athens.dat opened twice through \\.\GLOBALROOT, then mapped (see the comment above).
+        // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then two more NtCreateFile calls
+        // after _wcsupr_s before the volume device \??\C: probe.
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 2 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 4 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4264,8 +4265,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.delivered == 96 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 96);
-        assert(exc.nt_continue == 96 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
+        assert(exc.delivered == 98 && exc.by_code.size() == 1 && exc.by_code.at(macky::kX64StatusIllegalInstruction) == 98);
+        assert(exc.nt_continue == 98 && exc.veh_handled == 0 && exc.seh_handled == 0 && exc.unhandled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4273,8 +4274,9 @@ void TestAomRetoldPrologue() {
             {0x1437ab5d9ull, 1}, {0x14378c23aull, 1}, {0x143783278ull, 1}, {0x143786175ull, 1}, {0x143720fbcull, 1}, {0x143720ff0ull, 1},
             {0x143720ff7ull, 1}, {0x143721008ull, 1}, {0x143721118ull, 1}, {0x14371d308ull, 1}, {0x14371d39cull, 1}, {0x14371d8a0ull, 1},
             {0x1437d72f8ull, 1}, {0x1437d74f9ull, 1}, {0x1437d87e8ull, 1}, {0x1437d8824ull, 1}, {0x1437d8a90ull, 1}, {0x1437d8821ull, 1},
-            {0x1437d74fcull, 1}, {0x1437d75a2ull, 1}, {0x1437d76b8ull, 1}, {0x1437d7790ull, 1}, {0x1437d8070ull, 1}};
-        assert(trace.size() == 76);
+            {0x1437d74fcull, 1}, {0x1437d75a2ull, 1}, {0x1437d76b8ull, 1}, {0x1437d7790ull, 1}, {0x1437d8070ull, 1},
+            {0x1437d8224ull, 1}, {0x1437d8330ull, 1}};
+        assert(trace.size() == 78);
         for (const auto& t : trace)
             assert(t.handler == "Wow64PrepareForException 0x1438aff29" && t.outcome.rfind("NtContinue -> ", 0) == 0);
         for (const auto& [rip, count] : traps) { // the main thread's traps, interleaved with the threads' own
@@ -4309,15 +4311,19 @@ void TestAomRetoldPrologue() {
         // range; measured on the 12-core (8 P + 4 E) development Mac with 1 active Wi-Fi card: 368,591,624 in all,
         // 368,338,661 on the main thread alone (368,338,640 + 21 of the TLS callbacks), 96 #UD (40 on the main thread),
         // 90,378 imports dispatched; ~23 s of wall time for the interpreter run (Release, Apple M4 Pro).
-        assert(r.reason == X64StopReason::UnsupportedImport);
-        assert(r.import_function == "_wcsupr_s" && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_caller_rip == 0x1437917ccull);
-        assert(r.import_return_address == 0x1437917d2ull && stats.current_initializer == 0x140113ea4ull);
+        // Past _wcsupr_s (0x1437917cc), the anti-tamper runs two more encrypted functions (0x1437d8224, 0x1437d8330),
+        // calls GetLastError, and attempts to open the volume device \??\C: via NtCreateFile (syscall 0x4).
+        // Measured on the 12-core (8 P + 4 E) development Mac: 369,823,010 steps in all (369,570,047 on main), 98 #UD.
+        assert(r.reason == X64StopReason::Syscall);
+        assert(r.error.find("opening the volume device C:") != std::string::npos);
+        assert(stats.current_initializer == 0x140113ea4ull);
         assert(stats.initterm_done == 2028 && stats.initterm_total == 7112);
-        assert(r.steps > 368550000ull && r.steps < 368650000ull); // every thread
+        assert(r.steps > 369750000ull && r.steps < 369900000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
         assert(called("GetAdaptersInfo") && called("inet_addr") && called("SendARP"));
+        assert(called("_wcsupr_s") && called("GetLastError"));
         // Threads: the main thread's own path is 368 338 640 steps + 21 of the TLS callbacks; the four
         // secondary threads add theirs (368 591 624 in all, 96 #UD: 40 on the main thread). The two workers
         // (0x1425ea460) wait for work on their events; the anti-tamper threads poll and reset events, then wait:
@@ -5052,6 +5058,93 @@ void TestCrtUtilities() {
     std::cout << "[x64_hybrid] bsearch / qsort, libm, 64-bit time, rand, system directories, LdrLoadDll OK" << std::endl;
 }
 
+void TestStringCaseFamily() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("api-ms-win-crt-string-l1-1-0.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto write_c = [&](uint64_t va, const std::string& s, bool nul = true) {
+        ex.WriteMem(va, s.data(), s.size() + (nul ? 1 : 0));
+    };
+    auto write_w = [&](uint64_t va, const std::u16string& s, bool nul = true) {
+        ex.WriteMem(va, s.data(), (s.size() + (nul ? 1 : 0)) * 2);
+    };
+    auto read_w = [&](uint64_t va) {
+        std::u16string out;
+        for (uint16_t ch = 0; ex.ReadMem(va, &ch, 2) && ch; va += 2) out.push_back(static_cast<char16_t>(ch));
+        return out;
+    };
+
+    const uint64_t buf = kData + 0x200;
+
+    // Wide happy paths
+    write_w(buf, u"\\\\.\\GLOBALROOT\\Device\\HarddiskVolume3\\AoM");
+    assert(call("_wcsupr_s", {buf, 64}) == 0);
+    assert(read_w(buf) == u"\\\\.\\GLOBALROOT\\DEVICE\\HARDDISKVOLUME3\\AOM");
+
+    assert(call("_wcslwr_s", {buf, 64}) == 0);
+    assert(read_w(buf) == u"\\\\.\\globalroot\\device\\harddiskvolume3\\aom");
+
+    assert(call("_wcsupr", {buf}) == buf);
+    assert(read_w(buf) == u"\\\\.\\GLOBALROOT\\DEVICE\\HARDDISKVOLUME3\\AOM");
+
+    assert(call("_wcslwr", {buf}) == buf);
+    assert(read_w(buf) == u"\\\\.\\globalroot\\device\\harddiskvolume3\\aom");
+
+    assert(call("_wcsupr_s_l", {buf, 64, 0}) == 0);
+    assert(read_w(buf) == u"\\\\.\\GLOBALROOT\\DEVICE\\HARDDISKVOLUME3\\AOM");
+
+    // Wide error paths (EINVAL = 22)
+    assert(call("_wcsupr_s", {0, 16}) == 22);
+    assert(call("_wcsupr_s", {buf, 0}) == 22);
+    assert(call("_wcsupr", {0}) == 0);
+    assert(call("_wcslwr", {0}) == 0);
+    write_w(buf, u"abcd", false); // no NUL within 4 elements
+    assert(call("_wcsupr_s", {buf, 4}) == 22);
+    uint16_t first_w = 1;
+    assert(ex.ReadMem(buf, &first_w, 2) && first_w == 0);
+
+    // Narrow happy paths
+    write_c(buf, "AoM_Retold.exe");
+    assert(call("_strupr_s", {buf, 32}) == 0);
+    assert(ex.ReadCString(buf, 32) == "AOM_RETOLD.EXE");
+
+    assert(call("_strlwr_s", {buf, 32}) == 0);
+    assert(ex.ReadCString(buf, 32) == "aom_retold.exe");
+
+    assert(call("_strupr", {buf}) == buf);
+    assert(ex.ReadCString(buf, 32) == "AOM_RETOLD.EXE");
+
+    assert(call("_strlwr", {buf}) == buf);
+    assert(ex.ReadCString(buf, 32) == "aom_retold.exe");
+
+    assert(call("_strupr_s_l", {buf, 32, 0}) == 0);
+    assert(ex.ReadCString(buf, 32) == "AOM_RETOLD.EXE");
+
+    // Narrow error paths (EINVAL = 22)
+    assert(call("_strupr_s", {0, 16}) == 22);
+    assert(call("_strlwr_s", {buf, 0}) == 22);
+    assert(call("_strupr", {0}) == 0);
+    assert(call("_strlwr", {0}) == 0);
+    write_c(buf, "abcd", false);
+    assert(call("_strlwr_s", {buf, 4}) == 22);
+    uint8_t first_c = 1;
+    assert(ex.ReadMem(buf, &first_c, 1) && first_c == 0);
+
+    std::cout << "[x64_hybrid] UCRT string case family OK" << std::endl;
+}
+
 } // namespace loc
 
 int main(int argc, char** argv) {
@@ -5097,6 +5190,7 @@ int main(int argc, char** argv) {
     loc::TestLocale();
     loc::TestGuestLcid();
     loc::TestCrtUtilities();
+    loc::TestStringCaseFamily();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }

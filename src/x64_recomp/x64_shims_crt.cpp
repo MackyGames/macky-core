@@ -2309,14 +2309,40 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         cmp_result(cpu, icmp(a, b, n));
         return true;
     });
-    reg("_strlwr", [lower_c](X64CpuState& cpu, X64HybridExecutor& e) {
+    auto narrow_case = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
         const uint64_t p = e.Arg(0);
+        if (!p) { Ret(cpu, 0); return true; }
         std::string v = e.ReadCString(p, 1 << 20);
-        for (char& c : v) c = static_cast<char>(lower_c(static_cast<unsigned char>(c)));
+        for (char& c : v) c = static_cast<char>(fn(static_cast<unsigned char>(c)));
         e.WriteMem(p, v.data(), v.size());
         Ret(cpu, p);
         return true;
-    });
+    };
+    auto narrow_case_s = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
+        const uint64_t p = e.Arg(0), n = e.Arg(1);
+        if (!p || n == 0) { Ret(cpu, 22); return true; } // EINVAL
+        const std::string v = e.ReadCString(p, n);
+        uint8_t term = 1;
+        if (v.size() >= n || !e.ReadMem(p + v.size(), &term, 1) || term != 0) {
+            const uint8_t z = 0;
+            e.WriteMem(p, &z, 1);
+            Ret(cpu, 22); // EINVAL: not NUL-terminated within numberOfElements
+            return true;
+        }
+        std::string out = v;
+        for (char& c : out) c = static_cast<char>(fn(static_cast<unsigned char>(c)));
+        e.WriteMem(p, out.data(), out.size());
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("_strlwr", [lower_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, lower_c); });
+    reg("_strlwr_l", [lower_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, lower_c); });
+    reg("_strupr", [upper_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, upper_c); });
+    reg("_strupr_l", [upper_c, narrow_case](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case(cpu, e, upper_c); });
+    reg("_strlwr_s", [lower_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, lower_c); });
+    reg("_strlwr_s_l", [lower_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, lower_c); });
+    reg("_strupr_s", [upper_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, upper_c); });
+    reg("_strupr_s_l", [upper_c, narrow_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return narrow_case_s(cpu, e, upper_c); });
     reg("_strdup", [](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, e.Arg(0) ? AllocString(e, e.ReadCString(e.Arg(0), 1 << 20)) : 0);
         return true;
@@ -2397,6 +2423,40 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
 
     // ---- wide strings ----
     auto wlower = [](char16_t c) { return (c >= u'A' && c <= u'Z') ? static_cast<char16_t>(c + 32) : c; };
+    auto wupper = [](char16_t c) { return (c >= u'a' && c <= u'z') ? static_cast<char16_t>(c - 32) : c; };
+    auto wide_case = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
+        const uint64_t p = e.Arg(0);
+        if (!p) { Ret(cpu, 0); return true; }
+        std::u16string w = ReadW(e, p, 1 << 20);
+        for (char16_t& c : w) c = fn(c);
+        if (!w.empty()) e.WriteMem(p, w.data(), w.size() * 2);
+        Ret(cpu, p);
+        return true;
+    };
+    auto wide_case_s = [](X64CpuState& cpu, X64HybridExecutor& e, auto fn) {
+        const uint64_t p = e.Arg(0), n = e.Arg(1);
+        if (!p || n == 0) { Ret(cpu, 22); return true; } // EINVAL
+        std::u16string w = ReadW(e, p, n);
+        uint16_t term = 1;
+        if (w.size() >= n || !e.ReadMem(p + w.size() * 2, &term, 2) || term != 0) {
+            const uint16_t z = 0;
+            e.WriteMem(p, &z, 2);
+            Ret(cpu, 22); // EINVAL: not NUL-terminated within numberOfElements
+            return true;
+        }
+        for (char16_t& c : w) c = fn(c);
+        if (!w.empty()) e.WriteMem(p, w.data(), w.size() * 2);
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("_wcslwr", [wlower, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wlower); });
+    reg("_wcslwr_l", [wlower, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wlower); });
+    reg("_wcsupr", [wupper, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wupper); });
+    reg("_wcsupr_l", [wupper, wide_case](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case(cpu, e, wupper); });
+    reg("_wcslwr_s", [wlower, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wlower); });
+    reg("_wcslwr_s_l", [wlower, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wlower); });
+    reg("_wcsupr_s", [wupper, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wupper); });
+    reg("_wcsupr_s_l", [wupper, wide_case_s](X64CpuState& cpu, X64HybridExecutor& e) { return wide_case_s(cpu, e, wupper); });
     auto wcmp = [wlower](const std::u16string& a, const std::u16string& b, size_t n, bool ci) {
         for (size_t i = 0; i < n; ++i) {
             char16_t ca = i < a.size() ? a[i] : 0, cb = i < b.size() ? b[i] : 0;
