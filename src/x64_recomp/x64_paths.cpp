@@ -1,5 +1,6 @@
 #include "macky/x64_recomp/x64_paths.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <strings.h>
@@ -38,9 +39,23 @@ bool IsAbsentVirtualizationDevice(const std::string& name) {
     static const char* const kExact[] = {"vmsmb", "vmbus", "vmci", "vmmouse", "vmhgfs", "vmx86", "hgfs", "sbiedrv",
                                          "sbiedll", "hvsocket", "vmgenerationcounter", "prl_tg", "prl_pv"};
     static const char* const kPrefix[] = {"vbox", "vmware", "qemu"};
+    // Filter / debugger / cheat drivers a clean Windows does not have (Interception input filter, SoftICE and
+    // its relatives, Syser, Regmon/Filemon, Cheat Engine's DBK driver, ...): anti-tamper probes them as DOS devices.
+    static const char* const kDebuggerExact[] = {"sice", "ntice", "siwvid", "trw", "iceext", "syser", "syserdbgmsg",
+                                                 "syserboot", "regmonex", "filemon", "procmondebuglogger", "dbgv",
+                                                 "extremeinjector", "driver"};
+    static const char* const kDebuggerPrefix[] = {"dbk", "cedriver"};
     const std::string n = LowerAscii(name);
     for (const char* e : kExact) if (n == e) return true;
     for (const char* p : kPrefix) if (n.rfind(p, 0) == 0) return true;
+    for (const char* e : kDebuggerExact) if (n == e) return true;
+    for (const char* p : kDebuggerPrefix) if (n.rfind(p, 0) == 0) return true;
+    // "interception" + digits (the guest enumerates interception00, 01 ... past 99, "%02d" widening to interception100); "interception_foo" stays unmodelled.
+    static const char kIcp[] = "interception";
+    if (n.rfind(kIcp, 0) == 0) {
+        const std::string d = n.substr(sizeof(kIcp) - 1);
+        if (!d.empty() && std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; })) return true;
+    }
     return false;
 }
 

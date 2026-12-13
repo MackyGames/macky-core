@@ -1079,6 +1079,32 @@ void TestNtFileIo() {
             {"\\??\\HGFS", L::NameNotFound},
             {"\\??\\vmci", L::NameNotFound},
             {"\\Device\\vmsmb\\pipe", L::PathNotFound},
+            // Filter / debugger / cheat drivers absent on a clean Windows.
+            {"\\??\\interception00", L::NameNotFound},
+            {"\\??\\interception19", L::NameNotFound},
+            {"\\??\\INTERCEPTION05", L::NameNotFound},
+            {"\\Device\\interception00", L::NameNotFound},
+            {"\\??\\GLOBALROOT\\Device\\interception01", L::NameNotFound},
+            {"\\??\\interception00\\x", L::PathNotFound},
+            {"\\??\\sice", L::NameNotFound},
+            {"\\??\\ntice", L::NameNotFound},
+            {"\\??\\siwvid", L::NameNotFound},
+            {"\\??\\syser", L::NameNotFound},
+            {"\\??\\SyserDbgMsg", L::NameNotFound},
+            {"\\??\\trw", L::NameNotFound},
+            {"\\??\\iceext", L::NameNotFound},
+            {"\\??\\regmonex", L::NameNotFound},
+            {"\\??\\filemon", L::NameNotFound},
+            {"\\??\\ProcmonDebugLogger", L::NameNotFound},
+            {"\\??\\dbgv", L::NameNotFound},
+            {"\\??\\ExtremeInjector", L::NameNotFound},
+            {"\\??\\dbk64", L::NameNotFound},
+            {"\\??\\CEDRIVER73", L::NameNotFound},
+            {"\\Device\\syser", L::NameNotFound},
+            {"\\??\\interception_foo", L::NotModelled},
+            {"\\??\\interception", L::NotModelled},
+            {"\\??\\interception123", L::NameNotFound},
+            {"\\??\\interception1x", L::NotModelled},
             // Real but unmodelled namespaces keep being detected (never silently "absent").
             {"\\Device\\vmsmbx", L::NotModelled},
             {"\\Device\\KsecDD", L::NotModelled},
@@ -4374,7 +4400,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 17 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 275 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4386,8 +4412,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 603);
-        assert(exc.nt_continue == 603 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 620);
+        assert(exc.nt_continue == 620 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4559,8 +4585,15 @@ void TestAomRetoldPrologue() {
         // main thread inside the EnumDisplayMonitors callback inside _initterm: 735,110,464 steps in all (722,591,374 on the main
         // thread), 603 #UD (all C000001D, all NtContinue), 99,363 imports dispatched, 12,050 heap blocks, 7 threads + main,
         // NtCreateFile opens = 17 (the 17th is this one). WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull && r.error.find("NtCreateFile") != std::string::npos &&
-               r.error.find("interception00") != std::string::npos);
+        // Absent filter/debugger/cheat driver devices are modelled (x64_paths.cpp IsAbsentVirtualizationDevice: interception<digits>,
+        // sice, ntice, syser, dbk*, cedriver*, ...). The anti-tamper enumerates \\??\\interception00 .. interception100 (%02d widens),
+        // then probes \\??\\Driver, all NAME_NOT_FOUND; NtCreateFile opens = 275. New stop: Syscall 0x19 (NtQuerySystemInformation) at
+        // 0x4002106f0, "SystemInformationClass 11 not modelled" (SystemModuleInformation, the loaded-kernel-modules list), on the main
+        // thread inside the EnumDisplayMonitors callback inside _initterm: 754,914,164 steps in all (742,394,290 on the main thread),
+        // 620 #UD (all C000001D, all NtContinue), 102,270 imports dispatched, 12,100 heap blocks, 7 threads + main.
+        // WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.rip == 0x4002106f0ull && r.error.find("NtQuerySystemInformation") != std::string::npos &&
+               r.error.find("SystemInformationClass 11") != std::string::npos);
         assert(r.error.find("EnumDisplayMonitors") != std::string::npos && called("SetHandleInformation"));
         assert(called("LdrRegisterDllNotification") && !called("LdrUnregisterDllNotification"));
         assert(called("BaseGetNamedObjectDirectory") && called("NtCreateMutant"));
@@ -4573,7 +4606,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 730000000ull && r.steps < 740000000ull); // every thread
+        assert(r.steps > 750000000ull && r.steps < 760000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
