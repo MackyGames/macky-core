@@ -4412,8 +4412,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 664);
-        assert(exc.nt_continue == 664 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 731);
+        assert(exc.nt_continue == 731 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4604,11 +4604,23 @@ void TestAomRetoldPrologue() {
         // on the main thread inside the EnumDisplayMonitors callback inside _initterm: 763,105,647 steps in all (750,585,381 on the
         // main thread), 664 #UD (all C000001D, all NtContinue), 103,359 imports dispatched, 12,136 heap blocks, 7 threads + main.
         // WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnhandledException && r.error.find("0xc0000005 at 0x0") != std::string::npos);
-        assert(r.error.find("EnumDisplayMonitors") != std::string::npos && r.rip == 0);
+        // dbghelp!ImageNtHeader (with its ImageDirectoryEntryToData[Ex] / ImageRvaToSection / ImageRvaToVa siblings and ntdll's
+        // RtlImageNtHeader[Ex] / RtlImageDirectoryEntryToData / RtlImageRvaToSection / RtlImageRvaToVa twins) is implemented
+        // (x64_shims_imagehlp.cpp; test_x64_monitor_handle). Cause of the previous stop: the call at 0x1438b1b4d enters the
+        // wrapper 0x1438c7350, which walks the loader's export tables for the FNV-1a 64 hash 0xa943136a665deafd = ImageNtHeader
+        // (rcx = an image base, 0x7ffdf1b00000; the result's OptionalHeader.AddressOfEntryPoint, +0x28, is read at once),
+        // caches the miss as 0 and jumps to it. The exports are published lazily at the first EnumDisplayMonitors in
+        // dbghelp.dll / imagehlp.dll / ntdll.dll. The run goes on ~14.7M steps. New stop: UnsupportedImport
+        // kernel32.dll!CreateTimerQueue (called from 0x1438dc7ae) at the trampoline 0x7ffe00001240, on the main thread inside the EnumDisplayMonitors
+        // callback inside _initterm: 777,846,878 steps in all (765,312,903 on the main thread), 731 #UD (all C000001D, all
+        // NtContinue), 104,238 imports dispatched, 12,158 heap blocks, 7 threads + main. WinMain is not reached
+        // (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.error.find("kernel32.dll!CreateTimerQueue") != std::string::npos);
+        assert(r.rip == 0x7ffe00001240ull);
+        assert(called("ImageNtHeader") && !called("CreateTimerQueue")); // the new stop is not dispatched: no shim yet
         assert(called("MultiByteToWideChar"));
         assert(called("NtQuerySystemInformation"));
-        assert(r.error.find("EnumDisplayMonitors") != std::string::npos && called("SetHandleInformation"));
+        assert(called("SetHandleInformation"));
         assert(called("LdrRegisterDllNotification") && !called("LdrUnregisterDllNotification"));
         assert(called("BaseGetNamedObjectDirectory") && called("NtCreateMutant"));
         assert(called("mbstowcs_s"));
@@ -4620,7 +4632,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 760000000ull && r.steps < 770000000ull); // every thread
+        assert(r.steps > 770000000ull && r.steps < 785000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4635,7 +4647,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 715000000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 755000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);

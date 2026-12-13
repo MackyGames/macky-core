@@ -6,6 +6,8 @@
 
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 
+#include "macky/x64_recomp/x64_shims_imagehlp.hpp"
+
 #include "macky/dxgi/dxgi_device.hpp"
 #include "macky/win32_ui_system.hpp"
 
@@ -238,6 +240,9 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
             // with Ldr, so they do not take part in the Nt*/Zw* syscall numbering.
             e.AddLoaderExport("ntdll.dll", "LdrRegisterDllNotification");
             e.AddLoaderExport("ntdll.dll", "LdrUnregisterDllNotification");
+            // dbghelp / imagehlp / ntdll image helpers: the callback resolves ImageNtHeader (FNV-1a 0xa943136a665deafd, wrapper
+            // 0x1438c7350, called from 0x1438b1b4d with an image base) the same way; a miss is tail-jumped to: rip 0.
+            PublishX64ImageHlpExports(e);
             // user32: the anti-tamper's window-scanning thread (0x1020) resolves GetShellWindow (hash 0x5baf20486d6dc273,
             // wrapper 0x1438c61c8, cached at 0x1453fe960) and its siblings the same way: a miss is cached as 0 and tail-jumped to.
             // None of these is imported by the exe, so they are exported here, after the clock check, not at registration.
@@ -379,6 +384,7 @@ void RegisterHandles(X64HybridExecutor& ex, X64HandleOps ops) {
 } // namespace
 
 void RegisterX64MonitorAndHandleShims(X64HybridExecutor& ex, X64HandleOps handles, X64WindowRectFn window_rect) {
+    RegisterX64ImageHlpShims(ex);
     RegisterMonitors(ex, std::move(window_rect));
     RegisterHandles(ex, std::move(handles));
 }

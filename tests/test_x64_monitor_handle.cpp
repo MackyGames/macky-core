@@ -115,6 +115,14 @@ int main() {
     // ntdll!LdrRegisterDllNotification / LdrUnregisterDllNotification: lazy too (Ldr*, so no effect on Nt*/Zw* numbering).
     const char* const kLazyNtdll[] = {"LdrRegisterDllNotification", "LdrUnregisterDllNotification"};
     for (const char* fn : kLazyNtdll) assert(!exports("ntdll.dll", fn));
+    // dbghelp / imagehlp ImageNtHeader family (the anti-tamper resolves ImageNtHeader, FNV-1a 0xa943136a665deafd, from the same
+    // callback) and ntdll's Rtl twins: lazy too; the dbghelp / imagehlp modules do not exist before the first enumeration.
+    const char* const kLazyImage[] = {"ImageNtHeader", "ImageDirectoryEntryToData", "ImageDirectoryEntryToDataEx",
+                                      "ImageRvaToSection", "ImageRvaToVa"};
+    const char* const kLazyImageNtdll[] = {"RtlImageNtHeader", "RtlImageNtHeaderEx", "RtlImageDirectoryEntryToData",
+                                           "RtlImageRvaToSection", "RtlImageRvaToVa"};
+    assert(ex.LoaderModuleBase("dbghelp.dll") == 0 && ex.LoaderModuleBase("imagehlp.dll") == 0);
+    for (const char* fn : kLazyImageNtdll) assert(!exports("ntdll.dll", fn));
     const uint64_t cb_log = kData + 0x1000; // [0] = count, then the HMONITORs in callback order
     const uint64_t rc_va = kData + 0x2000, mi = kData + 0x2100;
     {
@@ -136,6 +144,8 @@ int main() {
         assert(ex.Run(kCode, 0).reason == X64StopReason::Returned); // flushes the loader tables
         for (const char* fn : kLazy) assert(exports("kernel32.dll", fn) && exports("kernelbase.dll", fn));
         for (const char* fn : kLazyNtdll) assert(exports("ntdll.dll", fn));
+        for (const char* fn : kLazyImage) assert(exports("dbghelp.dll", fn) && exports("imagehlp.dll", fn));
+        for (const char* fn : kLazyImageNtdll) assert(exports("ntdll.dll", fn));
         assert(exports("ntdll.dll", "NtClose") && exports("ntdll.dll", "ZwClose")); // syscall exports still there
         for (const char* fn : kLazyUser32) assert(user32_has(fn));
         assert(!exports("kernel32.dll", "NoSuchExport"));
@@ -156,6 +166,62 @@ int main() {
         assert(g.U32("EnumDisplayMonitors", {0, rc_va, kCode + 0x100, cb_log}) == 1);
         assert(g.R64(cb_log) >= 1 && g.R64(cb_log + 8) == outs[0].monitor);
         assert(g.U32("EnumDisplayMonitors", {0, 0, 0, 0}) == 0); // no callback
+    }
+
+    // ---- ImageNtHeader family over a minimal in-memory PE32+ (headers 0x200, one section) -----------------
+    {
+        const uint64_t B = kData + 0x4000, nt = B + 0x80, sec = nt + 0x108, out = kData + 0x3000;
+        std::vector<uint8_t> hdr(0x200, 0);
+        auto p16 = [&](size_t o, uint16_t v) { std::memcpy(&hdr[o], &v, 2); };
+        auto p32 = [&](size_t o, uint32_t v) { std::memcpy(&hdr[o], &v, 4); };
+        p16(0, 0x5A4D); p32(0x3C, 0x80);
+        p32(0x80, 0x4550); p16(0x80 + 4, 0x8664); p16(0x80 + 6, 1); p16(0x80 + 20, 0xF0);
+        p16(0x80 + 24, 0x20B); p32(0x80 + 24 + 60, 0x200); p32(0x80 + 24 + 108, 16);
+        p32(0x80 + 0x88 + 0, 0x100); p32(0x80 + 0x88 + 4, 0x10);      // export directory: inside the headers
+        p32(0x80 + 0x88 + 8, 0x1100); p32(0x80 + 0x88 + 12, 0x28);    // import directory: in the section
+        p32(0x188 + 12, 0x1000); p32(0x188 + 16, 0x400); p32(0x188 + 20, 0x600);
+        assert(ex.WriteMem(B, hdr.data(), hdr.size()));
+        auto img = [&](const char* fn, std::initializer_list<uint64_t> a) { return g.Call("dbghelp.dll", fn, a); };
+        auto rtl = [&](const char* fn, std::initializer_list<uint64_t> a) { return g.Call("ntdll.dll", fn, a); };
+        assert(img("ImageNtHeader", {B}) == nt && rtl("RtlImageNtHeader", {B}) == nt);
+        assert(img("ImageNtHeader", {0}) == 0 && img("ImageNtHeader", {kData + 0x8000}) == 0); // null / not an image
+        assert(img("ImageNtHeader", {B | 1}) == nt);                                          // data-file mapping bit
+        // Directory entries: mapped image -> base + rva; flat file -> through the section; inside the headers -> base + rva.
+        ex.WriteU32(out, 0xFFFF);
+        assert(img("ImageDirectoryEntryToData", {B, 1, 1, out}) == B + 0x1100 && g.R32(out) == 0x28);
+        assert(img("ImageDirectoryEntryToData", {B, 0, 1, out}) == B + 0x1100 - 0x1000 + 0x600);
+        assert(rtl("RtlImageDirectoryEntryToData", {B, 0, 0, out}) == B + 0x100 && g.R32(out) == 0x10);
+        ex.WriteU32(out, 0xFFFF);
+        assert(img("ImageDirectoryEntryToData", {B, 1, 2, out}) == 0 && g.R32(out) == 0xFFFF); // empty entry
+        assert(img("ImageDirectoryEntryToData", {B, 1, 16, out}) == 0);                           // beyond NumberOfRvaAndSizes
+        assert(img("ImageDirectoryEntryToData", {0, 1, 1, out}) == 0);
+        ex.WriteU64(out + 8, 0xDEAD);
+        assert(img("ImageDirectoryEntryToDataEx", {B, 0, 1, out, out + 8}) == B + 0x700 && g.R64(out + 8) == sec);
+        assert(img("ImageDirectoryEntryToDataEx", {B, 1, 1, out, out + 8}) == B + 0x1100 && g.R64(out + 8) == 0);
+        // Sections: the raw-data range [VA, VA + SizeOfRawData).
+        assert(img("ImageRvaToSection", {nt, B, 0x1100}) == sec && rtl("RtlImageRvaToSection", {nt, B, 0x1000}) == sec);
+        assert(img("ImageRvaToSection", {nt, B, 0x13FF}) == sec);
+        assert(img("ImageRvaToSection", {nt, B, 0x1400}) == 0 && img("ImageRvaToSection", {nt, B, 0x500}) == 0);
+        assert(img("ImageRvaToSection", {0, B, 0x1100}) == 0);
+        ex.WriteU64(out + 16, 0);
+        assert(img("ImageRvaToVa", {nt, B, 0x1234, out + 16}) == B + 0x834 && g.R64(out + 16) == sec); // caches the section
+        assert(rtl("RtlImageRvaToVa", {nt, B, 0x1300, out + 16}) == B + 0x900);
+        assert(img("ImageRvaToVa", {nt, B, 0x2000, out + 16}) == 0 && g.R64(out + 16) == sec);
+        assert(img("ImageRvaToVa", {nt, B, 0x1010, 0}) == B + 0x610);
+        // RtlImageNtHeaderEx(Flags, Base, Size, &Out).
+        const uint32_t kInvalidParam = 0xC000000D, kBadImage = 0xC000007B;
+        auto ex_call = [&](uint64_t flags, uint64_t base, uint64_t size) {
+            ex.WriteU64(out + 24, 0x1111);
+            return static_cast<uint32_t>(rtl("RtlImageNtHeaderEx", {flags, base, size, out + 24}));
+        };
+        assert(ex_call(0, B, 0x2000) == 0 && g.R64(out + 24) == nt);
+        assert(ex_call(1, B, 0) == 0 && g.R64(out + 24) == nt);                 // no range check
+        assert(ex_call(0, B, 0x40) == kBadImage && g.R64(out + 24) == 0);       // headers do not fit in Size
+        assert(ex_call(0, B, 0x20) == kBadImage);                               // smaller than a DOS header
+        assert(ex_call(2, B, 0x2000) == kInvalidParam && g.R64(out + 24) == 0); // unknown flag
+        assert(ex_call(0, 0, 0x2000) == kInvalidParam && ex_call(0, ~0ull, 0x2000) == kInvalidParam);
+        assert(ex_call(0, kData + 0x8000, 0x2000) == kBadImage);                // no MZ
+        assert(static_cast<uint32_t>(rtl("RtlImageNtHeaderEx", {0, B, 0x2000, 0})) == kInvalidParam);
     }
 
     for (size_t i = 0; i < outs.size(); ++i) {
