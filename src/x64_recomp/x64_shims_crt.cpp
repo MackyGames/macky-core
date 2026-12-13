@@ -123,6 +123,21 @@ struct State {
     };
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> handles;
     std::vector<uint32_t> hidden_threads; // NtSetInformationThread(ThreadHideFromDebugger)
+    // Per-process settings kept by NtSetInformationProcess and read back by NtQueryInformationProcess.
+    struct ProcessSettings {
+        uint64_t instrumentation_callback = 0;   // ProcessInstrumentationCallback (0x28): recorded, never invoked
+        uint32_t instrumentation_version = 0;
+        uint32_t default_hard_error_mode = 0;    // ProcessDefaultHardErrorMode (0x0c)
+        uint8_t alignment_fault_fixup = 0;       // ProcessEnableAlignmentFaultFixup (0x11)
+        uint8_t priority_class = 2;              // PROCESS_PRIORITY_CLASS_NORMAL
+        uint8_t priority_foreground = 0;
+        uint64_t affinity_mask = 0;              // 0 = every processor (as ProcessBasicInformation reports)
+        uint32_t priority_boost_disabled = 0;    // ProcessPriorityBoost (0x16)
+        uint32_t break_on_termination = 0;       // ProcessBreakOnTermination (0x1d)
+        uint32_t execute_flags = 0x1;            // MEM_EXECUTE_OPTION_DISABLE (DEP on, as for a 64-bit process)
+        uint32_t mitigation[16] = {};            // PROCESS_MITIGATION_POLICY -> flags DWORD
+        uint32_t power_control_mask = 0, power_state_mask = 0; // ProcessPowerThrottlingState (0x4d)
+    } proc;
     // Condition variables (Win32 CONDITION_VARIABLE and msvcp140 _Cnd_t), keyed by guest address. Each sleeper
     // takes a ticket; a wake moves the oldest ticket (or all of them) from `waiting` to `woken`. Only the holder of
     // the execution token touches them.
@@ -346,6 +361,8 @@ constexpr uint32_t kStatusUnableToFreeVm = 0xC000001A;
 constexpr uint32_t kStatusNotCommitted = 0xC000002D;
 constexpr uint32_t kStatusAccessViolation = 0xC0000005;
 constexpr uint32_t kStatusInfoLengthMismatch = 0xC0000004;
+constexpr uint32_t kStatusInvalidInfoClass = 0xC0000003;
+constexpr uint32_t kStatusPrivilegeNotHeld = 0xC0000061;
 constexpr uint32_t kStatusMemoryNotAllocated = 0xC00000A0;
 
 uint64_t PageDown(uint64_t v) { return v & ~(X64HybridExecutor::kPageSize - 1); }
@@ -743,7 +760,8 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
     // NtQueryInformationProcess(Process, ProcessInformationClass, Buffer, Length, PULONG ReturnLength)
     // The classes below describe this process as it is under the executor: running, no debugger
     // attached (there is none), no parent process in the guest's process list.
-    ex.RegisterSyscall("NtQueryInformationProcess", [self](E& e) -> uint32_t {
+    ex.RegisterSyscall("NtQueryInformationProcess", [self, st](E& e) -> uint32_t {
+        const auto& ps = st->proc;
         const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
         const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
         if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
@@ -774,6 +792,34 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
                 data.assign(4, 0);
                 data[0] = 1;
                 break;
+            // Classes NtSetInformationProcess stores: read back as set (one block with the setter below).
+            case 0x28: { // ProcessInstrumentationCallback: PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION {Version, Reserved, Callback}
+                data.assign(16, 0);
+                std::memcpy(&data[0], &ps.instrumentation_version, 4);
+                put64(8, ps.instrumentation_callback);
+                break;
+            }
+            case 0x0C: data.resize(4); std::memcpy(data.data(), &ps.default_hard_error_mode, 4); break;
+            case 0x11: data.assign(1, ps.alignment_fault_fixup); break;
+            case 0x12: data = {ps.priority_foreground, ps.priority_class}; break; // PROCESS_PRIORITY_CLASS
+            case 0x15: { // ProcessAffinityMask
+                long n = sysconf(_SC_NPROCESSORS_ONLN);
+                n = std::max(1L, std::min(64L, n));
+                data.assign(8, 0);
+                put64(0, ps.affinity_mask ? ps.affinity_mask : (n == 64 ? ~0ull : ((1ull << n) - 1)));
+                break;
+            }
+            case 0x16: data.resize(4); std::memcpy(data.data(), &ps.priority_boost_disabled, 4); break;
+            case 0x1D: data.resize(4); std::memcpy(data.data(), &ps.break_on_termination, 4); break;
+            case 0x22: data.resize(4); std::memcpy(data.data(), &ps.execute_flags, 4); break;
+            case 0x4D: { // ProcessPowerThrottlingState: POWER_THROTTLING_PROCESS_STATE {Version=1, ControlMask, StateMask}
+                data.assign(12, 0);
+                const uint32_t ver = 1;
+                std::memcpy(&data[0], &ver, 4);
+                std::memcpy(&data[4], &ps.power_control_mask, 4);
+                std::memcpy(&data[8], &ps.power_state_mask, 4);
+                break;
+            }
             default:
                 e.StopSyscall("ProcessInformationClass " + std::to_string(cls) + " not modelled");
                 return 0;
@@ -782,6 +828,104 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
         if (ret_p) e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
         return status;
+    });
+    // NtSetInformationProcess(Process, ProcessInformationClass, Buffer, Length). Order of checks as in the kernel:
+    // class and Length first (STATUS_INFO_LENGTH_MISMATCH), then the probe of Buffer (STATUS_ACCESS_VIOLATION),
+    // then the handle (STATUS_INVALID_HANDLE), then the value (STATUS_INVALID_PARAMETER and friends). The state is
+    // kept in State::proc and NtQueryInformationProcess returns it. Not modelled by design: a
+    // ProcessInstrumentationCallback is recorded but never invoked on syscall return, and the priority / affinity /
+    // power-throttling values do not change how the host schedules the guest.
+    ex.RegisterSyscall("NtSetInformationProcess", [self, st](E& e) -> uint32_t {
+        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, buf = e.SyscallArg(2);
+        const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
+        auto& ps = st->proc;
+        uint32_t want = 0;           // exact Length (0 = special)
+        switch (cls) {
+            case 0x0C: case 0x16: case 0x1D: case 0x22: want = 4; break;
+            case 0x11: want = 1; break;
+            case 0x12: want = 2; break;
+            case 0x15: want = 8; break;
+            case 0x28: want = 0; break;                      // 8 (callback only) or 16 (struct)
+            case 0x34: want = 8; break;                      // PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}
+            case 0x4D: want = 12; break;
+            case 0: case 7: case 0x1E: case 0x1F:           // query-only classes
+                return kStatusInvalidInfoClass;
+            default:
+                if (cls > 0x6D) return kStatusInvalidInfoClass;
+                e.StopSyscall("NtSetInformationProcess class " + std::to_string(cls) + " not modelled");
+                return 0;
+        }
+        if (cls == 0x28) { if (len != 8 && len != 16) return kStatusInfoLengthMismatch; }
+        else if (len != want) return kStatusInfoLengthMismatch;
+        uint8_t in[16] = {};
+        if (buf == 0 || !e.ReadMem(buf, in, len)) return kStatusAccessViolation;
+        if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        auto u32 = [&](size_t o) { uint32_t v; std::memcpy(&v, in + o, 4); return v; };
+        auto u64 = [&](size_t o) { uint64_t v; std::memcpy(&v, in + o, 8); return v; };
+        switch (cls) {
+            case 0x28: { // Length 8: the callback pointer itself; 16: {Version, Reserved, Callback}
+                uint32_t version = 0;
+                uint64_t cb;
+                if (len == 16) { version = u32(0); cb = u64(8); } else { cb = u64(0); }
+                if (version != 0) return kStatusInvalidParameter; // 1 is the WoW64 flavour; no such process here
+                // The callback runs in user mode on every syscall return: a kernel-range address is refused.
+                if (cb >= 0x0000800000000000ull) return kStatusInvalidParameter;
+                ps.instrumentation_version = version;
+                ps.instrumentation_callback = cb;
+                return kStatusSuccess;
+            }
+            case 0x0C: ps.default_hard_error_mode = u32(0); return kStatusSuccess;
+            case 0x11: ps.alignment_fault_fixup = in[0] ? 1 : 0; return kStatusSuccess;
+            case 0x12: { // PROCESS_PRIORITY_CLASS {BOOLEAN Foreground, UCHAR PriorityClass}
+                const uint8_t pc = in[1]; // 1 idle, 2 normal, 3 high, 4 realtime, 5 below normal, 6 above normal
+                if (pc == 0 || pc > 6) return kStatusInvalidParameter;
+                if (pc == 4) return kStatusPrivilegeNotHeld; // needs SeIncreaseBasePriorityPrivilege
+                ps.priority_foreground = in[0] ? 1 : 0;
+                ps.priority_class = pc;
+                return kStatusSuccess;
+            }
+            case 0x15: { // KAFFINITY: a non-empty subset of the processors the process may use
+                long n = sysconf(_SC_NPROCESSORS_ONLN);
+                n = std::max(1L, std::min(64L, n));
+                const uint64_t sys = n == 64 ? ~0ull : ((1ull << n) - 1);
+                const uint64_t m = u64(0);
+                if (m == 0 || (m & ~sys) != 0) return kStatusInvalidParameter;
+                ps.affinity_mask = m;
+                return kStatusSuccess;
+            }
+            case 0x16: ps.priority_boost_disabled = u32(0) ? 1 : 0; return kStatusSuccess;
+            case 0x1D: {
+                const uint32_t v = u32(0) ? 1 : 0;
+                if (v && !ps.break_on_termination) return kStatusPrivilegeNotHeld; // SeDebugPrivilege: not in this token
+                ps.break_on_termination = v;
+                return kStatusSuccess;
+            }
+            case 0x22: { // MEM_EXECUTE_OPTION_*
+                const uint32_t f = u32(0);
+                if ((f & ~0x7Fu) != 0) return kStatusInvalidParameter;
+                if ((f & 0x3) == 0x3) return kStatusInvalidParameter; // DISABLE and ENABLE together
+                if (ps.execute_flags & 0x8) return kStatusAccessDenied; // PERMANENT: no further change
+                ps.execute_flags = f;
+                return kStatusSuccess;
+            }
+            case 0x34: { // PROCESS_MITIGATION_POLICY_INFORMATION
+                const uint32_t policy = u32(0), flags = u32(4);
+                if (policy >= 15) return kStatusInvalidParameter; // MaxProcessMitigationPolicy
+                if (policy == 0) return kStatusInvalidParameter;  // DEP goes through ProcessExecuteFlags
+                if ((ps.mitigation[policy] & 1) && !(flags & 1)) return kStatusAccessDenied; // enabled policies are sticky
+                ps.mitigation[policy] = flags;
+                return kStatusSuccess;
+            }
+            case 0x4D: { // POWER_THROTTLING_PROCESS_STATE {Version, ControlMask, StateMask}
+                const uint32_t ver = u32(0), ctl = u32(4), state = u32(8);
+                if (ver != 1) return kStatusInvalidParameter;
+                if ((ctl & ~0x7u) != 0 || (state & ~ctl) != 0) return kStatusInvalidParameter;
+                ps.power_control_mask |= ctl;
+                ps.power_state_mask = (ps.power_state_mask & ~ctl) | state;
+                return kStatusSuccess;
+            }
+        }
+        return kStatusInvalidInfoClass;
     });
     // Thread handle -> thread id (the current thread's pseudo handle, or a handle CreateThread returned).
     X64HybridExecutor* e_cur = &ex;
@@ -1477,7 +1621,6 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
 constexpr uint32_t kStatusTimeout = 0x00000102;
 constexpr uint32_t kStatusObjectNameExists = 0x40000000;
 constexpr uint32_t kStatusNoYieldPerformed = 0x40000024;
-constexpr uint32_t kStatusInvalidInfoClass = 0xC0000003;
 constexpr uint32_t kStatusInvalidParameterMix = 0xC0000030;
 constexpr uint32_t kStatusMutantNotOwned = 0xC0000046;
 constexpr uint32_t kStatusSemaphoreLimitExceeded = 0xC0000047;

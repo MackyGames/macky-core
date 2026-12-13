@@ -4270,8 +4270,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 317);
-        assert(exc.nt_continue == 317 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 326);
+        assert(exc.nt_continue == 326 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4295,7 +4295,8 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 4 && stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
+        assert(stats.threads.size() == 5 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+               stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
         // The SSE4.1 variable blends (PBLENDVB, in the STL's vectorized uint64 minimum) run.
         // kernel32!GetLogicalProcessorInformation (initializer 0x140101750, _initterm #29, from 0x14306c355 and
@@ -4334,14 +4335,23 @@ void TestAomRetoldPrologue() {
         // 0x1438c7cd0, from 0x14379051d) and AdjustTokenPrivileges now answer (SeDebugPrivilege = LUID 20, then
         // ERROR_NOT_ALL_ASSIGNED on a non-elevated token). Next wall: NtSetInformationProcess(ProcessInstrumentationCallback).
         // WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall);
-        assert(r.error.find("0x2a") != std::string::npos && r.error.find("NtSetInformationProcess") != std::string::npos);
+        // NtSetInformationProcess is now implemented (State::proc in x64_shims_crt.cpp: ProcessInstrumentationCallback and
+        // the rest of the family; the call above is answered STATUS_SUCCESS). The run goes on ~2.1M steps, through
+        // kernelbase!EnumDisplayMonitors (called from 0x1438c4398, returning to 0x14377b197, inside the encrypted function
+        // at 0x14375809c) and stops on an access violation at rip 0 inside the guest call the shim makes to the monitor
+        // callback: 468,634,252 steps (468,170,372 on the main thread), 326 #UD (all C000001D, all NtContinue), the AV
+        // reaching Wow64PrepareForException (0x1438aff29), whose SEH filter (0x14370ebe4, the C++ exception filter) answers
+        // CONTINUE_SEARCH. Next wall: who jumps to 0 from the monitor callback (a null function pointer, or a pointer the
+        // anti-tamper expected another import / the instrumentation callback to fill).
+        assert(r.reason == X64StopReason::UnhandledException && r.rip == 0 && r.error.find("0xc0000005") != std::string::npos &&
+               r.error.find("EnumDisplayMonitors") != std::string::npos);
+        assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 466200000ull && r.steps < 466900000ull); // every thread
+        assert(r.steps > 468200000ull && r.steps < 469100000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4355,11 +4365,12 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 5);
+        assert(threads.size() == 6); // main + 2 workers + 2 anti-tamper threads + the thread created before EnumDisplayMonitors
         assert(threads[0]->steps > 461000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
-        assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos);
+        assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos &&
+               threads[5]->wait_what.find("NtWaitForMultipleObjects") != std::string::npos);
     }
 }
 
@@ -5519,6 +5530,144 @@ void TestOpenProcessAndThread() {
     std::cout << "[x64_hybrid] NtOpenProcess/NtOpenThread + OpenProcess/OpenThread: self, System denied, unknown ids, handle reuse OK" << std::endl;
 }
 
+void TestSetInformationProcess() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_set = FindExport(ex, ntdll, "NtSetInformationProcess");
+    const uint64_t nt_qip = FindExport(ex, ntdll, "NtQueryInformationProcess");
+    const uint64_t nt_close = FindExport(ex, ntdll, "NtClose");
+    const uint64_t nt_open_p = FindExport(ex, ntdll, "NtOpenProcess");
+    assert(nt_set && nt_qip && nt_close && nt_open_p);
+    const uint64_t cur = ~0ull, buf = kData + 0x300, q = kData + 0x400;
+    auto st32 = [&](uint64_t fn, std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(ex.CallGuest(fn, a)); };
+    auto set = [&](uint64_t h, uint64_t cls, uint32_t len, uint64_t p = 0) { return st32(nt_set, {h, cls, p ? p : buf, len}); };
+    auto qry = [&](uint64_t cls, uint32_t len) { return st32(nt_qip, {cur, cls, q, len, 0}); };
+    auto rd32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+    auto w32 = [&](size_t o, uint32_t v) { ex.WriteU32(buf + o, v); };
+    auto w64 = [&](size_t o, uint64_t v) { ex.WriteU64(buf + o, v); };
+    const uint32_t kLen = 0xC0000004, kAv = 0xC0000005, kBadH = 0xC0000008, kBadP = 0xC000000D, kPriv = 0xC0000061,
+                   kDenied = 0xC0000022, kClass = 0xC0000003;
+
+    // ProcessInstrumentationCallback (0x28): the 16-byte struct (what AoMRT_s.exe sends) and the 8-byte pointer form.
+    w32(0, 0); w32(4, 0); w64(8, 0x14011aecc);
+    assert(set(cur, 0x28, 16) == 0);
+    assert(qry(0x28, 16) == 0 && rd32(q) == 0 && rd64(q + 8) == 0x14011aecc);
+    assert(qry(0x28, 8) == kLen);
+    w64(0, 0x1234000);
+    assert(set(cur, 0x28, 8) == 0 && qry(0x28, 16) == 0 && rd64(q + 8) == 0x1234000);
+    w32(0, 0); w64(8, 0);                                  // a null callback clears it
+    assert(set(cur, 0x28, 16) == 0 && qry(0x28, 16) == 0 && rd64(q + 8) == 0);
+    w32(0, 1); w64(8, 0x1000);                             // Version 1 (WoW64) does not exist for a native x64 process
+    assert(set(cur, 0x28, 16) == kBadP);
+    w32(0, 0); w64(8, 0xFFFF800000000000ull);              // kernel-range callback
+    assert(set(cur, 0x28, 16) == kBadP);
+    assert(set(cur, 0x28, 12) == kLen && set(cur, 0x28, 0) == kLen && set(cur, 0x28, 24) == kLen);
+    assert(qry(0x28, 16) == 0 && rd64(q + 8) == 0);        // failed sets did not change it
+
+    // Handle, buffer and class validation.
+    w32(0, 0); w64(8, 0);
+    assert(set(0x7777, 0x28, 16) == kBadH);
+    assert(set(0, 0x28, 16) == kBadH);
+    assert(set(cur, 0x28, 16, 0) == 0);
+    assert(st32(nt_set, {cur, 0x28, 0, 16}) == kAv);       // null buffer
+    assert(st32(nt_set, {cur, 0x28, 0xFFFF800000001000ull, 16}) == kAv);
+    assert(st32(nt_set, {cur, 0x28, 0x10, 16}) == kAv);    // unmapped
+    assert(set(cur, 0, 0x30) == kClass);                   // ProcessBasicInformation is query-only
+    assert(set(cur, 7, 8) == kClass);
+    assert(set(cur, 0x7F, 4) == kClass);
+    assert(set(cur, 0x28 | 0x100000000ull, 16) == 0);      // only the low 32 bits of the class count? (upper bits ignored)
+
+    // A Process handle (NtOpenProcess on ourselves) is accepted; once closed it is not.
+    const uint64_t cid = kData + 0x100, out = kData + 0x180;
+    ex.WriteU64(cid, E::kGuestProcessId); ex.WriteU64(cid + 8, 0); ex.WriteU64(out, 0);
+    assert(st32(nt_open_p, {out, 0x1FFFFF, 0, cid}) == 0);
+    const uint64_t hp = rd64(out);
+    w32(0, 0x5); assert(set(hp, 0x0C, 4) == 0);
+    assert(qry(0x0C, 4) == 0 && rd32(q) == 5);             // the state is the process's, not the handle's
+    assert(st32(nt_close, {hp}) == 0);
+    assert(set(hp, 0x0C, 4) == kBadH);
+
+    // ProcessDefaultHardErrorMode (0x0C)
+    w32(0, 0); assert(set(cur, 0x0C, 4) == 0 && qry(0x0C, 4) == 0 && rd32(q) == 0);
+    w32(0, 7); assert(set(cur, 0x0C, 4) == 0 && qry(0x0C, 4) == 0 && rd32(q) == 7);
+    assert(set(cur, 0x0C, 8) == kLen && set(cur, 0x0C, 1) == kLen);
+
+    // ProcessEnableAlignmentFaultFixup (0x11): BOOLEAN
+    ex.WriteU32(buf, 0); ex.WriteU32(q, 0xFFFFFFFF);
+    w32(0, 0x00000100);                                    // first byte 0 -> FALSE
+    assert(set(cur, 0x11, 1) == 0 && qry(0x11, 1) == 0 && (rd32(q) & 0xFF) == 0);
+    w32(0, 0x00000002);                                    // any non-zero -> TRUE (normalised)
+    assert(set(cur, 0x11, 1) == 0 && qry(0x11, 1) == 0 && (rd32(q) & 0xFF) == 1);
+    assert(set(cur, 0x11, 4) == kLen);
+
+    // ProcessPriorityClass (0x12): {Foreground, PriorityClass}
+    w32(0, 0x0301);                                        // Foreground=1, Class=3 (HIGH)
+    assert(set(cur, 0x12, 2) == 0 && qry(0x12, 2) == 0 && (rd32(q) & 0xFFFF) == 0x0301);
+    w32(0, 0x0500); assert(set(cur, 0x12, 2) == 0 && qry(0x12, 2) == 0 && (rd32(q) & 0xFFFF) == 0x0500);
+    w32(0, 0x0400); assert(set(cur, 0x12, 2) == kPriv);    // REALTIME needs SeIncreaseBasePriorityPrivilege
+    w32(0, 0x0700); assert(set(cur, 0x12, 2) == kBadP);
+    w32(0, 0x0000); assert(set(cur, 0x12, 2) == kBadP);    // UNKNOWN
+    assert(set(cur, 0x12, 4) == kLen && qry(0x12, 2) == 0 && (rd32(q) & 0xFFFF) == 0x0500);
+
+    // ProcessAffinityMask (0x15)
+    assert(qry(0x15, 8) == 0);
+    const uint64_t all = rd64(q);
+    assert(all != 0);
+    w64(0, 0); assert(set(cur, 0x15, 8) == kBadP);
+    w64(0, ~all); assert(set(cur, 0x15, 8) == kBadP);      // processors that do not exist (when the mask is not full)
+    w64(0, 1); assert(set(cur, 0x15, 8) == 0 && qry(0x15, 8) == 0 && rd64(q) == 1);
+    w64(0, all); assert(set(cur, 0x15, 8) == 0 && qry(0x15, 8) == 0 && rd64(q) == all);
+    assert(set(cur, 0x15, 4) == kLen);
+
+    // ProcessPriorityBoost (0x16)
+    w32(0, 1); assert(set(cur, 0x16, 4) == 0 && qry(0x16, 4) == 0 && rd32(q) == 1);
+    w32(0, 0x80); assert(set(cur, 0x16, 4) == 0 && qry(0x16, 4) == 0 && rd32(q) == 1);
+    w32(0, 0); assert(set(cur, 0x16, 4) == 0 && qry(0x16, 4) == 0 && rd32(q) == 0);
+    assert(set(cur, 0x16, 2) == kLen);
+
+    // ProcessBreakOnTermination (0x1D): enabling needs SeDebugPrivilege (not in this token); disabling is fine
+    w32(0, 1); assert(set(cur, 0x1D, 4) == kPriv);
+    w32(0, 0); assert(set(cur, 0x1D, 4) == 0 && qry(0x1D, 4) == 0 && rd32(q) == 0);
+    assert(set(cur, 0x1D, 1) == kLen);
+
+    // ProcessExecuteFlags (0x22)
+    assert(qry(0x22, 4) == 0 && rd32(q) == 1);
+    w32(0, 0x3); assert(set(cur, 0x22, 4) == kBadP);       // DISABLE | ENABLE
+    w32(0, 0x80); assert(set(cur, 0x22, 4) == kBadP);      // unknown bit
+    w32(0, 0x2); assert(set(cur, 0x22, 4) == 0 && qry(0x22, 4) == 0 && rd32(q) == 2);
+    w32(0, 0x1 | 0x8); assert(set(cur, 0x22, 4) == 0);     // PERMANENT
+    w32(0, 0x2); assert(set(cur, 0x22, 4) == kDenied && qry(0x22, 4) == 0 && rd32(q) == 9);
+
+    // ProcessMitigationPolicy (0x34): {Policy, Flags}
+    w32(0, 15); w32(4, 1); assert(set(cur, 0x34, 8) == kBadP);
+    w32(0, 0); w32(4, 1); assert(set(cur, 0x34, 8) == kBadP);  // DEP is ProcessExecuteFlags's
+    w32(0, 6); w32(4, 1); assert(set(cur, 0x34, 8) == 0);      // ControlFlowGuard on
+    w32(0, 6); w32(4, 0); assert(set(cur, 0x34, 8) == kDenied); // a mitigation that is on cannot be turned off
+    w32(0, 6); w32(4, 3); assert(set(cur, 0x34, 8) == 0);
+    w32(0, 2); w32(4, 0); assert(set(cur, 0x34, 8) == 0);      // off stays off
+    assert(set(cur, 0x34, 4) == kLen && set(cur, 0x34, 12) == kLen);
+
+    // ProcessPowerThrottlingState (0x4D): {Version=1, ControlMask, StateMask}
+    w32(0, 1); w32(4, 1); w32(8, 1); assert(set(cur, 0x4D, 12) == 0);
+    assert(qry(0x4D, 12) == 0 && rd32(q) == 1 && rd32(q + 4) == 1 && rd32(q + 8) == 1);
+    w32(0, 1); w32(4, 0); w32(8, 0); assert(set(cur, 0x4D, 12) == 0 && qry(0x4D, 12) == 0 && rd32(q + 4) == 1 && rd32(q + 8) == 1);
+    w32(0, 1); w32(4, 1); w32(8, 0); assert(set(cur, 0x4D, 12) == 0 && qry(0x4D, 12) == 0 && rd32(q + 8) == 0);
+    w32(0, 2); w32(4, 1); w32(8, 1); assert(set(cur, 0x4D, 12) == kBadP);   // Version
+    w32(0, 1); w32(4, 8); w32(8, 0); assert(set(cur, 0x4D, 12) == kBadP);   // unknown control bit
+    w32(0, 1); w32(4, 1); w32(8, 2); assert(set(cur, 0x4D, 12) == kBadP);   // state bit outside the control mask
+    assert(set(cur, 0x4D, 8) == kLen);
+
+    std::cout << "[x64_hybrid] NtSetInformationProcess: callback, hard error, alignment, priority, affinity, boost, break-on-term, execute flags, mitigation, power throttling, validation OK" << std::endl;
+}
+
 void TestProcessTokenAndSid() {
     using E = X64HybridExecutor;
     E ex;
@@ -5703,6 +5852,7 @@ int main(int argc, char** argv) {
     loc::TestWriteWatch();
     loc::TestOpenProcessAndThread();
     loc::TestProcessTokenAndSid();
+    loc::TestSetInformationProcess();
     std::cout << "[x64_hybrid] all tests passed" << std::endl;
     return 0;
 }
