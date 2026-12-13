@@ -4258,7 +4258,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 12 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 13 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4389,8 +4389,16 @@ void TestAomRetoldPrologue() {
         // the _initterm call: 659,257,230 steps (646,960,297 on the main thread, runnable at the import trampoline), 532 #UD
         // (all C000001D, all NtContinue), 95,768 imports dispatched, 11,973 heap blocks, 8 threads (0x1020 now blocked on its
         // event 0x138 instead of halted). WinMain is not reached (_initterm: 2029/7112, initializer 0x14011aecc).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "mbstowcs_s" &&
-               r.import_caller_rip == 0x143762809ull && r.import_return_address == 0x14376280full);
+        // The UCRT convert family (mbstowcs_s, _mbstowcs_s_l, mbstowcs, wcstombs[_s], mbtowc, wctomb[_s], mbrtowc, wcrtomb[_s],
+        // mbsrtowcs[_s], wcsrtombs[_s] and the _l twins, in x64_shims_locale.cpp over the CTYPE code page; TestMultibyteConvertFamily)
+        // is implemented. The anti-tamper's mbstowcs_s (from 0x143762809, returning to 0x14376280f, in the EnumDisplayMonitors
+        // callback, "C" locale) now returns, and the run goes on ~8.1M steps. New stop: Syscall 0x4 (NtCreateFile) at the
+        // `syscall; ret` gadget 0x4002106f0, "NT namespace of \device\vmsmb not modelled" (\??\GLOBALROOT\device\vmsmb, the Hyper-V
+        // VM-SMB device, probed like the other \.\GLOBALROOT\Device paths), on the main thread inside the same EnumDisplayMonitors
+        // callback: 667,334,289 steps (655,037,356 on the main thread, runnable), 532 #UD (all C000001D, all NtContinue), 96,043 imports
+        // dispatched, 11,980 heap blocks, 8 threads, NtCreateFile opens = 13. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.error.find("vmsmb") != std::string::npos);
+        assert(called("mbstowcs_s"));
         assert(called("GetShellWindow") && called("GetWindowThreadProcessId"));
         assert(called("NtSetInformationProcess") && called("EnumDisplayMonitors") && called("SetConsoleCtrlHandler"));
         assert(called("OpenProcessToken") && !called("GetTokenInformation"));
@@ -4399,7 +4407,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 658500000ull && r.steps < 660000000ull); // every thread
+        assert(r.steps > 666500000ull && r.steps < 668000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4414,7 +4422,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 8); // main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 646000000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 654500000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
@@ -5401,6 +5409,262 @@ void TestStringCaseFamily() {
     std::cout << "[x64_hybrid] UCRT string case family OK" << std::endl;
 }
 
+// UCRT convert family (api-ms-win-crt-convert-l1-1-0 / ucrtbase): mbstowcs_s and its sisters over the CTYPE code page
+// ("C", 1252, UTF-8, 932), with UCRT's return codes (STRUNCATE 80, EINVAL 22, ERANGE 34, EILSEQ 42) and errno.
+void TestMultibyteConvertFamily() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    macky::RegisterX64LocaleShims(ex, macky::ResolveUserLocale("es_CO"));
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("api-ms-win-crt-convert-l1-1-0.dll", fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto call32 = [&](const char* fn, std::initializer_list<uint64_t> args) { return static_cast<int32_t>(call(fn, args)); };
+    auto setloc = [&](const char* name) {
+        ex.WriteMem(kData + 0x40, name, std::strlen(name) + 1);
+        assert(ex.CallGuest(ex.AddImportTrampoline("api-ms-win-crt-locale-l1-1-0.dll", "setlocale"), {0, kData + 0x40}) != 0);
+    };
+    auto errno_va = [&]() { return ex.CallGuest(ex.AddImportTrampoline("ucrtbase.dll", "_errno"), {}); };
+    auto get_errno = [&]() { uint32_t v = 0; ex.ReadU32(errno_va(), v); return static_cast<int>(v); };
+    auto set_errno = [&](int v) { ex.WriteU32(errno_va(), static_cast<uint32_t>(v)); };
+    auto write_c = [&](uint64_t va, const std::string& s) { ex.WriteMem(va, s.c_str(), s.size() + 1); };
+    auto write_w = [&](uint64_t va, const std::u16string& s) { ex.WriteMem(va, s.c_str(), 2 * (s.size() + 1)); };
+    auto read_w = [&](uint64_t va, size_t max = 64) {
+        std::u16string out;
+        for (uint16_t ch = 0; out.size() < max && ex.ReadMem(va, &ch, 2) && ch; va += 2) out.push_back(static_cast<char16_t>(ch));
+        return out;
+    };
+    auto w1 = [&](uint64_t va) { return read_w(va, 1); }; // one unit (the buffer may hold older data after it)
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; ex.ReadU64(va, v); return v; };
+    auto fill = [&](uint64_t va, size_t bytes, uint8_t v) { std::vector<uint8_t> f(bytes, v); ex.WriteMem(va, f.data(), bytes); };
+    constexpr uint64_t kTrunc = ~0ull;
+    const uint64_t ret = kData + 0x100, src = kData + 0x200, dst = kData + 0x400;
+
+    // ---- "C" locale (the CRT's startup state): bytes map one to one ----
+    write_c(src, "AoM Retold");
+    fill(dst, 128, 0xEE);
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, kTrunc}) == 0);
+    assert(rd64(ret) == 11 && read_w(dst) == u"AoM Retold");
+    // size query
+    ex.WriteU64(ret, 99);
+    assert(call32("mbstowcs_s", {ret, 0, 0, src, kTrunc}) == 0 && rd64(ret) == 11);
+    // _TRUNCATE -> STRUNCATE: "AoM" + NUL, count 4
+    fill(dst, 128, 0xEE);
+    assert(call32("mbstowcs_s", {ret, dst, 4, src, kTrunc}) == 80);
+    assert(rd64(ret) == 4 && read_w(dst) == u"AoM");
+    // exact fit with _TRUNCATE is not a truncation
+    assert(call32("mbstowcs_s", {ret, dst, 11, src, kTrunc}) == 0 && rd64(ret) == 11 && read_w(dst) == u"AoM Retold");
+    // buffer too small without _TRUNCATE -> ERANGE, dst[0] = 0, errno ERANGE
+    fill(dst, 128, 0xEE);
+    set_errno(0);
+    assert(call32("mbstowcs_s", {ret, dst, 4, src, 10}) == 34);
+    assert(rd64(ret) == 0 && read_w(dst).empty() && get_errno() == 34);
+    // count smaller than the string: converts count chars + NUL
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, 3}) == 0 && rd64(ret) == 4 && read_w(dst) == u"AoM");
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, 0}) == 0 && rd64(ret) == 1 && read_w(dst).empty());
+    // invalid parameters -> EINVAL
+    set_errno(0);
+    assert(call32("mbstowcs_s", {ret, dst, 16, 0, kTrunc}) == 22 && get_errno() == 22 && rd64(ret) == 0 && read_w(dst).empty());
+    assert(call32("mbstowcs_s", {ret, 0, 16, src, kTrunc}) == 22);
+    assert(call32("mbstowcs_s", {ret, dst, 0, src, kTrunc}) == 22);
+    assert(call32("mbstowcs_s", {0, dst, 16, src, kTrunc}) == 0 && read_w(dst) == u"AoM Retold"); // pReturnValue may be NULL
+    // _l twin with a NULL locale = the current one
+    assert(call32("_mbstowcs_s_l", {ret, dst, 16, src, kTrunc, 0}) == 0 && rd64(ret) == 11);
+    // high bytes are their own wchar_t in "C"; wide values above 0xFF do not convert
+    write_c(src, "\xE9\xFF");
+    assert(call32("mbstowcs_s", {ret, dst, 8, src, kTrunc}) == 0 && read_w(dst) == u"\u00E9\u00FF");
+    write_w(src, u"a\u00E9");
+    assert(call32("wcstombs_s", {ret, dst, 8, src, kTrunc}) == 0 && rd64(ret) == 3 && ex.ReadCString(dst, 8) == "a\xE9");
+    write_w(src, u"a\u20AC");
+    set_errno(0);
+    assert(call32("wcstombs_s", {ret, dst, 8, src, kTrunc}) == 42 && get_errno() == 42 && rd64(ret) == 0 && ex.ReadCString(dst, 8).empty());
+
+    // ---- wcstombs_s ----
+    write_w(src, u"Retold");
+    fill(dst, 128, 0xEE);
+    assert(call32("wcstombs_s", {ret, dst, 16, src, kTrunc}) == 0 && rd64(ret) == 7 && ex.ReadCString(dst, 16) == "Retold");
+    ex.WriteU64(ret, 99);
+    assert(call32("wcstombs_s", {ret, 0, 0, src, kTrunc}) == 0 && rd64(ret) == 7);
+    assert(call32("wcstombs_s", {ret, dst, 4, src, kTrunc}) == 80 && rd64(ret) == 4 && ex.ReadCString(dst, 16) == "Ret");
+    set_errno(0);
+    assert(call32("wcstombs_s", {ret, dst, 4, src, 6}) == 34 && get_errno() == 34 && ex.ReadCString(dst, 16).empty());
+    assert(call32("wcstombs_s", {ret, dst, 16, src, 2}) == 0 && rd64(ret) == 3 && ex.ReadCString(dst, 16) == "Re");
+    assert(call32("wcstombs_s", {ret, dst, 16, 0, kTrunc}) == 22 && call32("wcstombs_s", {ret, 0, 4, src, kTrunc}) == 22);
+    assert(call32("_wcstombs_s_l", {ret, dst, 16, src, kTrunc, 0}) == 0 && ex.ReadCString(dst, 16) == "Retold");
+
+    // ---- non-_s: mbstowcs / wcstombs (and _l) ----
+    write_c(src, "hello");
+    fill(dst, 64, 0xEE);
+    assert(call("mbstowcs", {dst, src, 16}) == 5 && read_w(dst) == u"hello");
+    assert(call("mbstowcs", {0, src, 0}) == 5);
+    fill(dst, 64, 0xEE);
+    assert(call("mbstowcs", {dst, src, 3}) == 3);
+    uint16_t u3 = 0;
+    ex.ReadMem(dst + 6, &u3, 2);
+    assert(u3 == 0xEEEE); // no NUL when len is reached
+    assert(call("_mbstowcs_l", {dst, src, 16, 0}) == 5);
+    assert(call("mbstowcs", {dst, 0, 16}) == kTrunc && get_errno() == 22);
+    write_w(src, u"world");
+    assert(call("wcstombs", {dst, src, 16}) == 5 && ex.ReadCString(dst, 16) == "world");
+    assert(call("wcstombs", {0, src, 0}) == 5 && call("_wcstombs_l", {dst, src, 3, 0}) == 3);
+    write_w(src, u"\u20AC");
+    set_errno(0);
+    assert(call("wcstombs", {dst, src, 16}) == kTrunc && get_errno() == 42);
+
+    // ---- mbtowc / wctomb (C locale) ----
+    write_c(src, "Zx");
+    assert(call32("mbtowc", {dst, src, 2}) == 1 && w1(dst) == u"Z");
+    assert(call32("mbtowc", {dst, 0, 2}) == 0 && call32("mbtowc", {dst, src, 0}) == 0);
+    write_c(src, "");
+    assert(call32("mbtowc", {dst, src, 1}) == 0);
+    assert(call32("_mbtowc_l", {dst, src + 0, 1, 0}) == 0);
+    fill(dst, 16, 0);
+    assert(call32("wctomb", {dst, 'Q'}) == 1 && ex.ReadCString(dst, 4) == "Q");
+    assert(call32("wctomb", {0, 'Q'}) == 0);
+    set_errno(0);
+    assert(call32("wctomb", {dst, 0x20AC}) == -1 && get_errno() == 42);
+    assert(call32("_wctomb_l", {dst, 'R', 0}) == 1);
+    ex.WriteU32(kData + 0x300, 0xABCD);
+    assert(call32("wctomb_s", {kData + 0x300, dst, 4, 'S'}) == 0 && ex.ReadCString(dst, 4) == "S");
+    uint32_t pr = 0;
+    ex.ReadU32(kData + 0x300, pr);
+    assert(pr == 1);
+    assert(call32("wctomb_s", {kData + 0x300, 0, 0, 'S'}) == 0);
+    ex.ReadU32(kData + 0x300, pr);
+    assert(pr == 0);
+    assert(call32("wctomb_s", {kData + 0x300, 0, 4, 'S'}) == 22 && call32("wctomb_s", {kData + 0x300, dst, 0, 'S'}) == 22);
+    assert(call32("wctomb_s", {kData + 0x300, dst, 4, 0x20AC}) == 42);
+    ex.ReadU32(kData + 0x300, pr);
+    assert(pr == 0xFFFFFFFFu);
+    assert(call32("_wctomb_s_l", {kData + 0x300, dst, 4, 'T', 0}) == 0);
+
+    // ---- Windows-1252 ----
+    setloc(".1252");
+    write_w(src, u"\u20AC \u00E9\u00F1");
+    assert(call32("wcstombs_s", {ret, dst, 16, src, kTrunc}) == 0 && rd64(ret) == 5 && ex.ReadCString(dst, 16) == "\x80 \xE9\xF1");
+    write_c(src, "\x80 \xE9\xF1");
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, kTrunc}) == 0 && read_w(dst) == u"\u20AC \u00E9\u00F1");
+    write_w(src, u"\u4E2D"); // not in 1252: no best-fit '?', EILSEQ
+    assert(call32("wcstombs_s", {ret, dst, 16, src, kTrunc}) == 42);
+    write_c(src, "\x81"); // undefined byte
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, kTrunc}) == 42);
+    fill(dst, 16, 0);
+    assert(call32("wctomb", {dst, 0x20AC}) == 1 && ex.ReadCString(dst, 4) == "\x80");
+    assert(call32("mbtowc", {dst, src + 0x0, 1}) == -1);
+    write_c(src, "\xE9");
+    assert(call32("mbtowc", {dst, src, 1}) == 1 && w1(dst) == u"\u00E9");
+
+    // ---- UTF-8 ----
+    setloc(".65001");
+    const std::u16string mix = u"a\u00E9\u20AC\U0001F600";
+    const std::string mix8 = "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80";
+    write_c(src, mix8);
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, kTrunc}) == 0 && rd64(ret) == 6 && read_w(dst) == mix);
+    assert(call32("mbstowcs_s", {ret, 0, 0, src, kTrunc}) == 0 && rd64(ret) == 6);
+    // truncation never splits the surrogate pair
+    fill(dst, 64, 0xEE);
+    assert(call32("mbstowcs_s", {ret, dst, 5, src, kTrunc}) == 80 && rd64(ret) == 4 && read_w(dst) == u"a\u00E9\u20AC");
+    write_w(src, mix);
+    assert(call32("wcstombs_s", {ret, dst, 32, src, kTrunc}) == 0 && rd64(ret) == mix8.size() + 1 && ex.ReadCString(dst, 32) == mix8);
+    assert(call32("wcstombs_s", {ret, 0, 0, src, kTrunc}) == 0 && rd64(ret) == mix8.size() + 1);
+    // bytes: "a" + 2 + 3 = 6 fit in 7 (with NUL), the 4-byte emoji does not -> STRUNCATE, whole characters only
+    assert(call32("wcstombs_s", {ret, dst, 8, src, kTrunc}) == 80 && rd64(ret) == 7 && ex.ReadCString(dst, 8) == mix8.substr(0, 6));
+    assert(call32("wcstombs_s", {ret, dst, 4, src, 100}) == 34);
+    write_w(src, u"\xD83D"); // lone high surrogate
+    assert(call32("wcstombs_s", {ret, dst, 8, src, kTrunc}) == 42);
+    write_c(src, "\xC3\x28"); // invalid sequence
+    assert(call32("mbstowcs_s", {ret, dst, 8, src, kTrunc}) == 42);
+    write_c(src, "\xC0\xAF"); // overlong
+    assert(call32("mbstowcs_s", {ret, dst, 8, src, kTrunc}) == 42);
+    write_c(src, "\xE2\x82"); // truncated at the NUL
+    assert(call32("mbstowcs_s", {ret, dst, 8, src, kTrunc}) == 42);
+    // mbtowc / wctomb
+    write_c(src, "\xE2\x82\xAC");
+    assert(call32("mbtowc", {dst, src, 3}) == 3 && w1(dst) == u"\u20AC");
+    assert(call32("mbtowc", {dst, src, 2}) == -1); // incomplete: UCRT's mbtowc has no "need more" result
+    fill(dst, 16, 0);
+    assert(call32("wctomb", {dst, 0x20AC}) == 3 && ex.ReadCString(dst, 8) == "\xE2\x82\xAC");
+    assert(call32("wctomb_s", {kData + 0x300, dst, 2, 0x20AC}) == 34);
+    assert(call32("wctomb_s", {kData + 0x300, dst, 3, 0x20AC}) == 0);
+    ex.ReadU32(kData + 0x300, pr);
+    assert(pr == 3);
+    assert(call32("wctomb", {dst, 0xD800}) == -1);
+
+    // ---- restartable: mbrtowc / wcrtomb (UTF-8) ----
+    const uint64_t ps = kData + 0x600;
+    fill(ps, 8, 0);
+    write_c(src, "\xE2\x82\xAC");
+    assert(call("mbrtowc", {dst, src, 1, ps}) == kTrunc - 1); // (size_t)-2: incomplete
+    assert(call("mbrtowc", {dst, src + 1, 2, ps}) == 2 && w1(dst) == u"\u20AC");
+    write_c(src, "\xF0\x9F\x98\x80");
+    fill(ps, 8, 0);
+    assert(call("mbrtowc", {dst, src, 4, ps}) == 4 && w1(dst) == std::u16string(u"\U0001F600").substr(0, 1));
+    assert(call("mbrtowc", {dst, src, 4, ps}) == kTrunc - 2 && w1(dst) == std::u16string(u"\U0001F600").substr(1, 1)); // (size_t)-3: pending low half
+    write_c(src, "A");
+    assert(call("mbrtowc", {dst, src, 1, ps}) == 1 && w1(dst) == u"A");
+    write_c(src, "");
+    assert(call("mbrtowc", {dst, src, 1, ps}) == 0);
+    assert(call("mbrtowc", {dst, src, 0, ps}) == kTrunc - 1);
+    write_c(src, "\xC3\x28");
+    set_errno(0);
+    assert(call("mbrtowc", {dst, src, 2, ps}) == kTrunc && get_errno() == 42);
+    assert(call("mbrtowc", {0, 0, 0, 0}) == 0); // s == NULL resets the (internal) state
+    // wcrtomb
+    fill(ps, 8, 0);
+    assert(call("wcrtomb", {dst, 0x20AC, ps}) == 3 && ex.ReadCString(dst, 8) == "\xE2\x82\xAC");
+    assert(call("wcrtomb", {dst, 0xD83D, ps}) == 0);
+    assert(call("wcrtomb", {dst, 0xDE00, ps}) == 4 && ex.ReadCString(dst, 8) == "\xF0\x9F\x98\x80");
+    assert(call("wcrtomb", {dst, 0xDE00, ps}) == kTrunc); // lone low surrogate
+    assert(call("wcrtomb", {0, 'x', ps}) == 1);
+    assert(call("wcrtomb", {dst, 'x', 0}) == 1);
+    ex.WriteU64(ret, 99);
+    fill(dst, 16, 0);
+    assert(call32("wcrtomb_s", {ret, dst, 8, 0xE9, ps}) == 0 && rd64(ret) == 2 && ex.ReadCString(dst, 8) == "\xC3\xA9");
+    assert(call32("wcrtomb_s", {ret, dst, 1, 0xE9, ps}) == 34);
+    assert(call32("wcrtomb_s", {ret, 0, 4, 0xE9, ps}) == 22);
+
+    // ---- string forms: mbsrtowcs / wcsrtombs (+ _s) ----
+    const uint64_t pp = kData + 0x640;
+    write_c(src, "pointer");
+    ex.WriteU64(pp, src);
+    assert(call("mbsrtowcs", {dst, pp, 3, 0}) == 3 && rd64(pp) == src + 3 && read_w(dst, 3) == u"poi");
+    assert(call("mbsrtowcs", {dst, pp, 16, 0}) == 4 && rd64(pp) == 0 && read_w(dst) == u"nter"); // reached the NUL: *src = NULL
+    ex.WriteU64(pp, src);
+    assert(call("mbsrtowcs", {0, pp, 0, 0}) == 7 && rd64(pp) == src); // a size query leaves *src alone
+    ex.WriteU64(pp, src);
+    assert(call32("mbsrtowcs_s", {ret, dst, 16, pp, kTrunc, 0}) == 0 && rd64(ret) == 8 && rd64(pp) == 0 && read_w(dst) == u"pointer");
+    ex.WriteU64(pp, src);
+    assert(call32("mbsrtowcs_s", {ret, dst, 4, pp, kTrunc, 0}) == 80 && rd64(ret) == 4 && rd64(pp) == src + 3 && read_w(dst) == u"poi");
+    write_w(src, u"wide");
+    ex.WriteU64(pp, src);
+    assert(call("wcsrtombs", {dst, pp, 16, 0}) == 4 && rd64(pp) == 0 && ex.ReadCString(dst, 8) == "wide");
+    ex.WriteU64(pp, src);
+    assert(call("wcsrtombs", {0, pp, 0, 0}) == 4 && rd64(pp) == src);
+    assert(call32("wcsrtombs_s", {ret, dst, 3, pp, kTrunc, 0}) == 80 && rd64(ret) == 3 && rd64(pp) == src + 4 && ex.ReadCString(dst, 8) == "wi");
+    assert(call32("wcsrtombs_s", {ret, dst, 16, 0, kTrunc, 0}) == 22);
+
+    // ---- Shift-JIS (double byte) ----
+    setloc(".932");
+    write_c(src, "A\x82\xA0\xB1"); // 'A', HIRAGANA A (82 A0), half-width KATAKANA KO (B1)
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, kTrunc}) == 0 && read_w(dst) == u"A\u3042\uFF71");
+    write_w(src, u"A\u3042");
+    assert(call32("wcstombs_s", {ret, dst, 16, src, kTrunc}) == 0 && rd64(ret) == 4 && ex.ReadCString(dst, 8) == "A\x82\xA0");
+    assert(call32("wcstombs_s", {ret, dst, 3, src, kTrunc}) == 80 && ex.ReadCString(dst, 8) == "A"); // a double-byte char never splits
+    write_c(src, "\x82");
+    assert(call32("mbstowcs_s", {ret, dst, 16, src, kTrunc}) == 42); // lead byte at the NUL
+
+    std::cout << "[x64_hybrid] UCRT multibyte <-> wide convert family OK" << std::endl;
+}
+
 void TestNtVolumeAndIoctl() {
     using E = X64HybridExecutor;
     E ex;
@@ -6146,6 +6410,7 @@ int main(int argc, char** argv) {
     loc::TestGuestLcid();
     loc::TestCrtUtilities();
     loc::TestStringCaseFamily();
+    loc::TestMultibyteConvertFamily();
     loc::TestNtVolumeAndIoctl();
     loc::TestVolumeEnumAndComputerName();
     loc::TestWriteWatch();

@@ -799,6 +799,220 @@ Obj* ObjFromLocale(State& st, E& e, uint64_t locale) {
     return CurrentObj(st, e);
 }
 
+// ---- multibyte <-> wide (UCRT convert family) -----------------------------------------------------------------------
+// One code page decides everything: 0 = the "C" locale (every byte is its own wchar_t, wide values above 0xFF do not
+// convert), 65001 = UTF-8, a single-byte page (table from CoreFoundation, built once) or a double-byte page (CF per
+// character). Invalid input is never replaced: it fails with EILSEQ, as UCRT's MB_ERR_INVALID_CHARS / no-best-fit calls.
+
+constexpr int kEilseq = 42;
+constexpr int kStrunc = 80;
+constexpr uint64_t kSizeMax = ~0ull;
+
+struct SbTable {
+    uint16_t to_wide[256] = {};
+    std::unordered_map<uint16_t, uint8_t> to_byte;
+};
+
+const SbTable& SingleByteTable(uint32_t cp) {
+    static std::mutex m;
+    static std::map<uint32_t, std::unique_ptr<SbTable>> tables;
+    std::lock_guard<std::mutex> lock(m);
+    auto& t = tables[cp];
+    if (!t) {
+        t = std::make_unique<SbTable>();
+        for (unsigned b = 0; b < 256; ++b) {
+            const uint32_t u = ByteToUnicode(cp, b);
+            t->to_wide[b] = static_cast<uint16_t>(b < 0x80 ? b : u);
+            if (t->to_wide[b] && !t->to_byte.count(t->to_wide[b])) t->to_byte[t->to_wide[b]] = static_cast<uint8_t>(b);
+        }
+        t->to_byte[0] = 0;
+    }
+    return *t;
+}
+
+bool IsLeadByte(uint32_t cp, unsigned b) {
+    if (cp == 932) return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC);
+    return b >= 0x81 && b <= 0xFE;
+}
+
+// Decodes one character from p[0..avail). 0 = ok (out[0..nout), used bytes), -1 = invalid, -2 = incomplete.
+int DecodeOne(uint32_t cp, const uint8_t* p, size_t avail, uint16_t out[2], int& nout, size_t& used) {
+    nout = 1;
+    used = 1;
+    if (avail == 0) return -2;
+    const unsigned b = p[0];
+    if (cp == 65001) {
+        if (b < 0x80) { out[0] = static_cast<uint16_t>(b); return 0; }
+        int len = b >= 0xF0 && b <= 0xF4 ? 4 : b >= 0xE0 && b <= 0xEF ? 3 : b >= 0xC2 && b <= 0xDF ? 2 : 0;
+        if (!len) return -1;
+        uint32_t c = b & (0x3F >> (len - 1));
+        for (int i = 1; i < len; ++i) {
+            if (static_cast<size_t>(i) >= avail) return -2;
+            if ((p[i] & 0xC0) != 0x80) return -1;
+            c = (c << 6) | (p[i] & 0x3F);
+            if (i == 1 && ((len == 3 && ((b == 0xE0 && p[1] < 0xA0) || (b == 0xED && p[1] > 0x9F))) ||
+                           (len == 4 && ((b == 0xF0 && p[1] < 0x90) || (b == 0xF4 && p[1] > 0x8F))))) return -1;
+        }
+        used = static_cast<size_t>(len);
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            out[0] = static_cast<uint16_t>(0xD800 + (c >> 10));
+            out[1] = static_cast<uint16_t>(0xDC00 + (c & 0x3FF));
+            nout = 2;
+        } else {
+            out[0] = static_cast<uint16_t>(c);
+        }
+        return 0;
+    }
+    if (cp == 0) { out[0] = static_cast<uint16_t>(b); return 0; }
+    if (b < 0x80) { out[0] = static_cast<uint16_t>(b); return 0; }
+    if (MbCurMax(cp) == 1) {
+        const uint16_t u = SingleByteTable(cp).to_wide[b];
+        if (!u) return -1;
+        out[0] = u;
+        return 0;
+    }
+    const CFStringEncoding enc = CFStringConvertWindowsCodepageToEncoding(cp);
+    if (enc == kCFStringEncodingInvalidId) return -1;
+    size_t want = 1;
+    if (IsLeadByte(cp, b)) {
+        if (avail < 2) return -2;
+        want = 2;
+    }
+    CFStringRef s = CFStringCreateWithBytes(kCFAllocatorDefault, p, static_cast<CFIndex>(want), enc, false);
+    int rc = -1;
+    if (s && CFStringGetLength(s) == 1) { out[0] = CFStringGetCharacterAtIndex(s, 0); used = want; rc = 0; }
+    if (s) CFRelease(s);
+    return rc;
+}
+
+// Encodes one character (w[0], or the pair w[0..1] when w[0] is a high surrogate and avail >= 2). 0 = ok, -1 = invalid.
+int EncodeOne(uint32_t cp, const uint16_t* w, size_t avail, uint8_t out[8], size_t& nout, size_t& used) {
+    used = 1;
+    nout = 1;
+    const uint32_t u = w[0];
+    const bool high = u >= 0xD800 && u < 0xDC00, low = u >= 0xDC00 && u < 0xE000;
+    if (cp == 65001) {
+        uint32_t c = u;
+        if (low) return -1;
+        if (high) {
+            if (avail < 2 || w[1] < 0xDC00 || w[1] >= 0xE000) return -1;
+            c = 0x10000 + ((u - 0xD800) << 10) + (w[1] - 0xDC00);
+            used = 2;
+        }
+        if (c < 0x80) { out[0] = static_cast<uint8_t>(c); }
+        else if (c < 0x800) { out[0] = static_cast<uint8_t>(0xC0 | (c >> 6)); out[1] = static_cast<uint8_t>(0x80 | (c & 63)); nout = 2; }
+        else if (c < 0x10000) { out[0] = static_cast<uint8_t>(0xE0 | (c >> 12)); out[1] = static_cast<uint8_t>(0x80 | ((c >> 6) & 63)); out[2] = static_cast<uint8_t>(0x80 | (c & 63)); nout = 3; }
+        else { out[0] = static_cast<uint8_t>(0xF0 | (c >> 18)); out[1] = static_cast<uint8_t>(0x80 | ((c >> 12) & 63)); out[2] = static_cast<uint8_t>(0x80 | ((c >> 6) & 63)); out[3] = static_cast<uint8_t>(0x80 | (c & 63)); nout = 4; }
+        return 0;
+    }
+    if (high || low) return -1;
+    if (u < 0x80) { out[0] = static_cast<uint8_t>(u); return 0; }
+    if (cp == 0) {
+        if (u > 0xFF) return -1;
+        out[0] = static_cast<uint8_t>(u);
+        return 0;
+    }
+    if (MbCurMax(cp) == 1) {
+        const SbTable& t = SingleByteTable(cp);
+        const auto it = t.to_byte.find(static_cast<uint16_t>(u));
+        if (it == t.to_byte.end()) return -1;
+        out[0] = it->second;
+        return 0;
+    }
+    const CFStringEncoding enc = CFStringConvertWindowsCodepageToEncoding(cp);
+    if (enc == kCFStringEncodingInvalidId) return -1;
+    const UniChar ch = static_cast<UniChar>(u);
+    CFStringRef s = CFStringCreateWithCharacters(kCFAllocatorDefault, &ch, 1);
+    CFIndex got = 0;
+    UInt8 tmp[8];
+    int rc = -1;
+    if (s && CFStringGetBytes(s, CFRangeMake(0, 1), enc, 0, false, tmp, 8, &got) == 1 && got >= 1 && got <= 2) {
+        std::memcpy(out, tmp, static_cast<size_t>(got));
+        nout = static_cast<size_t>(got);
+        rc = 0;
+    }
+    if (s) CFRelease(s);
+    return rc;
+}
+
+// Reads guest memory a few dozen bytes at a time (a string may end right before an unmapped page).
+class GuestReader {
+public:
+    GuestReader(const E& e, uint64_t va, size_t unit) : e_(e), va_(va), unit_(unit) {}
+    // Element i (a byte or a 16-bit unit); 0 when unreadable (it ends the string).
+    uint32_t At(size_t i) {
+        if (i < base_ || i >= base_ + n_) Fill(i);
+        if (i < base_ || i >= base_ + n_) return 0;
+        const size_t o = (i - base_) * unit_;
+        return unit_ == 1 ? buf_[o] : static_cast<uint32_t>(buf_[o] | (buf_[o + 1] << 8));
+    }
+private:
+    void Fill(size_t i) {
+        base_ = i;
+        n_ = 0;
+        for (size_t chunk : {size_t(32), size_t(1)}) {
+            if (e_.ReadMem(va_ + i * unit_, buf_, chunk * unit_)) { n_ = chunk; return; }
+        }
+    }
+    const E& e_;
+    uint64_t va_;
+    size_t unit_;
+    uint8_t buf_[64] = {};
+    size_t base_ = 0, n_ = 0;
+};
+
+struct ConvResult {
+    int err = 0;             // 0 or kEilseq
+    size_t src_used = 0;     // source elements consumed (bytes for mb->wide, 16-bit units for wide->mb)
+    bool terminated = false; // stopped at the source's NUL (not consumed), within the limit
+};
+
+// Source: NUL-terminated multibyte at s; stops after `limit` wide units (SIZE_MAX = no limit) or at a character that no longer fits.
+ConvResult MbToWide(const E& e, uint32_t cp, uint64_t s, uint64_t limit, std::u16string& out) {
+    ConvResult r;
+    GuestReader rd(e, s, 1);
+    const size_t maxb = static_cast<size_t>(MbCurMax(cp));
+    while (true) {
+        const uint8_t b0 = static_cast<uint8_t>(rd.At(r.src_used));
+        if (b0 == 0) { r.terminated = true; break; }
+        if (out.size() >= limit) break;
+        uint8_t buf[4];
+        size_t avail = 0;
+        for (; avail < maxb; ++avail) {
+            const uint8_t b = static_cast<uint8_t>(rd.At(r.src_used + avail));
+            if (b == 0) break;
+            buf[avail] = b;
+        }
+        uint16_t w[2];
+        int n = 0;
+        size_t used = 0;
+        if (DecodeOne(cp, buf, avail, w, n, used) != 0) { r.err = kEilseq; break; }
+        if (out.size() + static_cast<size_t>(n) > limit) break;
+        for (int i = 0; i < n; ++i) out.push_back(static_cast<char16_t>(w[i]));
+        r.src_used += used;
+    }
+    return r;
+}
+
+// Source: NUL-terminated wide string at s; stops after `limit` bytes or at a character that no longer fits.
+ConvResult WideToMb(const E& e, uint32_t cp, uint64_t s, uint64_t limit, std::string& out) {
+    ConvResult r;
+    GuestReader rd(e, s, 2);
+    while (true) {
+        const uint16_t w0 = static_cast<uint16_t>(rd.At(r.src_used));
+        if (w0 == 0) { r.terminated = true; break; }
+        const uint16_t w[2] = {w0, static_cast<uint16_t>(rd.At(r.src_used + 1))};
+        uint8_t b[8];
+        size_t n = 0, used = 0;
+        if (EncodeOne(cp, w, w[1] ? 2 : 1, b, n, used) != 0) { r.err = kEilseq; break; }
+        if (out.size() + n > limit) break;
+        out.append(reinterpret_cast<const char*>(b), n);
+        r.src_used += used;
+    }
+    return r;
+}
+
 // ---- LCTYPE values ---------------------------------------------------------------------------------------------------
 
 constexpr uint32_t kLocaleReturnNumber = 0x20000000;
@@ -1484,6 +1698,254 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
     };
     reg("_strtoi64_l", [strtoll_impl](X64CpuState& cpu, E& e) { strtoll_impl(cpu, e, false); return true; });
     reg("_strtoui64_l", [strtoll_impl](X64CpuState& cpu, E& e) { strtoll_impl(cpu, e, true); return true; });
+
+    // ======================================================================================================
+    // api-ms-win-crt-convert: multibyte <-> wide through the locale's code page (mbstowcs_s family, mbtowc, wctomb,
+    // the restartable mbrtowc / wcrtomb / *srto* ones). Registered by name, so api-ms-win-crt-convert-l1-1-0.dll and
+    // ucrtbase.dll resolve the same shims. The code page is the CTYPE category's (0 = "C": every byte is a wchar_t).
+    // ======================================================================================================
+
+    auto cp_of = [](Obj* o) -> uint32_t { return o ? o->codepage : 0; };
+    auto sret = [](X64CpuState& cpu, int v) { Ret(cpu, static_cast<uint32_t>(v)); return true; }; // int result
+    auto zret = [](X64CpuState& cpu, uint64_t v) { Ret(cpu, v); return true; };                   // size_t result
+    auto put_units = [](E& e, uint64_t va, const std::u16string& w) { return e.WriteMem(va, w.c_str(), 2 * (w.size() + 1)); };
+    auto put_bytes = [](E& e, uint64_t va, const std::string& s) { return e.WriteMem(va, s.c_str(), s.size() + 1); };
+
+    // mbstowcs_s / wcstombs_s / mbsrtowcs_s / wcsrtombs_s. srcpp != 0: `src` is a pointer to the source pointer, which is
+    // advanced (NULL once the whole string was converted) when a destination is given.
+    auto conv_s = [st, cp_of, sret, put_units, put_bytes](X64CpuState& cpu, E& e, bool to_wide, uint64_t ret_va, uint64_t dst, uint64_t size,
+                                                          uint64_t src, uint64_t count, Obj* o, bool srcpp) {
+        auto fail = [&](int code) { SetErrno(*st, e, code); return sret(cpu, code); };
+        if (!((dst != 0 && size > 0) || (dst == 0 && size == 0))) return fail(kEinval);
+        if (dst) e.WriteMem(dst, "\0\0", to_wide ? 2 : 1);
+        if (ret_va) e.WriteU64(ret_va, 0);
+        uint64_t s = src;
+        if (srcpp && !e.ReadU64(src, s)) s = 0;
+        if (!s) return fail(kEinval);
+        const bool trunc = count == kSizeMax;
+        const uint64_t limit = dst == 0 ? kSizeMax : (trunc ? size - 1 : std::min(count, size));
+        std::u16string w;
+        std::string b;
+        const ConvResult r = to_wide ? MbToWide(e, cp_of(o), s, limit, w) : WideToMb(e, cp_of(o), s, limit, b);
+        const uint64_t k = to_wide ? w.size() : b.size();
+        if (r.err) {
+            if (srcpp && dst) e.WriteU64(src, s + r.src_used * (to_wide ? 1 : 2));
+            return fail(r.err);
+        }
+        if (dst == 0) { // size query: elements needed, NUL included
+            if (ret_va) e.WriteU64(ret_va, k + 1);
+            return sret(cpu, 0);
+        }
+        int result = 0;
+        if (r.terminated) {
+            if (k + 1 > size) result = kErange;
+        } else if (trunc) {
+            result = kStrunc;
+        } else if (count >= size) {
+            result = kErange;
+        }
+        if (result == kErange) return fail(kErange);
+        if (to_wide) put_units(e, dst, w); else put_bytes(e, dst, b);
+        if (ret_va) e.WriteU64(ret_va, k + 1);
+        if (srcpp) e.WriteU64(src, r.terminated ? 0 : s + r.src_used * (to_wide ? 1 : 2));
+        return sret(cpu, result);
+    };
+    reg("mbstowcs_s", [conv_s, st](X64CpuState& cpu, E& e) { return conv_s(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4), CurrentObj(*st, e), false); });
+    reg("_mbstowcs_s_l", [conv_s, st](X64CpuState& cpu, E& e) { return conv_s(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4), ObjFromLocale(*st, e, e.Arg(5)), false); });
+    reg("wcstombs_s", [conv_s, st](X64CpuState& cpu, E& e) { return conv_s(cpu, e, false, e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4), CurrentObj(*st, e), false); });
+    reg("_wcstombs_s_l", [conv_s, st](X64CpuState& cpu, E& e) { return conv_s(cpu, e, false, e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4), ObjFromLocale(*st, e, e.Arg(5)), false); });
+    reg("mbsrtowcs_s", [conv_s, st](X64CpuState& cpu, E& e) { return conv_s(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4), CurrentObj(*st, e), true); });
+    reg("wcsrtombs_s", [conv_s, st](X64CpuState& cpu, E& e) { return conv_s(cpu, e, false, e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4), CurrentObj(*st, e), true); });
+
+    // mbstowcs / wcstombs / mbsrtowcs / wcsrtombs: no size check beyond `len`, -1 (size_t) + errno on failure.
+    auto conv = [st, cp_of, zret, put_units, put_bytes](X64CpuState& cpu, E& e, bool to_wide, uint64_t dst, uint64_t src, uint64_t len, Obj* o, bool srcpp) {
+        auto fail = [&](int code) { SetErrno(*st, e, code); return zret(cpu, kSizeMax); };
+        uint64_t s = src;
+        if (srcpp && !e.ReadU64(src, s)) s = 0;
+        if (!s) return fail(kEinval);
+        if (dst && len == 0) return zret(cpu, 0);
+        std::u16string w;
+        std::string b;
+        const uint64_t limit = dst ? len : kSizeMax;
+        const ConvResult r = to_wide ? MbToWide(e, cp_of(o), s, limit, w) : WideToMb(e, cp_of(o), s, limit, b);
+        const uint64_t k = to_wide ? w.size() : b.size();
+        const uint64_t step = to_wide ? 1 : 2;
+        if (r.err) {
+            if (srcpp && dst) e.WriteU64(src, s + r.src_used * step);
+            return fail(r.err);
+        }
+        if (dst) {
+            const bool nul = r.terminated && k < len;
+            if (to_wide) e.WriteMem(dst, w.data(), 2 * w.size()); else e.WriteMem(dst, b.data(), b.size());
+            if (nul) e.WriteMem(dst + k * (to_wide ? 2 : 1), "\0\0", to_wide ? 2 : 1);
+            if (srcpp) e.WriteU64(src, nul ? 0 : s + r.src_used * step);
+        }
+        return zret(cpu, k);
+    };
+    reg("mbstowcs", [conv, st](X64CpuState& cpu, E& e) { return conv(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), CurrentObj(*st, e), false); });
+    reg("_mbstowcs_l", [conv, st](X64CpuState& cpu, E& e) { return conv(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), ObjFromLocale(*st, e, e.Arg(3)), false); });
+    reg("wcstombs", [conv, st](X64CpuState& cpu, E& e) { return conv(cpu, e, false, e.Arg(0), e.Arg(1), e.Arg(2), CurrentObj(*st, e), false); });
+    reg("_wcstombs_l", [conv, st](X64CpuState& cpu, E& e) { return conv(cpu, e, false, e.Arg(0), e.Arg(1), e.Arg(2), ObjFromLocale(*st, e, e.Arg(3)), false); });
+    reg("mbsrtowcs", [conv, st](X64CpuState& cpu, E& e) { return conv(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), CurrentObj(*st, e), true); });
+    reg("wcsrtombs", [conv, st](X64CpuState& cpu, E& e) { return conv(cpu, e, false, e.Arg(0), e.Arg(1), e.Arg(2), CurrentObj(*st, e), true); });
+
+    // int mbtowc(wchar_t* pwc, const char* s, size_t n): stateless; a 4-byte UTF-8 character yields its high surrogate.
+    auto mbtowc_impl = [st, cp_of, sret](X64CpuState& cpu, E& e, uint64_t pwc, uint64_t s, uint64_t n, Obj* o) {
+        if (!s || n == 0) return sret(cpu, 0);
+        const uint32_t cp = cp_of(o);
+        uint8_t buf[4];
+        size_t avail = 0;
+        const size_t cap = static_cast<size_t>(std::min<uint64_t>(n, static_cast<uint64_t>(MbCurMax(cp))));
+        for (; avail < cap; ++avail) {
+            if (!e.ReadMem(s + avail, &buf[avail], 1) || buf[avail] == 0) break;
+        }
+        if (avail == 0) { // NUL (or unreadable)
+            const uint16_t z = 0;
+            if (pwc) e.WriteMem(pwc, &z, 2);
+            return sret(cpu, 0);
+        }
+        uint16_t w[2];
+        int cnt = 0;
+        size_t used = 0;
+        if (DecodeOne(cp, buf, avail, w, cnt, used) != 0) { SetErrno(*st, e, kEilseq); return sret(cpu, -1); }
+        if (pwc) e.WriteMem(pwc, &w[0], 2);
+        return sret(cpu, static_cast<int>(used));
+    };
+    reg("mbtowc", [mbtowc_impl, st](X64CpuState& cpu, E& e) { return mbtowc_impl(cpu, e, e.Arg(0), e.Arg(1), e.Arg(2), CurrentObj(*st, e)); });
+    reg("_mbtowc_l", [mbtowc_impl, st](X64CpuState& cpu, E& e) { return mbtowc_impl(cpu, e, e.Arg(0), e.Arg(1), e.Arg(2), ObjFromLocale(*st, e, e.Arg(3))); });
+
+    // int wctomb(char* mbchar, wchar_t wc) and wctomb_s(int* pRet, char* mbchar, size_t size, wchar_t wc).
+    auto wctomb_impl = [st, cp_of, sret](X64CpuState& cpu, E& e, bool secure, uint64_t pret, uint64_t dst, uint64_t size, uint16_t wc, Obj* o) {
+        if (secure && !((dst == 0 && size == 0) || (dst != 0 && size > 0))) { SetErrno(*st, e, kEinval); return sret(cpu, kEinval); }
+        if (secure && pret) e.WriteU32(pret, 0);
+        if (!dst) return sret(cpu, 0);
+        uint8_t b[8];
+        size_t n = 0, used = 0;
+        const uint16_t w[2] = {wc, 0};
+        if (EncodeOne(cp_of(o), w, 1, b, n, used) != 0) {
+            if (secure && pret) e.WriteU32(pret, static_cast<uint32_t>(-1));
+            SetErrno(*st, e, kEilseq);
+            return secure ? sret(cpu, kEilseq) : sret(cpu, -1);
+        }
+        if (secure && n > size) { SetErrno(*st, e, kErange); return sret(cpu, kErange); }
+        e.WriteMem(dst, b, n);
+        if (secure && pret) e.WriteU32(pret, static_cast<uint32_t>(n));
+        return secure ? sret(cpu, 0) : sret(cpu, static_cast<int>(n));
+    };
+    reg("wctomb", [wctomb_impl, st](X64CpuState& cpu, E& e) { return wctomb_impl(cpu, e, false, 0, e.Arg(0), 8, static_cast<uint16_t>(e.Arg(1)), CurrentObj(*st, e)); });
+    reg("_wctomb_l", [wctomb_impl, st](X64CpuState& cpu, E& e) { return wctomb_impl(cpu, e, false, 0, e.Arg(0), 8, static_cast<uint16_t>(e.Arg(1)), ObjFromLocale(*st, e, e.Arg(2))); });
+    reg("wctomb_s", [wctomb_impl, st](X64CpuState& cpu, E& e) { return wctomb_impl(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), static_cast<uint16_t>(e.Arg(3)), CurrentObj(*st, e)); });
+    reg("_wctomb_s_l", [wctomb_impl, st](X64CpuState& cpu, E& e) { return wctomb_impl(cpu, e, true, e.Arg(0), e.Arg(1), e.Arg(2), static_cast<uint16_t>(e.Arg(3)), ObjFromLocale(*st, e, e.Arg(4))); });
+
+    // Restartable conversions. mbstate_t (8 bytes: ULONG _Wchar; USHORT _Byte, _State) holds, by _State: 1 = _Byte bytes
+    // of an incomplete character in _Wchar, 2 = a pending low surrogate (mbrtowc), 3 = a pending high surrogate (wcrtomb).
+    // A NULL state pointer uses one internal state per function, as the UCRT does.
+    struct MbState { uint32_t wchar = 0; uint16_t byte = 0, state = 0; };
+    struct Internal { std::mutex m; MbState rtowc, rtomb; };
+    auto internal = std::make_shared<Internal>();
+    auto load_state = [](E& e, uint64_t va, MbState& s) { return e.ReadMem(va, &s, 8); };
+    auto store_state = [](E& e, uint64_t va, const MbState& s) { return e.WriteMem(va, &s, 8); };
+
+    // size_t mbrtowc(wchar_t* pwc, const char* s, size_t n, mbstate_t* ps)
+    reg("mbrtowc", [st, cp_of, zret, internal, load_state, store_state](X64CpuState& cpu, E& e) {
+        const uint64_t pwc = e.Arg(0), s = e.Arg(1), n = e.Arg(2), ps = e.Arg(3);
+        const uint32_t cp = cp_of(CurrentObj(*st, e));
+        std::lock_guard<std::mutex> lock(internal->m);
+        MbState ms;
+        if (ps) load_state(e, ps, ms); else ms = internal->rtowc;
+        auto save = [&](const MbState& v) { if (ps) store_state(e, ps, v); else internal->rtowc = v; };
+        if (!s) { save(MbState{}); return zret(cpu, 0); }
+        if (ms.state == 2) { // the low half of a supplementary character decoded by the previous call
+            if (pwc) { const uint16_t lo = static_cast<uint16_t>(ms.wchar); e.WriteMem(pwc, &lo, 2); }
+            save(MbState{});
+            return zret(cpu, kSizeMax - 2); // (size_t)-3
+        }
+        if (n == 0) return zret(cpu, kSizeMax - 1); // (size_t)-2
+        uint8_t buf[8];
+        size_t have = ms.state == 1 ? std::min<size_t>(ms.byte, 3) : 0;
+        for (size_t i = 0; i < have; ++i) buf[i] = static_cast<uint8_t>(ms.wchar >> (8 * i));
+        for (uint64_t k = 0; k < n; ++k) {
+            uint8_t b = 0;
+            if (!e.ReadMem(s + k, &b, 1)) { SetErrno(*st, e, kEilseq); save(MbState{}); return zret(cpu, kSizeMax); }
+            buf[have++] = b;
+            uint16_t w[2];
+            int cnt = 0;
+            size_t used = 0;
+            const int rc = DecodeOne(cp, buf, have, w, cnt, used);
+            if (rc == -1) { SetErrno(*st, e, kEilseq); save(MbState{}); return zret(cpu, kSizeMax); }
+            if (rc == 0) {
+                if (pwc) e.WriteMem(pwc, &w[0], 2);
+                MbState next;
+                if (cnt == 2) { next.state = 2; next.wchar = w[1]; }
+                save(next);
+                return zret(cpu, w[0] == 0 ? 0 : k + 1);
+            }
+            if (have >= 4) break;
+        }
+        MbState part;
+        part.state = 1;
+        part.byte = static_cast<uint16_t>(have);
+        for (size_t i = 0; i < have && i < 3; ++i) part.wchar |= static_cast<uint32_t>(buf[i]) << (8 * i);
+        save(part);
+        return zret(cpu, kSizeMax - 1);
+    });
+
+    // size_t wcrtomb(char* s, wchar_t wc, mbstate_t* ps) / errno_t wcrtomb_s(size_t* pRet, char* s, size_t size, wchar_t wc, mbstate_t* ps)
+    auto wcrtomb_impl = [st, cp_of, internal, load_state, store_state](E& e, bool secure, uint64_t dst, uint64_t size, uint16_t wc, uint64_t ps,
+                                                                       int& err, uint64_t& n_out) {
+        const uint32_t cp = cp_of(CurrentObj(*st, e));
+        std::lock_guard<std::mutex> lock(internal->m);
+        MbState ms;
+        if (ps) load_state(e, ps, ms); else ms = internal->rtomb;
+        auto save = [&](const MbState& v) { if (ps) store_state(e, ps, v); else internal->rtomb = v; };
+        err = 0;
+        n_out = 0;
+        if (!dst) { save(MbState{}); n_out = 1; return; } // reset; behaves as wcrtomb(buf, L'\0')
+        uint16_t w[2] = {wc, 0};
+        size_t avail = 1;
+        if (ms.state == 3) { // pending high surrogate
+            if (wc < 0xDC00 || wc >= 0xE000) { save(MbState{}); err = kEilseq; return; }
+            w[0] = static_cast<uint16_t>(ms.wchar);
+            w[1] = wc;
+            avail = 2;
+        } else if (wc >= 0xD800 && wc < 0xDC00 && cp == 65001) {
+            MbState hs;
+            hs.state = 3;
+            hs.wchar = wc;
+            save(hs);
+            return; // 0 bytes: wait for the low half
+        }
+        uint8_t b[8];
+        size_t n = 0, used = 0;
+        if (EncodeOne(cp, w, avail, b, n, used) != 0) { save(MbState{}); err = kEilseq; return; }
+        save(MbState{});
+        if (secure && n > size) { err = kErange; return; }
+        e.WriteMem(dst, b, n);
+        n_out = n;
+    };
+    reg("wcrtomb", [wcrtomb_impl, st, zret](X64CpuState& cpu, E& e) {
+        int err = 0;
+        uint64_t n = 0;
+        wcrtomb_impl(e, false, e.Arg(0), 8, static_cast<uint16_t>(e.Arg(1)), e.Arg(2), err, n);
+        if (err) { SetErrno(*st, e, err); return zret(cpu, kSizeMax); }
+        return zret(cpu, n);
+    });
+    reg("wcrtomb_s", [wcrtomb_impl, st, sret](X64CpuState& cpu, E& e) {
+        const uint64_t pret = e.Arg(0), dst = e.Arg(1), size = e.Arg(2);
+        if (!((dst == 0 && size == 0) || (dst != 0 && size > 0))) { SetErrno(*st, e, kEinval); return sret(cpu, kEinval); }
+        if (pret) e.WriteU64(pret, 0);
+        int err = 0;
+        uint64_t n = 0;
+        wcrtomb_impl(e, true, dst, size, static_cast<uint16_t>(e.Arg(3)), e.Arg(4), err, n);
+        if (err) {
+            if (err == kEilseq && pret) e.WriteU64(pret, kSizeMax);
+            if (dst && size) e.WriteMem(dst, "\0", 1);
+            SetErrno(*st, e, err);
+            return sret(cpu, err);
+        }
+        if (pret) e.WriteU64(pret, n);
+        return sret(cpu, 0);
+    });
 
     // ======================================================================================================
     // api-ms-win-crt-utility: bsearch / qsort (the guest's comparator runs through CallGuest)
