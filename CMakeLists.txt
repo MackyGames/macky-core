@@ -127,6 +127,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_imagehlp.cpp
     src/x64_recomp/x64_shims_sysinfo.cpp
     src/x64_recomp/x64_shims_version.cpp
+    src/x64_recomp/x64_shims_shell32.cpp
     src/x64_recomp/x64_shims_iphlpapi.cpp
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
@@ -920,6 +921,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_version PRIVATE macky_core)
     target_compile_options(test_x64_version PRIVATE -UNDEBUG)
     add_test(NAME x64_version COMMAND test_x64_version)
+
+    add_executable(test_x64_shell32 tests/test_x64_shell32.cpp)
+    target_link_libraries(test_x64_shell32 PRIVATE macky_core)
+    target_compile_options(test_x64_shell32 PRIVATE -UNDEBUG)
+    add_test(NAME x64_shell32 COMMAND test_x64_shell32)
 
     add_executable(test_x64_user32_registry
         tests/test_x64_user32_registry.cpp

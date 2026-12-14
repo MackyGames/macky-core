@@ -4923,11 +4923,11 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 4109) {
+    if (stats.initterm_done == 6858) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 275 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == 276 && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -4939,8 +4939,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 1242);
-        assert(exc.nt_continue == 1242 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 1352);
+        assert(exc.nt_continue == 1352 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -5213,8 +5213,15 @@ void TestAomRetoldPrologue() {
         // (initializer #4110, 0x140091650). New stop: UnsupportedImport shell32.dll!CommandLineToArgvW, called from 0x140091664
         // (return 0x14009166a), on the main thread inside _initterm. 899,473,410 steps in all (885,920,899 on the main thread),
         // 1,242 #UD (all NtContinue), 188,741 imports dispatched, 21,691 heap blocks, 13 threads + main. WinMain is not reached.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "shell32.dll" && r.import_function == "CommandLineToArgvW" &&
-               r.import_caller_rip == 0x140091664ull && r.import_return_address == 0x14009166aull);
+        // Lote 33: shell32 is implemented (x64_shims_shell32.cpp; test_x64_shell32): CommandLineToArgvW (one heap block, LocalFree-compatible),
+        // SHGetKnownFolderPath / SHGetFolderPath{A,W} / SHGetSpecialFolderPath{A,W} over C:\Users\macky, ShellExecute{A,W} (SE_ERR_ACCESSDENIED),
+        // and ole32's CoTaskMemAlloc/Realloc/Free. The run goes on through 2,749 more initializers: _initterm 4109 -> 6858/7112
+        // (initializer 0x1400f9a90). New stop: UnsupportedImport api-ms-win-core-file-l1-1-0.dll!CreateFileA, called from 0x1400f9b17
+        // (return 0x1400f9b1d), on the main thread inside _initterm. 901,434,410 steps in all (887,730,000 on the main thread),
+        // 1,352 #UD (all NtContinue), 206,006 imports dispatched, 21,693 heap blocks, 13 threads + main. WinMain is not reached.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "api-ms-win-core-file-l1-1-0.dll" && r.import_function == "CreateFileA" &&
+               r.import_caller_rip == 0x1400f9b17ull && r.import_return_address == 0x1400f9b1dull);
+        assert(called("CommandLineToArgvW"));
         assert(called("?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z") && called("??0_Lockit@std@@QEAA@H@Z") && called("??1_Lockit@std@@QEAA@XZ") &&
                called("?_Incref@facet@locale@std@@UEAAXXZ")); // implemented (x64_shims_msvcp140_locale.cpp)
         assert(called("?_Random_device@std@@YAIXZ")); // implemented (x64_random.cpp), called from 0x140047324
@@ -5235,9 +5242,9 @@ void TestAomRetoldPrologue() {
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
-        assert(stats.current_initializer == 0x140091650);
-        assert(stats.initterm_done == 4109 && stats.initterm_total == 7112);
-        assert(r.steps > 880000000ull && r.steps < 910000000ull); // every thread
+        assert(stats.current_initializer == 0x1400f9a90);
+        assert(stats.initterm_done == 6858 && stats.initterm_total == 7112);
+        assert(r.steps > 895000000ull && r.steps < 910000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5253,9 +5260,9 @@ void TestAomRetoldPrologue() {
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 14); // (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == (i == 10 ? macky::X64Thread::State::Finished : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull && threads[9]->wait_what.find("0x170") != std::string::npos);
-        assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull && threads[10]->wait_what.find("0x224") != std::string::npos);
+        assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull && threads[10]->state == macky::X64Thread::State::Finished);
         assert(threads[13]->id == 0x1038 && threads[13]->start == 0x143720914ull && threads[13]->param == 3);
         assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Blocked); // the timer queue's worker, back to waiting
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
