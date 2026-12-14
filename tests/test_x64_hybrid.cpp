@@ -5247,9 +5247,16 @@ void TestAomRetoldPrologue() {
         // SetThreadDescription, GetCurrentThread and SetThreadPriority. New stop: UnsupportedImport oleaut32.dll!#8 (VariantInit,
         // by ordinal), called from 0x14018962c (return 0x140189632), inside WinMain. 917,032,209 steps in all, 1,438 #UD (all
         // NtContinue), 215,014 imports dispatched, 21,741 heap blocks, 12 threads + main, _initterm 7112/7112.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "oleaut32.dll" &&
-               r.import_function == "#8" &&
-               r.import_caller_rip == 0x14018962cull && r.import_return_address == 0x140189632ull);
+        // Lote 38: the oleaut32.dll BSTR / VARIANT family is implemented (x64_shims_oleaut32.cpp; test_x64_oleaut32): AoMRT_s.exe
+        // imports five entries, all by ordinal (#2 SysAllocString, #6 SysFreeString, #7 SysStringLen, #8 VariantInit, #9 VariantClear);
+        // they are registered with the rest of the family by name and as "oleaut32.dll!#<ordinal>". VariantInit returns to 0x140189632.
+        // New stop: UnsupportedImport api-ms-win-core-com-l1-1-0.dll!CoInitializeEx, called from 0x140189636 (return 0x14018963c),
+        // inside WinMain. 917,032,213 steps in all, 1,438 #UD (all NtContinue), 215,015 imports dispatched, 21,741 heap blocks,
+        // 12 threads + main, _initterm 7112/7112.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "api-ms-win-core-com-l1-1-0.dll" &&
+               r.import_function == "CoInitializeEx" &&
+               r.import_caller_rip == 0x140189636ull && r.import_return_address == 0x14018963cull);
+        assert(called("#8") || called("VariantInit"));
         assert(called("timeBeginPeriod") && called("SetThreadPriority") && called("SetThreadDescription"));
         assert(called("??0MiniDmpSender@@QEAA@PEB_W000K@Z") && called("?setFlags@MiniDmpSender@@QEAA_NK@Z") &&
                called("?setGuardByteBufferSize@MiniDmpSender@@QEAAHH@Z") && called("?setDefaultUserName@MiniDmpSender@@QEAAXPEB_W@Z") &&

@@ -12,6 +12,7 @@
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
 #include "macky/x64_recomp/x64_shims_shell32.hpp"
 #include "macky/x64_recomp/x64_shims_osversion.hpp"
+#include "macky/x64_recomp/x64_shims_oleaut32.hpp"
 #include "macky/x64_recomp/x64_shims_winmm.hpp"
 #include "macky/x64_recomp/x64_shims_version.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
@@ -6023,6 +6024,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
     RegisterX64OsVersionShims(ex);         // RtlGetVersion, VerifyVersionInfo, GetVersionEx...
     RegisterX64WinmmShims(ex);             // winmm: timeBeginPeriod / timeEndPeriod / timeGetTime / timeGetDevCaps
+    RegisterX64Oleaut32Shims(ex);          // oleaut32: BSTR (Sys*String*) and VARIANT (Init / Clear / Copy / ChangeType), by name and ordinal
     RegisterX64BugsplatShims(ex);          // bugsplat64.dll MiniDmpSender (inert crash reporter)
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
 }
