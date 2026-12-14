@@ -5233,9 +5233,20 @@ void TestAomRetoldPrologue() {
         // GetModuleFileNameW. New stop: UnsupportedImport bugsplat64.dll!??0MiniDmpSender@@QEAA@PEB_W000K@Z (the crash reporter's
         // constructor), called from 0x1425b2288 (return 0x1425b228e), inside WinMain. 916,855,304 steps in all, 1,438 #UD (all
         // NtContinue), 213,883 imports dispatched, 21,741 heap blocks, 13 threads + main, _initterm 7112/7112.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "bugsplat64.dll" &&
-               r.import_function == "??0MiniDmpSender@@QEAA@PEB_W000K@Z" &&
-               r.import_caller_rip == 0x1425b2288ull && r.import_return_address == 0x1425b228eull);
+        // Lote 36: the whole bugsplat64.dll surface AoMRT_s.exe imports is implemented (x64_shims_bugsplat.cpp; test_x64_bugsplat):
+        // the MiniDmpSender constructor (returns this; database / app / version / appendix / flags kept per object), the virtual
+        // destructor, setFlags, setGuardByteBufferSize, setDefaultUser{Name,Email,Description}, sendAdditionalFile and
+        // removeAdditionalFile. Inert: no telemetry, dialog or disk. WinMain goes on through set_terminate, _set_purecall_handler,
+        // _set_invalid_parameter_handler, _set_new_handler, signal, _set_abort_behavior and the five bugsplat setters, then
+        // CreateSemaphoreW and __stdio_common_vsprintf. New stop: UnsupportedImport winmm.dll!timeBeginPeriod, called from
+        // 0x14015811d (return 0x140158123), inside WinMain. 917,031,652 steps in all, 1,438 #UD (all NtContinue), 214,987 imports
+        // dispatched, 21,741 heap blocks, 12 threads + main, _initterm 7112/7112.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "winmm.dll" &&
+               r.import_function == "timeBeginPeriod" &&
+               r.import_caller_rip == 0x14015811dull && r.import_return_address == 0x140158123ull);
+        assert(called("??0MiniDmpSender@@QEAA@PEB_W000K@Z") && called("?setFlags@MiniDmpSender@@QEAA_NK@Z") &&
+               called("?setGuardByteBufferSize@MiniDmpSender@@QEAAHH@Z") && called("?setDefaultUserName@MiniDmpSender@@QEAAXPEB_W@Z") &&
+               called("?setDefaultUserEmail@MiniDmpSender@@QEAAXPEB_W@Z") && called("?setDefaultUserDescription@MiniDmpSender@@QEAAXPEB_W@Z"));
         assert(called("RtlGetVersion") && called("GetModuleFileNameW") && called("GetComputerNameExW"));
         assert(called("CreateFileA") && called("GetStartupInfoW") && called("_get_narrow_winmain_command_line") && called("GetModuleHandleW"));
         assert(called("CommandLineToArgvW"));

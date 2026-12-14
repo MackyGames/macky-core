@@ -6,6 +6,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/x64_recomp/x64_shims_bugsplat.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
@@ -6021,6 +6022,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
     RegisterX64OsVersionShims(ex);         // RtlGetVersion, VerifyVersionInfo, GetVersionEx...
     RegisterX64OsVersionShims(ex);         // RtlGetVersion, VerifyVersionInfo, GetVersionEx...
+    RegisterX64BugsplatShims(ex);          // bugsplat64.dll MiniDmpSender (inert crash reporter)
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
 }
 
