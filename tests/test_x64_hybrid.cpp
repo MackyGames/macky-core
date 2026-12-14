@@ -4721,8 +4721,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 763);
-        assert(exc.nt_continue == 763 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 811);
+        assert(exc.nt_continue == 811 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4936,8 +4936,22 @@ void TestAomRetoldPrologue() {
         // violation (C0000005, 1 delivery) the game takes: 809,428,762 steps in all (796,764,367 on the main thread), 763 #UD
         // (all C000001D, all NtContinue) + that one C0000005, 109,790 imports dispatched, 13,218 heap blocks, 8 threads + main.
         // WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "_seh_filter_exe");
-        assert(r.error.find("__C_specific_handler") != std::string::npos);
+        // The access violation was NOT an unhandled filter case but a failed lookup by name hash, again: on the main thread, rip
+        // 0x1437e5036 `movups xmm0,[r8]` with r8 = 0 (a read of address 0, ExceptionInformation[0] = 0 read, [1] = 0), inside the
+        // anti-tamper's API-prologue check (the routine called from 0x1437e4711): it walks the loader's export tables for the
+        // FNV-1a 64 hash 0xf245ce6aaedfae25 = kernel32!ReadProcessMemory (its siblings in the same routine: VirtualProtect,
+        // NtSetInformationProcess, NtDuplicateObject, GetLocalTime, GetSystemTime, OutputDebugStringA, all already exported),
+        // finds nothing, stores 0 and copies the first 16 bytes of "the function" from address 0. No __try/__except covers it,
+        // so __C_specific_handler ran the exe's top-level filter, ucrt!_seh_filter_exe (0x14370f157). Both are implemented now:
+        // kernel32!ReadProcessMemory / WriteProcessMemory (x64_shims_crt.cpp; TestProcessMemory), published lazily in kernel32
+        // and kernelbase at the first EnumDisplayMonitors, and ucrt!_seh_filter_exe / _seh_filter_dll (EXCEPTION_CONTINUE_SEARCH,
+        // no signal handler; TestSehFilter). The run goes on ~49.6M steps, with no access violation any more. New stop:
+        // Syscall 0x2a (NtSetInformationProcess) at 0x4002106f0, "NtSetInformationProcess class 15 not modelled"
+        // (ProcessWorkingSetWatch), on the main thread inside the EnumDisplayMonitors callback inside _initterm: 859,021,186 steps
+        // in all (845,997,610 on the main thread), 811 #UD (all C000001D, all NtContinue), 0 C0000005, 112,079 imports dispatched,
+        // 13,231 heap blocks, 8 threads + main. WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::Syscall && r.error.find("NtSetInformationProcess class 15") != std::string::npos);
+        assert(!called("ReadProcessMemory") && !called("_seh_filter_exe")); // only its first 16 bytes are read, never called
         assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
         assert(called("MultiByteToWideChar"));
         assert(called("NtQuerySystemInformation"));
@@ -4953,7 +4967,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 800000000ull && r.steps < 820000000ull); // every thread
+        assert(r.steps > 850000000ull && r.steps < 870000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4968,7 +4982,7 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 9); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 790000000ull && threads[0]->steps <= r.steps);
+        assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Blocked); // the timer queue's worker, back to waiting
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
@@ -5011,6 +5025,112 @@ void TestConsoleCtrlHandler() {
     assert(call("SetConsoleCtrlHandler", {0, 0}) == 1);                         // NULL, FALSE: restore
 
     std::cout << "[x64_hybrid] SetConsoleCtrlHandler: add / remove / NULL OK" << std::endl;
+}
+
+// kernel32!ReadProcessMemory / WriteProcessMemory, called from the guest: the current process only (pseudo handle or an opened
+// Process object), copies up to the first bad byte and reports ERROR_PARTIAL_COPY with the count stored. (Their export from
+// the synthetic kernel32 / kernelbase, published by the first EnumDisplayMonitors, is checked in test_x64_monitor_handle.)
+void TestProcessMemory() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c); // 0x10000..0x12000 mapped: kCode page, kData page, nothing after
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args) & 0xFFFFFFFFull;
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+    const uint64_t self = ~0ull, src = kData + 0x100, dst = kData + 0x400, count_p = kData + 0x800;
+    uint8_t pattern[32];
+    for (int i = 0; i < 32; ++i) pattern[i] = static_cast<uint8_t>(0xA0 + i);
+    assert(ex.WriteMem(src, pattern, sizeof(pattern)));
+
+    // Full copy, count stored; the count pointer is optional.
+    assert(ex.WriteU64(count_p, 0xFFFF));
+    assert(call("ReadProcessMemory", {self, src, dst, 32, count_p}) == 1);
+    uint8_t got[32] = {};
+    assert(ex.ReadMem(dst, got, 32) && std::memcmp(got, pattern, 32) == 0);
+    uint64_t n = 0;
+    assert(ex.ReadU64(count_p, n) && n == 32);
+    assert(call("ReadProcessMemory", {self, src, dst + 0x100, 8, 0}) == 1);
+    assert(call("ReadProcessMemory", {self, src, dst, 0, count_p}) == 1 && ex.ReadU64(count_p, n) && n == 0); // size 0 succeeds
+
+    // The anti-tamper's case: the first 16 bytes of an "API function" (an import trampoline is readable code).
+    const uint64_t fn = ex.AddImportTrampoline("kernel32.dll", "VirtualProtect");
+    assert(call("ReadProcessMemory", {self, fn, dst, 16, count_p}) == 1 && ex.ReadU64(count_p, n) && n == 16);
+
+    // Partial copy: 16 readable bytes, then the end of the mapping -> FALSE, ERROR_PARTIAL_COPY (299), count 16, bytes copied.
+    assert(ex.WriteU64(count_p, 0));
+    assert(call("ReadProcessMemory", {self, 0x12000 - 16, dst, 32, count_p}) == 0 && last_error() == 299);
+    assert(ex.ReadU64(count_p, n) && n == 16);
+    // Nothing readable at all (address 0): FALSE, 299, count 0, destination untouched.
+    uint8_t before[16], after[16];
+    assert(ex.ReadMem(dst + 0x200, before, 16));
+    assert(call("ReadProcessMemory", {self, 0, dst + 0x200, 16, count_p}) == 0 && last_error() == 299);
+    assert(ex.ReadU64(count_p, n) && n == 0 && ex.ReadMem(dst + 0x200, after, 16) && std::memcmp(before, after, 16) == 0);
+    // Unwritable destination: ERROR_NOACCESS (998).
+    assert(call("ReadProcessMemory", {self, src, 0x70000000, 8, count_p}) == 0 && last_error() == 998);
+
+    // A handle that is not this process: ERROR_INVALID_HANDLE (6), nothing copied.
+    assert(call("ReadProcessMemory", {0x7777, src, dst, 8, count_p}) == 0 && last_error() == 6);
+    assert(call("WriteProcessMemory", {0x7777, dst, src, 8, count_p}) == 0 && last_error() == 6);
+    // A Process object opened with OpenProcess(GetCurrentProcessId) is this process.
+    const uint64_t proc = call("OpenProcess", {0x1F0FFF, 0, E::kGuestProcessId});
+    assert(proc != 0);
+    assert(call("ReadProcessMemory", {proc, src, dst + 0x300, 4, count_p}) == 1);
+    // A closed handle is invalid again.
+    assert(call("CloseHandle", {proc}) == 1);
+    assert(call("ReadProcessMemory", {proc, src, dst, 4, count_p}) == 0 && last_error() == 6);
+
+    // WriteProcessMemory: full copy; read-only protection is not an obstacle (Windows changes it for the copy).
+    uint8_t patch[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    assert(ex.WriteMem(dst + 0x500, patch, 8));
+    assert(call("WriteProcessMemory", {self, dst + 0x600, dst + 0x500, 8, count_p}) == 1);
+    assert(ex.ReadMem(dst + 0x600, got, 8) && std::memcmp(got, patch, 8) == 0 && ex.ReadU64(count_p, n) && n == 8);
+    assert(call("WriteProcessMemory", {self, dst + 0x610, dst + 0x500, 8, 0}) == 1);
+    // Partial write at the end of the mapping, unreadable source, zero size.
+    assert(call("WriteProcessMemory", {self, 0x12000 - 4, dst + 0x500, 8, count_p}) == 0 && last_error() == 299);
+    assert(ex.ReadU64(count_p, n) && n == 4 && ex.ReadMem(0x12000 - 4, got, 4) && std::memcmp(got, patch, 4) == 0);
+    assert(call("WriteProcessMemory", {self, dst, 0, 8, count_p}) == 0 && last_error() == 998);
+    assert(call("WriteProcessMemory", {self, dst, src, 0, count_p}) == 1 && ex.ReadU64(count_p, n) && n == 0);
+
+    std::cout << "[x64_hybrid] ReadProcessMemory / WriteProcessMemory: full, partial, handles OK" << std::endl;
+}
+
+// ucrt!_seh_filter_exe / _seh_filter_dll (the CRT's last-level SEH filters): no signal handler installed -> EXCEPTION_CONTINUE_SEARCH.
+void TestSehFilter() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    for (const char* fn : {"_seh_filter_exe", "_seh_filter_dll"}) {
+        for (const char* dll : {"api-ms-win-crt-runtime-l1-1-0.dll", "ucrtbase.dll"}) {
+            auto call = [&](std::initializer_list<uint64_t> args) {
+                const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args) & 0xFFFFFFFFull;
+                assert(!ex.GuestCallFailed());
+                return r;
+            };
+            assert(call({0xC0000005, kData}) == 0);                     // access violation, SIGSEGV with SIG_DFL
+            assert(call({0xC000008E, kData}) == 0);                     // float divide by zero (SIGFPE)
+            assert(call({0xC000001D, kData}) == 0);                     // illegal instruction (SIGILL)
+            assert(call({0xE06D7363, 0}) == 0);                         // a C++ exception, NULL pointers: still no filter
+        }
+    }
+    // signal() keeps no table here, so it still reports SIG_DFL (0) as the previous handler and the filters stay at 0.
+    assert((ex.CallGuest(ex.AddImportTrampoline("api-ms-win-crt-runtime-l1-1-0.dll", "signal"), {11, 0x14370f157}) & 0xFFFFFFFFull) == 0);
+    assert((ex.CallGuest(ex.AddImportTrampoline("api-ms-win-crt-runtime-l1-1-0.dll", "_seh_filter_exe"), {0xC0000005, kData}) & 0xFFFFFFFFull) == 0);
+    std::cout << "[x64_hybrid] _seh_filter_exe / _seh_filter_dll: EXCEPTION_CONTINUE_SEARCH OK" << std::endl;
 }
 
 // kernel32!OpenEvent / OpenMutex / OpenSemaphore (A and W) and the paging-file mapping family (CreateFileMapping,
@@ -7082,6 +7202,8 @@ int main(int argc, char** argv) {
     exc::TestExceptions();
     TestCpuTopology();
     TestConsoleCtrlHandler();
+    TestProcessMemory();
+    TestSehFilter();
     TestOpenNamedObjectsAndMappings();
     TestIpHelper();
     loc::TestLocale();

@@ -232,7 +232,8 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
             for (const char* fn : {"SetConsoleCtrlHandler", "OpenEventW", "OpenEventA", "OpenMutexW", "OpenMutexA",
                                    "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
                                    "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx",
-                                   "UnmapViewOfFile", "BaseGetNamedObjectDirectory"}) {
+                                   "UnmapViewOfFile", "BaseGetNamedObjectDirectory", "ReadProcessMemory",
+                                   "WriteProcessMemory"}) {
                 e.AddLoaderExport("kernel32.dll", fn);
                 e.AddLoaderExport("kernelbase.dll", fn);
             }

@@ -2844,6 +2844,14 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, valid ? 0 : static_cast<uint64_t>(-1)); // previous handler: SIG_DFL; SIG_ERR otherwise
         return true;
     });
+    // int _seh_filter_exe(unsigned long ExceptionNum, PEXCEPTION_POINTERS) / _seh_filter_dll(same): the UCRT's last-level SEH
+    // filters (mainCRTStartup's __scrt_common_main_seh / the DLL entry's). They map the exception to a C signal (access
+    // violation -> SIGSEGV, ...) and run the handler installed with signal(); with none installed (SIG_DFL), which is always
+    // the case here since signal() keeps no table, they return EXCEPTION_CONTINUE_SEARCH (0) and the exception goes on to the
+    // unhandled-exception filter.
+    for (const char* fn : {"_seh_filter_exe", "_seh_filter_dll"}) {
+        reg(fn, [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; });
+    }
     auto do_exit = [st](X64HybridExecutor& e, uint64_t code, bool run_atexit) {
         if (run_atexit) {
             while (!st->atexit_fns.empty()) {
@@ -3911,6 +3919,50 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, 48);
         return true;
     });
+
+    // ---- kernel32: ReadProcessMemory / WriteProcessMemory ----
+    // BOOL ReadProcessMemory(HANDLE, LPCVOID base, LPVOID buffer, SIZE_T size, SIZE_T* bytes_read) and
+    // BOOL WriteProcessMemory(HANDLE, LPVOID base, LPCVOID buffer, SIZE_T size, SIZE_T* bytes_written): only this process
+    // exists (its pseudo handle or a Process object; anything else is ERROR_INVALID_HANDLE). The copy goes up to the first
+    // unreadable / unwritable byte; a short copy is FALSE with ERROR_PARTIAL_COPY (299) and the count still stored, as
+    // NtReadVirtualMemory / NtWriteVirtualMemory report STATUS_PARTIAL_COPY. WriteProcessMemory makes read-only pages (code)
+    // writable for the copy on Windows, so a protection never stops it, and it flushes the instruction cache.
+    // AoMRT_s.exe's anti-tamper resolves ReadProcessMemory by name hash (FNV-1a 0xf245ce6aaedfae25, a loader export-table
+    // walk from 0x1437e4711) with VirtualProtect, GetLocalTime, ... and copies the first 16 bytes of each function (a hook
+    // check); a miss is a NULL result and `movups xmm0,[r8]` faults at 0x1437e5036. Published lazily in kernel32 / kernelbase
+    // at the first EnumDisplayMonitors (x64_shims_monitor_handle.cpp), not at registration.
+    {
+        constexpr uint32_t kErrorPartialCopy = 299, kErrorNoAccess = 998;
+        auto is_self = [st](uint64_t h) {
+            if (h == kCurrentProcessPseudo) return true;
+            auto it = st->handles.find(h);
+            return it != st->handles.end() && it->second->kind == State::KObject::Process;
+        };
+        auto copy_process_memory = [is_self](X64CpuState& cpu, X64HybridExecutor& e, bool write) {
+            const uint64_t dst_or_src = e.Arg(1), buf = e.Arg(2), size = e.Arg(3), done_p = e.Arg(4);
+            if (!is_self(e.Arg(0))) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+            if (size > (1ull << 31)) { SetLastError(e, kErrorNoAccess); Ret(cpu, 0); return true; }
+            std::vector<uint8_t> tmp(static_cast<size_t>(size));
+            uint64_t copied = 0;
+            if (write) {
+                // The source is the caller's buffer: an unreadable one is an access violation (ERROR_NOACCESS) up front.
+                if (size != 0 && !e.ReadMem(buf, tmp.data(), tmp.size())) { SetLastError(e, kErrorNoAccess); Ret(cpu, 0); return true; }
+                if (size != 0 && e.WriteMem(dst_or_src, tmp.data(), tmp.size())) copied = size;
+                else while (copied < size && e.WriteMem(dst_or_src + copied, &tmp[static_cast<size_t>(copied)], 1)) ++copied;
+                if (copied != 0) e.InvalidateNativeCode(dst_or_src, dst_or_src + copied);
+            } else {
+                if (size != 0 && e.ReadMem(dst_or_src, tmp.data(), tmp.size())) copied = size;
+                else while (copied < size && e.ReadMem(dst_or_src + copied, &tmp[static_cast<size_t>(copied)], 1)) ++copied;
+                if (copied != 0 && !e.WriteMem(buf, tmp.data(), static_cast<size_t>(copied))) { SetLastError(e, kErrorNoAccess); Ret(cpu, 0); return true; }
+            }
+            if (done_p) e.WriteU64(done_p, copied);
+            if (copied != size) { SetLastError(e, kErrorPartialCopy); Ret(cpu, 0); return true; }
+            Ret(cpu, 1);
+            return true;
+        };
+        reg("ReadProcessMemory", [copy_process_memory](X64CpuState& cpu, X64HybridExecutor& e) { return copy_process_memory(cpu, e, false); });
+        reg("WriteProcessMemory", [copy_process_memory](X64CpuState& cpu, X64HybridExecutor& e) { return copy_process_memory(cpu, e, true); });
+    }
 
     RegisterNtSyscalls(ex, st);
     RegisterNtFileIo(ex, st);
