@@ -104,7 +104,7 @@ struct State {
         ~HostFile() { if (fd >= 0) ::close(fd); }
     };
     struct KObject {
-        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token, Directory } kind = Event;
+        enum Kind { Event, Mutex, Semaphore, Thread, Section, File, Volume, VolumeFind, Process, Token, Directory, PowerRequest } kind = Event;
         bool manual_reset = false;
         bool signaled = false;
         int64_t count = 0, max_count = 0; // semaphore
@@ -124,6 +124,7 @@ struct State {
         bool file_synchronous = false;     // FILE_SYNCHRONOUS_IO_(NON)ALERT: keeps a position
         uint64_t file_position = 0;        // CurrentByteOffset
         std::string name;
+        uint32_t power_counts[4] = {};     // PowerRequest: active count per POWER_REQUEST_TYPE (display, system, away mode, execution)
         std::string dir_path;              // Directory: the object directory it opened (\BaseNamedObjects, \Sessions\1\BaseNamedObjects)
         int refs = 1;
     };
@@ -206,6 +207,7 @@ struct State {
         handles.erase(it);
     }
     uint64_t next_handle = 0x100;
+    std::unordered_map<uint32_t, uint32_t> thread_execution_state; // SetThreadExecutionState: per guest thread id; absent = ES_CONTINUOUS
     // The objects the pseudo handles (-1, -2) stand for, made on the first DuplicateHandle of one (the thread's
     // per guest thread id).
     std::shared_ptr<KObject> self_process;
@@ -2078,6 +2080,7 @@ const char* KindName(State::KObject::Kind k) {
         case State::KObject::Process: return "process";
         case State::KObject::Token: return "token";
         case State::KObject::Directory: return "directory";
+        case State::KObject::PowerRequest: return "power-request";
     }
     return "object";
 }
@@ -3983,6 +3986,57 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         };
         reg("ReadProcessMemory", [copy_process_memory](X64CpuState& cpu, X64HybridExecutor& e) { return copy_process_memory(cpu, e, false); });
         reg("WriteProcessMemory", [copy_process_memory](X64CpuState& cpu, X64HybridExecutor& e) { return copy_process_memory(cpu, e, true); });
+    }
+
+    // ---- kernel32: Power Request family and SetThreadExecutionState ----
+    // HANDLE PowerCreateRequest(PREASON_CONTEXT): Version must be 0 and Flags 0, SIMPLE_STRING (1) or DETAILED_STRING (2);
+    // otherwise INVALID_HANDLE_VALUE + ERROR_INVALID_PARAMETER. The REASON_CONTEXT (Version u32, Flags u32, union) is read and
+    // not kept. The object lives in the handle table: CloseHandle / (Get|Set)HandleInformation treat it like any other.
+    // PowerSetRequest / PowerClearRequest keep a count per request type (0..3). Nothing reaches the host: a Mac game never
+    // needs the display or system kept awake by the guest, so the requests are bookkeeping only.
+    // SetThreadExecutionState(esFlags): per guest thread; returns the previous state (ES_CONTINUOUS initially); unknown bits
+    // return 0 with ERROR_INVALID_PARAMETER. Without ES_CONTINUOUS the flags are one-shot and the kept state does not change.
+    // Published lazily in kernel32 / kernelbase at the first EnumDisplayMonitors (x64_shims_monitor_handle.cpp).
+    {
+        auto power_obj = [st](uint64_t h) -> std::shared_ptr<State::KObject> {
+            auto it = st->handles.find(h);
+            return it != st->handles.end() && it->second->kind == State::KObject::PowerRequest ? it->second : nullptr;
+        };
+        reg("PowerCreateRequest", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+            uint32_t version = 0, flags = 0;
+            if (e.Arg(0) == 0 || !e.ReadU32(e.Arg(0), version) || !e.ReadU32(e.Arg(0) + 4, flags) || version != 0 || flags > 2) {
+                SetLastError(e, kErrorInvalidParameter);
+                Ret(cpu, ~0ull); // INVALID_HANDLE_VALUE
+                return true;
+            }
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::PowerRequest;
+            Ret(cpu, st->NewHandle(o));
+            return true;
+        });
+        auto power_op = [power_obj](bool set) {
+            return [power_obj, set](X64CpuState& cpu, X64HybridExecutor& e) {
+                const uint32_t type = static_cast<uint32_t>(e.Arg(1));
+                auto o = power_obj(e.Arg(0));
+                if (!o) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+                if (type > 3 || (!set && o->power_counts[type] == 0)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+                if (set) ++o->power_counts[type]; else --o->power_counts[type];
+                Ret(cpu, 1);
+                return true;
+            };
+        };
+        reg("PowerSetRequest", power_op(true));
+        reg("PowerClearRequest", power_op(false));
+        reg("SetThreadExecutionState", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+            constexpr uint32_t kEsContinuous = 0x80000000u, kEsKnown = kEsContinuous | 0x1 | 0x2 | 0x4 | 0x40;
+            const uint32_t flags = static_cast<uint32_t>(e.Arg(0)), tid = e.CurrentThreadId();
+            if (flags & ~kEsKnown) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+            auto it = st->thread_execution_state.find(tid);
+            const uint32_t prev = it == st->thread_execution_state.end() ? kEsContinuous : it->second;
+            if (flags & kEsContinuous) st->thread_execution_state[tid] = flags;
+            Ret(cpu, prev);
+            return true;
+        });
     }
 
     RegisterNtSyscalls(ex, st);

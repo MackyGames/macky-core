@@ -4892,7 +4892,7 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 2522) {
+    if (stats.initterm_done == 2668) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -4908,8 +4908,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 933);
-        assert(exc.nt_continue == 933 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 1242);
+        assert(exc.nt_continue == 1242 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4933,7 +4933,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 9 && stats.threads[8].start == 0x143720914ull && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 12 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5159,7 +5159,17 @@ void TestAomRetoldPrologue() {
         // kernel32.dll!PowerCreateRequest, called from 0x14000cd95 (return 0x14000cd9b), on the main thread inside _initterm.
         // 897,910,177 steps in all (884,656,765 on the main thread), 933 #UD (all NtContinue), 169,294 imports dispatched,
         // 21,658 heap blocks, 10 threads + main (new: 0x102c, start 0x143720914, created, not yet run).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "PowerCreateRequest" && r.import_caller_rip == 0x14000cd95ull);
+        // Lote 30: kernel32!PowerCreateRequest / PowerSetRequest / PowerClearRequest / SetThreadExecutionState are implemented
+        // (x64_shims_crt.cpp; TestPowerRequest; published lazily in kernel32 and kernelbase at the first EnumDisplayMonitors). The
+        // initializer #2523 (0x14000cd70) creates a request and sets it, and the run goes on ~1.2M steps through 145 more
+        // initializers: _initterm 2522 -> 2668/7112 (initializer #2669, 0x140047320). New stop: UnsupportedImport
+        // msvcp140.dll!?_Random_device@std@@YAIXZ (std::random_device::random_device), called from 0x140047324 (return
+        // 0x14004732a), on the main thread inside _initterm. 899,065,284 steps in all (885,512,773 on the main thread),
+        // 1,242 #UD (all NtContinue), 182,897 imports dispatched, 21,677 heap blocks, 13 threads + main (new: 0x1030, 0x1034,
+        // 0x1038, start 0x143720914, params 1..3, each waiting on its own event; 0x102c now waits on 0x224). WinMain is not reached.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "msvcp140.dll" && r.import_function == "?_Random_device@std@@YAIXZ" &&
+               r.import_caller_rip == 0x140047324ull && r.import_return_address == 0x14004732aull);
+        assert(called("PowerCreateRequest") && called("PowerSetRequest") && !called("PowerClearRequest") && !called("SetThreadExecutionState"));
         assert(called("DeleteFileW")); // implemented (x64_files.cpp): the anti-tamper only probes it with empty names (ERROR_PATH_NOT_FOUND)
         assert(called("EnumDisplayDevicesW"));
         assert(!called("ReadProcessMemory") && !called("_seh_filter_exe")); // only its first 16 bytes are read, never called
@@ -5176,9 +5186,9 @@ void TestAomRetoldPrologue() {
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
-        assert(stats.current_initializer == 0x14000cd70);
-        assert(stats.initterm_done == 2522 && stats.initterm_total == 7112);
-        assert(r.steps > 880000000ull && r.steps < 900000000ull); // every thread
+        assert(stats.current_initializer == 0x140047320);
+        assert(stats.initterm_done == 2668 && stats.initterm_total == 7112);
+        assert(r.steps > 880000000ull && r.steps < 910000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5192,18 +5202,19 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 11); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == 14); // (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull && threads[9]->wait_what.find("0x170") != std::string::npos);
-        assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull); // created, never run yet
+        assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull && threads[10]->wait_what.find("0x224") != std::string::npos);
+        assert(threads[13]->id == 0x1038 && threads[13]->start == 0x143720914ull && threads[13]->param == 3);
         assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Blocked); // the timer queue's worker, back to waiting
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
-        assert(threads[3]->wait_what.find("0x124") != std::string::npos && threads[4]->wait_what.find("0x120") != std::string::npos &&
+        assert(threads[3]->wait_what.find("0x138") != std::string::npos && /* Lote 30: 0x1010 waits on the event 0x138 it shares with the window scanner */ threads[4]->wait_what.find("0x120") != std::string::npos &&
                threads[5]->wait_what.find("NtWaitForMultipleObjects") != std::string::npos);
     }
 }
@@ -5314,6 +5325,104 @@ void TestProcessMemory() {
     assert(call("WriteProcessMemory", {self, dst, src, 0, count_p}) == 1 && ex.ReadU64(count_p, n) && n == 0);
 
     std::cout << "[x64_hybrid] ReadProcessMemory / WriteProcessMemory: full, partial, handles OK" << std::endl;
+}
+
+// kernel32!PowerCreateRequest / PowerSetRequest / PowerClearRequest / SetThreadExecutionState (AoMRT_s.exe's initializer #2523
+// at 0x14000cd70 creates a request with a REASON_CONTEXT).
+void TestPowerRequest() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto call64 = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) { return call64("kernel32.dll", fn, args) & 0xFFFFFFFFull; };
+    auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+    const uint64_t ctx = kData + 0x100, flags_p = kData + 0x200, kInvalid = ~0ull;
+    auto make_ctx = [&](uint32_t version, uint32_t flags) { assert(ex.WriteU32(ctx, version) && ex.WriteU32(ctx + 4, flags)); };
+
+    // Valid contexts: flags 0, 1 (simple string), 2 (detailed string); each makes its own handle (also via kernelbase).
+    make_ctx(0, 1);
+    const uint64_t h1 = call64("kernel32.dll", "PowerCreateRequest", {ctx});
+    assert(h1 != 0 && h1 != kInvalid);
+    make_ctx(0, 2);
+    const uint64_t h2 = call64("kernelbase.dll", "PowerCreateRequest", {ctx});
+    assert(h2 != 0 && h2 != kInvalid && h2 != h1);
+    make_ctx(0, 0);
+    const uint64_t h3 = call64("kernel32.dll", "PowerCreateRequest", {ctx});
+    assert(h3 != 0 && h3 != kInvalid);
+    // Invalid: NULL context, unreadable context, wrong version, unknown flags.
+    assert(call64("kernel32.dll", "PowerCreateRequest", {0}) == kInvalid && last_error() == 87);
+    assert(call64("kernel32.dll", "PowerCreateRequest", {0x70000000}) == kInvalid && last_error() == 87);
+    make_ctx(1, 1);
+    assert(call64("kernel32.dll", "PowerCreateRequest", {ctx}) == kInvalid && last_error() == 87);
+    make_ctx(0, 3);
+    assert(call64("kernel32.dll", "PowerCreateRequest", {ctx}) == kInvalid && last_error() == 87);
+
+    // Counting per request type: set twice, clear twice, the third clear is ERROR_INVALID_PARAMETER.
+    for (uint64_t t = 0; t < 4; ++t) {
+        assert(call("PowerSetRequest", {h1, t}) == 1);
+        assert(call("PowerSetRequest", {h1, t}) == 1);
+        assert(call("PowerClearRequest", {h1, t}) == 1);
+    }
+    for (uint64_t t = 0; t < 4; ++t) {
+        assert(call("PowerClearRequest", {h1, t}) == 1);
+        assert(call("PowerClearRequest", {h1, t}) == 0 && last_error() == 87);
+    }
+    // Types are independent, and so are objects.
+    assert(call("PowerSetRequest", {h1, 1}) == 1);
+    assert(call("PowerClearRequest", {h1, 0}) == 0 && last_error() == 87);
+    assert(call("PowerClearRequest", {h2, 1}) == 0 && last_error() == 87);
+    assert(call("PowerClearRequest", {h1, 1}) == 1);
+    // RequestType out of range (checked with a valid handle), invalid handles (NULL, unknown, another object kind).
+    assert(call("PowerSetRequest", {h1, 4}) == 0 && last_error() == 87);
+    assert(call("PowerSetRequest", {h1, 0xFFFFFFFF}) == 0 && last_error() == 87);
+    assert(call("PowerClearRequest", {h1, 4}) == 0 && last_error() == 87);
+    assert(call("PowerSetRequest", {0, 0}) == 0 && last_error() == 6);
+    assert(call("PowerSetRequest", {0x7777, 0}) == 0 && last_error() == 6);
+    assert(call("PowerClearRequest", {kInvalid, 0}) == 0 && last_error() == 6);
+    const uint64_t ev = call64("kernel32.dll", "CreateEventW", {0, 1, 0, 0});
+    assert(ev != 0 && call("PowerSetRequest", {ev, 0}) == 0 && last_error() == 6);
+    assert(call("PowerClearRequest", {ev, 0}) == 0 && last_error() == 6);
+
+    // The handle behaves as any handle: SetHandleInformation / GetHandleInformation, PROTECT_FROM_CLOSE, CloseHandle.
+    assert(call("SetHandleInformation", {h2, 3, 3}) == 1);
+    assert(call("GetHandleInformation", {h2, flags_p}) == 1);
+    uint32_t fl = 0;
+    assert(ex.ReadU32(flags_p, fl) && fl == 3);
+    assert(call("CloseHandle", {h2}) == 0 && last_error() == 6); // protected
+    assert(call("PowerSetRequest", {h2, 0}) == 1);
+    assert(call("SetHandleInformation", {h2, 2, 0}) == 1);
+    assert(call("CloseHandle", {h2}) == 1);
+    // Closed: every operation is ERROR_INVALID_HANDLE, a second close too; the other objects are untouched.
+    assert(call("PowerSetRequest", {h2, 0}) == 0 && last_error() == 6);
+    assert(call("PowerClearRequest", {h2, 0}) == 0 && last_error() == 6);
+    assert(call("CloseHandle", {h2}) == 0 && last_error() == 6);
+    assert(call("PowerSetRequest", {h1, 0}) == 1 && call("CloseHandle", {h1}) == 1 && call("CloseHandle", {h3}) == 1);
+    assert(call("PowerSetRequest", {h1, 0}) == 0 && last_error() == 6);
+
+    // SetThreadExecutionState: the first call sees ES_CONTINUOUS; kept only with ES_CONTINUOUS; unknown bits are an error.
+    constexpr uint64_t kCont = 0x80000000u;
+    assert(call("SetThreadExecutionState", {kCont | 0x1 | 0x2}) == kCont);          // keeps SYSTEM | DISPLAY
+    assert(call("SetThreadExecutionState", {0x1}) == (kCont | 0x3));                // one-shot: not kept
+    assert(call("SetThreadExecutionState", {0}) == (kCont | 0x3));                  // 0 only reads the state
+    assert(call("SetThreadExecutionState", {kCont | 0x4 | 0x40}) == (kCont | 0x3));
+    assert(call("SetThreadExecutionState", {kCont}) == (kCont | 0x44));
+    assert(call("SetThreadExecutionState", {kCont}) == kCont);
+    assert(call("SetThreadExecutionState", {0x80}) == 0 && last_error() == 87);
+    assert(call("SetThreadExecutionState", {kCont | 0x8}) == 0 && last_error() == 87);
+    assert(call("SetThreadExecutionState", {0}) == kCont);                          // the failed calls changed nothing
+    assert(call64("kernelbase.dll", "SetThreadExecutionState", {kCont | 0x2}) == kCont);
+
+    std::cout << "[x64_hybrid] PowerCreateRequest / PowerSetRequest / PowerClearRequest / SetThreadExecutionState OK" << std::endl;
 }
 
 // ucrt!_seh_filter_exe / _seh_filter_dll (the CRT's last-level SEH filters): no signal handler installed -> EXCEPTION_CONTINUE_SEARCH.
@@ -7427,6 +7536,7 @@ int main(int argc, char** argv) {
     TestCpuTopology();
     TestConsoleCtrlHandler();
     TestProcessMemory();
+    TestPowerRequest();
     TestSehFilter();
     TestOpenNamedObjectsAndMappings();
     TestIpHelper();
