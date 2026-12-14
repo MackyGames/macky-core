@@ -5599,11 +5599,20 @@ void TestAomRetoldPrologue() {
         // imm32.dll!ImmGetDefaultIMEWnd (called from 0x1401553d5, returns to 0x1401553db). New stop: UnsupportedImport
         // imm32.dll!ImmGetDefaultIMEWnd after ~1,309.41M steps, 21 threads, 72,709 #UD, 556 NtCreateFile, 7112/7112 _initterm.
         // Next: the imm32 family (ImmGetDefaultIMEWnd, ImmAssociateContext, ...) for the IME window of the top-level window.
+        // Lote 53: imm32 is a module of its own now (x64_shims_imm32.cpp; test_x64_imm32): per-thread default input context, the
+        // per-window association (ImmAssociateContext(hwnd, NULL) turns the IME off and gives the previous HIMC back), open /
+        // conversion status, composition / candidate windows and the "US layout, no IME" answers. The game's WndProc (ShowWindow) goes
+        // through ImmGetDefaultIMEWnd, ImmGetContext, ImmAssociateContext, ImmReleaseContext, ImmIsIME and the start-up
+        // ImmDisableTextFrameService (resolved by name, not in the IAT; ImmLockIMC / ImmLockIMCC / Unlock* are also strings of the
+        // exe). New stop: UnsupportedImport api-ms-win-crt-string-l1-1-0.dll!strtok, called from 0x142585889 (returns to 0x14258588f)
+        // after ~1,309.49M steps, 21 threads, 72,709 #UD, 556 NtCreateFile, 7112/7112 _initterm. Next: ucrt strtok (and the
+        // string-tokenizing family: strtok_s, wcstok, ...).
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "imm32.dll" && r.import_function == "ImmGetDefaultIMEWnd" &&
-                   r.import_caller_rip == 0x1401553d5ull && r.import_return_address == 0x1401553dbull);
+            assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_function == "strtok" &&
+                   r.import_caller_rip == 0x142585889ull && r.import_return_address == 0x14258588full);
+            assert(called("ImmGetDefaultIMEWnd") && called("ImmGetContext") && called("ImmAssociateContext") && called("ImmDisableTextFrameService"));
             assert(called("GetStockObject") && called("CreatePalette") && called("GetDC") && called("SelectPalette") && called("RealizePalette"));
             assert(called("CreateDIBitmap") && called("ReleaseDC") && called("InvalidateRect") && called("CreateWindowExW") && called("ShowWindow"));
             assert(called("LoadIconW") && called("LoadCursorW") && called("RegisterClassExW") && called("GlobalReAlloc"));
