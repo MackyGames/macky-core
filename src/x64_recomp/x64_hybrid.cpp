@@ -1618,6 +1618,28 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
             commit(r, w);
             return;
         }
+        case 0x40: case 0x41: { // DPPS / VDPPS (per 128-bit lane), DPPD / VDPPD (128-bit only)
+            if (op == 0x41 && w != 16) Unsupported();
+            if (!RmIsReg()) LoadBytes(Ea(), b, w);
+            for (int l = 0; l < lanes; ++l) {
+                const uint8_t* x = a + 16 * l;
+                const uint8_t* y = b + 16 * l;
+                uint8_t* o = r + 16 * l;
+                if (op == 0x40) { // products selected by imm[7:4], summed as (p0 + p1) + (p2 + p3), broadcast by imm[3:0]
+                    float p[4];
+                    for (int i = 0; i < 4; ++i) p[i] = (imm >> (4 + i)) & 1 ? FpArith<float>(1, LaneGet<float>(x, i), LaneGet<float>(y, i)) : 0.0f;
+                    const float sum = FpArith<float>(0, FpArith<float>(0, p[0], p[1]), FpArith<float>(0, p[2], p[3]));
+                    for (int i = 0; i < 4; ++i) LaneSet<float>(o, i, (imm >> i) & 1 ? sum : 0.0f);
+                } else { // imm[5:4] select the products, imm[1:0] broadcast the sum
+                    double p[2];
+                    for (int i = 0; i < 2; ++i) p[i] = (imm >> (4 + i)) & 1 ? FpArith<double>(1, LaneGet<double>(x, i), LaneGet<double>(y, i)) : 0.0;
+                    const double sum = FpArith<double>(0, p[0], p[1]);
+                    for (int i = 0; i < 2; ++i) LaneSet<double>(o, i, (imm >> i) & 1 ? sum : 0.0);
+                }
+            }
+            commit(r, w);
+            return;
+        }
         case 0x0F: { // PALIGNR
             if (!RmIsReg()) LoadBytes(Ea(), b, w);
             for (int l = 0; l < lanes; ++l) {

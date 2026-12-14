@@ -21,6 +21,7 @@ class DxilTranslator;
  *   d3d12.dll: D3D12CreateDevice (also by ordinal #101), D3D12GetDebugInterface (#102),
  *              D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature
  *   dxgi.dll:  CreateDXGIFactory, CreateDXGIFactory1, CreateDXGIFactory2
+ *   amd_ags_x64.dll: agsInitialize (AGS_NO_AMD_DRIVER_INSTALLED, null context), agsCheckDriverVersion (undefined)
  * and hands the guest real COM objects: a guest heap block whose first qword is a vtable of
  * import trampolines ("macky.d3d12!<Interface>::<Method>"), one per method in d3d12.h / dxgi*.h
  * order. Each method reads its arguments with the x64 ABI (RCX = this, RDX, R8, R9, then the

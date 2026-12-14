@@ -84,6 +84,12 @@ int main() {
     g.Call("ntdll.dll", "RtlGetNtVersionNumbers", {kBuf2, kBuf2 + 4, kBuf2 + 8});
     assert(g.R32(kBuf2) == 10 && g.R32(kBuf2 + 4) == 0 && g.R32(kBuf2 + 8) == 0xF0004A65u);
 
+    // RtlGetDeviceFamilyInfoEnum: a desktop (family 3, form 0) with UAPInfo = 10.0.19045.0 packed 16 bits per field.
+    g.ex.WriteU32(kBuf2 + 48, 0xFFFFFFFFu); g.ex.WriteU32(kBuf2 + 52, 0xFFFFFFFFu);
+    g.Call("ntdll.dll", "RtlGetDeviceFamilyInfoEnum", {kBuf2 + 32, kBuf2 + 48, kBuf2 + 52});
+    assert(g.R32(kBuf2 + 32) == 0x4A650000u && g.R32(kBuf2 + 36) == 0x000A0000u && g.R32(kBuf2 + 48) == 3 && g.R32(kBuf2 + 52) == 0);
+    g.Call("ntdll.dll", "RtlGetDeviceFamilyInfoEnum", {0, 0, 0}); // all out pointers optional
+
     // ---- VerSetConditionMask through the guest + RtlVerifyVersionInfo ---------------------------------------------
     const uint32_t kAll3 = ov::kVerMajor | ov::kVerMinor | ov::kVerBuild;
     uint64_t m = 0;

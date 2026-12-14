@@ -1,6 +1,6 @@
 #pragma once
 
-// Windows version query / verification family for PE32+ guests: ntdll!RtlGetVersion, RtlGetNtVersionNumbers,
+// Windows version query / verification family for PE32+ guests: ntdll!RtlGetVersion, RtlGetNtVersionNumbers, RtlGetDeviceFamilyInfoEnum,
 // RtlVerifyVersionInfo, VerSetConditionMask, and kernel32 GetVersion, GetVersionEx{A,W}, VerifyVersionInfo{A,W}.
 // One Windows for all of them: DefaultWindowsOsVersion(X64) (10.0.19045, SP 0.0, VER_NT_WORKSTATION,
 // VER_SUITE_SINGLEUSERTS), the same one KUSER_SHARED_DATA, the PEB and the registry report.

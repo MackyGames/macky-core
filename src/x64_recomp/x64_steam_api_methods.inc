@@ -113,6 +113,11 @@ static const SteamMethodSig kSteamSigs_SteamUtils010[] = {
     {"InitFilterText", 31, "b:q"},
     {"FilterText", 32, "i:qqppq"},
     {"GetIPv6ConnectivityState", 33, "i:q"},
+    {"IsSteamRunningOnSteamDeck", 34, "b:"},
+    {"ShowFloatingGamepadTextInput", 35, "b:qqqqq"},
+    {"SetGameLauncherMode", 36, "v:b"},
+    {"DismissFloatingGamepadTextInput", 37, "b:"},
+    {"DismissGamepadTextInput", 38, "b:"},
 };
 static const SteamMethodSig kSteamSigs_SteamFriends018[] = {
     {"GetPersonaName", 0, "s:"},
@@ -758,7 +763,7 @@ static const SteamMethodSig kSteamSigs_STEAMVIDEO_INTERFACE_V007[] = {
 static const SteamIfaceTable kSteamIfaceTables[] = {
     {"SteamClient021", kSteamSigs_SteamClient021, 40},
     {"SteamUser023", kSteamSigs_SteamUser023, 33},
-    {"SteamUtils010", kSteamSigs_SteamUtils010, 34},
+    {"SteamUtils010", kSteamSigs_SteamUtils010, 39},
     {"SteamFriends018", kSteamSigs_SteamFriends018, 78},
     {"STEAMAPPS_INTERFACE_VERSION008", kSteamSigs_STEAMAPPS_INTERFACE_VERSION008, 25},
     {"STEAMUSERSTATS_INTERFACE_VERSION013", kSteamSigs_STEAMUSERSTATS_INTERFACE_VERSION013, 44},

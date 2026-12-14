@@ -55,6 +55,8 @@ constexpr uint32_t kDxgiNotFound = 0x887A0002u;       // DXGI_ERROR_NOT_FOUND
 constexpr uint32_t kDxgiMoreData = 0x887A0003u;       // DXGI_ERROR_MORE_DATA
 constexpr uint32_t kDxgiUnsupported = 0x887A0004u;    // DXGI_ERROR_UNSUPPORTED
 constexpr uint32_t kDxgiSdkMissing = 0x887A002Du;     // DXGI_ERROR_SDK_COMPONENT_MISSING
+constexpr uint32_t kAgsNoAmdDriver = 6;               // AGSReturnCode AGS_NO_AMD_DRIVER_INSTALLED (amd_ags.h, AGS 6.x)
+constexpr uint32_t kAgsVersionUndefined = 2;          // AGSDriverVersionResult AGS_SOFTWAREVERSIONCHECK_UNDEFINED
 
 constexpr const char* kDll = "macky.d3d12";
 constexpr uint64_t kObjMagic = 0x3231443344594B4Dull;  // "MKYD3D12"
@@ -3510,6 +3512,15 @@ void Bridge::RegisterExports(const std::shared_ptr<Bridge>& self) {
     reg("d3d12.dll!D3D12SerializeVersionedRootSignature", [this](X64HybridExecutor& e) {
         return SerializeRootSig(e.Arg(0), 0, true, e.Arg(1), e.Arg(2));
     });
+    // amd_ags_x64.dll (AoMRT imports agsInitialize and agsCheckDriverVersion right after CreateDXGIFactory): the GPU is
+    // Apple's, there is no Radeon driver. agsInitialize(version, config, ppContext, pGpuInfo) leaves the context null and
+    // reports AGS_NO_AMD_DRIVER_INSTALLED, the truthful answer on a machine without the AMD driver; pGpuInfo is untouched.
+    reg("amd_ags_x64.dll!agsInitialize", [this](X64HybridExecutor& e) -> uint64_t {
+        if (e.Arg(2)) W64(e.Arg(2), 0);
+        return kAgsNoAmdDriver;
+    });
+    // agsCheckDriverVersion(radeonSoftwareVersionReported, radeonSoftwareVersionRequired): no Radeon version to compare.
+    reg("amd_ags_x64.dll!agsCheckDriverVersion", [](X64HybridExecutor&) -> uint64_t { return kAgsVersionUndefined; });
     reg("dxgi.dll!CreateDXGIFactory", [this](X64HybridExecutor& e) { return CreateFactory(0, e.Arg(0), e.Arg(1)); });
     reg("dxgi.dll!CreateDXGIFactory1", [this](X64HybridExecutor& e) { return CreateFactory(0, e.Arg(0), e.Arg(1)); });
     reg("dxgi.dll!CreateDXGIFactory2", [this](X64HybridExecutor& e) {

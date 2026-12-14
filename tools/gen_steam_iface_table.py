@@ -19,7 +19,7 @@ BASE = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file
 IF = [
  ("SteamClient021", "steamworks_sdk_159", "isteamclient.h", "ISteamClient"),
  ("SteamUser023", "steamworks_sdk_157", "isteamuser.h", "ISteamUser"),
- ("SteamUtils010", "steamworks_sdk_150", "isteamutils.h", "ISteamUtils"),
+ ("SteamUtils010", "steamworks_sdk_162", "isteamutils.h", "ISteamUtils"),
  ("SteamFriends018", "steamworks_sdk_162", "isteamfriends.h", "ISteamFriends"),
  ("STEAMAPPS_INTERFACE_VERSION008", "steamworks_sdk_137", "isteamapps.h", "ISteamApps"),
  ("STEAMUSERSTATS_INTERFACE_VERSION013", "steamworks_sdk_161", "isteamuserstats.h", "ISteamUserStats"),

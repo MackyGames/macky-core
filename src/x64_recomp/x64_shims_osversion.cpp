@@ -151,6 +151,16 @@ void RegisterX64OsVersionShims(X64HybridExecutor& ex) {
         if (const uint64_t a = e.Arg(2)) e.WriteU32(a, i.build | 0xF0000000u);
         return true;
     });
+    // void RtlGetDeviceFamilyInfoEnum(PULONGLONG uap_info, PULONG device_family, PULONG device_form): the emulated Windows is
+    // a desktop (DEVICEFAMILYINFOENUM_DESKTOP = 3, form unknown = 0); UAPInfo packs major.minor.build.revision (revision 0).
+    reg("RtlGetDeviceFamilyInfoEnum", [](X64CpuState&, X64HybridExecutor& e) {
+        const osver::Info i = osver::Current();
+        if (const uint64_t a = e.Arg(0))
+            e.WriteU64(a, (static_cast<uint64_t>(i.major) << 48) | (static_cast<uint64_t>(i.minor) << 32) | (static_cast<uint64_t>(i.build) << 16));
+        if (const uint64_t a = e.Arg(1)) e.WriteU32(a, 3);
+        if (const uint64_t a = e.Arg(2)) e.WriteU32(a, 0);
+        return true;
+    });
     // ULONGLONG VerSetConditionMask(ULONGLONG mask, DWORD type_mask, BYTE condition) (kernel32 and ntdll share the name).
     reg("VerSetConditionMask", [](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, osver::SetConditionMask(e.Arg(0), static_cast<uint32_t>(e.Arg(1)), static_cast<uint8_t>(e.Arg(2))));

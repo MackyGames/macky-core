@@ -1,6 +1,7 @@
 #include "macky/image_snapshot.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
+#include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
@@ -631,6 +632,53 @@ void TestSse41VariableBlend() {
     assert(ex.ReadMem(kData + 0x90, out, 16)); // BLENDVPD: qword 0 from A (bit 63 clear), qword 1 from B
     assert(std::memcmp(out, a, 8) == 0 && std::memcmp(out + 8, b + 8, 8) == 0);
     std::cout << "[x64_hybrid] SSE4.1 PBLENDVB / BLENDVPS / BLENDVPD without VEX OK" << std::endl;
+}
+
+// DPPS / VDPPS / DPPD (66 0F 3A 40 / 41): AoMRT_s.exe's engine math (0x1404c33b7 is `vdpps xmm0, xmm2, xmm2, 0x7F`, a 3-component
+// dot product broadcast to every lane). Products picked by imm[7:4], summed as (p0 + p1) + (p2 + p3), result broadcast by imm[3:0];
+// the 256-bit form works on each 128-bit lane with the same immediate.
+void TestDotProduct() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0x0F, 0x10, 0x0D}); c.RipDisp(kData);                // movups xmm1, [A]
+    c.Emit({0x0F, 0x10, 0x15}); c.RipDisp(kData + 0x10);         // movups xmm2, [B]
+    c.Emit({0x0F, 0x28, 0xD9});                                  // movaps xmm3, xmm1
+    c.Emit({0x66, 0x0F, 0x3A, 0x40, 0xDA, 0x71});                // dpps xmm3, xmm2, 0x71
+    c.Emit({0xC4, 0xE3, 0x71, 0x40, 0xE2, 0x7F});                // vdpps xmm4, xmm1, xmm2, 0x7F
+    c.Emit({0x0F, 0x28, 0xE9});                                  // movaps xmm5, xmm1
+    c.Emit({0x66, 0x0F, 0x3A, 0x40, 0x2D}); c.RipDisp(kData + 0x10, 1); c.Emit({0xFF}); // dpps xmm5, [B], 0xFF
+    c.Emit({0xC5, 0xFC, 0x10, 0x35}); c.RipDisp(kData + 0x20);   // vmovups ymm6, [A8]
+    c.Emit({0xC4, 0xE3, 0x4D, 0x40, 0x3D}); c.RipDisp(kData + 0x20, 1); c.Emit({0xF1}); // vdpps ymm7, ymm6, [A8], 0xF1
+    c.Emit({0x66, 0x0F, 0x10, 0x05}); c.RipDisp(kData + 0x40);   // movupd xmm0, [D1]
+    c.Emit({0x66, 0x0F, 0x10, 0x15}); c.RipDisp(kData + 0x50);   // movupd xmm2, [D2]
+    c.Emit({0x66, 0x0F, 0x3A, 0x41, 0xC2, 0x32});                // dppd xmm0, xmm2, 0x32
+    c.Emit({0x0F, 0x11, 0x1D}); c.RipDisp(kData + 0x60);         // movups [o3], xmm3
+    c.Emit({0x0F, 0x11, 0x25}); c.RipDisp(kData + 0x70);         // movups [o4], xmm4
+    c.Emit({0x0F, 0x11, 0x2D}); c.RipDisp(kData + 0x80);         // movups [o5], xmm5
+    c.Emit({0xC5, 0xFC, 0x11, 0x3D}); c.RipDisp(kData + 0x90);   // vmovups [o7], ymm7
+    c.Emit({0x0F, 0x11, 0x05}); c.RipDisp(kData + 0xC0);         // movups [o0], xmm0
+    c.Emit({0xC3});
+    Setup(ex, c);
+    const float a[4] = {1, 2, 3, 4}, b[4] = {5, 6, 7, 8}, a8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const double d1[2] = {1.5, 2.0}, d2[2] = {4.0, 0.25};
+    assert(ex.WriteMem(kData, a, 16) && ex.WriteMem(kData + 0x10, b, 16) && ex.WriteMem(kData + 0x20, a8, 32) &&
+           ex.WriteMem(kData + 0x40, d1, 16) && ex.WriteMem(kData + 0x50, d2, 16));
+    X64RunResult r = ex.Run(kCode, 200);
+    assert(r.reason == X64StopReason::Returned);
+    float o[8];
+    assert(ex.ReadMem(kData + 0x60, o, 16));
+    assert(o[0] == 38 && o[1] == 0 && o[2] == 0 && o[3] == 0);              // 1*5 + 2*6 + 3*7, lane 0 only
+    assert(ex.ReadMem(kData + 0x70, o, 16));
+    assert(o[0] == 38 && o[1] == 38 && o[2] == 38 && o[3] == 38);           // VEX three-operand, broadcast
+    assert(ex.ReadMem(kData + 0x80, o, 16));
+    assert(o[0] == 70 && o[1] == 70 && o[2] == 70 && o[3] == 70);           // memory source, all four products
+    assert(ex.ReadMem(kData + 0x90, o, 32));
+    assert(o[0] == 30 && o[1] == 0 && o[2] == 0 && o[3] == 0);              // low lane: 1 + 4 + 9 + 16
+    assert(o[4] == 174 && o[5] == 0 && o[6] == 0 && o[7] == 0);             // high lane: 25 + 36 + 49 + 64
+    double od[2];
+    assert(ex.ReadMem(kData + 0xC0, od, 16));
+    assert(od[0] == 0 && od[1] == 6.5);                                     // 1.5*4 + 2*0.25 into lane 1 only
+    std::cout << "[x64_hybrid] DPPS / VDPPS / DPPD OK" << std::endl;
 }
 
 // ---- UCRT printf family (__stdio_common_v*printf*) ----
@@ -4950,6 +4998,10 @@ void TestAomRetoldPrologue() {
     cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
     cfg.writable_prefixes.push_back("C:\\Users\\macky");
     macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    // Diagnostics: MACKY_X64_AOM_D3D12=1 registers the headless DXGI/D3D12 bridge, to look past dxgi.dll!CreateDXGIFactory
+    // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.
+    std::shared_ptr<macky::X64D3d12Bridge> d3d12_bridge;
+    if (std::getenv("MACKY_X64_AOM_D3D12")) d3d12_bridge = macky::RegisterX64D3d12Bridge(ex);
     // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
     ex.RegisterImport("GetSystemTimeAsFileTime", [](X64CpuState&, X64HybridExecutor& e) {
         return e.WriteU64(e.Arg(0), 0x01DB4A2B3C4D5E6Full);
@@ -5049,6 +5101,12 @@ void TestAomRetoldPrologue() {
         for (const Site& s : sites)
             std::printf("[x64_hybrid]   import thread 0x%x %s caller 0x%llx ret 0x%llx step %llu x%llu\n", s.thread, s.fn.c_str(),
                         (unsigned long long)s.caller, (unsigned long long)s.ret, (unsigned long long)s.step, (unsigned long long)s.n);
+    }
+    if (d3d12_bridge) {
+        std::printf("[x64_hybrid]   d3d12 bridge: %zu live objects, %llu dropped draws, pending calls:", d3d12_bridge->LiveObjects(),
+                    static_cast<unsigned long long>(d3d12_bridge->DroppedDraws()));
+        for (const auto& [name, n] : d3d12_bridge->PendingCalls()) std::printf(" %s x%llu", name.c_str(), static_cast<unsigned long long>(n));
+        std::printf("\n");
     }
     if (ex.HasNativeModule()) {
         const auto ns = ex.GetNativeStats();
@@ -8484,6 +8542,7 @@ int main(int argc, char** argv) {
     TestSimd();
     TestVexTwoOperandCompares();
     TestSse41VariableBlend();
+    TestDotProduct();
     TestCpuidTopology();
     TestDirectSyscalls();
     TestPrintfFormatter();

@@ -278,6 +278,16 @@ void TestBridge() {
     assert(g.Export("dxgi.dll", "CreateDXGIFactory2", {1, g.Put(IID_IDXGIFactory4), out}) ==
            DXGI_ERROR_SDK_COMPONENT_MISSING);   // DXGI_CREATE_FACTORY_DEBUG without a debug layer
     assert(g.R64(out) == 0);
+    // amd_ags_x64.dll (AoMRT calls it right after the factory): no Radeon driver on Apple's GPU, so agsInitialize reports
+    // AGS_NO_AMD_DRIVER_INSTALLED (6) with a null context and leaves the GPU info alone; the driver check is undefined (2).
+    {
+        const uint64_t ctx = g.Alloc(8), info = g.Alloc(16);
+        g.ex.WriteU64(ctx, 0xDEADBEEFull);
+        g.ex.WriteU64(info, 0x1122334455667788ull);
+        assert(g.Export("amd_ags_x64.dll", "agsInitialize", {0x00060001, 0, ctx, info}) == 6);
+        assert(g.R64(ctx) == 0 && g.R64(info) == 0x1122334455667788ull);
+        assert(g.Export("amd_ags_x64.dll", "agsCheckDriverVersion", {g.Put("23.1.1", 7), 0x17010100}) == 2);
+    }
     assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
     const uint64_t factory = g.R64(out);
     assert(factory && br.RefCount(factory) == 1);
