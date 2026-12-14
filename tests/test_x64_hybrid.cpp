@@ -1367,6 +1367,106 @@ void TestNtFileIo() {
 }
 
 
+// ---- GetCurrentDirectory / SetCurrentDirectory (W and A) and the relative names resolved against them ----
+void TestCurrentDirectory() {
+    using E = X64HybridExecutor;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("macky_curdir_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "Game" / "data" / "sub");
+    fs::create_directories(root / "Game" / "other");
+    for (const char* rel : {"data/f.bin", "other/g.bin"}) {
+        std::FILE* f = std::fopen((root / "Game" / rel).string().c_str(), "wb");
+        assert(f && std::fwrite("x", 1, 1, f) == 1);
+        std::fclose(f);
+    }
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    cfg.path_map.emplace_back("C:\\Game", (root / "Game").string());
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    const uint64_t kWide = kData + 0x100, kOut = kData + 0x800;
+    auto put_w = [&](const std::string& s) {
+        std::u16string w = macky::Utf8ToUtf16(s);
+        w.push_back(0);
+        assert(ex.WriteMem(kWide, w.data(), 2 * w.size()));
+    };
+    auto put_a = [&](const std::string& s) { assert(ex.WriteMem(kWide, s.c_str(), s.size() + 1)); };
+    auto k32 = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        return ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), args);
+    };
+    auto last_error = [&]() { return static_cast<uint32_t>(k32("GetLastError", {})); };
+    auto cwd_w = [&]() {
+        const uint64_t n = k32("GetCurrentDirectoryW", {512, kOut});
+        std::u16string w(n, u'\0');
+        assert(n && ex.ReadMem(kOut, &w[0], 2 * n));
+        return macky::Utf16ToUtf8(w);
+    };
+    auto cwd_a = [&]() {
+        const uint64_t n = k32("GetCurrentDirectoryA", {512, kOut});
+        std::string a(n, '\0');
+        assert(n && ex.ReadMem(kOut, &a[0], n));
+        return a;
+    };
+    auto set_w = [&](const std::string& p) { put_w(p); return static_cast<uint32_t>(k32("SetCurrentDirectoryW", {kWide})); };
+    auto set_a = [&](const std::string& p) { put_a(p); return static_cast<uint32_t>(k32("SetCurrentDirectoryA", {kWide})); };
+    auto attrs_w = [&](const std::string& p) { put_w(p); return static_cast<uint32_t>(k32("GetFileAttributesW", {kWide})); };
+    auto open_w = [&](const std::string& p) {
+        put_w(p);
+        const uint64_t h = k32("CreateFileW", {kWide, 0x80000000ull, 1, 0, 3, 0x80, 0});
+        if (h != ~0ull) k32("CloseHandle", {h});
+        return h != ~0ull;
+    };
+
+    // Starts in the executable's folder.
+    assert(cwd_w() == "C:\\Game" && cwd_a() == "C:\\Game");
+    assert(attrs_w("data\\f.bin") != 0xFFFFFFFFu && attrs_w("g.bin") == 0xFFFFFFFFu);
+
+    // Absolute, W: the new directory is what both Get variants report and what relative names resolve against.
+    assert(set_w("C:\\Game\\data") == 1 && cwd_w() == "C:\\Game\\data" && cwd_a() == "C:\\Game\\data");
+    assert(attrs_w("f.bin") != 0xFFFFFFFFu && open_w("f.bin") && !open_w("g.bin"));
+    assert(attrs_w("data\\f.bin") == 0xFFFFFFFFu);
+
+    // Relative with "." and "..", forward slashes, trailing separator and mixed case collapse to one name.
+    assert(set_w("..\\other\\.\\") == 1 && cwd_w() == "C:\\Game\\other");
+    assert(open_w("g.bin") && !open_w("f.bin"));
+    assert(set_w("../data/sub/..") == 1 && cwd_w() == "C:\\Game\\data");
+    assert(set_w("sub") == 1 && cwd_w() == "C:\\Game\\data\\sub" && cwd_a() == "C:\\Game\\data\\sub");
+    assert(open_w("..\\f.bin") && open_w("C:\\Game\\data\\f.bin"));
+
+    // A variant: absolute, then relative.
+    assert(set_a("C:\\Game") == 1 && cwd_a() == "C:\\Game" && cwd_w() == "C:\\Game");
+    assert(set_a("other") == 1 && cwd_w() == "C:\\Game\\other" && open_w("g.bin"));
+    // Root: drive path without a trailing backslash is not added except for "C:\".
+    assert(set_w("\\Game\\data") == 1 && cwd_w() == "C:\\Game\\data"); // rooted: current drive
+
+    // GetCurrentDirectory sizing follows the new directory (length + NUL when too small).
+    assert(k32("GetCurrentDirectoryW", {4, kOut}) == std::string("C:\\Game\\data").size() + 1);
+    assert(k32("GetCurrentDirectoryA", {4, kOut}) == std::string("C:\\Game\\data").size() + 1);
+
+    // Errors leave the directory untouched.
+    const std::string keep = cwd_w();
+    assert(k32("SetCurrentDirectoryW", {0}) == 0 && last_error() == 123);
+    assert(k32("SetCurrentDirectoryA", {0}) == 0 && last_error() == 123);
+    assert(set_w("") == 0 && last_error() == 3 && set_a("") == 0 && last_error() == 3);
+    assert(set_w("missing") == 0 && last_error() == 2);                      // folder holding it exists
+    assert(set_w("C:\\Game\\data\\missing") == 0 && last_error() == 2);
+    assert(set_a("C:\\Game\\nodir\\deeper") == 0 && last_error() == 3);       // a folder on the way is missing
+    assert(set_w("f.bin") == 0 && last_error() == 267);                      // a file: ERROR_DIRECTORY
+    assert(set_a("C:\\Game\\data\\f.bin") == 0 && last_error() == 267);
+    assert(set_w("C:\\Game\\data\\f.bin\\") == 0 && last_error() != 0);      // "file\" names no directory
+    assert(set_w("Z:\\anything") == 0 && last_error() == 3);                 // no such drive
+    assert(cwd_w() == keep && !ex.GuestCallFailed());
+
+    fs::remove_all(root);
+    std::cout << "[x64_hybrid] Get/SetCurrentDirectory (W and A): absolute, relative with .., relative files after the change, errors OK"
+              << std::endl;
+}
+
 // ---- DeleteFile / RemoveDirectory / CreateDirectory / MoveFile[Ex] / CopyFile (x64_files.cpp) ----
 // An isolated temp tree: C:\Game\ (the "install directory", read-only: never writable) and C:\Scratch\ (listed in
 // writable_prefixes). Windows error codes, existence errors before access errors, and the install directory untouched.
@@ -5338,10 +5438,18 @@ void TestAomRetoldPrologue() {
         //  - Steam reachable: WinMain goes on and stops at UnsupportedImport kernel32 SetCurrentDirectoryW (from 0x140158857,
         //    return 0x14015885d), 914,333,691 steps, 22 threads + main (0x1054 and 0x1058 are created, 0x1050 finished).
         //  - Steam closed / no AppID: SteamInternal_SteamAPI_Init fails honestly and the game quick_exit(-1)s at 0x140123aeb.
+        // Lote 43: SetCurrentDirectoryW / SetCurrentDirectoryA are implemented (x64_shims_crt.cpp, next to GetCurrentDirectory;
+        // test TestCurrentDirectory): the path is resolved through GuestPathMap and, if it is a directory, becomes the
+        // directory GetCurrentDirectory reports and the base of every relative name. AoMRT_s.exe passes its own install
+        // folder ("c:\program files (x86)\steam\steamapps\common\age of mythology retold\", lower-cased, trailing backslash),
+        // so the current directory stays the same folder it started in. With Steam reachable the new stop is
+        // UnsupportedImport api-ms-win-crt-filesystem-l1-1-0.dll!_wsplitpath, called from 0x1425a6f0c (return 0x1425a6f12),
+        // right after GetModuleFileNameW, 914,334,335 steps, 22 threads + main, _initterm 7112/7112.
         const bool steam_connected = r.reason == X64StopReason::UnsupportedImport;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.error.find("SetCurrentDirectoryW") != std::string::npos);
+            assert(r.error.find("_wsplitpath") != std::string::npos);
+            assert(called("SetCurrentDirectoryW") && called("GetModuleFileNameW"));
             assert(called("SteamInternal_ContextInit") && called("SteamInternal_FindOrCreateUserInterface") && called("SteamInternal_CreateInterface"));
             assert(called("macky_steam_proxy_slot_009") && called("macky_steam_proxy_slot_022") && called("macky_steam_proxy_slot_002"));
             assert(!called("__C_specific_handler") && !called("_seh_filter_exe")); // no more 0xC0000005 after GetSteamID
@@ -7714,6 +7822,7 @@ int main(int argc, char** argv) {
     TestPrintfFamily();
     TestNtFileIo();
     TestFileOps();
+    TestCurrentDirectory();
     TestNtSync();
     thr::TestGuestThreads();
     thr::TestTimerQueue();

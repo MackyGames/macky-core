@@ -5451,6 +5451,42 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, d.size());
         return true;
     });
+    // SetCurrentDirectory{W,A}: the name is resolved like every other Win32 path (against the current directory, "." and
+    // ".." collapsed, through GuestPathMap) and must be an existing directory. The new directory is what
+    // GetCurrentDirectory reports and what every relative name (CreateFile, GetFileAttributes, NtCreateFile through
+    // RtlDosPathNameToNtPathName_U, DeleteFile...) is resolved against, because they all read st->current_dir.
+    // NULL: ERROR_INVALID_NAME; "": ERROR_PATH_NOT_FOUND; missing folder holding it: ERROR_PATH_NOT_FOUND; missing last
+    // name: ERROR_FILE_NOT_FOUND; a file: ERROR_DIRECTORY (267).
+    auto set_current_dir = [st](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        auto fail = [&](uint32_t err) { SetLastError(e, err); Ret(cpu, 0); return true; };
+        const uint64_t name_va = e.Arg(0);
+        if (name_va == 0) return fail(123);
+        const std::string win = wide ? Narrow(ReadW(e, name_va)) : e.ReadCString(name_va);
+        if (win.empty()) return fail(3);
+        const GuestFileLookup f = st->paths.FromWin32(st->current_dir, win);
+        if (st->cfg.trace_files)
+            std::fprintf(stderr, "[x64 files] SetCurrentDirectory \"%s\" (from \"%s\") -> \"%s\" %s\n", win.c_str(),
+                         st->current_dir.c_str(), f.host.c_str(), f.status == GuestFileLookup::Found ? "found" : "missing");
+        switch (f.status) {
+            case GuestFileLookup::Found:
+                if (f.ads || !f.IsDirectory()) return fail(267); // ERROR_DIRECTORY
+                st->current_dir = f.dos; // "C:\dir" (no trailing backslash) or "C:\"
+                SetLastError(e, 0);
+                Ret(cpu, 1);
+                return true;
+            case GuestFileLookup::VolumeDevice:
+            case GuestFileLookup::NameNotFound: return fail(2);  // ERROR_FILE_NOT_FOUND
+            case GuestFileLookup::PathNotFound: return fail(3);  // ERROR_PATH_NOT_FOUND
+            case GuestFileLookup::NameInvalid:
+            case GuestFileLookup::PathSyntaxBad: return fail(123); // ERROR_INVALID_NAME
+            case GuestFileLookup::NotModelled:
+                std::fprintf(stderr, "[x64 files] SetCurrentDirectory \"%s\": %s not modelled\n", win.c_str(), f.why.c_str());
+                return false;
+        }
+        return fail(123);
+    };
+    reg("SetCurrentDirectoryW", [set_current_dir](X64CpuState& cpu, X64HybridExecutor& e) { return set_current_dir(cpu, e, true); });
+    reg("SetCurrentDirectoryA", [set_current_dir](X64CpuState& cpu, X64HybridExecutor& e) { return set_current_dir(cpu, e, false); });
 
     // ---- kernel32: volume enumeration & drive info family ----
     auto volume_guid_path = []() {
