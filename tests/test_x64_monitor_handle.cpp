@@ -106,7 +106,11 @@ int main() {
                                  "OpenSemaphoreW", "OpenSemaphoreA", "OpenFileMappingW", "OpenFileMappingA",
                                  "CreateFileMappingW", "CreateFileMappingA", "MapViewOfFile", "MapViewOfFileEx", "UnmapViewOfFile",
                                  "BaseGetNamedObjectDirectory", "ReadProcessMemory", "WriteProcessMemory",
-                                 "PowerCreateRequest", "PowerSetRequest", "PowerClearRequest", "SetThreadExecutionState"};
+                                 "PowerCreateRequest", "PowerSetRequest", "PowerClearRequest", "SetThreadExecutionState",
+                                 // console family: the main thread resolves GetConsoleWindow (FNV-1a 0xb7e62d30110fc1b0, wrapper 0x1438c4ed0)
+                                 "GetConsoleWindow", "GetConsoleMode", "SetConsoleMode", "GetConsoleCP", "GetConsoleOutputCP",
+                                 "SetConsoleCP", "SetConsoleOutputCP", "GetConsoleScreenBufferInfo", "GetConsoleTitleA",
+                                 "GetConsoleTitleW", "SetConsoleTitleA", "SetConsoleTitleW", "GetConsoleProcessList", "AttachConsole"};
     for (const char* fn : kLazy) assert(!exports("kernel32.dll", fn) && !exports("kernelbase.dll", fn));
     // The user32 window queries (GetShellWindow, hash 0x5baf20486d6dc273, ...) the anti-tamper's window-scanning thread resolves
     // are published at that same moment, not before (the user32 module may not even exist yet).

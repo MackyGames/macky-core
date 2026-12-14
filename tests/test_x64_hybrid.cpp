@@ -5156,6 +5156,7 @@ void TestAomRetoldPrologue() {
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
     // Steam reachable: the main thread gets past GlobalMemoryStatusEx and the anti-tamper scanner (0x1028) faults (Lote 46).
     const bool steam_up = r.reason == X64StopReason::UnsupportedImport || r.reason == X64StopReason::UnhandledException ||
+                          r.reason == X64StopReason::StepLimit ||
                           (r.reason == X64StopReason::Syscall && (r.error.find("NtGetContextThread") != std::string::npos ||
                                                                   r.error.find("NtQuerySystemInformation") != std::string::npos));
     if (stats.initterm_done == 7112) {
@@ -5174,9 +5175,11 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = steam_up ? 91843 : 1438; // Lote 54: 19,134 more (the main thread runs the strtok / ctype / towlower stretch to 1.45G steps); Lote 51: 19,033 more (the main thread no longer faults at 0x1425b3dc7 and goes on to the bitmap loader); Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
+        const uint64_t ud_total = steam_up ? 102242 : 1438; // Lote 55: 10,399 more (the run goes on past GetConsoleWindow to the 1.5G budget); Lote 54: 19,134 more (the main thread runs the strtok / ctype / towlower stretch to 1.45G steps); Lote 51: 19,033 more (the main thread no longer faults at 0x1425b3dc7 and goes on to the bitmap loader); Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
-        assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
+        // A budget that ends inside a trap's handler leaves that one delivered #UD without its NtContinue yet (Lote 55: 102,241 of 102,242).
+        assert((exc.nt_continue == ud_total || (r.reason == X64StopReason::StepLimit && exc.nt_continue + 1 == ud_total)) &&
+               exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -5615,10 +5618,23 @@ void TestAomRetoldPrologue() {
         // (0x1430058ac) / LeaveCriticalSection (0x143005bbd). New stop: UnhandledException 0xC0000005 at rip 0 (a CALL through a NULL
         // pointer) on the MAIN thread after ~1,449.7M steps, 21 threads, 91,843 #UD (0xC000001D) delivered, 636 NtCreateFile,
         // 7112/7112 _initterm. Next: find the caller of NULL (return address on the main stack) - a missing dynamic export / COM vtable slot.
+        // Lote 55: the AV at rip 0 was a miss of the anti-tamper's name-hash walk, again. The main thread, in the function at
+        // 0x1437ec960, calls the wrapper 0x1438c4ed0 (from 0x1437ec9c7, returning to 0x1437ec9cc) which resolves kernel32!GetConsoleWindow
+        // (FNV-1a, 64-bit state, seed 0x811c9dc5, prime 0x1000193, lowercased: 0xb7e62d30110fc1b0) over the loader's export tables,
+        // caches the miss as 0 at 0x1453fe8f0 and tail-jumps to it (`jmp r8`, rip 0, [rsp] = 0x1437ec9cc). The console family is in
+        // (x64_shims_console.cpp, test_x64_console): the process is a GUI one without a console, so GetConsoleWindow gives NULL (the
+        // caller then takes its no-console branch) and the calls that need a console fail with ERROR_INVALID_HANDLE. Published at the
+        // first EnumDisplayMonitors with SetConsoleCtrlHandler (x64_shims_monitor_handle.cpp), so the startup export tables and the
+        // AomClockFlag budget do not change. New state: no wall within the 1.5G budget: StepLimit at 1,500,000,000 steps, the main thread
+        // (0x1004) in a tight loop at 0x14378d3ed..0x14378d3fb (an anti-tamper scan), 21 threads, 102,242 #UD, 636 NtCreateFile,
+        // 7112/7112 _initterm. With MACKY_X64_AOM_STEPS=4000000000 it is still running (22 threads, 542,101 #UD, 1,676 NtCreateFile,
+        // main thread in the 0x140165c10..0x140165c3f loop): the next wall is beyond 4G steps. Next: raise the budget (or native mode,
+        // MACKY_X64_NATIVE) and find where the main thread leaves the scan loops.
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::UnhandledException && r.exception_code == 0xC0000005u && r.rip == 0 && r.exception_address == 0);
+            assert(r.reason == X64StopReason::StepLimit && r.steps == 1500000000ull && r.rip != 0);
+            assert(called("GetConsoleWindow") && !called("GetConsoleMode")); // NULL answer: the caller's no-console branch
             assert(called("strtok") && called("atof") && called("GetComputerNameW") && called("AreFileApisANSI") && called("iswalpha") &&
                    called("isspace") && called("isalpha") && called("isalnum") && called("toupper"));
             assert(called("ImmGetDefaultIMEWnd") && called("ImmGetContext") && called("ImmAssociateContext") && called("ImmDisableTextFrameService"));
@@ -5677,7 +5693,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 1500000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps <= 1500000000ull); // every thread (Lote 55: the budget itself ends the run)
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
