@@ -5706,6 +5706,169 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     reg("GetFileAttributesW", [file_attributes](X64CpuState& cpu, X64HybridExecutor& e) { return file_attributes(cpu, e, Narrow(ReadW(e, e.Arg(0)))); });
     reg("GetFileAttributesA", [file_attributes](X64CpuState& cpu, X64HybridExecutor& e) { return file_attributes(cpu, e, e.ReadCString(e.Arg(0))); });
 
+    // ---- CreateFileA / CreateFileW (read-only host view, same lookup as NtCreateFile) ----
+    // HANDLE CreateFile(name, access, share, security, disposition, flags, template). The A variant takes the ANSI name
+    // (read as bytes, the same view the other A shims use); both end in one path. Writing or replacing is denied
+    // (ERROR_ACCESS_DENIED) like the NtCreateFile model; creating a missing file is not modelled (the run stops).
+    auto create_file = [st](X64CpuState& cpu, X64HybridExecutor& e, bool wide) {
+        constexpr uint64_t kInvalid = 0xFFFFFFFFFFFFFFFFull;
+        auto fail = [&](uint32_t err) { SetLastError(e, err); Ret(cpu, kInvalid); return true; };
+        const uint64_t name_p = e.Arg(0);
+        const uint32_t access = static_cast<uint32_t>(e.Arg(1)), disposition = static_cast<uint32_t>(e.Arg(4)),
+                       flags = static_cast<uint32_t>(e.Arg(5));
+        if (name_p == 0) return fail(3); // ERROR_PATH_NOT_FOUND
+        const std::string win = wide ? Utf16ToUtf8(ReadW(e, name_p, 0x8000)) : e.ReadCString(name_p);
+        if (win.empty()) return fail(3);
+        if (disposition < 1 || disposition > 5) return fail(87); // ERROR_INVALID_PARAMETER
+        GuestFileLookup f;
+        std::string host_nul;
+        {
+            std::string up = Lower(win);
+            if (up == "nul") { // the NUL device: reads end at once, writes are discarded
+                f.status = GuestFileLookup::Found;
+                f.host = "/dev/null";
+                f.dos = "NUL";
+                ::stat("/dev/null", &f.st);
+            } else if (up == "conout$" || up == "conin$") {
+                std::fprintf(stderr, "[x64 files] CreateFile \"%s\": console handle not modelled\n", win.c_str());
+                return false;
+            } else {
+                f = st->paths.FromWin32(st->current_dir, win);
+            }
+        }
+        if (st->cfg.trace_files)
+            std::fprintf(stderr, "[x64 files] CreateFile%c \"%s\" -> \"%s\" status %d (access %#x, disposition %u, flags %#x)\n",
+                         wide ? 'W' : 'A', win.c_str(), f.host.c_str(), static_cast<int>(f.status), access, disposition, flags);
+        switch (f.status) {
+            case GuestFileLookup::Found: break;
+            case GuestFileLookup::NameNotFound:
+                if (f.absent_device || disposition == 3 || disposition == 5) return fail(kErrorFileNotFound);
+                std::fprintf(stderr, "[x64 files] CreateFile \"%s\": creating a file not modelled (read-only host view)\n", win.c_str());
+                return false;
+            case GuestFileLookup::PathNotFound: return fail(3);
+            case GuestFileLookup::NameInvalid:
+            case GuestFileLookup::PathSyntaxBad: return fail(123); // ERROR_INVALID_NAME
+            case GuestFileLookup::VolumeDevice:
+            case GuestFileLookup::NotModelled:
+                std::fprintf(stderr, "[x64 files] CreateFile \"%s\": %s not modelled\n", win.c_str(),
+                             f.status == GuestFileLookup::VolumeDevice ? "volume device" : f.why.c_str());
+                return false;
+        }
+        const bool dir = f.IsDirectory();
+        if (f.trailing_separator && !dir) return fail(123);
+        if (disposition == 1) return fail(80); // CREATE_NEW on an existing file: ERROR_FILE_EXISTS
+        const uint32_t granted = MapFileAccess(access);
+        if ((granted & kFileWriteRights) || disposition == 2 || disposition == 5) return fail(5); // ERROR_ACCESS_DENIED
+        if (dir && !(flags & 0x02000000u)) return fail(5); // a directory needs FILE_FLAG_BACKUP_SEMANTICS
+        auto hf = std::make_shared<State::HostFile>();
+        hf->fd = ::open(f.host.c_str(), O_RDONLY);
+        if (hf->fd < 0) return fail(errno == EACCES ? 5u : kErrorFileNotFound);
+        auto o = std::make_shared<State::KObject>();
+        o->kind = State::KObject::File;
+        o->file = hf;
+        o->file_info = f;
+        o->file_access = granted;
+        o->file_synchronous = (flags & 0x40000000u) == 0; // no FILE_FLAG_OVERLAPPED: the handle keeps a position
+        const uint64_t h = st->NewHandle(o);
+        SetLastError(e, disposition == 4 ? 183u : 0u); // OPEN_ALWAYS on an existing file: ERROR_ALREADY_EXISTS, still a handle
+        Ret(cpu, h);
+        return true;
+    };
+    reg("CreateFileW", [create_file](X64CpuState& cpu, X64HybridExecutor& e) { return create_file(cpu, e, true); });
+    reg("CreateFileA", [create_file](X64CpuState& cpu, X64HybridExecutor& e) { return create_file(cpu, e, false); });
+
+    auto file_of = [st](X64HybridExecutor& e, uint64_t h) -> std::shared_ptr<State::KObject> {
+        auto it = st->handles.find(h);
+        if (it == st->handles.end() || it->second->kind != State::KObject::File) { SetLastError(e, kErrorInvalidHandle); return nullptr; }
+        return it->second;
+    };
+    // BOOL ReadFile(hFile, buf, n, LPDWORD read, LPOVERLAPPED): a synchronous handle reads at its position (or at the
+    // OVERLAPPED offset) and moves it; EOF is success with 0 bytes.
+    reg("ReadFile", [file_of](X64CpuState& cpu, X64HybridExecutor& e) {
+        auto o = file_of(e, e.Arg(0));
+        if (!o) { Ret(cpu, 0); return true; }
+        const uint64_t buf = e.Arg(1), read_p = e.Arg(3), ov = e.Arg(4);
+        const uint32_t len = static_cast<uint32_t>(e.Arg(2));
+        if (!read_p && !ov) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        if (!(o->file_access & kFileReadData)) { SetLastError(e, 5); Ret(cpu, 0); return true; }
+        if (o->file_info.IsDirectory()) { SetLastError(e, 5); Ret(cpu, 0); return true; }
+        uint64_t offset = o->file_position;
+        if (ov) {
+            if (!o->file_synchronous) { std::fprintf(stderr, "[x64 files] ReadFile with OVERLAPPED on an overlapped handle not modelled\n"); return false; }
+            uint32_t lo = 0, hi = 0;
+            if (!e.ReadU32(ov + 0x10, lo) || !e.ReadU32(ov + 0x14, hi)) { SetLastError(e, 998); Ret(cpu, 0); return true; }
+            offset = (static_cast<uint64_t>(hi) << 32) | lo;
+        }
+        if (len != 0 && !e.Memory().IsMapped(buf, 1)) { SetLastError(e, 998); Ret(cpu, 0); return true; }
+        std::vector<uint8_t> data(len);
+        uint64_t done = 0;
+        while (done < len) {
+            const ssize_t n = ::pread(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            done += static_cast<uint64_t>(n);
+        }
+        if (done && !e.WriteMem(buf, data.data(), static_cast<size_t>(done))) { SetLastError(e, 998); Ret(cpu, 0); return true; }
+        if (read_p) e.WriteU32(read_p, static_cast<uint32_t>(done));
+        o->file_position = offset + done;
+        if (ov) { e.WriteU64(ov, 0); e.WriteU64(ov + 8, done); }
+        SetLastError(e, 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("GetFileSizeEx", [file_of](X64CpuState& cpu, X64HybridExecutor& e) {
+        auto o = file_of(e, e.Arg(0));
+        if (!o) { Ret(cpu, 0); return true; }
+        if (!e.Arg(1)) { SetLastError(e, 87); Ret(cpu, 0); return true; }
+        struct stat sb {};
+        ::fstat(o->file->fd, &sb);
+        e.WriteU64(e.Arg(1), S_ISREG(sb.st_mode) ? static_cast<uint64_t>(sb.st_size) : 0);
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("GetFileSize", [file_of](X64CpuState& cpu, X64HybridExecutor& e) {
+        auto o = file_of(e, e.Arg(0));
+        if (!o) { Ret(cpu, 0xFFFFFFFFull); return true; }
+        struct stat sb {};
+        ::fstat(o->file->fd, &sb);
+        const uint64_t size = S_ISREG(sb.st_mode) ? static_cast<uint64_t>(sb.st_size) : 0;
+        if (e.Arg(1)) e.WriteU32(e.Arg(1), static_cast<uint32_t>(size >> 32));
+        SetLastError(e, 0);
+        Ret(cpu, size & 0xFFFFFFFFull);
+        return true;
+    });
+    // SetFilePointerEx(h, LARGE_INTEGER dist, PLARGE_INTEGER new, method) / SetFilePointer(h, lo, PLONG hi, method)
+    auto seek = [file_of](X64HybridExecutor& e, uint64_t h, int64_t dist, uint32_t method, uint64_t& out) {
+        auto o = file_of(e, h);
+        if (!o) return false;
+        struct stat sb {};
+        ::fstat(o->file->fd, &sb);
+        const int64_t base = method == 0 ? 0 : method == 1 ? static_cast<int64_t>(o->file_position) : static_cast<int64_t>(sb.st_size);
+        if (method > 2) { SetLastError(e, 87); return false; }
+        const int64_t np = base + dist;
+        if (np < 0) { SetLastError(e, 131); return false; } // ERROR_NEGATIVE_SEEK
+        o->file_position = static_cast<uint64_t>(np);
+        out = o->file_position;
+        return true;
+    };
+    reg("SetFilePointerEx", [seek](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint64_t out = 0;
+        if (!seek(e, e.Arg(0), static_cast<int64_t>(e.Arg(1)), static_cast<uint32_t>(e.Arg(3)), out)) { Ret(cpu, 0); return true; }
+        if (e.Arg(2)) e.WriteU64(e.Arg(2), out);
+        Ret(cpu, 1);
+        return true;
+    });
+    reg("SetFilePointer", [seek](X64CpuState& cpu, X64HybridExecutor& e) {
+        int64_t dist = static_cast<int32_t>(e.Arg(1));
+        if (e.Arg(2)) { uint32_t hi = 0; e.ReadU32(e.Arg(2), hi); dist = static_cast<int64_t>((static_cast<uint64_t>(hi) << 32) | (e.Arg(1) & 0xFFFFFFFFull)); }
+        uint64_t out = 0;
+        if (!seek(e, e.Arg(0), dist, static_cast<uint32_t>(e.Arg(3)), out)) { Ret(cpu, 0xFFFFFFFFull); return true; }
+        if (e.Arg(2)) e.WriteU32(e.Arg(2), static_cast<uint32_t>(out >> 32));
+        SetLastError(e, 0);
+        Ret(cpu, out & 0xFFFFFFFFull);
+        return true;
+    });
+
 
     // ---- file / directory operations (x64_files.hpp): the host view is read-only except writable_prefixes ----
     // Shared by the W and A variants; `names` are UTF-8. A null or empty name is ERROR_PATH_NOT_FOUND.
