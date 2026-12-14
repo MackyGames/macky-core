@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
 #include "macky/x64_recomp/x64_shims_bugsplat.hpp"
+#include "macky/x64_recomp/x64_shims_steam_api.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
@@ -6046,6 +6047,21 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64WinmmShims(ex);             // winmm: timeBeginPeriod / timeEndPeriod / timeGetTime / timeGetDevCaps
     RegisterX64Oleaut32Shims(ex);          // oleaut32: BSTR (Sys*String*) and VARIANT (Init / Clear / Copy / ChangeType), by name and ordinal
     RegisterX64BugsplatShims(ex);          // bugsplat64.dll MiniDmpSender (inert crash reporter)
+    {   // steam_api64.dll over the real steam_bridge: steam_appid.txt is looked up in the install folder, the command line
+        // past the program name goes into steam://run/<id>//<args>.
+        SteamApiOptions so;
+        if (config.steam_config) so.config = *config.steam_config;
+        if (so.config.app_dir.empty()) so.config.app_dir = st->paths.FromWin32(st->current_dir, st->current_dir).host;
+        if (so.config.command_line_args.empty()) {
+            const std::string& cl = st->command_line;
+            size_t i = 0;
+            if (!cl.empty() && cl[0] == '"') { i = cl.find('"', 1); i = i == std::string::npos ? cl.size() : i + 1; }
+            else { i = cl.find(' '); if (i == std::string::npos) i = cl.size(); }
+            while (i < cl.size() && cl[i] == ' ') ++i;
+            so.config.command_line_args = cl.substr(i);
+        }
+        RegisterX64SteamApiShims(ex, so);
+    }
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
     RegisterX64ComShims(ex, st->random_fill);                                                               // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
 }

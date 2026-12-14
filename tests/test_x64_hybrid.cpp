@@ -4715,6 +4715,11 @@ void TestAomRetoldPrologue() {
     cfg.module_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold\\AoMRT_s.exe";
     cfg.stats = &stats;
     cfg.random_seed = 0x4D41434B59ull; // reproducible RtlGenRandom / BCryptGenRandom bytes (exact step counts below)
+    // steam_api64.dll goes through the real steam_bridge. ctest must never open Steam on the host: the launcher is inert
+    // (RestartAppIfNecessary reports "could not relaunch"). With Steam running and a license for AppID 1934680,
+    // SteamInternal_SteamAPI_Init connects for real; without it the bridge's honest failure is what AoM sees.
+    cfg.steam_config.emplace();
+    cfg.steam_config->url_launcher = [](const std::string&) { return false; };
     cfg.path_map.emplace_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold",
                               std::filesystem::path(path).parent_path().string());
     cfg.trace_files = std::getenv("MACKY_X64_TRACE_FILES") != nullptr;
@@ -4964,7 +4969,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 17 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 18 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5263,9 +5268,19 @@ void TestAomRetoldPrologue() {
         // UnsupportedImport steam_api64.dll!SteamAPI_RestartAppIfNecessary, called from 0x1403ddeef (return 0x1403ddef5), inside
         // WinMain. 917,797,860 steps in all, 1,438 #UD (all NtContinue), 215,586 imports dispatched, 21,751 heap blocks,
         // 18 threads + main, _initterm 7112/7112.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "steam_api64.dll" &&
-               r.import_function == "SteamAPI_RestartAppIfNecessary" &&
-               r.import_caller_rip == 0x1403ddeefull && r.import_return_address == 0x1403ddef5ull);
+        // Lote 40: steam_api64.dll is adapted over the real macky::steam_bridge (x64_shims_steam_api.cpp; test_x64_steam_api): all 12
+        // imports (RestartAppIfNecessary, SteamInternal_SteamAPI_Init / ContextInit / CreateInterface / FindOrCreateUserInterface,
+        // GetHSteamUser, Shutdown, RunCallbacks, Register/UnregisterCallback, Register/UnregisterCallResult) plus SteamAPI_Init.
+        // Nothing is faked: here the launcher is inert (ctest never opens Steam) so RestartAppIfNecessary answers false (could
+        // not relaunch) and the game goes on to SteamInternal_SteamAPI_Init, which asks the real steamclient.dylib. With Steam
+        // closed on the Mac the bridge reports its honest failure and AoM carries on (a run with Steam open and a license for
+        // AppID 1934680 connects for real). Both runs end at the same new stop: UnsupportedImport msvcp140.dll!_Thrd_detach,
+        // called from 0x1425ea31f (return 0x1425ea325), inside WinMain on the main thread. 917,814,227 steps in all, 1,438 #UD
+        // (all NtContinue), 215,597 imports dispatched, 21,752 heap blocks, 19 threads + main (0x1050 is new), _initterm 7112/7112.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "msvcp140.dll" &&
+               r.import_function == "_Thrd_detach" &&
+               r.import_caller_rip == 0x1425ea31full && r.import_return_address == 0x1425ea325ull);
+        assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         assert(called("CoInitializeEx") && called("CoInitializeSecurity") && called("CoCreateInstance"));
         assert(called("#8") || called("VariantInit"));
         assert(called("timeBeginPeriod") && called("SetThreadPriority") && called("SetThreadDescription"));
@@ -5311,7 +5326,7 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 19); // Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == 20); // Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == (i == 10 ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull);

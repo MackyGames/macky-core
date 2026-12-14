@@ -1,5 +1,6 @@
 #pragma once
 
+#include "macky/steam_bridge/steam_bridge.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
 #include <cstdint>
@@ -48,6 +49,9 @@ struct X64CrtShimConfig {
     // Randomness (RtlGenRandom, BCryptGenRandom, CryptGenRandom, ProcessPrng, rand_s): empty -> real host
     // entropy; set -> one deterministic SplitMix64 stream seeded with it, for tests (see x64_random.hpp).
     std::optional<uint64_t> random_seed;
+    // steam_api64.dll: steam_bridge settings (url_launcher, injected_library, steamclient path). Unset -> real defaults;
+    // app_dir and command_line_args are always filled from the guest's install folder and command line.
+    std::optional<steam_bridge::Config> steam_config;
     X64CrtShimStats* stats = nullptr; // optional, must outlive the executor's runs
 };
 

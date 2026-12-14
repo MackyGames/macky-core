@@ -132,6 +132,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_com.cpp
     src/x64_recomp/x64_shims_oleaut32.cpp
     src/x64_recomp/x64_shims_bugsplat.cpp
+    src/x64_recomp/x64_shims_steam_api.cpp
     src/x64_recomp/x64_shims_shell32.cpp
     src/x64_recomp/x64_shims_iphlpapi.cpp
     src/x64_recomp/x64_shims_locale.cpp
@@ -950,6 +951,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_bugsplat PRIVATE macky_core)
     target_compile_options(test_x64_bugsplat PRIVATE -UNDEBUG)
     add_test(NAME x64_bugsplat COMMAND test_x64_bugsplat)
+
+    add_executable(test_x64_steam_api tests/test_x64_steam_api.cpp)
+    target_link_libraries(test_x64_steam_api PRIVATE macky_core)
+    target_compile_options(test_x64_steam_api PRIVATE -UNDEBUG)
+    add_test(NAME x64_steam_api COMMAND test_x64_steam_api)
 
     add_executable(test_x64_shell32 tests/test_x64_shell32.cpp)
     target_link_libraries(test_x64_shell32 PRIVATE macky_core)
