@@ -829,6 +829,197 @@ void TestGdiStockObjectsAndPalettes() {
     std::puts("[test_x64_user32_windows] gdi32 GetStockObject, GetObjectType, DeleteObject, CreatePalette, Get/SetPaletteEntries, SelectPalette, RealizePalette OK");
 }
 
+
+// gdi32 bitmaps, DIB sections, memory DCs, SelectObject / GetObject / DeleteObject, blits, GetDIBits / SetDIBits and device caps
+// (AoMRT_s.exe builds its icons and cursors with CreateDIBitmap / CreateBitmap / CreateCompatibleDC / BitBlt).
+void TestGdiBitmapsAndDcs() {
+    Guest g;
+    auto G = [&](const char* fn, std::initializer_list<uint64_t> args) { return g.Call("gdi32.dll", fn, args); };
+    constexpr uint64_t kBitmap = 7, kDc = 3, kMemDc = 10, kBrush = 2;
+    constexpr uint64_t SRCCOPY = 0x00CC0020, PATCOPY = 0x00F00021, SRCINVERT = 0x00660046, BLACKNESS = 0x00000042;
+    auto bmi = [&](int32_t w, int32_t h, uint16_t bpp) {
+        const uint64_t va = g.Alloc(40 + 1024);
+        const uint32_t hdr[3] = {40, static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+        g.ex.WriteMem(va, hdr, 12);
+        const uint16_t pb[2] = {1, bpp};
+        g.ex.WriteMem(va + 12, pb, 4);
+        return va;
+    };
+    auto set_error0 = [&] { g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0); };
+
+    // ---- memory DC: handle type, initial bitmap, DeleteDC -------------------------------------------------------------
+    const uint64_t memdc = G("CreateCompatibleDC", {0});
+    const uint64_t screen = g.U("GetDC", {0});
+    assert(memdc && memdc != screen && G("GetObjectType", {memdc}) == kMemDc && G("GetObjectType", {screen}) == kDc);
+    const uint64_t mono0 = G("GetCurrentObject", {memdc, kBitmap});
+    assert(mono0 && G("GetObjectType", {mono0}) == kBitmap);
+    assert(G("GetDeviceCaps", {memdc, 12}) == 1 && G("GetDeviceCaps", {memdc, 8}) == 1); // 1x1 monochrome until a bitmap is selected
+
+    // ---- CreateDIBSection: a real pixel block the guest can write through *ppvBits ----------------------------------------
+    const uint64_t slot = g.Alloc(8);
+    const uint64_t dib = G("CreateDIBSection", {screen, bmi(4, 2, 32), 0, slot, 0, 0});
+    const uint64_t bits = g.R64(slot);
+    assert(dib && bits && G("GetObjectType", {dib}) == kBitmap);
+    assert(g.ex.WriteU32(bits, 0x00112233u) && g.ex.WriteU32(bits + 4, 0x00445566u)); // bottom-up: memory row 0 is the bottom line (y = 1)
+    const uint64_t bm = g.Alloc(104);
+    assert(G("GetObjectW", {dib, 0, 0}) == 104 && G("GetObjectW", {dib, 32, bm}) == 32 && G("GetObjectW", {dib, 104, bm}) == 104);
+    assert(g.I32(bm + 4) == 4 && g.I32(bm + 8) == 2 && g.I32(bm + 12) == 16 && g.R32(bm + 16) == (32u << 16 | 1u) && g.R64(bm + 24) == bits);
+    assert(g.R32(bm + 32) == 40 && g.I32(bm + 36) == 4 && g.I32(bm + 40) == 2 && (g.R32(bm + 44) >> 16) == 32 && g.R32(bm + 52) == 32);
+    assert(G("GetObjectW", {dib, 16, bm}) == 0); // smaller than a BITMAP
+    // A bad BITMAPINFO (bit count 3) fails with ERROR_INVALID_PARAMETER.
+    set_error0();
+    assert(G("CreateDIBSection", {screen, bmi(4, 2, 3), 0, slot, 0, 0}) == 0 && g.LastError() == 87);
+
+    // ---- SelectObject returns the previous object of the type; a bitmap lives in one DC at a time -------------------------
+    assert(G("SelectObject", {memdc, dib}) == mono0 && G("GetCurrentObject", {memdc, kBitmap}) == dib);
+    assert(G("GetDeviceCaps", {memdc, 8}) == 4 && G("GetDeviceCaps", {memdc, 10}) == 2 && G("GetDeviceCaps", {memdc, 12}) == 32);
+    const uint64_t memdc2 = G("CreateCompatibleDC", {memdc});
+    set_error0();
+    assert(G("SelectObject", {memdc2, dib}) == 0 && g.LastError() == 6);
+    const uint64_t red = G("CreateSolidBrush", {0x0000FFu}); // COLORREF 0x00BBGGRR: red
+    const uint64_t def_brush = G("GetStockObject", {0});
+    assert(G("GetObjectType", {red}) == kBrush && G("SelectObject", {memdc, red}) == def_brush && G("SelectObject", {memdc, def_brush}) == red);
+    set_error0();
+    assert(G("SelectObject", {0x1234, red}) == 0 && g.LastError() == 6 && G("SelectObject", {memdc, 0x1234}) == 0);
+    // DeleteObject refuses a selected bitmap and works for it once it is free.
+    assert(G("DeleteObject", {dib}) == 0 && G("GetObjectType", {dib}) == kBitmap);
+
+    // ---- pixels: GetPixel / SetPixel / PatBlt / BitBlt ------------------------------------------------------------------
+    assert(G("GetPixel", {memdc, 0, 1}) == 0x00332211u && G("GetPixel", {memdc, 1, 1}) == 0x00665544u);
+    assert(G("GetPixel", {memdc, 4, 0}) == 0xFFFFFFFFu && G("GetPixel", {memdc, 0, static_cast<uint64_t>(-1)}) == 0xFFFFFFFFu);
+    assert(G("SetPixel", {memdc, 3, 0, 0x00ABCDEFu}) == 0x00ABCDEFu);
+    assert(g.R32(bits + 16 + 12) == 0x00EFCDABu); // BGR in memory, alpha untouched (0)
+    assert(G("PatBlt", {memdc, 0, 0, 2, 1, PATCOPY}) == 1); // white default brush
+    assert(G("GetPixel", {memdc, 1, 0}) == 0x00FFFFFFu);
+    G("SelectObject", {memdc, red});
+    assert(G("PatBlt", {memdc, 2, 0, 2, 1, PATCOPY}) == 1 && G("GetPixel", {memdc, 2, 0}) == 0x0000FFu && G("GetPixel", {memdc, 3, 0}) == 0x0000FFu);
+    assert(G("PatBlt", {memdc, 0, 0, 1, 1, BLACKNESS}) == 1 && G("GetPixel", {memdc, 0, 0}) == 0);
+    set_error0();
+    assert(G("PatBlt", {memdc, 0, 0, 1, 1, SRCCOPY}) == 0 && g.LastError() == 87); // a ROP that needs a source is not a PatBlt
+    // BitBlt DIB -> compatible bitmap (SRCCOPY then SRCINVERT clears it), StretchBlt 2x.
+    const uint64_t ddb = G("CreateCompatibleBitmap", {screen, 4, 2});
+    assert(ddb && G("GetObjectW", {ddb, 32, bm}) == 32 && g.I32(bm + 4) == 4 && g.I32(bm + 8) == 2 && (g.R32(bm + 16) >> 16) == 32 && g.R64(bm + 24) == 0);
+    assert(G("SelectObject", {memdc2, ddb}) == mono0);
+    assert(G("GetCurrentObject", {memdc2, kBitmap}) == ddb);
+    assert(G("BitBlt", {memdc2, 0, 0, 4, 2, memdc, 0, 0, SRCCOPY}) == 1);
+    assert(G("GetPixel", {memdc2, 1, 1}) == 0x00665544u && G("GetPixel", {memdc2, 2, 0}) == 0x0000FFu);
+    assert(G("BitBlt", {memdc2, 0, 0, 4, 2, memdc, 0, 0, SRCINVERT}) == 1 && G("GetPixel", {memdc2, 1, 1}) == 0 && G("GetPixel", {memdc2, 2, 0}) == 0);
+    set_error0();
+    assert(G("BitBlt", {memdc2, 0, 0, 4, 2, 0x1234, 0, 0, SRCCOPY}) == 0 && g.LastError() == 6);
+    const uint64_t big = G("CreateCompatibleBitmap", {memdc, 8, 4}); // memdc holds a 32 bpp DIB: same depth
+    const uint64_t memdc3 = G("CreateCompatibleDC", {0});
+    assert(G("SelectObject", {memdc3, big}) != 0);
+    assert(G("StretchBlt", {memdc3, 0, 0, 8, 4, memdc, 0, 0, 4, 2, SRCCOPY}) == 1);
+    assert(G("GetPixel", {memdc3, 4, 0}) == 0x0000FFu && G("GetPixel", {memdc3, 5, 1}) == 0x0000FFu && G("GetPixel", {memdc3, 2, 3}) == 0x00665544u);
+    assert(G("StretchBlt", {memdc3, 8, 0, static_cast<uint64_t>(-8), 4, memdc, 0, 0, 4, 2, SRCCOPY}) == 1); // mirrored on x
+    assert(G("GetPixel", {memdc3, 0, 0}) == 0x0000FFu && G("GetPixel", {memdc3, 7, 0}) == 0);
+
+    // ---- CreateDIBitmap with CBM_INIT, GetDIBits, SetDIBits -------------------------------------------------------------
+    // 2x2 24 bpp, bottom-up, 8-byte rows: bottom (blue, green) top (red, white).
+    const uint8_t px24[16] = {0xFF, 0, 0, 0, 0xFF, 0, 0, 0,        // bottom line: B G R pixels (blue, green), 2 bytes of padding
+                              0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0}; // top line: red, white
+    const uint64_t init = g.Alloc(16);
+    g.ex.WriteMem(init, px24, 16);
+    const uint64_t info = bmi(2, 2, 24);
+    const uint64_t ddb2 = G("CreateDIBitmap", {screen, info, 4, init, info, 0});
+    assert(ddb2 && G("GetObjectType", {ddb2}) == kBitmap && G("GetObjectW", {ddb2, 32, bm}) == 32 && g.I32(bm + 4) == 2 && (g.R32(bm + 16) >> 16) == 32);
+    const uint64_t ddb_no_init = G("CreateDIBitmap", {screen, info, 0, 0, 0, 0});
+    assert(ddb_no_init && G("GetObjectW", {ddb_no_init, 32, bm}) == 32 && g.I32(bm + 8) == 2);
+    const uint64_t out32 = g.Alloc(16), req = bmi(2, 2, 32);
+    assert(G("GetDIBits", {screen, ddb2, 0, 2, 0, req, 0}) == 1 && g.R32(req + 20) == 16); // header query: biSizeImage
+    assert(G("GetDIBits", {screen, ddb2, 0, 2, out32, req, 0}) == 2);
+    assert(g.R32(out32) == 0x000000FFu && g.R32(out32 + 4) == 0x0000FF00u && g.R32(out32 + 8) == 0x00FF0000u && g.R32(out32 + 12) == 0x00FFFFFFu); // B, G, R memory order
+    assert(G("GetDIBits", {screen, ddb2, 1, 1, out32, req, 0}) == 1 && g.R32(out32) == 0x00FF0000u && g.R32(out32 + 4) == 0x00FFFFFFu); // line 1 is the top one
+    assert(G("GetDIBits", {screen, ddb2, 5, 1, out32, req, 0}) == 0);
+    // Top-down request: the first buffer row is the top line.
+    const uint64_t reqtd = bmi(2, -2, 32);
+    assert(G("GetDIBits", {screen, ddb2, 0, 2, out32, reqtd, 0}) == 2 && g.R32(out32) == 0x00FF0000u && g.R32(out32 + 8) == 0x000000FFu);
+    // SetDIBits writes lines back (one line from the top-down buffer into line 0 = bottom).
+    const uint32_t newpx[2] = {0x00123456u, 0x00654321u};
+    g.ex.WriteMem(out32, newpx, 8);
+    assert(G("SetDIBits", {screen, ddb2, 0, 1, out32, req, 0}) == 1);
+    assert(G("SelectObject", {memdc2, ddb2}) != 0 && G("GetPixel", {memdc2, 0, 1}) == 0x00563412u && G("GetPixel", {memdc2, 1, 1}) == 0x00214365u);
+    assert(G("GetPixel", {memdc2, 0, 0}) == 0x0000FFu); // the top line (red, white) is untouched
+    // StretchDIBits / SetDIBitsToDevice into a memory DC.
+    const uint64_t dstbm = G("CreateCompatibleBitmap", {screen, 4, 4});
+    const uint64_t memdc4 = G("CreateCompatibleDC", {screen});
+    assert(G("SelectObject", {memdc4, dstbm}) != 0);
+    assert(G("SetDIBitsToDevice", {memdc4, 1, 1, 2, 2, 0, 0, 0, 2, init, info, 0}) == 2);
+    assert(G("GetPixel", {memdc4, 1, 1}) == 0x0000FFu && G("GetPixel", {memdc4, 2, 1}) == 0x00FFFFFFu && G("GetPixel", {memdc4, 1, 2}) == 0x00FF0000u && G("GetPixel", {memdc4, 2, 2}) == 0x0000FF00u);
+    assert(G("GetPixel", {memdc4, 0, 0}) == 0);
+
+    // ---- CreateBitmap (monochrome with bits), mono <-> colour conversion with the DC colours -------------------------------
+    const uint8_t mono_bits[4] = {0xA0, 0, 0x40, 0}; // 3x2, word-aligned rows: 101 / 010
+    const uint64_t mb = g.Alloc(4);
+    g.ex.WriteMem(mb, mono_bits, 4);
+    const uint64_t mask = G("CreateBitmap", {3, 2, 1, 1, mb});
+    assert(mask && G("GetObjectW", {mask, 32, bm}) == 32 && g.I32(bm + 12) == 2 && (g.R32(bm + 16) >> 16) == 1);
+    set_error0();
+    assert(G("CreateBitmap", {3, 2, 2, 1, 0}) == 0 && g.LastError() == 87);
+    const uint64_t maskdc = G("CreateCompatibleDC", {0});
+    assert(G("SelectObject", {maskdc, mask}) != 0 && G("GetPixel", {maskdc, 0, 0}) == 0x00FFFFFFu && G("GetPixel", {maskdc, 1, 0}) == 0);
+    assert(G("SetBkColor", {memdc4, 0x00202020u}) == 0x00FFFFFFu && G("SetTextColor", {memdc4, 0x00FF00u}) == 0 && G("SetBkMode", {memdc4, 1}) == 2);
+    assert(G("BitBlt", {memdc4, 0, 0, 3, 2, maskdc, 0, 0, SRCCOPY}) == 1); // mono -> colour: 1 = background colour, 0 = text colour
+    assert(G("GetPixel", {memdc4, 0, 0}) == 0x00202020u && G("GetPixel", {memdc4, 1, 0}) == 0x00FF00u && G("GetPixel", {memdc4, 2, 0}) == 0x00202020u);
+    assert(G("SetBkColor", {memdc4, 0x00FF00u}) == 0x00202020u);
+    assert(G("BitBlt", {maskdc, 0, 0, 3, 2, memdc4, 0, 0, SRCCOPY}) == 1); // colour -> mono: the background colour becomes 1
+    assert(G("GetPixel", {maskdc, 0, 0}) == 0 && G("GetPixel", {maskdc, 1, 0}) == 0x00FFFFFFu);
+    // SetWindowOrgEx moves the origin of the DC's coordinates.
+    const uint64_t oldorg = g.Alloc(8);
+    assert(G("SetWindowOrgEx", {memdc4, 1, 1, oldorg}) == 1 && g.I32(oldorg) == 0);
+    assert(G("GetPixel", {memdc4, 3, 3}) == 0x0000FF00u && G("SetWindowOrgEx", {memdc4, 0, 0, oldorg}) == 1 && g.I32(oldorg) == 1);
+
+    // ---- device caps -----------------------------------------------------------------------------------------------------
+    assert(G("GetDeviceCaps", {screen, 12}) == 32 && G("GetDeviceCaps", {screen, 14}) == 1 && G("GetDeviceCaps", {screen, 88}) == 96 && G("GetDeviceCaps", {screen, 90}) == 96);
+    assert(G("GetDeviceCaps", {screen, 8}) > 0 && G("GetDeviceCaps", {screen, 10}) > 0 && G("GetDeviceCaps", {screen, 118}) == G("GetDeviceCaps", {screen, 8}));
+    assert(G("GetDeviceCaps", {screen, 24}) == 0xFFFFFFFFu && G("GetDeviceCaps", {screen, 9999}) == 0);
+    set_error0();
+    assert(G("GetDeviceCaps", {0x1234, 12}) == 0 && g.LastError() == 6);
+
+    // ---- text state and metrics ------------------------------------------------------------------------------------------
+    assert(G("SetMapMode", {screen, 1}) == 1 && G("SetBkMode", {screen, 5}) == 0);
+    const uint64_t lf = g.Alloc(92);
+    const int32_t h = -20;
+    g.ex.WriteMem(lf, &h, 4);
+    const std::u16string face = u"Arial";
+    g.ex.WriteMem(lf + 28, face.c_str(), 12);
+    const uint64_t font = G("CreateFontIndirectW", {lf});
+    assert(font && G("GetObjectType", {font}) == 6 && G("GetObjectW", {font, 92, g.Alloc(92)}) == 92);
+    const uint64_t fb = g.Alloc(92);
+    assert(G("GetObjectW", {font, 92, fb}) == 92 && g.I32(fb) == -20 && g.RW(fb + 28) == face);
+    const uint64_t fa = g.Alloc(60);
+    assert(G("GetObjectA", {font, 60, fa}) == 60 && g.I32(fa) == -20);
+    assert(G("SelectObject", {memdc4, font}) == G("GetStockObject", {13}));
+    const uint64_t tm = g.Alloc(60), sz = g.Alloc(8);
+    assert(G("GetTextMetricsW", {memdc4, tm}) == 1 && g.I32(tm) > 18 && g.I32(tm + 4) > 0);
+    assert(G("GetTextExtentPoint32W", {memdc4, g.W(u"Hello"), 5, sz}) == 1 && g.I32(sz) > 0 && g.I32(sz + 4) == g.I32(tm));
+    assert(G("GetTextExtentPointW", {memdc4, g.W(u"Hello"), 0, sz}) == 1 && g.I32(sz) == 0);
+    assert(G("GetGlyphOutlineW", {memdc4, 'A', 0, 0, 0, 0, 0}) == 0xFFFFFFFFu);
+    const uint64_t nfonts = g.Alloc(4), fontblob = g.Alloc(16);
+    assert(G("AddFontMemResourceEx", {fontblob, 16, 0, nfonts}) != 0 && g.R32(nfonts) == 1 && G("AddFontMemResourceEx", {0, 16, 0, nfonts}) == 0);
+    // ExtTextOutW with ETO_OPAQUE fills the rectangle with the background colour.
+    const int32_t rc[4] = {0, 0, 2, 1};
+    const uint64_t rcp = g.Alloc(16);
+    g.ex.WriteMem(rcp, rc, 16);
+    assert(G("SetBkColor", {memdc4, 0x00ABCDEFu}) != 0xFFFFFFFFu && G("ExtTextOutW", {memdc4, 0, 0, 2, rcp, g.W(u"x"), 1, 0}) == 1 && G("GetPixel", {memdc4, 1, 0}) == 0x00ABCDEFu);
+
+    // ---- pens and DeleteObject / DeleteDC lifetime -----------------------------------------------------------------------
+    const uint64_t pen = G("CreatePen", {0, 1, 0x00FF00u});
+    assert(pen && G("GetObjectType", {pen}) == 1 && G("GetObjectW", {pen, 16, bm}) == 16 && g.R32(bm + 12) == 0x00FF00u);
+    assert(G("DeleteObject", {pen}) == 1 && G("GetObjectType", {pen}) == 0 && G("DeleteObject", {pen}) == 0);
+    // A brush deleted while selected leaves the DC with the stock one.
+    G("SelectObject", {memdc, red});
+    assert(G("DeleteObject", {red}) == 1 && G("GetCurrentObject", {memdc, kBrush}) == def_brush);
+    assert(G("DeleteDC", {memdc}) == 1 && G("GetObjectType", {memdc}) == 0);
+    set_error0();
+    assert(G("DeleteDC", {memdc}) == 0 && g.LastError() == 6 && G("DeleteDC", {screen}) == 0);
+    // The bitmap survives its DC; now it can be deleted and its handle (and pixel block) is gone.
+    assert(G("GetObjectType", {dib}) == kBitmap && G("DeleteObject", {dib}) == 1 && G("GetObjectType", {dib}) == 0 && G("GetObjectW", {dib, 32, bm}) == 0);
+    // Stock objects survive DeleteObject; so does the 1x1 monochrome bitmap every new DC starts with.
+    assert(G("DeleteObject", {mono0}) == 1 && G("GetObjectType", {mono0}) == kBitmap);
+    std::puts("[test_x64_user32_windows] gdi32 bitmaps, DIB sections, memory DCs, SelectObject, GetObject, blits, GetDIBits, SetDIBits, GetDeviceCaps, text state OK");
+}
+
 } // namespace
 
 int main() {
@@ -842,6 +1033,7 @@ int main() {
     TestWindowQueries();
     TestWindowEnumeration();
     TestGdiStockObjectsAndPalettes();
+    TestGdiBitmapsAndDcs();
     std::puts("[test_x64_user32_windows] OK");
     return 0;
 }

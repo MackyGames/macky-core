@@ -5591,12 +5591,21 @@ void TestAomRetoldPrologue() {
         // test_x64_user32_windows). New stop: UnsupportedImport gdi32.dll!CreateDIBitmap, called from 0x1425ee9c1 (returns to 0x1425ee9c7) on the
         // MAIN thread after ~1,309.4M steps, 21 threads, 556 NtCreateFile. Next: a GDI bitmap model (CreateDIBitmap, CreateCompatibleDC,
         // SelectObject, GetObject, DeleteDC, ...).
+        // Lote 52: gdi32 is a real object / DC registry now (x64_shims_gdi32.cpp; TestGdiBitmapsAndDcs in test_x64_user32_windows):
+        // bitmaps, DIB sections (pixels in the guest heap, *ppvBits), memory DCs, SelectObject / GetObject / DeleteObject, GetDIBits,
+        // SetDIBits, BitBlt / StretchBlt / PatBlt with ROP3, GetDeviceCaps, text state and approximate font metrics. CreateDIBitmap
+        // (0x1425ee9c1) returns a bitmap; the main thread ReleaseDC's, InvalidateRect's and calls ShowWindow on its window
+        // (CreateWindowExW of "MythRetold", hwnd 0x30010, was reached) and the WndProc, inside that guest call, asks
+        // imm32.dll!ImmGetDefaultIMEWnd (called from 0x1401553d5, returns to 0x1401553db). New stop: UnsupportedImport
+        // imm32.dll!ImmGetDefaultIMEWnd after ~1,309.41M steps, 21 threads, 72,709 #UD, 556 NtCreateFile, 7112/7112 _initterm.
+        // Next: the imm32 family (ImmGetDefaultIMEWnd, ImmAssociateContext, ...) for the IME window of the top-level window.
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "gdi32.dll" && r.import_function == "CreateDIBitmap" &&
-                   r.import_caller_rip == 0x1425ee9c1ull && r.import_return_address == 0x1425ee9c7ull);
+            assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "imm32.dll" && r.import_function == "ImmGetDefaultIMEWnd" &&
+                   r.import_caller_rip == 0x1401553d5ull && r.import_return_address == 0x1401553dbull);
             assert(called("GetStockObject") && called("CreatePalette") && called("GetDC") && called("SelectPalette") && called("RealizePalette"));
+            assert(called("CreateDIBitmap") && called("ReleaseDC") && called("InvalidateRect") && called("CreateWindowExW") && called("ShowWindow"));
             assert(called("LoadIconW") && called("LoadCursorW") && called("RegisterClassExW") && called("GlobalReAlloc"));
             // Lote 49: the window scanner's EnumWindows -> callback path ran on thread 0x1028.
             assert(called("EnumWindows") && called("GetWindowTextW") && called("GetWindowRect") && called("GetWindowLongPtrA"));

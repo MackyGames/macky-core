@@ -12,6 +12,7 @@
 #include "macky/x64_recomp/x64_shims_steam_api.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
+#include "macky/x64_recomp/x64_shims_gdi32.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
 #include "macky/x64_recomp/x64_shims_com.hpp"
 #include "macky/x64_recomp/x64_shims_shell32.hpp"
@@ -6928,6 +6929,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
     RegisterX64User32AndRegistryShims(ex); // advapi32 registry + user32 window / DPI
     RegisterX64User32WindowShims(ex);      // user32 windows, messages, input, cursor, clipboard
+    RegisterX64Gdi32Shims(ex);             // gdi32 objects, DCs, bitmaps / DIBs, blits, text state
     RegisterX64SysinfoShims(ex);           // GetLogicalProcessorInformation[Ex], processor / NUMA counts
     {
         // api-ms-win-crt-filesystem: splitpath / makepath / fullpath, stat, access, mkdir, unlink, rename, chdir, getcwd.
