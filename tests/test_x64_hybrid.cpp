@@ -5241,9 +5241,16 @@ void TestAomRetoldPrologue() {
         // CreateSemaphoreW and __stdio_common_vsprintf. New stop: UnsupportedImport winmm.dll!timeBeginPeriod, called from
         // 0x14015811d (return 0x140158123), inside WinMain. 917,031,652 steps in all, 1,438 #UD (all NtContinue), 214,987 imports
         // dispatched, 21,741 heap blocks, 12 threads + main, _initterm 7112/7112.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "winmm.dll" &&
-               r.import_function == "timeBeginPeriod" &&
-               r.import_caller_rip == 0x14015811dull && r.import_return_address == 0x140158123ull);
+        // Lote 37: the winmm.dll timer family is implemented (x64_shims_winmm.cpp; test_x64_winmm): AoMRT_s.exe imports only
+        // timeBeginPeriod and timeEndPeriod; timeGetTime, timeGetDevCaps and timeGetSystemTime are registered with them (virtual
+        // clock). timeBeginPeriod returns from 0x14015811d, then WinMain goes on through WideCharToMultiByte, GetModuleHandleA,
+        // SetThreadDescription, GetCurrentThread and SetThreadPriority. New stop: UnsupportedImport oleaut32.dll!#8 (VariantInit,
+        // by ordinal), called from 0x14018962c (return 0x140189632), inside WinMain. 917,032,209 steps in all, 1,438 #UD (all
+        // NtContinue), 215,014 imports dispatched, 21,741 heap blocks, 12 threads + main, _initterm 7112/7112.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "oleaut32.dll" &&
+               r.import_function == "#8" &&
+               r.import_caller_rip == 0x14018962cull && r.import_return_address == 0x140189632ull);
+        assert(called("timeBeginPeriod") && called("SetThreadPriority") && called("SetThreadDescription"));
         assert(called("??0MiniDmpSender@@QEAA@PEB_W000K@Z") && called("?setFlags@MiniDmpSender@@QEAA_NK@Z") &&
                called("?setGuardByteBufferSize@MiniDmpSender@@QEAAHH@Z") && called("?setDefaultUserName@MiniDmpSender@@QEAAXPEB_W@Z") &&
                called("?setDefaultUserEmail@MiniDmpSender@@QEAAXPEB_W@Z") && called("?setDefaultUserDescription@MiniDmpSender@@QEAAXPEB_W@Z"));
