@@ -115,7 +115,11 @@ int main() {
                                        "GetForegroundWindow", "ShowWindow",
                                        // wrapper 0x1438c4058 resolves EnumDisplayDevicesW (FNV-1a 0x27ec59b77a77ed0a)
                                        "EnumDisplayDevicesA", "EnumDisplayDevicesW", "EnumDisplaySettingsA", "EnumDisplaySettingsW",
-                                       "EnumDisplaySettingsExA", "EnumDisplaySettingsExW"};
+                                       "EnumDisplaySettingsExA", "EnumDisplaySettingsExW",
+                                       // the EnumWindows callback (thread 0x1028, FNV-1a 0xd2be6263b1398dbd) and its siblings
+                                       "EnumWindows", "EnumChildWindows", "EnumThreadWindows", "GetClassNameA", "GetClassNameW",
+                                       "GetWindowLongA", "GetWindowLongW", "GetWindowLongPtrA", "GetWindowLongPtrW",
+                                       "GetLayeredWindowAttributes", "IsWindow", "IsChild", "GetWindowPlacement"};
     auto user32_has = [&](const char* fn) { return ex.LoaderModuleBase("user32.dll") != 0 && exports("user32.dll", fn); };
     for (const char* fn : kLazyUser32) assert(!user32_has(fn));
     // ntdll!LdrRegisterDllNotification / LdrUnregisterDllNotification: lazy too (Ldr*, so no effect on Nt*/Zw* numbering).

@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <string>
 #include <vector>
@@ -150,7 +151,8 @@ struct State {
     std::mutex mu;
     std::set<std::string> logged;
     std::map<uint32_t, uint64_t> clip_handles;   // GetClipboardData blocks the clipboard owns
-    std::map<uint64_t, std::pair<uint32_t, uint32_t>> layered; // SetLayeredWindowAttributes
+    struct LayeredAttrs { uint32_t key = 0, alpha = 0, flags = 0; };
+    std::map<uint64_t, LayeredAttrs> layered;      // SetLayeredWindowAttributes
     std::unique_ptr<PrimaryRect> primary;
 
     void LogOnce(const std::string& what) {
@@ -438,6 +440,60 @@ std::vector<uint8_t> UserSid() {
     return sid;
 }
 
+// The class name of a window of the model, or of the two fixed windows (desktop "#32769", shell "Progman").
+bool WindowClassName(Ctx& c, uint64_t hwnd, std::string* out) {
+    if (hwnd == X64Windowing::kDesktopHwnd) { *out = "#32769"; return true; }
+    if (hwnd == X64Windowing::kShellHwnd) { *out = "Progman"; return true; }
+    Window w;
+    if (!c.wm().Snapshot(hwnd, &w)) return false;
+    WndClass k;
+    *out = c.wm().FindClass(w.class_key, false, &k) && !k.name_utf8.empty() ? k.name_utf8 : w.class_key;
+    return true;
+}
+
+// Title of the two fixed windows: Progman is "Program Manager", the desktop has none.
+bool FixedWindowText(uint64_t hwnd, std::u16string* out) {
+    if (hwnd == X64Windowing::kShellHwnd) { *out = u"Program Manager"; return true; }
+    if (hwnd == X64Windowing::kDesktopHwnd) { out->clear(); return true; }
+    return false;
+}
+
+// Top-level windows, topmost first: the model keeps them bottom to top (BringToTop moves one last); Progman is below all.
+std::vector<uint64_t> TopLevelZOrder(Ctx& c) {
+    std::vector<uint64_t> v = c.wm().TopLevelWindows();
+    std::reverse(v.begin(), v.end());
+    v.push_back(X64Windowing::kShellHwnd);
+    return v;
+}
+
+// Children of `parent`, topmost first (a later sibling is above an earlier one); the shell window has none.
+std::vector<uint64_t> ChildrenZOrder(Ctx& c, uint64_t parent) {
+    std::vector<uint64_t> v;
+    if (parent != X64Windowing::kShellHwnd) v = c.wm().Children(parent);
+    std::reverse(v.begin(), v.end());
+    return v;
+}
+
+// Calls fn(hwnd, lparam) for each window of `list` (and with `descend` for each one's children, depth first) while it
+// returns nonzero; a window destroyed meanwhile is skipped. False when a callback returned FALSE, when the guest call failed
+// or when the list was empty; true only when at least one window was enumerated and all callbacks returned TRUE.
+bool EnumWindowList(Ctx& c, const std::vector<uint64_t>& list, uint64_t fn, uint64_t lparam, bool descend) {
+    bool any = false;
+    std::function<bool(const std::vector<uint64_t>&)> walk = [&](const std::vector<uint64_t>& v) {
+        for (uint64_t h : v) {
+            if (h != X64Windowing::kShellHwnd && !c.wm().Exists(h)) continue;
+            any = true;
+            const uint64_t r = c.e.CallGuest(fn, {h, lparam});
+            if (c.e.GuestCallFailed()) { c.failed = true; return false; }
+            if ((r & 0xFFFFFFFFull) == 0) return false;
+            if (descend && h != X64Windowing::kShellHwnd && !walk(ChildrenZOrder(c, h))) return false;
+        }
+        return true;
+    };
+    return walk(list) && any;
+}
+
+
 } // namespace
 
 std::shared_ptr<X64Windowing> X64WindowingOf(const X64HybridExecutor& ex) {
@@ -711,6 +767,21 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
             {
                 std::lock_guard<std::mutex> lock(c.wm().Mutex());
                 Window* w = c.wm().FindLocked(h);
+                if (!w && (h == X64Windowing::kShellHwnd || h == X64Windowing::kDesktopHwnd)) {
+                    // A window of the shell process: its style is readable, the rest is not (another process) and nothing
+                    // can be changed (ERROR_ACCESS_DENIED). Progman and the desktop are WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS |
+                    // WS_CLIPCHILDREN with no extended style, id, user data or owner.
+                    if (set || idx == GWLP_WNDPROC) { SetLastError(c.cpu, c.e, kErrorAccessDenied); Ret(c.cpu, 0); return true; }
+                    if (idx != GWL_STYLE && idx != GWL_EXSTYLE && idx != GWLP_ID && idx != GWLP_USERDATA && idx != GWLP_HINSTANCE &&
+                        idx != GWLP_HWNDPARENT) {
+                        SetLastError(c.cpu, c.e, kErrorInvalidIndex);
+                        Ret(c.cpu, 0);
+                        return true;
+                    }
+                    SetLastError(c.cpu, c.e, 0);
+                    Ret(c.cpu, idx == GWL_STYLE ? 0x96000000ull : 0);
+                    return true;
+                }
                 if (!w) {
                     SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
                     Ret(c.cpu, 0);
@@ -754,6 +825,11 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     reg("SetWindowLongPtrW", window_long(true, true));
     reg("GetWindowLongW", window_long(false, false));
     reg("SetWindowLongW", window_long(true, false));
+    // The ANSI entries differ only in how messages are translated for the window procedure; the stored values are the same.
+    reg("GetWindowLongPtrA", window_long(false, true));
+    reg("SetWindowLongPtrA", window_long(true, true));
+    reg("GetWindowLongA", window_long(false, false));
+    reg("SetWindowLongA", window_long(true, false));
 
     // BOOL GetWindowPlacement(HWND, WINDOWPLACEMENT*): length, flags, showCmd, ptMinPosition,
     // ptMaxPosition, rcNormalPosition (screen = workspace here: no taskbar).
@@ -782,6 +858,12 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     // int GetWindowTextW(hWnd, lpString, nMaxCount) / BOOL SetWindowTextW(hWnd, lpString): through
     // WM_GETTEXT / WM_SETTEXT, as for a window of this process.
     reg("GetWindowTextW", [A](Ctx& c) {
+        std::u16string fixed;
+        if (FixedWindowText(A(c, 0), &fixed)) { // a window of the shell process: its title is read directly
+            const auto max = static_cast<int32_t>(A(c, 2));
+            Ret(c.cpu, max > 0 ? WriteW(c.e, A(c, 1), fixed, static_cast<uint64_t>(max)) : 0);
+            return true;
+        }
         if (!c.wm().Exists(A(c, 0))) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
         const auto max = static_cast<int32_t>(A(c, 2));
         Ret(c.cpu, max > 0 ? Send(c, A(c, 0), WM_GETTEXT, static_cast<uint64_t>(max), A(c, 1)) : 0);
@@ -911,15 +993,88 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, r);
         return true;
     });
+    // ---- window enumeration and class names (AoMRT_s.exe's anti-tamper thread 0x1028 resolves EnumWindows by the FNV-1a hash
+    // 0xd2be6263b1398dbd from the user32 export table and tail-jumps to it: a miss is rip 0) ----
+    // int GetClassNameW/A(HWND, LPWSTR/LPSTR, int nMaxCount): the registered class name (the desktop is "#32769", the
+    // shell window "Progman"), truncated to nMaxCount - 1 characters plus NUL; returns the characters copied. An invalid
+    // handle leaves ERROR_INVALID_WINDOW_HANDLE and returns 0.
+    auto class_name = [A](bool wide) {
+        return [A, wide](Ctx& c) {
+            std::string name;
+            if (!WindowClassName(c, A(c, 0), &name)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+            const auto max = static_cast<int32_t>(A(c, 2));
+            if (max <= 0 || !A(c, 1)) { Ret(c.cpu, 0); return true; }
+            if (wide) {
+                Ret(c.cpu, WriteW(c.e, A(c, 1), Utf8ToUtf16(name), static_cast<uint64_t>(max)));
+            } else {
+                if (name.size() > static_cast<size_t>(max - 1)) name.resize(static_cast<size_t>(max - 1));
+                c.e.WriteMem(A(c, 1), name.c_str(), name.size() + 1);
+                Ret(c.cpu, name.size());
+            }
+            return true;
+        };
+    };
+    reg("GetClassNameW", class_name(true));
+    reg("GetClassNameA", class_name(false));
+    // BOOL EnumWindows(WNDENUMPROC, LPARAM): every top-level window, topmost first (the guest's windows, then the shell's
+    // Progman at the bottom), as BOOL CALLBACK(HWND, LPARAM) until one returns FALSE (the result is then FALSE too). The
+    // list is a snapshot; a window destroyed by an earlier callback is skipped. NULL callback: ERROR_INVALID_PARAMETER.
+    reg("EnumWindows", [A](Ctx& c) {
+        if (!A(c, 0)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, EnumWindowList(c, TopLevelZOrder(c), A(c, 0), A(c, 1), false) ? 1 : 0);
+        return true;
+    });
+    // BOOL EnumChildWindows(HWND parent, WNDENUMPROC, LPARAM): the children of `parent` and, depth first, their own
+    // children (topmost sibling first). A NULL or desktop parent is EnumWindows. The result is FALSE when a callback
+    // stopped it and also when there was nothing to enumerate (ERROR_SUCCESS then).
+    reg("EnumChildWindows", [A](Ctx& c) {
+        const uint64_t parent = A(c, 0);
+        if (!A(c, 1)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        if (!parent || parent == X64Windowing::kDesktopHwnd) {
+            Ret(c.cpu, EnumWindowList(c, TopLevelZOrder(c), A(c, 1), A(c, 2), false) ? 1 : 0);
+            return true;
+        }
+        if (parent != X64Windowing::kShellHwnd && !c.wm().Exists(parent)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        Ret(c.cpu, EnumWindowList(c, ChildrenZOrder(c, parent), A(c, 1), A(c, 2), true) ? 1 : 0);
+        return true;
+    });
+    // BOOL EnumThreadWindows(DWORD tid, WNDENUMPROC, LPARAM): the non-child windows created by that thread (the shell's
+    // thread owns Progman). FALSE when a callback stopped it and when the thread owns none; tid 0 is
+    // ERROR_INVALID_THREAD_ID.
+    reg("EnumThreadWindows", [A](Ctx& c) {
+        const auto tid = static_cast<uint32_t>(A(c, 0));
+        if (!A(c, 1)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        if (tid == 0) { SetLastError(c.cpu, c.e, kErrorInvalidThreadId); Ret(c.cpu, 0); return true; }
+        std::vector<uint64_t> mine;
+        for (uint64_t h : TopLevelZOrder(c)) {
+            uint32_t owner = X64Windowing::kShellThreadId;
+            if (h != X64Windowing::kShellHwnd) {
+                Window w;
+                if (!c.wm().Snapshot(h, &w)) continue;
+                owner = w.owner_tid ? w.owner_tid : X64HybridExecutor::kGuestThreadId;
+            }
+            if (owner == tid) mine.push_back(h);
+        }
+        Ret(c.cpu, EnumWindowList(c, mine, A(c, 1), A(c, 2), false) ? 1 : 0);
+        return true;
+    });
     // int GetWindowTextLengthW/A(HWND) and int GetWindowTextA(HWND, LPSTR, int): through the title of the window model
     // (A: the title as UTF-8 bytes, always NUL-terminated within nMaxCount).
     reg("GetWindowTextLengthW", [A](Ctx& c) {
+        std::u16string fixed;
+        if (FixedWindowText(A(c, 0), &fixed)) { Ret(c.cpu, fixed.size()); return true; }
         Window w;
         if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
         Ret(c.cpu, w.title.size());
         return true;
     });
     reg("GetWindowTextLengthA", [A](Ctx& c) {
+        std::u16string fixed;
+        if (FixedWindowText(A(c, 0), &fixed)) { Ret(c.cpu, Utf16ToUtf8(fixed).size()); return true; }
         Window w;
         if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
         Ret(c.cpu, Utf16ToUtf8(w.title).size());
@@ -928,7 +1083,8 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
     reg("GetWindowTextA", [A](Ctx& c) {
         Window w;
         const auto max = static_cast<int32_t>(A(c, 2));
-        if (!c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        const bool fixed = FixedWindowText(A(c, 0), &w.title);
+        if (!fixed && !c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
         if (max <= 0 || !A(c, 1)) { Ret(c.cpu, 0); return true; }
         std::string t = Utf16ToUtf8(w.title);
         if (t.size() > static_cast<size_t>(max - 1)) t.resize(static_cast<size_t>(max - 1));
@@ -1008,8 +1164,28 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         }
         {
             std::lock_guard<std::mutex> lock(c.s.mu);
-            c.s.layered[w.hwnd] = {static_cast<uint32_t>(A(c, 1)), static_cast<uint32_t>(A(c, 2) & 0xFF)};
+            c.s.layered[w.hwnd] = {static_cast<uint32_t>(A(c, 1)), static_cast<uint32_t>(A(c, 2) & 0xFF), static_cast<uint32_t>(A(c, 3))};
         }
+        Ret(c.cpu, 1);
+        return true;
+    });
+    // BOOL GetLayeredWindowAttributes(HWND, COLORREF* crKey, BYTE* bAlpha, DWORD* dwFlags): what SetLayeredWindowAttributes
+    // stored. FALSE with ERROR_INVALID_PARAMETER when the window is not layered or nothing was set (also the shell's windows).
+    reg("GetLayeredWindowAttributes", [A](Ctx& c) {
+        Window w;
+        const bool fixed = A(c, 0) == X64Windowing::kShellHwnd || A(c, 0) == X64Windowing::kDesktopHwnd;
+        if (!fixed && !c.wm().Snapshot(A(c, 0), &w)) { SetLastError(c.cpu, c.e, kErrorInvalidWindowHandle); Ret(c.cpu, 0); return true; }
+        State::LayeredAttrs a;
+        bool have = false;
+        if (!fixed && (w.ex_style & WS_EX_LAYERED)) {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            const auto it = c.s.layered.find(w.hwnd);
+            if (it != c.s.layered.end()) { a = it->second; have = true; }
+        }
+        if (!have) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        if (A(c, 1)) c.e.WriteU32(A(c, 1), a.key);
+        if (A(c, 2)) c.e.WriteMem(A(c, 2), &a.alpha, 1);
+        if (A(c, 3)) c.e.WriteU32(A(c, 3), a.flags);
         Ret(c.cpu, 1);
         return true;
     });

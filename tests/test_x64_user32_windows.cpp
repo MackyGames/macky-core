@@ -614,6 +614,163 @@ void TestWindowQueries() {
     std::puts("[test_x64_user32_windows] GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, GetParent, GetAncestor, GetWindow, CallWindowProc OK");
 }
 
+// ---- window enumeration, class names and the shell's fixed windows ------------------------------------
+// The family AoMRT_s.exe's anti-tamper thread 0x1028 reaches by name hash: EnumWindows (FNV-1a 0xd2be6263b1398dbd, the NULL
+// call that stopped it), then from inside its callback GetClassNameW, GetWindowTextW, GetWindowRect, GetWindowThreadProcessId,
+// IsWindowVisible and GetWindowLongPtrA(Progman, GWL_STYLE) (0x40d99f84f85ef56c) / GetLayeredWindowAttributes (0x066adc4512ee3090).
+
+// BOOL CALLBACK(HWND rcx, LPARAM rdx): log[0] = count, log[1 + n] = hwnd, then return `ret` (rdx points at the log).
+void EmitEnumCallback(Guest& g, uint64_t at, uint32_t ret) {
+    const uint8_t code[] = {0x48, 0x8B, 0x02,                   // mov rax, [rdx]
+                            0x48, 0x89, 0x4C, 0xC2, 0x08,       // mov [rdx + rax*8 + 8], rcx
+                            0x48, 0xFF, 0xC0,                   // inc rax
+                            0x48, 0x89, 0x02,                   // mov [rdx], rax
+                            0xB8, uint8_t(ret), 0, 0, 0,        // mov eax, ret
+                            0xC3};
+    assert(g.ex.WriteMem(at, code, sizeof(code)));
+}
+
+std::vector<uint64_t> Logged(Guest& g, uint64_t log) {
+    std::vector<uint64_t> v;
+    for (uint64_t i = 0, n = g.R64(log); i < n; ++i) v.push_back(g.R64(log + 8 + 8 * i));
+    return v;
+}
+
+void TestWindowEnumeration() {
+    Guest g;
+    g.RegisterClass(u"EnumCls");
+    g.AsThread(kTidA);
+    constexpr uint64_t kAll = kCode + 0x400, kStop = kCode + 0x500;
+    EmitEnumCallback(g, kAll, 1);
+    EmitEnumCallback(g, kStop, 0);
+    const uint64_t log = g.Alloc(256);
+    const uint64_t shell = macky::X64Windowing::kShellHwnd, desktop = macky::X64Windowing::kDesktopHwnd;
+    auto child = [&](uint32_t style, uint64_t parent) {
+        return g.U("CreateWindowExW", {0, g.W(u"EnumCls"), g.W(u"kid"), style, 0, 0, 10, 10, parent, 1, 0, 0});
+    };
+
+    // Only the shell's window exists: it is enumerated (and is the one window of its thread).
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumWindows", {kAll, log}) == 1 && Logged(g, log) == std::vector<uint64_t>{shell});
+
+    const uint64_t a = g.Create(u"EnumCls", u"first", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200);
+    const uint64_t b = g.Create(u"EnumCls", u"second", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200); // hidden: still enumerated
+    assert(a && b);
+    const uint64_t popup = g.U("CreateWindowExW", {0, g.W(u"EnumCls"), g.W(u"pop"), WS_POPUP, 0, 0, 50, 50, a, 0, 0, 0});
+    const uint64_t k1 = child(w32::WS_CHILD | WS_VISIBLE, a), k2 = child(w32::WS_CHILD | WS_VISIBLE, a);
+    const uint64_t grand = child(w32::WS_CHILD | WS_VISIBLE, k2);
+    assert(popup && k1 && k2 && grand);
+
+    // EnumWindows: top-level windows only (no children), topmost first, Progman last; lParam reaches the callback.
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumWindows", {kAll, log}) == 1);
+    assert((Logged(g, log) == std::vector<uint64_t>{popup, b, a, shell}));
+    // Raising a window puts it first.
+    g.U("BringWindowToTop", {a});
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumWindows", {kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{a, popup, b, shell}));
+    // A callback returning FALSE stops it and the result is FALSE.
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumWindows", {kStop, log}) == 0 && (Logged(g, log) == std::vector<uint64_t>{a}));
+    // NULL callback.
+    assert(g.U("EnumWindows", {0, log}) == 0 && g.LastError() == 87);
+
+    // EnumChildWindows: children and, depth first, their children; topmost sibling first.
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumChildWindows", {a, kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{k2, grand, k1}));
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumChildWindows", {a, kStop, log}) == 0 && (Logged(g, log) == std::vector<uint64_t>{k2}));
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumChildWindows", {k2, kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{grand}));
+    // Nothing to enumerate: FALSE with no callback and no error. The shell has no children either.
+    g.ex.WriteU64(log, 0);
+    g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0);
+    assert(g.U("EnumChildWindows", {grand, kAll, log}) == 0 && g.R64(log) == 0 && g.LastError() == 0);
+    assert(g.U("EnumChildWindows", {shell, kAll, log}) == 0 && g.R64(log) == 0);
+    // NULL and the desktop are EnumWindows.
+    for (uint64_t top : {uint64_t(0), desktop}) {
+        g.ex.WriteU64(log, 0);
+        assert(g.U("EnumChildWindows", {top, kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{a, popup, b, shell}));
+    }
+    assert(g.U("EnumChildWindows", {0x99990, kAll, log}) == 0 && g.LastError() == 1400);
+    assert(g.U("EnumChildWindows", {a, 0, log}) == 0 && g.LastError() == 87);
+
+    // EnumThreadWindows: the non-child windows the thread created; the shell's thread owns Progman.
+    g.AsThread(kTidB);
+    const uint64_t other = g.Create(u"EnumCls", u"other thread", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100);
+    assert(other);
+    g.AsThread(kTidA);
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumThreadWindows", {kTidB, kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{other}));
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumThreadWindows", {kTidA, kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{a, popup, b}));
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumThreadWindows", {macky::X64Windowing::kShellThreadId, kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{shell}));
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumThreadWindows", {kTidA, kStop, log}) == 0 && (Logged(g, log) == std::vector<uint64_t>{a}));
+    g.ex.WriteU64(log, 0);
+    g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0);
+    assert(g.U("EnumThreadWindows", {0x7777, kAll, log}) == 0 && g.R64(log) == 0 && g.LastError() == 0); // a thread with no windows
+    assert(g.U("EnumThreadWindows", {0, kAll, log}) == 0 && g.LastError() == 1444);
+    assert(g.U("EnumThreadWindows", {kTidA, 0, log}) == 0 && g.LastError() == 87);
+
+    // A window destroyed before the walk reaches it is skipped (a snapshot is taken first, as Windows does).
+    assert(g.U("DestroyWindow", {b}) == 1);
+    g.ex.WriteU64(log, 0);
+    assert(g.U("EnumWindows", {kAll, log}) == 1 && (Logged(g, log) == std::vector<uint64_t>{other, a, popup, shell}));
+
+    // GetClassNameW / GetClassNameA: the registered name; truncated to nMaxCount - 1 plus NUL; the shell's fixed windows.
+    const uint64_t buf = g.Alloc(64);
+    assert(g.U("GetClassNameW", {a, buf, 32}) == 7 && g.RW(buf) == u"EnumCls");
+    assert(g.U("GetClassNameW", {a, buf, 4}) == 3 && g.RW(buf) == u"Enu");
+    assert(g.U("GetClassNameW", {a, buf, 0}) == 0);
+    assert(g.U("GetClassNameA", {k1, buf, 32}) == 7);
+    char text[32] = {};
+    g.ex.ReadMem(buf, text, 8);
+    assert(std::string(text) == "EnumCls");
+    assert(g.U("GetClassNameA", {k1, buf, 5}) == 4);
+    g.ex.ReadMem(buf, text, 5);
+    assert(std::string(text) == "Enum");
+    assert(g.U("GetClassNameW", {shell, buf, 32}) == 7 && g.RW(buf) == u"Progman");
+    assert(g.U("GetClassNameW", {desktop, buf, 32}) == 6 && g.RW(buf) == u"#32769");
+    assert(g.U("GetClassNameW", {0x99990, buf, 32}) == 0 && g.LastError() == 1400);
+    // Progman's title and size, as the callback reads them.
+    assert(g.U("GetWindowTextW", {shell, buf, 32}) == 15 && g.RW(buf) == u"Program Manager");
+    assert(g.U("GetWindowTextLengthW", {shell}) == 15 && g.U("GetWindowTextLengthA", {shell}) == 15);
+    assert(g.U("GetWindowTextA", {shell, buf, 8}) == 7);
+    g.ex.ReadMem(buf, text, 8);
+    assert(std::string(text) == "Program");
+    assert(g.U("GetWindowTextW", {desktop, buf, 32}) == 0 && g.RW(buf).empty());
+    assert(g.U("GetWindowRect", {shell, buf}) == 1 && g.I32(buf + 8) > g.I32(buf));
+
+    // GetWindowLong(Ptr)A/W: the same values as the W entries; Progman and the desktop are readable (style) but not writable.
+    constexpr uint64_t GWL_STYLE = 0xFFFFFFF0ull, GWLP_WNDPROC = 0xFFFFFFFCull;
+    assert(g.U("GetWindowLongPtrA", {shell, GWL_STYLE}) == 0x96000000ull && g.U("GetWindowLongPtrW", {shell, GWL_STYLE}) == 0x96000000ull);
+    assert(g.U("GetWindowLongA", {desktop, GWL_STYLE}) == 0x96000000ull && g.U("GetWindowLongW", {shell, 0xFFFFFFECull}) == 0); // GWL_EXSTYLE
+    assert(g.U("GetWindowLongPtrA", {shell, GWLP_WNDPROC}) == 0 && g.LastError() == 5);
+    assert(g.U("GetWindowLongPtrA", {shell, 0x1234}) == 0 && g.LastError() == 1413);
+    assert(g.U("SetWindowLongPtrA", {shell, GWL_STYLE, 0}) == 0 && g.LastError() == 5);
+    assert(g.U("GetWindowLongPtrA", {0x99990, GWL_STYLE}) == 0 && g.LastError() == 1400);
+    assert(g.U("GetWindowLongPtrA", {a, GWL_STYLE}) == g.U("GetWindowLongPtrW", {a, GWL_STYLE}));
+    const uint32_t style = static_cast<uint32_t>(g.U("GetWindowLongA", {a, GWL_STYLE}));
+    assert(g.U("SetWindowLongA", {a, GWL_STYLE, style | 0x08000000u}) == style); // returns the previous value
+    assert(g.U("GetWindowLongPtrA", {a, GWL_STYLE}) == (style | 0x08000000u));
+
+    // GetLayeredWindowAttributes: what SetLayeredWindowAttributes stored (key, alpha, flags); not layered / never set -> ERROR_INVALID_PARAMETER.
+    const uint64_t key = g.Alloc(8), alpha = g.Alloc(8), flags = g.Alloc(8);
+    assert(g.U("GetLayeredWindowAttributes", {a, key, alpha, flags}) == 0 && g.LastError() == 87);
+    assert(g.U("GetLayeredWindowAttributes", {shell, key, alpha, flags}) == 0 && g.LastError() == 87);
+    assert(g.U("GetLayeredWindowAttributes", {0x99990, key, alpha, flags}) == 0 && g.LastError() == 1400);
+    const uint64_t lay = g.U("CreateWindowExW", {0x00080000 /* WS_EX_LAYERED */, g.W(u"EnumCls"), g.W(u"lay"), WS_POPUP, 0, 0, 10, 10, 0, 0, 0, 0});
+    assert(lay);
+    assert(g.U("GetLayeredWindowAttributes", {lay, key, alpha, flags}) == 0 && g.LastError() == 87); // layered, nothing set yet
+    assert(g.U("SetLayeredWindowAttributes", {lay, 0x00FF00FFu, 200, 3}) == 1); // LWA_COLORKEY | LWA_ALPHA
+    assert(g.U("GetLayeredWindowAttributes", {lay, key, alpha, flags}) == 1);
+    assert(g.R32(key) == 0x00FF00FFu && (g.R32(alpha) & 0xFF) == 200 && g.R32(flags) == 3);
+    assert(g.U("GetLayeredWindowAttributes", {lay, 0, 0, 0}) == 1); // every output pointer is optional
+    std::puts("[test_x64_user32_windows] EnumWindows, EnumChildWindows, EnumThreadWindows, GetClassName, GetWindowLong*A, GetLayeredWindowAttributes OK");
+}
+
 } // namespace
 
 int main() {
@@ -625,6 +782,7 @@ int main() {
     TestClipboardViewerChain();
     TestMessageBoxAndSecurity();
     TestWindowQueries();
+    TestWindowEnumeration();
     std::puts("[test_x64_user32_windows] OK");
     return 0;
 }

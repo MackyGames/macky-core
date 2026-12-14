@@ -5120,7 +5120,8 @@ void TestAomRetoldPrologue() {
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
     // Steam reachable: the main thread gets past GlobalMemoryStatusEx and the anti-tamper scanner (0x1028) faults (Lote 46).
     const bool steam_up = r.reason == X64StopReason::UnsupportedImport || r.reason == X64StopReason::UnhandledException ||
-                          (r.reason == X64StopReason::Syscall && r.error.find("NtGetContextThread") != std::string::npos);
+                          (r.reason == X64StopReason::Syscall && (r.error.find("NtGetContextThread") != std::string::npos ||
+                                                                  r.error.find("NtQuerySystemInformation") != std::string::npos));
     if (stats.initterm_done == 7112) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
@@ -5137,7 +5138,7 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = steam_up ? 15560 : 1438; // Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560 in all)
+        const uint64_t ud_total = steam_up ? 15615 : 1438; // Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
         assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
@@ -5527,12 +5528,26 @@ void TestAomRetoldPrologue() {
         // ContextFlags 0x100010 = CONTEXT_DEBUG_REGISTERS) once, gets Dr0-Dr3/Dr6/Dr7 = 0, and calls NtSetContextThread(-2, same
         // flags) once. It then runs ~31M steps and calls a NULL pointer (call 0, [rsp] = 0x14384adc0, rcx = 0x143843300): the new
         // stop is UnhandledException 0xC0000005 at rip 0 on thread 0x1028, ~995.9M steps, 22 threads + main, 15,560 #UD (the
-        // scanner decrypts far more functions), 396 NtCreateFile. Next: who loads that function pointer (0x14384adc0 is the caller).
+        // scanner decrypts far more functions), 396 NtCreateFile. Lote 49: that NULL was user32!EnumWindows: the wrapper at 0x1438c439c
+        // (called from 0x14384adbb with the callback 0x143843300 and a context on the stack) walks PEB.Ldr InLoadOrder and every
+        // export directory for the FNV-1a hash (64-bit arithmetic, basis 0x811c9dc5, prime 0x1000193, lower-cased name)
+        // 0xd2be6263b1398dbd = "enumwindows", caches the result and tail-jumps to it. The image holds ~80 such wrappers, one per API
+        // (alphabetical, 0x1438c33a8..0x1438caa63). user32 now exports EnumWindows / EnumChildWindows / EnumThreadWindows and
+        // GetClassNameA/W, published lazily at the first EnumDisplayMonitors with the rest of the window family, and implements them
+        // (x64_shims_user32_windows.cpp; test TestWindowEnumeration). The callback walks Progman (GetWindowThreadProcessId,
+        // IsWindowVisible, GetWindowRect, GetWindowTextW, NtOpenProcess, GetFileVersionInfoSizeW) and then reads GetWindowLongPtrA(0x10020,
+        // GWL_STYLE) (hash 0x40d99f84f85ef56c, also published, together with GetLayeredWindowAttributes 0x066adc4512ee3090). The new
+        // stop is a Syscall stop on thread 0x1028: NtQuerySystemInformation class 16 (SystemHandleInformation) is not modelled, at
+        // ~1,008.19M steps, 20 threads, 15,615 #UD, 396 NtCreateFile. Next: the handle table the scanner walks (it reads it to look for
+        // handles to this process).
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::UnhandledException && r.thread_id == 0x1028 && r.exception_code == 0xC0000005u &&
-                   r.exception_address == 0 && r.rip == 0);
+            assert(r.reason == X64StopReason::Syscall && r.thread_id == 0x1028 &&
+                   r.error.find("NtQuerySystemInformation") != std::string::npos &&
+                   r.error.find("SystemInformationClass 16 not modelled") != std::string::npos);
+            // Lote 49: the window scanner's EnumWindows -> callback path ran on thread 0x1028.
+            assert(called("EnumWindows") && called("GetWindowTextW") && called("GetWindowRect") && called("GetWindowLongPtrA"));
             assert(called("GlobalMemoryStatusEx") && called("OutputDebugStringA") && called("SetFilePointer") && called("_localtime64") && called("asctime"));
             assert(called("GetFileAttributesExW") && called("CreateDirectoryW") && called("CreateFileW"));
             {   // the profile was built under the scratch folder; the install folder got nothing
@@ -5584,7 +5599,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 1010000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps < 1020000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5610,7 +5625,7 @@ void TestAomRetoldPrologue() {
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
-        assert(threads[3]->wait_what.find("0x124") != std::string::npos && /* Lote 34: 0x1010 waits on its own event 0x124 again (it shared 0x138 with the window scanner in Lote 30) */ threads[4]->wait_what.find("0x120") != std::string::npos &&
+        assert(threads[3]->wait_what.find(steam_connected ? "0x138" : "0x124") != std::string::npos && /* Lote 34: 0x1010 waits on its own event 0x124 again (it shared 0x138 with the window scanner in Lote 30); Lote 49: with Steam reachable the scanner's EnumWindows pass runs on and 0x1010 is back on 0x138 */ threads[4]->wait_what.find("0x120") != std::string::npos &&
                threads[5]->wait_what.find("NtWaitForMultipleObjects") != std::string::npos);
     }
 }

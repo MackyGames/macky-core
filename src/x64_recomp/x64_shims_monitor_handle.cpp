@@ -433,6 +433,13 @@ void RegisterMonitors(X64HybridExecutor& ex, X64WindowRectFn window_rect) {
                                    "GetDesktopWindow", "GetWindowRect", "GetClientRect", "ClientToScreen", "ScreenToClient",
                                    "GetCursorPos", "SetCursorPos", "SetCapture", "GetForegroundWindow", "GetKeyState",
                                    "GetAsyncKeyState", "ShowWindow",
+                                   // window enumeration: wrapper 0x1438c43a0 resolves EnumWindows (hash 0xd2be6263b1398dbd) from the
+                                   // callback thread 0x1028; GetClassNameW (0x51321b68af96ef7f) is its sibling
+                                   "EnumWindows", "EnumChildWindows", "EnumThreadWindows", "GetClassNameA", "GetClassNameW",
+                                   // the EnumWindows callback reads each window's style (GetWindowLongPtrA, hash 0x40d99f84f85ef56c, with
+                                   // GWL_STYLE on Progman) and layered state (GetLayeredWindowAttributes, 0x066adc4512ee3090)
+                                   "GetWindowLongA", "GetWindowLongW", "GetWindowLongPtrA", "GetWindowLongPtrW",
+                                   "GetLayeredWindowAttributes", "IsWindow", "IsChild", "GetWindowPlacement",
                                    // display enumeration: wrapper 0x1438c4058 resolves EnumDisplayDevicesW (hash 0x27ec59b77a77ed0a)
                                    "EnumDisplayDevicesA", "EnumDisplayDevicesW", "EnumDisplaySettingsA", "EnumDisplaySettingsW",
                                    "EnumDisplaySettingsExA", "EnumDisplaySettingsExW"}) {
