@@ -1018,6 +1018,16 @@ bool RegIsKeyHandle(HKEY hKey) {
     return store.open_handles.count(hKey) != 0;
 }
 
+std::vector<uint64_t> RegListOpenKeyHandles() {
+    RegistryStore& store = GetStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    std::vector<uint64_t> out;
+    out.reserve(store.open_handles.size());
+    for (const auto& kv : store.open_handles) out.push_back(reinterpret_cast<uint64_t>(kv.first));
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 LSTATUS RegGetKeyPath(HKEY hKey, std::string* path) {
     if (path == nullptr) return static_cast<LSTATUS>(ERROR_INVALID_PARAMETER);
     RegistryStore& s = GetStore();

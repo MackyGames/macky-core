@@ -309,6 +309,8 @@ LSTATUS RegQueryInfoKey(HKEY hKey, bool wide, RegKeyInfo* out);
 // True for a handle that RegOpenKeyEx / RegCreateKeyEx returned and RegCloseKey has not closed
 // (not for the predefined roots). Handle values are 2 mod 4.
 bool RegIsKeyHandle(HKEY hKey);
+// Every key handle RegOpenKeyEx / RegCreateKeyEx / NtOpenKey returned and not yet closed, ascending (predefined roots excluded).
+std::vector<uint64_t> RegListOpenKeyHandles();
 // The key's path as created, root first ("HKLM\SOFTWARE\Foo"); ERROR_INVALID_HANDLE if hKey is
 // neither an open key nor a predefined root.
 LSTATUS RegGetKeyPath(HKEY hKey, std::string* path);

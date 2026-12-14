@@ -5126,7 +5126,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == (steam_up ? 396 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == (steam_up ? 556 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -5138,7 +5138,7 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = steam_up ? 15615 : 1438; // Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
+        const uint64_t ud_total = steam_up ? 53676 : 1438; // Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
         assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
@@ -5164,7 +5164,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == (steam_up ? 20u : 19u) /* Lote 42: Steam reachable, one more worker */ && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == (steam_up ? 21u : 19u) /* Lote 42: Steam reachable, one more worker */ && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5540,12 +5540,17 @@ void TestAomRetoldPrologue() {
         // stop is a Syscall stop on thread 0x1028: NtQuerySystemInformation class 16 (SystemHandleInformation) is not modelled, at
         // ~1,008.19M steps, 20 threads, 15,615 #UD, 396 NtCreateFile. Next: the handle table the scanner walks (it reads it to look for
         // handles to this process).
+        // Lote 50: NtQuerySystemInformation class 16 (SystemHandleInformation, 24-byte entries) and 64 (SystemExtendedHandleInformation,
+        // 40-byte entries) list the guest's own kernel objects (events, mutants, semaphores, threads, sections, files, tokens, process,
+        // directories, power requests) and open registry keys with PID, handle value, NT type index and HANDLE_FLAG_* as OBJ_* attributes
+        // (TestSystemHandleInformation). Thread 0x1028 walks the table and goes on (blocked on event 0x170 after ~93M steps); the new
+        // stop is the MAIN thread: UnhandledException 0xC0000005 at rip 0x1425b3dc7 (image) after ~1,201.85M steps, 21 threads,
+        // 53,676 #UD (0xC000001D) delivered, 556 NtCreateFile, 7112/7112 _initterm. Next: what 0x1425b3dc7 dereferences.
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::Syscall && r.thread_id == 0x1028 &&
-                   r.error.find("NtQuerySystemInformation") != std::string::npos &&
-                   r.error.find("SystemInformationClass 16 not modelled") != std::string::npos);
+            assert(r.reason == X64StopReason::UnhandledException && r.thread_id == 0x1004 && r.rip == 0x1425b3dc7ull &&
+                   r.error.find("unhandled exception 0xc0000005 at 0x1425b3dc7") != std::string::npos);
             // Lote 49: the window scanner's EnumWindows -> callback path ran on thread 0x1028.
             assert(called("EnumWindows") && called("GetWindowTextW") && called("GetWindowRect") && called("GetWindowLongPtrA"));
             assert(called("GlobalMemoryStatusEx") && called("OutputDebugStringA") && called("SetFilePointer") && called("_localtime64") && called("asctime"));
@@ -5562,7 +5567,7 @@ void TestAomRetoldPrologue() {
             assert(called("SetCurrentDirectoryW") && called("GetModuleFileNameW"));
             assert(called("SteamInternal_ContextInit") && called("SteamInternal_FindOrCreateUserInterface") && called("SteamInternal_CreateInterface"));
             assert(called("macky_steam_proxy_slot_009") && called("macky_steam_proxy_slot_022") && called("macky_steam_proxy_slot_002"));
-            assert(!called("__C_specific_handler") && !called("_seh_filter_exe")); // no more 0xC0000005 after GetSteamID
+            assert(called("__C_specific_handler") && called("_seh_filter_exe")); // the 0xC0000005 at 0x1425b3dc7 walks the frame handlers
             assert(called("_Thrd_detach"));
         } else {
             assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xFFFFFFFFull && r.rip == 0x140123aebull); // quick_exit(-1): Steam is not running
@@ -5583,7 +5588,7 @@ void TestAomRetoldPrologue() {
         assert(called("PowerCreateRequest") && called("PowerSetRequest") && !called("PowerClearRequest") && !called("SetThreadExecutionState"));
         assert(called("DeleteFileW")); // implemented (x64_files.cpp): the anti-tamper only probes it with empty names (ERROR_PATH_NOT_FOUND)
         assert(called("EnumDisplayDevicesW"));
-        assert(!called("ReadProcessMemory") && !called("_seh_filter_exe")); // only its first 16 bytes are read, never called
+        assert(!called("ReadProcessMemory")); // only its first 16 bytes are read, never called
         assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
         assert(called("MultiByteToWideChar"));
         assert(called("NtQuerySystemInformation"));
@@ -5599,7 +5604,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 1020000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps < 1300000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5613,7 +5618,7 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == (steam_connected ? 22u : 21u)); // Lote 41: a seventh worker (0x1054) after _Thrd_detach. Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == (steam_connected ? 23u : 21u)); /* Lote 50: 0x105c (start 0x14388fc74) */ // Lote 41: a seventh worker (0x1054) after _Thrd_detach. Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
         if (!steam_connected) for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == ((i == 10 || (i >= 14 && i <= 18)) ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull);
@@ -5625,7 +5630,7 @@ void TestAomRetoldPrologue() {
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
-        assert(threads[3]->wait_what.find(steam_connected ? "0x138" : "0x124") != std::string::npos && /* Lote 34: 0x1010 waits on its own event 0x124 again (it shared 0x138 with the window scanner in Lote 30); Lote 49: with Steam reachable the scanner's EnumWindows pass runs on and 0x1010 is back on 0x138 */ threads[4]->wait_what.find("0x120") != std::string::npos &&
+        assert(threads[3]->wait_what.find("0x124") != std::string::npos && /* Lote 34: 0x1010 waits on its own event 0x124 again (it shared 0x138 with the window scanner in Lote 30); Lote 49: with Steam reachable the scanner's EnumWindows pass runs on and 0x1010 is back on 0x138 */ threads[4]->wait_what.find("0x120") != std::string::npos &&
                threads[5]->wait_what.find("NtWaitForMultipleObjects") != std::string::npos);
     }
 }
@@ -7425,6 +7430,100 @@ void TestVolumeEnumAndComputerName() {
                  "NtQuerySystemInformation 11/35/90/103/149 OK" << std::endl;
 }
 
+// NtQuerySystemInformation classes 16 (SystemHandleInformation, 24-byte entries) and 64 (SystemExtendedHandleInformation, 40-byte).
+void TestSystemHandleInformation() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_qsi = FindExport(ex, ntdll, "NtQuerySystemInformation");
+    assert(nt_qsi != 0);
+    auto k32 = [&](const char* fn, std::initializer_list<uint64_t> a) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), a);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    constexpr uint64_t kBase = 0x340000;
+    assert(ex.MapRegion(kBase, 0x10000, "handle info scratch"));
+    const uint64_t rlen = kBase, out = kBase + 0x100;
+    auto qsi = [&](uint32_t cls, uint64_t buf, uint32_t len) {
+        ex.WriteU32(rlen, 0);
+        return static_cast<uint32_t>(ex.CallGuest(nt_qsi, {cls, buf, len, rlen}));
+    };
+    auto rd32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+    auto rd16 = [&](uint64_t va) { uint16_t v = 0; assert(ex.ReadMem(va, &v, 2)); return v; };
+    auto rd8 = [&](uint64_t va) { uint8_t v = 0; assert(ex.ReadMem(va, &v, 1)); return v; };
+    const uint32_t pid = static_cast<uint32_t>(E::kGuestProcessId);
+
+    // Size queries: NULL buffer and a short buffer report the exact size; a buffer of >= 4 (class 16) / 8 (class 64) bytes gets the count.
+    auto size_of = [&](uint32_t cls) {
+        assert(qsi(cls, 0, 0) == 0xC0000004u);
+        return rd32(rlen);
+    };
+    const uint32_t size16 = size_of(16), size64 = size_of(64);
+    assert(size16 >= 8 && (size16 - 8) % 24 == 0 && size64 >= 16 && (size64 - 16) % 40 == 0);
+    const uint32_t n0 = (size16 - 8) / 24;
+    assert((size64 - 16) / 40 == n0);
+    ex.WriteU32(out, 0xDEADBEEFu);
+    assert(qsi(16, out, 3) == 0xC0000004u && rd32(rlen) == size16 && rd32(out) == 0xDEADBEEFu);
+    assert(qsi(16, out, 4) == 0xC0000004u && rd32(out) == n0);
+    assert(qsi(16, out, size16 - 1) == 0xC0000004u && rd32(rlen) == size16);
+    ex.WriteU64(out, 0xDEADBEEFDEADBEEFull);
+    assert(qsi(64, out, 7) == 0xC0000004u && rd32(rlen) == size64 && rd64(out) == 0xDEADBEEFDEADBEEFull);
+    assert(qsi(64, out, 8) == 0xC0000004u && rd64(out) == n0);
+
+    // Find a handle in the class 16 table: returns the entry address or 0.
+    auto find16 = [&](uint64_t h) -> uint64_t {
+        assert(qsi(16, out, 0x8000) == 0);
+        const uint32_t n = rd32(out), total = 8 + n * 24;
+        assert(rd32(rlen) == total && rd32(out + 4) == 0);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t m = out + 8 + static_cast<uint64_t>(i) * 24;
+            assert(rd16(m) == pid && rd16(m + 2) == 0 && rd32(m + 0x14) == 0);
+            assert((rd64(m + 8) >> 40) == 0xFFFFFAu);
+            if (rd16(m + 6) == h) return m;
+        }
+        return 0;
+    };
+    auto find64 = [&](uint64_t h) -> uint64_t {
+        assert(qsi(64, out + 0x8000, 0x7000) == 0);
+        const uint64_t b = out + 0x8000, n = rd64(b);
+        assert(rd32(rlen) == 16 + n * 40 && rd64(b + 8) == 0);
+        for (uint64_t i = 0; i < n; ++i) {
+            const uint64_t m = b + 16 + i * 40;
+            assert(rd64(m + 8) == pid && rd32(m + 0x24) == 0 && rd16(m + 0x1C) == 0);
+            if (rd64(m + 0x10) == h) return m;
+        }
+        return 0;
+    };
+
+    // A new manual-reset event appears with its PID, handle value and type, a mutex too; SetHandleInformation(INHERIT | PROTECT) shows as attributes.
+    const uint64_t ev = k32("CreateEventW", {0, 1, 0, 0});
+    const uint64_t mx = k32("CreateMutexW", {0, 0, 0});
+    assert(ev != 0 && mx != 0 && find16(ev) != 0 && find16(mx) != 0);
+    assert(rd8(find16(ev) + 4) == 16 && rd8(find16(mx) + 4) == 17 && rd8(find16(ev) + 5) == 0);
+    assert(rd32(find16(ev) + 0x10) == 0x1F0003 && rd64(find16(ev) + 8) != rd64(find16(mx) + 8));
+    assert(k32("SetHandleInformation", {ev, 3, 3}) == 1);
+    assert(rd8(find16(ev) + 5) == 3); // OBJ_PROTECT_CLOSE | OBJ_INHERIT
+    assert(find64(ev) != 0 && rd32(find64(ev) + 0x20) == 3 && rd16(find64(ev) + 0x1E) == 16 && rd32(find64(ev) + 0x18) == 0x1F0003);
+    assert(rd64(find64(ev)) == rd64(find16(ev) + 8));
+    assert(qsi(16, out, 0x8000) == 0 && rd32(out) == n0 + 2);
+    assert(qsi(16, out, size16 + 2 * 24 - 1) == 0xC0000004u && rd32(rlen) == size16 + 2 * 24);
+
+    // Closing removes them.
+    assert(k32("SetHandleInformation", {ev, 3, 0}) == 1);
+    assert(k32("CloseHandle", {ev}) == 1 && k32("CloseHandle", {mx}) == 1);
+    assert(find16(ev) == 0 && find16(mx) == 0 && find64(ev) == 0 && find64(mx) == 0);
+    assert(qsi(16, out, 0x8000) == 0 && rd32(out) == n0);
+    std::cout << "[x64_hybrid] NtQuerySystemInformation 16/64 (handle tables) OK" << std::endl;
+}
+
 // MEM_WRITE_WATCH: guest stores mark 4 KiB pages; NtGetWriteWatch / NtResetWriteWatch and the Win32 pair read and clear them.
 void TestWriteWatch() {
     using E = X64HybridExecutor;
@@ -8146,6 +8245,7 @@ int main(int argc, char** argv) {
     loc::TestWriteWatch();
     loc::TestOpenProcessAndThread();
     loc::TestThreadContext();
+    loc::TestSystemHandleInformation();
     loc::TestProcessTokenAndSid();
     loc::TestSetInformationProcess();
     loc::TestQueryVirtualMemoryClasses();

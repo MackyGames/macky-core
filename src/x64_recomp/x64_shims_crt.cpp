@@ -2,6 +2,7 @@
 #include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_nt_registry.hpp"
+#include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
@@ -1294,6 +1295,85 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
                 const uint32_t sz = 8, opts = 1; // CODEINTEGRITY_OPTION_ENABLED
                 std::memcpy(&data[0], &sz, 4);
                 std::memcpy(&data[4], &opts, 4);
+                break;
+            }
+            case 16:   // SystemHandleInformation: { ULONG n; pad; 24-byte entries }
+            case 64: { // SystemExtendedHandleInformation: { ULONG_PTR n; reserved; 40-byte entries }
+                struct Row { uint64_t handle; uint64_t object; uint32_t access; uint32_t attrs; uint16_t type; };
+                std::vector<Row> rows;
+                auto type_of = [](State::KObject::Kind k) -> uint16_t { // NT object type indexes (Windows 10 x64)
+                    switch (k) {
+                        case State::KObject::Directory: return 3;
+                        case State::KObject::Token: return 5;
+                        case State::KObject::Process: return 7;
+                        case State::KObject::Thread: return 8;
+                        case State::KObject::Event: return 16;
+                        case State::KObject::Mutex: return 17;
+                        case State::KObject::Semaphore: return 19;
+                        case State::KObject::PowerRequest: return 35;
+                        case State::KObject::Section: return 42;
+                        default: return 37; // File, Volume, FileFind: a File object
+                    }
+                };
+                auto access_of = [](const State::KObject& o) -> uint32_t {
+                    switch (o.kind) {
+                        case State::KObject::Event: case State::KObject::Semaphore: return 0x1F0003;
+                        case State::KObject::Mutex: return 0x1F0001;
+                        case State::KObject::Thread: case State::KObject::Process: return 0x1FFFFF;
+                        case State::KObject::Section: return 0x000F001F;
+                        case State::KObject::Token: return 0x000F01FF;
+                        case State::KObject::Directory: return 0x000F000F;
+                        case State::KObject::PowerRequest: return 0x1F0003;
+                        default: return o.file_access ? o.file_access : 0x0012019F;
+                    }
+                };
+                // Object address: one per kernel object (the lowest handle that reaches it), deterministic.
+                std::unordered_map<const State::KObject*, uint64_t> first;
+                for (const auto& [h, o] : st->handles) {
+                    auto it = first.find(o.get());
+                    if (it == first.end() || h < it->second) first[o.get()] = h;
+                }
+                for (const auto& [h, o] : st->handles) {
+                    if (o->kind == State::KObject::VolumeFind) continue; // user-mode find context, no kernel handle
+                    auto fl = st->handle_flags.find(h);
+                    const uint32_t f = fl == st->handle_flags.end() ? 0 : fl->second;
+                    rows.push_back({h, 0xFFFFFA8000000000ull + (first[o.get()] >> 2) * 0x100, access_of(*o),
+                                    ((f & 1) ? 2u : 0u) | ((f & 2) ? 1u : 0u), type_of(o->kind)});
+                }
+                for (uint64_t h : RegListOpenKeyHandles())
+                    rows.push_back({h, 0xFFFFFA8000000000ull + (h >> 2) * 0x100, 0x20019, 0, 44});
+                std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.handle < b.handle; });
+                const bool ext = cls == 64;
+                const size_t hdr = ext ? 16 : 8, entry = ext ? 40 : 24;
+                data.assign(hdr + rows.size() * entry, 0);
+                const uint64_t n = rows.size();
+                std::memcpy(&data[0], &n, ext ? 8 : 4);
+                const uint64_t pid = X64HybridExecutor::kGuestProcessId;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    uint8_t* m = &data[hdr + i * entry];
+                    const Row& r = rows[i];
+                    if (ext) {
+                        std::memcpy(m + 0x00, &r.object, 8);
+                        std::memcpy(m + 0x08, &pid, 8);
+                        std::memcpy(m + 0x10, &r.handle, 8);
+                        std::memcpy(m + 0x18, &r.access, 4);
+                        std::memcpy(m + 0x1E, &r.type, 2);
+                        std::memcpy(m + 0x20, &r.attrs, 4);
+                    } else {
+                        const uint16_t p16 = static_cast<uint16_t>(pid), h16 = static_cast<uint16_t>(r.handle);
+                        std::memcpy(m + 0x00, &p16, 2);
+                        m[4] = static_cast<uint8_t>(r.type);
+                        m[5] = static_cast<uint8_t>(r.attrs);
+                        std::memcpy(m + 0x06, &h16, 2);
+                        std::memcpy(m + 0x08, &r.object, 8);
+                        std::memcpy(m + 0x10, &r.access, 4);
+                    }
+                }
+                if (len < data.size() || out == 0) { // Windows still fills NumberOfHandles when it fits
+                    if (ret_p) e.WriteU32(ret_p, static_cast<uint32_t>(data.size()));
+                    if (out && len >= (ext ? 8u : 4u) && !e.WriteMem(out, data.data(), ext ? 8 : 4)) return kStatusAccessViolation;
+                    return kStatusInfoLengthMismatch;
+                }
                 break;
             }
             default:
