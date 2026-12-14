@@ -4300,6 +4300,42 @@ void TestRandomCryptoApi() {
     std::cout << "[x64_hybrid] randomness family (RtlGenRandom, BCryptGenRandom, CryptGenRandom, ProcessPrng, rand_s: seed, errors, zero length, 64 KiB) OK" << std::endl;
 }
 
+// AoMRT_s.exe's allocator reserves ~4 GiB of big blocks it never frees and takes a NULL from VirtualAlloc as fatal (rip 0x1425b3dc7:
+// the string builder adds 0x18 to a NULL block and writes [0]). Windows x64 has a 128 TiB space: the arena must hold far more than
+// the old 4 GiB without the host committing it, and a released block must come back zeroed.
+void TestVirtualAllocBeyondFourGiB() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    static_assert(X64HybridExecutor::kVirtualSize >= 0x10'0000'0000ull);
+    constexpr uint64_t kBlock = 0x5BEF19CAull; // 1.5 GiB: one of AoM's reservations
+    std::vector<uint64_t> blocks;
+    for (int i = 0; i < 10; ++i) { // 15 GiB reserved, more than the old arena
+        const uint64_t a = ex.VirtualAlloc(0, kBlock, 0x2000, 0x04); // MEM_RESERVE
+        assert(a >= X64HybridExecutor::kVirtualBase && (a & 0xFFFF) == 0);
+        for (uint64_t b : blocks) assert(a >= b + kBlock || a + kBlock <= b);
+        blocks.push_back(a);
+    }
+    // A 64 KiB MEM_COMMIT|MEM_RESERVE after all of that still succeeds and is usable.
+    const uint64_t small = ex.VirtualAlloc(0, 0x10000, 0x3000, 0x04);
+    assert(small != 0);
+    const uint64_t v = 0x1122334455667788ull;
+    assert(ex.WriteU64(small, v) && ex.WriteU64(small + 0xFFF8, v));
+    // Commit inside a big reservation, write at both ends, release it and reserve again: the memory is zero.
+    const uint64_t big = blocks[0];
+    assert(ex.VirtualAlloc(big, 0x1000, 0x1000, 0x04) == big);
+    assert(ex.WriteU64(big, v));
+    assert(ex.VirtualFree(big, 0, 0x8000));
+    const uint64_t again = ex.VirtualAlloc(0, kBlock, 0x3000, 0x04);
+    assert(again == big); // first fit reuses the freed range
+    uint64_t z = ~0ull;
+    assert(ex.ReadU64(again, z) && z == 0 && ex.ReadU64(again + 0x1234000, z) && z == 0);
+    // A request larger than the arena fails with NULL (the guest's own check, not a crash).
+    assert(ex.VirtualAlloc(0, X64HybridExecutor::kVirtualSize, 0x2000, 0x04) == 0);
+    std::cout << "[x64_hybrid] VirtualAlloc: 15 GiB of reservations, then 64 KiB commits; released blocks come back zeroed OK" << std::endl;
+}
+
 // VirtualAlloc(NULL) after a guest reservation at a fixed address outside the arena (AoMRT_s.exe probes
 // 0x147147000 first): the first-fit cursor must not drop below the arena, or the next section view
 // lands on a range with no memory behind it.
@@ -5138,7 +5174,7 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = steam_up ? 53676 : 1438; // Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
+        const uint64_t ud_total = steam_up ? 72709 : 1438; // Lote 51: 19,033 more (the main thread no longer faults at 0x1425b3dc7 and goes on to the bitmap loader); Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
         assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
@@ -5546,11 +5582,22 @@ void TestAomRetoldPrologue() {
         // (TestSystemHandleInformation). Thread 0x1028 walks the table and goes on (blocked on event 0x170 after ~93M steps); the new
         // stop is the MAIN thread: UnhandledException 0xC0000005 at rip 0x1425b3dc7 (image) after ~1,201.85M steps, 21 threads,
         // 53,676 #UD (0xC000001D) delivered, 556 NtCreateFile, 7112/7112 _initterm. Next: what 0x1425b3dc7 dereferences.
+        // Lote 51: the 0xC0000005 at 0x1425b3dc7 (mov [rax-0x18], esi in the string reader at 0x1425b3cb0) was a NULL from VirtualAlloc:
+        // the game's allocator (0x14300401c) reserves ~4 GiB of big blocks (up to 1.5 GiB each) it never frees and the 4 GiB arena ran out,
+        // so a 64 KiB commit failed, 0x1425af750 returned NULL, +0x18, write at [0]. The arena is now 64 GiB, backed lazily (a big
+        // reserve or release swaps host pages for fresh ones instead of writing zeros; TestVirtualAllocBeyondFourGiB). The main thread then
+        // registers its window class (gdi32 GetStockObject(BLACK_BRUSH), LoadIconW, LoadCursorW, RegisterClassExW) and loads a bitmap:
+        // GetDC, CreatePalette, SelectPalette, RealizePalette (gdi32 stock objects and palettes, TestGdiStockObjectsAndPalettes in
+        // test_x64_user32_windows). New stop: UnsupportedImport gdi32.dll!CreateDIBitmap, called from 0x1425ee9c1 (returns to 0x1425ee9c7) on the
+        // MAIN thread after ~1,309.4M steps, 21 threads, 556 NtCreateFile. Next: a GDI bitmap model (CreateDIBitmap, CreateCompatibleDC,
+        // SelectObject, GetObject, DeleteDC, ...).
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::UnhandledException && r.thread_id == 0x1004 && r.rip == 0x1425b3dc7ull &&
-                   r.error.find("unhandled exception 0xc0000005 at 0x1425b3dc7") != std::string::npos);
+            assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "gdi32.dll" && r.import_function == "CreateDIBitmap" &&
+                   r.import_caller_rip == 0x1425ee9c1ull && r.import_return_address == 0x1425ee9c7ull);
+            assert(called("GetStockObject") && called("CreatePalette") && called("GetDC") && called("SelectPalette") && called("RealizePalette"));
+            assert(called("LoadIconW") && called("LoadCursorW") && called("RegisterClassExW") && called("GlobalReAlloc"));
             // Lote 49: the window scanner's EnumWindows -> callback path ran on thread 0x1028.
             assert(called("EnumWindows") && called("GetWindowTextW") && called("GetWindowRect") && called("GetWindowLongPtrA"));
             assert(called("GlobalMemoryStatusEx") && called("OutputDebugStringA") && called("SetFilePointer") && called("_localtime64") && called("asctime"));
@@ -5567,7 +5614,6 @@ void TestAomRetoldPrologue() {
             assert(called("SetCurrentDirectoryW") && called("GetModuleFileNameW"));
             assert(called("SteamInternal_ContextInit") && called("SteamInternal_FindOrCreateUserInterface") && called("SteamInternal_CreateInterface"));
             assert(called("macky_steam_proxy_slot_009") && called("macky_steam_proxy_slot_022") && called("macky_steam_proxy_slot_002"));
-            assert(called("__C_specific_handler") && called("_seh_filter_exe")); // the 0xC0000005 at 0x1425b3dc7 walks the frame handlers
             assert(called("_Thrd_detach"));
         } else {
             assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xFFFFFFFFull && r.rip == 0x140123aebull); // quick_exit(-1): Steam is not running
@@ -5604,7 +5650,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 1300000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps < 1400000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -5630,7 +5676,7 @@ void TestAomRetoldPrologue() {
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events
         assert(called("GetFileVersionInfoSizeW") && !called("GetFileVersionInfoW") && !called("VerQueryValueW"));
         assert(threads[1]->steps == 228 && threads[2]->steps == 156 && threads[3]->steps >= 216000 && threads[4]->steps >= 246000);
-        assert(threads[3]->wait_what.find("0x124") != std::string::npos && /* Lote 34: 0x1010 waits on its own event 0x124 again (it shared 0x138 with the window scanner in Lote 30); Lote 49: with Steam reachable the scanner's EnumWindows pass runs on and 0x1010 is back on 0x138 */ threads[4]->wait_what.find("0x120") != std::string::npos &&
+        assert((threads[3]->wait_what.find("0x124") != std::string::npos || (steam_connected && threads[3]->wait_what.find("0x138") != std::string::npos)) && /* Lote 51: with Steam the main thread runs ~110M steps further (bitmap loader) and 0x1010 waits on 0x138 as well; */ /* Lote 34: 0x1010 waits on its own event 0x124 again (it shared 0x138 with the window scanner in Lote 30); Lote 49: with Steam reachable the scanner's EnumWindows pass runs on and 0x1010 is back on 0x138 */ threads[4]->wait_what.find("0x120") != std::string::npos &&
                threads[5]->wait_what.find("NtWaitForMultipleObjects") != std::string::npos);
     }
 }
@@ -8226,6 +8272,7 @@ int main(int argc, char** argv) {
     rnd::TestRandomFamily();
     rnd::TestRandomCryptoApi();
     rnd::TestVirtualAllocAfterFixedReservation();
+    rnd::TestVirtualAllocBeyondFourGiB();
     exc::TestExceptions();
     TestCpuTopology();
     TestMemoryStatus();

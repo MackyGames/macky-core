@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 namespace macky {
 
@@ -75,6 +76,13 @@ public:
     // Guest threads run on native host threads: cross-thread SendMessage waits for the owner.
     void SetThreadsRunConcurrently(bool on);
     bool ThreadsRunConcurrently();
+
+    // GDI objects the guest created (gdi32 palettes today; stock objects are constants of the shim): handle -> PALETTEENTRY words.
+    // `gdi_dc_palette` is the palette selected into each device context (absent: the stock DEFAULT_PALETTE).
+    std::mutex gdi_mu;
+    std::map<uint64_t, std::vector<uint32_t>> gdi_palettes;
+    std::map<uint64_t, uint64_t> gdi_dc_palette;
+    uint64_t gdi_next_palette = 0x018A0100u;
 
     // Grows each time a thread that owns a visible window looks for its next message (Peek/GetMessage):
     // the host reads it to tell a guest that still pumps messages from one that is hung or loading.

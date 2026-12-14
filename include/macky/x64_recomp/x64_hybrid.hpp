@@ -206,7 +206,9 @@ public:
     static constexpr uint64_t kHeapChunk = 0x10000000ull;            // 256 MiB per mapped chunk
     static constexpr uint64_t kHeapMaxSize = 0x00000001'00000000ull; // 4 GiB of heap VA
     static constexpr uint64_t kVirtualBase = 0x00000004'00000000ull;
-    static constexpr uint64_t kVirtualSize = 0x00000001'00000000ull; // 4 GiB of VirtualAlloc VA
+    // 64 GiB of VirtualAlloc VA (lazily backed: untouched pages cost no RAM). Windows x64 hands out reservations from a 128 TiB
+    // space; AoMRT_s.exe's allocator reserves ~4 GiB of big blocks it never frees and treats a NULL as fatal.
+    static constexpr uint64_t kVirtualSize = 0x00000010'00000000ull;
     // Synthetic loader images for system / imported DLLs (PEB->Ldr + export directories whose
     // functions are import trampolines): one 1 MiB slot each; the last MiB holds PEB_LDR_DATA
     // and the LDR_DATA_TABLE_ENTRY records. Placed so every trampoline is < 4 GiB above a base.

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <set>
 #include <vector>
 
 using macky::X64HybridExecutor;
@@ -771,6 +772,63 @@ void TestWindowEnumeration() {
     std::puts("[test_x64_user32_windows] EnumWindows, EnumChildWindows, EnumThreadWindows, GetClassName, GetWindowLong*A, GetLayeredWindowAttributes OK");
 }
 
+// gdi32 stock objects and palettes (AoMRT_s.exe registers its window class with hbrBackground = GetStockObject(BLACK_BRUSH) and
+// then loads a bitmap through CreatePalette / SelectPalette / RealizePalette).
+void TestGdiStockObjectsAndPalettes() {
+    Guest g;
+    auto G = [&](const char* fn, std::initializer_list<uint64_t> args) { return g.Call("gdi32.dll", fn, args); };
+    constexpr uint64_t kPen = 1, kBrush = 2, kPal = 5, kFont = 6;
+    // GetStockObject: 0..19 except 9; every handle is stable, non-NULL and distinct; an invalid index is NULL with no error.
+    std::set<uint64_t> seen;
+    for (uint64_t i = 0; i < 20; ++i) {
+        const uint64_t h = G("GetStockObject", {i});
+        if (i == 9) { assert(h == 0); continue; }
+        assert(h != 0 && seen.insert(h).second && G("GetStockObject", {i}) == h);
+        const uint64_t want = (i <= 5 || i == 18) ? kBrush : (i <= 8 || i == 19) ? kPen : i == 15 ? kPal : kFont;
+        assert(G("GetObjectType", {h}) == want);
+    }
+    g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0);
+    assert(G("GetStockObject", {20}) == 0 && G("GetStockObject", {0xFFFFFFFFull}) == 0 && g.LastError() == 0);
+    // GetObjectType of garbage: 0 + ERROR_INVALID_HANDLE.
+    assert(G("GetObjectType", {0x1234}) == 0 && g.LastError() == 6);
+    // DeleteObject keeps a stock object alive and fails (ERROR_INVALID_HANDLE) for a handle that is not a GDI object.
+    const uint64_t black = G("GetStockObject", {4});
+    assert(G("DeleteObject", {black}) == 1 && G("GetObjectType", {black}) == kBrush);
+    g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0);
+    assert(G("DeleteObject", {0x1234}) == 0 && g.LastError() == 6);
+
+    // Palettes: LOGPALETTE {0x300, 3, 3 x PALETTEENTRY}.
+    const uint8_t logpal[] = {0x00, 0x03, 0x03, 0x00, 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0};
+    const uint64_t lp = g.Alloc(sizeof(logpal));
+    assert(g.ex.WriteMem(lp, logpal, sizeof(logpal)));
+    g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0);
+    assert(G("CreatePalette", {0}) == 0 && g.LastError() == 87);
+    const uint64_t pal = G("CreatePalette", {lp});
+    const uint64_t pal2 = G("CreatePalette", {lp});
+    assert(pal && pal2 && pal != pal2 && G("GetObjectType", {pal}) == kPal);
+    assert(G("GetPaletteEntries", {pal, 0, 0, 0}) == 3); // NULL buffer: the entry count
+    const uint64_t out = g.Alloc(16);
+    assert(G("GetPaletteEntries", {pal, 1, 8, out}) == 2); // clamped to what is left
+    uint32_t e[2] = {};
+    assert(g.ex.ReadMem(out, e, 8) && e[0] == 0x00060504u && e[1] == 0x00090807u);
+    assert(G("GetPaletteEntries", {pal, 5, 1, out}) == 0);
+    const uint32_t repl = 0x00ABCDEFu;
+    assert(g.ex.WriteMem(out, &repl, 4) && G("SetPaletteEntries", {pal, 0, 1, out}) == 1);
+    assert(G("GetPaletteEntries", {pal, 0, 1, out}) == 1 && g.ex.ReadMem(out, e, 4) && e[0] == repl);
+
+    // SelectPalette returns the previous palette (DEFAULT_PALETTE first) per DC; a non-palette handle is refused.
+    const uint64_t hdc = g.U("GetDC", {0}), def = G("GetStockObject", {15});
+    assert(G("SelectPalette", {hdc, pal, 0}) == def);
+    assert(G("SelectPalette", {hdc, pal2, 1}) == pal);
+    g.ex.WriteU32(X64HybridExecutor::kTebVa + 0x68, 0);
+    assert(G("SelectPalette", {hdc, black, 0}) == 0 && g.LastError() == 6);
+    assert(G("RealizePalette", {hdc}) == 0); // true-colour display: nothing to remap
+    // Deleting the selected palette puts the DC back on the default one; a second delete is an invalid handle.
+    assert(G("DeleteObject", {pal2}) == 1 && G("SelectPalette", {hdc, def, 0}) == def);
+    assert(G("GetObjectType", {pal2}) == 0 && G("DeleteObject", {pal2}) == 0);
+    std::puts("[test_x64_user32_windows] gdi32 GetStockObject, GetObjectType, DeleteObject, CreatePalette, Get/SetPaletteEntries, SelectPalette, RealizePalette OK");
+}
+
 } // namespace
 
 int main() {
@@ -783,6 +841,7 @@ int main() {
     TestMessageBoxAndSecurity();
     TestWindowQueries();
     TestWindowEnumeration();
+    TestGdiStockObjectsAndPalettes();
     std::puts("[test_x64_user32_windows] OK");
     return 0;
 }

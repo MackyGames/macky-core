@@ -87,6 +87,26 @@ constexpr uint32_t kErrorAccessDenied = 5, kErrorInvalidHandle = 6, kErrorInvali
                    kErrorResourceNameNotFound = 1814, kErrorNoneMapped = 1332;
 constexpr uint64_t kHdcBase = 0x0D000000u;
 constexpr uint64_t kIconBase = 0x00C30000u;
+// GDI stock objects (GetStockObject 0..19): handles in the Windows 10 GDI-table style (type in bits 16..23: brush 0x90, pen 0x30,
+// font 0x0A, palette 0x8A), constant for the process, never freed. Index 9 is not a stock object.
+constexpr uint32_t kStockObjectCount = 20;
+constexpr uint32_t kObjPen = 1, kObjBrush = 2, kObjPal = 5, kObjFont = 6;
+constexpr uint64_t StockObjectHandle(uint32_t i) {
+    if (i >= kStockObjectCount || i == 9) return 0;
+    if (i <= 5 || i == 18) return 0x01900010ull + i;      // brushes + DC_BRUSH
+    if (i <= 8 || i == 19) return 0x01300010ull + i;      // pens + DC_PEN
+    if (i == 15) return 0x018A0010ull + i;                 // DEFAULT_PALETTE
+    return 0x000A0010ull + i;                              // fonts (10..14, 16, 17)
+}
+constexpr uint32_t StockObjectType(uint64_t h) {
+    for (uint32_t i = 0; i < kStockObjectCount; ++i) {
+        if (StockObjectHandle(i) != h || h == 0) continue;
+        if (i <= 5 || i == 18) return kObjBrush;
+        if (i <= 8 || i == 19) return kObjPen;
+        return i == 15 ? kObjPal : kObjFont;
+    }
+    return 0;
+}
 constexpr uint64_t kWindowStation = 0x000000A0u;
 constexpr uint32_t VK_F4 = 0x73;
 constexpr int32_t GWLP_WNDPROC = -4, GWLP_HINSTANCE = -6, GWLP_HWNDPARENT = -8, GWLP_ID = -12, GWL_STYLE = -16,
@@ -1578,6 +1598,93 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, 0);
         return true;
     });
+    // ---- gdi32 stock objects (the window class registration asks for hbrBackground = GetStockObject(BLACK_BRUSH)) ----
+    // HGDIOBJ GetStockObject(int i): NULL (no last error) for an index outside 0..19 and for 9.
+    reg("GetStockObject", [A](Ctx& c) { Ret(c.cpu, StockObjectHandle(static_cast<uint32_t>(A(c, 0)))); return true; }, "gdi32.dll");
+    // DWORD GetObjectType(HGDIOBJ): OBJ_PEN 1, OBJ_BRUSH 2, OBJ_PAL 5, OBJ_FONT 6; 0 + ERROR_INVALID_HANDLE for anything else.
+    reg("GetObjectType", [A](Ctx& c) {
+        uint32_t t = StockObjectType(A(c, 0));
+        if (!t) {
+            std::lock_guard<std::mutex> lock(c.s.w->gdi_mu);
+            if (c.s.w->gdi_palettes.count(A(c, 0))) t = kObjPal;
+        }
+        if (!t) SetLastError(c.cpu, c.e, kErrorInvalidHandle);
+        Ret(c.cpu, t);
+        return true;
+    }, "gdi32.dll");
+    // BOOL DeleteObject(HGDIOBJ): a stock object is not deleted (TRUE, it stays valid); a palette the guest created is.
+    reg("DeleteObject", [A](Ctx& c) {
+        bool ok = StockObjectType(A(c, 0)) != 0;
+        if (!ok) {
+            std::lock_guard<std::mutex> lock(c.s.w->gdi_mu);
+            ok = c.s.w->gdi_palettes.erase(A(c, 0)) != 0;
+            if (ok) for (auto& kv : c.s.w->gdi_dc_palette) if (kv.second == A(c, 0)) kv.second = 0; // back to the default palette
+        }
+        if (!ok) SetLastError(c.cpu, c.e, kErrorInvalidHandle);
+        Ret(c.cpu, ok ? 1 : 0);
+        return true;
+    }, "gdi32.dll");
+    // HPALETTE CreatePalette(const LOGPALETTE*): palVersion WORD (0x300), palNumEntries WORD, PALETTEENTRY[] (peRed, peGreen,
+    // peBlue, peFlags). NULL + ERROR_INVALID_PARAMETER for an unreadable structure.
+    reg("CreatePalette", [A](Ctx& c) {
+        uint16_t hdr[2] = {};
+        if (!A(c, 0) || !c.e.ReadMem(A(c, 0), hdr, 4)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        std::vector<uint32_t> entries(hdr[1]);
+        if (!entries.empty() && !c.e.ReadMem(A(c, 0) + 4, entries.data(), entries.size() * 4)) {
+            SetLastError(c.cpu, c.e, kErrorInvalidParameter);
+            Ret(c.cpu, 0);
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(c.s.w->gdi_mu);
+        const uint64_t h = c.s.w->gdi_next_palette++;
+        c.s.w->gdi_palettes[h] = std::move(entries);
+        Ret(c.cpu, h);
+        return true;
+    }, "gdi32.dll");
+    // UINT GetPaletteEntries(hpal, iStart, cEntries, PALETTEENTRY* pe): with pe NULL the entry count; else the entries copied.
+    reg("GetPaletteEntries", [A](Ctx& c) {
+        std::vector<uint32_t> entries;
+        {
+            std::lock_guard<std::mutex> lock(c.s.w->gdi_mu);
+            const auto it = c.s.w->gdi_palettes.find(A(c, 0));
+            if (it == c.s.w->gdi_palettes.end()) {
+                if (A(c, 0) != StockObjectHandle(15)) { SetLastError(c.cpu, c.e, kErrorInvalidHandle); Ret(c.cpu, 0); return true; }
+                entries.assign(20, 0); // DEFAULT_PALETTE: the 20 static colours (values not modelled)
+            } else {
+                entries = it->second;
+            }
+        }
+        const uint64_t start = static_cast<uint32_t>(A(c, 1)), want = static_cast<uint32_t>(A(c, 2));
+        if (!A(c, 3)) { Ret(c.cpu, entries.size()); return true; }
+        const uint64_t n = start >= entries.size() ? 0 : std::min<uint64_t>(want, entries.size() - start);
+        if (n && !c.e.WriteMem(A(c, 3), entries.data() + start, n * 4)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, n);
+        return true;
+    }, "gdi32.dll");
+    // UINT SetPaletteEntries(hpal, iStart, cEntries, const PALETTEENTRY*): entries replaced; returns the number set.
+    reg("SetPaletteEntries", [A](Ctx& c) {
+        std::lock_guard<std::mutex> lock(c.s.w->gdi_mu);
+        const auto it = c.s.w->gdi_palettes.find(A(c, 0));
+        const uint64_t start = static_cast<uint32_t>(A(c, 1)), want = static_cast<uint32_t>(A(c, 2));
+        if (it == c.s.w->gdi_palettes.end() || !A(c, 3)) { SetLastError(c.cpu, c.e, kErrorInvalidHandle); Ret(c.cpu, 0); return true; }
+        const uint64_t n = start >= it->second.size() ? 0 : std::min<uint64_t>(want, it->second.size() - start);
+        if (n && !c.e.ReadMem(A(c, 3), it->second.data() + start, n * 4)) { SetLastError(c.cpu, c.e, kErrorInvalidParameter); Ret(c.cpu, 0); return true; }
+        Ret(c.cpu, n);
+        return true;
+    }, "gdi32.dll");
+    // HPALETTE SelectPalette(hdc, hpal, bForceBkgd): the palette that was selected (DEFAULT_PALETTE at first); NULL for a handle
+    // that is not a palette.
+    reg("SelectPalette", [A](Ctx& c) {
+        std::lock_guard<std::mutex> lock(c.s.w->gdi_mu);
+        const uint64_t pal = A(c, 1);
+        if (pal != StockObjectHandle(15) && !c.s.w->gdi_palettes.count(pal)) { SetLastError(c.cpu, c.e, kErrorInvalidHandle); Ret(c.cpu, 0); return true; }
+        uint64_t& cur = c.s.w->gdi_dc_palette[A(c, 0)];
+        Ret(c.cpu, cur ? cur : StockObjectHandle(15));
+        cur = pal;
+        return true;
+    }, "gdi32.dll");
+    // UINT RealizePalette(hdc): the display is true colour (no system palette to map into), so no entry is remapped.
+    reg("RealizePalette", [](Ctx& c) { Ret(c.cpu, 0); return true; }, "gdi32.dll");
     reg("SetCursor", [A](Ctx& c) { Ret(c.cpu, c.s.w->cursor.Set(A(c, 0))); return true; });
     reg("DestroyCursor", [A](Ctx& c) {
         const bool ok = c.s.w->cursor.Destroy(A(c, 0));

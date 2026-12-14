@@ -14,6 +14,7 @@
 #include <iterator>
 
 #include <sys/sysctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 namespace macky {
@@ -4177,6 +4178,24 @@ uint32_t SectionProtect(const Pe64Section& s) {
 }
 } // namespace
 
+namespace {
+// Zero host bytes. Large page-aligned stretches are swapped for fresh anonymous pages (mmap MAP_FIXED) instead of being written, so
+// reserving or releasing a multi-GiB VirtualAlloc block does not make the host commit that much RAM.
+void ZeroHostBytes(uint8_t* p, uint64_t n) {
+    constexpr uint64_t kHostPage = 0x4000; // Apple Silicon
+    if (n >= 0x100000) {
+        const uint64_t a = (reinterpret_cast<uint64_t>(p) + kHostPage - 1) & ~(kHostPage - 1);
+        const uint64_t b = (reinterpret_cast<uint64_t>(p) + n) & ~(kHostPage - 1);
+        if (b > a && mmap(reinterpret_cast<void*>(a), b - a, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) != MAP_FAILED) {
+            std::memset(p, 0, a - reinterpret_cast<uint64_t>(p));
+            std::memset(reinterpret_cast<void*>(b), 0, reinterpret_cast<uint64_t>(p) + n - b);
+            return;
+        }
+    }
+    std::memset(p, 0, n);
+}
+} // namespace
+
 uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t type, uint32_t protect) {
     if (size == 0) return 0;
     if (type & kMemReset) return addr;
@@ -4190,7 +4209,7 @@ uint64_t X64HybridExecutor::VirtualAlloc(uint64_t addr, uint64_t size, uint32_t 
     const bool commit = (type & kMemCommit) != 0;
     if (!reserve && !commit) return 0;
     auto zero_pages = [&](uint64_t va, uint64_t n) {
-        if (uint8_t* p = mem_.Translate(va, n)) std::memset(p, 0, n);
+        if (uint8_t* p = mem_.Translate(va, n)) ZeroHostBytes(p, n);
     };
     if (reserve) {
         uint64_t base = 0, len = 0;
@@ -4281,7 +4300,7 @@ bool X64HybridExecutor::VirtualFree(uint64_t addr, uint64_t size, uint32_t type)
         if (it->first < kVirtualBase || it->first >= kVirtualBase + kVirtualSize) {
             mem_.Unmap(it->first); // a reservation outside the arena owns its segment
         } else if (uint8_t* p = mem_.Translate(it->first, r.size)) {
-            std::memset(p, 0, r.size);
+            ZeroHostBytes(p, r.size);
         }
         if (r.write_watch) {
             ww_dirty_.erase(ww_dirty_.lower_bound(it->first), ww_dirty_.lower_bound(it->first + r.size));
