@@ -4721,8 +4721,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 811);
-        assert(exc.nt_continue == 811 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 829);
+        assert(exc.nt_continue == 829 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4950,7 +4950,14 @@ void TestAomRetoldPrologue() {
         // (ProcessWorkingSetWatch), on the main thread inside the EnumDisplayMonitors callback inside _initterm: 859,021,186 steps
         // in all (845,997,610 on the main thread), 811 #UD (all C000001D, all NtContinue), 0 C0000005, 112,079 imports dispatched,
         // 13,231 heap blocks, 8 threads + main. WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.error.find("NtSetInformationProcess class 15") != std::string::npos);
+        // Lote 27: ProcessWorkingSetWatch (class 15, NtSetInformationProcess(-1, 15, NULL, 0), once) and its Ex query are
+        // implemented (TestSetInformationProcess), so that call returns STATUS_SUCCESS. The run goes on ~6.5M steps. New
+        // stop: UnhandledException, STATUS_ACCESS_VIOLATION (C0000005) at rip 0 on the main thread: a call to a NULL function
+        // pointer from the function at 0x1438c4058 (a `mov rax,rsp` prologue), called from 0x143771f65 (return 0x143771f6a,
+        // after a memset at 0x143771f4d), the hash-resolved API-pointer pattern again (the export it looks up is missing).
+        // 865,519,090 steps in all (852,495,514 on the main thread), 829 #UD (all NtContinue) + 1 C0000005, 166,757
+        // imports dispatched, 21,605 heap blocks. _initterm: 2029/7112, still in #2030 (0x14011aecc).
+        assert(r.reason == X64StopReason::UnhandledException && r.error.find("unhandled exception 0xc0000005 at 0x0") != std::string::npos);
         assert(!called("ReadProcessMemory") && !called("_seh_filter_exe")); // only its first 16 bytes are read, never called
         assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
         assert(called("MultiByteToWideChar"));
@@ -4967,7 +4974,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 850000000ull && r.steps < 870000000ull); // every thread
+        assert(r.steps > 860000000ull && r.steps < 870000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -6944,6 +6951,16 @@ void TestSetInformationProcess() {
     w32(0, 1); w32(4, 8); w32(8, 0); assert(set(cur, 0x4D, 12) == kBadP);   // unknown control bit
     w32(0, 1); w32(4, 1); w32(8, 2); assert(set(cur, 0x4D, 12) == kBadP);   // state bit outside the control mask
     assert(set(cur, 0x4D, 8) == kLen);
+
+    // ProcessWorkingSetWatch (15): NULL/0 enables tracking; a second call is STATUS_PORT_ALREADY_SET
+    const uint32_t kUnsucc = 0xC0000001, kAlready = 0xC0000048, kNoMore = 0x8000001A;
+    assert(qry(15, 16) == kUnsucc && qry(42, 32) == kUnsucc);            // not enabled yet
+    assert(st32(nt_set, {0x7777, 15, 0, 0}) == kBadH);
+    assert(st32(nt_set, {cur, 15, 0, 0}) == 0);
+    assert(st32(nt_set, {cur, 15, 0, 0}) == kAlready);
+    assert(qry(15, 16) == kNoMore && qry(42, 32) == kNoMore);
+    assert(qry(15, 8) == kLen && qry(42, 16) == kLen);
+    assert(st32(nt_qip, {0x7777, 15, q, 16, 0}) == kBadH);
 
     std::cout << "[x64_hybrid] NtSetInformationProcess: callback, hard error, alignment, priority, affinity, boost, break-on-term, execute flags, mitigation, power throttling, validation OK" << std::endl;
 }

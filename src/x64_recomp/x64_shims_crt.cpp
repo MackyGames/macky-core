@@ -174,6 +174,7 @@ struct State {
         uint32_t execute_flags = 0x1;            // MEM_EXECUTE_OPTION_DISABLE (DEP on, as for a 64-bit process)
         uint32_t mitigation[16] = {};            // PROCESS_MITIGATION_POLICY -> flags DWORD
         uint32_t power_control_mask = 0, power_state_mask = 0; // ProcessPowerThrottlingState (0x4d)
+        bool working_set_watch_enabled = false;  // ProcessWorkingSetWatch (0x0f): page-fault tracking, never records an entry
     } proc;
     // Condition variables (Win32 CONDITION_VARIABLE and msvcp140 _Cnd_t), keyed by guest address. Each sleeper
     // takes a ticket; a wake moves the oldest ticket (or all of them) from `waiting` to `woken`. Only the holder of
@@ -411,6 +412,9 @@ constexpr uint32_t kStatusUnableToFreeVm = 0xC000001A;
 constexpr uint32_t kStatusNotCommitted = 0xC000002D;
 constexpr uint32_t kStatusAccessViolation = 0xC0000005;
 constexpr uint32_t kStatusInfoLengthMismatch = 0xC0000004;
+constexpr uint32_t kStatusUnsuccessful = 0xC0000001;
+constexpr uint32_t kStatusPortAlreadySet = 0xC0000048;
+constexpr uint32_t kStatusNoMoreEntries = 0x8000001A;
 constexpr uint32_t kStatusInvalidInfoClass = 0xC0000003;
 constexpr uint32_t kStatusPrivilegeNotHeld = 0xC0000061;
 constexpr uint32_t kStatusMemoryNotAllocated = 0xC00000A0;
@@ -879,6 +883,13 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
         const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
         if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+        // ProcessWorkingSetWatch (15, PROCESS_WS_WATCH_INFORMATION entries of 16 bytes) and ...Ex (42, entries of 32
+        // bytes): a result buffer, not a fixed-size value. Tracking is off until NtSetInformationProcess(15) and,
+        // once on, no page fault is ever recorded here (the host pages the guest), so the queue is always empty.
+        if (cls == 15 || cls == 42) {
+            if (len < (cls == 15 ? 16u : 32u)) return kStatusInfoLengthMismatch;
+            return ps.working_set_watch_enabled ? kStatusNoMoreEntries : kStatusUnsuccessful;
+        }
         std::vector<uint8_t> data;
         uint32_t status = kStatusSuccess;
         auto put64 = [&](size_t o, uint64_t v) { std::memcpy(&data[o], &v, 8); };
@@ -953,6 +964,12 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, buf = e.SyscallArg(2);
         const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
         auto& ps = st->proc;
+        if (cls == 15) { // ProcessWorkingSetWatch: InitializeProcessForWsWatch sends no buffer (NULL, 0); any buffer is ignored
+            if (!self(e.SyscallArg(0))) return kStatusInvalidHandle;
+            if (ps.working_set_watch_enabled) return kStatusPortAlreadySet;
+            ps.working_set_watch_enabled = true;
+            return kStatusSuccess;
+        }
         uint32_t want = 0;           // exact Length (0 = special)
         switch (cls) {
             case 0x0C: case 0x16: case 0x1D: case 0x22: want = 4; break;
