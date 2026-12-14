@@ -5162,7 +5162,7 @@ void TestAomRetoldPrologue() {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == (steam_up ? 556 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == (steam_up ? 636 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -5174,7 +5174,7 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = steam_up ? 72709 : 1438; // Lote 51: 19,033 more (the main thread no longer faults at 0x1425b3dc7 and goes on to the bitmap loader); Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
+        const uint64_t ud_total = steam_up ? 91843 : 1438; // Lote 54: 19,134 more (the main thread runs the strtok / ctype / towlower stretch to 1.45G steps); Lote 51: 19,033 more (the main thread no longer faults at 0x1425b3dc7 and goes on to the bitmap loader); Lote 50: the main thread now runs on to 1.2G steps with 38,061 more; Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560); Lote 49: 55 more past EnumWindows
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
         assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
@@ -5607,11 +5607,20 @@ void TestAomRetoldPrologue() {
         // exe). New stop: UnsupportedImport api-ms-win-crt-string-l1-1-0.dll!strtok, called from 0x142585889 (returns to 0x14258588f)
         // after ~1,309.49M steps, 21 threads, 72,709 #UD, 556 NtCreateFile, 7112/7112 _initterm. Next: ucrt strtok (and the
         // string-tokenizing family: strtok_s, wcstok, ...).
+        // Lote 54: the string imports of the exe that were missing are in (x64_shims_crt.cpp): strtok / strtok_s / wcstok / _wcstok /
+        // wcstok_s (continuation per guest thread, in X64 shim state keyed by the guest thread id; wcstok is the exported two-argument
+        // form), wcsspn, wcspbrk, strcoll, wcscoll (TestStrtokFamily, TestSpnPbrkColl, TestStrtokPerThread in test_x64_hybrid). The main
+        // thread goes on through strtok, atof, GetComputerNameW, ___lc_codepage_func, AreFileApisANSI, iswalpha / isspace / isalpha /
+        // isalnum / toupper and a long towlower loop (0x140852a7c), RtlSizeHeap, GetModuleHandleExW, and then EnterCriticalSection
+        // (0x1430058ac) / LeaveCriticalSection (0x143005bbd). New stop: UnhandledException 0xC0000005 at rip 0 (a CALL through a NULL
+        // pointer) on the MAIN thread after ~1,449.7M steps, 21 threads, 91,843 #UD (0xC000001D) delivered, 636 NtCreateFile,
+        // 7112/7112 _initterm. Next: find the caller of NULL (return address on the main stack) - a missing dynamic export / COM vtable slot.
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "api-ms-win-crt-string-l1-1-0.dll" && r.import_function == "strtok" &&
-                   r.import_caller_rip == 0x142585889ull && r.import_return_address == 0x14258588full);
+            assert(r.reason == X64StopReason::UnhandledException && r.exception_code == 0xC0000005u && r.rip == 0 && r.exception_address == 0);
+            assert(called("strtok") && called("atof") && called("GetComputerNameW") && called("AreFileApisANSI") && called("iswalpha") &&
+                   called("isspace") && called("isalpha") && called("isalnum") && called("toupper"));
             assert(called("ImmGetDefaultIMEWnd") && called("ImmGetContext") && called("ImmAssociateContext") && called("ImmDisableTextFrameService"));
             assert(called("GetStockObject") && called("CreatePalette") && called("GetDC") && called("SelectPalette") && called("RealizePalette"));
             assert(called("CreateDIBitmap") && called("ReleaseDC") && called("InvalidateRect") && called("CreateWindowExW") && called("ShowWindow"));
@@ -5668,7 +5677,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 1400000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps < 1500000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -8248,6 +8257,193 @@ void TestProcessTokenAndSid() {
 
 } // namespace loc
 
+// ---- UCRT string imports of AoMRT_s.exe (strtok family, wcsspn, wcspbrk, strcoll, wcscoll) ----
+namespace crtstr {
+
+constexpr uint64_t kS = kPfStr, kD = kPfStr + 0x200, kS2 = kPfStr + 0x400, kCtx = kPfStruct;
+
+std::string Narrow(PfHarness& h, int r) { return r ? h.ex.ReadCString(static_cast<uint32_t>(r), 256) : "<null>"; }
+std::string Wide(PfHarness& h, int r) {
+    if (!r) return "<null>";
+    std::string a;
+    for (uint64_t va = static_cast<uint32_t>(r);; va += 2) {
+        uint16_t c = 0;
+        assert(h.ex.ReadMem(va, &c, 2));
+        if (!c) break;
+        a.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    }
+    return a;
+}
+
+void TestStrtokFamily() {
+    PfHarness h;
+    auto tok = [&](uint64_t s, uint64_t d) { return Narrow(h, h.Call("strtok", {s, d})); };
+    auto toks = [&](uint64_t s, uint64_t d, uint64_t ctx) { return Narrow(h, h.Call("strtok_s", {s, d, ctx})); };
+    auto wtok = [&](const char* name, uint64_t s, uint64_t d, uint64_t ctx) { return Wide(h, h.Call(name, {s, d, ctx})); };
+
+    // strtok: leading and consecutive delimiters are skipped, tokens are NUL-terminated in place, NULL continues.
+    h.PutA(kD, ",; ");
+    assert(tok(0, kD) == "<null>");                 // no previous scan on this thread
+    h.PutA(kS, "  ,a,,b;;c  ");
+    assert(tok(kS, kD) == "a");
+    assert(h.ex.ReadCString(kS + 3, 8) == "a");     // the delimiter after "a" became a NUL
+    assert(tok(0, kD) == "b");
+    assert(tok(0, kD) == "c");
+    assert(tok(0, kD) == "<null>");
+    assert(tok(0, kD) == "<null>");                 // stays exhausted
+    // A new string restarts the scan; the delimiter set may change between calls.
+    h.PutA(kS, "one two:three");
+    h.PutA(kD + 8, ":");
+    h.PutA(kD + 16, " ");
+    assert(tok(kS, kD + 16) == "one");
+    assert(tok(0, kD + 8) == "two");                // not split at the space: ':' only
+    assert(tok(0, kD + 16) == "three");
+    assert(tok(0, kD + 16) == "<null>");
+    // Only delimiters, and the empty string: no token.
+    h.PutA(kS2, " ,; ");
+    assert(tok(kS2, kD) == "<null>");
+    h.PutA(kS2, "");
+    assert(tok(kS2, kD) == "<null>");
+    // Last token without a trailing delimiter, and restarting mid-scan.
+    h.PutA(kS, "solo");
+    assert(tok(kS, kD) == "solo" && tok(0, kD) == "<null>");
+    h.PutA(kS, "a,b,c");
+    assert(tok(kS, kD) == "a");
+    h.PutA(kS2, "x,y");
+    assert(tok(kS2, kD) == "x" && tok(0, kD) == "y");
+
+    // strtok_s: the continuation lives in the caller's char*.
+    assert(h.Errno() == 0);
+    h.PutA(kS, ";x;;y;");
+    assert(toks(kS, kD, kCtx) == "x");
+    assert(toks(0, kD, kCtx) == "y");
+    assert(toks(0, kD, kCtx) == "<null>");
+    assert(h.Errno() == 0);
+    // Two interleaved scans with separate contexts do not disturb each other (nor strtok's own state).
+    h.PutA(kS, "a b c");
+    h.PutA(kS2, "1 2 3");
+    h.PutA(kD, " ");
+    assert(toks(kS, kD, kCtx) == "a" && toks(kS2, kD, kCtx + 8) == "1");
+    assert(toks(0, kD, kCtx) == "b" && toks(0, kD, kCtx + 8) == "2");
+    assert(toks(0, kD, kCtx) == "c" && toks(0, kD, kCtx + 8) == "3");
+    assert(toks(0, kD, kCtx) == "<null>" && toks(0, kD, kCtx + 8) == "<null>");
+    // Invalid parameters: NULL and errno = EINVAL (no crash).
+    assert(toks(kS, 0, kCtx) == "<null>" && h.Errno() == 22);
+    assert(toks(kS, kD, 0) == "<null>");
+    assert(h.ex.WriteU64(kCtx, 0));
+    assert(toks(0, kD, kCtx) == "<null>");          // NULL string with a NULL continuation
+
+    // wcstok_s.
+    h.PutW(kD, u",; ");
+    h.PutW(kS, u" ,wa,,wb;;wc ");
+    assert(wtok("wcstok_s", kS, kD, kCtx) == "wa");
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "wb");
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "wc");
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "<null>");
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "<null>");
+    // Non-ASCII code units are compared as 16-bit values: "Ł é z".
+    h.PutW(kS, u"Ł é z");
+    h.PutW(kD, u" ");
+    assert(h.Call("wcstok_s", {kS, kD, kCtx}) == static_cast<int>(kS));
+    assert(h.Call("wcstok_s", {0, kD, kCtx}) == static_cast<int>(kS + 4));
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "z");
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "<null>");
+    assert(wtok("wcstok_s", kS, 0, kCtx) == "<null>" && h.Errno() == 22);
+    assert(h.ex.WriteU64(kCtx, 0));
+    assert(wtok("wcstok_s", 0, kD, kCtx) == "<null>");
+
+    // wcstok / _wcstok: the exported two-argument form with the per-thread continuation (3rd register ignored).
+    for (const char* name : {"wcstok", "_wcstok"}) {
+        h.PutW(kD, u"-+");
+        h.PutW(kS, u"--p+q-+-r");
+        assert(wtok(name, kS, kD, 0xDEADBEEF) == "p");
+        assert(wtok(name, 0, kD, 0xDEADBEEF) == "q");
+        assert(wtok(name, 0, kD, 0xDEADBEEF) == "r");
+        assert(wtok(name, 0, kD, 0xDEADBEEF) == "<null>");
+    }
+    // Narrow and wide continuations are independent.
+    h.PutA(kS2, "n1 n2");
+    h.PutW(kS, u"w1 w2");
+    h.PutA(kD + 0x40, " ");
+    h.PutW(kD + 0x80, u" ");
+    assert(tok(kS2, kD + 0x40) == "n1");
+    assert(wtok("wcstok", kS, kD + 0x80, 0) == "w1");
+    assert(tok(0, kD + 0x40) == "n2" && wtok("wcstok", 0, kD + 0x80, 0) == "w2");
+}
+
+void TestSpnPbrkColl() {
+    PfHarness h;
+    h.PutW(kS, u"abcabcXYZ");
+    h.PutW(kD, u"cba");
+    assert(h.Call("wcsspn", {kS, kD}) == 6);
+    h.PutW(kD, u"");
+    assert(h.Call("wcsspn", {kS, kD}) == 0);
+    h.PutW(kS, u"abc");
+    h.PutW(kD, u"cba");
+    assert(h.Call("wcsspn", {kS, kD}) == 3);        // the whole string matches
+    h.PutW(kS, u"hello world");
+    h.PutW(kD, u"ow");
+    assert(h.Call("wcspbrk", {kS, kD}) == static_cast<int>(kS + 8));  // 'o' at index 4
+    h.PutW(kD, u"xyz");
+    assert(h.Call("wcspbrk", {kS, kD}) == 0);
+    h.PutW(kD, u"");
+    assert(h.Call("wcspbrk", {kS, kD}) == 0);
+    h.PutW(kD, u"Łl");
+    assert(h.Call("wcspbrk", {kS, kD}) == static_cast<int>(kS + 4));  // 'l' at index 2
+    // strcoll / wcscoll: "C" locale, unsigned code-unit order, result normalised to -1 / 0 / 1.
+    h.PutA(kS, "abc");
+    h.PutA(kD, "abd");
+    assert(h.Call("strcoll", {kS, kD}) == -1 && h.Call("strcoll", {kD, kS}) == 1 && h.Call("strcoll", {kS, kS}) == 0);
+    h.PutA(kS, "\xE9");
+    h.PutA(kD, "z");
+    assert(h.Call("strcoll", {kS, kD}) == 1);       // 0xE9 > 'z' as unsigned bytes
+    h.PutA(kS, "ab");
+    h.PutA(kD, "abc");
+    assert(h.Call("strcoll", {kS, kD}) == -1);
+    h.PutW(kS, u"abc");
+    h.PutW(kD, u"abd");
+    assert(h.Call("wcscoll", {kS, kD}) == -1 && h.Call("wcscoll", {kD, kS}) == 1 && h.Call("wcscoll", {kS, kS}) == 0);
+    h.PutW(kS, u"Ł");
+    h.PutW(kD, u"z");
+    assert(h.Call("wcscoll", {kS, kD}) == 1);
+}
+
+// strtok state is per guest thread: a second thread neither sees nor disturbs the main thread's scan.
+void TestStrtokPerThread() {
+    constexpr uint64_t kStrA = kData + 0x400, kStrB = kData + 0x440, kDelim = kData + 0x480, kOut = kData + 0x200;
+    thr::Run run;
+    thr::RunGuest(run, [&](thr::Asm& a, auto k32, auto) {
+        assert(run.ex.WriteMem(kStrA, "a b c", 6) && run.ex.WriteMem(kStrB, "x y", 4) && run.ex.WriteMem(kDelim, " ", 2));
+        const uint64_t strtok = run.ex.AddImportTrampoline("api-ms-win-crt-string-l1-1-0.dll", "strtok");
+        const uint64_t worker = a.Function();
+        a.Call(strtok, {thr::I(0), thr::I(kDelim)});               // no scan started on this thread: NULL
+        a.StoreRax(kOut);
+        a.Call(strtok, {thr::I(kStrB), thr::I(kDelim)});           // its own scan: "x"
+        a.StoreRax(kOut + 8);
+        a.Call(strtok, {thr::I(0), thr::I(kDelim)});               // "y"
+        a.StoreRax(kOut + 16);
+        a.Return(0);
+        const uint64_t main = a.Function();
+        a.Call(strtok, {thr::I(kStrA), thr::I(kDelim)});           // main: "a"
+        a.StoreRax(kOut + 24);
+        a.Call(k32("CreateThread"), {thr::I(0), thr::I(0), thr::I(worker), thr::I(0), thr::I(0), thr::I(kOut + 0x80)});
+        a.StoreRax(kOut + 0x88);
+        a.Call(k32("WaitForSingleObject"), {thr::M(kOut + 0x88), thr::I(thr::kInf)});
+        a.Call(strtok, {thr::I(0), thr::I(kDelim)});               // main continues its own scan: "b"
+        a.StoreRax(kOut + 32);
+        a.Return(0);
+        return main;
+    });
+    assert(run.r.reason == X64StopReason::Returned);
+    assert(run.U64(kOut) == 0);
+    assert(run.ex.ReadCString(run.U64(kOut + 8), 8) == "x" && run.ex.ReadCString(run.U64(kOut + 16), 8) == "y");
+    assert(run.ex.ReadCString(run.U64(kOut + 24), 8) == "a");
+    assert(run.U64(kOut + 32) == kStrA + 2 && run.ex.ReadCString(run.U64(kOut + 32), 8) == "b");
+}
+
+} // namespace crtstr
+
+
 int main(int argc, char** argv) {
     // `test_x64_hybrid aom` runs only the slow AoMRT_s.exe cases; no argument runs everything else.
     if (argc > 1 && std::string(argv[1]) == "aom") {
@@ -8275,6 +8471,9 @@ int main(int argc, char** argv) {
     TestCpuidTopology();
     TestDirectSyscalls();
     TestPrintfFormatter();
+    crtstr::TestStrtokFamily();
+    crtstr::TestSpnPbrkColl();
+    crtstr::TestStrtokPerThread();
     TestPrintfFamily();
     TestNtFileIo();
     TestFileOps();

@@ -97,6 +97,9 @@ struct State {
     int fmode = 0;
     int new_mode = 0;
     int thread_locale = 0; // _configthreadlocale: 0 = not yet changed (reports _DISABLE_PER_THREAD_LOCALE)
+    // strtok / wcstok continuation pointers, per guest thread (the UCRT keeps them in the thread's _ptd).
+    std::mutex tok_mu;
+    std::unordered_map<uint32_t, uint64_t> tok_a, tok_w;
     uint64_t invalid_parameter_handler = 0;
     uint64_t purecall_handler = 0;
     uint64_t terminate_handler = 0;
@@ -323,6 +326,28 @@ uint64_t AllocWString(X64HybridExecutor& ex, const std::u16string& w) {
     const uint64_t va = ex.HeapAlloc(2 * (w.size() + 1), true);
     if (va) ex.WriteMem(va, w.data(), 2 * w.size());
     return va;
+}
+
+// strtok family core (UCRT __acrt_strtok_s_l / wcstok): `width` = 1 (char) or 2 (wchar_t). `str` (when non-zero)
+// starts a new scan, else `save` continues the previous one. Returns the token (0 = none) and updates `save`.
+uint64_t TokStep(X64HybridExecutor& e, unsigned width, uint64_t str, const std::u16string& delims, uint64_t& save) {
+    uint64_t p = str ? str : save;
+    if (!p) return 0;
+    auto get = [&](uint64_t va, uint32_t& c) {
+        c = 0;
+        return e.ReadMem(va, &c, width); // little-endian: the low `width` bytes
+    };
+    auto is_delim = [&](uint32_t c) { return delims.find(static_cast<char16_t>(c)) != std::u16string::npos; };
+    uint32_t c = 0;
+    while (get(p, c) && c != 0 && is_delim(c)) p += width;
+    if (c == 0) { save = p; return 0; }
+    const uint64_t token = p;
+    while (get(p, c) && c != 0 && !is_delim(c)) p += width;
+    if (c == 0) { save = p; return token; }
+    const uint32_t zero = 0;
+    e.WriteMem(p, &zero, width);
+    save = p + width;
+    return token;
 }
 
 uint64_t AllocInt(X64HybridExecutor& ex, uint32_t v) {
@@ -3313,6 +3338,31 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, at == std::string::npos ? 0 : e.Arg(0) + at);
         return true;
     });
+    reg("strcoll", [cmp_result](X64CpuState& cpu, X64HybridExecutor& e) { // "C" locale: byte-wise strcmp
+        const std::string a = e.ReadCString(e.Arg(0), 1 << 20), b = e.ReadCString(e.Arg(1), 1 << 20);
+        cmp_result(cpu, std::strcmp(a.c_str(), b.c_str()));
+        return true;
+    });
+    reg("strtok", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const std::u16string delims = Widen(e.ReadCString(e.Arg(1), 4096));
+        std::lock_guard<std::mutex> lock(st->tok_mu);
+        uint64_t& save = st->tok_a[e.CurrentThreadId()];
+        Ret(cpu, TokStep(e, 1, e.Arg(0), delims, save));
+        return true;
+    });
+    reg("strtok_s", [errno_va](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t str = e.Arg(0), dp = e.Arg(1), ctx = e.Arg(2);
+        uint64_t save = 0;
+        if (!dp || !ctx || !e.ReadU64(ctx, save) || (!str && !save)) { // invalid parameter: EINVAL, no handler call
+            e.WriteU32(errno_va(e), 22);
+            Ret(cpu, 0);
+            return true;
+        }
+        const uint64_t tok = TokStep(e, 1, str, Widen(e.ReadCString(dp, 4096)), save);
+        e.WriteU64(ctx, save);
+        Ret(cpu, tok);
+        return true;
+    });
     reg("strncpy", [](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t d = e.Arg(0), n = e.Arg(2);
         const std::string src = e.ReadCString(e.Arg(1), n);
@@ -3456,6 +3506,47 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         const std::u16string h = ReadW(e, e.Arg(0), 1 << 20), n = ReadW(e, e.Arg(1), 1 << 20);
         const size_t at = h.find(n);
         Ret(cpu, at == std::u16string::npos ? 0 : e.Arg(0) + 2 * at);
+        return true;
+    });
+    reg("wcsspn", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const std::u16string a = ReadW(e, e.Arg(0), 1 << 20), set = ReadW(e, e.Arg(1), 4096);
+        const size_t at = a.find_first_not_of(set);
+        Ret(cpu, at == std::u16string::npos ? a.size() : at);
+        return true;
+    });
+    reg("wcspbrk", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const std::u16string a = ReadW(e, e.Arg(0), 1 << 20), set = ReadW(e, e.Arg(1), 4096);
+        const size_t at = a.find_first_of(set);
+        Ret(cpu, at == std::u16string::npos ? 0 : e.Arg(0) + 2 * at);
+        return true;
+    });
+    reg("wcscoll", [wcmp, cmp_result](X64CpuState& cpu, X64HybridExecutor& e) { // "C" locale: code-unit wcscmp
+        const std::u16string a = ReadW(e, e.Arg(0), 1 << 20), b = ReadW(e, e.Arg(1), 1 << 20);
+        cmp_result(cpu, wcmp(a, b, std::max(a.size(), b.size()) + 1, false));
+        return true;
+    });
+    // wcstok: the exported UCRT symbol is the two-argument form with the per-thread continuation (the three-argument
+    // C11 form is an inline wrapper over wcstok_s in the headers); a third register is therefore never read.
+    auto wcstok_legacy = [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        const std::u16string delims = ReadW(e, e.Arg(1), 4096);
+        std::lock_guard<std::mutex> lock(st->tok_mu);
+        uint64_t& save = st->tok_w[e.CurrentThreadId()];
+        Ret(cpu, TokStep(e, 2, e.Arg(0), delims, save));
+        return true;
+    };
+    reg("wcstok", wcstok_legacy);
+    reg("_wcstok", wcstok_legacy);
+    reg("wcstok_s", [errno_va](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t str = e.Arg(0), dp = e.Arg(1), ctx = e.Arg(2);
+        uint64_t save = 0;
+        if (!dp || !ctx || !e.ReadU64(ctx, save) || (!str && !save)) {
+            e.WriteU32(errno_va(e), 22);
+            Ret(cpu, 0);
+            return true;
+        }
+        const uint64_t tok = TokStep(e, 2, str, ReadW(e, dp, 4096), save);
+        e.WriteU64(ctx, save);
+        Ret(cpu, tok);
         return true;
     });
     reg("_wcsdup", [](X64CpuState& cpu, X64HybridExecutor& e) {
