@@ -5445,10 +5445,17 @@ void TestAomRetoldPrologue() {
         // so the current directory stays the same folder it started in. With Steam reachable the new stop is
         // UnsupportedImport api-ms-win-crt-filesystem-l1-1-0.dll!_wsplitpath, called from 0x1425a6f0c (return 0x1425a6f12),
         // right after GetModuleFileNameW, 914,334,335 steps, 22 threads + main, _initterm 7112/7112.
+        // Lote 44: api-ms-win-crt-filesystem-l1-1-0 is implemented (x64_shims_crt_fs.cpp; test_x64_crt_fs): AoMRT_s.exe imports 23
+        // entries (_wsplitpath, _wsplitpath_s, _wfullpath, _wstat64, _wstat64i32, _stat64, _stat64i32, _fstat64, _fstat64i32,
+        // _waccess, _waccess_s, _access, _wmkdir, _wrmdir, _wchdir, _wunlink, _unlink, _wremove, remove, _wrename, rename,
+        // _chdrive, _lock_file / _unlock_file). _wsplitpath returns to 0x1425a6f12 and WinMain goes on through
+        // SHGetKnownFolderPath and CoTaskMemFree. With Steam reachable the new stop is UnsupportedImport
+        // api-ms-win-core-file-l1-1-0.dll!GetFileAttributesExW, called from 0x14370d1ab (return 0x14370d1b1), 914,338,271 steps.
         const bool steam_connected = r.reason == X64StopReason::UnsupportedImport;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.error.find("_wsplitpath") != std::string::npos);
+            assert(r.error.find("GetFileAttributesExW") != std::string::npos);
+            assert(called("_wsplitpath") && called("SHGetKnownFolderPath") && called("CoTaskMemFree"));
             assert(called("SetCurrentDirectoryW") && called("GetModuleFileNameW"));
             assert(called("SteamInternal_ContextInit") && called("SteamInternal_FindOrCreateUserInterface") && called("SteamInternal_CreateInterface"));
             assert(called("macky_steam_proxy_slot_009") && called("macky_steam_proxy_slot_022") && called("macky_steam_proxy_slot_002"));

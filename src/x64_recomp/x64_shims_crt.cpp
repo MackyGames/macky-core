@@ -6,6 +6,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/x64_recomp/x64_shims_crt_fs.hpp"
 #include "macky/x64_recomp/x64_shims_bugsplat.hpp"
 #include "macky/x64_recomp/x64_shims_steam_api.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
@@ -6139,6 +6140,20 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64User32AndRegistryShims(ex); // advapi32 registry + user32 window / DPI
     RegisterX64User32WindowShims(ex);      // user32 windows, messages, input, cursor, clipboard
     RegisterX64SysinfoShims(ex);           // GetLogicalProcessorInformation[Ex], processor / NUMA counts
+    {
+        // api-ms-win-crt-filesystem: splitpath / makepath / fullpath, stat, access, mkdir, unlink, rename, chdir, getcwd.
+        X64CrtFsEnv fs;
+        fs.paths = [st]() -> const GuestPathMap& { return st->paths; };
+        fs.writable = [st]() -> const std::vector<std::string>& { return st->writable; };
+        fs.cwd = [st]() { return st->current_dir; };
+        fs.set_cwd = [st](const std::string& dos) { st->current_dir = dos; };
+        fs.set_errno = [st, errno_va](X64HybridExecutor& e, int v) { e.WriteU32(errno_va(e), static_cast<uint32_t>(v)); };
+        fs.invalid_parameter = [st](X64HybridExecutor& e) {
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+        };
+        fs.trace_files = st->cfg.trace_files;
+        RegisterX64CrtFsShims(ex, std::move(fs));
+    }
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
     RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
