@@ -5088,11 +5088,13 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
+    // Steam reachable: the main thread gets past GlobalMemoryStatusEx and the anti-tamper scanner (0x1028) faults (Lote 46).
+    const bool steam_up = r.reason == X64StopReason::UnsupportedImport || r.reason == X64StopReason::UnhandledException;
     if (stats.initterm_done == 7112) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == 276 && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == (r.reason == X64StopReason::UnhandledException ? 396 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -5104,8 +5106,9 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 1438);
-        assert(exc.nt_continue == 1438 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        const uint64_t ud_total = r.reason == X64StopReason::UnhandledException ? 1449 : 1438; // Lote 46: the scanner decrypts 11 more functions
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
+        assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -5129,7 +5132,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == (r.reason == X64StopReason::UnsupportedImport ? 20u : 19u) /* Lote 42: Steam reachable, one more worker */ && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == (steam_up ? 20u : 19u) /* Lote 42: Steam reachable, one more worker */ && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5479,10 +5482,24 @@ void TestAomRetoldPrologue() {
         // end) with only C:\Users\macky writable: the install folder and the real home are never written (asserted below).
         // The new stop is UnsupportedImport api-ms-win-core-sysinfo-l1-1-0.dll!GlobalMemoryStatusEx, called from 0x1403a0c72
         // (return 0x1403a0c78), 918,879,639 steps, 22 threads + main, _initterm 7112/7112, 0 crashes.
-        const bool steam_connected = r.reason == X64StopReason::UnsupportedImport;
+        // Lote 46: api-ms-win-core-sysinfo-l1-1/2 is complete (x64_shims_sysinfo.cpp; test TestMemoryStatus). AoMRT_s.exe imports 14
+        // entries (GetSystemDirectoryW/A, GetLogicalProcessorInformation, GlobalMemoryStatusEx, GetSystemInfo, GetNativeSystemInfo,
+        // GetLocalTime, GetSystemTime, GetSystemTimeAsFileTime, GetVersionExA/W, GetComputerNameExW, GetTickCount64,
+        // GetPhysicallyInstalledSystemMemory); only GlobalMemoryStatusEx and GetPhysicallyInstalledSystemMemory were missing, plus
+        // the legacy GlobalMemoryStatus. They report the Mac's real memory (hw.memsize, host_statistics64, vm.swapusage).
+        // With Steam reachable the main thread goes on (OutputDebugStringA, SetFilePointer) and the new stop is an
+        // UnhandledException 0xC0000005 on the anti-tamper scanner thread 0x1028 at 0x14380e215, ~933.25M steps, 22 threads + main:
+        // `mov rdx, [rax+0x30]` with rax = PEB reads PEB.ProcessHeap (0 today) and `test dword [rdx+0x70], 0xfffffffd` (HEAP.Flags
+        // debugger probe) faults. 1449 #UD, 396 NtCreateFile.
+        const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.error.find("GlobalMemoryStatusEx") != std::string::npos);
+            // Lote 46: the new stop is the anti-tamper scanner thread (0x1028, start 0x143753c44) faulting at 0x14380e215
+            // (`test dword [rdx+0x70], 0xfffffffd` after `mov rdx, [rax+0x30]` with rax = the PEB): PEB.ProcessHeap is 0, so the
+            // HEAP.Flags / ForceFlags debugger probe reads address 0x70.
+            assert(r.reason == X64StopReason::UnhandledException && r.thread_id == 0x1028 && r.exception_code == 0xC0000005u &&
+                   r.rip == 0x14380e215ull);
+            assert(called("GlobalMemoryStatusEx") && called("OutputDebugStringA") && called("SetFilePointer") && called("_localtime64") && called("asctime"));
             assert(called("GetFileAttributesExW") && called("CreateDirectoryW") && called("CreateFileW"));
             {   // the profile was built under the scratch folder; the install folder got nothing
                 namespace fs = std::filesystem;
@@ -5533,7 +5550,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 925000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps < 945000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -6054,6 +6071,68 @@ void TestCpuTopology() {
                 hlo, hhi, hl2);
     assert(hl == std::min<uint32_t>(64, hsys) && hl >= hc && hc >= 1);
     std::cout << "[x64_hybrid] GetLogicalProcessorInformation[Ex] and processor counts OK" << std::endl;
+}
+
+// GlobalMemoryStatusEx / GlobalMemoryStatus / GetPhysicallyInstalledSystemMemory called from the guest (real host numbers).
+void TestMemoryStatus() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+    auto call = [&](const char* fn, std::initializer_list<uint64_t> args) {
+        return ex.CallGuest(ex.AddImportTrampoline("api-ms-win-core-sysinfo-l1-1-0.dll", fn), args);
+    };
+    auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+    const uint64_t kBuf = kData + 0x200;
+    auto q = [&](uint64_t off) { uint64_t v = 0; ex.ReadU64(kBuf + off, v); return v; };
+
+    ex.WriteU32(kBuf, 64);
+    assert(call("GlobalMemoryStatusEx", {kBuf}) == 1);
+    uint32_t len = 0, load = 999;
+    ex.ReadU32(kBuf, len);
+    ex.ReadU32(kBuf + 4, load);
+    assert(len == 64 && load <= 100);
+    const uint64_t total = q(0x08), avail = q(0x10);
+    assert(total >= (1ull << 30) && total % 4096 == 0);
+    assert(avail > 0 && avail <= total);
+    assert(q(0x18) >= total && q(0x20) <= q(0x18) && q(0x20) >= avail);
+    assert(q(0x28) == 0x00007FFFFFFE0000ull && q(0x30) <= q(0x28) && q(0x30) > 0);
+    assert(q(0x38) == 0);
+    // the percentage is the used fraction of the physical memory
+    assert(load == static_cast<uint32_t>((total - avail) * 100 / total));
+
+    // dwLength != 64 and NULL: FALSE + ERROR_INVALID_PARAMETER, buffer untouched
+    for (uint32_t bad : {0u, 32u, 56u, 63u, 65u, 128u}) {
+        ex.WriteU32(kBuf, bad);
+        ex.WriteU32(E::kTebVa + 0x68, 0);
+        assert(call("GlobalMemoryStatusEx", {kBuf}) == 0 && last_error() == 87);
+        uint32_t still = 0;
+        ex.ReadU32(kBuf, still);
+        assert(still == bad);
+    }
+    ex.WriteU32(E::kTebVa + 0x68, 0);
+    assert(call("GlobalMemoryStatusEx", {0}) == 0 && last_error() == 87);
+
+    // GlobalMemoryStatus: legacy 56-byte layout, same invariants
+    call("GlobalMemoryStatus", {kBuf});
+    ex.ReadU32(kBuf, len);
+    assert(len == 56 && q(8) >= (1ull << 30) && q(16) <= q(8) && q(0x28) == 0x00007FFFFFFE0000ull);
+    call("GlobalMemoryStatus", {0}); // NULL: no-op, no crash
+
+    // GetPhysicallyInstalledSystemMemory: kilobytes, consistent with ullTotalPhys
+    ex.WriteU64(kBuf, 0);
+    assert(call("GetPhysicallyInstalledSystemMemory", {kBuf}) == 1);
+    assert(q(0) * 1024 == total);
+    ex.WriteU32(E::kTebVa + 0x68, 0);
+    assert(call("GetPhysicallyInstalledSystemMemory", {0}) == 0 && last_error() == 87);
+    std::printf("[x64_hybrid]   host memory: %llu MiB total, %llu MiB available, load %u%%\n",
+                static_cast<unsigned long long>(total >> 20), static_cast<unsigned long long>(avail >> 20), load);
+    std::cout << "[x64_hybrid] GlobalMemoryStatus[Ex] and GetPhysicallyInstalledSystemMemory OK" << std::endl;
 }
 
 // iphlpapi (GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable) called from the guest, against a synthetic
@@ -7880,6 +7959,7 @@ int main(int argc, char** argv) {
     rnd::TestVirtualAllocAfterFixedReservation();
     exc::TestExceptions();
     TestCpuTopology();
+    TestMemoryStatus();
     TestConsoleCtrlHandler();
     TestProcessMemory();
     TestPowerRequest();
