@@ -196,6 +196,7 @@ struct State {
         std::unordered_set<uint64_t> woken;
     };
     std::unordered_map<uint64_t, CondVar> condvars;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint64_t, uint64_t>>> cnd_at_exit; // thread id -> (cnd, mtx) to notify at exit
     std::unordered_map<uint64_t, std::shared_ptr<KObject>> section_views; // view base -> section
     uint64_t NewHandle(std::shared_ptr<KObject> obj) {
         const uint64_t h = next_handle;
@@ -4770,6 +4771,68 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             code = o->exit_code;
         }
         Ret(cpu, e.WriteU32(e.Arg(1), code) ? 1 : 0);
+        return true;
+    });
+    // msvcp140 <xthreads.h> thread handles. _Thrd_t is { HANDLE _Hnd; unsigned _Id; } (16 bytes, so the x64 ABI passes a
+    // POINTER to the caller's copy in rcx). _Thrd_result: 0 success, 4 error. Both close the handle exactly like CloseHandle.
+    reg("_Thrd_detach", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint64_t h = 0;
+        auto it = e.ReadU64(e.Arg(0), h) ? st->handles.find(h) : st->handles.end();
+        if (it == st->handles.end() || st->Protected(h)) { Ret(cpu, 4); return true; }
+        --it->second->refs;
+        st->DropHandle(it);
+        Ret(cpu, 0);
+        return true;
+    });
+    // _Thrd_join(_Thrd_t* thr, int* code): waits (INFINITE) for the thread, stores its exit code, closes the handle.
+    reg("_Thrd_join", [st, get_obj, wait_handles](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint64_t h = 0;
+        if (!e.ReadU64(e.Arg(0), h)) { Ret(cpu, 4); return true; }
+        const uint64_t code_va = e.Arg(1);
+        auto o = get_obj(h);
+        if (!o || o->kind != State::KObject::Thread) { Ret(cpu, 4); return true; }
+        if (!wait_handles(cpu, e, {h}, false, 0xFFFFFFFFu, "_Thrd_join")) return false; // deadlock: stop the run
+        if (cpu.gpr[X64CpuState::RAX] != 0) { Ret(cpu, 4); return true; } // not WAIT_OBJECT_0
+        if (code_va) e.WriteU32(code_va, o->exit_code);
+        auto it = st->handles.find(h);
+        if (it != st->handles.end()) { --it->second->refs; st->DropHandle(it); }
+        Ret(cpu, 0);
+        return true;
+    });
+    // 100 ns ticks since 1970-01-01 UTC (std::chrono::system_clock).
+    reg("_Xtime_get_ticks", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, e.SystemFileTime() - 116444736000000000ull);
+        return true;
+    });
+    // notify_all_at_thread_exit: the (cnd, mtx) pairs a thread registered. _Cnd_do_broadcast_at_thread_exit (called by the
+    // std::thread start routine after the user function) unlocks each mutex the thread still owns and broadcasts.
+    reg("_Cnd_register_at_thread_exit", [st](X64CpuState&, X64HybridExecutor& e) {
+        st->cnd_at_exit[e.CurrentThreadId()].push_back({e.Arg(0), e.Arg(1)});
+        return true;
+    });
+    reg("_Cnd_unregister_at_thread_exit", [st](X64CpuState&, X64HybridExecutor& e) {
+        auto it = st->cnd_at_exit.find(e.CurrentThreadId());
+        if (it == st->cnd_at_exit.end()) return true;
+        auto& v = it->second;
+        for (auto r = v.begin(); r != v.end(); ++r)
+            if (r->second == e.Arg(0)) { v.erase(r); break; } // arg0 = the mutex
+        if (v.empty()) st->cnd_at_exit.erase(it);
+        return true;
+    });
+    reg("_Cnd_do_broadcast_at_thread_exit", [st](X64CpuState&, X64HybridExecutor& e) {
+        auto it = st->cnd_at_exit.find(e.CurrentThreadId());
+        if (it == st->cnd_at_exit.end()) return true;
+        const auto list = std::move(it->second);
+        st->cnd_at_exit.erase(it);
+        for (const auto& [cnd, mtx] : list) {
+            uint32_t owner = 0, count = 0;
+            if (mtx && e.ReadU32(mtx + 0x48, owner) && e.ReadU32(mtx + 0x4C, count) && count != 0 &&
+                owner == e.CurrentThreadId()) {
+                e.WriteU32(mtx + 0x4C, 0);
+                e.WriteU32(mtx + 0x48, 0xFFFFFFFFu);
+            }
+            CondWake(*st, cnd, true);
+        }
         return true;
     });
     // ---- timer queues (kernel32 / kernelbase: CreateTimerQueue and siblings) ----

@@ -3184,6 +3184,50 @@ void TestGuestThreads() {
         }
     }
 
+    // 5b. msvcp140 _Thrd_t = { HANDLE, unsigned id } (16 bytes: the x64 ABI passes a POINTER in rcx). _Thrd_join waits,
+    //     stores the exit code and closes the handle; _Thrd_detach closes it; a closed/bogus handle is _Thrd_error (4).
+    {
+        Run run;
+        RunGuest(run, [](Asm& a, auto k32, auto cpp) {
+            const uint64_t t1 = kSlots + 0x400, t2 = kSlots + 0x420, bad = kSlots + 0x440, code = kSlots + 0x460;
+            const uint64_t worker = a.Function();
+            a.Call(k32("Sleep"), {I(5)});
+            a.Return(7);
+            const uint64_t main = a.Function();
+            a.SetDword(code, 0xDEAD);
+            a.Call(k32("CreateThread"), {I(0), I(0), I(worker), I(0), I(0), I(0)});
+            a.StoreRax(t1); a.SetDword(t1 + 8, 1);
+            a.Call(cpp("_Thrd_join"), {I(t1), I(code)});
+            a.StoreRax(kSlots + 0x10);                        // 0
+            a.Call(k32("CloseHandle"), {M(t1)});
+            a.StoreRax(kSlots + 0x18);                        // 0: already closed by the join
+            a.Call(cpp("_Thrd_join"), {I(t1), I(0)});
+            a.StoreRax(kSlots + 0x20);                        // 4: handle gone
+            a.Call(k32("CreateThread"), {I(0), I(0), I(worker), I(0), I(0), I(0)});
+            a.StoreRax(t2); a.SetDword(t2 + 8, 2);
+            a.Call(cpp("_Thrd_detach"), {I(t2)});
+            a.StoreRax(kSlots + 0x28);                        // 0
+            a.Call(k32("CloseHandle"), {M(t2)});
+            a.StoreRax(kSlots + 0x30);                        // 0: detach closed it
+            a.Call(cpp("_Thrd_detach"), {I(t2)});
+            a.StoreRax(kSlots + 0x38);                        // 4
+            a.SetDword(bad, 0x7FFF0);
+            a.Call(cpp("_Thrd_detach"), {I(bad)});
+            a.StoreRax(kSlots + 0x40);                        // 4
+            a.Call(cpp("_Xtime_get_ticks"), {});
+            a.StoreRax(kSlots + 0x48);
+            a.Call(k32("Sleep"), {I(20)});                    // let the detached worker end
+            a.Return(0);
+            return main;
+        });
+        assert(run.r.reason == X64StopReason::Returned);
+        assert(run.U32(kSlots + 0x10) == 0 && run.U32(kSlots + 0x400 + 0x60) == 7);
+        assert(run.U32(kSlots + 0x18) == 0 && run.U32(kSlots + 0x20) == 4);
+        assert(run.U32(kSlots + 0x28) == 0 && run.U32(kSlots + 0x30) == 0);
+        assert(run.U32(kSlots + 0x38) == 4 && run.U32(kSlots + 0x40) == 4);
+        assert(run.U64(kSlots + 0x48) > 17000000000000000ull); // 100 ns ticks since 1970 (year 2024+)
+    }
+
     // 6. A wait no other thread can satisfy stops the run instead of hanging the host (Deadlock is reported by the
     //    main thread; here the only other thread waits on the main thread's own event).
     {
@@ -4969,7 +5013,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 18 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 19 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5277,9 +5321,16 @@ void TestAomRetoldPrologue() {
         // AppID 1934680 connects for real). Both runs end at the same new stop: UnsupportedImport msvcp140.dll!_Thrd_detach,
         // called from 0x1425ea31f (return 0x1425ea325), inside WinMain on the main thread. 917,814,227 steps in all, 1,438 #UD
         // (all NtContinue), 215,597 imports dispatched, 21,752 heap blocks, 19 threads + main (0x1050 is new), _initterm 7112/7112.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "msvcp140.dll" &&
-               r.import_function == "_Thrd_detach" &&
-               r.import_caller_rip == 0x1425ea31full && r.import_return_address == 0x1425ea325ull);
+        // Lote 41: the msvcp140 xthreads family is implemented (x64_shims_crt.cpp; section 5b of the
+        // x64 guest tests): _Thrd_detach / _Thrd_join take the 16-byte _Thrd_t BY POINTER (x64 ABI, { HANDLE, unsigned id }) and
+        // close its handle like CloseHandle, _Xtime_get_ticks, _Cnd_register/unregister/do_broadcast_at_thread_exit. AoMRT_s.exe
+        // imports _Thrd_detach, _Thrd_join, _Thrd_id, _Thrd_hardware_concurrency, _Thrd_yield, _Mtx_*, _Cnd_* and
+        // _Cnd_do_broadcast_at_thread_exit. WinMain goes on after the Steam failure: it detaches a worker, tears the window
+        // down (UnregisterClassW), joins workers, runs the thread-exit broadcast, destroys the MiniDmpSender and calls
+        // quick_exit. New stop: ExitRequested (the guest asked to end the process) at rip 0x140123aeb. about 917.9M steps in all (917,925,829-913 between runs),
+        // 1,438 #UD (all NtContinue), 7112/7112 _initterm, 19 threads + main (0x1054 is the newest).
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xFFFFFFFFull && r.rip == 0x140123aebull); // quick_exit(-1): Steam is not running
+        assert(called("_Thrd_detach") && called("_Thrd_join") && called("_Cnd_do_broadcast_at_thread_exit") && called("quick_exit"));
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         assert(called("CoInitializeEx") && called("CoInitializeSecurity") && called("CoCreateInstance"));
         assert(called("#8") || called("VariantInit"));
@@ -5326,9 +5377,9 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 20); // Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == 21); // Lote 41: a seventh worker (0x1054) after _Thrd_detach. Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == (i == 10 ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
+        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == ((i == 10 || (i >= 14 && i <= 18)) ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull);
         assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull && threads[10]->state == macky::X64Thread::State::Finished);
         assert(threads[13]->id == 0x1038 && threads[13]->start == 0x143720914ull && threads[13]->param == 3);
