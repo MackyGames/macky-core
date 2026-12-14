@@ -4923,7 +4923,7 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 3240) {
+    if (stats.initterm_done == 4109) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -5205,8 +5205,18 @@ void TestAomRetoldPrologue() {
         // msvcp140.dll!?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z (std::locale::_Init, the C++ locale runtime), called from 0x14005cac2
         // (return 0x14005cac8), on the main thread inside _initterm. 899,210,183 steps in all (885,657,672 on the main thread),
         // 1,242 #UD (all NtContinue), 184,248 imports dispatched, 21,677 heap blocks, 13 threads + main. WinMain is not reached.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "msvcp140.dll" && r.import_function == "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z" &&
-               r.import_caller_rip == 0x14005cac2ull && r.import_return_address == 0x14005cac8ull);
+        // Lote 32: the msvcp140 std::locale family is implemented (x64_shims_msvcp140_locale.cpp; test_x64_msvcp140_locale): _Init builds
+        // the classic locale (_Locimp with the ctype/codecvt/collate/time_get facets, MSVC x64 layout), the guest's locale::id
+        // objects are real guest cells (IAT slots patched), _Lockit, _Incref/_Decref, _Getcat, _Locimp_Addfac, collation helpers.
+        // AoMRT_s.exe imports 214 msvcp140 symbols (about 40 of them the locale/facet family; the iostream, ppl and xthreads rest is
+        // not part of this lot). The run goes on ~265K steps through 869 more initializers: _initterm 3240 -> 4109/7112
+        // (initializer #4110, 0x140091650). New stop: UnsupportedImport shell32.dll!CommandLineToArgvW, called from 0x140091664
+        // (return 0x14009166a), on the main thread inside _initterm. 899,473,410 steps in all (885,920,899 on the main thread),
+        // 1,242 #UD (all NtContinue), 188,741 imports dispatched, 21,691 heap blocks, 13 threads + main. WinMain is not reached.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "shell32.dll" && r.import_function == "CommandLineToArgvW" &&
+               r.import_caller_rip == 0x140091664ull && r.import_return_address == 0x14009166aull);
+        assert(called("?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z") && called("??0_Lockit@std@@QEAA@H@Z") && called("??1_Lockit@std@@QEAA@XZ") &&
+               called("?_Incref@facet@locale@std@@UEAAXXZ")); // implemented (x64_shims_msvcp140_locale.cpp)
         assert(called("?_Random_device@std@@YAIXZ")); // implemented (x64_random.cpp), called from 0x140047324
         assert(called("PowerCreateRequest") && called("PowerSetRequest") && !called("PowerClearRequest") && !called("SetThreadExecutionState"));
         assert(called("DeleteFileW")); // implemented (x64_files.cpp): the anti-tamper only probes it with empty names (ERROR_PATH_NOT_FOUND)
@@ -5225,8 +5235,8 @@ void TestAomRetoldPrologue() {
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
-        assert(stats.current_initializer == 0x14005cab0);
-        assert(stats.initterm_done == 3240 && stats.initterm_total == 7112);
+        assert(stats.current_initializer == 0x140091650);
+        assert(stats.initterm_done == 4109 && stats.initterm_total == 7112);
         assert(r.steps > 880000000ull && r.steps < 910000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));

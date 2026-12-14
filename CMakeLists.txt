@@ -137,6 +137,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_files.cpp
     src/x64_recomp/x64_time.cpp
     src/x64_recomp/x64_random.cpp
+    src/x64_recomp/x64_shims_msvcp140_locale.cpp
     src/x64_recomp/x64_exceptions.cpp
     src/x64_recomp/x64_d3d12_bridge.cpp
     src/x86_recomp/x86_lifter.cpp
@@ -909,6 +910,11 @@ if(MACKY_BUILD_TESTS)
     target_compile_options(test_x64_monitor_handle PRIVATE -UNDEBUG)
 
     add_test(NAME x64_monitor_handle COMMAND test_x64_monitor_handle)
+
+    add_executable(test_x64_msvcp140_locale tests/test_x64_msvcp140_locale.cpp)
+    target_link_libraries(test_x64_msvcp140_locale PRIVATE macky_core)
+    target_compile_options(test_x64_msvcp140_locale PRIVATE -UNDEBUG)
+    add_test(NAME x64_msvcp140_locale COMMAND test_x64_msvcp140_locale)
 
     add_executable(test_x64_version tests/test_x64_version.cpp)
     target_link_libraries(test_x64_version PRIVATE macky_core)

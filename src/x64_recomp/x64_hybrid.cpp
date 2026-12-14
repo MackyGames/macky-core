@@ -2484,6 +2484,7 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     mem_.Clear();
     trampolines_.clear();
     trampoline_by_key_.clear();
+    pe_iat_slots_.clear();
     import_log_.clear();
     image_base_ = entry_point_ = 0;
     steps_.store(0, std::memory_order_relaxed);
@@ -2540,6 +2541,15 @@ bool X64HybridExecutor::HasImportDll(const std::string& dll) const {
     return false;
 }
 
+size_t X64HybridExecutor::PatchImportSlots(const std::string& function, uint64_t value) {
+    size_t n = 0;
+    for (const auto& [slot, tramp] : pe_iat_slots_) {
+        const uint64_t idx = (tramp - kTrampolineBase) / kTrampolineStride;
+        if (idx < trampolines_.size() && trampolines_[idx].function == function && WriteU64(slot, value)) ++n;
+    }
+    return n;
+}
+
 uint64_t X64HybridExecutor::TrampolineFor(const std::string& dll, const std::string& function) const {
     auto it = trampoline_by_key_.find(ImportKey(dll, function));
     return it == trampoline_by_key_.end() ? 0 : it->second;
@@ -2572,6 +2582,7 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
     // One trampoline per (dll, function); every IAT slot of that import points at it.
     pe_import_first_ = trampolines_.size();
     imports_reported_ = false;
+    pe_iat_slots_.clear();
     for (const Pe64Import& imp : pe.Imports()) {
         std::string fn = imp.by_ordinal ? "#" + std::to_string(imp.ordinal) : imp.function_name;
         uint64_t va = NewTrampoline(imp.dll_name, fn);
@@ -2579,6 +2590,7 @@ bool X64HybridExecutor::LoadPe(const Pe64Image& pe, uint64_t stack_size) {
             error_ = "cannot bind import " + imp.dll_name + "!" + fn;
             return false;
         }
+        pe_iat_slots_.emplace_back(imp.iat_va, va);
     }
     pe_import_end_ = trampolines_.size();
     WriteU64(kPebVa + 0x10, image_base_); // PEB.ImageBaseAddress

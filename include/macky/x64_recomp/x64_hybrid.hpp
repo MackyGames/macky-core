@@ -247,6 +247,10 @@ public:
     void RegisterImport(const std::string& name, ImportHandler handler);
     // New trampoline for (dll, function) outside any PE (synthetic tests, GetProcAddress results).
     uint64_t AddImportTrampoline(const std::string& dll, const std::string& function);
+    // Data imports (an `__imp_` slot the image reads as the ADDRESS of an object, e.g. std::locale::id): rewrites every IAT
+    // slot of the loaded PE that imports `function` (any DLL) to `value`. Returns how many slots were patched (0 when the
+    // image does not import it). Call after LoadPe; the import must not also be called as a function.
+    size_t PatchImportSlots(const std::string& function, uint64_t value);
     // True when the loaded image imports anything from `dll` (case-insensitive): the DLL counts as
     // loaded for GetModuleHandle.
     bool HasImportDll(const std::string& dll) const;
@@ -693,6 +697,7 @@ private:
     std::unordered_map<std::string, uint64_t> trampoline_by_key_; // "dll!func" -> VA
     std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
     size_t pe_import_first_ = 0, pe_import_end_ = 0; // trampolines_ range bound by LoadPe
+    std::vector<std::pair<uint64_t, uint64_t>> pe_iat_slots_; // (IAT slot VA, trampoline VA) of every PE import
     bool imports_reported_ = false;
     uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;
