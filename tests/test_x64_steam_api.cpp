@@ -47,7 +47,13 @@ struct Fake {
     void* apps_vt[10] = {};
     void* utils_vt[20] = {};
     void* friends_vt[10] = {};
-    FakeObject client{client_vt}, user_obj{user_vt}, apps_obj{apps_vt}, utils_obj{utils_vt}, friends_obj{friends_vt};
+    void* friends18_vt[4] = {};
+    void* stats_vt[8] = {};
+    FakeObject client{client_vt}, user_obj{user_vt}, apps_obj{apps_vt}, utils_obj{utils_vt}, friends_obj{friends_vt},
+        friends18_obj{friends18_vt}, stats_obj{stats_vt};
+    void (*hook)(int, const char*) = nullptr;  // SteamAPIWarningMessageHook_t the guest installed (a host thunk)
+    int stat_int_calls = 0, stat_float_calls = 0;
+    int32_t stat_int_value = 0;
     int generic_token = 0;
 } g;
 
@@ -59,6 +65,8 @@ void* GetUser(void*, int32_t, int32_t, const char* v) { return std::strcmp(v, "S
 void* GetGeneric(void*, sb::HSteamUser, sb::HSteamPipe, const char* v) {
     if (std::strcmp(v, "SteamUtils010") == 0) return &g.utils_obj;
     if (std::strcmp(v, "SteamFriends017") == 0) return &g.friends_obj;
+    if (std::strcmp(v, "SteamFriends018") == 0) return &g.friends18_obj;
+    if (std::strcmp(v, "STEAMUSERSTATS_INTERFACE_VERSION013") == 0) return &g.stats_obj;
     return &g.generic_token;
 }
 void* GetApps(void*, sb::HSteamUser, sb::HSteamPipe, const char* v) {
@@ -76,6 +84,16 @@ uint64_t FriendsSlot3(void*, const char* in, char* out, uint64_t n) {
     out[i] = 0;
     return i + n;
 }
+
+// Typed-proxy fakes (Itanium ABI, as the real steamclient.dylib): SteamClient021 slots 9 / 20 / 22, SteamUtils010 slot 4,
+// SteamFriends018 slot 0, SteamUserStats013 slots 2 / 3 (SetStat int / float: declaration order).
+void* GetUtilsFn(void*, sb::HSteamPipe, const char* v) { return std::strcmp(v, "SteamUtils010") == 0 ? &g.utils_obj : nullptr; }
+void RunFrameFn(void*) { if (g.hook) g.hook(2, "careful"); }
+void SetWarningHookFn(void*, void (*fn)(int, const char*)) { g.hook = fn; }
+const char* GetIPCountryFn(void*) { static const char kCountry[] = "CO"; return kCountry; }
+const char* GetPersonaNameFn(void*) { static const char kName[] = "Player One"; return kName; }
+bool SetStatIntFn(void*, const char*, int32_t v) { ++g.stat_int_calls; g.stat_int_value = v; return true; }
+bool SetStatFloatFn(void*, const char*, float) { ++g.stat_float_calls; return true; }
 
 void* FakeCreateInterface(const char* v, int32_t*) {
     if (!g.create_ok) return nullptr;
@@ -104,7 +122,15 @@ void ResetFake() {
     g.client_vt[2] = reinterpret_cast<void*>(ConnectGlobal);
     g.client_vt[4] = reinterpret_cast<void*>(ReleaseUser);
     g.client_vt[5] = reinterpret_cast<void*>(GetUser);
+    g.client_vt[9] = reinterpret_cast<void*>(GetUtilsFn);
     g.client_vt[12] = reinterpret_cast<void*>(GetGeneric);
+    g.client_vt[20] = reinterpret_cast<void*>(RunFrameFn);
+    g.client_vt[22] = reinterpret_cast<void*>(SetWarningHookFn);
+    g.hook = nullptr; g.stat_int_calls = 0; g.stat_float_calls = 0; g.stat_int_value = 0;
+    g.utils_vt[4] = reinterpret_cast<void*>(GetIPCountryFn);
+    g.friends18_vt[0] = reinterpret_cast<void*>(GetPersonaNameFn);
+    g.stats_vt[2] = reinterpret_cast<void*>(SetStatIntFn);
+    g.stats_vt[3] = reinterpret_cast<void*>(SetStatFloatFn);
     g.client_vt[15] = reinterpret_cast<void*>(GetApps);
     g.client_vt[23] = reinterpret_cast<void*>(ShutdownIfClosed);
     g.user_vt[1] = reinterpret_cast<void*>(BLoggedOn);
@@ -129,6 +155,9 @@ struct Calls {
     uint64_t run_this = 0, run_result_this = 0, ctx_arg = 0;
     std::vector<uint8_t> run_param, result_param;
     uint64_t result_io = 99, result_call = 0;
+    int warn = 0;
+    uint64_t warn_severity = 0;
+    std::string warn_text;
 } calls;
 
 struct Guest {
@@ -166,6 +195,10 @@ struct Guest {
             calls.result_param.assign(12, 0);
             e.ReadMem(e.Arg(1), calls.result_param.data(), 12);
             calls.result_io = e.Arg(2) & 0xFF; calls.result_call = e.Arg(3);
+            return true;
+        });
+        ex.RegisterImport("test_warn", [](X64CpuState&, X64HybridExecutor& e) {
+            ++calls.warn; calls.warn_severity = e.Arg(0) & 0xFFFFFFFFull; calls.warn_text = e.ReadCString(e.Arg(1));
             return true;
         });
         ex.RegisterImport("test_size16", [](X64CpuState& cpu, X64HybridExecutor&) { cpu.gpr[X64CpuState::RAX] = 16; return true; });
@@ -412,6 +445,78 @@ void TestInterfaceProxy() {
     std::printf("[x64_steam_api] interface proxy ok\n");
 }
 
+// Typed marshaling of the interfaces AoM asks for (SteamClient021, SteamUser023, SteamUtils010): sub-interfaces wrapped in a
+// guest proxy, const char* copied into guest memory, CSteamID returned through the MSVC hidden pointer, overloads in MSVC order
+// and the guest warning hook forwarded through a host thunk.
+void TestTypedProxy() {
+    const fs::path dir = MakeDir("1934680");
+    ResetEnv(dir);
+    Guest gu(dir.string());
+    assert(gu.Call("SteamAPI_Init", {}) == 1);
+    auto slot_fn = [&](uint64_t proxy, int slot) {
+        uint64_t vt = 0, fn = 0;
+        assert(gu.ex.ReadU64(proxy, vt) && gu.ex.ReadU64(vt + 8 * static_cast<uint64_t>(slot), fn));
+        return fn;
+    };
+    auto call = [&](uint64_t proxy, int slot, std::initializer_list<uint64_t> a) {  // up to 3 arguments, the rest zero
+        uint64_t v[3] = {};
+        std::copy(a.begin(), a.end(), v);
+        const uint64_t r = gu.ex.CallGuest(slot_fn(proxy, slot), {proxy, v[0], v[1], v[2]});
+        assert(!gu.ex.GuestCallFailed());
+        return r;
+    };
+    const uint64_t client = gu.Call("SteamInternal_CreateInterface", {gu.Str("SteamClient021")});
+    assert(client != 0);
+
+    // (a) A method that returns another interface: ISteamClient::GetISteamUtils (slot 9) -> a NEW guest proxy of the version asked.
+    const uint64_t utils = call(client, 9, {7, gu.Str("SteamUtils010")});
+    assert(utils != 0 && utils != client);
+    assert(gu.Call("SteamInternal_FindOrCreateUserInterface", {3, gu.Str("SteamUtils010")}) == utils);  // same native -> same proxy
+    assert(call(client, 9, {7, gu.Str("SteamUtils999")}) == 0);  // the native client has no such version: honest null
+    assert((call(utils, 9, {}) & 0xFFFFFFFFull) == 1934680);  // GetAppID, through the wrapped proxy
+    // ISteamClient::GetISteamUser (slot 5): (user, pipe, version).
+    const uint64_t user = call(client, 5, {3, 7, gu.Str("SteamUser023")});
+    assert(user != 0 && user != utils);
+    assert((call(user, 1, {}) & 0xFF) == 1);  // BLoggedOn: a bool, masked to its byte
+
+    // (c) CSteamID (an 8-byte class with constructors): MSVC x64 passes a hidden pointer in rdx and returns it in rax; the
+    // Itanium ARM64 native returns the id in x0.
+    const uint64_t sret = kData + 0x6000;
+    gu.ex.WriteU64(sret, 0);
+    const uint64_t r_id = call(user, 2, {sret});
+    assert(r_id == sret);
+    uint64_t id = 0;
+    assert(gu.ex.ReadU64(sret, id) && id == 76561198000000001ull);
+
+    // (b) const char*: the native pointer is host memory; the guest gets a copy in its own heap, reused for the same getter.
+    const uint64_t country = call(utils, 4, {});  // ISteamUtils::GetIPCountry
+    assert(country != 0 && country >= 0x10000);
+    assert(gu.ex.Memory().IsMapped(country, 3) && gu.ex.ReadCString(country) == "CO");
+    assert(call(utils, 4, {}) == country);
+    const uint64_t friends = gu.Call("SteamInternal_FindOrCreateUserInterface", {3, gu.Str("SteamFriends018")});
+    assert(friends != 0);
+    const uint64_t persona = call(friends, 0, {});  // ISteamFriends::GetPersonaName
+    assert(gu.ex.ReadCString(persona) == "Player One" && persona != country);
+
+    // Overloads: MSVC lays SetStat(float) before SetStat(int); the native (Itanium) order is int, then float.
+    const uint64_t stats = gu.Call("SteamInternal_FindOrCreateUserInterface", {3, gu.Str("STEAMUSERSTATS_INTERFACE_VERSION013")});
+    assert(stats != 0);
+    assert(call(stats, 3, {gu.Str("kills"), 42}) == 1);  // MSVC slot 3 = SetStat(const char*, int32)
+    assert(g.stat_int_calls == 1 && g.stat_float_calls == 0 && g.stat_int_value == 42);
+    assert(call(stats, 2, {gu.Str("distance"), 0}) == 1);  // MSVC slot 2 = SetStat(const char*, float)
+    assert(g.stat_int_calls == 1 && g.stat_float_calls == 1);
+
+    // SteamAPIWarningMessageHook_t: the guest function cannot be called by the native client; a host thunk forwards it.
+    assert(g.hook == nullptr);
+    call(client, 22, {gu.Tramp("test_warn", "test.dll")});
+    assert(g.hook != nullptr);
+    call(client, 20, {});  // RunFrame: the native client warns from inside the call
+    assert(calls.warn == 1 && calls.warn_severity == 2 && calls.warn_text == "careful");
+    call(client, 22, {0});  // clearing the hook
+    assert(g.hook == nullptr);
+    std::printf("[x64_steam_api] typed interface proxy ok\n");
+}
+
 } // namespace
 
 int main() {
@@ -420,6 +525,7 @@ int main() {
     TestContextInit();
     TestCallbacks();
     TestInterfaceProxy();
+    TestTypedProxy();
     sb::SteamAPI_Shutdown();
     std::printf("[x64_steam_api] all ok\n");
     return 0;

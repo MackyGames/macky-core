@@ -5013,7 +5013,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 19 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == (r.reason == X64StopReason::UnsupportedImport ? 20u : 19u) /* Lote 42: Steam reachable, one more worker */ && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5329,9 +5329,27 @@ void TestAomRetoldPrologue() {
         // down (UnregisterClassW), joins workers, runs the thread-exit broadcast, destroys the MiniDmpSender and calls
         // quick_exit. New stop: ExitRequested (the guest asked to end the process) at rip 0x140123aeb. about 917.9M steps in all (917,925,829-913 between runs),
         // 1,438 #UD (all NtContinue), 7112/7112 _initterm, 19 threads + main (0x1054 is the newest).
-        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xFFFFFFFFull && r.rip == 0x140123aebull); // quick_exit(-1): Steam is not running
-        assert(called("_Thrd_detach") && called("_Thrd_join") && called("_Cnd_do_broadcast_at_thread_exit") && called("quick_exit"));
+        // Lote 42: the typed steam_api64 proxy (x64_steam_api_methods.inc, generated from the SDK headers) marshals the three
+        // interfaces AoM asks for right after SteamInternal_SteamAPI_Init: SteamUtils010::GetAppID (vtable slot 9, ISteamUtils),
+        // SteamClient021::SetWarningMessageHook (slot 22; the guest hook is forwarded through a host thunk) and
+        // SteamUser023::GetSteamID (slot 2; MSVC returns the CSteamID class through a hidden pointer in rdx, Itanium returns
+        // it in x0, which used to be handed to the guest as a pointer: the old 0xC0000005). Steam open with a license (the
+        // game's AppID in the environment: SteamAppId=1934680) and ctest without it end in different places:
+        //  - Steam reachable: WinMain goes on and stops at UnsupportedImport kernel32 SetCurrentDirectoryW (from 0x140158857,
+        //    return 0x14015885d), 914,333,691 steps, 22 threads + main (0x1054 and 0x1058 are created, 0x1050 finished).
+        //  - Steam closed / no AppID: SteamInternal_SteamAPI_Init fails honestly and the game quick_exit(-1)s at 0x140123aeb.
+        const bool steam_connected = r.reason == X64StopReason::UnsupportedImport;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
+        if (steam_connected) {
+            assert(r.error.find("SetCurrentDirectoryW") != std::string::npos);
+            assert(called("SteamInternal_ContextInit") && called("SteamInternal_FindOrCreateUserInterface") && called("SteamInternal_CreateInterface"));
+            assert(called("macky_steam_proxy_slot_009") && called("macky_steam_proxy_slot_022") && called("macky_steam_proxy_slot_002"));
+            assert(!called("__C_specific_handler") && !called("_seh_filter_exe")); // no more 0xC0000005 after GetSteamID
+            assert(called("_Thrd_detach"));
+        } else {
+            assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xFFFFFFFFull && r.rip == 0x140123aebull); // quick_exit(-1): Steam is not running
+            assert(called("_Thrd_detach") && called("_Thrd_join") && called("_Cnd_do_broadcast_at_thread_exit") && called("quick_exit"));
+        }
         assert(called("CoInitializeEx") && called("CoInitializeSecurity") && called("CoCreateInstance"));
         assert(called("#8") || called("VariantInit"));
         assert(called("timeBeginPeriod") && called("SetThreadPriority") && called("SetThreadDescription"));
@@ -5377,9 +5395,9 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 21); // Lote 41: a seventh worker (0x1054) after _Thrd_detach. Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == (steam_connected ? 22u : 21u)); // Lote 41: a seventh worker (0x1054) after _Thrd_detach. Lote 40: a sixth worker (0x1050, start 0x1425ea460) after SteamInternal_SteamAPI_Init. Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == ((i == 10 || (i >= 14 && i <= 18)) ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
+        if (!steam_connected) for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == ((i == 10 || (i >= 14 && i <= 18)) ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull);
         assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull && threads[10]->state == macky::X64Thread::State::Finished);
         assert(threads[13]->id == 0x1038 && threads[13]->start == 0x143720914ull && threads[13]->param == 3);
