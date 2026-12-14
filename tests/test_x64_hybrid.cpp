@@ -4721,8 +4721,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 829);
-        assert(exc.nt_continue == 829 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 891);
+        assert(exc.nt_continue == 891 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4746,7 +4746,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 7 && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 8 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -4957,7 +4957,16 @@ void TestAomRetoldPrologue() {
         // after a memset at 0x143771f4d), the hash-resolved API-pointer pattern again (the export it looks up is missing).
         // 865,519,090 steps in all (852,495,514 on the main thread), 829 #UD (all NtContinue) + 1 C0000005, 166,757
         // imports dispatched, 21,605 heap blocks. _initterm: 2029/7112, still in #2030 (0x14011aecc).
-        assert(r.reason == X64StopReason::UnhandledException && r.error.find("unhandled exception 0xc0000005 at 0x0") != std::string::npos);
+        // Lote 28: the wrapper at 0x1438c4058 resolves user32!EnumDisplayDevicesW (FNV-1a 64 hash 0x27ec59b77a77ed0a; its sibling
+        // 0x1438c4236 is EnumDisplayMonitors, 0xec021e23b935c679). The EnumDisplayDevices / EnumDisplaySettings family
+        // (A/W, Ex) is implemented (x64_shims_monitor_handle.cpp, test_x64_monitor_handle) and published lazily in user32 at
+        // the first EnumDisplayMonitors. The call now returns (user32!EnumDisplayDevicesW, then wcsncpy_s) and the run goes on
+        // ~23.5M steps. New stop: UnsupportedImport kernelbase.dll!DeleteFileW, called from 0x1438d0045 (return 0x1438d0048),
+        // on the main thread inside _initterm. 889,006,810 steps in all (875,753,398 on the main thread), 891 #UD (all
+        // NtContinue), 0 C0000005, 167,672 imports dispatched, 21,650 heap blocks, 9 threads + main (new: 0x1028, start 0x143753c44), _initterm still 2029/7112
+        // (#2030, 0x14011aecc).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "DeleteFileW" && r.import_caller_rip == 0x1438d0045ull);
+        assert(called("EnumDisplayDevicesW"));
         assert(!called("ReadProcessMemory") && !called("_seh_filter_exe")); // only its first 16 bytes are read, never called
         assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
         assert(called("MultiByteToWideChar"));
@@ -4974,7 +4983,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 860000000ull && r.steps < 870000000ull); // every thread
+        assert(r.steps > 880000000ull && r.steps < 900000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4988,9 +4997,10 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 9); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
+        assert(threads.size() == 10); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull && threads[9]->wait_what.find("0x170") != std::string::npos);
         assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Blocked); // the timer queue's worker, back to waiting
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);

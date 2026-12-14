@@ -7,6 +7,8 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -109,7 +111,10 @@ int main() {
     // are published at that same moment, not before (the user32 module may not even exist yet).
     const char* const kLazyUser32[] = {"GetShellWindow", "GetWindowThreadProcessId", "IsWindowVisible", "GetParent", "GetAncestor",
                                        "GetWindow", "CallWindowProcA", "CallWindowProcW", "GetWindowTextA", "GetDesktopWindow",
-                                       "GetForegroundWindow", "ShowWindow"};
+                                       "GetForegroundWindow", "ShowWindow",
+                                       // wrapper 0x1438c4058 resolves EnumDisplayDevicesW (FNV-1a 0x27ec59b77a77ed0a)
+                                       "EnumDisplayDevicesA", "EnumDisplayDevicesW", "EnumDisplaySettingsA", "EnumDisplaySettingsW",
+                                       "EnumDisplaySettingsExA", "EnumDisplaySettingsExW"};
     auto user32_has = [&](const char* fn) { return ex.LoaderModuleBase("user32.dll") != 0 && exports("user32.dll", fn); };
     for (const char* fn : kLazyUser32) assert(!user32_has(fn));
     // ntdll!LdrRegisterDllNotification / LdrUnregisterDllNotification: lazy too (Ldr*, so no effect on Nt*/Zw* numbering).
@@ -166,6 +171,105 @@ int main() {
         assert(g.U32("EnumDisplayMonitors", {0, rc_va, kCode + 0x100, cb_log}) == 1);
         assert(g.R64(cb_log) >= 1 && g.R64(cb_log + 8) == outs[0].monitor);
         assert(g.U32("EnumDisplayMonitors", {0, 0, 0, 0}) == 0); // no callback
+    }
+
+    // ---- EnumDisplayDevices / EnumDisplaySettings (the anti-tamper's wrapper 0x1438c4058 -> EnumDisplayDevicesW) ----
+    {
+        const uint64_t dd = kData + 0x5000, dm = kData + 0x5400, nm = kData + 0x5C00;
+        auto wstr = [&](uint64_t at, const std::string& v) {
+            for (size_t i = 0; i <= v.size(); ++i) { const uint16_t c = i < v.size() ? uint16_t(v[i]) : uint16_t(0); ex.WriteMem(at + 2 * i, &c, 2); }
+        };
+        auto rw = [&](uint64_t at, size_t chars) {
+            std::string r;
+            for (size_t i = 0; i < chars; ++i) { uint16_t c = 0; ex.ReadMem(at + 2 * i, &c, 2); if (!c) break; r.push_back(char(c)); }
+            return r;
+        };
+        auto setcb = [&](uint32_t cb) { ex.WriteU32(dd, cb); };
+        // Adapters: one per DXGI output, primary flagged. DISPLAY_DEVICEW is 840 bytes.
+        for (size_t i = 0; i < outs.size(); ++i) {
+            for (uint64_t k = 0; k < 840; k += 8) ex.WriteU64(dd + k, ~0ull);
+            setcb(840);
+            assert(g.U32("EnumDisplayDevicesW", {0, i, dd, 0}) == 1);
+            assert(g.R32(dd) == 840 && rw(dd + 4, 32) == outs[i].device_name && rw(dd + 68, 128) == "Apple GPU");
+            assert(g.R32(dd + 324) == (i == 0 ? 5u : 1u));
+            assert(rw(dd + 328, 128).rfind("PCI\\VEN_106B", 0) == 0 && rw(dd + 584, 128).find("\\Control\\Video\\") != std::string::npos);
+        }
+        // End of the list: FALSE, last error untouched.
+        ex.WriteU32(ex.Teb() + 0x68, 0x1234);
+        assert(g.U32("EnumDisplayDevicesW", {0, outs.size(), dd, 0}) == 0 && g.LastError() == 0x1234);
+        // Monitor of an adapter, by wide and by ANSI name; EDD_GET_DEVICE_INTERFACE_NAME changes DeviceID.
+        wstr(nm, outs[0].device_name);
+        setcb(840);
+        assert(g.U32("EnumDisplayDevicesW", {nm, 0, dd, 0}) == 1);
+        assert(rw(dd + 4, 32) == outs[0].device_name + "\\Monitor0" && rw(dd + 68, 128) == "Generic PnP Monitor" && g.R32(dd + 324) == 3);
+        assert(rw(dd + 328, 128).rfind("MONITOR\\DEFAULT_MONITOR\\", 0) == 0);
+        assert(g.U32("EnumDisplayDevicesW", {nm, 0, dd, 1}) == 1 && rw(dd + 328, 128).rfind("\\\\?\\DISPLAY#Default_Monitor#", 0) == 0);
+        assert(g.U32("EnumDisplayDevicesW", {nm, 1, dd, 0}) == 0);   // only one monitor per adapter
+        std::string lower = outs[0].device_name;
+        for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
+        const uint64_t an = kData + 0x5D00;
+        ex.WriteMem(an, lower.c_str(), lower.size() + 1);
+        setcb(424);                                                    // DISPLAY_DEVICEA is 424 bytes
+        assert(g.U32("EnumDisplayDevicesA", {an, 0, dd, 0}) == 1);
+        assert(ex.ReadCString(dd + 4, 32) == outs[0].device_name + "\\Monitor0" && g.R32(dd + 164) == 3);
+        assert(ex.ReadCString(dd + 36, 128) == "Generic PnP Monitor");
+        assert(ex.ReadCString(dd + 296, 128).find("\\Control\\Class\\") != std::string::npos);
+        assert(g.U32("EnumDisplayDevicesA", {0, 0, dd, 0}) == 1 && ex.ReadCString(dd + 4, 32) == outs[0].device_name);
+        // Errors: bad cb / NULL structure / unknown device -> FALSE with ERROR_INVALID_PARAMETER.
+        ex.WriteU32(ex.Teb() + 0x68, 0);
+        setcb(16);
+        assert(g.U32("EnumDisplayDevicesA", {0, 0, dd, 0}) == 0 && g.LastError() == 87);
+        ex.WriteU32(ex.Teb() + 0x68, 0);
+        assert(g.U32("EnumDisplayDevicesA", {0, 0, 0, 0}) == 0 && g.LastError() == 87);
+        ex.WriteU32(ex.Teb() + 0x68, 0);
+        setcb(424);
+        ex.WriteMem(an, "\\\\.\\NOPE9", 10);
+        assert(g.U32("EnumDisplayDevicesA", {an, 0, dd, 0}) == 0 && g.LastError() == 87);
+        // The api-set name resolves to the same shim.
+        setcb(424);
+        assert(static_cast<uint32_t>(g.Call("api-ms-win-ntuser-sysparams-l1-1-0.dll", "EnumDisplayDevicesA", {0, 0, dd, 0})) == 1);
+
+        // EnumDisplaySettingsW (DEVMODEW, 220 bytes): current mode, then the mode list.
+        const auto& o0 = outs[0];
+        auto hz = [](const macky::dxgi::DXGI_RATIONAL& r) { return r.Denominator ? (r.Numerator + r.Denominator / 2) / r.Denominator : 60u; };
+        for (uint64_t k = 0; k < 224; k += 8) ex.WriteU64(dm + k, ~0ull);
+        assert(g.U32("EnumDisplaySettingsW", {0, uint64_t(uint32_t(-1)), dm, 0}) == 1);
+        assert(rw(dm, 32) == o0.device_name);
+        uint16_t spec = 0; ex.ReadMem(dm + 64, &spec, 2);
+        assert(spec == 0x0401);
+        uint16_t sz = 0; ex.ReadMem(dm + 68, &sz, 2);
+        assert(sz == 220);
+        const uint32_t fields = g.R32(dm + 72);
+        assert((fields & 0x5C0000) == 0x5C0000 && (fields & 0x20) && (fields & 0x80));
+        assert(int32_t(g.R32(dm + 76)) == o0.left && int32_t(g.R32(dm + 80)) == o0.top && g.R32(dm + 84) == 0);
+        assert(g.R32(dm + 168) == 32 && g.R32(dm + 172) == o0.width && g.R32(dm + 176) == o0.height && g.R32(dm + 184) == hz(o0.refresh));
+        assert(g.U32("EnumDisplaySettingsW", {0, uint64_t(uint32_t(-2)), dm, 0}) == 1 && g.R32(dm + 172) == o0.width);
+        // Mode list: unique (w, h, hz), ends with FALSE and the last error untouched, 32 bpp, no position.
+        uint32_t n = 0;
+        std::vector<std::array<uint32_t, 3>> seen;
+        ex.WriteU32(ex.Teb() + 0x68, 0x4321);
+        for (;; ++n) {
+            if (g.U32("EnumDisplaySettingsExW", {nm, n, dm, 0}) == 0) break;
+            std::array<uint32_t, 3> m{g.R32(dm + 172), g.R32(dm + 176), g.R32(dm + 184)};
+            assert(g.R32(dm + 168) == 32 && (g.R32(dm + 72) & 0x20) == 0 && m[0] && m[1] && m[2]);
+            assert(std::find(seen.begin(), seen.end(), m) == seen.end());
+            seen.push_back(m);
+            assert(n < 100000);
+        }
+        assert(n >= 1 && g.LastError() == 0x4321);
+        // ANSI form (DEVMODEA, 156 bytes) with the same first mode; a name of another case still matches.
+        assert(g.U32("EnumDisplaySettingsExW", {nm, 0, dm, 0}) == 1);
+        const uint64_t da = kData + 0x6000;
+        assert(g.U32("EnumDisplaySettingsA", {an, 0, da, 0}) == 0 && g.LastError() == 87); // "\\.\NOPE9"
+        ex.WriteMem(an, lower.c_str(), lower.size() + 1);
+        assert(g.U32("EnumDisplaySettingsA", {an, 0, da, 0}) == 1);
+        uint16_t sa = 0; ex.ReadMem(da + 36, &sa, 2);
+        assert(sa == 156 && ex.ReadCString(da, 32) == o0.device_name);
+        assert(g.R32(da + 104) == 32 && g.R32(da + 108) == g.R32(dm + 172) && g.R32(da + 112) == g.R32(dm + 176) && g.R32(da + 120) == g.R32(dm + 184));
+        assert(g.U32("EnumDisplaySettingsExA", {0, uint64_t(uint32_t(-1)), da, 4}) == 1);
+        assert(g.R32(da + 108) == o0.width && g.R32(da + 112) == o0.height && int32_t(g.R32(da + 44)) == o0.left);
+        assert(g.U32("EnumDisplaySettingsA", {0, 0, 0, 0}) == 0);        // NULL DEVMODE
+        assert(g.U32("EnumDisplaySettingsA", {0, uint64_t(uint32_t(-5)), da, 0}) == 0); // not a mode number
     }
 
     // ---- ImageNtHeader family over a minimal in-memory PE32+ (headers 0x200, one section) -----------------
