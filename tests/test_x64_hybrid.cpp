@@ -1663,6 +1663,78 @@ void TestNtSync() {
         assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, ~0ull, 0, 0, 0, 0, 0, 0, 0}) == 0xC000000D);
         assert(k32("CloseHandle", {t}) == 1);
     }
+    // 8b. NtQueryInformationThread / NtSetInformationThread: ThreadBasicInformation (0, AoMRT_s.exe's timer callback) and its
+    //     sibling classes, on the current thread (-2), a created thread and an NtOpenThread handle.
+    {
+        const uint64_t kBuf = kData + 0x500, kSelf = ~0ull - 1;
+        auto buf32 = [&](uint64_t off) { uint32_t v = 0; assert(ex.ReadU32(kBuf + off, v)); return v; };
+        auto q = [&](uint64_t h, uint32_t cls, uint32_t len, uint64_t out = kData + 0x500, uint64_t ret = kRet) {
+            return sys("NtQueryInformationThread", {h, cls, out, len, ret});
+        };
+        // Current thread: ExitStatus STILL_ACTIVE, its own TEB, CLIENT_ID {pid, tid}, process affinity, priority 8 / 8.
+        ex.WriteU32(kRet, 0);
+        assert(q(kSelf, 0, 48) == 0 && buf32(kRet - kBuf) == 48);
+        assert(buf32(0) == 0x103 && buf32(4) == 0);
+        assert(u64(kBuf + 8) == ex.CurrentThread().teb);
+        assert(u64(kBuf + 0x10) == E::kGuestProcessId && u64(kBuf + 0x18) == ex.CurrentThreadId());
+        assert(u64(kBuf + 0x20) != 0 && buf32(0x28) == 8 && buf32(0x2C) == 8);
+        // Length / pointer / handle errors.
+        ex.WriteU32(kRet, 0);
+        assert(q(kSelf, 0, 40) == 0xC0000004 && buf32(kRet - kBuf) == 48);
+        assert(q(kSelf, 0, 56) == 0xC0000004);
+        assert(q(kSelf, 17, 4) == 0xC0000004 && buf32(kRet - kBuf) == 1);
+        assert(q(kSelf, 0, 48, 0x10) == 0xC0000005);                     // unmapped buffer
+        assert(q(kSelf, 0, 48, kBuf, 0x10) == 0xC0000005);               // unmapped ReturnLength
+        assert(q(0x7777770, 0, 48) == 0xC0000008);
+        assert(q(kH + 0x7000, 0, 48) == 0xC0000008);
+        assert(sys("NtSetInformationThread", {0x7777770, 0x11, 0, 0}) == 0xC0000008);
+        // Another thread: created suspended, then opened by its CLIENT_ID.
+        assert(sys("NtCreateThreadEx", {kH, 0x1FFFFF, 0, ~0ull, kCode, 0, 1, 0, 0, 0, 0}) == 0);
+        const uint64_t t = u64(kH);
+        const uint32_t tid = static_cast<uint32_t>(k32("GetThreadId", {t}));
+        macky::X64Thread* th = ex.FindThread(tid);
+        assert(th && th->teb != 0 && th->teb != ex.CurrentThread().teb);
+        assert(q(t, 0, 48) == 0 && buf32(0) == 0x103 && u64(kBuf + 8) == th->teb);
+        assert(u64(kBuf + 0x10) == E::kGuestProcessId && u64(kBuf + 0x18) == tid);
+        ex.WriteU64(kCid, E::kGuestProcessId);
+        ex.WriteU64(kCid + 8, tid);
+        assert(sys("NtOpenThread", {kH2, 0x1FFFFF, 0, kCid}) == 0);
+        const uint64_t t2 = u64(kH2);
+        assert(q(t2, 0, 48) == 0 && u64(kBuf + 8) == th->teb && u64(kBuf + 0x18) == tid);
+        // ThreadTimes: CreationTime set, ExitTime 0 while it runs.
+        assert(q(t, 1, 32) == 0 && u64(kBuf) != 0 && u64(kBuf + 8) == 0);
+        assert(q(t, 1, 24) == 0xC0000004);
+        // Win32 start address: the start routine, then the value NtSetInformationThread stores.
+        assert(q(t, 9, 8) == 0 && u64(kBuf) == kCode);
+        ex.WriteU64(kInfo, 0x123456780ull);
+        assert(sys("NtSetInformationThread", {t, 9, kInfo, 8}) == 0);
+        assert(q(t, 9, 8) == 0 && u64(kBuf) == 0x123456780ull);
+        assert(q(t2, 9, 8) == 0 && u64(kBuf) == 0x123456780ull);          // same thread, other handle
+        assert(sys("NtSetInformationThread", {t, 9, kInfo, 4}) == 0xC0000004);
+        // IsIoPending / BreakOnTermination: ULONG 0.
+        ex.WriteU32(kBuf, 0xFFFFFFFF);
+        assert(q(t, 16, 4) == 0 && buf32(0) == 0);
+        ex.WriteU32(kBuf, 0xFFFFFFFF);
+        assert(q(t, 18, 4) == 0 && buf32(0) == 0);
+        assert(q(t, 16, 1) == 0xC0000004 && q(t, 18, 8) == 0xC0000004);
+        // HideFromDebugger: false until NtSetInformationThread(17, no buffer), then true (any handle of the thread).
+        assert(q(t, 17, 1) == 0 && (buf32(0) & 0xFF) == 0);
+        assert(sys("NtSetInformationThread", {t, 0x11, 0, 0}) == 0);
+        assert(q(t2, 17, 1) == 0 && (buf32(0) & 0xFF) == 1);
+        assert(sys("NtSetInformationThread", {t, 0x11, 0, 1}) == 0xC0000004);
+        // IdealProcessorEx: {Group 0, Number 0, Reserved 0}, and what was set.
+        ex.WriteU32(kBuf, 0xFFFFFFFF);
+        assert(q(t, 33, 4) == 0 && buf32(0) == 0);
+        ex.WriteU32(kInfo, 0x00000100); // Group 0, Number 1
+        assert(sys("NtSetInformationThread", {t, 33, kInfo, 4}) == 0);
+        assert(q(t, 33, 4) == 0 && buf32(0) == 0x100);
+        assert(q(t, 33, 2) == 0xC0000004);
+        // A closed handle is invalid.
+        assert(k32("CloseHandle", {t2}) == 1);
+        assert(q(t2, 0, 48) == 0xC0000008);
+        assert(k32("CloseHandle", {t}) == 1);
+        assert(q(t, 0, 48) == 0xC0000008);
+    }
     // 9. An infinite wait nothing can satisfy stops the run (one guest thread: it would block forever).
     {
         const uint64_t h = new_event(0, false);
@@ -4649,8 +4721,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 738);
-        assert(exc.nt_continue == 738 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 763);
+        assert(exc.nt_continue == 763 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4856,13 +4928,16 @@ void TestAomRetoldPrologue() {
         // DeleteTimerQueue are implemented (x64_shims_crt.cpp; TestTimerQueue). The anti-tamper (0x1438dc7ae) makes one queue and one
         // timer on it: CreateTimerQueueTimer(&timer, queue, callback 0x1437c3304, Parameter 0, DueTime 1 ms, Period 500 ms,
         // Flags 0x10 = WT_EXECUTELONGFUNCTION). The queue's worker (a guest thread 0x1024 started at the private import
-        // MackyTimerQueueWorker) runs the callback; the run goes on ~0.2M steps. New stop: Syscall 0x16 (NtQueryInformationThread)
-        // at 0x4002106f0, "ThreadInformationClass 0 not modelled" (ThreadBasicInformation), inside a guest call made by the worker,
-        // i.e. inside the timer callback: 778,015,035 steps in all (765,413,053 on the main thread), 738 #UD (all C000001D, all
-        // NtContinue; 7 more than before, from the callback), 104,351 imports dispatched, 12,170 heap blocks, 8 threads + main (the
-        // worker is halted). WinMain is not reached (_initterm: 2029/7112).
-        assert(r.reason == X64StopReason::Syscall && r.error.find("NtQueryInformationThread") != std::string::npos);
-        assert(r.rip == 0x4002106f0ull);
+        // MackyTimerQueueWorker) runs the callback. The callback opens three threads by CLIENT_ID (NtOpenThread) and asks
+        // NtQueryInformationThread class 0 (ThreadBasicInformation) for each, then closes them (modelled now, with ThreadTimes,
+        // Win32StartAddress, IsIoPending, HideFromDebugger, BreakOnTermination and IdealProcessorEx); the worker goes back to
+        // waiting on its queue (Blocked). New stop: UnsupportedImport ucrt!_seh_filter_exe, called from 0x14370f157 (returns to
+        // 0x143babc0a), inside a guest call made by vcruntime140!__C_specific_handler, i.e. an SEH filter of the first access
+        // violation (C0000005, 1 delivery) the game takes: 809,428,762 steps in all (796,764,367 on the main thread), 763 #UD
+        // (all C000001D, all NtContinue) + that one C0000005, 109,790 imports dispatched, 13,218 heap blocks, 8 threads + main.
+        // WinMain is not reached (_initterm: 2029/7112).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "_seh_filter_exe");
+        assert(r.error.find("__C_specific_handler") != std::string::npos);
         assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
         assert(called("MultiByteToWideChar"));
         assert(called("NtQuerySystemInformation"));
@@ -4878,7 +4953,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x14011aecc);
         assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
-        assert(r.steps > 770000000ull && r.steps < 785000000ull); // every thread
+        assert(r.steps > 800000000ull && r.steps < 820000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -4893,9 +4968,9 @@ void TestAomRetoldPrologue() {
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
         assert(threads.size() == 9); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020)
-        assert(threads[0]->steps > 755000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
-        assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Halted);
+        assert(threads[0]->steps > 790000000ull && threads[0]->steps <= r.steps);
+        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Blocked); // the timer queue's worker, back to waiting
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
         assert(threads[6]->wait_what.find("DBWIN_DATA_READY") != std::string::npos); // the debug-monitor thread waits on its events

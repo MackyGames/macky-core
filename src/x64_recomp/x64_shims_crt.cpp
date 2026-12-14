@@ -14,6 +14,7 @@
 #include "macky/x64_recomp/x64_printf.hpp"
 
 #include <algorithm>
+#include <ctime>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -1047,32 +1048,109 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
         auto it = st->handles.find(h);
         return it != st->handles.end() && it->second->kind == State::KObject::Thread ? it->second->thread_id : 0;
     };
+    // Settings NtSetInformationThread keeps per thread id (read back by the query).
+    struct ThreadSettings { uint64_t win32_start = 0; bool has_win32_start = false; uint32_t ideal = 0; };
+    auto tset = std::make_shared<std::unordered_map<uint32_t, ThreadSettings>>();
     // NtSetInformationThread(Thread, ThreadInformationClass, Buffer, Length). ThreadHideFromDebugger (0x11, the
     // anti-debug call AoMRT_s.exe makes from its exception hook's code, wrapper 0x1438c63c2): no buffer, Length 0,
     // STATUS_SUCCESS (there is no debugger to hide from; the state is kept for the query); a Length other than 0 is
-    // STATUS_INFO_LENGTH_MISMATCH, as on Windows.
-    ex.RegisterSyscall("NtSetInformationThread", [st, thread_id](E& e) -> uint32_t {
-        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull;
+    // STATUS_INFO_LENGTH_MISMATCH, as on Windows. Also ThreadQuerySetWin32StartAddress (9, 8 bytes) and
+    // ThreadIdealProcessorEx (33, 4 bytes), stored for the query.
+    ex.RegisterSyscall("NtSetInformationThread", [st, thread_id, tset](E& e) -> uint32_t {
+        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, buf = e.SyscallArg(2);
         const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
         const uint32_t tid = thread_id(e.SyscallArg(0));
         if (tid == 0) return kStatusInvalidHandle;
+        if (cls == 9) {
+            if (len != 8) return kStatusInfoLengthMismatch;
+            uint64_t v = 0;
+            if (!e.ReadU64(buf, v)) return kStatusAccessViolation;
+            (*tset)[tid].win32_start = v;
+            (*tset)[tid].has_win32_start = true;
+            return kStatusSuccess;
+        }
+        if (cls == 33) {
+            if (len != 4) return kStatusInfoLengthMismatch;
+            uint32_t v = 0;
+            if (!e.ReadU32(buf, v)) return kStatusAccessViolation;
+            (*tset)[tid].ideal = v;
+            return kStatusSuccess;
+        }
         if (cls != 0x11) { e.StopSyscall("ThreadInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
         if (len != 0) return kStatusInfoLengthMismatch;
         if (std::find(st->hidden_threads.begin(), st->hidden_threads.end(), tid) == st->hidden_threads.end()) st->hidden_threads.push_back(tid);
         return kStatusSuccess;
     });
-    // NtQueryInformationThread(Thread, ThreadInformationClass, Buffer, Length, PULONG ReturnLength):
-    // ThreadHideFromDebugger (0x11) as a BOOLEAN (Length must be 1).
-    ex.RegisterSyscall("NtQueryInformationThread", [st, thread_id](E& e) -> uint32_t {
-        const uint64_t cls = e.SyscallArg(1) & 0xFFFFFFFFull, out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
+    // NtQueryInformationThread(Thread, ThreadInformationClass, Buffer, Length, PULONG ReturnLength). Length must be the
+    // class's exact size (else STATUS_INFO_LENGTH_MISMATCH with the size in *ReturnLength). Classes: 0 ThreadBasicInformation
+    // (48 bytes), 1 ThreadTimes (32), 9 ThreadQuerySetWin32StartAddress (8), 16 ThreadIsIoPending (4), 17
+    // ThreadHideFromDebugger (1), 18 ThreadBreakOnTermination (4), 33 ThreadIdealProcessorEx (4).
+    const uint64_t process_start_ft = (static_cast<uint64_t>(std::time(nullptr)) + 11644473600ull) * 10000000ull;
+    ex.RegisterSyscall("NtQueryInformationThread", [st, tset, process_start_ft](E& e) -> uint32_t {
+        const uint64_t h = e.SyscallArg(0), cls = e.SyscallArg(1) & 0xFFFFFFFFull, out = e.SyscallArg(2), ret_p = e.SyscallArg(4);
         const uint32_t len = static_cast<uint32_t>(e.SyscallArg(3));
-        const uint32_t tid = thread_id(e.SyscallArg(0));
-        if (tid == 0) return kStatusInvalidHandle;
-        if (cls != 0x11) { e.StopSyscall("ThreadInformationClass " + std::to_string(cls) + " not modelled"); return 0; }
-        if (len != 1) return kStatusInfoLengthMismatch;
-        const uint8_t hidden = std::find(st->hidden_threads.begin(), st->hidden_threads.end(), tid) != st->hidden_threads.end() ? 1 : 0;
-        if (!e.WriteMem(out, &hidden, 1)) return kStatusAccessViolation;
-        if (ret_p) e.WriteU32(ret_p, 1);
+        X64Thread* t = nullptr;
+        if (h == kCurrentThreadPseudo) {
+            t = &e.CurrentThread();
+        } else {
+            auto it = st->handles.find(h);
+            if (it == st->handles.end() || it->second->kind != State::KObject::Thread) return kStatusInvalidHandle;
+            t = e.FindThread(it->second->thread_id);
+            if (!t) return kStatusInvalidHandle;
+        }
+        uint32_t need = 0;
+        switch (cls) {
+            case 0: need = 48; break;
+            case 1: need = 32; break;
+            case 9: need = 8; break;
+            case 16: case 18: case 33: need = 4; break;
+            case 17: need = 1; break;
+            default: e.StopSyscall("ThreadInformationClass " + std::to_string(cls) + " not modelled"); return 0;
+        }
+        if (len != need) {
+            if (ret_p) e.WriteU32(ret_p, need);
+            return kStatusInfoLengthMismatch;
+        }
+        std::vector<uint8_t> data(need, 0);
+        auto put64 = [&](size_t o, uint64_t v) { std::memcpy(&data[o], &v, 8); };
+        auto put32 = [&](size_t o, uint32_t v) { std::memcpy(&data[o], &v, 4); };
+        const bool alive = t->state != X64Thread::State::Finished;
+        switch (cls) {
+            case 0: { // THREAD_BASIC_INFORMATION
+                long n = sysconf(_SC_NPROCESSORS_ONLN);
+                n = std::max(1L, std::min(64L, n));
+                put32(0x00, alive ? 0x103u : t->exit_code);                                    // ExitStatus
+                put64(0x08, t->teb);                                                          // TebBaseAddress
+                put64(0x10, X64HybridExecutor::kGuestProcessId);                              // ClientId.UniqueProcess
+                put64(0x18, t->id);                                                           // ClientId.UniqueThread
+                put64(0x20, st->proc.affinity_mask ? st->proc.affinity_mask : (n == 64 ? ~0ull : ((1ull << n) - 1)));
+                put32(0x28, 8);                                                               // Priority
+                put32(0x2C, 8);                                                               // BasePriority
+                break;
+            }
+            case 1: { // KERNEL_USER_TIMES: virtual clock (100 steps = 1 us = 10 FILETIME ticks)
+                const uint64_t user = t->steps / 100 * 10;
+                put64(0x00, process_start_ft);
+                put64(0x08, alive ? 0 : process_start_ft + user);
+                put64(0x10, 0);
+                put64(0x18, user);
+                break;
+            }
+            case 9: {
+                auto it = tset->find(t->id);
+                put64(0, it != tset->end() && it->second.has_win32_start ? it->second.win32_start : t->start);
+                break;
+            }
+            case 17: data[0] = std::find(st->hidden_threads.begin(), st->hidden_threads.end(), t->id) != st->hidden_threads.end() ? 1 : 0; break;
+            case 33: {
+                auto it = tset->find(t->id);
+                put32(0, it != tset->end() ? it->second.ideal : 0); // {Group:16, Number:8, Reserved:8}
+                break;
+            }
+            default: break; // 16, 18: ULONG 0
+        }
+        if (!e.WriteMem(out, data.data(), data.size())) return kStatusAccessViolation;
+        if (ret_p && !e.WriteU32(ret_p, need)) return kStatusAccessViolation;
         return kStatusSuccess;
     });
     // NtQuerySystemInformation(SystemInformationClass, Buffer, Length, PULONG ReturnLength)
