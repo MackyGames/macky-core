@@ -256,6 +256,15 @@ void RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed,
         ret(cpu, 0);
         return e.WriteU32(out, v);
     });
+
+    // msvcp140!?_Random_device@std@@YAIXZ: unsigned int std::_Random_device(void), what std::random_device calls
+    // (one fresh 32-bit value per call, from the same stream as rand_s; the real one is rand_s too).
+    ex.RegisterImport("?_Random_device@std@@YAIXZ", [st, ret](X64CpuState& cpu, E&) {
+        uint32_t v = 0;
+        st->Fill(reinterpret_cast<uint8_t*>(&v), 4);
+        ret(cpu, v);
+        return true;
+    });
 }
 
 const char* const* X64RandomExports(const char* module) {

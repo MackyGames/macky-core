@@ -3909,6 +3909,29 @@ void TestRandomFamily() {
         assert(r.Call(r.ucrt, "rand_s", {kSmall}) == 0);
         const auto o = Oracle(5).Bytes(4);
         assert(r.GetU32(kSmall) == (o[0] | o[1] << 8 | o[2] << 16 | static_cast<uint32_t>(o[3]) << 24));
+        // msvcp140!?_Random_device@std@@YAIXZ: 32 bits from the same stream, in eax (consecutive calls differ).
+        {
+            Env d(5), d2(5);
+            const uint64_t f = d.ex.AddImportTrampoline("msvcp140.dll", "?_Random_device@std@@YAIXZ");
+            const uint64_t f2 = d2.ex.AddImportTrampoline("msvcp140.dll", "?_Random_device@std@@YAIXZ");
+            assert(f && f2);
+            const auto o4 = Oracle(5).Bytes(12);
+            std::array<uint32_t, 3> exp{}, got{}, got2{};
+            for (int i = 0; i < 3; ++i)
+                exp[i] = o4[4 * i] | o4[4 * i + 1] << 8 | o4[4 * i + 2] << 16 | static_cast<uint32_t>(o4[4 * i + 3]) << 24;
+            for (int i = 0; i < 3; ++i) {
+                got[i] = static_cast<uint32_t>(d.ex.CallGuest(f, {}));
+                got2[i] = static_cast<uint32_t>(d2.ex.CallGuest(f2, {}));
+            }
+            assert(got == exp && got2 == exp);
+            assert(got[0] != got[1] && got[1] != got[2]);
+            // It shares the stream with the rest of the family: rand_s after two calls gives the third word.
+            Env m(5);
+            const uint64_t g = m.ex.AddImportTrampoline("msvcp140.dll", "?_Random_device@std@@YAIXZ");
+            m.ex.CallGuest(g, {});
+            m.ex.CallGuest(g, {});
+            assert(m.Call(m.ucrt, "rand_s", {kSmall}) == 0 && m.GetU32(kSmall) == exp[2]);
+        }
         // Seed 0 is a valid seed (not "unseeded"): reproducible too.
         Env z1(0), z2(0);
         assert(Sequence(z1) == Sequence(z2));
@@ -3933,6 +3956,14 @@ void TestRandomFamily() {
         assert(e.Call(e.advapi, "CryptGenRandom", {prov, k64k, kBuf}) == 1);
         assert(!AllZero(e.Get(kBuf, k64k)));
         assert(e.Call(e.ucrt, "rand_s", {kSmall}) == 0);
+        {
+            // Real mode: _Random_device returns fresh values (3 identical 32-bit draws: 2^-64) and two executors differ.
+            const uint64_t g = e.ex.AddImportTrampoline("msvcp140.dll", "?_Random_device@std@@YAIXZ");
+            const uint64_t h = f.ex.AddImportTrampoline("msvcp140.dll", "?_Random_device@std@@YAIXZ");
+            const uint32_t a = static_cast<uint32_t>(e.ex.CallGuest(g, {})), b = static_cast<uint32_t>(e.ex.CallGuest(g, {})),
+                           c = static_cast<uint32_t>(e.ex.CallGuest(g, {})), d = static_cast<uint32_t>(f.ex.CallGuest(h, {}));
+            assert(!(a == b && b == c) && !(a == d && b == d));
+        }
         // Two real executors do not share a stream (16 random bytes colliding: 2^-128).
         f.Fill(kBuf, 16, 0);
         e.Fill(kBuf, 16, 0);
@@ -4892,7 +4923,7 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 2668) {
+    if (stats.initterm_done == 3240) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -5167,8 +5198,16 @@ void TestAomRetoldPrologue() {
         // 0x14004732a), on the main thread inside _initterm. 899,065,284 steps in all (885,512,773 on the main thread),
         // 1,242 #UD (all NtContinue), 182,897 imports dispatched, 21,677 heap blocks, 13 threads + main (new: 0x1030, 0x1034,
         // 0x1038, start 0x143720914, params 1..3, each waiting on its own event; 0x102c now waits on 0x224). WinMain is not reached.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "msvcp140.dll" && r.import_function == "?_Random_device@std@@YAIXZ" &&
-               r.import_caller_rip == 0x140047324ull && r.import_return_address == 0x14004732aull);
+        // Lote 31: msvcp140!?_Random_device@std@@YAIXZ (unsigned int std::_Random_device(void), the std::random_device constructor's
+        // helper) is implemented in x64_random.cpp: one 32-bit value per call, in eax, from the same stream as rand_s / RtlGenRandom
+        // (real entropy by default, SplitMix64 with X64CrtShimConfig::random_seed). The run goes on ~145K steps through 572 more
+        // initializers: _initterm 2668 -> 3240/7112 (initializer #3241, 0x14005cab0). New stop: UnsupportedImport
+        // msvcp140.dll!?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z (std::locale::_Init, the C++ locale runtime), called from 0x14005cac2
+        // (return 0x14005cac8), on the main thread inside _initterm. 899,210,183 steps in all (885,657,672 on the main thread),
+        // 1,242 #UD (all NtContinue), 184,248 imports dispatched, 21,677 heap blocks, 13 threads + main. WinMain is not reached.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "msvcp140.dll" && r.import_function == "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z" &&
+               r.import_caller_rip == 0x14005cac2ull && r.import_return_address == 0x14005cac8ull);
+        assert(called("?_Random_device@std@@YAIXZ")); // implemented (x64_random.cpp), called from 0x140047324
         assert(called("PowerCreateRequest") && called("PowerSetRequest") && !called("PowerClearRequest") && !called("SetThreadExecutionState"));
         assert(called("DeleteFileW")); // implemented (x64_files.cpp): the anti-tamper only probes it with empty names (ERROR_PATH_NOT_FOUND)
         assert(called("EnumDisplayDevicesW"));
@@ -5186,8 +5225,8 @@ void TestAomRetoldPrologue() {
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
-        assert(stats.current_initializer == 0x140047320);
-        assert(stats.initterm_done == 2668 && stats.initterm_total == 7112);
+        assert(stats.current_initializer == 0x14005cab0);
+        assert(stats.initterm_done == 3240 && stats.initterm_total == 7112);
         assert(r.steps > 880000000ull && r.steps < 910000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
