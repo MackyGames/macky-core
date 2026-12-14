@@ -34,8 +34,11 @@ class X64HybridExecutor;
  *
  * `set_errno` stores the UCRT errno (rand_s); optional.
  */
-void RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed = std::nullopt,
-                            std::function<void(X64HybridExecutor&, uint32_t)> set_errno = {});
+// Returns the family's byte source (same stream the APIs above draw from, thread-safe), for other shims such as
+// ole32!CoCreateGuid.
+using X64RandomFill = std::function<void(uint8_t*, size_t)>;
+X64RandomFill RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed = std::nullopt,
+                                     std::function<void(X64HybridExecutor&, uint32_t)> set_errno = {});
 
 // Exports of the synthetic modules for `module` (lowercase DLL name), for x64_hybrid.cpp.
 // Null-terminated array; nullptr when the module has none from this family.

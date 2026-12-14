@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -53,7 +54,10 @@ struct RandomState {
     std::set<uint64_t> provs; // open HCRYPTPROVs
     uint64_t next_alg = 1, next_prov = 1;
 
+    std::mutex mu;
+
     void Fill(uint8_t* p, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
         if (!seed) {
             arc4random_buf(p, n);
             return;
@@ -120,8 +124,8 @@ const char* const kProviders[] = {"Microsoft Base Cryptographic Provider v1.0", 
 
 } // namespace
 
-void RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed,
-                            std::function<void(X64HybridExecutor&, uint32_t)> set_errno) {
+X64RandomFill RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed,
+                                     std::function<void(X64HybridExecutor&, uint32_t)> set_errno) {
     using E = X64HybridExecutor;
     auto st = std::make_shared<RandomState>();
     st->seed = seed;
@@ -265,6 +269,7 @@ void RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64_t> seed,
         ret(cpu, v);
         return true;
     });
+    return [st](uint8_t* p, size_t n) { st->Fill(p, n); };
 }
 
 const char* const* X64RandomExports(const char* module) {

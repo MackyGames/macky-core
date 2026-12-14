@@ -10,6 +10,7 @@
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_user32_registry.hpp"
+#include "macky/x64_recomp/x64_shims_com.hpp"
 #include "macky/x64_recomp/x64_shims_shell32.hpp"
 #include "macky/x64_recomp/x64_shims_osversion.hpp"
 #include "macky/x64_recomp/x64_shims_oleaut32.hpp"
@@ -73,6 +74,7 @@ std::string Lower(std::string s) {
 }
 
 struct State {
+    X64RandomFill random_fill; // byte source of the random family (CoCreateGuid draws from it)
     X64CrtShimConfig cfg;
     std::vector<uint64_t> ctrl_handlers; // SetConsoleCtrlHandler routines, in the order they were added
     bool ctrl_ignore = false;            // SetConsoleCtrlHandler(NULL, TRUE)
@@ -3732,7 +3734,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     // GetSystemTimeAsFileTime / GetSystemTime* / time zones: x64_time.cpp (one shared clock).
     RegisterX64TimeShims(ex);
     // RtlGenRandom / BCryptGenRandom / CryptGenRandom / ProcessPrng / rand_s: x64_random.cpp.
-    RegisterX64RandomShims(ex, config.random_seed, [errno_va](X64HybridExecutor& e, uint32_t v) { e.WriteU32(errno_va(e), v); });
+    st->random_fill = RegisterX64RandomShims(ex, config.random_seed, [errno_va](X64HybridExecutor& e, uint32_t v) { e.WriteU32(errno_va(e), v); });
     // msvcp140 std::locale family (_Locimp, facets, _Lockit, locale::id): x64_shims_msvcp140_locale.cpp.
     RegisterX64Msvcp140LocaleShims(ex);
     // Guest exceptions (KiUserExceptionDispatcher, VEH/SEH, NtContinue, SetUnhandledExceptionFilter...): x64_exceptions.cpp.
@@ -4671,6 +4673,24 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     });
     reg("WaitForMultipleObjectsEx", [wait_multiple](X64CpuState& cpu, X64HybridExecutor& e) {
         return wait_multiple(cpu, e, "WaitForMultipleObjectsEx");
+    });
+    // HRESULT CoWaitForMultipleHandles(DWORD dwFlags, DWORD dwTimeout, ULONG cHandles, LPHANDLE pHandles, LPDWORD lpdwindex):
+    // no message pump to dispatch (the guest has no COM calls pending), so it is WaitForMultipleObjects(any) + the index.
+    reg("CoWaitForMultipleHandles", [wait_handles](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint32_t n = static_cast<uint32_t>(e.Arg(2));
+        const uint64_t idx_p = e.Arg(4);
+        if (n == 0 || n > 64 || !idx_p) { Ret(cpu, 0x80070057ull); return true; } // E_INVALIDARG
+        std::vector<uint64_t> hs(n);
+        for (uint32_t i = 0; i < n; ++i) e.ReadU64(e.Arg(3) + 8ull * i, hs[i]);
+        const uint32_t timeout = static_cast<uint32_t>(e.Arg(1));
+        const bool all = false;
+        if (!wait_handles(cpu, e, hs, all, timeout, "CoWaitForMultipleHandles")) return false;
+        const uint32_t st = static_cast<uint32_t>(cpu.gpr[X64CpuState::RAX]);
+        if (st < n) { e.WriteU32(idx_p, st); Ret(cpu, 0); }                  // S_OK
+        else if (st >= 0x80 && st < 0x80 + n) { e.WriteU32(idx_p, st - 0x80); Ret(cpu, 0); } // abandoned mutex: still signaled
+        else if (st == 0x102) Ret(cpu, 0x8001011Full);                       // WAIT_TIMEOUT -> RPC_E_TIMEOUT
+        else Ret(cpu, 0x80004005ull);                                        // E_FAIL
+        return true;
     });
     // Sleep / SleepEx: only the caller sleeps (virtual deadline in serial mode); Sleep(0) and SwitchToThread yield.
     auto sleep_ms = [](X64HybridExecutor& e, uint32_t ms) {
@@ -6027,6 +6047,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64Oleaut32Shims(ex);          // oleaut32: BSTR (Sys*String*) and VARIANT (Init / Clear / Copy / ChangeType), by name and ordinal
     RegisterX64BugsplatShims(ex);          // bugsplat64.dll MiniDmpSender (inert crash reporter)
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
+    RegisterX64ComShims(ex, st->random_fill);                                                               // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
 }
 
 } // namespace macky

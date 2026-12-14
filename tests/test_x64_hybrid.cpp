@@ -4964,7 +4964,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 12 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 17 && stats.threads[8].start == 0x143720914ull && stats.threads[11].start == 0x143720914ull && stats.threads[11].param == 3 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -5253,9 +5253,20 @@ void TestAomRetoldPrologue() {
         // New stop: UnsupportedImport api-ms-win-core-com-l1-1-0.dll!CoInitializeEx, called from 0x140189636 (return 0x14018963c),
         // inside WinMain. 917,032,213 steps in all, 1,438 #UD (all NtContinue), 215,015 imports dispatched, 21,741 heap blocks,
         // 12 threads + main, _initterm 7112/7112.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "api-ms-win-core-com-l1-1-0.dll" &&
-               r.import_function == "CoInitializeEx" &&
-               r.import_caller_rip == 0x140189636ull && r.import_return_address == 0x14018963cull);
+        // Lote 39: the COM family is implemented (x64_shims_com.cpp; test_x64_com), by bare name for ole32, combase and
+        // api-ms-win-core-com-l1-1-0/1: CoInitialize(Ex) / CoUninitialize (apartment per thread, STA vs MTA, S_FALSE,
+        // RPC_E_CHANGED_MODE), CoGetApartmentType, CoInitializeSecurity (once), CoSetProxyBlanket, CoCreateGuid (v4),
+        // StringFromGUID2 / StringFromCLSID / StringFromIID, CLSIDFromString / IIDFromString, CoCreateInstance (factories per
+        // CLSID) and CoWaitForMultipleHandles. AoMRT_s.exe asks CoCreateInstance for CLSID_WbemLocator
+        // {4590F811-1D3A-11D0-891F-00AA004B2E24} / IID_IWbemLocator {DC12A687-737F-11CF-884D-00AA004B2E24} (context 0x1): it gets
+        // REGDB_E_CLASSNOTREG and goes on. WinMain starts five more workers (0x1425ea460, 0x103c..0x104c). New stop:
+        // UnsupportedImport steam_api64.dll!SteamAPI_RestartAppIfNecessary, called from 0x1403ddeef (return 0x1403ddef5), inside
+        // WinMain. 917,797,860 steps in all, 1,438 #UD (all NtContinue), 215,586 imports dispatched, 21,751 heap blocks,
+        // 18 threads + main, _initterm 7112/7112.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "steam_api64.dll" &&
+               r.import_function == "SteamAPI_RestartAppIfNecessary" &&
+               r.import_caller_rip == 0x1403ddeefull && r.import_return_address == 0x1403ddef5ull);
+        assert(called("CoInitializeEx") && called("CoInitializeSecurity") && called("CoCreateInstance"));
         assert(called("#8") || called("VariantInit"));
         assert(called("timeBeginPeriod") && called("SetThreadPriority") && called("SetThreadDescription"));
         assert(called("??0MiniDmpSender@@QEAA@PEB_W000K@Z") && called("?setFlags@MiniDmpSender@@QEAA_NK@Z") &&
@@ -5300,7 +5311,7 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 14); // (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == 19); // Lote 39: five more workers (0x103c..0x104c, start 0x1425ea460) after CoInitializeEx. (Lote 30: 0x102c is joined by 0x1030, 0x1034 and 0x1038, all start 0x143720914 with params 0..3, each waiting on its own event) // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
         for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == (i == 10 ? macky::X64Thread::State::Finished : i == 9 ? macky::X64Thread::State::Runnable : macky::X64Thread::State::Blocked)); // Lote 33: 0x102c has finished; Lote 34: 0x1028 is runnable (past _initterm it no longer waits on 0x170)
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull);

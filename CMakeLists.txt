@@ -129,6 +129,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_version.cpp
     src/x64_recomp/x64_shims_osversion.cpp
     src/x64_recomp/x64_shims_winmm.cpp
+    src/x64_recomp/x64_shims_com.cpp
     src/x64_recomp/x64_shims_oleaut32.cpp
     src/x64_recomp/x64_shims_bugsplat.cpp
     src/x64_recomp/x64_shims_shell32.cpp
@@ -934,6 +935,12 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_winmm PRIVATE macky_core)
     target_compile_options(test_x64_winmm PRIVATE -UNDEBUG)
     add_test(NAME x64_winmm COMMAND test_x64_winmm)
+
+    add_executable(test_x64_com tests/test_x64_com.cpp)
+    target_link_libraries(test_x64_com PRIVATE macky_core)
+    target_compile_options(test_x64_com PRIVATE -UNDEBUG)
+    add_test(NAME x64_com COMMAND test_x64_com)
+
     add_executable(test_x64_oleaut32 tests/test_x64_oleaut32.cpp)
     target_link_libraries(test_x64_oleaut32 PRIVATE macky_core)
     target_compile_options(test_x64_oleaut32 PRIVATE -UNDEBUG)
