@@ -5226,8 +5226,17 @@ void TestAomRetoldPrologue() {
         // ntdll.dll!RtlGetVersion, called from 0x1401230ca (return 0x1401230cc) inside WinMain after GetModuleHandleW/GetProcAddress.
         // 916,850,560 steps in all (901,003,227 on the main thread), 1,438 #UD (all NtContinue), 213,826 imports dispatched,
         // 21,741 heap blocks, 13 threads + main. WinMain IS reached.
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "ntdll.dll" && r.import_function == "RtlGetVersion" &&
-               r.import_caller_rip == 0x1401230caull && r.import_return_address == 0x1401230ccull);
+        // Lote 35: the Windows version family is implemented (x64_shims_osversion.cpp; test_x64_osversion): ntdll!RtlGetVersion
+        // (276 / 284 bytes), RtlGetNtVersionNumbers, VerSetConditionMask, RtlVerifyVersionInfo, kernel32 VerifyVersionInfo{A,W},
+        // GetVersion and GetVersionEx{A,W}, all answering 10.0.19045 (SP 0.0, VER_NT_WORKSTATION, SINGLEUSERTS). WinMain calls
+        // RtlGetVersion from 0x1401230ca and goes on through mbstowcs, __stdio_common_vswprintf, GetComputerNameExW and
+        // GetModuleFileNameW. New stop: UnsupportedImport bugsplat64.dll!??0MiniDmpSender@@QEAA@PEB_W000K@Z (the crash reporter's
+        // constructor), called from 0x1425b2288 (return 0x1425b228e), inside WinMain. 916,855,304 steps in all, 1,438 #UD (all
+        // NtContinue), 213,883 imports dispatched, 21,741 heap blocks, 13 threads + main, _initterm 7112/7112.
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_dll == "bugsplat64.dll" &&
+               r.import_function == "??0MiniDmpSender@@QEAA@PEB_W000K@Z" &&
+               r.import_caller_rip == 0x1425b2288ull && r.import_return_address == 0x1425b228eull);
+        assert(called("RtlGetVersion") && called("GetModuleFileNameW") && called("GetComputerNameExW"));
         assert(called("CreateFileA") && called("GetStartupInfoW") && called("_get_narrow_winmain_command_line") && called("GetModuleHandleW"));
         assert(called("CommandLineToArgvW"));
         assert(called("?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z") && called("??0_Lockit@std@@QEAA@H@Z") && called("??1_Lockit@std@@QEAA@XZ") &&
