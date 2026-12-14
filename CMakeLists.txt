@@ -972,6 +972,10 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_createfile PRIVATE macky_core)
     target_compile_options(test_x64_createfile PRIVATE -UNDEBUG)
     add_test(NAME x64_createfile COMMAND test_x64_createfile)
+    add_executable(test_x64_core_file tests/test_x64_core_file.cpp)
+    target_link_libraries(test_x64_core_file PRIVATE macky_core)
+    target_compile_options(test_x64_core_file PRIVATE -UNDEBUG)
+    add_test(NAME x64_core_file COMMAND test_x64_core_file)
 
     add_executable(test_x64_user32_registry
         tests/test_x64_user32_registry.cpp

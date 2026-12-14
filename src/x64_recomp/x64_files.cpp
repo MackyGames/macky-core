@@ -1,7 +1,9 @@
 #include "macky/x64_recomp/x64_files.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <dirent.h>
 #include <cstdlib>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -184,6 +186,109 @@ uint32_t GuestCopyFile(const GuestPathMap& map, const std::vector<std::string>& 
     ::close(out);
     if (result != 0) ::unlink(dst.host.c_str());
     return result;
+}
+
+GuestFileData GuestFileDataOf(const GuestFileLookup& f) {
+    GuestFileData d;
+    d.attributes = f.Attributes();
+    uint64_t t[4] = {};
+    f.FileTimes(t);
+    d.creation = t[0];
+    d.access = t[1];
+    d.write = t[2];
+    d.size = S_ISREG(f.st.st_mode) ? static_cast<uint64_t>(f.st.st_size) : 0;
+    return d;
+}
+
+uint32_t GuestQueryFileData(const GuestPathMap& map, const std::string& cwd, const std::string& name, GuestFileData& out) {
+    const GuestFileLookup f = map.FromWin32(cwd, name);
+    switch (f.status) {
+        case GuestFileLookup::Found:
+            if (f.trailing_separator && !f.IsDirectory()) return kErrInvalidName; // "file\" names no file
+            out = GuestFileDataOf(f);
+            return 0;
+        case GuestFileLookup::VolumeDevice:
+        case GuestFileLookup::NameNotFound: return kErrFileNotFound;
+        case GuestFileLookup::PathNotFound: return kErrPathNotFound;
+        case GuestFileLookup::NotModelled:
+            // A drive root nothing is mapped on still exists: DIRECTORY | HIDDEN | SYSTEM, as C:\ reports on Windows.
+            if (AbsoluteDosPath(cwd, name).size() <= 3 && name.rfind("\\\\", 0) != 0 && name.rfind("//", 0) != 0) {
+                out = GuestFileData();
+                out.attributes = 0x16;
+                return 0;
+            }
+            return kFileOpNotModelled;
+        default: return MissingError(f);
+    }
+}
+
+bool GuestWildcardMatch(const std::string& pattern, const std::string& name) {
+    auto match = [](const std::string& p, const std::string& n) {
+        size_t pi = 0, ni = 0, star = std::string::npos, mark = 0;
+        auto fold = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        while (ni < n.size()) {
+            if (pi < p.size() && p[pi] == '*') { star = pi++; mark = ni; }
+            else if (pi < p.size() && (p[pi] == '?' || fold(p[pi]) == fold(n[ni]))) { ++pi; ++ni; }
+            else if (star != std::string::npos) { pi = star + 1; ni = ++mark; }
+            else return false;
+        }
+        while (pi < p.size() && p[pi] == '*') ++pi;
+        return pi == p.size();
+    };
+    if (match(pattern, name)) return true;
+    if (pattern.size() >= 2 && pattern.compare(pattern.size() - 2, 2, ".*") == 0 && name.find('.') == std::string::npos)
+        return match(pattern.substr(0, pattern.size() - 2), name);
+    return false;
+}
+
+uint32_t GuestListDirectory(const GuestPathMap& map, const std::string& cwd, const std::string& pattern_path,
+                            std::vector<GuestFindEntry>& out) {
+    out.clear();
+    if (pattern_path.empty()) return kErrPathNotFound;
+    size_t cut = pattern_path.find_last_of("\\/");
+    if (cut == std::string::npos && pattern_path.size() >= 2 && pattern_path[1] == ':') cut = 1;
+    const std::string dir = cut == std::string::npos ? "." : pattern_path.substr(0, cut + 1);
+    const std::string pattern = cut == std::string::npos ? pattern_path : pattern_path.substr(cut + 1);
+    if (dir.find_first_of("*?") != std::string::npos) return kErrInvalidName;
+    if (pattern.empty()) return kErrFileNotFound;
+    const GuestFileLookup d = map.FromWin32(cwd, dir);
+    switch (d.status) {
+        case GuestFileLookup::Found: break;
+        case GuestFileLookup::NameNotFound:
+        case GuestFileLookup::PathNotFound:
+        case GuestFileLookup::VolumeDevice: return kErrPathNotFound;
+        default: return MissingError(d);
+    }
+    if (!d.IsDirectory()) return kErrPathNotFound;
+    DIR* dp = ::opendir(d.host.c_str());
+    if (!dp) return errno == ENOENT || errno == ENOTDIR ? kErrPathNotFound : kErrAccessDenied;
+    const bool root = d.dos.size() <= 3;
+    auto add = [&](const std::string& name, const struct stat& st) {
+        if (!GuestWildcardMatch(pattern, name)) return;
+        GuestFileLookup f;
+        f.status = GuestFileLookup::Found;
+        f.st = st;
+        out.push_back({name, GuestFileDataOf(f)});
+    };
+    if (!root) {
+        add(".", d.st);
+        struct stat up {};
+        if (::stat((d.host + "/..").c_str(), &up) == 0) add("..", up);
+    }
+    while (const dirent* de = ::readdir(dp)) {
+        const std::string name = de->d_name;
+        if (name == "." || name == ".." || Utf8ToUtf16(name).size() > 259) continue; // cFileName holds 259 + NUL
+        struct stat st {};
+        if (::stat((d.host + "/" + name).c_str(), &st) != 0) continue; // a dangling link lists nothing
+        add(name, st);
+    }
+    ::closedir(dp);
+    std::stable_sort(out.begin(), out.end(), [](const GuestFindEntry& a, const GuestFindEntry& b) {
+        const bool da = a.name == "." || a.name == "..", db = b.name == "." || b.name == "..";
+        if (da != db) return da;
+        return Lower(a.name) < Lower(b.name);
+    });
+    return out.empty() ? kErrFileNotFound : 0;
 }
 
 } // namespace macky

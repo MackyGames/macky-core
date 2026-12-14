@@ -4867,6 +4867,22 @@ void TestAomRetoldPrologue() {
     cfg.path_map.emplace_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold",
                               std::filesystem::path(path).parent_path().string());
     cfg.trace_files = std::getenv("MACKY_X64_TRACE_FILES") != nullptr;
+    // C:\Users\macky (the profile SHGetKnownFolderPath reports: AoM looks for C:\Users\macky\Games and creates what it needs
+    // under it) is an empty scratch folder on the host, the only writable prefix: neither the real home nor the install folder
+    // is ever written. Removed when the test ends.
+    struct ScratchProfile {
+        std::string dir;
+        ScratchProfile() {
+            std::string tmpl = (std::filesystem::temp_directory_path() / "macky_aom_profile_XXXXXX").string();
+            const char* made = ::mkdtemp(tmpl.data());
+            assert(made != nullptr);
+            dir = made;
+            std::filesystem::create_directories(std::filesystem::path(dir) / "Users" / "macky");
+        }
+        ~ScratchProfile() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    } profile;
+    cfg.path_map.emplace_back("C:\\Users", profile.dir + "/Users"); // C:\Users exists (read-only); only C:\Users\macky is writable
+    cfg.writable_prefixes.push_back("C:\\Users\\macky");
     macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
     // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
     ex.RegisterImport("GetSystemTimeAsFileTime", [](X64CpuState&, X64HybridExecutor& e) {
@@ -5451,10 +5467,31 @@ void TestAomRetoldPrologue() {
         // _chdrive, _lock_file / _unlock_file). _wsplitpath returns to 0x1425a6f12 and WinMain goes on through
         // SHGetKnownFolderPath and CoTaskMemFree. With Steam reachable the new stop is UnsupportedImport
         // api-ms-win-core-file-l1-1-0.dll!GetFileAttributesExW, called from 0x14370d1ab (return 0x14370d1b1), 914,338,271 steps.
+        // Lote 45: api-ms-win-core-file-l1-1-0 / l1-2-x / l2-1-0 are implemented (x64_shims_crt.cpp "api-ms-win-core-file" block,
+        // helpers in x64_files.cpp; test_x64_core_file): GetFileAttributesEx, FindFirstFile[Ex] / FindNextFile / FindClose,
+        // GetFileInformationByHandle[Ex], Get/SetFileTime, GetFileType, GetFinalPathNameByHandle, WriteFile, FlushFileBuffers,
+        // SetEndOfFile, SetFileInformationByHandle, Lock/UnlockFile[Ex], SetFileAttributes, GetFullPathName, GetTempPath,
+        // GetTempFileName, GetDiskFreeSpace[Ex], GetLogicalDrives; CreateFile may now create / write inside writable_prefixes.
+        // After SHGetKnownFolderPath AoM asks GetFileAttributesExW for C:\Users\macky\Games\ (the Saved Games / Games known
+        // folder), then walks C:\ -> C:\Users -> C:\Users\macky creating (CreateDirectoryW) Games\Age of Mythology Retold
+        // {temp, temp\Logs, temp\RLink, temp\shader_caches\dx12\{shader_cache_meta, _PDB, _ASM, _primary}}, and opens
+        // temp\Logs\MythSessionData.txt and MythLog.txt for writing. The test maps C:\Users to a scratch folder (removed at the
+        // end) with only C:\Users\macky writable: the install folder and the real home are never written (asserted below).
+        // The new stop is UnsupportedImport api-ms-win-core-sysinfo-l1-1-0.dll!GlobalMemoryStatusEx, called from 0x1403a0c72
+        // (return 0x1403a0c78), 918,879,639 steps, 22 threads + main, _initterm 7112/7112, 0 crashes.
         const bool steam_connected = r.reason == X64StopReason::UnsupportedImport;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.error.find("GetFileAttributesExW") != std::string::npos);
+            assert(r.error.find("GlobalMemoryStatusEx") != std::string::npos);
+            assert(called("GetFileAttributesExW") && called("CreateDirectoryW") && called("CreateFileW"));
+            {   // the profile was built under the scratch folder; the install folder got nothing
+                namespace fs = std::filesystem;
+                const fs::path logs = fs::path(profile.dir) / "Users" / "macky" / "Games" / "Age of Mythology Retold" / "temp" / "Logs";
+                assert(fs::is_directory(logs) && fs::exists(logs / "MythSessionData.txt"));
+                assert(fs::is_directory(logs.parent_path() / "shader_caches" / "dx12" / "shader_cache_primary"));
+                for (const char* f : {"MythSessionData.txt", "MythLog.txt", "Games", "temp"})
+                    assert(!fs::exists(fs::path(path).parent_path() / f));
+            }
             assert(called("_wsplitpath") && called("SHGetKnownFolderPath") && called("CoTaskMemFree"));
             assert(called("SetCurrentDirectoryW") && called("GetModuleFileNameW"));
             assert(called("SteamInternal_ContextInit") && called("SteamInternal_FindOrCreateUserInterface") && called("SteamInternal_CreateInterface"));
