@@ -2224,7 +2224,7 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     stack_size = (stack_size + 0xFFFF) & ~0xFFFFull;
     if (stack_size == 0) stack_size = 0x100000;
     if (!mem_.Map(kStackLimit, stack_size, "stack") || !mem_.Map(kTebVa, 0x2000, "teb") ||
-        !mem_.Map(kPebVa, 0x1000, "peb") || !mem_.Map(kTrampolineBase, kTrampolineRegionSize, "trampolines")) {
+        !mem_.Map(kPebVa, 0x1000, "peb") || !mem_.Map(kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots, "heap_headers") || !mem_.Map(kTrampolineBase, kTrampolineRegionSize, "trampolines")) {
         error_ = "cannot map system segments";
         return false;
     }
@@ -2233,6 +2233,17 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
         return false;
     }
     stack_top_ = kStackLimit + stack_size;
+    // Process heap: a real-looking _HEAP header, PEB.ProcessHeap and PEB.ProcessHeaps[0] (anti-tamper and
+    // the CRT read HEAP.Flags / ForceFlags through them).
+    {
+        const uint64_t heaps_array = kPebVa + 0x900;
+        WriteHeapHeader(kHeapHeaderVa);
+        WriteU64(kPebVa + 0x30, kHeapHeaderVa);   // PEB.ProcessHeap
+        WriteU32(kPebVa + 0xE8, 1);               // PEB.NumberOfHeaps
+        WriteU32(kPebVa + 0xEC, 16);              // PEB.MaximumNumberOfHeaps
+        WriteU64(kPebVa + 0xF0, heaps_array);     // PEB.ProcessHeaps
+        WriteU64(heaps_array, kHeapHeaderVa);
+    }
     // KUSER_SHARED_DATA static fields (Windows 10 22H2, build 19045, x64). Processor features
     // mirror the interpreter's CPUID; the counts mirror the host.
     {
@@ -2272,6 +2283,14 @@ bool X64HybridExecutor::InitSystemSegments(uint64_t stack_size) {
     if (!InitThreadTeb(m, kTebVa, kStackLimit, stack_top_)) return false;
     m.cpu.gpr[X64CpuState::RSP] = stack_top_ - 0x100;
     return true;
+}
+
+bool X64HybridExecutor::WriteHeapHeader(uint64_t va) {
+    uint8_t h[0x100] = {};
+    const uint32_t sig = 0xFFEEFFEE, flags = 0x2 /* HEAP_GROWABLE */;
+    std::memcpy(h + 0x10, &sig, 4);   // SegmentSignature
+    std::memcpy(h + 0x70, &flags, 4); // Flags (ForceFlags +0x74, CompatibilityFlags +0x78, EncodeFlagMask +0x7C stay 0)
+    return WriteMem(va, h, sizeof(h));
 }
 
 // NT_TIB64 / TEB64 fields the CRT startup and the shims read through gs: (the TEB slot is already mapped).
@@ -4415,7 +4434,7 @@ bool X64HybridExecutor::VirtualQuery(uint64_t addr, MemoryInfo& info) const {
         return true;
     }
     struct Fixed { uint64_t base, size; };
-    const Fixed fixed[] = {{kStackLimit, stack_top_ - kStackLimit}, {kTebVa, 0x2000}, {kPebVa, 0x1000},
+    const Fixed fixed[] = {{kStackLimit, stack_top_ - kStackLimit}, {kTebVa, 0x2000}, {kPebVa, 0x1000}, {kHeapHeaderVa, kHeapHeaderSlot * kHeapHeaderSlots},
                            {kHeapBase, heap_mapped_end_ - kHeapBase}};
     for (const Fixed& f : fixed) {
         if (f.size != 0 && addr >= f.base && addr < f.base + f.size) {

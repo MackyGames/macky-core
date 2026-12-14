@@ -182,6 +182,11 @@ public:
     static constexpr uint64_t kStackLimit = 0x00000000'7F000000ull;   // lowest stack byte
     static constexpr uint64_t kTebVa = 0x00000000'7FFD0000ull;
     static constexpr uint64_t kPebVa = 0x00000000'7FFDF000ull;
+    // Process heap (PEB.ProcessHeap == GetProcessHeap()) and the headers of RtlCreateHeap/HeapCreate heaps:
+    // one mapped region of 16 slots of 0x1000 bytes holding a Windows 10 x64 _HEAP header each.
+    static constexpr uint64_t kHeapHeaderVa = 0x00000000'7FD00000ull; // below the 256 thread-TEB slots (down to 0x7FDD0000)
+    static constexpr uint64_t kHeapHeaderSlot = 0x1000;
+    static constexpr int kHeapHeaderSlots = 16;
     static constexpr uint64_t kUserSharedData = 0x00000000'7FFE0000ull; // KUSER_SHARED_DATA (fixed by Windows)
     static constexpr uint64_t kTrampolineBase = 0x00007FFE'00000000ull;
     static constexpr uint64_t kTrampolineStride = 16;
@@ -528,6 +533,8 @@ public:
     bool WriteU32(uint64_t va, uint32_t v) { return WriteMem(va, &v, 4); }
     bool ReadU64(uint64_t va, uint64_t& out) const { return mem_.Read(va, &out, 8); }
     bool WriteU64(uint64_t va, uint64_t v) { return WriteMem(va, &v, 8); }
+    // Writes a Windows 10 x64 _HEAP header (HEAP_GROWABLE, no debug flags) at `va` (mapped, >= 0x100 bytes).
+    bool WriteHeapHeader(uint64_t va);
     std::string ReadCString(uint64_t va, size_t max_len = 512) const;
     bool Push64(uint64_t v);
     bool Pop64(uint64_t& out);

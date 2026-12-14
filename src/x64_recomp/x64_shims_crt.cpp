@@ -66,7 +66,7 @@ constexpr uint64_t kTebTlsSlots = 0x1480;     // 64 inline TLS slots
 constexpr int kTlsSlots = 64;
 
 // Opaque handles (never dereferenced by the guest).
-constexpr uint64_t kProcessHeapHandle = 0x00000000'7FFC0000ull;
+constexpr uint64_t kProcessHeapHandle = X64HybridExecutor::kHeapHeaderVa; // mapped _HEAP header (== PEB.ProcessHeap)
 constexpr uint64_t kCurrentProcessPseudo = ~0ull;      // (HANDLE)-1
 constexpr uint64_t kCurrentThreadPseudo = ~0ull - 1;   // (HANDLE)-2
 
@@ -105,7 +105,7 @@ struct State {
     std::vector<uint64_t> at_quick_exit_fns;
     // TLS.
     bool tls_used[kTlsSlots] = {};
-    uint64_t next_heap_handle = kProcessHeapHandle + 0x10000;
+    int heaps_created = 0; // slots of the heap-header region handed out (slot 0 is the process heap)
     // Kernel objects (events, mutexes, semaphores). Handles are multiples of 4 from 0x100.
     // An open host file (read-only: the shims never write to the host). Shared by every handle
     // to the same file object, closed with the last one.
@@ -241,6 +241,18 @@ struct State {
     // Windows prefixes where the file shims may mutate the host (config.writable_prefixes).
     std::vector<std::string> writable;
 };
+
+// A heap handle that points at a mapped, valid _HEAP header (slots of the dedicated region first, then guest heap).
+uint64_t NewHeapHandle(State& st, X64HybridExecutor& e) {
+    uint64_t va = 0;
+    if (st.heaps_created + 1 < X64HybridExecutor::kHeapHeaderSlots) {
+        va = X64HybridExecutor::kHeapHeaderVa + X64HybridExecutor::kHeapHeaderSlot * static_cast<uint64_t>(++st.heaps_created);
+    } else {
+        va = e.HeapAlloc(0x100, true);
+    }
+    if (va) e.WriteHeapHeader(va);
+    return va;
+}
 
 // A thread the guest creates (CreateThread, _beginthreadex, NtCreateThreadEx): a guest thread of the executor (its
 // own TEB, stack and host pthread; X64HybridExecutor::CreateGuestThread) behind a Thread object, which is signaled
@@ -3811,9 +3823,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     // Every heap handle shares the executor's allocator (blocks are tracked by address).
-    reg("HeapCreate", [st](X64CpuState& cpu, X64HybridExecutor&) {
-        Ret(cpu, st->next_heap_handle);
-        st->next_heap_handle += 0x10000;
+    reg("HeapCreate", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, NewHeapHandle(*st, e));
         return true;
     });
     reg("HeapDestroy", [](X64CpuState& cpu, X64HybridExecutor&) {
@@ -3825,9 +3836,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     for (const char* fn : {"RtlAllocateHeap", "RtlFreeHeap", "RtlReAllocateHeap", "RtlSizeHeap", "RtlCreateHeap", "RtlDestroyHeap"}) {
         ex.AddLoaderExport("ntdll.dll", fn);
     }
-    reg("RtlCreateHeap", [st](X64CpuState& cpu, X64HybridExecutor&) {
-        Ret(cpu, st->next_heap_handle);
-        st->next_heap_handle += 0x10000;
+    reg("RtlCreateHeap", [st](X64CpuState& cpu, X64HybridExecutor& e) {
+        Ret(cpu, NewHeapHandle(*st, e));
         return true;
     });
     reg("RtlDestroyHeap", [](X64CpuState& cpu, X64HybridExecutor&) {

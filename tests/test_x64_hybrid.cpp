@@ -252,6 +252,36 @@ void TestCallGuest() {
     std::cout << "[x64_hybrid] CallGuest (ABI, stack args, stop propagation) OK" << std::endl;
 }
 
+// PEB.ProcessHeap / PEB.ProcessHeaps point at a valid Windows 10 x64 _HEAP header and agree with GetProcessHeap().
+void TestProcessHeapHeader() {
+    X64HybridExecutor ex;
+    assert(ex.Reset());
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    auto u32 = [&](uint64_t va) { uint32_t v = 0xDEAD; assert(ex.ReadMem(va, &v, 4)); return v; };
+    auto u64 = [&](uint64_t va) { uint64_t v = 0xDEAD; assert(ex.ReadU64(va, v)); return v; };
+    auto k32 = [&](const char* fn, std::initializer_list<uint64_t> a) {
+        return ex.CallGuest(ex.AddImportTrampoline("kernel32.dll", fn), a);
+    };
+    const uint64_t peb = X64HybridExecutor::kPebVa, heap = u64(peb + 0x30);
+    assert(heap != 0 && k32("GetProcessHeap", {}) == heap);
+    assert(u32(heap + 0x10) == 0xFFEEFFEE && u32(heap + 0x70) == 0x2 && u32(heap + 0x74) == 0 && u32(heap + 0x78) == 0 && u32(heap + 0x7C) == 0);
+    assert(u32(peb + 0xE8) >= 1 && u32(peb + 0xEC) >= u32(peb + 0xE8) && u64(u64(peb + 0xF0)) == heap);
+    const uint64_t p = k32("HeapAlloc", {heap, 8, 64});
+    assert(p != 0 && ex.HeapSize(p) == 64 && k32("HeapFree", {heap, 0, p}) == 1);
+    const uint64_t q = k32("RtlAllocateHeap", {u64(u64(peb + 0xF0)), 0, 32});
+    assert(q != 0 && k32("RtlFreeHeap", {heap, 0, q}) == 1);
+    // HeapCreate / RtlCreateHeap return mapped headers with HEAP_GROWABLE and ForceFlags 0.
+    for (const char* fn : {"HeapCreate", "RtlCreateHeap"}) {
+        const uint64_t h = k32(fn, {0, 0, 0, 0, 0, 0});
+        assert(h != 0 && h != heap && u32(h + 0x70) == 0x2 && u32(h + 0x74) == 0 && u32(h + 0x10) == 0xFFEEFFEE);
+        const uint64_t b = k32("HeapAlloc", {h, 0, 16});
+        assert(b != 0 && k32("HeapFree", {h, 0, b}) == 1);
+    }
+    std::cout << "[x64_hybrid] PEB.ProcessHeap / ProcessHeaps -> valid _HEAP header, GetProcessHeap agrees OK" << std::endl;
+}
+
 void TestHeapAndVirtualMemory() {
     X64HybridExecutor ex;
     assert(ex.Reset());
@@ -5089,12 +5119,13 @@ void TestAomRetoldPrologue() {
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
     // Steam reachable: the main thread gets past GlobalMemoryStatusEx and the anti-tamper scanner (0x1028) faults (Lote 46).
-    const bool steam_up = r.reason == X64StopReason::UnsupportedImport || r.reason == X64StopReason::UnhandledException;
+    const bool steam_up = r.reason == X64StopReason::UnsupportedImport || r.reason == X64StopReason::UnhandledException ||
+                          (r.reason == X64StopReason::Syscall && r.error.find("NtGetContextThread") != std::string::npos);
     if (stats.initterm_done == 7112) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
-        assert(opens == (r.reason == X64StopReason::UnhandledException ? 396 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
+        assert(opens == (steam_up ? 396 : 276) && called("NtCreateSection") && called("NtQueryInformationFile"));
         // The clock check ran with Windows semantics (GetSystemTime, SystemTimeToFileTime,
         // FileTimeToSystemTime), then the section view was mapped.
         assert(called("NtMapViewOfSection") && called("GetSystemTime") && called("SystemTimeToFileTime") &&
@@ -5106,7 +5137,7 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = r.reason == X64StopReason::UnhandledException ? 1449 : 1438; // Lote 46: the scanner decrypts 11 more functions
+        const uint64_t ud_total = steam_up ? 1475 : 1438; // Lote 46: the scanner decrypts 11 more functions; Lote 47: 26 more once ProcessHeap is valid
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
         assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
@@ -5487,18 +5518,14 @@ void TestAomRetoldPrologue() {
         // GetLocalTime, GetSystemTime, GetSystemTimeAsFileTime, GetVersionExA/W, GetComputerNameExW, GetTickCount64,
         // GetPhysicallyInstalledSystemMemory); only GlobalMemoryStatusEx and GetPhysicallyInstalledSystemMemory were missing, plus
         // the legacy GlobalMemoryStatus. They report the Mac's real memory (hw.memsize, host_statistics64, vm.swapusage).
-        // With Steam reachable the main thread goes on (OutputDebugStringA, SetFilePointer) and the new stop is an
-        // UnhandledException 0xC0000005 on the anti-tamper scanner thread 0x1028 at 0x14380e215, ~933.25M steps, 22 threads + main:
-        // `mov rdx, [rax+0x30]` with rax = PEB reads PEB.ProcessHeap (0 today) and `test dword [rdx+0x70], 0xfffffffd` (HEAP.Flags
-        // debugger probe) faults. 1449 #UD, 396 NtCreateFile.
+        // With Steam reachable the main thread goes on (OutputDebugStringA, SetFilePointer). Lote 47: PEB.ProcessHeap / ProcessHeaps now
+        // point at a valid _HEAP header (Flags = HEAP_GROWABLE, ForceFlags = 0; see TestProcessHeapHeader), so the anti-tamper scanner
+        // thread 0x1028 (start 0x143753c44) passes the HEAP.Flags debugger probe at 0x14380e215 and the new stop is a Syscall stop:
+        // NtGetContextThread (0xd, no handler) on that thread, ~934.27M steps, 22 threads + main, 1475 #UD, 396 NtCreateFile.
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            // Lote 46: the new stop is the anti-tamper scanner thread (0x1028, start 0x143753c44) faulting at 0x14380e215
-            // (`test dword [rdx+0x70], 0xfffffffd` after `mov rdx, [rax+0x30]` with rax = the PEB): PEB.ProcessHeap is 0, so the
-            // HEAP.Flags / ForceFlags debugger probe reads address 0x70.
-            assert(r.reason == X64StopReason::UnhandledException && r.thread_id == 0x1028 && r.exception_code == 0xC0000005u &&
-                   r.rip == 0x14380e215ull);
+            assert(r.reason == X64StopReason::Syscall && r.thread_id == 0x1028 && r.error.find("NtGetContextThread") != std::string::npos);
             assert(called("GlobalMemoryStatusEx") && called("OutputDebugStringA") && called("SetFilePointer") && called("_localtime64") && called("asctime"));
             assert(called("GetFileAttributesExW") && called("CreateDirectoryW") && called("CreateFileW"));
             {   // the profile was built under the scratch folder; the install folder got nothing
@@ -7936,6 +7963,7 @@ int main(int argc, char** argv) {
     TestImportAbi();
     TestCallGuest();
     TestHeapAndVirtualMemory();
+    TestProcessHeapHeader();
     TestSimd();
     TestVexTwoOperandCompares();
     TestSse41VariableBlend();
