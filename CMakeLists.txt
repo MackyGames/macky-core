@@ -134,6 +134,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_user32_windows.cpp
     src/x64_recomp/x64_printf.cpp
     src/x64_recomp/x64_paths.cpp
+    src/x64_recomp/x64_files.cpp
     src/x64_recomp/x64_time.cpp
     src/x64_recomp/x64_random.cpp
     src/x64_recomp/x64_exceptions.cpp

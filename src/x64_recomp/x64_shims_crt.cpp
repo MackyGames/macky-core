@@ -1,4 +1,5 @@
 #include "macky/x64_recomp/x64_shims_crt.hpp"
+#include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_nt_registry.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
@@ -218,6 +219,8 @@ struct State {
 
     // The one guest-name -> host translation (Win32 and NT file shims alike).
     GuestPathMap paths;
+    // Windows prefixes where the file shims may mutate the host (config.writable_prefixes).
+    std::vector<std::string> writable;
 };
 
 // A thread the guest creates (CreateThread, _beginthreadex, NtCreateThreadEx): a guest thread of the executor (its
@@ -2556,6 +2559,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     auto st = std::make_shared<State>();
     st->cfg = config;
     st->paths.prefixes = config.path_map;
+    st->writable = config.writable_prefixes;
     ex.SetMainModulePath(config.module_path);
     st->command_line = config.command_line.empty() ? "\"" + config.module_path + "\"" : config.command_line;
     // Steam starts the game with the working directory set to the install folder.
@@ -5643,6 +5647,65 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     };
     reg("GetFileAttributesW", [file_attributes](X64CpuState& cpu, X64HybridExecutor& e) { return file_attributes(cpu, e, Narrow(ReadW(e, e.Arg(0)))); });
     reg("GetFileAttributesA", [file_attributes](X64CpuState& cpu, X64HybridExecutor& e) { return file_attributes(cpu, e, e.ReadCString(e.Arg(0))); });
+
+
+    // ---- file / directory operations (x64_files.hpp): the host view is read-only except writable_prefixes ----
+    // Shared by the W and A variants; `names` are UTF-8. A null or empty name is ERROR_PATH_NOT_FOUND.
+    auto file_op_done = [st](X64CpuState& cpu, X64HybridExecutor& e, const char* api, const std::string& desc, uint32_t err) {
+        if (st->cfg.trace_files)
+            std::fprintf(stderr, "[x64 files] %s %s -> %s\n", api, desc.c_str(), err == 0 ? "ok" : (err == kFileOpNotModelled ? "not modelled" : ("error " + std::to_string(err)).c_str()));
+        if (err == kFileOpNotModelled) {
+            std::fprintf(stderr, "[x64 files] %s %s: name not modelled\n", api, desc.c_str());
+            return false;
+        }
+        if (err != 0) SetLastError(e, err);
+        Ret(cpu, err == 0 ? 1 : 0);
+        return true;
+    };
+    auto name_arg = [](X64HybridExecutor& e, uint64_t p, bool wide, std::string& out) {
+        if (p == 0) return false;
+        out = wide ? Utf16ToUtf8(ReadW(e, p, 0x8000)) : e.ReadCString(p);
+        return !out.empty();
+    };
+    auto reg_name_op = [&](const char* base, const char* api, uint32_t (*op)(const GuestPathMap&, const std::vector<std::string>&, const std::string&, const std::string&)) {
+        for (const bool wide : {true, false}) {
+            const std::string fn = std::string(base) + (wide ? "W" : "A");
+            reg(fn.c_str(), [=](X64CpuState& cpu, X64HybridExecutor& e) {
+                std::string name;
+                const uint32_t err = !name_arg(e, e.Arg(0), wide, name) ? 3u : op(st->paths, st->writable, st->current_dir, name);
+                char ptr[32];
+                std::snprintf(ptr, sizeof ptr, " (arg0 0x%llx)", static_cast<unsigned long long>(e.Arg(0)));
+                return file_op_done(cpu, e, api, "\"" + name + "\"" + (name.empty() ? ptr : ""), err);
+            });
+        }
+    };
+    reg_name_op("DeleteFile", "DeleteFile", GuestDeleteFile);
+    reg_name_op("RemoveDirectory", "RemoveDirectory", GuestRemoveDirectory);
+    reg_name_op("CreateDirectory", "CreateDirectory", GuestCreateDirectory);
+    for (const bool wide : {true, false}) {
+        const char sfx = wide ? 'W' : 'A';
+        // MoveFile(existing, new) = MoveFileEx(existing, new, 0); MoveFileEx(existing, new|NULL, flags).
+        for (const bool ex_variant : {false, true}) {
+            const std::string fn = std::string(ex_variant ? "MoveFileEx" : "MoveFile") + sfx;
+            reg(fn.c_str(), [=](X64CpuState& cpu, X64HybridExecutor& e) {
+                std::string from, to;
+                const bool has_from = name_arg(e, e.Arg(0), wide, from);
+                const bool has_to = name_arg(e, e.Arg(1), wide, to);
+                const uint32_t flags = ex_variant ? static_cast<uint32_t>(e.Arg(2)) : 0;
+                const uint32_t err = !has_from ? 3u
+                                     : (!has_to && !ex_variant) ? 3u
+                                     : GuestMoveFile(st->paths, st->writable, st->current_dir, from, to, has_to, flags);
+                return file_op_done(cpu, e, ex_variant ? "MoveFileEx" : "MoveFile", "\"" + from + "\" -> \"" + to + "\"", err);
+            });
+        }
+        const std::string cf = std::string("CopyFile") + sfx;
+        reg(cf.c_str(), [=](X64CpuState& cpu, X64HybridExecutor& e) {
+            std::string from, to;
+            const bool ok = name_arg(e, e.Arg(0), wide, from) && name_arg(e, e.Arg(1), wide, to);
+            const uint32_t err = !ok ? 3u : GuestCopyFile(st->paths, st->writable, st->current_dir, from, to, (e.Arg(2) & 0xFFFFFFFFull) != 0);
+            return file_op_done(cpu, e, "CopyFile", "\"" + from + "\" -> \"" + to + "\"", err);
+        });
+    }
 
     // ---- environment ----
     reg("GetEnvironmentVariableW", [st](X64CpuState& cpu, X64HybridExecutor& e) {

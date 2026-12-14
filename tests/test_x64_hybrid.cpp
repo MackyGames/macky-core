@@ -2,6 +2,7 @@
 #include "macky/win32_system.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
+#include "macky/x64_recomp/x64_files.hpp"
 #include "macky/x64_recomp/x64_paths.hpp"
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_printf.hpp"
@@ -1363,6 +1364,192 @@ void TestNtFileIo() {
     fs::remove_all(root);
     std::cout << "[x64_hybrid] NT file I/O (path table, Rtl*PathName, NtCreateFile/NtReadFile/NtQueryInformationFile, "
                  "GLOBALROOT, NTSTATUS) OK" << std::endl;
+}
+
+
+// ---- DeleteFile / RemoveDirectory / CreateDirectory / MoveFile[Ex] / CopyFile (x64_files.cpp) ----
+// An isolated temp tree: C:\Game\ (the "install directory", read-only: never writable) and C:\Scratch\ (listed in
+// writable_prefixes). Windows error codes, existence errors before access errors, and the install directory untouched.
+void TestFileOps() {
+    using E = X64HybridExecutor;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("macky_fileops_" + std::to_string(::getpid()));
+    fs::remove_all(root);
+    fs::create_directories(root / "Game" / "data");
+    fs::create_directories(root / "Scratch");
+    fs::create_directories(root / "Outside"); // mapped nowhere writable
+    auto write = [](const fs::path& p, const std::string& c) {
+        std::FILE* f = std::fopen(p.string().c_str(), "wb");
+        assert(f && std::fwrite(c.data(), 1, c.size(), f) == c.size());
+        std::fclose(f);
+    };
+    auto slurp = [](const fs::path& p) {
+        std::string s;
+        std::FILE* f = std::fopen(p.string().c_str(), "rb");
+        if (!f) return std::string("<missing>");
+        char b[256];
+        size_t n;
+        while ((n = std::fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+        std::fclose(f);
+        return s;
+    };
+    write(root / "Game" / "data" / "f.bin", "install-data");
+    write(root / "Outside" / "o.txt", "outside");
+    macky::GuestPathMap map;
+    map.prefixes.emplace_back("C:\\Game", (root / "Game").string());
+    map.prefixes.emplace_back("C:\\Scratch", (root / "Scratch").string());
+    map.prefixes.emplace_back("C:\\Outside", (root / "Outside").string());
+    const std::vector<std::string> writable = {"C:\\Scratch"};
+    const std::string cwd = "C:\\Game";
+    using namespace macky;
+    auto del = [&](const std::string& n) { return GuestDeleteFile(map, writable, cwd, n); };
+    auto rmd = [&](const std::string& n) { return GuestRemoveDirectory(map, writable, cwd, n); };
+    auto mkd = [&](const std::string& n) { return GuestCreateDirectory(map, writable, cwd, n); };
+    auto mv = [&](const std::string& a, const std::string& b, uint32_t fl) { return GuestMoveFile(map, writable, cwd, a, b, true, fl); };
+    auto cp = [&](const std::string& a, const std::string& b, bool fail) { return GuestCopyFile(map, writable, cwd, a, b, fail); };
+
+    // CreateDirectory: writable only; existing -> 183; missing parent -> 3; install dir / unmapped-writable -> 5, nothing created.
+    assert(mkd("C:\\Scratch\\d1") == 0 && fs::is_directory(root / "Scratch" / "d1"));
+    assert(mkd("C:\\Scratch\\d1") == 183 && mkd("C:\\Scratch\\d1\\") == 183);
+    assert(mkd("C:\\Scratch\\nope\\d2") == 3);
+    assert(mkd("C:\\Game\\newdir") == 5 && !fs::exists(root / "Game" / "newdir"));
+    assert(mkd("C:\\Outside\\newdir") == 5 && !fs::exists(root / "Outside" / "newdir"));
+    assert(mkd("C:\\Game\\data") == 183);
+    assert(mkd("C:\\Scratch\\a|b") == 123 && mkd("C:\\Scratch\\..\\Game\\esc") == 5 && !fs::exists(root / "Game" / "esc"));
+    assert(mkd("C:\\Scratch") == 183); // the prefix itself exists
+
+    // DeleteFile on a writable file; missing -> 2; missing folder -> 3; directory -> 5; "file\" -> 123.
+    write(root / "Scratch" / "t.tmp", "temp");
+    assert(del("C:\\Scratch\\t.tmp") == 0 && !fs::exists(root / "Scratch" / "t.tmp"));
+    assert(del("C:\\Scratch\\t.tmp") == 2 && del("C:\\Scratch\\nodir\\t.tmp") == 3);
+    assert(del("C:\\Scratch\\d1") == 5 && fs::is_directory(root / "Scratch" / "d1"));
+    write(root / "Scratch" / "t2.tmp", "x");
+    assert(del("C:\\Scratch\\t2.tmp\\") == 123 && fs::exists(root / "Scratch" / "t2.tmp"));
+    assert(del("data\\missing.bin") == 2 && del("zzz\\f.bin") == 3); // relative to C:\Game
+    // Read-only attribute: refused, the file stays.
+    ::chmod((root / "Scratch" / "t2.tmp").c_str(), 0444);
+    assert(del("C:\\Scratch\\t2.tmp") == 5 && fs::exists(root / "Scratch" / "t2.tmp"));
+    ::chmod((root / "Scratch" / "t2.tmp").c_str(), 0644);
+    assert(del("C:\\Scratch\\t2.tmp") == 0);
+    // The install directory (and any non-writable mapping) is never touched.
+    assert(del("C:\\Game\\data\\f.bin") == 5 && del("data\\f.bin") == 5 && slurp(root / "Game" / "data" / "f.bin") == "install-data");
+    assert(del("C:\\Outside\\o.txt") == 5 && slurp(root / "Outside" / "o.txt") == "outside");
+    assert(del("C:\\Scratch\\..\\Game\\data\\f.bin") == 5 && fs::exists(root / "Game" / "data" / "f.bin"));
+    // A symlink inside Scratch pointing into the install directory cannot be used to escape (parent resolves outside).
+    fs::create_directory_symlink(root / "Game" / "data", root / "Scratch" / "link");
+    assert(del("C:\\Scratch\\link\\f.bin") == 5 && slurp(root / "Game" / "data" / "f.bin") == "install-data");
+    assert(mkd("C:\\Scratch\\link\\x") == 5 && !fs::exists(root / "Game" / "data" / "x"));
+    assert(cp("C:\\Outside\\o.txt", "C:\\Scratch\\link\\o.txt", false) == 5 && !fs::exists(root / "Game" / "data" / "o.txt"));
+    fs::remove(root / "Scratch" / "link");
+
+    // RemoveDirectory: file -> 267, missing -> 2/3, not empty -> 145, empty -> ok; install dir -> 5.
+    write(root / "Scratch" / "d1" / "in.txt", "in");
+    assert(rmd("C:\\Scratch\\d1\\in.txt") == 267 && fs::exists(root / "Scratch" / "d1" / "in.txt"));
+    assert(rmd("C:\\Scratch\\d1") == 145 && fs::is_directory(root / "Scratch" / "d1"));
+    assert(del("C:\\Scratch\\d1\\in.txt") == 0 && rmd("C:\\Scratch\\d1") == 0 && !fs::exists(root / "Scratch" / "d1"));
+    assert(rmd("C:\\Scratch\\d1") == 2 && rmd("C:\\Scratch\\a\\b") == 3);
+    assert(rmd("C:\\Game\\data") == 5 && fs::is_directory(root / "Game" / "data"));
+    assert(rmd("C:\\Scratch") == 5 && fs::is_directory(root / "Scratch")); // the prefix itself is not removable
+    assert(rmd("C:\\Game\\data\\f.bin") == 267);
+
+    // CopyFile: from the install dir into Scratch; failIfExists -> 80; overwrite; same file -> 32; dir source -> 5.
+    assert(cp("C:\\Game\\data\\f.bin", "C:\\Scratch\\c.bin", true) == 0 && slurp(root / "Scratch" / "c.bin") == "install-data");
+    assert(cp("C:\\Game\\data\\f.bin", "C:\\Scratch\\c.bin", true) == 80);
+    write(root / "Scratch" / "c.bin", "old");
+    assert(cp("C:\\Game\\data\\f.bin", "C:\\Scratch\\c.bin", false) == 0 && slurp(root / "Scratch" / "c.bin") == "install-data");
+    assert(cp("C:\\Scratch\\c.bin", "C:\\Scratch\\c.bin", false) == 32);
+    assert(cp("C:\\Game\\data", "C:\\Scratch\\c2.bin", false) == 5);
+    assert(cp("C:\\Scratch\\nope.bin", "C:\\Scratch\\c2.bin", false) == 2 && cp("C:\\Scratch\\nd\\a", "C:\\Scratch\\c2.bin", false) == 3);
+    assert(cp("C:\\Scratch\\c.bin", "C:\\Scratch\\nd\\c2.bin", false) == 3);
+    assert(cp("C:\\Scratch\\c.bin", "C:\\Scratch", false) == 5); // destination is a directory
+    assert(cp("C:\\Scratch\\c.bin", "C:\\Game\\data\\new.bin", false) == 5 && !fs::exists(root / "Game" / "data" / "new.bin"));
+    assert(cp("C:\\Scratch\\c.bin", "C:\\Game\\data\\f.bin", false) == 5 && slurp(root / "Game" / "data" / "f.bin") == "install-data");
+
+    // MoveFile / MoveFileEx.
+    write(root / "Scratch" / "m1.txt", "m1");
+    write(root / "Scratch" / "m2.txt", "m2");
+    assert(mv("C:\\Scratch\\m1.txt", "C:\\Scratch\\m1b.txt", 0) == 0 && !fs::exists(root / "Scratch" / "m1.txt") && slurp(root / "Scratch" / "m1b.txt") == "m1");
+    assert(mv("C:\\Scratch\\m1b.txt", "C:\\Scratch\\m2.txt", 0) == 183 && slurp(root / "Scratch" / "m2.txt") == "m2"); // no replace
+    assert(mv("C:\\Scratch\\m1b.txt", "C:\\Scratch\\m2.txt", kMoveReplaceExisting) == 0 && slurp(root / "Scratch" / "m2.txt") == "m1" &&
+           !fs::exists(root / "Scratch" / "m1b.txt"));
+    assert(mv("C:\\Scratch\\gone.txt", "C:\\Scratch\\x.txt", 0) == 2 && mv("C:\\Scratch\\nd\\gone.txt", "C:\\Scratch\\x.txt", 0) == 3);
+    assert(mv("C:\\Scratch\\m2.txt", "C:\\Scratch\\nd\\x.txt", 0) == 3 && fs::exists(root / "Scratch" / "m2.txt"));
+    assert(mv("C:\\Scratch\\m2.txt", "C:\\Scratch\\m2.txt", 0) == 0 && fs::exists(root / "Scratch" / "m2.txt")); // same name: no-op
+    fs::create_directories(root / "Scratch" / "dd");
+    assert(mv("C:\\Scratch\\dd", "C:\\Scratch\\dd2", 0) == 0 && fs::is_directory(root / "Scratch" / "dd2")); // directories move
+    assert(mv("C:\\Scratch\\m2.txt", "C:\\Scratch\\dd2", kMoveReplaceExisting) == 5); // never replaces a directory
+    assert(mv("C:\\Scratch\\dd2", "C:\\Scratch\\dd3", kMoveDelayUntilReboot) == 5);  // needs elevation
+    assert(mv("C:\\Scratch\\m2.txt", "C:\\Scratch\\z.txt", 0x100) == 87);            // unknown flag
+    assert(GuestMoveFile(map, writable, cwd, "C:\\Scratch\\m2.txt", "", false, 0) == 87);
+    // Moving out of / into the install directory is refused and changes nothing.
+    assert(mv("C:\\Game\\data\\f.bin", "C:\\Scratch\\stolen.bin", 0) == 5 && fs::exists(root / "Game" / "data" / "f.bin") && !fs::exists(root / "Scratch" / "stolen.bin"));
+    assert(mv("C:\\Scratch\\m2.txt", "C:\\Game\\data\\f.bin", kMoveReplaceExisting) == 5 && slurp(root / "Game" / "data" / "f.bin") == "install-data" && fs::exists(root / "Scratch" / "m2.txt"));
+    assert(mv("C:\\Scratch\\m2.txt", "C:\\Game\\data\\n.bin", 0) == 5 && !fs::exists(root / "Game" / "data" / "n.bin"));
+    assert(mv("C:\\Game\\data", "C:\\Scratch\\datax", 0) == 5 && fs::is_directory(root / "Game" / "data"));
+    assert(mv("C:\\Outside\\o.txt", "C:\\Scratch\\o.txt", 0) == 5 && slurp(root / "Outside" / "o.txt") == "outside");
+
+    // The same functions through the kernel32 / kernelbase shims (W and A), as a guest calls them.
+    {
+        E ex;
+        Code c;
+        c.Emit({0xC3});
+        Setup(ex, c);
+        macky::X64CrtShimConfig cfg;
+        cfg.module_path = "C:\\Game\\game.exe";
+        cfg.path_map = map.prefixes;
+        cfg.writable_prefixes = writable;
+        macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+        assert(ex.Run(kCode, 0).reason == X64StopReason::Returned);
+        const uint64_t p1 = kData + 0x100, p2 = kData + 0x800;
+        auto put_w = [&](uint64_t va, const std::string& s) {
+            const std::u16string w = macky::Utf8ToUtf16(s) + u'\0';
+            assert(ex.WriteMem(va, w.data(), 2 * w.size()));
+        };
+        auto put_a = [&](uint64_t va, const std::string& s) { assert(ex.WriteMem(va, s.c_str(), s.size() + 1)); };
+        auto last_error = [&]() { uint32_t v = 0; ex.ReadU32(E::kTebVa + 0x68, v); return v; };
+        auto call = [&](const char* dll, const char* fn, std::initializer_list<uint64_t> args) {
+            const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), args) & 0xFFFFFFFFull;
+            assert(!ex.GuestCallFailed());
+            return r;
+        };
+        for (const char* dll : {"kernel32.dll", "kernelbase.dll"}) {
+            put_w(p1, "C:\\Scratch\\shim.txt");
+            put_w(p2, "C:\\Scratch\\shim2.txt");
+            write(root / "Scratch" / "shim.txt", "shim");
+            assert(call(dll, "CopyFileW", {p1, p2, 1}) == 1 && slurp(root / "Scratch" / "shim2.txt") == "shim");
+            assert(call(dll, "CopyFileW", {p1, p2, 1}) == 0 && last_error() == 80);
+            assert(call(dll, "DeleteFileW", {p2}) == 1 && !fs::exists(root / "Scratch" / "shim2.txt"));
+            assert(call(dll, "DeleteFileW", {p2}) == 0 && last_error() == 2);
+            assert(call(dll, "MoveFileW", {p1, p2}) == 1 && fs::exists(root / "Scratch" / "shim2.txt"));
+            assert(call(dll, "MoveFileExW", {p2, p1, kMoveReplaceExisting}) == 1 && fs::exists(root / "Scratch" / "shim.txt"));
+            assert(call(dll, "MoveFileExW", {p2, p1, 0}) == 0 && last_error() == 2);
+            put_w(p2, "C:\\Scratch\\shimdir");
+            assert(call(dll, "CreateDirectoryW", {p2, 0}) == 1 && call(dll, "CreateDirectoryW", {p2, 0}) == 0 && last_error() == 183);
+            assert(call(dll, "DeleteFileW", {p2}) == 0 && last_error() == 5);
+            assert(call(dll, "RemoveDirectoryW", {p1}) == 0 && last_error() == 267);
+            assert(call(dll, "RemoveDirectoryW", {p2}) == 1 && !fs::exists(root / "Scratch" / "shimdir"));
+            // A variants.
+            put_a(p2, "C:\\Scratch\\shima");
+            assert(call(dll, "CreateDirectoryA", {p2, 0}) == 1 && call(dll, "RemoveDirectoryA", {p2}) == 1);
+            put_a(p2, "C:\\Scratch\\shim.cpy");
+            put_a(p1, "C:\\Scratch\\shim.txt");
+            assert(call(dll, "CopyFileA", {p1, p2, 0}) == 1 && call(dll, "MoveFileA", {p2, p1}) == 0 && last_error() == 183);
+            assert(call(dll, "MoveFileExA", {p2, p1, kMoveReplaceExisting}) == 1 && call(dll, "DeleteFileA", {p1}) == 1);
+            // The install directory through the shim: 5, untouched.
+            put_w(p1, "C:\\Game\\data\\f.bin");
+            assert(call(dll, "DeleteFileW", {p1}) == 0 && last_error() == 5 && slurp(root / "Game" / "data" / "f.bin") == "install-data");
+            put_a(p1, "data\\f.bin");
+            assert(call(dll, "DeleteFileA", {p1}) == 0 && last_error() == 5 && slurp(root / "Game" / "data" / "f.bin") == "install-data");
+            // NULL / empty names: ERROR_PATH_NOT_FOUND.
+            put_w(p1, "");
+            assert(call(dll, "DeleteFileW", {p1}) == 0 && last_error() == 3);
+            assert(call(dll, "DeleteFileW", {0}) == 0 && last_error() == 3);
+        }
+    }
+    assert(slurp(root / "Game" / "data" / "f.bin") == "install-data" && slurp(root / "Outside" / "o.txt") == "outside");
+    fs::remove_all(root);
+    std::cout << "[x64_hybrid] file operations (DeleteFile, RemoveDirectory, CreateDirectory, MoveFile[Ex], CopyFile; "
+                 "install directory read-only) OK" << std::endl;
 }
 
 // ---- NT synchronization objects (x64_shims_crt.cpp, RegisterNtSync) ----
@@ -4705,7 +4892,7 @@ void TestAomRetoldPrologue() {
     assert(ex.VirtualQuery(0x147162000ull, near_image) && near_image.state == X64HybridExecutor::kMemCommit &&
            near_image.protect == 0x40 && near_image.region_size == 0x1004000); // the RWX block right after the image
     assert(called("__stdio_common_vswprintf_s") && called("RtlDosPathNameToNtPathName_U"));
-    if (stats.initterm_done == 2029) {
+    if (stats.initterm_done == 2522) {
         // athens.dat opened twice through \\.\GLOBALROOT, then mapped, then volume/device opens (\??\C:).
         int opens = 0;
         for (const auto& c : ex.ImportLog()) opens += c.function == "NtCreateFile" ? 1 : 0;
@@ -4721,8 +4908,8 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 891);
-        assert(exc.nt_continue == 891 && exc.veh_handled == 0 && exc.seh_handled == 0);
+        assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == 933);
+        assert(exc.nt_continue == 933 && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
         const std::pair<uint64_t, uint64_t> traps[] = {
             {0x14378b92cull, 1}, {0x14378c23cull, 1}, {0x14378c24aull, 1}, {0x14378c24bull, 1}, {0x1437aa394ull, 1}, {0x1437ab5dcull, 1},
@@ -4746,7 +4933,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtSetInformationThread")); // ThreadHideFromDebugger (class 0x11)
         // NT synchronization objects and threads (see the comment above).
         assert(called("NtCreateEvent") && called("NtSetEvent") && called("NtCreateThreadEx"));
-        assert(stats.threads.size() == 8 && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
+        assert(stats.threads.size() == 9 && stats.threads[8].start == 0x143720914ull && stats.threads[7].start == 0x143753c44ull && stats.threads[4].start == 0x1438ce864ull && stats.threads[4].param == 0x2000059d0ull &&
                stats.threads[5].start == 0x1438646a8ull && (stats.threads[5].param >> 12) == 0x20439cull && /* heap block: the offset in its page varies per run */
                stats.threads[2].start == 0x1437ba798ull && stats.threads[2].param == 0 &&
                stats.threads[3].start == 0x1437b6740ull && stats.threads[3].param == 0x2710);
@@ -4965,7 +5152,15 @@ void TestAomRetoldPrologue() {
         // on the main thread inside _initterm. 889,006,810 steps in all (875,753,398 on the main thread), 891 #UD (all
         // NtContinue), 0 C0000005, 167,672 imports dispatched, 21,650 heap blocks, 9 threads + main (new: 0x1028, start 0x143753c44), _initterm still 2029/7112
         // (#2030, 0x14011aecc).
-        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "DeleteFileW" && r.import_caller_rip == 0x1438d0045ull);
+        // Lote 29: kernel32!DeleteFile / RemoveDirectory / CreateDirectory / MoveFile / MoveFileEx / CopyFile (A/W, x64_files.cpp) are
+        // implemented; the host view stays read-only unless X64CrtShimConfig::writable_prefixes lists a prefix (here none).
+        // The anti-tamper calls DeleteFileW three times with an empty name (ERROR_PATH_NOT_FOUND) and the run goes on ~9M
+        // steps: _initterm 2029 -> 2522/7112 (initializer #2523, 0x14000cd70). New stop: UnsupportedImport
+        // kernel32.dll!PowerCreateRequest, called from 0x14000cd95 (return 0x14000cd9b), on the main thread inside _initterm.
+        // 897,910,177 steps in all (884,656,765 on the main thread), 933 #UD (all NtContinue), 169,294 imports dispatched,
+        // 21,658 heap blocks, 10 threads + main (new: 0x102c, start 0x143720914, created, not yet run).
+        assert(r.reason == X64StopReason::UnsupportedImport && r.import_function == "PowerCreateRequest" && r.import_caller_rip == 0x14000cd95ull);
+        assert(called("DeleteFileW")); // implemented (x64_files.cpp): the anti-tamper only probes it with empty names (ERROR_PATH_NOT_FOUND)
         assert(called("EnumDisplayDevicesW"));
         assert(!called("ReadProcessMemory") && !called("_seh_filter_exe")); // only its first 16 bytes are read, never called
         assert(called("CreateTimerQueue") && called("CreateTimerQueueTimer") && called("ImageNtHeader"));
@@ -4981,8 +5176,8 @@ void TestAomRetoldPrologue() {
         assert(called("OpenEventW") && called("CreateEventW") && called("OpenFileMappingW") && called("CreateFileMappingW"));
         assert(called("LookupPrivilegeValueW") && called("AdjustTokenPrivileges"));
         assert(called("NtOpenProcess"));
-        assert(stats.current_initializer == 0x14011aecc);
-        assert(stats.initterm_done == 2029 && stats.initterm_total == 7112);
+        assert(stats.current_initializer == 0x14000cd70);
+        assert(stats.initterm_done == 2522 && stats.initterm_total == 7112);
         assert(r.steps > 880000000ull && r.steps < 900000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
@@ -4997,10 +5192,11 @@ void TestAomRetoldPrologue() {
         // (246,605 steps).
         const auto threads = ex.Threads();
         std::printf("[x64_hybrid]   virtual clock at the stop: %llu us\n", static_cast<unsigned long long>(ex.VirtualNow()));
-        assert(threads.size() == 10); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
+        assert(threads.size() == 11); // the timer queue's worker (0x1024, halted in its callback) + main + 2 workers + 2 anti-tamper threads + 3 created by the anti-tamper (0x1018, 0x101c, 0x1020) + 0x1028 (start 0x143753c44, param 0x1453f4660, created once EnumDisplayDevicesW returns; waits on event 0x170)
         assert(threads[0]->steps > 835000000ull && threads[0]->steps <= r.steps);
-        for (size_t i = 1; i < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
+        for (size_t i = 1; i + 1 < threads.size(); ++i) assert(threads[i]->state == macky::X64Thread::State::Blocked);
         assert(threads[9]->id == 0x1028 && threads[9]->start == 0x143753c44ull && threads[9]->wait_what.find("0x170") != std::string::npos);
+        assert(threads[10]->id == 0x102c && threads[10]->start == 0x143720914ull); // created, never run yet
         assert(threads[8]->id == 0x1024 && threads[8]->state == macky::X64Thread::State::Blocked); // the timer queue's worker, back to waiting
         assert(threads[7]->id == 0x1020 && threads[7]->wait_what.find("0x138") != std::string::npos); // the window scanner waits on its event
         assert(threads[6]->id == 0x101c && threads[6]->start == 0x1438646a8ull && threads[7]->start == 0x14385c928ull);
@@ -7215,6 +7411,7 @@ int main(int argc, char** argv) {
     TestPrintfFormatter();
     TestPrintfFamily();
     TestNtFileIo();
+    TestFileOps();
     TestNtSync();
     thr::TestGuestThreads();
     thr::TestTimerQueue();

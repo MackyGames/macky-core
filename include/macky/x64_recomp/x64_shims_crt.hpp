@@ -35,8 +35,12 @@ struct X64CrtShimConfig {
     std::string current_directory;
     // Windows path prefix -> host directory (case-insensitive prefix match, longest first), used
     // through GuestPathMap (x64_paths.hpp) by the Win32 file shims and the NT file syscalls alike.
-    // Read-only: nothing is ever written to the host.
+    // Read-only unless a prefix is also listed in writable_prefixes: nothing else is ever written to the host.
     std::vector<std::pair<std::string, std::string>> path_map;
+    // Windows path prefixes (each covered by path_map; never a drive root) where the file shims may create,
+    // delete, move and copy files on the host (DeleteFile, RemoveDirectory, CreateDirectory, MoveFile[Ex],
+    // CopyFile; see x64_files.hpp). Empty by default: the game's install directory is never writable.
+    std::vector<std::string> writable_prefixes;
     // Prints every path the file shims resolve (stderr).
     bool trace_files = false;
     // Environment block entries ("NAME=value").
