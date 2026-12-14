@@ -19,6 +19,7 @@
 #include "macky/x64_recomp/x64_shims_com.hpp"
 #include "macky/x64_recomp/x64_shims_shell32.hpp"
 #include "macky/x64_recomp/x64_shims_osversion.hpp"
+#include "macky/x64_recomp/x64_shims_msxml_sax.hpp"
 #include "macky/x64_recomp/x64_shims_oleaut32.hpp"
 #include "macky/x64_recomp/x64_shims_winmm.hpp"
 #include "macky/x64_recomp/x64_shims_version.hpp"
@@ -7063,7 +7064,10 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         RegisterX64SteamApiShims(ex, so);
     }
     RegisterX64Shell32Shims(ex, st->cfg.module_path);                                                       // shell32 + CoTaskMem
-    RegisterX64ComShims(ex, st->random_fill);                                                               // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
+    {
+        auto com_registry = RegisterX64ComShims(ex, st->random_fill); // ole32 / combase / api-ms-win-core-com: apartments, GUIDs, CoCreateInstance
+        RegisterX64MsxmlSaxShims(ex, *com_registry, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // SAXXMLReader60 / 40 / 30
+    }
 }
 
 } // namespace macky
