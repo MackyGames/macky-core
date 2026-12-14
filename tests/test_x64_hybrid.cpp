@@ -5137,7 +5137,7 @@ void TestAomRetoldPrologue() {
         // Wow64PrepareForException hook (0x1438aff29), which resumes with NtContinue; no VEH, no SEH.
         // The main thread's traps are the ones below (40 deliveries); the anti-tamper threads (0x1437ba798,
         // 0x1437b6740) start encrypted and decrypt their own code the same way, from their first instruction on.
-        const uint64_t ud_total = steam_up ? 1475 : 1438; // Lote 46: the scanner decrypts 11 more functions; Lote 47: 26 more once ProcessHeap is valid
+        const uint64_t ud_total = steam_up ? 15560 : 1438; // Lote 46: 11 more; Lote 47: 26 more; Lote 48: the scanner runs ~31M more steps past NtGetContextThread (15,560 in all)
         assert(exc.by_code.at(macky::kX64StatusIllegalInstruction) == ud_total);
         assert(exc.nt_continue == ud_total && exc.veh_handled == 0 && exc.seh_handled == 0);
         const auto trace = macky::X64ExceptionTrace(ex);
@@ -5522,10 +5522,17 @@ void TestAomRetoldPrologue() {
         // point at a valid _HEAP header (Flags = HEAP_GROWABLE, ForceFlags = 0; see TestProcessHeapHeader), so the anti-tamper scanner
         // thread 0x1028 (start 0x143753c44) passes the HEAP.Flags debugger probe at 0x14380e215 and the new stop is a Syscall stop:
         // NtGetContextThread (0xd, no handler) on that thread, ~934.27M steps, 22 threads + main, 1475 #UD, 396 NtCreateFile.
+        // Lote 48: NtGetContextThread / NtSetContextThread / GetThreadContext / SetThreadContext are implemented (x64_exceptions.cpp
+        // X64GetThreadContext / X64SetThreadContext; test TestThreadContext). Thread 0x1028 asks NtGetContextThread(-2, CONTEXT with
+        // ContextFlags 0x100010 = CONTEXT_DEBUG_REGISTERS) once, gets Dr0-Dr3/Dr6/Dr7 = 0, and calls NtSetContextThread(-2, same
+        // flags) once. It then runs ~31M steps and calls a NULL pointer (call 0, [rsp] = 0x14384adc0, rcx = 0x143843300): the new
+        // stop is UnhandledException 0xC0000005 at rip 0 on thread 0x1028, ~995.9M steps, 22 threads + main, 15,560 #UD (the
+        // scanner decrypts far more functions), 396 NtCreateFile. Next: who loads that function pointer (0x14384adc0 is the caller).
         const bool steam_connected = steam_up;
         assert(called("SteamAPI_RestartAppIfNecessary") && called("SteamInternal_SteamAPI_Init"));
         if (steam_connected) {
-            assert(r.reason == X64StopReason::Syscall && r.thread_id == 0x1028 && r.error.find("NtGetContextThread") != std::string::npos);
+            assert(r.reason == X64StopReason::UnhandledException && r.thread_id == 0x1028 && r.exception_code == 0xC0000005u &&
+                   r.exception_address == 0 && r.rip == 0);
             assert(called("GlobalMemoryStatusEx") && called("OutputDebugStringA") && called("SetFilePointer") && called("_localtime64") && called("asctime"));
             assert(called("GetFileAttributesExW") && called("CreateDirectoryW") && called("CreateFileW"));
             {   // the profile was built under the scratch folder; the install folder got nothing
@@ -5577,7 +5584,7 @@ void TestAomRetoldPrologue() {
         assert(called("NtOpenProcess"));
         assert(stats.current_initializer == 0x1401015a0);
         assert(stats.initterm_done == 7112 && stats.initterm_total == 7112);
-        assert(r.steps > 910000000ull && r.steps < 945000000ull); // every thread
+        assert(r.steps > 910000000ull && r.steps < 1010000000ull); // every thread
         // The CRT locale calls the game made: _create_locale("C") from 0x14010800d, and the thread-locale setup.
         assert(called("_create_locale") && called("_configthreadlocale") && called("LdrLoadDll"));
         assert(called("GetLogicalProcessorInformation"));
@@ -7583,6 +7590,126 @@ void TestOpenProcessAndThread() {
     std::cout << "[x64_hybrid] NtOpenProcess/NtOpenThread + OpenProcess/OpenThread: self, System denied, unknown ids, handle reuse OK" << std::endl;
 }
 
+// NtGetContextThread / NtSetContextThread / GetThreadContext / SetThreadContext (Lote 48): ContextFlags select the sections,
+// the current thread (-2) reports the caller's state, another thread its saved CPU, DR0-DR7 round trip, errors as on Windows.
+void TestThreadContext() {
+    using E = X64HybridExecutor;
+    E ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    macky::X64CrtShimConfig cfg;
+    cfg.module_path = "C:\\Game\\game.exe";
+    macky::RegisterX64CrtAndKernelBaseShims(ex, cfg);
+    const uint64_t ntdll = ex.LoaderModuleBase("ntdll.dll");
+    const uint64_t nt_get = FindExport(ex, ntdll, "NtGetContextThread");
+    const uint64_t nt_set = FindExport(ex, ntdll, "NtSetContextThread");
+    const uint64_t nt_close = FindExport(ex, ntdll, "NtClose");
+    assert(nt_get && nt_set && nt_close);
+    auto st32 = [&](uint64_t fn, std::initializer_list<uint64_t> a) { return static_cast<uint32_t>(ex.CallGuest(fn, a)); };
+    auto k32 = [&](const char* fn, const char* dll, std::initializer_list<uint64_t> a) {
+        const uint64_t r = ex.CallGuest(ex.AddImportTrampoline(dll, fn), a);
+        assert(!ex.GuestCallFailed());
+        return r;
+    };
+    auto last_error = [&] { uint32_t v = 0; assert(ex.ReadU32(ex.Teb() + 0x68, v)); return v; };
+    const uint64_t buf = ex.VirtualAlloc(0, 0x2000, E::kMemReserve | E::kMemCommit, 0x04);
+    assert(buf != 0);
+    const uint64_t ctx = buf, ctx2 = buf + 0x800;
+    constexpr uint64_t kSelf = ~0ull - 1;
+    constexpr uint32_t kAmd = 0x100000, kCtl = kAmd | 1, kInt = kAmd | 2, kSeg = kAmd | 4, kFlt = kAmd | 8, kDbg = kAmd | 0x10;
+    auto rd64 = [&](uint64_t va) { uint64_t v = 0; assert(ex.ReadU64(va, v)); return v; };
+    auto rd32 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return v; };
+    auto rd16 = [&](uint64_t va) { uint32_t v = 0; assert(ex.ReadU32(va, v)); return static_cast<uint16_t>(v); };
+    auto clear = [&](uint64_t at, uint32_t flags) {
+        for (uint32_t o = 0; o < 0x4D0; o += 8) ex.WriteU64(at + o, 0xCCCCCCCCCCCCCCCCull);
+        ex.WriteU32(at + 0x30, flags);
+    };
+
+    // 1. The current thread, section by section.
+    ex.Cpu().gpr[X64CpuState::R12] = 0x1212121212121212ull;
+    ex.Cpu().gpr[X64CpuState::R15] = 0x1515151515151515ull;
+    clear(ctx, kCtl | kInt);
+    assert(st32(nt_get, {kSelf, ctx}) == 0);
+    assert(rd32(ctx + 0x30) == (kCtl | kInt));
+    assert(rd64(ctx + 0x78 + 8 * X64CpuState::R12) == 0x1212121212121212ull && rd64(ctx + 0x78 + 8 * X64CpuState::R15) == 0x1515151515151515ull);
+    assert(rd16(ctx + 0x38) == 0x33 && rd16(ctx + 0x42) == 0x2B && (rd32(ctx + 0x44) & 0x200)); // SegCs, SegSs, EFlags.IF
+    assert(rd64(ctx + 0x98) != 0 && rd64(ctx + 0xF8) != 0);                                      // Rsp, Rip
+    assert(rd64(ctx + 0x48) == 0xCCCCCCCCCCCCCCCCull && rd16(ctx + 0x3A) == 0xCCCC);            // DR / segments untouched
+    clear(ctx, kSeg);
+    assert(st32(nt_get, {kSelf, ctx}) == 0);
+    assert(rd16(ctx + 0x3A) == 0x2B && rd16(ctx + 0x3C) == 0x2B && rd16(ctx + 0x3E) == 0x53 && rd16(ctx + 0x40) == 0x2B);
+    assert(rd64(ctx + 0x78) == 0xCCCCCCCCCCCCCCCCull && rd64(ctx + 0xF8) == 0xCCCCCCCCCCCCCCCCull);
+    clear(ctx, kFlt);
+    assert(st32(nt_get, {kSelf, ctx}) == 0);
+    assert(rd32(ctx + 0x34) == rd32(ctx + 0x118) && rd32(ctx + 0x34) != 0xCCCCCCCC && rd16(ctx + 0x100) == 0x027F);
+    clear(ctx, kDbg);
+    assert(st32(nt_get, {kSelf, ctx}) == 0);
+    for (uint32_t o : {0x48, 0x50, 0x58, 0x60, 0x68, 0x70}) assert(rd64(ctx + o) == 0); // Dr0-Dr3, Dr6, Dr7
+    clear(ctx, kCtl | kInt | kSeg | kFlt | kDbg); // CONTEXT_ALL minus nothing
+    assert(st32(nt_get, {kSelf, ctx}) == 0 && rd64(ctx + 0x48) == 0 && rd16(ctx + 0x3E) == 0x53);
+    clear(ctx, 0x1); // without the architecture bit no section is complete: the CONTEXT is left alone
+    assert(st32(nt_get, {kSelf, ctx}) == 0 && rd64(ctx + 0x78) == 0xCCCCCCCCCCCCCCCCull);
+
+    // 2. Another thread (created suspended): Get / Set round trip, debug registers included.
+    const uint64_t h = k32("CreateThread", "kernel32.dll", {0, 0, kCode, 0, 4, 0});
+    assert(h != 0);
+    clear(ctx, kCtl | kInt | kFlt | kDbg);
+    assert(st32(nt_get, {h, ctx}) == 0 && rd64(ctx + 0x48) == 0 && rd64(ctx + 0x70) == 0);
+    clear(ctx2, kCtl | kInt | kFlt | kDbg);
+    for (int r = 0; r < 16; ++r) ex.WriteU64(ctx2 + 0x78 + 8 * r, 0xA000 + r);
+    ex.WriteU64(ctx2 + 0x98, 0x70000000ull);            // Rsp
+    ex.WriteU64(ctx2 + 0xF8, 0x40001234ull);            // Rip
+    ex.WriteU32(ctx2 + 0x44, 0x246);                    // EFlags
+    ex.WriteU32(ctx2 + 0x34, 0x1F80);                   // MxCsr
+    for (int x = 0; x < 32; ++x) ex.WriteU64(ctx2 + 0x1A0 + 8 * x, 0xB000 + x);
+    const uint64_t drv[6] = {0x1000, 0x2000, 0x3000, 0x4000, 0xFFFF0FF0, 0x455};
+    const uint32_t dro[6] = {0x48, 0x50, 0x58, 0x60, 0x68, 0x70};
+    for (int i = 0; i < 6; ++i) ex.WriteU64(ctx2 + dro[i], drv[i]);
+    assert(st32(nt_set, {h, ctx2}) == 0);
+    clear(ctx, kCtl | kInt | kFlt | kDbg);
+    assert(st32(nt_get, {h, ctx}) == 0);
+    for (int r = 0; r < 16; ++r) {
+        if (r == X64CpuState::RSP) assert(rd64(ctx + 0x98) == 0x70000000ull);
+        else assert(rd64(ctx + 0x78 + 8 * r) == 0xA000u + r);
+    }
+    assert(rd64(ctx + 0xF8) == 0x40001234ull && rd32(ctx + 0x44) == 0x246 && rd32(ctx + 0x34) == 0x1F80);
+    for (int x = 0; x < 32; x += 2) assert(rd64(ctx + 0x1A0 + 8 * x) == 0xB000u + x); // low halves of Xmm0-15 (YMM uppers are not saved)
+    for (int i = 0; i < 6; ++i) assert(rd64(ctx + dro[i]) == drv[i]);
+    // A Set with only CONTEXT_INTEGER keeps Rip / Rsp / DR.
+    clear(ctx2, kInt);
+    for (int r = 0; r < 16; ++r) ex.WriteU64(ctx2 + 0x78 + 8 * r, 0xC000 + r);
+    assert(st32(nt_set, {h, ctx2}) == 0);
+    clear(ctx, kCtl | kInt | kDbg);
+    assert(st32(nt_get, {h, ctx}) == 0);
+    assert(rd64(ctx + 0x78) == 0xC000 && rd64(ctx + 0xF8) == 0x40001234ull && rd64(ctx + 0x98) == 0x70000000ull && rd64(ctx + 0x68) == drv[4]);
+    // kernel32 / kernelbase wrappers over the same helpers.
+    clear(ctx, kInt | kDbg);
+    assert(k32("GetThreadContext", "kernel32.dll", {h, ctx}) == 1 && rd64(ctx + 0x78) == 0xC000 && rd64(ctx + 0x70) == drv[5]);
+    clear(ctx2, kDbg);
+    for (int i = 0; i < 6; ++i) ex.WriteU64(ctx2 + dro[i], 0);
+    assert(k32("SetThreadContext", "kernelbase.dll", {h, ctx2}) == 1);
+    clear(ctx, kDbg);
+    assert(k32("GetThreadContext", "kernelbase.dll", {h, ctx}) == 1);
+    for (int i = 0; i < 6; ++i) assert(rd64(ctx + dro[i]) == 0);
+
+    // 3. Errors: invalid / closed handle, NULL or unwritable CONTEXT, wrong object type.
+    assert(st32(nt_get, {0x7777770, ctx}) == 0xC0000008u && st32(nt_set, {0x7777770, ctx}) == 0xC0000008u);
+    assert(st32(nt_get, {h, 0}) == 0xC0000005u && st32(nt_set, {h, 0}) == 0xC0000005u);
+    assert(st32(nt_get, {h, 0x10}) == 0xC0000005u && st32(nt_set, {kSelf, 0x10}) == 0xC0000005u);
+    assert(st32(nt_get, {h, 0x123456780000ull}) == 0xC0000005u && st32(nt_set, {h, 0x123456780000ull}) == 0xC0000005u); // unmapped CONTEXT
+    assert(k32("GetThreadContext", "kernel32.dll", {0x7777770, ctx}) == 0 && last_error() == 6);
+    assert(k32("SetThreadContext", "kernel32.dll", {0x7777770, ctx}) == 0 && last_error() == 6);
+    assert(k32("GetThreadContext", "kernel32.dll", {h, 0}) == 0 && last_error() == 998);
+    assert(k32("SetThreadContext", "kernelbase.dll", {h, 0x10}) == 0 && last_error() == 998);
+    assert(st32(nt_close, {h}) == 0);
+    assert(st32(nt_get, {h, ctx}) == 0xC0000008u && st32(nt_set, {h, ctx}) == 0xC0000008u);
+    assert(k32("GetThreadContext", "kernel32.dll", {h, ctx}) == 0 && last_error() == 6);
+    const uint64_t ev = k32("CreateEventW", "kernel32.dll", {0, 1, 0, 0});
+    assert(ev != 0 && st32(nt_get, {ev, ctx}) == 0xC0000024u); // STATUS_OBJECT_TYPE_MISMATCH
+    std::cout << "[x64_hybrid] NtGet/SetContextThread + Get/SetThreadContext: sections, self and other thread, DR0-DR7 round trip, errors OK" << std::endl;
+}
+
 void TestSetInformationProcess() {
     using E = X64HybridExecutor;
     E ex;
@@ -8003,6 +8130,7 @@ int main(int argc, char** argv) {
     loc::TestVolumeEnumAndComputerName();
     loc::TestWriteWatch();
     loc::TestOpenProcessAndThread();
+    loc::TestThreadContext();
     loc::TestProcessTokenAndSid();
     loc::TestSetInformationProcess();
     loc::TestQueryVirtualMemoryClasses();

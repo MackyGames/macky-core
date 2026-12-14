@@ -957,6 +957,92 @@ bool X64ReadContext(const X64HybridExecutor& ex, uint64_t ctx_va, X64CpuState& c
     return true;
 }
 
+uint32_t X64GetThreadContext(X64HybridExecutor& ex, X64Thread& t, uint64_t ctx_va, const X64DebugRegisters& dr) {
+    constexpr uint32_t kAvStatus = 0xC0000005, kUnsuccessful = 0xC0000001;
+    uint8_t b[kContextSize];
+    if (!ex.ReadMem(ctx_va, b, sizeof(b))) return kAvStatus;
+    if (t.state == X64Thread::State::Finished) return kUnsuccessful;
+    const bool self = &t == &ex.CurrentThread();
+    X64CpuState c = self ? CallerContext(ex) : t.cpu;
+    uint8_t full[kContextSize];
+    BuildContext(c, 0, full);
+    const uint32_t flags = Get32(b, 0x30);
+    auto has = [flags](uint32_t mask) { return (flags & (kContextAmd64 | mask)) == (kContextAmd64 | mask); };
+    auto copy = [&](uint32_t off, uint32_t n) { std::memcpy(b + off, full + off, n); };
+    if (has(kContextControl)) {
+        copy(0x34, 4);                 // MxCsr
+        copy(0x38, 2);                 // SegCs
+        copy(0x42, 2);                 // SegSs
+        copy(0x44, 4);                 // EFlags
+        copy(0x98, 8);                 // Rsp
+        copy(0xF8, 8);                 // Rip
+    }
+    if (has(kContextInteger)) {
+        copy(0x78, 0x20);              // Rax Rcx Rdx Rbx
+        copy(0xA0, 0x58);              // Rbp .. R15 (Rsp, at 0x98, belongs to CONTROL)
+    }
+    if (has(kContextSegments)) copy(0x3A, 8); // SegDs SegEs SegFs SegGs
+    if (has(kContextFloatingPoint)) {
+        copy(0x34, 4);                 // MxCsr
+        copy(0x100, 0x20);             // FltSave header (FCW, MXCSR, MXCSR_MASK)
+        copy(0x1A0, 0x100);            // Xmm0..Xmm15
+    }
+    if (has(kContextDebugRegisters)) {
+        for (int i = 0; i < 4; ++i) Put64(b, 0x48 + 8 * i, dr.dr[i]);
+        Put64(b, 0x68, dr.dr[4]);
+        Put64(b, 0x70, dr.dr[5]);
+    }
+    return ex.WriteMem(ctx_va, b, sizeof(b)) ? 0 : kAvStatus;
+}
+
+uint32_t X64SetThreadContext(X64HybridExecutor& ex, X64Thread& t, uint64_t ctx_va, X64DebugRegisters& dr, uint64_t ret_value) {
+    constexpr uint32_t kAvStatus = 0xC0000005, kUnsuccessful = 0xC0000001;
+    uint8_t b[kContextSize];
+    if (!ex.ReadMem(ctx_va, b, sizeof(b))) return kAvStatus;
+    if (t.state == X64Thread::State::Finished) return kUnsuccessful;
+    const uint32_t flags = Get32(b, 0x30);
+    auto has = [flags](uint32_t mask) { return (flags & (kContextAmd64 | mask)) == (kContextAmd64 | mask); };
+    const bool self = &t == &ex.CurrentThread();
+    X64CpuState c = self ? CallerContext(ex) : t.cpu;
+    // ApplyContext reads its sections from the flags; keep only the ones whose whole mask is set.
+    uint32_t eff = 0;
+    if (has(kContextControl)) eff |= kContextControl;
+    if (has(kContextInteger)) eff |= kContextInteger;
+    if (has(kContextFloatingPoint)) eff |= kContextFloatingPoint;
+    Put32(b, 0x30, eff);
+    ApplyContext(b, c);
+    if (has(kContextDebugRegisters)) {
+        for (int i = 0; i < 4; ++i) dr.dr[i] = Get64(b, 0x48 + 8 * i);
+        dr.dr[4] = Get64(b, 0x68);
+        dr.dr[5] = Get64(b, 0x70);
+    }
+    if (!self) { // a parked thread: its saved CPU is what it resumes with
+        if (eff & (kContextControl | kContextInteger | kContextFloatingPoint)) {
+            const X64CpuState keep = t.cpu;
+            t.cpu = c;
+            if (!(eff & kContextControl)) { t.cpu.rip = keep.rip; t.cpu.gpr[R::RSP] = keep.gpr[R::RSP]; t.cpu.rflags = keep.rflags; }
+        }
+        return 0;
+    }
+    if (eff & kContextControl) { // the caller continues at the new Rip / Rsp, like NtContinue
+        c.gpr[R::RAX] = (eff & kContextInteger) ? c.gpr[R::RAX] : ret_value;
+        ex.ResumeGuest(c);
+        return 0;
+    }
+    // No control transfer: write the registers back into the live state, still returning to the shim's caller.
+    X64CpuState& live = ex.Cpu();
+    if (eff & kContextInteger) {
+        for (int r = 0; r < 16; ++r) {
+            if (r != R::RSP && r != R::RAX) live.gpr[r] = c.gpr[r];
+        }
+    }
+    if (eff & kContextFloatingPoint) {
+        live.mxcsr = c.mxcsr;
+        for (int x = 0; x < 16; ++x) std::memcpy(live.ymm[x], c.ymm[x], 16);
+    }
+    return 0;
+}
+
 uint64_t X64LookupFunctionEntry(const X64HybridExecutor& ex, uint64_t pc, uint64_t* image_base) {
     X64ExceptionState* st = ex.ExceptionState();
     auto search = [&](uint64_t table, uint32_t count, uint64_t base) -> uint64_t {

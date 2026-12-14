@@ -33,6 +33,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -224,6 +225,8 @@ struct State {
         handles.erase(it);
     }
     uint64_t next_handle = 0x100;
+    std::unordered_map<uint32_t, X64DebugRegisters> debug_regs; // CONTEXT_DEBUG_REGISTERS a thread's SetThreadContext stored, by guest thread id
+    std::mutex debug_regs_mu;
     std::unordered_map<uint32_t, uint32_t> thread_execution_state; // SetThreadExecutionState: per guest thread id; absent = ES_CONTINUOUS
     // The objects the pseudo handles (-1, -2) stand for, made on the first DuplicateHandle of one (the thread's
     // per guest thread id).
@@ -2568,6 +2571,24 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         e.ResumeGuestThread(*t);
         return kStatusSuccess;
     });
+    // NtGetContextThread / NtSetContextThread(Handle, PCONTEXT): the CONTEXT sections ContextFlags asks for, over the
+    // thread's saved CPU (the caller's own for -2). Debug registers are only what a Set stored (never armed).
+    ex.RegisterSyscall("NtGetContextThread", [guest_thread, st](E& e) -> uint32_t {
+        uint32_t status = 0;
+        X64Thread* t = guest_thread(e, e.SyscallArg(0), status);
+        if (!t) return status;
+        if (!e.SyscallArg(1)) return kStatusAccessViolation;
+        std::lock_guard<std::mutex> lock(st->debug_regs_mu);
+        return X64GetThreadContext(e, *t, e.SyscallArg(1), st->debug_regs[t->id]);
+    });
+    ex.RegisterSyscall("NtSetContextThread", [guest_thread, st](E& e) -> uint32_t {
+        uint32_t status = 0;
+        X64Thread* t = guest_thread(e, e.SyscallArg(0), status);
+        if (!t) return status;
+        if (!e.SyscallArg(1)) return kStatusAccessViolation;
+        std::lock_guard<std::mutex> lock(st->debug_regs_mu);
+        return X64SetThreadContext(e, *t, e.SyscallArg(1), st->debug_regs[t->id], 0);
+    });
     // NtTerminateThread(Handle, ExitStatus): on the caller (NULL, -2 or its own handle) the thread ends here with that
     // code (DLL_THREAD_DETACH, its object signaled); the main thread ends the process. Another thread: step 4 of
     // docs/hilos-invitados-estudio.md (a safe-point request), not modelled yet.
@@ -4773,6 +4794,32 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         cpu.gpr[R::RAX] = previous; // SuspendGuestThread on itself ran other threads meanwhile
         return true;
     });
+    // BOOL GetThreadContext(hThread, LPCONTEXT) / SetThreadContext(hThread, const CONTEXT*): the same helpers as the
+    // NT services; FALSE + ERROR_INVALID_HANDLE for a bad handle, ERROR_NOACCESS for a bad CONTEXT.
+    for (const bool set : {false, true}) {
+        reg(set ? "SetThreadContext" : "GetThreadContext", [st, thread_obj, set](X64CpuState& cpu, X64HybridExecutor& e) {
+            constexpr uint32_t kErrorNoAccess = 998, kErrorGenFailure = 31;
+            X64Thread* t = thread_obj(e, e.Arg(0));
+            if (!t) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+            uint32_t status;
+            {
+                std::lock_guard<std::mutex> lock(st->debug_regs_mu);
+                X64DebugRegisters& dr = st->debug_regs[t->id];
+                status = e.Arg(1) == 0 ? 0xC0000005 : set ? X64SetThreadContext(e, *t, e.Arg(1), dr, 1) : X64GetThreadContext(e, *t, e.Arg(1), dr);
+            }
+            if (status == 0) {
+                // A self-set with CONTEXT_CONTROL resumed at the new Rip (ResumeGuest): RAX is the context's already.
+                uint32_t flags = 0;
+                e.ReadU32(e.Arg(1) + 0x30, flags);
+                const bool resumed = set && t == &e.CurrentThread() && (flags & 0x100001u) == 0x100001u;
+                if (!resumed) Ret(cpu, 1);
+                return true;
+            }
+            SetLastError(e, status == 0xC0000005 ? kErrorNoAccess : kErrorGenFailure);
+            Ret(cpu, 0);
+            return true;
+        });
+    }
     // ExitThread / _endthreadex / RtlExitUserThread: the calling thread ends here (on the main thread, the process).
     for (const char* name : {"ExitThread", "_endthreadex", "RtlExitUserThread"}) {
         reg(name, [](X64CpuState&, X64HybridExecutor& e) {
