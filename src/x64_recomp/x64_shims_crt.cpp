@@ -6,6 +6,7 @@
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
+#include "macky/x64_recomp/x64_shims_threadpool.hpp"
 #include "macky/x64_recomp/x64_shims_vcruntime_rtti.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
@@ -3974,6 +3975,18 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64Msvcp140IostreamShims(ex);
     // vcruntime140 RTTI / type_info / std::exception support (__RTDynamicCast, __RTtypeid, __std_*, _purecall): x64_shims_vcruntime_rtti.cpp.
     RegisterX64VcruntimeRttiShims(ex, {[st]() { return st->purecall_handler; }, [st]() { return st->terminate_handler; }});
+    // Windows thread pool (CreateThreadpool*, SubmitThreadpoolWork, SetThreadpoolTimer / Wait, TrySubmitThreadpoolCallback,
+    // QueueUserWorkItem, RegisterWaitForSingleObject): x64_shims_threadpool.cpp. Callbacks run on guest threads through CallGuest.
+    RegisterX64ThreadpoolShims(ex, {[st](uint64_t h, uint32_t tid) -> int32_t {
+                                        auto it = st->handles.find(h);
+                                        if (it == st->handles.end()) return -1;
+                                        if (!IsSignaledFor(*it->second, tid)) return -2;
+                                        return SatisfyWait(*it->second, tid) ? 0x80 : 0;
+                                    },
+                                    [st](uint64_t h) {
+                                        auto it = st->handles.find(h);
+                                        if (it != st->handles.end() && it->second->kind == State::KObject::Event) it->second->signaled = true;
+                                    }});
     // Guest exceptions (KiUserExceptionDispatcher, VEH/SEH, NtContinue, SetUnhandledExceptionFilter...): x64_exceptions.cpp.
     RegisterX64ExceptionShims(ex);
     reg("QueryPerformanceCounter", [st](X64CpuState& cpu, X64HybridExecutor& e) {
