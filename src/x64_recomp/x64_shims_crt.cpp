@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
 #include "macky/x64_recomp/x64_shims_threadpool.hpp"
+#include "macky/x64_recomp/x64_shims_win32_sysmisc.hpp"
 #include "macky/x64_recomp/x64_shims_vcruntime_rtti.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
@@ -7132,6 +7133,18 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64Ws2_32Shims(ex);            // ws2_32: Winsock 2 over BSD sockets, by name and ordinal
     RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
     RegisterX64OsVersionShims(ex);         // RtlGetVersion, VerifyVersionInfo, GetVersionEx...
+    {   // GetSystemPowerStatus, Get/SetPriorityClass, GetProcessAffinityMask, psapi, FormatMessage, Get{Date,Time}Format, GetStringType,
+        // CompareString, lstrlen, ExpandEnvironmentStrings, FlushViewOfFile, GetStdHandle: x64_shims_win32_sysmisc.cpp.
+        X64Win32SysMiscOptions so;
+        so.module_path = st->cfg.module_path;
+        so.environment = st->cfg.environment;
+        so.is_current_process = [st](uint64_t h) {
+            if (h == kCurrentProcessPseudo) return true;
+            auto it = st->handles.find(h);
+            return it != st->handles.end() && it->second->kind == State::KObject::Process;
+        };
+        RegisterX64Win32SysMiscShims(ex, std::move(so));
+    }
     RegisterX64WinmmShims(ex);             // winmm: timeBeginPeriod / timeEndPeriod / timeGetTime / timeGetDevCaps
     RegisterX64Oleaut32Shims(ex);          // oleaut32: BSTR (Sys*String*) and VARIANT (Init / Clear / Copy / ChangeType), by name and ordinal
     RegisterX64BugsplatShims(ex);          // bugsplat64.dll MiniDmpSender (inert crash reporter)

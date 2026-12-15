@@ -160,6 +160,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_msvcp140_iostream.cpp
     src/x64_recomp/x64_shims_vcruntime_rtti.cpp
     src/x64_recomp/x64_shims_threadpool.cpp
+    src/x64_recomp/x64_shims_win32_sysmisc.cpp
     src/x64_recomp/x64_exceptions.cpp
     src/x64_recomp/x64_d3d12_bridge.cpp
     src/x86_recomp/x86_lifter.cpp
@@ -446,7 +447,7 @@ target_sources(macky_core PRIVATE
     src/boot_screen/boot_screen.mm
 )
 set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" icucore)
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" "-framework IOKit" icucore)
 
 if(MACKY_BUILD_TOOLS)
     # Debug CLI: bar list|extract, dxbc info, dbpf list, shaders d3d9|dxil.
@@ -974,6 +975,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_version PRIVATE macky_core)
     target_compile_options(test_x64_version PRIVATE -UNDEBUG)
     add_test(NAME x64_version COMMAND test_x64_version)
+
+    add_executable(test_x64_win32_sysmisc tests/test_x64_win32_sysmisc.cpp)
+    target_link_libraries(test_x64_win32_sysmisc PRIVATE macky_core)
+    target_compile_options(test_x64_win32_sysmisc PRIVATE -UNDEBUG)
+    add_test(NAME x64_win32_sysmisc COMMAND test_x64_win32_sysmisc)
 
     add_executable(test_x64_osversion tests/test_x64_osversion.cpp)
     target_link_libraries(test_x64_osversion PRIVATE macky_core)

@@ -2954,6 +2954,13 @@ std::string X64HybridExecutor::LoaderModuleName(uint64_t base) const {
     return std::string();
 }
 
+std::vector<uint64_t> X64HybridExecutor::LoaderModuleBases() const {
+    std::vector<uint64_t> out;
+    out.reserve(loader_modules_.size());
+    for (const LoaderModule& m : loader_modules_) out.push_back(m.base);
+    return out;
+}
+
 uint64_t X64HybridExecutor::AddLoaderModule(const std::string& dll) {
     if (!InitLoader()) return 0;
     const std::string d = Lower(dll);

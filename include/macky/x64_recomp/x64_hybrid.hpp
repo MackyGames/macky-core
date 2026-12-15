@@ -267,6 +267,7 @@ public:
     // AddLoaderExport names); exported RVAs land on import trampolines.
     uint64_t LoaderModuleBase(const std::string& dll) const; // 0 if not loaded
     std::string LoaderModuleName(uint64_t base) const;       // "" if base is not a module
+    std::vector<uint64_t> LoaderModuleBases() const;         // bases in load order (main image first once the loader exists)
     uint64_t AddLoaderModule(const std::string& dll);        // loads (or finds) a module
     void AddLoaderExport(const std::string& dll, const std::string& function);
     void SetMainModulePath(const std::string& windows_path); // FullDllName/BaseDllName of the image
