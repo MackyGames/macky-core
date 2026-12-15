@@ -530,9 +530,12 @@ int main() {
     assert(G.V(h.locator, 6, kOut) == S_OK && G.GetW(G.R64(kOut), 22) == "file:///C:/Data/u8.xml");
     assert(G.V(h.locator, 5, kOut) == S_OK && G.R32(G.R64(kOut)) % 65536 == 0);
     eh.ev.clear();
+    h.ev.clear();
     assert(parse_url(u"C:\\Data\\missing.xml") == sax::kInetEObjectNotFound);
-    assert(eh.ev.size() == 1 && eh.ev[0].compare(0, 8, "800C0006") == 0);
+    // like real MSXML6: the HRESULT comes back directly, with no fatalError, startDocument or endDocument
+    assert(eh.ev.empty() && h.ev.empty());
     assert(parse_url(u"http://example.com/a.xml") == sax::kInetEObjectNotFound);
+    assert(eh.ev.empty() && h.ev.empty());
     assert(G.V(rd, 20, 0) == E_INVALIDARG);
 
     // ---- teardown: the last Release lets go of every handler ---------------------------------------------------------------

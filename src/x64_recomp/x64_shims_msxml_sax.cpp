@@ -10,7 +10,7 @@
 //   ISAXLocator   : IUnknown 0..2, getColumnNumber 3, getLineNumber 4, getPublicId 5, getSystemId 6.
 //   Driven in the guest: ISAXContentHandler putDocumentLocator 3, startDocument 4, endDocument 5, startPrefixMapping 6,
 //                   endPrefixMapping 7, startElement 8, endElement 9, characters 10, processingInstruction 12;
-//                   ISAXErrorHandler fatalError 4 (only for malformed XML / unreadable URLs).
+//                   ISAXErrorHandler fatalError 4 (only for malformed XML; an unreachable URL fails parseURL without any callback).
 
 #include "macky/x64_recomp/x64_shims_msxml_sax.hpp"
 
@@ -1059,15 +1059,9 @@ void RegisterX64MsxmlSaxShims(X64HybridExecutor&, com::Registry& reg, std::funct
                 }
                 r->system_id = wurl;
                 if (r->system_va) { ex2.HeapFree(r->system_va); r->system_va = 0; }
-                if (!ok) { // like MSXML: fatalError with the system error, then the failure
-                    if (r->error) {
-                        const std::u16string msg = u"System error: -2146697210.";
-                        std::vector<uint64_t> p;
-                        if (PutStrings(ex2, r->scratch, r->scratch_cap, {&msg}, p))
-                            CallSlot(ex2, r->error, 4, {r->error, r->locator_va, p[0], msxml_sax::kInetEObjectNotFound});
-                    }
-                    return msxml_sax::kInetEObjectNotFound;
-                }
+                // Real MSXML6: an unreachable document is a plain failure of parseURL (INET_E_OBJECT_NOT_FOUND). The handlers
+                // see nothing (no startDocument, no fatalError); fatalError is only for malformed XML.
+                if (!ok) return msxml_sax::kInetEObjectNotFound;
                 return parse_text(ex2, *r, msxml_sax::DecodeBytes(bytes.data(), bytes.size()));
             }},
         });
