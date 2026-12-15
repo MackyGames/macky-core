@@ -9,6 +9,7 @@
 #include "macky/x64_recomp/x64_shims_locale.hpp"
 #include "macky/x64_recomp/x64_shims_crt_env.hpp"
 #include "macky/x64_recomp/x64_shims_crt_fs.hpp"
+#include "macky/x64_recomp/x64_shims_crt_stdio.hpp"
 #include "macky/x64_recomp/x64_shims_bugsplat.hpp"
 #include "macky/x64_recomp/x64_shims_steam_api.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
@@ -7051,6 +7052,26 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
         };
         RegisterX64CrtEnvShims(ex, std::move(ce));
+    }
+    {
+        // api-ms-win-crt-stdio: FILE* family, CRT descriptors, scanf engines and the vfprintf entry points onto real streams.
+        // Writes only inside writable_prefixes (EACCES elsewhere).
+        X64CrtStdioEnv so;
+        so.paths = [st]() -> const GuestPathMap& { return st->paths; };
+        so.writable = [st]() -> const std::vector<std::string>& { return st->writable; };
+        so.cwd = [st]() { return st->current_dir; };
+        so.set_errno = [errno_va](X64HybridExecutor& e, int v) { e.WriteU32(errno_va(e), static_cast<uint32_t>(v)); };
+        so.invalid_parameter = [st](X64HybridExecutor& e) {
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+        };
+        so.dup_handle_fd = [st](uint64_t h, bool& writable) -> int {
+            auto it = st->handles.find(h);
+            if (it == st->handles.end() || it->second->kind != State::KObject::File || !it->second->file) return -1;
+            writable = it->second->host_writable;
+            return ::dup(it->second->file->fd);
+        };
+        so.trace_files = st->cfg.trace_files;
+        RegisterX64CrtStdioShims(ex, std::move(so));
     }
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
