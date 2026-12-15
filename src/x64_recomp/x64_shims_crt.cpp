@@ -8,6 +8,7 @@
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
 #include "macky/x64_recomp/x64_shims_crt_env.hpp"
+#include "macky/x64_recomp/x64_shims_crt_errmsg.hpp"
 #include "macky/x64_recomp/x64_shims_crt_fs.hpp"
 #include "macky/x64_recomp/x64_shims_crt_stdio.hpp"
 #include "macky/x64_recomp/x64_shims_bugsplat.hpp"
@@ -105,6 +106,7 @@ struct State {
     std::mutex tok_mu;
     std::unordered_map<uint32_t, uint64_t> tok_a, tok_w;
     uint64_t invalid_parameter_handler = 0;
+    uint64_t signal_handlers[24] = {}; // signal(): SIG_DFL (0) / SIG_IGN (1) / handler, by signal number
     uint64_t purecall_handler = 0;
     uint64_t terminate_handler = 0;
     uint64_t new_handler = 0;
@@ -3023,13 +3025,73 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         Ret(cpu, X64HybridExecutor::kGuestProcessId);
         return true;
     });
-    reg("signal", [](X64CpuState& cpu, X64HybridExecutor& e) {
+    // void (*signal(int, void (*)(int)))(int): the table is kept so raise() / abort() can run an installed handler.
+    // SIGINT 2, SIGILL 4, SIGABRT_COMPAT 6, SIGFPE 8, SIGSEGV 11, SIGTERM 15, SIGBREAK 21, SIGABRT 22. SIG_ERR = -1 + EINVAL.
+    auto valid_signal = [](int sig) { return sig == 2 || sig == 4 || sig == 6 || sig == 8 || sig == 11 || sig == 15 || sig == 21 || sig == 22; };
+    reg("signal", [st, errno_va, valid_signal](X64CpuState& cpu, X64HybridExecutor& e) {
         const int sig = static_cast<int>(e.Arg(0));
-        // SIGINT 2, SIGILL 4, SIGFPE 8, SIGSEGV 11, SIGTERM 15, SIGBREAK 21, SIGABRT 22 / 6.
-        const bool valid = sig == 2 || sig == 4 || sig == 8 || sig == 11 || sig == 15 || sig == 21 || sig == 22 || sig == 6;
-        Ret(cpu, valid ? 0 : static_cast<uint64_t>(-1)); // previous handler: SIG_DFL; SIG_ERR otherwise
+        const uint64_t handler = e.Arg(1);
+        if (!valid_signal(sig) || handler == ~0ull) {
+            e.WriteU32(errno_va(e), 22);
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+            Ret(cpu, ~0ull);
+            return true;
+        }
+        Ret(cpu, st->signal_handlers[sig]);
+        st->signal_handlers[sig] = handler;
         return true;
     });
+    // int raise(int): SIG_IGN -> 0; an installed handler runs (reset to SIG_DFL first for SIGSEGV / SIGILL / SIGFPE);
+    // SIG_DFL ends the process with exit code 3, like abort().
+    reg("raise", [st, errno_va, valid_signal](X64CpuState& cpu, X64HybridExecutor& e) {
+        const int sig = static_cast<int>(e.Arg(0));
+        if (!valid_signal(sig)) {
+            e.WriteU32(errno_va(e), 22);
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+            Ret(cpu, ~0ull);
+            return true;
+        }
+        const uint64_t h = st->signal_handlers[sig];
+        if (h == 1) { Ret(cpu, 0); return true; }
+        if (h == 0) { Ret(cpu, 0); e.RequestExit(3); return true; }
+        if (sig == 4 || sig == 8 || sig == 11) st->signal_handlers[sig] = 0;
+        e.CallGuest(h, {static_cast<uint64_t>(sig)});
+        if (e.GuestCallFailed()) return false;
+        Ret(cpu, 0);
+        return true;
+    });
+    // _invalid_parameter_noinfo / _noreturn / _invoke_watson: run the handler installed with _set_invalid_parameter_handler;
+    // with none (the default handler) the process dies with STATUS_STACK_BUFFER_OVERRUN (0xC0000409), as a fail-fast does.
+    // noinfo returns when a handler returned; the other two never do.
+    auto invalid_noinfo = [st](X64HybridExecutor& e, bool returns) {
+        if (st->invalid_parameter_handler) {
+            e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+            if (e.GuestCallFailed()) return false;
+            if (returns) return true;
+        }
+        e.RequestExit(0xC0000409ull);
+        return true;
+    };
+    reg("_invalid_parameter_noinfo", [invalid_noinfo](X64CpuState&, X64HybridExecutor& e) { return invalid_noinfo(e, true); });
+    reg("_invalid_parameter_noinfo_noreturn", [invalid_noinfo](X64CpuState&, X64HybridExecutor& e) { return invalid_noinfo(e, false); });
+    reg("_invoke_watson", [invalid_noinfo](X64CpuState&, X64HybridExecutor& e) { return invalid_noinfo(e, false); });
+    // _wassert(msg, file, line): the CRT assertion; no UI here, the process ends with exit code 3 (abort).
+    reg("_wassert", [st](X64CpuState&, X64HybridExecutor& e) {
+        const uint64_t h = st->signal_handlers[22];
+        if (h > 1) { e.CallGuest(h, {22}); if (e.GuestCallFailed()) return false; }
+        e.RequestExit(3);
+        return true;
+    });
+    // int system(const char*): there is no command interpreter in the guest. NULL asks "is there one?" -> 0; a command fails
+    // with ENOENT and -1 (cmd.exe missing). Nothing is ever spawned on the host.
+    for (const char* fn : {"system", "_wsystem"}) {
+        reg(fn, [errno_va](X64CpuState& cpu, X64HybridExecutor& e) {
+            if (!e.Arg(0)) { Ret(cpu, 0); return true; }
+            e.WriteU32(errno_va(e), 2);
+            Ret(cpu, ~0ull);
+            return true;
+        });
+    }
     // int _seh_filter_exe(unsigned long ExceptionNum, PEXCEPTION_POINTERS) / _seh_filter_dll(same): the UCRT's last-level SEH
     // filters (mainCRTStartup's __scrt_common_main_seh / the DLL entry's). They map the exception to a C signal (access
     // violation -> SIGSEGV, ...) and run the handler installed with signal(); with none installed (SIG_DFL), which is always
@@ -3063,7 +3125,12 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return true;
     });
     reg("_c_exit", [](X64CpuState&, X64HybridExecutor&) { return true; });
-    reg("abort", [](X64CpuState&, X64HybridExecutor& e) { e.RequestExit(3); return true; });
+    reg("abort", [st](X64CpuState&, X64HybridExecutor& e) { // raise(SIGABRT) first, then exit code 3 whatever the handler did
+        const uint64_t h = st->signal_handlers[22];
+        if (h > 1) { e.CallGuest(h, {22}); if (e.GuestCallFailed()) return false; }
+        e.RequestExit(3);
+        return true;
+    });
     reg("terminate", [](X64CpuState&, X64HybridExecutor& e) { e.RequestExit(3); return true; });
 
     // =========================================================================================
@@ -7042,6 +7109,19 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         };
         fs.trace_files = st->cfg.trace_files;
         RegisterX64CrtFsShims(ex, std::move(fs));
+    }
+    {
+        // api-ms-win-crt-runtime error messages: strerror[_s], _strerror[_s], _wcserror[_s], __wcserror[_s], errno accessors.
+        X64CrtErrEnv er;
+        er.errno_va = errno_va;
+        er.doserrno_va = [st](X64HybridExecutor& e) {
+            if (!st->doserrno_va) st->doserrno_va = AllocInt(e, 0);
+            return st->doserrno_va;
+        };
+        er.invalid_parameter = [st](X64HybridExecutor& e) {
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+        };
+        RegisterX64CrtErrorShims(ex, std::move(er));
     }
     {
         // api-ms-win-crt-environment: getenv / _putenv / _dupenv_s family over the same table as Get/SetEnvironmentVariable.

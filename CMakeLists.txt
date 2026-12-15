@@ -139,6 +139,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_crt_fs.cpp
     src/x64_recomp/x64_shims_crt_env.cpp
+    src/x64_recomp/x64_shims_crt_errmsg.cpp
     src/x64_recomp/x64_shims_crt_stdio.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
     src/x64_recomp/x64_nt_registry.cpp

@@ -8515,6 +8515,166 @@ void TestStrtokPerThread() {
     assert(run.U64(kOut + 32) == kStrA + 2 && run.ex.ReadCString(run.U64(kOut + 32), 8) == "b");
 }
 
+
+// api-ms-win-crt-runtime-l1-1-0: strerror family, wide messages, errno accessors, signal / raise, system, fail-fast stubs.
+constexpr const char* kRt = "api-ms-win-crt-runtime-l1-1-0.dll";
+uint64_t RtCall(PfHarness& h, const char* fn, std::initializer_list<uint64_t> a) {
+    const uint64_t r = h.ex.CallGuest(h.ex.AddImportTrampoline(kRt, fn), a);
+    assert(!h.ex.GuestCallFailed());
+    return r;
+}
+std::string RtW(PfHarness& h, uint64_t va) {
+    std::string a;
+    assert(va);
+    for (;; va += 2) {
+        uint16_t c = 0;
+        assert(h.ex.ReadMem(va, &c, 2));
+        if (!c) return a;
+        a.push_back(static_cast<char>(c));
+    }
+}
+void RtSetErrno(PfHarness& h, uint32_t v) { assert(h.ex.WriteU32(RtCall(h, "_errno", {}), v)); }
+uint32_t RtErrno(PfHarness& h) { uint32_t v = 0; assert(h.ex.ReadU32(RtCall(h, "_errno", {}), v)); return v; }
+X64RunResult RtRunRaw(PfHarness& h, const char* fn, std::vector<uint64_t> args) {
+    assert(h.ex.WriteU64(kData, h.ex.AddImportTrampoline(kRt, fn)));
+    args.resize(7, 0);
+    assert(h.ex.WriteMem(kPfArgs, args.data(), 7 * 8));
+    return h.ex.Run(kCode, 100000);
+}
+
+void TestCrtRuntimeErrors() {
+    PfHarness h;
+    const uint64_t buf = kS, wbuf = kS2, pfx = kD;
+
+    // strerror_s: the UCRT table, NUL-terminated.
+    assert(RtCall(h, "strerror_s", {buf, 64, 2}) == 0);
+    assert(h.ex.ReadCString(buf, 64) == "No such file or directory");
+    assert(RtCall(h, "strerror_s", {buf, 64, 13}) == 0);
+    assert(h.ex.ReadCString(buf, 64) == "Permission denied");
+    assert(RtCall(h, "strerror_s", {buf, 64, 0}) == 0 && h.ex.ReadCString(buf, 64) == "No error");
+    // Out of range (negative, >= _sys_nerr) -> "Unknown error".
+    assert(RtCall(h, "strerror_s", {buf, 64, 9999}) == 0 && h.ex.ReadCString(buf, 64) == "Unknown error");
+    assert(RtCall(h, "strerror_s", {buf, 64, static_cast<uint32_t>(-5)}) == 0 && h.ex.ReadCString(buf, 64) == "Unknown error");
+    // Short buffer: cut to size-1 characters (strncpy_s with size-1) and NUL-terminated, still 0.
+    assert(h.ex.WriteMem(buf, "XXXXXXXXXXXX", 13));
+    assert(RtCall(h, "strerror_s", {buf, 8, 2}) == 0);
+    assert(h.ex.ReadCString(buf, 64) == "No such");
+    assert(RtCall(h, "strerror_s", {buf, 1, 2}) == 0 && h.ex.ReadCString(buf, 64).empty());
+    // NULL buffer or zero size -> EINVAL (and errno).
+    RtSetErrno(h, 0);
+    assert(RtCall(h, "strerror_s", {0, 64, 2}) == 22 && RtErrno(h) == 22);
+    assert(RtCall(h, "strerror_s", {buf, 0, 2}) == 22);
+
+    // strerror: stable pointers per errnum, same text.
+    const uint64_t p2 = RtCall(h, "strerror", {2});
+    assert(p2 && h.ex.ReadCString(p2, 64) == "No such file or directory");
+    assert(RtCall(h, "strerror", {2}) == p2);
+    const uint64_t p13 = RtCall(h, "strerror", {13});
+    assert(p13 != p2 && h.ex.ReadCString(p13, 64) == "Permission denied" && h.ex.ReadCString(p2, 64) == "No such file or directory");
+    assert(h.ex.ReadCString(RtCall(h, "strerror", {static_cast<uint32_t>(-1)}), 64) == "Unknown error");
+    assert(h.ex.ReadCString(RtCall(h, "strerror", {42}), 64) == "Illegal byte sequence");
+
+    // _strerror / _strerror_s: "<prefix>: <message>\n" from the current errno.
+    RtSetErrno(h, 2);
+    assert(RtCall(h, "_strerror", {0}) != 0);
+    assert(h.ex.ReadCString(RtCall(h, "_strerror", {0}), 128) == "No such file or directory\n");
+    assert(h.ex.WriteMem(pfx, "fopen", 6));
+    assert(h.ex.ReadCString(RtCall(h, "_strerror", {pfx}), 128) == "fopen: No such file or directory\n");
+    assert(RtCall(h, "_strerror_s", {buf, 128, pfx}) == 0);
+    assert(h.ex.ReadCString(buf, 128) == "fopen: No such file or directory\n");
+    assert(RtCall(h, "_strerror_s", {buf, 8, pfx}) == 0 && h.ex.ReadCString(buf, 128) == "fopen: ");
+    RtSetErrno(h, 0);
+    assert(RtCall(h, "_strerror_s", {0, 8, pfx}) == 22);
+
+    // _wcserror / _wcserror_s / __wcserror / __wcserror_s.
+    assert(RtW(h, RtCall(h, "_wcserror", {13})) == "Permission denied");
+    assert(RtCall(h, "_wcserror", {13}) == RtCall(h, "_wcserror", {13}));
+    assert(RtCall(h, "_wcserror_s", {wbuf, 64, 2}) == 0 && RtW(h, wbuf) == "No such file or directory");
+    assert(RtCall(h, "_wcserror_s", {wbuf, 5, 2}) == 0 && RtW(h, wbuf) == "No s");
+    RtSetErrno(h, 0);
+    assert(RtCall(h, "_wcserror_s", {0, 5, 2}) == 22 && RtErrno(h) == 22);
+    assert(RtCall(h, "_wcserror_s", {wbuf, 0, 2}) == 22);
+    {
+        const uint16_t wp[] = {'o', 'p', 'e', 'n', 0};
+        assert(h.ex.WriteMem(pfx + 0x40, wp, sizeof(wp)));
+    }
+    RtSetErrno(h, 13);
+    assert(RtW(h, RtCall(h, "__wcserror", {0})) == "Permission denied\n");
+    assert(RtW(h, RtCall(h, "__wcserror", {pfx + 0x40})) == "open: Permission denied\n");
+    assert(RtCall(h, "__wcserror_s", {wbuf, 64, pfx + 0x40}) == 0 && RtW(h, wbuf) == "open: Permission denied\n");
+    assert(RtCall(h, "__wcserror_s", {0, 64, pfx + 0x40}) == 22);
+
+    // __sys_nerr / __sys_errlist.
+    uint32_t nerr = 0;
+    assert(h.ex.ReadU32(RtCall(h, "__sys_nerr", {}), nerr) && nerr == 43);
+    const uint64_t list = RtCall(h, "__sys_errlist", {});
+    uint64_t e2 = 0;
+    assert(h.ex.ReadU64(list + 2 * 8, e2) && h.ex.ReadCString(e2, 64) == "No such file or directory");
+
+    // _get_errno / _set_errno / _get_doserrno / _set_doserrno / __doserrno.
+    RtSetErrno(h, 0);
+    assert(RtCall(h, "_set_errno", {13}) == 0 && RtErrno(h) == 13);
+    assert(RtCall(h, "_get_errno", {buf}) == 0);
+    uint32_t v = 0;
+    assert(h.ex.ReadU32(buf, v) && v == 13);
+    assert(RtCall(h, "_get_errno", {0}) == 22);
+    assert(RtCall(h, "_set_doserrno", {5}) == 0);
+    assert(RtCall(h, "_get_doserrno", {buf}) == 0 && h.ex.ReadU32(buf, v) && v == 5);
+    assert(h.ex.ReadU32(RtCall(h, "__doserrno", {}), v) && v == 5);
+    assert(RtCall(h, "_get_doserrno", {0}) == 22);
+}
+
+void TestCrtRuntimeSignalsAndStubs() {
+    PfHarness h;
+    // signal keeps a table: previous handler is returned; invalid signal / SIG_ERR handler -> SIG_ERR + EINVAL.
+    assert(RtCall(h, "signal", {2, 1}) == 0);                        // SIGINT: SIG_DFL -> SIG_IGN
+    assert(RtCall(h, "signal", {2, 0}) == 1);                        // previous was SIG_IGN
+    assert(RtCall(h, "signal", {22, 1}) == 0);                       // SIGABRT ignored
+    RtSetErrno(h, 0);
+    assert(RtCall(h, "signal", {99, 1}) == ~0ull && RtErrno(h) == 22);
+    assert(RtCall(h, "signal", {2, ~0ull}) == ~0ull);
+    // raise: SIG_IGN -> 0 without ending the run; invalid -> -1 / EINVAL.
+    assert(RtCall(h, "raise", {22}) == 0);
+    RtSetErrno(h, 0);
+    assert(RtCall(h, "raise", {77}) == ~0ull && RtErrno(h) == 22);
+    // abort with SIGABRT ignored still ends the process with exit code 3.
+    {
+        X64RunResult r = RtRunRaw(h, "abort", {});
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 3);
+    }
+    {
+        PfHarness h2; // raise(SIGTERM) with SIG_DFL ends the process with exit code 3
+        X64RunResult r = RtRunRaw(h2, "raise", {15});
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 3);
+    }
+    {
+        PfHarness h2; // no invalid-parameter handler: fail-fast (0xC0000409)
+        X64RunResult r = RtRunRaw(h2, "_invalid_parameter_noinfo", {});
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xC0000409ull);
+    }
+    {
+        PfHarness h2;
+        X64RunResult r = RtRunRaw(h2, "_invalid_parameter_noinfo_noreturn", {});
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xC0000409ull);
+    }
+    {
+        PfHarness h2;
+        X64RunResult r = RtRunRaw(h2, "_invoke_watson", {0, 0, 0, 0, 0});
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 0xC0000409ull);
+    }
+    {
+        PfHarness h2;
+        X64RunResult r = RtRunRaw(h2, "_wassert", {0, 0, 1});
+        assert(r.reason == X64StopReason::ExitRequested && r.exit_code == 3);
+    }
+    // system: no interpreter. NULL -> 0; a command -> -1 / ENOENT, never spawned.
+    PfHarness h3;
+    assert(RtCall(h3, "system", {0}) == 0);
+    assert(h3.ex.WriteMem(kS, "echo hi", 8));
+    RtSetErrno(h3, 0);
+    assert(static_cast<int32_t>(RtCall(h3, "system", {kS})) == -1 && RtErrno(h3) == 2);
+}
+
 } // namespace crtstr
 
 
@@ -8549,6 +8709,8 @@ int main(int argc, char** argv) {
     crtstr::TestStrtokFamily();
     crtstr::TestSpnPbrkColl();
     crtstr::TestStrtokPerThread();
+    crtstr::TestCrtRuntimeErrors();
+    crtstr::TestCrtRuntimeSignalsAndStubs();
     TestPrintfFamily();
     TestNtFileIo();
     TestFileOps();
