@@ -1,0 +1,309 @@
+#include "macky/x64_recomp/x64_shims_vcruntime_rtti.hpp"
+
+#include "macky/x64_recomp/x64_hybrid.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace macky {
+
+namespace vcruntime_rtti {
+namespace {
+
+using E = X64HybridExecutor;
+
+uint64_t U64(E& e, uint64_t va) { uint64_t v = 0; e.ReadU64(va, v); return v; }
+int32_t I32(E& e, uint64_t va) { int32_t v = 0; e.ReadMem(va, &v, 4); return v; }
+uint32_t U32(E& e, uint64_t va) { uint32_t v = 0; e.ReadMem(va, &v, 4); return v; }
+
+struct Col {
+    uint64_t addr = 0, image = 0;
+    uint32_t offset = 0, cd_offset = 0;
+    int32_t p_type = 0, p_chd = 0;
+};
+
+bool ReadCol(E& e, uint64_t inptr, Col& c) {
+    const uint64_t vptr = U64(e, inptr);
+    if (!vptr) return false;
+    c.addr = U64(e, vptr - 8);
+    uint32_t probe = 0;
+    if (!c.addr || !e.ReadMem(c.addr, &probe, 4) || !e.ReadMem(c.addr + 0x14, &probe, 4)) return false;
+    if (U32(e, c.addr) != 1) return false; // signature: 1 on x64
+    c.offset = U32(e, c.addr + 4);
+    c.cd_offset = U32(e, c.addr + 8);
+    c.p_type = I32(e, c.addr + 0xC);
+    c.p_chd = I32(e, c.addr + 0x10);
+    c.image = c.addr - static_cast<uint64_t>(static_cast<int64_t>(I32(e, c.addr + 0x14)));
+    return true;
+}
+
+std::string TdName(E& e, uint64_t td) { return e.ReadCString(td + 0x10, 256); }
+bool TypeEq(E& e, uint64_t a, uint64_t b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    return TdName(e, a) == TdName(e, b);
+}
+
+// where{mdisp, pdisp, vdisp} -> displacement of the base inside the complete object.
+int64_t PmdOffset(E& e, uint64_t complete, uint64_t bcd) {
+    int64_t off = I32(e, bcd + 8);
+    const int32_t pdisp = I32(e, bcd + 0xC), vdisp = I32(e, bcd + 0x10);
+    if (pdisp >= 0) {
+        off += pdisp;
+        const uint64_t vbptr = U64(e, complete + static_cast<int64_t>(pdisp));
+        off += I32(e, vbptr + static_cast<int64_t>(vdisp));
+    }
+    return off;
+}
+
+struct Base {
+    uint64_t bcd, type;
+    int64_t off;
+    uint32_t num_contained, attrs;
+};
+
+} // namespace
+
+uint64_t DynamicCast(E& e, uint64_t inptr, int32_t vf_delta, uint64_t src_type, uint64_t target_type, bool* failed_ref) {
+    if (failed_ref) *failed_ref = false;
+    if (!inptr) return 0;
+    if (vf_delta) inptr += static_cast<int64_t>(vf_delta);
+    Col c;
+    if (!ReadCol(e, inptr, c)) return 0;
+    // MSVC: complete = inptr - offset; the construction displacement (read at inptr - cdOffset) is ADDED when present.
+    uint64_t complete = inptr - c.offset;
+    if (c.cd_offset) complete += static_cast<uint64_t>(static_cast<int64_t>(I32(e, inptr - c.cd_offset)));
+    const int64_t src_off = static_cast<int64_t>(inptr - complete);
+
+    const uint64_t chd = c.image + static_cast<uint64_t>(static_cast<int64_t>(c.p_chd));
+    const uint32_t n = U32(e, chd + 8);
+    const uint64_t arr = c.image + static_cast<uint64_t>(static_cast<int64_t>(I32(e, chd + 0xC)));
+    if (n == 0 || n > 4096) return 0;
+    std::vector<Base> bases(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t bcd = c.image + static_cast<uint64_t>(static_cast<int64_t>(I32(e, arr + 4ull * i)));
+        Base& b = bases[i];
+        b.bcd = bcd;
+        b.type = c.image + static_cast<uint64_t>(static_cast<int64_t>(I32(e, bcd)));
+        b.num_contained = U32(e, bcd + 4);
+        b.attrs = U32(e, bcd + 0x14);
+        b.off = PmdOffset(e, complete, bcd);
+    }
+
+    bool found = false, ambiguous = false;
+    int64_t result = 0;
+    auto record = [&](int64_t off) {
+        if (!found) { found = true; result = off; }
+        else if (result != off) ambiguous = true;
+    };
+
+    // Pass 1, down-cast / identity: a target base that holds the source (itself or a contained base) as a public base at the
+    // source's offset.
+    for (uint32_t i = 0; i < n; ++i) {
+        const Base& b = bases[i];
+        if (!TypeEq(e, b.type, target_type)) continue;
+        bool holds_src = false;
+        if (TypeEq(e, b.type, src_type) && b.off == src_off) holds_src = true;
+        for (uint32_t j = 1; !holds_src && j <= b.num_contained && i + j < n; ++j) {
+            const Base& s = bases[i + j];
+            if (TypeEq(e, s.type, src_type) && s.off == src_off && !(s.attrs & kBcdPrivOrProtBase)) holds_src = true;
+        }
+        if (holds_src) record(b.off);
+    }
+    if (ambiguous) return 0;
+
+    // Pass 2, up-/cross-cast: the source must be a public base of the complete object, the target a unique public base.
+    if (!found) {
+        bool src_public = false;
+        for (uint32_t i = 0; i < n && !src_public; ++i) {
+            const Base& b = bases[i];
+            if (TypeEq(e, b.type, src_type) && b.off == src_off && !(b.attrs & kBcdPrivOrProtBase)) src_public = true;
+        }
+        if (src_public) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const Base& b = bases[i];
+                if (TypeEq(e, b.type, target_type) && !(b.attrs & kBcdPrivOrProtBase)) record(b.off);
+            }
+            if (ambiguous) return 0;
+        }
+    }
+    if (!found) {
+        if (failed_ref) *failed_ref = true;
+        return 0;
+    }
+    return complete + static_cast<uint64_t>(result);
+}
+
+uint64_t CastToVoid(E& e, uint64_t inptr) {
+    if (!inptr) return 0;
+    Col c;
+    if (!ReadCol(e, inptr, c)) return 0;
+    uint64_t complete = inptr - c.offset;
+    if (c.cd_offset) complete += static_cast<uint64_t>(static_cast<int64_t>(I32(e, inptr - c.cd_offset)));
+    return complete;
+}
+
+uint64_t TypeId(E& e, uint64_t inptr) {
+    if (!inptr) return 0;
+    Col c;
+    if (!ReadCol(e, inptr, c)) return 0;
+    return c.image + static_cast<uint64_t>(static_cast<int64_t>(c.p_type));
+}
+
+} // namespace vcruntime_rtti
+
+namespace {
+
+using E = X64HybridExecutor;
+using R = X64CpuState;
+
+uint64_t Ret(R& cpu, uint64_t v) { cpu.gpr[R::RAX] = v; return v; }
+
+// Minimal undecoration of ".?AV<name>@<scope>@@" -> "class scope::name" (templates and others keep the decorated body).
+std::string Undecorate(const std::string& dec) {
+    if (dec.size() < 5 || dec.compare(0, 3, ".?A") != 0) return dec;
+    const char kind = dec[3];
+    const char* kw = kind == 'V' ? "class " : kind == 'U' ? "struct " : kind == 'T' ? "union " : nullptr;
+    std::string body = dec.substr(4);
+    if (!kw || body.size() < 2 || body.compare(body.size() - 2, 2, "@@") != 0 || body.find('?') != std::string::npos) return dec.substr(1);
+    body.resize(body.size() - 2);
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (pos <= body.size()) {
+        const size_t at = body.find('@', pos);
+        parts.push_back(body.substr(pos, at == std::string::npos ? std::string::npos : at - pos));
+        if (at == std::string::npos) break;
+        pos = at + 1;
+    }
+    std::string out = kw;
+    for (size_t i = parts.size(); i-- > 0;) {
+        out += parts[i];
+        if (i) out += "::";
+    }
+    return out;
+}
+
+struct Slots {
+    std::mutex mu;
+    std::map<uint32_t, uint64_t> cells; // thread id -> 16-byte cell {exception, context}
+};
+
+} // namespace
+
+void RegisterX64VcruntimeRttiShims(X64HybridExecutor& ex, X64VcruntimeHooks hooks) {
+    auto warned = std::make_shared<bool>(false);
+    auto slots = std::make_shared<Slots>();
+    auto reg = [&](const char* name, X64HybridExecutor::ImportHandler h) { ex.RegisterImport(name, std::move(h)); };
+
+    // void* __RTDynamicCast(void* inptr, long VfDelta, void* SrcType, void* TargetType, int isReference)
+    reg("__RTDynamicCast", [warned](R& cpu, E& e) {
+        bool failed = false;
+        const uint64_t r = vcruntime_rtti::DynamicCast(e, e.Arg(0), static_cast<int32_t>(e.Arg(1)), e.Arg(2), e.Arg(3), &failed);
+        if (failed && static_cast<uint32_t>(e.Arg(4)) != 0 && !*warned) {
+            *warned = true;
+            std::fprintf(stderr, "[rtti] dynamic_cast<T&> failed (would throw std::bad_cast); returning null instead\n");
+        }
+        Ret(cpu, r);
+        return true;
+    });
+    reg("__RTCastToVoid", [](R& cpu, E& e) { Ret(cpu, vcruntime_rtti::CastToVoid(e, e.Arg(0))); return true; });
+    reg("__RTtypeid", [warned](R& cpu, E& e) {
+        if (!e.Arg(0) && !*warned) {
+            *warned = true;
+            std::fprintf(stderr, "[rtti] typeid(*nullptr) (would throw std::bad_typeid); returning null\n");
+        }
+        Ret(cpu, vcruntime_rtti::TypeId(e, e.Arg(0)));
+        return true;
+    });
+    // const char* __std_type_info_name(__std_type_info_data* data, __type_info_node* root): data = &type_info + 8.
+    reg("__std_type_info_name", [](R& cpu, E& e) {
+        const uint64_t data = e.Arg(0);
+        uint64_t cached = 0;
+        if (!e.ReadU64(data, cached)) return false;
+        if (!cached) {
+            const std::string name = Undecorate(e.ReadCString(data + 8, 512));
+            cached = e.HeapAlloc(name.size() + 1, true);
+            if (!cached || !e.WriteMem(cached, name.c_str(), name.size() + 1) || !e.WriteU64(data, cached)) return false;
+        }
+        Ret(cpu, cached);
+        return true;
+    });
+    reg("__std_type_info_compare", [](R& cpu, E& e) {
+        const int r = std::strcmp(e.ReadCString(e.Arg(0) + 8, 512).c_str(), e.ReadCString(e.Arg(1) + 8, 512).c_str());
+        Ret(cpu, static_cast<uint32_t>(r < 0 ? -1 : (r > 0 ? 1 : 0)));
+        return true;
+    });
+    reg("__std_type_info_hash", [](R& cpu, E& e) {
+        const std::string n = e.ReadCString(e.Arg(0) + 8, 512); // FNV-1a 64, skipping the leading '.' like the CRT
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = n.empty() ? 0 : 1; i < n.size(); ++i) {
+            h ^= static_cast<uint8_t>(n[i]);
+            h *= 1099511628211ull;
+        }
+        Ret(cpu, h);
+        return true;
+    });
+    // void __std_exception_copy(const __std_exception_data* from, __std_exception_data* to): {const char* what; bool do_free}.
+    reg("__std_exception_copy", [](R&, E& e) {
+        const uint64_t from = e.Arg(0), to = e.Arg(1);
+        uint64_t what = 0;
+        uint8_t do_free = 0;
+        if (!e.ReadU64(from, what) || !e.ReadMem(from + 8, &do_free, 1)) return false;
+        uint64_t out = what;
+        uint8_t out_free = 0;
+        if (what && do_free) {
+            const std::string s = e.ReadCString(what, 1 << 16);
+            out = e.HeapAlloc(s.size() + 1, true);
+            if (!out || !e.WriteMem(out, s.c_str(), s.size() + 1)) return false;
+            out_free = 1;
+        }
+        return e.WriteU64(to, out) && e.WriteMem(to + 8, &out_free, 1);
+    });
+    reg("__std_exception_destroy", [](R&, E& e) {
+        const uint64_t d = e.Arg(0);
+        uint64_t what = 0;
+        uint8_t do_free = 0;
+        if (!e.ReadU64(d, what) || !e.ReadMem(d + 8, &do_free, 1)) return false;
+        if (do_free && what) e.HeapFree(what);
+        const uint8_t zero = 0;
+        return e.WriteU64(d, 0) && e.WriteMem(d + 8, &zero, 1);
+    });
+    // Pending-exception slots (std::exception_ptr plumbing): one 16-byte cell per guest thread.
+    auto slot = [slots](E& e, uint64_t delta) -> uint64_t {
+        std::lock_guard<std::mutex> lk(slots->mu);
+        uint64_t& cell = slots->cells[e.CurrentThreadId()];
+        if (!cell) cell = e.HeapAlloc(16, true);
+        return cell ? cell + delta : 0;
+    };
+    reg("__current_exception", [slot](R& cpu, E& e) { Ret(cpu, slot(e, 0)); return true; });
+    reg("__current_exception_context", [slot](R& cpu, E& e) { Ret(cpu, slot(e, 8)); return true; });
+    // void __cdecl _purecall(): the handler set by _set_purecall_handler, else R6025 and exit(3) like the CRT's abort path.
+    reg("_purecall", [hooks](R&, E& e) {
+        const uint64_t h = hooks.purecall_handler ? hooks.purecall_handler() : 0;
+        if (h) {
+            e.CallGuest(h, {});
+            if (e.GuestCallFailed()) return false;
+        } else {
+            std::fprintf(stderr, "[crt] R6025 - pure virtual function call\n");
+        }
+        e.RequestExit(3);
+        return true;
+    });
+    // void __std_terminate(): the set_terminate handler (if it returns, abort), else exit code 3.
+    reg("__std_terminate", [hooks](R&, E& e) {
+        const uint64_t h = hooks.terminate_handler ? hooks.terminate_handler() : 0;
+        if (h) {
+            e.CallGuest(h, {});
+            if (e.GuestCallFailed()) return false;
+        }
+        e.RequestExit(3);
+        return true;
+    });
+}
+
+} // namespace macky
