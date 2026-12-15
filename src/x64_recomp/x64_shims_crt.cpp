@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/x64_recomp/x64_shims_crt_env.hpp"
 #include "macky/x64_recomp/x64_shims_crt_fs.hpp"
 #include "macky/x64_recomp/x64_shims_bugsplat.hpp"
 #include "macky/x64_recomp/x64_shims_steam_api.hpp"
@@ -7040,6 +7041,16 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         };
         fs.trace_files = st->cfg.trace_files;
         RegisterX64CrtFsShims(ex, std::move(fs));
+    }
+    {
+        // api-ms-win-crt-environment: getenv / _putenv / _dupenv_s family over the same table as Get/SetEnvironmentVariable.
+        X64CrtEnvEnv ce;
+        ce.table = [st]() -> std::vector<std::string>& { return st->cfg.environment; };
+        ce.set_errno = [errno_va](X64HybridExecutor& e, int v) { e.WriteU32(errno_va(e), static_cast<uint32_t>(v)); };
+        ce.invalid_parameter = [st](X64HybridExecutor& e) {
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+        };
+        RegisterX64CrtEnvShims(ex, std::move(ce));
     }
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
