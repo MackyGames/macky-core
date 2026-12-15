@@ -15,10 +15,6 @@ namespace macky {
 
 namespace {
 
-constexpr uint32_t kStatusSuccess = 0;
-constexpr uint32_t kStatusInvalidHandle = 0xC0000008u;
-constexpr uint32_t kStatusInvalidParameter = 0xC000000Du;
-constexpr uint32_t kStatusNotFound = 0xC0000225u;
 
 constexpr uint32_t kErrorInvalidParameter = 87;
 constexpr uint32_t kNteBadUid = 0x80090001u;
@@ -28,14 +24,11 @@ constexpr uint32_t kNteBadProvider = 0x80090013u;
 constexpr uint32_t kNteBadProvType = 0x80090014u;
 constexpr uint32_t kNteBadKeyset = 0x80090016u;
 
-constexpr uint32_t kBcryptRngUseEntropyInBuffer = 0x1;
-constexpr uint32_t kBcryptUseSystemPreferredRng = 0x2;
 constexpr uint32_t kProvRsaFull = 1, kProvRsaAes = 24;
 constexpr uint32_t kCryptVerifyContext = 0xF0000000u, kCryptSilent = 0x40;
 constexpr uint32_t kEinval = 22;
 constexpr uint64_t kTebLastError = 0x68;
 
-constexpr uint64_t kAlgHandleBase = 0x0000524E47000000ull; // opaque, 16-aligned: BCRYPT_ALG_HANDLE
 constexpr uint64_t kProvHandleBase = 0x0000435250000000ull; // opaque: HCRYPTPROV
 
 uint64_t SplitMix64(uint64_t& s) {
@@ -50,9 +43,8 @@ struct RandomState {
     uint64_t stream = 0;     // SplitMix64 state
     uint64_t word = 0;       // current word, consumed little-endian
     unsigned left = 0;       // bytes still unused in `word`
-    std::set<uint64_t> algs; // open BCRYPT_ALG_HANDLEs (RNG)
     std::set<uint64_t> provs; // open HCRYPTPROVs
-    uint64_t next_alg = 1, next_prov = 1;
+    uint64_t next_prov = 1;
 
     std::mutex mu;
 
@@ -112,12 +104,6 @@ bool FillGuest(RandomState& st, X64HybridExecutor& e, uint64_t va, uint64_t len)
     return true;
 }
 
-const char* const kRealCryptoAlgorithms[] = {
-    "MD2", "MD4", "MD5", "SHA1", "SHA256", "SHA384", "SHA512", "AES", "DES", "DESX", "3DES", "3DES_112", "RC2", "RC4",
-    "RSA", "DSA", "DH", "ECDH", "ECDSA", "ECDH_P256", "ECDH_P384", "ECDH_P521", "ECDSA_P256", "ECDSA_P384", "ECDSA_P521",
-    "AES-CMAC", "AES-GMAC", "XTS-AES", "SP800_108_CTR_HMAC", "SP800_56A_CONCAT", "PBKDF2", "CAPI_KDF", "HKDF", "RSA_SIGN",
-    "DSA", "ECDSA_ED25519", "ECDH_ED25519"};
-
 const char* const kProviders[] = {"Microsoft Base Cryptographic Provider v1.0", "Microsoft Enhanced Cryptographic Provider v1.0",
                                   "Microsoft Strong Cryptographic Provider", "Microsoft Enhanced RSA and AES Cryptographic Provider",
                                   "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)"};
@@ -151,56 +137,8 @@ X64RandomFill RegisterX64RandomShims(X64HybridExecutor& ex, std::optional<uint64
         return true;
     });
 
-    // NTSTATUS BCryptGenRandom(BCRYPT_ALG_HANDLE, PUCHAR pbBuffer, ULONG cbBuffer, ULONG dwFlags)
-    ex.RegisterImport("BCryptGenRandom", [st, ret](X64CpuState& cpu, E& e) {
-        const uint64_t h = e.Arg(0), buf = e.Arg(1);
-        const uint64_t len = e.Arg(2) & 0xFFFFFFFFull;
-        const uint32_t flags = static_cast<uint32_t>(e.Arg(3));
-        auto status = [&](uint32_t s) { ret(cpu, s); return true; };
-        if (flags & ~(kBcryptRngUseEntropyInBuffer | kBcryptUseSystemPreferredRng)) return status(kStatusInvalidParameter);
-        if ((flags & kBcryptUseSystemPreferredRng) && (h != 0 || (flags & kBcryptRngUseEntropyInBuffer)))
-            return status(kStatusInvalidParameter);
-        if (h == 0 && !(flags & kBcryptUseSystemPreferredRng)) return status(kStatusInvalidParameter);
-        if (h != 0 && !st->algs.count(h)) return status(kStatusInvalidHandle);
-        if (buf == 0) return status(kStatusInvalidParameter);
-        if (!FillGuest(*st, e, buf, len)) return false; // unmapped buffer: access violation
-        return status(kStatusSuccess);
-    });
-    // NTSTATUS BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE* phAlgorithm, LPCWSTR pszAlgId, LPCWSTR pszImplementation, ULONG dwFlags)
-    ex.RegisterImport("BCryptOpenAlgorithmProvider", [st, ret](X64CpuState& cpu, E& e) {
-        const uint64_t out = e.Arg(0), id = e.Arg(1), impl = e.Arg(2);
-        const uint32_t flags = static_cast<uint32_t>(e.Arg(3));
-        auto status = [&](uint32_t s) { ret(cpu, s); return true; };
-        if (out == 0 || id == 0 || flags != 0) return status(kStatusInvalidParameter);
-        std::string alg;
-        if (!ReadName(e, id, true, alg)) return false;
-        if (impl != 0) {
-            std::string provider;
-            if (!ReadName(e, impl, true, provider)) return false;
-            if (Lower(provider) != "microsoft primitive provider") return status(kStatusNotFound);
-        }
-        if (Lower(alg) != "rng") {
-            for (const char* known : kRealCryptoAlgorithms) {
-                if (Lower(alg) == Lower(known)) {
-                    return false; // ShimFailed on BCryptOpenAlgorithmProvider: real crypto is out of scope here
-                }
-            }
-            return status(kStatusNotFound);
-        }
-        const uint64_t handle = kAlgHandleBase + 0x10 * st->next_alg++;
-        if (!e.WriteU64(out, handle)) return false;
-        st->algs.insert(handle);
-        return status(kStatusSuccess);
-    });
-    // NTSTATUS BCryptCloseAlgorithmProvider(BCRYPT_ALG_HANDLE, ULONG dwFlags)
-    ex.RegisterImport("BCryptCloseAlgorithmProvider", [st, ret](X64CpuState& cpu, E& e) {
-        const uint64_t h = e.Arg(0);
-        uint32_t s = kStatusSuccess;
-        if (static_cast<uint32_t>(e.Arg(1)) != 0) s = kStatusInvalidParameter;
-        else if (!st->algs.erase(h)) s = kStatusInvalidHandle;
-        ret(cpu, s);
-        return true;
-    });
+    // BCryptGenRandom / BCryptOpenAlgorithmProvider / BCryptCloseAlgorithmProvider live in x64_shims_bcrypt.cpp (they share the
+    // BCRYPT_ALG_HANDLE table with the hash / AES providers) and draw from the byte source returned below.
 
     // BOOL CryptAcquireContextA/W(HCRYPTPROV* phProv, LPCSTR szContainer, LPCSTR szProvider, DWORD dwProvType, DWORD dwFlags)
     auto acquire = [st, fail, ret](bool wide) {
@@ -276,13 +214,11 @@ const char* const* X64RandomExports(const char* module) {
     static const char* const kCryptbase[] = {"SystemFunction036", nullptr};
     static const char* const kAdvapi[] = {"SystemFunction036", "CryptAcquireContextA", "CryptAcquireContextW", "CryptGenRandom",
                                           "CryptReleaseContext", nullptr};
-    static const char* const kBcrypt[] = {"BCryptGenRandom", "BCryptOpenAlgorithmProvider", "BCryptCloseAlgorithmProvider", nullptr};
     static const char* const kPrimitives[] = {"ProcessPrng", nullptr};
     static const char* const kUcrt[] = {"rand_s", nullptr};
     const std::string m = module;
     if (m == "cryptbase.dll") return kCryptbase;
     if (m == "advapi32.dll") return kAdvapi;
-    if (m == "bcrypt.dll") return kBcrypt;
     if (m == "bcryptprimitives.dll") return kPrimitives;
     if (m == "ucrtbase.dll") return kUcrt;
     return nullptr;

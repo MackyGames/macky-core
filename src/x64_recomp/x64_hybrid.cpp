@@ -1,6 +1,7 @@
 #include "macky/x64_recomp/x64_hybrid.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
+#include "macky/x64_recomp/x64_shims_bcrypt.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2762,6 +2763,9 @@ bool X64HybridExecutor::InitLoader() {
 void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
     // Randomness family (x64_random.cpp): a guest may resolve these by name hash without importing them.
     if (const char* const* extra = X64RandomExports(m.name.c_str())) {
+        for (; *extra; ++extra) m.exports.push_back(*extra);
+    }
+    if (const char* const* extra = X64BcryptExports(m.name.c_str())) { // bcrypt.dll (x64_shims_bcrypt.cpp)
         for (; *extra; ++extra) m.exports.push_back(*extra);
     }
     if (m.name == "advapi32.dll") {

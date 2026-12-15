@@ -4256,10 +4256,10 @@ void TestRandomFamily() {
         assert(e.Bcrypt("BCryptGenRandom", {h, kBuf, 16, 0}) == kInvalidHandle);              // closed handle
         assert(e.Bcrypt("BCryptGenRandom", {h2, kBuf, 16, 0}) == kOk);                        // the other one lives on
         assert(e.Bcrypt("BCryptCloseAlgorithmProvider", {0, 0}) == kInvalidHandle);
-        // A real crypto algorithm is out of scope here: the run stops (ShimFailed), it is not answered with a made-up handle.
+        // A real CNG algorithm that is not implemented (asymmetric, see test_x64_bcrypt): the run stops (ShimFailed), no made-up handle.
         {
             Env f(seed);
-            f.PutW(kSmall + 0x100, u"SHA256");
+            f.PutW(kSmall + 0x100, u"RSA");
             assert(f.ex.CallGuest(FindExport(f.ex, f.bcrypt, "BCryptOpenAlgorithmProvider"), {kSmall + 16, kSmall + 0x100, 0, 0}) == 0);
             assert(f.ex.GuestCallFailed());
         }

@@ -14,6 +14,7 @@
 #include "macky/x64_recomp/x64_shims_bugsplat.hpp"
 #include "macky/x64_recomp/x64_shims_steam_api.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
+#include "macky/x64_recomp/x64_shims_bcrypt.hpp"
 #include "macky/x64_recomp/x64_shims_ws2_32.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_gdi32.hpp"
@@ -7156,6 +7157,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     }
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)
+    RegisterX64BcryptShims(ex, st->random_fill); // bcrypt: CNG (RNG, hashes, HMAC, AES, PBKDF2) over CommonCrypto
     RegisterX64Ws2_32Shims(ex);            // ws2_32: Winsock 2 over BSD sockets, by name and ordinal
     RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
     RegisterX64OsVersionShims(ex);         // RtlGetVersion, VerifyVersionInfo, GetVersionEx...
