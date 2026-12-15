@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
+#include "macky/x64_recomp/x64_shims_crt_convert.hpp"
 #include "macky/x64_recomp/x64_shims_crt_env.hpp"
 #include "macky/x64_recomp/x64_shims_crt_errmsg.hpp"
 #include "macky/x64_recomp/x64_shims_crt_fs.hpp"
@@ -3680,69 +3681,9 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         return GuestMove(e, d, sp, 2 * count);
     });
 
-    // ---- numeric conversions (C locale), errno mirrored on overflow ----
-    reg("atoi", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, static_cast<uint32_t>(static_cast<int32_t>(std::strtol(e.ReadCString(e.Arg(0), 4096).c_str(), nullptr, 10))));
-        return true;
-    });
-    reg("atol", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        // Windows long is 32-bit: clamp like strtol does for LONG.
-        long long v = std::strtoll(e.ReadCString(e.Arg(0), 4096).c_str(), nullptr, 10);
-        v = std::max<long long>(INT32_MIN, std::min<long long>(INT32_MAX, v));
-        Ret(cpu, static_cast<uint32_t>(static_cast<int32_t>(v)));
-        return true;
-    });
-    auto ll_conv = [errno_va](X64CpuState& cpu, X64HybridExecutor& e, bool is_unsigned, int bits) {
-        const uint64_t sp = e.Arg(0), endp = e.Arg(1);
-        const int base = static_cast<int>(static_cast<int32_t>(e.Arg(2)));
-        const std::string src = e.ReadCString(sp, 4096);
-        char* end = nullptr;
-        errno = 0;
-        uint64_t v = 0;
-        bool range = false;
-        if (is_unsigned) {
-            unsigned long long u = std::strtoull(src.c_str(), &end, base);
-            range = errno == ERANGE;
-            if (bits == 32) {
-                // ULONG: values that do not fit (before negation) -> ULONG_MAX + ERANGE.
-                const char* q = src.c_str();
-                while (*q == ' ' || (*q >= 9 && *q <= 13)) ++q;
-                const bool neg = *q == '-';
-                const unsigned long long mag = neg ? (0ull - u) : u;
-                if (range || mag > 0xFFFFFFFFull) { u = 0xFFFFFFFFull; range = true; }
-                v = u & 0xFFFFFFFFull;
-            } else {
-                v = u;
-            }
-        } else {
-            long long sv = std::strtoll(src.c_str(), &end, base);
-            range = errno == ERANGE;
-            if (bits == 32 && (sv > INT32_MAX || sv < INT32_MIN)) { sv = sv > 0 ? INT32_MAX : INT32_MIN; range = true; }
-            v = bits == 32 ? static_cast<uint32_t>(static_cast<int32_t>(sv)) : static_cast<uint64_t>(sv);
-        }
-        if (range) e.WriteU32(errno_va(e), 34);
-        if (endp) e.WriteU64(endp, sp + static_cast<uint64_t>(end - src.c_str()));
-        Ret(cpu, v);
-        return true;
-    };
-    reg("strtol", [ll_conv](X64CpuState& cpu, X64HybridExecutor& e) { return ll_conv(cpu, e, false, 32); });
-    reg("strtoul", [ll_conv](X64CpuState& cpu, X64HybridExecutor& e) { return ll_conv(cpu, e, true, 32); });
-    reg("strtoll", [ll_conv](X64CpuState& cpu, X64HybridExecutor& e) { return ll_conv(cpu, e, false, 64); });
-    reg("strtoull", [ll_conv](X64CpuState& cpu, X64HybridExecutor& e) { return ll_conv(cpu, e, true, 64); });
-    reg("_strtoi64", [ll_conv](X64CpuState& cpu, X64HybridExecutor& e) { return ll_conv(cpu, e, false, 64); });
-    reg("_strtoui64", [ll_conv](X64CpuState& cpu, X64HybridExecutor& e) { return ll_conv(cpu, e, true, 64); });
-    reg("atoll", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, static_cast<uint64_t>(std::strtoll(e.ReadCString(e.Arg(0), 4096).c_str(), nullptr, 10)));
-        return true;
-    });
-    reg("_atoi64", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, static_cast<uint64_t>(std::strtoll(e.ReadCString(e.Arg(0), 4096).c_str(), nullptr, 10)));
-        return true;
-    });
-    reg("_wtoi", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        Ret(cpu, static_cast<uint32_t>(static_cast<int32_t>(std::strtol(Narrow(ReadW(e, e.Arg(0), 4096)).c_str(), nullptr, 10))));
-        return true;
-    });
+    // ---- numeric conversions ----
+    // strtol/strtoul/strtoll/..., wcs*, atoi family and _itoa family live in x64_shims_crt_convert.cpp (LLP64 aware).
+    // strtod / atof here are the C-locale fallback; x64_shims_locale.cpp overrides them with the locale decimal point.
     // Doubles return in XMM0.
     auto ret_double = [](X64CpuState& cpu, double d) {
         std::memcpy(cpu.ymm[0], &d, 8);
@@ -7154,6 +7095,15 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         };
         so.trace_files = st->cfg.trace_files;
         RegisterX64CrtStdioShims(ex, std::move(so));
+    }
+    {
+        // api-ms-win-crt-convert: strtol / wcstol family (long = 32 bits), strtof / wcstod, atoi family, _itoa / _itow family.
+        X64CrtConvertEnv cv;
+        cv.set_errno = [errno_va](X64HybridExecutor& e, int v) { e.WriteU32(errno_va(e), static_cast<uint32_t>(v)); };
+        cv.invalid_parameter = [st](X64HybridExecutor& e) {
+            if (st->invalid_parameter_handler) e.CallGuest(st->invalid_parameter_handler, {0, 0, 0, 0, 0});
+        };
+        RegisterX64CrtConvertShims(ex, std::move(cv));
     }
     RegisterX64LocaleShims(ex);            // UCRT locales (setlocale, _create_locale, localeconv...), GetLocaleInfoEx
     RegisterX64IpHelperShims(ex);          // iphlpapi: GetAdaptersInfo / GetAdaptersAddresses / GetIpForwardTable (real cards)

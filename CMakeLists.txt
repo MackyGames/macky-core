@@ -141,6 +141,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_crt_fs.cpp
     src/x64_recomp/x64_shims_crt_env.cpp
+    src/x64_recomp/x64_shims_crt_convert.cpp
     src/x64_recomp/x64_shims_crt_errmsg.cpp
     src/x64_recomp/x64_shims_crt_stdio.cpp
     src/x64_recomp/x64_shims_user32_registry.cpp
@@ -941,6 +942,10 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_crt_env PRIVATE macky_core)
     target_compile_options(test_x64_crt_env PRIVATE -UNDEBUG)
     add_test(NAME x64_crt_env COMMAND test_x64_crt_env)
+    add_executable(test_x64_crt_convert tests/test_x64_crt_convert.cpp)
+    target_link_libraries(test_x64_crt_convert PRIVATE macky_core)
+    target_compile_options(test_x64_crt_convert PRIVATE -UNDEBUG)
+    add_test(NAME x64_crt_convert COMMAND test_x64_crt_convert)
     add_executable(test_x64_crt_stdio tests/test_x64_crt_stdio.cpp)
     target_link_libraries(test_x64_crt_stdio PRIVATE macky_core)
     target_compile_options(test_x64_crt_stdio PRIVATE -UNDEBUG)
