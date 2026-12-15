@@ -138,6 +138,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_iphlpapi.cpp
     src/x64_recomp/x64_shims_ws2_32.cpp
     src/x64_recomp/x64_shims_bcrypt.cpp
+    src/x64_recomp/x64_shims_crypt32.cpp
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_crt_fs.cpp
     src/x64_recomp/x64_shims_crt_env.cpp
@@ -442,7 +443,7 @@ target_sources(macky_core PRIVATE
     src/boot_screen/boot_screen.mm
 )
 set_source_files_properties(src/boot_screen/boot_screen.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" icucore)
+target_link_libraries(macky_core PUBLIC "-framework CoreGraphics" "-framework CoreText" "-framework Foundation" "-framework SystemConfiguration" "-framework Security" icucore)
 
 if(MACKY_BUILD_TOOLS)
     # Debug CLI: bar list|extract, dxbc info, dbpf list, shaders d3d9|dxil.
@@ -979,6 +980,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_bcrypt PRIVATE macky_core)
     target_compile_options(test_x64_bcrypt PRIVATE -UNDEBUG)
     add_test(NAME x64_bcrypt COMMAND test_x64_bcrypt)
+
+    add_executable(test_x64_crypt32 tests/test_x64_crypt32.cpp)
+    target_link_libraries(test_x64_crypt32 PRIVATE macky_core)
+    target_compile_options(test_x64_crypt32 PRIVATE -UNDEBUG)
+    add_test(NAME x64_crypt32 COMMAND test_x64_crypt32)
 
     add_executable(test_x64_msxml_sax tests/test_x64_msxml_sax.cpp)
     target_link_libraries(test_x64_msxml_sax PRIVATE macky_core)
