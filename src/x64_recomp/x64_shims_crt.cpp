@@ -5,6 +5,7 @@
 #include "macky/win32_registry.hpp"
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
+#include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
 #include "macky/x64_recomp/x64_shims_locale.hpp"
 #include "macky/x64_recomp/x64_shims_crt_convert.hpp"
@@ -3968,6 +3969,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     st->random_fill = RegisterX64RandomShims(ex, config.random_seed, [errno_va](X64HybridExecutor& e, uint32_t v) { e.WriteU32(errno_va(e), v); });
     // msvcp140 std::locale family (_Locimp, facets, _Lockit, locale::id): x64_shims_msvcp140_locale.cpp.
     RegisterX64Msvcp140LocaleShims(ex);
+    // msvcp140 iostream family (ios_base, basic_ios, basic_streambuf, istream/ostream/iostream, cout/cerr/clog/cin): x64_shims_msvcp140_iostream.cpp.
+    RegisterX64Msvcp140IostreamShims(ex);
     // Guest exceptions (KiUserExceptionDispatcher, VEH/SEH, NtContinue, SetUnhandledExceptionFilter...): x64_exceptions.cpp.
     RegisterX64ExceptionShims(ex);
     reg("QueryPerformanceCounter", [st](X64CpuState& cpu, X64HybridExecutor& e) {

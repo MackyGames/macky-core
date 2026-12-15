@@ -28,7 +28,7 @@ class X64HybridExecutor;
  * The classic ("C") locale is built by the first std::locale::_Init: ctype<char>, ctype<wchar_t>, codecvt<char>,
  * codecvt<wchar_t>, collate<char>, collate<wchar_t> and time_get<char> facets, _Name "C", _Catmask 0x3F, and it is also the
  * global locale (_Getgloballocale) until _Setgloballocale. Not covered here (UnsupportedImport stops the run): the iostream
- * classes, time_get::get, the numeric/money/messages facets. Facet ids not exported by the game's imports are not created.
+ * classes, time_get::get, the numeric/money/messages facets (the iostream classes: x64_shims_msvcp140_iostream.cpp). Facet ids not exported by the game's imports are not created.
  *
  * Data imports (locale::id objects, _Id_cnt) are real guest cells: the IAT slots of the image are patched to point at them.
  */
