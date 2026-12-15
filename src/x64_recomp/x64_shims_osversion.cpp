@@ -161,6 +161,35 @@ void RegisterX64OsVersionShims(X64HybridExecutor& ex) {
         if (const uint64_t a = e.Arg(2)) e.WriteU32(a, 0);
         return true;
     });
+    // DWORD RtlConvertDeviceFamilyInfoToString(PDWORD fam_bytes, PDWORD form_bytes, PWSTR fam, PWSTR form):
+    // sizes are in bytes (including NUL). Returns ERROR_SUCCESS (0), ERROR_INSUFFICIENT_BUFFER (122) or ERROR_INVALID_PARAMETER (87).
+    reg("RtlConvertDeviceFamilyInfoToString", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        constexpr const char kFam[] = "Windows.Desktop";
+        constexpr const char kForm[] = "Unknown";
+        constexpr uint32_t kFamBytes = static_cast<uint32_t>(sizeof(kFam) * 2);
+        constexpr uint32_t kFormBytes = static_cast<uint32_t>(sizeof(kForm) * 2);
+        const uint64_t p_fam_sz = e.Arg(0), p_form_sz = e.Arg(1), p_fam = e.Arg(2), p_form = e.Arg(3);
+        uint32_t fam_sz = 0, form_sz = 0;
+        if (!p_fam_sz || !p_form_sz || !e.ReadU32(p_fam_sz, fam_sz) || !e.ReadU32(p_form_sz, form_sz)) {
+            Ret(cpu, kErrorInvalidParameter);
+            return true;
+        }
+        e.WriteU32(p_fam_sz, kFamBytes);
+        e.WriteU32(p_form_sz, kFormBytes);
+        if (!p_fam || !p_form || fam_sz < kFamBytes || form_sz < kFormBytes) {
+            Ret(cpu, kErrorInsufficientBuffer);
+            return true;
+        }
+        auto write_wide = [&](uint64_t dst, const char* s, size_t n) {
+            uint16_t buf[32]{};
+            for (size_t i = 0; i < n; ++i) buf[i] = static_cast<uint8_t>(s[i]);
+            e.WriteMem(dst, buf, n * 2);
+        };
+        write_wide(p_fam, kFam, sizeof(kFam));
+        write_wide(p_form, kForm, sizeof(kForm));
+        Ret(cpu, 0);
+        return true;
+    });
     // ULONGLONG VerSetConditionMask(ULONGLONG mask, DWORD type_mask, BYTE condition) (kernel32 and ntdll share the name).
     reg("VerSetConditionMask", [](X64CpuState& cpu, X64HybridExecutor& e) {
         Ret(cpu, osver::SetConditionMask(e.Arg(0), static_cast<uint32_t>(e.Arg(1)), static_cast<uint8_t>(e.Arg(2))));

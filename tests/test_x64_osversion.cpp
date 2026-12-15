@@ -90,6 +90,15 @@ int main() {
     assert(g.R32(kBuf2 + 32) == 0x4A650000u && g.R32(kBuf2 + 36) == 0x000A0000u && g.R32(kBuf2 + 48) == 3 && g.R32(kBuf2 + 52) == 0);
     g.Call("ntdll.dll", "RtlGetDeviceFamilyInfoEnum", {0, 0, 0}); // all out pointers optional
 
+    // RtlConvertDeviceFamilyInfoToString: two-pass size query (in bytes) then copy of "Windows.Desktop" + "Unknown".
+    g.ex.WriteU32(kBuf2 + 64, 0); g.ex.WriteU32(kBuf2 + 68, 0);
+    assert(g.Call("ntdll.dll", "RtlConvertDeviceFamilyInfoToString", {kBuf2 + 64, kBuf2 + 68, 0, 0}) == 122u);
+    assert(g.R32(kBuf2 + 64) == 32u && g.R32(kBuf2 + 68) == 16u);
+    assert(g.Call("ntdll.dll", "RtlConvertDeviceFamilyInfoToString", {0, kBuf2 + 68, 0, 0}) == 87u);
+    assert(g.Call("ntdll.dll", "RtlConvertDeviceFamilyInfoToString", {kBuf2 + 64, kBuf2 + 68, kBuf2 + 128, kBuf2 + 256}) == 0u);
+    assert(g.R16(kBuf2 + 128) == 'W' && g.R16(kBuf2 + 128 + 14 * 2) == 'p' && g.R16(kBuf2 + 128 + 15 * 2) == 0);
+    assert(g.R16(kBuf2 + 256) == 'U' && g.R16(kBuf2 + 256 + 6 * 2) == 'n' && g.R16(kBuf2 + 256 + 7 * 2) == 0);
+
     // ---- VerSetConditionMask through the guest + RtlVerifyVersionInfo ---------------------------------------------
     const uint32_t kAll3 = ov::kVerMajor | ov::kVerMinor | ov::kVerBuild;
     uint64_t m = 0;
