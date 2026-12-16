@@ -274,6 +274,17 @@ public:
     // Trampoline VA bound to (dll, function), 0 if there is none.
     uint64_t TrampolineFor(const std::string& dll, const std::string& function) const;
 
+    // ---- Real PE32+ guest DLLs (x64_guest_modules.cpp) ----
+    // Directory on the host where the game's own PE32+ DLLs live (e.g. PlayFab*.dll). When set, an
+    // unshimmed import from a non-system DLL found there is loaded lazily on first call.
+    void SetGuestDllDirectory(const std::string& host_dir);
+    // Maps a PE32+ DLL from disk, relocates it if its preferred ImageBase is taken, recursively loads
+    // dependent game DLLs, binds its IAT (forwarding data imports and shims), runs TLS callbacks and
+    // DllMain(DLL_PROCESS_ATTACH), and patches matching main-image IAT slots. Returns base or 0.
+    uint64_t LoadGuestDll(const std::string& host_path, std::string* error = nullptr, bool run_init = true);
+    uint64_t FindGuestDllBase(const std::string& dll) const;
+    uint64_t FindGuestDllExport(const std::string& dll, const std::string& function) const;
+
     // ---- Direct NT system calls ----
     // Guest code may skip ntdll and issue SYSCALL itself (anti-tamper stubs, SysWhispers-style
     // resolvers that rank ntdll's Nt*/Zw* exports by address or read the `mov eax, imm32` of each
@@ -708,6 +719,21 @@ private:
     std::unordered_map<std::string, ImportHandler> handlers_;     // "func" or "dll!func"
     size_t pe_import_first_ = 0, pe_import_end_ = 0; // trampolines_ range bound by LoadPe
     std::vector<std::pair<uint64_t, uint64_t>> pe_iat_slots_; // (IAT slot VA, trampoline VA) of every PE import
+    std::unordered_map<std::string, uint64_t> data_import_patches_; // data-import symbol -> VA (forwarded to guest DLLs)
+    struct GuestDll {
+        std::string name; // lowercase filename, e.g. "playfabcore.win32.dll"
+        std::string host_path;
+        uint64_t base = 0;
+        uint64_t size = 0;
+        uint64_t entry_point = 0;
+        bool initialized = false;
+        std::unordered_map<std::string, uint64_t> exports_by_name;
+        std::unordered_map<uint32_t, uint64_t> exports_by_ordinal;
+    };
+    std::string guest_dll_dir_;
+    std::vector<GuestDll> guest_dlls_;
+    uint64_t next_guest_dll_base_ = 0x180000000ull;
+    uint64_t ResolveGuestDllExport(const std::string& dll, const std::string& function);
     bool imports_reported_ = false;
     uint64_t handlers_gen_ = 1;                                   // bumped by RegisterImport (Trampoline::handler cache)
     std::vector<X64ImportCall> import_log_;

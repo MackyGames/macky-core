@@ -3009,6 +3009,8 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
     assert(pe.LoadFromFile(path));
     X64HybridExecutor ex;
     assert(ex.LoadPe(pe));
+    if (const char* d = std::getenv("MACKY_X64_AOM_D3D12"); d && *d && std::strcmp(d, "0") != 0)
+        ex.SetGuestDllDirectory(std::filesystem::path(path).parent_path().string());
     macky::X64CrtShimConfig cfg;
     cfg.module_path = "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold\\AoMRT_s.exe";
     cfg.path_map.emplace_back("C:\\Program Files (x86)\\Steam\\steamapps\\common\\Age of Mythology Retold",
@@ -5002,6 +5004,8 @@ void TestAomRetoldPrologue() {
 
     X64HybridExecutor ex;
     assert(ex.LoadPe(pe));
+    if (const char* d = std::getenv("MACKY_X64_AOM_D3D12"); d && *d && std::strcmp(d, "0") != 0)
+        ex.SetGuestDllDirectory(std::filesystem::path(path).parent_path().string());
     // Measurement: MACKY_X64_NATIVE=<module built by macky_recomp from this exe> runs it natively (docs/x64-aot.md).
     if (const char* mod = std::getenv("MACKY_X64_NATIVE")) {
         std::string err;

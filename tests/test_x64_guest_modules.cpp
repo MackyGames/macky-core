@@ -1,0 +1,172 @@
+// Tests for real PE32+ (x86-64) guest DLL loading in X64HybridExecutor (x64_guest_modules.cpp):
+//  - mapping headers/sections, DIR64 base relocation when preferred base is already taken,
+//  - export resolution by name and ordinal, DllMain(DLL_PROCESS_ATTACH) execution,
+//  - lazy loading via DispatchImport from SetGuestDllDirectory.
+
+#include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_shims_crt.hpp"
+
+#include <unistd.h>
+
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace macky;
+namespace fs = std::filesystem;
+
+void Put16(std::vector<uint8_t>& b, size_t off, uint16_t v) { std::memcpy(&b[off], &v, 2); }
+void Put32(std::vector<uint8_t>& b, size_t off, uint32_t v) { std::memcpy(&b[off], &v, 4); }
+void Put64(std::vector<uint8_t>& b, size_t off, uint64_t v) { std::memcpy(&b[off], &v, 8); }
+
+// Builds a minimal valid PE32+ x64 DLL with:
+//  - Preferred ImageBase = 0x180000000
+//  - .text (RVA 0x1000): DllMain at 0x1000 writes 0xCAFEBABE to a relocated DIR64 global pointer;
+//                        exported `AddBonus(rcx)` at 0x1040 returns rcx + *(uint32_t*)reloc_global.
+//  - .rdata (RVA 0x2000): Export directory exporting `AddBonus` (ordinal 1) + 8-byte global pointer at 0x2200 -> 0x180002300.
+//  - .reloc (RVA 0x3000): one DIR64 fixup for the pointer at RVA 0x2200.
+std::vector<uint8_t> BuildSyntheticDll(const char* dll_name, uint32_t init_value) {
+    std::vector<uint8_t> img(0x4000, 0);
+    // DOS header
+    img[0] = 'M'; img[1] = 'Z';
+    Put32(img, 0x3C, 0x80);
+    // PE signature + COFF header
+    std::memcpy(&img[0x80], "PE\0\0", 4);
+    Put16(img, 0x84, 0x8664); // AMD64
+    Put16(img, 0x86, 3);      // 3 sections
+    Put16(img, 0x94, 0xF0);   // SizeOfOptionalHeader
+    Put16(img, 0x96, 0x2022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+    // Optional header (PE32+ at 0x98)
+    const size_t opt = 0x98;
+    Put16(img, opt + 0x00, 0x20B);       // PE32+
+    Put32(img, opt + 0x10, 0x1000);      // AddressOfEntryPoint (DllMain)
+    Put64(img, opt + 0x18, 0x180000000ull); // ImageBase
+    Put32(img, opt + 0x20, 0x1000);      // SectionAlignment
+    Put32(img, opt + 0x24, 0x1000);      // FileAlignment
+    Put32(img, opt + 0x38, 0x4000);      // SizeOfImage
+    Put32(img, opt + 0x3C, 0x1000);      // SizeOfHeaders
+    Put32(img, opt + 0x6C, 16);          // NumberOfRvaAndSizes
+    // DataDirectory[0] = Export (RVA 0x2000, size 0x100)
+    Put32(img, opt + 0x70 + 0 * 8, 0x2000);
+    Put32(img, opt + 0x70 + 0 * 8 + 4, 0x100);
+    // DataDirectory[5] = BaseReloc (RVA 0x3000, size 12)
+    Put32(img, opt + 0x70 + 5 * 8, 0x3000);
+    Put32(img, opt + 0x70 + 5 * 8 + 4, 12);
+
+    // Section headers at 0x98 + 0xF0 = 0x188
+    auto add_sect = [&](int idx, const char* name, uint32_t rva, uint32_t ch) {
+        const size_t s = 0x188 + idx * 40;
+        std::memcpy(&img[s], name, std::strlen(name));
+        Put32(img, s + 8, 0x1000);
+        Put32(img, s + 12, rva);
+        Put32(img, s + 16, 0x1000);
+        Put32(img, s + 20, rva);
+        Put32(img, s + 36, ch);
+    };
+    add_sect(0, ".text", 0x1000, 0x60000020);
+    add_sect(1, ".rdata", 0x2000, 0xC0000040); // writable so DllMain can store to 0x2300
+    add_sect(2, ".reloc", 0x3000, 0x42000040);
+
+    // .text @ 0x1000: DllMain(rcx=base, rdx=reason, r8=reserved)
+    //   mov rax, [rip + disp_to_0x2200]  ; 48 8B 05 xx xx xx xx  (next rip = 0x1007, disp = 0x11F9)
+    //   mov dword ptr [rax], init_value  ; C7 00 <imm32>
+    //   mov eax, 1                       ; B8 01 00 00 00
+    //   ret                              ; C3
+    {
+        uint8_t code[] = {0x48, 0x8B, 0x05, 0xF9, 0x11, 0x00, 0x00,
+                          0xC7, 0x00, 0, 0, 0, 0,
+                          0xB8, 0x01, 0x00, 0x00, 0x00,
+                          0xC3};
+        std::memcpy(&code[9], &init_value, 4);
+        std::memcpy(&img[0x1000], code, sizeof(code));
+    }
+    // .text @ 0x1040: AddBonus(rcx=x)
+    //   mov rax, [rip + disp_to_0x2200]  ; 48 8B 05 xx xx xx xx (next rip = 0x1047, disp = 0x11B9)
+    //   mov eax, dword ptr [rax]         ; 8B 00
+    //   add rax, rcx                     ; 48 01 C8
+    //   ret                              ; C3
+    {
+        const uint8_t code[] = {0x48, 0x8B, 0x05, 0xB9, 0x11, 0x00, 0x00,
+                                0x8B, 0x00,
+                                0x48, 0x01, 0xC8,
+                                0xC3};
+        std::memcpy(&img[0x1040], code, sizeof(code));
+    }
+
+    // .rdata @ 0x2000: IMAGE_EXPORT_DIRECTORY
+    Put32(img, 0x2000 + 12, 0x2060); // Name RVA
+    Put32(img, 0x2000 + 16, 1);      // OrdinalBase
+    Put32(img, 0x2000 + 20, 1);      // NumberOfFunctions
+    Put32(img, 0x2000 + 24, 1);      // NumberOfNames
+    Put32(img, 0x2000 + 28, 0x2030); // AddressOfFunctions
+    Put32(img, 0x2000 + 32, 0x2040); // AddressOfNames
+    Put32(img, 0x2000 + 36, 0x2050); // AddressOfNameOrdinals
+    Put32(img, 0x2030, 0x1040);      // AddBonus RVA
+    Put32(img, 0x2040, 0x2080);      // "AddBonus" RVA
+    Put16(img, 0x2050, 0);           // ordinal index 0 -> ordinal 1
+    std::memcpy(&img[0x2060], dll_name, std::strlen(dll_name) + 1);
+    std::memcpy(&img[0x2080], "AddBonus", 9);
+
+    // Relocated pointer at RVA 0x2200 -> VA 0x180002300 (preferred base + 0x2300)
+    Put64(img, 0x2200, 0x180002300ull);
+
+    // .reloc @ 0x3000: page RVA 0x2000, block size 12, entry (DIR64=10 << 12) | 0x200, pad 0
+    Put32(img, 0x3000, 0x2000);
+    Put32(img, 0x3004, 12);
+    Put16(img, 0x3008, static_cast<uint16_t>((10u << 12) | 0x200u));
+    Put16(img, 0x300A, 0);
+
+    return img;
+}
+
+} // namespace
+
+int main() {
+    char tmpl[] = "/tmp/macky_x64_guest_dll_XXXXXX";
+    const char* dir_c = ::mkdtemp(tmpl);
+    assert(dir_c != nullptr);
+    const fs::path dir(dir_c);
+
+    // Write two synthetic PE32+ DLLs with the SAME preferred ImageBase (0x180000000) to exercise DIR64 relocation.
+    const fs::path p1 = dir / "AlphaMod.dll";
+    const fs::path p2 = dir / "BetaMod.dll";
+    {
+        const auto d1 = BuildSyntheticDll("AlphaMod.dll", 100);
+        std::ofstream f1(p1, std::ios::binary);
+        f1.write(reinterpret_cast<const char*>(d1.data()), static_cast<std::streamsize>(d1.size()));
+        const auto d2 = BuildSyntheticDll("BetaMod.dll", 250);
+        std::ofstream f2(p2, std::ios::binary);
+        f2.write(reinterpret_cast<const char*>(d2.data()), static_cast<std::streamsize>(d2.size()));
+    }
+
+    X64HybridExecutor ex;
+    assert(ex.Reset());
+    ex.SetGuestDllDirectory(dir.string());
+
+    // 1) Explicit LoadGuestDll: AlphaMod lands at preferred base 0x180000000, runs DllMain, writes 100.
+    std::string err;
+    const uint64_t b1 = ex.LoadGuestDll(p1.string(), &err, true);
+    assert(b1 == 0x180000000ull && err.empty());
+    const uint64_t fn1 = ex.FindGuestDllExport("alphamod.dll", "AddBonus");
+    assert(fn1 == b1 + 0x1040);
+    assert(ex.CallGuest(fn1, {23}) == 123 && !ex.GuestCallFailed());
+
+    // 2) Lazy load via DispatchImport: calling trampoline "betamod.dll!AddBonus" loads BetaMod.dll,
+    //    relocates it off 0x180000000 (applying DIR64 fixup!), runs DllMain (writing 250), and returns 250 + 7 = 257!
+    const uint64_t tramp2 = ex.AddImportTrampoline("betamod.dll", "AddBonus");
+    assert(ex.CallGuest(tramp2, {7}) == 257 && !ex.GuestCallFailed());
+    const uint64_t b2 = ex.FindGuestDllBase("BetaMod.dll");
+    assert(b2 != 0 && b2 != b1);
+    assert(ex.FindGuestDllExport("betamod.dll", "#1") == b2 + 0x1040);
+
+    fs::remove_all(dir);
+    std::puts("[test_x64_guest_modules] PE32+ LoadGuestDll, DIR64 relocation, DllMain, and lazy DispatchImport OK");
+    return 0;
+}

@@ -2623,6 +2623,10 @@ bool X64HybridExecutor::Reset(uint64_t stack_size) {
     trampolines_.clear();
     trampoline_by_key_.clear();
     pe_iat_slots_.clear();
+    data_import_patches_.clear();
+    guest_dll_dir_.clear();
+    guest_dlls_.clear();
+    next_guest_dll_base_ = 0x180000000ull;
     import_log_.clear();
     image_base_ = entry_point_ = 0;
     steps_.store(0, std::memory_order_relaxed);
@@ -2680,6 +2684,7 @@ bool X64HybridExecutor::HasImportDll(const std::string& dll) const {
 }
 
 size_t X64HybridExecutor::PatchImportSlots(const std::string& function, uint64_t value) {
+    data_import_patches_[function] = value;
     size_t n = 0;
     for (const auto& [slot, tramp] : pe_iat_slots_) {
         const uint64_t idx = (tramp - kTrampolineBase) / kTrampolineStride;
@@ -3313,6 +3318,28 @@ bool X64HybridExecutor::DispatchImport(X64RunResult& result) {
     const Trampoline& t = trampolines_[idx];
     const ImportHandler* h = FindHandler(t);
     if (!h) {
+        // Save caller argument registers in case lazy LoadGuestDll runs TLS callbacks / DllMain via CallGuest.
+        const X64CpuState saved_regs = T().cpu;
+        const uint64_t export_va = ResolveGuestDllExport(t.dll, t.function);
+        if (export_va != 0) {
+            T().cpu = saved_regs;
+            if (!t.quiet) import_log_.push_back(X64ImportCall{t.dll, t.function, T().prev_rip, ret, StepsExecuted(), last_tid_cache_});
+            T().cpu.rip = export_va;
+            return true;
+        }
+        if (T().guest_call_failed) {
+            T().guest_call_failed = false;
+            const X64RunResult& g = T().guest_call_result;
+            result.reason = g.reason;
+            result.error = g.error + " (inside guest DLL init for " + t.dll + "!" + t.function + ")";
+            result.import_dll = g.import_dll;
+            result.import_function = g.import_function;
+            result.import_caller_rip = g.import_caller_rip;
+            result.import_return_address = g.import_return_address;
+            result.exit_code = g.exit_code;
+            if (g.reason == X64StopReason::ExitRequested) exit_requested_ = true;
+            return false;
+        }
         result.reason = X64StopReason::UnsupportedImport;
         result.import_dll = t.dll;
         result.import_function = t.function;
