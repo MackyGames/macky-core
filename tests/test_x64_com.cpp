@@ -76,7 +76,7 @@ int main() {
 
     // ---- not initialized yet ----------------------------------------------------------------------------------------
     com::Guid clsid{}, iid{};
-    assert(com::ParseGuid(u"{DCB00C01-570F-4A9B-8D69-199FDBA5723B}", clsid)); // CLSID_MMDeviceEnumerator-like
+    assert(com::ParseGuid(u"{DEADBEEF-1111-2222-3333-444455556666}", clsid)); // unregistered test CLSID
     assert(com::ParseGuid(u"{A95664D2-9614-4F35-A746-DE8DB63617E6}", iid));
     G.PutGuid(kBuf, clsid); G.PutGuid(kBuf2, iid);
     G.ex.WriteU64(kOut, 0x1234);
@@ -214,6 +214,46 @@ int main() {
         assert(!reg->SecurityInitialized());
         assert(call("CoInitializeSecurity", {0, 0xFFFFFFFF, 0, 0, 0, 3, 0, 0, 0}) == S_OK);
         assert(reg->SecurityInitialized());
+
+        // ---- built-in CLSID_NetworkListManager -> IConnectionPointContainer -> IConnectionPoint ----
+        com::Guid clsid_nlm{}, iid_nlm{}, iid_cpc{}, iid_ev{};
+        assert(com::ParseGuid(u"{DCB00C01-570F-4A9B-8D69-199FDBA5723B}", clsid_nlm));
+        assert(com::ParseGuid(u"{DCB00000-570F-4A9B-8D69-199FDBA5723B}", iid_nlm));
+        assert(com::ParseGuid(u"{B196B284-BAB4-101A-B69C-00AA00341D07}", iid_cpc));
+        assert(com::ParseGuid(u"{DCB00001-570F-4A9B-8D69-199FDBA5723B}", iid_ev));
+        ex.WriteMem(kBuf, clsid_nlm.data(), 16);
+        ex.WriteMem(kBuf2, iid_nlm.data(), 16);
+        assert(call("CoCreateInstance", {kBuf, 0, 0x17, kBuf2, kOut}) == S_OK);
+        uint64_t nlm_obj = 0; ex.ReadU64(kOut, nlm_obj);
+        assert(nlm_obj != 0);
+        auto vcall = [&](uint64_t obj, size_t slot, std::initializer_list<uint64_t> a) {
+            uint64_t vt = 0, fn = 0;
+            ex.ReadU64(obj, vt);
+            ex.ReadU64(vt + 8 * slot, fn);
+            return static_cast<uint32_t>(ex.CallGuest(fn, a));
+        };
+        // get_IsConnectedToInternet (slot 11) and GetConnectivity (slot 13)
+        ex.WriteU32(kOut + 0x20, 0);
+        assert(vcall(nlm_obj, 11, {nlm_obj, kOut + 0x20}) == S_OK);
+        uint16_t conn = 0; ex.ReadMem(kOut + 0x20, &conn, 2);
+        assert(conn == 0xFFFFu);
+        assert(vcall(nlm_obj, 13, {nlm_obj, kOut + 0x24}) == S_OK);
+        uint32_t flags = 0; ex.ReadU32(kOut + 0x24, flags);
+        assert((flags & 0x40u) != 0);
+        // QueryInterface(IID_IConnectionPointContainer) -> FindConnectionPoint -> Advise / Unadvise
+        ex.WriteMem(kBuf2, iid_cpc.data(), 16);
+        assert(vcall(nlm_obj, 0, {nlm_obj, kBuf2, kOut + 0x30}) == S_OK);
+        uint64_t cpc_obj = 0; ex.ReadU64(kOut + 0x30, cpc_obj);
+        assert(cpc_obj != 0);
+        ex.WriteMem(kBuf2, iid_ev.data(), 16);
+        assert(vcall(cpc_obj, 4, {cpc_obj, kBuf2, kOut + 0x38}) == S_OK);
+        uint64_t cp_obj = 0; ex.ReadU64(kOut + 0x38, cp_obj);
+        assert(cp_obj != 0);
+        assert(vcall(cp_obj, 5, {cp_obj, 0x12345678, kOut + 0x40}) == S_OK);
+        uint32_t cookie = 0; ex.ReadU32(kOut + 0x40, cookie);
+        assert(cookie == 1);
+        assert(vcall(cp_obj, 6, {cp_obj, cookie}) == S_OK);
+        assert(vcall(cp_obj, 2, {cp_obj}) >= 1);
     }
 
     std::puts("test_x64_com OK");

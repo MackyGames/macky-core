@@ -263,6 +263,184 @@ void RegisterX64ComShimsImpl(X64HybridExecutor& ex, const std::shared_ptr<Regist
         Hr(cpu, hr);
         return true;
     });
+
+    // Built-in CLSID_NetworkListManager ({DCB00C01-570F-4A9B-8D69-199FDBA5723B}):
+    // Windows games (including AoM Retold's RelicLink) query INetworkListManager + IConnectionPointContainer
+    // unconditionally and dereference the returned interface pointer. Report live IPv4/Internet connectivity and
+    // accept IConnectionPoint::Advise / Unadvise cleanly.
+    struct NlmState {
+        std::mutex mu;
+        uint64_t nlm_obj = 0, cpc_obj = 0, cp_obj = 0;
+        uint32_t ref_count = 1;
+        uint32_t next_cookie = 1;
+        std::map<uint32_t, uint64_t> sinks;
+        Guid iid_unk{}, iid_disp{}, iid_nlm{}, iid_cpc{}, iid_cp{}, iid_nlm_events{}, iid_net_events{}, iid_conn_events{};
+        bool registered = false;
+    };
+    auto nlm = std::make_shared<NlmState>();
+    ParseGuid(u"{00000000-0000-0000-C000-000000000046}", nlm->iid_unk);
+    ParseGuid(u"{00020400-0000-0000-C000-000000000046}", nlm->iid_disp);
+    ParseGuid(u"{DCB00000-570F-4A9B-8D69-199FDBA5723B}", nlm->iid_nlm);
+    ParseGuid(u"{B196B284-BAB4-101A-B69C-00AA00341D07}", nlm->iid_cpc);
+    ParseGuid(u"{B196B286-BAB4-101A-B69C-00AA00341D07}", nlm->iid_cp);
+    ParseGuid(u"{DCB00001-570F-4A9B-8D69-199FDBA5723B}", nlm->iid_nlm_events);
+    ParseGuid(u"{DCB00004-570F-4A9B-8D69-199FDBA5723B}", nlm->iid_net_events);
+    ParseGuid(u"{DCB00007-570F-4A9B-8D69-199FDBA5723B}", nlm->iid_conn_events);
+
+    constexpr uint32_t kENoInterface = 0x80004002u;
+    constexpr uint32_t kENotImpl = 0x80004001u;
+    constexpr uint32_t kConnectENoConnection = 0x80040200u;
+
+    auto ensure_nlm = [nlm](X64HybridExecutor& e) -> bool {
+        std::lock_guard<std::mutex> lk(nlm->mu);
+        if (nlm->registered) return nlm->nlm_obj != 0;
+        nlm->registered = true;
+
+        auto make_obj = [&](const std::vector<std::string>& methods) -> uint64_t {
+            const uint64_t vt = e.HeapAlloc(8 * methods.size(), true);
+            const uint64_t obj = e.HeapAlloc(16, true);
+            if (!vt || !obj) return 0;
+            for (size_t i = 0; i < methods.size(); ++i) {
+                const uint64_t tramp = e.AddImportTrampoline("macky_com_nlm", methods[i]);
+                e.WriteU64(vt + 8 * i, tramp);
+            }
+            e.WriteU64(obj, vt);
+            return obj;
+        };
+
+        auto regm = [&](const char* name, H h) { e.RegisterImport(name, std::move(h)); };
+        regm("macky_nlm_qi", [nlm](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t ppv = e.Arg(2);
+            if (!ppv) { Hr(cpu, kEPointer); return true; }
+            e.WriteU64(ppv, 0);
+            Guid want{};
+            if (!ReadGuid(e, e.Arg(1), want)) { Hr(cpu, kEInvalidArg); return true; }
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            uint64_t out = 0;
+            if (want == nlm->iid_unk || want == nlm->iid_disp || want == nlm->iid_nlm) out = nlm->nlm_obj;
+            else if (want == nlm->iid_cpc) out = nlm->cpc_obj;
+            else if (want == nlm->iid_cp) out = nlm->cp_obj;
+            if (!out) { Hr(cpu, kENoInterface); return true; }
+            ++nlm->ref_count;
+            e.WriteU64(ppv, out);
+            Hr(cpu, kSOk);
+            return true;
+        });
+        regm("macky_nlm_addref", [nlm](X64CpuState& cpu, X64HybridExecutor&) {
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            Ret(cpu, ++nlm->ref_count);
+            return true;
+        });
+        regm("macky_nlm_release", [nlm](X64CpuState& cpu, X64HybridExecutor&) {
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            if (nlm->ref_count > 1) --nlm->ref_count;
+            Ret(cpu, nlm->ref_count);
+            return true;
+        });
+        regm("macky_nlm_notimpl", [](X64CpuState& cpu, X64HybridExecutor&) { Hr(cpu, kENotImpl); return true; });
+        regm("macky_nlm_is_connected", [](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t p = e.Arg(1);
+            if (!p) { Hr(cpu, kEPointer); return true; }
+            const uint16_t vtrue = 0xFFFFu; // VARIANT_TRUE (-1)
+            e.WriteMem(p, &vtrue, 2);
+            Hr(cpu, kSOk);
+            return true;
+        });
+        regm("macky_nlm_connectivity", [](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t p = e.Arg(1);
+            if (!p) { Hr(cpu, kEPointer); return true; }
+            e.WriteU32(p, 0x0050u); // NLM_CONNECTIVITY_IPV4_INTERNET (0x40) | NLM_CONNECTIVITY_IPV4_LOCALNETWORK (0x10)
+            Hr(cpu, kSOk);
+            return true;
+        });
+        regm("macky_cpc_find", [nlm](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t pp = e.Arg(2);
+            if (!pp) { Hr(cpu, kEPointer); return true; }
+            e.WriteU64(pp, 0);
+            Guid want{};
+            if (!ReadGuid(e, e.Arg(1), want)) { Hr(cpu, kEInvalidArg); return true; }
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            if (want == nlm->iid_nlm_events || want == nlm->iid_net_events || want == nlm->iid_conn_events) {
+                ++nlm->ref_count;
+                e.WriteU64(pp, nlm->cp_obj);
+                Hr(cpu, kSOk);
+                return true;
+            }
+            Hr(cpu, kConnectENoConnection);
+            return true;
+        });
+        regm("macky_cp_get_iid", [nlm](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t p = e.Arg(1);
+            if (!p) { Hr(cpu, kEPointer); return true; }
+            e.WriteMem(p, nlm->iid_nlm_events.data(), 16);
+            Hr(cpu, kSOk);
+            return true;
+        });
+        regm("macky_cp_get_cpc", [nlm](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t pp = e.Arg(1);
+            if (!pp) { Hr(cpu, kEPointer); return true; }
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            ++nlm->ref_count;
+            e.WriteU64(pp, nlm->cpc_obj);
+            Hr(cpu, kSOk);
+            return true;
+        });
+        regm("macky_cp_advise", [nlm](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t sink = e.Arg(1), cookie_p = e.Arg(2);
+            if (!sink || !cookie_p) { Hr(cpu, kEPointer); return true; }
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            const uint32_t c = nlm->next_cookie++;
+            nlm->sinks[c] = sink;
+            e.WriteU32(cookie_p, c);
+            Hr(cpu, kSOk);
+            return true;
+        });
+        regm("macky_cp_unadvise", [nlm](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint32_t c = static_cast<uint32_t>(e.Arg(1));
+            std::lock_guard<std::mutex> lk(nlm->mu);
+            Hr(cpu, nlm->sinks.erase(c) ? kSOk : kConnectENoConnection);
+            return true;
+        });
+
+        // INetworkListManager (IDispatch 0..6 + 9 NLM methods = 16 slots)
+        nlm->nlm_obj = make_obj({
+            "macky_nlm_qi", "macky_nlm_addref", "macky_nlm_release",
+            "macky_nlm_notimpl", "macky_nlm_notimpl", "macky_nlm_notimpl", "macky_nlm_notimpl",
+            "macky_nlm_notimpl", "macky_nlm_notimpl", "macky_nlm_notimpl", "macky_nlm_notimpl",
+            "macky_nlm_is_connected", "macky_nlm_is_connected", "macky_nlm_connectivity",
+            "macky_nlm_notimpl", "macky_nlm_notimpl",
+        });
+        // IConnectionPointContainer (IUnknown 0..2 + EnumConnectionPoints, FindConnectionPoint)
+        nlm->cpc_obj = make_obj({
+            "macky_nlm_qi", "macky_nlm_addref", "macky_nlm_release",
+            "macky_nlm_notimpl", "macky_cpc_find",
+        });
+        // IConnectionPoint (IUnknown 0..2 + GetConnectionInterface, GetConnectionPointContainer, Advise, Unadvise, EnumConnections)
+        nlm->cp_obj = make_obj({
+            "macky_nlm_qi", "macky_nlm_addref", "macky_nlm_release",
+            "macky_cp_get_iid", "macky_cp_get_cpc", "macky_cp_advise", "macky_cp_unadvise", "macky_nlm_notimpl",
+        });
+        return nlm->nlm_obj && nlm->cpc_obj && nlm->cp_obj;
+    };
+
+    Guid clsid_nlm{};
+    ParseGuid(u"{DCB00C01-570F-4A9B-8D69-199FDBA5723B}", clsid_nlm);
+    rg->RegisterFactory(clsid_nlm, [nlm, ensure_nlm](X64HybridExecutor& e, uint64_t outer, const Guid& want, uint64_t* obj) -> uint32_t {
+        if (outer) return 0x80040110u; // CLASS_E_NOAGGREGATION
+        if (!ensure_nlm(e)) return 0x8007000Eu; // E_OUTOFMEMORY
+        std::lock_guard<std::mutex> lk(nlm->mu);
+        if (want == nlm->iid_unk || want == nlm->iid_disp || want == nlm->iid_nlm) {
+            ++nlm->ref_count;
+            *obj = nlm->nlm_obj;
+            return kSOk;
+        }
+        if (want == nlm->iid_cpc) {
+            ++nlm->ref_count;
+            *obj = nlm->cpc_obj;
+            return kSOk;
+        }
+        return kENoInterface;
+    });
 }
 
 } // namespace com
