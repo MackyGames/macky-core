@@ -911,6 +911,47 @@ void RegisterX64Win32SysMiscShims(X64HybridExecutor& ex, X64Win32SysMiscOptions 
         Ret(cpu, 1);
         return true;
     });
+
+    // ---- ETW eventing provider (api-ms-win-eventing-provider-l1-1-0.dll / advapi32 / ntdll) ----------------------------
+    // No ETW trace sessions are active on macOS: registration hands out unique non-zero REGHANDLEs and writes succeed as no-ops.
+    auto next_etw = std::make_shared<uint64_t>(0x4554570000000001ull);
+    auto etw_register = [next_etw](X64CpuState& cpu, E& e) {
+        const uint64_t reg_handle = e.Arg(3);
+        if (!e.Arg(0) || !reg_handle) { Ret(cpu, kErrorInvalidParameter); return true; }
+        e.WriteU64(reg_handle, (*next_etw)++);
+        Ret(cpu, 0);
+        return true;
+    };
+    auto etw_ok = [](X64CpuState& cpu, E&) { Ret(cpu, 0); return true; };
+    auto etw_disabled = [](X64CpuState& cpu, E&) { Ret(cpu, 0); return true; }; // BOOLEAN FALSE (not enabled)
+    reg("EventRegister", etw_register);
+    reg("EtwEventRegister", etw_register);
+    reg("EventUnregister", etw_ok);
+    reg("EtwEventUnregister", etw_ok);
+    reg("EventWrite", etw_ok);
+    reg("EtwEventWrite", etw_ok);
+    reg("EventWriteTransfer", etw_ok);
+    reg("EtwEventWriteTransfer", etw_ok);
+    reg("EventWriteEx", etw_ok);
+    reg("EtwEventWriteEx", etw_ok);
+    reg("EventWriteString", etw_ok);
+    reg("EventSetInformation", etw_ok);
+    reg("EtwEventSetInformation", etw_ok);
+    reg("EventEnabled", etw_disabled);
+    reg("EtwEventEnabled", etw_disabled);
+    reg("EventProviderEnabled", etw_disabled);
+    reg("EtwEventProviderEnabled", etw_disabled);
+    reg("EventActivityIdControl", [](X64CpuState& cpu, E& e) {
+        const uint32_t code = static_cast<uint32_t>(e.Arg(0));
+        const uint64_t guid = e.Arg(1);
+        if (!guid) { Ret(cpu, kErrorInvalidParameter); return true; }
+        if (code == 1 || code == 3) { // EVENT_ACTIVITY_CTRL_GET_ID / CREATE_ID
+            uint64_t z[2] = {0x4554574143540001ull, 0x0000000000000001ull};
+            e.WriteMem(guid, z, 16);
+        }
+        Ret(cpu, 0);
+        return true;
+    });
 }
 
 } // namespace macky

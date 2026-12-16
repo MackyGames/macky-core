@@ -385,7 +385,16 @@ int main() {
     assert(g.K("SetStdHandle", {0xFFFFFFF5u, 0x4242}) == 1 && g.K("GetStdHandle", {0xFFFFFFF5u}) == 0x4242);
     assert(g.K("SetStdHandle", {7, 1}) == 0 && g.Err() == 6);
 
+    // ---- ETW eventing provider ---------------------------------------------------------------------------------------------------
+    assert(g.K("EventRegister", {kData, 0, 0, kOut}) == 0 && g.R64(kOut) != 0);
+    const uint64_t etw_h = g.R64(kOut);
+    assert(g.K("EventSetInformation", {etw_h, 2, kData, 16}) == 0);
+    assert(g.K("EventWriteTransfer", {etw_h, kData, 0, 0, 0, 0}) == 0);
+    assert(g.K("EventEnabled", {etw_h, kData}) == 0);
+    assert(g.K("EventUnregister", {etw_h}) == 0);
+    assert(g.K("EventRegister", {0, 0, 0, kOut}) == 87);
+
     std::puts("[test_x64_win32_sysmisc] power, affinity, priority, psapi, FormatMessage, date/time formats, string types, CompareString, lstrlen, "
-              "ExpandEnvironmentStrings, FlushViewOfFile, GetStdHandle OK.");
+              "ExpandEnvironmentStrings, FlushViewOfFile, GetStdHandle, ETW OK.");
     return 0;
 }
