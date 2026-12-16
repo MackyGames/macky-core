@@ -257,6 +257,60 @@ void RegisterX64Shell32Shims(X64HybridExecutor& ex, const std::string& module_pa
     // SE_ERR_ACCESSDENIED (5) is returned, as when a policy denies the verb.
     reg("ShellExecuteW", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, kSeErrAccessDenied); return true; });
     reg("ShellExecuteA", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, kSeErrAccessDenied); return true; });
+
+    // HRESULT SHGetKnownFolderIDList(REFKNOWNFOLDERID rfid, DWORD dwFlags, HANDLE hToken, PIDLIST_ABSOLUTE* ppidl):
+    // encodes a valid SHITEMID ({uint16_t cb, "MPID", utf8_path, '\0', uint16_t 0}) on the CoTaskMem/guest heap.
+    reg("SHGetKnownFolderIDList", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t id_p = e.Arg(0), out_p = e.Arg(3);
+        if (!out_p) { Ret(cpu, kEInvalidArg); return true; }
+        e.WriteU64(out_p, 0);
+        shell32::Guid id;
+        uint8_t raw[16];
+        std::string path;
+        if (!id_p || !e.ReadMem(id_p, raw, 16)) { Ret(cpu, kEInvalidArg); return true; }
+        std::memcpy(&id.d1, raw, 4); std::memcpy(&id.d2, raw + 4, 2); std::memcpy(&id.d3, raw + 6, 2); std::memcpy(id.d4, raw + 8, 8);
+        if (!shell32::KnownFolderPath(id, path)) { Ret(cpu, kFileNotFoundHr); return true; }
+        const uint16_t cb = static_cast<uint16_t>(2 + 4 + path.size() + 1);
+        std::vector<uint8_t> pidl(cb + 2, 0);
+        std::memcpy(pidl.data(), &cb, 2);
+        std::memcpy(pidl.data() + 2, "MPID", 4);
+        std::memcpy(pidl.data() + 6, path.c_str(), path.size() + 1);
+        const uint64_t blk = e.HeapAlloc(pidl.size(), true);
+        if (!blk) { Ret(cpu, kEOutOfMemory); return true; }
+        e.WriteMem(blk, pidl.data(), pidl.size());
+        e.WriteU64(out_p, blk);
+        Ret(cpu, kSOk);
+        return true;
+    });
+    // BOOL SHGetPathFromIDList{A,W}(PCIDLIST_ABSOLUTE pidl, LP{,W}STR pszPath)
+    auto path_from_idlist = [put_path](bool wide) {
+        return [put_path, wide](X64CpuState& cpu, X64HybridExecutor& e) {
+            const uint64_t pidl = e.Arg(0), buf = e.Arg(1);
+            if (!pidl || !buf) { Ret(cpu, 0); return true; }
+            uint16_t cb = 0;
+            char magic[4] = {};
+            if (!e.ReadMem(pidl, &cb, 2) || cb < 7 || !e.ReadMem(pidl + 2, magic, 4) || std::memcmp(magic, "MPID", 4) != 0) {
+                Ret(cpu, 0);
+                return true;
+            }
+            const std::string path = e.ReadCString(pidl + 6, cb - 6);
+            Ret(cpu, put_path(e, buf, path, wide) ? 1 : 0);
+            return true;
+        };
+    };
+    reg("SHGetPathFromIDListA", path_from_idlist(false));
+    reg("SHGetPathFromIDListW", path_from_idlist(true));
+    // void ILFree(PIDLIST_RELATIVE pidl) — also exported by ordinal #155 in shell32.dll.
+    auto il_free = [](X64CpuState&, X64HybridExecutor& e) {
+        if (e.Arg(0)) e.HeapFree(e.Arg(0));
+        return true;
+    };
+    reg("ILFree", il_free);
+    reg("shell32.dll!#155", il_free);
+    // int SHFileOperationW(LPSHFILEOPSTRUCTW): honest cancelled (DE_OPCANCELLED = 0x75) without touching host files.
+    reg("SHFileOperationW", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0x75); return true; });
+    // HRESULT SHOpenFolderAndSelectItems(...): do not spawn Finder from guest.
+    reg("SHOpenFolderAndSelectItems", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0x80004001u); return true; });
 }
 
 } // namespace macky

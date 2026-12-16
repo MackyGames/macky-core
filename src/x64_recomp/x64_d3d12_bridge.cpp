@@ -3584,6 +3584,22 @@ void Bridge::RegisterExports(const std::shared_ptr<Bridge>& self) {
     });
     // agsCheckDriverVersion(radeonSoftwareVersionReported, radeonSoftwareVersionRequired): no Radeon version to compare.
     reg("amd_ags_x64.dll!agsCheckDriverVersion", [](X64HybridExecutor&) -> uint64_t { return kAgsVersionUndefined; });
+    // GFSDK_Aftermath_Lib.x64.dll: NVIDIA GPU crash dump SDK; on Apple Silicon there is no NVIDIA driver, so every
+    // call honestly reports GFSDK_Aftermath_Result_FAIL_Unsupported (0xBAD00004).
+    constexpr uint32_t kAftermathFailUnsupported = 0xBAD00004u;
+    for (const char* fn : {
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_DX12_Initialize",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_EnableGpuCrashDumps",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_DisableGpuCrashDumps",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_GetShaderDebugInfoIdentifier",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_GpuCrashDump_CreateDecoder",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_GpuCrashDump_DestroyDecoder",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_GpuCrashDump_GetBaseInfo",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_GpuCrashDump_GetDescription",
+             "GFSDK_Aftermath_Lib.x64.dll!GFSDK_Aftermath_GpuCrashDump_GetDescriptionSize",
+         }) {
+        reg(fn, [](X64HybridExecutor&) -> uint64_t { return kAftermathFailUnsupported; });
+    }
     reg("dxgi.dll!CreateDXGIFactory", [this](X64HybridExecutor& e) { return CreateFactory(0, e.Arg(0), e.Arg(1)); });
     reg("dxgi.dll!CreateDXGIFactory1", [this](X64HybridExecutor& e) { return CreateFactory(0, e.Arg(0), e.Arg(1)); });
     reg("dxgi.dll!CreateDXGIFactory2", [this](X64HybridExecutor& e) {

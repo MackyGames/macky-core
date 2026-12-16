@@ -208,6 +208,19 @@ int main() {
     g.Call("ole32.dll", "CoTaskMemFree", {0});
     assert(g.Call("shell32.dll", "ShellExecuteW", {0, 0, kCmd, 0, 0, 1}) <= 32);
 
-    std::puts("[x64_shell32] CommandLineToArgvW + LocalFree, known folders, CSIDL, CoTaskMem OK");
+    // ---- SHGetKnownFolderIDList, SHGetPathFromIDList{A,W}, ILFree (#155) ----------------------------------------
+    g.PutGuid(0xFDD39AD0, 0x238F, 0x46AF, {0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7});
+    g.ex.WriteU64(kOut, 0);
+    assert(g.Call("shell32.dll", "SHGetKnownFolderIDList", {kGuid, 0, 0, kOut}) == 0);
+    const uint64_t pidl = g.R64(kOut);
+    assert(pidl != 0);
+    assert(g.Call("shell32.dll", "SHGetPathFromIDListA", {pidl, kBuf}) == 1 && g.ex.ReadCString(kBuf) == "C:\\Users\\macky\\Documents");
+    assert(g.Call("shell32.dll", "SHGetPathFromIDListW", {pidl, kBuf}) == 1 && g.WStr(kBuf) == "C:\\Users\\macky\\Documents");
+    g.Call("shell32.dll", "#155", {pidl});
+    assert(g.ex.HeapSize(pidl) == ~0ull);
+    assert(g.Call("shell32.dll", "SHFileOperationW", {0}) == 0x75);
+    assert((g.Call("shell32.dll", "SHOpenFolderAndSelectItems", {0, 0, 0, 0}) & 0xFFFFFFFF) == 0x80004001u);
+
+    std::puts("[x64_shell32] CommandLineToArgvW + LocalFree, known folders, PIDLs, CSIDL, CoTaskMem OK");
     return 0;
 }

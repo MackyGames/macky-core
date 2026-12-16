@@ -352,6 +352,31 @@ int main() {
         assert(g.K("TerminateThread", {0, 0}) == 0 && g.Err() == 6);
         assert(g.K("DisableThreadLibraryCalls", {0x140000000ull}) == 1);
         assert(g.K("DisableThreadLibraryCalls", {0}) == 0 && g.Err() == 6);
+
+        // CredWriteW / CredEnumerateW / CredDeleteW / CredFree (XAL prefix* lookup).
+        const uint64_t cred_buf = kBuf, target_va = kPath, blob_va = kMsg, cnt_va = kOut, arr_va = kArgs;
+        g.PutW(target_va, "Xbl|DeviceKey");
+        g.ex.WriteMem(blob_va, "KEY!", 4);
+        g.Fill(cred_buf, 80, 0);
+        g.ex.WriteU32(cred_buf + 0x04, 1); // CRED_TYPE_GENERIC
+        g.ex.WriteU64(cred_buf + 0x08, target_va);
+        g.ex.WriteU32(cred_buf + 0x20, 4);
+        g.ex.WriteU64(cred_buf + 0x28, blob_va);
+        g.ex.WriteU32(cred_buf + 0x30, 2); // CRED_PERSIST_LOCAL_MACHINE
+        assert(g.K("CredWriteW", {cred_buf, 0}) == 1);
+        g.PutW(target_va, "xbl|*");
+        assert(g.K("CredEnumerateW", {target_va, 0, cnt_va, arr_va}) == 1);
+        assert(g.R32(cnt_va) == 1);
+        const uint64_t list_va = g.R64(arr_va);
+        assert(list_va != 0);
+        const uint64_t c0 = g.R64(list_va);
+        assert(g.WStr(g.R64(c0 + 0x08)) == "Xbl|DeviceKey");
+        assert(g.R32(c0 + 0x20) == 4);
+        g.K("CredFree", {list_va});
+        g.PutW(target_va, "Xbl|DeviceKey");
+        assert(g.K("CredDeleteW", {target_va, 1, 0}) == 1);
+        g.PutW(target_va, "xbl|*");
+        assert(g.K("CredEnumerateW", {target_va, 0, cnt_va, arr_va}) == 0 && g.Err() == 1168);
     }
 
     fs::remove_all(root);
