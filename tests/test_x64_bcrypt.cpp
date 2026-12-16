@@ -399,6 +399,62 @@ void TestErrors() {
     assert(g.ex->GuestCallFailed());
 }
 
+void TestEcdsa() {
+    Guest g;
+    auto check_curve = [&](const char16_t* name, uint32_t bits, uint32_t coord) {
+        const uint64_t alg = g.Open(name);
+        assert(g.C("BCryptGenerateKeyPair", {alg, kH, bits, 0}) == kStatusSuccess);
+        const uint64_t kpriv = g.U64(kH);
+        assert(g.C("BCryptFinalizeKeyPair", {kpriv, 0}) == kStatusSuccess);
+
+        // Export ECCPUBLICBLOB (size query then bytes)
+        g.Str(kProp, u"ECCPUBLICBLOB");
+        assert(g.C("BCryptExportKey", {kpriv, 0, kProp, 0, 0, kCb, 0}) == kStatusSuccess);
+        const uint32_t pub_sz = g.U32(kCb);
+        assert(pub_sz == 8 + 2 * coord);
+        assert(g.C("BCryptExportKey", {kpriv, 0, kProp, kOut, pub_sz, kCb, 0}) == kStatusSuccess);
+
+        // Import public key
+        assert(g.C("BCryptImportKeyPair", {alg, 0, kProp, kH, kOut, pub_sz, 0}) == kStatusSuccess);
+        const uint64_t kpub = g.U64(kH);
+
+        // Sign a 32-byte digest (size query then sign)
+        std::vector<uint8_t> digest(32, 0x5A);
+        digest[0] = 0x11; digest[31] = 0xEE;
+        g.W(kIn, digest);
+        assert(g.C("BCryptSignHash", {kpriv, 0, kIn, 32, 0, 0, kCb, 0}) == kStatusSuccess);
+        const uint32_t sig_sz = g.U32(kCb);
+        assert(sig_sz == 2 * coord);
+        assert(g.C("BCryptSignHash", {kpriv, 0, kIn, 32, kOut + 0x200, sig_sz, kCb, 0}) == kStatusSuccess);
+
+        // Verify valid signature with imported public key
+        assert(g.C("BCryptVerifySignature", {kpub, 0, kIn, 32, kOut + 0x200, sig_sz, 0}) == kStatusSuccess);
+        // Flip 1 bit -> STATUS_INVALID_SIGNATURE (0xC000A000)
+        auto sig = g.R(kOut + 0x200, sig_sz);
+        sig[0] ^= 1;
+        g.W(kOut + 0x200, sig);
+        assert(g.C("BCryptVerifySignature", {kpub, 0, kIn, 32, kOut + 0x200, sig_sz, 0}) == 0xC000A000u);
+
+        // Export & re-import ECCPRIVATEBLOB, re-sign and verify
+        g.Str(kProp, u"ECCPRIVATEBLOB");
+        assert(g.C("BCryptExportKey", {kpriv, 0, kProp, 0, 0, kCb, 0}) == kStatusSuccess);
+        const uint32_t priv_sz = g.U32(kCb);
+        assert(priv_sz == 8 + 3 * coord);
+        assert(g.C("BCryptExportKey", {kpriv, 0, kProp, kOut + 0x400, priv_sz, kCb, 0}) == kStatusSuccess);
+        assert(g.C("BCryptImportKeyPair", {alg, 0, kProp, kH, kOut + 0x400, priv_sz, 0}) == kStatusSuccess);
+        const uint64_t kpriv2 = g.U64(kH);
+        assert(g.C("BCryptSignHash", {kpriv2, 0, kIn, 32, kOut + 0x600, sig_sz, kCb, 0}) == kStatusSuccess);
+        assert(g.C("BCryptVerifySignature", {kpub, 0, kIn, 32, kOut + 0x600, sig_sz, 0}) == kStatusSuccess);
+
+        assert(g.C("BCryptDestroyKey", {kpriv2}) == kStatusSuccess);
+        assert(g.C("BCryptDestroyKey", {kpub}) == kStatusSuccess);
+        assert(g.C("BCryptDestroyKey", {kpriv}) == kStatusSuccess);
+        assert(g.C("BCryptCloseAlgorithmProvider", {alg, 0}) == kStatusSuccess);
+    };
+    check_curve(u"ECDSA_P256", 256, 32);
+    check_curve(u"ECDSA_P384", 384, 48);
+}
+
 } // namespace
 
 int main() {
@@ -409,6 +465,7 @@ int main() {
     TestAesGcm();
     TestRandom();
     TestErrors();
-    std::puts("[x64_bcrypt] CNG: hashes, HMAC, PBKDF2, AES-CBC/ECB/GCM, properties, RNG, errors OK");
+    TestEcdsa();
+    std::puts("[x64_bcrypt] CNG: hashes, HMAC, PBKDF2, AES-CBC/ECB/GCM, ECDSA_P256/P384, properties, RNG, errors OK");
     return 0;
 }
