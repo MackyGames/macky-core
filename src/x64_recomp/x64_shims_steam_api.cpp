@@ -200,11 +200,20 @@ uint64_t GuestCopyOfCString(SteamApiAdapter& a, X64HybridExecutor& e, const char
 
 struct Bounce { uint64_t va; std::vector<uint8_t> data, original; };
 
-// Guest pointer -> host copy (up to 4 KiB, the largest mapped prefix); changed bytes are copied back after the call.
-uint64_t BounceGuestPointer(X64HybridExecutor& e, uint64_t v, std::vector<std::unique_ptr<Bounce>>& bounces) {
+// Guest pointer -> host copy (default up to 4 KiB; honors explicit caller buffer size up to 64 MiB for (ptr, len) pairs
+// such as ISteamRemoteStorage::FileRead/FileWrite and ISteamUser::GetEncryptedAppTicket).
+uint64_t BounceGuestPointer(X64HybridExecutor& e, uint64_t v, std::vector<std::unique_ptr<Bounce>>& bounces,
+                            uint64_t size_hint = 0) {
     if (v < 0x10000 || !e.Memory().IsMapped(v, 1)) return v;
     size_t n = 0;
-    for (size_t cand : {4096u, 1024u, 256u, 64u, 16u, 8u, 1u}) if (e.Memory().IsMapped(v, cand)) { n = cand; break; }
+    constexpr uint64_t kMaxBounce = 64ull * 1024 * 1024;
+    if (size_hint > 4096 && size_hint <= kMaxBounce && e.Memory().IsMapped(v, static_cast<size_t>(size_hint))) {
+        n = static_cast<size_t>(size_hint);
+    } else {
+        for (size_t cand : {4096u, 1024u, 256u, 64u, 16u, 8u, 1u}) {
+            if (e.Memory().IsMapped(v, cand)) { n = cand; break; }
+        }
+    }
     auto b = std::make_unique<Bounce>(Bounce{v, std::vector<uint8_t>(n + 1, 0), {}});
     e.ReadMem(v, b->data.data(), n);
     b->original = b->data;
@@ -260,7 +269,8 @@ bool CallTyped(SteamApiAdapter& a, X64CpuState& cpu, X64HybridExecutor& e, void*
             case 'p': case 'V': {
                 const uint64_t v = e.Arg(pos);
                 if (*k == 'V') version_va = v;
-                if (ni >= 7) unsupported = true; else ints[ni++] = BounceGuestPointer(e, v, bounces);
+                const uint64_t hint = (*k == 'p' && k[1] == 'q') ? e.Arg(pos + 1) : 0;
+                if (ni >= 7) unsupported = true; else ints[ni++] = BounceGuestPointer(e, v, bounces, hint);
                 break;
             }
             case 'b': if (ni >= 7) unsupported = true; else ints[ni++] = e.Arg(pos) & 0xFFull; break;
@@ -423,8 +433,11 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
         return true;
     });
     reg("SteamAPI_Shutdown", [](X64CpuState&, X64HybridExecutor&) { sb::SteamAPI_Shutdown(); return true; });
-    reg("SteamAPI_RunCallbacks", [A, finish](X64CpuState&, X64HybridExecutor&) {
+    reg("SteamAPI_RunCallbacks", [A, finish](X64CpuState&, X64HybridExecutor& e) {
+        static const bool trace = std::getenv("MACKY_STEAM_TRACE") != nullptr;
+        if (trace) { std::fprintf(stderr, "[steam_trace] tid=0x%x SteamAPI_RunCallbacks enter\n", e.CurrentThreadId()); std::fflush(stderr); }
         sb::SteamAPI_RunCallbacks();
+        if (trace) { std::fprintf(stderr, "[steam_trace] tid=0x%x SteamAPI_RunCallbacks exit\n", e.CurrentThreadId()); std::fflush(stderr); }
         return finish(true);
     });
 
@@ -503,7 +516,22 @@ std::shared_ptr<SteamApiAdapter> RegisterX64SteamApiShims(X64HybridExecutor& ex,
             if (!native) { ret(cpu, 0); return false; }
             if (const SteamIfaceTable* t = FindIfaceTable(version)) {
                 if (slot >= t->native_count) { ret(cpu, 0); return false; }  // no such method in this version
+                static const bool trace = std::getenv("MACKY_STEAM_TRACE") != nullptr;
+                if (trace) {
+                    std::fprintf(stderr, "[steam_trace] tid=0x%x %s::%s (slot=%d native=%d sig=%s) args=0x%llx,0x%llx,0x%llx\n",
+                                 e.CurrentThreadId(), version.c_str(), t->methods[slot].name, slot, t->methods[slot].native,
+                                 t->methods[slot].sig, (unsigned long long)e.Arg(1), (unsigned long long)e.Arg(2),
+                                 (unsigned long long)e.Arg(3));
+                    std::fflush(stderr);
+                }
                 return finish(CallTyped(*A, cpu, e, native, t->methods[slot]));
+            }
+            static const bool trace = std::getenv("MACKY_STEAM_TRACE") != nullptr;
+            if (trace) {
+                std::fprintf(stderr, "[steam_trace] tid=0x%x %s::slot_%d (untyped CallNative) args=0x%llx,0x%llx,0x%llx\n",
+                             e.CurrentThreadId(), version.c_str(), slot, (unsigned long long)e.Arg(1),
+                             (unsigned long long)e.Arg(2), (unsigned long long)e.Arg(3));
+                std::fflush(stderr);
             }
             bool ok = false;
             const uint64_t r = CallNative(*A, e, slot, ok);
