@@ -1678,6 +1678,100 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
             commit(r, scalar ? 16 : w);
             return;
         }
+        case 0x60: case 0x61: case 0x62: case 0x63: { // PCMPESTRM / PCMPESTRI / PCMPISTRM / PCMPISTRI (SSE4.2 + VEX)
+            if (w != 16 || (!vex && pp != 1)) Unsupported();
+            if (!RmIsReg()) LoadBytes(Ea(), b, 16);
+            const bool is_explicit = (op == 0x60 || op == 0x61);
+            const bool is_index = (op == 0x61 || op == 0x63);
+            const bool is_word = (imm & 1) != 0;
+            const bool is_signed = (imm & 2) != 0;
+            const int N = is_word ? 8 : 16;
+            const uint32_t full_mask = (1u << N) - 1u;
+            auto elem = [&](const uint8_t* p, int idx) -> int32_t {
+                if (is_word) {
+                    uint16_t u = 0;
+                    std::memcpy(&u, p + 2 * idx, 2);
+                    return is_signed ? static_cast<int32_t>(static_cast<int16_t>(u)) : static_cast<int32_t>(u);
+                }
+                return is_signed ? static_cast<int32_t>(static_cast<int8_t>(p[idx])) : static_cast<int32_t>(p[idx]);
+            };
+            auto clamp_len = [&](uint64_t regv) -> int {
+                int64_t v = (rex_ & 8) ? static_cast<int64_t>(regv) : static_cast<int64_t>(static_cast<int32_t>(regv));
+                if (v < 0) v = (v == INT64_MIN) ? N : -v;
+                return v > N ? N : static_cast<int>(v);
+            };
+            int lenA = N, lenB = N;
+            if (is_explicit) {
+                lenA = clamp_len(cpu_.gpr[R::RAX]);
+                lenB = clamp_len(cpu_.gpr[R::RDX]);
+            } else {
+                for (int i = 0; i < N; ++i) if (elem(a, i) == 0) { lenA = i; break; }
+                for (int i = 0; i < N; ++i) if (elem(b, i) == 0) { lenB = i; break; }
+            }
+            const int agg = (imm >> 2) & 3;
+            uint32_t res1 = 0;
+            if (agg == 0) { // Equal Any
+                for (int j = 0; j < lenB; ++j) {
+                    const int32_t vb = elem(b, j);
+                    for (int i = 0; i < lenA; ++i) if (elem(a, i) == vb) { res1 |= (1u << j); break; }
+                }
+            } else if (agg == 1) { // Ranges
+                for (int j = 0; j < lenB; ++j) {
+                    const int32_t vb = elem(b, j);
+                    for (int i = 0; i + 1 < lenA; i += 2) {
+                        if (vb >= elem(a, i) && vb <= elem(a, i + 1)) { res1 |= (1u << j); break; }
+                    }
+                }
+            } else if (agg == 2) { // Equal Each
+                for (int j = 0; j < N; ++j) {
+                    const bool va = j < lenA, vb = j < lenB;
+                    if ((!va && !vb) || (va && vb && elem(a, j) == elem(b, j))) res1 |= (1u << j);
+                }
+            } else { // Equal Ordered (substring)
+                for (int j = 0; j < N; ++j) {
+                    bool ok = true;
+                    for (int i = 0; i < lenA && i + j < N; ++i) {
+                        const bool vb = (i + j) < lenB;
+                        if (!vb || elem(a, i) != elem(b, i + j)) { ok = false; break; }
+                    }
+                    if (ok && (lenA == 0 || j < lenB)) res1 |= (1u << j);
+                }
+            }
+            const int pol = (imm >> 4) & 3;
+            uint32_t res2 = res1 & full_mask;
+            if (pol == 1) res2 = (~res1) & full_mask;
+            else if (pol == 3) {
+                const uint32_t validB = lenB >= N ? full_mask : ((1u << lenB) - 1u);
+                res2 = (res1 & ~validB) | ((~res1) & validB);
+            }
+            if (is_index) {
+                int out = N;
+                if (res2 != 0) {
+                    if (imm & 0x40) { for (int j = N - 1; j >= 0; --j) if (res2 & (1u << j)) { out = j; break; } }
+                    else { for (int j = 0; j < N; ++j) if (res2 & (1u << j)) { out = j; break; } }
+                }
+                cpu_.gpr[R::RCX] = static_cast<uint64_t>(out);
+            } else {
+                uint8_t m[32]{};
+                if (imm & 0x40) {
+                    for (int j = 0; j < N; ++j) {
+                        if (res2 & (1u << j)) std::memset(m + (is_word ? 2 * j : j), 0xFF, is_word ? 2 : 1);
+                    }
+                } else {
+                    m[0] = static_cast<uint8_t>(res2 & 0xFF);
+                    m[1] = static_cast<uint8_t>((res2 >> 8) & 0xFF);
+                }
+                std::memcpy(Xmm(0), m, 16);
+                if (vex) std::memset(Xmm(0) + 16, 0, 16);
+            }
+            cpu_.SetFlag(x64flags::CF, res2 != 0);
+            cpu_.SetFlag(x64flags::ZF, lenB < N);
+            cpu_.SetFlag(x64flags::SF, lenA < N);
+            cpu_.SetFlag(x64flags::OF, (res2 & 1u) != 0);
+            cpu_.SetFlag(x64flags::AF, false);
+            cpu_.SetFlag(x64flags::PF, false);
+            return;
+        }
         default: Unsupported();
     }
 }

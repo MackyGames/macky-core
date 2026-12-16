@@ -681,6 +681,45 @@ void TestDotProduct() {
     std::cout << "[x64_hybrid] DPPS / VDPPS / DPPD OK" << std::endl;
 }
 
+// SSE4.2 PCMPESTRI / PCMPESTRM / PCMPISTRI / PCMPISTRM (66 0F 3A 60..63): AoMRT_s.exe hits `66 0f 3a 61 f0 40` at 0x143709cb0.
+void TestPcmpStr() {
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0x0F, 0x10, 0x35}); c.RipDisp(kData);                  // movups xmm6, [needle]
+    c.Emit({0x0F, 0x10, 0x05}); c.RipDisp(kData + 0x10);           // movups xmm0, [haystack]
+    // 1) PCMPESTRI xmm6, xmm0, 0x40 (Equal Any, MSB index, unsigned bytes): needle "ae" (len 2), haystack "hello world" (len 11) -> 'e' at 1
+    c.Emit({0xB8, 2, 0, 0, 0});                                    // mov eax, 2
+    c.Emit({0xBA, 11, 0, 0, 0});                                   // mov edx, 11
+    c.Emit({0x66, 0x0F, 0x3A, 0x61, 0xF0, 0x40});                  // pcmpestri xmm6, xmm0, 0x40
+    c.Emit({0x48, 0x89, 0x0D}); c.RipDisp(kData + 0x40);           // mov [out0], rcx
+    // 2) PCMPISTRI xmm6, xmm0, 0x0C (Equal Ordered substring, LSB): needle "wor\0", haystack "hello world\0" -> index 6
+    c.Emit({0x0F, 0x10, 0x35}); c.RipDisp(kData + 0x20);           // movups xmm6, ["wor\0"]
+    c.Emit({0x66, 0x0F, 0x3A, 0x63, 0xF0, 0x0C});                  // pcmpistri xmm6, xmm0, 0x0C
+    c.Emit({0x48, 0x89, 0x0D}); c.RipDisp(kData + 0x48);           // mov [out1], rcx
+    // 3) PCMPESTRM xmm6, xmm0, 0x04 (Ranges, bitmask in xmm0): range 'a'..'z' (len 2) vs "A1b2C\0" (len 5) -> bit 2 ('b') = 0x04
+    c.Emit({0x0F, 0x10, 0x35}); c.RipDisp(kData + 0x30);           // movups xmm6, ["az"]
+    c.Emit({0x0F, 0x10, 0x05}); c.RipDisp(kData + 0x38);           // movups xmm0, ["A1b2C"]
+    c.Emit({0xB8, 2, 0, 0, 0});                                    // mov eax, 2
+    c.Emit({0xBA, 5, 0, 0, 0});                                    // mov edx, 5
+    c.Emit({0x66, 0x0F, 0x3A, 0x60, 0xF0, 0x04});                  // pcmpestrm xmm6, xmm0, 0x04
+    c.Emit({0x0F, 0x11, 0x05}); c.RipDisp(kData + 0x50);           // movups [out2], xmm0
+    c.Emit({0xC3});
+    Setup(ex, c);
+    const char s_ae[16] = "ae";
+    const char s_hello[16] = "hello world";
+    const char s_wor[16] = "wor";
+    const char s_az[8] = "az";
+    const char s_mix[16] = "A1b2C";
+    assert(ex.WriteMem(kData, s_ae, 16) && ex.WriteMem(kData + 0x10, s_hello, 16) && ex.WriteMem(kData + 0x20, s_wor, 16));
+    assert(ex.WriteMem(kData + 0x30, s_az, 8) && ex.WriteMem(kData + 0x38, s_mix, 16));
+    auto r = ex.Run(kCode, 10000);
+    assert(r.reason == X64StopReason::Returned);
+    uint64_t idx0 = 99, idx1 = 99, mask2 = 99;
+    assert(ex.ReadU64(kData + 0x40, idx0) && ex.ReadU64(kData + 0x48, idx1) && ex.ReadU64(kData + 0x50, mask2));
+    assert(idx0 == 1 && idx1 == 6 && mask2 == 0x04);
+    std::cout << "[x64_hybrid] SSE4.2 PCMPESTRI / PCMPISTRI / PCMPESTRM OK" << std::endl;
+}
+
 // ---- UCRT printf family (__stdio_common_v*printf*) ----
 // Drives the registered imports through guest code with the real Windows x64 ABI (7 args: 4 in
 // registers + 3 on the stack), so slot reading, stack args and the return value are all exercised.
@@ -8711,6 +8750,7 @@ int main(int argc, char** argv) {
     TestVexTwoOperandCompares();
     TestSse41VariableBlend();
     TestDotProduct();
+    TestPcmpStr();
     TestCpuidTopology();
     TestDirectSyscalls();
     TestPrintfFormatter();
