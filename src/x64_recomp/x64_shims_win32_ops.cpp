@@ -331,11 +331,6 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
         if (!e.Arg(0) || !e.Arg(1)) return Fail(cpu, e, kErrorInvalidParameter);
         return Ok(cpu, e);
     });
-    // BOOL TerminateThread(HANDLE hThread, DWORD dwExitCode): succeeds cleanly without killing the host.
-    reg("TerminateThread", [](R& cpu, E& e) {
-        if (!e.Arg(0)) return Fail(cpu, e, kErrorInvalidHandle);
-        return Ok(cpu, e);
-    });
     // BOOL DisableThreadLibraryCalls(HMODULE hLibModule): disables DLL_THREAD_ATTACH/DETACH notifications.
     reg("DisableThreadLibraryCalls", [](R& cpu, E& e) {
         if (!e.Arg(0)) return Fail(cpu, e, kErrorInvalidHandle);

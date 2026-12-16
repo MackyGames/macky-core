@@ -1604,8 +1604,19 @@ void RegisterNtFileIo(X64HybridExecutor& ex, const std::shared_ptr<State>& st) {
         }
         if (f.status != GuestFileLookup::Found) {
             if (f.status == GuestFileLookup::NameNotFound && !f.absent_device && disposition != 1 && disposition != 4) {
+                // Named NTFS alternate data streams (e.g. AoMRT_s.exe:4) cannot be created on the read-only host view;
+                // Windows denies creation under Program Files for standard users (STATUS_ACCESS_DENIED).
+                if (f.ads) {
+                    static const bool at_trace = std::getenv("MACKY_AT_TRACE") != nullptr;
+                    if (at_trace) {
+                        std::fprintf(stderr, "[at_trace] tid=0x%x NtCreateFile ADS path=%s disp=%u access=0x%x -> STATUS_ACCESS_DENIED\n",
+                                     e.CurrentThreadId(), nt.c_str(), disposition, access);
+                        std::fflush(stderr);
+                    }
+                    return kStatusAccessDenied;
+                }
                 // FILE_SUPERSEDE / FILE_CREATE / FILE_OPEN_IF / FILE_OVERWRITE_IF would create it.
-                e.StopSyscall((f.ads ? "creating the alternate data stream " : "creating ") + nt + " not modelled (the host view is read-only; disposition " +
+                e.StopSyscall("creating " + nt + " not modelled (the host view is read-only; disposition " +
                               std::to_string(disposition) + ", access " + Hex(access) + ", options " + Hex(options) + ")");
                 return 0;
             }
@@ -2652,6 +2663,13 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         if (client_id_p) {
             e.WriteU64(client_id_p, E::kGuestProcessId);
             e.WriteU64(client_id_p + 8, id);
+        }
+        static const bool at_trace = std::getenv("MACKY_AT_TRACE") != nullptr;
+        if (at_trace) {
+            std::fprintf(stderr, "[at_trace] tid=0x%x NtCreateThreadEx -> tid=0x%x h=0x%llx start=0x%llx param=0x%llx flags=0x%x\n",
+                         e.CurrentThreadId(), id, (unsigned long long)h, (unsigned long long)start,
+                         (unsigned long long)param, flags);
+            std::fflush(stderr);
         }
         return kStatusSuccess;
     });
@@ -5041,6 +5059,21 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             return true;
         });
     }
+    // BOOL TerminateThread(HANDLE hThread, DWORD dwExitCode): terminates the target guest thread and signals its handle.
+    reg("TerminateThread", [thread_obj](X64CpuState& cpu, X64HybridExecutor& e) {
+        X64Thread* t = thread_obj(e, e.Arg(0));
+        static const bool at_trace = std::getenv("MACKY_AT_TRACE") != nullptr;
+        if (at_trace) {
+            std::fprintf(stderr, "[at_trace] tid=0x%x TerminateThread h=0x%llx -> target_tid=0x%x exit=0x%x\n",
+                         e.CurrentThreadId(), (unsigned long long)e.Arg(0), t ? t->id : 0u,
+                         static_cast<uint32_t>(e.Arg(1)));
+            std::fflush(stderr);
+        }
+        if (!t) { SetLastError(e, kErrorInvalidHandle); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        e.TerminateGuestThread(*t, static_cast<uint32_t>(e.Arg(1)));
+        return true;
+    });
     // GetExitCodeThread(hThread, lpExitCode): STILL_ACTIVE (0x103) until the thread ends.
     reg("GetExitCodeThread", [get_obj](X64CpuState& cpu, X64HybridExecutor& e) {
         const uint64_t h = e.Arg(0);

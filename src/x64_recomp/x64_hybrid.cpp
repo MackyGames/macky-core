@@ -4127,6 +4127,28 @@ void X64HybridExecutor::ExitCurrentThread(uint32_t code) {
     throw ThreadUnwind{ThreadUnwind::Exit, code};
 }
 
+void X64HybridExecutor::TerminateGuestThread(X64Thread& t, uint32_t code) {
+    if (&t == &T()) {
+        ExitCurrentThread(code);
+        return;
+    }
+    if (t.state == X64Thread::State::Finished) return;
+    if (t.index == 0) {
+        RequestExit(code);
+        return;
+    }
+    t.exit_code = code;
+    t.state = X64Thread::State::Finished;
+    t.wait_ready = nullptr;
+    t.wait_deadline = 0;
+    t.wait_what.clear();
+    if (std::getenv("MACKY_TRACE_THREADS")) {
+        std::fprintf(stderr, "[x64 threads] terminated 0x%x code 0x%x at step %llu\n", t.id, t.exit_code,
+                     static_cast<unsigned long long>(StepsExecuted()));
+    }
+    if (thread_exit_hook_) thread_exit_hook_(t);
+}
+
 uint32_t X64HybridExecutor::SuspendGuestThread(X64Thread& t) {
     const uint32_t previous = t.suspend_count++;
     if (&t == &T()) { // parks here until another thread resumes it

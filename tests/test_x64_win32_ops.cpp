@@ -345,10 +345,9 @@ int main() {
         g.PutA(kPath, "helper.exe --arg");
         assert(g.K("CreateProcessA", {0, kPath, 0, 0, 0, 0, 0, 0, 0, 0}) == 0 && g.Err() == 2);
 
-        // QueueUserAPC and TerminateThread validate handles/callbacks.
+        // QueueUserAPC validates handles/callbacks; TerminateThread rejects invalid handles (real thread kill tested in x64_hybrid).
         assert(g.K("QueueUserAPC", {0x140001000ull, kSelf, 0}) == 1);
         assert(g.K("QueueUserAPC", {0, kSelf, 0}) == 0 && g.Err() == 87);
-        assert(g.K("TerminateThread", {kSelf, 0}) == 1);
         assert(g.K("TerminateThread", {0, 0}) == 0 && g.Err() == 6);
         assert(g.K("DisableThreadLibraryCalls", {0x140000000ull}) == 1);
         assert(g.K("DisableThreadLibraryCalls", {0}) == 0 && g.Err() == 6);

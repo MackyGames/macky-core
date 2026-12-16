@@ -422,6 +422,9 @@ public:
     // ExitThread / RtlExitUserThread / NtTerminateThread on itself, from a shim: never returns on a secondary thread
     // (unwinds to its host entry). On the main thread it ends the process (RequestExit), a documented deviation.
     void ExitCurrentThread(uint32_t code);
+    // TerminateThread / NtTerminateThread on any thread: on itself delegates to ExitCurrentThread; on a secondary thread
+    // marks it Finished immediately without running DLL_THREAD_DETACH and invokes the exit hook so waiters wake up.
+    void TerminateGuestThread(X64Thread& t, uint32_t code);
     // NtSuspendThread / NtResumeThread on a thread (previous count). Suspending the current thread parks it here.
     uint32_t SuspendGuestThread(X64Thread& t);
     uint32_t ResumeGuestThread(X64Thread& t);
