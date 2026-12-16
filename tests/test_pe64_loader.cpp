@@ -279,7 +279,11 @@ void TestSynthetic() {
 }
 
 void TestAomRetold() {
-    const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
+    const char* env_path = std::getenv("MACKY_AOM_EXE");
+    const char* path = (env_path && *env_path) ? env_path
+        : (std::filesystem::exists("/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe")
+            ? "/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe"
+            : "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe");
     if (!std::filesystem::exists(path)) {
         std::cout << "AoMRT_s.exe not present, skipping real-binary checks\n";
         return;

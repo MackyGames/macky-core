@@ -3001,7 +3001,11 @@ uint8_t AomClockFlag(const char* path, uint64_t origin) {
 }
 
 void TestAomClockFlag() {
-    const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
+    const char* env_path = std::getenv("MACKY_AOM_EXE");
+    const char* path = (env_path && *env_path) ? env_path
+        : (std::filesystem::exists("/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe")
+            ? "/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe"
+            : "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe");
     if (!std::filesystem::exists(path)) return;
     // Host clock: "now" is after athens.dat's mtime and past 2005, so the flag stays set (as on a real PC).
     assert(AomClockFlag(path, 0) == 1);
@@ -4944,7 +4948,11 @@ void TestExceptions() {
 //    hash-resolved NULL call (386,725,850 steps).
 //  - WinMain is not reached.
 void TestAomRetoldPrologue() {
-    const char* path = "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe";
+    const char* env_path = std::getenv("MACKY_AOM_EXE");
+    const char* path = (env_path && *env_path) ? env_path
+        : (std::filesystem::exists("/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe")
+            ? "/Volumes/Teban SSD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe"
+            : "/Volumes/Teban SD/SteamLibrary/steamapps/common/Age of Mythology Retold/AoMRT_s.exe");
     if (!std::filesystem::exists(path)) {
         std::cout << "[x64_hybrid] AoMRT_s.exe not found, real test skipped" << std::endl;
         return;
