@@ -21,6 +21,7 @@
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_bcrypt.hpp"
 #include "macky/x64_recomp/x64_shims_crypt32.hpp"
+#include "macky/x64_recomp/x64_shims_winhttp.hpp"
 #include "macky/x64_recomp/x64_shims_ws2_32.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
 #include "macky/x64_recomp/x64_shims_gdi32.hpp"
@@ -7132,6 +7133,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64BcryptShims(ex, st->random_fill); // bcrypt: CNG (RNG, hashes, HMAC, AES, PBKDF2) over CommonCrypto
     RegisterX64Crypt32Shims(ex);           // crypt32: certificate stores / chains over the macOS root CAs
     RegisterX64Ws2_32Shims(ex);            // ws2_32: Winsock 2 over BSD sockets, by name and ordinal
+    RegisterX64WinHttpShims(ex);           // winhttp: HTTP/1.1 client over BSD sockets, HTTPS via SecureTransport
     RegisterX64VersionShims(ex, [st](const std::string& win) { return st->paths.FromWin32(st->current_dir, win); }); // version.dll family
     RegisterX64OsVersionShims(ex);         // RtlGetVersion, VerifyVersionInfo, GetVersionEx...
     {   // GetSystemPowerStatus, Get/SetPriorityClass, GetProcessAffinityMask, psapi, FormatMessage, Get{Date,Time}Format, GetStringType,
