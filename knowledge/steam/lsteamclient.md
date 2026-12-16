@@ -1,8 +1,8 @@
 ---
-summary: How Proton's lsteamclient (and NotProton's macOS port) stands in for steamclient.dll and forwards Windows Steam API calls to the native steamclient library - exports, versioned interface wrapping, libclang thunk generation, Win/native ABI and struct packing, callback and call-result conversion, calls back into game code, Steam Input, overlay, licenses
+summary: How Proton's lsteamclient (and NotProton's macOS port) stands in for steamclient.dll and forwards Windows Steam API calls to the native steamclient library - exports, versioned interface wrapping, libclang thunk generation, Win/native ABI and struct packing, callback and call-result conversion, calls back into game code, Steam Input (including NotProton's multi-controller patch), overlay, ARM64EC reserved registers in the ARM64 ntdll detour, licenses
 tier: advisory
-last_verified: 2026-11-30
-review_by: 2027-05-30
+last_verified: 2026-12-15
+review_by: 2027-06-15
 sources:
   - publisher: Valve (Proton lsteamclient/steamclient_main.c)
     url: https://github.com/ValveSoftware/Proton/blob/e78e12322b45bb31e95420a98d41e9aa13c2c07f/lsteamclient/steamclient_main.c
@@ -34,12 +34,21 @@ sources:
     url: https://github.com/NotProtonNot/NotProton/blob/135d9babd6b67f32403e1677f11c28accb04f742/ntdll-patch/detour.c
   - publisher: NotProton (overlay-shim/overlay_shim.m)
     url: https://github.com/NotProtonNot/NotProton/blob/135d9babd6b67f32403e1677f11c28accb04f742/overlay-shim/overlay_shim.m
+  - publisher: NotProton (ntdll-patch/build64.sh)
+    url: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/ntdll-patch/build64.sh
+  - publisher: NotProton (commit 4c1f277, ARM64 Steam bridge crash fix)
+    url: https://github.com/NotProtonNot/NotProton/commit/4c1f2770c05313c70ab22e234d9523318b683d6f
+  - publisher: NotProton (dylib/hooks/hook_inputgen.c)
+    url: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/hooks/hook_inputgen.c
+  - publisher: NotProton (commit 51482d1, merged in 27c954c, multi-controller Steam Input fix)
+    url: https://github.com/NotProtonNot/NotProton/commit/51482d12d6a8e96c325165eb5bba408209a55b1e
 ---
 
 # lsteamclient in Proton and NotProton
 
 > Facts only. What macky-core should do with them is in `docs/steam-referentes.md`.
-> Read at Proton `e78e123` (branch proton_11.0) and NotProton `135d9ba`.
+> Read at Proton `e78e123` (branch proton_11.0) and NotProton `135d9ba`; the December 2026
+> NotProton fixes were read at `4c1f277` (2026-12-15).
 
 ## Boundary: steamclient, not steam_api
 <!-- tags: topic=api-design,binary-translation; platform=windows,macos; concern=compatibility; keywords=steamclient.dll, steamclient64.dll, steam_api.dll, CreateInterface, Steam_BGetCallback, exports, frontera, exportaciones, cliente de steam -->
@@ -94,6 +103,15 @@ sources:
 - On `GameOverlayActivated_t` (id 0x14b) Proton signals the `__wine_steamclient_GameOverlayActivated` event, releases Shift and Tab with synthetic key-ups, and drops deactivations that had no matching activation. [Proton: https://github.com/ValveSoftware/Proton/blob/e78e12322b45bb31e95420a98d41e9aa13c2c07f/lsteamclient/steamclient_main.c]
 - On macOS, Steam passes `gameoverlayrenderer.dylib` in `STEAM_DYLD_INSERT_LIBRARIES`; because the hardened FEX Wine loader drops `DYLD_INSERT_LIBRARIES`, NotProton's lsteamclient `dlopen`s that list itself. [NotProton: https://github.com/NotProtonNot/NotProton/blob/135d9babd6b67f32403e1677f11c28accb04f742/lsteamclient/unixlib.cpp]
 - NotProton's overlay shim notes that Valve's macOS overlay hooks only the Metal 3 present path, so it bridges Metal 4 presents to a Metal 3 present for the overlay to see the frame. [NotProton: https://github.com/NotProtonNot/NotProton/blob/135d9babd6b67f32403e1677f11c28accb04f742/overlay-shim/overlay_shim.m]
+- With several controllers, Steam Input's virtual Xbox pads (GamePad-N) cleared each other's input: when input arrives from a controller other than the last one used, the native `steamclient.dylib` runs a loop that clears every controller's report. [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/hooks/hook_inputgen.c#L1] [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/hooks/hook_inputgen.c#L97]
+- NotProton's fix finds the `CInputGenerator` vtable through RTTI in `steamclient.dylib`, matches the owner check in each setter by ARM64 instruction patterns, and rewrites its `b.eq` to `cbnz` so switching controllers no longer clears the table. [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/hooks/hook_inputgen.c#L277] [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/hooks/hook_inputgen.c#L367-L369]
+- The patch refuses itself, leaving the pads as Steam makes them, when the vtable is missing or the setters disagree on where the owner, the reports or a pad's slot are; the app can switch it off with an `inputgen-off` marker file. [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/hooks/hook_inputgen.c#L290] [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/dylib/core/loader.c#L183]
+
+## ARM64EC reserved registers in the ARM64 detour
+<!-- tags: topic=binary-translation; platform=macos,windows; concern=compatibility,quality; keywords=ARM64EC, x13, x14, x23, x24, x28, x18, ffixed, reserved registers, FEX, aarch64 ntdll, detour, llvm-objdump, registros reservados -->
+- On CrossOver's aarch64 ntdll (FEX, ARM64EC), x64 code called from NotProton's ARM64 detour clobbers registers ARM64EC reserves, which crashed some games at start-up; the fix builds the detour C code with `-ffixed-x13 -ffixed-x14 -ffixed-x23 -ffixed-x24 -ffixed-x28` (plus `-ffixed-x18`). [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/ntdll-patch/build64.sh#L29-L32] [NotProton: https://github.com/NotProtonNot/NotProton/commit/4c1f2770c05313c70ab22e234d9523318b683d6f]
+- The build then disassembles the objects with `llvm-objdump` and fails if `detour64_c.o` touches x13, x14, x23, x24 or x28, or the hand-written `shim64.o` touches x23, x24 or x28. [NotProton: https://github.com/NotProtonNot/NotProton/blob/4c1f2770c05313c70ab22e234d9523318b683d6f/ntdll-patch/build64.sh#L37-L46]
+- Rebuilt detours change the payload hashes, so the per-runner hash pins in `build-ntdll.sh`, `resolve.py` and the app's patcher moved in the same commit. [NotProton: https://github.com/NotProtonNot/NotProton/commit/4c1f2770c05313c70ab22e234d9523318b683d6f]
 
 ## Licenses
 <!-- tags: topic=development-process; platform=any; concern=licensing; keywords=Steamworks SDK License, GPLv3, BSD-3-Clause, lsteamclient license, licencias, derechos -->
