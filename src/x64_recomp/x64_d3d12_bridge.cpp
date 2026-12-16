@@ -267,6 +267,31 @@ struct Obj {
 using Body = std::function<uint64_t(X64HybridExecutor& e)>;
 using Impl = std::map<std::string, Body>;
 
+// PCI vendor of Apple Inc. (the Mac's GPU): the id every API reports, never another brand
+// (Esteban's rule: never fake NVIDIA/AMD, MACKY_DXGI_VENDOR is for tests only).
+constexpr uint32_t kApplePciVendorId = 0x106Bu;
+// DeviceId of an Apple GPU. Metal publishes no PCI device id (win32_registry.hpp,
+// GpuAdapterIdentity::device_id), so DxgiAdapter leaves it 0 and a game reading it sees
+// "unknown GPU" (AoM Retold's checkMinimumSpec: "Unknown GPU Vendor (VendorId=0, DeviceID=0)").
+// A stable FNV-1a of the adapter's name: the same Mac always reports the same id, it tells the
+// GPUs apart, and it does not borrow another vendor's device id.
+uint32_t AppleDeviceId(const std::string& name) {
+    uint32_t h = 2166136261u;   // FNV-1a 32
+    for (unsigned char c : name) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    const uint32_t id = h & 0xFFFFu;
+    return id ? id : 1u;   // never 0
+}
+
+// Apple's AGX GPU falls off a scheduling cliff around 48-64 in-flight command buffers: queueing
+// several frames of them stalls the driver (BareMetalVI #1035,
+// knowledge/baremetalvi/metal-residency-and-encoding.md). The bridge only reports crossing it at
+// a frame boundary; the pacing itself is added once a real run measures it (AoM is not presenting
+// yet, docs/d3d12-aom-primera-imagen.md).
+constexpr uint64_t kInFlightCliff = 48;
+
 class Bridge final : public X64D3d12Bridge {
 public:
     Bridge(X64HybridExecutor& ex, const X64D3d12BridgeConfig& cfg) : ex_(ex), cfg_(cfg) {
@@ -339,6 +364,7 @@ private:
     // threaded and the prepare step has finished, so no compile overlaps the flush).
     void OnPresent() {
         FreeRetiredGuestBlocks();
+        NoteInFlightAtPresent();
         const auto now = std::chrono::steady_clock::now();
         if (now - last_flush_ >= std::chrono::seconds(30)) {
             last_flush_ = now;
@@ -355,6 +381,24 @@ private:
             const X64ExceptionStats st = X64ExceptionCounters(ex_);
             devconsole::PublishCounter("cpu.exceptions", static_cast<double>(st.delivered + st.raised));
         }
+    }
+    // Frame boundary: submissions handed to Metal that the GPU has not finished yet (the timeline
+    // of the last Submit minus the shared event's signaled value, both snapshots, no wait). The
+    // first Present that crosses the AGX cliff says so once: that line is the measurement the
+    // frame-boundary pacing at Present is waiting for, instead of a guessed limit.
+    void NoteInFlightAtPresent() {
+        if (inflight_logged_) return;
+        Obj* d = Find(live_device_);
+        if (!d || !d->dev) return;
+        const gpu::GpuDevice& g = d->dev->Gpu();
+        const uint64_t inflight = g.SubmittedValue() - g.CompletedValue();
+        if (inflight <= kInFlightCliff) return;
+        inflight_logged_ = true;
+        std::fprintf(stderr,
+                     "[x64 d3d12] Present: %llu submissions in flight, past the AGX cliff of ~%llu "
+                     "(frame-boundary pacing pending; BareMetalVI #1035)\n",
+                     static_cast<unsigned long long>(inflight),
+                     static_cast<unsigned long long>(kInFlightCliff));
     }
 
     // ---- objects ------------------------------------------------------------------------------
@@ -481,8 +525,14 @@ private:
     D3D12PsoState ReadGraphicsState(uint64_t desc);
     // DXGI_ADAPTER_DESC1 of an adapter object. MACKY_DXGI_VENDOR replaces VendorId for diagnosis
     // only, the same override every API applies (GpuVendorOverride, win32_registry.hpp).
+    // Identity rule (Esteban): the real Apple GPU, and never zeros: DxgiAdapter fills VendorId but
+    // leaves DeviceId at 0 (Metal publishes no PCI device id), which a game reads as an unknown
+    // GPU (AoM Retold's checkMinimumSpec). Every GetDesc/GetDesc1/GetDesc2/GetDesc3 funnels through
+    // here, so they all answer the same identity. VRAM is already the real working set.
     void AdapterDesc(const Obj& a, dxgi::DXGI_ADAPTER_DESC1& d) {
         a.adapter->GetDesc1(&d);
+        if (!d.VendorId) d.VendorId = kApplePciVendorId;
+        if (!d.DeviceId) d.DeviceId = AppleDeviceId(a.adapter->Name());
         if (const long vendor = GpuVendorOverride(); vendor >= 0) d.VendorId = static_cast<uint32_t>(vendor);
     }
     D3D12Resource* HostResource(uint64_t va) {
@@ -529,6 +579,11 @@ private:
     std::chrono::steady_clock::time_point last_flush_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_pending_summary_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_counters_{};
+    // Present: the AGX in-flight cliff was already reported (NoteInFlightAtPresent).
+    bool inflight_logged_ = false;
+    // Last GPU completion a readback sweep ran for (RefreshReadbacks): a GetCompletedValue poll in
+    // a loop does not walk every bridged object when nothing new completed.
+    gpu::GpuTimeline readback_swept_ = 0;
     std::unordered_map<uint64_t, std::unique_ptr<Obj>> objs_;
     std::map<std::string, uint64_t> pending_;
     std::array<uint64_t, static_cast<size_t>(Kind::Count_)> vtbl_{};
@@ -2381,6 +2436,14 @@ void Bridge::FlushUploads() {
 }
 
 void Bridge::RefreshReadbacks() {
+    // Only when the GPU completed something new: the guest polls GetCompletedValue in a loop, and
+    // a sweep of every bridged object per poll is the cost BareMetalVI took off fence reads
+    // (knowledge/baremetalvi/descriptors-and-host-lock.md: completion read from a snapshot). The
+    // timeline is monotonic, so with nothing new completed the copies would be the same bytes.
+    Obj* d = Find(live_device_);
+    const gpu::GpuTimeline done = d && d->dev ? d->dev->Gpu().CompletedValue() : 0;
+    if (done <= readback_swept_) return;
+    readback_swept_ = done;
     for (auto& kv : objs_) {
         Obj* o = kv.second.get();
         if (o->kind != Kind::Resource || o->guest_block || o->shadow_borrowed || !o->shadow || !o->res ||

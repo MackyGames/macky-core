@@ -1678,6 +1678,46 @@ void TestResourcesBridge() {
     std::cout << "[x64_d3d12_bridge] batch 3: heaps, placed aliases, footprints and texture copies OK" << std::endl;
 }
 
+// The identity every adapter query answers with (Esteban's rule, Lote 74): the real Apple GPU,
+// never another brand and never zeros -- VendorId 0x106B and a DeviceId != 0, the same in GetDesc,
+// GetDesc1, GetDesc2 and GetDesc3 and the same on a second enumeration, with the real VRAM. AoM
+// Retold's checkMinimumSpec read VendorId = 0 / DeviceId = 0 and reported an unknown GPU.
+void TestAdapterIdentity() {
+    Guest g;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: adapter identity test skipped" << std::endl;
+        g.Release(factory);
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    const uint64_t d0 = g.Alloc(304), d1 = g.Alloc(312), d2 = g.Alloc(320), d3 = g.Alloc(320);
+    assert(g.Hr(adapter, slot2::AdapterGetDesc, {d0}) == S_OK);      // DXGI_ADAPTER_DESC (304)
+    assert(g.Hr(adapter, slot::AdapterGetDesc1, {d1}) == S_OK);      // DXGI_ADAPTER_DESC1 (312)
+    assert(g.Hr(adapter, slot2::GetDesc2, {d2}) == S_OK);
+    assert(g.Hr(adapter, slot2::GetDesc3, {d3}) == S_OK);
+    const uint32_t vendor = g.R32(d1 + 256), device = g.R32(d1 + 260);
+    if (!std::getenv("MACKY_DXGI_VENDOR")) assert(vendor == 0x106B);   // the real Apple GPU
+    assert(device != 0);                                               // never "unknown GPU"
+    assert(g.R32(d0 + 256) == vendor && g.R32(d0 + 260) == device);
+    assert(g.R32(d2 + 256) == vendor && g.R32(d2 + 260) == device);
+    assert(g.R32(d3 + 256) == vendor && g.R32(d3 + 260) == device);
+    assert(g.R64(d1 + 272) > 0 && g.R64(d1 + 288) > 0);   // real VRAM (dedicated + shared)
+    // A second enumeration of the same GPU answers the same identity (deterministic DeviceId).
+    assert(g.Hr(factory, slot::EnumAdapters1, {0, out}) == S_OK);
+    const uint64_t adapter2 = g.R64(out);
+    const uint64_t d1b = g.Alloc(312);
+    assert(g.Hr(adapter2, slot::AdapterGetDesc1, {d1b}) == S_OK);
+    assert(g.R32(d1b + 256) == vendor && g.R32(d1b + 260) == device);
+    g.Release(adapter2);
+    g.Release(adapter);
+    g.Release(factory);
+    std::printf("[x64_d3d12_bridge] adapter identity: VendorId 0x%04X DeviceId 0x%04X (Apple, deterministic)\n",
+                vendor, device);
+}
+
 } // namespace
 
 // Root signatures the game creates are kept as <dir>/<fnv64>.rts0 (AoM's global bindless root
@@ -1708,6 +1748,7 @@ int main() {
     TestRootBindingBridge();
     TestAomCreateDevice();
     TestDxgiSurface();
+    TestAdapterIdentity();
     TestAomKmtSequence();
     TestResourcesBridge();
     {
