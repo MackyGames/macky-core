@@ -86,6 +86,9 @@ bool LocFree(E& e, uint64_t slot) {
 }
 // dst_cell = copy of the locale at src_cell (dst_cell holds a live locale).
 bool LocAssign(E& e, uint64_t dst_cell, uint64_t src_cell) {
+    // A locale's value is its _Locimp pointer. Equal values are already
+    // assigned; teardown first is unsafe when source and destination alias.
+    if (U64(e, dst_cell) == U64(e, src_cell)) return true;
     if (U64(e, dst_cell) != 0 && !CallImport(e, kLocDtor, {dst_cell})) return false;
     return CallImport(e, kLocCopy, {dst_cell, src_cell});
 }

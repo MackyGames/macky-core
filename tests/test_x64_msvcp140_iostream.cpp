@@ -53,6 +53,8 @@ struct Rig {
     std::string refill;   // what the guest underflow() hands out when the get area is empty
     int underflows = 0;
     std::vector<uint64_t> manip_calls;
+    uint64_t imbued_locale = 0;
+    int imbues = 0;
 
     Rig() {
         assert(ex.Reset());
@@ -112,6 +114,13 @@ struct Rig {
             cpu.gpr[R::RAX] = e.Arg(0);
             return true;
         });
+        ex.RegisterImport("__t_imbue", [this](R& cpu, X64HybridExecutor& e) {
+            ++imbues;
+            imbued_locale = U64(e, e.Arg(1));
+            cpu.gpr[R::RAX] = 0xBAD;
+            cpu.gpr[R::RDX] = 0xBAD;
+            return true;
+        });
     }
 
     uint64_t call(const std::string& fn, std::initializer_list<uint64_t> args) {
@@ -158,6 +167,9 @@ int main() {
     t.MakeVt(kVtA, kCt, false, false);
     t.MakeVt(kVtB, kCt, false, true);
     t.MakeVt(kVtW, kCtW, true, true);
+    const uint64_t kVtImbue = kData + 0xB80;
+    t.MakeVt(kVtImbue, kCt, false, false);
+    assert(ex.WriteU64(kVtImbue + 14 * 8, ex.AddImportTrampoline("msvcp140.dll", "__t_imbue")));
 
     // ---------------------------------------------------------------- the global locale the streams must agree with
     const uint64_t glob = t.call("?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", {});
@@ -424,6 +436,47 @@ int main() {
     // tellg / seekg on a base streambuf: no seeking support -> pos_type(-1) and failbit on seekg
     t.call(Is(kCt, "tellg", "QEAA?AV?$fpos@U_Mbstatet@@@2@XZ"), {kIs, kRet});
     assert(static_cast<int64_t>(U64(ex, kRet)) == -1);
+
+    // ---------------------------------------------------------------- istringstream construction and locale::classic()/imbue round-trip
+    // istringstream has already placed its virtual-base pointer and constructed
+    // basic_ios; basic_istream(false) must resolve vbtable[1], zero _Chcount,
+    // and initialize that virtual base without replacing its vbptr.
+    const uint64_t istring = kData + 0x8000, istring_ios = istring + IO::kIstreamIosOff, istring_sb = kData + 0x8100;
+    assert(ex.WriteU64(istring, Cell(IO::kVbtIstream)));
+    assert(t.call("??0?$basic_ios@" + kCt + "@std@@IEAA@XZ", {istring_ios}) == istring_ios);
+    t.NewSb(istring_sb, kVtImbue);
+    const std::string istring_ctor = Op(kCt, "basic_istream", "0", "QEAA@" + kSbRefC + "_N@Z");
+    assert(t.call(istring_ctor, {istring, istring_sb, 0, 0}) == istring);
+    assert(U64(ex, istring) == Cell(IO::kVbtIstream));
+    assert(U64(ex, istring + IO::kIstreamChcount) == 0);
+    assert(U32(ex, Cell(IO::kVbtIstream) + 4) == IO::kIstreamIosOff);
+    assert(U64(ex, istring_ios + IO::kIosStrbuf) == istring_sb && U32(ex, istring_ios + IO::kIosState) == 0);
+
+    // classic() returns a const locale reference. Copy it as a guest temporary,
+    // imbue the istringstream, destroy the returned old locale and the argument,
+    // then prove the streambuf and its virtual-base ios remain usable.
+    const uint64_t classic = t.call("?classic@locale@std@@SAAEBV12@XZ", {});
+    assert(classic == L::kDataBase + L::kClassicLocale && U64(ex, classic) == glob);
+    const uint64_t classic_arg = t.call("??0locale@std@@QEAA@AEBV01@@Z", {kLoc, classic});
+    assert(classic_arg == kLoc && U64(ex, kLoc) == glob);
+    const uint32_t refs_before_imbue = U32(ex, glob + L::kFacetRefs);
+    const std::string imbue = Ios(kCt, "imbue", "QEAA?AVlocale@2@AEBV32@@Z");
+    assert(t.call(imbue, {istring_ios, kRet, kLoc}) == kRet);
+    assert(t.imbues == 1 && t.imbued_locale == glob);
+    assert(U64(ex, kRet) == glob && U64(ex, U64(ex, istring_ios + IO::kIosPloc)) == glob);
+    assert(U32(ex, glob + L::kFacetRefs) == refs_before_imbue + 1);
+    t.call("??1locale@std@@QEAA@XZ", {kRet});
+    t.call("??1locale@std@@QEAA@XZ", {kLoc});
+    const std::string post_imbue_text = "73!";
+    assert(ex.WriteMem(kBuf, post_imbue_text.data(), post_imbue_text.size()));
+    assert(ex.WriteU64(istring_sb + IO::kSbGfirst, kBuf) && ex.WriteU64(istring_sb + IO::kSbGnext, kBuf) &&
+           ex.WriteU32(istring_sb + IO::kSbGcount, static_cast<uint32_t>(post_imbue_text.size())));
+    assert(t.call(Op(kCt, "basic_istream", "5", "QEAAAEAV01@AEAH@Z"), {istring, kDst}) == istring);
+    assert(U32(ex, kDst) == 73);
+    assert(t.call(Is(kCt, "get", "QEAAHXZ"), {istring}) == '!');
+    assert(U64(ex, istring + IO::kIstreamChcount) == 1);
+    t.call("??1?$basic_ios@" + kCt + "@std@@UEAA@XZ", {istring_ios});
+    t.call("??1?$basic_streambuf@" + kCt + "@std@@UEAA@XZ", {istring_sb});
 
     // ---------------------------------------------------------------- basic_iostream<char>: both halves share one basic_ios
     t.NewSb(kSbIo, kVtB);
