@@ -362,14 +362,18 @@ bool BuildDispatchFrame(X64HybridExecutor& ex, X64ExceptionState& st, const Reco
     if (st.trace_print && rec.code != 0xC000001Du) {
         uint8_t cb[64]{};
         size_t nb = 0;
-        const uint64_t base_va = ctx.rip >= 48 ? ctx.rip - 48 : 0;
+        uint64_t ret_va = 0;
+        ex.ReadU64(ctx.gpr[R::RSP], ret_va);
+        const uint64_t probe_va = ctx.rip ? ctx.rip : ret_va;
+        const uint64_t base_va = probe_va >= 48 ? probe_va - 48 : 0;
         while (nb < sizeof(cb) && ex.ReadMem(base_va + nb, &cb[nb], 1)) ++nb;
         char hx[256]{};
         int hn = 0;
         for (size_t i = 0; i < nb; ++i) hn += std::snprintf(hx + hn, sizeof(hx) - hn, "%s%02x", i ? " " : "", cb[i]);
         std::fprintf(stderr,
-            "[x64 fault] code=0x%08x rip=0x%llx (bytes from 0x%llx: [%s]) rw=%llu addr=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx rsp=0x%llx r8=0x%llx r9=0x%llx\n",
-            rec.code, static_cast<unsigned long long>(ctx.rip), static_cast<unsigned long long>(base_va), hx,
+            "[x64 fault] code=0x%08x rip=0x%llx ret=0x%llx (bytes from 0x%llx: [%s]) rw=%llu addr=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx rsp=0x%llx r8=0x%llx r9=0x%llx\n",
+            rec.code, static_cast<unsigned long long>(ctx.rip), static_cast<unsigned long long>(ret_va),
+            static_cast<unsigned long long>(base_va), hx,
             static_cast<unsigned long long>(rec.nparams > 0 ? rec.info[0] : 0),
             static_cast<unsigned long long>(rec.nparams > 1 ? rec.info[1] : 0),
             static_cast<unsigned long long>(ctx.gpr[R::RAX]), static_cast<unsigned long long>(ctx.gpr[R::RCX]),

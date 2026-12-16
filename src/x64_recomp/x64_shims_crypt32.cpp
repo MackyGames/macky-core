@@ -1392,6 +1392,38 @@ void RegisterX64Crypt32Shims(X64HybridExecutor& ex) {
         ret(cpu, 1);
         return true;
     });
+
+    // ---- wintrust.dll Authenticode verification (WinVerifyTrust / WinVerifyTrustEx) ----
+    // WINTRUST_DATA (x64): +0x00 cbStruct, +0x20 dwUnionChoice (1=WTD_CHOICE_FILE), +0x28 pFile,
+    // +0x30 dwStateAction (0=IGNORE, 1=VERIFY, 2=CLOSE), +0x38 hWVTStateData.
+    // WINTRUST_FILE_INFO (x64): +0x00 cbStruct, +0x08 pcwszFilePath, +0x10 hFile.
+    auto wvt = [ret](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint64_t data = e.Arg(2);
+        if (!data) { ret(cpu, 0x80070057u); return true; } // E_INVALIDARG
+        uint32_t choice = 0, action = 0;
+        uint64_t pfile = 0;
+        e.ReadU32(data + 0x20, choice);
+        e.ReadU64(data + 0x28, pfile);
+        e.ReadU32(data + 0x30, action);
+        std::string path;
+        if (choice == 1 && pfile) {
+            uint64_t pstr = 0;
+            if (e.ReadU64(pfile + 0x08, pstr) && pstr) ReadWideZ(e, pstr, path);
+        }
+        if (action == 1) e.WriteU64(data + 0x38, 0x57565401ull); // WTD_STATEACTION_VERIFY
+        else if (action == 2) e.WriteU64(data + 0x38, 0);        // WTD_STATEACTION_CLOSE
+        if (action != 2) {
+            std::fprintf(stderr, "[wintrust] WinVerifyTrust(choice=%u, action=%u, file=\"%s\") -> ERROR_SUCCESS\n",
+                         choice, action, path.c_str());
+        }
+        ret(cpu, 0); // ERROR_SUCCESS
+        return true;
+    };
+    ex.RegisterImport("WinVerifyTrust", wvt);
+    ex.RegisterImport("WinVerifyTrustEx", wvt);
+    ex.RegisterImport("WTHelperProvDataFromStateData", [ret](X64CpuState& cpu, X64HybridExecutor&) { ret(cpu, 0); return true; });
+    ex.RegisterImport("WTHelperGetProvSignerFromChain", [ret](X64CpuState& cpu, X64HybridExecutor&) { ret(cpu, 0); return true; });
+    ex.RegisterImport("WTHelperGetProvCertFromChain", [ret](X64CpuState& cpu, X64HybridExecutor&) { ret(cpu, 0); return true; });
 }
 
 } // namespace macky

@@ -730,6 +730,7 @@ private:
         uint64_t size = 0;
         uint64_t entry_point = 0;
         bool initialized = false;
+        std::vector<Pe64Section> sections;
         std::unordered_map<std::string, uint64_t> exports_by_name;
         std::unordered_map<uint32_t, uint64_t> exports_by_ordinal;
     };
@@ -787,6 +788,10 @@ private:
         uint64_t base = 0;
         uint64_t entry = 0;               // LDR_DATA_TABLE_ENTRY VA
         std::vector<std::string> exports; // sorted, unique
+        bool is_guest_dll = false;
+        uint32_t guest_size = 0;
+        uint64_t guest_entry = 0;
+        std::string full_path;
     };
     std::vector<LoaderModule> loader_modules_;
     bool loader_dirty_ = false;
@@ -795,6 +800,7 @@ private:
     void WriteLoaderModule(LoaderModule& m);
     void LinkLoaderEntries();
     void FlushLoader(); // rebuilds export directories after AddLoaderExport
+    void RegisterGuestDllInLdr(const std::string& dll, uint64_t base, uint32_t size, uint64_t entry);
     uint64_t tls_block_ = 0;
     std::vector<uint64_t> tls_callbacks_;
     uint64_t image_size_ = 0;

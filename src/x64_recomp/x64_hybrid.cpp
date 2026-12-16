@@ -2876,6 +2876,11 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
                                "LookupPrivilegeValueA", "AdjustTokenPrivileges", "LookupPrivilegeNameW",
                                "LookupPrivilegeNameA"}) m.exports.push_back(f);
     }
+    if (m.name == "wintrust.dll") {
+        for (const char* f : {"WinVerifyTrust", "WinVerifyTrustEx", "WTHelperProvDataFromStateData",
+                               "WTHelperGetProvSignerFromChain", "WTHelperGetProvCertFromChain"})
+            m.exports.push_back(f);
+    }
     // Exception family (x64_exceptions.cpp): VEH, RaiseException, unwinding, NtContinue's neighbours.
     if (const char* const* extra = X64ExceptionExports(m.name.c_str())) {
         for (; *extra; ++extra) m.exports.push_back(*extra);
@@ -2981,12 +2986,14 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
             std::memcpy(ki + 0x26, &rel32, 4);
             WriteMem(m.base + kKiUserExceptionDispatcherRva, ki, sizeof(ki));
         }
+    } else if (m.is_guest_dll) {
+        size_of_image = m.guest_size;
     } else {
         size_of_image = static_cast<uint32_t>(image_size_);
     }
     // LDR_DATA_TABLE_ENTRY fields (links are set by LinkLoaderEntries).
     const uint64_t names_va = kModuleBase + kLdrDataOffset + kLdrNamesOffset + kLdrNameSlot * ((m.entry - (kModuleBase + kLdrDataOffset + kLdrEntriesOffset)) / kLdrEntrySize);
-    const std::string full = synthetic ? "C:\\Windows\\System32\\" + m.name : main_module_path_;
+    const std::string full = synthetic ? "C:\\Windows\\System32\\" + m.name : (m.is_guest_dll ? m.full_path : main_module_path_);
     const std::string base_name = full.substr(full.find_last_of('\\') + 1);
     auto put_ustr = [&](uint64_t field, uint64_t buf, const std::string& str) {
         std::vector<uint16_t> w(str.begin(), str.end());
@@ -2998,11 +3005,11 @@ void X64HybridExecutor::WriteLoaderModule(LoaderModule& m) {
         WriteU64(field + 8, buf);
     };
     WriteU64(m.entry + 0x30, m.base);                  // DllBase
-    WriteU64(m.entry + 0x38, synthetic ? 0 : entry_point_); // EntryPoint
+    WriteU64(m.entry + 0x38, synthetic ? 0 : (m.is_guest_dll ? m.guest_entry : entry_point_)); // EntryPoint
     WriteU32(m.entry + 0x40, size_of_image);           // SizeOfImage
     put_ustr(m.entry + 0x48, names_va, full);          // FullDllName
     put_ustr(m.entry + 0x58, names_va + 0x300, base_name); // BaseDllName
-    WriteU32(m.entry + 0x68, synthetic ? 0x000CC2C4u : 0x0000C2CCu); // Flags (image dll / entry processed)
+    WriteU32(m.entry + 0x68, (synthetic || m.is_guest_dll) ? 0x000CC2C4u : 0x0000C2CCu); // Flags (image dll / entry processed)
     const uint16_t load_count = 0xFFFF;
     WriteMem(m.entry + 0x6C, &load_count, 2);
     WriteU64(m.entry + 0x70, m.entry + 0x70);          // HashLinks: self
@@ -3050,6 +3057,9 @@ std::string X64HybridExecutor::LoaderModuleName(uint64_t base) const {
     for (const LoaderModule& m : loader_modules_) {
         if (m.base == base) return m.name;
     }
+    for (const GuestDll& g : guest_dlls_) {
+        if (g.base == base) return g.name;
+    }
     return std::string();
 }
 
@@ -3075,6 +3085,38 @@ uint64_t X64HybridExecutor::AddLoaderModule(const std::string& dll) {
     WriteLoaderModule(loader_modules_.back());
     LinkLoaderEntries();
     return loader_modules_.back().base;
+}
+
+void X64HybridExecutor::RegisterGuestDllInLdr(const std::string& dll, uint64_t base, uint32_t size, uint64_t entry) {
+    if (!InitLoader()) return;
+    // On Windows, loading WinHTTP / PlayFab / signed DLLs pulls in wintrust.dll (WinVerifyTrust).
+    if (!LoaderModuleBase("wintrust.dll")) AddLoaderModule("wintrust.dll");
+    const std::string d = Lower(dll);
+    const size_t slash = main_module_path_.find_last_of('\\');
+    const std::string dir = slash == std::string::npos ? "C:\\" : main_module_path_.substr(0, slash + 1);
+    const std::string full = dir + dll;
+    for (LoaderModule& m : loader_modules_) {
+        if (m.name == d) {
+            m.base = base;
+            m.is_guest_dll = true;
+            m.guest_size = size;
+            m.guest_entry = entry;
+            m.full_path = full;
+            WriteLoaderModule(m);
+            return;
+        }
+    }
+    LoaderModule m;
+    m.name = d;
+    m.base = base;
+    m.entry = kModuleBase + kLdrDataOffset + kLdrEntriesOffset + kLdrEntrySize * loader_modules_.size();
+    m.is_guest_dll = true;
+    m.guest_size = size;
+    m.guest_entry = entry;
+    m.full_path = full;
+    loader_modules_.push_back(std::move(m));
+    WriteLoaderModule(loader_modules_.back());
+    LinkLoaderEntries();
 }
 
 void X64HybridExecutor::AddLoaderExport(const std::string& dll, const std::string& function) {
@@ -4620,6 +4662,26 @@ bool X64HybridExecutor::VirtualQuery(uint64_t addr, MemoryInfo& info) const {
         info.protect = prot;
         (void)lo;
         return true;
+    }
+    for (const GuestDll& g : guest_dlls_) {
+        if (g.size != 0 && addr >= g.base && addr < g.base + g.size) {
+            info.allocation_base = g.base;
+            info.allocation_protect = kPageExecuteWriteCopy;
+            info.state = kMemCommit;
+            info.type = kMemImage;
+            uint64_t hi = g.base + kPageSize;
+            uint32_t prot = kPageReadOnly;
+            for (const Pe64Section& s : g.sections) {
+                const uint64_t sb = g.base + s.virtual_address;
+                const uint64_t se = sb + ((std::max<uint64_t>(s.virtual_size, s.raw_size) + kPageSize - 1) & ~(kPageSize - 1));
+                if (addr >= sb && addr < se) { hi = se; prot = SectionProtect(s); break; }
+            }
+            if (hi > g.base + g.size) hi = g.base + g.size;
+            info.base = page;
+            info.region_size = hi > page ? hi - page : kPageSize;
+            info.protect = prot;
+            return true;
+        }
     }
     if (addr >= kModuleBase && addr < kModuleBase + kModuleRegionSize && mem_.IsMapped(kModuleBase, 1)) {
         const uint64_t slot = (addr - kModuleBase) & ~(kModuleSlot - 1);

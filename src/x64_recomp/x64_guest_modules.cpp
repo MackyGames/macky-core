@@ -190,6 +190,7 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
     mod.base = base;
     mod.size = image_size;
     mod.entry_point = pe.EntryPointRva() ? (base + pe.EntryPointRva()) : 0;
+    mod.sections = pe.Sections();
     for (const Pe64Export& exp : pe.Exports()) {
         if (!exp.forwarder.empty()) continue;
         const uint64_t va = base + exp.rva;
@@ -198,6 +199,8 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
     }
     const size_t mod_idx = guest_dlls_.size();
     guest_dlls_.push_back(std::move(mod));
+    RegisterGuestDllInLdr(std::filesystem::path(host_path).filename().string(), base, static_cast<uint32_t>(image_size),
+                          guest_dlls_[mod_idx].entry_point);
 
     const std::string parent_dir = std::filesystem::path(host_path).parent_path().string();
 

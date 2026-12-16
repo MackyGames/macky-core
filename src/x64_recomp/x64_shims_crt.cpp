@@ -678,7 +678,13 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
             if (dos.empty()) {
                 const std::string dll = e.LoaderModuleName(mi.allocation_base);
                 if (dll.empty()) return 0xC0000141;
-                dos = "C:\\Windows\\System32\\" + dll;
+                if (e.FindGuestDllBase(dll) == mi.allocation_base) {
+                    const size_t slash = st->cfg.module_path.find_last_of('\\');
+                    const std::string dir = slash == std::string::npos ? "C:\\" : st->cfg.module_path.substr(0, slash + 1);
+                    dos = dir + dll;
+                } else {
+                    dos = "C:\\Windows\\System32\\" + dll;
+                }
             }
             if (dos.size() < 3 || std::toupper(static_cast<unsigned char>(dos[0])) != 'C' || dos[1] != ':') {
                 e.StopSyscall("NT device name for " + dos + " not modelled (only drive C:)");
