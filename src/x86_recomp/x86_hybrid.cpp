@@ -2289,7 +2289,8 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         throw LiftedUnwind{std::move(r), cpu, false};
     }
     cpu.eip = eip;
-    if (ex.NativeSliceExpired(first)) { // the nested run's first iteration switches threads
+    const bool slice_expired = ex.NativeSliceExpired(first);
+    if (slice_expired) { // the nested run's first iteration switches threads
         ++ex.lifted_stats_.slice_switches;
         ex.RequestYield();
     }
@@ -2306,11 +2307,79 @@ void X86HybridExecutor::InterpFromLifted(macky_lifted::X86State& s, uint32_t eip
         uint32_t dead = 0;
         if (plant && ex.ReadGuestU32(frame_esp, dead) && dead == stop) ex.WriteGuestU32(frame_esp, ret);
     };
-    try {
-        ran = ex.RunNested(cpu, first, stop, plant ? 0u : frame_esp);
-    } catch (...) {
-        restore_dead_slot();
-        throw;
+    // SecuROM jumps to native entries via jmp [slot] in the middle of a function (esp != frame_esp).
+    // When esp == frame_esp, lifted code already tail-calls native entries directly (and only calls
+    // s.interp for uncovered stubs or unsupported instructions, which must run in the interpreter).
+    // Also skip direct re-entry if an active lifted frame is already handing off this exact EIP.
+    bool done_direct = false;
+    uint64_t step = first;
+    bool already_handed_off = false;
+    for (size_t i = 0; i + 1 < ex.lifted_frames_.size(); ++i) {
+        if (ex.lifted_frames_[i].handoff_va == eip) {
+            already_handed_off = true;
+            break;
+        }
+    }
+    const bool stack_ok = !ex.host_stack_low_ ||
+                          reinterpret_cast<uintptr_t>(__builtin_frame_address(0)) >= ex.host_stack_low_ + kHostStackReserve;
+    if (s.esp != frame_esp && !already_handed_off && !slice_expired && stack_ok && ex.nested_depth_ < 0x3FFEu &&
+        ex.MaybeLiftedEntry(eip)) {
+        auto lf = ex.lifted_fns_.find(eip);
+        if (lf != ex.lifted_fns_.end()) {
+            bool called = false;
+            {
+                struct DirectDepth {
+                    uint32_t& d;
+                    uint32_t& stop_esp;
+                    const uint32_t saved_stop_esp;
+                    DirectDepth(uint32_t& v, uint32_t& se, uint32_t now) : d(v), stop_esp(se), saved_stop_esp(se) {
+                        ++d;
+                        se = now;
+                    }
+                    ~DirectDepth() {
+                        --d;
+                        stop_esp = saved_stop_esp;
+                    }
+                } depth(ex.nested_depth_, ex.nested_stop_esp_, plant ? 0u : frame_esp);
+                try {
+                    called = ex.CallLifted(cpu, step, lf->second);
+                } catch (OuterSentinelReturn& o) {
+                    if (o.sentinel != stop) {
+                        restore_dead_slot();
+                        throw;
+                    }
+                    cpu = o.cpu;
+                    step = o.step;
+                    ++ex.lifted_stats_.abandoned_frames;
+                    called = true;
+                    done_direct = true;
+                } catch (...) {
+                    restore_dead_slot();
+                    throw;
+                }
+            }
+            if (ex.pending_unwind_.kind == PendingUnwind::kOuterSentinel && ex.pending_unwind_.sentinel == stop) {
+                ex.pending_unwind_.kind = PendingUnwind::kNone;
+                cpu = ex.pending_unwind_.cpu;
+                step = ex.pending_unwind_.step;
+                ++ex.lifted_stats_.abandoned_frames;
+                ++ex.lifted_stats_.outer_returns;
+                done_direct = true;
+            } else if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
+                done_direct = true;
+            } else if (called && ((plant && cpu.eip == stop) || (!plant && cpu.regs[4] > frame_esp))) {
+                done_direct = true;
+            }
+            ran = step - first;
+        }
+    }
+    if (!done_direct) {
+        try {
+            ran += ex.RunNested(cpu, step, stop, plant ? 0u : frame_esp);
+        } catch (...) {
+            restore_dead_slot();
+            throw;
+        }
     }
     if (ex.pending_unwind_.kind != PendingUnwind::kNone) {
         restore_dead_slot();
