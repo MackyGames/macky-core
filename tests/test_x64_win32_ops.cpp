@@ -338,6 +338,18 @@ int main() {
         // DebugBreak never traps the host: logs once to stderr and returns cleanly.
         g.K("DebugBreak", {});
         g.K("DebugBreak", {});
+
+        // CreateProcessW/A log and return FALSE + ERROR_FILE_NOT_FOUND (2).
+        g.PutW(kPath, "helper.exe");
+        assert(g.K("CreateProcessW", {kPath, 0, 0, 0, 0, 0, 0, 0, 0, 0}) == 0 && g.Err() == 2);
+        g.PutA(kPath, "helper.exe --arg");
+        assert(g.K("CreateProcessA", {0, kPath, 0, 0, 0, 0, 0, 0, 0, 0}) == 0 && g.Err() == 2);
+
+        // QueueUserAPC and TerminateThread validate handles/callbacks.
+        assert(g.K("QueueUserAPC", {0x140001000ull, kSelf, 0}) == 1);
+        assert(g.K("QueueUserAPC", {0, kSelf, 0}) == 0 && g.Err() == 87);
+        assert(g.K("TerminateThread", {kSelf, 0}) == 1);
+        assert(g.K("TerminateThread", {0, 0}) == 0 && g.Err() == 6);
     }
 
     fs::remove_all(root);

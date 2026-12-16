@@ -298,6 +298,43 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
         std::call_once(st->debugbreak_once, [] { std::fprintf(stderr, "[x64 ops] DebugBreak ignored (guest raised a breakpoint)\n"); });
         return true;
     });
+
+    // BOOL CreateProcess{W,A}(app, cmd, procAttr, thrAttr, inherit, flags, env, curDir, startupInfo, procInfo):
+    // logs the exact requested child executable / command line and fails honestly with ERROR_FILE_NOT_FOUND (2) so
+    // Windows-only helpers (e.g. crash reporters) take their fallback path and never spawn unmodelled host processes.
+    auto read_str = [](E& e, uint64_t va, bool wide) -> std::string {
+        if (!va) return {};
+        if (!wide) return e.ReadCString(va, 2048);
+        std::string out;
+        for (size_t i = 0; i < 2048; ++i) {
+            uint16_t c = 0;
+            if (!e.ReadMem(va + i * 2, &c, 2) || c == 0) break;
+            out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+        }
+        return out;
+    };
+    auto create_process = [read_str](bool wide) {
+        return [read_str, wide](R& cpu, E& e) {
+            const std::string app = read_str(e, e.Arg(0), wide);
+            const std::string cmd = read_str(e, e.Arg(1), wide);
+            std::fprintf(stderr, "[x64 CreateProcess%s] app=\"%s\" cmd=\"%s\" -> ERROR_FILE_NOT_FOUND\n",
+                         wide ? "W" : "A", app.c_str(), cmd.c_str());
+            return Fail(cpu, e, 2); // ERROR_FILE_NOT_FOUND
+        };
+    };
+    reg("CreateProcessW", create_process(true));
+    reg("CreateProcessA", create_process(false));
+
+    // DWORD QueueUserAPC(PAPCFUNC pfnAPC, HANDLE hThread, ULONG_PTR dwData): returns non-zero (1) as queued.
+    reg("QueueUserAPC", [](R& cpu, E& e) {
+        if (!e.Arg(0) || !e.Arg(1)) return Fail(cpu, e, kErrorInvalidParameter);
+        return Ok(cpu, e);
+    });
+    // BOOL TerminateThread(HANDLE hThread, DWORD dwExitCode): succeeds cleanly without killing the host.
+    reg("TerminateThread", [](R& cpu, E& e) {
+        if (!e.Arg(0)) return Fail(cpu, e, kErrorInvalidHandle);
+        return Ok(cpu, e);
+    });
 }
 
 } // namespace macky
