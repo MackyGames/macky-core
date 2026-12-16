@@ -335,6 +335,11 @@ void RegisterX64Win32OpsShims(X64HybridExecutor& ex, X64Win32OpsOptions options)
         if (!e.Arg(0)) return Fail(cpu, e, kErrorInvalidHandle);
         return Ok(cpu, e);
     });
+    // BOOL DisableThreadLibraryCalls(HMODULE hLibModule): disables DLL_THREAD_ATTACH/DETACH notifications.
+    reg("DisableThreadLibraryCalls", [](R& cpu, E& e) {
+        if (!e.Arg(0)) return Fail(cpu, e, kErrorInvalidHandle);
+        return Ok(cpu, e);
+    });
 }
 
 } // namespace macky

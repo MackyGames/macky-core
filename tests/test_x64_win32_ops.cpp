@@ -350,6 +350,8 @@ int main() {
         assert(g.K("QueueUserAPC", {0, kSelf, 0}) == 0 && g.Err() == 87);
         assert(g.K("TerminateThread", {kSelf, 0}) == 1);
         assert(g.K("TerminateThread", {0, 0}) == 0 && g.Err() == 6);
+        assert(g.K("DisableThreadLibraryCalls", {0x140000000ull}) == 1);
+        assert(g.K("DisableThreadLibraryCalls", {0}) == 0 && g.Err() == 6);
     }
 
     fs::remove_all(root);

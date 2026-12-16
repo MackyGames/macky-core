@@ -2,6 +2,7 @@
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -304,6 +305,136 @@ void RegisterX64VcruntimeRttiShims(X64HybridExecutor& ex, X64VcruntimeHooks hook
         e.RequestExit(3);
         return true;
     });
+    // void __std_type_info_destroy_list(__type_info_node* root): clears cached undecorated names on DLL unload.
+    reg("__std_type_info_destroy_list", [](R&, E& e) {
+        const uint64_t root = e.Arg(0);
+        if (!root) return true;
+        uint64_t cur = 0;
+        if (e.ReadU64(root, cur)) {
+            int guard = 0;
+            while (cur && ++guard < 65536) {
+                uint64_t next = 0, name_ptr = 0;
+                if (!e.ReadU64(cur, next)) break;
+                if (e.ReadU64(cur + 8, name_ptr) && name_ptr) e.HeapFree(name_ptr);
+                e.HeapFree(cur);
+                cur = next;
+            }
+            e.WriteU64(root, 0);
+        }
+        return true;
+    });
+    // int _callnewh(size_t size): no custom new_handler installed -> return 0 (do not retry allocation).
+    reg("_callnewh", [](R& cpu, E&) { Ret(cpu, 0); return true; });
+
+    // msvcp140 error mapping: _Syserror_map(int err) -> const char*, _Winerror_map(int winerr) -> int (POSIX errno).
+    struct SysErrCache {
+        std::mutex mu;
+        std::map<int, uint64_t> strings;
+    };
+    auto syserr = std::make_shared<SysErrCache>();
+    reg("?_Syserror_map@std@@YAPEBDH@Z", [syserr](R& cpu, E& e) {
+        const int err = static_cast<int>(e.Arg(0) & 0xFFFFFFFFull);
+        std::lock_guard<std::mutex> lk(syserr->mu);
+        auto it = syserr->strings.find(err);
+        if (it != syserr->strings.end()) {
+            Ret(cpu, it->second);
+            return true;
+        }
+        const char* msg = std::strerror(err);
+        if (!msg) msg = "unknown error";
+        const size_t n = std::strlen(msg) + 1;
+        const uint64_t p = e.HeapAlloc(n, true);
+        if (!p || !e.WriteMem(p, msg, n)) return false;
+        syserr->strings[err] = p;
+        Ret(cpu, p);
+        return true;
+    });
+    reg("?_Winerror_map@std@@YAHH@Z", [](R& cpu, E& e) {
+        const uint32_t w = static_cast<uint32_t>(e.Arg(0));
+        int posix = 0;
+        switch (w) {
+            case 0: posix = 0; break;
+            case 2: case 3: posix = ENOENT; break;
+            case 5: posix = EACCES; break;
+            case 6: posix = EBADF; break;
+            case 8: case 14: posix = ENOMEM; break;
+            case 13: case 87: posix = EINVAL; break;
+            case 32: case 33: posix = EBUSY; break;
+            case 80: case 183: posix = EEXIST; break;
+            case 109: case 232: posix = EPIPE; break;
+            case 258: posix = ETIMEDOUT; break;
+            default: posix = EIO; break;
+        }
+        Ret(cpu, static_cast<uint32_t>(posix));
+        return true;
+    });
+
+    // msvcp140 std::exception_ptr (16-byte {_Data1, _Data2} on MSVC x64).
+    reg("?__ExceptionPtrCreate@@YAXPEAX@Z", [](R&, E& e) {
+        const uint64_t p = e.Arg(0);
+        return !p || (e.WriteU64(p, 0) && e.WriteU64(p + 8, 0));
+    });
+    reg("?__ExceptionPtrDestroy@@YAXPEAX@Z", [](R&, E& e) {
+        const uint64_t p = e.Arg(0);
+        return !p || (e.WriteU64(p, 0) && e.WriteU64(p + 8, 0));
+    });
+    reg("?__ExceptionPtrCurrentException@@YAXPEAX@Z", [](R&, E& e) {
+        const uint64_t p = e.Arg(0);
+        return !p || (e.WriteU64(p, 0) && e.WriteU64(p + 8, 0));
+    });
+    auto copy_eptr = [](R&, E& e) {
+        const uint64_t dst = e.Arg(0), src = e.Arg(1);
+        uint64_t a = 0, b = 0;
+        if (src) { e.ReadU64(src, a); e.ReadU64(src + 8, b); }
+        return !dst || (e.WriteU64(dst, a) && e.WriteU64(dst + 8, b));
+    };
+    reg("?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", copy_eptr);
+    reg("?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", copy_eptr);
+    reg("?__ExceptionPtrToBool@@YA_NPEBX@Z", [](R& cpu, E& e) {
+        const uint64_t p = e.Arg(0);
+        uint64_t a = 0, b = 0;
+        if (p) { e.ReadU64(p, a); e.ReadU64(p + 8, b); }
+        Ret(cpu, (a || b) ? 1 : 0);
+        return true;
+    });
+    reg("?__ExceptionPtrCompare@@YA_NPEBX0@Z", [](R& cpu, E& e) {
+        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        if (e.Arg(0)) { e.ReadU64(e.Arg(0), a0); e.ReadU64(e.Arg(0) + 8, a1); }
+        if (e.Arg(1)) { e.ReadU64(e.Arg(1), b0); e.ReadU64(e.Arg(1) + 8, b1); }
+        Ret(cpu, (a0 == b0 && a1 == b1) ? 1 : 0);
+        return true;
+    });
+    reg("?__ExceptionPtrSwap@@YAXPEAX0@Z", [](R&, E& e) {
+        const uint64_t pa = e.Arg(0), pb = e.Arg(1);
+        if (!pa || !pb) return true;
+        uint64_t a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        e.ReadU64(pa, a0); e.ReadU64(pa + 8, a1);
+        e.ReadU64(pb, b0); e.ReadU64(pb + 8, b1);
+        return e.WriteU64(pa, b0) && e.WriteU64(pa + 8, b1) && e.WriteU64(pb, a0) && e.WriteU64(pb + 8, a1);
+    });
+
+    // msvcp140 fatal throw helpers: log explicitly and exit cleanly (no C++ EH unwinding yet).
+    auto throw_str = [](const char* kind) {
+        return [kind](R&, E& e) {
+            const std::string msg = e.Arg(0) ? e.ReadCString(e.Arg(0), 512) : "";
+            std::fprintf(stderr, "[msvcp140] %s(\"%s\")\n", kind, msg.c_str());
+            e.RequestExit(3);
+            return true;
+        };
+    };
+    auto throw_code = [](const char* kind) {
+        return [kind](R&, E& e) {
+            std::fprintf(stderr, "[msvcp140] %s(%d)\n", kind, static_cast<int>(e.Arg(0)));
+            e.RequestExit(3);
+            return true;
+        };
+    };
+    reg("?_Xbad_alloc@std@@YAXXZ", [](R&, E& e) { std::fprintf(stderr, "[msvcp140] _Xbad_alloc\n"); e.RequestExit(3); return true; });
+    reg("?_Xbad_function_call@std@@YAXXZ", [](R&, E& e) { std::fprintf(stderr, "[msvcp140] _Xbad_function_call\n"); e.RequestExit(3); return true; });
+    reg("?_Xlength_error@std@@YAXPEBD@Z", throw_str("_Xlength_error"));
+    reg("?_Xout_of_range@std@@YAXPEBD@Z", throw_str("_Xout_of_range"));
+    reg("?_Throw_C_error@std@@YAXH@Z", throw_code("_Throw_C_error"));
+    reg("?_Throw_Cpp_error@std@@YAXH@Z", throw_code("_Throw_Cpp_error"));
 }
 
 } // namespace macky

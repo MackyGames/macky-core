@@ -199,6 +199,36 @@ int main() {
     const uint64_t ce = t.Call("__current_exception", {});
     assert(ce != 0 && t.Call("__current_exception", {}) == ce && t.Call("__current_exception_context", {}) == ce + 8);
 
+    // ---- _callnewh, __std_type_info_destroy_list, _Syserror_map, _Winerror_map, __ExceptionPtr* ----
+    assert(t.Call("_callnewh", {64}) == 0);
+    const uint64_t ti_root = kHeap + 0x200;
+    const uint64_t ti_node = ex.HeapAlloc(16, true);
+    const uint64_t ti_str = ex.HeapAlloc(8, true);
+    assert(ti_node && ti_str);
+    t.W64(ti_root, ti_node);
+    t.W64(ti_node, 0);
+    t.W64(ti_node + 8, ti_str);
+    t.Call("__std_type_info_destroy_list", {ti_root});
+    assert(t.U64(ti_root) == 0);
+
+    const uint64_t se = t.Call("?_Syserror_map@std@@YAPEBDH@Z", {2});
+    assert(se != 0 && !ex.ReadCString(se).empty());
+    assert(t.Call("?_Syserror_map@std@@YAPEBDH@Z", {2}) == se);
+    assert(t.Call("?_Winerror_map@std@@YAHH@Z", {2}) != 0);
+    assert(t.Call("?_Winerror_map@std@@YAHH@Z", {0}) == 0);
+
+    const uint64_t ep1 = kHeap + 0x240, ep2 = kHeap + 0x260;
+    t.W64(ep1, 0x1111); t.W64(ep1 + 8, 0x2222);
+    t.Call("?__ExceptionPtrCreate@@YAXPEAX@Z", {ep1});
+    assert(t.U64(ep1) == 0 && t.U64(ep1 + 8) == 0);
+    assert(t.Call("?__ExceptionPtrToBool@@YA_NPEBX@Z", {ep1}) == 0);
+    t.W64(ep1, 0xCAFE); t.W64(ep1 + 8, 0xBEEF);
+    assert(t.Call("?__ExceptionPtrToBool@@YA_NPEBX@Z", {ep1}) == 1);
+    t.Call("?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", {ep2, ep1});
+    assert(t.Call("?__ExceptionPtrCompare@@YA_NPEBX0@Z", {ep1, ep2}) == 1);
+    t.Call("?__ExceptionPtrDestroy@@YAXPEAX@Z", {ep2});
+    assert(t.Call("?__ExceptionPtrCompare@@YA_NPEBX0@Z", {ep1, ep2}) == 0);
+
     std::printf("test_x64_vcruntime_rtti OK\n");
     return 0;
 }
