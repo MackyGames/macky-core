@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
 #include "macky/x64_recomp/x64_shims_threadpool.hpp"
+#include "macky/x64_recomp/x64_shims_fibers.hpp"
 #include "macky/x64_recomp/x64_shims_win32_ops.hpp"
 #include "macky/x64_recomp/x64_shims_win32_sysmisc.hpp"
 #include "macky/x64_recomp/x64_shims_vcruntime_rtti.hpp"
@@ -3982,6 +3983,7 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64VcruntimeRttiShims(ex, {[st]() { return st->purecall_handler; }, [st]() { return st->terminate_handler; }});
     // Windows thread pool (CreateThreadpool*, SubmitThreadpoolWork, SetThreadpoolTimer / Wait, TrySubmitThreadpoolCallback,
     // QueueUserWorkItem, RegisterWaitForSingleObject): x64_shims_threadpool.cpp. Callbacks run on guest threads through CallGuest.
+    RegisterX64FibersShims(ex);            // fibers (ConvertThreadToFiber, CreateFiber, SwitchToFiber...) and Fls*
     RegisterX64ThreadpoolShims(ex, {[st](uint64_t h, uint32_t tid) -> int32_t {
                                         auto it = st->handles.find(h);
                                         if (it == st->handles.end()) return -1;

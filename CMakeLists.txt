@@ -164,6 +164,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_msvcp140_iostream.cpp
     src/x64_recomp/x64_shims_vcruntime_rtti.cpp
     src/x64_recomp/x64_shims_threadpool.cpp
+    src/x64_recomp/x64_shims_fibers.cpp
     src/x64_recomp/x64_shims_win32_sysmisc.cpp
     src/x64_recomp/x64_exceptions.cpp
     src/x64_recomp/x64_d3d12_bridge.cpp
@@ -952,6 +953,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_threadpool PRIVATE macky_core)
     target_compile_options(test_x64_threadpool PRIVATE -UNDEBUG)
     add_test(NAME x64_threadpool COMMAND test_x64_threadpool)
+
+    add_executable(test_x64_fibers tests/test_x64_fibers.cpp)
+    target_link_libraries(test_x64_fibers PRIVATE macky_core)
+    target_compile_options(test_x64_fibers PRIVATE -UNDEBUG)
+    add_test(NAME x64_fibers COMMAND test_x64_fibers)
 
     add_executable(test_x64_vcruntime_rtti tests/test_x64_vcruntime_rtti.cpp)
     target_link_libraries(test_x64_vcruntime_rtti PRIVATE macky_core)
