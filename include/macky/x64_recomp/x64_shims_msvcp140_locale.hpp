@@ -14,7 +14,8 @@ class X64HybridExecutor;
  *   facet (0x10)         vptr, u32 _Myrefs (+8). vtable: [0] vector-deleting dtor, [1] _Incref, [2] _Decref.
  *   _Locimp (0x38)       facet, facet** _Facetvec (+0x10), size_t _Facetcount (+0x18), int _Catmask (+0x20),
  *                        bool _Xparent (+0x24), _Yarn<char> _Name (+0x28: char* ptr, char nul).
- *   locale (8)           _Locimp* _Ptr.   locale::id (8): size_t, 0 until first used, then ++_Id_cnt.
+ *   locale (16)          +0x00 empty-base pad (8), +0x08 _Locimp* _Ptr (MSVC x64 multiple empty bases without empty_bases).
+ *   locale::id (8):      size_t, 0 until first used, then ++_Id_cnt.
  *   _Lockit (4)          int _Locktype; kinds 0..3 are recursive process-wide locks (a contended one blocks the guest thread).
  *   ctype<char> (0x30)   facet, _Ctypevec {u32 page, const short* table (+0x18), int delfl, wchar_t* name}.
  *   ctype<wchar_t> (0x5C), codecvt<wchar_t> (0x3C) and time_get<char> (0x50) carry a _Cvtvec {u32 page, u32 mbcurmax,
@@ -40,9 +41,10 @@ inline constexpr uint64_t kDataSize = 0x4000;
 inline constexpr uint64_t kIdCtypeChar = 0x00, kIdCtypeWchar = 0x08, kIdCodecvtChar = 0x10, kIdCodecvtWchar = 0x18,
                           kIdCollateChar = 0x20, kIdCollateWchar = 0x28, kIdTimeGetChar = 0x30; // locale::id cells (u64)
 inline constexpr uint64_t kIdCnt = 0x100;        // int locale::id::_Id_cnt
-inline constexpr uint64_t kClassicLocale = 0x108; // locale object (a _Locimp*) returned by locale::classic()
-inline constexpr uint64_t kGlobalLocimp = 0x110;  // _Locimp::_Global
-inline constexpr uint64_t kClocptr = 0x118;       // _Locimp::_Clocptr
+inline constexpr uint64_t kLocalePtrOff = 8, kLocaleSize = 16; // std::locale._Ptr offset and sizeof(std::locale)
+inline constexpr uint64_t kClassicLocale = 0x108; // 16-byte locale object (0x108..0x117) returned by locale::classic()
+inline constexpr uint64_t kGlobalLocimp = 0x120;  // _Locimp::_Global
+inline constexpr uint64_t kClocptr = 0x128;       // _Locimp::_Clocptr
 // _Locimp field offsets (see above).
 inline constexpr uint64_t kFacetRefs = 8, kLocimpFacetvec = 0x10, kLocimpFacetcount = 0x18, kLocimpCatmask = 0x20,
                           kLocimpXparent = 0x24, kLocimpName = 0x28, kLocimpSize = 0x38;

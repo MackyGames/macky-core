@@ -271,7 +271,8 @@ bool InitLocale(E& e, St& st, bool incref, uint64_t& out) {
         }
         e.WriteU64(Cell(L::kGlobalLocimp), g);
         e.WriteU64(Cell(L::kClocptr), g);
-        e.WriteU64(Cell(L::kClassicLocale), g);
+        e.WriteU64(Cell(L::kClassicLocale), 0);
+        e.WriteU64(Cell(L::kClassicLocale) + L::kLocalePtrOff, g);
         if (!FacetIncref(e, g)) return false; // _Clocptr->_Incref()
     }
     if (incref && !FacetIncref(e, g)) return false;
@@ -394,21 +395,22 @@ void RegisterX64Msvcp140LocaleShims(X64HybridExecutor& ex) {
         Ret(cpu, Cell(L::kClassicLocale));
         return true;
     });
-    // std::locale itself: default ctor (global locale), copy ctor, dtor.
+    // std::locale itself (16 bytes on MSVC x64: +0x00 pad, +0x08 _Locimp* _Ptr): default ctor, copy ctor, dtor.
     reg("??0locale@std@@QEAA@XZ", [st](X64CpuState& cpu, E& e) {
         const uint64_t t = e.Arg(0); // read first: InitLocale may run guest code (CallGuest clobbers the argument registers)
         uint64_t g = 0;
         if (!InitLocale(e, *st, true, g)) return false;
         Ret(cpu, t);
-        return e.WriteU64(t, g);
+        return e.WriteU64(t, 0) && e.WriteU64(t + L::kLocalePtrOff, g);
     });
     reg("??0locale@std@@QEAA@AEBV01@@Z", [](X64CpuState& cpu, E& e) {
-        const uint64_t p = U64(e, e.Arg(1));
-        Ret(cpu, e.Arg(0));
-        return e.WriteU64(e.Arg(0), p) && (!p || FacetIncref(e, p));
+        const uint64_t dst = e.Arg(0);
+        const uint64_t p = U64(e, e.Arg(1) + L::kLocalePtrOff);
+        Ret(cpu, dst);
+        return e.WriteU64(dst, 0) && e.WriteU64(dst + L::kLocalePtrOff, p) && (!p || FacetIncref(e, p));
     });
     reg("??1locale@std@@QEAA@XZ", [](X64CpuState&, E& e) {
-        const uint64_t p = U64(e, e.Arg(0));
+        const uint64_t p = U64(e, e.Arg(0) + L::kLocalePtrOff);
         return !p || FacetRelease(e, p);
     });
 

@@ -359,6 +359,25 @@ uint64_t KiDispatcher(X64HybridExecutor& ex, X64ExceptionState& st) {
 
 // Builds the exception frame below ctx.rsp and returns the CPU state that enters KiUserExceptionDispatcher.
 bool BuildDispatchFrame(X64HybridExecutor& ex, X64ExceptionState& st, const Record& rec, const X64CpuState& ctx, X64CpuState& out) {
+    if (st.trace_print && rec.code != 0xC000001Du) {
+        uint8_t cb[64]{};
+        size_t nb = 0;
+        const uint64_t base_va = ctx.rip >= 48 ? ctx.rip - 48 : 0;
+        while (nb < sizeof(cb) && ex.ReadMem(base_va + nb, &cb[nb], 1)) ++nb;
+        char hx[256]{};
+        int hn = 0;
+        for (size_t i = 0; i < nb; ++i) hn += std::snprintf(hx + hn, sizeof(hx) - hn, "%s%02x", i ? " " : "", cb[i]);
+        std::fprintf(stderr,
+            "[x64 fault] code=0x%08x rip=0x%llx (bytes from 0x%llx: [%s]) rw=%llu addr=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx rsp=0x%llx r8=0x%llx r9=0x%llx\n",
+            rec.code, static_cast<unsigned long long>(ctx.rip), static_cast<unsigned long long>(base_va), hx,
+            static_cast<unsigned long long>(rec.nparams > 0 ? rec.info[0] : 0),
+            static_cast<unsigned long long>(rec.nparams > 1 ? rec.info[1] : 0),
+            static_cast<unsigned long long>(ctx.gpr[R::RAX]), static_cast<unsigned long long>(ctx.gpr[R::RCX]),
+            static_cast<unsigned long long>(ctx.gpr[R::RDX]), static_cast<unsigned long long>(ctx.gpr[R::RBX]),
+            static_cast<unsigned long long>(ctx.gpr[R::RSI]), static_cast<unsigned long long>(ctx.gpr[R::RDI]),
+            static_cast<unsigned long long>(ctx.gpr[R::RSP]), static_cast<unsigned long long>(ctx.gpr[R::R8]),
+            static_cast<unsigned long long>(ctx.gpr[R::R9]));
+    }
     const uint64_t ki = KiDispatcher(ex, st);
     if (ki == 0) return false;
     const uint64_t top = ctx.gpr[R::RSP] & ~0xFull;

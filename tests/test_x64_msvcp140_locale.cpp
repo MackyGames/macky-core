@@ -72,9 +72,9 @@ int main() {
     assert(ex.ReadCString(U64(ex, g + L::kLocimpName)) == "C");
     const uint64_t vec = U64(ex, g + L::kLocimpFacetvec), cnt = U64(ex, g + L::kLocimpFacetcount);
     assert(vec != 0 && cnt >= 40);
-    // classic() returns a locale object (a _Locimp*) that is the same Locimp.
+    // classic() returns a 16-byte locale object (+0x00 pad, +0x08 _Locimp* _Ptr) that is the same Locimp.
     const uint64_t classic = call("?classic@locale@std@@SAAEBV12@XZ", {});
-    assert(classic == cell(L::kClassicLocale) && U64(ex, classic) == g);
+    assert(classic == cell(L::kClassicLocale) && U64(ex, classic + L::kLocalePtrOff) == g);
 
     // The facets sit at the ids the game's locale::id objects hold (assigned by _Init in creation order).
     const uint64_t id_ctype = U64(ex, cell(L::kIdCtypeChar)), id_ctypew = U64(ex, cell(L::kIdCtypeWchar));
@@ -190,9 +190,9 @@ int main() {
     const uint64_t loc = kData + 0xB00, loc2 = kData + 0xB10;
     const uint32_t before = U32(ex, g + 8);
     call("??0locale@std@@QEAA@XZ", {loc});
-    assert(U64(ex, loc) == g && U32(ex, g + 8) == before + 1);
+    assert(U64(ex, loc + L::kLocalePtrOff) == g && U32(ex, g + 8) == before + 1);
     call("??0locale@std@@QEAA@AEBV01@@Z", {loc2, loc});
-    assert(U64(ex, loc2) == g && U32(ex, g + 8) == before + 2);
+    assert(U64(ex, loc2 + L::kLocalePtrOff) == g && U32(ex, g + 8) == before + 2);
     call("??1locale@std@@QEAA@XZ", {loc2});
     call("??1locale@std@@QEAA@XZ", {loc});
     assert(U32(ex, g + 8) == before);

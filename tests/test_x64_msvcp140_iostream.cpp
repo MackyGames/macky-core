@@ -116,7 +116,7 @@ struct Rig {
         });
         ex.RegisterImport("__t_imbue", [this](R& cpu, X64HybridExecutor& e) {
             ++imbues;
-            imbued_locale = U64(e, e.Arg(1));
+            imbued_locale = U64(e, e.Arg(1) + L::kLocalePtrOff);
             cpu.gpr[R::RAX] = 0xBAD;
             cpu.gpr[R::RDX] = 0xBAD;
             return true;
@@ -183,12 +183,12 @@ int main() {
     assert(U64(ex, kSb0 + IO::kSbIGcount) == kSb0 + IO::kSbGcount && U64(ex, kSb0 + IO::kSbIPcount) == kSb0 + IO::kSbPcount);
     assert(U64(ex, kSb0 + IO::kSbGnext) == 0 && U32(ex, kSb0 + IO::kSbGcount) == 0 && U32(ex, kSb0 + IO::kSbPcount) == 0);
     const uint64_t sb_loc = U64(ex, kSb0 + IO::kSbPlocale);
-    assert(sb_loc != 0 && U64(ex, sb_loc) == glob); // _Plocale -> a locale holding the global _Locimp
+    assert(sb_loc != 0 && U64(ex, sb_loc + L::kLocalePtrOff) == glob); // _Plocale -> 16-byte locale holding global _Locimp at +0x08
 
     // streambuf::getloc returns a copy (one more reference on the _Locimp).
     const uint32_t refs0 = U32(ex, glob + L::kFacetRefs);
     t.call(Sb(kCt, "getloc", "QEBA?AVlocale@2@XZ"), {kSb0, kRet});
-    assert(U64(ex, kRet) == glob && U32(ex, glob + L::kFacetRefs) == refs0 + 1);
+    assert(U64(ex, kRet + L::kLocalePtrOff) == glob && U32(ex, glob + L::kFacetRefs) == refs0 + 1);
     t.call("??1locale@std@@QEAA@XZ", {kRet});
     assert(U32(ex, glob + L::kFacetRefs) == refs0);
 
@@ -247,7 +247,7 @@ int main() {
     assert(U32(ex, os_ios + IO::kIosState) == 0 && U32(ex, os_ios + IO::kIosFmtfl) == (IO::kSkipws | IO::kDec));
     assert(U64(ex, os_ios + IO::kIosPrec) == 6 && U64(ex, os_ios + IO::kIosWide) == 0 && U8(ex, os_ios + IO::kIosFill) == ' ');
     assert(U64(ex, os_ios + IO::kIosArr) == 0 && U64(ex, os_ios + IO::kIosCalls) == 0 && U64(ex, os_ios + IO::kIosPloc) != 0);
-    assert(U64(ex, U64(ex, os_ios + IO::kIosPloc)) == glob); // _Ploc -> locale holding the global _Locimp
+    assert(U64(ex, U64(ex, os_ios + IO::kIosPloc) + L::kLocalePtrOff) == glob); // _Ploc -> 16-byte locale holding global _Locimp at +0x08
 
     // ios_base accessors (rcx = the ios_base = the basic_ios).
     auto flags = [&](const char* n) { return t.call(std::string("?") + n + "@ios_base@std@@QEBA_NXZ", {os_ios}) & 0xFF; };
@@ -363,14 +363,14 @@ int main() {
     assert(t.call(Ios(kCt, "widen", "QEBADD@Z"), {os_ios, 'k'}) == 'k');
     // getloc coherent with the locale module.
     t.call("?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", {os_ios, kRet});
-    assert(U64(ex, kRet) == glob);
+    assert(U64(ex, kRet + L::kLocalePtrOff) == glob);
     t.call("??1locale@std@@QEAA@XZ", {kRet});
     // basic_ios::imbue: returns the old locale, installs the new one in the stream and the streambuf.
     t.call("??0locale@std@@QEAA@XZ", {kLoc});
-    assert(U64(ex, kLoc) == glob);
+    assert(U64(ex, kLoc + L::kLocalePtrOff) == glob);
     const uint32_t refs1 = U32(ex, glob + L::kFacetRefs);
     t.call(Ios(kCt, "imbue", "QEAA?AVlocale@2@AEBV32@@Z"), {os_ios, kRet, kLoc});
-    assert(U64(ex, kRet) == glob && U64(ex, U64(ex, os_ios + IO::kIosPloc)) == glob);
+    assert(U64(ex, kRet + L::kLocalePtrOff) == glob && U64(ex, U64(ex, os_ios + IO::kIosPloc) + L::kLocalePtrOff) == glob);
     assert(U32(ex, glob + L::kFacetRefs) == refs1 + 1); // only the returned old-locale copy is new: stream and streambuf swap one reference for another
     t.call("??1locale@std@@QEAA@XZ", {kRet});
     t.call("??1locale@std@@QEAA@XZ", {kLoc});
@@ -456,14 +456,14 @@ int main() {
     // imbue the istringstream, destroy the returned old locale and the argument,
     // then prove the streambuf and its virtual-base ios remain usable.
     const uint64_t classic = t.call("?classic@locale@std@@SAAEBV12@XZ", {});
-    assert(classic == L::kDataBase + L::kClassicLocale && U64(ex, classic) == glob);
+    assert(classic == L::kDataBase + L::kClassicLocale && U64(ex, classic + L::kLocalePtrOff) == glob);
     const uint64_t classic_arg = t.call("??0locale@std@@QEAA@AEBV01@@Z", {kLoc, classic});
-    assert(classic_arg == kLoc && U64(ex, kLoc) == glob);
+    assert(classic_arg == kLoc && U64(ex, kLoc + L::kLocalePtrOff) == glob);
     const uint32_t refs_before_imbue = U32(ex, glob + L::kFacetRefs);
     const std::string imbue = Ios(kCt, "imbue", "QEAA?AVlocale@2@AEBV32@@Z");
     assert(t.call(imbue, {istring_ios, kRet, kLoc}) == kRet);
     assert(t.imbues == 1 && t.imbued_locale == glob);
-    assert(U64(ex, kRet) == glob && U64(ex, U64(ex, istring_ios + IO::kIosPloc)) == glob);
+    assert(U64(ex, kRet + L::kLocalePtrOff) == glob && U64(ex, U64(ex, istring_ios + IO::kIosPloc) + L::kLocalePtrOff) == glob);
     assert(U32(ex, glob + L::kFacetRefs) == refs_before_imbue + 1);
     t.call("??1locale@std@@QEAA@XZ", {kRet});
     t.call("??1locale@std@@QEAA@XZ", {kLoc});
@@ -559,7 +559,7 @@ int main() {
     assert((U32(ex, cin_ios + IO::kIosState) & IO::kEofbit) && (U32(ex, cin_ios + IO::kIosState) & IO::kFailbit));
     // cout is usable lazily: getloc builds its locale on demand and agrees with the global one.
     t.call("?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", {cout_ios, kRet});
-    assert(U64(ex, kRet) == glob);
+    assert(U64(ex, kRet + L::kLocalePtrOff) == glob);
     t.call("??1locale@std@@QEAA@XZ", {kRet});
     // Writing to the real stdout buffer goes through the host: an empty write and a flush must not disturb the state.
     assert(t.call(Os(kCt, "flush", "QEAAAEAV12@XZ"), {Cell(IO::kCout)}) == Cell(IO::kCout) && U32(ex, cout_ios + IO::kIosState) == 0);

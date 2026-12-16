@@ -1,6 +1,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
 
 #include "macky/x64_recomp/x64_hybrid.hpp"
+#include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -21,6 +22,7 @@ namespace {
 using E = X64HybridExecutor;
 using R = X64CpuState;
 namespace IO = msvcp140_iostream;
+namespace L = msvcp140_locale;
 
 constexpr int64_t kStreamoffNone = -1;
 
@@ -71,25 +73,25 @@ constexpr const char* kLocDtor = "??1locale@std@@QEAA@XZ";
 bool LocEnsure(E& e, uint64_t slot, uint64_t& cell) {
     cell = U64(e, slot);
     if (!cell) {
-        cell = e.HeapAlloc(8, true);
+        cell = e.HeapAlloc(L::kLocaleSize, true);
         if (!cell || !e.WriteU64(slot, cell)) return false;
     }
-    if (U64(e, cell) == 0) return CallImport(e, kLocCtor, {cell});
+    if (U64(e, cell + L::kLocalePtrOff) == 0) return CallImport(e, kLocCtor, {cell});
     return true;
 }
 bool LocFree(E& e, uint64_t slot) {
     const uint64_t cell = U64(e, slot);
     if (!cell) return true;
-    if (U64(e, cell) != 0 && !CallImport(e, kLocDtor, {cell})) return false;
+    if (U64(e, cell + L::kLocalePtrOff) != 0 && !CallImport(e, kLocDtor, {cell})) return false;
     if (!InRegion(cell)) e.HeapFree(cell);
     return e.WriteU64(slot, 0);
 }
 // dst_cell = copy of the locale at src_cell (dst_cell holds a live locale).
 bool LocAssign(E& e, uint64_t dst_cell, uint64_t src_cell) {
-    // A locale's value is its _Locimp pointer. Equal values are already
+    // A locale's value is its _Locimp pointer at +0x08. Equal values are already
     // assigned; teardown first is unsafe when source and destination alias.
-    if (U64(e, dst_cell) == U64(e, src_cell)) return true;
-    if (U64(e, dst_cell) != 0 && !CallImport(e, kLocDtor, {dst_cell})) return false;
+    if (U64(e, dst_cell + L::kLocalePtrOff) == U64(e, src_cell + L::kLocalePtrOff)) return true;
+    if (U64(e, dst_cell + L::kLocalePtrOff) != 0 && !CallImport(e, kLocDtor, {dst_cell})) return false;
     return CallImport(e, kLocCopy, {dst_cell, src_cell});
 }
 
@@ -301,8 +303,9 @@ struct Impl {
             {Cell(IO::kWcin), Cell(IO::kWStdbufIn), 2, true, 0x201, wcout_}};
         for (const S& s : streams) {
             SbRaw(e, s.sb, vt_std[s.w]);
-            const uint64_t ploc_cell = s.obj + 0x70; // an 8-byte locale cell inside the 0x80 slot (0 = global, created on use)
+            const uint64_t ploc_cell = s.obj + 0x70; // a 16-byte locale cell inside the 0x80 slot (0 = global, created on use)
             e.WriteU64(ploc_cell, 0);
+            e.WriteU64(ploc_cell + L::kLocalePtrOff, 0);
             if (s.in) {
                 e.WriteU64(s.obj, Cell(IO::kVbtIstream));
                 e.WriteU64(s.obj + IO::kIstreamChcount, 0);
