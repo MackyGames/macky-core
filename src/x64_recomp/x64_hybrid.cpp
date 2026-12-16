@@ -1834,8 +1834,8 @@ void X64HybridExecutor::Interp::TwoByte() {
                 break;
             }
             Unsupported();
-        case 0x31: { // RDTSC: derived from the step count, deterministic
-            uint64_t t = ex_.StepsExecuted() * 3;
+        case 0x31: { // RDTSC: 3.0 GHz invariant TSC locked 1:1 to VirtualNow() (no QPC/TSC drift across waits)
+            uint64_t t = ex_.VirtualNow() * 3000 + (ex_.StepsExecuted() % 100) * 30;
             cpu_.gpr[R::RAX] = t & 0xFFFFFFFFull;
             cpu_.gpr[R::RDX] = t >> 32;
             break;

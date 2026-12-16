@@ -5052,15 +5052,19 @@ void TestAomRetoldPrologue() {
     // Diagnostics: MACKY_X64_AOM_D3D12=1 registers the headless DXGI/D3D12 bridge, to look past dxgi.dll!CreateDXGIFactory
     // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.
     std::shared_ptr<macky::X64D3d12Bridge> d3d12_bridge;
-    if (std::getenv("MACKY_X64_AOM_D3D12")) d3d12_bridge = macky::RegisterX64D3d12Bridge(ex);
-    // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
-    ex.RegisterImport("GetSystemTimeAsFileTime", [](X64CpuState&, X64HybridExecutor& e) {
-        return e.WriteU64(e.Arg(0), 0x01DB4A2B3C4D5E6Full);
-    });
-    ex.RegisterImport("QueryPerformanceCounter", [](X64CpuState& cpu, X64HybridExecutor& e) {
-        cpu.gpr[X64CpuState::RAX] = 1;
-        return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
-    });
+    if (std::getenv("MACKY_X64_AOM_D3D12")) {
+        d3d12_bridge = macky::RegisterX64D3d12Bridge(ex);
+    } else {
+        // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
+        // Never override under MACKY_X64_AOM_D3D12=1: freezing QPC/FileTime while NtQPC/KUSER advance trips anti-tamper TMC.
+        ex.RegisterImport("GetSystemTimeAsFileTime", [](X64CpuState&, X64HybridExecutor& e) {
+            return e.WriteU64(e.Arg(0), 0x01DB4A2B3C4D5E6Full);
+        });
+        ex.RegisterImport("QueryPerformanceCounter", [](X64CpuState& cpu, X64HybridExecutor& e) {
+            cpu.gpr[X64CpuState::RAX] = 1;
+            return e.WriteU64(e.Arg(0), 0x000000123456789Aull);
+        });
+    }
 
     std::printf("[x64_hybrid]   static TLS block 0x%llx, %zu TLS callbacks\n",
                 static_cast<unsigned long long>(ex.TlsBlock()), ex.TlsCallbacks().size());
