@@ -7,6 +7,7 @@
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
 #include "macky/x64_recomp/x64_shims_threadpool.hpp"
+#include "macky/x64_recomp/x64_shims_win32_ops.hpp"
 #include "macky/x64_recomp/x64_shims_win32_sysmisc.hpp"
 #include "macky/x64_recomp/x64_shims_vcruntime_rtti.hpp"
 #include "macky/x64_recomp/x64_shims_monitor_handle.hpp"
@@ -6245,10 +6246,14 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             offset = (static_cast<uint64_t>(hi) << 32) | lo;
         }
         if (len != 0 && !e.Memory().IsMapped(buf, 1)) { SetLastError(e, 998); Ret(cpu, 0); return true; }
+        // A regular file or device is read at the handle's position with pread (a shared fd never disturbs other
+        // readers). A pipe (CreatePipe) has no position: read() takes what the pipe holds, or blocks until data or EOF.
+        const bool seekable = ::lseek(o->file->fd, 0, SEEK_CUR) != static_cast<off_t>(-1);
         std::vector<uint8_t> data(len);
         uint64_t done = 0;
         while (done < len) {
-            const ssize_t n = ::pread(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done));
+            const ssize_t n = seekable ? ::pread(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done))
+                                       : ::read(o->file->fd, data.data() + done, len - done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             done += static_cast<uint64_t>(n);
@@ -6686,10 +6691,14 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
         std::vector<uint8_t> data(len);
         if (len != 0 && !e.ReadMem(buf, data.data(), len)) return fail_with(cpu, e, 998);
         if (at_end) { struct stat sb {}; ::fstat(o->file->fd, &sb); offset = static_cast<uint64_t>(sb.st_size); }
+        // Same as ReadFile: a pipe has no position, write() sends the bytes straight to the other end.
+        const bool seekable = ::lseek(o->file->fd, 0, SEEK_CUR) != static_cast<off_t>(-1);
         uint64_t done = 0;
         while (done < len) {
-            const ssize_t n = ::pwrite(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done));
+            const ssize_t n = seekable ? ::pwrite(o->file->fd, data.data() + done, len - done, static_cast<off_t>(offset + done))
+                                       : ::write(o->file->fd, data.data() + done, len - done);
             if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EPIPE) return fail_with(cpu, e, 109); // ERROR_BROKEN_PIPE (the read end was closed)
             if (n <= 0) return fail_with(cpu, e, errno == ENOSPC ? 112u : 5u); // ERROR_DISK_FULL / ERROR_ACCESS_DENIED
             done += static_cast<uint64_t>(n);
         }
@@ -7149,6 +7158,40 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
             return it != st->handles.end() && it->second->kind == State::KObject::Process;
         };
         RegisterX64Win32SysMiscShims(ex, std::move(so));
+    }
+    {   // CreatePipe, job objects, toolhelp32 module snapshots, GetOverlappedResult, CancelIo[Ex], CancelSynchronousIo,
+        // GetExitCodeProcess, DebugBreak: x64_shims_win32_ops.cpp. CreatePipe ends are File handles of this table, so
+        // ReadFile / WriteFile (non-seekable path) and CloseHandle act on them; jobs and snapshots are inert objects.
+        X64Win32OpsOptions oo;
+        oo.module_path = st->cfg.module_path;
+        oo.trace = st->cfg.trace_files;
+        oo.register_fd = [st](int fd, bool readable, bool writable, const std::string& name) -> uint64_t {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::File;
+            o->file = std::make_shared<State::HostFile>();
+            o->file->fd = fd;
+            o->file_access = (readable ? kFileReadData : 0u) | (writable ? 0x2u : 0u); // FILE_READ_DATA / FILE_WRITE_DATA
+            o->host_writable = writable;
+            o->file_synchronous = true;
+            o->name = name;
+            o->file_info.status = GuestFileLookup::Found;
+            o->file_info.host = name;
+            o->file_info.dos = name;
+            return st->NewHandle(o);
+        };
+        oo.register_object = [st](const std::string& name) -> uint64_t {
+            auto o = std::make_shared<State::KObject>();
+            o->kind = State::KObject::Event; // inert kernel object: only CloseHandle / handle queries act on it
+            o->name = name;
+            return st->NewHandle(o);
+        };
+        oo.is_live_handle = [st](uint64_t h) { return st->handles.count(h) != 0; };
+        oo.is_current_process = [st](uint64_t h) {
+            if (h == kCurrentProcessPseudo) return true;
+            auto it = st->handles.find(h);
+            return it != st->handles.end() && it->second->kind == State::KObject::Process;
+        };
+        RegisterX64Win32OpsShims(ex, std::move(oo));
     }
     RegisterX64WinmmShims(ex);             // winmm: timeBeginPeriod / timeEndPeriod / timeGetTime / timeGetDevCaps
     RegisterX64Oleaut32Shims(ex);          // oleaut32: BSTR (Sys*String*) and VARIANT (Init / Clear / Copy / ChangeType), by name and ordinal

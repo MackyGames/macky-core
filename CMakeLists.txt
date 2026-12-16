@@ -142,6 +142,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_shims_crypt32.cpp
     src/x64_recomp/x64_shims_winhttp.cpp
     src/x64_recomp/x64_shims_wininet.cpp
+    src/x64_recomp/x64_shims_win32_ops.cpp
     src/x64_recomp/x64_shims_locale.cpp
     src/x64_recomp/x64_shims_crt_fs.cpp
     src/x64_recomp/x64_shims_crt_env.cpp
@@ -1026,6 +1027,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_wininet PRIVATE macky_core)
     target_compile_options(test_x64_wininet PRIVATE -UNDEBUG)
     add_test(NAME x64_wininet COMMAND test_x64_wininet)
+
+    add_executable(test_x64_win32_ops tests/test_x64_win32_ops.cpp)
+    target_link_libraries(test_x64_win32_ops PRIVATE macky_core)
+    target_compile_options(test_x64_win32_ops PRIVATE -UNDEBUG)
+    add_test(NAME x64_win32_ops COMMAND test_x64_win32_ops)
 
     add_executable(test_x64_msxml_sax tests/test_x64_msxml_sax.cpp)
     target_link_libraries(test_x64_msxml_sax PRIVATE macky_core)
