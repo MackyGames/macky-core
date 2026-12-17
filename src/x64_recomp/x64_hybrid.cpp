@@ -1986,6 +1986,7 @@ void X64HybridExecutor::Interp::TwoByte() {
             switch (reg_ & 7) {
                 case 2: cpu_.mxcsr = static_cast<uint32_t>(Load(Ea(), 4)); break;
                 case 3: Store(Ea(), cpu_.mxcsr, 4); break;
+                case 6: case 7: (void)Ea(); break; // CLWB / CLFLUSH / CLFLUSHOPT (no-op on coherent UMA)
                 default: Unsupported();
             }
             break;
@@ -2021,6 +2022,14 @@ void X64HybridExecutor::Interp::Vex(uint8_t first) {
     const bool l256 = (last & 4) != 0;
     const uint8_t op = F8();
     if (map < 1 || map > 3) Unsupported();
+    if (map == 1 && op == 0xAE && !l256 && vex_pp_ == 0 && vvvv == 0) {
+        DecodeModRM();
+        if (!RmIsReg()) {
+            if ((reg_ & 7) == 2) { cpu_.mxcsr = static_cast<uint32_t>(Load(Ea(), 4)); return; } // VLDMXCSR
+            if ((reg_ & 7) == 3) { Store(Ea(), cpu_.mxcsr, 4); return; }                       // VSTMXCSR
+        }
+        Unsupported();
+    }
     Simd(map, op, true, vvvv, l256);
 }
 
