@@ -1066,6 +1066,24 @@ void X64HybridExecutor::Interp::Simd(int map, uint8_t op, bool vex, int vvvv, bo
                 }
                 return;
             }
+            case 0x52: case 0x53: { // RSQRTPS / VRSQRTPS / RSQRTSS / VRSQRTSS (0x52), RCPPS / VRCPPS / RCPSS / VRCPSS (0x53)
+                if (pp != 0 && pp != 2) Unsupported();
+                auto eval = [op](float y) -> float {
+                    const float res = op == 0x52 ? (1.0f / FpSqrt(y)) : (1.0f / y);
+                    return std::isnan(res) ? std::numeric_limits<float>::quiet_NaN() : res;
+                };
+                if (pp == 0) {
+                    load2(w);
+                    for (int i = 0; i < w / 4; ++i) LaneSet<float>(r, i, eval(LaneGet<float>(b, i)));
+                    commit(r, w);
+                } else {
+                    load2(4);
+                    std::memcpy(r, a, 16);
+                    LaneSet<float>(r, 0, eval(LaneGet<float>(b, 0)));
+                    commit(r, 16);
+                }
+                return;
+            }
             case 0x54: case 0x55: case 0x56: case 0x57: // ANDPS ANDNPS ORPS XORPS (+PD)
                 if (pp > 1) Unsupported();
                 load2(w);
