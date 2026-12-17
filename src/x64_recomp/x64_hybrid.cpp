@@ -1835,7 +1835,8 @@ void X64HybridExecutor::Interp::TwoByte() {
             }
             Unsupported();
         case 0x31: { // RDTSC: 3.0 GHz invariant TSC locked 1:1 to VirtualNow() (no QPC/TSC drift across waits)
-            uint64_t t = ex_.VirtualNow() * 3000 + (ex_.StepsExecuted() % 100) * 30;
+            const uint64_t spu = ex_.StepsPerMicrosecond();
+            uint64_t t = ex_.VirtualNow() * 3000 + (ex_.StepsExecuted() % spu) * 3000 / spu;
             cpu_.gpr[R::RAX] = t & 0xFFFFFFFFull;
             cpu_.gpr[R::RDX] = t >> 32;
             break;
@@ -2449,7 +2450,7 @@ void X64HybridExecutor::SetClockPolicy(ClockPolicy policy) {
 uint64_t X64HybridExecutor::VirtualMicros() {
     if (!WallSync()) {
         // Deterministic: +1 us per read (strictly increasing; a loop polling the clock moves it).
-        const uint64_t us = StepsExecuted() / 100 + (++clock_bump_);
+        const uint64_t us = StepsExecuted() / steps_per_us_ + (++clock_bump_);
         last_clock_us_ = std::max(last_clock_us_, us);
         return us;
     }

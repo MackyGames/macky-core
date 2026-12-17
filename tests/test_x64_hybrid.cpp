@@ -5053,6 +5053,15 @@ void TestAomRetoldPrologue() {
     // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.
     std::shared_ptr<macky::X64D3d12Bridge> d3d12_bridge;
     if (std::getenv("MACKY_X64_AOM_D3D12")) {
+        // Model a realistic 3.0 GHz CPU (3000 steps/us, matching RDTSC) instead of the 100 MHz test default,
+        // so AoM's anti-tamper periodic watchdogs (ACR:4, TMC:10001) don't time out during multi-billion-step
+        // .bar archive indexing across 38 guest threads.
+        uint64_t spu = 3000;
+        if (const char* s = std::getenv("MACKY_X64_STEPS_PER_US"); s && *s) {
+            uint64_t parsed = std::strtoull(s, nullptr, 10);
+            if (parsed > 0) spu = parsed;
+        }
+        ex.SetStepsPerMicrosecond(spu);
         d3d12_bridge = macky::RegisterX64D3d12Bridge(ex);
     } else {
         // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).

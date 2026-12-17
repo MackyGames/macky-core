@@ -449,6 +449,19 @@ public:
     using ClockSyncStats = ::macky::ClockSyncStats;
     void SetClockPolicy(ClockPolicy policy);
     ClockPolicy GetClockPolicy() const { return clock_policy_; }
+    // Virtual CPU speed in guest steps per microsecond (default 100 = 100 MHz for deterministic tests;
+    // set to e.g. 3000 = 3.0 GHz for modern multi-threaded x64 games so real-time watchdogs don't expire
+    // while heavy startup work burns billions of instructions). Preserved across Reset().
+    void SetStepsPerMicrosecond(uint64_t steps_per_us) {
+        const uint64_t next = steps_per_us == 0 ? 1 : steps_per_us;
+        if (next == steps_per_us_) return;
+        const uint64_t now = VirtualNow();
+        steps_per_us_ = next;
+        const uint64_t base = StepsExecuted() / steps_per_us_;
+        clock_bump_ = now >= base ? (now - base) : 0;
+        last_clock_us_ = std::max(last_clock_us_, now);
+    }
+    uint64_t StepsPerMicrosecond() const { return steps_per_us_; }
     const ClockSyncStats& GetClockSyncStats() const { return clock_sync_stats_; }
     // Adds `micros` to the clock offset at once (the x86 AdvanceVirtualClock: work the host ran in no
     // time). Under kWallSync a lead past the wall is held back right away (rule 3), so a guest that
@@ -464,7 +477,7 @@ public:
     // re-checks its wake condition (input may arrive meanwhile). Returns VirtualNow().
     uint64_t IdleUntil(uint64_t deadline_us);
     // The virtual clock without advancing it (what wait deadlines are measured against).
-    uint64_t VirtualNow() const { return std::max(StepsExecuted() / 100 + clock_bump_, last_clock_us_); }
+    uint64_t VirtualNow() const { return std::max(StepsExecuted() / steps_per_us_ + clock_bump_, last_clock_us_); }
     // Wall clock of the guest: FILETIME (UTC) = FileTimeOrigin() + VirtualMicros() * 10. The origin
     // is the host's wall clock when the executor was constructed (a plausible present, so file
     // times on disk are in the guest's past, as on a real machine) and survives Reset(); the clock
@@ -751,8 +764,9 @@ private:
     int64_t wall_anchor_us_ = clock_sync::HostMicros(); // host us at virtual time 0 (moves when a cap forgives)
     int64_t last_query_host_us_ = 0;          // host us of the last VirtualMicros() under kWallSync
     ClockSyncStats clock_sync_stats_;
+    uint64_t steps_per_us_ = 100;             // guest steps per virtual microsecond (100 = 100 MHz default)
     bool WallSync() const { return clock_policy_ == ClockPolicy::kWallSync; }
-    uint64_t RawMicros() const { return StepsExecuted() / 100 + clock_bump_; }
+    uint64_t RawMicros() const { return StepsExecuted() / steps_per_us_ + clock_bump_; }
     int64_t WallVirtualMicros() const { return clock_sync::HostMicros() - wall_anchor_us_; }
     void SyncToWall();                                                        // kWallSync rules (1) and (3)
     void HoldLeadToWall(int64_t wall);                                        // kWallSync rule (3)
