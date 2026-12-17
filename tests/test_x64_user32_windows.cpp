@@ -996,7 +996,20 @@ void TestGdiBitmapsAndDcs() {
     assert(G("GetTextExtentPointW", {memdc4, g.W(u"Hello"), 0, sz}) == 1 && g.I32(sz) == 0);
     assert(G("GetGlyphOutlineW", {memdc4, 'A', 0, 0, 0, 0, 0}) == 0xFFFFFFFFu);
     const uint64_t nfonts = g.Alloc(4), fontblob = g.Alloc(16);
-    assert(G("AddFontMemResourceEx", {fontblob, 16, 0, nfonts}) != 0 && g.R32(nfonts) == 1 && G("AddFontMemResourceEx", {0, 16, 0, nfonts}) == 0);
+    const uint64_t fh = G("AddFontMemResourceEx", {fontblob, 16, 0, nfonts});
+    assert(fh != 0 && g.R32(nfonts) == 1 && G("AddFontMemResourceEx", {0, 16, 0, nfonts}) == 0);
+    assert(G("RemoveFontMemResourceEx", {fh}) == 1 && G("RemoveFontMemResourceEx", {0}) == 0);
+    const uint64_t gs_sz = G("GetFontUnicodeRanges", {memdc4, 0});
+    assert(gs_sz == 24);
+    const uint64_t gs_buf = g.Alloc(gs_sz);
+    assert(G("GetFontUnicodeRanges", {memdc4, gs_buf}) == 24 && g.R32(gs_buf) == 24 && g.R32(gs_buf + 8) == 191 && g.R32(gs_buf + 12) == 2);
+    const uint64_t gi = g.Alloc(10);
+    assert(G("GetGlyphIndicesW", {memdc4, g.W(u"Hi"), 2, gi, 0}) == 2);
+    const uint64_t abc = g.Alloc(36);
+    assert(G("GetCharABCWidthsW", {memdc4, 'A', 'C', abc}) == 1 && g.I32(abc + 4) > 0);
+    assert(G("GetKerningPairsW", {memdc4, 0, 0}) == 0);
+    const uint64_t facebuf = g.Alloc(64);
+    assert(G("GetTextFaceW", {memdc4, 32, facebuf}) == 6 && g.RW(facebuf) == face);
     // ExtTextOutW with ETO_OPAQUE fills the rectangle with the background colour.
     const int32_t rc[4] = {0, 0, 2, 1};
     const uint64_t rcp = g.Alloc(16);

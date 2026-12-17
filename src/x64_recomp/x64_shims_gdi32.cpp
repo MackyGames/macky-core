@@ -1400,6 +1400,193 @@ void RegisterX64Gdi32Shims(X64HybridExecutor& ex) {
     };
     reg("GetGlyphOutlineW", glyph_outline);
     reg("GetGlyphOutlineA", glyph_outline);
+
+    // DWORD GetFontUnicodeRanges(hdc, LPGLYPHSET): Basic Latin (0x20..0x7E) + Latin-1 Supplement (0xA0..0xFF).
+    reg("GetFontUnicodeRanges", [](Ctx& c) {
+        if (!c.g.FindDc(c.a[0])) { Fail(c, kErrorInvalidHandle, 0); return; }
+        struct GlyphSet2 {
+            uint32_t cbThis;
+            uint32_t flAccel;
+            uint32_t cGlyphsSupported;
+            uint32_t cRanges;
+            uint16_t lo0, cnt0;
+            uint16_t lo1, cnt1;
+        };
+        const GlyphSet2 gs{sizeof(GlyphSet2), 0, 95 + 96, 2, 0x0020, 95, 0x00A0, 96};
+        if (!c.a[1]) { Ret32(c, sizeof(GlyphSet2)); return; }
+        uint32_t cap = 0;
+        c.e.ReadU32(c.a[1], cap);
+        const size_t n = (cap == 0 || cap >= sizeof(GlyphSet2)) ? sizeof(GlyphSet2) : std::min<size_t>(cap, sizeof(GlyphSet2));
+        if (!c.e.WriteMem(c.a[1], &gs, n)) { Fail(c, kErrorInvalidParameter, 0); return; }
+        Ret32(c, static_cast<uint32_t>(n));
+    });
+
+    // DWORD GetFontData(hdc, dwTable, dwOffset, pvBuffer, cjBuffer): GDI_ERROR (no raw TTF table store).
+    reg("GetFontData", [](Ctx& c) {
+        if (!c.g.FindDc(c.a[0])) { Fail(c, kErrorInvalidHandle, kGdiError); return; }
+        Ret32(c, kGdiError);
+    });
+
+    // DWORD GetGlyphIndicesW / A(hdc, lpstr, c, pgi, fl): identity mapping for BMP printable chars.
+    reg("GetGlyphIndicesW", [](Ctx& c) {
+        if (!c.g.FindDc(c.a[0])) { Fail(c, kErrorInvalidHandle, kGdiError); return; }
+        const int32_t n = c.I(2);
+        if (n < 0 || (n > 0 && (!c.a[1] || !c.a[3]))) { Fail(c, kErrorInvalidParameter, kGdiError); return; }
+        const std::u16string s = ReadW(c.e, c.a[1], static_cast<size_t>(n));
+        std::vector<uint16_t> out(static_cast<size_t>(n), 0);
+        for (size_t i = 0; i < out.size() && i < s.size(); ++i) {
+            out[i] = s[i] >= 0x20 ? static_cast<uint16_t>(s[i]) : static_cast<uint16_t>(0);
+        }
+        if (n > 0 && !c.e.WriteMem(c.a[3], out.data(), out.size() * 2)) { Fail(c, kErrorInvalidParameter, kGdiError); return; }
+        Ret32(c, static_cast<uint32_t>(n));
+    });
+    reg("GetGlyphIndicesA", [](Ctx& c) {
+        if (!c.g.FindDc(c.a[0])) { Fail(c, kErrorInvalidHandle, kGdiError); return; }
+        const int32_t n = c.I(2);
+        if (n < 0 || (n > 0 && (!c.a[1] || !c.a[3]))) { Fail(c, kErrorInvalidParameter, kGdiError); return; }
+        std::vector<uint8_t> raw(static_cast<size_t>(n), 0);
+        if (n > 0 && !c.e.ReadMem(c.a[1], raw.data(), raw.size())) { Fail(c, kErrorInvalidParameter, kGdiError); return; }
+        std::vector<uint16_t> out(static_cast<size_t>(n), 0);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = raw[i] >= 0x20 ? static_cast<uint16_t>(raw[i]) : static_cast<uint16_t>(0);
+        if (n > 0 && !c.e.WriteMem(c.a[3], out.data(), out.size() * 2)) { Fail(c, kErrorInvalidParameter, kGdiError); return; }
+        Ret32(c, static_cast<uint32_t>(n));
+    });
+
+    // BOOL GetTextMetricsA(hdc, TEXTMETRICA*): 56 bytes.
+    reg("GetTextMetricsA", [font_of](Ctx& c) {
+        const Dc* dc = c.g.FindDc(c.a[0]);
+        if (!dc || !c.a[1]) { Fail(c, dc ? kErrorInvalidParameter : kErrorInvalidHandle); return; }
+        const std::vector<uint8_t> lf = font_of(c, *dc);
+        const FontMetrics m = MetricsOf(lf);
+        uint8_t tm[56] = {};
+        const int32_t l[11] = {m.height, m.ascent, m.descent, m.internal, 0, m.avg, m.max, m.weight, 0, 96, 96};
+        std::memcpy(tm, l, 44);
+        tm[44] = 0x20; tm[45] = 0xFF; tm[46] = 0x1F; tm[47] = 0x20;
+        tm[48] = lf[20]; tm[49] = lf[21]; tm[50] = lf[22];
+        tm[51] = static_cast<uint8_t>(0x06 | (m.lf_width ? 0 : 1));
+        tm[52] = lf[23];
+        if (!c.e.WriteMem(c.a[1], tm, sizeof(tm))) { Fail(c, kErrorInvalidParameter); return; }
+        Ret(c, 1);
+    });
+
+    // UINT GetOutlineTextMetricsW / A(hdc, cbData, LPOUTLINETEXTMETRICW/A): 232 / 224 bytes on x64.
+    const auto outline_tm = [font_of](bool wide) {
+        return [font_of, wide](Ctx& c) {
+            const Dc* dc = c.g.FindDc(c.a[0]);
+            if (!dc) { Fail(c, kErrorInvalidHandle, 0); return; }
+            const uint32_t total = wide ? 232u : 224u;
+            if (!c.a[2] || c.U(1) == 0) { Ret32(c, total); return; }
+            const std::vector<uint8_t> lf = font_of(c, *dc);
+            const FontMetrics m = MetricsOf(lf);
+            std::vector<uint8_t> buf(total, 0);
+            std::memcpy(buf.data(), &total, 4);
+            const int32_t l[11] = {m.height, m.ascent, m.descent, m.internal, 0, m.avg, m.max, m.weight, 0, 96, 96};
+            std::memcpy(buf.data() + 4, l, 44);
+            const uint32_t em = 2048;
+            const size_t em_off = wide ? 92 : 88;
+            std::memcpy(buf.data() + em_off, &em, 4);
+            const size_t n = std::min<size_t>(c.U(1), total);
+            if (!c.e.WriteMem(c.a[2], buf.data(), n)) { Fail(c, kErrorInvalidParameter, 0); return; }
+            Ret32(c, static_cast<uint32_t>(n));
+        };
+    };
+    reg("GetOutlineTextMetricsW", outline_tm(true));
+    reg("GetOutlineTextMetricsA", outline_tm(false));
+
+    // BOOL GetCharABCWidthsW / A / FloatW / GetCharWidth32W / A
+    const auto char_abc = [font_of](bool flt) {
+        return [font_of, flt](Ctx& c) {
+            const Dc* dc = c.g.FindDc(c.a[0]);
+            if (!dc) { Fail(c, kErrorInvalidHandle); return; }
+            const uint32_t first = c.U(1), last = c.U(2);
+            if (last < first || !c.a[3]) { Fail(c, kErrorInvalidParameter); return; }
+            const FontMetrics m = MetricsOf(font_of(c, *dc));
+            const uint32_t count = last - first + 1;
+            if (flt) {
+                std::vector<float> out(static_cast<size_t>(count) * 3, 0.0f);
+                for (uint32_t i = 0; i < count; ++i) out[i * 3 + 1] = static_cast<float>(Advance(m, static_cast<char16_t>(first + i)));
+                if (!c.e.WriteMem(c.a[3], out.data(), out.size() * 4)) { Fail(c, kErrorInvalidParameter); return; }
+            } else {
+                std::vector<int32_t> out(static_cast<size_t>(count) * 3, 0);
+                for (uint32_t i = 0; i < count; ++i) out[i * 3 + 1] = Advance(m, static_cast<char16_t>(first + i));
+                if (!c.e.WriteMem(c.a[3], out.data(), out.size() * 4)) { Fail(c, kErrorInvalidParameter); return; }
+            }
+            Ret(c, 1);
+        };
+    };
+    reg("GetCharABCWidthsW", char_abc(false));
+    reg("GetCharABCWidthsA", char_abc(false));
+    reg("GetCharABCWidthsFloatW", char_abc(true));
+    reg("GetCharABCWidthsFloatA", char_abc(true));
+    const auto char_w32 = [font_of](Ctx& c) {
+        const Dc* dc = c.g.FindDc(c.a[0]);
+        if (!dc) { Fail(c, kErrorInvalidHandle); return; }
+        const uint32_t first = c.U(1), last = c.U(2);
+        if (last < first || !c.a[3]) { Fail(c, kErrorInvalidParameter); return; }
+        const FontMetrics m = MetricsOf(font_of(c, *dc));
+        const uint32_t count = last - first + 1;
+        std::vector<int32_t> out(count, 0);
+        for (uint32_t i = 0; i < count; ++i) out[i] = Advance(m, static_cast<char16_t>(first + i));
+        if (!c.e.WriteMem(c.a[3], out.data(), out.size() * 4)) { Fail(c, kErrorInvalidParameter); return; }
+        Ret(c, 1);
+    };
+    reg("GetCharWidth32W", char_w32);
+    reg("GetCharWidth32A", char_w32);
+
+    // DWORD GetKerningPairsW / A(hdc, nPairs, lpkrnpair): 0 kerning pairs.
+    const auto kern = [](Ctx& c) {
+        if (!c.g.FindDc(c.a[0])) { Fail(c, kErrorInvalidHandle, 0); return; }
+        Ret32(c, 0);
+    };
+    reg("GetKerningPairsW", kern);
+    reg("GetKerningPairsA", kern);
+
+    // int GetTextFaceW / A(hdc, c, lpName)
+    reg("GetTextFaceW", [font_of](Ctx& c) {
+        const Dc* dc = c.g.FindDc(c.a[0]);
+        if (!dc) { Fail(c, kErrorInvalidHandle, 0); return; }
+        const std::vector<uint8_t> lf = font_of(c, *dc);
+        std::u16string face;
+        for (size_t off = 28; off + 2 <= lf.size(); off += 2) {
+            uint16_t ch = 0;
+            std::memcpy(&ch, lf.data() + off, 2);
+            if (!ch) break;
+            face.push_back(static_cast<char16_t>(ch));
+        }
+        if (face.empty()) face = u"System";
+        const int32_t needed = static_cast<int32_t>(face.size()) + 1;
+        if (!c.a[2] || c.I(1) <= 0) { Ret32(c, static_cast<uint32_t>(needed)); return; }
+        const int32_t n = std::min(c.I(1), needed);
+        std::vector<uint16_t> out(static_cast<size_t>(n), 0);
+        for (int32_t i = 0; i < n - 1; ++i) out[i] = static_cast<uint16_t>(face[i]);
+        c.e.WriteMem(c.a[2], out.data(), out.size() * 2);
+        Ret32(c, static_cast<uint32_t>(n));
+    });
+    reg("GetTextFaceA", [font_of](Ctx& c) {
+        const Dc* dc = c.g.FindDc(c.a[0]);
+        if (!dc) { Fail(c, kErrorInvalidHandle, 0); return; }
+        const std::vector<uint8_t> lf = font_of(c, *dc);
+        std::string face;
+        for (size_t off = 28; off + 2 <= lf.size(); off += 2) {
+            uint16_t ch = 0;
+            std::memcpy(&ch, lf.data() + off, 2);
+            if (!ch) break;
+            face.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        }
+        if (face.empty()) face = "System";
+        const int32_t needed = static_cast<int32_t>(face.size()) + 1;
+        if (!c.a[2] || c.I(1) <= 0) { Ret32(c, static_cast<uint32_t>(needed)); return; }
+        const int32_t n = std::min(c.I(1), needed);
+        std::string out = face.substr(0, static_cast<size_t>(n - 1));
+        out.push_back('\0');
+        c.e.WriteMem(c.a[2], out.data(), out.size());
+        Ret32(c, static_cast<uint32_t>(n));
+    });
+
+    // BOOL RemoveFontMemResourceEx(HANDLE fh)
+    reg("RemoveFontMemResourceEx", [](Ctx& c) {
+        Ret(c, c.a[0] ? 1 : 0);
+    });
 }
 
 } // namespace macky
