@@ -239,7 +239,15 @@ void RegisterX64ComShimsImpl(X64HybridExecutor& ex, const std::shared_ptr<Regist
         bool fresh = false;
         {
             std::lock_guard<std::mutex> lk(rg->mu_);
-            if (rg->threads_.find(e.CurrentThreadId()) == rg->threads_.end()) { Hr(cpu, kCoENotInitialized); return true; }
+            bool has_apt = rg->threads_.find(e.CurrentThreadId()) != rg->threads_.end();
+            if (!has_apt) {
+                // Windows COM implicit MTA: while any thread in the process holds an MTA init
+                // (COINIT_MULTITHREADED), uninitialized threads implicitly join the MTA.
+                for (const auto& kv : rg->threads_) {
+                    if (kv.second.apt == Apartment::Mta && kv.second.count > 0) { has_apt = true; break; }
+                }
+            }
+            if (!has_apt) { Hr(cpu, kCoENotInitialized); return true; }
             auto it = rg->factories_.find(rq.clsid);
             if (it != rg->factories_.end()) f = it->second;
             else if (rg->unserved_.size() < Registry::kMaxRequests &&
