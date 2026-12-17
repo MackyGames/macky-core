@@ -1249,7 +1249,7 @@ void TestNtFileIo() {
             {"\\??\\C:\\Game\\data\\:1", L::NameInvalid},               // no file name
             {"\\??\\C:\\Game\\data\\f.bin:1:$BOGUS", L::NotModelled},    // another attribute type
             {"\\??\\C:\\Game\\data\\f.bin:", L::NotModelled},
-            {"\\??\\C:\\Game\\da:ta\\f.bin", L::NotModelled},            // colon in a non-final component
+            {"\\??\\C:\\Game\\da:ta\\f.bin", L::NameInvalid},            // colon in a non-final component
             {"\\??\\C:\\Game\\data::$DATA", L::NotModelled},              // default stream of a directory
         };
         for (const Row& r : rows) {

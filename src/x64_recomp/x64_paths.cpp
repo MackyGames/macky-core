@@ -367,7 +367,9 @@ GuestFileLookup GuestPathMap::FromNt(const std::string& nt_name) const {
         }
         const size_t colon = part.find(':');
         if (colon != std::string::npos) {
-            if (j != tail.size()) return not_modelled("colon in a non-final component of " + nt_name);
+            // NTFS forbids ':' in any non-final directory component (e.g. a double-prefixed "C:\a\C:\b").
+            // Windows returns STATUS_OBJECT_NAME_INVALID / ERROR_INVALID_NAME (123).
+            if (j != tail.size()) { r.status = GuestFileLookup::NameInvalid; return r; }
             if (colon == 0) { r.status = GuestFileLookup::NameInvalid; return r; } // ":stream" with no file name
             const std::string spec = part.substr(colon + 1);
             const size_t colon2 = spec.find(':');
