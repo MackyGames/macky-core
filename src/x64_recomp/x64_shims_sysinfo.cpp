@@ -349,6 +349,75 @@ void RegisterX64SysinfoShims(X64HybridExecutor& ex, std::optional<X64CpuTopology
         Ret(cpu, 1);
         return true;
     });
+    // GROUP_AFFINITY (16 bytes: uint64_t Mask, uint16_t Group, uint16_t Reserved[3]).
+    auto write_ga = [plan](X64HybridExecutor& e, uint64_t va, uint64_t mask) {
+        return e.WriteU64(va, mask ? mask : plan->all_mask) && e.WriteU64(va + 8, 0);
+    };
+    ex.RegisterImport("GetThreadGroupAffinity", [write_ga, plan](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1) || !write_ga(e, e.Arg(1), plan->all_mask)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("SetThreadGroupAffinity", [write_ga, plan](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        if (e.Arg(2) && !write_ga(e, e.Arg(2), plan->all_mask)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetProcessGroupAffinity", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        uint16_t cnt = 0;
+        if (!e.Arg(1) || !e.ReadMem(e.Arg(1), &cnt, 2)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        const uint16_t one = 1, zero = 0;
+        if (cnt < 1 || !e.Arg(2)) {
+            e.WriteMem(e.Arg(1), &one, 2);
+            SetLastError(e, 122); // ERROR_INSUFFICIENT_BUFFER
+            Ret(cpu, 0);
+            return true;
+        }
+        e.WriteMem(e.Arg(1), &one, 2);
+        e.WriteMem(e.Arg(2), &zero, 2);
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetNumaNodeProcessorMaskEx", [write_ga, plan](X64CpuState& cpu, X64HybridExecutor& e) {
+        if ((e.Arg(0) & 0xFFFF) != 0 || !e.Arg(1) || !write_ga(e, e.Arg(1), plan->all_mask)) {
+            SetLastError(e, kErrorInvalidParameter);
+            Ret(cpu, 0);
+            return true;
+        }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetNumaProcessorNodeEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint16_t zero = 0;
+        if (!e.Arg(0) || !e.Arg(1) || !e.WriteMem(e.Arg(1), &zero, 2)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetNumaProximityNodeEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        const uint16_t zero = 0;
+        if (!e.Arg(1) || !e.WriteMem(e.Arg(1), &zero, 2)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("GetThreadIdealProcessorEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1) || !e.WriteU32(e.Arg(1), 0)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("SetThreadIdealProcessorEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
+        if (!e.Arg(1)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        if (e.Arg(2) && !e.WriteU32(e.Arg(2), 0)) { SetLastError(e, kErrorInvalidParameter); Ret(cpu, 0); return true; }
+        Ret(cpu, 1);
+        return true;
+    });
+    ex.RegisterImport("SetThreadAffinityMask", [plan](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, plan->all_mask); return true; });
+    ex.RegisterImport("SetProcessAffinityMask", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 1); return true; });
+    ex.RegisterImport("GetCurrentProcessorNumber", [](X64CpuState& cpu, X64HybridExecutor&) { Ret(cpu, 0); return true; });
+    ex.RegisterImport("GetCurrentProcessorNumberEx", [](X64CpuState&, X64HybridExecutor& e) {
+        if (e.Arg(0)) e.WriteU32(e.Arg(0), 0);
+        return true;
+    });
 
     // BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX): 64 bytes, dwLength must be exactly 64.
     ex.RegisterImport("GlobalMemoryStatusEx", [](X64CpuState& cpu, X64HybridExecutor& e) {
