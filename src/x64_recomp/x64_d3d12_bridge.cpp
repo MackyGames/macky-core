@@ -1537,9 +1537,19 @@ Impl Bridge::DeviceImpl() {
     m["GetNodeCount"] = [](X64HybridExecutor&) -> uint64_t { return 1; };
     m["GetDeviceRemovedReason"] = [](X64HybridExecutor&) -> uint64_t { return kOk; };
     // Committed resources of this slice are always resident (unified memory, residency managed by
-    // the gpu core): MakeResident is satisfied and Evict is a hint that may be ignored.
+    // the gpu core): MakeResident / SetResidencyPriority / EnqueueMakeResident are satisfied and Evict is a hint.
     m["MakeResident"] = [](X64HybridExecutor&) -> uint64_t { return kOk; };
     m["Evict"] = [](X64HybridExecutor&) -> uint64_t { return kOk; };
+    m["SetResidencyPriority"] = [](X64HybridExecutor& e) -> uint64_t {
+        const uint32_t n = static_cast<uint32_t>(e.Arg(1));
+        if (n > 0 && (!e.Arg(2) || !e.Arg(3))) return kInvalidArg;
+        return kOk;
+    };
+    m["EnqueueMakeResident"] = [this](X64HybridExecutor& e) -> uint64_t {
+        if (Obj* f = Get(e.Arg(4), Kind::Fence)) f->fence->SignalFromCpu(e.Arg(5));
+        return kOk;
+    };
+    m["SetStablePowerState"] = [](X64HybridExecutor&) -> uint64_t { return kOk; };
 
     m["CreateCommandQueue"] = [this](X64HybridExecutor& e) -> uint64_t {
         Obj* d = Get(e.Arg(0), Kind::Device);
