@@ -435,6 +435,73 @@ void RegisterX64VcruntimeRttiShims(X64HybridExecutor& ex, X64VcruntimeHooks hook
     reg("?_Xout_of_range@std@@YAXPEBD@Z", throw_str("_Xout_of_range"));
     reg("?_Throw_C_error@std@@YAXH@Z", throw_code("_Throw_C_error"));
     reg("?_Throw_Cpp_error@std@@YAXH@Z", throw_code("_Throw_Cpp_error"));
+
+    // Windows x64 _JUMP_BUFFER (256 bytes, MSVC <setjmp.h>):
+    // +0x00 Frame, +0x08 Rbx, +0x10 Rsp, +0x18 Rbp, +0x20 Rsi, +0x28 Rdi,
+    // +0x30 R12, +0x38 R13, +0x40 R14, +0x48 R15, +0x50 Rip, +0x58 MxCsr(u32)+FpCsr(u16)+Spare(u16),
+    // +0x60..+0xFF Xmm6..Xmm15 (10 x 16 bytes).
+    auto do_setjmp = [](R& cpu, E& e) {
+        const uint64_t buf = e.Arg(0);
+        const uint64_t frame = e.Arg(1);
+        uint64_t ret_rip = 0;
+        if (!buf || !e.ReadU64(cpu.gpr[R::RSP], ret_rip)) return false;
+        const bool ok =
+            e.WriteU64(buf + 0x00, frame) &&
+            e.WriteU64(buf + 0x08, cpu.gpr[R::RBX]) &&
+            e.WriteU64(buf + 0x10, cpu.gpr[R::RSP] + 8) &&
+            e.WriteU64(buf + 0x18, cpu.gpr[R::RBP]) &&
+            e.WriteU64(buf + 0x20, cpu.gpr[R::RSI]) &&
+            e.WriteU64(buf + 0x28, cpu.gpr[R::RDI]) &&
+            e.WriteU64(buf + 0x30, cpu.gpr[R::R12]) &&
+            e.WriteU64(buf + 0x38, cpu.gpr[R::R13]) &&
+            e.WriteU64(buf + 0x40, cpu.gpr[R::R14]) &&
+            e.WriteU64(buf + 0x48, cpu.gpr[R::R15]) &&
+            e.WriteU64(buf + 0x50, ret_rip) &&
+            e.WriteU32(buf + 0x58, cpu.mxcsr) &&
+            e.WriteU32(buf + 0x5C, 0x0000027Fu);
+        if (!ok) return false;
+        for (int i = 0; i < 10; ++i) {
+            if (!e.WriteMem(buf + 0x60 + static_cast<uint64_t>(i) * 16, cpu.ymm[6 + i], 16)) return false;
+        }
+        Ret(cpu, 0);
+        return true;
+    };
+    reg("__intrinsic_setjmp", do_setjmp);
+    reg("__intrinsic_setjmpex", do_setjmp);
+    reg("_setjmp", do_setjmp);
+    reg("_setjmpex", do_setjmp);
+    reg("setjmp", do_setjmp);
+
+    auto do_longjmp = [](R& cpu, E& e) {
+        const uint64_t buf = e.Arg(0);
+        int val = static_cast<int>(static_cast<uint32_t>(e.Arg(1)));
+        if (val == 0) val = 1;
+        if (!buf) return false;
+        X64CpuState next = cpu;
+        uint32_t mxcsr = cpu.mxcsr;
+        const bool ok =
+            e.ReadU64(buf + 0x08, next.gpr[R::RBX]) &&
+            e.ReadU64(buf + 0x10, next.gpr[R::RSP]) &&
+            e.ReadU64(buf + 0x18, next.gpr[R::RBP]) &&
+            e.ReadU64(buf + 0x20, next.gpr[R::RSI]) &&
+            e.ReadU64(buf + 0x28, next.gpr[R::RDI]) &&
+            e.ReadU64(buf + 0x30, next.gpr[R::R12]) &&
+            e.ReadU64(buf + 0x38, next.gpr[R::R13]) &&
+            e.ReadU64(buf + 0x40, next.gpr[R::R14]) &&
+            e.ReadU64(buf + 0x48, next.gpr[R::R15]) &&
+            e.ReadU64(buf + 0x50, next.rip) &&
+            e.ReadU32(buf + 0x58, mxcsr);
+        if (!ok) return false;
+        next.mxcsr = mxcsr;
+        for (int i = 0; i < 10; ++i) {
+            if (!e.ReadMem(buf + 0x60 + static_cast<uint64_t>(i) * 16, next.ymm[6 + i], 16)) return false;
+        }
+        next.gpr[R::RAX] = static_cast<uint64_t>(static_cast<uint32_t>(val));
+        e.ResumeGuest(next);
+        return true;
+    };
+    reg("longjmp", do_longjmp);
+    reg("_longjmp", do_longjmp);
 }
 
 } // namespace macky

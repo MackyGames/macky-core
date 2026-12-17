@@ -229,6 +229,52 @@ int main() {
     t.Call("?__ExceptionPtrDestroy@@YAXPEAX@Z", {ep2});
     assert(t.Call("?__ExceptionPtrCompare@@YA_NPEBX0@Z", {ep1, ep2}) == 0);
 
+    // ---- __intrinsic_setjmp / longjmp roundtrip ----
+    {
+        const uint64_t jbuf = kHeap + 0x300;
+        const uint64_t setjmp_tramp = ex.AddImportTrampoline("vcruntime140.dll", "__intrinsic_setjmp");
+        const uint64_t longjmp_tramp = ex.AddImportTrampoline("vcruntime140.dll", "longjmp");
+        assert(setjmp_tramp && longjmp_tramp);
+
+        // Guest snippet:
+        //   mov rbx, 0x1122334455667788
+        //   mov rcx, jbuf; xor edx, edx; mov rax, setjmp_tramp; call rax
+        //   test eax, eax; jnz done
+        //   mov rbx, 0xDEADBEEF; mov rcx, jbuf; mov edx, 42; mov rax, longjmp_tramp; call rax
+        // done:
+        //   add rax, rbx; ret   (should return 42 + 0x1122334455667788)
+        std::vector<uint8_t> code;
+        auto push64 = [&](uint64_t v) {
+            for (int i = 0; i < 8; ++i) code.push_back(static_cast<uint8_t>(v >> (i * 8)));
+        };
+        auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b.begin(), b.end()); };
+        emit({0x48, 0x83, 0xEC, 0x28});                               // sub rsp, 0x28
+        emit({0x48, 0xBB}); push64(0x1122334455667788ull);            // mov rbx, imm64
+        emit({0x48, 0xB9}); push64(jbuf);                             // mov rcx, jbuf
+        emit({0x31, 0xD2});                                           // xor edx, edx
+        emit({0x48, 0xB8}); push64(setjmp_tramp);                     // mov rax, setjmp_tramp
+        emit({0xFF, 0xD0});                                           // call rax
+        emit({0x85, 0xC0});                                           // test eax, eax
+        const size_t jnz_pos = code.size();
+        emit({0x75, 0x00});                                           // jnz done
+        emit({0x48, 0xC7, 0xC3, 0xEF, 0xBE, 0xAD, 0xDE});             // mov rbx, 0xffffffffdeadbeef
+        emit({0x48, 0xB9}); push64(jbuf);                             // mov rcx, jbuf
+        emit({0xBA, 42, 0x00, 0x00, 0x00});                           // mov edx, 42
+        emit({0x48, 0xB8}); push64(longjmp_tramp);                    // mov rax, longjmp_tramp
+        emit({0xFF, 0xD0});                                           // call rax
+        const size_t done_pos = code.size();
+        code[jnz_pos + 1] = static_cast<uint8_t>(done_pos - (jnz_pos + 2));
+        emit({0x48, 0x01, 0xD8});                                     // add rax, rbx
+        emit({0x48, 0x83, 0xC4, 0x28});                               // add rsp, 0x28
+        emit({0xC3});                                                 // ret
+
+        const uint64_t code_va = kHeap + 0x500;
+        assert(ex.WriteMem(code_va, code.data(), code.size()));
+        const auto r = ex.Run(code_va, 10000);
+        assert(r.reason == X64StopReason::Returned);
+        assert(ex.Cpu().gpr[macky::X64CpuState::RAX] == 0x1122334455667788ull + 42ull);
+    }
+
     std::printf("test_x64_vcruntime_rtti OK\n");
     return 0;
 }
