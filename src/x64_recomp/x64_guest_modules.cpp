@@ -143,12 +143,14 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
 
     Pe64Image pe;
     if (!pe.LoadFromFile(host_path)) return fail("LoadGuestDll(" + dll_name + "): " + pe.Error());
-    const uint64_t image_size = (static_cast<uint64_t>(pe.SizeOfImage()) + 0xFFFFull) & ~0xFFFFull;
+    const uint64_t image_size = (static_cast<uint64_t>(pe.SizeOfImage()) + 0xFFFull) & ~0xFFFull;
+    const uint64_t reserve_size = (image_size + 0xFFFFull) & ~0xFFFFull;
     if (image_size == 0) return fail("LoadGuestDll(" + dll_name + "): zero SizeOfImage");
 
     // Pick a free 64 KiB-aligned guest address range: preferred base first, otherwise bump above 0x180000000.
+    // Windows reserves at 64 KiB granularity while reporting exact page-aligned SizeOfImage in PEB->Ldr and VirtualQuery.
     auto range_free = [&](uint64_t cand) -> bool {
-        for (uint64_t off = 0; off < image_size; off += 0x1000) {
+        for (uint64_t off = 0; off < reserve_size; off += 0x1000) {
             if (mem_.IsMapped(cand + off, 1)) return false;
         }
         return true;
@@ -161,7 +163,7 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
         while (!range_free(cand)) cand += 0x10000ull;
         base = cand;
     }
-    next_guest_dll_base_ = std::max(next_guest_dll_base_, (base + image_size + 0xFFFFull) & ~0xFFFFull);
+    next_guest_dll_base_ = std::max(next_guest_dll_base_, base + reserve_size);
 
     if (!mem_.Map(base, image_size, dll_name)) return fail("LoadGuestDll(" + dll_name + "): map failed");
 

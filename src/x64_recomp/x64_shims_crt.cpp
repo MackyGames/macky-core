@@ -757,7 +757,18 @@ void RegisterNtSyscalls(X64HybridExecutor& ex, const std::shared_ptr<State>& st)
             if (len < 24) return kStatusInfoLengthMismatch;
             E::MemoryInfo mi;
             if (!e.VirtualQuery(addr, mi) || mi.type != E::kMemImage) return 0xC0000141; // STATUS_INVALID_ADDRESS
-            const uint64_t size = mi.allocation_base == e.ImageBase() ? e.ImageSize() : E::kModuleSlot;
+            uint64_t size = mi.allocation_base == e.ImageBase() ? e.ImageSize() : 0;
+            if (size == 0) {
+                for (uint64_t p = mi.allocation_base;;) {
+                    E::MemoryInfo part;
+                    if (!e.VirtualQuery(p, part) || part.allocation_base != mi.allocation_base ||
+                        part.state == E::kMemFree || part.region_size == 0)
+                        break;
+                    size += part.region_size;
+                    p += part.region_size;
+                }
+                if (size == 0) size = E::kModuleSlot;
+            }
             uint8_t b[24]{};
             std::memcpy(b + 0, &mi.allocation_base, 8);
             std::memcpy(b + 8, &size, 8); // ImageFlags (offset 16) = 0: fully mapped, executable, not signed-checked
@@ -2672,9 +2683,9 @@ void RegisterNtSync(X64HybridExecutor& ex, const std::shared_ptr<State>& st, X64
         }
         static const bool at_trace = std::getenv("MACKY_AT_TRACE") != nullptr;
         if (at_trace) {
-            std::fprintf(stderr, "[at_trace] tid=0x%x NtCreateThreadEx -> tid=0x%x h=0x%llx start=0x%llx param=0x%llx flags=0x%x\n",
-                         e.CurrentThreadId(), id, (unsigned long long)h, (unsigned long long)start,
-                         (unsigned long long)param, flags);
+            std::fprintf(stderr, "[at_trace] tid=0x%x t=%llums NtCreateThreadEx -> tid=0x%x h=0x%llx start=0x%llx param=0x%llx flags=0x%x\n",
+                         e.CurrentThreadId(), (unsigned long long)(e.VirtualNow() / 1000), id,
+                         (unsigned long long)h, (unsigned long long)start, (unsigned long long)param, flags);
             std::fflush(stderr);
         }
         return kStatusSuccess;

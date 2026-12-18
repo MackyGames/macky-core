@@ -1244,6 +1244,17 @@ Impl Bridge::SwapChainImpl() {
     auto present = [this](Obj* s, uint32_t interval, uint32_t flags) -> uint64_t {
         OnPresent();
         const auto hr = static_cast<uint32_t>(s->swap->Present(interval, flags));
+        static const bool trace = std::getenv("MACKY_AT_TRACE") != nullptr;
+        static uint64_t present_n = 0;
+        if (trace && !(flags & dxgi::DXGI_PRESENT_TEST)) {
+            ++present_n;
+            if (present_n <= 10 || (present_n % 60) == 0) {
+                std::fprintf(stderr, "[x64 d3d12] Present #%llu (steps=%llu, t=%llums) -> 0x%08x\n",
+                             (unsigned long long)present_n, (unsigned long long)ex_.StepsExecuted(),
+                             (unsigned long long)(ex_.VirtualNow() / 1000), hr);
+                std::fflush(stderr);
+            }
+        }
         if (hr == kOk && s->latency_sem && !(flags & dxgi::DXGI_PRESENT_TEST) &&
             !CallGuestFn(ex_.AddImportTrampoline("kernel32.dll", "ReleaseSemaphore"), {s->latency_sem, 1, 0}))
             return ~0ull;
