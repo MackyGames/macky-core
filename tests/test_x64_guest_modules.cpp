@@ -165,6 +165,8 @@ int main() {
     const uint64_t b2 = ex.FindGuestDllBase("BetaMod.dll");
     assert(b2 != 0 && b2 != b1);
     assert(ex.FindGuestDllExport("betamod.dll", "#1") == b2 + 0x1040);
+    // Repeated call through the same trampoline forwards cleanly without patching the main image's IAT.
+    assert(ex.CallGuest(tramp2, {9}) == 259 && !ex.GuestCallFailed());
 
     fs::remove_all(dir);
     std::puts("[test_x64_guest_modules] PE32+ LoadGuestDll, DIR64 relocation, DllMain, and lazy DispatchImport OK");

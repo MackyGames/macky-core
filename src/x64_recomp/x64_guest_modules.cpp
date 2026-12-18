@@ -238,14 +238,19 @@ uint64_t X64HybridExecutor::LoadGuestDll(const std::string& host_path, std::stri
             return fail("LoadGuestDll(" + dll_name + "): IAT write failed for " + imp.dll_name + "!" + fn);
     }
 
-    // Patch matching IAT slots in the main image so future calls jump directly to this DLL's exports.
+    // On Windows, the main image's static IAT in .rdata is finalized before EntryPoint and mapped PAGE_READONLY;
+    // mutating it lazily during execution breaks read-only section immutability. Only bind main-image IAT slots
+    // before execution starts; once running, keep the stable trampolines in place and let DispatchImport forward
+    // directly via ResolveGuestDllExport.
     size_t main_patched = 0;
-    for (const auto& [slot, tramp] : pe_iat_slots_) {
-        const uint64_t idx = (tramp - kTrampolineBase) / kTrampolineStride;
-        if (idx >= trampolines_.size()) continue;
-        if (NormalizeDllName(trampolines_[idx].dll) != dll_name) continue;
-        const uint64_t gva = FindGuestDllExport(dll_name, trampolines_[idx].function);
-        if (gva != 0 && WriteU64(slot, gva)) ++main_patched;
+    if (StepsExecuted() == 0 && !run_init) {
+        for (const auto& [slot, tramp] : pe_iat_slots_) {
+            const uint64_t idx = (tramp - kTrampolineBase) / kTrampolineStride;
+            if (idx >= trampolines_.size()) continue;
+            if (NormalizeDllName(trampolines_[idx].dll) != dll_name) continue;
+            const uint64_t gva = FindGuestDllExport(dll_name, trampolines_[idx].function);
+            if (gva != 0 && WriteU64(slot, gva)) ++main_patched;
+        }
     }
 
     std::fprintf(stderr, "[x64 guest_dll] loaded %s at 0x%llx (size 0x%llx, %zu exports, %zu main IAT slots patched%s)\n",
