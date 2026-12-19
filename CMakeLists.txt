@@ -163,6 +163,7 @@ add_library(macky_core STATIC
     src/x64_recomp/x64_random.cpp
     src/x64_recomp/x64_shims_msvcp140_locale.cpp
     src/x64_recomp/x64_shims_msvcp140_iostream.cpp
+    src/x64_recomp/x64_shims_msvcp140_ppl.cpp
     src/x64_recomp/x64_shims_vcruntime_rtti.cpp
     src/x64_recomp/x64_shims_threadpool.cpp
     src/x64_recomp/x64_shims_fibers.cpp
@@ -960,6 +961,11 @@ if(MACKY_BUILD_TESTS)
     target_link_libraries(test_x64_threadpool PRIVATE macky_core)
     target_compile_options(test_x64_threadpool PRIVATE -UNDEBUG)
     add_test(NAME x64_threadpool COMMAND test_x64_threadpool)
+
+    add_executable(test_x64_msvcp140_ppl tests/test_x64_msvcp140_ppl.cpp)
+    target_link_libraries(test_x64_msvcp140_ppl PRIVATE macky_core)
+    target_compile_options(test_x64_msvcp140_ppl PRIVATE -UNDEBUG)
+    add_test(NAME x64_msvcp140_ppl COMMAND test_x64_msvcp140_ppl)
 
     add_executable(test_x64_fibers tests/test_x64_fibers.cpp)
     target_link_libraries(test_x64_fibers PRIVATE macky_core)

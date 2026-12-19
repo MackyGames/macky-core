@@ -6,6 +6,7 @@
 #include "macky/x64_recomp/x64_random.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_locale.hpp"
 #include "macky/x64_recomp/x64_shims_msvcp140_iostream.hpp"
+#include "macky/x64_recomp/x64_shims_msvcp140_ppl.hpp"
 #include "macky/x64_recomp/x64_shims_threadpool.hpp"
 #include "macky/x64_recomp/x64_shims_fibers.hpp"
 #include "macky/x64_recomp/x64_shims_win32_ops.hpp"
@@ -4069,6 +4070,8 @@ void RegisterX64CrtAndKernelBaseShims(X64HybridExecutor& ex, const X64CrtShimCon
     RegisterX64Msvcp140LocaleShims(ex);
     // msvcp140 iostream family (ios_base, basic_ios, basic_streambuf, istream/ostream/iostream, cout/cerr/clog/cin): x64_shims_msvcp140_iostream.cpp.
     RegisterX64Msvcp140IostreamShims(ex);
+    // msvcp140 PPL tasks / std::async (task_continuation_context, _ContextCallback, _Schedule_chore...): x64_shims_msvcp140_ppl.cpp.
+    RegisterX64Msvcp140PplShims(ex);
     // vcruntime140 RTTI / type_info / std::exception support (__RTDynamicCast, __RTtypeid, __std_*, _purecall): x64_shims_vcruntime_rtti.cpp.
     RegisterX64VcruntimeRttiShims(ex, {[st]() { return st->purecall_handler; }, [st]() { return st->terminate_handler; }});
     // Windows thread pool (CreateThreadpool*, SubmitThreadpoolWork, SetThreadpoolTimer / Wait, TrySubmitThreadpoolCallback,
