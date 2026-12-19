@@ -7,9 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
+
+#include <zlib.h>
 
 namespace macky {
 
@@ -21,6 +24,176 @@ uint16_t Rd16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8
 uint32_t Rd32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t Be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+bool IsPng(const uint8_t* p, size_t n) {
+    static const uint8_t kSig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    return n >= 8 && std::memcmp(p, kSig, 8) == 0;
+}
+
+// A PNG image as Windows Vista and later store icon / cursor images in resources and .ico files
+// (CreateIconFromResourceEx accepts them). Gray, gray + alpha, RGB, RGBA (8 or 16 bits) and
+// palette images (1, 2, 4 or 8 bits), with tRNS; non-interlaced only (Adam7 returns false).
+// Output: straight-alpha RGBA, top-down, at most 256 x 256 (the icon limit).
+bool DecodePngRgba(const uint8_t* p, size_t n, uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+    if (!IsPng(p, n)) return false;
+    size_t o = 8;
+    bool have_ihdr = false;
+    uint8_t depth = 0, ctype = 0, interlace = 0;
+    std::vector<uint8_t> idat, plte, trns;
+    while (o + 12 <= n) {
+        const uint32_t len = Be32(p + o);
+        if (len > n - o - 12) return false;
+        const uint8_t* t = p + o + 4;
+        const uint8_t* d = p + o + 8;
+        if (std::memcmp(t, "IHDR", 4) == 0) {
+            if (len < 13) return false;
+            w = Be32(d);
+            h = Be32(d + 4);
+            depth = d[8];
+            ctype = d[9];
+            if (d[10] != 0 || d[11] != 0) return false;   // deflate, adaptive filtering
+            interlace = d[12];
+            have_ihdr = true;
+        } else if (std::memcmp(t, "PLTE", 4) == 0) {
+            plte.assign(d, d + len);
+        } else if (std::memcmp(t, "tRNS", 4) == 0) {
+            trns.assign(d, d + len);
+        } else if (std::memcmp(t, "IDAT", 4) == 0) {
+            idat.insert(idat.end(), d, d + len);
+        } else if (std::memcmp(t, "IEND", 4) == 0) {
+            break;
+        }
+        o += 12u + len;
+    }
+    if (!have_ihdr || interlace != 0 || w == 0 || h == 0 || w > 256 || h > 256 || idat.empty()) return false;
+    uint32_t channels = 0;
+    switch (ctype) {
+        case 0: channels = 1; if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) return false; break;
+        case 3: channels = 1; if (depth != 1 && depth != 2 && depth != 4 && depth != 8) return false; break;
+        case 2: channels = 3; break;
+        case 4: channels = 2; break;
+        case 6: channels = 4; break;
+        default: return false;
+    }
+    if ((ctype == 2 || ctype == 4 || ctype == 6) && depth != 8 && depth != 16) return false;
+    if (ctype == 3 && (plte.empty() || plte.size() % 3 != 0)) return false;
+    const size_t bits_pp = static_cast<size_t>(channels) * depth;
+    const size_t stride = (static_cast<size_t>(w) * bits_pp + 7u) / 8u;
+    const size_t bpp = std::max<size_t>(1u, bits_pp / 8u);   // filter distance in bytes
+    std::vector<uint8_t> raw((stride + 1u) * h);
+    uLongf raw_len = static_cast<uLongf>(raw.size());
+    if (uncompress(raw.data(), &raw_len, idat.data(), static_cast<uLong>(idat.size())) != Z_OK || raw_len != raw.size())
+        return false;
+    // Undo the per-row filters (None, Sub, Up, Average, Paeth) in place.
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t* row = raw.data() + y * (stride + 1u);
+        const uint8_t* prev = y ? raw.data() + (y - 1u) * (stride + 1u) + 1u : nullptr;
+        const uint8_t f = row[0];
+        uint8_t* r = row + 1;
+        for (size_t i = 0; i < stride; ++i) {
+            const int a = i >= bpp ? r[i - bpp] : 0;
+            const int b = prev ? prev[i] : 0;
+            const int c = (prev && i >= bpp) ? prev[i - bpp] : 0;
+            int v = 0;
+            switch (f) {
+                case 0: v = 0; break;
+                case 1: v = a; break;
+                case 2: v = b; break;
+                case 3: v = (a + b) / 2; break;
+                case 4: {
+                    const int pp = a + b - c, pa = std::abs(pp - a), pb = std::abs(pp - b), pc = std::abs(pp - c);
+                    v = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+                    break;
+                }
+                default: return false;
+            }
+            r[i] = static_cast<uint8_t>(r[i] + v);
+        }
+    }
+    // Raw sample `ch` of pixel x (bits as stored: 1..16) and its 8-bit value.
+    const uint32_t maxv = (1u << depth) - 1u;
+    auto sample = [&](const uint8_t* r, uint32_t x, uint32_t ch) -> uint32_t {
+        if (depth == 16) {
+            const uint8_t* q = r + 2u * (static_cast<size_t>(x) * channels + ch);
+            return (static_cast<uint32_t>(q[0]) << 8) | q[1];
+        }
+        if (depth == 8) return r[static_cast<size_t>(x) * channels + ch];
+        const size_t bit = static_cast<size_t>(x) * depth;
+        return (r[bit / 8u] >> (8u - depth - bit % 8u)) & maxv;
+    };
+    auto to8 = [&](uint32_t v) -> uint8_t {
+        if (depth == 16) return static_cast<uint8_t>(v >> 8);
+        if (depth == 8) return static_cast<uint8_t>(v);
+        return static_cast<uint8_t>(v * 255u / maxv);
+    };
+    rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* r = raw.data() + y * (stride + 1u) + 1u;
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t* d = &rgba[(static_cast<size_t>(y) * w + x) * 4u];
+            switch (ctype) {
+                case 0: {
+                    const uint32_t g = sample(r, x, 0);
+                    d[0] = d[1] = d[2] = to8(g);
+                    d[3] = (trns.size() >= 2 && g == ((static_cast<uint32_t>(trns[0]) << 8) | trns[1])) ? 0 : 255;
+                    break;
+                }
+                case 3: {
+                    const uint32_t i = sample(r, x, 0);
+                    if (i * 3u + 2u < plte.size()) { d[0] = plte[i * 3u]; d[1] = plte[i * 3u + 1u]; d[2] = plte[i * 3u + 2u]; }
+                    d[3] = i < trns.size() ? trns[i] : 255;
+                    break;
+                }
+                case 2: {
+                    const uint32_t rr = sample(r, x, 0), gg = sample(r, x, 1), bb = sample(r, x, 2);
+                    d[0] = to8(rr); d[1] = to8(gg); d[2] = to8(bb);
+                    d[3] = (trns.size() >= 6 && rr == ((static_cast<uint32_t>(trns[0]) << 8) | trns[1]) &&
+                            gg == ((static_cast<uint32_t>(trns[2]) << 8) | trns[3]) &&
+                            bb == ((static_cast<uint32_t>(trns[4]) << 8) | trns[5])) ? 0 : 255;
+                    break;
+                }
+                case 4:
+                    d[0] = d[1] = d[2] = to8(sample(r, x, 0));
+                    d[3] = to8(sample(r, x, 1));
+                    break;
+                default:   // 6
+                    for (uint32_t ch = 0; ch < 4; ++ch) d[ch] = to8(sample(r, x, ch));
+                    break;
+            }
+        }
+    }
+    return true;
+}
+
+// A PNG icon / cursor image as GetIconInfo would hand it out: a 32-bit color bitmap with its alpha
+// and an AND mask set wherever alpha is not 0xFF (Wine user32/cursoricon.c create_icon_frame after
+// load_png; a PNG without alpha comes out opaque, its mask all zero).
+bool DecodeIconPng(const uint8_t* p, size_t n, uint32_t hot_x, uint32_t hot_y, bool is_icon, DecodedWinCursor& out) {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!DecodePngRgba(p, n, w, h, rgba)) return false;
+    out.image.width = w;
+    out.image.height = h;
+    out.image.hot_x = std::min(hot_x, w - 1u);
+    out.image.hot_y = std::min(hot_y, h - 1u);
+    out.image.rgba = rgba;
+    out.is_icon = is_icon;
+    out.monochrome = false;
+    out.and_mask.assign(static_cast<size_t>(w) * h, 0);
+    out.xor_bgra.assign(static_cast<size_t>(w) * h, 0);
+    for (size_t i = 0; i < out.xor_bgra.size(); ++i) {
+        const uint8_t* s = &rgba[i * 4u];
+        out.xor_bgra[i] = (static_cast<uint32_t>(s[3]) << 24) | (static_cast<uint32_t>(s[0]) << 16) |
+                          (static_cast<uint32_t>(s[1]) << 8) | s[2];
+        out.and_mask[i] = s[3] != 0xFF ? 1 : 0;
+    }
+    return true;
 }
 
 // One ICONDIR image: BITMAPINFOHEADER (height = XOR + AND), optional palette, XOR rows, AND rows,
@@ -393,6 +566,7 @@ bool DecodeIconResource(const uint8_t* bits, size_t size, bool is_icon, DecodedW
         bits += 4;
         size -= 4;
     }
+    if (IsPng(bits, size)) return DecodeIconPng(bits, size, hx, hy, is_icon, out);
     return DecodeIconDib(bits, size, hx, hy, is_icon, out);
 }
 

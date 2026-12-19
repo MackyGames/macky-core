@@ -21,6 +21,8 @@
 #include <set>
 #include <vector>
 
+#include <zlib.h>
+
 using macky::X64HybridExecutor;
 using macky::X64StopReason;
 namespace w32 = macky::win32wnd;
@@ -1033,6 +1035,150 @@ void TestGdiBitmapsAndDcs() {
     std::puts("[test_x64_user32_windows] gdi32 bitmaps, DIB sections, memory DCs, SelectObject, GetObject, blits, GetDIBits, SetDIBits, GetDeviceCaps, text state OK");
 }
 
+// LoadIconW from the module's own resources, in a hand-built PE32+ image mapped in guest memory:
+// RT_GROUP_ICON by id, by name (any case) and by "#id"; LookupIconIdFromDirectoryEx picks the
+// 32 x 32 entry (a PNG image, as AoMRT_s.exe stores all of its icons) over the 16 x 16 DIB; the
+// handle is shared; a group with only the DIB decodes the DIB; the Win32 errors of a missing name,
+// type and resource section.
+std::vector<uint8_t> MakePng32(uint32_t w, uint32_t h, uint32_t rgba_seed) {
+    std::vector<uint8_t> raw;
+    for (uint32_t y = 0; y < h; ++y) {
+        raw.push_back(y & 1 ? 2 : 1);   // odd rows Up, even rows Sub
+        for (uint32_t x = 0; x < w; ++x)
+            for (int c = 0; c < 4; ++c) raw.push_back(0);
+    }
+    // Build the rows unfiltered first, then filter them so the decoder must undo Sub / Up.
+    std::vector<uint8_t> img(static_cast<size_t>(w) * h * 4);
+    for (uint32_t i = 0; i < w * h; ++i) {
+        img[i * 4 + 0] = static_cast<uint8_t>(rgba_seed >> 24);
+        img[i * 4 + 1] = static_cast<uint8_t>(rgba_seed >> 16);
+        img[i * 4 + 2] = static_cast<uint8_t>(i);
+        img[i * 4 + 3] = static_cast<uint8_t>(i % 3 == 0 ? 0 : 0xFF);
+    }
+    const size_t stride = static_cast<size_t>(w) * 4;
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t* out = raw.data() + y * (stride + 1) + 1;
+        const uint8_t* cur = img.data() + y * stride;
+        for (size_t i = 0; i < stride; ++i) {
+            uint8_t pred = 0;
+            if (y & 1) pred = y ? img[(y - 1) * stride + i] : 0;   // Up
+            else pred = i >= 4 ? cur[i - 4] : 0;                    // Sub
+            out[i] = static_cast<uint8_t>(cur[i] - pred);
+        }
+    }
+    std::vector<uint8_t> z(compressBound(static_cast<uLong>(raw.size())));
+    uLongf zl = static_cast<uLongf>(z.size());
+    assert(compress(z.data(), &zl, raw.data(), static_cast<uLong>(raw.size())) == Z_OK);
+    z.resize(zl);
+    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    auto be32 = [&png](uint32_t v) { for (int i = 3; i >= 0; --i) png.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+    auto chunk = [&](const char* t, const std::vector<uint8_t>& d) {
+        be32(static_cast<uint32_t>(d.size()));
+        const size_t at = png.size();
+        png.insert(png.end(), t, t + 4);
+        png.insert(png.end(), d.begin(), d.end());
+        be32(static_cast<uint32_t>(crc32(0, png.data() + at, static_cast<uInt>(4 + d.size()))));
+    };
+    std::vector<uint8_t> ihdr = {0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) { ihdr[i] = static_cast<uint8_t>(w >> (24 - 8 * i)); ihdr[4 + i] = static_cast<uint8_t>(h >> (24 - 8 * i)); }
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", {});
+    return png;
+}
+
+void TestLoadIconFromResources() {
+    Guest g;
+    constexpr uint64_t kBase = 0x400000, kRsrc = 0x1000;
+    assert(g.ex.MapRegion(kBase, 0x8000, "icon_module"));
+    auto w8 = [&](uint64_t rva, uint8_t v) { g.ex.WriteMem(kBase + rva, &v, 1); };
+    auto w16 = [&](uint64_t rva, uint16_t v) { g.ex.WriteMem(kBase + rva, &v, 2); };
+    auto w32 = [&](uint64_t rva, uint32_t v) { g.ex.WriteU32(kBase + rva, v); };
+    // Headers: MZ, e_lfanew 0x80, PE\0\0, IMAGE_OPTIONAL_HEADER64 (0x20B), 16 data directories.
+    w16(0, 0x5A4D);
+    w32(0x3C, 0x80);
+    w32(0x80, 0x00004550);
+    const uint64_t opt = 0x80 + 24;
+    w16(opt, 0x20B);
+    w32(opt + 108, 16);
+    w32(opt + 112 + 16, kRsrc);   // IMAGE_DIRECTORY_ENTRY_RESOURCE
+    w32(opt + 112 + 20, 0x1000);
+    // Directory at rsrc offset `o` with `named` + `ids` entries {name, offsetToData}.
+    auto dir = [&](uint32_t o, uint16_t named, std::vector<std::pair<uint32_t, uint32_t>> e) {
+        w16(kRsrc + o + 12, named);
+        w16(kRsrc + o + 14, static_cast<uint16_t>(e.size() - named));
+        for (size_t i = 0; i < e.size(); ++i) {
+            w32(kRsrc + o + 16 + 8 * i, e[i].first);
+            w32(kRsrc + o + 20 + 8 * i, e[i].second);
+        }
+    };
+    auto leaf = [&](uint32_t o, uint32_t rva, uint32_t size) { w32(kRsrc + o, rva); w32(kRsrc + o + 4, size); };
+    constexpr uint32_t D = 0x80000000u, S = 0x80000000u;
+    dir(0x000, 0, {{3, D | 0x100}, {14, D | 0x200}});                                  // RT_ICON, RT_GROUP_ICON
+    dir(0x100, 0, {{1, D | 0x300}, {2, D | 0x320}});                                   // icon ids 1, 2
+    dir(0x300, 0, {{0x409, 0x400}});
+    dir(0x320, 0, {{0x409, 0x410}});
+    dir(0x200, 1, {{S | 0x600, D | 0x340}, {101, D | 0x360}, {102, D | 0x380}});       // "MAINICON", 101, 102
+    dir(0x340, 0, {{0x409, 0x420}});
+    dir(0x360, 0, {{0x409, 0x420}});
+    dir(0x380, 0, {{0x409, 0x430}});
+    const std::u16string mainicon = u"MAINICON";
+    w16(kRsrc + 0x600, static_cast<uint16_t>(mainicon.size()));
+    g.ex.WriteMem(kBase + kRsrc + 0x602, mainicon.data(), 2 * mainicon.size());
+    // Icon 1: 16 x 16 32-bit DIB (BITMAPINFOHEADER, height doubled, XOR then AND rows), color 0x11223344.
+    std::vector<uint8_t> dib(40 + 16 * 16 * 4 + 16 * 4, 0);
+    const uint32_t hdr[4] = {40, 16, 32, 0x00200001};   // biSize, biWidth, biHeight, planes 1 | bitcount 32
+    std::memcpy(dib.data(), hdr, 16);
+    for (int i = 0; i < 256; ++i) { const uint32_t c = 0x11223344; std::memcpy(dib.data() + 40 + 4 * i, &c, 4); }
+    g.ex.WriteMem(kBase + 0x2100, dib.data(), dib.size());
+    leaf(0x400, 0x2100, static_cast<uint32_t>(dib.size()));
+    // Icon 2: 32 x 32 PNG.
+    const std::vector<uint8_t> png = MakePng32(32, 32, 0xA0B00000u);
+    g.ex.WriteMem(kBase + 0x3000, png.data(), png.size());
+    leaf(0x410, 0x3000, static_cast<uint32_t>(png.size()));
+    // Groups: {16x16 32bpp id 1, 32x32 32bpp id 2} and {16x16 id 1}.
+    auto group = [&](uint32_t rva, std::vector<std::pair<uint8_t, uint16_t>> e) {
+        w16(rva, 0); w16(rva + 2, 1); w16(rva + 4, static_cast<uint16_t>(e.size()));
+        for (size_t i = 0; i < e.size(); ++i) {
+            const uint32_t p = rva + 6 + 14 * static_cast<uint32_t>(i);
+            w8(p, e[i].first); w8(p + 1, e[i].first); w16(p + 4, 1); w16(p + 6, 32); w32(p + 8, 1000); w16(p + 12, e[i].second);
+        }
+        return 6 + 14 * static_cast<uint32_t>(e.size());
+    };
+    leaf(0x420, 0x2000, group(0x2000, {{16, 1}, {32, 2}}));
+    leaf(0x430, 0x2080, group(0x2080, {{16, 1}}));
+
+    const uint64_t h = g.U("LoadIconW", {kBase, 101});
+    assert(h != 0);
+    assert(g.U("LoadIconW", {kBase, 101}) == h);                  // LR_SHARED
+    assert(g.U("LoadIconW", {kBase, g.W(u"MAINICON")}) != 0);
+    assert(g.U("LoadIconW", {kBase, g.W(u"mainIcon")}) == g.U("LoadIconW", {kBase, g.W(u"MAINICON")}));
+    assert(g.U("LoadIconW", {kBase, g.W(u"#101")}) == h);
+    auto img = g.win->cursor.Image(h);
+    assert(img && img->is_icon && img->image.width == 32 && img->image.height == 32);   // the PNG, not the 16 x 16
+    for (uint32_t i = 0; i < 32 * 32; ++i) {
+        const uint8_t a = static_cast<uint8_t>(i % 3 == 0 ? 0 : 0xFF);
+        assert(img->image.rgba[i * 4 + 0] == 0xA0 && img->image.rgba[i * 4 + 1] == 0xB0 &&
+               img->image.rgba[i * 4 + 2] == static_cast<uint8_t>(i) && img->image.rgba[i * 4 + 3] == a);
+        assert(img->and_mask[i] == (a != 0xFF ? 1 : 0));
+        assert(img->xor_bgra[i] == ((static_cast<uint32_t>(a) << 24) | 0xA0B000u | static_cast<uint8_t>(i)));
+    }
+    const uint64_t h16 = g.U("LoadIconW", {kBase, 102});
+    auto img16 = g.win->cursor.Image(h16);
+    assert(h16 && h16 != h && img16 && img16->image.width == 16 && img16->xor_bgra[0] == 0x11223344u);
+    // Errors as FindResource sets them.
+    assert(g.U("LoadIconW", {kBase, 999}) == 0 && g.LastError() == 1814);              // ERROR_RESOURCE_NAME_NOT_FOUND
+    assert(g.U("LoadIconW", {kBase, g.W(u"NOPE")}) == 0 && g.LastError() == 1814);
+    assert(g.U("LoadIconW", {0, 999}) == 0 && g.LastError() == 1814);                   // not a system icon
+    assert(g.U("LoadIconW", {0, 32512}) != 0);                                           // IDI_APPLICATION
+    dir(0x000, 0, {{3, D | 0x100}});   // drop RT_GROUP_ICON
+    assert(g.U("LoadIconW", {kBase, 103}) == 0 && g.LastError() == 1813);              // ERROR_RESOURCE_TYPE_NOT_FOUND
+    w32(opt + 112 + 16, 0);   // no resource section
+    assert(g.U("LoadIconW", {kBase, 104}) == 0 && g.LastError() == 1812);              // ERROR_RESOURCE_DATA_NOT_FOUND
+    assert(g.U("LoadIconW", {kBase, 101}) == h);   // already loaded: still the shared handle
+    std::puts("[test_x64_user32_windows] LoadIconW from module resources (RT_GROUP_ICON / RT_ICON, PNG and DIB, shared) OK");
+}
+
 } // namespace
 
 int main() {
@@ -1040,6 +1186,7 @@ int main() {
     TestThreadQueues();
     TestInput();
     TestCursor();
+    TestLoadIconFromResources();
     TestClipboard();
     TestClipboardViewerChain();
     TestMessageBoxAndSecurity();

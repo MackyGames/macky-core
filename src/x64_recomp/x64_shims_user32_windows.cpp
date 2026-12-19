@@ -107,7 +107,8 @@ constexpr uint32_t kErrorAccessDenied = 5, kErrorInvalidHandle = 6, kErrorInvali
                    kErrorInvalidMenuHandle = 1401, kErrorCannotFindWndClass = 1407, kErrorClassAlreadyExists = 1410,
                    kErrorInvalidIndex = 1413, kErrorClipboardNotOpen = 1418, kErrorControlIdNotFound = 1421,
                    kErrorInvalidThreadId = 1444, kErrorNoScrollbars = 1447, kErrorResourceTypeNotFound = 1813,
-                   kErrorResourceNameNotFound = 1814, kErrorNoneMapped = 1332;
+                   kErrorResourceNameNotFound = 1814, kErrorNoneMapped = 1332,
+                   kErrorResourceDataNotFound = 1812, kErrorResourceLangNotFound = 1815, kErrorInvalidData = 13;
 constexpr uint64_t kHdcBase = 0x0D000000u;
 constexpr uint64_t kIconBase = 0x00C30000u;
 constexpr uint64_t kWindowStation = 0x000000A0u;
@@ -177,6 +178,8 @@ struct State {
     struct LayeredAttrs { uint32_t key = 0, alpha = 0, flags = 0; };
     std::map<uint64_t, LayeredAttrs> layered;      // SetLayeredWindowAttributes
     std::unique_ptr<PrimaryRect> primary;
+    // LoadIconW is LR_SHARED: the same module + name hands back the same HICON.
+    std::map<std::pair<uint64_t, std::string>, uint64_t> shared_icons;
 
     void LogOnce(const std::string& what) {
         std::lock_guard<std::mutex> lock(mu);
@@ -516,6 +519,152 @@ bool EnumWindowList(Ctx& c, const std::vector<uint64_t>& list, uint64_t fn, uint
     return walk(list) && any;
 }
 
+
+
+// ---- PE resources of a module mapped in guest memory (FindResourceW / LoadResource) -------------
+// hModule is the image base: IMAGE_DOS_HEADER, IMAGE_NT_HEADERS (PE32 or PE32+), data directory 2
+// (IMAGE_DIRECTORY_ENTRY_RESOURCE), then the type / name / language tree of
+// IMAGE_RESOURCE_DIRECTORY (16 bytes + 8-byte entries; high bit of Name = string offset, of
+// OffsetToData = subdirectory) ending in an IMAGE_RESOURCE_DATA_ENTRY (RVA, Size).
+// A name is a MAKEINTRESOURCE id (<= 0xFFFF), "#<decimal>" (an id, as FindResource parses it) or a
+// string compared without case. Language: neutral, then en-US, then the first (one language is
+// what game executables carry; AoMRT_s.exe has 0x0409 only).
+struct ResName {
+    bool is_id = true;
+    uint32_t id = 0;
+    std::u16string upper;
+};
+
+char16_t UpperW(char16_t ch) { return (ch >= u'a' && ch <= u'z') ? static_cast<char16_t>(ch - 32) : ch; }
+
+ResName ResNameArg(const X64HybridExecutor& e, uint64_t v) {
+    ResName n;
+    if (v <= 0xFFFF) { n.id = static_cast<uint32_t>(v); return n; }
+    std::u16string str = ReadW(e, v, 256);
+    if (!str.empty() && str[0] == u'#') {
+        uint32_t id = 0;
+        for (size_t i = 1; i < str.size() && str[i] >= u'0' && str[i] <= u'9'; ++i) id = id * 10u + (str[i] - u'0');
+        n.id = id & 0xFFFFu;
+        return n;
+    }
+    n.is_id = false;
+    for (char16_t ch : str) n.upper.push_back(UpperW(ch));
+    return n;
+}
+
+std::string ResNameKey(const ResName& n) {
+    return n.is_id ? "#" + std::to_string(n.id) : Utf16ToUtf8(n.upper);
+}
+
+// Entry of directory `dir` (offset in the resource section) matching `name`; *sub = its OffsetToData.
+bool FindResEntry(const X64HybridExecutor& e, uint64_t rsrc, uint32_t dir, const ResName& name, uint32_t* sub) {
+    uint16_t named = 0, ids = 0;
+    if (!e.ReadMem(rsrc + dir + 12, &named, 2) || !e.ReadMem(rsrc + dir + 14, &ids, 2)) return false;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(named) + ids; ++i) {
+        uint32_t nm = 0, od = 0;
+        if (!e.ReadU32(rsrc + dir + 16 + 8 * i, nm) || !e.ReadU32(rsrc + dir + 20 + 8 * i, od)) return false;
+        bool match = false;
+        if (nm & 0x80000000u) {
+            if (name.is_id) continue;
+            const uint64_t q = rsrc + (nm & 0x7FFFFFFFu);
+            uint16_t len = 0;
+            if (!e.ReadMem(q, &len, 2) || len != name.upper.size()) continue;
+            std::u16string str(len, 0);
+            if (len && !e.ReadMem(q + 2, str.data(), 2u * len)) continue;
+            match = true;
+            for (size_t k = 0; k < str.size() && match; ++k) match = UpperW(str[k]) == name.upper[k];
+        } else {
+            match = name.is_id && nm == name.id;
+        }
+        if (match) { *sub = od; return true; }
+    }
+    return false;
+}
+
+// FindResourceW + LoadResource + SizeofResource. 0 on success, else the Win32 error code.
+uint32_t FindModuleResource(const X64HybridExecutor& e, uint64_t base, uint32_t type, const ResName& name,
+                            uint64_t* data_va, uint32_t* size) {
+    uint16_t mz = 0;
+    uint32_t lfanew = 0, pe = 0;
+    if (!e.ReadMem(base, &mz, 2) || mz != 0x5A4D || !e.ReadU32(base + 0x3C, lfanew) || !e.ReadU32(base + lfanew, pe) ||
+        pe != 0x00004550u)
+        return kErrorResourceDataNotFound;
+    const uint64_t opt = base + lfanew + 24;
+    uint16_t magic = 0;
+    if (!e.ReadMem(opt, &magic, 2) || (magic != 0x20B && magic != 0x10B)) return kErrorResourceDataNotFound;
+    const uint64_t dd = opt + (magic == 0x20B ? 112 : 96);
+    uint32_t num_dirs = 0, rva = 0, rsize = 0;
+    if (!e.ReadU32(opt + (magic == 0x20B ? 108 : 92), num_dirs) || num_dirs < 3 || !e.ReadU32(dd + 16, rva) ||
+        !e.ReadU32(dd + 20, rsize) || rva == 0 || rsize == 0)
+        return kErrorResourceDataNotFound;
+    const uint64_t rsrc = base + rva;
+    ResName t;
+    t.id = type;
+    uint32_t od = 0;
+    if (!FindResEntry(e, rsrc, 0, t, &od) || !(od & 0x80000000u)) return kErrorResourceTypeNotFound;
+    const uint32_t names = od & 0x7FFFFFFFu;
+    if (!FindResEntry(e, rsrc, names, name, &od) || !(od & 0x80000000u)) return kErrorResourceNameNotFound;
+    const uint32_t langs = od & 0x7FFFFFFFu;
+    uint32_t leaf = 0;
+    bool found = false;
+    for (uint32_t lang : {0u, 0x0409u}) {
+        ResName l;
+        l.id = lang;
+        if (FindResEntry(e, rsrc, langs, l, &leaf)) { found = true; break; }
+    }
+    if (!found) {   // the first language
+        uint16_t named = 0, ids = 0;
+        e.ReadMem(rsrc + langs + 12, &named, 2);
+        e.ReadMem(rsrc + langs + 14, &ids, 2);
+        if (named + ids == 0 || !e.ReadU32(rsrc + langs + 20, leaf)) return kErrorResourceLangNotFound;
+    }
+    if (leaf & 0x80000000u) return kErrorResourceDataNotFound;
+    uint32_t data_rva = 0, data_size = 0;
+    if (!e.ReadU32(rsrc + leaf, data_rva) || !e.ReadU32(rsrc + leaf + 4, data_size)) return kErrorResourceDataNotFound;
+    *data_va = base + data_rva;
+    *size = data_size;
+    return 0;
+}
+
+// LookupIconIdFromDirectoryEx(GRPICONDIR, fIcon TRUE, cx, cy, LR_DEFAULTCOLOR): the entry whose size
+// is closest to cx x cy (|dw| + |dh|; width / height 0 mean 256), then the one whose color depth is
+// closest to the screen's (32 bits). Wine user32/cursoricon.c CURSORICON_FindBestIcon (LoadIcon goes
+// through LR_DEFAULTSIZE: SM_CXICON x SM_CYICON) and CURSORICON_GetResIconEntry (0 = 256). 0: none.
+uint16_t BestIconId(const std::vector<uint8_t>& dir, uint32_t cx, uint32_t cy) {
+    if (dir.size() < 6) return 0;
+    const uint16_t type = static_cast<uint16_t>(dir[2] | (dir[3] << 8));
+    const uint16_t count = static_cast<uint16_t>(dir[4] | (dir[5] << 8));
+    if (type != 1 || count == 0 || dir.size() < 6u + 14u * count) return 0;
+    auto entry = [&](uint32_t i, uint32_t* w, uint32_t* h, uint32_t* bits, uint16_t* id) {
+        const uint8_t* p = dir.data() + 6 + 14 * i;
+        *w = p[0] ? p[0] : 256u;
+        *h = p[1] ? p[1] : 256u;
+        *bits = static_cast<uint32_t>(p[6] | (p[7] << 8));
+        if (*bits == 0 && p[2]) {   // wBitCount 0: from bColorCount
+            *bits = 1;
+            while ((1u << *bits) < p[2]) ++*bits;
+        }
+        *id = static_cast<uint16_t>(p[12] | (p[13] << 8));
+    };
+    auto diff = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
+    uint32_t best_size = UINT32_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t w, h, bits;
+        uint16_t id;
+        entry(i, &w, &h, &bits, &id);
+        best_size = std::min(best_size, diff(w, cx) + diff(h, cy));
+    }
+    uint32_t best_color = UINT32_MAX;
+    uint16_t best = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t w, h, bits;
+        uint16_t id;
+        entry(i, &w, &h, &bits, &id);
+        if (diff(w, cx) + diff(h, cy) != best_size) continue;
+        if (diff(bits, 32) < best_color) { best_color = diff(bits, 32); best = id; }
+    }
+    return best;
+}
 
 } // namespace
 
@@ -1595,12 +1744,56 @@ std::shared_ptr<X64Windowing> RegisterX64User32WindowShims(X64HybridExecutor& ex
         Ret(c.cpu, 0);
         return true;
     });
-    // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518).
+    // HICON LoadIconW(hInstance, lpIconName): system icons IDI_APPLICATION..IDI_SHIELD (32512..32518)
+    // for a NULL hInstance; otherwise the module's own icon, as Windows does it: FindResource
+    // (RT_GROUP_ICON = 14, name), LookupIconIdFromDirectoryEx at SM_CXICON x SM_CYICON (32 x 32),
+    // FindResource(RT_ICON = 3, that id) and CreateIconFromResourceEx (DIB or PNG image), shared
+    // (LR_SHARED: the same HICON for the same module and name). The image keeps its stored size
+    // (Windows would scale a non-32 x 32 pick to 32 x 32 when drawing it). A macOS window has no
+    // title bar icon (the Dock shows the .app's), so the icon is not handed to the host window.
     reg("LoadIconW", [A](Ctx& c) {
-        if (A(c, 0) == 0 && A(c, 1) >= 32512 && A(c, 1) <= 32518) { Ret(c.cpu, kIconBase + A(c, 1)); return true; }
-        c.s.LogOnce("pending: LoadIconW from module resources");
-        SetLastError(c.cpu, c.e, kErrorResourceTypeNotFound);
-        Ret(c.cpu, 0);
+        if (A(c, 0) == 0) {
+            const bool sys = A(c, 1) >= 32512 && A(c, 1) <= 32518;
+            if (!sys) SetLastError(c.cpu, c.e, kErrorResourceNameNotFound);
+            Ret(c.cpu, sys ? kIconBase + A(c, 1) : 0);
+            return true;
+        }
+        const ResName name = ResNameArg(c.e, A(c, 1));
+        const auto key = std::make_pair(A(c, 0), ResNameKey(name));
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            auto it = c.s.shared_icons.find(key);
+            if (it != c.s.shared_icons.end()) { Ret(c.cpu, it->second); return true; }
+        }
+        auto fail = [&c](uint32_t err) {
+            SetLastError(c.cpu, c.e, err);
+            Ret(c.cpu, 0);
+            return true;
+        };
+        uint64_t va = 0;
+        uint32_t size = 0;
+        uint32_t err = FindModuleResource(c.e, A(c, 0), 14, name, &va, &size);
+        if (err) return fail(err);
+        std::vector<uint8_t> dir(std::min<uint32_t>(size, 6u + 14u * 0xFFFFu));
+        if (dir.empty() || !c.e.ReadMem(va, dir.data(), dir.size())) return fail(kErrorResourceDataNotFound);
+        ResName icon;
+        icon.id = BestIconId(dir, 32, 32);
+        if (!icon.id) return fail(kErrorResourceNameNotFound);
+        err = FindModuleResource(c.e, A(c, 0), 3, icon, &va, &size);
+        if (err) return fail(err);
+        std::vector<uint8_t> bits(std::min<uint32_t>(size, 4u << 20));
+        auto cur = std::make_shared<DecodedWinCursor>();
+        if (bits.empty() || !c.e.ReadMem(va, bits.data(), bits.size()) ||
+            !DecodeIconResource(bits.data(), bits.size(), true, *cur)) {
+            c.s.LogOnce("pending: LoadIconW icon image format not decoded (interlaced PNG?)");
+            return fail(kErrorInvalidData);
+        }
+        const uint64_t h = c.s.w->cursor.AddImage(std::move(cur));
+        {
+            std::lock_guard<std::mutex> lock(c.s.mu);
+            c.s.shared_icons.emplace(key, h);
+        }
+        Ret(c.cpu, h);
         return true;
     });
     // gdi32 (stock objects, palettes, bitmaps, DCs, blits, text state) lives in x64_shims_gdi32.cpp.
