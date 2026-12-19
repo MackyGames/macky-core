@@ -1,5 +1,6 @@
 #include "macky/image_snapshot.hpp"
 #include "macky/win32_system.hpp"
+#include "macky/window_layer.hpp"
 #include "macky/x64_recomp/pe64_loader.hpp"
 #include "macky/x64_recomp/x64_d3d12_bridge.hpp"
 #include "macky/x64_recomp/x64_exceptions.hpp"
@@ -11,17 +12,22 @@
 #include "macky/x64_recomp/x64_shims_locale.hpp"
 #include "macky/x64_recomp/x64_shims_iphlpapi.hpp"
 #include "macky/x64_recomp/x64_shims_sysinfo.hpp"
+#include "macky/x64_recomp/x64_shims_user32_windows.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
 
+#include <SDL.h>
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cmath>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <filesystem>
@@ -5052,6 +5058,48 @@ void TestAomRetoldPrologue() {
     // Diagnostics: MACKY_X64_AOM_D3D12=1 registers the headless DXGI/D3D12 bridge, to look past dxgi.dll!CreateDXGIFactory
     // (the first graphics import AoM reaches, ~9.87G steps). Off by default: the asserted budgets below never reach it.
     std::shared_ptr<macky::X64D3d12Bridge> d3d12_bridge;
+    struct SdlWindowHost {
+        struct Entry { SDL_Window* win = nullptr; SDL_MetalView view = nullptr; void* layer = nullptr; };
+        bool active = false;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> queue;
+        std::map<uint64_t, Entry> windows;
+
+        void RunOnMain(std::function<void()> fn) {
+            bool done = false;
+            std::condition_variable done_cv;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                queue.push_back([&]() {
+                    fn();
+                    std::lock_guard<std::mutex> lk2(mu);
+                    done = true;
+                    done_cv.notify_one();
+                });
+            }
+            cv.notify_one();
+            std::unique_lock<std::mutex> lk(mu);
+            done_cv.wait(lk, [&]() { return done; });
+        }
+        void Drain() {
+            std::deque<std::function<void()>> todo;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                todo.swap(queue);
+            }
+            for (auto& f : todo) f();
+        }
+        void Cleanup() {
+            for (auto& [h, e] : windows) {
+                if (e.view) SDL_Metal_DestroyView(e.view);
+                if (e.win) SDL_DestroyWindow(e.win);
+            }
+            windows.clear();
+            if (active) { SDL_Quit(); active = false; }
+        }
+    } sdl_host;
+    const bool use_window = std::getenv("MACKY_X64_AOM_WINDOW") != nullptr;
     if (std::getenv("MACKY_X64_AOM_D3D12")) {
         // Model a realistic 3.0 GHz CPU (3000 steps/us, matching RDTSC) instead of the 100 MHz test default,
         // so AoM's anti-tamper periodic watchdogs (ACR:4, TMC:10001) don't time out during multi-billion-step
@@ -5063,7 +5111,74 @@ void TestAomRetoldPrologue() {
         }
         ex.SetStepsPerMicrosecond(spu);
         if (!std::getenv("MACKY_X64_IMPORT_LOG")) ex.SetImportLogging(false);
-        d3d12_bridge = macky::RegisterX64D3d12Bridge(ex);
+        macky::X64D3d12BridgeConfig d3d12_cfg;
+        if (const char* sc = std::getenv("MACKY_X64_SHADER_CACHE"); sc && *sc) d3d12_cfg.shader_cache_dir = sc;
+        if (use_window) {
+            if (SDL_Init(SDL_INIT_VIDEO) == 0) {
+                sdl_host.active = true;
+                auto win = macky::X64WindowingOf(ex);
+                if (win) {
+                    macky::win32wnd::HostWindowHooks hooks;
+                    hooks.create = [&sdl_host](const macky::win32wnd::HostWindowDesc& d) -> void* {
+                        void* layer = nullptr;
+                        sdl_host.RunOnMain([&]() {
+                            const int w = d.client_width > 0 ? d.client_width : (d.width > 0 ? d.width : 1280);
+                            const int h = d.client_height > 0 ? d.client_height : (d.height > 0 ? d.height : 720);
+                            const char* title = d.title_utf8.empty() ? "Age of Mythology: Retold" : d.title_utf8.c_str();
+                            SDL_Window* sw = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
+                                                              SDL_WINDOW_METAL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                            if (sw) {
+                                SDL_MetalView mv = SDL_Metal_CreateView(sw);
+                                layer = macky::FindWindowMetalLayer(sw);
+                                sdl_host.windows[d.hwnd] = {sw, mv, layer};
+                                std::fprintf(stderr, "[x64 window] created SDL2 Metal window %dx%d '%s' (hwnd=0x%llx, layer=%p)\n",
+                                             w, h, title, (unsigned long long)d.hwnd, layer);
+                                std::fflush(stderr);
+                            }
+                        });
+                        return layer;
+                    };
+                    hooks.move = [&sdl_host](uint64_t hwnd, int32_t, int32_t, int32_t w, int32_t h, int32_t cw, int32_t ch) {
+                        sdl_host.RunOnMain([&]() {
+                            auto it = sdl_host.windows.find(hwnd);
+                            if (it != sdl_host.windows.end() && it->second.win)
+                                SDL_SetWindowSize(it->second.win, cw > 0 ? cw : w, ch > 0 ? ch : h);
+                        });
+                    };
+                    hooks.show = [&sdl_host](uint64_t hwnd, bool visible) {
+                        sdl_host.RunOnMain([&]() {
+                            auto it = sdl_host.windows.find(hwnd);
+                            if (it != sdl_host.windows.end() && it->second.win) {
+                                if (visible) SDL_ShowWindow(it->second.win);
+                                else SDL_HideWindow(it->second.win);
+                            }
+                        });
+                    };
+                    hooks.set_title = [&sdl_host](uint64_t hwnd, const std::string& title) {
+                        sdl_host.RunOnMain([&]() {
+                            auto it = sdl_host.windows.find(hwnd);
+                            if (it != sdl_host.windows.end() && it->second.win)
+                                SDL_SetWindowTitle(it->second.win, title.c_str());
+                        });
+                    };
+                    hooks.destroy = [&sdl_host](uint64_t hwnd) {
+                        sdl_host.RunOnMain([&]() {
+                            auto it = sdl_host.windows.find(hwnd);
+                            if (it != sdl_host.windows.end()) {
+                                if (it->second.view) SDL_Metal_DestroyView(it->second.view);
+                                if (it->second.win) SDL_DestroyWindow(it->second.win);
+                                sdl_host.windows.erase(it);
+                            }
+                        });
+                    };
+                    win->SetHost(std::move(hooks));
+                    d3d12_cfg.layer_for_hwnd = [win](uint64_t hwnd) { return win->LayerForHwnd(hwnd); };
+                }
+            } else {
+                std::fprintf(stderr, "[x64 window] SDL_Init failed: %s (falling back to headless)\n", SDL_GetError());
+            }
+        }
+        d3d12_bridge = macky::RegisterX64D3d12Bridge(ex, d3d12_cfg);
     } else {
         // Fixed values for __security_init_cookie (deterministic cookie for the asserts below).
         // Never override under MACKY_X64_AOM_D3D12=1: freezing QPC/FileTime while NtQPC/KUSER advance trips anti-tamper TMC.
@@ -5087,7 +5202,29 @@ void TestAomRetoldPrologue() {
     if (std::getenv("MACKY_X64_RIP_HISTORY")) ex.EnableRipHistory(40);
     macky::SetX64ExceptionTrace(ex, true, 256, std::getenv("MACKY_X64_EXCEPTIONS") != nullptr);
     const char* budget_env = std::getenv("MACKY_X64_AOM_STEPS"); // diagnostics: look past the asserted budget
-    X64RunResult r = ex.RunFromEntry(budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000);
+    const uint64_t step_budget = budget_env ? std::strtoull(budget_env, nullptr, 10) : 1500000000;
+    X64RunResult r;
+    if (sdl_host.active) {
+        std::atomic<bool> guest_done{false};
+        std::thread guest_thread([&]() {
+            r = ex.RunFromEntry(step_budget);
+            guest_done.store(true, std::memory_order_release);
+            sdl_host.cv.notify_one();
+        });
+        while (!guest_done.load(std::memory_order_acquire)) {
+            sdl_host.Drain();
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_QUIT) ex.RequestStop();
+            }
+            SDL_Delay(8);
+        }
+        sdl_host.Drain();
+        guest_thread.join();
+        sdl_host.Cleanup();
+    } else {
+        r = ex.RunFromEntry(step_budget);
+    }
     std::printf("[x64_hybrid] AoMRT_s.exe: stop=%s steps=%llu rip=0x%llx (%s) %s\n", macky::X64StopReasonName(r.reason),
                 static_cast<unsigned long long>(r.steps), static_cast<unsigned long long>(r.rip),
                 ex.Memory().SegmentName(r.rip).c_str(), r.error.c_str());
