@@ -5380,6 +5380,13 @@ void TestAomRetoldPrologue() {
                     static_cast<unsigned long long>(r.import_return_address));
     }
 
+    // A diagnostic run with its own budget (MACKY_X64_AOM_STEPS) stops wherever that budget ends: the asserts below
+    // are calibrated to the default budget, and an abort() there only opens a crash dialog on the Mac.
+    if (budget_env) {
+        std::printf("[x64_hybrid] calibration asserts skipped (MACKY_X64_AOM_STEPS)\n");
+        return;
+    }
+
     // __security_init_cookie ran to completion: new cookie and its complement.
     assert(ex.ReadU64(kCookieVa, cookie));
     uint64_t complement = 0;
@@ -8891,6 +8898,7 @@ int main(int argc, char** argv) {
     // `test_x64_hybrid aom` runs only the slow AoMRT_s.exe cases; no argument runs everything else.
     if (argc > 1 && std::string(argv[1]) == "aom") {
         TestAomRetoldPrologue();
+        if (std::getenv("MACKY_X64_AOM_STEPS")) return 0; // diagnostic run: the calibrated clock-flag budget is skipped too
         TestAomClockFlag();
         std::cout << "[x64_hybrid] aom tests passed" << std::endl;
         return 0;
