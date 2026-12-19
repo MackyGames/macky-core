@@ -111,6 +111,39 @@ bool ToPrimitive(D3D_PRIMITIVE_TOPOLOGY t, GpuPrimitive* out) {
     }
 }
 
+// The IA topology of a draw with an emulation PSO as IRRuntimePrimitiveType (*out). Null when it
+// fits the PSO, else the drop reason: a tessellation PSO takes an N-control-point patch list with N
+// = the hull shader's input control points (the runtime maps every patch list to its triangle
+// value); a GS PSO takes the topologies of its input primitive (D3D12 leaves other pairings
+// undefined; the debug layer reports them).
+const char* EmulatedPrimitive(D3D_PRIMITIVE_TOPOLOGY t, const D3D12PipelineState& pso, uint8_t* out) {
+    if (pso.ControlPoints()) {
+        if (t != static_cast<uint32_t>(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + pso.ControlPoints() - 1)
+            return "IA topology is not the patch list of the hull shader's control point count";
+        *out = 3;
+        return nullptr;
+    }
+    // IRInputPrimitive of the GS: 1 point, 2 line, 3 triangle, 6 line adj, 7 triangle adj.
+    uint8_t prim = 0;
+    uint32_t input = 0;
+    switch (t) {
+        case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: prim = 0, input = 1; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST: prim = 1, input = 2; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP: prim = 2, input = 2; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: prim = 3, input = 3; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP: prim = 4, input = 3; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ: prim = 5, input = 6; break;
+        case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ: prim = 7, input = 6; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ: prim = 6, input = 7; break;
+        case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ:
+            return "triangle strip with adjacency has no geometry emulation in Metal Shader Converter";
+        default: return "primitive topology not set or not valid for a geometry shader";
+    }
+    if (pso.GeometryInputPrimitive() != input) return "IA topology does not match the geometry shader input primitive";
+    *out = prim;
+    return nullptr;
+}
+
 D3D12_PRIMITIVE_TOPOLOGY_TYPE TypeOf(GpuPrimitive p) {
     switch (p) {
         case GpuPrimitive::Points: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
@@ -217,6 +250,8 @@ constexpr uint32_t kRootConstBytes = kMaxRoot32BitConstants * 4u;
 // 4, kIRArgumentBufferUniformsBindPoint 5). This header stays free of the converter's headers.
 constexpr uint32_t kMscHeapBindPoint[2] = {0, 1};
 constexpr uint32_t kMscArgumentBufferBindPoint = 2;
+constexpr uint32_t kMscHullDomainArgumentBufferBindPoint = 3;
+constexpr uint32_t kMscVertexBuffersBindPoint = 6;   // kIRVertexBufferBindPoint: IRRuntimeVertexBuffers (emulation)
 constexpr uint32_t kMscDrawArgumentsBindPoint = 4;
 constexpr uint32_t kMscUniformsBindPoint = 5;
 
@@ -1081,10 +1116,15 @@ bool D3D12GraphicsCommandList::PrepareDraw() {
     // D3D12 has no default viewport/scissor and the scissor test is always on: with none set
     // the hardware rasterizes nothing.
     if (!has_viewport_ || !has_scissor_) return skip("viewport or scissor rect not set");
-    GpuPrimitive prim;
-    if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
-    GpuPipeline* p = pso_->Pipeline(prim);
-    if (!p) return skip("topology does not match the PSO topology type, or pipeline build failed");
+    GpuPipeline* p = pso_->EmulationPipeline();
+    if (p) {
+        if (const char* bad = EmulatedPrimitive(topology_, *pso_, &emu_primitive_)) return skip(bad);
+    } else {
+        GpuPrimitive prim;
+        if (!ToPrimitive(topology_, &prim)) return skip("primitive topology not set or unsupported");
+        p = pso_->Pipeline(prim);
+        if (!p) return skip("topology does not match the PSO topology type, or pipeline build failed");
+    }
     FlushBarriers();
     if (!EnsurePass()) return skip("no render target bound");
     if (scissor_.right <= scissor_.left || scissor_.bottom <= scissor_.top) return skip("empty scissor rect");
@@ -1137,6 +1177,9 @@ void D3D12GraphicsCommandList::BindConverterArguments() {
         GpuAllocation a = list_->Ring().Allocate(bytes, 16);
         std::memcpy(a.cpu, graphics_.args, bytes);
         list_->SetBuffer(kVF, kMscArgumentBufferBindPoint, a.gpu_address);
+        // Emulated hull and domain stages read the same root arguments at
+        // kIRArgumentBufferHullDomainBindPoint (3) of the object / mesh stages.
+        list_->SetBuffer(kStageObject | kStageMesh, kMscHullDomainArgumentBufferBindPoint, a.gpu_address);
         graphics_.dirty = false;
         ++argument_uploads_;
     }
@@ -1168,10 +1211,43 @@ void D3D12GraphicsCommandList::BindDrawParams(bool indexed, uint32_t count, uint
     list_->SetBuffer(kStageVertex, kMscUniformsBindPoint, a.gpu_address + 32);
 }
 
+void D3D12GraphicsCommandList::EncodeEmulatedDraw(bool indexed, uint32_t count, uint32_t instances, uint32_t start,
+                                                  int32_t base_vertex, bool index32, uint32_t start_instance) {
+    // IRRuntimeVertexBuffers (31 x {address, length, stride}) for the stage-in function, which
+    // fetches by D3D12 input slot; the object stage reads it at kIRVertexBufferBindPoint.
+    struct VertexBuffer {
+        uint64_t address;
+        uint32_t length;
+        uint32_t stride;
+    };
+    static_assert(sizeof(VertexBuffer) == 16, "IRRuntimeVertexBuffer layout");
+    GpuAllocation vb = list_->Ring().Allocate(sizeof(VertexBuffer) * 31, 16);
+    auto* out = static_cast<VertexBuffer*>(vb.cpu);
+    std::memset(out, 0, sizeof(VertexBuffer) * 31);
+    for (uint32_t s = 0; s < kMaxVertexStreams; ++s)
+        out[s] = {vbs_[s].BufferLocation, vbs_[s].SizeInBytes, vbs_[s].StrideInBytes};
+    gpu::GpuEmulatedDraw d;
+    d.primitive = emu_primitive_;
+    d.indexed = indexed;
+    d.index32 = index32;
+    d.count = count;
+    d.instances = instances;
+    d.start = start;
+    d.base_vertex = base_vertex;
+    d.base_instance = start_instance;
+    d.index_buffer = indexed ? ib_.BufferLocation : 0;
+    d.vertex_buffers = vb.gpu_address;
+    list_->DrawEmulated(d);
+}
+
 void D3D12GraphicsCommandList::DrawInstanced(uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex,
                                              uint32_t start_instance) {
     if (!Recording("DrawInstanced") || !vertex_count || !instance_count) return;
     if (!PrepareDraw()) return;
+    if (pso_->EmulationPipeline()) {
+        EncodeEmulatedDraw(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
+        return;
+    }
     if (pso_->FromMetallib())
         BindDrawParams(false, vertex_count, instance_count, start_vertex, 0, false, start_instance);
     list_->Draw(start_vertex, vertex_count, instance_count, start_instance);
@@ -1191,6 +1267,10 @@ void D3D12GraphicsCommandList::DrawIndexedInstanced(uint32_t index_count, uint32
         return;
     }
     if (!PrepareDraw()) return;
+    if (pso_->EmulationPipeline()) {
+        EncodeEmulatedDraw(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
+        return;
+    }
     if (pso_->FromMetallib())
         BindDrawParams(true, index_count, instance_count, start_index, base_vertex, index32, start_instance);
     const uint64_t addr = ib_.BufferLocation + uint64_t(start_index) * (index32 ? 4u : 2u);
@@ -1288,6 +1368,10 @@ void D3D12GraphicsCommandList::ExecuteIndirect(const D3D12IndirectSignature& sig
     if (dispatch) {
         if (!PrepareDispatch()) return;
         for (uint32_t i = 0; i < max_count; ++i) list_->DispatchIndirect(base + i * step);
+        return;
+    }
+    if (pso_ && pso_->EmulationPipeline()) {
+        Drop("ExecuteIndirect with a hull/domain/geometry PSO: indirect emulated draws are not implemented");
         return;
     }
     if (!PrepareDraw()) return;
@@ -2451,31 +2535,17 @@ constexpr uint32_t kMscStageInAttributeBase = 11;
 
 } // namespace
 
-bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuPipelineDesc* out,
-                                            std::string* why) {
+namespace {
+
+// Render targets, blending, sample count and depth format of a metallib PSO (plain or emulated).
+bool BuildOutputState(const D3D12PsoState& s, GpuPipelineDesc& pd, std::string* why) {
     auto fail = [why](std::string w) {
         if (why) *why = std::move(w);
         return false;
     };
-    const D3D12PsoState& s = d.state;
-    if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
-    if (d.other_stages) return fail("hull/domain/geometry stages not implemented in the gpu core");
-    if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
     if (s.num_render_targets > kMaxRenderTargets) return fail("more than 8 render targets");
     if (s.sample_count > 1) return fail("MSAA pipelines are not supported yet");
     if (s.alpha_to_coverage) return fail("AlphaToCoverageEnable is not supported yet");
-
-    GpuCompiler& comp = gpu_->Compiler();
-    GpuPipelineDesc pd;
-    if (!comp.LoadLibrary(d.vs->metallib.data(), d.vs->metallib.size(), d.vs->entry.c_str(), d.vs->hash))
-        return fail("vertex metallib rejected by Metal");
-    pd.vertex_shader = d.vs->hash;
-    if (d.ps && d.ps->ok) {
-        if (!comp.LoadLibrary(d.ps->metallib.data(), d.ps->metallib.size(), d.ps->entry.c_str(), d.ps->hash))
-            return fail("pixel metallib rejected by Metal");
-        pd.fragment_shader = d.ps->hash;
-    }
-
     pd.color_count = static_cast<uint8_t>(s.num_render_targets);
     pd.sample_count = 1;
     for (uint32_t i = 0; i < s.num_render_targets; ++i) {
@@ -2500,6 +2570,33 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
         pd.depth_stencil_format = dxgi::ToGpuFormat(static_cast<DXGI_FORMAT>(s.dsv_format));
         if (pd.depth_stencil_format != GpuFormat::D32Float && pd.depth_stencil_format != GpuFormat::D32Float_S8)
             return fail("unsupported DSV format " + std::to_string(s.dsv_format));
+    }
+    return true;
+}
+
+} // namespace
+
+bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuPipelineDesc* out,
+                                            std::string* why) {
+    auto fail = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    const D3D12PsoState& s = d.state;
+    if (s.compute) return fail("compute pipelines are built by CreatePipelineStateFromMetallib, not prepared");
+    if (d.other_stages) return fail("hull/domain/geometry PSOs are emulation pipelines (BuildEmulationPipelineDesc)");
+    if (!d.vs || !d.vs->ok) return fail("vertex shader missing");
+
+    GpuCompiler& comp = gpu_->Compiler();
+    GpuPipelineDesc pd;
+    if (!BuildOutputState(s, pd, why)) return false;
+    if (!comp.LoadLibrary(d.vs->metallib.data(), d.vs->metallib.size(), d.vs->entry.c_str(), d.vs->hash))
+        return fail("vertex metallib rejected by Metal");
+    pd.vertex_shader = d.vs->hash;
+    if (d.ps && d.ps->ok) {
+        if (!comp.LoadLibrary(d.ps->metallib.data(), d.ps->metallib.size(), d.ps->entry.c_str(), d.ps->hash))
+            return fail("pixel metallib rejected by Metal");
+        pd.fragment_shader = d.ps->hash;
     }
 
     // Vertex inputs the shader reads, matched to input elements by semantic.
@@ -2537,6 +2634,81 @@ bool D3D12Device::BuildMetallibPipelineDesc(const D3D12MetallibPipelineDesc& d, 
     return true;
 }
 
+bool D3D12Device::BuildEmulationPipelineDesc(const D3D12MetallibPipelineDesc& d, GpuEmulationPipelineDesc* out,
+                                             std::string* why) {
+    auto fail = [why](std::string w) {
+        if (why) *why = std::move(w);
+        return false;
+    };
+    const D3D12PsoState& s = d.state;
+    if (s.compute || !d.other_stages) return fail("not a hull/domain/geometry PSO");
+    auto emulated = [](const DxilTranslation* t) { return t && t->ok && t->emulated; };
+    if (!emulated(d.vs) || d.vs->stage_in_metallib.empty())
+        return fail("vertex shader not converted for geometry/tessellation emulation");
+    if ((d.hs != nullptr) != (d.ds != nullptr)) return fail("hull and domain shaders come together");
+    if (d.hs && (!emulated(d.hs) || !emulated(d.ds))) return fail("hull/domain shader not converted for emulation");
+    if (d.gs && !emulated(d.gs)) return fail("geometry shader not converted for emulation");
+    if (!d.hs && !d.gs) return fail("no hull/domain/geometry shader");
+    if (d.ps && d.ps->ok && !d.ps->emulated) return fail("pixel shader not converted for emulation");
+    // D3D12 rule: a PSO with a hull shader takes PATCH topology type, and only such a PSO does.
+    if ((d.hs != nullptr) != (s.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH))
+        return fail("PATCH topology type goes with a hull shader and only with one");
+
+    GpuEmulationPipelineDesc e;
+    if (!BuildOutputState(s, e.base, why)) return false;
+    GpuCompiler& comp = gpu_->Compiler();
+    auto load = [&](const std::vector<uint8_t>& lib, const char* entry, uint64_t hash) {
+        return comp.LoadLibrary(lib.data(), lib.size(), entry, hash) != nullptr;
+    };
+    if (!load(d.vs->metallib, d.vs->entry.c_str(), d.vs->hash))
+        return fail("vertex (object) metallib rejected by Metal");
+    e.base.vertex_shader = d.vs->hash;
+    // The stage-in library is keyed by its VS translation (whose key holds the input layout).
+    e.stage_in = HashBytesFnv1a(&d.vs->hash, sizeof(d.vs->hash)) ^ 0x73746167652d696eull;   // "stage-in"
+    if (!load(d.vs->stage_in_metallib, "irconverter_stage_in_shader", e.stage_in))
+        return fail("stage-in metallib rejected by Metal");
+    if (d.ps && d.ps->ok) {
+        if (!load(d.ps->metallib, d.ps->entry.c_str(), d.ps->hash)) return fail("pixel metallib rejected by Metal");
+        e.base.fragment_shader = d.ps->hash;
+    }
+    e.vs_output_size = d.vs->emulation.vs_output_size;
+    if (!e.vs_output_size) return fail("vertex shader output size unknown");
+    if (d.hs) {
+        const DxilEmulationInfo& h = d.hs->emulation;
+        const DxilEmulationInfo& ds = d.ds->emulation;
+        // What IRRuntimeValidateTessellationPipeline checks: the HS output control points are the
+        // DS input ones (D3D12 refuses mismatched signatures at PSO creation too).
+        if (h.hs_output_control_points != ds.ds_input_control_points ||
+            h.hs_output_control_point_size != ds.ds_input_control_point_size ||
+            h.hs_patch_constants_size != ds.ds_patch_constants_size)
+            return fail("hull outputs do not match domain inputs");
+        if (!h.hs_input_control_points || !h.hs_patches_per_object_tg || !h.hs_object_threads_per_patch)
+            return fail("hull reflection incomplete");
+        if (!load(d.hs->metallib, "irconverter_hull_shader", d.hs->hash)) return fail("hull metallib rejected by Metal");
+        if (!load(d.ds->metallib, "irconverter_dxil_domain_shader", d.ds->hash))
+            return fail("domain metallib rejected by Metal");
+        e.hull = d.hs->hash;
+        e.domain = d.ds->hash;
+        e.hs_patches_per_object_tg = h.hs_patches_per_object_tg;
+        e.hs_input_control_points = h.hs_input_control_points;
+        e.hs_object_threads_per_patch = h.hs_object_threads_per_patch;
+        e.max_tess_factor = h.hs_max_tessellation_factor;
+        e.tess_output_primitive = static_cast<uint8_t>(h.hs_output_primitive);
+        e.max_input_prims_per_mesh_tg = ds.ds_max_input_prims_per_mesh_tg;
+        if (!e.tess_output_primitive || e.tess_output_primitive > 4) return fail("tessellator output primitive unknown");
+    }
+    if (d.gs) {
+        if (!load(d.gs->metallib, d.gs->entry.c_str(), d.gs->hash))
+            return fail("geometry metallib rejected by Metal");
+        e.geometry = d.gs->hash;
+        e.max_input_prims_per_mesh_tg = d.gs->emulation.gs_max_input_prims_per_mesh_tg;
+        e.gs_instance_count = std::max(1u, d.gs->emulation.gs_instance_count);
+    }
+    if (!e.max_input_prims_per_mesh_tg) return fail("mesh threadgroup primitive count unknown");
+    *out = e;
+    return true;
+}
+
 std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib(const D3D12MetallibPipelineDesc& d) {
     const auto type = static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(d.state.topology_type);
     if (d.state.compute) {
@@ -2564,9 +2736,11 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
     }
     std::string why;
     GpuPipelineDesc pd;
-    if (!BuildMetallibPipelineDesc(d, &pd, &why)) return CreateUnusablePipelineState(d.state.compute != 0, type, why);
+    GpuEmulationPipelineDesc ed;
+    if (d.other_stages ? !BuildEmulationPipelineDesc(d, &ed, &why) : !BuildMetallibPipelineDesc(d, &pd, &why))
+        return CreateUnusablePipelineState(d.state.compute != 0, type, why);
     std::unique_ptr<D3D12PipelineState> pso(new D3D12PipelineState(gpu_->Compiler()));
-    pso->desc_ = pd;
+    pso->desc_ = d.other_stages ? ed.base : pd;
     pso->topology_type_ = type;
     pso->metallib_ = true;
     if (d.root_signature)
@@ -2609,6 +2783,16 @@ std::unique_ptr<D3D12PipelineState> D3D12Device::CreatePipelineStateFromMetallib
     // (GpuCompiler::SetCompileGuard), so this build and the prepare step share it; a key it skips
     // makes the PSO unusable with the remembered reason ("crashed compiler (remembered)").
     std::string build_why;
+    if (d.other_stages) {
+        // One mesh pipeline serves every IA topology of the type (the topology reaches the object
+        // stage at each draw, IRRuntimeDrawInfo).
+        pso->emulation_ = gpu_->Compiler().GetEmulationPipeline(ed, &build_why);
+        pso->control_points_ = ed.hs_input_control_points;
+        pso->gs_input_primitive_ = d.gs ? d.gs->emulation.gs_input_primitive : 0u;
+        if (!pso->emulation_)
+            pso->unusable_reason_ = build_why.empty() ? std::string("gpu emulation pipeline build failed") : build_why;
+        return pso;
+    }
     if (!pso->Pipeline(pd.topology, &build_why)) {
         pso->unusable_reason_ = build_why.empty() ? std::string("gpu pipeline build failed") : build_why;
         return pso;
