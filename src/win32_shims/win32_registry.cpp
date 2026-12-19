@@ -759,6 +759,23 @@ void SeedWindowsRegistry(const WindowsRegistryIdentity& id) {
         SetValue(k, "InstalledVersion", REG_BINARY, {0, 0, 0, 9, 0, 0, 0, 0});
         RegCloseKey(k);
     }
+    // The adapter's own subkey, as Windows 10 writes one per GPU (and Wine's win32u since MR 9432:
+    // AdapterLuid, DriverVersion, Description, DeviceId, VendorId). Same identity as DXGI and
+    // D3DKMT: the LUID a game matches against IDXGIAdapter::GetDesc, the Apple vendor and DeviceId,
+    // and the display class key's driver version packed like D3D9's LARGE_INTEGER.
+    if (HKEY k = SeedKey(DirectXAdapterKey().c_str())) {
+        auto seed_qword = [k](const char* name, uint64_t v) {
+            std::vector<BYTE> b(8);
+            std::memcpy(b.data(), &v, 8);
+            SetValue(k, name, REG_QWORD, std::move(b));
+        };
+        seed_qword("AdapterLuid", id.gpu_luid);
+        seed_qword("DriverVersion", AdapterDriverVersionQuad());
+        SeedSz(k, "Description", id.gpu_name);
+        SeedDword(k, "VendorId", id.gpu_vendor_id);
+        SeedDword(k, "DeviceId", id.gpu_device_id);
+        RegCloseKey(k);
+    }
     // Direct3D: on a clean Windows 10 22H2 the key exists. The values the D3D runtime reads there
     // (LoadDebugRuntime, DisableMMX, FlipNoVsync, ...) are absent unless a developer tool sets them,
     // and absent means the runtime default, so the key stays empty.
@@ -897,6 +914,9 @@ WindowsRegistryIdentity DefaultWindowsRegistryIdentity(WindowsGuestArch arch) {
     const GpuAdapterIdentity& gpu = HostGpuAdapterIdentity();
     id.gpu_name = gpu.name;
     id.gpu_vendor_id = gpu.vendor_id;
+    id.gpu_device_id = gpu.device_id;
+    id.gpu_luid = (static_cast<uint64_t>(static_cast<uint32_t>(dxgi::kAdapterLuid.HighPart)) << 32) |
+                  dxgi::kAdapterLuid.LowPart;
     return id;
 }
 
@@ -921,6 +941,8 @@ std::string AdapterDeviceIdentifierString() {
                   g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
     return buf;
 }
+
+std::string DirectXAdapterKey() { return "SOFTWARE\\Microsoft\\DirectX\\" + AdapterDeviceIdentifierString(); }
 
 long GpuVendorOverride() {
     static const long vendor = [] {

@@ -66,6 +66,13 @@ uint64_t ProcessPhysFootprint();
 // (D3DKMTEnumAdapters2/3, x64_d3d12_bridge) pointing at the same adapter.
 constexpr LUID kAdapterLuid{0x00004D4Bu, 0};
 
+// DXGI_ADAPTER_DESC1::DeviceId of an Apple GPU. Metal publishes no PCI device id, and a game that
+// reads 0 calls the GPU unknown (AoM Retold's checkMinimumSpec). A stable FNV-1a of the adapter's
+// name, low 16 bits, never 0: the same Mac always reports the same id, it tells the GPUs apart and
+// it borrows no other vendor's device id. Every API that names the adapter (DXGI, D3DKMT, D3D9,
+// the registry) reads it through DxgiAdapter / HostGpuAdapterIdentity.
+uint32_t AppleGpuDeviceId(const std::string& name);
+
 // ---- Outputs: the Mac's displays, main display first ---------------------------------------
 // EnumerateOutputs() is the single display source of the x64 runtime: IDXGIOutput here and the
 // user32 monitor shims (MonitorFrom*, GetMonitorInfo*, EnumDisplayMonitors, GetSystemMetrics) read

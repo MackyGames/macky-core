@@ -364,9 +364,20 @@ void WaitForVBlank(const DxgiOutputInfo& o) {
 // DxgiAdapter
 // ================================================================================================
 
+uint32_t AppleGpuDeviceId(const std::string& name) {
+    uint32_t h = 2166136261u;   // FNV-1a 32
+    for (unsigned char ch : name) {
+        h ^= ch;
+        h *= 16777619u;
+    }
+    const uint32_t id = h & 0xFFFFu;
+    return id ? id : 1u;
+}
+
 DxgiAdapter::DxgiAdapter(const gpu::GpuDevice& device) : name_(device.Name()) {
     Utf8ToUtf16(name_, desc_.Description, sizeof(desc_.Description) / sizeof(desc_.Description[0]));
     desc_.VendorId = kApplePciVendor;
+    desc_.DeviceId = AppleGpuDeviceId(name_);
     // Unified memory reported as an integrated GPU (SplitAdapterMemory): dedicated + shared =
     // recommendedMaxWorkingSetSize, never the RAM twice.
     working_set_ = device.RecommendedWorkingSet();

@@ -270,21 +270,6 @@ using Impl = std::map<std::string, Body>;
 // PCI vendor of Apple Inc. (the Mac's GPU): the id every API reports, never another brand
 // (Esteban's rule: never fake NVIDIA/AMD, MACKY_DXGI_VENDOR is for tests only).
 constexpr uint32_t kApplePciVendorId = 0x106Bu;
-// DeviceId of an Apple GPU. Metal publishes no PCI device id (win32_registry.hpp,
-// GpuAdapterIdentity::device_id), so DxgiAdapter leaves it 0 and a game reading it sees
-// "unknown GPU" (AoM Retold's checkMinimumSpec: "Unknown GPU Vendor (VendorId=0, DeviceID=0)").
-// A stable FNV-1a of the adapter's name: the same Mac always reports the same id, it tells the
-// GPUs apart, and it does not borrow another vendor's device id.
-uint32_t AppleDeviceId(const std::string& name) {
-    uint32_t h = 2166136261u;   // FNV-1a 32
-    for (unsigned char c : name) {
-        h ^= c;
-        h *= 16777619u;
-    }
-    const uint32_t id = h & 0xFFFFu;
-    return id ? id : 1u;   // never 0
-}
-
 // Apple's AGX GPU falls off a scheduling cliff around 48-64 in-flight command buffers: queueing
 // several frames of them stalls the driver (BareMetalVI #1035,
 // knowledge/baremetalvi/metal-residency-and-encoding.md). The bridge only reports crossing it at
@@ -532,7 +517,7 @@ private:
     void AdapterDesc(const Obj& a, dxgi::DXGI_ADAPTER_DESC1& d) {
         a.adapter->GetDesc1(&d);
         if (!d.VendorId) d.VendorId = kApplePciVendorId;
-        if (!d.DeviceId) d.DeviceId = AppleDeviceId(a.adapter->Name());
+        if (!d.DeviceId) d.DeviceId = dxgi::AppleGpuDeviceId(a.adapter->Name());
         if (const long vendor = GpuVendorOverride(); vendor >= 0) d.VendorId = static_cast<uint32_t>(vendor);
     }
     D3D12Resource* HostResource(uint64_t va) {
