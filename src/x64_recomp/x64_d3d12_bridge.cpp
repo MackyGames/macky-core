@@ -3303,6 +3303,39 @@ Impl Bridge::ListImpl() {
                                  rects.empty() ? nullptr : rects.data());
         return 0;
     };
+    // ClearUnorderedAccessViewUint / Float(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource,
+    // Values[4], NumRects, pRects): both handles are 8-byte structs passed by value. The CPU handle
+    // must be a slot of a live CBV_SRV_UAV heap (it is what the clear reads).
+    for (const bool is_float : {false, true}) {
+        const char* name = is_float ? "ClearUnorderedAccessViewFloat" : "ClearUnorderedAccessViewUint";
+        m[name] = [this, L, is_float, name](X64HybridExecutor& e) -> uint64_t {
+            auto* l = L(e);
+            if (!l || !e.Arg(4)) return 0;
+            D3D12DescriptorHeap* h = HeapOf(e.Arg(2));
+            if (!h || h->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                Pending(std::string("ID3D12GraphicsCommandList::") + name + " with a CPU handle outside a live heap", 0);
+                return 0;
+            }
+            uint32_t v[4];
+            e.ReadMem(e.Arg(4), v, sizeof(v));
+            const uint64_t n = e.Arg(5) & 0xFFFFFFFFu;
+            std::vector<D3D12_RECT> rects(e.Arg(6) ? std::min<uint64_t>(n, 64) : 0);   // no pRects: whole view
+            if (!rects.empty()) e.ReadMem(e.Arg(6), rects.data(), sizeof(D3D12_RECT) * rects.size());
+            if (e.Arg(6) && n > rects.size()) Pending(std::string("ID3D12GraphicsCommandList::") + name + " with more than 64 rects", 0);
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{e.Arg(1)};
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{static_cast<size_t>(e.Arg(2))};
+            const uint32_t nr = static_cast<uint32_t>(rects.size());
+            const D3D12_RECT* pr = rects.empty() ? nullptr : rects.data();
+            if (is_float) {
+                float f[4];
+                std::memcpy(f, v, sizeof(f));
+                l->ClearUnorderedAccessViewFloat(gpu, cpu, HostResource(e.Arg(3)), f, nr, pr);
+            } else {
+                l->ClearUnorderedAccessViewUint(gpu, cpu, HostResource(e.Arg(3)), v, nr, pr);
+            }
+            return 0;
+        };
+    }
     // Markers and discard hints have no effect the slice has to reproduce.
     for (const char* n : {"SetMarker", "BeginEvent", "EndEvent", "DiscardResource"})
         m[n] = [](X64HybridExecutor&) -> uint64_t { return 0; };

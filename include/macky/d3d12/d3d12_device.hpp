@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -274,6 +275,30 @@ struct D3D12GpuDescriptor {
 };
 static_assert(sizeof(D3D12GpuDescriptor) == 24, "IRDescriptorTableEntry is three uint64_t");
 
+// What ClearUnorderedAccessView* needs from a UAV that its entry cannot hold (view format, mip,
+// slices, element size): recorded per CPU handle by CreateUnorderedAccessView, carried along by
+// CopyDescriptorsSimple and dropped when the slot gets another view. `entry` is the entry as it was
+// written, so a slot changed some other way no longer matches (vkd3d-proton keeps the same data as
+// descriptor metadata next to each CPU descriptor, libs/vkd3d/command.c, d3d12_desc_decode_metadata).
+struct D3D12UavView {
+    D3D12Resource* resource = nullptr;   // compared only, never dereferenced
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+    bool has_desc = false;               // pDesc was given
+    D3D12GpuDescriptor entry{};
+};
+using D3D12UavViews = std::unordered_map<size_t, D3D12UavView>;
+
+// The value FillTexture writes (raw bits in the storage's sample type, gpu_device.hpp) for a UAV
+// clear of a view of `view_format` over storage `storage`. Uint clears copy the low bits of each
+// value into the view's channels with no conversion; Float clears convert to UNORM / SNORM / FLOAT
+// channels (clamped, round to nearest even; float16 finite values clamp to 65504 and float11/10
+// truncate, as vkd3d-proton's copy_and_clamp_clear_color). The bits are then read back as the
+// storage format, so a TYPELESS resource seen through another view keeps them exactly. False with
+// `why` for formats a UAV cannot have here and for Float clears of integer views (D3D11.3: invalid,
+// the runtime drops them; DXVK ignores them).
+bool D3D12UavClearValue(DXGI_FORMAT view_format, gpu::GpuFormat storage, const uint32_t raw[4], bool is_float,
+                        uint32_t out[4], const char** why);
+
 // RTV / DSV heaps hold D3D12Descriptor slots (CPU handles are their addresses). CBV_SRV_UAV and
 // SAMPLER heaps hold D3D12GpuDescriptor entries (increment 24): a shader-visible one keeps them in
 // a CPU-visible GPU buffer, so the CPU handle is the entry's mapped address and the GPU handle its
@@ -480,6 +505,19 @@ public:
                                const D3D12_RECT* rects);
     void ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE dsv, uint32_t clear_flags, float depth, uint8_t stencil,
                                uint32_t num_rects, const D3D12_RECT* rects);
+    // `cpu` is the UAV's descriptor in a CPU heap (what the clear reads: format, mip, slices, buffer
+    // range), `gpu` the same view in the bound shader-visible heap (not needed here). Recorded in
+    // order with the other commands: a compute fill (gpu::FillTexture / FillBuffer) of the view's
+    // mip and slices, limited to `rects` (x / y in texels; for buffers x is the element range).
+    // Raw and structured buffers take values[0] for every 32-bit word (Uint only: a Float clear of
+    // a buffer without a format is invalid and skipped, as vkd3d-proton does). What cannot be
+    // cleared is logged once per reason and skipped.
+    void ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                      D3D12Resource* resource, const uint32_t values[4], uint32_t num_rects,
+                                      const D3D12_RECT* rects);
+    void ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
+                                       D3D12Resource* resource, const float values[4], uint32_t num_rects,
+                                       const D3D12_RECT* rects);
     void RSSetViewports(uint32_t count, const D3D12_VIEWPORT* viewports);   // viewport 0 is used
     void RSSetScissorRects(uint32_t count, const D3D12_RECT* rects);        // rect 0 is used
     void SetPipelineState(D3D12PipelineState* pso);
@@ -596,6 +634,8 @@ private:
     void BindDrawParams(bool indexed, uint32_t count, uint32_t instances, uint32_t start, int32_t base_vertex,
                         bool index32, uint32_t start_instance);
     bool InPass(const gpu::GpuTexture* t) const;
+    void ClearUav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12Resource* resource, const uint32_t raw[4], bool is_float,
+                  uint32_t num_rects, const D3D12_RECT* rects);
 
     struct PendingBarrier {
         D3D12_RESOURCE_BARRIER_TYPE type;
@@ -622,6 +662,7 @@ private:
     State state_ = State::kClosed;
     gpu::GpuCommandList* list_ = nullptr;
     D3D12TimestampClock* clock_ = nullptr;      // the device's
+    const D3D12UavViews* uav_views_ = nullptr;  // the device's
     std::vector<gpu::GpuBuffer*> staging_;      // query-resolve sources: handed to the queue on Execute
     bool occlusion_active_ = false;
     D3D12CommandAllocator* allocator_ = nullptr;
@@ -809,6 +850,8 @@ private:
     explicit D3D12Device(std::unique_ptr<gpu::GpuDevice> gpu)
         : gpu_(std::move(gpu)), hub_(std::make_shared<D3D12QueueHub>()) {}
     void Pending(const std::string& what);   // logged once per text
+    void WriteUnorderedAccessView(D3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                  D3D12GpuDescriptor* entry);
     // Texture description of a D3D12 texture desc (TYPELESS, 1D as 2D, MSAA). False with `why`.
     bool TextureDescFor(const D3D12_RESOURCE_DESC& desc, gpu::GpuTextureDesc* out, const char** why) const;
     std::unique_ptr<gpu::GpuDevice> gpu_;
@@ -817,6 +860,7 @@ private:
     D3D12TimestampClock clock_;
     uint32_t next_occlusion_slot_ = 0;
     std::map<std::string, uint64_t> pending_;
+    D3D12UavViews uav_views_;   // by CPU handle (see D3D12UavView)
 };
 
 } // namespace macky::d3d12

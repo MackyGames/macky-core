@@ -1840,6 +1840,101 @@ void TestDeviceInterfaces() {
     std::cout << "[x64_d3d12_bridge] Device6..10 QueryInterface and Device8/9 methods OK" << std::endl;
 }
 
+// ClearUnorderedAccessViewUint / Float through the guest vtable (AoM Retold calls the Float one
+// 48 times; both were E_NOTIMPL): a raw buffer view cleared whole and through a rect, in order
+// with the copies around it, and a float clear of it skipped (no format: invalid).
+void TestUavClearBridge() {
+    Guest g;
+    auto& br = *g.bridge;
+    const uint64_t out = g.Alloc(8);
+    assert(g.Export("dxgi.dll", "CreateDXGIFactory1", {g.Put(IID_IDXGIFactory4), out}) == S_OK);
+    const uint64_t factory = g.R64(out);
+    if (g.Hr(factory, slot::EnumAdapters1, {0, out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] no Metal 4 GPU: UAV clear tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t adapter = g.R64(out);
+    if (g.Export("d3d12.dll", "D3D12CreateDevice", {adapter, 0xb000, g.Put(IID_ID3D12Device), out}) != S_OK) {
+        std::cout << "[x64_d3d12_bridge] D3D12CreateDevice unsupported here: UAV clear tests skipped" << std::endl;
+        return;
+    }
+    const uint64_t dev = g.R64(out);
+    constexpr int CreateUnorderedAccessView = 19, ClearUnorderedAccessViewUint = 49, ClearUnorderedAccessViewFloat = 50;
+    constexpr uint32_t kWords = 64;
+    auto buf_desc = [&](uint32_t flags) {
+        uint8_t b[56] = {};
+        const uint32_t dim = 1, one = 1, row_major = 1;
+        const uint64_t w = kWords * 4;
+        const uint16_t one16 = 1;
+        std::memcpy(b, &dim, 4);
+        std::memcpy(b + 16, &w, 8);
+        std::memcpy(b + 24, &one, 4);
+        std::memcpy(b + 28, &one16, 2);
+        std::memcpy(b + 30, &one16, 2);
+        std::memcpy(b + 36, &one, 4);   // SampleDesc.Count
+        std::memcpy(b + 44, &row_major, 4);
+        std::memcpy(b + 48, &flags, 4);
+        return g.Put(b, 56);
+    };
+    const uint32_t default_heap[5] = {1, 0, 0, 1, 1}, upload_heap[5] = {2, 0, 0, 1, 1}, readback_heap[5] = {3, 0, 0, 1, 1};
+    const uint64_t buf = g.Create(dev, slot::CreateCommittedResource, {g.Put(default_heap, 20), 0, buf_desc(0x4), 0x400, 0},
+                                  IID_ID3D12Resource);
+    const uint64_t up = g.Create(dev, slot::CreateCommittedResource, {g.Put(upload_heap, 20), 0, buf_desc(0), 0xAC3, 0},
+                                 IID_ID3D12Resource);
+    const uint64_t rb = g.Create(dev, slot::CreateCommittedResource, {g.Put(readback_heap, 20), 0, buf_desc(0), 0x400, 0},
+                                 IID_ID3D12Resource);
+    assert(g.Hr(up, slot::Map, {0, 0, out}) == S_OK);
+    std::vector<uint32_t> pattern(kWords);
+    for (uint32_t i = 0; i < kWords; ++i) pattern[i] = 0x01010101u * (i % 7 + 1);
+    g.ex.WriteMem(g.R64(out), pattern.data(), kWords * 4);
+
+    // CPU-only CBV_SRV_UAV heap; a raw view (R32_TYPELESS, RAW) of words [16, 48).
+    const uint32_t heap_desc[4] = {0, 4, 0, 0};
+    const uint64_t heap = g.Create(dev, slot::CreateDescriptorHeap, {g.Put(heap_desc, 16)}, IID_ID3D12DescriptorHeap);
+    const uint64_t h_ret = g.Alloc(8);
+    assert(g.Com(heap, slot::GetCPUDescriptorHandleForHeapStart, {h_ret}) == h_ret);
+    const uint64_t cpu = g.R64(h_ret);
+    uint8_t ud[40] = {};
+    const uint32_t r32_typeless = 39, dim_buffer = 1, num = 32, raw_flag = 1;
+    const uint64_t first = 16;
+    std::memcpy(ud, &r32_typeless, 4);
+    std::memcpy(ud + 4, &dim_buffer, 4);
+    std::memcpy(ud + 8, &first, 8);
+    std::memcpy(ud + 16, &num, 4);
+    std::memcpy(ud + 32, &raw_flag, 4);
+    g.Com(dev, CreateUnorderedAccessView, {buf, 0, g.Put(ud, 40), cpu});
+
+    const uint32_t qdesc[4] = {0, 0, 0, 0};
+    const uint64_t queue = g.Create(dev, slot::CreateCommandQueue, {g.Put(qdesc, 16)}, IID_ID3D12CommandQueue);
+    const uint64_t alloc = g.Create(dev, slot::CreateCommandAllocator, {0}, IID_ID3D12CommandAllocator);
+    const uint64_t list = g.Create(dev, slot::CreateCommandList, {0, 0, alloc, 0}, IID_ID3D12GraphicsCommandList);
+    const uint64_t fence = g.Create(dev, slot::CreateFence, {0, 0}, IID_ID3D12Fence);
+    const uint32_t values[4] = {0xCAFEF00Du, 1, 2, 3}, ones[4] = {0x55555555u, 0, 0, 0};
+    const float fvalues[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    const int32_t rect[4] = {4, 0, 8, 1};   // view elements [4, 8) = words [20, 24)
+    g.Com(list, slot::CopyBufferRegion, {buf, 0, up, 0, kWords * 4});
+    g.Com(list, ClearUnorderedAccessViewUint, {0, cpu, buf, g.Put(values, 16), 0, 0});
+    g.Com(list, ClearUnorderedAccessViewUint, {0, cpu, buf, g.Put(ones, 16), 1, g.Put(rect, 16)});
+    g.Com(list, ClearUnorderedAccessViewFloat, {0, cpu, buf, g.Put(fvalues, 16), 0, 0});
+    g.Com(list, slot::CopyBufferRegion, {rb, 0, buf, 0, kWords * 4});
+    assert(g.Hr(list, slot::Close) == S_OK);
+    g.Com(queue, slot::ExecuteCommandLists, {1, g.Put(&list, 8)});
+    assert(g.Hr(queue, slot::QueueSignal, {fence, 1}) == S_OK);
+    assert(g.Hr(fence, slot::SetEventOnCompletion, {1, 0}) == S_OK);
+    assert(g.Hr(rb, slot::Map, {0, 0, out}) == S_OK);
+    std::vector<uint32_t> got(kWords);
+    g.ex.ReadMem(g.R64(out), got.data(), kWords * 4);
+    for (uint32_t i = 0; i < kWords; ++i) {
+        uint32_t want = pattern[i];
+        if (i >= 16 && i < 48) want = 0xCAFEF00Du;
+        if (i >= 20 && i < 24) want = 0x55555555u;
+        assert(got[i] == want);
+    }
+    for (const auto& kv : br.PendingCalls()) assert(kv.first.find("ClearUnorderedAccessView") == std::string::npos);
+    for (uint64_t o : {fence, list, alloc, queue, heap, rb, up, buf}) g.Release(o);
+    std::cout << "[x64_d3d12_bridge] ClearUnorderedAccessViewUint / Float on a raw buffer view OK" << std::endl;
+}
+
 // The identity every adapter query answers with (Esteban's rule, Lote 74): the real Apple GPU,
 // never another brand and never zeros -- VendorId 0x106B and a DeviceId != 0, the same in GetDesc,
 // GetDesc1, GetDesc2 and GetDesc3 and the same on a second enumeration, with the real VRAM. AoM
@@ -1914,6 +2009,7 @@ int main() {
     TestAomKmtSequence();
     TestResourcesBridge();
     TestDeviceInterfaces();
+    TestUavClearBridge();
     {
         std::string first;
         const size_t n = CountRts0(rts0_dir, &first);
