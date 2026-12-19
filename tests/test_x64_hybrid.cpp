@@ -7095,6 +7095,8 @@ void TestLocale() {
     assert(k32("LCIDToLocaleName", {0x0409, kBuf, 85, 0}) == 6 && wstr(kBuf) == "en-US");
     assert(k32("LocaleNameToLCID", {putw(u"es-CO"), 0}) == 0x240A && k32("LocaleNameToLCID", {putw(u"es-xx"), 0}) == 0);
     assert(k32("IsValidLocaleName", {putw(u"de-DE")}) == 1 && k32("IsValidLocaleName", {putw(u"zz")}) == 0);
+    assert(k32("IsValidCodePage", {1252}) == 1 && k32("IsValidCodePage", {65001}) == 1 &&
+           k32("IsValidCodePage", {437}) == 1 && k32("IsValidCodePage", {0}) == 0 && k32("IsValidCodePage", {12345}) == 0);
 
     // ---- mapping of macOS identifiers ----
     auto mapped = [](const char* id) { return macky::ResolveUserLocale(id); };

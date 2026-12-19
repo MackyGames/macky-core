@@ -18,6 +18,7 @@
 #include "macky/win32_locale_data.hpp"
 #include "macky/win32_system.hpp"
 #include "macky/x64_recomp/x64_time.hpp"
+#include "../x86_recomp/x86_shims_locale.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -2553,6 +2554,13 @@ void RegisterX64LocaleShims(X64HybridExecutor& ex, std::optional<X64UserLocale> 
         e.WriteMem(dst, out.data(), fit);
         if (fit < out.size()) return fail(kErrorInsufficientBuffer);
         Ret(cpu, out.size());
+        return true;
+    });
+    // BOOL IsValidCodePage(UINT): the same code page table as the 32-bit shim (nls::IsValidCodePage);
+    // CP_ACP / CP_OEMCP / CP_MACCP / CP_THREAD_ACP are symbolic, not installed code pages (FALSE).
+    // FMOD calls it from fmod.dll's init (AoM Retold).
+    reg("IsValidCodePage", [](X64CpuState& cpu, E& e) {
+        Ret(cpu, nls::IsValidCodePage(static_cast<uint32_t>(e.Arg(0))) ? 1 : 0);
         return true;
     });
     reg("IsValidLocaleName", [st](X64CpuState& cpu, E& e) {
