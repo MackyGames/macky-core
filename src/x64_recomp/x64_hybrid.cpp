@@ -104,13 +104,14 @@ void X64GuestMemory::Clear() {
 const X64GuestMemory::Segment* X64GuestMemory::Find(uint64_t va, size_t size) const {
     auto fits = [&](const Segment& s) { return va >= s.base && va - s.base <= s.size && size <= s.size - (va - s.base); };
     if (last_ < segs_.size() && fits(segs_[last_])) return &segs_[last_];
-    for (size_t i = 0; i < segs_.size(); ++i) {
-        if (fits(segs_[i])) {
-            last_ = i;
-            return &segs_[i];
-        }
-    }
-    return nullptr;
+    // segs_ is sorted by base and never overlaps: the only candidate is the last segment starting at or below va
+    // (a linear scan here was most of the interpreter's time once a game had thousands of allocations).
+    auto it = std::upper_bound(segs_.begin(), segs_.end(), va, [](uint64_t v, const Segment& s) { return v < s.base; });
+    if (it == segs_.begin()) return nullptr;
+    --it;
+    if (!fits(*it)) return nullptr;
+    last_ = static_cast<size_t>(it - segs_.begin());
+    return &*it;
 }
 
 bool X64GuestMemory::Read(uint64_t va, void* dst, size_t size) const {
@@ -2055,9 +2056,11 @@ void X64HybridExecutor::Interp::Step() {
     using R = X64CpuState;
     start_ = cpu_.rip;
     trapped_ = false;
-    // Up to 15 bytes, fewer at the end of a segment.
+    // Up to 15 bytes, fewer at the end of a segment. One read when all 15 are mapped (the usual case): fifteen
+    // one-byte reads were about half of the interpreter's time.
     avail_ = 0;
-    while (avail_ < 15 && ex_.mem_.Read(start_ + avail_, &buf_[avail_], 1)) ++avail_;
+    if (ex_.mem_.Read(start_, buf_, 15)) avail_ = 15;
+    else while (avail_ < 15 && ex_.mem_.Read(start_ + avail_, &buf_[avail_], 1)) ++avail_;
     if (avail_ == 0) {
         char text[96];
         std::snprintf(text, sizeof(text), "instruction fetch at 0x%llx", static_cast<unsigned long long>(start_));

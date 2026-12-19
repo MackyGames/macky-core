@@ -139,6 +139,43 @@ void TestRipRelative() {
     std::cout << "[x64_hybrid] RIP-relative OK" << std::endl;
 }
 
+// X64GuestMemory lookup with many segments (binary search on a miss of the last-hit cache), reads that straddle two
+// adjacent segments or run into a gap, and an instruction fetch at the very end of a segment (fewer than 15 bytes).
+void TestGuestMemoryLookup() {
+    macky::X64GuestMemory m;
+    // 2000 segments of 0x1000 with 0x1000 gaps, mapped out of order; then two adjacent ones.
+    for (int i = 1999; i >= 0; --i) assert(m.Map(0x10000000ull + 0x2000ull * i, 0x1000, "seg"));
+    assert(m.Map(0x20000000ull, 0x1000, "a") && m.Map(0x20001000ull, 0x1000, "b"));
+    for (int i = 0; i < 2000; i += 37) {
+        const uint64_t va = 0x10000000ull + 0x2000ull * i;
+        const uint32_t v = 0xA5000000u | static_cast<uint32_t>(i);
+        assert(m.Write(va + 0xFFC, &v, 4));
+        uint32_t back = 0;
+        assert(m.Read(va + 0xFFC, &back, 4) && back == v);
+        assert(!m.Read(va + 0xFFE, &back, 4));      // runs into the gap
+        assert(!m.Read(va + 0x1000, &back, 1));     // inside the gap
+        assert(m.SegmentName(va + 0x800) == "seg");
+    }
+    assert(!m.Read(0x0FFFFFFFull, nullptr, 1) && !m.IsMapped(0x30000000ull, 1));
+    const uint64_t q = 0x1122334455667788ull;
+    assert(m.Write(0x20000FFCull, &q, 8));           // straddles a and b
+    uint64_t back = 0;
+    assert(m.Read(0x20000FFCull, &back, 8) && back == q);
+
+    // ret (C3) as the last byte of a segment: the fetch gets 1 byte and the instruction still runs.
+    X64HybridExecutor ex;
+    Code c;
+    c.Emit({0xC3});
+    Setup(ex, c);
+    const uint64_t end_page = 0x7A000000ull;
+    assert(ex.Memory().Map(end_page, 0x1000, "tail"));
+    const uint8_t code[] = {0x48, 0xC7, 0xC0, 0x2A, 0x00, 0x00, 0x00, 0xC3}; // mov rax, 42; ret
+    assert(ex.WriteMem(end_page + 0x1000 - sizeof(code), code, sizeof(code)));
+    X64RunResult r = ex.Run(end_page + 0x1000 - sizeof(code), 100);
+    assert(r.reason == X64StopReason::Returned && r.final_cpu.gpr[X64CpuState::RAX] == 42);
+    std::cout << "[x64_hybrid] guest memory lookup and segment-end fetch OK" << std::endl;
+}
+
 void TestCallRet() {
     X64HybridExecutor ex;
     Code c;
@@ -8919,6 +8956,7 @@ int main(int argc, char** argv) {
     }
     TestArithmeticAndFlags();
     TestRipRelative();
+    TestGuestMemoryLookup();
     TestCallRet();
     TestImportAbi();
     TestCallGuest();
